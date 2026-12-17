@@ -50,6 +50,7 @@ import math
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -76,7 +77,7 @@ def _connect_no_thread_check(*args: Any, **kwargs: Any) -> sqlite3.Connection:
 sqlite3.connect = _connect_no_thread_check  # type: ignore[assignment]
 
 from fastapi import FastAPI, HTTPException, Response  # noqa: E402
-from pydantic import BaseModel, Field  # noqa: E402
+from pydantic import BaseModel, Field, StrictBool  # noqa: E402
 from pm_trader.deadline import ActionDeadline, action_lock, sqlite_lifetime  # noqa: E402
 
 # ─── Config (env-driven; defaults sourced from Dockerfile ENV) ──────────────
@@ -254,6 +255,7 @@ class PlaceOrderRequest(BaseModel):
     client_order_id: str = Field(..., min_length=1)
     market_id: str = Field(..., min_length=1)
     token_id: Optional[str] = None
+    maker_post_only: StrictBool = False
     outcome: str = Field(..., min_length=1)
     side: str  # "BUY" | "SELL"
     size_usdc: float = Field(..., gt=0)
@@ -278,6 +280,68 @@ class OrderReceipt(BaseModel):
 
 
 # ─── Per-order in-memory shadow state ───────────────────────────────────────
+
+
+def _maker_outcome(req: PlaceOrderRequest, engine: Any, condition: str, deadline: ActionDeadline) -> tuple[str, float]:
+    """Validate exact identity and a fresh raw book before any order mutation."""
+    def reject() -> None:
+        raise HTTPException(status_code=422, detail="paper_maker_admission_refused")
+
+    attrs = req.attributes or {}
+    token = req.token_id
+    if not token or any(key in attrs and attrs[key] != token for key in ("token_id", "asset")):
+        reject()
+    if req.side not in ("BUY", "SELL") or not math.isfinite(req.limit_price) or not 0 < req.limit_price < 1:
+        reject()
+    if attrs.get("placement", "limit") != "limit":
+        reject()
+    if attrs.get("condition_id", condition) != condition:
+        reject()
+    market = engine.api.get_market(condition, deadline=deadline)
+    if market.condition_id.lower() != condition.lower():
+        reject()
+    matches = [name for name in market.outcomes if str(market.get_token_id(name)) == token]
+    if len(matches) != 1:
+        reject()
+    outcome = matches[0]
+    raw = req.outcome.strip()
+    if raw.isdigit():
+        index = int(raw)
+        if index >= len(market.outcomes) or market.outcomes[index] != outcome:
+            reject()
+    elif raw.lower() != outcome.lower():
+        reject()
+    book = engine.api._clob_get("/book", params={"token_id": token}, deadline=deadline)
+    if not isinstance(book, dict) or book.get("asset_id") != token or str(book.get("market", "")).lower() != condition.lower():
+        reject()
+    try:
+        if isinstance(book["timestamp"], bool):
+            reject()
+        timestamp = float(book["timestamp"])
+        now = time.time() * 1000
+        if not math.isfinite(timestamp) or timestamp > now or now - timestamp > 5000:
+            reject()
+        sides = []
+        for key in ("bids", "asks"):
+            levels = book[key]
+            if not isinstance(levels, list):
+                reject()
+            prices = []
+            for level in levels:
+                if isinstance(level["price"], bool) or isinstance(level["size"], bool):
+                    reject()
+                price, size = float(level["price"]), float(level["size"])
+                if not math.isfinite(price) or not math.isfinite(size) or not 0 < price < 1 or size <= 0:
+                    reject()
+                prices.append(price)
+            sides.append(prices)
+        bids, asks = sides
+        if (bids and asks and max(bids) >= min(asks)) or (req.side == "BUY" and (not asks or req.limit_price >= min(asks))) or (req.side == "SELL" and (not bids or req.limit_price <= max(bids))):
+            reject()
+    except (KeyError, TypeError, ValueError, OverflowError):
+        reject()
+    deadline.remaining()
+    return outcome, timestamp
 
 
 class OrderState:
@@ -585,16 +649,21 @@ class Sidecar:
             self.engine.db.conn if deadline is not None else None, deadline
         ):
             try:
+                if req.maker_post_only:
+                    outcome, book_timestamp = _maker_outcome(req, self.engine, slug_or_id, deadline)
+                else:
+                    outcome = _resolve_outcome(req, self.engine, slug_or_id, deadline)
                 d: dict[str, Any] = self.engine.place_limit_order(  # type: ignore[union-attr]
                     slug_or_id=slug_or_id,
-                    outcome=_resolve_outcome(req, self.engine, slug_or_id, deadline),
+                    outcome=outcome,
+                    **({"expected_token_id": req.token_id, "expected_condition_id": slug_or_id, "book_timestamp_ms": book_timestamp} if req.maker_post_only else {}),
                     side=req.side.lower(),
                     amount=req.size_usdc,
                     limit_price=req.limit_price,
                     order_type="gtc",
                     **({"deadline": deadline} if deadline is not None else {}),
                 )
-            except TimeoutError:
+            except (TimeoutError, HTTPException):
                 raise
             except Exception as e:
                 log.error(
@@ -875,6 +944,7 @@ def version() -> dict[str, str]:
     return {
         "buildSha": BUILD_SHA,
         "bootId": BOOT_ID,
+        "makerAdmission": "exact-token-post-only-v1",
         "upstreamPaperTraderSha": UPSTREAM_PAPER_TRADER_SHA,
     }
 
@@ -886,13 +956,20 @@ def version() -> dict[str, str]:
 # pending-state receipt with `fill_price`/`total_shares`/`fees_usdc` = null.
 @app.post("/place-order", response_model_exclude_none=True)
 def place_order(req: PlaceOrderRequest) -> OrderReceipt:
-    deadline = ActionDeadline(req.action_deadline_at_ms) if req.action_deadline_at_ms is not None else None
+    deadline = ActionDeadline(req.action_deadline_at_ms) if req.action_deadline_at_ms is not None else (ActionDeadline(int(time.time() * 1000) + 10000) if req.maker_post_only else None)
     try:
         return sidecars.get_or_create(
             req.account_id, req.starting_balance_usdc, deadline
         ).place(req, deadline)
     except TimeoutError:
         raise HTTPException(status_code=504, detail="paper_action_expired")
+
+
+@app.post("/place-maker-order-v1", response_model_exclude_none=True)
+def place_maker_order(req: PlaceOrderRequest) -> OrderReceipt:
+    if req.maker_post_only is not True:
+        raise HTTPException(status_code=422, detail="paper_maker_required")
+    return place_order(req)
 
 
 @app.post("/orders/{order_id}/cancel")

@@ -969,3 +969,35 @@ print("native cold/cancel HTTP scenario passed:", stage)
         capture_output=True, text=True, timeout=15,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_maker_admission_refuses_crossing_and_wrong_token_before_placement():
+    """The unsorted raw book and exact identity govern maker admission."""
+    from pm_trader.deadline import ActionDeadline
+    from fastapi import HTTPException
+
+    class Market:
+        condition_id = "condition"
+        outcomes = ["Yes", "No"]
+
+        def get_token_id(self, name):
+            return {"yes": "token-yes", "no": "token-no"}[name.lower()]
+
+    book = {"asset_id": "token-yes", "market": "condition", "timestamp": str(int(time.time() * 1000)),
+            "bids": [{"price": "0.4", "size": "2"}],
+            "asks": [{"price": "0.7", "size": "1"}, {"price": "0.52", "size": "1"}]}
+    api = types.SimpleNamespace(get_market=lambda *args, **kwargs: Market(),
+                                _clob_get=lambda *args, **kwargs: book)
+    engine = types.SimpleNamespace(api=api)
+    req = server.PlaceOrderRequest(account_id="a", starting_balance_usdc=100,
+        client_order_id="x", market_id="condition", token_id="token-yes", outcome="0",
+        side="BUY", size_usdc=5, limit_price=0.5, maker_post_only=True,
+        attributes={"token_id": "token-yes", "placement": "limit"})
+    deadline = ActionDeadline(int(time.time() * 1000) + 3000)
+    assert server._maker_outcome(req, engine, "condition", deadline)[0] == "Yes"
+    for update in ({"limit_price": 0.6}, {"token_id": "unknown"}):
+        with pytest.raises(HTTPException):
+            server._maker_outcome(req.model_copy(update=update), engine, "condition", deadline)
+    book["timestamp"] = str(int(time.time() * 1000) - 6000)
+    with pytest.raises(HTTPException):
+        server._maker_outcome(req, engine, "condition", deadline)

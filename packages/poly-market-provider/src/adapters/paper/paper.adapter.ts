@@ -27,56 +27,56 @@
  */
 
 import { z } from "zod";
-
 import {
-  type CancelOrderOutcome,
-  type GetOrderResult,
-  type OrderIntent,
-  OrderReceiptSchema,
+	type CancelOrderOutcome,
+	type GetOrderResult,
+	type OrderIntent,
+	OrderReceiptSchema,
 } from "../../domain/order.js";
 import type {
-  ListMarketsParams,
-  MarketProvider,
-  NormalizedMarket,
+	ListMarketsParams,
+	MarketProvider,
+	NormalizedMarket,
 } from "../../domain/schemas.js";
 import {
-  type MarketConstraints,
-  type MarketProviderConfig,
-  type MarketProviderPort,
-  OrderNotSupportedError,
+	type MarketConstraints,
+	type MarketProviderConfig,
+	type MarketProviderPort,
+	OrderNotSupportedError,
 } from "../../port/market-provider.port.js";
+import { isPostOnlyIntent } from "../post-only.js";
 
 const DEFAULT_SIDECAR_BASE_URL = "http://localhost:9100";
 
 export interface PaperAdapterConfig extends MarketProviderConfig {
-  /** Absolute qualification deadline (epoch ms), enforced by the native helper too. */
-  actionDeadlineAt?: number;
-  /** Durable account identity carried on every stateful sidecar request. */
-  accountId?: string;
-  /** Seed used only when the sidecar first opens this account namespace. */
-  startingBalanceUsdc?: number;
-  /**
-   * The underlying platform this paper adapter simulates. Used as a label on
-   * telemetry emitted by the sidecar wrapper.
-   */
-  providerIdentity?: MarketProvider;
-  /**
-   * Base URL of the `agent-next/polymarket-paper-trader` sidecar. The sidecar
-   * is expected to run in the same k8s pod and be reachable on loopback. The
-   * adapter itself reads no env vars (`PACKAGES_NO_ENV`); the bootstrap supplies
-   * this from `PAPER_SIDECAR_URL`.
-   */
-  sidecarBaseUrl?: string;
-  /**
-   * Live `MarketProviderPort` adapter the paper adapter delegates read calls
-   * to. `listMarkets` and `getMarketConstraints` must return real Polymarket
-   * data — paper trades respect real ticks + min-size + market discovery.
-   */
-  readSource?: MarketProviderPort;
-  /**
-   * Injectable for tests. Defaults to globalThis.fetch.
-   */
-  fetchImpl?: typeof fetch;
+	/** Absolute qualification deadline (epoch ms), enforced by the native helper too. */
+	actionDeadlineAt?: number;
+	/** Durable account identity carried on every stateful sidecar request. */
+	accountId?: string;
+	/** Seed used only when the sidecar first opens this account namespace. */
+	startingBalanceUsdc?: number;
+	/**
+	 * The underlying platform this paper adapter simulates. Used as a label on
+	 * telemetry emitted by the sidecar wrapper.
+	 */
+	providerIdentity?: MarketProvider;
+	/**
+	 * Base URL of the `agent-next/polymarket-paper-trader` sidecar. The sidecar
+	 * is expected to run in the same k8s pod and be reachable on loopback. The
+	 * adapter itself reads no env vars (`PACKAGES_NO_ENV`); the bootstrap supplies
+	 * this from `PAPER_SIDECAR_URL`.
+	 */
+	sidecarBaseUrl?: string;
+	/**
+	 * Live `MarketProviderPort` adapter the paper adapter delegates read calls
+	 * to. `listMarkets` and `getMarketConstraints` must return real Polymarket
+	 * data — paper trades respect real ticks + min-size + market discovery.
+	 */
+	readSource?: MarketProviderPort;
+	/**
+	 * Injectable for tests. Defaults to globalThis.fetch.
+	 */
+	fetchImpl?: typeof fetch;
 }
 
 /** Network timeout for a single sidecar call (ms). */
@@ -90,49 +90,48 @@ const SIDECAR_TIMEOUT_MS = 10_000;
  * `placement_failed` bucket with no `errorReason` (bug.5060).
  */
 export class PaperDispatchFenceError extends Error {
-  readonly reason = "dispatch_fence";
-  constructor() { super("Order was not dispatched: dispatch_fence"); }
+	readonly reason = "dispatch_fence";
+	constructor() {
+		super("Order was not dispatched: dispatch_fence");
+	}
 }
 
 export class PaperAdapterError extends Error {
-  readonly details: {
-    error_code:
-      | "paper_intent_invalid"
-      | "paper_sidecar_http_error"
-      | "paper_sidecar_unavailable";
-    reason: string;
-    error_class: "PaperAdapterError";
-    operation:
-      | "placeOrder"
-      | "cancelOrder"
-      | "getOrder"
-      | "listOpenOrders";
-    http_status?: number;
-    response_body?: string;
-  };
-  constructor(
-    message: string,
-    details: Omit<PaperAdapterError["details"], "error_class">
-  ) {
-    super(message);
-    this.name = "PaperAdapterError";
-    this.details = { ...details, error_class: "PaperAdapterError" };
-  }
+	readonly details: {
+		error_code:
+			| "paper_intent_invalid"
+			| "paper_sidecar_http_error"
+			| "paper_sidecar_unavailable";
+		reason: string;
+		error_class: "PaperAdapterError";
+		operation: "placeOrder" | "cancelOrder" | "getOrder" | "listOpenOrders";
+		http_status?: number;
+		response_body?: string;
+	};
+	constructor(
+		message: string,
+		details: Omit<PaperAdapterError["details"], "error_class">,
+	) {
+		super(message);
+		this.name = "PaperAdapterError";
+		this.details = { ...details, error_class: "PaperAdapterError" };
+	}
 }
 
 /** Request body shape posted to the sidecar's place-order endpoint. */
 const PlaceOrderRequestSchema = z.object({
-  action_deadline_at_ms: z.number().int().positive().optional(),
-  account_id: z.string().min(1),
-  starting_balance_usdc: z.number().positive(),
-  client_order_id: z.string().min(1),
-  market_id: z.string().min(1),
-  token_id: z.string().min(1).optional(),
-  outcome: z.string().min(1),
-  side: z.enum(["BUY", "SELL"]),
-  size_usdc: z.number().positive(),
-  limit_price: z.number().positive(),
-  attributes: z.record(z.string(), z.unknown()).optional(),
+	action_deadline_at_ms: z.number().int().positive().optional(),
+	maker_post_only: z.boolean().optional(),
+	account_id: z.string().min(1),
+	starting_balance_usdc: z.number().positive(),
+	client_order_id: z.string().min(1),
+	market_id: z.string().min(1),
+	token_id: z.string().min(1).optional(),
+	outcome: z.string().min(1),
+	side: z.enum(["BUY", "SELL"]),
+	size_usdc: z.number().positive(),
+	limit_price: z.number().positive(),
+	attributes: z.record(z.string(), z.unknown()).optional(),
 });
 
 /**
@@ -145,283 +144,346 @@ const PlaceOrderRequestSchema = z.object({
  * @public
  */
 export class PaperAdapter implements MarketProviderPort {
-  readonly provider: MarketProvider;
+	readonly provider: MarketProvider;
 
-  private readonly sidecarBaseUrl: string;
-  private readonly accountId: string | undefined;
-  private readonly startingBalanceUsdc: number | undefined;
-  private readonly readSource: MarketProviderPort | undefined;
-  private readonly fetchImpl: typeof fetch;
-  private readonly actionDeadlineAt: number | undefined;
+	private readonly sidecarBaseUrl: string;
+	private readonly accountId: string | undefined;
+	private readonly startingBalanceUsdc: number | undefined;
+	private readonly readSource: MarketProviderPort | undefined;
+	private readonly fetchImpl: typeof fetch;
+	private readonly actionDeadlineAt: number | undefined;
 
-  constructor(config: PaperAdapterConfig = {}) {
-    this.provider = config.providerIdentity ?? "polymarket";
-    this.sidecarBaseUrl = (
-      config.sidecarBaseUrl ?? DEFAULT_SIDECAR_BASE_URL
-    ).replace(/\/$/, "");
-    this.accountId = config.accountId;
-    this.actionDeadlineAt = config.actionDeadlineAt;
-    this.startingBalanceUsdc = config.startingBalanceUsdc;
-    this.readSource = config.readSource;
-    this.fetchImpl =
-      config.fetchImpl ?? (globalThis.fetch.bind(globalThis) as typeof fetch);
-  }
+	constructor(config: PaperAdapterConfig = {}) {
+		this.provider = config.providerIdentity ?? "polymarket";
+		this.sidecarBaseUrl = (
+			config.sidecarBaseUrl ?? DEFAULT_SIDECAR_BASE_URL
+		).replace(/\/$/, "");
+		this.accountId = config.accountId;
+		this.actionDeadlineAt = config.actionDeadlineAt;
+		this.startingBalanceUsdc = config.startingBalanceUsdc;
+		this.readSource = config.readSource;
+		this.fetchImpl =
+			config.fetchImpl ?? (globalThis.fetch.bind(globalThis) as typeof fetch);
+	}
 
-  async listMarkets(
-    params?: ListMarketsParams
-  ): Promise<NormalizedMarket[]> {
-    if (!this.readSource) {
-      throw new OrderNotSupportedError(
-        this.provider,
-        "placeOrder",
-        "paper adapter requires `readSource` for market discovery — inject a live adapter at bootstrap"
-      );
-    }
-    return this.readSource.listMarkets(params);
-  }
+	async listMarkets(params?: ListMarketsParams): Promise<NormalizedMarket[]> {
+		if (!this.readSource) {
+			throw new OrderNotSupportedError(
+				this.provider,
+				"placeOrder",
+				"paper adapter requires `readSource` for market discovery — inject a live adapter at bootstrap",
+			);
+		}
+		return this.readSource.listMarkets(params);
+	}
 
-  async placeOrder(intent: OrderIntent): Promise<OrderReceiptSchemaInferred> {
-    const account = this.requirePaperAccount("placeOrder");
-    // Sidecar speaks the same shape as our OrderIntent (minus provider — implied
-    // by sidecar identity). Strip provider; the rest passes through.
-    const parsed = PlaceOrderRequestSchema.safeParse({
-      action_deadline_at_ms: this.actionDeadlineAt,
-      client_order_id: intent.client_order_id,
-      market_id: intent.market_id,
-      token_id:
-        typeof intent.attributes?.asset === "string"
-          ? intent.attributes.asset
-          : typeof intent.attributes?.token_id === "string"
-            ? intent.attributes.token_id
-            : undefined,
-      outcome: intent.outcome,
-      side: intent.side,
-      size_usdc: intent.size_usdc,
-      limit_price: intent.limit_price,
-      attributes: intent.attributes,
-      account_id: account.accountId,
-      starting_balance_usdc: account.startingBalanceUsdc,
-    });
-    if (!parsed.success) {
-      const reason = parsed.error.issues
-        .map((i) => `${i.path.join(".") || "<root>"}: ${i.message}`)
-        .join("; ");
-      throw new PaperAdapterError(
-        `paper adapter rejected intent: ${reason}`,
-        {
-          error_code: "paper_intent_invalid",
-          reason,
-          operation: "placeOrder",
-        }
-      );
-    }
-    const body = parsed.data;
+	async placeOrder(intent: OrderIntent): Promise<OrderReceiptSchemaInferred> {
+		const account = this.requirePaperAccount("placeOrder");
+		const maker = intent.attributes?.quote_level !== undefined;
+		if (
+			maker &&
+			(typeof intent.attributes?.quote_level !== "string" ||
+				!isPostOnlyIntent(intent))
+		) {
+			throw new PaperAdapterError("paper maker intent invalid", {
+				error_code: "paper_intent_invalid",
+				reason: "post_only_required",
+				operation: "placeOrder",
+			});
+		}
+		const deadline = maker
+			? Math.min(
+					this.actionDeadlineAt ?? Infinity,
+					Date.now() + SIDECAR_TIMEOUT_MS,
+				)
+			: this.actionDeadlineAt;
+		if (maker) {
+			const a = intent.attributes;
+			if (
+				typeof a?.token_id !== "string" ||
+				!a.token_id ||
+				(a.asset !== undefined && a.asset !== a.token_id)
+			) {
+				throw new PaperAdapterError("paper maker token identity invalid", {
+					error_code: "paper_intent_invalid",
+					reason: "token_identity",
+					operation: "placeOrder",
+				});
+			}
+			const controller = new AbortController();
+			const timer = setTimeout(
+				() => controller.abort(),
+				Math.max(0, (deadline ?? 0) - Date.now()),
+			);
+			try {
+				const response = await this.fetchImpl(
+					`${this.sidecarBaseUrl}/version`,
+					{ signal: controller.signal },
+				);
+				const version = await response.json();
+				if (
+					!response.ok ||
+					version?.makerAdmission !== "exact-token-post-only-v1" ||
+					Date.now() >= (deadline ?? 0)
+				)
+					throw new Error("unsupported maker admission");
+			} catch (err) {
+				throw new PaperAdapterError("paper maker capability unavailable", {
+					error_code: "paper_sidecar_unavailable",
+					reason: String(err),
+					operation: "placeOrder",
+				});
+			} finally {
+				clearTimeout(timer);
+			}
+		}
+		// Sidecar speaks the same shape as our OrderIntent (minus provider — implied
+		// by sidecar identity). Strip provider; the rest passes through.
+		const parsed = PlaceOrderRequestSchema.safeParse({
+			action_deadline_at_ms: deadline,
+			maker_post_only: maker ? true : undefined,
+			client_order_id: intent.client_order_id,
+			market_id: intent.market_id,
+			token_id:
+				typeof intent.attributes?.asset === "string"
+					? intent.attributes.asset
+					: typeof intent.attributes?.token_id === "string"
+						? intent.attributes.token_id
+						: undefined,
+			outcome: intent.outcome,
+			side: intent.side,
+			size_usdc: intent.size_usdc,
+			limit_price: intent.limit_price,
+			attributes: intent.attributes,
+			account_id: account.accountId,
+			starting_balance_usdc: account.startingBalanceUsdc,
+		});
+		if (!parsed.success) {
+			const reason = parsed.error.issues
+				.map((i) => `${i.path.join(".") || "<root>"}: ${i.message}`)
+				.join("; ");
+			throw new PaperAdapterError(`paper adapter rejected intent: ${reason}`, {
+				error_code: "paper_intent_invalid",
+				reason,
+				operation: "placeOrder",
+			});
+		}
+		const body = parsed.data;
 
-    let response: Response;
-    try {
-      response = await this.fetchWithTimeout(
-        `${this.sidecarBaseUrl}/place-order`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-        },
-        (intent as OrderIntent & { dispatch_fence?: () => boolean }).dispatch_fence
-      );
-    } catch (err) {
-      if (err instanceof PaperDispatchFenceError) throw err;
-      const reason = err instanceof Error ? err.message : String(err);
-      throw new PaperAdapterError(
-        `paper sidecar unreachable: ${reason}`,
-        {
-          error_code: "paper_sidecar_unavailable",
-          reason,
-          operation: "placeOrder",
-        }
-      );
-    }
+		let response: Response;
+		try {
+			response = await this.fetchWithTimeout(
+				`${this.sidecarBaseUrl}/${maker ? "place-maker-order-v1" : "place-order"}`,
+				{
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify(body),
+				},
+				(intent as OrderIntent & { dispatch_fence?: () => boolean })
+					.dispatch_fence,
+				deadline,
+			);
+		} catch (err) {
+			if (err instanceof PaperDispatchFenceError) throw err;
+			const reason = err instanceof Error ? err.message : String(err);
+			throw new PaperAdapterError(`paper sidecar unreachable: ${reason}`, {
+				error_code: "paper_sidecar_unavailable",
+				reason,
+				operation: "placeOrder",
+			});
+		}
 
-    if (!response.ok) {
-      const text = await this.safeReadText(response);
-      throw new PaperAdapterError(
-        `paper sidecar place-order failed: ${response.status} ${text}`,
-        {
-          error_code: "paper_sidecar_http_error",
-          reason: text,
-          operation: "placeOrder",
-          http_status: response.status,
-          response_body: text,
-        }
-      );
-    }
+		if (!response.ok) {
+			const text = await this.safeReadText(response);
+			throw new PaperAdapterError(
+				`paper sidecar place-order failed: ${response.status} ${text}`,
+				{
+					error_code: "paper_sidecar_http_error",
+					reason: text,
+					operation: "placeOrder",
+					http_status: response.status,
+					response_body: text,
+				},
+			);
+		}
 
-    const json = await response.json();
-    return OrderReceiptSchema.parse(json);
-  }
+		const json = await response.json();
+		return OrderReceiptSchema.parse(json);
+	}
 
-  async cancelOrder(orderId: string): Promise<void> {
-    await this.cancelOrderWithOutcome(orderId);
-  }
+	async cancelOrder(orderId: string): Promise<void> {
+		await this.cancelOrderWithOutcome(orderId);
+	}
 
-  /**
-   * Cancel a resting paper order and map the sidecar's HTTP receipt:
-   *   - 2xx (`204 No Content`) → `{ status: "canceled" }`
-   *   - 404 → `{ status: "not_found" }`
-   *   - non-2xx → throws `PaperAdapterError`
-   */
-  async cancelOrderWithOutcome(orderId: string): Promise<CancelOrderOutcome> {
-    const account = this.requirePaperAccount("cancelOrder");
-    const response = await this.fetchWithTimeout(
-      `${this.sidecarBaseUrl}/orders/${encodeURIComponent(orderId)}/cancel?account_id=${encodeURIComponent(account.accountId)}&starting_balance_usdc=${encodeURIComponent(String(account.startingBalanceUsdc))}${this.actionDeadlineQuery()}`,
-      { method: "POST" }
-    );
+	/**
+	 * Cancel a resting paper order and map the sidecar's HTTP receipt:
+	 *   - 2xx (`204 No Content`) → `{ status: "canceled" }`
+	 *   - 404 → `{ status: "not_found" }`
+	 *   - non-2xx → throws `PaperAdapterError`
+	 */
+	async cancelOrderWithOutcome(orderId: string): Promise<CancelOrderOutcome> {
+		const account = this.requirePaperAccount("cancelOrder");
+		const response = await this.fetchWithTimeout(
+			`${this.sidecarBaseUrl}/orders/${encodeURIComponent(orderId)}/cancel?account_id=${encodeURIComponent(account.accountId)}&starting_balance_usdc=${encodeURIComponent(String(account.startingBalanceUsdc))}${this.actionDeadlineQuery()}`,
+			{ method: "POST" },
+		);
 
-    // 404 on cancel is idempotent — already-cancelled or never-existed orders
-    // return `not_found` without throwing so callers can inspect getOrder.
-    if (response.status === 404) return { status: "not_found" };
-    if (!response.ok) {
-      const text = await this.safeReadText(response);
-      throw new PaperAdapterError(
-        `paper sidecar cancel-order failed: ${response.status} ${text}`,
-        {
-          error_code: "paper_sidecar_http_error",
-          reason: text,
-          operation: "cancelOrder",
-          http_status: response.status,
-          response_body: text,
-        }
-      );
-    }
-    return { status: "canceled" };
-  }
+		// 404 on cancel is idempotent — already-cancelled or never-existed orders
+		// return `not_found` without throwing so callers can inspect getOrder.
+		if (response.status === 404) return { status: "not_found" };
+		if (!response.ok) {
+			const text = await this.safeReadText(response);
+			throw new PaperAdapterError(
+				`paper sidecar cancel-order failed: ${response.status} ${text}`,
+				{
+					error_code: "paper_sidecar_http_error",
+					reason: text,
+					operation: "cancelOrder",
+					http_status: response.status,
+					response_body: text,
+				},
+			);
+		}
+		return { status: "canceled" };
+	}
 
-  async getMarketConstraints(
-    tokenId: string,
-    placement?: "market_fok" | "limit"
-  ): Promise<MarketConstraints> {
-    // PAPER_DELEGATES_READS_TO_LIVE — paper trades must respect real ticks +
-    // min-size from Polymarket production. The bootstrap factory injects the
-    // live read source.
-    if (!this.readSource) {
-      throw new OrderNotSupportedError(
-        this.provider,
-        "getMarketConstraints",
-        "paper adapter requires `readSource` for tick + min-size — inject a live adapter at bootstrap"
-      );
-    }
-    return this.readSource.getMarketConstraints(tokenId, placement);
-  }
+	async getMarketConstraints(
+		tokenId: string,
+		placement?: "market_fok" | "limit",
+	): Promise<MarketConstraints> {
+		// PAPER_DELEGATES_READS_TO_LIVE — paper trades must respect real ticks +
+		// min-size from Polymarket production. The bootstrap factory injects the
+		// live read source.
+		if (!this.readSource) {
+			throw new OrderNotSupportedError(
+				this.provider,
+				"getMarketConstraints",
+				"paper adapter requires `readSource` for tick + min-size — inject a live adapter at bootstrap",
+			);
+		}
+		return this.readSource.getMarketConstraints(tokenId, placement);
+	}
 
-  async getOrder(orderId: string): Promise<GetOrderResult> {
-    const account = this.requirePaperAccount("getOrder");
-    const response = await this.fetchWithTimeout(
-      `${this.sidecarBaseUrl}/orders/${encodeURIComponent(orderId)}?account_id=${encodeURIComponent(account.accountId)}&starting_balance_usdc=${encodeURIComponent(String(account.startingBalanceUsdc))}${this.actionDeadlineQuery()}`,
-      { method: "GET" }
-    );
+	async getOrder(orderId: string): Promise<GetOrderResult> {
+		const account = this.requirePaperAccount("getOrder");
+		const response = await this.fetchWithTimeout(
+			`${this.sidecarBaseUrl}/orders/${encodeURIComponent(orderId)}?account_id=${encodeURIComponent(account.accountId)}&starting_balance_usdc=${encodeURIComponent(String(account.startingBalanceUsdc))}${this.actionDeadlineQuery()}`,
+			{ method: "GET" },
+		);
 
-    // PAPER_GETORDER_NEVER_NULL — return the discriminated `not_found` sentinel.
-    if (response.status === 404) return { status: "not_found" };
+		// PAPER_GETORDER_NEVER_NULL — return the discriminated `not_found` sentinel.
+		if (response.status === 404) return { status: "not_found" };
 
-    if (!response.ok) {
-      const text = await this.safeReadText(response);
-      throw new PaperAdapterError(
-        `paper sidecar get-order failed: ${response.status} ${text}`,
-        {
-          error_code: "paper_sidecar_http_error",
-          reason: text,
-          operation: "getOrder",
-          http_status: response.status,
-          response_body: text,
-        }
-      );
-    }
+		if (!response.ok) {
+			const text = await this.safeReadText(response);
+			throw new PaperAdapterError(
+				`paper sidecar get-order failed: ${response.status} ${text}`,
+				{
+					error_code: "paper_sidecar_http_error",
+					reason: text,
+					operation: "getOrder",
+					http_status: response.status,
+					response_body: text,
+				},
+			);
+		}
 
-    const json = await response.json();
-    const receipt = OrderReceiptSchema.parse(json);
-    return { found: receipt };
-  }
+		const json = await response.json();
+		const receipt = OrderReceiptSchema.parse(json);
+		return { found: receipt };
+	}
 
-  /** Account-scoped open orders from the sidecar's SQLite-backed book. */
-  async listOpenOrders(): Promise<OrderReceiptSchemaInferred[]> {
-    const account = this.requirePaperAccount("listOpenOrders");
-    const response = await this.fetchWithTimeout(
-      `${this.sidecarBaseUrl}/orders?account_id=${encodeURIComponent(account.accountId)}&starting_balance_usdc=${encodeURIComponent(String(account.startingBalanceUsdc))}${this.actionDeadlineQuery()}`,
-      { method: "GET" }
-    );
-    if (!response.ok) {
-      const text = await this.safeReadText(response);
-      throw new PaperAdapterError(
-        `paper sidecar list-open-orders failed: ${response.status} ${text}`,
-        {
-          error_code: "paper_sidecar_http_error",
-          reason: text,
-          operation: "listOpenOrders",
-          http_status: response.status,
-          response_body: text,
-        }
-      );
-    }
-    return z.array(OrderReceiptSchema).parse(await response.json());
-  }
+	/** Account-scoped open orders from the sidecar's SQLite-backed book. */
+	async listOpenOrders(): Promise<OrderReceiptSchemaInferred[]> {
+		const account = this.requirePaperAccount("listOpenOrders");
+		const response = await this.fetchWithTimeout(
+			`${this.sidecarBaseUrl}/orders?account_id=${encodeURIComponent(account.accountId)}&starting_balance_usdc=${encodeURIComponent(String(account.startingBalanceUsdc))}${this.actionDeadlineQuery()}`,
+			{ method: "GET" },
+		);
+		if (!response.ok) {
+			const text = await this.safeReadText(response);
+			throw new PaperAdapterError(
+				`paper sidecar list-open-orders failed: ${response.status} ${text}`,
+				{
+					error_code: "paper_sidecar_http_error",
+					reason: text,
+					operation: "listOpenOrders",
+					http_status: response.status,
+					response_body: text,
+				},
+			);
+		}
+		return z.array(OrderReceiptSchema).parse(await response.json());
+	}
 
-  private actionDeadlineQuery(): string {
-    return this.actionDeadlineAt === undefined
-      ? ""
-      : `&action_deadline_at_ms=${encodeURIComponent(String(this.actionDeadlineAt))}`;
-  }
+	private actionDeadlineQuery(): string {
+		return this.actionDeadlineAt === undefined
+			? ""
+			: `&action_deadline_at_ms=${encodeURIComponent(String(this.actionDeadlineAt))}`;
+	}
 
-  private requirePaperAccount(
-    operation: PaperAdapterError["details"]["operation"]
-  ): { accountId: string; startingBalanceUsdc: number } {
-    if (
-      !this.accountId ||
-      this.startingBalanceUsdc === undefined ||
-      !Number.isFinite(this.startingBalanceUsdc) ||
-      this.startingBalanceUsdc <= 0
-    ) {
-      throw new PaperAdapterError(
-        "paper adapter requires an account id and positive starting balance",
-        {
-          error_code: "paper_intent_invalid",
-          reason: "paper_account_unconfigured",
-          operation,
-        }
-      );
-    }
-    return {
-      accountId: this.accountId,
-      startingBalanceUsdc: this.startingBalanceUsdc,
-    };
-  }
+	private requirePaperAccount(
+		operation: PaperAdapterError["details"]["operation"],
+	): { accountId: string; startingBalanceUsdc: number } {
+		if (
+			!this.accountId ||
+			this.startingBalanceUsdc === undefined ||
+			!Number.isFinite(this.startingBalanceUsdc) ||
+			this.startingBalanceUsdc <= 0
+		) {
+			throw new PaperAdapterError(
+				"paper adapter requires an account id and positive starting balance",
+				{
+					error_code: "paper_intent_invalid",
+					reason: "paper_account_unconfigured",
+					operation,
+				},
+			);
+		}
+		return {
+			accountId: this.accountId,
+			startingBalanceUsdc: this.startingBalanceUsdc,
+		};
+	}
 
-  private async fetchWithTimeout(
-    url: string,
-    init: RequestInit,
-    dispatchFence?: () => boolean
-  ): Promise<Response> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), SIDECAR_TIMEOUT_MS);
-    try {
-      const request = { ...init, signal: controller.signal };
-      // Timer callbacks may lag synchronous work. Check at the dispatch seam,
-      // independently of the deadline forwarded to native helper admission.
-      if (this.actionDeadlineAt !== undefined && Date.now() >= this.actionDeadlineAt)
-        throw new DOMException("paper action deadline exceeded", "TimeoutError");
-      if (dispatchFence && !dispatchFence())
-        throw new PaperDispatchFenceError();
-      return await this.fetchImpl(url, request);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
+	private async fetchWithTimeout(
+		url: string,
+		init: RequestInit,
+		dispatchFence?: () => boolean,
+		deadline = this.actionDeadlineAt,
+	): Promise<Response> {
+		const controller = new AbortController();
+		const timer = setTimeout(
+			() => controller.abort(),
+			Math.max(
+				0,
+				Math.min(SIDECAR_TIMEOUT_MS, (deadline ?? Infinity) - Date.now()),
+			),
+		);
+		try {
+			const request = { ...init, signal: controller.signal };
+			// Timer callbacks may lag synchronous work. Check at the dispatch seam,
+			// independently of the deadline forwarded to native helper admission.
+			if (deadline !== undefined && Date.now() >= deadline)
+				throw new DOMException(
+					"paper action deadline exceeded",
+					"TimeoutError",
+				);
+			if (dispatchFence && !dispatchFence())
+				throw new PaperDispatchFenceError();
+			return await this.fetchImpl(url, request);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
 
-  private async safeReadText(response: Response): Promise<string> {
-    try {
-      return await response.text();
-    } catch {
-      return "<no body>";
-    }
-  }
+	private async safeReadText(response: Response): Promise<string> {
+		try {
+			return await response.text();
+		} catch {
+			return "<no body>";
+		}
+	}
 }
 
 // Inline type alias to avoid re-importing the inferred type from the domain
