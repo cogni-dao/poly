@@ -276,6 +276,7 @@ import {
 import { serverEnv } from "@/shared/env/server-env";
 import { makeLogger } from "@/shared/observability";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { makerAdapterLogger } from "@/shared/observability/maker-inference";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import {
 	clearProcessSingleton,
@@ -3460,17 +3461,26 @@ function createContainer(): Container {
 	// Worker scheduling (serviceDb, BYPASSRLS)
 	const executionGrantWorkerPort = new DrizzleExecutionGrantWorkerAdapter(
 		serviceDb,
-		log.child({ component: "DrizzleExecutionGrantWorkerAdapter" }),
+		makerAdapterLogger(
+			log.child({ component: "DrizzleExecutionGrantWorkerAdapter" }),
+			"grant",
+		),
 	);
 	const graphRunRepository = new DrizzleGraphRunAdapter(
 		serviceDb,
-		log.child({ component: "DrizzleGraphRunAdapter" }),
+		makerAdapterLogger(
+			log.child({ component: "DrizzleGraphRunAdapter" }),
+			"run",
+		),
 	);
 
 	// Execution request port (not user-scoped — exempt from RLS)
 	const executionRequestPort = new DrizzleExecutionRequestAdapter(
 		db,
-		log.child({ component: "DrizzleExecutionRequestAdapter" }),
+		makerAdapterLogger(
+			log.child({ component: "DrizzleExecutionRequestAdapter" }),
+			"execution",
+		),
 	);
 
 	// MetricsCapability for AI tools (requires PROMETHEUS_URL)

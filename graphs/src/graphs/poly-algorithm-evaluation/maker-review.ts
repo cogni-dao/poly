@@ -268,12 +268,12 @@ const reportSchema = z
 		evidenceIds: z.array(z.string()).min(1).max(16),
 		causeClass: z.string().regex(/^[a-z0-9-]{1,64}$/),
 		claim: z.string().min(1).max(1200),
-		alternative: z.string().min(1).max(1000),
-		estimatedRecovery: z.string().min(1).max(500),
-		effort: z.string().min(1).max(500),
-		blockers: z.string().min(1).max(500),
-		falsifier: z.string().min(1).max(500),
-		nextMeasurement: z.string().min(1).max(500),
+		alternative: z.string().min(1).max(1000).optional(),
+		estimatedRecovery: z.string().min(1).max(500).optional(),
+		effort: z.string().min(1).max(500).optional(),
+		blockers: z.string().min(1).max(500).optional(),
+		falsifier: z.string().min(1).max(500).optional(),
+		nextMeasurement: z.string().min(1).max(500).optional(),
 		ranking: rankingSchema.optional(),
 		prediction: predictionSchema.optional(),
 		predictionChecks: z
@@ -736,6 +736,15 @@ export function finishMakerReview(
 	)
 		throw new Error("ungrounded review evidence");
 	if (report.verdict === "proposal") {
+		if (
+			!report.alternative ||
+			!report.estimatedRecovery ||
+			!report.effort ||
+			!report.blockers ||
+			!report.falsifier ||
+			!report.nextMeasurement
+		)
+			throw new Error("proposal requires investigation details");
 		const primary = review.packet.patterns.find(
 			(p) =>
 				p.id === report.ranking?.primaryPatternId &&

@@ -408,39 +408,53 @@ describe("maker review v2", () => {
 		plannerDigest: "digest",
 		observationId: "synthetic-observation",
 	};
-	it("appends the tested output contract and preserves the evidence packet", async () => {
-		const { createHash } = await import("node:crypto");
-		const { prepareMakerReview, buildMakerReviewMessage } = await import(
-			"../src"
-		);
-		const {
-			MAKER_REVIEW_MESSAGE_INSTRUCTION,
-			MAKER_REVIEW_OUTPUT_INSTRUCTION,
-		} = await import("../src/graphs/poly-algorithm-evaluation/prompts");
+	it("accepts grounded non-proposals without inventing an investigation", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
 		const review = prepareMakerReview(input);
 		if (review.kind !== "review") throw Error("expected review");
-		const sources = Object.fromEntries(
-			[
-				"quant-mm-research-canon",
-				"quant-proof-checklist",
-				"poly-strategy-index",
-				"market-making-roadmap",
-				"poly-capital-allocation",
-				"planner-source",
-				"matching-work",
-			].map((id) => [id, "synthetic source"]),
-		);
-		const message = buildMakerReviewMessage(review, sources);
-		const prefix = `${MAKER_REVIEW_MESSAGE_INSTRUCTION}\n`;
-		const suffix = MAKER_REVIEW_OUTPUT_INSTRUCTION;
-		expect(message).toBe(
-			prefix + JSON.stringify({ packet: review.packet, sources }) + suffix,
-		);
-		expect(
-			createHash("sha256")
-				.update(MAKER_REVIEW_OUTPUT_INSTRUCTION)
-				.digest("hex"),
-		).toBe("76b5d82ccbeb8889cb4d70af88832fcd3d957017491d1aca5f38d58437bb45a6");
+		const evidenceId = review.packet.patterns[0]?.id;
+		const report = {
+			schemaVersion: 2,
+			verdict: "no_change",
+			evidenceIds: [evidenceId],
+			causeClass: "unchanged-ranking",
+			claim: "The existing priority remains supported by the observed loss.",
+			predictionChecks: [],
+		};
+		for (const verdict of ["no_change", "gap"]) {
+			const result = finishMakerReview(
+				review,
+				JSON.stringify({ ...report, verdict }),
+			);
+			expect(result.verdict).toBe(verdict);
+			expect(result.state.pending).toHaveLength(0);
+		}
+		expect(() =>
+			finishMakerReview(
+				review,
+				JSON.stringify({ ...report, evidenceIds: ["invented"] }),
+			),
+		).toThrow();
+		expect(() =>
+			finishMakerReview(
+				review,
+				JSON.stringify({
+					...report,
+					verdict: "proposal",
+					ranking: rank(evidenceId),
+					evidenceIds: [
+						evidenceId,
+						"quant-mm-research-canon",
+						"quant-proof-checklist",
+						"poly-strategy-index",
+						"market-making-roadmap",
+						"poly-capital-allocation",
+						"planner-source",
+						"matching-work",
+					],
+				}),
+			),
+		).toThrow(/proposal requires investigation details/);
 	});
 	it("accepts a measured proposal and fails closed on lost units or invalid replies", async () => {
 		const { prepareMakerReview, finishMakerReview } = await import("../src");
@@ -897,9 +911,22 @@ describe("maker review v2", () => {
 			throw Error("expected intermediate review");
 		const kept = finishMakerReview(
 			intermediate,
-			JSON.stringify({ ...report, verdict: "gap", causeClass: "unknown" }),
+			JSON.stringify({
+				schemaVersion: 2,
+				verdict: "no_change",
+				causeClass: "original",
+				evidenceIds: [intermediate.packet.patterns[0]?.id],
+				claim:
+					"The original loss remains supported and the priority remains appropriate.",
+				predictionChecks: [],
+			}),
 		);
 		expect(kept.state.pending).toHaveLength(1);
+		expect(kept.state.pending[0]).toMatchObject({ causeClass: "original" });
+		expect(kept.state.predictions).toHaveLength(0);
+		expect(kept.state.lastReview).toMatchObject({
+			dispositions: [{ causeClass: "original", disposition: "keep" }],
+		});
 		for (const changedRow of [
 			{ ...row, version: "v2" },
 			{ ...row, config: null },

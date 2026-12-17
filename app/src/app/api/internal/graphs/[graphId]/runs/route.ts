@@ -234,6 +234,20 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     let runId = providedRunId ?? randomUUID();
     const makerReview = isMakerReview(graphId, input, executionGrantId);
     const inference: MakerInferenceSummary = { calls: [], omitted: 0 };
+    // Early authorization, idempotency and setup exits still carry adapter
+    // evidence. A later maker decision replaces this fallback terminal.
+    let earlyErrorCode: string | undefined;
+    if (makerReview) lifecycle?.setTerminal(({ status: httpStatus, durationMs }) => {
+      const errorCode = earlyErrorCode ?? (httpStatus >= 400 ? `http_${httpStatus}` : undefined);
+      const failed = errorCode !== undefined;
+      logEvent(log, EVENT_NAMES.POLY_MAKER_REVIEW_DECISION, {
+        reqId: ctx.reqId, routeId: "graphs.run.internal", runId, httpStatus,
+        durationMs, status: failed ? "error" : "success",
+        outcome: failed ? "error" : "success", verdict: failed ? "error" : "early_exit",
+        reason: "early_exit", source: "preflight", inference,
+        ...(errorCode ? { errorCode } : {}),
+      });
+    });
     const execution = makerReview
       ? withMakerInferenceEvidence(inference, () => execute(transportKey))
       : execute(transportKey);
@@ -354,6 +368,10 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     if (idempotencyResult.status === "cached") {
       // Already processed - return cached result with original outcome
       const cached = idempotencyResult.request;
+      if (makerReview) {
+        runId = cached.runId;
+        if (!cached.ok) earlyErrorCode = cached.errorCode ?? "internal";
+      }
       // The node execution path is the outcome truth-holder. Reconcile the run
       // ledger before returning so a lost worker response cannot leave a
       // successfully finalized execution_request paired with graph_runs=running.
@@ -685,6 +703,10 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       if (claimResult.status !== "claimed") {
         if (claimResult.status === "cached") {
           const cached = claimResult.request;
+          if (makerReview) {
+            runId = cached.runId;
+            if (!cached.ok) earlyErrorCode = cached.errorCode ?? "internal";
+          }
           await container.graphRunRepository.markRunCompleted(
             SYSTEM_ACTOR,
             cached.runId,

@@ -8,8 +8,10 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 import { processSingleton } from "@/shared/util/process-singleton";
 
 type InferenceEvidence = {
-  stage: "completion" | "provider" | "stream" | "trace";
-  outcome: "success" | "error";
+  stage: "completion" | "provider" | "stream" | "trace" | "adapter";
+  adapter?: "grant" | "execution" | "run" | undefined;
+  fields?: Record<string, string | boolean | null> | undefined;
+  outcome: "success" | "error" | "observed";
   model?: string | undefined;
   durationMs?: number | undefined;
   tokensUsed?: number | undefined;
@@ -67,6 +69,32 @@ export function makerTraceLogger(log: Logger): Logger {
                 traceId: event.traceId,
                 ...(completed ? { traceOutcome: outcome as "success" | "error" | "aborted" | "finalization_lost" } : {})
               })) return;
+          }
+          Reflect.apply(target.info, target, args);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  });
+}
+
+/** Capture only routine INFO from the three composed persistence adapters. */
+export function makerAdapterLogger(log: Logger, adapter: "grant" | "execution" | "run"): Logger {
+  return new Proxy(log, {
+    get(target, property) {
+      if (property === "info") {
+        return (...args: unknown[]) => {
+          const fields = args[0];
+          if (storage.getStore() && fields && typeof fields === "object") {
+            const captured: Record<string, string | boolean | null> = {};
+            for (const key of ["requiredScope", "runId", "traceId", "ok", "errorCode", "status"]) {
+              const value = (fields as Record<string, unknown>)[key];
+              if (typeof value === "string") captured[key] = value.slice(0, 256);
+              else if (typeof value === "boolean" || value === null) captured[key] = value;
+            }
+            captureMakerInference({ stage: "adapter", outcome: "observed", adapter, fields: captured });
+            return;
           }
           Reflect.apply(target.info, target, args);
         };
