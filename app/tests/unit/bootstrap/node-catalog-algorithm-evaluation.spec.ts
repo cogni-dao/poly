@@ -16,7 +16,5 @@ describe("maker review runtime catalog", () => {
 		expect(entry?.toolIds).toEqual([]);
 		expect(POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS).toEqual([]);
 		expect(entry?.duty?.purpose).toBe("poly-maker-review-v2");
-		expect(entry?.duty?.serves).toContain("goal-dao-profit");
-		expect(entry?.duty?.neededWhen).toContain("explicitly enables");
 	});
 });

@@ -22,7 +22,7 @@
  */
 
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import type { AiEvent } from "@cogni/ai-core";
+import { isAiExecutionErrorCode, type AiEvent } from "@cogni/ai-core";
 import { RUN_STREAM_DEFAULT_TTL_SECONDS } from "@cogni/graph-execution-core";
 import { toUserId } from "@cogni/ids";
 import { SYSTEM_ACTOR } from "@cogni/ids/system";
@@ -237,6 +237,8 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     // Early authorization, idempotency and setup exits still carry adapter
     // evidence. A later maker decision replaces this fallback terminal.
     let earlyErrorCode: string | undefined;
+    const makerFailures: string[] = [];
+    const makerFailure = (phase: string) => { if (!makerFailures.includes(phase)) makerFailures.push(phase); };
     if (makerReview) lifecycle?.setTerminal(({ status: httpStatus, durationMs }) => {
       const errorCode = earlyErrorCode ?? (httpStatus >= 400 ? `http_${httpStatus}` : undefined);
       const failed = errorCode !== undefined;
@@ -244,7 +246,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         reqId: ctx.reqId, routeId: "graphs.run.internal", runId, httpStatus,
         durationMs, status: failed ? "error" : "success",
         outcome: failed ? "error" : "success", verdict: failed ? "error" : "early_exit",
-        reason: "early_exit", source: "preflight", inference,
+        reason: "early_exit", source: "preflight", inference, failures: makerFailures,
         ...(errorCode ? { errorCode } : {}),
       });
     });
@@ -253,7 +255,10 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       : execute(transportKey);
     return execution.catch((error: unknown) => {
       // The route wrapper logs thrown errors, including nested causes and SQL parameters.
-      if (makerReview) throw new Error("maker_review_internal_failure");
+      if (makerReview) {
+        makerFailure("unhandled");
+        throw new Error("maker_review_internal_failure");
+      }
       throw error;
     });
 
@@ -450,7 +455,8 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
 
     if (idempotencyResult.status === "mismatch") {
       // Same idempotency key but different payload - reject
-      log.warn(
+      if (makerReview) makerFailure("idempotency_conflict");
+      else log.warn(
         {
           idempotencyKey,
           existingHash: idempotencyResult.existingHash,
@@ -492,22 +498,26 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           ));
       } catch (error) {
         if (isGrantNotFoundError(error)) {
-          log.warn({ executionGrantId }, "Grant not found");
+          if (makerReview) makerFailure("grant_not_found");
+          else log.warn({ executionGrantId }, "Grant not found");
           return NextResponse.json(
             { error: "Grant not found" },
             { status: 403 },
           );
         }
         if (isGrantExpiredError(error)) {
-          log.warn({ executionGrantId }, "Grant expired");
+          if (makerReview) makerFailure("grant_expired");
+          else log.warn({ executionGrantId }, "Grant expired");
           return NextResponse.json({ error: "Grant expired" }, { status: 403 });
         }
         if (isGrantRevokedError(error)) {
-          log.warn({ executionGrantId }, "Grant revoked");
+          if (makerReview) makerFailure("grant_revoked");
+          else log.warn({ executionGrantId }, "Grant revoked");
           return NextResponse.json({ error: "Grant revoked" }, { status: 403 });
         }
         if (isGrantScopeMismatchError(error)) {
-          log.warn({ executionGrantId, graphId }, "Grant scope mismatch");
+          if (makerReview) makerFailure("grant_scope_mismatch");
+          else log.warn({ executionGrantId, graphId }, "Grant scope mismatch");
           return NextResponse.json(
             { error: "Grant scope mismatch" },
             { status: 403 },
@@ -521,7 +531,8 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           grant.billingAccountId,
         );
       if (!billingAccount) {
-        log.error(
+        if (makerReview) makerFailure("billing_account_missing");
+        else log.error(
           { billingAccountId: grant.billingAccountId },
           "Billing account not found",
         );
@@ -605,8 +616,9 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           stateKey,
         );
       } catch (patchErr) {
-        log.warn(
-          { runId, stateKey, ...(makerReview ? {} : { err: patchErr }) },
+        if (makerReview) makerFailure("state_key_patch");
+        else log.warn(
+          { runId, stateKey, err: patchErr },
           "Failed to patch stateKey on graph_runs — non-fatal",
         );
       }
@@ -656,7 +668,8 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           };
         }
       }
-      log.error("Missing required modelRef field");
+      if (makerReview) makerFailure("model_ref_missing");
+      else log.error("Missing required modelRef field");
       return null;
     })();
     if (!modelRef) {
@@ -754,12 +767,13 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     // constructed here, never from caller messages or state keys.
     let maker: Awaited<ReturnType<typeof beginMakerReview>> | undefined;
     let makerTerminalPublished = false;
+    let makerSource: "replay" | "preflight" | "fresh" = "preflight";
     const logMakerDecision = (decision: ReturnType<typeof makerReceiptDecision> | { verdict: "error"; reason: string }, source: "replay" | "preflight" | "fresh", errorCode?: string) => {
       lifecycle?.setTerminal(({ status: httpStatus, durationMs }) => logEvent(log, EVENT_NAMES.POLY_MAKER_REVIEW_DECISION, {
         reqId: ctx.reqId, routeId: "graphs.run.internal", runId, httpStatus,
         durationMs,
-        status: errorCode || httpStatus >= 500 ? "error" : "success", outcome: errorCode || httpStatus >= 500 ? "error" : "success",
-        verdict: decision.verdict, reason: decision.reason, source, inference,
+        status: errorCode || decision.verdict === "error" || httpStatus >= 500 ? "error" : "success", outcome: errorCode || decision.verdict === "error" || httpStatus >= 500 ? "error" : "success",
+        verdict: decision.verdict, reason: decision.reason, source, inference, failures: makerFailures,
         ...(errorCode ? { errorCode } : {}),
       }));
     };
@@ -774,7 +788,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           .catch(() => {
             if (!makerHeartbeatWarningLogged) {
               makerHeartbeatWarningLogged = true;
-              log.warn({ runId }, "Execution lease heartbeat failed");
+              makerFailure("lease_heartbeat");
             }
           });
       }, EXECUTION_HEARTBEAT_MS);
@@ -783,6 +797,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       const publishMakerReceipt = async (receipt: string, success: boolean) => {
         if (!executionGrantId) throw new Error("maker_review_grant_missing");
         await container.executionGrantWorkerPort.validateGrantForGraph(SYSTEM_ACTOR, executionGrantId, graphId);
+        try {
         await persistAssistantThenPublishTerminal({
           runId, ...(stateKey ? { stateKey } : {}), actorUserId,
           accumulatedEvents: [{ type: "assistant_final", content: receipt }],
@@ -793,9 +808,13 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
             await container.runStream.publish(runId, { type: "done" });
             makerTerminalPublished = true;
             try { await container.runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS); }
-            catch { log.warn({ runId }, "Redis expiry after terminal publication failed"); }
+            catch { makerFailure("terminal_expiry"); }
           },
         });
+        } catch (error) {
+          makerFailure(error instanceof TerminalPublicationError ? "terminal_publish" : "assistant_persist");
+          throw error;
+        }
         await container.executionGrantWorkerPort.validateGrantForGraph(SYSTEM_ACTOR, executionGrantId, graphId);
       };
       const completeMakerReceipt = async (receipt: string, source: "replay" | "preflight", ack?: () => Promise<void>) => {
@@ -809,6 +828,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       try {
         maker = await beginMakerReview({ accountId: billingAccountId, userId: actorUserId, runId }, ctx);
         if (maker.kind === "replay") {
+          makerSource = "replay";
           const replay = maker;
           return await completeMakerReceipt(replay.receipt, "replay", replay.ack);
         }
@@ -821,19 +841,19 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         }
       } catch (error) {
         if (makerTerminalPublished) {
-          logMakerDecision({ verdict: "error", reason: "finalization_failed" }, maker?.kind === "replay" ? "replay" : "preflight", "internal");
+          logMakerDecision({ verdict: "error", reason: "finalization_failed" }, makerSource, "internal");
           throw error;
         }
         const failure = makerReviewFailure(error);
         if (!maker) {
           try { await publishMakerReceipt(failure.receipt, false); }
-          catch { log.warn({ runId }, "Maker review gap receipt failed"); }
+          catch { makerFailure("gap_receipt"); }
         }
-        logMakerDecision({ verdict: "error", reason: failure.reason }, "preflight", "internal");
+        logMakerDecision({ verdict: "error", reason: failure.reason }, makerSource, "internal");
         try {
           await container.runStream.publish(runId, { type: "error", error: "internal" });
           await container.runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
-        } catch { log.warn({ runId }, "Maker review error publication failed"); }
+        } catch { makerFailure("error_publish"); }
         await container.executionRequestPort.finalizeRequest(idempotencyKey, failure.request);
         await container.graphRunRepository.markRunCompleted(
           SYSTEM_ACTOR,
@@ -849,7 +869,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       } finally {
         clearInterval(preflightHeartbeat);
         if (maker && maker.kind !== "review") {
-          try { await maker.release(); } catch { log.warn({ runId }, "Maker review lease release failed"); }
+          try { await maker.release(); } catch { makerFailure("lease_release"); }
           maker = undefined;
         }
       }
@@ -880,8 +900,9 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         runId,
       );
     } catch (err) {
-      log.warn(
-        { runId, ...(makerReview ? {} : { err }) },
+      if (makerReview) makerFailure("run_record_read");
+      else log.warn(
+        { runId, err },
         "Run record unreadable; the run's writes carry no run kind",
       );
     }
@@ -965,7 +986,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     } catch (error) {
       if (!makerReview) throw error;
       if (maker?.kind === "review") {
-        try { await maker.release(); } catch { log.warn({ runId }, "Maker review lease release failed"); }
+        try { await maker.release(); } catch { makerFailure("lease_release"); }
       }
       logMakerDecision({ verdict: "error", reason: "graph_setup_failed" }, "fresh", "internal");
       await container.executionRequestPort.finalizeRequest(idempotencyKey, { ok: false, errorCode: "internal" });
@@ -982,7 +1003,8 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         .catch((err) => {
           if (!makerReview || !makerHeartbeatWarningLogged) {
             makerHeartbeatWarningLogged = true;
-            log.warn({ runId, ...(makerReview ? {} : { err }) }, "Execution lease heartbeat failed");
+            if (makerReview) makerFailure("lease_heartbeat");
+            else log.warn({ runId, err }, "Execution lease heartbeat failed");
           }
         });
     }, EXECUTION_HEARTBEAT_MS);
@@ -1008,6 +1030,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     ]);
     const accumulatedEvents: AiEvent[] = [];
     let makerReceipt: string | undefined;
+    let makerFinalError: Awaited<typeof result.final>["error"];
     let acknowledgeMaker: (() => Promise<void>) | undefined;
     try {
       for await (const event of result.stream) {
@@ -1042,8 +1065,12 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       }
 
       if (maker?.kind === "review") {
-        if (!final.ok || typeof final.content !== "string")
+        if (!final.ok) {
+          makerFailure("graph_final");
+          makerFinalError = isAiExecutionErrorCode(final.error) ? final.error : "internal";
           throw new Error("maker_review_invalid_final");
+        }
+        if (typeof final.content !== "string") throw new Error("maker_review_invalid_final");
         if (!executionGrantId) throw new Error("maker_review_grant_missing");
         await container.executionGrantWorkerPort.validateGrantForGraph(
           SYSTEM_ACTOR,
@@ -1098,8 +1125,9 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
               try {
                 await runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
               } catch (expireErr) {
-                log.warn(
-                  { runId, ...(makerReview ? {} : { err: expireErr }) },
+                if (makerReview) makerFailure("terminal_expiry");
+                else log.warn(
+                  { runId, err: expireErr },
                   "Redis expiry after terminal publication failed",
                 );
               }
@@ -1129,7 +1157,8 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
               performance.now() - assistantPersistStartMs,
             );
           }
-          log.error(
+          if (makerReview) makerFailure(terminalError instanceof TerminalPublicationError ? "terminal_publish" : "assistant_persist");
+          else log.error(
             {
               runId,
               stateKey,
@@ -1149,10 +1178,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         try {
           await maker.release();
         } catch {
-          log.warn(
-            { runId },
-            "Maker review lease release failed",
-          );
+          makerFailure("lease_release");
         }
       }
       if (makerTerminalPublished) {
@@ -1160,9 +1186,9 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         clearInterval(heartbeat);
         throw error;
       }
-      const errorCode = isInsufficientCreditsPortError(error)
+      const errorCode = makerFinalError ?? (isInsufficientCreditsPortError(error)
         ? "insufficient_credits"
-        : "internal";
+        : "internal");
 
       if (makerReview) logMakerDecision({ verdict: "error", reason: "graph_execution_failed" }, "fresh", errorCode);
       if (!makerReview) log.warn(
@@ -1178,8 +1204,9 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         });
         await runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
       } catch (publishErr) {
-        log.warn(
-          { runId, ...(makerReview ? {} : { err: publishErr }) },
+        if (makerReview) makerFailure("error_publish");
+        else log.warn(
+          { runId, err: publishErr },
           "Redis error publish failed after graph execution failure",
         );
       }
@@ -1245,7 +1272,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     } finally {
       clearInterval(heartbeat);
       if (maker?.kind === "review") {
-        try { await maker.release(); } catch { log.warn({ runId }, "Maker review lease release failed"); }
+        try { await maker.release(); } catch { makerFailure("lease_release"); }
         maker = undefined;
       }
     }

@@ -90,7 +90,7 @@ const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
   [POLY_ALGORITHM_EVALUATION_GRAPH_NAME]: {
     displayName: "Poly Algorithm Evaluation",
     description:
-      "Review bounded maker settlement evidence for goal-dao-profit and report one private finding or an evidence gap.",
+      "Review bounded maker settlement evidence to uphold a priority, flag a gap, or propose an investigation, without trading or public writes.",
     principal: "node-ai",
     // This duty is described for discovery; activation requires explicit UI opt-in.
     duty: {

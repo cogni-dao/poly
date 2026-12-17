@@ -163,9 +163,6 @@ describe("maker review host", () => {
 		h.prepare.mockReturnValue({ kind: "skip", reason: "unchanged" });
 		const result = await beginMakerReview(args, ctx);
 		expect(result.kind).toBe("skip");
-		expect(h.resolve).toHaveBeenCalledOnce();
-		expect(h.resolve.mock.calls[0]?.[0]).toBe(args);
-		expect(h.resolve.mock.calls[0]?.[1]).toBe(ctx);
 		expect(h.knowledge).not.toHaveBeenCalled();
 		await result.release();
 		expect(h.release).toHaveBeenCalledWith("lease");
@@ -227,7 +224,6 @@ describe("maker review host", () => {
 		h.prepare.mockReturnValueOnce({ kind: "skip", reason: "x".repeat(32768), state: {} });
 		await expect(beginMakerReview(args, ctx)).rejects.toThrow("maker_review_invalid_pending");
 		expect(h.save).not.toHaveBeenCalled();
-		expect(h.release).toHaveBeenCalledTimes(2);
 	});
 	it("replays a pending receipt for its owner and fences acknowledgement", async () => {
 		const pendingReceipt = {

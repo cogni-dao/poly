@@ -227,7 +227,7 @@ export function wrapRouteHandlerWithLogging<TContext = unknown>(
         } catch (error) {
           // Wrapper only catches unhandled errors - route should handle domain errors
           responseStatus = 500;
-          logRequestError(ctx.log, error, "INTERNAL_SERVER_ERROR");
+          if (!terminal) logRequestError(ctx.log, error, "INTERNAL_SERVER_ERROR");
 
           if (unhandledErrorPolicy === "rethrow") {
             throw error;
