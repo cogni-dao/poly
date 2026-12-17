@@ -372,7 +372,11 @@ export async function preparePendingOrderReceipt(deps: {
 		await deps.ledger.updateStatus({
 			client_order_id: row.client_order_id,
 			order_id: marker.orderId,
-			status: row.status,
+			status: isPendingResting(advanced)
+				? advanced.matchedShares !== null
+					? "partial"
+					: "open"
+				: row.status,
 			fill_accounting_pending: advanced,
 		});
 	if (

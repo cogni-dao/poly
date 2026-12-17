@@ -1197,6 +1197,111 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 		expect(trades).toHaveBeenCalledOnce();
 	});
 
+	it("accepts newer partial accounting on a canceled pending order while retaining its increased protection", async () => {
+		const h = await pendingOrder();
+		await h.db
+			.update(polyCopyTradeFills)
+			.set({
+				mode: "live",
+				attributes: {
+					...(await h.read())?.attributes,
+					size_usdc: 7,
+					limit_price: 0.7,
+				},
+			})
+			.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+		const marker: FillAccountingPending = {
+			...h.marker,
+			mode: "live",
+			limitPrice: 0.7,
+			firstPositiveAtMs: 1000,
+			latestMatchedIncreaseAtMs: 2000,
+			nonRestingObservedAtMs: 3000,
+		};
+		await h.ledger.markCanceled({
+			client_order_id: h.clientOrderId,
+			reason: "quote_replaced",
+			fill_accounting_pending: marker,
+		});
+		const trades = vi.fn(async () => {
+			throw new Error("partial receipt must not request zero resolution");
+		});
+		const deps = {
+			ledger: {
+				...h.ledger,
+				listOpenOrPending: async () =>
+					(
+						await h.ledger.listOpenOrPending({ olderThanMs: 0, limit: 10000 })
+					).filter((row) => row.client_order_id === h.clientOrderId),
+			},
+			getOrderForTenant: async () => ({
+				found: {
+					order_id: h.orderId,
+					client_order_id: h.clientOrderId,
+					status: "partial" as const,
+					total_shares: 7,
+					fill_price: 0.6,
+					filled_size_usdc: 4.2,
+					submitted_at: new Date(10000).toISOString(),
+					attributes: { realizedFillSource: "clob_associated_trades" as const },
+				},
+			}),
+			getOrderTradesForTenant: trades,
+			readMarketClosed: async () => false,
+			logger: pino({ enabled: false }),
+			metrics: { incr() {}, observe() {} },
+			notFoundGraceMs: 1,
+			clock: () => new Date(10000),
+		} as unknown as OrderReconcilerDeps;
+		for (let retry = 0; retry < 2; retry++) {
+			await runReconcileOnce(deps);
+			expect(await h.read()).toMatchObject({
+				status: "canceled",
+				shares: "7.00000000",
+				price: "0.60000000",
+				attributes: {
+					filled_size_usdc: 4.2,
+					realized_fill_source: "clob_associated_trades",
+					fill_accounting_pending: {
+						matchedShares: 7,
+						limitPrice: 0.7,
+						firstPositiveAtMs: 1000,
+						latestMatchedIncreaseAtMs: 10000,
+						restingObservedAtMs: 10000,
+					},
+				},
+			});
+			expect(
+				(await h.read())?.attributes?.fill_accounting_resolved,
+			).toBeUndefined();
+			expect(
+				(await h.read())?.attributes?.final_order_observation,
+			).toBeUndefined();
+			const snapshot = await h.ledger.readMakerMarketExposureSnapshot?.({
+				billing_account_id: h.account,
+				created_by_user_id: h.userId,
+				market_id: h.market,
+				mode: "live",
+				orderIds: [h.clientOrderId],
+			});
+			if (snapshot?.status !== "available")
+				throw new Error("partial accounting snapshot unavailable");
+			expect(snapshot.pending).toContainEqual(
+				expect.objectContaining({ matchedShares: 7 }),
+			);
+			expect(snapshot.orderContributions).toContainEqual(
+				expect.objectContaining({
+					clientOrderId: h.clientOrderId,
+					unresolved: true,
+					resolvedPending: null,
+					recordedShares: 7,
+					recordedCostUsdc: 4.2,
+				}),
+			);
+		}
+		expect(trades).not.toHaveBeenCalled();
+	});
+
 	it("resolves an exact unknown marker with gated zero history, projects its completion and suppresses stale retries", async () => {
 		const h = await pendingOrder();
 		await h.db

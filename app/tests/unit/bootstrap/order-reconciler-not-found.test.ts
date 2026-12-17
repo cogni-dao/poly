@@ -1334,13 +1334,16 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 		}));
 		await runReconcileOnce(h.deps);
 		expect(h.updateStatus.mock.calls[0]?.[0]).toMatchObject({
-			status: "canceled",
+			status: "partial",
 			fill_accounting_pending: {
 				matchedShares: 7,
 				latestMatchedIncreaseAtMs: NOW.getTime(),
 			},
 		});
 		expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+			status: "partial",
+			filled_size_usdc: 4.2,
+			fill_price: 0.6,
 			total_shares: 7,
 		});
 		expect(h.updateStatus.mock.calls.at(-1)?.[0]).not.toHaveProperty(
@@ -1652,7 +1655,7 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 					expect(
 						h.updateStatus.mock.calls.every(
 							([update]) =>
-								update.status === "open" &&
+								(update.status === "open" || update.status === "partial") &&
 								update.fill_accounting_resolution === undefined,
 						),
 					).toBe(true);

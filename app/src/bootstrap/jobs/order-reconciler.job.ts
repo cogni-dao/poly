@@ -756,8 +756,9 @@ export async function runReconcileOnce(
 				| "notify_order_changed"
 				| "record_update_metric"
 				| "log_status_updated" = "executor_order_read";
-			const orderReadStartedAtMs = clock().getTime();
+			let orderReadStartedAtMs = 0;
 			try {
+				orderReadStartedAtMs = clock().getTime();
 				const result = await deps.getOrderForTenant(
 					row.billing_account_id,
 					row.order_id,
@@ -866,7 +867,9 @@ export async function runReconcileOnce(
 				reconcileStage = "prepare_status_update";
 				const restingPending = pending !== null && isPendingResting(pending);
 				const newStatus = restingPending
-					? row.status
+					? pending.matchedShares !== null
+						? "partial"
+						: "open"
 					: mapReceiptStatus(receipt.status);
 				const finalObservation = restingPending
 					? undefined
@@ -894,8 +897,7 @@ export async function runReconcileOnce(
 					realizedFillSource !== undefined &&
 					row.attributes?.realized_fill_source !== realizedFillSource;
 				const venueFillRole =
-					realizedFillSource === "clob_associated_trades" &&
-					(newStatus === "filled" || newStatus === "canceled")
+					realizedFillSource === "clob_associated_trades"
 						? extractVenueFillRole(receipt.attributes)
 						: undefined;
 				const currentVenueRole = extractVenueFillRole(row.attributes);
@@ -927,6 +929,7 @@ export async function runReconcileOnce(
 					order_id: row.order_id,
 					status: newStatus,
 					...(pending &&
+					!restingPending &&
 					receipt.total_shares !== undefined &&
 					realizedFillSource === "clob_associated_trades" &&
 					(newStatus === "filled" || newStatus === "canceled")
