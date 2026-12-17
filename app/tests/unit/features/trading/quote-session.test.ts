@@ -2827,6 +2827,7 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 							fill_price: 0.47,
 							total_shares: 2,
 							submitted_at: new Date(0).toISOString(),
+							attributes: { realizedFillSource: "clob_associated_trades" },
 						},
 					};
 				}
@@ -2839,6 +2840,7 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 						fill_price: 0.47,
 						total_shares: 5,
 						submitted_at: new Date(0).toISOString(),
+						attributes: { realizedFillSource: "clob_associated_trades" },
 					},
 				};
 			},
@@ -2866,7 +2868,8 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			),
 		).toBe(true);
 
-		// Terminal filled receipt promotes DB row on hot pool.
+		// Terminal filled receipt promotes DB row on hot pool after newer liveness evidence.
+		h.tick(1);
 		h.fireTimer();
 		await flush();
 		await h.session.idle();
@@ -3677,6 +3680,7 @@ describe("matched maker accounting protection", () => {
 			restarted.updateStatusCalls.some((value) => value.status === "filled"),
 		).toBe(false);
 		terminal = true;
+		restarted.tick(21_000);
 		outcomes["ord-1"] = { status: "canceled" };
 		restarted.fireTimer();
 		await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -4028,7 +4032,20 @@ describe("matched maker accounting protection", () => {
 				expect(
 					h.updateStatusCalls.at(-1)?.fill_accounting_resolution,
 				).toMatchObject({ complete: true, matchedShares: 10000 + delta });
-			else expect(h.updateStatusCalls).toHaveLength(0);
+			else {
+				expect(
+					h.updateStatusCalls.some(
+						(row) =>
+							row.total_shares === 10000 + delta &&
+							row.filled_size_usdc === 3400,
+					),
+				).toBe(true);
+				expect(
+					h.updateStatusCalls.every(
+						(row) => row.fill_accounting_resolution === undefined,
+					),
+				).toBe(true);
+			}
 			await h.session.stop();
 		},
 	);
@@ -4560,6 +4577,7 @@ describe("matched maker accounting protection", () => {
 						filled_size_usdc: shares * 0.36,
 						fill_price: 0.36,
 						submitted_at: new Date(0).toISOString(),
+						attributes: { realizedFillSource: "clob_associated_trades" },
 					},
 				};
 			},
@@ -4580,15 +4598,22 @@ describe("matched maker accounting protection", () => {
 		h.fireTimer();
 		await new Promise<void>((resolve) => setTimeout(resolve, 0));
 		await h.session.idle();
-		expect(h.updateStatusCalls[0]).toMatchObject({
-			status: "canceled",
+		expect(
+			h.updateStatusCalls.find((row) => row.total_shares === 2),
+		).toMatchObject({
+			status: "partial",
+			filled_size_usdc: 0.72,
 			fill_accounting_pending: { matchedShares: 5, quantityConflict: true },
 		});
-		expect(h.updateStatusCalls[0]?.fill_accounting_resolution).toBeUndefined();
+		expect(
+			h.updateStatusCalls.every(
+				(row) => row.fill_accounting_resolution === undefined,
+			),
+		).toBe(true);
 		h.fireTimer();
 		await new Promise<void>((resolve) => setTimeout(resolve, 0));
 		await h.session.idle();
-		expect(h.updateStatusCalls[1]).toMatchObject({
+		expect(h.updateStatusCalls.at(-1)).toMatchObject({
 			status: "filled",
 			fill_accounting_resolution: {
 				matchedShares: 5,
@@ -4739,6 +4764,88 @@ describe("matched maker accounting protection", () => {
 });
 
 describe("pending fill interleavings", () => {
+	it.each([false, true])(
+		"persists successful resting accounting cumulatively across retry (failed first write=%s)",
+		async (failFirstWrite) => {
+			let phase = 0;
+			let rejected = false;
+			const accepted: Record<string, unknown>[] = [];
+			const h = harness({
+				executionMode: "live",
+				decide: () =>
+					decision({
+						signature: String(phase),
+						orders: phase === 0 ? [quote(A, 0.36)] : [quote(B, 0.6)],
+						cancellations:
+							phase > 0
+								? [{ orderId: "ord-1", tokenId: A, reason: "replace" }]
+								: [],
+					}),
+				cancelOutcomes: {
+					"ord-1": { status: "not_canceled", reason: "matched" },
+				},
+				getOrder: async (orderId) => ({
+					found: {
+						order_id: orderId,
+						client_order_id: "ignored",
+						status: "partial",
+						total_shares: 5,
+						fill_price: 0.33,
+						filled_size_usdc: 1.65,
+						submitted_at: new Date(900_000).toISOString(),
+						attributes: {
+							realizedFillSource: "clob_associated_trades",
+							venueFillRole: "maker",
+						},
+					},
+				}),
+				onUpdateStatus: async (row) => {
+					if (row.total_shares === undefined) return;
+					if (failFirstWrite && !rejected) {
+						rejected = true;
+						throw new Error("receipt write failed");
+					}
+					accepted.push(row);
+				},
+			});
+			await h.session.idle();
+			phase = 1;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			h.tick(1);
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			expect(accepted.length).toBeGreaterThan(0);
+			for (const row of accepted)
+				expect(row).toMatchObject({
+					status: "partial",
+					total_shares: 5,
+					filled_size_usdc: 1.65,
+					fill_price: 0.33,
+					realized_fill_source: "clob_associated_trades",
+					venue_fill_role: "maker",
+					fill_accounting_pending: { matchedShares: 5 },
+				});
+			expect(
+				h.updateStatusCalls.every(
+					(row) => row.fill_accounting_resolution === undefined,
+				),
+			).toBe(true);
+			expect(h.session.ownOrders().map((row) => row.orderId)).toContain(
+				"ord-1",
+			);
+			expect(h.intents).toHaveLength(1);
+			expect(h.inputs.at(-1)?.ownFills?.[0]).toMatchObject({
+				shares: 5,
+				costUsdc: 1.65,
+				verifiedShares: 5,
+				verifiedCostUsdc: 1.65,
+			});
+			await h.session.stop();
+		},
+	);
+
 	it.each([undefined, 5])(
 		"protects a live pending hint with %s matched shares after an unconfirmed cancel and retries indexed history while retaining ownership",
 		async (matchedShares) => {

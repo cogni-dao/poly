@@ -1651,6 +1651,84 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		return marker;
 	}
 
+	/** Credit authenticated cumulative execution without claiming order completion. */
+	async function persistPositiveReceipt(
+		target: CancelTarget,
+		receipt: OrderReceipt,
+		marker: FillAccountingPending,
+		status: LedgerStatus = "partial",
+	): Promise<void> {
+		if (receipt.order_id !== target.orderId)
+			throw new Error("order_identity_mismatch");
+
+		const source = receipt.attributes?.realizedFillSource;
+		const realizedSource =
+			deps.executionMode === "paper"
+				? source === "paper_order_receipt" || source === undefined
+					? ("paper_order_receipt" as const)
+					: undefined
+				: source === "clob_associated_trades"
+					? source
+					: undefined;
+		let conflict: unknown;
+		try {
+			if ((receipt.total_shares ?? 0) > 0) {
+				if (
+					!Number.isFinite(receipt.total_shares) ||
+					!Number.isFinite(receipt.filled_size_usdc) ||
+					!(receipt.filled_size_usdc > 0) ||
+					!Number.isFinite(receipt.fill_price) ||
+					!(
+						receipt.fill_price != null &&
+						receipt.fill_price > 0 &&
+						receipt.fill_price <= 1
+					) ||
+					Math.abs(
+						receipt.filled_size_usdc -
+							(receipt.total_shares ?? 0) * (receipt.fill_price ?? 0),
+					) > Math.max(1e-6, receipt.filled_size_usdc * 1e-9) ||
+					!realizedSource
+				)
+					throw new Error("fill_accounting_receipt_invalid");
+				noteFill(target, receipt, "cancel_read");
+			}
+		} catch (error) {
+			conflict = error;
+		}
+		// Durably retain the matched floor even when validation or the fill write fails.
+		await ledger.updateStatus({
+			client_order_id: target.clientOrderId,
+			order_id: target.orderId,
+			status,
+			fill_accounting_pending: marker,
+			hot: true,
+		});
+		if (conflict) throw conflict;
+		if (!(receipt.total_shares != null && receipt.total_shares > 0)) return;
+		if (realizedSource === undefined || receipt.fill_price === undefined)
+			throw new Error("fill_accounting_receipt_invalid");
+		const role =
+			realizedSource === "clob_associated_trades"
+				? extractVenueFillRole(receipt.attributes)
+				: undefined;
+		await ledger.updateStatus({
+			client_order_id: target.clientOrderId,
+			order_id: target.orderId,
+			status,
+			total_shares: receipt.total_shares,
+			filled_size_usdc: receipt.filled_size_usdc,
+			fill_price: receipt.fill_price,
+			...(receipt.fees_usdc !== undefined
+				? { fees_usdc: receipt.fees_usdc }
+				: {}),
+			realized_fill_source: realizedSource,
+			...(role ? { venue_fill_role: role } : {}),
+			fill_accounting_pending: marker,
+			hot: true,
+		});
+		markFillRecorded(target.clientOrderId, false);
+	}
+
 	async function recordRestingObservation(
 		target: CancelTarget,
 		reason: LedgerCancelReason,
@@ -1688,23 +1766,17 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			attempts: previous?.attempts ?? 0,
 		};
 		pendingSettlements.set(target.clientOrderId, entry);
-		let conflict: unknown;
-		try {
-			if (receipt && (receipt.total_shares ?? 0) > 0)
-				noteFill(target, receipt, "cancel_read");
-		} catch (error) {
-			conflict = error;
-		}
-		await ledger.updateStatus({
-			client_order_id: target.clientOrderId,
-			order_id: target.orderId,
-			status,
-			fill_accounting_pending: marker,
-			hot: true,
-		});
+		if (receipt) await persistPositiveReceipt(target, receipt, marker, status);
+		else
+			await ledger.updateStatus({
+				client_order_id: target.clientOrderId,
+				order_id: target.orderId,
+				status,
+				fill_accounting_pending: marker,
+				hot: true,
+			});
 		entry.durable = true;
 		entry.durableMarker = marker;
-		if (conflict) throw conflict;
 	}
 
 	function retainLostCancellation(
@@ -2093,6 +2165,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				},
 				readStartedAtMs,
 			);
+			recovery.durable = false;
+			await persistPositiveReceipt(target, receipt, recovery.marker);
+			recovery.durable = true;
+			recovery.durableMarker = recovery.marker;
+			if (isPendingResting(recovery.marker)) {
+				recovery.confirmedNotResting = false;
+				throw new CancelFailedError(target.orderId);
+			}
 			await ledger.markCanceled({
 				client_order_id: target.clientOrderId,
 				reason,
@@ -2101,6 +2181,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			recovery.durable = true;
 			recovery.durableMarker = recovery.marker;
 			recovery.confirmedNotResting = true;
+		}
+		if (
+			recovery?.marker?.matchedShares != null &&
+			(receipt.total_shares ?? 0) +
+				quantityTolerance(recovery.marker.matchedShares) <
+				recovery.marker.matchedShares
+		) {
+			release();
+			return;
 		}
 		await applyTerminalReceipt(target, receipt, reason, span);
 		release();
@@ -2347,6 +2436,18 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 										readStartedAtMs,
 									);
 									entry.durable = false;
+									await persistPositiveReceipt(
+										entry.target,
+										receipt,
+										entry.marker,
+										"partial",
+									);
+									entry.durable = true;
+									entry.durableMarker = entry.marker;
+									if (isPendingResting(entry.marker)) {
+										entry.confirmedNotResting = false;
+										continue;
+									}
 									await ledger.markCanceled({
 										client_order_id: key,
 										reason: entry.reason,

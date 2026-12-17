@@ -12,6 +12,7 @@ import {
 	parseFillAccountingPending,
 } from "./fill-accounting-pending";
 import { finalCancellationObservation } from "./ledger-lifecycle";
+import { extractVenueFillRole } from "./order-ledger";
 import type {
 	FillAccountingPending,
 	LedgerRow,
@@ -292,11 +293,46 @@ export async function preparePendingOrderReceipt(deps: {
 	clock: () => Date;
 	orderReadStartedAtMs: number;
 	conditionId: string | null;
+	persistPositiveAccounting?: boolean;
 }): Promise<FillAccountingPending | null> {
 	const { row, receipt } = deps;
 	const raw = row.attributes?.fill_accounting_pending;
-	if (raw == null) return null;
-	const marker = parseFillAccountingPending(raw);
+	const positive =
+		typeof receipt.total_shares === "number" &&
+		Number.isFinite(receipt.total_shares) &&
+		receipt.total_shares > 0;
+	if (
+		raw == null &&
+		(!positive || !deps.persistPositiveAccounting || row.mode !== "live")
+	)
+		return null;
+	const tokenId = row.attributes?.token_id;
+	const limit = row.attributes?.limit_price;
+	const marker =
+		raw == null &&
+		row.order_id &&
+		deps.conditionId &&
+		typeof tokenId === "string" &&
+		tokenId.length > 0
+			? ({
+					billingAccountId: row.billing_account_id,
+					mode: row.mode,
+					conditionId: deps.conditionId,
+					tokenId,
+					orderId: row.order_id,
+					clientOrderId: row.client_order_id,
+					matchedShares: null,
+					limitPrice:
+						typeof limit === "number" &&
+						Number.isFinite(limit) &&
+						limit > 0 &&
+						limit <= 1
+							? limit
+							: null,
+					firstPositiveAtMs: null,
+					latestMatchedIncreaseAtMs: null,
+				} satisfies FillAccountingPending)
+			: parseFillAccountingPending(raw);
 	if (
 		!marker ||
 		marker.billingAccountId !== row.billing_account_id ||
@@ -379,13 +415,62 @@ export async function preparePendingOrderReceipt(deps: {
 		await deps.ledger.updateStatus({
 			client_order_id: row.client_order_id,
 			order_id: marker.orderId,
-			status: isPendingResting(advanced)
-				? advanced.matchedShares !== null
+			status:
+				deps.persistPositiveAccounting && shares > 0
 					? "partial"
-					: "open"
-				: row.status,
+					: isPendingResting(advanced)
+						? advanced.matchedShares !== null
+							? "partial"
+							: "open"
+						: row.status,
 			fill_accounting_pending: advanced,
 		});
+	// Positive execution is independent of resting/completion evidence. A
+	// nonterminal write keeps an existing canceled slot and unresolved floor.
+	if (shares > 0 && deps.persistPositiveAccounting) {
+		const source = receipt.attributes?.realizedFillSource;
+		const realizedSource =
+			row.mode === "live"
+				? source === "clob_associated_trades"
+					? source
+					: undefined
+				: source === "paper_order_receipt" || source === undefined
+					? ("paper_order_receipt" as const)
+					: undefined;
+		const price = receipt.fill_price;
+		const cost = receipt.filled_size_usdc;
+		const priorCost = Number(row.attributes?.filled_size_usdc ?? 0);
+		if (
+			!realizedSource ||
+			typeof price !== "number" ||
+			!Number.isFinite(price) ||
+			price <= 0 ||
+			price > 1 ||
+			!Number.isFinite(cost) ||
+			cost <= 0 ||
+			Math.abs(cost - shares * price) > Math.max(1e-6, cost * 1e-9) ||
+			(Number.isFinite(priorCost) && cost < priorCost)
+		)
+			throw new Error("fill_accounting_receipt_invalid");
+		const role =
+			realizedSource === "clob_associated_trades"
+				? extractVenueFillRole(receipt.attributes)
+				: undefined;
+		await deps.ledger.updateStatus({
+			client_order_id: row.client_order_id,
+			order_id: marker.orderId,
+			status: "partial",
+			fill_accounting_pending: advanced,
+			filled_size_usdc: cost,
+			total_shares: shares,
+			fill_price: price,
+			realized_fill_source: realizedSource,
+			...(receipt.fees_usdc === undefined
+				? {}
+				: { fees_usdc: receipt.fees_usdc }),
+			...(role ? { venue_fill_role: role } : {}),
+		});
+	}
 	if (
 		shares <= 0 ||
 		(advanced.matchedShares !== null &&

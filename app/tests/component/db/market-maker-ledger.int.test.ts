@@ -20,6 +20,7 @@ import {
 	runReconcileOnce,
 } from "@/bootstrap/jobs/order-reconciler.job";
 import { measureMarketMakerRisk } from "@/features/algorithms/market-maker/runtime/lane/risk";
+import { recoverMakerOrders } from "@/features/algorithms/market-maker/runtime/maker-stop-recovery";
 import { advanceFillAccountingPending } from "@/features/trading/fill-accounting-pending";
 import { ledgerCountedIntentUsdc } from "@/features/trading/ledger-lifecycle";
 import { createOrderLedger } from "@/features/trading/order-ledger";
@@ -828,6 +829,99 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			});
 		return { ...h, clientOrderId, orderId, marker, read, snapshot };
 	}
+
+	it.each(["partial", "filled"] as const)(
+		"persists authenticated %s receipt while resting ownership keeps stop incomplete",
+		async (status) => {
+			const h = await pendingOrder();
+			await h.db
+				.update(polyCopyTradeFills)
+				.set({ mode: "live" })
+				.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+			const marker: FillAccountingPending = { ...h.marker, mode: "live" };
+			await h.ledger.markCanceled({
+				client_order_id: h.clientOrderId,
+				reason: "quote_replaced",
+				fill_accounting_pending: marker,
+			});
+			const resting = { ...marker, restingObservedAtMs: 5000 };
+			await h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "partial",
+				fill_accounting_pending: resting,
+			});
+			const args = {
+				ledger: h.ledger,
+				billingAccountId: h.account,
+				mode: "live" as const,
+				cancel: async () => ({
+					status: "not_canceled" as const,
+					reason: "still live",
+				}),
+				read: async () => ({
+					found: {
+						client_order_id: h.clientOrderId,
+						order_id: h.orderId,
+						status,
+						filled_size_usdc: 2,
+						total_shares: 5,
+						fill_price: 0.4,
+						submitted_at: new Date(1000).toISOString(),
+						attributes: { realizedFillSource: "clob_associated_trades" },
+					},
+				}),
+				report: vi.fn(),
+				clock: () => new Date(5000),
+			};
+			for (let attempt = 0; attempt < 2; attempt++) {
+				expect(await recoverMakerOrders(args)).toBe(false);
+				expect(await h.read()).toMatchObject({
+					status: "canceled",
+					shares: "5.00000000",
+					attributes: {
+						filled_size_usdc: 2,
+						fill_accounting_pending: {
+							matchedShares: 5,
+							restingObservedAtMs: 5000,
+						},
+					},
+				});
+				expect(
+					await h.tenant.findOpenForMarket({
+						target_id: h.target,
+						market_id: h.market,
+						token_id: "101",
+					}),
+				).toEqual([]);
+				for (const since of [new Date(0), new Date(Date.now() - 60 * 60_000)]) {
+					const exposure = await h.tenant.algorithmExposureSince({
+						algorithm_id: FAMILY,
+						since,
+					});
+					expect(exposure).toHaveLength(1);
+					expect(exposure[0]).toMatchObject({
+						token_id: "101",
+						executed_shares: 5,
+						executed_usdc: 2,
+					});
+					const risk = measureMarketMakerRisk({
+						nightStartMs: since.getTime(),
+						night: exposure,
+						total: exposure,
+						marks: [
+							{
+								conditionId: h.conditionId,
+								closed: false,
+								tokens: [{ tokenId: "101" }, { tokenId: "102" }],
+								outcomePrices: [0.5, 0.5],
+							},
+						],
+					});
+					expect(risk.openCostUsd).toBeCloseTo(2);
+				}
+			}
+		},
+	);
 
 	it.each(["filled", "canceled"] as const)(
 		"projects exact durable %s completion and placement time without releasing an unproven cancel",
