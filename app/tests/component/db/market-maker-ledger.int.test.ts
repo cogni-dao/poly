@@ -1243,8 +1243,9 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 					.set({ status: storedStatus })
 					.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
 			const lookup = () =>
-				h.tenant.findOpenForMarket({
-					algorithm_id: "poly.market-maker.two-sided",
+				h.ledger.findOpenForMakerMarket?.({
+					billing_account_id: h.account,
+					created_by_user_id: h.userId,
 					target_id: h.target,
 					market_id: h.market,
 					token_id: "101",

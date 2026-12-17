@@ -1333,10 +1333,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			placementMeta: Record<string, unknown> | null;
 			executedShares: string | null;
 			executedUsdc: string;
+			pendingMarker: unknown;
 		}>;
 		try {
 			const query = db
 				.select({
+					pendingMarker: sql<unknown>`${polyCopyTradeFills.attributes}->'fill_accounting_pending'`,
 					clientOrderId: polyCopyTradeFills.clientOrderId,
 					fillId: polyCopyTradeFills.fillId,
 					orderId: polyCopyTradeFills.orderId,
@@ -1381,7 +1383,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							? undefined
 							: sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
 						args.algorithm_id === SELF_MANAGED_QUOTE_ALGORITHM_ID
-							? sql`(${restingOrder} OR ${unidentifiedLiveOrder})`
+							? sql`(${restingOrder} OR ${unidentifiedLiveOrder} OR ${pendingFillAccounting})`
 							: restingOrder,
 					),
 				);
@@ -1396,6 +1398,22 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				rows.length > maxOpenRows
 			)
 				throw new Error("open_order_lookup_overflow");
+			// Include pending rows in the bounded read before checking liveness.
+			// Terminal accounting status can coexist with a newer resting observation.
+			if (args.algorithm_id === SELF_MANAGED_QUOTE_ALGORITHM_ID)
+				rows = rows.filter((row) => {
+					if (row.pendingMarker == null) return true;
+					const marker = pendingForRow({
+						...row,
+						attributes: {
+							token_id: row.tokenId,
+							fill_accounting_pending: row.pendingMarker,
+						},
+					});
+					if (!marker || marker.clientOrderId !== row.clientOrderId)
+						throw new Error("fill_accounting_pending_identity_mismatch");
+					return isPendingResting(marker);
+				});
 		} catch (err: unknown) {
 			// Observability sibling to `snapshotStateOnDb` / `hasOpenForMarketImpl`.
 			// Re-throw (don't return `[]`) — the caller would otherwise treat the

@@ -523,15 +523,16 @@ export async function recoverMakerOrders(deps: {
 								marker.clientOrderId !== row.client_order_id)
 						)
 							throw new Error("fill_accounting_pending_identity_mismatch");
-						// A market can have both an adoptable quote and older unresolved fills.
-						// Validate identity first. Terminal rows stay on the settlement path.
+						// A retained terminal status describes accounting. A newer verified
+						// resting observation still needs a fresh order read by the warm session.
 						if (
 							conditionId &&
 							deps.excludeConditionIds?.has(conditionId) &&
-							(row.status === "open" ||
-								row.status === "partial" ||
-								row.status === "pending") &&
-							(!marker || isPendingResting(marker))
+							(marker
+								? isPendingResting(marker)
+								: row.status === "open" ||
+									row.status === "partial" ||
+									row.status === "pending")
 						)
 							continue;
 						const raw = row.attributes?.maker_cancel_ack;
