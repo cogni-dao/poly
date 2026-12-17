@@ -85,16 +85,12 @@ function buildTargetedConditionSet(
 	}
 	const targeted = new Set<string>();
 	const quotingConditions = new Set<string>();
-	let preparedCount = 0;
 
 	for (const item of slate.items) {
-		const cid = item.conditionId.toLowerCase();
 		if (item.stage === "quoting") {
+			const cid = item.conditionId.toLowerCase();
 			targeted.add(cid);
 			quotingConditions.add(cid);
-		} else if (item.stage === "prepared") {
-			targeted.add(cid);
-			preparedCount += 1;
 		}
 	}
 
@@ -108,17 +104,19 @@ function buildTargetedConditionSet(
 		quotingConditions.size,
 		matchedQuotingGroupCount,
 	);
-	let remainingEligibleSlots = Math.max(
-		0,
-		maxTargetedMarkets - activeCount - preparedCount,
-	);
+	let remainingSlots = Math.max(0, maxTargetedMarkets - activeCount);
 
-	if (remainingEligibleSlots > 0) {
-		// Rank eligible upcoming markets by lookahead slate position
-		// (startsAt ASC, then slate rank/score), never global universe rank <= K.
-		const eligibleInLookaheadOrder = slate.items
-			.filter((item) => item.stage === "eligible")
+	if (remainingSlots > 0) {
+		// Target only up to remaining active capacity (`maxMarkets - active`),
+		// preferring `prepared` over `eligible`, then lookahead start/rank/score order.
+		const upcomingInPriorityOrder = slate.items
+			.filter(
+				(item) => item.stage === "prepared" || item.stage === "eligible",
+			)
 			.sort((a, b) => {
+				const aStage = STAGE_RANK[a.stage] ?? 2;
+				const bStage = STAGE_RANK[b.stage] ?? 2;
+				if (aStage !== bStage) return aStage - bStage;
 				const aStart = parseStartsMs(a.startsAt);
 				const bStart = parseStartsMs(b.startsAt);
 				if (aStart !== bStart) return aStart < bStart ? -1 : 1;
@@ -130,10 +128,12 @@ function buildTargetedConditionSet(
 				if (aScore !== bScore) return bScore - aScore;
 				return a.conditionId.localeCompare(b.conditionId);
 			});
-		for (const item of eligibleInLookaheadOrder) {
-			if (remainingEligibleSlots <= 0) break;
-			targeted.add(item.conditionId.toLowerCase());
-			remainingEligibleSlots -= 1;
+		for (const item of upcomingInPriorityOrder) {
+			if (remainingSlots <= 0) break;
+			const cid = item.conditionId.toLowerCase();
+			if (targeted.has(cid)) continue;
+			targeted.add(cid);
+			remainingSlots -= 1;
 		}
 	}
 
