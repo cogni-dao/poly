@@ -57,6 +57,7 @@ export async function recoverRejectedMakerMarket(deps: {
 	conditionId: string;
 	tokens: readonly { tokenId: string }[];
 	current: () => boolean;
+	beforeCancel: () => Promise<void>;
 	executor: {
 		cancelOrderWithOutcome(id: string): Promise<CancelOrderOutcome>;
 		getOrder(id: string): Promise<GetOrderResult>;
@@ -74,12 +75,16 @@ export async function recoverRejectedMakerMarket(deps: {
 	check();
 	const listOpen = deps.executor.listOpenOrders?.bind(deps.executor);
 	const trades = deps.executor.getOrderFillsFromTrades?.bind(deps.executor);
+	let release: Promise<void> | undefined;
 	const complete = await recoverMakerOrders({
 		ledger: deps.ledger,
 		billingAccountId: deps.billingAccountId,
 		mode: deps.mode,
 		onlyMarket: { conditionId: deps.conditionId, tokens: deps.tokens },
 		cancel: async (id) => {
+			check();
+			release ??= deps.beforeCancel();
+			await release;
 			check();
 			return deps.executor.cancelOrderWithOutcome(id);
 		},

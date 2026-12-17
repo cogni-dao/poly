@@ -45,6 +45,7 @@ const conditionId = "0x" + "a".repeat(64),
 		{ tokenId: "1001", outcome: "Cavaliers" },
 		{ tokenId: "1002", outcome: "Heat" },
 	];
+const validId = "0x" + "d".repeat(64);
 const witnessId = "0x" + "e".repeat(64);
 const unknownId = "0x" + "f".repeat(64);
 const terminalResting = scenario === "terminal-resting";
@@ -53,6 +54,7 @@ const simulatedMode = [
 	"unknown",
 	"pending-off",
 	"failed-gamma",
+	"cancel-timeout",
 ].includes(scenario)
 	? "live"
 	: "paper";
@@ -330,7 +332,9 @@ async function main() {
 		return;
 	}
 	const delayed = scenario.startsWith("delayed-");
-	const gammaFailure = scenario === "failed-gamma" && stage === "B";
+	const cancelTimeout = scenario === "cancel-timeout";
+	const gammaFailure =
+		(cancelTimeout || scenario === "failed-gamma") && stage === "B";
 	const warmRisk = scenario === "warm-risk";
 	let offset = 0,
 		rejected = 0;
@@ -463,17 +467,31 @@ async function main() {
 		const saved = (await state.loadState(identity)).find(
 			(r) => r.conditionId === conditionId,
 		);
+		if (cancelTimeout && stage === "C") {
+			assert.equal(saved.phase, "spent");
+			assert.deepEqual(await state.listActiveForRecovery(identity), []);
+			assert.equal(
+				(
+					await sql`select id from sim_orders where receipt->>'status' != 'canceled'`
+				).length,
+				2,
+			);
+			trace("cancel_fenced", { phase: saved.phase, eligible: 0 });
+			seeded = true;
+			return;
+		}
 		seeded = true;
 		assert.equal(
 			saved.phase,
-			stage === "A"
-				? "prepared"
-				: scenario === "interrupted"
-					? "disarmed"
-					: "active",
+			stage === "A" || scenario === "interrupted" ? "prepared" : "active",
 		);
 		if (scenario === "crash" && stage !== "A") {
 			const rows = await state.loadState(identity);
+			if (stage === "B") {
+				const valid = rows.find((r) => r.conditionId === validId);
+				assert.equal(valid?.phase, "prepared");
+				assert(valid.armedAtMs);
+			}
 			const priorWitness = rows.find((r) => r.conditionId === witnessId);
 			assert.equal(priorWitness?.phase, "disarmed");
 			assert.equal(priorWitness.armedAtMs, null);
@@ -560,8 +578,14 @@ async function main() {
 				return { found: row.receipt };
 			},
 			async cancelOrderWithOutcome(id) {
+				if (gammaFailure) {
+					const [intent] =
+						await sql`select pending from poly_maker_revocations`;
+					assert.deepEqual(intent.pending, [conditionId]);
+				}
 				cancels++;
 				trace("cancel", { id, changed });
+				if (cancelTimeout && stage === "B") await pause();
 				if (
 					!changed &&
 					!gammaFailure &&
@@ -797,10 +821,11 @@ async function main() {
 				configHash: identity.configHash,
 				plannerDigest: identity.plannerDigest,
 				initialDesiredEnabled: true,
-				cancelMarketOrders: async (id, legs, current) => {
+				cancelMarketOrders: async (id, legs, current, beforeCancel) => {
 					if (gammaFailure) {
 						try {
 							await recoverRejectedMakerMarket({
+								beforeCancel,
 								ledger,
 								billingAccountId: key.billingAccountId,
 								mode: simulatedMode,
@@ -945,6 +970,24 @@ async function main() {
 	}
 	await until(() => seeded, "boot");
 	if (stage !== "A") assert(standby);
+	if (cancelTimeout && stage === "C") {
+		await elector.stop();
+		return;
+	}
+	if (cancelTimeout && stage === "B") {
+		await until(() => waiting, "cancel in flight");
+		signal("B.ready");
+		await until(
+			() => seen("A.checked") && seen("C.standby"),
+			"successor waiting",
+		);
+		void elector.stop().catch(() => {});
+		await until(() => !leader, "demotion");
+		await wait(5100);
+		assert(!drained && cancels > 0 && places === 0);
+		trace("cancel_outstanding", { cancels, drained });
+		process.exit(0);
+	}
 	if (gammaFailure) {
 		await until(() => rejected || job, "warm Gamma verdict");
 		assert(!job, "a cached game cannot replace the failed latest Gamma read");
@@ -1422,6 +1465,14 @@ async function main() {
 				phase: "prepared",
 				enteredAtMs: null,
 			});
+			await state.upsertCondition({
+				...live,
+				conditionId: validId,
+				phase: "prepared",
+				enteredAtMs: null,
+				eventId: "valid",
+				eventSlug: "nba-valid",
+			});
 			const held = await sql.reserve();
 			await held`begin`;
 			await held`select * from poly_maker_runtime_state where condition_id = ${unknownId} for update`;
@@ -1434,16 +1485,15 @@ async function main() {
 				}),
 				(e) => [e.code, e.cause?.code].includes("55P03"),
 			);
+			// A disarm need not wait for the other market's snapshot retry.
+			await state.beginRelease(identity, witnessId);
 			const [queue] = await sql`select pending from poly_maker_revocations`;
-			assert.deepEqual(queue.pending, [unknownId]);
-			// The serial snapshot writer is stuck on the other market.
-			// Lose the process before the queued disarm can issue any SQL.
+			assert.deepEqual(queue.pending, [unknownId, witnessId]);
 			const [witness] =
 				await sql`select phase, armed_at_ms from poly_maker_runtime_state where condition_id = ${witnessId}`;
 			assert.equal(witness.phase, "prepared");
 			assert(witness.armed_at_ms);
-			assert(!queue.pending.includes(witnessId));
-			trace("queued_disarm_lost", { conditionId: witnessId });
+			trace("queued_disarm_revoked", { conditionId: witnessId });
 			trace("crash_with_blocked_release", {
 				revoked: unknownId,
 				preserved: conditionId,

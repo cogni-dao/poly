@@ -22,7 +22,9 @@ container startup, a live game, real CLOB reconciliation, or deployment.
   A second active market has a committed release intent and a locked snapshot.
   Both successors must refuse that market and adopt the original two orders.
   A third market loses readiness while the write is blocked. Its pregame
-  permission cannot transfer after a crash. A clean drain preserves it.
+  permission cannot transfer after a crash. An unrelated valid witness survives.
+- `cancel-timeout` loses a writer with a rejected-market cancellation outstanding
+  beyond five seconds. Its successor must leave both orders for stop recovery.
 - `partial` injects one cumulative two-share fill and verifies a single ledger
   contribution after each takeover.
 - `terminal-resting` starts with a stored cancellation and newer resting evidence.

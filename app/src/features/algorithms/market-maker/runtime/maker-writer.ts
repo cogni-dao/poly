@@ -72,20 +72,13 @@ export function createMakerWriter(
           where c.billing_account_id = e.account and c.environment = ${environment}
             and c.algorithm_id = 'poly.market-maker.two-sided'
             and c.maker_writer_id is not distinct from e.prior
-          returning c.billing_account_id, e.prior`,
+          returning c.billing_account_id`,
 						(rows) => {
 							// Claim the release queue in the same transaction. An old
 							// writer either committed its intent before this lock or
 							// loses the writer comparison when the lock is released.
 							if (!rows.length) return;
 							const accounts = rows.map((row) => row.billing_account_id);
-							// A drained writer certifies all queued disarms. On an
-							// abrupt exit, a prepared-only witness may have lost
-							// readiness behind any earlier write. Require fresh
-							// pregame qualification. Active recovery is independent.
-							const interrupted = rows
-								.filter((row) => row.prior != null)
-								.map((row) => row.billing_account_id);
 							return [
 								sql`with claimed as (
                                 insert into poly_maker_revocations (billing_account_id, environment, algorithm_id, writer_id, pending)
@@ -102,10 +95,7 @@ export function createMakerWriter(
                               updated_at = now()
                             from claimed c where s.billing_account_id = c.billing_account_id
                               and s.environment = c.environment and s.algorithm_id = c.algorithm_id
-                              and s.phase in ('active','prepared')
-                              and (s.condition_id = any(c.pending)
-                                or (s.phase = 'prepared' and s.expires_at > now() and s.billing_account_id in
-                                    (select jsonb_array_elements_text(${JSON.stringify(interrupted)}::jsonb))))`,
+                              and s.phase in ('active','prepared') and s.condition_id = any(c.pending)`,
 								sql`update poly_maker_revocations set pending = '{}'::text[]
                                 where environment = ${environment} and writer_id = ${id}::uuid and cardinality(pending) > 0
                                 and billing_account_id in (select jsonb_array_elements_text(${JSON.stringify(accounts)}::jsonb))`,

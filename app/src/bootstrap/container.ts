@@ -3322,8 +3322,14 @@ function createContainer(): Container {
 							initialDesiredEnabled: control.desiredEnabled,
 							leaderEpoch: epoch,
 							buildSha: revision,
-							cancelMarketOrders: (conditionId, tokens, currentLane) =>
+							cancelMarketOrders: (
+								conditionId,
+								tokens,
+								currentLane,
+								beforeCancel,
+							) =>
 								laneModule.recoverRejectedMakerMarket({
+									beforeCancel,
 									ledger: orderLedger,
 									billingAccountId,
 									mode: laneVenue,

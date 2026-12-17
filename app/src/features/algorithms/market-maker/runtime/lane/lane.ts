@@ -251,6 +251,7 @@ export interface MarketMakerLaneDeps {
 		conditionId: string,
 		tokens: readonly { tokenId: string }[],
 		current: () => boolean,
+		beforeCancel: () => Promise<void>,
 	) => Promise<void>;
 	/** Captures the admitted leader/control revision at the transition. */
 	readonly captureExecution?: () => (() => boolean) | null;
@@ -1245,6 +1246,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	// Reserve room for every observed slot before preparing another witness.
 	const CONDITION_WRITE_LIMIT = 200;
 	type ConditionWrite = {
+		disarm?: { row: MakerRuntimeConditionStateWrite; intent: Promise<void> };
 		row: MakerRuntimeConditionStateWrite;
 		sequence: number;
 		failures: number;
@@ -1287,6 +1289,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						});
 						if (clearActiveWrite === clear) clearActiveWrite = null;
 					} else if (next) {
+						// Do not let a coalesced re-arm overtake its revocation.
+						// A failed early intent is retried by the regular disarm upsert.
+						if (next.disarm) {
+							await next.disarm.intent;
+							if (
+								next.row.phase === "prepared" ||
+								next.row.phase === "active"
+							) {
+								await store.upsertCondition(next.disarm.row);
+							}
+							delete next.disarm;
+						}
 						await store.upsertCondition(next.row);
 						if (dirtyConditions.get(next.row.conditionId) === next)
 							dirtyConditions.delete(next.row.conditionId);
@@ -1349,18 +1363,46 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			riskStopReason = "runtime_state_overflow";
 			return;
 		}
-		dirtyConditions.set(entry.conditionId, {
-			row: {
-				...entry,
-				...controlKey,
-				controlRevision: activeControlRevision,
-				configHash: deps.configHash,
-				plannerDigest: deps.plannerDigest,
-			},
+		const row = {
+			...entry,
+			...controlKey,
+			controlRevision: activeControlRevision,
+			configHash: deps.configHash,
+			plannerDigest: deps.plannerDigest,
+		};
+		const item: ConditionWrite = {
+			row,
 			sequence: ++conditionSequence,
 			failures: 0,
 			retryAtMs: 0,
-		});
+		};
+		const prior = dirtyConditions.get(entry.conditionId)?.disarm;
+		if (prior) item.disarm = prior;
+		else if (
+			entry.phase === "disarmed" &&
+			(conditionWriter || dirtyConditions.size) &&
+			deps.stateStore.beginRelease
+		) {
+			// Snapshot writes are ordered and may be waiting on an unrelated
+			// lock. Revoke this witness independently. At most one outstanding
+			// intent per dirty condition, retained over coalesced observations.
+			const intent = deps.stateStore
+				.beginRelease(row, row.conditionId)
+				.catch((error: unknown) => {
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "runtime_state_persist_failed",
+							condition_id: row.conditionId,
+							errorCode: errorName(error),
+						},
+						"maker disarm intent failed; retrying with snapshot",
+					);
+				});
+			item.disarm = { row, intent };
+			trackPersist(intent);
+		}
+		dirtyConditions.set(entry.conditionId, item);
 		void flushConditions();
 	};
 	const clearPersistedActive = () => {
@@ -3534,6 +3576,23 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					row.conditionId,
 					row.tokens,
 					current,
+					async () => {
+						// Reads may finish after a drain. Commit only at the first
+						// actual cancel, before any request can reach the venue.
+						if (!current()) throw new Error("maker_stop_superseded");
+						if (
+							deps.stateStore?.beginRelease &&
+							activeControlRevision !== undefined
+						) {
+							await deps.stateStore.beginRelease(
+								{ ...controlKey, controlRevision: activeControlRevision },
+								row.conditionId,
+							);
+						}
+						if (!current()) throw new Error("maker_stop_superseded");
+						// A retry in this process must finish cleanup, never re-adopt.
+						pendingWarmActive.set(row.conditionId, { ...row, armedAtMs: null });
+					},
 				);
 				finishing.add(cleanup);
 				try {

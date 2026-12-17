@@ -2127,6 +2127,52 @@ describe("market-maker slate (task.1791071066)", () => {
 				await restart.lane.stop("handover");
 			});
 
+			it("revokes the next witness while a different disarm snapshot is blocked", async () => {
+				const durable = warmState("empty");
+				const prepared = new Set<string>();
+				const revoked = new Set<string>();
+				let blocked: string | undefined;
+				let unlock = () => {};
+				const wait = new Promise<void>((resolve) => {
+					unlock = resolve;
+				});
+				const h = slateLane({
+					maxMarkets: 2,
+					live: games.slice(0, 2),
+					controlRevision: 27,
+					stateStore: {
+						...durable.store,
+						beginRelease: async (_, id) => {
+							revoked.add(id);
+						},
+						upsertCondition: async (row) => {
+							if (row.phase === "prepared") prepared.add(row.conditionId);
+							if (row.phase === "disarmed") {
+								if (!blocked) {
+									blocked = row.conditionId;
+									await wait;
+								}
+								prepared.delete(row.conditionId);
+							}
+						},
+					},
+				});
+				await h.prepare();
+				expect(prepared.size).toBe(2);
+				h.scenario.empty = true;
+				await h.run();
+				try {
+					expect(blocked).toBeDefined();
+					expect(revoked).toEqual(
+						new Set([...prepared].filter((id) => id !== blocked)),
+					);
+				} finally {
+					unlock();
+					await h.lane.stop("handover");
+				}
+				expect(prepared.size).toBe(0);
+			});
+
 			it.each(["disarmed", "spent"] as const)(
 				"retries a failed %s transition before handover and cannot resurrect the old permission",
 				async (phase) => {
