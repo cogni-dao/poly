@@ -104,6 +104,15 @@ const predictionSchema = z
 				observationId: z.string(),
 				patternId: z.string(),
 				netUsdc: decimal,
+				cohortHash: z
+					.string()
+					.regex(/^[a-f0-9]{64}$/)
+					.optional(),
+				cohortCount: z.number().int().positive().max(512).optional(),
+				coverageHash: z
+					.string()
+					.regex(/^[a-f0-9]{64}$/)
+					.optional(),
 				causeClass: z
 					.string()
 					.regex(/^[a-z0-9-]{1,64}$/)
@@ -191,7 +200,15 @@ export type MakerReview = {
 			pairedNetUsdc: string | null;
 			residualNetUsdc: string | null;
 		}>;
-		predictions: State["predictions"];
+		predictions: Array<
+			Omit<State["predictions"][number], "baseline"> & {
+				baseline?: Omit<
+					NonNullable<State["predictions"][number]["baseline"]>,
+					"cohortHash" | "cohortCount" | "coverageHash"
+				>;
+				comparable: boolean;
+			}
+		>;
 		incumbent: ReturnType<typeof incumbentEvidence>;
 		now: string;
 	};
@@ -203,6 +220,8 @@ export type MakerReview = {
 			comparable: boolean;
 		}
 	>;
+	priorPatternMembers: NonNullable<State["patternMembers"]>;
+	patternCoverage: Record<string, string>;
 };
 
 // Prior model output is untrusted. Project only bounded decision fields from the
@@ -244,7 +263,7 @@ export function prepareMakerReview(input: {
 }):
 	| MakerReview
 	| { kind: "skip"; reason: string; state?: MakerReviewState }
-	| { kind: "gap"; reason: string } {
+	| { kind: "gap"; reason: string; state?: MakerReviewState } {
 	const parsed = z.array(rowSchema).max(512).safeParse(input.rows);
 	const previous =
 		input.previous == null
@@ -327,7 +346,15 @@ export function prepareMakerReview(input: {
 		(p) =>
 			p.status === "pending" && Date.parse(p.dueAt) <= Date.parse(input.now),
 	);
+	const hasValidGroup = rows.some(
+		(r) => !!r.version && !!r.config && r.plannerDigest === input.plannerDigest,
+	);
 	if (!changed && !due) {
+		if (!hasValidGroup && rows.length > 0)
+			return {
+				kind: "gap",
+				reason: "no comparable conditions with matching planner digest",
+			};
 		return disappeared.length ||
 			resolutionChanged ||
 			previous.data.windowStart !== input.windowStart
@@ -365,6 +392,20 @@ export function prepareMakerReview(input: {
 		[...groups.entries()].map(([key, group]) => [
 			`pattern-${hash(key).slice(0, 16)}`,
 			group.map((r) => hash(r.conditionId)),
+		]),
+	);
+	const patternCoverage = Object.fromEntries(
+		[...groups.entries()].map(([key, group]) => [
+			`pattern-${hash(key).slice(0, 16)}`,
+			hash(
+				group
+					.map((r) => [
+						hash(r.conditionId),
+						r.pairedNetUsdc !== null,
+						r.residualNetUsdc !== null,
+					])
+					.sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+			),
 		]),
 	);
 	const allPatterns = [...groups.entries()]
@@ -447,11 +488,46 @@ export function prepareMakerReview(input: {
 			};
 		},
 	);
-	if (!patterns.length)
+	if (!patterns.length) {
+		let invalidated = false;
+		const pending = previous.data.pending.filter((value) => {
+			if (!value || typeof value !== "object" || Array.isArray(value))
+				return true;
+			const entry = value as Record<string, unknown>;
+			const ids = Array.isArray(entry.evidenceIds) ? entry.evidenceIds : [];
+			const support =
+				entry.support &&
+				typeof entry.support === "object" &&
+				!Array.isArray(entry.support)
+					? (entry.support as Record<string, unknown>)
+					: (previous.data.patternMembers ?? {});
+			const moved = ids.some(
+				(id) =>
+					typeof id === "string" &&
+					Array.isArray(support[id]) &&
+					(support[id] as unknown[]).some(
+						(member) => typeof member === "string" && currentIds.has(member),
+					),
+			);
+			if (moved) invalidated = true;
+			return !moved;
+		});
 		return {
 			kind: "gap",
 			reason: "no comparable conditions with matching planner digest",
+			...(invalidated
+				? {
+						state: {
+							...previous.data,
+							pending,
+							fingerprints,
+							resolvedAtByCondition,
+							windowStart: input.windowStart,
+						},
+					}
+				: {}),
 		};
+	}
 	const pendingDue = previous.data.predictions.filter(
 		(p) =>
 			p.status === "pending" && Date.parse(p.dueAt) <= Date.parse(input.now),
@@ -463,6 +539,27 @@ export function prepareMakerReview(input: {
 		unresolvedDue.length && pendingDue.length >= 4
 			? [...pendingDue.slice(0, 3), ...unresolvedDue.slice(0, 1)]
 			: [...pendingDue, ...unresolvedDue].slice(0, 4);
+	const predictionPacket = selectedPredictions.map(
+		({ baseline, ...prediction }) => {
+			const members = baseline && patternMembers[baseline.patternId];
+			const comparable =
+				!!members &&
+				!!baseline?.cohortHash &&
+				!!baseline.coverageHash &&
+				baseline.coverageHash === patternCoverage[baseline.patternId] &&
+				baseline.cohortCount === members.length &&
+				hash([...members].sort()) === baseline.cohortHash &&
+				patterns.some((p) => p.id === baseline.patternId);
+			if (!baseline) return { ...prediction, comparable };
+			const {
+				cohortHash: _hash,
+				cohortCount: _count,
+				coverageHash: _coverage,
+				...publicBaseline
+			} = baseline;
+			return { ...prediction, baseline: publicBaseline, comparable };
+		},
+	);
 	return {
 		kind: "review",
 		packet: {
@@ -479,7 +576,7 @@ export function prepareMakerReview(input: {
 			},
 			patterns,
 			incumbent: incumbentEvidence(previous.data.pending),
-			predictions: selectedPredictions,
+			predictions: predictionPacket,
 			now: input.now,
 		},
 		state: {
@@ -490,6 +587,8 @@ export function prepareMakerReview(input: {
 			patternMembers,
 		},
 		comparablePatterns,
+		priorPatternMembers: previous.data.patternMembers ?? {},
+		patternCoverage,
 	};
 }
 
@@ -591,7 +690,8 @@ export function finishMakerReview(
 		const prediction = due.find((p) => p.test === check.test);
 		if (
 			check.status !== "unresolved" &&
-			(!prediction?.baseline ||
+			(!prediction?.comparable ||
+				!prediction.baseline ||
 				!review.packet.patterns.some(
 					(p) =>
 						p.id === prediction.baseline?.patternId &&
@@ -673,10 +773,34 @@ export function finishMakerReview(
 						current.counterexamples <= 0)
 				);
 			});
+		const support =
+			entry.support &&
+			typeof entry.support === "object" &&
+			!Array.isArray(entry.support)
+				? (entry.support as Record<string, unknown>)
+				: Object.fromEntries(
+						ids
+							.filter(
+								(id): id is string =>
+									typeof id === "string" && !!review.priorPatternMembers[id],
+							)
+							.map((id) => [id, review.priorPatternMembers[id]]),
+					);
+		const lineageChanged = qualifying.some((p) => {
+			const members = support[p.id];
+			if (!Array.isArray(members)) return false;
+			const current = new Set(review.state.patternMembers?.[p.id] ?? []);
+			return members.some(
+				(member) =>
+					typeof member === "string" &&
+					member in review.state.fingerprints &&
+					!current.has(member),
+			);
+		});
 		const replaced = report.verdict === "proposal" && sameCause(value);
 		const disposition = replaced
 			? "revise"
-			: matched.length || corrected
+			: matched.length || corrected || lineageChanged
 				? "abandon"
 				: "keep";
 		dispositions.push({
@@ -688,6 +812,7 @@ export function finishMakerReview(
 		return [
 			{
 				...entry,
+				support,
 				patterns: oldPatterns.map((p) => {
 					const current = review.comparablePatterns.find(
 						(v) => v.id === p?.id && v.comparable,
@@ -705,6 +830,11 @@ export function finishMakerReview(
 	) {
 		const replacement = {
 			...report,
+			support: Object.fromEntries(
+				report.evidenceIds
+					.filter((id) => review.state.patternMembers?.[id])
+					.map((id) => [id, review.state.patternMembers?.[id]]),
+			),
 			observationId: review.packet.observationId,
 			patterns: review.packet.patterns,
 		};
@@ -809,6 +939,13 @@ export function finishMakerReview(
 						observationId: review.packet.observationId,
 						patternId: citedPattern.id,
 						netUsdc: citedPattern.netUsdc,
+						cohortHash: hash(
+							[
+								...(review.state.patternMembers?.[citedPattern.id] ?? []),
+							].sort(),
+						),
+						cohortCount: review.state.patternMembers?.[citedPattern.id]?.length,
+						coverageHash: review.patternCoverage[citedPattern.id],
 						...(report.verdict === "proposal" && !queueFull
 							? { causeClass: report.causeClass }
 							: {}),

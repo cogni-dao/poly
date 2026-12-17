@@ -740,6 +740,73 @@ describe("maker review v2", () => {
 			nextMeasurement: "next",
 		};
 		const initial = finishMakerReview(first, JSON.stringify(report));
+		const unrelated = { causeClass: "unrelated", evidenceIds: ["other"] };
+		const noGroups = input.rows.map((r) => ({ ...r, version: null }));
+		const missing = prepareMakerReview({
+			...input,
+			previous: {
+				...initial.state,
+				pending: [...initial.state.pending, unrelated],
+			},
+			rows: noGroups,
+		});
+		expect(missing.kind).toBe("gap");
+		if (missing.kind !== "gap" || !missing.state)
+			throw Error("expected persisted invalidation");
+		expect(missing.state.pending).toEqual([unrelated]);
+		expect(missing.state.predictions).toEqual(initial.state.predictions);
+		expect(
+			prepareMakerReview({ ...input, previous: missing.state, rows: noGroups })
+				.kind,
+		).toBe("gap");
+		const expired = prepareMakerReview({
+			...input,
+			previous: initial.state,
+			rows: [],
+			windowStart: "2025-12-31T00:00:00.000000Z",
+		});
+		expect(expired.kind).toBe("skip");
+		const extra = {
+			...row,
+			conditionId: "unrelated",
+			config: "other",
+			netUsdc: "-1",
+		};
+		const intermediate = prepareMakerReview({
+			...input,
+			previous: initial.state,
+			rows: [...input.rows, extra],
+			observationId: "intermediate",
+		});
+		if (intermediate.kind !== "review")
+			throw Error("expected intermediate review");
+		const kept = finishMakerReview(
+			intermediate,
+			JSON.stringify({ ...report, verdict: "gap", causeClass: "unknown" }),
+		);
+		expect(kept.state.pending).toHaveLength(1);
+		for (const changedRow of [
+			{ ...row, version: "v2" },
+			{ ...row, config: null },
+			{ ...row, plannerDigest: "other" },
+		]) {
+			const moved = prepareMakerReview({
+				...input,
+				previous: kept.state,
+				rows: [changedRow, input.rows[1], extra],
+				observationId: "lineage-correction",
+			});
+			if (moved.kind !== "review") throw Error("expected lineage review");
+			const assessment = {
+				...report,
+				verdict: "gap",
+				causeClass: "unknown",
+				evidenceIds: [moved.packet.patterns[0]?.id],
+			};
+			expect(
+				finishMakerReview(moved, JSON.stringify(assessment)).state.pending,
+			).toHaveLength(0);
+		}
 		const corrected = prepareMakerReview({
 			...input,
 			previous: initial.state,
@@ -759,10 +826,10 @@ describe("maker review v2", () => {
 		expect(result.state.lastReview).toMatchObject({
 			dispositions: [{ causeClass: "original", disposition: "abandon" }],
 		});
-		const missing = { ...corrected, comparablePatterns: [] };
+		const missingPattern = { ...corrected, comparablePatterns: [] };
 		expect(
 			finishMakerReview(
-				missing,
+				missingPattern,
 				JSON.stringify({ ...report, verdict: "gap", causeClass: "unknown" }),
 			).state.pending,
 		).toHaveLength(1);
@@ -876,6 +943,42 @@ describe("maker review v2", () => {
 			},
 		};
 		const initial = finishMakerReview(first, JSON.stringify(report));
+		const expired = prepareMakerReview({
+			...input,
+			previous: initial.state,
+			rows: [row],
+			windowStart: "2025-12-30T00:00:00.000000Z",
+			now: "2026-01-02T00:00:00.000Z",
+		});
+		if (expired.kind !== "review") throw Error("expected due review");
+		expect(expired.packet.predictions[0]?.comparable).toBe(false);
+		expect(JSON.stringify(expired.packet)).not.toContain("cohortHash");
+		expect(() =>
+			finishMakerReview(
+				expired,
+				JSON.stringify({
+					...report,
+					verdict: "gap",
+					prediction: undefined,
+					predictionChecks: [
+						{ test: "original test", status: "refuted", evidenceIds: [id] },
+					],
+				}),
+			),
+		).toThrow(/comparable/);
+		for (const rows of [
+			[{ ...row, pairedNetUsdc: null }, input.rows[1]],
+			[...input.rows, { ...row, conditionId: "new-member" }],
+		]) {
+			const changed = prepareMakerReview({
+				...input,
+				previous: initial.state,
+				rows,
+				now: "2026-01-02T00:00:00.000Z",
+			});
+			if (changed.kind !== "review") throw Error("expected due review");
+			expect(changed.packet.predictions[0]?.comparable).toBe(false);
+		}
 		const other = {
 			...(initial.state.pending[0] as object),
 			causeClass: "other",

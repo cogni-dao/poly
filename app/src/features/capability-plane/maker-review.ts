@@ -329,11 +329,11 @@ export async function beginMakerReview(
 			observationId: obs.id,
 			windowStart: obs.window.start,
 		});
-		if (review.kind === "skip" && review.state) {
+		if ((review.kind === "skip" || review.kind === "gap") && "state" in review && review.state) {
 			const receipt = serializeReceipt({
 				schemaVersion: 2,
 				runId: args.runId,
-				verdict: "no_change",
+				verdict: review.kind === "gap" ? "gap" : "no_change",
 				reason: review.reason,
 				observationId: obs.id,
 				queueFull: review.state.queueFull === true,

@@ -321,6 +321,38 @@ describe("maker review host", () => {
 		await result.ack();
 		expect(h.save).toHaveBeenLastCalledWith("lease", state);
 	});
+	it("checkpoints and replays a gap that retires corrected findings", async () => {
+		const state = { version: 2, pending: [], predictions: [] };
+		const reason = "no comparable conditions with matching planner digest";
+		h.prepare.mockReturnValueOnce({ kind: "gap", reason, state });
+		const result = await beginMakerReview(args, ctx);
+		if (result.kind !== "replay") throw Error("expected durable receipt");
+		expect(makerReceiptDecision(result.receipt)).toEqual({
+			verdict: "gap",
+			reason: "no_comparable_conditions",
+		});
+		expect(h.save).toHaveBeenCalledWith("lease", {
+			...state,
+			pendingReceipt: { runId: args.runId, userId: args.userId, receipt: result.receipt },
+		});
+		h.claim.mockResolvedValueOnce({
+			token: "lease",
+			state: { ...state, pendingReceipt: { runId: args.runId, userId: args.userId, receipt: result.receipt } },
+		});
+		const replay = await beginMakerReview(args, ctx);
+		if (replay.kind !== "replay") throw Error("expected replay");
+		expect(replay.receipt).toBe(result.receipt);
+		await replay.ack();
+		expect(h.save).toHaveBeenLastCalledWith("lease", state);
+		await replay.release();
+	});
+	it("does not checkpoint a gap without state", async () => {
+		h.prepare.mockReturnValueOnce({ kind: "gap", reason: "invalid evidence or prior state" });
+		const result = await beginMakerReview(args, ctx);
+		expect(result.kind).toBe("gap");
+		expect(h.save).not.toHaveBeenCalled();
+		await result.release();
+	});
 });
 
 describe("maker receipt telemetry", () => {
