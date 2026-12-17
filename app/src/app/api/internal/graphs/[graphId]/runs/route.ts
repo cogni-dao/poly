@@ -151,8 +151,13 @@ interface RouteParams {
  * - 422: Idempotency conflict (hash mismatch)
  */
 export const POST = wrapRouteHandlerWithLogging<RouteParams>(
-  { routeId: "graphs.run.internal", auth: { mode: "none" } },
-  async (ctx, request, _sessionUser, routeParams) => {
+  {
+    routeId: "graphs.run.internal",
+    auth: { mode: "none" },
+    deferredLifecycle: async (context) =>
+      (await (context as RouteParams | undefined)?.params)?.graphId === "langgraph:poly-algorithm-evaluation",
+  },
+  async (ctx, request, _sessionUser, routeParams, lifecycle) => {
     const env = serverEnv();
     const container = getContainer();
     const log = ctx.log;
@@ -721,16 +726,16 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     // This opt-in is accepted only with a validated schedule grant. Its evidence is
     // constructed here, never from caller messages or state keys.
     let maker: Awaited<ReturnType<typeof beginMakerReview>> | undefined;
-    const makerStartedAt = performance.now();
-    const logMakerDecision = (decision: { verdict: string; reason: string }, source: "replay" | "preflight" | "fresh", errorCode?: string) => {
-      logEvent(log, EVENT_NAMES.POLY_MAKER_REVIEW_DECISION, {
-        reqId: ctx.reqId, routeId: "graphs.run.internal", runId,
-        durationMs: performance.now() - makerStartedAt,
-        status: errorCode ? "error" : "success", outcome: errorCode ? "error" : "success",
+    const logMakerDecision = (decision: ReturnType<typeof makerReceiptDecision> | { verdict: "error"; reason: string }, source: "replay" | "preflight" | "fresh", errorCode?: string) => {
+      lifecycle?.setTerminal(({ status: httpStatus, durationMs }) => logEvent(log, EVENT_NAMES.POLY_MAKER_REVIEW_DECISION, {
+        reqId: ctx.reqId, routeId: "graphs.run.internal", runId, httpStatus,
+        durationMs,
+        status: errorCode || httpStatus >= 500 ? "error" : "success", outcome: errorCode || httpStatus >= 500 ? "error" : "success",
         verdict: decision.verdict, reason: decision.reason, source,
         ...(errorCode ? { errorCode } : {}),
-      });
+      }));
     };
+    let makerHeartbeatWarningLogged = false;
     if (makerReview) {
       const preflightHeartbeat = setInterval(() => {
         void container.executionRequestPort
@@ -738,9 +743,12 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
             idempotencyKey,
             new Date(Date.now() + EXECUTION_LEASE_MS).toISOString(),
           )
-          .catch(() =>
-            log.warn({ runId }, "Execution lease heartbeat failed"),
-          );
+          .catch(() => {
+            if (!makerHeartbeatWarningLogged) {
+              makerHeartbeatWarningLogged = true;
+              log.warn({ runId }, "Execution lease heartbeat failed");
+            }
+          });
       }, EXECUTION_HEARTBEAT_MS);
       preflightHeartbeat.unref();
 
@@ -792,7 +800,6 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           catch { log.warn({ runId }, "Maker review gap receipt failed"); }
         }
         logMakerDecision({ verdict: "error", reason: failure.reason }, "preflight", "internal");
-        log.warn({ runId, reason: failure.reason }, "Maker review preflight refused");
         try {
           await container.runStream.publish(runId, { type: "error", error: "internal" });
           await container.runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
@@ -938,9 +945,12 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           idempotencyKey,
           new Date(Date.now() + EXECUTION_LEASE_MS).toISOString(),
         )
-        .catch((err) =>
-          log.warn({ runId, ...(makerReview ? {} : { err }) }, "Execution lease heartbeat failed"),
-        );
+        .catch((err) => {
+          if (!makerReview || !makerHeartbeatWarningLogged) {
+            makerHeartbeatWarningLogged = true;
+            log.warn({ runId, ...(makerReview ? {} : { err }) }, "Execution lease heartbeat failed");
+          }
+        });
     }, EXECUTION_HEARTBEAT_MS);
     heartbeat.unref();
 

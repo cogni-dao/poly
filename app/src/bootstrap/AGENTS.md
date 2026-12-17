@@ -76,7 +76,7 @@ operator dependency-cruiser rules do not run in this repository.
   - `createScopedGraphExecutor({ executor, billing, preflightCheckFn, resolver, actorId, abortSignal?, broker?, commitByoUsage? })` - Per-run wrapper: resolves LlmService from ModelProviderResolverPort, applies billing/preflight/observability/usage-commit decorators, seeds ALS ExecutionScope
   - `runGraphWithScope({ executor, req, ctx?, billing, llmService, abortSignal? })` - App-local helper that seeds per-run ALS scope with resolved LlmService
   - `createAgentCatalog()`, `listAgentsForApi()` - Discovery factory (from `agent-discovery.ts`)
-  - `wrapRouteHandlerWithLogging()` - Route logging wrapper with metrics (from `http/`)
+  - `wrapRouteHandlerWithLogging()` - Route logging wrapper with metrics (from `http/`); opt-in deferred lifecycle lets a route emit one terminal decision with HTTP status and duration, while other requests retain the envelope
   - `wrapPublicRoute()` - Lazy singleton wrapper for public routes with rate limiting (from `http/`)
   - `makeWrapPublicRoute()` - Pure factory for testing (from `http/wrapPublicRoute`)
   - `RateLimitBypassConfig` - Test bypass config type (from `http/wrapPublicRoute`)

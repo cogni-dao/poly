@@ -32,18 +32,24 @@ import {
   statusBucket,
 } from "@/shared/observability";
 
+type RouteLifecycle = {
+  setTerminal: (emit: (completion: { status: number; durationMs: number }) => void) => void;
+};
+
 type AuthRequiredHandler<TContext = unknown> = (
   ctx: RequestContext,
   request: NextRequest,
   sessionUser: SessionUser,
-  context?: TContext
+  context?: TContext,
+  lifecycle?: RouteLifecycle
 ) => Promise<NextResponse>;
 
 type AuthOptionalHandler<TContext = unknown> = (
   ctx: RequestContext,
   request: NextRequest,
   sessionUser: SessionUser | null,
-  context?: TContext
+  context?: TContext,
+  lifecycle?: RouteLifecycle
 ) => Promise<NextResponse>;
 
 type AuthRequiredOptions = {
@@ -67,7 +73,8 @@ type AuthNoneOptions = {
   auth?: { mode: "none" };
 };
 
-type WrapOptions = AuthRequiredOptions | AuthOptionalOptions | AuthNoneOptions;
+type DeferredLifecycle = { deferredLifecycle?: (context: unknown) => Promise<boolean> };
+type WrapOptions = (AuthRequiredOptions | AuthOptionalOptions | AuthNoneOptions) & DeferredLifecycle;
 
 /**
  * Wraps a route handler with consistent request logging envelope.
@@ -110,7 +117,7 @@ export function wrapRouteHandlerWithLogging<TContext = unknown>(
 ): (request: NextRequest, context?: TContext) => Promise<NextResponse>;
 // Overload: mode "optional" or "none" → handler receives SessionUser | null
 export function wrapRouteHandlerWithLogging<TContext = unknown>(
-  options: AuthOptionalOptions | AuthNoneOptions,
+  options: (AuthOptionalOptions | AuthNoneOptions) & DeferredLifecycle,
   handler: AuthOptionalHandler<TContext>
 ): (request: NextRequest, context?: TContext) => Promise<NextResponse>;
 // Implementation
@@ -184,7 +191,11 @@ export function wrapRouteHandlerWithLogging<TContext = unknown>(
         // Per AI_SETUP_SPEC.md: request_id must be on root span for trace-log correlation
         span.setAttribute("request_id", ctx.reqId);
 
-        logRequestStart(ctx.log);
+        const deferredLifecycle = await options.deferredLifecycle?.(context).catch(() => false) ?? false;
+        if (deferredLifecycle) span.addEvent("http.request.start");
+        else logRequestStart(ctx.log);
+        let terminal: ((completion: { status: number; durationMs: number }) => void) | undefined;
+        const lifecycle: RouteLifecycle = { setTerminal: (emit) => { terminal = emit; } };
         const start = performance.now();
 
         // Track response for metrics/logging (captured in try/catch, used in finally)
@@ -208,7 +219,8 @@ export function wrapRouteHandlerWithLogging<TContext = unknown>(
             ctx,
             request,
             sessionUser,
-            context
+            context,
+            lifecycle
           );
           responseStatus = response.status;
           return response;
@@ -231,7 +243,11 @@ export function wrapRouteHandlerWithLogging<TContext = unknown>(
           // Always log request end exactly once and record metrics
           const durationMs = performance.now() - start;
 
-          logRequestEnd(ctx.log, { status: responseStatus, durationMs });
+          if (terminal) terminal({ status: responseStatus, durationMs });
+          else {
+            if (deferredLifecycle) logRequestStart(ctx.log);
+            logRequestEnd(ctx.log, { status: responseStatus, durationMs });
+          }
 
           // Skip metrics recording for scraper endpoint to avoid polluting user traffic metrics
           if (options.routeId !== "meta.metrics") {
