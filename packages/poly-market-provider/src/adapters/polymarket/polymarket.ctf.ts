@@ -3,7 +3,7 @@
 
 /**
  * Module: `@cogni/poly-market-provider/adapters/polymarket/ctf`
- * Purpose: Polygon Conditional Tokens read+write surface used by the poly node — `redeemPositions` ABI fragment + `ConditionResolution` / `PayoutRedemption` event ABIs consumed by the event-driven redeem pipeline (task.0388).
+ * Purpose: Polygon Conditional Tokens read+write surface used by the poly node — `redeemPositions` ABI fragment, matched-pair merge read ABI fragment (`polymarketCtfMergeReadAbi`), and `ConditionResolution` / `PayoutRedemption` / `PositionsMerge` / ERC-1155 event ABIs consumed by the redeem and merge pipelines (task.0388, task.1791071119).
  * Scope: Exports pinned mainnet addresses, ABI fragments, and a condition-id normalizer for viem callers. Does not submit transactions, hold signers, or implement grant checks.
  * Invariants:
  *   - POLYGON_MAINNET_ONLY — addresses match `approve-polymarket-allowances.ts` / Polymarket docs for chain id 137.
@@ -37,6 +37,13 @@ export const polymarketCtfRedeemAbi = parseAbi([
   "function balanceOf(address account, uint256 id) view returns (uint256)",
 ]);
 
+/** View functions read via multicall before deciding a matched-pair CTF merge. */
+export const polymarketCtfMergeReadAbi = parseAbi([
+  "function balanceOf(address account, uint256 id) view returns (uint256)",
+  "function payoutDenominator(bytes32 conditionId) view returns (uint256)",
+  "function getOutcomeSlotCount(bytes32 conditionId) view returns (uint256)",
+]);
+
 /** View functions used to derive a position's collateralToken vintage from
  * its on-chain positionId. `getCollectionId` does BN254 ECC math on chain
  * (we can't replicate it cheaply off-chain); `getPositionId` is a plain
@@ -66,6 +73,14 @@ export const polymarketCtfEventsAbi = parseAbi([
   "event ConditionResolution(bytes32 indexed conditionId, address indexed oracle, bytes32 indexed questionId, uint256 outcomeSlotCount, uint256[] payoutNumerators)",
   "event PayoutRedemption(address indexed redeemer, address indexed collateralToken, bytes32 indexed parentCollectionId, bytes32 conditionId, uint256[] indexSets, uint256 payout)",
   "event TransferSingle(address indexed operator, address indexed from, address indexed to, uint256 id, uint256 value)",
+  "event PositionsMerge(address indexed stakeholder, address collateralToken, bytes32 indexed parentCollectionId, bytes32 indexed conditionId, uint256[] partition, uint256 amount)",
+]);
+
+/** Event ABI used to verify ERC-1155 burn and decode optional PositionsMerge on CTF merge receipts. */
+export const polymarketCtfMergeEventsAbi = parseAbi([
+  "event TransferSingle(address indexed operator, address indexed from, address indexed to, uint256 id, uint256 value)",
+  "event TransferBatch(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] values)",
+  "event PositionsMerge(address indexed stakeholder, address collateralToken, bytes32 indexed parentCollectionId, bytes32 indexed conditionId, uint256[] partition, uint256 amount)",
 ]);
 
 /** Normalize API / DB condition ids to a 32-byte hex string. */

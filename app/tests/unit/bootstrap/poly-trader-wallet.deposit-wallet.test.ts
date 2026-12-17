@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
 import { encodeFunctionData, erc20Abi, parseAbi } from "viem";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
 	createSecureClientMock,
 	createBuilderApiKeyMock,
 	prepareGaslessTransactionMock,
 	transferErc20Mock,
+	mergePositionsMock,
 	setupTradingApprovalsMock,
 	approveErc20Mock,
 	readContractMock,
+	waitForTransactionReceiptMock,
 	getAddressMock,
 	signTypedDataMock,
 	signMessageMock,
@@ -21,9 +23,11 @@ const {
 	createBuilderApiKeyMock: vi.fn(),
 	prepareGaslessTransactionMock: vi.fn(),
 	transferErc20Mock: vi.fn(),
+	mergePositionsMock: vi.fn(),
 	setupTradingApprovalsMock: vi.fn(),
 	approveErc20Mock: vi.fn(),
 	readContractMock: vi.fn(),
+	waitForTransactionReceiptMock: vi.fn(),
 	getAddressMock: vi.fn(),
 	signTypedDataMock: vi.fn(),
 	signMessageMock: vi.fn(),
@@ -55,6 +59,7 @@ vi.mock("viem", async (importOriginal) => {
 		...actual,
 		createPublicClient: vi.fn(() => ({
 			readContract: readContractMock,
+			waitForTransactionReceipt: waitForTransactionReceiptMock,
 		})),
 		createWalletClient: vi.fn(() => ({ __walletClient: true })),
 	};
@@ -62,6 +67,7 @@ vi.mock("viem", async (importOriginal) => {
 
 import {
 	createOfficialDepositWalletFactory,
+	createOfficialDepositWalletMergeFactory,
 	createOfficialDepositWalletNativeTransferFactory,
 	createOfficialDepositWalletTransferFactory,
 	createOfficialDepositWalletUnwrapFactory,
@@ -77,10 +83,17 @@ const TX_HASH = `0x${"cd".repeat(32)}` as `0x${string}`;
 describe("official Deposit Wallet transfer factory", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		createSecureClientMock.mockReset();
 		waitMock.mockResolvedValue({ transactionHash: TX_HASH });
 		transferErc20Mock.mockResolvedValue({ wait: waitMock });
+		mergePositionsMock.mockResolvedValue({ wait: waitMock });
 		setupTradingApprovalsMock.mockResolvedValue(undefined);
 		approveErc20Mock.mockResolvedValue({ wait: waitMock });
+		waitForTransactionReceiptMock.mockResolvedValue({
+			transactionHash: TX_HASH,
+			status: "success",
+			logs: [],
+		});
 		readContractMock.mockResolvedValue(
 			115792089237316195423570985008687907853269984665640564039457584007913129639935n,
 		);
@@ -104,6 +117,7 @@ describe("official Deposit Wallet transfer factory", () => {
 				setupTradingApprovals: setupTradingApprovalsMock,
 				approveErc20: approveErc20Mock,
 				transferErc20: transferErc20Mock,
+				mergePositions: mergePositionsMock,
 			});
 	});
 
@@ -181,7 +195,7 @@ describe("official Deposit Wallet transfer factory", () => {
 
 		expect(prepareGaslessTransactionMock).toHaveBeenCalledWith(
 			expect.objectContaining({ account: { wallet: FUNDER } }),
-				expect.objectContaining({
+			expect.objectContaining({
 				calls: [
 					expect.objectContaining({
 						to: "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",
@@ -300,9 +314,153 @@ describe("official Deposit Wallet transfer factory", () => {
 	});
 });
 
+describe("official Deposit Wallet merge factory", () => {
+	const CONDITION_ID = `0x${"aa".repeat(32)}` as const;
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		createSecureClientMock.mockReset();
+		waitMock.mockResolvedValue({ transactionHash: TX_HASH });
+		mergePositionsMock.mockResolvedValue({ wait: waitMock });
+		waitForTransactionReceiptMock.mockResolvedValue({
+			transactionHash: TX_HASH,
+			status: "success",
+			logs: [{ address: "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045" }],
+		});
+		createBuilderApiKeyMock.mockResolvedValue({
+			key: "builder-key",
+			secret: "builder-secret",
+			passphrase: "builder-passphrase",
+		});
+		createSecureClientMock
+			.mockResolvedValueOnce({ account: { wallet: SIGNER } })
+			.mockResolvedValueOnce({
+				account: { wallet: FUNDER },
+				mergePositions: mergePositionsMock,
+			});
+	});
+
+	it("submits depositClient.mergePositions with RPC fork and returns { txHash, receipt }", async () => {
+		const merge = createOfficialDepositWalletMergeFactory({
+			polygonRpcUrl: "https://polygon.example.test",
+		});
+
+		const result = await merge(
+			{ address: SIGNER } as never,
+			{ key: "k", secret: "s", passphrase: "p" },
+			{
+				expectedFunderAddress: FUNDER,
+				conditionId: CONDITION_ID,
+				amount: 2_500_000n,
+				metadata: "Recycle matched pairs",
+			},
+		);
+
+		expect(mergePositionsMock).toHaveBeenCalledWith({
+			conditionId: CONDITION_ID,
+			amount: 2_500_000n,
+			metadata: "Recycle matched pairs",
+		});
+		expect(waitMock).toHaveBeenCalledOnce();
+		expect(waitForTransactionReceiptMock).toHaveBeenCalledWith({
+			hash: TX_HASH,
+			pollingInterval: 4_000,
+		});
+		for (const [options] of createSecureClientMock.mock.calls) {
+			expect(options.environment).toMatchObject({
+				rpc: "https://polygon.example.test",
+				chainId: 137,
+			});
+		}
+		expect(result).toEqual({
+			txHash: TX_HASH,
+			receipt: {
+				transactionHash: TX_HASH,
+				status: "success",
+				logs: [{ address: "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045" }],
+			},
+		});
+	});
+
+	it("rejects null or empty expectedFunderAddress without calling SDK", async () => {
+		const merge = createOfficialDepositWalletMergeFactory({
+			polygonRpcUrl: "https://polygon.example.test",
+		});
+
+		await expect(
+			merge(
+				{ address: SIGNER } as never,
+				{ key: "k", secret: "s", passphrase: "p" },
+				{
+					expectedFunderAddress: null,
+					conditionId: CONDITION_ID,
+					amount: 1_000_000n,
+				},
+			),
+		).rejects.toThrow("non-empty expectedFunderAddress");
+
+		await expect(
+			merge(
+				{ address: SIGNER } as never,
+				{ key: "k", secret: "s", passphrase: "p" },
+				{
+					expectedFunderAddress: "   " as `0x${string}`,
+					conditionId: CONDITION_ID,
+					amount: 1_000_000n,
+				},
+			),
+		).rejects.toThrow("non-empty expectedFunderAddress");
+
+		expect(createSecureClientMock).not.toHaveBeenCalled();
+		expect(mergePositionsMock).not.toHaveBeenCalled();
+	});
+
+	it("never falls back to EOA signer address as expectedFunderAddress", async () => {
+		const merge = createOfficialDepositWalletMergeFactory({
+			polygonRpcUrl: "https://polygon.example.test",
+		});
+
+		await expect(
+			merge(
+				{ address: SIGNER } as never,
+				{ key: "k", secret: "s", passphrase: "p" },
+				{
+					expectedFunderAddress: SIGNER,
+					conditionId: CONDITION_ID,
+					amount: 1_000_000n,
+				},
+			),
+		).rejects.toThrow("not the EOA signer");
+
+		expect(createSecureClientMock).not.toHaveBeenCalled();
+		expect(mergePositionsMock).not.toHaveBeenCalled();
+	});
+
+	it("fails closed when derived Deposit Wallet differs from expectedFunderAddress", async () => {
+		const merge = createOfficialDepositWalletMergeFactory({
+			polygonRpcUrl: "https://polygon.example.test",
+		});
+
+		await expect(
+			merge(
+				{ address: SIGNER } as never,
+				{ key: "k", secret: "s", passphrase: "p" },
+				{
+					expectedFunderAddress: "0x5555555555555555555555555555555555555555",
+					conditionId: CONDITION_ID,
+					amount: 1_000_000n,
+				},
+			),
+		).rejects.toThrow("does not match persisted funder");
+
+		expect(mergePositionsMock).not.toHaveBeenCalled();
+	});
+});
+
 describe("official Deposit Wallet onboarding factory", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		createSecureClientMock.mockReset();
 		const maxAllowance =
 			115792089237316195423570985008687907853269984665640564039457584007913129639935n;
 		waitMock.mockResolvedValue({ transactionHash: TX_HASH });
@@ -381,7 +539,9 @@ describe("official Deposit Wallet onboarding factory", () => {
 			tokenAddress: "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB",
 		});
 		expect(waitMock).toHaveBeenCalledOnce();
-		expect(result.allowanceState?.spenders.map((entry) => entry.address)).toEqual([
+		expect(
+			result.allowanceState?.spenders.map((entry) => entry.address),
+		).toEqual([
 			"0xE111180000d2663C0091e4f400237545B87B996B",
 			"0xe2222d279d744050d28e00520010520000310F59",
 			"0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296",
