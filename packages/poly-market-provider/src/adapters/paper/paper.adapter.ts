@@ -197,7 +197,12 @@ export class PaperAdapter implements MarketProviderPort {
 					Date.now() + SIDECAR_TIMEOUT_MS,
 				)
 			: this.actionDeadlineAt;
+		const dispatchFence = (
+			intent as OrderIntent & { dispatch_fence?: () => boolean }
+		).dispatch_fence;
 		if (maker) {
+			if (dispatchFence && !dispatchFence())
+				throw new PaperDispatchFenceError();
 			const a = intent.attributes;
 			if (
 				typeof a?.token_id !== "string" ||
@@ -279,9 +284,9 @@ export class PaperAdapter implements MarketProviderPort {
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify(body),
 				},
-				(intent as OrderIntent & { dispatch_fence?: () => boolean })
-					.dispatch_fence,
+				dispatchFence,
 				deadline,
+				maker,
 			);
 		} catch (err) {
 			if (err instanceof PaperDispatchFenceError) throw err;
@@ -308,7 +313,20 @@ export class PaperAdapter implements MarketProviderPort {
 		}
 
 		const json = await response.json();
-		return OrderReceiptSchema.parse(json);
+		const receipt = OrderReceiptSchema.parse(json);
+		if (
+			maker &&
+			(receipt.client_order_id !== intent.client_order_id ||
+				receipt.attributes?.tokenId !== intent.attributes?.token_id ||
+				receipt.attributes?.post_only !== true)
+		) {
+			throw new PaperAdapterError("paper maker receipt identity invalid", {
+				error_code: "paper_sidecar_unavailable",
+				reason: "maker_receipt_identity",
+				operation: "placeOrder",
+			});
+		}
+		return receipt;
 	}
 
 	async cancelOrder(orderId: string): Promise<void> {
@@ -451,6 +469,7 @@ export class PaperAdapter implements MarketProviderPort {
 		init: RequestInit,
 		dispatchFence?: () => boolean,
 		deadline = this.actionDeadlineAt,
+		readBody = false,
 	): Promise<Response> {
 		const controller = new AbortController();
 		const timer = setTimeout(
@@ -471,7 +490,19 @@ export class PaperAdapter implements MarketProviderPort {
 				);
 			if (dispatchFence && !dispatchFence())
 				throw new PaperDispatchFenceError();
-			return await this.fetchImpl(url, request);
+			const response = await this.fetchImpl(url, request);
+			if (!readBody) return response;
+			const bytes = await response.arrayBuffer();
+			if (deadline !== undefined && Date.now() >= deadline)
+				throw new DOMException(
+					"paper action deadline exceeded",
+					"TimeoutError",
+				);
+			return new Response(bytes, {
+				status: response.status,
+				statusText: response.statusText,
+				headers: response.headers,
+			});
 		} finally {
 			clearTimeout(timer);
 		}

@@ -273,13 +273,11 @@ describe("PaperAdapter — readSource delegation", () => {
 			placeOrder: vi.fn(),
 			cancelOrder: vi.fn(),
 			getOrder: vi.fn(),
-			getMarketConstraints: vi
-				.fn()
-				.mockResolvedValue({
-					minShares: 5,
-					tickSize: 0.01,
-					minUsdcNotional: 1,
-				}),
+			getMarketConstraints: vi.fn().mockResolvedValue({
+				minShares: 5,
+				tickSize: 0.01,
+				minUsdcNotional: 1,
+			}),
 		} satisfies MarketProviderPort;
 
 		const adapter = new PaperAdapter({
@@ -352,5 +350,62 @@ describe("two-sided paper maker capability", () => {
 			),
 		).rejects.toBeInstanceOf(PaperAdapterError);
 		expect(fetchImpl).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("two-sided maker receipt and dispatch", () => {
+	const maker = () =>
+		makeIntent({
+			attributes: { token_id: "tok-1", quote_level: "0", placement: "limit" },
+		});
+	it("checks the stop fence before capability discovery and again before placement", async () => {
+		const fetchImpl = vi
+			.fn()
+			.mockResolvedValue(
+				jsonResponse({ makerAdmission: "exact-token-post-only-v1" }),
+			);
+		const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+		await expect(
+			adapter.placeOrder({
+				...maker(),
+				dispatch_fence: () => false,
+			} as OrderIntent),
+		).rejects.toMatchObject({ reason: "dispatch_fence" });
+		expect(fetchImpl).not.toHaveBeenCalled();
+		const fence = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+		await expect(
+			adapter.placeOrder({ ...maker(), dispatch_fence: fence } as OrderIntent),
+		).rejects.toMatchObject({ reason: "dispatch_fence" });
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+	});
+	it("accepts only receipts binding client, token and post-only admission", async () => {
+		const valid = {
+			order_id: "1",
+			client_order_id: maker().client_order_id,
+			status: "open",
+			filled_size_usdc: 0,
+			submitted_at: "2026-05-14T12:00:00Z",
+			attributes: { tokenId: "tok-1", post_only: true },
+		};
+		for (const receipt of [
+			valid,
+			{ ...valid, client_order_id: "other" },
+			{ ...valid, attributes: { ...valid.attributes, tokenId: "other" } },
+			{ ...valid, attributes: { ...valid.attributes, post_only: false } },
+		]) {
+			const fetchImpl = vi
+				.fn()
+				.mockResolvedValueOnce(
+					jsonResponse({ makerAdmission: "exact-token-post-only-v1" }),
+				)
+				.mockResolvedValueOnce(jsonResponse(receipt));
+			const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+			if (receipt === valid)
+				expect((await adapter.placeOrder(maker())).order_id).toBe("1");
+			else
+				await expect(adapter.placeOrder(maker())).rejects.toBeInstanceOf(
+					PaperAdapterError,
+				);
+		}
 	});
 });

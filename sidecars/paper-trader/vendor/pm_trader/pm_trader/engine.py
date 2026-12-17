@@ -488,6 +488,7 @@ class Engine:
             order_type=order_type,
             expires_at=expires_at,
             deadline=deadline,
+            **({"book_timestamp_ms": book_timestamp_ms} if book_timestamp_ms is not None else {}),
         )
         return _order_to_dict(order)
 

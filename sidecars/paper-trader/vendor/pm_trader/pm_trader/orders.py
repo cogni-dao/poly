@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pm_trader.deadline import ActionDeadline, execute_schema, sqlite_transaction
+from pm_trader.models import OrderRejectedError
 
 
 def _normalize_timestamp(ts: str) -> str:
@@ -80,10 +82,13 @@ def create_order(
     order_type: str = "gtc",
     expires_at: str | None = None,
     deadline: ActionDeadline | None = None,
+    book_timestamp_ms: float | None = None,
 ) -> LimitOrder:
     """Create a new pending limit order."""
     normalized_expires = _normalize_timestamp(expires_at) if expires_at else None
     with sqlite_transaction(conn, deadline):
+        if book_timestamp_ms is not None and not 0 <= time.time() * 1000 - book_timestamp_ms <= 5000:
+            raise OrderRejectedError("maker book expired")
         cursor = conn.execute(
             """\
             INSERT INTO limit_orders (

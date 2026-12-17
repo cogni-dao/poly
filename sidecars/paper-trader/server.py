@@ -410,6 +410,7 @@ def _to_receipt(st: OrderState) -> OrderReceipt:
             "side": st.extra.get("side"),
             "price": st.extra.get("price"),
             "originalSize": st.extra.get("originalSize"),
+            **({"post_only": True} if st.extra.get("post_only") is True else {}),
             "sizeMatched": (
                 st.total_shares if st.total_shares is not None else 0.0
             ),
@@ -717,6 +718,7 @@ class Sidecar:
                 **d,
                 "market": req.market_id,
                 "tokenId": req.token_id,
+                **({"post_only": True} if req.maker_post_only else {}),
                 "outcome": req.outcome,
                 "side": req.side,
                 "price": req.limit_price,
