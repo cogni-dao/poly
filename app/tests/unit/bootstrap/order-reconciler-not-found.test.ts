@@ -1093,34 +1093,37 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 			).toHaveLength(1);
 		},
 	);
-	it("retains newer resting ownership over a saved canceled status when accounting is pending", async () => {
-		const h = harness([row({ status: "canceled" })], {
-			trades: async () =>
-				fills({
-					filledShares: 5,
-					filledUsdc: 3,
-					fillPrice: 0.6,
-					tradeIds: ["trade"],
-				}),
-		});
-		h.getOrderForTenant.mockRejectedValue(
-			Object.assign(pending(), { venueStatus: "partial" }),
-		);
-		await runReconcileOnce(h.deps);
-		expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
-			status: "canceled",
-			total_shares: 5,
-			fill_accounting_pending: {
-				matchedShares: 5,
-				restingObservedAtMs: NOW.getTime(),
-			},
-		});
-		expect(
-			h.updateStatus.mock.calls.every(
-				([update]) => update.fill_accounting_resolution === undefined,
-			),
-		).toBe(true);
-	});
+	it.each(["canceled", "filled"] as const)(
+		"retains newer resting ownership over a saved %s status when accounting is pending",
+		async (status) => {
+			const h = harness([row({ status })], {
+				trades: async () =>
+					fills({
+						filledShares: 5,
+						filledUsdc: 3,
+						fillPrice: 0.6,
+						tradeIds: ["trade"],
+					}),
+			});
+			h.getOrderForTenant.mockRejectedValue(
+				Object.assign(pending(), { venueStatus: "partial" }),
+			);
+			await runReconcileOnce(h.deps);
+			expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+				status: "partial",
+				total_shares: 5,
+				fill_accounting_pending: {
+					matchedShares: 5,
+					restingObservedAtMs: NOW.getTime(),
+				},
+			});
+			expect(
+				h.updateStatus.mock.calls.every(
+					([update]) => update.fill_accounting_resolution === undefined,
+				),
+			).toBe(true);
+		},
+	);
 	it("recovers pre-marker canceled fills by exact order, including a partial without a dropped-poll warning, and retries cumulative totals", async () => {
 		// Four complete buys and one canceled partial. Discovery and accounting
 		// must not depend on the session having emitted a dropped-poll warning.
