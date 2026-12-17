@@ -46,6 +46,7 @@ export const PolyAlgorithmFamilyIdSchema = z
 export const PolyAccountAlgorithmNetPnlQuerySchema = z
 	.object({
 		billing_account_id: z.string().uuid(),
+		include_markets: z.boolean().optional(),
 		algorithm_id: PolyAlgorithmFamilyIdSchema,
 		window_start: IsoTimestampSchema,
 		window_end: IsoTimestampSchema,
@@ -124,6 +125,28 @@ export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
 		/** No post-only stamp: placement unproven. */
 		unproven: count,
 	}),
+	markets: z
+		.object({
+			overflow: z.boolean(),
+			rows: z
+				.array(
+					z.object({
+						conditionId: z.string(),
+						version: z.string().nullable(),
+						config: z.string().nullable(),
+						plannerDigest: z.string().nullable(),
+						fills: count,
+						netUsdc: usd,
+						buyCostUsdc: usd,
+						feesUsdc: usd,
+						pairedNetUsdc: usd.nullable(),
+						residualNetUsdc: usd.nullable(),
+						oneSided: z.boolean(),
+					}),
+				)
+				.max(512),
+		})
+		.optional(),
 	spine: z.literal("poly_copy_trade_fills"),
 });
 export type PolyAccountAlgorithmNetPnlResponse = z.infer<

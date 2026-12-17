@@ -53,9 +53,9 @@ import {
   createPolyAlgorithmEvaluationGraph,
   createPolyBrainGraph,
   createPolyResearchGraph,
-  POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
   POLY_ALGORITHM_EVALUATION_GRAPH_NAME,
-  POLY_ALGORITHM_EVALUATION_TOOL_IDS,
+  POLY_ALGORITHM_EVALUATION_DUTY_INSTRUCTION,
+  POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE,
   POLY_BRAIN_GRAPH_NAME,
   POLY_RESEARCH_GRAPH_NAME,
 } from "@cogni/poly-graphs";
@@ -63,7 +63,7 @@ import {
 /**
  * poly-brain (strategy review) on this node: evidence reads, the node-scoped KPI read and
  * the one EDO learning write. core__edo_hypothesize stays offered so its edo:write lock
- * row appears in /admin AI access (see POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS);
+ * row appears in /admin AI access;
  * core__repo_* fail inside the pod.
  */
 export const POLY_BRAIN_NODE_TOOL_IDS: readonly string[] = [
@@ -81,59 +81,23 @@ export const POLY_BRAIN_NODE_TOOL_IDS: readonly string[] = [
  */
 export const POLY_RESEARCH_NODE_TOOL_IDS: readonly string[] = [WEB_SEARCH_NAME];
 
-/**
- * Node-scoped goal KPI reads (published `@cogni-dao/ai-tools` METRIC_TOOL_BUNDLE, bound
- * in the container). They resolve from the node, not from a principal's account, so a
- * scheduled delegate reads them without the billing-account ambiguity that keeps
- * `core__poly_account_copy_trade_orders` out of this graph. `core__metric_compute` is a
- * state change and stays unbound: the scheduler owns refreshes.
- */
-export const POLY_GOAL_KPI_READ_TOOL_IDS: readonly string[] = [
-  "core__goal_progress",
-  "core__metric_read",
-  "core__metric_history",
-  "core__work_item_query",
-];
-
-/**
- * Algorithm evaluation uses only tools already bound by this node: the graph's own
- * knowledge/repo/time/EDO set plus the node-scoped goal KPI reads. Its only state
- * change is the typed EDO learning write; it has no operational mutation.
- */
-export const POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS: readonly string[] = [
-  // core__edo_hypothesize requires the node lock `edo:write`. It stays OFFERED: the
-  // /admin AI-access page lists a lock row only for scopes a principal's graphs offer, so
-  // removing the tool hides the switch. Until the admin turns the row On, each run ends
-  // cleanly as agent_run.denied (designed; langgraph-graphs 0.14.0).
-  // core__repo_* fail inside the pod (`git -C /app ls-files`: not a git repository), so
-  // the graph reports a repository_unavailable gap instead.
-  ...POLY_ALGORITHM_EVALUATION_TOOL_IDS.filter((id) => !id.startsWith("core__repo_")),
-  ...POLY_GOAL_KPI_READ_TOOL_IDS,
-];
-
-/** Stable recurring-job purpose; schedules carry it in `input._meta.purpose`. */
-export const POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE = "poly-algorithm-evaluation";
-/** The task each recurring run receives (the program owns it, not the coordinator). */
-export const POLY_ALGORITHM_EVALUATION_DUTY_INSTRUCTION =
-  "Scheduled algorithm-evaluation run for the copy-trading goal. Follow your required sequence: quote the live KPIs from core__goal_progress, adopt open work-item evidence, rank the fidelity gap causes, and persist or reuse exactly one next experiment. No human will read this run live; finish with the typed report.";
+/** Maker evidence is supplied by the host; the model has no tools. */
+export const POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS: readonly string[] = [];
 
 /** Poly's own graphs. Factories are cast for the same reason as before: their emitted declaration is a deep inferred `CompiledStateGraph`. */
 const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
   [POLY_ALGORITHM_EVALUATION_GRAPH_NAME]: {
     displayName: "Poly Algorithm Evaluation",
     description:
-      "Scheduled fidelity and algorithm review: reads the goal KPIs and durable knowledge, ranks the gap causes, persists one learning and proposes one bounded next experiment; never trades or assigns policy",
-    // The seeded internal principal (migration 0092): without one every scoped or
-    // non-read_only tool is denied, so the EDO learning write would never land.
+      "Review bounded maker settlement evidence for goal-dao-profit and report one private finding or an evidence gap.",
     principal: "node-ai",
-    // The duty the Cogni coordinator may keep as a recurring job; `purpose` is the
-    // stable schedule.input._meta.purpose it matches on.
+    // This duty is described for discovery; activation requires explicit UI opt-in.
     duty: {
       purpose: POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE,
       serves:
-        "goal-algorithm-improvement: faithful, profitable copy trading measured by flagship-delta-within10-7d beside flagship-pnl-7d",
+        "goal-dao-profit: sustained ethical economic profit, measured by maker-net-pnl-7d",
       neededWhen:
-        "goal-algorithm-improvement is active and any of its bound fidelity or P&L KPIs reads behind",
+        "Only after a human explicitly enables this v2 duty in the schedule UI; never create or enable it automatically",
       instruction: POLY_ALGORITHM_EVALUATION_DUTY_INSTRUCTION,
     },
     toolIds: POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS,

@@ -1,31 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-import {
-	CORE_TOOL_BUNDLE,
-	EDO_HYPOTHESIZE_NAME,
-	REPO_LIST_NAME,
-	REPO_OPEN_NAME,
-	REPO_SEARCH_NAME,
-} from "@cogni/ai-tools";
 import { describe, expect, it } from "vitest";
 
 import {
 	createPolyAlgorithmEvaluationGraph,
 	POLY_ALGORITHM_EVALUATION_GRAPH_NAME,
 	POLY_ALGORITHM_EVALUATION_SCHEMA_VERSION,
-	POLY_ALGORITHM_EVALUATION_SYSTEM_PROMPT,
 	POLY_ALGORITHM_EVALUATION_TOOL_IDS,
 	PolyAlgorithmEvaluationReportSchema,
 } from "../src";
-import {
-	POLY_ALGORITHM_EVALUATION_EDO_DOMAIN,
-	POLY_ALGORITHM_EVALUATION_KNOWLEDGE_DOMAINS,
-} from "../src/graphs/poly-algorithm-evaluation/prompts";
-import {
-	evaluateAlgorithmEvaluationContract,
-	POLY_ALGORITHM_EVALUATION_EVAL_SET_V1,
-} from "./fixtures/poly-algorithm-evaluation.v1";
+import { POLY_ALGORITHM_EVALUATION_EDO_DOMAIN } from "../src/graphs/poly-algorithm-evaluation/prompts";
 
 const validGapReport = {
 	schemaVersion: POLY_ALGORITHM_EVALUATION_SCHEMA_VERSION,
@@ -98,6 +83,51 @@ const validGapReport = {
 };
 
 describe("poly-algorithm-evaluation output v1", () => {
+	it("accepts a legacy missing-packet gap without claiming a write", () => {
+		const report = {
+			...validGapReport,
+			evidence: [
+				{
+					id: "missing-packet",
+					source: "account_read",
+					factPath: "input.trusted_packet",
+					observedAt: null,
+					note: "No trusted maker packet supplied.",
+				},
+			],
+			gaps: [
+				{
+					code: "repository_unavailable",
+					requiredFact: "planner source",
+					reason: "No trusted packet supplied",
+				},
+				{
+					code: "persistence_failed",
+					requiredFact: "durable finding",
+					reason: "No write was attempted",
+				},
+			],
+			findings: [
+				{
+					rank: 1,
+					claim: "Evidence is unavailable",
+					confidencePct: 100,
+					evidenceIds: ["missing-packet"],
+				},
+			],
+			persistence: {
+				status: "failed",
+				domain: "strategy",
+				hypothesisId: validGapReport.nextExperiment.hypothesisId,
+				committed: false,
+				reason: "No write was attempted",
+			},
+		};
+		expect(() =>
+			PolyAlgorithmEvaluationReportSchema.parse(report),
+		).not.toThrow();
+	});
+
 	it("accepts an evidence-grounded GAP with one persisted next experiment", () => {
 		expect(() =>
 			PolyAlgorithmEvaluationReportSchema.parse(validGapReport),
@@ -320,38 +350,8 @@ describe("poly-algorithm-evaluation graph boundary", () => {
 		expect(createPolyAlgorithmEvaluationGraph).toBeTypeOf("function");
 	});
 
-	it("contains no operational write capability", () => {
-		const coreById = new Map(
-			CORE_TOOL_BUNDLE.map((tool) => [tool.contract.name, tool.contract]),
-		);
-		const effects = POLY_ALGORITHM_EVALUATION_TOOL_IDS.map(
-			(toolId) => coreById.get(toolId)?.effect,
-		);
-
-		expect(effects.every((effect) => effect !== undefined)).toBe(true);
-		expect(
-			POLY_ALGORITHM_EVALUATION_TOOL_IDS.filter(
-				(toolId) =>
-					toolId !== EDO_HYPOTHESIZE_NAME &&
-					coreById.get(toolId)?.effect !== "read_only",
-			),
-		).toEqual([]);
-		expect(POLY_ALGORITHM_EVALUATION_TOOL_IDS).not.toContain(
-			"core__poly_place_trade",
-		);
-		expect(POLY_ALGORITHM_EVALUATION_TOOL_IDS).not.toContain(
-			"core__work_item_transition",
-		);
-		expect(POLY_ALGORITHM_EVALUATION_TOOL_IDS).not.toContain(
-			"core__poly_account_copy_trade_orders",
-		);
-		expect(POLY_ALGORITHM_EVALUATION_TOOL_IDS).toEqual(
-			expect.arrayContaining([
-				REPO_LIST_NAME,
-				REPO_SEARCH_NAME,
-				REPO_OPEN_NAME,
-			]),
-		);
+	it("offers no model tools", () => {
+		expect(POLY_ALGORITHM_EVALUATION_TOOL_IDS).toEqual([]);
 	});
 
 	it("compiles a runnable with a fixed structured-output contract", () => {
@@ -361,68 +361,301 @@ describe("poly-algorithm-evaluation graph boundary", () => {
 		} as unknown as Parameters<
 			typeof createPolyAlgorithmEvaluationGraph
 		>[0]["llm"];
-		const graph = createPolyAlgorithmEvaluationGraph({
-			llm: fakeLlm,
-			tools: [],
-		});
-		expect(typeof graph.invoke).toBe("function");
+		expect(() =>
+			createPolyAlgorithmEvaluationGraph({
+				llm: fakeLlm,
+				tools: [],
+			}),
+		).toThrow("cogni_requires_base_language_model");
 	});
 });
 
-describe("poly-algorithm-evaluation eval set v1", () => {
-	it("fails the primitive baseline", () => {
-		const results = evaluateAlgorithmEvaluationContract({
-			systemPrompt: "Review this algorithm and suggest improvements.",
-			toolIds: [],
-			knowledgeSearchDomains: [],
-			edoDomain: null,
-			legacyPolyDomainAllowed: true,
-			outputSchemaVersion: "none",
-			nextExperimentCardinality: "many",
-		});
-
-		expect(results).toHaveLength(POLY_ALGORITHM_EVALUATION_EVAL_SET_V1.length);
-		expect(results.every((result) => !result.passed)).toBe(true);
-	});
-
-	it("passes the new graph contract", () => {
-		const results = evaluateAlgorithmEvaluationContract({
-			systemPrompt: POLY_ALGORITHM_EVALUATION_SYSTEM_PROMPT,
-			toolIds: POLY_ALGORITHM_EVALUATION_TOOL_IDS,
-			knowledgeSearchDomains: POLY_ALGORITHM_EVALUATION_KNOWLEDGE_DOMAINS,
-			edoDomain: POLY_ALGORITHM_EVALUATION_EDO_DOMAIN,
-			legacyPolyDomainAllowed: false,
-			outputSchemaVersion: POLY_ALGORITHM_EVALUATION_SCHEMA_VERSION,
-			nextExperimentCardinality: "one",
-		});
-
-		expect(results).toEqual(
-			POLY_ALGORITHM_EVALUATION_EVAL_SET_V1.map((evalCase) => ({
-				id: evalCase.id,
-				passed: true,
-			})),
+describe("maker review v2", () => {
+	const row = {
+		conditionId: "synthetic-a",
+		version: "v1",
+		config: "config",
+		plannerDigest: "digest",
+		fills: 3,
+		netUsdc: -5,
+		buyCostUsdc: 10,
+		feesUsdc: 1,
+		pairedNetUsdc: -3,
+		residualNetUsdc: -2,
+		oneSided: false,
+	};
+	const input = {
+		rows: [row, { ...row, conditionId: "synthetic-b", netUsdc: 1 }],
+		previous: null,
+		now: "2026-01-01T00:00:00.000Z",
+		plannerDigest: "digest",
+		observationId: "synthetic-observation",
+	};
+	it("detects corrections but skips unchanged input and expiry", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		const review = prepareMakerReview(input);
+		expect(review.kind).toBe("review");
+		if (review.kind !== "review") return;
+		const result = finishMakerReview(
+			review,
+			JSON.stringify({
+				schemaVersion: 2,
+				verdict: "gap",
+				evidenceIds: [review.packet.patterns[0]?.id],
+				causeClass: "unknown",
+				claim: "unknown",
+				alternative: "unknown",
+				estimatedRecovery: "unknown",
+				effort: "unknown",
+				blockers: "unknown",
+				falsifier: "unknown",
+				nextMeasurement: "unknown",
+			}),
 		);
-	});
-
-	it("fails live-domain routing when legacy poly is allowed", () => {
-		const results = evaluateAlgorithmEvaluationContract({
-			systemPrompt: POLY_ALGORITHM_EVALUATION_SYSTEM_PROMPT,
-			toolIds: POLY_ALGORITHM_EVALUATION_TOOL_IDS,
-			knowledgeSearchDomains: [
-				...POLY_ALGORITHM_EVALUATION_KNOWLEDGE_DOMAINS,
-				"poly",
-			],
-			edoDomain: "poly",
-			legacyPolyDomainAllowed: true,
-			outputSchemaVersion: POLY_ALGORITHM_EVALUATION_SCHEMA_VERSION,
-			nextExperimentCardinality: "one",
-		});
-
+		expect(prepareMakerReview({ ...input, previous: result.state }).kind).toBe(
+			"skip",
+		);
 		expect(
-			results.find((result) => result.id === "live_domain_routing"),
-		).toEqual({
-			id: "live_domain_routing",
-			passed: false,
-		});
+			prepareMakerReview({
+				...input,
+				rows: [row],
+				previous: result.state,
+			}).kind,
+		).toBe("skip");
+		expect(
+			prepareMakerReview({
+				...input,
+				rows: [{ ...row, feesUsdc: 2 }],
+				previous: result.state,
+			}).kind,
+		).toBe("review");
 	});
+	it("rejects invented evidence and missing lineage", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		expect(prepareMakerReview({ ...input, plannerDigest: "other" }).kind).toBe(
+			"gap",
+		);
+		const review = prepareMakerReview(input);
+		if (review.kind !== "review") throw Error("expected review");
+		expect(() =>
+			finishMakerReview(
+				review,
+				JSON.stringify({
+					schemaVersion: 2,
+					verdict: "gap",
+					evidenceIds: ["invented"],
+					causeClass: "unknown",
+					claim: "unknown",
+					alternative: "unknown",
+					estimatedRecovery: "unknown",
+					effort: "unknown",
+					blockers: "unknown",
+					falsifier: "unknown",
+					nextMeasurement: "unknown",
+				}),
+			),
+		).toThrow(/ungrounded/);
+	});
+	it("requires actual loss, controls and each governing source for proposals", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		const review = prepareMakerReview(input);
+		if (review.kind !== "review") throw Error("expected review");
+		const report = {
+			schemaVersion: 2,
+			verdict: "proposal",
+			evidenceIds: [
+				review.packet.patterns[0]?.id,
+				"quant-mm-research-canon",
+				"quant-proof-checklist",
+				"poly-strategy-index",
+				"market-making-roadmap",
+				"poly-capital-allocation",
+				"planner-source",
+			],
+			causeClass: "synthetic",
+			claim: "possible loss",
+			alternative: "noise",
+			estimatedRecovery: "unknown",
+			effort: "unknown",
+			blockers: "sandbox unavailable",
+			falsifier: "no repeated loss",
+			nextMeasurement: "next settled market",
+		};
+		const done = finishMakerReview(review, JSON.stringify(report));
+		expect(done.verdict).toBe("proposal");
+		expect(done.state).toMatchObject({
+			lastReview: { observationId: "synthetic-observation" },
+			pending: [{ causeClass: "synthetic" }],
+		});
+		expect(() =>
+			finishMakerReview(
+				review,
+				JSON.stringify({
+					...report,
+					evidenceIds: [review.packet.patterns[0]?.id],
+				}),
+			),
+		).toThrow(/governing evidence/);
+	});
+	it("rechecks and retires due predictions", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		const first = prepareMakerReview(input);
+		if (first.kind !== "review") throw Error("expected review");
+		const report = {
+			schemaVersion: 2,
+			verdict: "gap",
+			evidenceIds: [first.packet.patterns[0]?.id],
+			causeClass: "unknown",
+			claim: "unknown",
+			alternative: "unknown",
+			estimatedRecovery: "unknown",
+			effort: "unknown",
+			blockers: "unknown",
+			falsifier: "unknown",
+			nextMeasurement: "unknown",
+			prediction: {
+				test: "synthetic test",
+				dueAt: "2026-01-02T00:00:00.000Z",
+				status: "pending",
+			},
+		};
+		const saved = finishMakerReview(first, JSON.stringify(report));
+		const due = prepareMakerReview({
+			...input,
+			previous: saved.state,
+			now: "2026-01-02T00:00:00.000Z",
+		});
+		if (due.kind !== "review") throw Error("expected due review");
+		expect(() =>
+			finishMakerReview(
+				due,
+				JSON.stringify({ ...report, prediction: undefined }),
+			),
+		).toThrow(/prediction checks/);
+		const checked = finishMakerReview(
+			due,
+			JSON.stringify({
+				...report,
+				prediction: undefined,
+				predictionChecks: [
+					{
+						test: "synthetic test",
+						status: "unresolved",
+						evidenceIds: [due.packet.patterns[0]?.id],
+					},
+				],
+			}),
+		);
+		expect(
+			prepareMakerReview({
+				...input,
+				previous: checked.state,
+				now: "2026-01-03T00:00:00.000Z",
+			}).kind,
+		).toBe("skip");
+	});
+	it("keeps full pending queues and records capacity without blocking a review", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		const previous = {
+			version: 2,
+			fingerprints: {},
+			pending: Array.from({ length: 32 }, (_, i) => ({
+				causeClass: `cause-${i}`,
+			})),
+			predictions: Array.from({ length: 32 }, (_, i) => ({
+				test: `test-${i}`,
+				dueAt: "2026-02-01T00:00:00.000Z",
+				status: "pending",
+			})),
+		};
+		const review = prepareMakerReview({ ...input, previous });
+		if (review.kind !== "review") throw Error("expected review");
+		const report = {
+			schemaVersion: 2,
+			verdict: "proposal",
+			evidenceIds: [
+				review.packet.patterns[0]?.id,
+				"quant-mm-research-canon",
+				"quant-proof-checklist",
+				"poly-strategy-index",
+				"market-making-roadmap",
+				"poly-capital-allocation",
+				"planner-source",
+			],
+			causeClass: "new-cause",
+			claim: "possible loss",
+			alternative: "noise",
+			estimatedRecovery: "unknown",
+			effort: "unknown",
+			blockers: "none",
+			falsifier: "no loss",
+			nextMeasurement: "next market",
+			prediction: {
+				test: "new-test",
+				dueAt: "2026-02-01T00:00:00.000Z",
+				status: "pending",
+			},
+		};
+		const result = finishMakerReview(review, JSON.stringify(report));
+		expect(result.state).toMatchObject({
+			queueFull: true,
+			predictionQueueFull: true,
+			lastReview: {
+				observationId: "synthetic-observation",
+				patterns: review.packet.patterns,
+			},
+		});
+		expect((result.state as typeof previous).pending).toHaveLength(32);
+		expect((result.state as typeof previous).predictions).toHaveLength(32);
+		expect(() =>
+			finishMakerReview(
+				review,
+				JSON.stringify({
+					...report,
+					prediction: { ...report.prediction, dueAt: input.now },
+				}),
+			),
+		).toThrow(/future/);
+	});
+});
+
+it("runs one compiled maker judgment without tools", async () => {
+	const { createInProcGraphRunner } = await import(
+		"@cogni/shared-langgraph-graphs/inproc"
+	);
+	const calls: unknown[] = [];
+	const runner = createInProcGraphRunner({
+		createGraph: createPolyAlgorithmEvaluationGraph,
+		completionFn: (request) => {
+			calls.push(request);
+			return {
+				stream: (async function* () {
+					yield { type: "text_delta" as const, delta: "fixed judgment" };
+				})(),
+				final: Promise.resolve({
+					ok: true as const,
+					content: "fixed judgment",
+					finishReason: "stop" as const,
+				}),
+			};
+		},
+		createToolExecFn: () => async () => {
+			throw new Error("unexpected tool");
+		},
+		toolContracts: [],
+		request: {
+			runId: "synthetic-run",
+			messages: [
+				{ role: "user", content: "POLY_MAKER_REVIEW_V2\nSynthetic evidence" },
+			],
+			configurable: { model: "test", toolIds: [] },
+		},
+	});
+	const events = [];
+	for await (const event of runner.stream) events.push(event);
+	const result = await runner.final;
+	expect(result).toEqual(expect.objectContaining({ ok: true }));
+	expect(calls).toHaveLength(1);
+	expect((calls[0] as { tools?: unknown[] }).tools ?? []).toEqual([]);
+	expect(JSON.stringify(events)).toContain("fixed judgment");
 });

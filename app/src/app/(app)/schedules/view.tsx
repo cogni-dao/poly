@@ -51,6 +51,7 @@ const SCHEDULE_PRESETS = [
   { label: "Every 15 minutes", value: "*/15 * * * *" },
   { label: "Every 30 minutes", value: "*/30 * * * *" },
   { label: "Hourly", value: "0 * * * *" },
+  { label: "Hourly at :10", value: "10 * * * *" },
   { label: "Daily at 9:00 AM", value: "0 9 * * *" },
   { label: "Daily at 6:00 PM", value: "0 18 * * *" },
   { label: "Weekly (Monday 9 AM)", value: "0 9 * * 1" },
@@ -167,6 +168,10 @@ export function SchedulesView() {
       input: {
         messages: [{ role: "user", content: prompt.trim() }],
         modelRef: selectedModelRef,
+        ...(selectedAgent === "langgraph:poly-algorithm-evaluation" &&
+        selectedCron === "10 * * * *"
+          ? { _meta: { purpose: "poly-maker-review-v2", version: 2 } }
+          : {}),
       },
       cron: selectedCron,
       timezone: selectedTimezone,
@@ -292,6 +297,12 @@ export function SchedulesView() {
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
               />
+              {selectedAgent === "langgraph:poly-algorithm-evaluation" &&
+                selectedCron === "10 * * * *" && (
+                  <p className="text-muted-foreground text-sm">
+                    This maker review uses its own evidence and ignores the prompt.
+                  </p>
+                )}
             </div>
 
             {/* Agent Select */}

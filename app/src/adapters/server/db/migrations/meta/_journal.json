@@ -876,6 +876,13 @@
       "when": 1797470707334,
       "tag": "0125_goofy_onslaught",
       "breakpoints": true
+    },
+    {
+      "idx": 126,
+      "version": "7",
+      "when": 1797482120509,
+      "tag": "0126_gorgeous_lord_tyger",
+      "breakpoints": true
     }
   ]
 }

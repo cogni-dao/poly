@@ -74,6 +74,7 @@ export type RawAlgorithmNetPnlRow = {
 	orders_placed: number | string;
 	orders_taker: number | string;
 	orders_unproven: number | string;
+	market_breakdown?: PolyAccountAlgorithmNetPnlResponse["markets"] | null;
 };
 
 const rowsOf = <T>(result: unknown): T[] =>
@@ -115,6 +116,7 @@ export function algorithmNetPnlSelect(args: {
 	windowStart: string;
 	windowEnd: string;
 	lookbackStart: string;
+	includeMarkets?: boolean | undefined;
 }): SQL {
 	const f = polyCopyTradeFills;
 	const start = sql`${args.windowStart}::timestamptz`;
@@ -149,7 +151,18 @@ export function algorithmNetPnlSelect(args: {
 				${f.price} AS price,
 				${f.shares} AS shares,
 				${f.feesUsdc} AS fees_usdc,
-				${f.mode} AS mode
+				${f.mode} AS mode,
+				${f.algorithmVersionId} AS version,
+				${f.configHash} AS config,
+				CASE WHEN ${args.includeMarkets === true} AND ${f.correlationId} IS NOT NULL THEN (
+					SELECT CASE WHEN count(*) > 0
+						AND bool_and(COALESCE(d.algorithm_id = ${f.algorithmId} AND d.algorithm_version_id = ${f.algorithmVersionId}
+							AND d.config_hash = ${f.configHash} AND d.intent->>'planner_digest' ~ '^[0-9a-f]{40}$', false))
+						AND count(DISTINCT d.intent->>'planner_digest') = 1
+					THEN min(d.intent->>'planner_digest') END
+					FROM poly_copy_trade_decisions d
+					WHERE d.billing_account_id = ${f.billingAccountId} AND d.correlation_id = ${f.correlationId}
+				) END AS planner_digest
 			FROM ${f}
 			WHERE ${f.billingAccountId} = ${args.accountId}
 				AND ${f.algorithmId} = ${args.algorithmId}
@@ -262,6 +275,23 @@ export function algorithmNetPnlSelect(args: {
 			JOIN cond c USING (condition_id)
 			LEFT JOIN settled s USING (condition_id)
 		),
+		market_lineage AS (
+			SELECT condition_id,
+				CASE WHEN count(DISTINCT version) = 1 AND bool_and(version IS NOT NULL) THEN min(version) END AS version,
+				CASE WHEN count(DISTINCT config) = 1 AND bool_and(config IS NOT NULL) THEN min(config) END AS config,
+				CASE WHEN count(DISTINCT planner_digest) = 1 AND bool_and(planner_digest IS NOT NULL) THEN min(planner_digest) END AS planner_digest
+			FROM fv WHERE ${args.includeMarkets === true} GROUP BY condition_id
+		),
+		market_rows AS (
+			SELECT tok.condition_id, max(ml.version) AS version, max(ml.config) AS config, max(ml.planner_digest) AS planner_digest,
+				sum(fills) AS fills, sum(buy_cost) AS buy_cost, sum(fees) AS fees,
+				sum((buy_shares - sell_shares) * payout + sell_proceeds - buy_cost - fees) AS net,
+				count(*) FILTER (WHERE token_id IS NOT NULL AND buy_shares > 0) = 1 AS one_sided,
+				CASE WHEN count(*) = 1 AND bool_and(token_id IS NOT NULL AND buy_shares > 0 AND sell_shares = 0 AND payout IS NOT NULL) THEN 0
+				WHEN count(*) = 2 AND bool_and(token_id IS NOT NULL AND buy_shares > 0 AND sell_shares = 0 AND payout IS NOT NULL)
+				THEN min(buy_shares) * (sum(payout) - sum(buy_cost / NULLIF(buy_shares, 0)) - sum(fees / NULLIF(buy_shares, 0))) END AS paired
+			FROM tok LEFT JOIN market_lineage ml ON ml.condition_id = tok.condition_id WHERE ${args.includeMarkets === true} AND is_settled GROUP BY tok.condition_id
+		),
 		orders AS (
 			SELECT ${f.attributes}->>'post_only' AS post_only
 			FROM ${f}
@@ -291,6 +321,13 @@ export function algorithmNetPnlSelect(args: {
 			count(*) FILTER (WHERE is_settled AND buy_shares - sell_shares < 0) AS net_short_tokens,
 			count(DISTINCT condition_id) FILTER (WHERE is_open) AS open_markets,
 			COALESCE(sum(buy_cost) FILTER (WHERE is_open), 0)::text AS open_cost,
+			CASE WHEN ${args.includeMarkets === true} THEN (
+				SELECT jsonb_build_object('overflow', (SELECT count(*) > 512 FROM market_rows), 'rows', COALESCE(jsonb_agg(jsonb_build_object(
+					'conditionId', condition_id, 'version', version, 'config', config, 'plannerDigest', planner_digest,
+					'fills', fills, 'netUsdc', net, 'buyCostUsdc', buy_cost, 'feesUsdc', fees,
+					'pairedNetUsdc', paired, 'residualNetUsdc', net - paired, 'oneSided', one_sided
+				) ORDER BY condition_id), '[]'::jsonb)) FROM (SELECT * FROM market_rows ORDER BY condition_id LIMIT 512) m
+			) ELSE NULL END AS market_breakdown,
 			(SELECT count(*) FROM orders) AS orders_placed,
 			(SELECT count(*) FROM orders WHERE post_only = 'false') AS orders_taker,
 			(SELECT count(*) FROM orders WHERE post_only IS NULL
@@ -364,6 +401,9 @@ export function composeAlgorithmNetPnl(args: {
 			taker: int(row.orders_taker),
 			unproven: int(row.orders_unproven),
 		},
+		...(args.query.include_markets && row.market_breakdown
+			? { markets: row.market_breakdown }
+			: {}),
 		spine: "poly_copy_trade_fills",
 	};
 }
@@ -386,6 +426,7 @@ export async function getAlgorithmNetPnlForAccount(
 				windowStart: new Date(query.window_start).toISOString(),
 				windowEnd: new Date(query.window_end).toISOString(),
 				lookbackStart,
+				includeMarkets: query.include_markets,
 			}),
 		),
 	);

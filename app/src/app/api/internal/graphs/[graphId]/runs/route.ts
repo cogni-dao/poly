@@ -37,6 +37,7 @@ import {
   persistAssistantThenPublishTerminal,
   TerminalPublicationError,
 } from "@/app/_lib/ai/durable-chat-terminal";
+import { beginMakerReview, isMakerReview } from "@/bootstrap/ai/maker-review";
 import { verifyChatActor } from "@/bootstrap/chat-actor-proof";
 import { getContainer } from "@/bootstrap/container";
 import {
@@ -222,6 +223,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       runId: providedRunId,
     } = parseResult.data;
     let runId = providedRunId ?? randomUUID();
+    const makerReview = isMakerReview(graphId, input, executionGrantId);
     const sharedChat = graphId === "langgraph:cogni" && !executionGrantId;
     const claimKey = input.executionClaimKey;
     if (
@@ -299,7 +301,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           >
         >
       | undefined;
-    if (graphId === "langgraph:cogni" && executionGrantId) {
+    if ((graphId === "langgraph:cogni" || makerReview) && executionGrantId) {
       try {
         verifiedCogniGrant =
           await container.executionGrantWorkerPort.validateGrantForGraph(
@@ -698,6 +700,86 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
 
     const accountService = container.accountsForUser(toUserId(actorUserId));
 
+
+    // This opt-in is accepted only with a validated schedule grant. Its evidence is
+    // constructed here, never from caller messages or state keys.
+    let maker: Awaited<ReturnType<typeof beginMakerReview>> | undefined;
+    if (makerReview) {
+      const preflightHeartbeat = setInterval(() => {
+        void container.executionRequestPort
+          .heartbeatRequest(
+            idempotencyKey,
+            new Date(Date.now() + EXECUTION_LEASE_MS).toISOString(),
+          )
+          .catch((err) =>
+            log.warn({ runId, err }, "Execution lease heartbeat failed"),
+          );
+      }, EXECUTION_HEARTBEAT_MS);
+      preflightHeartbeat.unref();
+
+      try {
+        maker = await beginMakerReview({
+          accountId: billingAccountId,
+          userId: actorUserId,
+          runId,
+        });
+        if (maker.kind !== "review") {
+          await maker.release();
+          const receipt = JSON.stringify({ schemaVersion: 2, verdict: maker.kind === "skip" ? "no_change" : "gap", reason: maker.reason, observationId: maker.observationId, sandbox: "unavailable", triage: "unavailable" });
+          await persistAssistantThenPublishTerminal({
+            runId, ...(stateKey ? { stateKey } : {}), actorUserId,
+            accumulatedEvents: [{ type: "assistant_final", content: receipt }],
+            threadPersistenceForUser: (userId) => container.threadPersistenceForUser(userId),
+            publishTerminal: async () => {
+              await container.runStream.publish(runId, { type: "assistant_final", content: receipt });
+              await container.runStream.publish(runId, { type: "done" });
+              try {
+                await container.runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
+              } catch (expireError) {
+                log.warn({ runId, err: expireError }, "Redis expiry after terminal publication failed");
+              }
+            },
+          });
+          await container.executionRequestPort.finalizeRequest(idempotencyKey, {
+            ok: true,
+            errorCode: null,
+          });
+          await container.graphRunRepository.markRunCompleted(
+            SYSTEM_ACTOR,
+            runId,
+            "success",
+          );
+          return NextResponse.json(
+            { ok: true, runId, traceId },
+            { status: 200 },
+          );
+        }
+      } catch {
+        log.warn({ runId }, "Maker review preflight refused");
+        try {
+          await container.runStream.publish(runId, { type: "error", error: "internal" });
+          await container.runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
+        } catch (publishError) { log.warn({ runId, err: publishError }, "Maker review error publication failed"); }
+        await container.executionRequestPort.finalizeRequest(idempotencyKey, {
+          ok: false,
+          errorCode: "internal",
+        });
+        await container.graphRunRepository.markRunCompleted(
+          SYSTEM_ACTOR,
+          runId,
+          "error",
+          "Maker review preflight refused",
+          "internal",
+        );
+        return NextResponse.json(
+          { ok: false, runId, traceId, error: "internal" },
+          { status: 200 },
+        );
+      } finally {
+        clearInterval(preflightHeartbeat);
+      }
+    }
+
     // Create preflight credit check closure
     // Per CREDITS_ENFORCED_AT_EXECUTION_PORT: decorator handles all execution paths
     const preflightCheckFn: PreflightCreditCheckFn = (
@@ -730,69 +812,90 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     }
 
     // Create graph executor and run
-    const executor = createGraphExecutor(executeStream, toUserId(actorUserId));
-    const scopedExecutor = createScopedGraphExecutor({
-      executor,
-      preflightCheckFn,
-      commitByoUsage: async (fact, log) => {
-        await commitUsageFact(
-          fact,
-          {
-            runId: fact.runId,
-            attempt: fact.attempt,
-            ingressRequestId: fact.runId,
-          },
-          accountService,
-          log as import("pino").Logger,
-        );
-      },
-      billing: {
-        billingAccountId,
-        virtualKeyId,
-      },
-      resolver: container.providerResolver,
-      actorId: actorUserId,
-      runKind: ledgerRun?.runKind ?? undefined,
-      ...(container.connectionBroker
-        ? { broker: container.connectionBroker }
-        : {}),
-    });
-    const messages = (
-      messageDtos as Array<{
-        role: string;
-        content: string;
-        toolCalls?: Array<{ id: string; name: string; arguments: string }>;
-        toolCallId?: string;
-      }>
-    ).map((m) => ({
-      role: m.role as "user" | "assistant" | "system" | "tool",
-      content: m.content,
-      ...(m.toolCalls?.length ? { toolCalls: m.toolCalls } : {}),
-      ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
-    }));
-    // Forward responseFormat if provided (enables structuredOutput in GraphRunResult).
-    const responseFormat = resolveResponseFormat(input);
+    let result: ReturnType<ReturnType<typeof createScopedGraphExecutor>["runGraph"]>;
+    try {
+      const executor = createGraphExecutor(executeStream, toUserId(actorUserId));
+      const scopedExecutor = createScopedGraphExecutor({
+        executor,
+        preflightCheckFn,
+        commitByoUsage: async (fact, log) => {
+          await commitUsageFact(
+            fact,
+            {
+              runId: fact.runId,
+              attempt: fact.attempt,
+              ingressRequestId: fact.runId,
+            },
+            accountService,
+            log as import("pino").Logger,
+          );
+        },
+        billing: {
+          billingAccountId,
+          virtualKeyId,
+        },
+        resolver: container.providerResolver,
+        actorId: actorUserId,
+        runKind: ledgerRun?.runKind ?? undefined,
+        ...(container.connectionBroker
+          ? { broker: container.connectionBroker }
+          : {}),
+      });
+      const messages =
+        maker?.kind === "review"
+          ? [{ role: "user" as const, content: maker.message }]
+          : (
+        messageDtos as Array<{
+          role: string;
+          content: string;
+                toolCalls?: Array<{
+                  id: string;
+                  name: string;
+                  arguments: string;
+                }>;
+          toolCallId?: string;
+        }>
+      ).map((m) => ({
+        role: m.role as "user" | "assistant" | "system" | "tool",
+        content: m.content,
+        ...(m.toolCalls?.length ? { toolCalls: m.toolCalls } : {}),
+        ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
+      }));
+      // Forward responseFormat if provided (enables structuredOutput in GraphRunResult).
+      const responseFormat = makerReview
+        ? undefined
+        : resolveResponseFormat(input);
 
-    const result = scopedExecutor.runGraph(
-      {
-        runId,
-        graphId,
-        messages,
-        modelRef,
-        ...(stateKey !== undefined && { stateKey }),
-        ...(responseFormat !== undefined && { responseFormat }),
-      },
-      {
-        actorUserId,
-        requestId: runId,
-        ...(sessionId ? { sessionId } : {}),
-        // Set only after `verifyChatActor` accepted this run's launcher proof above; never from the payload. The shell needs it.
-        ...(sharedChat ? { runClaimVerified: true as const } : {}),
-        // A grant-backed run is a validated schedule tick (the grant was checked above): no caller waits on it, so the
-        // provider words its stop as a tick's and ends a run with no usable write tool before any model call.
-        ...(executionGrantId ? { unattended: true as const } : {}),
-      },
-    );
+      result = scopedExecutor.runGraph(
+        {
+          runId,
+          graphId,
+          messages,
+          modelRef,
+          ...(makerReview ? { toolIds: [] } : {}),
+          ...(stateKey !== undefined && { stateKey }),
+          ...(responseFormat !== undefined && { responseFormat }),
+        },
+        {
+          actorUserId,
+          requestId: runId,
+          ...(sessionId ? { sessionId } : {}),
+          // Set only after `verifyChatActor` accepted this run's launcher proof above; never from the payload. The shell needs it.
+          ...(sharedChat ? { runClaimVerified: true as const } : {}),
+          // A grant-backed run is a validated schedule tick (the grant was checked above): no caller waits on it, so the
+          // provider words its stop as a tick's and ends a run with no usable write tool before any model call.
+          ...(executionGrantId ? { unattended: true as const } : {}),
+        },
+      );
+    } catch (error) {
+      if (!makerReview) throw error;
+      if (maker?.kind === "review") {
+        try { await maker.release(); } catch { log.warn({ runId }, "Maker review lease release failed"); }
+      }
+      await container.executionRequestPort.finalizeRequest(idempotencyKey, { ok: false, errorCode: "internal" });
+      await container.graphRunRepository.markRunCompleted(SYSTEM_ACTOR, runId, "error", "Graph setup failed", "internal");
+      return NextResponse.json({ ok: false, runId, traceId, error: "internal" }, { status: 200 });
+    }
 
     const heartbeat = setInterval(() => {
       void container.executionRequestPort
@@ -805,6 +908,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         );
     }, EXECUTION_HEARTBEAT_MS);
     heartbeat.unref();
+
 
     // Consume stream, publish events to Redis, and wait for final result.
     // Per PUMP_TO_COMPLETION_VIA_REDIS: events reach Redis regardless of SSE subscribers.
@@ -824,6 +928,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       "tool_call_result",
     ]);
     const accumulatedEvents: AiEvent[] = [];
+    let makerReceipt: string | undefined;
     try {
       for await (const event of result.stream) {
         if (PERSIST_EVENT_TYPES.has(event.type)) {
@@ -836,7 +941,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           if (event.type === "done") {
             // Buffer done — enrich after stream drain when result.final resolves.
             pendingDone = event;
-          } else {
+          } else if (!makerReview) {
             await runStream.publish(runId, event);
             if (event.type === "error") {
               await runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
@@ -854,6 +959,24 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
 
       if (final.ok && !pendingDone) {
         throw new Error("Successful graph stream completed without done event");
+      }
+
+      if (maker?.kind === "review") {
+        if (!final.ok || typeof final.content !== "string")
+          throw new Error("maker_review_invalid_final");
+        if (!executionGrantId) throw new Error("maker_review_grant_missing");
+        await container.executionGrantWorkerPort.validateGrantForGraph(
+          SYSTEM_ACTOR,
+          executionGrantId,
+          graphId,
+        );
+        const validated = await maker.finish(final.content);
+        const observationId = maker.observationId;
+        await maker.release();
+        maker = undefined;
+        makerReceipt = JSON.stringify({ schemaVersion: 2, observationId, report: validated.report, sandbox: "unavailable", triage: "unavailable" });
+        accumulatedEvents.length = 0;
+        accumulatedEvents.push({ type: "assistant_final", content: makerReceipt });
       }
 
       // Terminal success is observable only after the stateful transcript is durable.
@@ -891,6 +1014,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
               );
             },
             publishTerminal: async () => {
+              if (makerReceipt) await runStream.publish(runId, { type: "assistant_final", content: makerReceipt });
               await runStream.publish(runId, enriched);
               try {
                 await runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
@@ -938,12 +1062,22 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         }
       }
     } catch (error) {
+      if (maker?.kind === "review") {
+        try {
+          await maker.release();
+        } catch {
+          log.warn(
+            { runId },
+            "Maker review lease release failed",
+          );
+        }
+      }
       const errorCode = isInsufficientCreditsPortError(error)
         ? "insufficient_credits"
         : "internal";
 
       log.warn(
-        { runId, graphId, errorCode, err: error },
+        { runId, graphId, errorCode, ...(makerReview ? {} : { err: error }) },
         "Graph execution failed before durable terminal publication",
       );
 

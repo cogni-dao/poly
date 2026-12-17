@@ -1,34 +1,41 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
-
-/** Node-local, GraphRunWorkflow-compatible algorithm evaluation graph. */
 import type { CreateReactAgentGraphOptions } from "@cogni/langgraph-graphs/graphs";
-import { createReactAgent } from "@langchain/langgraph/prebuilt";
+import { createCogniProgram } from "@cogni/shared-langgraph-graphs/graphs";
 
-import {
-	POLY_ALGORITHM_EVALUATION_RESPONSE_PROMPT,
-	POLY_ALGORITHM_EVALUATION_SYSTEM_PROMPT,
-} from "./prompts";
+import { POLY_ALGORITHM_EVALUATION_SYSTEM_PROMPT } from "./prompts";
 
 export const POLY_ALGORITHM_EVALUATION_GRAPH_NAME =
 	"poly-algorithm-evaluation" as const;
 
-/**
- * NOTE: Return type intentionally not annotated (TYPE_TRANSPARENT_RETURN).
- * The response schema is fixed here so Temporal schedules receive typed output
- * without serializing a Zod schema in their input payload.
- */
+// The public return alias preserves the compiled program type across declaration emit;
+// inference otherwise leaks a private bundled declaration (TS2742).
+type MakerProgram = ReturnType<typeof createCogniProgram>;
+
+/** Host constructs this program for one run and supplies its trusted bounded packet. */
 export function createPolyAlgorithmEvaluationGraph(
 	opts: CreateReactAgentGraphOptions,
-) {
-	// The final report is the last assistant message, shaped by the response prompt and
-	// validated by readers with PolyAlgorithmEvaluationReportSchema. `responseFormat` is
-	// deliberately not used: CogniCompletionAdapter.withStructuredOutput never sends the
-	// schema to the model, and three candidate runs (8378f444, 09f68006, e7d46dca) failed
-	// there with every top-level key undefined while the thread kept no output to inspect.
-	return createReactAgent({
-		llm: opts.llm,
-		tools: [...opts.tools],
-		messageModifier: `${POLY_ALGORITHM_EVALUATION_SYSTEM_PROMPT}\n\nFinal answer contract:\n${POLY_ALGORITHM_EVALUATION_RESPONSE_PROMPT}`,
+): MakerProgram {
+	let calls = 0;
+	return createCogniProgram({
+		...opts,
+		systemPrompt: POLY_ALGORITHM_EVALUATION_SYSTEM_PROMPT,
+		tools: [],
+		children: [],
+		guardedTools: [],
+		disableCheckpointer: true,
+		programMiddleware: [
+			{
+				name: "MakerReviewOneJudgment",
+				wrapModelCall: async (request, handler) => {
+					calls += 1;
+					if (calls > 1) throw new Error("maker_review_model_call_limit");
+					const response = await handler({ ...request, tools: [] });
+					if (response.tool_calls?.length)
+						throw new Error("maker_review_tool_call_forbidden");
+					return response;
+				},
+			},
+		],
 	});
 }
