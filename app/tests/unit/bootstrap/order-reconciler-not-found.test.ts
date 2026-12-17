@@ -869,6 +869,63 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 			matchedShares,
 			limitPrice: 0.7,
 		});
+	it.each(["open", "partial", "pending"] as const)(
+		"cancels the %s slot on authenticated terminal quantity, retains subsets, and resolves exact tape",
+		async (status) => {
+			let indexedShares = 2;
+			const h = harness([row({ status })], {
+				trades: async () =>
+					fills({
+						filledShares: indexedShares,
+						filledUsdc: indexedShares * 0.6,
+						fillPrice: 0.6,
+						tradeIds: ["trade"],
+					}),
+			});
+			h.getOrderForTenant.mockRejectedValue(
+				Object.assign(pending(), { venueStatus: "filled" }),
+			);
+			await runReconcileOnce(h.deps);
+			expect(h.updateStatus.mock.calls[0]?.[0]).toMatchObject({
+				status: "canceled",
+				fill_accounting_pending: {
+					matchedShares: 5,
+					nonRestingObservedAtMs: NOW.getTime(),
+				},
+			});
+			expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+				status: "canceled",
+				total_shares: 2,
+				fill_accounting_pending: { matchedShares: 5 },
+			});
+			expect(
+				h.updateStatus.mock.calls.every(
+					([update]) => update.fill_accounting_resolution === undefined,
+				),
+			).toBe(true);
+			indexedShares = 5;
+			h.updateStatus.mockClear();
+			await runReconcileOnce(h.deps);
+			expect(h.updateStatus.mock.calls[0]?.[0]).toMatchObject({
+				status: "canceled",
+				fill_accounting_pending: { matchedShares: 5 },
+			});
+			expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+				status: "filled",
+				total_shares: 5,
+				fill_accounting_resolution: {
+					matchedShares: 5,
+					complete: true,
+					expectedPending: { orderId: "0xorder", matchedShares: 5 },
+				},
+			});
+			expect(
+				h.updateStatus.mock.calls.filter(
+					([update]) => update.fill_accounting_resolution !== undefined,
+				),
+			).toHaveLength(1);
+		},
+	);
 	it("retains newer resting ownership over a saved canceled status when accounting is pending", async () => {
 		const h = harness([row({ status: "canceled" })], {
 			trades: async () =>

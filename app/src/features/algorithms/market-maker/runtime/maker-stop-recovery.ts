@@ -352,6 +352,7 @@ export async function recoverMakerOrders(deps: {
 						let expectedMatchedShares: number | null = null;
 						let pendingIdentityMismatch = false;
 						let pendingFillAccounting = false;
+						let effectiveStatus = row.status ?? "open";
 						const result = await deps.read(row.order_id).catch((err) => {
 							pendingFillAccounting = isFillAccountingPendingError(err);
 							if (pendingFillAccounting) {
@@ -431,8 +432,9 @@ export async function recoverMakerOrders(deps: {
 												}
 											: (hint.venueStatus === "filled" ||
 														hint.venueStatus === "canceled") &&
-													marker &&
-													isPendingResting(marker)
+													expectedMatchedShares !== null &&
+													(!marker?.nonRestingObservedAtMs ||
+														isPendingResting(marker))
 												? {
 														nonRestingObservedAtMs: Math.max(
 															nowMs,
@@ -452,6 +454,17 @@ export async function recoverMakerOrders(deps: {
 												: (marker?.latestMatchedIncreaseAtMs ??
 													(matchedShares ? nowMs : null)),
 									};
+								if (
+									(hint.venueStatus === "filled" ||
+										hint.venueStatus === "canceled") &&
+									expectedMatchedShares !== null &&
+									marker &&
+									!isPendingResting(marker) &&
+									(effectiveStatus === "open" ||
+										effectiveStatus === "partial" ||
+										effectiveStatus === "pending")
+								)
+									effectiveStatus = "canceled";
 							}
 							return null;
 						});
@@ -463,7 +476,7 @@ export async function recoverMakerOrders(deps: {
 							await deps.ledger.updateStatus({
 								client_order_id: row.client_order_id,
 								order_id: row.order_id,
-								status: row.status ?? "open",
+								status: effectiveStatus,
 								fill_accounting_pending: marker,
 								hot: true,
 							});
@@ -498,7 +511,7 @@ export async function recoverMakerOrders(deps: {
 								"status" in result &&
 								result.status === "not_found";
 							const resolved = await tryResolveFromTrades({
-								row,
+								row: { ...row, status: effectiveStatus },
 								orderId: row.order_id,
 								cancelProven,
 								pendingFillAccounting,

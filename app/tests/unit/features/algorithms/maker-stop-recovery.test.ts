@@ -22,7 +22,8 @@ const marker = {
 function setup(
 	shares: number,
 	hint: number | null = 5,
-	initialMarker: FillAccountingPending = marker,
+	initialMarker: FillAccountingPending | null = marker,
+	initialStatus: "open" | "partial" | "pending" | "canceled" = "canceled",
 ) {
 	const updateStatus = vi.fn(async (_input: Record<string, unknown>) => {});
 	const args = {
@@ -32,7 +33,7 @@ function setup(
 					billing_account_id: "account",
 					client_order_id: "client",
 					order_id: "venue",
-					status: "canceled",
+					status: initialStatus,
 					mode: "live",
 					created_at: new Date(1000),
 					updated_at: new Date(2000),
@@ -82,6 +83,48 @@ function setup(
 }
 
 describe("maker stop delayed fill recovery", () => {
+	it.each(["filled", "canceled"] as const)(
+		"persists first %s pending liveness before empty or failing tape and preserves its timestamp on retry",
+		async (venueStatus) => {
+			const h = setup(0, 5, null, "open");
+			const terminalError = Object.assign(new Error("delayed tape"), {
+				name: "FillAccountingPendingError",
+				code: "fill_accounting_pending",
+				orderId: "venue",
+				matchedShares: 5,
+				venueStatus,
+			});
+			h.args.read.mockRejectedValue(terminalError);
+			expect(
+				await recoverMakerOrders({ ...h.args, clock: () => new Date(5000) }),
+			).toBe(false);
+			const saved = h.updateStatus.mock.calls[0]?.[0]
+				.fill_accounting_pending as FillAccountingPending;
+			expect(h.updateStatus.mock.calls[0]?.[0]).toMatchObject({
+				status: "canceled",
+				fill_accounting_pending: {
+					matchedShares: 5,
+					nonRestingObservedAtMs: 5000,
+				},
+			});
+			const restarted = setup(0, 5, saved, "canceled");
+			restarted.args.read.mockRejectedValue(terminalError);
+			restarted.args.readTrades.mockRejectedValue(new Error("unavailable"));
+			expect(
+				await recoverMakerOrders({
+					...restarted.args,
+					clock: () => new Date(6000),
+				}),
+			).toBe(false);
+			expect(restarted.updateStatus.mock.calls[0]?.[0]).toMatchObject({
+				status: "canceled",
+				fill_accounting_pending: {
+					matchedShares: 5,
+					nonRestingObservedAtMs: 5000,
+				},
+			});
+		},
+	);
 	it("does not settle a newer partial pending receipt from an older cancel or an empty open-order snapshot", async () => {
 		const h = setup(5);
 		h.args.read.mockRejectedValue(

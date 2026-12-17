@@ -931,6 +931,69 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 		},
 	);
 
+	it("retains the open slot against older or tied terminal hints without losing a larger matched floor", async () => {
+		const h = await pendingOrder();
+		const resting = {
+			...h.marker,
+			restingObservedAtMs: 3000,
+			nonRestingObservedAtMs: 2000,
+		};
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "open",
+			fill_accounting_pending: resting,
+		});
+		for (const nonRestingObservedAtMs of [2500, 3000]) {
+			await h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "canceled",
+				fill_accounting_pending: {
+					...h.marker,
+					matchedShares: 6,
+					latestMatchedIncreaseAtMs: 3500,
+					nonRestingObservedAtMs,
+				},
+			});
+			expect(await h.read()).toMatchObject({
+				status: "open",
+				attributes: {
+					fill_accounting_pending: {
+						matchedShares: 6,
+						restingObservedAtMs: 3000,
+						nonRestingObservedAtMs,
+					},
+				},
+			});
+		}
+		const terminal = {
+			...h.marker,
+			matchedShares: 6,
+			latestMatchedIncreaseAtMs: 3500,
+			restingObservedAtMs: 3000,
+			nonRestingObservedAtMs: 4000,
+		};
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "canceled",
+			fill_accounting_pending: terminal,
+		});
+		expect(await h.read()).toMatchObject({ status: "canceled" });
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "canceled",
+			fill_accounting_pending: { ...terminal, restingObservedAtMs: 5000 },
+		});
+		expect(await h.read()).toMatchObject({
+			status: "canceled",
+			attributes: {
+				fill_accounting_pending: {
+					matchedShares: 6,
+					restingObservedAtMs: 5000,
+				},
+			},
+		});
+	});
+
 	it("merges authenticated liveness observations monotonically in both ledger writers", async () => {
 		const h = await pendingOrder();
 		const first = {

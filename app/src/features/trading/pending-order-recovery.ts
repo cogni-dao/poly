@@ -130,7 +130,9 @@ export async function recoverPendingOrderAccounting(
 						(prior?.nonRestingObservedAtMs ?? 0) + 1,
 					),
 				}
-			: nonResting && prior && isPendingResting(prior)
+			: nonResting &&
+					observedShares !== null &&
+					(!prior?.nonRestingObservedAtMs || isPendingResting(prior))
 				? {
 						nonRestingObservedAtMs: Math.max(
 							nowMs,
@@ -139,10 +141,21 @@ export async function recoverPendingOrderAccounting(
 					}
 				: {}),
 	};
+	// An authenticated terminal quantity releases only the resting slot. Its
+	// matched floor and accounting ownership remain durable until tape agrees.
+	const effectiveStatus =
+		nonResting &&
+		observedShares !== null &&
+		!isPendingResting(marker) &&
+		(row.status === "open" ||
+			row.status === "partial" ||
+			row.status === "pending")
+			? "canceled"
+			: row.status;
 	await deps.ledger.updateStatus({
 		client_order_id: row.client_order_id,
 		order_id: row.order_id,
-		status: row.status,
+		status: effectiveStatus,
 		fill_accounting_pending: marker,
 	});
 	deps.report(
@@ -150,7 +163,7 @@ export async function recoverPendingOrderAccounting(
 			client_order_id: row.client_order_id,
 			order_id: row.order_id,
 			from: row.status,
-			to: row.status,
+			to: effectiveStatus,
 			fill_accounting_pending: true,
 			expected_matched_shares: matchedShares,
 			pending_age_ms:
@@ -194,7 +207,7 @@ export async function recoverPendingOrderAccounting(
 		await deps.ledger.updateStatus({
 			client_order_id: row.client_order_id,
 			order_id: row.order_id,
-			status: row.status,
+			status: effectiveStatus,
 			fill_accounting_pending: {
 				...advanceFillAccountingPending(marker, fills.filledShares, nowMs),
 				quantityConflict: true,
@@ -210,7 +223,7 @@ export async function recoverPendingOrderAccounting(
 	const tolerance = Math.max(1e-6, (matchedShares ?? 0) * 1e-9);
 	const complete =
 		!isPendingResting(marker) &&
-		(row.status === "canceled" || row.status === "filled") &&
+		(effectiveStatus === "canceled" || effectiveStatus === "filled") &&
 		matchedShares !== null &&
 		(observedShares !== null
 			? Math.abs(observedShares - matchedShares) <= tolerance
@@ -220,7 +233,7 @@ export async function recoverPendingOrderAccounting(
 	await deps.ledger.updateStatus({
 		client_order_id: row.client_order_id,
 		order_id: row.order_id,
-		status: complete ? "filled" : row.status,
+		status: complete ? "filled" : effectiveStatus,
 		filled_size_usdc: fills.filledUsdc,
 		fill_price: fills.fillPrice,
 		total_shares: fills.filledShares,
@@ -246,13 +259,13 @@ export async function recoverPendingOrderAccounting(
 						: marker,
 				}),
 	});
-	deps.onOrderChanged?.(row, { status: complete ? "filled" : row.status });
+	deps.onOrderChanged?.(row, { status: complete ? "filled" : effectiveStatus });
 	deps.report(
 		{
 			client_order_id: row.client_order_id,
 			order_id: row.order_id,
 			from: row.status,
-			to: complete ? "filled" : row.status,
+			to: complete ? "filled" : effectiveStatus,
 			filled_shares: fills.filledShares,
 			expected_matched_shares: matchedShares,
 			fill_accounting_pending: !complete,

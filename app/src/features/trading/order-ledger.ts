@@ -3023,6 +3023,18 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					if (marker && marker.clientOrderId !== input.client_order_id)
 						throw new Error("fill_accounting_pending_identity_mismatch");
 					let nextStatus = monotonicLedgerStatus(current.status, input.status);
+					// A delayed terminal writer must retain a newer authenticated resting
+					// observation and its slot while still merging the accounting floor.
+					if (
+						input.status === "canceled" &&
+						input.fill_accounting_pending &&
+						marker &&
+						isPendingResting(marker) &&
+						(current.status === "pending" ||
+							current.status === "open" ||
+							current.status === "partial")
+					)
+						nextStatus = current.status;
 					const positionLifecycle = lifecycleFromOrderUpdate(
 						nextStatus,
 						input.filled_size_usdc,
