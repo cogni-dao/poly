@@ -1572,7 +1572,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 
 	describe("self-healing fee provenance and 0125 partial index (bug.5162)", () => {
 		it("builds and verifies poly_copy_trade_fills_fee_provenance_missing_idx via prepareHydrationIndexes", async () => {
-			const client = await getSeedDb().$client.reserve();
+			const client = await getAppDb().$client.reserve();
 			const folder = fileURLToPath(
 				new URL("../../../src/adapters/server/db/migrations", import.meta.url),
 			);
@@ -1609,6 +1609,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 				for (const statement of statements) {
 					if (statement.trim()) await client.unsafe(statement);
 				}
+				await prepareHydrationIndexes(client, folder);
 				await client`RESET lock_timeout`;
 				await client`RESET statement_timeout`;
 				client.release();
@@ -1671,7 +1672,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					FROM generate_series(1, 600) n
 				`);
 
-				await seed.execute(sql`ANALYZE poly_copy_trade_fills`);
+				await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
 
 				// 1) Empty steady-state EXPLAIN must use partial index with zero Seq Scan.
 				const dialect = new PgDialect();
@@ -1748,8 +1749,19 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					),
 				).toBe(false);
 
+				const preExistingEligible = await seed
+					.selectDistinct({
+						billingAccountId: polyCopyTradeFills.billingAccountId,
+					})
+					.from(polyCopyTradeFills)
+					.where(missingLiveFillFeeProvenance);
+				const preExistingAccountIds = preExistingEligible.map(
+					(r) => r.billingAccountId,
+				);
+
 				// Seed 12 accounts: acct[0] excluded (no_connection), acct[1] in future backoff,
-				// acct[2..11] ready, plus 1 exhausted, 1 paper, 1 null shares, 1 positive fee row.
+				// acct[2..11] ready (with acct[5] holding a poisoned non-UTC retry stamp that CASE must treat as ready),
+				// plus 1 exhausted, 1 paper, 1 null shares, 1 positive fee row.
 				const baseRows = [
 					...accountIds.map((acctId, idx) => ({
 						billingAccountId: acctId,
@@ -1781,11 +1793,18 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 											NOW + 10 * 60_000,
 										).toISOString(),
 									}
-								: {
-										condition_id: mktCond,
-										token_id: token(99, 1),
-										side: "BUY",
-									},
+								: idx === 5
+									? {
+											condition_id: mktCond,
+											token_id: token(99, 1),
+											side: "BUY",
+											fee_provenance_next_retry_at: "not-a-timestamp",
+										}
+									: {
+											condition_id: mktCond,
+											token_id: token(99, 1),
+											side: "BUY",
+										},
 					})),
 					{
 						billingAccountId: acctAt(2),
@@ -1868,7 +1887,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					},
 				];
 				await seed.insert(polyCopyTradeFills).values(baseRows);
-				await seed.execute(sql`ANALYZE poly_copy_trade_fills`);
+				await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
 
 				// Populated multi-account EXPLAIN on Step 2 must use the partial index without Seq Scan.
 				const popPlanRaw = await seed.$client.unsafe(
@@ -1891,10 +1910,11 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					),
 				).toBe(false);
 
-				// Rotation test: exclude acct[0], acct[1] in future backoff, only 5 accounts per slice -> rotates cleanly with wrap-around.
+				// Rotation test: exclude acct[0] and any pre-existing suite accounts; acct[1] in future backoff;
+				// 5 accounts per slice rotates cleanly with wrap-around.
 				const scan1 = await listMissingFn({
 					maxAccounts: 5,
-					excludeAccountIds: [acctAt(0)],
+					excludeAccountIds: [acctAt(0), ...preExistingAccountIds],
 					now: new Date(NOW),
 				});
 				expect(scan1.rows.map((r) => r.billing_account_id)).toEqual(
@@ -1905,7 +1925,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 				const scan2 = await listMissingFn({
 					maxAccounts: 6,
 					afterBillingAccountId: scan1.nextAccountCursor,
-					excludeAccountIds: [acctAt(0)],
+					excludeAccountIds: [acctAt(0), ...preExistingAccountIds],
 					now: new Date(NOW),
 				});
 				expect(scan2.rows.map((r) => r.billing_account_id)).toEqual([

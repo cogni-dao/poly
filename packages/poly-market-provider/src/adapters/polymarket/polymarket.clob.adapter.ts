@@ -2806,6 +2806,7 @@ export function aggregateRealizedFillForOrder(
 	let sawMaker = false;
 
 	for (const trade of trades) {
+		if (typeof trade?.status !== "string") return null;
 		const normalizedStatus = trade.status.trim().toUpperCase();
 		if (
 			seen.has(trade.id) ||

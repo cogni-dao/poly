@@ -1616,6 +1616,17 @@ describe("PolymarketClobAdapter", () => {
 			]);
 			expect(mixed?.executionRole).toBe("mixed");
 
+			// Missing or non-string trade status fails closed (null).
+			expect(
+				aggregateRealizedFillForOrder("0xmissingstatus", [
+					tradeRow({
+						id: "t-nostatus",
+						status: undefined as unknown as string,
+						taker_order_id: "0xmissingstatus",
+					}) as never,
+				]),
+			).toBeNull();
+
 			// Self-cross ambiguity inside one single trade must fail closed (null).
 			const collision = aggregateRealizedFillForOrder("0xboth", [
 				tradeRow({

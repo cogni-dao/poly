@@ -276,6 +276,7 @@ import {
 import { serverEnv } from "@/shared/env/server-env";
 import { makeLogger } from "@/shared/observability";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import {
 	clearProcessSingleton,
 	processSingleton,
@@ -2910,10 +2911,13 @@ function createContainer(): Container {
 				}
 				_feeProvenanceReconcilerStop = provenanceStop;
 			} catch (err: unknown) {
+				const { err_class, err_code } = safeErrorDimensions(err);
 				log.error(
 					{
 						event: EVENT_NAMES.POLY_FEE_PROVENANCE_RECONCILE_ERROR,
-						err: err instanceof Error ? err.message : String(err),
+						errorCode: "fee_provenance_reconciler_boot_failed",
+						err_class,
+						err_code,
 					},
 					"fee provenance reconciler boot failed",
 				);

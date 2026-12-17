@@ -718,6 +718,7 @@ export function createFeeProvenanceReconciler(
 				log.error(
 					{
 						event: EVENT_NAMES.POLY_FEE_PROVENANCE_RECONCILE_ERROR,
+						errorCode: "fee_provenance_tick_failed",
 						err_class,
 						err_code,
 						duration_ms: Date.now() - startMs,

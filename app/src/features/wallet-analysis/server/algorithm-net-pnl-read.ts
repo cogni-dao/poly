@@ -105,7 +105,9 @@ export function algorithmNetPnlLookbackStart(windowStart: string): string {
  * recorded one (redeem's chain payout) or 1 for `winner` / 0 for `loser` (the CLOB writer
  * writes a terminal row only for a unique winner). A settled market conflicts when it has
  * more than one winner without a payout, no winner at all, or a token whose case-variant
- * rows disagree. Only live post-only rows are maker fills.
+ * rows disagree. Live maker fills come from placement-time `post_only = true`
+ * or verified `clob_associated_trades` rows with `venue_fill_role = 'maker'`
+ * (a `taker` or `mixed` trade role fails closed even if `post_only = true`).
  */
 export function algorithmNetPnlSelect(args: {
 	accountId: string;
@@ -132,15 +134,15 @@ export function algorithmNetPnlSelect(args: {
 				COALESCE(
 					${f.mode} = 'live'
 					AND (
-						${f.attributes}->>'post_only' = 'true'
+						COALESCE(${f.attributes}->>'post_only', '') = 'true'
 						OR (
-							${f.attributes}->>'fee_provenance_source' = 'clob_associated_trades'
-							AND ${f.attributes}->>'venue_fill_role' = 'maker'
+							COALESCE(${f.attributes}->>'fee_provenance_source', '') = 'clob_associated_trades'
+							AND COALESCE(${f.attributes}->>'venue_fill_role', '') = 'maker'
 						)
 					)
 					AND NOT (
-						${f.attributes}->>'fee_provenance_source' = 'clob_associated_trades'
-						AND ${f.attributes}->>'venue_fill_role' IN ('taker', 'mixed')
+						COALESCE(${f.attributes}->>'fee_provenance_source', '') = 'clob_associated_trades'
+						AND COALESCE(${f.attributes}->>'venue_fill_role', '') IN ('taker', 'mixed')
 					),
 					false
 				) AS live_maker,

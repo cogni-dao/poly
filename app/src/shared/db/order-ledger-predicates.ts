@@ -103,7 +103,9 @@ const ISO_8601_UTC_REGEX =
  * Invalid or non-UTC strings are treated as ready so a corrupted stamp never wedges recovery.
  */
 export function feeProvenanceRetryReadySql(nowIso: string) {
-	return sql`(NULLIF(${polyCopyTradeFills.attributes}->>'fee_provenance_next_retry_at', '') IS NULL
-    OR NOT (${polyCopyTradeFills.attributes}->>'fee_provenance_next_retry_at' ~ ${ISO_8601_UTC_REGEX})
-    OR (${polyCopyTradeFills.attributes}->>'fee_provenance_next_retry_at')::timestamptz <= ${nowIso}::timestamptz)`;
+	return sql`CASE
+    WHEN NULLIF(${polyCopyTradeFills.attributes}->>'fee_provenance_next_retry_at', '') ~ ${ISO_8601_UTC_REGEX}
+    THEN (${polyCopyTradeFills.attributes}->>'fee_provenance_next_retry_at')::timestamptz <= ${nowIso}::timestamptz
+    ELSE true
+  END`;
 }
