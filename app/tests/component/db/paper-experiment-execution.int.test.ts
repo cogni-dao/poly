@@ -9,6 +9,7 @@ import type { OrderIntent, OrderReceipt } from "@cogni/poly-market-provider";
 import type { PolyTraderWalletPort } from "@cogni/poly-wallet";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import type { Logger } from "pino";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPolyTradeExecutorFactory } from "@/bootstrap/capabilities/poly-trade-executor";
@@ -573,6 +574,29 @@ describe("preview paper execution boundary against PostgreSQL and recording pape
 	it("uses one batch read and leaves production controls untouched without reads", async () => {
 		const db = getSeedDb();
 		const read = vi.spyOn(db, "execute");
+		const statements: Array<{ sql: string; params: unknown[] }> = [];
+		const dialect = new PgDialect();
+		const transact = db.transaction.bind(db);
+		const transactions = vi.spyOn(db, "transaction").mockImplementation(((
+			callback,
+			config,
+		) =>
+			transact(async (tx) => {
+				const execute = tx.execute.bind(tx);
+				const observed = vi.spyOn(tx, "execute").mockImplementation((query) => {
+					statements.push(
+						dialect.sqlToQuery(
+							typeof query === "string" ? sql.raw(query) : query.getSQL(),
+						),
+					);
+					return execute(query);
+				});
+				try {
+					return await callback(tx);
+				} finally {
+					observed.mockRestore();
+				}
+			}, config)) as Database["transaction"]);
 		const controls = Array.from(
 			{ length: 100 },
 			(_, i) => ({ billingAccountId: `ordinary-${i}` }) as MakerRuntimeControl,
@@ -584,8 +608,21 @@ describe("preview paper execution boundary against PostgreSQL and recording pape
 			systemPrincipalId: COGNI_SYSTEM_PRINCIPAL_USER_ID,
 		});
 		expect(await local.checkControls(controls)).toHaveLength(100);
-		expect(read).toHaveBeenCalledTimes(1);
+		expect(transactions).toHaveBeenCalledTimes(1);
+		expect(read).not.toHaveBeenCalled();
+		expect(statements).toHaveLength(2);
+		expect(statements[0]?.sql).toContain("set_config('statement_timeout'");
+		expect(statements[0]?.sql).toContain("set_config('lock_timeout'");
+		const enrollmentReads = statements.filter((query) =>
+			query.sql.includes("select e.*"),
+		);
+		expect(enrollmentReads).toHaveLength(1);
+		expect(enrollmentReads[0]?.params).toEqual(
+			controls.map((control) => control.billingAccountId),
+		);
 		read.mockClear();
+		transactions.mockClear();
+		statements.length = 0;
 		const production = createPreviewPaperExperimentExecution({
 			db,
 			environment: "production",
@@ -593,5 +630,7 @@ describe("preview paper execution boundary against PostgreSQL and recording pape
 		});
 		expect(await production.checkControls(controls)).toHaveLength(100);
 		expect(read).not.toHaveBeenCalled();
+		expect(transactions).not.toHaveBeenCalled();
+		expect(statements).toEqual([]);
 	});
 });
