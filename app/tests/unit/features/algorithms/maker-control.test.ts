@@ -50,7 +50,9 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 	});
 
 	it("writes setHaltState through writerDb with revision fence and reads getObservation from readDb.$client", async () => {
-		const writerExecute = vi.fn(async () => ({ rowCount: 1 }));
+		const writerExecute = vi.fn(async (_statement: SQL) => [
+			{ owned: true, changed: true },
+		]);
 		const writerClient = Object.assign(vi.fn(), {});
 		const observedAt = new Date("2026-12-17T00:00:00.000Z");
 		const readClient = Object.assign(
@@ -119,6 +121,7 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 		const store = createMakerControlStore({
 			execute: async (statement: SQL) => {
 				statements.push(dialect.sqlToQuery(statement));
+				return [{ owned: true, changed: true }];
 			},
 		} as never);
 		const key = {
@@ -140,7 +143,7 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 			expect(statement.sql).toMatch(
 				/where billing_account_id = \$\d+\s+and environment = \$\d+\s+and algorithm_id = \$\d+\s+and revision = \$\d+/,
 			);
-			expect(statement.params.slice(-4)).toEqual([
+			expect(statement.params.slice(0, 4)).toEqual([
 				key.billingAccountId,
 				key.environment,
 				key.algorithmId,
@@ -176,7 +179,7 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 			expect(requiredStatement(statements.at(-1)).sql).toContain(
 				"halt_night_loss_stop_usd = excluded.halt_night_loss_stop_usd",
 			);
-			expect(requiredStatement(statements.at(-1)).params[8]).toBeNull();
+			expect(requiredStatement(statements.at(-1)).params.at(-1)).toBeNull();
 		}
 		function requiredStatement<T>(statement: T | undefined): T {
 			if (!statement) throw new Error("missing captured statement");
@@ -660,6 +663,150 @@ describe("maker configure, enable, disable and idempotency", () => {
 });
 
 describe("maker recovery", () => {
+	it.each(["reject", "unavailable"])(
+		"retries a %s first snapshot in the same warm quote job",
+		async (failure) => {
+			const { startMarketMakerQuoteJob } = await import(
+				"@/bootstrap/jobs/market-maker-quote.job"
+			);
+			const { DEFAULT_MARKET_MAKER_CONFIG } = await import(
+				"@/features/algorithms/market-maker"
+			);
+			vi.useFakeTimers();
+			try {
+				const conditionId = `0x${"a".repeat(64)}`;
+				const identity = {
+					billingAccountId: "account",
+					conditionId,
+					mode: "live",
+				};
+				const { marketMakerTargetId } = await import(
+					"@/shared/util/poly-target-id"
+				);
+				const available = {
+					...identity,
+					status: "available",
+					complete: true,
+					rows: [],
+					pending: [],
+					orderContributions: [
+						{
+							clientOrderId: "coid",
+							orderId: "venue",
+							tokenId: "a",
+							targetId: marketMakerTargetId(conditionId),
+							shares: 0,
+							costUsdc: 0,
+							createdAtMs: Date.now(),
+							unresolved: true,
+						},
+					],
+				};
+				const snapshot = vi.fn().mockResolvedValue(available);
+				if (failure === "reject")
+					snapshot.mockRejectedValueOnce(new Error("transient"));
+				else
+					snapshot.mockResolvedValueOnce({
+						...identity,
+						status: "unavailable",
+						reason: "read_failure",
+					});
+				const placeOrder = vi.fn();
+				const cancelOrder = vi.fn();
+				const getOrder = vi.fn(async () => ({
+					found: { order_id: "venue", status: "open", filled_size_usdc: 0 },
+				}));
+				const log = {
+					info: vi.fn(),
+					debug: vi.fn(),
+					warn: vi.fn(),
+					error: vi.fn(),
+					child: vi.fn(),
+				};
+				log.child.mockReturnValue(log);
+				let frame!: (at: number) => void;
+				const job = startMarketMakerQuoteJob({
+					assignment: {
+						...identity,
+						assignmentId: "assignment",
+						createdByUserId: "owner",
+						config: DEFAULT_MARKET_MAKER_CONFIG,
+						tokens: [
+							{ tokenId: "a", outcome: "yes" },
+							{ tokenId: "b", outcome: "no" },
+						],
+					},
+					facts: {
+						current: () => null,
+						subscribe: (fn) => {
+							frame = fn;
+							return () => {};
+						},
+						stop: vi.fn(),
+					},
+					ledger: {
+						readMakerMarketExposureSnapshot: snapshot,
+						findOpenForMakerMarket: async ({
+							token_id,
+						}: {
+							token_id: string;
+						}) =>
+							token_id === "a"
+								? [
+										{
+											client_order_id: "coid",
+											order_id: "venue",
+											status: "open",
+											mode: "live",
+											token_id: "a",
+											quote_level: "0",
+											limit_price: 0.48,
+											size_usdc: 2.4,
+											created_at: new Date(),
+										},
+									]
+								: [],
+					} as never,
+					decisionWriter: { enqueue: vi.fn() } as never,
+					venue: { placeOrder, cancelOrder, getOrder } as never,
+					executionMode: "live",
+					implementationRevision: "build",
+					plannerDigest: "digest",
+					logger: log,
+					adoptRestingOrders: true,
+				});
+				await vi.advanceTimersByTimeAsync(0);
+				expect(job.state()).toBe("blocked");
+				for (let i = 0; i < 5; i++) {
+					frame(Date.now());
+					await vi.advanceTimersByTimeAsync(1);
+				}
+				expect(snapshot).toHaveBeenCalledTimes(1);
+				expect(getOrder).not.toHaveBeenCalled();
+				expect(placeOrder).not.toHaveBeenCalled();
+				// Stop at admission, before the first planner decision on the empty feed.
+				log.info.mockImplementation((fields: { phase: string }) => {
+					if (fields.phase === "admitted") void job.stop("handover");
+				});
+				await vi.advanceTimersByTimeAsync(15_000);
+				expect(log.info).toHaveBeenCalledWith(
+					expect.objectContaining({ phase: "synchronized", orders_adopted: 1 }),
+					expect.any(String),
+				);
+				expect(log.info).toHaveBeenCalledWith(
+					expect.objectContaining({ phase: "admitted" }),
+					expect.any(String),
+				);
+				expect(getOrder).toHaveBeenCalledWith("venue");
+				expect(cancelOrder).not.toHaveBeenCalled();
+				expect(placeOrder).not.toHaveBeenCalled();
+				await job.stop("handover");
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
 	it("only excludes unidentified active rows for paper recovery", async () => {
 		const { recoverMakerOrders } = await import(
 			"@/features/algorithms/market-maker/runtime"
@@ -671,11 +818,13 @@ describe("maker recovery", () => {
 				listMakerRecoveryPage: vi.fn(async () => [
 					{
 						client_order_id: "unknown",
+						status: "pending",
 						order_id: null,
 						attributes: { condition_id: condition },
 					},
 					{
 						client_order_id: "known",
+						status: "open",
 						order_id: "venue",
 						attributes: { condition_id: condition },
 					},
@@ -2844,8 +2993,8 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 
 			const execute = vi
 				.fn()
-				.mockResolvedValueOnce([{ updated: 1 }])
-				.mockResolvedValueOnce([]);
+				.mockResolvedValueOnce([{ owned: true, changed: true }])
+				.mockResolvedValueOnce([{ owned: true, changed: false }]);
 			const store = createMakerControlStore({ execute } as never);
 			await expect(
 				store.setObservationSlate(

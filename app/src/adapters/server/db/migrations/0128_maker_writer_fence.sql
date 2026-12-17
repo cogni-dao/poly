@@ -1,0 +1,2 @@
+ALTER TABLE "poly_algorithm_controls" ADD COLUMN "maker_writer_id" uuid;--> statement-breakpoint
+ALTER TABLE "poly_algorithm_controls" ADD COLUMN "maker_handover_unconfirmed" boolean DEFAULT false NOT NULL;

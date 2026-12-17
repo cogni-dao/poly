@@ -206,28 +206,31 @@ export function startJobLeaderElector(
 		if (!drainingPromise) {
 			const drainMs = deps.stopDrainTimeoutMs ?? 5_000;
 			let drainTimer: ReturnType<typeof setTimeout> | undefined;
-			const stopWork = Promise.resolve()
-				.then(() => deps.stopJobs())
-				.catch((stopErr) => {
+			const drain = Promise.race([
+				Promise.resolve().then(() => deps.stopJobs()),
+				new Promise<never>((_, reject) => {
+					drainTimer = setTimeout(
+						() => reject(new Error("leader_stop_timeout")),
+						drainMs,
+					);
+					drainTimer.unref?.();
+				}),
+			])
+				.catch((stopErr: unknown) => {
 					deps.logger.error(
 						{
 							event: "jobs.leader_stop_jobs_failed",
 							...baseLog,
 							err: stopErr instanceof Error ? stopErr.message : String(stopErr),
 						},
-						"stopJobs threw during teardown — continuing",
+						"writer shutdown unconfirmed; successor must check durable state",
 					);
+					throw stopErr;
+				})
+				.finally(() => {
+					if (drainTimer !== undefined) clearTimeout(drainTimer);
+					if (drainingPromise === drain) drainingPromise = null;
 				});
-			const drain = Promise.race([
-				stopWork,
-				new Promise<void>((resolve) => {
-					drainTimer = setTimeout(resolve, drainMs);
-					drainTimer.unref?.();
-				}),
-			]).finally(() => {
-				if (drainTimer !== undefined) clearTimeout(drainTimer);
-				if (drainingPromise === drain) drainingPromise = null;
-			});
 			drainingPromise = drain;
 		}
 		await drainingPromise;
@@ -302,7 +305,9 @@ export function startJobLeaderElector(
 			},
 			"job-runner leadership lost — stopping all background jobs",
 		);
-		await runBoundedStopJobs();
+		// The session may already be gone. A rejected drain leaves the
+		// durable maker marker in place, including across local re-election.
+		await runBoundedStopJobs().catch(() => {});
 	}
 
 	async function tick(): Promise<void> {
@@ -440,23 +445,28 @@ export function startJobLeaderElector(
 	// synchronously; jobs start as soon as the lock answers.
 	void tick();
 
+	let stopping: Promise<void> | undefined;
+	async function stop(): Promise<void> {
+		stopped = true;
+		if (timer) clearTimeout(timer);
+		const held = leader;
+		leader = false;
+		try {
+			if (held) await runBoundedStopJobs();
+			else if (drainingPromise) await drainingPromise;
+		} finally {
+			// A lock cannot protect against process death. Failed handover is
+			// durable by default and must never be reported as a clean release.
+			await disposeSession();
+		}
+		if (held)
+			deps.logger.info(
+				{ event: "jobs.leader_released", ...baseLog },
+				"writer drain confirmed and leader session disposed",
+			);
+	}
 	return {
 		isLeader: () => leader,
-		stop: async () => {
-			if (stopped) return;
-			stopped = true;
-			if (timer) clearTimeout(timer);
-			if (leader) {
-				leader = false;
-				deps.logger.info(
-					{ event: "jobs.leader_released", ...baseLog },
-					"elector stopped — stopping background jobs and releasing lock",
-				);
-				await runBoundedStopJobs();
-			} else if (drainingPromise) {
-				await drainingPromise;
-			}
-			await disposeSession();
-		},
+		stop: () => (stopping ??= stop()),
 	};
 }

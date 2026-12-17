@@ -3,6 +3,7 @@
 
 import type { Database } from "@cogni/db-client";
 import { sql } from "drizzle-orm";
+import { writeMakerState } from "./maker-writer";
 
 export type MakerControlKey = {
 	billingAccountId: string;
@@ -46,6 +47,8 @@ export type MakerControlSlateWrite = {
 };
 
 export type MakerControlRecord = {
+	writerId?: string | null;
+	handoverUnconfirmed?: boolean;
 	billingAccountId: string;
 	environment: string;
 	algorithmId: string;
@@ -94,7 +97,12 @@ function readTimeoutError(): Error & { code: string } {
 }
 
 /** Service-role runtime port. Account API writes use the authorized tenant transaction. */
-export function createMakerControlStore(db: Database, readDb: Database = db) {
+export function createMakerControlStore(
+	db: Database,
+	readDb: Database = db,
+	// Unbound readers cannot match a writer, even on an unclaimed row.
+	writerId: string | null = null,
+) {
 	const inFlight = new Map<string, PendingRead<unknown>>();
 
 	const runBoundedRead = async <T>(
@@ -159,7 +167,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			const rows = await runBoundedRead(
 				`listMakerControls:${environment}`,
 				() =>
-					readDb.$client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.config, c.risk_start, c.updated_at, o.observed_revision as prior_observed_revision, o.stop_status as prior_stop_status, o.halt_reason, o.halt_night_start_ms, o.halt_revision, o.halt_risk_start_ms, o.halt_loss_budget_usd, o.halt_night_loss_stop_usd
+					readDb.$client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.config, c.risk_start, c.updated_at, c.maker_writer_id, c.maker_handover_unconfirmed, o.observed_revision as prior_observed_revision, o.stop_status as prior_stop_status, o.halt_reason, o.halt_night_start_ms, o.halt_revision, o.halt_risk_start_ms, o.halt_loss_budget_usd, o.halt_night_loss_stop_usd
             from poly_algorithm_controls c
             left join poly_algorithm_observations o
               on o.billing_account_id = c.billing_account_id
@@ -184,6 +192,8 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 					config: unknown;
 					risk_start: string | Date;
 					updated_at: string | Date;
+					maker_writer_id: string | null;
+					maker_handover_unconfirmed: boolean;
 					prior_observed_revision?: number | null;
 					prior_stop_status?: MakerControlStopStatus | null;
 					halt_reason?: string | null;
@@ -204,6 +214,8 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 					config: row.config,
 					riskStart: controlTimestamp(row.risk_start),
 					updatedAt: controlTimestamp(row.updated_at),
+					writerId: row.maker_writer_id,
+					handoverUnconfirmed: row.maker_handover_unconfirmed,
 					...(row.prior_observed_revision !== undefined
 						? { priorObservedRevision: row.prior_observed_revision }
 						: {}),
@@ -276,7 +288,12 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			const nowIso = new Date().toISOString();
 			const epoch = halt.leaderEpoch ?? 0;
 			const sha = halt.buildSha ?? "";
-			await db.execute(sql`insert into poly_algorithm_observations (
+			await writeMakerState(
+				db,
+				writerId,
+				key,
+				halt.revision,
+				sql`insert into poly_algorithm_observations (
           billing_account_id, environment, algorithm_id,
           observed_revision, leader_epoch, build_sha, stop_status, observed_at,
           halt_reason, halt_night_start_ms, halt_revision, halt_risk_start_ms, halt_loss_budget_usd, halt_night_loss_stop_usd
@@ -284,11 +301,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
         select billing_account_id, environment, algorithm_id,
           revision, ${epoch}, ${sha}, 'ENABLED', ${nowIso}::timestamptz,
           ${halt.reason}, ${halt.nightStartMs}, ${halt.revision}, ${halt.riskStartMs}, ${halt.lossBudgetUsd}, ${halt.nightLossStopUsd ?? null}
-        from poly_algorithm_controls
-        where billing_account_id = ${key.billingAccountId}
-          and environment = ${key.environment}
-          and algorithm_id = ${key.algorithmId}
-          and revision = ${halt.revision}
+        from owner
         on conflict (billing_account_id, environment, algorithm_id) do update set
           halt_reason = excluded.halt_reason,
           halt_night_start_ms = excluded.halt_night_start_ms,
@@ -296,32 +309,44 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
           halt_risk_start_ms = excluded.halt_risk_start_ms,
           halt_loss_budget_usd = excluded.halt_loss_budget_usd,
           halt_night_loss_stop_usd = excluded.halt_night_loss_stop_usd
-        where poly_algorithm_observations.observed_revision <= excluded.halt_revision`);
+        where poly_algorithm_observations.observed_revision <= excluded.halt_revision`,
+				true,
+			);
 		},
 		async setObservation(
 			key: MakerControlKey,
 			observation: MakerControlObservation,
 		) {
 			const observedAtIso = observation.observedAt.toISOString();
-			await db.execute(sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, leader_epoch, build_sha, stop_status, observed_at)
+			await writeMakerState(
+				db,
+				writerId,
+				key,
+				observation.observedRevision,
+				sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, leader_epoch, build_sha, stop_status, observed_at)
         select billing_account_id, environment, algorithm_id, revision, ${observation.leaderEpoch}, ${observation.buildSha}, ${observation.stopStatus}, ${observedAtIso}::timestamptz
-        from poly_algorithm_controls where billing_account_id = ${key.billingAccountId} and environment = ${key.environment} and algorithm_id = ${key.algorithmId} and revision = ${observation.observedRevision}
+        from owner
         on conflict (billing_account_id, environment, algorithm_id) do update set observed_revision = excluded.observed_revision, leader_epoch = excluded.leader_epoch, build_sha = excluded.build_sha, stop_status = excluded.stop_status, observed_at = excluded.observed_at
-        where poly_algorithm_observations.observed_revision <= excluded.observed_revision and poly_algorithm_observations.observed_at <= excluded.observed_at`);
+        where poly_algorithm_observations.observed_revision <= excluded.observed_revision and poly_algorithm_observations.observed_at <= excluded.observed_at`,
+			);
 		},
 		async setObservationSlate(
 			key: MakerControlKey,
 			write: MakerControlSlateWrite,
 		): Promise<boolean> {
-			const updated = await db.execute(sql`update poly_algorithm_observations
+			return writeMakerState(
+				db,
+				writerId,
+				key,
+				write.observedRevision,
+				sql`update poly_algorithm_observations
         set slate = ${JSON.stringify(write.slate)}::jsonb, slate_digest = ${write.slateDigest}
         where billing_account_id = ${key.billingAccountId}
           and environment = ${key.environment}
           and algorithm_id = ${key.algorithmId}
           and observed_revision = ${write.observedRevision}
-          and slate_digest is distinct from ${write.slateDigest}
-        returning 1 as updated`);
-			return Array.isArray(updated) && updated.length > 0;
+          and slate_digest is distinct from ${write.slateDigest} and exists(select 1 from owner)`,
+			);
 		},
 	};
 }

@@ -283,6 +283,7 @@ import {
 } from "@/shared/util/process-singleton";
 import { USDC_TOKEN_ADDRESS } from "@/shared/web3";
 import type { EvmOnchainClient } from "@/shared/web3/onchain/evm-onchain-client.interface";
+import { installJobShutdown } from "./jobs-shutdown";
 
 export type UnhandledErrorPolicy = "rethrow" | "respond_500";
 
@@ -500,7 +501,7 @@ let _positionGapLineageRetentionStop: (() => void) | null = null;
 // Market-maker quote session stop fn (task.1791071054). Async: it cancels every
 // owned order before it resolves; the resting sweep is the backstop.
 // One stop per lane (task.1791071081: an environment can run several lanes).
-let _marketMakerQuoteStops: Array<() => Promise<void>> = [];
+let _marketMakerQuoteStops: Array<(signal: AbortSignal) => Promise<void>> = [];
 // One-shot research prewarm stop fn (fix/research-route-caching). DB only.
 let _researchPrewarmStop: (() => void) | null = null;
 // One-shot fill-rollup backfill walker (task.research-rollup-read-models). DB only.
@@ -533,14 +534,15 @@ let _jobLeaderElectorStop: (() => Promise<void>) | null = null;
  * the decision writer or leader lock is disposed.
  */
 export async function signalWriterStopsAndDrain(
-	stopQuotes: Array<() => Promise<void>>,
+	stopQuotes: Array<(signal: AbortSignal) => Promise<void>>,
 	signalOtherWriters: () => void,
 ): Promise<void> {
 	// Invoke every stop synchronously, including when a stop throws before
 	// returning its promise. No writer should keep starting work during drain.
+	const controller = new AbortController();
 	const drains = stopQuotes.map((stop) => {
 		try {
-			return Promise.resolve(stop());
+			return Promise.resolve(stop(controller.signal));
 		} catch (error) {
 			return Promise.reject(error);
 		}
@@ -550,9 +552,15 @@ export async function signalWriterStopsAndDrain(
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		await Promise.race([
-			Promise.allSettled(drains),
-			new Promise<void>((resolve) => {
-				timer = setTimeout(resolve, 5_000);
+			Promise.allSettled(drains).then((results) => {
+				const failure = results.find((result) => result.status === "rejected");
+				if (failure) throw failure.reason;
+			}),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => {
+					controller.abort();
+					reject(new Error("maker_handover_timeout"));
+				}, 5_000);
 				timer.unref?.();
 			}),
 		]);
@@ -3064,6 +3072,7 @@ function createContainer(): Container {
 				const [
 					{
 						startMakerControlRuntime,
+						createMakerWriter,
 						createMakerControlStore,
 						createMakerRuntimeStateStore,
 						MARKET_MAKER_PLANNER_DIGEST,
@@ -3076,13 +3085,20 @@ function createContainer(): Container {
 					import("@/bootstrap/jobs/market-maker-quote.job"),
 				]);
 				if (!current()) return;
+				const makerWriter = createMakerWriter(
+					serviceDb,
+					deployEnvironment,
+					current,
+				);
 				const controlStore = createMakerControlStore(
 					serviceDb,
 					getServiceReadDb(),
+					makerWriter.id,
 				);
 				const makerRuntimeStateStore = createMakerRuntimeStateStore(
 					serviceDb,
 					getServiceReadDb(),
+					makerWriter.id,
 				);
 				const controlRuntime = startMakerControlRuntime({
 					environment: deployEnvironment,
@@ -3090,7 +3106,13 @@ function createContainer(): Container {
 					buildSha: env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA,
 					current,
 					emit: (fields, message) => log.info(fields, message),
-					store: controlStore,
+					store: {
+						...controlStore,
+						listMakerControls: (environment) =>
+							makerWriter.ownedControls(() =>
+								controlStore.listMakerControls(environment),
+							),
+					},
 					ledger: orderLedger,
 					stateStore: makerRuntimeStateStore,
 					plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
@@ -3114,7 +3136,13 @@ function createContainer(): Container {
 							venue,
 						),
 				});
-				_marketMakerQuoteStops.push(() => controlRuntime.stop("handover"));
+				_marketMakerQuoteStops.push(async (signal) => {
+					await controlRuntime.stop("handover");
+					// Only confirmed persistence can clear this generation. If the
+					// process dies, its successor sees an unconfirmed handover.
+					signal.throwIfAborted();
+					await makerWriter.retire();
+				});
 				const polygonWssUrl =
 					env.POLYGON_RPC_WSS_URL ??
 					env.POLYGON_RPC_URL?.replace(/^http(s?):\/\//, "ws$1://");
@@ -3552,6 +3580,7 @@ function createContainer(): Container {
 						};
 					} catch (err: unknown) {
 						await sources?.close().catch(() => {});
+						if (!current()) throw err;
 						log.error(
 							{
 								event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -3591,22 +3620,25 @@ function createContainer(): Container {
 			}
 			redeemPipelines.clear();
 		});
-		await drain;
-		if (_decisionWriter) {
-			const writer = _decisionWriter;
-			_decisionWriter = null;
-			clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
-			let writerTimer: ReturnType<typeof setTimeout> | undefined;
-			try {
-				await Promise.race([
-					writer.stop().catch(() => {}),
-					new Promise<void>((resolve) => {
-						writerTimer = setTimeout(resolve, 2_000);
-						writerTimer.unref?.();
-					}),
-				]);
-			} finally {
-				if (writerTimer !== undefined) clearTimeout(writerTimer);
+		try {
+			await drain;
+		} finally {
+			if (_decisionWriter) {
+				const writer = _decisionWriter;
+				_decisionWriter = null;
+				clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
+				let writerTimer: ReturnType<typeof setTimeout> | undefined;
+				try {
+					await Promise.race([
+						writer.stop().catch(() => {}),
+						new Promise<void>((resolve) => {
+							writerTimer = setTimeout(resolve, 2_000);
+							writerTimer.unref?.();
+						}),
+					]);
+				} finally {
+					if (writerTimer !== undefined) clearTimeout(writerTimer);
+				}
 			}
 		}
 	};
@@ -3643,11 +3675,7 @@ function createContainer(): Container {
 		// Release the advisory lock promptly on graceful shutdown so a standby
 		// pod promotes immediately instead of waiting for TCP keepalive to
 		// notice the dead session.
-		const stopElectorOnExit = () => {
-			void elector.stop();
-		};
-		process.on("SIGTERM", stopElectorOnExit);
-		process.on("SIGINT", stopElectorOnExit);
+		installJobShutdown(elector.stop);
 	}
 
 	// User-facing scheduling (appDb, RLS enforced)

@@ -840,6 +840,12 @@ export const polyAlgorithmControls = pgTable(
 		environment: text("environment").notNull(),
 		algorithmId: text("algorithm_id").notNull(),
 		desiredEnabled: integer("desired_enabled").notNull().default(0),
+		// One maker writer per assignment. A successor finding an unreleased
+		// writer must quarantine the assignment until risk evidence is repaired.
+		makerWriterId: uuid("maker_writer_id"),
+		makerHandoverUnconfirmed: boolean("maker_handover_unconfirmed")
+			.notNull()
+			.default(false),
 		revision: integer("revision").notNull().default(1),
 		config: jsonb("config").notNull(),
 		riskStart: timestamp("risk_start", { withTimezone: true }).notNull(),

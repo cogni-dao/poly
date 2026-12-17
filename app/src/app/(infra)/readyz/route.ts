@@ -4,8 +4,9 @@
 /** Poly readiness: local sticky egress admission and declared deep diagnostics. */
 import { metaReadyzOperation } from "@cogni/node-contracts";
 import { serveReadyz } from "@cogni/substrate-health";
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { getContainer } from "@/bootstrap/container";
+import { awaitJobsOnServerClose } from "@/bootstrap/jobs-shutdown";
 import { localReadinessPreflight } from "@/bootstrap/local-readiness-preflight";
 import { withRootSpan } from "@/bootstrap/otel";
 import { getEgressGeoblockLatch } from "@/lib/egress-geoblock";
@@ -21,6 +22,7 @@ class EgressGeoblocked extends Error {}
 const EGRESS_MESSAGE = "Polymarket geoblocks this pod's outbound path; this lease cannot place orders";
 
 export async function GET(request: Request): Promise<NextResponse> {
+  awaitJobsOnServerClose(after);
   let started = 0;
   let status = 500;
   let errorCode: string | undefined;

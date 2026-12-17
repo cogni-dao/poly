@@ -318,7 +318,9 @@ export interface QuoteSessionDeps {
 	 */
 	refreshAccount?(): Promise<void>;
 	/** Reuse the selected maker reader; tenant SQL is only a fallback. */
-	readRecoverySnapshot?(): Promise<MakerExposureSnapshot | null>;
+	readRecoverySnapshot?(
+		refresh?: boolean,
+	): Promise<MakerExposureSnapshot | null>;
 	/** Accounting changes invalidate queued plans without moving fill time. */
 	accountingRevision?(): number;
 	/** Retain every acknowledged identity until exact terminal accounting is consumed. */
@@ -2567,10 +2569,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 	}
 
-	async function restorePendingAccounting(): Promise<void> {
+	async function restorePendingAccounting(refresh = false): Promise<void> {
 		let snapshot: MakerExposureSnapshot | null;
 		if (deps.readRecoverySnapshot) {
-			snapshot = await deps.readRecoverySnapshot();
+			snapshot = await deps.readRecoverySnapshot(refresh);
 		} else {
 			fallbackTenantLedger ??= deps.ledger.forTenant(deps.tenant);
 			if (!fallbackTenantLedger.marketExposureSnapshot) return;
@@ -2993,7 +2995,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	 */
 	async function synchronize(): Promise<void> {
 		setState("synchronizing");
-		await restorePendingAccounting();
+		// Warm admission suppresses the ordinary account tick. Each attempt owns
+		// a fresh read, with retries paced by the timer even on a busy book.
+		try {
+			await restorePendingAccounting(deps.adoptRestingOrders === true);
+		} catch (error) {
+			syncRetryAfterMs = deps.now() + resyncMs;
+			throw error;
+		}
 		const rows = await readOpenRows();
 		const unknownLive = deps.adoptRestingOrders
 			? rows.filter((row) => row.mode === "live" && row.order_id === null)

@@ -24,7 +24,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getAppDb } from "@/adapters/server/db/client";
 import { createNodeAiMakerQuantReader } from "@/bootstrap/capabilities/maker-quant-node-ai-reader";
 import { NODE_AI_PRINCIPAL_ID } from "@/bootstrap/capabilities/market-delta-node-ai-reader";
-import { createMakerQuantTelemetryStore } from "@/features/algorithms/market-maker/runtime";
+import {
+	createMakerControlStore,
+	createMakerQuantTelemetryStore,
+	createMakerRuntimeStateStore,
+	createMakerWriter,
+} from "@/features/algorithms/market-maker/runtime";
 import {
 	executeAccountRead,
 	makerLedgerSnapshotAccountReadHandler,
@@ -331,6 +336,80 @@ describe("poly_maker_quant_telemetry & poly.account.maker-ledger-snapshot.v1", (
 			.where(eq(polyMakerQuantTelemetry.billingAccountId, ACCOUNT_A));
 	});
 
+	it("serializes handover against same-revision halt and condition writes and quarantines unclean restarts", async () => {
+		const db = getSeedDb();
+		const key = {
+			billingAccountId: ACCOUNT_A,
+			environment: "production",
+			algorithmId: FAMILY,
+		};
+		const generation = () => {
+			const writer = createMakerWriter(db, key.environment, () => true);
+			const control = createMakerControlStore(db, db, writer.id);
+			const state = createMakerRuntimeStateStore(db, db, writer.id);
+			const claim = () =>
+				writer.ownedControls(async () =>
+					(await control.listMakerControls(key.environment)).filter(
+						(row) => row.billingAccountId === ACCOUNT_A,
+					),
+				);
+			return { writer, control, state, claim };
+		};
+		const row = {
+			...key,
+			conditionId: COND_CLEAN,
+			controlRevision: 1,
+			configHash: hash("a"),
+			plannerDigest: hash("b"),
+			phase: "active" as const,
+			expiresAt: new Date(Date.now() + 60_000),
+		};
+		const halt = {
+			revision: 1,
+			reason: "night_loss_stop",
+			nightStartMs: 1_700_000_000_000,
+			riskStartMs: null,
+			lossBudgetUsd: 50,
+			nightLossStopUsd: 15,
+		};
+		const old = generation();
+		expect(await old.claim()).toMatchObject([{ handoverUnconfirmed: false }]);
+		await old.state.upsertCondition(row);
+		await old.writer.retire();
+		const next = generation();
+		expect(await next.claim()).toMatchObject([{ handoverUnconfirmed: false }]);
+		await next.control.setHaltState(key, halt);
+		await next.state.upsertCondition({ ...row, phase: "spent" });
+		await expect(
+			old.control.setHaltState(key, { ...halt, reason: null }),
+		).rejects.toThrow("maker_state_write_unconfirmed");
+		await expect(old.state.upsertCondition(row)).rejects.toThrow(
+			"maker_state_write_unconfirmed",
+		);
+		await expect(old.state.clearActiveForAccount(row)).rejects.toThrow(
+			"maker_state_write_unconfirmed",
+		);
+		expect(await next.control.getObservation(key)).toMatchObject({
+			haltReason: halt.reason,
+			haltNightLossStopUsd: 15,
+		});
+		expect(await next.state.loadState(row)).toMatchObject([{ phase: "spent" }]);
+		// The second leader vanished without retirement. Delayed writes and
+		// even a delayed retirement cannot bless its replacement.
+		const third = generation();
+		expect(await third.claim()).toMatchObject([{ handoverUnconfirmed: true }]);
+		await next.writer.retire();
+		await expect(next.state.upsertCondition(row)).rejects.toThrow(
+			"maker_state_write_unconfirmed",
+		);
+		await expect(
+			next.control.setHaltState(key, { ...halt, reason: null }),
+		).rejects.toThrow("maker_state_write_unconfirmed");
+		await third.writer.retire();
+		const fourth = generation();
+		expect(await fourth.claim()).toMatchObject([{ handoverUnconfirmed: true }]);
+		await fourth.writer.retire();
+	});
 	it("enforces disjoint serviceDb upserts, post-restart <20 numeric guard, and RLS SELECT isolation", async () => {
 		const seed = getSeedDb();
 		const store = createMakerQuantTelemetryStore(seed);

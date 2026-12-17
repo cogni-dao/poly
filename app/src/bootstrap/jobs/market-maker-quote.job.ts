@@ -244,8 +244,8 @@ export function startMarketMakerQuoteJob(
 		refreshAccount: runtime.refreshAccount,
 		accountingRevision: runtime.getAccountingRevision,
 		onOrderAcknowledged: runtime.noteOrderAcknowledged,
-		readRecoverySnapshot: async () => {
-			if (runtime.getRecoverySnapshot() === null)
+		readRecoverySnapshot: async (refresh) => {
+			if (refresh || runtime.getRecoverySnapshot() === null)
 				await runtime.refreshAccount();
 			return runtime.getRecoverySnapshot();
 		},

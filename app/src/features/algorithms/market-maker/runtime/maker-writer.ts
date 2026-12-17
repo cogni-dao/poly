@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+import { randomUUID } from "node:crypto";
+import type { Database } from "@cogni/db-client";
+import { type SQL, sql } from "drizzle-orm";
+import type {
+	MakerControlKey,
+	MakerControlRecord,
+} from "./maker-control-store";
+
+/**
+ * One identity per election, independent of pod clocks and process-local epochs.
+ * The existing advisory lock elects the writer. This marker only fences maker
+ * state and records whether the elected writer finished its persistence drain.
+ */
+export function createMakerWriter(
+	db: Database,
+	environment: string,
+	current: () => boolean,
+) {
+	const id = randomUUID();
+	const claimed = new Set<string>();
+	let retired = false;
+	let claiming: Promise<unknown> | undefined;
+	return {
+		id,
+		async ownedControls(load: () => Promise<MakerControlRecord[]>) {
+			let rows = await load();
+			if (retired || !current()) return [];
+			const incoming = rows.filter(
+				(row) =>
+					row.environment === environment &&
+					row.writerId !== id &&
+					!claimed.has(row.billingAccountId),
+			);
+			if (incoming.length) {
+				// Compare against the identity actually read. A delayed boot cannot
+				// displace a successor that already changed the control row.
+				const expected = incoming.map((row) => ({
+					account: row.billingAccountId,
+					prior: row.writerId ?? null,
+				}));
+				const work = Promise.resolve(
+					db.execute(sql`update poly_algorithm_controls c
+          set maker_writer_id = ${id}::uuid,
+              maker_handover_unconfirmed = c.maker_handover_unconfirmed or c.maker_writer_id is not null
+          from jsonb_to_recordset(${JSON.stringify(expected)}::jsonb) as e(account text, prior uuid)
+          where c.billing_account_id = e.account and c.environment = ${environment}
+            and c.algorithm_id = 'poly.market-maker.two-sided'
+            and c.maker_writer_id is not distinct from e.prior
+          returning c.billing_account_id`),
+				);
+				claiming = work;
+				try {
+					for (const row of await work)
+						claimed.add(String(row.billing_account_id));
+				} finally {
+					claiming = undefined;
+				}
+				rows = await load();
+			}
+			// Only admit on a subsequent fresh read, behind every old writer's
+			// row lock. Never hydrate using the snapshot from before the claim.
+			// Never return a partial list: orphan cleanup would cancel warm orders.
+			if (rows.some((row) => row.writerId !== id))
+				throw new Error("maker_writer_ownership_lost");
+			return rows;
+		},
+		async retire() {
+			retired = true;
+			await claiming;
+			await db.execute(sql`update poly_algorithm_controls set maker_writer_id = null
+        where environment = ${environment} and algorithm_id = 'poly.market-maker.two-sided'
+          and maker_writer_id = ${id}::uuid`);
+		},
+	};
+}
+
+/**
+ * The mutation must consume the locked owner CTE. FOR SHARE serializes it
+ * against retirement, takeover and account commands, including a statement
+ * queued before takeover that only reaches the backend afterwards.
+ */
+export async function writeMakerState(
+	db: Database,
+	writerId: string | null,
+	key: MakerControlKey,
+	revision: number | undefined,
+	mutation: SQL,
+	requireChange = false,
+) {
+	const rows = await db.execute(sql`with owner as materialized (
+      select billing_account_id, environment, algorithm_id, revision
+      from poly_algorithm_controls
+      where billing_account_id = ${key.billingAccountId}
+        and environment = ${key.environment} and algorithm_id = ${key.algorithmId}
+        ${revision === undefined ? sql`` : sql`and revision = ${revision}`}
+        and maker_writer_id = ${writerId}::uuid
+      for share
+    ), written as (${mutation} returning 1)
+    select exists(select 1 from owner) as owned, exists(select 1 from written) as changed`);
+	if (!rows[0]?.owned || (requireChange && !rows[0]?.changed))
+		throw new Error("maker_state_write_unconfirmed");
+	return rows[0].changed === true;
+}

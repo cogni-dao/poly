@@ -2276,6 +2276,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				const writer = {
 					execute: async (statement: unknown) => {
 						writes.push(JSON.stringify(statement));
+						return [{ owned: true, changed: true }];
 					},
 				};
 				const record = (conditionId: string, phase = "active") => ({

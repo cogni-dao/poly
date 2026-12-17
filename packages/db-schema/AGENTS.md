@@ -5,7 +5,7 @@
 ## Metadata
 
 - **Owners:** @cogni-dao
-- **Last reviewed:** 2026-12-06
+- **Last reviewed:** 2026-12-17
 - **Status:** stable
 
 ## Purpose
@@ -87,6 +87,7 @@ pnpm --filter @cogni/db-schema build
 
 ## Notes
 
+- bug.5165: Maker writer identity and unconfirmed handover state live on the account control. Only the service writer manages them. Account commands preserve both across revision changes.
 - bug.5054: active legacy resting uniqueness is `(billing_account_id, target_id, market_id, attributes.token_id)`; a CHECK rejects missing/non-string/empty active mirror token identity before migration replaces the old guard. Fixed paper qualification fixtures retain a single empty-token slot; Position-gap v3 cohort uniqueness is unchanged.
 
 - Subpath exports enable tree-shaking: consumers import only needed slices

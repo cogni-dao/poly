@@ -6,6 +6,7 @@
 
 - **Owners:** @derekg1729
 - **Status:** stable
+- **Last reviewed:** 2026-12-17
 
 ## Purpose
 
@@ -60,6 +61,7 @@ operator dependency-cruiser rules do not run in this repository.
   - `startGovernanceSyncOnBoot(log)` - Direct, bounded, observable schedule reconcile at process startup
   - `createStreamRedisClient(url)` - Lazy stream Redis client with a native error listener
   - `getContainer()` - Process-wide singleton DI container with logger and config (held in the `globalThis` registry, `shared/util/process-singleton.ts`, so the instrumentation hook, pages and route handlers share ONE container, one job elector and one DB pool set — bug.5066)
+  - `installJobShutdown` and `awaitJobsOnServerClose` bind the bounded leader drain to process signals and the standalone server close hook on first readiness.
   - `resetContainer()` - Reset singleton (tests only)
   - `resolveQualificationDependencies(fixture, sidecarUrl, signal, deadlineAt)` — existing RLS ledger and authorized bounded paper executor composition; action-owned app-role connection with dispose(), native deadline cancellation and one transient backend maximum per process; the app role is CONNECTION LIMIT 2 on candidate-a/preview (dedicated-high-throughput-v1), so a non-leader green holds only this one backend; a 53300 refusal while it is first established is retried inside the deadline, then the route answers `qualification_db_budget_exhausted`; before claiming, another release's active fixture-target row older than 60s is superseded (a timed-out run otherwise blocks every later claim on the one_open_per_market index)
   - `createPaperCompanionTransport(binding, deadlineAt, timeoutError)` — configured native fetch resource; one observation budget, no redirects and a final dispatch fence; feature service owns wire validation and version/readiness/version policy

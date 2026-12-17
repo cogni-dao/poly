@@ -30,6 +30,7 @@ import type { MakerRuntimeStateStore } from "./maker-runtime-state-store";
 import { recoverMakerOrders } from "./maker-stop-recovery";
 
 export type MakerRuntimeControl = {
+	handoverUnconfirmed?: boolean;
 	billingAccountId: string;
 	environment: string;
 	algorithmId: string;
@@ -307,6 +308,20 @@ export function startMakerControlRuntime(deps: {
 	>();
 	const busy = new Set<string>();
 	const observerBusy = new Set<string>();
+	// A lane can be booting, disabling or already removed for a policy
+	// change when shutdown starts. Include these operations in the drain.
+	const transitions = new Set<Promise<void>>();
+	let transitionFailed = false;
+	function trackTransition(operation: Promise<void>) {
+		transitions.add(operation);
+		void operation.then(
+			() => transitions.delete(operation),
+			() => {
+				transitionFailed = true;
+				transitions.delete(operation);
+			},
+		);
+	}
 	const recovering = new Map<string, number>();
 	const orphanRecovering = new Set<string>();
 	const acknowledging = new Set<string>();
@@ -725,7 +740,7 @@ export function startMakerControlRuntime(deps: {
 				busy.add(account);
 				const targetRevision = row?.revision;
 				const observerAtStop = existingObserver;
-				void running
+				const disabling = running
 					.stop(closed ? stopMode : "cancel_orders", targetRevision)
 					.then(() => {
 						if (observerAtStop && observers.get(account) === observerAtStop) {
@@ -736,6 +751,7 @@ export function startMakerControlRuntime(deps: {
 						}
 					})
 					.catch(() => {
+						transitionFailed = true;
 						deps.emit(
 							{
 								event: EVENT_NAMES.POLY_MAKER_CONTROL,
@@ -749,6 +765,7 @@ export function startMakerControlRuntime(deps: {
 						busy.delete(account);
 						reconcile();
 					});
+				trackTransition(disabling);
 			}
 			if (
 				observeBoot &&
@@ -762,9 +779,10 @@ export function startMakerControlRuntime(deps: {
 				latestSlates.delete(account);
 				persistedSlates.delete(account);
 				observerBusy.add(account);
-				void existingObserver.handle
+				const removing = existingObserver.handle
 					.stop(closed ? stopMode : "cancel_orders")
 					.catch(() => {
+						transitionFailed = true;
 						deps.emit(
 							{
 								event: EVENT_NAMES.POLY_MAKER_CONTROL,
@@ -778,12 +796,14 @@ export function startMakerControlRuntime(deps: {
 						observerBusy.delete(account);
 						reconcile();
 					});
+				trackTransition(removing);
 				continue;
 			}
 			if (
 				observeBoot &&
 				active() &&
 				row &&
+				!row.handoverUnconfirmed &&
 				desiredKey &&
 				!observers.has(account) &&
 				!observerBusy.has(account) &&
@@ -798,7 +818,7 @@ export function startMakerControlRuntime(deps: {
 					continue;
 				}
 				observerBusy.add(account);
-				void observeBoot(row)
+				const booting = observeBoot(row)
 					.then(async (handle) => {
 						if (!handle) {
 							const failures =
@@ -823,9 +843,7 @@ export function startMakerControlRuntime(deps: {
 								})
 							: null;
 						if (!active() || currentKey !== desiredKey) {
-							await handle
-								.stop(closed ? stopMode : "cancel_orders")
-								.catch(() => {});
+							await handle.stop(closed ? stopMode : "cancel_orders");
 						} else {
 							observers.set(account, {
 								policyKey: desiredKey,
@@ -836,6 +854,7 @@ export function startMakerControlRuntime(deps: {
 						}
 					})
 					.catch(() => {
+						if (closed) transitionFailed = true;
 						const failures =
 							backoff?.policyKey === desiredKey ? backoff.failures + 1 : 1;
 						const delayMs = Math.min(
@@ -852,6 +871,7 @@ export function startMakerControlRuntime(deps: {
 						observerBusy.delete(account);
 						reconcile();
 					});
+				trackTransition(booting);
 				continue;
 			}
 			if (
@@ -879,7 +899,7 @@ export function startMakerControlRuntime(deps: {
 				const syncRevision = row.revision;
 				let synced = false;
 				busy.add(account);
-				void observerAtSync.handle
+				const syncing = observerAtSync.handle
 					.disable("cancel_orders", syncRevision)
 					.then(() => {
 						observerSyncBackoff.delete(account);
@@ -890,6 +910,7 @@ export function startMakerControlRuntime(deps: {
 						synced = true;
 					})
 					.catch(() => {
+						if (closed) transitionFailed = true;
 						const failures =
 							syncBackoff?.revision === syncRevision
 								? syncBackoff.failures + 1
@@ -916,6 +937,7 @@ export function startMakerControlRuntime(deps: {
 						busy.delete(account);
 						if (synced && !closed) reconcile();
 					});
+				trackTransition(syncing);
 				continue;
 			}
 			if (
@@ -950,7 +972,7 @@ export function startMakerControlRuntime(deps: {
 					: boot
 						? boot(row)
 						: Promise.resolve(undefined);
-				void startExecution
+				const enabling = startExecution
 					.then(async (handle) => {
 						if (!handle) {
 							const failures =
@@ -995,6 +1017,7 @@ export function startMakerControlRuntime(deps: {
 						}
 					})
 					.catch(() => {
+						if (closed) transitionFailed = true;
 						const failures =
 							backoff?.revision === row.revision ? backoff.failures + 1 : 1;
 						const delayMs = Math.min(
@@ -1011,6 +1034,7 @@ export function startMakerControlRuntime(deps: {
 						busy.delete(account);
 						if (!closed && !bootBackoff.has(account)) reconcile();
 					});
+				trackTransition(enabling);
 			}
 		}
 	};
@@ -1088,7 +1112,7 @@ export function startMakerControlRuntime(deps: {
 					if (row.environment !== deps.environment) continue;
 					controlsByAccount.set(row.billingAccountId, row);
 					fence.update(row.billingAccountId, {
-						enabled: row.desiredEnabled,
+						enabled: row.desiredEnabled && !row.handoverUnconfirmed,
 						revision: row.revision,
 						readAt: readStarted,
 					});
@@ -1099,7 +1123,11 @@ export function startMakerControlRuntime(deps: {
 				for (const row of rows) {
 					if (row.environment !== deps.environment) continue;
 					const account = row.billingAccountId;
-					if (row.desiredEnabled && admitted.get(account) === row.revision) {
+					if (
+						row.desiredEnabled &&
+						!row.handoverUnconfirmed &&
+						admitted.get(account) === row.revision
+					) {
 						acknowledgeEnabled(row);
 						continue;
 					}
@@ -1178,7 +1206,7 @@ export function startMakerControlRuntime(deps: {
 					void (async () => {
 						const stillCurrent = () =>
 							active() &&
-							(row.desiredEnabled
+							(row.desiredEnabled && !row.handoverUnconfirmed
 								? fence.allows(account, row.revision)
 								: fence.isOff(account, row.revision));
 						if (!row.desiredEnabled && snapshot.observedAt === 0) {
@@ -1203,6 +1231,7 @@ export function startMakerControlRuntime(deps: {
 							(inflight.get(account) ?? 0) === 0;
 						if (!quietAtStart) snapshot.scans.clear();
 						const warmEligible =
+							!row.handoverUnconfirmed &&
 							row.desiredEnabled &&
 							row.priorObservedRevision === row.revision &&
 							row.priorStopStatus === "ENABLED" &&
@@ -1268,6 +1297,26 @@ export function startMakerControlRuntime(deps: {
 							!busy.has(account) &&
 							!stops.has(account) &&
 							(inflight.get(account) ?? 0) === 0;
+						if (row.handoverUnconfirmed && row.desiredEnabled) {
+							// Clean up identified owned orders, but never re-enable or
+							// adopt when an earlier sticky risk write may be missing.
+							recordRecoveryBackoff(account, row.revision, true);
+							await observe(row, {
+								observedRevision: row.revision,
+								stopStatus: "UNCONFIRMED",
+								observedAt: new Date(),
+							});
+							deps.emit(
+								{
+									event: EVENT_NAMES.POLY_MAKER_CONTROL,
+									phase: "handover_unconfirmed",
+									billing_account_id: account,
+									revision: row.revision,
+								},
+								"maker admission blocked pending durable state repair",
+							);
+							return;
+						}
 						if (row.desiredEnabled) {
 							if (confirmed) {
 								recoveryBackoff.delete(account);
@@ -1426,19 +1475,21 @@ export function startMakerControlRuntime(deps: {
 			closed = true;
 			clearInterval(timer);
 			fence.clear();
-			if (mode !== "handover") {
-				await Promise.all(
-					[...stops.values()].map((entry) => entry.stop().catch(() => {})),
-				);
+			const operations = [...transitions];
+			if (mode !== "handover" || !observeBoot) {
+				for (const entry of stops.values())
+					operations.push(Promise.resolve().then(() => entry.stop(mode)));
 			}
 			stops.clear();
 			graceWarnLogged.clear();
-			await Promise.all(
-				[...observers.values()].map((entry) =>
-					entry.handle.stop(mode).catch(() => {}),
-				),
-			);
+			for (const entry of observers.values()) {
+				operations.push(Promise.resolve().then(() => entry.handle.stop(mode)));
+			}
 			observers.clear();
+			const results = await Promise.allSettled(operations);
+			const failure = results.find((result) => result.status === "rejected");
+			if (failure) throw failure.reason;
+			if (transitionFailed) throw new Error("maker_transition_unconfirmed");
 		},
 	};
 }

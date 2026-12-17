@@ -128,6 +128,167 @@ describe("bootstrap container DI wiring", { timeout: 30_000 }, () => {
 			expect(container.llmService.completionStream).toBeTypeOf("function");
 		});
 	});
+	it("registers one server close promise and waits for the signal drain", async () => {
+		const { installJobShutdown, awaitJobsOnServerClose } = await import(
+			"@/bootstrap/jobs-shutdown"
+		);
+		const existing = new Set(process.listeners("SIGTERM"));
+		let finish!: () => void;
+		const stop = vi.fn(
+			() =>
+				new Promise<void>((resolve) => {
+					finish = resolve;
+				}),
+		);
+		installJobShutdown(stop);
+		const after = vi.fn((_work: Promise<void>) => {});
+		awaitJobsOnServerClose(after);
+		awaitJobsOnServerClose(after);
+		expect(after).toHaveBeenCalledOnce();
+		const onSignal = process
+			.listeners("SIGTERM")
+			.find((handler) => !existing.has(handler));
+		if (!onSignal) throw new Error("shutdown listener missing");
+		onSignal("SIGTERM");
+		expect(stop).toHaveBeenCalledOnce();
+		const closing = after.mock.calls[0]?.[0];
+		expect(await Promise.race([closing, Promise.resolve("pending")])).toBe(
+			"pending",
+		);
+		finish();
+		await closing;
+	});
+	it.each(["reject", "timeout"] as const)(
+		"propagates %s from maker persistence through the bounded leader drain",
+		async (failure) => {
+			Object.assign(process.env, BASE_VALID_ENV);
+			const { signalWriterStopsAndDrain } = await import(
+				"@/bootstrap/container"
+			);
+			const { startJobLeaderElector } = await import(
+				"@/bootstrap/jobs/job-leader-elector"
+			);
+			const { startMakerControlRuntime } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			vi.useFakeTimers();
+			try {
+				const row = {
+					billingAccountId: "acct",
+					environment: "production",
+					algorithmId: "poly.market-maker.two-sided",
+					desiredEnabled: true,
+					revision: 7,
+					config: {},
+					riskStart: new Date(0),
+					updatedAt: new Date(0),
+				};
+				const warn = vi.fn();
+				const info = vi.fn();
+				const error = vi.fn();
+				const dispose = vi.fn(async () => {});
+				const retire = vi.fn();
+				let finish!: () => void;
+				const delayed = new Promise<void>((resolve) => {
+					finish = resolve;
+				});
+				const persist = vi.fn(async () => {
+					if (failure === "reject")
+						throw new Error("maker_halt_persist_unconfirmed");
+					await delayed;
+				});
+				const runtime = startMakerControlRuntime({
+					environment: "production",
+					leaderEpoch: 1,
+					buildSha: "sha",
+					current: () => true,
+					emit: vi.fn(),
+					store: {
+						listMakerControls: async () => [row],
+						setObservation: vi.fn(),
+					},
+					ledger: { listMakerRecoveryPage: async () => [] } as never,
+					executor: vi.fn(),
+				});
+				const elector = startJobLeaderElector({
+					logger: { warn, info, error },
+					instanceId: "old",
+					stopDrainTimeoutMs: 7500,
+					createSession: async () => ({
+						tryAcquire: async () => true,
+						dispose,
+					}),
+					startJobs: () =>
+						runtime.setObserver(async () => ({
+							enable: vi.fn(async () => {}),
+							disable: vi.fn(),
+							stop: persist,
+						})),
+					stopJobs: () =>
+						signalWriterStopsAndDrain(
+							[
+								async (signal) => {
+									await runtime.stop("handover");
+									signal.throwIfAborted();
+									retire();
+								},
+							],
+							() => {},
+						),
+				});
+				await vi.advanceTimersByTimeAsync(1);
+				expect(runtime.capture("acct")).not.toBeNull();
+				const result = expect(elector.stop()).rejects.toThrow(
+					failure === "reject"
+						? "maker_halt_persist_unconfirmed"
+						: "maker_handover_timeout",
+				);
+				await vi.advanceTimersByTimeAsync(5001);
+				await result;
+				expect(persist).toHaveBeenCalledWith("handover");
+				expect(dispose).toHaveBeenCalledOnce();
+				expect(error).toHaveBeenCalledWith(
+					expect.objectContaining({ event: "jobs.leader_stop_jobs_failed" }),
+					expect.any(String),
+				);
+				expect(info).not.toHaveBeenCalledWith(
+					expect.objectContaining({ event: "jobs.leader_released" }),
+					expect.any(String),
+				);
+				finish();
+				await vi.advanceTimersByTimeAsync(1);
+				expect(retire).not.toHaveBeenCalled();
+				const observe = vi.fn();
+				const boot = vi.fn();
+				const successor = startMakerControlRuntime({
+					environment: "production",
+					leaderEpoch: 1,
+					buildSha: "new",
+					current: () => true,
+					emit: vi.fn(),
+					store: {
+						listMakerControls: async () => [
+							{ ...row, handoverUnconfirmed: true },
+						],
+						setObservation: observe,
+					},
+					ledger: { listMakerRecoveryPage: async () => [] } as never,
+					executor: vi.fn(),
+				});
+				successor.setObserver(boot);
+				await vi.advanceTimersByTimeAsync(1001);
+				expect(successor.capture("acct")).toBeNull();
+				expect(boot).not.toHaveBeenCalled();
+				expect(observe).toHaveBeenCalledWith(
+					expect.anything(),
+					expect.objectContaining({ stopStatus: "UNCONFIRMED" }),
+				);
+				await successor.stop("handover");
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
 	it("signals all writers before waiting for a maker drain", async () => {
 		Object.assign(process.env, BASE_VALID_ENV);
 		const { signalWriterStopsAndDrain } = await import("@/bootstrap/container");
@@ -156,7 +317,8 @@ describe("bootstrap container DI wiring", { timeout: 30_000 }, () => {
 			},
 		);
 		let drained = false;
-		void stopped.then(() => {
+		const outcome = stopped.catch((error: Error) => {
+			expect(error.message).toBe("stop failed");
 			drained = true;
 		});
 		expect(events).toEqual([
@@ -168,7 +330,7 @@ describe("bootstrap container DI wiring", { timeout: 30_000 }, () => {
 		await Promise.resolve();
 		expect(drained).toBe(false);
 		finishDrain();
-		await stopped;
+		await outcome;
 		expect(drained).toBe(true);
 	});
 });

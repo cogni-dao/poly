@@ -7,6 +7,7 @@ import {
 	MAKER_CONTROL_READ_TIMEOUT_MS,
 	type MakerControlKey,
 } from "./maker-control-store";
+import { writeMakerState } from "./maker-writer";
 
 export type MakerRuntimePhase =
 	| "prepared"
@@ -160,6 +161,8 @@ function parseFillMap(v: unknown): Readonly<Record<string, number>> | null {
 export function createMakerRuntimeStateStore(
 	db: Database,
 	readDb: Database = db,
+	// Unbound readers cannot match a writer, even on an unclaimed row.
+	writerId: string | null = null,
 ): MakerRuntimeStateStore {
 	const runBoundedRead = async <T>(start: () => PendingRead<T>): Promise<T> => {
 		const pending = start();
@@ -251,21 +254,26 @@ export function createMakerRuntimeStateStore(
 				? JSON.stringify(row.lastFillAtByToken)
 				: null;
 			const expiresIso = row.expiresAt.toISOString();
-			await db.execute(sql`insert into poly_maker_runtime_state (
+			await writeMakerState(
+				db,
+				writerId,
+				row,
+				row.controlRevision,
+				sql`insert into poly_maker_runtime_state (
           billing_account_id, environment, algorithm_id, condition_id,
           control_revision, config_hash, planner_digest, phase,
           event_id, event_slug, sport_tag, requires_live_period,
           start_ms, end_ms, tokens, armed_at_ms, entered_at_ms,
           spent_until_ms, rank_strikes, over_checks, last_fill_at_by_token,
           expires_at, updated_at
-        ) values (
+        ) select
           ${row.billingAccountId}, ${row.environment}, ${row.algorithmId}, ${row.conditionId},
           ${row.controlRevision}, ${row.configHash}, ${row.plannerDigest}, ${row.phase},
           ${row.eventId ?? null}, ${row.eventSlug ?? null}, ${row.sportTag ?? null}, ${row.requiresLivePeriod ?? false},
           ${row.startMs ?? null}, ${row.endMs ?? null}, ${tokensJson}::jsonb, ${row.armedAtMs ?? null}, ${row.enteredAtMs ?? null},
           ${row.spentUntilMs ?? null}, ${row.rankStrikes ?? 0}, ${row.overChecks ?? 0}, ${fillsJson}::jsonb,
           ${expiresIso}::timestamptz, now()
-        )
+        from owner
         on conflict (billing_account_id, environment, algorithm_id, condition_id) do update set
           control_revision = excluded.control_revision,
           config_hash = excluded.config_hash,
@@ -324,11 +332,17 @@ export function createMakerRuntimeStateStore(
           excluded.over_checks,
           excluded.last_fill_at_by_token,
           excluded.expires_at
-        )`);
+        )`,
+			);
 		},
 
 		async clearActiveForAccount(key) {
-			await db.execute(sql`update poly_maker_runtime_state
+			await writeMakerState(
+				db,
+				writerId,
+				key,
+				key.controlRevision,
+				sql`update poly_maker_runtime_state
         set phase = 'spent',
             entered_at_ms = null,
             spent_until_ms = coalesce(spent_until_ms, end_ms, start_ms),
@@ -337,7 +351,8 @@ export function createMakerRuntimeStateStore(
           and environment = ${key.environment}
           and algorithm_id = ${key.algorithmId}
           and control_revision <= ${key.controlRevision ?? 2_147_483_647}
-          and phase = 'active'`);
+          and phase = 'active' and exists(select 1 from owner)`,
+			);
 		},
 
 		async pruneExpired(now = new Date()) {
@@ -352,7 +367,7 @@ export function createMakerRuntimeStateStore(
           select billing_account_id, environment, algorithm_id, condition_id
           from poly_maker_runtime_state
           where expires_at < ${cutoffIso}::timestamptz
-          limit ${RUNTIME_STATE_PRUNE_BATCH}
+          limit ${RUNTIME_STATE_PRUNE_BATCH} for update skip locked
         )
         delete from poly_maker_runtime_state target
         using stale
