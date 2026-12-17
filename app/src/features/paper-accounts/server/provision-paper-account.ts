@@ -92,6 +92,7 @@ export type ProvisionPaperAccountInput = {
 		stopPolicy: "first_order" | "continuous";
 		stopAt: string;
 		environment: "local" | "preview";
+		credentialExpiresAtMs: number;
 	};
 	/** Injected for determinism in tests. */
 	now?: Date;
@@ -140,6 +141,9 @@ export async function provisionPaperAccount(
 	if (
 		input.experiment &&
 		(input.actorKind !== "agent" ||
+			!Number.isSafeInteger(input.experiment.credentialExpiresAtMs) ||
+			new Date(input.experiment.stopAt).getTime() >
+				input.experiment.credentialExpiresAtMs ||
 			input.actorId !== input.createdByUserId ||
 			input.seedUsdc !== 10000 ||
 			input.defaultGrant.perOrderUsdcCap > 8 ||

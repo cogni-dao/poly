@@ -6,6 +6,7 @@ import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { getAppDb, withTenantScope } from "@/adapters/server/db/client";
+import { algorithmInventoryHandler } from "@/features/capability-plane/algorithm-control-handler";
 import {
 	provisionPaperAccount,
 	readPaperExperiment,
@@ -51,16 +52,38 @@ it("isolates enrollment, blocks live linking, and refuses retry after grant revo
 			stopPolicy: "first_order" as const,
 			stopAt: new Date(Date.now() + 600000).toISOString(),
 			environment: "local" as const,
+			credentialExpiresAtMs: Date.now() + 1200000,
 		},
 	};
 	const scoped = <T>(userId: string, fn: (tx: PaperAccountTx) => Promise<T>) =>
 		withTenantScope(getAppDb(), userActor(toUserId(userId)), fn);
+	await expect(
+		scoped(owner, (tx) =>
+			provisionPaperAccount(tx, {
+				...input,
+				experiment: {
+					...input.experiment,
+					credentialExpiresAtMs: Date.now() + 1000,
+				},
+			}),
+		),
+	).rejects.toThrow("invalid_paper_experiment");
 	const created = await scoped(owner, (tx) => provisionPaperAccount(tx, input));
 	expect(
 		await scoped(owner, (tx) => readPaperExperiment(tx, owner)),
 	).toMatchObject({ experimentId: input.experiment.experimentId });
 	expect(
 		await scoped(foreign, (tx) => readPaperExperiment(tx, owner)),
+	).toBeNull();
+	const inventory = algorithmInventoryHandler(
+		{ implementationRevision: null, resolveEffectiveKind: () => "min_bet" },
+		"local",
+	);
+	expect(
+		(await scoped(owner, (tx) => inventory(tx, {}, account)))?.experiment,
+	).toMatchObject({ experimentId: input.experiment.experimentId });
+	expect(
+		(await scoped(foreign, (tx) => inventory(tx, {}, account)))?.experiment,
 	).toBeNull();
 	await expect(
 		seed.insert(polyWalletConnections).values({

@@ -556,6 +556,64 @@ describe("paper experiment control fence", () => {
 		});
 		expect(execute).toHaveBeenCalledTimes(2);
 	});
+	it("refuses delegated disable but records trusted safety stop as system", async () => {
+		const { createAlgorithmApplyHandler, applySystemAlgorithmStop } =
+			await import("@/features/capability-plane/algorithm-control-handler");
+		const { COGNI_SYSTEM_PRINCIPAL_USER_ID } = await import(
+			"@cogni/node-shared/constants"
+		);
+		const { PgDialect } = await import("drizzle-orm/pg-core");
+		const enrollment = {
+			owner_user_id: "owner",
+			environment: "preview",
+			stop_policy: "first_order",
+			stop_at: new Date(0),
+			retired_at: null,
+			reserved_action_key: "order",
+			assignment_id: "pin",
+			active_connections: 0,
+			valid_authority: false,
+		};
+		const input = {
+			billing_account_id: "account",
+			algorithm_id: "poly.market-maker.two-sided" as const,
+			action: "disable" as const,
+			expected_revision: 2,
+			idempotency_key: "stop",
+		};
+		const delegated = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([enrollment]);
+		expect(
+			await createAlgorithmApplyHandler("preview")(
+				{ execute: delegated } as never,
+				input,
+				{
+					accountId: "account",
+					principalId: "delegate",
+					access: { accessKind: "agent", grantId: "grant" } as never,
+				},
+			),
+		).toMatchObject({ status: "conflict", code: "paper_experiment_fenced" });
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([enrollment])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([{ revision: 2, desired_enabled: 1 }])
+			.mockResolvedValue([]);
+		expect(
+			await applySystemAlgorithmStop({ execute } as never, input, "preview", {
+				accountId: "account",
+				systemPrincipalId: COGNI_SYSTEM_PRINCIPAL_USER_ID,
+			}),
+		).toMatchObject({ status: "ok" });
+		const lastSql = execute.mock.calls.at(-1)?.[0];
+		expect(new PgDialect().sqlToQuery(lastSql).params).toContain(
+			COGNI_SYSTEM_PRINCIPAL_USER_ID,
+		);
+	});
 });
 
 describe("maker recovery", () => {

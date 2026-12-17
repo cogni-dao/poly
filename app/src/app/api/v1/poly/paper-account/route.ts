@@ -40,7 +40,10 @@ import {
 } from "@cogni/poly-node-contracts";
 import { NextResponse } from "next/server";
 import { getAppDb, withTenantScope } from "@/adapters/server/db/client";
-import { resolveRequestActorKind } from "@/app/_lib/auth/request-identity";
+import {
+	resolveRequestActorKind,
+	resolveRequestAgentExpiry,
+} from "@/app/_lib/auth/request-identity";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
@@ -90,9 +93,15 @@ export const POST = wrapRouteHandlerWithLogging(
 
 		const actorKind = await resolveRequestActorKind(sessionUser.id);
 		const environment = serverEnv().DEPLOY_ENVIRONMENT;
+		const credentialExpiresAtMs = parsed.data.experiment
+			? await resolveRequestAgentExpiry(sessionUser.id)
+			: null;
 		if (
 			parsed.data.experiment &&
 			(actorKind !== "agent" ||
+				credentialExpiresAtMs === null ||
+				new Date(parsed.data.experiment.stopAt).getTime() >
+					credentialExpiresAtMs ||
 				(environment !== "local" && environment !== "preview"))
 		)
 			return NextResponse.json(
@@ -119,7 +128,13 @@ export const POST = wrapRouteHandlerWithLogging(
 						defaultGrant: parsed.data.defaultGrant,
 						...(parsed.data.experiment &&
 						(environment === "local" || environment === "preview")
-							? { experiment: { ...parsed.data.experiment, environment } }
+							? {
+									experiment: {
+										...parsed.data.experiment,
+										environment,
+										credentialExpiresAtMs: credentialExpiresAtMs as number,
+									},
+								}
 							: {}),
 					});
 					return {
@@ -182,21 +197,5 @@ export const POST = wrapRouteHandlerWithLogging(
 			polyPaperAccountCreateOperation.output.parse(payload),
 			{ status: result.created ? 201 : 200 },
 		);
-	},
-);
-
-export const GET = wrapRouteHandlerWithLogging(
-	{
-		routeId: "poly.paper_account.read",
-		auth: { mode: "required", getSessionUser },
-	},
-	async (_ctx, _request, sessionUser) => {
-		if (!sessionUser) throw new Error("sessionUser required");
-		const experiment = await withTenantScope(
-			getAppDb(),
-			userActor(toUserId(sessionUser.id)),
-			(tx) => readPaperExperiment(tx, sessionUser.id),
-		);
-		return NextResponse.json({ experiment });
 	},
 );
