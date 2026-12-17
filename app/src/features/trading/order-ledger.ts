@@ -1110,6 +1110,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				requested.some((id) => !id))
 		)
 			return unavailable("missing_identity");
+		const accountedCost = sql`CASE WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$' THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares},0) END`;
+		const recordedSource = sql`CASE WHEN ${polyCopyTradeFills.attributes}->>'realized_fill_source' IN ('clob_associated_trades','paper_order_receipt') THEN ${polyCopyTradeFills.attributes}->>'realized_fill_source' WHEN ${polyCopyTradeFills.mode} = 'paper' AND ${polyCopyTradeFills.attributes}->'realized_fill_source' IS NULL AND NULLIF(BTRIM(${polyCopyTradeFills.attributes}->>'submitted_at'),'') IS NOT NULL THEN 'paper_order_receipt' END`;
 		try {
 			const result = await db.execute(sql`
     WITH exposure AS MATERIALIZED (
@@ -1118,6 +1120,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       ${polyCopyTradeFills.targetId} AS target_id,
       ${polyCopyTradeFills.algorithmId} AS algorithm_id,
       ${polyCopyTradeFills.attributes}->>'token_id' AS token_id,
+      ${polyCopyTradeFills.status} AS order_status,
+      ${polyCopyTradeFills.positionLifecycle} AS position_lifecycle,
+      (${notPositionTerminal}) AS position_included,
+      CASE WHEN (${recordedSource}) IS NOT NULL THEN COALESCE(${polyCopyTradeFills.shares},0) END AS recorded_shares,
+      CASE WHEN (${recordedSource}) IS NOT NULL THEN ${accountedCost} END AS recorded_cost,
+      (${recordedSource}) AS recorded_source,
       CASE WHEN ${notPositionTerminal} THEN COALESCE(${polyCopyTradeFills.shares},0) ELSE 0 END AS shares,
       CASE WHEN NOT (${notPositionTerminal}) THEN 0
        WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$' THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
@@ -1148,7 +1156,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     )
     SELECT
      (SELECT COALESCE(jsonb_agg(to_jsonb(g)), '[]'::jsonb) FROM (SELECT * FROM grouped ${options ? sql`LIMIT 257` : sql``}) g) AS rows,
-     (SELECT COALESCE(jsonb_agg(jsonb_build_object('clientOrderId',client_id,'orderId',order_id,'tokenId',token_id,'targetId',target_id,'algorithmId',algorithm_id,'shares',shares,'costUsdc',cost)), '[]'::jsonb) FROM projected) AS contributions,
+     (SELECT COALESCE(jsonb_agg(jsonb_build_object('clientOrderId',client_id,'orderId',order_id,'tokenId',token_id,'targetId',target_id,'algorithmId',algorithm_id,'shares',shares,'costUsdc',cost,'status',order_status,'positionLifecycle',position_lifecycle,'positionIncluded',position_included,'recordedShares',recorded_shares,'recordedCostUsdc',recorded_cost,'recordedFillSource',recorded_source)), '[]'::jsonb) FROM projected) AS contributions,
      (SELECT COALESCE(jsonb_agg(pending) FILTER (WHERE has_pending), '[]'::jsonb) FROM projected) AS pending
    `);
 			const raw = result[0] as unknown as {
@@ -1181,6 +1189,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				...row,
 				shares: Number(row.shares),
 				costUsdc: Number(row.costUsdc),
+				recordedShares:
+					row.recordedShares === null ? null : Number(row.recordedShares),
+				recordedCostUsdc:
+					row.recordedCostUsdc === null ? null : Number(row.recordedCostUsdc),
 			}));
 			if (
 				rows.some((row) =>
@@ -1189,7 +1201,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					),
 				) ||
 				contributions.some((row) =>
-					[row.shares, row.costUsdc].some((n) => !Number.isFinite(n) || n < 0),
+					[
+						row.shares,
+						row.costUsdc,
+						...(row.recordedShares === null ? [] : [row.recordedShares]),
+						...(row.recordedCostUsdc === null ? [] : [row.recordedCostUsdc]),
+					].some((n) => !Number.isFinite(n) || n < 0),
 				)
 			)
 				return unavailable("inconsistent_data");
@@ -1883,6 +1900,58 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		)
 			throw new Error("fill_accounting_pending_identity_mismatch");
 		return marker;
+	}
+
+	/** Same completed-observation guard as the atomic pending cancellation writer. */
+	function completedPendingRetry(
+		current: {
+			status: string;
+			mode: string;
+			orderId: string | null;
+			shares: string | null;
+			attributes: unknown;
+		},
+		incoming: FillAccountingPending,
+	): boolean {
+		const attributes = current.attributes as Record<string, unknown> | null;
+		if (attributes?.fill_accounting_pending != null) return false;
+		const resolved = parseFillAccountingPending(
+			attributes?.fill_accounting_resolved,
+		);
+		if (!resolved || !hasAuthoritativeFill(current)) return false;
+		for (const key of [
+			"billingAccountId",
+			"mode",
+			"conditionId",
+			"tokenId",
+			"orderId",
+			"clientOrderId",
+		] as const)
+			if (resolved[key] !== incoming[key]) return false;
+		const complete =
+			current.status === "filled" ||
+			ledgerFinalCancellationUsdc({
+				mode: current.mode as LedgerMode,
+				order_id: current.orderId,
+				status: current.status as LedgerStatus,
+				attributes,
+				executed_shares: Number(current.shares ?? 0),
+			}) !== null;
+		return (
+			complete &&
+			incoming.matchedShares !== null &&
+			resolved.matchedShares !== null &&
+			incoming.matchedShares <= resolved.matchedShares &&
+			incoming.firstPositiveAtMs === resolved.firstPositiveAtMs &&
+			incoming.latestMatchedIncreaseAtMs !== null &&
+			resolved.latestMatchedIncreaseAtMs !== null &&
+			incoming.latestMatchedIncreaseAtMs <=
+				resolved.latestMatchedIncreaseAtMs &&
+			incoming.limitPrice === resolved.limitPrice &&
+			(!incoming.quantityConflict || resolved.quantityConflict === true) &&
+			Number(current.shares ?? 0) >= resolved.matchedShares &&
+			Number(attributes?.filled_size_usdc) > 0
+		);
 	}
 
 	/** Filled and positive-fill canceled writes must save or match the cumulative fill. */
@@ -2892,6 +2961,21 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							throw new Error("ledger_final_accounting_unconfirmed");
 					}
 					const marker = pendingForRow(current, input.fill_accounting_pending);
+					if (
+						marker &&
+						input.fill_accounting_pending &&
+						!input.fill_accounting_resolution &&
+						completedPendingRetry(current, marker) &&
+						(input.total_shares === undefined ||
+							input.total_shares <= Number(current.shares ?? 0)) &&
+						(input.filled_size_usdc === undefined ||
+							input.filled_size_usdc <=
+								Number(
+									(current.attributes as Record<string, unknown>)
+										?.filled_size_usdc,
+								))
+					)
+						return;
 					if (marker && marker.clientOrderId !== input.client_order_id)
 						throw new Error("fill_accounting_pending_identity_mismatch");
 					let nextStatus = monotonicLedgerStatus(current.status, input.status);

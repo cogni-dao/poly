@@ -2971,6 +2971,12 @@ describe("matched maker accounting protection", () => {
 				algorithmId: "poly.market-maker.two-sided",
 				shares: included,
 				costUsdc: included * 0.34,
+				status: "canceled",
+				positionLifecycle: "open",
+				positionIncluded: true,
+				recordedShares: included,
+				recordedCostUsdc: included * 0.34,
+				recordedFillSource: "clob_associated_trades",
 			},
 		],
 	});
@@ -3224,6 +3230,173 @@ describe("matched maker accounting protection", () => {
 			await h.session.stop();
 		},
 	);
+	it.each(["closed", "dust"] as const)(
+		"keeps fully recorded %s holdings excluded while retaining only unindexed pending exposure",
+		(lifecycle) => {
+			const pending = marker();
+			const fill = pendingAccountingFill(pending);
+			if (!fill) throw new Error("fixture");
+			const value = snapshot(0, pending);
+			if (value.status !== "available") throw new Error("fixture");
+			const included = value.orderContributions[0];
+			if (!included) throw new Error("fixture");
+			Object.assign(included, {
+				positionLifecycle: lifecycle,
+				positionIncluded: false,
+				status: "filled",
+				recordedShares: 5,
+				recordedCostUsdc: 1.8,
+				recordedFillSource: "clob_associated_trades",
+			});
+			value.pending = [];
+			expect(
+				withSessionFillSnapshot(
+					value,
+					[
+						{
+							...fill,
+							provisional: false,
+							verifiedShares: 5,
+							verifiedCostUsdc: 1.8,
+							recordedAtMs: 10,
+						},
+					],
+					TARGET,
+				)?.[0]?.executed_shares,
+			).toBe(0);
+			expect(
+				withSessionFillSnapshot(
+					value,
+					[
+						{
+							...fill,
+							provisional: false,
+							verifiedShares: 5,
+							verifiedCostUsdc: 1.8,
+							recordedAtMs: 10,
+						},
+					],
+					TARGET,
+				)?.[0]?.executed_usdc,
+			).toBe(0);
+			value.pending = [pending];
+			included.recordedShares = 2;
+			included.recordedCostUsdc = 0.68;
+			const remaining = withSessionFillSnapshot(value, [fill], TARGET);
+			expect(remaining?.[0]?.executed_shares).toBe(3);
+			expect(remaining?.[0]?.executed_usdc).toBeCloseTo(3 * 0.36);
+		},
+	);
+	it("keeps a reconciler partial marker owned through resync until a real venue cancellation", async () => {
+		let phase = 0;
+		let hideOpen = false;
+		let pending: FillAccountingPending | undefined;
+		let historyReads = 0;
+		const h = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: async () => {
+				const value = snapshot(pending ? 2 : 0, pending ?? marker());
+				if (value.status !== "available") return value;
+				if (!pending) {
+					value.pending = [];
+					value.orderContributions = [];
+					value.rows = [];
+					return value;
+				}
+				value.pending = [pending];
+				const contribution = value.orderContributions[0];
+				if (!contribution) throw new Error("fixture");
+				Object.assign(contribution, {
+					clientOrderId: pending.clientOrderId,
+					orderId: pending.orderId,
+					status: "partial",
+					recordedShares: 2,
+				});
+				return value;
+			},
+			findOpen: async (tokenId) =>
+				hideOpen
+					? []
+					: h.session
+							.ownOrders()
+							.filter((order) => order.tokenId === tokenId)
+							.map((order) => ({
+								token_id: tokenId,
+								client_order_id: order.clientOrderId,
+								order_id: order.orderId,
+								status: "partial" as const,
+								billing_account_id: "billing-1",
+								target_id: TARGET,
+								market_id: MARKET,
+								created_at: new Date(order.placedAtMs),
+								mode: "live" as const,
+								limit_price: order.limitPrice,
+							})),
+			decide: () =>
+				decision({
+					signature: String(phase),
+					orders: [quote(phase === 0 ? A : B, 0.36)],
+				}),
+			cancelOutcomes: {
+				"ord-1": { status: "not_canceled", reason: "order still live" },
+			},
+			getOrder: async (orderId) => ({
+				found: {
+					order_id: orderId,
+					client_order_id: "ignored",
+					status: "partial",
+					total_shares: 2,
+					filled_size_usdc: 0.68,
+					fill_price: 0.34,
+					submitted_at: new Date(0).toISOString(),
+				},
+			}),
+			getOrderFillsFromTrades: async (orderId) => {
+				historyReads += 1;
+				return {
+					orderId,
+					filledShares: 2,
+					filledUsdc: 0.68,
+					fillPrice: 0.34,
+					tradeIds: ["trade"],
+				};
+			},
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		const original = h.session.ownOrders()[0];
+		expect(original).toBeDefined();
+		if (!original) throw new Error("fixture");
+		pending = marker({
+			clientOrderId: original.clientOrderId,
+			orderId: original.orderId,
+			matchedShares: 2,
+			firstPositiveAtMs: h.now(),
+			latestMatchedIncreaseAtMs: h.now(),
+		});
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		phase = 1;
+		hideOpen = true;
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(
+			h.session.ownOrders().some((order) => order.orderId === original.orderId),
+		).toBe(true);
+		expect(h.markCanceledCalls).toHaveLength(0);
+		expect(h.updateStatusCalls.some((row) => row.status === "filled")).toBe(
+			false,
+		);
+		expect(historyReads).toBe(0);
+		expect(h.intents).toHaveLength(1);
+		await h.session.stop();
+	});
+
 	it("retains accepted local consideration when later tapes regress before a stale snapshot refresh", async () => {
 		let phase = 0;
 		let tapeShares = 2;
@@ -3498,6 +3671,12 @@ describe("matched maker accounting protection", () => {
 					algorithmId: "poly.market-maker.two-sided",
 					shares: 2,
 					costUsdc: 0.68,
+					status: "canceled",
+					positionLifecycle: "open",
+					positionIncluded: true,
+					recordedShares: 2,
+					recordedCostUsdc: 0.68,
+					recordedFillSource: "clob_associated_trades",
 				};
 			return value;
 		};
@@ -3819,6 +3998,12 @@ describe("maker recovery snapshot consumers", () => {
 										algorithmId: "poly.market-maker.two-sided",
 										shares,
 										costUsdc: shares * 0.36,
+										status: shares > 0 ? "filled" : "open",
+										positionLifecycle: "open",
+										positionIncluded: true,
+										recordedShares: shares,
+										recordedCostUsdc: shares * 0.36,
+										recordedFillSource: "clob_associated_trades",
 									},
 								]
 							: [],

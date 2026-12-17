@@ -790,6 +790,12 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 		expect(snapshot.orderContributions).toEqual([
 			expect.objectContaining({
 				clientOrderId: h.clientOrderId,
+				status: "filled",
+				positionLifecycle: "redeemed",
+				positionIncluded: false,
+				recordedShares: 3,
+				recordedCostUsdc: 1.2,
+				recordedFillSource: "paper_order_receipt",
 				shares: 0,
 				costUsdc: 0,
 			}),
@@ -931,13 +937,81 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 			attributes: { fill_accounting_pending: null, filled_size_usdc: 2.2 },
 		});
 		const completed = await h.read();
+		for (const status of ["partial", "open", "pending", "canceled"] as const) {
+			await h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				order_id: h.orderId,
+				status,
+				fill_accounting_pending: advanced,
+			});
+			expect(await h.read()).toEqual(completed);
+		}
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			order_id: h.orderId,
+			status: "partial",
+			fill_accounting_pending: advanced,
+			total_shares: 2,
+			fill_price: 0.44,
+			filled_size_usdc: 0.88,
+			realized_fill_source: "paper_order_receipt",
+		});
+		expect(await h.read()).toEqual(completed);
+		await expect(
+			h.ledger.updateStatus({
+				client_order_id: h.clientOrderId,
+				status: "partial",
+				fill_accounting_pending: {
+					...advanced,
+					billingAccountId: randomUUID(),
+				},
+			}),
+		).rejects.toThrow("fill_accounting_pending_identity_mismatch");
+		await h.db
+			.update(polyCopyTradeFills)
+			.set({ positionLifecycle: "closed" })
+			.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+		const closed = await h.snapshot();
+		expect(closed).toMatchObject({
+			status: "available",
+			rows: [],
+			pending: [],
+			orderContributions: [
+				{
+					clientOrderId: h.clientOrderId,
+					status: "filled",
+					positionLifecycle: "closed",
+					positionIncluded: false,
+					shares: 0,
+					costUsdc: 0,
+					recordedShares: 5,
+					recordedCostUsdc: 2.2,
+					recordedFillSource: "paper_order_receipt",
+				},
+			],
+		});
+		await h.db
+			.update(polyCopyTradeFills)
+			.set({ positionLifecycle: "open" })
+			.where(eq(polyCopyTradeFills.clientOrderId, h.clientOrderId));
+		const beforeRetry = await h.read();
+
 		await h.ledger.markCanceled({
 			client_order_id: h.clientOrderId,
 			reason: "quote_replaced",
 			fill_accounting_pending: advanced,
 		});
-		expect(await h.read()).toEqual(completed);
+		expect(await h.read()).toEqual(beforeRetry);
 		const increased = advanceFillAccountingPending(advanced, 7, 4000);
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "partial",
+			fill_accounting_pending: increased,
+		});
+		expect((await h.read())?.attributes).toMatchObject({
+			fill_accounting_pending: increased,
+		});
+
 		await h.ledger.markCanceled({
 			client_order_id: h.clientOrderId,
 			reason: "quote_replaced",
@@ -1010,6 +1084,36 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 		).rejects.toThrow("fill_accounting_pending_invalid");
 		expect(await h.read()).toEqual(before);
 		expect(statements).toBe(2);
+	});
+
+	it("projects a still-resting partial marker with authenticated cumulative facts from the same snapshot", async () => {
+		const h = await pendingOrder();
+		await h.ledger.updateStatus({
+			client_order_id: h.clientOrderId,
+			status: "partial",
+			fill_accounting_pending: h.marker,
+			total_shares: 2,
+			fill_price: 0.44,
+			filled_size_usdc: 0.88,
+			realized_fill_source: "paper_order_receipt",
+		});
+		expect(await h.snapshot()).toMatchObject({
+			status: "available",
+			pending: [h.marker],
+			orderContributions: [
+				{
+					clientOrderId: h.clientOrderId,
+					status: "partial",
+					positionLifecycle: "open",
+					positionIncluded: true,
+					shares: 2,
+					costUsdc: 0.88,
+					recordedShares: 2,
+					recordedCostUsdc: 0.88,
+					recordedFillSource: "paper_order_receipt",
+				},
+			],
+		});
 	});
 
 	it("fails closed on missing identities and real projection overflow", async () => {

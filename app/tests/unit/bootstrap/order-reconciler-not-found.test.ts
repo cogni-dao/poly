@@ -997,6 +997,7 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 				expect(last).toHaveProperty("fill_accounting_resolution", {
 					matchedShares: 5,
 					complete: true,
+					expectedPending: marker,
 				});
 		},
 	);
@@ -1171,4 +1172,82 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 			"fill_accounting_resolution",
 		);
 	});
+	it("resolves genuinely newer positive accounting on an already-filled order", async () => {
+		const marker = {
+			billingAccountId: "acct-1",
+			mode: "live",
+			conditionId: COND,
+			tokenId: "111",
+			orderId: "0xorder",
+			clientOrderId: "coid-1",
+			matchedShares: 7,
+			limitPrice: 0.7,
+			firstPositiveAtMs: NOW.getTime() - 20_000,
+			latestMatchedIncreaseAtMs: NOW.getTime() - 10_000,
+		};
+		const h = harness(
+			[
+				row({
+					status: "filled",
+					executed_shares: 5,
+					attributes: {
+						...row().attributes,
+						filled_size_usdc: 3,
+						realized_fill_source: "clob_associated_trades",
+						fill_accounting_pending: marker,
+					},
+				}),
+			],
+			{
+				trades: async () =>
+					fills({
+						filledShares: 7,
+						filledUsdc: 4.2,
+						fillPrice: 0.6,
+						tradeIds: ["t1", "t2"],
+					}),
+			},
+		);
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+			status: "filled",
+			total_shares: 7,
+			fill_accounting_resolution: {
+				matchedShares: 7,
+				complete: true,
+				expectedPending: marker,
+			},
+		});
+		expect(
+			h.updateStatus.mock.calls.every(([update]) => update.status === "filled"),
+		).toBe(true);
+	});
+	it.each(["open", "partial"] as const)(
+		"keeps %s accounting markers non-terminal even when exact tape is available",
+		async (status) => {
+			const h = harness([row({ status })], {
+				trades: async () =>
+					fills({
+						filledShares: 5,
+						filledUsdc: 3,
+						fillPrice: 0.6,
+						tradeIds: ["t1"],
+					}),
+			});
+			h.getOrderForTenant.mockRejectedValue(pending());
+			await runReconcileOnce(h.deps);
+			expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+				status,
+				total_shares: 5,
+				fill_accounting_pending: { matchedShares: 5 },
+			});
+			expect(
+				h.updateStatus.mock.calls.every(
+					([update]) =>
+						update.status === status &&
+						update.fill_accounting_resolution === undefined,
+				),
+			).toBe(true);
+		},
+	);
 });

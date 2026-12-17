@@ -186,7 +186,7 @@ export async function recoverPendingOrderAccounting(
 		throw new Error("verified_cumulative_cost_regression");
 	const tolerance = Math.max(1e-6, (matchedShares ?? 0) * 1e-9);
 	const complete =
-		row.status === "canceled" &&
+		(row.status === "canceled" || row.status === "filled") &&
 		matchedShares !== null &&
 		(observedShares !== null
 			? Math.abs(observedShares - matchedShares) <= tolerance

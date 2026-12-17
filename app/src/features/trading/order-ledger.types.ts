@@ -228,6 +228,13 @@ export interface MarketExposureRecoveryOptions {
 }
 
 export interface MarketExposureOrderContribution {
+	status: LedgerStatus;
+	positionLifecycle: LedgerPositionLifecycle | null;
+	positionIncluded: boolean;
+	/** Authenticated cumulative accounting before position-lifecycle exclusion. */
+	recordedShares: number | null;
+	recordedCostUsdc: number | null;
+	recordedFillSource: "clob_associated_trades" | "paper_order_receipt" | null;
 	clientOrderId: string;
 	orderId: string | null;
 	tokenId: string | null;
