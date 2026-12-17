@@ -23,6 +23,7 @@
  */
 
 import { isPostOnlyIntent } from "../post-only.js";
+import { readVenueOpenOrders } from "./venue-open-orders.js";
 
 export { isPostOnlyIntent } from "../post-only.js";
 
@@ -610,6 +611,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 	async warmMarketMetadata(tokenId: string): Promise<void> {
 		await this.placementMetadata(tokenId).catch(() => undefined);
 	}
+	private readonly venueSigner: ClobSigner;
 	private readonly funderAddress: `0x${string}`;
 	private readonly log: LoggerPort;
 	private readonly metrics: MetricsPort;
@@ -622,6 +624,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 
 	constructor(config: PolymarketClobAdapterConfig) {
 		installClobSdkDiagnosticSuppression();
+		this.venueSigner = config.signer;
 		this.funderAddress = config.funderAddress;
 		this.chainId = config.chainId ?? Chain.POLYGON;
 		this.v2OrderClient = config.v2OrderClient;
@@ -648,6 +651,17 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			funder: this.funderAddress,
 		});
 		this.metrics = config.metrics ?? noopMetrics;
+	}
+
+	/** Strict complete authenticated account observation; throws on uncertainty. */
+	async readVenueOpenOrders() {
+		return readVenueOpenOrders({
+			signer: this.venueSigner,
+			creds: this.dispatchConfig.creds,
+			funderAddress: this.funderAddress,
+			host: this.dispatchConfig.host ?? DEFAULT_CLOB_HOST,
+			fetchImpl: this.dispatchConfig.fetchImpl ?? fetch,
+		});
 	}
 
 	private assertDispatchEligible(intent: OrderIntent): void {

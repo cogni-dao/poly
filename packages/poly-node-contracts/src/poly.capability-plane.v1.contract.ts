@@ -506,7 +506,43 @@ export const polyAccountReadAlgorithmNetPnlOperation =
  * maps all derive from this one array, so adding a capability without wiring
  * every surface is a type error rather than a silent gap.
  */
+export const polyAccountReadVenueOpenOrdersOperation =
+	defineAccountReadOperation({
+		id: "poly.account.venue-open-orders.v1",
+		summary: "Fresh complete venue open orders and locks for an account",
+		input: z.strictObject({ billing_account_id: z.string().uuid() }),
+		output: z.union([
+			z.strictObject({
+				source: z.literal("polymarket"),
+				complete: z.literal(true),
+				startedAt: z.string(),
+				observedAt: z.string(),
+				pages: z.number().int().positive(),
+				orders: z.array(
+					z.strictObject({
+						orderId: z.string(),
+						conditionId: z.string(),
+						tokenId: z.string(),
+						side: z.enum(["BUY", "SELL"]),
+						price: z.string(),
+						originalSize: z.string(),
+						matchedSize: z.string(),
+					}),
+				),
+				buyCollateral: z.string(),
+				sellShares: z.record(z.string(), z.string()),
+			}),
+			z.strictObject({ status: z.literal("unavailable") }),
+		]),
+		requiredScope: ACCOUNT_READ_SCOPE,
+		method: "GET",
+		path: "/api/v1/poly/account/venue-open-orders",
+		readOnly: true,
+		accountFrom: "input",
+	});
+
 export const POLY_ACCOUNT_READ_OPERATIONS = [
+	polyAccountReadVenueOpenOrdersOperation,
 	polyAccountReadCopyTradePnlOperation,
 	polyAccountReadCopyTradeInvestigationOperation,
 	polyAccountReadCopyTradeInvestigationEvidenceOperation,

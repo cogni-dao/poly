@@ -49,6 +49,7 @@ Next.js App Router delivery layer. UI pages and API routes that expose features 
 - **Routes (if any):**
   - Public pages: `/` (homepage via `(public)/page.tsx`)
   - Protected pages: `/chat` (via `(app)/chat/page.tsx`)
+  - Venue orders: `/api/v1/poly/account/venue-open-orders` [GET, POST] — fresh account read and candidate-a exact cancellation
   - Release proof: `/api/v1/deploy/qualification` [POST] — service JWT, bounded paper proof and readback
   - Infra: `/health`, `/openapi.json`, `/meta/route-manifest` (via `(infra)/*`)
   - API: `/api/auth/*`, `/api/v1/chat/completions`

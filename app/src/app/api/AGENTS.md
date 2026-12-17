@@ -43,6 +43,7 @@ routes direct adapter, persistence or feature-policy ownership.
 
 - **Exports:** none
 - **Routes (if any):**
+  - `/api/v1/poly/account/venue-open-orders` [GET, POST] — authorized fresh venue read; candidate-a exact-order cancellation with disabled maker revision
   - `/api/v1/deploy/qualification` [POST] — purpose-separated, signed release proof; fixed agent-owned paper fixtures only
   - `/api/auth/[...nextauth]` [GET, POST]
   - `/api/setup/verify` [POST] - DAO formation verification

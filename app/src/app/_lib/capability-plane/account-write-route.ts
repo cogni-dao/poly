@@ -68,7 +68,13 @@ type AccountWritePostConfig<TOperation extends AccountWriteOperation> = {
   /** Pass `resolveAppDb`; never a service-role handle. */
   resolveDb: () => Database;
   eventName: EventName;
-  handler: AccountWriteHandler<
+  writeExternal?: (
+    input: z.infer<TOperation["input"]>,
+    accountId: string,
+    verify: () => Promise<void>
+  ) => Promise<z.infer<TOperation["output"]>>;
+  guard?: AccountWriteHandler<z.infer<TOperation["input"]>, undefined>;
+  handler?: AccountWriteHandler<
     z.infer<TOperation["input"]>,
     z.infer<TOperation["output"]>
   >;
@@ -102,7 +108,9 @@ export function accountWritePostHandler<
       principalId: sessionUser.id,
       rawInput,
       eventName: config.eventName,
-      handler: config.handler,
+      ...(config.handler ? { handler: config.handler } : {}),
+      ...(config.guard ? { guard: config.guard } : {}),
+      ...(config.writeExternal ? { writeExternal: config.writeExternal } : {}),
     });
     if (outcome.status === "ok") {
       return NextResponse.json(outcome.data, {

@@ -19,7 +19,7 @@
  * @public
  */
 
-import type { z } from "zod";
+import { z } from "zod";
 import { polyAccountCopySetupApplyOperation } from "./poly.account.copy-setup-apply.v1.contract";
 import {
 	PolyAccountAlgorithmsApplyInputSchema,
@@ -93,11 +93,30 @@ export const polyAccountWriteAlgorithmsOperation = defineAccountWriteOperation({
 	accountFrom: "input",
 });
 
+export const polyAccountCancelVenueOrderOperation = defineAccountWriteOperation(
+	{
+		id: "poly.account.venue-order-cancel.v1",
+		summary: "Cancel one venue order on candidate-a while maker is disabled",
+		input: z.strictObject({
+			billing_account_id: z.string().uuid(),
+			order_id: z.string().regex(/^0x[0-9a-f]{64}$/i),
+			expected_revision: z.number().int().positive(),
+		}),
+		output: z.strictObject({ orderId: z.string(), canceled: z.literal(true) }),
+		requiredScope: POLY_ACCOUNT_WRITE_SCOPE,
+		method: "POST",
+		path: "/api/v1/poly/account/venue-open-orders",
+		readOnly: false,
+		accountFrom: "input",
+	},
+);
+
 /**
  * The account-write catalog. Discovery, handler binding and terminal-event maps derive from this one array, so adding a write without
  * wiring every surface is a type error.
  */
 export const POLY_ACCOUNT_WRITE_OPERATIONS = [
+	polyAccountCancelVenueOrderOperation,
 	polyAccountWriteCopySetupApplyOperation,
 	polyAccountWriteAlgorithmsOperation,
 ] as const;

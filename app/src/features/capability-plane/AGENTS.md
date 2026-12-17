@@ -12,6 +12,8 @@ the principal it carries.
 
 ## Public Surface
 
+- Venue open orders use post-transaction I/O and a fresh read authorization before disclosure. Candidate-a exact-order cancellation rechecks write authorization and disabled maker revision immediately before sending.
+
 - `executeAccountRead(args)` — the executor. Validates input, opens an app-role
   tenant transaction, applies read-only isolation, authorizes, consults any
   cache, runs the handler, validates output, emits exactly one terminal event.

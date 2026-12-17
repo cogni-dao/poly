@@ -49,6 +49,10 @@ const DISCOVERY_NAMES: Record<
 	PolyAccountReadOperationId,
 	{ action: string; endpoint: string }
 > = {
+	"poly.account.venue-open-orders.v1": {
+		action: "readVenueOpenOrders",
+		endpoint: "venueOpenOrders",
+	},
 	"poly.research-copy-trade-pnl.v1": {
 		action: "readCopyTradePnl",
 		endpoint: "copyTradePnl",
@@ -187,6 +191,10 @@ const WRITE_DISCOVERY_NAMES: Record<
 	PolyAccountWriteOperationId,
 	{ action: string; endpoint: string }
 > = {
+	"poly.account.venue-order-cancel.v1": {
+		action: "cancelVenueOrder",
+		endpoint: "cancelVenueOrder",
+	},
 	"poly.account.algorithms-apply.v1": {
 		action: "applyAlgorithm",
 		endpoint: "algorithmApply",

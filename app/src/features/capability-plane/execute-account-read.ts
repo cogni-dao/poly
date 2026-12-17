@@ -107,7 +107,8 @@ export type AccountReadStatus =
   | "not_found"
   | "invalid_input"
   | "invalid_output"
-  | "failed";
+  | "failed"
+  | "unavailable";
 
 /**
  * HTTP status per outcome. Lives beside the single terminal-event emitter so
@@ -120,6 +121,7 @@ export const ACCOUNT_READ_HTTP_STATUS: Record<AccountReadStatus, number> = {
   invalid_input: 400,
   invalid_output: 500,
   failed: 500,
+  unavailable: 503,
 };
 
 /** Terminal-event `errorCode` per non-success outcome. */
@@ -132,6 +134,7 @@ export const ACCOUNT_READ_ERROR_CODES: Record<
   invalid_input: "invalid_query",
   invalid_output: "response_validation_failed",
   failed: "service_failed",
+  unavailable: "unavailable",
 };
 
 export type AccountReadOutcome<TOutput> =
@@ -140,7 +143,8 @@ export type AccountReadOutcome<TOutput> =
   | { status: "not_found"; access: AccountReadAccess }
   | { status: "invalid_input"; message?: string }
   | { status: "invalid_output" }
-  | { status: "failed" };
+  | { status: "failed" }
+  | { status: "unavailable" };
 
 type InputOf<TOperation extends AccountReadOperation> = z.infer<
   TOperation["input"]
@@ -167,6 +171,11 @@ export type ExecuteAccountReadArgs<TOperation extends AccountReadOperation> = {
   eventName: EventName;
   /** The feature handler bound to this operation. */
   handler: AccountReadHandler<InputOf<TOperation>, OutputOf<TOperation>>;
+  /** Remote read after authorization and outside the tenant transaction. */
+  readExternal?: (
+    input: InputOf<TOperation>,
+    accountId: string
+  ) => Promise<OutputOf<TOperation>>;
   /** Optional account-keyed cache; unreachable before an allow. */
   cache?: AccountReadCache<InputOf<TOperation>, OutputOf<TOperation>>;
   /**
@@ -204,7 +213,9 @@ export async function executeAccountRead<
   // event: if `extra` throws, the event still goes out, minus the extras.
   const extraFields = (status: AccountReadStatus): Record<string, unknown> => {
     try {
-      return args.extra?.({ status, input: state.input, data: state.data }) ?? {};
+      return (
+        args.extra?.({ status, input: state.input, data: state.data }) ?? {}
+      );
     } catch {
       return { extraFieldsFailed: true };
     }
@@ -246,10 +257,8 @@ export async function executeAccountRead<
   state.input = input;
 
   let handled: { data: TOutput | null } | null = null;
-  try {
-    // 2. One app-role tenant transaction. RLS is the backstop for every read
-    //    inside it, including the authorization lookup itself.
-    handled = await withTenantScope(
+  const runTransaction = () =>
+    withTenantScope(
       args.db,
       userActor(toUserId(args.principalId)),
       async (tx) => {
@@ -313,6 +322,8 @@ export async function executeAccountRead<
         // `accountId` a plain string with no cast.
         if (!access || !accountId) return null;
 
+        if (args.readExternal) return { data: null };
+
         // 5. ONLY NOW may an account-keyed cache be consulted.
         const cached = await args.cache?.lookup(input, access);
         if (cached != null) return { data: cached };
@@ -327,6 +338,8 @@ export async function executeAccountRead<
         return { data: result };
       }
     );
+  try {
+    handled = await runTransaction();
   } catch (error) {
     if (args.classifyError?.(error) === "invalid_input") {
       emit("invalid_input");
@@ -346,11 +359,39 @@ export async function executeAccountRead<
     };
   }
 
-  const access = state.access;
+  let access = state.access;
   if (!handled || !access) {
     // Denial. `state.access` is null, so the terminal event discloses nothing.
     emit("denied");
     return { status: "denied" };
+  }
+
+  if (args.readExternal) {
+    const accountId = accountIdFromInput(input);
+    if (!accountId) {
+      emit("denied");
+      return { status: "denied" };
+    }
+    try {
+      const data = await args.readExternal(input, accountId);
+      const verified = await runTransaction();
+      const accessAfter = state.access;
+      if (
+        !verified ||
+        !accessAfter ||
+        accessAfter.accessKind !== access.accessKind ||
+        accessAfter.grantId !== access.grantId
+      ) {
+        state.access = null;
+        emit("denied");
+        return { status: "denied" };
+      }
+      handled = { data };
+      access = accessAfter;
+    } catch {
+      emit("failed");
+      return { status: "failed" };
+    }
   }
 
   if (handled.data == null) {
@@ -371,6 +412,16 @@ export async function executeAccountRead<
 
   const data = parsedOutput.data as TOutput;
   state.data = data;
+  if (
+    args.readExternal &&
+    typeof data === "object" &&
+    data !== null &&
+    "status" in data &&
+    data.status === "unavailable"
+  ) {
+    emit("unavailable");
+    return { status: "unavailable" };
+  }
   emit("ok");
   return { status: "ok", data, access };
 }

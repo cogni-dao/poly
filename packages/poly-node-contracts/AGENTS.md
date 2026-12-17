@@ -37,6 +37,8 @@ Poly-node-scoped Zod route contracts. Carved out of shared `@cogni/node-contract
 
 ## Public Surface
 
+- The account capability catalogs include fresh venue open orders and candidate-a single-order cancellation.
+
 The `poly.*.v1.contract.ts` files re-exported via `src/index.ts`:
 
 - `poly.account-write.v1.contract` — the account-WRITE catalog (`POLY_ACCOUNT_WRITE_OPERATIONS`), the write descriptor type and `POLY_ACCOUNT_WRITE_SCOPE` (`poly.account:write`), story.5037.

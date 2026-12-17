@@ -19,8 +19,10 @@ export const ACCOUNT_WRITE_TERMINAL_EVENTS: Record<
   PolyAccountWriteOperationId,
   EventName
 > = {
-	"poly.account.algorithms-apply.v1":
-		EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE,
+  "poly.account.venue-order-cancel.v1":
+    EVENT_NAMES.POLY_ACCOUNT_VENUE_ORDER_CANCEL_COMPLETE,
+  "poly.account.algorithms-apply.v1":
+    EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE,
   "poly.account.copy-setup-apply.v1":
     EVENT_NAMES.POLY_ACCOUNT_COPY_SETUP_APPLY_COMPLETE,
 };
