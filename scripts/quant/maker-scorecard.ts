@@ -95,12 +95,15 @@ export function buildScorecard(
 			"outcome_conflicts",
 			"lookback_truncated",
 		].every((k) => num(settled[k]) === 0);
-	const net = complete ? num(settled.net_pnl_usdc) : null,
-		markets = complete ? num(settled.markets) : null;
 	const pages = Array.isArray(evidence.attemptPages)
 		? evidence.attemptPages
 		: null;
-	let valid = pages !== null && pages.length > 0 && pages.length <= 20,
+	let valid =
+			pages !== null &&
+			pages.length > 0 &&
+			pages.length <= 20 &&
+			!evidence.attemptsReason,
+		missingLedger = false,
 		stamp: string | null = null;
 	const attempts: Obj[] = [];
 	for (let i = 0; i < (pages?.length ?? 0); i++) {
@@ -108,16 +111,24 @@ export function buildScorecard(
 		const page = obj(envelope.response),
 			coverage = obj(page.completeness),
 			cursor = str(page.next_cursor);
+		const pageScoped =
+			envelope.requestCursor ===
+				(i === 0 ? null : str(obj(obj(pages?.[i - 1]).response).next_cursor)) &&
+			page.billing_account_id === run.account &&
+			page.mode === run.mode &&
+			page.outcome === "all" &&
+			page.since === run.start &&
+			page.until === run.end &&
+			Boolean(str(page.captured_at)) &&
+			(stamp === null || stamp === page.captured_at);
 		if (
-			envelope.requestCursor !==
-				(i === 0 ? null : str(obj(obj(pages?.[i - 1]).response).next_cursor)) ||
-			page.billing_account_id !== run.account ||
-			page.mode !== run.mode ||
-			page.outcome !== "all" ||
-			page.since !== run.start ||
-			page.until !== run.end ||
-			!str(page.captured_at) ||
-			(stamp !== null && stamp !== page.captured_at) ||
+			pageScoped &&
+			typeof coverage.attempts_missing_ledger_row === "number" &&
+			coverage.attempts_missing_ledger_row > 0
+		)
+			missingLedger = true;
+		if (
+			!pageScoped ||
 			!Array.isArray(page.attempts) ||
 			page.truncated !== Boolean(cursor) ||
 			coverage.truncated !== Boolean(cursor) ||
@@ -152,10 +163,13 @@ export function buildScorecard(
 	}
 	if (new Set(attempts.map((a) => a.attempt_id)).size !== attempts.length)
 		valid = false;
+	const ledgerReason = missingLedger ? "ledger_incomplete" : null;
+	const net = complete && !missingLedger ? num(settled.net_pnl_usdc) : null;
+	const markets = complete && !missingLedger ? num(settled.markets) : null;
 	const skips = valid
 		? attempts.filter((a) => obj(a.decision).outcome === "skipped").length
 		: null;
-	const activityOk = isolated;
+	const activityOk = isolated && !missingLedger;
 	const placed = activityOk ? num(activity.placed_orders) : null,
 		fills =
 			activityOk && activity.execution_window_complete === true
@@ -175,6 +189,7 @@ export function buildScorecard(
 				: null;
 	const cost =
 		isolated &&
+		!missingLedger &&
 		settled.lookback_complete === true &&
 		activity.open_cost_complete === true
 			? num(open.cost_usdc)
@@ -196,6 +211,7 @@ export function buildScorecard(
 			? num(execution.live_position_count)
 			: null;
 	const economicsReason =
+		ledgerReason ??
 		scopeReason ??
 		(settled.lookback_complete !== true
 			? "history_incomplete"
@@ -219,6 +235,7 @@ export function buildScorecard(
 										? "settlement_unavailable"
 										: "available");
 	const activityReason =
+		ledgerReason ??
 		scopeReason ??
 		(activity.execution_window_complete !== true
 			? "cohort_cutoff_unproven"
@@ -226,23 +243,28 @@ export function buildScorecard(
 				? "cohort_data_unavailable"
 				: "available");
 	const sizeReason =
+		ledgerReason ??
 		scopeReason ??
 		(activity.sizes_complete !== true || min === null || max === null
 			? "size_unavailable"
 			: "available");
 	const placedReason =
+		ledgerReason ??
 		scopeReason ??
 		(placed === null ? "placement_data_unavailable" : "available");
 	const costReason =
+		ledgerReason ??
 		scopeReason ??
 		(settled.lookback_complete !== true
 			? "history_incomplete"
 			: activity.open_cost_complete !== true || cost === null
 				? "open_cost_unavailable"
 				: "available");
-	const attemptsReason = valid
-		? "available"
-		: (evidence.attemptsReason ?? "attempts_incomplete");
+	const attemptsReason = missingLedger
+		? "ledger_incomplete"
+		: valid
+			? "available"
+			: (evidence.attemptsReason ?? "attempts_incomplete");
 	const coverage = {
 		economics: economicsReason,
 		cohort: activityReason,
@@ -275,7 +297,7 @@ export function buildScorecard(
 		`Window/settings — ${Number(((Date.parse(run.end) - Date.parse(run.start)) / 60000).toFixed(2))} min (window, lifecycle GAP) | seed ${run.seed ? `${run.seed.amountUsdc} USDC declared (${show(run.seed.provenance)})` : "GAP (unavailable)"} | declared ${show(run.settings)} | config ${run.configDigest.slice(0, 15)} | stop ${show(run.stopPolicy)}`,
 		`Activity — orders placed in window, cohort filled markets ${measured(filledMarkets, activityReason)} | filled orders ${measured(fills, activityReason)}${fills === null ? "" : " (state at cutoff)"} | placed ${measured(placed, placedReason)} | account positions ${show(positions)}${positions === null ? " (cutoff or scope unavailable)" : " (snapshot at cutoff)"} | skips ${show(skips)} | size ${min === null || max === null ? `GAP (${show(sizeReason)})` : `${min}–${max}`} USDC`,
 		`Economics/risk — settled net ${measured(net, economicsReason)} USDC | net/settled market ${measured(net !== null && markets !== null && markets > 0 ? Number((net / markets).toFixed(6)) : null, economicsReason === "available" ? "no_settled_markets" : economicsReason)} | unsettled buy cost ${measured(cost, costReason)}${cost === null ? "" : " (in-lookback)"} | unmatched cost GAP (missing legs) | 60s markout GAP (tape unavailable, n GAP)`,
-		`Takeaway — ${takeaway} | fidelity GAP (unverified) | open orders GAP (venue readback unavailable)${valid ? "" : ` | attempts GAP (${show(evidence.attemptsReason ?? "incomplete or inconsistent")})`}`,
+		`Takeaway — ${takeaway} | fidelity GAP (unverified) | open orders GAP (venue readback unavailable)${valid ? "" : ` | attempts GAP (${show(attemptsReason)})`}`,
 	].join("\n");
 	return { text, coverage };
 }
@@ -385,7 +407,7 @@ export async function collect(
 	} catch (e) {
 		return {
 			...saved,
-			attemptPages: null,
+			attemptPages: pages,
 			attemptsReason: e instanceof Error ? e.message : "unavailable",
 		};
 	}

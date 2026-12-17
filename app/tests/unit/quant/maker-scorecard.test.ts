@@ -192,6 +192,68 @@ describe("maker scorecard", () => {
 		expect(size.coverage.size).toBe("size_unavailable");
 	});
 
+	it("withholds ledger-derived measures when a scoped placed decision lacks its ledger row", () => {
+		const missing = {
+			...page([attempt]),
+			completeness: {
+				...page([]).completeness,
+				complete: false,
+				attempts_missing_ledger_row: 1,
+			},
+		};
+		const result = buildScorecard(run, {
+			pnl,
+			attemptPages: [{ requestCursor: null, response: missing }],
+		});
+		for (const key of [
+			"economics",
+			"cohort",
+			"placements",
+			"size",
+			"openCost",
+			"attempts",
+		])
+			expect(result.coverage[key]).toBe("ledger_incomplete");
+		expect(result.text).toContain("settled net GAP (ledger_incomplete)");
+		expect(result.text).toContain("placed GAP (ledger_incomplete)");
+		expect(result.coverage.positions).toBe("position_cutoff_unavailable");
+		expect(
+			buildScorecard(run, {
+				pnl,
+				attemptPages: [{ requestCursor: null, response: page([attempt]) }],
+			}).coverage.economics,
+		).toBe("available");
+	});
+	it("retains a known missing row when a later page fails", async () => {
+		const original = globalThis.fetch;
+		globalThis.fetch = async (input) => {
+			const url = new URL(String(input));
+			if (url.pathname.endsWith("algorithm-net-pnl")) return Response.json(pnl);
+			if (!url.pathname.endsWith("recent-attempts")) return Response.json({});
+			if (url.searchParams.has("cursor"))
+				return new Response(null, { status: 503 });
+			const first = page([attempt], "cursor");
+			return Response.json({
+				...first,
+				completeness: { ...first.completeness, attempts_missing_ledger_row: 1 },
+			});
+		};
+		try {
+			const evidence = await collect(
+				run,
+				"https://poly-test.cognidao.org",
+				"fixture",
+			);
+			expect(evidence.attemptPages).toHaveLength(1);
+			expect(evidence.attemptsReason).toBe("HTTP 503");
+			const report = buildScorecard(run, evidence);
+			expect(report.coverage.economics).toBe("ledger_incomplete");
+			expect(report.coverage.attempts).toBe("ledger_incomplete");
+		} finally {
+			globalThis.fetch = original;
+		}
+	});
+
 	it("withholds cohort counts when rollover or cutoff is unproven", () => {
 		const report = scorecard(run, {
 			pnl: {
