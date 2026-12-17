@@ -40,7 +40,7 @@ import {
 } from "@/app/_lib/ai/durable-chat-terminal";
 import { verifyChatActor } from "@/bootstrap/chat-actor-proof";
 import { getContainer } from "@/bootstrap/container";
-import { isMakerReview, makerReviewFailure } from "@/features/capability-plane/maker-review";
+import { isMakerReview, makerReceiptDecision, makerReviewFailure } from "@/features/capability-plane/maker-review";
 import {
   createGraphExecutor,
   createScopedGraphExecutor,
@@ -62,6 +62,8 @@ import {
   aiChatPersistenceFailuresTotal,
   aiChatPhaseDurationMs,
   aiChatTerminalPublishFailuresTotal,
+  EVENT_NAMES,
+  logEvent,
 } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
@@ -705,6 +707,16 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     // This opt-in is accepted only with a validated schedule grant. Its evidence is
     // constructed here, never from caller messages or state keys.
     let maker: Awaited<ReturnType<typeof beginMakerReview>> | undefined;
+    const makerStartedAt = performance.now();
+    const logMakerDecision = (decision: { verdict: string; reason: string }, source: "replay" | "preflight" | "fresh", errorCode?: string) => {
+      logEvent(log, EVENT_NAMES.POLY_MAKER_REVIEW_DECISION, {
+        reqId: ctx.reqId, routeId: "graphs.run.internal", runId,
+        durationMs: performance.now() - makerStartedAt,
+        status: errorCode ? "error" : "success", outcome: errorCode ? "error" : "success",
+        verdict: decision.verdict, reason: decision.reason, source,
+        ...(errorCode ? { errorCode } : {}),
+      });
+    };
     if (makerReview) {
       const preflightHeartbeat = setInterval(() => {
         void container.executionRequestPort
@@ -735,18 +747,19 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         });
         await container.executionGrantWorkerPort.validateGrantForGraph(SYSTEM_ACTOR, executionGrantId, graphId);
       };
-      const completeMakerReceipt = async (receipt: string, ack?: () => Promise<void>) => {
+      const completeMakerReceipt = async (receipt: string, source: "replay" | "preflight", ack?: () => Promise<void>) => {
         await publishMakerReceipt(receipt, true);
         if (ack) await ack();
         await container.executionRequestPort.finalizeRequest(idempotencyKey, { ok: true, errorCode: null });
         await container.graphRunRepository.markRunCompleted(SYSTEM_ACTOR, runId, "success");
+        logMakerDecision(makerReceiptDecision(receipt), source);
         return NextResponse.json({ ok: true, runId, traceId }, { status: 200 });
       };
       try {
         maker = await beginMakerReview({ accountId: billingAccountId, userId: actorUserId, runId });
         if (maker.kind === "replay") {
           const replay = maker;
-          return await completeMakerReceipt(replay.receipt, async () => {
+          return await completeMakerReceipt(replay.receipt, "replay", async () => {
             await replay.ack();
             await replay.release();
             maker = undefined;
@@ -755,7 +768,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         if (maker.kind !== "review") {
           await maker.release();
           const receipt = JSON.stringify({ schemaVersion: 2, verdict: maker.kind === "skip" ? "no_change" : "gap", reason: maker.reason, observationId: maker.observationId, sandbox: "unavailable", triage: "unavailable" });
-          return await completeMakerReceipt(receipt);
+          return await completeMakerReceipt(receipt, "preflight");
         }
       } catch (error) {
         if (maker?.kind === "replay") { try { await maker.release(); } catch { log.warn({ runId }, "Maker review lease release failed"); } }
@@ -764,6 +777,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           try { await publishMakerReceipt(failure.receipt, false); }
           catch { log.warn({ runId }, "Maker review gap receipt failed"); }
         }
+        logMakerDecision({ verdict: "error", reason: failure.reason }, "preflight", "internal");
         log.warn({ runId, reason: failure.reason }, "Maker review preflight refused");
         try {
           await container.runStream.publish(runId, { type: "error", error: "internal" });
@@ -898,6 +912,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       if (maker?.kind === "review") {
         try { await maker.release(); } catch { log.warn({ runId }, "Maker review lease release failed"); }
       }
+      logMakerDecision({ verdict: "error", reason: "graph_setup_failed" }, "fresh", "internal");
       await container.executionRequestPort.finalizeRequest(idempotencyKey, { ok: false, errorCode: "internal" });
       await container.graphRunRepository.markRunCompleted(SYSTEM_ACTOR, runId, "error", "Graph setup failed", "internal");
       return NextResponse.json({ ok: false, runId, traceId, error: "internal" }, { status: 200 });
@@ -1088,6 +1103,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         ? "insufficient_credits"
         : "internal";
 
+      if (makerReview) logMakerDecision({ verdict: "error", reason: "graph_execution_failed" }, "fresh", errorCode);
       log.warn(
         { runId, graphId, errorCode, ...(makerReview ? {} : { err: error }) },
         "Graph execution failed before durable terminal publication",
@@ -1161,13 +1177,17 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         final.ok ? undefined : "Graph execution failed",
         final.ok ? undefined : (final.error ?? "internal"),
       );
+    } catch (error) {
+      if (makerReview) logMakerDecision({ verdict: "error", reason: "finalization_failed" }, "fresh", "internal");
+      throw error;
     } finally {
       clearInterval(heartbeat);
     }
 
     // --- 11. Return result ---
     if (final.ok) {
-      log.info({ runId, graphId }, "Scheduled graph execution completed");
+      if (makerReview && makerReceipt) logMakerDecision(makerReceiptDecision(makerReceipt), "fresh");
+      if (!makerReview) log.info({ runId, graphId }, "Scheduled graph execution completed");
       capture({
         event: AnalyticsEvents.AGENT_RUN_COMPLETED,
         identity: {

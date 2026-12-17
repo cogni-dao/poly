@@ -76,6 +76,56 @@ export function makerReviewFailure(error: unknown) {
 	} as const;
 }
 
+/** Classify a receipt without exposing model output or private evidence to logs. */
+export function makerReceiptDecision(receipt: string): {
+	verdict: string;
+	reason: string;
+} {
+	const reasons: Record<string, string> = {
+		planner_digest_mismatch: "planner_digest_mismatch",
+		"invalid evidence or prior state": "invalid_evidence_or_prior_state",
+		"duplicate conditions": "duplicate_conditions",
+		"prior settlement provenance unavailable":
+			"prior_settlement_provenance_unavailable",
+		"window start moved backwards": "window_start_moved_backwards",
+		"settlement outside current window": "settlement_outside_current_window",
+		"settlement disappeared before expiry":
+			"settlement_disappeared_before_expiry",
+		"settlement provenance updated": "settlement_provenance_updated",
+		"no changed conditions or due predictions": "unchanged_evidence",
+		"no comparable conditions with matching planner digest":
+			"no_comparable_conditions",
+	};
+	try {
+		const value: unknown = JSON.parse(receipt);
+		if (!value || typeof value !== "object" || Array.isArray(value))
+			throw new Error();
+		const data = value as Record<string, unknown>;
+		const report =
+			data.report &&
+			typeof data.report === "object" &&
+			!Array.isArray(data.report)
+				? (data.report as Record<string, unknown>)
+				: undefined;
+		const rawVerdict = report?.verdict ?? data.verdict;
+		const verdict =
+			rawVerdict === "no_change" ||
+			rawVerdict === "gap" ||
+			rawVerdict === "proposal"
+				? rawVerdict
+				: "unknown";
+		const reason =
+			typeof data.reason === "string" && Object.hasOwn(reasons, data.reason)
+				? (reasons[data.reason] ?? "unknown")
+				: report
+					? "model_decision"
+					: "unknown";
+		return { verdict, reason };
+	} catch {
+		return { verdict: "unknown", reason: "invalid_receipt" };
+	}
+}
+
 const EXCERPT_DIGEST = "46037dc0cb10916235b0bf6daabd09145b240b58";
 const PLANNER_EXCERPT = `https://github.com/cogni-dao/poly/blob/614c2ba9e62171426b29d5e9bd9d7e6b9b6e02a3/app/src/features/algorithms/market-maker/planner/plan.ts#L1159-L1177
 const unmatchedShares: readonly [number, number] = [

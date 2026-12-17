@@ -32,6 +32,7 @@ import { beginMakerReview } from "@/app/_facades/ai/maker-review.server";
 import {
 	isMakerReview,
 	type MakerReviewDeps,
+	makerReceiptDecision,
 	makerReviewFailure,
 } from "@/features/capability-plane/maker-review";
 import { createMakerReviewStore } from "@/features/capability-plane/maker-review-store";
@@ -300,5 +301,48 @@ describe("maker review host", () => {
 		);
 		await result.ack();
 		expect(h.save).toHaveBeenLastCalledWith("lease", state);
+	});
+});
+
+describe("maker receipt telemetry", () => {
+	it("classifies replayed model and unchanged receipts without private content", () => {
+		expect(
+			makerReceiptDecision(
+				JSON.stringify({
+					report: { verdict: "proposal", claim: "private evidence" },
+					accountId: "secret",
+				}),
+			),
+		).toEqual({ verdict: "proposal", reason: "model_decision" });
+		expect(
+			makerReceiptDecision(
+				JSON.stringify({
+					verdict: "no_change",
+					reason: "no changed conditions or due predictions",
+				}),
+			),
+		).toEqual({ verdict: "no_change", reason: "unchanged_evidence" });
+		expect(
+			makerReceiptDecision(
+				JSON.stringify({
+					verdict: "gap",
+					reason: "settlement disappeared before expiry",
+				}),
+			),
+		).toEqual({
+			verdict: "gap",
+			reason: "settlement_disappeared_before_expiry",
+		});
+	});
+	it("does not log untrusted verdicts or reasons", () => {
+		expect(
+			makerReceiptDecision(
+				JSON.stringify({ verdict: "private verdict", reason: "__proto__" }),
+			),
+		).toEqual({ verdict: "unknown", reason: "unknown" });
+		expect(makerReceiptDecision("private invalid JSON")).toEqual({
+			verdict: "unknown",
+			reason: "invalid_receipt",
+		});
 	});
 });

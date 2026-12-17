@@ -229,6 +229,8 @@ export const EVENT_NAMES = {
 	// scheduled 1-2h production maker quant/health review loop outputs.
 	POLY_ACCOUNT_MAKER_LEDGER_SNAPSHOT_COMPLETE:
 		"feature.poly_account.maker_ledger_snapshot.complete",
+	// Private maker review terminal decision; fixed codes and run identity only.
+	POLY_MAKER_REVIEW_DECISION: "ai.maker_review.decision",
 	POLY_MAKER_QUANT_REPORT: "poly.maker_quant.report",
 	POLY_MAKER_QUANT_BREACH: "poly.maker_quant.breach",
 	POLY_MAKER_QUANT_TELEMETRY_FLUSH_FAILED:
