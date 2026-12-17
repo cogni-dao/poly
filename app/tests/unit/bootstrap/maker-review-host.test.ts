@@ -36,9 +36,11 @@ import {
 	makerReviewFailure,
 } from "@/features/capability-plane/maker-review";
 import { createMakerReviewStore } from "@/features/capability-plane/maker-review-store";
+import { makeTestCtx } from "../../_fakes/test-context";
 
 const accountId = "00000000-0000-4000-8000-000000000001";
 const args = { accountId, userId: "user", runId: "run" };
+const ctx = makeTestCtx({ routeId: "graphs.run.internal" });
 const row = {
 	conditionId: "c",
 	resolvedAt: "2026-12-16T00:00:00.000000Z",
@@ -133,9 +135,9 @@ describe("maker review host", () => {
 			definition: { spec: { params: {} } },
 			latestAttempt: null,
 		});
-		await expect(beginMakerReview(args)).rejects.toThrow();
+		await expect(beginMakerReview(args, ctx)).rejects.toThrow();
 		h.read.mockResolvedValueOnce({ status: "authority_unavailable" });
-		await expect(beginMakerReview(args)).rejects.toThrow();
+		await expect(beginMakerReview(args, ctx)).rejects.toThrow();
 		expect(h.release).toHaveBeenCalledWith("lease");
 	});
 	it.each([
@@ -159,9 +161,11 @@ describe("maker review host", () => {
 	});
 	it("skips unchanged evidence without knowledge or model preparation", async () => {
 		h.prepare.mockReturnValue({ kind: "skip", reason: "unchanged" });
-		const result = await beginMakerReview(args);
+		const result = await beginMakerReview(args, ctx);
 		expect(result.kind).toBe("skip");
-		expect(h.resolve).toHaveBeenCalledWith(args);
+		expect(h.resolve).toHaveBeenCalledOnce();
+		expect(h.resolve.mock.calls[0]?.[0]).toBe(args);
+		expect(h.resolve.mock.calls[0]?.[1]).toBe(ctx);
 		expect(h.knowledge).not.toHaveBeenCalled();
 		await result.release();
 		expect(h.release).toHaveBeenCalledWith("lease");
@@ -174,13 +178,13 @@ describe("maker review host", () => {
 				markets: { overflow: false, rows: [row] },
 			},
 		});
-		await expect(beginMakerReview(args)).rejects.toThrow("unreconciled");
+		await expect(beginMakerReview(args, ctx)).rejects.toThrow("unreconciled");
 		expect(h.release).toHaveBeenCalledWith("lease");
 		h.prepare.mockReturnValue({ kind: "review", packet: {}, state: {} });
 		h.finish.mockImplementationOnce(() => {
 			throw Error("malformed");
 		});
-		const result = await beginMakerReview(args);
+		const result = await beginMakerReview(args, ctx);
 		if (result.kind !== "review") throw Error("expected review");
 		await expect(result.finish("bad")).rejects.toThrow("malformed");
 		expect(h.save).not.toHaveBeenCalled();
@@ -189,7 +193,7 @@ describe("maker review host", () => {
 	it("saves validated review under the acquired lease and propagates fence failure", async () => {
 		h.prepare.mockReturnValue({ kind: "review", packet: {}, state: {} });
 		h.finish.mockReturnValue({ state: { version: 2 }, verdict: "proposal" });
-		const result = await beginMakerReview(args);
+		const result = await beginMakerReview(args, ctx);
 		if (result.kind !== "review") throw Error("expected review");
 		const completed = await result.finish("valid");
 		expect(completed.verdict).toBe("proposal");
@@ -220,7 +224,7 @@ describe("maker review host", () => {
 			token: "lease",
 			state: { version: 2, pendingReceipt },
 		});
-		const result = await beginMakerReview(args);
+		const result = await beginMakerReview(args, ctx);
 		if (result.kind !== "replay") throw Error("expected replay");
 		expect(result.receipt).toBe("saved receipt");
 		expect(h.prepare).not.toHaveBeenCalled();
@@ -235,14 +239,14 @@ describe("maker review host", () => {
 				pendingReceipt: { ...pendingReceipt, userId: "other" },
 			},
 		});
-		await expect(beginMakerReview(args)).rejects.toThrow(
+		await expect(beginMakerReview(args, ctx)).rejects.toThrow(
 			"pending_owner_mismatch",
 		);
 	});
 	it("refuses a missing P3 gate", async () => {
 		h.prepare.mockReturnValue({ kind: "review", packet: {}, state: {} });
 		h.knowledge.mockResolvedValue({ content: "unrelated" });
-		await expect(beginMakerReview(args)).rejects.toThrow(
+		await expect(beginMakerReview(args, ctx)).rejects.toThrow(
 			"knowledge_unavailable",
 		);
 		expect(h.release).toHaveBeenCalledWith("lease");
@@ -282,7 +286,7 @@ describe("maker review host", () => {
 			reason: "settlement provenance updated",
 			state,
 		});
-		const result = await beginMakerReview(args);
+		const result = await beginMakerReview(args, ctx);
 		expect(h.prepare).toHaveBeenCalledWith(
 			expect.objectContaining({
 				windowStart: "2026-12-10T00:00:00Z",
