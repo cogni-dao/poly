@@ -46,7 +46,10 @@ export const PolyAlgorithmFamilyIdSchema = z
 export const PolyAccountAlgorithmNetPnlQuerySchema = z
 	.object({
 		billing_account_id: z.string().uuid(),
-		include_markets: z.boolean().optional(),
+		include_markets: z
+			.union([z.boolean(), z.literal("true"), z.literal("false")])
+			.transform((value) => value === true || value === "true")
+			.optional(),
 		algorithm_id: PolyAlgorithmFamilyIdSchema,
 		window_start: IsoTimestampSchema,
 		window_end: IsoTimestampSchema,
@@ -67,6 +70,8 @@ export type PolyAccountAlgorithmNetPnlQuery = z.infer<
 
 const usd = z.number();
 const count = z.number().int().nonnegative();
+/** Postgres numeric text preserves all decimal digits across the JSON boundary. */
+const exactUsd = z.string().regex(/^-?\d+(?:\.\d+)?$/);
 
 /** Settled fields are partial diagnostics when lookback_complete is false. */
 export const PolyAlgorithmNetPnlSettledSchema = z.object({
@@ -136,11 +141,11 @@ export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
 						config: z.string().nullable(),
 						plannerDigest: z.string().nullable(),
 						fills: count,
-						netUsdc: usd,
-						buyCostUsdc: usd,
-						feesUsdc: usd,
-						pairedNetUsdc: usd.nullable(),
-						residualNetUsdc: usd.nullable(),
+						netUsdc: exactUsd,
+						buyCostUsdc: exactUsd,
+						feesUsdc: exactUsd,
+						pairedNetUsdc: exactUsd.nullable(),
+						residualNetUsdc: exactUsd.nullable(),
 						oneSided: z.boolean(),
 					}),
 				)

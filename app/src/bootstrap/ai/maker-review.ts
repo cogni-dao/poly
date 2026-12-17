@@ -5,6 +5,7 @@ import {
 	buildMakerReviewMessage,
 	finishMakerReview,
 	prepareMakerReview,
+	sumMakerNetMicros,
 } from "@cogni/poly-graphs";
 import { createNodeAiAlgorithmNetPnlReader } from "@/bootstrap/algorithm-net-pnl-node-ai-reader";
 import {
@@ -35,6 +36,55 @@ if (config.engineVersion === "v1") {
   );
 }
 return pricePairBidsV0(topA, topB, scale, held, unmatchedShares, config);`;
+
+/** Fail closed when a governing section or the rank-one row has moved. */
+export function selectMakerSources(
+	contents: Record<string, string>,
+): Record<string, string> {
+	const section = (id: string, start: string, end: string, limit: number) => {
+		const content = contents[id];
+		if (content === undefined)
+			throw new Error("maker_review_knowledge_unavailable");
+		const from = content.indexOf(start);
+		const to = from < 0 ? -1 : content.indexOf(end, from + start.length);
+		if (from < 0 || to < 0 || to - from > limit)
+			throw new Error("maker_review_knowledge_unavailable");
+		return content.slice(from, to).trim();
+	};
+	const strategy = contents["poly-strategy-index"];
+	const row = strategy?.split("\n").find((line) => /^\|\s*1\s*\|/.test(line));
+	if (
+		!row ||
+		!/Two-sided sports market making/i.test(row) ||
+		row.length > 10000
+	)
+		throw new Error("maker_review_knowledge_unavailable");
+	const gate = section("market-making-roadmap", "### P3 —", "### P4 —", 4000);
+	if (!gate.includes("P3.R2") || !gate.includes("Exit —"))
+		throw new Error("maker_review_knowledge_unavailable");
+	return {
+		"poly-strategy-index": `${row.split("|").slice(0, 9).join("|")} | (remaining evidence cells omitted)`,
+		"market-making-roadmap": gate,
+		"quant-mm-research-canon": section(
+			"quant-mm-research-canon",
+			"## Empirical Polymarket microstructure",
+			"## Classical LOB",
+			6000,
+		),
+		"quant-proof-checklist": section(
+			"quant-proof-checklist",
+			"## Before the test",
+			"## Sizing",
+			6000,
+		),
+		"poly-capital-allocation": section(
+			"poly-capital-allocation",
+			"## The ladder",
+			"## Authorized measurement scope",
+			6000,
+		),
+	};
+}
 export function isMakerReview(
 	graphId: string,
 	input: Record<string, unknown>,
@@ -61,62 +111,6 @@ export async function beginMakerReview(args: {
 	if (!c.goalMetrics || !c.knowledgeStorePort)
 		throw new Error("maker_review_sources_unavailable");
 	const knowledge = c.knowledgeStorePort;
-	const view = await c.goalMetrics.read("maker-net-pnl-7d");
-	const obs = view.latestAttempt;
-	const params = AlgorithmNetPnlParamsSchema.safeParse(
-		view.definition.spec.params,
-	);
-	if (
-		view.viewState !== "ok" ||
-		!obs ||
-		obs.status !== "ok" ||
-		obs.value === null ||
-		obs.unit !== "usdc" ||
-		!params.success ||
-		params.data.billing_account_id !== args.accountId ||
-		params.data.algorithm_id !== "poly.market-maker.two-sided" ||
-		params.data.days !== 7 ||
-		params.data.output !== "net_pnl"
-	)
-		throw new Error("maker_review_metric_unavailable");
-	const reader = createNodeAiAlgorithmNetPnlReader({
-		db: resolveAppDb,
-		log: c.log,
-	});
-	const read = () =>
-		reader({
-			billingAccountId: args.accountId,
-			algorithmId: params.data.algorithm_id,
-			windowStart: obs.window.start,
-			windowEnd: obs.window.end,
-			includeMarkets: true,
-		});
-	const aggregate = await read();
-	if (
-		aggregate.status !== "ok" ||
-		algorithmNetPnlRefusal("net_pnl", aggregate.aggregate)
-	)
-		throw new Error("maker_review_authority_or_data_unavailable");
-	const data = aggregate.aggregate;
-	const markets = data.markets;
-	const cohort = obs.evidenceRefs.find((ref) =>
-		ref.startsWith("settled:markets="),
-	);
-	const counts = cohort?.match(/^settled:markets=(\d+),fills=(\d+),/);
-	if (
-		!markets ||
-		markets.overflow ||
-		!counts ||
-		Number(counts[1]) !== data.settled.markets ||
-		Number(counts[2]) !== data.settled.fills ||
-		markets.rows.length !== data.settled.markets ||
-		markets.rows.reduce((a, r) => a + r.fills, 0) !== data.settled.fills ||
-		Math.round(markets.rows.reduce((a, r) => a + r.netUsdc, 0) * 1e6) !==
-			Math.round(obs.value * 1e6) ||
-		Math.round((data.settled.net_pnl_usdc ?? NaN) * 1e6) !==
-			Math.round(obs.value * 1e6)
-	)
-		throw new Error("maker_review_unreconciled");
 	const store = createMakerReviewStore({
 		db: resolveAppDb,
 		accountId: args.accountId,
@@ -126,6 +120,94 @@ export async function beginMakerReview(args: {
 	const lease = await store.claim();
 	if (!lease) throw new Error("maker_review_busy");
 	try {
+		const prior =
+			lease.state &&
+			typeof lease.state === "object" &&
+			!Array.isArray(lease.state)
+				? (lease.state as Record<string, unknown>)
+				: null;
+		if (prior?.pendingReceipt !== undefined) {
+			const pending = prior.pendingReceipt;
+			if (!pending || typeof pending !== "object" || Array.isArray(pending))
+				throw new Error("maker_review_invalid_pending");
+			const record = pending as Record<string, unknown>;
+			if (record.userId !== args.userId)
+				throw new Error("maker_review_pending_owner_mismatch");
+			if (
+				typeof record.runId !== "string" ||
+				!record.runId ||
+				typeof record.receipt !== "string" ||
+				!record.receipt ||
+				record.receipt.length > 32768
+			)
+				throw new Error("maker_review_invalid_pending");
+			return {
+				kind: "replay",
+				receipt: record.receipt,
+				ack: async () => {
+					const { pendingReceipt: _pending, ...rest } = prior;
+					await store.save(lease.token, rest);
+				},
+				release: () => store.release(lease.token),
+			} as const;
+		}
+		const view = await c.goalMetrics.read("maker-net-pnl-7d");
+		const obs = view.latestAttempt;
+		const params = AlgorithmNetPnlParamsSchema.safeParse(
+			view.definition.spec.params,
+		);
+		if (
+			view.viewState !== "ok" ||
+			!obs ||
+			obs.status !== "ok" ||
+			obs.value === null ||
+			obs.unit !== "usdc" ||
+			!params.success ||
+			params.data.billing_account_id !== args.accountId ||
+			params.data.algorithm_id !== "poly.market-maker.two-sided" ||
+			params.data.days !== 7 ||
+			params.data.output !== "net_pnl"
+		)
+			throw new Error("maker_review_metric_unavailable");
+		const reader = createNodeAiAlgorithmNetPnlReader({
+			db: resolveAppDb,
+			log: c.log,
+		});
+		const read = () =>
+			reader({
+				billingAccountId: args.accountId,
+				algorithmId: params.data.algorithm_id,
+				windowStart: obs.window.start,
+				windowEnd: obs.window.end,
+				includeMarkets: true,
+			});
+		const aggregate = await read();
+		if (
+			aggregate.status !== "ok" ||
+			algorithmNetPnlRefusal("net_pnl", aggregate.aggregate)
+		)
+			throw new Error("maker_review_authority_or_data_unavailable");
+		const data = aggregate.aggregate;
+		const markets = data.markets;
+		const cohort = obs.evidenceRefs.find((ref) =>
+			ref.startsWith("settled:markets="),
+		);
+		const counts = cohort?.match(/^settled:markets=(\d+),fills=(\d+),/);
+		if (
+			!markets ||
+			markets.overflow ||
+			!counts ||
+			Number(counts[1]) !== data.settled.markets ||
+			Number(counts[2]) !== data.settled.fills ||
+			markets.rows.length !== data.settled.markets ||
+			markets.rows.reduce((a, r) => a + r.fills, 0) !== data.settled.fills ||
+			data.settled.net_pnl_usdc === null ||
+			sumMakerNetMicros(markets.rows.map((r) => r.netUsdc)) !==
+				sumMakerNetMicros([obs.value.toFixed(6)]) ||
+			sumMakerNetMicros([data.settled.net_pnl_usdc.toFixed(6)]) !==
+				sumMakerNetMicros([obs.value.toFixed(6)])
+		)
+			throw new Error("maker_review_unreconciled");
 		if (MARKET_MAKER_PLANNER_DIGEST !== EXCERPT_DIGEST)
 			return {
 				kind: "gap",
@@ -159,18 +241,8 @@ export async function beginMakerReview(args: {
 		);
 		if (entries.some((e) => !e?.content))
 			throw new Error("maker_review_knowledge_unavailable");
-		const sources: Record<string, string> = Object.fromEntries(
-			ids.map((id, i) => {
-				const content = entries[i]?.content ?? "";
-				const match = /maker|market making|proof|risk/i.exec(content);
-				return [
-					id,
-					content.slice(
-						Math.max(0, (match?.index ?? 0) - 200),
-						Math.max(0, (match?.index ?? 0) - 200) + 2000,
-					),
-				];
-			}),
+		const sources = selectMakerSources(
+			Object.fromEntries(ids.map((id, i) => [id, entries[i]?.content ?? ""])),
 		);
 		sources["planner-source"] = PLANNER_EXCERPT;
 		const work = await c.workItemQuery.list({
@@ -193,9 +265,29 @@ export async function beginMakerReview(args: {
 			release: () => store.release(lease.token),
 			finish: async (content: string) => {
 				const result = finishMakerReview(review, content);
+				const receipt = JSON.stringify({
+					schemaVersion: 2,
+					runId: args.runId,
+					observationId: obs.id,
+					report: result.report,
+					queueFull: result.state.queueFull === true,
+					predictionQueueFull: result.state.predictionQueueFull === true,
+					sandbox: "unavailable",
+					triage: "unavailable",
+				});
 				// save independently rechecks node-ai's account grant inside the transaction.
-				await store.save(lease.token, result.state);
-				return result;
+				const state = {
+					...result.state,
+					pendingReceipt: { runId: args.runId, userId: args.userId, receipt },
+				};
+				await store.save(lease.token, state);
+				return {
+					...result,
+					receipt,
+					ack: async () => {
+						await store.save(lease.token, result.state);
+					},
+				};
 			},
 		} as const;
 	} catch (error) {

@@ -285,7 +285,7 @@ export function algorithmNetPnlSelect(args: {
 		market_rows AS (
 			SELECT tok.condition_id, max(ml.version) AS version, max(ml.config) AS config, max(ml.planner_digest) AS planner_digest,
 				sum(fills) AS fills, sum(buy_cost) AS buy_cost, sum(fees) AS fees,
-				sum((buy_shares - sell_shares) * payout + sell_proceeds - buy_cost - fees) AS net,
+				sum(COALESCE((buy_shares - sell_shares) * payout, 0) + sell_proceeds - buy_cost - fees) AS net,
 				count(*) FILTER (WHERE token_id IS NOT NULL AND buy_shares > 0) = 1 AS one_sided,
 				CASE WHEN count(*) = 1 AND bool_and(token_id IS NOT NULL AND buy_shares > 0 AND sell_shares = 0 AND payout IS NOT NULL) THEN 0
 				WHEN count(*) = 2 AND bool_and(token_id IS NOT NULL AND buy_shares > 0 AND sell_shares = 0 AND payout IS NOT NULL)
@@ -324,8 +324,8 @@ export function algorithmNetPnlSelect(args: {
 			CASE WHEN ${args.includeMarkets === true} THEN (
 				SELECT jsonb_build_object('overflow', (SELECT count(*) > 512 FROM market_rows), 'rows', COALESCE(jsonb_agg(jsonb_build_object(
 					'conditionId', condition_id, 'version', version, 'config', config, 'plannerDigest', planner_digest,
-					'fills', fills, 'netUsdc', net, 'buyCostUsdc', buy_cost, 'feesUsdc', fees,
-					'pairedNetUsdc', paired, 'residualNetUsdc', net - paired, 'oneSided', one_sided
+					'fills', fills, 'netUsdc', net::text, 'buyCostUsdc', buy_cost::text, 'feesUsdc', fees::text,
+					'pairedNetUsdc', paired::text, 'residualNetUsdc', (net - paired)::text, 'oneSided', one_sided
 				) ORDER BY condition_id), '[]'::jsonb)) FROM (SELECT * FROM market_rows ORDER BY condition_id LIMIT 512) m
 			) ELSE NULL END AS market_breakdown,
 			(SELECT count(*) FROM orders) AS orders_placed,

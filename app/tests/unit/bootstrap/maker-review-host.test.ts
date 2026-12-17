@@ -42,7 +42,8 @@ vi.mock(
 		return { ...original, algorithmNetPnlRefusal: () => null };
 	},
 );
-vi.mock("@cogni/poly-graphs", () => ({
+vi.mock("@cogni/poly-graphs", async (original) => ({
+	...(await original<typeof import("@cogni/poly-graphs")>()),
 	prepareMakerReview: h.prepare,
 	buildMakerReviewMessage: () => "server packet",
 	finishMakerReview: h.finish,
@@ -58,9 +59,9 @@ const row = {
 	config: "a",
 	plannerDigest: "46037dc0cb10916235b0bf6daabd09145b240b58",
 	fills: 1,
-	netUsdc: -1,
-	buyCostUsdc: 2,
-	feesUsdc: 0,
+	netUsdc: "-1",
+	buyCostUsdc: "2",
+	feesUsdc: "0",
 	pairedNetUsdc: null,
 	residualNetUsdc: null,
 	oneSided: true,
@@ -98,7 +99,21 @@ beforeEach(() => {
 	h.claim.mockResolvedValue({ token: "lease", state: null });
 	h.release.mockResolvedValue(undefined);
 	h.save.mockResolvedValue(undefined);
-	h.knowledge.mockResolvedValue({ content: "maker research evidence" });
+	h.knowledge.mockImplementation(async (id: string) => ({
+		content: (
+			{
+				"poly-strategy-index":
+					"| 1 | Two-sided sports market making | edge | p | dollar | days | level | score | evidence |",
+				"market-making-roadmap":
+					"### P3 — gate\nP3.R2\nExit — proof\n### P4 — next",
+				"quant-mm-research-canon":
+					"## Empirical Polymarket microstructure\nevidence\n## Classical LOB",
+				"quant-proof-checklist": "## Before the test\nchecks\n## Sizing",
+				"poly-capital-allocation":
+					"## The ladder\nlimits\n## Authorized measurement scope",
+			} as Record<string, string>
+		)[id],
+	}));
 	h.work.mockResolvedValue({ items: [] });
 });
 describe("maker review host", () => {
@@ -124,7 +139,7 @@ describe("maker review host", () => {
 		await expect(beginMakerReview(args)).rejects.toThrow();
 		h.read.mockResolvedValueOnce({ status: "authority_unavailable" });
 		await expect(beginMakerReview(args)).rejects.toThrow();
-		expect(h.claim).not.toHaveBeenCalled();
+		expect(h.release).toHaveBeenCalledWith("lease");
 	});
 	it("skips unchanged evidence without knowledge or model preparation", async () => {
 		h.prepare.mockReturnValue({ kind: "skip", reason: "unchanged" });
@@ -143,7 +158,7 @@ describe("maker review host", () => {
 			},
 		});
 		await expect(beginMakerReview(args)).rejects.toThrow("unreconciled");
-		expect(h.claim).not.toHaveBeenCalled();
+		expect(h.release).toHaveBeenCalledWith("lease");
 		h.prepare.mockReturnValue({ kind: "review", packet: {}, state: {} });
 		h.finish.mockImplementationOnce(() => {
 			throw Error("malformed");
@@ -159,13 +174,60 @@ describe("maker review host", () => {
 		h.finish.mockReturnValue({ state: { version: 2 }, verdict: "proposal" });
 		const result = await beginMakerReview(args);
 		if (result.kind !== "review") throw Error("expected review");
-		expect(await result.finish("valid")).toEqual({
-			state: { version: 2 },
-			verdict: "proposal",
-		});
-		expect(h.save).toHaveBeenCalledWith("lease", { version: 2 });
+		const completed = await result.finish("valid");
+		expect(completed.verdict).toBe("proposal");
+		expect(h.save).toHaveBeenCalledWith(
+			"lease",
+			expect.objectContaining({
+				version: 2,
+				pendingReceipt: expect.objectContaining({
+					runId: "run",
+					userId: "user",
+					receipt: completed.receipt,
+				}),
+			}),
+		);
+		await completed.ack();
+		expect(h.save).toHaveBeenLastCalledWith("lease", { version: 2 });
 		h.save.mockRejectedValueOnce(Error("lease_lost"));
 		await expect(result.finish("valid")).rejects.toThrow("lease_lost");
 		await result.release();
+	});
+	it("replays a pending receipt for its owner and fences acknowledgement", async () => {
+		const pendingReceipt = {
+			runId: "old",
+			userId: "user",
+			receipt: "saved receipt",
+		};
+		h.claim.mockResolvedValue({
+			token: "lease",
+			state: { version: 2, pendingReceipt },
+		});
+		const result = await beginMakerReview(args);
+		if (result.kind !== "replay") throw Error("expected replay");
+		expect(result.receipt).toBe("saved receipt");
+		expect(h.prepare).not.toHaveBeenCalled();
+		expect(h.metric).not.toHaveBeenCalled();
+		await result.ack();
+		expect(h.save).toHaveBeenCalledWith("lease", { version: 2 });
+		await result.release();
+		h.claim.mockResolvedValue({
+			token: "lease",
+			state: {
+				version: 2,
+				pendingReceipt: { ...pendingReceipt, userId: "other" },
+			},
+		});
+		await expect(beginMakerReview(args)).rejects.toThrow(
+			"pending_owner_mismatch",
+		);
+	});
+	it("refuses a missing P3 gate", async () => {
+		h.prepare.mockReturnValue({ kind: "review", packet: {}, state: {} });
+		h.knowledge.mockResolvedValue({ content: "unrelated" });
+		await expect(beginMakerReview(args)).rejects.toThrow(
+			"knowledge_unavailable",
+		);
+		expect(h.release).toHaveBeenCalledWith("lease");
 	});
 });

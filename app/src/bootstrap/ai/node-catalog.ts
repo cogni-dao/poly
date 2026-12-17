@@ -4,8 +4,8 @@
 /**
  * Module: `@bootstrap/ai/node-catalog`
  * Purpose: THIS node's ONE LangGraph catalog: the published catalog (`@cogni-dao/langgraph-graphs`) composed with
- *   `createNodeCatalog` for Poly's own graphs (`poly-brain`, `poly-research`), one narrowing (`work-prioritizer` read-only) and
- *   one omission (`work-closeout`).
+ *   `createNodeCatalog` for Poly's own graphs (`poly-brain`, `poly-research`, `poly-algorithm-evaluation`), one narrowing
+ *   (`work-prioritizer` read-only) and one omission (`work-closeout`).
  * Scope: Catalog composition only. Declares no graph, holds no tool implementation, and performs no IO. It lives in `bootstrap`,
  *   the composition root, and feeds every consumer: the in-process provider, agent discovery, the dev providers, the access table
  *   (`agent-authority`) and the dev routing. A second catalog is a defect.
@@ -17,8 +17,9 @@
  *     `POLY_RESEARCH_TOOL_IDS` in `@cogni/poly-graphs`. Those name tools that live in `POLY_TOOL_BUNDLE` (`@cogni/poly-ai-tools`),
  *     which this node does not bind. A catalog entry naming a tool the source cannot resolve hands the model a tool it cannot
  *     use. Which tools a node has BOUND is app runtime policy; which tools a graph could use in principle is the package's business.
- *   - EVERY_OFFERED_TOOL_IS_READ_ONLY - neither Poly graph offers a tool that is not `read_only`, so neither needs a principal or a
- *     `requires` scope. A graph with a non-`read_only` tool needs a seeded principal and a declared scope first.
+ *   - AUTHORITY_FOLLOWS_TOOLS - `poly-brain` offers the EDO hypothesis write and uses the seeded `node-ai` principal.
+ *     `poly-research` offers web search. The maker evaluation duty receives bounded evidence from the host and offers no tools;
+ *     it uses `node-ai` for the scoped account read. Its discovery entry does not activate a schedule.
  *   - GRAPHS_POLY_DOES_NOT_RUN - the template carried `brain`, `poet`, `ponderer`, `research`, `browser`, `frontend-tester`, `autoresearch-*`,
  *     `pr-review`, `operating-review` and `git-reviewer`. `cc263599` (story.0090) dropped them and the PR-review dispatch
  *     (`features/review`, `dispatchPrReview` in the webhook route) with no replacement. They are NOT renamed: `poly-brain` and `poly-research`
@@ -26,7 +27,7 @@
  *     dispatch only ran when `GH_REVIEW_APP_ID` and `GH_REVIEW_APP_PRIVATE_KEY_BASE64` were set, and neither is declared in Poly's
  *     `.cogni` secrets or workloads, so no review ever ran. A stored schedule that names a dropped graph (`langgraph:brain` on candidate-a:
  *     five disabled rows, never run) answers `not_found` at its tick. No migration re-points them; before a production promote, list enabled
- *     `schedules` rows whose `graph_id` is none of the four graphs below and let their owners decide.
+ *     `schedules` rows whose `graph_id` is absent from the composed catalog and let their owners decide.
  *   - NO_LANGCHAIN_IN_SRC - graph FACTORIES are imported as opaque values from the graph packages. Nothing here imports `@langchain/*`.
  * Side-effects: none
  * Links: story.0090, task.1791070967, story.5006, https://node-template.cognidao.org/knowledge/inproc-provider-package-design,

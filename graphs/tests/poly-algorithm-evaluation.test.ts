@@ -377,15 +377,15 @@ describe("maker review v2", () => {
 		config: "config",
 		plannerDigest: "digest",
 		fills: 3,
-		netUsdc: -5,
-		buyCostUsdc: 10,
-		feesUsdc: 1,
-		pairedNetUsdc: -3,
-		residualNetUsdc: -2,
+		netUsdc: "-5",
+		buyCostUsdc: "10",
+		feesUsdc: "1",
+		pairedNetUsdc: "-3",
+		residualNetUsdc: "-2",
 		oneSided: false,
 	};
 	const input = {
-		rows: [row, { ...row, conditionId: "synthetic-b", netUsdc: 1 }],
+		rows: [row, { ...row, conditionId: "synthetic-b", netUsdc: "1" }],
 		previous: null,
 		now: "2026-01-01T00:00:00.000Z",
 		plannerDigest: "digest",
@@ -425,7 +425,7 @@ describe("maker review v2", () => {
 		expect(
 			prepareMakerReview({
 				...input,
-				rows: [{ ...row, feesUsdc: 2 }],
+				rows: [{ ...row, feesUsdc: "2" }],
 				previous: result.state,
 			}).kind,
 		).toBe("review");
@@ -471,6 +471,7 @@ describe("maker review v2", () => {
 				"market-making-roadmap",
 				"poly-capital-allocation",
 				"planner-source",
+				"matching-work",
 			],
 			causeClass: "synthetic",
 			claim: "possible loss",
@@ -581,6 +582,7 @@ describe("maker review v2", () => {
 				"market-making-roadmap",
 				"poly-capital-allocation",
 				"planner-source",
+				"matching-work",
 			],
 			causeClass: "new-cause",
 			claim: "possible loss",
@@ -616,6 +618,151 @@ describe("maker review v2", () => {
 				}),
 			),
 		).toThrow(/future/);
+	});
+	it("sums exact decimals and rounds once with ties away from zero", async () => {
+		const { sumMakerNetMicros } = await import("../src");
+		expect(sumMakerNetMicros(["0.0000004", "0.0000004"])).toBe(1n);
+		expect(sumMakerNetMicros(["-0.0000005"])).toBe(-1n);
+		expect(
+			sumMakerNetMicros(["9007199254740993.0000005", "-9007199254740993"]),
+		).toBe(1n);
+	});
+	it("ranks exact unrounded losses even when displayed micros tie", async () => {
+		const { prepareMakerReview } = await import("../src");
+		const review = prepareMakerReview({
+			...input,
+			rows: [
+				{ ...row, netUsdc: "-1.00000049", config: "a" },
+				{
+					...row,
+					conditionId: "synthetic-b",
+					netUsdc: "-1.00000040",
+					config: "b",
+				},
+			],
+		});
+		if (review.kind !== "review") throw Error("expected review");
+		expect(review.packet.patterns.map((p) => p.config)).toEqual(["a", "b"]);
+		expect(review.packet.patterns.map((p) => p.netUsdc)).toEqual([
+			"-1.000000",
+			"-1.000000",
+		]);
+	});
+
+	it("ignores decimal formatting noise, and accepts a fenced receipt state", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		const review = prepareMakerReview(input);
+		if (review.kind !== "review") throw Error("expected review");
+		const report = {
+			schemaVersion: 2,
+			verdict: "gap",
+			evidenceIds: [review.packet.patterns[0]?.id],
+			causeClass: "unknown",
+			claim: "unknown",
+			alternative: "unknown",
+			estimatedRecovery: "unknown",
+			effort: "unknown",
+			blockers: "unknown",
+			falsifier: "unknown",
+			nextMeasurement: "unknown",
+		};
+		const saved = finishMakerReview(review, JSON.stringify(report));
+		const previous = {
+			...saved.state,
+			pendingReceipt: {
+				runId: "synthetic-run",
+				userId: "synthetic-user",
+				receipt: "synthetic-receipt",
+			},
+		};
+		expect(
+			prepareMakerReview({
+				...input,
+				previous,
+				rows: [
+					{ ...row, netUsdc: "-5.0000" },
+					{ ...row, conditionId: "synthetic-b", netUsdc: "1" },
+				],
+			}).kind,
+		).toBe("skip");
+	});
+	it("prioritizes an actionable supported finding over a blocked larger loss and rejects causal certainty", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		const first = prepareMakerReview(input);
+		if (first.kind !== "review") throw Error("expected review");
+		const pattern = first.packet.patterns[0];
+		if (!pattern) throw Error("expected pattern");
+		const old = {
+			causeClass: "blocked",
+			blockers: "sandbox unavailable",
+			effort: "high",
+			estimatedRecovery: "unknown",
+			evidenceIds: [pattern.id],
+			patterns: [{ ...pattern, netUsdc: "-100.000000" }],
+		};
+		const review = { ...first, state: { ...first.state, pending: [old] } };
+		const report = {
+			schemaVersion: 2,
+			verdict: "proposal",
+			evidenceIds: [
+				pattern.id,
+				"quant-mm-research-canon",
+				"quant-proof-checklist",
+				"poly-strategy-index",
+				"market-making-roadmap",
+				"poly-capital-allocation",
+				"planner-source",
+				"matching-work",
+			],
+			causeClass: "actionable",
+			claim: "possible loss association",
+			alternative: "noise",
+			estimatedRecovery: "unknown",
+			effort: "low",
+			blockers: "none",
+			falsifier: "no loss",
+			nextMeasurement: "new result",
+		};
+		const result = finishMakerReview(review, JSON.stringify(report));
+		expect(
+			result.state.pending.map((p) => (p as { causeClass: string }).causeClass),
+		).toEqual(["actionable", "blocked"]);
+		expect(() =>
+			finishMakerReview(
+				review,
+				JSON.stringify({ ...report, claim: "Planner caused the loss" }),
+			),
+		).toThrow(/causal certainty/);
+	});
+
+	it("requires matching-work for a proposal", async () => {
+		const { prepareMakerReview, finishMakerReview } = await import("../src");
+		const review = prepareMakerReview(input);
+		if (review.kind !== "review") throw Error("expected review");
+		const report = {
+			schemaVersion: 2,
+			verdict: "proposal",
+			evidenceIds: [
+				review.packet.patterns[0]?.id,
+				"quant-mm-research-canon",
+				"quant-proof-checklist",
+				"poly-strategy-index",
+				"market-making-roadmap",
+				"poly-capital-allocation",
+				"planner-source",
+			],
+			causeClass: "loss",
+			claim: "loss",
+			alternative: "noise",
+			estimatedRecovery: "unknown",
+			effort: "unknown",
+			blockers: "none",
+			falsifier: "no loss",
+			nextMeasurement: "new result",
+		};
+		expect(() => finishMakerReview(review, JSON.stringify(report))).toThrow(
+			/governing evidence/,
+		);
 	});
 });
 

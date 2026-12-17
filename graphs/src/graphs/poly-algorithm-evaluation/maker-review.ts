@@ -4,6 +4,64 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { MAKER_REVIEW_MESSAGE_INSTRUCTION } from "./prompts";
 
+// Keep PostgreSQL numeric values exact until the final micro-USDC rounding.
+const decimalPattern = /^-?\d+(?:\.\d+)?$/;
+function decimalParts(value: string): { units: bigint; scale: number } {
+	if (!decimalPattern.test(value) || value.length > 256)
+		throw new Error("invalid decimal");
+	const negative = value.startsWith("-");
+	const [whole = "0", fraction = ""] = (
+		negative ? value.slice(1) : value
+	).split(".");
+	return {
+		units: BigInt((negative ? "-" : "") + whole + fraction),
+		scale: fraction.length,
+	};
+}
+function exactSum(values: string[]): { units: bigint; scale: number } {
+	const parts = values.map(decimalParts);
+	const scale = Math.max(0, ...parts.map((p) => p.scale));
+	return {
+		scale,
+		units: parts.reduce(
+			(sum, p) => sum + p.units * 10n ** BigInt(scale - p.scale),
+			0n,
+		),
+	};
+}
+function compareExact(
+	a: { units: bigint; scale: number },
+	b: { units: bigint; scale: number },
+): number {
+	const scale = Math.max(a.scale, b.scale);
+	const x = a.units * 10n ** BigInt(scale - a.scale);
+	const y = b.units * 10n ** BigInt(scale - b.scale);
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+export function sumMakerNetMicros(values: string[]): bigint {
+	const { units, scale } = exactSum(values);
+	if (scale <= 6) return units * 10n ** BigInt(6 - scale);
+	const divisor = 10n ** BigInt(scale - 6);
+	const magnitude = units < 0n ? -units : units;
+	const rounded = (magnitude + divisor / 2n) / divisor;
+	return units < 0n ? -rounded : rounded;
+}
+function microsText(micros: bigint): string {
+	const negative = micros < 0n;
+	const value = negative ? -micros : micros;
+	return `${negative ? "-" : ""}${value / 1000000n}.${(value % 1000000n).toString().padStart(6, "0")}`;
+}
+function normalized(value: string): string {
+	const part = decimalParts(value);
+	let units = part.units;
+	let scale = part.scale;
+	while (scale > 0 && units % 10n === 0n) {
+		units /= 10n;
+		scale--;
+	}
+	return `${units}:${scale}`;
+}
+const decimal = z.string().regex(decimalPattern).max(256);
 const rowSchema = z
 	.object({
 		conditionId: z.string().min(1),
@@ -11,11 +69,11 @@ const rowSchema = z
 		config: z.string().nullable(),
 		plannerDigest: z.string().nullable(),
 		fills: z.number().int().nonnegative(),
-		netUsdc: z.number().finite(),
-		buyCostUsdc: z.number().finite().nonnegative(),
-		feesUsdc: z.number().finite(),
-		pairedNetUsdc: z.number().finite().nullable(),
-		residualNetUsdc: z.number().finite().nullable(),
+		netUsdc: decimal,
+		buyCostUsdc: decimal.refine((v) => decimalParts(v).units >= 0n),
+		feesUsdc: decimal,
+		pairedNetUsdc: decimal.nullable(),
+		residualNetUsdc: decimal.nullable(),
 		oneSided: z.boolean(),
 	})
 	.strict();
@@ -24,6 +82,14 @@ const predictionSchema = z
 		test: z.string().min(1).max(500),
 		dueAt: z.string().datetime(),
 		status: z.enum(["pending", "supported", "refuted", "unresolved"]),
+		baseline: z
+			.object({
+				observationId: z.string(),
+				patternId: z.string(),
+				netUsdc: decimal,
+			})
+			.strict()
+			.optional(),
 	})
 	.strict();
 const stateSchema = z
@@ -35,6 +101,14 @@ const stateSchema = z
 		lastReview: z.unknown().optional(),
 		queueFull: z.boolean().optional(),
 		predictionQueueFull: z.boolean().optional(),
+		pendingReceipt: z
+			.object({
+				runId: z.string().min(1),
+				userId: z.string().min(1),
+				receipt: z.string().min(1),
+			})
+			.strict()
+			.optional(),
 	})
 	.strict();
 const hash = (value: unknown) =>
@@ -68,7 +142,8 @@ const reportSchema = z
 			.default([]),
 	})
 	.strict();
-type State = z.infer<typeof stateSchema>;
+export type MakerReviewState = z.infer<typeof stateSchema>;
+type State = MakerReviewState;
 export type MakerReview = {
 	kind: "review";
 	packet: {
@@ -83,14 +158,14 @@ export type MakerReview = {
 			plannerDigest: string;
 			count: number;
 			fills: number;
-			netUsdc: number;
-			buyCostUsdc: number;
-			feesUsdc: number;
+			netUsdc: string;
+			buyCostUsdc: string;
+			feesUsdc: string;
 			wins: number;
 			counterexamples: number;
 			oneSided: number;
-			pairedNetUsdc: number | null;
-			residualNetUsdc: number | null;
+			pairedNetUsdc: string | null;
+			residualNetUsdc: string | null;
 		}>;
 		predictions: State["predictions"];
 		now: string;
@@ -130,7 +205,19 @@ export function prepareMakerReview(input: {
 	if (new Set(rows.map((r) => r.conditionId)).size !== rows.length)
 		return { kind: "gap", reason: "duplicate conditions" };
 	const fingerprints = Object.fromEntries(
-		rows.map((r) => [hash(r.conditionId), hash(r)]),
+		rows.map((r) => [
+			hash(r.conditionId),
+			hash({
+				...r,
+				netUsdc: normalized(r.netUsdc),
+				buyCostUsdc: normalized(r.buyCostUsdc),
+				feesUsdc: normalized(r.feesUsdc),
+				pairedNetUsdc:
+					r.pairedNetUsdc === null ? null : normalized(r.pairedNetUsdc),
+				residualNetUsdc:
+					r.residualNetUsdc === null ? null : normalized(r.residualNetUsdc),
+			}),
+		]),
 	);
 	// Expiry alone is not a new observation. Compare only currently present conditions.
 	const changed = Object.entries(fingerprints).some(
@@ -168,8 +255,9 @@ export function prepareMakerReview(input: {
 				string,
 				string,
 			];
-			const sum = (f: (r: Row) => number) =>
-				group.reduce((a, r) => a + f(r), 0);
+			const sum = (f: (r: Row) => string) =>
+				microsText(sumMakerNetMicros(group.map(f)));
+			const net = exactSum(group.map((r) => r.netUsdc));
 			return {
 				id: `pattern-${hash(key).slice(0, 16)}`,
 				dimension,
@@ -177,26 +265,32 @@ export function prepareMakerReview(input: {
 				config,
 				plannerDigest,
 				count: group.length,
-				fills: sum((r) => r.fills),
+				fills: group.reduce((a, r) => a + r.fills, 0),
+				exactNet: net,
 				netUsdc: sum((r) => r.netUsdc),
 				buyCostUsdc: sum((r) => r.buyCostUsdc),
 				feesUsdc: sum((r) => r.feesUsdc),
-				wins: group.filter((r) => r.netUsdc > 0).length,
-				counterexamples: group.filter((r) => r.netUsdc >= 0).length,
+				wins: group.filter((r) => decimalParts(r.netUsdc).units > 0n).length,
+				counterexamples: group.filter(
+					(r) => decimalParts(r.netUsdc).units >= 0n,
+				).length,
 				oneSided: group.filter((r) => r.oneSided).length,
 				pairedNetUsdc: group.every((r) => r.pairedNetUsdc !== null)
-					? sum((r) => r.pairedNetUsdc ?? 0)
+					? sum((r) => r.pairedNetUsdc ?? "0")
 					: null,
 				residualNetUsdc: group.every((r) => r.residualNetUsdc !== null)
-					? sum((r) => r.residualNetUsdc ?? 0)
+					? sum((r) => r.residualNetUsdc ?? "0")
 					: null,
 			};
 		})
 		.sort(
 			(a, b) =>
-				a.netUsdc - b.netUsdc || b.count - a.count || a.id.localeCompare(b.id),
+				compareExact(a.exactNet, b.exactNet) ||
+				b.count - a.count ||
+				a.id.localeCompare(b.id),
 		)
-		.slice(0, 3);
+		.slice(0, 3)
+		.map(({ exactNet: _exactNet, ...pattern }) => pattern);
 	if (!patterns.length)
 		return {
 			kind: "gap",
@@ -217,7 +311,13 @@ export function prepareMakerReview(input: {
 				).length,
 			},
 			patterns,
-			predictions: previous.data.predictions,
+			predictions: previous.data.predictions
+				.filter(
+					(p) =>
+						p.status === "pending" &&
+						Date.parse(p.dueAt) <= Date.parse(input.now),
+				)
+				.slice(0, 4),
 			now: input.now,
 		},
 		state: { ...previous.data, fingerprints },
@@ -248,7 +348,7 @@ export function finishMakerReview(
 	review: MakerReview,
 	content: string,
 ): {
-	state: unknown;
+	state: MakerReviewState;
 	verdict: "no_change" | "gap" | "proposal";
 	report: z.infer<typeof reportSchema>;
 } {
@@ -272,6 +372,12 @@ export function finishMakerReview(
 	)
 		throw new Error("ungrounded review evidence");
 	if (report.verdict === "proposal") {
+		if (
+			/\b(caused|proves|proven|guarantees|certainly caused)\b/i.test(
+				report.claim,
+			)
+		)
+			throw new Error("unsupported causal certainty");
 		const required = [
 			"quant-mm-research-canon",
 			"quant-proof-checklist",
@@ -279,13 +385,14 @@ export function finishMakerReview(
 			"market-making-roadmap",
 			"poly-capital-allocation",
 			"planner-source",
+			"matching-work",
 		];
 		if (
 			required.some((id) => !report.evidenceIds.includes(id)) ||
 			!review.packet.patterns.some(
 				(p) =>
 					report.evidenceIds.includes(p.id) &&
-					p.netUsdc < 0 &&
+					decimalParts(p.netUsdc).units < 0n &&
 					p.count > 1 &&
 					p.counterexamples > 0,
 			)
@@ -299,11 +406,7 @@ export function finishMakerReview(
 		Date.parse(report.prediction.dueAt) <= Date.parse(review.packet.now)
 	)
 		throw new Error("prediction must be due in the future");
-	const due = review.state.predictions.filter(
-		(p) =>
-			p.status === "pending" &&
-			Date.parse(p.dueAt) <= Date.parse(review.packet.now),
-	);
+	const due = review.packet.predictions;
 	if (
 		report.predictionChecks.length !== due.length ||
 		due.some(
@@ -315,6 +418,21 @@ export function finishMakerReview(
 		)
 	)
 		throw new Error("invalid prediction checks");
+	for (const check of report.predictionChecks) {
+		const prediction = due.find((p) => p.test === check.test);
+		if (
+			check.status !== "unresolved" &&
+			(!prediction?.baseline ||
+				!review.packet.patterns.some(
+					(p) =>
+						p.id === prediction.baseline?.patternId &&
+						check.evidenceIds.includes(p.id),
+				))
+		)
+			throw new Error(
+				"prediction assessment lacks comparable baseline evidence",
+			);
+	}
 	const existing = review.state.pending.some(
 		(value) =>
 			typeof value === "object" &&
@@ -322,7 +440,7 @@ export function finishMakerReview(
 			"causeClass" in value &&
 			value.causeClass === report.causeClass,
 	);
-	const pending =
+	const pendingUnsorted =
 		report.verdict === "proposal" &&
 		!existing &&
 		review.state.pending.length < 32
@@ -335,28 +453,106 @@ export function finishMakerReview(
 					},
 				]
 			: review.state.pending;
+	const pending = [...pendingUnsorted].sort((a, b) => {
+		const priority = (value: unknown) => {
+			if (
+				typeof value !== "object" ||
+				!value ||
+				!("patterns" in value) ||
+				!("evidenceIds" in value) ||
+				!Array.isArray(value.patterns) ||
+				!Array.isArray(value.evidenceIds)
+			)
+				return null;
+			const evidenceIds = value.evidenceIds;
+			const pattern = value.patterns.find(
+				(p: unknown) =>
+					typeof p === "object" &&
+					p !== null &&
+					"id" in p &&
+					evidenceIds.includes(p.id),
+			);
+			if (
+				!pattern ||
+				typeof pattern.netUsdc !== "string" ||
+				!decimalPattern.test(pattern.netUsdc)
+			)
+				return null;
+			const text = (key: string) =>
+				key in value && typeof value[key as keyof typeof value] === "string"
+					? String(value[key as keyof typeof value])
+							.trim()
+							.toLowerCase()
+					: "";
+			const blockers = text("blockers"),
+				effort = text("effort"),
+				recovery = text("estimatedRecovery");
+			// No invented numeric recovery: reward an explicit bounded estimate, clear low effort,
+			// and no reported blocker; recurrence and controls express evidence strength.
+			const score =
+				(blockers === "none" ? 4 : 0) +
+				(effort === "low" ? 2 : 0) +
+				(recovery && !/unknown|uncertain|unavailable/.test(recovery) ? 1 : 0) +
+				(typeof pattern.count === "number" &&
+				pattern.count >= 3 &&
+				typeof pattern.counterexamples === "number" &&
+				pattern.counterexamples > 0
+					? 2
+					: 0);
+			return { score, loss: decimalParts(pattern.netUsdc) };
+		};
+		const x = priority(a),
+			y = priority(b);
+		return x && y
+			? y.score - x.score || compareExact(x.loss, y.loss)
+			: x
+				? -1
+				: y
+					? 1
+					: 0;
+	});
 	const checked = review.state.predictions.map((p) => {
-		const check = due.includes(p)
+		const check = due.some((d) => d.test === p.test)
 			? report.predictionChecks.find((c) => c.test === p.test)
 			: undefined;
 		return check ? { ...p, status: check.status } : p;
 	});
 	const normalizeTest = (test: string) =>
 		test.trim().toLocaleLowerCase("en-US");
-	const newTest = report.prediction ? normalizeTest(report.prediction.test) : null;
-	const duplicate = newTest !== null && checked.some((p) => normalizeTest(p.test) === newTest);
+	const newTest = report.prediction
+		? normalizeTest(report.prediction.test)
+		: null;
+	const duplicate =
+		newTest !== null && checked.some((p) => normalizeTest(p.test) === newTest);
 	const predictions = [...checked];
+	const citedPattern = review.packet.patterns.find((p) =>
+		report.evidenceIds.includes(p.id),
+	);
+	const newPrediction =
+		report.prediction && citedPattern
+			? {
+					...report.prediction,
+					baseline: {
+						observationId: review.packet.observationId,
+						patternId: citedPattern.id,
+						netUsdc: citedPattern.netUsdc,
+					},
+				}
+			: undefined;
+	if (report.prediction && !newPrediction)
+		throw new Error("prediction requires cited baseline pattern");
 	if (report.prediction && !duplicate) {
 		if (predictions.length >= 32) {
 			const assessed = predictions.findIndex((p) => p.status !== "pending");
 			if (assessed >= 0) predictions.splice(assessed, 1);
 		}
-		if (predictions.length < 32) predictions.push(report.prediction);
+		if (predictions.length < 32 && newPrediction)
+			predictions.push(newPrediction);
 	}
 	const predictionQueueFull =
 		!!report.prediction &&
 		!duplicate &&
-		!predictions.some((p) => p === report.prediction);
+		!predictions.some((p) => p === newPrediction);
 	const queueFull =
 		report.verdict === "proposal" &&
 		!existing &&

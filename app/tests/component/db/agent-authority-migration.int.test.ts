@@ -673,7 +673,7 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 		});
 	}, 60_000);
 
-	it("rewrites the delegated SELECT policies onto agent_has_scope (the 11 of 0093 plus poly_market_delta_rows from the market-delta migration, plus the story.5037 grant-only write policies of 0109) and leaves none naming a legacy table", async () => {
+	it("keeps the complete agent_has_scope policy inventory and leaves none naming a legacy table", async () => {
 		await fixture(fullTemplate, async ({ service }) => {
 			const policies =
 				await service`SELECT tablename, policyname FROM pg_policies WHERE qual LIKE '%agent_has_scope%' ORDER BY tablename, policyname`;
@@ -732,6 +732,15 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 				{
 					tablename: "poly_maker_quant_telemetry",
 					policyname: "poly_maker_quant_telemetry_read",
+				},
+				// Maker review grants only node-ai with a live account grant; owners may read.
+				{
+					tablename: "poly_maker_review_state",
+					policyname: "poly_maker_review_select",
+				},
+				{
+					tablename: "poly_maker_review_state",
+					policyname: "poly_maker_review_update",
 				},
 				{
 					tablename: "poly_market_delta_rows",

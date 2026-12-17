@@ -6,7 +6,9 @@ export {
 	buildMakerReviewMessage,
 	finishMakerReview,
 	type MakerReview,
+	type MakerReviewState,
 	prepareMakerReview,
+	sumMakerNetMicros,
 } from "./maker-review";
 export {
 	POLY_ALGORITHM_EVALUATION_SCHEMA_VERSION,

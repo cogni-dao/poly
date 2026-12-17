@@ -717,44 +717,50 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       }, EXECUTION_HEARTBEAT_MS);
       preflightHeartbeat.unref();
 
-      try {
-        maker = await beginMakerReview({
-          accountId: billingAccountId,
-          userId: actorUserId,
-          runId,
+      const completeMakerReceipt = async (receipt: string, ack?: () => Promise<void>) => {
+        if (!executionGrantId) throw new Error("maker_review_grant_missing");
+        await container.executionGrantWorkerPort.validateGrantForGraph(SYSTEM_ACTOR, executionGrantId, graphId);
+        await persistAssistantThenPublishTerminal({
+          runId, ...(stateKey ? { stateKey } : {}), actorUserId,
+          accumulatedEvents: [{ type: "assistant_final", content: receipt }],
+          threadPersistenceForUser: (userId) => container.threadPersistenceForUser(userId),
+          publishTerminal: async () => {
+            await container.runStream.publish(runId, { type: "assistant_final", content: receipt });
+            await container.runStream.publish(runId, { type: "done" });
+            try { await container.runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS); }
+            catch { log.warn({ runId }, "Redis expiry after terminal publication failed"); }
+          },
         });
+        await container.executionGrantWorkerPort.validateGrantForGraph(SYSTEM_ACTOR, executionGrantId, graphId);
+        if (ack) await ack();
+        await container.executionRequestPort.finalizeRequest(idempotencyKey, { ok: true, errorCode: null });
+        await container.graphRunRepository.markRunCompleted(SYSTEM_ACTOR, runId, "success");
+        return NextResponse.json({ ok: true, runId, traceId }, { status: 200 });
+      };
+      try {
+        maker = await beginMakerReview({ accountId: billingAccountId, userId: actorUserId, runId });
+        if (maker.kind === "replay") {
+          const replay = maker;
+          return await completeMakerReceipt(replay.receipt, async () => {
+            await replay.ack();
+            await replay.release();
+            maker = undefined;
+          });
+        }
         if (maker.kind !== "review") {
           await maker.release();
           const receipt = JSON.stringify({ schemaVersion: 2, verdict: maker.kind === "skip" ? "no_change" : "gap", reason: maker.reason, observationId: maker.observationId, sandbox: "unavailable", triage: "unavailable" });
-          await persistAssistantThenPublishTerminal({
-            runId, ...(stateKey ? { stateKey } : {}), actorUserId,
-            accumulatedEvents: [{ type: "assistant_final", content: receipt }],
-            threadPersistenceForUser: (userId) => container.threadPersistenceForUser(userId),
-            publishTerminal: async () => {
-              await container.runStream.publish(runId, { type: "assistant_final", content: receipt });
-              await container.runStream.publish(runId, { type: "done" });
-              try {
-                await container.runStream.expire(runId, RUN_STREAM_DEFAULT_TTL_SECONDS);
-              } catch (expireError) {
-                log.warn({ runId, err: expireError }, "Redis expiry after terminal publication failed");
-              }
-            },
-          });
-          await container.executionRequestPort.finalizeRequest(idempotencyKey, {
-            ok: true,
-            errorCode: null,
-          });
-          await container.graphRunRepository.markRunCompleted(
-            SYSTEM_ACTOR,
-            runId,
-            "success",
-          );
-          return NextResponse.json(
-            { ok: true, runId, traceId },
-            { status: 200 },
-          );
+          return await completeMakerReceipt(receipt);
         }
-      } catch {
+      } catch (error) {
+        if (maker?.kind === "replay") { try { await maker.release(); } catch { log.warn({ runId }, "Maker review lease release failed"); } }
+        const safeGaps = new Set(["maker_review_sources_unavailable", "maker_review_metric_unavailable", "maker_review_authority_or_data_unavailable", "maker_review_authority_unavailable", "maker_review_unreconciled", "maker_review_knowledge_unavailable", "maker_review_busy", "maker_review_pending_owner_mismatch"]);
+        const reason = error instanceof Error && safeGaps.has(error.message) ? error.message : null;
+        if (!maker && reason) {
+          const receipt = JSON.stringify({ schemaVersion: 2, verdict: "gap", reason, observationId: null, sandbox: "unavailable", triage: "unavailable" });
+          try { return await completeMakerReceipt(receipt); }
+          catch { log.warn({ runId }, "Maker review gap receipt failed"); }
+        }
         log.warn({ runId }, "Maker review preflight refused");
         try {
           await container.runStream.publish(runId, { type: "error", error: "internal" });
@@ -929,6 +935,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     ]);
     const accumulatedEvents: AiEvent[] = [];
     let makerReceipt: string | undefined;
+    let acknowledgeMaker: (() => Promise<void>) | undefined;
     try {
       for await (const event of result.stream) {
         if (PERSIST_EVENT_TYPES.has(event.type)) {
@@ -971,10 +978,8 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           graphId,
         );
         const validated = await maker.finish(final.content);
-        const observationId = maker.observationId;
-        await maker.release();
-        maker = undefined;
-        makerReceipt = JSON.stringify({ schemaVersion: 2, observationId, report: validated.report, sandbox: "unavailable", triage: "unavailable" });
+        acknowledgeMaker = validated.ack;
+        makerReceipt = validated.receipt;
         accumulatedEvents.length = 0;
         accumulatedEvents.push({ type: "assistant_final", content: makerReceipt });
       }
@@ -1036,6 +1041,13 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
               );
             },
           });
+          if (maker?.kind === "review" && acknowledgeMaker) {
+            if (!executionGrantId) throw new Error("maker_review_grant_missing");
+            await container.executionGrantWorkerPort.validateGrantForGraph(SYSTEM_ACTOR, executionGrantId, graphId);
+            await acknowledgeMaker();
+            await maker.release();
+            maker = undefined;
+          }
         } catch (terminalError) {
           if (terminalError instanceof TerminalPublicationError) {
             aiChatTerminalPublishFailuresTotal.inc();
