@@ -676,6 +676,8 @@ export function createMarketMakerRuntime(
 			inputSnapshot: evaluation.inputSnapshot,
 			record: {
 				effective_config: deps.assignment.config,
+				implementation_revision: deps.implementationRevision,
+				run_input_hash: hashCanonical(plannerInput),
 				planner_digest: deps.plannerDigest,
 				code_version: DEFINITION.codeVersion,
 				trigger_kind: DEFINITION.nativeTrigger,

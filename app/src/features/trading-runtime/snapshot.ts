@@ -15,6 +15,9 @@ import {
 import { RuntimeReadError } from "./auth";
 export interface SavedRuntimeSnapshot {
 	controlRevision: number;
+	accountId: string;
+	codeVersion: unknown;
+	sourceRun: unknown;
 	mode: "live" | "paper";
 	config: unknown;
 	effectiveConfig: unknown;
@@ -59,6 +62,8 @@ export function createRuntimeSnapshotService(deps: {
 		const row = await deps.reader.read(request, signal, deadlineAt);
 		signal.throwIfAborted();
 		if (!row) throw new RuntimeReadError("runtime_snapshot_unavailable");
+		if (row.accountId !== request.controlId)
+			throw new RuntimeReadError("runtime_snapshot_identity_invalid");
 		const policy = MarketMakerControlPolicySchema.safeParse(row.config);
 		const effective = marketMakerDefinition.parseConfig(row.effectiveConfig);
 		const config = effective.success ? effective.data : null;
@@ -93,6 +98,10 @@ export function createRuntimeSnapshotService(deps: {
 			buildSha: deps.buildSha,
 			observedAtMs: row.decidedAtMs,
 			controlRevision: row.controlRevision,
+			accountId: row.accountId,
+			executionMode: row.mode,
+			codeVersion: row.codeVersion,
+			sourceRun: row.sourceRun,
 			assignmentId: row.assignmentId,
 			algorithmId: "poly.market-maker.two-sided",
 			algorithmVersionId: row.algorithmVersionId,

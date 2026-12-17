@@ -16,6 +16,8 @@ export function validateRuntimeSnapshot(
 	environment: string,
 	nowMs: number,
 ) {
+	if (!Number.isFinite(nowMs) || nowMs < 0)
+		throw new Error("runtime_clock_invalid");
 	const s = RuntimeSnapshotSchema.parse(value);
 	if (s.environment !== environment)
 		throw new Error("runtime_environment_invalid");
@@ -26,6 +28,18 @@ export function validateRuntimeSnapshot(
 		throw new Error("runtime_config_invalid");
 	const parsedInput = marketMakerDefinition.parseInput(s.input);
 	if (!parsedInput.success) throw new Error("runtime_snapshot_invalid");
+	if (hashCanonical(parsedInput.data) !== s.sourceRun.inputHash)
+		throw new Error("runtime_run_input_invalid");
+	const expectedVersion = hashCanonical({
+		algorithm_id: s.algorithmId,
+		implementation_revision: s.sourceRun.implementationRevision,
+		code_version: s.codeVersion,
+		input_contract_version: s.inputContractVersion,
+		config_schema_version: s.configSchemaVersion,
+		config_hash: s.configHash,
+	});
+	if (expectedVersion !== s.algorithmVersionId)
+		throw new Error("runtime_source_version_invalid");
 	const split = splitMarketMakerInput(parsedInput.data);
 	if (
 		hashCanonical({
@@ -40,8 +54,27 @@ export function validateRuntimeSnapshot(
 			throw new Error("runtime_snapshot_stale");
 	};
 	age(s.observedAtMs, 5000);
+	age(s.sourceRun.decidedAtMs, 5000);
+	if (
+		s.sourceRun.decidedAtMs !== s.observedAtMs ||
+		s.sourceRun.trigger.observedAtMs > s.input.nowMs + 1000 ||
+		s.input.nowMs > s.sourceRun.decidedAtMs + 1000
+	)
+		throw new Error("runtime_run_timing_invalid");
 	age(s.input.nowMs, 5000);
+	const sourceFactTime = (stamp: number | undefined) => {
+		if (stamp !== undefined && stamp > s.input.nowMs + 1000)
+			throw new Error("runtime_run_timing_invalid");
+	};
+	sourceFactTime(s.input.game?.observedAtMs);
+	sourceFactTime(s.input.account?.observedAtMs);
+	for (const stamp of Object.values(s.input.account?.lastFillAtByToken ?? {}))
+		sourceFactTime(stamp);
+	for (const order of s.input.ownOrders) sourceFactTime(order.placedAtMs);
 	for (const t of s.input.tokens) {
+		sourceFactTime(t.book?.observedAtMs);
+		sourceFactTime(t.metadata?.observedAtMs);
+		for (const frame of t.bookHistory ?? []) sourceFactTime(frame.observedAtMs);
 		age(t.book?.observedAtMs, MARKET_MAKER_STALE_AFTER_MS.book);
 		age(t.metadata?.observedAtMs, MARKET_MAKER_STALE_AFTER_MS.metadata);
 	}
@@ -80,7 +113,7 @@ export function createPassivePlanner(deps: {
 				config: s.config,
 				implementationRevision: deps.buildSha,
 				assignmentId: s.assignmentId,
-				correlationId: `passive:${s.inputSnapshotId}`,
+				correlationId: `passive:${s.sourceRun.decisionId}`,
 			});
 			validateRuntimeSnapshot(raw, deps.environment, deps.now());
 			signal.throwIfAborted();
@@ -88,7 +121,24 @@ export function createPassivePlanner(deps: {
 				mode: "passive" as const,
 				productionDispatch: "refused" as const,
 				sourceBuildSha: s.buildSha,
+				sourceAppBuildSha: s.buildSha,
+				inputContractVersion: s.inputContractVersion,
+				configSchemaVersion: s.configSchemaVersion,
+				plannerDigest: s.plannerDigest,
 				sourceAlgorithmVersionId: s.algorithmVersionId,
+				sourceRun: s.sourceRun,
+				sourceLineage: {
+					algorithm_id: s.algorithmId,
+					algorithm_version_id: s.algorithmVersionId,
+					config_hash: s.configHash,
+					input_snapshot_id: s.inputSnapshotId,
+					assignment_id: s.assignmentId,
+					correlation_id: s.sourceRun.correlationId,
+				},
+				accountId: s.accountId,
+				executionMode: s.executionMode,
+				codeVersion: s.codeVersion,
+				replayCorrelationId: evaluation.lineage.correlation_id,
 				snapshotId: s.inputSnapshotId,
 				observedAtMs: deps.now(),
 				evaluation,

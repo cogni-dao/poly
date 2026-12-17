@@ -25,6 +25,8 @@ export async function POST(request: Request) {
 		errorCode = "runtime_internal_error",
 		stage = "authentication";
 	let abortOperation: () => void = () => {};
+	let sourceDecisionId: string | undefined,
+		sourceCorrelationId: string | undefined;
 	const timer = setTimeout(
 		() => deadline.abort(),
 		Math.max(0, deadlineAt - Date.now()),
@@ -69,6 +71,8 @@ export async function POST(request: Request) {
 		signal.throwIfAborted();
 		if (Date.now() >= deadlineAt)
 			throw new RuntimeReadError("runtime_deadline_exceeded");
+		sourceDecisionId = result.sourceRun.decisionId;
+		sourceCorrelationId = result.sourceRun.correlationId;
 		stage = "serialization";
 		const payload = JSON.stringify(result);
 		if (Buffer.byteLength(payload) > 262144)
@@ -129,6 +133,7 @@ export async function POST(request: Request) {
 				outcome: status === 200 ? "success" : "error",
 				errorCode,
 				stage,
+				...(sourceDecisionId ? { sourceDecisionId, sourceCorrelationId } : {}),
 			},
 		);
 	}

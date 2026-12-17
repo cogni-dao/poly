@@ -126,6 +126,33 @@ export const RuntimeReadRequestSchema = z
 		controlId: z.string().uuid(),
 	})
 	.strict();
+/** Exact durable native run; snapshot hashes intentionally omit these run facts. */
+export const RuntimeSourceRunSchema = z
+	.object({
+		decisionId: z.string().uuid(),
+		correlationId: id,
+		decidedAtMs: stamp,
+		implementationRevision: z.string().regex(/^[a-f0-9]{40}$/),
+		inputHash: hash,
+		trigger: z
+			.object({
+				kind: z.literal("book_change"),
+				reason: id,
+				observedAtMs: stamp,
+			})
+			.strict(),
+	})
+	.strict();
+export const RuntimeSourceLineageSchema = z
+	.object({
+		algorithm_id: z.literal("poly.market-maker.two-sided"),
+		algorithm_version_id: hash,
+		config_hash: hash,
+		input_snapshot_id: hash,
+		assignment_id: id,
+		correlation_id: id,
+	})
+	.strict();
 export const RuntimeSnapshotSchema = z
 	.object({
 		protocolVersion: z.literal(1),
@@ -135,6 +162,10 @@ export const RuntimeSnapshotSchema = z
 		buildSha: z.string().regex(/^[a-f0-9]{40}$/),
 		observedAtMs: stamp,
 		controlRevision: z.number().int().positive(),
+		accountId: z.string().uuid(),
+		executionMode: z.enum(["live", "paper"]),
+		codeVersion: z.literal("market-maker/two-sided-v1"),
+		sourceRun: RuntimeSourceRunSchema,
 		assignmentId: id,
 		algorithmId: z.literal("poly.market-maker.two-sided"),
 		algorithmVersionId: hash,
@@ -169,6 +200,9 @@ export const RuntimeReadinessSchema = RuntimeVersionSchema.extend({
 	mode: z.literal("passive"),
 	productionDispatch: z.literal("refused"),
 	snapshotId: hash,
+	sourceRun: RuntimeSourceRunSchema,
+	sourceLineage: RuntimeSourceLineageSchema,
+	replayCorrelationId: id,
 	observedAtMs: stamp,
 	decision: z
 		.object({

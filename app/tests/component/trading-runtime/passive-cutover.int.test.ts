@@ -11,6 +11,7 @@ import {
 	createPassivePlanner,
 	DEFAULT_MARKET_MAKER_CONFIG,
 	evaluateAlgorithm,
+	hashCanonical,
 	type MarketMakerInput,
 	marketMakerDefinition,
 	resolveMarketMakerEntryConfig,
@@ -184,8 +185,14 @@ async function save(value: MarketMakerInput) {
 		},
 	]);
 	const [timing] =
-		await db.$client`select (d.decided_at>=c.updated_at) as control_current, (d.decided_at>=now()-interval '5 seconds') as fresh, extract(epoch from (now()-d.decided_at))*1000 as age_ms, extract(epoch from now())*1000-${Date.now()}::bigint as db_minus_js_ms from poly_copy_trade_decisions d join poly_algorithm_controls c on c.billing_account_id=d.billing_account_id and c.environment='candidate-a' and c.algorithm_id=d.algorithm_id where d.billing_account_id=${account} and d.correlation_id=${d.lineage.correlation_id}`;
-	return { lineage: d.lineage, timing };
+		await db.$client`select d.id,d.decided_at, (d.decided_at>=c.updated_at) as control_current, (d.decided_at>=now()-interval '5 seconds') as fresh, extract(epoch from (now()-d.decided_at))*1000 as age_ms, extract(epoch from now())*1000-${Date.now()}::bigint as db_minus_js_ms from poly_copy_trade_decisions d join poly_algorithm_controls c on c.billing_account_id=d.billing_account_id and c.environment='candidate-a' and c.algorithm_id=d.algorithm_id where d.billing_account_id=${account} and d.correlation_id=${d.lineage.correlation_id}`;
+	return {
+		lineage: d.lineage,
+		decisionId: timing?.id,
+		decidedAtMs: new Date(timing?.decided_at).getTime(),
+		runInputHash: d.record.run_input_hash,
+		timing,
+	};
 }
 
 async function launch(role: string, env: Record<string, string>) {
@@ -397,7 +404,8 @@ describe("passive trading boundary", () => {
 			const cancelled = await stalled;
 			expect(cancelled.status).toBe(503);
 			expect(cancelled.bodyCancelled).toBe(true);
-			const first = await save(input());
+			const initialInput = input();
+			const first = await save(initialInput);
 			const direct = await read(origin);
 			const directText = await direct.text();
 			const requestId = direct.headers.get("x-request-id");
@@ -415,6 +423,58 @@ describe("passive trading boundary", () => {
 				),
 			).toEqual([0.47, 0.51]);
 			expect(p1.snapshotId).toBe(first.lineage.input_snapshot_id);
+			expect(p1.sourceRun.decisionId).toBe(first.decisionId);
+			expect(p1.sourceRun.decidedAtMs).toBe(first.decidedAtMs);
+			expect(p1.sourceRun.correlationId).toBe(first.lineage.correlation_id);
+			expect(p1.sourceRun.inputHash).toBe(first.runInputHash);
+			expect(p1.accountId).toBe(account);
+			expect(p1.executionMode).toBe("paper");
+			expect(p1.sourceRun.implementationRevision).toBe(SHA);
+			expect(p1.inputContractVersion).toBe("market-maker-facts-v2");
+			expect(p1.configSchemaVersion).toBe("market-maker-config-v5");
+			expect(p1.sourceLineage).toEqual(first.lineage);
+			expect(p1.replayCorrelationId).toBe(p1.evaluation.lineage.correlation_id);
+			expect(p1.replayCorrelationId).not.toBe(p1.sourceRun.correlationId);
+			expect(p1.sourceRun.trigger).toEqual({
+				kind: "book_change",
+				reason: "book_change",
+				observedAtMs: initialInput.nowMs,
+			});
+			const repeated = await save({
+				...initialInput,
+				tokens: initialInput.tokens.map((token) => ({
+					...token,
+					book: token.book
+						? { ...token.book, observedAtMs: token.book.observedAtMs + 1 }
+						: null,
+				})),
+			});
+			expect(repeated.lineage.input_snapshot_id).toBe(
+				first.lineage.input_snapshot_id,
+			);
+			expect(repeated.lineage.correlation_id).not.toBe(
+				first.lineage.correlation_id,
+			);
+			const repeatedResponse = await probe();
+			expect(repeatedResponse.status).toBe(200);
+			const repeatedProof = await repeatedResponse.json();
+			expect(repeatedProof.snapshotId).toBe(p1.snapshotId);
+			expect(repeatedProof.sourceRun.decisionId).toBe(repeated.decisionId);
+			expect(repeatedProof.sourceRun.decisionId).not.toBe(
+				p1.sourceRun.decisionId,
+			);
+			expect(repeatedProof.sourceRun.correlationId).toBe(
+				repeated.lineage.correlation_id,
+			);
+			expect(repeatedProof.sourceLineage).toEqual(repeated.lineage);
+			expect(repeatedProof.sourceRun.inputHash).not.toBe(
+				p1.sourceRun.inputHash,
+			);
+			expect(repeatedProof.replayCorrelationId).not.toBe(
+				p1.replayCorrelationId,
+			);
+			expect(repeatedProof.evaluation.decision).toEqual(p1.evaluation.decision);
+
 			target = `http://127.0.0.1:${b.port}`;
 			const second = await save(input(0.57));
 			const r2 = await probe();
@@ -499,7 +559,9 @@ describe("passive trading boundary", () => {
 					(event) =>
 						event.reqId === requestId &&
 						event.status === 200 &&
-						event.errorCode === "none",
+						event.errorCode === "none" &&
+						event.sourceDecisionId === first.decisionId &&
+						event.sourceCorrelationId === first.lineage.correlation_id,
 				),
 			).toBe(true);
 			expect(
@@ -527,6 +589,8 @@ describe("passive trading boundary", () => {
 					sessions,
 					terminalEvents: terminalEvents.length,
 					sqlTiming: first.timing,
+					sameSnapshotRuns: [p1.sourceRun, repeatedProof.sourceRun],
+					sharedSnapshotId: p1.snapshotId,
 				})}\n`,
 			);
 		} finally {
@@ -569,8 +633,23 @@ describe("passive trading boundary", () => {
 			node: "poly",
 			environment: "candidate-a",
 			buildSha: SHA,
-			observedAtMs: Date.now(),
+			observedAtMs: nativeInput.nowMs,
 			controlRevision: 1,
+			accountId: account,
+			executionMode: "paper",
+			codeVersion: marketMakerDefinition.codeVersion,
+			sourceRun: {
+				decisionId: randomUUID(),
+				correlationId: e.lineage.correlation_id,
+				decidedAtMs: nativeInput.nowMs,
+				implementationRevision: SHA,
+				inputHash: hashCanonical(nativeInput),
+				trigger: {
+					kind: "book_change",
+					reason: "book_change",
+					observedAtMs: nativeInput.nowMs,
+				},
+			},
 			assignmentId: assignment,
 			algorithmId: "poly.market-maker.two-sided",
 			algorithmVersionId: e.lineage.algorithm_version_id,
@@ -586,13 +665,74 @@ describe("passive trading boundary", () => {
 			validateRuntimeSnapshot(snapshot, "candidate-a", Date.now()).input
 				.conditionId,
 		).toBe("0xc0ffee");
+		const futureBookInput = {
+			...nativeInput,
+			tokens: nativeInput.tokens.map((token) => ({
+				...token,
+				book: token.book
+					? { ...token.book, observedAtMs: nativeInput.nowMs + 1001 }
+					: null,
+			})),
+		};
 		for (const invalid of [
 			{ ...snapshot, protocolVersion: 2 },
+			{
+				...snapshot,
+				input: futureBookInput,
+				sourceRun: {
+					...snapshot.sourceRun,
+					inputHash: hashCanonical(futureBookInput),
+				},
+			},
 			{ ...snapshot, environment: "production" },
 			{ ...snapshot, plannerDigest: "f".repeat(40) },
 			{ ...snapshot, configHash: `sha256:${"0".repeat(64)}` },
 			{ ...snapshot, inputSnapshotId: `sha256:${"0".repeat(64)}` },
 			{ ...snapshot, controlRevision: 2 },
+			{ ...snapshot, sourceRun: { ...snapshot.sourceRun, correlationId: "" } },
+			{
+				...snapshot,
+				sourceRun: { ...snapshot.sourceRun, decisionId: "not-an-id" },
+			},
+			{
+				...snapshot,
+				sourceRun: {
+					...snapshot.sourceRun,
+					implementationRevision: "f".repeat(40),
+				},
+			},
+			{ ...snapshot, sourceRun: { ...snapshot.sourceRun, decidedAtMs: NaN } },
+			{
+				...snapshot,
+				sourceRun: {
+					...snapshot.sourceRun,
+					decidedAtMs: snapshot.observedAtMs + 1,
+				},
+			},
+			{
+				...snapshot,
+				sourceRun: {
+					...snapshot.sourceRun,
+					trigger: {
+						...snapshot.sourceRun.trigger,
+						observedAtMs: Date.now() + 10000,
+					},
+				},
+			},
+			{ ...snapshot, input: { ...nativeInput, nowMs: nativeInput.nowMs + 1 } },
+			{
+				...snapshot,
+				input: {
+					...nativeInput,
+					tokens: nativeInput.tokens.map((t) => ({
+						...t,
+						book: t.book
+							? { ...t.book, observedAtMs: t.book.observedAtMs + 1 }
+							: null,
+					})),
+				},
+			},
+
 			{ ...snapshot, input: { ...nativeInput, account: null } },
 			{
 				...snapshot,
@@ -608,6 +748,9 @@ describe("passive trading boundary", () => {
 		expect(() =>
 			validateRuntimeSnapshot(snapshot, "candidate-a", Date.now() + 6000),
 		).toThrow("runtime_snapshot_stale");
+		expect(() => validateRuntimeSnapshot(snapshot, "candidate-a", NaN)).toThrow(
+			"runtime_clock_invalid",
+		);
 		const revoked = new AbortController();
 		const delayed = createPassivePlanner({
 			environment: "candidate-a",
