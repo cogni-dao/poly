@@ -238,7 +238,7 @@ async function main() {
 		await owner.retire();
 		return;
 	}
-	let leader = false,
+	let ledger, leader = false,
 		runtime,
 		writer,
 		control,
@@ -349,7 +349,7 @@ async function main() {
 		);
 		prev =
 			await sql`select order_id,client_order_id from poly_copy_trade_fills where order_id is not null order by order_id`;
-		const ledger = createOrderLedger({
+		ledger = createOrderLedger({
 			db,
 			hotDb: db,
 			readDb: db,
@@ -830,8 +830,8 @@ async function main() {
 			await sql`update poly_copy_trade_fills set status='canceled' where client_order_id='unknown-client'`;
 		}
 		if (stage === "A" && scenario === "partial") {
-			await sql`update sim_orders set receipt=receipt||'{"status":"partial","filled_size_usdc":0.9,"total_shares":2,"fill_price":0.45,"fees_usdc":0}'::jsonb where id='sim-A-1'`;
-			trace("inject_partial", { id: "sim-A-1", shares: 2, cost: 0.9 });
+			await sql`update sim_orders set receipt=receipt||'{"status":"partial","filled_size_usdc":0.9,"total_shares":2,"fill_price":0.45,"fees_usdc":0}'::jsonb where token='1001'`;
+			trace("inject_partial", { token: "1001", shares: 2, cost: 0.9 });
 		}
 		await elector.stop();
 		assert(!elector.isLeader());

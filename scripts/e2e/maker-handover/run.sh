@@ -48,7 +48,7 @@ try:
  assert all(w.wait()==0 for w in workers)
 finally:
  for w in workers:
-  if w.poll() is None:w.terminate()
+  if w.poll() is None:w.kill()
  for w in workers:
   try:w.wait(timeout=3)
   except subprocess.TimeoutExpired:w.kill();w.wait()
