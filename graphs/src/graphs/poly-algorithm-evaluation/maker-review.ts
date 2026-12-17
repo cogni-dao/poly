@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { MAKER_REVIEW_MESSAGE_INSTRUCTION } from "./prompts";
 
@@ -63,6 +64,23 @@ function normalized(value: string): string {
 		scale--;
 	}
 	return `${units}:${scale}`;
+}
+function exactText(value: { units: bigint; scale: number }): string {
+	const digits = (value.units < 0n ? -value.units : value.units)
+		.toString()
+		.padStart(value.scale + 1, "0");
+	return `${value.units < 0n ? "-" : ""}${value.scale ? `${digits.slice(0, -value.scale)}.${digits.slice(-value.scale)}` : digits}`;
+}
+function coverageHash(rows: Row[]): string {
+	return hash(
+		rows
+			.map((r) => [
+				hash(r.conditionId),
+				r.pairedNetUsdc !== null,
+				r.residualNetUsdc !== null,
+			])
+			.sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+	);
 }
 const decimal = z.string().regex(decimalPattern).max(256);
 // UTC timestamps are compared at full input precision; Date.parse truncates SQL microseconds.
@@ -147,6 +165,84 @@ const stateSchema = z
 const hash = (value: unknown) =>
 	createHash("sha256").update(JSON.stringify(value)).digest("hex");
 type Row = z.infer<typeof rowSchema>;
+function assessFinding(value: unknown, rows: Row[], plannerDigest: string) {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+	const entry = value as Record<string, unknown>;
+	const support =
+		entry.support &&
+		typeof entry.support === "object" &&
+		!Array.isArray(entry.support)
+			? (entry.support as Record<string, unknown>)
+			: {};
+	const coverage =
+		entry.supportCoverage &&
+		typeof entry.supportCoverage === "object" &&
+		!Array.isArray(entry.supportCoverage)
+			? (entry.supportCoverage as Record<string, unknown>)
+			: {};
+	const ids = Array.isArray(entry.evidenceIds) ? entry.evidenceIds : [];
+	const oldPatterns = Array.isArray(entry.patterns) ? entry.patterns : [];
+	const qualifying = oldPatterns.filter(
+		(p) =>
+			p &&
+			typeof p === "object" &&
+			ids.includes(p.id) &&
+			typeof p.netUsdc === "string" &&
+			decimalPattern.test(p.netUsdc) &&
+			decimalParts(p.netUsdc).units < 0n &&
+			p.count > 1 &&
+			p.counterexamples > 0,
+	);
+	const index = new Map(rows.map((r) => [hash(r.conditionId), r]));
+	let lineageChanged = false;
+	const valuations = qualifying.map((p) => {
+		const members = support[p.id];
+		if (
+			!Array.isArray(members) ||
+			!members.length ||
+			members.length > 512 ||
+			members.some((m) => typeof m !== "string") ||
+			typeof coverage[p.id] !== "string"
+		)
+			return null;
+		const selected = members.map((m) => index.get(m as string));
+		for (const r of selected) {
+			if (!r) continue;
+			const key = JSON.stringify([
+				r.version,
+				r.config,
+				r.plannerDigest,
+				r.oneSided ? "one-sided" : "two-sided",
+			]);
+			if (
+				!r.version ||
+				!r.config ||
+				r.plannerDigest !== plannerDigest ||
+				`pattern-${hash(key).slice(0, 16)}` !== p.id
+			)
+				lineageChanged = true;
+		}
+		if (selected.some((r) => !r)) return null;
+		const cohort = selected as Row[];
+		if (coverageHash(cohort) !== coverage[p.id]) return null;
+		return {
+			id: p.id,
+			netUsdc: exactText(exactSum(cohort.map((r) => r.netUsdc))),
+			count: cohort.length,
+			counterexamples: cohort.filter((r) => decimalParts(r.netUsdc).units >= 0n)
+				.length,
+		};
+	});
+	return {
+		...entry,
+		scorable:
+			!lineageChanged &&
+			qualifying.length > 0 &&
+			valuations.every((v) => v !== null),
+		valuations,
+		lineageChanged,
+	};
+}
 const reportSchema = z
 	.object({
 		schemaVersion: z.literal(2),
@@ -213,21 +309,20 @@ export type MakerReview = {
 		now: string;
 	};
 	state: State;
-	comparablePatterns: Array<
-		MakerReview["packet"]["patterns"][number] & {
-			exactNetUsdc: string;
-			corrected: boolean;
-			comparable: boolean;
-		}
-	>;
-	priorPatternMembers: NonNullable<State["patternMembers"]>;
 	patternCoverage: Record<string, string>;
+	rows: Row[];
 };
 
 // Prior model output is untrusted. Project only bounded decision fields from the
 // ranked incumbent; legacy or malformed entries must not bring arbitrary state along.
 function incumbentEvidence(pending: unknown[]) {
-	const value = pending[0];
+	const value = pending.find(
+		(v) =>
+			!!v &&
+			typeof v === "object" &&
+			!Array.isArray(v) &&
+			(v as Record<string, unknown>).scorable === true,
+	);
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
 	const entry = value as Record<string, unknown>;
 	if (
@@ -342,6 +437,13 @@ export function prepareMakerReview(input: {
 	const changed = Object.entries(fingerprints).some(
 		([id, value]) => previous.data.fingerprints[id] !== value,
 	);
+	const assessedPending = previous.data.pending.map((p) =>
+		assessFinding(p, rows, input.plannerDigest),
+	);
+	const assessmentChanged = !isDeepStrictEqual(
+		assessedPending,
+		previous.data.pending,
+	);
 	const due = previous.data.predictions.some(
 		(p) =>
 			p.status === "pending" && Date.parse(p.dueAt) <= Date.parse(input.now),
@@ -355,7 +457,8 @@ export function prepareMakerReview(input: {
 				kind: "gap",
 				reason: "no comparable conditions with matching planner digest",
 			};
-		return disappeared.length ||
+		return assessmentChanged ||
+			disappeared.length ||
 			resolutionChanged ||
 			previous.data.windowStart !== input.windowStart
 			? {
@@ -363,6 +466,7 @@ export function prepareMakerReview(input: {
 					reason: "settlement provenance updated",
 					state: {
 						...previous.data,
+						pending: assessedPending,
 						fingerprints,
 						resolvedAtByCondition,
 						windowStart: input.windowStart,
@@ -470,45 +574,13 @@ export function prepareMakerReview(input: {
 			({ exactNet: _exactNet, exactNetUsdc: _exactNetUsdc, ...pattern }) =>
 				pattern,
 		);
-	const comparablePatterns = allPatterns.map(
-		({ exactNet: _exactNet, ...pattern }) => {
-			const prior = previous.data.patternMembers?.[pattern.id];
-			const current = new Set(patternMembers[pattern.id]);
-			const comparable =
-				!!prior?.length && prior.every((id) => current.has(id));
-			return {
-				...pattern,
-				comparable,
-				corrected:
-					comparable &&
-					current.size === prior?.length &&
-					prior?.some(
-						(id) => previous.data.fingerprints[id] !== fingerprints[id],
-					) === true,
-			};
-		},
-	);
 	if (!patterns.length) {
 		let invalidated = false;
-		const pending = previous.data.pending.filter((value) => {
+		const pending = assessedPending.filter((value) => {
 			if (!value || typeof value !== "object" || Array.isArray(value))
 				return true;
 			const entry = value as Record<string, unknown>;
-			const ids = Array.isArray(entry.evidenceIds) ? entry.evidenceIds : [];
-			const support =
-				entry.support &&
-				typeof entry.support === "object" &&
-				!Array.isArray(entry.support)
-					? (entry.support as Record<string, unknown>)
-					: (previous.data.patternMembers ?? {});
-			const moved = ids.some(
-				(id) =>
-					typeof id === "string" &&
-					Array.isArray(support[id]) &&
-					(support[id] as unknown[]).some(
-						(member) => typeof member === "string" && currentIds.has(member),
-					),
-			);
+			const moved = entry.lineageChanged === true;
 			if (moved) invalidated = true;
 			return !moved;
 		});
@@ -575,20 +647,20 @@ export function prepareMakerReview(input: {
 				).length,
 			},
 			patterns,
-			incumbent: incumbentEvidence(previous.data.pending),
+			incumbent: incumbentEvidence(assessedPending),
 			predictions: predictionPacket,
 			now: input.now,
 		},
 		state: {
 			...previous.data,
+			pending: assessedPending,
 			fingerprints,
 			resolvedAtByCondition,
 			windowStart: input.windowStart,
 			patternMembers,
 		},
-		comparablePatterns,
-		priorPatternMembers: previous.data.patternMembers ?? {},
 		patternCoverage,
+		rows,
 	};
 }
 
@@ -762,41 +834,19 @@ export function finishMakerReview(
 				p.count > 1 &&
 				p.counterexamples > 0,
 		);
+		const valuations = Array.isArray(entry.valuations) ? entry.valuations : [];
 		const corrected =
+			entry.scorable === true &&
 			qualifying.length > 0 &&
-			qualifying.every((p) => {
-				const current = review.comparablePatterns.find((v) => v.id === p.id);
-				return (
-					current?.corrected &&
-					(decimalParts(current.exactNetUsdc).units >= 0n ||
-						current.count <= 1 ||
-						current.counterexamples <= 0)
-				);
-			});
-		const support =
-			entry.support &&
-			typeof entry.support === "object" &&
-			!Array.isArray(entry.support)
-				? (entry.support as Record<string, unknown>)
-				: Object.fromEntries(
-						ids
-							.filter(
-								(id): id is string =>
-									typeof id === "string" && !!review.priorPatternMembers[id],
-							)
-							.map((id) => [id, review.priorPatternMembers[id]]),
-					);
-		const lineageChanged = qualifying.some((p) => {
-			const members = support[p.id];
-			if (!Array.isArray(members)) return false;
-			const current = new Set(review.state.patternMembers?.[p.id] ?? []);
-			return members.some(
-				(member) =>
-					typeof member === "string" &&
-					member in review.state.fingerprints &&
-					!current.has(member),
+			valuations.every(
+				(v) =>
+					v &&
+					typeof v.netUsdc === "string" &&
+					(decimalParts(v.netUsdc).units >= 0n ||
+						v.count <= 1 ||
+						v.counterexamples <= 0),
 			);
-		});
+		const lineageChanged = entry.lineageChanged === true;
 		const replaced = report.verdict === "proposal" && sameCause(value);
 		const disposition = replaced
 			? "revise"
@@ -809,18 +859,7 @@ export function finishMakerReview(
 			predictionTests: matched,
 		});
 		if (disposition === "abandon") return [];
-		return [
-			{
-				...entry,
-				support,
-				patterns: oldPatterns.map((p) => {
-					const current = review.comparablePatterns.find(
-						(v) => v.id === p?.id && v.comparable,
-					);
-					return current ?? p;
-				}),
-			},
-		];
+		return [entry];
 	});
 	const queueFull =
 		report.verdict === "proposal" && !existing && pendingUnsorted.length >= 32;
@@ -828,16 +867,25 @@ export function finishMakerReview(
 		report.verdict === "proposal" &&
 		(existing || pendingUnsorted.length < 32)
 	) {
-		const replacement = {
-			...report,
-			support: Object.fromEntries(
-				report.evidenceIds
-					.filter((id) => review.state.patternMembers?.[id])
-					.map((id) => [id, review.state.patternMembers?.[id]]),
-			),
-			observationId: review.packet.observationId,
-			patterns: review.packet.patterns,
-		};
+		const replacement = assessFinding(
+			{
+				...report,
+				support: Object.fromEntries(
+					report.evidenceIds
+						.filter((id) => review.state.patternMembers?.[id])
+						.map((id) => [id, review.state.patternMembers?.[id]]),
+				),
+				supportCoverage: Object.fromEntries(
+					report.evidenceIds
+						.filter((id) => review.patternCoverage[id])
+						.map((id) => [id, review.patternCoverage[id]]),
+				),
+				observationId: review.packet.observationId,
+				patterns: review.packet.patterns,
+			},
+			review.rows,
+			review.packet.plannerDigest,
+		);
 		const index = pendingUnsorted.findIndex(sameCause);
 		if (index < 0) pendingUnsorted.push(replacement);
 		else {
@@ -852,6 +900,10 @@ export function finishMakerReview(
 			if (
 				typeof value !== "object" ||
 				!value ||
+				!("scorable" in value) ||
+				value.scorable !== true ||
+				!("valuations" in value) ||
+				!Array.isArray(value.valuations) ||
 				!("patterns" in value) ||
 				!("evidenceIds" in value) ||
 				!Array.isArray(value.patterns) ||
@@ -859,7 +911,7 @@ export function finishMakerReview(
 			)
 				return null;
 			const evidenceIds = value.evidenceIds;
-			const pattern = value.patterns.find(
+			const pattern = value.valuations.find(
 				(p: unknown) =>
 					typeof p === "object" &&
 					p !== null &&

@@ -740,6 +740,20 @@ describe("maker review v2", () => {
 			nextMeasurement: "next",
 		};
 		const initial = finishMakerReview(first, JSON.stringify(report));
+		const reorder = (v: unknown): unknown =>
+			Array.isArray(v)
+				? v.map(reorder)
+				: v && typeof v === "object"
+					? Object.fromEntries(
+							Object.entries(v)
+								.reverse()
+								.map(([k, value]) => [k, reorder(value)]),
+						)
+					: v;
+		const persisted = reorder(JSON.parse(JSON.stringify(initial.state)));
+		expect(prepareMakerReview({ ...input, previous: persisted }).kind).toBe(
+			"skip",
+		);
 		const unrelated = { causeClass: "unrelated", evidenceIds: ["other"] };
 		const noGroups = input.rows.map((r) => ({ ...r, version: null }));
 		const missing = prepareMakerReview({
@@ -753,7 +767,7 @@ describe("maker review v2", () => {
 		expect(missing.kind).toBe("gap");
 		if (missing.kind !== "gap" || !missing.state)
 			throw Error("expected persisted invalidation");
-		expect(missing.state.pending).toEqual([unrelated]);
+		expect(missing.state.pending).toMatchObject([unrelated]);
 		expect(missing.state.predictions).toEqual(initial.state.predictions);
 		expect(
 			prepareMakerReview({ ...input, previous: missing.state, rows: noGroups })
@@ -797,6 +811,11 @@ describe("maker review v2", () => {
 				observationId: "lineage-correction",
 			});
 			if (moved.kind !== "review") throw Error("expected lineage review");
+			expect(moved.packet.incumbent).toBeNull();
+			expect(moved.state.pending[0]).toMatchObject({
+				scorable: false,
+				lineageChanged: true,
+			});
 			const assessment = {
 				...report,
 				verdict: "gap",
@@ -826,13 +845,74 @@ describe("maker review v2", () => {
 		expect(result.state.lastReview).toMatchObject({
 			dispositions: [{ causeClass: "original", disposition: "abandon" }],
 		});
-		const missingPattern = { ...corrected, comparablePatterns: [] };
+		const added = prepareMakerReview({
+			...input,
+			previous: initial.state,
+			rows: [
+				{ ...row, netUsdc: "6" },
+				input.rows[1],
+				{ ...row, conditionId: "new", netUsdc: "-10" },
+			],
+			observationId: "correction-and-addition",
+		});
+		if (added.kind !== "review") throw Error("expected review");
 		expect(
 			finishMakerReview(
-				missingPattern,
+				added,
 				JSON.stringify({ ...report, verdict: "gap", causeClass: "unknown" }),
 			).state.pending,
-		).toHaveLength(1);
+		).toHaveLength(0);
+		const oldA = {
+			...row,
+			resolvedAt: "2025-12-29T00:00:00.000000Z",
+			netUsdc: "-10",
+		};
+		const newB = {
+			...input.rows[1],
+			resolvedAt: "2025-12-30T00:00:00.000000Z",
+		};
+		const baseline = prepareMakerReview({ ...input, rows: [oldA, newB] });
+		if (baseline.kind !== "review") throw Error("expected baseline");
+		const saved = finishMakerReview(baseline, JSON.stringify(report));
+		const extraAfterExpiry = {
+			...row,
+			conditionId: "new",
+			config: "other",
+			netUsdc: "-1",
+		};
+		const expiryWithAddition = prepareMakerReview({
+			...input,
+			previous: saved.state,
+			rows: [newB, extraAfterExpiry],
+			windowStart: "2025-12-30T00:00:00.000000Z",
+			observationId: "expiry",
+		});
+		if (expiryWithAddition.kind !== "review") throw Error("expected review");
+		const afterExpiry = finishMakerReview(
+			expiryWithAddition,
+			JSON.stringify({ ...report, verdict: "gap", causeClass: "unknown" }),
+		);
+		expect(afterExpiry.state.pending[0]).toMatchObject({
+			scorable: false,
+			observationId: input.observationId,
+		});
+		const afterCorrection = prepareMakerReview({
+			...input,
+			previous: afterExpiry.state,
+			rows: [{ ...newB, netUsdc: "2" }, extraAfterExpiry],
+			windowStart: "2025-12-30T00:00:00.000000Z",
+			observationId: "correction",
+		});
+		if (afterCorrection.kind !== "review") throw Error("expected correction");
+		const retained = finishMakerReview(
+			afterCorrection,
+			JSON.stringify({ ...report, verdict: "gap", causeClass: "unknown" }),
+		);
+		expect(retained.state.pending[0]).toMatchObject({
+			scorable: false,
+			observationId: input.observationId,
+			patterns: (saved.state.pending[0] as { patterns: unknown }).patterns,
+		});
 	});
 	it("refreshes a full same-cause queue and projects only bounded incumbent evidence", async () => {
 		const { prepareMakerReview, finishMakerReview } = await import("../src");
