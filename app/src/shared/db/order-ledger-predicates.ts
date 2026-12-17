@@ -89,7 +89,7 @@ const legacyMakerRefusal = sql`(
   AND NULLIF(${polyCopyTradeFills.attributes}->>'token_id','') IS NOT NULL
   AND ${polyCopyTradeFills.marketId} = 'prediction-market:polymarket:' || NULLIF(${polyCopyTradeFills.attributes}->>'condition_id','')
   AND ${polyCopyTradeFills.shares} IS NULL AND ${polyCopyTradeFills.price} IS NULL
-  AND ${polyCopyTradeFills.feesUsdc} IS NULL AND ${polyCopyTradeFills.positionLifecycle} IS NULL
+  AND ${polyCopyTradeFills.feesUsdc} IS NULL
   AND NOT (${polyCopyTradeFills.attributes} ?| ARRAY['filled_size_usdc','fill_accounting_pending',
     'final_order_observation','non_execution_proof','transaction_hash'])
 )`;
