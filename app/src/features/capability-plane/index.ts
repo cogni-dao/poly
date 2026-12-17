@@ -50,6 +50,7 @@ export {
 	type AccountReadHandler,
 	type AccountReadOutcome,
 	type AccountReadStatus,
+	AccountReadUnavailableError,
 	type ExecuteAccountReadArgs,
 	executeAccountRead,
 } from "./execute-account-read";
@@ -77,6 +78,7 @@ export {
 	makerLedgerSnapshotAccountReadHandler,
 	makerLedgerSnapshotExtra,
 } from "./maker-ledger-snapshot-handler";
+export { makerRiskExposureAccountReadHandler } from "./maker-risk-exposure-handler";
 export {
 	classifyMarketDeltasError,
 	marketDeltasAccountReadHandler,

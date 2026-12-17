@@ -228,6 +228,8 @@ export const EVENT_NAMES = {
 	POLY_QUOTE_SESSION_CANCEL_TIMING: "poly.quote_session.cancel_timing",
 	// task.1791071099 (story.5043 Task B): saved-facts capability terminal event and
 	// scheduled 1-2h production maker quant/health review loop outputs.
+	POLY_ACCOUNT_MAKER_RISK_EXPOSURE_COMPLETE:
+		"feature.poly_account.maker_risk_exposure.complete",
 	POLY_ACCOUNT_MAKER_LEDGER_SNAPSHOT_COMPLETE:
 		"feature.poly_account.maker_ledger_snapshot.complete",
 	POLY_MAKER_QUANT_REPORT: "poly.maker_quant.report",

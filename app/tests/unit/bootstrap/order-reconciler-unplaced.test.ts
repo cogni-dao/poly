@@ -4,21 +4,24 @@
 /** Recovery reads may repair accepted orders, never infer nonexecution or PLACE. */
 import { describe, expect, it, vi } from "vitest";
 import type { OrderReconcilerDeps } from "@/bootstrap/jobs/order-reconciler.job";
-import { ORDER_RECONCILER_METRICS, runReconcileOnce } from "@/bootstrap/jobs/order-reconciler.job";
+import {
+	ORDER_RECONCILER_METRICS,
+	runReconcileOnce,
+} from "@/bootstrap/jobs/order-reconciler.job";
 import type { LedgerRow } from "@/features/trading/order-ledger.types";
 
 const NOW = new Date("2026-10-16T00:00:00Z");
 function row(overrides: Partial<LedgerRow> = {}): LedgerRow {
-  return {
+	return {
 		target_id: "target",
 		fill_id: "fill",
 		observed_at: NOW,
-    client_order_id: "coid-1",
-    billing_account_id: "acct-1",
-    order_id: null,
-    status: "pending",
+		client_order_id: "coid-1",
+		billing_account_id: "acct-1",
+		order_id: null,
+		status: "pending",
 		position_lifecycle: null,
-    mode: "live",
+		mode: "live",
 		created_at: new Date("2020-01-01"),
 		updated_at: new Date("2020-01-01"),
 		synced_at: null,
@@ -66,8 +69,8 @@ function receipt(overrides: Record<string, unknown> = {}) {
 		total_shares: 4,
 		submitted_at: NOW.toISOString(),
 		attributes: { realizedFillSource: "clob_associated_trades" },
-    ...overrides,
-  };
+		...overrides,
+	};
 }
 
 describe("read-only conservative order recovery", () => {
@@ -75,9 +78,9 @@ describe("read-only conservative order recovery", () => {
 		"never terminalizes old unknown-ID %s execution",
 		async (mode) => {
 			const h = harness([row({ mode })]);
-    await runReconcileOnce(h.deps);
-    expect(h.updateStatus).not.toHaveBeenCalled();
-    expect(h.getOrder).not.toHaveBeenCalled();
+			await runReconcileOnce(h.deps);
+			expect(h.updateStatus).not.toHaveBeenCalled();
+			expect(h.getOrder).not.toHaveBeenCalled();
 			expect(h.markSynced).toHaveBeenCalledWith([]);
 			expect(h.markReconcileAttempted).toHaveBeenCalledWith(["coid-1"]);
 			expect(h.place).not.toHaveBeenCalled();
@@ -88,11 +91,11 @@ describe("read-only conservative order recovery", () => {
 			[row({ order_id: "venue-1" })],
 			vi.fn(async () => ({ status: "not_found" })),
 		);
-    await runReconcileOnce(h.deps);
-    expect(h.updateStatus).not.toHaveBeenCalled();
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus).not.toHaveBeenCalled();
 		expect(h.markSynced).toHaveBeenCalledWith(["coid-1"]);
 		expect(h.markReconcileAttempted).toHaveBeenCalledWith(["coid-1"]);
-  });
+	});
 	it.each(["error", "partial"] as const)(
 		"repairs %s from an exact authenticated order read",
 		async (status) => {
@@ -100,11 +103,11 @@ describe("read-only conservative order recovery", () => {
 				[row({ order_id: "venue-1", status, mode: "paper" })],
 				vi.fn(async () => ({ found: receipt() })),
 			);
-    await runReconcileOnce(h.deps);
+			await runReconcileOnce(h.deps);
 			expect(h.getOrder).toHaveBeenCalledWith("acct-1", "venue-1", "paper");
 			expect(h.updateStatus).toHaveBeenCalledWith(
 				expect.objectContaining({
-      client_order_id: "coid-1",
+					client_order_id: "coid-1",
 					order_id: "venue-1",
 					status: "filled",
 					filled_size_usdc: 2,
@@ -179,114 +182,143 @@ describe("read-only conservative order recovery", () => {
 			}),
 		);
 	});
-  it.each([
-    ["live", "clob_associated_trades"],
-    ["paper", undefined],
-    ["paper", "paper_order_receipt"],
-  ] as const)("keeps %s source=%s cost regression unresolved until coherent proof", async (mode, source) => {
-    const prior = row({
-      mode,
-			order_id: "venue-1",
-			status: "partial",
-			executed_shares: 10,
-			attributes: {
-				size_usdc: 8,
-				filled_size_usdc: 8,
-        submitted_at: NOW.toISOString(),
-        ...(source ? { realized_fill_source: source } : {}),
-			},
-		});
-		const get = vi
-			.fn()
-			.mockResolvedValueOnce({
-				found: receipt({
-					status: "canceled",
-					total_shares: 12,
-					fill_price: 0.5,
-					filled_size_usdc: 6,
-          attributes: mode === "paper" ? { sizeMatched: 12 } : { realizedFillSource: "clob_associated_trades", sizeMatched: 12 },
+	it.each([
+		["live", "clob_associated_trades"],
+		["paper", undefined],
+		["paper", "paper_order_receipt"],
+	] as const)(
+		"keeps %s source=%s cost regression unresolved until coherent proof",
+		async (mode, source) => {
+			const prior = row({
+				mode,
+				order_id: "venue-1",
+				status: "partial",
+				executed_shares: 10,
+				attributes: {
+					size_usdc: 8,
+					filled_size_usdc: 8,
+					submitted_at: NOW.toISOString(),
+					...(source ? { realized_fill_source: source } : {}),
+				},
+			});
+			const get = vi
+				.fn()
+				.mockResolvedValueOnce({
+					found: receipt({
+						status: "canceled",
+						total_shares: 12,
+						fill_price: 0.5,
+						filled_size_usdc: 6,
+						attributes:
+							mode === "paper"
+								? { sizeMatched: 12 }
+								: {
+										realizedFillSource: "clob_associated_trades",
+										sizeMatched: 12,
+									},
+					}),
+				})
+				.mockResolvedValueOnce({
+					found: receipt({
+						status: "canceled",
+						total_shares: 12,
+						fill_price: 0.75,
+						filled_size_usdc: 9,
+						attributes:
+							mode === "paper"
+								? { sizeMatched: 12 }
+								: {
+										realizedFillSource: "clob_associated_trades",
+										sizeMatched: 12,
+									},
+					}),
+				});
+			const before = structuredClone(prior);
+			const h = harness([prior], get);
+			await runReconcileOnce(h.deps);
+			expect(h.updateStatus).not.toHaveBeenCalled();
+			expect(prior).toEqual(before);
+			expect(h.deps.logger.error).toHaveBeenCalledWith(
+				expect.objectContaining({
+					errorCode: "verified_cumulative_cost_regression",
+					reconcile_stage: "validate_cumulative_cost",
 				}),
-			})
-			.mockResolvedValueOnce({
-				found: receipt({
-					status: "canceled",
+				expect.any(String),
+			);
+			expect(h.markSynced).toHaveBeenCalledWith(["coid-1"]);
+			expect(h.markReconcileAttempted).toHaveBeenCalledWith(["coid-1"]);
+			await runReconcileOnce(h.deps);
+			expect(h.updateStatus).toHaveBeenCalledOnce();
+			expect(h.updateStatus).toHaveBeenCalledWith(
+				expect.objectContaining({
 					total_shares: 12,
 					fill_price: 0.75,
 					filled_size_usdc: 9,
-          attributes: mode === "paper" ? { sizeMatched: 12 } : { realizedFillSource: "clob_associated_trades", sizeMatched: 12 },
+					realized_fill_source:
+						mode === "paper" ? "paper_order_receipt" : "clob_associated_trades",
+					final_order_observation: expect.objectContaining({
+						filled_size_usdc: 9,
+					}),
 				}),
-			});
-		const before = structuredClone(prior);
-		const h = harness([prior], get);
-		await runReconcileOnce(h.deps);
-		expect(h.updateStatus).not.toHaveBeenCalled();
-    expect(prior).toEqual(before);
-    expect(h.deps.logger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ errorCode: "verified_cumulative_cost_regression", reconcile_stage: "validate_cumulative_cost" }),
-      expect.any(String),
-    );
-		expect(h.markSynced).toHaveBeenCalledWith(["coid-1"]);
-		expect(h.markReconcileAttempted).toHaveBeenCalledWith(["coid-1"]);
-		await runReconcileOnce(h.deps);
-		expect(h.updateStatus).toHaveBeenCalledOnce();
-		expect(h.updateStatus).toHaveBeenCalledWith(
-			expect.objectContaining({
-				total_shares: 12,
-				fill_price: 0.75,
-				filled_size_usdc: 9,
-        realized_fill_source: mode === "paper" ? "paper_order_receipt" : "clob_associated_trades",
-				final_order_observation: expect.objectContaining({
-					filled_size_usdc: 9,
-				}),
-			}),
-		);
-		expect(h.place).not.toHaveBeenCalled();
-	});
+			);
+			expect(h.place).not.toHaveBeenCalled();
+		},
+	);
 
-  it.each([
-    ["live", "estimated"],
-    ["paper", "estimated"],
-    ["paper", "data_api_activity_position"],
-  ] as const)("allows authoritative %s receipts to replace %s", async (mode, source) => {
-		const h = harness(
-			[
-				row({
-          mode,
-					order_id: "venue-1",
-					status: "partial",
-					executed_shares: 10,
-					attributes: {
-						size_usdc: 8,
-						filled_size_usdc: 8,
-						realized_fill_source: source,
-            submitted_at: NOW.toISOString(),
-					},
-				}),
-			],
-			vi.fn(async () => ({
-				found: receipt({
-					status: "canceled",
+	it.each([
+		["live", "estimated"],
+		["paper", "estimated"],
+		["paper", "data_api_activity_position"],
+	] as const)(
+		"allows authoritative %s receipts to replace %s",
+		async (mode, source) => {
+			const h = harness(
+				[
+					row({
+						mode,
+						order_id: "venue-1",
+						status: "partial",
+						executed_shares: 10,
+						attributes: {
+							size_usdc: 8,
+							filled_size_usdc: 8,
+							realized_fill_source: source,
+							submitted_at: NOW.toISOString(),
+						},
+					}),
+				],
+				vi.fn(async () => ({
+					found: receipt({
+						status: "canceled",
+						total_shares: 12,
+						fill_price: 0.5,
+						filled_size_usdc: 6,
+						attributes:
+							mode === "paper"
+								? { sizeMatched: 12 }
+								: {
+										realizedFillSource: "clob_associated_trades",
+										sizeMatched: 12,
+									},
+					}),
+				})),
+			);
+			await runReconcileOnce(h.deps);
+			expect(h.updateStatus).toHaveBeenCalledWith(
+				expect.objectContaining({
 					total_shares: 12,
 					fill_price: 0.5,
 					filled_size_usdc: 6,
-          attributes: mode === "paper" ? { sizeMatched: 12 } : { realizedFillSource: "clob_associated_trades", sizeMatched: 12 },
+					realized_fill_source:
+						mode === "paper" ? "paper_order_receipt" : "clob_associated_trades",
+					final_order_observation: expect.objectContaining({
+						filled_size_usdc: 6,
+					}),
 				}),
-			})),
-		);
-		await runReconcileOnce(h.deps);
-		expect(h.updateStatus).toHaveBeenCalledWith(
-			expect.objectContaining({
-				total_shares: 12,
-				fill_price: 0.5,
-				filled_size_usdc: 6,
-        realized_fill_source: mode === "paper" ? "paper_order_receipt" : "clob_associated_trades",
-				final_order_observation: expect.objectContaining({
-					filled_size_usdc: 6,
-				}),
-			}),
-		);
-		expect(h.place).not.toHaveBeenCalled();
-	});
+			);
+			expect(h.place).not.toHaveBeenCalled();
+		},
+	);
 
 	it("rotates thrown reads and continues independent rows, without fabricating freshness", async () => {
 		const get = vi
@@ -299,7 +331,7 @@ describe("read-only conservative order recovery", () => {
 				row({
 					client_order_id: "coid-2",
 					order_id: "venue-2",
-      status: "error",
+					status: "error",
 				}),
 			],
 			get,
@@ -318,149 +350,305 @@ describe("read-only conservative order recovery", () => {
 		await runReconcileOnce(h.deps);
 		expect(h.updateStatus).not.toHaveBeenCalled();
 		expect(h.markReconcileAttempted).toHaveBeenCalled();
-    });
-  });
-
+	});
+});
 
 describe("known-order failure boundary diagnostics", () => {
-  const sentinel = "SQL_PARAMS_SECRET_SENTINEL";
-  function databaseFailure(code: string) {
-    return new Error(sentinel, {
-      cause: Object.assign(new Error(sentinel), { name: "PostgresError", code }),
-    });
-  }
+	const sentinel = "SQL_PARAMS_SECRET_SENTINEL";
+	function databaseFailure(code: string) {
+		return new Error(sentinel, {
+			cause: Object.assign(new Error(sentinel), {
+				name: "PostgresError",
+				code,
+			}),
+		});
+	}
 
-  it.each(["live", "paper", "unexpected"] as const)(
-    "correlates nested read failures without changing %s dispatch or freshness",
-    async (mode) => {
-      const first = row({ order_id: "venue-1", mode: mode as LedgerRow["mode"] });
-      const before = structuredClone(first);
-      const h = harness([
-        first,
-        row({ client_order_id: "coid-2", order_id: "venue-2" }),
-      ], vi.fn().mockRejectedValueOnce(databaseFailure("53300"))
-        .mockResolvedValueOnce({ found: receipt({ order_id: "venue-2" }) }));
-      await runReconcileOnce(h.deps);
-      expect(h.getOrder).toHaveBeenNthCalledWith(1, "acct-1", "venue-1", mode);
-      expect(h.leaf.error).toHaveBeenCalledWith({
-        event: "poly.mirror.reconcile.tick_error",
-        errorCode: "reconcile_row_error",
-        client_order_id: "coid-1", order_id: "venue-1",
-        billing_account_id: "acct-1", mode: mode === "unexpected" ? "unknown" : mode,
-        reconcile_stage: "executor_order_read",
-        err_class: "Error", err_code: undefined,
-        cause_class: "PostgresError", cause_code: "53300",
-      }, "reconciler: row processing failed");
-      expect(JSON.stringify(h.leaf.error.mock.calls)).not.toContain(sentinel);
-      expect(first).toEqual(before);
-      expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ client_order_id: "coid-2" }));
-      expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith(["coid-1", "coid-2"]);
-      expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["coid-2"]);
-      expect(h.place).not.toHaveBeenCalled();
-    },
-  );
+	it.each(["live", "paper", "unexpected"] as const)(
+		"correlates nested read failures without changing %s dispatch or freshness",
+		async (mode) => {
+			const first = row({
+				order_id: "venue-1",
+				mode: mode as LedgerRow["mode"],
+			});
+			const before = structuredClone(first);
+			const h = harness(
+				[first, row({ client_order_id: "coid-2", order_id: "venue-2" })],
+				vi
+					.fn()
+					.mockRejectedValueOnce(databaseFailure("53300"))
+					.mockResolvedValueOnce({ found: receipt({ order_id: "venue-2" }) }),
+			);
+			await runReconcileOnce(h.deps);
+			expect(h.getOrder).toHaveBeenNthCalledWith(1, "acct-1", "venue-1", mode);
+			expect(h.leaf.error).toHaveBeenCalledWith(
+				{
+					event: "poly.mirror.reconcile.tick_error",
+					errorCode: "reconcile_row_error",
+					client_order_id: "coid-1",
+					order_id: "venue-1",
+					billing_account_id: "acct-1",
+					mode: mode === "unexpected" ? "unknown" : mode,
+					reconcile_stage: "executor_order_read",
+					err_class: "Error",
+					err_code: undefined,
+					cause_class: "PostgresError",
+					cause_code: "53300",
+				},
+				"reconciler: row processing failed",
+			);
+			expect(JSON.stringify(h.leaf.error.mock.calls)).not.toContain(sentinel);
+			expect(first).toEqual(before);
+			expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ client_order_id: "coid-2" }),
+			);
+			expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith([
+				"coid-1",
+				"coid-2",
+			]);
+			expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["coid-2"]);
+			expect(h.place).not.toHaveBeenCalled();
+		},
+	);
 
-  it.each([null, { found: receipt({ order_id: "wrong" }) }])(
-    "classifies invalid response %s and continues later rows", async (invalid) => {
-      const h = harness([
-        row({ order_id: "venue-1" }),
-        row({ client_order_id: "coid-2", order_id: "venue-2" }),
-      ], vi.fn().mockResolvedValueOnce(invalid)
-        .mockResolvedValueOnce({ found: receipt({ order_id: "venue-2" }) }));
-      await runReconcileOnce(h.deps);
-      expect(h.leaf.error).toHaveBeenCalledWith(expect.objectContaining({
-        reconcile_stage: "validate_order_response", errorCode: "reconcile_row_error",
-      }), "reconciler: row processing failed");
-      expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ client_order_id: "coid-2" }));
-      expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["coid-2"]);
-      expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith(["coid-1", "coid-2"]);
-      expect(h.place).not.toHaveBeenCalled();
-    },
-  );
+	it.each([null, { found: receipt({ order_id: "wrong" }) }])(
+		"classifies invalid response %s and continues later rows",
+		async (invalid) => {
+			const h = harness(
+				[
+					row({ order_id: "venue-1" }),
+					row({ client_order_id: "coid-2", order_id: "venue-2" }),
+				],
+				vi
+					.fn()
+					.mockResolvedValueOnce(invalid)
+					.mockResolvedValueOnce({ found: receipt({ order_id: "venue-2" }) }),
+			);
+			await runReconcileOnce(h.deps);
+			expect(h.leaf.error).toHaveBeenCalledWith(
+				expect.objectContaining({
+					reconcile_stage: "validate_order_response",
+					errorCode: "reconcile_row_error",
+				}),
+				"reconciler: row processing failed",
+			);
+			expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ client_order_id: "coid-2" }),
+			);
+			expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["coid-2"]);
+			expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith([
+				"coid-1",
+				"coid-2",
+			]);
+			expect(h.place).not.toHaveBeenCalled();
+		},
+	);
 
-  it.each([
-    "prepare_status_update", "persist_status", "notify_order_changed",
-    "record_update_metric", "log_status_updated",
-  ] as const)("reports %s while preserving committed writes and continuation", async (stage) => {
-    const first = row({ order_id: "venue-1", mode: "paper" });
-    const before = structuredClone(first);
-    const h = harness([first, row({ client_order_id: "coid-2", order_id: "venue-2" })],
-      vi.fn().mockResolvedValueOnce({ found: receipt() })
-        .mockResolvedValueOnce({ found: receipt({ order_id: "venue-2" }) }));
-    const committed: string[] = [];
-    h.updateStatus.mockImplementation(async (...args: unknown[]) => {
-      committed.push((args[0] as { client_order_id: string }).client_order_id);
-    });
-    const callback = vi.fn();
-    h.deps.onOrderChanged = callback;
-    const fail = () => { throw databaseFailure("23514"); };
-    if (stage === "prepare_status_update") h.deps.clock = vi.fn().mockImplementationOnce(fail).mockReturnValue(NOW);
-    if (stage === "persist_status") h.updateStatus.mockRejectedValueOnce(databaseFailure("23514"));
-    if (stage === "notify_order_changed") callback.mockImplementationOnce(fail);
-    if (stage === "record_update_metric") vi.mocked(h.deps.metrics.incr).mockImplementationOnce(fail);
-    if (stage === "log_status_updated") h.leaf.info.mockImplementationOnce(fail);
-    await runReconcileOnce(h.deps);
-    const postWrite = stage !== "prepare_status_update" && stage !== "persist_status";
-    expect(committed).toEqual(postWrite ? ["coid-1", "coid-2"] : ["coid-2"]);
-    expect(h.updateStatus).toHaveBeenCalledTimes(stage === "prepare_status_update" ? 1 : 2);
-    expect(callback).toHaveBeenCalledTimes(postWrite ? 2 : 1);
-    if (!postWrite) expect(callback).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ client_order_id: "coid-2" }), { status: "filled" });
-    expect(h.leaf.error).toHaveBeenCalledExactlyOnceWith({
-      event: "poly.mirror.reconcile.tick_error", errorCode: "reconcile_row_error",
-      client_order_id: "coid-1", order_id: "venue-1", billing_account_id: "acct-1", mode: "paper",
-      reconcile_stage: stage, err_class: "Error", err_code: undefined,
-      cause_class: "PostgresError", cause_code: "23514",
-    }, "reconciler: row processing failed");
-    expect(JSON.stringify(h.leaf.error.mock.calls)).not.toContain(sentinel);
-    expect(first).toEqual(before);
-    expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith(["coid-1", "coid-2"]);
-    expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["coid-1", "coid-2"]);
-    expect(h.place).not.toHaveBeenCalled();
-    expect(h.deps.metrics.incr).toHaveBeenCalledWith(ORDER_RECONCILER_METRICS.errorsTotal, {});
-  });
+	it.each([
+		"prepare_status_update",
+		"persist_status",
+		"notify_order_changed",
+		"record_update_metric",
+		"log_status_updated",
+	] as const)(
+		"reports %s while preserving committed writes and continuation",
+		async (stage) => {
+			const first = row({ order_id: "venue-1", mode: "paper" });
+			const before = structuredClone(first);
+			const firstReceipt = receipt();
+			const h = harness(
+				[first, row({ client_order_id: "coid-2", order_id: "venue-2" })],
+				vi
+					.fn()
+					.mockResolvedValueOnce({ found: firstReceipt })
+					.mockResolvedValueOnce({ found: receipt({ order_id: "venue-2" }) }),
+			);
+			const committed: string[] = [];
+			h.updateStatus.mockImplementation(async (...args: unknown[]) => {
+				committed.push(
+					(args[0] as { client_order_id: string }).client_order_id,
+				);
+			});
+			const callback = vi.fn();
+			h.deps.onOrderChanged = callback;
+			const fail = () => {
+				throw databaseFailure("23514");
+			};
+			if (stage === "prepare_status_update")
+				Object.defineProperty(firstReceipt, "status", { get: fail });
+			if (stage === "persist_status")
+				h.updateStatus.mockRejectedValueOnce(databaseFailure("23514"));
+			if (stage === "notify_order_changed")
+				callback.mockImplementationOnce(fail);
+			if (stage === "record_update_metric")
+				vi.mocked(h.deps.metrics.incr).mockImplementationOnce(fail);
+			if (stage === "log_status_updated")
+				h.leaf.info.mockImplementationOnce(fail);
+			await runReconcileOnce(h.deps);
+			const postWrite =
+				stage !== "prepare_status_update" && stage !== "persist_status";
+			expect(committed).toEqual(postWrite ? ["coid-1", "coid-2"] : ["coid-2"]);
+			expect(h.updateStatus).toHaveBeenCalledTimes(
+				stage === "prepare_status_update" ? 1 : 2,
+			);
+			expect(callback).toHaveBeenCalledTimes(postWrite ? 2 : 1);
+			if (!postWrite)
+				expect(callback).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining({ client_order_id: "coid-2" }),
+					{ status: "filled" },
+				);
+			expect(h.leaf.error).toHaveBeenCalledExactlyOnceWith(
+				{
+					event: "poly.mirror.reconcile.tick_error",
+					errorCode: "reconcile_row_error",
+					client_order_id: "coid-1",
+					order_id: "venue-1",
+					billing_account_id: "acct-1",
+					mode: "paper",
+					reconcile_stage: stage,
+					err_class: "Error",
+					err_code: undefined,
+					cause_class: "PostgresError",
+					cause_code: "23514",
+				},
+				"reconciler: row processing failed",
+			);
+			expect(JSON.stringify(h.leaf.error.mock.calls)).not.toContain(sentinel);
+			expect(first).toEqual(before);
+			expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith([
+				"coid-1",
+				"coid-2",
+			]);
+			expect(h.markSynced).toHaveBeenCalledExactlyOnceWith([
+				"coid-1",
+				"coid-2",
+			]);
+			expect(h.place).not.toHaveBeenCalled();
+			expect(h.deps.metrics.incr).toHaveBeenCalledWith(
+				ORDER_RECONCILER_METRICS.errorsTotal,
+				{},
+			);
+		},
+	);
 
-  describe("bug.5050 account gate", () => {
-    const noWallet = () =>
-      Object.assign(new Error("no active trading wallet for billingAccountId=acct-1"), {
-        name: "PolyTradeExecutorError", code: "not_authorized", reason: "no_connection",
-      });
+	it("isolates a pre-read clock failure and continues without exposing the sentinel", async () => {
+		const first = row({ order_id: "venue-1", mode: "paper" });
+		const before = structuredClone(first);
+		const h = harness(
+			[first, row({ client_order_id: "coid-2", order_id: "venue-2" })],
+			vi.fn().mockResolvedValue({ found: receipt({ order_id: "venue-2" }) }),
+		);
+		h.deps.clock = vi
+			.fn()
+			.mockImplementationOnce(() => {
+				throw databaseFailure("23514");
+			})
+			.mockReturnValue(NOW);
+		await runReconcileOnce(h.deps);
+		expect(h.leaf.error).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				client_order_id: "coid-1",
+				reconcile_stage: "executor_order_read",
+				err_class: "Error",
+				cause_class: "PostgresError",
+				cause_code: "23514",
+			}),
+			"reconciler: row processing failed",
+		);
+		expect(JSON.stringify(h.leaf.error.mock.calls)).not.toContain(sentinel);
+		expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ client_order_id: "coid-2" }),
+		);
+		expect(h.getOrder).toHaveBeenCalledExactlyOnceWith(
+			"acct-1",
+			"venue-2",
+			"live",
+		);
+		expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["coid-2"]);
+		expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith([
+			"coid-1",
+			"coid-2",
+		]);
+		expect(first).toEqual(before);
+		expect(h.place).not.toHaveBeenCalled();
+	});
 
-    it("logs one account_unavailable line and zero row errors for a wallet-less account", async () => {
-      const get = vi.fn(async (acct: string, orderId: string) => {
-        if (acct === "acct-1") throw noWallet();
-        return { found: receipt({ order_id: orderId }) };
-      });
-      const h = harness([
-        row({ client_order_id: "a1", order_id: "v1" }),
-        row({ client_order_id: "a2", order_id: "v2" }),
-        row({ client_order_id: "a3", order_id: "v3" }),
-        row({ client_order_id: "b1", order_id: "v4", billing_account_id: "acct-2" }),
-      ], get);
-      await runReconcileOnce(h.deps);
-      expect(h.leaf.error).not.toHaveBeenCalled();
-      expect(h.leaf.warn).toHaveBeenCalledExactlyOnceWith({
-        event: "poly.mirror.reconcile.account_unavailable",
-        billing_account_id: "acct-1", mode: "live", reason: "no_connection", row_count: 3,
-      }, expect.any(String));
-      // Executor probed once for the wallet-less account; healthy account still reconciled.
-      expect(get.mock.calls.filter(([a]) => a === "acct-1")).toHaveLength(1);
-      expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ client_order_id: "b1" }));
-      expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["b1"]);
-      expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith(["a1", "a2", "a3", "b1"]);
-      expect(h.place).not.toHaveBeenCalled();
-    });
+	describe("bug.5050 account gate", () => {
+		const noWallet = () =>
+			Object.assign(
+				new Error("no active trading wallet for billingAccountId=acct-1"),
+				{
+					name: "PolyTradeExecutorError",
+					code: "not_authorized",
+					reason: "no_connection",
+				},
+			);
 
-    it("keeps healthy accounts silent and still logs per-row errors with the executor reason", async () => {
-      const denied = Object.assign(new Error("denied"), {
-        name: "PolyTradeExecutorError", code: "not_authorized", reason: "trading_not_ready",
-      });
-      const h = harness([row({ order_id: "venue-1" })], vi.fn().mockRejectedValueOnce(denied));
-      await runReconcileOnce(h.deps);
-      expect(h.leaf.warn).not.toHaveBeenCalled();
-      expect(h.leaf.error).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        errorCode: "reconcile_row_error", err_code: "not_authorized", err_reason: "trading_not_ready",
-      }), "reconciler: row processing failed");
-    });
-  });
+		it("logs one account_unavailable line and zero row errors for a wallet-less account", async () => {
+			const get = vi.fn(async (acct: string, orderId: string) => {
+				if (acct === "acct-1") throw noWallet();
+				return { found: receipt({ order_id: orderId }) };
+			});
+			const h = harness(
+				[
+					row({ client_order_id: "a1", order_id: "v1" }),
+					row({ client_order_id: "a2", order_id: "v2" }),
+					row({ client_order_id: "a3", order_id: "v3" }),
+					row({
+						client_order_id: "b1",
+						order_id: "v4",
+						billing_account_id: "acct-2",
+					}),
+				],
+				get,
+			);
+			await runReconcileOnce(h.deps);
+			expect(h.leaf.error).not.toHaveBeenCalled();
+			expect(h.leaf.warn).toHaveBeenCalledExactlyOnceWith(
+				{
+					event: "poly.mirror.reconcile.account_unavailable",
+					billing_account_id: "acct-1",
+					mode: "live",
+					reason: "no_connection",
+					row_count: 3,
+				},
+				expect.any(String),
+			);
+			// Executor probed once for the wallet-less account; healthy account still reconciled.
+			expect(get.mock.calls.filter(([a]) => a === "acct-1")).toHaveLength(1);
+			expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ client_order_id: "b1" }),
+			);
+			expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["b1"]);
+			expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith([
+				"a1",
+				"a2",
+				"a3",
+				"b1",
+			]);
+			expect(h.place).not.toHaveBeenCalled();
+		});
+
+		it("keeps healthy accounts silent and still logs per-row errors with the executor reason", async () => {
+			const denied = Object.assign(new Error("denied"), {
+				name: "PolyTradeExecutorError",
+				code: "not_authorized",
+				reason: "trading_not_ready",
+			});
+			const h = harness(
+				[row({ order_id: "venue-1" })],
+				vi.fn().mockRejectedValueOnce(denied),
+			);
+			await runReconcileOnce(h.deps);
+			expect(h.leaf.warn).not.toHaveBeenCalled();
+			expect(h.leaf.error).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					errorCode: "reconcile_row_error",
+					err_code: "not_authorized",
+					err_reason: "trading_not_ready",
+				}),
+				"reconciler: row processing failed",
+			);
+		});
+	});
 });

@@ -103,6 +103,10 @@ const DISCOVERY_NAMES: Record<
 		action: "readAlgorithmNetPnl",
 		endpoint: "algorithmNetPnl",
 	},
+	"poly.account.maker-risk-exposure.v1": {
+		action: "readMakerRiskExposure",
+		endpoint: "makerRiskExposure",
+	},
 	// story.5043 Task B — saved live maker fill legs, open orders, outcomes, and telemetry.
 	"poly.account.maker-ledger-snapshot.v1": {
 		action: "readMakerLedgerSnapshot",

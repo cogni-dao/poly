@@ -22,162 +22,200 @@
 import type { OrderReceipt } from "@cogni/poly-market-provider";
 
 import type {
-  LedgerPositionLifecycle,
-  LedgerRow,
-  LedgerStatus,
-  UpdateStatusInput,
-  VenueTradeHistoryFinalObservation,
+	LedgerPositionLifecycle,
+	LedgerRow,
+	LedgerStatus,
+	UpdateStatusInput,
+	VenueTradeHistoryFinalObservation,
 } from "./order-ledger.types";
 
 export const RESTING_LEDGER_STATUSES = [
-  "pending",
-  "open",
-  "partial",
+	"pending",
+	"open",
+	"partial",
 ] as const satisfies readonly LedgerStatus[];
 
 export const POSITION_LEDGER_STATUSES = [
-  "open",
-  "filled",
-  "partial",
+	"open",
+	"filled",
+	"partial",
 ] as const satisfies readonly LedgerStatus[];
 
 export const TERMINAL_LEDGER_POSITION_LIFECYCLES = [
-  "closed",
-  "redeemed",
-  "loser",
-  "dust",
-  "abandoned",
+	"closed",
+	"redeemed",
+	"loser",
+	"dust",
+	"abandoned",
 ] as const satisfies readonly LedgerPositionLifecycle[];
 
 const positionStatuses = new Set<LedgerStatus>(POSITION_LEDGER_STATUSES);
-const terminalPositionLifecycles = new Set<LedgerPositionLifecycle>(TERMINAL_LEDGER_POSITION_LIFECYCLES);
+const terminalPositionLifecycles = new Set<LedgerPositionLifecycle>(
+	TERMINAL_LEDGER_POSITION_LIFECYCLES,
+);
 
 export function readLedgerString(row: LedgerRow, key: string): string {
-  const value = row.attributes?.[key];
-  return typeof value === "string" ? value : "";
+	const value = row.attributes?.[key];
+	return typeof value === "string" ? value : "";
 }
 
 export function readLedgerNullableString(
-  row: LedgerRow,
+	row: LedgerRow,
 	key: string,
 ): string | null {
-  const value = readLedgerString(row, key);
-  return value.length > 0 ? value : null;
+	const value = readLedgerString(row, key);
+	return value.length > 0 ? value : null;
 }
 
 export function readLedgerNumber(row: LedgerRow, key: string): number {
-  const value = row.attributes?.[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+	const value = row.attributes?.[key];
+	return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
 export function isLedgerPositionClosed(row: LedgerRow): boolean {
-  return (
-    row.position_lifecycle !== null &&
-    terminalPositionLifecycles.has(row.position_lifecycle)
-  );
+	return (
+		row.position_lifecycle !== null &&
+		terminalPositionLifecycles.has(row.position_lifecycle)
+	);
 }
 
 export function readLedgerPositionLifecycle(
 	row: LedgerRow,
 ): LedgerPositionLifecycle | null {
-  return row.position_lifecycle;
+	return row.position_lifecycle;
+}
+
+/** Match pendingFillAccounting SQL: even malformed non-null markers retain ownership. */
+function hasPendingFillAccounting(row: Pick<LedgerRow, "attributes">): boolean {
+	return (
+		row.attributes?.fill_accounting_pending !== undefined &&
+		row.attributes.fill_accounting_pending !== null
+	);
 }
 
 /** An unresolved request survives every holding lifecycle transition. */
 export function isLedgerRestingOrder(row: LedgerRow): boolean {
-  if (ledgerNonExecutionProven(row)) return false;
-  if (row.status === "filled") return false;
-  if (row.status === "canceled") return ledgerFinalCancellationUsdc(row) === null;
-  return true;
+	if (hasPendingFillAccounting(row)) return true;
+	if (ledgerNonExecutionProven(row)) return false;
+	if (row.status === "filled") return false;
+	if (row.status === "canceled")
+		return ledgerFinalCancellationUsdc(row) === null;
+	return true;
 }
 
 export function isLedgerPositionStatus(row: LedgerRow): boolean {
-  return positionStatuses.has(row.status);
+	return positionStatuses.has(row.status);
 }
 
 export function ledgerExecutedUsdc(row: LedgerRow): number {
-  const filled = readLedgerNumber(row, "filled_size_usdc");
-  if (filled > 0) return filled;
-  if (row.status === "filled" || row.status === "partial") {
-    return readLedgerNumber(row, "size_usdc");
-  }
-  return 0;
+	const filled = readLedgerNumber(row, "filled_size_usdc");
+	if (filled > 0) return filled;
+	if (row.status === "filled" || row.status === "partial") {
+		return readLedgerNumber(row, "size_usdc");
+	}
+	return 0;
 }
 
 export function ledgerCurrentValue(row: LedgerRow): number {
-  if (isLedgerPositionClosed(row)) return 0;
-  return ledgerExecutedUsdc(row);
+	if (isLedgerPositionClosed(row)) return 0;
+	return ledgerExecutedUsdc(row);
 }
 
 export function ledgerRemainingUsdc(row: LedgerRow): number {
-  return Math.max(
-    0,
-    readLedgerNumber(row, "size_usdc") -
+	return Math.max(
+		0,
+		readLedgerNumber(row, "size_usdc") -
 			readLedgerNumber(row, "filled_size_usdc"),
-  );
+	);
 }
 
 export function ledgerHasPositionExposure(row: LedgerRow): boolean {
-  return ledgerCurrentValue(row) > 0;
+	return ledgerCurrentValue(row) > 0;
 }
 
 export function shouldCountLedgerTrade(row: LedgerRow): boolean {
-  if (row.status === "pending" || row.status === "open") {
-    return ledgerExecutedUsdc(row) > 0;
-  }
-  return ledgerExecutedUsdc(row) > 0;
+	if (row.status === "pending" || row.status === "open") {
+		return ledgerExecutedUsdc(row) > 0;
+	}
+	return ledgerExecutedUsdc(row) > 0;
 }
 
 export function shouldCountLedgerMarketIntent(row: LedgerRow): boolean {
-  return isLedgerRestingOrder(row) || !isLedgerPositionClosed(row);
+	return isLedgerRestingOrder(row) || !isLedgerPositionClosed(row);
 }
 
 function reservationNumber(value: unknown, fallback?: number): number {
-  if (value === undefined || value === null) return fallback ?? Number.POSITIVE_INFINITY;
-  if ((typeof value !== "number" && typeof value !== "string") ||
-      (typeof value === "string" && value.trim() === "")) return Number.POSITIVE_INFINITY;
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? n : Number.POSITIVE_INFINITY;
+	if (value === undefined || value === null)
+		return fallback ?? Number.POSITIVE_INFINITY;
+	if (
+		(typeof value !== "number" && typeof value !== "string") ||
+		(typeof value === "string" && value.trim() === "")
+	)
+		return Number.POSITIVE_INFINITY;
+	const n = Number(value);
+	return Number.isFinite(n) && n >= 0 ? n : Number.POSITIVE_INFINITY;
 }
 
 function ledgerNonExecutionProven(row: LedgerRow): boolean {
-  const proof = row.attributes?.non_execution_proof as Record<string, unknown> | undefined;
-  return !row.order_id && !(row.executed_shares !== undefined &&
-      (!Number.isFinite(row.executed_shares) || row.executed_shares > 0)) &&
-    reservationNumber(row.attributes?.filled_size_usdc, 0) === 0 &&
-    ["pending", "error", "canceled"].includes(row.status) && !!proof &&
-    ["executor_authorize_denied", "pre_dispatch_retirement", "venue_explicit_rejection"].includes(String(proof.source)) &&
-    typeof proof.observed_at === "string" && proof.observed_at.length > 0 &&
-    typeof proof.reason === "string" && proof.reason.length > 0;
+	if (hasPendingFillAccounting(row)) return false;
+	const proof = row.attributes?.non_execution_proof as
+		| Record<string, unknown>
+		| undefined;
+	return (
+		!row.order_id &&
+		!(
+			row.executed_shares !== undefined &&
+			(!Number.isFinite(row.executed_shares) || row.executed_shares > 0)
+		) &&
+		reservationNumber(row.attributes?.filled_size_usdc, 0) === 0 &&
+		["pending", "error", "canceled"].includes(row.status) &&
+		!!proof &&
+		[
+			"executor_authorize_denied",
+			"pre_dispatch_retirement",
+			"venue_explicit_rejection",
+		].includes(String(proof.source)) &&
+		typeof proof.observed_at === "string" &&
+		proof.observed_at.length > 0 &&
+		typeof proof.reason === "string" &&
+		proof.reason.length > 0
+	);
 }
 
 /** Conservative order envelope until final accounting; a finished order counts
  * only its still-held execution. Mirrors reservedIntentUsdc in order-ledger.ts. */
 export function ledgerCountedIntentUsdc(row: LedgerRow): number {
-  if (ledgerNonExecutionProven(row)) return 0;
-  const filled = reservationNumber(row.attributes?.filled_size_usdc, 0);
-  if (isLedgerRestingOrder(row)) {
-    const intended = reservationNumber(row.attributes?.size_usdc);
-    return intended > 0 ? Math.max(filled, intended) : Number.POSITIVE_INFINITY;
-  }
-  if (!shouldCountLedgerMarketIntent(row)) return 0;
-  const final = ledgerFinalCancellationUsdc(row);
-  if (final !== null) return final;
-  return filled > 0 ? filled : reservationNumber(row.attributes?.size_usdc);
+	if (ledgerNonExecutionProven(row)) return 0;
+	const filled = reservationNumber(row.attributes?.filled_size_usdc, 0);
+	if (isLedgerRestingOrder(row)) {
+		const intended = reservationNumber(row.attributes?.size_usdc);
+		return intended > 0 ? Math.max(filled, intended) : Number.POSITIVE_INFINITY;
+	}
+	if (!shouldCountLedgerMarketIntent(row)) return 0;
+	const final = ledgerFinalCancellationUsdc(row);
+	if (final !== null) return final;
+	return filled > 0 ? filled : reservationNumber(row.attributes?.size_usdc);
 }
 
 /** Validated terminal cost only; null means the order reservation is unknown. */
-export function ledgerFinalCancellationUsdc(row: Pick<LedgerRow, "mode" | "order_id" | "status" | "attributes" | "executed_shares">): number | null {
-  const numeric = reservationNumber;
+export function ledgerFinalCancellationUsdc(
+	row: Pick<
+		LedgerRow,
+		"mode" | "order_id" | "status" | "attributes" | "executed_shares"
+	>,
+): number | null {
+	const numeric = reservationNumber;
 	const filled = numeric(row.attributes?.filled_size_usdc, 0);
-	const hasAcceptedShares = row.executed_shares !== undefined &&
+	const hasAcceptedShares =
+		row.executed_shares !== undefined &&
 		(!Number.isFinite(row.executed_shares) || row.executed_shares > 0);
 	const final = row.attributes?.final_order_observation as
 		| Record<string, unknown>
 		| undefined;
 	if (
 		row.status === "canceled" &&
-    (!hasAcceptedShares || (filled > 0 && numeric(final?.filled_size_usdc) > 0)) &&
+		(!hasAcceptedShares ||
+			(filled > 0 && numeric(final?.filled_size_usdc) > 0)) &&
 		row.order_id &&
 		final &&
 		((final.source === "venue_get_order" &&
@@ -197,16 +235,21 @@ export function ledgerFinalCancellationUsdc(row: Pick<LedgerRow, "mode" | "order
 		final.observed_at.length > 0 &&
 		final.filled_size_usdc !== undefined &&
 		final.filled_size_usdc !== null &&
-    (typeof final.filled_size_usdc !== "string" || /^[0-9]+(?:\.[0-9]+)?$/.test(final.filled_size_usdc)) &&
-    Number.isFinite(numeric(final.filled_size_usdc)) && Number.isFinite(filled) &&
-    numeric(final.filled_size_usdc) >= filled &&
-    ((final.fill_evidence === "explicit_zero_size_matched" && numeric(final.filled_size_usdc) === 0) ||
-      (final.fill_evidence === "clob_order_trades_zero" && numeric(final.filled_size_usdc) === 0) ||
-      (final.fill_evidence === "clob_associated_trades" && numeric(final.filled_size_usdc) > 0) ||
-      (final.fill_evidence === "paper_order_receipt" && row.mode === "paper"))
+		(typeof final.filled_size_usdc !== "string" ||
+			/^[0-9]+(?:\.[0-9]+)?$/.test(final.filled_size_usdc)) &&
+		Number.isFinite(numeric(final.filled_size_usdc)) &&
+		Number.isFinite(filled) &&
+		numeric(final.filled_size_usdc) >= filled &&
+		((final.fill_evidence === "explicit_zero_size_matched" &&
+			numeric(final.filled_size_usdc) === 0) ||
+			(final.fill_evidence === "clob_order_trades_zero" &&
+				numeric(final.filled_size_usdc) === 0) ||
+			(final.fill_evidence === "clob_associated_trades" &&
+				numeric(final.filled_size_usdc) > 0) ||
+			(final.fill_evidence === "paper_order_receipt" && row.mode === "paper"))
 	) {
 		return Math.max(filled, numeric(final.filled_size_usdc));
-  }
+	}
 	return null;
 }
 
@@ -229,7 +272,7 @@ export function finalCancellationObservation(
 		Number.isFinite(Number(matched)) &&
 		Number(matched) === 0;
 	const shares = receipt.total_shares;
-  if (cost === 0 && shares !== undefined && shares !== 0) return undefined;
+	if (cost === 0 && shares !== undefined && shares !== 0) return undefined;
 	const price = receipt.fill_price;
 	const coherentFill =
 		typeof shares === "number" &&
@@ -241,7 +284,10 @@ export function finalCancellationObservation(
 		cost > 0 &&
 		Math.abs(shares * price - cost) <= Math.max(0.000001, cost * 0.000001);
 	const evidence =
-		(row.mode === "paper" && (receipt.attributes?.realizedFillSource === undefined || receipt.attributes?.realizedFillSource === "paper_order_receipt")) && (cost === 0 || coherentFill)
+		row.mode === "paper" &&
+		(receipt.attributes?.realizedFillSource === undefined ||
+			receipt.attributes?.realizedFillSource === "paper_order_receipt") &&
+		(cost === 0 || coherentFill)
 			? ("paper_order_receipt" as const)
 			: cost === 0 && explicitZero
 				? ("explicit_zero_size_matched" as const)

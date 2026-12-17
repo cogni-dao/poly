@@ -11,6 +11,7 @@
  * @public
  */
 
+export { readMakerConditionExposure } from "./algorithm-exposure";
 export {
 	CANCEL_LATENCY_MIN_SAMPLES,
 	CANCEL_LATENCY_WINDOW,
@@ -52,6 +53,11 @@ export {
 	type FeeProvenanceTickSummary,
 } from "./fee-provenance-reconciler";
 export {
+	advanceFillAccountingPending,
+	isPendingResting,
+	parseFillAccountingPending,
+} from "./fill-accounting-pending";
+export {
 	finalCancellationObservation,
 	isLedgerPositionClosed,
 	isLedgerPositionStatus,
@@ -92,6 +98,7 @@ export {
 	type AlgorithmExposureRow,
 	AlreadyRestingError,
 	type DecisionBatchRow,
+	type FillAccountingPending,
 	type FinalOrderObservation,
 	type InsertPendingInput,
 	type LedgerCancelReason,
@@ -104,6 +111,9 @@ export {
 	type ListOpenOrPendingOptions,
 	type ListRecentOptions,
 	type LiveFillMissingFeeProvenanceRow,
+	type MakerExposureSnapshot,
+	type MarketExposureOrderContribution,
+	type MarketExposureRecoveryOptions,
 	type MarketExposureRow,
 	type NonExecutionProof,
 	type OpenOrderRow,
@@ -128,6 +138,11 @@ export {
 	type VenueTradeHistoryFinalObservation,
 } from "./order-ledger.types";
 export {
+	canResolveUnknownPendingZero,
+	preparePendingOrderReceipt,
+	recoverPendingOrderAccounting,
+} from "./pending-order-recovery";
+export {
 	ledgerInsertMsFor,
 	noteLedgerInsertMs,
 	type PlaceStageTimings,
@@ -143,6 +158,7 @@ export {
 } from "./position-actionability";
 export {
 	isFillAccountingPendingError,
+	pendingAccountingFill,
 	QUOTE_SESSION_DEFAULTS,
 	type QuoteCancelDirective,
 	type QuoteDecision,
@@ -158,5 +174,6 @@ export {
 	type QuoteTrigger,
 	type QuoteVenuePort,
 	startQuoteSession,
+	withSessionFillSnapshot,
 	withSessionFills,
 } from "./quote-session";

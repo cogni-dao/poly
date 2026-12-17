@@ -123,7 +123,10 @@ function recordingPool(label: string, hits: string[]) {
 		selectDistinct: (...args: unknown[]) => unknown;
 	};
 	const tx = {
-		execute: async () => [],
+		execute: async () =>
+			label === "service_read"
+				? [{ rows: [], contributions: [], pending: [] }]
+				: [],
 		select: (...args: unknown[]) => {
 			if (label === "service_read") return selectFake.select(...args);
 			return {
@@ -241,13 +244,13 @@ describe("order ledger pool isolation (story.5041)", () => {
 			reason: "quote_replaced",
 			confirmed_cancel: {
 				order_id: "ord-1",
-				observed_at: new Date(0).toISOString(),
+				observed_at: new Date(1).toISOString(),
 			},
 			maker_cancel_ack: {
 				billingAccountId: "acct-1",
 				mode: "live",
 				orderId: "ord-1",
-				observedAt: new Date(0).toISOString(),
+				observedAt: new Date(1).toISOString(),
 			},
 		});
 		await ledger.updateStatus({

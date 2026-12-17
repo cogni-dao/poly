@@ -177,15 +177,32 @@ export function startMarketMakerQuoteJob(
 		implementationRevision: deps.implementationRevision,
 		plannerDigest: deps.plannerDigest,
 		facts: deps.facts,
-		readMarketExposure: () => {
+		requireRecoverySnapshot: true,
+		executionMode: deps.executionMode,
+		readMarketExposure: async (orderIds) => {
 			const marketId = `prediction-market:polymarket:${assignment.conditionId}`;
-			return deps.ledger.readMakerMarketExposure
-				? deps.ledger.readMakerMarketExposure({
-						billing_account_id: tenant.billing_account_id,
-						created_by_user_id: tenant.created_by_user_id,
-						market_id: marketId,
-					})
-				: deps.ledger.forTenant(tenant).marketExposure(marketId);
+			const args = {
+				billing_account_id: tenant.billing_account_id,
+				created_by_user_id: tenant.created_by_user_id,
+				market_id: marketId,
+				mode: deps.executionMode,
+				...(orderIds ? { orderIds } : {}),
+			};
+			if (deps.ledger.readMakerMarketExposureSnapshot)
+				return deps.ledger.readMakerMarketExposureSnapshot(args);
+			const ledger = deps.ledger.forTenant(tenant);
+			if (ledger.marketExposureSnapshot)
+				return ledger.marketExposureSnapshot(marketId, {
+					mode: deps.executionMode,
+					...(orderIds ? { orderIds } : {}),
+				});
+			return {
+				status: "unavailable" as const,
+				reason: "missing_identity" as const,
+				billingAccountId: tenant.billing_account_id,
+				mode: deps.executionMode,
+				conditionId: assignment.conditionId,
+			};
 		},
 		...(deps.initialLastFillAtByToken !== undefined
 			? { initialLastFillAtByToken: deps.initialLastFillAtByToken }
@@ -225,6 +242,13 @@ export function startMarketMakerQuoteJob(
 		// task.1791071087 — the exposure read runs on the session's 15 s timer,
 		// off the serial drain; the market is admitted after its first read.
 		refreshAccount: runtime.refreshAccount,
+		accountingRevision: runtime.getAccountingRevision,
+		onOrderAcknowledged: runtime.noteOrderAcknowledged,
+		readRecoverySnapshot: async () => {
+			if (runtime.getRecoverySnapshot() === null)
+				await runtime.refreshAccount();
+			return runtime.getRecoverySnapshot();
+		},
 		// task.1791071082 — every cancel the planner yields leaves on its frame.
 		frameCancels: runtime.frameCancels,
 		now,

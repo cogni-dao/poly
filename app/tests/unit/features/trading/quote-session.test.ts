@@ -15,25 +15,30 @@ import {
 	type OrderIntent,
 	type OrderReceipt,
 } from "@cogni/poly-market-provider";
-import { describe, expect, it } from "vitest";
-
+import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/algorithms/market-maker";
+import { planTwoSidedQuotes } from "@/features/algorithms/market-maker/planner/plan";
 import { createMarketMakerRuntime } from "@/features/algorithms/market-maker/runtime/runtime";
 import {
 	AlreadyRestingError,
 	type DecisionBatchRow,
+	type FillAccountingPending,
+	type MakerExposureSnapshot,
 	type MarketExposureRow,
 	type OpenOrderRow,
 	type OrderLedger,
+	PendingCancelLivenessConflictError,
 	type QuotePendingInput,
 	type TenantOrderLedger,
 } from "@/features/trading/order-ledger.types";
 import {
+	pendingAccountingFill,
 	type QuoteDecision,
 	type QuoteDecisionInput,
 	type QuoteFrameInput,
 	type QuoteOrderIntent,
 	startQuoteSession,
+	withSessionFillSnapshot,
 	withSessionFills,
 } from "@/features/trading/quote-session";
 
@@ -84,12 +89,18 @@ function decision(
 }
 
 function harness(options: {
-	decide: (input: QuoteDecisionInput) => QuoteDecision;
+	decide: (input: QuoteDecisionInput) => QuoteDecision | Promise<QuoteDecision>;
+	readSnapshot?: () => Promise<MakerExposureSnapshot>;
+	readRecoverySnapshot?: () => Promise<MakerExposureSnapshot | null>;
+	accountingRevision?: () => number;
+	onMarkCanceled?: (params: Record<string, unknown>) => Promise<void>;
+	onInsert?: (tokenId: string) => Promise<void>;
 	initialBatch?: { allowsDispatch(): boolean };
 	placeFailureToken?: string;
 	beforeDispatch?: (token: string) => void;
 	openRows?: OpenOrderRow[];
 	placeReceiptOrderId?: string;
+	placeReceiptStatus?: OrderReceipt["status"];
 	onUpdateStatus?: (params: Record<string, unknown>) => Promise<void>;
 	markCanceled?: Array<{
 		client_order_id: string;
@@ -133,6 +144,7 @@ function harness(options: {
 	refreshAccount?: () => Promise<void>;
 	/** Adopt resting venue orders at initial synchronize() (`bug.5165`). */
 	adoptRestingOrders?: boolean;
+	onOrderAcknowledged?: (id: string) => void;
 	onOrdersAdopted?: (rows: readonly OpenOrderRow[]) => void;
 	/** Replaces the ledger's open-row read (e.g. to hold a resync read open). */
 	findOpen?: (tokenId: string) => Promise<OpenOrderRow[]>;
@@ -207,6 +219,7 @@ function harness(options: {
 		}
 		clock += delays.insert;
 		options.hooks?.insert?.();
+		await options.onInsert?.(String(input.intent.attributes?.token_id));
 		log.push(
 			`insert:${input.intent.attributes?.token_id}@${input.intent.limit_price}`,
 		);
@@ -257,6 +270,9 @@ function harness(options: {
 			];
 		},
 		marketExposure: async () => [],
+		...(options.readSnapshot
+			? { marketExposureSnapshot: options.readSnapshot }
+			: {}),
 	} as unknown as TenantOrderLedger;
 	const ledger = {
 		forTenant: () => tenant,
@@ -297,6 +313,7 @@ function harness(options: {
 		}) => {
 			clock += delays.cancelMark;
 			markCanceledCalls.push(params);
+			await options.onMarkCanceled?.(params);
 			log.push(`marked_canceled:${params.reason}`);
 			const index = openRows.findIndex(
 				(row) => row.client_order_id === params.client_order_id,
@@ -332,8 +349,15 @@ function harness(options: {
 			return {
 				order_id: options.placeReceiptOrderId ?? `ord-${placed}`,
 				client_order_id: intent.client_order_id,
-				status: "open",
-				filled_size_usdc: 0,
+				status: options.placeReceiptStatus ?? "open",
+				filled_size_usdc:
+					options.placeReceiptStatus === "filled" ? intent.size_usdc : 0,
+				...(options.placeReceiptStatus === "filled"
+					? {
+							total_shares: intent.size_usdc / (intent.limit_price ?? 1),
+							fill_price: intent.limit_price ?? 1,
+						}
+					: {}),
 				submitted_at: new Date(clock).toISOString(),
 			} as OrderReceipt;
 		},
@@ -382,6 +406,12 @@ function harness(options: {
 		decisionWriter,
 		venue,
 		...(options.initialBatch ? { initialBatch: options.initialBatch } : {}),
+		...(options.accountingRevision
+			? { accountingRevision: options.accountingRevision }
+			: {}),
+		...(options.readRecoverySnapshot
+			? { readRecoverySnapshot: options.readRecoverySnapshot }
+			: {}),
 		executionMode: options.executionMode ?? "paper",
 		decide: async (input) => {
 			clock += delays.decide;
@@ -399,6 +429,9 @@ function harness(options: {
 			: { refreshAccount: options.refreshAccount }),
 		...(options.adoptRestingOrders === true
 			? { adoptRestingOrders: true }
+			: {}),
+		...(options.onOrderAcknowledged
+			? { onOrderAcknowledged: options.onOrderAcknowledged }
 			: {}),
 		...(options.onOrdersAdopted === undefined
 			? {}
@@ -2565,6 +2598,78 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		open_orders: 1,
 	});
 
+	it.each(["filled", "canceled"] as const)(
+		"keeps the first %s matched hint at the original request time on warm restart",
+		async (venueStatus) => {
+			const ack = vi.fn();
+			const read = deferred<GetOrderResult>();
+			const h = harness({
+				executionMode: "live",
+				adoptRestingOrders: true,
+				openRows: [warmRow()],
+				onOrderAcknowledged: ack,
+				getOrder: async () => read.promise,
+				decide: () => decision({ signature: "hold", orders: [] }),
+			});
+			await microtasks();
+			expect(ack).toHaveBeenCalledWith("coid-warm-partial");
+			const started = h.now();
+			h.tick(500);
+			read.reject(
+				Object.assign(new Error("delayed tape"), {
+					code: "fill_accounting_pending",
+					orderId: "ord-warm-partial",
+					venueStatus,
+					matchedShares: 3,
+				}),
+			);
+			await h.session.idle();
+			expect(h.markCanceledCalls[0]).toMatchObject({
+				client_order_id: "coid-warm-partial",
+				fill_accounting_pending: {
+					matchedShares: 3,
+					limitPrice: 0.48,
+					nonRestingObservedAtMs: started,
+				},
+			});
+			expect(h.log.filter((x) => x.startsWith("cancel:"))).toEqual([]);
+			expect(h.intents).toHaveLength(0);
+			await h.session.stop("handover");
+		},
+	);
+
+	it("blocks warm admission when another writer retains a resting marker during a missing-order read", async () => {
+		const h = harness({
+			executionMode: "live",
+			adoptRestingOrders: true,
+			openRows: [warmRow()],
+			getOrder: async () => ({ status: "not_found" as const }),
+			onMarkCanceled: async () => {
+				throw new PendingCancelLivenessConflictError({
+					billingAccountId: "billing-1",
+					mode: "live",
+					conditionId: "0xc0ffee",
+					tokenId: A,
+					orderId: "ord-warm-partial",
+					clientOrderId: "coid-warm-partial",
+					matchedShares: 2,
+					limitPrice: 0.48,
+					firstPositiveAtMs: 900001,
+					latestMatchedIncreaseAtMs: 900001,
+					restingObservedAtMs: 1000000,
+				});
+			},
+			decide: () =>
+				decision({ signature: "would-replace", orders: [quote(A, 0.4)] }),
+		});
+		await h.session.idle();
+		expect(h.markCanceledCalls).toHaveLength(1);
+		expect(h.session.state()).toBe("blocked");
+		expect(h.inputs).toHaveLength(0);
+		expect(h.intents).toHaveLength(0);
+		await h.session.stop("handover");
+	});
+
 	it("reconciles warm partial receipts before the first exposure read and delays admission until that read lands", async () => {
 		const receiptRead = deferred<GetOrderResult>();
 		const write = deferred();
@@ -3274,11 +3379,14 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		).toBe(true);
 		expect(h.markCanceledCalls[0]).toMatchObject({ reason: "quote_replaced" });
 
-		// Transient partial receipt updates in-memory ownFills without reopening DB row as partial.
+		// A resting partial persists its matched-increase time; the ledger retains canceled slot state.
 		h.fireTimer();
 		await flush();
 		await h.session.idle();
-		expect(h.updateStatusCalls).toHaveLength(0);
+		expect(h.updateStatusCalls[0]).toMatchObject({
+			status: "partial",
+			fill_accounting_pending: { matchedShares: 2 },
+		});
 		expect(
 			h.lines.some(
 				(line) => line.phase === "own_fill" && line.filled_shares === 2,
@@ -3289,7 +3397,9 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		h.fireTimer();
 		await flush();
 		await h.session.idle();
-		expect(h.updateStatusCalls[0]).toMatchObject({
+		expect(
+			h.updateStatusCalls.find((row) => row.status === "filled"),
+		).toMatchObject({
 			order_id: "ord-1",
 			status: "filled",
 			total_shares: 5,
@@ -3630,5 +3740,2210 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		await flush();
 		expect(frameCancels).toHaveBeenCalledTimes(1);
 		await h.session.stop("handover");
+	});
+});
+
+describe("matched maker accounting protection", () => {
+	const marker = (
+		overrides: Partial<FillAccountingPending> = {},
+	): FillAccountingPending => ({
+		billingAccountId: "billing-1",
+		mode: "live",
+		conditionId: "0xc0ffee",
+		tokenId: A,
+		orderId: "ord-1",
+		clientOrderId: "coid",
+		matchedShares: 5,
+		limitPrice: 0.36,
+		firstPositiveAtMs: 0,
+		latestMatchedIncreaseAtMs: 20_000,
+		...overrides,
+	});
+	const snapshot = (
+		included: number,
+		pending = marker(),
+	): MakerExposureSnapshot => ({
+		billingAccountId: "billing-1",
+		mode: "live",
+		conditionId: "0xc0ffee",
+		status: "available",
+		complete: true,
+		rows: [
+			{
+				target_id: TARGET,
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: A,
+				executed_shares: included,
+				executed_usdc: included * 0.34,
+				open_orders: 0,
+			},
+		],
+		pending: [pending],
+		orderContributions: [
+			{
+				clientOrderId: "coid",
+				orderId: "ord-1",
+				tokenId: A,
+				targetId: TARGET,
+				algorithmId: "poly.market-maker.two-sided",
+				shares: included,
+				costUsdc: included * 0.34,
+				createdAtMs: 900_000,
+				unresolved: true,
+				resolvedPending: null,
+				status: "canceled",
+				positionLifecycle: "open",
+				positionIncluded: true,
+				recordedShares: included,
+				recordedCostUsdc: included * 0.34,
+				recordedFillSource: "clob_associated_trades",
+			},
+		],
+	});
+	it("persists a warm matched increase once across a conflicting snapshot and peer completion", async () => {
+		const observed = vi.fn();
+		let now = 1_000_000;
+		const pending = marker({
+			firstPositiveAtMs: 950000,
+			latestMatchedIncreaseAtMs: 990000,
+			quantityConflict: true,
+		});
+		const state = snapshot(2, pending);
+		if (state.status !== "available")
+			throw new Error("expected available fixture");
+		const runtime = createMarketMakerRuntime({
+			assignment: {
+				assignmentId: "assignment-1",
+				billingAccountId: "billing-1",
+				createdByUserId: "user-1",
+				conditionId: "0xc0ffee",
+				tokens: [
+					{ tokenId: A, outcome: "A" },
+					{ tokenId: B, outcome: "B" },
+				],
+				config: DEFAULT_MARKET_MAKER_CONFIG,
+			},
+			targetId: TARGET,
+			implementationRevision: "f".repeat(40),
+			plannerDigest: "e".repeat(40),
+			facts: { current: () => null, subscribe: () => () => {}, stop: () => {} },
+			requireRecoverySnapshot: true,
+			executionMode: "live",
+			initialLastFillAtByToken: { [A]: 950000 },
+			now: () => now,
+			onFillObserved: observed,
+			readMarketExposure: async () => state,
+		});
+		await runtime.refreshAccount();
+		expect(observed.mock.calls).toEqual([[A, 990000]]);
+		now += 8000;
+		const completed = marker({
+			firstPositiveAtMs: 950000,
+			latestMatchedIncreaseAtMs: 990000,
+		});
+		state.pending = [];
+		state.orderContributions = state.orderContributions.map((row) => ({
+			...row,
+			unresolved: false,
+			status: "filled",
+			resolvedPending: completed,
+			shares: 5,
+			costUsdc: 1.7,
+			recordedShares: 5,
+			recordedCostUsdc: 1.7,
+		}));
+		state.rows = state.rows.map((row) => ({
+			...row,
+			executed_shares: 5,
+			executed_usdc: 1.7,
+		}));
+		await runtime.refreshAccount();
+		now += 5000;
+		await runtime.refreshAccount();
+		expect(observed.mock.calls).toEqual([[A, 990000]]);
+	});
+
+	it.each([0, 2, 5])(
+		"replaces only the included %s-share contribution",
+		(included) => {
+			const pending = marker();
+			const fill = pendingAccountingFill(pending);
+			expect(fill).not.toBeNull();
+			const rows = withSessionFillSnapshot(
+				snapshot(included),
+				fill ? [fill] : [],
+				TARGET,
+			);
+			expect(rows?.[0]?.executed_shares).toBe(5);
+			expect(rows?.[0]?.executed_usdc).toBeCloseTo(
+				included * 0.34 + (5 - included) * 0.36,
+			);
+		},
+	);
+	it("restores the latest increase, and blocks missing or conflicting quantity", () => {
+		expect(pendingAccountingFill(marker())?.observedAtMs).toBe(20_000);
+		expect(
+			withSessionFillSnapshot(
+				snapshot(2, marker({ matchedShares: null })),
+				[],
+				TARGET,
+			),
+		).toBeNull();
+		expect(
+			withSessionFillSnapshot(
+				snapshot(2, marker({ quantityConflict: true })),
+				[],
+				TARGET,
+			),
+		).toBeNull();
+	});
+	it("accepts equal-share authoritative cost corrections without moving the fill clock", () => {
+		const pending = marker();
+		const original = pendingAccountingFill(pending);
+		expect(original).not.toBeNull();
+		if (!original) return;
+		const fill = {
+			...original,
+			provisional: false,
+			costUsdc: 1.9,
+			verifiedShares: 5,
+			verifiedCostUsdc: 1.9,
+		};
+		const rows = withSessionFillSnapshot(snapshot(5), [fill], TARGET);
+		expect(rows?.[0]?.executed_usdc).toBeCloseTo(1.9);
+		expect(fill.observedAtMs + 30_000).toBe(50_000);
+	});
+	it.each([
+		{ price: 0.36, delay: 7163 },
+		{ price: 0.34, delay: 6012 },
+		{ price: 0.31, delay: 6920 },
+	])(
+		"Georgia $price delayed-tape replay refuses same-side replacement after $delay ms",
+		async ({ price, delay }) => {
+			// Independent counterfactual episodes at the recorded replacement delays.
+			let moved = false;
+			const decide = (input: QuoteDecisionInput): QuoteDecision => {
+				const now = input.nowMs;
+				const mid = moved ? price : price + 0.02;
+				const fills = input.ownFills ?? [];
+				const lastFill = fills
+					.filter((fill) => fill.tokenId === A)
+					.reduce((max, fill) => Math.max(max, fill.observedAtMs), -1);
+				const plan = planTwoSidedQuotes(
+					{
+						nowMs: now,
+						conditionId: "0xc0ffee",
+						tokens: [
+							{
+								tokenId: A,
+								outcome: "Georgia",
+								book: {
+									bestBid: mid - 0.02,
+									bestAsk: mid + 0.02,
+									bestBidShares: 100,
+									bestAskShares: 100,
+									observedAtMs: now,
+								},
+								metadata: {
+									tickSize: 0.01,
+									minOrderShares: 5,
+									minOrderUsdc: 1,
+									feeRateBps: 0,
+									negRisk: false,
+									acceptingOrders: true,
+									observedAtMs: now,
+								},
+							},
+							{
+								tokenId: B,
+								outcome: "West Georgia",
+								book: {
+									bestBid: 1 - mid - 0.02,
+									bestAsk: 1 - mid + 0.02,
+									bestBidShares: 100,
+									bestAskShares: 100,
+									observedAtMs: now,
+								},
+								metadata: {
+									tickSize: 0.01,
+									minOrderShares: 5,
+									minOrderUsdc: 1,
+									feeRateBps: 0,
+									negRisk: false,
+									acceptingOrders: true,
+									observedAtMs: now,
+								},
+							},
+						],
+						game: {
+							startedAtMs: now - 100_000,
+							ended: false,
+							period: "2H",
+							observedAtMs: now,
+						},
+						account: {
+							holdings: fills.map((fill) => ({
+								tokenId: fill.tokenId,
+								shares: fill.shares,
+								costUsdc: fill.costUsdc,
+							})),
+							foreignExposure: [],
+							observedAtMs: now,
+							...(lastFill >= 0
+								? { lastFillAtByToken: { [A]: lastFill } }
+								: {}),
+						},
+						ownOrders: input.ownOrders,
+					},
+					{
+						...DEFAULT_MARKET_MAKER_CONFIG,
+						engineVersion: "v1",
+						pairSum: 0.96,
+						inventoryCapShares: 10,
+						filledLegPauseMs: 30_000,
+						cancelP95Ms: 120,
+						minHalfSpreadCents: 2,
+						maxHedgePairSum: 1.01,
+						maxUnhedgedCostUsd: 15,
+					},
+				);
+				return decision({
+					signature: JSON.stringify(plan),
+					status: plan.status === "no_action" ? "skipped" : plan.status,
+					reason: plan.reason,
+					orders: plan.intents,
+					cancellations: plan.cancels,
+					quoting: plan.intents.length > 0,
+				});
+			};
+			const h = harness({
+				executionMode: "live",
+				decide,
+				cancelOutcomes: {
+					"ord-1": { status: "not_canceled", reason: "already matched" },
+				},
+				getOrder: async (orderId) => {
+					if (orderId !== "ord-1") return { status: "not_found" };
+					throw Object.assign(new Error("trade tape delayed"), {
+						code: "fill_accounting_pending",
+						orderId,
+						matchedShares: 5,
+						limitPrice: price,
+					});
+				},
+				getOrderFillsFromTrades: async (orderId) => ({
+					orderId,
+					filledShares: 0,
+					filledUsdc: 0,
+					fillPrice: null,
+					tradeIds: [],
+				}),
+			});
+			await h.session.idle();
+			expect(
+				h.intents.filter((intent) => intent.attributes?.token_id === A),
+			).toHaveLength(1);
+			moved = true;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			h.tick(delay);
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(
+				h.inputs.some((input) =>
+					input.ownFills?.some((fill) => fill.provisional && fill.shares === 5),
+				),
+			).toBe(true);
+			expect(
+				h.intents.filter((intent) => intent.attributes?.token_id === A),
+			).toHaveLength(1);
+			const afterFill = h.inputs[h.inputs.length - 1];
+			expect(afterFill).toBeDefined();
+			if (afterFill) {
+				const hedge = decide({ ...afterFill, ownOrders: [] });
+				expect(hedge.status).toBe("ready");
+				expect(hedge.orders.some((order) => order.tokenId === B)).toBe(true);
+				expect(hedge.orders.some((order) => order.tokenId === A)).toBe(false);
+				const expired = {
+					...afterFill,
+					nowMs: h.now() + 31_000,
+					ownOrders: [],
+				};
+				const atCap = decide({
+					...expired,
+					ownFills: [
+						{
+							clientOrderId: "cap",
+							tokenId: A,
+							shares: 10,
+							costUsdc: price * 10,
+							observedAtMs: h.now() - 31_000,
+							recordedAtMs: null,
+						},
+					],
+				});
+				expect(atCap.orders.some((order) => order.tokenId === A)).toBe(false);
+				expect(atCap.orders.some((order) => order.tokenId === B)).toBe(true);
+				const balanced = decide({
+					...expired,
+					ownFills: [
+						{
+							clientOrderId: "balanced-a",
+							tokenId: A,
+							shares: 50,
+							costUsdc: price * 50,
+							observedAtMs: h.now() - 31_000,
+							recordedAtMs: null,
+						},
+						{
+							clientOrderId: "balanced-b",
+							tokenId: B,
+							shares: 50,
+							costUsdc: (0.96 - price) * 50,
+							observedAtMs: h.now() - 31_000,
+							recordedAtMs: null,
+						},
+					],
+				});
+				expect(balanced.orders.map((order) => order.tokenId).sort()).toEqual([
+					A,
+					B,
+				]);
+			}
+			await h.session.stop();
+		},
+	);
+	it("merges a delayed smaller snapshot without replacing the five-share local floor", async () => {
+		let incoming = marker({
+			matchedShares: 5,
+			firstPositiveAtMs: 900_000,
+			latestMatchedIncreaseAtMs: 950_000,
+		});
+		let defer = false;
+		let release: (() => void) | undefined;
+		const written: FillAccountingPending[] = [];
+		const read = async () => {
+			if (defer) {
+				defer = false;
+				await new Promise<void>((resolve) => {
+					release = resolve;
+				});
+			}
+			return snapshot(2, incoming);
+		};
+		const h = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: read,
+			decide: () => decision({ signature: "hold", orders: [] }),
+			onMarkCanceled: async (params) => {
+				if (params.fill_accounting_pending)
+					written.push(params.fill_accounting_pending as FillAccountingPending);
+			},
+			getOrder: async (orderId) => {
+				throw Object.assign(new Error("pending"), {
+					code: "fill_accounting_pending",
+					orderId,
+				});
+			},
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.inputs[h.inputs.length - 1]?.ownFills?.[0]?.shares).toBe(5);
+		incoming = marker({
+			matchedShares: 2,
+			firstPositiveAtMs: 970_000,
+			latestMatchedIncreaseAtMs: 990_000,
+		});
+		defer = true;
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		release?.();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.inputs[h.inputs.length - 1]?.ownFills?.[0]?.shares).toBe(5);
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(written.some((value) => value.matchedShares === 5)).toBe(true);
+		expect(
+			h.inputs.every(
+				(input) => !input.ownFills?.length || input.ownFills[0]?.shares === 5,
+			),
+		).toBe(true);
+		await h.session.stop();
+	});
+	it.each(["receipt", "pending_hint"] as const)(
+		"dates delayed resting %s at read start without moving matched-increase time backward",
+		async (kind) => {
+			const initial = marker({
+				matchedShares: 2,
+				firstPositiveAtMs: 900_000,
+				latestMatchedIncreaseAtMs: 950_000,
+				nonRestingObservedAtMs: 980_000,
+			});
+			let phase = false;
+			const h = harness({
+				executionMode: "live",
+				refreshAccount: async () => {},
+				readSnapshot: async () =>
+					snapshot(
+						2,
+						phase ? { ...initial, nonRestingObservedAtMs: 1_005_000 } : initial,
+					),
+				decide: () => decision({ signature: "hold", orders: [] }),
+				delays: { read: 10_000 },
+				getOrder: async (orderId) => {
+					if (kind === "pending_hint")
+						throw Object.assign(new Error("pending"), {
+							code: "fill_accounting_pending",
+							orderId,
+							venueStatus: "partial",
+							matchedShares: 5,
+						});
+					return {
+						found: {
+							order_id: orderId,
+							client_order_id: "coid",
+							status: "partial",
+							total_shares: 5,
+							filled_size_usdc: 1.7,
+							fill_price: 0.34,
+							submitted_at: new Date(900_000).toISOString(),
+							attributes: { realizedFillSource: "clob_associated_trades" },
+						},
+					};
+				},
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			phase = true;
+			const startedAt = h.now();
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			const recorded = h.updateStatusCalls
+				.map(
+					(write) =>
+						write.fill_accounting_pending as FillAccountingPending | undefined,
+				)
+				.find((pending) => pending?.matchedShares === 5);
+			expect(recorded?.restingObservedAtMs).toBe(startedAt);
+			expect(recorded?.nonRestingObservedAtMs).toBe(1_005_000);
+			expect(recorded?.latestMatchedIncreaseAtMs).toBe(startedAt + 10_000);
+			await h.session.stop();
+		},
+	);
+	it("retains separate cancel request and receipt times through a failed pending write and snapshot retry", async () => {
+		const unknown = marker({
+			matchedShares: null,
+			firstPositiveAtMs: null,
+			latestMatchedIncreaseAtMs: null,
+			restingObservedAtMs: 990_000,
+			nonRestingObservedAtMs: 980_000,
+		});
+		let failed = false;
+		const proofs: Array<{ request: string; receipt: string }> = [];
+		const h = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: async () => snapshot(0, unknown),
+			decide: () => decision({ signature: "hold", orders: [] }),
+			delays: { cancel: 40_000 },
+			onMarkCanceled: async (write) => {
+				const confirmed = write.confirmed_cancel as
+					| { observed_at: string }
+					| undefined;
+				const ack = write.maker_cancel_ack as
+					| { observedAt: string }
+					| undefined;
+				if (confirmed && ack) {
+					proofs.push({
+						request: confirmed.observed_at,
+						receipt: ack.observedAt,
+					});
+					if (!failed) {
+						failed = true;
+						throw new Error("persistence unavailable");
+					}
+				}
+			},
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(proofs).toHaveLength(1);
+		const firstProof = proofs[0];
+		if (!firstProof) throw new Error("fixture");
+		expect(
+			Date.parse(firstProof.receipt) - Date.parse(firstProof.request),
+		).toBe(40_000);
+		expect(h.intents).toHaveLength(0);
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(proofs).toHaveLength(2);
+		expect(proofs[1]).toEqual(proofs[0]);
+		await h.session.stop();
+	});
+	it.each([
+		{ name: "smaller", quantity: 2 },
+		{ name: "missing", quantity: undefined },
+		{ name: "zero", quantity: 0 },
+		{ name: "negative", quantity: -1 },
+		{ name: "nonfinite", quantity: Number.NaN },
+	])(
+		"retains confirmed quantity, cost and pause through a failed write and $name pending hint, stale snapshot and restart",
+		async ({ quantity }) => {
+			let phase = 0;
+			let reads = 0;
+			let confirmedAt = 0;
+			let saved: FillAccountingPending | undefined;
+			let delayedPeer = false;
+			const readSnapshot = async (): Promise<MakerExposureSnapshot> => {
+				const pending =
+					saved && delayedPeer
+						? {
+								...saved,
+								matchedShares: 2,
+								latestMatchedIncreaseAtMs:
+									(saved.latestMatchedIncreaseAtMs ?? 0) + 500,
+							}
+						: saved;
+				const value = snapshot(0, pending ?? marker());
+				if (value.status !== "available") throw new Error("fixture");
+				if (!pending) value.pending = [];
+				else {
+					const included = value.orderContributions[0];
+					if (!included) throw new Error("fixture");
+					included.clientOrderId = pending.clientOrderId;
+				}
+				return value;
+			};
+			const pendingError = (orderId: string) =>
+				Object.assign(new Error("pending"), {
+					code: "fill_accounting_pending",
+					orderId,
+					venueStatus: "filled",
+					matchedShares: quantity,
+					limitPrice: 0.36,
+				});
+			const h = harness({
+				executionMode: "live",
+				refreshAccount: async () => {},
+				readSnapshot,
+				decide: () =>
+					decision({
+						signature: String(phase),
+						orders:
+							phase === 0
+								? [quote(A, 0.36)]
+								: phase === 2
+									? [quote(B, 0.6)]
+									: [],
+						cancellations:
+							phase === 1
+								? [{ orderId: "ord-1", tokenId: A, reason: "replace" }]
+								: [],
+					}),
+				cancelOutcomes: {
+					"ord-1": { status: "not_canceled", reason: "matched" },
+				},
+				getOrder: async (orderId) => {
+					if (++reads === 1) {
+						confirmedAt = h.now();
+						return {
+							found: {
+								order_id: orderId,
+								client_order_id: "ignored",
+								status: "filled",
+								total_shares: 5,
+								filled_size_usdc: 1.7,
+								fill_price: 0.34,
+								submitted_at: new Date(900_000).toISOString(),
+								attributes: { realizedFillSource: "clob_associated_trades" },
+							},
+						};
+					}
+					h.tick(1000);
+					throw pendingError(orderId);
+				},
+				onUpdateStatus: async (write) => {
+					if (write.status === "filled") throw new Error("write unavailable");
+				},
+				onMarkCanceled: async (write) => {
+					if (write.fill_accounting_pending)
+						saved = write.fill_accounting_pending as FillAccountingPending;
+				},
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			phase = 1;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(saved).toMatchObject({
+				matchedShares: 5,
+				quantityConflict: true,
+				latestMatchedIncreaseAtMs: confirmedAt,
+			});
+			expect((saved?.limitPrice ?? 0) * 5).toBeGreaterThanOrEqual(1.7);
+			phase = 2;
+			delayedPeer = true;
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			const retained = h.inputs.at(-1)?.ownFills?.[0];
+			expect(retained).toMatchObject({
+				shares: 5,
+				verifiedShares: 5,
+				verifiedCostUsdc: 1.7,
+				observedAtMs: confirmedAt,
+				accountingConflict: true,
+			});
+			expect(retained?.costUsdc).toBeGreaterThanOrEqual(1.7);
+			expect(
+				h.intents.some((intent) => intent.attributes?.token_id === B),
+			).toBe(false);
+			await h.session.stop();
+			delayedPeer = false;
+			const restarted = harness({
+				executionMode: "live",
+				refreshAccount: async () => {},
+				readSnapshot,
+				decide: () =>
+					decision({ signature: "restart", orders: [quote(B, 0.6)] }),
+				getOrder: async (orderId) => {
+					throw pendingError(orderId);
+				},
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await restarted.session.idle();
+			expect(restarted.inputs.at(-1)?.ownFills?.[0]).toMatchObject({
+				shares: 5,
+				observedAtMs: confirmedAt,
+			});
+			expect(
+				restarted.inputs.at(-1)?.ownFills?.[0]?.costUsdc,
+			).toBeGreaterThanOrEqual(1.7);
+			expect(restarted.intents).toHaveLength(0);
+			await restarted.session.stop();
+		},
+	);
+	it("refuses an overlay whose verified subset exceeds its total", () => {
+		const value = snapshot(0);
+		if (value.status !== "available") throw new Error("fixture");
+		value.pending = [];
+		expect(
+			withSessionFillSnapshot(
+				value,
+				[
+					{
+						clientOrderId: "coid",
+						orderId: "ord-1",
+						tokenId: A,
+						shares: 2,
+						costUsdc: 1.7,
+						verifiedShares: 5,
+						verifiedCostUsdc: 1.7,
+						provisional: true,
+						observedAtMs: 950_000,
+						recordedAtMs: null,
+					},
+				],
+				TARGET,
+			),
+		).toBeNull();
+	});
+	it("persists a two-to-five resting increase and restores it despite a stale canceled row", async () => {
+		let saved = marker({
+			matchedShares: 2,
+			firstPositiveAtMs: 900_000,
+			latestMatchedIncreaseAtMs: 950_000,
+			nonRestingObservedAtMs: 960_000,
+		});
+		const read = async () => snapshot(2, saved);
+		const capture = async (params: Record<string, unknown>) => {
+			if (params.fill_accounting_pending)
+				saved = params.fill_accounting_pending as FillAccountingPending;
+		};
+		const receipt = (
+			orderId: string,
+			status: "partial" | "filled",
+		): GetOrderResult => ({
+			found: {
+				order_id: orderId,
+				client_order_id: "ignored",
+				status,
+				total_shares: 5,
+				filled_size_usdc: 1.7,
+				fill_price: 0.34,
+				submitted_at: new Date(0).toISOString(),
+				attributes: {
+					realizedFillSource: "clob_associated_trades",
+					venueFillRole: "maker",
+				},
+			},
+		});
+		const h = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: read,
+			decide: () => decision({ signature: "hold", orders: [] }),
+			onUpdateStatus: capture,
+			onMarkCanceled: capture,
+			getOrder: async (orderId) => receipt(orderId, "partial"),
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		h.tick(20_000);
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(saved.matchedShares).toBe(5);
+		expect(saved.latestMatchedIncreaseAtMs).toBeGreaterThanOrEqual(1_020_000);
+		expect(saved.restingObservedAtMs).toBeGreaterThan(
+			saved.nonRestingObservedAtMs ?? 0,
+		);
+		const latest = saved.latestMatchedIncreaseAtMs;
+		await h.session.stop();
+		let terminal = false;
+		const outcomes: Record<string, CancelOrderOutcome> = {
+			"ord-1": { status: "not_canceled", reason: "order still live" },
+		};
+		const restarted = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: read,
+			decide: () => decision({ signature: "hold", orders: [] }),
+			onUpdateStatus: capture,
+			onMarkCanceled: capture,
+			cancelOutcomes: outcomes,
+			getOrder: async (orderId) =>
+				receipt(orderId, terminal ? "filled" : "partial"),
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await restarted.session.idle();
+		expect(restarted.inputs[0]?.ownFills?.[0]?.shares).toBe(5);
+		expect(restarted.inputs[0]?.ownFills?.[0]?.observedAtMs).toBe(latest);
+		restarted.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await restarted.session.idle();
+		expect(restarted.markCanceledCalls).toHaveLength(0);
+		expect(
+			restarted.updateStatusCalls.some((value) => value.status === "filled"),
+		).toBe(false);
+		terminal = true;
+		outcomes["ord-1"] = { status: "canceled" };
+		restarted.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await restarted.session.idle();
+		expect(
+			restarted.updateStatusCalls.some((value) => value.status === "filled"),
+		).toBe(true);
+		expect(saved.latestMatchedIncreaseAtMs).toBe(latest);
+		await restarted.session.stop();
+	});
+
+	it.each([
+		"covered",
+		"positive",
+		"newer_resting",
+		"unresolved",
+		"missing_certificate",
+	] as const)(
+		"adopts certified peer zero only for covered unknown accounting: %s",
+		async (kind) => {
+			const unknown = marker({
+				matchedShares: null,
+				firstPositiveAtMs: null,
+				latestMatchedIncreaseAtMs: null,
+				nonRestingObservedAtMs: 960_000,
+			});
+			const local =
+				kind === "positive"
+					? marker({
+							quantityConflict: true,
+							firstPositiveAtMs: 900_000,
+							latestMatchedIncreaseAtMs: 950_000,
+						})
+					: kind === "newer_resting"
+						? { ...unknown, restingObservedAtMs: 990_000 }
+						: unknown;
+			let phase = 0;
+			const read = async (): Promise<MakerExposureSnapshot> => {
+				const value = snapshot(0, local);
+				if (value.status !== "available") throw new Error("fixture");
+				if (phase === 1) {
+					value.pending = kind === "unresolved" ? [local] : [];
+					const included = value.orderContributions[0];
+					if (!included) throw new Error("fixture");
+					Object.assign(included, {
+						status: "canceled",
+						unresolved: kind === "unresolved",
+						resolvedPending:
+							kind === "missing_certificate"
+								? null
+								: { ...unknown, nonRestingObservedAtMs: 980_000 },
+						recordedShares: 0,
+						recordedCostUsdc: 0,
+						recordedFillSource: null,
+					});
+				}
+				return value;
+			};
+			const h = harness({
+				executionMode: "live",
+				refreshAccount: async () => {},
+				readSnapshot: read,
+				decide: () =>
+					decision({ signature: String(phase), orders: [quote(B, 0.6)] }),
+				getOrder: async (orderId) => ({
+					found: {
+						order_id: orderId,
+						client_order_id: "coid",
+						status: "canceled",
+						total_shares: 0,
+						filled_size_usdc: 0,
+						submitted_at: new Date(900_000).toISOString(),
+						attributes: {
+							sizeMatched: "0",
+							realizedFillSource: "explicit_zero_size_matched",
+						},
+					},
+				}),
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			// The venue zero alone cannot certify completion of local uncertainty.
+			expect(h.intents).toHaveLength(0);
+			phase = 1;
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			expect(
+				h.intents.some((intent) => intent.attributes?.token_id === B),
+			).toBe(kind === "covered");
+			if (kind === "covered") {
+				const writes = h.markCanceledCalls.filter(
+					(write) => write.client_order_id === "coid",
+				).length;
+				phase = 2;
+				h.fireTimer();
+				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+				await h.session.idle();
+				expect(
+					h.markCanceledCalls.filter(
+						(write) => write.client_order_id === "coid",
+					),
+				).toHaveLength(writes);
+				expect(
+					h.lines.some((line) => line.phase === "account_read_failed"),
+				).toBe(true);
+				phase = 1;
+				h.fireTimer();
+				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+				await h.session.idle();
+			}
+			await h.session.stop();
+		},
+	);
+	it.each(["resting", "positive"] as const)(
+		"retains a newer %s observation arriving after a peer zero completion",
+		async (kind) => {
+			const unknown = marker({
+				matchedShares: null,
+				firstPositiveAtMs: null,
+				latestMatchedIncreaseAtMs: null,
+				nonRestingObservedAtMs: 960_000,
+			});
+			let peerDone = false;
+			let rejectRead: ((error: Error) => void) | undefined;
+			let deferred = false;
+			const h = harness({
+				executionMode: "live",
+				refreshAccount: async () => {},
+				readSnapshot: async () => {
+					const value = snapshot(0, unknown);
+					if (value.status !== "available") throw new Error("fixture");
+					if (peerDone) {
+						value.pending = [];
+						const included = value.orderContributions[0];
+						if (!included) throw new Error("fixture");
+						Object.assign(included, {
+							unresolved: false,
+							resolvedPending: { ...unknown, nonRestingObservedAtMs: 980_000 },
+							recordedShares: 0,
+							recordedCostUsdc: 0,
+							recordedFillSource: null,
+						});
+					}
+					return value;
+				},
+				decide: () =>
+					decision({ signature: String(peerDone), orders: [quote(B, 0.6)] }),
+				getOrder: async () => {
+					if (deferred) return { status: "not_found" };
+					deferred = true;
+					return new Promise<GetOrderResult>((_resolve, reject) => {
+						rejectRead = reject;
+					});
+				},
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			peerDone = true;
+			h.tick(1000);
+			h.fireTimer();
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(rejectRead).toBeDefined();
+			rejectRead?.(
+				Object.assign(new Error("pending"), {
+					code: "fill_accounting_pending",
+					orderId: "ord-1",
+					venueStatus: kind === "resting" ? "partial" : "filled",
+					...(kind === "positive"
+						? { matchedShares: 5, limitPrice: 0.36 }
+						: {}),
+				}),
+			);
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await h.session.idle();
+			if (kind === "resting") {
+				expect(h.intents).toHaveLength(0);
+				expect(
+					h.updateStatusCalls.some(
+						(write) =>
+							(
+								write.fill_accounting_pending as
+									| FillAccountingPending
+									| undefined
+							)?.restingObservedAtMs === h.now(),
+					),
+				).toBe(true);
+			} else expect(h.inputs.at(-1)?.ownFills?.[0]?.shares).toBe(5);
+			await h.session.stop();
+		},
+	);
+	it("adopts exact peer completion without another venue quantity read or another pause", async () => {
+		const conflicted = marker({
+			quantityConflict: true,
+			firstPositiveAtMs: 900_000,
+			latestMatchedIncreaseAtMs: 950_000,
+			nonRestingObservedAtMs: 960_000,
+		});
+		let peerDone = false;
+		const read = async (): Promise<MakerExposureSnapshot> => {
+			const value = snapshot(peerDone ? 5 : 2, conflicted);
+			if (value.status !== "available") throw new Error("fixture");
+			if (peerDone) {
+				value.pending = [];
+				const included = value.orderContributions[0];
+				if (!included) throw new Error("fixture");
+				Object.assign(included, {
+					status: "filled",
+					unresolved: false,
+					resolvedPending: conflicted,
+					recordedShares: 5,
+					recordedCostUsdc: 1.7,
+				});
+			}
+			return value;
+		};
+		const h = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: read,
+			decide: () =>
+				decision({ signature: String(peerDone), orders: [quote(B, 0.6)] }),
+			getOrder: async () => ({ status: "not_found" }),
+			getOrderFillsFromTrades: async (orderId) => ({
+				orderId,
+				filledShares: 5,
+				filledUsdc: 1.7,
+				fillPrice: 0.34,
+				tradeIds: ["trade"],
+			}),
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.intents).toHaveLength(0);
+		peerDone = true;
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.intents.some((intent) => intent.attributes?.token_id === B)).toBe(
+			true,
+		);
+		const adopted = h.inputs[h.inputs.length - 1]?.ownFills?.[0];
+		expect(adopted).toMatchObject({
+			shares: 5,
+			costUsdc: 1.7,
+			provisional: false,
+			accountingConflict: false,
+			observedAtMs: 950_000,
+		});
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.inputs[h.inputs.length - 1]?.ownFills?.[0]?.observedAtMs).toBe(
+			950_000,
+		);
+		await h.session.stop();
+	});
+	it("does not adopt absent, stale or quantity-incomplete peer completion evidence", () => {
+		const pending = marker({
+			quantityConflict: true,
+			firstPositiveAtMs: 900_000,
+			latestMatchedIncreaseAtMs: 950_000,
+			nonRestingObservedAtMs: 960_000,
+		});
+		const local = {
+			clientOrderId: "coid",
+			orderId: "ord-1",
+			tokenId: A,
+			shares: 5,
+			costUsdc: 1.76,
+			verifiedShares: 2,
+			verifiedCostUsdc: 0.68,
+			observedAtMs: 950_000,
+			recordedAtMs: null,
+			provisional: true,
+			accountingConflict: true,
+			recovery: pending,
+		};
+		const value = snapshot(5, pending);
+		if (value.status !== "available") throw new Error("fixture");
+		value.pending = [];
+		const included = value.orderContributions[0];
+		if (!included) throw new Error("fixture");
+		Object.assign(included, {
+			unresolved: false,
+			status: "filled",
+			recordedShares: 5,
+			recordedCostUsdc: 1.7,
+		});
+		expect(withSessionFillSnapshot(value, [local], TARGET)).toBeNull();
+		included.resolvedPending = pending;
+		expect(
+			withSessionFillSnapshot(value, [local], TARGET)?.[0]?.executed_usdc,
+		).toBeCloseTo(1.7);
+		expect(
+			withSessionFillSnapshot(
+				value,
+				[{ ...local, shares: 6, recovery: { ...pending, matchedShares: 6 } }],
+				TARGET,
+			),
+		).toBeNull();
+		expect(
+			withSessionFillSnapshot(
+				value,
+				[{ ...local, recovery: { ...pending, restingObservedAtMs: 970_000 } }],
+				TARGET,
+			),
+		).toBeNull();
+	});
+	it("bounds restored history reads by the persisted creation time", async () => {
+		const pending = marker({
+			firstPositiveAtMs: 900_000,
+			latestMatchedIncreaseAtMs: 950_000,
+		});
+		const queries: { market?: string; afterSec?: number }[] = [];
+		const h = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: async () => snapshot(2, pending),
+			decide: () => decision({ signature: "hold", orders: [] }),
+			getOrder: async () => ({ status: "not_found" }),
+			getOrderFillsFromTrades: async (orderId, query) => {
+				queries.push(query);
+				return {
+					orderId,
+					filledShares: 2,
+					filledUsdc: 0.68,
+					fillPrice: 0.34,
+					tradeIds: ["trade"],
+				};
+			},
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(queries.length).toBeGreaterThan(0);
+		expect(queries.every((query) => query.afterSec === 600)).toBe(true);
+		await h.session.stop();
+	});
+	it.each(["closed", "dust"] as const)(
+		"keeps fully recorded %s holdings excluded while retaining only unindexed pending exposure",
+		(lifecycle) => {
+			const pending = marker();
+			const fill = pendingAccountingFill(pending);
+			if (!fill) throw new Error("fixture");
+			const value = snapshot(0, pending);
+			if (value.status !== "available") throw new Error("fixture");
+			const included = value.orderContributions[0];
+			if (!included) throw new Error("fixture");
+			Object.assign(included, {
+				positionLifecycle: lifecycle,
+				positionIncluded: false,
+				status: "filled",
+				recordedShares: 5,
+				recordedCostUsdc: 1.8,
+				recordedFillSource: "clob_associated_trades",
+			});
+			value.pending = [];
+			expect(
+				withSessionFillSnapshot(
+					value,
+					[
+						{
+							...fill,
+							provisional: false,
+							verifiedShares: 5,
+							verifiedCostUsdc: 1.8,
+							recordedAtMs: 10,
+						},
+					],
+					TARGET,
+				)?.[0]?.executed_shares,
+			).toBe(0);
+			expect(
+				withSessionFillSnapshot(
+					value,
+					[
+						{
+							...fill,
+							provisional: false,
+							verifiedShares: 5,
+							verifiedCostUsdc: 1.8,
+							recordedAtMs: 10,
+						},
+					],
+					TARGET,
+				)?.[0]?.executed_usdc,
+			).toBe(0);
+			value.pending = [pending];
+			included.recordedShares = 2;
+			included.recordedCostUsdc = 0.68;
+			const remaining = withSessionFillSnapshot(value, [fill], TARGET);
+			expect(remaining?.[0]?.executed_shares).toBe(3);
+			expect(remaining?.[0]?.executed_usdc).toBeCloseTo(3 * 0.36);
+		},
+	);
+	it("keeps a reconciler partial marker owned through resync until a real venue cancellation", async () => {
+		let phase = 0;
+		let hideOpen = false;
+		let pending: FillAccountingPending | undefined;
+		let historyReads = 0;
+		const h = harness({
+			executionMode: "live",
+			refreshAccount: async () => {},
+			readSnapshot: async () => {
+				const value = snapshot(pending ? 2 : 0, pending ?? marker());
+				if (value.status !== "available") return value;
+				if (!pending) {
+					value.pending = [];
+					value.orderContributions = [];
+					value.rows = [];
+					return value;
+				}
+				value.pending = [pending];
+				const contribution = value.orderContributions[0];
+				if (!contribution) throw new Error("fixture");
+				Object.assign(contribution, {
+					clientOrderId: pending.clientOrderId,
+					orderId: pending.orderId,
+					status: "partial",
+					recordedShares: 2,
+				});
+				return value;
+			},
+			findOpen: async (tokenId) =>
+				hideOpen
+					? []
+					: h.session
+							.ownOrders()
+							.filter((order) => order.tokenId === tokenId)
+							.map((order) => ({
+								token_id: tokenId,
+								client_order_id: order.clientOrderId,
+								order_id: order.orderId,
+								status: "partial" as const,
+								billing_account_id: "billing-1",
+								target_id: TARGET,
+								market_id: MARKET,
+								created_at: new Date(order.placedAtMs),
+								mode: "live" as const,
+								limit_price: order.limitPrice,
+							})),
+			decide: () =>
+				decision({
+					signature: String(phase),
+					orders: [quote(phase === 0 ? A : B, 0.36)],
+				}),
+			cancelOutcomes: {
+				"ord-1": { status: "not_canceled", reason: "order still live" },
+			},
+			getOrder: async (orderId) => ({
+				found: {
+					order_id: orderId,
+					client_order_id: "ignored",
+					status: "partial",
+					total_shares: 2,
+					filled_size_usdc: 0.68,
+					fill_price: 0.34,
+					submitted_at: new Date(0).toISOString(),
+				},
+			}),
+			getOrderFillsFromTrades: async (orderId) => {
+				historyReads += 1;
+				return {
+					orderId,
+					filledShares: 2,
+					filledUsdc: 0.68,
+					fillPrice: 0.34,
+					tradeIds: ["trade"],
+				};
+			},
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		const original = h.session.ownOrders()[0];
+		expect(original).toBeDefined();
+		if (!original) throw new Error("fixture");
+		pending = marker({
+			clientOrderId: original.clientOrderId,
+			orderId: original.orderId,
+			matchedShares: 2,
+			firstPositiveAtMs: h.now(),
+			latestMatchedIncreaseAtMs: h.now(),
+		});
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		phase = 1;
+		hideOpen = true;
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(
+			h.session.ownOrders().some((order) => order.orderId === original.orderId),
+		).toBe(true);
+		expect(h.markCanceledCalls).toHaveLength(0);
+		expect(h.updateStatusCalls.some((row) => row.status === "filled")).toBe(
+			false,
+		);
+		expect(historyReads).toBe(0);
+		expect(h.intents).toHaveLength(1);
+		await h.session.stop();
+	});
+
+	it("retains accepted local consideration when later tapes regress before a stale snapshot refresh", async () => {
+		let phase = 0;
+		let tapeShares = 2;
+		let tapeCost = 1.2;
+		const h = harness({
+			executionMode: "live",
+			decide: () =>
+				decision({
+					signature: String(phase),
+					orders: phase === 0 ? [quote(A, 0.6)] : [],
+					cancellations:
+						phase === 1
+							? [{ orderId: "ord-1", tokenId: A, reason: "replace" }]
+							: [],
+				}),
+			cancelOutcomes: {
+				"ord-1": { status: "not_canceled", reason: "matched" },
+			},
+			getOrder: async (orderId) => {
+				throw Object.assign(new Error("pending"), {
+					code: "fill_accounting_pending",
+					orderId,
+					matchedShares: 5,
+					limitPrice: 0.6,
+				});
+			},
+			getOrderFillsFromTrades: async (orderId) => ({
+				orderId,
+				filledShares: tapeShares,
+				filledUsdc: tapeCost,
+				fillPrice: tapeCost / tapeShares,
+				tradeIds: ["trade"],
+			}),
+		});
+		await h.session.idle();
+		phase = 1;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.updateStatusCalls).toHaveLength(1);
+		tapeCost = 0.8;
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.updateStatusCalls).toHaveLength(1);
+		let retained = h.inputs[h.inputs.length - 1]?.ownFills?.[0];
+		expect(retained).toMatchObject({
+			shares: 5,
+			verifiedShares: 2,
+			verifiedCostUsdc: 1.2,
+			costUsdc: 3,
+			accountingConflict: true,
+		});
+		tapeShares = 3;
+		tapeCost = 0.9;
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		retained = h.inputs[h.inputs.length - 1]?.ownFills?.[0];
+		expect(retained).toMatchObject({
+			shares: 5,
+			verifiedShares: 2,
+			verifiedCostUsdc: 1.2,
+			costUsdc: 3,
+			accountingConflict: true,
+		});
+		expect(h.updateStatusCalls).toHaveLength(1);
+		if (retained)
+			expect(
+				withSessionFillSnapshot(
+					snapshot(0, marker({ limitPrice: 0.6 })),
+					[retained],
+					TARGET,
+				),
+			).toBeNull();
+		await h.session.stop();
+	});
+	it("blocks non-monotone verified quantity/cost pairs without treating provisional estimates as accepted cost", () => {
+		const pending = marker({ limitPrice: 0.6 });
+		const fill = pendingAccountingFill(pending);
+		expect(fill).not.toBeNull();
+		if (!fill) return;
+		const local = {
+			...fill,
+			costUsdc: 3,
+			verifiedShares: 2,
+			verifiedCostUsdc: 1.2,
+		};
+		const inconsistent = snapshot(3, pending);
+		if (inconsistent.status !== "available") return;
+		const included = inconsistent.orderContributions[0];
+		const row = inconsistent.rows[0];
+		if (!included || !row) return;
+		included.costUsdc = 0.9;
+		row.executed_usdc = 0.9;
+		expect(withSessionFillSnapshot(inconsistent, [local], TARGET)).toBeNull();
+		included.shares = 1;
+		row.executed_shares = 1;
+		included.costUsdc = 1.4;
+		row.executed_usdc = 1.4;
+		expect(withSessionFillSnapshot(inconsistent, [local], TARGET)).toBeNull();
+		included.shares = 5;
+		row.executed_shares = 5;
+		included.costUsdc = 2;
+		row.executed_usdc = 2;
+		inconsistent.pending = [];
+		expect(
+			withSessionFillSnapshot(inconsistent, [fill], TARGET)?.[0]?.executed_usdc,
+		).toBe(2);
+	});
+
+	it("keeps upward equal-quantity ledger corrections for partial and complete fills", () => {
+		const pending = marker({ limitPrice: 0.5 });
+		const fill = pendingAccountingFill(pending);
+		expect(fill).not.toBeNull();
+		if (!fill) return;
+		const partial = snapshot(2, pending);
+		if (partial.status !== "available") return;
+		const partialRow = partial.rows[0];
+		const partialContribution = partial.orderContributions[0];
+		expect(partialRow).toBeDefined();
+		expect(partialContribution).toBeDefined();
+		if (!partialRow || !partialContribution) return;
+		partialRow.executed_usdc = 0.8;
+		partialContribution.costUsdc = 0.8;
+		const local = {
+			...fill,
+			costUsdc: 2.1,
+			verifiedShares: 2,
+			verifiedCostUsdc: 0.6,
+		};
+		expect(
+			withSessionFillSnapshot(partial, [local], TARGET)?.[0]?.executed_usdc,
+		).toBeCloseTo(2.3);
+		// An older lower snapshot must not erase a newer local correction either.
+		partialRow.executed_usdc = 0.6;
+		partialContribution.costUsdc = 0.6;
+		expect(
+			withSessionFillSnapshot(
+				partial,
+				[{ ...local, costUsdc: 2.3, verifiedCostUsdc: 0.8 }],
+				TARGET,
+			)?.[0]?.executed_usdc,
+		).toBeCloseTo(2.3);
+		const complete = snapshot(5, pending);
+		if (complete.status !== "available") return;
+		complete.pending = [];
+		const completeRow = complete.rows[0];
+		const completeContribution = complete.orderContributions[0];
+		expect(completeRow).toBeDefined();
+		expect(completeContribution).toBeDefined();
+		if (!completeRow || !completeContribution) return;
+		completeRow.executed_usdc = 1.9;
+		completeContribution.costUsdc = 1.9;
+		expect(
+			withSessionFillSnapshot(
+				complete,
+				[
+					{
+						...fill,
+						provisional: false,
+						costUsdc: 1.7,
+						verifiedShares: 5,
+						verifiedCostUsdc: 1.7,
+					},
+				],
+				TARGET,
+			)?.[0]?.executed_usdc,
+		).toBeCloseTo(1.9);
+		expect(
+			withSessionFillSnapshot(complete, [fill], TARGET)?.[0]?.executed_usdc,
+		).toBeCloseTo(1.9);
+	});
+	it("retains a five-share floor when a successful two-share order read disagrees with five-share history", async () => {
+		let phase = 0;
+		let reads = 0;
+		const h = harness({
+			executionMode: "live",
+			decide: () =>
+				decision({
+					signature: String(phase),
+					orders: phase === 0 ? [quote(A, 0.36)] : [],
+					cancellations:
+						phase === 1
+							? [{ orderId: "ord-1", tokenId: A, reason: "replace" }]
+							: [],
+				}),
+			cancelOutcomes: {
+				"ord-1": { status: "not_canceled", reason: "matched" },
+			},
+			getOrder: async (orderId) => {
+				reads += 1;
+				if (reads === 1)
+					throw Object.assign(new Error("pending"), {
+						code: "fill_accounting_pending",
+						orderId,
+						matchedShares: 5,
+						limitPrice: 0.36,
+					});
+				const shares = reads === 2 ? 2 : 5;
+				return {
+					found: {
+						order_id: orderId,
+						client_order_id: "ignored",
+						status: "filled",
+						total_shares: shares,
+						filled_size_usdc: shares * 0.36,
+						fill_price: 0.36,
+						submitted_at: new Date(0).toISOString(),
+					},
+				};
+			},
+			getOrderFillsFromTrades: async (orderId) => ({
+				orderId,
+				filledShares: 5,
+				filledUsdc: 1.8,
+				fillPrice: 0.36,
+				tradeIds: ["trade"],
+			}),
+		});
+		await h.session.idle();
+		phase = 1;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.updateStatusCalls[0]).toMatchObject({
+			status: "canceled",
+			fill_accounting_pending: { matchedShares: 5, quantityConflict: true },
+		});
+		expect(h.updateStatusCalls[0]?.fill_accounting_resolution).toBeUndefined();
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(h.updateStatusCalls[1]).toMatchObject({
+			status: "filled",
+			fill_accounting_resolution: {
+				matchedShares: 5,
+				expectedPending: { matchedShares: 5 },
+			},
+		});
+		await h.session.stop();
+	});
+
+	it("restores a later matched increase after restart without restarting it for cost correction", async () => {
+		let saved: FillAccountingPending | undefined;
+		let phase = 0;
+		let matched = 2;
+		const readSnapshot = async (): Promise<MakerExposureSnapshot> => {
+			const pending = saved;
+			if (!pending)
+				return {
+					billingAccountId: "billing-1",
+					mode: "live",
+					conditionId: "0xc0ffee",
+					status: "available",
+					complete: true,
+					rows: [],
+					orderContributions: [],
+					pending: [],
+				};
+			const value = snapshot(2, pending);
+			if (value.status === "available")
+				value.orderContributions[0] = {
+					clientOrderId: pending.clientOrderId,
+					orderId: pending.orderId,
+					tokenId: A,
+					targetId: TARGET,
+					algorithmId: "poly.market-maker.two-sided",
+					shares: 2,
+					costUsdc: 0.68,
+					createdAtMs: 900_000,
+					unresolved: true,
+					resolvedPending: null,
+					status: "canceled",
+					positionLifecycle: "open",
+					positionIncluded: true,
+					recordedShares: 2,
+					recordedCostUsdc: 0.68,
+					recordedFillSource: "clob_associated_trades",
+				};
+			return value;
+		};
+		const venueRead = async (orderId: string): Promise<GetOrderResult> => {
+			throw Object.assign(new Error("pending"), {
+				code: "fill_accounting_pending",
+				orderId,
+				matchedShares: matched,
+				limitPrice: 0.36,
+			});
+		};
+		const capture = async (params: Record<string, unknown>) => {
+			if (params.fill_accounting_pending)
+				saved = params.fill_accounting_pending as FillAccountingPending;
+		};
+		const h = harness({
+			executionMode: "live",
+			readSnapshot,
+			onMarkCanceled: capture,
+			decide: () =>
+				decision({
+					signature: String(phase),
+					orders: phase === 0 ? [quote(A, 0.36)] : [],
+					cancellations:
+						phase === 1
+							? [{ orderId: "ord-1", tokenId: A, reason: "replace" }]
+							: [],
+				}),
+			cancelOutcomes: {
+				"ord-1": { status: "not_canceled", reason: "matched" },
+			},
+			getOrder: venueRead,
+			getOrderFillsFromTrades: async (orderId) => ({
+				orderId,
+				filledShares: 2,
+				filledUsdc: 0.68,
+				fillPrice: 0.34,
+				tradeIds: ["trade-1"],
+			}),
+		});
+		await h.session.idle();
+		phase = 1;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		const first = saved?.firstPositiveAtMs;
+		matched = 5;
+		h.tick(20_000);
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(saved?.matchedShares).toBe(5);
+		expect(
+			(saved?.latestMatchedIncreaseAtMs ?? 0) - (first ?? 0),
+		).toBeGreaterThanOrEqual(20_000);
+		const latest = saved?.latestMatchedIncreaseAtMs;
+		await h.session.stop();
+		const restarted = harness({
+			executionMode: "live",
+			readSnapshot,
+			onMarkCanceled: capture,
+			decide: () => decision({ signature: "restored", orders: [] }),
+			getOrder: venueRead,
+			getOrderFillsFromTrades: async (orderId) => ({
+				orderId,
+				filledShares: 2,
+				filledUsdc: 0.7,
+				fillPrice: 0.35,
+				tradeIds: ["trade-1"],
+			}),
+		});
+		await restarted.session.idle();
+		expect(restarted.inputs[0]?.ownFills?.[0]?.shares).toBe(5);
+		expect(restarted.inputs[0]?.ownFills?.[0]?.observedAtMs).toBe(latest);
+		restarted.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await restarted.session.idle();
+		expect(saved?.firstPositiveAtMs).toBe(first);
+		expect(saved?.latestMatchedIncreaseAtMs).toBe(latest);
+		await restarted.session.stop();
+	});
+
+	it("invalidates an already computed batch while its pending insert awaits", async () => {
+		let invalidate = false;
+		let count = 0;
+		const h = harness({
+			decide: () =>
+				decision({ signature: String(count++), orders: [quote(A, 0.36)] }),
+			initialBatch: { allowsDispatch: () => !invalidate },
+			hooks: {
+				insert: () => {
+					invalidate = true;
+				},
+			},
+		});
+		await h.session.idle();
+		expect(h.intents).toHaveLength(0);
+		expect(h.log.some((line) => line.startsWith("error:"))).toBe(true);
+		await h.session.stop();
+	});
+});
+
+describe("pending fill interleavings", () => {
+	it("retains the placement bound when a terminal acknowledgment has no owned or local recovery entry", async () => {
+		let conflict = true;
+		const queries: { afterSec?: number }[] = [];
+		const h = harness({
+			executionMode: "live",
+			placeReceiptStatus: "filled",
+			markOrderIdFailures: 1,
+			decide: () => decision({ signature: "one", orders: [quote(A, 0.36)] }),
+			onMarkCanceled: async (params) => {
+				if (!conflict) return;
+				conflict = false;
+				throw new PendingCancelLivenessConflictError({
+					billingAccountId: "billing-1",
+					mode: "live",
+					conditionId: "0xc0ffee",
+					tokenId: A,
+					orderId: "ord-1",
+					clientOrderId: String(params.client_order_id),
+					matchedShares: 5,
+					limitPrice: 0.36,
+					firstPositiveAtMs: h.now(),
+					latestMatchedIncreaseAtMs: h.now(),
+					nonRestingObservedAtMs: h.now(),
+					restingObservedAtMs: h.now() + 1,
+				});
+			},
+			getOrderFillsFromTrades: async (orderId, query) => {
+				queries.push(query);
+				return {
+					orderId,
+					filledShares: 0,
+					filledUsdc: 0,
+					fillPrice: null,
+					tradeIds: [],
+				};
+			},
+		});
+		await h.session.idle();
+		expect(h.session.ownOrders()).toEqual([]);
+		expect(
+			h.lines.some((line) => line.phase === "cancel_liveness_conflict"),
+		).toBe(true);
+		h.tick(1_000);
+		h.fireTimer();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await h.session.idle();
+		expect(queries.length).toBeGreaterThan(0);
+		expect(queries.every((query) => query.afterSec === 700)).toBe(true);
+		await h.session.stop();
+	});
+	it.each([
+		{ path: "ack", tie: false },
+		{ path: "ack", tie: true },
+		{ path: "not_found", tie: false },
+		{ path: "not_found", tie: true },
+		{ path: "pending", tie: false },
+		{ path: "pending", tie: true },
+	])(
+		"retains ownership when $path cancellation loses merged liveness (tie=$tie)",
+		async ({ path, tie }) => {
+			let phase = 0;
+			let conflict = true;
+			const outcomes: Record<string, CancelOrderOutcome> = {
+				"ord-1":
+					path === "ack"
+						? { status: "canceled" }
+						: path === "not_found"
+							? { status: "not_found" }
+							: { status: "not_canceled", reason: "matched" },
+			};
+			const h = harness({
+				executionMode: "live",
+				cancelOutcomes: outcomes,
+				decide: () =>
+					decision({
+						signature: String(phase),
+						orders:
+							phase === 0
+								? [quote(A, 0.36)]
+								: phase === 2
+									? [quote(B, 0.6)]
+									: [],
+						cancellations:
+							phase === 1 || phase === 3
+								? [{ orderId: "ord-1", tokenId: A, reason: "replace" }]
+								: [],
+					}),
+				getOrder: async (orderId) => {
+					if (path === "not_found") return { status: "not_found" };
+					throw Object.assign(new Error("pending"), {
+						code: "fill_accounting_pending",
+						orderId,
+						venueStatus: "filled",
+						matchedShares: 5,
+						limitPrice: 0.36,
+					});
+				},
+				onMarkCanceled: async (params) => {
+					if (!conflict) return;
+					const incoming = params.fill_accounting_pending as
+						| FillAccountingPending
+						| undefined;
+					const terminalAt = incoming?.nonRestingObservedAtMs ?? h.now();
+					throw new PendingCancelLivenessConflictError({
+						billingAccountId: "billing-1",
+						mode: "live",
+						conditionId: "0xc0ffee",
+						tokenId: A,
+						orderId: "ord-1",
+						clientOrderId: String(params.client_order_id),
+						matchedShares: 6,
+						limitPrice: 0.36,
+						firstPositiveAtMs: terminalAt - 100,
+						latestMatchedIncreaseAtMs: terminalAt,
+						nonRestingObservedAtMs: terminalAt,
+						restingObservedAtMs: terminalAt + (tie ? 0 : 1),
+					});
+				},
+			});
+			await h.session.idle();
+			phase = 1;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(
+				h.session.ownOrders().some((order) => order.orderId === "ord-1"),
+			).toBe(true);
+			phase = 2;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.inputs[h.inputs.length - 1]?.ownFills?.[0]?.shares).toBe(6);
+			expect(
+				h.intents.some((intent) => intent.attributes?.token_id === B),
+			).toBe(false);
+			expect(
+				h.lines.some((line) => line.phase === "cancel_liveness_conflict"),
+			).toBe(true);
+			conflict = false;
+			outcomes["ord-1"] = { status: "canceled" };
+			h.tick(6_000);
+			phase = 3;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(
+				h.session.ownOrders().some((order) => order.orderId === "ord-1"),
+			).toBe(false);
+			await h.session.stop();
+		},
+	);
+	it("exposes provisional shares on a frame before the canceled-row write resolves", async () => {
+		let release: (() => void) | undefined;
+		let entered = false;
+		let phase = 0;
+		const frames: QuoteDecisionInput[] = [];
+		const h = harness({
+			executionMode: "live",
+			decide: () =>
+				decision({
+					signature: String(phase),
+					orders: phase === 0 ? [quote(A, 0.36), quote(B, 0.6)] : [],
+					cancellations:
+						phase === 1
+							? [{ orderId: "ord-1", tokenId: A, reason: "replace" }]
+							: [],
+				}),
+			frameCancels: (input) => {
+				frames.push(input);
+				return null;
+			},
+			cancelOutcomes: {
+				"ord-1": { status: "not_canceled", reason: "matched" },
+			},
+			getOrder: async (orderId) => {
+				throw Object.assign(new Error("pending"), {
+					code: "fill_accounting_pending",
+					orderId,
+					matchedShares: 5,
+					limitPrice: 0.36,
+				});
+			},
+			onMarkCanceled: async () => {
+				if (entered) return;
+				entered = true;
+				await new Promise<void>((resolve) => {
+					release = resolve;
+				});
+			},
+		});
+		await h.session.idle();
+		phase = 1;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(entered).toBe(true);
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		expect(
+			frames.some((input) =>
+				input.ownFills?.some((fill) => fill.provisional && fill.shares === 5),
+			),
+		).toBe(true);
+		phase = 2;
+		release?.();
+		await h.session.idle();
+		await h.session.stop();
+	});
+	it("fences an inserted replacement when an eager cancel discovers a fill", async () => {
+		let phase = 0;
+		let eager = false;
+		const h = harness({
+			executionMode: "live",
+			decide: (input) =>
+				decision({
+					signature: String(phase) + String(input.ownFills?.length),
+					orders: input.ownFills?.length
+						? []
+						: [quote(phase === 0 ? A : B, 0.36)],
+				}),
+			frameCancels: () =>
+				eager
+					? decision({
+							signature: "eager",
+							orders: [],
+							cancellations: [
+								{ orderId: "ord-1", tokenId: A, reason: "replace" },
+							],
+						})
+					: null,
+			cancelOutcomes: {
+				"ord-1": { status: "not_canceled", reason: "matched" },
+			},
+			getOrder: async (orderId) => {
+				throw Object.assign(new Error("pending"), {
+					code: "fill_accounting_pending",
+					orderId,
+					matchedShares: 5,
+					limitPrice: 0.36,
+				});
+			},
+			onInsert: async (tokenId) => {
+				if (tokenId !== B) return;
+				eager = true;
+				h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+				eager = false;
+			},
+		});
+		await h.session.idle();
+		phase = 1;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(
+			h.pendingRows.some((row) => row.intent.attributes?.token_id === B),
+		).toBe(true);
+		expect(h.intents.some((intent) => intent.attributes?.token_id === B)).toBe(
+			false,
+		);
+		expect(h.lines.some((line) => line.phase === "fill_protected")).toBe(true);
+		await h.session.stop();
+	});
+});
+
+describe("maker recovery snapshot consumers", () => {
+	it("retains acknowledged canceled identities through missing projections and late ordinary completion, pauses once, and prunes terminal rows", async () => {
+		let now = 1_000_000;
+		let shares = 0;
+		let unitCost = 0.36;
+		let unavailable = false;
+		let wrongMode = false;
+		let readDelayMs = 0;
+		let orderPresent = false;
+		let unresolved = true;
+		const requests: (readonly string[] | undefined)[] = [];
+		const runtimeDeps: Parameters<typeof createMarketMakerRuntime>[0] = {
+			targetId: TARGET,
+			implementationRevision: "a".repeat(40),
+			plannerDigest: "b".repeat(40),
+			requireRecoverySnapshot: true,
+			executionMode: "live",
+			now: () => now,
+			assignment: {
+				assignmentId: "recovery-test",
+				billingAccountId: "billing-1",
+				createdByUserId: "user-1",
+				conditionId: "0xc0ffee",
+				tokens: [
+					{ tokenId: A, outcome: "Georgia" },
+					{ tokenId: B, outcome: "West Georgia" },
+				],
+				config: {
+					...DEFAULT_MARKET_MAKER_CONFIG,
+					engineVersion: "v1",
+					cancelP95Ms: 120,
+					minHalfSpreadCents: 2,
+					inventoryCapShares: 10,
+					filledLegPauseMs: 30_000,
+					maxUnhedgedCostUsd: 3.7,
+				},
+			},
+			facts: {
+				subscribe: () => () => {},
+				stop: () => {},
+				current: () => ({
+					conditionId: "0xc0ffee",
+					game: {
+						startedAtMs: now - 100_000,
+						ended: false,
+						period: "2H",
+						observedAtMs: now,
+					},
+					tokens: [
+						{ tokenId: A, outcome: "Georgia", mid: 0.38 },
+						{ tokenId: B, outcome: "West Georgia", mid: 0.62 },
+					].map((token) => ({
+						tokenId: token.tokenId,
+						outcome: token.outcome,
+						book: {
+							bestBid: token.mid - 0.02,
+							bestAsk: token.mid + 0.02,
+							bestBidShares: 100,
+							bestAskShares: 100,
+							observedAtMs: now,
+						},
+						metadata: {
+							tickSize: 0.01,
+							minOrderShares: 5,
+							minOrderUsdc: 1,
+							feeRateBps: 0,
+							negRisk: false,
+							acceptingOrders: true,
+							observedAtMs: now,
+						},
+					})),
+				}),
+			},
+			readMarketExposure: async (orderIds) => {
+				requests.push(orderIds);
+				now += readDelayMs;
+				const identity = {
+					billingAccountId: "billing-1",
+					conditionId: "0xc0ffee",
+					mode: wrongMode ? ("paper" as const) : ("live" as const),
+				};
+				if (unavailable)
+					return { ...identity, status: "unavailable", reason: "read_failure" };
+				return {
+					...identity,
+					status: "available",
+					complete: true,
+					pending: [],
+					rows:
+						shares > 0
+							? [
+									{
+										target_id: TARGET,
+										algorithm_id: "poly.market-maker.two-sided",
+										token_id: A,
+										executed_shares: shares,
+										executed_usdc: shares * unitCost,
+										open_orders: 0,
+									},
+								]
+							: [],
+					orderContributions:
+						orderPresent && (unresolved || orderIds?.includes("coid"))
+							? [
+									{
+										clientOrderId: "coid",
+										createdAtMs: 999_000,
+										resolvedPending: null,
+										unresolved,
+										orderId: "ord-1",
+										tokenId: A,
+										targetId: TARGET,
+										algorithmId: "poly.market-maker.two-sided",
+										shares,
+										costUsdc: shares * unitCost,
+										status: shares > 0 ? "filled" : "open",
+										positionLifecycle: "open",
+										positionIncluded: true,
+										recordedShares: shares,
+										recordedCostUsdc: shares * unitCost,
+										recordedFillSource: "clob_associated_trades",
+									},
+								]
+							: [],
+				};
+			},
+		};
+		const runtime = createMarketMakerRuntime(runtimeDeps);
+		const input = (
+			ownOrders: QuoteDecisionInput["ownOrders"] = [],
+		): QuoteDecisionInput => ({
+			nowMs: now,
+			correlationId: "test",
+			trigger: { reason: "book_change", observedAtMs: now },
+			ownOrders,
+		});
+		const owned = {
+			clientOrderId: "coid",
+			fillId: "fill",
+			orderId: "ord-1",
+			tokenId: A,
+			level: 0,
+			shares: 5,
+			limitPrice: 0.36,
+			placedAtMs: now,
+		};
+		await runtime.refreshAccount();
+		// The venue acknowledges after evaluation. Its identity must be tracked
+		// immediately, even if cancellation removes it before the next planner call.
+		runtime.noteOrderAcknowledged(owned.clientOrderId);
+		orderPresent = true;
+		await runtime.refreshAccount();
+		expect(requests.at(-1)).toContain("coid");
+		await runtime.decide(input());
+		await runtime.refreshAccount();
+		expect(requests.at(-1)).toContain("coid");
+		await runtime.decide(input());
+		orderPresent = false;
+		await runtime.refreshAccount();
+		expect(runtime.getRecoverySnapshot()).toMatchObject({
+			status: "unavailable",
+			reason: "inconsistent_data",
+		});
+		expect((await runtime.decide(input())).status).toBe("blocked");
+		orderPresent = true;
+		await runtime.refreshAccount();
+		expect(requests.at(-1)).toContain("coid");
+		shares = 5;
+		unresolved = false;
+		now += 1000;
+		await runtime.refreshAccount();
+		const paused = await runtime.decide(input());
+		expect(paused.orders.some((order) => order.tokenId === A)).toBe(false);
+		expect(paused.orders.some((order) => order.tokenId === B)).toBe(true);
+		now += 31_000;
+		await runtime.refreshAccount();
+		const expired = await runtime.decide(input());
+		expect(expired.orders.some((order) => order.tokenId === A)).toBe(true);
+		await runtime.refreshAccount();
+		expect(requests[requests.length - 1]).toEqual([]);
+		let correctedDuringInsert = false;
+		const session = harness({
+			executionMode: "live",
+			refreshAccount: runtime.refreshAccount,
+			readRecoverySnapshot: async () => runtime.getRecoverySnapshot(),
+			accountingRevision: runtime.getAccountingRevision,
+			decide: runtime.decide,
+			onInsert: async (tokenId) => {
+				if (tokenId === A && !correctedDuringInsert) {
+					correctedDuringInsert = true;
+					unitCost = 0.42;
+					await runtime.refreshAccount();
+				}
+			},
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		await session.session.idle();
+		expect(correctedDuringInsert).toBe(true);
+		expect(
+			session.pendingRows.some((row) => row.intent.attributes?.token_id === A),
+		).toBe(true);
+		expect(
+			session.intents.some((order) => order.attributes?.token_id === A),
+		).toBe(false);
+		const corrected = await runtime.decide(input());
+		expect(corrected.orders.some((order) => order.tokenId === A)).toBe(false);
+		expect(corrected.orders.some((order) => order.tokenId === B)).toBe(true);
+		await session.session.stop();
+		unavailable = true;
+		await runtime.refreshAccount();
+		expect((await runtime.decide(input())).status).toBe("blocked");
+		expect(runtime.frameCancels(input([owned]))?.status).toBe("blocked");
+		unavailable = false;
+		wrongMode = true;
+		await runtime.refreshAccount();
+		expect((await runtime.decide(input())).status).toBe("blocked");
+		expect(runtime.frameCancels(input([owned]))?.status).toBe("blocked");
+		wrongMode = false;
+		readDelayMs = 60_001;
+		await runtime.refreshAccount();
+		const stale = await runtime.decide(input());
+		expect(stale.status).toBe("blocked");
+		expect(stale.reason).toBe("stale_facts");
+		expect(stale.detail).toContain("account");
+		expect(runtime.frameCancels(input([owned]))?.status).toBe("blocked");
+		// The identity registry shares the snapshot projection's hard bound.
+		// Refuse further planning rather than silently dropping an unseen fill.
+		readDelayMs = 0;
+		unitCost = 0.36;
+		const bounded = createMarketMakerRuntime(runtimeDeps);
+		await bounded.refreshAccount();
+		expect(
+			(await bounded.decide(input())).orders.some(
+				(order) => order.tokenId === A,
+			),
+		).toBe(true);
+		for (let index = 0; index < 257; index++)
+			bounded.noteOrderAcknowledged(`overflow-${index}`);
+		expect((await bounded.decide(input())).status).toBe("blocked");
+		const legacyRequests: (readonly string[] | undefined)[] = [];
+		const legacy = createMarketMakerRuntime({
+			...runtimeDeps,
+			requireRecoverySnapshot: false,
+			readMarketExposure: async (ids) => {
+				legacyRequests.push(ids);
+				return [];
+			},
+		});
+		await legacy.refreshAccount();
+		for (let index = 0; index < 300; index++)
+			legacy.noteOrderAcknowledged(`legacy-${index}`);
+		expect(
+			(await legacy.decide(input())).orders.some(
+				(order) => order.tokenId === A,
+			),
+		).toBe(true);
+		await legacy.refreshAccount();
+		expect(legacyRequests.at(-1)).toEqual([]);
 	});
 });

@@ -1387,6 +1387,93 @@ describe("PolymarketClobAdapter", () => {
 		);
 	});
 
+	it.each(["empty", "read_failure", "incomplete"])(
+		"exposes authenticated bounds on %s trade accounting failures",
+		async (kind) => {
+			const adapter = makeAdapter({
+				getOrder: vi.fn().mockResolvedValue({
+					id: "order-bounds",
+					status: "matched",
+					side: "BUY",
+					original_size: "5",
+					size_matched: "5",
+					price: "0.7",
+					associate_trades: kind === "empty" ? [] : ["trade"],
+				}),
+				getTrades:
+					kind === "read_failure"
+						? vi.fn().mockRejectedValue(new Error("unavailable"))
+						: vi.fn().mockResolvedValue([]),
+			});
+			await expect(adapter.getOrder("order-bounds")).rejects.toMatchObject({
+				name: "FillAccountingPendingError",
+				code: "fill_accounting_pending",
+				orderId: "order-bounds",
+				matchedShares: 5,
+				limitPrice: 0.7,
+				venueStatus: "filled",
+			});
+		},
+	);
+	it("retains authenticated resting status when partial trades are still unavailable", async () => {
+		const adapter = makeAdapter({
+			getOrder: vi.fn().mockResolvedValue({
+				id: "resting-order",
+				status: "live",
+				side: "BUY",
+				original_size: "10",
+				size_matched: "5",
+				price: "0.7",
+				associate_trades: [],
+			}),
+		});
+		await expect(adapter.getOrder("resting-order")).rejects.toMatchObject({
+			orderId: "resting-order",
+			matchedShares: 5,
+			venueStatus: "open",
+		});
+	});
+
+	it("never exposes quantity from a mismatched order identity", async () => {
+		const adapter = makeAdapter({
+			getOrder: vi.fn().mockResolvedValue({
+				id: "another-order",
+				status: "matched",
+				size_matched: "5",
+				price: "0.7",
+			}),
+		});
+		const caught: unknown = await adapter
+			.getOrder("expected-order")
+			.catch((error: unknown) => error);
+		expect(caught).toBeInstanceOf(FillAccountingPendingError);
+		const error = caught as FillAccountingPendingError;
+		expect(error.orderId).toBe("expected-order");
+		expect(error.matchedShares).toBeUndefined();
+		expect(error.limitPrice).toBeUndefined();
+	});
+
+	it("drops invalid optional hints and preserves the legacy error constructor", () => {
+		expect(new FillAccountingPendingError("order", "pending")).toMatchObject({
+			code: "fill_accounting_pending",
+			orderId: "order",
+		});
+		for (const value of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+			const error = new FillAccountingPendingError("order", "pending", {
+				matchedShares: value,
+				limitPrice: value,
+			});
+			expect(error.matchedShares).toBeUndefined();
+			expect(error.limitPrice).toBeUndefined();
+		}
+		const invalidPrice = new FillAccountingPendingError("order", "pending", {
+			matchedShares: 5,
+			limitPrice: 1.1,
+		});
+		expect(invalidPrice.matchedShares).toBe(5);
+		expect(invalidPrice.limitPrice).toBeUndefined();
+	});
+
 	it("keeps incomplete or mismatched associated trades accounting-pending", async () => {
 		const getOrder = vi.fn().mockResolvedValue({
 			id: "0xmatched",
@@ -1517,6 +1604,11 @@ describe("PolymarketClobAdapter", () => {
 			expect(fills.filledShares).toBe(5);
 			expect(fills.filledUsdc).toBeCloseTo(4.95, 10);
 			expect(fills.tradeIds).toEqual(["t-mint"]);
+			// Re-reading authenticated history returns cumulative execution for
+			// this order; the adapter must not accumulate the earlier read again.
+			await expect(
+				adapter.getOrderFillsFromTrades("0xours", { market: "0xcond" }),
+			).resolves.toEqual(fills);
 		});
 
 		it("answers zero when a complete history names no trade for the order", async () => {
@@ -1783,7 +1875,7 @@ describe("PolymarketClobAdapter", () => {
 
 		const orders = await adapter.listOpenOrders({ tokenId: "asset-1" });
 
-		expect(getOpenOrders).toHaveBeenCalledWith({ asset_id: "asset-1" });
+		expect(getOpenOrders).toHaveBeenCalledWith({ asset_id: "asset-1" }, false);
 		expect(orders).toEqual([
 			expect.objectContaining({
 				order_id: "0xopen",
@@ -1796,14 +1888,16 @@ describe("PolymarketClobAdapter", () => {
 		]);
 	});
 
-	it("listOpenOrders returns [] when CLOB returns an error object", async () => {
+	it("listOpenOrders rejects when CLOB returns an error object", async () => {
 		const metrics = createRecordingMetrics();
 		const getOpenOrders = vi
 			.fn()
 			.mockResolvedValue({ error: "service not ready", status: 503 });
 		const adapter = makeAdapter({ getOpenOrders }, { metrics });
 
-		await expect(adapter.listOpenOrders()).resolves.toEqual([]);
+		await expect(adapter.listOpenOrders()).rejects.toMatchObject({
+			code: "CLOB_SERVICE_UNAVAILABLE",
+		});
 		expect(metrics.emissions).toContainEqual({
 			kind: "counter",
 			name: POLY_CLOB_METRICS.listOpenOrdersUnavailableTotal,
@@ -1811,19 +1905,46 @@ describe("PolymarketClobAdapter", () => {
 		});
 	});
 
-	it("listOpenOrders returns [] when CLOB returns null", async () => {
+	it("listOpenOrders rejects when CLOB returns null", async () => {
 		const getOpenOrders = vi.fn().mockResolvedValue(null);
 		const adapter = makeAdapter({ getOpenOrders });
 
-		await expect(adapter.listOpenOrders()).resolves.toEqual([]);
+		await expect(adapter.listOpenOrders()).rejects.toMatchObject({
+			code: "CLOB_SERVICE_UNAVAILABLE",
+		});
 	});
 
-	it("listOpenOrders returns [] when the SDK throws during degraded CLOB reads", async () => {
+	it("listOpenOrders rejects when a later SDK page fails", async () => {
 		const getOpenOrders = vi
 			.fn()
 			.mockRejectedValue(new TypeError("n.data is not iterable"));
 		const adapter = makeAdapter({ getOpenOrders });
 
+		await expect(adapter.listOpenOrders()).rejects.toMatchObject({
+			code: "CLOB_SERVICE_UNAVAILABLE",
+		});
+	});
+	it.each([
+		{ response: [null] },
+		{ response: [{}] },
+		{ response: [{ id: "", status: "live" }] },
+		{ response: [{ id: " order ", status: "live" }] },
+		{ response: [{ id: "order" }] },
+	])(
+		"listOpenOrders refuses malformed order identity $response",
+		async ({ response }) => {
+			const adapter = makeAdapter({
+				getOpenOrders: vi.fn().mockResolvedValue(response),
+			});
+			await expect(adapter.listOpenOrders()).rejects.toMatchObject({
+				code: "CLOB_SERVICE_UNAVAILABLE",
+			});
+		},
+	);
+	it("listOpenOrders accepts a successful complete empty listing", async () => {
+		const adapter = makeAdapter({
+			getOpenOrders: vi.fn().mockResolvedValue([]),
+		});
 		await expect(adapter.listOpenOrders()).resolves.toEqual([]);
 	});
 

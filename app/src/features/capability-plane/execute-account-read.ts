@@ -101,13 +101,16 @@ export type AccountReadCache<TInput, TOutput> = {
   ) => Promise<void>;
 };
 
+export class AccountReadUnavailableError extends Error {}
+
 export type AccountReadStatus =
   | "ok"
   | "denied"
   | "not_found"
   | "invalid_input"
   | "invalid_output"
-  | "failed";
+  | "failed"
+  | "unavailable";
 
 /**
  * HTTP status per outcome. Lives beside the single terminal-event emitter so
@@ -120,6 +123,7 @@ export const ACCOUNT_READ_HTTP_STATUS: Record<AccountReadStatus, number> = {
   invalid_input: 400,
   invalid_output: 500,
   failed: 500,
+  unavailable: 503,
 };
 
 /** Terminal-event `errorCode` per non-success outcome. */
@@ -132,6 +136,7 @@ export const ACCOUNT_READ_ERROR_CODES: Record<
   invalid_input: "invalid_query",
   invalid_output: "response_validation_failed",
   failed: "service_failed",
+  unavailable: "unavailable",
 };
 
 export type AccountReadOutcome<TOutput> =
@@ -140,7 +145,8 @@ export type AccountReadOutcome<TOutput> =
   | { status: "not_found"; access: AccountReadAccess }
   | { status: "invalid_input"; message?: string }
   | { status: "invalid_output" }
-  | { status: "failed" };
+  | { status: "failed" }
+  | { status: "unavailable" };
 
 type InputOf<TOperation extends AccountReadOperation> = z.infer<
   TOperation["input"]
@@ -328,6 +334,10 @@ export async function executeAccountRead<
       }
     );
   } catch (error) {
+    if (error instanceof AccountReadUnavailableError) {
+      emit("unavailable");
+      return { status: "unavailable" };
+    }
     if (args.classifyError?.(error) === "invalid_input") {
       emit("invalid_input");
       return { status: "invalid_input" };

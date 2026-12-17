@@ -205,6 +205,76 @@ export interface MarketExposureRow {
 	open_orders: number;
 }
 
+/** Durable unresolved execution accounting, separate from cancellation proof. */
+export interface FillAccountingPending {
+	/** Conflicting cumulative quantities require a fresh exact-order read before completion. */
+	quantityConflict?: boolean;
+	/** Latest authenticated liveness observations; neither proves final fill accounting. */
+	restingObservedAtMs?: number;
+	nonRestingObservedAtMs?: number;
+	billingAccountId: string;
+	mode: LedgerMode;
+	conditionId: string;
+	tokenId: string;
+	orderId: string;
+	clientOrderId: string;
+	matchedShares: number | null;
+	limitPrice: number | null;
+	firstPositiveAtMs: number | null;
+	latestMatchedIncreaseAtMs: number | null;
+}
+
+export interface MarketExposureRecoveryOptions {
+	mode: LedgerMode;
+	/** Client order identities whose exact included contribution is required. */
+	orderIds?: readonly string[];
+}
+
+export interface MarketExposureOrderContribution {
+	/** Canonical order/accounting ownership, independent of holding lifecycle. */
+	unresolved: boolean;
+	/** Persisted placement-window bound, never inferred from recovery observation time. */
+	createdAtMs: number;
+	/** Exact validated durable completion token; a null matched floor denotes proven zero execution. Absence never proves completion. */
+	resolvedPending: FillAccountingPending | null;
+	status: LedgerStatus;
+	positionLifecycle: LedgerPositionLifecycle | null;
+	positionIncluded: boolean;
+	/** Authenticated cumulative accounting before position-lifecycle exclusion. */
+	recordedShares: number | null;
+	recordedCostUsdc: number | null;
+	recordedFillSource: "clob_associated_trades" | "paper_order_receipt" | null;
+	clientOrderId: string;
+	orderId: string | null;
+	tokenId: string | null;
+	targetId: string;
+	algorithmId: string | null;
+	shares: number;
+	costUsdc: number;
+}
+
+export type MakerExposureSnapshot = {
+	billingAccountId: string;
+	mode: LedgerMode;
+	conditionId: string;
+} & (
+	| {
+			status: "available";
+			rows: MarketExposureRow[];
+			orderContributions: MarketExposureOrderContribution[];
+			pending: FillAccountingPending[];
+			complete: true;
+	  }
+	| {
+			status: "unavailable";
+			reason:
+				| "missing_identity"
+				| "overflow"
+				| "inconsistent_data"
+				| "read_failure";
+	  }
+);
+
 /**
  * One (market, token) group of an algorithm's executed fills since a time
  * (task.1791071078). Unlike `MarketExposureRow` it keeps position-terminal
@@ -224,6 +294,15 @@ export interface AlgorithmExposureRow {
  * has not been position-closed (`attributes.closed_at IS NULL`). Pipeline
  * converts to `skip/already_resting`. task.5001 / task.5006.
  */
+/** Cancellation merged durably, but authenticated resting evidence retains ownership. */
+export class PendingCancelLivenessConflictError extends Error {
+	readonly code = "pending_cancel_liveness_conflict" as const;
+	constructor(readonly marker: FillAccountingPending) {
+		super("pending_cancel_liveness_conflict");
+		this.name = "PendingCancelLivenessConflictError";
+	}
+}
+
 export class AlreadyRestingError extends Error {
 	readonly code = "already_resting" as const;
 	constructor(
@@ -494,6 +573,13 @@ export interface VenueCancelFinalObservation {
 
 /** Input to `updateStatus` — reconciler writes new CLOB-derived status. */
 export interface UpdateStatusInput {
+	fill_accounting_pending?: FillAccountingPending;
+	/** Exact positive accounting, or an unknown marker with gated authoritative zero-execution proof. */
+	fill_accounting_resolution?: {
+		matchedShares: number;
+		complete: true;
+		expectedPending: FillAccountingPending;
+	};
 	client_order_id: string;
 	status: LedgerStatus;
 	/** Updated filled size in USDC — stored into `attributes.filled_size_usdc`. */
@@ -717,6 +803,10 @@ export interface TenantOrderLedger {
 	 * omitted. Throws on DB error; callers treat the read as unavailable.
 	 */
 	marketExposure(market_id: string): Promise<MarketExposureRow[]>;
+	marketExposureSnapshot?(
+		market_id: string,
+		options: MarketExposureRecoveryOptions,
+	): Promise<MakerExposureSnapshot>;
 
 	/**
 	 * task.1791071078 — this tenant's executed shares and USDC for one
@@ -894,6 +984,7 @@ export interface OrderLedger {
 
 	/** Transition any → canceled. Writes `attributes.reason` and optional atomic cancel ack. task.5001, bug.5136, story.5041. */
 	markCanceled(params: {
+		fill_accounting_pending?: FillAccountingPending;
 		client_order_id: string;
 		reason: LedgerCancelReason;
 		/** Explicit venue `canceled` ack; paper rows record `VenueCancelFinalObservation`. */
@@ -904,6 +995,7 @@ export interface OrderLedger {
 			mode: LedgerMode;
 			orderId: string;
 			observedAt: string;
+			observationStartedAtMs?: number;
 		};
 	}): Promise<void>;
 
@@ -1029,14 +1121,19 @@ export interface OrderLedger {
 	 */
 	listOpenOrPending(opts?: ListOpenOrPendingOptions): Promise<LedgerRow[]>;
 
-	/** Exhaustive keyset pages for recovery, scoped to one maker account and venue. */
+	/** Persist a live cancel acknowledgement without claiming final accounting. */
 	recordMakerCancelAck?(opts: {
 		billingAccountId: string;
 		mode: LedgerMode;
 		clientOrderId: string;
 		orderId: string;
 		observedAt: string;
+		observationStartedAtMs?: number;
 	}): Promise<void>;
+	/**
+	 * Keyset recovery pages for one maker account and mode. Includes unresolved
+	 * pre-marker canceled/error orders; completed fill/cancel proofs stay excluded.
+	 */
 	listMakerRecoveryPage?(opts: {
 		billingAccountId: string;
 		mode: LedgerMode;
@@ -1062,6 +1159,13 @@ export interface OrderLedger {
 		created_by_user_id: string;
 		market_id: string;
 	}): Promise<MarketExposureRow[]>;
+	readMakerMarketExposureSnapshot?(args: {
+		billing_account_id: string;
+		created_by_user_id: string;
+		market_id: string;
+		mode: LedgerMode;
+		orderIds?: readonly string[];
+	}): Promise<MakerExposureSnapshot>;
 	/** story.5041 — explicit self-managed algorithm exposure read on `service_read` pool (off shared `appDb`). */
 	readMakerAlgorithmExposureSince?(args: {
 		billing_account_id: string;
