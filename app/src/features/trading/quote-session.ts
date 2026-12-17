@@ -414,6 +414,11 @@ export function withSessionFills(
 	return out;
 }
 
+/** Match the venue adapter's tolerance against the authoritative matched quantity. */
+function quantityTolerance(matchedShares: number): number {
+	return Math.max(1e-6, matchedShares * 1e-9);
+}
+
 /** Only covered unknown observations may adopt an authenticated zero completion. */
 function coveredUnknownAccounting(
 	resolved: FillAccountingPending,
@@ -482,10 +487,11 @@ function completedRecoveryFill(
 	const verifiedCost =
 		fill.verifiedCostUsdc ?? (fill.provisional ? 0 : fill.costUsdc);
 	if (
-		included.recordedShares < floor - 1e-6 ||
+		included.recordedShares < floor - quantityTolerance(floor) ||
 		included.recordedCostUsdc < verifiedCost - 1e-6 ||
-		resolved.matchedShares < floor - 1e-6 ||
-		Math.abs(included.recordedShares - resolved.matchedShares) > 1e-6
+		resolved.matchedShares < floor - quantityTolerance(floor) ||
+		Math.abs(included.recordedShares - resolved.matchedShares) >
+			quantityTolerance(resolved.matchedShares)
 	)
 		return null;
 	if (local) {
@@ -575,8 +581,10 @@ export function withSessionFillSnapshot(
 				included.recordedFillSource !== null &&
 				included.recordedShares !== null &&
 				included.recordedCostUsdc !== null &&
-				included.recordedShares >= fill.shares - 1e-6 &&
-				included.recordedShares >= verifiedShares - 1e-6 &&
+				included.recordedShares >=
+					fill.shares - quantityTolerance(fill.shares) &&
+				included.recordedShares >=
+					verifiedShares - quantityTolerance(verifiedShares) &&
 				included.recordedCostUsdc >= verifiedCost - 1e-6;
 			if (!durablePending && fullyRecorded) continue;
 			// Closed holdings cannot establish that an outstanding execution remainder is absent.
@@ -618,23 +626,30 @@ export function withSessionFillSnapshot(
 		const localVerifiedCost =
 			fill.verifiedCostUsdc ?? (fill.provisional ? 0 : fill.costUsdc);
 		if (
-			localVerifiedShares > shares + 1e-6 ||
-			(evidenceShares > localVerifiedShares + 1e-6 &&
+			localVerifiedShares > shares + quantityTolerance(shares) ||
+			(evidenceShares >
+				localVerifiedShares + quantityTolerance(localVerifiedShares) &&
 				evidenceCost < localVerifiedCost - 1e-6) ||
-			(evidenceShares < localVerifiedShares - 1e-6 &&
+			(evidenceShares <
+				localVerifiedShares - quantityTolerance(localVerifiedShares) &&
 				evidenceCost > localVerifiedCost + 1e-6)
 		)
 			return null;
 		const verifiedShares = Math.max(localVerifiedShares, evidenceShares);
 		const verifiedCost =
-			evidenceShares > localVerifiedShares
+			evidenceShares >
+			localVerifiedShares + quantityTolerance(localVerifiedShares)
 				? evidenceCost
-				: evidenceShares === localVerifiedShares
+				: evidenceShares >=
+						localVerifiedShares - quantityTolerance(localVerifiedShares)
 					? Math.max(evidenceCost, localVerifiedCost)
 					: localVerifiedCost;
 		const remainder = shares - verifiedShares;
 		const limit = fill.recovery?.limitPrice;
-		if (remainder > 1e-6 && !(limit != null && limit > 0 && limit <= 1))
+		if (
+			remainder > quantityTolerance(shares) &&
+			!(limit != null && limit > 0 && limit <= 1)
+		)
 			return null;
 		const cost = verifiedCost + Math.max(0, remainder) * (limit ?? 0);
 		row.executed_shares += shares - evidenceShares;
@@ -1198,7 +1213,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			(known?.provisional ? 0 : (known?.costUsdc ?? 0));
 		if (
 			known &&
-			(shares < priorShares - 1e-6 ||
+			(shares < priorShares - quantityTolerance(priorShares) ||
 				receipt.filled_size_usdc < priorCost - 1e-6)
 		) {
 			const protectedShares = Math.max(known.shares, floor, shares);
@@ -2042,7 +2057,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 		await applyTerminalReceipt(target, receipt, reason, span);
 		release();
-		if (recovery?.marker?.matchedShares === receipt.total_shares)
+		if (
+			recovery?.marker?.matchedShares != null &&
+			receipt.total_shares !== undefined &&
+			Math.abs(recovery.marker.matchedShares - receipt.total_shares) <=
+				quantityTolerance(recovery.marker.matchedShares)
+		)
 			pendingSettlements.delete(target.clientOrderId);
 		log.info(
 			{
@@ -2116,7 +2136,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					: {}),
 				...(pendingMarker?.matchedShares != null &&
 				Math.abs((receipt.total_shares ?? 0) - pendingMarker.matchedShares) <=
-					1e-6
+					quantityTolerance(pendingMarker.matchedShares)
 					? {
 							fill_accounting_resolution: {
 								matchedShares: receipt.total_shares ?? 0,
@@ -2239,7 +2259,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 									!RESTING_STATUSES.has(receipt.status) &&
 									observedShares > 0 &&
 									(!entry.marker ||
-										observedShares === entry.marker.matchedShares)
+										(entry.marker.matchedShares !== null &&
+											Math.abs(observedShares - entry.marker.matchedShares) <=
+												quantityTolerance(entry.marker.matchedShares)))
 								) {
 									await applyTerminalReceipt(
 										entry.target,
@@ -2355,7 +2377,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				}
 				if (
 					entry.marker?.matchedShares != null &&
-					trades.filledShares > entry.marker.matchedShares + 1e-6
+					trades.filledShares >
+						entry.marker.matchedShares +
+							quantityTolerance(entry.marker.matchedShares)
 				) {
 					entry.marker = {
 						...observePending(entry.target, {
@@ -2377,9 +2401,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					!entry.knownMatchedPendingFill ||
 					(expected !== null &&
 						expected !== undefined &&
-						Math.abs(trades.filledShares - expected) <= 1e-6 &&
-						(!entry.marker?.quantityConflict ||
-							entry.authoritativeMatchedShares === expected));
+						Math.abs(trades.filledShares - expected) <=
+							quantityTolerance(expected) &&
+						(entry.authoritativeMatchedShares !== undefined
+							? Math.abs(entry.authoritativeMatchedShares - expected) <=
+									quantityTolerance(expected) &&
+								Math.abs(
+									trades.filledShares - entry.authoritativeMatchedShares,
+								) <= quantityTolerance(entry.authoritativeMatchedShares)
+							: !entry.marker?.quantityConflict));
 				const receipt: OrderReceipt = {
 					order_id: entry.target.orderId,
 					client_order_id: key,

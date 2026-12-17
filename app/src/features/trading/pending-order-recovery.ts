@@ -181,6 +181,7 @@ export async function recoverPendingOrderAccounting(
 		afterSec:
 			Math.floor(row.created_at.getTime() / 1000) - deps.tradeReadSlackSec,
 	});
+	const tradeObservedAtMs = deps.clock().getTime();
 	if (fills.orderId !== row.order_id)
 		throw new Error("order_trades_identity_mismatch");
 	if (
@@ -201,19 +202,24 @@ export async function recoverPendingOrderAccounting(
 			Math.max(1e-6, fills.filledUsdc * 1e-9)
 	)
 		throw new Error("order_trades_invalid");
-	const largerTape =
-		fills.filledShares >
-		(marker.matchedShares ?? 0) +
-			Math.max(1e-6, (marker.matchedShares ?? 0) * 1e-9);
+	const tolerance = Math.max(1e-6, (matchedShares ?? 0) * 1e-9);
+	const largerTape = fills.filledShares > (matchedShares ?? 0) + tolerance;
+	const tapeMarker = largerTape
+		? {
+				...advanceFillAccountingPending(
+					marker,
+					fills.filledShares,
+					tradeObservedAtMs,
+				),
+				quantityConflict: true,
+			}
+		: marker;
 	if (largerTape)
 		await deps.ledger.updateStatus({
 			client_order_id: row.client_order_id,
 			order_id: row.order_id,
 			status: effectiveStatus,
-			fill_accounting_pending: {
-				...advanceFillAccountingPending(marker, fills.filledShares, nowMs),
-				quantityConflict: true,
-			},
+			fill_accounting_pending: tapeMarker,
 		});
 	const priorCost = Number(row.attributes?.filled_size_usdc);
 	if (
@@ -222,16 +228,16 @@ export async function recoverPendingOrderAccounting(
 		fills.filledUsdc < priorCost
 	)
 		throw new Error("verified_cumulative_cost_regression");
-	const tolerance = Math.max(1e-6, (matchedShares ?? 0) * 1e-9);
 	const complete =
 		!isPendingResting(marker) &&
 		(effectiveStatus === "canceled" || effectiveStatus === "filled") &&
 		matchedShares !== null &&
 		(observedShares !== null
-			? Math.abs(observedShares - matchedShares) <= tolerance
+			? Math.abs(observedShares - matchedShares) <= tolerance &&
+				Math.abs(fills.filledShares - observedShares) <=
+					Math.max(1e-6, observedShares * 1e-9)
 			: marker.quantityConflict !== true) &&
 		Math.abs(fills.filledShares - matchedShares) <= tolerance;
-	const increased = fills.filledShares > (matchedShares ?? 0) + tolerance;
 	await deps.ledger.updateStatus({
 		client_order_id: row.client_order_id,
 		order_id: row.order_id,
@@ -250,15 +256,7 @@ export async function recoverPendingOrderAccounting(
 					},
 				}
 			: {
-					fill_accounting_pending: increased
-						? {
-								...marker,
-								quantityConflict: true,
-								matchedShares: fills.filledShares,
-								firstPositiveAtMs: marker.firstPositiveAtMs ?? nowMs,
-								latestMatchedIncreaseAtMs: nowMs,
-							}
-						: marker,
+					fill_accounting_pending: tapeMarker,
 				}),
 	});
 	deps.onOrderChanged?.(row, { status: complete ? "filled" : effectiveStatus });

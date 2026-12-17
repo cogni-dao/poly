@@ -2002,7 +2002,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			(incoming.restingObservedAtMs ?? 0) <=
 				(resolved.restingObservedAtMs ?? 0) &&
 			(!incoming.quantityConflict || resolved.quantityConflict === true) &&
-			Number(current.shares ?? 0) >= resolved.matchedShares &&
+			Number(current.shares ?? 0) >=
+				resolved.matchedShares -
+					Math.max(
+						FILL_ACCOUNTING_QUANTITY_TOLERANCE,
+						resolved.matchedShares * 1e-9,
+					) &&
 			Number(attributes?.filled_size_usdc) > 0
 		);
 	}
@@ -3412,7 +3417,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
      AND (NOT ${marker.quantityConflict === true} OR (${resolved})->>'quantityConflict' = 'true')
      AND (${polyCopyTradeFills.status} = 'filled' OR (${polyCopyTradeFills.status} = 'canceled' AND ${finalCancellationProven}))
      AND ${polyCopyTradeFills.attributes}->>'realized_fill_source' IN ('clob_associated_trades','paper_order_receipt')
-     AND ${polyCopyTradeFills.shares} >= ${numeric(resolved, "matchedShares")}
+     AND ${polyCopyTradeFills.shares} >= ${numeric(resolved, "matchedShares")} - GREATEST(${FILL_ACCOUNTING_QUANTITY_TOLERANCE}::numeric, ${numeric(resolved, "matchedShares")} * 1e-9)
      AND ${acceptedReservation} > 0)`;
 				const completedZeroRetry = sql`(NOT (${pendingFillAccounting}) AND COALESCE(${valid(resolved)},false)
       AND ${marker.matchedShares === null && marker.firstPositiveAtMs === null && marker.latestMatchedIncreaseAtMs === null}

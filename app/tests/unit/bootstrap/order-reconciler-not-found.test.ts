@@ -869,6 +869,173 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 			matchedShares,
 			limitPrice: 0.7,
 		});
+	it("timestamps a delayed tape increase on return and retains it through confirmation and cost correction", async () => {
+		const base = NOW.getTime();
+		let now = base;
+		const marker = {
+			billingAccountId: "acct-1",
+			mode: "live",
+			conditionId: COND,
+			tokenId: "111",
+			orderId: "0xorder",
+			clientOrderId: "coid-1",
+			matchedShares: 2,
+			limitPrice: 0.7,
+			firstPositiveAtMs: base - 20_000,
+			latestMatchedIncreaseAtMs: base - 10_000,
+		};
+		let release!: () => void;
+		let started!: () => void;
+		const blocked = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const reading = new Promise<void>((resolve) => {
+			started = resolve;
+		});
+		const h = harness(
+			[
+				row({
+					status: "canceled",
+					attributes: { ...row().attributes, fill_accounting_pending: marker },
+				}),
+			],
+			{
+				trades: async () => {
+					started();
+					await blocked;
+					return fills({
+						filledShares: 5,
+						filledUsdc: 3,
+						fillPrice: 0.6,
+						tradeIds: ["t"],
+					});
+				},
+			},
+		);
+		h.deps.clock = () => new Date(now);
+		h.getOrderForTenant.mockRejectedValue(
+			Object.assign(pending("0xorder", 2), { venueStatus: "filled" }),
+		);
+		const running = runReconcileOnce(h.deps);
+		await reading;
+		now = base + 20_000;
+		release();
+		await running;
+		const increases = h.updateStatus.mock.calls
+			.map(([update]) => update)
+			.filter(
+				(update) =>
+					(update.fill_accounting_pending as typeof marker | undefined)
+						?.matchedShares === 5,
+			);
+		expect(increases).toHaveLength(2);
+		for (const update of increases)
+			expect(update).toMatchObject({
+				fill_accounting_pending: {
+					matchedShares: 5,
+					firstPositiveAtMs: base - 20_000,
+					latestMatchedIncreaseAtMs: base + 20_000,
+				},
+			});
+		const savedMarker = increases.at(-1)?.fill_accounting_pending;
+		// A fresh reconciler restores the persisted observation rather than starting
+		// another pause when the order agrees or its equal-share cost changes.
+		for (const [offset, cost] of [
+			[21_000, 3],
+			[22_000, 3.1],
+			[60_000, 3.1],
+		] as const) {
+			const restored = harness(
+				[
+					row({
+						status: "canceled",
+						attributes: {
+							...row().attributes,
+							fill_accounting_pending: savedMarker,
+							filled_size_usdc: 3,
+						},
+					}),
+				],
+				{
+					trades: async () =>
+						fills({
+							filledShares: 5,
+							filledUsdc: cost,
+							fillPrice: cost / 5,
+							tradeIds: ["t"],
+						}),
+				},
+			);
+			restored.deps.clock = () => new Date(base + offset);
+			restored.getOrderForTenant.mockRejectedValue(
+				Object.assign(pending(), { venueStatus: "filled" }),
+			);
+			await runReconcileOnce(restored.deps);
+			const completed = restored.updateStatus.mock.calls.at(-1)?.[0];
+			expect(completed).toMatchObject({
+				status: "filled",
+				filled_size_usdc: cost,
+				fill_accounting_resolution: {
+					expectedPending: {
+						firstPositiveAtMs: base - 20_000,
+						latestMatchedIncreaseAtMs: base + 20_000,
+					},
+				},
+			});
+			const resolution = completed?.fill_accounting_resolution as
+				| { expectedPending: typeof marker }
+				| undefined;
+			expect(
+				(resolution?.expectedPending.latestMatchedIncreaseAtMs ?? 0) + 30_000,
+			).toBe(base + 50_000);
+		}
+	});
+	it("requires tape agreement with current authoritative quantity as well as the historical floor", async () => {
+		const marker = {
+			billingAccountId: "acct-1",
+			mode: "live",
+			conditionId: COND,
+			tokenId: "111",
+			orderId: "0xorder",
+			clientOrderId: "coid-1",
+			matchedShares: 10000,
+			limitPrice: 0.7,
+			firstPositiveAtMs: NOW.getTime() - 20_000,
+			latestMatchedIncreaseAtMs: NOW.getTime() - 10_000,
+		};
+		const shares = 10000.000009;
+		const h = harness(
+			[
+				row({
+					status: "canceled",
+					attributes: { ...row().attributes, fill_accounting_pending: marker },
+				}),
+			],
+			{
+				trades: async () =>
+					fills({
+						filledShares: shares,
+						filledUsdc: shares * 0.6,
+						fillPrice: 0.6,
+						tradeIds: ["t"],
+					}),
+			},
+		);
+		h.getOrderForTenant.mockRejectedValue(
+			Object.assign(pending("0xorder", 9999.999991), { venueStatus: "filled" }),
+		);
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+			status: "canceled",
+			total_shares: shares,
+			fill_accounting_pending: { matchedShares: 10000 },
+		});
+		expect(
+			h.updateStatus.mock.calls.every(
+				([update]) => update.fill_accounting_resolution === undefined,
+			),
+		).toBe(true);
+	});
 	it.each(["open", "partial", "pending"] as const)(
 		"cancels the %s slot on authenticated terminal quantity, retains subsets, and resolves exact tape",
 		async (status) => {
