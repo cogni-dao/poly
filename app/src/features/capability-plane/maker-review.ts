@@ -8,7 +8,7 @@ import {
 	sumMakerNetMicros,
 } from "@cogni/poly-graphs";
 import type { PolyAccountAlgorithmNetPnlResponse } from "@cogni/poly-node-contracts";
-import type { WorkItemQueryPort } from "@cogni/work-items";
+import { rankScore, type WorkItemQueryPort } from "@cogni/work-items";
 import type { KnowledgeStorePort } from "@cogni-dao/knowledge-store";
 import type { MetricService } from "@cogni-dao/metrics";
 
@@ -128,7 +128,11 @@ export function makerReceiptDecision(receipt: string): {
 
 const MAX_RECEIPT_LENGTH = 32768;
 function validReceipt(receipt: unknown): receipt is string {
-	return typeof receipt === "string" && receipt.length > 0 && receipt.length <= MAX_RECEIPT_LENGTH;
+	return (
+		typeof receipt === "string" &&
+		receipt.length > 0 &&
+		receipt.length <= MAX_RECEIPT_LENGTH
+	);
 }
 function serializeReceipt(value: unknown): string {
 	const receipt = JSON.stringify(value);
@@ -329,7 +333,11 @@ export async function beginMakerReview(
 			observationId: obs.id,
 			windowStart: obs.window.start,
 		});
-		if ((review.kind === "skip" || review.kind === "gap") && "state" in review && review.state) {
+		if (
+			(review.kind === "skip" || review.kind === "gap") &&
+			"state" in review &&
+			review.state
+		) {
 			const receipt = serializeReceipt({
 				schemaVersion: 2,
 				runId: args.runId,
@@ -376,17 +384,46 @@ export async function beginMakerReview(
 		);
 		sources["planner-source"] = PLANNER_EXCERPT;
 		const work = await deps.workItems.list({
-			text: "market maker",
+			text: "maker",
+			statuses: [
+				"needs_triage",
+				"needs_research",
+				"needs_design",
+				"needs_design_review",
+				"needs_implement",
+				"needs_implementation_review",
+				"needs_validation",
+				"needs_merge",
+				"needs_closeout",
+				"blocked",
+			],
+			sortBy: "rankScore",
+			sortDirection: "desc",
 			limit: 20,
 		});
-		sources["matching-work"] = JSON.stringify({
-			items: work.items.map((i) => ({
+		const items: Array<Record<string, unknown>> = [];
+		let incomplete = !!work.nextCursor;
+		for (const i of work.items) {
+			const item = {
 				id: i.id,
-				title: i.title,
+				title: i.title.slice(0, 200),
 				status: i.status,
-			})),
-			incomplete: !!work.nextCursor,
-		});
+				priority: i.priority,
+				rankScore: rankScore(i.scores),
+				summary: i.summary?.slice(0, 400),
+			};
+			if (
+				JSON.stringify({ items: [...items, item], incomplete: true }).length >
+				5000
+			) {
+				incomplete = true;
+				break;
+			}
+			items.push(item);
+			if (i.title.length > 200 || (i.summary?.length ?? 0) > 400)
+				incomplete = true;
+		}
+		sources["matching-work"] = JSON.stringify({ items, incomplete });
 		const message = buildMakerReviewMessage(review, sources);
 		return {
 			kind: "review",

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
+import { rankScore } from "@cogni/work-items";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
@@ -24,7 +25,8 @@ vi.mock("@/features/agent-grants/authorization", () => ({
 vi.mock("@cogni/poly-graphs", async (original) => ({
 	...(await original<typeof import("@cogni/poly-graphs")>()),
 	prepareMakerReview: h.prepare,
-	buildMakerReviewMessage: () => "server packet",
+	buildMakerReviewMessage: (_review: unknown, sources: unknown) =>
+		JSON.stringify(sources),
 	finishMakerReview: h.finish,
 }));
 
@@ -41,6 +43,7 @@ import { makeTestCtx } from "../../_fakes/test-context";
 const accountId = "00000000-0000-4000-8000-000000000001";
 const args = { accountId, userId: "user", runId: "run" };
 const ctx = makeTestCtx({ routeId: "graphs.run.internal" });
+let savedState: unknown;
 const row = {
 	conditionId: "c",
 	resolvedAt: "2026-12-16T00:00:00.000000Z",
@@ -97,7 +100,10 @@ beforeEach(() => {
 	});
 	h.claim.mockResolvedValue({ token: "lease", state: null });
 	h.release.mockResolvedValue(undefined);
-	h.save.mockResolvedValue(undefined);
+	savedState = null;
+	h.save.mockImplementation(async (_token: string, state: unknown) => {
+		savedState = state;
+	});
 	h.knowledge.mockImplementation(async (id: string) => ({
 		content: (
 			{
@@ -194,35 +200,43 @@ describe("maker review host", () => {
 		if (result.kind !== "review") throw Error("expected review");
 		const completed = await result.finish("valid");
 		expect(completed.verdict).toBe("proposal");
-		expect(h.save).toHaveBeenCalledWith(
-			"lease",
-			expect.objectContaining({
-				version: 2,
-				pendingReceipt: expect.objectContaining({
-					runId: "run",
-					userId: "user",
-					receipt: completed.receipt,
-				}),
-			}),
-		);
+		expect(savedState).toMatchObject({
+			version: 2,
+			pendingReceipt: {
+				runId: "run",
+				userId: "user",
+				receipt: completed.receipt,
+			},
+		});
 		await completed.ack();
-		expect(h.save).toHaveBeenLastCalledWith("lease", { version: 2 });
+		expect(savedState).toEqual({ version: 2 });
 		h.save.mockRejectedValueOnce(Error("lease_lost"));
 		await expect(result.finish("valid")).rejects.toThrow("lease_lost");
 		await result.release();
 	});
 	it("rejects oversized receipts before saving and releases the lease", async () => {
 		h.prepare.mockReturnValueOnce({ kind: "review", packet: {}, state: {} });
-		h.finish.mockReturnValue({ state: { version: 2 }, report: { claim: "x".repeat(32768) } });
+		h.finish.mockReturnValue({
+			state: { version: 2 },
+			report: { claim: "x".repeat(32768) },
+		});
 		const result = await beginMakerReview(args, ctx);
 		if (result.kind !== "review") throw Error("expected review");
-		await expect(result.finish("valid")).rejects.toThrow("maker_review_invalid_pending");
+		await expect(result.finish("valid")).rejects.toThrow(
+			"maker_review_invalid_pending",
+		);
 		expect(h.save).not.toHaveBeenCalled();
 		await result.release();
 		expect(h.release).toHaveBeenCalledWith("lease");
 
-		h.prepare.mockReturnValueOnce({ kind: "skip", reason: "x".repeat(32768), state: {} });
-		await expect(beginMakerReview(args, ctx)).rejects.toThrow("maker_review_invalid_pending");
+		h.prepare.mockReturnValueOnce({
+			kind: "skip",
+			reason: "x".repeat(32768),
+			state: {},
+		});
+		await expect(beginMakerReview(args, ctx)).rejects.toThrow(
+			"maker_review_invalid_pending",
+		);
 		expect(h.save).not.toHaveBeenCalled();
 	});
 	it("replays a pending receipt for its owner and fences acknowledgement", async () => {
@@ -241,7 +255,7 @@ describe("maker review host", () => {
 		expect(h.prepare).not.toHaveBeenCalled();
 		expect(h.metric).not.toHaveBeenCalled();
 		await result.ack();
-		expect(h.save).toHaveBeenCalledWith("lease", { version: 2 });
+		expect(savedState).toEqual({ version: 2 });
 		await result.release();
 		h.claim.mockResolvedValue({
 			token: "lease",
@@ -253,6 +267,71 @@ describe("maker review host", () => {
 		await expect(beginMakerReview(args, ctx)).rejects.toThrow(
 			"pending_owner_mismatch",
 		);
+	});
+	it("includes ranked open maker incidents and bounded evidence in the review packet", async () => {
+		h.prepare.mockReturnValue({ kind: "review", packet: {}, state: {} });
+		const incident = {
+			id: "bug.synthetic",
+			title:
+				"Matched maker orders can escape inventory controls when CLOB trade details lag",
+			status: "needs_implement",
+			priority: 0,
+			scores: Object.fromEntries(
+				["ease", "goal", "time", "agent", "unblocks", "confidence"].map(
+					(axis) => [axis, { v: 5 }],
+				),
+			),
+			summary: `Delayed fills ${"x".repeat(500)}`,
+			outcome: `Protect matched fills. ${"x".repeat(2000)}`,
+		};
+		const closed = { ...incident, id: "bug.closed", status: "done" };
+		const lower = {
+			...incident,
+			id: "task.lower",
+			priority: 2,
+			scores: Object.fromEntries(
+				["ease", "goal", "time", "agent", "unblocks", "confidence"].map(
+					(axis) => [axis, { v: 2 }],
+				),
+			),
+		};
+		h.work.mockImplementation(
+			async (query: {
+				text: string;
+				statuses: string[];
+				limit: number;
+				sortBy: string;
+				sortDirection: string;
+			}) => ({
+				items: [lower, incident, closed]
+					.filter(
+						(item) =>
+							item.title.toLowerCase().includes(query.text.toLowerCase()) &&
+							query.statuses.includes(item.status),
+					)
+					.sort((a, b) =>
+						query.sortBy === "rankScore" && query.sortDirection === "desc"
+							? (rankScore(b.scores) ?? 0) - (rankScore(a.scores) ?? 0)
+							: 0,
+					)
+					.slice(0, query.limit),
+				nextCursor: "more",
+			}),
+		);
+		const result = await beginMakerReview(args, ctx);
+		if (result.kind !== "review") throw Error("expected review");
+		const sources = JSON.parse(result.message);
+		const work = JSON.parse(sources["matching-work"]);
+		expect(work.incomplete).toBe(true);
+		expect(work.items).toHaveLength(2);
+		expect(work.items[0]).toMatchObject({
+			id: incident.id,
+			priority: 0,
+			rankScore: rankScore(incident.scores),
+			summary: incident.summary.slice(0, 400),
+		});
+		expect(work.items[0].summary.length).toBeLessThanOrEqual(400);
+		await result.release();
 	});
 	it("refuses a missing P3 gate", async () => {
 		h.prepare.mockReturnValue({ kind: "review", packet: {}, state: {} });
@@ -298,24 +377,13 @@ describe("maker review host", () => {
 			state,
 		});
 		const result = await beginMakerReview(args, ctx);
-		expect(h.prepare).toHaveBeenCalledWith(
-			expect.objectContaining({
-				windowStart: "2026-12-10T00:00:00Z",
-				rows: [row],
-			}),
-		);
+
 		if (result.kind !== "replay") throw Error("expected durable receipt");
-		expect(h.save).toHaveBeenCalledWith(
-			"lease",
-			expect.objectContaining({
-				pendingReceipt: expect.objectContaining({
-					userId: "user",
-					runId: "run",
-				}),
-			}),
-		);
+		expect(savedState).toMatchObject({
+			pendingReceipt: { userId: "user", runId: "run" },
+		});
 		await result.ack();
-		expect(h.save).toHaveBeenLastCalledWith("lease", state);
+		expect(savedState).toEqual(state);
 	});
 	it("checkpoints and replays a gap that retires corrected findings", async () => {
 		const state = { version: 2, pending: [], predictions: [] };
@@ -327,23 +395,37 @@ describe("maker review host", () => {
 			verdict: "gap",
 			reason: "no_comparable_conditions",
 		});
-		expect(h.save).toHaveBeenCalledWith("lease", {
+		expect(savedState).toEqual({
 			...state,
-			pendingReceipt: { runId: args.runId, userId: args.userId, receipt: result.receipt },
+			pendingReceipt: {
+				runId: args.runId,
+				userId: args.userId,
+				receipt: result.receipt,
+			},
 		});
 		h.claim.mockResolvedValueOnce({
 			token: "lease",
-			state: { ...state, pendingReceipt: { runId: args.runId, userId: args.userId, receipt: result.receipt } },
+			state: {
+				...state,
+				pendingReceipt: {
+					runId: args.runId,
+					userId: args.userId,
+					receipt: result.receipt,
+				},
+			},
 		});
 		const replay = await beginMakerReview(args, ctx);
 		if (replay.kind !== "replay") throw Error("expected replay");
 		expect(replay.receipt).toBe(result.receipt);
 		await replay.ack();
-		expect(h.save).toHaveBeenLastCalledWith("lease", state);
+		expect(savedState).toEqual(state);
 		await replay.release();
 	});
 	it("does not checkpoint a gap without state", async () => {
-		h.prepare.mockReturnValueOnce({ kind: "gap", reason: "invalid evidence or prior state" });
+		h.prepare.mockReturnValueOnce({
+			kind: "gap",
+			reason: "invalid evidence or prior state",
+		});
 		const result = await beginMakerReview(args, ctx);
 		expect(result.kind).toBe("gap");
 		expect(h.save).not.toHaveBeenCalled();

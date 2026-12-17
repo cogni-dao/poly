@@ -81,6 +81,13 @@ its route id to a `routeOnlyCapabilities` entry in `app/src/node-extensions.ts`,
 and delegated write policies (both scopes, checking only the grant) for every
 table it writes.
 
+## Prioritizer guidance
+
+`prioritizer-guidance.ts` owns fixed-target configuration validation, request
+admission, response acceptance and acting-principal authorization. Bootstrap
+constructs the signer and transport and injects them; no enrollment or remote
+writes are enabled.
+
 ## Invariants
 
 - DISPATCH_ORDER_IS_THE_CONTRACT — input parse → tenant transaction →

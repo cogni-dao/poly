@@ -563,12 +563,9 @@ test("export-root emits one JSON report and redacts incomplete inventory and CLI
 	const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises");
 	const { execFileSync } = await import("node:child_process");
 	const { fileURLToPath } = await import("node:url");
-	const { resolve } = await import("node:path");
-	const temporaryRoot = await mkdtemp(
-		fileURLToPath(
-			new URL("../../.context/tmp/paper-export-test-", import.meta.url),
-		),
-	);
+	const { tmpdir } = await import("node:os");
+	const { join, resolve } = await import("node:path");
+	const temporaryRoot = await mkdtemp(join(tmpdir(), "paper-export-test-"));
 	const cli = fileURLToPath(
 		new URL("./paper-experiments.mjs", import.meta.url),
 	);
