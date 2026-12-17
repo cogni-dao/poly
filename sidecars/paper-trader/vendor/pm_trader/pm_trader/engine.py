@@ -454,6 +454,9 @@ class Engine:
         expires_at: str | None = None,
         *,
         deadline: ActionDeadline | None = None,
+        expected_token_id: str | None = None,
+        expected_condition_id: str | None = None,
+        book_timestamp_ms: float | None = None,
     ) -> dict:
         """Place a GTC or GTD limit order."""
         self._require_account()
@@ -470,6 +473,10 @@ class Engine:
 
         market = self.api.get_market(slug_or_id, **({"deadline": deadline} if deadline is not None else {}))
         outcome = self._validate_outcome(outcome, market)
+        if expected_token_id is not None and (market.condition_id.lower() != (expected_condition_id or "").lower() or market.get_token_id(outcome) != expected_token_id):
+            raise OrderRejectedError("maker market identity changed")
+        if book_timestamp_ms is not None and not 0 <= time.time() * 1000 - book_timestamp_ms <= 5000:
+            raise OrderRejectedError("maker book expired")
         order = create_order(
             self.db.conn,
             market_slug=market.slug,
@@ -481,6 +488,7 @@ class Engine:
             order_type=order_type,
             expires_at=expires_at,
             deadline=deadline,
+            **({"book_timestamp_ms": book_timestamp_ms} if book_timestamp_ms is not None else {}),
         )
         return _order_to_dict(order)
 

@@ -35,6 +35,22 @@ const ctx: CalculatorContext = {
 
 function row(over: Partial<RawAlgorithmNetPnlRow> = {}): RawAlgorithmNetPnlRow {
 	return {
+		lineage_assignments: null,
+		lineage_version: null,
+		lineage_config: null,
+		lineage_complete: false,
+		activity_placed: 0,
+		activity_filled: 0,
+		activity_markets: 0,
+		activity_complete: false,
+		activity_as_of_complete: false,
+		activity_execution_complete: false,
+		open_cost_complete: false,
+		activity_sizes_complete: false,
+		activity_min_size: null,
+		activity_max_size: null,
+		open_positions: 0,
+		open_positions_complete: false,
 		read_at: "2026-12-13T00:00:01.000Z",
 		outcomes_as_of: "2026-12-12T23:00:00.000Z",
 		modes: ["live"],

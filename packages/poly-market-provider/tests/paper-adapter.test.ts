@@ -22,305 +22,439 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  PaperAdapter,
-  PaperAdapterError,
+	PaperAdapter,
+	PaperAdapterError,
 } from "../src/adapters/paper/paper.adapter.js";
 import type { OrderIntent } from "../src/domain/order.js";
 import type { MarketProviderPort } from "../src/port/market-provider.port.js";
 
 function makeIntent(overrides?: Partial<OrderIntent>): OrderIntent {
-  return {
-    provider: "polymarket",
-    market_id: "prediction-market:polymarket:0xabc",
-    outcome: "YES",
-    side: "BUY",
-    size_usdc: 5,
-    limit_price: 0.42,
-    client_order_id:
-      "0x" + "a".repeat(64),
-    attributes: { token_id: "tok-1", mode: "paper", placement: "limit" },
-    ...overrides,
-  };
+	return {
+		provider: "polymarket",
+		market_id: "prediction-market:polymarket:0xabc",
+		outcome: "YES",
+		side: "BUY",
+		size_usdc: 5,
+		limit_price: 0.42,
+		client_order_id: "0x" + "a".repeat(64),
+		attributes: { token_id: "tok-1", mode: "paper", placement: "limit" },
+		...overrides,
+	};
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: { "content-type": "application/json" },
+	});
 }
 
 const PAPER_ACCOUNT_CONFIG = {
-  accountId: "paper-account-test",
-  startingBalanceUsdc: 10_000,
+	accountId: "paper-account-test",
+	startingBalanceUsdc: 10_000,
 } as const;
 
 describe("PaperAdapter — sidecar IPC", () => {
-  it("placeOrder posts to /place-order and parses the OrderReceipt", async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(
-      jsonResponse({
-        order_id: "paper-1",
-        client_order_id: "0x" + "a".repeat(64),
-        status: "filled",
-        filled_size_usdc: 5,
-        submitted_at: "2026-05-14T12:00:00Z",
-        attributes: { simulated: true },
-      })
-    );
-    const adapter = new PaperAdapter({
-      sidecarBaseUrl: "http://sidecar:9100",
-      ...PAPER_ACCOUNT_CONFIG,
-      fetchImpl,
-    });
-    const receipt = await adapter.placeOrder(makeIntent());
+	it("placeOrder posts to /place-order and parses the OrderReceipt", async () => {
+		const fetchImpl = vi.fn().mockResolvedValue(
+			jsonResponse({
+				order_id: "paper-1",
+				client_order_id: "0x" + "a".repeat(64),
+				status: "filled",
+				filled_size_usdc: 5,
+				submitted_at: "2026-05-14T12:00:00Z",
+				attributes: { simulated: true },
+			}),
+		);
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl,
+		});
+		const receipt = await adapter.placeOrder(makeIntent());
 
-    expect(receipt.order_id).toBe("paper-1");
-    expect(receipt.status).toBe("filled");
-    expect(receipt.filled_size_usdc).toBe(5);
+		expect(receipt.order_id).toBe("paper-1");
+		expect(receipt.status).toBe("filled");
+		expect(receipt.filled_size_usdc).toBe(5);
 
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("http://sidecar:9100/place-order");
-    expect(init.method).toBe("POST");
-    const body = JSON.parse(init.body as string) as Record<string, unknown>;
-    expect(body).toMatchObject({
-      client_order_id: "0x" + "a".repeat(64),
-      market_id: "prediction-market:polymarket:0xabc",
-      token_id: "tok-1",
-      account_id: "paper-account-test",
-      starting_balance_usdc: 10_000,
-      side: "BUY",
-      size_usdc: 5,
-      limit_price: 0.42,
-    });
-  });
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+		const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+		expect(url).toBe("http://sidecar:9100/place-order");
+		expect(init.method).toBe("POST");
+		const body = JSON.parse(init.body as string) as Record<string, unknown>;
+		expect(body).toMatchObject({
+			client_order_id: "0x" + "a".repeat(64),
+			market_id: "prediction-market:polymarket:0xabc",
+			token_id: "tok-1",
+			account_id: "paper-account-test",
+			starting_balance_usdc: 10_000,
+			side: "BUY",
+			size_usdc: 5,
+			limit_price: 0.42,
+		});
+	});
 
-  it("placeOrder rejects when sidecar returns non-2xx — with structured details (bug.5060)", async () => {
-    const fetchImpl = vi
-      .fn()
-      .mockResolvedValue(new Response("boom", { status: 500 }));
-    const adapter = new PaperAdapter({
-      sidecarBaseUrl: "http://sidecar:9100",
-      ...PAPER_ACCOUNT_CONFIG,
-      fetchImpl,
-    });
-    try {
-      await adapter.placeOrder(makeIntent());
-      throw new Error("expected throw");
-    } catch (err) {
-      expect(err).toBeInstanceOf(PaperAdapterError);
-      const e = err as PaperAdapterError;
-      expect(e.message).toMatch(/place-order failed: 500/);
-      expect(e.details).toEqual({
-        error_code: "paper_sidecar_http_error",
-        reason: "boom",
-        error_class: "PaperAdapterError",
-        operation: "placeOrder",
-        http_status: 500,
-        response_body: "boom",
-      });
-    }
-  });
+	it("placeOrder rejects when sidecar returns non-2xx — with structured details (bug.5060)", async () => {
+		const fetchImpl = vi
+			.fn()
+			.mockResolvedValue(new Response("boom", { status: 500 }));
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl,
+		});
+		try {
+			await adapter.placeOrder(makeIntent());
+			throw new Error("expected throw");
+		} catch (err) {
+			expect(err).toBeInstanceOf(PaperAdapterError);
+			const e = err as PaperAdapterError;
+			expect(e.message).toMatch(/place-order failed: 500/);
+			expect(e.details).toEqual({
+				error_code: "paper_sidecar_http_error",
+				reason: "boom",
+				error_class: "PaperAdapterError",
+				operation: "placeOrder",
+				http_status: 500,
+				response_body: "boom",
+			});
+		}
+	});
 
-  it("placeOrder throws paper_intent_invalid with Zod reason when intent fails the request schema (bug.5060)", async () => {
-    const fetchImpl = vi.fn();
-    const adapter = new PaperAdapter({
-      sidecarBaseUrl: "http://sidecar:9100",
-      ...PAPER_ACCOUNT_CONFIG,
-      fetchImpl,
-    });
-    // size_usdc=0 violates `z.number().positive()` — must throw BEFORE
-    // hitting the network and surface a typed reason.
-    try {
-      await adapter.placeOrder(makeIntent({ size_usdc: 0 }));
-      throw new Error("expected throw");
-    } catch (err) {
-      expect(err).toBeInstanceOf(PaperAdapterError);
-      const e = err as PaperAdapterError;
-      expect(e.details.error_code).toBe("paper_intent_invalid");
-      expect(e.details.operation).toBe("placeOrder");
-      expect(e.details.reason).toMatch(/size_usdc/);
-      expect(fetchImpl).not.toHaveBeenCalled();
-    }
-  });
+	it("placeOrder throws paper_intent_invalid with Zod reason when intent fails the request schema (bug.5060)", async () => {
+		const fetchImpl = vi.fn();
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl,
+		});
+		// size_usdc=0 violates `z.number().positive()` — must throw BEFORE
+		// hitting the network and surface a typed reason.
+		try {
+			await adapter.placeOrder(makeIntent({ size_usdc: 0 }));
+			throw new Error("expected throw");
+		} catch (err) {
+			expect(err).toBeInstanceOf(PaperAdapterError);
+			const e = err as PaperAdapterError;
+			expect(e.details.error_code).toBe("paper_intent_invalid");
+			expect(e.details.operation).toBe("placeOrder");
+			expect(e.details.reason).toMatch(/size_usdc/);
+			expect(fetchImpl).not.toHaveBeenCalled();
+		}
+	});
 
-  it("placeOrder throws paper_sidecar_unavailable when fetch rejects (network error, bug.5060)", async () => {
-    const fetchImpl = vi.fn().mockRejectedValue(new Error("ECONNREFUSED"));
-    const adapter = new PaperAdapter({
-      sidecarBaseUrl: "http://sidecar:9100",
-      ...PAPER_ACCOUNT_CONFIG,
-      fetchImpl,
-    });
-    try {
-      await adapter.placeOrder(makeIntent());
-      throw new Error("expected throw");
-    } catch (err) {
-      expect(err).toBeInstanceOf(PaperAdapterError);
-      const e = err as PaperAdapterError;
-      expect(e.details.error_code).toBe("paper_sidecar_unavailable");
-      expect(e.details.reason).toBe("ECONNREFUSED");
-    }
-  });
+	it("placeOrder throws paper_sidecar_unavailable when fetch rejects (network error, bug.5060)", async () => {
+		const fetchImpl = vi.fn().mockRejectedValue(new Error("ECONNREFUSED"));
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl,
+		});
+		try {
+			await adapter.placeOrder(makeIntent());
+			throw new Error("expected throw");
+		} catch (err) {
+			expect(err).toBeInstanceOf(PaperAdapterError);
+			const e = err as PaperAdapterError;
+			expect(e.details.error_code).toBe("paper_sidecar_unavailable");
+			expect(e.details.reason).toBe("ECONNREFUSED");
+		}
+	});
 
-  it("getOrder returns { found } on 200 and { status: 'not_found' } on 404", async () => {
-    const fetchImpl = vi.fn().mockImplementation(async (url) => {
-      if ((url as string).includes("/orders/missing?")) {
-        return new Response(null, { status: 404 });
-      }
-      return jsonResponse({
-        order_id: "paper-1",
-        client_order_id: "0x" + "a".repeat(64),
-        status: "open",
-        filled_size_usdc: 0,
-        submitted_at: "2026-05-14T12:00:00Z",
-      });
-    });
-    const adapter = new PaperAdapter({
-      sidecarBaseUrl: "http://sidecar:9100",
-      ...PAPER_ACCOUNT_CONFIG,
-      fetchImpl,
-    });
+	it("getOrder returns { found } on 200 and { status: 'not_found' } on 404", async () => {
+		const fetchImpl = vi.fn().mockImplementation(async (url) => {
+			if ((url as string).includes("/orders/missing?")) {
+				return new Response(null, { status: 404 });
+			}
+			return jsonResponse({
+				order_id: "paper-1",
+				client_order_id: "0x" + "a".repeat(64),
+				status: "open",
+				filled_size_usdc: 0,
+				submitted_at: "2026-05-14T12:00:00Z",
+			});
+		});
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl,
+		});
 
-    const found = await adapter.getOrder("paper-1");
-    expect("found" in found && found.found.order_id).toBe("paper-1");
+		const found = await adapter.getOrder("paper-1");
+		expect("found" in found && found.found.order_id).toBe("paper-1");
 
-    const missing = await adapter.getOrder("missing");
-    expect(missing).toEqual({ status: "not_found" });
-    expect(fetchImpl.mock.calls[0]?.[0]).toContain(
-      "account_id=paper-account-test"
-    );
-  });
+		const missing = await adapter.getOrder("missing");
+		expect(missing).toEqual({ status: "not_found" });
+		expect(fetchImpl.mock.calls[0]?.[0]).toContain(
+			"account_id=paper-account-test",
+		);
+	});
 
-  it("listOpenOrders reads the tenant-scoped sidecar book", async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(
-      jsonResponse([
-        {
-          order_id: "paper-open-1",
-          client_order_id: "0x" + "b".repeat(64),
-          status: "open",
-          filled_size_usdc: 0,
-          submitted_at: "2026-05-14T12:00:00Z",
-          attributes: { tokenId: "tok-1" },
-        },
-      ])
-    );
-    const adapter = new PaperAdapter({
-      sidecarBaseUrl: "http://sidecar:9100",
-      ...PAPER_ACCOUNT_CONFIG,
-      fetchImpl,
-    });
+	it("listOpenOrders reads the tenant-scoped sidecar book", async () => {
+		const fetchImpl = vi.fn().mockResolvedValue(
+			jsonResponse([
+				{
+					order_id: "paper-open-1",
+					client_order_id: "0x" + "b".repeat(64),
+					status: "open",
+					filled_size_usdc: 0,
+					submitted_at: "2026-05-14T12:00:00Z",
+					attributes: { tokenId: "tok-1" },
+				},
+			]),
+		);
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl,
+		});
 
-    await expect(adapter.listOpenOrders()).resolves.toHaveLength(1);
-    expect(fetchImpl.mock.calls[0]?.[0]).toBe(
-      "http://sidecar:9100/orders?account_id=paper-account-test&starting_balance_usdc=10000"
-    );
-  });
+		await expect(adapter.listOpenOrders()).resolves.toHaveLength(1);
+		expect(fetchImpl.mock.calls[0]?.[0]).toBe(
+			"http://sidecar:9100/orders?account_id=paper-account-test&starting_balance_usdc=10000",
+		);
+	});
 
-  it("cancelOrder swallows 404s but throws on other non-2xx", async () => {
-    const fetchImpl = vi.fn().mockImplementation(async (url) => {
-      const u = url as string;
-      if (u.includes("/orders/missing/cancel"))
-        return new Response(null, { status: 404 });
-      if (u.includes("/orders/broken/cancel"))
-        return new Response("nope", { status: 500 });
-      return new Response(null, { status: 204 });
-    });
-    const adapter = new PaperAdapter({
-      sidecarBaseUrl: "http://sidecar:9100",
-      ...PAPER_ACCOUNT_CONFIG,
-      fetchImpl,
-    });
+	it("cancelOrder swallows 404s but throws on other non-2xx", async () => {
+		const fetchImpl = vi.fn().mockImplementation(async (url) => {
+			const u = url as string;
+			if (u.includes("/orders/missing/cancel"))
+				return new Response(null, { status: 404 });
+			if (u.includes("/orders/broken/cancel"))
+				return new Response("nope", { status: 500 });
+			return new Response(null, { status: 204 });
+		});
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl,
+		});
 
-    await expect(adapter.cancelOrder("paper-1")).resolves.toBeUndefined();
-    await expect(adapter.cancelOrder("missing")).resolves.toBeUndefined();
-    await expect(adapter.cancelOrder("broken")).rejects.toThrow(
-      /cancel-order failed: 500/
-    );
-  });
+		await expect(adapter.cancelOrder("paper-1")).resolves.toBeUndefined();
+		await expect(adapter.cancelOrder("missing")).resolves.toBeUndefined();
+		await expect(adapter.cancelOrder("broken")).rejects.toThrow(
+			/cancel-order failed: 500/,
+		);
+	});
 
-  it("cancelOrderWithOutcome maps 204 to canceled, 404 to not_found, and throws on 500 (bug.5136)", async () => {
-    const fetchImpl = vi.fn().mockImplementation(async (url) => {
-      const u = url as string;
-      if (u.includes("/orders/missing/cancel"))
-        return new Response(null, { status: 404 });
-      if (u.includes("/orders/broken/cancel"))
-        return new Response("boom", { status: 500 });
-      return new Response(null, { status: 204 });
-    });
-    const adapter = new PaperAdapter({
-      sidecarBaseUrl: "http://sidecar:9100",
-      ...PAPER_ACCOUNT_CONFIG,
-      fetchImpl,
-    });
+	it("cancelOrderWithOutcome maps 204 to canceled, 404 to not_found, and throws on 500 (bug.5136)", async () => {
+		const fetchImpl = vi.fn().mockImplementation(async (url) => {
+			const u = url as string;
+			if (u.includes("/orders/missing/cancel"))
+				return new Response(null, { status: 404 });
+			if (u.includes("/orders/broken/cancel"))
+				return new Response("boom", { status: 500 });
+			return new Response(null, { status: 204 });
+		});
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl,
+		});
 
-    await expect(adapter.cancelOrderWithOutcome("paper-1")).resolves.toEqual({
-      status: "canceled",
-    });
-    await expect(adapter.cancelOrderWithOutcome("missing")).resolves.toEqual({
-      status: "not_found",
-    });
-    await expect(adapter.cancelOrderWithOutcome("broken")).rejects.toThrow(
-      /cancel-order failed: 500/
-    );
-  });
+		await expect(adapter.cancelOrderWithOutcome("paper-1")).resolves.toEqual({
+			status: "canceled",
+		});
+		await expect(adapter.cancelOrderWithOutcome("missing")).resolves.toEqual({
+			status: "not_found",
+		});
+		await expect(adapter.cancelOrderWithOutcome("broken")).rejects.toThrow(
+			/cancel-order failed: 500/,
+		);
+	});
 });
 
 describe("PaperAdapter — readSource delegation", () => {
-  it("getMarketConstraints delegates to readSource verbatim", async () => {
-    const fetchImpl = vi.fn();
-    const readSource = {
-      provider: "polymarket" as const,
-      listMarkets: vi.fn(),
-      placeOrder: vi.fn(),
-      cancelOrder: vi.fn(),
-      getOrder: vi.fn(),
-      getMarketConstraints: vi
-        .fn()
-        .mockResolvedValue({ minShares: 5, tickSize: 0.01, minUsdcNotional: 1 }),
-    } satisfies MarketProviderPort;
+	it("getMarketConstraints delegates to readSource verbatim", async () => {
+		const fetchImpl = vi.fn();
+		const readSource = {
+			provider: "polymarket" as const,
+			listMarkets: vi.fn(),
+			placeOrder: vi.fn(),
+			cancelOrder: vi.fn(),
+			getOrder: vi.fn(),
+			getMarketConstraints: vi.fn().mockResolvedValue({
+				minShares: 5,
+				tickSize: 0.01,
+				minUsdcNotional: 1,
+			}),
+		} satisfies MarketProviderPort;
 
-    const adapter = new PaperAdapter({
-      sidecarBaseUrl: "http://sidecar:9100",
-      readSource,
-      fetchImpl,
-    });
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			readSource,
+			fetchImpl,
+		});
 
-    const constraints = await adapter.getMarketConstraints(
-      "tok-1",
-      "limit"
-    );
-    expect(constraints).toEqual({
-      minShares: 5,
-      tickSize: 0.01,
-      minUsdcNotional: 1,
-    });
-    expect(readSource.getMarketConstraints).toHaveBeenCalledWith(
-      "tok-1",
-      "limit"
-    );
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
+		const constraints = await adapter.getMarketConstraints("tok-1", "limit");
+		expect(constraints).toEqual({
+			minShares: 5,
+			tickSize: 0.01,
+			minUsdcNotional: 1,
+		});
+		expect(readSource.getMarketConstraints).toHaveBeenCalledWith(
+			"tok-1",
+			"limit",
+		);
+		expect(fetchImpl).not.toHaveBeenCalled();
+	});
 
-  it("listMarkets delegates to readSource verbatim", async () => {
-    const fetchImpl = vi.fn();
-    const readSource = {
-      provider: "polymarket" as const,
-      listMarkets: vi.fn().mockResolvedValue([]),
-      placeOrder: vi.fn(),
-      cancelOrder: vi.fn(),
-      getOrder: vi.fn(),
-      getMarketConstraints: vi.fn(),
-    } satisfies MarketProviderPort;
+	it("listMarkets delegates to readSource verbatim", async () => {
+		const fetchImpl = vi.fn();
+		const readSource = {
+			provider: "polymarket" as const,
+			listMarkets: vi.fn().mockResolvedValue([]),
+			placeOrder: vi.fn(),
+			cancelOrder: vi.fn(),
+			getOrder: vi.fn(),
+			getMarketConstraints: vi.fn(),
+		} satisfies MarketProviderPort;
 
-    const adapter = new PaperAdapter({
-      sidecarBaseUrl: "http://sidecar:9100",
-      readSource,
-      fetchImpl,
-    });
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			readSource,
+			fetchImpl,
+		});
 
-    const markets = await adapter.listMarkets({ status: "open" });
-    expect(markets).toEqual([]);
-    expect(readSource.listMarkets).toHaveBeenCalledWith({ status: "open" });
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
+		const markets = await adapter.listMarkets({ status: "open" });
+		expect(markets).toEqual([]);
+		expect(readSource.listMarkets).toHaveBeenCalledWith({ status: "open" });
+		expect(fetchImpl).not.toHaveBeenCalled();
+	});
+});
+
+describe("two-sided paper maker capability", () => {
+	it("refuses an old companion before dispatch and rejects contradictory tokens", async () => {
+		const fetchImpl = vi
+			.fn()
+			.mockResolvedValue(jsonResponse({ buildSha: "old" }));
+		const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+		const maker = makeIntent({
+			attributes: { token_id: "tok-1", quote_level: "0", placement: "limit" },
+		});
+		await expect(adapter.placeOrder(maker)).rejects.toBeInstanceOf(
+			PaperAdapterError,
+		);
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+		expect(String(fetchImpl.mock.calls[0]?.[0])).toContain("/version");
+		await expect(
+			adapter.placeOrder(
+				makeIntent({
+					attributes: {
+						token_id: "tok-1",
+						asset: "other",
+						quote_level: "0",
+						placement: "limit",
+					},
+				}),
+			),
+		).rejects.toBeInstanceOf(PaperAdapterError);
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("two-sided maker receipt and dispatch", () => {
+	const maker = () =>
+		makeIntent({
+			attributes: { token_id: "tok-1", quote_level: "0", placement: "limit" },
+		});
+	it("checks the stop fence before capability discovery and again before placement", async () => {
+		const fetchImpl = vi
+			.fn()
+			.mockResolvedValue(
+				jsonResponse({ makerAdmission: "exact-token-post-only-v1" }),
+			);
+		const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+		await expect(
+			adapter.placeOrder({
+				...maker(),
+				dispatch_fence: () => false,
+			} as OrderIntent),
+		).rejects.toMatchObject({ reason: "dispatch_fence" });
+		expect(fetchImpl).not.toHaveBeenCalled();
+		const fence = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+		await expect(
+			adapter.placeOrder({ ...maker(), dispatch_fence: fence } as OrderIntent),
+		).rejects.toMatchObject({ reason: "dispatch_fence" });
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+	});
+	it("accepts only receipts binding client, token and post-only admission", async () => {
+		const valid = {
+			order_id: "1",
+			client_order_id: maker().client_order_id,
+			status: "open",
+			filled_size_usdc: 0,
+			submitted_at: "2026-05-14T12:00:00Z",
+			attributes: { tokenId: "tok-1", post_only: true },
+		};
+		for (const receipt of [
+			valid,
+			{ ...valid, client_order_id: "other" },
+			{ ...valid, attributes: { ...valid.attributes, tokenId: "other" } },
+			{ ...valid, attributes: { ...valid.attributes, post_only: false } },
+		]) {
+			const fetchImpl = vi
+				.fn()
+				.mockResolvedValueOnce(
+					jsonResponse({ makerAdmission: "exact-token-post-only-v1" }),
+				)
+				.mockResolvedValueOnce(jsonResponse(receipt));
+			const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+			if (receipt === valid)
+				expect((await adapter.placeOrder(maker())).order_id).toBe("1");
+			else
+				await expect(adapter.placeOrder(maker())).rejects.toBeInstanceOf(
+					PaperAdapterError,
+				);
+		}
+	});
+});
+
+describe("two-sided maker order type", () => {
+	it("rejects unsupported types and contradictory placements before network access", async () => {
+		const fetchImpl = vi.fn();
+		const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+		for (const attrs of [
+			{ placement: "limit", orderType: "FOK" },
+			{ placement: "limit", orderType: "GTD" },
+			{ placement: "limit", orderType: "unknown" },
+			{ placement: "limit", orderType: null },
+			{ placement: "market_fok", post_only: true, orderType: "GTC" },
+		]) {
+			await expect(
+				adapter.placeOrder(
+					makeIntent({
+						attributes: { token_id: "tok-1", quote_level: "0", ...attrs },
+					}),
+				),
+			).rejects.toMatchObject({
+				details: { error_code: "paper_intent_invalid" },
+			});
+		}
+		expect(fetchImpl).not.toHaveBeenCalled();
+	});
+	it.each([undefined, "GTC"])(
+		"admits supported order type %s to capability discovery",
+		async (orderType) => {
+			const fetchImpl = vi
+				.fn()
+				.mockResolvedValue(jsonResponse({ buildSha: "old" }));
+			const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+			await expect(
+				adapter.placeOrder(
+					makeIntent({
+						attributes: {
+							token_id: "tok-1",
+							quote_level: "0",
+							placement: "limit",
+							...(orderType === undefined ? {} : { orderType }),
+						},
+					}),
+				),
+			).rejects.toMatchObject({
+				details: { error_code: "paper_sidecar_unavailable" },
+			});
+			expect(fetchImpl).toHaveBeenCalledTimes(1);
+		},
+	);
 });

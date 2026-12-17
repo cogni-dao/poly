@@ -226,7 +226,8 @@ def test_version_returns_pinned_shas(client):
     r = client.get("/version")
     assert r.status_code == 200
     body = r.json()
-    assert set(body.keys()) == {"buildSha", "bootId", "upstreamPaperTraderSha"}
+    assert set(body.keys()) == {"buildSha", "bootId", "upstreamPaperTraderSha", "makerAdmission"}
+    assert body["makerAdmission"] == "exact-token-post-only-v1"
     assert isinstance(body["buildSha"], str) and body["buildSha"]
     assert isinstance(body["bootId"], str) and body["bootId"]
     assert isinstance(body["upstreamPaperTraderSha"], str) and body["upstreamPaperTraderSha"]
@@ -969,3 +970,92 @@ print("native cold/cancel HTTP scenario passed:", stage)
         capture_output=True, text=True, timeout=15,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_maker_admission_refuses_crossing_and_wrong_token_before_placement():
+    """The unsorted raw book and exact identity govern maker admission."""
+    from pm_trader.deadline import ActionDeadline
+    from fastapi import HTTPException
+
+    class Market:
+        condition_id = "condition"
+        outcomes = ["Yes", "No"]
+
+        def get_token_id(self, name):
+            return {"yes": "token-yes", "no": "token-no"}[name.lower()]
+
+    book = {"asset_id": "token-yes", "market": "condition", "timestamp": str(int(time.time() * 1000)),
+            "bids": [{"price": "0.4", "size": "2"}],
+            "asks": [{"price": "0.7", "size": "1"}, {"price": "0.52", "size": "1"}]}
+    api = types.SimpleNamespace(get_market=lambda *args, **kwargs: Market(),
+                                _clob_get=lambda *args, **kwargs: book)
+    engine = types.SimpleNamespace(api=api)
+    req = server.PlaceOrderRequest(account_id="a", starting_balance_usdc=100,
+        client_order_id="x", market_id="condition", token_id="token-yes", outcome="0",
+        side="BUY", size_usdc=5, limit_price=0.5, maker_post_only=True,
+        attributes={"token_id": "token-yes", "placement": "limit"})
+    deadline = ActionDeadline(int(time.time() * 1000) + 3000)
+    assert server._maker_outcome(req, engine, "condition", deadline)[0] == "Yes"
+    assert server._maker_outcome(req.model_copy(update={"attributes": {"token_id": "token-yes", "placement": "limit", "orderType": "GTC"}}), engine, "condition", deadline)[0] == "Yes"
+    for attributes in (
+        {"placement": "limit", "orderType": "FOK"},
+        {"placement": "limit", "orderType": "GTD"},
+        {"placement": "limit", "orderType": "unknown"},
+        {"placement": "limit", "orderType": None},
+        {"placement": "market_fok", "orderType": "GTC"},
+    ):
+        def unexpected_lookup(*args, **kwargs):
+            raise AssertionError("invalid type reached market lookup")
+        with pytest.raises(HTTPException):
+            server._maker_outcome(req.model_copy(update={"attributes": attributes}), types.SimpleNamespace(api=types.SimpleNamespace(get_market=unexpected_lookup)), "condition", deadline)
+    for update in ({"limit_price": 0.6}, {"token_id": "unknown"}):
+        with pytest.raises(HTTPException):
+            server._maker_outcome(req.model_copy(update=update), engine, "condition", deadline)
+    book["timestamp"] = str(int(time.time() * 1000) - 6000)
+    with pytest.raises(HTTPException):
+        server._maker_outcome(req, engine, "condition", deadline)
+
+
+def test_maker_receipt_preserves_admission_on_status_read():
+    state = server.OrderState(upstream_id="1", client_order_id="client", intent_size_usdc=5,
+        status="open", filled_size_usdc=0, submitted_at="2026-01-01T00:00:00Z",
+        extra={"tokenId": "token-yes", "post_only": True})
+    assert server._to_receipt(state).attributes["post_only"] is True
+    state.status = "canceled"
+    receipt = server._to_receipt(state)
+    assert receipt.client_order_id == "client"
+    assert receipt.attributes["tokenId"] == "token-yes"
+    assert receipt.attributes["post_only"] is True
+
+
+def test_book_age_is_rechecked_after_sqlite_write_lock(tmp_path):
+    import sqlite3
+    from pm_trader.orders import create_order, init_orders_schema
+    from pm_trader.deadline import ActionDeadline
+    from pm_trader.models import OrderRejectedError
+
+    path = tmp_path / "orders.sqlite"
+    conn = sqlite3.connect(path)
+    init_orders_schema(conn)
+    conn.commit()
+    locked = threading.Event()
+    def hold_writer():
+        writer = sqlite3.connect(path)
+        writer.execute("BEGIN IMMEDIATE")
+        locked.set()
+        time.sleep(0.35)
+        writer.rollback()
+        writer.close()
+    worker = threading.Thread(target=hold_writer)
+    worker.start()
+    try:
+        assert locked.wait(2)
+        with pytest.raises(OrderRejectedError):
+            create_order(conn, market_slug="fixture", market_condition_id="condition",
+                outcome="yes", side="buy", amount=5, limit_price=0.5,
+                deadline=ActionDeadline(int(time.time() * 1000) + 3000),
+                book_timestamp_ms=time.time() * 1000 - 4800)
+        assert conn.execute("SELECT count(*) FROM limit_orders").fetchone()[0] == 0
+    finally:
+        worker.join()
+        conn.close()
