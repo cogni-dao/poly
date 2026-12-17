@@ -154,10 +154,19 @@ export async function recoverPendingOrderAccounting(
 			row.status === "pending")
 			? "canceled"
 			: row.status;
+	// Resting evidence requests accounting progress, not terminal completion.
+	// The ledger retains the stored terminal status when merging a pending marker.
+	const pendingWriteStatus =
+		(effectiveStatus === "canceled" || effectiveStatus === "filled") &&
+		isPendingResting(marker)
+			? matchedShares !== null
+				? "partial"
+				: "open"
+			: effectiveStatus;
 	await deps.ledger.updateStatus({
 		client_order_id: row.client_order_id,
 		order_id: row.order_id,
-		status: effectiveStatus,
+		status: pendingWriteStatus,
 		fill_accounting_pending: marker,
 	});
 	deps.report(
@@ -218,7 +227,7 @@ export async function recoverPendingOrderAccounting(
 		await deps.ledger.updateStatus({
 			client_order_id: row.client_order_id,
 			order_id: row.order_id,
-			status: effectiveStatus,
+			status: pendingWriteStatus,
 			fill_accounting_pending: tapeMarker,
 		});
 	const priorCost = Number(row.attributes?.filled_size_usdc);
@@ -241,7 +250,7 @@ export async function recoverPendingOrderAccounting(
 	await deps.ledger.updateStatus({
 		client_order_id: row.client_order_id,
 		order_id: row.order_id,
-		status: complete ? "filled" : effectiveStatus,
+		status: complete ? "filled" : pendingWriteStatus,
 		filled_size_usdc: fills.filledUsdc,
 		fill_price: fills.fillPrice,
 		total_shares: fills.filledShares,
