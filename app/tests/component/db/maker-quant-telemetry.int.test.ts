@@ -722,7 +722,7 @@ describe("poly_maker_quant_telemetry & poly.account.maker-ledger-snapshot.v1", (
 					condition_id: conditionId,
 					...extra,
 				},
-				eventName: "poly.account.maker_risk_exposure.complete",
+				eventName: "feature.poly_account.maker_risk_exposure.complete",
 				handler,
 			});
 		vi.setSystemTime(new Date("2026-12-15T15:00:00.000Z"));

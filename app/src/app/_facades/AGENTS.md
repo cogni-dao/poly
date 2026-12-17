@@ -36,7 +36,7 @@ Thin app-layer wrappers that resolve dependencies, bind request context, map DTO
 
 ## Public Surface
 
-- **Exports:** `authenticateQualification / qualifyDeployment` (service-authenticated release qualification); feature facade functions for use-case coordination, including operator-attested identity nonce creation and redemption; `algorithmNetPnlGet` (authenticated app-role account-read transport)
+- **Exports:** `authenticateQualification / qualifyDeployment` (service-authenticated release qualification); feature facade functions for use-case coordination, including operator-attested identity nonce creation and redemption; `algorithmNetPnlGet` and `makerRiskExposureGet` (authenticated app-role account-read transports)
 - **Files considered API:** \*_/_.server.ts
 
 ## Ports (optional)
