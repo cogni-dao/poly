@@ -1440,6 +1440,37 @@ async function main() {
 				error: "lost_transport_response",
 			});
 			await checkReservation();
+			// Pre-structured maker refusals must not bury an actual ambiguous
+			// transport result, even across a page boundary or a risk reset.
+			await sql`insert into poly_copy_trade_fills select (jsonb_populate_record(null::poly_copy_trade_fills,
+				to_jsonb(f)||jsonb_build_object('fill_id','legacy-'||n,'client_order_id','legacy-'||n,
+				'created_at','2026-12-14T01:00:00Z','updated_at','2026-12-14T01:00:01Z',
+				'attributes',f.attributes || '{"placement":"limit","quote_level":"0","error":"authorize_denied"}'::jsonb))).*
+				from poly_copy_trade_fills f cross join generate_series(1,303) n where f.client_order_id='unknown-client'`;
+			await checkReservation();
+			const missing = async () =>
+				(
+					await ledger.listMakerRecoveryPage({
+						billingAccountId: key.billingAccountId,
+						mode: "live",
+					})
+				).filter((row) => row.order_id === null);
+			assert.deepEqual(
+				(await missing()).map((row) => row.client_order_id),
+				["unknown-client"],
+			);
+			// The same label after structured proofs, conflicting evidence, and
+			// legacy timeouts are still uncertain. Keep their entire reservations.
+			await sql`update poly_copy_trade_fills set updated_at=now() where fill_id='legacy-1'`;
+			await sql`update poly_copy_trade_fills set shares=1 where fill_id='legacy-2'`;
+			await sql`update poly_copy_trade_fills set attributes=attributes || '{"error":"timeout"}'::jsonb where fill_id='legacy-3'`;
+			assert.equal((await missing()).length, 4);
+			assert.equal(
+				(await exposure()).find((g) => g.market_id.endsWith(unknownId))
+					?.unidentified_usdc,
+				9,
+			);
+			await sql`delete from poly_copy_trade_fills where client_order_id like 'legacy-%'`;
 			trace("inject_unknown", { condition: unknownId, reserved: 2.25 });
 		}
 		if (stage === "B" && scenario === "unknown") {

@@ -1010,6 +1010,8 @@ describe("maker recovery", () => {
 		expect(report).toHaveBeenCalledWith({
 			phase: "missing_order_id",
 			client_order_id: "unknown",
+			status: "pending",
+			authorization_denied: false,
 		});
 		expect(deps.cancel).not.toHaveBeenCalled();
 		report.mockClear();

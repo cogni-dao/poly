@@ -494,6 +494,7 @@ export async function recoverMakerOrders(deps: {
 		});
 		let next = 0;
 		let accountingUnconfirmed = false;
+		let reportedMissingId = false;
 		await Promise.all(
 			Array.from({ length: Math.min(4, rows.length) }, async () => {
 				for (;;) {
@@ -555,9 +556,17 @@ export async function recoverMakerOrders(deps: {
 					}
 					if (!row.order_id) {
 						complete = false;
+						// One bounded diagnostic per page. Historical refusals can number
+						// in the thousands. Never emit a raw adapter error or token.
+						if (reportedMissingId) continue;
+						reportedMissingId = true;
 						deps.report({
 							phase: "missing_order_id",
 							client_order_id: row.client_order_id,
+							status: row.status,
+							observed_at_ms: row.observed_at?.getTime(),
+							authorization_denied:
+								row.attributes?.error === "authorize_denied",
 						});
 						continue;
 					}
