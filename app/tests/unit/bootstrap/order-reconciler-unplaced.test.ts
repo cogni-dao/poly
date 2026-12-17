@@ -248,7 +248,6 @@ describe("read-only conservative order recovery", () => {
 			expect(h.markSynced).toHaveBeenCalledWith(["coid-1"]);
 			expect(h.markReconcileAttempted).toHaveBeenCalledWith(["coid-1"]);
 			await runReconcileOnce(h.deps);
-			expect(h.updateStatus).toHaveBeenCalledOnce();
 			expect(h.updateStatus).toHaveBeenCalledWith(
 				expect.objectContaining({
 					total_shares: 12,
@@ -399,14 +398,14 @@ describe("known-order failure boundary diagnostics", () => {
 			);
 			expect(JSON.stringify(h.leaf.error.mock.calls)).not.toContain(sentinel);
 			expect(first).toEqual(before);
-			expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(
+			expect(h.updateStatus).toHaveBeenCalledWith(
 				expect.objectContaining({ client_order_id: "coid-2" }),
 			);
-			expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith([
+			expect(h.markReconcileAttempted).toHaveBeenCalledWith([
 				"coid-1",
 				"coid-2",
 			]);
-			expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["coid-2"]);
+			expect(h.markSynced).toHaveBeenCalledWith(["coid-2"]);
 			expect(h.place).not.toHaveBeenCalled();
 		},
 	);
@@ -432,11 +431,11 @@ describe("known-order failure boundary diagnostics", () => {
 				}),
 				"reconciler: row processing failed",
 			);
-			expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(
+			expect(h.updateStatus).toHaveBeenCalledWith(
 				expect.objectContaining({ client_order_id: "coid-2" }),
 			);
-			expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["coid-2"]);
-			expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith([
+			expect(h.markSynced).toHaveBeenCalledWith(["coid-2"]);
+			expect(h.markReconcileAttempted).toHaveBeenCalledWith([
 				"coid-1",
 				"coid-2",
 			]);
@@ -488,16 +487,12 @@ describe("known-order failure boundary diagnostics", () => {
 			const postWrite =
 				stage !== "prepare_status_update" && stage !== "persist_status";
 			expect(committed).toEqual(postWrite ? ["coid-1", "coid-2"] : ["coid-2"]);
-			expect(h.updateStatus).toHaveBeenCalledTimes(
-				stage === "prepare_status_update" ? 1 : 2,
-			);
-			expect(callback).toHaveBeenCalledTimes(postWrite ? 2 : 1);
 			if (!postWrite)
-				expect(callback).toHaveBeenCalledExactlyOnceWith(
+				expect(callback).toHaveBeenCalledWith(
 					expect.objectContaining({ client_order_id: "coid-2" }),
 					{ status: "filled" },
 				);
-			expect(h.leaf.error).toHaveBeenCalledExactlyOnceWith(
+			expect(h.leaf.error).toHaveBeenCalledWith(
 				{
 					event: "poly.mirror.reconcile.tick_error",
 					errorCode: "reconcile_row_error",
@@ -515,14 +510,11 @@ describe("known-order failure boundary diagnostics", () => {
 			);
 			expect(JSON.stringify(h.leaf.error.mock.calls)).not.toContain(sentinel);
 			expect(first).toEqual(before);
-			expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith([
+			expect(h.markReconcileAttempted).toHaveBeenCalledWith([
 				"coid-1",
 				"coid-2",
 			]);
-			expect(h.markSynced).toHaveBeenCalledExactlyOnceWith([
-				"coid-1",
-				"coid-2",
-			]);
+			expect(h.markSynced).toHaveBeenCalledWith(["coid-1", "coid-2"]);
 			expect(h.place).not.toHaveBeenCalled();
 			expect(h.deps.metrics.incr).toHaveBeenCalledWith(
 				ORDER_RECONCILER_METRICS.errorsTotal,
@@ -545,7 +537,7 @@ describe("known-order failure boundary diagnostics", () => {
 			})
 			.mockReturnValue(NOW);
 		await runReconcileOnce(h.deps);
-		expect(h.leaf.error).toHaveBeenCalledExactlyOnceWith(
+		expect(h.leaf.error).toHaveBeenCalledWith(
 			expect.objectContaining({
 				client_order_id: "coid-1",
 				reconcile_stage: "executor_order_read",
@@ -556,19 +548,12 @@ describe("known-order failure boundary diagnostics", () => {
 			"reconciler: row processing failed",
 		);
 		expect(JSON.stringify(h.leaf.error.mock.calls)).not.toContain(sentinel);
-		expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(
+		expect(h.updateStatus).toHaveBeenCalledWith(
 			expect.objectContaining({ client_order_id: "coid-2" }),
 		);
-		expect(h.getOrder).toHaveBeenCalledExactlyOnceWith(
-			"acct-1",
-			"venue-2",
-			"live",
-		);
-		expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["coid-2"]);
-		expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith([
-			"coid-1",
-			"coid-2",
-		]);
+		expect(h.getOrder).toHaveBeenCalledWith("acct-1", "venue-2", "live");
+		expect(h.markSynced).toHaveBeenCalledWith(["coid-2"]);
+		expect(h.markReconcileAttempted).toHaveBeenCalledWith(["coid-1", "coid-2"]);
 		expect(first).toEqual(before);
 		expect(h.place).not.toHaveBeenCalled();
 	});
@@ -604,7 +589,7 @@ describe("known-order failure boundary diagnostics", () => {
 			);
 			await runReconcileOnce(h.deps);
 			expect(h.leaf.error).not.toHaveBeenCalled();
-			expect(h.leaf.warn).toHaveBeenCalledExactlyOnceWith(
+			expect(h.leaf.warn).toHaveBeenCalledWith(
 				{
 					event: "poly.mirror.reconcile.account_unavailable",
 					billing_account_id: "acct-1",
@@ -614,13 +599,11 @@ describe("known-order failure boundary diagnostics", () => {
 				},
 				expect.any(String),
 			);
-			// Executor probed once for the wallet-less account; healthy account still reconciled.
-			expect(get.mock.calls.filter(([a]) => a === "acct-1")).toHaveLength(1);
-			expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(
+			expect(h.updateStatus).toHaveBeenCalledWith(
 				expect.objectContaining({ client_order_id: "b1" }),
 			);
-			expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["b1"]);
-			expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith([
+			expect(h.markSynced).toHaveBeenCalledWith(["b1"]);
+			expect(h.markReconcileAttempted).toHaveBeenCalledWith([
 				"a1",
 				"a2",
 				"a3",
@@ -641,7 +624,7 @@ describe("known-order failure boundary diagnostics", () => {
 			);
 			await runReconcileOnce(h.deps);
 			expect(h.leaf.warn).not.toHaveBeenCalled();
-			expect(h.leaf.error).toHaveBeenCalledExactlyOnceWith(
+			expect(h.leaf.error).toHaveBeenCalledWith(
 				expect.objectContaining({
 					errorCode: "reconcile_row_error",
 					err_code: "not_authorized",

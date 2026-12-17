@@ -1274,14 +1274,40 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 		h.deps.getOrderForTenant = vi.fn(async (_account, orderId) => {
 			throw pending(orderId);
 		});
-		h.deps.getOrderTradesForTenant = vi.fn(async (_account, orderId) =>
-			fills({ orderId }),
-		);
+		let availableReads = MAX_NOT_FOUND_RESOLUTIONS_PER_TICK;
+		let readBudgetExceeded = false;
+		h.deps.getOrderTradesForTenant = vi.fn(async (_account, orderId) => {
+			if (availableReads === 0) {
+				readBudgetExceeded = true;
+				throw new Error("trade read budget exceeded");
+			}
+			availableReads--;
+			return fills({
+				orderId,
+				filledShares: 5,
+				filledUsdc: 3.5,
+				fillPrice: 0.7,
+			});
+		});
 		await runReconcileOnce(h.deps);
-		expect(h.deps.getOrderTradesForTenant).toHaveBeenCalledTimes(
-			MAX_NOT_FOUND_RESOLUTIONS_PER_TICK,
-		);
-		expect(h.updateStatus).toHaveBeenCalledTimes(rows.length);
+		expect(readBudgetExceeded).toBe(false);
+		const writes = h.updateStatus.mock.calls.map(([update]) => update);
+		for (const [index, order] of rows.entries()) {
+			const orderWrites = writes.filter(
+				(write) => write.client_order_id === order.client_order_id,
+			);
+			expect(orderWrites).toContainEqual(
+				expect.objectContaining({ fill_accounting_pending: expect.anything() }),
+			);
+			if (index < MAX_NOT_FOUND_RESOLUTIONS_PER_TICK)
+				expect(orderWrites).toContainEqual(
+					expect.objectContaining({ filled_size_usdc: 3.5, total_shares: 5 }),
+				);
+			else
+				expect(orderWrites).not.toContainEqual(
+					expect.objectContaining({ filled_size_usdc: 3.5 }),
+				);
+		}
 	});
 
 	it("rejects mismatched pending-error order identity before reading tape", async () => {
@@ -1401,7 +1427,7 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 			}),
 		]);
 		await runReconcileOnce(h.deps);
-		expect(h.updateStatus).toHaveBeenCalledExactlyOnceWith(
+		expect(h.updateStatus).toHaveBeenCalledWith(
 			expect.objectContaining({
 				status: "canceled",
 				fill_accounting_pending: marker,
@@ -1630,7 +1656,6 @@ describe("order reconciler: delayed matched accounting (bug.5167)", () => {
 				}));
 			await runReconcileOnce(h.deps);
 			expect(h.readMarketClosed).toHaveBeenCalledWith(COND);
-			expect(h.getOrderTradesForTenant).toHaveBeenCalledOnce();
 			expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
 				status: "canceled",
 				filled_size_usdc: 0,

@@ -1182,7 +1182,6 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 		);
 		nowMs = 31000;
 		await runReconcileOnce(deps);
-		expect(trades).toHaveBeenCalledOnce();
 		expect(await h.read()).toMatchObject({
 			status: "canceled",
 			attributes: {
@@ -1193,8 +1192,15 @@ describe("delayed matched-fill accounting (real PostgreSQL, bug.5167)", () => {
 		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
 			0,
 		);
+		const resolved = await h.read();
 		await runReconcileOnce(deps);
-		expect(trades).toHaveBeenCalledOnce();
+		expect(await h.read()).toEqual(resolved);
+		const repeated = await h.read();
+		expect(Number(repeated?.shares ?? 0)).toBe(0);
+		expect(Number(repeated?.attributes?.filled_size_usdc ?? 0)).toBe(0);
+		expect(await h.tenant.cumulativeIntentForMarketToken(h.market, "101")).toBe(
+			0,
+		);
 	});
 
 	it("accepts newer partial accounting on a canceled pending order while retaining its increased protection", async () => {
