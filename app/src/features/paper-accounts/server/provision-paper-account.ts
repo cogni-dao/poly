@@ -181,7 +181,7 @@ export async function provisionPaperAccount(
 				}>
 			)[0];
 			const grants = await tx.execute(
-				sql`select per_order_usdc_cap, daily_usdc_cap, expires_at from poly_wallet_grants where billing_account_id=${input.billingAccountId} and wallet_connection_id=${row.id} and revoked_at is null and (expires_at is null or expires_at > ${now}) order by created_at desc limit 1`,
+				sql`select per_order_usdc_cap, daily_usdc_cap, expires_at from poly_wallet_grants where billing_account_id=${input.billingAccountId} and wallet_connection_id=${row.id} and revoked_at is null and (expires_at is null or expires_at > ${now.toISOString()}::timestamptz) order by created_at desc limit 1`,
 			);
 			const grant = (
 				grants as unknown as Array<{
@@ -287,7 +287,7 @@ export async function provisionPaperAccount(
 
 	if (input.experiment) {
 		await tx.execute(
-			sql`insert into poly_paper_experiments (billing_account_id, owner_user_id, connection_id, environment, experiment_id, arm, stop_policy, stop_at) values (${input.billingAccountId}, ${input.createdByUserId}, ${inserted.id}, ${input.experiment.environment}, ${input.experiment.experimentId}, ${input.experiment.arm}, ${input.experiment.stopPolicy}, ${new Date(input.experiment.stopAt)})`,
+			sql`insert into poly_paper_experiments (billing_account_id, owner_user_id, connection_id, environment, experiment_id, arm, stop_policy, stop_at) values (${input.billingAccountId}, ${input.createdByUserId}, ${inserted.id}, ${input.experiment.environment}, ${input.experiment.experimentId}, ${input.experiment.arm}, ${input.experiment.stopPolicy}, ${new Date(input.experiment.stopAt).toISOString()}::timestamptz)`,
 		);
 	}
 	return {
