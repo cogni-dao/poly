@@ -39,7 +39,7 @@ export function guidanceIssuer(
 }
 
 export interface PrioritizerGuidance {
-	getSigner(): Promise<ServiceAssertionSigner | null>;
+	getPublicJwks(): Promise<ReturnType<ServiceAssertionSigner["jwks"]> | null>;
 	readonly read: ToolImplementation<KnowledgeReadInput, KnowledgeReadOutput>;
 }
 
@@ -92,7 +92,7 @@ export function createPrioritizerGuidance(deps: {
 		},
 	});
 	return {
-		getSigner,
+		getPublicJwks: async () => (await getSigner())?.jwks() ?? null,
 		read: guidanceRead({
 			principalId: deps.principalId,
 			localRead,

@@ -8,7 +8,7 @@ import {
 	sumMakerNetMicros,
 } from "@cogni/poly-graphs";
 import type { PolyAccountAlgorithmNetPnlResponse } from "@cogni/poly-node-contracts";
-import { rankScore, type WorkItemQueryPort } from "@cogni/work-items";
+import { rankScore, toWorkItemId, type WorkItemsPort } from "@cogni/work-items";
 import type { KnowledgeStorePort } from "@cogni-dao/knowledge-store";
 import type { MetricService } from "@cogni-dao/metrics";
 
@@ -26,7 +26,7 @@ type Store = {
 export type MakerReviewDeps = {
 	metrics: MetricService | undefined;
 	knowledge: KnowledgeStorePort | undefined;
-	workItems: WorkItemQueryPort;
+	workItems: Pick<WorkItemsPort, "list" | "listSummaries">;
 	store: Store;
 	plannerDigest: string;
 	parseParams(input: unknown): Params | null;
@@ -383,7 +383,7 @@ export async function beginMakerReview(
 			Object.fromEntries(ids.map((id, i) => [id, entries[i]?.content ?? ""])),
 		);
 		sources["planner-source"] = PLANNER_EXCERPT;
-		const work = await deps.workItems.list({
+		const work = await deps.workItems.listSummaries({
 			text: "maker",
 			statuses: [
 				"needs_triage",
@@ -401,16 +401,34 @@ export async function beginMakerReview(
 			sortDirection: "desc",
 			limit: 20,
 		});
+		const top = work.items.slice(0, 5);
+		const details = top.length
+			? await deps.workItems.list({
+					ids: top.map((i) => toWorkItemId(i.id)),
+					limit: top.length,
+				})
+			: { items: [], nextCursor: undefined };
+		const byId = new Map(
+			details.items.map((item) => [item.id as string, item]),
+		);
 		const items: Array<Record<string, unknown>> = [];
-		let incomplete = !!work.nextCursor;
-		for (const i of work.items) {
+		let incomplete =
+			!!work.nextCursor || work.pageInfo.hasMore || !!details.nextCursor;
+		for (const [index, i] of work.items.entries()) {
+			const detail = index < top.length ? byId.get(i.id) : undefined;
+			const aligned =
+				detail &&
+				detail.id === i.id &&
+				detail.title === i.title &&
+				detail.status === i.status;
+			if (index < top.length && !aligned) incomplete = true;
 			const item = {
 				id: i.id,
 				title: i.title.slice(0, 200),
 				status: i.status,
 				priority: i.priority,
-				rankScore: rankScore(i.scores),
-				summary: i.summary?.slice(0, 400),
+				rankScore: rankScore(i.scores ?? undefined),
+				summary: aligned ? detail.summary?.slice(0, 400) : undefined,
 			};
 			if (
 				JSON.stringify({ items: [...items, item], incomplete: true }).length >
@@ -420,7 +438,10 @@ export async function beginMakerReview(
 				break;
 			}
 			items.push(item);
-			if (i.title.length > 200 || (i.summary?.length ?? 0) > 400)
+			if (
+				i.title.length > 200 ||
+				(aligned && (detail.summary?.length ?? 0) > 400)
+			)
 				incomplete = true;
 		}
 		sources["matching-work"] = JSON.stringify({ items, incomplete });

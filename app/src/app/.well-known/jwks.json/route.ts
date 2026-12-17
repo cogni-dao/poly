@@ -3,14 +3,14 @@
 
 /** Public allowlisted signing key only; an unconfigured home answers 404. */
 import { NextResponse } from "next/server";
-import { getContainer } from "@/bootstrap/container";
+import { getPublicJwks } from "@/app/_facades/prioritizer-guidance.server";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 export async function GET(): Promise<NextResponse> {
-	const signer = await getContainer().prioritizerGuidance.getSigner();
-	if (!signer)
+	const jwks = await getPublicJwks();
+	if (!jwks)
 		return NextResponse.json(
 			{ error: "not_found" },
 			{
@@ -18,7 +18,7 @@ export async function GET(): Promise<NextResponse> {
 				headers: { "cache-control": "no-store" },
 			},
 		);
-	return NextResponse.json(signer.jwks(), {
+	return NextResponse.json(jwks, {
 		headers: { "cache-control": "public, max-age=60" },
 	});
 }

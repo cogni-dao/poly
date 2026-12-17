@@ -14,11 +14,14 @@ import type { MakerReviewDeps } from "@/features/capability-plane/maker-review";
 import { createMakerReviewStore } from "@/features/capability-plane/maker-review-store";
 import type { RequestContext } from "@/shared/observability";
 
-export function resolveMakerReviewDeps(args: {
-	accountId: string;
-	userId: string;
-	runId: string;
-}, ctx: RequestContext): MakerReviewDeps {
+export function resolveMakerReviewDeps(
+	args: {
+		accountId: string;
+		userId: string;
+		runId: string;
+	},
+	ctx: RequestContext,
+): MakerReviewDeps {
 	const c = getContainer();
 	const persistence = createMakerReviewPersistence({
 		db: resolveAppDb,
@@ -28,7 +31,7 @@ export function resolveMakerReviewDeps(args: {
 	return {
 		metrics: c.goalMetrics,
 		knowledge: c.knowledgeStorePort,
-		workItems: c.workItemQuery,
+		workItems: c.doltgresWorkItems,
 		store: createMakerReviewStore({
 			persistence,
 			accountId: args.accountId,

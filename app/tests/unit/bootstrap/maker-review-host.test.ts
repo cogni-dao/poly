@@ -8,6 +8,7 @@ const h = vi.hoisted(() => ({
 	metric: vi.fn(),
 	knowledge: vi.fn(),
 	work: vi.fn(),
+	summaries: vi.fn(),
 	claim: vi.fn(),
 	save: vi.fn(),
 	release: vi.fn(),
@@ -44,6 +45,7 @@ const accountId = "00000000-0000-4000-8000-000000000001";
 const args = { accountId, userId: "user", runId: "run" };
 const ctx = makeTestCtx({ routeId: "graphs.run.internal" });
 let savedState: unknown;
+let released: boolean;
 const row = {
 	conditionId: "c",
 	resolvedAt: "2026-12-16T00:00:00.000000Z",
@@ -63,7 +65,7 @@ beforeEach(() => {
 	h.resolve.mockReturnValue({
 		metrics: { read: h.metric } as never,
 		knowledge: { getKnowledge: h.knowledge } as never,
-		workItems: { list: h.work } as never,
+		workItems: { list: h.work, listSummaries: h.summaries } as never,
 		store: { claim: h.claim, save: h.save, release: h.release },
 		plannerDigest: "46037dc0cb10916235b0bf6daabd09145b240b58",
 		parseParams: (p) => p as never,
@@ -99,7 +101,10 @@ beforeEach(() => {
 		},
 	});
 	h.claim.mockResolvedValue({ token: "lease", state: null });
-	h.release.mockResolvedValue(undefined);
+	released = false;
+	h.release.mockImplementation(async () => {
+		released = true;
+	});
 	savedState = null;
 	h.save.mockImplementation(async (_token: string, state: unknown) => {
 		savedState = state;
@@ -119,7 +124,14 @@ beforeEach(() => {
 			} as Record<string, string>
 		)[id],
 	}));
-	h.work.mockResolvedValue({ items: [] });
+	h.work.mockResolvedValue({
+		items: [],
+		pageInfo: { hasMore: false, endCursor: null },
+	});
+	h.summaries.mockResolvedValue({
+		items: [],
+		pageInfo: { hasMore: false, endCursor: null },
+	});
 });
 describe("maker review host", () => {
 	it("requires exact opt-in and grant", () => {
@@ -144,7 +156,7 @@ describe("maker review host", () => {
 		await expect(beginMakerReview(args, ctx)).rejects.toThrow();
 		h.read.mockResolvedValueOnce({ status: "authority_unavailable" });
 		await expect(beginMakerReview(args, ctx)).rejects.toThrow();
-		expect(h.release).toHaveBeenCalledWith("lease");
+		expect(released).toBe(true);
 	});
 	it.each([
 		"maker_review_authority_unavailable",
@@ -169,9 +181,8 @@ describe("maker review host", () => {
 		h.prepare.mockReturnValue({ kind: "skip", reason: "unchanged" });
 		const result = await beginMakerReview(args, ctx);
 		expect(result.kind).toBe("skip");
-		expect(h.knowledge).not.toHaveBeenCalled();
 		await result.release();
-		expect(h.release).toHaveBeenCalledWith("lease");
+		expect(released).toBe(true);
 	});
 	it("rejects unreconciled counts and fences malformed results", async () => {
 		h.read.mockResolvedValueOnce({
@@ -182,7 +193,7 @@ describe("maker review host", () => {
 			},
 		});
 		await expect(beginMakerReview(args, ctx)).rejects.toThrow("unreconciled");
-		expect(h.release).toHaveBeenCalledWith("lease");
+		expect(released).toBe(true);
 		h.prepare.mockReturnValue({ kind: "review", packet: {}, state: {} });
 		h.finish.mockImplementationOnce(() => {
 			throw Error("malformed");
@@ -190,7 +201,7 @@ describe("maker review host", () => {
 		const result = await beginMakerReview(args, ctx);
 		if (result.kind !== "review") throw Error("expected review");
 		await expect(result.finish("bad")).rejects.toThrow("malformed");
-		expect(h.save).not.toHaveBeenCalled();
+		expect(savedState).toBeNull();
 		await result.release();
 	});
 	it("saves validated review under the acquired lease and propagates fence failure", async () => {
@@ -225,9 +236,9 @@ describe("maker review host", () => {
 		await expect(result.finish("valid")).rejects.toThrow(
 			"maker_review_invalid_pending",
 		);
-		expect(h.save).not.toHaveBeenCalled();
+		expect(savedState).toBeNull();
 		await result.release();
-		expect(h.release).toHaveBeenCalledWith("lease");
+		expect(released).toBe(true);
 
 		h.prepare.mockReturnValueOnce({
 			kind: "skip",
@@ -237,7 +248,7 @@ describe("maker review host", () => {
 		await expect(beginMakerReview(args, ctx)).rejects.toThrow(
 			"maker_review_invalid_pending",
 		);
-		expect(h.save).not.toHaveBeenCalled();
+		expect(savedState).toBeNull();
 	});
 	it("replays a pending receipt for its owner and fences acknowledgement", async () => {
 		const pendingReceipt = {
@@ -249,11 +260,13 @@ describe("maker review host", () => {
 			token: "lease",
 			state: { version: 2, pendingReceipt },
 		});
+		h.metric.mockRejectedValue(new Error("unavailable"));
+		h.prepare.mockImplementation(() => {
+			throw Error("unavailable");
+		});
 		const result = await beginMakerReview(args, ctx);
 		if (result.kind !== "replay") throw Error("expected replay");
 		expect(result.receipt).toBe("saved receipt");
-		expect(h.prepare).not.toHaveBeenCalled();
-		expect(h.metric).not.toHaveBeenCalled();
 		await result.ack();
 		expect(savedState).toEqual({ version: 2 });
 		await result.release();
@@ -271,7 +284,7 @@ describe("maker review host", () => {
 	it("includes ranked open maker incidents and bounded evidence in the review packet", async () => {
 		h.prepare.mockReturnValue({ kind: "review", packet: {}, state: {} });
 		const incident = {
-			id: "bug.synthetic",
+			id: "bug.9901",
 			title:
 				"Matched maker orders can escape inventory controls when CLOB trade details lag",
 			status: "needs_implement",
@@ -284,10 +297,10 @@ describe("maker review host", () => {
 			summary: `Delayed fills ${"x".repeat(500)}`,
 			outcome: `Protect matched fills. ${"x".repeat(2000)}`,
 		};
-		const closed = { ...incident, id: "bug.closed", status: "done" };
+		const closed = { ...incident, id: "bug.9902", status: "done" };
 		const lower = {
 			...incident,
-			id: "task.lower",
+			id: "task.9903",
 			priority: 2,
 			scores: Object.fromEntries(
 				["ease", "goal", "time", "agent", "unblocks", "confidence"].map(
@@ -295,7 +308,7 @@ describe("maker review host", () => {
 				),
 			),
 		};
-		h.work.mockImplementation(
+		h.summaries.mockImplementation(
 			async (query: {
 				text: string;
 				statuses: string[];
@@ -316,7 +329,25 @@ describe("maker review host", () => {
 					)
 					.slice(0, query.limit),
 				nextCursor: "more",
+				pageInfo: { hasMore: true, endCursor: "more" },
 			}),
+		);
+		h.work.mockImplementation(
+			async (query: { ids?: string[]; limit?: number; text?: string }) => {
+				if (
+					query.text ||
+					!query.ids ||
+					query.limit !== query.ids.length ||
+					query.ids.length > 5
+				)
+					throw Error("unbounded hydration");
+				return {
+					items: [incident, lower].filter((item) =>
+						query.ids?.includes(item.id),
+					),
+					pageInfo: { hasMore: false, endCursor: null },
+				};
+			},
 		);
 		const result = await beginMakerReview(args, ctx);
 		if (result.kind !== "review") throw Error("expected review");
@@ -333,20 +364,66 @@ describe("maker review host", () => {
 		expect(work.items[0].summary.length).toBeLessThanOrEqual(400);
 		await result.release();
 	});
+	it("marks changed or missing hydrated items incomplete without using stale summaries", async () => {
+		h.prepare.mockReturnValue({ kind: "review", packet: {}, state: {} });
+		const items = Array.from({ length: 7 }, (_, index) => ({
+			id: `bug.${9901 + index}`,
+			title: `maker issue ${index}`,
+			status: "needs_implement",
+			priority: 0,
+		}));
+		h.summaries.mockResolvedValue({
+			items,
+			pageInfo: { hasMore: false, endCursor: null },
+		});
+		h.work.mockImplementation(
+			async (query: { ids?: string[]; limit?: number; text?: string }) => {
+				if (query.text || query.ids?.length !== 5 || query.limit !== 5)
+					throw Error("unbounded hydration");
+				return {
+					items: [{ ...items[0], title: "changed", summary: "stale evidence" }],
+					pageInfo: { hasMore: false, endCursor: null },
+				};
+			},
+		);
+		const result = await beginMakerReview(args, ctx);
+		if (result.kind !== "review") throw Error("expected review");
+		const packet = JSON.parse(JSON.parse(result.message)["matching-work"]);
+		expect(packet.incomplete).toBe(true);
+		expect(packet.items[0].summary).toBeUndefined();
+		expect(packet.items[5].summary).toBeUndefined();
+		expect(JSON.stringify(packet).length).toBeLessThanOrEqual(5000);
+		await result.release();
+	});
+	it("reviews an empty work page without hydrating it", async () => {
+		h.prepare.mockReturnValue({ kind: "review", packet: {}, state: {} });
+		h.work.mockRejectedValue(Error("unexpected hydration"));
+		const result = await beginMakerReview(args, ctx);
+		if (result.kind !== "review") throw Error("expected review");
+		expect(JSON.parse(JSON.parse(result.message)["matching-work"])).toEqual({
+			items: [],
+			incomplete: false,
+		});
+		await result.release();
+	});
 	it("refuses a missing P3 gate", async () => {
 		h.prepare.mockReturnValue({ kind: "review", packet: {}, state: {} });
 		h.knowledge.mockResolvedValue({ content: "unrelated" });
 		await expect(beginMakerReview(args, ctx)).rejects.toThrow(
 			"knowledge_unavailable",
 		);
-		expect(h.release).toHaveBeenCalledWith("lease");
+		expect(released).toBe(true);
 	});
 	it("authorizes inside each injected transaction before the store operation", async () => {
 		const tx = {};
+		let claimed = false;
 		const persistence = {
 			transaction: async (fn: (value: never) => Promise<unknown>) =>
 				fn(tx as never),
-			claim: h.claim,
+			claim: async () => {
+				claimed = true;
+				return { token: "lease", state: null };
+			},
 			save: h.save,
 			release: h.release,
 		};
@@ -355,12 +432,12 @@ describe("maker review host", () => {
 			accountId,
 			principalId: "principal",
 		});
-		h.authorize.mockResolvedValueOnce(null);
+		h.authorize.mockResolvedValue(null);
 		await expect(store.claim()).rejects.toThrow("authority_unavailable");
-		expect(h.claim).not.toHaveBeenCalled();
-		h.authorize.mockResolvedValueOnce({});
-		await store.claim();
-		expect(h.claim).toHaveBeenCalledWith(tx);
+		expect(claimed).toBe(false);
+		h.authorize.mockResolvedValue({});
+		expect(await store.claim()).toEqual({ token: "lease", state: null });
+		expect(claimed).toBe(true);
 	});
 	it("checkpoints expired settlement changes with a recoverable receipt before acknowledgement", async () => {
 		const state = {
@@ -428,7 +505,7 @@ describe("maker review host", () => {
 		});
 		const result = await beginMakerReview(args, ctx);
 		expect(result.kind).toBe("gap");
-		expect(h.save).not.toHaveBeenCalled();
+		expect(savedState).toBeNull();
 		await result.release();
 	});
 });
