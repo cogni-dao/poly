@@ -294,6 +294,12 @@ export class LiteLlmAdapter implements LlmService {
       } else {
         logger.warn(httpErrorLog, "adapter.litellm.stream_http_error");
       }
+      // Release the unread body without exposing provider content or masking the HTTP error.
+      try {
+        await response.body?.cancel();
+      } catch {
+        // Cancellation is best effort; preserve the classified upstream failure.
+      }
       throw new LlmError(
         `LiteLLM API error: ${response.status}`,
         kind,
@@ -320,6 +326,7 @@ export class LiteLlmAdapter implements LlmService {
     const stream: AsyncIterable<ChatDeltaEvent> =
       (async function* (): AsyncGenerator<ChatDeltaEvent> {
         const reader = body.getReader();
+        let readerExhausted = false;
         const decoder = new TextDecoder();
         let fullContent = "";
         let finalUsage:
@@ -353,7 +360,10 @@ export class LiteLlmAdapter implements LlmService {
         try {
           while (true) {
             const { done, value } = await reader.read();
-            if (done) break;
+            if (done) {
+              readerExhausted = true;
+              break;
+            }
 
             // Feed decoded chunk to eventsource-parser
             const chunk = decoder.decode(value, { stream: true });
@@ -505,6 +515,13 @@ export class LiteLlmAdapter implements LlmService {
             return;
           }
         } finally {
+          if (!readerExhausted) {
+            try {
+              await reader.cancel();
+            } catch {
+              // Preserve the original stream outcome if cancellation fails.
+            }
+          }
           reader.releaseLock();
 
           // Only resolve on successful stream completion (not abort/error)
