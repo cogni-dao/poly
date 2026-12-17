@@ -1175,6 +1175,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let hasSeenExecutionSet = false;
 	let riskClear = false;
 	let latestRiskReading: MarketMakerRiskReading | null = null;
+	let riskReadStartedAtMs = Number.NEGATIVE_INFINITY;
+	const riskFresh = () => {
+		if (!deps.lane.risk) return riskClear;
+		const age = now() - riskReadStartedAtMs;
+		return (
+			riskClear &&
+			latestRiskReading !== null &&
+			age >= 0 &&
+			age < RISK_POLL_EVERY_MS
+		);
+	};
 	let riskStopReason: string | null = null;
 	let scanEpoch = 0;
 	const monotonicNow = deps.monotonicNow ?? (() => performance.now());
@@ -1941,7 +1952,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		);
 		const control =
 			executionEnabled &&
-			riskClear &&
+			riskFresh() &&
 			sessions.size + starting.size + pendingWarmActive.size < maxMarkets
 				? deps.captureExecution?.()
 				: null;
@@ -1954,7 +1965,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					event_id: candidate.eventId,
 					reason: !executionEnabled
 						? "control_off"
-						: !riskClear
+						: !riskFresh()
 							? "risk_unavailable"
 							: sessions.size + starting.size + pendingWarmActive.size >=
 									maxMarkets
@@ -2006,7 +2017,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					runtimeActive:
 						live() &&
 						executionEnabled &&
-						riskClear &&
+						riskFresh() &&
 						control() &&
 						scanEpoch === admittedScan,
 					windowOpen: monotonicNow() < expires,
@@ -2138,7 +2149,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					dirtyConditions.has(conditionId) ||
 					conditionOverflow ||
 					!executionEnabled ||
-					!riskClear ||
+					!riskFresh() ||
 					!control() ||
 					scanEpoch !== admittedScan ||
 					monotonicNow() >= expires ||
@@ -3009,7 +3020,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		// Count one failure per cycle, whether it failed to arm the marker,
 		// read exposure, persist the halt, or acknowledge the exact token.
 		try {
+			const startedAtMs = now();
 			const allowed = await runRiskCycle();
+			if (allowed && deps.lane.risk) {
+				const age = now() - startedAtMs;
+				if (age < 0 || age >= RISK_POLL_EVERY_MS)
+					throw new Error("maker_risk_read_expired");
+				riskReadStartedAtMs = startedAtMs;
+			}
 			if (dirtyHaltWrite && openRiskCheck)
 				throw new Error("maker_halt_persist_unconfirmed");
 			riskFailures = 0;
@@ -3564,12 +3582,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const run = (async () => {
 			if (!current() || !hydratedOnce) return;
 			if (pendingWarmActive.size > 0) {
-				if (!riskClear) {
+				if (!riskFresh()) {
 					riskClear = await riskAllowsAdmission();
 				}
 				for (const [, row] of [...pendingWarmActive.entries()]) {
 					if (!current()) break;
-					if (!riskClear || halt !== null) {
+					if (!riskFresh() || halt !== null) {
 						await cancelWarmActiveOrphan(row, "spent");
 						continue;
 					}
@@ -3616,6 +3634,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					if (!current()) {
 						facts.stop();
 						break;
+					}
+					// A token or feed read can outlive a risk interval. Join a
+					// concurrent check or renew expired evidence before sizing the slot.
+					if (riskEvaluation || (riskClear && !riskFresh())) {
+						riskClear = await riskAllowsAdmission();
+						if (!current()) {
+							facts.stop();
+							break;
+						}
 					}
 					const currentFacts = facts.current();
 					const game = currentFacts?.game;
@@ -3707,7 +3734,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							facts.stop();
 							break;
 						}
-						if (!riskClear || halt !== null) {
+						if (!riskFresh() || halt !== null || riskEvaluation) {
 							facts.stop();
 							await cancelWarmActiveOrphan(row, "spent");
 							continue;
@@ -3736,7 +3763,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}
 			}
 			if (pendingReadyEntries.size > 0 && current()) {
-				if (!riskClear) {
+				if (!riskFresh()) {
 					riskClear = await riskAllowsAdmission();
 				}
 				for (const [condId, staged] of [...pendingReadyEntries.entries()]) {
@@ -3789,15 +3816,22 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 	}
 
-	/** One interval: finals first, then free slots. Always reschedules while live. */
+	// Keep a single market scan in flight. Its token, feed and cleanup waits
+	// must not postpone subsequent risk checks for already-running sessions.
+	let scanningMarkets = false;
 	async function tick(): Promise<void> {
 		timer = null;
+		let rescheduled = false;
 		if (!live()) return;
 		try {
 			void flushConditions();
 			await ensureHydrated();
 			if (!live()) return;
 			if (!hydratedOnce) return;
+			if (scanningMarkets) {
+				riskClear = await riskAllowsAdmission();
+				return;
+			}
 			const over: string[] = [];
 			for (const [conditionId, session] of sessions) {
 				if (session.job.state() === "stopped") {
@@ -3863,8 +3897,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			}
 			await Promise.all(over.map((conditionId) => finish(conditionId)));
 			riskClear = await riskAllowsAdmission();
-			await promotePendingWarm();
-			await fill();
+			if (!live()) return;
+			if (deps.lane.risk) {
+				timer = schedule(() => void tick(), tickEveryMs);
+				rescheduled = true;
+			}
+			scanningMarkets = true;
+			try {
+				await promotePendingWarm();
+				if (live()) await fill();
+			} finally {
+				scanningMarkets = false;
+			}
 		} catch (error) {
 			riskClear = false;
 			riskStopReason = "lane_tick_failed";
@@ -3877,7 +3921,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				"market-maker lane tick failed; retrying next interval",
 			);
 		} finally {
-			if (live()) timer = schedule(() => void tick(), tickEveryMs);
+			if (live() && !rescheduled)
+				timer = schedule(() => void tick(), tickEveryMs);
 		}
 	}
 

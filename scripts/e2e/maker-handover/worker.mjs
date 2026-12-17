@@ -468,15 +468,7 @@ async function main() {
 					),
 			},
 			ledger,
-			stateStore: warmRisk
-				? {
-						...state,
-						loadState: async (...args) =>
-							(await state.loadState(...args)).sort((a, b) =>
-								a.conditionId.localeCompare(b.conditionId),
-							),
-					}
-				: state,
+			stateStore: state,
 			plannerDigest: identity.plannerDigest,
 			deriveConfigHash: () => identity.configHash,
 			resolveVenue: async () => simulatedMode,
