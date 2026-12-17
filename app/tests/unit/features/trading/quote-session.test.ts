@@ -129,6 +129,7 @@ function harness(options: {
 	}>;
 	/** markOrderId rejects this many times before it succeeds. */
 	markOrderIdFailures?: number;
+	beforeReceiptAck?: () => Promise<void>;
 	failPlace?: boolean;
 	/** recordDecision rejects on these calls (1-based). */
 	decisionFailAt?: readonly number[];
@@ -279,6 +280,7 @@ function harness(options: {
 		insertQuotePending,
 		markOrderId: async (params: { receipt: OrderReceipt }) => {
 			clock += delays.mark;
+			if (options.beforeReceiptAck) await options.beforeReceiptAck();
 			if ((markFailures.left ?? 0) > 0) {
 				markFailures.left -= 1;
 				log.push(`ack_failed:${params.receipt.order_id}`);
@@ -3480,6 +3482,66 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			expect(write).not.toHaveProperty("fill_accounting_resolution");
 		}
 		await h.session.stop();
+	});
+
+	it("does not withdraw a successor's adopted order when a committed receipt loses its acknowledgement", async () => {
+		const saved = deferred();
+		const ack = deferred();
+		const writer = harness({
+			executionMode: "live",
+			decide: () => decision({ signature: "post", orders: [quote(A, 0.48)] }),
+			beforeReceiptAck: vi.fn().mockImplementationOnce(() => {
+				saved.resolve();
+				return ack.promise;
+			}),
+		});
+		await saved.promise;
+		const [order] = writer.session.ownOrders();
+		if (!order) throw new Error("expected a resting order");
+		const drain = writer.session.stop("handover");
+		const successor = harness({
+			executionMode: "live",
+			adoptRestingOrders: true,
+			openRows: [
+				{
+					client_order_id: order.clientOrderId,
+					fill_id: order.fillId,
+					order_id: order.orderId,
+					status: "open",
+					billing_account_id: "billing-1",
+					target_id: TARGET,
+					market_id: MARKET,
+					token_id: A,
+					created_at: new Date(order.placedAtMs),
+					mode: "live",
+					limit_price: 0.48,
+					quote_level: "0",
+					size_usdc: 2.4,
+				},
+			],
+			orderReads: {
+				[order.orderId]: {
+					found: {
+						status: "open",
+						order_id: order.orderId,
+						client_order_id: order.clientOrderId,
+						filled_size_usdc: 0,
+					},
+				} as never,
+			},
+			decide: () => decision({ signature: "hold", orders: [] }),
+		});
+		await successor.session.idle();
+		expect(successor.session.ownOrders().map((o) => o.orderId)).toEqual([
+			order.orderId,
+		]);
+		ack.reject(new Error("lost receipt acknowledgement"));
+		await drain;
+		expect(writer.log).not.toContain(`cancel:${order.orderId}`);
+		expect(writer.markCanceledCalls).toEqual([]);
+		expect(writer.log).toContain(`ack:${order.orderId}`);
+		await successor.session.stop("cancel_orders");
+		expect(successor.log).toContain(`cancel:${order.orderId}`);
 	});
 
 	it("preserves resting orders on stop('handover'), adopts live orders on next boot, and cancels adopted orders on stop('cancel_orders')", async () => {

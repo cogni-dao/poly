@@ -4064,6 +4064,24 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		ownedOrder: QuoteSessionOrder | null,
 		error: unknown,
 	): Promise<void> {
+		const retryReceipt = async () => {
+			try {
+				await ledger.markOrderId({
+					client_order_id: clientOrderId,
+					receipt,
+				});
+			} catch (retryError) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "receipt_write_retry_failed",
+						order_id: receipt.order_id,
+						errorCode: errorCode(retryError),
+					},
+					"quote receipt still unrecorded for an owned resting order; the row waits for resync",
+				);
+			}
+		};
 		log.error(
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -4072,7 +4090,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				token_id: ownedOrder?.tokenId ?? null,
 				errorCode: errorCode(error),
 			},
-			"quote receipt write failed; withdrawing the venue order",
+			"quote receipt write failed; repairing the order record",
 		);
 		void requestResync();
 		let outcome: CancelOrderOutcome = { status: "unconfirmed" };
@@ -4080,6 +4098,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		let cancelAcknowledgedAtMs = cancelObservedAtMs;
 		const hasOrderId =
 			typeof receipt.order_id === "string" && receipt.order_id.length > 0;
+		// The receipt may have committed before its acknowledgement failed.
+		// A successor can already own this order. Repair only its ledger identity.
+		if (handingOver) return retryReceipt();
 		if (hasOrderId) {
 			// The withdrawal's ledger work is receipt repair, not a cancel
 			// settle: its timing line carries the venue split only.
@@ -4133,23 +4154,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					},
 					"quote venue cancel failed after a receipt write failure; the order stays owned",
 				);
-				try {
-					await ledger.markOrderId({
-						client_order_id: clientOrderId,
-						receipt,
-					});
-				} catch (retryError) {
-					log.error(
-						{
-							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-							phase: "receipt_write_retry_failed",
-							order_id: receipt.order_id,
-							errorCode: errorCode(retryError),
-						},
-						"quote receipt still unrecorded for an owned resting order; the row waits for resync",
-					);
-				}
-				return;
+				return retryReceipt();
 			}
 		}
 		if (hasOrderId && outcome.status !== "canceled") {
