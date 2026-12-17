@@ -20,6 +20,7 @@ import {
 	finalCancellationObservation,
 	isFillAccountingPendingError,
 	isPendingResting,
+	PendingCancelLivenessConflictError,
 	parseFillAccountingPending,
 	preparePendingOrderReceipt,
 	tradeHistoryZeroObservation,
@@ -109,17 +110,43 @@ export async function recoverMakerOrders(deps: {
 			return "unconfirmed";
 		}
 		const conditionId = extractConditionId(opts.row);
-		if (!opts.isNotFound && opts.marker && isPendingResting(opts.marker))
-			return "unconfirmed";
-		const openPromise = getOpenOrderIds();
-		if (!conditionId || !openPromise) return "unconfirmed";
-		try {
-			const openIds = await openPromise;
-			if (openIds.has(opts.orderId))
-				return opts.cancelProven &&
+		if (!conditionId) return "unconfirmed";
+		// Liveness gates completion, never authenticated positive accounting.
+		const observeLiveness = async (): Promise<
+			"absent" | "unconfirmed" | "resting"
+		> => {
+			let openIds: Set<string>;
+			try {
+				const openPromise = getOpenOrderIds();
+				if (!openPromise) return "unconfirmed";
+				openIds = await openPromise;
+			} catch {
+				return "unconfirmed";
+			}
+			if (openIds.has(opts.orderId)) {
+				if (
+					opts.cancelProven &&
 					openOrderReadStartedAtMs < opts.cancelAckObservedAtMs
-					? "unconfirmed"
-					: "resting";
+				)
+					return "unconfirmed";
+				if (opts.marker) {
+					opts.marker = {
+						...opts.marker,
+						restingObservedAtMs: Math.max(
+							openOrderReadStartedAtMs,
+							opts.marker.restingObservedAtMs ?? 0,
+						),
+					};
+					await deps.ledger.updateStatus({
+						client_order_id: opts.row.client_order_id,
+						order_id: opts.orderId,
+						status: opts.marker.matchedShares === null ? "open" : "partial",
+						fill_accounting_pending: opts.marker,
+						hot: true,
+					});
+				}
+				return "resting";
+			}
 			if (opts.isNotFound && opts.marker && isPendingResting(opts.marker)) {
 				const restingAtMs = opts.marker.restingObservedAtMs ?? 0;
 				if (openOrderReadStartedAtMs <= restingAtMs) return "unconfirmed";
@@ -132,11 +159,22 @@ export async function recoverMakerOrders(deps: {
 				await deps.ledger.updateStatus({
 					client_order_id: opts.row.client_order_id,
 					order_id: opts.orderId,
-					status: opts.row.status,
+					status: opts.marker.matchedShares === null ? "open" : "partial",
 					fill_accounting_pending: opts.marker,
 					hot: true,
 				});
 			}
+			return opts.marker && isPendingResting(opts.marker)
+				? "resting"
+				: "absent";
+		};
+		try {
+			// not_found needs absence before history can prove completion. A tape
+			// read while still resting cannot cover fills before a later absence.
+			// An unavailable listing still permits marker-owned positive progress.
+			const priorLiveness = opts.isNotFound ? await observeLiveness() : null;
+			if (!opts.marker && priorLiveness && priorLiveness !== "absent")
+				return priorLiveness;
 			const createdMs =
 				opts.row.created_at instanceof Date
 					? opts.row.created_at.getTime()
@@ -169,91 +207,100 @@ export async function recoverMakerOrders(deps: {
 						Math.max(1e-6, fills.filledUsdc * 1e-9)
 				)
 					return "unconfirmed";
-				if (
-					opts.marker &&
-					fills.filledShares >
-						(opts.marker.matchedShares ?? 0) +
-							Math.max(1e-6, (opts.marker.matchedShares ?? 0) * 1e-9)
-				)
-					await deps.ledger.updateStatus({
-						client_order_id: opts.row.client_order_id,
-						order_id: opts.orderId,
-						status: opts.row.status,
-						fill_accounting_pending: {
-							...advanceFillAccountingPending(
-								opts.marker,
-								fills.filledShares,
-								tradeReadReturnedAtMs,
-							),
-							quantityConflict: true,
-						},
-						hot: true,
-					});
-				const priorCost = Number(opts.row.attributes?.filled_size_usdc ?? 0);
-				if (Number.isFinite(priorCost) && fills.filledUsdc < priorCost)
-					return "unconfirmed";
 				const floor = Math.max(
 					opts.marker?.matchedShares ?? 0,
 					opts.expectedMatchedShares ?? 0,
 				);
 				const tolerance = Math.max(1e-6, floor * 1e-9);
-				const complete =
-					(!opts.pendingFillAccounting && !opts.marker) ||
-					(floor > 0 &&
-						(opts.expectedMatchedShares !== null
-							? Math.abs(opts.expectedMatchedShares - floor) <= tolerance &&
-								Math.abs(fills.filledShares - opts.expectedMatchedShares) <=
-									Math.max(1e-6, opts.expectedMatchedShares * 1e-9)
-							: opts.marker?.quantityConflict !== true) &&
-						Math.abs(fills.filledShares - floor) <= tolerance);
-				if (!complete && !opts.marker) return "unconfirmed";
-				const nowMs = tradeReadReturnedAtMs;
-				const marker =
-					opts.marker && fills.filledShares > floor + tolerance
-						? {
-								...opts.marker,
-								quantityConflict: true,
-								matchedShares: fills.filledShares,
-								firstPositiveAtMs: opts.marker.firstPositiveAtMs ?? nowMs,
-								latestMatchedIncreaseAtMs: nowMs,
-							}
-						: opts.marker;
-				await deps.ledger.updateStatus({
-					client_order_id: opts.row.client_order_id,
-					order_id: opts.orderId,
-					status: complete ? "filled" : "canceled",
-					...(complete && opts.marker
-						? {
-								fill_accounting_resolution: {
-									matchedShares: fills.filledShares,
-									complete: true as const,
-									expectedPending: opts.marker,
-								},
-							}
-						: marker
-							? { fill_accounting_pending: marker }
-							: {}),
+				if (opts.marker && fills.filledShares > floor + tolerance) {
+					opts.marker = {
+						...advanceFillAccountingPending(
+							opts.marker,
+							fills.filledShares,
+							tradeReadReturnedAtMs,
+						),
+						quantityConflict: true,
+					};
+					await deps.ledger.updateStatus({
+						client_order_id: opts.row.client_order_id,
+						order_id: opts.orderId,
+						status: "partial",
+						fill_accounting_pending: opts.marker,
+						hot: true,
+					});
+				}
+				const priorCost = Number(opts.row.attributes?.filled_size_usdc ?? 0);
+				if (Number.isFinite(priorCost) && fills.filledUsdc < priorCost)
+					return "unconfirmed";
+				const accounting = {
 					filled_size_usdc: fills.filledUsdc,
-					...(fills.fillPrice !== null ? { fill_price: fills.fillPrice } : {}),
+					fill_price: fills.fillPrice,
 					total_shares: fills.filledShares,
-					realized_fill_source: "clob_associated_trades",
+					realized_fill_source: "clob_associated_trades" as const,
 					...(fills.executionRole
 						? { venue_fill_role: fills.executionRole }
 						: {}),
-					reason: "quote_session_stopped",
-					hot: true,
-				});
+				};
+				// Use a nonterminal write even for a stored terminal row. The ledger
+				// retains its slot state and merges any newer competing marker.
+				if (opts.marker)
+					await deps.ledger.updateStatus({
+						client_order_id: opts.row.client_order_id,
+						order_id: opts.orderId,
+						status: "partial",
+						fill_accounting_pending: opts.marker,
+						...accounting,
+						reason: "quote_session_stopped",
+						hot: true,
+					});
+				const liveness = priorLiveness ?? (await observeLiveness());
+				const complete =
+					liveness === "absent" &&
+					((!opts.pendingFillAccounting && !opts.marker) ||
+						(floor > 0 &&
+							(opts.expectedMatchedShares !== null
+								? Math.abs(opts.expectedMatchedShares - floor) <= tolerance &&
+									Math.abs(fills.filledShares - opts.expectedMatchedShares) <=
+										Math.max(1e-6, opts.expectedMatchedShares * 1e-9)
+								: opts.marker?.quantityConflict !== true) &&
+							Math.abs(fills.filledShares - floor) <= tolerance));
+				if (!complete && !opts.marker)
+					return liveness === "resting" ? "resting" : "unconfirmed";
+				if (complete)
+					await deps.ledger.updateStatus({
+						client_order_id: opts.row.client_order_id,
+						order_id: opts.orderId,
+						status: "filled",
+						...(opts.marker
+							? {
+									fill_accounting_resolution: {
+										matchedShares: fills.filledShares,
+										complete: true as const,
+										expectedPending: opts.marker,
+									},
+								}
+							: {}),
+						...accounting,
+						reason: "quote_session_stopped",
+						hot: true,
+					});
 				deps.report({
 					phase: complete ? "terminal_trade_history" : "partial_trade_history",
 					order_id: opts.orderId,
-					venue_status: complete ? "filled" : "canceled",
+					venue_status: complete ? "filled" : opts.row.status,
 					expected_matched_shares: floor,
 					fill_accounting_pending: !complete,
 					filled_shares: fills.filledShares,
 					filled_usdc: fills.filledUsdc,
 				});
-				return complete ? "resolved" : "unconfirmed";
+				return complete
+					? "resolved"
+					: liveness === "resting"
+						? "resting"
+						: "unconfirmed";
 			}
+			const liveness = priorLiveness ?? (await observeLiveness());
+			if (liveness !== "absent") return liveness;
 			// Final zero accounting needs a settled exact cancel before the read
 			// starts. Row age and a same-pass acknowledgment cannot prove it.
 			const rawAck = opts.row.attributes?.maker_cancel_ack;
@@ -568,14 +615,34 @@ export async function recoverMakerOrders(deps: {
 							complete = false;
 							continue;
 						}
-						if (pendingFillAccounting && marker)
-							await deps.ledger.updateStatus({
-								client_order_id: row.client_order_id,
-								order_id: row.order_id,
-								status: effectiveStatus,
-								fill_accounting_pending: marker,
-								hot: true,
-							});
+						if (pendingFillAccounting && marker) {
+							// Only a newly authenticated non-resting transition requests
+							// slot release; stored terminal rows request accounting progress.
+							const pendingWriteStatus =
+								(effectiveStatus === "canceled" ||
+									effectiveStatus === "filled") &&
+								(effectiveStatus === row.status || isPendingResting(marker))
+									? marker.matchedShares === null
+										? "open"
+										: "partial"
+									: effectiveStatus;
+							try {
+								await deps.ledger.updateStatus({
+									client_order_id: row.client_order_id,
+									order_id: row.order_id,
+									status: pendingWriteStatus,
+									fill_accounting_pending: marker,
+									hot: true,
+								});
+							} catch (error) {
+								if (!(error instanceof PendingCancelLivenessConflictError))
+									throw error;
+								// The ledger committed the merged marker while refusing a
+								// stale release. Continue positive recovery under its ownership.
+								marker = error.marker;
+								complete = false;
+							}
+						}
 						if (
 							result &&
 							"found" in result &&

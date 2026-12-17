@@ -118,6 +118,7 @@ export {
 	type NonExecutionProof,
 	type OpenOrderRow,
 	type OrderLedger,
+	PendingCancelLivenessConflictError,
 	PositionCapReachedError,
 	type PositionIntentAggregate,
 	type QuotePendingInput,

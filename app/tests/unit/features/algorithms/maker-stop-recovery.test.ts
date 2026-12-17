@@ -3,7 +3,11 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { recoverMakerOrders } from "@/features/algorithms/market-maker/runtime/maker-stop-recovery";
-import type { FillAccountingPending, OrderLedger } from "@/features/trading";
+import {
+	type FillAccountingPending,
+	type OrderLedger,
+	PendingCancelLivenessConflictError,
+} from "@/features/trading";
 
 const CONDITION = `0x${"a".repeat(64)}`;
 const marker = {
@@ -23,7 +27,12 @@ function setup(
 	shares: number,
 	hint: number | null = 5,
 	initialMarker: FillAccountingPending | null = marker,
-	initialStatus: "open" | "partial" | "pending" | "canceled" = "canceled",
+	initialStatus:
+		| "open"
+		| "partial"
+		| "pending"
+		| "canceled"
+		| "filled" = "canceled",
 ) {
 	const updateStatus = vi.fn(async (_input: Record<string, unknown>) => {});
 	const args = {
@@ -102,8 +111,22 @@ describe("maker stop delayed fill recovery", () => {
 			}),
 		).toBe(false);
 		expect(h.args.cancel).toHaveBeenCalledWith("venue");
-		expect(h.args.readTrades).not.toHaveBeenCalled();
-		expect(h.updateStatus).not.toHaveBeenCalled();
+		expect(h.updateStatus).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				status: "partial",
+				total_shares: 5,
+				filled_size_usdc: 3,
+				fill_accounting_pending: expect.objectContaining({
+					matchedShares: 5,
+					restingObservedAtMs: restingAtMs,
+				}),
+			}),
+		);
+		expect(
+			h.updateStatus.mock.calls.every(
+				([input]) => !input.fill_accounting_resolution,
+			),
+		).toBe(true);
 	});
 	it.each(["filled", "canceled"] as const)(
 		"persists first %s pending liveness before empty or failing tape and preserves its timestamp on retry",
@@ -139,7 +162,7 @@ describe("maker stop delayed fill recovery", () => {
 				}),
 			).toBe(false);
 			expect(restarted.updateStatus.mock.calls[0]?.[0]).toMatchObject({
-				status: "canceled",
+				status: "partial",
 				fill_accounting_pending: {
 					matchedShares: 5,
 					nonRestingObservedAtMs: 5000,
@@ -147,28 +170,119 @@ describe("maker stop delayed fill recovery", () => {
 			});
 		},
 	);
-	it("does not settle a newer partial pending receipt from an older cancel or an empty open-order snapshot", async () => {
-		const h = setup(5);
+	it.each([
+		["canceled", 2, "empty"],
+		["filled", 2, "empty"],
+		["canceled", 5, "empty"],
+		["filled", 7, "empty"],
+		["canceled", 2, "present"],
+		["filled", 5, "failed"],
+		["canceled", 7, "malformed"],
+		["filled", 2, "missing"],
+	] as const)(
+		"saves positive tape on a stored %s row (%s shares, %s listing) while a partial receipt prevents stop",
+		async (storedStatus, shares, listing) => {
+			const h = setup(shares, 5, marker, storedStatus);
+			h.args.read.mockRejectedValue(
+				Object.assign(new Error("delayed tape"), {
+					name: "FillAccountingPendingError",
+					code: "fill_accounting_pending",
+					orderId: "venue",
+					matchedShares: 5,
+					venueStatus: "partial",
+				}),
+			);
+			if (listing === "present")
+				h.args.listOpenOrders.mockResolvedValue([{ orderId: "venue" }]);
+			if (listing === "failed")
+				h.args.listOpenOrders.mockRejectedValue(new Error("unavailable"));
+			if (listing === "malformed")
+				h.args.listOpenOrders.mockResolvedValue([{ orderId: " venue " }]);
+			const { listOpenOrders: _listing, ...withoutListing } = h.args;
+			expect(
+				await recoverMakerOrders({
+					...(listing === "missing" ? withoutListing : h.args),
+					clock: () => new Date(5000),
+				}),
+			).toBe(false);
+			expect(h.args.readTrades).toHaveBeenCalledExactlyOnceWith("venue", {
+				market: CONDITION,
+				afterSec: -59,
+			});
+			const progress = h.updateStatus.mock.calls.findLast(
+				([input]) => input.total_shares !== undefined,
+			)?.[0];
+			expect(progress).toMatchObject({
+				status: "partial",
+				total_shares: shares,
+				filled_size_usdc: shares * 0.6,
+				fill_accounting_pending: {
+					matchedShares: Math.max(5, shares),
+					restingObservedAtMs: 5000,
+					firstPositiveAtMs: 1000,
+					latestMatchedIncreaseAtMs: shares > 5 ? 5000 : 2000,
+				},
+			});
+			expect(
+				h.updateStatus.mock.calls.every(
+					([input]) =>
+						input.status === "partial" &&
+						!input.fill_accounting_resolution &&
+						!input.final_order_observation,
+				),
+			).toBe(true);
+		},
+	);
+	it("continues positive accounting after a competing resting writer refuses a new slot release", async () => {
+		const h = setup(2, 5, null, "open");
 		h.args.read.mockRejectedValue(
 			Object.assign(new Error("delayed tape"), {
 				name: "FillAccountingPendingError",
 				code: "fill_accounting_pending",
 				orderId: "venue",
 				matchedShares: 5,
-				venueStatus: "partial",
+				venueStatus: "filled",
 			}),
 		);
+		h.updateStatus.mockImplementation(async (input) => {
+			if (input.status === "canceled")
+				throw new PendingCancelLivenessConflictError({
+					...(input.fill_accounting_pending as FillAccountingPending),
+					restingObservedAtMs: 6000,
+				});
+		});
 		expect(
 			await recoverMakerOrders({ ...h.args, clock: () => new Date(5000) }),
 		).toBe(false);
 		expect(h.updateStatus).toHaveBeenLastCalledWith(
 			expect.objectContaining({
+				status: "partial",
+				total_shares: 2,
+				filled_size_usdc: 1.2,
 				fill_accounting_pending: expect.objectContaining({
-					restingObservedAtMs: 5000,
+					matchedShares: 5,
+					restingObservedAtMs: 6000,
 				}),
 			}),
 		);
-		expect(h.args.readTrades).not.toHaveBeenCalled();
+	});
+	it("keeps positive progress when a competing writer refuses completion", async () => {
+		const h = setup(5);
+		let savedShares = 0;
+		h.updateStatus.mockImplementation(async (input) => {
+			if (input.fill_accounting_resolution)
+				throw new Error("ledger_final_accounting_unconfirmed");
+			if (input.total_shares !== undefined)
+				savedShares = input.total_shares as number;
+		});
+		expect(await recoverMakerOrders(h.args)).toBe(false);
+		expect(savedShares).toBe(5);
+	});
+	it("a no-marker saved cancel cannot confirm stop over an authenticated resting listing", async () => {
+		const h = setup(5, null, null);
+		h.args.listOpenOrders.mockResolvedValue([{ orderId: "venue" }]);
+		expect(await recoverMakerOrders(h.args)).toBe(false);
+		expect(h.updateStatus).not.toHaveBeenCalled();
 	});
 	it.each([0, 2, 6])(
 		"retains ownership with %s indexed shares against a five-share match",
@@ -188,7 +302,7 @@ describe("maker stop delayed fill recovery", () => {
 			).toBe(false);
 			if (shares > 0)
 				expect(updates.at(-1)?.[0]).toMatchObject({
-					status: "canceled",
+					status: "partial",
 					total_shares: shares,
 					fill_accounting_pending: {
 						matchedShares: Math.max(shares, 5),
@@ -231,7 +345,7 @@ describe("maker stop delayed fill recovery", () => {
 		expect(await recoverMakerOrders(h.args)).toBe(false);
 		expect(h.updateStatus).toHaveBeenCalledWith(
 			expect.objectContaining({
-				status: "canceled",
+				status: "partial",
 				fill_accounting_pending: expect.objectContaining({
 					matchedShares: 5,
 					quantityConflict: true,
@@ -460,8 +574,19 @@ describe("maker stop delayed fill recovery", () => {
 						"fill_price",
 					])
 						expect(protectedUpdate).not.toHaveProperty(field);
-					expect(h.args.listOpenOrders).not.toHaveBeenCalled();
-					expect(h.args.readTrades).not.toHaveBeenCalled();
+					if (kind === "receipt") {
+						expect(h.args.readTrades).not.toHaveBeenCalled();
+					} else {
+						expect(
+							h.updateStatus.mock.calls.find(
+								([input]) => input.total_shares !== undefined,
+							)?.[0],
+						).toMatchObject({
+							status: "partial",
+							total_shares: 5,
+							filled_size_usdc: 3,
+						});
+					}
 				} else {
 					expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
 						status: "filled",
@@ -618,7 +743,7 @@ describe("maker stop delayed fill recovery", () => {
 			),
 		).toBe(true);
 		expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
-			status: "canceled",
+			status: "partial",
 			total_shares: 7,
 			filled_size_usdc: 4.2,
 			fill_accounting_pending: { quantityConflict: true },
@@ -682,7 +807,7 @@ describe("maker stop delayed fill recovery", () => {
 			await recoverMakerOrders({ ...h.args, clock: () => new Date(5000) }),
 		).toBe(false);
 		expect(h.updateStatus.mock.calls.at(-1)?.[0]).toMatchObject({
-			status: "canceled",
+			status: "partial",
 			total_shares: 10000.000009,
 		});
 		expect(
