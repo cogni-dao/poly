@@ -63,6 +63,7 @@
  * @public
  */
 
+import { randomUUID } from "node:crypto";
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import type {
 	QuoteSessionState,
@@ -226,6 +227,13 @@ export interface MarketMakerLaneDeps {
 		getObservation(
 			key: MakerControlKey,
 		): Promise<MakerControlObservation | null>;
+		beginRiskCheck?(
+			key: MakerControlKey,
+			revision: number,
+			token: string,
+			budget: number,
+		): Promise<void>;
+		finishRiskCheck?(key: MakerControlKey, token: string): Promise<void>;
 		setHaltState?(
 			key: MakerControlKey,
 			halt: MakerHaltStateWrite & { leaderEpoch?: number; buildSha?: string },
@@ -1889,7 +1897,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					pendingReadyEntries.set(conditionId, entry);
 					return;
 				}
-				admitEntryOpportunity(
+				void admitEntryOpportunity(
 					conditionId,
 					candidate,
 					entry.observedAtMs,
@@ -1901,7 +1909,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 	}
 
-	function admitEntryOpportunity(
+	// Reserve a slot while the active witness commits. No job exists yet,
+	// so concurrent game transitions must also count these reservations.
+	const starting = new Set<string>();
+	async function admitEntryOpportunity(
 		conditionId: string,
 		candidate: NonNullable<ReturnType<typeof prepared.get>>,
 		observedAtMs: number,
@@ -1929,7 +1940,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const control =
 			executionEnabled &&
 			riskClear &&
-			sessions.size + pendingWarmActive.size < maxMarkets
+			sessions.size + starting.size + pendingWarmActive.size < maxMarkets
 				? deps.captureExecution?.()
 				: null;
 		if (!control) {
@@ -1943,7 +1954,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						? "control_off"
 						: !riskClear
 							? "risk_unavailable"
-							: sessions.size + pendingWarmActive.size >= maxMarkets
+							: sessions.size + starting.size + pendingWarmActive.size >=
+									maxMarkets
 								? "slate_full"
 								: "control_unavailable",
 					observed_at_ms: observedAtMs,
@@ -2094,6 +2106,47 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					expiresAt: new Date(spentUntilMs),
 				});
 			};
+			persistCondition({
+				...sessionSnapshot,
+				phase: "active",
+				rankStrikes: rankStrikes.get(conditionId) ?? 0,
+				overChecks: 0,
+				lastFillAtByToken:
+					lastFillAtByTokenByCondition.get(conditionId) ?? null,
+				expiresAt: new Date(spentUntilMs),
+			});
+			if (canPersistState()) {
+				starting.add(conditionId);
+				try {
+					// Drain the in-flight write and any coalesced successor. Failed
+					// rows retain their bounded retry delay, never dispatch on them.
+					while (dirtyConditions.has(conditionId) && conditionWriter) {
+						const writing = conditionWriter;
+						await writing;
+						if (conditionWriter === writing) break;
+					}
+				} finally {
+					starting.delete(conditionId);
+				}
+				if (!live()) {
+					candidate.facts.stop();
+					return;
+				}
+				if (
+					dirtyConditions.has(conditionId) ||
+					conditionOverflow ||
+					!executionEnabled ||
+					!riskClear ||
+					!control() ||
+					scanEpoch !== admittedScan ||
+					monotonicNow() >= expires ||
+					!structuralValid
+				) {
+					disarmPreparedRow(conditionId, candidate);
+					candidate.facts.stop();
+					return;
+				}
+			}
 			const job = deps.startJob(
 				sessionAssignment,
 				candidate.facts,
@@ -2109,15 +2162,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				facts: candidate.facts,
 				overChecks: 0,
 				persistMeta: sessionSnapshot,
-			});
-			persistCondition({
-				...sessionSnapshot,
-				phase: "active",
-				rankStrikes: rankStrikes.get(conditionId) ?? 0,
-				overChecks: 0,
-				lastFillAtByToken:
-					lastFillAtByTokenByCondition.get(conditionId) ?? null,
-				expiresAt: new Date(spentUntilMs),
 			});
 			emitSlateSnapshot(now());
 			log.info(
@@ -2429,7 +2473,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const rankIndex = new Map(
 			ranked.map((rankedId, index) => [rankedId, index]),
 		);
-		const occupiedSlots = sessions.size + pendingWarmActive.size;
+		const occupiedSlots =
+			sessions.size + starting.size + pendingWarmActive.size;
 		const selected = new Set<string>();
 		for (const id of ranked) {
 			if (
@@ -2924,7 +2969,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let riskEvaluation: Promise<boolean> | null = null;
 	function riskAllowsAdmission(): Promise<boolean> {
 		if (riskEvaluation) return riskEvaluation;
-		const evaluation = evaluateRiskAdmission();
+		const evaluation = guardedRiskAdmission();
 		riskEvaluation = evaluation;
 		void evaluation.then(
 			() => {
@@ -2935,6 +2980,65 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			},
 		);
 		return evaluation;
+	}
+	// Only the owner that sampled a decision may acknowledge it. Hold the
+	// exact failed halt snapshot through retries, even if marks later improve.
+	let openRiskCheck: string | null = null;
+	async function finishRiskCheck() {
+		await pendingHaltPersist;
+		if (dirtyHaltWrite || !openRiskCheck) return;
+		const token = openRiskCheck;
+		await deps.controlStore?.finishRiskCheck?.(controlKey, token);
+		if (openRiskCheck === token) openRiskCheck = null;
+	}
+	async function guardedRiskAdmission(): Promise<boolean> {
+		const store = deps.controlStore;
+		const limits = deps.lane.risk;
+		if (
+			!limits ||
+			!store?.beginRiskCheck ||
+			!store.finishRiskCheck ||
+			activeControlRevision === undefined
+		)
+			return evaluateRiskAdmission();
+		try {
+			retryHaltPersist();
+			await finishRiskCheck();
+			if (dirtyHaltWrite || !live()) return false;
+			if (halt?.reason === "loss_budget_spent" || now() < limits.canaryStartMs)
+				return evaluateRiskAdmission();
+			const revision = activeControlRevision;
+			openRiskCheck = randomUUID();
+			await store.beginRiskCheck(
+				controlKey,
+				revision,
+				openRiskCheck,
+				limits.lossBudgetUsd,
+			);
+			if (!live() || activeControlRevision !== revision) {
+				await finishRiskCheck();
+				return false;
+			}
+			const allowed = await evaluateRiskAdmission();
+			await finishRiskCheck();
+			return (
+				allowed &&
+				!openRiskCheck &&
+				activeControlRevision === revision &&
+				live()
+			);
+		} catch (error) {
+			riskClear = false;
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "risk_check_unconfirmed",
+					errorCode: errorName(error),
+				},
+				"risk check could not be confirmed, refusing admission",
+			);
+			return false;
+		}
 	}
 	async function evaluateRiskAdmission(): Promise<boolean> {
 		retryHaltPersist();
@@ -3006,7 +3110,21 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		latestRiskReading = reading;
 		riskFailures = 0;
 		riskFailedAtMs.clear();
-		if (!live()) return false;
+		// If shutdown raced the read, retain any sticky decision before the
+		// final drain. Never resume or release a stop from a retiring lane.
+		if (!live()) {
+			const reason = marketMakerRiskStop(reading, limits);
+			if (
+				reason === "loss_budget_spent" ||
+				(reason === "night_loss_stop" &&
+					(halt?.reason !== "night_loss_stop" ||
+						halt.nightStartMs !== reading.nightStartMs ||
+						(halt.nightLossStopUsd !== null &&
+							limits.nightLossStopUsd > halt.nightLossStopUsd)))
+			)
+				await haltAll(reason, reading);
+			return false;
+		}
 		if (!throttled(riskLoggedAtMs, "reading", RISK_READING_LOG_EVERY_MS)) {
 			log.info(
 				{
@@ -3558,7 +3676,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					if (!executionEnabled || !live()) break;
 					const cand = prepared.get(condId);
 					if (cand?.ready) {
-						admitEntryOpportunity(
+						await admitEntryOpportunity(
 							condId,
 							cand,
 							staged.observedAtMs,
@@ -3777,6 +3895,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						stopSession(session, mode),
 					),
 				]);
+				// The risk read may still produce a halt, even after dispatch stops.
+				if (riskEvaluation) await riskEvaluation;
 				// One final attempt is allowed during the bounded persistence drain.
 				// A failed or timed-out sticky write must not look like clean handover.
 				retryHaltPersist(true);
@@ -3798,6 +3918,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (failed) throw failed.reason;
 				if (dirtyHaltWrite !== null)
 					throw new Error("maker_halt_persist_unconfirmed");
+				if (openRiskCheck) await finishRiskCheck();
 				if (dirtyConditions.size > 0 || clearActiveWrite || conditionOverflow)
 					throw new Error("maker_runtime_state_persist_unconfirmed");
 			})();

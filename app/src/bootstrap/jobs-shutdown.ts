@@ -10,22 +10,37 @@ import { processSingleton } from "@/shared/util/process-singleton";
 function shutdown() {
 	return processSingleton("poly.jobs.shutdown", () => ({
 		completion: null as Promise<void> | null,
+		detach: null as (() => void) | null,
 		registered: false,
 	}));
 }
 
 export function installJobShutdown(stop: () => Promise<void>): void {
 	const state = shutdown();
+	state.detach?.();
+	state.registered = false;
 	state.completion = new Promise<void>((resolve) => {
 		const onSignal = () => {
-			process.off("SIGTERM", onSignal);
-			process.off("SIGINT", onSignal);
+			state.detach?.();
 			// The elector logs failures and leaves unconfirmed writers fenced.
 			void stop().then(resolve, () => resolve());
+		};
+		state.detach = () => {
+			process.off("SIGTERM", onSignal);
+			process.off("SIGINT", onSignal);
+			state.detach = null;
 		};
 		process.on("SIGTERM", onSignal);
 		process.on("SIGINT", onSignal);
 	});
+}
+
+/** Container reset disposes its own listeners before the next test boot. */
+export function resetJobShutdown(): void {
+	const state = shutdown();
+	state.detach?.();
+	state.completion = null;
+	state.registered = false;
 }
 
 export function awaitJobsOnServerClose(

@@ -204,8 +204,8 @@ export function startMarketMakerQuoteJob(
 				conditionId: assignment.conditionId,
 			};
 		},
-		...(deps.initialLastFillAtByToken !== undefined
-			? { initialLastFillAtByToken: deps.initialLastFillAtByToken }
+		...(deps.initialLastFillAtByToken !== undefined || deps.adoptRestingOrders
+			? { initialLastFillAtByToken: deps.initialLastFillAtByToken ?? {} }
 			: {}),
 		...(deps.onFillObserved !== undefined
 			? { onFillObserved: deps.onFillObserved }

@@ -117,6 +117,10 @@ export function startMakerControlRuntime(deps: {
 	emit(fields: Record<string, unknown>, message: string): void;
 	store: {
 		listMakerControls(environment: string): Promise<MakerRuntimeControl[]>;
+		repairHandover?(
+			key: MakerRuntimeControl,
+			revision: number,
+		): Promise<boolean>;
 		setObservation(
 			key: {
 				billingAccountId: string;
@@ -1298,6 +1302,16 @@ export function startMakerControlRuntime(deps: {
 							!stops.has(account) &&
 							(inflight.get(account) ?? 0) === 0;
 						if (row.handoverUnconfirmed && row.desiredEnabled) {
+							if (
+								confirmed &&
+								(await deps.store.repairHandover?.(row, row.revision))
+							) {
+								// Re-read the assignment after the fenced repair. Never
+								// grant dispatch using a quarantined snapshot.
+								recoveryBackoff.delete(account);
+								started.delete(account);
+								return;
+							}
 							// Clean up identified owned orders, but never re-enable or
 							// adopt when an earlier sticky risk write may be missing.
 							recordRecoveryBackoff(account, row.revision, true);

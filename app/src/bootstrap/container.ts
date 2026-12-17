@@ -283,7 +283,7 @@ import {
 } from "@/shared/util/process-singleton";
 import { USDC_TOKEN_ADDRESS } from "@/shared/web3";
 import type { EvmOnchainClient } from "@/shared/web3/onchain/evm-onchain-client.interface";
-import { installJobShutdown } from "./jobs-shutdown";
+import { installJobShutdown, resetJobShutdown } from "./jobs-shutdown";
 
 export type UnhandledErrorPolicy = "rethrow" | "respond_500";
 
@@ -744,6 +744,7 @@ export function getContainer(): Container {
  * For tests only - allows fresh container between test runs.
  */
 export function resetContainer(): void {
+	resetJobShutdown();
 	clearProcessSingleton(CONTAINER_KEY);
 	clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
 	_webhookRegistrations = null;

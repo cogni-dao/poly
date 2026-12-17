@@ -663,8 +663,8 @@ describe("maker configure, enable, disable and idempotency", () => {
 });
 
 describe("maker recovery", () => {
-	it.each(["reject", "unavailable"])(
-		"retries a %s first snapshot in the same warm quote job",
+	it.each(["reject", "unavailable", "delayed refresh", "committed fill"])(
+		"recovers the same warm quote job through %s",
 		async (failure) => {
 			const { startMarketMakerQuoteJob } = await import(
 				"@/bootstrap/jobs/market-maker-quote.job"
@@ -703,7 +703,30 @@ describe("maker recovery", () => {
 					],
 				};
 				const snapshot = vi.fn().mockResolvedValue(available);
-				if (failure === "reject")
+				const fill = vi.fn();
+				let release!: (value: typeof available) => void;
+				const lastUpdate = Date.now() - 1500;
+				if (failure === "committed fill") {
+					snapshot.mockResolvedValue({
+						...available,
+						rows: [
+							{
+								target_id: marketMakerTargetId(conditionId),
+								token_id: "b",
+								executed_shares: 2,
+								last_execution_update_ms: lastUpdate,
+							},
+						],
+					});
+				} else if (failure === "delayed refresh") {
+					// Establish the baseline during adoption, then hold the first
+					// independent accounting tick until the handover has started.
+					snapshot.mockResolvedValueOnce(available).mockReturnValueOnce(
+						new Promise<typeof available>((resolve) => {
+							release = resolve;
+						}),
+					);
+				} else if (failure === "reject")
 					snapshot.mockRejectedValueOnce(new Error("transient"));
 				else
 					snapshot.mockResolvedValueOnce({
@@ -773,9 +796,40 @@ describe("maker recovery", () => {
 					implementationRevision: "build",
 					plannerDigest: "digest",
 					logger: log,
+					onFillObserved: fill,
 					adoptRestingOrders: true,
 				});
+				if (failure === "committed fill") {
+					log.info.mockImplementation((fields: { phase: string }) => {
+						if (fields.phase === "admitted") void job.stop("handover");
+					});
+					await vi.advanceTimersByTimeAsync(0);
+					await job.stop("handover");
+					expect(fill).toHaveBeenCalledWith("b", lastUpdate);
+					expect(cancelOrder).not.toHaveBeenCalled();
+					return;
+				}
 				await vi.advanceTimersByTimeAsync(0);
+				if (failure === "delayed refresh") {
+					expect(snapshot).toHaveBeenCalledTimes(2);
+					const retire = vi.fn();
+					const drain = job.stop("handover").then(retire);
+					await vi.advanceTimersByTimeAsync(1);
+					expect(retire).not.toHaveBeenCalled();
+					release({
+						...available,
+						orderContributions: available.orderContributions.map((row) => ({
+							...row,
+							shares: 2,
+							costUsdc: 0.96,
+						})),
+					});
+					await drain;
+					expect(fill).toHaveBeenCalledWith("a", expect.any(Number));
+					expect(fill).toHaveBeenCalledBefore(retire);
+					expect(cancelOrder).not.toHaveBeenCalled();
+					return;
+				}
 				expect(job.state()).toBe("blocked");
 				for (let i = 0; i < 5; i++) {
 					frame(Date.now());

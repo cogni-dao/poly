@@ -336,7 +336,7 @@ describe("poly_maker_quant_telemetry & poly.account.maker-ledger-snapshot.v1", (
 			.where(eq(polyMakerQuantTelemetry.billingAccountId, ACCOUNT_A));
 	});
 
-	it("serializes handover against same-revision halt and condition writes and quarantines unclean restarts", async () => {
+	it("serializes handover against same-revision halt and condition writes and isolates interrupted risk decisions", async () => {
 		const db = getSeedDb();
 		const key = {
 			billingAccountId: ACCOUNT_A,
@@ -394,10 +394,18 @@ describe("poly_maker_quant_telemetry & poly.account.maker-ledger-snapshot.v1", (
 			haltNightLossStopUsd: 15,
 		});
 		expect(await next.state.loadState(row)).toMatchObject([{ phase: "spent" }]);
-		// The second leader vanished without retirement. Delayed writes and
-		// even a delayed retirement cannot bless its replacement.
+		// Ordinary crashes recover durable state without confusing a stale
+		// writer identity for a lost risk decision.
+		const token = randomUUID();
+		await next.control.beginRiskCheck(key, 1, token, 50);
+		await expect(
+			next.control.finishRiskCheck(key, randomUUID()),
+		).rejects.toThrow();
+		await next.control.finishRiskCheck(key, token);
 		const third = generation();
-		expect(await third.claim()).toMatchObject([{ handoverUnconfirmed: true }]);
+		expect(await third.claim()).toMatchObject([
+			{ handoverUnconfirmed: false, haltReason: halt.reason },
+		]);
 		await next.writer.retire();
 		await expect(next.state.upsertCondition(row)).rejects.toThrow(
 			"maker_state_write_unconfirmed",
@@ -405,9 +413,36 @@ describe("poly_maker_quant_telemetry & poly.account.maker-ledger-snapshot.v1", (
 		await expect(
 			next.control.setHaltState(key, { ...halt, reason: null }),
 		).rejects.toThrow("maker_state_write_unconfirmed");
-		await third.writer.retire();
+		const interrupted = randomUUID();
+		await third.control.beginRiskCheck(key, 1, interrupted, 50);
 		const fourth = generation();
 		expect(await fourth.claim()).toMatchObject([{ handoverUnconfirmed: true }]);
+		await expect(
+			third.control.finishRiskCheck(key, interrupted),
+		).rejects.toThrow();
+		const changePolicy = (budget: number, inherited: string) =>
+			db
+				.update(polyAlgorithmControls)
+				.set({
+					config: { risk: { lossBudgetUsd: budget } },
+					makerRiskCheck: { token: interrupted, budget: 50, inherited },
+				})
+				.where(eq(polyAlgorithmControls.billingAccountId, ACCOUNT_A));
+		await changePolicy(75, "2099-01-01T00:00:00Z");
+		expect(await fourth.control.repairHandover(key, 1)).toBe(false);
+		await changePolicy(50, "2000-01-01T00:00:00Z");
+		expect(await fourth.control.repairHandover(key, 1)).toBe(false);
+		await changePolicy(75, "2000-01-01T00:00:00Z");
+		expect(await third.control.repairHandover(key, 1)).toBe(false);
+		expect(await fourth.control.repairHandover(key, 2)).toBe(false);
+		expect(await fourth.control.repairHandover(key, 1)).toBe(true);
+		expect(await fourth.claim()).toMatchObject([
+			{ handoverUnconfirmed: false, haltReason: halt.reason },
+		]);
+		await db
+			.update(polyAlgorithmControls)
+			.set({ config: {} })
+			.where(eq(polyAlgorithmControls.billingAccountId, ACCOUNT_A));
 		await fourth.writer.retire();
 	});
 	it("enforces disjoint serviceDb upserts, post-restart <20 numeric guard, and RLS SELECT isolation", async () => {

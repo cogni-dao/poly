@@ -4412,6 +4412,17 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		pending = null;
 		while (draining) await draining;
 		while (eagerWork.size > 0) await Promise.allSettled([...eagerWork]);
+		if (mode === "handover") {
+			// The account tick runs outside the drain. A late exposure delta can
+			// still enqueue a fill timestamp in the lane's final persistence batch.
+			// Owner Off keeps its immediate cancel path.
+			await ticking;
+			throwEagerFailure();
+			for (const entry of pendingSettlements.values()) {
+				if (entry.marker && !entry.durable)
+					throw new Error("maker_settlement_persist_unconfirmed");
+			}
+		}
 		eagerFailure = null;
 		flushEvaluationTiming();
 		logReasonSummary();

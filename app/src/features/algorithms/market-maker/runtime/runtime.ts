@@ -442,6 +442,27 @@ export function createMarketMakerRuntime(
 					startedAtMs,
 					observedAtMs: startedAtMs,
 				};
+				// A crash can land after ledger settlement and before the lane
+				// records its callback. Recover a conservative upper bound even
+				// for fully settled orders omitted from orderContributions.
+				if (
+					!baselineExposureKnown &&
+					deps.initialLastFillAtByToken !== undefined
+				) {
+					for (const row of snapshot.rows) {
+						if (
+							row.target_id === deps.targetId &&
+							row.token_id &&
+							row.executed_shares > 0 &&
+							typeof row.last_execution_update_ms === "number" &&
+							Number.isFinite(row.last_execution_update_ms)
+						)
+							markFillAtToken(
+								row.token_id,
+								Math.min(startedAtMs, row.last_execution_update_ms),
+							);
+					}
+				}
 				for (const marker of snapshot.pending) {
 					const included = snapshot.orderContributions.find(
 						(row) => row.clientOrderId === marker.clientOrderId,

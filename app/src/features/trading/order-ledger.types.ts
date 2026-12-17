@@ -197,6 +197,8 @@ export const SELF_MANAGED_SWEEP_AFTER_MINUTES = 10;
  * resting intent is counted in `open_orders`, never as held shares.
  */
 export interface MarketExposureRow {
+	/** Latest ledger update for an included positive fill, a conservative pause bound. */
+	last_execution_update_ms?: number | null;
 	target_id: string;
 	algorithm_id: string | null;
 	token_id: string | null;

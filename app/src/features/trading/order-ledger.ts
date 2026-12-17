@@ -1123,6 +1123,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
      SELECT ${polyCopyTradeFills.clientOrderId} AS client_id,
       ${polyCopyTradeFills.orderId} AS order_id,
       FLOOR(EXTRACT(EPOCH FROM ${polyCopyTradeFills.createdAt}) * 1000) AS created_at_ms,
+      FLOOR(EXTRACT(EPOCH FROM ${polyCopyTradeFills.updatedAt}) * 1000) AS updated_at_ms,
       CASE WHEN ${pendingFillAccounting} THEN NULL ELSE ${polyCopyTradeFills.attributes}->'fill_accounting_resolved' END AS resolved_pending,
       (${finalCancellationProven} AND ${finalCancellationCost} = 0 AND (${polyCopyTradeFills.mode}='paper' OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source'='venue_trade_history' AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence'='clob_order_trades_zero'))) AS zero_proven,
       ${polyCopyTradeFills.targetId} AS target_id,
@@ -1147,6 +1148,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
       ${options ? sql`AND ${polyCopyTradeFills.mode} = ${options.mode}` : sql``}
     ), grouped AS (
      SELECT target_id, algorithm_id, token_id, SUM(shares) AS executed_shares,
+      ${options ? sql`MAX(updated_at_ms) FILTER (WHERE shares > 0) AS last_execution_update_ms,` : sql``}
       SUM(cost) AS executed_usdc, COUNT(*) FILTER (WHERE unresolved) AS open_orders
      FROM exposure GROUP BY target_id, algorithm_id, token_id
      HAVING SUM(shares)>0 OR COUNT(*) FILTER (WHERE unresolved)>0

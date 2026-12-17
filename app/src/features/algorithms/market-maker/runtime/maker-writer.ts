@@ -44,7 +44,10 @@ export function createMakerWriter(
 				const work = Promise.resolve(
 					db.execute(sql`update poly_algorithm_controls c
           set maker_writer_id = ${id}::uuid,
-              maker_handover_unconfirmed = c.maker_handover_unconfirmed or c.maker_writer_id is not null
+              maker_handover_unconfirmed = c.maker_handover_unconfirmed or c.maker_risk_check is not null,
+              maker_risk_check = case when c.maker_risk_check is not null and not c.maker_handover_unconfirmed
+                then c.maker_risk_check || jsonb_build_object('inherited', clock_timestamp())
+                else c.maker_risk_check end
           from jsonb_to_recordset(${JSON.stringify(expected)}::jsonb) as e(account text, prior uuid)
           where c.billing_account_id = e.account and c.environment = ${environment}
             and c.algorithm_id = 'poly.market-maker.two-sided'

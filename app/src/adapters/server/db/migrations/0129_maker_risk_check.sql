@@ -1,0 +1,1 @@
+ALTER TABLE "poly_algorithm_controls" ADD COLUMN "maker_risk_check" jsonb;
