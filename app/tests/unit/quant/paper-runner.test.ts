@@ -4,7 +4,6 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-// @ts-expect-error The executable is an untyped JavaScript CLI.
 import {
 	command,
 	reconcileEvidence,
@@ -87,7 +86,14 @@ describe("paper runner safety", () => {
 						},
 						decision: { outcome: "placed" },
 						intended: {
-							quotes: [{ token_id: "token", side: "BUY", size_usdc: 5 }],
+							quotes: [
+								{
+									token_id: "token",
+									side: "BUY",
+									size_usdc: 5,
+									limit_price: 0.5,
+								},
+							],
 						},
 						executed: {
 							availability: "observed",
@@ -115,6 +121,8 @@ describe("paper runner safety", () => {
 					status: "open",
 					side: "BUY",
 					size_usdc: 5,
+					token_id: "token",
+					limit_price: 0.5,
 				});
 			const log = {
 				lines: [
@@ -144,8 +152,8 @@ describe("paper runner safety", () => {
 					{ lines: log.lines.slice(0, 1) },
 					"start",
 					"end",
-				).status,
-			).toBe("incomplete");
+				).receiptStatus,
+			).toBeUndefined();
 			expect(
 				reconcileEvidence(
 					ctx,
@@ -156,8 +164,8 @@ describe("paper runner safety", () => {
 					log,
 					"start",
 					"end",
-				).status,
-			).toBe("incomplete");
+				).receiptStatus,
+			).toBeUndefined();
 		},
 	);
 });

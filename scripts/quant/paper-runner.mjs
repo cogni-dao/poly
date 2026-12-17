@@ -468,7 +468,24 @@ export function reconcileEvidence(
 		const cancellations = events.filter(
 			(x) => x.order_id === id && x.event?.endsWith(".cancel_order.complete"),
 		);
+		const intent = placed.find((x) => x.executed.order_id === id)?.intended
+			?.quotes;
+		const receipt = placements[0];
+		const matchingLeg =
+			Array.isArray(intent) &&
+			intent.some(
+				(leg) =>
+					ctx.spec.tokenIds.includes(leg.token_id) &&
+					leg.token_id === receipt?.token_id &&
+					leg.side === "BUY" &&
+					leg.side === receipt?.side &&
+					Number.isFinite(leg.limit_price) &&
+					leg.limit_price === receipt?.limit_price &&
+					Number.isFinite(leg.size_usdc) &&
+					leg.size_usdc === receipt?.size_usdc,
+			);
 		if (
+			!matchingLeg ||
 			placements.length !== 1 ||
 			cancellations.length !== 1 ||
 			placements[0].status !== "open" ||
