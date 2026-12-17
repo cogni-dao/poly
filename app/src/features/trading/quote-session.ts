@@ -77,6 +77,8 @@
  *     cancel fails, stays owned (resting until a price change, the refresh, a
  *     block or stop) with its receipt write retried; never resting unowned.
  *   - POST_ONLY — intents carry `placement: "limit"` and never `allow_taker`.
+ *   - Pending authenticated fill hints trigger one immediate, bounded trade-history
+ *     read beside the drain; timer retries share the same single flight.
  *   - CANCEL_IS_VENUE_TRUTH — a cancel the venue did not confirm (refused,
  *     e.g. matched, or not found) reads the order before any terminal ledger
  *     write; a filled order is written filled with its fill, never canceled.
@@ -974,11 +976,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			durable?: boolean;
 			nextAttemptAtMs?: number;
 			authoritativeMatchedShares?: number;
+			immediateAttempted?: boolean;
+			pendingRead?: boolean;
 			confirmedNotResting?: boolean;
 			restingStatus?: LedgerStatus;
 			cancelAcknowledgment?: { startedAtMs: number; receivedAtMs: number };
 		}
 	>();
+	let settling: Promise<void> | null = null;
+	const immediateSettlements = new Set<string>();
 	function retainedCancellationAcknowledgment(clientId: string) {
 		const entry = pendingSettlements.get(clientId);
 		const acknowledgment = entry?.cancelAcknowledgment;
@@ -1652,6 +1658,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		quantity: number | undefined,
 		receipt: OrderReceipt | undefined,
 		livenessObservedAtMs: number,
+		pendingRead = false,
 	): Promise<void> {
 		const marker = observePending(
 			target,
@@ -1672,6 +1679,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			marker,
 			confirmedNotResting: !isPendingResting(marker),
 			restingStatus: status,
+			pendingRead,
+			...(quantity !== undefined && Number.isFinite(quantity) && quantity > 0
+				? { authoritativeMatchedShares: quantity }
+				: {}),
 			durable: false,
 			enqueuedAtMs: previous?.enqueuedAtMs ?? deps.now(),
 			attempts: previous?.attempts ?? 0,
@@ -1855,7 +1866,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					hint.matchedShares,
 					undefined,
 					readStartedAtMs,
+					true,
 				);
+				requestImmediateSettlement(target.clientOrderId);
 				throw new CancelFailedError(target.orderId);
 			}
 			if (
@@ -1870,6 +1883,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					hint.venueStatus !== "filled"
 				) {
 					previous.marker = observePending(target, error, readStartedAtMs);
+					previous.pendingRead = true;
 					await ledger.updateStatus({
 						client_order_id: target.clientOrderId,
 						order_id: target.orderId,
@@ -1877,6 +1891,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						fill_accounting_pending: previous.marker,
 						hot: true,
 					});
+					requestImmediateSettlement(target.clientOrderId);
 					throw new CancelFailedError(target.orderId);
 				}
 				const marker = observePending(target, error, readStartedAtMs);
@@ -1887,11 +1902,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					knownMatchedPendingFill: true,
 					confirmedNotResting: true,
 					enqueuedAtMs: deps.now(),
-					attempts: 0,
+					attempts: previous?.attempts ?? 0,
+					immediateAttempted: previous?.immediateAttempted,
+					nextAttemptAtMs: previous?.nextAttemptAtMs,
 					marker,
 					durableMarker: marker,
-					...(marker.matchedShares !== null
-						? { authoritativeMatchedShares: marker.matchedShares }
+					...(typeof hint.matchedShares === "number" &&
+					Number.isFinite(hint.matchedShares) &&
+					hint.matchedShares > 0
+						? { authoritativeMatchedShares: hint.matchedShares }
 						: {}),
 					durable: false,
 				};
@@ -1922,8 +1941,32 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					},
 					"quote cancel refused on matched order awaiting trade indexing; released owned slot",
 				);
+				requestImmediateSettlement(target.clientOrderId);
 				void requestResync();
 				return;
+			}
+			if (
+				deps.executionMode === "live" &&
+				isFillAccountingPendingError(error) &&
+				(hint.orderId === undefined || hint.orderId === target.orderId) &&
+				!(
+					error instanceof Error &&
+					error.message.includes("getOrder identity mismatch")
+				)
+			) {
+				// No terminal venue evidence: retain ownership and conservatively treat
+				// the order as potentially resting, including malformed quantity hints.
+				await recordRestingObservation(
+					target,
+					reason,
+					"partial",
+					hint.matchedShares,
+					undefined,
+					readStartedAtMs,
+					true,
+				);
+				requestImmediateSettlement(target.clientOrderId);
+				throw new CancelFailedError(target.orderId);
 			}
 			log.warn(
 				{
@@ -2152,26 +2195,89 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		markFillRecorded(target.clientOrderId);
 	}
 
-	async function settlePendingSettlements(): Promise<void> {
+	/** One prompt history attempt per protected order, shared with timer recovery. */
+	function requestImmediateSettlement(key: string): void {
+		const entry = pendingSettlements.get(key);
+		if (
+			stopping ||
+			deps.executionMode !== "live" ||
+			!deps.venue.getOrderFillsFromTrades ||
+			!entry ||
+			entry.immediateAttempted
+		)
+			return;
+		entry.immediateAttempted = true;
+		immediateSettlements.add(key);
+		void requestPendingSettlements();
+	}
+
+	function requestPendingSettlements(): Promise<void> {
+		if (settling || stopping) return settling ?? Promise.resolve();
+		// Defer entry so cancellation can finish without awaiting venue history.
+		const work = Promise.resolve().then(async () => {
+			do {
+				const prompt = new Set([...immediateSettlements].slice(0, 3));
+				for (const key of prompt) immediateSettlements.delete(key);
+				await settlePendingSettlements(prompt.size > 0 ? prompt : undefined);
+			} while (!stopping && immediateSettlements.size > 0);
+		});
+		settling = work;
+		void work.finally(() => {
+			if (settling === work) settling = null;
+			if (!stopping && immediateSettlements.size > 0)
+				void requestPendingSettlements();
+		});
+		return work;
+	}
+
+	async function settlePendingSettlements(
+		prompt?: ReadonlySet<string>,
+	): Promise<void> {
 		if (stopping) return;
 		const due = [...pendingSettlements.entries()]
-			.filter(([, entry]) => (entry.nextAttemptAtMs ?? 0) <= deps.now())
+			.filter(
+				([key, entry]) =>
+					(!prompt || prompt.has(key)) &&
+					(entry.nextAttemptAtMs ?? 0) <= deps.now(),
+			)
 			.slice(0, 3);
-		for (const [key, entry] of due) {
+		for (const [key, queuedEntry] of due) {
+			let entry = queuedEntry;
 			if (stopping) return;
 			entry.attempts += 1;
 			entry.nextAttemptAtMs =
 				deps.now() + (entry.attempts >= 10 ? Math.max(resyncMs, 60_000) : 0);
 			try {
-				if (entry.confirmedNotResting === false) {
-					await cancelAndSettle(
-						entry.target,
-						entry.reason,
-						outsideEvaluation("sync"),
-					);
-					if (entry.confirmedNotResting === false) continue;
+				if (!prompt && entry.confirmedNotResting === false) {
+					const previousMarker = entry.marker;
+					try {
+						await cancelAndSettle(
+							entry.target,
+							entry.reason,
+							outsideEvaluation("sync"),
+						);
+					} catch (error) {
+						const current = pendingSettlements.get(key);
+						// A newly protected pending read may still rest. Its history
+						// remains useful; other cancel failures retain their refusal.
+						if (
+							!(error instanceof CancelFailedError) ||
+							!current?.durable ||
+							!current.pendingRead ||
+							!current.marker ||
+							current.marker === previousMarker
+						)
+							throw error;
+					}
+					const current = pendingSettlements.get(key);
+					if (!current) continue;
+					entry = current;
 				}
-				if (entry.marker && !entry.durable) {
+				if (
+					entry.marker &&
+					!entry.durable &&
+					entry.confirmedNotResting !== false
+				) {
 					await ledger.markCanceled({
 						client_order_id: key,
 						reason: entry.reason,
@@ -2183,7 +2289,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						(order) => order.orderId !== entry.target.orderId,
 					);
 				}
-				if (entry.kind === "fill_accounting_pending") {
+				if (
+					!prompt &&
+					entry.confirmedNotResting !== false &&
+					entry.kind === "fill_accounting_pending"
+				) {
 					delete entry.authoritativeMatchedShares;
 					const readStartedAtMs = deps.now();
 					try {
@@ -2314,6 +2424,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 								currentHint.matchedShares,
 								undefined,
 								readStartedAtMs,
+								true,
 							);
 							continue;
 						}
@@ -2340,6 +2451,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					!deps.venue.getOrderFillsFromTrades
 				)
 					continue;
+				if (stopping) return;
 				const originMs = entry.target.placedAtMs ?? entry.target.createdAtMs;
 				if (
 					originMs === undefined ||
@@ -2347,6 +2459,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					originMs <= 0
 				)
 					throw new Error("fill_recovery_origin_unavailable");
+				entry.immediateAttempted = true;
+				immediateSettlements.delete(key);
 				const trades = await deps.venue.getOrderFillsFromTrades(
 					entry.target.orderId,
 					{
@@ -2356,9 +2470,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							: {}),
 					},
 				);
+				if (stopping) return;
 				if (trades.orderId !== entry.target.orderId)
 					throw new Error("order_trades_identity_mismatch");
 				if (skipRetiredUnknownWork(key, entry, trades.filledShares)) continue;
+				if (pendingSettlements.get(key) !== entry) continue;
 				if (!(trades.filledShares > 0)) {
 					log.info(
 						{
@@ -2390,30 +2506,49 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					const protectedFill = fills.get(key);
 					if (protectedFill)
 						fills.set(key, { ...protectedFill, recovery: entry.marker });
-					await ledger.markCanceled({
-						client_order_id: key,
-						reason: entry.reason,
-						fill_accounting_pending: entry.marker,
-					});
+					if (entry.confirmedNotResting === false) {
+						await ledger.updateStatus({
+							client_order_id: key,
+							order_id: entry.target.orderId,
+							status: entry.restingStatus ?? "partial",
+							fill_accounting_pending: entry.marker,
+							hot: true,
+						});
+					} else
+						await ledger.markCanceled({
+							client_order_id: key,
+							reason: entry.reason,
+							fill_accounting_pending: entry.marker,
+						});
+					entry.durable = true;
+					entry.durableMarker = entry.marker;
 				}
+				if (pendingSettlements.get(key) !== entry) continue;
 				const expected = entry.marker?.matchedShares;
 				const complete =
-					!entry.knownMatchedPendingFill ||
-					(expected !== null &&
-						expected !== undefined &&
-						Math.abs(trades.filledShares - expected) <=
-							quantityTolerance(expected) &&
-						(entry.authoritativeMatchedShares !== undefined
-							? Math.abs(entry.authoritativeMatchedShares - expected) <=
-									quantityTolerance(expected) &&
-								Math.abs(
-									trades.filledShares - entry.authoritativeMatchedShares,
-								) <= quantityTolerance(entry.authoritativeMatchedShares)
-							: !entry.marker?.quantityConflict));
+					entry.confirmedNotResting !== false &&
+					(!entry.knownMatchedPendingFill ||
+						(expected !== null &&
+							expected !== undefined &&
+							Math.abs(trades.filledShares - expected) <=
+								quantityTolerance(expected) &&
+							(entry.authoritativeMatchedShares !== undefined
+								? Math.abs(entry.authoritativeMatchedShares - expected) <=
+										quantityTolerance(expected) &&
+									Math.abs(
+										trades.filledShares - entry.authoritativeMatchedShares,
+									) <= quantityTolerance(entry.authoritativeMatchedShares)
+								: !entry.marker?.quantityConflict)));
+				const status =
+					entry.confirmedNotResting === false
+						? (entry.restingStatus ?? "partial")
+						: complete
+							? "filled"
+							: "canceled";
 				const receipt: OrderReceipt = {
 					order_id: entry.target.orderId,
 					client_order_id: key,
-					status: complete ? "filled" : "canceled",
+					status,
 					filled_size_usdc: trades.filledUsdc,
 					total_shares: trades.filledShares,
 					...(trades.fillPrice !== null
@@ -2444,7 +2579,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				await ledger.updateStatus({
 					client_order_id: key,
 					order_id: entry.target.orderId,
-					status: complete ? "filled" : "canceled",
+					status,
 					filled_size_usdc: trades.filledUsdc,
 					total_shares: trades.filledShares,
 					...(trades.fillPrice !== null
@@ -2471,6 +2606,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					hot: true,
 				});
 				if (skipRetiredUnknownWork(key, entry, trades.filledShares)) continue;
+				if (pendingSettlements.get(key) !== entry) continue;
 				markFillRecorded(key, complete);
 				if (complete) {
 					pendingSettlements.delete(key);
@@ -2673,7 +2809,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				durableMarker: marker,
 				durable,
 				enqueuedAtMs: mergedMarker.firstPositiveAtMs ?? deps.now(),
-				attempts: 0,
+				immediateAttempted: existing?.immediateAttempted,
+				nextAttemptAtMs: existing?.nextAttemptAtMs,
+				attempts: existing?.attempts ?? 0,
 			});
 		}
 		if (staleCompletedSnapshot) {
@@ -3078,7 +3216,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			const [accountRead] = await Promise.all([
 				readAccount(),
 				requestResync(),
-				settlePendingSettlements(),
+				requestPendingSettlements(),
 			]);
 			if (stopping) return;
 			if (accountRead && !admitted) {
@@ -4064,6 +4202,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 
 	async function stopSession(): Promise<void> {
 		stopping = true;
+		immediateSettlements.clear();
 		cancelInterval(resyncTimer);
 		pending = null;
 		while (draining) await draining;
