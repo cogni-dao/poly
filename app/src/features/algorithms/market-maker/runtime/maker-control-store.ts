@@ -3,7 +3,7 @@
 
 import type { Database } from "@cogni/db-client";
 import { sql } from "drizzle-orm";
-import { writeMakerState } from "./maker-writer";
+import { executeMakerStatement, writeMakerState } from "./maker-writer";
 
 export type MakerControlKey = {
 	billingAccountId: string;
@@ -150,32 +150,40 @@ export function createMakerControlStore(
 			token: string,
 			budget: number,
 		) {
-			const rows = await db.execute(sql`update poly_algorithm_controls
+			const rows = await executeMakerStatement(
+				db,
+				sql`update poly_algorithm_controls
         set maker_risk_check = jsonb_build_object('token', ${token}::uuid,
           'revision', revision, 'budget', ${budget}::double precision,
           'started', clock_timestamp())
         where billing_account_id = ${key.billingAccountId} and environment = ${key.environment}
           and algorithm_id = ${key.algorithmId} and revision = ${revision}
           and maker_writer_id = ${writerId}::uuid and not maker_handover_unconfirmed
-          and maker_risk_check is null returning 1`);
+          and maker_risk_check is null returning 1`,
+			);
 			if (!rows.length) throw new Error("maker_risk_check_unconfirmed");
 		},
 		async finishRiskCheck(key: MakerControlKey, token: string) {
 			// A lost acknowledgement can be retried. A prior check may never
 			// acknowledge a different check, even in the same writer generation.
-			const rows = await db.execute(sql`update poly_algorithm_controls
+			const rows = await executeMakerStatement(
+				db,
+				sql`update poly_algorithm_controls
         set maker_risk_check = null
         where billing_account_id = ${key.billingAccountId} and environment = ${key.environment}
           and algorithm_id = ${key.algorithmId} and maker_writer_id = ${writerId}::uuid
           and not maker_handover_unconfirmed
           and (maker_risk_check is null or maker_risk_check->>'token' = ${token})
-        returning 1`);
+        returning 1`,
+			);
 			if (!rows.length) throw new Error("maker_risk_check_unconfirmed");
 		},
 		async repairHandover(key: MakerControlKey, revision: number) {
 			// Both possible stops must have expired. Risk start is immutable.
 			// Neither a new revision nor an improved mark proves a missed stop safe.
-			const rows = await db.execute(sql`update poly_algorithm_controls
+			const rows = await executeMakerStatement(
+				db,
+				sql`update poly_algorithm_controls
         set maker_risk_check = null, maker_handover_unconfirmed = false
         where billing_account_id = ${key.billingAccountId} and environment = ${key.environment}
           and algorithm_id = ${key.algorithmId} and revision = ${revision}
@@ -186,7 +194,8 @@ export function createMakerControlStore(
           and (maker_risk_check->>'inherited')::timestamptz <
             (date_trunc('day', (now() at time zone 'UTC') - interval '12 hours')
               + interval '12 hours') at time zone 'UTC'
-        returning 1`);
+        returning 1`,
+			);
 			return rows.length === 1;
 		},
 		async getControl(

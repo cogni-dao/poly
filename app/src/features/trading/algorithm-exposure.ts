@@ -13,6 +13,10 @@ import type { Database } from "@cogni/db-client";
 import { polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
 import { and, eq, gte, sql } from "drizzle-orm";
 import {
+	intendedReservation,
+	nonExecutionProven,
+} from "@/shared/db/order-ledger-predicates";
+import {
 	type AlgorithmExposureRow,
 	SELF_MANAGED_QUOTE_ALGORITHM_ID,
 } from "./order-ledger.types";
@@ -23,7 +27,7 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 export async function algorithmExposureSinceImpl(
 	db: Pick<Transaction, "select">,
 	billingAccountId: string,
-	args: { algorithm_id: string; since: Date },
+	args: { algorithm_id: string; since: Date; reserveUnidentified?: boolean },
 	conditionId?: string,
 ): Promise<AlgorithmExposureRow[]> {
 	const executedUsdc = sql<string>`COALESCE(SUM(CASE
@@ -43,12 +47,18 @@ export async function algorithmExposureSinceImpl(
 		lower(CASE WHEN left(${polyCopyTradeFills.marketId}, ${prefix.length}) = ${prefix}
 			THEN substring(${polyCopyTradeFills.marketId} from ${prefix.length + 1}::int)
 			ELSE ${polyCopyTradeFills.marketId} END) = lower(${conditionId})`;
+	// Keep the signed, fill-only condition read unchanged. Only the maker
+	// risk reader also reserves a live submission with no venue response.
+	const reserved = sql<string>`COALESCE(SUM(CASE WHEN ${polyCopyTradeFills.mode}='live'
+		and ${polyCopyTradeFills.status}='pending' and ${polyCopyTradeFills.orderId} is null
+		and not coalesce(${nonExecutionProven}, false) then ${intendedReservation} else 0 end), 0)`;
 	const query = db
 		.select({
 			marketId: polyCopyTradeFills.marketId,
 			tokenId,
 			executedShares,
 			executedUsdc,
+			...(args.reserveUnidentified ? { reserved } : {}),
 		})
 		.from(polyCopyTradeFills)
 		.where(
@@ -60,16 +70,24 @@ export async function algorithmExposureSinceImpl(
 			),
 		)
 		.groupBy(polyCopyTradeFills.marketId, tokenId)
-		.having(sql`${executedShares} > 0`);
+		.having(
+			args.reserveUnidentified
+				? sql`${executedShares} > 0 or ${reserved} > 0`
+				: sql`${executedShares} > 0`,
+		);
 	const rows: Array<{
 		marketId: string;
 		tokenId: string | null;
 		executedShares: string;
 		executedUsdc: string;
+		reserved?: string;
 	}> = await (conditionId === undefined
 		? query
 		: query.orderBy(polyCopyTradeFills.marketId, tokenId).limit(17));
 	return rows.map((row) => ({
+		...(row.reserved !== undefined && Number(row.reserved) > 0
+			? { unidentified_usdc: Number(row.reserved) }
+			: {}),
 		market_id: row.marketId,
 		token_id: row.tokenId,
 		executed_shares: Number(row.executedShares),

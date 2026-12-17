@@ -2274,10 +2274,13 @@ describe("market-maker slate (task.1791071066)", () => {
 				const row = warmState().row();
 				const writes: string[] = [];
 				const writer = {
-					execute: async (statement: unknown) => {
-						writes.push(JSON.stringify(statement));
-						return [{ owned: true, changed: true }];
-					},
+					transaction: (run: (tx: unknown) => unknown) =>
+						run({
+							execute: async (statement: unknown) => {
+								writes.push(JSON.stringify(statement));
+								return [{ owned: true, changed: true }];
+							},
+						}),
 				};
 				const record = (conditionId: string, phase = "active") => ({
 					billing_account_id: row.billingAccountId,
@@ -2319,13 +2322,18 @@ describe("market-maker slate (task.1791071066)", () => {
 						strings: TemplateStringsArray,
 						...values: unknown[]
 					) => {
+						if (strings[0]?.includes("set_config")) return Promise.resolve([]);
 						queries.push(strings.join("?"));
 						expect(values.at(-1)).toBe(200);
 						return Promise.resolve(fixture.slice(0, 200));
 					};
 					const store = createMakerRuntimeStateStore(
 						writer as never,
-						{ $client: client } as never,
+						{
+							$client: {
+								begin: (run: (tx: typeof client) => unknown) => run(client),
+							},
+						} as never,
 					);
 					const key = {
 						billingAccountId: row.billingAccountId,

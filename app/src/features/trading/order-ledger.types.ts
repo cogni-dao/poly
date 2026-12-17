@@ -283,6 +283,8 @@ export type MakerExposureSnapshot = {
  * rows: a redeemed or closed position still carries its cost.
  */
 export interface AlgorithmExposureRow {
+	/** Live maker risk only. Pending submissions are reservations, never fills. */
+	unidentified_usdc?: number;
 	market_id: string;
 	token_id: string | null;
 	executed_shares: number;

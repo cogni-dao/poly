@@ -9,6 +9,16 @@ import type {
 	MakerControlRecord,
 } from "./maker-control-store";
 
+// SET LOCAL stays on the existing service connection for just one
+// mutation. A caller-side drain timeout alone cannot release a row lock.
+export function executeMakerStatement(db: Database, statement: SQL) {
+	return db.transaction(async (tx) => {
+		await tx.execute(sql`select set_config('statement_timeout','2000ms',true),
+			set_config('lock_timeout','1000ms',true)`);
+		return tx.execute(statement);
+	});
+}
+
 /**
  * One identity per election, independent of pod clocks and process-local epochs.
  * The existing advisory lock elects the writer. This marker only fences maker
@@ -42,7 +52,9 @@ export function createMakerWriter(
 					prior: row.writerId ?? null,
 				}));
 				const work = Promise.resolve(
-					db.execute(sql`update poly_algorithm_controls c
+					executeMakerStatement(
+						db,
+						sql`update poly_algorithm_controls c
           set maker_writer_id = ${id}::uuid,
               maker_handover_unconfirmed = c.maker_handover_unconfirmed or c.maker_risk_check is not null,
               maker_risk_check = case when c.maker_risk_check is not null and not c.maker_handover_unconfirmed
@@ -52,7 +64,8 @@ export function createMakerWriter(
           where c.billing_account_id = e.account and c.environment = ${environment}
             and c.algorithm_id = 'poly.market-maker.two-sided'
             and c.maker_writer_id is not distinct from e.prior
-          returning c.billing_account_id`),
+          returning c.billing_account_id`,
+					),
 				);
 				claiming = work;
 				try {
@@ -73,9 +86,12 @@ export function createMakerWriter(
 		async retire() {
 			retired = true;
 			await claiming;
-			await db.execute(sql`update poly_algorithm_controls set maker_writer_id = null
+			await executeMakerStatement(
+				db,
+				sql`update poly_algorithm_controls set maker_writer_id = null
         where environment = ${environment} and algorithm_id = 'poly.market-maker.two-sided'
-          and maker_writer_id = ${id}::uuid`);
+          and maker_writer_id = ${id}::uuid`,
+			);
 		},
 	};
 }
@@ -93,7 +109,9 @@ export async function writeMakerState(
 	mutation: SQL,
 	requireChange = false,
 ) {
-	const rows = await db.execute(sql`with owner as materialized (
+	const rows = await executeMakerStatement(
+		db,
+		sql`with owner as materialized (
       select billing_account_id, environment, algorithm_id, revision
       from poly_algorithm_controls
       where billing_account_id = ${key.billingAccountId}
@@ -102,7 +120,8 @@ export async function writeMakerState(
         and maker_writer_id = ${writerId}::uuid
       for share
     ), written as (${mutation} returning 1)
-    select exists(select 1 from owner) as owned, exists(select 1 from written) as changed`);
+    select exists(select 1 from owner) as owned, exists(select 1 from written) as changed`,
+	);
 	if (!rows[0]?.owned || (requireChange && !rows[0]?.changed))
 		throw new Error("maker_state_write_unconfirmed");
 	return rows[0].changed === true;

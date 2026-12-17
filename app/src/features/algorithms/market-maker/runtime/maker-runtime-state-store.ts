@@ -3,6 +3,7 @@
 
 import type { Database } from "@cogni/db-client";
 import { sql } from "drizzle-orm";
+import type { TransactionSql } from "postgres";
 import {
 	MAKER_CONTROL_READ_TIMEOUT_MS,
 	type MakerControlKey,
@@ -154,7 +155,7 @@ function parseFillMap(v: unknown): Readonly<Record<string, number>> | null {
 
 /**
  * Service-role durable runtime state store (`poly_maker_runtime_state`).
- * Writes go to auto-commit `serviceDb` guarded by `IS DISTINCT FROM`;
+ * Writes use bounded transactions on `serviceDb` guarded by `IS DISTINCT FROM`;
  * reads run against `readDb` with a `2_500ms` timeout and bounded `LIMIT`.
  * Never pass `hotDb` or `appDb`.
  */
@@ -164,20 +165,45 @@ export function createMakerRuntimeStateStore(
 	// Unbound readers cannot match a writer, even on an unclaimed row.
 	writerId: string | null = null,
 ): MakerRuntimeStateStore {
-	const runBoundedRead = async <T>(start: () => PendingRead<T>): Promise<T> => {
-		const pending = start();
-		void pending.catch(() => {});
+	type Records = Array<Record<string, unknown>>;
+	type Flight = { work: Promise<Records>; query?: PendingRead<Records> };
+	const reads = new Map<string, Flight>();
+	const runBoundedRead = async (
+		key: string,
+		start: (client: TransactionSql) => PendingRead<Records>,
+	): Promise<Records> => {
+		let pending = reads.get(key);
+		if (!pending) {
+			if (reads.size >= 100) throw readTimeoutError();
+			const flight: Flight = {
+				work: readDb.$client.begin(async (client) => {
+					await client`select set_config('statement_timeout','2500ms',true),
+						set_config('lock_timeout','1000ms',true)`;
+					const query = start(client);
+					flight.query = query;
+					return await query;
+				}),
+			};
+			pending = flight;
+			reads.set(key, flight);
+			const release = () => {
+				if (reads.get(key) === flight) reads.delete(key);
+			};
+			void flight.work.then(release, release);
+		}
+		const flight = pending;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const deadline = new Promise<never>((_, reject) => {
 			timer = setTimeout(() => {
-				if (isActiveBackendQuery(pending)) {
-					void Promise.resolve(pending.cancel?.()).catch(() => {});
+				const query = flight.query;
+				if (query && isActiveBackendQuery(query)) {
+					void Promise.resolve(query.cancel?.()).catch(() => {});
 				}
 				reject(readTimeoutError());
 			}, MAKER_CONTROL_READ_TIMEOUT_MS);
 		});
 		try {
-			return await Promise.race([pending, deadline]);
+			return await Promise.race([flight.work, deadline]);
 		} finally {
 			if (timer !== undefined) clearTimeout(timer);
 		}
@@ -186,8 +212,16 @@ export function createMakerRuntimeStateStore(
 	const loadState: MakerRuntimeStateStore["loadState"] = async (key) => {
 		const nowIso = new Date().toISOString();
 		const rows = await runBoundedRead(
-			() =>
-				readDb.$client`select billing_account_id, environment, algorithm_id, condition_id, control_revision, config_hash, planner_digest, phase, event_id, event_slug, sport_tag, requires_live_period, start_ms, end_ms, tokens, armed_at_ms, entered_at_ms, spent_until_ms, rank_strikes, over_checks, last_fill_at_by_token, expires_at, updated_at
+			JSON.stringify([
+				key.billingAccountId,
+				key.environment,
+				key.algorithmId,
+				key.controlRevision,
+				key.configHash,
+				key.plannerDigest,
+			]),
+			(client) =>
+				client`select billing_account_id, environment, algorithm_id, condition_id, control_revision, config_hash, planner_digest, phase, event_id, event_slug, sport_tag, requires_live_period, start_ms, end_ms, tokens, armed_at_ms, entered_at_ms, spent_until_ms, rank_strikes, over_checks, last_fill_at_by_token, expires_at, updated_at
             from poly_maker_runtime_state
             where billing_account_id = ${key.billingAccountId}
               and environment = ${key.environment}

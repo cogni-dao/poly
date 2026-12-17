@@ -2595,6 +2595,21 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			recoveryReadFailed = true;
 			throw new Error("fill_recovery_unavailable");
 		}
+		// The condition-wide snapshot also covers malformed or stale token ids
+		// that a per-token resting-order read would miss.
+		if (
+			refresh &&
+			deps.executionMode === "live" &&
+			snapshot.orderContributions.some(
+				(row) =>
+					row.targetId === deps.targetId &&
+					row.unresolved &&
+					row.orderId === null,
+			)
+		) {
+			recoveryReadFailed = true;
+			throw new Error("unacknowledged_live_submission");
+		}
 		for (const row of snapshot.orderContributions)
 			rememberOrderOrigin(row.clientOrderId, row.createdAtMs);
 		for (const [clientId, entry] of pendingSettlements) {

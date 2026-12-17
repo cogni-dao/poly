@@ -53,6 +53,8 @@ export interface MarketMakerMarketMark {
 }
 
 export interface MarketMakerRiskReading {
+	/** Worst case for unidentified live submissions. No realized loss is inferred. */
+	readonly unidentifiedUsd?: number;
 	readonly nightStartMs: number;
 	/** Tonight's fills: cost minus marked value, USD (negative = profit). */
 	readonly nightLossUsd: number;
@@ -127,11 +129,22 @@ export function measureMarketMakerRisk(input: {
 		}, 0);
 	const totalLossUsd = loss(input.total, true);
 	const nightLossUsd = loss(input.night, false);
-	const openCostUsd = input.total.reduce((sum, row) => {
-		const mark = marks.get(conditionIdOfMarketId(row.market_id).toLowerCase());
-		return mark?.closed === true ? sum : sum + row.executed_usdc;
-	}, 0);
+	const unidentifiedUsd = input.total.reduce(
+		(sum, row) => sum + (row.unidentified_usdc ?? 0),
+		0,
+	);
+	if (!Number.isFinite(unidentifiedUsd) || unidentifiedUsd < 0)
+		throw new Error("invalid_unidentified_reservation");
+	const openCostUsd =
+		unidentifiedUsd +
+		input.total.reduce((sum, row) => {
+			const mark = marks.get(
+				conditionIdOfMarketId(row.market_id).toLowerCase(),
+			);
+			return mark?.closed === true ? sum : sum + row.executed_usdc;
+		}, 0);
 	return {
+		...(unidentifiedUsd > 0 ? { unidentifiedUsd } : {}),
 		nightStartMs: input.nightStartMs,
 		nightLossUsd,
 		totalLossUsd,
@@ -147,7 +160,15 @@ export function marketMakerRiskStop(
 ): MarketMakerRiskStopReason | null {
 	if (reading.totalLossUsd >= limits.lossBudgetUsd) return "loss_budget_spent";
 	if (reading.nightLossUsd >= limits.nightLossStopUsd) return "night_loss_stop";
-	if (reading.openCostUsd >= limits.maxOpenCostUsd) return "open_cost_cap";
+	// Unknown orders reduce headroom and can temporarily prevent entry, but
+	// may never create or erase an authenticated sticky loss.
+	const pending = reading.unidentifiedUsd ?? 0;
+	if (
+		reading.openCostUsd >= limits.maxOpenCostUsd ||
+		reading.totalLossUsd + pending >= limits.lossBudgetUsd ||
+		reading.nightLossUsd + pending >= limits.nightLossStopUsd
+	)
+		return "open_cost_cap";
 	return null;
 }
 

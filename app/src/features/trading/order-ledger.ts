@@ -2866,6 +2866,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			}
 			return runMakerReadTx((tx) =>
 				algorithmExposureSinceImpl(tx, args.billing_account_id, {
+					reserveUnidentified: true,
 					algorithm_id: args.algorithm_id,
 					since: args.since,
 				}),

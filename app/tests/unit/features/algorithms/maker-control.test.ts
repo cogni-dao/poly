@@ -5,11 +5,11 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { describe, expect, it, vi } from "vitest";
-
 import {
 	createMakerControlFence,
 	createMakerControlStore,
 } from "@/features/algorithms/market-maker/runtime";
+import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
 describe("maker control store readDb isolation (bug.5141)", () => {
 	it("routes listMakerControls and getControl to readDb.$client instead of writer db", async () => {
@@ -74,7 +74,16 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 			{},
 		);
 		const store = createMakerControlStore(
-			{ execute: writerExecute, $client: writerClient } as never,
+			{
+				transaction: (run: (tx: unknown) => unknown) =>
+					run({
+						execute: vi
+							.fn()
+							.mockResolvedValueOnce([])
+							.mockImplementation(writerExecute),
+					}),
+				$client: writerClient,
+			} as never,
 			{ $client: readClient } as never,
 		);
 		const key = {
@@ -119,10 +128,13 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 		const dialect = new PgDialect();
 		const statements: Array<ReturnType<PgDialect["sqlToQuery"]>> = [];
 		const store = createMakerControlStore({
-			execute: async (statement: SQL) => {
-				statements.push(dialect.sqlToQuery(statement));
-				return [{ owned: true, changed: true }];
-			},
+			transaction: (run: (tx: unknown) => unknown) =>
+				run({
+					execute: async (statement: SQL) => {
+						statements.push(dialect.sqlToQuery(statement));
+						return [{ owned: true, changed: true }];
+					},
+				}),
 		} as never);
 		const key = {
 			billingAccountId: "acct",
@@ -138,6 +150,9 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 				lossBudgetUsd: 50,
 				nightLossStopUsd: 15,
 			});
+			expect(requiredStatement(statements.at(-2)).sql).toContain(
+				"set_config('lock_timeout','1000ms',true)",
+			);
 			const statement = requiredStatement(statements.at(-1));
 			// Even a delayed old-revision write must pass the current control CAS.
 			expect(statement.sql).toMatch(
@@ -680,9 +695,6 @@ describe("maker recovery", () => {
 					conditionId,
 					mode: "live",
 				};
-				const { marketMakerTargetId } = await import(
-					"@/shared/util/poly-target-id"
-				);
 				const available = {
 					...identity,
 					status: "available",
@@ -861,7 +873,96 @@ describe("maker recovery", () => {
 		},
 	);
 
-	it("only excludes unidentified active rows for paper recovery", async () => {
+	it("reserves unidentified order cost across markets without inventing executed losses", async () => {
+		const { measureMarketMakerRisk, marketMakerRiskStop } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const held = {
+			market_id: "unknown",
+			token_id: "a",
+			executed_shares: 0,
+			executed_usdc: 0,
+			unidentified_usdc: 4,
+		};
+		const reading = measureMarketMakerRisk({
+			nightStartMs: 1,
+			night: [held],
+			total: [held],
+			marks: [],
+		});
+		expect(reading).toMatchObject({
+			totalLossUsd: 0,
+			nightLossUsd: 0,
+			openCostUsd: 4,
+			unidentifiedUsd: 4,
+		});
+		const limits = {
+			canaryStartMs: 0,
+			nightLossStopUsd: 15,
+			lossBudgetUsd: 50,
+			maxOpenCostUsd: 20,
+		};
+		expect(marketMakerRiskStop(reading, limits)).toBeNull();
+		expect(marketMakerRiskStop({ ...reading, nightLossUsd: 12 }, limits)).toBe(
+			"open_cost_cap",
+		);
+		expect(marketMakerRiskStop({ ...reading, totalLossUsd: 47 }, limits)).toBe(
+			"open_cost_cap",
+		);
+		expect(marketMakerRiskStop({ ...reading, totalLossUsd: 50 }, limits)).toBe(
+			"loss_budget_spent",
+		);
+	});
+	it("shares a blocked runtime read across retries until the driver settles", async () => {
+		const { createMakerRuntimeStateStore } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		vi.useFakeTimers();
+		try {
+			let settle!: (rows: unknown[]) => void;
+			const queued = new Promise<unknown[]>((resolve) => {
+				settle = resolve;
+			});
+			const cancel = vi.fn();
+			const begin = vi.fn(
+				async (run: (client: unknown) => Promise<unknown[]>) =>
+					run(
+						vi
+							.fn()
+							.mockResolvedValueOnce([])
+							.mockReturnValueOnce(Object.assign(queued, { cancel })),
+					),
+			);
+			const store = createMakerRuntimeStateStore(
+				{} as never,
+				{ $client: { begin } } as never,
+			);
+			const key = {
+				billingAccountId: "acct",
+				environment: "production",
+				algorithmId: "poly.market-maker.two-sided",
+				controlRevision: 7,
+				configHash: "config",
+				plannerDigest: "planner",
+			};
+			for (let i = 0; i < 3; i++) {
+				const timeout = expect(store.loadState(key)).rejects.toMatchObject({
+					code: "57014",
+				});
+				await vi.advanceTimersByTimeAsync(2501);
+				await timeout;
+			}
+			expect(begin).toHaveBeenCalledOnce();
+			expect(cancel).not.toHaveBeenCalled();
+			settle([]);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(await store.listActiveForRecovery(key)).toEqual([]);
+			expect(begin).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+	it("keeps live reservations with missing ownership evidence account-blocking", async () => {
 		const { recoverMakerOrders } = await import(
 			"@/features/algorithms/market-maker/runtime"
 		);
@@ -3049,7 +3150,15 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 				.fn()
 				.mockResolvedValueOnce([{ owned: true, changed: true }])
 				.mockResolvedValueOnce([{ owned: true, changed: false }]);
-			const store = createMakerControlStore({ execute } as never);
+			const store = createMakerControlStore({
+				transaction: (run: (tx: unknown) => unknown) =>
+					run({
+						execute: vi
+							.fn()
+							.mockResolvedValueOnce([])
+							.mockImplementation(execute),
+					}),
+			} as never);
 			await expect(
 				store.setObservationSlate(
 					{
@@ -3624,230 +3733,123 @@ describe.skipIf(!process.env.MAKER_CONTROL_LOCAL_DB_URL)(
 );
 
 describe("maker warm handover recovery & mismatch guards (bug.5165)", () => {
-	it("blocks unidentified live orders on warm reboot, excludes acknowledged orders, and preserves mismatch and handover guards", async () => {
-		vi.useFakeTimers();
-		try {
-			const { startMakerControlRuntime } = await import(
-				"@/features/algorithms/market-maker/runtime"
-			);
-			const { computeMarketMakerConfigHash } = await import(
-				"@/bootstrap/jobs/market-maker-quote.job"
-			);
-			expect(
-				computeMarketMakerConfigHash(
-					VALID_POLICY.config,
-					VALID_POLICY.market,
-					1,
-					"paper",
-				),
-			).not.toBe(
-				computeMarketMakerConfigHash(
-					VALID_POLICY.config,
-					VALID_POLICY.market,
-					1,
-					"live",
-				),
-			);
+	it.each([true, false])(
+		"retains live submissions and isolates only verified warm identities (verified=%s)",
+		async (verified) => {
+			vi.useFakeTimers();
+			try {
+				const { startMakerControlRuntime } = await import(
+					"@/features/algorithms/market-maker/runtime"
+				);
+				const { computeMarketMakerConfigHash } = await import(
+					"@/bootstrap/jobs/market-maker-quote.job"
+				);
+				expect(
+					computeMarketMakerConfigHash(
+						VALID_POLICY.config,
+						VALID_POLICY.market,
+						1,
+						"paper",
+					),
+				).not.toBe(
+					computeMarketMakerConfigHash(
+						VALID_POLICY.config,
+						VALID_POLICY.market,
+						1,
+						"live",
+					),
+				);
 
-			const activeCondition =
-				"0x1111111111111111111111111111111111111111111111111111111111111111";
-			const orphanCondition =
-				"0x2222222222222222222222222222222222222222222222222222222222222222";
-			const canceledOrderIds: string[] = [];
-			const observerCalls: string[] = [];
-			const markedErrors: string[] = [];
-			let activeOrderId: string | null = null;
-			const controlRow = {
-				billingAccountId: "acct",
-				environment: "production",
-				algorithmId: "poly.market-maker.two-sided",
-				desiredEnabled: true,
-				revision: 4,
-				config: VALID_POLICY,
-				riskStart: new Date(0),
-				updatedAt: new Date(0),
-				priorObservedRevision: 4,
-				priorStopStatus: "ENABLED" as const,
-			};
-			const runtime1 = startMakerControlRuntime({
-				environment: "production",
-				leaderEpoch: 1,
-				buildSha: "sha",
-				current: () => true,
-				emit: vi.fn(),
-				store: {
-					listMakerControls: vi.fn(async () => [{ ...controlRow }]),
-					setObservation: vi.fn(async () => {}),
-				},
-				stateStore: {
-					loadState: vi.fn(async () => []),
-					listActiveForRecovery: vi.fn(async () => [activeCondition]),
-					upsertCondition: vi.fn(async () => {}),
-					clearActiveForAccount: vi.fn(async () => {}),
-					pruneExpired: vi.fn(async () => 0),
-				},
-				plannerDigest: "digest-v1",
-				deriveConfigHash: (_ctrl, venue) =>
-					venue === "live" ? "cfg-live" : "cfg-paper",
-				resolveVenue: async () => "live",
-				ledger: {
-					listMakerRecoveryPage: vi.fn(async () => [
-						{
-							client_order_id: "coid-active-ack",
-							order_id: "ord-active",
-							status: "open",
-							attributes: { condition_id: activeCondition },
-							created_at: new Date(),
-							updated_at: new Date(),
-						},
-						{
-							client_order_id: "coid-active-unacked",
-							order_id: activeOrderId,
-							status: "pending",
-							attributes: { condition_id: activeCondition },
-							created_at: new Date(0),
-							updated_at: new Date(),
-						},
-						{
-							client_order_id: "coid-orphan",
-							order_id: "ord-orphan",
-							status: "open",
-							attributes: { condition_id: orphanCondition },
-							created_at: new Date(),
-							updated_at: new Date(),
-						},
-					]),
-					updateStatus: vi.fn(async () => {}),
-					markError: vi.fn(async (p: { client_order_id: string }) => {
-						markedErrors.push(p.client_order_id);
-					}),
-					recordMakerCancelAck: vi.fn(async () => {}),
-				} as never,
-				executor: async () =>
-					({
-						cancelOrderWithOutcome: vi.fn(async (id: string) => {
-							canceledOrderIds.push(id);
-							return { status: "canceled" };
-						}),
-						getOrder: vi.fn(async (id: string) => ({
-							found: {
-								order_id: id,
-								client_order_id: "coid-orphan",
-								status: "canceled",
-								filled_size_usdc: 0,
-							},
-						})),
-						placeIntent: vi.fn(),
-					}) as never,
-			});
-			runtime1.setObserver(async () => ({
-				enable: async () => {
-					observerCalls.push("enable");
-				},
-				disable: async (mode?: string) => {
-					observerCalls.push(`disable:${mode ?? "cancel_orders"}`);
-				},
-				stop: async (mode?: string) => {
-					observerCalls.push(`stop:${mode ?? "cancel_orders"}`);
-				},
-			}));
-			await vi.advanceTimersByTimeAsync(100);
-			expect(canceledOrderIds).toEqual(["ord-orphan"]);
-			expect(observerCalls).not.toContain("enable");
-			await vi.advanceTimersByTimeAsync(360_000);
-			expect(observerCalls).not.toContain("enable");
-			expect(canceledOrderIds).not.toContain("ord-active");
-			activeOrderId = "ord-reconciled";
-			await vi.advanceTimersByTimeAsync(120_000);
-			expect(observerCalls).toContain("enable");
-			await runtime1.stop("handover");
-			expect(observerCalls).toEqual(["enable", "stop:handover"]);
-			expect(markedErrors).toEqual([]);
-
-			// Verify revision, plannerDigest, configHash/venue, and desiredEnabled=false ALL cancel ord-active instead of excluding.
-			for (const variant of [
-				{
-					name: "priorObservedRevision mismatch",
-					row: { ...controlRow, priorObservedRevision: 3 },
-					digest: "digest-v1",
-					listActive: async () => [activeCondition],
-				},
-				{
-					name: "plannerDigest mismatch (empty listActiveForRecovery)",
-					row: { ...controlRow },
-					digest: "digest-v2",
-					listActive: async (key: {
-						plannerDigest: string;
-						configHash: string;
-					}) =>
-						key.plannerDigest === "digest-v1" && key.configHash === "cfg-live"
-							? [activeCondition]
-							: [],
-				},
-				{
-					name: "venue flip paper->live configHash mismatch",
-					row: { ...controlRow },
-					digest: "digest-v1",
-					listActive: async (key: { configHash: string }) =>
-						key.configHash === "cfg-paper" ? [activeCondition] : [],
-				},
-				{
-					name: "desiredEnabled Off",
-					row: { ...controlRow, desiredEnabled: false },
-					digest: "digest-v1",
-					listActive: async () => [activeCondition],
-				},
-			]) {
-				const canceledVariant: string[] = [];
-				const rt = startMakerControlRuntime({
+				const activeCondition =
+					"0x1111111111111111111111111111111111111111111111111111111111111111";
+				const orphanCondition =
+					"0x2222222222222222222222222222222222222222222222222222222222222222";
+				const canceledOrderIds: string[] = [];
+				const observerCalls: string[] = [];
+				const markedErrors: string[] = [];
+				let activeOrderId: string | null = null;
+				const controlRow = {
+					billingAccountId: "acct",
 					environment: "production",
-					leaderEpoch: 2,
+					algorithmId: "poly.market-maker.two-sided",
+					desiredEnabled: true,
+					revision: 4,
+					config: VALID_POLICY,
+					riskStart: new Date(0),
+					updatedAt: new Date(0),
+					priorObservedRevision: 4,
+					priorStopStatus: "ENABLED" as const,
+				};
+				const runtime1 = startMakerControlRuntime({
+					environment: "production",
+					leaderEpoch: 1,
 					buildSha: "sha",
 					current: () => true,
 					emit: vi.fn(),
 					store: {
-						listMakerControls: vi.fn(async () => [variant.row]),
+						listMakerControls: vi.fn(async () => [{ ...controlRow }]),
 						setObservation: vi.fn(async () => {}),
 					},
 					stateStore: {
 						loadState: vi.fn(async () => []),
-						listActiveForRecovery: vi.fn(variant.listActive),
+						listActiveForRecovery: vi.fn(async () => [activeCondition]),
 						upsertCondition: vi.fn(async () => {}),
 						clearActiveForAccount: vi.fn(async () => {}),
 						pruneExpired: vi.fn(async () => 0),
 					},
-					plannerDigest: variant.digest,
+					plannerDigest: "digest-v1",
 					deriveConfigHash: (_ctrl, venue) =>
 						venue === "live" ? "cfg-live" : "cfg-paper",
 					resolveVenue: async () => "live",
 					ledger: {
-						listMakerRecoveryPage: vi.fn(async ({ mode }: { mode: string }) =>
-							mode === "live"
-								? [
-										{
-											client_order_id: "coid-active-ack",
-											order_id: "ord-active",
-											status: "open",
-											attributes: { condition_id: activeCondition },
-											created_at: new Date(),
-											updated_at: new Date(),
-										},
-									]
-								: [],
-						),
+						listMakerRecoveryPage: vi.fn(async () => [
+							{
+								client_order_id: "coid-active-ack",
+								order_id: "ord-active",
+								status: "open",
+								attributes: { condition_id: activeCondition },
+								created_at: new Date(),
+								updated_at: new Date(),
+							},
+							{
+								client_order_id: "coid-active-unacked",
+								order_id: activeOrderId,
+								billing_account_id: "acct",
+								mode: "live",
+								target_id: marketMakerTargetId(activeCondition),
+								status: "pending",
+								attributes: {
+									condition_id: activeCondition,
+									...(verified ? { token_id: "123", size_usdc: 2.4 } : {}),
+								},
+								created_at: new Date(0),
+								updated_at: new Date(),
+							},
+							{
+								client_order_id: "coid-orphan",
+								order_id: "ord-orphan",
+								status: "open",
+								attributes: { condition_id: orphanCondition },
+								created_at: new Date(),
+								updated_at: new Date(),
+							},
+						]),
 						updateStatus: vi.fn(async () => {}),
+						markError: vi.fn(async (p: { client_order_id: string }) => {
+							markedErrors.push(p.client_order_id);
+						}),
 						recordMakerCancelAck: vi.fn(async () => {}),
 					} as never,
 					executor: async () =>
 						({
 							cancelOrderWithOutcome: vi.fn(async (id: string) => {
-								canceledVariant.push(id);
+								canceledOrderIds.push(id);
 								return { status: "canceled" };
 							}),
 							getOrder: vi.fn(async (id: string) => ({
 								found: {
 									order_id: id,
-									client_order_id: "coid-active-ack",
+									client_order_id: "coid-orphan",
 									status: "canceled",
 									filled_size_usdc: 0,
 								},
@@ -3855,116 +3857,234 @@ describe("maker warm handover recovery & mismatch guards (bug.5165)", () => {
 							placeIntent: vi.fn(),
 						}) as never,
 				});
-				await vi.advanceTimersByTimeAsync(100);
-				expect(canceledVariant, variant.name).toEqual(["ord-active"]);
-				await rt.stop();
-			}
-
-			// Verify stop("handover") preserves handover mode even if observeBoot or enable() resolves AFTER stop("handover") begins!
-			let resolveBoot!: (h: {
-				enable: () => Promise<void>;
-				disable: (mode?: "cancel_orders" | "handover") => Promise<void>;
-				stop: (mode?: "cancel_orders" | "handover") => Promise<void>;
-			}) => void;
-			const raceCalls: string[] = [];
-			const rtRace = startMakerControlRuntime({
-				environment: "production",
-				leaderEpoch: 3,
-				buildSha: "sha",
-				current: () => true,
-				emit: vi.fn(),
-				store: {
-					listMakerControls: vi.fn(async () => [{ ...controlRow }]),
-					setObservation: vi.fn(async () => {}),
-				},
-				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
-				executor: async () => ({}) as never,
-			});
-			rtRace.setObserver(
-				() =>
-					new Promise((resolve) => {
-						resolveBoot = resolve;
-					}),
-			);
-			await vi.advanceTimersByTimeAsync(50);
-			const stopPromise = rtRace.stop("handover");
-			resolveBoot({
-				enable: async () => {
-					raceCalls.push("enable");
-				},
-				disable: async (m) => {
-					raceCalls.push(`disable:${m ?? "cancel_orders"}`);
-				},
-				stop: async (m) => {
-					raceCalls.push(`stop:${m ?? "cancel_orders"}`);
-				},
-			});
-			await stopPromise;
-			await vi.advanceTimersByTimeAsync(50);
-			expect(raceCalls).toEqual(["stop:handover"]);
-
-			// Verify live controlRevision propagates into reused observer enable/disable across desiredEnabled toggles.
-			const toggleRow = {
-				...controlRow,
-				billingAccountId: "acct-rev-prop",
-				revision: 1,
-				desiredEnabled: false,
-				priorObservedRevision: null as number | null,
-				priorStopStatus: null as "ENABLED" | null,
-			};
-			const toggleCalls: string[] = [];
-			const rtRev = startMakerControlRuntime({
-				environment: "production",
-				leaderEpoch: 4,
-				buildSha: "sha",
-				current: () => true,
-				emit: vi.fn(),
-				store: {
-					listMakerControls: vi.fn(async () => [{ ...toggleRow }]),
-					setObservation: vi.fn(async () => {}),
-				},
-				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
-				executor: async () => ({}) as never,
-			});
-			rtRev.setObserver(async (c) => {
-				toggleCalls.push(`boot:${c.revision}`);
-				return {
-					enable: async (rev) => {
-						toggleCalls.push(`enable:${rev ?? "none"}`);
+				runtime1.setObserver(async () => ({
+					enable: async () => {
+						observerCalls.push("enable");
 					},
-					disable: async (m, rev) => {
-						toggleCalls.push(
-							`disable:${m ?? "cancel_orders"}:${rev ?? "none"}`,
-						);
+					disable: async (mode?: string) => {
+						observerCalls.push(`disable:${mode ?? "cancel_orders"}`);
+					},
+					stop: async (mode?: string) => {
+						observerCalls.push(`stop:${mode ?? "cancel_orders"}`);
+					},
+				}));
+				await vi.advanceTimersByTimeAsync(100);
+				expect(canceledOrderIds).toEqual(["ord-orphan"]);
+				expect(observerCalls.includes("enable")).toBe(verified);
+				await vi.advanceTimersByTimeAsync(360_000);
+				expect(observerCalls.includes("enable")).toBe(verified);
+				expect(markedErrors).toEqual([]);
+				expect(canceledOrderIds).not.toContain("ord-active");
+				activeOrderId = "ord-reconciled";
+				await vi.advanceTimersByTimeAsync(120_000);
+				expect(observerCalls).toContain("enable");
+				await runtime1.stop("handover");
+				expect(observerCalls).toEqual(["enable", "stop:handover"]);
+				expect(markedErrors).toEqual([]);
+
+				// Verify revision, plannerDigest, configHash/venue, and desiredEnabled=false ALL cancel ord-active instead of excluding.
+				for (const variant of [
+					{
+						name: "priorObservedRevision mismatch",
+						row: { ...controlRow, priorObservedRevision: 3 },
+						digest: "digest-v1",
+						listActive: async () => [activeCondition],
+					},
+					{
+						name: "plannerDigest mismatch (empty listActiveForRecovery)",
+						row: { ...controlRow },
+						digest: "digest-v2",
+						listActive: async (key: {
+							plannerDigest: string;
+							configHash: string;
+						}) =>
+							key.plannerDigest === "digest-v1" && key.configHash === "cfg-live"
+								? [activeCondition]
+								: [],
+					},
+					{
+						name: "venue flip paper->live configHash mismatch",
+						row: { ...controlRow },
+						digest: "digest-v1",
+						listActive: async (key: { configHash: string }) =>
+							key.configHash === "cfg-paper" ? [activeCondition] : [],
+					},
+					{
+						name: "desiredEnabled Off",
+						row: { ...controlRow, desiredEnabled: false },
+						digest: "digest-v1",
+						listActive: async () => [activeCondition],
+					},
+				]) {
+					const canceledVariant: string[] = [];
+					const rt = startMakerControlRuntime({
+						environment: "production",
+						leaderEpoch: 2,
+						buildSha: "sha",
+						current: () => true,
+						emit: vi.fn(),
+						store: {
+							listMakerControls: vi.fn(async () => [variant.row]),
+							setObservation: vi.fn(async () => {}),
+						},
+						stateStore: {
+							loadState: vi.fn(async () => []),
+							listActiveForRecovery: vi.fn(variant.listActive),
+							upsertCondition: vi.fn(async () => {}),
+							clearActiveForAccount: vi.fn(async () => {}),
+							pruneExpired: vi.fn(async () => 0),
+						},
+						plannerDigest: variant.digest,
+						deriveConfigHash: (_ctrl, venue) =>
+							venue === "live" ? "cfg-live" : "cfg-paper",
+						resolveVenue: async () => "live",
+						ledger: {
+							listMakerRecoveryPage: vi.fn(
+								async ({ mode }: { mode: string }) =>
+									mode === "live"
+										? [
+												{
+													client_order_id: "coid-active-ack",
+													order_id: "ord-active",
+													status: "open",
+													attributes: { condition_id: activeCondition },
+													created_at: new Date(),
+													updated_at: new Date(),
+												},
+											]
+										: [],
+							),
+							updateStatus: vi.fn(async () => {}),
+							recordMakerCancelAck: vi.fn(async () => {}),
+						} as never,
+						executor: async () =>
+							({
+								cancelOrderWithOutcome: vi.fn(async (id: string) => {
+									canceledVariant.push(id);
+									return { status: "canceled" };
+								}),
+								getOrder: vi.fn(async (id: string) => ({
+									found: {
+										order_id: id,
+										client_order_id: "coid-active-ack",
+										status: "canceled",
+										filled_size_usdc: 0,
+									},
+								})),
+								placeIntent: vi.fn(),
+							}) as never,
+					});
+					await vi.advanceTimersByTimeAsync(100);
+					expect(canceledVariant, variant.name).toEqual(["ord-active"]);
+					await rt.stop();
+				}
+
+				// Verify stop("handover") preserves handover mode even if observeBoot or enable() resolves AFTER stop("handover") begins!
+				let resolveBoot!: (h: {
+					enable: () => Promise<void>;
+					disable: (mode?: "cancel_orders" | "handover") => Promise<void>;
+					stop: (mode?: "cancel_orders" | "handover") => Promise<void>;
+				}) => void;
+				const raceCalls: string[] = [];
+				const rtRace = startMakerControlRuntime({
+					environment: "production",
+					leaderEpoch: 3,
+					buildSha: "sha",
+					current: () => true,
+					emit: vi.fn(),
+					store: {
+						listMakerControls: vi.fn(async () => [{ ...controlRow }]),
+						setObservation: vi.fn(async () => {}),
+					},
+					ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+					executor: async () => ({}) as never,
+				});
+				rtRace.setObserver(
+					() =>
+						new Promise((resolve) => {
+							resolveBoot = resolve;
+						}),
+				);
+				await vi.advanceTimersByTimeAsync(50);
+				const stopPromise = rtRace.stop("handover");
+				resolveBoot({
+					enable: async () => {
+						raceCalls.push("enable");
+					},
+					disable: async (m) => {
+						raceCalls.push(`disable:${m ?? "cancel_orders"}`);
 					},
 					stop: async (m) => {
-						toggleCalls.push(`stop:${m ?? "cancel_orders"}`);
+						raceCalls.push(`stop:${m ?? "cancel_orders"}`);
 					},
+				});
+				await stopPromise;
+				await vi.advanceTimersByTimeAsync(50);
+				expect(raceCalls).toEqual(["stop:handover"]);
+
+				// Verify live controlRevision propagates into reused observer enable/disable across desiredEnabled toggles.
+				const toggleRow = {
+					...controlRow,
+					billingAccountId: "acct-rev-prop",
+					revision: 1,
+					desiredEnabled: false,
+					priorObservedRevision: null as number | null,
+					priorStopStatus: null as "ENABLED" | null,
 				};
-			});
-			await vi.advanceTimersByTimeAsync(20);
-			toggleRow.desiredEnabled = true;
-			toggleRow.revision = 2;
-			await vi.advanceTimersByTimeAsync(1_100);
-			toggleRow.desiredEnabled = false;
-			toggleRow.revision = 3;
-			await vi.advanceTimersByTimeAsync(1_100);
-			toggleRow.desiredEnabled = true;
-			toggleRow.revision = 4;
-			await vi.advanceTimersByTimeAsync(1_100);
-			await rtRev.stop();
-			expect(toggleCalls).toEqual([
-				"boot:1",
-				"enable:2",
-				"disable:cancel_orders:3",
-				"enable:4",
-				"disable:cancel_orders:none",
-				"stop:cancel_orders",
-			]);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
+				const toggleCalls: string[] = [];
+				const rtRev = startMakerControlRuntime({
+					environment: "production",
+					leaderEpoch: 4,
+					buildSha: "sha",
+					current: () => true,
+					emit: vi.fn(),
+					store: {
+						listMakerControls: vi.fn(async () => [{ ...toggleRow }]),
+						setObservation: vi.fn(async () => {}),
+					},
+					ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+					executor: async () => ({}) as never,
+				});
+				rtRev.setObserver(async (c) => {
+					toggleCalls.push(`boot:${c.revision}`);
+					return {
+						enable: async (rev) => {
+							toggleCalls.push(`enable:${rev ?? "none"}`);
+						},
+						disable: async (m, rev) => {
+							toggleCalls.push(
+								`disable:${m ?? "cancel_orders"}:${rev ?? "none"}`,
+							);
+						},
+						stop: async (m) => {
+							toggleCalls.push(`stop:${m ?? "cancel_orders"}`);
+						},
+					};
+				});
+				await vi.advanceTimersByTimeAsync(20);
+				toggleRow.desiredEnabled = true;
+				toggleRow.revision = 2;
+				await vi.advanceTimersByTimeAsync(1_100);
+				toggleRow.desiredEnabled = false;
+				toggleRow.revision = 3;
+				await vi.advanceTimersByTimeAsync(1_100);
+				toggleRow.desiredEnabled = true;
+				toggleRow.revision = 4;
+				await vi.advanceTimersByTimeAsync(1_100);
+				await rtRev.stop();
+				expect(toggleCalls).toEqual([
+					"boot:1",
+					"enable:2",
+					"disable:cancel_orders:3",
+					"enable:4",
+					"disable:cancel_orders:none",
+					"stop:cancel_orders",
+				]);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
 
 	it("propagates live/paused revision bumps, handles boot off-flip, and fails closed on warm recovery dependency errors", async () => {
 		vi.useFakeTimers();

@@ -25,6 +25,8 @@ import {
 	tradeHistoryZeroObservation,
 } from "@/features/trading";
 
+import { marketMakerTargetId } from "@/shared/util/poly-target-id";
+
 const CONDITION_ID_RE = /^0x[0-9a-fA-F]{64}$/;
 const MARKET_ID_PREFIXES = ["poly:", "prediction-market:polymarket:"] as const;
 const TRADE_READ_SLACK_SEC = 60;
@@ -352,14 +354,34 @@ export async function recoverMakerOrders(deps: {
 					const row = rows[next++];
 					if (!row) return;
 					const conditionId = extractConditionId(row);
-					// Only the warm session may clear an unsent paper reservation.
+					// A verified warm session owns this market's synchronization.
+					// Live submissions keep their reservation and block that session.
+					// Unknown account, market, or submission identity still fails closed.
 					if (
-						!row.order_id &&
-						deps.mode === "paper" &&
+						row.order_id === null &&
 						conditionId &&
-						deps.excludeConditionIds?.has(conditionId)
-					)
+						deps.excludeConditionIds?.has(conditionId) &&
+						(row.billing_account_id === undefined ||
+							row.billing_account_id === deps.billingAccountId) &&
+						(row.mode === undefined || row.mode === deps.mode) &&
+						(deps.mode === "paper" ||
+							(row.status === "pending" &&
+								row.mode === "live" &&
+								row.billing_account_id === deps.billingAccountId &&
+								row.target_id === marketMakerTargetId(conditionId) &&
+								typeof row.attributes?.token_id === "string" &&
+								row.attributes.token_id.length > 0 &&
+								!row.attributes.fill_accounting_pending &&
+								Number.isFinite(Number(row.attributes.size_usdc)) &&
+								Number(row.attributes.size_usdc) > 0))
+					) {
+						if (deps.mode === "live")
+							deps.report({
+								phase: "warm_submission_deferred",
+								condition_id: conditionId,
+							});
 						continue;
+					}
 					if (!row.order_id) {
 						complete = false;
 						deps.report({
