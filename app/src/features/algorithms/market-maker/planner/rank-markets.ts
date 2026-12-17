@@ -25,7 +25,7 @@
  *     (`nba:totals`, `cfb:spreads`, `nhl:spreads`) are never admitted; Tier-1
  *     proven pairs (`soccer:moneyline`, `soccer:spreads`, `nba:moneyline`,
  *     `nba:spreads`) require `>= $3k` liquidity, all other non-blocked
- *     sport/pair combinations admit in Tier-2 fallback at `>= $10k`
+ *     sport/pair combinations admit in Tier-2 fallback at `>= $5k`
  *     liquidity, and pre-start arming (`admissionStage: "pre_start"`) gates
  *     on resting liquidity/spread/odds without requiring pre-tip traded volume.
  *   - HYSTERESIS — a held market keeps its slot until it ends (the lane's
@@ -121,7 +121,7 @@ export interface MarketRankerConfig {
 	readonly hysteresisStrikes: number;
 	/** Minimum Gamma resting liquidity (USD) for Tier-1 candidate admission. */
 	readonly minLiquidityUsd: number;
-	/** Minimum Gamma resting liquidity (USD) for Tier-2 major-sport fallback admission. */
+	/** Minimum Gamma resting liquidity (USD) for Tier-2 non-core fallback admission. */
 	readonly minMajorFallbackLiquidityUsd: number;
 	/** Minimum lifetime traded volume (USD) for candidate admission (null rejected). */
 	readonly minVolumeUsd: number;
