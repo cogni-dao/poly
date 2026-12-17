@@ -9,6 +9,37 @@ async function main() {
 		const { POST } = await import(
 			"../../../../src/app/api/v1/poly/runtime/snapshot/route"
 		);
+		process.on("message", async (message) => {
+			if (
+				!message ||
+				typeof message !== "object" ||
+				!("op" in message) ||
+				message.op !== "unfinished"
+			)
+				return;
+			let cancelled = false;
+			const stream = new ReadableStream<Uint8Array>({
+				cancel() {
+					cancelled = true;
+				},
+			});
+			const response = await POST(
+				new Request("http://localhost/api/v1/poly/runtime/snapshot", {
+					method: "POST",
+					headers: {
+						authorization: `Bearer ${process.env.POLY_RUNTIME_READ_TOKEN}`,
+					},
+					body: stream,
+					duplex: "half",
+				} as RequestInit),
+			);
+			process.send?.({
+				op: "unfinished-result",
+				status: response.status,
+				bodyCancelled: cancelled,
+				error: await response.json(),
+			});
+		});
 		const server = createServer(async (req, res) => {
 			const chunks: Buffer[] = [];
 			for await (const chunk of req) chunks.push(Buffer.from(chunk));

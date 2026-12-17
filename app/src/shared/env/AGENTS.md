@@ -176,3 +176,5 @@ Bump Last reviewed date. Ensure pnpm lint && pnpm typecheck pass.
 - LITELLM_BASE_URL automatically detects deployment context (local dev vs Docker network)
 
 - `POLY_RUNTIME_READ_TOKEN`, `POLY_RUNTIME_PROBE_TOKEN`, `POLY_RUNTIME_COMMAND_TOKEN`: optional purpose-separated lane service credentials. Missing read token refuses the snapshot route; they never grant trading authority.
+
+`POLY_RUNTIME_READ_CONTROL_IDS_CANDIDATE_A` and `POLY_RUNTIME_READ_CONTROL_IDS_PREVIEW` admit only the existing public paper qualification fixture for the selected trusted lane. Native snapshot reads verify owner, paper connection and paper decision mode. Production has no default.

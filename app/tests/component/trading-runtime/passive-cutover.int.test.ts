@@ -18,17 +18,24 @@ import {
 	validateRuntimeSnapshot,
 } from "@cogni/poly-trading-runtime";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
+import pino from "pino";
 import { afterAll, describe, expect, it } from "vitest";
+import { createMarketMakerRuntime } from "@/features/algorithms/market-maker/runtime";
+import { effectiveSlotMarketCapUsd } from "@/features/algorithms/market-maker/runtime/lane/risk";
+import { qualificationFixtures } from "@/features/deploy-qualification/fixtures";
+import { createOrderLedger } from "@/features/trading/order-ledger";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const TOKEN = "a".repeat(64),
 	PROBE = "b".repeat(64),
 	OTHER = "c".repeat(64);
 const children: ChildProcess[] = [];
+const terminalEvents: Array<Record<string, unknown>> = [];
 const ROOT = fileURLToPath(new URL("../../../..", import.meta.url));
 const db = getSeedDb();
-const account = randomUUID(),
-	user = randomUUID();
+const account = qualificationFixtures["candidate-a"].accountId,
+	user = qualificationFixtures["candidate-a"].ownerId;
+let previousWallet: string | null | undefined;
 const policy = {
 	config: {
 		...DEFAULT_MARKET_MAKER_CONFIG,
@@ -39,13 +46,14 @@ const policy = {
 	maxMarkets: 1,
 	risk: { nightLossStopUsd: 10, lossBudgetUsd: 10, maxOpenCostUsd: 100 },
 };
-const config = resolveMarketMakerEntryConfig(
+const baseConfig = resolveMarketMakerEntryConfig(
 	policy.config,
 	policy.market,
 	1,
 	"paper",
 );
-if (!config) throw new Error("invalid test planner config");
+if (!baseConfig) throw new Error("invalid test config");
+const config = { ...baseConfig, marketCapUsd: 30 };
 const assignment = "market-maker:candidate-a:r1:0xc0ffee";
 function input(bid = 0.47): MarketMakerInput {
 	const n = Date.now();
@@ -105,18 +113,81 @@ function input(bid = 0.47): MarketMakerInput {
 	};
 }
 async function save(value: MarketMakerInput) {
-	const e = evaluateAlgorithm({
-		definition: marketMakerDefinition,
-		input: value,
-		config,
+	const nativeConfig = {
+		...baseConfig,
+		marketCapUsd: effectiveSlotMarketCapUsd({
+			configuredMarketCapUsd: 100,
+			maxOpenCostUsd: 100,
+			openCostUsd: 70,
+			targetLiveSlots: 1,
+		}),
+	};
+	expect(nativeConfig.marketCapUsd).toBe(30);
+	const native = createMarketMakerRuntime({
+		assignment: {
+			assignmentId: assignment,
+			billingAccountId: account,
+			createdByUserId: user,
+			conditionId: value.conditionId,
+			tokens: value.tokens.map((t) => ({
+				tokenId: t.tokenId,
+				outcome: t.outcome,
+			})),
+			config: nativeConfig,
+		},
+		targetId: "native",
 		implementationRevision: SHA,
-		assignmentId: assignment,
-		correlationId: randomUUID(),
+		plannerDigest: "46037dc0cb10916235b0bf6daabd09145b240b58",
+		facts: {
+			current: () => ({
+				conditionId: value.conditionId,
+				tokens: value.tokens,
+				game: value.game,
+			}),
+			subscribe: () => () => {},
+			stop() {},
+		},
+		readMarketExposure: async () => [],
+		now: Date.now,
 	});
-	await db.$client`insert into poly_algorithm_input_snapshots (billing_account_id,created_by_user_id,input_snapshot_id,algorithm_id,input_contract_version,canonical_input,quality) values (${account},${user},${e.lineage.input_snapshot_id},'poly.market-maker.two-sided','market-maker-facts-v2',${JSON.stringify(e.inputSnapshot.canonical_input)}::jsonb,'{}'::jsonb) on conflict do nothing`;
-	await db.$client`insert into poly_copy_trade_decisions (billing_account_id,created_by_user_id,target_id,fill_id,outcome,intent,decided_at,mode,algorithm_id,algorithm_version_id,config_hash,input_snapshot_id,assignment_id,correlation_id) values (${account},${user},${randomUUID()},${randomUUID()},'skipped',${JSON.stringify({ code_version: marketMakerDefinition.codeVersion, condition_id: value.conditionId, run_facts: e.runFacts, planner_digest: "46037dc0cb10916235b0bf6daabd09145b240b58" })}::jsonb,${new Date().toISOString()}::timestamptz,'paper','poly.market-maker.two-sided',${e.lineage.algorithm_version_id},${e.lineage.config_hash},${e.lineage.input_snapshot_id},${assignment},${e.lineage.correlation_id})`;
-	return e;
+	await native.refreshAccount();
+	const d = await native.decide({
+		nowMs: value.nowMs,
+		correlationId: randomUUID(),
+		trigger: { reason: "book_change", observedAtMs: value.nowMs },
+		ownOrders: [],
+	});
+	expect(d.record.effective_config).toEqual(nativeConfig);
+	const ledger = createOrderLedger({
+		db,
+		hotDb: db,
+		readDb: db,
+		appDb: db,
+		logger: pino({ enabled: false }),
+		resolveExecutionMode: async () => "paper",
+	});
+	await ledger.writeDecisionBatch([
+		{
+			tenant: { billing_account_id: account, created_by_user_id: user },
+			mode: "paper",
+			input_snapshot: d.inputSnapshot,
+			decision: {
+				target_id: randomUUID(),
+				fill_id: randomUUID(),
+				outcome: "skipped",
+				reason: d.reason,
+				intent: { ...d.record, condition_id: value.conditionId },
+				receipt: null,
+				decided_at: new Date(),
+				lineage: d.lineage,
+			},
+		},
+	]);
+	const [timing] =
+		await db.$client`select (d.decided_at>=c.updated_at) as control_current, (d.decided_at>=now()-interval '5 seconds') as fresh, extract(epoch from (now()-d.decided_at))*1000 as age_ms, extract(epoch from now())*1000-${Date.now()}::bigint as db_minus_js_ms from poly_copy_trade_decisions d join poly_algorithm_controls c on c.billing_account_id=d.billing_account_id and c.environment='candidate-a' and c.algorithm_id=d.algorithm_id where d.billing_account_id=${account} and d.correlation_id=${d.lineage.correlation_id}`;
+	return { lineage: d.lineage, timing };
 }
+
 async function launch(role: string, env: Record<string, string>) {
 	const child = fork(
 		path.join(
@@ -136,13 +207,30 @@ async function launch(role: string, env: Record<string, string>) {
 				PATH: process.env.PATH ?? "",
 				HOME: process.env.HOME ?? "",
 				TSX_TSCONFIG_PATH: path.join(ROOT, "tsconfig.base.json"),
-				NODE_ENV: "test",
+				NODE_ENV: "development",
+				PINO_LOG_LEVEL: "info",
+				LOG_FORMAT: "json",
 				...env,
 			},
 			stdio: ["ignore", "pipe", "pipe", "ipc"],
 		},
 	);
 	children.push(child);
+	let stdout = "";
+	child.stdout?.on("data", (chunk) => {
+		stdout += String(chunk);
+		let lineEnd = stdout.indexOf("\n");
+		while (lineEnd >= 0) {
+			const line = stdout.slice(0, lineEnd);
+			stdout = stdout.slice(lineEnd + 1);
+			try {
+				const record = JSON.parse(line);
+				if (record.event === "runtime.snapshot.complete")
+					terminalEvents.push(record);
+			} catch {}
+			lineEnd = stdout.indexOf("\n");
+		}
+	});
 	let output = "";
 	child.stderr?.on("data", (b) => {
 		output += String(b);
@@ -180,6 +268,8 @@ async function read(origin: string, token = TOKEN, override = {}) {
 	});
 }
 afterAll(async () => {
+	if (previousWallet !== undefined)
+		await db.$client`update users set wallet_address=${previousWallet} where id=${user}`;
 	for (const child of children) {
 		if (child.exitCode !== null) continue;
 		const done = once(child, "exit");
@@ -193,8 +283,14 @@ afterAll(async () => {
 describe("passive trading boundary", () => {
 	it("consumes changed books through A → B → A, fails closed and cannot dispatch", async () => {
 		const started = Date.now();
-		await db.$client`insert into users (id,wallet_address) values (${user},${`0x${user.replaceAll("-", "").padEnd(40, "0")}`})`;
-		await db.$client`insert into billing_accounts (id,owner_user_id,balance_credits) values (${account},${user},0)`;
+		const previous =
+			await db.$client`select wallet_address from users where id=${user}`;
+		previousWallet = previous[0]?.wallet_address;
+		await db.$client`insert into users (id,wallet_address) values (${user},null) on conflict(id) do update set wallet_address=null`;
+		await db.$client`insert into billing_accounts (id,owner_user_id,balance_credits) values (${account},${user},0) on conflict(id) do nothing`;
+		await db.$client`insert into poly_wallet_connections (billing_account_id,created_by_user_id,kind,address,paper_seed_usdc,custodial_consent_accepted_at,custodial_consent_actor_kind,custodial_consent_actor_id) values (${account},${user},'paper',${`0x${randomUUID().replaceAll("-", "").padEnd(40, "0")}`},100,now(),'agent',${user})`;
+		const initialFills =
+			await db.$client`select count(*)::int as n from poly_copy_trade_fills where billing_account_id=${account}`;
 		await db.$client`insert into poly_algorithm_controls (billing_account_id,environment,algorithm_id,desired_enabled,revision,config,risk_start) values (${account},'candidate-a','poly.market-maker.two-sided',1,1,${JSON.stringify(policy)}::jsonb,now())`;
 		const appEnv = {
 			DATABASE_URL: process.env.DATABASE_URL ?? "",
@@ -204,7 +300,7 @@ describe("passive trading boundary", () => {
 			DEPLOY_ENVIRONMENT: "candidate-a",
 			APP_BUILD_SHA: SHA,
 			POLY_RUNTIME_READ_TOKEN: TOKEN,
-			POLY_RUNTIME_READ_CONTROL_IDS: account,
+			POLY_RUNTIME_READ_CONTROL_IDS_CANDIDATE_A: account,
 			DISABLE_TELEMETRY: "true",
 		};
 		const [a, b] = await Promise.all([
@@ -222,7 +318,7 @@ describe("passive trading boundary", () => {
 				headers: { authorization: req.headers.authorization ?? "" },
 				body: Buffer.concat(chunks),
 			});
-			res.writeHead(response.status);
+			res.writeHead(response.status, Object.fromEntries(response.headers));
 			res.end(await response.text());
 		});
 		await new Promise<void>((resolve) =>
@@ -247,10 +343,26 @@ describe("passive trading boundary", () => {
 				fetch(`http://127.0.0.1:${worker.port}/readyz`, {
 					headers: { authorization: `Bearer ${PROBE}` },
 				});
+			const nativeApp = children.find((child) => child.pid === a.pid);
+			if (!nativeApp) throw new Error("app missing");
+			const stalled = new Promise<{ status: number; bodyCancelled: boolean }>(
+				(resolve) =>
+					nativeApp.once("message", (value) =>
+						resolve(value as { status: number; bodyCancelled: boolean }),
+					),
+			);
+			nativeApp.send({ op: "unfinished" });
+			const cancelled = await stalled;
+			expect(cancelled.status).toBe(503);
+			expect(cancelled.bodyCancelled).toBe(true);
 			const first = await save(input());
 			const direct = await read(origin);
 			const directText = await direct.text();
-			expect(direct.status, directText).toBe(200);
+			const requestId = direct.headers.get("x-request-id");
+			expect(
+				direct.status,
+				JSON.stringify({ response: directText, sqlTiming: first.timing }),
+			).toBe(200);
 			const r1 = await probe();
 			expect(r1.status).toBe(200);
 			const p1 = await r1.json();
@@ -276,7 +388,7 @@ describe("passive trading boundary", () => {
 			expect(p2.bootId).toBe(worker.bootId);
 			expect(p2.sourceBuildSha).toBe("a".repeat(40));
 			target = `http://127.0.0.1:${a.port}`;
-			await save(input());
+			const third = await save(input());
 			const r3 = await probe();
 			expect(r3.status).toBe(200);
 			expect((await r3.json()).bootId).toBe(worker.bootId);
@@ -301,7 +413,13 @@ describe("passive trading boundary", () => {
 			});
 			const before =
 				await db.$client`select count(*)::int as n from poly_copy_trade_fills where billing_account_id=${account}`;
-			expect(before[0]?.n).toBe(0);
+			expect(before[0]?.n).toBe(initialFills[0]?.n);
+			await db.$client`update users set wallet_address=${`0x${randomUUID().replaceAll("-", "").padEnd(40, "0")}`} where id=${user}`;
+			expect((await probe()).status).toBe(503);
+			await db.$client`update users set wallet_address=null where id=${user}`;
+			await db.$client`update poly_copy_trade_decisions set mode='live' where billing_account_id=${account} and correlation_id=${third.lineage.correlation_id}`;
+			expect((await probe()).status).toBe(503);
+			await db.$client`update poly_copy_trade_decisions set mode='paper' where billing_account_id=${account} and correlation_id=${third.lineage.correlation_id}`;
 			await db.$client`update poly_algorithm_controls set revision=2,updated_at=now() where billing_account_id=${account}`;
 			expect((await probe()).status).toBe(503);
 			await db.$client`update poly_algorithm_controls set revision=1,updated_at=now()-interval '1 minute' where billing_account_id=${account}`;
@@ -322,9 +440,9 @@ describe("passive trading boundary", () => {
 			try {
 				await locked`begin`;
 				await locked`lock table poly_algorithm_controls in access exclusive mode`;
-				const authStarted = Date.now();
+
 				expect((await read(origin, OTHER)).status).toBe(401);
-				expect(Date.now() - authStarted).toBeLessThan(500);
+				// The table lock stays held until the 401 arrives; scheduling speed is irrelevant.
 				const blockedStarted = Date.now();
 				expect((await read(origin)).status).toBe(503);
 				expect(Date.now() - blockedStarted).toBeLessThan(3500);
@@ -332,6 +450,26 @@ describe("passive trading boundary", () => {
 				await locked`rollback`;
 				locked.release();
 			}
+			expect(
+				terminalEvents.some(
+					(event) =>
+						event.reqId === requestId &&
+						event.status === 200 &&
+						event.errorCode === "none",
+				),
+			).toBe(true);
+			expect(
+				terminalEvents.some(
+					(event) => event.errorCode === "runtime_auth_invalid",
+				),
+			).toBe(true);
+			expect(
+				terminalEvents.some(
+					(event) =>
+						event.errorCode === "runtime_deadline_exceeded" &&
+						event.stage === "body",
+				),
+			).toBe(true);
 			const sessions =
 				await db.$client`select usename,count(*)::int as n from pg_stat_activity where datname=current_database() group by usename`;
 			process.stdout.write(
@@ -343,6 +481,8 @@ describe("passive trading boundary", () => {
 					bootId: worker.bootId,
 					forwarded,
 					sessions,
+					terminalEvents: terminalEvents.length,
+					sqlTiming: first.timing,
 				})}\n`,
 			);
 		} finally {

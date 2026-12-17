@@ -347,6 +347,8 @@ export const serverSchema = z.object({
   POLY_CLOB_GEO_BLOCK_TOKEN: optionalString,
   POLY_RUNTIME_READ_TOKEN: z.string().min(32).optional(),
   POLY_RUNTIME_READ_CONTROL_IDS: optionalString,
+  POLY_RUNTIME_READ_CONTROL_IDS_CANDIDATE_A: optionalString,
+  POLY_RUNTIME_READ_CONTROL_IDS_PREVIEW: optionalString,
   POLY_RUNTIME_WORKER_ORIGIN_CANDIDATE_A: optionalUrl,
   POLY_RUNTIME_WORKER_ORIGIN_PREVIEW: optionalUrl,
   POLY_RUNTIME_WORKER_ORIGIN_PRODUCTION: optionalUrl,

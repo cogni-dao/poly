@@ -9,7 +9,7 @@ import {
 import {
 	hashCanonical,
 	joinMarketMakerInput,
-	resolveMarketMakerEntryConfig,
+	marketMakerDefinition,
 	validateRuntimeSnapshot,
 } from "@cogni/poly-trading-runtime";
 import { RuntimeReadError } from "./auth";
@@ -17,6 +17,7 @@ export interface SavedRuntimeSnapshot {
 	controlRevision: number;
 	mode: "live" | "paper";
 	config: unknown;
+	effectiveConfig: unknown;
 	canonicalInput: unknown;
 	runFacts: unknown;
 	assignmentId: string;
@@ -59,16 +60,22 @@ export function createRuntimeSnapshotService(deps: {
 		signal.throwIfAborted();
 		if (!row) throw new RuntimeReadError("runtime_snapshot_unavailable");
 		const policy = MarketMakerControlPolicySchema.safeParse(row.config);
-		const config = policy.success
-			? resolveMarketMakerEntryConfig(
-					policy.data.config,
-					policy.data.market,
-					policy.data.maxMarkets,
-					row.mode,
-				)
-			: null;
-		if (!config || hashCanonical(config) !== row.configHash)
+		const effective = marketMakerDefinition.parseConfig(row.effectiveConfig);
+		const config = effective.success ? effective.data : null;
+		if (!policy.success || !config || hashCanonical(config) !== row.configHash)
 			throw new RuntimeReadError("runtime_config_invalid");
+		// Risk headroom may only lower the session market cap. Other native policy fields stay fixed.
+		for (const [key, value] of Object.entries(policy.data.config)) {
+			if (key === "marketCapUsd") {
+				if (config.marketCapUsd > Number(value))
+					throw new RuntimeReadError("runtime_config_invalid");
+			} else if (
+				JSON.stringify(config[key as keyof typeof config]) !==
+				JSON.stringify(value)
+			)
+				throw new RuntimeReadError("runtime_config_invalid");
+		}
+
 		let input: unknown;
 		try {
 			input = joinMarketMakerInput(

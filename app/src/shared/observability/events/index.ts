@@ -19,6 +19,7 @@ import {
 
 export const EVENT_NAMES = {
 	...SHARED_EVENT_NAMES,
+	RUNTIME_SNAPSHOT_COMPLETE: "runtime.snapshot.complete",
 	POLY_ORDER_TOKEN_SCOPE: "poly.order.token_scope",
 	DB_POOL_CONFIGURED: "adapter.db_pool.configured",
 	// task.1791071082: the leader keeps its one app connection open while a quote session runs (start, stop, ping failure).
@@ -301,4 +302,26 @@ export const SELECTOR_TIMING_ERROR_CODES = {
 	validation: "selector_validation_failed",
 	release: "selector_release_failed",
 } as const;
+export const RUNTIME_SNAPSHOT_ERROR_CODES = [
+	"none",
+	"runtime_auth_invalid",
+	"runtime_environment_invalid",
+	"runtime_subject_forbidden",
+	"runtime_protocol_unsupported",
+	"runtime_request_invalid",
+	"runtime_request_too_large",
+	"runtime_snapshot_unavailable",
+	"runtime_config_invalid",
+	"runtime_snapshot_invalid",
+	"runtime_snapshot_identity_invalid",
+	"runtime_snapshot_stale_or_invalid",
+	"runtime_snapshot_too_large",
+	"runtime_deadline_exceeded",
+	"runtime_db_timeout",
+	"runtime_db_capacity",
+	"runtime_module_unavailable",
+	"runtime_environment_unavailable",
+	"runtime_reader_initialization_failed",
+	"runtime_internal_error",
+] as const;
 export type { EventBase };

@@ -22,11 +22,14 @@ containers:
   app:
     image: .
     variables:
-      # bug.5078: the repository whose pull requests are code deliverables for the work-item status gates. Pinned so prod
-      # does not accept a PR of any github.com repo and the GitHub read stays bounded to one repository.
+      # Existing public paper qualification fixtures; no production default.
+      POLY_RUNTIME_READ_CONTROL_IDS_CANDIDATE_A: "c99f63d8-312d-4ff0-b46d-0498d1889159"
+      POLY_RUNTIME_READ_CONTROL_IDS_PREVIEW: "e7f20f68-b689-473c-bc74-2d46ee770f13"
       POLY_RUNTIME_WORKER_ORIGIN_CANDIDATE_A: "https://poly-trader-test.cognidao.org"
       POLY_RUNTIME_WORKER_ORIGIN_PREVIEW: "https://poly-trader-preview.cognidao.org"
       POLY_RUNTIME_WORKER_ORIGIN_PRODUCTION: "https://poly-trader.cognidao.org"
+      # bug.5078: the repository whose pull requests are code deliverables for the work-item status gates. Pinned so prod
+      # does not accept a PR of any github.com repo and the GitHub read stays bounded to one repository.
       WORK_ITEMS_PR_REPO: "cogni-dao/poly"
       # Trusted coding audience (story.0090, hub `node-sandbox-design`): exact authenticated Poly user UUIDs of the callers
       # allowed to use shared Cogni coding (union list; the node-ai `sandbox:exec` role still has to be On, and the
