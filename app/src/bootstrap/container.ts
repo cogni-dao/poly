@@ -3333,6 +3333,7 @@ function createContainer(): Container {
 							cancelMarketOrders: async (conditionId, tokens) => {
 								const marketId = `prediction-market:polymarket:${conditionId}`;
 								const targetId = marketMakerTargetId(conditionId);
+								let unidentified = false;
 								for (const token of tokens) {
 									if (!orderLedger.findOpenForMakerMarket) {
 										throw new Error("maker_ledger_reader_unavailable");
@@ -3346,6 +3347,10 @@ function createContainer(): Container {
 									});
 									for (const row of openRows) {
 										if (row.order_id === null) {
+											if (row.mode === "live") {
+												unidentified = true;
+												continue;
+											}
 											await orderLedger.markError({
 												client_order_id: row.client_order_id,
 												error: "quote_session_unacked_at_restart",
@@ -3417,6 +3422,8 @@ function createContainer(): Container {
 										});
 									}
 								}
+								if (unidentified)
+									throw new Error("warm_orphan_submission_unconfirmed");
 							},
 							// task.1791071081 — the ranked universe, with truncation reported.
 							listUniverse: (window) =>

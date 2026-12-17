@@ -366,7 +366,7 @@ export function createMakerControlStore(
           halt_loss_budget_usd = excluded.halt_loss_budget_usd,
           halt_night_loss_stop_usd = excluded.halt_night_loss_stop_usd
         where poly_algorithm_observations.observed_revision <= excluded.halt_revision`,
-				true,
+				"requireChange",
 			);
 		},
 		async setObservation(
@@ -384,6 +384,7 @@ export function createMakerControlStore(
         from owner
         on conflict (billing_account_id, environment, algorithm_id) do update set observed_revision = excluded.observed_revision, leader_epoch = excluded.leader_epoch, build_sha = excluded.build_sha, stop_status = excluded.stop_status, observed_at = excluded.observed_at
         where poly_algorithm_observations.observed_revision <= excluded.observed_revision and poly_algorithm_observations.observed_at <= excluded.observed_at`,
+				"observation",
 			);
 		},
 		async setObservationSlate(
@@ -402,6 +403,7 @@ export function createMakerControlStore(
           and algorithm_id = ${key.algorithmId}
           and observed_revision = ${write.observedRevision}
           and slate_digest is distinct from ${write.slateDigest} and exists(select 1 from owner)`,
+				"observation",
 			);
 		},
 	};

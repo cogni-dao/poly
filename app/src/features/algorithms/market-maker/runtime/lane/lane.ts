@@ -3393,10 +3393,29 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 								lastSequence: null as number | null,
 							};
 							prepared.set(row.conditionId, candidate);
-							const unsubGame = facts.subscribeGame?.(() =>
-								observe(row.conditionId),
-							);
+							// Book callbacks can arrive before either metadata request finishes.
+							// Defer both subscriptions' decisions until the feed is initialized.
+							// Never treat incomplete facts as admission evidence.
+							const initializeUntil = now() + (facts.gameGapLimitMs ?? 20_000);
+							let initialized = false;
+							const initializing = () => {
+								if (initialized) return false;
+								const snapshot = facts.current();
+								if (
+									now() < initializeUntil &&
+									(!snapshot ||
+										snapshot.tokens.some((token) => !token.metadata))
+								)
+									return true;
+								initialized = true;
+								return false;
+							};
+							const observeReady = () => {
+								if (!initializing()) observe(row.conditionId);
+							};
+							const unsubGame = facts.subscribeGame?.(observeReady);
 							const unsubFacts = facts.subscribe(() => {
+								if (initializing()) return;
 								if (!unsubGame) {
 									observe(row.conditionId);
 									return;
@@ -3415,10 +3434,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 								unsubFacts();
 							};
 							refreshTasks.push(
-								facts.refresh().then(() => {
-									if (live() && prepared.has(row.conditionId)) {
-										observe(row.conditionId);
-									}
+								facts.refresh().then(async () => {
+									if (!live() || prepared.get(row.conditionId) !== candidate)
+										return;
+									// A failed per-token metadata read leaves a null slot. Retry
+									// once inside the game gap instead of waiting for the 30s poll.
+									if (initializing()) await facts.refresh();
+									if (live() && prepared.get(row.conditionId) === candidate)
+										observeReady();
 								}),
 							);
 						}

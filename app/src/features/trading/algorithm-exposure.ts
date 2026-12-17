@@ -14,7 +14,7 @@ import { polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
 import { and, eq, gte, sql } from "drizzle-orm";
 import {
 	intendedReservation,
-	nonExecutionProven,
+	unidentifiedLiveOrder,
 } from "@/shared/db/order-ledger-predicates";
 import {
 	type AlgorithmExposureRow,
@@ -49,9 +49,7 @@ export async function algorithmExposureSinceImpl(
 			ELSE ${polyCopyTradeFills.marketId} END) = lower(${conditionId})`;
 	// Keep the signed, fill-only condition read unchanged. Only the maker
 	// risk reader also reserves a live submission with no venue response.
-	const reserved = sql<string>`COALESCE(SUM(CASE WHEN ${polyCopyTradeFills.mode}='live'
-		and ${polyCopyTradeFills.status}='pending' and ${polyCopyTradeFills.orderId} is null
-		and not coalesce(${nonExecutionProven}, false) then ${intendedReservation} else 0 end), 0)`;
+	const reserved = sql<string>`COALESCE(SUM(CASE WHEN ${unidentifiedLiveOrder} then ${intendedReservation} else 0 end), 0)`;
 	const query = db
 		.select({
 			marketId: polyCopyTradeFills.marketId,
@@ -65,7 +63,9 @@ export async function algorithmExposureSinceImpl(
 			and(
 				eq(polyCopyTradeFills.billingAccountId, billingAccountId),
 				eq(polyCopyTradeFills.algorithmId, args.algorithm_id),
-				gte(polyCopyTradeFills.createdAt, args.since),
+				args.reserveUnidentified
+					? sql`(${gte(polyCopyTradeFills.createdAt, args.since)} or ${unidentifiedLiveOrder})`
+					: gte(polyCopyTradeFills.createdAt, args.since),
 				conditionPredicate,
 			),
 		)

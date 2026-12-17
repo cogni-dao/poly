@@ -365,7 +365,9 @@ export async function recoverMakerOrders(deps: {
 							row.billing_account_id === deps.billingAccountId) &&
 						(row.mode === undefined || row.mode === deps.mode) &&
 						(deps.mode === "paper" ||
-							(row.status === "pending" &&
+							((row.status === "pending" ||
+								row.status === "error" ||
+								row.status === "canceled") &&
 								row.mode === "live" &&
 								row.billing_account_id === deps.billingAccountId &&
 								row.target_id === marketMakerTargetId(conditionId) &&

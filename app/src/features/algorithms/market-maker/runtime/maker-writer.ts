@@ -4,6 +4,7 @@
 import { randomUUID } from "node:crypto";
 import type { Database } from "@cogni/db-client";
 import { type SQL, sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import type {
 	MakerControlKey,
 	MakerControlRecord,
@@ -96,6 +97,36 @@ export function createMakerWriter(
 	};
 }
 
+// Observations share the service pool. Use one guarded auto-commit statement,
+// and only cancel a driver query on an active backend (never a connecting socket).
+const dialect = new PgDialect();
+async function writeObservation(db: Database, statement: SQL) {
+	const { sql: text, params } = dialect.sqlToQuery(statement);
+	const values = params.map((value) => {
+		if (
+			value === null ||
+			typeof value === "number" ||
+			typeof value === "string"
+		)
+			return value;
+		throw new Error("invalid_maker_observation_parameter");
+	});
+	const query = db.$client.unsafe(text, values);
+	const deadline = setInterval(() => {
+		const driver = query as { state?: unknown; active?: boolean };
+		if (driver.state && driver.active) {
+			clearInterval(deadline);
+			query.cancel();
+		}
+	}, 2_000);
+	deadline.unref?.();
+	try {
+		return await query;
+	} finally {
+		clearInterval(deadline);
+	}
+}
+
 /**
  * The mutation must consume the locked owner CTE. FOR SHARE serializes it
  * against retirement, takeover and account commands, including a statement
@@ -107,9 +138,11 @@ export async function writeMakerState(
 	key: MakerControlKey,
 	revision: number | undefined,
 	mutation: SQL,
-	requireChange = false,
+	mode: "requireChange" | "observation" | "conditional" = "conditional",
 ) {
-	const rows = await executeMakerStatement(
+	const execute =
+		mode === "observation" ? writeObservation : executeMakerStatement;
+	const rows = await execute(
 		db,
 		sql`with owner as materialized (
       select billing_account_id, environment, algorithm_id, revision
@@ -118,11 +151,12 @@ export async function writeMakerState(
         and environment = ${key.environment} and algorithm_id = ${key.algorithmId}
         ${revision === undefined ? sql`` : sql`and revision = ${revision}`}
         and maker_writer_id = ${writerId}::uuid
+        ${mode === "observation" ? sql`and (select set_config('lock_timeout','1000ms',true)) is not null` : sql``}
       for share
     ), written as (${mutation} returning 1)
     select exists(select 1 from owner) as owned, exists(select 1 from written) as changed`,
 	);
-	if (!rows[0]?.owned || (requireChange && !rows[0]?.changed))
+	if (!rows[0]?.owned || (mode === "requireChange" && !rows[0]?.changed))
 		throw new Error("maker_state_write_unconfirmed");
 	return rows[0].changed === true;
 }

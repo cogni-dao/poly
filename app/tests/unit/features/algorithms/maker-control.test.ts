@@ -127,7 +127,12 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 	it("keeps nightly writes atomic and revision fenced while heartbeats leave halt evidence untouched", async () => {
 		const dialect = new PgDialect();
 		const statements: Array<ReturnType<PgDialect["sqlToQuery"]>> = [];
+		const heartbeatWrite = vi.fn(async (text: string, params: unknown[]) => {
+			statements.push({ sql: text, params });
+			return [{ owned: true, changed: true }];
+		});
 		const store = createMakerControlStore({
+			$client: { unsafe: heartbeatWrite },
 			transaction: (run: (tx: unknown) => unknown) =>
 				run({
 					execute: async (statement: SQL) => {
@@ -180,7 +185,12 @@ describe("maker control store readDb isolation (bug.5141)", () => {
 			stopStatus: "ENABLED",
 			observedAt: new Date(),
 		});
+		expect(heartbeatWrite).toHaveBeenCalledTimes(1);
+		expect(statements).toHaveLength(5);
 		const heartbeat = requiredStatement(statements.at(-1));
+		expect(heartbeat.sql).toContain("for share");
+		expect(heartbeat.sql).toContain("maker_writer_id");
+		expect(heartbeat.sql).toContain("set_config('lock_timeout'");
 		expect(heartbeat.sql).not.toContain("halt_");
 		for (const reason of [null, "loss_budget_spent"]) {
 			await store.setHaltState(key, {
@@ -3151,13 +3161,7 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 				.mockResolvedValueOnce([{ owned: true, changed: true }])
 				.mockResolvedValueOnce([{ owned: true, changed: false }]);
 			const store = createMakerControlStore({
-				transaction: (run: (tx: unknown) => unknown) =>
-					run({
-						execute: vi
-							.fn()
-							.mockResolvedValueOnce([])
-							.mockImplementation(execute),
-					}),
+				$client: { unsafe: execute },
 			} as never);
 			await expect(
 				store.setObservationSlate(

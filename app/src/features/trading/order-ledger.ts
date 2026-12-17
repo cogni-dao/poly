@@ -61,6 +61,7 @@ import {
 	pendingCutoffSql,
 	pendingFillAccounting,
 	restingOrder,
+	unidentifiedLiveOrder,
 	unresolvedOrder,
 } from "@/shared/db/order-ledger-predicates";
 import { EVENT_NAMES } from "@/shared/observability/events";
@@ -331,7 +332,7 @@ export function monotonicLedgerStatus(
 
 // Predicates (`nonExecutionProven`, `unresolvedOrder`, `restingOrder`, etc.) live in `@/shared/db/order-ledger-predicates`.
 // A live submission can have reached the venue even if its ID was never saved.
-const makerUnknownPending = sql`(${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND (${polyCopyTradeFills.mode} = 'live' OR ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
+const makerRecoveryRow = sql`(${pendingFillAccounting} OR ${unidentifiedLiveOrder} OR (${pendingCutoffSql} AND ${unresolvedOrder}))`;
 const reservedIntentUsdc = sql<string>`CASE
   WHEN ${nonExecutionProven} THEN 0
   WHEN ${unresolvedOrder} THEN GREATEST(${intendedReservation}, ${acceptedReservation})
@@ -1379,7 +1380,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						args.token_id === undefined
 							? undefined
 							: sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
-						restingOrder,
+						args.algorithm_id === SELF_MANAGED_QUOTE_ALGORITHM_ID
+							? sql`(${restingOrder} OR ${unidentifiedLiveOrder})`
+							: restingOrder,
 					),
 				);
 		} catch (err: unknown) {
@@ -2883,7 +2886,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		}): Promise<LedgerRow[]> {
 			// A canceled status stamp is not authenticated final accounting. Reuse the
 			// global reconciler's proof predicate, including pre-marker canceled rows.
-			const recoverableRow = sql`(${pendingFillAccounting} OR ((${pendingCutoffSql} OR ${makerUnknownPending}) AND ${unresolvedOrder}))`;
+
 			const rows = await runMakerReadTx((tx) =>
 				tx
 					.select()
@@ -2893,7 +2896,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
 							eq(polyCopyTradeFills.mode, opts.mode),
 							sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
-							recoverableRow,
+							makerRecoveryRow,
 							...(opts.after
 								? [
 										opts.proof
@@ -2931,7 +2934,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					.where(
 						and(
 							sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
-							sql`(${pendingFillAccounting} OR ((${pendingCutoffSql} OR ${makerUnknownPending}) AND ${unresolvedOrder}))`,
+							makerRecoveryRow,
 						),
 					)
 					.limit(100),

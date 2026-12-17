@@ -80,6 +80,9 @@ export const unresolvedOrder = sql`(${pendingFillAccounting} OR (NOT COALESCE(${
   OR (${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false))
 )))`;
 
+// A transport error or a local cancel cannot prove the venue rejected a submission.
+export const unidentifiedLiveOrder = sql`(${polyCopyTradeFills.mode} = 'live' AND ${polyCopyTradeFills.orderId} IS NULL AND ${unresolvedOrder})`;
+
 export const restingOrder = sql`${polyCopyTradeFills.status} IN ('pending','open','partial') AND ${unresolvedOrder}`;
 
 export const pendingCutoffSql = sql`(${polyCopyTradeFills.orderId} IS NOT NULL OR (${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
