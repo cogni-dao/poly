@@ -3825,6 +3825,50 @@ describe("maker warm handover recovery & mismatch guards (bug.5165)", () => {
 				emitWarmB.mock.calls.some(([f]) => f.phase === "recovery_failed"),
 			).toBe(true);
 			await rtWarmB.stop();
+
+			const emitWarmC = vi.fn();
+			const cancelC = vi.fn();
+			const rtWarmC = startMakerControlRuntime({
+				environment: "production",
+				leaderEpoch: 5,
+				buildSha: "sha",
+				current: () => true,
+				emit: emitWarmC,
+				store: {
+					listMakerControls: vi.fn(async () => [{ ...warmRow }]),
+					setObservation: vi.fn(async () => {}),
+				},
+				stateStore: {
+					loadState: vi.fn(async () => []),
+					listActiveForRecovery: vi.fn(async () => [warmConditionId]),
+					upsertCondition: vi.fn(async () => {}),
+					clearActiveForAccount: vi.fn(async () => {}),
+					pruneExpired: vi.fn(async () => 0),
+				},
+				plannerDigest: "dig-v1",
+				deriveConfigHash: () => "cfg-v1",
+				resolveVenue: async () => null,
+				ledger: {
+					listMakerRecoveryPage: vi.fn(async () => [
+						{
+							client_order_id: "coid-warm",
+							order_id: "ord-warm",
+							status: "open",
+							attributes: { condition_id: warmConditionId },
+							created_at: new Date(),
+							updated_at: new Date(),
+						},
+					]),
+				} as never,
+				executor: async () =>
+					({ cancelOrderWithOutcome: cancelC, getOrder: vi.fn() }) as never,
+			});
+			await vi.advanceTimersByTimeAsync(20);
+			expect(cancelC).not.toHaveBeenCalled();
+			expect(
+				emitWarmC.mock.calls.some(([f]) => f.phase === "recovery_failed"),
+			).toBe(true);
+			await rtWarmC.stop();
 		} finally {
 			vi.useRealTimers();
 		}

@@ -7983,8 +7983,8 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 			configHash: "cfg-3a",
 			plannerDigest: "dig-3a",
 			phase: "prepared",
-			eventId: "evt-kick",
-			eventSlug: "nba-kick",
+			eventId: `evt-${COND_KICK_PREP.slice(0, 8)}`,
+			eventSlug: `nba-${COND_KICK_PREP.slice(0, 8)}`,
 			sportTag: "nba",
 			requiresLivePeriod: false,
 			startMs: baseNow + 10_000,
@@ -8221,5 +8221,117 @@ describe("market maker warm deploy handover & durable state (bug.5165)", () => {
 		expect(cancelled3b).toEqual([COND_WARM_3B]);
 		expect(rows3b.get(COND_WARM_3B)?.phase).toBe("spent");
 		await lane3b.stop("handover");
+
+		// 3c. tick() returns before fill() when !hydratedOnce so cold markets cannot fill observationSlots before retry restores prepared rows
+		const COND_PERSISTED_3C =
+			"0x11112abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186737";
+		const COND_NEW_3C =
+			"0x22222abb2ff3d4a8b7c867d46c3dcc577f46c5de67e105b8062189d2d7186738";
+		const rows3c = new Map<string, Record<string, unknown>>();
+		let loadFail3c = true;
+		const store3c = makeStore(rows3c, {
+			onLoad: async () => {
+				if (loadFail3c) {
+					loadFail3c = false;
+					throw new Error("transient_read_error_3c");
+				}
+			},
+		});
+		await store3c.upsertCondition({
+			billingAccountId: LANE.billingAccountId,
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			conditionId: COND_PERSISTED_3C,
+			controlRevision: 1,
+			configHash: "cfg-3c",
+			plannerDigest: "dig-3c",
+			phase: "prepared",
+			eventId: `evt-${COND_PERSISTED_3C.slice(0, 8)}`,
+			eventSlug: `nba-${COND_PERSISTED_3C.slice(0, 8)}`,
+			sportTag: "nba",
+			requiresLivePeriod: false,
+			startMs: baseNow + 20_000,
+			endMs: baseNow + 3_600_000,
+			tokens: TOKENS,
+			armedAtMs: baseNow - 300_000,
+			enteredAtMs: null,
+			spentUntilMs: null,
+			expiresAt: new Date(baseNow + 10_000_000),
+		});
+		const feedCreated3c: string[] = [];
+		let tick3c: (() => void) | undefined;
+		const lane3c = startMarketMakerLane({
+			lane: {
+				...LANE,
+				lane: "candidate-a:retry3c",
+				maxMarkets: 1,
+				config: { ...LANE.config, observationSlots: 1 },
+			},
+			now: () => baseNow,
+			stateStore: store3c,
+			controlStore: { getObservation: async () => null },
+			controlRevision: 1,
+			configHash: "cfg-3c",
+			plannerDigest: "dig-3c",
+			listUniverse: async () => ({
+				markets: [
+					withNormalizedLifecycle(
+						makeMarket(COND_NEW_3C, null, { startMs: baseNow + 60_000 }),
+						baseNow,
+					),
+					withNormalizedLifecycle(
+						makeMarket(COND_PERSISTED_3C, null, { startMs: baseNow + 20_000 }),
+						baseNow,
+					),
+				],
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			listGameMarkets: async () => [],
+			readConditionTokens: async () => TOKENS,
+			createFeed: (a) => {
+				feedCreated3c.push(a.conditionId);
+				return {
+					current: () => ({
+						conditionId: a.conditionId,
+						tokens: TOKENS.map((t) => ({
+							...t,
+							book: {
+								...required(top(t.tokenId, 0.48, 0.5).book),
+								observedAtMs: baseNow,
+							},
+							metadata: { ...RULES, observedAtMs: baseNow },
+						})),
+						game: makeMarket(a.conditionId, null, {
+							startMs:
+								a.conditionId === COND_PERSISTED_3C
+									? baseNow + 20_000
+									: baseNow + 60_000,
+						}).state,
+					}),
+					subscribe: () => () => {},
+					refresh: async () => {},
+					stop: () => {},
+				};
+			},
+			startJob: () => ({ state: () => "resting", stop: async () => {} }),
+			captureExecution: () => () => true,
+			logger: silentLogger,
+			selectEveryMs: 60_000,
+			setTimeout: ((fn: () => void) => {
+				tick3c = fn;
+				return 1 as unknown as ReturnType<typeof setTimeout>;
+			}) as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as typeof globalThis.clearTimeout,
+		});
+		await flushMicrotasks();
+		expect(feedCreated3c).toEqual([]);
+		expect(rows3c.has(COND_NEW_3C)).toBe(false);
+		tick3c?.();
+		await flushMicrotasks();
+		expect(feedCreated3c).toEqual([COND_PERSISTED_3C]);
+		expect(rows3c.get(COND_PERSISTED_3C)?.phase).toBe("prepared");
+		expect(rows3c.has(COND_NEW_3C)).toBe(false);
+		await lane3c.stop("handover");
 	});
 });

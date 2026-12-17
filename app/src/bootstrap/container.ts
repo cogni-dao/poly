@@ -3003,8 +3003,7 @@ function createContainer(): Container {
 								)
 							: null;
 					},
-					resolveVenue: (account) =>
-						executionVenueResolver(account).catch(() => null),
+					resolveVenue: executionVenueResolver,
 					executor: (account, venue) =>
 						polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
 							account,
@@ -3520,6 +3519,7 @@ function createContainer(): Container {
 				}),
 			startJobs: startBackgroundJobs,
 			stopJobs: stopBackgroundJobs,
+			stopDrainTimeoutMs: 7_500,
 			logger: log.child({ component: "job-leader-elector" }),
 			instanceId: `${hostname()}#${process.pid}`,
 		});

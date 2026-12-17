@@ -968,13 +968,6 @@ export function startMakerControlRuntime(deps: {
 						}
 						bootBackoff.delete(account);
 						if (
-							observerAtEnable &&
-							observers.get(account) === observerAtEnable
-						) {
-							observerAtEnable.revision = row.revision;
-							observerAtEnable.executionSynced = true;
-						}
-						if (
 							!active() ||
 							!fence.allows(account, row.revision) ||
 							controlsByAccount.get(account)?.revision !== row.revision
@@ -990,6 +983,13 @@ export function startMakerControlRuntime(deps: {
 								observerAtEnable.executionSynced = true;
 							}
 						} else {
+							if (
+								observerAtEnable &&
+								observers.get(account) === observerAtEnable
+							) {
+								observerAtEnable.revision = row.revision;
+								observerAtEnable.executionSynced = true;
+							}
 							stops.set(account, { revision: row.revision, stop: handle });
 							acknowledgeEnabled(row);
 						}
@@ -1214,6 +1214,9 @@ export function startMakerControlRuntime(deps: {
 								? await deps.resolveVenue(account)
 								: await deps.resolveVenue(account).catch(() => null)
 							: null;
+						if (warmEligible && deps.resolveVenue && resolvedVenue === null) {
+							throw new Error("warm_venue_unresolved");
+						}
 						let excludeConditionIds: ReadonlySet<string> | undefined;
 						if (
 							warmEligible &&

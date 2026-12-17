@@ -3359,6 +3359,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		try {
 			await ensureHydrated();
 			if (!live()) return;
+			if (!hydratedOnce) return;
 			const over: string[] = [];
 			for (const [conditionId, session] of sessions) {
 				if (session.job.state() === "stopped") {
