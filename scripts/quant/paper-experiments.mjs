@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 /** Owner-scoped, read-only preview paper experiment inventory. */
-import { readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -77,9 +77,9 @@ export function summarize(entry, pnl, control, start, end) {
 		s.markets === 0 &&
 		object(p.open).markets === 0 &&
 		object(p.open).cost_usdc === 0 &&
-		Date.parse(entry.createdAt) >= Date.parse(start) &&
 		Date.parse(entry.createdAt) <= Date.parse(end) &&
-		p.lookback_start <= entry.createdAt
+		Number.isFinite(Date.parse(p.lookback_start)) &&
+		Date.parse(p.lookback_start) <= Date.parse(entry.createdAt)
 	)
 		net = "0 USDC trading (no settled sample)";
 	else if (economicsComplete && s.markets === 0)
@@ -122,7 +122,7 @@ function validate(entries) {
 		if (
 			!e ||
 			!/^[a-zA-Z0-9_-]+$/.test(e.alias) ||
-			!/^[A-Z][A-Z0-9_]*$/.test(e.keyEnv) ||
+			!(typeof e.keyFile === "string" || /^[A-Z][A-Z0-9_]*$/.test(e.keyEnv)) ||
 			typeof e.account !== "string" ||
 			typeof e.version !== "string" ||
 			typeof e.config !== "string" ||
@@ -150,7 +150,16 @@ export async function list(entries, now = new Date()) {
 	const end = now.toISOString(),
 		start = new Date(now.getTime() - 86400000).toISOString();
 	for (const entry of validate(entries)) {
-		const key = process.env[entry.keyEnv];
+		let key;
+		if (entry.keyFile) {
+			try {
+				const info = await stat(entry.keyFile);
+				if (info.isFile() && (info.mode & 0o077) === 0)
+					key = await readFile(entry.keyFile, "utf8");
+			} catch {
+				/* Missing credentials are reported as unknown. */
+			}
+		} else key = process.env[entry.keyEnv];
 		if (!key) {
 			console.log(
 				`${safe(entry.alias)} | ${safe(entry.version)} / ${safe(entry.config)} | 24h P&L unknown | fills unknown | unknown`,
@@ -182,6 +191,52 @@ export async function list(entries, now = new Date()) {
 }
 async function main() {
 	const [command, inventory, alias] = process.argv.slice(2);
+	if (command === "list-root" && inventory) {
+		const entries = [];
+		for (const dir of await readdir(inventory, { withFileTypes: true })) {
+			if (!dir.isDirectory()) continue;
+			try {
+				const spec = JSON.parse(
+					await readFile(resolve(inventory, dir.name, "spec.json"), "utf8"),
+				);
+				const owner = JSON.parse(
+					await readFile(resolve(inventory, dir.name, "owner.json"), "utf8"),
+				);
+				const files = await readdir(resolve(inventory, dir.name));
+				const responses = files.filter((name) =>
+					/^enable-\d+-response\.json$/.test(name),
+				);
+				const enabled =
+					responses.length === 1
+						? JSON.parse(
+								await readFile(
+									resolve(inventory, dir.name, responses[0]),
+									"utf8",
+								),
+							)
+						: null;
+				entries.push({
+					alias: spec.alias,
+					account: owner.account,
+					keyFile: owner.credentialRef,
+					version: spec.version,
+					config: spec.configDigest,
+					createdAt: owner.createdAt,
+					assignmentIds: enabled
+						? [
+								`market-maker:preview:r${Number(responses[0].match(/^enable-(\d+)-response\.json$/)[1])}:${spec.config.market.conditionId}`,
+							]
+						: [],
+				});
+			} catch {
+				console.log(
+					`${safe(dir.name)} | 24h P&L unknown | fills unknown | registration or inventory incomplete`,
+				);
+			}
+		}
+		await list(entries);
+		return;
+	}
 	if (
 		!["list", "status"].includes(command) ||
 		!inventory ||

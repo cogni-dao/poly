@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+/** Preview-only isolated owner lifecycle. A run never resumes after interruption. */
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const origin = "https://poly-preview.cognidao.org";
+const algorithm = "poly.market-maker.two-sided";
+const assert = (ok, message) => {
+	if (!ok) throw new Error(message);
+};
+const same = (a, b) => JSON.stringify(sort(a)) === JSON.stringify(sort(b));
+function sort(x) {
+	return Array.isArray(x)
+		? x.map(sort)
+		: x && typeof x === "object"
+			? Object.fromEntries(
+					Object.keys(x)
+						.sort()
+						.map((k) => [k, sort(x[k])]),
+				)
+			: x;
+}
+async function request(path, key, body) {
+	const r = await fetch(new URL(path, origin), {
+		method: body === undefined ? "GET" : "POST",
+		headers: {
+			...(key ? { Authorization: `Bearer ${key}` } : {}),
+			...(body === undefined ? {} : { "Content-Type": "application/json" }),
+		},
+		...(body === undefined ? {} : { body: JSON.stringify(body) }),
+		redirect: "error",
+		signal: AbortSignal.timeout(15000),
+	});
+	if (!r.ok) throw new Error(`${path.split("?")[0]} HTTP ${r.status}`);
+	return r.json();
+}
+const save = (path, data) =>
+	writeFile(path, JSON.stringify(data, null, 2), { mode: 0o600, flag: "wx" });
+const read = async (path) => JSON.parse(await readFile(path, "utf8"));
+export const digest = (value) =>
+	`sha256:${createHash("sha256")
+		.update(JSON.stringify(sort(value)))
+		.digest("hex")}`;
+export function validate(spec, requireFuture = true) {
+	assert(
+		spec &&
+			/^[a-zA-Z0-9_-]{1,60}$/.test(spec.alias) &&
+			/^[a-zA-Z0-9_-]{1,60}$/.test(spec.arm) &&
+			typeof spec.experimentId === "string" &&
+			spec.experimentId.length > 0 &&
+			["first_order", "continuous"].includes(spec.stopPolicy),
+		"invalid experiment identity",
+	);
+	assert(
+		Number.isFinite(Date.parse(spec.stopAt)) &&
+			(!requireFuture ||
+				(Date.parse(spec.stopAt) > Date.now() &&
+					Date.parse(spec.stopAt) <= Date.now() + 86400000)),
+		"stop deadline must be within 24 hours",
+	);
+	assert(
+		/^[a-f0-9]{40,64}$/.test(spec.buildSha) &&
+			/^sha256:[a-f0-9]{64}$/.test(spec.version) &&
+			/^sha256:[a-f0-9]{64}$/.test(spec.configDigest),
+		"invalid build or config pins",
+	);
+	assert(
+		spec.config?.market?.kind === "condition" &&
+			typeof spec.config.market.conditionId === "string" &&
+			spec.config.market.conditionId.length > 0 &&
+			spec.config.maxMarkets === 1 &&
+			spec.config.config?.engineVersion === "v1" &&
+			Array.isArray(spec.tokenIds) &&
+			spec.tokenIds.length === 2 &&
+			spec.tokenIds.every((x) => typeof x === "string" && x.length > 0) &&
+			spec.tokenIds[0] !== spec.tokenIds[1],
+		"one pinned v1 condition and two token IDs required",
+	);
+	assert(
+		digest(spec.config.config) === spec.configDigest &&
+			digest({
+				algorithm_id: algorithm,
+				implementation_revision: spec.buildSha,
+				code_version: "market-maker/two-sided-v1",
+				input_contract_version: "market-maker-facts-v2",
+				config_schema_version: "market-maker-config-v5",
+				config_hash: spec.configDigest,
+			}) === spec.version,
+		"version or config digest mismatch",
+	);
+	return spec;
+}
+const enrollment = (spec) => ({
+	experimentId: spec.experimentId,
+	arm: spec.arm,
+	stopPolicy: spec.stopPolicy,
+	stopAt: spec.stopAt,
+});
+export function verifyEnrollment(actual, spec) {
+	return (
+		actual &&
+		same(
+			{
+				experimentId: actual.experimentId,
+				arm: actual.arm,
+				stopPolicy: actual.stopPolicy,
+				stopAt: actual.stopAt,
+			},
+			enrollment(spec),
+		) &&
+		actual.retiredAt === null
+	);
+}
+async function context(dir) {
+	const spec = validate(await read(join(dir, "spec.json")), false),
+		owner = await read(join(dir, "owner.json"));
+	const key = await readFile(join(dir, "credential"), "utf8");
+	assert(
+		key && typeof owner.account === "string",
+		"owner credentials unavailable",
+	);
+	return { spec, owner, key };
+}
+async function enrolled(ctx) {
+	const row = await request("/api/v1/poly/paper-account", ctx.key);
+	assert(
+		verifyEnrollment(row.experiment, ctx.spec),
+		"enrollment missing or changed",
+	);
+}
+async function controls(ctx) {
+	const q = new URLSearchParams({ billing_account_id: ctx.owner.account });
+	const result = await request(`/api/v1/poly/account/algorithms?${q}`, ctx.key);
+	assert(
+		result.environment === "preview" &&
+			result.billing_account_id === ctx.owner.account &&
+			result.complete === true &&
+			Array.isArray(result.algorithms),
+		"control scope unknown",
+	);
+	return result.algorithms;
+}
+async function command(dir, ctx, action, revision, config) {
+	const body = {
+		billing_account_id: ctx.owner.account,
+		algorithm_id: algorithm,
+		action,
+		expected_revision: revision,
+		idempotency_key: `paper-${action}-${randomUUID()}`,
+		...(config ? { config } : {}),
+	};
+	const name = `${action}-${revision}`;
+	await save(join(dir, `${name}-pending.json`), body);
+	const response = await request(
+		"/api/v1/poly/account/algorithms",
+		ctx.key,
+		body,
+	);
+	await save(join(dir, `${name}-response.json`), response);
+	assert(response.revision === revision + 1, "unexpected command revision");
+	return response;
+}
+async function enroll(root, input) {
+	const info = await stat(root);
+	assert(
+		info.isDirectory() && (info.mode & 0o077) === 0,
+		"root must be a private directory",
+	);
+	const spec = validate(await read(input)),
+		dir = join(root, spec.alias);
+	// The exclusive directory and marker quarantine ambiguous registration, including process crashes.
+	await mkdir(dir, { mode: 0o700 });
+	await save(join(dir, "spec.json"), spec);
+	await save(join(dir, "registration-pending.json"), {
+		at: new Date().toISOString(),
+	});
+	const registration = await request("/api/v1/agent/register", null, {
+		name: `poly-paper-${spec.alias}-${randomUUID()}`,
+	});
+	assert(
+		typeof registration.apiKey === "string" &&
+			typeof registration.userId === "string" &&
+			typeof registration.billingAccountId === "string",
+		"registration uncertain; alias quarantined",
+	);
+	await writeFile(join(dir, "credential"), registration.apiKey, {
+		mode: 0o600,
+		flag: "wx",
+	});
+	await save(join(dir, "owner.json"), {
+		owner: registration.userId,
+		account: registration.billingAccountId,
+		credentialRef: join(dir, "credential"),
+		createdAt: new Date().toISOString(),
+	});
+	const ctx = await context(dir);
+	const payload = {
+		seedUsdc: 10000,
+		defaultGrant: { perOrderUsdcCap: 8, dailyUsdcCap: 10000 },
+		experiment: enrollment(spec),
+	};
+	await save(join(dir, "provision-pending.json"), payload);
+	const receipt = await request("/api/v1/poly/paper-account", ctx.key, payload);
+	assert(
+		receipt.kind === "paper" &&
+			receipt.created === true &&
+			receipt.trading_ready === true &&
+			Number(receipt.seed_usdc) === 10000 &&
+			verifyEnrollment(receipt.experiment, spec),
+		"provision receipt uncertain",
+	);
+	await save(join(dir, "provision-receipt.json"), receipt);
+	await enrolled(ctx);
+	const retry = await request("/api/v1/poly/paper-account", ctx.key, payload);
+	assert(
+		retry.created === false &&
+			retry.kind === "paper" &&
+			Number(retry.seed_usdc) === 10000 &&
+			retry.address === receipt.address &&
+			verifyEnrollment(retry.experiment, spec),
+		"idempotent retry drift",
+	);
+	await save(join(dir, "provision-retry.json"), retry);
+	const rows = await controls(ctx);
+	assert(rows.length === 0, "unexpected existing control");
+	await command(dir, ctx, "configure", 0, spec.config);
+	const configured = await controls(ctx);
+	assert(
+		configured.length === 1 &&
+			configured[0].revision === 1 &&
+			configured[0].desiredEnabled === false &&
+			same(configured[0].effectiveConfig, spec.config),
+		"configured control mismatch",
+	);
+	if (configured[0].stopStatus !== "confirmed")
+		await command(dir, ctx, "disable", 1);
+	console.log(
+		`${spec.alias}: enrolled and configure submitted; verify stopped observation before start`,
+	);
+}
+async function book(token, condition) {
+	const url = new URL("https://clob.polymarket.com/book");
+	url.searchParams.set("token_id", token);
+	const response = await fetch(url, {
+		redirect: "error",
+		signal: AbortSignal.timeout(15000),
+	});
+	assert(response.ok, "public book unavailable");
+	const data = await response.json();
+	const time = Number(data.timestamp);
+	const ms = time < 100000000000 ? time * 1000 : time;
+	assert(
+		data.asset_id === token &&
+			data.market === condition &&
+			Array.isArray(data.bids) &&
+			data.bids.length > 0 &&
+			Array.isArray(data.asks) &&
+			data.asks.length > 0 &&
+			Number.isFinite(ms) &&
+			Date.now() - ms >= 0 &&
+			Date.now() - ms < 30000,
+		"public book identity or freshness mismatch",
+	);
+}
+async function preflight(ctx) {
+	await enrolled(ctx);
+	await Promise.all(
+		ctx.spec.tokenIds.map((token) =>
+			book(token, ctx.spec.config.market.conditionId),
+		),
+	);
+	const q = new URLSearchParams({ billing_account_id: ctx.owner.account });
+	const [version, ready, portfolio, grants, rows] = await Promise.all([
+		request("/version"),
+		request("/readyz"),
+		request(`/api/v1/poly/account/portfolio-snapshot?${q}`, ctx.key),
+		request("/api/v1/poly/wallet/grants", ctx.key),
+		controls(ctx),
+	]);
+	const receipt = await read(join(ctx.dir, "provision-receipt.json"));
+	assert(
+		version.buildSha === ctx.spec.buildSha &&
+			ready.buildSha === ctx.spec.buildSha &&
+			ready.status === "healthy",
+		"build or readiness mismatch",
+	);
+	assert(
+		portfolio.overview?.account_kind === "paper" &&
+			portfolio.overview.connected === true &&
+			portfolio.readiness?.trading_ready === true &&
+			portfolio.overview.address?.toLowerCase() ===
+				receipt.address?.toLowerCase() &&
+			portfolio.overview.open_orders === 0,
+		"paper account readiness unknown",
+	);
+	assert(
+		grants.grant?.per_order_usdc_cap === 8 &&
+			grants.grant?.daily_usdc_cap === 10000,
+		"grant drift",
+	);
+	assert(rows.length === 1, "control missing");
+	const row = rows[0],
+		obs = row.observation ?? {};
+	assert(
+		row.algorithmId === algorithm &&
+			row.desiredEnabled === false &&
+			row.stopStatus === "confirmed" &&
+			row.configStatus === "available" &&
+			same(row.effectiveConfig, ctx.spec.config) &&
+			obs.status === "STOPPED" &&
+			obs.observedRevision === row.revision &&
+			obs.buildSha === ctx.spec.buildSha &&
+			obs.leaderEpoch != null &&
+			obs.availabilityReason === null,
+		"configuration or leader observation mismatch",
+	);
+	return row;
+}
+async function stop(dir, ctx, forceFence = false) {
+	const rows = await controls(ctx);
+	assert(
+		rows.length === 1 && rows[0].algorithmId === algorithm,
+		"control missing",
+	);
+	const row = rows[0];
+	if (
+		!forceFence &&
+		row.desiredEnabled === false &&
+		row.stopStatus === "confirmed" &&
+		row.observation?.observedRevision === row.revision &&
+		row.observation?.status === "STOPPED"
+	)
+		return;
+	await command(dir, ctx, "disable", row.revision);
+}
+async function main() {
+	const [action, rootArg, arg] = process.argv.slice(2),
+		root = resolve(rootArg ?? ".");
+	assert(
+		["enroll", "start", "stop", "reconcile", "make-spec"].includes(action) &&
+			rootArg &&
+			arg,
+		"Usage: node scripts/quant/paper-runner.mjs enroll <private-root> <spec.json> | <start|stop|reconcile> <private-root> <alias>",
+	);
+	if (action === "make-spec") {
+		const spec = await read(arg);
+		spec.configDigest = digest(spec.config.config);
+		spec.version = digest({
+			algorithm_id: algorithm,
+			implementation_revision: spec.buildSha,
+			code_version: "market-maker/two-sided-v1",
+			input_contract_version: "market-maker-facts-v2",
+			config_schema_version: "market-maker-config-v5",
+			config_hash: spec.configDigest,
+		});
+		validate(spec);
+		console.log(JSON.stringify(spec, null, 2));
+		return;
+	}
+	if (action === "enroll") return enroll(root, arg);
+	assert(/^[a-zA-Z0-9_-]{1,60}$/.test(arg), "invalid alias");
+	const dir = join(root, arg),
+		ctx = { ...(await context(dir)), dir };
+	if (action === "stop") {
+		await stop(dir, ctx);
+		console.log(
+			"Disable submitted or confirmed; venue reconciliation still required",
+		);
+		return;
+	}
+	if (action === "reconcile") {
+		const rows = await controls(ctx),
+			row = rows[0];
+		console.log(
+			row?.desiredEnabled === false &&
+				row.stopStatus === "confirmed" &&
+				row.observation?.observedRevision === row.revision &&
+				row.observation?.status === "STOPPED"
+				? "Control STOPPED; venue order receipts remain unverified"
+				: "Control state unknown or stopping; venue order receipts remain unverified",
+		);
+		return;
+	}
+	validate(ctx.spec);
+	const row = await preflight(ctx);
+	// A marker before enable makes every ambiguous attempt non-restartable.
+	await save(join(dir, "run-started.json"), {
+		at: new Date().toISOString(),
+		revision: row.revision,
+	});
+	let interrupted = false;
+	const interrupt = () => {
+		interrupted = true;
+	};
+	process.once("SIGINT", interrupt);
+	process.once("SIGTERM", interrupt);
+	try {
+		await command(dir, ctx, "enable", row.revision);
+		while (!interrupted && Date.now() < Date.parse(ctx.spec.stopAt)) {
+			await new Promise((resolveWait) =>
+				setTimeout(
+					resolveWait,
+					Math.min(5000, Math.max(0, Date.parse(ctx.spec.stopAt) - Date.now())),
+				),
+			);
+			const rows = await controls(ctx),
+				current = rows[0];
+			if (
+				current?.desiredEnabled !== true ||
+				current.observation?.buildSha !== ctx.spec.buildSha
+			)
+				break;
+			await enrolled(ctx);
+		}
+	} finally {
+		await stop(dir, ctx, true);
+		console.log(
+			"Run ended; reconcile control and venue order receipts before considering it stopped",
+		);
+	}
+}
+if (
+	process.argv[1] &&
+	import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+)
+	main().catch((e) => {
+		console.error(e.message);
+		process.exitCode = 1;
+	});
