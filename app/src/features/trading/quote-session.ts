@@ -1903,8 +1903,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					confirmedNotResting: true,
 					enqueuedAtMs: deps.now(),
 					attempts: previous?.attempts ?? 0,
-					immediateAttempted: previous?.immediateAttempted,
-					nextAttemptAtMs: previous?.nextAttemptAtMs,
+					...(previous?.immediateAttempted !== undefined
+						? { immediateAttempted: previous.immediateAttempted }
+						: {}),
+					...(previous?.nextAttemptAtMs !== undefined
+						? { nextAttemptAtMs: previous.nextAttemptAtMs }
+						: {}),
 					marker,
 					durableMarker: marker,
 					...(typeof hint.matchedShares === "number" &&
@@ -2809,8 +2813,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				durableMarker: marker,
 				durable,
 				enqueuedAtMs: mergedMarker.firstPositiveAtMs ?? deps.now(),
-				immediateAttempted: existing?.immediateAttempted,
-				nextAttemptAtMs: existing?.nextAttemptAtMs,
+				...(existing?.immediateAttempted !== undefined
+					? { immediateAttempted: existing.immediateAttempted }
+					: {}),
+				...(existing?.nextAttemptAtMs !== undefined
+					? { nextAttemptAtMs: existing.nextAttemptAtMs }
+					: {}),
 				attempts: existing?.attempts ?? 0,
 			});
 		}
