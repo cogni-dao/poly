@@ -5,7 +5,7 @@
  * Module: `@cogni/poly-node-contracts/poly.account-algorithms.v1.contract`
  * Purpose: Standardized account-scoped algorithm read/write policy and control
  *   contracts. Separates pure planner config (`MarketMakerPlannerConfigSchema`,
- *   matching `algorithm-registry.ts` `market-maker-config-v5`) from the lane
+ *   matching `algorithm-registry.ts` `market-maker-config-v6`) from the lane
  *   selection and risk limits (`MarketMakerControlPolicySchema`).
  * Scope: Pure metadata and Zod schemas only. No handler, DB, env, or container.
  * Invariants:
@@ -23,6 +23,16 @@ import { z } from "zod";
 
 export const MARKET_MAKER_ALGORITHM_ID = "poly.market-maker.two-sided" as const;
 
+export const MarketMakerEquitySizingConfigSchema = z
+	.object({
+		fractionOfEquity: z.number().finite().gt(0).max(1),
+		maxMarketCapUsd: z.number().finite().positive(),
+		tailGuardGamma: z.number().finite().nonnegative(),
+		bookDepthFraction: z.number().finite().gt(0).max(1),
+		maxFloorMultiplier: z.number().finite().min(1),
+	})
+	.strict();
+
 export const MarketMakerPlannerConfigSchema = z
 	.object({
 		observationSlots: z.number().int().min(1).max(50).optional(),
@@ -36,6 +46,10 @@ export const MarketMakerPlannerConfigSchema = z
 		marketCapUsd: z.number().positive(),
 		realizedLegCap: z.boolean(),
 		engineVersion: z.enum(["v0", "v1"]).optional(),
+		fairWindowMs: z.number().int().min(0).max(5_000).optional(),
+		latencyOffsetScale: z.number().finite().min(0).max(5).optional(),
+		inventorySkewTicks: z.number().finite().min(0).max(20).optional(),
+		maxCancelP95Ms: z.number().int().positive().nullable().optional(),
 		cancelP95Ms: z.number().finite().nullable().optional(),
 		filledLegPauseMs: z.number().int().min(0).max(300_000).optional(),
 		requoteTicks: z.number().int().min(0).max(10).optional(),
@@ -45,6 +59,8 @@ export const MarketMakerPlannerConfigSchema = z
 		maxFairPrice: z.number().gt(0).lt(1).optional(),
 		maxUnhedgedCostUsd: z.number().positive().optional(),
 		maxHedgePairSum: z.number().gt(0).lt(2).optional(),
+		residualPairCap: z.boolean().optional(),
+		equitySizing: MarketMakerEquitySizingConfigSchema.optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {

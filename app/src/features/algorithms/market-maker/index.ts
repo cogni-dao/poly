@@ -18,6 +18,7 @@ export {
 export {
 	joinMarketMakerInput,
 	MARKET_MAKER_INPUT_CONTRACT_V2,
+	MARKET_MAKER_INPUT_CONTRACT_V3,
 	type MarketMakerFactOwnOrderV2,
 	type MarketMakerFactsV2,
 	type MarketMakerRunFactsV2,
@@ -45,7 +46,9 @@ export {
 	type MarketMakerCancel,
 	type MarketMakerConfig,
 	type MarketMakerDiagnostics,
+	type MarketMakerEffectiveParams,
 	type MarketMakerEngineVersion,
+	type MarketMakerEquitySizingConfig,
 	type MarketMakerForeignExposure,
 	type MarketMakerGameLifecyclePhase,
 	type MarketMakerGameState,
@@ -55,11 +58,13 @@ export {
 	type MarketMakerPlan,
 	type MarketMakerQuote,
 	type MarketMakerQuoteReason,
+	type MarketMakerQuoteStyle,
 	type MarketMakerReason,
 	type MarketMakerRefusalReason,
 	type MarketMakerTokenFacts,
 	type MarketMakerTokenMetadata,
 	marketMakerGameStateKey,
+	resolveEffectiveMarketMakerParams,
 } from "./planner/plan";
 export {
 	type HeldMarket,

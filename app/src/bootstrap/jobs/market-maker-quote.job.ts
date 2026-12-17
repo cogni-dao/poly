@@ -135,6 +135,7 @@ export interface MarketMakerQuoteJobDeps {
 	readonly plannerDigest: string;
 	readonly logger: LoggerPort;
 	readonly cancelAggregator?: MakerCancelTelemetrySink;
+	readonly readAccountEquity?: () => Promise<number | null>;
 	readonly now?: () => number;
 }
 
@@ -166,6 +167,9 @@ export function startMarketMakerQuoteJob(
 					})
 				: deps.ledger.forTenant(tenant).marketExposure(marketId);
 		},
+		...(deps.readAccountEquity === undefined
+			? {}
+			: { readAccountEquity: deps.readAccountEquity }),
 		now,
 	});
 	const baseLogger = deps.cancelAggregator

@@ -1096,39 +1096,37 @@ function createContainer(): Container {
 	// paper account still builds and a LIVE account fails loudly inside
 	// `buildExecutor` with `no_connection` — never a silent downgrade to paper.
 	// (Pre-0082 this slot held a Proxy whose every property access threw.)
+	const traderWalletPort = (() => {
+		try {
+			return getPolyTraderWalletAdapter(log);
+		} catch (err) {
+			if (err instanceof WalletAdapterUnconfiguredError) {
+				log.info(
+					{ missing: err.message },
+					"poly trader wallet adapter not configured (PRIVY_USER_WALLETS_* or POLY_WALLET_AEAD_* missing) — live accounts cannot place on this deployment; paper accounts still can",
+				);
+				return undefined;
+			}
+			throw err;
+		}
+	})();
 	const polyTradeExecutorFactory: ReturnType<
 		typeof createPolyTradeExecutorFactory
-	> = (() => {
-		const walletPort = (() => {
-			try {
-				return getPolyTraderWalletAdapter(log);
-			} catch (err) {
-				if (err instanceof WalletAdapterUnconfiguredError) {
-					log.info(
-						{ missing: err.message },
-						"poly trader wallet adapter not configured (PRIVY_USER_WALLETS_* or POLY_WALLET_AEAD_* missing) — live accounts cannot place on this deployment; paper accounts still can",
-					);
-					return undefined;
-				}
-				throw err;
-			}
-		})();
-		return createPolyTradeExecutorFactory({
-			...(walletPort ? { walletPort } : {}),
-			logger: log,
-			metrics: noopMetricsForExecutor,
-			polygonRpcUrl: env.POLYGON_RPC_URL,
-			paperSidecarUrl: env.PAPER_SIDECAR_URL,
-			resolveExecutionVenue: executionVenueResolver,
-			paperVenue: getPaperVenue(),
-			// The paper venue's position reads, backed by the migration-0083 fact
-			// projection. Absent / incomplete / stale facts raise
-			// `PaperFactsUnavailableError` from inside the reader — this wiring adds
-			// no fallback, so there is still no path on which a paper position read
-			// answers 0 without a complete, fresh projection behind it.
-			paperPositions: paperPortfolio,
-		});
-	})();
+	> = createPolyTradeExecutorFactory({
+		...(traderWalletPort ? { walletPort: traderWalletPort } : {}),
+		logger: log,
+		metrics: noopMetricsForExecutor,
+		polygonRpcUrl: env.POLYGON_RPC_URL,
+		paperSidecarUrl: env.PAPER_SIDECAR_URL,
+		resolveExecutionVenue: executionVenueResolver,
+		paperVenue: getPaperVenue(),
+		// The paper venue's position reads, backed by the migration-0083 fact
+		// projection. Absent / incomplete / stale facts raise
+		// `PaperFactsUnavailableError` from inside the reader — this wiring adds
+		// no fallback, so there is still no path on which a paper position read
+		// answers 0 without a complete, fresh projection behind it.
+		paperPositions: paperPortfolio,
+	});
 
 	// ─── task.5016: THE background-job start seam ────────────────────────────
 	// Every in-process background job starts inside startBackgroundJobs() and
@@ -3333,6 +3331,32 @@ function createContainer(): Container {
 									plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
 									logger: providerLog,
 									cancelAggregator,
+									...(assignment.config.equitySizing !== undefined
+										? {
+												readAccountEquity: async () => {
+													if (laneVenue === "live") {
+														if (!traderWalletPort) return null;
+														const b =
+															await traderWalletPort.getBalances(
+																billingAccountId,
+															);
+														return b &&
+															typeof b.pusd === "number" &&
+															Number.isFinite(b.pusd) &&
+															b.pusd > 0
+															? b.pusd
+															: null;
+													}
+													const nav =
+														await paperPortfolio.getNavUsdc(billingAccountId);
+													return typeof nav === "number" &&
+														Number.isFinite(nav) &&
+														nav > 0
+														? nav
+														: null;
+												},
+											}
+										: {}),
 								});
 							},
 							logger: providerLog,
