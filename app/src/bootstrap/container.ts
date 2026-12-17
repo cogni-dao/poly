@@ -3047,6 +3047,9 @@ function createContainer(): Container {
 					current,
 					emit: (fields, message) => log.info(fields, message),
 					store: controlStore,
+					checkControl: (control) =>
+						getPaperVenue().experiments?.checkControl(control) ??
+						Promise.resolve(true),
 					ledger: orderLedger,
 					resolveVenue: (account) =>
 						executionVenueResolver(account).catch(() => null),

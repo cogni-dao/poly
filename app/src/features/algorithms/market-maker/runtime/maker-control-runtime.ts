@@ -132,6 +132,7 @@ export function startMakerControlRuntime(deps: {
 	};
 	ledger: OrderLedger;
 	resolveVenue?: (account: string) => Promise<LedgerMode | null>;
+	checkControl?: (control: MakerRuntimeControl) => Promise<boolean>;
 	executor(account: string, venue: LedgerMode): Promise<Executor>;
 }) {
 	const latestSlates = new Map<
@@ -900,7 +901,18 @@ export function startMakerControlRuntime(deps: {
 		const readStarted = performance.now();
 		void deps.store
 			.listMakerControls(deps.environment)
-			.then((rows) => {
+			.then(async (rows) => {
+				if (
+					!active() ||
+					performance.now() - readStarted > MAKER_CONTROL_READ_TIMEOUT_MS
+				)
+					return;
+				const eligibleRows: MakerRuntimeControl[] = [];
+				for (const row of rows) {
+					if (!deps.checkControl || (await deps.checkControl(row)))
+						eligibleRows.push(row);
+				}
+				rows = eligibleRows;
 				if (
 					!active() ||
 					performance.now() - readStarted > MAKER_CONTROL_READ_TIMEOUT_MS
@@ -1186,25 +1198,31 @@ export function startMakerControlRuntime(deps: {
 			const rev = fence.revision(account);
 			inflight.set(account, (inflight.get(account) ?? 0) + 1);
 			try {
-				return await executor.placeIntent(intent, () => {
-					const allowed =
-						active() &&
-						rev !== undefined &&
-						admitted.get(account) === rev &&
-						fence.allows(account, rev) &&
-						(dispatchFence?.() ?? true);
-					if (allowed)
-						deps.emit(
-							{
-								event: EVENT_NAMES.POLY_MAKER_CONTROL_DISPATCH,
-								billing_account_id: account,
-								revision: rev,
-								observed_at: new Date().toISOString(),
-							},
-							"maker dispatch admitted",
-						);
-					return allowed;
-				});
+				return await executor.placeIntent(
+					{
+						...intent,
+						attributes: { ...intent.attributes, preview_control_revision: rev },
+					},
+					() => {
+						const allowed =
+							active() &&
+							rev !== undefined &&
+							admitted.get(account) === rev &&
+							fence.allows(account, rev) &&
+							(dispatchFence?.() ?? true);
+						if (allowed)
+							deps.emit(
+								{
+									event: EVENT_NAMES.POLY_MAKER_CONTROL_DISPATCH,
+									billing_account_id: account,
+									revision: rev,
+									observed_at: new Date().toISOString(),
+								},
+								"maker dispatch admitted",
+							);
+						return allowed;
+					},
+				);
 			} finally {
 				inflight.set(account, (inflight.get(account) ?? 1) - 1);
 			}

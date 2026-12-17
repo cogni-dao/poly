@@ -57,11 +57,16 @@ import {
 	gte,
 	inArray,
 	isNull,
+	ne,
 	sql,
 	sum,
 } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 
+import {
+	type PreviewPaperExperimentPort,
+	paperExperimentCountedUsdc,
+} from "./experiment-execution";
 import { PAPER_CONNECTION_KIND } from "./provision-paper-account";
 
 /**
@@ -118,12 +123,15 @@ export class PaperAccountUnavailableError extends Error {
 
 /** The paper venue's authorization + identity surface. */
 export interface PaperVenuePort {
+	/** Dedicated experiment checks, injected by the trusted bootstrap. */
+	experiments?: PreviewPaperExperimentPort;
 	/** @throws {PaperAccountUnavailableError} when no active paper row exists. */
 	resolveAccount(billingAccountId: string): Promise<PaperAccountIdentity>;
 	/** Real grant decision for a paper intent. Never throws on a denial. */
 	authorizeIntent(
 		billingAccountId: string,
 		intent: OrderIntentSummary,
+		options?: { clientOrderId: string },
 	): Promise<PaperAuthorizeResult>;
 }
 
@@ -206,6 +214,7 @@ export function createPaperVenue(deps: {
 	db: PostgresJsDatabase<Record<string, unknown>>;
 	hotPathDb?: PostgresJsDatabase<Record<string, unknown>>;
 	now?: () => Date;
+	experiments?: PreviewPaperExperimentPort;
 }): PaperVenuePort {
 	const now = deps.now ?? (() => new Date());
 	const authDb = deps.hotPathDb ?? deps.db;
@@ -240,6 +249,7 @@ export function createPaperVenue(deps: {
 	}
 
 	return {
+		...(deps.experiments ? { experiments: deps.experiments } : {}),
 		async resolveAccount(
 			billingAccountId: string,
 		): Promise<PaperAccountIdentity> {
@@ -279,6 +289,7 @@ export function createPaperVenue(deps: {
 		async authorizeIntent(
 			billingAccountId: string,
 			intent: OrderIntentSummary,
+			options?: { clientOrderId: string },
 		): Promise<PaperAuthorizeResult> {
 			try {
 				const connection = await readPaperConnection(authDb, billingAccountId);
@@ -324,13 +335,27 @@ export function createPaperVenue(deps: {
 				});
 				if (!preconditions.ok || grant === null) return preconditions;
 
+				// Enrolled maker callers already inserted this pending row. Exclude
+				// only that exact tenant-scoped commitment before adding it once.
+				const enrollment = options
+					? await authDb.execute(
+							sql`select 1 from poly_paper_experiments where billing_account_id=${billingAccountId} limit 1`,
+						)
+					: [];
+				const currentIntentFilter =
+					enrollment.length === 1 && options
+						? [ne(polyCopyTradeFills.clientOrderId, options.clientOrderId)]
+						: [];
+
 				// CAPS_COUNT_INTENTS + CAP_WINDOWS_ARE_MODE_SCOPED. Filter on
 				// `created_at` (intent insertion), not `observed_at` (upstream fill
 				// time), so replayed historical target activity cannot backdate caps.
 				const [spendRow] = await authDb
 					.select({
 						spent: sum(
-							sql<string>`COALESCE((${polyCopyTradeFills.attributes}->>'size_usdc')::numeric, 0)`,
+							enrollment.length === 1
+								? paperExperimentCountedUsdc
+								: sql<string>`COALESCE((${polyCopyTradeFills.attributes}->>'size_usdc')::numeric, 0)`,
 						),
 					})
 					.from(polyCopyTradeFills)
@@ -338,11 +363,16 @@ export function createPaperVenue(deps: {
 						and(
 							eq(polyCopyTradeFills.billingAccountId, billingAccountId),
 							eq(polyCopyTradeFills.mode, PAPER_LEDGER_MODE),
+							...currentIntentFilter,
 							gte(
 								polyCopyTradeFills.createdAt,
 								sql`now() - interval '24 hours'`,
 							),
-							inArray(polyCopyTradeFills.status, [...IN_FLIGHT_FILL_STATUSES]),
+							enrollment.length === 1
+								? sql`(${polyCopyTradeFills.status} in ('pending','open','partial','filled') or ${polyCopyTradeFills.attributes}->>'preview_dispatch_reserved'='true')`
+								: inArray(polyCopyTradeFills.status, [
+										...IN_FLIGHT_FILL_STATUSES,
+									]),
 						),
 					);
 
@@ -353,8 +383,13 @@ export function createPaperVenue(deps: {
 						and(
 							eq(polyCopyTradeFills.billingAccountId, billingAccountId),
 							eq(polyCopyTradeFills.mode, PAPER_LEDGER_MODE),
+							...currentIntentFilter,
 							gte(polyCopyTradeFills.createdAt, sql`now() - interval '1 hour'`),
-							inArray(polyCopyTradeFills.status, [...IN_FLIGHT_FILL_STATUSES]),
+							enrollment.length === 1
+								? sql`(${polyCopyTradeFills.status} in ('pending','open','partial','filled') or ${polyCopyTradeFills.attributes}->>'preview_dispatch_reserved'='true')`
+								: inArray(polyCopyTradeFills.status, [
+										...IN_FLIGHT_FILL_STATUSES,
+									]),
 						),
 					);
 

@@ -33,7 +33,6 @@ import {
 } from "@cogni/poly-market-provider";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
-
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
 import { getTradingDb } from "@/adapters/server/db/drizzle.trading-client";
 import type { PaperPositionSource } from "@/bootstrap/capabilities/poly-trade-executor";
@@ -43,11 +42,13 @@ import {
 	type ExecutionVenueResolver,
 	type PaperVenuePort,
 } from "@/features/paper-accounts";
+import { createPreviewPaperExperimentExecution } from "@/features/paper-accounts/server/experiment-execution";
 import {
 	PaperFactsUnavailableError,
 	readPaperAccountNavUsdc,
 	readPaperAccountPositionFacts,
 } from "@/features/wallet-analysis/server/paper-fact-source";
+import { serverEnv } from "@/shared/env";
 
 let cachedResolver: ExecutionVenueResolver | null = null;
 let cachedPaperVenue: PaperVenuePort | null = null;
@@ -84,6 +85,10 @@ export function getExecutionVenueResolver(): ExecutionVenueResolver {
 export function getPaperVenue(): PaperVenuePort {
 	if (!cachedPaperVenue) {
 		cachedPaperVenue = createPaperVenue({
+			experiments: createPreviewPaperExperimentExecution({
+				db: getTradingDb(),
+				environment: serverEnv().DEPLOY_ENVIRONMENT,
+			}),
 			db: serviceDbForVenue(),
 			hotPathDb: getTradingDb() as unknown as PostgresJsDatabase<
 				Record<string, unknown>
