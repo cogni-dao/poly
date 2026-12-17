@@ -15,6 +15,7 @@
  */
 
 import { polyWalletConnections } from "@cogni/poly-db-schema";
+import { normalizePolygonConditionId } from "@cogni/poly-market-provider/adapters/polymarket";
 import type { PolyClobApiKeyCreds } from "@cogni/poly-wallet";
 import {
   createSecureClient,
@@ -43,6 +44,7 @@ import {
   type LocalAccount,
   maxUint256,
   parseAbi,
+  type TransactionReceipt,
 } from "viem";
 import { polygon } from "viem/chains";
 import { getAppDb } from "@/adapters/server/db/drizzle.client";
@@ -577,6 +579,82 @@ export function createOfficialDepositWalletUnwrapFactory({
     const handle = await completeGaslessWorkflow(workflow, polySigner);
     const outcome = await handle.wait();
     return outcome.transactionHash;
+  };
+}
+
+/**
+ * Gasless Deposit Wallet CTF `mergePositions` factory (task.1791071119 Phase A).
+ * Requires a non-empty Deposit Wallet funder address (never falls back to EOA
+ * signer), asserts the derived Deposit Wallet matches persisted state, submits
+ * the relayer merge, and returns `{ txHash, receipt }` for burn-proof checks.
+ */
+export function createOfficialDepositWalletMergeFactory({
+  polygonRpcUrl,
+}: {
+  polygonRpcUrl: string;
+}) {
+  return async (
+    signer: LocalAccount,
+    clobCreds: PolyClobApiKeyCreds,
+    input: {
+      readonly expectedFunderAddress: `0x${string}` | null | undefined;
+      readonly conditionId: `0x${string}`;
+      readonly amount: bigint;
+      readonly metadata?: string | undefined;
+    }
+  ): Promise<{
+    txHash: `0x${string}`;
+    receipt: TransactionReceipt;
+  }> => {
+    const expectedFunderAddress =
+      typeof input.expectedFunderAddress === "string"
+        ? input.expectedFunderAddress.trim()
+        : "";
+    if (!expectedFunderAddress) {
+      throw new Error(
+        "Deposit Wallet merge requires a non-empty expectedFunderAddress"
+      );
+    }
+    if (expectedFunderAddress.toLowerCase() === signer.address.toLowerCase()) {
+      throw new Error(
+        "Deposit Wallet merge requires a Deposit Wallet funder, not the EOA signer"
+      );
+    }
+    if (input.amount <= 0n) {
+      throw new Error("Deposit Wallet merge requires a positive amount");
+    }
+    const conditionId = normalizePolygonConditionId(input.conditionId);
+
+    const { depositClient } = await createOfficialDepositWalletClient({
+      signer,
+      clobCreds,
+      polygonRpcUrl,
+    });
+    if (
+      depositClient.account.wallet.toLowerCase() !==
+      expectedFunderAddress.toLowerCase()
+    ) {
+      throw new Error("Deposit Wallet address does not match persisted funder");
+    }
+
+    const handle = await depositClient.mergePositions({
+      conditionId,
+      amount: input.amount,
+      ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+    });
+    const outcome = await handle.wait();
+    const publicClient = createPublicClient({
+      chain: polygon,
+      transport: http(polygonRpcUrl),
+    });
+    const receipt = await publicClient.waitForTransactionReceipt({
+      hash: outcome.transactionHash,
+      pollingInterval: 4_000,
+    });
+    return {
+      txHash: outcome.transactionHash,
+      receipt,
+    };
   };
 }
 

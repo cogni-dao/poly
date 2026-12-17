@@ -81,6 +81,8 @@ export {
   POLYGON_PUSD,
   POLYGON_USDC_E,
   polymarketCtfEventsAbi,
+  polymarketCtfMergeEventsAbi,
+  polymarketCtfMergeReadAbi,
   polymarketCtfPositionIdAbi,
   polymarketCtfRedeemAbi,
 } from "./polymarket.ctf.js";

@@ -5,6 +5,7 @@
 ## Metadata
 
 - **Owners:** @derekg1729
+- **Last reviewed:** 2026-12-17
 - **Status:** draft
 
 ## Purpose
@@ -46,7 +47,8 @@ Pure domain logic with entities, rules, and business invariants. No I/O, time, o
   - Utilities (USDC conversion, message builders, payment state checkers)
   - AI utilities (system prompt application, token estimation)
   - Ledger domain (re-exported from `@cogni/attribution-ledger`): model types, `computeStatementItems()`, `buildReceiptMessage()`, error classes
-- **Files considered API:** public.ts, payments/public.ts, billing/public.ts, chat/public.ts, accounts/public.ts, attribution/public.ts
+  - CTF matched-pair merge policy (`DEFAULT_MIN_MERGE_PAIRS_ATOMIC`, `evaluateMatchedPairMerge`, `MatchedPairMergeInput`, `MatchedPairMergeDecision`, `MatchedPairMergeSkipReason`)
+- **Files considered API:** public.ts, payments/public.ts, billing/public.ts, chat/public.ts, accounts/public.ts, attribution/public.ts, merge/merge-policy.ts
 
 ## Responsibilities
 
