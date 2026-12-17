@@ -11,8 +11,6 @@
 import { createHash } from "node:crypto";
 import type { PolyTraderSigningContext } from "@cogni/poly-wallet";
 
-import type { ExecutionVenueResolver } from "@/features/paper-accounts";
-
 function binding(
 	context: PolyTraderSigningContext,
 	environment: string | undefined,
@@ -37,7 +35,7 @@ export async function executeVenueOpenOrders<T>(
 	accountId: string,
 	deps: {
 		environment: () => string | undefined;
-		venue: ExecutionVenueResolver;
+		venue: (id: string) => Promise<"live" | "paper">;
 		resolve: (id: string) => Promise<PolyTraderSigningContext | null>;
 		read: (context: PolyTraderSigningContext) => Promise<T>;
 	},
