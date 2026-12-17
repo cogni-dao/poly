@@ -13,7 +13,7 @@ import { join } from "node:path";
 // its `NNNN_<tag>.sql`. The manifest pins each statement's hash and expected definition, in
 // statement order. Sets run in migration order. A manifest entry may name its `owner`
 // (work item, used only for the cleanup ownership marker); 0100 predates the field.
-function discoverIndexSets(folder) {
+export function discoverIndexSets(folder) {
 	const files = readdirSync(folder).sort();
 	return files
 		.filter((file) => /^\d{4}_hydration-indexes\.json$/.test(file))
@@ -28,7 +28,12 @@ function discoverIndexSets(folder) {
 		});
 }
 
-export async function prepareHydrationIndexes(client, folder, limits = {}) {
+export async function prepareHydrationIndexes(
+	client,
+	folder,
+	limits = {},
+	sets = discoverIndexSets(folder),
+) {
 	const ceiling = {
 		attemptMs: 720000,
 		buildMs: 600000,
@@ -132,7 +137,7 @@ export async function prepareHydrationIndexes(client, folder, limits = {}) {
 	}
 	const normalize = (text) => text.replace(/\s+/g, " ").trim();
 	try {
-		for (const set of discoverIndexSets(folder)) {
+		for (const set of sets) {
 			const manifest = JSON.parse(
 				readFileSync(join(folder, set.manifest), "utf8"),
 			);
