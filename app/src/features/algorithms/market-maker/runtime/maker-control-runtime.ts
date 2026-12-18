@@ -100,7 +100,7 @@ export function startMakerControlRuntime(deps: {
 	leaderEpoch: number;
 	buildSha: string | undefined;
 	current(): boolean;
-	pruneExpired?(): Promise<number>;
+	pruneExpired?(active: () => boolean): Promise<number>;
 	emit(fields: Record<string, unknown>, message: string): void;
 	store: {
 		listMakerControls(environment: string): Promise<MakerRuntimeControl[]>;
@@ -902,20 +902,22 @@ export function startMakerControlRuntime(deps: {
 	function prune() {
 		if (!deps.pruneExpired || performance.now() < nextPrune) return;
 		nextPrune = Number.POSITIVE_INFINITY;
+		let retryMs = 3_600_000;
 		const fields = {
 			event: EVENT_NAMES.POLY_MAKER_STATE_PRUNED,
 			build_sha: deps.buildSha,
 			leader_epoch: deps.leaderEpoch,
 		};
 		void deps
-			.pruneExpired()
+			.pruneExpired(active)
 			.then(
 				(count) =>
 					deps.emit(
 						{ ...fields, phase: "ok", count },
 						"maker recovery expiry complete",
 					),
-				(error) =>
+				(error) => {
+					retryMs = 60_000;
 					deps.emit(
 						{
 							...fields,
@@ -923,10 +925,11 @@ export function startMakerControlRuntime(deps: {
 							error_class: readFailureClass(error),
 						},
 						"maker recovery expiry failed",
-					),
+					);
+				},
 			)
 			.finally(() => {
-				nextPrune = performance.now() + 3_600_000;
+				nextPrune = performance.now() + retryMs;
 			});
 	}
 

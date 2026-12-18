@@ -3060,8 +3060,8 @@ function createContainer(): Container {
 					current,
 					emit: (fields, message) => log.info(fields, message),
 					store: controlStore,
-					pruneExpired: () =>
-						pruneExpiredMakerState(serviceDb, deployEnvironment),
+					pruneExpired: (active) =>
+						pruneExpiredMakerState(serviceDb, deployEnvironment, active),
 					...(experimentExecution
 						? {
 								checkControls: (

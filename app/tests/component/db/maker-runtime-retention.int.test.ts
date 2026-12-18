@@ -16,9 +16,12 @@ it("bounds recovery expiry and preserves unexpired and foreign state", async () 
 			select ${id}, case when n=503 then 'elsewhere' else ${id} end, 'maker', n::text, 1, 'config', 'planner', 'spent',
 				now() + case when n=502 then interval '1 hour' else interval '-1 hour' end
 			from generate_series(1,503) as n`);
-		expect(await pruneExpiredMakerState(db, id)).toBe(500);
-		expect(await pruneExpiredMakerState(db, id)).toBe(1);
-		expect(await pruneExpiredMakerState(db, id)).toBe(0);
+		await expect(pruneExpiredMakerState(db, id, () => false)).rejects.toThrow(
+			"maker_expiry_demoted",
+		);
+		expect(await pruneExpiredMakerState(db, id, () => true)).toBe(500);
+		expect(await pruneExpiredMakerState(db, id, () => true)).toBe(1);
+		expect(await pruneExpiredMakerState(db, id, () => true)).toBe(0);
 		expect(
 			await db.execute(
 				sql`select condition_id from poly_maker_runtime_state where billing_account_id=${id} order by condition_id`,
