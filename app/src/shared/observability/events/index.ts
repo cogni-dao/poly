@@ -47,6 +47,12 @@ export const EVENT_NAMES = {
 	AGENT_ROLE_REQUESTED: "agent_role.requested",
 	AGENT_ROLE_DENIED: "agent_role.denied",
 	AGENT_ROLES_UNAVAILABLE: "agent.roles.unavailable",
+	// Payer bindings and org accounts (AGENT_HOST_EVENTS since agent-grants 0.14.0). Poly wires neither yet, so neither emits today.
+	PAYER_BOUND: "payer.bound",
+	PAYER_REVOKED: "payer.revoked",
+	PAYER_SELECTED: "payer.selected",
+	ORG_ENSURED: "org.ensured",
+	ORG_ACT: "org.act",
 	// Wallet-analysis slice failed and was swallowed into a response warning (bug.5064).
 	POLY_WALLET_ANALYSIS_SLICE_FAILED: "poly.wallet_analysis.slice_failed",
 	// Research read refused because Postgres had no connection to give (bug.5064): 503, not 500.

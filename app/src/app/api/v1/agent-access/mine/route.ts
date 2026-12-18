@@ -3,15 +3,17 @@
 
 /**
  * Module: `@app/api/v1/agent-access/mine`
- * Purpose: HUMAN plane, session only. A signed-in person lists the AIs that may act on THEIR OWN account (GET), turns one On (POST: an outside AI's ask by its
- *   one-time link token, or this node's own AI directly) and turns one Off or dismisses an ask (DELETE), by clicking on `/profile`. This is where the owner
+ * Purpose: The account owner's own AI access table. The owner lists the AIs that may act on THEIR OWN account (GET), turns one On (POST: an outside AI's ask
+ *   by its one-time link token, or this node's own AI directly) and turns one Off or dismisses an ask (DELETE). A person clicks on `/profile` with a session;
+ *   an agent that registered owns its account and calls the same routes with its own key (SAME_DOOR, node-template bug.0112). This is where the owner
  *   approves the shared `account:read` grant that Poly's quant reads need (migration 0093 retired Poly's own grant routes).
- * Scope: HTTP validation and the session read. Every decision is the package's one gate (`canApprove`), which asks the database whether the signed-in person owns
- *   the account. The approver and the account are never in the body: the approver is the session, the account is the one that person owns.
+ * Scope: HTTP wiring. Every decision is the package's one gate (`canApprove`), which asks the database whether the caller owns the account. The approver and
+ *   the account are never in the body: the approver is the caller, the account is the one the caller owns.
  * Invariants:
- *   - HUMAN_ROUTES_SESSION_ONLY: any `Authorization` header is 403 `human_session_required`, before any read or write.
- *   - ONE_GATE / APPROVER_FOLLOWS_RESOURCE: the account owner alone decides an account row; a node-admin session adds nothing and takes nothing away.
- *   - PROFILE_NEVER_SHOWS_NODE_ROWS: GET returns this person's account rows only.
+ *   - SAME_DOOR: a session and a bearer reach the same core and the same gate. A session write needs Poly's canonical Origin. No caller is 401.
+ *   - ONE_GATE / APPROVER_FOLLOWS_RESOURCE: the account owner alone decides an account row; a node-admin adds nothing and takes nothing away.
+ *   - NO_SELF_APPROVAL: the caller's own ask is never turned On by the caller (`turnMineOn`).
+ *   - PROFILE_NEVER_SHOWS_NODE_ROWS: GET returns this caller's account rows only.
  *   - NON_DISCLOSING: a token that is wrong-kind, used, expired or unknown, and a row on someone else's account, answer `changed: false`, never a reason.
  *   - HUMAN_SURFACE_TOKENLESS: the token travels in the body only (the page read it from the link fragment); the response never carries one.
  * Side-effects: IO (service-role database read and write), logs `agent_role.*`

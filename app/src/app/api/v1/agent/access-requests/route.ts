@@ -28,6 +28,7 @@ import {
 import { httpDeps, readJsonBody, send } from "@/app/_lib/agent-access/respond";
 import { resolveRequestActorKind } from "@/app/_lib/auth/request-identity";
 import { getSessionUser } from "@/app/_lib/auth/session";
+import { sessionWriteOriginRefusal } from "@/app/_lib/auth/session-origin";
 import { resolveAgentApprovalOrigin } from "@/app/_lib/approval-origin";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
@@ -43,15 +44,14 @@ export const POST = wrapRouteHandlerWithLogging(
   { routeId: "agent.access.requests.create", auth: { mode: "required", getSessionUser } },
   async (ctx, request, sessionUser) => {
     const via = await viaOf(sessionUser.id);
+    // agent-grants 0.11.1 lets a session ask; a cookie write must come from Poly's own origin (the one shared check).
+    const refused = sessionWriteOriginRefusal(request, via);
+    if (refused) return refused;
     let canonical: string | undefined;
     try {
       canonical = resolveAgentApprovalOrigin();
     } catch {
       // A missing or malformed configured origin fails closed.
-    }
-    // agent-grants 0.11.1 lets a session ask; a cookie write must come from Poly's own origin.
-    if (via === "session" && (!canonical || request.headers.get("origin") !== canonical)) {
-      return send({ status: 403, body: { error: "invalid_origin" }, headers: { "cache-control": "no-store" } });
     }
     if (!canonical) {
       return send({ status: 503, body: { error: "origin_unconfigured" }, headers: { "cache-control": "no-store" } });
