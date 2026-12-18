@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import { isPaperExperimentEnvironment } from "@cogni/poly-node-contracts";
 import { createMetricTools } from "@cogni-dao/ai-tools";
 import type { GoalsProgress, MetricService } from "@cogni-dao/metrics";
 /**
  * Module: `@bootstrap/capabilities/goal-metrics`
- * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@2`, `poly.algorithm-net-pnl@1`, `poly.db-runway@1`, and `poly.db-storage@1` until its row is retired).
+ * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@2`, `poly.algorithm-net-pnl@1`, `poly.paper-experiment@1` (not on production), `poly.db-runway@1`, and `poly.db-storage@1` until its row is retired).
  * Scope: Composition only; no measurement logic lives here.
  * Invariants: Observations are scoped to this node's id and deploy environment; the HTTP route and core__goal_progress share one goal-progress reader.
  * Side-effects: none (factories only)
@@ -28,6 +29,10 @@ import { createDbRunwayCalculator } from "./db-runway-calculator";
 import { createDbStorageCalculator } from "./db-storage-calculator";
 import { createMarketDeltaV2Calculator } from "./market-delta-calculator";
 import type { MarketDeltaAggregateReader } from "./market-delta-node-ai-reader";
+import {
+	createPaperExperimentCalculator,
+	type PaperExperimentReader,
+} from "./paper-experiment-calculator";
 import { createWalletPnlCalculator } from "./wallet-pnl-calculator";
 
 export { createGoalProgressReader, createGoalSource };
@@ -43,9 +48,19 @@ export function createGoalMetrics(deps: {
 	marketDeltaReader?: MarketDeltaAggregateReader;
 	/** Ledger reader behind `poly.algorithm-net-pnl@1`; absent leaves it unregistered. */
 	algorithmNetPnlReader?: AlgorithmNetPnlReader;
+	/**
+	 * Paper arm reader behind `poly.paper-experiment@1` (task.1791071148). Registers only on
+	 * local, candidate-a and preview: simulated money never reaches a production metric.
+	 */
+	paperExperimentReader?: PaperExperimentReader;
 }) {
-	const { metricsQuery, marketDeltaReader, algorithmNetPnlReader, ...rest } =
-		deps;
+	const {
+		metricsQuery,
+		marketDeltaReader,
+		algorithmNetPnlReader,
+		paperExperimentReader,
+		...rest
+	} = deps;
 	return createPublishedGoalMetrics({
 		...rest,
 		node: getNodeId(),
@@ -61,6 +76,12 @@ export function createGoalMetrics(deps: {
 			// task.1791071044: net P&L after fees per (algorithm, account) from the order ledger.
 			...(algorithmNetPnlReader
 				? [createAlgorithmNetPnlCalculator({ read: algorithmNetPnlReader })]
+				: []),
+			// task.1791071148: paper metric set (a), (b), (e) over arms whose owners grant node-ai.
+			// Allowlist, fail-closed: production, "unknown" and any new lane register nothing.
+			...(paperExperimentReader &&
+			isPaperExperimentEnvironment(deps.environment)
+				? [createPaperExperimentCalculator({ reader: paperExperimentReader })]
 				: []),
 			// This node's own `poly_db_*` gauges, read through the same port as
 			// `http.requests@1`; absent series read unavailable (task.1791071027).

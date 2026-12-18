@@ -164,6 +164,8 @@ export const EVENT_NAMES = {
 	// task.1791071044 — net P&L after fees of one algorithm over the order ledger.
 	POLY_ACCOUNT_ALGORITHM_NET_PNL_COMPLETE:
 		"feature.poly_account.algorithm_net_pnl.complete",
+	// task.1791071148 — paper arm metrics of one algorithm in one account (owner and node-ai).
+	POLY_PAPER_ARM_METRICS_COMPLETE: "feature.poly_paper.arm_metrics.complete",
 	// Account writes (story.5037): one terminal event per write capability, emitted ONLY by `executeAccountWrite`.
 	POLY_ACCOUNT_COPY_SETUP_APPLY_COMPLETE:
 		"feature.poly_account.copy_setup_apply.complete",

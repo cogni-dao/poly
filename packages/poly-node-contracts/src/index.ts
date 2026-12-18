@@ -27,6 +27,7 @@ export * from "./poly.capability-plane.v1.contract";
 export * from "./poly.copy-trade.orders.v1.contract";
 export * from "./poly.copy-trade.targets.v1.contract";
 export * from "./poly.paper-account.v1.contract";
+export * from "./poly.paper-experiment.arm-metrics.v1.contract";
 export * from "./poly.research-copy-trade-investigation.v1.contract";
 export * from "./poly.research-copy-trade-pnl.v1.contract";
 export * from "./poly.research-report.v1.contract";

@@ -83,6 +83,10 @@ export {
 	marketDeltasExtra,
 } from "./market-deltas-handler";
 export {
+	paperArmMetricsAccountReadHandler,
+	paperArmMetricsExtra,
+} from "./paper-arm-metrics-handler";
+export {
 	PORTFOLIO_SNAPSHOT_TERMINAL_EVENT,
 	type PortfolioSnapshotBinding,
 	portfolioSnapshotAccountReadHandler,

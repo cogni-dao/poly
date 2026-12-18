@@ -35,6 +35,9 @@
 import { polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
 import {
 	POLY_ALGORITHM_NET_PNL_LOOKBACK_DAYS,
+	POLY_PAPER_ARM_MAX_CONDITIONS,
+	POLY_PAPER_ARM_MAX_PLACED_CONDITIONS,
+	POLY_PAPER_ARM_MAX_VERSIONS,
 	type PolyAccountAlgorithmNetPnlQuery,
 	type PolyAccountAlgorithmNetPnlResponse,
 } from "@cogni/poly-node-contracts";
@@ -132,11 +135,25 @@ export function algorithmNetPnlSelect(args: {
 	windowStart: string;
 	windowEnd: string;
 	lookbackStart: string;
+	/**
+	 * Paper arm metrics (task.1791071148): also return settled net per condition, the
+	 * cohort-pin and placed config hashes, and the placed conditions. Needs `mode`.
+	 */
+	armMetrics?: boolean | undefined;
 }): SQL {
 	const f = polyCopyTradeFills;
+	const arm = args.armMetrics === true && args.mode !== undefined;
 	const start = sql`${args.windowStart}::timestamptz`;
 	const end = sql`${args.windowEnd}::timestamptz`;
 	const lookback = sql`${args.lookbackStart}::timestamptz`;
+	// COHORT_PIN: the arm's config pin covers the rows of the cohort markets (markets this arm
+	// settled in the window): their fills since `lookback_start` and their orders in the window. Rows on other
+	// markets feed open cost or nothing, so an old config there never refuses. A row with no
+	// market id cannot be placed outside the cohort, so it stays in the pin (fail closed).
+	const inCohort = sql`(condition_id IS NULL OR condition_id = ''
+                OR condition_id IN (SELECT condition_id FROM settled))`;
+	const cohortPinRows = sql`(SELECT config_hash FROM f WHERE ${inCohort}
+                UNION ALL SELECT config_hash FROM orders WHERE ${inCohort}) pin`;
 	return sql`
 		WITH f AS (
 			SELECT
@@ -366,6 +383,29 @@ export function algorithmNetPnlSelect(args: {
 								? sql`count(*) FILTER (WHERE is_open AND token_id IS NOT NULL AND buy_shares - sell_shares > 0) AS open_positions,
             COALESCE(bool_and(token_id IS NOT NULL AND fill_size_unknown = 0 AND buy_shares >= sell_shares) FILTER (WHERE is_open), true) AS open_positions_complete,
             COALESCE(bool_and(fill_size_unknown = 0) FILTER (WHERE is_open), true) AS open_cost_complete,`
+								: sql``
+						}
+            ${
+							arm
+								? sql`(SELECT COALESCE(json_agg(json_build_object('condition_id', bc.condition_id,
+                'net', bc.net::text, 'fills', bc.fills) ORDER BY bc.condition_id), '[]'::json)
+                FROM (SELECT condition_id,
+                    COALESCE(sum((buy_shares - sell_shares) * payout) FILTER (WHERE token_id IS NOT NULL), 0)
+                        + sum(sell_proceeds) - sum(buy_cost) - sum(fees) AS net,
+                    sum(fills) AS fills
+                    FROM tok WHERE is_settled GROUP BY condition_id
+                    ORDER BY condition_id LIMIT ${sql.raw(String(POLY_PAPER_ARM_MAX_CONDITIONS))}) bc) AS arm_by_condition,
+            (SELECT (array_agg(DISTINCT config_hash ORDER BY config_hash)
+                FILTER (WHERE config_hash IS NOT NULL))[1:${sql.raw(String(POLY_PAPER_ARM_MAX_VERSIONS))}] FROM ${cohortPinRows}) AS arm_config_hashes,
+            (SELECT count(DISTINCT config_hash) FROM ${cohortPinRows}) AS arm_config_hash_count,
+            (SELECT count(*) FILTER (WHERE config_hash IS NULL) FROM ${cohortPinRows}) AS arm_null_config_rows,
+            (SELECT (array_agg(DISTINCT config_hash ORDER BY config_hash)
+                FILTER (WHERE config_hash IS NOT NULL))[1:${sql.raw(String(POLY_PAPER_ARM_MAX_VERSIONS))}] FROM orders) AS arm_placed_config_hashes,
+            (SELECT count(DISTINCT config_hash) FROM orders) AS arm_placed_config_hash_count,
+            (SELECT count(DISTINCT condition_id) FROM orders) AS arm_placed_condition_count,
+            (SELECT (array_agg(DISTINCT condition_id ORDER BY condition_id)
+                FILTER (WHERE condition_id IS NOT NULL AND condition_id <> ''))[1:${sql.raw(String(POLY_PAPER_ARM_MAX_PLACED_CONDITIONS))}]
+                FROM orders) AS arm_placed_condition_ids,`
 								: sql``
 						}
 			now() AS read_at,

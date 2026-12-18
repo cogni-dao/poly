@@ -38,6 +38,7 @@ import {
 	polyAccountReadRecentAttemptsOperation,
 	polyAccountReadTargetPositionsOperation,
 	polyAccountReadVenueOpenOrdersOperation,
+	polyPaperReadArmMetricsOperation,
 } from "@cogni/poly-node-contracts";
 
 import { sizingPolicyKindForTargetWallet } from "@/bootstrap/jobs/copy-trade-mirror.job";
@@ -68,6 +69,8 @@ import {
 	marketDeltasAccountReadHandler,
 	marketDeltasExtra,
 	PORTFOLIO_SNAPSHOT_TERMINAL_EVENT,
+	paperArmMetricsAccountReadHandler,
+	paperArmMetricsExtra,
 	portfolioSnapshotAccountReadHandler,
 	portfolioSnapshotExtra,
 	recentAttemptsAccountReadHandler,
@@ -131,9 +134,7 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 	}),
 	"poly.copy-trade.orders.v1": () => ({
 		eventName:
-			ACCOUNT_READ_TERMINAL_EVENTS[
-				polyAccountReadCopyTradeOrdersOperation.id
-			],
+			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadCopyTradeOrdersOperation.id],
 		handler: copyTradeOrdersAccountReadHandler,
 		extra: copyTradeOrdersExtra,
 	}),
@@ -158,9 +159,7 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 	},
 	"poly.account.target-positions.v1": () => ({
 		eventName:
-			ACCOUNT_READ_TERMINAL_EVENTS[
-				polyAccountReadTargetPositionsOperation.id
-			],
+			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadTargetPositionsOperation.id],
 		handler: targetPositionsAccountReadHandler({
 			resolveEffectiveKind: sizingPolicyKindForTargetWallet,
 		}),
@@ -199,17 +198,19 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 	}),
 	"poly.account.algorithm-net-pnl.v1": () => ({
 		eventName:
-			ACCOUNT_READ_TERMINAL_EVENTS[
-				polyAccountReadAlgorithmNetPnlOperation.id
-			],
+			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadAlgorithmNetPnlOperation.id],
 		handler: algorithmNetPnlAccountReadHandler,
 		extra: algorithmNetPnlExtra,
 	}),
+	"poly.paper-experiment.arm-metrics.v1": () => ({
+		eventName:
+			ACCOUNT_READ_TERMINAL_EVENTS[polyPaperReadArmMetricsOperation.id],
+		handler: paperArmMetricsAccountReadHandler,
+		extra: paperArmMetricsExtra,
+	}),
 	"poly.account.venue-open-orders.v1": () => ({
 		eventName:
-			ACCOUNT_READ_TERMINAL_EVENTS[
-				polyAccountReadVenueOpenOrdersOperation.id
-			],
+			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadVenueOpenOrdersOperation.id],
 		// The venue is read after authorization and outside the transaction;
 		// the saved-fact handler is never the source for this operation.
 		handler: async () => ({ status: "unavailable" as const }),
