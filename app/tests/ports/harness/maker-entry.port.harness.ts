@@ -4,7 +4,8 @@
 import { expect } from "vitest";
 import type { MakerEntry, WriteMakerEntry } from "@/ports";
 
-export async function verifyMakerEntryWriter(write: WriteMakerEntry) {
+export async function verifyMakerEntryWriter(commit: WriteMakerEntry) {
+	const write = (e: MakerEntry) => commit(e, () => true);
 	const now = Date.now();
 	const armed: MakerEntry = {
 		conditionId: "one",
@@ -26,6 +27,7 @@ export async function verifyMakerEntryWriter(write: WriteMakerEntry) {
 	};
 	const entering = { ...armed, phase: "entering" as const, enteredAtMs: now };
 	const active = { ...entering, phase: "active" as const };
+	expect(await commit(armed, () => false)).toBe(false);
 	expect(await write(armed)).toBe("written");
 	expect(await write(armed)).toBe("unchanged");
 	expect(await write(active)).toBe(false);

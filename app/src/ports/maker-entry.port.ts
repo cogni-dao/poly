@@ -29,4 +29,5 @@ export interface MakerEntryScope {
 /** False means the control or prior state refused this transition. */
 export type WriteMakerEntry = (
 	entry: MakerEntry,
+	current: () => boolean,
 ) => Promise<"written" | "unchanged" | false>;

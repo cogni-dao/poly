@@ -77,16 +77,15 @@ export function createEntryJournal(
 			armed_at_ms: entry.armedAtMs,
 			entered_at_ms: entry.enteredAtMs,
 		};
+		const valid = () =>
+			current() &&
+			deps.revision() === entry.revision &&
+			allowed() &&
+			pending.get(id)?.entry === entry;
 		for (let attempt = 0; attempt < 2; attempt++) {
-			if (
-				!current() ||
-				deps.revision() !== entry.revision ||
-				!allowed() ||
-				pending.get(id)?.entry !== entry
-			)
-				return false;
+			if (!valid()) return false;
 			try {
-				const result = await deps.write(entry);
+				const result = await deps.write(entry, valid);
 				if (result) {
 					log.info(
 						{ ...fields, phase: "entry_persisted", result },
