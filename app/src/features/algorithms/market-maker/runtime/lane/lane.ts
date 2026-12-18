@@ -1509,7 +1509,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				return;
 			}
 			case "pre_start":
-				candidate.unseenPregame = false;
+				// A late first poll with no period can be live; it is not pregame evidence.
+				if (
+					read.observedAtMs < candidate.startMs ||
+					hasExplicitPreStartPeriod(
+						normalizedPeriod(read.market?.state?.period),
+					)
+				)
+					candidate.unseenPregame = false;
 				if (decision.armWitness) {
 					candidate.ready = true;
 					arm(conditionId, candidate, read.observedAtMs);
@@ -1533,7 +1540,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			case "ready_to_enter":
 				// The live transition happened while no process was reading. A
 				// running process refuses that as a poll gap; a restart must too.
-				// Only a pre_start read clears this; grace reads can be live.
+				// Only clock-pregame or explicit pre-start evidence clears this.
 				if (candidate.unseenPregame) {
 					loseReadiness(conditionId, candidate, read.observedAtMs, {
 						reason: "restored_unseen_pregame",

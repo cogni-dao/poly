@@ -1496,6 +1496,47 @@ describe("market-maker slate (task.1791071066)", () => {
 		expect(h.fences).toHaveLength(0);
 		await h.lane.stop("handover");
 	});
+	it("refuses a restored armed non-period-gated game first read after start with no period", async () => {
+		const conditionId = required(games[0]).conditionId;
+		const h = slateLane({
+			maxMarkets: 1,
+			live: games.slice(0, 1),
+			startLive: true,
+			restored: {
+				conditionId,
+				revision: 1,
+				phase: "armed",
+				eventId: `event-${conditionId}`,
+				eventSlug: "soccer-team0-other0-2026-12-11",
+				sport: "cs2",
+				requiresLivePeriod: false,
+				startMs: SLATE_NOW - 300000,
+				endMs: SLATE_NOW + 7200000,
+				tokens: [
+					{ tokenId: TOKEN_A, outcome: "A" },
+					{ tokenId: TOKEN_B, outcome: "B" },
+				],
+				armedAtMs: SLATE_NOW - 600000,
+				enteredAtMs: null,
+				expiresAtMs: SLATE_NOW + 7200000,
+			},
+		});
+		const market = required(h.candidates[0]) as {
+			sportTag: string;
+			requiresLivePeriod?: boolean;
+			state: { period: string | null; startedAt?: string };
+		};
+		market.sportTag = "cs2";
+		market.requiresLivePeriod = false;
+		market.state.period = null;
+		market.state.startedAt = new Date(SLATE_NOW - 300000).toISOString();
+		await h.lane.recoveryReady;
+		await h.lane.setExecution(true);
+		await h.poll();
+		expect(h.started).toEqual([]);
+		expect(h.fences).toHaveLength(0);
+		await h.lane.stop("handover");
+	});
 	it("admits a restored armed game only after this process reads it pregame", async () => {
 		const conditionId = required(games[0]).conditionId;
 		const h = slateLane({
