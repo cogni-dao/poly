@@ -1328,6 +1328,81 @@ describe("maker recovery", () => {
 			}),
 		);
 	});
+
+	it("ends a thrown recovery pass in one coded terminal event", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const base = {
+			billingAccountId: "acct",
+			mode: "live" as const,
+			cancel: vi.fn(),
+			read: vi.fn(),
+		};
+		const cases: Array<[unknown, string]> = [
+			[{}, "maker_recovery_unavailable"],
+			[
+				{
+					listMakerRecoveryPage: vi.fn(async () => {
+						throw new Error("pg: statement timeout on recovery page");
+					}),
+				},
+				"timeout",
+			],
+		];
+		for (const [ledger, code] of cases) {
+			const report = vi.fn();
+			await expect(
+				recoverMakerOrders({ ...base, ledger: ledger as never, report }),
+			).rejects.toThrow();
+			const terminal = report.mock.calls.filter(
+				([f]) => (f as { phase?: string }).phase === "recovery_pass",
+			);
+			expect(terminal).toEqual([
+				[
+					{
+						phase: "recovery_pass",
+						outcome: "error",
+						rows: 0,
+						unresolved: 0,
+						error_code: code,
+					},
+				],
+			]);
+			expect(JSON.stringify(report.mock.calls)).not.toMatch(/statement/);
+		}
+
+		// A full page with no cursor throws after counting its rows, once.
+		const report = vi.fn();
+		const rows = Array.from({ length: 100 }, (_, i) => ({
+			client_order_id: i === 99 ? "" : `c${i}`,
+			order_id: null,
+		}));
+		await expect(
+			recoverMakerOrders({
+				...base,
+				ledger: {
+					listMakerRecoveryPage: vi.fn(async () => rows),
+				} as never,
+				report,
+			}),
+		).rejects.toThrow("maker_recovery_cursor_missing");
+		expect(
+			report.mock.calls.filter(
+				([f]) => (f as { phase?: string }).phase === "recovery_pass",
+			),
+		).toEqual([
+			[
+				{
+					phase: "recovery_pass",
+					outcome: "error",
+					rows: 100,
+					unresolved: 100,
+					error_code: "maker_recovery_cursor_missing",
+				},
+			],
+		]);
+	});
 });
 
 describe("leader maker control runtime", () => {
