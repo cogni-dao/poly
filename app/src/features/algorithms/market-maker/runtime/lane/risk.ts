@@ -188,7 +188,7 @@ export interface MarketMakerRiskReaderDeps {
 	readonly now?: () => number;
 }
 
-/** One reading per call: two ledger reads and one batched Gamma read. Throws when any read fails. */
+/** Read each distinct exposure window once per call, then batch the marks. */
 export function createMarketMakerRiskReader(
 	deps: MarketMakerRiskReaderDeps,
 ): () => Promise<MarketMakerRiskReading> {
@@ -198,15 +198,17 @@ export function createMarketMakerRiskReader(
 			marketMakerNightStartMs(now()),
 			deps.limits.canaryStartMs,
 		);
+		const exposure = (since: number) =>
+			deps.exposureSince({
+				algorithm_id: deps.algorithmId,
+				since: new Date(since),
+			});
+		const nightRead = exposure(nightStartMs);
 		const [night, total] = await Promise.all([
-			deps.exposureSince({
-				algorithm_id: deps.algorithmId,
-				since: new Date(nightStartMs),
-			}),
-			deps.exposureSince({
-				algorithm_id: deps.algorithmId,
-				since: new Date(deps.limits.canaryStartMs),
-			}),
+			nightRead,
+			nightStartMs === deps.limits.canaryStartMs
+				? nightRead
+				: exposure(deps.limits.canaryStartMs),
 		]);
 		const conditionIds = [
 			...new Set(total.map((row) => conditionIdOfMarketId(row.market_id))),

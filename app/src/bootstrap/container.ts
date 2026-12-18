@@ -1052,6 +1052,8 @@ function createContainer(): Container {
 	const executionVenueResolver = getExecutionVenueResolver();
 	const orderLedger = createOrderLedger({
 		db: serviceDb,
+		// Leave room for control and enrollment reads on preview's single read slot.
+		serializeMakerReads: env.DEPLOY_ENVIRONMENT === "preview",
 		// story.5041 — service_read pool for periodic maker exposure/open-row/recovery reads.
 		readDb:
 			getServiceReadDb() as unknown as import("drizzle-orm/postgres-js").PostgresJsDatabase<

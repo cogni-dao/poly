@@ -1490,79 +1490,110 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					: [],
 			),
 		);
+		// A feed update can close the fence before dispatch. Preserve that first
+		// reason, but only report it when a real placement is refused.
+		let refusal: Record<string, unknown> | undefined;
+		let reported = false;
+		const evaluate = (dispatching: boolean) => {
+			if (!structuralValid) return false;
+			const last = candidate.facts.gameObservation?.();
+			const at = now();
+			const metadataStale = [...lastMetadataTimes.values()].some(
+				(lastAt) => at - lastAt > 600_000,
+			);
+			for (const token of candidate.facts.current()?.tokens ?? []) {
+				if (token.metadata)
+					lastMetadataTimes.set(token.tokenId, token.metadata.observedAtMs);
+			}
+			const previousReadMs = candidate.lastReadMs;
+			const previousSequence = candidate.lastSequence;
+			if (last) {
+				const isNew =
+					last.sequence === undefined
+						? last.observedAtMs !== previousReadMs
+						: last.sequence !== previousSequence;
+				if (isNew) {
+					candidate.lastReadMs = last.observedAtMs;
+					candidate.lastSequence = last.sequence ?? null;
+				}
+			}
+			const running = live();
+			const controlAllowed =
+				running && executionEnabled && riskClear ? control() : null;
+			const sameScan = scanEpoch === admittedScan;
+			const windowOpen = monotonicNow() < expires;
+			const decision = evaluateInitialBatchDispatch({
+				structuralValid,
+				runtimeActive: controlAllowed === true && sameScan,
+				windowOpen,
+				metadataStale,
+				conditionId,
+				candidate: {
+					eventId: candidate.eventId,
+					eventSlug: candidate.eventSlug,
+					requiresLivePeriod: candidate.requiresLivePeriod,
+					startMs: candidate.startMs,
+					tokens: candidate.assignment.tokens,
+				},
+				gameObservation: last,
+				previousReadMs,
+				previousSequence,
+				gameGapLimitMs: candidate.facts.gameGapLimitMs ?? 20_000,
+				observedAtMs: at,
+				factsFailure: factsReadinessFailure(
+					candidate.assignment,
+					candidate.facts,
+					at,
+				),
+			});
+			if (!decision.allowed && (!decision.structuralValid || dispatching)) {
+				refusal = {
+					reason: decision.reason,
+					observed_at_ms: at,
+					running,
+					execution_enabled: executionEnabled,
+					risk_clear: riskClear,
+					control_allowed: controlAllowed,
+					same_scan: sameScan,
+					window_open: windowOpen,
+					metadata_stale: metadataStale,
+				};
+			}
+			if (!decision.structuralValid) {
+				structuralValid = false;
+				return false;
+			}
+			if (decision.nextStartMs !== undefined) {
+				candidate.startMs = decision.nextStartMs;
+			}
+			return decision.allowed;
+		};
 		const initialBatch = {
 			allowsDispatch: () => {
-				if (!structuralValid) return false;
-				const last = candidate.facts.gameObservation?.();
-				const at = now();
-				const metadataStale = [...lastMetadataTimes.values()].some(
-					(lastAt) => at - lastAt > 600_000,
-				);
-				for (const token of candidate.facts.current()?.tokens ?? []) {
-					if (token.metadata)
-						lastMetadataTimes.set(token.tokenId, token.metadata.observedAtMs);
+				const allowed = evaluate(true);
+				if (!allowed && !reported) {
+					reported = true;
+					log.info(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "initial_batch_refused",
+							condition_id: conditionId,
+							event_id: candidate.eventId,
+							...refusal,
+						},
+						"maker first placement refused",
+					);
 				}
-				const previousReadMs = candidate.lastReadMs;
-				const previousSequence = candidate.lastSequence;
-				if (last) {
-					const isNew =
-						last.sequence === undefined
-							? last.observedAtMs !== previousReadMs
-							: last.sequence !== previousSequence;
-					if (isNew) {
-						candidate.lastReadMs = last.observedAtMs;
-						candidate.lastSequence = last.sequence ?? null;
-					}
-				}
-				const decision = evaluateInitialBatchDispatch({
-					structuralValid,
-					runtimeActive:
-						live() &&
-						executionEnabled &&
-						riskClear &&
-						control() &&
-						scanEpoch === admittedScan,
-					windowOpen: monotonicNow() < expires,
-					metadataStale,
-					conditionId,
-					candidate: {
-						eventId: candidate.eventId,
-						eventSlug: candidate.eventSlug,
-						requiresLivePeriod: candidate.requiresLivePeriod,
-						startMs: candidate.startMs,
-						tokens: candidate.assignment.tokens,
-					},
-					gameObservation: last,
-					previousReadMs,
-					previousSequence,
-					gameGapLimitMs: candidate.facts.gameGapLimitMs ?? 20_000,
-					observedAtMs: at,
-					factsFailure: factsReadinessFailure(
-						candidate.assignment,
-						candidate.facts,
-						at,
-					),
-				});
-				if (!decision.structuralValid) {
-					structuralValid = false;
-					return false;
-				}
-				if (decision.nextStartMs !== undefined) {
-					candidate.startMs = decision.nextStartMs;
-				}
-				return decision.allowed;
+				return allowed;
 			},
 		};
+		const observe = () => {
+			evaluate(false);
+		};
 		candidate.unsubscribe();
-		candidate.facts.subscribeGame?.(() => {
-			initialBatch.allowsDispatch();
-		});
-		candidate.facts.subscribeMetadata?.(() => {
-			initialBatch.allowsDispatch();
-		});
-		candidate.facts.subscribe(() => {
-			initialBatch.allowsDispatch();
-		});
+		candidate.facts.subscribeGame?.(observe);
+		candidate.facts.subscribeMetadata?.(observe);
+		candidate.facts.subscribe(observe);
 		prepared.delete(conditionId);
 		const limits = deps.lane.risk;
 		const sessionMarketCapUsd =
