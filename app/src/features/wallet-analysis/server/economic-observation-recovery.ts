@@ -554,7 +554,8 @@ export function buildEconomicObservations(input: {
         : []),
     ];
     const complete = reasons.length === 0;
-    const redeem = settledWinner ? proved : 0n;
+    // Verified receipt cash stays visible on a partial row; P/L stays null.
+    const redeem = proved;
     return {
       version: 1,
       wallet: input.walletAddress.toLowerCase(),
