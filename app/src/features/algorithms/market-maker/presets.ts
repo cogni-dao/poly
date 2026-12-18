@@ -210,12 +210,25 @@ export function getMarketMakerPreset(
 	);
 }
 
+/**
+ * One run (one game) per tag. Keeps `experimentId` (<= 120) and alias (<= 32,
+ * runner pattern `[a-zA-Z0-9_-]{1,32}`) valid for every preset; `arm` is the
+ * preset id so results compare across games.
+ */
+export const MARKET_MAKER_RUN_TAG_PATTERN = /^[a-zA-Z0-9_-]{1,20}$/;
+
 /** Draft for the venue owner's `paper-runner.mjs make-spec` (run-time fields left as placeholders). */
-export function marketMakerPresetDraft(preset: MarketMakerPreset) {
+export function marketMakerPresetDraft(
+	preset: MarketMakerPreset,
+	runTag: string,
+) {
+	if (!MARKET_MAKER_RUN_TAG_PATTERN.test(runTag)) {
+		throw new Error("run tag must match [a-zA-Z0-9_-]{1,20}");
+	}
 	return {
-		alias: `preset-${preset.id.toLowerCase()}`,
-		experimentId: "maker-preset-library",
-		arm: preset.name,
+		alias: `${runTag}-${preset.id.toLowerCase()}`,
+		experimentId: `maker-preset-${runTag}`,
+		arm: preset.id,
 		stopPolicy: "continuous" as const,
 		stopAt: "STOP_AT_WITHIN_24H_ISO",
 		buildSha: "REVIEWED_BUILD_SHA",

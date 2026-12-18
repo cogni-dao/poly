@@ -92,7 +92,7 @@ describe("maker preset library (task.1791071126)", () => {
 
 	it("drafts carry market, maxMarkets 1, risk and the full config, with run-time fields as placeholders", () => {
 		for (const preset of MARKET_MAKER_PRESETS) {
-			const draft = marketMakerPresetDraft(preset);
+			const draft = marketMakerPresetDraft(preset, "g1");
 			expect(draft.stopPolicy).toBe("continuous");
 			expect(draft.config.maxMarkets).toBe(1);
 			expect(draft.config.market.kind).toBe("condition");
@@ -105,5 +105,30 @@ describe("maker preset library (task.1791071126)", () => {
 			expect(draft.alias).toMatch(/^[a-zA-Z0-9_-]{1,32}$/);
 			expect(draft.arm).toMatch(/^[a-zA-Z0-9_-]{1,60}$/);
 		}
+	});
+
+	it("two run tags give distinct experiment ids and aliases that pass the runner checks", () => {
+		for (const preset of MARKET_MAKER_PRESETS) {
+			const a = marketMakerPresetDraft(preset, "nba-por-ind");
+			const b = marketMakerPresetDraft(preset, "nba-lal-bos");
+			expect(a.experimentId).not.toBe(b.experimentId);
+			expect(a.alias).not.toBe(b.alias);
+			expect(a.arm).toBe(preset.id);
+			expect(a.arm).toBe(b.arm);
+			for (const draft of [a, b]) {
+				expect(draft.alias).toMatch(/^[a-zA-Z0-9_-]{1,32}$/);
+				expect(draft.arm).toMatch(/^[a-zA-Z0-9_-]{1,60}$/);
+				expect(draft.experimentId.length).toBeLessThanOrEqual(120);
+				expect(draft.experimentId).toBe(
+					draft.experimentId.trim().normalize("NFC"),
+				);
+			}
+		}
+		expect(() =>
+			marketMakerPresetDraft(MARKET_MAKER_PRESETS[0]!, "bad tag"),
+		).toThrow();
+		expect(() =>
+			marketMakerPresetDraft(MARKET_MAKER_PRESETS[0]!, "x".repeat(21)),
+		).toThrow();
 	});
 });
