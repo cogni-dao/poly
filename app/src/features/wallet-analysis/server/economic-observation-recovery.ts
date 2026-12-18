@@ -2,24 +2,55 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Bounded internal observation recovery. No signer, order executor, ledger cursor
- * reset or canonical-fill mutation. Native economics REPLACE an observation
- * envelope; they are never added to fill-rollup totals. PAGE_LOAD_DB_ONLY readers
- * consume these saved facts; this module is reachable only from the observer.
+ * Module: `@features/wallet-analysis/server/economic-observation-recovery`
+ * Purpose: Bounded internal observation recovery. No signer, order executor,
+ *   ledger cursor reset or canonical-fill mutation. Native economics REPLACE an
+ *   observation envelope; they are never added to fill-rollup totals.
+ *   PAGE_LOAD_DB_ONLY readers consume these saved facts; this module is
+ *   reachable only from the observer.
+ * Invariants:
+ *   - CHAIN_QUANTITIES: every share quantity is proven against chain (redeem
+ *     receipt shares, one `balanceOfBatch`), never the 4-decimal Data API size.
+ *   - OUTCOME_CONSENSUS: winner/loser comes from `poly_market_outcomes`
+ *     consensus, never the Data API price.
+ *   - V2_AUTOREDEEMER_ONLY: a PositionManager winner settles only through the
+ *     AutoRedeemer `Redemption` log plus its PositionManager exit and pUSD
+ *     credit in the same tx, each matched by emitter. CTF paths are unchanged;
+ *     any other V2 redeem path stays `settlement_unverified`.
+ *   - HELD_LOSER_AT_ZERO: a consensus loser whose chain balance equals
+ *     `bought - sold` closes at 0 (AutoRedeemer pays winners only).
+ *   - LIFETIME_HISTORY: activity is read from start=0; a truncated page throws.
+ *   - TERMINAL_ONLY_SCHEDULING: a condition is attempted only when every held
+ *     token has a terminal outcome row, newly terminal first.
+ * Links: bug.5147, bug.5195, knowledge wallet-snapshot-coherence,
+ *   polymarket-protocol-v2, poly-position-redeem-lifecycle
+ * @public
  */
 import { createHash } from "node:crypto";
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
+  ledgerAddressFromPositionId,
+  ledgerFromPositionId,
   type PolymarketActivityV2,
   type PolymarketDataApiClient,
   type PolymarketUserPositionV2,
   POLYGON_CONDITIONAL_TOKENS,
+  POLYGON_POLYMARKET_AUTO_REDEEMER,
+  POLYGON_POLYMARKET_POSITION_MANAGER,
   POLYGON_PUSD,
   POLYGON_USDC_E,
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import { type SQL, sql } from "drizzle-orm";
-import { createPublicClient, decodeEventLog, http, parseAbi, type TransactionReceipt } from "viem";
+import {
+  createPublicClient,
+  type DecodeEventLogReturnType,
+  decodeEventLog,
+  http,
+  parseAbi,
+  type TransactionReceipt,
+} from "viem";
 import { polygon } from "viem/chains";
+import { EVENT_NAMES } from "@/shared/observability/events";
 
 const LOOKBACK_MS = 35 * 86_400_000;
 const RETRY_MS = 30 * 60_000;
@@ -27,7 +58,7 @@ const RETRY_MS = 30 * 60_000;
 export const ECONOMIC_RECOVERY_BUDGET = {
   conditions: 1,
   dataRequests: 4,
-  rpcRequests: 3,
+  rpcRequests: 4,
   tokens: 20,
 } as const;
 type Db = { execute(query: SQL): Promise<unknown> };
@@ -35,7 +66,8 @@ const ZERO = "0x0000000000000000000000000000000000000000";
 // Published Polygon deployments and routed semantics:
 // https://github.com/Polymarket/polymarket-v2-external/blob/main/README.md
 // src/utils/AutoRedeemer.sol redeemBinary; src/collateral/CollateralToken.sol Wrapped.
-const AUTO_REDEEMER = "0xa1200000d0002264c9a1698e001292d00e1b00af";
+const AUTO_REDEEMER = POLYGON_POLYMARKET_AUTO_REDEEMER.toLowerCase();
+const POSITION_MANAGER = POLYGON_POLYMARKET_POSITION_MANAGER.toLowerCase();
 const COLLATERAL_ONRAMP = "0x93070a847efef7f70739046a929d47a521f5b8ee";
 const ZERO_COLLECTION = `0x${"00".repeat(32)}`;
 const EVENTS = parseAbi([
@@ -45,6 +77,11 @@ const EVENTS = parseAbi([
   "event TransferSingle(address indexed operator, address indexed from, address indexed to, uint256 id, uint256 value)",
   "event TransferBatch(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] values)",
   "event PayoutRedemption(address indexed redeemer, address indexed collateralToken, bytes32 indexed parentCollectionId, bytes32 conditionId, uint256[] indexSets, uint256 payout)",
+  // Protocol V2 AutoRedeemer; PositionId is a uint256 value type (topic0 0xeebddedd...).
+  "event Redemption(address indexed from, uint256 indexed positionId, uint256 payout)",
+]);
+const BALANCE_OF_BATCH = parseAbi([
+  "function balanceOfBatch(address[] accounts, uint256[] ids) view returns (uint256[])",
 ]);
 
 export type EconomicSettlementProof = {
@@ -59,14 +96,23 @@ export type EconomicSettlementProof = {
   tokenId: string;
   sharesAtomic: string;
 };
-export type EconomicSettlementReader = (input: {
-  walletAddress: string;
-  conditionId: string;
-  tokenId: string;
-  txHash: string;
-  expectedAtomic: bigint;
-  signal?: AbortSignal | undefined;
-}) => Promise<EconomicSettlementProof | null>;
+/** Chain reads for one attempt: one receipt proof (3 RPCs) and one balanceOfBatch. */
+export type EconomicSettlementReader = {
+  readSettlement(input: {
+    walletAddress: string;
+    conditionId: string;
+    tokenId: string;
+    txHash: string;
+    expectedAtomic: bigint;
+    signal?: AbortSignal | undefined;
+  }): Promise<EconomicSettlementProof | null>;
+  /** Atoms per token from ONE ledger; `null` when the tokens span ledgers. */
+  readBalances(input: {
+    walletAddress: string;
+    tokenIds: readonly string[];
+    signal?: AbortSignal | undefined;
+  }): Promise<ReadonlyMap<string, bigint> | null>;
+};
 
 export type EconomicObservationV1 = {
   version: 1;
@@ -102,7 +148,75 @@ function rows<T>(result: unknown): T[] {
   return [];
 }
 
-/** Pure receipt proof, including V2 routed redemption (wallet -> router -> burn). */
+type DecodedLog = {
+  log: TransactionReceipt["logs"][number];
+  event: DecodeEventLogReturnType<typeof EVENTS>;
+};
+type Movement = { operator: string; from: string; to: string; id: bigint; amount: bigint | undefined; index: number };
+
+/** ERC-1155 transfers emitted by exactly one ledger address. */
+function movementsOf(decoded: readonly DecodedLog[], ledger: string): Movement[] {
+  return decoded.flatMap(({ log, event }): Movement[] => {
+    if (log.address.toLowerCase() !== ledger) return [];
+    if (event.eventName !== "TransferSingle" && event.eventName !== "TransferBatch") return [];
+    const party = {
+      operator: event.args.operator.toLowerCase(),
+      from: event.args.from.toLowerCase(),
+      to: event.args.to.toLowerCase(),
+      index: log.logIndex,
+    };
+    return event.eventName === "TransferSingle"
+      ? [{ ...party, id: event.args.id, amount: event.args.value }]
+      : event.args.ids.map((id, i) => ({ ...party, id, amount: event.args.values[i] }));
+  });
+}
+
+/**
+ * Protocol V2 (polymarket-protocol-v2): AutoRedeemer moves the holder's whole
+ * PositionManager balance to the module, credits pUSD, then emits
+ * `Redemption(from, positionId, payout)`. Exactly one log per leg, each matched
+ * by its emitter, ordered exit < credit < Redemption. A batched receipt holds
+ * many holders, so every leg binds this wallet and this position id.
+ */
+function verifyAutoRedeemerV2(
+  input: { walletAddress: string; conditionId: string; tokenId: string; expectedAtomic: bigint },
+  decoded: readonly DecodedLog[],
+  movements: readonly Movement[],
+): EconomicSettlementProof | null {
+  const wallet = input.walletAddress.toLowerCase();
+  const positionId = BigInt(input.tokenId);
+  const redemptions = decoded.flatMap(({ log, event }) =>
+    log.address.toLowerCase() === AUTO_REDEEMER && event.eventName === "Redemption" &&
+    event.args.from.toLowerCase() === wallet && event.args.positionId === positionId
+      ? [{ index: log.logIndex, payout: event.args.payout }] : []);
+  const exits = movements.filter((move) => move.from === wallet && move.id === positionId);
+  const [redemption] = redemptions;
+  const [exit] = exits;
+  if (redemptions.length !== 1 || exits.length !== 1 || !redemption || !exit) return null;
+  if (redemption.payout !== input.expectedAtomic || exit.amount !== input.expectedAtomic ||
+    exit.operator !== AUTO_REDEEMER || exit.index >= redemption.index) return null;
+  const credits = decoded.filter(({ log, event }) =>
+    log.address.toLowerCase() === POLYGON_PUSD.toLowerCase() && event.eventName === "Transfer" &&
+    event.args.from.toLowerCase() === AUTO_REDEEMER && event.args.to.toLowerCase() === wallet &&
+    log.logIndex > exit.index && log.logIndex < redemption.index);
+  const [credit] = credits;
+  if (credits.length !== 1 || !credit || credit.event.eventName !== "Transfer" ||
+    credit.event.args.value !== input.expectedAtomic) return null;
+  return {
+    txHash: credit.log.transactionHash,
+    blockNumber: credit.log.blockNumber.toString(),
+    blockHash: credit.log.blockHash,
+    logIndex: credit.log.logIndex,
+    collateral: credit.log.address.toLowerCase(),
+    atomicAmount: input.expectedAtomic.toString(),
+    recipient: wallet,
+    conditionId: input.conditionId.toLowerCase(),
+    tokenId: input.tokenId,
+    sharesAtomic: input.expectedAtomic.toString(),
+  };
+}
+
+/** Pure receipt proof: CTF routed redemption, or the V2 AutoRedeemer receipt. */
 export function verifyEconomicSettlement(input: {
   receipt: TransactionReceipt;
   walletAddress: string;
@@ -128,6 +242,7 @@ export function verifyEconomicSettlement(input: {
       POLYGON_USDC_E.toLowerCase(),
       POLYGON_PUSD.toLowerCase(),
       AUTO_REDEEMER,
+      POSITION_MANAGER,
     ].includes(log.address.toLowerCase()),
   );
   if (
@@ -144,35 +259,16 @@ export function verifyEconomicSettlement(input: {
   )
     return null;
   const wallet = input.walletAddress.toLowerCase();
-  const decoded = receipt.logs.flatMap((log) => {
+  const decoded: DecodedLog[] = receipt.logs.flatMap((log) => {
     try {
       return [{ log, event: decodeEventLog({ abi: EVENTS, data: log.data, topics: log.topics }) }];
     } catch {
       return [];
     }
   });
-  const movements = decoded.flatMap(({ log, event }) => {
-    if (log.address.toLowerCase() !== POLYGON_CONDITIONAL_TOKENS.toLowerCase()) return [];
-    if (event.eventName === "TransferSingle")
-      return [
-        {
-          from: event.args.from.toLowerCase(),
-          to: event.args.to.toLowerCase(),
-          id: event.args.id,
-          amount: event.args.value,
-          index: log.logIndex,
-        },
-      ];
-    if (event.eventName === "TransferBatch")
-      return event.args.ids.map((id, i) => ({
-        from: event.args.from.toLowerCase(),
-        to: event.args.to.toLowerCase(),
-        id,
-        amount: event.args.values[i],
-        index: log.logIndex,
-      }));
-    return [];
-  });
+  if (ledgerFromPositionId(input.tokenId) === "pm_v2")
+    return verifyAutoRedeemerV2(input, decoded, movementsOf(decoded, POSITION_MANAGER));
+  const movements = movementsOf(decoded, POLYGON_CONDITIONAL_TOKENS.toLowerCase());
   const exits = movements.filter(
     (move) =>
       move.from === wallet &&
@@ -303,32 +399,61 @@ export function verifyEconomicSettlement(input: {
   };
 }
 
-/** Three network requests, four fixed methods; chain/head share the final batch. */
+/**
+ * Receipt proof: three network requests, four fixed methods (chain/head share
+ * the final batch). Balances: one `balanceOfBatch` on the tokens' one ledger.
+ */
 export function createEconomicSettlementReader(input: {
   rpcUrl: string;
 }): EconomicSettlementReader {
-  return async (request) => {
-    request.signal?.throwIfAborted();
-    const client = createPublicClient({
+  const clientFor = (signal: AbortSignal | undefined) =>
+    createPublicClient({
       chain: polygon,
       transport: http(input.rpcUrl, {
         timeout: 5_000, retryCount: 0, batch: { batchSize: 2, wait: 0 },
-        ...(request.signal ? { fetchOptions: { signal: request.signal } } : {}),
+        ...(signal ? { fetchOptions: { signal } } : {}),
       }),
     });
-    const receipt = await client.getTransactionReceipt({ hash: request.txHash as `0x${string}` });
-    request.signal?.throwIfAborted();
-    const block = await client.getBlock({ blockNumber: receipt.blockNumber });
-    request.signal?.throwIfAborted();
-    const [head, chainId] = await Promise.all([
-      client.getBlockNumber({ cacheTime: 0 }), client.getChainId(),
-    ]);
-    request.signal?.throwIfAborted();
-    return verifyEconomicSettlement({ ...request, receipt, canonicalBlockHash: block.hash, head, chainId });
+  return {
+    async readSettlement(request) {
+      request.signal?.throwIfAborted();
+      const client = clientFor(request.signal);
+      const receipt = await client.getTransactionReceipt({ hash: request.txHash as `0x${string}` });
+      request.signal?.throwIfAborted();
+      const block = await client.getBlock({ blockNumber: receipt.blockNumber });
+      request.signal?.throwIfAborted();
+      const [head, chainId] = await Promise.all([
+        client.getBlockNumber({ cacheTime: 0 }), client.getChainId(),
+      ]);
+      request.signal?.throwIfAborted();
+      return verifyEconomicSettlement({ ...request, receipt, canonicalBlockHash: block.hash, head, chainId });
+    },
+    async readBalances(request) {
+      request.signal?.throwIfAborted();
+      const ledgers = new Set(request.tokenIds.map((id) => ledgerAddressFromPositionId(id)));
+      const [ledger] = ledgers;
+      if (ledgers.size !== 1 || !ledger) return null;
+      const balances = await clientFor(request.signal).readContract({
+        address: ledger,
+        abi: BALANCE_OF_BATCH,
+        functionName: "balanceOfBatch",
+        args: [
+          request.tokenIds.map(() => request.walletAddress as `0x${string}`),
+          request.tokenIds.map((id) => BigInt(id)),
+        ],
+      });
+      request.signal?.throwIfAborted();
+      if (balances.length !== request.tokenIds.length) return null;
+      return new Map(request.tokenIds.map((id, i) => [id, balances[i] ?? -1n]));
+    },
   };
 }
 
-/** Source multiplicity is accepted only after independent quantity corroboration. */
+/**
+ * Source multiplicity is accepted only after independent chain corroboration.
+ * `positions` are CLOSED Data API rows kept as metadata only; a held loser has
+ * none. `windowStart` must be epoch: only a lifetime read proves history.
+ */
 export function buildEconomicObservations(input: {
   walletAddress: string;
   conditionId: string;
@@ -337,8 +462,10 @@ export function buildEconomicObservations(input: {
   fetchedAt: Date;
   windowStart: Date;
   settlements: readonly EconomicSettlementProof[];
-  /** Corroborated saved outcomes from poly_market_outcomes for zero-redeem resolution checks. */
+  /** Consensus terminal outcomes from poly_market_outcomes. */
   resolvedOutcomes?: ReadonlyMap<string, "winner" | "loser">;
+  /** Chain balance atoms from one balanceOfBatch over the condition's tokens. */
+  balances?: ReadonlyMap<string, bigint> | null;
 }): EconomicObservationV1[] {
   const ids = new Map<string, PolymarketActivityV2>();
   const source: PolymarketActivityV2[] = [];
@@ -360,10 +487,8 @@ export function buildEconomicObservations(input: {
     source.push(row);
   }
   const redemptions = source.filter((row) => row.type === "REDEEM");
-  const winners = input.positions.filter((row) => row.current_price === 1);
   const payout = redemptions.reduce((sum, row) => sum + atoms(row.usdc_size), 0n);
-  const positionsByToken = new Map( input.positions.map((position) => [position.token_id, position]),
-  );
+  const positionsByToken = new Map(input.positions.map((position) => [position.token_id, position]));
   const tokens = new Set([
     ...positionsByToken.keys(),
     ...source.filter((row) => row.type === "TRADE").map((row) => row.token_id)
@@ -371,9 +496,12 @@ export function buildEconomicObservations(input: {
   ]);
   const unidentifiedTrade = source.some((row) => row.type === "TRADE" &&
     (typeof row.token_id !== "string" || row.token_id.length === 0));
-  const membershipConflict = unidentifiedTrade ||
-    input.positions.length !== positionsByToken.size ||
-    tokens.size > positionsByToken.size;
+  // A sibling the wallet holds on chain but never traded is a missing hedge leg.
+  const untracedHolding = [...(input.balances?.entries() ?? [])]
+    .some(([tokenId, balance]) => !tokens.has(tokenId) && balance !== 0n);
+  const membershipConflict = unidentifiedTrade || untracedHolding ||
+    input.positions.length !== positionsByToken.size;
+  const completeWindow = input.windowStart.getTime() === 0;
   const observations = [...tokens].map((tokenId): EconomicObservationV1 => {
     const position = positionsByToken.get(tokenId) ?? null;
     const activity = source.filter(
@@ -385,6 +513,7 @@ export function buildEconomicObservations(input: {
     const sold = sells.reduce((sum, row) => sum + atoms(row.size), 0n);
     const buy = buys.reduce((sum, row) => sum + atoms(row.usdc_size), 0n);
     const sell = sells.reduce((sum, row) => sum + atoms(row.usdc_size), 0n);
+    const net = bought - sold;
     const proof = input.settlements.filter(
       (row) =>
         row.conditionId === input.conditionId.toLowerCase() &&
@@ -392,46 +521,40 @@ export function buildEconomicObservations(input: {
         row.recipient === input.walletAddress.toLowerCase(),
     );
     const proved = proof.reduce((sum, row) => sum + BigInt(row.atomicAmount), 0n);
-    const isWinner = position?.current_price === 1;
-    const completeWindow =
-      position?.first_entry_at != null &&
-      position?.first_entry_at * 1000 >= input.windowStart.getTime();
-    const quantityMatches = bought === atoms(position?.total_size ?? 0) && bought >= sold;
-    const noSettlements =
-      redemptions.length === 0 &&
-      input.settlements.length === 0 &&
-      payout === 0n;
-    const fullSellExit =
-      noSettlements &&
-      bought > 0n &&
-      bought === sold &&
-      (position?.current_size ?? 0) === 0;
-    const resolvedLoser =
-      noSettlements &&
-      bought > sold &&
-      position?.current_price === 0 &&
-      input.resolvedOutcomes?.get(tokenId) === "loser";
-    const terminalCorroborated =
-      fullSellExit ||
-      resolvedLoser ||
-      (winners.length === 1 &&
-        payout > 0n &&
-        input.settlements.length === 1 &&
-        (isWinner ? proved === payout && proved === bought - sold : position?.current_price === 0));
+    const balance = input.balances?.get(tokenId);
+    const outcome = input.resolvedOutcomes?.get(tokenId);
+    const isWinner = outcome === "winner";
+    // Chain balance is 0 (exited/redeemed) or exactly the net held shares.
+    const quantityMatches = bought > 0n && net >= 0n &&
+      (balance === undefined || balance === 0n || balance === net);
+    // Full SELL exit: nothing left on chain, nothing redeemed for this token.
+    const fullSellExit = net === 0n && balance === 0n && proof.length === 0;
+    // Exactly one redeem whose receipt moved exactly the held winner shares.
+    const settledWinner = isWinner && net > 0n && balance === 0n &&
+      redemptions.length === 1 && input.settlements.length === 1 && proof.length === 1 &&
+      proved === payout && proof.every((row) => BigInt(row.sharesAtomic) === net);
+    // Held loser (AutoRedeemer pays winners only), or a CTF loser burned at 0
+    // in a zero-redeem or single-proof cohort. Chain holds no quantity for the
+    // burned case, so it keeps the bug.5147 CLOSED-aggregate corroboration.
+    const closedLoser = outcome === "loser" && net > 0n && proof.length === 0 &&
+      (balance === net || (balance === 0n && position?.current_price === 0 &&
+        bought === atoms(position.total_size) &&
+        redemptions.length <= 1 && input.settlements.length === redemptions.length));
     const reasons = [
       ...(membershipConflict ? ["native_token_membership_incomplete"] : []),
       ...(unidentifiedTrade ? ["native_token_identity_missing"] : []),
-      ...(!position ? ["closed_aggregate_missing"] : []),
+      ...(balance === undefined ? ["chain_balance_unavailable"] : []),
       ...(!completeWindow ? ["history_window_incomplete"] : []),
       ...(!quantityMatches ? ["native_quantity_conflict"] : []),
-      ...(!terminalCorroborated ? ["settlement_unverified"] : []),
+      ...(redemptions.length > 1 || !(fullSellExit || settledWinner || closedLoser)
+        ? ["settlement_unverified"] : []),
       ...(conflictingId ? ["constituent_identity_conflict"] : []),
       ...(source.some((row) => !["TRADE", "REDEEM"].includes(row.type))
         ? ["unsupported_economic_event"]
         : []),
     ];
     const complete = reasons.length === 0;
-    const redeem = isWinner ? proved : 0n;
+    const redeem = settledWinner ? proved : 0n;
     return {
       version: 1,
       wallet: input.walletAddress.toLowerCase(),
@@ -452,8 +575,10 @@ export function buildEconomicObservations(input: {
       settlements: proof,
     };
   });
-  // A market cash result cannot be called complete while its hedge is missing.
-  return observations.every((row) => row.coverage === "complete")
+  // A market cash result cannot be called complete while its hedge is missing,
+  // nor while a REDEEM's cash is not carried by a settled winner.
+  const redeemTraced = redemptions.length === 0 || observations.some((row) => row.redeemUsdc > 0);
+  return redeemTraced && observations.every((row) => row.coverage === "complete")
     ? observations
     : observations.map((row) => ({
         ...row,
@@ -473,8 +598,12 @@ export async function recoverEconomicObservations(input: {
   signal?: AbortSignal | undefined;
 }): Promise<void> {
   const windowStart = new Date(input.now.getTime() - LOOKBACK_MS);
-  // Latest missing/retry-old cohort, recent material executions first. Discovery
-  // seeds include audit errors but never imply they executed or have lineage.
+  // Seeds come from the 35-day lookback; history is then read for the lifetime.
+  const historyStart = new Date(0);
+  const nowIso = input.now.toISOString();
+  // Only conditions whose every held token has a terminal outcome row, newly
+  // terminal first (never attempted since resolution), then oldest retry.
+  // Discovery seeds include audit errors but never imply they executed.
   const [candidate] = rows<{
     wallet_id: string;
     wallet_address: string;
@@ -519,27 +648,44 @@ export async function recoverEconomicObservations(input: {
       SELECT wallet_id,wallet_address,condition_id,max(token_id) AS token_id,
         max(latest_at) AS latest_at,max(materiality) AS materiality FROM seed_facts
       GROUP BY wallet_id,wallet_address,condition_id
+    ), terminal AS (
+      SELECT seeds.*, resolved.terminal_at FROM seeds
+      JOIN LATERAL (
+        SELECT max(o.resolved_at) AS terminal_at FROM poly_market_outcomes o
+        WHERE lower(o.condition_id) = seeds.condition_id AND o.outcome IN ('winner','loser')
+          AND o.resolved_at IS NOT NULL AND o.resolved_at <= ${nowIso}::timestamptz
+      ) resolved ON resolved.terminal_at IS NOT NULL
+      WHERE NOT EXISTS (
+        SELECT 1 FROM seed_facts held
+        WHERE held.wallet_id = seeds.wallet_id AND held.condition_id = seeds.condition_id
+          AND held.token_id ~ '^[0-9]+$'
+          AND NOT EXISTS (
+            SELECT 1 FROM poly_market_outcomes o
+            WHERE lower(o.condition_id) = held.condition_id AND o.token_id = held.token_id
+              AND o.outcome IN ('winner','loser') AND o.resolved_at IS NOT NULL
+              AND o.resolved_at <= ${nowIso}::timestamptz))
     ), candidates AS (
-      SELECT seeds.*, history.captured_at AS last_attempt_at,
+      SELECT terminal.*, history.captured_at AS last_attempt_at,
         history.raw->'economicObservationV1'->>'coverage' AS coverage
-      FROM seeds LEFT JOIN LATERAL (
+      FROM terminal LEFT JOIN LATERAL (
         SELECT s.captured_at, s.raw FROM poly_trader_position_snapshots s
-        WHERE s.trader_wallet_id = seeds.wallet_id AND lower(s.condition_id) = seeds.condition_id
+        WHERE s.trader_wallet_id = terminal.wallet_id AND lower(s.condition_id) = terminal.condition_id
           AND s.raw ? 'economicObservationV1'
         ORDER BY s.captured_at DESC,
           (s.raw->'economicObservationV1'->>'coverage' = 'complete') DESC, s.id LIMIT 1
       ) history ON TRUE
-      WHERE seeds.condition_id ~ '^0x[0-9a-f]{64}$'
+      WHERE terminal.condition_id ~ '^0x[0-9a-f]{64}$'
     ) SELECT wallet_id, wallet_address, condition_id, token_id FROM candidates
     WHERE (coverage IS DISTINCT FROM 'complete' OR latest_at > last_attempt_at) AND token_id ~ '^[0-9]+$'
       AND (last_attempt_at IS NULL OR last_attempt_at < ${new Date(input.now.getTime() - RETRY_MS).toISOString()}::timestamptz)
-    ORDER BY last_attempt_at ASC NULLS FIRST, materiality DESC, latest_at DESC, wallet_id, condition_id LIMIT 1
+    ORDER BY (last_attempt_at IS NULL OR last_attempt_at < terminal_at) DESC, terminal_at DESC,
+      last_attempt_at ASC NULLS FIRST, materiality DESC, latest_at DESC, wallet_id, condition_id LIMIT 1
   `),
   );
   if (!candidate) return;
   input.signal?.throwIfAborted();
   // Reserve ceilings, not actual counts: 2 CLOSED pages + 2 activity pages +
-  // ONE receipt proof (3 RPCs). No per-wallet/cohort nested budget multiplier.
+  // ONE balanceOfBatch + ONE receipt proof (3 RPCs). No nested multiplier.
   // Record a bounded attempt first so empty CLOSED cohorts and transient
   // upstream failures cannot monopolize the global slot after every restart.
   await input.db.execute(sql`
@@ -556,77 +702,85 @@ export async function recoverEconomicObservations(input: {
     maxRequests: 2,
     signal: input.signal,
   });
-  if (closed.positions.length === 0 || closed.positions.length > ECONOMIC_RECOVERY_BUDGET.tokens)
-    return;
+  if (closed.positions.length > ECONOMIC_RECOVERY_BUDGET.tokens) return;
+  // Lifetime history; the client throws on a truncated page or exhausted budget.
   const native = await input.client.listConditionActivityV2(candidate.wallet_address, {
     conditionId: candidate.condition_id,
-    start: Math.floor(windowStart.getTime() / 1000),
+    start: 0,
     end: Math.floor(input.now.getTime() / 1000),
     maxRequests: 2,
     signal: input.signal,
   });
-  const redeems = native.activity.filter((row) => row.type === "REDEEM");
-  const winners = closed.positions.filter((row) => row.current_price === 1);
-  const settlements: EconomicSettlementProof[] = [];
-  let rpcRequestsMax = 0;
-  if (redeems.length === 1 && winners.length === 1) {
-    const redeem = redeems[0];
-    const winner = winners[0];
-    if (redeem && winner) {
-      rpcRequestsMax = ECONOMIC_RECOVERY_BUDGET.rpcRequests;
-      const proof = await input.readSettlement({
-        walletAddress: candidate.wallet_address,
-        conditionId: candidate.condition_id,
-        tokenId: winner.token_id,
-        txHash: redeem.transaction_hash,
-        expectedAtomic: atoms(redeem.usdc_size),
-        signal: input.signal,
-      });
-      if (proof) settlements.push(proof);
+  const outcomeRows = rows<{
+    token_id: string;
+    terminal_outcome: string | null;
+    terminal_variants: number | string;
+    payout_variants: number | string;
+    payout_consistent: boolean | null;
+    resolved_at: Date | string | null;
+  }>(
+    await input.db.execute(sql`
+      SELECT
+        o.token_id,
+        max(o.outcome) FILTER (WHERE o.outcome IN ('winner', 'loser')) AS terminal_outcome,
+        count(DISTINCT o.outcome) FILTER (WHERE o.outcome IN ('winner', 'loser'))::int AS terminal_variants,
+        count(DISTINCT CASE
+          WHEN o.outcome = 'loser' THEN COALESCE(o.payout, 0)
+          WHEN o.outcome = 'winner' THEN o.payout
+        END) FILTER (WHERE o.outcome IN ('winner', 'loser'))::int AS payout_variants,
+        bool_and(
+          (o.outcome = 'loser' AND COALESCE(o.payout, 0) = 0) OR
+          (o.outcome = 'winner' AND o.payout = 1)
+        ) FILTER (WHERE o.outcome IN ('winner', 'loser')) AS payout_consistent,
+        min(o.resolved_at) FILTER (WHERE o.outcome IN ('winner', 'loser') AND o.resolved_at IS NOT NULL) AS resolved_at
+      FROM poly_market_outcomes o
+      WHERE lower(o.condition_id) = ${candidate.condition_id.toLowerCase()}
+        AND (o.resolved_at IS NULL OR o.resolved_at <= ${nowIso}::timestamptz)
+      GROUP BY o.token_id
+    `),
+  );
+  const resolvedOutcomes = new Map<string, "winner" | "loser">();
+  for (const outcomeRow of outcomeRows) {
+    if (
+      Number(outcomeRow.terminal_variants) === 1 &&
+      Number(outcomeRow.payout_variants) === 1 &&
+      outcomeRow.payout_consistent === true &&
+      outcomeRow.resolved_at !== null &&
+      (outcomeRow.terminal_outcome === "winner" || outcomeRow.terminal_outcome === "loser")
+    ) {
+      resolvedOutcomes.set(outcomeRow.token_id, outcomeRow.terminal_outcome);
     }
   }
-  let resolvedOutcomes: Map<string, "winner" | "loser"> | undefined;
-  if (redeems.length === 0) {
-    const outcomeRows = rows<{
-      token_id: string;
-      terminal_outcome: string | null;
-      terminal_variants: number | string;
-      payout_variants: number | string;
-      payout_consistent: boolean | null;
-      resolved_at: Date | string | null;
-    }>(
-      await input.db.execute(sql`
-        SELECT
-          o.token_id,
-          max(o.outcome) FILTER (WHERE o.outcome IN ('winner', 'loser')) AS terminal_outcome,
-          count(DISTINCT o.outcome) FILTER (WHERE o.outcome IN ('winner', 'loser'))::int AS terminal_variants,
-          count(DISTINCT CASE
-            WHEN o.outcome = 'loser' THEN COALESCE(o.payout, 0)
-            WHEN o.outcome = 'winner' THEN o.payout
-          END) FILTER (WHERE o.outcome IN ('winner', 'loser'))::int AS payout_variants,
-          bool_and(
-            (o.outcome = 'loser' AND COALESCE(o.payout, 0) = 0) OR
-            (o.outcome = 'winner' AND o.payout = 1)
-          ) FILTER (WHERE o.outcome IN ('winner', 'loser')) AS payout_consistent,
-          min(o.resolved_at) FILTER (WHERE o.outcome IN ('winner', 'loser') AND o.resolved_at IS NOT NULL) AS resolved_at
-        FROM poly_market_outcomes o
-        WHERE lower(o.condition_id) = ${candidate.condition_id.toLowerCase()}
-          AND (o.resolved_at IS NULL OR o.resolved_at <= ${input.now.toISOString()}::timestamptz)
-        GROUP BY o.token_id
-      `),
-    );
-    resolvedOutcomes = new Map();
-    for (const outcomeRow of outcomeRows) {
-      if (
-        Number(outcomeRow.terminal_variants) === 1 &&
-        Number(outcomeRow.payout_variants) === 1 &&
-        outcomeRow.payout_consistent === true &&
-        outcomeRow.resolved_at !== null &&
-        (outcomeRow.terminal_outcome === "winner" || outcomeRow.terminal_outcome === "loser")
-      ) {
-        resolvedOutcomes.set(outcomeRow.token_id, outcomeRow.terminal_outcome);
-      }
-    }
+  const tokenIds = [...new Set([
+    ...outcomeRows.map((row) => row.token_id),
+    ...closed.positions.map((row) => row.token_id),
+    ...native.activity.flatMap((row) => (row.type === "TRADE" && row.token_id ? [row.token_id] : [])),
+  ])].filter((tokenId) => /^[0-9]+$/.test(tokenId));
+  if (tokenIds.length > ECONOMIC_RECOVERY_BUDGET.tokens) return;
+  let rpcRequestsMax = tokenIds.length === 0 ? 0 : 1;
+  const balances = tokenIds.length === 0 ? null : await input.readSettlement.readBalances({
+    walletAddress: candidate.wallet_address,
+    tokenIds,
+    signal: input.signal,
+  });
+  const redeems = native.activity.filter((row) => row.type === "REDEEM");
+  const winners = [...resolvedOutcomes].filter(([, outcome]) => outcome === "winner");
+  const settlements: EconomicSettlementProof[] = [];
+  const [redeem] = redeems;
+  const [winner] = winners;
+  // More than one redeem refuses; a redeem naming another token refuses.
+  if (redeems.length === 1 && winners.length === 1 && redeem && winner &&
+    (!redeem.token_id || redeem.token_id === winner[0])) {
+    rpcRequestsMax = ECONOMIC_RECOVERY_BUDGET.rpcRequests;
+    const proof = await input.readSettlement.readSettlement({
+      walletAddress: candidate.wallet_address,
+      conditionId: candidate.condition_id,
+      tokenId: winner[0],
+      txHash: redeem.transaction_hash,
+      expectedAtomic: atoms(redeem.usdc_size),
+      signal: input.signal,
+    });
+    if (proof) settlements.push(proof);
   }
   const observations = buildEconomicObservations({
     walletAddress: candidate.wallet_address,
@@ -634,9 +788,10 @@ export async function recoverEconomicObservations(input: {
     positions: closed.positions,
     activity: native.activity,
     fetchedAt: input.now,
-    windowStart,
+    windowStart: historyStart,
     settlements,
-    ...(resolvedOutcomes ? { resolvedOutcomes } : {}),
+    resolvedOutcomes,
+    balances,
   });
   input.signal?.throwIfAborted();
   if (observations.length > ECONOMIC_RECOVERY_BUDGET.tokens) return;
@@ -671,13 +826,15 @@ export async function recoverEconomicObservations(input: {
   `);
   input.logger.info(
     {
-      event: "poly.economic_observation.recovery",
+      event: EVENT_NAMES.POLY_ECONOMIC_OBSERVATION_RECOVERY,
       wallet: candidate.wallet_address,
       condition_id: candidate.condition_id,
       tokens: observations.length,
       complete: observations.filter((row) => row.coverage === "complete").length,
       data_requests: closed.requestCount + native.requestCount,
       rpc_requests_max: rpcRequestsMax,
+      // Why the condition stayed partial; prod proof reads this.
+      reasons: [...new Set(observations.flatMap((row) => row.reasons))],
     },
     "bounded economic history observed",
   );

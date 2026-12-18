@@ -117,6 +117,9 @@ export const EVENT_NAMES = {
 	POLY_WALLET_ENABLE_TRADING_COMPLETE:
 		"feature.poly_wallet_enable_trading.complete",
 	POLY_TRADER_TARGET_POSITIONS_V2: "poly.trader.target_positions_v2",
+	// Economic observation recovery: one attempt per observer tick, with the
+	// per-condition refusal reasons (bug.5147, bug.5195).
+	POLY_ECONOMIC_OBSERVATION_RECOVERY: "poly.economic_observation.recovery",
 	ADAPTER_POLY_WALLET_RESOLVE_ERROR: "adapter.poly_wallet.resolve_error",
 
 	// Poly redeem lifecycle bridge (task.5006)

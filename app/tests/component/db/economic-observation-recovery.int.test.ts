@@ -51,6 +51,7 @@ describe("native economic observation persistence", () => {
       proxy_wallet: address,
     }));
     const winner = positions.find((row: { current_price: number }) => row.current_price === 1);
+    const loser = positions.find((row: { current_price: number }) => row.current_price === 0);
     await db.insert(users).values({ id: userId, name: "native economic test" });
     await db
       .insert(billingAccounts)
@@ -73,8 +74,13 @@ describe("native economic observation persistence", () => {
       .insert(polyTraderWallets)
       .values({ walletAddress: address, kind: "cogni_wallet", label: suffix })
       .returning();
-    if (!wallet || !winner) throw new Error("fixture failed");
+    if (!wallet || !winner || !loser) throw new Error("fixture failed");
     const now = new Date("2026-10-15T14:35:00Z");
+    // bug.5195: recovery attempts only conditions whose held tokens are terminal.
+    await db.insert(polyMarketOutcomes).values([
+      { conditionId, tokenId: winner.token_id, outcome: "winner", payout: "1", resolvedAt: new Date("2026-10-15T13:00:00Z") },
+      { conditionId, tokenId: loser.token_id, outcome: "loser", payout: "0", resolvedAt: new Date("2026-10-15T13:00:00Z") },
+    ]);
     await db
       .insert(polyCopyTradeFills)
       .values({
@@ -126,6 +132,8 @@ describe("native economic observation persistence", () => {
         tokenId: winner.token_id,
         sharesAtomic: "229280000",
       });
+    // Real CTF balanceOfBatch for both bcgame tokens: both redeemed to 0.
+    const readBalances = vi.fn().mockResolvedValue(new Map([[winner.token_id, 0n], [loser.token_id, 0n]]));
     const client = {
       listUserPositionsV2Raw: listClosed,
       listConditionActivityV2: listActivity,
@@ -133,7 +141,7 @@ describe("native economic observation persistence", () => {
     const input = {
       db,
       client,
-      readSettlement,
+      readSettlement: { readSettlement, readBalances },
       logger: { info: vi.fn() } as unknown as LoggerPort,
       now,
     };
@@ -261,6 +269,7 @@ describe("native economic observation persistence", () => {
         }),
       ).toBeNull();
     } finally {
+      await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, conditionId));
       await db.delete(polyCopyTradeFills).where(eq(polyCopyTradeFills.billingAccountId, account));
       await db.delete(polyTraderWallets).where(eq(polyTraderWallets.id, wallet.id));
       await db
@@ -271,7 +280,7 @@ describe("native economic observation persistence", () => {
     }
   });
 
-  it("recovers zero-redeem resolved losers via poly_market_outcomes consensus and full SELL exits without settlements (bug.5147)", async () => {
+  it("recovers held resolved losers at chain balance (bug.5195) and full SELL exits without settlements (bug.5147)", async () => {
     const db = getSeedDb();
     const suffix = randomUUID();
     const userId = `loser-exit-user-${suffix}`;
@@ -354,6 +363,9 @@ describe("native economic observation persistence", () => {
       ]);
 
       const readSettlement = vi.fn();
+      // The loser is still held on chain (bug.5195); the sold-out winner is 0.
+      const readBalances = vi.fn(async ({ tokenIds }: { tokenIds: readonly string[] }) =>
+        new Map(tokenIds.map((id) => [id, id === loserTok ? 25_000_000n : 0n])));
       const client = {
         listUserPositionsV2Raw: vi.fn(async (_w: string, opts: { conditions?: string[] }) => ({
           requestCount: 1,
@@ -395,7 +407,7 @@ describe("native economic observation persistence", () => {
       const recoverInput = {
         db,
         client,
-        readSettlement,
+        readSettlement: { readSettlement, readBalances },
         logger: { info: vi.fn() } as unknown as LoggerPort,
         now,
       };
