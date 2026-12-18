@@ -952,7 +952,7 @@ export const polyMakerQuantTelemetry = pgTable(
  * Data class: State journal (poly-database-expert rule 1), task.1791071152.
  * The twin follower's version state for one paper twin: one row per state change
  * (`match`, `skew`, `unknown`, `source_off`). While a state holds, the follower
- * refreshes `last_seen_at` at most every 5 min. `poly.twin-version-skew@1` folds these
+ * refreshes `last_seen_at` every 120 s (coverage 210 s). `poly.twin-version-skew@1` folds these
  * rows into hours of skew.
  * Retention: the follower deletes rows whose `last_seen_at` is older than 37 days.
  * Writer: the job leader's service pool only. SELECT RLS: owner and `account:read`.

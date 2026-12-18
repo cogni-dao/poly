@@ -393,6 +393,21 @@ describe("compareTwinSettled", () => {
 		);
 	});
 
+	it("refuses a stamp window that is not 7 days ending on a whole hour", () => {
+		const r = compareTwinSettled({
+			output: "fills_abs_delta",
+			source: settled({
+				window_start: new Date(T - 30 * DAY).toISOString(),
+			}),
+			twin: settled(),
+			engineEndMs: T,
+			sourceOffMs: 0,
+		});
+		expect(r.status === "refused" && r.refusal.detail).toBe(
+			"stamp_window_invalid",
+		);
+	});
+
 	it("refuses a window with source-off time", () => {
 		const r = compareTwinSettled({
 			output: "fills_abs_delta",

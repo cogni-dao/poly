@@ -9,7 +9,7 @@
  *   `poly.account.algorithm-net-pnl.v1` aggregate for one whole-hour 7-day window.
  * Scope: Pure schemas and one operation literal. No authorization, DB, or IO.
  * Invariants:
- *   - NOTHING_MORE: no account, owner, wallet, order, market or build id, no lineage, no activity.
+ *   - NOTHING_MORE: no account, owner, wallet, order or build id, no lineage, no activity (the policy may name a market selector).
  *     Publishing the policy and settled P&L needs the source owner's approval (design gate).
  *   - UNKNOWN_IS_NULL: an unconfirmed version is `version.key: null` with a reason; an unavailable
  *     aggregate is `settled: null` with a reason. Never zeros.

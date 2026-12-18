@@ -167,6 +167,21 @@ export const TwinHostedDeltaParamsSchema = z.strictObject({
 	output: z.enum(Object.keys(DELTA_OUTPUTS) as [DeltaOutput, ...DeltaOutput[]]),
 });
 
+/** Pure: a stamp window is exactly 7 days and ends on a whole UTC hour. */
+export function isTwinStampWindow(window: {
+	readonly window_start: string;
+	readonly window_end: string;
+}): boolean {
+	const start = Date.parse(window.window_start);
+	const end = Date.parse(window.window_end);
+	return (
+		Number.isFinite(start) &&
+		Number.isFinite(end) &&
+		end - start === 7 * 24 * HOUR_MS &&
+		end % HOUR_MS === 0
+	);
+}
+
 /** Pure: compare one output of the two settled sides, or the refusal that applies. */
 export function compareTwinSettled(input: {
 	readonly output: DeltaOutput;
@@ -178,6 +193,14 @@ export function compareTwinSettled(input: {
 	| { readonly status: "ok"; readonly value: number; readonly signed: number }
 	| { readonly status: "refused"; readonly refusal: Refusal } {
 	const { source, twin, output } = input;
+	if (!isTwinStampWindow(source))
+		return {
+			status: "refused",
+			refusal: {
+				reason: "incomplete_or_invalid_source",
+				detail: "stamp_window_invalid",
+			},
+		};
 	if (input.engineEndMs - Date.parse(source.window_end) > TWIN_STAMP_MAX_LAG_MS)
 		return {
 			status: "refused",
@@ -273,6 +296,18 @@ export function createTwinHostedDeltaCalculator(deps: {
 					null,
 				);
 			const stampRef = `stamp_window=${source.window_start}..${source.window_end},source_read_at=${source.read_at},source_outcomes_as_of=${source.outcomes_as_of ?? "none"}`;
+			// Never let a stamp choose an arbitrary window for the twin read.
+			if (!isTwinStampWindow(source))
+				return refuse(
+					unit,
+					{
+						reason: "incomplete_or_invalid_source",
+						detail: "stamp_window_invalid",
+					},
+					[engineRef, stampRef],
+					SOURCE,
+					source.read_at,
+				);
 			const twinRead = await ctx.read(() =>
 				deps.readTwin({
 					billingAccountId: p.twin_billing_account_id,
