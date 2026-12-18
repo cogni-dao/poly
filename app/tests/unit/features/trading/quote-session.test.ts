@@ -506,7 +506,7 @@ describe("quote session", () => {
 		expect(h.inputs).toHaveLength(1);
 		await h.session.stop();
 	});
-	it.each(["handover", "off", "missing"])(
+	it.each(["handover", "off", "missing", "partial"])(
 		"checks inherited venue identity before a new send and honors %s",
 		async (kind) => {
 			const h = harness({
@@ -529,21 +529,39 @@ describe("quote session", () => {
 						size_usdc: 2.35,
 					},
 				],
+				isMakerOrderSettled: async () => false,
 				getOrder: async () =>
 					kind === "missing"
 						? { status: "not_found" }
 						: {
 								found: {
 									order_id: "old",
-									status: "open",
-									filled_size_usdc: 0,
+									status: kind === "partial" ? "partial" : "open",
+									filled_size_usdc: kind === "partial" ? 0.94 : 0,
+									...(kind === "partial"
+										? {
+												total_shares: 2,
+												fill_price: 0.47,
+												attributes: {
+													realizedFillSource: "clob_associated_trades",
+												},
+											}
+										: {}),
 								} as OrderReceipt,
 							},
 				decide: () => decision({ signature: "hold", orders: [quote(A, 0.47)] }),
 			});
 			await h.session.idle();
 			expect(h.intents).toHaveLength(0);
-			if (kind === "missing") expect(h.inputs).toHaveLength(0);
+			if (kind === "partial") {
+				expect(h.inputs).toHaveLength(0);
+				expect(h.updateStatusCalls[0]).toMatchObject({
+					order_id: "old",
+					total_shares: 2,
+					filled_size_usdc: 0.94,
+				});
+				expect(h.log).toContain("cancel:old");
+			} else if (kind === "missing") expect(h.inputs).toHaveLength(0);
 			else
 				expect(h.inputs[0]?.ownOrders[0]).toMatchObject({
 					orderId: "old",
@@ -551,7 +569,9 @@ describe("quote session", () => {
 					shares: 5,
 				});
 			await h.session.stop(kind === "off" ? undefined : "handover");
-			expect(h.log.includes("cancel:old")).toBe(kind === "off");
+			expect(h.log.includes("cancel:old")).toBe(
+				kind === "off" || kind === "partial",
+			);
 		},
 	);
 	it("requires a committed first batch and blocks another wake on failed acceptance", async () => {

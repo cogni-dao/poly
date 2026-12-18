@@ -1181,7 +1181,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			throw new CancelFailedError(target.orderId);
 		}
 		release();
-		await applyTerminalReceipt(target, receipt, reason, span);
+		await applyOrderReceipt(target, receipt, reason, span);
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1198,7 +1198,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		);
 	}
 
-	async function applyTerminalReceipt(
+	async function applyOrderReceipt(
 		target: CancelTarget,
 		receipt: OrderReceipt,
 		reason: LedgerCancelReason,
@@ -1284,7 +1284,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						const receipt = read.found;
 						if (receipt.order_id === entry.target.orderId) {
 							if (!RESTING_STATUSES.has(receipt.status)) {
-								await applyTerminalReceipt(entry.target, receipt, entry.reason);
+								await applyOrderReceipt(entry.target, receipt, entry.reason);
 								pendingSettlements.delete(key);
 								continue;
 							}
@@ -1674,11 +1674,27 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					}
 					const receipt = result.found;
 					if (receipt.status === "canceled" || receipt.status === "filled") {
-						await applyTerminalReceipt(
-							target,
-							receipt,
-							"quote_session_stopped",
-						);
+						await applyOrderReceipt(target, receipt, "quote_session_stopped");
+						continue;
+					}
+					if (
+						receipt.status === "partial" ||
+						receipt.filled_size_usdc > 0 ||
+						(receipt.total_shares ?? 0) > 0
+					) {
+						// A fill can land after the wallet snapshot. Persist its
+						// evidence before cancelling the remainder. Even a failed
+						// ledger write must not leave the bid unattended.
+						try {
+							await applyOrderReceipt(target, receipt, "quote_session_stopped");
+						} finally {
+							await cancelAndSettle(
+								target,
+								"quote_session_stopped",
+								outsideEvaluation("sync"),
+							);
+						}
+						cancelled++;
 						continue;
 					}
 					const price = row.limit_price ?? 0,
@@ -1735,11 +1751,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (!owned.some((o) => o.orderId === order.orderId)) owned.push(order);
 		if (failure !== undefined) throw failure;
 		if (retained) {
-			// A receipt may disappear permanently after settlement. Only durable
-			// exact-ID proof can release an absent row, never a cancel request.
+			// A retained ID must either rest under this session or have
+			// durable finality. A cancellation acknowledgement is insufficient.
 			let settled = false;
 			for (const order_id of retained) {
-				if (rows.some((row) => row.order_id === order_id)) continue;
+				if (adopted.some((order) => order.orderId === order_id)) continue;
 				if (
 					!(await deps.ledger.isMakerOrderSettled?.({
 						...deps.tenant,
