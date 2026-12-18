@@ -150,6 +150,12 @@ describe("catalog", () => {
       expect(entry.summary.length).toBeGreaterThan(0);
       expect(entry.input_schema).toBeDefined();
     }
+    // CATALOG_FITS_A_CONTEXT: no regular expressions, and well under the data limit.
+    const catalogText = JSON.stringify(out.operations);
+    expect(catalogText).not.toContain('"pattern"');
+    expect(catalogText).not.toContain('"$schema"');
+    expect(catalogText).toContain('"format"');
+    expect(catalogText.length).toBeLessThan(8_000);
     expect(executeAccountRead).not.toHaveBeenCalled();
     // The catalog itself has to fit a small model's context.
     expect(JSON.stringify(out).length).toBeLessThan(40_000);
@@ -190,6 +196,10 @@ describe("catalog", () => {
       operation: "poly.account.made-up.v9",
     });
     expect(out.operations?.length).toBe(POLY_ACCOUNT_READ_OPERATIONS.length);
+    // Ids and summaries only; the schemas come from the no-argument call.
+    for (const entry of out.operations ?? []) {
+      expect(entry.input_schema).toBeUndefined();
+    }
     expect(out.data).toBeUndefined();
     expect(executeAccountRead).not.toHaveBeenCalled();
   });

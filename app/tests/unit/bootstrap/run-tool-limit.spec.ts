@@ -5,7 +5,7 @@
  * Module: `@tests/unit/bootstrap/run-tool-limit`
  * Purpose: Pin the code-side write bound the autoresearch run relies on.
  * Scope: The wrapper alone, over a fake runtime.
- * Invariants: COUNT_SUCCESSES_ONLY; SLOT_RESERVED_BEFORE_THE_WRITE; REFUSAL_IS_A_TOOL_ERROR.
+ * Invariants: COUNT_SUCCESSES_ONLY; SLOT_RESERVED_BEFORE_THE_WRITE; REFUSAL_IS_A_TOOL_ERROR; A_RUN_ENDS.
  * Side-effects: none
  * Links: task.1791071039
  * @internal
@@ -14,7 +14,11 @@
 import type { BoundToolRuntime, ToolInvocationContext } from "@cogni/ai-core";
 import { describe, expect, it, vi } from "vitest";
 
-import { limitToolSuccessesPerRun } from "@/bootstrap/ai/run-tool-limit";
+import {
+  createRunToolBudget,
+  limitToolSuccessesPerRun,
+  RUN_TOOL_BUDGET_EXCEEDED,
+} from "@/bootstrap/ai/run-tool-limit";
 
 const CTX: ToolInvocationContext = { runId: "run", toolCallId: "call" };
 
@@ -91,5 +95,61 @@ describe("limitToolSuccessesPerRun", () => {
     await expect(second.exec({}, CTX)).resolves.toBe("ok");
     expect(first.id).toBe(base.id);
     expect(first.effect).toBe(base.effect);
+  });
+});
+
+describe("createRunToolBudget", () => {
+  it("shares one budget across every tool of the run and refuses past it", async () => {
+    const read = vi.fn(async () => "read");
+    const search = vi.fn(async () => "search");
+    const budget = createRunToolBudget({ max: 2, grace: 3, refusal: "stop" });
+    const a = budget.wrap(runtime(read));
+    const b = budget.wrap(runtime(search));
+
+    await expect(a.exec({}, CTX)).resolves.toBe("read");
+    await expect(b.exec({}, CTX)).resolves.toBe("search");
+    await expect(a.exec({}, CTX)).rejects.toThrow("stop");
+    await expect(b.exec({}, CTX)).rejects.toThrow("stop");
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(budget.signal.aborted).toBe(false);
+  });
+
+  it("counts a failed call, so a failing loop still ends", async () => {
+    const exec = vi.fn(async () => {
+      throw new Error("boom");
+    });
+    const budget = createRunToolBudget({ max: 1, grace: 0, refusal: "stop" });
+    const tool = budget.wrap(runtime(exec));
+
+    await expect(tool.exec({}, CTX)).rejects.toThrow("boom");
+    await expect(tool.exec({}, CTX)).rejects.toThrow("stop");
+    expect(exec).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts the run when the model keeps calling tools after the refusals", async () => {
+    const exec = vi.fn(async () => "ok");
+    const budget = createRunToolBudget({ max: 1, grace: 2, refusal: "stop" });
+    const tool = budget.wrap(runtime(exec));
+
+    await tool.exec({}, CTX);
+    await expect(tool.exec({}, CTX)).rejects.toThrow("stop");
+    await expect(tool.exec({}, CTX)).rejects.toThrow("stop");
+    expect(budget.signal.aborted).toBe(false);
+    await expect(tool.exec({}, CTX)).rejects.toThrow("stop");
+    expect(budget.signal.aborted).toBe(true);
+    expect((budget.signal.reason as Error).message).toBe(
+      RUN_TOOL_BUDGET_EXCEEDED
+    );
+    expect(exec).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a separate budget for each run", async () => {
+    const exec = vi.fn(async () => "ok");
+    const first = createRunToolBudget({ max: 1, grace: 0, refusal: "stop" });
+    const second = createRunToolBudget({ max: 1, grace: 0, refusal: "stop" });
+
+    await first.wrap(runtime(exec)).exec({}, CTX);
+    await expect(second.wrap(runtime(exec)).exec({}, CTX)).resolves.toBe("ok");
   });
 });

@@ -98,7 +98,10 @@ import { getNodeMission, getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
 import { makeLogger } from "@/shared/observability";
 import { POLY_NODE_LANGGRAPH_CATALOG } from "./ai/node-catalog";
-import { limitToolSuccessesPerRun } from "./ai/run-tool-limit";
+import {
+  createRunToolBudget,
+  limitToolSuccessesPerRun,
+} from "./ai/run-tool-limit";
 import {
   composeToolSources,
   createPrincipalToolSource,
@@ -666,6 +669,13 @@ function createInProcProvider(
 }
 
 /**
+ * A runaway fuse, not a budget the model manages: far above any useful tick (a real one used 6 tool calls), so it
+ * never shapes a normal run. Past it every tool refuses; after a few ignored refusals the run is aborted.
+ */
+const AUTORESEARCH_RUN_TOOL_CALLS = 300;
+const AUTORESEARCH_RUN_REFUSALS = 5;
+
+/**
  * The tool source and contracts for one run: the released schedule contracts, with the run's model bound into `schedule_manage`.
  * Every other tool is the per-request composed source's.
  */
@@ -703,10 +713,11 @@ function composeScheduleTools(
   };
   // Autoresearch records at most one new hypothesis in a run. The playbook asks for it; this holds it
   // (hourly-decision-loop-postmortem: a loop once filed 658 rows). Built per run, so the count is the run's own.
-  const hypothesize =
-    req.graphId === `langgraph:${POLY_ALGORITHM_EVALUATION_GRAPH_NAME}`
-      ? base.getBoundTool(EDO_HYPOTHESIZE_NAME)
-      : undefined;
+  const autoresearch =
+    req.graphId === `langgraph:${POLY_ALGORITHM_EVALUATION_GRAPH_NAME}`;
+  const hypothesize = autoresearch
+    ? base.getBoundTool(EDO_HYPOTHESIZE_NAME)
+    : undefined;
   const limitedHypothesize = hypothesize
     ? limitToolSuccessesPerRun(
         hypothesize,
@@ -714,13 +725,38 @@ function composeScheduleTools(
         "This run already recorded one hypothesis. Record at most one in a tick; put anything else in your receipt."
       )
     : undefined;
+  // A_RUN_ENDS: one fuse for the whole run, the researcher's calls included. On candidate-a a free model made
+  // 209 tool calls in nine minutes and did not stop. The model is never told a number to manage.
+  const budget = autoresearch
+    ? createRunToolBudget({
+        max: AUTORESEARCH_RUN_TOOL_CALLS,
+        grace: AUTORESEARCH_RUN_REFUSALS,
+        refusal: "This run has made too many tool calls and is being stopped. Call no more tools. Write your receipt now from what you have read.",
+      })
+    : undefined;
+  const budgeted = new Map<string, BoundToolRuntime>();
+  const withinBudget = (
+    id: string,
+    runtime: BoundToolRuntime | undefined
+  ): BoundToolRuntime | undefined => {
+    if (!budget || !runtime) return runtime;
+    const known = budgeted.get(id);
+    if (known) return known;
+    const wrapped = budget.wrap(runtime);
+    budgeted.set(id, wrapped);
+    return wrapped;
+  };
   return {
+    ...(budget ? { abortSignal: budget.signal } : {}),
     tools: {
       getBoundTool: (id) =>
-        overrides[id]?.runtime ??
-        (id === EDO_HYPOTHESIZE_NAME && limitedHypothesize
-          ? limitedHypothesize
-          : base.getBoundTool(id)),
+        withinBudget(
+          id,
+          overrides[id]?.runtime ??
+            (id === EDO_HYPOTHESIZE_NAME && limitedHypothesize
+              ? limitedHypothesize
+              : base.getBoundTool(id))
+        ),
       listToolSpecs: () => base.listToolSpecs(),
       hasToolId: (id) => id in overrides || base.hasToolId(id),
     },

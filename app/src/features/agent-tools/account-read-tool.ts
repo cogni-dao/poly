@@ -94,7 +94,7 @@ export type PolyAccountReadToolDeps = {
 
 const MESSAGES: Record<PolyAccountReadToolReason, string> = {
   unknown_operation:
-    "That operation id is not in the catalog. Pick an id from `operations` exactly as written.",
+    "That operation id is not in the catalog. Pick an id from `operations` exactly as written. Call with no arguments to see each input schema.",
   invalid_input:
     "The operation rejected its input. Compare your `input` with `input_schema` and call again.",
   no_readable_account:
@@ -114,9 +114,35 @@ function findOperation(id: string): PolyAccountReadOperation | undefined {
   return POLY_ACCOUNT_READ_OPERATIONS.find((operation) => operation.id === id);
 }
 
-function catalog(): NonNullable<PolyAccountReadToolOutput["operations"]> {
+/** Schema keywords that cost a model context and tell it nothing it can act on. */
+const SCHEMA_NOISE = new Set(["$schema", "pattern"]);
+
+/**
+ * CATALOG_FITS_A_CONTEXT: the projected schemas carry long date and uuid
+ * regular expressions. `format` already says the same, so they are dropped.
+ * On 2026-12-18 the catalog was 16.5 KB and a run read it five times.
+ */
+function slimSchema(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(slimSchema);
+  if (schema === null || typeof schema !== "object") return schema;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (!SCHEMA_NOISE.has(key)) out[key] = slimSchema(value);
+  }
+  return out;
+}
+
+function inputSchemaOf(operation: PolyAccountReadOperation): unknown {
+  const schema = projectSchema(operation.input);
+  return schema === undefined ? undefined : slimSchema(schema);
+}
+
+function catalog(options?: {
+  readonly schemas: boolean;
+}): NonNullable<PolyAccountReadToolOutput["operations"]> {
   return POLY_ACCOUNT_READ_OPERATIONS.map((operation) => {
-    const inputSchema = projectSchema(operation.input);
+    const inputSchema =
+      options?.schemas === false ? undefined : inputSchemaOf(operation);
     return {
       id: operation.id,
       summary: operation.summary,
@@ -309,8 +335,9 @@ export async function runPolyAccountReadTool(
 
   const operation = findOperation(input.operation);
   if (!operation) {
+    // Ids and summaries only: the full schemas come from the no-argument call.
     return unavailable(input.operation, "unknown_operation", {
-      operations: catalog(),
+      operations: catalog({ schemas: false }),
     });
   }
 
@@ -358,7 +385,7 @@ export async function runPolyAccountReadTool(
     case "ok":
       break;
     case "invalid_input": {
-      const inputSchema = projectSchema(operation.input);
+      const inputSchema = inputSchemaOf(operation);
       return unavailable(operation.id, "invalid_input", {
         message: `${MESSAGES.invalid_input} ${outcome.message ?? ""}`
           .trim()
