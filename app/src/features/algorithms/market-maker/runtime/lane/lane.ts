@@ -1528,14 +1528,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}
 				return;
 			case "delayed_start_grace":
-				candidate.unseenPregame = false;
+				// Grace also covers live reads with a bad book; it is not pregame evidence.
 				return;
 			case "ready_to_enter":
 				// The live transition happened while no process was reading. A
 				// running process refuses that as a poll gap; a restart must too.
+				// Only a pre_start read clears this; grace reads can be live.
 				if (candidate.unseenPregame) {
 					loseReadiness(conditionId, candidate, read.observedAtMs, {
-						reason: "game_poll_gap",
+						reason: "restored_unseen_pregame",
 					});
 					discard(conditionId);
 					emitSlateSnapshot(now());

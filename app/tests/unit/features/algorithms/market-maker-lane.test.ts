@@ -1462,6 +1462,40 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop("handover");
 		},
 	);
+	it("refuses a restored armed game first read live with a missing book, even after books recover", async () => {
+		const conditionId = required(games[0]).conditionId;
+		const h = slateLane({
+			maxMarkets: 1,
+			live: games.slice(0, 1),
+			startLive: true,
+			restored: {
+				conditionId,
+				revision: 1,
+				phase: "armed",
+				eventId: `event-${conditionId}`,
+				eventSlug: "soccer-team0-other0-2026-12-11",
+				sport: "soccer",
+				requiresLivePeriod: true,
+				startMs: SLATE_NOW + 120000,
+				endMs: SLATE_NOW + 7200000,
+				tokens: [
+					{ tokenId: TOKEN_A, outcome: "A" },
+					{ tokenId: TOKEN_B, outcome: "B" },
+				],
+				armedAtMs: SLATE_NOW - 10000,
+				enteredAtMs: null,
+				expiresAtMs: SLATE_NOW + 7200000,
+			},
+		});
+		h.scenario.book = "disconnected";
+		await h.lane.recoveryReady;
+		h.scenario.book = "fresh";
+		await h.prepare();
+		await h.poll();
+		expect(h.started).toEqual([]);
+		expect(h.fences).toHaveLength(0);
+		await h.lane.stop("handover");
+	});
 	it("admits a restored armed game only after this process reads it pregame", async () => {
 		const conditionId = required(games[0]).conditionId;
 		const h = slateLane({
