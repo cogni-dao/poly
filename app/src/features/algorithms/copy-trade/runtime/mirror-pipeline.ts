@@ -36,6 +36,7 @@ import {
 import {
 	AlreadyRestingError,
 	extractVenueFillRole,
+	ownTradesInput,
 	type OpenOrderRow,
 	type OrderLedger,
 	PositionCapReachedError,
@@ -2306,6 +2307,7 @@ async function executeMirrorOrder(
 				...(fallbackVenueFillRole
 					? { venue_fill_role: fallbackVenueFillRole }
 					: {}),
+				...ownTradesInput(receipt.attributes),
 			});
 		} catch {
 			log.error(

@@ -15,6 +15,7 @@
 import type {
 	OrderIntent,
 	OrderReceipt,
+	OwnOrderTrade,
 	VenueFillRole,
 } from "@cogni/poly-market-provider";
 
@@ -504,6 +505,12 @@ export interface UpdateStatusInput {
 	realized_fill_source?: "clob_associated_trades" | "paper_order_receipt";
 	/** Proven venue execution role when `realized_fill_source = "clob_associated_trades"`. */
 	venue_fill_role?: VenueFillRole;
+	/**
+	 * Per-trade executions behind the cumulative fill (task.1791071157). Stored
+	 * all-or-none in `poly_order_trades` inside this transaction; absent for
+	 * callers with no CLOB trades (zero-fill cancel, paper, wallet refresh).
+	 */
+	trades?: readonly OwnOrderTrade[];
 	/**
 	 * Machine-readable promotion reason stored in `attributes.reason`.
 	 * Used by the reconciler to distinguish "clob_not_found" cancelations from

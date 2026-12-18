@@ -83,11 +83,13 @@ export {
 export {
 	createOrderLedger,
 	extractVenueFillRole,
+	ownTradesInput,
 	mergeVenueFillRole,
 	type OrderLedgerDeps,
 	SNAPSHOT_DEDUP_ROW_CAP,
 	SNAPSHOT_DEDUP_WINDOW_DAYS,
 } from "./order-ledger";
+export { ownTradesRevisitNeeded } from "./own-trades-recording";
 export {
 	type AlgorithmExposureRow,
 	AlreadyRestingError,

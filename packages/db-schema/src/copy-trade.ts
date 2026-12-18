@@ -999,3 +999,53 @@ export const polyMakerRuntimeState = pgTable(
 		index("poly_maker_runtime_state_expires_at_idx").on(t.expiresAt),
 	],
 );
+
+/**
+ * Data class: Ledger (poly-database-expert rule 1), task.1791071157.
+ * One row per own CLOB execution of one order: `(billing_account_id,
+ * venue_trade_id, order_id)`. Written forward-only by `OrderLedger.updateStatus`
+ * in the same transaction as the cumulative fill, all-or-none per order (the
+ * stored shares must sum to the ledger `shares`). Read through
+ * `poly.account.own-trades.v1` (`account:read`).
+ * Retention: kept indefinitely; ~340 B/row incl. index, ~5k maker trades/day
+ * is ~1.7 MB/day (well under the 1 GB/day line in rule 2).
+ * RLS: ENABLE + FORCE; owner and `account:read` SELECT, owner INSERT. The
+ * reconcilers write through serviceDb, so the INSERT policy is a backstop.
+ * `fee_usdc` is NULL unless it reconciles to the ledger `fees_usdc`; unknown
+ * is never zero. Lineage columns are copied from the ledger row.
+ */
+export const polyOrderTrades = pgTable(
+	"poly_order_trades",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		createdByUserId: text("created_by_user_id").notNull(),
+		venueTradeId: text("venue_trade_id").notNull(),
+		orderId: text("order_id").notNull(),
+		conditionId: text("condition_id"),
+		tokenId: text("token_id").notNull(),
+		side: text("side").notNull(),
+		price: numeric("price", { precision: 20, scale: 8 }).notNull(),
+		shares: numeric("shares", { precision: 20, scale: 8 }).notNull(),
+		feeRateBps: numeric("fee_rate_bps", { precision: 12, scale: 4 }),
+		feeUsdc: numeric("fee_usdc", { precision: 20, scale: 8 }),
+		venueFillRole: text("venue_fill_role").notNull(),
+		matchTime: timestamp("match_time", { withTimezone: true }).notNull(),
+		txHash: text("tx_hash"),
+		algorithmId: text("algorithm_id"),
+		configHash: text("config_hash"),
+		correlationId: text("correlation_id"),
+	},
+	(t) => [
+		primaryKey({
+			columns: [t.billingAccountId, t.venueTradeId, t.orderId],
+		}),
+		index("poly_order_trades_account_time_idx").on(
+			t.billingAccountId,
+			t.matchTime,
+			t.venueTradeId,
+		),
+	],
+);
+
+export type PolyOrderTrade = typeof polyOrderTrades.$inferSelect;
+export type NewPolyOrderTrade = typeof polyOrderTrades.$inferInsert;

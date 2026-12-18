@@ -80,6 +80,8 @@ import {
 	ledgerExecutedUsdc,
 	mergeVenueFillRole,
 	type OrderLedger,
+	ownTradesInput,
+	ownTradesRevisitNeeded,
 	tradeHistoryZeroObservation,
 } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
@@ -440,6 +442,7 @@ export async function runReconcileOnce(
 					...(fills.executionRole
 						? { venue_fill_role: fills.executionRole }
 						: {}),
+					...(fills.trades ? { trades: fills.trades } : {}),
 					reason: resolutionReason,
 				});
 			} else {
@@ -737,11 +740,20 @@ export async function runReconcileOnce(
 					mergedVenueRole !== undefined &&
 					(row.attributes?.fee_provenance_source !== "clob_associated_trades" ||
 						mergedVenueRole !== currentVenueRole);
+				// task.1791071157 — a fill first recorded without trades (placement
+				// receipt, older build) must not be skipped as unchanged.
+				const ownTradesPending =
+					row.mode === "live" &&
+					Array.isArray(receipt.attributes?.realizedTrades) &&
+					receipt.total_shares !== undefined &&
+					receipt.total_shares > 0 &&
+					ownTradesRevisitNeeded(row.attributes, receipt.total_shares);
 				if (
 					newStatus === row.status &&
 					!filledChanged &&
 					!sourceChanged &&
 					!venueRoleChanged &&
+					!ownTradesPending &&
 					!finalObservation
 				)
 					continue;
@@ -766,6 +778,7 @@ export async function runReconcileOnce(
 						? { realized_fill_source: realizedFillSource }
 						: {}),
 					...(venueFillRole ? { venue_fill_role: venueFillRole } : {}),
+					...ownTradesInput(receipt.attributes),
 					...(finalObservation
 						? { final_order_observation: finalObservation }
 						: {}),

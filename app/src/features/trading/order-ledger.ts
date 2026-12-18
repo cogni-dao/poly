@@ -25,13 +25,14 @@
  */
 
 import { withTenantScope } from "@cogni/db-client";
+import { polyOrderTrades } from "@cogni/db-schema/copy-trade";
 import { toUserId, userActor } from "@cogni/ids";
 import {
 	polyAlgorithmInputSnapshots,
 	polyCopyTradeDecisions,
 	polyCopyTradeFills,
 } from "@cogni/poly-db-schema/copy-trade";
-import type { OrderIntent } from "@cogni/poly-market-provider";
+import type { OrderIntent, OwnOrderTrade } from "@cogni/poly-market-provider";
 import {
 	and,
 	count,
@@ -81,6 +82,7 @@ import {
 	STATEMENT_EXEC_MS_SQL,
 	timeDbOnPool,
 } from "./ledger-timing";
+import { planOwnTrades } from "./own-trades-recording";
 
 import {
 	type AlgorithmExposureRow,
@@ -2642,6 +2644,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							feesUsdc: polyCopyTradeFills.feesUsdc,
 							attributes: polyCopyTradeFills.attributes,
 							status: polyCopyTradeFills.status,
+							billingAccountId: polyCopyTradeFills.billingAccountId,
+							createdByUserId: polyCopyTradeFills.createdByUserId,
+							marketId: polyCopyTradeFills.marketId,
+							algorithmId: polyCopyTradeFills.algorithmId,
+							configHash: polyCopyTradeFills.configHash,
+							correlationId: polyCopyTradeFills.correlationId,
 						})
 						.from(polyCopyTradeFills)
 						.where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id))
@@ -2695,7 +2703,64 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							throw new Error("ledger_final_accounting_unconfirmed");
 					}
 
-					const attributesPatch = { ...patch, ...(fill?.attributes ?? {}) };
+					// task.1791071157 — one choke point for per-trade fills. Runs
+					// independent of fill acceptance (a row whose fill was already
+					// authoritative must still be recorded) and throws with the
+					// transaction, so trades and the cumulative fill commit together.
+					const ownTradeOrderId = input.order_id ?? current.orderId;
+					const ownTrades = planOwnTrades({
+						mode: current.mode,
+						trades: ownTradeOrderId ? input.trades : undefined,
+						targetShares: fill?.columns.shares ?? current.shares,
+						attributes: current.attributes,
+						postOnly:
+							(current.attributes as Record<string, unknown> | null)
+								?.post_only === true,
+						ledgerFeesUsdc:
+							fill?.columns.feesUsdc !== undefined
+								? fill.columns.feesUsdc
+								: current.feesUsdc,
+						toScaled: persistedLedgerShares,
+					});
+					if (ownTrades.action === "record" && ownTradeOrderId) {
+						await tx
+							.insert(polyOrderTrades)
+							.values(
+								ownTrades.rows.map((row) => ({
+									billingAccountId: current.billingAccountId,
+									createdByUserId: current.createdByUserId,
+									venueTradeId: row.venueTradeId,
+									orderId: ownTradeOrderId,
+									conditionId: current.marketId,
+									tokenId: row.tokenId,
+									side: row.side,
+									price: row.price,
+									shares: row.shares,
+									feeRateBps: row.feeRateBps,
+									feeUsdc: row.feeUsdc,
+									venueFillRole: row.venueFillRole,
+									matchTime: row.matchTime,
+									txHash: row.txHash,
+									algorithmId: current.algorithmId,
+									configHash: current.configHash,
+									correlationId: current.correlationId,
+								})),
+							)
+							.onConflictDoNothing({
+								target: [
+									polyOrderTrades.billingAccountId,
+									polyOrderTrades.venueTradeId,
+									polyOrderTrades.orderId,
+								],
+							});
+					}
+					const ownTradesAttributes =
+						ownTrades.action === "skip" ? {} : ownTrades.attributes;
+					const attributesPatch = {
+						...patch,
+						...(fill?.attributes ?? {}),
+						...ownTradesAttributes,
+					};
 					await tx
 						.update(polyCopyTradeFills)
 						.set({
@@ -3659,6 +3724,18 @@ export function extractVenueFillRole(
 	return raw === "maker" || raw === "taker" || raw === "mixed"
 		? raw
 		: undefined;
+}
+
+/**
+ * task.1791071157 — per-trade fills a receipt carries (`attributes.realizedTrades`),
+ * shaped as the `trades` field of `UpdateStatusInput`. Empty object when the
+ * receipt has none (the ledger then skips the own-trades step).
+ */
+export function ownTradesInput(
+	attributes: Record<string, unknown> | null | undefined,
+): { trades: readonly OwnOrderTrade[] } | Record<string, never> {
+	const raw = attributes?.realizedTrades;
+	return Array.isArray(raw) ? { trades: raw as OwnOrderTrade[] } : {};
 }
 
 /**

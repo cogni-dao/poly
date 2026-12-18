@@ -1013,15 +1013,100 @@ export async function readDataApiActivityBounded(
 	return { fills, truncated: true, error: null };
 }
 
-async function readDataApiActivity(
-	walletAddress: string,
+const OWN_TRADES_WINDOW_MS = 7 * 86_400_000;
+const OWN_TRADES_PAGE_LIMIT = 200;
+const OWN_TRADES_MAX_PAGES = 100;
+
+/** Parses one `poly.account.own-trades.v1` row; null when it cannot price a fill. */
+export function parseOwnTradeRow(raw: unknown): MakerFillInput | null {
+	const rec = asRecord(raw);
+	if (!rec) return null;
+	const ts = parseTsMs(rec.match_time);
+	const rawCond = asNonEmptyString(rec.condition_id);
+	const tokenId = asNonEmptyString(rec.token_id);
+	const shares = Number(rec.shares ?? Number.NaN);
+	const price = Number(rec.price ?? Number.NaN);
+	if (
+		ts === null ||
+		!rawCond ||
+		!tokenId ||
+		!Number.isFinite(shares) ||
+		shares <= 0 ||
+		!Number.isFinite(price)
+	)
+		return null;
+	return {
+		conditionId: normalizeConditionKey(rawCond),
+		tokenId,
+		side: String(rec.side ?? "").toUpperCase(),
+		shares,
+		price,
+		timestampMs: ts,
+		title: null,
+		slug: null,
+		transactionHash: asNonEmptyString(rec.tx_hash),
+	};
+}
+
+/**
+ * Reads our own fills from `poly.account.own-trades.v1` (saved facts, zero Polymarket
+ * account reads), in windows of at most 7 days, paging each by cursor.
+ */
+export async function readOwnTradesBounded(
+	nodeUrl: string,
+	billingAccountId: string,
+	headers: Record<string, string>,
 	earliestMs: number,
-): Promise<readonly MakerFillInput[]> {
-	const res = await readDataApiActivityBounded(walletAddress, earliestMs);
-	if (res.error) {
-		throw new Error(`Data API /v2/activity failed (${res.error})`);
+	nowMs: number,
+): Promise<{
+	readonly fills: readonly MakerFillInput[];
+	readonly complete: boolean;
+	readonly unrecordedOrderCount: number;
+	readonly error: string | null;
+}> {
+	const fills: MakerFillInput[] = [];
+	let complete = true;
+	let unrecorded = 0;
+	for (
+		let windowStart = earliestMs;
+		windowStart < nowMs;
+		windowStart += OWN_TRADES_WINDOW_MS
+	) {
+		const windowEnd = Math.min(windowStart + OWN_TRADES_WINDOW_MS, nowMs);
+		let cursor: string | null = null;
+		for (let page = 0; page < OWN_TRADES_MAX_PAGES; page += 1) {
+			const url = new URL("/api/v1/poly/account/own-trades", nodeUrl);
+			url.searchParams.set("billing_account_id", billingAccountId);
+			url.searchParams.set("since", new Date(windowStart).toISOString());
+			url.searchParams.set("until", new Date(windowEnd).toISOString());
+			url.searchParams.set("limit", String(OWN_TRADES_PAGE_LIMIT));
+			if (cursor) url.searchParams.set("cursor", cursor);
+			const res = await fetchJsonWithTimeout<Record<string, unknown>>(
+				url.toString(),
+				{ headers, timeoutMs: 20_000 },
+			);
+			if (!res.ok || !res.data) {
+				return {
+					fills,
+					complete: false,
+					unrecordedOrderCount: unrecorded,
+					error: res.error ?? `status_${res.status}`,
+				};
+			}
+			for (const item of asArray(res.data.trades)) {
+				const parsed = parseOwnTradeRow(item);
+				if (parsed) fills.push(parsed);
+			}
+			if (res.data.complete === false) complete = false;
+			cursor = asNonEmptyString(res.data.next_cursor) ?? null;
+			if (!cursor) {
+				unrecorded += Number(res.data.unrecorded_order_count ?? 0) || 0;
+				break;
+			}
+			if (page === OWN_TRADES_MAX_PAGES - 1) complete = false;
+		}
 	}
-	return res.fills;
+	return { fills, complete, unrecordedOrderCount: unrecorded, error: null };
 }
 
 /** Parses one Polymarket Data API `/v2/trades` row, excluding our own `proxy_wallet` prints. */
@@ -1261,9 +1346,17 @@ async function main(): Promise<void> {
 
 	// Isolation: keep Data API fills for maker-attempted conditions; pass contaminatedConditions
 	// into evaluateMakerQuantHealth so `excludedContaminatedConditions` reports accurately.
-	const rawActivity = walletAddress
-		? await readDataApiActivity(walletAddress, earliestMs)
-		: [];
+	const ownTrades = await readOwnTradesBounded(
+		opts.nodeUrl,
+		opts.billingAccountId,
+		nodeHeaders,
+		earliestMs,
+		nowMs,
+	);
+	if (ownTrades.error) {
+		throw new Error(`own-trades read failed (${ownTrades.error})`);
+	}
+	const rawActivity = ownTrades.fills;
 	const makerFills = rawActivity.filter((fill) => {
 		const cid = normalizeConditionKey(fill.conditionId);
 		return recentAttempts.makerConditions.has(cid);
@@ -1328,7 +1421,9 @@ async function main(): Promise<void> {
 					walletAddress,
 					version: version.raw,
 					recentAttemptsCount: recentAttempts.attemptCount,
-					dataApiActivityCount: rawActivity.length,
+					ownTradesCount: rawActivity.length,
+					ownTradesComplete: ownTrades.complete,
+					ownTradesUnrecordedOrderCount: ownTrades.unrecordedOrderCount,
 					metrics: metricsSummary,
 					lokiLatest: {
 						makerControlState: loki.latestMakerControlEvent,

@@ -78,6 +78,10 @@ export {
 	makerLedgerSnapshotExtra,
 } from "./maker-ledger-snapshot-handler";
 export {
+	ownTradesAccountReadHandler,
+	ownTradesExtra,
+} from "./own-trades-handler";
+export {
 	classifyMarketDeltasError,
 	marketDeltasAccountReadHandler,
 	marketDeltasExtra,

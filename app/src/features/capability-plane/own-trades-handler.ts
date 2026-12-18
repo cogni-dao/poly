@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/** App-local binding for `poly.account.own-trades.v1` (task.1791071157). */
+
+import type {
+	PolyAccountOwnTradesQuery,
+	PolyAccountOwnTradesResponse,
+} from "@cogni/poly-node-contracts";
+import { getOwnTradesForAccount } from "@/features/wallet-analysis/server/own-trades-read";
+import type {
+	AccountReadHandler,
+	AccountReadStatus,
+} from "./execute-account-read";
+
+/** Filters by the account the executor authorized (ACCOUNT_IS_EXPLICIT), never the wire value. */
+export const ownTradesAccountReadHandler: AccountReadHandler<
+	PolyAccountOwnTradesQuery,
+	PolyAccountOwnTradesResponse
+> = (tx, input, accountId) => getOwnTradesForAccount(tx, accountId, input);
+
+/** Terminal-event counts and flags only; no account data. */
+export function ownTradesExtra(context: {
+	status: AccountReadStatus;
+	data: PolyAccountOwnTradesResponse | null;
+}): Record<string, unknown> {
+	const data = context.data;
+	if (context.status !== "ok" || !data) return {};
+	return {
+		tradesCount: data.trades.length,
+		complete: data.complete,
+		unrecordedOrderCount: data.unrecorded_order_count,
+		hasNextPage: data.next_cursor !== null,
+	};
+}
