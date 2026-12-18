@@ -2040,6 +2040,20 @@ describe("market-maker slate (task.1791071066)", () => {
 			await raised.lane.stop();
 		});
 
+		it("retains a prior cumulative stop at the open cost cap until the new budget passes", () => {
+			const { reading } = riskState();
+			reading.totalLossUsd = 60;
+			const spent = assessMakerLossStop(null, reading, {
+				...LIMITS,
+				lossBudgetUsd: 50,
+			});
+			expect(spent?.reason).toBe("loss_budget_spent");
+			expect(
+				assessMakerLossStop(spent, { ...reading, openCostUsd: 100 }, LIMITS),
+			).toBe(spent);
+			expect(assessMakerLossStop(spent, reading, LIMITS)).toBeNull();
+		});
+
 		it("retains a restored nightly stop across a revised start, missing thresholds and transient caps", () => {
 			const { reading } = riskState();
 			const night = assessMakerLossStop(

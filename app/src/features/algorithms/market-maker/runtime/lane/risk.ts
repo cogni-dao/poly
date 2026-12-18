@@ -225,6 +225,8 @@ export function assessMakerLossStop(
 	limits: MarketMakerRiskLimits,
 ): MakerLossStop | null {
 	const reason = marketMakerRiskStop(reading, limits);
+	// A temporary refusal cannot certify either loss window for release.
+	if (reason === "open_cost_cap") return previous;
 	if (
 		previous?.reason === "loss_budget_spent" &&
 		previous.riskStartMs === limits.canaryStartMs &&
@@ -251,10 +253,8 @@ export function assessMakerLossStop(
 			marketMakerNightStartMs(reading.nightStartMs) >
 				marketMakerNightStartMs(previous.nightStartMs);
 		if (!rolled && !raised) return previous;
-		// Transient refusal cannot certify that the old stop can be cleared.
-		if (reason === "open_cost_cap") return previous;
 	}
-	if (reason === null || reason === "open_cost_cap") return null;
+	if (reason === null) return null;
 	return {
 		reason,
 		riskStartMs: limits.canaryStartMs,
