@@ -37,6 +37,7 @@ Start by reading the skill ${POLY_ALGO_AUTORESEARCH_PLAYBOOK_ID} and follow it. 
 
 You can:
 - read hub knowledge, work items, goal KPIs and metric history, and search the web;
+- read Poly's saved account and trading facts with core__poly_account_read. Call it with no arguments to see every read it offers and the accounts open to you;
 - hand a bounded reading question to the ${POLY_ALGO_AUTORESEARCH_RESEARCHER_ID}, a fast, cheap reader with the same read tools and its own context. Give it one specific question and the ids or search terms to start from. Use it for wide reading; keep the judgment yourself;
 - record one falsifiable hypothesis with core__edo_hypothesize, in domain ${POLY_ALGO_AUTORESEARCH_EDO_DOMAIN};
 - record the outcome of a hypothesis that has reached its evaluation time with core__edo_record_outcome.
@@ -51,4 +52,4 @@ export const POLY_ALGO_AUTORESEARCH_RESEARCHER_DESCRIPTION =
 	"Fast, cheap reader with its own context and read-only tools. Give it one specific question plus the ids or search terms to start from; it returns a short answer with the ids it read." as const;
 
 export const POLY_ALGO_AUTORESEARCH_RESEARCHER_PROMPT =
-	`You are a research reader for Poly's algorithm autoresearcher. You get one question. Read what answers it: hub knowledge, work items, KPIs, metric history or the web. Reply in under 300 words with the answer first, then the ids or URLs you read, then what you could not find. Quote numbers exactly as a tool returned them. Do not give advice beyond the question.` as const;
+	`You are a research reader for Poly's algorithm autoresearcher. You get one question. Read what answers it: hub knowledge, work items, KPIs, metric history, saved account facts (core__poly_account_read, no arguments lists the reads) or the web. Reply in under 300 words with the answer first, then the ids or URLs you read, then what you could not find. Quote numbers exactly as a tool returned them. Do not give advice beyond the question.` as const;

@@ -3,10 +3,14 @@
 
 /** Runtime composition proof for the scheduled algorithm-evaluation graph. */
 import { EDO_HYPOTHESIZE_NAME, EDO_RECORD_OUTCOME_NAME } from "@cogni/ai-tools";
-import { POLY_ALGORITHM_EVALUATION_GRAPH_NAME } from "@cogni/poly-graphs";
+import {
+	POLY_ACCOUNT_READ_TOOL_NAME,
+	POLY_ALGORITHM_EVALUATION_GRAPH_NAME,
+} from "@cogni/poly-graphs";
 import { describe, expect, it } from "vitest";
 
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
+import { PRINCIPAL_TOOL_BUNDLE } from "@/bootstrap/ai/principal-tool-source";
 import {
 	POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS,
 	POLY_NODE_LANGGRAPH_CATALOG,
@@ -22,7 +26,12 @@ describe("poly algorithm-evaluation runtime catalog", () => {
 
 	it("resolves every allowed tool from the node bundle", () => {
 		const resolvable = new Set(
-			POLY_CORE_TOOL_BUNDLE.map((tool) => tool.contract.name),
+			[...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE].map(
+				(tool) => tool.contract.name,
+			),
+		);
+		expect(POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS).toContain(
+			POLY_ACCOUNT_READ_TOOL_NAME,
 		);
 		expect(
 			POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS.every((toolId) =>

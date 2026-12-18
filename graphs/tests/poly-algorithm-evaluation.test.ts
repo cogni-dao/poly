@@ -25,10 +25,15 @@ import {
 	POLY_ALGORITHM_EVALUATION_TOOL_IDS,
 	POLY_ALGORITHM_EVALUATION_WRITE_TOOL_IDS,
 } from "../src/graphs/poly-algorithm-evaluation";
+import { polyAccountReadToolContract } from "../src/tools";
 
-const contracts = new Map(
-	CORE_TOOL_BUNDLE.map((tool) => [tool.contract.name, tool.contract]),
-);
+const contracts = new Map<string, { readonly effect: string }>([
+	...CORE_TOOL_BUNDLE.map(
+		(tool) => [tool.contract.name, tool.contract] as const,
+	),
+	// Poly's own read over the account capability plane.
+	[polyAccountReadToolContract.name, polyAccountReadToolContract],
+]);
 
 describe("poly-algorithm-evaluation program boundary", () => {
 	it("keeps the graph name the node catalog and schedules bind", () => {

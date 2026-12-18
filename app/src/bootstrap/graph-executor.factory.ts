@@ -81,6 +81,7 @@ import {
   packageToolBundle,
   type RunTools,
 } from "@/adapters/server/ai/langgraph";
+import { ACCOUNT_READ_TOOL_BINDINGS } from "@/bootstrap/capabilities/account-read-tool-bindings";
 import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-workspace";
 import { bindScheduleModel } from "@/bootstrap/capabilities/schedule-model";
 import type {
@@ -619,6 +620,7 @@ function createInProcProvider(
   const principalToolSource = createPrincipalToolSource({
     principalId: userId,
     resolveDb: resolveAppDb,
+    accountReadBindings: ACCOUNT_READ_TOOL_BINDINGS,
     baseLog: container.log,
   });
 

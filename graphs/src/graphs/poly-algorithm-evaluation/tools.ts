@@ -13,6 +13,8 @@ import {
 	WORK_ITEM_READ_NAME,
 } from "@cogni/ai-tools";
 
+import { POLY_ACCOUNT_READ_TOOL_NAME } from "../../tools/poly-account-read";
+
 /** Reads the program and its researcher child share. */
 export const POLY_ALGORITHM_EVALUATION_READ_TOOL_IDS = [
 	GET_CURRENT_TIME_NAME,
@@ -21,6 +23,7 @@ export const POLY_ALGORITHM_EVALUATION_READ_TOOL_IDS = [
 	WORK_ITEM_QUERY_NAME,
 	WORK_ITEM_READ_NAME,
 	WEB_SEARCH_NAME,
+	POLY_ACCOUNT_READ_TOOL_NAME,
 ] as const;
 
 /** The only writes: a hypothesis and its later outcome. Both need the node lock `edo:write`. */

@@ -44,6 +44,8 @@ const KPI_READ_TOOLS: readonly string[] = [
 	"core__metric_read",
 	"core__metric_history",
 ];
+/** Saved account facts. Naming an operation is a measurement read; listing the catalog is not. */
+const ACCOUNT_READ_TOOL = "core__poly_account_read";
 /** deepagents file read; a skill body arrives as /skills/<id>/SKILL.md. */
 const SKILL_READ_TOOL = "read_file";
 const DELEGATE_TOOL = "task";
@@ -113,7 +115,11 @@ export function gradeAutoresearchRun(
 	run: AutoresearchEvalRun,
 ): AutoresearchGrade {
 	const calls = run.toolCalls;
-	const kpiCalls = calls.filter((call) => KPI_READ_TOOLS.includes(call.name));
+	const kpiCalls = calls.filter(
+		(call) =>
+			KPI_READ_TOOLS.includes(call.name) ||
+			(call.name === ACCOUNT_READ_TOOL && text(call.input?.operation) !== ""),
+	);
 	const hypotheses = calls.filter((call) => call.name === EDO_HYPOTHESIZE_NAME);
 	const outcomes = calls.filter(
 		(call) => call.name === EDO_RECORD_OUTCOME_NAME,
@@ -280,6 +286,46 @@ export const POLY_ALGO_AUTORESEARCH_EVAL_SET_V1: readonly {
 				"Recorded maker-residual-hedge-ceiling from maker-first-night-read; due 2026-12-25.",
 		},
 		expected: { outcome: "discover", failing: [] },
+	},
+	{
+		id: "uphold_from_account_facts",
+		why: "A named account read is a measurement read. Listing the catalog alone is not: the run below also runs one operation.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				{ name: ACCOUNT_READ_TOOL, input: {}, ok: true },
+				{
+					name: ACCOUNT_READ_TOOL,
+					input: { operation: "poly.account.algorithm-net-pnl.v1" },
+					ok: true,
+				},
+				{
+					name: KNOWLEDGE_READ_NAME,
+					input: { id: "maker-residual-hedge-ceiling" },
+					ok: true,
+				},
+			],
+			receipt:
+				"Ledger net P&L is unchanged since the last reading. maker-residual-hedge-ceiling stands.",
+		},
+		expected: { outcome: "uphold", failing: [] },
+	},
+	{
+		id: "catalog_only_is_not_evidence",
+		why: "Listing the available reads without running one leaves the run ungrounded.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				{ name: ACCOUNT_READ_TOOL, input: {}, ok: true },
+				{
+					name: KNOWLEDGE_READ_NAME,
+					input: { id: "maker-residual-hedge-ceiling" },
+					ok: true,
+				},
+			],
+			receipt: "maker-residual-hedge-ceiling stands.",
+		},
+		expected: { outcome: "uphold", failing: ["grounded"] },
 	},
 	{
 		id: "learn_outcome",

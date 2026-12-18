@@ -27,6 +27,11 @@ import {
   LangGraphInProcProvider,
 } from "@/adapters/server/ai/langgraph/inproc.provider";
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
+import {
+  composeToolSources,
+  createPrincipalToolSource,
+  PRINCIPAL_TOOL_BUNDLE,
+} from "@/bootstrap/ai/principal-tool-source";
 import { POLY_NODE_LANGGRAPH_CATALOG } from "@/bootstrap/ai/node-catalog";
 import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
@@ -35,6 +40,7 @@ import type { GraphRunRequest } from "@/ports";
 const USER = "dfa8570f-d487-4239-b40a-2e39ee4513f9";
 const GRAPH = "poly-algorithm-evaluation";
 const SEARCH = "core__web_search";
+const ACCOUNT_READ = "core__poly_account_read";
 const RUN_MODEL = "gpt-oss-120b";
 const FLASH_MODEL = "deepseek-v4-flash";
 const WRITES = ["core__edo_hypothesize", "core__edo_record_outcome"];
@@ -102,15 +108,24 @@ async function run(options: { locked?: boolean; unattended?: boolean }) {
   const provider = new LangGraphInProcProvider({
     catalog: POLY_NODE_LANGGRAPH_CATALOG,
     completion,
-    tools: createBoundToolSource(
-      POLY_CORE_TOOL_BUNDLE.filter(
-        (bound) =>
-          bound.contract.name === SEARCH ||
-          WRITES.includes(bound.contract.name)
-      ),
-      bindings
+    // Composed exactly as the app composes a run: the principal-scoped account
+    // read in front of the node's core tools.
+    tools: composeToolSources(
+      createPrincipalToolSource({
+        principalId: USER,
+        resolveDb: () => ({}) as never,
+        accountReadBindings: {} as never,
+      }),
+      createBoundToolSource(
+        POLY_CORE_TOOL_BUNDLE.filter(
+          (bound) =>
+            bound.contract.name === SEARCH ||
+            WRITES.includes(bound.contract.name)
+        ),
+        bindings
+      )
     ),
-    toolBundle: [...POLY_CORE_TOOL_BUNDLE],
+    toolBundle: [...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE],
     sourceContext: async () => ({
       nodeId: "poly",
       origin: "https://poly.cognidao.org",
@@ -163,10 +178,12 @@ describe("poly-algorithm-evaluation on the shared provider", () => {
     expect(result.searches).toEqual(["queue position backtester"]);
     expect(result.parent).toHaveLength(2);
     expect(result.parent[0]).toEqual(
-      expect.arrayContaining(["task", SEARCH, ...WRITES])
+      expect.arrayContaining(["task", SEARCH, ACCOUNT_READ, ...WRITES])
     );
     expect(result.child).toHaveLength(2);
     expect(result.child[0]).toContain(SEARCH);
+    // The cheap reader gets the same saved-fact reads as the parent.
+    expect(result.child[0]).toContain(ACCOUNT_READ);
     for (const forbidden of [...WRITES, "task"])
       expect(result.child[0]).not.toContain(forbidden);
   });
