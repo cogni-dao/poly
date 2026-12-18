@@ -17,7 +17,7 @@
  *     byte-identical afterwards (the contract migration drops them in a later release).
  *   - WALLET_GUARD (0094): the released `runAgentWalletGuardConformance` row passes over the real chain (the function exists and exactly the two payout leaf tables carry it),
  *     and the function refuses a bound or stored agent wallet.
- *   - ONE_LIVE_PREDICATE (0093 and the market-delta migration): the 12 delegated SELECT policies (the 11 rewritten by 0093 plus poly_market_delta_rows) call `agent_has_scope()`; no policy, view or function names a legacy table.
+ *   - ONE_LIVE_PREDICATE (0093 and the market-delta migration): delegated policies including the maker state reader call `agent_has_scope()`; no policy, view or function names a legacy table.
  *   - GRANT_CONFORMANCE: `runGrantConformance` passes over `createPostgresAgentGrantsStore` on the service role.
  *   - POLY_314_PURGE: on a database holding the reverted poly#314 leftovers (the three real #314 migrations, applied on top of the real chain through 0091),
  *     0092 purges exactly those objects, creates the package tables and seed, deletes no other row and leaves `user_bindings` writable; a partial shape is not purged.
@@ -673,7 +673,32 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 		});
 	}, 60_000);
 
-	it("rewrites the delegated SELECT policies onto agent_has_scope (the 11 of 0093 plus poly_market_delta_rows from the market-delta migration, plus the story.5037 grant-only write policies of 0109) and leaves none naming a legacy table", async () => {
+	it("preserves an existing spent row and forced RLS, rejecting drift on migration replay", async () => {
+		await fixture(fullTemplate, async ({ app, service }) => {
+			const ddl = await readFile(
+				path.join(migrations, "0127_maker_recovery.sql"),
+				"utf8",
+			);
+			await service`insert into poly_maker_runtime_state (billing_account_id,environment,algorithm_id,
+				condition_id,control_revision,config_hash,planner_digest,phase,expires_at)
+				values ('other','local','maker','game',1,'config','planner','spent',now()+interval '1 hour')`;
+			await app.unsafe(ddl);
+			expect(await service`select phase from poly_maker_runtime_state`).toEqual(
+				[{ phase: "spent" }],
+			);
+			expect(await app`select phase from poly_maker_runtime_state`).toEqual([]);
+			await app`alter table poly_maker_runtime_state alter column updated_at drop default`;
+			await expect(app.unsafe(ddl)).rejects.toThrow(
+				"incompatible maker recovery schema",
+			);
+			await app`alter table poly_maker_runtime_state alter column updated_at set default now(), alter column control_revision drop not null`;
+			await expect(app.unsafe(ddl)).rejects.toThrow(
+				"incompatible maker recovery schema",
+			);
+		});
+	});
+
+	it("keeps the complete delegated policy inventory on agent_has_scope with no legacy table references", async () => {
 		await fixture(fullTemplate, async ({ service }) => {
 			const policies =
 				await service`SELECT tablename, policyname FROM pg_policies WHERE qual LIKE '%agent_has_scope%' ORDER BY tablename, policyname`;
@@ -732,6 +757,10 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 				{
 					tablename: "poly_maker_quant_telemetry",
 					policyname: "poly_maker_quant_telemetry_read",
+				},
+				{
+					tablename: "poly_maker_runtime_state",
+					policyname: "poly_maker_runtime_state_read",
 				},
 				{
 					tablename: "poly_market_delta_rows",

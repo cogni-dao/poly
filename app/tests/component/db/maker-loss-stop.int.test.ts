@@ -57,6 +57,9 @@ it("recovers a lost stop receipt without a rewrite and refuses stale clears", as
 		);
 		const current = await read();
 		expect(current.lossStop).toEqual(stop);
+		await expect(
+			store.changeLossStop(current, null, stop, 2, "new"),
+		).rejects.toThrow("fenced");
 		const cumulative = {
 			...stop,
 			reason: "loss_budget_spent" as const,

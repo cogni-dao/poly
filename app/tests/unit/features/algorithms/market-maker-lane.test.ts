@@ -13,7 +13,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { MarketMakerPlannerConfigSchema } from "@cogni/poly-node-contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	classifyGammaMarketLifecycle,
 	parseGammaMarketGames,
@@ -1110,6 +1110,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		startLive?: boolean;
 		risk?: MarketMakerRiskLimits;
 		readRisk?: () => Promise<MarketMakerRiskReading>;
+		lossStops?: Parameters<typeof startMarketMakerLane>[0]["lossStops"];
 		market?:
 			| typeof LANE.market
 			| { kind: "live_soccer_then_nba" }
@@ -1199,6 +1200,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				...(opts.risk ? { risk: opts.risk } : {}),
 			},
 			...(opts.readRisk ? { readRisk: opts.readRisk } : {}),
+			...(opts.lossStops ? { lossStops: opts.lossStops } : {}),
 			listGameMarkets: async () =>
 				candidates.map((m) => withNormalizedLifecycle(m, nowRef.ms)),
 			listUniverse: async () => {
@@ -1964,6 +1966,51 @@ describe("market-maker slate (task.1791071066)", () => {
 				},
 			};
 		}
+
+		it("keeps the stop on restart even after three unreadable ticks and retries a failed re-trip", async () => {
+			const r = riskState();
+			const initial = assessMakerLossStop(
+				null,
+				{ ...r.reading, nightLossUsd: 30 },
+				LIMITS,
+			);
+			if (!initial) throw new Error("expected stop");
+			const change = vi
+				.fn()
+				.mockRejectedValueOnce(new Error("timeout"))
+				.mockResolvedValue(undefined);
+			const boot = (limit: number) =>
+				slateLane({
+					maxMarkets: 1,
+					live: games.slice(0, 1),
+					risk: { ...LIMITS, nightLossStopUsd: limit },
+					readRisk: r.readRisk,
+					lossStops: { initial, change },
+				});
+			r.fails.value = true;
+			const lane = boot(30);
+			await lane.prepare();
+			await lane.run();
+			await lane.run();
+			r.fails.value = false;
+			await lane.run();
+			expect(lane.phase("risk_stop").at(-1)?.reason).toBe("night_loss_stop");
+			expect(change).not.toHaveBeenCalled();
+			await lane.lane.stop();
+			r.reading.nightLossUsd = 42;
+			const raised = boot(40);
+			await raised.prepare();
+			r.reading.nightLossUsd = 0;
+			await raised.run();
+			expect(change).toHaveBeenCalledTimes(2);
+			expect(change.mock.calls[0]).toEqual([
+				initial,
+				{ ...initial, nightLossStopUsd: 40 },
+			]);
+			expect(change.mock.calls[1]).toEqual(change.mock.calls[0]);
+			expect(raised.started).toEqual([]);
+			await raised.lane.stop();
+		});
 
 		it("retains a restored nightly stop across a revised start, missing thresholds and transient caps", () => {
 			const { reading } = riskState();

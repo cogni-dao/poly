@@ -19,13 +19,13 @@ function controlTimestamp(value: string | Date): Date {
 	return date;
 }
 
-type PendingRead<T> = Promise<T> & {
+type PendingOperation<T> = Promise<T> & {
 	cancel?: () => unknown;
 	state?: { pid?: number | null } | null;
 	active?: boolean;
 };
 
-function isActiveBackendQuery(pending: PendingRead<unknown>): boolean {
+function isActiveBackendQuery(pending: PendingOperation<unknown>): boolean {
 	// postgres@3.4.9 sets q.state and q.active = true only inside execute() for the active
 	// backend query. Cancelling while connecting (state unset) strands sockets in
 	// queues.connecting until max_lifetime; cancelling pipelined sent queries (active false)
@@ -33,7 +33,7 @@ function isActiveBackendQuery(pending: PendingRead<unknown>): boolean {
 	return Boolean(pending.state && pending.active);
 }
 
-function readTimeoutError(): Error & { code: string } {
+function operationTimeoutError(): Error & { code: string } {
 	return Object.assign(new Error("canceling statement due to user request"), {
 		code: "57014",
 	});
@@ -41,13 +41,13 @@ function readTimeoutError(): Error & { code: string } {
 
 /** Service-role runtime port. Account API writes use the authorized tenant transaction. */
 export function createMakerControlStore(db: Database, readDb: Database = db) {
-	const inFlight = new Map<string, PendingRead<unknown>>();
+	const inFlight = new Map<string, PendingOperation<unknown>>();
 
-	const runBoundedRead = async <T>(
+	const runBoundedOperation = async <T>(
 		key: string,
-		start: () => PendingRead<T>,
+		start: () => PendingOperation<T>,
 	): Promise<T> => {
-		let pending = inFlight.get(key) as PendingRead<T> | undefined;
+		let pending = inFlight.get(key) as PendingOperation<T> | undefined;
 		if (!pending) {
 			pending = start();
 			inFlight.set(key, pending);
@@ -69,7 +69,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 					if (inFlight.get(key) === pending) inFlight.delete(key);
 					void Promise.resolve(pending.cancel?.()).catch(() => {});
 				}
-				reject(readTimeoutError());
+				reject(operationTimeoutError());
 			}, MAKER_CONTROL_READ_TIMEOUT_MS);
 		});
 		try {
@@ -85,10 +85,10 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			environment: string,
 			algorithmId: string,
 		) {
-			const rows = await runBoundedRead(
+			const rows = await runBoundedOperation(
 				`getControl:${JSON.stringify([billingAccountId, environment, algorithmId])}`,
 				() =>
-					readDb.$client`select desired_enabled, revision from poly_algorithm_controls where billing_account_id = ${billingAccountId} and environment = ${environment} and algorithm_id = ${algorithmId}` as unknown as PendingRead<
+					readDb.$client`select desired_enabled, revision from poly_algorithm_controls where billing_account_id = ${billingAccountId} and environment = ${environment} and algorithm_id = ${algorithmId}` as unknown as PendingOperation<
 						Array<{ desired_enabled: number; revision: number }>
 					>,
 			);
@@ -102,7 +102,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 		async listMakerControls(
 			environment: string,
 		): Promise<MakerControlRecord[]> {
-			const rows = await runBoundedRead(
+			const rows = await runBoundedOperation(
 				`listMakerControls:${environment}`,
 				() =>
 					readDb.$client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.config, c.risk_start, c.updated_at,
@@ -112,7 +112,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
           ) end as loss_stop
           from poly_algorithm_controls c left join poly_algorithm_observations o
             using (billing_account_id, environment, algorithm_id)
-          where c.algorithm_id = 'poly.market-maker.two-sided' and c.environment = ${environment} order by c.updated_at desc limit 101` as unknown as PendingRead<
+          where c.algorithm_id = 'poly.market-maker.two-sided' and c.environment = ${environment} order by c.updated_at desc limit 101` as unknown as PendingOperation<
 						unknown[]
 					>,
 			);
@@ -150,12 +150,32 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			leaderEpoch: number,
 			buildSha: string,
 		) {
-			const rows =
-				await db.execute(sql`insert into poly_algorithm_observations as o
+			const started = performance.now();
+			// Include both sides of the transition. A timed-out caller may only
+			// rejoin its own write while the database resolves the transaction.
+			const key = JSON.stringify([
+				"lossStop",
+				control.billingAccountId,
+				control.environment,
+				control.algorithmId,
+				control.revision,
+				previous,
+				next,
+			]);
+			await runBoundedOperation(key, () =>
+				db.transaction(async (tx) => {
+					// Reject queued work after a busy writer recovers. No external
+					// calls or retry sleeps while holding the service connection.
+					if (performance.now() - started >= MAKER_CONTROL_READ_TIMEOUT_MS)
+						throw new Error("maker_loss_stop_timeout");
+					await tx.execute(sql`set local lock_timeout = '1s'`);
+					await tx.execute(sql`set local statement_timeout = '2500ms'`);
+					const rows =
+						await tx.execute(sql`insert into poly_algorithm_observations as o
         (billing_account_id,environment,algorithm_id,observed_revision,leader_epoch,build_sha,stop_status,observed_at,
          halt_reason,halt_revision,halt_risk_start_ms,halt_loss_budget_usd,halt_night_start_ms,halt_night_loss_stop_usd)
         select billing_account_id,environment,algorithm_id,revision,${leaderEpoch},${buildSha},'UNCONFIRMED',now(),
-          ${next?.reason ?? null},${next ? control.revision : null},${next?.riskStartMs ?? null},
+          ${next?.reason ?? null},${control.revision},${next?.riskStartMs ?? null},
           ${next?.lossBudgetUsd ?? null},${next?.nightStartMs ?? null},${next?.nightLossStopUsd ?? null}
         from poly_algorithm_controls
         where billing_account_id=${control.billingAccountId} and environment=${control.environment}
@@ -170,19 +190,21 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
           is not distinct from (${previous?.reason ?? null}::text,${previous?.riskStartMs ?? null}::bigint,
             ${previous?.lossBudgetUsd ?? null}::float8,${previous?.nightStartMs ?? null}::bigint,${previous?.nightLossStopUsd ?? null}::float8)
         returning 1`);
-			if (rows.length) return;
-			// A lost acknowledgment can make an exact retry fail the prior-value
-			// comparison. Verify on the writer, without issuing a second update.
-			const confirmed =
-				await db.execute(sql`select 1 from poly_algorithm_controls c
+					if (rows.length) return;
+					// A lost acknowledgment can make an exact retry fail the prior-value
+					// comparison. Verify on the writer, without issuing a second update.
+					const confirmed =
+						await tx.execute(sql`select 1 from poly_algorithm_controls c
           join poly_algorithm_observations o using (billing_account_id,environment,algorithm_id)
           where c.billing_account_id=${control.billingAccountId} and c.environment=${control.environment}
             and c.algorithm_id=${control.algorithmId} and c.revision=${control.revision}
-            and o.observed_revision <= c.revision
+            and o.observed_revision <= c.revision and o.halt_revision = c.revision
             and (o.halt_reason,o.halt_risk_start_ms,o.halt_loss_budget_usd,o.halt_night_start_ms,o.halt_night_loss_stop_usd)
             is not distinct from (${next?.reason ?? null}::text,${next?.riskStartMs ?? null}::bigint,
               ${next?.lossBudgetUsd ?? null}::float8,${next?.nightStartMs ?? null}::bigint,${next?.nightLossStopUsd ?? null}::float8)`);
-			if (!confirmed.length) throw new Error("maker_loss_stop_fenced");
+					if (!confirmed.length) throw new Error("maker_loss_stop_fenced");
+				}),
+			);
 		},
 		async setObservation(
 			key: MakerControlKey,

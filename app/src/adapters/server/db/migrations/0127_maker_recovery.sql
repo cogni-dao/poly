@@ -49,11 +49,23 @@ BEGIN
       'entered_at_ms:bigint', 'spent_until_ms:bigint', 'rank_strikes:integer',
       'over_checks:integer', 'last_fill_at_by_token:jsonb',
       'expires_at:timestamp with time zone', 'updated_at:timestamp with time zone'
-    ] OR NOT EXISTS (
+    ] OR EXISTS (
+      SELECT 1 FROM pg_attribute a LEFT JOIN pg_attrdef d
+        ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+      WHERE a.attrelid = state AND a.attnum > 0 AND NOT a.attisdropped AND (
+        a.attnotnull <> (a.attname IN ('billing_account_id','environment','algorithm_id',
+          'condition_id','control_revision','config_hash','planner_digest','phase',
+          'requires_live_period','rank_strikes','over_checks','expires_at','updated_at'))
+        OR pg_get_expr(d.adbin, d.adrelid) IS DISTINCT FROM CASE
+          WHEN a.attname = 'requires_live_period' THEN 'false'
+          WHEN a.attname IN ('rank_strikes','over_checks') THEN '0'
+          WHEN a.attname = 'updated_at' THEN 'now()' END
+      )
+    ) OR NOT EXISTS (
       SELECT 1 FROM pg_constraint WHERE conrelid = state AND contype = 'p'
         AND conkey = ARRAY[1,2,3,4]::smallint[]
     ) OR (SELECT count(*) FROM pg_attribute
-      WHERE attrelid = 'poly_algorithm_observations'::regclass AND NOT attisdropped AND NOT attnotnull
+      WHERE attrelid = 'poly_algorithm_observations'::regclass AND NOT attisdropped AND NOT attnotnull AND NOT atthasdef
         AND (attname, atttypid) IN (
           ('halt_reason', 'text'::regtype), ('halt_revision', 'integer'::regtype),
           ('halt_night_start_ms', 'bigint'::regtype), ('halt_risk_start_ms', 'bigint'::regtype),
