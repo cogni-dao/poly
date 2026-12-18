@@ -3,7 +3,7 @@
 
 import type { Database } from "@cogni/db-client";
 import { sql } from "drizzle-orm";
-import type { MakerEntryScope, WriteMakerEntry } from "@/ports";
+import type { MakerEntry, MakerEntryScope, WriteMakerEntry } from "@/ports";
 
 /** Local deadlines also cover table locks and concurrent insert conflicts.
  * Keep polling off this path. One guarded upsert per lifecycle change. */
@@ -80,4 +80,66 @@ export function makerEntryWriter(
 					? "unchanged"
 					: false;
 		});
+}
+
+/** Only this exact policy and venue may inherit admission. Old trial rows
+ * cannot match the versioned config hash. Limit the boot read without changing the pool. */
+export async function readMakerEntries(
+	db: Database,
+	scope: MakerEntryScope,
+	revision: number,
+): Promise<MakerEntry[]> {
+	const rows = await db.transaction(async (tx) => {
+		await tx.execute(sql`select set_config('statement_timeout','2500ms',true)`);
+		return tx.execute(sql`
+ select condition_id,phase,event_id,event_slug,sport_tag,requires_live_period,
+ start_ms,end_ms,tokens,armed_at_ms,entered_at_ms,extract(epoch from expires_at)*1000 expiry
+ from poly_maker_runtime_state
+ where billing_account_id=${scope.billingAccountId} and environment=${scope.environment}
+ and algorithm_id=${scope.algorithmId} and control_revision=${revision}
+ and config_hash=${scope.configHash} and planner_digest=${scope.plannerDigest}
+ and expires_at>now() and phase in ('active','armed','spent','entering')
+ and armed_at_ms > 0 and armed_at_ms <= extract(epoch from now())*1000
+ and (phase <> 'active' or (entered_at_ms>=armed_at_ms and entered_at_ms<=extract(epoch from now())*1000))
+ order by case phase when 'active' then 0 when 'armed' then 1 else 2 end,
+ entered_at_ms desc nulls last, start_ms, condition_id limit 200`);
+	});
+	return rows.flatMap((row) => {
+		const tokens = row.tokens;
+		if (
+			!row.condition_id ||
+			!row.event_id ||
+			!row.event_slug ||
+			!row.start_ms ||
+			!row.end_ms ||
+			!Array.isArray(tokens) ||
+			tokens.length !== 2 ||
+			!tokens.every(
+				(t) =>
+					typeof t?.tokenId === "string" &&
+					t.tokenId &&
+					typeof t.outcome === "string",
+			) ||
+			tokens[0].tokenId === tokens[1].tokenId
+		)
+			return [];
+		return [
+			{
+				conditionId: String(row.condition_id),
+				revision,
+				phase: row.phase as MakerEntry["phase"],
+				eventId: String(row.event_id),
+				eventSlug: String(row.event_slug),
+				sport: String(row.sport_tag),
+				requiresLivePeriod: row.requires_live_period === true,
+				startMs: Number(row.start_ms),
+				endMs: Number(row.end_ms),
+				tokens,
+				armedAtMs: Number(row.armed_at_ms),
+				enteredAtMs:
+					row.entered_at_ms === null ? null : Number(row.entered_at_ms),
+				expiresAtMs: Number(row.expiry),
+			},
+		];
+	});
 }

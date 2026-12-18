@@ -58,6 +58,7 @@ import {
 	selectLiveNbaMoneyline,
 	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
+import type { MakerEntry } from "@/ports";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
 const gamma = JSON.parse(
@@ -1100,6 +1101,9 @@ describe("market-maker slate (task.1791071066)", () => {
 
 	/** A slate lane over fake ports; every knob a review finding needs. */
 	function slateLane(opts: {
+		restored?: MakerEntry | MakerEntry[];
+		refresh?: (id: string) => Promise<void>;
+		observationSlots?: number;
 		maxMarkets: number;
 		live: readonly MarketMakerGameMarket[];
 		listFails?: { value: boolean };
@@ -1183,6 +1187,26 @@ describe("market-maker slate (task.1791071066)", () => {
 			},
 		};
 		const lane = startMarketMakerLane({
+			...(opts.restored
+				? {
+						restoreEntries: Array.isArray(opts.restored)
+							? opts.restored
+							: [opts.restored],
+						entryJournal: {
+							revision: () => 1,
+							buildSha: "build",
+							scope: {
+								billingAccountId: LANE.billingAccountId,
+								environment: "candidate-a",
+								algorithmId: "poly.market-maker.two-sided",
+								configHash: "policy",
+								plannerDigest: "planner",
+							},
+							write: async () => "written" as const,
+						},
+					}
+				: {}),
+
 			lane: {
 				...LANE,
 				market: opts.market ?? {
@@ -1193,7 +1217,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				maxMarkets: opts.maxMarkets,
 				config: {
 					...DEFAULT_MARKET_MAKER_CONFIG,
-					observationSlots: opts.maxMarkets,
+					observationSlots: opts.observationSlots ?? opts.maxMarkets,
 				},
 				...(opts.risk ? { risk: opts.risk } : {}),
 			},
@@ -1273,13 +1297,14 @@ describe("market-maker slate (task.1791071066)", () => {
 						return () => callbacks.delete(assignment.conditionId);
 					},
 					stop() {},
-					refresh: async () => {},
+					refresh: async () => opts.refresh?.(assignment.conditionId),
 					bookQuality: () => scenario.bookQuality,
 				};
 			},
 			startJob: (assignment, _facts, initialBatch) => {
 				started.push(assignment.conditionId);
-				if (initialBatch) fences.push(() => initialBatch.allowsDispatch());
+				if (initialBatch)
+					fences.push(() => required(initialBatch).allowsDispatch());
 				return {
 					state: () => (scenario.jobStopped ? "stopped" : "resting"),
 					stop: async () => {
@@ -1398,6 +1423,221 @@ describe("market-maker slate (task.1791071066)", () => {
 		},
 	);
 
+	it.each(["armed", "active", "entering", "spent", "wrong event"] as const)(
+		"rechecks a restored %s game before allowing execution",
+		async (phase) => {
+			const conditionId = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: {
+					conditionId,
+					revision: 1,
+					phase: phase === "wrong event" ? "active" : phase,
+					eventId: phase === "wrong event" ? "other" : `event-${conditionId}`,
+					eventSlug: "soccer-team0-other0-2026-12-11",
+					sport: "soccer",
+					requiresLivePeriod: true,
+					startMs: SLATE_NOW + 120000,
+					endMs: SLATE_NOW + 7200000,
+					tokens: [
+						{ tokenId: TOKEN_A, outcome: "A" },
+						{ tokenId: TOKEN_B, outcome: "B" },
+					],
+					armedAtMs: SLATE_NOW - 10000,
+					enteredAtMs: phase === "armed" ? null : SLATE_NOW - 1000,
+					expiresAtMs: SLATE_NOW + 7200000,
+				},
+			});
+			await h.lane.recoveryReady;
+			expect(h.started).toEqual([]);
+			expect(h.lane.recoveryMarkets().has(conditionId)).toBe(
+				phase === "active",
+			);
+			await h.prepare();
+			// A restored armed game first read live missed its transition: cold refusal.
+			expect(h.started).toEqual(phase === "active" ? [conditionId] : []);
+			expect(h.fences).toHaveLength(0);
+			await h.lane.stop("handover");
+		},
+	);
+	it("refuses a restored armed game first read live with a missing book, even after books recover", async () => {
+		const conditionId = required(games[0]).conditionId;
+		const h = slateLane({
+			maxMarkets: 1,
+			live: games.slice(0, 1),
+			startLive: true,
+			restored: {
+				conditionId,
+				revision: 1,
+				phase: "armed",
+				eventId: `event-${conditionId}`,
+				eventSlug: "soccer-team0-other0-2026-12-11",
+				sport: "soccer",
+				requiresLivePeriod: true,
+				startMs: SLATE_NOW + 120000,
+				endMs: SLATE_NOW + 7200000,
+				tokens: [
+					{ tokenId: TOKEN_A, outcome: "A" },
+					{ tokenId: TOKEN_B, outcome: "B" },
+				],
+				armedAtMs: SLATE_NOW - 10000,
+				enteredAtMs: null,
+				expiresAtMs: SLATE_NOW + 7200000,
+			},
+		});
+		h.scenario.book = "disconnected";
+		await h.lane.recoveryReady;
+		h.scenario.book = "fresh";
+		await h.prepare();
+		await h.poll();
+		expect(h.started).toEqual([]);
+		expect(h.fences).toHaveLength(0);
+		await h.lane.stop("handover");
+	});
+	it("refuses a restored armed non-period-gated game first read after start with no period", async () => {
+		const conditionId = required(games[0]).conditionId;
+		const h = slateLane({
+			maxMarkets: 1,
+			live: games.slice(0, 1),
+			startLive: true,
+			restored: {
+				conditionId,
+				revision: 1,
+				phase: "armed",
+				eventId: `event-${conditionId}`,
+				eventSlug: "soccer-team0-other0-2026-12-11",
+				sport: "cs2",
+				requiresLivePeriod: false,
+				startMs: SLATE_NOW - 300000,
+				endMs: SLATE_NOW + 7200000,
+				tokens: [
+					{ tokenId: TOKEN_A, outcome: "A" },
+					{ tokenId: TOKEN_B, outcome: "B" },
+				],
+				armedAtMs: SLATE_NOW - 600000,
+				enteredAtMs: null,
+				expiresAtMs: SLATE_NOW + 7200000,
+			},
+		});
+		const market = required(h.candidates[0]) as {
+			sportTag: string;
+			requiresLivePeriod?: boolean;
+			state: { period: string | null; startedAt?: string };
+		};
+		market.sportTag = "cs2";
+		market.requiresLivePeriod = false;
+		market.state.period = null;
+		market.state.startedAt = new Date(SLATE_NOW - 300000).toISOString();
+		await h.lane.recoveryReady;
+		await h.lane.setExecution(true);
+		await h.poll();
+		expect(h.started).toEqual([]);
+		expect(h.fences).toHaveLength(0);
+		await h.lane.stop("handover");
+	});
+	it("admits a restored armed game only after this process reads it pregame", async () => {
+		const conditionId = required(games[0]).conditionId;
+		const h = slateLane({
+			maxMarkets: 1,
+			live: games.slice(0, 1),
+			restored: {
+				conditionId,
+				revision: 1,
+				phase: "armed",
+				eventId: `event-${conditionId}`,
+				eventSlug: "soccer-team0-other0-2026-12-11",
+				sport: "soccer",
+				requiresLivePeriod: true,
+				startMs: SLATE_NOW + 120000,
+				endMs: SLATE_NOW + 7200000,
+				tokens: [
+					{ tokenId: TOKEN_A, outcome: "A" },
+					{ tokenId: TOKEN_B, outcome: "B" },
+				],
+				armedAtMs: SLATE_NOW - 10000,
+				enteredAtMs: null,
+				expiresAtMs: SLATE_NOW + 7200000,
+			},
+		});
+		await h.lane.recoveryReady;
+		expect(h.started).toEqual([]);
+		await h.begin();
+		expect(h.started).toEqual([conditionId]);
+		await h.lane.stop("handover");
+	});
+	function activeRecords() {
+		const live = games.slice(0, 3);
+		const restored = live.map(
+			({ conditionId }, i): MakerEntry => ({
+				conditionId,
+				revision: 1,
+				phase: "active",
+				eventId: i === 0 ? "stale" : `event-${conditionId}`,
+				eventSlug: `soccer-team${i}-other${i}-2026-12-11`,
+				sport: "soccer",
+				requiresLivePeriod: true,
+				startMs: SLATE_NOW + 120000,
+				endMs: SLATE_NOW + 7200000,
+				tokens: [
+					{ tokenId: TOKEN_A, outcome: "A" },
+					{ tokenId: TOKEN_B, outcome: "B" },
+				],
+				armedAtMs: SLATE_NOW - 10000,
+				enteredAtMs: SLATE_NOW - 1000 - i,
+				expiresAtMs: SLATE_NOW + 7200000,
+			}),
+		);
+		return { live, restored };
+	}
+	it("does not extend the first opening while a sibling refresh is pending", async () => {
+		const { live, restored } = activeRecords();
+		let release = () => {};
+		const slow = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const h = slateLane({
+			maxMarkets: 2,
+			live,
+			startLive: true,
+			restored: restored
+				.slice(1)
+				.map((e) => ({ ...e, phase: "armed", enteredAtMs: null })),
+			refresh: async (id) => {
+				if (id === required(live[2]).conditionId) await slow;
+			},
+		});
+		await tick();
+		for (let i = 0; i < 4; i++) {
+			h.nowRef.ms += 10000;
+			await h.poll();
+		}
+		release();
+		await h.prepare();
+		expect(h.fences.some((allowed) => allowed())).toBe(false);
+		await h.lane.stop("handover");
+	});
+	it.each([1, 3])(
+		"refills %i observation slots after a rejected game",
+		async (observationSlots) => {
+			const { live, restored } = activeRecords();
+			const h = slateLane({
+				maxMarkets: 1,
+				observationSlots,
+				live,
+				startLive: true,
+				restored,
+			});
+			await h.lane.recoveryReady;
+			expect([...h.lane.recoveryMarkets().keys()]).toEqual([
+				required(live[1]).conditionId,
+			]);
+			await h.prepare();
+			expect(h.started).toEqual([required(live[1]).conditionId]);
+			await h.lane.stop("handover");
+		},
+	);
 	it("refuses a first-seen live soccer snapshot after restart", async () => {
 		const h = slateLane({
 			maxMarkets: 1,
@@ -2738,7 +2978,9 @@ function allSportsHarness(opts: {
 		},
 		startJob: (assignment, _facts, initialBatch) => {
 			started.push(assignment.conditionId);
-			fences.set(assignment.conditionId, () => initialBatch.allowsDispatch());
+			fences.set(assignment.conditionId, () =>
+				required(initialBatch).allowsDispatch(),
+			);
 			return { state: () => "resting", stop: async () => {} };
 		},
 		captureExecution: () => () => true,
@@ -3241,7 +3483,9 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 					id: assignment.conditionId,
 					requiresLivePeriod: assignment.requiresLivePeriod,
 				});
-				fences.set(assignment.conditionId, () => initialBatch.allowsDispatch());
+				fences.set(assignment.conditionId, () =>
+					required(initialBatch).allowsDispatch(),
+				);
 				return { state: () => "resting", stop: async () => {} };
 			},
 			captureExecution: () => () => true,
@@ -3420,7 +3664,7 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 			},
 			startJob: (assignment, _facts, initialBatch) => {
 				started.push(assignment.conditionId);
-				admittedFence = () => initialBatch.allowsDispatch();
+				admittedFence = () => required(initialBatch).allowsDispatch();
 				return { state: () => "resting", stop: async () => {} };
 			},
 			captureExecution: () => () => true,
@@ -4493,7 +4737,9 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 			},
 			startJob: (assignment, _facts, initialBatch) => {
 				started.push(assignment.conditionId);
-				fences.set(assignment.conditionId, () => initialBatch.allowsDispatch());
+				fences.set(assignment.conditionId, () =>
+					required(initialBatch).allowsDispatch(),
+				);
 				return { state: () => "resting", stop: async () => {} };
 			},
 			captureExecution: () => () => true,

@@ -83,6 +83,8 @@ function decision(
 
 function harness(options: {
 	decide: (input: QuoteDecisionInput) => QuoteDecision;
+	adoptRestingOrders?: ReadonlySet<string>;
+	isMakerOrderSettled?: (args: { order_id: string }) => Promise<boolean>;
 	initialBatch?: {
 		allowsDispatch(): boolean;
 		committed?: Promise<boolean>;
@@ -258,6 +260,9 @@ function harness(options: {
 		marketExposure: async () => [],
 	} as unknown as TenantOrderLedger;
 	const ledger = {
+		...(options.isMakerOrderSettled
+			? { isMakerOrderSettled: options.isMakerOrderSettled }
+			: {}),
 		forTenant: () => tenant,
 		insertQuotePending,
 		markOrderId: async (params: { receipt: OrderReceipt }) => {
@@ -371,6 +376,16 @@ function harness(options: {
 	const inputs: QuoteDecisionInput[] = [];
 	const timers: Array<() => void> = [];
 	const session = startQuoteSession({
+		...(options.adoptRestingOrders
+			? {
+					adoptRestingOrders: new Map(
+						[...options.adoptRestingOrders].map((id) => [
+							id,
+							{ clientOrderId: `coid-${id}`, tokenId: id, createdAtMs: 999990 },
+						]),
+					),
+				}
+			: {}),
 		sessionId: "session-1",
 		tenant: { billing_account_id: "billing-1", created_by_user_id: "user-1" },
 		targetId: TARGET,
@@ -429,6 +444,169 @@ function harness(options: {
 }
 
 describe("quote session", () => {
+	it.each([A, B])(
+		"withdraws retained orders if the ledger lookup for %s fails",
+		async (failed) => {
+			const h = harness({
+				executionMode: "live",
+				adoptRestingOrders: new Set([A, B]),
+				findOpen: async (token) => {
+					if (token === failed) throw new Error("ledger down");
+					return [];
+				},
+				decide: () => decision({ signature: "hold", orders: [] }),
+			});
+			await h.session.idle();
+			expect(h.log.filter((x) => x.startsWith("cancel:"))).toEqual([
+				`cancel:${A}`,
+				`cancel:${B}`,
+			]);
+			expect(h.inputs).toHaveLength(0);
+			expect(h.intents).toHaveLength(0);
+			await h.session.stop("handover");
+		},
+	);
+	it.each([A, B])(
+		"withdraws both matched IDs when retained token %s cannot be read",
+		async (missing) => {
+			const h = harness({
+				executionMode: "live",
+				adoptRestingOrders: new Set([A, B]),
+				openRows: [A, B].map((token) => ({
+					client_order_id: `coid-${token}`,
+					order_id: token,
+					fill_id: `prior:${token}:0:1`,
+					token_id: token,
+					mode: "live" as const,
+					status: "open" as const,
+					billing_account_id: "billing-1",
+					target_id: TARGET,
+					market_id: MARKET,
+					created_at: new Date(999990),
+					quote_level: 0,
+					limit_price: 0.47,
+					size_usdc: 2.35,
+				})),
+				getOrder: async (id) => {
+					if (id === missing) throw new Error("receipt unavailable");
+					return {
+						found: {
+							order_id: id,
+							status: "open",
+							filled_size_usdc: 0,
+						} as OrderReceipt,
+					};
+				},
+				decide: () => decision({ signature: "hold", orders: [] }),
+			});
+			await h.session.idle();
+			expect(h.log.filter((x) => x.startsWith("cancel:"))).toEqual([
+				`cancel:${missing}`,
+				`cancel:${missing === A ? B : A}`,
+			]);
+			expect(h.inputs).toHaveLength(0);
+			expect(h.intents).toHaveLength(0);
+			await h.session.stop("handover");
+		},
+	);
+	it("rechecks inventory after durable settlement even if getOrder stays absent", async () => {
+		let settled = false;
+		const reads: string[] = [];
+		const h = harness({
+			executionMode: "live",
+			adoptRestingOrders: new Set(["old"]),
+			getOrder: async () => ({ status: "not_found" }),
+			isMakerOrderSettled: async ({ order_id }) => {
+				reads.push(order_id);
+				return settled && order_id === "old";
+			},
+			refreshAccount: async () => {
+				reads.push("inventory");
+			},
+			decide: () => decision({ signature: "resume", orders: [] }),
+		});
+		await h.session.idle();
+		expect(h.inputs).toHaveLength(0);
+		settled = true;
+		h.tick(1100);
+		h.session.wake({ reason: "resync", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(reads.slice(-2)).toEqual(["old", "inventory"]);
+		expect(h.inputs).toHaveLength(1);
+		await h.session.stop();
+	});
+	it.each(["handover", "off", "missing", "partial", "inventory"])(
+		"checks inherited venue identity before a new send and honors %s",
+		async (kind) => {
+			const h = harness({
+				executionMode: "live",
+				adoptRestingOrders: new Set(["old"]),
+				openRows: [
+					{
+						client_order_id: "coid",
+						order_id: "old",
+						fill_id: "prior:1001:0:1",
+						token_id: A,
+						mode: "live",
+						status: "open",
+						billing_account_id: "billing-1",
+						target_id: TARGET,
+						market_id: MARKET,
+						created_at: new Date(999990),
+						quote_level: 0,
+						limit_price: 0.47,
+						size_usdc: 2.35,
+					},
+				],
+				refreshAccount: async () => {
+					if (kind === "inventory") throw new Error("inventory unavailable");
+				},
+				isMakerOrderSettled: async () => false,
+				getOrder: async () =>
+					kind === "missing"
+						? { status: "not_found" }
+						: {
+								found: {
+									order_id: "old",
+									status: kind === "partial" ? "partial" : "open",
+									filled_size_usdc: kind === "partial" ? 0.94 : 0,
+									...(kind === "partial"
+										? {
+												total_shares: 2,
+												fill_price: 0.47,
+												attributes: {
+													realizedFillSource: "clob_associated_trades",
+												},
+											}
+										: {}),
+								} as OrderReceipt,
+							},
+				decide: () => decision({ signature: "hold", orders: [quote(A, 0.47)] }),
+			});
+			await h.session.idle();
+			expect(h.intents).toHaveLength(0);
+			if (kind === "partial") {
+				expect(h.inputs).toHaveLength(0);
+				expect(h.updateStatusCalls[0]).toMatchObject({
+					order_id: "old",
+					total_shares: 2,
+					filled_size_usdc: 0.94,
+				});
+				expect(h.log).toContain("cancel:old");
+			} else if (kind === "missing" || kind === "inventory")
+				expect(h.inputs).toHaveLength(0);
+			else
+				expect(h.inputs[0]?.ownOrders[0]).toMatchObject({
+					orderId: "old",
+					level: 0,
+					shares: 5,
+				});
+			await h.session.stop(kind === "off" ? undefined : "handover");
+			expect(h.log.includes("cancel:old")).toBe(
+				kind === "off" || kind === "partial" || kind === "inventory",
+			);
+		},
+	);
 	it("requires a committed first batch and blocks another wake on failed acceptance", async () => {
 		for (const committed of [false, true]) {
 			let calls = 0;

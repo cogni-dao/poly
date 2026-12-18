@@ -3042,7 +3042,7 @@ function createContainer(): Container {
 					{ startMakerControlRuntime },
 					{ createMakerControlStore },
 					{ pruneExpiredMakerState },
-					{ makerEntryWriter },
+					{ makerEntryWriter, readMakerEntries },
 					{ MarketMakerControlPolicySchema },
 				] = await Promise.all([
 					import("@/features/algorithms/market-maker/runtime"),
@@ -3074,6 +3074,10 @@ function createContainer(): Container {
 							}
 						: {}),
 					ledger: orderLedger,
+					readVenue: async (account) =>
+						(
+							await import("@/bootstrap/poly-venue-open-orders")
+						).readVenueOpenOrders(account),
 					resolveVenue: (account) =>
 						executionVenueResolver(account).catch(() => null),
 					executor: (account, venue) =>
@@ -3082,7 +3086,7 @@ function createContainer(): Container {
 							venue,
 						),
 				});
-				_marketMakerQuoteStops.push(() => controlRuntime.stop());
+				_marketMakerQuoteStops.push(() => controlRuntime.stop("handover"));
 				const polygonWssUrl =
 					env.POLYGON_RPC_WSS_URL ??
 					env.POLYGON_RPC_URL?.replace(/^http(s?):\/\//, "ws$1://");
@@ -3238,7 +3242,20 @@ function createContainer(): Container {
 							return market;
 						};
 						const scope = laneModule.makerEntryScope(control, laneVenue);
+						const restoreEntries =
+							control.desiredEnabled && control.priorEnabled
+								? await readMakerEntries(
+										getServiceReadDb(),
+										scope,
+										control.revision,
+									)
+								: [];
+						if (!current()) {
+							await marketSources.close();
+							return;
+						}
 						const laneHandle = laneModule.startMarketMakerLane({
+							restoreEntries,
 							entryJournal: {
 								scope,
 								buildSha: revision,
@@ -3320,12 +3337,18 @@ function createContainer(): Container {
 									logger: providerLog,
 								}),
 							// story.5041 — active quote sessions leave appDb completely untouched.
-							startJob: (assignment, facts, initialBatch) => {
+							startJob: (
+								assignment,
+								facts,
+								initialBatch,
+								adoptRestingOrders,
+							) => {
 								const readTrades = executor.getOrderFillsFromTrades;
 								return quoteJob.startMarketMakerQuoteJob({
 									assignment,
 									facts,
-									initialBatch,
+									...(initialBatch ? { initialBatch } : {}),
+									...(adoptRestingOrders ? { adoptRestingOrders } : {}),
 									ledger: orderLedger,
 									// task.1791071088 — ONE batched decision-row writer per
 									// process, on the trading pool, shared by every session.
@@ -3377,15 +3400,26 @@ function createContainer(): Container {
 									snapshot,
 								),
 						});
-						const stopLane = async () => {
-							await laneHandle.stop();
+						const stopLane = async (mode?: "handover") => {
+							await laneHandle.stop(mode);
 							await marketSources.close();
 						};
+						try {
+							await laneHandle.recoveryReady;
+						} catch (error) {
+							await laneHandle.stop();
+							throw error;
+						}
 						if (!current()) {
 							await stopLane();
 							return;
 						}
 						return {
+							recovery: {
+								revision: control.revision,
+								venue: laneVenue,
+								markets: laneHandle.recoveryMarkets,
+							},
 							enable: () => laneHandle.setExecution(true),
 							disable: () => laneHandle.setExecution(false),
 							stop: stopLane,
@@ -3426,7 +3460,9 @@ function createContainer(): Container {
 			const writer = _decisionWriter;
 			_decisionWriter = null;
 			clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
-			void writer.stop().catch(() => {});
+			_quoteStopDrain = _quoteStopDrain
+				.then(() => writer.stop())
+				.catch(() => {});
 		}
 		for (const handles of redeemPipelines.values()) {
 			try {

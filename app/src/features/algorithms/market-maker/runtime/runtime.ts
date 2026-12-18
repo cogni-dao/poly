@@ -107,6 +107,7 @@ export interface MarketMakerDeciderDeps {
 	readonly implementationRevision: string;
 	readonly plannerDigest: string;
 	readonly facts: MarketMakerFactsFeed;
+	readonly recovering?: boolean;
 	readonly readMarketExposure: () => Promise<readonly MarketExposureRow[]>;
 	readonly now: () => number;
 }
@@ -263,6 +264,9 @@ export function createMarketMakerRuntime(
 	let reading: Promise<void> | null = null;
 	const isV1 = deps.assignment.config.engineVersion === "v1";
 	let baselineExposureKnown = false;
+	// Until the first evaluation, every recovery read (including the one
+	// after settlement) is part of the durable inventory baseline.
+	let hydrating = deps.recovering === true;
 	let prevExposureShares = new Map<string, number>();
 	const seenFillSharesByOrder = new Map<string, number>();
 	const preBaselineFillsByOrder = new Map<
@@ -318,7 +322,7 @@ export function createMarketMakerRuntime(
 		const work = (async () => {
 			const rows = await deps.readMarketExposure();
 			const nextShares = sumOwnSharesByToken(rows);
-			if (baselineExposureKnown) {
+			if (baselineExposureKnown && !hydrating) {
 				for (const [tokenId, shares] of nextShares) {
 					const ledgerIncrease = Math.max(
 						0,
@@ -352,6 +356,24 @@ export function createMarketMakerRuntime(
 					}
 				}
 			} else {
+				if (hydrating)
+					for (const row of rows) {
+						if (row.target_id !== deps.targetId || !(row.executed_shares > 0))
+							continue;
+						const at = row.last_fill_increase_ms;
+						if (
+							!row.token_id ||
+							at === undefined ||
+							!Number.isSafeInteger(at) ||
+							at < 0 ||
+							at > deps.now()
+						)
+							throw new Error("fill_timing_unknown");
+						lastFillAtByToken.set(
+							row.token_id,
+							Math.max(at, lastFillAtByToken.get(row.token_id) ?? 0),
+						);
+					}
 				baselineExposureKnown = true;
 				const recordedByToken = new Map<string, number>();
 				for (const fill of preBaselineFillsByOrder.values()) {
@@ -490,6 +512,23 @@ export function createMarketMakerRuntime(
 			}
 			tokenSet.add(order.clientOrderId);
 			if (!isV1 || orderMetaByOrderId.has(order.orderId)) continue;
+			const saved = order.placementMeta;
+			if (
+				saved &&
+				typeof saved === "object" &&
+				"fairAtPlacement" in saved &&
+				"gameStateKeyAtPlacement" in saved &&
+				typeof saved.fairAtPlacement === "number" &&
+				saved.fairAtPlacement >= 0 &&
+				saved.fairAtPlacement <= 1 &&
+				typeof saved.gameStateKeyAtPlacement === "string"
+			) {
+				orderMetaByOrderId.set(order.orderId, {
+					fairAtPlacement: saved.fairAtPlacement,
+					gameStateKeyAtPlacement: saved.gameStateKeyAtPlacement,
+				});
+				continue;
+			}
 			const slotKey = `${order.tokenId}:${order.level}`;
 			const pending = pendingMetaBySlot.get(slotKey);
 			if (
@@ -707,6 +746,9 @@ export function createMarketMakerRuntime(
 	return {
 		refreshAccount,
 		async decide(input) {
+			// A frame can request cancellations before inventory admission.
+			// Only the first admitted evaluation ends recovery.
+			if (baselineExposureKnown) hydrating = false;
 			const { plannerInput, facts } = plannerInputFor(input, true);
 			const decision = buildDecision(
 				input,
@@ -747,7 +789,15 @@ export function createMarketMakerRuntime(
 					});
 				}
 			}
-			return decision;
+			return {
+				...decision,
+				orders: decision.orders.map((order) => {
+					const placementMeta = pendingMetaBySlot.get(
+						`${order.tokenId}:${order.level}`,
+					);
+					return placementMeta ? { ...order, placementMeta } : order;
+				}),
+			};
 		},
 		frameCancels(input) {
 			if (input.ownOrders.length === 0) return null;
