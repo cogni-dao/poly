@@ -52,6 +52,12 @@ const AVAILABLE_GRAPHS: readonly GraphOption[] = [
     description:
       "Reads open work and reports the routes and scores it would make",
   },
+  {
+    graphId: "langgraph:poly-algorithm-evaluation" satisfies GraphId,
+    name: "Algorithm Autoresearch",
+    description:
+      "Reads your accounts' maker results and says what Poly should build or test next",
+  },
 ];
 
 /** Default graph ID - exported for page initialization */
