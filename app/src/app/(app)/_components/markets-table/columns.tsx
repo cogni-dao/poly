@@ -225,11 +225,21 @@ function formatResolvesLabel(
 		: `${date.toISOString().slice(0, 10)} ${String(date.getUTCHours()).padStart(2, "0")}:${String(date.getUTCMinutes()).padStart(2, "0")} UTC`;
 }
 
+/** bug.5199: live stats with 0 open orders and no reason read `unknown`, never blank. */
+export function displayWaitingReason(
+	stats: WalletExecutionMakerConditionStats | null | undefined,
+): string | null {
+	if (!stats) return null;
+	if (stats.waitingReason) return stats.waitingReason;
+	return stats.openOrdersCount === 0 ? "unknown" : null;
+}
+
 function primaryGroupMakerStats(
 	group: MarketsTableRowGroup,
 ): WalletExecutionMakerConditionStats | null {
 	for (const line of group.lines) {
-		if (line.makerStats?.waitingReason) return line.makerStats;
+		if (line.makerStats && displayWaitingReason(line.makerStats))
+			return line.makerStats;
 	}
 	for (const line of group.lines) {
 		if (line.makerStats) return line.makerStats;
@@ -414,7 +424,7 @@ export function makeColumns(options?: {
 						<Badge variant={spec.variant} size="xs" className="font-mono">
 							{spec.label}
 						</Badge>
-						{makerStats?.waitingReason ? (
+						{makerStats && displayWaitingReason(makerStats) ? (
 							<Badge
 								variant={
 									makerStats.latestDecisionOutcome === "error"
@@ -423,9 +433,13 @@ export function makeColumns(options?: {
 								}
 								size="xs"
 								className="font-mono text-muted-foreground"
-								title={makerStats.waitingDetail ?? makerStats.waitingReason}
+								title={
+										makerStats.waitingDetail ??
+										displayWaitingReason(makerStats) ??
+										undefined
+									}
 							>
-								{makerStats.waitingReason}
+								{displayWaitingReason(makerStats)}
 							</Badge>
 						) : null}
 					</div>
@@ -1010,7 +1024,7 @@ export function MakerLineBreakdown({
 		? `${makerStats.fillsCount} / ${makerStats.openOrdersCount}`
 		: "—";
 	const waitingLabel =
-		makerStats?.waitingDetail ?? makerStats?.waitingReason ?? "—";
+		makerStats?.waitingDetail ?? displayWaitingReason(makerStats) ?? "—";
 
 	return (
 		<div className="space-y-2">
