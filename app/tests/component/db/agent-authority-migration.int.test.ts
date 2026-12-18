@@ -45,6 +45,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
 	createPostgresAgentGrantsStore,
+	grantInternalOnAccount,
 	type SqlTag,
 } from "@cogni/agent-grants";
 import {
@@ -1275,13 +1276,69 @@ describe("migration 0092 on a database holding the reverted poly#314 leftovers (
 	}, 60_000);
 });
 
+/**
+ * EXPAND_HOLDS_MULTI_ACCOUNT (task.1791071154): until the contract migration drops `agent_roles_live_unique`, one principal still holds a scope on
+ * one account. These two released rows assert the contract state, so they are held here, and the row below asserts the expand state instead.
+ * The contract PR deletes this set and the expand row.
+ */
+const CONTRACT_STATE_ROWS = new Set([
+	"one open row per AI, scope and account: a second account is its own row, and a repeat on the same account is a no-op",
+	"an outside agent asks and receives approval across two accounts independently, and a duplicate ask on the same account returns approved: false",
+]);
+
+describe("migration 0128 (expand): the account-aware index joins the old one", () => {
+	it("keeps both live indexes, and a second account for node-ai answers created: false without an error", async () => {
+		await fixture(fullTemplate, async ({ service }) => {
+			expect(
+				await service`SELECT indexname FROM pg_indexes WHERE tablename = 'agent_roles' AND indexname LIKE 'agent_roles_live%' ORDER BY 1`,
+			).toEqual([
+				{ indexname: "agent_roles_live_account_unique" },
+				{ indexname: "agent_roles_live_unique" },
+			]);
+			const owners = [randomUUID(), randomUUID()];
+			const accounts = [randomUUID(), randomUUID()];
+			for (const [i, owner] of owners.entries()) {
+				await service`INSERT INTO users(id,name) VALUES (${owner},${`owner-${i}`})`;
+				await service`INSERT INTO billing_accounts(id,owner_user_id,balance_credits) VALUES (${accounts[i]},${owner},0)`;
+			}
+			const store = createPostgresAgentGrantsStore(
+				service as unknown as SqlTag,
+			);
+			const turnOn = (owner: string) =>
+				grantInternalOnAccount(store, {
+					me: { userId: owner, admin: null },
+					principalUserId: NODE_AI,
+					scope: "account:read",
+					declaredScopes: ["account:read"],
+					scopeKinds: { "account:read": "account" },
+				});
+			expect((await turnOn(owners[0] as string)).created).toBe(true);
+			expect((await turnOn(owners[1] as string)).created).toBe(false);
+			expect(
+				await store.hasLiveAccountGrant(
+					NODE_AI,
+					"account:read",
+					accounts[0] as string,
+				),
+			).toBe(true);
+			expect(
+				await store.hasLiveAccountGrant(
+					NODE_AI,
+					"account:read",
+					accounts[1] as string,
+				),
+			).toBe(false);
+		});
+	});
+});
+
 // The released behavioral contract over the adopted SQL store, each case in its own database cloned from the migrated template,
 // with the store on the BYPASSRLS service role exactly as the app composes it.
 let conformanceService: postgres.Sql;
 runGrantConformance({
 	describe,
 	it: (name, run) =>
-		it(name, () =>
+		(CONTRACT_STATE_ROWS.has(name) ? it.skip : it)(name, () =>
 			fixture(fullTemplate, async ({ service }) => {
 				conformanceService = service;
 				await run();
