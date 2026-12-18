@@ -105,7 +105,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			const rows = await runBoundedOperation(
 				`listMakerControls:${environment}`,
 				() =>
-					readDb.$client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.config, c.risk_start, c.updated_at,
+					readDb.$client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.config, c.risk_start, c.updated_at, o.halt_revision,
           case when o.halt_reason is not null then jsonb_build_object(
             'reason', o.halt_reason, 'riskStartMs', o.halt_risk_start_ms, 'lossBudgetUsd', o.halt_loss_budget_usd,
             'nightStartMs', o.halt_night_start_ms, 'nightLossStopUsd', o.halt_night_loss_stop_usd
@@ -127,6 +127,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 					risk_start: string | Date;
 					updated_at: string | Date;
 					loss_stop: MakerLossStop | null;
+					halt_revision: number | null;
 				}>
 			)
 				.slice(0, 100)
@@ -140,6 +141,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 					riskStart: controlTimestamp(row.risk_start),
 					updatedAt: controlTimestamp(row.updated_at),
 					lossStop: row.loss_stop,
+					lossStopRevision: row.halt_revision,
 				}));
 		},
 		/** A late observer cannot clear a newer stop. Never touch the heartbeat on conflict. */

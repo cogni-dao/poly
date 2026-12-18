@@ -57,6 +57,7 @@ it("recovers a lost stop receipt without a rewrite and refuses stale clears", as
 		);
 		const current = await read();
 		expect(current.lossStop).toEqual(stop);
+		expect(current.lossStopRevision).toBe(34);
 		await expect(
 			store.changeLossStop(current, null, stop, 2, "new"),
 		).rejects.toThrow("fenced");

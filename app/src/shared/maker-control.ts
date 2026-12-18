@@ -35,6 +35,7 @@ export type MakerControlSlateWrite = {
 
 export type MakerControlRecord = {
 	lossStop?: MakerLossStop | null;
+	lossStopRevision?: number | null;
 	billingAccountId: string;
 	environment: string;
 	algorithmId: string;

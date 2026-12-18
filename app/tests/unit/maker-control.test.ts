@@ -1875,6 +1875,14 @@ describe("leader maker control runtime", () => {
 		const { startMakerControlRuntime } = await import(
 			"@/features/algorithms/market-maker/runtime"
 		);
+		let leader = true;
+		const stop = {
+			reason: "night_loss_stop" as const,
+			riskStartMs: 1000,
+			nightStartMs: 5000,
+			lossBudgetUsd: 50,
+			nightLossStopUsd: 15,
+		};
 		const row = {
 			billingAccountId: "acct",
 			environment: "candidate-a",
@@ -1898,10 +1906,17 @@ describe("leader maker control runtime", () => {
 			environment: "candidate-a",
 			leaderEpoch: 1,
 			buildSha: "sha",
-			current: () => true,
+			current: () => leader,
 			emit: vi.fn(),
 			store: {
-				listMakerControls: vi.fn(async () => [{ ...row }]),
+				listMakerControls: vi.fn(async () => [
+					{
+						...row,
+						...(row.revision > 1
+							? { lossStopRevision: 1, lossStop: stop }
+							: {}),
+					},
+				]),
 				setObservation: vi.fn(async () => {}),
 			},
 			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
@@ -1927,10 +1942,18 @@ describe("leader maker control runtime", () => {
 			expect(events).toEqual(["boot:r1"]);
 			expect(runtime.capture("acct")).toBeNull();
 
+			const write = vi
+				.fn()
+				.mockRejectedValueOnce(new Error("lost receipt"))
+				.mockResolvedValue(undefined);
+			const stops = runtime.lossStopsFor({ ...row }, write);
+			await expect(stops.change(null, stop)).rejects.toThrow("lost receipt");
 			row.desiredEnabled = true;
 			row.revision = 2;
 			await vi.advanceTimersByTimeAsync(1000);
 			expect(events).toEqual(["boot:r1", "enable:r1"]);
+			await stops.change(null, stop);
+			expect(write).toHaveBeenCalledTimes(1);
 			const captured = runtime.capture("acct");
 			expect(captured?.()).toBe(true);
 			await expect(
@@ -1961,6 +1984,12 @@ describe("leader maker control runtime", () => {
 				"stop:r1",
 				"boot:r4",
 			]);
+			const final = runtime.lossStopsFor({ ...row }, write);
+			leader = false;
+			await final.change(stop, null);
+			expect(write).toHaveBeenCalledTimes(1);
+			await final.change(stop, { ...stop, nightLossStopUsd: 20 });
+			expect(write).toHaveBeenCalledTimes(2);
 		} finally {
 			await runtime.stop();
 			expect(events.at(-1)).toBe("stop:r4");

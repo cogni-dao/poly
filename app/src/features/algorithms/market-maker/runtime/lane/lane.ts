@@ -2553,7 +2553,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (timer) cancel(timer);
 				// Every session gets its stop even when another one rejects.
 				const results = await Promise.allSettled([
-					flushLossStop(),
+					// A failed in-flight write may have committed. Retry once
+					// under the same guards before yielding this observer.
+					flushLossStop().catch(() => flushLossStop()),
 					...finishing,
 					...[...sessions.values()].map((session) => stopSession(session)),
 				]);

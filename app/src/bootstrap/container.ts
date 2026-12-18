@@ -3233,23 +3233,17 @@ function createContainer(): Container {
 							lane: { ...resolvedLane, createdByUserId },
 							isCurrent: current,
 							captureExecution: () => controlRuntime.capture(billingAccountId),
-							lossStops: {
-								initial: control.lossStop ?? null,
-								change: async (previous, next) => {
-									const row = controlRuntime.currentControl(
-										control,
-										next === null,
-									);
-									if (row)
-										await controlStore.changeLossStop(
-											row,
-											previous,
-											next,
-											epoch,
-											revision,
-										);
-								},
-							},
+							lossStops: controlRuntime.lossStopsFor(
+								control,
+								(row, previous, next) =>
+									controlStore.changeLossStop(
+										row,
+										previous,
+										next,
+										epoch,
+										revision,
+									),
+							),
 							// task.1791071081 — the ranked universe, with truncation reported.
 							listUniverse: (window) =>
 								resolvedLane.market.kind === "ranked_universe" ||

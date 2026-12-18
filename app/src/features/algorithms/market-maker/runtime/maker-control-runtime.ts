@@ -21,6 +21,7 @@ import {
 import {
 	MAKER_CONTROL_READ_TIMEOUT_MS,
 	type MakerControlRecord,
+	type MakerLossStop,
 } from "@/shared/maker-control";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import type { MarketMakerSlateSnapshot } from "./lane/slate";
@@ -1170,19 +1171,52 @@ export function startMakerControlRuntime(deps: {
 	poll();
 	const timer = setInterval(poll, 1_000);
 	return {
-		/** A retiring lane can preserve its original threshold under a newer
-		 * revision. Only a fresh assessment of that policy may clear it. */
-		currentControl(boot: MakerRuntimeControl, clearing: boolean) {
-			const row = controlsByAccount.get(boot.billingAccountId);
-			if (!deps.current() || !row || row.algorithmId !== boot.algorithmId)
-				throw new Error("maker_policy_changed");
-			if (
-				clearing &&
-				(row.riskStart.getTime() !== boot.riskStart.getTime() ||
-					canonicalPolicyKey(row.config) !== canonicalPolicyKey(boot.config))
-			)
-				return null;
-			return row;
+		/** A lane serializes transitions. Preserve its pending receipt across
+		 * Off/On or replacement, even after dispatch authority is gone. */
+		lossStopsFor(
+			boot: MakerRuntimeControl,
+			write: (
+				row: MakerRuntimeControl,
+				previous: MakerLossStop | null,
+				next: MakerLossStop | null,
+			) => Promise<void>,
+		) {
+			let attempted: number | undefined;
+			return {
+				initial: boot.lossStop ?? null,
+				async change(
+					previous: MakerLossStop | null,
+					next: MakerLossStop | null,
+				) {
+					const row = controlsByAccount.get(boot.billingAccountId);
+					if (!row || row.algorithmId !== boot.algorithmId)
+						throw new Error("maker_policy_changed");
+					// A demoted observer may only finish recording a breach.
+					// A replacement must reassess under its own policy before clearing.
+					if (
+						!next &&
+						(!active() ||
+							row.riskStart.getTime() !== boot.riskStart.getTime() ||
+							canonicalPolicyKey(row.config) !==
+								canonicalPolicyKey(boot.config))
+					)
+						return;
+					// The guarded write verifies receipts at the current revision.
+					// A *newer* poll can also prove the original attempted revision.
+					if (
+						attempted !== undefined &&
+						row.revision > attempted &&
+						row.lossStopRevision === attempted &&
+						canonicalPolicyKey(row.lossStop) === canonicalPolicyKey(next)
+					) {
+						attempted = undefined;
+						return;
+					}
+					attempted = row.revision;
+					await write(row, previous, next);
+					attempted = undefined;
+				},
+			};
 		},
 		capture(account: string): (() => boolean) | null {
 			const rev = fence.revision(account);
