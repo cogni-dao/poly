@@ -140,3 +140,28 @@ export function withFixedArgs(
       ),
   };
 }
+
+/**
+ * TAG_CODE_KNOWS: add a tag the node needs on every write, kept beside the model's own tags. On 2026-12-18
+ * three production ticks filed three hypotheses on one loss: hub search could not find the earlier ones,
+ * and a fixed tag lets a tick list them all (bug.5192).
+ */
+export function withFixedTag(
+  runtime: BoundToolRuntime,
+  tag: string
+): BoundToolRuntime {
+  return {
+    ...runtime,
+    exec: (validatedArgs, ctx, ...rest) => {
+      const args = validatedArgs as Record<string, unknown>;
+      const sent = Array.isArray(args.tags)
+        ? args.tags.filter((t): t is string => typeof t === "string")
+        : [];
+      return runtime.exec(
+        { ...args, tags: [...new Set([...sent, tag])] },
+        ctx,
+        ...rest
+      );
+    },
+  };
+}

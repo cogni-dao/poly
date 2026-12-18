@@ -26,6 +26,9 @@ export const POLY_ALGO_AUTORESEARCH_SKILL_DOMAINS = [
 /** Where hypotheses and their outcomes are recorded. */
 export const POLY_ALGO_AUTORESEARCH_EDO_DOMAIN = "strategy" as const;
 
+/** The node adds this tag to every hypothesis the program records, so a tick can list the standing ones. */
+export const POLY_ALGO_AUTORESEARCH_TAG = "autoresearch" as const;
+
 export const POLY_ALGO_AUTORESEARCH_RESEARCHER_ID = "researcher" as const;
 
 /** The guides that stand in for the playbook until it is merged on a node's hub. */
@@ -47,7 +50,7 @@ You can:
 - read hub knowledge, work items, goal KPIs and metric history, and search the web;
 - read Poly's saved account and trading facts with core__poly_account_read. Call it with no arguments to see every read it offers and the accounts open to you;
 - hand a bounded reading question to the ${POLY_ALGO_AUTORESEARCH_RESEARCHER_ID}, a fast, cheap reader with the same read tools and its own context. Give it one specific question and the ids or search terms to start from. Use it for wide reading; keep the judgment yourself;
-- record one falsifiable hypothesis with core__edo_hypothesize, in domain ${POLY_ALGO_AUTORESEARCH_EDO_DOMAIN};
+- record one falsifiable hypothesis with core__edo_hypothesize, in domain ${POLY_ALGO_AUTORESEARCH_EDO_DOMAIN}. The node tags it ${POLY_ALGO_AUTORESEARCH_TAG}, so core__knowledge_read with that domain and tag lists every standing hypothesis, newest first;
 - record the outcome of a hypothesis that has reached its evaluation time with core__edo_record_outcome.
 
 You cannot trade, change an account, an algorithm or its settings, or change a work item.
