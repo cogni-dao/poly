@@ -37,6 +37,7 @@ import {
 	type MarketMakerCancel,
 	type MarketMakerConfig,
 	type MarketMakerInput,
+	resolveEffectiveMarketMakerParams,
 	smoothedFairTicks,
 	type TickTop,
 	tickScale,
@@ -55,7 +56,7 @@ export function staleOwnedBids(
 	input: Pick<MarketMakerInput, "nowMs" | "tokens" | "ownOrders"> &
 		Partial<Pick<MarketMakerInput, "account">>,
 	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents"> &
-		Partial<Pick<MarketMakerConfig, "engineVersion">>,
+		Partial<Omit<MarketMakerConfig, "pairSum" | "maxSpreadCents">>,
 ): MarketMakerCancel[] {
 	if (input.ownOrders.length === 0 || input.tokens.length !== 2) return [];
 	const [tokenA, tokenB] = input.tokens;
@@ -93,9 +94,10 @@ export function staleOwnedBids(
 		tops.push({ bid, ask });
 	}
 	const [topA, topB] = tops as [TickTop, TickTop];
+	const effective = resolveEffectiveMarketMakerParams(config);
 	const stale: MarketMakerCancel[] = [];
 
-	if (config.engineVersion === "v1") {
+	if (effective.quoteStyle === "offset_from_fair") {
 		const smoothed = smoothedFairTicks(
 			tokenA,
 			tokenB,
@@ -104,12 +106,12 @@ export function staleOwnedBids(
 			scale,
 			input.nowMs,
 			config.maxSpreadCents,
+			effective.fairWindowMs,
 		);
 		if (smoothed === null) return [];
-		const [effFairATicks, effFairBTicks] = asymmetricCancelFairTicks(
-			smoothed,
-			scale,
-		);
+		const [effFairATicks, effFairBTicks] = effective.asymmetricCancel
+			? asymmetricCancelFairTicks(smoothed, scale)
+			: [smoothed.rawFairATicks, scale - smoothed.rawFairATicks];
 		const fairA = effFairATicks / scale;
 		const fairB = effFairBTicks / scale;
 		for (const order of input.ownOrders) {

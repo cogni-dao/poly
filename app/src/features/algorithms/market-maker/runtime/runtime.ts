@@ -109,6 +109,11 @@ export interface MarketMakerDeciderDeps {
 	readonly facts: MarketMakerFactsFeed;
 	readonly recovering?: boolean;
 	readonly readMarketExposure: () => Promise<readonly MarketExposureRow[]>;
+	/**
+	 * Optional account equity reader (USD) for `equitySizing`, invoked on the
+	 * 15 s background refresh alongside market exposure (never on `decide`).
+	 */
+	readonly readAccountEquity?: () => Promise<number | null>;
 	readonly now: () => number;
 }
 
@@ -119,6 +124,7 @@ export function marketMakerAccountFacts(
 	rows: readonly MarketExposureRow[],
 	ownTargetId: string,
 	observedAtMs: number,
+	equityUsd?: number | null,
 ): MarketMakerAccountFacts {
 	const holdings = rows
 		.filter(
@@ -149,7 +155,16 @@ export function marketMakerAccountFacts(
 				? -1
 				: 1,
 		);
-	return { holdings, foreignExposure, observedAtMs };
+	return {
+		holdings,
+		foreignExposure,
+		observedAtMs,
+		...(typeof equityUsd === "number" &&
+		Number.isFinite(equityUsd) &&
+		equityUsd > 0
+			? { equityUsd }
+			: {}),
+	};
 }
 
 /**
@@ -259,6 +274,7 @@ export function createMarketMakerRuntime(
 		rows: readonly MarketExposureRow[];
 		startedAtMs: number;
 		observedAtMs: number;
+		equityUsd: number | null;
 	} | null = null;
 	/** The read in flight; a second caller joins it. */
 	let reading: Promise<void> | null = null;
@@ -319,8 +335,16 @@ export function createMarketMakerRuntime(
 		const startedAtMs = deps.now();
 		// A failed read keeps the last one; the planner blocks once it is older
 		// than 60 s.
+		const needsEquity = deps.assignment.config.equitySizing !== undefined;
 		const work = (async () => {
-			const rows = await deps.readMarketExposure();
+			const [rows, rawEquity] = await Promise.all([
+				deps.readMarketExposure(),
+				needsEquity
+					? deps.readAccountEquity
+						? deps.readAccountEquity().catch(() => null)
+						: Promise.resolve(null)
+					: Promise.resolve(null),
+			]);
 			const nextShares = sumOwnSharesByToken(rows);
 			if (baselineExposureKnown && !hydrating) {
 				for (const [tokenId, shares] of nextShares) {
@@ -400,9 +424,21 @@ export function createMarketMakerRuntime(
 				preBaselineFillsByOrder.clear();
 			}
 			prevExposureShares = nextShares;
+			const equityUsd =
+				needsEquity &&
+				typeof rawEquity === "number" &&
+				Number.isFinite(rawEquity) &&
+				rawEquity > 0
+					? rawEquity
+					: null;
 			// The snapshot cannot be newer than the beginning of its read for
 			// freshness purposes; a slow read must not reset its age on completion.
-			exposure = { rows, startedAtMs, observedAtMs: startedAtMs };
+			exposure = {
+				rows,
+				startedAtMs,
+				observedAtMs: startedAtMs,
+				equityUsd,
+			};
 		})();
 		reading = work;
 		work
@@ -608,6 +644,7 @@ export function createMarketMakerRuntime(
 						mergedRows,
 						deps.targetId,
 						exposure.observedAtMs,
+						exposure.equityUsd,
 					);
 		const fillTimestamps =
 			lastFillAtByToken.size > 0

@@ -612,6 +612,87 @@ describe("market-maker lane", () => {
 			{ ...valid, maxUnhedgedCostUsd: 0 },
 			{ ...valid, maxHedgePairSum: 0 },
 			{ ...valid, maxHedgePairSum: 2 },
+			{ ...valid, fairWindowMs: -1 },
+			{ ...valid, fairWindowMs: 5_001 },
+			{ ...valid, fairWindowMs: 1.5 },
+			{ ...valid, latencyOffsetScale: -0.1 },
+			{ ...valid, latencyOffsetScale: 5.1 },
+			{ ...valid, inventorySkewTicks: -1 },
+			{ ...valid, inventorySkewTicks: 20.1 },
+			{ ...valid, maxCancelP95Ms: 0 },
+			{ ...valid, maxCancelP95Ms: -1 },
+			{ ...valid, maxCancelP95Ms: 1.5 },
+			{ ...valid, maxMarketLockedLossUsd: 5 },
+			{
+				...valid,
+				equitySizing: {
+					fractionOfEquity: 0,
+					maxMarketCapUsd: 20,
+					tailGuardGamma: 1,
+					bookDepthFraction: 0.2,
+					maxFloorMultiplier: 2,
+				},
+			},
+			{
+				...valid,
+				equitySizing: {
+					fractionOfEquity: 1.1,
+					maxMarketCapUsd: 20,
+					tailGuardGamma: 1,
+					bookDepthFraction: 0.2,
+					maxFloorMultiplier: 2,
+				},
+			},
+			{
+				...valid,
+				equitySizing: {
+					fractionOfEquity: 0.1,
+					maxMarketCapUsd: 0,
+					tailGuardGamma: 1,
+					bookDepthFraction: 0.2,
+					maxFloorMultiplier: 2,
+				},
+			},
+			{
+				...valid,
+				equitySizing: {
+					fractionOfEquity: 0.1,
+					maxMarketCapUsd: 20,
+					tailGuardGamma: -0.1,
+					bookDepthFraction: 0.2,
+					maxFloorMultiplier: 2,
+				},
+			},
+			{
+				...valid,
+				equitySizing: {
+					fractionOfEquity: 0.1,
+					maxMarketCapUsd: 20,
+					tailGuardGamma: 1,
+					bookDepthFraction: 0,
+					maxFloorMultiplier: 2,
+				},
+			},
+			{
+				...valid,
+				equitySizing: {
+					fractionOfEquity: 0.1,
+					maxMarketCapUsd: 20,
+					tailGuardGamma: 1,
+					bookDepthFraction: 1.1,
+					maxFloorMultiplier: 2,
+				},
+			},
+			{
+				...valid,
+				equitySizing: {
+					fractionOfEquity: 0.1,
+					maxMarketCapUsd: 20,
+					tailGuardGamma: 1,
+					bookDepthFraction: 0.2,
+					maxFloorMultiplier: 0.9,
+				},
+			},
 			{ ...valid, extra: 1 },
 		]) {
 			expect(MarketMakerPlannerConfigSchema.safeParse(bad).success).toBe(false);
@@ -626,7 +707,20 @@ describe("market-maker lane", () => {
 				maxFairPrice: 0.8,
 				maxUnhedgedCostUsd: 15,
 				maxHedgePairSum: 1.01,
+				residualPairCap: false,
+				fairWindowMs: 2_500,
+				latencyOffsetScale: 0.5,
+				inventorySkewTicks: 3.5,
+				maxCancelP95Ms: null,
+				equitySizing: {
+					fractionOfEquity: 0.05,
+					maxMarketCapUsd: 25,
+					tailGuardGamma: 1,
+					bookDepthFraction: 0.25,
+					maxFloorMultiplier: 2,
+				},
 			},
+			{ maxCancelP95Ms: 15_000 },
 		]) {
 			expect(
 				MarketMakerPlannerConfigSchema.safeParse({ ...valid, ...opt }),

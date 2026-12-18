@@ -2702,10 +2702,10 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		});
 	});
 
-	it("hashes 5s bookHistory and ownOrders placement decision metadata in market-maker-facts-v2 while keeping run facts unhashed and lossless", () => {
+	it("hashes 5s bookHistory, equityUsd, and ownOrders placement decision metadata in market-maker-facts-v3 while keeping run facts unhashed and lossless", () => {
 		const def = ALGORITHM_DEFINITIONS["poly.market-maker.two-sided"];
-		expect(def.inputContractVersion).toBe("market-maker-facts-v2");
-		expect(def.configSchemaVersion).toBe("market-maker-config-v5");
+		expect(def.inputContractVersion).toBe("market-maker-facts-v3");
+		expect(def.configSchemaVersion).toBe("market-maker-config-v6");
 
 		const evalV1 = (value: MarketMakerInput) =>
 			evaluateAlgorithm({
