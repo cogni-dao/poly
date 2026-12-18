@@ -17,8 +17,10 @@
  * Invariants:
  *   - ONE_AUTHORIZE_FN: no other module may decide account read access.
  *   - ONE_LIVE_PREDICATE: this file never restates what "live" means. It asks
- *     `agent_has_scope()`, so the app check and row-level security cannot
- *     disagree ("zero rows" instead of "denied").
+ *     two SQL predicates, each shared with its RLS policies: `agent_has_scope()`
+ *     for grants and `poly_paper_metrics_readable()` for publications, so the
+ *     app check and row-level security cannot disagree ("zero rows" instead of
+ *     "denied").
  *   - RLS_BACKSTOP: both ownership and delegation reads remain RLS-clamped.
  *     An allow here is necessary, never sufficient.
  *   - FAIL_CLOSED: missing, expired, revoked, and wrong-scope grants return
@@ -27,6 +29,12 @@
  *     authorize before touching any account-keyed cache.
  *   - NO_ALIAS: `performance:read` is gone; migration 0093 copied every legacy
  *     grant forward as `account:read`.
+ *   - PUBLICATION_IS_NOT_A_GRANT (task.1791071148): for `paper-metrics:read` only,
+ *     a live owner publication naming the principal returns `published`. That
+ *     scope never reads `agent_roles`; `account:read` and every write ignore
+ *     publications. The live test is the SQL predicate
+ *     `poly_paper_metrics_readable(account)`, shared with the node-ai SELECT
+ *     policies on `poly_copy_trade_{fills,decisions}` (migration 0128).
  * Side-effects: IO (bounded Postgres reads)
  * Links: story.0090, https://node-template.cognidao.org/knowledge/grant-account-outside-ai, app/src/features/capability-plane
  * @public
@@ -36,7 +44,9 @@ import type { Database } from "@cogni/db-client";
 import { billingAccounts } from "@cogni/db-schema";
 import {
   ACCOUNT_READ_SCOPE,
+  type AccountReadScope,
   type AccountWriteScope,
+  PAPER_METRICS_READ_SCOPE,
 } from "@cogni/poly-node-contracts";
 import { and, eq, sql } from "drizzle-orm";
 
@@ -45,8 +55,9 @@ export type AgentGrantTransaction = Parameters<
 >[0];
 
 export type AccountReadAccess = {
-  accessKind: "owner" | "delegated";
-  /** The `agent_roles` row that opened a delegated read; null for the owner. */
+  /** `published`: a live owner publication, for `paper-metrics:read` only. */
+  accessKind: "owner" | "delegated" | "published";
+  /** The `agent_roles` row that opened a delegated read; null for the owner and a publication. */
   grantId: string | null;
 };
 
@@ -60,16 +71,18 @@ const rowsOf = <T>(result: unknown): T[] =>
  * The single account-read authorization decision.
  *
  * Returns `owner` when the principal owns the account, `delegated` when the
- * principal holds a live `account:read` row for exactly this account, and
- * `null` for every denial: cross-tenant, unknown account, revoked, expired and
- * wrong-scope are indistinguishable by design.
+ * principal holds a live row of the required scope for exactly this account,
+ * `published` when the scope is `paper-metrics:read` and a live publication of
+ * the account names the principal, and `null` for every denial: cross-tenant,
+ * unknown account, revoked, expired, unpublished and wrong-scope are
+ * indistinguishable by design.
  */
 export async function authorize(
   tx: AgentGrantTransaction,
   input: {
     principalId: string;
     accountId: string;
-    requiredScope: typeof ACCOUNT_READ_SCOPE | AccountWriteScope;
+    requiredScope: AccountReadScope | AccountWriteScope;
   }
 ): Promise<AccountReadAccess | null> {
   const [ownedAccount] = await tx
@@ -85,6 +98,18 @@ export async function authorize(
 
   if (ownedAccount) {
     return { accessKind: "owner", grantId: null };
+  }
+
+  // No grant can hold `paper-metrics:read`: only a live publication opens it.
+  if (input.requiredScope === PAPER_METRICS_READ_SCOPE) {
+    const [published] = rowsOf<{ readable: boolean }>(
+      await tx.execute(
+        sql`SELECT poly_paper_metrics_readable(${input.accountId}) AS readable`
+      )
+    );
+    return published?.readable === true
+      ? { accessKind: "published", grantId: null }
+      : null;
   }
 
   // The row-level policy `agent_roles_account_self_read` shows this connection
@@ -168,7 +193,7 @@ export async function resolveSubjectAccountId(
   tx: AgentGrantTransaction,
   input: {
     principalId: string;
-    requiredScope: typeof ACCOUNT_READ_SCOPE | AccountWriteScope;
+    requiredScope: AccountReadScope | AccountWriteScope;
   }
 ): Promise<SubjectAccountResolution> {
   const granted = rowsOf<{ account_id: string }>(

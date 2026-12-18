@@ -61,6 +61,18 @@ import { polyResearchCopyTradePnlOperation } from "./poly.research-copy-trade-pn
  */
 export const ACCOUNT_READ_SCOPE = "account:read" as const;
 
+/**
+ * Paper aggregates of a published paper-only account (task.1791071148). Not a grant scope:
+ * no `agent_roles` row can hold it. `authorize()` allows it for the owner, or for the
+ * reader a live owner publication names. It never satisfies `account:read` or a write.
+ */
+export const PAPER_METRICS_READ_SCOPE = "paper-metrics:read" as const;
+
+/** Every scope an account read may require. The catalog stays narrowed to `account:read`. */
+export type AccountReadScope =
+	| typeof ACCOUNT_READ_SCOPE
+	| typeof PAPER_METRICS_READ_SCOPE;
+
 /** HTTP verbs an account read may be published under. Reads only. */
 export type AccountReadMethod = "GET";
 
@@ -90,8 +102,8 @@ export type AccountReadOperation<
 	readonly input: TInput;
 	/** Response schema. Validated after the handler, before the response. */
 	readonly output: TOutput;
-	/** Delegable scope a non-owner principal must hold. */
-	readonly requiredScope: typeof ACCOUNT_READ_SCOPE;
+	/** Scope a non-owner principal must hold (a grant) or be published to (paper metrics). */
+	readonly requiredScope: AccountReadScope;
 	/** Published HTTP method. */
 	readonly method: AccountReadMethod;
 	/** Published HTTP path. */

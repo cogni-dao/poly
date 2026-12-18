@@ -200,13 +200,15 @@ export async function executeAccountWrite<
       args.db,
       userActor(toUserId(args.principalId)),
       async (tx) => {
-        const access = accountId
+        const allowed = accountId
           ? await authorizeAccountWrite(tx, {
               principalId: args.principalId,
               accountId,
               requiredScope: args.operation.requiredScope,
             })
           : null;
+        // A publication opens `paper-metrics:read` only; no write accepts it.
+        const access = allowed?.accessKind === "published" ? null : allowed;
         state.access = access;
 
         logEvent(args.ctx.log, EVENT_NAMES.POLY_AGENT_GRANT_ACCESS_DECISION, {

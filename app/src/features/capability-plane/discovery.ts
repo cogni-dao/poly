@@ -35,6 +35,7 @@
  */
 
 import {
+	type ACCOUNT_READ_SCOPE,
 	type AccountReadOperation,
 	type AccountWriteOperation,
 	POLY_ACCOUNT_READ_OPERATIONS,
@@ -120,7 +121,8 @@ export type AccountReadDiscoveryAction = {
 	summary: string;
 	auth: {
 		type: "bearer";
-		requiredScope: AccountReadOperation["requiredScope"];
+		// Narrowed: the catalog never publishes `paper-metrics:read` (task.1791071148).
+		requiredScope: typeof ACCOUNT_READ_SCOPE;
 	};
 	/** Omitted only when neither projection mode can represent the schema. */
 	inputSchema?: unknown;

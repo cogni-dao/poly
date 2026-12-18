@@ -39,3 +39,16 @@ export {
 	provisionPaperAccount,
 	readPaperExperiment,
 } from "./server/provision-paper-account";
+export {
+	classifyPublishError,
+	isPaperPublicationEnvironment,
+	PAPER_METRIC_READER_USER_ID,
+	PAPER_PUBLICATION_ALIAS,
+	type PaperPublication,
+	type PublishRefusal,
+	type PublishResult,
+	publishPaperAccount,
+	resolvePaperPublications,
+	type UnpublishResult,
+	unpublishPaperAccount,
+} from "./server/paper-metric-publication";

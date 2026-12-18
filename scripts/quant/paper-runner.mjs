@@ -37,6 +37,60 @@ async function request(path, key, body) {
 	if (!r.ok) throw new Error(`${path.split("?")[0]} HTTP ${r.status}`);
 	return r.json();
 }
+/** Publication verbs (task.1791071148): returns the status and body; never throws on a refusal. */
+async function publicationRequest(method, key, body) {
+	const r = await fetch(new URL("/api/v1/poly/paper-account/publication", origin), {
+		method,
+		headers: {
+			Authorization: `Bearer ${key}`,
+			...(body === undefined ? {} : { "Content-Type": "application/json" }),
+		},
+		...(body === undefined ? {} : { body: JSON.stringify(body) }),
+		redirect: "error",
+		signal: AbortSignal.timeout(15000),
+	});
+	return { status: r.status, body: await r.json().catch(() => ({})) };
+}
+export const PUBLICATION_ALIAS = /^[a-z0-9][a-z0-9-]{0,31}$/;
+/**
+ * Publish (or unpublish, `--confirm` required: it is final) this owner's paper-only account to
+ * the node metric engine. Changes no control, grant or connection. Keeps the returned
+ * `publication_id` in the private run directory; reviewed metric rows pin it.
+ */
+async function publication(dir, action, extra) {
+	const key = (await readFile(join(dir, "credential"), "utf8")).trim();
+	assert(key, "owner credentials unavailable");
+	if (action === "unpublish") {
+		assert(
+			extra === "--confirm",
+			"unpublish is final for this account: rerun with --confirm",
+		);
+		const r = await publicationRequest("DELETE", key);
+		assert(r.status === 200, `unpublish refused: HTTP ${r.status} ${r.body.error ?? ""}`);
+		await writeFile(join(dir, "unpublished.json"), JSON.stringify(r.body, null, 2), {
+			mode: 0o600,
+			flag: "wx",
+		});
+		console.log(JSON.stringify(r.body, null, 2));
+		return;
+	}
+	const alias = extra ?? dir.split(/[\\/]/).pop();
+	assert(PUBLICATION_ALIAS.test(alias), "publication alias must match ^[a-z0-9][a-z0-9-]{0,31}$");
+	const r = await publicationRequest("POST", key, { alias });
+	assert(
+		r.status === 201 || r.status === 200,
+		`publish refused: HTTP ${r.status} ${r.body.error ?? ""}`,
+	);
+	const path = join(dir, "publication.json");
+	const prior = await read(path).catch(() => null);
+	if (prior)
+		assert(
+			prior.publication_id === r.body.publication_id,
+			"publication.json names another publication_id",
+		);
+	else await save(path, r.body);
+	console.log(JSON.stringify(r.body, null, 2));
+}
 const save = (path, data) =>
 	writeFile(path, JSON.stringify(data, null, 2), { mode: 0o600, flag: "wx" });
 const read = async (path) => JSON.parse(await readFile(path, "utf8"));
@@ -701,6 +755,8 @@ node scripts/quant/paper-runner.mjs start <private-root> <alias>
 node scripts/quant/paper-runner.mjs stop <private-root> <alias>
 node scripts/quant/paper-runner.mjs reconcile <private-root> <alias> [venue-log.json]
 node scripts/quant/paper-runner.mjs retire <private-root> <alias>
+node scripts/quant/paper-runner.mjs publish <private-root> <alias> [publication-alias]
+node scripts/quant/paper-runner.mjs unpublish <private-root> <alias> --confirm
 node scripts/quant/paper-experiments.mjs list-root <private-root>
 
 Keep the owner credential private. An experiment/arm reservation is permanent, including after uncertain registration; never retry with another alias. A run never resumes after interruption. Independently reconcile owned venue orders and ledger receipts before retire: a confirmed control stop does not prove cancellation. Retry retire with the same alias after an uncertain response.`);
@@ -709,9 +765,16 @@ Keep the owner credential private. An experiment/arm reservation is permanent, i
 	const [action, rootArg, arg] = process.argv.slice(2),
 		root = resolve(rootArg ?? ".");
 	assert(
-		["enroll", "start", "stop", "reconcile", "retire", "make-spec"].includes(
-			action,
-		) &&
+		[
+			"enroll",
+			"start",
+			"stop",
+			"reconcile",
+			"retire",
+			"make-spec",
+			"publish",
+			"unpublish",
+		].includes(action) &&
 			rootArg &&
 			arg,
 		"Usage: node scripts/quant/paper-runner.mjs enroll <private-root> <spec.json> | <start|stop|reconcile|retire> <private-root> <alias>",
@@ -735,6 +798,8 @@ Keep the owner credential private. An experiment/arm reservation is permanent, i
 	}
 	if (action === "enroll") return enroll(root, arg);
 	assert(/^[a-zA-Z0-9_-]{1,60}$/.test(arg), "invalid alias");
+	if (action === "publish" || action === "unpublish")
+		return publication(join(root, arg), action, process.argv[5]);
 	const dir = join(root, arg),
 		ctx = { ...(await context(dir)), dir };
 	if (action === "stop") {

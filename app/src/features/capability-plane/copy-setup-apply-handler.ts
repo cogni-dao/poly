@@ -242,6 +242,10 @@ export function copySetupApplyHandler(
   PolyAccountCopySetupApplyOutput
 > {
   return async (tx, input, { accountId, principalId, access }) => {
+    // A publication opens `paper-metrics:read` only; no write accepts it.
+    if (access.accessKind === "published") {
+      throw new Error("copy-setup apply: a publication authorizes no write");
+    }
     const delegated = access.accessKind === "delegated";
     const grantId = access.grantId;
     if (delegated && !grantId) {

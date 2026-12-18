@@ -35,6 +35,9 @@
 import { polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
 import {
 	POLY_ALGORITHM_NET_PNL_LOOKBACK_DAYS,
+	POLY_PAPER_ARM_MAX_CONDITIONS,
+	POLY_PAPER_ARM_MAX_PLACED_CONDITIONS,
+	POLY_PAPER_ARM_MAX_VERSIONS,
 	type PolyAccountAlgorithmNetPnlQuery,
 	type PolyAccountAlgorithmNetPnlResponse,
 } from "@cogni/poly-node-contracts";
@@ -132,8 +135,14 @@ export function algorithmNetPnlSelect(args: {
 	windowStart: string;
 	windowEnd: string;
 	lookbackStart: string;
+	/**
+	 * Paper arm metrics (task.1791071148): also return settled net per condition, the
+	 * lineage and placed config hashes, and the placed conditions. Needs `mode`.
+	 */
+	armMetrics?: boolean | undefined;
 }): SQL {
 	const f = polyCopyTradeFills;
+	const arm = args.armMetrics === true && args.mode !== undefined;
 	const start = sql`${args.windowStart}::timestamptz`;
 	const end = sql`${args.windowEnd}::timestamptz`;
 	const lookback = sql`${args.lookbackStart}::timestamptz`;
@@ -366,6 +375,29 @@ export function algorithmNetPnlSelect(args: {
 								? sql`count(*) FILTER (WHERE is_open AND token_id IS NOT NULL AND buy_shares - sell_shares > 0) AS open_positions,
             COALESCE(bool_and(token_id IS NOT NULL AND fill_size_unknown = 0 AND buy_shares >= sell_shares) FILTER (WHERE is_open), true) AS open_positions_complete,
             COALESCE(bool_and(fill_size_unknown = 0) FILTER (WHERE is_open), true) AS open_cost_complete,`
+								: sql``
+						}
+            ${
+							arm
+								? sql`(SELECT COALESCE(json_agg(json_build_object('condition_id', bc.condition_id,
+                'net', bc.net::text, 'fills', bc.fills) ORDER BY bc.condition_id), '[]'::json)
+                FROM (SELECT condition_id,
+                    COALESCE(sum((buy_shares - sell_shares) * payout) FILTER (WHERE token_id IS NOT NULL), 0)
+                        + sum(sell_proceeds) - sum(buy_cost) - sum(fees) AS net,
+                    sum(fills) AS fills
+                    FROM tok WHERE is_settled GROUP BY condition_id
+                    ORDER BY condition_id LIMIT ${sql.raw(String(POLY_PAPER_ARM_MAX_CONDITIONS))}) bc) AS arm_by_condition,
+            (SELECT (array_agg(DISTINCT config_hash ORDER BY config_hash)
+                FILTER (WHERE config_hash IS NOT NULL))[1:${sql.raw(String(POLY_PAPER_ARM_MAX_VERSIONS))}] FROM lineage_rows) AS arm_config_hashes,
+            (SELECT count(DISTINCT config_hash) FROM lineage_rows) AS arm_config_hash_count,
+            (SELECT count(*) FILTER (WHERE config_hash IS NULL) FROM lineage_rows) AS arm_null_config_rows,
+            (SELECT (array_agg(DISTINCT config_hash ORDER BY config_hash)
+                FILTER (WHERE config_hash IS NOT NULL))[1:${sql.raw(String(POLY_PAPER_ARM_MAX_VERSIONS))}] FROM orders) AS arm_placed_config_hashes,
+            (SELECT count(DISTINCT config_hash) FROM orders) AS arm_placed_config_hash_count,
+            (SELECT count(DISTINCT condition_id) FROM orders) AS arm_placed_condition_count,
+            (SELECT (array_agg(DISTINCT condition_id ORDER BY condition_id)
+                FILTER (WHERE condition_id IS NOT NULL AND condition_id <> ''))[1:${sql.raw(String(POLY_PAPER_ARM_MAX_PLACED_CONDITIONS))}]
+                FROM orders) AS arm_placed_condition_ids,`
 								: sql``
 						}
 			now() AS read_at,
