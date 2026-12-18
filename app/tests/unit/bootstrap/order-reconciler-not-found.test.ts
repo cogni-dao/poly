@@ -318,6 +318,67 @@ describe("order reconciler: not_found on a closed market (bug.5135)", () => {
 		expect(notFoundLine(h)).toMatchObject({ resolution: "paper_fill_unknown" });
 	});
 
+	it("paper: a prior-boot order (simulatorLost) settles its saved fill on an open market (bug.5201)", async () => {
+		const lost = { issuedBoot: "0123456789ab", currentBoot: "ba9876543210" };
+		const partial = row({
+			mode: "paper",
+			executed_shares: 2,
+			attributes: { size_usdc: 4.95, filled_size_usdc: 1.98, condition_id: COND },
+		});
+		const h = harness([partial], { closed: false });
+		h.getOrderForTenant.mockImplementation(async () => ({
+			status: "not_found" as const,
+			simulatorLost: lost,
+		}));
+		await runReconcileOnce(h.deps);
+		expect(h.readMarketClosed).not.toHaveBeenCalled();
+		expect(h.getOrderTradesForTenant).not.toHaveBeenCalled();
+		const update = h.updateStatus.mock.calls[0]?.[0] as Record<string, unknown>;
+		expect(update).toMatchObject({
+			status: "canceled",
+			filled_size_usdc: 1.98,
+			total_shares: 2,
+			realized_fill_source: "paper_order_receipt",
+			reason: "paper_simulator_lost",
+			final_order_observation: {
+				source: "venue_get_order",
+				status: "canceled",
+				filled_size_usdc: 1.98,
+				fill_evidence: "paper_order_receipt",
+				simulator_lost: { issued_boot: lost.issuedBoot, current_boot: lost.currentBoot },
+			},
+		});
+		const settled = row({
+			mode: "paper",
+			status: "canceled",
+			executed_shares: 2,
+			attributes: {
+				size_usdc: 4.95,
+				filled_size_usdc: 1.98,
+				final_order_observation: update.final_order_observation,
+			},
+		});
+		expect(isLedgerRestingOrder(settled)).toBe(false);
+		expect(ledgerCountedIntentUsdc(settled)).toBe(1.98);
+		expect(resolvedLine(h)).toMatchObject({
+			reason: "paper_simulator_lost",
+			issued_boot: lost.issuedBoot,
+			current_boot: lost.currentBoot,
+			released_usdc: 2.97,
+		});
+	});
+
+	it("live: simulatorLost on a live row proves nothing; the open market keeps it", async () => {
+		const h = harness([row()], { closed: false });
+		h.getOrderForTenant.mockImplementation(async () => ({
+			status: "not_found" as const,
+			simulatorLost: { issuedBoot: "0123456789ab", currentBoot: "ba9876543210" },
+		}));
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus).not.toHaveBeenCalled();
+		expect(notFoundLine(h)).toMatchObject({ resolution: "market_open" });
+	});
+
 	it("resolves canceled-unproven rows (e.g. a quote session's not_found cancel) and bounds work per tick", async () => {
 		const rows = Array.from(
 			{ length: MAX_NOT_FOUND_RESOLUTIONS_PER_TICK + 3 },

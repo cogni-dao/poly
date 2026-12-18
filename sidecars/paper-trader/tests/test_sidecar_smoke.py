@@ -641,6 +641,30 @@ def test_cancel_with_foreign_boot_prefix_returns_404(client):
     assert r.status_code == 404
 
 
+def test_prior_boot_id_answers_simulator_state_lost(client):
+    """bug.5201: this account's well-formed id from another boot proves the
+    order is gone, so get and cancel answer 410 with both boots. Another
+    account's id, a malformed boot and an unknown id stay 404."""
+    key = server._account_key(ACCOUNT_ID)
+    prior = "0123456789ab" if server.BOOT_ID != "0123456789ab" else "ba9876543210"
+    q = f"account_id={ACCOUNT_ID}&starting_balance_usdc={STARTING_BALANCE_USDC}"
+    lost = f"{key}-{prior}-7"
+    for r in (
+        client.get(f"/orders/{lost}?{q}"),
+        client.post(f"/orders/{lost}/cancel?{q}"),
+    ):
+        assert r.status_code == 410, r.text
+        assert r.json()["detail"] == {
+            "code": "simulator_state_lost",
+            "issuedBoot": prior,
+            "currentBoot": server.BOOT_ID,
+        }
+    other = server._account_key("other-account")
+    for oid in (f"{other}-{prior}-7", f"{key}-NOTHEX123456-7", f"{key}-{prior}-x", f"{key}-{server.BOOT_ID}-999999"):
+        assert client.get(f"/orders/{oid}?{q}").status_code == 404, oid
+        assert client.post(f"/orders/{oid}/cancel?{q}").status_code == 404, oid
+
+
 def test_lock_serializes_engine_calls(client):
     """Smoke that the global lock prevents concurrent engine entry.
 

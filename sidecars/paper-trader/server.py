@@ -48,6 +48,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -130,6 +131,50 @@ def _to_upstream_int(external_id: str, account_key: str) -> Optional[int]:
         return None
 
 
+_BOOT_ID_SHAPE = re.compile(r"^[0-9a-f]{12}$")
+
+
+def _prior_boot(external_id: str, account_key: str) -> Optional[str]:
+    """The issuing boot of this account's well-formed order id when another
+    process issued it (bug.5201). Every boot keeps its engine under /tmp, so
+    such an order no longer exists anywhere and can never fill. Returns None
+    for this boot's ids, other accounts' ids and malformed ids."""
+    prefix = f"{account_key}-"
+    if not external_id.startswith(prefix):
+        return None
+    parts = external_id[len(prefix):].split("-")
+    if len(parts) != 2:
+        return None
+    boot, raw = parts
+    if boot == BOOT_ID or not _BOOT_ID_SHAPE.match(boot) or not raw.isdigit():
+        return None
+    return boot
+
+
+def _missing_order(order_id: str, account_key: str) -> HTTPException:
+    """410 `simulator_state_lost` for a prior boot's id; 404 otherwise."""
+    boot = _prior_boot(order_id, account_key)
+    if boot is None:
+        return HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+    log.info(
+        "order from a prior boot",
+        extra={
+            "event": EVENT_SIMULATOR_STATE_LOST,
+            "errorCode": ERROR_SIMULATOR_STATE_LOST,
+            "order_id": order_id,
+            "issuedBoot": boot,
+        },
+    )
+    return HTTPException(
+        status_code=410,
+        detail={
+            "code": ERROR_SIMULATOR_STATE_LOST,
+            "issuedBoot": boot,
+            "currentBoot": BOOT_ID,
+        },
+    )
+
+
 # Cogni `market_id` is `"prediction-market:polymarket:<conditionId>"`
 # (nodes/poly/packages/market-provider/src/adapters/polymarket/polymarket.normalize-fill.ts:79).
 # Upstream `Engine.place_limit_order(slug_or_id, ...)` accepts a Polymarket slug
@@ -162,6 +207,7 @@ EVENT_FILL_LOOP_TICK = "adapter.paper_sidecar.fill_loop.tick_complete"
 EVENT_FILL_LOOP_ERROR = "adapter.paper_sidecar.fill_loop.error"
 EVENT_ORDER_FILLED = "adapter.paper_sidecar.order_filled"
 EVENT_FILL_LOOP_DROPPED = "adapter.paper_sidecar.fill_loop.result_dropped"
+EVENT_SIMULATOR_STATE_LOST = "adapter.paper_sidecar.simulator_state_lost"
 
 # Error code enum — every error log includes one of these so Loki/dashboards
 # can distinguish timeout vs upstream-bug vs our-bug vs market-not-found.
@@ -169,6 +215,7 @@ ERROR_UPSTREAM_ENGINE_FAILED = "upstream_engine_failed"
 ERROR_UPSTREAM_NO_ORDER_ID = "upstream_no_order_id"
 ERROR_NOT_FOUND = "not_found"
 ERROR_INVALID_ORDER_ID = "invalid_order_id"
+ERROR_SIMULATOR_STATE_LOST = "simulator_state_lost"
 ERROR_FILL_LOOP_ITERATION = "fill_loop_iteration_failed"
 ERROR_FILL_LOOP_UNMAPPED_ID = "fill_loop_result_unmapped_id"
 
@@ -746,7 +793,7 @@ class Sidecar:
         if int_id is None:
             # Different BOOT_ID (issued by a prior process), missing prefix, or
             # not parseable as int — none of those can exist in this engine.
-            raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+            raise _missing_order(order_id, self.account_key)
 
         with action_lock(self.lock, deadline):
             try:
@@ -790,7 +837,7 @@ class Sidecar:
             deadline.remaining()
         st = self.orders.get(order_id)
         if st is None:
-            raise HTTPException(status_code=404, detail="not_found")
+            raise _missing_order(order_id, self.account_key)
         return _to_receipt(st)
 
     def list_open_orders(self, deadline: ActionDeadline | None = None) -> list[OrderReceipt]:

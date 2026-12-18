@@ -19,7 +19,10 @@
  * @public
  */
 
-import type { OrderReceipt } from "@cogni/poly-market-provider";
+import type {
+  OrderReceipt,
+  PaperSimulatorLost,
+} from "@cogni/poly-market-provider";
 
 import type {
   LedgerPositionLifecycle,
@@ -278,4 +281,65 @@ export function tradeHistoryZeroObservation(
 		observed_at: observedAt,
 		fill_evidence: "clob_order_trades_zero",
 	};
+}
+
+/** bug.5201 — `attributes.reason` for a paper row settled because its sidecar boot is gone. */
+export const PAPER_SIMULATOR_LOST_REASON = "paper_simulator_lost";
+
+/**
+ * Terminal write for a paper order that can no longer execute: settle the fill
+ * already saved from its paper receipts (poly-order-lifecycle rule 4). Callers
+ * own the proof: a closed market, or the sidecar's `simulatorLost` answer.
+ * Null for a non-paper row or an incoherent saved fill; the row then stays
+ * unresolved. Never raises the saved fill.
+ */
+export function paperSavedFillTerminal(
+  row: Pick<LedgerRow, "mode" | "client_order_id" | "attributes" | "executed_shares">,
+  orderId: string,
+  observedAt: string,
+  reason: string,
+  simulatorLost?: PaperSimulatorLost,
+): UpdateStatusInput | null {
+  if (row.mode !== "paper") return null;
+  const rawCost = row.attributes?.filled_size_usdc;
+  const cost = rawCost === undefined || rawCost === null ? 0 : Number(rawCost);
+  const shares = row.executed_shares ?? 0;
+  if (
+    !Number.isFinite(cost) ||
+    cost < 0 ||
+    !Number.isFinite(shares) ||
+    shares < 0 ||
+    cost > 0 !== shares > 0
+  )
+    return null;
+  return {
+    client_order_id: row.client_order_id,
+    order_id: orderId,
+    status: "canceled",
+    filled_size_usdc: cost,
+    ...(cost > 0
+      ? {
+          total_shares: shares,
+          fill_price: cost / shares,
+          realized_fill_source: "paper_order_receipt" as const,
+        }
+      : {}),
+    reason,
+    final_order_observation: {
+      source: "venue_get_order",
+      order_id: orderId,
+      status: "canceled",
+      filled_size_usdc: cost,
+      observed_at: observedAt,
+      fill_evidence: "paper_order_receipt",
+      ...(simulatorLost
+        ? {
+            simulator_lost: {
+              issued_boot: simulatorLost.issuedBoot,
+              current_boot: simulatorLost.currentBoot,
+            },
+          }
+        : {}),
+    },
+  };
 }

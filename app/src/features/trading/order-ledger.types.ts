@@ -459,6 +459,12 @@ export interface VenueGetOrderFinalObservation {
 		| "explicit_zero_size_matched"
 		| "clob_associated_trades"
 		| "paper_order_receipt";
+	/**
+	 * bug.5201 — the paper sidecar answered 410 `simulator_state_lost`: a prior
+	 * boot issued this order and its simulator is gone. Attribution only; the
+	 * finality evidence stays the saved paper receipt fill.
+	 */
+	simulator_lost?: { issued_boot: string; current_boot: string };
 }
 
 /**

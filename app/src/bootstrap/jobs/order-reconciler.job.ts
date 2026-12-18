@@ -69,6 +69,7 @@ import type {
 	OrderStatus,
 	OrderTradeFills,
 	OrderTradeFillsQuery,
+	PaperSimulatorLost,
 } from "@cogni/poly-market-provider";
 
 import {
@@ -80,6 +81,8 @@ import {
 	ledgerExecutedUsdc,
 	mergeVenueFillRole,
 	type OrderLedger,
+	PAPER_SIMULATOR_LOST_REASON,
+	paperSavedFillTerminal,
 	tradeHistoryZeroObservation,
 } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
@@ -357,6 +360,7 @@ export async function runReconcileOnce(
 	async function resolveNotFound(
 		row: LedgerRow,
 		orderId: string,
+		simulatorLost?: PaperSimulatorLost,
 	): Promise<
 		| "released"
 		| "filled"
@@ -371,6 +375,18 @@ export async function runReconcileOnce(
 		| "write_failed"
 	> {
 		const paper = row.mode === "paper";
+		// bug.5201: the sidecar proved a prior boot issued this paper order, so
+		// it can never fill; no market-state proof is needed.
+		if (paper && simulatorLost) {
+			if (notFoundBudget <= 0) return "budget_exhausted";
+			notFoundBudget--;
+			return resolvePaperNotFound(
+				row,
+				orderId,
+				rowConditionId(row),
+				simulatorLost,
+			);
+		}
 		const nowMs = clock().getTime();
 		const settledCancelAck =
 			!paper && hasSettledMakerCancelAck(row, orderId, nowMs);
@@ -524,44 +540,25 @@ export async function runReconcileOnce(
 	async function resolvePaperNotFound(
 		row: LedgerRow,
 		orderId: string,
-		conditionId: string,
+		conditionId: string | null,
+		simulatorLost?: PaperSimulatorLost,
 	): Promise<"released" | "paper_fill_unknown" | "write_failed"> {
-		const rawCost = row.attributes?.filled_size_usdc;
-		const cost =
-			rawCost === undefined || rawCost === null ? 0 : Number(rawCost);
+		const reason = simulatorLost
+			? PAPER_SIMULATOR_LOST_REASON
+			: NOT_FOUND_CLOSED_MARKET_REASON;
+		const terminal = paperSavedFillTerminal(
+			row,
+			orderId,
+			clock().toISOString(),
+			reason,
+			simulatorLost,
+		);
+		if (!terminal) return "paper_fill_unknown";
+		const cost = terminal.filled_size_usdc ?? 0;
 		const shares = row.executed_shares ?? 0;
-		if (
-			!Number.isFinite(cost) ||
-			cost < 0 ||
-			!Number.isFinite(shares) ||
-			shares < 0 ||
-			cost > 0 !== shares > 0
-		)
-			return "paper_fill_unknown";
 		const reservedBefore = ledgerCountedIntentUsdc(row);
 		try {
-			await deps.ledger.updateStatus({
-				client_order_id: row.client_order_id,
-				order_id: orderId,
-				status: "canceled",
-				filled_size_usdc: cost,
-				...(cost > 0
-					? {
-							total_shares: shares,
-							fill_price: cost / shares,
-							realized_fill_source: "paper_order_receipt" as const,
-						}
-					: {}),
-				reason: NOT_FOUND_CLOSED_MARKET_REASON,
-				final_order_observation: {
-					source: "venue_get_order",
-					order_id: orderId,
-					status: "canceled",
-					filled_size_usdc: cost,
-					observed_at: clock().toISOString(),
-					fill_evidence: "paper_order_receipt",
-				},
-			});
+			await deps.ledger.updateStatus(terminal);
 		} catch (err: unknown) {
 			const { err_class, err_code } = safeErrorDimensions(err);
 			deps.metrics.incr(ORDER_RECONCILER_METRICS.errorsTotal, {});
@@ -582,7 +579,7 @@ export async function runReconcileOnce(
 		try {
 			deps.onOrderChanged?.(row, {
 				status: "canceled",
-				reason: NOT_FOUND_CLOSED_MARKET_REASON,
+				reason,
 			});
 		} catch {
 			// The write is durable; a wake failure cannot undo it.
@@ -600,8 +597,14 @@ export async function runReconcileOnce(
 				mode: "paper",
 				from: row.status,
 				to: "canceled",
-				reason: NOT_FOUND_CLOSED_MARKET_REASON,
+				reason,
 				evidence: "paper_order_receipt",
+				...(simulatorLost
+					? {
+							issued_boot: simulatorLost.issuedBoot,
+							current_boot: simulatorLost.currentBoot,
+						}
+					: {}),
 				trades_n: 0,
 				filled_shares: shares,
 				filled_usdc: cost,
@@ -656,7 +659,11 @@ export async function runReconcileOnce(
 				}
 				if (!("found" in result)) {
 					syncedIds.push(row.client_order_id);
-					const resolution = await resolveNotFound(row, row.order_id);
+					const resolution = await resolveNotFound(
+						row,
+						row.order_id,
+						result.simulatorLost,
+					);
 					if (resolution !== "released" && resolution !== "filled")
 						log.info(
 							{
