@@ -203,4 +203,25 @@ describe("withFixedTag", () => {
       CTX
     );
   });
+
+  it("composes as the host wires it: domain and tag fixed, one write per run", async () => {
+    const exec = vi.fn(async () => ({ id: "h1" }));
+    const tool = limitToolSuccessesPerRun(
+      withFixedTag(
+        withFixedArgs(runtime(exec), { domain: "strategy" }),
+        "autoresearch"
+      ),
+      1,
+      "one per tick"
+    );
+
+    await tool.exec({ id: "h1", domain: "poly", tags: ["maker"] }, CTX);
+    await expect(tool.exec({ id: "h2" }, CTX)).rejects.toThrow("one per tick");
+
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(exec).toHaveBeenCalledWith(
+      { id: "h1", domain: "strategy", tags: ["maker", "autoresearch"] },
+      CTX
+    );
+  });
 });
