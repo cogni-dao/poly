@@ -1246,6 +1246,7 @@ describe("maker recovery", () => {
 				report,
 				cancel: refused,
 				read: unreadable,
+				strictOpenOrders: true,
 				listOpenOrders: vi.fn(async () => [{ orderId: "venue-c4" }]),
 				readTrades,
 			}),
@@ -1260,6 +1261,27 @@ describe("maker recovery", () => {
 			}),
 		);
 
+		// An outage or rate limit never settles, even with an empty list.
+		for (const status of [429, 503]) {
+			expect(
+				await recoverMakerOrders({
+					ledger,
+					billingAccountId: "acct",
+					mode: "live",
+					report: vi.fn(),
+					cancel: refused,
+					read: vi.fn(async () => {
+						throw new Error(
+							`PolymarketClobAdapter.getOrder: CLOB read failed (http_status=${status})`,
+						);
+					}),
+					strictOpenOrders: true,
+					listOpenOrders: vi.fn(async () => []),
+					readTrades,
+				}),
+			).toBe(false);
+		}
+		// A degraded (non-strict) open-order list never settles either.
 		expect(
 			await recoverMakerOrders({
 				ledger,
@@ -1268,6 +1290,21 @@ describe("maker recovery", () => {
 				report: vi.fn(),
 				cancel: refused,
 				read: unreadable,
+				listOpenOrders: vi.fn(async () => []),
+				readTrades,
+			}),
+		).toBe(false);
+		expect(updateStatus).not.toHaveBeenCalled();
+
+		expect(
+			await recoverMakerOrders({
+				ledger,
+				billingAccountId: "acct",
+				mode: "live",
+				report: vi.fn(),
+				cancel: refused,
+				read: unreadable,
+				strictOpenOrders: true,
 				listOpenOrders: vi.fn(async () => []),
 				readTrades,
 			}),

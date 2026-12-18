@@ -503,12 +503,19 @@ export function startMakerControlRuntime(deps: {
 								if (!opts.stillCurrent()) {
 									throw new Error("maker_stop_superseded");
 								}
+								// Prefer the strict all-signer read; it throws instead of
+								// degrading to an empty list.
+								if (deps.readVenue) {
+									const venue = await deps.readVenue(opts.account);
+									return venue.orders.map((o) => ({ orderId: o.orderId }));
+								}
 								const executor = await getExecutor();
 								if (!executor.listOpenOrders) {
 									throw new Error("open_orders_unavailable");
 								}
 								return executor.listOpenOrders();
 							},
+							...(deps.readVenue ? { strictOpenOrders: true } : {}),
 							readTrades: async (id, query) => {
 								if (!opts.stillCurrent()) {
 									throw new Error("maker_stop_superseded");
