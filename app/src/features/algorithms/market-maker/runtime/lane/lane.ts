@@ -1412,6 +1412,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				observe(id);
 				return;
 			}
+			// A restored witness can receive book updates before its initial
+			// metadata refresh. The first game callback validates all facts.
+			if (restoring && !facts.gameObservation?.()) return;
 			const at = now();
 			const failure = factsReadinessFailure(assignment, facts, at);
 			if (
@@ -2806,7 +2809,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			witnesses.set(id, e);
 			prepared.set(id, candidate);
 			if (e.phase === "active") staged.set(id, new Set());
-			refreshes.push(facts.refresh());
+			// Capture each opening before a later poll can replace it while
+			// another feed is still warming. Active games have no first batch.
+			else subscribe(id, candidate);
+			refreshes.push(
+				facts.refresh().then(() => {
+					if (e.phase === "armed") observe(id);
+				}),
+			);
 		}
 		const [risk] = await Promise.all([
 			riskAllowsAdmission(),
@@ -2828,11 +2838,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			await new Promise((resolve) => globalThis.setTimeout(resolve, 100));
 		if (!live()) return;
 		recoveryMarkets();
-		for (const [id, c] of prepared)
-			if (!staged.has(id)) {
-				subscribe(id, c);
-				observe(id, true);
-			}
+		for (const id of prepared.keys()) if (!staged.has(id)) observe(id, true);
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,

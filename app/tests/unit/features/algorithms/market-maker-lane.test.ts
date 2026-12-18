@@ -1102,6 +1102,7 @@ describe("market-maker slate (task.1791071066)", () => {
 	/** A slate lane over fake ports; every knob a review finding needs. */
 	function slateLane(opts: {
 		restored?: MakerEntry | MakerEntry[];
+		refresh?: (id: string) => Promise<void>;
 		observationSlots?: number;
 		maxMarkets: number;
 		live: readonly MarketMakerGameMarket[];
@@ -1296,7 +1297,7 @@ describe("market-maker slate (task.1791071066)", () => {
 						return () => callbacks.delete(assignment.conditionId);
 					},
 					stop() {},
-					refresh: async () => {},
+					refresh: async () => opts.refresh?.(assignment.conditionId),
 					bookQuality: () => scenario.bookQuality,
 				};
 			},
@@ -1462,7 +1463,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop("handover");
 		},
 	);
-	it("fills trading slots from verified records even after a rejected game", async () => {
+	function activeRecords() {
 		const live = games.slice(0, 3);
 		const restored = live.map(
 			({ conditionId }, i): MakerEntry => ({
@@ -1484,6 +1485,37 @@ describe("market-maker slate (task.1791071066)", () => {
 				expiresAtMs: SLATE_NOW + 7200000,
 			}),
 		);
+		return { live, restored };
+	}
+	it("does not extend the first opening while a sibling refresh is pending", async () => {
+		const { live, restored } = activeRecords();
+		let release = () => {};
+		const slow = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const h = slateLane({
+			maxMarkets: 2,
+			live,
+			startLive: true,
+			restored: restored
+				.slice(1)
+				.map((e) => ({ ...e, phase: "armed", enteredAtMs: null })),
+			refresh: async (id) => {
+				if (id === required(live[2]).conditionId) await slow;
+			},
+		});
+		await tick();
+		for (let i = 0; i < 4; i++) {
+			h.nowRef.ms += 10000;
+			await h.poll();
+		}
+		release();
+		await h.prepare();
+		expect(h.fences.some((allowed) => allowed())).toBe(false);
+		await h.lane.stop("handover");
+	});
+	it("fills trading slots from verified records even after a rejected game", async () => {
+		const { live, restored } = activeRecords();
 		const h = slateLane({
 			maxMarkets: 1,
 			observationSlots: 3,
