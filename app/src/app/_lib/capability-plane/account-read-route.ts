@@ -61,6 +61,10 @@ type AccountReadRouteConfig<TOperation extends AccountReadOperation> = {
    */
   resolveDb: () => Database;
   eventName: EventName;
+  readExternal?: (
+    input: z.infer<TOperation["input"]>,
+    accountId: string
+  ) => Promise<z.infer<TOperation["output"]>>;
   classifyError?: (error: unknown) => "invalid_input" | undefined;
 } & (
   | (AccountReadRouteBinding<TOperation> & { createRequestBinding?: never })
@@ -104,6 +108,7 @@ export function accountReadGetHandler<TOperation extends AccountReadOperation>(
       rawInput,
       eventName: config.eventName,
       handler: binding.handler,
+      ...(config.readExternal ? { readExternal: config.readExternal } : {}),
       ...(config.classifyError ? { classifyError: config.classifyError } : {}),
       ...(binding.extra ? { extra: binding.extra } : {}),
     });
@@ -113,6 +118,11 @@ export function accountReadGetHandler<TOperation extends AccountReadOperation>(
         return NextResponse.json(outcome.data, {
           status: ACCOUNT_READ_HTTP_STATUS.ok,
         });
+      case "unavailable":
+        return NextResponse.json(
+          { status: "unavailable" },
+          { status: ACCOUNT_READ_HTTP_STATUS.unavailable }
+        );
       case "invalid_input":
         return NextResponse.json(
           {

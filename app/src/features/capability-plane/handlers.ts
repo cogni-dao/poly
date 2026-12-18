@@ -55,6 +55,8 @@ export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
 	PolyAccountReadOperationId,
 	EventName
 > = {
+	"poly.account.venue-open-orders.v1":
+		EVENT_NAMES.POLY_ACCOUNT_VENUE_OPEN_ORDERS_COMPLETE,
 	"poly.research-copy-trade-pnl.v1":
 		EVENT_NAMES.POLY_RESEARCH_COPY_TRADE_PNL_COMPLETE,
 	"poly.research-copy-trade-investigation.v1":

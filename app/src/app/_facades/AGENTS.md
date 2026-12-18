@@ -36,6 +36,8 @@ Thin app-layer wrappers that resolve dependencies, bind request context, map DTO
 
 ## Public Surface
 
+- `venueOpenOrdersGet` binds authenticated account reads to the live venue observer.
+
 - **Exports:** `authenticateQualification / qualifyDeployment` (service-authenticated release qualification); feature facade functions for use-case coordination, including operator-attested identity nonce creation and redemption; `algorithmNetPnlGet` (authenticated app-role account-read transport)
 - **Files considered API:** \*_/_.server.ts
 

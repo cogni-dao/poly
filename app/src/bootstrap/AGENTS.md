@@ -53,6 +53,8 @@ operator dependency-cruiser rules do not run in this repository.
 
 ## Public Surface
 
+- `readVenueOpenOrders` wires custody and a native reader to the account feature in `poly-venue-open-orders.ts`.
+
 - **Exports:**
   - `verifySystemTenant(serviceAccountService)` - Startup healthcheck: fails fast if cogni_system billing account missing (per SYSTEM_TENANT_STARTUP_CHECK)
   - `startSystemTenantAssertionOnBoot(serviceAccountService)` - Native startup awaits the retained tenant qualification; failures exit 1. Inert in tests
