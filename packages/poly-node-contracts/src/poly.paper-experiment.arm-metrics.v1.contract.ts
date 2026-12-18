@@ -142,8 +142,7 @@ export type PolyPaperArmMetricsResponse = z.infer<
  */
 export const polyPaperExperimentArmMetricsOperation = {
 	id: "poly.paper-experiment.arm-metrics.v1",
-	summary:
-		"Paper net P&L, version key evidence, settled net per condition and skip counts of one algorithm in one account",
+	summary: "Paper net P&L and version evidence of one algorithm",
 	input: PolyPaperArmMetricsQuerySchema,
 	output: PolyPaperArmMetricsResponseSchema,
 } as const;
