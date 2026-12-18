@@ -50,6 +50,8 @@ export async function recoverMakerOrders(deps: {
 	cancel: (orderId: string) => Promise<CancelOrderOutcome>;
 	read: (orderId: string) => Promise<GetOrderResult>;
 	listOpenOrders?: () => Promise<Array<{ orderId: string }>>;
+	/** listOpenOrders is the complete all-signer venue read and throws when unavailable. */
+	strictOpenOrders?: boolean;
 	readTrades?: (
 		orderId: string,
 		query: OrderTradeFillsQuery,
@@ -77,8 +79,15 @@ export async function recoverMakerOrders(deps: {
 		cancelProven: boolean;
 		pendingFillAccounting: boolean;
 		isNotFound: boolean;
+		/** The venue refused the cancel and the order read failed outright. */
+		refusedUnreadable?: boolean;
 	}): Promise<"resolved" | "unconfirmed"> => {
-		if (!deps.readTrades || (!opts.isNotFound && !opts.pendingFillAccounting)) {
+		if (
+			!deps.readTrades ||
+			(!opts.isNotFound &&
+				!opts.pendingFillAccounting &&
+				!opts.refusedUnreadable)
+		) {
 			return "unconfirmed";
 		}
 		const conditionId = extractConditionId(opts.row);
@@ -191,8 +200,9 @@ export async function recoverMakerOrders(deps: {
 							ack.mode === deps.mode &&
 							ack.order_id === row.order_id &&
 							typeof ack.observed_at === "string";
+						let outcome: CancelOrderOutcome | null = null;
 						if (!cancelProven) {
-							const outcome = await deps.cancel(row.order_id).catch(() => {
+							outcome = await deps.cancel(row.order_id).catch(() => {
 								deps.report({ phase: "cancel_failed", order_id: row.order_id });
 								return null;
 							});
@@ -210,8 +220,13 @@ export async function recoverMakerOrders(deps: {
 							}
 						}
 						let pendingFillAccounting = false;
+						let readError: string | undefined;
 						const result = await deps.read(row.order_id).catch((err) => {
 							pendingFillAccounting = isFillAccountingPendingError(err);
+							readError = (err instanceof Error ? err.message : String(err)).slice(
+								0,
+								160,
+							);
 							return null;
 						});
 						if (
@@ -236,12 +251,24 @@ export async function recoverMakerOrders(deps: {
 								result !== null &&
 								"status" in result &&
 								result.status === "not_found";
+							// A refused cancel plus an unreadable order cannot be resting
+							// unless the open-order list shows it; trades settle its fills.
+							// Only a definitive client refusal counts; outages and 429 never do.
+							const refusedUnreadable =
+								deps.strictOpenOrders === true &&
+								result === null &&
+								!pendingFillAccounting &&
+								/http_status=4\d\d/.test(readError ?? "") &&
+								!/http_status=429/.test(readError ?? "") &&
+								(outcome?.status === "not_canceled" ||
+									outcome?.status === "not_found");
 							const resolved = await tryResolveFromTrades({
 								row,
 								orderId: row.order_id,
 								cancelProven,
 								pendingFillAccounting,
 								isNotFound,
+								refusedUnreadable,
 							});
 							if (resolved === "resolved") continue;
 							if (!cancelProven || (result && "found" in result))
@@ -251,6 +278,19 @@ export async function recoverMakerOrders(deps: {
 									? "cancel_ack_verified"
 									: "read_unconfirmed",
 								order_id: row.order_id,
+								cancel_status: outcome?.status ?? null,
+								...(outcome?.status === "not_canceled"
+									? { cancel_reason: outcome.reason.slice(0, 160) }
+									: {}),
+								read_kind:
+									result === null
+										? pendingFillAccounting
+											? "fill_accounting_pending"
+											: "error"
+										: "found" in result
+											? `found:${result.found.status}`
+											: "not_found",
+								...(readError ? { read_error: readError } : {}),
 							});
 							continue;
 						}
