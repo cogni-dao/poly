@@ -102,7 +102,7 @@ export async function readMakerEntries(
  and armed_at_ms > 0 and armed_at_ms <= extract(epoch from now())*1000
  and (phase <> 'active' or (entered_at_ms>=armed_at_ms and entered_at_ms<=extract(epoch from now())*1000))
  order by case phase when 'active' then 0 when 'armed' then 1 else 2 end,
- entered_at_ms, start_ms, condition_id limit 200`);
+ entered_at_ms desc nulls last, start_ms, condition_id limit 200`);
 	});
 	return rows.flatMap((row) => {
 		const tokens = row.tokens;

@@ -1101,7 +1101,8 @@ describe("market-maker slate (task.1791071066)", () => {
 
 	/** A slate lane over fake ports; every knob a review finding needs. */
 	function slateLane(opts: {
-		restored?: MakerEntry;
+		restored?: MakerEntry | MakerEntry[];
+		observationSlots?: number;
 		maxMarkets: number;
 		live: readonly MarketMakerGameMarket[];
 		listFails?: { value: boolean };
@@ -1187,7 +1188,9 @@ describe("market-maker slate (task.1791071066)", () => {
 		const lane = startMarketMakerLane({
 			...(opts.restored
 				? {
-						restoreEntries: [opts.restored],
+						restoreEntries: Array.isArray(opts.restored)
+							? opts.restored
+							: [opts.restored],
 						entryJournal: {
 							revision: () => 1,
 							buildSha: "build",
@@ -1213,7 +1216,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				maxMarkets: opts.maxMarkets,
 				config: {
 					...DEFAULT_MARKET_MAKER_CONFIG,
-					observationSlots: opts.maxMarkets,
+					observationSlots: opts.observationSlots ?? opts.maxMarkets,
 				},
 				...(opts.risk ? { risk: opts.risk } : {}),
 			},
@@ -1459,6 +1462,43 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop("handover");
 		},
 	);
+	it("fills trading slots from verified records even after a rejected game", async () => {
+		const live = games.slice(0, 3);
+		const restored = live.map(
+			({ conditionId }, i): MakerEntry => ({
+				conditionId,
+				revision: 1,
+				phase: "active",
+				eventId: i === 0 ? "stale" : `event-${conditionId}`,
+				eventSlug: `soccer-team${i}-other${i}-2026-12-11`,
+				sport: "soccer",
+				requiresLivePeriod: true,
+				startMs: SLATE_NOW + 120000,
+				endMs: SLATE_NOW + 7200000,
+				tokens: [
+					{ tokenId: TOKEN_A, outcome: "A" },
+					{ tokenId: TOKEN_B, outcome: "B" },
+				],
+				armedAtMs: SLATE_NOW - 10000,
+				enteredAtMs: SLATE_NOW - 1000 - i,
+				expiresAtMs: SLATE_NOW + 7200000,
+			}),
+		);
+		const h = slateLane({
+			maxMarkets: 1,
+			observationSlots: 3,
+			live,
+			startLive: true,
+			restored,
+		});
+		await h.lane.recoveryReady;
+		expect([...h.lane.recoveryMarkets().keys()]).toEqual([
+			required(live[1]).conditionId,
+		]);
+		await h.prepare();
+		expect(h.started).toEqual([required(live[1]).conditionId]);
+		await h.lane.stop("handover");
+	});
 	it("refuses a first-seen live soccer snapshot after restart", async () => {
 		const h = slateLane({
 			maxMarkets: 1,

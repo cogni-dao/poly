@@ -2742,12 +2742,35 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		return result.kind !== "fatal";
 	}
 	function recoveryMarkets() {
-		for (const id of staged.keys())
-			if (!verified(id)) {
-				staged.delete(id);
-				revoke(id, "spent");
-				discard(id);
+		// Older writers may leave more active records than the trading cap.
+		// A rejected candidate must never consume a slot ahead of a live game.
+		let accepted = 0;
+		for (const id of staged.keys()) {
+			const full = accepted >= maxMarkets;
+			if (!full && verified(id)) {
+				accepted++;
+				continue;
 			}
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "entry_recovery_rejected",
+					build_sha: deps.entryJournal?.buildSha,
+					condition_id: id,
+					reason: full
+						? "slate_full"
+						: !riskClear
+							? "risk_unavailable"
+							: monotonicNow() > recoveryDeadline
+								? "deadline"
+								: "market_not_verified",
+				},
+				"maker declined a prior active record",
+			);
+			staged.delete(id);
+			revoke(id, "spent");
+			discard(id);
+		}
 		return staged;
 	}
 	async function restore(entries: readonly MakerEntry[]) {
@@ -2761,7 +2784,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				e.expiresAtMs <= now() ||
 				(e.phase !== "armed" && e.phase !== "active") ||
 				prepared.size >= deps.lane.config.observationSlots ||
-				(e.phase === "active" && (!e.enteredAtMs || staged.size >= maxMarkets))
+				(e.phase === "active" && !e.enteredAtMs)
 			)
 				continue;
 			const assignment = marketMakerAssignment(
@@ -2815,6 +2838,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 				phase: "entry_recovery",
 				build_sha: deps.entryJournal?.buildSha,
+				active_records: entries.filter((e) => e.phase === "active").length,
 				eligible: [...staged.keys()],
 				loaded: entries.length,
 				...riskStatusFields(),
