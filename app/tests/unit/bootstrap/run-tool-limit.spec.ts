@@ -5,7 +5,7 @@
  * Module: `@tests/unit/bootstrap/run-tool-limit`
  * Purpose: Pin the code-side write bound the autoresearch run relies on.
  * Scope: The wrapper alone, over a fake runtime.
- * Invariants: COUNT_SUCCESSES_ONLY; REFUSAL_IS_A_TOOL_ERROR.
+ * Invariants: COUNT_SUCCESSES_ONLY; SLOT_RESERVED_BEFORE_THE_WRITE; REFUSAL_IS_A_TOOL_ERROR.
  * Side-effects: none
  * Links: task.1791071039
  * @internal
@@ -50,6 +50,35 @@ describe("limitToolSuccessesPerRun", () => {
     await expect(limited.exec({}, CTX)).rejects.toThrow("denied");
     await expect(limited.exec({}, CTX)).resolves.toEqual({ id: "h1" });
     await expect(limited.exec({}, CTX)).rejects.toThrow("one per tick");
+  });
+
+  it("refuses the second of two writes made in the same model turn", async () => {
+    let release: (value: unknown) => void = () => {};
+    const exec = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        })
+    );
+    const limited = limitToolSuccessesPerRun(runtime(exec), 1, "one per tick");
+
+    const first = limited.exec({ id: "h1" }, CTX);
+    const second = limited.exec({ id: "h2" }, CTX);
+    await expect(second).rejects.toThrow("one per tick");
+    release({ id: "h1" });
+    await expect(first).resolves.toEqual({ id: "h1" });
+    expect(exec).toHaveBeenCalledTimes(1);
+  });
+
+  it("frees the slot when the write in flight fails", async () => {
+    const exec = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("denied"))
+      .mockResolvedValueOnce({ id: "h1" });
+    const limited = limitToolSuccessesPerRun(runtime(exec), 1, "one per tick");
+
+    await expect(limited.exec({}, CTX)).rejects.toThrow("denied");
+    await expect(limited.exec({}, CTX)).resolves.toEqual({ id: "h1" });
   });
 
   it("keeps a separate count for each run and leaves the tool otherwise unchanged", async () => {

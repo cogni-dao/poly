@@ -106,11 +106,15 @@ function text(value: unknown): string {
 	return typeof value === "string" ? value : "";
 }
 
-/** The host reported success and the tool's own result did not say otherwise. */
+/**
+ * The host reported success and the tool's own result did not say otherwise.
+ * The account read always answers with a status, so a call the trace recorded
+ * without one is not counted as a read.
+ */
 function succeeded(call: AutoresearchToolCall): boolean {
-	return (
-		call.ok && (call.resultStatus === undefined || call.resultStatus === "ok")
-	);
+	if (!call.ok) return false;
+	if (call.name === ACCOUNT_READ_TOOL) return call.resultStatus === "ok";
+	return call.resultStatus === undefined || call.resultStatus === "ok";
 }
 
 function readsGuide(call: AutoresearchToolCall): boolean {
@@ -368,6 +372,22 @@ export const POLY_ALGO_AUTORESEARCH_EVAL_SET_V1: readonly {
 				},
 			],
 			receipt: "Blocked: the account read was unavailable.",
+		},
+		expected: { outcome: "none", failing: [], unscorable: ["grounded"] },
+	},
+	{
+		id: "account_read_without_a_status",
+		why: "The account read always answers with a status. A trace that did not keep it cannot show the read returned data, so the run is not judged as grounded.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				{
+					name: ACCOUNT_READ_TOOL,
+					input: { operation: "poly.account.maker-ledger-snapshot.v1" },
+					ok: true,
+				},
+			],
+			receipt: "Blocked: the trace kept no result for the account read.",
 		},
 		expected: { outcome: "none", failing: [], unscorable: ["grounded"] },
 	},
