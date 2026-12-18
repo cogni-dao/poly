@@ -10,6 +10,7 @@
  * Scope: one process-wide number. Set only by the deploy-qualification route
  *   after a verified readback whose sourceSha equals APP_BUILD_SHA.
  * Invariants:
+ *   - LATEST_READBACK_WINS: a later verified readback replaces the value.
  *   - ONE_VALUE_PER_PROCESS: held on globalThis, because Next.js can load a
  *     module twice in one process (bug.5066).
  *   - UNQUALIFIED_IS_ZERO: a pod that was never qualified (crash loop,
@@ -26,11 +27,15 @@ const LISTENERS = Symbol.for("cogni.poly.jobLeaderQualifiedListeners");
 
 type Holder = { [KEY]?: number; [LISTENERS]?: Array<() => void> };
 
-/** Record a verified qualification readback. Keeps the earliest value and wakes the elector. */
+/**
+ * Record a verified qualification readback and wake the elector. A LATER
+ * readback replaces the value, so an operator rollback that re-reads a still
+ * running older pod lets it lead again (review wia-ea289008 C1).
+ */
 export function markQualifiedForLeadership(iat: number): void {
 	if (!Number.isInteger(iat) || iat <= 0) return;
 	const holder = globalThis as Holder;
-	if (holder[KEY]) return;
+	if ((holder[KEY] ?? 0) >= iat) return;
 	holder[KEY] = iat;
 	for (const listener of holder[LISTENERS] ?? []) {
 		try {

@@ -54,15 +54,17 @@ describe("leader qualification mark", () => {
 		).toBeNull();
 	});
 
-	it("keeps the first iat and wakes listeners once", () => {
+	it("keeps the latest readback iat and wakes listeners on each increase", () => {
 		reset();
 		const listener = vi.fn();
 		onQualifiedForLeadership(listener);
 		expect(qualifiedLeadershipIat()).toBe(0);
 		markQualifiedForLeadership(100);
-		markQualifiedForLeadership(200);
+		markQualifiedForLeadership(50);
 		markQualifiedForLeadership(-1);
 		expect(qualifiedLeadershipIat()).toBe(100);
-		expect(listener).toHaveBeenCalledTimes(1);
+		markQualifiedForLeadership(200);
+		expect(qualifiedLeadershipIat()).toBe(200);
+		expect(listener).toHaveBeenCalledTimes(2);
 	});
 });

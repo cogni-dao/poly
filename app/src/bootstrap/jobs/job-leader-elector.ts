@@ -414,7 +414,7 @@ export function startJobLeaderElector(
 							"a newer build is waiting for the job-runner lock — standing by",
 						);
 					}
-					schedule(retryMs);
+					schedule(standbyRetryMs());
 					return;
 				}
 			}
