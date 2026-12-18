@@ -21,6 +21,9 @@ import {
 	type PaperExperimentReader,
 } from "@/bootstrap/capabilities/paper-experiment-calculator";
 
+// createGoalMetrics reads the node id from repo-spec; no server env in unit tests.
+vi.mock("@/shared/config", () => ({ getNodeId: () => "test-node" }));
+
 const MAKER = "poly.market-maker.two-sided";
 const START = "2026-12-11T00:00:00.000Z";
 const END = "2026-12-18T00:00:00.000Z";
