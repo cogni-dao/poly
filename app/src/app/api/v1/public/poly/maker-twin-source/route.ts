@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@app/api/v1/public/poly/maker-twin-source/route`
+ * Purpose: Public GET of this environment's `poly.maker.twin-source.v1` stamp: the named source
+ *   maker's control revision and policy, policy hash, runtime-confirmed version key, and (with
+ *   `?settled=1`) its settled 7-day net P&L subset (task.1791071152, hub atom `production-twin`).
+ * Scope: Transport only. The service reads through the capability plane as `node-ai`.
+ * Invariants:
+ *   - OWNER_PUBLISHED_EXCEPTION: a fixed-shape body the source owner approved; no account,
+ *     wallet, order or market id. Not delegated `node-ai` privilege.
+ *   - NAMED_SOURCE_ONLY: no named source → 404 with no database read.
+ *   - BOUNDED: `wrapPublicRoute` rate limit; `Cache-Control` 15 s + 15 s stale.
+ * Side-effects: IO (capability reads through the service).
+ * Links: https://poly.cognidao.org/knowledge/production-twin, work/items/task.1791071152
+ * @public
+ */
+
+import { NextResponse } from "next/server";
+import { wrapPublicRoute } from "@/bootstrap/http";
+import { getTwinSourceService } from "@/bootstrap/twin";
+import { EVENT_NAMES } from "@/shared/observability";
+
+export const dynamic = "force-dynamic";
+
+export const GET = wrapPublicRoute(
+	{
+		routeId: "poly.maker.twin_source",
+		cacheTtlSeconds: 15,
+		staleWhileRevalidateSeconds: 15,
+	},
+	async (ctx, request) => {
+		const settled = new URL(request.url).searchParams.get("settled") === "1";
+		const result = await getTwinSourceService()({ settled });
+		ctx.log.info(
+			{
+				event: EVENT_NAMES.POLY_MAKER_TWIN_SOURCE_COMPLETE,
+				outcome: result.status,
+				reason: result.status === "unavailable" ? result.reason : null,
+				settled,
+			},
+			"twin source stamp",
+		);
+		if (result.status === "not_configured")
+			return NextResponse.json({ error: "not_found" }, { status: 404 });
+		if (result.status === "unavailable")
+			return NextResponse.json(
+				{ error: "unavailable", reason: result.reason },
+				{ status: 503, headers: { "Cache-Control": "no-store" } },
+			);
+		return NextResponse.json(result.body);
+	},
+);

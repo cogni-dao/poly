@@ -862,6 +862,11 @@ export const polyAlgorithmObservations = pgTable(
 		observedRevision: integer("observed_revision").notNull(),
 		leaderEpoch: integer("leader_epoch").notNull(),
 		buildSha: text("build_sha").notNull(),
+		/**
+		 * task.1791071152: the planner digest of the code this leader runs. Null on rows
+		 * written by older builds; readers treat null as an unknown version, never a match.
+		 */
+		plannerDigest: text("planner_digest"),
 		stopStatus: text("stop_status").notNull(),
 		observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
 		slate: jsonb("slate").$type<Record<string, unknown>>(),
@@ -940,6 +945,43 @@ export const polyMakerQuantTelemetry = pgTable(
 		primaryKey({
 			columns: [t.billingAccountId, t.environment, t.algorithmId],
 		}),
+	],
+);
+
+/**
+ * Data class: State journal (poly-database-expert rule 1), task.1791071152.
+ * The twin follower's version state for one paper twin: one row per state change
+ * (`match`, `skew`, `unknown`, `source_off`). While a state holds, the follower
+ * refreshes `last_seen_at` every 120 s (coverage 210 s). `poly.twin-version-skew@1` folds these
+ * rows into hours of skew.
+ * Retention: the follower deletes rows whose `last_seen_at` is older than 37 days.
+ * Writer: the job leader's service pool only. SELECT RLS: owner and `account:read`.
+ */
+export const polyTwinVersionStates = pgTable(
+	"poly_twin_version_states",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		environment: text("environment").notNull(),
+		algorithmId: text("algorithm_id").notNull(),
+		startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+		lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull(),
+		state: text("state").notNull(),
+		reason: text("reason"),
+		sourceRevision: integer("source_revision"),
+		sourceKey: text("source_key"),
+		sourcePolicyHash: text("source_policy_hash"),
+		twinRevision: integer("twin_revision"),
+		twinKey: text("twin_key"),
+		twinPolicyHash: text("twin_policy_hash"),
+	},
+	(t) => [
+		primaryKey({
+			columns: [t.billingAccountId, t.environment, t.algorithmId, t.startedAt],
+		}),
+		check(
+			"poly_twin_version_states_state_check",
+			sql`${t.state} IN ('match','skew','unknown','source_off')`,
+		),
 	],
 );
 

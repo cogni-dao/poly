@@ -2561,6 +2561,7 @@ describe("maker observation availability", () => {
 				observedRevision: row.observed_revision,
 				leaderEpoch: row.leader_epoch,
 				buildSha: "sha",
+				plannerDigest: null,
 				status: row.stop_status,
 				observedAt: observedAt.toISOString(),
 				freshUntil:
@@ -2609,6 +2610,7 @@ describe("maker observation availability", () => {
 			observedRevision: 4,
 			leaderEpoch: 7,
 			buildSha: "sha",
+			plannerDigest: null,
 			status: "STOPPED",
 			observedAt: observedAt.toISOString(),
 			freshUntil: null,
