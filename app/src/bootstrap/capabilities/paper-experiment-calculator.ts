@@ -172,7 +172,7 @@ export function paperArmPinRefusal(
 	pin: { configHash: string; plannerDigest: string },
 ): Refusal | null {
 	const v = data.version;
-	// No fill and no order in the read: nothing to pin, and nothing to measure.
+	// No cohort fill and no order in the window: nothing to pin, and nothing to measure.
 	if (v.config_hash_count === 0 && v.null_config_hash_rows === 0)
 		return { reason: "insufficient_history", detail: "no_ledger_activity" };
 	if (

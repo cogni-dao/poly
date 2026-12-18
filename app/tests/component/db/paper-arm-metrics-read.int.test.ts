@@ -13,8 +13,9 @@
  *   - PAPER_ONLY: a live fill on the same account never enters the arm read.
  *   - READ_CONTRACT: settled net per condition sums to the account net, including a SELL leg.
  *   - CALCULATOR: (a) net per settled market; `version_unproven` on another digest and on the
- *     newest placed row before `lookback_start` carrying another digest; `config_changed` on
- *     an older fill under another hash; (e) paired mean; (b) cohort counts.
+ *     newest placed row before `lookback_start` carrying another digest; COHORT_PIN: an
+ *     older fill under another hash refuses `config_changed` only on a cohort market (resolved
+ *     in the window), never on a market resolved before it; (e) paired mean; (b) cohort counts.
  *   - DISCOVERY: the capability is listed under `account:read`.
  * Side-effects: IO (testcontainers Postgres)
  */
@@ -83,7 +84,8 @@ type Arm = { owner: string; account: string };
 const mk = (): Arm => ({ owner: randomUUID(), account: randomUUID() });
 const C = mk(); // challenger arm, granted
 const R = mk(); // reference arm, granted
-const OLD = mk(); // older fill under another config hash, granted
+const OLD = mk(); // older fill under another hash on a market resolved before the window, granted
+const MIX = mk(); // older fill under another hash on a cohort market, granted
 const PIN = mk(); // newest placed row before lookback_start carries another digest, granted
 const NOGRANT = mk(); // paper rows, no grant to node-ai
 const STRANGER = randomUUID();
@@ -209,7 +211,7 @@ describe("paper arm metrics on owner grants (task.1791071148)", () => {
 	const calculator = createPaperExperimentCalculator({
 		reader: createNodeAiPaperExperimentReader({ db: getAppDb, log }),
 	});
-	const arms = [C, R, OLD, PIN, NOGRANT];
+	const arms = [C, R, OLD, MIX, PIN, NOGRANT];
 	const grants: Record<string, string> = {};
 
 	beforeAll(async () => {
@@ -227,7 +229,7 @@ describe("paper arm metrics on owner grants (task.1791071148)", () => {
 				balanceCredits: 0n,
 			})),
 		);
-		for (const arm of [C, R, OLD, PIN])
+		for (const arm of [C, R, OLD, MIX, PIN])
 			grants[arm.account] = await seedAccountGrant(seed, {
 				principalId: NODE_AI_PRINCIPAL_ID,
 				accountId: arm.account,
@@ -281,7 +283,31 @@ describe("paper arm metrics on owner grants (task.1791071148)", () => {
 				sell: true,
 			}),
 		);
-		// Older fill (inside the 30-day lookback) under another config hash.
+		// MIX: its cohort market 2 holds a fill from before the window under another hash.
+		fills.push(
+			fill({
+				arm: MIX,
+				market: 2,
+				side: 1,
+				price: "0.40",
+				shares: "10",
+				fees: "0.01",
+				agoMs: 3 * DAY,
+				configHash: CFG,
+			}),
+			fill({
+				arm: MIX,
+				market: 2,
+				side: 1,
+				price: "0.40",
+				shares: "1",
+				fees: "0.01",
+				agoMs: 8 * DAY,
+				configHash: CFG_OLD,
+			}),
+		);
+		// OLD: an older fill (inside the 30-day lookback) under another hash, on market 9,
+		// which resolved before the window. It prices nothing in the cohort.
 		fills.push(
 			fill({
 				arm: OLD,
@@ -309,6 +335,22 @@ describe("paper arm metrics on owner grants (task.1791071148)", () => {
 			}),
 		);
 		await seed.insert(polyCopyTradeFills).values(fills);
+		await seed.insert(polyMarketOutcomes).values([
+			{
+				conditionId: condition(9),
+				tokenId: token(9, 1),
+				outcome: "winner",
+				payout: null,
+				resolvedAt: new Date(NOW - 9 * DAY),
+			},
+			{
+				conditionId: condition(9),
+				tokenId: token(9, 2),
+				outcome: "loser",
+				payout: null,
+				resolvedAt: new Date(NOW - 9 * DAY),
+			},
+		]);
 		await seed.insert(polyMarketOutcomes).values(
 			[1, 2, 3, 4].flatMap((market) => [
 				{
@@ -507,14 +549,29 @@ describe("paper arm metrics on owner grants (task.1791071148)", () => {
 			/^detail=version_unproven:digests=2,without_digest=0:arm=arm-p$/,
 		);
 
-		const changed = await compute({
+		// COHORT_PIN: OLD's other-hash fill sits on a market resolved before the window, so the
+		// pin holds: 3 × 5.99 + 3.98 = 21.95 over 4 markets.
+		const outside = await compute({
 			output: "arm_net",
 			arm_alias: "arm-old",
 			billing_account_id: OLD.account,
 			planner_digest: DIGEST,
 			config_hash: CFG,
 		});
-		expect(changed.evidenceRefs.at(-1)).toMatch(/^detail=config_changed/);
+		expect(outside).toMatchObject({ complete: true });
+		expect(outside.value).toBeCloseTo(5.4875, 4);
+		// MIX's other-hash fill is on cohort market 2, before the window: the pin refuses.
+		const changed = await compute({
+			output: "arm_net",
+			arm_alias: "arm-mix",
+			billing_account_id: MIX.account,
+			planner_digest: DIGEST,
+			config_hash: CFG,
+		});
+		expect(changed).toMatchObject({ complete: false });
+		expect(changed.evidenceRefs.at(-1)).toMatch(
+			/^detail=config_changed:hashes=2,null_rows=0:arm=arm-mix$/,
+		);
 
 		// (e): C − R = (10 − 4) − (10 − 5) = +1 per paired condition, n = 4.
 		const delta = await compute({
