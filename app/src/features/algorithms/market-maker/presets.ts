@@ -3,10 +3,12 @@
 
 /**
  * Module: `@features/algorithms/market-maker/presets`
- * Purpose: The maker algorithm library (task.1791071126): seven named presets
+ * Purpose: The maker algorithm library (task.1791071126): eight named presets
  *   of `poly.market-maker.two-sided` on one build. Each is the production
  *   revision-16 reference config plus at most one named change, with its
- *   roadmap row, hypothesis and falsifier fixed before any run.
+ *   roadmap row, hypothesis and falsifier fixed before any run. E0
+ *   (task.1791071145) changes the engine itself: rules version 0 beside R's
+ *   version 1 on the same games.
  * Scope: Pure data. No I/O, no clocks, no runtime imports; outside `planner/`,
  *   so `MARKET_MAKER_PLANNER_DIGEST` is untouched. Selection by name needs no
  *   contract change: account controls already accept a full config.
@@ -15,10 +17,11 @@
  *     `MARKET_MAKER_REFERENCE_CONFIG_HASH` (asserted in the unit test).
  *   - ONE_CHANGE_EACH — every other preset differs from `R.config` in exactly
  *     the key named by its `changedKey`.
- *   - HYPOTHESES_ARE_DIRECTIONAL — effects are directional only; seven trials
+ *   - HYPOTHESES_ARE_DIRECTIONAL — effects are directional only; eight trials
  *     on few games cannot prove edge (quant-proof-checklist).
  * Side-effects: none
  * Links: https://poly.cognidao.org/work/items/task.1791071126,
+ *   https://poly.cognidao.org/work/items/task.1791071145,
  *   https://poly.cognidao.org/knowledge/poly-algorithm-contract,
  *   https://poly.cognidao.org/knowledge/poly-algorithm-plugin-layout,
  *   https://poly.cognidao.org/knowledge/market-maker-pricing-engine,
@@ -70,7 +73,8 @@ export type MarketMakerPresetId =
 	| "H103"
 	| "F60"
 	| "S3"
-	| "V2";
+	| "V2"
+	| "E0";
 
 /** Which pre-registered keep/drop rule the venue per-account report is judged by. */
 export type MarketMakerPresetRule =
@@ -94,9 +98,9 @@ export interface MarketMakerPreset {
 	readonly config: MarketMakerConfig;
 }
 
-function variant(
-	key: keyof MarketMakerConfig,
-	value: number,
+function variant<K extends keyof MarketMakerConfig>(
+	key: K,
+	value: MarketMakerConfig[K],
 ): MarketMakerConfig {
 	return Object.freeze({ ...MARKET_MAKER_REFERENCE_CONFIG, [key]: value });
 }
@@ -197,6 +201,19 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 			],
 			rule: "net_per_settled_market_not_above_R",
 			config: variant("velocityPauseCents", 2),
+		},
+		{
+			id: "E0",
+			name: "maker-e0-engine-v0",
+			change: "engineVersion v1 -> v0",
+			changedKey: "engineVersion",
+			roadmapRow: "v1 calibration",
+			hypothesis:
+				"Version 1 rules earn more per settled market than version 0's fixed pair-sum quoting, on the same games. R is judged against E0: this is falsified if R's net per settled market is not above E0's.",
+			falsifier: FALSIFIER,
+			explanatoryReads: ["refusals by reason", "filled orders"],
+			rule: "net_per_settled_market_not_above_R",
+			config: variant("engineVersion", "v0"),
 		},
 	] satisfies readonly MarketMakerPreset[],
 );

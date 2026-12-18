@@ -3,10 +3,14 @@
 
 /**
  * Links: https://poly.cognidao.org/work/items/task.1791071126,
+ *   https://poly.cognidao.org/work/items/task.1791071145,
  *   https://poly.cognidao.org/knowledge/poly-algorithm-contract
  */
 
-import { describe, expect, it } from "vitest";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
 import { hashCanonical, MarketMakerConfigSchema } from "@/features/algorithms";
 import {
 	getMarketMakerPreset,
@@ -15,6 +19,9 @@ import {
 	MARKET_MAKER_REFERENCE_CONFIG_HASH,
 	marketMakerPresetDraft,
 } from "@/features/algorithms/market-maker";
+
+/** Canonical hash of E0 (R with `engineVersion` v0), pinned like R's. */
+const E0_CONFIG_HASH = "sha256:00a7653e29589d754f8fc68da5ff26979d4f37cdabeb2b65b3b1b35b56216e09";
 
 const BY_ID = Object.fromEntries(
 	MARKET_MAKER_PRESETS.map((preset) => [preset.id, preset]),
@@ -32,7 +39,7 @@ describe("maker preset library (task.1791071126)", () => {
 		);
 	});
 
-	it("ships the seven presets with unique names and complete registration text", () => {
+	it("ships the eight presets with unique names and complete registration text", () => {
 		expect(MARKET_MAKER_PRESETS.map((preset) => preset.id)).toEqual([
 			"R",
 			"I5",
@@ -41,8 +48,9 @@ describe("maker preset library (task.1791071126)", () => {
 			"F60",
 			"S3",
 			"V2",
+			"E0",
 		]);
-		expect(new Set(MARKET_MAKER_PRESETS.map((p) => p.name)).size).toBe(7);
+		expect(new Set(MARKET_MAKER_PRESETS.map((p) => p.name)).size).toBe(8);
 		for (const preset of MARKET_MAKER_PRESETS) {
 			expect(preset.hypothesis.length).toBeGreaterThan(10);
 			expect(preset.falsifier.length).toBeGreaterThan(10);
@@ -61,13 +69,14 @@ describe("maker preset library (task.1791071126)", () => {
 	});
 
 	it("each non-reference preset changes exactly one key, the named one, to the table value", () => {
-		const expected: Record<string, [string, number]> = {
+		const expected: Record<string, [string, number | string]> = {
 			I5: ["inventoryCapShares", 5],
 			U4: ["maxUnhedgedCostUsd", 4],
 			H103: ["maxHedgePairSum", 1.03],
 			F60: ["filledLegPauseMs", 60_000],
 			S3: ["minHalfSpreadCents", 3],
 			V2: ["velocityPauseCents", 2],
+			E0: ["engineVersion", "v0"],
 		};
 		const reference = MARKET_MAKER_REFERENCE_CONFIG as unknown as Record<
 			string,
@@ -130,5 +139,60 @@ describe("maker preset library (task.1791071126)", () => {
 		expect(() =>
 			marketMakerPresetDraft(MARKET_MAKER_PRESETS[0]!, "x".repeat(21)),
 		).toThrow();
+	});
+
+	it("E0 is R on rules version 0: one key changed and its config hash pinned (task.1791071145)", () => {
+		const e0 = getMarketMakerPreset("E0");
+		if (!e0) throw new Error("E0 missing");
+		expect(getMarketMakerPreset("maker-e0-engine-v0")).toBe(e0);
+		expect(e0.changedKey).toBe("engineVersion");
+		expect(e0.roadmapRow).toBe("v1 calibration");
+		expect(e0.explanatoryReads).toEqual(["refusals by reason", "filled orders"]);
+		expect(e0.hypothesis).toContain("R is judged against E0");
+		const parsed = MarketMakerConfigSchema.parse(e0.config);
+		expect(parsed.engineVersion).toBe("v0");
+		expect(e0.config).toEqual({
+			...MARKET_MAKER_REFERENCE_CONFIG,
+			engineVersion: "v0",
+		});
+		expect(hashCanonical(parsed)).toBe(E0_CONFIG_HASH);
+		expect(hashCanonical(parsed)).not.toBe(MARKET_MAKER_REFERENCE_CONFIG_HASH);
+	});
+
+	it("the draft emitter accepts --only E0 and writes only the E0 draft", async () => {
+		const out = mkdtempSync(path.join(tmpdir(), "maker-preset-drafts-"));
+		const argv = process.argv;
+		const log = vi.spyOn(console, "log").mockImplementation(() => {});
+		try {
+			process.argv = [
+				argv[0] ?? "node",
+				"maker-preset-drafts.ts",
+				"--out",
+				out,
+				"--condition",
+				"0xcondition",
+				"--tokens",
+				"1,2",
+				"--stop-at",
+				new Date(Date.now() + 3_600_000).toISOString(),
+				"--run-tag",
+				"g1",
+				"--build-sha",
+				"a".repeat(40),
+				"--only",
+				"E0",
+			];
+			await import("../../../../../scripts/quant/maker-preset-drafts");
+			expect(existsSync(path.join(out, "draft-r.json"))).toBe(false);
+			const draft = JSON.parse(
+				readFileSync(path.join(out, "draft-e0.json"), "utf8"),
+			);
+			expect(draft.arm).toBe("E0");
+			expect(draft.config.config.engineVersion).toBe("v0");
+		} finally {
+			process.argv = argv;
+			log.mockRestore();
+			rmSync(out, { recursive: true, force: true });
+		}
 	});
 });
