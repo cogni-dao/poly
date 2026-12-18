@@ -2903,7 +2903,10 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			expect(retained.get(id)?.has(orderId)).toBe(false);
 			expect(cancel).toHaveBeenCalledWith(orderId);
 			expect(emit).toHaveBeenCalledWith(
-				expect.objectContaining({ phase: "venue_read_failed" }),
+				expect.objectContaining({
+					phase: "venue_read_failed",
+					error_code: expect.any(String),
+				}),
 				"maker venue read failed",
 			);
 		} finally {

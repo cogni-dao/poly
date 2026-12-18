@@ -1166,7 +1166,7 @@ export function startMakerControlRuntime(deps: {
 						let venueUnread = false;
 						const venue =
 							candidates?.size && resolvedVenue === "live"
-								? await deps.readVenue?.(account).catch(() => {
+								? await deps.readVenue?.(account).catch((error: unknown) => {
 										venueUnread = true;
 										deps.emit(
 											{
@@ -1174,6 +1174,7 @@ export function startMakerControlRuntime(deps: {
 												billing_account_id: account,
 												revision: row.revision,
 												phase: "venue_read_failed",
+												error_code: recoveryErrorCode(error),
 											},
 											"maker venue read failed",
 										);
