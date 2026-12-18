@@ -597,10 +597,18 @@ describe("preview paper execution boundary against PostgreSQL and recording pape
 					observed.mockRestore();
 				}
 			}, config)) as Database["transaction"]);
+		// bug.5180: only enabled controls consult enrollment.
 		const controls = Array.from(
 			{ length: 100 },
-			(_, i) => ({ billingAccountId: `ordinary-${i}` }) as MakerRuntimeControl,
+			(_, i) =>
+				({
+					billingAccountId: `ordinary-${i}`,
+					desiredEnabled: i % 4 === 0,
+				}) as MakerRuntimeControl,
 		);
+		const enabledIds = controls
+			.filter((control) => control.desiredEnabled)
+			.map((control) => control.billingAccountId);
 		const local = createPreviewPaperExperimentExecution({
 			db,
 			readDb: db,
@@ -617,9 +625,17 @@ describe("preview paper execution boundary against PostgreSQL and recording pape
 			query.sql.includes("select e.*"),
 		);
 		expect(enrollmentReads).toHaveLength(1);
-		expect(enrollmentReads[0]?.params).toEqual(
-			controls.map((control) => control.billingAccountId),
+		expect(enrollmentReads[0]?.params).toEqual(enabledIds);
+		read.mockClear();
+		transactions.mockClear();
+		statements.length = 0;
+		// All disabled: no enrollment transaction at all.
+		const disabled = controls.map(
+			(control) => ({ ...control, desiredEnabled: false }) as MakerRuntimeControl,
 		);
+		expect(await local.checkControls(disabled)).toHaveLength(100);
+		expect(transactions).not.toHaveBeenCalled();
+		expect(statements).toEqual([]);
 		read.mockClear();
 		transactions.mockClear();
 		statements.length = 0;

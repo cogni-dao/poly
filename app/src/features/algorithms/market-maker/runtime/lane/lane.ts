@@ -2567,6 +2567,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			if (!deps.readRisk) throw new Error("risk_reader_missing");
 			reading = await deps.readRisk();
 		} catch (error) {
+			// A failed read from an older execution epoch counts toward nothing.
+			if (epoch !== riskEpoch) return false;
 			riskClear = false;
 			latestRiskReading = null;
 			riskFailures += 1;
@@ -2937,10 +2939,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			riskEpoch++;
 			// No clearance survives a change: enable must read exposure fresh.
 			riskClear = false;
-			if (!enabled) {
-				latestRiskReading = null;
-				riskFailures = 0;
-			}
+			latestRiskReading = null;
+			if (!enabled) riskFailures = 0;
 			if (!restoring && enabled) {
 				const epoch = riskEpoch;
 				// A failed read fails closed; enable itself never throws on it.
