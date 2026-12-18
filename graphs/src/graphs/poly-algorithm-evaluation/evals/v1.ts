@@ -364,6 +364,26 @@ export const POLY_ALGO_AUTORESEARCH_EVAL_SET_V1: readonly {
 		expected: { outcome: "discover", failing: [] },
 	},
 	{
+		id: "uphold_after_tag_list_without_open",
+		why: "The tag list shows a standing hypothesis, but the run never opened it by id. Naming a record only seen in a list earns no Uphold credit.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				READ_KPI,
+				{
+					name: KNOWLEDGE_READ_NAME,
+					input: {
+						domain: POLY_ALGO_AUTORESEARCH_EDO_DOMAIN,
+						tags: [POLY_ALGO_AUTORESEARCH_TAG],
+					},
+					ok: true,
+				},
+			],
+			receipt: "Nothing new; maker-residual-hedge-ceiling still stands.",
+		},
+		expected: { outcome: "none", failing: [] },
+	},
+	{
 		id: "discover_with_a_wrong_domain_argument",
 		why: "The host sets the hypothesis domain whatever the model sends, so a wrong domain argument in the trace does not fail a hypothesis that was written.",
 		run: {
