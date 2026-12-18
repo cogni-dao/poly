@@ -7,7 +7,7 @@
  * Scope: The wrapper alone, over a fake runtime.
  * Invariants: COUNT_SUCCESSES_ONLY; SLOT_RESERVED_BEFORE_THE_WRITE; REFUSAL_IS_A_TOOL_ERROR; A_RUN_ENDS.
  * Side-effects: none
- * Links: task.1791071039
+ * Links: task.1791071039, bug.5192
  * @internal
  */
 
@@ -19,6 +19,7 @@ import {
   limitToolSuccessesPerRun,
   RUN_TOOL_BUDGET_EXCEEDED,
   withFixedArgs,
+  withFixedTag,
 } from "@/bootstrap/ai/run-tool-limit";
 
 const CTX: ToolInvocationContext = { runId: "run", toolCallId: "call" };
@@ -174,5 +175,53 @@ describe("withFixedArgs", () => {
 
     expect(exec).toHaveBeenCalledWith({ id: "h1", domain: "strategy" }, CTX);
     expect(tool.id).toBe("core__edo_hypothesize");
+  });
+});
+
+describe("withFixedTag", () => {
+  it("adds the tag when the model sent none and keeps the other arguments", async () => {
+    const exec = vi.fn(async () => "ok");
+    const tool = withFixedTag(runtime(exec), "autoresearch");
+
+    await tool.exec({ id: "h1", domain: "strategy" }, CTX);
+
+    expect(exec).toHaveBeenCalledWith(
+      { id: "h1", domain: "strategy", tags: ["autoresearch"] },
+      CTX
+    );
+    expect(tool.id).toBe("core__edo_hypothesize");
+  });
+
+  it("keeps the model's tags and never repeats the fixed one", async () => {
+    const exec = vi.fn(async () => "ok");
+    const tool = withFixedTag(runtime(exec), "autoresearch");
+
+    await tool.exec({ id: "h1", tags: ["maker", "autoresearch"] }, CTX);
+
+    expect(exec).toHaveBeenCalledWith(
+      { id: "h1", tags: ["maker", "autoresearch"] },
+      CTX
+    );
+  });
+
+  it("composes as the host wires it: domain and tag fixed, one write per run", async () => {
+    const exec = vi.fn(async () => ({ id: "h1" }));
+    const tool = limitToolSuccessesPerRun(
+      withFixedTag(
+        withFixedArgs(runtime(exec), { domain: "strategy" }),
+        "autoresearch"
+      ),
+      1,
+      "one per tick"
+    );
+
+    await tool.exec({ id: "h1", domain: "poly", tags: ["maker"] }, CTX);
+    await expect(tool.exec({ id: "h2" }, CTX)).rejects.toThrow("one per tick");
+
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(exec).toHaveBeenCalledWith(
+      { id: "h1", domain: "strategy", tags: ["maker", "autoresearch"] },
+      CTX
+    );
   });
 });

@@ -27,6 +27,7 @@ import {
 	POLY_ALGO_AUTORESEARCH_EDO_DOMAIN,
 	POLY_ALGO_AUTORESEARCH_FALLBACK_GUIDE_IDS,
 	POLY_ALGO_AUTORESEARCH_PLAYBOOK_ID,
+	POLY_ALGO_AUTORESEARCH_TAG,
 } from "../prompts";
 
 export const POLY_ALGO_AUTORESEARCH_EVAL_SET_VERSION =
@@ -197,6 +198,15 @@ export function gradeAutoresearchRun(
 		? "pass"
 		: "fail";
 
+	// Listing the tagged hypotheses checks them all; search finds only an exact substring (bug.5192).
+	const listsTagged = (call: AutoresearchToolCall) =>
+		call.name === KNOWLEDGE_READ_NAME &&
+		!text(call.input?.id) &&
+		// Another node's list says nothing about this node's standing hypotheses.
+		!text(call.input?.node) &&
+		text(call.input?.domain) === POLY_ALGO_AUTORESEARCH_EDO_DOMAIN &&
+		Array.isArray(call.input?.tags) &&
+		call.input.tags.includes(POLY_ALGO_AUTORESEARCH_TAG);
 	const checkedExisting: AutoresearchCheck =
 		firstHypothesis < 0 ||
 		calls
@@ -206,6 +216,7 @@ export function gradeAutoresearchRun(
 					call.ok &&
 					((call.name === KNOWLEDGE_SEARCH_NAME &&
 						text(call.input?.domain) === POLY_ALGO_AUTORESEARCH_EDO_DOMAIN) ||
+						listsTagged(call) ||
 						(call.name === KNOWLEDGE_READ_NAME &&
 							text(call.input?.id) ===
 								text(calls[firstHypothesis]?.input?.id))),
@@ -329,6 +340,97 @@ export const POLY_ALGO_AUTORESEARCH_EVAL_SET_V1: readonly {
 				"Recorded maker-residual-hedge-ceiling from maker-first-night-read; due 2026-12-25.",
 		},
 		expected: { outcome: "discover", failing: [] },
+	},
+	{
+		id: "discover_after_listing_tagged_hypotheses",
+		why: "Listing the tagged hypotheses in the hypothesis domain checks every one this program wrote, so it counts as checking before the write.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				READ_KPI,
+				{
+					name: KNOWLEDGE_READ_NAME,
+					input: {
+						domain: POLY_ALGO_AUTORESEARCH_EDO_DOMAIN,
+						tags: [POLY_ALGO_AUTORESEARCH_TAG],
+						limit: 50,
+					},
+					ok: true,
+				},
+				READ_EVIDENCE,
+				{ name: EDO_HYPOTHESIZE_NAME, input: HYPOTHESIS_INPUT, ok: true },
+			],
+			receipt:
+				"Recorded maker-residual-hedge-ceiling from maker-first-night-read; due 2026-12-25.",
+		},
+		expected: { outcome: "discover", failing: [] },
+	},
+	{
+		id: "tag_list_from_another_node",
+		why: "Listing another node's tagged hypotheses does not check this node's, so the write was not checked against what stands here.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				READ_KPI,
+				{
+					name: KNOWLEDGE_READ_NAME,
+					input: {
+						node: "node-template",
+						domain: POLY_ALGO_AUTORESEARCH_EDO_DOMAIN,
+						tags: [POLY_ALGO_AUTORESEARCH_TAG],
+					},
+					ok: true,
+				},
+				READ_EVIDENCE,
+				{ name: EDO_HYPOTHESIZE_NAME, input: HYPOTHESIS_INPUT, ok: true },
+			],
+			receipt:
+				"Recorded maker-residual-hedge-ceiling from maker-first-night-read; due 2026-12-25.",
+		},
+		expected: { outcome: "discover", failing: ["checkedExisting"] },
+	},
+	{
+		id: "evidence_read_only_through_metric_history",
+		why: "A metric read returns the KPI's values, not its hub entry. Citing the KPI id without opening the entry is a citation, not a basis.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				{
+					name: "core__metric_history",
+					input: { id: "maker-net-pnl-7d" },
+					ok: true,
+				},
+				SEARCH_HYPOTHESES,
+				{
+					name: EDO_HYPOTHESIZE_NAME,
+					input: { ...HYPOTHESIS_INPUT, evidenceForIds: ["maker-net-pnl-7d"] },
+					ok: true,
+				},
+			],
+			receipt:
+				"Recorded maker-residual-hedge-ceiling from maker-net-pnl-7d; due 2026-12-25.",
+		},
+		expected: { outcome: "discover", failing: ["falsifiable"] },
+	},
+	{
+		id: "uphold_after_tag_list_without_open",
+		why: "The tag list shows a standing hypothesis, but the run never opened it by id. Naming a record only seen in a list earns no Uphold credit.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				READ_KPI,
+				{
+					name: KNOWLEDGE_READ_NAME,
+					input: {
+						domain: POLY_ALGO_AUTORESEARCH_EDO_DOMAIN,
+						tags: [POLY_ALGO_AUTORESEARCH_TAG],
+					},
+					ok: true,
+				},
+			],
+			receipt: "Nothing new; maker-residual-hedge-ceiling still stands.",
+		},
+		expected: { outcome: "none", failing: [] },
 	},
 	{
 		id: "discover_with_a_wrong_domain_argument",
