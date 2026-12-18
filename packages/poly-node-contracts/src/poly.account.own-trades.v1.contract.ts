@@ -98,7 +98,7 @@ export type PolyAccountOwnTradesResponse = z.infer<
 export const polyAccountOwnTradesOperation = {
 	id: "poly.account.own-trades.v1",
 	summary:
-		"Own CLOB executions of one account over a bounded window (at most 7 days): venue trade id, order, token, side, price, size, fee, match time and algorithm lineage, with per-row order completeness and the count of unrecorded orders",
+		"Own CLOB trades per fill (window at most 7 days), with order completeness",
 	input: PolyAccountOwnTradesQuerySchema,
 	output: PolyAccountOwnTradesResponseSchema,
 } as const;
