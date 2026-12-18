@@ -4,18 +4,18 @@
 
 /**
  * Module: `scripts/quant/capture-game`
- * Purpose: Record one whole live sports game across several of its markets as JSON Lines: raw market-channel frames, game-state reads and market-metadata reads, each with its receive time, so maker presets replay real inputs (task.1791071140).
+ * Purpose: Record one whole live sports game across several of its markets as JSON Lines: raw market-channel frames, game-state reads and market-metadata reads, each with its receive time, for fill-engine replay (task.1791071143).
  * Scope: Read-only. Public endpoints only (Gamma `/events` + `/markets`, CLOB `/markets/{conditionId}`, the unauthenticated market channel). No credentials, no orders, no account data, no repo imports.
  * Invariants:
  *   - REAL_ONLY: every `ws`, `game` and `metadata` line carries a response exactly as the venue sent it. A gap is recorded as a `gap` line and never filled.
- *   - SERVING_READS: game state is `GET gamma /markets?condition_ids=<id>` every 10 s and metadata is `GET clob /markets/<id>` every 30 s, the reads the market-maker lane polls (facts-feed.ts).
+ *   - SERVING_READS: game state is `GET gamma /markets?condition_ids=<id>` every 10 s and metadata is `GET clob /markets/<id>` and `/clob-markets/<id>` every 30 s, the reads the market-maker lane polls (facts-feed.ts).
  *   - BOUNDED: stops when Gamma reports the game ended, at `--max-hours` (default 5, cap 5) or `--max-mb` (default 200), or on SIGINT/SIGTERM.
- *   - FAILED_READS_RECORDED: a read that fails writes no `game`/`metadata` line; the failure is counted in the footer, so absence is visible.
- * Side-effects: HTTPS GETs to gamma-api.polymarket.com and clob.polymarket.com, one WSS connection (reconnects), appends to one file.
+ *   - FAILED_READS_RECORDED: a read that fails writes no `game`/`metadata` line; the failure is timestamped and counted in the footer, so absence is visible.
+ * Side-effects: HTTPS GETs to gamma-api.polymarket.com and clob.polymarket.com, one WSS connection (reconnects), exclusively creates one append-only file.
  * Usage:
  *   node scripts/quant/capture-game.mjs --event nba-por-ind-2026-12-17 --out .context/captures/game.jsonl
  *   node scripts/quant/capture-game.mjs --event <slug> --markets 4 --max-hours 1 --out <path>
- * Links: https://poly.cognidao.org/work/items/task.1791071140, https://poly.cognidao.org/knowledge/poly-algorithm-contract
+ * Links: https://poly.cognidao.org/work/items/task.1791071143, https://poly.cognidao.org/knowledge/poly-algorithm-contract
  * @internal
  */
 
@@ -38,7 +38,8 @@ const METADATA_SOURCES = {
 };
 const PING_MS = 2_500;
 const PONG_TIMEOUT_MS = 5_000;
-const ENDED_EMPTY_CONFIRMATIONS = 3;
+const SNAPSHOT_TIMEOUT_MS = 10_000;
+const TERMINAL_RESERVE = 1024;
 const WS_TYPES = [
 	"book",
 	"price_change",
@@ -74,10 +75,11 @@ export const wsRecord = (recvMs, monoMs, frame) => ({
 	monoMs,
 	frame,
 });
-export const gameRecord = (recvMs, body) => ({
+export const gameRecord = (recvMs, key, body, source = GAME_SOURCE) => ({
 	kind: "game",
 	recvMs,
-	source: GAME_SOURCE,
+	source,
+	key,
 	body,
 });
 export const metadataRecord = (recvMs, source, key, body) => ({
@@ -146,38 +148,86 @@ export function createGapTracker() {
 	};
 }
 
-/**
- * Gamma hides closed markets from `/markets?condition_ids=`, so a finished game
- * can also read as an empty list. That counts as ended only after
- * ENDED_EMPTY_CONFIRMATIONS consecutive empty reads of every captured market.
- */
-export function createEndTracker(conditionIds) {
-	const empty = new Map(conditionIds.map((id) => [id, 0]));
-	let ended = false;
+/** Empty or unrelated Gamma responses cannot establish an event ending. */
+export function gameEnded(body, conditionId, eventId) {
+	return (
+		Array.isArray(body) &&
+		body.some(
+			(row) =>
+				row?.conditionId === conditionId &&
+				Array.isArray(row.events) &&
+				row.events.some(
+					(ev) => String(ev?.id) === eventId && ev.ended === true,
+				),
+		)
+	);
+}
+
+/** A heartbeat cannot restore the books lost on disconnect. */
+export function createCoverage(markets, startedAtMs) {
+	const expected = new Map(
+		markets.flatMap((m) => m.tokenIds.map((id) => [id, m.conditionId])),
+	);
+	const gaps = createGapTracker();
+	let waiting = new Set(expected.keys());
+	let firstBookSetMs = null;
+	let lastConfirmed = startedAtMs;
 	return {
-		observe(conditionId, body) {
-			if (gameEnded(body)) ended = true;
-			empty.set(
-				conditionId,
-				Array.isArray(body) && body.length === 0
-					? (empty.get(conditionId) ?? 0) + 1
-					: 0,
+		ready: () => waiting.size === 0,
+		firstBookSetMs: () => firstBookSetMs,
+		lost(reason) {
+			gaps.lost(
+				waiting.size && firstBookSetMs === null ? startedAtMs : lastConfirmed,
+				reason,
 			);
+			waiting = new Set(expected.keys());
 		},
-		isEnded() {
-			return (
-				ended ||
-				[...empty.values()].every((n) => n >= ENDED_EMPTY_CONFIRMATIONS)
-			);
+		receive(at, frame) {
+			lastConfirmed = at;
+			if (!waiting.size) return null;
+			for (const f of Array.isArray(frame) ? frame : [frame]) {
+				if (
+					f?.event_type === "book" &&
+					waiting.has(f.asset_id) &&
+					expected.get(f.asset_id) === f.market &&
+					Array.isArray(f.bids) &&
+					Array.isArray(f.asks)
+				)
+					waiting.delete(f.asset_id);
+			}
+			if (waiting.size) return null;
+			firstBookSetMs ??= at;
+			return gaps.restored(at);
+		},
+		finish(at) {
+			if (firstBookSetMs === null)
+				gaps.lost(startedAtMs, "initial_books_missing");
+			return gaps.flush(at);
 		},
 	};
 }
 
-/** True when a Gamma `/markets` body says the game is over. */
-export function gameEnded(body) {
-	const rows = Array.isArray(body) ? body : [];
-	const event = rows[0]?.events?.[0];
-	return event?.ended === true;
+/** Reserve room for a final bounded gap and footer, even during a burst. */
+export function createTape(out, header, maxBytes) {
+	const first = line(header);
+	let bytes = Buffer.byteLength(first);
+	if (bytes + TERMINAL_RESERVE > maxBytes)
+		throw new Error("size limit too small for header and footer");
+	writeFileSync(out, first, { flag: "wx", mode: 0o600 });
+	return {
+		bytes: () => bytes,
+		append(record, terminal = false) {
+			const text = line(record);
+			const length = Buffer.byteLength(text);
+			if (bytes + length + (terminal ? 0 : TERMINAL_RESERVE) > maxBytes) {
+				if (terminal) throw new Error("terminal records exceed reserve");
+				return false;
+			}
+			appendFileSync(out, text);
+			bytes += length;
+			return true;
+		},
+	};
 }
 
 /** Why to stop now, or null. Order: game end, duration, size. */
@@ -263,6 +313,10 @@ export function parseArgs(argv) {
 		if (!Number.isFinite(args[k]) || args[k] <= 0)
 			throw new Error(`--${k} must be positive`);
 	}
+	if (!Number.isSafeInteger(args.markets))
+		throw new Error("--markets must be an integer");
+	if (!Number.isSafeInteger(Math.floor(args.maxMb * 1_048_576)))
+		throw new Error("invalid byte budget");
 	args.maxHours = Math.min(args.maxHours, HARD_MAX_HOURS);
 	return args;
 }
@@ -287,7 +341,9 @@ async function resolveEvent(slug, count) {
 	const rows = await getJson(
 		`${GAMMA}/events?slug=${encodeURIComponent(slug)}`,
 	);
-	const event = Array.isArray(rows) ? rows[0] : undefined;
+	const event = Array.isArray(rows)
+		? rows.find((r) => r?.slug === slug && r.id != null)
+		: undefined;
 	if (!event) throw new Error(`no gamma event for slug ${slug}`);
 	const markets = selectMarkets(event.markets ?? [], count);
 	if (markets.length === 0)
@@ -299,6 +355,7 @@ function gitSha() {
 	try {
 		return execFileSync("git", ["rev-parse", "HEAD"], {
 			encoding: "utf8",
+			cwd: new URL(".", import.meta.url),
 		}).trim();
 	} catch {
 		return "unknown";
@@ -312,24 +369,17 @@ async function main() {
 	const startedAtMs = Date.now();
 	const startMono = performance.now();
 	const counts = newCounts();
-	const gaps = createGapTracker();
+	const coverage = createCoverage(markets, startedAtMs);
 	const maxMs = args.maxHours * 3_600_000;
 	const maxBytes = args.maxMb * 1_048_576;
-	let bytes = 0;
+	let tick;
 	let ended = false;
 	let done = false;
 	let ws = null;
 	let heartbeat = null;
 	let lastInboundMs = 0;
-	const endTracker = createEndTracker(markets.map((m) => m.conditionId));
-
-	const write = (record) => {
-		const text = line(record);
-		appendFileSync(args.out, text);
-		bytes += Buffer.byteLength(text);
-	};
-	writeFileSync(args.out, "");
-	write(
+	const tape = createTape(
+		args.out,
 		headerRecord({
 			startedAtMs,
 			event,
@@ -337,7 +387,13 @@ async function main() {
 			script: "scripts/quant/capture-game.mjs",
 			gitSha: gitSha(),
 		}),
+		maxBytes,
 	);
+	const write = (record) => {
+		if (!tape.append(record)) finish("max_size");
+		if (record.kind === "read_failed") counts.readFailures++;
+		if (record.kind === "game") counts.game++;
+	};
 
 	const finish = (reason) => {
 		if (done) return;
@@ -350,16 +406,23 @@ async function main() {
 			/* already closed */
 		}
 		const now = Date.now();
-		const gap = gaps.flush(now);
+		const gap = coverage.finish(now);
 		if (gap) {
 			counts.gaps += 1;
-			write(gap);
+			tape.append(gap, true);
 		}
-		write(footerRecord(now, reason, counts));
-		process.stdout.write(
-			`${JSON.stringify({ out: args.out, reason, bytes, counts })}\n`,
+		if (gap && reason === "game_ended") reason = "incomplete_books";
+		tape.append(
+			{
+				...footerRecord(now, reason, counts),
+				coverageStartMs: coverage.firstBookSetMs(),
+			},
+			true,
 		);
-		process.exit(0);
+		process.stdout.write(
+			`${JSON.stringify({ out: args.out, reason, bytes: tape.bytes(), counts })}\n`,
+		);
+		process.exit(reason === "error" ? 1 : 0);
 	};
 
 	const connect = () => {
@@ -371,7 +434,8 @@ async function main() {
 			if (done || handled) return;
 			handled = true;
 			clearInterval(heartbeat);
-			gaps.lost(Date.now(), reason);
+			coverage.lost(reason);
+			clearTimeout(snapshotTimer);
 			try {
 				socket.close();
 			} catch {
@@ -379,12 +443,12 @@ async function main() {
 			}
 			setTimeout(connect, RECONNECT_MS);
 		};
+		const snapshotTimer = setTimeout(
+			() => lost("snapshot_timeout"),
+			SNAPSHOT_TIMEOUT_MS,
+		);
 		socket.addEventListener("open", () => {
-			const gap = gaps.restored(Date.now());
-			if (gap) {
-				counts.gaps += 1;
-				write(gap);
-			}
+			if (done || handled) return;
 			socket.send(JSON.stringify({ assets_ids: tokenIds, type: "market" }));
 			lastInboundMs = Date.now();
 			clearInterval(heartbeat);
@@ -396,17 +460,21 @@ async function main() {
 				try {
 					socket.send("PING");
 				} catch {
-					/* close follows */
+					lost("ping_failed");
 				}
 			}, PING_MS);
 		});
 		socket.addEventListener("message", (ev) => {
+			if (done || handled) return;
 			lastInboundMs = Date.now();
 			const text =
 				typeof ev.data === "string"
 					? ev.data
 					: Buffer.from(ev.data).toString("utf8");
-			if (text === "PONG" || text === "pong") return;
+			if (text === "PONG" || text === "pong") {
+				coverage.receive(lastInboundMs, null);
+				return;
+			}
 			let frame;
 			try {
 				frame = JSON.parse(text);
@@ -415,17 +483,23 @@ async function main() {
 			}
 			const recvMs = Date.now();
 			const monoMs = Math.round((performance.now() - startMono) * 1000) / 1000;
-			countFrame(counts, frame);
 			write(wsRecord(recvMs, monoMs, frame));
+			countFrame(counts, frame);
+			const gap = coverage.receive(recvMs, frame);
+			if (coverage.ready()) clearTimeout(snapshotTimer);
+			if (gap) {
+				counts.gaps += 1;
+				if (!tape.append(gap)) {
+					tape.append(gap, true);
+					finish("max_size");
+				}
+			}
 		});
 		socket.addEventListener("close", (ev) => lost(`socket_closed:${ev.code}`));
-		socket.addEventListener("error", () => {
-			/* close follows */
-		});
+		socket.addEventListener("error", () => lost("socket_error"));
 	};
 
 	const failed = (source, key, err) => {
-		counts.readFailures += 1;
 		write(
 			readFailedRecord(
 				Date.now(),
@@ -435,17 +509,32 @@ async function main() {
 			),
 		);
 	};
-	const pollGame = async (market) => {
+	const pollGame = async ({ conditionId }) => {
+		let source = GAME_SOURCE;
 		try {
-			const body = await getJson(
-				`${GAMMA}/markets?condition_ids=${market.conditionId}`,
-			);
-			write(gameRecord(Date.now(), body));
-			counts.game += 1;
-			endTracker.observe(market.conditionId, body);
-			ended = endTracker.isEnded();
+			const url = `${GAMMA}/markets?condition_ids=${encodeURIComponent(conditionId)}`;
+			let body = await getJson(url);
+			write(gameRecord(Date.now(), conditionId, body));
+			// Gamma can hide closed markets. Require a positive end signal even then.
+			if (Array.isArray(body) && body.length === 0) {
+				source = `${GAME_SOURCE}&closed=true`;
+				body = await getJson(`${url}&closed=true`);
+				write(gameRecord(Date.now(), conditionId, body, source));
+			}
+			if (
+				!Array.isArray(body) ||
+				!body.some(
+					(r) =>
+						r?.conditionId === conditionId &&
+						r.events?.some((ev) => String(ev?.id) === event.id),
+				)
+			) {
+				failed(source, conditionId, new Error("missing_event"));
+				return;
+			}
+			ended ||= gameEnded(body, conditionId, event.id);
 		} catch (err) {
-			failed(GAME_SOURCE, market.conditionId, err);
+			failed(source, conditionId, err);
 		}
 	};
 	const pollMetadata = async (market) => {
@@ -478,12 +567,12 @@ async function main() {
 	);
 	markets.forEach(pollGame);
 	markets.forEach(pollMetadata);
-	const tick = setInterval(() => {
+	tick = setInterval(() => {
 		const reason = stopReason({
 			nowMs: Date.now(),
 			startedAtMs,
 			maxMs,
-			bytes,
+			bytes: tape.bytes(),
 			maxBytes,
 			ended,
 		});

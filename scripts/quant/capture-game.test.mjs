@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 // Fixtures are recorded-shape stand-ins: they prove code paths only, never venue behaviour.
-// Links: https://poly.cognidao.org/work/items/task.1791071140
+// Links: https://poly.cognidao.org/work/items/task.1791071143
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	countFrame,
-	createEndTracker,
+	createCoverage,
 	createGapTracker,
+	createTape,
 	footerRecord,
 	gameEnded,
 	gameRecord,
@@ -64,10 +68,11 @@ assert.deepEqual(wsRecord(10, 1.5, frame), {
 	monoMs: 1.5,
 	frame,
 });
-assert.deepEqual(Object.keys(gameRecord(1, [])), [
+assert.deepEqual(Object.keys(gameRecord(1, "0xc1", [])), [
 	"kind",
 	"recvMs",
 	"source",
+	"key",
 	"body",
 ]);
 assert.deepEqual(Object.keys(metadataRecord(1, "src", "0xc1", {})), [
@@ -84,15 +89,54 @@ assert.deepEqual(readFailedRecord(1, "s", "k", "http_500"), {
 	key: "k",
 	reason: "http_500",
 });
-const tracker = createEndTracker(["a", "b"]);
-for (let i = 0; i < 3; i += 1) tracker.observe("a", []);
-assert.equal(tracker.isEnded(), false);
-for (let i = 0; i < 3; i += 1) tracker.observe("b", []);
-assert.equal(tracker.isEnded(), true);
-tracker.observe("b", [{ events: [{ ended: false }] }]);
-assert.equal(tracker.isEnded(), false);
-tracker.observe("a", [{ events: [{ ended: true }] }]);
-assert.equal(tracker.isEnded(), true);
+const final = [{ conditionId: "a", events: [{ id: "g", ended: true }] }];
+assert.equal(gameEnded(final, "a", "g"), true);
+assert.equal(gameEnded(final, "b", "g"), false);
+assert.equal(gameEnded(final, "a", "other"), false);
+assert.equal(gameRecord(1, "a", []).key, "a");
+const coverage = createCoverage(markets, 1);
+const book = (id) => ({ ...frame[0], asset_id: id, market: "0xc1" });
+assert.equal(coverage.receive(5, book("1")), null);
+assert.deepEqual(coverage.finish(6), gapRecord(1, 6, "initial_books_missing"));
+const session = createCoverage(markets, 10);
+session.receive(15, [book("1"), book("2")]);
+assert.equal(session.firstBookSetMs(), 15);
+assert.equal(session.ready(), true);
+session.receive(16, null);
+session.lost("pong_timeout");
+assert.equal(session.receive(30, null), null);
+assert.equal(session.receive(31, { ...book("1"), market: "wrong" }), null);
+assert.equal(session.receive(32, book("2")), null);
+assert.equal(session.ready(), false);
+assert.deepEqual(
+	session.receive(33, book("1")),
+	gapRecord(16, 33, "pong_timeout"),
+);
+assert.equal(session.firstBookSetMs(), 15);
+session.lost("close");
+assert.deepEqual(session.finish(40), gapRecord(33, 40, "close"));
+const dir = mkdtempSync(join(tmpdir(), "capture-game-"));
+try {
+	const file = join(dir, "test.jsonl");
+	const header = { kind: "header" };
+	const tape = createTape(file, header, 1100);
+	assert.throws(() => createTape(file, header, 1100), { code: "EEXIST" });
+	assert.equal(readFileSync(file, "utf8"), line(header));
+	assert.equal(tape.append({ body: "é".repeat(50) }), false);
+	assert.equal(
+		tape.append(gapRecord(0, 5, "initial_books_missing"), true),
+		true,
+	);
+	assert.equal(
+		tape.append(footerRecord(5, "max_size", newCounts()), true),
+		true,
+	);
+	assert.equal(statSync(file).size, tape.bytes());
+	assert.ok(tape.bytes() <= 1100);
+	assert.throws(() => createTape(join(dir, "small"), header, 512), /too small/);
+} finally {
+	rmSync(dir, { recursive: true, force: true });
+}
 assert.deepEqual(gapRecord(1, 2, "r"), {
 	kind: "gap",
 	fromMs: 1,
@@ -146,7 +190,7 @@ assert.equal(stopReason(base), null);
 assert.equal(stopReason({ ...base, ended: true }), "game_ended");
 assert.equal(stopReason({ ...base, nowMs: 5000 }), "max_duration");
 assert.equal(stopReason({ ...base, bytes: 100 }), "max_size");
-assert.equal(gameEnded([{ events: [{ ended: true }] }]), true);
+assert.equal(gameEnded([{ events: [{ ended: true }] }], "a", "g"), false);
 assert.equal(gameEnded([{ events: [{ ended: false }] }]), false);
 assert.equal(gameEnded([]), false);
 assert.equal(gameEnded({ error: "x" }), false);
