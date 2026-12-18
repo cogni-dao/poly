@@ -665,6 +665,37 @@ def test_prior_boot_id_answers_simulator_state_lost(client):
         assert client.post(f"/orders/{oid}/cancel?{q}").status_code == 404, oid
 
 
+def test_prior_boot_id_stays_404_when_simulator_files_survived(client, monkeypatch):
+    """bug.5201: a surviving data dir may still hold and fill the prior boot's
+    orders, so only an account started from an empty dir answers 410."""
+    key = server._account_key(ACCOUNT_ID)
+    prior = "0123456789ab" if server.BOOT_ID != "0123456789ab" else "ba9876543210"
+    q = f"account_id={ACCOUNT_ID}&starting_balance_usdc={STARTING_BALANCE_USDC}"
+    client.get(f"/orders/{key}-{server.BOOT_ID}-1?{q}")
+    monkeypatch.setattr(server.sidecars.get(ACCOUNT_ID), "started_empty", False)
+    lost = f"{key}-{prior}-7"
+    assert client.get(f"/orders/{lost}?{q}").status_code == 404
+    assert client.post(f"/orders/{lost}/cancel?{q}").status_code == 404
+
+
+def test_started_empty_reflects_prior_simulator_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "DATA_DIR", tmp_path)
+    fresh = server.Sidecar("fresh-account", STARTING_BALANCE_USDC)
+    fresh.start()
+    try:
+        assert fresh.started_empty is True
+    finally:
+        fresh.stop()
+    survivor = server.Sidecar("survivor-account", STARTING_BALANCE_USDC)
+    (tmp_path / survivor.account_key).mkdir()
+    (tmp_path / survivor.account_key / "paper.db").write_text("prior boot")
+    survivor.start()
+    try:
+        assert survivor.started_empty is False
+    finally:
+        survivor.stop()
+
+
 def test_lock_serializes_engine_calls(client):
     """Smoke that the global lock prevents concurrent engine entry.
 

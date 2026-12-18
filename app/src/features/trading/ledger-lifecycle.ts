@@ -191,7 +191,8 @@ export function ledgerFinalCancellationUsdc(row: Pick<LedgerRow, "mode" | "order
 			].includes(String(final.fill_evidence))) ||
 			(final.source === "venue_trade_history" &&
 				final.fill_evidence === "clob_order_trades_zero") ||
-			(final.source === "venue_cancel" &&
+			((final.source === "venue_cancel" ||
+				final.source === "paper_simulator_lost") &&
 				final.fill_evidence === "paper_order_receipt" &&
 				row.mode === "paper")) &&
 		final.order_id === row.order_id &&
@@ -325,21 +326,24 @@ export function paperSavedFillTerminal(
         }
       : {}),
     reason,
-    final_order_observation: {
-      source: "venue_get_order",
-      order_id: orderId,
-      status: "canceled",
-      filled_size_usdc: cost,
-      observed_at: observedAt,
-      fill_evidence: "paper_order_receipt",
-      ...(simulatorLost
-        ? {
-            simulator_lost: {
-              issued_boot: simulatorLost.issuedBoot,
-              current_boot: simulatorLost.currentBoot,
-            },
-          }
-        : {}),
-    },
+    final_order_observation: simulatorLost
+      ? {
+          source: "paper_simulator_lost",
+          order_id: orderId,
+          status: "canceled",
+          filled_size_usdc: cost,
+          observed_at: observedAt,
+          fill_evidence: "paper_order_receipt",
+          issued_boot: simulatorLost.issuedBoot,
+          current_boot: simulatorLost.currentBoot,
+        }
+      : {
+          source: "venue_get_order",
+          order_id: orderId,
+          status: "canceled",
+          filled_size_usdc: cost,
+          observed_at: observedAt,
+          fill_evidence: "paper_order_receipt",
+        },
   };
 }

@@ -136,9 +136,8 @@ _BOOT_ID_SHAPE = re.compile(r"^[0-9a-f]{12}$")
 
 def _prior_boot(external_id: str, account_key: str) -> Optional[str]:
     """The issuing boot of this account's well-formed order id when another
-    process issued it (bug.5201). Every boot keeps its engine under /tmp, so
-    such an order no longer exists anywhere and can never fill. Returns None
-    for this boot's ids, other accounts' ids and malformed ids."""
+    process issued it (bug.5201). Returns None for this boot's ids, other
+    accounts' ids and malformed ids."""
     prefix = f"{account_key}-"
     if not external_id.startswith(prefix):
         return None
@@ -151,9 +150,11 @@ def _prior_boot(external_id: str, account_key: str) -> Optional[str]:
     return boot
 
 
-def _missing_order(order_id: str, account_key: str) -> HTTPException:
-    """410 `simulator_state_lost` for a prior boot's id; 404 otherwise."""
-    boot = _prior_boot(order_id, account_key)
+def _missing_order(order_id: str, account_key: str, started_empty: bool) -> HTTPException:
+    """410 `simulator_state_lost` for a prior boot's id, only when this boot
+    started the account's simulator from an empty data dir; 404 otherwise. A
+    surviving data dir may still hold and fill the prior boot's orders."""
+    boot = _prior_boot(order_id, account_key) if started_empty else None
     if boot is None:
         return HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
     log.info(
@@ -538,6 +539,9 @@ class Sidecar:
         self.orders: dict[str, OrderState] = {}
         self._fill_thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        # bug.5201: True only when this boot found no prior simulator files
+        # for the account, so no earlier boot's order can survive here.
+        self.started_empty = False
 
     def start(self, deadline: ActionDeadline | None = None) -> None:
         from pm_trader.engine import Engine
@@ -547,6 +551,7 @@ class Sidecar:
         self._stop.clear()
 
         account_dir = DATA_DIR / self.account_key
+        self.started_empty = not account_dir.exists() or not any(account_dir.iterdir())
         try:
             options = {"deadline": deadline} if deadline is not None else {}
             self.engine = Engine(data_dir=account_dir, **options)
@@ -793,7 +798,7 @@ class Sidecar:
         if int_id is None:
             # Different BOOT_ID (issued by a prior process), missing prefix, or
             # not parseable as int — none of those can exist in this engine.
-            raise _missing_order(order_id, self.account_key)
+            raise _missing_order(order_id, self.account_key, self.started_empty)
 
         with action_lock(self.lock, deadline):
             try:
@@ -837,7 +842,7 @@ class Sidecar:
             deadline.remaining()
         st = self.orders.get(order_id)
         if st is None:
-            raise _missing_order(order_id, self.account_key)
+            raise _missing_order(order_id, self.account_key, self.started_empty)
         return _to_receipt(st)
 
     def list_open_orders(self, deadline: ActionDeadline | None = None) -> list[OrderReceipt]:

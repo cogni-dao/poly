@@ -341,11 +341,13 @@ describe("order reconciler: not_found on a closed market (bug.5135)", () => {
 			realized_fill_source: "paper_order_receipt",
 			reason: "paper_simulator_lost",
 			final_order_observation: {
-				source: "venue_get_order",
+				source: "paper_simulator_lost",
+				order_id: "0xorder",
 				status: "canceled",
 				filled_size_usdc: 1.98,
 				fill_evidence: "paper_order_receipt",
-				simulator_lost: { issued_boot: lost.issuedBoot, current_boot: lost.currentBoot },
+				issued_boot: lost.issuedBoot,
+				current_boot: lost.currentBoot,
 			},
 		});
 		const settled = row({
@@ -655,6 +657,46 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			},
 		});
 		expect(writes).toHaveLength(1);
+	});
+
+	it("updateStatus accepts paper_simulator_lost evidence on paper and refuses it on live (bug.5201)", async () => {
+		const input = {
+			client_order_id: "coid-1",
+			order_id: "0xorder",
+			status: "canceled" as const,
+			filled_size_usdc: 1.98,
+			total_shares: 2,
+			fill_price: 0.99,
+			realized_fill_source: "paper_order_receipt" as const,
+			reason: "paper_simulator_lost",
+			final_order_observation: {
+				source: "paper_simulator_lost" as const,
+				order_id: "0xorder",
+				status: "canceled" as const,
+				filled_size_usdc: 1.98,
+				observed_at: NOW.toISOString(),
+				fill_evidence: "paper_order_receipt" as const,
+				issued_boot: "0123456789ab",
+				current_boot: "ba9876543210",
+			},
+		};
+		const paper = productionLedger({
+			shares: "2",
+			status: "partial",
+			mode: "paper",
+			attributes: { size_usdc: 4.95, filled_size_usdc: 1.98 },
+		});
+		await paper.ledger.updateStatus(input);
+		expect(paper.writes).toHaveLength(1);
+		const live = productionLedger({
+			shares: "2",
+			status: "partial",
+			mode: "live",
+			attributes: { size_usdc: 4.95, filled_size_usdc: 1.98 },
+		});
+		await expect(live.ledger.updateStatus(input)).rejects.toThrow(
+			"ledger_final_accounting_unconfirmed",
+		);
 	});
 
 	// b5b43c1bb (task.1791071063), ported for story.5039: quantities compare at the

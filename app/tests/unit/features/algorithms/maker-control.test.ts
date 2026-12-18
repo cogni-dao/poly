@@ -776,8 +776,10 @@ describe("maker recovery", () => {
 				reason: "paper_simulator_lost",
 				hot: true,
 				final_order_observation: expect.objectContaining({
+					source: "paper_simulator_lost",
 					fill_evidence: "paper_order_receipt",
-					simulator_lost: { issued_boot: lost.issuedBoot, current_boot: lost.currentBoot },
+					issued_boot: lost.issuedBoot,
+					current_boot: lost.currentBoot,
 				}),
 			}),
 		);

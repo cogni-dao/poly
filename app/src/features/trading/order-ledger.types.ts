@@ -446,7 +446,25 @@ export interface NonExecutionProof {
 export type FinalOrderObservation =
 	| VenueGetOrderFinalObservation
 	| VenueTradeHistoryFinalObservation
-	| VenueCancelFinalObservation;
+	| VenueCancelFinalObservation
+	| PaperSimulatorLostFinalObservation;
+
+/**
+ * bug.5201 — the paper sidecar answered 410 `simulator_state_lost`: it started
+ * this account's simulator empty, so a prior boot's order and any unread
+ * outcome are gone. Only the fill saved from earlier paper receipts is final.
+ * Paper rows only; never a venue cancel or venue status claim.
+ */
+export interface PaperSimulatorLostFinalObservation {
+	source: "paper_simulator_lost";
+	order_id: string;
+	status: "canceled";
+	filled_size_usdc: number;
+	observed_at: string;
+	fill_evidence: "paper_order_receipt";
+	issued_boot: string;
+	current_boot: string;
+}
 
 /** The exact order read (`getOrder`) reported it canceled with this cumulative fill. */
 export interface VenueGetOrderFinalObservation {
@@ -459,12 +477,6 @@ export interface VenueGetOrderFinalObservation {
 		| "explicit_zero_size_matched"
 		| "clob_associated_trades"
 		| "paper_order_receipt";
-	/**
-	 * bug.5201 — the paper sidecar answered 410 `simulator_state_lost`: a prior
-	 * boot issued this order and its simulator is gone. Attribution only; the
-	 * finality evidence stays the saved paper receipt fill.
-	 */
-	simulator_lost?: { issued_boot: string; current_boot: string };
 }
 
 /**
