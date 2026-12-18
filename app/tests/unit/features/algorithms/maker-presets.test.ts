@@ -46,6 +46,10 @@ describe("maker preset library (task.1791071126)", () => {
 		for (const preset of MARKET_MAKER_PRESETS) {
 			expect(preset.hypothesis.length).toBeGreaterThan(10);
 			expect(preset.falsifier.length).toBeGreaterThan(10);
+			if (preset.id !== "R") {
+				expect(preset.falsifier).toBe("net per settled market not above R");
+				expect(preset.rule).toBe("net_per_settled_market_not_above_R");
+			}
 			expect(getMarketMakerPreset(preset.name)).toBe(preset);
 		}
 	});

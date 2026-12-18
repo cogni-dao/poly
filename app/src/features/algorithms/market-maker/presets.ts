@@ -75,10 +75,7 @@ export type MarketMakerPresetId =
 /** Which pre-registered keep/drop rule the venue per-account report is judged by. */
 export type MarketMakerPresetRule =
 	| "control"
-	| "unmatched_lower_net_not_lower"
-	| "pair_completion_higher_net_not_lower"
-	| "markout60_better_net_not_lower"
-	| "jump_window_net_better";
+	| "net_per_settled_market_not_above_R";
 
 export interface MarketMakerPreset {
 	readonly id: MarketMakerPresetId;
@@ -91,6 +88,8 @@ export interface MarketMakerPreset {
 	readonly roadmapRow: string | null;
 	readonly hypothesis: string;
 	readonly falsifier: string;
+	/** Explanatory only, never verdict-bearing: what to read to understand a result. */
+	readonly explanatoryReads: readonly string[];
 	readonly rule: MarketMakerPresetRule;
 	readonly config: MarketMakerConfig;
 }
@@ -103,8 +102,7 @@ function variant(
 }
 
 const RESIDUAL = "residual near settlement";
-const SAME_AS_I5 =
-	"Unmatched shares not lower than R, or net per settled market lower than R.";
+const FALSIFIER = "net per settled market not above R";
 
 export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 	[
@@ -116,6 +114,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 			roadmapRow: null,
 			hypothesis: "Control: production revision 16, no change.",
 			falsifier: "None; every other preset is judged against this one.",
+			explanatoryReads: [],
 			rule: "control",
 			config: MARKET_MAKER_REFERENCE_CONFIG,
 		},
@@ -127,8 +126,9 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 			roadmapRow: RESIDUAL,
 			hypothesis:
 				"A lower inventory cap leaves fewer unmatched shares at settlement without removing matched pairs.",
-			falsifier: SAME_AS_I5,
-			rule: "unmatched_lower_net_not_lower",
+			falsifier: FALSIFIER,
+			explanatoryReads: ["unmatched shares"],
+			rule: "net_per_settled_market_not_above_R",
 			config: variant("inventoryCapShares", 5),
 		},
 		{
@@ -139,8 +139,9 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 			roadmapRow: RESIDUAL,
 			hypothesis:
 				"A lower unhedged-cost ceiling stops quoting a leg sooner when its partner is missing, so fewer shares stay unmatched.",
-			falsifier: SAME_AS_I5,
-			rule: "unmatched_lower_net_not_lower",
+			falsifier: FALSIFIER,
+			explanatoryReads: ["unmatched shares"],
+			rule: "net_per_settled_market_not_above_R",
 			config: variant("maxUnhedgedCostUsd", 4),
 		},
 		{
@@ -151,9 +152,9 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 			roadmapRow: RESIDUAL,
 			hypothesis:
 				"Accepting a slightly dearer hedge completes more pairs after the first leg fills.",
-			falsifier:
-				"Pair completion not higher than R, or net per settled market lower than R.",
-			rule: "pair_completion_higher_net_not_lower",
+			falsifier: FALSIFIER,
+			explanatoryReads: ["pair completion"],
+			rule: "net_per_settled_market_not_above_R",
 			config: variant("maxHedgePairSum", 1.03),
 		},
 		{
@@ -164,8 +165,9 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 			roadmapRow: RESIDUAL,
 			hypothesis:
 				"A longer pause after a filled leg avoids re-quoting the same side into a moving market, leaving fewer unmatched shares.",
-			falsifier: SAME_AS_I5,
-			rule: "unmatched_lower_net_not_lower",
+			falsifier: FALSIFIER,
+			explanatoryReads: ["unmatched shares"],
+			rule: "net_per_settled_market_not_above_R",
 			config: variant("filledLegPauseMs", 60_000),
 		},
 		{
@@ -176,9 +178,9 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 			roadmapRow: "adverse first-fill markout",
 			hypothesis:
 				"A wider minimum half spread rests further from fair, so first fills see a better 60 s markout.",
-			falsifier:
-				"60 s mid markout not better than R, or net per settled market lower than R.",
-			rule: "markout60_better_net_not_lower",
+			falsifier: FALSIFIER,
+			explanatoryReads: ["60 s mid markout"],
+			rule: "net_per_settled_market_not_above_R",
 			config: variant("minHalfSpreadCents", 3),
 		},
 		{
@@ -189,9 +191,11 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 			roadmapRow: "losses around price jumps",
 			hypothesis:
 				"A tighter velocity pause stops quoting earlier in a fast move, so jump windows cost less.",
-			falsifier:
-				"Net on jump windows not better than R. A jump window is any 5 s span whose real mid range is at least 2 cents.",
-			rule: "jump_window_net_better",
+			falsifier: FALSIFIER,
+			explanatoryReads: [
+				"net on 5 s spans with real mid range of at least 2 cents",
+			],
+			rule: "net_per_settled_market_not_above_R",
 			config: variant("velocityPauseCents", 2),
 		},
 	] satisfies readonly MarketMakerPreset[],
