@@ -2420,6 +2420,47 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop();
 		});
 
+		it("a read held across Off and On grants no clearance after a failed fresh read (bug.5180)", async () => {
+			const healthy = {
+				nightStartMs: NIGHT,
+				nightLossUsd: 0,
+				totalLossUsd: 0,
+				openCostUsd: 0,
+				unmarkedShares: 0,
+			};
+			let calls = 0;
+			let releaseHeld = (_r: typeof healthy) => {};
+			const h = slateLane({
+				maxMarkets: 2,
+				live: games.slice(0, 2),
+				risk: LIMITS,
+				readRisk: () => {
+					calls += 1;
+					if (calls === 1)
+						return new Promise((resolve) => {
+							releaseHeld = resolve;
+						});
+					return Promise.reject(new Error("risk down"));
+				},
+			});
+			const firstEnable = h.control(true);
+			await tick();
+			expect(calls).toBe(1);
+			await h.control(false);
+			await h.control(true);
+			await tick();
+			expect(calls).toBe(2);
+			releaseHeld(healthy);
+			await firstEnable;
+			await tick();
+			// The stale reading is not adopted: no reading is logged or kept.
+			expect(h.phase("risk_reading")).toEqual([]);
+			await h.transition();
+			await h.transition();
+			expect(h.started).toEqual([]);
+			await h.lane.stop();
+		});
+
 		it("preserves riskClear while a healthy risk refresh is pending, then drops it on failure", async () => {
 			let calls = 0;
 			let rejectPending = (_error: Error) => {};
