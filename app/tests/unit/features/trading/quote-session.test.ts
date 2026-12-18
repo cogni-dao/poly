@@ -3166,4 +3166,113 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		});
 		await h.session.stop();
 	});
+
+	it("protects a matched order at t=0 and settles from the trade tape when getOrder keeps lagging (bug.5167)", async () => {
+		let call = 0;
+		const plans = [
+			decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			decision({
+				signature: "s2",
+				orders: [],
+				cancellations: [{ orderId: "ord-1", tokenId: A, reason: "replace" }],
+			}),
+		];
+		const h = harness({
+			executionMode: "live",
+			decide: () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision,
+			cancelOutcomes: {
+				"ord-1": {
+					status: "not_canceled",
+					reason: "order can't be found - already canceled or matched",
+				},
+			},
+			getOrder: async () => {
+				throw Object.assign(new Error("matched order has no trades"), {
+					code: "fill_accounting_pending",
+					matchedShares: 3,
+					limitPrice: 0.47,
+				});
+			},
+			getOrderFillsFromTrades: async (orderId) => ({
+				orderId,
+				filledShares: 3,
+				filledUsdc: 1.38,
+				fillPrice: 0.46,
+				tradeIds: ["t-1"],
+			}),
+		});
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		// t=0: matched shares and conservative limit cost are visible, nothing settled.
+		const replanned = h.inputs.at(-1);
+		expect(replanned?.ownFills).toEqual([
+			expect.objectContaining({ tokenId: A, shares: 3, costUsdc: 3 * 0.47 }),
+		]);
+		expect(h.updateStatusCalls).toHaveLength(0);
+
+		h.fireTimer();
+		await flush();
+		await h.session.idle();
+		expect(h.updateStatusCalls[0]).toMatchObject({
+			order_id: "ord-1",
+			status: "filled",
+			total_shares: 3,
+			filled_size_usdc: 1.38,
+			realized_fill_source: "clob_associated_trades",
+		});
+		expect(
+			h.lines.some((line) => line.phase === "pending_settlement_dropped"),
+		).toBe(false);
+		await h.session.stop();
+	});
+
+	it("keeps the matched floor when the tape shows only a subset (bug.5167)", async () => {
+		let call = 0;
+		const plans = [
+			decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			decision({
+				signature: "s2",
+				orders: [],
+				cancellations: [{ orderId: "ord-1", tokenId: A, reason: "replace" }],
+			}),
+		];
+		const h = harness({
+			executionMode: "live",
+			decide: () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision,
+			cancelOutcomes: {
+				"ord-1": {
+					status: "not_canceled",
+					reason: "matched orders can't be canceled",
+				},
+			},
+			getOrder: async () => {
+				throw Object.assign(new Error("incomplete trades"), {
+					code: "fill_accounting_pending",
+					matchedShares: 5,
+					limitPrice: 0.47,
+				});
+			},
+			getOrderFillsFromTrades: async (orderId) => ({
+				orderId,
+				filledShares: 2,
+				filledUsdc: 0.92,
+				fillPrice: 0.46,
+				tradeIds: ["t-1"],
+			}),
+		});
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		h.fireTimer();
+		await flush();
+		await h.session.idle();
+		// Never settled on a subset, never lowered below the matched five.
+		expect(h.updateStatusCalls).toHaveLength(0);
+		const last = h.inputs.at(-1);
+		expect(last?.ownFills).toEqual([
+			expect.objectContaining({ tokenId: A, shares: 5 }),
+		]);
+		await h.session.stop();
+	});
 });

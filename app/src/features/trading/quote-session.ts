@@ -672,6 +672,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			reason: LedgerCancelReason;
 			kind: "fill_accounting_pending" | "not_found_live";
 			knownMatchedPendingFill: boolean;
+			/** bug.5167 — venue-matched shares known while trade details lag. */
+			matchedShares?: number;
 			enqueuedAtMs: number;
 			attempts: number;
 		}
@@ -843,7 +845,23 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const shares = receipt.total_shares ?? 0;
 		if (!(shares > 0) || target.tokenId.length === 0) return false;
 		const known = fills.get(target.clientOrderId);
-		if (known && known.shares >= shares) return false;
+		if (known && known.shares >= shares) {
+			// bug.5167: equal-share authenticated cost corrects a provisional bound
+			// in either direction; an adverse (higher) cost re-plans immediately.
+			if (
+				known.shares === shares &&
+				known.costUsdc !== receipt.filled_size_usdc
+			) {
+				const adverse = receipt.filled_size_usdc > known.costUsdc;
+				fills.set(target.clientOrderId, {
+					...known,
+					costUsdc: receipt.filled_size_usdc,
+				});
+				if (adverse) fillEpoch += 1;
+				return adverse;
+			}
+			return false;
+		}
 		fillEpoch += 1;
 		fills.set(target.clientOrderId, {
 			clientOrderId: target.clientOrderId,
@@ -884,6 +902,48 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		readonly placedAtMs?: number;
 		/** Creation timestamp of an adopted ledger row for trade-history queries. */
 		readonly createdAtMs?: number;
+		/** Quote limit price: a BUY cost bound for a provisional fill, never proof. */
+		readonly limitPrice?: number;
+		/** Quote size: an upper bound on a provisional fill, never proof. */
+		readonly shares?: number;
+	}
+
+	/**
+	 * bug.5167 — protect a venue-matched order before its trades index. Shares
+	 * come from the venue's matched quantity (bounded by the quote size); cost is
+	 * the validated order limit, the conservative BUY bound. Never ledger-settled.
+	 */
+	function noteProvisionalFill(target: CancelTarget, error: unknown): number {
+		const hint = error as { matchedShares?: unknown; limitPrice?: unknown };
+		const matched =
+			typeof hint.matchedShares === "number" &&
+			Number.isFinite(hint.matchedShares) &&
+			hint.matchedShares > 0
+				? hint.matchedShares
+				: 0;
+		if (matched === 0) return 0;
+		const priceOf = (v: unknown): number | null =>
+			typeof v === "number" && Number.isFinite(v) && v > 0 && v < 1 ? v : null;
+		const price = priceOf(hint.limitPrice) ?? priceOf(target.limitPrice);
+		if (price === null) return matched;
+		const shares =
+			target.shares !== undefined && target.shares > 0
+				? Math.min(matched, target.shares)
+				: matched;
+		noteFill(
+			target,
+			{
+				order_id: target.orderId,
+				client_order_id: target.clientOrderId,
+				status: "partial",
+				filled_size_usdc: shares * price,
+				fill_price: price,
+				total_shares: shares,
+				submitted_at: new Date(deps.now()).toISOString(),
+			},
+			"cancel_read",
+		);
+		return matched;
 	}
 
 	/** The later of the trigger frame and the quote's own ack. */
@@ -1109,6 +1169,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				"confirmed_not_resting_pending_fill"
 			) {
 				release();
+				const provisionalShares = noteProvisionalFill(target, error);
 				// Release the open-row slot immediately; bug.5060 lets the upcoming
 				// authenticated fill/trade observation promote canceled -> filled/partial.
 				await timed(span, "ledgerMs", () =>
@@ -1127,6 +1188,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					reason,
 					kind: "fill_accounting_pending",
 					knownMatchedPendingFill: true,
+					...(provisionalShares > 0
+						? { matchedShares: provisionalShares }
+						: {}),
 					enqueuedAtMs: deps.now(),
 					attempts: 0,
 				});
@@ -1324,9 +1388,30 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			}
 			entry.attempts += 1;
 			try {
+				let tradesFallback = entry.kind === "not_found_live";
 				if (entry.kind === "fill_accounting_pending") {
-					const read = await deps.venue.getOrder(entry.target.orderId);
-					if ("found" in read) {
+					let read: GetOrderResult | null = null;
+					try {
+						read = await deps.venue.getOrder(entry.target.orderId);
+					} catch (error) {
+						// bug.5167: details still lag; read the trade tape instead of
+						// burning the retry budget, and keep the higher matched floor.
+						if (
+							!isFillAccountingPendingError(error) ||
+							deps.executionMode !== "live" ||
+							!deps.venue.getOrderFillsFromTrades
+						) {
+							throw error;
+						}
+						const shares = noteProvisionalFill(entry.target, error);
+						if (shares > (entry.matchedShares ?? 0)) {
+							entry.matchedShares = shares;
+						}
+						tradesFallback = true;
+					}
+					if (read === null) {
+						// fall through to the trade-history read below
+					} else if ("found" in read) {
 						const receipt = read.found;
 						if (receipt.order_id === entry.target.orderId) {
 							if (!RESTING_STATUSES.has(receipt.status)) {
@@ -1350,16 +1435,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						deps.venue.getOrderFillsFromTrades
 					) {
 						entry.kind = "not_found_live";
+						tradesFallback = true;
 					} else {
 						pendingSettlements.delete(key);
 						abandonedSettlements += 1;
 						continue;
 					}
 				}
-				if (
-					entry.kind === "not_found_live" &&
-					deps.venue.getOrderFillsFromTrades
-				) {
+				if (tradesFallback && deps.venue.getOrderFillsFromTrades) {
 					const originMs = entry.target.placedAtMs ?? entry.target.createdAtMs;
 					const fills = await deps.venue.getOrderFillsFromTrades(
 						entry.target.orderId,
@@ -1371,7 +1454,28 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						},
 					);
 					if (fills.orderId !== entry.target.orderId) continue;
-					if (fills.filledShares > 0) {
+					// A subset of an already-matched quantity cannot settle the order:
+					// keep protection and retry until the tape is complete.
+					const matchedFloor = entry.matchedShares ?? 0;
+					const partialTape =
+						matchedFloor > 0 &&
+						fills.filledShares <
+							matchedFloor - Math.max(1e-6, matchedFloor * 1e-9);
+					if (partialTape && fills.filledShares > 0) {
+						noteFill(
+							entry.target,
+							{
+								order_id: entry.target.orderId,
+								client_order_id: entry.target.clientOrderId,
+								status: "partial",
+								filled_size_usdc: fills.filledUsdc,
+								total_shares: fills.filledShares,
+								submitted_at: new Date(deps.now()).toISOString(),
+							},
+							"cancel_read",
+						);
+					}
+					if (fills.filledShares > 0 && !partialTape) {
 						const syntheticReceipt: OrderReceipt = {
 							order_id: entry.target.orderId,
 							client_order_id: entry.target.clientOrderId,
