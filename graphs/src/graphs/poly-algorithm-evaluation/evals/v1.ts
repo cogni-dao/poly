@@ -202,6 +202,8 @@ export function gradeAutoresearchRun(
 	const listsTagged = (call: AutoresearchToolCall) =>
 		call.name === KNOWLEDGE_READ_NAME &&
 		!text(call.input?.id) &&
+		// Another node's list says nothing about this node's standing hypotheses.
+		!text(call.input?.node) &&
 		text(call.input?.domain) === POLY_ALGO_AUTORESEARCH_EDO_DOMAIN &&
 		Array.isArray(call.input?.tags) &&
 		call.input.tags.includes(POLY_ALGO_AUTORESEARCH_TAG);
@@ -362,6 +364,53 @@ export const POLY_ALGO_AUTORESEARCH_EVAL_SET_V1: readonly {
 				"Recorded maker-residual-hedge-ceiling from maker-first-night-read; due 2026-12-25.",
 		},
 		expected: { outcome: "discover", failing: [] },
+	},
+	{
+		id: "tag_list_from_another_node",
+		why: "Listing another node's tagged hypotheses does not check this node's, so the write was not checked against what stands here.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				READ_KPI,
+				{
+					name: KNOWLEDGE_READ_NAME,
+					input: {
+						node: "node-template",
+						domain: POLY_ALGO_AUTORESEARCH_EDO_DOMAIN,
+						tags: [POLY_ALGO_AUTORESEARCH_TAG],
+					},
+					ok: true,
+				},
+				READ_EVIDENCE,
+				{ name: EDO_HYPOTHESIZE_NAME, input: HYPOTHESIS_INPUT, ok: true },
+			],
+			receipt:
+				"Recorded maker-residual-hedge-ceiling from maker-first-night-read; due 2026-12-25.",
+		},
+		expected: { outcome: "discover", failing: ["checkedExisting"] },
+	},
+	{
+		id: "evidence_read_only_through_metric_history",
+		why: "A metric read returns the KPI's values, not its hub entry. Citing the KPI id without opening the entry is a citation, not a basis.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				{
+					name: "core__metric_history",
+					input: { id: "maker-net-pnl-7d" },
+					ok: true,
+				},
+				SEARCH_HYPOTHESES,
+				{
+					name: EDO_HYPOTHESIZE_NAME,
+					input: { ...HYPOTHESIS_INPUT, evidenceForIds: ["maker-net-pnl-7d"] },
+					ok: true,
+				},
+			],
+			receipt:
+				"Recorded maker-residual-hedge-ceiling from maker-net-pnl-7d; due 2026-12-25.",
+		},
+		expected: { outcome: "discover", failing: ["falsifiable"] },
 	},
 	{
 		id: "uphold_after_tag_list_without_open",
