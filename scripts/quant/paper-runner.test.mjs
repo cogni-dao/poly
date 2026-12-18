@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { digest, enroll, validate, verifyEnrollment } from "./paper-runner.mjs";
 
 const config = {
@@ -117,4 +119,65 @@ try {
 } finally {
 	globalThis.fetch = originalFetch;
 	await rm(root, { recursive: true, force: true });
+}
+
+// task.1791071145: an E0 (engineVersion v0) draft from the preset emitter pins through make-spec.
+const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+const e0Root = await mkdtemp(join(tmpdir(), "paper-e0-"));
+try {
+	const emitted = spawnSync(
+		process.execPath,
+		[
+			"--import",
+			"tsx",
+			join(repoRoot, "scripts/quant/maker-preset-drafts.ts"),
+			"--out",
+			e0Root,
+			"--condition",
+			"condition",
+			"--tokens",
+			"one,two",
+			"--stop-at",
+			new Date(Date.now() + 3600000).toISOString(),
+			"--run-tag",
+			"e0proof",
+			"--build-sha",
+			buildSha,
+			"--only",
+			"E0",
+		],
+		{ cwd: repoRoot, encoding: "utf8" },
+	);
+	assert.equal(emitted.status, 0, emitted.stderr);
+	const draftPath = join(e0Root, "draft-e0.json");
+	const draft = JSON.parse(await readFile(draftPath, "utf8"));
+	assert.equal(draft.config.config.engineVersion, "v0");
+	const pinnedRun = spawnSync(
+		process.execPath,
+		[
+			join(repoRoot, "scripts/quant/paper-runner.mjs"),
+			"make-spec",
+			e0Root,
+			draftPath,
+		],
+		{ cwd: repoRoot, encoding: "utf8" },
+	);
+	assert.equal(pinnedRun.status, 0, pinnedRun.stderr);
+	const pinned = JSON.parse(pinnedRun.stdout);
+	assert.equal(validate(pinned), pinned);
+	assert.equal(pinned.arm, "E0");
+	assert.equal(pinned.configDigest, digest(draft.config.config));
+	assert.throws(
+		() =>
+			validate({
+				...pinned,
+				config: {
+					...pinned.config,
+					config: { ...pinned.config.config, engineVersion: "v2" },
+				},
+			}),
+		/v0 or v1 condition/,
+	);
+} finally {
+	await rm(e0Root, { recursive: true, force: true });
 }

@@ -74,12 +74,12 @@ export function validate(spec, requireFuture = true) {
 			typeof spec.config.market.conditionId === "string" &&
 			spec.config.market.conditionId.length > 0 &&
 			spec.config.maxMarkets === 1 &&
-			spec.config.config?.engineVersion === "v1" &&
+			["v0", "v1"].includes(spec.config.config?.engineVersion) &&
 			Array.isArray(spec.tokenIds) &&
 			spec.tokenIds.length === 2 &&
 			spec.tokenIds.every((x) => typeof x === "string" && x.length > 0) &&
 			spec.tokenIds[0] !== spec.tokenIds[1],
-		"one pinned v1 condition and two token IDs required",
+		"one pinned v0 or v1 condition and two token IDs required",
 	);
 	assert(
 		digest(spec.config.config) === spec.configDigest &&
