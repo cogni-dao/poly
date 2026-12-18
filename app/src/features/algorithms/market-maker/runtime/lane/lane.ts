@@ -1132,6 +1132,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			lastReadMs: number | null;
 			lastSequence: number | null;
 			firstLive?: { at: number; deadline: number };
+			/** Restored armed witness this process has not yet read pregame. */
+			unseenPregame?: boolean;
 		}
 	>();
 	const witnesses = new Map<string, MakerEntry>();
@@ -1507,6 +1509,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				return;
 			}
 			case "pre_start":
+				candidate.unseenPregame = false;
 				if (decision.armWitness) {
 					candidate.ready = true;
 					arm(conditionId, candidate, read.observedAtMs);
@@ -1525,8 +1528,19 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}
 				return;
 			case "delayed_start_grace":
+				candidate.unseenPregame = false;
 				return;
 			case "ready_to_enter":
+				// The live transition happened while no process was reading. A
+				// running process refuses that as a poll gap; a restart must too.
+				if (candidate.unseenPregame) {
+					loseReadiness(conditionId, candidate, read.observedAtMs, {
+						reason: "game_poll_gap",
+					});
+					discard(conditionId);
+					emitSlateSnapshot(now());
+					return;
+				}
 				if (restoring) {
 					candidate.firstLive ??= {
 						at: read.observedAtMs,
@@ -2817,6 +2831,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					unsubscribe: () => {},
 					lastReadMs: null,
 					lastSequence: null,
+					unseenPregame: e.phase === "armed",
 				};
 				witnesses.set(id, e);
 				prepared.set(id, candidate);
