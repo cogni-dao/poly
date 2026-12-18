@@ -3039,10 +3039,12 @@ function createContainer(): Container {
 				const [
 					{ startMakerControlRuntime },
 					{ createMakerControlStore },
+					{ pruneExpiredMakerState },
 					{ MarketMakerControlPolicySchema },
 				] = await Promise.all([
 					import("@/features/algorithms/market-maker/runtime"),
 					import("@/features/algorithms/market-maker/runtime"),
+					import("@/adapters/server/maker-runtime-retention"),
 					import("@cogni/poly-node-contracts"),
 				]);
 				if (!current()) return;
@@ -3058,6 +3060,8 @@ function createContainer(): Container {
 					current,
 					emit: (fields, message) => log.info(fields, message),
 					store: controlStore,
+					pruneExpired: (active) =>
+						pruneExpiredMakerState(serviceDb, deployEnvironment, active),
 					...(experimentExecution
 						? {
 								checkControls: (

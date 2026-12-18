@@ -217,6 +217,7 @@ export const EVENT_NAMES = {
 	// quotes change; `refusal` when a refusal or block reason changes; `latency` per venue ack
 	// (latency_ms = book change observed -> resting ack, the p95 < 1 s proof read).
 	POLY_MAKER_CONTROL: "poly.maker_control.state",
+	POLY_MAKER_STATE_PRUNED: "poly.maker_runtime_state.pruned",
 	POLY_MAKER_CONTROL_DISPATCH: "poly.maker_control.dispatch",
 	POLY_MAKER_CONTROL_CANCEL: "poly.maker_control.cancel",
 	POLY_QUOTE_SESSION_STATE: "poly.quote_session.state",

@@ -31,6 +31,7 @@
 import { sql } from "drizzle-orm";
 import {
 	bigint,
+	boolean,
 	check,
 	doublePrecision,
 	index,
@@ -865,6 +866,12 @@ export const polyAlgorithmObservations = pgTable(
 		observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
 		slate: jsonb("slate").$type<Record<string, unknown>>(),
 		slateDigest: text("slate_digest"),
+		haltReason: text("halt_reason"),
+		haltNightStartMs: bigint("halt_night_start_ms", { mode: "number" }),
+		haltRevision: integer("halt_revision"),
+		haltRiskStartMs: bigint("halt_risk_start_ms", { mode: "number" }),
+		haltLossBudgetUsd: doublePrecision("halt_loss_budget_usd"),
+		haltNightLossStopUsd: doublePrecision("halt_night_loss_stop_usd"),
 	},
 	(t) => [
 		primaryKey({ columns: [t.billingAccountId, t.environment, t.algorithmId] }),
@@ -940,3 +947,55 @@ export type PolyMakerQuantTelemetry =
 	typeof polyMakerQuantTelemetry.$inferSelect;
 export type NewPolyMakerQuantTelemetry =
 	typeof polyMakerQuantTelemetry.$inferInsert;
+
+/**
+ * Maker state, keyed by control and condition. One row per current or
+ * recently spent witness. Expire in batches via the leader's control loop.
+ * RLS allows only the owner and readers with account:read.
+ */
+export const polyMakerRuntimeState = pgTable(
+	"poly_maker_runtime_state",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		environment: text("environment").notNull(),
+		algorithmId: text("algorithm_id").notNull(),
+		conditionId: text("condition_id").notNull(),
+		controlRevision: integer("control_revision").notNull(),
+		configHash: text("config_hash").notNull(),
+		plannerDigest: text("planner_digest").notNull(),
+		phase: text("phase").notNull(),
+		eventId: text("event_id"),
+		eventSlug: text("event_slug"),
+		sportTag: text("sport_tag"),
+		requiresLivePeriod: boolean("requires_live_period")
+			.notNull()
+			.default(false),
+		startMs: bigint("start_ms", { mode: "number" }),
+		endMs: bigint("end_ms", { mode: "number" }),
+		tokens:
+			jsonb("tokens").$type<Array<{ tokenId: string; outcome: string }>>(),
+		armedAtMs: bigint("armed_at_ms", { mode: "number" }),
+		enteredAtMs: bigint("entered_at_ms", { mode: "number" }),
+		spentUntilMs: bigint("spent_until_ms", { mode: "number" }),
+		rankStrikes: integer("rank_strikes").notNull().default(0),
+		overChecks: integer("over_checks").notNull().default(0),
+		lastFillAtByToken: jsonb("last_fill_at_by_token").$type<
+			Record<string, number>
+		>(),
+		expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+		updatedAt: timestamp("updated_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+	},
+	(t) => [
+		primaryKey({
+			columns: [
+				t.billingAccountId,
+				t.environment,
+				t.algorithmId,
+				t.conditionId,
+			],
+		}),
+		index("poly_maker_runtime_state_expires_at_idx").on(t.expiresAt),
+	],
+);

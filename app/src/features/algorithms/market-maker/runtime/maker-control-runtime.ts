@@ -100,6 +100,7 @@ export function startMakerControlRuntime(deps: {
 	leaderEpoch: number;
 	buildSha: string | undefined;
 	current(): boolean;
+	pruneExpired?(active: () => boolean): Promise<number>;
 	emit(fields: Record<string, unknown>, message: string): void;
 	store: {
 		listMakerControls(environment: string): Promise<MakerRuntimeControl[]>;
@@ -149,6 +150,9 @@ export function startMakerControlRuntime(deps: {
 		string,
 		{ revision: number; digest: string }
 	>();
+	// A lease switch can lose the boot log. Echo the actual successful
+	// receipt with subsequent slate events without rerunning maintenance.
+	let lastExpiry: { completed_at: string; count: number } | undefined;
 	const slateInFlight = new Set<string>();
 	const flushSlate = (account: string) => {
 		const setSlate = deps.store.setObservationSlate;
@@ -200,6 +204,13 @@ export function startMakerControlRuntime(deps: {
 						billing_account_id: account,
 						revision: observedRev,
 						phase: "slate_persisted",
+						...(lastExpiry
+							? {
+									last_expiry: lastExpiry,
+									build_sha: deps.buildSha,
+									leader_epoch: deps.leaderEpoch,
+								}
+							: {}),
 						offered: 1,
 						written: wrote ? 1 : 0,
 						skipped: wrote ? 0 : 1,
@@ -896,9 +907,49 @@ export function startMakerControlRuntime(deps: {
 			});
 	};
 
+	// Run independently of admission. A stalled pool must not queue sweeps.
+	let nextPrune = 0;
+	function prune() {
+		if (!deps.pruneExpired || performance.now() < nextPrune) return;
+		nextPrune = Number.POSITIVE_INFINITY;
+		let retryMs = 3_600_000;
+		const fields = {
+			event: EVENT_NAMES.POLY_MAKER_STATE_PRUNED,
+			build_sha: deps.buildSha,
+			leader_epoch: deps.leaderEpoch,
+		};
+		void deps
+			.pruneExpired(active)
+			.then(
+				(count) => {
+					lastExpiry = { completed_at: new Date().toISOString(), count };
+					deps.emit(
+						{ ...fields, phase: "ok", ...lastExpiry },
+						"maker recovery expiry complete",
+					);
+				},
+				(error) => {
+					retryMs = 60_000;
+					deps.emit(
+						{
+							...fields,
+							phase: "failed",
+							error_class: readFailureClass(error),
+						},
+						"maker recovery expiry failed",
+					);
+				},
+			)
+			.finally(() => {
+				nextPrune = performance.now() + retryMs;
+			});
+	}
+
 	const poll = () => {
 		reconcile();
-		if (reading || !active()) return;
+		if (!active()) return;
+		prune();
+		if (reading) return;
 		reading = true;
 		const readStarted = performance.now();
 		void deps.store
