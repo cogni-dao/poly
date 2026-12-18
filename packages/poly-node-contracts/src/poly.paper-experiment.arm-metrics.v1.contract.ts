@@ -89,7 +89,7 @@ export const PolyPaperArmMetricsResponseSchema = z.object({
 	/** The algorithm net P&L read with `mode = 'paper'`. */
 	net: PolyAccountAlgorithmNetPnlResponseSchema,
 	version: z.object({
-		/** Distinct ledger `config_hash` over the cohort rows: fills and window orders on markets resolved in the window. */
+		/** Distinct ledger `config_hash` over the cohort rows: fills and window orders on markets this arm settled in the window. */
 		config_hashes: VersionValuesSchema,
 		config_hash_count: count,
 		/** Cohort rows with no `config_hash`. */

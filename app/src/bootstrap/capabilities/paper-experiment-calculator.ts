@@ -16,8 +16,8 @@
  *   - GRANT_IS_AUTHORITY: params name each arm's `billing_account_id` (the only account
  *     selector) and its alias label. An arm without a live owner grant to `node-ai` refuses
  *     `metric_authority_unavailable` (`no_account_read_grant`).
- *   - VERSION_PIN: an arm whose cohort rows (fills and window orders on markets resolved in
- *     the window) hold another, a NULL or more than one config hash refuses `config_changed`; placed decisions with another, a missing or more than one
+ *   - VERSION_PIN: an arm whose cohort rows (fills and window orders on markets this arm
+ *     settled in the window) hold another, a NULL or more than one config hash refuses `config_changed`; placed decisions with another, a missing or more than one
  *     planner digest refuse `version_unproven`.
  *   - UNKNOWN_IS_UNAVAILABLE: refusals reuse `algorithmNetPnlRefusal`; never a 0 reading for
  *     unknown. Simulated money: evidence says `fill_model=paper_sidecar`, `fidelity=unproven`.
@@ -172,9 +172,10 @@ export function paperArmPinRefusal(
 	pin: { configHash: string; plannerDigest: string },
 ): Refusal | null {
 	const v = data.version;
-	// No cohort fill and no order in the window: nothing to pin, and nothing to measure.
+	// No market this arm settled in the window: nothing to pin yet. A quoting arm with no
+	// settled market reads this too, so the detail names the cohort, not idleness.
 	if (v.config_hash_count === 0 && v.null_config_hash_rows === 0)
-		return { reason: "insufficient_history", detail: "no_ledger_activity" };
+		return { reason: "insufficient_history", detail: "no_cohort_rows" };
 	if (
 		v.null_config_hash_rows > 0 ||
 		v.config_hash_count !== 1 ||

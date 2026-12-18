@@ -146,8 +146,8 @@ export function algorithmNetPnlSelect(args: {
 	const start = sql`${args.windowStart}::timestamptz`;
 	const end = sql`${args.windowEnd}::timestamptz`;
 	const lookback = sql`${args.lookbackStart}::timestamptz`;
-	// COHORT_PIN: the arm's config pin covers the rows of the cohort markets (resolved in the
-	// window): their fills since `lookback_start` and their orders in the window. Rows on other
+	// COHORT_PIN: the arm's config pin covers the rows of the cohort markets (markets this arm
+	// settled in the window): their fills since `lookback_start` and their orders in the window. Rows on other
 	// markets feed open cost or nothing, so an old config there never refuses. A row with no
 	// market id cannot be placed outside the cohort, so it stays in the pin (fail closed).
 	const inCohort = sql`(condition_id IS NULL OR condition_id = ''
