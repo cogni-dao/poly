@@ -1202,6 +1202,84 @@ describe("maker recovery", () => {
 			}),
 		);
 	});
+	it("settles a refused cancel with an unreadable order from trades, never while listed open", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const cond = `0x${"c".repeat(64)}`;
+		const updateStatus = vi.fn();
+		const report = vi.fn();
+		const ledger = {
+			listMakerRecoveryPage: vi.fn().mockResolvedValue([
+				{
+					client_order_id: "c4",
+					order_id: "venue-c4",
+					mode: "live",
+					status: "canceled",
+					created_at: new Date("2026-12-14T00:00:00Z"),
+					updated_at: new Date("2026-12-14T00:00:00Z"),
+					attributes: { condition_id: cond },
+				},
+			]),
+			recordMakerCancelAck: vi.fn(),
+			updateStatus,
+		} as never;
+		const readTrades = vi.fn().mockResolvedValue({
+			orderId: "venue-c4",
+			filledShares: 0,
+			filledUsdc: 0,
+			fillPrice: null,
+			tradeIds: [],
+		});
+		const refused = vi.fn(async () => ({
+			status: "not_canceled" as const,
+			reason: "order can't be found - already canceled or matched",
+		}));
+		const unreadable = vi.fn(async () => {
+			throw new Error("PolymarketClobAdapter.getOrder: CLOB read failed (http_status=400)");
+		});
+		expect(
+			await recoverMakerOrders({
+				ledger,
+				billingAccountId: "acct",
+				mode: "live",
+				report,
+				cancel: refused,
+				read: unreadable,
+				listOpenOrders: vi.fn(async () => [{ orderId: "venue-c4" }]),
+				readTrades,
+			}),
+		).toBe(false);
+		expect(updateStatus).not.toHaveBeenCalled();
+		expect(report).toHaveBeenCalledWith(
+			expect.objectContaining({
+				phase: "read_unconfirmed",
+				cancel_status: "not_canceled",
+				read_kind: "error",
+				read_error: expect.stringContaining("http_status=400"),
+			}),
+		);
+
+		expect(
+			await recoverMakerOrders({
+				ledger,
+				billingAccountId: "acct",
+				mode: "live",
+				report: vi.fn(),
+				cancel: refused,
+				read: unreadable,
+				listOpenOrders: vi.fn(async () => []),
+				readTrades,
+			}),
+		).toBe(true);
+		expect(updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				order_id: "venue-c4",
+				status: "canceled",
+				filled_size_usdc: 0,
+			}),
+		);
+	});
 });
 
 describe("leader maker control runtime", () => {
