@@ -31,6 +31,7 @@
  */
 
 import type { AlgorithmExposureRow } from "@/features/trading";
+import type { MakerLossStop } from "@/shared/maker-control";
 
 /** Agent-set canary limits inside the CEO's 2026-12-11 live-proof authorization. */
 export interface MarketMakerRiskLimits {
@@ -214,5 +215,52 @@ export function createMarketMakerRiskReader(
 		const marks =
 			conditionIds.length > 0 ? await deps.readMarks(conditionIds) : [];
 		return measureMarketMakerRisk({ nightStartMs, night, total, marks });
+	};
+}
+
+/** A changed revision alone never resets either loss window. */
+export function assessMakerLossStop(
+	previous: MakerLossStop | null,
+	reading: MarketMakerRiskReading,
+	limits: MarketMakerRiskLimits,
+): MakerLossStop | null {
+	const reason = marketMakerRiskStop(reading, limits);
+	if (
+		previous?.reason === "loss_budget_spent" &&
+		previous.riskStartMs === limits.canaryStartMs &&
+		previous.lossBudgetUsd === limits.lossBudgetUsd
+	)
+		return previous;
+
+	if (
+		reason !== "loss_budget_spent" &&
+		previous?.reason === "night_loss_stop"
+	) {
+		const threshold = previous.nightLossStopUsd;
+		const raised =
+			threshold !== null &&
+			Number.isFinite(threshold) &&
+			threshold > 0 &&
+			Number.isFinite(limits.nightLossStopUsd) &&
+			limits.nightLossStopUsd > threshold;
+		// The reader clamps the night start to the policy start. Moving that
+		// start within the same UTC night is not a rollover.
+		const rolled =
+			previous.nightStartMs !== null &&
+			Number.isFinite(previous.nightStartMs) &&
+			marketMakerNightStartMs(reading.nightStartMs) >
+				marketMakerNightStartMs(previous.nightStartMs);
+		if (!rolled && !raised) return previous;
+		// Transient refusal cannot certify that the old stop can be cleared.
+		if (reason === "open_cost_cap") return previous;
+	}
+	if (reason === null || reason === "open_cost_cap") return null;
+	return {
+		reason,
+		riskStartMs: limits.canaryStartMs,
+		lossBudgetUsd: limits.lossBudgetUsd,
+		nightStartMs: reason === "night_loss_stop" ? reading.nightStartMs : null,
+		nightLossStopUsd:
+			reason === "night_loss_stop" ? limits.nightLossStopUsd : null,
 	};
 }

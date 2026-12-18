@@ -3042,7 +3042,7 @@ function createContainer(): Container {
 					{ MarketMakerControlPolicySchema },
 				] = await Promise.all([
 					import("@/features/algorithms/market-maker/runtime"),
-					import("@/features/algorithms/market-maker/runtime"),
+					import("@/adapters/server/maker-control-store"),
 					import("@cogni/poly-node-contracts"),
 				]);
 				if (!current()) return;
@@ -3233,6 +3233,17 @@ function createContainer(): Container {
 							lane: { ...resolvedLane, createdByUserId },
 							isCurrent: current,
 							captureExecution: () => controlRuntime.capture(billingAccountId),
+							lossStops: {
+								initial: control.lossStop ?? null,
+								change: (previous, next) =>
+									controlStore.changeLossStop(
+										controlRuntime.currentControl(control),
+										previous,
+										next,
+										epoch,
+										revision,
+									),
+							},
 							// task.1791071081 — the ranked universe, with truncation reported.
 							listUniverse: (window) =>
 								resolvedLane.market.kind === "ranked_universe" ||

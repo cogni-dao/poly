@@ -6,6 +6,7 @@
 
 - **Owners:** @derekg1729
 - **Status:** stable
+- **Last reviewed:** 2026-12-18
 
 ## Purpose
 
@@ -27,6 +28,8 @@ Infrastructure implementations of ports including server/, worker/, cli/, and te
 ```
 
 ## Public Surface
+
+- `server/maker-control-store.ts` implements bounded maker control reads and revision-checked observation writes.
 
 - **Exports:** Port implementations for bootstrap injection (including the atomic Drizzle identity-binding adapter), database client (db, Database), MimirMetricsAdapter, ViemEvmOnchainClient, EvmRpcOnChainVerifierAdapter, EvmOnchainClient (type), GitHubWebhookNormalizer (ingestion), scheduling adapters (re-exported from @cogni/db-client)
 - **CLI (if any):** cli/ adapter implementations

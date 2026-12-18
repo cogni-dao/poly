@@ -3,37 +3,14 @@
 
 import type { Database } from "@cogni/db-client";
 import { sql } from "drizzle-orm";
-
-export type MakerControlKey = {
-	billingAccountId: string;
-	environment: string;
-	algorithmId: string;
-};
-
-export type MakerControlObservation = {
-	observedRevision: number;
-	leaderEpoch: number;
-	buildSha: string;
-	stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
-	observedAt: Date;
-};
-
-export type MakerControlSlateWrite = {
-	observedRevision: number;
-	slateDigest: string;
-	slate: Record<string, unknown>;
-};
-
-export type MakerControlRecord = {
-	billingAccountId: string;
-	environment: string;
-	algorithmId: string;
-	desiredEnabled: boolean;
-	revision: number;
-	config: unknown;
-	riskStart: Date;
-	updatedAt: Date;
-};
+import {
+	MAKER_CONTROL_READ_TIMEOUT_MS,
+	type MakerControlKey,
+	type MakerControlObservation,
+	type MakerControlRecord,
+	type MakerControlSlateWrite,
+	type MakerLossStop,
+} from "@/shared/maker-control";
 
 function controlTimestamp(value: string | Date): Date {
 	const date = value instanceof Date ? value : new Date(value);
@@ -41,8 +18,6 @@ function controlTimestamp(value: string | Date): Date {
 		throw new Error("Invalid maker control timestamp");
 	return date;
 }
-
-export const MAKER_CONTROL_READ_TIMEOUT_MS = 2_500;
 
 type PendingRead<T> = Promise<T> & {
 	cancel?: () => unknown;
@@ -130,7 +105,14 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			const rows = await runBoundedRead(
 				`listMakerControls:${environment}`,
 				() =>
-					readDb.$client`select billing_account_id, environment, algorithm_id, desired_enabled, revision, config, risk_start, updated_at from poly_algorithm_controls where algorithm_id = 'poly.market-maker.two-sided' and environment = ${environment} order by updated_at desc limit 101` as unknown as PendingRead<
+					readDb.$client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.config, c.risk_start, c.updated_at,
+          case when o.halt_reason is not null then jsonb_build_object(
+            'reason', o.halt_reason, 'riskStartMs', o.halt_risk_start_ms, 'lossBudgetUsd', o.halt_loss_budget_usd,
+            'nightStartMs', o.halt_night_start_ms, 'nightLossStopUsd', o.halt_night_loss_stop_usd
+          ) end as loss_stop
+          from poly_algorithm_controls c left join poly_algorithm_observations o
+            using (billing_account_id, environment, algorithm_id)
+          where c.algorithm_id = 'poly.market-maker.two-sided' and c.environment = ${environment} order by c.updated_at desc limit 101` as unknown as PendingRead<
 						unknown[]
 					>,
 			);
@@ -144,6 +126,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 					config: unknown;
 					risk_start: string | Date;
 					updated_at: string | Date;
+					loss_stop: MakerLossStop | null;
 				}>
 			)
 				.slice(0, 100)
@@ -156,7 +139,50 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 					config: row.config,
 					riskStart: controlTimestamp(row.risk_start),
 					updatedAt: controlTimestamp(row.updated_at),
+					lossStop: row.loss_stop,
 				}));
+		},
+		/** A late observer cannot clear a newer stop. Never touch the heartbeat on conflict. */
+		async changeLossStop(
+			control: MakerControlRecord,
+			previous: MakerLossStop | null,
+			next: MakerLossStop | null,
+			leaderEpoch: number,
+			buildSha: string,
+		) {
+			const rows =
+				await db.execute(sql`insert into poly_algorithm_observations as o
+        (billing_account_id,environment,algorithm_id,observed_revision,leader_epoch,build_sha,stop_status,observed_at,
+         halt_reason,halt_revision,halt_risk_start_ms,halt_loss_budget_usd,halt_night_start_ms,halt_night_loss_stop_usd)
+        select billing_account_id,environment,algorithm_id,revision,${leaderEpoch},${buildSha},'UNCONFIRMED',now(),
+          ${next?.reason ?? null},${next ? control.revision : null},${next?.riskStartMs ?? null},
+          ${next?.lossBudgetUsd ?? null},${next?.nightStartMs ?? null},${next?.nightLossStopUsd ?? null}
+        from poly_algorithm_controls
+        where billing_account_id=${control.billingAccountId} and environment=${control.environment}
+          and algorithm_id=${control.algorithmId} and revision=${control.revision}
+        for share
+        on conflict (billing_account_id,environment,algorithm_id) do update set
+          halt_reason=excluded.halt_reason, halt_revision=excluded.halt_revision,
+          halt_risk_start_ms=excluded.halt_risk_start_ms, halt_loss_budget_usd=excluded.halt_loss_budget_usd,
+          halt_night_start_ms=excluded.halt_night_start_ms, halt_night_loss_stop_usd=excluded.halt_night_loss_stop_usd
+        where o.observed_revision <= excluded.observed_revision
+          and (o.halt_reason,o.halt_risk_start_ms,o.halt_loss_budget_usd,o.halt_night_start_ms,o.halt_night_loss_stop_usd)
+          is not distinct from (${previous?.reason ?? null}::text,${previous?.riskStartMs ?? null}::bigint,
+            ${previous?.lossBudgetUsd ?? null}::float8,${previous?.nightStartMs ?? null}::bigint,${previous?.nightLossStopUsd ?? null}::float8)
+        returning 1`);
+			if (rows.length) return;
+			// A lost acknowledgment can make an exact retry fail the prior-value
+			// comparison. Verify on the writer, without issuing a second update.
+			const confirmed =
+				await db.execute(sql`select 1 from poly_algorithm_controls c
+          join poly_algorithm_observations o using (billing_account_id,environment,algorithm_id)
+          where c.billing_account_id=${control.billingAccountId} and c.environment=${control.environment}
+            and c.algorithm_id=${control.algorithmId} and c.revision=${control.revision}
+            and o.observed_revision <= c.revision
+            and (o.halt_reason,o.halt_risk_start_ms,o.halt_loss_budget_usd,o.halt_night_start_ms,o.halt_night_loss_stop_usd)
+            is not distinct from (${next?.reason ?? null}::text,${next?.riskStartMs ?? null}::bigint,
+              ${next?.lossBudgetUsd ?? null}::float8,${next?.nightStartMs ?? null}::bigint,${next?.nightLossStopUsd ?? null}::float8)`);
+			if (!confirmed.length) throw new Error("maker_loss_stop_fenced");
 		},
 		async setObservation(
 			key: MakerControlKey,

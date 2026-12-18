@@ -18,22 +18,16 @@ import {
 	type OrderLedger,
 	timedLedgerOp,
 } from "@/features/trading";
+import {
+	MAKER_CONTROL_READ_TIMEOUT_MS,
+	type MakerControlRecord,
+} from "@/shared/maker-control";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import type { MarketMakerSlateSnapshot } from "./lane/slate";
 import { createMakerControlFence } from "./maker-control";
-import { MAKER_CONTROL_READ_TIMEOUT_MS } from "./maker-control-store";
 import { recoverMakerOrders } from "./maker-stop-recovery";
 
-export type MakerRuntimeControl = {
-	billingAccountId: string;
-	environment: string;
-	algorithmId: string;
-	desiredEnabled: boolean;
-	revision: number;
-	config: unknown;
-	riskStart: Date;
-	updatedAt: Date;
-};
+export type MakerRuntimeControl = MakerControlRecord;
 
 function readFailureClass(error: unknown): string {
 	const code =
@@ -1157,6 +1151,19 @@ export function startMakerControlRuntime(deps: {
 	poll();
 	const timer = setInterval(poll, 1_000);
 	return {
+		/** A retained observer can span an Off/On transition but not a policy change. */
+		currentControl(boot: MakerRuntimeControl) {
+			const row = controlsByAccount.get(boot.billingAccountId);
+			if (
+				!active() ||
+				!row ||
+				row.algorithmId !== boot.algorithmId ||
+				row.riskStart.getTime() !== boot.riskStart.getTime() ||
+				canonicalPolicyKey(row.config) !== canonicalPolicyKey(boot.config)
+			)
+				throw new Error("maker_policy_changed");
+			return row;
+		},
 		capture(account: string): (() => boolean) | null {
 			const rev = fence.revision(account);
 			if (

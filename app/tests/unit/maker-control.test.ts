@@ -4,10 +4,8 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { describe, expect, it, vi } from "vitest";
 
-import {
-	createMakerControlFence,
-	createMakerControlStore,
-} from "@/features/algorithms/market-maker/runtime";
+import { createMakerControlStore } from "@/adapters/server/maker-control-store";
+import { createMakerControlFence } from "@/features/algorithms/market-maker/runtime";
 
 describe("maker control store readDb isolation (bug.5141)", () => {
 	it("routes listMakerControls and getControl to readDb.$client instead of writer db", async () => {
@@ -2621,9 +2619,6 @@ describe("maker control timestamp projection", () => {
 	it.each(["2026-12-14T18:15:22.000Z", new Date("2026-12-14T18:15:22.000Z")])(
 		"normalizes driver timestamp %s",
 		async (updatedAt) => {
-			const { createMakerControlStore } = await import(
-				"@/features/algorithms/market-maker/runtime"
-			);
 			const client = Object.assign(
 				() =>
 					Object.assign(
@@ -2650,9 +2645,6 @@ describe("maker control timestamp projection", () => {
 		},
 	);
 	it("rejects an invalid timestamp", async () => {
-		const { createMakerControlStore } = await import(
-			"@/features/algorithms/market-maker/runtime"
-		);
 		const client = Object.assign(
 			() =>
 				Object.assign(
@@ -2673,9 +2665,6 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 	it("cancels an active backend query at 2_500ms, evicts dedup, and rejects with SQLSTATE 57014", async () => {
 		vi.useFakeTimers();
 		try {
-			const { createMakerControlStore } = await import(
-				"@/features/algorithms/market-maker/runtime"
-			);
 			let callCount = 0;
 			let rejectCancellation!: (error: Error) => void;
 			const cancellation = new Promise<void>((_resolve, reject) => {
@@ -2717,9 +2706,6 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 	it("does not call cancel when state is unset or active is false, deduplicates concurrent callers, and absorbs late rejections", async () => {
 		vi.useFakeTimers();
 		try {
-			const { createMakerControlStore } = await import(
-				"@/features/algorithms/market-maker/runtime"
-			);
 			let resolveFirst!: (rows: never[]) => void;
 			let rejectSecond!: (error: Error) => void;
 			const firstCancel = vi.fn();
@@ -2833,8 +2819,9 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 	it("persists observation.slate write-on-change only and tracks live revision bumps", async () => {
 		vi.useFakeTimers();
 		try {
-			const { createMakerControlStore, startMakerControlRuntime } =
-				await import("@/features/algorithms/market-maker/runtime");
+			const { startMakerControlRuntime } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
 
 			const execute = vi
 				.fn()
@@ -3076,10 +3063,6 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 					});
 				});
 			});
-
-		const { createMakerControlStore } = await import(
-			"@/features/algorithms/market-maker/runtime"
-		);
 
 		// Case 1: 1_100ms EU->US cold connect completes within the 2_500ms budget on the first poll.
 		const srv1 = await startFakePgServer(1_100);
@@ -3349,9 +3332,6 @@ describe.skipIf(!process.env.MAKER_CONTROL_LOCAL_DB_URL)(
 		it("reads the native driver timestamp and acknowledges Off after recovery", async () => {
 			const { createServiceDbClient } = await import(
 				"@cogni/db-client/service"
-			);
-			const { createMakerControlStore } = await import(
-				"@/features/algorithms/market-maker/runtime"
 			);
 			const { startMakerControlRuntime } = await import(
 				"@/features/algorithms/market-maker/runtime"

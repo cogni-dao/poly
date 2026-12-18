@@ -28,6 +28,7 @@ import {
 	type MarketMakerTokenMetadata,
 } from "@/features/algorithms/market-maker";
 import {
+	assessMakerLossStop,
 	classifyObservationCondition,
 	createMarketMakerDecider,
 	createMarketMakerFactsFeed,
@@ -1963,6 +1964,34 @@ describe("market-maker slate (task.1791071066)", () => {
 				},
 			};
 		}
+
+		it("retains a restored nightly stop across a revised start, missing thresholds and transient caps", () => {
+			const { reading } = riskState();
+			const night = assessMakerLossStop(
+				null,
+				{ ...reading, nightLossUsd: 30 },
+				LIMITS,
+			);
+			if (!night) throw new Error("expected a nightly stop");
+			const bumped = { ...LIMITS, nightLossStopUsd: 40 };
+			expect(
+				assessMakerLossStop(
+					night,
+					{ ...reading, nightStartMs: NIGHT + 1 },
+					LIMITS,
+				),
+			).toBe(night);
+			const legacy = { ...night, nightLossStopUsd: null };
+			expect(assessMakerLossStop(legacy, reading, bumped)).toBe(legacy);
+			expect(
+				assessMakerLossStop(night, { ...reading, openCostUsd: 100 }, bumped),
+			).toBe(night);
+			expect(assessMakerLossStop(night, reading, bumped)).toBeNull();
+			expect(
+				assessMakerLossStop(night, { ...reading, totalLossUsd: 100 }, LIMITS)
+					?.reason,
+			).toBe("loss_budget_spent");
+		});
 
 		it("halts every session with one risk_stop line at a 30 USD night loss and holds it until the next night", async () => {
 			const r = riskState();

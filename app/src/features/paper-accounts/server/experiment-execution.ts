@@ -8,7 +8,6 @@ import { MarketMakerControlPolicySchema } from "@cogni/poly-node-contracts";
 import { sql } from "drizzle-orm";
 import { hashCanonical } from "@/features/algorithms";
 import type { MakerRuntimeControl } from "@/features/algorithms/market-maker/runtime/maker-control-runtime";
-import { MAKER_CONTROL_READ_TIMEOUT_MS } from "@/features/algorithms/market-maker/runtime/maker-control-store";
 import { applySystemAlgorithmStop } from "@/features/capability-plane/algorithm-control-handler";
 import {
 	acceptedReservation,
@@ -17,6 +16,7 @@ import {
 	intendedReservation,
 	nonExecutionProven,
 } from "@/shared/db/order-ledger-predicates";
+import { MAKER_CONTROL_READ_TIMEOUT_MS } from "@/shared/maker-control";
 import { enrolledPaperGrantMatches } from "./experiment-grant";
 
 /** Rolling spend keeps executed cost after settlement and releases only proven nonexecution. */
