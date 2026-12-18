@@ -59,10 +59,16 @@ import type { Database } from "@cogni/db-client";
 import {
   polyAccountCopyTradeOrdersBoundTool,
   polyAccountCopyTradeOrdersToolContract,
+  polyAccountReadBoundTool,
+  polyAccountReadToolContract,
 } from "@cogni/poly-graphs";
 import { trace } from "@opentelemetry/api";
 
-import { runPolyAccountCopyTradeOrdersTool } from "@/features/agent-tools";
+import {
+  type AccountReadToolBindings,
+  runPolyAccountCopyTradeOrdersTool,
+  runPolyAccountReadTool,
+} from "@/features/agent-tools";
 import {
   type Logger,
   makeLogger,
@@ -81,6 +87,7 @@ import {
  */
 export const PRINCIPAL_TOOL_BUNDLE: readonly CatalogBoundTool[] = [
   polyAccountCopyTradeOrdersBoundTool as CatalogBoundTool,
+  polyAccountReadBoundTool as CatalogBoundTool,
 ];
 
 /** Tool ids served by the per-request source. Used by the catalog overlay. */
@@ -102,6 +109,11 @@ export type PrincipalToolSourceDeps = {
    * `resolveServiceDb` / `resolveServiceReadDb`.
    */
   readonly resolveDb: () => Database;
+  /**
+   * One handler binding per published account read, for `core__poly_account_read`.
+   * Injected so this module stays free of the handlers' own dependencies.
+   */
+  readonly accountReadBindings: AccountReadToolBindings;
   /** Base logger; a child is bound per tool call with the run correlation ids. */
   readonly baseLog?: Logger;
 };
@@ -134,6 +146,22 @@ export function createPrincipalToolSource(
             },
             input
           )
+      ),
+    ],
+    [
+      polyAccountReadToolContract.name,
+      principalBoundToolRuntime(polyAccountReadToolContract, (input, ctx) =>
+        runPolyAccountReadTool(
+          {
+            db: deps.resolveDb(),
+            principalId: deps.principalId,
+            bindings: deps.accountReadBindings,
+            ctx: toolRequestContext(log, ctx, {
+              routeId: "poly.agent.account_read",
+            }),
+          },
+          input
+        )
       ),
     ],
   ]);

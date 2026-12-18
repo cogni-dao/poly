@@ -13,6 +13,7 @@ import { accountReadGetHandler } from "@/app/_lib/capability-plane/account-read-
 import { resolveAppDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { readVenueOpenOrders } from "@/bootstrap/poly-venue-open-orders";
+import { venueOpenOrdersExtra } from "@/features/capability-plane/venue-open-orders";
 import { EVENT_NAMES } from "@/shared/observability";
 
 export const venueOpenOrdersGet = wrapRouteHandlerWithLogging(
@@ -25,21 +26,7 @@ export const venueOpenOrdersGet = wrapRouteHandlerWithLogging(
 		operation: polyAccountReadVenueOpenOrdersOperation,
 		eventName: EVENT_NAMES.POLY_ACCOUNT_VENUE_OPEN_ORDERS_COMPLETE,
 		handler: async () => ({ status: "unavailable" as const }),
-		extra: ({ data }) => ({
-			complete: data && "complete" in data ? data.complete : false,
-			pages: data && "pages" in data ? data.pages : undefined,
-			orderCount: data && "orders" in data ? data.orders.length : undefined,
-			scope: data && "scope" in data ? data.scope : undefined,
-			source: data && "source" in data ? data.source : undefined,
-			venueDurationMs:
-				data &&
-				"startedAt" in data &&
-				Number.isFinite(
-					Date.parse(data.observedAt) - Date.parse(data.startedAt),
-				)
-					? Date.parse(data.observedAt) - Date.parse(data.startedAt)
-					: undefined,
-		}),
+		extra: venueOpenOrdersExtra,
 		readExternal: async (_input, accountId) => {
 			try {
 				return await readVenueOpenOrders(accountId);

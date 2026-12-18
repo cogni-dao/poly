@@ -25,20 +25,28 @@ import type {
 } from "@cogni/ai-core";
 import {
   POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
+  POLY_ACCOUNT_READ_TOOL_NAME,
   polyAccountCopyTradeOrdersBoundTool,
+  polyAccountReadBoundTool,
 } from "@cogni/poly-graphs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { runPolyAccountCopyTradeOrdersTool } = vi.hoisted(() => ({
-  runPolyAccountCopyTradeOrdersTool: vi.fn(),
-}));
+const { runPolyAccountCopyTradeOrdersTool, runPolyAccountReadTool } =
+  vi.hoisted(() => ({
+    runPolyAccountCopyTradeOrdersTool: vi.fn(),
+    runPolyAccountReadTool: vi.fn(),
+  }));
 
 // Partial mock: the contract stays REAL (so the spec, id, and schemas under test
 // are the ones that ship) and only the transport call is observed.
 vi.mock("@/features/agent-tools", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/features/agent-tools")>();
-  return { ...actual, runPolyAccountCopyTradeOrdersTool };
+  return {
+    ...actual,
+    runPolyAccountCopyTradeOrdersTool,
+    runPolyAccountReadTool,
+  };
 });
 
 import {
@@ -68,11 +76,15 @@ function fakeBaseSource(toolIds: readonly string[]): ToolSourcePort {
   };
 }
 
+/** Stand-in registry: the transport is mocked, so no binding is ever built. */
+const ACCOUNT_READ_BINDINGS = {} as never;
+
 /** A source for an arbitrary principal; identity is asserted explicitly where it matters. */
 function source(principalId = "alice") {
   return createPrincipalToolSource({
     principalId,
     resolveDb: () => ({}) as never,
+    accountReadBindings: ACCOUNT_READ_BINDINGS,
   });
 }
 
@@ -195,6 +207,31 @@ describe("per-request principal binding", () => {
   });
 });
 
+describe("account read tool", () => {
+  it("runs for the request's principal with the injected registry", async () => {
+    runPolyAccountReadTool.mockResolvedValue({
+      envelope: "poly.account-read.v1",
+      status: "ok",
+      operation: null,
+      read_at: "2026-12-18T00:00:00.000Z",
+      operations: [],
+      accounts: [],
+    });
+    const bound = source("carol").getBoundTool(POLY_ACCOUNT_READ_TOOL_NAME);
+    expect(bound?.effect).toBe("read_only");
+
+    await bound?.exec(bound.validateInput({}), INVOCATION);
+
+    expect(runPolyAccountReadTool).toHaveBeenCalledTimes(1);
+    const [deps, input] = runPolyAccountReadTool.mock.calls[0] ?? [];
+    expect(deps.principalId).toBe("carol");
+    expect(deps.bindings).toBe(ACCOUNT_READ_BINDINGS);
+    expect(deps.ctx.routeId).toBe("poly.agent.account_read");
+    expect(deps.ctx.reqId).toBe(INVOCATION.runId);
+    expect(input).toEqual({});
+  });
+});
+
 describe("composition", () => {
   it("refuses to shadow a tool the base source already owns", () => {
     // OVERLAY_NEVER_SHADOWS. Silently overriding `core__web_search` with a
@@ -222,6 +259,7 @@ describe("composition", () => {
     expect(composed.hasToolId("core__nonexistent")).toBe(false);
     expect(composed.listToolSpecs().map((spec) => spec.name)).toEqual([
       POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
+      POLY_ACCOUNT_READ_TOOL_NAME,
       "core__web_search",
       "core__get_current_time",
     ]);
@@ -236,8 +274,10 @@ describe("node bundle", () => {
     expect(PRINCIPAL_TOOL_BUNDLE).toContain(
       polyAccountCopyTradeOrdersBoundTool
     );
+    expect(PRINCIPAL_TOOL_BUNDLE).toContain(polyAccountReadBoundTool);
     expect(PRINCIPAL_TOOL_IDS).toEqual([
       POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
+      POLY_ACCOUNT_READ_TOOL_NAME,
     ]);
   });
 

@@ -65,6 +65,8 @@ export function packageToolBundle(
 export interface RunTools {
   readonly tools: ToolSourcePort;
   readonly toolBundle: readonly CatalogBoundTool[];
+  /** Node policy may end this run (for example a spent tool budget). Joined with the caller's own signal. */
+  readonly abortSignal?: AbortSignal;
 }
 
 /** What Poly injects. Everything the provider needs from Poly arrives here. */
@@ -89,13 +91,18 @@ export interface PolyProviderWiring {
  * caller the launcher set (never the system principal); a run with no caller has none. No identity falls back to another
  * (THREE_IDENTITIES). A write's actor is the principal the guard binds (`actingPrincipal`, task.0133).
  */
-const polyRunScope: RunScopePort = {
+function polyRunScope(runAbort?: AbortSignal): RunScopePort {
+  return {
   current() {
     const scope = getExecutionScope();
+    const abortSignal =
+      runAbort && scope.abortSignal
+        ? AbortSignal.any([scope.abortSignal, runAbort])
+        : (runAbort ?? scope.abortSignal);
     return {
       subjectUserId: scope.subjectUserId,
       accountId: scope.billing.billingAccountId,
-      abortSignal: scope.abortSignal,
+      abortSignal,
       runAs: (identity, fn) =>
         runInScope(
           {
@@ -112,7 +119,8 @@ const polyRunScope: RunScopePort = {
         ),
     };
   },
-};
+  };
+}
 
 export class LangGraphInProcProvider implements GraphExecutorPort {
   readonly providerId = LANGGRAPH_PROVIDER_ID;
@@ -121,13 +129,14 @@ export class LangGraphInProcProvider implements GraphExecutorPort {
 
   runGraph(req: GraphRunRequest, ctx?: ExecutionContext): GraphRunResult {
     const w = this.wiring;
-    const { tools, toolBundle } = w.composeTools?.(req) ?? w;
+    const composed: RunTools = w.composeTools?.(req) ?? w;
+    const { tools, toolBundle } = composed;
     return createLangGraphInProcProvider<LlmToolDefinition>({
       catalog: w.catalog,
       completion: w.completion,
       tools,
       toolBundle: packageToolBundle(toolBundle),
-      scope: polyRunScope,
+      scope: polyRunScope(composed.abortSignal),
       log: w.log ?? makeLogger({ component: "LangGraphInProcProvider" }),
       isChildModelAllowed: isModelAllowed,
       traceId: () => trace.getActiveSpan()?.spanContext().traceId,

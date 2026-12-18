@@ -19,6 +19,12 @@
  */
 
 export {
+  type AccountReadToolBinding,
+  type AccountReadToolBindings,
+  type PolyAccountReadToolDeps,
+  runPolyAccountReadTool,
+} from "./account-read-tool";
+export {
   type PolyAccountCopyTradeOrdersToolDeps,
   runPolyAccountCopyTradeOrdersTool,
 } from "./copy-trade-orders-tool";

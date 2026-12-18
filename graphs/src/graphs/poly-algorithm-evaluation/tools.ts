@@ -1,30 +1,44 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-/** Capability boundary for the algorithm-evaluation prototype. */
+/** Capability boundary for the algorithm autoresearch program. */
 import {
 	EDO_HYPOTHESIZE_NAME,
+	EDO_RECORD_OUTCOME_NAME,
 	GET_CURRENT_TIME_NAME,
 	KNOWLEDGE_READ_NAME,
 	KNOWLEDGE_SEARCH_NAME,
-	REPO_LIST_NAME,
-	REPO_OPEN_NAME,
-	REPO_SEARCH_NAME,
+	WEB_SEARCH_NAME,
+	WORK_ITEM_QUERY_NAME,
+	WORK_ITEM_READ_NAME,
 } from "@cogni/ai-tools";
 
-/**
- * Reads saved facts and durable guidance, then writes only EDO learning rows.
- * No generic knowledge, work-item, policy, target, wallet, or trading write is
- * present in this allowlist.
- */
-export const POLY_ALGORITHM_EVALUATION_TOOL_IDS = [
+import { POLY_ACCOUNT_READ_TOOL_NAME } from "../../tools/poly-account-read";
+
+/** Reads the program and its researcher child share. */
+export const POLY_ALGORITHM_EVALUATION_READ_TOOL_IDS = [
 	GET_CURRENT_TIME_NAME,
 	KNOWLEDGE_SEARCH_NAME,
 	KNOWLEDGE_READ_NAME,
-	REPO_LIST_NAME,
-	REPO_SEARCH_NAME,
-	REPO_OPEN_NAME,
+	WORK_ITEM_QUERY_NAME,
+	WORK_ITEM_READ_NAME,
+	WEB_SEARCH_NAME,
+	POLY_ACCOUNT_READ_TOOL_NAME,
+] as const;
+
+/** The only writes: a hypothesis and its later outcome. Both need the node lock `edo:write`. */
+export const POLY_ALGORITHM_EVALUATION_WRITE_TOOL_IDS = [
 	EDO_HYPOTHESIZE_NAME,
+	EDO_RECORD_OUTCOME_NAME,
+] as const;
+
+/**
+ * No trading, account, algorithm-config, work-item or direct knowledge write is in this
+ * list. The node adds its goal KPI reads when it binds the graph.
+ */
+export const POLY_ALGORITHM_EVALUATION_TOOL_IDS = [
+	...POLY_ALGORITHM_EVALUATION_READ_TOOL_IDS,
+	...POLY_ALGORITHM_EVALUATION_WRITE_TOOL_IDS,
 ] as const;
 
 export type PolyAlgorithmEvaluationToolId =
