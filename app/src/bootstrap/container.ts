@@ -70,6 +70,7 @@ import {
 import { numberToPpm } from "@cogni/operator-wallet";
 import { PrivyOperatorWalletAdapter } from "@cogni/operator-wallet/adapters/privy";
 import { noopMetrics as noopMetricsForExecutor } from "@cogni/poly-market-provider";
+import { isPaperPublicationEnvironment } from "@cogni/poly-node-contracts";
 import type { ScheduleControlPort } from "@cogni/scheduler-core";
 import type { ScheduleRunReader } from "@cogni/scheduling";
 import { PostgresScheduleRunReader } from "@cogni/scheduling/adapters/postgres";
@@ -152,7 +153,6 @@ import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
 import { createNodeAiAlgorithmNetPnlReader } from "@/bootstrap/algorithm-net-pnl-node-ai-reader";
-import { createNodeAiPaperExperimentReader } from "@/bootstrap/paper-arm-metrics-node-ai-reader";
 import { createCitationLinksPort } from "@/bootstrap/capabilities/citation-links";
 import {
 	createGoalMetrics,
@@ -206,6 +206,7 @@ import {
 } from "@/bootstrap/node-admin-gate";
 import { createNodeAdminPort } from "@/bootstrap/node-admin-port";
 import { getCurrentTraceId } from "@/bootstrap/otel";
+import { createNodeAiPaperExperimentReader } from "@/bootstrap/paper-arm-metrics-node-ai-reader";
 import {
 	getExecutionVenueResolver,
 	getPaperPortfolio,
@@ -3707,15 +3708,16 @@ function createContainer(): Container {
 				log,
 			}),
 			// task.1791071148: poly.paper-experiment@1 reads published paper arms as node-ai
-			// (app role). Never on production: simulated money stays off production metrics.
-			...(env.DEPLOY_ENVIRONMENT === "production"
-				? {}
-				: {
+			// (app role). Only on local, candidate-a and preview (allowlist, fail-closed):
+			// simulated money stays off production metrics.
+			...(isPaperPublicationEnvironment(env.DEPLOY_ENVIRONMENT)
+				? {
 						paperExperimentReader: createNodeAiPaperExperimentReader({
 							db: getAppDb,
 							log,
 						}),
-					}),
+					}
+				: {}),
 		});
 		knowledgeCapability = createKnowledgeCapability(knowledgePort);
 		const listGoals =

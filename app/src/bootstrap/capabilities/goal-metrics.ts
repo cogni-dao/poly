@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import { isPaperPublicationEnvironment } from "@cogni/poly-node-contracts";
 import { createMetricTools } from "@cogni-dao/ai-tools";
 import type { GoalsProgress, MetricService } from "@cogni-dao/metrics";
 /**
@@ -27,11 +28,11 @@ import {
 import { createDbRunwayCalculator } from "./db-runway-calculator";
 import { createDbStorageCalculator } from "./db-storage-calculator";
 import { createMarketDeltaV2Calculator } from "./market-delta-calculator";
+import type { MarketDeltaAggregateReader } from "./market-delta-node-ai-reader";
 import {
 	createPaperExperimentCalculator,
 	type PaperExperimentReader,
 } from "./paper-experiment-calculator";
-import type { MarketDeltaAggregateReader } from "./market-delta-node-ai-reader";
 import { createWalletPnlCalculator } from "./wallet-pnl-calculator";
 
 export { createGoalProgressReader, createGoalSource };
@@ -48,8 +49,8 @@ export function createGoalMetrics(deps: {
 	/** Ledger reader behind `poly.algorithm-net-pnl@1`; absent leaves it unregistered. */
 	algorithmNetPnlReader?: AlgorithmNetPnlReader;
 	/**
-	 * Published paper arm reader behind `poly.paper-experiment@1` (task.1791071148). Never
-	 * passed on production: simulated money never reaches a production metric.
+	 * Published paper arm reader behind `poly.paper-experiment@1` (task.1791071148). Registers
+	 * only on local, candidate-a and preview: simulated money never reaches a production metric.
 	 */
 	paperExperimentReader?: PaperExperimentReader;
 }) {
@@ -77,7 +78,9 @@ export function createGoalMetrics(deps: {
 				? [createAlgorithmNetPnlCalculator({ read: algorithmNetPnlReader })]
 				: []),
 			// task.1791071148: paper metric set (a), (b), (e) over published paper-only arms.
-			...(paperExperimentReader && deps.environment !== "production"
+			// Allowlist, fail-closed: production, "unknown" and any new lane register nothing.
+			...(paperExperimentReader &&
+			isPaperPublicationEnvironment(deps.environment)
 				? [createPaperExperimentCalculator({ reader: paperExperimentReader })]
 				: []),
 			// This node's own `poly_db_*` gauges, read through the same port as

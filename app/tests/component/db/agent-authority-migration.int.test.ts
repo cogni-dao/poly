@@ -798,6 +798,11 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 					tablename: "poly_paper_experiments",
 					policyname: "paper_experiment_owner_read",
 				},
+				// task.1791071148 (0128): the owner's delegate reads the publication row.
+				{
+					tablename: "poly_paper_metric_publications",
+					policyname: "paper_metric_publication_delegated_read",
+				},
 				{
 					tablename: "poly_position_gap_actions",
 					policyname: "poly_position_gap_actions_select",

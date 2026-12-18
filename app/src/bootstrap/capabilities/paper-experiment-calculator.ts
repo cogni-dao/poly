@@ -6,7 +6,7 @@
  * Purpose: The node calculator `poly.paper-experiment@1` (task.1791071148): the paper metric
  *   set groups (a) per-arm net, (b) cohort counts and returns, and (e) paired net delta versus
  *   a reference arm, over published paper-only accounts (design atoms `paper-metric-set`,
- *   `paper-metric-publication`). Registered on every environment except production.
+ *   `paper-metric-publication`). Registered only on local, candidate-a and preview (allowlist).
  * Scope: Selection, pins and arithmetic over the arm-metrics capability. The reader does the IO.
  * Invariants:
  *   - ONE_CALCULATOR: net, settled markets, fills and costs are fields of
@@ -127,7 +127,9 @@ export type PaperArmReadResult =
 	| { status: "timeout" };
 
 export type PaperExperimentReader = {
-	lookup(publicationIds: readonly string[]): Promise<PaperPublicationLookupResult>;
+	lookup(
+		publicationIds: readonly string[],
+	): Promise<PaperPublicationLookupResult>;
 	readArm(request: {
 		billingAccountId: string;
 		algorithmId: string;
@@ -277,7 +279,11 @@ export function createPaperExperimentCalculator(deps: {
 			let calls = 0;
 			let watermark: string | null = null;
 			const windowRef = `${SOURCE}:${p.algorithm_id}:mode=paper:${ctx.window.start}..${ctx.window.end}`;
-			const common = [windowRef, "fill_model=paper_sidecar", "fidelity=unproven"];
+			const common = [
+				windowRef,
+				"fill_model=paper_sidecar",
+				"fidelity=unproven",
+			];
 
 			/** One sequential source call inside this output's own budget. */
 			const call = async <T>(source: () => Promise<T>): Promise<T> => {
@@ -424,7 +430,9 @@ export function createPaperExperimentCalculator(deps: {
 							evidence,
 						);
 					const inconclusive = [
-						...(d.n < VERDICT_MIN_PAIRED ? [`n_below_${VERDICT_MIN_PAIRED}`] : []),
+						...(d.n < VERDICT_MIN_PAIRED
+							? [`n_below_${VERDICT_MIN_PAIRED}`]
+							: []),
 						...(d.fillsC < VERDICT_MIN_FILLS || d.fillsR < VERDICT_MIN_FILLS
 							? [`fills_below_${VERDICT_MIN_FILLS}`]
 							: []),

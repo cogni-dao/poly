@@ -24,7 +24,10 @@
 
 import { randomUUID } from "node:crypto";
 import { toUserId, userActor } from "@cogni/ids";
-import { polyCopyTradeDecisions, polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
+import {
+	polyCopyTradeDecisions,
+	polyCopyTradeFills,
+} from "@cogni/poly-db-schema/copy-trade";
 import { polyMarketOutcomes } from "@cogni/poly-db-schema/trader-activity";
 import {
 	ACCOUNT_READ_SCOPE,
@@ -70,12 +73,16 @@ const WINDOW = {
 };
 const MAKER = "poly.market-maker.two-sided";
 const CFG = `sha256:${"c".repeat(64)}`;
-const CFG_R = `sha256:${"r".repeat(64)}`;
+const CFG_R = `sha256:${"e".repeat(64)}`;
 const CFG_OLD = `sha256:${"0".repeat(64)}`;
 const DIGEST = `sha256:${"d".repeat(64)}`;
+const DIGEST_OTHER = `sha256:${"f".repeat(64)}`;
+// The 0114 lineage CHECK wants sha256 hex for version, config and input snapshot ids.
+const lineage = (n: number) => `sha256:${n.toString(16).padStart(64, "0")}`;
 const tag = randomUUID().replaceAll("-", "").slice(0, 12);
 const condition = (n: number) => `0x${tag}${String(n).padStart(52, "0")}`;
-const token = (n: number, side: 1 | 2) => `${n}${side}${tag.replace(/\D/g, "7")}`;
+const token = (n: number, side: 1 | 2) =>
+	`${n}${side}${tag.replace(/\D/g, "7")}`;
 
 const log = {
 	info: () => undefined,
@@ -115,13 +122,30 @@ const refusalOf = async (promise: Promise<unknown>) => {
 		return "resolved";
 	} catch (error) {
 		const messages: string[] = [];
-		for (let e = error as { message?: unknown; cause?: unknown } | undefined; e; e = e.cause as typeof e)
+		for (
+			let e = error as { message?: unknown; cause?: unknown } | undefined;
+			e;
+			e = e.cause as typeof e
+		)
 			messages.push(String(e.message));
 		return classifyPublishError(error) ?? messages.join(" | ");
 	}
 };
 
 let seq = 0;
+
+const liveConnection = (arm: Arm) => ({
+	billingAccountId: arm.account,
+	createdByUserId: arm.owner,
+	kind: "privy_live" as const,
+	privyWalletId: randomUUID(),
+	address: hex40(),
+	clobApiKeyCiphertext: Buffer.from("x"),
+	encryptionKeyId: "test",
+	custodialConsentAcceptedAt: new Date(),
+	custodialConsentActorKind: "user" as const,
+	custodialConsentActorId: arm.owner,
+});
 function fill(args: {
 	arm: Arm;
 	market: number;
@@ -132,6 +156,7 @@ function fill(args: {
 	agoMs: number;
 	configHash: string;
 	mode?: "paper" | "live";
+	sell?: boolean;
 }) {
 	seq += 1;
 	return {
@@ -146,9 +171,9 @@ function fill(args: {
 		status: "filled",
 		mode: args.mode ?? "paper",
 		algorithmId: MAKER,
-		algorithmVersionId: `v-${seq}`,
+		algorithmVersionId: lineage(seq),
 		configHash: args.configHash,
-		inputSnapshotId: `snap-${seq}`,
+		inputSnapshotId: lineage(seq),
 		assignmentId: `assign-${tag}`,
 		correlationId: `corr-${tag}-${seq}`,
 		price: args.price,
@@ -157,7 +182,7 @@ function fill(args: {
 		attributes: {
 			condition_id: condition(args.market),
 			token_id: token(args.market, args.side),
-			side: "BUY",
+			side: args.sell ? "SELL" : "BUY",
 			placement: "limit",
 			post_only: true,
 		},
@@ -187,9 +212,9 @@ function decision(args: {
 		decidedAt: new Date(NOW - args.agoMs),
 		mode: "paper",
 		algorithmId: MAKER,
-		algorithmVersionId: `v-${seq}`,
+		algorithmVersionId: lineage(seq),
 		configHash: args.configHash,
-		inputSnapshotId: `snap-d-${seq}`,
+		inputSnapshotId: lineage(seq),
 		assignmentId: `assign-${tag}`,
 		correlationId: `corr-d-${tag}-${seq}`,
 	};
@@ -249,29 +274,156 @@ describe("paper metric publication (task.1791071148)", () => {
 		const fills = [];
 		for (const market of [1, 2, 3, 4]) {
 			fills.push(
-				fill({ arm: C, market, side: 1, price: "0.40", shares: "10", fees: "0.01", agoMs: 3 * DAY, configHash: CFG }),
-				fill({ arm: R, market, side: 1, price: "0.50", shares: "10", fees: "0.01", agoMs: 3 * DAY, configHash: CFG_R }),
-				fill({ arm: OLD, market, side: 1, price: "0.40", shares: "10", fees: "0.01", agoMs: 3 * DAY, configHash: CFG }),
+				fill({
+					arm: C,
+					market,
+					side: 1,
+					price: "0.40",
+					shares: "10",
+					fees: "0.01",
+					agoMs: 3 * DAY,
+					configHash: CFG,
+				}),
+				fill({
+					arm: R,
+					market,
+					side: 1,
+					price: "0.50",
+					shares: "10",
+					fees: "0.01",
+					agoMs: 3 * DAY,
+					configHash: CFG_R,
+				}),
+				fill({
+					arm: OLD,
+					market,
+					side: 1,
+					price: "0.40",
+					shares: "10",
+					fees: "0.01",
+					agoMs: 3 * DAY,
+					configHash: CFG,
+				}),
 			);
 		}
+		// A SELL leg on OLD's market 1: (10 − 5) × 1 + 3 − 4 − 0.02 = 3.98 (per-condition sum proof).
+		fills.push(
+			fill({
+				arm: OLD,
+				market: 1,
+				side: 1,
+				price: "0.60",
+				shares: "5",
+				fees: "0.01",
+				agoMs: 2 * DAY,
+				configHash: CFG,
+				sell: true,
+			}),
+		);
 		// Older fill (inside the 30-day lookback) under another config hash.
 		fills.push(
-			fill({ arm: OLD, market: 9, side: 1, price: "0.40", shares: "1", fees: "0.01", agoMs: 10 * DAY, configHash: CFG_OLD }),
+			fill({
+				arm: OLD,
+				market: 9,
+				side: 1,
+				price: "0.40",
+				shares: "1",
+				fees: "0.01",
+				agoMs: 10 * DAY,
+				configHash: CFG_OLD,
+			}),
 		);
 		await seed.insert(polyCopyTradeFills).values(fills);
 		await seed.insert(polyMarketOutcomes).values(
 			[1, 2, 3, 4].flatMap((market) => [
-				{ conditionId: condition(market), tokenId: token(market, 1), outcome: "winner", payout: null, resolvedAt: new Date(NOW - DAY) },
-				{ conditionId: condition(market), tokenId: token(market, 2), outcome: "loser", payout: null, resolvedAt: new Date(NOW - DAY) },
+				{
+					conditionId: condition(market),
+					tokenId: token(market, 1),
+					outcome: "winner",
+					payout: null,
+					resolvedAt: new Date(NOW - DAY),
+				},
+				{
+					conditionId: condition(market),
+					tokenId: token(market, 2),
+					outcome: "loser",
+					payout: null,
+					resolvedAt: new Date(NOW - DAY),
+				},
 			]),
 		);
 		await seed.insert(polyCopyTradeDecisions).values([
-			decision({ arm: C, outcome: "placed", digest: DIGEST, agoMs: 3 * DAY, configHash: CFG }),
-			decision({ arm: C, outcome: "skipped", reason: "spread_too_wide", digest: DIGEST, agoMs: 2 * DAY, configHash: CFG }),
-			decision({ arm: C, outcome: "skipped", reason: "spread_too_wide", digest: DIGEST, agoMs: 2 * DAY, configHash: CFG }),
-			decision({ arm: R, outcome: "placed", digest: DIGEST, agoMs: 3 * DAY, configHash: CFG_R }),
-			decision({ arm: R, outcome: "skipped", reason: "spread_too_wide", digest: DIGEST, agoMs: 2 * DAY, configHash: CFG_R }),
-			decision({ arm: OLD, outcome: "placed", digest: DIGEST, agoMs: 3 * DAY, configHash: CFG }),
+			decision({
+				arm: C,
+				outcome: "placed",
+				digest: DIGEST,
+				agoMs: 3 * DAY,
+				configHash: CFG,
+			}),
+			decision({
+				arm: C,
+				outcome: "skipped",
+				reason: "spread_too_wide",
+				digest: DIGEST,
+				agoMs: 2 * DAY,
+				configHash: CFG,
+			}),
+			decision({
+				arm: C,
+				outcome: "skipped",
+				reason: "spread_too_wide",
+				digest: DIGEST,
+				agoMs: 2 * DAY,
+				configHash: CFG,
+			}),
+			decision({
+				arm: R,
+				outcome: "placed",
+				digest: DIGEST,
+				agoMs: 3 * DAY,
+				configHash: CFG_R,
+			}),
+			decision({
+				arm: R,
+				outcome: "skipped",
+				reason: "spread_too_wide",
+				digest: DIGEST,
+				agoMs: 2 * DAY,
+				configHash: CFG_R,
+			}),
+			decision({
+				arm: OLD,
+				outcome: "placed",
+				digest: DIGEST,
+				agoMs: 3 * DAY,
+				configHash: CFG,
+			}),
+			// Pin limit 1: a new leader adopting resting orders writes a skipped row; another digest
+			// on a skipped row is not a placed plan, so the version pin does not see it.
+			decision({
+				arm: C,
+				outcome: "skipped",
+				reason: "adopted_resting",
+				digest: DIGEST_OTHER,
+				agoMs: 2 * DAY,
+				configHash: CFG,
+			}),
+			// Pin limit 2: only the newest placed row before lookback_start (window − 30 d) is
+			// checked; an older placed row under another digest escapes.
+			decision({
+				arm: C,
+				outcome: "placed",
+				digest: DIGEST,
+				agoMs: 40 * DAY,
+				configHash: CFG,
+			}),
+			decision({
+				arm: C,
+				outcome: "placed",
+				digest: DIGEST_OTHER,
+				agoMs: 50 * DAY,
+				configHash: CFG,
+			}),
 		]);
 	});
 
@@ -298,7 +450,8 @@ describe("paper metric publication (task.1791071148)", () => {
 		);
 		const r = await publish(R, "arm-r");
 		const old = await publish(OLD, "arm-old");
-		if (r.kind !== "created" || old.kind !== "created") throw new Error("setup");
+		if (r.kind !== "created" || old.kind !== "created")
+			throw new Error("setup");
 		ids.r = r.publication.publicationId;
 		ids.old = old.publication.publicationId;
 		await expect(
@@ -312,18 +465,7 @@ describe("paper metric publication (task.1791071148)", () => {
 
 	it("freezes the published account's connections", async () => {
 		await expect(
-			seed.insert(polyWalletConnections).values({
-				billingAccountId: C.account,
-				createdByUserId: C.owner,
-				kind: "privy_live",
-				privyWalletId: randomUUID(),
-				address: hex40(),
-				clobApiKeyCiphertext: Buffer.from("x"),
-				encryptionKeyId: "test",
-				custodialConsentAcceptedAt: new Date(),
-				custodialConsentActorKind: "user",
-				custodialConsentActorId: C.owner,
-			}),
+			seed.insert(polyWalletConnections).values(liveConnection(C)),
 		).rejects.toMatchObject({
 			cause: { message: "paper metric publication freezes connections" },
 		});
@@ -335,6 +477,30 @@ describe("paper metric publication (task.1791071148)", () => {
 		).rejects.toMatchObject({
 			cause: { message: "paper metric publication freezes connections" },
 		});
+		await expect(
+			seed
+				.update(polyWalletConnections)
+				.set({ kind: "privy_live" })
+				.where(eq(polyWalletConnections.billingAccountId, C.account)),
+		).rejects.toMatchObject({
+			cause: { message: "paper metric publication freezes connections" },
+		});
+	});
+
+	it("serialises a publish racing a new connection on the account lock", async () => {
+		let publishing: Promise<string> | undefined;
+		await seed.transaction(async (tx) => {
+			// The connection guard takes the account lock and holds it until commit.
+			await tx.insert(polyWalletConnections).values(liveConnection(SQUAT));
+			publishing = refusalOf(publish(SQUAT, "arm-squat"));
+			const early = await Promise.race([
+				publishing,
+				new Promise((resolve) => setTimeout(() => resolve("blocked"), 500)),
+			]);
+			expect(early).toBe("blocked");
+		});
+		// After commit the publish guard sees the live connection and refuses.
+		expect(await publishing).toBe("publication_not_paper_only");
 	});
 
 	it("authorizes node-ai for paper-metrics:read only, and RLS shows paper rows only", async () => {
@@ -346,7 +512,9 @@ describe("paper metric publication (task.1791071148)", () => {
 					requiredScope: requiredScope as typeof PAPER_METRICS_READ_SCOPE,
 				}),
 			);
-		expect(await decide(NODE_AI_PRINCIPAL_ID, PAPER_METRICS_READ_SCOPE)).toEqual({
+		expect(
+			await decide(NODE_AI_PRINCIPAL_ID, PAPER_METRICS_READ_SCOPE),
+		).toEqual({
 			accessKind: "published",
 			grantId: null,
 		});
@@ -360,13 +528,25 @@ describe("paper metric publication (task.1791071148)", () => {
 		await seed
 			.insert(polyCopyTradeFills)
 			.values(
-				fill({ arm: C, market: 7, side: 1, price: "0.5", shares: "1", fees: "0.01", agoMs: DAY, configHash: CFG, mode: "live" }),
+				fill({
+					arm: C,
+					market: 7,
+					side: 1,
+					price: "0.5",
+					shares: "1",
+					fees: "0.01",
+					agoMs: DAY,
+					configHash: CFG,
+					mode: "live",
+				}),
 			);
 		const visible = await scoped(NODE_AI_PRINCIPAL_ID, async (tx) => {
 			const rows = await tx.execute(
 				sql`SELECT mode, count(*)::int AS n FROM poly_copy_trade_fills WHERE billing_account_id = ${C.account} GROUP BY mode`,
 			);
-			return (Array.isArray(rows) ? rows : (rows as { rows: unknown[] }).rows) as {
+			return (
+				Array.isArray(rows) ? rows : (rows as { rows: unknown[] }).rows
+			) as {
 				mode: string;
 				n: number;
 			}[];
@@ -376,23 +556,45 @@ describe("paper metric publication (task.1791071148)", () => {
 		// account:read capabilities stay denied to node-ai on a published account.
 		const netRead = await executeAccountRead({
 			db: getAppDb(),
-			ctx: { log, reqId: randomUUID(), traceId: randomUUID(), routeId: "test", clock: { now: () => new Date().toISOString() } },
+			ctx: {
+				log,
+				reqId: randomUUID(),
+				traceId: randomUUID(),
+				routeId: "test",
+				clock: { now: () => new Date().toISOString() },
+			},
 			operation: polyAccountReadAlgorithmNetPnlOperation,
 			principalId: NODE_AI_PRINCIPAL_ID,
-			rawInput: { billing_account_id: C.account, algorithm_id: MAKER, window_start: WINDOW.start, window_end: WINDOW.end },
+			rawInput: {
+				billing_account_id: C.account,
+				algorithm_id: MAKER,
+				window_start: WINDOW.start,
+				window_end: WINDOW.end,
+			},
 			eventName: "feature.poly_account.algorithm_net_pnl.complete",
 			handler: algorithmNetPnlAccountReadHandler,
 		});
 		expect(netRead.status).toBe("denied");
 
 		// The owner and a stranger call the same arm-metrics capability.
-		const armRead = (principalId: string) =>
+		const armRead = (principalId: string, accountId = C.account) =>
 			executeAccountRead({
 				db: getAppDb(),
-				ctx: { log, reqId: randomUUID(), traceId: randomUUID(), routeId: "test", clock: { now: () => new Date().toISOString() } },
+				ctx: {
+					log,
+					reqId: randomUUID(),
+					traceId: randomUUID(),
+					routeId: "test",
+					clock: { now: () => new Date().toISOString() },
+				},
 				operation: polyPaperExperimentArmMetricsOperation,
 				principalId,
-				rawInput: { billing_account_id: C.account, algorithm_id: MAKER, window_start: WINDOW.start, window_end: WINDOW.end },
+				rawInput: {
+					billing_account_id: accountId,
+					algorithm_id: MAKER,
+					window_start: WINDOW.start,
+					window_end: WINDOW.end,
+				},
 				eventName: PAPER_ARM_METRICS_TERMINAL_EVENT,
 				handler: paperArmMetricsAccountReadHandler,
 			});
@@ -406,7 +608,26 @@ describe("paper metric publication (task.1791071148)", () => {
 			planner_digests: [DIGEST],
 			placed_without_digest: 0,
 		});
-		expect(owner.data.skip_rows).toEqual([{ reason: "spread_too_wide", count: 2 }]);
+		expect(owner.data.skip_rows).toEqual([
+			{ reason: "spread_too_wide", count: 2 },
+			{ reason: "adopted_resting", count: 1 },
+		]);
+		const sumOf = (rows: { net_pnl_usdc: number }[]) =>
+			rows.reduce((total, row) => total + row.net_pnl_usdc, 0);
+		expect(sumOf(owner.data.by_condition)).toBeCloseTo(
+			Number(owner.data.net.settled.net_pnl_usdc),
+			5,
+		);
+		const old = await armRead(OLD.owner, OLD.account);
+		if (old.status !== "ok") throw new Error("old owner read");
+		expect(
+			old.data.by_condition.find((row) => row.condition_id === condition(1))
+				?.net_pnl_usdc,
+		).toBeCloseTo(3.98, 5);
+		expect(sumOf(old.data.by_condition)).toBeCloseTo(
+			Number(old.data.net.settled.net_pnl_usdc),
+			5,
+		);
 		expect((await armRead(STRANGER)).status).toBe("denied");
 
 		expect(
@@ -416,24 +637,69 @@ describe("paper metric publication (task.1791071148)", () => {
 
 	it("computes (a), (e) and (b), and refuses pins, aliases and unpublished arms", async () => {
 		const compute = (params: Record<string, unknown>) =>
-			calculator.compute({ algorithm_id: MAKER, days: 7, ...params }, ctx() as never);
-		const armC = { arm_alias: "arm-c", publication_id: ids.c, planner_digest: DIGEST, config_hash: CFG };
+			calculator.compute(
+				{ algorithm_id: MAKER, days: 7, ...params },
+				ctx() as never,
+			);
+		const armC = {
+			arm_alias: "arm-c",
+			publication_id: ids.c,
+			planner_digest: DIGEST,
+			config_hash: CFG,
+		};
 
 		// (a): 4 markets × (10 − 4 − 0.01) = 23.96 → 5.99 per market.
 		const net = await compute({ output: "arm_net", ...armC });
-		expect(net).toMatchObject({ complete: true, value: 5.99, unit: "usdc per market" });
+		expect(net).toMatchObject({
+			complete: true,
+			value: 5.99,
+			unit: "usdc per market",
+		});
 		expect(net.evidenceRefs.join(" ")).not.toContain(C.account);
 		expect(net.evidenceRefs).toContain("fidelity=unproven");
 
-		const wrongDigest = await compute({ output: "arm_net", ...armC, planner_digest: "sha256:other" });
-		expect(wrongDigest).toMatchObject({ complete: false, reason: "incomplete_or_invalid_source" });
+		// Both pin limits are known holes: C carries another digest on a skipped row and on a
+		// placed row older than the newest earlier one, and still passes (above).
+		const unknown = await compute({
+			output: "arm_net",
+			...armC,
+			publication_id: randomUUID(),
+		});
+		expect(unknown).toMatchObject({
+			complete: false,
+			reason: "metric_authority_unavailable",
+		});
+		expect(unknown.evidenceRefs.at(-1)).toBe("detail=not_published");
+
+		const wrongDigest = await compute({
+			output: "arm_net",
+			...armC,
+			planner_digest: DIGEST_OTHER,
+		});
+		expect(wrongDigest).toMatchObject({
+			complete: false,
+			reason: "incomplete_or_invalid_source",
+		});
 		expect(wrongDigest.evidenceRefs.at(-1)).toMatch(/^detail=version_unproven/);
 
-		const changed = await compute({ output: "arm_net", arm_alias: "arm-old", publication_id: ids.old, planner_digest: DIGEST, config_hash: CFG });
+		const changed = await compute({
+			output: "arm_net",
+			arm_alias: "arm-old",
+			publication_id: ids.old,
+			planner_digest: DIGEST,
+			config_hash: CFG,
+		});
 		expect(changed.evidenceRefs.at(-1)).toMatch(/^detail=config_changed/);
 
-		const mismatch = await compute({ output: "arm_net", ...armC, arm_alias: "arm-x" });
-		expect(mismatch).toMatchObject({ complete: false, reason: "metric_authority_unavailable" });
+		const mismatch = await compute({
+			output: "arm_net",
+			...armC,
+			arm_alias: "arm-x",
+		});
+		expect(mismatch).toMatchObject({
+			complete: false,
+			reason: "metric_authority_unavailable",
+		});
 		expect(mismatch.evidenceRefs.at(-1)).toBe("detail=publication_mismatch");
 
 		// (e): C − R = (10 − 4) − (10 − 5) = +1 per paired condition, n = 4.
@@ -447,26 +713,51 @@ describe("paper metric publication (task.1791071148)", () => {
 		});
 		expect(delta).toMatchObject({ complete: true, value: 1 });
 		expect(delta.evidenceRefs.join(" ")).toContain("paired:n=4");
-		expect(delta.evidenceRefs.join(" ")).toContain("skips_c_minus_r:spread_too_wide=1");
+		expect(delta.evidenceRefs.join(" ")).toContain(
+			"skips_c_minus_r:adopted_resting=1,spread_too_wide=1",
+		);
 
 		// (b): two arms, two preset hashes, four markets.
 		const cohort = { arm_publication_ids: [ids.c, ids.r] };
-		expect(await compute({ output: "presets_tested", ...cohort })).toMatchObject({ complete: true, value: 2 });
-		expect(await compute({ output: "markets_tested", ...cohort })).toMatchObject({ complete: true, value: 4 });
+		expect(
+			await compute({ output: "presets_tested", ...cohort }),
+		).toMatchObject({ complete: true, value: 2 });
+		expect(
+			await compute({ output: "markets_tested", ...cohort }),
+		).toMatchObject({ complete: true, value: 4 });
 		expect(await compute({ output: "avg_return", ...cohort })).toMatchObject({
 			complete: false,
 			reason: "zero_denominator",
 		});
 
 		// Unpublish is final: the next node-ai read refuses, and the cohort row goes unavailable.
-		expect((await scoped(R.owner, (tx) => unpublishPaperAccount(tx, { ownerUserId: R.owner }))).kind).toBe("unpublished");
+		expect(
+			(
+				await scoped(R.owner, (tx) =>
+					unpublishPaperAccount(tx, { ownerUserId: R.owner }),
+				)
+			).kind,
+		).toBe("unpublished");
 		const after = await compute({ output: "presets_tested", ...cohort });
-		expect(after).toMatchObject({ complete: false, reason: "metric_authority_unavailable" });
+		expect(after).toMatchObject({
+			complete: false,
+			reason: "metric_authority_unavailable",
+		});
 		expect(after.evidenceRefs.at(-1)).toBe("detail=not_published");
 		expect((await publish(R, "arm-r")).kind).toBe("publication_closed");
-		expect((await scoped(R.owner, (tx) => unpublishPaperAccount(tx, { ownerUserId: R.owner }))).kind).toBe("not_published");
+		expect(
+			(
+				await scoped(R.owner, (tx) =>
+					unpublishPaperAccount(tx, { ownerUserId: R.owner }),
+				)
+			).kind,
+		).toBe("not_published");
 		const nodeAiAfter = await scoped(NODE_AI_PRINCIPAL_ID, (tx) =>
-			authorize(tx, { principalId: NODE_AI_PRINCIPAL_ID, accountId: R.account, requiredScope: PAPER_METRICS_READ_SCOPE }),
+			authorize(tx, {
+				principalId: NODE_AI_PRINCIPAL_ID,
+				accountId: R.account,
+				requiredScope: PAPER_METRICS_READ_SCOPE,
+			}),
 		);
 		expect(nodeAiAfter).toBeNull();
 	});

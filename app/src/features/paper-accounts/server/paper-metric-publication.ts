@@ -23,6 +23,11 @@
  * @public
  */
 
+import {
+	isPaperPublicationEnvironment,
+	PAPER_PUBLICATION_ENVIRONMENTS,
+	type PaperPublicationEnvironment,
+} from "@cogni/poly-node-contracts";
 import { sql } from "drizzle-orm";
 
 import type { PaperAccountTx } from "./provision-paper-account";
@@ -33,22 +38,12 @@ export const PAPER_METRIC_READER_USER_ID =
 
 export const PAPER_PUBLICATION_ALIAS = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
-/** Environments a publication may exist in; production refuses. */
-export const PAPER_PUBLICATION_ENVIRONMENTS = [
-	"local",
-	"candidate-a",
-	"preview",
-] as const;
-export type PaperPublicationEnvironment =
-	(typeof PAPER_PUBLICATION_ENVIRONMENTS)[number];
-
-export function isPaperPublicationEnvironment(
-	environment: string | undefined,
-): environment is PaperPublicationEnvironment {
-	return (PAPER_PUBLICATION_ENVIRONMENTS as readonly string[]).includes(
-		environment ?? "",
-	);
-}
+// Environments a publication may exist in (allowlist; production refuses): one list in the contract.
+export {
+	isPaperPublicationEnvironment,
+	PAPER_PUBLICATION_ENVIRONMENTS,
+	type PaperPublicationEnvironment,
+};
 
 export type PaperPublication = {
 	publicationId: string;

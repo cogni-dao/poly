@@ -10,10 +10,13 @@
 
 import type { PolyPaperArmMetricsResponse } from "@cogni/poly-node-contracts";
 import type { CalculatorContext } from "@cogni-dao/metrics";
+import type { Sql } from "postgres";
 import { describe, expect, it, vi } from "vitest";
+import { createGoalMetrics } from "@/bootstrap/capabilities/goal-metrics";
 import {
 	createPaperExperimentCalculator,
 	PAPER_EXPERIMENT_BUDGET,
+	PAPER_EXPERIMENT_CALCULATOR_ID,
 	PaperExperimentParamsSchema,
 	type PaperExperimentReader,
 } from "@/bootstrap/capabilities/paper-experiment-calculator";
@@ -32,7 +35,8 @@ const ctx: CalculatorContext = {
 	window: { start: START, end: END },
 	signal: new AbortController().signal,
 	budget: PAPER_EXPERIMENT_BUDGET,
-	read: (source) => source(new AbortController().signal, PAPER_EXPERIMENT_BUDGET),
+	read: (source) =>
+		source(new AbortController().signal, PAPER_EXPERIMENT_BUDGET),
 };
 
 function arm(over: {
@@ -194,8 +198,10 @@ describe("poly.paper-experiment@1", () => {
 		).toBe(false);
 		const cohort = { algorithm_id: MAKER, days: 7, output: "markets_tested" };
 		expect(
-			PaperExperimentParamsSchema.safeParse({ ...cohort, arm_publication_ids: [PUB_C] })
-				.success,
+			PaperExperimentParamsSchema.safeParse({
+				...cohort,
+				arm_publication_ids: [PUB_C],
+			}).success,
 		).toBe(false);
 		expect(
 			PaperExperimentParamsSchema.safeParse({
@@ -211,7 +217,11 @@ describe("poly.paper-experiment@1", () => {
 			{ ...armC, output: "arm_net" },
 			ctx,
 		);
-		expect(sample).toMatchObject({ complete: true, value: 3.5, unit: "usdc per market" });
+		expect(sample).toMatchObject({
+			complete: true,
+			value: 3.5,
+			unit: "usdc per market",
+		});
 		expect(sample.evidenceRefs.join(" ")).toContain("return_pct=35");
 		expect(sample.evidenceRefs.join(" ")).not.toContain(ACC_C);
 		expect(r.calls()).toBe(2);
@@ -223,10 +233,9 @@ describe("poly.paper-experiment@1", () => {
 			arms = { [ACC_C]: C },
 			published: Parameters<typeof reader>[1] = PUBLISHED,
 		) =>
-			createPaperExperimentCalculator({ reader: reader(arms, published) }).compute(
-				{ ...armC, output: "arm_net", ...params },
-				ctx,
-			);
+			createPaperExperimentCalculator({
+				reader: reader(arms, published),
+			}).compute({ ...armC, output: "arm_net", ...params }, ctx);
 		const detail = (s: { evidenceRefs: string[] }) => s.evidenceRefs.at(-1);
 		expect(detail(await run({ config_hash: "sha256:other" }))).toMatch(
 			/^detail=config_changed/,
@@ -253,7 +262,13 @@ describe("poly.paper-experiment@1", () => {
 			complete: false,
 			reason: "insufficient_history",
 		});
-		const unknownFee = { ...C, net: { ...C.net, settled: { ...C.net.settled, unknown_fee_fills: 1, net_pnl_usdc: null } } };
+		const unknownFee = {
+			...C,
+			net: {
+				...C.net,
+				settled: { ...C.net.settled, unknown_fee_fills: 1, net_pnl_usdc: null },
+			},
+		};
 		expect(detail(await run({}, { [ACC_C]: unknownFee }))).toMatch(
 			/^detail=fee_basis_unavailable/,
 		);
@@ -275,17 +290,32 @@ describe("poly.paper-experiment@1", () => {
 		// Paired 0xa, 0xb, 0xd: diffs 2, −2, 8 → mean 2.666667; top 3 removed leaves none.
 		expect(sample).toMatchObject({ complete: true, value: 2.666667 });
 		const evidence = sample.evidenceRefs.join(" ");
-		expect(evidence).toContain("paired:n=3,fills_c=120,fills_r=150,mean_without_top3=unavailable");
-		expect(evidence).toContain("skips_c_minus_r:inventory_cap=2,spread_too_wide=-2");
-		expect(evidence).toContain("verdict=inconclusive:n_below_10|fills_below_150|twin_fidelity_unproven");
+		expect(evidence).toContain(
+			"paired:n=3,fills_c=120,fills_r=150,mean_without_top3=unavailable",
+		);
+		expect(evidence).toContain(
+			"skips_c_minus_r:inventory_cap=2,spread_too_wide=-2",
+		);
+		expect(evidence).toContain(
+			"verdict=inconclusive:n_below_10|fills_below_150|twin_fidelity_unproven",
+		);
 		expect(r.calls()).toBe(3);
 	});
 
 	it("(b) unions presets and markets, averages returns, and refuses an unpublished arm", async () => {
-		const many = (account: string, n: number, net: number, buyCost: number, config: string) =>
+		const many = (
+			account: string,
+			n: number,
+			net: number,
+			buyCost: number,
+			config: string,
+		) =>
 			arm({
 				account,
-				byCondition: Array.from({ length: n }, (_, i) => [`0x${i}`, net / n, 1] as [string, number, number]),
+				byCondition: Array.from(
+					{ length: n },
+					(_, i) => [`0x${i}`, net / n, 1] as [string, number, number],
+				),
 				buyCost,
 				config,
 				placedConditions: Array.from({ length: n }, (_, i) => `0x${i}`),
@@ -294,21 +324,72 @@ describe("poly.paper-experiment@1", () => {
 			[ACC_C]: many(ACC_C, 10, 5, 50, CFG),
 			[ACC_R]: many(ACC_R, 12, -6, 60, "sha256:ref"),
 		};
-		const run = (output: string, published: Parameters<typeof reader>[1] = PUBLISHED) =>
-			createPaperExperimentCalculator({ reader: reader(arms, published) }).compute(
-				{ algorithm_id: MAKER, days: 7, output, arm_publication_ids: [PUB_C, PUB_R] },
+		const run = (
+			output: string,
+			published: Parameters<typeof reader>[1] = PUBLISHED,
+		) =>
+			createPaperExperimentCalculator({
+				reader: reader(arms, published),
+			}).compute(
+				{
+					algorithm_id: MAKER,
+					days: 7,
+					output,
+					arm_publication_ids: [PUB_C, PUB_R],
+				},
 				ctx,
 			);
-		expect(await run("presets_tested")).toMatchObject({ complete: true, value: 2, unit: "configs" });
-		expect(await run("markets_tested")).toMatchObject({ complete: true, value: 12, unit: "markets" });
+		expect(await run("presets_tested")).toMatchObject({
+			complete: true,
+			value: 2,
+			unit: "configs",
+		});
+		expect(await run("markets_tested")).toMatchObject({
+			complete: true,
+			value: 12,
+			unit: "markets",
+		});
 		// Returns 10% and −10% → mean 0.
-		expect(await run("avg_return")).toMatchObject({ complete: true, value: 0, unit: "%" });
+		expect(await run("avg_return")).toMatchObject({
+			complete: true,
+			value: 0,
+			unit: "%",
+		});
 		// Ratios 5/50 = 0.1 and −6/60 = −0.1 → best 0.1, arm-c.
 		const best = await run("riskreward_best");
 		expect(best).toMatchObject({ complete: true, value: 0.1, unit: "ratio" });
 		expect(best.evidenceRefs.join(" ")).toContain("best:arm=arm-c");
-		const partial = await run("presets_tested", { [PUB_C]: PUBLISHED[PUB_C] as never });
-		expect(partial).toMatchObject({ complete: false, reason: "metric_authority_unavailable" });
+		const partial = await run("presets_tested", {
+			[PUB_C]: PUBLISHED[PUB_C] as never,
+		});
+		expect(partial).toMatchObject({
+			complete: false,
+			reason: "metric_authority_unavailable",
+		});
 		expect(partial.evidenceRefs.at(-1)).toBe("detail=not_published");
+	});
+
+	it("registers only on local, candidate-a and preview (fail-closed allowlist)", () => {
+		const empty = Object.assign(async () => [], {
+			unsafe: async () => [],
+		}) as unknown as Sql;
+		const registered = (environment: string) => {
+			const service = createGoalMetrics({
+				knowledgeSql: empty,
+				observationsSql: empty,
+				environment,
+				log: () => undefined,
+				paperExperimentReader: reader({}, PUBLISHED),
+			});
+			try {
+				return service.registry.get(PAPER_EXPERIMENT_CALCULATOR_ID).id;
+			} catch {
+				return null;
+			}
+		};
+		for (const environment of ["local", "candidate-a", "preview"])
+			expect(registered(environment)).toBe(PAPER_EXPERIMENT_CALCULATOR_ID);
+		for (const environment of ["production", "unknown", "test", ""])
+			expect(registered(environment)).toBeNull();
 	});
 });

@@ -22,9 +22,9 @@
 import { z } from "zod";
 
 import {
+	POLY_ALGORITHM_NET_PNL_MAX_WINDOW_DAYS,
 	PolyAccountAlgorithmNetPnlResponseSchema,
 	PolyAlgorithmFamilyIdSchema,
-	POLY_ALGORITHM_NET_PNL_MAX_WINDOW_DAYS,
 } from "./poly.account.algorithm-net-pnl.v1.contract";
 import {
 	defineAccountReadOperation,
@@ -42,6 +42,27 @@ export const POLY_PAPER_ARM_MAX_PLACED_CONDITIONS = 1000;
 export const POLY_PAPER_ARM_MAX_VERSIONS = 8;
 /** Distinct skip reasons returned per read; more sets `skip_rows_truncated`. */
 export const POLY_PAPER_ARM_MAX_SKIP_REASONS = 64;
+
+/**
+ * Lanes where a paper publication may exist and `poly.paper-experiment@1` registers. An
+ * allowlist, so production, an unset lane and any new lane refuse (fail-closed). Migration
+ * 0128 holds the same list in the publication `environment` CHECK.
+ */
+export const PAPER_PUBLICATION_ENVIRONMENTS = [
+	"local",
+	"candidate-a",
+	"preview",
+] as const;
+export type PaperPublicationEnvironment =
+	(typeof PAPER_PUBLICATION_ENVIRONMENTS)[number];
+
+export function isPaperPublicationEnvironment(
+	environment: string | undefined,
+): environment is PaperPublicationEnvironment {
+	return (PAPER_PUBLICATION_ENVIRONMENTS as readonly string[]).includes(
+		environment ?? "",
+	);
+}
 
 export const PolyPaperArmMetricsQuerySchema = z
 	.strictObject({
@@ -64,7 +85,9 @@ export type PolyPaperArmMetricsQuery = z.infer<
 	typeof PolyPaperArmMetricsQuerySchema
 >;
 
-const VersionValuesSchema = z.array(z.string()).max(POLY_PAPER_ARM_MAX_VERSIONS);
+const VersionValuesSchema = z
+	.array(z.string())
+	.max(POLY_PAPER_ARM_MAX_VERSIONS);
 
 export const PolyPaperArmMetricsResponseSchema = z.object({
 	/** The algorithm net P&L read with `mode = 'paper'`. */
@@ -89,7 +112,9 @@ export const PolyPaperArmMetricsResponseSchema = z.object({
 	/** Distinct conditions with at least one placed order in the window. */
 	placed_conditions: z.object({
 		count,
-		condition_ids: z.array(z.string()).max(POLY_PAPER_ARM_MAX_PLACED_CONDITIONS),
+		condition_ids: z
+			.array(z.string())
+			.max(POLY_PAPER_ARM_MAX_PLACED_CONDITIONS),
 		truncated: z.boolean(),
 	}),
 	/** Settled net per condition; the values sum to `net.settled.net_pnl_usdc` when it is known. */
