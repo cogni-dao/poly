@@ -152,9 +152,11 @@ describe("catalog", () => {
     }
     // CATALOG_FITS_A_CONTEXT: no regular expressions, and well under the data limit.
     const catalogText = JSON.stringify(out.operations);
-    expect(catalogText).not.toContain('"pattern"');
     expect(catalogText).not.toContain('"$schema"');
-    expect(catalogText).toContain('"format"');
+    expect(catalogText).not.toMatch(/"format":"[^"]+","pattern"/);
+    expect(catalogText).toContain('"format":"uuid"');
+    // A rule that no `format` states stays: a wallet address keeps its pattern.
+    expect(catalogText).toContain("0x[a-fA-F0-9]{40}");
     expect(catalogText.length).toBeLessThan(8_000);
     expect(executeAccountRead).not.toHaveBeenCalled();
     // The catalog itself has to fit a small model's context.

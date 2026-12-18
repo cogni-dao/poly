@@ -33,6 +33,10 @@ import {
   PRINCIPAL_TOOL_BUNDLE,
 } from "@/bootstrap/ai/principal-tool-source";
 import { POLY_NODE_LANGGRAPH_CATALOG } from "@/bootstrap/ai/node-catalog";
+import {
+  budgetToolSource,
+  createRunToolBudget,
+} from "@/bootstrap/ai/run-tool-limit";
 import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
 import type { GraphRunRequest } from "@/ports";
@@ -82,6 +86,8 @@ async function run(options: {
   locked?: boolean;
   unattended?: boolean;
   governingIndex?: IndexEntry[];
+  /** Give the run a tool-call fuse, wired as the app wires it. */
+  toolBudget?: { max: number; grace: number };
 }) {
   const live = !options.locked;
   const units: Unit[] = [];
@@ -117,12 +123,9 @@ async function run(options: {
       },
     },
   } as unknown as Parameters<typeof createToolBindings>[0]);
-  const provider = new LangGraphInProcProvider({
-    catalog: POLY_NODE_LANGGRAPH_CATALOG,
-    completion,
-    // Composed exactly as the app composes a run: the principal-scoped account
-    // read in front of the node's core tools.
-    tools: composeToolSources(
+  // Composed exactly as the app composes a run: the principal-scoped account
+  // read in front of the node's core tools.
+  const tools = composeToolSources(
       createPrincipalToolSource({
         principalId: USER,
         resolveDb: () => ({}) as never,
@@ -137,8 +140,25 @@ async function run(options: {
         ),
         bindings
       )
-    ),
-    toolBundle: [...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE],
+  );
+  const toolBundle = [...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE];
+  const budget = options.toolBudget
+    ? createRunToolBudget({ ...options.toolBudget, refusal: "stop" })
+    : undefined;
+  const provider = new LangGraphInProcProvider({
+    catalog: POLY_NODE_LANGGRAPH_CATALOG,
+    completion,
+    tools,
+    toolBundle,
+    ...(budget
+      ? {
+          composeTools: () => ({
+            tools: budgetToolSource(tools, budget),
+            toolBundle,
+            abortSignal: budget.signal,
+          }),
+        }
+      : {}),
     sourceContext: async () => ({
       nodeId: "poly",
       origin: "https://poly.cognidao.org",
@@ -250,5 +270,15 @@ describe("poly-algorithm-evaluation on the shared provider", () => {
     expect(result.final.ok).toBe(true);
     expect(result.parent).toHaveLength(0);
     expect(result.child).toHaveLength(0);
+  });
+
+  it("ends the run as aborted when it keeps calling tools past its fuse", async () => {
+    // No call is allowed and no refusal is tolerated: the researcher's first search trips the fuse.
+    const { final, searches } = await run({
+      toolBudget: { max: 0, grace: 0 },
+    });
+
+    expect(searches).toEqual([]);
+    expect(final).toMatchObject({ ok: false, error: "aborted" });
   });
 });

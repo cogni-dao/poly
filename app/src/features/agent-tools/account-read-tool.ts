@@ -114,20 +114,22 @@ function findOperation(id: string): PolyAccountReadOperation | undefined {
   return POLY_ACCOUNT_READ_OPERATIONS.find((operation) => operation.id === id);
 }
 
-/** Schema keywords that cost a model context and tell it nothing it can act on. */
-const SCHEMA_NOISE = new Set(["$schema", "pattern"]);
-
 /**
  * CATALOG_FITS_A_CONTEXT: the projected schemas carry long date and uuid
- * regular expressions. `format` already says the same, so they are dropped.
- * On 2026-12-18 the catalog was 16.5 KB and a run read it five times.
+ * regular expressions beside a `format` that already says the same. Those are
+ * dropped. A `pattern` with no `format` (a wallet address, an algorithm id) is
+ * a real input rule and stays. On 2026-12-18 the catalog was 16.5 KB and one
+ * run read it five times.
  */
 function slimSchema(schema: unknown): unknown {
   if (Array.isArray(schema)) return schema.map(slimSchema);
   if (schema === null || typeof schema !== "object") return schema;
+  const hasFormat = "format" in schema;
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(schema)) {
-    if (!SCHEMA_NOISE.has(key)) out[key] = slimSchema(value);
+    if (key === "$schema") continue;
+    if (key === "pattern" && hasFormat) continue;
+    out[key] = slimSchema(value);
   }
   return out;
 }

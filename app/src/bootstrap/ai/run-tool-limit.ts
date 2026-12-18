@@ -24,7 +24,7 @@
  * @internal
  */
 
-import type { BoundToolRuntime } from "@cogni/ai-core";
+import type { BoundToolRuntime, ToolSourcePort } from "@cogni/ai-core";
 
 export function limitToolSuccessesPerRun(
   runtime: BoundToolRuntime,
@@ -69,8 +69,13 @@ export function createRunToolBudget(options: {
   readonly max: number;
   readonly grace: number;
   readonly refusal: string;
+  /** Called once, when the run is aborted. A stopped tick must be traceable to the fuse. */
+  readonly onTrip?: (info: {
+    readonly calls: number;
+    readonly refused: number;
+  }) => void;
 }): RunToolBudget {
-  const { max, grace, refusal } = options;
+  const { max, grace, refusal, onTrip } = options;
   const abort = new AbortController();
   let calls = 0;
   let refused = 0;
@@ -83,6 +88,7 @@ export function createRunToolBudget(options: {
           refused += 1;
           if (refused > grace && !abort.signal.aborted) {
             abort.abort(new Error(RUN_TOOL_BUDGET_EXCEEDED));
+            onTrip?.({ calls, refused });
           }
           throw new Error(refusal);
         }
@@ -90,5 +96,27 @@ export function createRunToolBudget(options: {
         return runtime.exec(validatedArgs, ctx, ...rest);
       },
     }),
+  };
+}
+
+/** The same tool source with every tool counted against one run's budget. */
+export function budgetToolSource(
+  base: ToolSourcePort,
+  budget: RunToolBudget
+): ToolSourcePort {
+  // Wrapped once per id, so a tool looked up twice keeps one runtime.
+  const wrapped = new Map<string, BoundToolRuntime>();
+  return {
+    getBoundTool: (id) => {
+      const known = wrapped.get(id);
+      if (known) return known;
+      const runtime = base.getBoundTool(id);
+      if (!runtime) return runtime;
+      const counted = budget.wrap(runtime);
+      wrapped.set(id, counted);
+      return counted;
+    },
+    listToolSpecs: () => base.listToolSpecs(),
+    hasToolId: (id) => base.hasToolId(id),
   };
 }

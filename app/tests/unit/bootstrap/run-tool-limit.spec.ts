@@ -129,7 +129,13 @@ describe("createRunToolBudget", () => {
 
   it("aborts the run when the model keeps calling tools after the refusals", async () => {
     const exec = vi.fn(async () => "ok");
-    const budget = createRunToolBudget({ max: 1, grace: 2, refusal: "stop" });
+    const onTrip = vi.fn();
+    const budget = createRunToolBudget({
+      max: 1,
+      grace: 2,
+      refusal: "stop",
+      onTrip,
+    });
     const tool = budget.wrap(runtime(exec));
 
     await tool.exec({}, CTX);
@@ -142,6 +148,10 @@ describe("createRunToolBudget", () => {
       RUN_TOOL_BUDGET_EXCEEDED
     );
     expect(exec).toHaveBeenCalledTimes(1);
+    // Reported once, however long the run keeps calling.
+    await expect(tool.exec({}, CTX)).rejects.toThrow("stop");
+    expect(onTrip).toHaveBeenCalledTimes(1);
+    expect(onTrip).toHaveBeenCalledWith({ calls: 1, refused: 3 });
   });
 
   it("keeps a separate budget for each run", async () => {

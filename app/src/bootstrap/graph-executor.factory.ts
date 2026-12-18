@@ -96,9 +96,10 @@ import type {
 } from "@/ports";
 import { getNodeMission, getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
-import { makeLogger } from "@/shared/observability";
+import { EVENT_NAMES, makeLogger } from "@/shared/observability";
 import { POLY_NODE_LANGGRAPH_CATALOG } from "./ai/node-catalog";
 import {
+  budgetToolSource,
   createRunToolBudget,
   limitToolSuccessesPerRun,
 } from "./ai/run-tool-limit";
@@ -674,6 +675,7 @@ function createInProcProvider(
  */
 const AUTORESEARCH_RUN_TOOL_CALLS = 300;
 const AUTORESEARCH_RUN_REFUSALS = 5;
+const runFuseLog = makeLogger({ component: "autoresearch-run-fuse" });
 
 /**
  * The tool source and contracts for one run: the released schedule contracts, with the run's model bound into `schedule_manage`.
@@ -731,35 +733,33 @@ function composeScheduleTools(
     ? createRunToolBudget({
         max: AUTORESEARCH_RUN_TOOL_CALLS,
         grace: AUTORESEARCH_RUN_REFUSALS,
-        refusal: "This run has made too many tool calls and is being stopped. Call no more tools. Write your receipt now from what you have read.",
+        refusal:
+          "This run has made too many tool calls. Call no more tools. Write your receipt now from what you have read.",
+        onTrip: ({ calls, refused }) =>
+          runFuseLog.warn(
+            {
+              event: EVENT_NAMES.AGENT_RUN_TOOL_FUSE_TRIPPED,
+              runId: req.runId,
+              graphId: req.graphId,
+              toolCalls: calls,
+              refusedCalls: refused,
+            },
+            "autoresearch run aborted by its tool-call fuse"
+          ),
       })
     : undefined;
-  const budgeted = new Map<string, BoundToolRuntime>();
-  const withinBudget = (
-    id: string,
-    runtime: BoundToolRuntime | undefined
-  ): BoundToolRuntime | undefined => {
-    if (!budget || !runtime) return runtime;
-    const known = budgeted.get(id);
-    if (known) return known;
-    const wrapped = budget.wrap(runtime);
-    budgeted.set(id, wrapped);
-    return wrapped;
+  const tools: ToolSourcePort = {
+    getBoundTool: (id) =>
+      overrides[id]?.runtime ??
+      (id === EDO_HYPOTHESIZE_NAME && limitedHypothesize
+        ? limitedHypothesize
+        : base.getBoundTool(id)),
+    listToolSpecs: () => base.listToolSpecs(),
+    hasToolId: (id) => id in overrides || base.hasToolId(id),
   };
   return {
     ...(budget ? { abortSignal: budget.signal } : {}),
-    tools: {
-      getBoundTool: (id) =>
-        withinBudget(
-          id,
-          overrides[id]?.runtime ??
-            (id === EDO_HYPOTHESIZE_NAME && limitedHypothesize
-              ? limitedHypothesize
-              : base.getBoundTool(id))
-        ),
-      listToolSpecs: () => base.listToolSpecs(),
-      hasToolId: (id) => id in overrides || base.hasToolId(id),
-    },
+    tools: budget ? budgetToolSource(tools, budget) : tools,
     toolBundle: NODE_TOOL_BUNDLE.map((bound) => {
       const override = overrides[bound.contract.name];
       return override ? { ...bound, contract: override.contract } : bound;

@@ -38,6 +38,8 @@ export const EVENT_NAMES = {
 	AGENT_RUN_DENIED: "agent_run.denied",
 	/** A coding run stopped before its first model call (identity_mismatch, policy_denied, authz_unavailable, sandbox_unavailable). */
 	AGENT_RUN_START_DENIED: "agent_run.start_denied",
+	/** Poly's own: an autoresearch run kept calling tools past its fuse and was aborted (runId, toolCalls). */
+	AGENT_RUN_TOOL_FUSE_TRIPPED: "agent_run.tool_fuse_tripped",
 	/** The shell was withheld from a run that continues (unclaimed, not_audience). */
 	AGENT_CODING_SHELL_WITHHELD: "agent_coding.shell_withheld",
 	AGENT_ROLE_GRANTED: "agent_role.granted",
