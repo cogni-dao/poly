@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+import type { LoggerPort } from "@cogni/poly-market-provider";
+import type { MakerEntry, MakerEntryScope, WriteMakerEntry } from "@/ports";
+import { EVENT_NAMES } from "@/shared/observability/events";
+import { hashCanonical } from "../../../contract";
+import { MARKET_MAKER_PLANNER_DIGEST } from "../planner-digest";
+
+export function makerEntryScope(
+	control: {
+		billingAccountId: string;
+		environment: string;
+		algorithmId: string;
+		config: unknown;
+		riskStart: Date;
+	},
+	venue: "live" | "paper",
+): MakerEntryScope {
+	const { billingAccountId, environment, algorithmId, config, riskStart } =
+		control;
+	return {
+		billingAccountId,
+		environment,
+		algorithmId,
+		configHash: hashCanonical({
+			format: "entry/v1",
+			config,
+			riskStart: riskStart.toISOString(),
+			venue,
+		}),
+		plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
+	};
+}
+
+export interface MakerEntryJournalDeps {
+	scope: MakerEntryScope;
+	revision(): number | undefined;
+	write: WriteMakerEntry;
+	buildSha: string;
+}
+
+export function firstSessionId(scope: MakerEntryScope, e: MakerEntry) {
+	const { conditionId, revision, armedAtMs, enteredAtMs } = e;
+	return hashCanonical({
+		...scope,
+		conditionId,
+		revision,
+		armedAtMs,
+		enteredAtMs,
+	});
+}
+
+/** One in-flight write and one desired value per condition. A newer intent
+ * supersedes any queued retry. Only the exact committed intent can admit. */
+export function createEntryJournal(
+	deps: MakerEntryJournalDeps,
+	current: () => boolean,
+	log: LoggerPort,
+) {
+	type Change = {
+		entry: MakerEntry;
+		allowed: () => boolean;
+		done: (ok: boolean) => void;
+	};
+	const pending = new Map<string, Change>();
+	const retrying = new Map<string, MakerEntry>();
+	const writing = new Map<string, Promise<void>>();
+	async function commit(entry: MakerEntry, allowed: () => boolean) {
+		const id = entry.conditionId;
+		const fields = {
+			event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+			condition_id: id,
+			revision: entry.revision,
+			entry_phase: entry.phase,
+			build_sha: deps.buildSha,
+			armed_at_ms: entry.armedAtMs,
+			entered_at_ms: entry.enteredAtMs,
+		};
+		const valid = () =>
+			current() &&
+			deps.revision() === entry.revision &&
+			allowed() &&
+			pending.get(id)?.entry === entry;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			if (!valid()) return false;
+			try {
+				const result = await deps.write(entry, valid);
+				if (result) {
+					log.info(
+						{ ...fields, phase: "entry_persisted", result },
+						"maker entry committed",
+					);
+					return true;
+				}
+				log.warn(
+					{ ...fields, phase: "entry_refused" },
+					"maker entry no longer current",
+				);
+				return false;
+			} catch {
+				log.warn(
+					{ ...fields, phase: "entry_write_failed", attempt },
+					"maker entry write failed",
+				);
+			}
+		}
+		return false;
+	}
+	async function flush(id: string) {
+		for (let change = pending.get(id); change; change = pending.get(id)) {
+			const { entry, allowed, done } = change;
+			const ok = await commit(entry, allowed);
+			if (pending.get(id) !== change) continue;
+			pending.delete(id);
+			if (
+				!ok &&
+				entry.phase !== "entering" &&
+				entry.phase !== "active" &&
+				deps.revision() === entry.revision
+			)
+				retrying.set(id, entry);
+			done(ok);
+		}
+		writing.delete(id);
+	}
+	function record(entry: MakerEntry, allowed = () => true): Promise<boolean> {
+		const id = entry.conditionId;
+		retrying.delete(id);
+		return new Promise((resolve) => {
+			pending.get(id)?.done(false);
+			pending.set(id, { entry, allowed, done: resolve });
+			if (!writing.has(id)) writing.set(id, flush(id));
+		});
+	}
+	return {
+		record,
+		retry(now: number) {
+			for (const [id, entry] of [...retrying]) {
+				if (entry.expiresAtMs <= now || deps.revision() !== entry.revision)
+					retrying.delete(id);
+				else void record(entry);
+			}
+		},
+		async drain() {
+			await Promise.allSettled([...writing.values()]);
+		},
+	};
+}

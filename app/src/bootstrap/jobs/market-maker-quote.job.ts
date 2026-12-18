@@ -46,6 +46,7 @@ import {
 import {
 	type DecisionRowWriter,
 	type OrderLedger,
+	type QuoteSessionDeps,
 	type QuoteVenuePort,
 	startQuoteSession,
 } from "@/features/trading";
@@ -115,7 +116,7 @@ export function wrapLoggerWithCancelTelemetry(
 }
 
 export interface MarketMakerQuoteJobDeps {
-	readonly initialBatch?: { allowsDispatch(): boolean };
+	readonly initialBatch?: NonNullable<QuoteSessionDeps["initialBatch"]>;
 	readonly assignment: MarketMakerAssignment;
 	readonly facts: MarketMakerFactsFeed;
 	readonly ledger: OrderLedger;
@@ -178,7 +179,7 @@ export function startMarketMakerQuoteJob(
 		...(deps.initialBatch === undefined
 			? {}
 			: { initialBatch: deps.initialBatch }),
-		sessionId: randomUUID(),
+		sessionId: deps.initialBatch?.sessionId ?? randomUUID(),
 		tenant,
 		targetId,
 		marketId: `prediction-market:polymarket:${assignment.conditionId}`,

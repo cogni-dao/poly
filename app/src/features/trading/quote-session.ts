@@ -267,7 +267,12 @@ export interface QuoteSessionDeps {
 	readonly decisionWriter: DecisionRowWriter;
 	readonly venue: QuoteVenuePort;
 	/** One immutable authorization shared by all legs of the first batch. */
-	readonly initialBatch?: { allowsDispatch(): boolean };
+	readonly initialBatch?: {
+		allowsDispatch(): boolean;
+		sessionId?: string;
+		committed?: Promise<boolean>;
+		onAccepted?(): Promise<boolean>;
+	};
 	/**
 	 * MODE_FIXED_PER_SESSION (task.1791071082) — the venue `venue` dispatches
 	 * to, resolved once when the lane started and stamped on every ledger and
@@ -2306,6 +2311,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		trigger: QuoteTrigger,
 		mergedWakes: number,
 	): Promise<void> {
+		// Read the book and account after the admission write, never price
+		// against a frame captured before the wait.
+		if (firstBatch === "pending" && deps.initialBatch?.committed) {
+			const committed = await deps.initialBatch.committed;
+			if (stopping) return;
+			if (!committed) {
+				stopping = true;
+				cancelInterval(resyncTimer);
+				pending = null;
+				setState("stopped", { reason: "first_batch_not_committed" });
+				return;
+			}
+		}
 		const startMs = deps.now();
 		const timing: EvaluationTiming = {
 			placementFailed: false,
@@ -2562,6 +2580,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						result.status === "fulfilled" && result.value === "accepted",
 				)
 			) {
+				// Fail closed even if the callback rejects. The normal evaluation
+				// failure handler withdraws the orders and resynchronizes.
+				firstBatch = "uncertain";
+				if (initial.onAccepted && !(await initial.onAccepted()))
+					throw new Error("first_batch_not_committed");
 				firstBatch = "accepted";
 			} else {
 				stopping = true;

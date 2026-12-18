@@ -83,7 +83,11 @@ function decision(
 
 function harness(options: {
 	decide: (input: QuoteDecisionInput) => QuoteDecision;
-	initialBatch?: { allowsDispatch(): boolean };
+	initialBatch?: {
+		allowsDispatch(): boolean;
+		committed?: Promise<boolean>;
+		onAccepted?(): Promise<boolean>;
+	};
 	placeFailureToken?: string;
 	beforeDispatch?: (token: string) => void;
 	openRows?: OpenOrderRow[];
@@ -425,6 +429,30 @@ function harness(options: {
 }
 
 describe("quote session", () => {
+	it("requires a committed first batch and blocks another wake on failed acceptance", async () => {
+		for (const committed of [false, true]) {
+			let calls = 0;
+			const h = harness({
+				initialBatch: {
+					allowsDispatch: () => true,
+					committed: Promise.resolve(committed),
+					onAccepted: async () => {
+						calls++;
+						return false;
+					},
+				},
+				decide: () =>
+					decision({ signature: "first", orders: [quote(A, 0.47)] }),
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(calls).toBe(committed ? 1 : 0);
+			expect(h.intents).toHaveLength(committed ? 1 : 0);
+			await h.session.stop();
+		}
+	});
+
 	it("permits both initial legs and ordinary quoting after acceptance", async () => {
 		let checks = 0;
 		let replace = false;
@@ -479,8 +507,15 @@ describe("quote session", () => {
 	});
 
 	it("blocks further placements when an initial leg has an uncertain outcome", async () => {
+		let accepted = false;
 		const h = harness({
-			initialBatch: { allowsDispatch: () => true },
+			initialBatch: {
+				allowsDispatch: () => true,
+				onAccepted: async () => {
+					accepted = true;
+					return true;
+				},
+			},
 			placeFailureToken: B,
 			decide: () =>
 				decision({
@@ -490,6 +525,7 @@ describe("quote session", () => {
 		});
 		await h.session.idle();
 		expect(h.session.state()).toBe("blocked");
+		expect(accepted).toBe(false);
 		h.tick(10_000);
 		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 		await h.session.idle();

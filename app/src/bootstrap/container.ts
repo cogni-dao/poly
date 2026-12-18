@@ -3042,11 +3042,13 @@ function createContainer(): Container {
 					{ startMakerControlRuntime },
 					{ createMakerControlStore },
 					{ pruneExpiredMakerState },
+					{ makerEntryWriter },
 					{ MarketMakerControlPolicySchema },
 				] = await Promise.all([
 					import("@/features/algorithms/market-maker/runtime"),
 					import("@/features/algorithms/market-maker/runtime"),
 					import("@/adapters/server/maker-runtime-retention"),
+					import("@/adapters/server/maker-entry"),
 					import("@cogni/poly-node-contracts"),
 				]);
 				if (!current()) return;
@@ -3235,7 +3237,14 @@ function createContainer(): Container {
 							if (market) await gammaMetadata.record([market]);
 							return market;
 						};
+						const scope = laneModule.makerEntryScope(control, laneVenue);
 						const laneHandle = laneModule.startMarketMakerLane({
+							entryJournal: {
+								scope,
+								buildSha: revision,
+								revision: () => controlRuntime.revision(billingAccountId),
+								write: makerEntryWriter(serviceDb, scope),
+							},
 							lane: { ...resolvedLane, createdByUserId },
 							isCurrent: current,
 							captureExecution: () => controlRuntime.capture(billingAccountId),

@@ -84,6 +84,12 @@ export type {
 	GovernanceStatusPort,
 	UpcomingRun,
 } from "./governance-status.port";
+export type {
+	AttestedGithubBindingEvidence,
+	GithubBindingOwner,
+	IdentityBindingRepositoryPort,
+	IdentityBindingTransactionPort,
+} from "./identity-binding.port";
 // LlmError types re-exported for adapters (adapters can only import from ports)
 // Features should import directly from @/core
 export {
@@ -108,6 +114,11 @@ export {
 	normalizeErrorToExecutionCode,
 } from "./llm.port";
 export type {
+	MakerEntry,
+	MakerEntryScope,
+	WriteMakerEntry,
+} from "./maker-entry.port";
+export type {
 	MarketOutcomeKind,
 	MarketOutcomesPort,
 	MarketOutcomeUpsertInput,
@@ -128,12 +139,6 @@ export type {
 	TemplateQueryResult,
 	TemplateSummary,
 } from "./metrics-query.port";
-export type {
-	AttestedGithubBindingEvidence,
-	GithubBindingOwner,
-	IdentityBindingRepositoryPort,
-	IdentityBindingTransactionPort,
-} from "./identity-binding.port";
 export type { ModelCatalogPort } from "./model-catalog.port";
 export type {
 	ModelOption,
@@ -142,16 +147,17 @@ export type {
 } from "./model-provider.port";
 export type { ModelProviderResolverPort } from "./model-provider-resolver.port";
 export type {
+	AdminSession,
+	AiPermissionChange,
+	AiPermissionTarget,
+	NodeAdminPort,
+} from "./node-admin.port";
+export type {
 	OnChainVerifier,
 	VerificationResult,
 	VerificationStatus,
 } from "./onchain-verifier.port";
 export type { OperatorWalletPort } from "./operator-wallet.port";
-export type {
-	PolyWalletResetConnection,
-	PolyWalletResetState,
-	PolyWalletResetStatePort,
-} from "./poly-wallet-reset.port";
 export {
 	type CreatePaymentAttemptParams,
 	isPaymentAttemptNotFoundPortError,
@@ -167,6 +173,11 @@ export {
 	type PaymentErrorCode,
 	TxHashAlreadyBoundPortError,
 } from "./payment-attempt.port";
+export type {
+	PolyWalletResetConnection,
+	PolyWalletResetState,
+	PolyWalletResetStatePort,
+} from "./poly-wallet-reset.port";
 export type {
 	ProviderFundingContext,
 	ProviderFundingOutcome,
@@ -224,9 +235,3 @@ export type {
 	TreasurySettlementOutcome,
 	TreasurySettlementPort,
 } from "./treasury-settlement.port";
-export type {
-	AdminSession,
-	AiPermissionChange,
-	AiPermissionTarget,
-	NodeAdminPort,
-} from "./node-admin.port";

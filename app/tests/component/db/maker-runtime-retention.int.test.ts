@@ -3,8 +3,10 @@
 
 import { randomUUID } from "node:crypto";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
+import { verifyMakerEntryWriter } from "@tests/ports/harness/maker-entry.port.harness";
 import { sql } from "drizzle-orm";
 import { expect, it } from "vitest";
+import { makerEntryWriter } from "@/adapters/server/maker-entry";
 import { pruneExpiredMakerState } from "@/adapters/server/maker-runtime-retention";
 
 it("bounds recovery expiry and preserves unexpired and foreign state", async () => {
@@ -30,6 +32,30 @@ it("bounds recovery expiry and preserves unexpired and foreign state", async () 
 	} finally {
 		await db.execute(
 			sql`delete from poly_maker_runtime_state where billing_account_id=${id}`,
+		);
+	}
+});
+
+it("commits first admission once and refuses stale or spent entries", async () => {
+	const db = getSeedDb();
+	const id = randomUUID();
+	const scope = {
+		billingAccountId: id,
+		algorithmId: "poly.market-maker.two-sided",
+		environment: "local",
+		configHash: "config",
+		plannerDigest: "planner",
+	};
+	try {
+		await db.execute(sql`insert into poly_algorithm_controls (billing_account_id,environment,algorithm_id,desired_enabled,revision,risk_start,config)
+ values (${id},'local',${scope.algorithmId},1,1,now(),'{}')`);
+		await verifyMakerEntryWriter(makerEntryWriter(db, scope));
+	} finally {
+		await db.execute(
+			sql`delete from poly_maker_runtime_state where billing_account_id=${id}`,
+		);
+		await db.execute(
+			sql`delete from poly_algorithm_controls where billing_account_id=${id}`,
 		);
 	}
 });
