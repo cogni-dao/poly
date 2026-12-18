@@ -680,6 +680,7 @@ def test_prior_boot_id_stays_404_when_simulator_files_survived(client, monkeypat
 
 def test_started_empty_reflects_prior_simulator_files(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "_FIRST_START_EMPTY", {})
     fresh = server.Sidecar("fresh-account", STARTING_BALANCE_USDC)
     fresh.start()
     try:
@@ -694,6 +695,43 @@ def test_started_empty_reflects_prior_simulator_files(tmp_path, monkeypatch):
         assert survivor.started_empty is False
     finally:
         survivor.stop()
+
+
+def test_started_empty_survives_a_failed_first_start(tmp_path, monkeypatch):
+    """bug.5201 review: a first start that fails after the engine wrote its
+    files must not make the retry treat this boot's account as a survivor."""
+    monkeypatch.setattr(server, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "_FIRST_START_EMPTY", {})
+    first = server.Sidecar("retry-account", STARTING_BALANCE_USDC)
+    real_thread = server.threading.Thread
+
+    def failing_thread(*args, **kwargs):
+        (tmp_path / first.account_key).mkdir(exist_ok=True)
+        (tmp_path / first.account_key / "paper.db").write_text("this boot")
+        raise TimeoutError("deadline")
+
+    monkeypatch.setattr(server.threading, "Thread", failing_thread)
+    with pytest.raises(TimeoutError):
+        first.start()
+    monkeypatch.setattr(server.threading, "Thread", real_thread)
+    retry = server.Sidecar("retry-account", STARTING_BALANCE_USDC)
+    retry.start()
+    try:
+        assert any((tmp_path / retry.account_key).iterdir())
+        assert retry.started_empty is True
+        prior = "0123456789ab" if server.BOOT_ID != "0123456789ab" else "ba9876543210"
+        err = server._missing_order(f"{retry.account_key}-{prior}-7", retry.account_key, retry.started_empty)
+        assert err.status_code == 410
+    finally:
+        retry.stop()
+
+
+def test_prior_boot_rejects_non_ascii_digits_and_trailing_text():
+    key = server._account_key(ACCOUNT_ID)
+    prior = "0123456789ab" if server.BOOT_ID != "0123456789ab" else "ba9876543210"
+    assert server._prior_boot(f"{key}-{prior}-7", key) == prior
+    for bad in (f"{key}-{prior}-\u0667", f"{key}-{prior}\n-7", f"{key}-{prior}-7\n"):
+        assert server._prior_boot(bad, key) is None, repr(bad)
 
 
 def test_lock_serializes_engine_calls(client):

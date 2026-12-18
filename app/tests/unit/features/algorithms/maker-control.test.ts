@@ -785,6 +785,24 @@ describe("maker recovery", () => {
 		);
 		expect(settled.phases).toContain("terminal_simulator_lost");
 		expect(settled.phases).not.toContain("read_unconfirmed");
+		const incoherentRow = { ...paperRow, attributes: { size_usdc: 4.95, filled_size_usdc: 1 }, executed_shares: 0 };
+		const incoherentUpdate = vi.fn();
+		const incoherentReport = vi.fn();
+		expect(
+			await recoverMakerOrders({
+				ledger: {
+					listMakerRecoveryPage: vi.fn().mockResolvedValue([incoherentRow]),
+					updateStatus: incoherentUpdate,
+				} as never,
+				billingAccountId: "account",
+				mode: "paper",
+				report: incoherentReport,
+				cancel: vi.fn(async () => ({ status: "not_found", simulatorLost: lost }) as never),
+				read: vi.fn(async () => ({ status: "not_found", simulatorLost: lost }) as never),
+			}),
+		).toBe(false);
+		expect(incoherentUpdate).not.toHaveBeenCalled();
+		expect(incoherentReport.mock.calls.map(([f]) => f.phase)).toContain("read_unconfirmed");
 		for (const [mode, read] of [
 			["live", { status: "not_found", simulatorLost: lost }],
 			["paper", { status: "not_found" }],

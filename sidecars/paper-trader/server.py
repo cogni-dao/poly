@@ -131,7 +131,13 @@ def _to_upstream_int(external_id: str, account_key: str) -> Optional[int]:
         return None
 
 
-_BOOT_ID_SHAPE = re.compile(r"^[0-9a-f]{12}$")
+_BOOT_ID_SHAPE = re.compile(r"[0-9a-f]{12}")
+_UPSTREAM_ID_SHAPE = re.compile(r"[0-9]+")
+
+# bug.5201: whether this process found no simulator files for an account on
+# its FIRST start attempt. Decided once per account per process: a failed
+# start leaves files behind that a retry must not mistake for a prior boot's.
+_FIRST_START_EMPTY: dict[str, bool] = {}
 
 
 def _prior_boot(external_id: str, account_key: str) -> Optional[str]:
@@ -145,7 +151,11 @@ def _prior_boot(external_id: str, account_key: str) -> Optional[str]:
     if len(parts) != 2:
         return None
     boot, raw = parts
-    if boot == BOOT_ID or not _BOOT_ID_SHAPE.match(boot) or not raw.isdigit():
+    if (
+        boot == BOOT_ID
+        or not _BOOT_ID_SHAPE.fullmatch(boot)
+        or not _UPSTREAM_ID_SHAPE.fullmatch(raw)
+    ):
         return None
     return boot
 
@@ -551,7 +561,10 @@ class Sidecar:
         self._stop.clear()
 
         account_dir = DATA_DIR / self.account_key
-        self.started_empty = not account_dir.exists() or not any(account_dir.iterdir())
+        self.started_empty = _FIRST_START_EMPTY.setdefault(
+            self.account_key,
+            not account_dir.exists() or not any(account_dir.iterdir()),
+        )
         try:
             options = {"deadline": deadline} if deadline is not None else {}
             self.engine = Engine(data_dir=account_dir, **options)
