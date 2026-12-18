@@ -1256,10 +1256,21 @@ describe("maker recovery", () => {
 			expect.objectContaining({
 				phase: "read_unconfirmed",
 				cancel_status: "not_canceled",
+				cancel_reason_code: "not_found_or_matched",
 				read_kind: "error",
-				read_error: expect.stringContaining("http_status=400"),
+				read_error_code: "http_4xx",
 			}),
 		);
+		// Raw venue and error text never reaches logs.
+		expect(JSON.stringify(report.mock.calls)).not.toMatch(
+			/http_status=400|can't be found/,
+		);
+		expect(report).toHaveBeenCalledWith({
+			phase: "recovery_pass",
+			outcome: "incomplete",
+			rows: 1,
+			unresolved: 1,
+		});
 
 		// An outage or rate limit never settles, even with an empty list.
 		for (const status of [429, 503]) {

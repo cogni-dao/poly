@@ -32,6 +32,30 @@ function extractConditionId(row: Pick<LedgerRow, "attributes">): string | null {
 	return null;
 }
 
+/** Stable codes only; raw venue and error text never reaches logs. */
+function readErrorCode(message: string | undefined): string {
+	if (!message) return "none";
+	if (/http_status=429/.test(message)) return "http_429";
+	if (/http_status=4\d\d/.test(message)) return "http_4xx";
+	if (/http_status=5\d\d/.test(message)) return "http_5xx";
+	if (/timeout|timed out|abort/i.test(message)) return "timeout";
+	if (message.includes("maker_stop_superseded")) return "superseded";
+	return "other";
+}
+
+function cancelReasonCode(reason: string): string {
+	return /not found|can't be found|cannot be found|matched|already/i.test(reason)
+		? "not_found_or_matched"
+		: "other";
+}
+
+const UNRESOLVED_PHASES = new Set([
+	"missing_order_id",
+	"order_identity_mismatch",
+	"read_unconfirmed",
+	"recovery_failed",
+]);
+
 /** Process at most one page per pass; only exact venue identities may be canceled. */
 export async function recoverMakerOrders(deps: {
 	ledger: OrderLedger;
@@ -60,6 +84,11 @@ export async function recoverMakerOrders(deps: {
 }): Promise<boolean> {
 	if (!deps.ledger.listMakerRecoveryPage)
 		throw new Error("maker_recovery_unavailable");
+	let unresolved = 0;
+	const report = (fields: Record<string, unknown>) => {
+		if (UNRESOLVED_PHASES.has(String(fields.phase))) unresolved++;
+		deps.report(fields);
+	};
 	const scan = deps.scan ?? { complete: true };
 	let after = scan.after;
 	let complete = scan.complete;
@@ -122,7 +151,7 @@ export async function recoverMakerOrders(deps: {
 					reason: "quote_session_stopped",
 					hot: true,
 				});
-				deps.report({
+				report({
 					phase: "terminal_trade_history",
 					order_id: opts.orderId,
 					venue_status: "filled",
@@ -153,7 +182,7 @@ export async function recoverMakerOrders(deps: {
 				reason: "quote_session_stopped",
 				hot: true,
 			});
-			deps.report({
+			report({
 				phase: "terminal_trade_history",
 				order_id: opts.orderId,
 				venue_status: "canceled",
@@ -181,7 +210,7 @@ export async function recoverMakerOrders(deps: {
 					if (!row) return;
 					if (!row.order_id) {
 						complete = false;
-						deps.report({
+						report({
 							phase: "missing_order_id",
 							client_order_id: row.client_order_id,
 						});
@@ -203,7 +232,7 @@ export async function recoverMakerOrders(deps: {
 						let outcome: CancelOrderOutcome | null = null;
 						if (!cancelProven) {
 							outcome = await deps.cancel(row.order_id).catch(() => {
-								deps.report({ phase: "cancel_failed", order_id: row.order_id });
+								report({ phase: "cancel_failed", order_id: row.order_id });
 								return null;
 							});
 							if (outcome?.status === "canceled") {
@@ -235,7 +264,7 @@ export async function recoverMakerOrders(deps: {
 							result.found.order_id !== row.order_id
 						) {
 							complete = false;
-							deps.report({
+							report({
 								phase: "order_identity_mismatch",
 								order_id: row.order_id,
 							});
@@ -273,14 +302,14 @@ export async function recoverMakerOrders(deps: {
 							if (resolved === "resolved") continue;
 							if (!cancelProven || (result && "found" in result))
 								complete = false;
-							deps.report({
+							report({
 								phase: cancelProven
 									? "cancel_ack_verified"
 									: "read_unconfirmed",
 								order_id: row.order_id,
 								cancel_status: outcome?.status ?? null,
 								...(outcome?.status === "not_canceled"
-									? { cancel_reason: outcome.reason.slice(0, 160) }
+									? { cancel_reason_code: cancelReasonCode(outcome.reason) }
 									: {}),
 								read_kind:
 									result === null
@@ -290,12 +319,12 @@ export async function recoverMakerOrders(deps: {
 										: "found" in result
 											? `found:${result.found.status}`
 											: "not_found",
-								...(readError ? { read_error: readError } : {}),
+								read_error_code: readErrorCode(readError),
 							});
 							continue;
 						}
 						const receipt = result.found;
-						deps.report({
+						report({
 							phase: "terminal_read",
 							order_id: row.order_id,
 							venue_status: receipt.status,
@@ -346,11 +375,21 @@ export async function recoverMakerOrders(deps: {
 						});
 					} catch {
 						complete = false;
-						deps.report({ phase: "recovery_failed", order_id: row.order_id });
+						report({ phase: "recovery_failed", order_id: row.order_id });
 					}
 				}
 			}),
 		);
+		// One terminal outcome per pass, so a stuck account is visible as such.
+		const finish = (done: boolean): boolean => {
+			report({
+				phase: "recovery_pass",
+				outcome: done ? "complete" : "incomplete",
+				rows: rows.length,
+				unresolved,
+			});
+			return done;
+		};
 		if (rows.length < 100) {
 			delete scan.after;
 			delete scan.afterHasOrderId;
@@ -358,11 +397,11 @@ export async function recoverMakerOrders(deps: {
 				scan.proof = true;
 				delete scan.needsProof;
 				scan.complete = true;
-				return false;
+				return finish(false);
 			}
 			delete scan.proof;
 			scan.complete = true;
-			return complete;
+			return finish(complete);
 		}
 		after = rows[rows.length - 1]?.client_order_id;
 		if (!after) throw new Error("maker_recovery_cursor_missing");
@@ -370,6 +409,6 @@ export async function recoverMakerOrders(deps: {
 		if (!scan.proof) scan.needsProof = true;
 		scan.afterHasOrderId = Boolean(rows[rows.length - 1]?.order_id);
 		scan.complete = complete;
-		return false;
+		return finish(false);
 	}
 }
