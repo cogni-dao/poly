@@ -1113,6 +1113,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let executionEnabled = false;
 	let riskClear = false;
 	let latestRiskReading: MarketMakerRiskReading | null = null;
+	// bumps on every execution change, so a risk read begun before it is discarded
+	let riskEpoch = 0;
+	let riskInFlight: { epoch: number; read: Promise<boolean> } | null = null;
 	let riskStopReason: string | null = null;
 	let scanEpoch = 0;
 	const monotonicNow = deps.monotonicNow ?? (() => performance.now());
@@ -2559,10 +2562,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			return false;
 		}
 		let reading: MarketMakerRiskReading;
+		const epoch = riskEpoch;
 		try {
 			if (!deps.readRisk) throw new Error("risk_reader_missing");
 			reading = await deps.readRisk();
 		} catch (error) {
+			// A failed read from an older execution epoch counts toward nothing.
+			if (epoch !== riskEpoch) return false;
 			riskClear = false;
 			latestRiskReading = null;
 			riskFailures += 1;
@@ -2588,6 +2594,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			}
 			return false;
 		}
+		// bug.5180: a read begun before an execution change grants nothing,
+		// sizes nothing and resumes nothing.
+		if (epoch !== riskEpoch) return false;
 		latestRiskReading = reading;
 		riskFailures = 0;
 		riskFailedAtMs.clear();
@@ -2662,6 +2671,19 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 	}
 
+	/** One exposure read per execution epoch at a time; enable and tick share it. */
+	function freshRisk(): Promise<boolean> {
+		if (riskInFlight?.epoch === riskEpoch) return riskInFlight.read;
+		const flight = { epoch: riskEpoch, read: riskAllowsAdmission() };
+		riskInFlight = flight;
+		void flight.read
+			.catch(() => {})
+			.finally(() => {
+				if (riskInFlight === flight) riskInFlight = null;
+			});
+		return flight.read;
+	}
+
 	/** One interval: finals first, then free slots. Always reschedules while live. */
 	async function tick(initialRiskRead = false): Promise<void> {
 		timer = null;
@@ -2704,7 +2726,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (session.overChecks >= 2) over.push(conditionId);
 			}
 			await Promise.all(over.map((conditionId) => finish(conditionId)));
-			if (!initialRiskRead) riskClear = await riskAllowsAdmission();
+			// bug.5180: an Off observer keeps witnessing but reads no exposure.
+			if (!executionEnabled) {
+				riskClear = false;
+				latestRiskReading = null;
+			} else if (!initialRiskRead) {
+				const epoch = riskEpoch;
+				const clear = await freshRisk();
+				if (epoch === riskEpoch) riskClear = clear;
+			}
 			await fill();
 		} catch (error) {
 			riskClear = false;
@@ -2906,6 +2936,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		recoveryMarkets,
 		async setExecution(enabled: boolean) {
 			executionEnabled = enabled;
+			riskEpoch++;
+			// No clearance survives a change: enable must read exposure fresh.
+			riskClear = false;
+			latestRiskReading = null;
+			if (!enabled) riskFailures = 0;
+			if (!restoring && enabled) {
+				const epoch = riskEpoch;
+				// A failed read fails closed; enable itself never throws on it.
+				const clear = await freshRisk().catch(() => false);
+				if (epoch === riskEpoch && executionEnabled && live())
+					riskClear = clear;
+			}
 			if (restoring) {
 				await recoveryReady;
 				if (!live()) return;
