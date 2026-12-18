@@ -287,6 +287,7 @@ export interface QuoteSessionDeps {
 		OrderLedger,
 		| "forTenant"
 		| "findOpenForMakerMarket"
+		| "findPendingFillMarkers"
 		| "isMakerOrderSettled"
 		| "insertQuotePending"
 		| "markOrderId"
@@ -913,7 +914,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	 * come from the venue's matched quantity (bounded by the quote size); cost is
 	 * the validated order limit, the conservative BUY bound. Never ledger-settled.
 	 */
-	function noteProvisionalFill(target: CancelTarget, error: unknown): number {
+	function noteProvisionalFill(
+		target: CancelTarget,
+		error: unknown,
+	): { matched: number; price: number | null } {
 		const hint = error as { matchedShares?: unknown; limitPrice?: unknown };
 		const matched =
 			typeof hint.matchedShares === "number" &&
@@ -921,11 +925,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			hint.matchedShares > 0
 				? hint.matchedShares
 				: 0;
-		if (matched === 0) return 0;
+		if (matched === 0) return { matched: 0, price: null };
 		const priceOf = (v: unknown): number | null =>
 			typeof v === "number" && Number.isFinite(v) && v > 0 && v < 1 ? v : null;
 		const price = priceOf(hint.limitPrice) ?? priceOf(target.limitPrice);
-		if (price === null) return matched;
+		if (price === null) return { matched, price: null };
 		const shares =
 			target.shares !== undefined && target.shares > 0
 				? Math.min(matched, target.shares)
@@ -943,7 +947,23 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			},
 			"cancel_read",
 		);
-		return matched;
+		return { matched, price };
+	}
+
+	/** bug.5167 — the durable marker for a provisional fill (raise-only in the ledger). */
+	function pendingMarker(provisional: {
+		matched: number;
+		price: number | null;
+	}) {
+		return provisional.matched > 0
+			? {
+					pending_fill: {
+						matched_shares: provisional.matched,
+						limit_price: provisional.price,
+						latest_at_ms: deps.now(),
+					},
+				}
+			: {};
 	}
 
 	/** The later of the trigger frame and the quote's own ack. */
@@ -1169,13 +1189,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				"confirmed_not_resting_pending_fill"
 			) {
 				release();
-				const provisionalShares = noteProvisionalFill(target, error);
+				const provisional = noteProvisionalFill(target, error);
+				const provisionalShares = provisional.matched;
 				// Release the open-row slot immediately; bug.5060 lets the upcoming
 				// authenticated fill/trade observation promote canceled -> filled/partial.
 				await timed(span, "ledgerMs", () =>
 					ledger.markCanceled({
 						client_order_id: target.clientOrderId,
 						reason,
+						...pendingMarker(provisional),
 					}),
 				);
 				const levelKey = target.level ?? 0;
@@ -1370,7 +1392,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (pendingSettlements.size === 0 || stopping) return;
 		for (const [key, entry] of [...pendingSettlements.entries()]) {
 			if (stopping) return;
-			if (entry.attempts >= 10) {
+			if (entry.attempts >= 10 && (entry.matchedShares ?? 0) > 0) {
+				// bug.5167: a known match is never abandoned; poll it slowly. The
+				// durable marker keeps the exposure across restart either way.
+				entry.attempts += 1;
+				if (entry.attempts % 10 !== 0) continue;
+			} else if (entry.attempts >= 10) {
 				pendingSettlements.delete(key);
 				abandonedSettlements += 1;
 				log.warn(
@@ -1386,7 +1413,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				);
 				continue;
 			}
-			entry.attempts += 1;
+			if (entry.attempts < 10) entry.attempts += 1;
 			try {
 				let tradesFallback = entry.kind === "not_found_live";
 				if (entry.kind === "fill_accounting_pending") {
@@ -1403,9 +1430,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						) {
 							throw error;
 						}
-						const shares = noteProvisionalFill(entry.target, error);
-						if (shares > (entry.matchedShares ?? 0)) {
-							entry.matchedShares = shares;
+						const provisional = noteProvisionalFill(entry.target, error);
+						if (provisional.matched > (entry.matchedShares ?? 0)) {
+							entry.matchedShares = provisional.matched;
+							await ledger.markCanceled({
+								client_order_id: entry.target.clientOrderId,
+								reason: entry.reason,
+								...pendingMarker(provisional),
+							});
 						}
 						tradesFallback = true;
 					}
@@ -1761,6 +1793,56 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		return rows;
 	}
 
+	/**
+	 * bug.5167 — restore matched-but-untraded orders from their durable marker so
+	 * a restarted or taking-over session counts them and keeps settling them.
+	 * The pause clock restarts from the original observation, not from now.
+	 */
+	async function rehydratePendingFills(): Promise<void> {
+		if (!deps.ledger.findPendingFillMarkers || !deps.executionMode) return;
+		const markers = await ledgerOp("find_pending_fill_markers", () =>
+			// biome-ignore lint/style/noNonNullAssertion: guarded above
+			deps.ledger.findPendingFillMarkers!({
+				billing_account_id: deps.tenant.billing_account_id,
+				created_by_user_id: deps.tenant.created_by_user_id,
+				target_id: deps.targetId,
+				market_id: deps.marketId,
+				mode: deps.executionMode as LedgerMode,
+			}),
+		);
+		for (const m of markers) {
+			if (!deps.tokenIds.includes(m.token_id)) continue;
+			const known = fills.get(m.client_order_id);
+			if (!known || known.shares < m.matched_shares) {
+				fillEpoch += 1;
+				fills.set(m.client_order_id, {
+					clientOrderId: m.client_order_id,
+					tokenId: m.token_id,
+					shares: m.matched_shares,
+					costUsdc: m.matched_shares * (m.limit_price ?? 1),
+					observedAtMs: m.latest_at_ms,
+					recordedAtMs: null,
+				});
+			}
+			if (!pendingSettlements.has(m.client_order_id)) {
+				pendingSettlements.set(m.client_order_id, {
+					target: {
+						orderId: m.order_id,
+						clientOrderId: m.client_order_id,
+						tokenId: m.token_id,
+						createdAtMs: m.created_at_ms,
+					},
+					reason: "quote_session_stopped",
+					kind: "fill_accounting_pending",
+					knownMatchedPendingFill: true,
+					matchedShares: m.matched_shares,
+					enqueuedAtMs: deps.now(),
+					attempts: 0,
+				});
+			}
+		}
+	}
+
 	/** Recheck each retained identity and receipt before the first plan. */
 	async function synchronize(): Promise<void> {
 		setState("synchronizing");
@@ -1947,6 +2029,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				if (deps.refreshAccount) fills.clear();
 			}
 		}
+		await rehydratePendingFills();
 		owned = adopted;
 		needsSync = false;
 		log.info(
@@ -2737,6 +2820,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			}
 		}
 		for (const [key, fill] of fills) {
+			// bug.5167: a fill whose order still awaits trade accounting stays.
+			if ((pendingSettlements.get(key)?.matchedShares ?? 0) > 0) continue;
 			if (nowMs - fill.observedAtMs > fillMemoryMs) fills.delete(key);
 		}
 		throwEagerFailure();

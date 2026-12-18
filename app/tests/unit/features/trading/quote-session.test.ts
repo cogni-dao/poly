@@ -120,6 +120,8 @@ function harness(options: {
 		fillPrice: number | null;
 		tradeIds: readonly string[];
 	}>;
+	/** bug.5167 — durable pending-fill markers the ledger returns at sync. */
+	pendingMarkers?: Array<Record<string, unknown>>;
 	/** markOrderId rejects this many times before it succeeds. */
 	markOrderIdFailures?: number;
 	failPlace?: boolean;
@@ -264,6 +266,9 @@ function harness(options: {
 			? { isMakerOrderSettled: options.isMakerOrderSettled }
 			: {}),
 		forTenant: () => tenant,
+		...(options.pendingMarkers
+			? { findPendingFillMarkers: async () => options.pendingMarkers }
+			: {}),
 		insertQuotePending,
 		markOrderId: async (params: { receipt: OrderReceipt }) => {
 			clock += delays.mark;
@@ -298,6 +303,7 @@ function harness(options: {
 			reason: string;
 			confirmed_cancel?: { order_id: string; observed_at: string };
 			maker_cancel_ack?: Record<string, unknown>;
+			pending_fill?: Record<string, unknown>;
 		}) => {
 			clock += delays.cancelMark;
 			markCanceledCalls.push(params);
@@ -3273,6 +3279,120 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		expect(last?.ownFills).toEqual([
 			expect.objectContaining({ tokenId: A, shares: 5 }),
 		]);
+		await h.session.stop();
+	});
+
+	it("keeps a matched floor past fill memory and retry exhaustion, with a durable marker (bug.5167)", async () => {
+		let call = 0;
+		const plans = [
+			decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			decision({
+				signature: "s2",
+				orders: [],
+				cancellations: [{ orderId: "ord-1", tokenId: A, reason: "replace" }],
+			}),
+		];
+		const h = harness({
+			executionMode: "live",
+			decide: () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision,
+			cancelOutcomes: {
+				"ord-1": {
+					status: "not_canceled",
+					reason: "matched orders can't be canceled",
+				},
+			},
+			getOrder: async () => {
+				throw Object.assign(new Error("no trades"), {
+					code: "fill_accounting_pending",
+					matchedShares: 5,
+					limitPrice: 0.47,
+				});
+			},
+			getOrderFillsFromTrades: async (orderId) => ({
+				orderId,
+				filledShares: 0,
+				filledUsdc: 0,
+				fillPrice: null,
+				tradeIds: [],
+			}),
+		});
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		// The pending transition and the marker are one ledger write.
+		expect(h.markCanceledCalls[0]).toMatchObject({
+			pending_fill: { matched_shares: 5, limit_price: 0.47 },
+		});
+		for (let i = 0; i < 14; i += 1) {
+			h.tick(15_000);
+			h.fireTimer();
+			await flush();
+			await h.session.idle();
+		}
+		// > 3 minutes and > 10 polls later the floor is still protected.
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.inputs.at(-1)?.ownFills).toEqual([
+			expect.objectContaining({ tokenId: A, shares: 5 }),
+		]);
+		expect(
+			h.lines.some((line) => line.phase === "pending_settlement_dropped"),
+		).toBe(false);
+		expect(h.updateStatusCalls).toHaveLength(0);
+		await h.session.stop();
+	});
+
+	it("rehydrates a matched-but-untraded order from its durable marker on a new session (bug.5167)", async () => {
+		const h = harness({
+			executionMode: "live",
+			decide: () => decision({ signature: "s1", orders: [] }),
+			pendingMarkers: [
+				{
+					client_order_id: "coid-old",
+					order_id: "ord-old",
+					token_id: A,
+					matched_shares: 4,
+					limit_price: 0.5,
+					latest_at_ms: 1_000,
+					first_at_ms: 500,
+					created_at_ms: 400,
+				},
+			],
+			getOrder: async () => {
+				throw Object.assign(new Error("no trades"), {
+					code: "fill_accounting_pending",
+					matchedShares: 4,
+					limitPrice: 0.5,
+				});
+			},
+			getOrderFillsFromTrades: async (orderId) => ({
+				orderId,
+				filledShares: 4,
+				filledUsdc: 1.8,
+				fillPrice: 0.45,
+				tradeIds: ["t-1"],
+			}),
+		});
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.inputs.at(-1)?.ownFills).toEqual([
+			expect.objectContaining({
+				tokenId: A,
+				shares: 4,
+				costUsdc: 2,
+				observedAtMs: 1_000,
+			}),
+		]);
+		// The restored order keeps settling from the tape.
+		h.fireTimer();
+		await flush();
+		await h.session.idle();
+		expect(h.updateStatusCalls[0]).toMatchObject({
+			order_id: "ord-old",
+			status: "filled",
+			total_shares: 4,
+		});
 		await h.session.stop();
 	});
 });
