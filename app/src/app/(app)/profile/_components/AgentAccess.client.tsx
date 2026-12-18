@@ -5,7 +5,7 @@
  * Module: `@app/(app)/profile/_components/AgentAccess.client`
  * Purpose: Client mount for the shared AgentAccessSection on the profile, with the person's own access routes.
  * Scope: Renders the shared section only. Decides nothing: the owner approves or turns Off an AI's `account:read` on their own account here.
- * Invariants: HUMAN_ROUTES_SESSION_ONLY, PROFILE_NEVER_SHOWS_NODE_ROWS, HUMAN_SURFACE_TOKENLESS (the link token is read from the fragment and removed at once).
+ * Invariants: SAME_DOOR (the page uses a session; the same routes take an owning agent's key, bug.0112), PROFILE_NEVER_SHOWS_NODE_ROWS, HUMAN_SURFACE_TOKENLESS (the link token is read from the fragment and removed at once).
  * Side-effects: IO (the section's fetches to the mine route)
  * Links: src/app/api/v1/agent-access/mine/route.ts
  * @internal

@@ -1518,7 +1518,7 @@ packages:
 
   '@cogni-dao/agent-grants@https://github.com/cogni-dao/node-template/releases/download/agent-grants-v0.15.1/cogni-dao-agent-grants-0.15.1.tgz':
     resolution: {integrity: sha512-6ua5vKK4E0lN8DIxHrSXouX4X+dA2CHNTmnBW7I3YqsBa9Qq64hQc2FhXvNXwvIg0NTYM+4ozKSlOEc4M9gTiQ==, tarball: https://github.com/cogni-dao/node-template/releases/download/agent-grants-v0.15.1/cogni-dao-agent-grants-0.15.1.tgz}
-    version: 0.15.0
+    version: 0.15.1
     peerDependencies:
       drizzle-orm: ^0.44.7
     peerDependenciesMeta:
