@@ -448,7 +448,7 @@ describe("bug.5199 waitingReason with 0 open orders", () => {
 				reason: "quoted",
 				terminal,
 			});
-			expect(stat?.waitingReason).toBe("unknown");
+			expect(stat?.waitingReason).toBeNull();
 		}
 	});
 

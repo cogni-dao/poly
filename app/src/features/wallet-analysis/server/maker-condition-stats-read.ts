@@ -449,12 +449,11 @@ export function buildMakerLatestDecisionsQuery(input: {
 	`;
 }
 
-export const MAKER_WAITING_REASON_UNKNOWN = "unknown" as const;
 
 /**
  * bug.5199: a placed decision's `quoted` is not a reason to wait. With 0 open
  * orders and a latest placed decision, show the newest terminal order reason
- * (only if it is not older than that decision), else `unknown`. Skipped/error
+ * (only if it is not older than that decision), else null (the UI renders unknown). Skipped/error
  * decisions keep their own reason; open orders keep the decision reason.
  */
 export function resolveWaitingReason(input: {
@@ -483,7 +482,7 @@ export function resolveWaitingReason(input: {
 	) {
 		return terminal;
 	}
-	return MAKER_WAITING_REASON_UNKNOWN;
+	return null;
 }
 
 /**
