@@ -16,8 +16,9 @@
  *   - REFUSAL_IS_A_TOOL_ERROR — past the budget the call throws with a message
  *     the model can read; the underlying tool is not invoked.
  *   - A_RUN_ENDS — a run that keeps calling tools after the budget is refused
- *     `grace` times and then aborted. On 2026-12-18 a free model made 209 tool
- *     calls in nine minutes on candidate-a and did not stop.
+ *     `grace` times and then aborted. On 2026-12-18 one run on a free model
+ *     made 207 tool calls over 10 minutes 38 seconds on candidate-a, longer
+ *     than the 10-minute tick it would run on.
  * Side-effects: none of its own.
  * Links: task.1791071039, hourly-decision-loop-postmortem
  * @internal

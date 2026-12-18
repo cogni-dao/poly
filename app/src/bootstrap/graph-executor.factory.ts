@@ -725,8 +725,8 @@ function composeScheduleTools(
         "This run already recorded one hypothesis. Record at most one in a tick; put anything else in your receipt."
       )
     : undefined;
-  // A_RUN_ENDS: one fuse for the whole run, the researcher's calls included. On candidate-a a free model made
-  // 209 tool calls in nine minutes and did not stop. The model is never told a number to manage.
+  // A_RUN_ENDS: one fuse for the whole run, the researcher's calls included. On candidate-a one free-model run
+  // made 207 tool calls over 10 min 38 s, longer than its tick. The model is never told a number to manage.
   const budget = autoresearch
     ? createRunToolBudget({
         max: AUTORESEARCH_RUN_TOOL_CALLS,
