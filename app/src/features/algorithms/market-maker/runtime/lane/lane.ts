@@ -1127,6 +1127,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 	>();
 	const witnesses = new Map<string, MakerEntry>();
+	// Keep the receipt on the existing bounded slot. Repeat it with the scan
+	// so a missing log interval cannot hide a successful admission.
+	const committedAt = new WeakMap<MakerEntry, number>();
 	const spent = new Map<string, number>();
 	const MAX_SPENT = 100_000;
 	let retentionOverflowUntil = 0;
@@ -1239,7 +1242,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			expiresAtMs: Math.max(startMs, endMs) + LIVE_LOOKBACK_MS,
 		};
 		witnesses.set(id, entry);
-		void journal.record(entry);
+		void journal.record(entry).then((ok) => {
+			if (ok) committedAt.set(entry, now());
+		});
 	}
 	const riskStatusFields = () => ({
 		risk_stopped: !riskClear,
@@ -1655,6 +1660,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 									revoke(conditionId, "spent");
 								return false;
 							}
+							committedAt.set(active, now());
 							witnesses.set(conditionId, active);
 							return true;
 						},
@@ -2144,6 +2150,22 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			{
 				event: EVENT_NAMES.POLY_MARKET_MAKER_RANK,
 				phase: "entry_scan",
+				build_sha: deps.entryJournal?.buildSha,
+				committed_entries: [...witnesses.values()].flatMap((entry) => {
+					const at = committedAt.get(entry);
+					return at === undefined
+						? []
+						: [
+								{
+									condition_id: entry.conditionId,
+									revision: entry.revision,
+									phase: entry.phase,
+									armed_at_ms: entry.armedAtMs,
+									entered_at_ms: entry.enteredAtMs,
+									committed_at_ms: at,
+								},
+							];
+				}),
 				candidates: markets.length,
 				eligible: ranked.length,
 				prepared: prepared.size,
