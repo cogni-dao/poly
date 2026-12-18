@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /** Runtime composition proof for the scheduled algorithm-evaluation graph. */
-import { EDO_HYPOTHESIZE_NAME } from "@cogni/ai-tools";
+import { EDO_HYPOTHESIZE_NAME, EDO_RECORD_OUTCOME_NAME } from "@cogni/ai-tools";
 import { POLY_ALGORITHM_EVALUATION_GRAPH_NAME } from "@cogni/poly-graphs";
 import { describe, expect, it } from "vitest";
 
@@ -31,7 +31,17 @@ describe("poly algorithm-evaluation runtime catalog", () => {
 		).toBe(true);
 	});
 
-	it("permits only read tools plus the one offered EDO learning write", () => {
+	it("grounds the program with the hub index and keeps the autoresearch duty", () => {
+		const entry =
+			POLY_NODE_LANGGRAPH_CATALOG[POLY_ALGORITHM_EVALUATION_GRAPH_NAME];
+		expect(entry?.sourceContextRequired).toBe(true);
+		expect(entry?.principal).toBe("node-ai");
+		expect(entry?.duty?.purpose).toBe("poly-algo-autoresearch");
+		expect(entry?.duty?.serves).toContain("goal-dao-profit");
+		expect(new Set(entry?.toolIds).size).toBe(entry?.toolIds.length);
+	});
+
+	it("permits only read tools plus the hypothesis and outcome writes", () => {
 		const contracts = new Map(
 			POLY_CORE_TOOL_BUNDLE.map((tool) => [tool.contract.name, tool.contract]),
 		);
@@ -40,9 +50,12 @@ describe("poly algorithm-evaluation runtime catalog", () => {
 		);
 
 		// Offered on purpose: the admin lock row for edo:write exists only while a graph offers it.
-		expect(stateChanges).toEqual([EDO_HYPOTHESIZE_NAME]);
+		expect(stateChanges).toEqual([
+			EDO_HYPOTHESIZE_NAME,
+			EDO_RECORD_OUTCOME_NAME,
+		]);
 		expect(POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS).not.toContain(
-			"core__work_item_transition",
+			"core__work_item_update",
 		);
 		expect(POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS).not.toContain(
 			"core__poly_place_trade",

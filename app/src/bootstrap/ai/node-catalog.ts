@@ -96,44 +96,48 @@ export const POLY_GOAL_KPI_READ_TOOL_IDS: readonly string[] = [
 ];
 
 /**
- * Algorithm evaluation uses only tools already bound by this node: the graph's own
- * knowledge/repo/time/EDO set plus the node-scoped goal KPI reads. Its only state
- * change is the typed EDO learning write; it has no operational mutation.
+ * Algorithm autoresearch: the graph's own read set and its two EDO learning writes, plus
+ * the node-scoped goal KPI reads. It has no trading, account, work-item or direct
+ * knowledge write.
  */
 export const POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS: readonly string[] = [
-  // core__edo_hypothesize requires the node lock `edo:write`. It stays OFFERED: the
-  // /admin AI-access page lists a lock row only for scopes a principal's graphs offer, so
-  // removing the tool hides the switch. Until the admin turns the row On, each run ends
-  // cleanly as agent_run.denied (designed; langgraph-graphs 0.14.0).
-  // core__repo_* fail inside the pod (`git -C /app ls-files`: not a git repository), so
-  // the graph reports a repository_unavailable gap instead.
-  ...POLY_ALGORITHM_EVALUATION_TOOL_IDS.filter((id) => !id.startsWith("core__repo_")),
-  ...POLY_GOAL_KPI_READ_TOOL_IDS,
+  // core__edo_hypothesize and core__edo_record_outcome require the node lock `edo:write`.
+  // They stay OFFERED: the /admin AI-access page lists a lock row only for scopes a
+  // principal's graphs offer, so removing them hides the switch. Until the admin turns
+  // the row On, each run ends cleanly as agent_run.denied (designed).
+  ...POLY_ALGORITHM_EVALUATION_TOOL_IDS,
+  ...POLY_GOAL_KPI_READ_TOOL_IDS.filter(
+    (id) => !(POLY_ALGORITHM_EVALUATION_TOOL_IDS as readonly string[]).includes(id)
+  ),
+  "core__metric_list",
 ];
 
 /** Stable recurring-job purpose; schedules carry it in `input._meta.purpose`. */
-export const POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE = "poly-algorithm-evaluation";
+export const POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE = "poly-algo-autoresearch";
 /** The task each recurring run receives (the program owns it, not the coordinator). */
 export const POLY_ALGORITHM_EVALUATION_DUTY_INSTRUCTION =
-  "Scheduled algorithm-evaluation run for the copy-trading goal. Follow your required sequence: quote the live KPIs from core__goal_progress, adopt open work-item evidence, rank the fidelity gap causes, and persist or reuse exactly one next experiment. No human will read this run live; finish with the typed report.";
+  "Scheduled autoresearch tick. Read your playbook and follow it: check what is new since the last recorded hypothesis or outcome, then discover, judge, uphold or scan. No human reads this run live.";
 
 /** Poly's own graphs. Factories are cast for the same reason as before: their emitted declaration is a deep inferred `CompiledStateGraph`. */
 const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
   [POLY_ALGORITHM_EVALUATION_GRAPH_NAME]: {
     displayName: "Poly Algorithm Evaluation",
     description:
-      "Scheduled fidelity and algorithm review: reads the goal KPIs and durable knowledge, ranks the gap causes, persists one learning and proposes one bounded next experiment; never trades or assigns policy",
+      "Algorithm autoresearch: reads maker KPIs, strategy, roadmap and work, delegates wide reading to a fast researcher, and records one falsifiable hypothesis or the outcome of a matured one; never trades or changes an algorithm",
     // The seeded internal principal (migration 0092): without one every scoped or
-    // non-read_only tool is denied, so the EDO learning write would never land.
+    // non-read_only tool is denied, so the EDO learning writes would never land.
     principal: "node-ai",
+    // Grounds the program with the hub governing index, so it loads its playbook and
+    // other guides on demand as skills.
+    sourceContextRequired: true,
     // The duty the Cogni coordinator may keep as a recurring job; `purpose` is the
     // stable schedule.input._meta.purpose it matches on.
     duty: {
       purpose: POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE,
       serves:
-        "goal-algorithm-improvement: faithful, profitable copy trading measured by flagship-delta-within10-7d beside flagship-pnl-7d",
+        "goal-dao-profit: Poly decides which maker improvement to build or test next, measured by maker-net-pnl-7d",
       neededWhen:
-        "goal-algorithm-improvement is active and any of its bound fidelity or P&L KPIs reads behind",
+        "goal-dao-profit is active and maker-net-pnl-7d reads behind, a recorded hypothesis has reached its evaluation time, or new maker or paper results have landed",
       instruction: POLY_ALGORITHM_EVALUATION_DUTY_INSTRUCTION,
     },
     toolIds: POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS,
