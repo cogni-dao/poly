@@ -168,6 +168,14 @@ function selectTree(paths: readonly string[]): SelectTree {
   return root;
 }
 
+function markLeaves(tree: SelectTree, prefix: string, matched: Set<string>) {
+  for (const [key, subtree] of tree) {
+    const path = prefix ? `${prefix}.${key}` : key;
+    if (subtree === null) matched.add(path);
+    else markLeaves(subtree, path, matched);
+  }
+}
+
 /** Keep only the selected paths. A list is projected item by item. */
 function project(
   value: unknown,
@@ -176,6 +184,8 @@ function project(
   matched: Set<string>
 ): unknown {
   if (Array.isArray(value)) {
+    // A path through a list that happens to be empty is still a valid path.
+    if (value.length === 0) markLeaves(tree, prefix, matched);
     return value.map((item) => project(item, tree, prefix, matched));
   }
   if (value === null || typeof value !== "object") return undefined;

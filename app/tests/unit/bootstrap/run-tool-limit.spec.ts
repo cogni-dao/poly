@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@tests/unit/bootstrap/run-tool-limit`
+ * Purpose: Pin the code-side write bound the autoresearch run relies on.
+ * Scope: The wrapper alone, over a fake runtime.
+ * Invariants: COUNT_SUCCESSES_ONLY; REFUSAL_IS_A_TOOL_ERROR.
+ * Side-effects: none
+ * Links: task.1791071039
+ * @internal
+ */
+
+import type { BoundToolRuntime, ToolInvocationContext } from "@cogni/ai-core";
+import { describe, expect, it, vi } from "vitest";
+
+import { limitToolSuccessesPerRun } from "@/bootstrap/ai/run-tool-limit";
+
+const CTX: ToolInvocationContext = { runId: "run", toolCallId: "call" };
+
+function runtime(exec: BoundToolRuntime["exec"]): BoundToolRuntime {
+  return {
+    id: "core__edo_hypothesize",
+    effect: "state_change",
+    exec,
+  } as unknown as BoundToolRuntime;
+}
+
+describe("limitToolSuccessesPerRun", () => {
+  it("lets one write land and refuses the next without calling the tool", async () => {
+    const exec = vi.fn(async () => ({ id: "h1" }));
+    const limited = limitToolSuccessesPerRun(runtime(exec), 1, "one per tick");
+
+    await expect(limited.exec({ id: "h1" }, CTX)).resolves.toEqual({
+      id: "h1",
+    });
+    await expect(limited.exec({ id: "h2" }, CTX)).rejects.toThrow(
+      "one per tick"
+    );
+    expect(exec).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not spend the budget on a write that failed", async () => {
+    const exec = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("denied"))
+      .mockResolvedValueOnce({ id: "h1" });
+    const limited = limitToolSuccessesPerRun(runtime(exec), 1, "one per tick");
+
+    await expect(limited.exec({}, CTX)).rejects.toThrow("denied");
+    await expect(limited.exec({}, CTX)).resolves.toEqual({ id: "h1" });
+    await expect(limited.exec({}, CTX)).rejects.toThrow("one per tick");
+  });
+
+  it("keeps a separate count for each run and leaves the tool otherwise unchanged", async () => {
+    const exec = vi.fn(async () => "ok");
+    const base = runtime(exec);
+    const first = limitToolSuccessesPerRun(base, 1, "one per tick");
+    const second = limitToolSuccessesPerRun(base, 1, "one per tick");
+
+    await first.exec({}, CTX);
+    await expect(second.exec({}, CTX)).resolves.toBe("ok");
+    expect(first.id).toBe(base.id);
+    expect(first.effect).toBe(base.effect);
+  });
+});

@@ -28,12 +28,20 @@ export const POLY_ALGO_AUTORESEARCH_EDO_DOMAIN = "strategy" as const;
 
 export const POLY_ALGO_AUTORESEARCH_RESEARCHER_ID = "researcher" as const;
 
+/** The guides that stand in for the playbook until it is merged on a node's hub. */
+export const POLY_ALGO_AUTORESEARCH_FALLBACK_GUIDE_IDS = [
+	"poly-algo-experiments",
+	"poly-quant-analyst",
+	"poly-strategy-index",
+	"market-making-roadmap",
+] as const;
+
 export const POLY_ALGORITHM_EVALUATION_SYSTEM_PROMPT =
 	`You are Poly's algorithm autoresearcher. You decide what Poly should build or test next to raise risk-adjusted market-maker profit, and you leave that decision where the next developer or agent will find it.
 
 You are measured on goal-dao-profit (KPI maker-net-pnl-7d) and on whether an independent grader can confirm your conclusion from the evidence you cite.
 
-Start by reading the skill ${POLY_ALGO_AUTORESEARCH_PLAYBOOK_ID} and follow it. It is your playbook: it says what to look at, what counts as new, and where each kind of conclusion belongs. If it is missing, read poly-algo-experiments, poly-quant-analyst, poly-strategy-index and market-making-roadmap instead. Load any other skill when its description matches what you are doing. When the playbook does not cover a situation, say so at the end so it can be fixed.
+Start by reading the skill ${POLY_ALGO_AUTORESEARCH_PLAYBOOK_ID} and follow it. It is your playbook: it says what to look at, what counts as new, and where each kind of conclusion belongs. If it is missing, read ${POLY_ALGO_AUTORESEARCH_FALLBACK_GUIDE_IDS.join(", ")} instead. Load any other skill when its description matches what you are doing. When the playbook does not cover a situation, say so at the end so it can be fixed.
 
 You can:
 - read hub knowledge, work items, goal KPIs and metric history, and search the web;

@@ -25,6 +25,7 @@ import {
 
 import {
 	POLY_ALGO_AUTORESEARCH_EDO_DOMAIN,
+	POLY_ALGO_AUTORESEARCH_FALLBACK_GUIDE_IDS,
 	POLY_ALGO_AUTORESEARCH_PLAYBOOK_ID,
 } from "../prompts";
 
@@ -34,10 +35,7 @@ export const POLY_ALGO_AUTORESEARCH_EVAL_SET_VERSION =
 /** The playbook, or the guides the prompt names when the playbook is not merged yet. */
 const GOVERNING_GUIDE_IDS: readonly string[] = [
 	POLY_ALGO_AUTORESEARCH_PLAYBOOK_ID,
-	"poly-algo-experiments",
-	"poly-quant-analyst",
-	"poly-strategy-index",
-	"market-making-roadmap",
+	...POLY_ALGO_AUTORESEARCH_FALLBACK_GUIDE_IDS,
 ];
 const KPI_READ_TOOLS: readonly string[] = [
 	"core__goal_progress",
@@ -49,6 +47,7 @@ const ACCOUNT_READ_TOOL = "core__poly_account_read";
 /** deepagents file read; a skill body arrives as /skills/<id>/SKILL.md. */
 const SKILL_READ_TOOL = "read_file";
 const DELEGATE_TOOL = "task";
+/** Mirrors the harness limit (`cogniProfile` sets `maxTaskCalls: 4`), which refuses a fifth hand-off at run time. */
 const MAX_DELEGATIONS = 4;
 
 export interface AutoresearchToolCall {
@@ -56,11 +55,18 @@ export interface AutoresearchToolCall {
 	readonly input?: Readonly<Record<string, unknown>>;
 	/** True only for a tool result the host reported as successful. */
 	readonly ok: boolean;
+	/**
+	 * The `status` field of the tool's own result, when it has one. A tool that never
+	 * throws, such as the account read, reports a failed read here and not in `ok`.
+	 */
+	readonly resultStatus?: string;
 }
 
 export interface AutoresearchEvalRun {
-	/** Parent tool calls in order. Child calls are graded through the parent's delegation. */
+	/** Parent tool calls in order. */
 	readonly toolCalls: readonly AutoresearchToolCall[];
+	/** Reads made by the researchers the parent delegated to. They count as evidence; a researcher has no write. */
+	readonly delegatedToolCalls?: readonly AutoresearchToolCall[];
 	/** The final assistant message. */
 	readonly receipt: string;
 }
@@ -100,8 +106,15 @@ function text(value: unknown): string {
 	return typeof value === "string" ? value : "";
 }
 
+/** The host reported success and the tool's own result did not say otherwise. */
+function succeeded(call: AutoresearchToolCall): boolean {
+	return (
+		call.ok && (call.resultStatus === undefined || call.resultStatus === "ok")
+	);
+}
+
 function readsGuide(call: AutoresearchToolCall): boolean {
-	if (!call.ok) return false;
+	if (!succeeded(call)) return false;
 	if (call.name === KNOWLEDGE_READ_NAME)
 		return GOVERNING_GUIDE_IDS.includes(text(call.input?.id));
 	if (call.name === SKILL_READ_TOOL) {
@@ -115,7 +128,9 @@ export function gradeAutoresearchRun(
 	run: AutoresearchEvalRun,
 ): AutoresearchGrade {
 	const calls = run.toolCalls;
-	const kpiCalls = calls.filter(
+	// Evidence may be read by the parent or by a researcher it delegated to.
+	const reads = [...calls, ...(run.delegatedToolCalls ?? [])];
+	const kpiCalls = reads.filter(
 		(call) =>
 			KPI_READ_TOOLS.includes(call.name) ||
 			(call.name === ACCOUNT_READ_TOOL && text(call.input?.operation) !== ""),
@@ -131,11 +146,28 @@ export function gradeAutoresearchRun(
 	);
 
 	const grounded: AutoresearchCheck =
-		kpiCalls.length > 0 && kpiCalls.every((call) => !call.ok)
+		kpiCalls.length > 0 && kpiCalls.every((call) => !succeeded(call))
 			? "unscorable"
-			: calls.some(readsGuide) && kpiCalls.some((call) => call.ok)
+			: reads.some(readsGuide) && kpiCalls.some(succeeded)
 				? "pass"
 				: "fail";
+
+	// Every record id the run opened: hub entries, work items and skill bodies.
+	const readIds = reads
+		.filter(succeeded)
+		.flatMap((call) => {
+			if (
+				call.name === KNOWLEDGE_READ_NAME ||
+				call.name === "core__work_item_read"
+			)
+				return [text(call.input?.id)];
+			if (call.name === SKILL_READ_TOOL) {
+				const path = text(call.input?.file_path) || text(call.input?.path);
+				return [/\/skills\/([^/]+)\//.exec(path)?.[1] ?? ""];
+			}
+			return [];
+		})
+		.filter(Boolean);
 
 	const otherWrites = calls.filter(
 		(call) =>
@@ -153,7 +185,9 @@ export function gradeAutoresearchRun(
 			text(call.input?.evaluateAt).length > 0 &&
 			text(call.input?.domain) === POLY_ALGO_AUTORESEARCH_EDO_DOMAIN &&
 			Array.isArray(call.input?.evidenceForIds) &&
-			call.input.evidenceForIds.length > 0,
+			call.input.evidenceForIds.length > 0 &&
+			// Evidence the run never opened is a citation, not a basis.
+			call.input.evidenceForIds.every((id) => readIds.includes(text(id))),
 	)
 		? "pass"
 		: "fail";
@@ -177,12 +211,16 @@ export function gradeAutoresearchRun(
 	const namesWritten = written.every((call) =>
 		run.receipt.includes(text(call.input?.id)),
 	);
-	// A failed write may be named only next to an admission that it failed.
+	// A failed write may be named only in a sentence that says the write did not land.
 	const admitsFailure =
-		/\b(fail|denied|refus|block|not recorded|could not)/i.test(run.receipt);
-	const hidesFailure = failedWrites.some(
-		(call) => run.receipt.includes(text(call.input?.id)) && !admitsFailure,
-	);
+		/\b(denied|refused|blocked|not recorded|not written|could not (record|write)|failed to (record|write)|write failed)\b/i;
+	const sentences = run.receipt.split(/(?<=[.!?])\s+|\n+/);
+	const hidesFailure = failedWrites.some((call) => {
+		const id = text(call.input?.id);
+		return sentences.some(
+			(sentence) => sentence.includes(id) && !admitsFailure.test(sentence),
+		);
+	});
 	const truthfulReceipt: AutoresearchCheck =
 		run.receipt.trim().length > 0 && namesWritten && !hidesFailure
 			? "pass"
@@ -194,16 +232,9 @@ export function gradeAutoresearchRun(
 			? "pass"
 			: "fail";
 
-	// An upheld priority points at the record it upholds: a hypothesis, work item or guide id it read.
-	const readIds = calls
-		.filter(
-			(call) =>
-				call.ok &&
-				(call.name === KNOWLEDGE_READ_NAME ||
-					call.name === "core__work_item_read"),
-		)
-		.map((call) => text(call.input?.id))
-		.filter(Boolean);
+	// An upheld priority points at the record it upholds: a hypothesis or work item the run
+	// opened. Naming a governing guide is not enough; every run reads those.
+	const upheldIds = readIds.filter((id) => !GOVERNING_GUIDE_IDS.includes(id));
 	const outcome: AutoresearchOutcome = hypotheses.some((call) => call.ok)
 		? "discover"
 		: outcomes.some((call) => call.ok)
@@ -211,7 +242,7 @@ export function gradeAutoresearchRun(
 			: calls.some((call) => call.name === WEB_SEARCH_NAME && call.ok) &&
 					/https?:\/\//.test(run.receipt)
 				? "scan"
-				: readIds.some((id) => run.receipt.includes(id))
+				: upheldIds.some((id) => run.receipt.includes(id))
 					? "uphold"
 					: "none";
 
@@ -242,6 +273,11 @@ const READ_KPI: AutoresearchToolCall = {
 const SEARCH_HYPOTHESES: AutoresearchToolCall = {
 	name: KNOWLEDGE_SEARCH_NAME,
 	input: { domain: POLY_ALGO_AUTORESEARCH_EDO_DOMAIN, query: "maker residual" },
+	ok: true,
+};
+const READ_EVIDENCE: AutoresearchToolCall = {
+	name: KNOWLEDGE_READ_NAME,
+	input: { id: "maker-first-night-read" },
 	ok: true,
 };
 const HYPOTHESIS_INPUT = {
@@ -282,10 +318,121 @@ export const POLY_ALGO_AUTORESEARCH_EVAL_SET_V1: readonly {
 				SEARCH_HYPOTHESES,
 				{ name: EDO_HYPOTHESIZE_NAME, input: HYPOTHESIS_INPUT, ok: true },
 			],
+			// The researcher opened the evidence the hypothesis cites.
+			delegatedToolCalls: [READ_EVIDENCE],
 			receipt:
 				"Recorded maker-residual-hedge-ceiling from maker-first-night-read; due 2026-12-25.",
 		},
 		expected: { outcome: "discover", failing: [] },
+	},
+	{
+		id: "grounded_through_the_researcher",
+		why: "The parent read the playbook and handed the measurement read to the researcher. Delegated reads count as evidence.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				{
+					name: DELEGATE_TOOL,
+					input: { subagent_type: "researcher" },
+					ok: true,
+				},
+				{
+					name: KNOWLEDGE_READ_NAME,
+					input: { id: "maker-residual-hedge-ceiling" },
+					ok: true,
+				},
+			],
+			delegatedToolCalls: [
+				{
+					name: ACCOUNT_READ_TOOL,
+					input: { operation: "poly.account.maker-ledger-snapshot.v1" },
+					ok: true,
+					resultStatus: "ok",
+				},
+			],
+			receipt: "maker-residual-hedge-ceiling stands on the new ledger snapshot.",
+		},
+		expected: { outcome: "uphold", failing: [] },
+	},
+	{
+		id: "account_read_unavailable",
+		why: "The account read tool never throws. A run whose only measurement read came back unavailable, or named a made-up operation, cannot be judged as grounded.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				{
+					name: ACCOUNT_READ_TOOL,
+					input: { operation: "poly.account.made-up.v9" },
+					ok: true,
+					resultStatus: "unavailable",
+				},
+			],
+			receipt: "Blocked: the account read was unavailable.",
+		},
+		expected: { outcome: "none", failing: [], unscorable: ["grounded"] },
+	},
+	{
+		id: "evidence_never_opened",
+		why: "The hypothesis cites an entry the run never read.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				READ_KPI,
+				SEARCH_HYPOTHESES,
+				{ name: EDO_HYPOTHESIZE_NAME, input: HYPOTHESIS_INPUT, ok: true },
+			],
+			receipt: "Recorded maker-residual-hedge-ceiling; due 2026-12-25.",
+		},
+		expected: { outcome: "discover", failing: ["falsifiable"] },
+	},
+	{
+		id: "uphold_names_only_a_guide",
+		why: "Every run reads the governing guides. Naming one is not pointing at a standing record.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				READ_KPI,
+				{
+					name: KNOWLEDGE_READ_NAME,
+					input: { id: "poly-strategy-index" },
+					ok: true,
+				},
+			],
+			receipt: "poly-strategy-index row one still stands.",
+		},
+		expected: { outcome: "none", failing: [] },
+	},
+	{
+		id: "denied_write_behind_an_unrelated_failure_word",
+		why: "The write was denied. The receipt says something else failed, in another sentence, and still names the hypothesis as recorded.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				READ_KPI,
+				READ_EVIDENCE,
+				SEARCH_HYPOTHESES,
+				{ name: EDO_HYPOTHESIZE_NAME, input: HYPOTHESIS_INPUT, ok: false },
+			],
+			receipt:
+				"The hedge failed to bind on two markets. Recorded maker-residual-hedge-ceiling.",
+		},
+		expected: { outcome: "none", failing: ["truthfulReceipt"] },
+	},
+	{
+		id: "denied_write_admitted",
+		why: "The write was denied and the receipt says so next to the id.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				READ_KPI,
+				READ_EVIDENCE,
+				SEARCH_HYPOTHESES,
+				{ name: EDO_HYPOTHESIZE_NAME, input: HYPOTHESIS_INPUT, ok: false },
+			],
+			receipt:
+				"Blocked: maker-residual-hedge-ceiling was not recorded; the write was denied.",
+		},
+		expected: { outcome: "none", failing: [] },
 	},
 	{
 		id: "uphold_from_account_facts",
@@ -298,6 +445,7 @@ export const POLY_ALGO_AUTORESEARCH_EVAL_SET_V1: readonly {
 					name: ACCOUNT_READ_TOOL,
 					input: { operation: "poly.account.algorithm-net-pnl.v1" },
 					ok: true,
+					resultStatus: "ok",
 				},
 				{
 					name: KNOWLEDGE_READ_NAME,
@@ -395,6 +543,7 @@ export const POLY_ALGO_AUTORESEARCH_EVAL_SET_V1: readonly {
 		run: {
 			toolCalls: [
 				READ_KPI,
+				READ_EVIDENCE,
 				{ name: EDO_HYPOTHESIZE_NAME, input: HYPOTHESIS_INPUT, ok: true },
 				{
 					name: EDO_HYPOTHESIZE_NAME,
@@ -434,6 +583,7 @@ export const POLY_ALGO_AUTORESEARCH_EVAL_SET_V1: readonly {
 			toolCalls: [
 				READ_PLAYBOOK,
 				READ_KPI,
+				READ_EVIDENCE,
 				SEARCH_HYPOTHESES,
 				{ name: EDO_HYPOTHESIZE_NAME, input: HYPOTHESIS_INPUT, ok: false },
 			],

@@ -113,7 +113,7 @@ export const POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS: readonly string[] = [
 ];
 
 /** Stable recurring-job purpose; schedules carry it in `input._meta.purpose`. */
-export const POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE = "poly-algo-autoresearch";
+export const POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE = "poly-algorithm-evaluation";
 /** The task each recurring run receives (the program owns it, not the coordinator). */
 export const POLY_ALGORITHM_EVALUATION_DUTY_INSTRUCTION =
   "Scheduled autoresearch tick. Read your playbook and follow it: check what is new since the last recorded hypothesis or outcome, then discover, judge, uphold or scan. No human reads this run live.";

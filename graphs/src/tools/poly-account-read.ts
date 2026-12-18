@@ -38,9 +38,15 @@ export const POLY_ACCOUNT_READ_ENVELOPE_VERSION =
   "poly.account-read.v1" as const;
 
 /** Largest `data` this tool returns in one call, in UTF-8 bytes of JSON. */
-export const POLY_ACCOUNT_READ_MAX_DATA_BYTES = 48_000;
+export const POLY_ACCOUNT_READ_MAX_DATA_BYTES = 24_000;
 
-export const PolyAccountReadToolInputSchema = z.object({
+export type PolyAccountReadToolInput = {
+  operation?: string | undefined;
+  input?: Record<string, unknown> | undefined;
+  select?: string[] | undefined;
+};
+
+const inputSchema = z.object({
   operation: z
     .string()
     .min(1)
@@ -49,8 +55,17 @@ export const PolyAccountReadToolInputSchema = z.object({
     .describe(
       "Id of the read to run, exactly as the catalog lists it. Omit it to get the catalog: every operation with its input schema, plus the accounts you can read."
     ),
+  // Some models send a nested object as a JSON string. Accept that spelling;
+  // the published schema stays a plain object.
   input: z
-    .record(z.string(), z.unknown())
+    .preprocess((value) => {
+      if (typeof value !== "string") return value;
+      try {
+        return JSON.parse(value);
+      } catch {
+        return value;
+      }
+    }, z.record(z.string(), z.unknown()))
     .optional()
     .describe(
       "Arguments for that operation, as its input schema in the catalog describes them."
@@ -64,9 +79,12 @@ export const PolyAccountReadToolInputSchema = z.object({
     ),
 });
 
-export type PolyAccountReadToolInput = z.infer<
-  typeof PolyAccountReadToolInputSchema
->;
+/**
+ * The `input` preprocess widens zod's inferred INPUT type to `unknown`, which a
+ * `ToolContract` does not accept. The parsed type is exactly the one declared.
+ */
+export const PolyAccountReadToolInputSchema =
+  inputSchema as unknown as z.ZodType<PolyAccountReadToolInput>;
 
 /** Why a call produced no facts. */
 export const PolyAccountReadToolReasonSchema = z.enum([

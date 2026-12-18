@@ -9,7 +9,33 @@
  * Links: https://poly.cognidao.org/knowledge/maker-venue-truth
  */
 import { createHash } from "node:crypto";
+import type { polyAccountReadVenueOpenOrdersOperation } from "@cogni/poly-node-contracts";
 import type { PolyTraderSigningContext } from "@cogni/poly-wallet";
+import type { z } from "zod";
+
+type VenueOpenOrdersOutput = z.infer<
+	typeof polyAccountReadVenueOpenOrdersOperation.output
+>;
+
+/** Terminal-event counts for one venue open-orders read. Shared by every transport. */
+export function venueOpenOrdersExtra(context: {
+	data: VenueOpenOrdersOutput | null;
+}): Record<string, unknown> {
+	const { data } = context;
+	return {
+		complete: data && "complete" in data ? data.complete : false,
+		pages: data && "pages" in data ? data.pages : undefined,
+		orderCount: data && "orders" in data ? data.orders.length : undefined,
+		scope: data && "scope" in data ? data.scope : undefined,
+		source: data && "source" in data ? data.source : undefined,
+		venueDurationMs:
+			data &&
+			"startedAt" in data &&
+			Number.isFinite(Date.parse(data.observedAt) - Date.parse(data.startedAt))
+				? Date.parse(data.observedAt) - Date.parse(data.startedAt)
+				: undefined,
+	};
+}
 
 function binding(
 	context: PolyTraderSigningContext,

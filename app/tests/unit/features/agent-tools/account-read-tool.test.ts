@@ -113,6 +113,18 @@ describe("tool contract", () => {
     expect(polyAccountReadToolContract.effect).toBe("read_only");
   });
 
+  it("accepts `input` sent as a JSON string, as some models send nested objects", () => {
+    const parsed = polyAccountReadToolContract.inputSchema.parse({
+      operation: NET_PNL,
+      input: JSON.stringify({ billing_account_id: ACCOUNT }),
+    });
+    expect(parsed.input).toEqual({ billing_account_id: ACCOUNT });
+    expect(
+      polyAccountReadToolContract.inputSchema.safeParse({ input: "not json" })
+        .success
+    ).toBe(false);
+  });
+
   it("has no principal-free implementation", () => {
     expect(() =>
       polyAccountReadBoundTool.implementation.execute({}, {} as never)
@@ -383,6 +395,21 @@ describe("large results", () => {
     });
     // `bytes` stays the size of the full result, so the cut is visible.
     expect(out.bytes).toBe(Buffer.byteLength(JSON.stringify(data)));
+  });
+
+  it("treats a path through an empty list as valid, not as a wrong path", async () => {
+    executeAccountRead.mockResolvedValue({
+      ...ok,
+      data: { summary: { net_pnl_usdc: "0" }, markets: [] },
+    });
+    const out = await runPolyAccountReadTool(deps, {
+      operation: NET_PNL,
+      select: ["markets.net_pnl_usdc"],
+    });
+
+    expect(out.status).toBe("ok");
+    expect(out.data).toEqual({ markets: [] });
+    expect(out.selected).toEqual(["markets.net_pnl_usdc"]);
   });
 
   it("rejects a selection that matches nothing rather than returning an empty object", async () => {

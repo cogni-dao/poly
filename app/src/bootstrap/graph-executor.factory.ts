@@ -35,7 +35,7 @@ import type {
   ToolSourcePort,
 } from "@cogni/ai-core";
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
-import type { CatalogBoundTool } from "@cogni/ai-tools";
+import { type CatalogBoundTool, EDO_HYPOTHESIZE_NAME } from "@cogni/ai-tools";
 import type {
   ExecutionContext,
   GraphFinal,
@@ -51,6 +51,7 @@ import {
   UsageCommitDecorator,
 } from "@cogni/graph-execution-host";
 import type { UserId } from "@cogni/ids";
+import { POLY_ALGORITHM_EVALUATION_GRAPH_NAME } from "@cogni/poly-graphs";
 import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared";
 import type { WriteRunKind } from "@cogni/work-items";
 import {
@@ -97,6 +98,7 @@ import { getNodeMission, getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
 import { makeLogger } from "@/shared/observability";
 import { POLY_NODE_LANGGRAPH_CATALOG } from "./ai/node-catalog";
+import { limitToolSuccessesPerRun } from "./ai/run-tool-limit";
 import {
   composeToolSources,
   createPrincipalToolSource,
@@ -699,9 +701,26 @@ function composeScheduleTools(
       ),
     },
   };
+  // Autoresearch records at most one new hypothesis in a run. The playbook asks for it; this holds it
+  // (hourly-decision-loop-postmortem: a loop once filed 658 rows). Built per run, so the count is the run's own.
+  const hypothesize =
+    req.graphId === `langgraph:${POLY_ALGORITHM_EVALUATION_GRAPH_NAME}`
+      ? base.getBoundTool(EDO_HYPOTHESIZE_NAME)
+      : undefined;
+  const limitedHypothesize = hypothesize
+    ? limitToolSuccessesPerRun(
+        hypothesize,
+        1,
+        "This run already recorded one hypothesis. Record at most one in a tick; put anything else in your receipt."
+      )
+    : undefined;
   return {
     tools: {
-      getBoundTool: (id) => overrides[id]?.runtime ?? base.getBoundTool(id),
+      getBoundTool: (id) =>
+        overrides[id]?.runtime ??
+        (id === EDO_HYPOTHESIZE_NAME && limitedHypothesize
+          ? limitedHypothesize
+          : base.getBoundTool(id)),
       listToolSpecs: () => base.listToolSpecs(),
       hasToolId: (id) => id in overrides || base.hasToolId(id),
     },

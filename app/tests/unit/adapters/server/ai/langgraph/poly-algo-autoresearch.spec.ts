@@ -41,6 +41,7 @@ const USER = "dfa8570f-d487-4239-b40a-2e39ee4513f9";
 const GRAPH = "poly-algorithm-evaluation";
 const SEARCH = "core__web_search";
 const ACCOUNT_READ = "core__poly_account_read";
+const KNOWLEDGE_READ = "core__knowledge_read";
 const RUN_MODEL = "gpt-oss-120b";
 const FLASH_MODEL = "deepseek-v4-flash";
 const WRITES = ["core__edo_hypothesize", "core__edo_record_outcome"];
@@ -70,7 +71,18 @@ function toolCall(name: string, args: unknown) {
   };
 }
 
-async function run(options: { locked?: boolean; unattended?: boolean }) {
+type IndexEntry = {
+  id: string;
+  domain: string;
+  entryType: string;
+  useWhen: string;
+};
+
+async function run(options: {
+  locked?: boolean;
+  unattended?: boolean;
+  governingIndex?: IndexEntry[];
+}) {
   const live = !options.locked;
   const units: Unit[] = [];
   const searches: string[] = [];
@@ -120,6 +132,7 @@ async function run(options: { locked?: boolean; unattended?: boolean }) {
         POLY_CORE_TOOL_BUNDLE.filter(
           (bound) =>
             bound.contract.name === SEARCH ||
+            bound.contract.name === KNOWLEDGE_READ ||
             WRITES.includes(bound.contract.name)
         ),
         bindings
@@ -130,7 +143,7 @@ async function run(options: { locked?: boolean; unattended?: boolean }) {
       nodeId: "poly",
       origin: "https://poly.cognidao.org",
       mission: { content: "Poly", sourceRef: "fixture", buildSha: null },
-      governingIndex: [],
+      governingIndex: options.governingIndex ?? [],
     }),
     // `locked` is a fresh node: node-ai holds no edo:write row until an admin turns it on.
     authority: {
@@ -165,6 +178,10 @@ async function run(options: { locked?: boolean; unattended?: boolean }) {
     return {
       final: await result.final,
       searches,
+      // Everything the parent's first model call was given, as one string.
+      parentFirstCall: JSON.stringify(
+        units.find((u) => u.model !== FLASH_MODEL) ?? {}
+      ),
       parent: units.filter((u) => u.model !== FLASH_MODEL).map(offered),
       child: units.filter((u) => u.model === FLASH_MODEL).map(offered),
     };
@@ -186,6 +203,39 @@ describe("poly-algorithm-evaluation on the shared provider", () => {
     expect(result.child[0]).toContain(ACCOUNT_READ);
     for (const forbidden of [...WRITES, "task"])
       expect(result.child[0]).not.toContain(forbidden);
+  });
+
+  it("offers the playbook and its shelves as skills, and no other shelf", async () => {
+    const result = await run({
+      unattended: true,
+      governingIndex: [
+        {
+          id: "poly-algo-autoresearch",
+          domain: "build-algorithms",
+          entryType: "skill",
+          useWhen: "Running one algorithm autoresearch tick.",
+        },
+        {
+          id: "a-strategy-guide",
+          domain: "strategy",
+          entryType: "guide",
+          useWhen: "Ranking a strategy.",
+        },
+        {
+          id: "a-wallet-guide",
+          domain: "build-trading",
+          entryType: "guide",
+          useWhen: "Provisioning a wallet.",
+        },
+      ],
+    });
+    expect(result.final.ok).toBe(true);
+    expect(result.parentFirstCall).toContain("poly-algo-autoresearch");
+    expect(result.parentFirstCall).toContain(
+      "Running one algorithm autoresearch tick."
+    );
+    expect(result.parentFirstCall).toContain("a-strategy-guide");
+    expect(result.parentFirstCall).not.toContain("a-wallet-guide");
   });
 
   it("keeps reading for a waiting caller while the edo:write lock is off, with no write offered", async () => {

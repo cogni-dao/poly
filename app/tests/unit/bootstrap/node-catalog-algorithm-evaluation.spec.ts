@@ -45,7 +45,8 @@ describe("poly algorithm-evaluation runtime catalog", () => {
 			POLY_NODE_LANGGRAPH_CATALOG[POLY_ALGORITHM_EVALUATION_GRAPH_NAME];
 		expect(entry?.sourceContextRequired).toBe(true);
 		expect(entry?.principal).toBe("node-ai");
-		expect(entry?.duty?.purpose).toBe("poly-algo-autoresearch");
+		// The purpose is the stable key existing schedule rows carry; a rename orphans them.
+		expect(entry?.duty?.purpose).toBe("poly-algorithm-evaluation");
 		expect(entry?.duty?.serves).toContain("goal-dao-profit");
 		expect(new Set(entry?.toolIds).size).toBe(entry?.toolIds.length);
 	});

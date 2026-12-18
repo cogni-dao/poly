@@ -77,6 +77,7 @@ import {
 	type WalletDashboardReadDiagnostics,
 } from "@/features/capability-plane";
 import { algorithmInventoryHandler } from "@/features/capability-plane/algorithm-control-handler";
+import { venueOpenOrdersExtra } from "@/features/capability-plane/venue-open-orders";
 import { serverEnv } from "@/shared/env/server-env";
 
 const requireEnvironment = (): string => {
@@ -212,6 +213,7 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 		// The venue is read after authorization and outside the transaction;
 		// the saved-fact handler is never the source for this operation.
 		handler: async () => ({ status: "unavailable" as const }),
+		extra: venueOpenOrdersExtra,
 		readExternal: async (_input, accountId) => {
 			try {
 				return await readVenueOpenOrders(accountId);
