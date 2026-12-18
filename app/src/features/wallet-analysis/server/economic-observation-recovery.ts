@@ -537,7 +537,7 @@ export function buildEconomicObservations(input: {
     // in a zero-redeem or single-proof cohort. Chain holds no quantity for the
     // burned case, so it keeps the bug.5147 CLOSED-aggregate corroboration.
     const closedLoser = outcome === "loser" && net > 0n && proof.length === 0 &&
-      (balance === net || (balance === 0n && position?.current_price === 0 &&
+      (balance === net || (balance === 0n && ledgerFromPositionId(tokenId) === "ctf" && position?.current_price === 0 &&
         bought === atoms(position.total_size) &&
         redemptions.length <= 1 && input.settlements.length === redemptions.length));
     const reasons = [
@@ -589,28 +589,42 @@ export function buildEconomicObservations(input: {
       }));
 }
 
-/** One global cohort after the ordinary wallet loop, within the existing leader. */
-export async function recoverEconomicObservations(input: {
+type RecoveryInput = {
   db: Db;
   client: PolymarketDataApiClient;
   readSettlement: EconomicSettlementReader;
   logger: LoggerPort;
   now: Date;
   signal?: AbortSignal | undefined;
-}): Promise<void> {
+};
+type RecoveryCandidate = { wallet_id: string; wallet_address: string; condition_id: string; token_id: string };
+
+/** A failed attempt, carrying the condition so the deferred warn can name it. */
+export class EconomicRecoveryDeferredError extends Error {
+  readonly wallet: string;
+  readonly conditionId: string;
+  readonly errorCode: string;
+  constructor(candidate: RecoveryCandidate, cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "EconomicRecoveryDeferredError";
+    this.wallet = candidate.wallet_address;
+    this.conditionId = candidate.condition_id;
+    const fields = (cause ?? {}) as { code?: unknown; reason?: unknown; status?: unknown; name?: unknown };
+    const code = [fields.code, fields.reason].filter((part) => typeof part === "string" && part).join(":");
+    this.errorCode = code || (typeof fields.status === "number" ? `http_${fields.status}` : "") ||
+      (typeof fields.name === "string" ? fields.name : "unknown");
+  }
+}
+
+/** One global cohort after the ordinary wallet loop, within the existing leader. */
+export async function recoverEconomicObservations(input: RecoveryInput): Promise<void> {
   const windowStart = new Date(input.now.getTime() - LOOKBACK_MS);
-  // Seeds come from the 35-day lookback; history is then read for the lifetime.
-  const historyStart = new Date(0);
   const nowIso = input.now.toISOString();
-  // Only conditions whose every held token has a terminal outcome row, newly
-  // terminal first (never attempted since resolution), then oldest retry.
-  // Discovery seeds include audit errors but never imply they executed.
-  const [candidate] = rows<{
-    wallet_id: string;
-    wallet_address: string;
-    condition_id: string;
-    token_id: string;
-  }>(
+  // Only conditions whose every held token has a terminal outcome row. Newly
+  // terminal (no attempt since resolution) first, newest resolution first;
+  // then retries, oldest attempt first. Seeds come from the 35-day lookback;
+  // discovery seeds include audit errors but never imply they executed.
+  const [candidate] = rows<RecoveryCandidate>(
     await input.db.execute(sql`
     WITH owned_wallets AS MATERIALIZED (
       SELECT DISTINCT w.id, lower(w.wallet_address) AS wallet_address, connection.billing_account_id
@@ -667,6 +681,7 @@ export async function recoverEconomicObservations(input: {
               AND o.resolved_at <= ${nowIso}::timestamptz))
     ), candidates AS (
       SELECT terminal.*, history.captured_at AS last_attempt_at,
+        (history.captured_at IS NULL OR history.captured_at < terminal.terminal_at) AS newly,
         history.raw->'economicObservationV1'->>'coverage' AS coverage
       FROM terminal LEFT JOIN LATERAL (
         SELECT s.captured_at, s.raw FROM poly_trader_position_snapshots s
@@ -679,11 +694,41 @@ export async function recoverEconomicObservations(input: {
     ) SELECT wallet_id, wallet_address, condition_id, token_id FROM candidates
     WHERE (coverage IS DISTINCT FROM 'complete' OR latest_at > last_attempt_at) AND token_id ~ '^[0-9]+$'
       AND (last_attempt_at IS NULL OR last_attempt_at < ${new Date(input.now.getTime() - RETRY_MS).toISOString()}::timestamptz)
-    ORDER BY (last_attempt_at IS NULL OR last_attempt_at < terminal_at) DESC, terminal_at DESC,
+    ORDER BY newly DESC, CASE WHEN newly THEN terminal_at END DESC NULLS LAST,
       last_attempt_at ASC NULLS FIRST, materiality DESC, latest_at DESC, wallet_id, condition_id LIMIT 1
   `),
   );
   if (!candidate) return;
+  try {
+    await recoverCandidate(input, candidate);
+  } catch (err) {
+    if (input.signal?.aborted) throw err;
+    throw new EconomicRecoveryDeferredError(candidate, err);
+  }
+}
+
+/** One bounded attempt; every outcome, including a refusal, logs its reasons. */
+async function recoverCandidate(input: RecoveryInput, candidate: RecoveryCandidate): Promise<void> {
+  // History is read for the lifetime (start=0).
+  const historyStart = new Date(0);
+  const nowIso = input.now.toISOString();
+  let rpcRequestsMax = 0;
+  let dataRequests = 0;
+  const logAttempt = (tokens: number, complete: number, reasons: string[]) =>
+    input.logger.info(
+      {
+        event: EVENT_NAMES.POLY_ECONOMIC_OBSERVATION_RECOVERY,
+        wallet: candidate.wallet_address,
+        condition_id: candidate.condition_id,
+        tokens,
+        complete,
+        data_requests: dataRequests,
+        rpc_requests_max: rpcRequestsMax,
+        // Why the condition stayed partial; prod proof reads this.
+        reasons,
+      },
+      "bounded economic history observed",
+    );
   input.signal?.throwIfAborted();
   // Reserve ceilings, not actual counts: 2 CLOSED pages + 2 activity pages +
   // ONE balanceOfBatch + ONE receipt proof (3 RPCs). No nested multiplier.
@@ -703,7 +748,11 @@ export async function recoverEconomicObservations(input: {
     maxRequests: 2,
     signal: input.signal,
   });
-  if (closed.positions.length > ECONOMIC_RECOVERY_BUDGET.tokens) return;
+  dataRequests += closed.requestCount;
+  if (closed.positions.length > ECONOMIC_RECOVERY_BUDGET.tokens) {
+    logAttempt(closed.positions.length, 0, ["closed_rows_budget_exceeded"]);
+    return;
+  }
   // Lifetime history; the client throws on a truncated page or exhausted budget.
   const native = await input.client.listConditionActivityV2(candidate.wallet_address, {
     conditionId: candidate.condition_id,
@@ -712,6 +761,7 @@ export async function recoverEconomicObservations(input: {
     maxRequests: 2,
     signal: input.signal,
   });
+  dataRequests += native.requestCount;
   const outcomeRows = rows<{
     token_id: string;
     terminal_outcome: string | null;
@@ -757,8 +807,11 @@ export async function recoverEconomicObservations(input: {
     ...closed.positions.map((row) => row.token_id),
     ...native.activity.flatMap((row) => (row.type === "TRADE" && row.token_id ? [row.token_id] : [])),
   ])].filter((tokenId) => /^[0-9]+$/.test(tokenId));
-  if (tokenIds.length > ECONOMIC_RECOVERY_BUDGET.tokens) return;
-  let rpcRequestsMax = tokenIds.length === 0 ? 0 : 1;
+  if (tokenIds.length > ECONOMIC_RECOVERY_BUDGET.tokens) {
+    logAttempt(tokenIds.length, 0, ["token_budget_exceeded"]);
+    return;
+  }
+  rpcRequestsMax = tokenIds.length === 0 ? 0 : 1;
   const balances = tokenIds.length === 0 ? null : await input.readSettlement.readBalances({
     walletAddress: candidate.wallet_address,
     tokenIds,
@@ -795,28 +848,16 @@ export async function recoverEconomicObservations(input: {
     balances,
   });
   input.signal?.throwIfAborted();
-  const logAttempt = (reasons: string[]) =>
-    input.logger.info(
-      {
-        event: EVENT_NAMES.POLY_ECONOMIC_OBSERVATION_RECOVERY,
-        wallet: candidate.wallet_address,
-        condition_id: candidate.condition_id,
-        tokens: observations.length,
-        complete: observations.filter((row) => row.coverage === "complete").length,
-        data_requests: closed.requestCount + native.requestCount,
-        rpc_requests_max: rpcRequestsMax,
-        // Why the condition stayed partial; prod proof reads this.
-        reasons,
-      },
-      "bounded economic history observed",
-    );
   // No CLOSED row and no traded token: nothing to publish. The attempt row
   // above already spaces the retry; an empty VALUES list is invalid SQL.
   if (observations.length === 0) {
-    logAttempt(["no_history"]);
+    logAttempt(0, 0, ["no_history"]);
     return;
   }
-  if (observations.length > ECONOMIC_RECOVERY_BUDGET.tokens) return;
+  if (observations.length > ECONOMIC_RECOVERY_BUDGET.tokens) {
+    logAttempt(observations.length, 0, ["token_budget_exceeded"]);
+    return;
+  }
   const values = observations.map((observation) => {
     const raw = JSON.stringify({ economicObservationV1: observation });
     const hash = createHash("sha256")
@@ -846,5 +887,9 @@ export async function recoverEconomicObservations(input: {
       FROM facts WHERE p.trader_wallet_id = facts.wallet_id AND lower(p.condition_id) = facts.condition_id AND p.token_id = facts.token_id
         AND COALESCE(p.raw->'economicObservationV1'->>'fetchedAt','') <= facts.raw->'economicObservationV1'->>'fetchedAt'
   `);
-  logAttempt([...new Set(observations.flatMap((row) => row.reasons))]);
+  logAttempt(
+    observations.length,
+    observations.filter((row) => row.coverage === "complete").length,
+    [...new Set(observations.flatMap((row) => row.reasons))],
+  );
 }

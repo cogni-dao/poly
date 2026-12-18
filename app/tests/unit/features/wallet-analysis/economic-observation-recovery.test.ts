@@ -220,6 +220,8 @@ describe("independent native economic recovery oracle", () => {
       { ...source, settlements: [] },
       { ...source, windowStart: new Date("2026-10-16T00:00:00Z") },
       { ...source, balances: null },
+      // A burned CTF loser keeps the CLOSED-aggregate corroboration.
+      { ...source, positions: positions.map((row) => (row === loser ? { ...row, total_size: 15.3 } : row)) },
     ]) {
       expect(buildEconomicObservations(bad).some((row) => row.coverage === "partial")).toBe(true);
     }
@@ -614,28 +616,48 @@ describe("Protocol V2 AutoRedeemer settlement (bug.5195, real Gulin facts)", () 
 });
 
 describe("recovery attempt with no history", () => {
-  it("records the attempt, logs no_history and publishes nothing for a resolved market with no rows", async () => {
-    const candidate = { wallet_id: "00000000-0000-4000-8000-000000000001", wallet_address: v2Wallet,
-      condition_id: v2Condition, token_id: v2Winner };
+  const candidate = { wallet_id: "00000000-0000-4000-8000-000000000001", wallet_address: v2Wallet,
+    condition_id: v2Condition, token_id: v2Winner };
+  // The real Gulin consensus, as the outcome read returns it.
+  const outcomes = [[v2Winner, "winner"], [v2Loser, "loser"]].map(([token_id, terminal_outcome]) => ({
+    token_id, terminal_outcome, terminal_variants: 1, payout_variants: 1, payout_consistent: true,
+    resolved_at: "2026-12-18T19:00:00Z",
+  }));
+  const run = (client: Record<string, unknown>) => {
     // Candidate select, attempt insert, outcome read; a fourth call would be the publish.
-    const execute = vi.fn().mockResolvedValueOnce([candidate]).mockResolvedValue([]);
+    const execute = vi.fn().mockResolvedValueOnce([candidate]).mockResolvedValueOnce([]).mockResolvedValueOnce(outcomes);
     const info = vi.fn();
-    const chain = { readSettlement: vi.fn(), readBalances: vi.fn() };
-    await recoverEconomicObservations({
-      db: { execute },
-      client: {
-        listUserPositionsV2Raw: vi.fn().mockResolvedValue({ positions: [], requestCount: 1 }),
-        listConditionActivityV2: vi.fn().mockResolvedValue({ activity: [], requestCount: 1 }),
-      } as never,
-      readSettlement: chain,
-      logger: { info } as never,
+    const chain = { readSettlement: vi.fn(), readBalances: vi.fn().mockResolvedValue(v2Source.balances) };
+    const done = recoverEconomicObservations({
+      db: { execute }, client: client as never, readSettlement: chain, logger: { info } as never,
       now: new Date(gulin.provenance.fetchedAt),
     });
+    return { done, execute, info, chain };
+  };
+
+  it("records the attempt, logs no_history and publishes nothing for a resolved market with no rows", async () => {
+    const { done, execute, info, chain } = run({
+      listUserPositionsV2Raw: vi.fn().mockResolvedValue({ positions: [], requestCount: 1 }),
+      listConditionActivityV2: vi.fn().mockResolvedValue({ activity: [], requestCount: 1 }),
+    });
+    await done;
     expect(execute).toHaveBeenCalledTimes(3);
-    expect(chain.readBalances).not.toHaveBeenCalled();
+    expect(chain.readBalances).toHaveBeenCalledTimes(1);
+    expect(chain.readSettlement).not.toHaveBeenCalled();
     expect(info).toHaveBeenCalledWith(
       expect.objectContaining({ event: "poly.economic_observation.recovery", tokens: 0, reasons: ["no_history"] }),
       expect.any(String),
     );
+  });
+
+  it("names the condition and error code when an attempt fails", async () => {
+    const failure = Object.assign(new Error("activity request budget exhausted"), { reason: "request_budget" });
+    const { done } = run({
+      listUserPositionsV2Raw: vi.fn().mockResolvedValue({ positions: [], requestCount: 1 }),
+      listConditionActivityV2: vi.fn().mockRejectedValue(failure),
+    });
+    await expect(done).rejects.toMatchObject({
+      name: "EconomicRecoveryDeferredError", conditionId: v2Condition, wallet: v2Wallet, errorCode: "request_budget",
+    });
   });
 });
