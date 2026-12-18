@@ -10,7 +10,7 @@
  *   - ASK_RETURNS_ONE_LINK: a waiting ask returns `approvalUrl`: a one-time link (24 hours, a new token on every ask) to `/profile` for an account permission
  *     or `/admin/ai-access` for a node permission, picked by the permission's declared kind. The origin comes from deployment config only (`resolveAgentApprovalOrigin`).
  *   - VIA_FROM_VERIFIED_TOKEN: the plane comes from the verified bearer token (`resolveRequestActorKind`), never from the raw header.
- *   - SESSION_POST_ORIGIN: a session ask needs Poly's canonical Origin; a missing or bad config fails closed (agent-grants 0.11.1, node-template #481).
+ *   - SESSION_POST_ORIGIN: a session ask needs Poly's canonical Origin; a missing or bad config fails closed (`sessionWriteOriginRefusal`, shared with the mine routes; node-template #481, bug.0112).
  *   - SELF_REQUEST_ONLY: the caller's own user id is the principal and the requester. The body never names another agent.
  *   - NO_SELF_APPROVAL: the ask writes a row with no approver; it opens no lock.
  *   - NODE_DECLARED_SCOPES: an undeclared scope is 400 `invalid_scope`; a scope no route an outside agent can call uses is 400 `no_external_door`.
@@ -44,9 +44,10 @@ export const POST = wrapRouteHandlerWithLogging(
   { routeId: "agent.access.requests.create", auth: { mode: "required", getSessionUser } },
   async (ctx, request, sessionUser) => {
     const via = await viaOf(sessionUser.id);
-    // agent-grants 0.11.1 lets a session ask; a cookie write must come from Poly's own origin (the one shared check).
+    // A session may ask; a cookie write must come from Poly's own origin (the one shared check).
     const refused = sessionWriteOriginRefusal(request, via);
     if (refused) return refused;
+    // The bearer path still needs the configured origin to build the approval link.
     let canonical: string | undefined;
     try {
       canonical = resolveAgentApprovalOrigin();

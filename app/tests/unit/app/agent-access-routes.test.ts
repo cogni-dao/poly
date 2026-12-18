@@ -19,6 +19,9 @@ const io = vi.hoisted(() => ({
   agentUser: vi.fn(),
   listMine: vi.fn(),
   turnMineOn: vi.fn(),
+  turnMineOff: vi.fn(),
+  previewAsk: vi.fn(),
+  origin: vi.fn(),
   requestAccess: vi.fn(),
   listOwnAccess: vi.fn(),
   actorKind: vi.fn(),
@@ -26,13 +29,15 @@ const io = vi.hoisted(() => ({
 
 vi.mock("@/app/_lib/auth/session", () => ({ getSessionUser: () => io.agentUser() }));
 vi.mock("@/app/_lib/auth/request-identity", () => ({ resolveRequestActorKind: () => io.actorKind() }));
-vi.mock("@/app/_lib/approval-origin", () => ({ resolveAgentApprovalOrigin: () => "https://poly.example" }));
+vi.mock("@/app/_lib/approval-origin", () => ({ resolveAgentApprovalOrigin: () => io.origin() }));
 vi.mock("@/bootstrap/container", () => ({
   getContainer: () => ({
     agentAuthority: {
       scopeKinds: { "account:read": "account" },
       listMine: io.listMine,
       turnMineOn: io.turnMineOn,
+      turnMineOff: io.turnMineOff,
+      previewAsk: io.previewAsk,
       requestAccess: io.requestAccess,
       listOwnAccess: io.listOwnAccess,
     },
@@ -68,6 +73,9 @@ beforeEach(() => {
   io.actorKind.mockResolvedValue("agent");
   io.listMine.mockResolvedValue({ permissions: [], more: 0 });
   io.turnMineOn.mockResolvedValue({ changed: true });
+  io.turnMineOff.mockResolvedValue({ changed: true });
+  io.previewAsk.mockResolvedValue(null);
+  io.origin.mockReturnValue("https://poly.example");
 });
 
 describe("/api/v1/agent-access/mine (the account owner: a session or its own key, SAME_DOOR)", () => {
@@ -93,6 +101,38 @@ describe("/api/v1/agent-access/mine (the account owner: a session or its own key
     expect(io.turnMineOn).toHaveBeenCalledTimes(1);
     // The approver is the key's own principal; the core's one gate decides on the account it owns.
     expect(io.turnMineOn.mock.calls[0]?.[0]).toEqual({ userId: "agent-fixture", admin: null });
+  });
+
+  it("lets the owner's key turn a row Off and preview a link, with no Origin (bug.0112)", async () => {
+    const off = await DELETE(write("DELETE", { authorization: "Bearer cogni_ag_sk_v1_x" }, { rowId: "00000000-0000-4000-8000-000000000001" }));
+    expect(off.status).toBe(200);
+    expect(io.turnMineOff.mock.calls[0]?.[0]).toEqual({ userId: "agent-fixture", admin: null });
+    const look = await preview(write("POST", { authorization: "Bearer cogni_ag_sk_v1_x" }));
+    expect(look.status).toBe(404); // NON_DISCLOSING: an unknown token is one answer
+    expect(io.previewAsk).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes nothing when the verified token does not match the resolved caller", async () => {
+    io.actorKind.mockRejectedValue(new Error("invalid_principal_provenance"));
+    await expect(POST(write("POST", { authorization: "Bearer cogni_ag_sk_v1_x" }, { principalUserId: "node-ai-fixture", scope: "account:read" }))).rejects.toThrow(
+      "invalid_principal_provenance"
+    );
+    expect(io.turnMineOn).not.toHaveBeenCalled();
+  });
+
+  it("refuses every session write when no canonical origin is configured (FAIL_CLOSED), and still serves a key", async () => {
+    io.origin.mockImplementation(() => {
+      throw new Error("APP_BASE_URL or DOMAIN is required");
+    });
+    asPerson();
+    const res = await POST(write("POST", ownOrigin));
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "invalid_origin" });
+    expect(io.turnMineOn).not.toHaveBeenCalled();
+    io.agentUser.mockResolvedValue({ id: "agent-fixture" });
+    io.actorKind.mockResolvedValue("agent");
+    const keyed = await POST(write("POST", { authorization: "Bearer cogni_ag_sk_v1_x" }, { principalUserId: "node-ai-fixture", scope: "account:read" }));
+    expect(keyed.status).toBe(200);
   });
 
   it("401s with no caller (no session and no valid key) before any read or write", async () => {
