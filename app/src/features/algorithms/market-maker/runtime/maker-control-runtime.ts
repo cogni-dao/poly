@@ -150,6 +150,9 @@ export function startMakerControlRuntime(deps: {
 		string,
 		{ revision: number; digest: string }
 	>();
+	// A lease switch can lose the boot log. Echo the actual successful
+	// receipt with subsequent slate events without rerunning maintenance.
+	let lastExpiry: { completed_at: string; count: number } | undefined;
 	const slateInFlight = new Set<string>();
 	const flushSlate = (account: string) => {
 		const setSlate = deps.store.setObservationSlate;
@@ -201,6 +204,13 @@ export function startMakerControlRuntime(deps: {
 						billing_account_id: account,
 						revision: observedRev,
 						phase: "slate_persisted",
+						...(lastExpiry
+							? {
+									last_expiry: lastExpiry,
+									build_sha: deps.buildSha,
+									leader_epoch: deps.leaderEpoch,
+								}
+							: {}),
 						offered: 1,
 						written: wrote ? 1 : 0,
 						skipped: wrote ? 0 : 1,
@@ -911,11 +921,13 @@ export function startMakerControlRuntime(deps: {
 		void deps
 			.pruneExpired(active)
 			.then(
-				(count) =>
+				(count) => {
+					lastExpiry = { completed_at: new Date().toISOString(), count };
 					deps.emit(
-						{ ...fields, phase: "ok", count },
+						{ ...fields, phase: "ok", ...lastExpiry },
 						"maker recovery expiry complete",
-					),
+					);
+				},
 				(error) => {
 					retryMs = 60_000;
 					deps.emit(
