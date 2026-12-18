@@ -53,6 +53,7 @@ Does NOT re-export packages with `node:` transitive dependencies.
 - SandboxRunnerPort, SandboxRunSpec, SandboxRunResult, SandboxProgramContract
 - ThreadPersistencePort, ThreadConflictError, ThreadSummary
 - OperatorWalletPort
+- `MakerEntry`, `MakerEntryScope` and `WriteMakerEntry` describe one revision-bound eligibility change.
 - PolyWalletResetStatePort (RLS-scoped reset preconditions + target quiesce)
 - `selector-timing.port.ts`: generic `WithSelectorConnection<Query>`, `SelectorTiming` and `SelectorFailurePhase` for request-local acquisition/query measurements and safe failure phases.
 - IdentityBindingRepositoryPort, IdentityBindingTransactionPort

@@ -1208,6 +1208,9 @@ export function startMakerControlRuntime(deps: {
 	poll();
 	const timer = setInterval(poll, 1_000);
 	return {
+		revision(account: string) {
+			return fence.revision(account);
+		},
 		capture(account: string): (() => boolean) | null {
 			const rev = fence.revision(account);
 			if (

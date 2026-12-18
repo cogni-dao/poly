@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/** A change to one market's eligibility. No book snapshots or polling timestamps. */
+export interface MakerEntry {
+	readonly conditionId: string;
+	readonly revision: number;
+	readonly phase: "armed" | "unarmed" | "entering" | "active" | "spent";
+	readonly eventId: string;
+	readonly eventSlug: string;
+	readonly sport: string;
+	readonly requiresLivePeriod: boolean;
+	readonly startMs: number;
+	readonly endMs: number;
+	readonly tokens: readonly { tokenId: string; outcome: string }[];
+	readonly armedAtMs: number;
+	readonly enteredAtMs: number | null;
+	readonly expiresAtMs: number;
+}
+
+export interface MakerEntryScope {
+	readonly billingAccountId: string;
+	readonly environment: string;
+	readonly algorithmId: string;
+	readonly configHash: string;
+	readonly plannerDigest: string;
+}
+
+/** False means the control or prior state refused this transition. */
+export type WriteMakerEntry = (
+	entry: MakerEntry,
+) => Promise<"written" | "unchanged" | false>;

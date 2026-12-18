@@ -62,7 +62,8 @@
  */
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
-import type { QuoteSessionState } from "@/features/trading";
+import type { QuoteSessionDeps, QuoteSessionState } from "@/features/trading";
+import type { MakerEntry } from "@/ports";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	MARKET_MAKER_NOT_STARTED_PERIODS,
@@ -78,6 +79,11 @@ import {
 	rankMarkets,
 } from "../../planner/rank-markets";
 import type { MarketMakerAssignment } from "../runtime";
+import {
+	createEntryJournal,
+	firstSessionId,
+	type MakerEntryJournalDeps,
+} from "./entry-journal";
 import {
 	buildMarketMakerUniverse,
 	listLiveCanaryMarkets,
@@ -174,6 +180,7 @@ export function marketMakerAssignment(
 }
 
 export interface MarketMakerLaneDeps {
+	readonly entryJournal?: MakerEntryJournalDeps;
 	readonly lane: MarketMakerTenantLane;
 	/** Open game markets (moneylines, and totals for the canary selector) in the window. */
 	readonly listGameMarkets: (window: {
@@ -192,7 +199,7 @@ export interface MarketMakerLaneDeps {
 	readonly startJob: (
 		assignment: MarketMakerAssignment,
 		facts: MarketMakerFactsFeedHandle,
-		initialBatch: { allowsDispatch(): boolean },
+		initialBatch: NonNullable<QuoteSessionDeps["initialBatch"]>,
 	) => MarketMakerSessionHandle;
 	/** Captures the admitted leader/control revision at the transition. */
 	readonly captureExecution?: () => (() => boolean) | null;
@@ -1119,6 +1126,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			lastSequence: number | null;
 		}
 	>();
+	const witnesses = new Map<string, MakerEntry>();
 	const spent = new Map<string, number>();
 	const MAX_SPENT = 100_000;
 	let retentionOverflowUntil = 0;
@@ -1198,6 +1206,41 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 
 	/** False after stop() or once the leader that started this lane lost its epoch. */
 	const live = () => !stopped && (deps.isCurrent?.() ?? true);
+	const journal =
+		deps.entryJournal && createEntryJournal(deps.entryJournal, live, log);
+	function revoke(id: string, phase: "unarmed" | "spent") {
+		const entry = witnesses.get(id);
+		if (!entry) return;
+		witnesses.delete(id);
+		if (live()) void journal?.record({ ...entry, phase });
+	}
+	function arm(
+		id: string,
+		candidate: NonNullable<ReturnType<typeof prepared.get>>,
+		at: number,
+	) {
+		const revision = deps.entryJournal?.revision();
+		if (revision === undefined || !journal) return;
+		const { eventId, eventSlug, sport, requiresLivePeriod, startMs, endMs } =
+			candidate;
+		const entry: MakerEntry = {
+			conditionId: id,
+			revision,
+			eventId,
+			eventSlug,
+			sport,
+			requiresLivePeriod,
+			startMs,
+			endMs,
+			tokens: candidate.assignment.tokens,
+			armedAtMs: witnesses.get(id)?.armedAtMs ?? at,
+			enteredAtMs: null,
+			phase: "armed",
+			expiresAtMs: Math.max(startMs, endMs) + LIVE_LOOKBACK_MS,
+		};
+		witnesses.set(id, entry);
+		void journal.record(entry);
+	}
 	const riskStatusFields = () => ({
 		risk_stopped: !riskClear,
 		risk_stop_reason: !riskClear ? (halt?.reason ?? riskStopReason) : null,
@@ -1210,6 +1253,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	function discard(conditionId: string) {
 		const candidate = prepared.get(conditionId);
 		if (!candidate) return;
+		if (candidate.ready) revoke(conditionId, "unarmed");
 		prepared.delete(conditionId);
 		candidate.unsubscribe();
 		candidate.facts.stop();
@@ -1324,6 +1368,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		failure: ReadinessFailure,
 	): void {
 		if (candidate.ready) {
+			revoke(conditionId, "unarmed");
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1353,6 +1398,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				: read.sequence === candidate.lastSequence)
 		)
 			return;
+		if (
+			candidate.ready &&
+			journal &&
+			witnesses.get(conditionId)?.revision !== deps.entryJournal?.revision()
+		) {
+			revoke(conditionId, "unarmed");
+			candidate.ready = false;
+		}
 		const previous = candidate.lastReadMs;
 		candidate.lastReadMs = read.observedAtMs;
 		candidate.lastSequence = read.sequence ?? null;
@@ -1381,6 +1434,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			decision.nextStartMs !== undefined
 		) {
 			candidate.startMs = decision.nextStartMs;
+			if (candidate.ready) arm(conditionId, candidate, read.observedAtMs);
 		}
 		switch (decision.lifecycle) {
 			case "dropped": {
@@ -1408,6 +1462,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			case "pre_start":
 				if (decision.armWitness) {
 					candidate.ready = true;
+					arm(conditionId, candidate, read.observedAtMs);
 					log.info(
 						{
 							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1448,6 +1503,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				candidate.endMs + LIVE_LOOKBACK_MS,
 				candidate.startMs + LIVE_LOOKBACK_MS,
 			);
+			revoke(conditionId, "spent");
 			discard(conditionId);
 			return;
 		}
@@ -1459,7 +1515,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			executionEnabled && riskClear && sessions.size < maxMarkets
 				? deps.captureExecution?.()
 				: null;
-		if (!control) {
+		const witness = witnesses.get(conditionId);
+		if (
+			!control ||
+			(journal &&
+				(!witness || witness.revision !== deps.entryJournal?.revision()))
+		) {
+			revoke(conditionId, "spent");
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1568,7 +1630,36 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			}
 			return decision.allowed;
 		};
+		const entering = witness && {
+			...witness,
+			phase: "entering" as const,
+			enteredAtMs: observedAtMs,
+		};
+		if (entering) witnesses.set(conditionId, entering);
+		const permitted = () =>
+			live() &&
+			executionEnabled &&
+			riskClear &&
+			control() &&
+			witnesses.get(conditionId) === entering;
 		const initialBatch = {
+			...(entering && journal && deps.entryJournal
+				? {
+						sessionId: firstSessionId(deps.entryJournal.scope, entering),
+						committed: journal.record(entering, permitted),
+						onAccepted: async () => {
+							if (!permitted()) return false;
+							const active = { ...entering, phase: "active" as const };
+							if (!(await journal.record(active, permitted)) || !permitted()) {
+								if (witnesses.get(conditionId) === entering)
+									revoke(conditionId, "spent");
+								return false;
+							}
+							witnesses.set(conditionId, active);
+							return true;
+						},
+					}
+				: {}),
 			allowsDispatch: () => {
 				const allowed = evaluate(true);
 				if (!allowed && !reported) {
@@ -1641,6 +1732,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				"maker observed first live transition",
 			);
 		} catch {
+			revoke(conditionId, "spent");
 			candidate.facts.stop();
 		}
 	}
@@ -2168,6 +2260,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}): Promise<void> {
 		const session = sessions.get(verdict.conditionId);
 		if (!session) return;
+		revoke(verdict.conditionId, "spent");
 		sessions.delete(verdict.conditionId);
 		activeMarketsById.delete(verdict.conditionId);
 		activeStartMsById.delete(verdict.conditionId);
@@ -2225,6 +2318,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	async function finish(conditionId: string): Promise<void> {
 		const session = sessions.get(conditionId);
 		if (!session) return;
+		revoke(conditionId, "spent");
 		finished.add(conditionId);
 		sessions.delete(conditionId);
 		activeMarketsById.delete(conditionId);
@@ -2289,6 +2383,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		riskClear = false;
 		const changed = halt?.reason !== reason;
 		halt = { reason, nightStartMs: reading?.nightStartMs ?? null };
+		for (const id of sessions.keys()) revoke(id, "spent");
 		const running = [...sessions.entries()];
 		sessions.clear();
 		activeMarketsById.clear();
@@ -2471,9 +2566,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		timer = null;
 		if (!live()) return;
 		try {
+			journal?.retry(now());
 			const over: string[] = [];
 			for (const [conditionId, session] of sessions) {
 				if (session.job.state() === "stopped") {
+					revoke(conditionId, "spent");
 					const cleanup = stopSession(session);
 					const settled = cleanup.catch(() => {});
 					finishing.add(settled);
@@ -2530,6 +2627,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		async setExecution(enabled: boolean) {
 			executionEnabled = enabled;
 			if (!enabled) {
+				for (const id of sessions.keys()) revoke(id, "spent");
 				const running = [...sessions.values()];
 				sessions.clear();
 				activeMarketsById.clear();
@@ -2555,6 +2653,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				// Every session gets its stop even when another one rejects.
 				const results = await Promise.allSettled([
 					...finishing,
+					journal?.drain(),
 					...[...sessions.values()].map((session) => stopSession(session)),
 				]);
 				const failed = results.find((result) => result.status === "rejected");
