@@ -111,9 +111,17 @@ import {
 } from "./ai/run-tool-limit";
 import {
   composeToolSources,
+  createLaneReadToolSource,
   createPrincipalToolSource,
+  LANE_READ_TOOL_BUNDLE,
   PRINCIPAL_TOOL_BUNDLE,
 } from "./ai/principal-tool-source";
+import {
+  ARM_LANES,
+  armAliasesFor,
+  armStampUrl,
+} from "./twin/bindings";
+import { fetchArmStamp } from "./twin/stamp-fetch";
 import {
   type AiAdapterDeps,
   getContainer,
@@ -125,7 +133,24 @@ import {
 const NODE_TOOL_BUNDLE: readonly CatalogBoundTool[] = [
   ...POLY_CORE_TOOL_BUNDLE,
   ...PRINCIPAL_TOOL_BUNDLE,
+  ...LANE_READ_TOOL_BUNDLE,
 ];
+
+/**
+ * task.1791071166: the principal-free lane read over the public arm stamps of the lanes named in
+ * code. Module-scoped on purpose: it holds no principal and no credential.
+ */
+const LANE_READ_TOOL_SOURCE = createLaneReadToolSource({
+  lanes: Object.keys(ARM_LANES).map((lane) => ({
+    lane,
+    arms: armAliasesFor(lane),
+  })),
+  fetchArmStamp: async (lane, alias) => {
+    const url = armStampUrl(lane, alias);
+    if (!url) return { status: "failed", reason: "not_named" };
+    return fetchArmStamp(url, alias);
+  },
+});
 
 /**
  * Factory for creating NamespaceGraphRouter with all configured providers.
@@ -637,7 +662,10 @@ function createInProcProvider(
   });
 
   const cache = getMcpCache();
-  const baseTools = composeToolSources(principalToolSource, container.toolSource);
+  const baseTools = composeToolSources(
+    principalToolSource,
+    composeToolSources(LANE_READ_TOOL_SOURCE, container.toolSource)
+  );
   return new LangGraphInProcProvider({
     catalog: POLY_NODE_LANGGRAPH_CATALOG,
     completion: inprocAdapter,

@@ -90,3 +90,32 @@ export const polyMakerTwinSourceOperation = {
 	input: z.object({}).strict(),
 	output: PolyMakerTwinSourceSchema,
 } as const;
+
+/**
+ * One published paper arm (task.1791071166): the twin-source body of that arm plus the fields an
+ * autoresearch reader needs to judge return on cost. The settled window can span several control
+ * revisions; nothing here claims one config (the version-pinned rows are task.1791071148's).
+ * Same NOTHING_MORE rule: the alias is the only identity, never an account id.
+ */
+export const PolyMakerArmFactsSchema = z
+	.object({
+		alias: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/),
+		buy_cost_usdc: z.number().finite().nullable(),
+		open_markets: count.nullable(),
+		open_cost_usdc: z.number().finite().nullable(),
+	})
+	.strict();
+export type PolyMakerArmFacts = z.infer<typeof PolyMakerArmFactsSchema>;
+
+export const PolyMakerArmStampSchema = PolyMakerTwinSourceSchema.extend({
+	arm: PolyMakerArmFactsSchema,
+}).strict();
+export type PolyMakerArmStamp = z.infer<typeof PolyMakerArmStampSchema>;
+
+export const polyMakerArmStampOperation = {
+	id: "poly.maker.arm-stamp.v1",
+	summary:
+		"Public stamp of one paper arm this environment names in code: the twin-source body plus the arm alias and its settled buy cost and open cost",
+	input: z.object({ arm: z.string().min(1).max(40) }).strict(),
+	output: PolyMakerArmStampSchema,
+} as const;
