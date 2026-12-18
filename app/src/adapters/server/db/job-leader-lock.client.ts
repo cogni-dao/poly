@@ -279,7 +279,7 @@ export async function createJobLeaderLockSession(
 							AND datname = current_database()
 							AND usename = current_user
 							AND pid <> pg_backend_pid()
-							AND application_name LIKE 'cogni\_job\_leader:%'`,
+							AND starts_with(application_name, 'cogni_job_leader:')`,
 					new Promise<undefined>((resolve) => {
 						timer = setTimeout(() => resolve(undefined), 2_000);
 						timer.unref?.();
