@@ -18,6 +18,7 @@ import {
   createRunToolBudget,
   limitToolSuccessesPerRun,
   RUN_TOOL_BUDGET_EXCEEDED,
+  withFixedArgs,
 } from "@/bootstrap/ai/run-tool-limit";
 
 const CTX: ToolInvocationContext = { runId: "run", toolCallId: "call" };
@@ -161,5 +162,17 @@ describe("createRunToolBudget", () => {
 
     await first.wrap(runtime(exec)).exec({}, CTX);
     await expect(second.wrap(runtime(exec)).exec({}, CTX)).resolves.toBe("ok");
+  });
+});
+
+describe("withFixedArgs", () => {
+  it("replaces an argument the node knows and keeps the rest", async () => {
+    const exec = vi.fn(async () => "ok");
+    const tool = withFixedArgs(runtime(exec), { domain: "strategy" });
+
+    await tool.exec({ id: "h1", domain: "poly" }, CTX);
+
+    expect(exec).toHaveBeenCalledWith({ id: "h1", domain: "strategy" }, CTX);
+    expect(tool.id).toBe("core__edo_hypothesize");
   });
 });

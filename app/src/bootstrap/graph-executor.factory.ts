@@ -51,7 +51,10 @@ import {
   UsageCommitDecorator,
 } from "@cogni/graph-execution-host";
 import type { UserId } from "@cogni/ids";
-import { POLY_ALGORITHM_EVALUATION_GRAPH_NAME } from "@cogni/poly-graphs";
+import {
+  POLY_ALGO_AUTORESEARCH_EDO_DOMAIN,
+  POLY_ALGORITHM_EVALUATION_GRAPH_NAME,
+} from "@cogni/poly-graphs";
 import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared";
 import type { WriteRunKind } from "@cogni/work-items";
 import {
@@ -102,6 +105,7 @@ import {
   budgetToolSource,
   createRunToolBudget,
   limitToolSuccessesPerRun,
+  withFixedArgs,
 } from "./ai/run-tool-limit";
 import {
   composeToolSources,
@@ -720,9 +724,12 @@ function composeScheduleTools(
   const hypothesize = autoresearch
     ? base.getBoundTool(EDO_HYPOTHESIZE_NAME)
     : undefined;
+  // The hypothesis domain is the node's choice, not the model's: a tick that sent another one lost its only write.
   const limitedHypothesize = hypothesize
     ? limitToolSuccessesPerRun(
-        hypothesize,
+        withFixedArgs(hypothesize, {
+          domain: POLY_ALGO_AUTORESEARCH_EDO_DOMAIN,
+        }),
         1,
         "This run already recorded one hypothesis. Record at most one in a tick; put anything else in your receipt."
       )

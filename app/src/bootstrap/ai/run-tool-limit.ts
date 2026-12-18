@@ -120,3 +120,23 @@ export function budgetToolSource(
     hasToolId: (id) => base.hasToolId(id),
   };
 }
+
+/**
+ * ARGS_CODE_KNOWS: fix arguments the node already knows, whatever the model
+ * sent. On 2026-12-18 a tick on candidate-a was told the hypothesis domain,
+ * sent another one, and its one write was refused.
+ */
+export function withFixedArgs(
+  runtime: BoundToolRuntime,
+  fixed: Readonly<Record<string, unknown>>
+): BoundToolRuntime {
+  return {
+    ...runtime,
+    exec: (validatedArgs, ctx, ...rest) =>
+      runtime.exec(
+        { ...(validatedArgs as Record<string, unknown>), ...fixed },
+        ctx,
+        ...rest
+      ),
+  };
+}
