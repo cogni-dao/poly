@@ -226,6 +226,14 @@ describe("maker-condition-stats-read", () => {
 		expect(queryA?.sql).toContain("non_execution_proof");
 		expect(queryA?.sql).toContain("position_lifecycle");
 		expect(queryA?.sql).toContain("interval '5 minutes'");
+		expect(queryA?.sql).toContain("terminal_latest AS (");
+		expect(queryA?.sql).toContain("interval '7 days'");
+		expect(queryA?.sql).toContain("DISTINCT ON (condition_id)");
+		// bug.5199: newest terminal = latest status change (updated_at), not placement time.
+		expect(queryA?.sql).toMatch(
+			/ORDER BY condition_id, "poly_copy_trade_fills"\."updated_at" DESC, "poly_copy_trade_fills"\."observed_at" DESC, "poly_copy_trade_fills"\."client_order_id" DESC/,
+		);
+		expect(queryA?.sql).not.toContain("LATERAL");
 		expect(queryA?.params).toContain(ACCOUNT_ID);
 		expect(queryA?.params).toContain("live");
 		expect(queryA?.params).toContain(MAKER_ALGORITHM_ID);
@@ -334,6 +342,148 @@ describe("maker-condition-stats-read", () => {
 			"production",
 			MAKER_ALGORITHM_ID,
 		]);
+	});
+});
+
+describe("bug.5199 waitingReason with 0 open orders", () => {
+	const DECIDED = "2026-10-01T12:00:00.000Z";
+	const LATER = "2026-10-01T12:05:00.000Z";
+	const EARLIER = "2026-10-01T11:00:00.000Z";
+
+	async function readWith(input: {
+		open: number;
+		outcome: "placed" | "skipped" | "error";
+		reason: string;
+		terminal?: { reason: string | null; at: string } | null;
+	}) {
+		let calls = 0;
+		const db = {
+			execute: async (query: SQL) => {
+				calls += 1;
+				const { sql } = compileSql(query);
+				if (sql.includes("FROM fill_counts fc")) {
+					return [
+						{
+							condition_id: CID_A,
+							has_base: true,
+							buy_fills_count: 0,
+							sell_fills_count: 0,
+							open_orders_count: input.open,
+							resting_quotes: [],
+							terminal_reason: input.terminal?.reason ?? null,
+							terminal_observed_at: input.terminal?.at ?? null,
+						},
+					];
+				}
+				return [
+					{
+						condition_id: CID_A,
+						outcome: input.outcome,
+						reason: input.reason,
+						decided_at: DECIDED,
+						plan_status: "ready",
+						plan_detail: "pair_sum=0.98",
+						plan_quotes: [],
+					},
+				];
+			},
+		};
+		const stats = await readMakerConditionStats({
+			db,
+			billingAccountId: ACCOUNT_ID,
+			mode: "live",
+			conditionIds: [CID_A],
+		});
+		expect(calls).toBe(2);
+		return stats.get(CID_A);
+	}
+
+	it("placed + 0 open + canceled terminal shows the terminal reason, never quoted", async () => {
+		const stat = await readWith({
+			open: 0,
+			outcome: "placed",
+			reason: "quoted",
+			terminal: { reason: "quote_session_stopped", at: LATER },
+		});
+		expect(stat?.waitingReason).toBe("quote_session_stopped");
+		expect(stat?.waitingDetail).toBeNull();
+	});
+
+	it("placed + open > 0 keeps quoted", async () => {
+		const stat = await readWith({
+			open: 2,
+			outcome: "placed",
+			reason: "quoted",
+			terminal: { reason: "quote_session_stopped", at: LATER },
+		});
+		expect(stat?.waitingReason).toBe("quoted");
+		expect(stat?.waitingDetail).toBe("pair_sum=0.98");
+	});
+
+	it("skipped decision keeps its skip reason with 0 open", async () => {
+		const stat = await readWith({
+			open: 0,
+			outcome: "skipped",
+			reason: "pre_event",
+			terminal: { reason: "quote_session_stopped", at: LATER },
+		});
+		expect(stat?.waitingReason).toBe("pre_event");
+	});
+
+	it("placed + 0 open + filled terminal shows filled", async () => {
+		const stat = await readWith({
+			open: 0,
+			outcome: "placed",
+			reason: "quoted",
+			terminal: { reason: "filled", at: LATER },
+		});
+		expect(stat?.waitingReason).toBe("filled");
+	});
+
+	it("placed + 0 open + error terminal, no terminal row, or terminal older than the decision is unknown", async () => {
+		for (const terminal of [
+			{ reason: null, at: LATER },
+			null,
+			{ reason: "quote_session_stopped", at: EARLIER },
+		]) {
+			const stat = await readWith({
+				open: 0,
+				outcome: "placed",
+				reason: "quoted",
+				terminal,
+			});
+			expect(stat?.waitingReason).toBeNull();
+		}
+	});
+
+	it("a terminal-only row without a decision creates no stats entry", async () => {
+		const db = {
+			execute: async (query: SQL) => {
+				const { sql } = compileSql(query);
+				if (sql.includes("FROM fill_counts fc")) {
+					return [
+						{
+							condition_id: CID_A,
+							has_base: false,
+							buy_fills_count: 0,
+							sell_fills_count: 0,
+							open_orders_count: 0,
+							resting_quotes: [],
+							terminal_reason: "quote_session_stopped",
+							terminal_observed_at: LATER,
+						},
+					];
+				}
+				return [];
+			},
+		};
+		const stats = await readMakerConditionStats({
+			db,
+			billingAccountId: ACCOUNT_ID,
+			mode: "live",
+			conditionIds: [CID_A],
+		});
+		expect(stats.size).toBe(0);
 	});
 });
 

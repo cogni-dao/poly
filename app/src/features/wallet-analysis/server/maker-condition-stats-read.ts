@@ -13,7 +13,8 @@
  *     `billing_account_id`, `mode`, and `algorithm_id = 'poly.market-maker.two-sided'`.
  *   - BOUNDED_SQL: input `conditionIds` are normalized, deduped, and capped at
  *     224; `readMakerSlateConditionIds` caps slate extraction at 24. Executes
- *     at most 2 set-based queries (fills + resting open orders CTE; bounded
+ *     at most 2 set-based queries (fills + resting open orders + `terminal_latest`
+ *     CTE, windowed to 7 days; bounded
  *     index-backed recent-tape CTE over
  *     `poly_copy_trade_decisions_account_algorithm_tape_idx`). Zero N+1, zero
  *     `CROSS JOIN LATERAL` over arbitrary copy-trade conditions, and zero
@@ -59,6 +60,10 @@ type FillsAndRestingRow = {
 	sell_fills_count: number | string;
 	open_orders_count: number | string;
 	resting_quotes: unknown;
+	/** False when the row exists only because of `terminal_latest`. */
+	has_base?: boolean | null;
+	terminal_reason?: string | null;
+	terminal_observed_at?: Date | string | null;
 };
 
 type LatestDecisionRow = {
@@ -320,6 +325,25 @@ export function buildMakerFillsAndRestingOrdersQuery(input: {
 				AND limit_price IS NOT NULL
 			GROUP BY condition_id, token_id, side, limit_price
 		),
+		terminal_latest AS (
+			SELECT DISTINCT ON (condition_id)
+				${normalizedConditionExpr} AS condition_id,
+				CASE
+					WHEN ${polyCopyTradeFills.status} = 'canceled'
+						THEN NULLIF(${polyCopyTradeFills.attributes}->>'reason', '')
+					WHEN ${polyCopyTradeFills.status} = 'filled' THEN 'filled'
+					ELSE NULL
+				END AS terminal_reason,
+				${polyCopyTradeFills.observedAt} AS terminal_observed_at
+			FROM ${polyCopyTradeFills}
+			WHERE ${polyCopyTradeFills.billingAccountId} = ${input.billingAccountId}
+				AND ${polyCopyTradeFills.mode} = ${input.mode}
+				AND ${polyCopyTradeFills.algorithmId} = ${MAKER_ALGORITHM_ID}
+				AND ${polyCopyTradeFills.status} IN ('canceled', 'filled', 'error')
+				AND ${polyCopyTradeFills.observedAt} >= now() - interval '7 days'
+				AND ${normalizedConditionExpr} = ANY(${cidsArraySql})
+			ORDER BY condition_id, ${polyCopyTradeFills.updatedAt} DESC, ${polyCopyTradeFills.observedAt} DESC, ${polyCopyTradeFills.clientOrderId} DESC
+		),
 		resting_quotes_by_cond AS (
 			SELECT
 				condition_id,
@@ -338,16 +362,29 @@ export function buildMakerFillsAndRestingOrdersQuery(input: {
 			GROUP BY condition_id
 		)
 		SELECT
-			COALESCE(fc.condition_id, rc.condition_id) AS condition_id,
-			COALESCE(fc.buy_fills_count, 0)::int AS buy_fills_count,
-			COALESCE(fc.sell_fills_count, 0)::int AS sell_fills_count,
-			COALESCE(rc.open_orders_count, 0)::int AS open_orders_count,
-			COALESCE(rq.resting_quotes, '[]'::jsonb) AS resting_quotes
-		FROM fill_counts fc
-		FULL OUTER JOIN resting_counts rc
-			ON rc.condition_id = fc.condition_id
-		LEFT JOIN resting_quotes_by_cond rq
-			ON rq.condition_id = COALESCE(fc.condition_id, rc.condition_id)
+			COALESCE(base.condition_id, tl.condition_id) AS condition_id,
+			(base.condition_id IS NOT NULL) AS has_base,
+			COALESCE(base.buy_fills_count, 0)::int AS buy_fills_count,
+			COALESCE(base.sell_fills_count, 0)::int AS sell_fills_count,
+			COALESCE(base.open_orders_count, 0)::int AS open_orders_count,
+			COALESCE(base.resting_quotes, '[]'::jsonb) AS resting_quotes,
+			tl.terminal_reason,
+			tl.terminal_observed_at
+		FROM (
+			SELECT
+				COALESCE(fc.condition_id, rc.condition_id) AS condition_id,
+				fc.buy_fills_count,
+				fc.sell_fills_count,
+				rc.open_orders_count,
+				rq.resting_quotes
+			FROM fill_counts fc
+			FULL OUTER JOIN resting_counts rc
+				ON rc.condition_id = fc.condition_id
+			LEFT JOIN resting_quotes_by_cond rq
+				ON rq.condition_id = COALESCE(fc.condition_id, rc.condition_id)
+		) base
+		FULL OUTER JOIN terminal_latest tl
+			ON tl.condition_id = base.condition_id
 	`;
 }
 
@@ -413,6 +450,41 @@ export function buildMakerLatestDecisionsQuery(input: {
 }
 
 /**
+ * bug.5199: a placed decision's `quoted` is not a reason to wait. With 0 open
+ * orders and a latest placed decision, show the newest terminal order reason
+ * (only if it is not older than that decision), else null (the UI renders unknown). Skipped/error
+ * decisions keep their own reason; open orders keep the decision reason.
+ */
+export function resolveWaitingReason(input: {
+	decisionReason: string | null;
+	decisionOutcome: "placed" | "skipped" | "error" | null;
+	decidedAt: Date | string | null | undefined;
+	openOrdersCount: number;
+	terminalReason: string | null | undefined;
+	terminalObservedAt: Date | string | null | undefined;
+}): string | null {
+	if (input.decisionOutcome !== "placed" || input.openOrdersCount > 0) {
+		return input.decisionReason;
+	}
+	const terminal =
+		typeof input.terminalReason === "string" &&
+		input.terminalReason.trim().length > 0
+			? input.terminalReason.trim()
+			: null;
+	const decidedMs = new Date(input.decidedAt ?? Number.NaN).getTime();
+	const observedMs = new Date(input.terminalObservedAt ?? Number.NaN).getTime();
+	if (
+		terminal !== null &&
+		Number.isFinite(decidedMs) &&
+		Number.isFinite(observedMs) &&
+		observedMs >= decidedMs
+	) {
+		return terminal;
+	}
+	return null;
+}
+
+/**
  * Read bounded per-condition market-maker fills, resting open orders, and
  * latest decision/plan stats for up to 224 conditions using <= 2 SQL queries.
  */
@@ -459,7 +531,7 @@ export async function readMakerConditionStats(input: {
 	for (const cid of boundedCids) {
 		const fillsRow = fillsByCond.get(cid);
 		const decisionRow = decisionsByCond.get(cid);
-		if (!fillsRow && !decisionRow) continue;
+		if ((!fillsRow || fillsRow.has_base === false) && !decisionRow) continue;
 
 		const buyFillsCount = nonnegativeInt(fillsRow?.buy_fills_count);
 		const sellFillsCount = nonnegativeInt(fillsRow?.sell_fills_count);
@@ -479,12 +551,21 @@ export async function readMakerConditionStats(input: {
 			decisionRow?.plan_status === "blocked"
 				? decisionRow.plan_status
 				: null;
-		const waitingReason =
+		const decisionReason =
 			typeof decisionRow?.reason === "string" &&
 			decisionRow.reason.trim().length > 0
 				? decisionRow.reason.trim()
 				: null;
+		const waitingReason = resolveWaitingReason({
+			decisionReason,
+			decisionOutcome: latestDecisionOutcome,
+			decidedAt: decisionRow?.decided_at,
+			openOrdersCount,
+			terminalReason: fillsRow?.terminal_reason,
+			terminalObservedAt: fillsRow?.terminal_observed_at,
+		});
 		const waitingDetail =
+			waitingReason === decisionReason &&
 			typeof decisionRow?.plan_detail === "string" &&
 			decisionRow.plan_detail.trim().length > 0
 				? decisionRow.plan_detail.trim()
