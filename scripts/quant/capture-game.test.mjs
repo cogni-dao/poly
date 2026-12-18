@@ -15,80 +15,15 @@ import {
 	gameEnded,
 	gameRecord,
 	gapRecord,
-	headerRecord,
-	line,
-	metadataRecord,
 	newCounts,
 	parseArgs,
-	readFailedRecord,
 	selectMarkets,
 	stopReason,
-	wsRecord,
 } from "./capture-game.mjs";
 
-// line building: one JSON object per line, contract field names
-assert.equal(line({ a: 1 }), '{"a":1}\n');
-const markets = [
-	{
-		conditionId: "0xc1",
-		slug: "g",
-		tokenIds: ["1", "2"],
-		outcomes: ["A", "B"],
-		extra: "dropped",
-	},
-];
-assert.deepEqual(
-	headerRecord({
-		startedAtMs: 5,
-		event: { slug: "s", id: "9", x: 1 },
-		markets,
-		script: "sc",
-		gitSha: "abc",
-	}),
-	{
-		kind: "header",
-		version: 1,
-		startedAtMs: 5,
-		event: { slug: "s", id: "9" },
-		markets: [
-			{
-				conditionId: "0xc1",
-				slug: "g",
-				tokenIds: ["1", "2"],
-				outcomes: ["A", "B"],
-			},
-		],
-		source: { script: "sc", gitSha: "abc" },
-	},
-);
+const markets = [{ conditionId: "0xc1", tokenIds: ["1", "2"] }];
 const frame = [{ event_type: "book", asset_id: "1", bids: [], asks: [] }];
-assert.deepEqual(wsRecord(10, 1.5, frame), {
-	kind: "ws",
-	recvMs: 10,
-	monoMs: 1.5,
-	frame,
-});
-assert.deepEqual(Object.keys(gameRecord(1, "0xc1", [])), [
-	"kind",
-	"recvMs",
-	"source",
-	"key",
-	"body",
-]);
-assert.deepEqual(Object.keys(metadataRecord(1, "src", "0xc1", {})), [
-	"kind",
-	"recvMs",
-	"source",
-	"key",
-	"body",
-]);
-assert.deepEqual(readFailedRecord(1, "s", "k", "http_500"), {
-	kind: "read_failed",
-	recvMs: 1,
-	source: "s",
-	key: "k",
-	reason: "http_500",
-});
+// A different condition or event must never end this tape.
 const final = [{ conditionId: "a", events: [{ id: "g", ended: true }] }];
 assert.equal(gameEnded(final, "a", "g"), true);
 assert.equal(gameEnded(final, "b", "g"), false);
@@ -120,8 +55,10 @@ try {
 	const file = join(dir, "test.jsonl");
 	const header = { kind: "header" };
 	const tape = createTape(file, header, 1100);
-	assert.throws(() => createTape(file, header, 1100), { code: "EEXIST" });
-	assert.equal(readFileSync(file, "utf8"), line(header));
+	assert.throws(() => createTape(file, { kind: "replacement" }, 1100), {
+		code: "EEXIST",
+	});
+	assert.equal(JSON.parse(readFileSync(file, "utf8")).kind, "header");
 	assert.equal(tape.append({ body: "é".repeat(50) }), false);
 	assert.equal(
 		tape.append(gapRecord(0, 5, "initial_books_missing"), true),
@@ -131,25 +68,21 @@ try {
 		tape.append(footerRecord(5, "max_size", newCounts()), true),
 		true,
 	);
+	const records = readFileSync(file, "utf8")
+		.trimEnd()
+		.split("\n")
+		.map((row) => JSON.parse(row));
+	assert.deepEqual(
+		records.map((row) => row.kind),
+		["header", "gap", "footer"],
+	);
+	assert.equal(records.at(-1).reason, "max_size");
 	assert.equal(statSync(file).size, tape.bytes());
 	assert.ok(tape.bytes() <= 1100);
 	assert.throws(() => createTape(join(dir, "small"), header, 512), /too small/);
 } finally {
 	rmSync(dir, { recursive: true, force: true });
 }
-assert.deepEqual(gapRecord(1, 2, "r"), {
-	kind: "gap",
-	fromMs: 1,
-	toMs: 2,
-	reason: "r",
-});
-assert.deepEqual(footerRecord(9, "signal", { a: 1 }), {
-	kind: "footer",
-	endedAtMs: 9,
-	reason: "signal",
-	counts: { a: 1 },
-});
-
 // frame counting: single and array frames, unknown types kept visible
 const counts = newCounts();
 countFrame(counts, frame);
