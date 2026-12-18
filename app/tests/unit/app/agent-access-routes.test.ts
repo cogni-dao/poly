@@ -3,10 +3,10 @@
 
 /**
  * Module: `@tests/unit/app/agent-access-routes`
- * Purpose: Handler-level proof of the two routes that replaced Poly's own grant routes (migration 0093): the person's own table `/api/v1/agent-access/mine` (human
- *   plane) and the agent's ask `/api/v1/agent/access-requests` (AI plane).
+ * Purpose: Handler-level proof of the two routes that replaced Poly's own grant routes (migration 0093): the account owner's own table
+ *   `/api/v1/agent-access/mine` (a session or the owner's own key) and the agent's ask `/api/v1/agent/access-requests`.
  * Scope: The real route files and the real `@cogni/agent-grants/http` cores; session, container and the route wrapper are the only fakes.
- * Invariants: HUMAN_ROUTES_SESSION_ONLY (any Authorization header is 403 before a read), COOKIE_WRITES_ARE_SAME_ORIGIN (a session ask needs Poly's own Origin),
+ * Invariants: SAME_DOOR (a session and a bearer reach the same core; bug.0112), SESSION_POST_ORIGIN (a session write needs Poly's canonical Origin),
  *   SELF_REQUEST_ONLY (the principal is the caller, never the body).
  * Side-effects: none
  * Links: src/app/api/v1/agent-access/mine/route.ts, src/app/api/v1/agent/access-requests/route.ts
@@ -16,7 +16,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const io = vi.hoisted(() => ({
-  sessionUser: vi.fn(),
   agentUser: vi.fn(),
   listMine: vi.fn(),
   turnMineOn: vi.fn(),
@@ -25,7 +24,6 @@ const io = vi.hoisted(() => ({
   actorKind: vi.fn(),
 }));
 
-vi.mock("@/lib/auth/server", () => ({ getServerSessionUser: () => io.sessionUser() }));
 vi.mock("@/app/_lib/auth/session", () => ({ getSessionUser: () => io.agentUser() }));
 vi.mock("@/app/_lib/auth/request-identity", () => ({ resolveRequestActorKind: () => io.actorKind() }));
 vi.mock("@/app/_lib/approval-origin", () => ({ resolveAgentApprovalOrigin: () => "https://poly.example" }));
@@ -66,52 +64,62 @@ const write = (method: string, headers: Record<string, string> = {}, body: unkno
 
 beforeEach(() => {
   vi.clearAllMocks();
-  io.sessionUser.mockResolvedValue({ id: "person-fixture" });
   io.agentUser.mockResolvedValue({ id: "agent-fixture" });
   io.actorKind.mockResolvedValue("agent");
   io.listMine.mockResolvedValue({ permissions: [], more: 0 });
   io.turnMineOn.mockResolvedValue({ changed: true });
 });
 
-describe("/api/v1/agent-access/mine (human plane)", () => {
+describe("/api/v1/agent-access/mine (the account owner: a session or its own key, SAME_DOOR)", () => {
+  const asPerson = () => {
+    io.agentUser.mockResolvedValue({ id: "person-fixture" });
+    io.actorKind.mockResolvedValue("user");
+  };
+
   it("lists the signed-in person's own table", async () => {
+    asPerson();
     const res = await GET(new Request(mine));
     expect(res.status).toBe(200);
     expect(io.listMine).toHaveBeenCalledWith("person-fixture");
     expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
-  it.each([
-    ["GET", () => GET(new Request(mine, { headers: { authorization: "Bearer cogni_ag_sk_v1_x" } }))],
-    ["POST", () => POST(write("POST", { authorization: "Bearer cogni_ag_sk_v1_x", ...ownOrigin }))],
-    ["DELETE", () => DELETE(write("DELETE", { authorization: "Bearer cogni_ag_sk_v1_x", ...ownOrigin }))],
-    ["preview", () => preview(write("POST", { authorization: "Bearer cogni_ag_sk_v1_x", ...ownOrigin }))],
-  ])("refuses a bearer on %s with 403 human_session_required before any read or write", async (_name, call) => {
-    const res = await call();
-    expect(res.status).toBe(403);
-    expect(await res.json()).toEqual({ error: "human_session_required" });
-    expect(io.sessionUser).not.toHaveBeenCalled();
-    expect(io.listMine).not.toHaveBeenCalled();
-    expect(io.turnMineOn).not.toHaveBeenCalled();
+  it("lets an agent that owns its account list and turn On by its own key, with no Origin (bug.0112)", async () => {
+    const list = await GET(new Request(mine, { headers: { authorization: "Bearer cogni_ag_sk_v1_x" } }));
+    expect(list.status).toBe(200);
+    expect(io.listMine).toHaveBeenCalledWith("agent-fixture");
+    const on = await POST(write("POST", { authorization: "Bearer cogni_ag_sk_v1_x" }, { principalUserId: "node-ai-fixture", scope: "account:read" }));
+    expect(on.status).toBe(200);
+    expect(io.turnMineOn).toHaveBeenCalledTimes(1);
+    // The approver is the key's own principal; the core's one gate decides on the account it owns.
+    expect(io.turnMineOn.mock.calls[0]?.[0]).toEqual({ userId: "agent-fixture", admin: null });
   });
 
-  it("401s with no session", async () => {
-    io.sessionUser.mockResolvedValue(null);
-    const res = await GET(new Request(mine));
-    expect(res.status).toBe(401);
+  it("401s with no caller (no session and no valid key) before any read or write", async () => {
+    io.agentUser.mockResolvedValue(null);
+    for (const call of [() => GET(new Request(mine)), () => POST(write("POST", ownOrigin)), () => preview(write("POST", ownOrigin))]) {
+      expect((await call()).status).toBe(401);
+    }
     expect(io.listMine).not.toHaveBeenCalled();
+    expect(io.turnMineOn).not.toHaveBeenCalled();
   });
 
   it.each([
     ["a foreign Origin", { origin: "https://evil.example", host: "poly.example" }],
     ["no Origin", { host: "poly.example" }],
-  ])("refuses a cookie write with %s and writes nothing", async (_name, headers) => {
-    const res = await POST(write("POST", headers));
-    expect(res.status).toBe(403);
+    ["a null Origin", { origin: "null", host: "poly.example" }],
+  ])("refuses a session write with %s as 403 invalid_origin and writes nothing", async (_name, headers) => {
+    asPerson();
+    for (const call of [() => POST(write("POST", headers)), () => DELETE(write("DELETE", headers))]) {
+      const res = await call();
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: "invalid_origin" });
+    }
     expect(io.turnMineOn).not.toHaveBeenCalled();
   });
 
   it("turns an ask On as the signed-in person (the approver is the session, never the body)", async () => {
+    asPerson();
     const res = await POST(write("POST", ownOrigin, { token: "t".repeat(43), accountId: "someone-elses" }));
     expect(res.status).toBe(200);
     expect(io.turnMineOn).toHaveBeenCalledTimes(1);

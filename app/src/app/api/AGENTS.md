@@ -78,7 +78,7 @@ routes direct adapter, persistence or feature-policy ownership.
   - `/api/v1/knowledge/index` [GET] - content-free knowledge routing projection with optional useWhen filter
   - `/api/v1/agent/register` [POST] - unauthenticated machine actor registration (returns Bearer API key)
   - `/api/v1/agent/access-requests` [GET, POST] - bearer-only: an agent asks for a permission for itself (the shared `@cogni/agent-grants/http` core) and lists its own asks and grants
-  - `/api/v1/agent-access/mine` [GET, POST, DELETE] and `/api/v1/agent-access/mine/preview` [POST] - session-only: the account owner turns an AI's `account:read` On or Off on `/profile`
+  - `/api/v1/agent-access/mine` [GET, POST, DELETE] and `/api/v1/agent-access/mine/preview` [POST] - the account owner, by session (a write needs Poly's canonical Origin) or by its own key (SAME_DOOR, node-template bug.0112), turns an AI's `account:read` On or Off; a person does it on `/profile`
   - `/api/v1/poly/account/target-positions` [GET] - delegated, account-scoped saved target positions
   - `/api/v1/poly/research/target-positions` [GET] - owner-session saved target positions
   - `/api/v1/poly/account/market-deltas` [GET] - delegated, account-scoped saved market-delta rows and SQL aggregates (story.5031)
