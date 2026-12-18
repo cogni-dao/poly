@@ -590,7 +590,6 @@ export function createMarketMakerRuntime(
 		plannerInput: MarketMakerInput;
 		facts: MarketMakerMarketFacts | null;
 	} {
-		hydrating = false;
 		recordOwnFills(input.ownFills ?? []);
 		reconcileOrderMetadata(input.ownOrders, pruneOrderMeta);
 		const mergedRows =
@@ -747,6 +746,9 @@ export function createMarketMakerRuntime(
 	return {
 		refreshAccount,
 		async decide(input) {
+			// A frame can request cancellations before inventory admission.
+			// Only the first admitted evaluation ends recovery.
+			if (baselineExposureKnown) hydrating = false;
 			const { plannerInput, facts } = plannerInputFor(input, true);
 			const decision = buildDecision(
 				input,

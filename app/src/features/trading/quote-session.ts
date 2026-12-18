@@ -1768,6 +1768,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					throw new Error("retained_order_unresolved");
 				settled = true;
 			}
+			if (!admitted) {
+				await ticking;
+				if (!admitted) throw new Error("inventory_unavailable");
+			}
 			if (settled) {
 				// Join any read started before the settlement, then fetch new inventory.
 				await ticking;

@@ -506,7 +506,7 @@ describe("quote session", () => {
 		expect(h.inputs).toHaveLength(1);
 		await h.session.stop();
 	});
-	it.each(["handover", "off", "missing", "partial"])(
+	it.each(["handover", "off", "missing", "partial", "inventory"])(
 		"checks inherited venue identity before a new send and honors %s",
 		async (kind) => {
 			const h = harness({
@@ -529,6 +529,9 @@ describe("quote session", () => {
 						size_usdc: 2.35,
 					},
 				],
+				refreshAccount: async () => {
+					if (kind === "inventory") throw new Error("inventory unavailable");
+				},
 				isMakerOrderSettled: async () => false,
 				getOrder: async () =>
 					kind === "missing"
@@ -561,7 +564,8 @@ describe("quote session", () => {
 					filled_size_usdc: 0.94,
 				});
 				expect(h.log).toContain("cancel:old");
-			} else if (kind === "missing") expect(h.inputs).toHaveLength(0);
+			} else if (kind === "missing" || kind === "inventory")
+				expect(h.inputs).toHaveLength(0);
 			else
 				expect(h.inputs[0]?.ownOrders[0]).toMatchObject({
 					orderId: "old",
@@ -570,7 +574,7 @@ describe("quote session", () => {
 				});
 			await h.session.stop(kind === "off" ? undefined : "handover");
 			expect(h.log.includes("cancel:old")).toBe(
-				kind === "off" || kind === "partial",
+				kind === "off" || kind === "partial" || kind === "inventory",
 			);
 		},
 	);
