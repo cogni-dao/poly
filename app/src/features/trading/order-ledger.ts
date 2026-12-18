@@ -45,6 +45,7 @@ import {
 	sum,
 } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
+import pLimit from "p-limit";
 import type { Logger } from "pino";
 import { parseUnits } from "viem";
 import { isFixedQualificationReservation } from "@/features/deploy-qualification/service";
@@ -187,6 +188,8 @@ export interface OrderLedgerDeps {
 	 * recovery pages) so they stay off `appDb` and off `serviceDb` (`/readyz`).
 	 */
 	readDb: PostgresJsDatabase<Record<string, unknown>>;
+	/** Submit only one maker transaction at a time to the shared read pool. */
+	serializeMakerReads?: boolean;
 	/**
 	 * bug.5129 — the trading hot-path pool (service role, BYPASSRLS) for
 	 * per-order writes on the placement and cancel paths: `markOrderId`,
@@ -382,24 +385,21 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		write: (db: AnyDb, marks: DbTimingMarks) => Promise<T>,
 	): Promise<T> => timeDbOnPool("trading", (marks) => write(deps.hotDb, marks));
 
-	const onReadPool = <T>(
-		fn: (
-			db: PostgresJsDatabase<Record<string, unknown>>,
-			marks: DbTimingMarks,
-		) => Promise<T>,
-	): Promise<T> =>
-		timeDbOnPool("service_read", (marks) => fn(deps.readDb, marks));
-
+	// Shared across tenants. Queue before acquisition so authority reads can
+	// interleave. Admission and driver wait both count toward service_read wait.
+	const admitRead = deps.serializeMakerReads ? pLimit(1) : undefined;
 	const runMakerReadTx = <T>(
 		fn: (tx: PostgresJsDatabase<Record<string, unknown>>) => Promise<T>,
 	): Promise<T> =>
-		onReadPool((db, marks) =>
-			db.transaction(async (tx) => {
-				marks.held();
-				await tx.execute(sql`SET LOCAL statement_timeout = '2500ms'`);
-				return fn(tx);
-			}),
-		);
+		timeDbOnPool("service_read", (marks) => {
+			const read = () =>
+				deps.readDb.transaction(async (tx) => {
+					marks.held();
+					await tx.execute(sql`SET LOCAL statement_timeout = '2500ms'`);
+					return fn(tx);
+				});
+			return admitRead ? admitRead(read) : read();
+		});
 
 	// `forTenant(ctx)` opens a `withTenantScope(appDb, ctx.created_by_user_id, ...)`
 	// transaction around each tenant-scoped read so Postgres RLS on

@@ -1504,7 +1504,17 @@ describe("market-maker slate (task.1791071066)", () => {
 		h.nowRef.ms = transition + 2_000;
 		h.scenario.metadataAt.set(TOKEN_A, h.nowRef.ms);
 		await h.poll();
+		expect(h.phase("initial_batch_refused")).toEqual([]);
+		// The later clock expiry must not replace the first latched reason.
+		h.nowRef.ms += 30_000;
 		expect(h.fences[0]?.()).toBe(false);
+		expect(h.phase("initial_batch_refused")).toEqual([
+			expect.objectContaining({
+				reason: "metadata_stale",
+				observed_at_ms: transition + 2_000,
+				window_open: true,
+			}),
+		]);
 		await h.lane.stop();
 	});
 
@@ -1806,6 +1816,16 @@ describe("market-maker slate (task.1791071066)", () => {
 		await h.control(false);
 		await h.control(true);
 		expect(h.fences[0]?.()).toBe(false);
+		expect(h.fences[0]?.()).toBe(false);
+		expect(h.phase("initial_batch_refused")).toEqual([
+			expect.objectContaining({
+				reason: "control_inactive",
+				execution_enabled: true,
+				risk_clear: true,
+				control_allowed: false,
+				window_open: true,
+			}),
+		]);
 		await h.lane.stop();
 	});
 
@@ -2154,6 +2174,13 @@ describe("market-maker slate (task.1791071066)", () => {
 			await pendingTick;
 			await tick();
 			expect(h.fences[0]?.()).toBe(false);
+			expect(h.phase("initial_batch_refused")).toEqual([
+				expect.objectContaining({
+					reason: "control_inactive",
+					risk_clear: false,
+					control_allowed: null,
+				}),
+			]);
 			await h.lane.stop();
 		});
 
@@ -2462,6 +2489,37 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 				limits,
 			),
 		).toBeNull();
+	});
+
+	it("shares only identical exposure windows within a reading and splits them at noon", async () => {
+		const start = Date.parse("2026-12-13T23:00:00Z");
+		const noon = Date.parse("2026-12-14T12:00:00Z");
+		let now = noon - 1;
+		const calls: number[] = [];
+		const read = createMarketMakerRiskReader({
+			limits: {
+				nightLossStopUsd: 30,
+				lossBudgetUsd: 100,
+				maxOpenCostUsd: 100,
+				canaryStartMs: start,
+			},
+			algorithmId: "poly.market-maker.two-sided",
+			exposureSince: async ({ since }) => {
+				calls.push(since.getTime());
+				if (calls.length === 2) throw new Error("ledger unavailable");
+				return [row(M1, "t1", 10, 6.2)];
+			},
+			readMarks: async () => marks,
+			now: () => now,
+		});
+		const reading = await read();
+		expect(reading.nightLossUsd).toBeCloseTo(0.2);
+		expect(reading.totalLossUsd).toBe(reading.nightLossUsd);
+		await expect(read()).rejects.toThrow("ledger unavailable");
+		expect(calls).toEqual([start, start]);
+		now = noon;
+		await read();
+		expect(calls).toEqual([start, start, noon, start]);
 	});
 
 	it("reads tonight and the canary since its start from the ledger, and marks each condition once", async () => {
