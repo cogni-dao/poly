@@ -2611,6 +2611,105 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			vi.useRealTimers();
 		}
 	});
+	it("sweeps without retention and never admits when the venue listing fails", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const id = `0x${"1".repeat(64)}`,
+			billingAccountId = "acct",
+			environment = "candidate-a",
+			orderId = "old";
+		const control = {
+			billingAccountId,
+			environment,
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			priorEnabled: true,
+			revision: 1,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
+			updatedAt: new Date(),
+		};
+		const retained = new Map([[id, new Map()]]);
+		const emit = vi.fn();
+		const enable = vi.fn(async () => {}),
+			disable = vi.fn(async () => {}),
+			cancel = vi.fn(async () => ({ status: "canceled" }));
+		const rt = startMakerControlRuntime({
+			current: () => true,
+			environment,
+			leaderEpoch: 1,
+			buildSha: "new",
+			emit,
+			store: {
+				listMakerControls: async () => [{ ...control }],
+				setObservation: vi.fn(),
+			},
+			ledger: {
+				listMakerRecoveryPage: async ({ mode }: { mode: string }) =>
+					mode === "live"
+						? [
+								{
+									target_id: marketMakerTargetId(id),
+									billing_account_id: billingAccountId,
+									mode,
+									status: "open",
+									order_id: orderId,
+									created_at: new Date(),
+									client_order_id: "coid",
+									attributes: {
+										market_id: `prediction-market:polymarket:${id}`,
+										condition_id: id,
+										token_id: "1001",
+										side: "BUY",
+										size_usdc: 2.35,
+										limit_price: 0.47,
+									},
+								},
+							]
+						: [],
+				recordMakerCancelAck: vi.fn(),
+				updateStatus: vi.fn(),
+			} as never,
+			resolveVenue: async () => "live",
+			readVenue: async () => {
+				throw new Error("venue_unavailable");
+			},
+			executor: async () =>
+				({
+					cancelOrderWithOutcome: cancel,
+					getOrder: async () => ({
+						found: {
+							order_id: orderId,
+							status: "canceled",
+							filled_size_usdc: 0,
+						},
+					}),
+				}) as never,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(500);
+			expect(cancel).not.toHaveBeenCalled();
+			rt.setObserver(async () => ({
+				enable,
+				disable,
+				stop: vi.fn(async () => {}),
+				recovery: { revision: 1, venue: "live", markets: () => retained },
+			}));
+			await vi.advanceTimersByTimeAsync(1100);
+			expect(enable).not.toHaveBeenCalled();
+			expect(retained.get(id)?.has(orderId)).toBe(false);
+			expect(cancel).toHaveBeenCalledWith(orderId);
+			expect(emit).toHaveBeenCalledWith(
+				expect.objectContaining({ phase: "venue_read_failed" }),
+				"maker venue read failed",
+			);
+		} finally {
+			await rt.stop();
+			vi.useRealTimers();
+		}
+	});
 	it("sweeps unresolved orphan maker rows with no control row and skips executor when empty", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(

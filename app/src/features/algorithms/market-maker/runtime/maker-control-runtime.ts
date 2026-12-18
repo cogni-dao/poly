@@ -1149,9 +1149,24 @@ export function startMakerControlRuntime(deps: {
 							(!candidates || (resolvedVenue === "live" && !deps.readVenue))
 						)
 							throw new Error("maker_recovery_binding");
+						// A failed venue listing still sweeps every identifiable row, with no
+						// retention, and can never admit execution on this pass.
+						let venueUnread = false;
 						const venue =
 							candidates?.size && resolvedVenue === "live"
-								? await deps.readVenue?.(account)
+								? await deps.readVenue?.(account).catch(() => {
+										venueUnread = true;
+										deps.emit(
+											{
+												event: EVENT_NAMES.POLY_MAKER_CONTROL,
+												billing_account_id: account,
+												revision: row.revision,
+												phase: "venue_read_failed",
+											},
+											"maker venue read failed",
+										);
+										return undefined;
+									})
 								: undefined;
 						if (!stillCurrent()) return;
 						const listed = new Map(venue?.orders.map((o) => [o.orderId, o]));
@@ -1200,7 +1215,7 @@ export function startMakerControlRuntime(deps: {
 							return true;
 						};
 						const complete = await recoverAccountModes({
-							retain: candidates?.size ? retain : undefined,
+							retain: candidates?.size && !venueUnread ? retain : undefined,
 							account,
 							modes,
 							scanMap: snapshot.scans,
@@ -1232,6 +1247,7 @@ export function startMakerControlRuntime(deps: {
 								!recovery
 							);
 						const confirmed =
+							!venueUnread &&
 							!unknown &&
 							stable &&
 							quietAtStart &&
