@@ -4,10 +4,9 @@
 
 ## Metadata
 
-- **Last reviewed:** 2026-12-17
-
 - **Owners:** @derekg1729
 - **Status:** stable
+- **Last reviewed:** 2026-12-18
 
 ## Purpose
 
@@ -30,7 +29,10 @@ Infrastructure implementations of ports including server/, worker/, cli/, and te
 
 ## Public Surface
 
-- **Exports:** `readScheduleOverview` (bounded schedule summaries for Poly), Port implementations for bootstrap injection (including the atomic Drizzle identity-binding adapter), database client (db, Database), MimirMetricsAdapter, ViemEvmOnchainClient, EvmRpcOnChainVerifierAdapter, EvmOnchainClient (type), GitHubWebhookNormalizer (ingestion), scheduling adapters (re-exported from @cogni/db-client)
+- `server/maker-entry.ts` writes maker eligibility changes under the current control revision.
+- `server/maker-runtime-retention.ts` removes expired maker state in bounded batches on the service pool.
+
+- **Exports:** Port implementations for bootstrap injection (including the atomic Drizzle identity-binding adapter), database client (db, Database), MimirMetricsAdapter, ViemEvmOnchainClient, EvmRpcOnChainVerifierAdapter, EvmOnchainClient (type), GitHubWebhookNormalizer (ingestion), scheduling adapters (re-exported from @cogni/db-client)
 - **CLI (if any):** cli/ adapter implementations
 - **Env/Config keys:** DATABASE_URL, LITELLM_BASE_URL, LITELLM_MASTER_KEY, PROMETHEUS_QUERY_URL, PROMETHEUS_READ_USERNAME, PROMETHEUS_READ_PASSWORD, ANALYTICS_QUERY_TIMEOUT_MS, EVM_RPC_URL
 - **Files considered API:** Port implementation exports, database client, onchain client interfaces

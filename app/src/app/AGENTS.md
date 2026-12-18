@@ -49,12 +49,12 @@ Next.js App Router delivery layer. UI pages and API routes that expose features 
 - **Routes (if any):**
   - Public pages: `/` (homepage via `(public)/page.tsx`)
   - Protected pages: `/chat` (via `(app)/chat/page.tsx`)
+  - Venue orders: `/api/v1/poly/account/venue-open-orders` [GET] — fresh authenticated wallet-wide venue orders and derived locks
   - Release proof: `/api/v1/deploy/qualification` [POST] — service JWT, bounded paper proof and readback
   - Infra: `/health`, `/openapi.json`, `/meta/route-manifest` (via `(infra)/*`)
   - API: `/api/auth/*`, `/api/v1/chat/completions`
   - Wallet recovery: `/api/v1/poly/wallet/reset-connection` [POST] (owner session; tenant derived server-side)
   - Agent discovery: `/.well-known/agent.json` [GET] — public discovery document for machine clients
-  - Service identity: `/.well-known/jwks.json` [GET] — public signing keys or 404 when unconfigured
 - **Files considered API:** layout.tsx, page.tsx, loading.tsx, error.tsx, api/\*\*/route.ts, (infra)/\*\*/route.ts, .well-known/\*\*/route.ts
 - **Suspense / error boundaries:** each route group exposes a
   `loading.tsx` + `error.tsx`. `(app)/loading.tsx` renders a generic

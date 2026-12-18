@@ -150,7 +150,6 @@ import {
 } from "@/bootstrap/agent-authority";
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
-import { createPrioritizerGuidance, type PrioritizerGuidance } from "@/bootstrap/prioritizer-guidance";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
 import { createNodeAiAlgorithmNetPnlReader } from "@/bootstrap/algorithm-net-pnl-node-ai-reader";
 import { createCitationLinksPort } from "@/bootstrap/capabilities/citation-links";
@@ -189,6 +188,10 @@ import {
 } from "@/bootstrap/jobs/auto-wrap.job";
 import { startMirrorPoll } from "@/bootstrap/jobs/copy-trade-mirror.job";
 import { startJobLeaderElector } from "@/bootstrap/jobs/job-leader-elector";
+import {
+	onQualifiedForLeadership,
+	qualifiedLeadershipIat,
+} from "@/bootstrap/jobs/leader-qualification";
 import { isMarketDeltaWriterLane } from "@/bootstrap/jobs/market-delta-lanes";
 import {
 	type OrderReconcilerHandle,
@@ -277,7 +280,6 @@ import {
 import { serverEnv } from "@/shared/env/server-env";
 import { makeLogger } from "@/shared/observability";
 import { EVENT_NAMES } from "@/shared/observability/events";
-import { makerAdapterLogger } from "@/shared/observability/maker-inference";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import {
 	clearProcessSingleton,
@@ -337,8 +339,6 @@ export interface Container {
 	repoCapability: RepoCapability;
 	/** Tool source with real implementations for AI tool execution */
 	toolSource: ToolSourcePort;
-	/** Fixed signed upstream method reads, composed only into work-prioritizer. */
-	prioritizerGuidance: PrioritizerGuidance;
 	/** External-agent knowledge contribution service — undefined when DOLTGRES_URL is unset */
 	knowledgeContributionService: ContributionService | undefined;
 	/** Direct knowledge store port — exposed for the cookie-only browse endpoint. Undefined when DOLTGRES_URL is unset. */
@@ -531,6 +531,10 @@ let _jobsEpoch = 0;
 let _stopBackgroundJobs: (() => void) | null = null;
 // Elector handle stop — resolves after the lock connection is released.
 let _jobLeaderElectorStop: (() => Promise<void>) | null = null;
+// FENCE_BEFORE_UNLOCK (task.1791071116): settles when the order-placing quote
+// stops fired by the last stopAllJobHandles() have finished, so a yielding
+// leader can wait for them before it releases the lock.
+let _quoteStopDrain: Promise<unknown> = Promise.resolve();
 
 /**
  * Stop + clear every module-scoped background-job handle. Bumps `_jobsEpoch`
@@ -543,11 +547,13 @@ function stopAllJobHandles(): void {
 	if (_marketMakerQuoteStops.length > 0) {
 		const stopQuotes = _marketMakerQuoteStops;
 		_marketMakerQuoteStops = [];
-		for (const stopQuote of stopQuotes) {
-			void stopQuote().catch(() => {
-				// Best-effort — the resting sweep cancels any survivor after 10 minutes.
-			});
-		}
+		_quoteStopDrain = Promise.allSettled(
+			stopQuotes.map((stopQuote) =>
+				stopQuote().catch(() => {
+					// Best-effort — the resting sweep cancels any survivor after 10 minutes.
+				}),
+			),
+		);
 	}
 	if (_reconcilerHandle) {
 		try {
@@ -1046,6 +1052,8 @@ function createContainer(): Container {
 	const executionVenueResolver = getExecutionVenueResolver();
 	const orderLedger = createOrderLedger({
 		db: serviceDb,
+		// Leave room for control and enrollment reads on preview's single read slot.
+		serializeMakerReads: env.DEPLOY_ENVIRONMENT === "preview",
 		// story.5041 — service_read pool for periodic maker exposure/open-row/recovery reads.
 		readDb:
 			getServiceReadDb() as unknown as import("drizzle-orm/postgres-js").PostgresJsDatabase<
@@ -3033,10 +3041,14 @@ function createContainer(): Container {
 				const [
 					{ startMakerControlRuntime },
 					{ createMakerControlStore },
+					{ pruneExpiredMakerState },
+					{ makerEntryWriter, readMakerEntries },
 					{ MarketMakerControlPolicySchema },
 				] = await Promise.all([
 					import("@/features/algorithms/market-maker/runtime"),
 					import("@/features/algorithms/market-maker/runtime"),
+					import("@/adapters/server/maker-runtime-retention"),
+					import("@/adapters/server/maker-entry"),
 					import("@cogni/poly-node-contracts"),
 				]);
 				if (!current()) return;
@@ -3052,6 +3064,8 @@ function createContainer(): Container {
 					current,
 					emit: (fields, message) => log.info(fields, message),
 					store: controlStore,
+					pruneExpired: (active) =>
+						pruneExpiredMakerState(serviceDb, deployEnvironment, active),
 					...(experimentExecution
 						? {
 								checkControls: (
@@ -3060,6 +3074,10 @@ function createContainer(): Container {
 							}
 						: {}),
 					ledger: orderLedger,
+					readVenue: async (account) =>
+						(
+							await import("@/bootstrap/poly-venue-open-orders")
+						).readVenueOpenOrders(account),
 					resolveVenue: (account) =>
 						executionVenueResolver(account).catch(() => null),
 					executor: (account, venue) =>
@@ -3068,7 +3086,7 @@ function createContainer(): Container {
 							venue,
 						),
 				});
-				_marketMakerQuoteStops.push(() => controlRuntime.stop());
+				_marketMakerQuoteStops.push(() => controlRuntime.stop("handover"));
 				const polygonWssUrl =
 					env.POLYGON_RPC_WSS_URL ??
 					env.POLYGON_RPC_URL?.replace(/^http(s?):\/\//, "ws$1://");
@@ -3223,7 +3241,27 @@ function createContainer(): Container {
 							if (market) await gammaMetadata.record([market]);
 							return market;
 						};
+						const scope = laneModule.makerEntryScope(control, laneVenue);
+						const restoreEntries =
+							control.desiredEnabled && control.priorEnabled
+								? await readMakerEntries(
+										getServiceReadDb(),
+										scope,
+										control.revision,
+									)
+								: [];
+						if (!current()) {
+							await marketSources.close();
+							return;
+						}
 						const laneHandle = laneModule.startMarketMakerLane({
+							restoreEntries,
+							entryJournal: {
+								scope,
+								buildSha: revision,
+								revision: () => controlRuntime.revision(billingAccountId),
+								write: makerEntryWriter(serviceDb, scope),
+							},
 							lane: { ...resolvedLane, createdByUserId },
 							isCurrent: current,
 							captureExecution: () => controlRuntime.capture(billingAccountId),
@@ -3299,12 +3337,18 @@ function createContainer(): Container {
 									logger: providerLog,
 								}),
 							// story.5041 — active quote sessions leave appDb completely untouched.
-							startJob: (assignment, facts, initialBatch) => {
+							startJob: (
+								assignment,
+								facts,
+								initialBatch,
+								adoptRestingOrders,
+							) => {
 								const readTrades = executor.getOrderFillsFromTrades;
 								return quoteJob.startMarketMakerQuoteJob({
 									assignment,
 									facts,
-									initialBatch,
+									...(initialBatch ? { initialBatch } : {}),
+									...(adoptRestingOrders ? { adoptRestingOrders } : {}),
 									ledger: orderLedger,
 									// task.1791071088 — ONE batched decision-row writer per
 									// process, on the trading pool, shared by every session.
@@ -3356,15 +3400,26 @@ function createContainer(): Container {
 									snapshot,
 								),
 						});
-						const stopLane = async () => {
-							await laneHandle.stop();
+						const stopLane = async (mode?: "handover") => {
+							await laneHandle.stop(mode);
 							await marketSources.close();
 						};
+						try {
+							await laneHandle.recoveryReady;
+						} catch (error) {
+							await laneHandle.stop();
+							throw error;
+						}
 						if (!current()) {
 							await stopLane();
 							return;
 						}
 						return {
+							recovery: {
+								revision: control.revision,
+								venue: laneVenue,
+								markets: laneHandle.recoveryMarkets,
+							},
 							enable: () => laneHandle.setExecution(true),
 							disable: () => laneHandle.setExecution(false),
 							stop: stopLane,
@@ -3405,7 +3460,9 @@ function createContainer(): Container {
 			const writer = _decisionWriter;
 			_decisionWriter = null;
 			clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
-			void writer.stop().catch(() => {});
+			_quoteStopDrain = _quoteStopDrain
+				.then(() => writer.stop())
+				.catch(() => {});
 		}
 		for (const handles of redeemPipelines.values()) {
 			try {
@@ -3438,11 +3495,20 @@ function createContainer(): Container {
 			createSession: () =>
 				createJobLeaderLockSession({
 					connectionString: env.DATABASE_SERVICE_URL,
+					// QUALIFIED_BUILD_LEADS (task.1791071116): a newer build takes the
+					// job-runner lock once the operator qualifies it, instead of after
+					// the old pod retires (~10–12 min, bluegreen-job-leader-lag).
+					...(env.APP_BUILD_SHA ? { build: env.APP_BUILD_SHA } : {}),
 				}),
 			startJobs: startBackgroundJobs,
 			stopJobs: stopBackgroundJobs,
 			logger: log.child({ component: "job-leader-elector" }),
 			instanceId: `${hostname()}#${process.pid}`,
+			qualifiedIat: qualifiedLeadershipIat,
+			onQualified: onQualifiedForLeadership,
+			drainJobs: async () => {
+				await _quoteStopDrain;
+			},
 		});
 		_jobLeaderElectorStop = elector.stop;
 		// Release the advisory lock promptly on graceful shutdown so a standby
@@ -3472,26 +3538,17 @@ function createContainer(): Container {
 	// Worker scheduling (serviceDb, BYPASSRLS)
 	const executionGrantWorkerPort = new DrizzleExecutionGrantWorkerAdapter(
 		serviceDb,
-		makerAdapterLogger(
-			log.child({ component: "DrizzleExecutionGrantWorkerAdapter" }),
-			"grant",
-		),
+		log.child({ component: "DrizzleExecutionGrantWorkerAdapter" }),
 	);
 	const graphRunRepository = new DrizzleGraphRunAdapter(
 		serviceDb,
-		makerAdapterLogger(
-			log.child({ component: "DrizzleGraphRunAdapter" }),
-			"run",
-		),
+		log.child({ component: "DrizzleGraphRunAdapter" }),
 	);
 
 	// Execution request port (not user-scoped — exempt from RLS)
 	const executionRequestPort = new DrizzleExecutionRequestAdapter(
 		db,
-		makerAdapterLogger(
-			log.child({ component: "DrizzleExecutionRequestAdapter" }),
-			"execution",
-		),
+		log.child({ component: "DrizzleExecutionRequestAdapter" }),
 	);
 
 	// MetricsCapability for AI tools (requires PROMETHEUS_URL)
@@ -3764,11 +3821,6 @@ function createContainer(): Container {
 		links: createCitationLinksPort(() => knowledgeStorePort),
 		log: (event) => log.warn(event, "work.items.envelope_degraded"),
 		backlogWriter: workItemWriters.backlogWriter,
-		artifacts: workItemWriters.artifacts,
-		history: () => {
-			const historyPage = workItemAdapter.historyPage?.bind(workItemAdapter);
-			return historyPage ? { historyPage } : undefined;
-		},
 	});
 
 	// ACTING_PRINCIPAL_FOR_WRITES (task.0133): a tool never builds an attribution; the host binds the run's at each call.
@@ -3776,12 +3828,6 @@ function createContainer(): Container {
 		edoCapability,
 		runAttribution,
 	);
-
-	const prioritizerGuidance = createPrioritizerGuidance({
-		env,
-		knowledgeCapability,
-		principalId: () => getExecutionScope().principalId,
-	});
 
 	// ToolSource with real implementations (per CAPABILITY_INJECTION)
 	const toolBindings = createToolBindings({
@@ -3978,7 +4024,6 @@ function createContainer(): Container {
 		webSearchCapability,
 		repoCapability,
 		toolSource,
-		prioritizerGuidance,
 		knowledgeContributionService,
 		knowledgeStorePort,
 		edoCapability,

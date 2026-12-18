@@ -29,7 +29,6 @@ import {
 } from "@/features/capability-plane";
 
 import { isStatementTimeoutError } from "@/features/wallet-analysis/server/slice-failure";
-import type { RequestContext } from "@/shared/observability";
 
 import type { AlgorithmNetPnlReader } from "./capabilities/algorithm-net-pnl-calculator";
 import { NODE_AI_PRINCIPAL_ID } from "./capabilities/market-delta-node-ai-reader";
@@ -38,7 +37,6 @@ export function createNodeAiAlgorithmNetPnlReader(deps: {
 	/** The APP-role handle; never the service handle. */
 	db: () => Database;
 	log: Logger;
-	ctx?: RequestContext;
 }): AlgorithmNetPnlReader {
 	// Cache only validated aggregates, after the executor authorizes each request.
 	const entries = new Map<
@@ -55,12 +53,10 @@ export function createNodeAiAlgorithmNetPnlReader(deps: {
 		algorithm_id: string;
 		window_start: string;
 		window_end: string;
-		include_markets?: boolean | undefined;
 	}) =>
 		JSON.stringify([
 			input.billing_account_id,
 			input.algorithm_id,
-			input.include_markets === true,
 			new Date(input.window_start).toISOString(),
 			new Date(input.window_end).toISOString(),
 		]);
@@ -71,10 +67,10 @@ export function createNodeAiAlgorithmNetPnlReader(deps: {
 			db: deps.db(),
 			ctx: {
 				log: deps.log,
-				reqId: deps.ctx?.reqId ?? crypto.randomUUID(),
-				traceId: deps.ctx?.traceId ?? crypto.randomUUID(),
-				routeId: deps.ctx?.routeId ?? "metric.poly.algorithm-net-pnl@1",
-				clock: deps.ctx?.clock ?? { now: () => new Date().toISOString() },
+				reqId: crypto.randomUUID(),
+				traceId: crypto.randomUUID(),
+				routeId: "metric.poly.algorithm-net-pnl@1",
+				clock: { now: () => new Date().toISOString() },
 			},
 			operation: polyAccountReadAlgorithmNetPnlOperation,
 			principalId: NODE_AI_PRINCIPAL_ID,
@@ -83,7 +79,6 @@ export function createNodeAiAlgorithmNetPnlReader(deps: {
 				algorithm_id: request.algorithmId,
 				window_start: request.windowStart,
 				window_end: request.windowEnd,
-				include_markets: request.includeMarkets,
 			},
 			eventName:
 				ACCOUNT_READ_TERMINAL_EVENTS[
@@ -92,7 +87,6 @@ export function createNodeAiAlgorithmNetPnlReader(deps: {
 			handler: algorithmNetPnlAccountReadHandler,
 			cache: {
 				lookup: async (input) => {
-					if (input.include_markets) return null;
 					const key = keyOf(input);
 					const entry = entries.get(key);
 					if (!entry) return null;
@@ -103,7 +97,6 @@ export function createNodeAiAlgorithmNetPnlReader(deps: {
 					return entry.data;
 				},
 				store: async (input) => {
-					if (input.include_markets) return;
 					// Publication waits for transaction completion and executor output validation.
 					stagedKey = keyOf(input);
 				},

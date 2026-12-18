@@ -122,7 +122,30 @@ export interface LeaderLockSession {
 	 * unavailable. Optional so unit-test fakes stay flat.
 	 */
 	backendStats?(): Promise<LeaderBackendStats | undefined>;
+	/**
+	 * QUALIFIED_BUILD_LEADS (task.1791071116): another live leader-lock session of
+	 * a DIFFERENT build, in this database, whose operator qualification is LATER
+	 * than this session's (an unqualified session counts as 0), or `null`.
+	 * Bounded and never throws; `null` when unknown, so a failed read keeps
+	 * today's behavior. Optional so unit-test fakes stay flat.
+	 */
+	newerContender?(): Promise<LeaderContender | null>;
+	/**
+	 * Advertise this pod's verified qualification (operator `iat`) on the
+	 * session so other pods can see it. Never throws. Optional for fakes.
+	 */
+	advertiseQualified?(iat: number): Promise<void>;
 }
+
+/** A qualified newer build's leader-lock session seen in pg_stat_activity. */
+export interface LeaderContender {
+	build: string;
+	/** Operator challenge `iat` of that pod's qualification readback; 0 = unqualified. */
+	qualifiedIat: number;
+}
+
+/** Standby retry while this pod is qualified, so handover lands in seconds. */
+export const QUALIFIED_STANDBY_RETRY_INTERVAL_MS = 2_000;
 
 /**
  * Real Postgres backends, from pg_stat_activity. Compare `pod` with the
@@ -159,7 +182,23 @@ export interface JobLeaderElectorDeps {
 	heartbeatIntervalMs?: number;
 	/** Bound on one lock probe (FENCE_BEFORE_TAKEOVER). Default `DEFAULT_LEADER_PROBE_TIMEOUT_MS`. */
 	probeTimeoutMs?: number;
+	/**
+	 * QUALIFIED_BUILD_LEADS: this process's verified qualification `iat`, or 0.
+	 * Absent = never qualified (today's behavior).
+	 */
+	qualifiedIat?: () => number;
+	/** Wake-up registration for the moment this process is qualified. */
+	onQualified?: (listener: () => void) => void;
+	/**
+	 * FENCE_BEFORE_UNLOCK: settles when the stops fired by `stopJobs` have
+	 * finished their in-flight sends. A yield awaits it (bounded by
+	 * `YIELD_DRAIN_TIMEOUT_MS`) before releasing the lock.
+	 */
+	drainJobs?: () => Promise<void>;
 }
+
+/** Longest a yielding leader waits for in-flight sends before unlocking. */
+export const YIELD_DRAIN_TIMEOUT_MS = 15_000;
 
 export interface JobLeaderElectorHandle {
 	/** True while this instance holds the lock and its jobs are started. */
@@ -187,8 +226,7 @@ export function startJobLeaderElector(
 	const retryMs = deps.retryIntervalMs ?? DEFAULT_LEADER_RETRY_INTERVAL_MS;
 	const heartbeatMs =
 		deps.heartbeatIntervalMs ?? DEFAULT_LEADER_HEARTBEAT_INTERVAL_MS;
-	const probeTimeoutMs =
-		deps.probeTimeoutMs ?? DEFAULT_LEADER_PROBE_TIMEOUT_MS;
+	const probeTimeoutMs = deps.probeTimeoutMs ?? DEFAULT_LEADER_PROBE_TIMEOUT_MS;
 	const baseLog = {
 		lock_key: JOB_LEADER_LOCK_KEY_TEXT,
 		instance_id: deps.instanceId,
@@ -236,6 +274,34 @@ export function startJobLeaderElector(
 		}
 	}
 
+	let advertisedIat = 0;
+	const qualifiedIat = (): number => {
+		try {
+			return deps.qualifiedIat?.() ?? 0;
+		} catch {
+			return 0;
+		}
+	};
+	/** Standby cadence: fast once qualified, so a handover lands in seconds. */
+	const standbyRetryMs = (): number =>
+		qualifiedIat() > 0
+			? Math.min(retryMs, QUALIFIED_STANDBY_RETRY_INTERVAL_MS)
+			: retryMs;
+
+	/** Newer-build contender on the current session; never throws. */
+	async function newerContender(): Promise<LeaderContender | null> {
+		try {
+			const iat = qualifiedIat();
+			if (iat > 0 && iat !== advertisedIat && session?.advertiseQualified) {
+				await session.advertiseQualified(iat);
+				advertisedIat = iat;
+			}
+			return (await session?.newerContender?.()) ?? null;
+		} catch {
+			return null;
+		}
+	}
+
 	function schedule(ms: number): void {
 		if (stopped) return;
 		timer = setTimeout(() => {
@@ -245,6 +311,19 @@ export function startJobLeaderElector(
 		timer.unref?.();
 	}
 
+	async function drain() {
+		let drainTimer: ReturnType<typeof setTimeout> | undefined;
+		return Promise.race([
+			(deps.drainJobs?.() ?? Promise.resolve()).then(
+				() => false,
+				() => false,
+			),
+			new Promise<boolean>((resolve) => {
+				drainTimer = setTimeout(() => resolve(true), YIELD_DRAIN_TIMEOUT_MS);
+				drainTimer.unref?.();
+			}),
+		]).finally(() => clearTimeout(drainTimer));
+	}
 	async function disposeSession(): Promise<void> {
 		const s = session;
 		session = null;
@@ -291,6 +370,7 @@ export function startJobLeaderElector(
 			if (!session) {
 				try {
 					session = await deps.createSession();
+					advertisedIat = 0;
 				} catch (err) {
 					const sqlstate = (err as { code?: unknown } | null)?.code;
 					if (sqlstate === "42704") {
@@ -327,6 +407,31 @@ export function startJobLeaderElector(
 				}
 			}
 
+			// QUALIFIED_BUILD_LEADS: a standby never takes (or takes back) the
+			// lock while a newer qualified build is waiting for it.
+			if (!leader) {
+				const contender = await newerContender();
+				if (stopped) return;
+				if (contender) {
+					if (!standbyLogged) {
+						standbyLogged = true;
+						deps.logger.info(
+							{
+								event: "jobs.leader_standby",
+								...baseLog,
+								reason: "newer_build_waiting",
+								to_build: contender.build,
+								to_qualified_iat: contender.qualifiedIat,
+								retry_interval_ms: retryMs,
+							},
+							"a newer build is waiting for the job-runner lock — standing by",
+						);
+					}
+					schedule(standbyRetryMs());
+					return;
+				}
+			}
+
 			let acquired: boolean;
 			try {
 				acquired = await probe(session);
@@ -336,7 +441,9 @@ export function startJobLeaderElector(
 				// or after the idle timeout) — stop jobs FIRST and race to reacquire.
 				if (leader)
 					demote(
-						err instanceof ProbeTimeoutError ? "probe_timeout" : "session_error",
+						err instanceof ProbeTimeoutError
+							? "probe_timeout"
+							: "session_error",
 						err,
 					);
 				else
@@ -384,6 +491,40 @@ export function startJobLeaderElector(
 							"startJobs threw — still leader; jobs may be partially started",
 						);
 					}
+				} else {
+					// QUALIFIED_BUILD_LEADS: hand the lock to a newer build as soon as the
+					// operator has qualified it, instead of holding it until this pod
+					// is retired.
+					const contender = await newerContender();
+					if (stopped) return;
+					if (contender) {
+						deps.logger.info(
+							{
+								event: "jobs.leader_yield",
+								...baseLog,
+								to_build: contender.build,
+								to_qualified_iat: contender.qualifiedIat,
+							},
+							"newer build waiting — yielding job-runner leadership",
+						);
+						demote("yield_to_newer_build");
+						// FENCE_BEFORE_UNLOCK: the newer build cannot acquire until this
+						// pod's in-flight sends have finished (or the bound passes).
+						const drainStart = Date.now();
+						const timedOut = await drain();
+						deps.logger.info(
+							{
+								event: "jobs.leader_yield_drained",
+								...baseLog,
+								drain_ms: Date.now() - drainStart,
+								timed_out: timedOut,
+							},
+							"yield drain finished — releasing job-runner lock",
+						);
+						await disposeSession();
+						schedule(retryMs);
+						return;
+					}
 				}
 				schedule(heartbeatMs);
 			} else {
@@ -404,12 +545,20 @@ export function startJobLeaderElector(
 						"another pod holds the job-runner lock — standing by",
 					);
 				}
-				schedule(retryMs);
+				schedule(standbyRetryMs());
 			}
 		} finally {
 			ticking = false;
 		}
 	}
+
+	// QUALIFIED_BUILD_LEADS: tick at once when this process is qualified, so a
+	// handover does not wait out a 20 s standby retry.
+	deps.onQualified?.(() => {
+		if (stopped || leader) return;
+		if (timer) clearTimeout(timer);
+		void tick();
+	});
 
 	// First attempt on the microtask queue — callers get the handle back
 	// synchronously; jobs start as soon as the lock answers.
@@ -432,6 +581,7 @@ export function startJobLeaderElector(
 				} catch {
 					// Best-effort on shutdown.
 				}
+				if (deps.drainJobs) await drain();
 			}
 			await disposeSession();
 		},

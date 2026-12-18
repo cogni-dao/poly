@@ -136,6 +136,8 @@ export const EVENT_NAMES = {
 
 	// Copy-operations account reads (task.1791070959). One terminal event per
 	// capability, emitted ONLY by `executeAccountRead`.
+	POLY_ACCOUNT_VENUE_OPEN_ORDERS_COMPLETE:
+		"feature.poly_account.venue_open_orders.complete",
 	POLY_ACCOUNT_ALGORITHMS_COMPLETE: "feature.poly_account.algorithms.complete",
 	POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE:
 		"feature.poly_account.algorithms_apply.complete",
@@ -215,6 +217,7 @@ export const EVENT_NAMES = {
 	// quotes change; `refusal` when a refusal or block reason changes; `latency` per venue ack
 	// (latency_ms = book change observed -> resting ack, the p95 < 1 s proof read).
 	POLY_MAKER_CONTROL: "poly.maker_control.state",
+	POLY_MAKER_STATE_PRUNED: "poly.maker_runtime_state.pruned",
 	POLY_MAKER_CONTROL_DISPATCH: "poly.maker_control.dispatch",
 	POLY_MAKER_CONTROL_CANCEL: "poly.maker_control.cancel",
 	POLY_QUOTE_SESSION_STATE: "poly.quote_session.state",
@@ -229,8 +232,6 @@ export const EVENT_NAMES = {
 	// scheduled 1-2h production maker quant/health review loop outputs.
 	POLY_ACCOUNT_MAKER_LEDGER_SNAPSHOT_COMPLETE:
 		"feature.poly_account.maker_ledger_snapshot.complete",
-	// Private maker review terminal decision; fixed codes and run identity only.
-	POLY_MAKER_REVIEW_DECISION: "ai.maker_review.decision",
 	POLY_MAKER_QUANT_REPORT: "poly.maker_quant.report",
 	POLY_MAKER_QUANT_BREACH: "poly.maker_quant.breach",
 	POLY_MAKER_QUANT_TELEMETRY_FLUSH_FAILED:

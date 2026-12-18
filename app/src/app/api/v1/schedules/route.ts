@@ -21,12 +21,9 @@ import {
   schedulesListOperation,
 } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
-import { scheduleOverview } from "@/app/_facades/ai/schedule-overview.server";
-import { overviewQuery } from "@/contracts/schedules.overview.v1.contract";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
-import { isMakerReview } from "@/features/capability-plane/maker-review";
 import {
   InvalidCronExpressionError,
   InvalidTimezoneError,
@@ -125,22 +122,6 @@ export const POST = wrapRouteHandlerWithLogging(
       // Validate with contract
       const input = schedulesCreateOperation.input.parse(body);
 
-      // The schedule grant is created below; check the same opt-in before any write.
-      if (isMakerReview(input.graphId, input.input, "schedule")) {
-        const modelRef = input.input.modelRef;
-        if (
-          !modelRef ||
-          typeof modelRef !== "object" ||
-          !("providerKey" in modelRef) ||
-          modelRef.providerKey !== "platform"
-        ) {
-          return NextResponse.json(
-            { error: "Maker review schedules require a platform model" },
-            { status: 400 }
-          );
-        }
-      }
-
       if (!sessionUser) throw new Error("sessionUser required");
 
       const container = getContainer();
@@ -192,24 +173,10 @@ export const POST = wrapRouteHandlerWithLogging(
  */
 export const GET = wrapRouteHandlerWithLogging(
   { routeId: "schedules.list", auth: { mode: "required", getSessionUser } },
-  async (ctx, request, sessionUser) => {
+  async (ctx, _request, sessionUser) => {
     try {
       if (!sessionUser) throw new Error("sessionUser required");
 
-      const search = new URL(request.url).searchParams;
-      if (search.get("view") === "overview") {
-        const query = overviewQuery.safeParse(Object.fromEntries(search));
-        if (!query.success) {
-          return NextResponse.json(
-            { error: "Invalid schedule page" },
-            { status: 400 }
-          );
-        }
-        const result = await scheduleOverview(sessionUser.id, query.data);
-        return NextResponse.json(result, {
-          headers: { "Cache-Control": "no-store, private" },
-        });
-      }
       const container = getContainer();
       const schedules = await container.scheduleManager.listSchedules(
         toUserId(sessionUser.id)

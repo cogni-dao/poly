@@ -39,7 +39,6 @@ import type {
 } from "@/ports";
 import type { AiLlmCallEvent, RequestContext } from "@/shared/observability";
 // recordBilling removed: billing now via RunEventRelay + commitUsageFact (GRAPH_EXECUTION.md)
-import { captureMakerInference } from "@/shared/observability/maker-inference";
 import { recordMetrics } from "./metrics";
 import { recordTelemetry } from "./telemetry";
 
@@ -124,9 +123,7 @@ async function handleLlmSuccess(
     tokensUsed: totalTokens,
     providerCostUsd: result.providerCostUsd,
   };
-  if (!captureMakerInference({ stage: "completion", outcome: "success", model: modelId, durationMs, tokensUsed: totalTokens, providerCostUsd: result.providerCostUsd })) {
-    log.info(llmEvent, "ai.llm_call_completed");
-  }
+  log.info(llmEvent, "ai.llm_call_completed");
 
   // Record LLM metrics
   await recordMetrics({
@@ -343,9 +340,7 @@ export async function executeStream({
     final = result.final;
   } catch (error) {
     // Connection-time error (e.g., HTTP 429 before streaming starts)
-    if (!captureMakerInference({ stage: "completion", outcome: "error", model, durationMs: performance.now() - llmStart, errorCode: normalizeErrorToExecutionCode(error) })) {
-        log.error({ err: error, requestId }, "Stream connection failed");
-      }
+    log.error({ err: error, requestId }, "Stream connection failed");
     await handleLlmError(error, postCallContext, log);
 
     // Create error stream that emits error + done
@@ -410,9 +405,7 @@ export async function executeStream({
       };
     })
     .catch(async (error) => {
-      if (!captureMakerInference({ stage: "completion", outcome: "error", model, durationMs: performance.now() - llmStart, errorCode: normalizeErrorToExecutionCode(error) })) {
-        log.error({ err: error, requestId }, "Stream execution failed");
-      }
+      log.error({ err: error, requestId }, "Stream execution failed");
       await handleLlmError(error, postCallContext, log);
 
       // Return discriminated union with normalized error code

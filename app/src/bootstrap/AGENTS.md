@@ -6,7 +6,6 @@
 
 - **Owners:** @derekg1729
 - **Status:** stable
-- **Last reviewed:** 2026-12-17
 
 ## Purpose
 
@@ -54,9 +53,9 @@ operator dependency-cruiser rules do not run in this repository.
 
 ## Public Surface
 
+- `readVenueOpenOrders` wires custody and a native reader to the account feature in `poly-venue-open-orders.ts`.
+
 - **Exports:**
-  - `resolveScheduleOverview()` - Bind the Poly overview to the app-role pool
-  - `resolveMakerReviewDeps(identity)` - App-role persistence and read dependencies for the authenticated maker review facade
   - `verifySystemTenant(serviceAccountService)` - Startup healthcheck: fails fast if cogni_system billing account missing (per SYSTEM_TENANT_STARTUP_CHECK)
   - `startSystemTenantAssertionOnBoot(serviceAccountService)` - Native startup awaits the retained tenant qualification; failures exit 1. Inert in tests
   - `runGovernanceSchedulesSyncJob()` - Job: advisory lock + governance schedule sync via container
@@ -67,7 +66,6 @@ operator dependency-cruiser rules do not run in this repository.
   - `resolveQualificationDependencies(fixture, sidecarUrl, signal, deadlineAt)` — existing RLS ledger and authorized bounded paper executor composition; action-owned app-role connection with dispose(), native deadline cancellation and one transient backend maximum per process; the app role is CONNECTION LIMIT 2 on candidate-a/preview (dedicated-high-throughput-v1), so a non-leader green holds only this one backend; a 53300 refusal while it is first established is retried inside the deadline, then the route answers `qualification_db_budget_exhausted`; before claiming, another release's active fixture-target row older than 60s is superseded (a timed-out run otherwise blocks every later claim on the one_open_per_market index)
   - `createPaperCompanionTransport(binding, deadlineAt, timeoutError)` — configured native fetch resource; one observation budget, no redirects and a final dispatch fence; feature service owns wire validation and version/readiness/version policy
   - `Container` interface - Ports + logger + config (includes scheduleRunReader using the existing app-role Sql, accountsForUser(userId), serviceAccountService, metricsQuery, metricsCapability, repoCapability, toolSource, threadPersistenceForUser(userId), modelCatalog, providerResolver; no usageService)
-  - `Container.prioritizerGuidance` - optional public JWKS and five fixed upstream guidance reads, composed only into work-prioritizer; actual acting principal required, no enrollment or remote writes
   - `ContainerConfig` interface - Runtime config (unhandledErrorPolicy, rateLimitBypass, DEPLOY_ENVIRONMENT)
   - `resolveIdentityBindingDependencies()` - Identity binding adapter/clock/randomness composition; policy remains in the feature service
   - `UnhandledErrorPolicy` type - `"rethrow" | "respond_500"`
@@ -77,7 +75,7 @@ operator dependency-cruiser rules do not run in this repository.
   - `createScopedGraphExecutor({ executor, billing, preflightCheckFn, resolver, actorId, abortSignal?, broker?, commitByoUsage? })` - Per-run wrapper: resolves LlmService from ModelProviderResolverPort, applies billing/preflight/observability/usage-commit decorators, seeds ALS ExecutionScope
   - `runGraphWithScope({ executor, req, ctx?, billing, llmService, abortSignal? })` - App-local helper that seeds per-run ALS scope with resolved LlmService
   - `createAgentCatalog()`, `listAgentsForApi()` - Discovery factory (from `agent-discovery.ts`)
-  - `wrapRouteHandlerWithLogging()` - Route logging wrapper with metrics (from `http/`); opt-in deferred lifecycle lets a route emit one terminal decision with HTTP status and duration, while other requests retain the envelope
+  - `wrapRouteHandlerWithLogging()` - Route logging wrapper with metrics (from `http/`)
   - `wrapPublicRoute()` - Lazy singleton wrapper for public routes with rate limiting (from `http/`)
   - `makeWrapPublicRoute()` - Pure factory for testing (from `http/wrapPublicRoute`)
   - `RateLimitBypassConfig` - Test bypass config type (from `http/wrapPublicRoute`)

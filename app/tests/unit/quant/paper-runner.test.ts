@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
-
-import { spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	command,
@@ -19,24 +16,8 @@ describe("paper runner safety", () => {
 	it("runs standalone runner refusal assertions", async () => {
 		await import("../../../../scripts/quant/paper-runner.test.mjs");
 	});
-	it("runs standalone conservative reporting assertions", () => {
-		const result = spawnSync(
-			process.execPath,
-			[
-				"--test",
-				fileURLToPath(
-					new URL(
-						"../../../../scripts/quant/paper-experiments.test.mjs",
-						import.meta.url,
-					),
-				),
-			],
-			{ encoding: "utf8" },
-		);
-		expect(
-			result.status,
-			`${result.error ?? ""}\n${result.stdout}\n${result.stderr}`,
-		).toBe(0);
+	it("runs standalone conservative reporting assertions", async () => {
+		await import("../../../../scripts/quant/paper-experiments.test.mjs");
 	});
 
 	it("replays the identical disable key after an uncertain submission", async () => {

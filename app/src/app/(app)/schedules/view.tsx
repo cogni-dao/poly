@@ -3,7 +3,7 @@
 
 /**
  * Module: `@app/(app)/schedules/view`
- * Purpose: Helps a human decide which agent run to schedule, inspect or pause.
+ * Purpose: Client-side view for Schedules CRUD console.
  * Scope: Manages schedule list, create form, toggle, and delete. Does not implement business logic.
  * Invariants: Uses React Query for data fetching and mutations
  * Side-effects: IO
@@ -14,16 +14,10 @@
 "use client";
 
 import type { ModelRef } from "@cogni/ai-core";
-import {
-  keepPreviousData,
-  useMutation,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronUp, Plus, Trash2 } from "lucide-react";
 import Link from "next/link";
-import { useSelectedLayoutSegment } from "next/navigation";
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 
 import {
   Badge,
@@ -49,7 +43,6 @@ import { fetchAgents } from "./_api/fetchAgents";
 import { fetchSchedules } from "./_api/fetchSchedules";
 import { updateSchedule } from "./_api/updateSchedule";
 
-const PAGE_SIZE = 20;
 const SCHEDULE_PRESETS = [
   { label: "Every minute", value: "* * * * *" },
   { label: "Every 2 minutes", value: "*/2 * * * *" },
@@ -58,7 +51,6 @@ const SCHEDULE_PRESETS = [
   { label: "Every 15 minutes", value: "*/15 * * * *" },
   { label: "Every 30 minutes", value: "*/30 * * * *" },
   { label: "Hourly", value: "0 * * * *" },
-  { label: "Hourly at :10", value: "10 * * * *" },
   { label: "Daily at 9:00 AM", value: "0 9 * * *" },
   { label: "Daily at 6:00 PM", value: "0 18 * * *" },
   { label: "Weekly (Monday 9 AM)", value: "0 9 * * 1" },
@@ -78,68 +70,10 @@ function cronToHumanReadable(cron: string): string {
   return cron;
 }
 
-type ScheduleFilter = "all" | "active" | "paused";
-function readLocation(): { filter: ScheduleFilter; offset: number } {
-  const params = new URLSearchParams(
-    typeof window === "undefined" ? "" : window.location.search
-  );
-  const filter = params.get("filter");
-  const page = Number(params.get("page"));
-  return {
-    filter: filter === "active" || filter === "paused" ? filter : "all",
-    offset:
-      Number.isSafeInteger(page) &&
-      page >= 1 &&
-      (page - 1) * PAGE_SIZE <= 2147483647
-        ? (page - 1) * PAGE_SIZE
-        : 0,
-  };
-}
-
-/** Direct history links need no list reads. Retain the list after its first visit. */
-export function SchedulesWorkspace({ children }: { children: ReactNode }) {
-  const showingList = useSelectedLayoutSegment() === null;
-  const [visited, setVisited] = useState(showingList);
-  useEffect(() => {
-    if (showingList) setVisited(true);
-  }, [showingList]);
-  return (
-    <>
-      {(showingList || visited) && (
-        <div hidden={!showingList}>
-          <SchedulesView visible={showingList} />
-        </div>
-      )}
-      {children}
-    </>
-  );
-}
-
-function SchedulesView({ visible }: { visible: boolean }) {
+export function SchedulesView() {
   const queryClient = useQueryClient();
   const [isFormOpen, setIsFormOpen] = useState(false);
-  const [{ filter, offset }, setLocation] = useState(readLocation);
-  useEffect(() => {
-    if (!visible) return;
-    const restore = () => setLocation(readLocation());
-    restore();
-    window.addEventListener("popstate", restore);
-    return () => window.removeEventListener("popstate", restore);
-  }, [visible]);
-  const navigate = useCallback(
-    (next: ScheduleFilter, start: number, replace = false) => {
-      const url = new URL(window.location.href);
-      if (next === "all") url.searchParams.delete("filter");
-      else url.searchParams.set("filter", next);
-      if (start === 0) url.searchParams.delete("page");
-      else url.searchParams.set("page", String(start / PAGE_SIZE + 1));
-      if (replace) window.history.replaceState(null, "", url);
-      else if (url.href !== window.location.href)
-        window.history.pushState(null, "", url);
-      setLocation(readLocation());
-    },
-    []
-  );
+  const [filter, setFilter] = useState<"all" | "active" | "paused">("all");
   const [prompt, setPrompt] = useState("");
   const [selectedAgent, setSelectedAgent] = useState("");
   const [selectedCron, setSelectedCron] = useState("");
@@ -153,12 +87,9 @@ function SchedulesView({ visible }: { visible: boolean }) {
     data: schedulesData,
     isLoading: schedulesLoading,
     error: schedulesError,
-    isPlaceholderData: changingPage,
   } = useQuery({
-    queryKey: ["schedules", "overview", filter, offset],
-    enabled: visible,
-    queryFn: () => fetchSchedules({ filter, offset, limit: PAGE_SIZE }),
-    placeholderData: keepPreviousData,
+    queryKey: ["schedules"],
+    queryFn: fetchSchedules,
     staleTime: 30_000,
     gcTime: 5 * 60_000,
     retry: 2,
@@ -193,7 +124,6 @@ function SchedulesView({ visible }: { visible: boolean }) {
     mutationFn: createSchedule,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["schedules"] });
-      if (visible) navigate("all", 0);
       setPrompt("");
       setSelectedAgent("");
       setSelectedCron("");
@@ -229,22 +159,14 @@ function SchedulesView({ visible }: { visible: boolean }) {
     },
   });
 
-  const makerDuty =
-    selectedAgent === "langgraph:poly-algorithm-evaluation" &&
-    selectedCron === "10 * * * *";
-
   const handleCreate = () => {
     if (!prompt.trim() || !selectedAgent || !selectedCron || !selectedModelRef)
       return;
-    if (makerDuty && selectedModelRef.providerKey !== "platform") return;
     createMutation.mutate({
       graphId: selectedAgent,
       input: {
         messages: [{ role: "user", content: prompt.trim() }],
         modelRef: selectedModelRef,
-        ...(makerDuty
-          ? { _meta: { purpose: "poly-maker-review-v2", version: 2 } }
-          : {}),
       },
       cron: selectedCron,
       timezone: selectedTimezone,
@@ -260,29 +182,11 @@ function SchedulesView({ visible }: { visible: boolean }) {
   };
 
   const agents = agentsData?.agents ?? [];
-  const visibleSchedules = schedulesData?.schedules ?? [];
-  const counts = schedulesData?.counts ?? { all: 0, active: 0, paused: 0 };
-  const total = counts[filter];
-  // The last row on this page may have been paused or deleted.
-  useEffect(() => {
-    if (
-      visible &&
-      schedulesData &&
-      !changingPage &&
-      offset > 0 &&
-      offset >= total
-    ) {
-      navigate(
-        filter,
-        Math.max(0, Math.ceil(total / PAGE_SIZE) - 1) * PAGE_SIZE,
-        true
-      );
-    }
-  }, [visible, schedulesData, changingPage, offset, total, filter, navigate]);
-  const models = modelsData?.models ?? [];
-  const platformModels = models.filter(
-    (model) => model.ref.providerKey === "platform"
+  const schedules = schedulesData?.schedules ?? [];
+  const visibleSchedules = schedules.filter(
+    (schedule) => filter === "all" || schedule.enabled === (filter === "active")
   );
+  const models = modelsData?.models ?? [];
   const defaultModelId = modelsData?.defaultRef?.modelId ?? "";
   const hasAgents = agents.length > 0;
   const hasModels = models.length > 0;
@@ -291,7 +195,6 @@ function SchedulesView({ visible }: { visible: boolean }) {
     selectedAgent &&
     selectedCron &&
     selectedModelRef &&
-    (!makerDuty || selectedModelRef.providerKey === "platform") &&
     hasAgents &&
     hasModels;
 
@@ -389,12 +292,6 @@ function SchedulesView({ visible }: { visible: boolean }) {
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
               />
-              {makerDuty && (
-                  <p className="text-muted-foreground text-sm">
-                    This maker review uses its own evidence and ignores the
-                    prompt.
-                  </p>
-                )}
             </div>
 
             {/* Agent Select */}
@@ -425,40 +322,12 @@ function SchedulesView({ visible }: { visible: boolean }) {
             {/* Model Select */}
             <div>
               <div className="mb-2 font-medium text-sm">Model</div>
-              {makerDuty ? (
-                <>
-                  <Select
-                    value={selectedModelRef?.providerKey === "platform" ? selectedModelRef.modelId : ""}
-                    onValueChange={(id) => {
-                      const model = platformModels.find(
-                        (item) => item.ref.modelId === id
-                      );
-                      if (model) setSelectedModelRef(model.ref);
-                    }}
-                  >
-                    <SelectTrigger aria-label="Model">
-                      <SelectValue placeholder="Select a platform model" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {platformModels.map((model) => (
-                        <SelectItem key={model.ref.modelId} value={model.ref.modelId}>
-                          {model.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <p className="text-muted-foreground text-sm">
-                    Maker review requires a platform model.
-                  </p>
-                </>
-              ) : (
-                <ModelPicker
-                  models={models}
-                  value={selectedModelRef?.modelId || defaultModelId}
-                  onValueChange={setSelectedModelRef}
-                  disabled={!hasModels}
-                />
-              )}
+              <ModelPicker
+                models={models}
+                value={selectedModelRef?.modelId || defaultModelId}
+                onValueChange={setSelectedModelRef}
+                disabled={!hasModels}
+              />
             </div>
 
             {/* Frequency Select */}
@@ -522,142 +391,137 @@ function SchedulesView({ visible }: { visible: boolean }) {
         </div>
       )}
 
-      <fieldset
-        aria-label="Filter schedules"
-        className="flex flex-wrap gap-2 tabular-nums"
-      >
+      <fieldset aria-label="Filter schedules" className="flex gap-2">
         {(["all", "active", "paused"] as const).map((value) => (
           <Button
             key={value}
             variant={filter === value ? "default" : "outline"}
             size="sm"
             aria-pressed={filter === value}
-            onClick={() => navigate(value, 0)}
+            onClick={() => setFilter(value)}
           >
             {value === "all" ? "All" : value === "active" ? "Active" : "Paused"}{" "}
-            ({counts[value]})
+            (
+            {
+              schedules.filter(
+                (schedule) =>
+                  value === "all" || schedule.enabled === (value === "active")
+              ).length
+            }
+            )
           </Button>
         ))}
       </fieldset>
       {/* Schedules Table */}
-      <div aria-busy={changingPage}>
-        {visibleSchedules.length === 0 ? (
-          <div className="rounded-lg border bg-card p-12 text-center">
-            <p className="text-muted-foreground">
-              {filter === "all" ? "No schedules" : `No ${filter} schedules`}
-            </p>
-            <p className="mt-2 text-muted-foreground text-sm">
-              Create your first schedule to automate graph runs.
-            </p>
-          </div>
-        ) : (
-          <div className="rounded-lg border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="hidden lg:table-cell">Status</TableHead>
-                  <TableHead>Agent</TableHead>
-                  <TableHead className="hidden lg:table-cell">
-                    Schedule
-                  </TableHead>
-                  <TableHead className="text-right">Actions</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {visibleSchedules.map((schedule) => {
-                  return (
-                    <TableRow
-                      key={schedule.id}
-                      className="relative focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring"
-                    >
-                      <TableCell className="hidden lg:table-cell">
-                        <Badge
-                          intent={schedule.enabled ? "default" : "secondary"}
+      {visibleSchedules.length === 0 ? (
+        <div className="rounded-lg border bg-card p-12 text-center">
+          <p className="text-muted-foreground">
+            {filter === "all" ? "No schedules" : `No ${filter} schedules`}
+          </p>
+          <p className="mt-2 text-muted-foreground text-sm">
+            Create your first schedule to automate graph runs.
+          </p>
+        </div>
+      ) : (
+        <div className="rounded-lg border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Status</TableHead>
+                <TableHead>Agent</TableHead>
+                <TableHead>Model</TableHead>
+                <TableHead>Prompt</TableHead>
+                <TableHead>Schedule</TableHead>
+                <TableHead>Timezone</TableHead>
+                <TableHead>History</TableHead>
+                <TableHead className="text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {visibleSchedules.map((schedule) => {
+                const promptText =
+                  typeof schedule.input?.messages === "object" &&
+                  Array.isArray(schedule.input.messages) &&
+                  schedule.input.messages.length > 0
+                    ? String(
+                        (
+                          schedule.input.messages[0] as {
+                            content?: unknown;
+                          }
+                        )?.content ?? ""
+                      )
+                    : "—";
+
+                return (
+                  <TableRow key={schedule.id}>
+                    <TableCell>
+                      <Badge
+                        intent={schedule.enabled ? "default" : "secondary"}
+                        size="sm"
+                      >
+                        {schedule.enabled ? "Enabled" : "Disabled"}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="font-medium">
+                      {schedule.graphId.split(":").pop() ?? schedule.graphId}
+                    </TableCell>
+                    <TableCell className="text-muted-foreground text-sm">
+                      {(() => {
+                        const input = schedule.input as
+                          | Record<string, unknown>
+                          | undefined;
+                        const ref = input?.modelRef as
+                          | { modelId?: string }
+                          | undefined;
+                        return (
+                          ref?.modelId ??
+                          (typeof input?.model === "string" ? input.model : "—")
+                        );
+                      })()}
+                    </TableCell>
+                    <TableCell className="max-w-xs truncate">
+                      {promptText.length > 50
+                        ? `${promptText.slice(0, 50)}...`
+                        : promptText}
+                    </TableCell>
+                    <TableCell>{cronToHumanReadable(schedule.cron)}</TableCell>
+                    <TableCell>{schedule.timezone}</TableCell>
+                    <TableCell className="text-muted-foreground text-sm">
+                      <Link
+                        href={`/schedules/${schedule.id}`}
+                        className="underline"
+                      >
+                        View runs
+                      </Link>
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="flex items-center justify-end gap-2">
+                        <Button
+                          variant="ghost"
                           size="sm"
+                          onClick={() =>
+                            handleToggle(schedule.id, schedule.enabled)
+                          }
+                          disabled={updateMutation.isPending}
                         >
-                          {schedule.enabled ? "Enabled" : "Disabled"}
-                        </Badge>
-                      </TableCell>
-                      <TableCell className="max-w-40 whitespace-normal font-medium">
-                        <Link
-                          title="View runs"
-                          className="inline-flex min-h-6 items-center wrap-anywhere underline after:absolute after:inset-0"
-                          prefetch={false}
-                          href={`/schedules/${schedule.id}`}
+                          {schedule.enabled ? "Disable" : "Enable"}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => handleDelete(schedule.id)}
+                          disabled={deleteMutation.isPending}
                         >
-                          {agents.find(
-                            (agent) => agent.graphId === schedule.graphId
-                          )?.name ??
-                            schedule.graphId.split(":").pop() ??
-                            schedule.graphId}
-                        </Link>
-                        <div className="wrap-anywhere text-muted-foreground text-xs lg:hidden">
-                          {schedule.enabled ? "Active" : "Paused"} ·{" "}
-                          {cronToHumanReadable(schedule.cron)}
-                        </div>
-                      </TableCell>
-                      <TableCell className="hidden whitespace-normal lg:table-cell">
-                        {cronToHumanReadable(schedule.cron)} ·{" "}
-                        {schedule.timezone}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <div className="relative z-10 ml-auto flex w-fit items-center gap-2">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() =>
-                              handleToggle(schedule.id, schedule.enabled)
-                            }
-                            disabled={changingPage || updateMutation.isPending}
-                          >
-                            {schedule.enabled ? "Disable" : "Enable"}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => handleDelete(schedule.id)}
-                            aria-label={`Delete ${schedule.graphId} schedule`}
-                            disabled={changingPage || deleteMutation.isPending}
-                          >
-                            <Trash2 className="h-4 w-4 text-destructive" />
-                          </Button>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          </div>
-        )}
-      </div>
-      {(total > PAGE_SIZE || offset > 0) && (
-        <nav
-          aria-label="Schedule pages"
-          className="flex flex-wrap items-center justify-between gap-2"
-        >
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={changingPage || offset === 0}
-            onClick={() => navigate(filter, Math.max(0, offset - PAGE_SIZE))}
-          >
-            Previous
-          </Button>
-          <span className="text-sm" aria-live="polite">
-            {changingPage
-              ? "Loading…"
-              : `${offset + 1}–${Math.min(offset + PAGE_SIZE, total)} of ${total}`}
-          </span>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={changingPage || offset + PAGE_SIZE >= total}
-            onClick={() => navigate(filter, offset + PAGE_SIZE)}
-          >
-            Next
-          </Button>
-        </nav>
+                          <Trash2 className="h-4 w-4 text-destructive" />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </div>
       )}
     </div>
   );

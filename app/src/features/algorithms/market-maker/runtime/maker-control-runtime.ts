@@ -15,10 +15,13 @@ import {
 } from "@cogni/poly-node-contracts";
 import {
 	type LedgerMode,
+	type LedgerRow,
 	type OrderLedger,
+	type RetainedOrders,
 	timedLedgerOp,
 } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 import type { MarketMakerSlateSnapshot } from "./lane/slate";
 import { createMakerControlFence } from "./maker-control";
 import { MAKER_CONTROL_READ_TIMEOUT_MS } from "./maker-control-store";
@@ -28,6 +31,7 @@ export type MakerRuntimeControl = {
 	billingAccountId: string;
 	environment: string;
 	algorithmId: string;
+	priorEnabled?: boolean;
 	desiredEnabled: boolean;
 	revision: number;
 	config: unknown;
@@ -70,7 +74,12 @@ type Executor = {
 export type MakerObserverHandle = {
 	enable(): Promise<void>;
 	disable(): Promise<void>;
-	stop(): Promise<void>;
+	stop(mode?: "handover"): Promise<void>;
+	recovery?: {
+		revision: number;
+		venue: LedgerMode;
+		markets: () => ReadonlyMap<string, RetainedOrders>;
+	};
 };
 
 function canonicalPolicyKey(value: unknown): string {
@@ -100,6 +109,7 @@ export function startMakerControlRuntime(deps: {
 	leaderEpoch: number;
 	buildSha: string | undefined;
 	current(): boolean;
+	pruneExpired?(active: () => boolean): Promise<number>;
 	emit(fields: Record<string, unknown>, message: string): void;
 	store: {
 		listMakerControls(environment: string): Promise<MakerRuntimeControl[]>;
@@ -131,6 +141,17 @@ export function startMakerControlRuntime(deps: {
 		): Promise<boolean>;
 	};
 	ledger: OrderLedger;
+	readVenue?: (account: string) => Promise<{
+		orders: readonly {
+			conditionId: string;
+			orderId: string;
+			tokenId: string;
+			side: string;
+			price: string;
+			originalSize: string;
+			matchedSize: string;
+		}[];
+	}>;
 	resolveVenue?: (account: string) => Promise<LedgerMode | null>;
 	checkControls?: (
 		controls: MakerRuntimeControl[],
@@ -149,6 +170,9 @@ export function startMakerControlRuntime(deps: {
 		string,
 		{ revision: number; digest: string }
 	>();
+	// A lease switch can lose the boot log. Echo the actual successful
+	// receipt with subsequent slate events without rerunning maintenance.
+	let lastExpiry: { completed_at: string; count: number } | undefined;
 	const slateInFlight = new Set<string>();
 	const flushSlate = (account: string) => {
 		const setSlate = deps.store.setObservationSlate;
@@ -200,6 +224,13 @@ export function startMakerControlRuntime(deps: {
 						billing_account_id: account,
 						revision: observedRev,
 						phase: "slate_persisted",
+						...(lastExpiry
+							? {
+									last_expiry: lastExpiry,
+									build_sha: deps.buildSha,
+									leader_epoch: deps.leaderEpoch,
+								}
+							: {}),
 						offered: 1,
 						written: wrote ? 1 : 0,
 						skipped: wrote ? 0 : 1,
@@ -376,6 +407,8 @@ export function startMakerControlRuntime(deps: {
 			}
 		>;
 		stillCurrent: () => boolean;
+		retain?: ((row: LedgerRow) => boolean) | undefined;
+		withdraw?: readonly LedgerRow[];
 		emitContext: Record<string, unknown>;
 	}): Promise<boolean> => {
 		let allComplete = true;
@@ -437,6 +470,8 @@ export function startMakerControlRuntime(deps: {
 			} as OrderLedger;
 			const complete = await recoverMakerOrders({
 				ledger: timedLedger,
+				...(opts.retain ? { retain: opts.retain } : {}),
+				...(opts.withdraw ? { withdraw: opts.withdraw } : {}),
 				scan,
 				billingAccountId: opts.account,
 				mode,
@@ -562,6 +597,7 @@ export function startMakerControlRuntime(deps: {
 			revision: number;
 			at: number;
 			observedAt: number;
+			bootAt: number;
 			status?: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
 			scans: Map<LedgerMode, { after?: string; complete: boolean }>;
 		}
@@ -826,7 +862,12 @@ export function startMakerControlRuntime(deps: {
 							acknowledgeEnabled(row);
 						}
 					})
-					.catch(() => {
+					.catch(async () => {
+						// Failed promotion must pass account recovery again, including any skipped IDs.
+						if (existingObserver?.handle.recovery) {
+							admitted.delete(account);
+							await existingObserver.handle.disable().catch(() => {});
+						}
 						const failures =
 							backoff?.revision === row.revision ? backoff.failures + 1 : 1;
 						const delayMs = Math.min(
@@ -896,9 +937,49 @@ export function startMakerControlRuntime(deps: {
 			});
 	};
 
+	// Run independently of admission. A stalled pool must not queue sweeps.
+	let nextPrune = 0;
+	function prune() {
+		if (!deps.pruneExpired || performance.now() < nextPrune) return;
+		nextPrune = Number.POSITIVE_INFINITY;
+		let retryMs = 3_600_000;
+		const fields = {
+			event: EVENT_NAMES.POLY_MAKER_STATE_PRUNED,
+			build_sha: deps.buildSha,
+			leader_epoch: deps.leaderEpoch,
+		};
+		void deps
+			.pruneExpired(active)
+			.then(
+				(count) => {
+					lastExpiry = { completed_at: new Date().toISOString(), count };
+					deps.emit(
+						{ ...fields, phase: "ok", ...lastExpiry },
+						"maker recovery expiry complete",
+					);
+				},
+				(error) => {
+					retryMs = 60_000;
+					deps.emit(
+						{
+							...fields,
+							phase: "failed",
+							error_class: readFailureClass(error),
+						},
+						"maker recovery expiry failed",
+					);
+				},
+			)
+			.finally(() => {
+				nextPrune = performance.now() + retryMs;
+			});
+	}
+
 	const poll = () => {
 		reconcile();
-		if (reading || !active()) return;
+		if (!active()) return;
+		prune();
+		if (reading) return;
 		reading = true;
 		const readStarted = performance.now();
 		void deps.store
@@ -946,6 +1027,7 @@ export function startMakerControlRuntime(deps: {
 								performance.now() -
 								Math.max(0, Date.now() - row.updatedAt.getTime()),
 							observedAt: 0,
+							bootAt: performance.now(),
 							scans: new Map(),
 						};
 						started.set(account, state);
@@ -958,6 +1040,15 @@ export function startMakerControlRuntime(deps: {
 					) {
 						continue;
 					}
+					// Do not race the asynchronous boot with a destructive orphan sweep.
+					if (
+						row.desiredEnabled &&
+						row.priorEnabled &&
+						deps.readVenue &&
+						!observers.has(account) &&
+						performance.now() - state.bootAt < 15000
+					)
+						continue;
 					if (recovering.has(account)) {
 						const snapshot = state;
 						if (
@@ -1044,7 +1135,87 @@ export function startMakerControlRuntime(deps: {
 								? [resolvedVenue]
 								: ["live", "paper"]
 							: ["live", "paper"];
+						const recovery = observers.get(account)?.handle.recovery;
+						const candidates =
+							row.desiredEnabled &&
+							row.priorEnabled &&
+							recovery?.revision === row.revision &&
+							recovery.venue === resolvedVenue
+								? recovery.markets()
+								: undefined;
+						if (
+							row.desiredEnabled &&
+							recovery?.markets().size &&
+							(!candidates || (resolvedVenue === "live" && !deps.readVenue))
+						)
+							throw new Error("maker_recovery_binding");
+						// A failed venue listing still sweeps every identifiable row, with no
+						// retention, and can never admit execution on this pass.
+						let venueUnread = false;
+						const venue =
+							candidates?.size && resolvedVenue === "live"
+								? await deps.readVenue?.(account).catch(() => {
+										venueUnread = true;
+										deps.emit(
+											{
+												event: EVENT_NAMES.POLY_MAKER_CONTROL,
+												billing_account_id: account,
+												revision: row.revision,
+												phase: "venue_read_failed",
+											},
+											"maker venue read failed",
+										);
+										return undefined;
+									})
+								: undefined;
+						if (!stillCurrent()) return;
+						const listed = new Map(venue?.orders.map((o) => [o.orderId, o]));
+						const retained: LedgerRow[] = [];
+						for (const ids of candidates?.values() ?? []) ids.clear();
+						const retain = (entry: LedgerRow) => {
+							const id = entry.attributes?.condition_id;
+							if (
+								typeof id !== "string" ||
+								!entry.order_id ||
+								!candidates?.has(id) ||
+								entry.billing_account_id !== account ||
+								entry.mode !== resolvedVenue ||
+								entry.target_id !== marketMakerTargetId(id) ||
+								entry.attributes?.market_id !==
+									`prediction-market:polymarket:${id}` ||
+								entry.attributes.maker_cancel_ack ||
+								typeof entry.attributes.token_id !== "string" ||
+								entry.attributes.side !== "BUY" ||
+								!(Number(entry.attributes.size_usdc) > 0) ||
+								!["open", "pending"].includes(entry.status)
+							)
+								return false;
+							const order = listed.get(entry.order_id);
+							if (
+								resolvedVenue === "live" &&
+								(!order ||
+									order.conditionId !== id ||
+									order.tokenId !== entry.attributes.token_id ||
+									order.side !== "BUY" ||
+									Number(order.matchedSize) !== 0 ||
+									Number(order.price) !==
+										Number(entry.attributes.limit_price) ||
+									Math.abs(
+										Number(order.price) * Number(order.originalSize) -
+											Number(entry.attributes.size_usdc),
+									) > 1e-6)
+							)
+								return false;
+							retained.push(entry);
+							candidates.get(id)?.set(entry.order_id, {
+								clientOrderId: entry.client_order_id,
+								tokenId: entry.attributes.token_id,
+								createdAtMs: entry.created_at.getTime(),
+							});
+							return true;
+						};
 						const complete = await recoverAccountModes({
+							retain: candidates?.size && !venueUnread ? retain : undefined,
 							account,
 							modes,
 							scanMap: snapshot.scans,
@@ -1059,7 +1230,26 @@ export function startMakerControlRuntime(deps: {
 							(inflight.get(account) ?? 0) !== 0
 						)
 							snapshot.scans.clear();
+						// A listed but unidentified order can be another signer or a lost ack.
+						// Never cancel it or launch a replacement on that evidence.
+						const unknown = venue?.orders.some(
+							(o) =>
+								candidates?.has(o.conditionId) &&
+								!candidates.get(o.conditionId)?.has(o.orderId),
+						);
+						const count = candidates?.size;
+						const stable =
+							(!count || recovery?.markets().size === count) &&
+							!(
+								row.desiredEnabled &&
+								row.priorEnabled &&
+								deps.readVenue &&
+								!recovery
+							);
 						const confirmed =
+							!venueUnread &&
+							!unknown &&
+							stable &&
 							quietAtStart &&
 							complete &&
 							!busy.has(account) &&
@@ -1073,6 +1263,19 @@ export function startMakerControlRuntime(deps: {
 								started.delete(account);
 								reconcile();
 							} else {
+								// No session can manage these bids during backoff. Reuse
+								// the sweep for the exact rows already matched this pass.
+								if (retained.length && resolvedVenue) {
+									for (const ids of candidates?.values() ?? []) ids.clear();
+									await recoverAccountModes({
+										account,
+										modes: [resolvedVenue],
+										scanMap: new Map(),
+										stillCurrent,
+										withdraw: retained,
+										emitContext: { revision: row.revision },
+									});
+								}
 								recordRecoveryBackoff(account, row.revision, true);
 							}
 							return;
@@ -1157,6 +1360,9 @@ export function startMakerControlRuntime(deps: {
 	poll();
 	const timer = setInterval(poll, 1_000);
 	return {
+		revision(account: string) {
+			return fence.revision(account);
+		},
 		capture(account: string): (() => boolean) | null {
 			const rev = fence.revision(account);
 			if (
@@ -1224,18 +1430,19 @@ export function startMakerControlRuntime(deps: {
 				inflight.set(account, (inflight.get(account) ?? 1) - 1);
 			}
 		},
-		async stop() {
+		async stop(mode?: "handover") {
 			closed = true;
 			clearInterval(timer);
 			fence.clear();
-			await Promise.all(
-				[...stops.values()].map((entry) => entry.stop().catch(() => {})),
-			);
+			if (!mode)
+				await Promise.all(
+					[...stops.values()].map((entry) => entry.stop().catch(() => {})),
+				);
 			stops.clear();
 			graceWarnLogged.clear();
 			await Promise.all(
 				[...observers.values()].map((entry) =>
-					entry.handle.stop().catch(() => {}),
+					entry.handle.stop(mode).catch(() => {}),
 				),
 			);
 			observers.clear();

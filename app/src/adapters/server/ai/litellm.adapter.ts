@@ -6,7 +6,7 @@
  * Purpose: LiteLLM service implementation for AI completion and streaming with cost extraction and runtime secret validation.
  * Scope: Implements LlmService port (completion + stream), extracts cost from headers, validates secrets at adapter boundary. Does not handle auth or rate-limiting.
  * Invariants:
- *   - Never logs prompts, keys, chunks, or provider error content
+ *   - Never logs prompts/keys/chunks; error response excerpts are redacted + bounded (<=2KB)
  *   - 30s timeout (completion), 15s connect timeout (stream)
  *   - Settles once; model required
  *   - Stream abort rejects with LlmError(kind='aborted')
@@ -24,6 +24,7 @@ import {
   computePromptHash,
   DEFAULT_MAX_TOKENS,
   DEFAULT_TEMPERATURE,
+  scrubStringContent,
 } from "@cogni/node-shared";
 import {
   createParser,
@@ -42,9 +43,33 @@ import { getCachedModels } from "@/shared/ai/model-catalog.server";
 import { serverEnv } from "@/shared/env";
 import { assertRuntimeSecrets } from "@/shared/env/invariants";
 import { makeLogger } from "@/shared/observability";
-import { captureMakerInference } from "@/shared/observability/maker-inference";
 
 const logger = makeLogger({ component: "LiteLlmAdapter" });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Private error diagnostics (operator logs only — never returned to callers)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Max chars of provider response body to include in operator logs. */
+const MAX_ERROR_BODY_LOG_CHARS = 2048;
+
+/**
+ * Safely read and redact error response body for operator diagnostics.
+ * Truncates to MAX_ERROR_BODY_LOG_CHARS, redacts secrets via shared scrubber, never throws.
+ * Logged in operator logs ONLY — never attached to thrown errors or returned to callers.
+ */
+async function readErrorResponseExcerpt(response: Response): Promise<string> {
+  try {
+    const text = await response.text();
+    const truncated =
+      text.length > MAX_ERROR_BODY_LOG_CHARS
+        ? `${text.slice(0, MAX_ERROR_BODY_LOG_CHARS)}…[truncated]`
+        : text;
+    return scrubStringContent(truncated);
+  } catch {
+    return "[unreadable]";
+  }
+}
 
 /**
  * Extract provider name from LiteLLM model ID prefix.
@@ -243,7 +268,7 @@ export class LiteLlmAdapter implements LlmService {
           throw new LlmError("LiteLLM stream aborted", "aborted");
         }
         if (error.name === "TimeoutError") {
-          if (!captureMakerInference({ stage: "provider", outcome: "error", model, errorCode: "timeout" })) logger.warn(
+          logger.warn(
             { requestId, traceId, model, rootCauseKind: "timeout" },
             "adapter.litellm.stream_network_error"
           );
@@ -253,17 +278,20 @@ export class LiteLlmAdapter implements LlmService {
             408
           );
         }
-        if (!captureMakerInference({ stage: "provider", outcome: "error", model, errorCode: "network" })) logger.warn(
+        const causeCode = (error.cause as { code?: string } | undefined)?.code;
+        logger.warn(
           {
             requestId,
             traceId,
             model,
             rootCauseKind: "network",
+            errorMessage: error.message,
+            ...(causeCode && { causeCode }),
           },
           "adapter.litellm.stream_network_error"
         );
         throw new LlmError(
-          "LiteLLM stream init failed",
+          `LiteLLM stream init failed: ${error.message}`,
           "unknown"
         );
       }
@@ -278,10 +306,12 @@ export class LiteLlmAdapter implements LlmService {
     // Handle HTTP errors with typed LlmError (per AI_SETUP_SPEC.md)
     if (!response.ok) {
       const kind = classifyLlmErrorFromStatus(response.status);
+      const responseExcerpt = await readErrorResponseExcerpt(response);
       // Operator-fault upstream failures (402 unfunded provider account, 5xx
       // outage) are loud: they page, not whisper. Benign client-ish 4xx (404
       // model-not-found, 400) stay at warn. See bug.5056 / FAULT_PARTY_BEFORE_BUCKET.
       const isOperatorFault = response.status === 402 || response.status >= 500;
+      // Operator log: includes private root cause for debugging (never sent to clients)
       const httpErrorLog = {
         statusCode: response.status,
         kind,
@@ -289,22 +319,15 @@ export class LiteLlmAdapter implements LlmService {
         traceId,
         model,
         provider: extractProviderFromModel(model),
+        responseExcerpt,
       };
-      if (captureMakerInference({ stage: "provider", outcome: "error", model, errorCode: kind, statusCode: response.status })) {
-        // The maker terminal carries the provider failure.
-      } else if (isOperatorFault) {
+      if (isOperatorFault) {
         logger.error(httpErrorLog, "adapter.litellm.stream_http_error");
       } else {
         logger.warn(httpErrorLog, "adapter.litellm.stream_http_error");
       }
-      // Release the unread body without exposing provider content or masking the HTTP error.
-      try {
-        await response.body?.cancel();
-      } catch {
-        // Cancellation is best effort; preserve the classified upstream failure.
-      }
       throw new LlmError(
-        `LiteLLM API error: ${response.status}`,
+        `LiteLLM API error: ${response.status} ${response.statusText}`,
         kind,
         response.status
       );
@@ -329,7 +352,6 @@ export class LiteLlmAdapter implements LlmService {
     const stream: AsyncIterable<ChatDeltaEvent> =
       (async function* (): AsyncGenerator<ChatDeltaEvent> {
         const reader = body.getReader();
-        let readerExhausted = false;
         const decoder = new TextDecoder();
         let fullContent = "";
         let finalUsage:
@@ -363,10 +385,7 @@ export class LiteLlmAdapter implements LlmService {
         try {
           while (true) {
             const { done, value } = await reader.read();
-            if (done) {
-              readerExhausted = true;
-              break;
-            }
+            if (done) break;
 
             // Feed decoded chunk to eventsource-parser
             const chunk = decoder.decode(value, { stream: true });
@@ -399,7 +418,11 @@ export class LiteLlmAdapter implements LlmService {
 
                 // Check for provider error in response
                 if (json.error) {
-                  const errorText = "LiteLLM stream error";
+                  const errorMsg =
+                    typeof json.error === "string"
+                      ? json.error
+                      : json.error.message || "Provider error";
+                  const errorText = `LiteLLM stream error: ${errorMsg}`;
                   // Extract status code if available for proper error classification
                   const statusCode =
                     typeof json.error?.code === "number"
@@ -408,7 +431,8 @@ export class LiteLlmAdapter implements LlmService {
                   const errorKind = statusCode
                     ? classifyLlmErrorFromStatus(statusCode)
                     : "unknown";
-                  if (!captureMakerInference({ stage: "provider", outcome: "error", model, errorCode: errorKind, statusCode })) logger.warn(
+                  // Operator log: includes private error detail for debugging
+                  logger.warn(
                     {
                       statusCode,
                       kind: errorKind,
@@ -417,6 +441,9 @@ export class LiteLlmAdapter implements LlmService {
                       model,
                       provider: extractProviderFromModel(model),
                       litellmCallId,
+                      errorDetail: scrubStringContent(
+                        errorMsg.slice(0, MAX_ERROR_BODY_LOG_CHARS)
+                      ),
                     },
                     "adapter.litellm.sse_error"
                   );
@@ -500,9 +527,16 @@ export class LiteLlmAdapter implements LlmService {
                     }
                   }
                 }
-              } catch {
-                // Provider data can include private content, including in parser errors.
-                if (!captureMakerInference({ stage: "provider", outcome: "error", model, errorCode: "malformed_sse" })) logger.warn({ dataLength: data.length }, "Malformed SSE data");
+              } catch (parseError) {
+                // Log malformed JSON but continue streaming (transient SSE noise)
+                const errorMessage =
+                  parseError instanceof Error
+                    ? parseError.message
+                    : "JSON parse error";
+                logger.warn(
+                  { dataLength: data.length },
+                  `Malformed SSE data: ${errorMessage}`
+                );
                 // Do not yield error - continue processing remaining events
               }
             }
@@ -518,13 +552,6 @@ export class LiteLlmAdapter implements LlmService {
             return;
           }
         } finally {
-          if (!readerExhausted) {
-            try {
-              await reader.cancel();
-            } catch {
-              // Preserve the original stream outcome if cancellation fails.
-            }
-          }
           reader.releaseLock();
 
           // Only resolve on successful stream completion (not abort/error)
@@ -598,7 +625,7 @@ export class LiteLlmAdapter implements LlmService {
             };
 
             // Sanitized adapter log (no content, bounded fields only)
-            if (!captureMakerInference({ stage: "provider", outcome: "success", model: resolvedModel })) logger.info(
+            logger.info(
               {
                 model: resolvedModel,
                 provider: resolvedProvider,

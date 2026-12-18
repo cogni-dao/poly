@@ -38,7 +38,6 @@ Next.js application source implementing hexagonal architecture for a fully web3-
 
 - **Exports:** Next.js application
 - **Routes (if any):** All app routes via app/
-  - `GET /.well-known/jwks.json`: public signing key allowlist; 404 when the deployment's optional service signer is unavailable
 - **Env/Config keys:** Via shared/env/ schemas
 - **Files considered API:** app/ routes, features/ exports, components/ exports
 

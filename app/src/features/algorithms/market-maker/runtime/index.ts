@@ -9,6 +9,7 @@
  */
 
 export * from "./cancel-telemetry";
+export * from "./lane/entry-journal";
 export * from "./lane/facts-feed";
 export * from "./lane/lane";
 export * from "./lane/risk";

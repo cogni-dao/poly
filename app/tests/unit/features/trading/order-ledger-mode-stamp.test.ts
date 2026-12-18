@@ -191,6 +191,52 @@ function recordingPool(label: string, hits: string[]) {
 }
 
 describe("order ledger pool isolation (story.5041)", () => {
+	it("admits only one maker read across owners and releases the slot on failure", async () => {
+		const hits: string[] = [];
+		const db = recordingPool("service_read", hits);
+		let entered = () => {};
+		const first = new Promise<void>((resolve) => {
+			entered = resolve;
+		});
+		let release = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const transact = db.transaction.bind(db);
+		let submitted = 0;
+		db.transaction = async (fn) => {
+			if (++submitted === 1) {
+				entered();
+				await gate;
+				throw new Error("rollback");
+			}
+			return transact(fn);
+		};
+		const ledger = createOrderLedger({
+			db,
+			hotDb: db,
+			readDb: db,
+			serializeMakerReads: true,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "paper",
+		});
+		const requests = Array.from({ length: 10 }, (_, index) =>
+			ledger.readMakerMarketExposure?.({
+				billing_account_id: `acct-${index}`,
+				created_by_user_id: `user-${index}`,
+				market_id: "prediction-market:polymarket:0xc0ffee",
+			}),
+		);
+		await first;
+		await db.execute("select 1");
+		expect(submitted).toBe(1);
+		expect(hits).toEqual(["service_read:execute"]);
+		release();
+		await expect(requests[0]).rejects.toThrow("rollback");
+		await Promise.all(requests.slice(1));
+		expect(submitted).toBe(10);
+	});
+
 	it("routes maker reads to readDb and hot cancel/status writes to hotDb without touching db", async () => {
 		const hits: string[] = [];
 		const ledger = createOrderLedger({

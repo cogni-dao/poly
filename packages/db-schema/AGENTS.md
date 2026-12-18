@@ -5,7 +5,7 @@
 ## Metadata
 
 - **Owners:** @cogni-dao
-- **Last reviewed:** 2026-12-06
+- **Last reviewed:** 2026-12-18
 - **Status:** stable
 
 ## Purpose
@@ -86,6 +86,8 @@ pnpm --filter @cogni/db-schema build
 - Run migrations after schema changes
 
 ## Notes
+
+- `polyMakerRuntimeState` reserves expiring eligibility records. The nullable stop columns on `polyAlgorithmObservations` preserve prior candidate data.
 
 - bug.5054: active legacy resting uniqueness is `(billing_account_id, target_id, market_id, attributes.token_id)`; a CHECK rejects missing/non-string/empty active mirror token identity before migration replaces the old guard. Fixed paper qualification fixtures retain a single empty-token slot; Position-gap v3 cohort uniqueness is unchanged.
 

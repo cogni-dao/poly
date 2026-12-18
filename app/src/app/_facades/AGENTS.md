@@ -6,7 +6,7 @@
 
 - **Owners:** @derekg1729
 - **Status:** draft
-- **Last reviewed:** 2026-12-17
+- **Last reviewed:** 2026-12-14
 
 ## Purpose
 
@@ -36,7 +36,9 @@ Thin app-layer wrappers that resolve dependencies, bind request context, map DTO
 
 ## Public Surface
 
-- **Exports:** `scheduleOverview` (owned schedule summaries and counts), `beginMakerReview` (binds the verified scheduled identity to private review dependencies), `authenticateQualification / qualifyDeployment` (service-authenticated release qualification); feature facade functions for use-case coordination, including operator-attested identity nonce creation and redemption; `algorithmNetPnlGet` (authenticated app-role account-read transport), `getPublicJwks` (public key set or null; never exposes the signer)
+- `venueOpenOrdersGet` binds authenticated account reads to the live venue observer.
+
+- **Exports:** `authenticateQualification / qualifyDeployment` (service-authenticated release qualification); feature facade functions for use-case coordination, including operator-attested identity nonce creation and redemption; `algorithmNetPnlGet` (authenticated app-role account-read transport)
 - **Files considered API:** \*_/_.server.ts
 
 ## Ports (optional)

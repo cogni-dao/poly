@@ -272,7 +272,7 @@ describe("LiteLlmAdapter", () => {
       });
 
       await expect(adapter.completionStream(basicParams)).rejects.toThrow(
-        "LiteLLM API error: 401"
+        "LiteLLM API error: 401 Unauthorized"
       );
     });
 
@@ -280,7 +280,7 @@ describe("LiteLlmAdapter", () => {
       mockFetch.mockRejectedValueOnce(new Error("Network error"));
 
       await expect(adapter.completionStream(basicParams)).rejects.toThrow(
-        "LiteLLM stream init failed"
+        "LiteLLM stream init failed: Network error"
       );
     });
 
@@ -362,7 +362,7 @@ describe("LiteLlmAdapter", () => {
       caller: testCaller,
     };
 
-    it("logs bounded metadata without the HTTP response body", async () => {
+    it("logs responseExcerpt on HTTP error", async () => {
       const errorBody =
         '{"error":{"message":"No endpoints found for gpt-4","type":"invalid_request_error"}}';
       mockFetch.mockResolvedValueOnce({
@@ -382,37 +382,27 @@ describe("LiteLlmAdapter", () => {
           traceId: testCaller.traceId,
           model: "openai/gpt-4",
           provider: "openai",
+          responseExcerpt: expect.stringContaining("No endpoints found"),
         }),
         "adapter.litellm.stream_http_error"
       );
     });
 
-    it("does not log upstream response content", async () => {
+    it("redacts secrets in responseExcerpt", async () => {
+      const bodyWithSecret =
+        '{"error":"auth failed","key":"sk-1234567890abcdefghijklmnopqrstuvwxyz"}';
       mockFetch.mockResolvedValueOnce({
         ok: false,
         status: 401,
-        text: async () => "private account evidence",
+        statusText: "Unauthorized",
+        text: async () => bodyWithSecret,
       });
 
       await expect(adapter.completionStream(errorTestParams)).rejects.toThrow();
-      expect(mockLoggerWarn.mock.calls[0]?.[0]).not.toHaveProperty("responseExcerpt");
-    });
 
-    it("does not log or forward SSE provider error content", async () => {
-      mockFetch.mockResolvedValueOnce(makeSseResponse([
-        'data: {"error":{"message":"private account evidence","code":429}}\n\n',
-      ]));
-      const { stream, final } = await adapter.completionStream(errorTestParams);
-      const rejected = expect(final).rejects.toThrow("LiteLLM stream error");
-      const events = [];
-      for await (const event of stream) events.push(event);
-      await rejected;
-      expect(JSON.stringify(events)).not.toContain("private account evidence");
-      expect(JSON.stringify(mockLoggerWarn.mock.calls)).not.toContain("private account evidence");
-      expect(mockLoggerWarn).toHaveBeenCalledWith(
-        expect.objectContaining({ statusCode: 429, kind: "rate_limited" }),
-        "adapter.litellm.sse_error"
-      );
+      const logPayload = mockLoggerWarn.mock.calls[0]?.[0];
+      expect(logPayload?.responseExcerpt).not.toContain("sk-1234567890");
+      expect(logPayload?.responseExcerpt).toContain("[REDACTED");
     });
 
     it("logs rootCauseKind on network error", async () => {
@@ -425,6 +415,8 @@ describe("LiteLlmAdapter", () => {
       expect(mockLoggerWarn).toHaveBeenCalledWith(
         expect.objectContaining({
           rootCauseKind: "network",
+          errorMessage: "connect ECONNREFUSED 127.0.0.1:4000",
+          causeCode: "ECONNREFUSED",
           requestId: testCaller.requestId,
         }),
         "adapter.litellm.stream_network_error"
@@ -444,6 +436,27 @@ describe("LiteLlmAdapter", () => {
           requestId: testCaller.requestId,
         }),
         "adapter.litellm.stream_network_error"
+      );
+    });
+
+    it("returns [unreadable] when response body cannot be read", async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        statusText: "Internal Server Error",
+        text: async () => {
+          throw new Error("body already consumed");
+        },
+      });
+
+      await expect(adapter.completionStream(errorTestParams)).rejects.toThrow();
+
+      // status 500 is operator-fault (bug.5056) → logged at error, not warn
+      expect(mockLoggerError).toHaveBeenCalledWith(
+        expect.objectContaining({
+          responseExcerpt: "[unreadable]",
+        }),
+        "adapter.litellm.stream_http_error"
       );
     });
   });

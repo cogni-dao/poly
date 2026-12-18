@@ -58,7 +58,6 @@ export type AlgorithmNetPnlRequest = {
 	algorithmId: string;
 	windowStart: string;
 	windowEnd: string;
-	includeMarkets?: boolean;
 };
 
 export type AlgorithmNetPnlResult =

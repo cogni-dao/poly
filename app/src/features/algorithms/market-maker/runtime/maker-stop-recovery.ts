@@ -35,6 +35,9 @@ function extractConditionId(row: Pick<LedgerRow, "attributes">): string | null {
 /** Process at most one page per pass; only exact venue identities may be canceled. */
 export async function recoverMakerOrders(deps: {
 	ledger: OrderLedger;
+	retain?: (row: LedgerRow) => boolean;
+	/** Matched rows from this same page when promotion fails. */
+	withdraw?: readonly LedgerRow[];
 	scan?: {
 		after?: string;
 		afterHasOrderId?: boolean;
@@ -153,12 +156,14 @@ export async function recoverMakerOrders(deps: {
 	};
 
 	{
-		const rows = await deps.ledger.listMakerRecoveryPage({
-			billingAccountId: deps.billingAccountId,
-			mode: deps.mode,
-			...(scan.proof ? { proof: true } : {}),
-			...(after ? { after, afterHasOrderId: scan.afterHasOrderId } : {}),
-		});
+		const rows =
+			deps.withdraw ??
+			(await deps.ledger.listMakerRecoveryPage({
+				billingAccountId: deps.billingAccountId,
+				mode: deps.mode,
+				...(scan.proof ? { proof: true } : {}),
+				...(after ? { after, afterHasOrderId: scan.afterHasOrderId } : {}),
+			}));
 		let next = 0;
 		await Promise.all(
 			Array.from({ length: Math.min(4, rows.length) }, async () => {
@@ -174,6 +179,7 @@ export async function recoverMakerOrders(deps: {
 						continue;
 					}
 					try {
+						if (deps.retain?.(row)) continue;
 						const raw = row.attributes?.maker_cancel_ack;
 						const ack =
 							raw && typeof raw === "object"

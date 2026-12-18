@@ -49,6 +49,10 @@ const DISCOVERY_NAMES: Record<
 	PolyAccountReadOperationId,
 	{ action: string; endpoint: string }
 > = {
+	"poly.account.venue-open-orders.v1": {
+		action: "readVenueOpenOrders",
+		endpoint: "venueOpenOrders",
+	},
 	"poly.research-copy-trade-pnl.v1": {
 		action: "readCopyTradePnl",
 		endpoint: "copyTradePnl",

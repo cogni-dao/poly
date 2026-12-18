@@ -4,11 +4,11 @@
 /**
  * Module: `@tests/unit/bootstrap/agent-harness-binding`
  * Purpose: Prove the binding invariants of the shared Cogni harness over Poly's REAL catalog and tool bundles (no fake entries).
- * Scope: Which graph can hold the shell, what the guarded prioritizer may hold, which contracts must declare a lock, and what the
+ * Scope: Which graph can hold the shell, what the read-only prioritizer may hold, which contracts must declare a lock, and what the
  *   coordinator prompt tells the model this node runs.
  * Invariants:
  *   - SHELL_ONLY_IN_COGNI: `core__sandbox_shell` is listed only by `cogni`.
- *   - PRIORITIZER_WRITES_ARE_SCOPED: only the two published work-item write twins change state; both require the transition grant.
+ *   - PRIORITIZER_IS_READ_ONLY: every tool the prioritizer lists resolves to a `read_only` contract.
  *   - EVERY_WRITE_DECLARES_REQUIRES: a contract whose effect is not `read_only` declares `requires` (the guard denies it otherwise).
  *   - PROMPT_MATCHES_NODE: the coordinator prompt names no workflow or write tool this node does not run.
  * Side-effects: none
@@ -34,19 +34,21 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
     expect(holders).toEqual(["cogni"]);
   });
 
-  it("gives the work-prioritizer only its published guarded writers and bound reads", () => {
+  it("gives the work-prioritizer only read_only tools, each resolvable in the node bundle", () => {
     const toolIds =
       POLY_NODE_LANGGRAPH_CATALOG["work-prioritizer"]?.toolIds ?? [];
     expect(toolIds.length).toBeGreaterThan(0);
     for (const id of toolIds) {
       const contract = byId.get(id);
-      expect(contract, `${id} must resolve in the node bundle`).toBeDefined();
-      if (["core__work_item_update", "core__work_item_artifact_record"].includes(id)) {
-        expect(contract?.effect, `${id} effect`).toBe("state_change");
-        expect(contract?.requires, `${id} lock`).toMatchObject({ scope: "work_item:transition", kind: "node", subject: "member" });
-      } else {
-        expect(contract?.effect, `${id} effect`).toBe("read_only");
+      // Metric and goal-progress tools are bound by the container's metric tools, not the static bundle.
+      if (!contract) {
+        expect(
+          id.startsWith("core__metric") || id === "core__goal_progress",
+          `${id} must resolve in the node bundle`
+        ).toBe(true);
+        continue;
       }
+      expect(contract.effect, `${id} effect`).toBe("read_only");
     }
   });
 
@@ -68,9 +70,9 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
         entry.principal,
       ])
     );
-    // 0092 seeds node-ai and prioritizer. The guarded triage writes use prioritizer;
-    // poly-brain uses node-ai for its EDO write. The maker evaluator has no model tools,
-    // and uses node-ai only for the host's scoped account read. poly-research is read-only.
+    // 0092 seeds node-ai and prioritizer. poly-brain and poly-research offer no scoped tool, so
+    // they name none; poly-algorithm-evaluation persists through core__edo_hypothesize (a
+    // non-read_only tool), so it runs as the seeded node-ai principal.
     expect(principals).toEqual({
       cogni: "node-ai",
       "work-prioritizer": "prioritizer",
@@ -97,8 +99,8 @@ describe("shared Cogni harness binding (real catalog and bundles)", () => {
     const prompt = POLY_NODE_LANGGRAPH_CATALOG.cogni?.systemPrompt ?? "";
     expect(prompt).toContain("Host-owned registered workflows:");
     expect(prompt).not.toContain("work-closeout");
-    expect(POLY_NODE_LANGGRAPH_CATALOG.cogni?.toolIds).not.toContain("core__work_item_update");
-    expect(POLY_NODE_LANGGRAPH_CATALOG.cogni?.toolIds).not.toContain("core__work_item_artifact_record");
+    expect(prompt).not.toContain("core__work_item_update");
+    expect(prompt).not.toContain("core__work_item_artifact_record");
     expect(prompt).toContain("langgraph:work-prioritizer");
     expect(prompt).toContain("langgraph:poly-brain");
     expect(prompt).toContain("langgraph:poly-research");

@@ -19,9 +19,8 @@
  *     `desired_enabled = 1` and a schema-valid policy start a lane.
  *   - VENUE_MATCHES_ACCOUNT — the account resolves its venue (`live` vs `paper`)
  *     from its active `poly_wallet_connections` row; otherwise nothing starts.
- *   - STOP_CANCELS_EVERYTHING — `stop()` unsubscribes the feed, then waits for
- *     the session to cancel every owned order. The resting sweep is the
- *     backstop after 10 minutes.
+ *   - Stop unsubscribes first. Explicit handover drains without canceling.
+ *     Normal stop cancels owned orders. The resting sweep backs up cleanup.
  * Side-effects: feed subscription; IO through the injected ports.
  * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-d27ff71a
  * @internal
@@ -46,6 +45,7 @@ import {
 import {
 	type DecisionRowWriter,
 	type OrderLedger,
+	type QuoteSessionDeps,
 	type QuoteVenuePort,
 	startQuoteSession,
 } from "@/features/trading";
@@ -115,7 +115,10 @@ export function wrapLoggerWithCancelTelemetry(
 }
 
 export interface MarketMakerQuoteJobDeps {
-	readonly initialBatch?: { allowsDispatch(): boolean };
+	readonly adoptRestingOrders?: NonNullable<
+		QuoteSessionDeps["adoptRestingOrders"]
+	>;
+	readonly initialBatch?: NonNullable<QuoteSessionDeps["initialBatch"]>;
 	readonly assignment: MarketMakerAssignment;
 	readonly facts: MarketMakerFactsFeed;
 	readonly ledger: OrderLedger;
@@ -151,6 +154,7 @@ export function startMarketMakerQuoteJob(
 		created_by_user_id: assignment.createdByUserId,
 	};
 	const runtime = createMarketMakerRuntime({
+		recovering: deps.adoptRestingOrders !== undefined,
 		assignment,
 		targetId,
 		implementationRevision: deps.implementationRevision,
@@ -175,10 +179,13 @@ export function startMarketMakerQuoteJob(
 			})
 		: deps.logger;
 	const session = startQuoteSession({
+		...(deps.adoptRestingOrders
+			? { adoptRestingOrders: deps.adoptRestingOrders }
+			: {}),
 		...(deps.initialBatch === undefined
 			? {}
 			: { initialBatch: deps.initialBatch }),
-		sessionId: randomUUID(),
+		sessionId: deps.initialBatch?.sessionId ?? randomUUID(),
 		tenant,
 		targetId,
 		marketId: `prediction-market:polymarket:${assignment.conditionId}`,
@@ -210,11 +217,11 @@ export function startMarketMakerQuoteJob(
 	let stopping: Promise<void> | null = null;
 	return {
 		state: () => session.state(),
-		stop() {
+		stop(mode) {
 			stopping ??= (async () => {
 				unsubscribe();
 				deps.facts.stop();
-				await session.stop();
+				await session.stop(mode);
 			})();
 			return stopping;
 		},

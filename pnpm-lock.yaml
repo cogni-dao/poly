@@ -1195,9 +1195,6 @@ importers:
 
   packages/poly-db-schema:
     dependencies:
-      '@cogni/db-schema':
-        specifier: workspace:*
-        version: link:../db-schema
       drizzle-orm:
         specifier: ^0.44.7
         version: 0.44.7(@opentelemetry/api@1.9.1)(postgres@3.4.9(patch_hash=fux5zxnjvcl5durhcguouaxpzi))

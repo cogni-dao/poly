@@ -34,9 +34,8 @@
  *   - TICK_ALWAYS_RESCHEDULES — a failed finish, list read or admission is
  *     logged and the next tick is scheduled in `finally`; one rejected stop
  *     never halts the lane.
- *   - STOP_CANCELS_EVERY_SESSION — `stop()` cancels the timer, then waits for
- *     every finishing and every running session to stop (each cancels its
- *     owned orders).
+ *   - Stop cancels the timer and awaits every session and entry write.
+ *     Only leader handover preserves acknowledged active orders.
  *   - RANK_HYSTERESIS — under `ranked_universe` the lane admits only the
  *     ranker's top X; a held market keeps its slot until its final or until
  *     the ranker releases it (below rank X+5, or out of the universe, on 3
@@ -62,10 +61,16 @@
  */
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
-import type { QuoteSessionState } from "@/features/trading";
+import type {
+	QuoteSessionDeps,
+	QuoteSessionState,
+	RetainedOrders,
+} from "@/features/trading";
+import type { MakerEntry } from "@/ports";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	MARKET_MAKER_NOT_STARTED_PERIODS,
+	MARKET_MAKER_STALE_AFTER_MS,
 	type MarketMakerConfig,
 	type MarketMakerGameLifecyclePhase,
 	tickScale,
@@ -78,6 +83,11 @@ import {
 	rankMarkets,
 } from "../../planner/rank-markets";
 import type { MarketMakerAssignment } from "../runtime";
+import {
+	createEntryJournal,
+	firstSessionId,
+	type MakerEntryJournalDeps,
+} from "./entry-journal";
 import {
 	buildMarketMakerUniverse,
 	listLiveCanaryMarkets,
@@ -152,7 +162,7 @@ export interface MarketMakerTenantLane extends ResolvedMarketMakerLane {
 /** The running session as the lane sees it. */
 export interface MarketMakerSessionHandle {
 	state(): QuoteSessionState;
-	stop(): Promise<void>;
+	stop(mode?: "handover"): Promise<void>;
 }
 
 /** Build the immutable assignment once the market and its tokens are known. */
@@ -174,6 +184,8 @@ export function marketMakerAssignment(
 }
 
 export interface MarketMakerLaneDeps {
+	readonly entryJournal?: MakerEntryJournalDeps;
+	readonly restoreEntries?: readonly MakerEntry[];
 	readonly lane: MarketMakerTenantLane;
 	/** Open game markets (moneylines, and totals for the canary selector) in the window. */
 	readonly listGameMarkets: (window: {
@@ -192,7 +204,8 @@ export interface MarketMakerLaneDeps {
 	readonly startJob: (
 		assignment: MarketMakerAssignment,
 		facts: MarketMakerFactsFeedHandle,
-		initialBatch: { allowsDispatch(): boolean },
+		initialBatch: QuoteSessionDeps["initialBatch"],
+		adoptRestingOrders?: RetainedOrders,
 	) => MarketMakerSessionHandle;
 	/** Captures the admitted leader/control revision at the transition. */
 	readonly captureExecution?: () => (() => boolean) | null;
@@ -1058,12 +1071,13 @@ interface SlateSession {
  * observation leaves the session one interval to cancel at the final via
  * `game_over`; the second stops it and frees its slot), then fill free slots
  * from the selector's live markets in order and refuse the rest `slate_full`.
- * `stop()` cancels the timer and stops every session, which cancels every
- * owned order.
+ * Normal stop cancels orders. A leader handover drains active sessions.
  */
 export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
+	recoveryReady: Promise<void>;
+	recoveryMarkets(): ReadonlyMap<string, RetainedOrders>;
 	setExecution(enabled: boolean): Promise<void>;
-	stop(): Promise<void>;
+	stop(mode?: "handover"): Promise<void>;
 } {
 	const now = deps.now ?? Date.now;
 	const schedule = deps.setTimeout ?? globalThis.setTimeout;
@@ -1117,8 +1131,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			ready: boolean;
 			lastReadMs: number | null;
 			lastSequence: number | null;
+			firstLive?: { at: number; deadline: number };
+			/** Restored armed witness this process has not yet read pregame. */
+			unseenPregame?: boolean;
 		}
 	>();
+	const witnesses = new Map<string, MakerEntry>();
+	// Keep the receipt on the existing bounded slot. Repeat it with the scan
+	// so a missing log interval cannot hide a successful admission.
+	const committedAt = new WeakMap<MakerEntry, number>();
 	const spent = new Map<string, number>();
 	const MAX_SPENT = 100_000;
 	let retentionOverflowUntil = 0;
@@ -1198,18 +1219,61 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 
 	/** False after stop() or once the leader that started this lane lost its epoch. */
 	const live = () => !stopped && (deps.isCurrent?.() ?? true);
+	const journal =
+		deps.entryJournal && createEntryJournal(deps.entryJournal, live, log);
+	function revoke(id: string, phase: "unarmed" | "spent") {
+		const entry = witnesses.get(id);
+		if (!entry) return;
+		witnesses.delete(id);
+		if (live()) void journal?.record({ ...entry, phase });
+	}
+	function arm(
+		id: string,
+		candidate: NonNullable<ReturnType<typeof prepared.get>>,
+		at: number,
+	) {
+		const revision = deps.entryJournal?.revision();
+		if (revision === undefined || !journal) return;
+		const { eventId, eventSlug, sport, requiresLivePeriod, startMs, endMs } =
+			candidate;
+		const entry: MakerEntry = {
+			conditionId: id,
+			revision,
+			eventId,
+			eventSlug,
+			sport,
+			requiresLivePeriod,
+			startMs,
+			endMs,
+			tokens: candidate.assignment.tokens,
+			armedAtMs: witnesses.get(id)?.armedAtMs ?? at,
+			enteredAtMs: null,
+			phase: "armed",
+			expiresAtMs: Math.max(startMs, endMs) + LIVE_LOOKBACK_MS,
+		};
+		witnesses.set(id, entry);
+		void journal.record(entry).then((ok) => {
+			if (ok) committedAt.set(entry, now());
+		});
+	}
 	const riskStatusFields = () => ({
 		risk_stopped: !riskClear,
 		risk_stop_reason: !riskClear ? (halt?.reason ?? riskStopReason) : null,
 	});
-	function stopSession(session: SlateSession): Promise<void> {
-		session.stopPromise ??= Promise.resolve().then(() => session.job.stop());
+	function stopSession(
+		session: SlateSession,
+		mode?: "handover",
+	): Promise<void> {
+		session.stopPromise ??= Promise.resolve().then(() =>
+			session.job.stop(mode),
+		);
 		return session.stopPromise;
 	}
 
 	function discard(conditionId: string) {
 		const candidate = prepared.get(conditionId);
 		if (!candidate) return;
+		if (candidate.ready) revoke(conditionId, "unarmed");
 		prepared.delete(conditionId);
 		candidate.unsubscribe();
 		candidate.facts.stop();
@@ -1324,6 +1388,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		failure: ReadinessFailure,
 	): void {
 		if (candidate.ready) {
+			revoke(conditionId, "unarmed");
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1342,17 +1407,54 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		candidate.ready = false;
 	}
 
-	function observe(conditionId: string) {
+	function subscribe(
+		id: string,
+		candidate: NonNullable<ReturnType<typeof prepared.get>>,
+	) {
+		const { facts, assignment } = candidate;
+		const unsubGame = facts.subscribeGame?.(() => observe(id));
+		const unsubFacts = facts.subscribe(() => {
+			if (!unsubGame) {
+				observe(id);
+				return;
+			}
+			// A restored witness can receive book updates before its initial
+			// metadata refresh. The first game callback validates all facts.
+			if (restoring && !facts.gameObservation?.()) return;
+			const at = now();
+			const failure = factsReadinessFailure(assignment, facts, at);
+			if (
+				failure !== null &&
+				!isTransientBookGraceActive(candidate, failure, at)
+			) {
+				loseReadiness(id, candidate, at, failure);
+			}
+		});
+		candidate.unsubscribe = () => {
+			unsubGame?.();
+			unsubFacts();
+		};
+	}
+	function observe(conditionId: string, recheck = false) {
 		const candidate = prepared.get(conditionId);
 		if (!candidate || !live()) return;
 		const read = candidate.facts.gameObservation?.();
 		if (
 			!read ||
-			(read.sequence === undefined
-				? read.observedAtMs === candidate.lastReadMs
-				: read.sequence === candidate.lastSequence)
+			(!recheck &&
+				(read.sequence === undefined
+					? read.observedAtMs === candidate.lastReadMs
+					: read.sequence === candidate.lastSequence))
 		)
 			return;
+		if (
+			candidate.ready &&
+			journal &&
+			witnesses.get(conditionId)?.revision !== deps.entryJournal?.revision()
+		) {
+			revoke(conditionId, "unarmed");
+			candidate.ready = false;
+		}
 		const previous = candidate.lastReadMs;
 		candidate.lastReadMs = read.observedAtMs;
 		candidate.lastSequence = read.sequence ?? null;
@@ -1373,7 +1475,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			factsFailure: factsReadinessFailure(
 				candidate.assignment,
 				candidate.facts,
-				read.observedAtMs,
+				restoring || recheck ? now() : read.observedAtMs,
 			),
 		});
 		if (
@@ -1381,6 +1483,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			decision.nextStartMs !== undefined
 		) {
 			candidate.startMs = decision.nextStartMs;
+			if (candidate.ready) arm(conditionId, candidate, read.observedAtMs);
 		}
 		switch (decision.lifecycle) {
 			case "dropped": {
@@ -1406,8 +1509,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				return;
 			}
 			case "pre_start":
+				// A late first poll with no period can be live; it is not pregame evidence.
+				if (
+					read.observedAtMs < candidate.startMs ||
+					hasExplicitPreStartPeriod(
+						normalizedPeriod(read.market?.state?.period),
+					)
+				)
+					candidate.unseenPregame = false;
 				if (decision.armWitness) {
 					candidate.ready = true;
+					arm(conditionId, candidate, read.observedAtMs);
 					log.info(
 						{
 							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1423,12 +1535,34 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}
 				return;
 			case "delayed_start_grace":
+				// Grace also covers live reads with a bad book; it is not pregame evidence.
 				return;
 			case "ready_to_enter":
+				// The live transition happened while no process was reading. A
+				// running process refuses that as a poll gap; a restart must too.
+				// Only clock-pregame or explicit pre-start evidence clears this.
+				if (candidate.unseenPregame) {
+					loseReadiness(conditionId, candidate, read.observedAtMs, {
+						reason: "restored_unseen_pregame",
+					});
+					discard(conditionId);
+					emitSlateSnapshot(now());
+					return;
+				}
+				if (restoring) {
+					candidate.firstLive ??= {
+						at: read.observedAtMs,
+						deadline:
+							monotonicNow() +
+							deps.lane.config.firstEntryWindowMs -
+							Math.max(0, now() - read.observedAtMs),
+					};
+					return;
+				}
 				admitEntryOpportunity(
 					conditionId,
 					candidate,
-					read.observedAtMs,
+					candidate.firstLive?.at ?? read.observedAtMs,
 					read.market,
 				);
 				return;
@@ -1448,6 +1582,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				candidate.endMs + LIVE_LOOKBACK_MS,
 				candidate.startMs + LIVE_LOOKBACK_MS,
 			);
+			revoke(conditionId, "spent");
 			discard(conditionId);
 			return;
 		}
@@ -1459,7 +1594,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			executionEnabled && riskClear && sessions.size < maxMarkets
 				? deps.captureExecution?.()
 				: null;
-		if (!control) {
+		const witness = witnesses.get(conditionId);
+		if (
+			!control ||
+			(journal &&
+				(!witness || witness.revision !== deps.entryJournal?.revision()))
+		) {
+			revoke(conditionId, "spent");
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1480,7 +1621,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			discard(conditionId);
 			return;
 		}
-		const expires = monotonicNow() + deps.lane.config.firstEntryWindowMs;
+		const expires =
+			candidate.firstLive?.deadline ??
+			monotonicNow() +
+				deps.lane.config.firstEntryWindowMs -
+				Math.max(0, now() - observedAtMs);
 		const admittedScan = scanEpoch;
 		let structuralValid = true;
 		const lastMetadataTimes = new Map(
@@ -1490,80 +1635,150 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					: [],
 			),
 		);
+		// A feed update can close the fence before dispatch. Preserve that first
+		// reason, but only report it when a real placement is refused.
+		let refusal: Record<string, unknown> | undefined;
+		let reported = false;
+		const evaluate = (dispatching: boolean) => {
+			if (!structuralValid) return false;
+			const last = candidate.facts.gameObservation?.();
+			const at = now();
+			const metadataStale = [...lastMetadataTimes.values()].some(
+				(lastAt) => at - lastAt > 600_000,
+			);
+			for (const token of candidate.facts.current()?.tokens ?? []) {
+				if (token.metadata)
+					lastMetadataTimes.set(token.tokenId, token.metadata.observedAtMs);
+			}
+			const previousReadMs = candidate.lastReadMs;
+			const previousSequence = candidate.lastSequence;
+			if (last) {
+				const isNew =
+					last.sequence === undefined
+						? last.observedAtMs !== previousReadMs
+						: last.sequence !== previousSequence;
+				if (isNew) {
+					candidate.lastReadMs = last.observedAtMs;
+					candidate.lastSequence = last.sequence ?? null;
+				}
+			}
+			const running = live();
+			const controlAllowed =
+				running && executionEnabled && riskClear ? control() : null;
+			const sameScan = scanEpoch === admittedScan;
+			const windowOpen = monotonicNow() < expires;
+			const decision = evaluateInitialBatchDispatch({
+				structuralValid,
+				runtimeActive: controlAllowed === true && sameScan,
+				windowOpen,
+				metadataStale,
+				conditionId,
+				candidate: {
+					eventId: candidate.eventId,
+					eventSlug: candidate.eventSlug,
+					requiresLivePeriod: candidate.requiresLivePeriod,
+					startMs: candidate.startMs,
+					tokens: candidate.assignment.tokens,
+				},
+				gameObservation: last,
+				previousReadMs,
+				previousSequence,
+				gameGapLimitMs: candidate.facts.gameGapLimitMs ?? 20_000,
+				observedAtMs: at,
+				factsFailure: factsReadinessFailure(
+					candidate.assignment,
+					candidate.facts,
+					at,
+				),
+			});
+			if (!decision.allowed && (!decision.structuralValid || dispatching)) {
+				refusal = {
+					reason: decision.reason,
+					observed_at_ms: at,
+					running,
+					execution_enabled: executionEnabled,
+					risk_clear: riskClear,
+					control_allowed: controlAllowed,
+					same_scan: sameScan,
+					window_open: windowOpen,
+					metadata_stale: metadataStale,
+				};
+			}
+			if (!decision.structuralValid) {
+				structuralValid = false;
+				return false;
+			}
+			if (decision.nextStartMs !== undefined) {
+				candidate.startMs = decision.nextStartMs;
+			}
+			return decision.allowed;
+		};
+		const entering = witness && {
+			...witness,
+			phase: "entering" as const,
+			enteredAtMs: observedAtMs,
+		};
+		if (entering) witnesses.set(conditionId, entering);
+		const permitted = () =>
+			live() &&
+			executionEnabled &&
+			riskClear &&
+			control() &&
+			witnesses.get(conditionId) === entering;
 		const initialBatch = {
-			allowsDispatch: () => {
-				if (!structuralValid) return false;
-				const last = candidate.facts.gameObservation?.();
-				const at = now();
-				const metadataStale = [...lastMetadataTimes.values()].some(
-					(lastAt) => at - lastAt > 600_000,
-				);
-				for (const token of candidate.facts.current()?.tokens ?? []) {
-					if (token.metadata)
-						lastMetadataTimes.set(token.tokenId, token.metadata.observedAtMs);
-				}
-				const previousReadMs = candidate.lastReadMs;
-				const previousSequence = candidate.lastSequence;
-				if (last) {
-					const isNew =
-						last.sequence === undefined
-							? last.observedAtMs !== previousReadMs
-							: last.sequence !== previousSequence;
-					if (isNew) {
-						candidate.lastReadMs = last.observedAtMs;
-						candidate.lastSequence = last.sequence ?? null;
+			...(entering && journal && deps.entryJournal
+				? {
+						sessionId: firstSessionId(deps.entryJournal.scope, entering),
+						committed: journal.record(entering, permitted),
+						onAccepted: async () => {
+							if (!permitted()) return false;
+							const active = { ...entering, phase: "active" as const };
+							if (!(await journal.record(active, permitted)) || !permitted()) {
+								if (witnesses.get(conditionId) === entering)
+									revoke(conditionId, "spent");
+								return false;
+							}
+							committedAt.set(active, now());
+							witnesses.set(conditionId, active);
+							return true;
+						},
 					}
+				: {}),
+			allowsDispatch: () => {
+				const allowed = evaluate(true);
+				if (!allowed && !reported) {
+					reported = true;
+					log.info(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "initial_batch_refused",
+							condition_id: conditionId,
+							event_id: candidate.eventId,
+							...refusal,
+						},
+						"maker first placement refused",
+					);
 				}
-				const decision = evaluateInitialBatchDispatch({
-					structuralValid,
-					runtimeActive:
-						live() &&
-						executionEnabled &&
-						riskClear &&
-						control() &&
-						scanEpoch === admittedScan,
-					windowOpen: monotonicNow() < expires,
-					metadataStale,
-					conditionId,
-					candidate: {
-						eventId: candidate.eventId,
-						eventSlug: candidate.eventSlug,
-						requiresLivePeriod: candidate.requiresLivePeriod,
-						startMs: candidate.startMs,
-						tokens: candidate.assignment.tokens,
-					},
-					gameObservation: last,
-					previousReadMs,
-					previousSequence,
-					gameGapLimitMs: candidate.facts.gameGapLimitMs ?? 20_000,
-					observedAtMs: at,
-					factsFailure: factsReadinessFailure(
-						candidate.assignment,
-						candidate.facts,
-						at,
-					),
-				});
-				if (!decision.structuralValid) {
-					structuralValid = false;
-					return false;
-				}
-				if (decision.nextStartMs !== undefined) {
-					candidate.startMs = decision.nextStartMs;
-				}
-				return decision.allowed;
+				return allowed;
 			},
 		};
+		const observe = () => {
+			evaluate(false);
+		};
 		candidate.unsubscribe();
-		candidate.facts.subscribeGame?.(() => {
-			initialBatch.allowsDispatch();
-		});
-		candidate.facts.subscribeMetadata?.(() => {
-			initialBatch.allowsDispatch();
-		});
-		candidate.facts.subscribe(() => {
-			initialBatch.allowsDispatch();
-		});
+		candidate.facts.subscribeGame?.(observe);
+		candidate.facts.subscribeMetadata?.(observe);
+		candidate.facts.subscribe(observe);
 		prepared.delete(conditionId);
+		launch(conditionId, candidate, activeGame, initialBatch);
+	}
+	function launch(
+		conditionId: string,
+		candidate: NonNullable<ReturnType<typeof prepared.get>>,
+		activeGame: MarketMakerGameMarket | null | undefined,
+		initialBatch: QuoteSessionDeps["initialBatch"],
+		adoptRestingOrders?: RetainedOrders,
+	) {
 		const limits = deps.lane.risk;
 		const sessionMarketCapUsd =
 			limits && latestRiskReading
@@ -1591,6 +1806,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				sessionAssignment,
 				candidate.facts,
 				initialBatch,
+				adoptRestingOrders,
 			);
 			if (activeGame) activeMarketsById.set(conditionId, activeGame);
 			activeStartMsById.set(conditionId, candidate.startMs);
@@ -1599,18 +1815,28 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "entry_transition",
+					phase: initialBatch ? "entry_transition" : "entry_restored",
+					build_sha: deps.entryJournal?.buildSha,
+					armed_at_ms: witnesses.get(conditionId)?.armedAtMs,
+					entered_at_ms: witnesses.get(conditionId)?.enteredAtMs,
+					retained_order_ids: adoptRestingOrders
+						? [...adoptRestingOrders.keys()]
+						: undefined,
 					condition_id: conditionId,
 					event_id: candidate.eventId,
 					event_slug: candidate.eventSlug,
 					sport: candidate.sport,
-					observed_at_ms: observedAtMs,
+					observed_at_ms: initialBatch ? candidate.lastReadMs : now(),
 					window_ms: deps.lane.config.firstEntryWindowMs,
 				},
-				"maker observed first live transition",
+				initialBatch
+					? "maker observed first live transition"
+					: "maker recovered active market",
 			);
 		} catch {
+			revoke(conditionId, "spent");
 			candidate.facts.stop();
+			if (adoptRestingOrders) throw new Error("maker_recovery_launch_failed");
 		}
 	}
 
@@ -1976,25 +2202,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					lastSequence: null as number | null,
 				};
 				prepared.set(id, candidate);
-				const unsubGame = facts.subscribeGame?.(() => observe(id));
-				const unsubFacts = facts.subscribe(() => {
-					if (!unsubGame) {
-						observe(id);
-						return;
-					}
-					const at = now();
-					const failure = factsReadinessFailure(assignment, facts, at);
-					if (
-						failure !== null &&
-						!isTransientBookGraceActive(candidate, failure, at)
-					) {
-						loseReadiness(id, candidate, at, failure);
-					}
-				});
-				candidate.unsubscribe = () => {
-					unsubGame?.();
-					unsubFacts();
-				};
+				subscribe(id, candidate);
 				await facts.refresh();
 				if (!live()) {
 					discard(id);
@@ -2021,6 +2229,22 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			{
 				event: EVENT_NAMES.POLY_MARKET_MAKER_RANK,
 				phase: "entry_scan",
+				build_sha: deps.entryJournal?.buildSha,
+				committed_entries: [...witnesses.values()].flatMap((entry) => {
+					const at = committedAt.get(entry);
+					return at === undefined
+						? []
+						: [
+								{
+									condition_id: entry.conditionId,
+									revision: entry.revision,
+									phase: entry.phase,
+									armed_at_ms: entry.armedAtMs,
+									entered_at_ms: entry.enteredAtMs,
+									committed_at_ms: at,
+								},
+							];
+				}),
 				candidates: markets.length,
 				eligible: ranked.length,
 				prepared: prepared.size,
@@ -2137,6 +2361,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}): Promise<void> {
 		const session = sessions.get(verdict.conditionId);
 		if (!session) return;
+		revoke(verdict.conditionId, "spent");
 		sessions.delete(verdict.conditionId);
 		activeMarketsById.delete(verdict.conditionId);
 		activeStartMsById.delete(verdict.conditionId);
@@ -2194,6 +2419,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	async function finish(conditionId: string): Promise<void> {
 		const session = sessions.get(conditionId);
 		if (!session) return;
+		revoke(conditionId, "spent");
 		finished.add(conditionId);
 		sessions.delete(conditionId);
 		activeMarketsById.delete(conditionId);
@@ -2258,6 +2484,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		riskClear = false;
 		const changed = halt?.reason !== reason;
 		halt = { reason, nightStartMs: reading?.nightStartMs ?? null };
+		for (const id of sessions.keys()) revoke(id, "spent");
 		const running = [...sessions.entries()];
 		sessions.clear();
 		activeMarketsById.clear();
@@ -2436,13 +2663,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}
 
 	/** One interval: finals first, then free slots. Always reschedules while live. */
-	async function tick(): Promise<void> {
+	async function tick(initialRiskRead = false): Promise<void> {
 		timer = null;
 		if (!live()) return;
 		try {
+			journal?.retry(now());
 			const over: string[] = [];
 			for (const [conditionId, session] of sessions) {
 				if (session.job.state() === "stopped") {
+					revoke(conditionId, "spent");
 					const cleanup = stopSession(session);
 					const settled = cleanup.catch(() => {});
 					finishing.add(settled);
@@ -2475,7 +2704,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (session.overChecks >= 2) over.push(conditionId);
 			}
 			await Promise.all(over.map((conditionId) => finish(conditionId)));
-			riskClear = await riskAllowsAdmission();
+			if (!initialRiskRead) riskClear = await riskAllowsAdmission();
 			await fill();
 		} catch (error) {
 			riskClear = false;
@@ -2493,12 +2722,234 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 	}
 
-	void tick();
+	// The first scan cannot evict boot candidates while the account sweep is in flight.
+	const staged = new Map<string, RetainedOrders>();
+	const recoveryDeadline = monotonicNow() + 15_000;
+	let restoring = Boolean(deps.restoreEntries?.length);
+	function verified(id: string) {
+		const c = prepared.get(id);
+		const e = witnesses.get(id);
+		const read = c?.facts.gameObservation?.();
+		const market = read?.market,
+			at = now();
+		if (
+			!c ||
+			!e ||
+			!read ||
+			!market ||
+			!live() ||
+			!riskClear ||
+			monotonicNow() > recoveryDeadline ||
+			c.facts
+				.current()
+				?.tokens.some(
+					(t) =>
+						!t.book ||
+						at - t.book.observedAtMs > MARKET_MAKER_STALE_AFTER_MS.book,
+				) ||
+			!e.armedAtMs ||
+			e.expiresAtMs <= at ||
+			e.revision !== deps.entryJournal?.revision() ||
+			at < read.observedAtMs ||
+			at - read.observedAtMs > (c.facts.gameGapLimitMs ?? 20000) ||
+			market.lifecyclePhase !== "live" ||
+			market.state?.ended !== false ||
+			!sportAllowed(market) ||
+			factsReadinessFailure(c.assignment, c.facts, at)
+		)
+			return false;
+		const result = classifyObservationCondition({
+			conditionId: id,
+			candidate: { ...e, ready: true },
+			market,
+			period: normalizedPeriod(market.state.period),
+			observedAtMs: read.observedAtMs,
+			previousReadMs: null,
+			gameGapLimitMs: 20000,
+			factsFailure: null,
+		});
+		return result.kind !== "fatal";
+	}
+	function recoveryMarkets() {
+		// Older writers may leave more active records than the trading cap.
+		// A rejected candidate must never consume a slot ahead of a live game.
+		let accepted = 0;
+		for (const id of staged.keys()) {
+			const full = accepted >= maxMarkets;
+			if (!full && verified(id)) {
+				accepted++;
+				continue;
+			}
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "entry_recovery_rejected",
+					build_sha: deps.entryJournal?.buildSha,
+					condition_id: id,
+					reason: full
+						? "slate_full"
+						: !riskClear
+							? "risk_unavailable"
+							: monotonicNow() > recoveryDeadline
+								? "deadline"
+								: "market_not_verified",
+				},
+				"maker declined a prior active record",
+			);
+			staged.delete(id);
+			revoke(id, "spent");
+			discard(id);
+		}
+		return staged;
+	}
+	async function restore(entries: readonly MakerEntry[]) {
+		for (const e of entries)
+			if (e.phase !== "armed") spent.set(e.conditionId, e.expiresAtMs);
+		const riskRead = riskAllowsAdmission();
+		const pending = entries.values();
+		let next = pending.next();
+		// Refill slots released by rejected records from the same bounded
+		// page. All batches share the original deadline and risk read.
+		do {
+			const refreshes: Promise<void>[] = [];
+			while (!next.done && prepared.size < deps.lane.config.observationSlots) {
+				const e = next.value;
+				next = pending.next();
+				const id = e.conditionId;
+				if (
+					e.revision !== deps.entryJournal?.revision() ||
+					!e.armedAtMs ||
+					e.expiresAtMs <= now() ||
+					(e.phase !== "armed" && e.phase !== "active") ||
+					(e.phase === "active" && !e.enteredAtMs)
+				)
+					continue;
+				const assignment = marketMakerAssignment(
+					deps.lane,
+					id,
+					e.tokens,
+					e.requiresLivePeriod,
+				);
+				const facts = deps.createFeed(assignment);
+				const candidate = {
+					...e,
+					assignment,
+					facts,
+					ready: true,
+					unsubscribe: () => {},
+					lastReadMs: null,
+					lastSequence: null,
+					unseenPregame: e.phase === "armed",
+				};
+				witnesses.set(id, e);
+				prepared.set(id, candidate);
+				if (e.phase === "active") staged.set(id, new Map());
+				// Capture each opening before a later poll can replace it while
+				// another feed is still warming. Active games have no first batch.
+				else subscribe(id, candidate);
+				refreshes.push(
+					facts.refresh().then(() => {
+						if (e.phase === "armed") observe(id);
+					}),
+				);
+			}
+			const [risk] = await Promise.all([
+				riskRead,
+				Promise.allSettled(refreshes),
+			]);
+			riskClear = risk;
+			// The WS subscription and Gamma poll start independently.
+			for (
+				let i = 0;
+				i < 30 &&
+				monotonicNow() < recoveryDeadline &&
+				live() &&
+				[...prepared.values()].some((c) =>
+					factsReadinessFailure(
+						c.assignment,
+						c.facts,
+						now(),
+					)?.reason.startsWith("book_"),
+				);
+				i++
+			)
+				await new Promise((resolve) => globalThis.setTimeout(resolve, 100));
+			if (!live()) return;
+			recoveryMarkets();
+		} while (
+			!next.done &&
+			riskClear &&
+			monotonicNow() < recoveryDeadline &&
+			prepared.size < deps.lane.config.observationSlots
+		);
+		for (const id of prepared.keys()) if (!staged.has(id)) observe(id, true);
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "entry_recovery",
+				build_sha: deps.entryJournal?.buildSha,
+				active_records: entries.filter((e) => e.phase === "active").length,
+				eligible: [...staged.keys()],
+				loaded: entries.length,
+				...riskStatusFields(),
+			},
+			"maker boot checked persisted entries",
+		);
+	}
+	const recoveryReady = restoring
+		? restore(deps.restoreEntries ?? [])
+		: Promise.resolve();
+	if (!restoring) void tick();
 	let stopping: Promise<void> | null = null;
 	return {
+		recoveryReady,
+		recoveryMarkets,
 		async setExecution(enabled: boolean) {
 			executionEnabled = enabled;
+			if (restoring) {
+				await recoveryReady;
+				if (!live()) return;
+				if (enabled) riskClear = await riskAllowsAdmission();
+				if (!live()) return;
+				if (
+					enabled &&
+					(!deps.captureExecution?.() ||
+						[...staged.keys()].some((id) => !verified(id)))
+				)
+					throw new Error("maker_recovery_stale");
+				restoring = false;
+				try {
+					for (const [id, ids] of staged) {
+						const c = prepared.get(id);
+						if (!c) continue;
+						if (!enabled) {
+							revoke(id, "spent");
+							discard(id);
+							continue;
+						}
+						const read = c.facts.gameObservation?.();
+						prepared.delete(id);
+						c.lastReadMs = read?.observedAtMs ?? null;
+						launch(id, c, read?.market, undefined, ids);
+					}
+					for (const id of prepared.keys()) {
+						if (
+							!enabled ||
+							witnesses.get(id)?.revision !== deps.entryJournal?.revision()
+						) {
+							discard(id);
+							continue;
+						}
+						observe(id, true);
+					}
+				} finally {
+					staged.clear();
+					void tick(enabled);
+				}
+			}
+
 			if (!enabled) {
+				for (const id of sessions.keys()) revoke(id, "spent");
 				const running = [...sessions.values()];
 				sessions.clear();
 				activeMarketsById.clear();
@@ -2516,7 +2967,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}
 			}
 		},
-		stop() {
+		stop(mode) {
 			stopping ??= (async () => {
 				stopped = true;
 				for (const id of prepared.keys()) discard(id);
@@ -2524,7 +2975,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				// Every session gets its stop even when another one rejects.
 				const results = await Promise.allSettled([
 					...finishing,
-					...[...sessions.values()].map((session) => stopSession(session)),
+					journal?.drain(),
+					...[...sessions].map(([id, session]) =>
+						stopSession(
+							session,
+							witnesses.get(id)?.phase === "active" ? mode : undefined,
+						),
+					),
 				]);
 				const failed = results.find((result) => result.status === "rejected");
 				if (failed) throw failed.reason;

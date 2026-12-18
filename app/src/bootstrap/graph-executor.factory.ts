@@ -68,7 +68,6 @@ import {
   scheduleManageContract,
 } from "@cogni-dao/ai-tools";
 import { trace } from "@opentelemetry/api";
-import { makerTraceLogger } from "@/shared/observability/maker-inference";
 import {
   type CompletionStreamFn,
   createLangGraphDevClient,
@@ -84,7 +83,6 @@ import {
 } from "@/adapters/server/ai/langgraph";
 import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-workspace";
 import { bindScheduleModel } from "@/bootstrap/capabilities/schedule-model";
-import { PRIORITIZER_KNOWLEDGE_READ_CONTRACT } from "@/bootstrap/prioritizer-guidance";
 import type {
   AiExecutionErrorCode,
   BillingContext,
@@ -230,7 +228,7 @@ export function createScopedGraphExecutor(params: {
       // Per LANGFUSE_NODE_ATTRIBUTION: stamp this node's identity on every trace.
       nodeId: container.nodeId,
     },
-    makerTraceLogger(container.log),
+    container.log,
     params.billing.billingAccountId,
   );
 
@@ -699,13 +697,6 @@ function composeScheduleTools(
       ),
     },
   };
-  if (req.graphId === "langgraph:work-prioritizer") {
-    const contract = PRIORITIZER_KNOWLEDGE_READ_CONTRACT;
-    overrides[contract.name] = {
-      contract: contract as unknown as CatalogBoundTool["contract"],
-      runtime: contractToRuntime(contract, container.prioritizerGuidance.read),
-    };
-  }
   return {
     tools: {
       getBoundTool: (id) => overrides[id]?.runtime ?? base.getBoundTool(id),
