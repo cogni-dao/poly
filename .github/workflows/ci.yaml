@@ -59,6 +59,9 @@ jobs:
           lane: unit
           node_version: ${{ env.NODE_VERSION }}
 
+      - name: Verify game capture coverage and file limits
+        run: node scripts/quant/capture-game.test.mjs
+
   component:
     runs-on: ubuntu-latest
     env:
