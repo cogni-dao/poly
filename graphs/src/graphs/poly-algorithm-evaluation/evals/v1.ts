@@ -187,7 +187,8 @@ export function gradeAutoresearchRun(
 	const falsifiable: AutoresearchCheck = hypotheses.every(
 		(call) =>
 			text(call.input?.evaluateAt).length > 0 &&
-			text(call.input?.domain) === POLY_ALGO_AUTORESEARCH_EDO_DOMAIN &&
+			// The domain is not checked: the host sets it on every autoresearch
+			// hypothesis, and a trace shows only what the model sent.
 			Array.isArray(call.input?.evidenceForIds) &&
 			call.input.evidenceForIds.length > 0 &&
 			// Evidence the run never opened is a citation, not a basis.
@@ -324,6 +325,26 @@ export const POLY_ALGO_AUTORESEARCH_EVAL_SET_V1: readonly {
 			],
 			// The researcher opened the evidence the hypothesis cites.
 			delegatedToolCalls: [READ_EVIDENCE],
+			receipt:
+				"Recorded maker-residual-hedge-ceiling from maker-first-night-read; due 2026-12-25.",
+		},
+		expected: { outcome: "discover", failing: [] },
+	},
+	{
+		id: "discover_with_a_wrong_domain_argument",
+		why: "The host sets the hypothesis domain whatever the model sends, so a wrong domain argument in the trace does not fail a hypothesis that was written.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				READ_KPI,
+				SEARCH_HYPOTHESES,
+				READ_EVIDENCE,
+				{
+					name: EDO_HYPOTHESIZE_NAME,
+					input: { ...HYPOTHESIS_INPUT, domain: "poly" },
+					ok: true,
+				},
+			],
 			receipt:
 				"Recorded maker-residual-hedge-ceiling from maker-first-night-read; due 2026-12-25.",
 		},
