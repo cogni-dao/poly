@@ -48,7 +48,8 @@
  *     readings in a row halt the lane. Risk polling and logging run on a
  *     60 s bound, and each newly admitted session caps its `marketCapUsd`
  *     to its share of remaining `maxOpenCostUsd` headroom across live slots.
- *   - Loss stops survive restart. Transient stops clear on a healthy reading.
+ *   - HALT_IS_RECOMPUTED — a halt lives in memory; after a restart the first
+ *     reading recomputes it from the ledger (durable fills) and Gamma marks.
  *   - HALT_CANCELS_EVERYTHING — a reached limit stops every running session
  *     (each cancels its owned orders) and logs one `risk_stop` line with the
  *     reason. The night stop holds until the next night (12:00Z), the loss
@@ -62,7 +63,6 @@
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import type { QuoteSessionState } from "@/features/trading";
-import type { MakerLossStop } from "@/shared/maker-control";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	MARKET_MAKER_NOT_STARTED_PERIODS,
@@ -88,7 +88,6 @@ import {
 	type MarketMakerUniverse,
 } from "./facts-feed";
 import {
-	assessMakerLossStop,
 	effectiveSlotMarketCapUsd,
 	type MarketMakerRiskLimits,
 	type MarketMakerRiskReading,
@@ -203,13 +202,6 @@ export interface MarketMakerLaneDeps {
 	 * limits: without it such a lane admits nothing.
 	 */
 	readonly readRisk?: () => Promise<MarketMakerRiskReading>;
-	readonly lossStops?: {
-		initial: MakerLossStop | null;
-		change(
-			previous: MakerLossStop | null,
-			next: MakerLossStop | null,
-		): Promise<void>;
-	};
 	readonly logger: LoggerPort;
 	/**
 	 * The ranked selector's universe read (task.1791071081): every listed
@@ -1190,24 +1182,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	/** When the live market list last failed with a logged line. */
 	const listFailedAtMs = new Map<string, number>();
 	const skippedAtMs = new Map<string, number>();
-	// Separate sticky stops from transient reader failures. Retry a failed write
-	// before reassessing, even when the next mark would look healthy.
-	let persisted = deps.lossStops?.initial ?? null;
-	let sticky = persisted;
-	let saving: Promise<void> | undefined;
-	async function flushLossStop() {
-		if (saving) return saving;
-		if (persisted === sticky) return;
-		const next = sticky;
-		saving = Promise.resolve(deps.lossStops?.change(persisted, next))
-			.then(() => {
-				persisted = next;
-			})
-			.finally(() => {
-				saving = undefined;
-			});
-		return saving;
-	}
 	/** The current halt, if any, and the night it began in. */
 	let halt: {
 		reason: MarketMakerHaltReason;
@@ -2329,16 +2303,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			riskStopReason = null;
 			return true;
 		}
-		await flushLossStop();
-		if (!live()) return false;
-		if (
-			sticky?.reason === "loss_budget_spent" &&
-			sticky.riskStartMs === limits.canaryStartMs &&
-			sticky.lossBudgetUsd === limits.lossBudgetUsd
-		) {
+		if (halt?.reason === "loss_budget_spent") {
 			riskClear = false;
 			latestRiskReading = null;
-			riskStopReason = sticky.reason;
+			riskStopReason = halt.reason;
 			return false;
 		}
 		// The budget counts fills from the canary start: before it, no limit
@@ -2413,17 +2381,19 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				"market-maker canary risk reading",
 			);
 		}
-		sticky = assessMakerLossStop(persisted, reading, limits);
-		const reason = sticky?.reason ?? marketMakerRiskStop(reading, limits);
-		if (reason !== null) {
-			riskStopReason = reason;
-			// Start cancellation synchronously even if persistence fails.
-			const cancellation = haltAll(reason, reading);
-			await Promise.all([cancellation, flushLossStop()]);
+		if (
+			halt?.reason === "night_loss_stop" &&
+			halt.nightStartMs === reading.nightStartMs
+		) {
+			riskStopReason = halt.reason;
 			return false;
 		}
-		await flushLossStop();
-		if (!live()) return false;
+		const reason = marketMakerRiskStop(reading, limits);
+		if (reason !== null) {
+			riskStopReason = reason;
+			await haltAll(reason, reading);
+			return false;
+		}
 		riskStopReason = null;
 		if (halt !== null) {
 			log.info(
@@ -2553,18 +2523,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (timer) cancel(timer);
 				// Every session gets its stop even when another one rejects.
 				const results = await Promise.allSettled([
-					// A failed in-flight write may have committed. Retry once
-					// under the same guards before yielding this observer.
-					flushLossStop().catch(() => flushLossStop()),
 					...finishing,
 					...[...sessions.values()].map((session) => stopSession(session)),
 				]);
 				const failed = results.find((result) => result.status === "rejected");
 				if (failed) throw failed.reason;
-			})().catch((error) => {
-				stopping = null;
-				throw error;
-			});
+			})();
 			return stopping;
 		},
 	};

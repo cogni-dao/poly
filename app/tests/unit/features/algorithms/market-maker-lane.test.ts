@@ -13,7 +13,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { MarketMakerPlannerConfigSchema } from "@cogni/poly-node-contracts";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
 	classifyGammaMarketLifecycle,
 	parseGammaMarketGames,
@@ -28,7 +28,6 @@ import {
 	type MarketMakerTokenMetadata,
 } from "@/features/algorithms/market-maker";
 import {
-	assessMakerLossStop,
 	classifyObservationCondition,
 	createMarketMakerDecider,
 	createMarketMakerFactsFeed,
@@ -1110,7 +1109,6 @@ describe("market-maker slate (task.1791071066)", () => {
 		startLive?: boolean;
 		risk?: MarketMakerRiskLimits;
 		readRisk?: () => Promise<MarketMakerRiskReading>;
-		lossStops?: Parameters<typeof startMarketMakerLane>[0]["lossStops"];
 		market?:
 			| typeof LANE.market
 			| { kind: "live_soccer_then_nba" }
@@ -1200,7 +1198,6 @@ describe("market-maker slate (task.1791071066)", () => {
 				...(opts.risk ? { risk: opts.risk } : {}),
 			},
 			...(opts.readRisk ? { readRisk: opts.readRisk } : {}),
-			...(opts.lossStops ? { lossStops: opts.lossStops } : {}),
 			listGameMarkets: async () =>
 				candidates.map((m) => withNormalizedLifecycle(m, nowRef.ms)),
 			listUniverse: async () => {
@@ -1966,121 +1963,6 @@ describe("market-maker slate (task.1791071066)", () => {
 				},
 			};
 		}
-
-		it("waits for the pending loss stop on shutdown without submitting it twice", async () => {
-			const r = riskState();
-			r.reading.nightLossUsd = 31;
-			let release!: () => void;
-			const change = vi.fn(
-				() =>
-					new Promise<void>((done) => {
-						release = done;
-					}),
-			);
-			const h = slateLane({
-				maxMarkets: 1,
-				live: games.slice(0, 1),
-				risk: LIMITS,
-				readRisk: r.readRisk,
-				lossStops: { initial: null, change },
-			});
-			await h.prepare();
-			const finished = vi.fn();
-			const stopped = h.lane.stop().then(finished);
-			await tick();
-			expect(finished).not.toHaveBeenCalled();
-			expect(change).toHaveBeenCalledTimes(1);
-			release();
-			await stopped;
-			expect(finished).toHaveBeenCalledOnce();
-		});
-
-		it("keeps the stop on restart even after three unreadable ticks and retries a failed re-trip", async () => {
-			const r = riskState();
-			const initial = assessMakerLossStop(
-				null,
-				{ ...r.reading, nightLossUsd: 30 },
-				LIMITS,
-			);
-			if (!initial) throw new Error("expected stop");
-			const change = vi
-				.fn()
-				.mockRejectedValueOnce(new Error("timeout"))
-				.mockResolvedValue(undefined);
-			const boot = (limit: number) =>
-				slateLane({
-					maxMarkets: 1,
-					live: games.slice(0, 1),
-					risk: { ...LIMITS, nightLossStopUsd: limit },
-					readRisk: r.readRisk,
-					lossStops: { initial, change },
-				});
-			r.fails.value = true;
-			const lane = boot(30);
-			await lane.prepare();
-			await lane.run();
-			await lane.run();
-			r.fails.value = false;
-			await lane.run();
-			expect(lane.phase("risk_stop").at(-1)?.reason).toBe("night_loss_stop");
-			expect(change).not.toHaveBeenCalled();
-			await lane.lane.stop();
-			r.reading.nightLossUsd = 42;
-			const raised = boot(40);
-			await raised.prepare();
-			r.reading.nightLossUsd = 0;
-			await raised.run();
-			expect(change).toHaveBeenCalledTimes(2);
-			expect(change.mock.calls[0]).toEqual([
-				initial,
-				{ ...initial, nightLossStopUsd: 40 },
-			]);
-			expect(change.mock.calls[1]).toEqual(change.mock.calls[0]);
-			expect(raised.started).toEqual([]);
-			await raised.lane.stop();
-		});
-
-		it("retains a prior cumulative stop at the open cost cap until the new budget passes", () => {
-			const { reading } = riskState();
-			reading.totalLossUsd = 60;
-			const spent = assessMakerLossStop(null, reading, {
-				...LIMITS,
-				lossBudgetUsd: 50,
-			});
-			expect(spent?.reason).toBe("loss_budget_spent");
-			expect(
-				assessMakerLossStop(spent, { ...reading, openCostUsd: 100 }, LIMITS),
-			).toBe(spent);
-			expect(assessMakerLossStop(spent, reading, LIMITS)).toBeNull();
-		});
-
-		it("retains a restored nightly stop across a revised start, missing thresholds and transient caps", () => {
-			const { reading } = riskState();
-			const night = assessMakerLossStop(
-				null,
-				{ ...reading, nightLossUsd: 30 },
-				LIMITS,
-			);
-			if (!night) throw new Error("expected a nightly stop");
-			const bumped = { ...LIMITS, nightLossStopUsd: 40 };
-			expect(
-				assessMakerLossStop(
-					night,
-					{ ...reading, nightStartMs: NIGHT + 1 },
-					LIMITS,
-				),
-			).toBe(night);
-			const legacy = { ...night, nightLossStopUsd: null };
-			expect(assessMakerLossStop(legacy, reading, bumped)).toBe(legacy);
-			expect(
-				assessMakerLossStop(night, { ...reading, openCostUsd: 100 }, bumped),
-			).toBe(night);
-			expect(assessMakerLossStop(night, reading, bumped)).toBeNull();
-			expect(
-				assessMakerLossStop(night, { ...reading, totalLossUsd: 100 }, LIMITS)
-					?.reason,
-			).toBe("loss_budget_spent");
-		});
 
 		it("halts every session with one risk_stop line at a 30 USD night loss and holds it until the next night", async () => {
 			const r = riskState();

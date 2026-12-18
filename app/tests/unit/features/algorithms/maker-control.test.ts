@@ -4,8 +4,10 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { describe, expect, it, vi } from "vitest";
 
-import { createMakerControlStore } from "@/adapters/server/maker-control-store";
-import { createMakerControlFence } from "@/features/algorithms/market-maker/runtime";
+import {
+	createMakerControlFence,
+	createMakerControlStore,
+} from "@/features/algorithms/market-maker/runtime";
 
 describe("maker control store readDb isolation (bug.5141)", () => {
 	it("routes listMakerControls and getControl to readDb.$client instead of writer db", async () => {
@@ -1875,14 +1877,6 @@ describe("leader maker control runtime", () => {
 		const { startMakerControlRuntime } = await import(
 			"@/features/algorithms/market-maker/runtime"
 		);
-		let leader = true;
-		const stop = {
-			reason: "night_loss_stop" as const,
-			riskStartMs: 1000,
-			nightStartMs: 5000,
-			lossBudgetUsd: 50,
-			nightLossStopUsd: 15,
-		};
 		const row = {
 			billingAccountId: "acct",
 			environment: "candidate-a",
@@ -1906,17 +1900,10 @@ describe("leader maker control runtime", () => {
 			environment: "candidate-a",
 			leaderEpoch: 1,
 			buildSha: "sha",
-			current: () => leader,
+			current: () => true,
 			emit: vi.fn(),
 			store: {
-				listMakerControls: vi.fn(async () => [
-					{
-						...row,
-						...(row.revision > 1
-							? { lossStopRevision: 1, lossStop: stop }
-							: {}),
-					},
-				]),
+				listMakerControls: vi.fn(async () => [{ ...row }]),
 				setObservation: vi.fn(async () => {}),
 			},
 			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
@@ -1933,7 +1920,6 @@ describe("leader maker control runtime", () => {
 				},
 				stop: async () => {
 					events.push(`stop:r${control.revision}`);
-					if (events.length === 4) throw new Error("stop write failed");
 				},
 			};
 		});
@@ -1942,18 +1928,10 @@ describe("leader maker control runtime", () => {
 			expect(events).toEqual(["boot:r1"]);
 			expect(runtime.capture("acct")).toBeNull();
 
-			const write = vi
-				.fn()
-				.mockRejectedValueOnce(new Error("lost receipt"))
-				.mockResolvedValue(undefined);
-			const stops = runtime.lossStopsFor({ ...row }, write);
-			await expect(stops.change(null, stop)).rejects.toThrow("lost receipt");
 			row.desiredEnabled = true;
 			row.revision = 2;
 			await vi.advanceTimersByTimeAsync(1000);
 			expect(events).toEqual(["boot:r1", "enable:r1"]);
-			await stops.change(null, stop);
-			expect(write).toHaveBeenCalledTimes(1);
 			const captured = runtime.capture("acct");
 			expect(captured?.()).toBe(true);
 			await expect(
@@ -1972,24 +1950,13 @@ describe("leader maker control runtime", () => {
 			row.revision = 4;
 			row.config = { ...VALID_POLICY, maxMarkets: 3 };
 			await vi.advanceTimersByTimeAsync(1000);
-			expect(events.at(-1)).toBe("stop:r1");
-			await vi.advanceTimersByTimeAsync(1000);
-			expect(events.at(-1)).toBe("stop:r1");
-			await vi.advanceTimersByTimeAsync(1000);
 			expect(events).toEqual([
 				"boot:r1",
 				"enable:r1",
 				"disable:r1",
 				"stop:r1",
-				"stop:r1",
 				"boot:r4",
 			]);
-			const final = runtime.lossStopsFor({ ...row }, write);
-			leader = false;
-			await final.change(stop, null);
-			expect(write).toHaveBeenCalledTimes(1);
-			await final.change(stop, { ...stop, nightLossStopUsd: 20 });
-			expect(write).toHaveBeenCalledTimes(2);
 		} finally {
 			await runtime.stop();
 			expect(events.at(-1)).toBe("stop:r4");
@@ -2654,6 +2621,9 @@ describe("maker control timestamp projection", () => {
 	it.each(["2026-12-14T18:15:22.000Z", new Date("2026-12-14T18:15:22.000Z")])(
 		"normalizes driver timestamp %s",
 		async (updatedAt) => {
+			const { createMakerControlStore } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
 			const client = Object.assign(
 				() =>
 					Object.assign(
@@ -2680,6 +2650,9 @@ describe("maker control timestamp projection", () => {
 		},
 	);
 	it("rejects an invalid timestamp", async () => {
+		const { createMakerControlStore } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
 		const client = Object.assign(
 			() =>
 				Object.assign(
@@ -2700,6 +2673,9 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 	it("cancels an active backend query at 2_500ms, evicts dedup, and rejects with SQLSTATE 57014", async () => {
 		vi.useFakeTimers();
 		try {
+			const { createMakerControlStore } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
 			let callCount = 0;
 			let rejectCancellation!: (error: Error) => void;
 			const cancellation = new Promise<void>((_resolve, reject) => {
@@ -2741,6 +2717,9 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 	it("does not call cancel when state is unset or active is false, deduplicates concurrent callers, and absorbs late rejections", async () => {
 		vi.useFakeTimers();
 		try {
+			const { createMakerControlStore } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
 			let resolveFirst!: (rows: never[]) => void;
 			let rejectSecond!: (error: Error) => void;
 			const firstCancel = vi.fn();
@@ -2854,9 +2833,8 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 	it("persists observation.slate write-on-change only and tracks live revision bumps", async () => {
 		vi.useFakeTimers();
 		try {
-			const { startMakerControlRuntime } = await import(
-				"@/features/algorithms/market-maker/runtime"
-			);
+			const { createMakerControlStore, startMakerControlRuntime } =
+				await import("@/features/algorithms/market-maker/runtime");
 
 			const execute = vi
 				.fn()
@@ -3098,6 +3076,10 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 					});
 				});
 			});
+
+		const { createMakerControlStore } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
 
 		// Case 1: 1_100ms EU->US cold connect completes within the 2_500ms budget on the first poll.
 		const srv1 = await startFakePgServer(1_100);
@@ -3367,6 +3349,9 @@ describe.skipIf(!process.env.MAKER_CONTROL_LOCAL_DB_URL)(
 		it("reads the native driver timestamp and acknowledges Off after recovery", async () => {
 			const { createServiceDbClient } = await import(
 				"@cogni/db-client/service"
+			);
+			const { createMakerControlStore } = await import(
+				"@/features/algorithms/market-maker/runtime"
 			);
 			const { startMakerControlRuntime } = await import(
 				"@/features/algorithms/market-maker/runtime"

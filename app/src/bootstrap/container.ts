@@ -3039,10 +3039,12 @@ function createContainer(): Container {
 				const [
 					{ startMakerControlRuntime },
 					{ createMakerControlStore },
+					{ pruneExpiredMakerState },
 					{ MarketMakerControlPolicySchema },
 				] = await Promise.all([
 					import("@/features/algorithms/market-maker/runtime"),
-					import("@/adapters/server/maker-control-store"),
+					import("@/features/algorithms/market-maker/runtime"),
+					import("@/adapters/server/maker-runtime-retention"),
 					import("@cogni/poly-node-contracts"),
 				]);
 				if (!current()) return;
@@ -3058,6 +3060,8 @@ function createContainer(): Container {
 					current,
 					emit: (fields, message) => log.info(fields, message),
 					store: controlStore,
+					pruneExpired: () =>
+						pruneExpiredMakerState(serviceDb, deployEnvironment),
 					...(experimentExecution
 						? {
 								checkControls: (
@@ -3233,17 +3237,6 @@ function createContainer(): Container {
 							lane: { ...resolvedLane, createdByUserId },
 							isCurrent: current,
 							captureExecution: () => controlRuntime.capture(billingAccountId),
-							lossStops: controlRuntime.lossStopsFor(
-								control,
-								(row, previous, next) =>
-									controlStore.changeLossStop(
-										row,
-										previous,
-										next,
-										epoch,
-										revision,
-									),
-							),
 							// task.1791071081 — the ranked universe, with truncation reported.
 							listUniverse: (window) =>
 								resolvedLane.market.kind === "ranked_universe" ||

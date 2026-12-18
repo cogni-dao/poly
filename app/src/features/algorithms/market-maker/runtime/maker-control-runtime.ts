@@ -18,17 +18,22 @@ import {
 	type OrderLedger,
 	timedLedgerOp,
 } from "@/features/trading";
-import {
-	MAKER_CONTROL_READ_TIMEOUT_MS,
-	type MakerControlRecord,
-	type MakerLossStop,
-} from "@/shared/maker-control";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import type { MarketMakerSlateSnapshot } from "./lane/slate";
 import { createMakerControlFence } from "./maker-control";
+import { MAKER_CONTROL_READ_TIMEOUT_MS } from "./maker-control-store";
 import { recoverMakerOrders } from "./maker-stop-recovery";
 
-export type MakerRuntimeControl = MakerControlRecord;
+export type MakerRuntimeControl = {
+	billingAccountId: string;
+	environment: string;
+	algorithmId: string;
+	desiredEnabled: boolean;
+	revision: number;
+	config: unknown;
+	riskStart: Date;
+	updatedAt: Date;
+};
 
 function readFailureClass(error: unknown): string {
 	const code =
@@ -95,6 +100,7 @@ export function startMakerControlRuntime(deps: {
 	leaderEpoch: number;
 	buildSha: string | undefined;
 	current(): boolean;
+	pruneExpired?(): Promise<number>;
 	emit(fields: Record<string, unknown>, message: string): void;
 	store: {
 		listMakerControls(environment: string): Promise<MakerRuntimeControl[]>;
@@ -278,11 +284,6 @@ export function startMakerControlRuntime(deps: {
 	>();
 	const busy = new Set<string>();
 	const observerBusy = new Set<string>();
-	// A replacement may boot only from a poll begun after the previous
-	// observer finished its writes. Retry a rejected drain on the next poll.
-	const retiring = new Map<string, MakerObserverHandle>();
-	const refreshAfter = new Map<string, number>();
-	let pollId = 0;
 	const recovering = new Map<string, number>();
 	const orphanRecovering = new Set<string>();
 	const acknowledging = new Set<string>();
@@ -589,7 +590,6 @@ export function startMakerControlRuntime(deps: {
 			...controlsByAccount.keys(),
 			...stops.keys(),
 			...observers.keys(),
-			...retiring.keys(),
 		]);
 		for (const account of accounts) {
 			const row = controlsByAccount.get(account);
@@ -676,25 +676,18 @@ export function startMakerControlRuntime(deps: {
 			}
 			if (
 				observeBoot &&
-				(retiring.has(account) ||
-					(existingObserver && (!active() || observerPolicyChanged))) &&
+				existingObserver &&
+				(!active() || observerPolicyChanged) &&
 				!stops.has(account) &&
 				!busy.has(account) &&
 				!observerBusy.has(account)
 			) {
-				const draining = retiring.get(account) ?? existingObserver?.handle;
-				if (!draining) continue;
-				retiring.set(account, draining);
 				observers.delete(account);
 				latestSlates.delete(account);
 				persistedSlates.delete(account);
 				observerBusy.add(account);
-				void draining
+				void existingObserver.handle
 					.stop()
-					.then(() => {
-						retiring.delete(account);
-						refreshAfter.set(account, pollId);
-					})
 					.catch(() => {
 						deps.emit(
 							{
@@ -707,6 +700,7 @@ export function startMakerControlRuntime(deps: {
 					})
 					.finally(() => {
 						observerBusy.delete(account);
+						reconcile();
 					});
 				continue;
 			}
@@ -716,8 +710,6 @@ export function startMakerControlRuntime(deps: {
 				row &&
 				desiredKey &&
 				!observers.has(account) &&
-				!retiring.has(account) &&
-				!refreshAfter.has(account) &&
 				!observerBusy.has(account) &&
 				!busy.has(account)
 			) {
@@ -754,10 +746,8 @@ export function startMakerControlRuntime(deps: {
 									riskStart: currentRow.riskStart.toISOString(),
 								})
 							: null;
-						if (!active()) {
-							await handle.stop();
-						} else if (currentKey !== desiredKey) {
-							retiring.set(account, handle);
+						if (!active() || currentKey !== desiredKey) {
+							await handle.stop().catch(() => {});
 						} else {
 							observers.set(account, { policyKey: desiredKey, handle });
 						}
@@ -907,11 +897,45 @@ export function startMakerControlRuntime(deps: {
 			});
 	};
 
+	// Run independently of admission. A stalled pool must not queue sweeps.
+	let nextPrune = 0;
+	function prune() {
+		if (!deps.pruneExpired || performance.now() < nextPrune) return;
+		nextPrune = Number.POSITIVE_INFINITY;
+		const fields = {
+			event: EVENT_NAMES.POLY_MAKER_STATE_PRUNED,
+			build_sha: deps.buildSha,
+			leader_epoch: deps.leaderEpoch,
+		};
+		void deps
+			.pruneExpired()
+			.then(
+				(count) =>
+					deps.emit(
+						{ ...fields, phase: "ok", count },
+						"maker recovery expiry complete",
+					),
+				(error) =>
+					deps.emit(
+						{
+							...fields,
+							phase: "failed",
+							error_class: readFailureClass(error),
+						},
+						"maker recovery expiry failed",
+					),
+			)
+			.finally(() => {
+				nextPrune = performance.now() + 3_600_000;
+			});
+	}
+
 	const poll = () => {
 		reconcile();
-		if (reading || !active()) return;
+		if (!active()) return;
+		prune();
+		if (reading) return;
 		reading = true;
-		const thisPoll = ++pollId;
 		const readStarted = performance.now();
 		void deps.store
 			.listMakerControls(deps.environment)
@@ -929,8 +953,6 @@ export function startMakerControlRuntime(deps: {
 					return;
 				lastFreshReadAtMs = readStarted;
 				graceWarnLogged.clear();
-				for (const [account, after] of refreshAfter)
-					if (thisPoll > after) refreshAfter.delete(account);
 				controlsByAccount.clear();
 				fence.clear();
 				for (const row of rows) {
@@ -1171,53 +1193,6 @@ export function startMakerControlRuntime(deps: {
 	poll();
 	const timer = setInterval(poll, 1_000);
 	return {
-		/** A lane serializes transitions. Preserve its pending receipt across
-		 * Off/On or replacement, even after dispatch authority is gone. */
-		lossStopsFor(
-			boot: MakerRuntimeControl,
-			write: (
-				row: MakerRuntimeControl,
-				previous: MakerLossStop | null,
-				next: MakerLossStop | null,
-			) => Promise<void>,
-		) {
-			let attempted: number | undefined;
-			return {
-				initial: boot.lossStop ?? null,
-				async change(
-					previous: MakerLossStop | null,
-					next: MakerLossStop | null,
-				) {
-					const row = controlsByAccount.get(boot.billingAccountId);
-					if (!row || row.algorithmId !== boot.algorithmId)
-						throw new Error("maker_policy_changed");
-					// A demoted observer may only finish recording a breach.
-					// A replacement must reassess under its own policy before clearing.
-					if (
-						!next &&
-						(!active() ||
-							row.riskStart.getTime() !== boot.riskStart.getTime() ||
-							canonicalPolicyKey(row.config) !==
-								canonicalPolicyKey(boot.config))
-					)
-						return;
-					// The guarded write verifies receipts at the current revision.
-					// A *newer* poll can also prove the original attempted revision.
-					if (
-						attempted !== undefined &&
-						row.revision > attempted &&
-						row.lossStopRevision === attempted &&
-						canonicalPolicyKey(row.lossStop) === canonicalPolicyKey(next)
-					) {
-						attempted = undefined;
-						return;
-					}
-					attempted = row.revision;
-					await write(row, previous, next);
-					attempted = undefined;
-				},
-			};
-		},
 		capture(account: string): (() => boolean) | null {
 			const rev = fence.revision(account);
 			if (
@@ -1294,12 +1269,11 @@ export function startMakerControlRuntime(deps: {
 			);
 			stops.clear();
 			graceWarnLogged.clear();
-			const drained = await Promise.allSettled([
-				...[...observers.values()].map((entry) => entry.handle.stop()),
-				...[...retiring.values()].map((handle) => handle.stop()),
-			]);
-			const failed = drained.find((result) => result.status === "rejected");
-			if (failed) throw failed.reason;
+			await Promise.all(
+				[...observers.values()].map((entry) =>
+					entry.handle.stop().catch(() => {}),
+				),
+			);
 			observers.clear();
 		},
 	};

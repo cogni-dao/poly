@@ -6,7 +6,6 @@
 
 - **Owners:** @derekg1729
 - **Status:** stable
-- **Last reviewed:** 2026-12-18
 
 ## Purpose
 
@@ -36,8 +35,6 @@ Low-level building blocks used across the repo. Primitives, DTO mappers, pure ut
 ```
 
 ## Public Surface
-
-- `maker-control.ts` defines the control record, loss-stop fields and read timeout for the runtime and adapter.
 
 - **Exports:**
   - Environment validation (`serverEnv`, `clientEnv`)
