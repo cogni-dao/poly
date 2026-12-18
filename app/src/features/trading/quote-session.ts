@@ -243,6 +243,16 @@ export interface QuoteVenuePort {
 	): Promise<OrderTradeFills>;
 }
 
+/** Cancellation identity transferred before any fallible session reads. */
+export type RetainedOrders = Map<
+	string,
+	{
+		readonly clientOrderId: string;
+		readonly tokenId: string;
+		readonly createdAtMs: number;
+	}
+>;
+
 export interface QuoteSessionDeps {
 	readonly sessionId: string;
 	readonly tenant: TenantContext;
@@ -270,7 +280,7 @@ export interface QuoteSessionDeps {
 	readonly decisionWriter: DecisionRowWriter;
 	readonly venue: QuoteVenuePort;
 	/** Exact predecessor order IDs retained during account recovery. */
-	readonly adoptRestingOrders?: ReadonlySet<string>;
+	readonly adoptRestingOrders?: RetainedOrders;
 	/** One immutable authorization shared by all legs of the first batch. */
 	readonly initialBatch?: {
 		allowsDispatch(): boolean;
@@ -1611,7 +1621,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	/** Recheck each retained identity and receipt before the first plan. */
 	async function synchronize(): Promise<void> {
 		setState("synchronizing");
-		const rows = await readOpenRows();
+		const rows = await readOpenRows().catch(async (error) => {
+			// A failed token lookup cannot relinquish verified account orders.
+			// Retain the block even after a successful cancellation.
+			await Promise.allSettled(
+				Array.from(deps.adoptRestingOrders ?? [], ([orderId, target]) =>
+					cancelAndSettle(
+						{ orderId, ...target },
+						"quote_session_stopped",
+						outsideEvaluation("sync"),
+					),
+				),
+			);
+			throw error;
+		});
 		let cancelled = 0;
 		let unacked = 0;
 		const adopted: QuoteSessionOrder[] = [];
@@ -1754,7 +1777,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			// A retained ID must either rest under this session or have
 			// durable finality. A cancellation acknowledgement is insufficient.
 			let settled = false;
-			for (const order_id of retained) {
+			for (const order_id of retained.keys()) {
 				if (adopted.some((order) => order.orderId === order_id)) continue;
 				if (
 					!(await deps.ledger.isMakerOrderSettled?.({

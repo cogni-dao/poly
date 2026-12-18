@@ -61,7 +61,11 @@
  */
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
-import type { QuoteSessionDeps, QuoteSessionState } from "@/features/trading";
+import type {
+	QuoteSessionDeps,
+	QuoteSessionState,
+	RetainedOrders,
+} from "@/features/trading";
 import type { MakerEntry } from "@/ports";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
@@ -201,7 +205,7 @@ export interface MarketMakerLaneDeps {
 		assignment: MarketMakerAssignment,
 		facts: MarketMakerFactsFeedHandle,
 		initialBatch: QuoteSessionDeps["initialBatch"],
-		adoptRestingOrders?: ReadonlySet<string>,
+		adoptRestingOrders?: RetainedOrders,
 	) => MarketMakerSessionHandle;
 	/** Captures the admitted leader/control revision at the transition. */
 	readonly captureExecution?: () => (() => boolean) | null;
@@ -1071,7 +1075,7 @@ interface SlateSession {
  */
 export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	recoveryReady: Promise<void>;
-	recoveryMarkets(): ReadonlyMap<string, Set<string>>;
+	recoveryMarkets(): ReadonlyMap<string, RetainedOrders>;
 	setExecution(enabled: boolean): Promise<void>;
 	stop(mode?: "handover"): Promise<void>;
 } {
@@ -1751,7 +1755,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		candidate: NonNullable<ReturnType<typeof prepared.get>>,
 		activeGame: MarketMakerGameMarket | null | undefined,
 		initialBatch: QuoteSessionDeps["initialBatch"],
-		adoptRestingOrders?: ReadonlySet<string>,
+		adoptRestingOrders?: RetainedOrders,
 	) {
 		const limits = deps.lane.risk;
 		const sessionMarketCapUsd =
@@ -1794,7 +1798,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					armed_at_ms: witnesses.get(conditionId)?.armedAtMs,
 					entered_at_ms: witnesses.get(conditionId)?.enteredAtMs,
 					retained_order_ids: adoptRestingOrders
-						? [...adoptRestingOrders]
+						? [...adoptRestingOrders.keys()]
 						: undefined,
 					condition_id: conditionId,
 					event_id: candidate.eventId,
@@ -2697,7 +2701,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}
 
 	// The first scan cannot evict boot candidates while the account sweep is in flight.
-	const staged = new Map<string, Set<string>>();
+	const staged = new Map<string, RetainedOrders>();
 	const recoveryDeadline = monotonicNow() + 15_000;
 	let restoring = Boolean(deps.restoreEntries?.length);
 	function verified(id: string) {
@@ -2816,7 +2820,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				};
 				witnesses.set(id, e);
 				prepared.set(id, candidate);
-				if (e.phase === "active") staged.set(id, new Set());
+				if (e.phase === "active") staged.set(id, new Map());
 				// Capture each opening before a later poll can replace it while
 				// another feed is still warming. Active games have no first batch.
 				else subscribe(id, candidate);

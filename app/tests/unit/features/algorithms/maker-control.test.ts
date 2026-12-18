@@ -2522,7 +2522,7 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			riskStart: new Date(0),
 			updatedAt: new Date(),
 		};
-		const retained = new Map([[id, new Set<string>()]]);
+		const retained = new Map([[id, new Map()]]);
 		const enable = vi.fn(async () => {}),
 			disable = vi.fn(async () => {}),
 			cancel = vi.fn(async () => ({ status: "canceled" }));
@@ -2546,6 +2546,7 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 									mode,
 									status: "open",
 									order_id: orderId,
+									created_at: new Date(),
 									client_order_id: "coid",
 									attributes: {
 										market_id: `prediction-market:polymarket:${id}`,

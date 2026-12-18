@@ -156,6 +156,7 @@ export {
 	type QuoteSessionState,
 	type QuoteTrigger,
 	type QuoteVenuePort,
+	type RetainedOrders,
 	startQuoteSession,
 	withSessionFills,
 } from "./quote-session";

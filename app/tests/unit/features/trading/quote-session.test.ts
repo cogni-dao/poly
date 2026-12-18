@@ -377,7 +377,14 @@ function harness(options: {
 	const timers: Array<() => void> = [];
 	const session = startQuoteSession({
 		...(options.adoptRestingOrders
-			? { adoptRestingOrders: options.adoptRestingOrders }
+			? {
+					adoptRestingOrders: new Map(
+						[...options.adoptRestingOrders].map((id) => [
+							id,
+							{ clientOrderId: `coid-${id}`, tokenId: id, createdAtMs: 999990 },
+						]),
+					),
+				}
 			: {}),
 		sessionId: "session-1",
 		tenant: { billing_account_id: "billing-1", created_by_user_id: "user-1" },
@@ -437,6 +444,28 @@ function harness(options: {
 }
 
 describe("quote session", () => {
+	it.each([A, B])(
+		"withdraws retained orders if the ledger lookup for %s fails",
+		async (failed) => {
+			const h = harness({
+				executionMode: "live",
+				adoptRestingOrders: new Set([A, B]),
+				findOpen: async (token) => {
+					if (token === failed) throw new Error("ledger down");
+					return [];
+				},
+				decide: () => decision({ signature: "hold", orders: [] }),
+			});
+			await h.session.idle();
+			expect(h.log.filter((x) => x.startsWith("cancel:"))).toEqual([
+				`cancel:${A}`,
+				`cancel:${B}`,
+			]);
+			expect(h.inputs).toHaveLength(0);
+			expect(h.intents).toHaveLength(0);
+			await h.session.stop("handover");
+		},
+	);
 	it.each([A, B])(
 		"withdraws both matched IDs when retained token %s cannot be read",
 		async (missing) => {

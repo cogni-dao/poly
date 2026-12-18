@@ -17,6 +17,7 @@ import {
 	type LedgerMode,
 	type LedgerRow,
 	type OrderLedger,
+	type RetainedOrders,
 	timedLedgerOp,
 } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
@@ -77,7 +78,7 @@ export type MakerObserverHandle = {
 	recovery?: {
 		revision: number;
 		venue: LedgerMode;
-		markets: () => ReadonlyMap<string, Set<string>>;
+		markets: () => ReadonlyMap<string, RetainedOrders>;
 	};
 };
 
@@ -1168,6 +1169,7 @@ export function startMakerControlRuntime(deps: {
 								entry.attributes?.market_id !==
 									`prediction-market:polymarket:${id}` ||
 								entry.attributes.maker_cancel_ack ||
+								typeof entry.attributes.token_id !== "string" ||
 								entry.attributes.side !== "BUY" ||
 								!(Number(entry.attributes.size_usdc) > 0) ||
 								!["open", "pending"].includes(entry.status)
@@ -1190,7 +1192,11 @@ export function startMakerControlRuntime(deps: {
 							)
 								return false;
 							retained.push(entry);
-							candidates.get(id)?.add(entry.order_id);
+							candidates.get(id)?.set(entry.order_id, {
+								clientOrderId: entry.client_order_id,
+								tokenId: entry.attributes.token_id,
+								createdAtMs: entry.created_at.getTime(),
+							});
 							return true;
 						};
 						const complete = await recoverAccountModes({

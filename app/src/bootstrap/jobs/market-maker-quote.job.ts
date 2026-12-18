@@ -115,7 +115,9 @@ export function wrapLoggerWithCancelTelemetry(
 }
 
 export interface MarketMakerQuoteJobDeps {
-	readonly adoptRestingOrders?: ReadonlySet<string>;
+	readonly adoptRestingOrders?: NonNullable<
+		QuoteSessionDeps["adoptRestingOrders"]
+	>;
 	readonly initialBatch?: NonNullable<QuoteSessionDeps["initialBatch"]>;
 	readonly assignment: MarketMakerAssignment;
 	readonly facts: MarketMakerFactsFeed;
