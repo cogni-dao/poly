@@ -515,6 +515,12 @@ export function createPaperExperimentCalculator(deps: {
 				}
 				const ratios = qualified.map((x) => {
 					const s = x.data.net.settled;
+					// Open cost sums sized rows only; an unsized open leg lowers peak and inflates the ratio.
+					if (x.data.net.activity?.open_cost_complete !== true)
+						throw new Refused(
+							incomplete(`open_cost_unavailable:arm=${x.alias}`),
+							evidence,
+						);
 					const peak = s.buy_cost_usdc + x.data.net.open.cost_usdc;
 					if (peak <= 0)
 						throw new Refused(

@@ -49,6 +49,7 @@ function arm(over: {
 	digest?: string;
 	skips?: [string, number][];
 	placedConditions?: string[];
+	openCostComplete?: boolean;
 }): PolyPaperArmMetricsResponse {
 	const net = over.byCondition.reduce((a, [, n]) => a + n, 0);
 	const fills = over.byCondition.reduce((a, [, , f]) => a + f, 0);
@@ -79,6 +80,20 @@ function arm(over: {
 				outcome_conflicts: 0,
 				lookback_truncated: 0,
 				lookback_complete: true,
+			},
+			activity: {
+				complete: true,
+				as_of_complete: true,
+				open_cost_complete: over.openCostComplete ?? true,
+				execution_window_complete: true,
+				open_positions: 0,
+				open_positions_complete: true,
+				placed_orders: 10,
+				filled_orders: fills,
+				filled_markets: over.byCondition.length,
+				sizes_complete: true,
+				min_size_usdc: null,
+				max_size_usdc: null,
 			},
 			open: { markets: 0, cost_usdc: over.openCost ?? 0 },
 			orders: { placed: 10, taker: 0, unproven: 0 },
@@ -382,6 +397,28 @@ describe("poly.paper-experiment@1", () => {
 		const best = await run("riskreward_best");
 		expect(best).toMatchObject({ complete: true, value: 0.1, unit: "ratio" });
 		expect(best.evidenceRefs.join(" ")).toContain("best:arm=arm-c");
+		// An unsized open leg makes peak deployed cost unknown: refuse, never rank.
+		const ref = arms[ACC_R] as PolyPaperArmMetricsResponse;
+		const refActivity = ref.net.activity as NonNullable<
+			PolyPaperArmMetricsResponse["net"]["activity"]
+		>;
+		const unsized = await run("riskreward_best", {
+			...arms,
+			[ACC_R]: {
+				...ref,
+				net: {
+					...ref.net,
+					activity: { ...refActivity, open_cost_complete: false },
+				},
+			},
+		});
+		expect(unsized).toMatchObject({
+			complete: false,
+			reason: "incomplete_or_invalid_source",
+		});
+		expect(unsized.evidenceRefs.at(-1)).toBe(
+			"detail=open_cost_unavailable:arm=reference-01",
+		);
 		const partial = await run("presets_tested", {
 			[ACC_C]: arms[ACC_C] as PolyPaperArmMetricsResponse,
 		});
