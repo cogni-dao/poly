@@ -3,11 +3,11 @@ import { MAKER_OBSERVATION_TTL_MS } from "@cogni/poly-node-contracts";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { describe, expect, it, vi } from "vitest";
-
 import {
 	createMakerControlFence,
 	createMakerControlStore,
 } from "@/features/algorithms/market-maker/runtime";
+import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
 describe("maker control store readDb isolation (bug.5141)", () => {
 	it("routes listMakerControls and getControl to readDb.$client instead of writer db", async () => {
@@ -2502,6 +2502,114 @@ describe("maker observation availability", () => {
 });
 
 describe("orphan 27a13983 recovery and boot failure handling", () => {
+	it("waits for the boot sweep and retains only a verified exact order until Off", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const id = `0x${"1".repeat(64)}`,
+			billingAccountId = "acct",
+			environment = "candidate-a",
+			orderId = "old";
+		const control = {
+			billingAccountId,
+			environment,
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			priorEnabled: true,
+			revision: 1,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
+			updatedAt: new Date(),
+		};
+		const retained = new Map([[id, new Set<string>()]]);
+		const enable = vi.fn(async () => {}),
+			disable = vi.fn(async () => {}),
+			cancel = vi.fn(async () => ({ status: "canceled" }));
+		const rt = startMakerControlRuntime({
+			current: () => true,
+			environment,
+			leaderEpoch: 1,
+			buildSha: "new",
+			emit: vi.fn(),
+			store: {
+				listMakerControls: async () => [{ ...control }],
+				setObservation: vi.fn(),
+			},
+			ledger: {
+				listMakerRecoveryPage: async ({ mode }: { mode: string }) =>
+					mode === "live"
+						? [
+								{
+									target_id: marketMakerTargetId(id),
+									billing_account_id: billingAccountId,
+									mode,
+									status: "open",
+									order_id: orderId,
+									client_order_id: "coid",
+									attributes: {
+										market_id: `prediction-market:polymarket:${id}`,
+										condition_id: id,
+										token_id: "1001",
+										side: "BUY",
+										size_usdc: 2.35,
+										limit_price: 0.47,
+									},
+								},
+							]
+						: [],
+				recordMakerCancelAck: vi.fn(),
+				updateStatus: vi.fn(),
+			} as never,
+			resolveVenue: async () => "live",
+			readVenue: async () => ({
+				orders: [
+					{
+						orderId,
+						conditionId: id,
+						tokenId: "1001",
+						price: "0.47",
+						side: "BUY",
+						originalSize: "5",
+						matchedSize: "0",
+					},
+				],
+			}),
+			executor: async () =>
+				({
+					cancelOrderWithOutcome: cancel,
+					getOrder: async () => ({
+						found: {
+							order_id: orderId,
+							status: "canceled",
+							filled_size_usdc: 0,
+						},
+					}),
+				}) as never,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(500);
+			expect(cancel).not.toHaveBeenCalled();
+			rt.setObserver(async () => ({
+				enable,
+				disable,
+				stop: vi.fn(),
+				recovery: { revision: 1, venue: "live", markets: () => retained },
+			}));
+			await vi.advanceTimersByTimeAsync(1100);
+			expect(enable).toHaveBeenCalledOnce();
+			expect(retained.get(id)?.has(orderId)).toBe(true);
+			expect(cancel).not.toHaveBeenCalled();
+			control.desiredEnabled = false;
+			control.revision++;
+			await vi.advanceTimersByTimeAsync(1500);
+			expect(disable).toHaveBeenCalledOnce();
+			expect(cancel).toHaveBeenCalledWith(orderId);
+		} finally {
+			await rt.stop();
+			vi.useRealTimers();
+		}
+	});
 	it("sweeps unresolved orphan maker rows with no control row and skips executor when empty", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(

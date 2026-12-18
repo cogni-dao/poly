@@ -35,6 +35,7 @@ function extractConditionId(row: Pick<LedgerRow, "attributes">): string | null {
 /** Process at most one page per pass; only exact venue identities may be canceled. */
 export async function recoverMakerOrders(deps: {
 	ledger: OrderLedger;
+	retain?: (row: LedgerRow) => boolean;
 	scan?: {
 		after?: string;
 		afterHasOrderId?: boolean;
@@ -174,6 +175,7 @@ export async function recoverMakerOrders(deps: {
 						continue;
 					}
 					try {
+						if (deps.retain?.(row)) continue;
 						const raw = row.attributes?.maker_cancel_ack;
 						const ack =
 							raw && typeof raw === "object"

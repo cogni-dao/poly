@@ -67,8 +67,8 @@
  *   - ONE_UNRESOLVED_PER_SIDE — at most one owned order per (token, level).
  *   - INSERT_BEFORE_PLACE — the pending ledger row commits before the venue call.
  *   - FAIL_SAFE — a blocked decision or a failed evaluation cancels every owned
- *     order; `stop()` cancels every owned order, including ledger-open rows of
- *     this session's identity left by an earlier process.
+ *     order. `stop()` cancels native and adopted orders. Only an explicit
+ *     leadership handover leaves acknowledged orders with the next owner.
  *   - STOP_WINS — the stop flag is re-checked after the decision, the decision
  *     row, the cancels and each pending-row insert; a stop during any of them
  *     places nothing and leaves no unowned open row.
@@ -142,6 +142,7 @@ export type QuoteSessionState =
 
 /** An owned order the venue acknowledged and the session believes rests. */
 export interface QuoteSessionOrder {
+	readonly placementMeta?: unknown;
 	readonly clientOrderId: string;
 	readonly fillId: string;
 	readonly orderId: string;
@@ -187,6 +188,7 @@ export interface QuoteDecisionInput {
 export type QuoteFrameInput = QuoteDecisionInput;
 
 export interface QuoteOrderIntent {
+	readonly placementMeta?: unknown;
 	readonly tokenId: string;
 	readonly level: number;
 	readonly outcome: string;
@@ -266,6 +268,8 @@ export interface QuoteSessionDeps {
 	 */
 	readonly decisionWriter: DecisionRowWriter;
 	readonly venue: QuoteVenuePort;
+	/** Exact predecessor order IDs retained during account recovery. */
+	readonly adoptRestingOrders?: ReadonlySet<string>;
 	/** One immutable authorization shared by all legs of the first batch. */
 	readonly initialBatch?: {
 		allowsDispatch(): boolean;
@@ -324,7 +328,7 @@ export interface QuoteSessionHandle {
 	ownOrders(): readonly QuoteSessionOrder[];
 	/** Resolves once the drain is idle; for tests and orderly shutdown. */
 	idle(): Promise<void>;
-	stop(): Promise<void>;
+	stop(mode?: "handover"): Promise<void>;
 }
 
 export const QUOTE_SESSION_DEFAULTS = Object.freeze({
@@ -648,6 +652,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let pending: QuoteTrigger | null = null;
 	let draining: Promise<void> | null = null;
 	let needsSync = true;
+	let retrySyncAt = 0;
 	/** FIRST_READ_ADMITS: false until the first account read lands. */
 	let admitted = deps.refreshAccount === undefined;
 	/** The timer's reads in flight; a tick while they run is skipped. */
@@ -1602,24 +1607,103 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		return rows;
 	}
 
-	/**
-	 * A fresh session owns nothing yet: every open row of this identity is an
-	 * orphan of an earlier process. Acknowledged ones are cancelled; unacked
-	 * pending rows cannot be cancelled and are marked error so the slot frees.
-	 */
+	/** Recheck each retained identity and receipt before the first plan. */
 	async function synchronize(): Promise<void> {
 		setState("synchronizing");
 		const rows = await readOpenRows();
 		let cancelled = 0;
 		let unacked = 0;
+		const adopted: QuoteSessionOrder[] = [];
+		const retained = deps.adoptRestingOrders;
+		if (retained) {
+			for (const id of retained)
+				if (!rows.some((row) => row.order_id === id)) {
+					// The reconciler may have settled this row since the boot scan.
+					const result = await deps.venue.getOrder(id);
+					if (
+						!("found" in result) ||
+						result.found.order_id !== id ||
+						!["filled", "canceled"].includes(result.found.status)
+					)
+						throw new Error("retained_order_unresolved");
+					if (!(await readAccount())) throw new Error("inventory_unavailable");
+				}
+		}
 		for (const row of rows) {
+			if (retained && row.mode !== deps.executionMode)
+				throw new Error("order_mode_mismatch");
 			if (row.order_id === null) {
+				if (deps.executionMode === "live")
+					throw new Error("live_order_unacknowledged");
 				await ledger.markError({
 					client_order_id: row.client_order_id,
 					error: "quote_session_unacked_at_restart",
 				});
 				unacked += 1;
 				continue;
+			}
+			if (retained?.has(row.order_id)) {
+				const target = {
+					orderId: row.order_id,
+					clientOrderId: row.client_order_id,
+					tokenId: row.token_id ?? "",
+					createdAtMs: row.created_at.getTime(),
+				};
+				const result = await deps.venue.getOrder(row.order_id);
+				if (!("found" in result)) {
+					if (deps.executionMode === "paper")
+						throw new Error("paper_order_unresolved");
+					await ledger.markCanceled({
+						client_order_id: row.client_order_id,
+						reason: "quote_session_stopped",
+					});
+					pendingSettlements.set(row.client_order_id, {
+						target,
+						reason: "quote_session_stopped",
+						kind: "not_found_live",
+						knownMatchedPendingFill: false,
+						enqueuedAtMs: deps.now(),
+						attempts: 0,
+					});
+					// The wallet just listed this ID. Do not send a replacement on a contradictory read.
+					throw new Error("retained_order_unresolved");
+				}
+				const receipt = result.found;
+				if (receipt.order_id !== row.order_id)
+					throw new Error("retained_identity_mismatch");
+				if (receipt.status === "canceled" || receipt.status === "filled") {
+					await applyTerminalReceipt(target, receipt, "quote_session_stopped");
+					continue;
+				}
+				const price = row.limit_price ?? 0,
+					level = row.quote_level ?? -1,
+					shares = Number(((row.size_usdc ?? 0) / price).toFixed(8));
+				if (
+					receipt.status === "open" &&
+					receipt.filled_size_usdc === 0 &&
+					(receipt.total_shares ?? 0) === 0 &&
+					row.fill_id &&
+					row.token_id &&
+					deps.tokenIds.includes(row.token_id) &&
+					Number.isSafeInteger(level) &&
+					level >= 0 &&
+					price > 0 &&
+					price < 1 &&
+					Number.isFinite(shares) &&
+					shares > 0 &&
+					!adopted.some((o) => o.tokenId === row.token_id && o.level === level)
+				) {
+					adopted.push({
+						...target,
+						fillId: row.fill_id,
+						level,
+						limitPrice: price,
+						shares,
+						placedAtMs: target.createdAtMs,
+						placementMeta: row.placement_meta,
+					});
+					continue;
+				}
 			}
 			await cancelAndSettle(
 				{
@@ -1633,12 +1717,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			);
 			cancelled += 1;
 		}
-		owned = [];
+		owned = adopted;
 		needsSync = false;
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 				phase: "synchronized",
+				adopted_order_ids: adopted.map((o) => o.orderId),
 				orphans_cancelled: cancelled,
 				orphans_unacked: unacked,
 			},
@@ -1834,6 +1919,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				placement: "limit",
 				orderType: "GTC",
 				quote_level: String(order.level),
+				placement_meta: order.placementMeta,
 				...decision.lineage,
 			},
 		};
@@ -1959,6 +2045,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					limitPrice: order.limitPrice,
 					shares: order.shares,
 					placedAtMs: venueAckMs,
+					placementMeta: order.placementMeta,
 				}
 			: null;
 		if (ownedOrder) owned.push(ownedOrder);
@@ -2630,7 +2717,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				coalescedWakes = 0;
 				try {
 					const admittedBefore = admitted;
-					if (needsSync) await synchronize();
+					if (needsSync) {
+						if (deps.now() < retrySyncAt) break;
+						await synchronize();
+					}
 					if (!admitted) {
 						// Keep the wake; admission re-stamps it.
 						pending ??= trigger;
@@ -2641,6 +2731,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					if (!admittedBefore && pending !== null) continue;
 					await evaluate(trigger, mergedWakes);
 				} catch (error) {
+					if (needsSync && deps.adoptRestingOrders)
+						retrySyncAt = deps.now() + 1000;
 					const cancelFailed = error instanceof CancelFailedError;
 					log.error(
 						{
@@ -2711,13 +2803,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		async idle() {
 			while (draining) await draining;
 		},
-		stop() {
-			stopPromise ??= stopSession();
+		stop(mode) {
+			stopPromise ??= stopSession(mode);
 			return stopPromise;
 		},
 	};
 
-	async function stopSession(): Promise<void> {
+	async function stopSession(mode?: "handover"): Promise<void> {
 		stopping = true;
 		cancelInterval(resyncTimer);
 		pending = null;
@@ -2726,6 +2818,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		eagerFailure = null;
 		flushEvaluationTiming();
 		logReasonSummary();
+		if (mode === "handover") {
+			setState("stopped", { handover_order_ids: owned.map((o) => o.orderId) });
+			return;
+		}
 		const failed = await cancelAll(
 			"quote_session_stopped",
 			outsideEvaluation("stop"),
@@ -2736,7 +2832,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				// Only this session's rows: an old leader stopping late must never
 				// cancel the orders of the session that replaced it.
 				if (row.order_id === null) continue;
-				if (!row.fill_id?.startsWith(`${deps.sessionId}:`)) continue;
+				if (
+					!deps.adoptRestingOrders?.has(row.order_id) &&
+					!row.fill_id?.startsWith(`${deps.sessionId}:`)
+				)
+					continue;
 				try {
 					await cancelAndSettle(
 						{

@@ -197,6 +197,8 @@ export const SELF_MANAGED_SWEEP_AFTER_MINUTES = 10;
  * resting intent is counted in `open_orders`, never as held shares.
  */
 export interface MarketExposureRow {
+	/** Latest accepted quantity increase, or conservative update bound on legacy holdings. */
+	last_fill_increase_ms?: number;
 	target_id: string;
 	algorithm_id: string | null;
 	token_id: string | null;
@@ -267,6 +269,9 @@ export class PositionCapReachedError extends Error {
 
 /** Subset of `LedgerRow` returned by `findOpenForMarket` / `findStaleOpen`. */
 export interface OpenOrderRow {
+	quote_level?: number;
+	size_usdc?: number;
+	placement_meta?: unknown;
 	/** Exact outcome asset; null only on legacy rows. */
 	token_id: string | null;
 	client_order_id: string;

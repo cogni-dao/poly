@@ -107,6 +107,7 @@ export interface MarketMakerDeciderDeps {
 	readonly implementationRevision: string;
 	readonly plannerDigest: string;
 	readonly facts: MarketMakerFactsFeed;
+	readonly recovering?: boolean;
 	readonly readMarketExposure: () => Promise<readonly MarketExposureRow[]>;
 	readonly now: () => number;
 }
@@ -352,6 +353,24 @@ export function createMarketMakerRuntime(
 					}
 				}
 			} else {
+				if (deps.recovering)
+					for (const row of rows) {
+						if (row.target_id !== deps.targetId || !(row.executed_shares > 0))
+							continue;
+						const at = row.last_fill_increase_ms;
+						if (
+							!row.token_id ||
+							at === undefined ||
+							!Number.isSafeInteger(at) ||
+							at < 0 ||
+							at > deps.now()
+						)
+							throw new Error("fill_timing_unknown");
+						lastFillAtByToken.set(
+							row.token_id,
+							Math.max(at, lastFillAtByToken.get(row.token_id) ?? 0),
+						);
+					}
 				baselineExposureKnown = true;
 				const recordedByToken = new Map<string, number>();
 				for (const fill of preBaselineFillsByOrder.values()) {
@@ -490,6 +509,23 @@ export function createMarketMakerRuntime(
 			}
 			tokenSet.add(order.clientOrderId);
 			if (!isV1 || orderMetaByOrderId.has(order.orderId)) continue;
+			const saved = order.placementMeta;
+			if (
+				saved &&
+				typeof saved === "object" &&
+				"fairAtPlacement" in saved &&
+				"gameStateKeyAtPlacement" in saved &&
+				typeof saved.fairAtPlacement === "number" &&
+				saved.fairAtPlacement >= 0 &&
+				saved.fairAtPlacement <= 1 &&
+				typeof saved.gameStateKeyAtPlacement === "string"
+			) {
+				orderMetaByOrderId.set(order.orderId, {
+					fairAtPlacement: saved.fairAtPlacement,
+					gameStateKeyAtPlacement: saved.gameStateKeyAtPlacement,
+				});
+				continue;
+			}
 			const slotKey = `${order.tokenId}:${order.level}`;
 			const pending = pendingMetaBySlot.get(slotKey);
 			if (
@@ -747,7 +783,15 @@ export function createMarketMakerRuntime(
 					});
 				}
 			}
-			return decision;
+			return {
+				...decision,
+				orders: decision.orders.map((order) => {
+					const placementMeta = pendingMetaBySlot.get(
+						`${order.tokenId}:${order.level}`,
+					);
+					return placementMeta ? { ...order, placementMeta } : order;
+				}),
+			};
 		},
 		frameCancels(input) {
 			if (input.ownOrders.length === 0) return null;

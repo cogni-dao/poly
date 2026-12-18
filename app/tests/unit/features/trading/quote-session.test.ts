@@ -83,6 +83,7 @@ function decision(
 
 function harness(options: {
 	decide: (input: QuoteDecisionInput) => QuoteDecision;
+	adoptRestingOrders?: ReadonlySet<string>;
 	initialBatch?: {
 		allowsDispatch(): boolean;
 		committed?: Promise<boolean>;
@@ -371,6 +372,9 @@ function harness(options: {
 	const inputs: QuoteDecisionInput[] = [];
 	const timers: Array<() => void> = [];
 	const session = startQuoteSession({
+		...(options.adoptRestingOrders
+			? { adoptRestingOrders: options.adoptRestingOrders }
+			: {}),
 		sessionId: "session-1",
 		tenant: { billing_account_id: "billing-1", created_by_user_id: "user-1" },
 		targetId: TARGET,
@@ -429,6 +433,54 @@ function harness(options: {
 }
 
 describe("quote session", () => {
+	it.each(["handover", "off", "missing"])(
+		"checks inherited venue identity before a new send and honors %s",
+		async (kind) => {
+			const h = harness({
+				executionMode: "live",
+				adoptRestingOrders: new Set(["old"]),
+				openRows: [
+					{
+						client_order_id: "coid",
+						order_id: "old",
+						fill_id: "prior:1001:0:1",
+						token_id: A,
+						mode: "live",
+						status: "open",
+						billing_account_id: "billing-1",
+						target_id: TARGET,
+						market_id: MARKET,
+						created_at: new Date(999990),
+						quote_level: 0,
+						limit_price: 0.47,
+						size_usdc: 2.35,
+					},
+				],
+				getOrder: async () =>
+					kind === "missing"
+						? { status: "not_found" }
+						: {
+								found: {
+									order_id: "old",
+									status: "open",
+									filled_size_usdc: 0,
+								} as OrderReceipt,
+							},
+				decide: () => decision({ signature: "hold", orders: [quote(A, 0.47)] }),
+			});
+			await h.session.idle();
+			expect(h.intents).toHaveLength(0);
+			if (kind === "missing") expect(h.inputs).toHaveLength(0);
+			else
+				expect(h.inputs[0]?.ownOrders[0]).toMatchObject({
+					orderId: "old",
+					level: 0,
+					shares: 5,
+				});
+			await h.session.stop(kind === "off" ? undefined : "handover");
+			expect(h.log.includes("cancel:old")).toBe(kind === "off");
+		},
+	);
 	it("requires a committed first batch and blocks another wake on failed acceptance", async () => {
 		for (const committed of [false, true]) {
 			let calls = 0;

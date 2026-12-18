@@ -58,6 +58,7 @@ import {
 	selectLiveNbaMoneyline,
 	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
+import type { MakerEntry } from "@/ports";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
 const gamma = JSON.parse(
@@ -1100,6 +1101,7 @@ describe("market-maker slate (task.1791071066)", () => {
 
 	/** A slate lane over fake ports; every knob a review finding needs. */
 	function slateLane(opts: {
+		restored?: MakerEntry;
 		maxMarkets: number;
 		live: readonly MarketMakerGameMarket[];
 		listFails?: { value: boolean };
@@ -1183,6 +1185,24 @@ describe("market-maker slate (task.1791071066)", () => {
 			},
 		};
 		const lane = startMarketMakerLane({
+			...(opts.restored
+				? {
+						restoreEntries: [opts.restored],
+						entryJournal: {
+							revision: () => 1,
+							buildSha: "build",
+							scope: {
+								billingAccountId: LANE.billingAccountId,
+								environment: "candidate-a",
+								algorithmId: "poly.market-maker.two-sided",
+								configHash: "policy",
+								plannerDigest: "planner",
+							},
+							write: async () => "written" as const,
+						},
+					}
+				: {}),
+
 			lane: {
 				...LANE,
 				market: opts.market ?? {
@@ -1279,7 +1299,8 @@ describe("market-maker slate (task.1791071066)", () => {
 			},
 			startJob: (assignment, _facts, initialBatch) => {
 				started.push(assignment.conditionId);
-				if (initialBatch) fences.push(() => initialBatch.allowsDispatch());
+				if (initialBatch)
+					fences.push(() => required(initialBatch).allowsDispatch());
 				return {
 					state: () => (scenario.jobStopped ? "stopped" : "resting"),
 					stop: async () => {
@@ -1398,6 +1419,46 @@ describe("market-maker slate (task.1791071066)", () => {
 		},
 	);
 
+	it.each(["armed", "active", "entering", "spent", "wrong event"] as const)(
+		"rechecks a restored %s game before allowing execution",
+		async (phase) => {
+			const conditionId = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: {
+					conditionId,
+					revision: 1,
+					phase: phase === "wrong event" ? "active" : phase,
+					eventId: phase === "wrong event" ? "other" : `event-${conditionId}`,
+					eventSlug: "soccer-team0-other0-2026-12-11",
+					sport: "soccer",
+					requiresLivePeriod: true,
+					startMs: SLATE_NOW + 120000,
+					endMs: SLATE_NOW + 7200000,
+					tokens: [
+						{ tokenId: TOKEN_A, outcome: "A" },
+						{ tokenId: TOKEN_B, outcome: "B" },
+					],
+					armedAtMs: SLATE_NOW - 10000,
+					enteredAtMs: phase === "armed" ? null : SLATE_NOW - 1000,
+					expiresAtMs: SLATE_NOW + 7200000,
+				},
+			});
+			await h.lane.recoveryReady;
+			expect(h.started).toEqual([]);
+			expect(h.lane.recoveryMarkets().has(conditionId)).toBe(
+				phase === "active",
+			);
+			await h.prepare();
+			expect(h.started).toEqual(
+				phase === "armed" || phase === "active" ? [conditionId] : [],
+			);
+			expect(h.fences).toHaveLength(phase === "armed" ? 1 : 0);
+			await h.lane.stop("handover");
+		},
+	);
 	it("refuses a first-seen live soccer snapshot after restart", async () => {
 		const h = slateLane({
 			maxMarkets: 1,
@@ -2738,7 +2799,9 @@ function allSportsHarness(opts: {
 		},
 		startJob: (assignment, _facts, initialBatch) => {
 			started.push(assignment.conditionId);
-			fences.set(assignment.conditionId, () => initialBatch.allowsDispatch());
+			fences.set(assignment.conditionId, () =>
+				required(initialBatch).allowsDispatch(),
+			);
 			return { state: () => "resting", stop: async () => {} };
 		},
 		captureExecution: () => () => true,
@@ -3241,7 +3304,9 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 					id: assignment.conditionId,
 					requiresLivePeriod: assignment.requiresLivePeriod,
 				});
-				fences.set(assignment.conditionId, () => initialBatch.allowsDispatch());
+				fences.set(assignment.conditionId, () =>
+					required(initialBatch).allowsDispatch(),
+				);
 				return { state: () => "resting", stop: async () => {} };
 			},
 			captureExecution: () => () => true,
@@ -3420,7 +3485,7 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 			},
 			startJob: (assignment, _facts, initialBatch) => {
 				started.push(assignment.conditionId);
-				admittedFence = () => initialBatch.allowsDispatch();
+				admittedFence = () => required(initialBatch).allowsDispatch();
 				return { state: () => "resting", stop: async () => {} };
 			},
 			captureExecution: () => () => true,
@@ -4493,7 +4558,9 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 			},
 			startJob: (assignment, _facts, initialBatch) => {
 				started.push(assignment.conditionId);
-				fences.set(assignment.conditionId, () => initialBatch.allowsDispatch());
+				fences.set(assignment.conditionId, () =>
+					required(initialBatch).allowsDispatch(),
+				);
 				return { state: () => "resting", stop: async () => {} };
 			},
 			captureExecution: () => () => true,

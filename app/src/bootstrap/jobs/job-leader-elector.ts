@@ -311,6 +311,19 @@ export function startJobLeaderElector(
 		timer.unref?.();
 	}
 
+	async function drain() {
+		let drainTimer: ReturnType<typeof setTimeout> | undefined;
+		return Promise.race([
+			(deps.drainJobs?.() ?? Promise.resolve()).then(
+				() => false,
+				() => false,
+			),
+			new Promise<boolean>((resolve) => {
+				drainTimer = setTimeout(() => resolve(true), YIELD_DRAIN_TIMEOUT_MS);
+				drainTimer.unref?.();
+			}),
+		]).finally(() => clearTimeout(drainTimer));
+	}
 	async function disposeSession(): Promise<void> {
 		const s = session;
 		session = null;
@@ -498,20 +511,7 @@ export function startJobLeaderElector(
 						// FENCE_BEFORE_UNLOCK: the newer build cannot acquire until this
 						// pod's in-flight sends have finished (or the bound passes).
 						const drainStart = Date.now();
-						let drainTimer: ReturnType<typeof setTimeout> | undefined;
-						const timedOut = await Promise.race([
-							(deps.drainJobs?.() ?? Promise.resolve()).then(
-								() => false,
-								() => false,
-							),
-							new Promise<boolean>((resolve) => {
-								drainTimer = setTimeout(
-									() => resolve(true),
-									YIELD_DRAIN_TIMEOUT_MS,
-								);
-								drainTimer.unref?.();
-							}),
-						]).finally(() => clearTimeout(drainTimer));
+						const timedOut = await drain();
 						deps.logger.info(
 							{
 								event: "jobs.leader_yield_drained",
@@ -581,6 +581,7 @@ export function startJobLeaderElector(
 				} catch {
 					// Best-effort on shutdown.
 				}
+				if (deps.drainJobs) await drain();
 			}
 			await disposeSession();
 		},

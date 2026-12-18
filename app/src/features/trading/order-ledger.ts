@@ -1061,6 +1061,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     END), 0)`;
 		const executedShares = sql<string>`COALESCE(SUM(CASE WHEN ${notPositionTerminal} THEN COALESCE(${polyCopyTradeFills.shares}, 0) ELSE 0 END), 0)`;
 		const openOrders = sql<string>`COUNT(*) FILTER (WHERE ${unresolvedOrder})`;
+		// Equal receipts can update updated_at. Only legacy fills need that upper bound.
+		const lastIncrease = sql<string | null>`MAX(CASE
+ WHEN ${polyCopyTradeFills.attributes}->>'last_fill_increase_ms' ~ '^[0-9]{1,15}$'
+ THEN (${polyCopyTradeFills.attributes}->>'last_fill_increase_ms')::bigint
+ ELSE ceil(extract(epoch from ${polyCopyTradeFills.updatedAt})*1000)
+ END) FILTER (WHERE ${notPositionTerminal} AND ${polyCopyTradeFills.shares}>0)`;
 		const tokenId = sql<
 			string | null
 		>`${polyCopyTradeFills.attributes}->>'token_id'`;
@@ -1071,6 +1077,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			executedShares: string;
 			executedUsdc: string;
 			openOrders: string;
+			lastIncrease: string | null;
 		}> = await db
 			.select({
 				targetId: polyCopyTradeFills.targetId,
@@ -1079,6 +1086,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				executedShares,
 				executedUsdc,
 				openOrders,
+				lastIncrease,
 			})
 			.from(polyCopyTradeFills)
 			.where(
@@ -1101,6 +1109,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			executed_shares: Number(row.executedShares),
 			executed_usdc: Number(row.executedUsdc),
 			open_orders: Number(row.openOrders),
+			...(row.lastIncrease !== null
+				? { last_fill_increase_ms: Number(row.lastIncrease) }
+				: {}),
 		}));
 	}
 
@@ -1171,6 +1182,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			marketId: string;
 			createdAt: Date;
 			mode: string;
+			quoteLevel: string | null;
+			sizeUsdc: string | null;
+			placementMeta: unknown;
 			limitPrice: string | null;
 			tokenId: string | null;
 		}>;
@@ -1189,6 +1203,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					tokenId: sql<
 						string | null
 					>`${polyCopyTradeFills.attributes}->>'token_id'`,
+					quoteLevel: sql<
+						string | null
+					>`${polyCopyTradeFills.attributes}->>'quote_level'`,
+					sizeUsdc: sql<
+						string | null
+					>`${polyCopyTradeFills.attributes}->>'size_usdc'`,
+					placementMeta: sql<unknown>`${polyCopyTradeFills.attributes}->'placement_meta'`,
 					limitPrice: sql<
 						string | null
 					>`${polyCopyTradeFills.attributes}->>'limit_price'`,
@@ -1242,33 +1263,22 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			},
 			"order-ledger: active resting identity lookup completed",
 		);
-		return rows.map(
-			(r: {
-				clientOrderId: string;
-				fillId: string;
-				orderId: string | null;
-				status: string;
-				billingAccountId: string;
-				targetId: string;
-				marketId: string;
-				createdAt: Date;
-				mode: string;
-				limitPrice: string | null;
-				tokenId: string | null;
-			}) => ({
-				client_order_id: r.clientOrderId,
-				fill_id: r.fillId,
-				order_id: r.orderId,
-				status: r.status as LedgerRow["status"],
-				billing_account_id: r.billingAccountId,
-				target_id: r.targetId,
-				market_id: r.marketId,
-				token_id: r.tokenId,
-				created_at: r.createdAt,
-				mode: r.mode as LedgerRow["mode"],
-				limit_price: parseLimitPrice(r.limitPrice),
-			}),
-		);
+		return rows.map((r) => ({
+			...(r.quoteLevel ? { quote_level: Number(r.quoteLevel) } : {}),
+			...(r.sizeUsdc ? { size_usdc: Number(r.sizeUsdc) } : {}),
+			placement_meta: r.placementMeta,
+			client_order_id: r.clientOrderId,
+			fill_id: r.fillId,
+			order_id: r.orderId,
+			status: r.status as LedgerRow["status"],
+			billing_account_id: r.billingAccountId,
+			target_id: r.targetId,
+			market_id: r.marketId,
+			token_id: r.tokenId,
+			created_at: r.createdAt,
+			mode: r.mode as LedgerRow["mode"],
+			limit_price: parseLimitPrice(r.limitPrice),
+		}));
 	}
 
 	/**
@@ -1344,6 +1354,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					? input.intent.attributes.position_gap_cohort_key
 					: undefined,
 			// task.1791071054 — quote level; one open order per (target, token, level).
+			placement_meta: input.intent.attributes?.placement_meta,
 			quote_level:
 				typeof input.intent.attributes?.quote_level === "string"
 					? input.intent.attributes.quote_level
@@ -1954,6 +1965,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				...feeColumns,
 			},
 			attributes: {
+				...(isHigherAccepted ? { last_fill_increase_ms: Date.now() } : {}),
 				...(updateFillColumns ? { filled_size_usdc: incomingCost } : {}),
 				...(updateFillColumns && incomingVerified
 					? { realized_fill_source: observation.realized_fill_source }
