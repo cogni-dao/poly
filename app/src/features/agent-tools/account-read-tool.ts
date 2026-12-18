@@ -19,6 +19,9 @@
  *     query string, so number and boolean arguments are rendered as strings
  *     before the descriptor parses them. Same principal, same input, same
  *     answer on either transport (PRINCIPAL_CARRIES_PRIVILEGE).
+ *   - ACCOUNT_IS_NEVER_ASKED_FOR — the catalog lists the accounts the principal
+ *     can read, and an omitted `billing_account_id` is filled in when there is
+ *     exactly one. No path tells the model to get an account id from a person.
  *   - FAIL_CLOSED_NON_DISCLOSING — denial and absence render as one reason.
  *   - NO_FABRICATED_VALUES — a non-ok envelope carries no `data`; a result over
  *     the byte limit is refused with an outline, never cut short.
@@ -301,6 +304,25 @@ export async function runPolyAccountReadTool(
     });
   }
 
+  // ACCOUNT_IS_NEVER_ASKED_FOR: an agent that can read one account need not
+  // name it, and one that can read several is handed the list to choose from.
+  const rawInput = asQueryInput(input.input);
+  if (operation.accountFrom === "input" && !rawInput.billing_account_id) {
+    const accounts = await readableAccounts(deps);
+    if (accounts === null) return unavailable(operation.id, "read_failed");
+    if (accounts.length === 0) {
+      return unavailable(operation.id, "no_readable_account");
+    }
+    if (accounts.length > 1) {
+      return unavailable(operation.id, "invalid_input", {
+        message:
+          "You can read more than one account. Put one id from `accounts` in `input.billing_account_id` and call again. Do not ask a person for it.",
+        accounts,
+      });
+    }
+    rawInput.billing_account_id = accounts[0];
+  }
+
   let outcome: Awaited<ReturnType<typeof executeAccountRead>>;
   try {
     // The registry type pairs each id with its own descriptor; the lookup by a
@@ -314,7 +336,7 @@ export async function runPolyAccountReadTool(
       db: deps.db,
       ctx: deps.ctx,
       principalId: deps.principalId,
-      rawInput: asQueryInput(input.input),
+      rawInput,
     });
   } catch {
     // The executor turns handler faults into `failed`, so reaching here means

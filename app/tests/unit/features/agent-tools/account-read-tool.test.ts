@@ -237,6 +237,46 @@ describe("running an operation", () => {
     });
   });
 
+  it("fills in the account when the principal can read exactly one", async () => {
+    executeAccountRead.mockResolvedValue({
+      status: "ok",
+      data: {},
+      access: { accessKind: "owner", grantId: null },
+    });
+    await runPolyAccountReadTool(deps, { operation: NET_PNL });
+
+    const [args] = executeAccountRead.mock.calls[0] ?? [];
+    expect(args.rawInput).toEqual({ billing_account_id: ACCOUNT });
+  });
+
+  it("hands back the choice of account instead of guessing or asking a person", async () => {
+    const accountIds = [ACCOUNT, "22222222-2222-4222-8222-222222222222"];
+    resolveSubjectAccountId.mockResolvedValueOnce({
+      kind: "ambiguous",
+      accountIds,
+    });
+    const out = await runPolyAccountReadTool(deps, { operation: NET_PNL });
+
+    expect(out).toMatchObject({
+      status: "unavailable",
+      reason: "invalid_input",
+      accounts: accountIds,
+    });
+    expect(out.message).toMatch(/Do not ask a person/);
+    expect(executeAccountRead).not.toHaveBeenCalled();
+  });
+
+  it("runs nothing when no account is readable, and says so without numbers", async () => {
+    resolveSubjectAccountId.mockResolvedValueOnce({ kind: "none" });
+    const out = await runPolyAccountReadTool(deps, { operation: NET_PNL });
+
+    expect(out).toMatchObject({
+      status: "unavailable",
+      reason: "no_readable_account",
+    });
+    expect(executeAccountRead).not.toHaveBeenCalled();
+  });
+
   it("renders denial and absence identically, with no data", async () => {
     executeAccountRead.mockResolvedValueOnce({ status: "denied" });
     const denied = await runPolyAccountReadTool(deps, { operation: NET_PNL });

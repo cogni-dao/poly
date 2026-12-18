@@ -137,7 +137,7 @@ export const PolyAccountReadToolOutputSchema = z.object({
     .array(z.string())
     .optional()
     .describe(
-      "Billing account ids you can read. Present with the catalog. An empty list means no account has granted you access."
+      "Billing account ids you can read. Present with the catalog, and when you must choose one. An empty list means no account has granted you access."
     ),
   reason: PolyAccountReadToolReasonSchema.optional().describe(
     "Machine-readable cause when status is unavailable."
@@ -184,6 +184,7 @@ export const polyAccountReadToolContract: ToolContract<
     "Read Poly's saved account and trading facts: algorithm net P&L, maker fills and telemetry, portfolio, orders, attempts, market deltas and whatever else the node publishes. " +
     "Call it with no arguments first. That returns the catalog of operations with each input schema, and the billing account ids you are allowed to read. " +
     "Then call it with `operation` and that operation's `input`. " +
+    "Never ask a person for an account id: leave `billing_account_id` out when you can read one account, and pick from `accounts` when you can read several. " +
     "Every answer uses the same envelope: `status`, `operation`, `read_at`, then `data` holding the operation's own response unchanged. " +
     "The catalog is generated from the live code, so trust it over anything you remember about an operation. " +
     "If `status` is `unavailable`, follow `message` and report no numbers of your own. " +
