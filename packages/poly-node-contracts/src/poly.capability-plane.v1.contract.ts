@@ -438,6 +438,8 @@ export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 						observedRevision: z.number().int().nullable(),
 						leaderEpoch: z.number().int().nullable(),
 						buildSha: z.string().nullable(),
+						/** task.1791071152: planner digest the observing leader runs; null on older builds. */
+						plannerDigest: z.string().nullable().optional(),
 						status: z.string().nullable(),
 						observedAt: z.string().nullable(),
 						freshUntil: z.string().nullable(),
