@@ -255,6 +255,7 @@ export interface QuoteSessionDeps {
 		OrderLedger,
 		| "forTenant"
 		| "findOpenForMakerMarket"
+		| "isMakerOrderSettled"
 		| "insertQuotePending"
 		| "markOrderId"
 		| "markError"
@@ -1616,18 +1617,28 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const adopted: QuoteSessionOrder[] = [];
 		const retained = deps.adoptRestingOrders;
 		if (retained) {
-			for (const id of retained)
-				if (!rows.some((row) => row.order_id === id)) {
-					// The reconciler may have settled this row since the boot scan.
-					const result = await deps.venue.getOrder(id);
-					if (
-						!("found" in result) ||
-						result.found.order_id !== id ||
-						!["filled", "canceled"].includes(result.found.status)
-					)
-						throw new Error("retained_order_unresolved");
-					if (!(await readAccount())) throw new Error("inventory_unavailable");
-				}
+			// A receipt may disappear permanently after settlement. Only durable
+			// exact-ID proof can release an absent row, never a cancel request.
+			let settled = false;
+			for (const order_id of retained) {
+				if (rows.some((row) => row.order_id === order_id)) continue;
+				if (
+					!(await deps.ledger.isMakerOrderSettled?.({
+						...deps.tenant,
+						target_id: deps.targetId,
+						market_id: deps.marketId,
+						mode: deps.executionMode,
+						order_id,
+					}))
+				)
+					throw new Error("retained_order_unresolved");
+				settled = true;
+			}
+			if (settled) {
+				// Join any read started before the settlement, then fetch new inventory.
+				await ticking;
+				if (!(await readAccount())) throw new Error("inventory_unavailable");
+			}
 		}
 		for (const row of rows) {
 			if (retained && row.mode !== deps.executionMode)

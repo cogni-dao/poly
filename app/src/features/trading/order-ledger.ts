@@ -2450,6 +2450,38 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			);
 		},
 
+		async isMakerOrderSettled(args) {
+			if (
+				!args.billing_account_id ||
+				!args.created_by_user_id ||
+				!args.order_id
+			)
+				throw new Error("maker_settlement_identity_required");
+			const f = polyCopyTradeFills;
+			const rows = await runMakerReadTx((tx) =>
+				tx
+					.select(LEDGER_ROW_COLUMNS)
+					.from(f)
+					.where(
+						and(
+							eq(f.billingAccountId, args.billing_account_id),
+							eq(f.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID),
+							eq(f.targetId, args.target_id),
+							eq(f.marketId, args.market_id),
+							eq(f.mode, args.mode),
+							eq(f.orderId, args.order_id),
+						),
+					)
+					.limit(2),
+			);
+			if (rows.length !== 1 || !rows[0]) return false;
+			const row = mapLedgerRow(rows[0]);
+			return (
+				ledgerFinalCancellationUsdc(row) !== null ||
+				(row.status === "filled" && (row.executed_shares ?? 0) > 0)
+			);
+		},
+
 		readMakerMarketExposure(args: {
 			billing_account_id: string;
 			created_by_user_id: string;

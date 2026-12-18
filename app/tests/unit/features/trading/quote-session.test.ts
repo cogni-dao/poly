@@ -84,6 +84,7 @@ function decision(
 function harness(options: {
 	decide: (input: QuoteDecisionInput) => QuoteDecision;
 	adoptRestingOrders?: ReadonlySet<string>;
+	isMakerOrderSettled?: (args: { order_id: string }) => Promise<boolean>;
 	initialBatch?: {
 		allowsDispatch(): boolean;
 		committed?: Promise<boolean>;
@@ -259,6 +260,9 @@ function harness(options: {
 		marketExposure: async () => [],
 	} as unknown as TenantOrderLedger;
 	const ledger = {
+		...(options.isMakerOrderSettled
+			? { isMakerOrderSettled: options.isMakerOrderSettled }
+			: {}),
 		forTenant: () => tenant,
 		insertQuotePending,
 		markOrderId: async (params: { receipt: OrderReceipt }) => {
@@ -433,6 +437,32 @@ function harness(options: {
 }
 
 describe("quote session", () => {
+	it("rechecks inventory after durable settlement even if getOrder stays absent", async () => {
+		let settled = false;
+		const reads: string[] = [];
+		const h = harness({
+			executionMode: "live",
+			adoptRestingOrders: new Set(["old"]),
+			getOrder: async () => ({ status: "not_found" }),
+			isMakerOrderSettled: async ({ order_id }) => {
+				reads.push(order_id);
+				return settled && order_id === "old";
+			},
+			refreshAccount: async () => {
+				reads.push("inventory");
+			},
+			decide: () => decision({ signature: "resume", orders: [] }),
+		});
+		await h.session.idle();
+		expect(h.inputs).toHaveLength(0);
+		settled = true;
+		h.tick(1100);
+		h.session.wake({ reason: "resync", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(reads.slice(-2)).toEqual(["old", "inventory"]);
+		expect(h.inputs).toHaveLength(1);
+		await h.session.stop();
+	});
 	it.each(["handover", "off", "missing"])(
 		"checks inherited venue identity before a new send and honors %s",
 		async (kind) => {

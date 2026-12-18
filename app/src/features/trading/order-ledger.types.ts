@@ -1052,6 +1052,15 @@ export interface OrderLedger {
 		market_id: string;
 		token_id: string;
 	}): Promise<OpenOrderRow[]>;
+	/** Exact terminal evidence after a retained row leaves the open set. */
+	isMakerOrderSettled?(
+		args: TenantContext & {
+			target_id: string;
+			market_id: string;
+			mode: LedgerMode;
+			order_id: string;
+		},
+	): Promise<boolean>;
 	/** story.5041 — explicit self-managed market exposure read on `service_read` pool (off shared `appDb`). */
 	readMakerMarketExposure?(args: {
 		billing_account_id: string;

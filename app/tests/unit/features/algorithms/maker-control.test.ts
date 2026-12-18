@@ -2593,7 +2593,7 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			rt.setObserver(async () => ({
 				enable,
 				disable,
-				stop: vi.fn(),
+				stop: vi.fn(async () => {}),
 				recovery: { revision: 1, venue: "live", markets: () => retained },
 			}));
 			await vi.advanceTimersByTimeAsync(1100);
