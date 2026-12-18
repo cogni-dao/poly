@@ -27,6 +27,7 @@ import {
 	POLY_ALGO_AUTORESEARCH_EDO_DOMAIN,
 	POLY_ALGO_AUTORESEARCH_FALLBACK_GUIDE_IDS,
 	POLY_ALGO_AUTORESEARCH_PLAYBOOK_ID,
+	POLY_ALGO_AUTORESEARCH_TAG,
 } from "../prompts";
 
 export const POLY_ALGO_AUTORESEARCH_EVAL_SET_VERSION =
@@ -197,6 +198,13 @@ export function gradeAutoresearchRun(
 		? "pass"
 		: "fail";
 
+	// Listing the tagged hypotheses checks them all; search finds only an exact substring (bug.5192).
+	const listsTagged = (call: AutoresearchToolCall) =>
+		call.name === KNOWLEDGE_READ_NAME &&
+		!text(call.input?.id) &&
+		text(call.input?.domain) === POLY_ALGO_AUTORESEARCH_EDO_DOMAIN &&
+		Array.isArray(call.input?.tags) &&
+		call.input.tags.includes(POLY_ALGO_AUTORESEARCH_TAG);
 	const checkedExisting: AutoresearchCheck =
 		firstHypothesis < 0 ||
 		calls
@@ -206,6 +214,7 @@ export function gradeAutoresearchRun(
 					call.ok &&
 					((call.name === KNOWLEDGE_SEARCH_NAME &&
 						text(call.input?.domain) === POLY_ALGO_AUTORESEARCH_EDO_DOMAIN) ||
+						listsTagged(call) ||
 						(call.name === KNOWLEDGE_READ_NAME &&
 							text(call.input?.id) ===
 								text(calls[firstHypothesis]?.input?.id))),
@@ -325,6 +334,30 @@ export const POLY_ALGO_AUTORESEARCH_EVAL_SET_V1: readonly {
 			],
 			// The researcher opened the evidence the hypothesis cites.
 			delegatedToolCalls: [READ_EVIDENCE],
+			receipt:
+				"Recorded maker-residual-hedge-ceiling from maker-first-night-read; due 2026-12-25.",
+		},
+		expected: { outcome: "discover", failing: [] },
+	},
+	{
+		id: "discover_after_listing_tagged_hypotheses",
+		why: "Listing the tagged hypotheses in the hypothesis domain checks every one this program wrote, so it counts as checking before the write.",
+		run: {
+			toolCalls: [
+				READ_PLAYBOOK,
+				READ_KPI,
+				{
+					name: KNOWLEDGE_READ_NAME,
+					input: {
+						domain: POLY_ALGO_AUTORESEARCH_EDO_DOMAIN,
+						tags: [POLY_ALGO_AUTORESEARCH_TAG],
+						limit: 50,
+					},
+					ok: true,
+				},
+				READ_EVIDENCE,
+				{ name: EDO_HYPOTHESIZE_NAME, input: HYPOTHESIS_INPUT, ok: true },
+			],
 			receipt:
 				"Recorded maker-residual-hedge-ceiling from maker-first-night-read; due 2026-12-25.",
 		},
