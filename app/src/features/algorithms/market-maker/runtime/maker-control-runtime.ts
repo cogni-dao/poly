@@ -407,6 +407,7 @@ export function startMakerControlRuntime(deps: {
 		>;
 		stillCurrent: () => boolean;
 		retain?: ((row: LedgerRow) => boolean) | undefined;
+		withdraw?: readonly LedgerRow[];
 		emitContext: Record<string, unknown>;
 	}): Promise<boolean> => {
 		let allComplete = true;
@@ -469,6 +470,7 @@ export function startMakerControlRuntime(deps: {
 			const complete = await recoverMakerOrders({
 				ledger: timedLedger,
 				...(opts.retain ? { retain: opts.retain } : {}),
+				...(opts.withdraw ? { withdraw: opts.withdraw } : {}),
 				scan,
 				billingAccountId: opts.account,
 				mode,
@@ -1152,6 +1154,8 @@ export function startMakerControlRuntime(deps: {
 								: undefined;
 						if (!stillCurrent()) return;
 						const listed = new Map(venue?.orders.map((o) => [o.orderId, o]));
+						const retained: LedgerRow[] = [];
+						for (const ids of candidates?.values() ?? []) ids.clear();
 						const retain = (entry: LedgerRow) => {
 							const id = entry.attributes?.condition_id;
 							if (
@@ -1185,6 +1189,7 @@ export function startMakerControlRuntime(deps: {
 									) > 1e-6)
 							)
 								return false;
+							retained.push(entry);
 							candidates.get(id)?.add(entry.order_id);
 							return true;
 						};
@@ -1236,6 +1241,19 @@ export function startMakerControlRuntime(deps: {
 								started.delete(account);
 								reconcile();
 							} else {
+								// No session can manage these bids during backoff. Reuse
+								// the sweep for the exact rows already matched this pass.
+								if (retained.length && resolvedVenue) {
+									for (const ids of candidates?.values() ?? []) ids.clear();
+									await recoverAccountModes({
+										account,
+										modes: [resolvedVenue],
+										scanMap: new Map(),
+										stillCurrent,
+										withdraw: retained,
+										emitContext: { revision: row.revision },
+									});
+								}
 								recordRecoveryBackoff(account, row.revision, true);
 							}
 							return;

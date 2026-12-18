@@ -1772,6 +1772,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				// Join any read started before the settlement, then fetch new inventory.
 				await ticking;
 				if (!(await readAccount())) throw new Error("inventory_unavailable");
+				// This snapshot includes every settled receipt. Replaying a
+				// cumulative fill as a new session delta would restart its pause.
+				if (deps.refreshAccount) fills.clear();
 			}
 		}
 		owned = adopted;

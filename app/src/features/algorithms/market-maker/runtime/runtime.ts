@@ -264,6 +264,9 @@ export function createMarketMakerRuntime(
 	let reading: Promise<void> | null = null;
 	const isV1 = deps.assignment.config.engineVersion === "v1";
 	let baselineExposureKnown = false;
+	// Until the first evaluation, every recovery read (including the one
+	// after settlement) is part of the durable inventory baseline.
+	let hydrating = deps.recovering === true;
 	let prevExposureShares = new Map<string, number>();
 	const seenFillSharesByOrder = new Map<string, number>();
 	const preBaselineFillsByOrder = new Map<
@@ -319,7 +322,7 @@ export function createMarketMakerRuntime(
 		const work = (async () => {
 			const rows = await deps.readMarketExposure();
 			const nextShares = sumOwnSharesByToken(rows);
-			if (baselineExposureKnown) {
+			if (baselineExposureKnown && !hydrating) {
 				for (const [tokenId, shares] of nextShares) {
 					const ledgerIncrease = Math.max(
 						0,
@@ -353,7 +356,7 @@ export function createMarketMakerRuntime(
 					}
 				}
 			} else {
-				if (deps.recovering)
+				if (hydrating)
 					for (const row of rows) {
 						if (row.target_id !== deps.targetId || !(row.executed_shares > 0))
 							continue;
@@ -587,6 +590,7 @@ export function createMarketMakerRuntime(
 		plannerInput: MarketMakerInput;
 		facts: MarketMakerMarketFacts | null;
 	} {
+		hydrating = false;
 		recordOwnFills(input.ownFills ?? []);
 		reconcileOrderMetadata(input.ownOrders, pruneOrderMeta);
 		const mergedRows =
