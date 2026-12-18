@@ -44,9 +44,18 @@ function readErrorCode(message: string | undefined): string {
 }
 
 function cancelReasonCode(reason: string): string {
-	return /not found|can't be found|cannot be found|matched|already/i.test(reason)
-		? "not_found_or_matched"
-		: "other";
+	// The venue's not-found text is itself ambiguous between gone and matched.
+	if (/not found|can't be found|cannot be found/i.test(reason))
+		return "not_found_or_matched";
+	if (/matched/i.test(reason)) return "matched";
+	if (/already/i.test(reason)) return "already_terminal";
+	return "other";
+}
+
+/** Stable code for a thrown recovery error; internal maker_* codes pass through. */
+export function recoveryErrorCode(err: unknown): string {
+	const message = err instanceof Error ? err.message : String(err);
+	return /^maker_[a-z_]+$/.test(message) ? message : readErrorCode(message);
 }
 
 const UNRESOLVED_PHASES = new Set([
@@ -82,13 +91,37 @@ export async function recoverMakerOrders(deps: {
 	) => Promise<OrderTradeFills>;
 	report: (fields: Record<string, unknown>) => void;
 }): Promise<boolean> {
-	if (!deps.ledger.listMakerRecoveryPage)
-		throw new Error("maker_recovery_unavailable");
 	let unresolved = 0;
+	let rowCount = 0;
 	const report = (fields: Record<string, unknown>) => {
 		if (UNRESOLVED_PHASES.has(String(fields.phase))) unresolved++;
 		deps.report(fields);
 	};
+	try {
+		return await recoverPage(deps, report, () => unresolved, (rows) => {
+			rowCount = rows;
+		});
+	} catch (err) {
+		// A thrown pass still ends in exactly one terminal event.
+		report({
+			phase: "recovery_pass",
+			outcome: "error",
+			rows: rowCount,
+			unresolved,
+			error_code: recoveryErrorCode(err),
+		});
+		throw err;
+	}
+}
+
+async function recoverPage(
+	deps: Parameters<typeof recoverMakerOrders>[0],
+	report: (fields: Record<string, unknown>) => void,
+	unresolved: () => number,
+	onRows: (rows: number) => void,
+): Promise<boolean> {
+	if (!deps.ledger.listMakerRecoveryPage)
+		throw new Error("maker_recovery_unavailable");
 	const scan = deps.scan ?? { complete: true };
 	let after = scan.after;
 	let complete = scan.complete;
@@ -202,6 +235,7 @@ export async function recoverMakerOrders(deps: {
 				...(scan.proof ? { proof: true } : {}),
 				...(after ? { after, afterHasOrderId: scan.afterHasOrderId } : {}),
 			}));
+		onRows(rows.length);
 		let next = 0;
 		await Promise.all(
 			Array.from({ length: Math.min(4, rows.length) }, async () => {
@@ -231,8 +265,12 @@ export async function recoverMakerOrders(deps: {
 							typeof ack.observed_at === "string";
 						let outcome: CancelOrderOutcome | null = null;
 						if (!cancelProven) {
-							outcome = await deps.cancel(row.order_id).catch(() => {
-								report({ phase: "cancel_failed", order_id: row.order_id });
+							outcome = await deps.cancel(row.order_id).catch((err) => {
+								report({
+									phase: "cancel_failed",
+									order_id: row.order_id,
+									error_code: recoveryErrorCode(err),
+								});
 								return null;
 							});
 							if (outcome?.status === "canceled") {
@@ -373,9 +411,13 @@ export async function recoverMakerOrders(deps: {
 							reason: "quote_session_stopped",
 							hot: true,
 						});
-					} catch {
+					} catch (err) {
 						complete = false;
-						report({ phase: "recovery_failed", order_id: row.order_id });
+						report({
+							phase: "recovery_failed",
+							order_id: row.order_id,
+							error_code: recoveryErrorCode(err),
+						});
 					}
 				}
 			}),
@@ -386,7 +428,7 @@ export async function recoverMakerOrders(deps: {
 				phase: "recovery_pass",
 				outcome: done ? "complete" : "incomplete",
 				rows: rows.length,
-				unresolved,
+				unresolved: unresolved(),
 			});
 			return done;
 		};

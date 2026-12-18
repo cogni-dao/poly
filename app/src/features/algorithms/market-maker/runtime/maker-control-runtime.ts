@@ -25,7 +25,10 @@ import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 import type { MarketMakerSlateSnapshot } from "./lane/slate";
 import { createMakerControlFence } from "./maker-control";
 import { MAKER_CONTROL_READ_TIMEOUT_MS } from "./maker-control-store";
-import { recoverMakerOrders } from "./maker-stop-recovery";
+import {
+	recoverMakerOrders,
+	recoveryErrorCode,
+} from "./maker-stop-recovery";
 
 export type MakerRuntimeControl = {
 	billingAccountId: string;
@@ -924,13 +927,14 @@ export function startMakerControlRuntime(deps: {
 							active() && !controlsByAccount.has(item.billingAccountId),
 						emitContext: { phase: "orphan_recovery" },
 					})
-						.catch(() => {
+						.catch((error: unknown) => {
 							deps.emit(
 								{
 									event: EVENT_NAMES.POLY_MAKER_CONTROL,
 									billing_account_id: item.billingAccountId,
 									mode: item.mode,
 									phase: "orphan_recovery_failed",
+									error_code: recoveryErrorCode(error),
 								},
 								"maker orphan recovery failed",
 							);
@@ -1080,13 +1084,14 @@ export function startMakerControlRuntime(deps: {
 									snapshot.observedAt = performance.now();
 									snapshot.status = status;
 								})
-								.catch(() =>
+								.catch((error: unknown) =>
 									deps.emit(
 										{
 											event: EVENT_NAMES.POLY_MAKER_CONTROL,
 											billing_account_id: account,
 											revision: row.revision,
 											phase: "recovery_failed",
+											error_code: recoveryErrorCode(error),
 										},
 										"maker recovery failed",
 									),
@@ -1161,7 +1166,7 @@ export function startMakerControlRuntime(deps: {
 						let venueUnread = false;
 						const venue =
 							candidates?.size && resolvedVenue === "live"
-								? await deps.readVenue?.(account).catch(() => {
+								? await deps.readVenue?.(account).catch((error: unknown) => {
 										venueUnread = true;
 										deps.emit(
 											{
@@ -1169,6 +1174,7 @@ export function startMakerControlRuntime(deps: {
 												billing_account_id: account,
 												revision: row.revision,
 												phase: "venue_read_failed",
+												error_code: recoveryErrorCode(error),
 											},
 											"maker venue read failed",
 										);
@@ -1334,7 +1340,7 @@ export function startMakerControlRuntime(deps: {
 									: "STOPPING";
 						}
 					})()
-						.catch(() => {
+						.catch((error: unknown) => {
 							recordRecoveryBackoff(account, row.revision, row.desiredEnabled);
 							deps.emit(
 								{
@@ -1342,6 +1348,7 @@ export function startMakerControlRuntime(deps: {
 									billing_account_id: account,
 									revision: row.revision,
 									phase: "recovery_failed",
+									error_code: recoveryErrorCode(error),
 								},
 								"maker recovery failed",
 							);
