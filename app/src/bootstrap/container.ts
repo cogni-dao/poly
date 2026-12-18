@@ -3235,14 +3235,20 @@ function createContainer(): Container {
 							captureExecution: () => controlRuntime.capture(billingAccountId),
 							lossStops: {
 								initial: control.lossStop ?? null,
-								change: (previous, next) =>
-									controlStore.changeLossStop(
-										controlRuntime.currentControl(control),
-										previous,
-										next,
-										epoch,
-										revision,
-									),
+								change: async (previous, next) => {
+									const row = controlRuntime.currentControl(
+										control,
+										next === null,
+									);
+									if (row)
+										await controlStore.changeLossStop(
+											row,
+											previous,
+											next,
+											epoch,
+											revision,
+										);
+								},
 							},
 							// task.1791071081 — the ranked universe, with truncation reported.
 							listUniverse: (window) =>

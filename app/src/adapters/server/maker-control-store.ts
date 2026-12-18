@@ -150,7 +150,6 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			leaderEpoch: number,
 			buildSha: string,
 		) {
-			const started = performance.now();
 			// Include both sides of the transition. A timed-out caller may only
 			// rejoin its own write while the database resolves the transaction.
 			const key = JSON.stringify([
@@ -162,16 +161,10 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 				previous,
 				next,
 			]);
-			await runBoundedOperation(key, () =>
-				db.transaction(async (tx) => {
-					// Reject queued work after a busy writer recovers. No external
-					// calls or retry sleeps while holding the service connection.
-					if (performance.now() - started >= MAKER_CONTROL_READ_TIMEOUT_MS)
-						throw new Error("maker_loss_stop_timeout");
-					await tx.execute(sql`set local lock_timeout = '1s'`);
-					await tx.execute(sql`set local statement_timeout = '2500ms'`);
-					const rows =
-						await tx.execute(sql`insert into poly_algorithm_observations as o
+			const rows = await runBoundedOperation(
+				key,
+				() =>
+					db.$client`insert into poly_algorithm_observations as o
         (billing_account_id,environment,algorithm_id,observed_revision,leader_epoch,build_sha,stop_status,observed_at,
          halt_reason,halt_revision,halt_risk_start_ms,halt_loss_budget_usd,halt_night_start_ms,halt_night_loss_stop_usd)
         select billing_account_id,environment,algorithm_id,revision,${leaderEpoch},${buildSha},'UNCONFIRMED',now(),
@@ -180,7 +173,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
         from poly_algorithm_controls
         where billing_account_id=${control.billingAccountId} and environment=${control.environment}
           and algorithm_id=${control.algorithmId} and revision=${control.revision}
-        for share
+        for share nowait
         on conflict (billing_account_id,environment,algorithm_id) do update set
           halt_reason=excluded.halt_reason, halt_revision=excluded.halt_revision,
           halt_risk_start_ms=excluded.halt_risk_start_ms, halt_loss_budget_usd=excluded.halt_loss_budget_usd,
@@ -189,22 +182,26 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
           and (o.halt_reason,o.halt_risk_start_ms,o.halt_loss_budget_usd,o.halt_night_start_ms,o.halt_night_loss_stop_usd)
           is not distinct from (${previous?.reason ?? null}::text,${previous?.riskStartMs ?? null}::bigint,
             ${previous?.lossBudgetUsd ?? null}::float8,${previous?.nightStartMs ?? null}::bigint,${previous?.nightLossStopUsd ?? null}::float8)
-        returning 1`);
-					if (rows.length) return;
-					// A lost acknowledgment can make an exact retry fail the prior-value
-					// comparison. Verify on the writer, without issuing a second update.
-					const confirmed =
-						await tx.execute(sql`select 1 from poly_algorithm_controls c
+        returning 1` as unknown as PendingOperation<unknown[]>,
+			);
+			if (rows.length) return;
+			// A lost acknowledgment can make an exact retry fail the prior-value
+			// comparison. Verify the durable receipt without issuing a second update.
+			const confirmed = await runBoundedOperation(
+				`verify:${key}`,
+				() =>
+					readDb.$client`select 1 from poly_algorithm_controls c
           join poly_algorithm_observations o using (billing_account_id,environment,algorithm_id)
           where c.billing_account_id=${control.billingAccountId} and c.environment=${control.environment}
             and c.algorithm_id=${control.algorithmId} and c.revision=${control.revision}
             and o.observed_revision <= c.revision and o.halt_revision = c.revision
             and (o.halt_reason,o.halt_risk_start_ms,o.halt_loss_budget_usd,o.halt_night_start_ms,o.halt_night_loss_stop_usd)
             is not distinct from (${next?.reason ?? null}::text,${next?.riskStartMs ?? null}::bigint,
-              ${next?.lossBudgetUsd ?? null}::float8,${next?.nightStartMs ?? null}::bigint,${next?.nightLossStopUsd ?? null}::float8)`);
-					if (!confirmed.length) throw new Error("maker_loss_stop_fenced");
-				}),
+              ${next?.lossBudgetUsd ?? null}::float8,${next?.nightStartMs ?? null}::bigint,${next?.nightLossStopUsd ?? null}::float8)` as unknown as PendingOperation<
+						unknown[]
+					>,
 			);
+			if (!confirmed.length) throw new Error("maker_loss_stop_fenced");
 		},
 		async setObservation(
 			key: MakerControlKey,

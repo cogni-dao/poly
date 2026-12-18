@@ -1918,6 +1918,7 @@ describe("leader maker control runtime", () => {
 				},
 				stop: async () => {
 					events.push(`stop:r${control.revision}`);
+					if (events.length === 4) throw new Error("stop write failed");
 				},
 			};
 		});
@@ -1948,10 +1949,15 @@ describe("leader maker control runtime", () => {
 			row.revision = 4;
 			row.config = { ...VALID_POLICY, maxMarkets: 3 };
 			await vi.advanceTimersByTimeAsync(1000);
+			expect(events.at(-1)).toBe("stop:r1");
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(events.at(-1)).toBe("stop:r1");
+			await vi.advanceTimersByTimeAsync(1000);
 			expect(events).toEqual([
 				"boot:r1",
 				"enable:r1",
 				"disable:r1",
+				"stop:r1",
 				"stop:r1",
 				"boot:r4",
 			]);

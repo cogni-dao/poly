@@ -674,19 +674,47 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 	}, 60_000);
 
 	it("preserves an existing spent row and forced RLS, rejecting drift on migration replay", async () => {
-		await fixture(fullTemplate, async ({ app, service }) => {
+		await fixture(through92Template, async ({ app, service }) => {
+			const prior = await truncatedChain(127);
+			try {
+				await migrate(drizzle(app), { migrationsFolder: prior });
+			} finally {
+				await rm(prior, { recursive: true, force: true });
+			}
 			const ddl = await readFile(
 				path.join(migrations, "0127_maker_recovery.sql"),
 				"utf8",
 			);
+			await app.unsafe(
+				await readFile(
+					path.join(import.meta.dirname, "maker-legacy.sql"),
+					"utf8",
+				),
+			);
+			const owner = randomUUID(),
+				account = randomUUID();
+			await service`insert into users(id, name) values (${owner},'owner')`;
+			await service`insert into billing_accounts(id, owner_user_id, balance_credits) values (${account},${owner},0)`;
+			await service`insert into agent_roles(principal_user_id,scope,approved_by,granted_at,resource,account_id)
+				values (${NODE_AI},'account:read',${owner},now(),'account',${account})`;
 			await service`insert into poly_maker_runtime_state (billing_account_id,environment,algorithm_id,
 				condition_id,control_revision,config_hash,planner_digest,phase,expires_at)
-				values ('other','local','maker','game',1,'config','planner','spent',now()+interval '1 hour')`;
-			await app.unsafe(ddl);
-			expect(await service`select phase from poly_maker_runtime_state`).toEqual(
-				[{ phase: "spent" }],
-			);
-			expect(await app`select phase from poly_maker_runtime_state`).toEqual([]);
+				values (${account},'local','maker','game',1,'config','planner','spent',now()+interval '1 hour')`;
+			await service`insert into poly_algorithm_observations(billing_account_id,environment,algorithm_id,
+				observed_revision,stop_status,observed_at,leader_epoch,build_sha,halt_reason,halt_night_loss_stop_usd)
+				values (${account},'local','maker',1,'STOPPED',now(),1,'old','night_loss_stop',10)`;
+			await migrate(drizzle(app), { migrationsFolder: migrations });
+			expect(
+				await service`select halt_night_loss_stop_usd from poly_algorithm_observations`,
+			).toEqual([{ halt_night_loss_stop_usd: 10 }]);
+			const visible = (user: string) =>
+				app.begin(async (tx) => {
+					await tx`select set_config('app.current_user_id', ${user}, true)`;
+					return tx`select phase from poly_maker_runtime_state`;
+				});
+			expect(await visible(owner)).toEqual([{ phase: "spent" }]);
+			expect(await visible(NODE_AI)).toEqual([{ phase: "spent" }]);
+			expect(await visible(randomUUID())).toEqual([]);
 			await app`alter table poly_maker_runtime_state alter column updated_at drop default`;
 			await expect(app.unsafe(ddl)).rejects.toThrow(
 				"incompatible maker recovery schema",

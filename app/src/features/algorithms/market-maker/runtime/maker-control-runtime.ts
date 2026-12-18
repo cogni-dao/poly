@@ -277,6 +277,11 @@ export function startMakerControlRuntime(deps: {
 	>();
 	const busy = new Set<string>();
 	const observerBusy = new Set<string>();
+	// A replacement may boot only from a poll begun after the previous
+	// observer finished its writes. Retry a rejected drain on the next poll.
+	const retiring = new Map<string, MakerObserverHandle>();
+	const refreshAfter = new Map<string, number>();
+	let pollId = 0;
 	const recovering = new Map<string, number>();
 	const orphanRecovering = new Set<string>();
 	const acknowledging = new Set<string>();
@@ -583,6 +588,7 @@ export function startMakerControlRuntime(deps: {
 			...controlsByAccount.keys(),
 			...stops.keys(),
 			...observers.keys(),
+			...retiring.keys(),
 		]);
 		for (const account of accounts) {
 			const row = controlsByAccount.get(account);
@@ -669,18 +675,25 @@ export function startMakerControlRuntime(deps: {
 			}
 			if (
 				observeBoot &&
-				existingObserver &&
-				(!active() || observerPolicyChanged) &&
+				(retiring.has(account) ||
+					(existingObserver && (!active() || observerPolicyChanged))) &&
 				!stops.has(account) &&
 				!busy.has(account) &&
 				!observerBusy.has(account)
 			) {
+				const draining = retiring.get(account) ?? existingObserver?.handle;
+				if (!draining) continue;
+				retiring.set(account, draining);
 				observers.delete(account);
 				latestSlates.delete(account);
 				persistedSlates.delete(account);
 				observerBusy.add(account);
-				void existingObserver.handle
+				void draining
 					.stop()
+					.then(() => {
+						retiring.delete(account);
+						refreshAfter.set(account, pollId);
+					})
 					.catch(() => {
 						deps.emit(
 							{
@@ -693,7 +706,6 @@ export function startMakerControlRuntime(deps: {
 					})
 					.finally(() => {
 						observerBusy.delete(account);
-						reconcile();
 					});
 				continue;
 			}
@@ -703,6 +715,8 @@ export function startMakerControlRuntime(deps: {
 				row &&
 				desiredKey &&
 				!observers.has(account) &&
+				!retiring.has(account) &&
+				!refreshAfter.has(account) &&
 				!observerBusy.has(account) &&
 				!busy.has(account)
 			) {
@@ -739,8 +753,10 @@ export function startMakerControlRuntime(deps: {
 									riskStart: currentRow.riskStart.toISOString(),
 								})
 							: null;
-						if (!active() || currentKey !== desiredKey) {
-							await handle.stop().catch(() => {});
+						if (!active()) {
+							await handle.stop();
+						} else if (currentKey !== desiredKey) {
+							retiring.set(account, handle);
 						} else {
 							observers.set(account, { policyKey: desiredKey, handle });
 						}
@@ -894,6 +910,7 @@ export function startMakerControlRuntime(deps: {
 		reconcile();
 		if (reading || !active()) return;
 		reading = true;
+		const thisPoll = ++pollId;
 		const readStarted = performance.now();
 		void deps.store
 			.listMakerControls(deps.environment)
@@ -911,6 +928,8 @@ export function startMakerControlRuntime(deps: {
 					return;
 				lastFreshReadAtMs = readStarted;
 				graceWarnLogged.clear();
+				for (const [account, after] of refreshAfter)
+					if (thisPoll > after) refreshAfter.delete(account);
 				controlsByAccount.clear();
 				fence.clear();
 				for (const row of rows) {
@@ -1151,17 +1170,18 @@ export function startMakerControlRuntime(deps: {
 	poll();
 	const timer = setInterval(poll, 1_000);
 	return {
-		/** A retained observer can span an Off/On transition but not a policy change. */
-		currentControl(boot: MakerRuntimeControl) {
+		/** A retiring lane can preserve its original threshold under a newer
+		 * revision. Only a fresh assessment of that policy may clear it. */
+		currentControl(boot: MakerRuntimeControl, clearing: boolean) {
 			const row = controlsByAccount.get(boot.billingAccountId);
-			if (
-				!active() ||
-				!row ||
-				row.algorithmId !== boot.algorithmId ||
-				row.riskStart.getTime() !== boot.riskStart.getTime() ||
-				canonicalPolicyKey(row.config) !== canonicalPolicyKey(boot.config)
-			)
+			if (!deps.current() || !row || row.algorithmId !== boot.algorithmId)
 				throw new Error("maker_policy_changed");
+			if (
+				clearing &&
+				(row.riskStart.getTime() !== boot.riskStart.getTime() ||
+					canonicalPolicyKey(row.config) !== canonicalPolicyKey(boot.config))
+			)
+				return null;
 			return row;
 		},
 		capture(account: string): (() => boolean) | null {
@@ -1240,11 +1260,12 @@ export function startMakerControlRuntime(deps: {
 			);
 			stops.clear();
 			graceWarnLogged.clear();
-			await Promise.all(
-				[...observers.values()].map((entry) =>
-					entry.handle.stop().catch(() => {}),
-				),
-			);
+			const drained = await Promise.allSettled([
+				...[...observers.values()].map((entry) => entry.handle.stop()),
+				...[...retiring.values()].map((handle) => handle.stop()),
+			]);
+			const failed = drained.find((result) => result.status === "rejected");
+			if (failed) throw failed.reason;
 			observers.clear();
 		},
 	};

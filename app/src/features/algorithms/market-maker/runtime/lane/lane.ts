@@ -1194,10 +1194,19 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	// before reassessing, even when the next mark would look healthy.
 	let persisted = deps.lossStops?.initial ?? null;
 	let sticky = persisted;
+	let saving: Promise<void> | undefined;
 	async function flushLossStop() {
+		if (saving) return saving;
 		if (persisted === sticky) return;
-		await deps.lossStops?.change(persisted, sticky);
-		persisted = sticky;
+		const next = sticky;
+		saving = Promise.resolve(deps.lossStops?.change(persisted, next))
+			.then(() => {
+				persisted = next;
+			})
+			.finally(() => {
+				saving = undefined;
+			});
+		return saving;
 	}
 	/** The current halt, if any, and the night it began in. */
 	let halt: {
@@ -2544,12 +2553,16 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (timer) cancel(timer);
 				// Every session gets its stop even when another one rejects.
 				const results = await Promise.allSettled([
+					flushLossStop(),
 					...finishing,
 					...[...sessions.values()].map((session) => stopSession(session)),
 				]);
 				const failed = results.find((result) => result.status === "rejected");
 				if (failed) throw failed.reason;
-			})();
+			})().catch((error) => {
+				stopping = null;
+				throw error;
+			});
 			return stopping;
 		},
 	};

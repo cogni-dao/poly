@@ -1967,6 +1967,34 @@ describe("market-maker slate (task.1791071066)", () => {
 			};
 		}
 
+		it("waits for the pending loss stop on shutdown without submitting it twice", async () => {
+			const r = riskState();
+			r.reading.nightLossUsd = 31;
+			let release!: () => void;
+			const change = vi.fn(
+				() =>
+					new Promise<void>((done) => {
+						release = done;
+					}),
+			);
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				risk: LIMITS,
+				readRisk: r.readRisk,
+				lossStops: { initial: null, change },
+			});
+			await h.prepare();
+			const finished = vi.fn();
+			const stopped = h.lane.stop().then(finished);
+			await tick();
+			expect(finished).not.toHaveBeenCalled();
+			expect(change).toHaveBeenCalledTimes(1);
+			release();
+			await stopped;
+			expect(finished).toHaveBeenCalledOnce();
+		});
+
 		it("keeps the stop on restart even after three unreadable ticks and retries a failed re-trip", async () => {
 			const r = riskState();
 			const initial = assessMakerLossStop(
