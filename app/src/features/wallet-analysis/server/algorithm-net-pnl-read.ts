@@ -137,7 +137,7 @@ export function algorithmNetPnlSelect(args: {
 	lookbackStart: string;
 	/**
 	 * Paper arm metrics (task.1791071148): also return settled net per condition, the
-	 * lineage and placed config hashes, and the placed conditions. Needs `mode`.
+	 * cohort-pin and placed config hashes, and the placed conditions. Needs `mode`.
 	 */
 	armMetrics?: boolean | undefined;
 }): SQL {
@@ -146,12 +146,14 @@ export function algorithmNetPnlSelect(args: {
 	const start = sql`${args.windowStart}::timestamptz`;
 	const end = sql`${args.windowEnd}::timestamptz`;
 	const lookback = sql`${args.lookbackStart}::timestamptz`;
-	// COHORT_PIN: the arm's config pin covers the rows that make the cohort, i.e. fills on
-	// markets resolved in the window plus orders in the window. Lookback fills on other
-	// markets exist only to price older legs, so an old config there never refuses.
-	const cohortPinRows = sql`(SELECT config_hash FROM f
-                WHERE condition_id IN (SELECT condition_id FROM settled)
-                UNION ALL SELECT config_hash FROM orders) pin`;
+	// COHORT_PIN: the arm's config pin covers the rows of the cohort markets (resolved in the
+	// window): their fills since `lookback_start` and their orders in the window. Rows on other
+	// markets feed open cost or nothing, so an old config there never refuses. A row with no
+	// market id cannot be placed outside the cohort, so it stays in the pin (fail closed).
+	const inCohort = sql`(condition_id IS NULL OR condition_id = ''
+                OR condition_id IN (SELECT condition_id FROM settled))`;
+	const cohortPinRows = sql`(SELECT config_hash FROM f WHERE ${inCohort}
+                UNION ALL SELECT config_hash FROM orders WHERE ${inCohort}) pin`;
 	return sql`
 		WITH f AS (
 			SELECT

@@ -306,6 +306,21 @@ describe("paper arm metrics on owner grants (task.1791071148)", () => {
 				configHash: CFG_OLD,
 			}),
 		);
+		// OLD: a canceled requote in the window under another hash, on market 8, which is not a
+		// cohort market (no outcome). It feeds neither (a) nor (e).
+		fills.push({
+			...fill({
+				arm: OLD,
+				market: 8,
+				side: 1,
+				price: "0.40",
+				shares: "0",
+				fees: "0",
+				agoMs: DAY,
+				configHash: CFG_OLD,
+			}),
+			status: "canceled",
+		});
 		// OLD: an older fill (inside the 30-day lookback) under another hash, on market 9,
 		// which resolved before the window. It prices nothing in the cohort.
 		fills.push(
@@ -387,6 +402,7 @@ describe("paper arm metrics on owner grants (task.1791071148)", () => {
 			placed(R, CFG_R),
 			skipped(R, CFG_R, "spread_too_wide"),
 			placed(OLD, CFG),
+			placed(MIX, CFG),
 			placed(NOGRANT, CFG),
 			// Pin limit 1: a new leader adopting resting orders writes a skipped row; another digest
 			// on a skipped row is not a placed plan, so the version pin does not see it.
@@ -549,8 +565,9 @@ describe("paper arm metrics on owner grants (task.1791071148)", () => {
 			/^detail=version_unproven:digests=2,without_digest=0:arm=arm-p$/,
 		);
 
-		// COHORT_PIN: OLD's other-hash fill sits on a market resolved before the window, so the
-		// pin holds: 3 × 5.99 + 3.98 = 21.95 over 4 markets.
+		// COHORT_PIN: OLD's other-hash fill sits on a market resolved before the window and its
+		// other-hash requote on a market outside the cohort, so the pin holds:
+		// 3 × 5.99 + 3.98 = 21.95 over 4 markets.
 		const outside = await compute({
 			output: "arm_net",
 			arm_alias: "arm-old",
