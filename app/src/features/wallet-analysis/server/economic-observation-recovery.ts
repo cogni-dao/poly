@@ -795,6 +795,27 @@ export async function recoverEconomicObservations(input: {
     balances,
   });
   input.signal?.throwIfAborted();
+  const logAttempt = (reasons: string[]) =>
+    input.logger.info(
+      {
+        event: EVENT_NAMES.POLY_ECONOMIC_OBSERVATION_RECOVERY,
+        wallet: candidate.wallet_address,
+        condition_id: candidate.condition_id,
+        tokens: observations.length,
+        complete: observations.filter((row) => row.coverage === "complete").length,
+        data_requests: closed.requestCount + native.requestCount,
+        rpc_requests_max: rpcRequestsMax,
+        // Why the condition stayed partial; prod proof reads this.
+        reasons,
+      },
+      "bounded economic history observed",
+    );
+  // No CLOSED row and no traded token: nothing to publish. The attempt row
+  // above already spaces the retry; an empty VALUES list is invalid SQL.
+  if (observations.length === 0) {
+    logAttempt(["no_history"]);
+    return;
+  }
   if (observations.length > ECONOMIC_RECOVERY_BUDGET.tokens) return;
   const values = observations.map((observation) => {
     const raw = JSON.stringify({ economicObservationV1: observation });
@@ -825,18 +846,5 @@ export async function recoverEconomicObservations(input: {
       FROM facts WHERE p.trader_wallet_id = facts.wallet_id AND lower(p.condition_id) = facts.condition_id AND p.token_id = facts.token_id
         AND COALESCE(p.raw->'economicObservationV1'->>'fetchedAt','') <= facts.raw->'economicObservationV1'->>'fetchedAt'
   `);
-  input.logger.info(
-    {
-      event: EVENT_NAMES.POLY_ECONOMIC_OBSERVATION_RECOVERY,
-      wallet: candidate.wallet_address,
-      condition_id: candidate.condition_id,
-      tokens: observations.length,
-      complete: observations.filter((row) => row.coverage === "complete").length,
-      data_requests: closed.requestCount + native.requestCount,
-      rpc_requests_max: rpcRequestsMax,
-      // Why the condition stayed partial; prod proof reads this.
-      reasons: [...new Set(observations.flatMap((row) => row.reasons))],
-    },
-    "bounded economic history observed",
-  );
+  logAttempt([...new Set(observations.flatMap((row) => row.reasons))]);
 }

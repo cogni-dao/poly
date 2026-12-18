@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildEconomicObservations,
   createEconomicSettlementReader,
+  recoverEconomicObservations,
   verifyEconomicSettlement,
 } from "@/features/wallet-analysis/server/economic-observation-recovery";
 
@@ -552,14 +553,16 @@ describe("Protocol V2 AutoRedeemer settlement (bug.5195, real Gulin facts)", () 
 
   it("refuses a second redeem, a 4-decimal balance and a missing winner consensus", () => {
     const redeem = v2Activity.find((row) => row.type === "REDEEM")!;
-    for (const bad of [
-      { activity: [...v2Activity, { ...redeem, transaction_hash: `0x${"ab".repeat(32)}` }] },
+    const cases = [
+      [{ activity: [...v2Activity, { ...redeem, transaction_hash: `0x${"ab".repeat(32)}` }] }, v2Winner, "settlement_unverified"],
       // Data API total_size 18.8888 is not the chain quantity 18.888889.
-      { balances: new Map([...v2Source.balances, [v2Loser, 18_888_800n]]) },
-      { resolvedOutcomes: new Map([[v2Loser, "loser" as const]]) },
-    ]) {
+      [{ balances: new Map([...v2Source.balances, [v2Loser, 18_888_800n]]) }, v2Loser, "native_quantity_conflict"],
+      [{ resolvedOutcomes: new Map([[v2Loser, "loser" as const]]) }, v2Winner, "settlement_unverified"],
+    ] as const;
+    for (const [bad, tokenId, reason] of cases) {
       const rows = buildEconomicObservations({ ...v2Source, settlements: [v2Proof], ...bad });
       expect(rows.every((row) => row.coverage === "partial" && row.lifetimePnlUsdc === null)).toBe(true);
+      expect(rows.find((row) => row.tokenId === tokenId)?.reasons).toContain(reason);
     }
   });
 
@@ -607,5 +610,32 @@ describe("Protocol V2 AutoRedeemer settlement (bug.5195, real Gulin facts)", () 
     expect(calls).toEqual([{ to: "0x006f54f7f9a22e0000cc2ab60031000000ae9fef", method: "eth_call" }]);
     expect(await reader.readBalances({ walletAddress: v2Wallet, tokenIds: [v2Winner, winner.token_id] })).toBeNull();
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("recovery attempt with no history", () => {
+  it("records the attempt, logs no_history and publishes nothing for a resolved market with no rows", async () => {
+    const candidate = { wallet_id: "00000000-0000-4000-8000-000000000001", wallet_address: v2Wallet,
+      condition_id: v2Condition, token_id: v2Winner };
+    // Candidate select, attempt insert, outcome read; a fourth call would be the publish.
+    const execute = vi.fn().mockResolvedValueOnce([candidate]).mockResolvedValue([]);
+    const info = vi.fn();
+    const chain = { readSettlement: vi.fn(), readBalances: vi.fn() };
+    await recoverEconomicObservations({
+      db: { execute },
+      client: {
+        listUserPositionsV2Raw: vi.fn().mockResolvedValue({ positions: [], requestCount: 1 }),
+        listConditionActivityV2: vi.fn().mockResolvedValue({ activity: [], requestCount: 1 }),
+      } as never,
+      readSettlement: chain,
+      logger: { info } as never,
+      now: new Date(gulin.provenance.fetchedAt),
+    });
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(chain.readBalances).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "poly.economic_observation.recovery", tokens: 0, reasons: ["no_history"] }),
+      expect.any(String),
+    );
   });
 });

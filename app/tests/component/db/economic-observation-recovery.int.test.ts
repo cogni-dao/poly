@@ -288,8 +288,11 @@ describe("native economic observation persistence", () => {
     const address = `0x${suffix.replaceAll("-", "").padStart(40, "0")}`;
     const loserCond = `0x${`a${suffix.replaceAll("-", "")}`.slice(0, 64).padEnd(64, "0")}`;
     const exitCond = `0x${`b${suffix.replaceAll("-", "")}`.slice(0, 64).padEnd(64, "0")}`;
+    // Unresolved market: largest materiality, so only the terminal gate skips it.
+    const openCond = `0x${`c${suffix.replaceAll("-", "")}`.slice(0, 64).padEnd(64, "0")}`;
     const loserTok = "71001";
     const exitTok = "72001";
+    const openTok = "73001";
     const now = new Date("2026-10-16T12:00:00Z");
 
     await db.insert(users).values({ id: userId, name: "loser/exit recovery test" });
@@ -331,9 +334,11 @@ describe("native economic observation persistence", () => {
           tokenId: exitTok,
           outcome: "winner",
           payout: "1",
-          resolvedAt: new Date("2026-10-15T20:00:00Z"),
-          updatedAt: new Date("2026-10-15T20:05:00Z"),
+          // Newly terminal: resolved after the loser, so it is attempted first.
+          resolvedAt: new Date("2026-10-15T21:00:00Z"),
+          updatedAt: new Date("2026-10-15T21:05:00Z"),
         },
+        { conditionId: openCond, tokenId: openTok, outcome: "unknown", payout: null, resolvedAt: null },
       ]);
       await db.insert(polyCopyTradeFills).values([
         {
@@ -359,6 +364,18 @@ describe("native economic observation persistence", () => {
           status: "filled",
           mode: "live",
           attributes: { condition_id: exitCond, token_id: exitTok, size_usdc: "10" },
+        },
+        {
+          billingAccountId: account,
+          createdByUserId: userId,
+          targetId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          fillId: `open-${suffix}`,
+          clientOrderId: `open-${suffix}`,
+          marketId: `prediction-market:polymarket:${openCond}`,
+          observedAt: new Date("2026-10-15T12:00:00Z"),
+          status: "filled",
+          mode: "live",
+          attributes: { condition_id: openCond, token_id: openTok, size_usdc: "100" },
         },
       ]);
 
@@ -411,10 +428,20 @@ describe("native economic observation persistence", () => {
         logger: { info: vi.fn() } as unknown as LoggerPort,
         now,
       };
-      // Recover first (loser, $25 materiality) then second (full exit, $10 materiality)
+      // Newly terminal first (exit resolved 21:00) despite lower materiality;
+      // the unresolved $100 market is never attempted, so a third tick is idle.
+      await recoverEconomicObservations(recoverInput);
       await recoverEconomicObservations(recoverInput);
       await recoverEconomicObservations(recoverInput);
       expect(readSettlement).not.toHaveBeenCalled();
+      expect(
+        vi.mocked(client.listConditionActivityV2).mock.calls.map(([, opts]) => opts.conditionId),
+      ).toEqual([exitCond, loserCond]);
+      const openAttempts = await db
+        .select()
+        .from(polyTraderPositionSnapshots)
+        .where(eq(polyTraderPositionSnapshots.conditionId, openCond));
+      expect(openAttempts).toEqual([]);
 
       const projection = await readEconomicPositionProjection({
         db,
@@ -439,6 +466,7 @@ describe("native economic observation persistence", () => {
     } finally {
       await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, loserCond));
       await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, exitCond));
+      await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, openCond));
       await db.delete(polyCopyTradeFills).where(eq(polyCopyTradeFills.billingAccountId, account));
       await db.delete(polyTraderWallets).where(eq(polyTraderWallets.id, wallet.id));
       await db.delete(polyWalletConnections).where(eq(polyWalletConnections.billingAccountId, account));
