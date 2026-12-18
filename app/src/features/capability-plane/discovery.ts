@@ -112,6 +112,11 @@ const DISCOVERY_NAMES: Record<
 		action: "readMakerLedgerSnapshot",
 		endpoint: "makerLedgerSnapshot",
 	},
+	// task.1791071148 — paper aggregates of one algorithm in one account.
+	"poly.paper-experiment.arm-metrics.v1": {
+		action: "readPaperArmMetrics",
+		endpoint: "paperArmMetrics",
+	},
 };
 
 export type AccountReadDiscoveryAction = {

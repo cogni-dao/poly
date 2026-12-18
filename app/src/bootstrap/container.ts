@@ -70,6 +70,7 @@ import {
 import { numberToPpm } from "@cogni/operator-wallet";
 import { PrivyOperatorWalletAdapter } from "@cogni/operator-wallet/adapters/privy";
 import { noopMetrics as noopMetricsForExecutor } from "@cogni/poly-market-provider";
+import { isPaperExperimentEnvironment } from "@cogni/poly-node-contracts";
 import type { ScheduleControlPort } from "@cogni/scheduler-core";
 import type { ScheduleRunReader } from "@cogni/scheduling";
 import { PostgresScheduleRunReader } from "@cogni/scheduling/adapters/postgres";
@@ -205,6 +206,7 @@ import {
 } from "@/bootstrap/node-admin-gate";
 import { createNodeAdminPort } from "@/bootstrap/node-admin-port";
 import { getCurrentTraceId } from "@/bootstrap/otel";
+import { createNodeAiPaperExperimentReader } from "@/bootstrap/paper-arm-metrics-node-ai-reader";
 import {
 	getExecutionVenueResolver,
 	getPaperPortfolio,
@@ -3705,6 +3707,17 @@ function createContainer(): Container {
 				db: getAppDb,
 				log,
 			}),
+			// task.1791071148: poly.paper-experiment@1 reads paper arms as node-ai (app role), on
+			// each owner's account:read grant. Only on local, candidate-a and preview (allowlist,
+			// fail-closed): simulated money stays off production metrics.
+			...(isPaperExperimentEnvironment(env.DEPLOY_ENVIRONMENT)
+				? {
+						paperExperimentReader: createNodeAiPaperExperimentReader({
+							db: getAppDb,
+							log,
+						}),
+					}
+				: {}),
 		});
 		knowledgeCapability = createKnowledgeCapability(knowledgePort);
 		const listGoals =

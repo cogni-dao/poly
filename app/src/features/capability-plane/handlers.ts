@@ -78,6 +78,9 @@ export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
 	// task.1791071044 — algorithm net P&L over the order ledger and saved payouts.
 	"poly.account.algorithm-net-pnl.v1":
 		EVENT_NAMES.POLY_ACCOUNT_ALGORITHM_NET_PNL_COMPLETE,
+	// task.1791071148 — paper aggregates of one algorithm in one account.
+	"poly.paper-experiment.arm-metrics.v1":
+		EVENT_NAMES.POLY_PAPER_ARM_METRICS_COMPLETE,
 	"poly.copy-trade.orders.v1": EVENT_NAMES.POLY_COPY_TRADE_ORDERS_COMPLETE,
 	// task.1791070962 — the portfolio snapshot. Both of its transports (the
 	// owner dashboard and the delegated agent route) share this one event, so

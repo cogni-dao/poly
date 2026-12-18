@@ -49,6 +49,7 @@ import {
 	polyAccountTargetPositionsOperation,
 } from "./poly.account.target-positions.v1.contract";
 import { polyCopyTradeOrdersOperation } from "./poly.copy-trade.orders.v1.contract";
+import { polyPaperExperimentArmMetricsOperation } from "./poly.paper-experiment.arm-metrics.v1.contract";
 import {
 	polyResearchCopyTradeInvestigationEvidenceOperation,
 	polyResearchCopyTradeInvestigationOperation,
@@ -501,6 +502,20 @@ export const polyAccountReadAlgorithmNetPnlOperation =
 		accountFrom: "input",
 	});
 
+/**
+ * Paper aggregates of one algorithm in one account (task.1791071148, design atom
+ * `paper-metric-publication`). The calculator `poly.paper-experiment@1` is a client of it as
+ * `node-ai`, on the owner's ordinary `account:read` grant.
+ */
+export const polyPaperReadArmMetricsOperation = defineAccountReadOperation({
+	...polyPaperExperimentArmMetricsOperation,
+	requiredScope: ACCOUNT_READ_SCOPE,
+	method: "GET",
+	path: "/api/v1/poly/paper-account/arm-metrics",
+	readOnly: true,
+	accountFrom: "input",
+});
+
 export const polyAccountReadVenueOpenOrdersOperation =
 	defineAccountReadOperation({
 		id: "poly.account.venue-open-orders.v1",
@@ -556,6 +571,7 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
 	polyAccountReadAlgorithmsOperation,
 	polyAccountReadAlgorithmNetPnlOperation,
 	polyAccountReadMakerLedgerSnapshotOperation,
+	polyPaperReadArmMetricsOperation,
 ] as const;
 
 export type PolyAccountReadOperation =
