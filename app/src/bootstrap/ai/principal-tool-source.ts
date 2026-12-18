@@ -61,13 +61,17 @@ import {
   polyAccountCopyTradeOrdersToolContract,
   polyAccountReadBoundTool,
   polyAccountReadToolContract,
+  polyLaneReadBoundTool,
+  polyLaneReadToolContract,
 } from "@cogni/poly-graphs";
 import { trace } from "@opentelemetry/api";
 
 import {
   type AccountReadToolBindings,
+  type LaneArmStampFetch,
   runPolyAccountCopyTradeOrdersTool,
   runPolyAccountReadTool,
+  runPolyLaneReadTool,
 } from "@/features/agent-tools";
 import {
   type Logger,
@@ -167,6 +171,36 @@ export function createPrincipalToolSource(
   ]);
 
   return new MapToolSource(runtimes);
+}
+
+/** Contract bundle of the principal-free lane read, appended to the node bundle (task.1791071166). */
+export const LANE_READ_TOOL_BUNDLE: readonly CatalogBoundTool[] = [
+  polyLaneReadBoundTool as CatalogBoundTool,
+];
+
+/**
+ * The `core__poly_lane_read` source (task.1791071166). Unlike the tools above it holds no
+ * principal and no credential: it reads only the public arm stamps of the lanes named in code, so
+ * one module-scoped instance is safe. It is composed in front of the container source with
+ * `composeToolSources`, so OVERLAY_NEVER_SHADOWS still applies.
+ */
+export function createLaneReadToolSource(deps: {
+  readonly lanes: readonly { readonly lane: string; readonly arms: readonly string[] }[];
+  readonly fetchArmStamp: LaneArmStampFetch;
+}): ToolSourcePort {
+  return new MapToolSource(
+    new Map<string, BoundToolRuntime>([
+      [
+        polyLaneReadToolContract.name,
+        principalBoundToolRuntime(polyLaneReadToolContract, (input) =>
+          runPolyLaneReadTool(
+            { ...deps, now: () => new Date().toISOString() },
+            input
+          )
+        ),
+      ],
+    ])
+  );
 }
 
 /**

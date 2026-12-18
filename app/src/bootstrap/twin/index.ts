@@ -19,7 +19,7 @@ import { resolveAppDb } from "@/bootstrap/container";
 import { getExecutionVenueResolver } from "@/bootstrap/poly-execution-venue";
 import { serverEnv } from "@/shared/env/server-env";
 import { makeLogger } from "@/shared/observability";
-import { twinSourceAccountFor } from "./bindings";
+import { armAccountFor, twinSourceAccountFor } from "./bindings";
 import { createNodeAiMakerReads } from "./node-ai-maker-reads";
 import {
 	createTwinSourceService,
@@ -27,13 +27,12 @@ import {
 } from "./twin-source-service";
 
 let service: TwinSourceService | null = null;
+const armServices = new Map<string, TwinSourceService>();
 
-export function getTwinSourceService(): TwinSourceService {
-	if (service) return service;
+function readsFor(accountId: string | null) {
 	const env = serverEnv();
-	const sourceAccountId = twinSourceAccountFor(env.DEPLOY_ENVIRONMENT);
 	const log = makeLogger({ component: "maker-twin-source" });
-	const reads = sourceAccountId
+	const reads = accountId
 		? createNodeAiMakerReads({
 				db: resolveAppDb,
 				log,
@@ -42,12 +41,39 @@ export function getTwinSourceService(): TwinSourceService {
 				resolveVenue: (id) => getExecutionVenueResolver()(id),
 			})
 		: null;
-	service = createTwinSourceService({
-		sourceAccountId,
+	return {
 		readSide: reads
 			? reads.readSide
-			: async () => ({ status: "failed", reason: "not_configured" }),
+			: async () => ({ status: "failed", reason: "not_configured" }) as const,
 		readNetPnl: createNodeAiAlgorithmNetPnlReader({ db: resolveAppDb, log }),
+	};
+}
+
+export function getTwinSourceService(): TwinSourceService {
+	if (service) return service;
+	const sourceAccountId = twinSourceAccountFor(serverEnv().DEPLOY_ENVIRONMENT);
+	service = createTwinSourceService({
+		sourceAccountId,
+		...readsFor(sourceAccountId),
 	});
 	return service;
+}
+
+/**
+ * task.1791071166: the stamp service of one paper arm this environment names, or null for an
+ * alias it does not name (the route then 404s with no database read). One service per alias, so
+ * each arm keeps its own #570 cache and single read in flight.
+ */
+export function getArmStampService(alias: string): TwinSourceService | null {
+	const accountId = armAccountFor(serverEnv().DEPLOY_ENVIRONMENT, alias);
+	if (!accountId) return null;
+	const cached = armServices.get(alias);
+	if (cached) return cached;
+	const created = createTwinSourceService({
+		sourceAccountId: accountId,
+		armAlias: alias,
+		...readsFor(accountId),
+	});
+	armServices.set(alias, created);
+	return created;
 }

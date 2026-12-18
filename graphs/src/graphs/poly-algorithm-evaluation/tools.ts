@@ -14,6 +14,7 @@ import {
 } from "@cogni/ai-tools";
 
 import { POLY_ACCOUNT_READ_TOOL_NAME } from "../../tools/poly-account-read";
+import { POLY_LANE_READ_TOOL_NAME } from "../../tools/poly-lane-read";
 
 /** Reads the program and its researcher child share. */
 export const POLY_ALGORITHM_EVALUATION_READ_TOOL_IDS = [
@@ -24,6 +25,8 @@ export const POLY_ALGORITHM_EVALUATION_READ_TOOL_IDS = [
 	WORK_ITEM_READ_NAME,
 	WEB_SEARCH_NAME,
 	POLY_ACCOUNT_READ_TOOL_NAME,
+	// task.1791071166: public paper-arm stamps of preview and candidate-a.
+	POLY_LANE_READ_TOOL_NAME,
 ] as const;
 
 /** The only writes: a hypothesis and its later outcome. Both need the node lock `edo:write`. */

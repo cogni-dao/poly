@@ -168,13 +168,13 @@ function asQueryInput(
   return out;
 }
 
-function jsonBytes(value: unknown): number {
+export function jsonBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
 }
 
 type SelectTree = Map<string, SelectTree | null>;
 
-function selectTree(paths: readonly string[]): SelectTree {
+export function selectTree(paths: readonly string[]): SelectTree {
   const root: SelectTree = new Map();
   for (const path of paths) {
     const segments = path.split(".").filter((segment) => segment.length > 0);
@@ -205,7 +205,7 @@ function markLeaves(tree: SelectTree, prefix: string, matched: Set<string>) {
 }
 
 /** Keep only the selected paths. A list is projected item by item. */
-function project(
+export function project(
   value: unknown,
   tree: SelectTree,
   prefix: string,
@@ -255,7 +255,7 @@ function outlineEntry(
   };
 }
 
-function outline(
+export function outline(
   data: unknown
 ): NonNullable<PolyAccountReadToolOutput["outline"]> {
   if (data === null || typeof data !== "object" || Array.isArray(data)) {
