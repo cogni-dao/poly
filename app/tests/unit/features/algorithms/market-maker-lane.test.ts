@@ -1514,23 +1514,26 @@ describe("market-maker slate (task.1791071066)", () => {
 		expect(h.fences.some((allowed) => allowed())).toBe(false);
 		await h.lane.stop("handover");
 	});
-	it("fills trading slots from verified records even after a rejected game", async () => {
-		const { live, restored } = activeRecords();
-		const h = slateLane({
-			maxMarkets: 1,
-			observationSlots: 3,
-			live,
-			startLive: true,
-			restored,
-		});
-		await h.lane.recoveryReady;
-		expect([...h.lane.recoveryMarkets().keys()]).toEqual([
-			required(live[1]).conditionId,
-		]);
-		await h.prepare();
-		expect(h.started).toEqual([required(live[1]).conditionId]);
-		await h.lane.stop("handover");
-	});
+	it.each([1, 3])(
+		"refills %i observation slots after a rejected game",
+		async (observationSlots) => {
+			const { live, restored } = activeRecords();
+			const h = slateLane({
+				maxMarkets: 1,
+				observationSlots,
+				live,
+				startLive: true,
+				restored,
+			});
+			await h.lane.recoveryReady;
+			expect([...h.lane.recoveryMarkets().keys()]).toEqual([
+				required(live[1]).conditionId,
+			]);
+			await h.prepare();
+			expect(h.started).toEqual([required(live[1]).conditionId]);
+			await h.lane.stop("handover");
+		},
+	);
 	it("refuses a first-seen live soccer snapshot after restart", async () => {
 		const h = slateLane({
 			maxMarkets: 1,

@@ -438,7 +438,7 @@ function harness(options: {
 
 describe("quote session", () => {
 	it.each([A, B])(
-		"withdraws verified siblings when retained token %s cannot be read",
+		"withdraws both matched IDs when retained token %s cannot be read",
 		async (missing) => {
 			const h = harness({
 				executionMode: "live",
@@ -472,6 +472,7 @@ describe("quote session", () => {
 			});
 			await h.session.idle();
 			expect(h.log.filter((x) => x.startsWith("cancel:"))).toEqual([
+				`cancel:${missing}`,
 				`cancel:${missing === A ? B : A}`,
 			]);
 			expect(h.inputs).toHaveLength(0);

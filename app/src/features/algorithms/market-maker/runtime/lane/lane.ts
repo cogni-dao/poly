@@ -2777,67 +2777,84 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		return staged;
 	}
 	async function restore(entries: readonly MakerEntry[]) {
-		const refreshes: Promise<void>[] = [];
-		for (const e of entries) {
-			const id = e.conditionId;
-			if (e.phase !== "armed") spent.set(id, e.expiresAtMs);
-			if (
-				e.revision !== deps.entryJournal?.revision() ||
-				!e.armedAtMs ||
-				e.expiresAtMs <= now() ||
-				(e.phase !== "armed" && e.phase !== "active") ||
-				prepared.size >= deps.lane.config.observationSlots ||
-				(e.phase === "active" && !e.enteredAtMs)
+		for (const e of entries)
+			if (e.phase !== "armed") spent.set(e.conditionId, e.expiresAtMs);
+		const riskRead = riskAllowsAdmission();
+		const pending = entries.values();
+		let next = pending.next();
+		// Refill slots released by rejected records from the same bounded
+		// page. All batches share the original deadline and risk read.
+		do {
+			const refreshes: Promise<void>[] = [];
+			while (!next.done && prepared.size < deps.lane.config.observationSlots) {
+				const e = next.value;
+				next = pending.next();
+				const id = e.conditionId;
+				if (
+					e.revision !== deps.entryJournal?.revision() ||
+					!e.armedAtMs ||
+					e.expiresAtMs <= now() ||
+					(e.phase !== "armed" && e.phase !== "active") ||
+					(e.phase === "active" && !e.enteredAtMs)
+				)
+					continue;
+				const assignment = marketMakerAssignment(
+					deps.lane,
+					id,
+					e.tokens,
+					e.requiresLivePeriod,
+				);
+				const facts = deps.createFeed(assignment);
+				const candidate = {
+					...e,
+					assignment,
+					facts,
+					ready: true,
+					unsubscribe: () => {},
+					lastReadMs: null,
+					lastSequence: null,
+				};
+				witnesses.set(id, e);
+				prepared.set(id, candidate);
+				if (e.phase === "active") staged.set(id, new Set());
+				// Capture each opening before a later poll can replace it while
+				// another feed is still warming. Active games have no first batch.
+				else subscribe(id, candidate);
+				refreshes.push(
+					facts.refresh().then(() => {
+						if (e.phase === "armed") observe(id);
+					}),
+				);
+			}
+			const [risk] = await Promise.all([
+				riskRead,
+				Promise.allSettled(refreshes),
+			]);
+			riskClear = risk;
+			// The WS subscription and Gamma poll start independently.
+			for (
+				let i = 0;
+				i < 30 &&
+				monotonicNow() < recoveryDeadline &&
+				live() &&
+				[...prepared.values()].some((c) =>
+					factsReadinessFailure(
+						c.assignment,
+						c.facts,
+						now(),
+					)?.reason.startsWith("book_"),
+				);
+				i++
 			)
-				continue;
-			const assignment = marketMakerAssignment(
-				deps.lane,
-				id,
-				e.tokens,
-				e.requiresLivePeriod,
-			);
-			const facts = deps.createFeed(assignment);
-			const candidate = {
-				...e,
-				assignment,
-				facts,
-				ready: true,
-				unsubscribe: () => {},
-				lastReadMs: null,
-				lastSequence: null,
-			};
-			witnesses.set(id, e);
-			prepared.set(id, candidate);
-			if (e.phase === "active") staged.set(id, new Set());
-			// Capture each opening before a later poll can replace it while
-			// another feed is still warming. Active games have no first batch.
-			else subscribe(id, candidate);
-			refreshes.push(
-				facts.refresh().then(() => {
-					if (e.phase === "armed") observe(id);
-				}),
-			);
-		}
-		const [risk] = await Promise.all([
-			riskAllowsAdmission(),
-			Promise.allSettled(refreshes),
-		]);
-		riskClear = risk;
-		// The WS subscription and Gamma poll start independently.
-		for (
-			let i = 0;
-			i < 30 &&
-			live() &&
-			[...prepared.values()].some((c) =>
-				factsReadinessFailure(c.assignment, c.facts, now())?.reason.startsWith(
-					"book_",
-				),
-			);
-			i++
-		)
-			await new Promise((resolve) => globalThis.setTimeout(resolve, 100));
-		if (!live()) return;
-		recoveryMarkets();
+				await new Promise((resolve) => globalThis.setTimeout(resolve, 100));
+			if (!live()) return;
+			recoveryMarkets();
+		} while (
+			!next.done &&
+			riskClear &&
+			monotonicNow() < recoveryDeadline &&
+			prepared.size < deps.lane.config.observationSlots
+		);
 		for (const id of prepared.keys()) if (!staged.has(id)) observe(id, true);
 		log.info(
 			{

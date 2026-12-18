@@ -1638,7 +1638,22 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						tokenId: row.token_id ?? "",
 						createdAtMs: row.created_at.getTime(),
 					};
-					const result = await deps.venue.getOrder(row.order_id);
+					let result: GetOrderResult;
+					try {
+						result = await deps.venue.getOrder(target.orderId);
+						if ("found" in result && result.found.order_id !== target.orderId)
+							throw new Error("retained_identity_mismatch");
+					} catch (error) {
+						// Account recovery already matched this exact ID. It can still
+						// trade while receipt reads fail. Withdraw only that ID and
+						// keep placement blocked until the ledger proves settlement.
+						await cancelAndSettle(
+							target,
+							"quote_session_stopped",
+							outsideEvaluation("sync"),
+						);
+						throw error;
+					}
 					if (!("found" in result)) {
 						if (deps.executionMode === "paper")
 							throw new Error("paper_order_unresolved");
@@ -1658,8 +1673,6 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						throw new Error("retained_order_unresolved");
 					}
 					const receipt = result.found;
-					if (receipt.order_id !== row.order_id)
-						throw new Error("retained_identity_mismatch");
 					if (receipt.status === "canceled" || receipt.status === "filled") {
 						await applyTerminalReceipt(
 							target,
