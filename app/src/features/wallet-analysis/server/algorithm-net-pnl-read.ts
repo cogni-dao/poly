@@ -27,16 +27,25 @@
  *     history; the per-settled-market probe retains a diagnostic count. Index and
  *     production-size plan proof are required before delivery.
  * Side-effects: DB reads only.
+ *   - SUM_OF_ROWS (bug.5195): the same statement groups the per-token terms per
+ *     settled market (`mk`); the aggregate money fields are sums over `mk`, so there
+ *     is no second formula. `markets` carries the newest 224 rows; `condition_ids`
+ *     (<= 224) filters the legs. `readSettledMarketRows` is the dashboard's bounded
+ *     read; it restores the caller's statement timeout.
  * Links: https://poly.cognidao.org/knowledge/independent-paper-pnl-design,
- *   https://poly.cognidao.org/knowledge/poly-wallet-reads-sql
+ *   https://poly.cognidao.org/knowledge/poly-wallet-reads-sql,
+ *   https://poly.cognidao.org/knowledge/net-pnl-market-rows, work/items/bug.5195
  * @public
  */
 
 import { polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
 import {
 	POLY_ALGORITHM_NET_PNL_LOOKBACK_DAYS,
+	POLY_ALGORITHM_NET_PNL_MAX_MARKET_ROWS,
+	POLY_ALGORITHM_NET_PNL_MAX_WINDOW_DAYS,
 	type PolyAccountAlgorithmNetPnlQuery,
 	type PolyAccountAlgorithmNetPnlResponse,
+	type PolyAlgorithmNetPnlMarketRow,
 } from "@cogni/poly-node-contracts";
 import { type SQL, sql } from "drizzle-orm";
 
@@ -90,6 +99,29 @@ export type RawAlgorithmNetPnlRow = {
 	orders_placed: number | string;
 	orders_taker: number | string;
 	orders_unproven: number | string;
+	/** `mk` rows as jsonb (parsed, or text from a driver that does not parse). */
+	market_rows: RawMarketRow[] | string | null;
+	market_rows_total: number | string;
+};
+
+export type RawMarketRow = {
+	condition_id: string;
+	resolved_at: string;
+	fills: number | string;
+	buy_cost: number | string;
+	sell_proceeds: number | string;
+	settlement: number | string;
+	fees: number | string;
+	unknown_reason: PolyAlgorithmNetPnlMarketRow["unknown_reason"];
+	tokens: Array<{
+		token_id: string;
+		buy_shares: number | string;
+		buy_cost: number | string;
+		sell_shares: number | string;
+		sell_proceeds: number | string;
+		payout: number | string | null;
+		fees: number | string;
+	}> | null;
 };
 
 const rowsOf = <T>(result: unknown): T[] =>
@@ -132,6 +164,7 @@ export function algorithmNetPnlSelect(args: {
 	windowStart: string;
 	windowEnd: string;
 	lookbackStart: string;
+	conditionIds?: readonly string[] | undefined;
 }): SQL {
 	const f = polyCopyTradeFills;
 	const start = sql`${args.windowStart}::timestamptz`;
@@ -200,6 +233,14 @@ export function algorithmNetPnlSelect(args: {
 					AND COALESCE(fees_usdc, 0) <= 0) AS unknown_fee_fills,
 				count(*) FILTER (WHERE NOT is_fill) AS fill_size_unknown
 			FROM fv
+			${
+				args.conditionIds && args.conditionIds.length > 0
+					? sql`WHERE condition_id IN (${sql.join(
+							args.conditionIds.map((id) => sql`${id}`),
+							sql`, `,
+						)})`
+					: sql``
+			}
 			GROUP BY condition_id, token_id
 		),
 		oc AS (
@@ -283,6 +324,30 @@ export function algorithmNetPnlSelect(args: {
 			FROM oc
 			JOIN cond c USING (condition_id)
 			LEFT JOIN settled s USING (condition_id)
+		),
+		mk AS (
+			SELECT t.condition_id,
+				max(t.resolved_at) AS resolved_at,
+				sum(t.fills) AS fills,
+				sum(t.buy_cost) AS buy_cost,
+				sum(t.sell_proceeds) AS sell_proceeds,
+				COALESCE(sum((t.buy_shares - t.sell_shares) * t.payout) FILTER (WHERE t.token_id IS NOT NULL), 0) AS settlement,
+				sum(t.fees) AS fees,
+				to_jsonb((array_agg(jsonb_build_object('token_id', t.token_id, 'buy_shares', t.buy_shares,
+					'buy_cost', t.buy_cost, 'sell_shares', t.sell_shares, 'sell_proceeds', t.sell_proceeds,
+					'payout', t.payout, 'fees', t.fees) ORDER BY t.token_id)
+					FILTER (WHERE t.token_id IS NOT NULL))[1:4]) AS tokens,
+				CASE
+					WHEN bool_or(s.conflict) THEN 'outcome_conflict'
+					WHEN bool_or(s.truncated) THEN 'lookback_truncated'
+					WHEN sum(t.fill_size_unknown) > 0 THEN 'fill_size_unknown'
+					WHEN count(*) FILTER (WHERE t.buy_shares - t.sell_shares < 0) > 0 THEN 'net_short'
+					WHEN sum(t.unknown_fee_fills) > 0 THEN 'fee_unknown'
+				END AS unknown_reason
+			FROM tok t
+			JOIN settled s USING (condition_id)
+			WHERE t.is_settled
+			GROUP BY t.condition_id
 		),
 		orders AS (
             SELECT ${f.attributes}->>'post_only' AS post_only
@@ -375,11 +440,15 @@ export function algorithmNetPnlSelect(args: {
 			(SELECT count(*) FROM settled WHERE conflict) AS outcome_conflicts,
 			(SELECT count(*) FROM settled WHERE truncated) AS lookback_truncated,
 			(SELECT complete FROM coverage) AS lookback_complete,
-			COALESCE(sum(fills) FILTER (WHERE is_settled), 0) AS settled_fills,
-			COALESCE(sum(buy_cost) FILTER (WHERE is_settled), 0)::text AS buy_cost,
-			COALESCE(sum(sell_proceeds) FILTER (WHERE is_settled), 0)::text AS sell_proceeds,
-			COALESCE(sum((buy_shares - sell_shares) * payout) FILTER (WHERE is_settled AND token_id IS NOT NULL), 0)::text AS settlement,
-			COALESCE(sum(fees) FILTER (WHERE is_settled), 0)::text AS fees,
+			(SELECT COALESCE(sum(fills), 0) FROM mk) AS settled_fills,
+			(SELECT COALESCE(sum(buy_cost), 0) FROM mk)::text AS buy_cost,
+			(SELECT COALESCE(sum(sell_proceeds), 0) FROM mk)::text AS sell_proceeds,
+			(SELECT COALESCE(sum(settlement), 0) FROM mk)::text AS settlement,
+			(SELECT COALESCE(sum(fees), 0) FROM mk)::text AS fees,
+			(SELECT COALESCE(jsonb_agg(to_jsonb(r) ORDER BY r.resolved_at DESC, r.condition_id), '[]'::jsonb)
+				FROM (SELECT * FROM mk ORDER BY resolved_at DESC, condition_id
+					LIMIT ${POLY_ALGORITHM_NET_PNL_MAX_MARKET_ROWS}) r) AS market_rows,
+			(SELECT count(*) FROM mk) AS market_rows_total,
 			COALESCE(sum(maker_fills) FILTER (WHERE is_settled), 0) AS maker_fills,
 			COALESCE(sum(recorded_fee_fills) FILTER (WHERE is_settled), 0) AS recorded_fee_fills,
 			COALESCE(sum(unknown_fee_fills) FILTER (WHERE is_settled), 0) AS unknown_fee_fills,
@@ -393,6 +462,48 @@ export function algorithmNetPnlSelect(args: {
 				OR post_only NOT IN ('true', 'false')) AS orders_unproven
 		FROM tok
 	`;
+}
+
+/** Pure: one market's terms into its row; unknown never reads as 0 (UNKNOWN_IS_NULL). */
+export function composeMarketRow(
+	raw: RawMarketRow,
+): PolyAlgorithmNetPnlMarketRow {
+	const buy = num(raw.buy_cost);
+	const sell = num(raw.sell_proceeds);
+	const settlement = num(raw.settlement);
+	const fees = num(raw.fees);
+	return {
+		condition_id: raw.condition_id,
+		resolved_at: isoOf(raw.resolved_at),
+		fills: int(raw.fills),
+		buy_cost_usdc: usd(buy),
+		sell_proceeds_usdc: usd(sell),
+		settlement_usdc: usd(settlement),
+		fees_usdc: usd(fees),
+		net_pnl_usdc: raw.unknown_reason
+			? null
+			: usd(settlement + sell - buy - fees),
+		tokens: (raw.tokens ?? []).slice(0, 4).map((t) => {
+			const tBuy = num(t.buy_cost);
+			const tSell = num(t.sell_proceeds);
+			const tSettle = (num(t.buy_shares) - num(t.sell_shares)) * num(t.payout);
+			const tFees = num(t.fees);
+			return {
+				token_id: t.token_id,
+				buy_shares: usd(num(t.buy_shares)),
+				buy_cost_usdc: usd(tBuy),
+				sell_shares: usd(num(t.sell_shares)),
+				sell_proceeds_usdc: usd(tSell),
+				payout: t.payout === null ? null : num(t.payout),
+				settlement_usdc: usd(tSettle),
+				fees_usdc: usd(tFees),
+				net_pnl_usdc: raw.unknown_reason
+					? null
+					: usd(tSettle + tSell - tBuy - tFees),
+			};
+		}),
+		unknown_reason: raw.unknown_reason ?? null,
+	};
 }
 
 /** Pure: reshape the aggregate row into the contract response. */
@@ -423,6 +534,10 @@ export function composeAlgorithmNetPnl(args: {
 		netShort === 0 &&
 		conflicts === 0 &&
 		truncated === 0;
+	const rawMarkets: RawMarketRow[] =
+		typeof row.market_rows === "string"
+			? (JSON.parse(row.market_rows) as RawMarketRow[])
+			: (row.market_rows ?? []);
 	return {
 		billing_account_id: args.accountId,
 		algorithm_id: args.query.algorithm_id,
@@ -482,6 +597,8 @@ export function composeAlgorithmNetPnl(args: {
 			lookback_truncated: truncated,
 			lookback_complete: row.lookback_complete,
 		},
+		markets: rawMarkets.map(composeMarketRow),
+		markets_truncated: int(row.market_rows_total) > rawMarkets.length,
 		open: {
 			markets: int(row.open_markets),
 			cost_usdc: usd(num(row.open_cost)),
@@ -514,9 +631,54 @@ export async function getAlgorithmNetPnlForAccount(
 				windowStart: new Date(query.window_start).toISOString(),
 				windowEnd: new Date(query.window_end).toISOString(),
 				lookbackStart,
+				conditionIds: query.condition_ids,
 			}),
 		),
 	);
 	if (!row) throw new Error("algorithm_net_pnl_no_aggregate_row");
 	return composeAlgorithmNetPnl({ accountId, query, lookbackStart, row });
+}
+
+/**
+ * Dashboard read (bug.5195): settled rows of the markets in `conditionIds` over the
+ * window [min(windowStart, 30 d cap), now), from the same statement as the KPI. Runs on a shared transaction, so
+ * it restores the caller's statement timeout afterwards.
+ */
+export async function readSettledMarketRows(
+	tx: AgentGrantTransaction,
+	input: {
+		accountId: string;
+		algorithmId: string;
+		mode: "live" | "paper";
+		conditionIds: readonly string[];
+		/** Earliest `resolved_at` read; clamped to the 30-day capability window. */
+		windowStart?: Date;
+		now?: Date;
+	},
+): Promise<Map<string, PolyAlgorithmNetPnlMarketRow>> {
+	if (input.conditionIds.length === 0) return new Map();
+	const end = input.now ?? new Date();
+	const floor = end.getTime() - POLY_ALGORITHM_NET_PNL_MAX_WINDOW_DAYS * DAY_MS;
+	const start = new Date(
+		Math.max(floor, input.windowStart?.getTime() ?? floor),
+	);
+	const [{ value: previous } = { value: "0" }] = rowsOf<{ value: string }>(
+		await tx.execute(sql`SELECT current_setting('statement_timeout') AS value`),
+	);
+	try {
+		const response = await getAlgorithmNetPnlForAccount(tx, input.accountId, {
+			algorithm_id: input.algorithmId,
+			mode: input.mode,
+			window_start: start.toISOString(),
+			window_end: end.toISOString(),
+			condition_ids: [...input.conditionIds],
+		});
+		return new Map(
+			(response.markets ?? []).map((m) => [m.condition_id, m] as const),
+		);
+	} finally {
+		await tx.execute(
+			sql`SELECT set_config('statement_timeout', ${previous}, true)`,
+		);
+	}
 }

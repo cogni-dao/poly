@@ -23,8 +23,13 @@
  *     unknown. Paper post-only rows prove nothing: the sidecar can fill as taker.
  *   - UNKNOWN_IS_NULL: an unknown fee, fill size or a net-short token makes
  *     `net_pnl_usdc` null, never 0. Unrealized marks are not computed.
+ *   - SUM_OF_ROWS (bug.5195): `markets` rows carry the settled cohort per market with the
+ *     same terms; the aggregate's money fields are the sums of those rows, computed in the
+ *     same statement. BOUNDED: `condition_ids` (<= 224) filters; rows cap at 224 (the same cap as condition_ids),
+ *     newest `resolved_at` first, with `markets_truncated`; each row holds at most 4 tokens. Both are additive.
  * Side-effects: none
- * Links: https://poly.cognidao.org/knowledge/independent-paper-pnl-design, work/items/task.1791071044
+ * Links: https://poly.cognidao.org/knowledge/independent-paper-pnl-design, work/items/task.1791071044,
+ *   work/items/bug.5195, https://poly.cognidao.org/knowledge/net-pnl-market-rows
  * @public
  */
 
@@ -36,6 +41,11 @@ const IsoTimestampSchema = z.string().datetime({ offset: true });
 export const POLY_ALGORITHM_NET_PNL_LOOKBACK_DAYS = 30;
 /** Longest window the capability accepts, in days. */
 export const POLY_ALGORITHM_NET_PNL_MAX_WINDOW_DAYS = 30;
+
+/** Most condition ids one read may filter on. */
+export const POLY_ALGORITHM_NET_PNL_MAX_CONDITION_IDS = 224;
+/** Most per-market rows one response carries. */
+export const POLY_ALGORITHM_NET_PNL_MAX_MARKET_ROWS = 224;
 
 /** A dotted algorithm family id, e.g. `poly.market-maker.two-sided`. */
 export const PolyAlgorithmFamilyIdSchema = z
@@ -50,6 +60,11 @@ export const PolyAccountAlgorithmNetPnlQuerySchema = z
 		mode: z.enum(["live", "paper"]).optional(),
 		window_start: IsoTimestampSchema,
 		window_end: IsoTimestampSchema,
+		/** Optional filter: only these markets (lowercase 0x ids) are read. */
+		condition_ids: z
+			.array(z.string().regex(/^0x[0-9a-f]+$/, "lowercase 0x condition id"))
+			.max(POLY_ALGORITHM_NET_PNL_MAX_CONDITION_IDS)
+			.optional(),
 	})
 	.refine((q) => Date.parse(q.window_start) < Date.parse(q.window_end), {
 		message: "`window_start` must be before `window_end`",
@@ -101,6 +116,48 @@ export type PolyAlgorithmNetPnlSettled = z.infer<
 	typeof PolyAlgorithmNetPnlSettledSchema
 >;
 
+/** One held token of a settled market; null `net_pnl_usdc` when the market is unknown. */
+export const PolyAlgorithmNetPnlTokenRowSchema = z.object({
+	token_id: z.string(),
+	buy_shares: usd,
+	buy_cost_usdc: usd,
+	sell_shares: usd,
+	sell_proceeds_usdc: usd,
+	payout: usd.nullable(),
+	settlement_usdc: usd,
+	fees_usdc: usd,
+	net_pnl_usdc: usd.nullable(),
+});
+export type PolyAlgorithmNetPnlTokenRow = z.infer<
+	typeof PolyAlgorithmNetPnlTokenRowSchema
+>;
+
+/** One settled market of the cohort; null `net_pnl_usdc` carries its `unknown_reason`. */
+export const PolyAlgorithmNetPnlMarketRowSchema = z.object({
+	condition_id: z.string(),
+	resolved_at: IsoTimestampSchema,
+	fills: count,
+	buy_cost_usdc: usd,
+	sell_proceeds_usdc: usd,
+	settlement_usdc: usd,
+	fees_usdc: usd,
+	net_pnl_usdc: usd.nullable(),
+	/** Per-token terms; the market row sums them (closed legs read these). */
+	tokens: z.array(PolyAlgorithmNetPnlTokenRowSchema).max(4),
+	unknown_reason: z
+		.enum([
+			"fee_unknown",
+			"fill_size_unknown",
+			"net_short",
+			"outcome_conflict",
+			"lookback_truncated",
+		])
+		.nullable(),
+});
+export type PolyAlgorithmNetPnlMarketRow = z.infer<
+	typeof PolyAlgorithmNetPnlMarketRowSchema
+>;
+
 export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
 	billing_account_id: z.string().uuid(),
 	algorithm_id: PolyAlgorithmFamilyIdSchema,
@@ -141,6 +198,12 @@ export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
 		})
 		.optional(),
 	settled: PolyAlgorithmNetPnlSettledSchema,
+	/** Settled markets, newest `resolved_at` first, at most 224; `settled` sums them. */
+	markets: z
+		.array(PolyAlgorithmNetPnlMarketRowSchema)
+		.max(POLY_ALGORITHM_NET_PNL_MAX_MARKET_ROWS)
+		.optional(),
+	markets_truncated: z.boolean().optional(),
 	/** In-lookback markets with no complete terminal outcome; not a full inventory. */
 	open: z.object({ markets: count, cost_usdc: usd }),
 	/** Orders placed (`order_id` set) and observed in the window. */

@@ -526,6 +526,8 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 			ourEntryValueUsdc: 0,
 			ourGrossBuyNotionalUsdc: 5.35,
 			pnlUsd: 0.65,
+			payoutUsdc: 6,
+			settledUnknownReason: null,
 			fillsCount: 4,
 			openOrdersCount: 0,
 			lines: [
@@ -557,7 +559,9 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 			eventSlug: "one-sided-game",
 			closedAt: null,
 			ourGrossBuyNotionalUsdc: 2.4,
-			pnlUsd: -0.2,
+			pnlUsd: null,
+			payoutUsdc: null,
+			settledUnknownReason: "ledger_gap",
 			fillsCount: 1,
 			lines: [
 				{
@@ -619,6 +623,16 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 			"cell",
 		);
 		// Closed columns: expand(0), market(1), stage(2), closed(3), ourEntry(4), ourValue(5), pnl(6), trades(7), pairEdge(8)
+		expect(
+			screen.getByRole("columnheader", { name: "Payout" }),
+		).toBeInTheDocument();
+		expect(screen.getByText("$6.00")).toBeInTheDocument();
+		// Unknown settled values are "—" with the reason as tooltip, never $0.
+		expect(oneSidedCells[5]).toHaveTextContent("—");
+		expect(
+			oneSidedCells[5].querySelector("[title='ledger gap']"),
+		).not.toBeNull();
+		expect(oneSidedCells[6]).toHaveTextContent("—");
 		expect(oneSidedCells[3]).toHaveTextContent("—");
 		expect(oneSidedCells[7]).toHaveTextContent("1");
 		expect(oneSidedCells[8]).toHaveTextContent("—");
@@ -930,8 +944,12 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 		const idleUpcoming = mergeMarketsWithSlate([], prodSlateIdle, "upcoming", {
 			maxTargetedMarkets: 2,
 		});
-		expect(idleUpcoming.filter((r) => r.slate?.isTargetedTopK === true)).toHaveLength(2);
-		expect(idleUpcoming.filter((r) => r.slate?.isTargetedTopK === false)).toHaveLength(18);
+		expect(
+			idleUpcoming.filter((r) => r.slate?.isTargetedTopK === true),
+		).toHaveLength(2);
+		expect(
+			idleUpcoming.filter((r) => r.slate?.isTargetedTopK === false),
+		).toHaveLength(18);
 
 		const prodSlateActive: PolyAlgorithmSlate = {
 			changedAt: "2026-12-16T23:30:00.000Z",
@@ -966,10 +984,19 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 				...twentyPreparedItems.slice(0, 18),
 			],
 		};
-		const activeUpcoming = mergeMarketsWithSlate([], prodSlateActive, "upcoming", {
-			maxTargetedMarkets: 2,
-		});
-		expect(activeUpcoming.filter((r) => r.slate?.isTargetedTopK === true)).toHaveLength(0);
-		expect(activeUpcoming.filter((r) => r.slate?.isTargetedTopK === false)).toHaveLength(18);
+		const activeUpcoming = mergeMarketsWithSlate(
+			[],
+			prodSlateActive,
+			"upcoming",
+			{
+				maxTargetedMarkets: 2,
+			},
+		);
+		expect(
+			activeUpcoming.filter((r) => r.slate?.isTargetedTopK === true),
+		).toHaveLength(0);
+		expect(
+			activeUpcoming.filter((r) => r.slate?.isTargetedTopK === false),
+		).toHaveLength(18);
 	});
 });

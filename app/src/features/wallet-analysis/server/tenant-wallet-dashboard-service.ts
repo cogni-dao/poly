@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-/** Coherent, bounded, DB-only wallet-dashboard read model. */
+/**
+ * Coherent, bounded, DB-only wallet-dashboard read model.
+ * bug.5195: closed maker market groups read the KPI calculator's settled rows in one extra
+ * bounded SELECT (https://poly.cognidao.org/knowledge/net-pnl-market-rows).
+ */
 import { randomUUID } from "node:crypto";
 import type {
   PolyAccountPortfolioSnapshotOutput,
@@ -22,6 +26,7 @@ import {
 import { buildEconomicPositionProjectionQuery, type EconomicPositionReadDiagnostics, readEconomicPositionProjection } from "./economic-position-read-model";
 import { captureEconomicProjectionPlan, type EconomicProjectionPlanProbe } from "./economic-projection-plan";
 import {
+  MAKER_ALGORITHM_ID,
   MAKER_CONDITION_STATS_MAX_CONDITIONS,
   normalizeMakerConditionIds,
   readMakerConditionStats,
@@ -29,6 +34,7 @@ import {
 } from "./maker-condition-stats-read";
 import {
   attachMakerConditionStatsToMarketGroups,
+  attachSettledRowsToMarketGroups,
   type BoundedMarketExposureRead,
   buildBoundedMarketExposureGroups,
   buildBoundedMarketExposureWithCoverage,
@@ -39,6 +45,7 @@ import {
   readComparisonSourceIdentityAmbiguity,
   unavailableComparisonCoverage,
 } from "./market-exposure-service";
+import { readSettledMarketRows } from "./algorithm-net-pnl-read";
 import { portfolioWindowStart } from "./portfolio-window";
 import { getTradingWalletPnlHistoryRead } from "./trading-wallet-overview-service";
 import {
@@ -706,7 +713,7 @@ export async function readTenantWalletDashboardIn(
       )
     );
   }
-  const marketGroups = marketRead.ok
+  const statsGroups = marketRead.ok
     ? makerStatsRead.ok
       ? attachMakerConditionStatsToMarketGroups(
           marketRead.value.groups,
@@ -714,6 +721,52 @@ export async function readTenantWalletDashboardIn(
         )
       : marketRead.value.groups
     : [];
+  // bug.5195: closed maker groups read the KPI calculator's settled rows (one bounded SELECT).
+  // Window start = earliest closedAt - 1 day, capped at 30 days (a null closedAt takes the cap).
+  const closedGroups = statsGroups.filter((group) => group.status === "closed");
+  const closedConditionIds = normalizeMakerConditionIds(
+    closedGroups.flatMap((group) => group.lines.map((line) => line.conditionId)),
+    MAKER_CONDITION_STATS_MAX_CONDITIONS
+  );
+  const settledNowMs = Date.now();
+  const settledCapMs = settledNowMs - 30 * 86_400_000;
+  const settledWindowStartMs = Math.max(
+    settledCapMs,
+    closedGroups.reduce((earliest, group) => {
+      const iso = group.closedAt ?? group.lines.find((line) => line.closedAt)?.closedAt;
+      const ms = iso ? Date.parse(iso) : Number.NaN;
+      return Math.min(earliest, Number.isFinite(ms) ? ms - 86_400_000 : settledCapMs);
+    }, settledNowMs)
+  );
+  const settledRowsRead =
+    closedConditionIds.length > 0
+      ? await optionalRead(db, (savepoint) =>
+          readSettledMarketRows(savepoint as never, {
+            accountId: input.billingAccountId,
+            algorithmId: MAKER_ALGORITHM_ID,
+            mode: connection.connectionKind === "paper" ? "paper" : "live",
+            conditionIds: closedConditionIds,
+            windowStart: new Date(settledWindowStartMs),
+            now: new Date(settledNowMs),
+          })
+        )
+      : null;
+  if (settledRowsRead && !settledRowsRead.ok) {
+    warnings.push(
+      readFailure(
+        "markets",
+        "settled_market_rows_unavailable",
+        settledRowsRead.error
+      )
+    );
+  }
+  const marketGroups = settledRowsRead?.ok
+    ? attachSettledRowsToMarketGroups(
+        statsGroups,
+        settledRowsRead.value,
+        settledWindowStartMs
+      )
+    : statsGroups;
 
   const cashOnChain = balance.kind === "available"
     ? nullableSum(balance.usdcE, balance.pusd)

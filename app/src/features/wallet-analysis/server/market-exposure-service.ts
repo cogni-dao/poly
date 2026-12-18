@@ -12,6 +12,9 @@
  * Scope: Feature service. Caller injects DB and already-fetched live positions.
  *   No upstream Polymarket calls.
  * Invariants:
+ *   - SETTLED_ROWS_FOR_CLOSED_MAKER (bug.5195): closed maker groups take P/L, payout, trades and
+ *     leg P/L from `poly.algorithm-net-pnl@1` rows (`attachSettledRowsToMarketGroups`), never
+ *     from the economic read model's `lifetimePnlUsdc`; unknown is null with a reason.
  *   - OUR_POSITIONS_ANCHOR_GROUPS: only markets/events where the caller holds a
  *     live position are returned.
  *   - HEDGE_IS_RELATIVE_POSITION: a hedge is the smaller cost-basis leg of a
@@ -84,7 +87,8 @@
  *   `poly_trader_wallets`, `poly_trader_position_snapshots`,
  *   `poly_trader_fill_rollups_daily` (+ the unrolled `poly_trader_fills`
  *   tail). No upstream Polymarket calls.
- * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-copy-trade-execution.md
+ * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-copy-trade-execution.md,
+ *   work/items/bug.5195, https://poly.cognidao.org/knowledge/net-pnl-market-rows
  * @internal
  */
 
@@ -106,6 +110,7 @@ import type {
   WalletExecutionMarketParticipantRow,
   WalletExecutionPosition,
 } from "@cogni/poly-node-contracts";
+import type { PolyAlgorithmNetPnlMarketRow } from "@cogni/poly-node-contracts";
 import { type SQL, sql } from "drizzle-orm";
 
 import { EPOCH_ISO, windowedFillFlowsSelect } from "./fill-rollup-service";
@@ -2595,6 +2600,104 @@ export function attachMakerConditionStatsToMarketGroups(
             )
           : null,
       lines,
+    };
+  });
+}
+
+/** A closed maker row whose ledger buys differ from observed buys by more than this is a ledger gap. */
+const LEDGER_GAP_TOLERANCE_USDC = 0.01;
+
+type SettledUnknownReason = NonNullable<
+  WalletExecutionMarketGroup["settledUnknownReason"]
+>;
+
+function closedGroupTimeMs(group: WalletExecutionMarketGroup): number | null {
+  const iso = group.closedAt ?? group.lines.find((line) => line.closedAt)?.closedAt;
+  const ms = iso ? Date.parse(iso) : Number.NaN;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Attach the KPI calculator's settled rows to CLOSED groups (bug.5195, SUM_OF_ROWS).
+ * Maker group (any line has maker stats): P/L = Σ row net P/L, payout = Σ settlement + sells,
+ * fillsCount = Σ fills, closed legs read token rows. A line with no row is `awaiting_outcome`
+ * (`outside_window` when the group closed before `windowStartMs`), an unknown row carries the
+ * calculator's reason, an unavailable observed buy notional is `unverified` (GUARD_FAILS_CLOSED)
+ * and buys that differ from the observed gross buys are `ledger_gap` (bug.5167): P/L null, never
+ * 0. Non-maker closed groups keep their values and only gain `not_algorithm_market` when their
+ * P/L is null. Live groups are untouched.
+ */
+export function attachSettledRowsToMarketGroups(
+  groups: readonly WalletExecutionMarketGroup[],
+  rows: ReadonlyMap<string, PolyAlgorithmNetPnlMarketRow>,
+  windowStartMs: number
+): WalletExecutionMarketGroup[] {
+  return groups.map((group) => {
+    if (group.status !== "closed") return group;
+    if (!group.lines.some((line) => line.makerStats)) {
+      return group.pnlUsd === null
+        ? { ...group, settledUnknownReason: "not_algorithm_market" as const }
+        : group;
+    }
+    const closedMs = closedGroupTimeMs(group);
+    const missingReason: SettledUnknownReason =
+      closedMs !== null && closedMs < windowStartMs ? "outside_window" : "awaiting_outcome";
+    let net: number | null = 0;
+    let payout: number | null = 0;
+    let fills: number | null = 0;
+    let reason: SettledUnknownReason | null = null;
+    const lines = group.lines.map((line) => {
+      const row = rows.get(canonicalIdentity(line.conditionId));
+      if (!row) {
+        reason ??= missingReason;
+        net = null;
+        payout = null;
+        fills = null;
+        return { ...line, pnlUsd: null };
+      }
+      const observedBuy = line.ourGrossBuyNotionalUsdc as number | null | undefined;
+      const lineReason: SettledUnknownReason | null = row.unknown_reason
+        ? row.unknown_reason
+        : typeof observedBuy !== "number" || !Number.isFinite(observedBuy)
+          ? "unverified"
+          : Math.abs(row.buy_cost_usdc - observedBuy) > LEDGER_GAP_TOLERANCE_USDC
+            ? "ledger_gap"
+            : null;
+      const lineNet = lineReason ? null : row.net_pnl_usdc;
+      if (lineReason) reason ??= lineReason;
+      net = net === null || lineNet === null ? null : net + lineNet;
+      if (payout !== null) payout += row.settlement_usdc + row.sell_proceeds_usdc;
+      if (fills !== null) fills += row.fills;
+      const pnlByToken = new Map(
+        row.tokens.map((token) => [token.token_id, token.net_pnl_usdc] as const)
+      );
+      const setLeg = (leg: WalletExecutionMarketLeg): WalletExecutionMarketLeg => ({
+        ...leg,
+        pnlUsdc: lineReason ? null : (pnlByToken.get(leg.tokenId) ?? null),
+      });
+      return {
+        ...line,
+        pnlUsd: lineNet,
+        participants: line.participants.map((participant) =>
+          participant.side !== "our_wallet"
+            ? participant
+            : {
+                ...participant,
+                primary: participant.primary ? setLeg(participant.primary) : null,
+                hedge: participant.hedge ? setLeg(participant.hedge) : null,
+                ...(participant.legs ? { legs: participant.legs.map(setLeg) } : {}),
+                net: { ...participant.net, pnlUsdc: lineNet },
+              }
+        ),
+      };
+    });
+    return {
+      ...group,
+      lines,
+      pnlUsd: net === null ? null : roundMoney(net),
+      payoutUsdc: payout === null ? null : roundMoney(payout),
+      fillsCount: fills ?? group.fillsCount,
+      settledUnknownReason: reason,
     };
   });
 }

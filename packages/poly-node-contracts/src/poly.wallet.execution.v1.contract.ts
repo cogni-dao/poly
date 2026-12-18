@@ -15,8 +15,11 @@
  *     `status=redeemable` and `lifecycleState=winner` so the Redeem action survives.
  *   - lifecycleState (optional) reflects redeem-pipeline operations. It never
  *     drives Open vs History membership; absent / null means unclassified.
+ *   - A closed maker group's P/L, payout and trades come from the KPI calculator rows
+ *     (bug.5195); unknown is null with `settledUnknownReason`, never 0.
  * Side-effects: none
- * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-copy-trade-execution.md, https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/design/wallet-analysis-components.md
+ * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-copy-trade-execution.md, https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/design/wallet-analysis-components.md,
+ *   work/items/bug.5195, https://poly.cognidao.org/knowledge/net-pnl-market-rows
  * @public
  */
 
@@ -399,6 +402,27 @@ export type WalletExecutionMarketLine = z.infer<
   typeof WalletExecutionMarketLineSchema
 >;
 
+/**
+ * Why a closed market group's settled P/L is unknown (bug.5195). The first five are the KPI
+ * calculator's own row reasons; the rest belong to the dashboard attach only, so the KPI
+ * never sees them.
+ */
+export const WalletExecutionSettledUnknownReasonSchema = z.enum([
+  "fee_unknown",
+  "fill_size_unknown",
+  "net_short",
+  "outcome_conflict",
+  "lookback_truncated",
+  "awaiting_outcome",
+  "not_algorithm_market",
+  "outside_window",
+  "ledger_gap",
+  "unverified",
+]);
+export type WalletExecutionSettledUnknownReason = z.infer<
+  typeof WalletExecutionSettledUnknownReasonSchema
+>;
+
 export const WalletExecutionMarketGroupSchema = z.object({
   groupKey: z.string(),
   eventTitle: z.string().nullable(),
@@ -428,6 +452,13 @@ export const WalletExecutionMarketGroupSchema = z.object({
   fillsCount: z.number().int().nonnegative().nullable().optional(),
   /** Sum of resting MM open orders across lines in this event group (`null` when unavailable). */
   openOrdersCount: z.number().int().nonnegative().nullable().optional(),
+  /**
+   * Closed maker group only (bug.5195): Σ settlement + sell proceeds of the KPI calculator
+   * `poly.algorithm-net-pnl@1`, in place of the live mark; null when a market has no usable row.
+   */
+  payoutUsdc: z.number().nullable().optional(),
+  /** Why a closed group's `pnlUsd`/`payoutUsdc` is null; `null` when known. */
+  settledUnknownReason: WalletExecutionSettledUnknownReasonSchema.nullable().optional(),
   /** @deprecated Always null since story.5031 and removed next release. */
   edgeGapUsdc: z.number().nullable(),
   /** @deprecated Always null since story.5031 and removed next release. */

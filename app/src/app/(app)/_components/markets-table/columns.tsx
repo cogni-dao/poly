@@ -16,7 +16,11 @@
  *   - NO_RAW_TOKEN_IDS_IN_MM: MM breakdown never prints raw 78-digit `tokenId`s
  *     or copy-trade Primary/Hedge/Our wallet labels.
  *   - UNKNOWN_STAYS_DASH: missing/unavailable metrics render as "—", never 0.
+ *   - CLOSED_ROWS_ARE_SETTLED (bug.5195): in the Closed view "Our value" is Payout
+ *     (settlement + sells), P/L is the settled P/L and Trades the ledger fills; an
+ *     unknown value renders "—" with `settledUnknownReason` as its tooltip.
  * Side-effects: none
+ * Links: work/items/bug.5195, https://poly.cognidao.org/knowledge/net-pnl-market-rows
  * @internal
  */
 
@@ -255,6 +259,13 @@ export function canExpandMarketGroup(group: MarketsTableRowGroup): boolean {
 	return (
 		group.lines.length > 0 || hasExpandableMakerStats(group.slateMakerStats)
 	);
+}
+
+/** Tooltip for a closed value that is unknown; the reason is the contract's code. */
+function unknownReasonLabel(
+	reason: MarketsTableRowGroup["settledUnknownReason"],
+): string {
+	return reason ? reason.replaceAll("_", " ") : "awaiting outcome";
 }
 
 function closedGroupTimestamp(group: MarketsTableRowGroup): string | null {
@@ -555,19 +566,47 @@ export function makeColumns(options?: {
 		),
 		col.accessor((row) => row.ourValueUsdc, {
 			id: "ourValue",
-			header: ({ column }) =>
-				rightHeader(
-					<DataGridColumnHeader column={column} title="Our value" visibility />,
-				),
+			header: ({ column, table }) => {
+				const closed =
+					(table.options.meta as MarketsTableMeta | undefined)?.statusFilter ===
+					"closed";
+				return rightHeader(
+					<DataGridColumnHeader
+						column={column}
+						title={closed ? "Payout" : "Our value"}
+						visibility
+					/>,
+				);
+			},
 			size: 100,
-			cell: (info) => (
-				<div
-					className="text-right text-sm tabular-nums"
-					title="Current mark-to-market ($0 once exited)"
-				>
-					{formatUsd(info.getValue())}
-				</div>
-			),
+			cell: ({ row, table }) => {
+				const closed =
+					(table.options.meta as MarketsTableMeta | undefined)?.statusFilter ===
+					"closed";
+				if (closed) {
+					const payout = row.original.payoutUsdc ?? null;
+					return (
+						<div
+							className="text-right text-sm tabular-nums"
+							title={
+								payout === null
+									? unknownReasonLabel(row.original.settledUnknownReason)
+									: "Settlement value + sell proceeds (not the redeem cash)"
+							}
+						>
+							{payout === null ? "—" : formatUsd(payout)}
+						</div>
+					);
+				}
+				return (
+					<div
+						className="text-right text-sm tabular-nums"
+						title="Current mark-to-market ($0 once exited)"
+					>
+						{formatUsd(row.original.ourValueUsdc)}
+					</div>
+				);
+			},
 			meta: {
 				headerTitle: "Our value",
 				skeleton: <Skeleton className="ms-auto h-3.5 w-14" />,
@@ -654,6 +693,11 @@ export function makeColumns(options?: {
 				const v = row.original.pnlUsd;
 				const { unrealizedPnlUsd, realizedPnlUsd } = row.original;
 				const titleParts: string[] = [];
+				if (v === null && row.original.status === "closed") {
+					titleParts.push(
+						unknownReasonLabel(row.original.settledUnknownReason),
+					);
+				}
 				if (unrealizedPnlUsd != null) {
 					titleParts.push(`Unrealized ${formatSignedUsd(unrealizedPnlUsd)}`);
 				}
