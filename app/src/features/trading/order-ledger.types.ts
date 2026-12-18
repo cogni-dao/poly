@@ -268,6 +268,23 @@ export class PositionCapReachedError extends Error {
 }
 
 /** Subset of `LedgerRow` returned by `findOpenForMarket` / `findStaleOpen`. */
+/** bug.5167 — marker persisted on the order row while trades lag a venue match. */
+export interface PendingFillMarkerWrite {
+	readonly matched_shares: number;
+	/** Validated order limit price; BUY cost bound. */
+	readonly limit_price: number | null;
+	/** Epoch ms of the latest observed increase. */
+	readonly latest_at_ms: number;
+}
+
+export interface PendingFillMarker extends PendingFillMarkerWrite {
+	readonly client_order_id: string;
+	readonly order_id: string;
+	readonly token_id: string;
+	readonly first_at_ms: number;
+	readonly created_at_ms: number;
+}
+
 export interface OpenOrderRow {
 	quote_level?: number;
 	size_usdc?: number;
@@ -892,6 +909,12 @@ export interface OrderLedger {
 	markCanceled(params: {
 		client_order_id: string;
 		reason: LedgerCancelReason;
+		/**
+		 * bug.5167 — durable pending marker written atomically with the cancel:
+		 * venue-matched shares not yet backed by authenticated trades. Raised only
+		 * (never lowered) and read back by `findPendingFillMarkers`.
+		 */
+		pending_fill?: PendingFillMarkerWrite;
 		/** Explicit venue `canceled` ack; paper rows record `VenueCancelFinalObservation`. */
 		confirmed_cancel?: { order_id: string; observed_at: string };
 		/** Live maker confirmed cancel ack coalesced into the single hot-pool cancel write. */
@@ -1052,6 +1075,14 @@ export interface OrderLedger {
 		market_id: string;
 		token_id: string;
 	}): Promise<OpenOrderRow[]>;
+	/** bug.5167 — canceled rows still carrying an unsettled matched-share marker. */
+	findPendingFillMarkers?(args: {
+		billing_account_id: string;
+		created_by_user_id: string;
+		target_id: string;
+		market_id: string;
+		mode: LedgerMode;
+	}): Promise<PendingFillMarker[]>;
 	/** Exact terminal evidence after a retained row leaves the open set. */
 	isMakerOrderSettled?(
 		args: TenantContext & {

@@ -106,6 +106,8 @@ import {
 	type OpenOrderRow,
 	type OrderLedger,
 	type OrderLedgerAlgorithmInputSnapshot,
+	type PendingFillMarker,
+	type PendingFillMarkerWrite,
 	PositionCapReachedError,
 	type PositionIntentAggregate,
 	type QuotePendingInput,
@@ -2450,6 +2452,69 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			);
 		},
 
+		async findPendingFillMarkers(args) {
+			if (!args.billing_account_id || !args.created_by_user_id) {
+				throw new Error("tenant_context_required");
+			}
+			const f = polyCopyTradeFills;
+			const rows = await runMakerReadTx((tx) =>
+				tx
+					.select({
+						clientOrderId: f.clientOrderId,
+						orderId: f.orderId,
+						createdAt: f.createdAt,
+						tokenId: sql<string | null>`${f.attributes}->>'token_id'`,
+						marker: sql<unknown>`${f.attributes}->'pending_fill'`,
+					})
+					.from(f)
+					.where(
+						and(
+							eq(f.billingAccountId, args.billing_account_id),
+							eq(f.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID),
+							eq(f.targetId, args.target_id),
+							eq(f.marketId, args.market_id),
+							eq(f.mode, args.mode),
+							eq(f.status, "canceled"),
+							sql`${f.orderId} IS NOT NULL`,
+							sql`${f.attributes}->'pending_fill' IS NOT NULL`,
+							sql`(${f.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'`,
+						),
+					)
+					.limit(50),
+			);
+			const out: PendingFillMarker[] = [];
+			for (const row of rows) {
+				const m = row.marker as Record<string, unknown> | null;
+				const shares = Number(m?.matched_shares);
+				const latest = Number(m?.latest_at_ms);
+				const first = Number(m?.first_at_ms ?? m?.latest_at_ms);
+				const limit =
+					m?.limit_price === null || m?.limit_price === undefined
+						? null
+						: Number(m.limit_price);
+				if (
+					!row.orderId ||
+					!row.tokenId ||
+					!(shares > 0) ||
+					!Number.isFinite(latest) ||
+					!Number.isFinite(first) ||
+					(limit !== null && !Number.isFinite(limit))
+				)
+					continue;
+				out.push({
+					client_order_id: row.clientOrderId,
+					order_id: row.orderId,
+					token_id: row.tokenId,
+					matched_shares: shares,
+					limit_price: limit,
+					latest_at_ms: latest,
+					first_at_ms: first,
+					created_at_ms: row.createdAt.getTime(),
+				});
+			}
+			return out;
+		},
+
 		async isMakerOrderSettled(args) {
 			if (
 				!args.billing_account_id ||
@@ -2755,9 +2820,17 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				orderId: string;
 				observedAt: string;
 			};
+			pending_fill?: PendingFillMarkerWrite;
 		}): Promise<void> {
 			const confirmed = params.confirmed_cancel;
 			if (!confirmed) {
+				const marker = params.pending_fill;
+				// bug.5167: raise-only, first_at preserved; same statement as the cancel.
+				const markerPatch = marker
+					? sql` || CASE WHEN COALESCE((${polyCopyTradeFills.attributes}->'pending_fill'->>'matched_shares')::numeric, 0) >= ${marker.matched_shares}::numeric THEN '{}'::jsonb ELSE jsonb_build_object('pending_fill', ${JSON.stringify(
+							marker,
+						)}::jsonb || jsonb_build_object('first_at_ms', COALESCE((${polyCopyTradeFills.attributes}->'pending_fill'->>'first_at_ms')::bigint, ${marker.latest_at_ms}::bigint))) END`
+					: sql``;
 				await onHotPool(async (db, marks) => {
 					const [row] = await db
 						.update(polyCopyTradeFills)
@@ -2766,7 +2839,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							updatedAt: new Date(),
 							attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
 								{ reason: params.reason },
-							)}::jsonb`,
+							)}::jsonb${markerPatch}`,
 						})
 						.where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
 						.returning({ execMs: STATEMENT_EXEC_MS_SQL });
