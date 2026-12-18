@@ -270,8 +270,12 @@ export function createPreviewPaperExperimentExecution(deps: {
 		},
 		async checkControls(controls) {
 			if (!allowedEnvironment()) return controls;
+			// bug.5180: a disabled control never consults enrollment, so only
+			// enabled owners spend the single read connection.
 			const rows = await readControls(
-				controls.map((control) => control.billingAccountId),
+				controls
+					.filter((control) => control.desiredEnabled)
+					.map((control) => control.billingAccountId),
 			);
 			const enrolled = new Map(
 				rows.map((row) => [row.billing_account_id, row]),

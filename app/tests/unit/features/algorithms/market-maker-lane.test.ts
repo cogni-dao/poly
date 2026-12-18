@@ -2372,6 +2372,54 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop();
 		});
 
+		it("an Off observer reads no exposure and enable reads it fresh (bug.5180)", async () => {
+			let calls = 0;
+			let fails = false;
+			const h = slateLane({
+				maxMarkets: 2,
+				live: games.slice(0, 2),
+				risk: LIMITS,
+				readRisk: () => {
+					calls += 1;
+					return fails
+						? Promise.reject(new Error("risk down"))
+						: Promise.resolve({
+								nightStartMs: NIGHT,
+								nightLossUsd: 0,
+								totalLossUsd: 0,
+								openCostUsd: 0,
+								unmarkedShares: 0,
+							});
+				},
+			});
+			// Off: repeated intervals read nothing, yet candidates still arm.
+			await h.run();
+			await h.run();
+			await h.run();
+			expect(calls).toBe(0);
+			expect(h.phase("risk_reading")).toEqual([]);
+
+			// On: exactly one shared fresh read before any admission.
+			await h.control(true);
+			await tick();
+			expect(calls).toBe(1);
+
+			// Off again: intervals stop reading.
+			await h.control(false);
+			await h.run();
+			await h.run();
+			expect(calls).toBe(1);
+
+			// Re-enable on a failing read: no clearance carries over, nothing starts.
+			fails = true;
+			await h.control(true);
+			await tick();
+			await h.transition();
+			expect(calls).toBe(2);
+			expect(h.started).toEqual([]);
+			await h.lane.stop();
+		});
+
 		it("preserves riskClear while a healthy risk refresh is pending, then drops it on failure", async () => {
 			let calls = 0;
 			let rejectPending = (_error: Error) => {};
