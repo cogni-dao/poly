@@ -342,7 +342,7 @@ export function buildMakerFillsAndRestingOrdersQuery(input: {
 				AND ${polyCopyTradeFills.status} IN ('canceled', 'filled', 'error')
 				AND ${polyCopyTradeFills.observedAt} >= now() - interval '7 days'
 				AND ${normalizedConditionExpr} = ANY(${cidsArraySql})
-			ORDER BY condition_id, ${polyCopyTradeFills.observedAt} DESC, ${polyCopyTradeFills.fillId} DESC
+			ORDER BY condition_id, ${polyCopyTradeFills.updatedAt} DESC, ${polyCopyTradeFills.observedAt} DESC, ${polyCopyTradeFills.clientOrderId} DESC
 		),
 		resting_quotes_by_cond AS (
 			SELECT
@@ -448,7 +448,6 @@ export function buildMakerLatestDecisionsQuery(input: {
 		ORDER BY condition_id ASC, decided_at DESC NULLS FIRST, id DESC NULLS FIRST
 	`;
 }
-
 
 /**
  * bug.5199: a placed decision's `quoted` is not a reason to wait. With 0 open

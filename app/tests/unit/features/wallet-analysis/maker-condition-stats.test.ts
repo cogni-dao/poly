@@ -229,6 +229,10 @@ describe("maker-condition-stats-read", () => {
 		expect(queryA?.sql).toContain("terminal_latest AS (");
 		expect(queryA?.sql).toContain("interval '7 days'");
 		expect(queryA?.sql).toContain("DISTINCT ON (condition_id)");
+		// bug.5199: newest terminal = latest status change (updated_at), not placement time.
+		expect(queryA?.sql).toMatch(
+			/ORDER BY condition_id, "poly_copy_trade_fills"\."updated_at" DESC, "poly_copy_trade_fills"\."observed_at" DESC, "poly_copy_trade_fills"\."client_order_id" DESC/,
+		);
 		expect(queryA?.sql).not.toContain("LATERAL");
 		expect(queryA?.params).toContain(ACCOUNT_ID);
 		expect(queryA?.params).toContain("live");
