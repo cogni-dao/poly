@@ -1616,6 +1616,111 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		let unacked = 0;
 		const adopted: QuoteSessionOrder[] = [];
 		const retained = deps.adoptRestingOrders;
+		let failure: unknown;
+		for (const row of rows) {
+			try {
+				if (retained && row.mode !== deps.executionMode)
+					throw new Error("order_mode_mismatch");
+				if (row.order_id === null) {
+					if (deps.executionMode === "live")
+						throw new Error("live_order_unacknowledged");
+					await ledger.markError({
+						client_order_id: row.client_order_id,
+						error: "quote_session_unacked_at_restart",
+					});
+					unacked += 1;
+					continue;
+				}
+				if (retained?.has(row.order_id)) {
+					const target = {
+						orderId: row.order_id,
+						clientOrderId: row.client_order_id,
+						tokenId: row.token_id ?? "",
+						createdAtMs: row.created_at.getTime(),
+					};
+					const result = await deps.venue.getOrder(row.order_id);
+					if (!("found" in result)) {
+						if (deps.executionMode === "paper")
+							throw new Error("paper_order_unresolved");
+						await ledger.markCanceled({
+							client_order_id: row.client_order_id,
+							reason: "quote_session_stopped",
+						});
+						pendingSettlements.set(row.client_order_id, {
+							target,
+							reason: "quote_session_stopped",
+							kind: "not_found_live",
+							knownMatchedPendingFill: false,
+							enqueuedAtMs: deps.now(),
+							attempts: 0,
+						});
+						// The wallet just listed this ID. Do not send a replacement on a contradictory read.
+						throw new Error("retained_order_unresolved");
+					}
+					const receipt = result.found;
+					if (receipt.order_id !== row.order_id)
+						throw new Error("retained_identity_mismatch");
+					if (receipt.status === "canceled" || receipt.status === "filled") {
+						await applyTerminalReceipt(
+							target,
+							receipt,
+							"quote_session_stopped",
+						);
+						continue;
+					}
+					const price = row.limit_price ?? 0,
+						level = row.quote_level ?? -1,
+						shares = Number(((row.size_usdc ?? 0) / price).toFixed(8));
+					if (
+						receipt.status === "open" &&
+						receipt.filled_size_usdc === 0 &&
+						(receipt.total_shares ?? 0) === 0 &&
+						row.fill_id &&
+						row.token_id &&
+						deps.tokenIds.includes(row.token_id) &&
+						Number.isSafeInteger(level) &&
+						level >= 0 &&
+						price > 0 &&
+						price < 1 &&
+						Number.isFinite(shares) &&
+						shares > 0 &&
+						!adopted.some(
+							(o) => o.tokenId === row.token_id && o.level === level,
+						)
+					) {
+						adopted.push({
+							...target,
+							fillId: row.fill_id,
+							level,
+							limitPrice: price,
+							shares,
+							placedAtMs: target.createdAtMs,
+							placementMeta: row.placement_meta,
+						});
+						continue;
+					}
+				}
+				await cancelAndSettle(
+					{
+						orderId: row.order_id,
+						clientOrderId: row.client_order_id,
+						tokenId: row.token_id ?? "",
+						createdAtMs: row.created_at.getTime(),
+					},
+					"quote_session_stopped",
+					outsideEvaluation("sync"),
+				);
+				cancelled += 1;
+			} catch (error) {
+				if (!retained) throw error;
+				// Visit every sibling regardless of read order. Never abandon a
+				// verified resting order because another receipt is unresolved.
+				failure ??= error ?? new Error("retained_order_unresolved");
+			}
+		}
+		for (const order of adopted)
+			if (!owned.some((o) => o.orderId === order.orderId)) owned.push(order);
+		if (failure !== undefined) throw failure;
 		if (retained) {
 			// A receipt may disappear permanently after settlement. Only durable
 			// exact-ID proof can release an absent row, never a cancel request.
@@ -1639,94 +1744,6 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				await ticking;
 				if (!(await readAccount())) throw new Error("inventory_unavailable");
 			}
-		}
-		for (const row of rows) {
-			if (retained && row.mode !== deps.executionMode)
-				throw new Error("order_mode_mismatch");
-			if (row.order_id === null) {
-				if (deps.executionMode === "live")
-					throw new Error("live_order_unacknowledged");
-				await ledger.markError({
-					client_order_id: row.client_order_id,
-					error: "quote_session_unacked_at_restart",
-				});
-				unacked += 1;
-				continue;
-			}
-			if (retained?.has(row.order_id)) {
-				const target = {
-					orderId: row.order_id,
-					clientOrderId: row.client_order_id,
-					tokenId: row.token_id ?? "",
-					createdAtMs: row.created_at.getTime(),
-				};
-				const result = await deps.venue.getOrder(row.order_id);
-				if (!("found" in result)) {
-					if (deps.executionMode === "paper")
-						throw new Error("paper_order_unresolved");
-					await ledger.markCanceled({
-						client_order_id: row.client_order_id,
-						reason: "quote_session_stopped",
-					});
-					pendingSettlements.set(row.client_order_id, {
-						target,
-						reason: "quote_session_stopped",
-						kind: "not_found_live",
-						knownMatchedPendingFill: false,
-						enqueuedAtMs: deps.now(),
-						attempts: 0,
-					});
-					// The wallet just listed this ID. Do not send a replacement on a contradictory read.
-					throw new Error("retained_order_unresolved");
-				}
-				const receipt = result.found;
-				if (receipt.order_id !== row.order_id)
-					throw new Error("retained_identity_mismatch");
-				if (receipt.status === "canceled" || receipt.status === "filled") {
-					await applyTerminalReceipt(target, receipt, "quote_session_stopped");
-					continue;
-				}
-				const price = row.limit_price ?? 0,
-					level = row.quote_level ?? -1,
-					shares = Number(((row.size_usdc ?? 0) / price).toFixed(8));
-				if (
-					receipt.status === "open" &&
-					receipt.filled_size_usdc === 0 &&
-					(receipt.total_shares ?? 0) === 0 &&
-					row.fill_id &&
-					row.token_id &&
-					deps.tokenIds.includes(row.token_id) &&
-					Number.isSafeInteger(level) &&
-					level >= 0 &&
-					price > 0 &&
-					price < 1 &&
-					Number.isFinite(shares) &&
-					shares > 0 &&
-					!adopted.some((o) => o.tokenId === row.token_id && o.level === level)
-				) {
-					adopted.push({
-						...target,
-						fillId: row.fill_id,
-						level,
-						limitPrice: price,
-						shares,
-						placedAtMs: target.createdAtMs,
-						placementMeta: row.placement_meta,
-					});
-					continue;
-				}
-			}
-			await cancelAndSettle(
-				{
-					orderId: row.order_id,
-					clientOrderId: row.client_order_id,
-					tokenId: row.token_id ?? "",
-					createdAtMs: row.created_at.getTime(),
-				},
-				"quote_session_stopped",
-				outsideEvaluation("sync"),
-			);
-			cancelled += 1;
 		}
 		owned = adopted;
 		needsSync = false;
@@ -2753,7 +2770,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						},
 						"quote session evaluation failed; withdrawing owned orders",
 					);
-					if (!cancelFailed) {
+					if (!cancelFailed || (needsSync && deps.adoptRestingOrders)) {
 						await cancelAll("quote_facts_blocked", {
 							...outsideEvaluation("failure"),
 							trigger,

@@ -437,6 +437,48 @@ function harness(options: {
 }
 
 describe("quote session", () => {
+	it.each([A, B])(
+		"withdraws verified siblings when retained token %s cannot be read",
+		async (missing) => {
+			const h = harness({
+				executionMode: "live",
+				adoptRestingOrders: new Set([A, B]),
+				openRows: [A, B].map((token) => ({
+					client_order_id: `coid-${token}`,
+					order_id: token,
+					fill_id: `prior:${token}:0:1`,
+					token_id: token,
+					mode: "live" as const,
+					status: "open" as const,
+					billing_account_id: "billing-1",
+					target_id: TARGET,
+					market_id: MARKET,
+					created_at: new Date(999990),
+					quote_level: 0,
+					limit_price: 0.47,
+					size_usdc: 2.35,
+				})),
+				getOrder: async (id) => {
+					if (id === missing) throw new Error("receipt unavailable");
+					return {
+						found: {
+							order_id: id,
+							status: "open",
+							filled_size_usdc: 0,
+						} as OrderReceipt,
+					};
+				},
+				decide: () => decision({ signature: "hold", orders: [] }),
+			});
+			await h.session.idle();
+			expect(h.log.filter((x) => x.startsWith("cancel:"))).toEqual([
+				`cancel:${missing === A ? B : A}`,
+			]);
+			expect(h.inputs).toHaveLength(0);
+			expect(h.intents).toHaveLength(0);
+			await h.session.stop("handover");
+		},
+	);
 	it("rechecks inventory after durable settlement even if getOrder stays absent", async () => {
 		let settled = false;
 		const reads: string[] = [];
