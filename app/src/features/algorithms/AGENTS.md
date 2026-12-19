@@ -13,7 +13,7 @@ Plugin home for every Poly trading algorithm family (`copy-trade/`, `market-make
 
 ## Pointers
 
-- **Required gate:** any design, implement or review here runs [poly-algorithm-principles-expert](https://poly.cognidao.org/knowledge/poly-algorithm-principles-expert) and records its `Component split` row. Algorithm, market selector and assignment guard are separate components; a change lives in exactly one.
+- **Required gate:** any design, implement or review here runs [poly-algorithm-principles-expert](https://poly.cognidao.org/knowledge/poly-algorithm-principles-expert). Design and review artifacts record its `Component split` row. Algorithm, market selector and assignment guard are separate components; a change lives in exactly one, plus wiring.
 - [Poly algorithm contract](https://poly.cognidao.org/knowledge/poly-algorithm-contract)
 - [Poly copy-trade pipeline](https://poly.cognidao.org/knowledge/poly-copy-trade-pipeline)
 - Sibling layers: [../trading/AGENTS.md](../trading/AGENTS.md), [../wallet-watch/AGENTS.md](../wallet-watch/AGENTS.md), [../capability-plane/AGENTS.md](../capability-plane/AGENTS.md)

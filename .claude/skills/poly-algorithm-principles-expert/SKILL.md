@@ -1,6 +1,6 @@
 ---
 name: poly-algorithm-principles-expert
-description: Strict gate for the split between Poly trading algorithms, market selectors and assignment guards. Load before you design, review, implement or review an implementation that touches app/src/features/algorithms, app/src/features/assignment-guards, the poly.account-algorithms config/market/risk objects, maker lane wiring or maker presets, or when deciding which component owns a new knob, field, term or rule.
+description: Strict gate for the split between Poly trading algorithms, market selectors and assignment guards. Load before you design, implement or review a change to app/src/features/algorithms, app/src/features/assignment-guards, app/src/bootstrap/jobs/market-maker-*.job.ts, capability-plane/algorithm-control-handler.ts, maker lane wiring in bootstrap/container.ts, maker presets, the poly.account-algorithms config/market/maxMarkets/risk fields, or a build-algorithms design atom, or when deciding which component owns a new knob, field, term or rule.
 ---
 
 # poly-algorithm-principles-expert
