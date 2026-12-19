@@ -29,7 +29,8 @@
  *   - STALE_FACT_NAMED — a `stale_facts` decision's detail names the input
  *     and its age per token at decision time.
  *   - PLANNER_DIGEST_ON_EVERY_DECISION — every decision record carries the
- *     build-time git tree hash of `./market-maker/`.
+ *     build-time planner digest (`./planner-digest.ts`: the name-keyed git
+ *     tree hash of `planner/` plus the market-ranker selector's rules).
  *   - SIGNATURE_IS_THE_PLAN — the write-on-change signature covers version,
  *     status, reason, detail and the desired quotes, never clocks or orderIds.
  * Side-effects: IO through the injected account reader only.

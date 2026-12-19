@@ -482,6 +482,10 @@ function createUnavailableWorkItemCommand(): WorkItemCommandPort {
 // registry (see shared/util/process-singleton.ts), not in a module variable.
 const CONTAINER_KEY = "bootstrap.container";
 export const DECISION_BATCH_WRITER_KEY = "poly.trading.decision-batch-writer";
+/** task.1791071173 — one Gamma client (its condition caches are facts) per process. */
+export const GAMMA_LIVE_GAME_CLIENT_KEY = "poly.market-data.gamma-live-game-client";
+/** task.1791071173 — one shared sports-universe source per process. */
+export const SPORTS_UNIVERSE_SOURCE_KEY = "poly.market-data.sports-universe-source";
 let _decisionWriter: DecisionBatchWriter | null = null;
 let _temporalConnection: TemporalConnection | null = null;
 let _workflowClient: WorkflowClient | null = null;
@@ -742,6 +746,8 @@ export function getContainer(): Container {
 export function resetContainer(): void {
 	clearProcessSingleton(CONTAINER_KEY);
 	clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
+	clearProcessSingleton(GAMMA_LIVE_GAME_CLIENT_KEY);
+	clearProcessSingleton(SPORTS_UNIVERSE_SOURCE_KEY);
 	_webhookRegistrations = null;
 	// task.5016 — retire the elector first (releases the advisory lock,
 	// fire-and-forget: tests re-create containers; nothing blocks here), then
@@ -3215,6 +3221,7 @@ function createContainer(): Container {
 					feedModule,
 					laneModule,
 					gammaModule,
+					universeModule,
 					sourcesModule,
 					paperModule,
 					riskModule,
@@ -3226,6 +3233,7 @@ function createContainer(): Container {
 					import("@/features/algorithms/market-maker/runtime"),
 					import("@/features/algorithms/market-maker/runtime"),
 					import("@/adapters/server/market-data/gamma-live-game"),
+					import("@/adapters/server/market-data/sports-universe-source"),
 					import("@/bootstrap/jobs/market-maker-sources"),
 					import("@/features/paper-accounts"),
 					import("@/features/algorithms/market-maker/runtime"),
@@ -3235,6 +3243,19 @@ function createContainer(): Container {
 					),
 				]);
 				if (!current()) return;
+				// task.1791071173 — ONE Gamma client and ONE sports-universe source
+				// per process: every lane's universe read shares one covering keyset
+				// read per 30 s instead of rereading ~70 pages each per minute.
+				const gamma = processSingleton(
+					GAMMA_LIVE_GAME_CLIENT_KEY,
+					() => new gammaModule.GammaLiveGameClient(),
+				);
+				const sportsUniverse = processSingleton(SPORTS_UNIVERSE_SOURCE_KEY, () =>
+					universeModule.createSportsUniverseSource({
+						client: gamma,
+						logger: log as unknown as import("@/adapters/server/market-data/sports-universe-source").SportsUniverseSourceLogger,
+					}),
+				);
 				const gammaMetadata = metadataModule.createGammaMetadataRecorder({
 					db: serviceDb as unknown as Parameters<
 						typeof metadataModule.createGammaMetadataRecorder
@@ -3345,7 +3366,6 @@ function createContainer(): Container {
 							await marketSources.close();
 							return;
 						}
-						const gamma = new gammaModule.GammaLiveGameClient();
 						const readGammaMarket = async (conditionId: string) => {
 							const market = await gamma.readMarket(conditionId);
 							if (market) await gammaMetadata.record([market]);
@@ -3376,19 +3396,18 @@ function createContainer(): Container {
 							isCurrent: current,
 							captureExecution: () => controlRuntime.capture(billingAccountId),
 							// task.1791071081 — the ranked universe, with truncation reported.
+							// task.1791071173 — through the process-wide shared source.
 							listUniverse: (window) =>
 								resolvedLane.market.kind === "ranked_universe" ||
 								resolvedLane.market.kind === "condition"
-									? gamma.readSportsUniverse(window)
+									? sportsUniverse.read(window)
 									: gamma.readSelectedUniverse(
 											window,
 											resolvedLane.market.kind,
 										),
 							listGameMarkets: (window) =>
 								resolvedLane.market.kind === "ranked_universe"
-									? gamma
-											.readSportsUniverse(window)
-											.then((read) => read.markets)
+									? sportsUniverse.read(window).then((read) => read.markets)
 									: resolvedLane.market.kind === "live_soccer_then_nba"
 										? gamma.listCanaryMarkets(window)
 										: resolvedLane.market.kind ===

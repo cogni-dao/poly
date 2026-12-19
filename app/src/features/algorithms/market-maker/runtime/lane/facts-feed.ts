@@ -35,6 +35,10 @@
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import type { SportsEventState } from "@cogni/poly-market-provider/adapters/polymarket";
+import type {
+	MarketAdmissionStage,
+	MarketRankInput,
+} from "@/features/algorithms/selectors";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	isMarketMakerEarlyLive,
@@ -46,10 +50,6 @@ import {
 	type MarketMakerGameState,
 	type MarketMakerTokenMetadata,
 } from "../../planner/plan";
-import type {
-	MarketAdmissionStage,
-	MarketRankInput,
-} from "../../planner/rank-markets";
 import type {
 	MarketMakerAssignment,
 	MarketMakerFactsFeed,

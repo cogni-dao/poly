@@ -3,11 +3,10 @@
 
 /**
  * The market-maker-pricing-engine falsifiers (task.1791071054), the planner
- * purity guard, the run-fact split and the build-time planner digest.
+ * purity guard and the run-fact split (the digest test: market-selector.test.ts).
  */
 
-import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -29,10 +28,7 @@ import {
 	staleOwnedBids,
 } from "@/features/algorithms/market-maker";
 import { planTwoSidedQuotes } from "@/features/algorithms/market-maker/planner/plan";
-import {
-	createMarketMakerRuntime,
-	MARKET_MAKER_PLANNER_DIGEST,
-} from "@/features/algorithms/market-maker/runtime";
+import { createMarketMakerRuntime } from "@/features/algorithms/market-maker/runtime";
 import { createMarketMakerFactsFeed } from "@/features/algorithms/market-maker/runtime/lane/facts-feed";
 
 const NOW = Date.parse("2026-12-10T23:00:00.000Z");
@@ -1092,32 +1088,7 @@ function forbiddenPlannerUses(source: string): string[] {
 	return found;
 }
 
-/** `git rev-parse HEAD:<dir>` for a flat directory, computed from the files. */
-function gitTreeHash(dir: string): string {
-	const entries = readdirSync(dir)
-		.map((name) => {
-			const file = path.join(dir, name);
-			const stat = statSync(file);
-			if (!stat.isFile())
-				throw new Error(`planner dir must stay flat: ${name}`);
-			const data = readFileSync(file);
-			const blob = createHash("sha1")
-				.update(Buffer.concat([Buffer.from(`blob ${data.length}\0`), data]))
-				.digest();
-			const mode = stat.mode & 0o111 ? "100755" : "100644";
-			return {
-				name,
-				bytes: Buffer.concat([Buffer.from(`${mode} ${name}\0`), blob]),
-			};
-		})
-		.sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
-	const body = Buffer.concat(entries.map((entry) => entry.bytes));
-	return createHash("sha1")
-		.update(Buffer.concat([Buffer.from(`tree ${body.length}\0`), body]))
-		.digest("hex");
-}
-
-describe("market-maker planner boundary and digest", () => {
+describe("market-maker planner boundary", () => {
 	it("the purity guard rejects I/O and outside imports and accepts relative imports", () => {
 		expect(
 			forbiddenPlannerUses('import type { X } from "./plan";\nconst a = 1;'),
@@ -1131,12 +1102,11 @@ describe("market-maker planner boundary and digest", () => {
 
 	it("the planner directory imports nothing outside itself and does no I/O", () => {
 		const files = readdirSync(PLANNER_DIR);
-		// task.1791071081: the v0 ranker lives here so the planner digest covers it;
-		// task.1791071082: so does the eager stale check.
+		// task.1791071082: the eager stale check lives here so the digest covers
+		// it; story.5052: the ranker is the market-ranker selector's rule file.
 		expect(files.sort()).toEqual([
 			"input-split.ts",
 			"plan.ts",
-			"rank-markets.ts",
 			"stale-bids.ts",
 		]);
 		for (const file of files) {
@@ -1146,11 +1116,6 @@ describe("market-maker planner boundary and digest", () => {
 				),
 			).toEqual([]);
 		}
-	});
-
-	it("the committed planner digest is the git tree hash of the planner directory", () => {
-		// On drift, paste this value into market-maker-planner-digest.ts.
-		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(gitTreeHash(PLANNER_DIR));
 	});
 });
 
