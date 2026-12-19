@@ -23,6 +23,7 @@ export type {
   PolyClobApiKeyCreds,
   PolyTraderSigningContext,
   PolyTraderWalletPort,
+  PolyWalletDeliveredAsset,
   PolyWalletWithdrawalAsset,
   PolyWalletWithdrawalInput,
   PolyWalletWithdrawalResult,
