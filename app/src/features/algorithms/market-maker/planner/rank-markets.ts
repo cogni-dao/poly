@@ -34,6 +34,10 @@
  *     parameterized overrides.
  *   - HELD_RANK — `keep` reports every held market's rank (null when it left
  *     the eligible universe); the lane's slot yield treats null as worst.
+ *   - LINES_BELOW_MONEYLINES (v1.1) — `marketTypeScore` demotes line markets
+ *     (`totals`, `spreads`) by a frozen score so a moneyline ranks first unless
+ *     the line's microstructure is clearly better. It reorders only: it never
+ *     changes admission, so slates with no admissible moneyline still fill.
  * Side-effects: none
  * Links: task.1791071081, task.1791071109, task.1791071115; the prior's
  *   source is the PR #460 evidence bundle at
@@ -48,7 +52,7 @@
 /** Candidate admission stage: `"live"` checks traded volume; `"pre_start"` gates on book/spread/odds only. */
 export type MarketAdmissionStage = "live" | "pre_start";
 
-export const MARKET_RANKER_VERSION = "market-ranker/v1";
+export const MARKET_RANKER_VERSION = "market-ranker/v1.1";
 
 /** One eligible live market as the universe feed reports it. */
 export interface MarketRankInput {
@@ -123,6 +127,18 @@ export interface MarketRankerConfig {
 	readonly expectedGameMinutes: Readonly<Record<string, number>>;
 	/** Score added for a neg-risk market (0 in v0: logged, not weighed). */
 	readonly negRiskWeight: number;
+	/**
+	 * Score added by Gamma `sportsMarketType` (lowercase), v1.1. Line markets
+	 * (`totals`, `spreads`) sit near 0.50 by construction, drift with the clock
+	 * between scoring jumps and so fill one leg far more often than both; on
+	 * settled net P&L they trail moneylines in Poly production (12-05→19:
+	 * moneyline +0.8%, spreads −9.4%, totals −5.3% of cost), RN1's same week
+	 * (moneyline −0.6%, spreads −6.4% t −2.8, totals −2.2% t −5.0) and RN1's
+	 * 90-day net (soccer and NBA totals fail). Reorders only; never gates.
+	 */
+	readonly marketTypeScore: Readonly<Record<string, number>>;
+	/** `marketTypeScore` for a type it does not list. */
+	readonly unmeasuredMarketTypeScore: number;
 	/** Minimum Gamma resting liquidity (USD) for candidate admission. */
 	readonly minLiquidityUsd: number;
 	/** Fallback resting liquidity floor (USD) when `coreAllowedMarketPairs` is non-empty (matches `minLiquidityUsd` under uniform gating). */
@@ -188,6 +204,8 @@ export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 	minutesHorizon: 60,
 	expectedGameMinutes: Object.freeze({ soccer: 115, nba: 150, default: 150 }),
 	negRiskWeight: 0,
+	marketTypeScore: Object.freeze({ moneyline: 0, spreads: -2, totals: -2 }),
+	unmeasuredMarketTypeScore: 0,
 	minLiquidityUsd: 3_000,
 	minMajorFallbackLiquidityUsd: 3_000,
 	minVolumeUsd: 5_000,
@@ -314,6 +332,16 @@ function priorTerm(prior: number, config: MarketRankerConfig): number {
 		return scaled;
 	}
 	return Math.max(-cap, Math.min(cap, scaled));
+}
+
+function marketTypeTerm(
+	input: MarketRankInput,
+	config: MarketRankerConfig,
+): number {
+	const value =
+		config.marketTypeScore[input.marketType.trim().toLowerCase()] ??
+		config.unmeasuredMarketTypeScore;
+	return Number.isFinite(value) ? value : 0;
 }
 
 function spreadCents(input: MarketRankInput): number | null {
@@ -455,6 +483,7 @@ export function scoreMarket(
 		oddsTerm +
 		flowTerm +
 		minutesTerm +
+		marketTypeTerm(input, config) +
 		(input.negRisk ? config.negRiskWeight : 0);
 	const score = Number.isFinite(rawScore) ? round(rawScore, 6) : 0;
 	return {
