@@ -15,6 +15,9 @@
  *   injecting the app-role `Database`, the principal, and a request context.
  *   That version split is why the two halves live apart; see the contract's
  *   header for the evidence.
+ *   One exception (task.1791071166): `createLaneReadToolSource` builds a source with NO
+ *   principal and NO credential over other lanes' public arm stamps. The executor factory
+ *   holds that one at module scope; its fetch is injected from `@bootstrap/twin/stamp-fetch`.
  * Invariants:
  *   - PRINCIPAL_BY_CLOSURE_NOT_BY_CONTEXT — the principal arrives as a
  *     constructor argument and lives in a closure. It is NOT added to
