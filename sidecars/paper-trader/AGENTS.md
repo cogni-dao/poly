@@ -53,8 +53,8 @@ Python sidecar wrapping [`agent-next/polymarket-paper-trader`](https://github.co
 | `POST /place-maker-order-v1` | Exact-token post-only maker admission | `200 OrderReceipt` | `422` on refusal |
 | `POST /place-order`              | Submit a paper limit order   | `200 OrderReceipt`                       | `502` per upstream cause       |
 | `GET /orders?account_id=...&starting_balance_usdc=...` | Account open-order truth | `200 OrderReceipt[]` | `503` if shadow unavailable |
-| `POST /orders/{order_id}/cancel` | Idempotent cancel            | `204`                                    | `404` swallowed by adapter     |
-| `GET /orders/{order_id}`         | Status lookup                | `200 OrderReceipt`                       | `404` → `not_found` in adapter |
+| `POST /orders/{order_id}/cancel` | Idempotent cancel            | `204`                                    | `404` swallowed by adapter; `410` see Notes |
+| `GET /orders/{order_id}`         | Status lookup                | `200 OrderReceipt`                       | `404` → `not_found`; `410` see Notes |
 
 Response shape on `200`: matches `OrderReceiptSchema` from `@cogni/poly-market-provider`. Filled receipts use the engine's realized `amount_usd`, average price, shares, and fee. Non-filled receipts omit those realized fields rather than echoing intent values.
 
@@ -84,4 +84,5 @@ Cogni `market_id` is shaped `"prediction-market:polymarket:<conditionId>"` (per 
 - v0 ships **ephemeral SQLite** at `${PM_TRADER_DATA_DIR}/<opaque-account-key>/`. Each request carries a connection id and declared seed; one tenant can never see another tenant's cash, orders, positions, or fill loop.
 - Account starting balance comes from the tenant's immutable `paper_seed_usdc`. Cogni's grant caps remain the authorization gate; the engine balance is account state, never a deployment-wide substitute.
 - This image is a trusted private companion in the same workload allocation. The operator derives PAPER_SIDECAR_URL from its declared private port; no public ingress is allowed. Local Compose may still use loopback. AUTH_SECRET and database credentials stay on the app.
+- bug.5201: cancel and get answer `410 {code: simulator_state_lost, issuedBoot, currentBoot}` for this account's well-formed ID from another boot, only when this process found no simulator files for the account on its first start attempt. Otherwise `404`. The proof assumes one uvicorn worker per sidecar: each worker has its own `BOOT_ID`.
 - Logging: JSON-ish single-line to stdout, with `event=…` keys + `client_order_id=…` for cross-service joins in Grafana/Loki.

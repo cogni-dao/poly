@@ -264,6 +264,56 @@ describe("PaperAdapter — sidecar IPC", () => {
 	});
 });
 
+describe("PaperAdapter — prior-boot orders (bug.5201)", () => {
+	const lost = {
+		code: "simulator_state_lost",
+		issuedBoot: "0123456789ab",
+		currentBoot: "ba9876543210",
+	};
+	const gone = (detail: unknown) =>
+		new Response(JSON.stringify({ detail }), {
+			status: 410,
+			headers: { "content-type": "application/json" },
+		});
+
+	it("maps a well-formed 410 to not_found with simulatorLost on get and cancel", async () => {
+		const fetchImpl = vi.fn().mockImplementation(async () => gone(lost));
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl,
+		});
+		const expected = {
+			status: "not_found",
+			simulatorLost: { issuedBoot: "0123456789ab", currentBoot: "ba9876543210" },
+		};
+		await expect(adapter.getOrder("k-0123456789ab-1")).resolves.toEqual(expected);
+		await expect(
+			adapter.cancelOrderWithOutcome("k-0123456789ab-1"),
+		).resolves.toEqual(expected);
+	});
+
+	it("throws on a 410 that does not prove two distinct boots", async () => {
+		for (const detail of [
+			{ ...lost, currentBoot: lost.issuedBoot },
+			{ ...lost, code: "gone" },
+			{ ...lost, issuedBoot: "nothex" },
+			"simulator_state_lost",
+		]) {
+			const fetchImpl = vi.fn().mockImplementation(async () => gone(detail));
+			const adapter = new PaperAdapter({
+				sidecarBaseUrl: "http://sidecar:9100",
+				...PAPER_ACCOUNT_CONFIG,
+				fetchImpl,
+			});
+			await expect(adapter.getOrder("x")).rejects.toThrow(/get-order failed: 410/);
+			await expect(adapter.cancelOrderWithOutcome("x")).rejects.toThrow(
+				/cancel-order failed: 410/,
+			);
+		}
+	});
+});
+
 describe("PaperAdapter — readSource delegation", () => {
 	it("getMarketConstraints delegates to readSource verbatim", async () => {
 		const fetchImpl = vi.fn();
