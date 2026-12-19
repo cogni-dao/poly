@@ -2,26 +2,32 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * The process-wide shared sports-universe source (task.1791071173): one
- * covering Gamma read per freshness window serves every caller its own
- * window's rows; expired snapshots are never served; concurrent misses join;
- * failures are not cached; truncation reaches every caller.
+ * The process-wide shared sports-universe source (task.1791071173): callers
+ * with the same snapped window share one Gamma read per ttl and each gets its
+ * own window's rows; different horizons read separately; a truncated shared
+ * read never reaches a caller whose own read is complete; expired snapshots
+ * are never served; concurrent misses join; failures are not cached.
  */
 
 import { describe, expect, it } from "vitest";
 
 import {
 	GAMMA_SOCCER_TAG_ID,
+	type GammaSportsUniverseRead,
 	GammaLiveGameClient,
+	type SportsUniverseBands,
+	sportsUniverseBands,
 } from "@/adapters/server/market-data/gamma-live-game";
 import {
+	bucketSportsUniverseBands,
 	createSportsUniverseSource,
 	SPORTS_UNIVERSE_TTL_MS,
 } from "@/adapters/server/market-data/sports-universe-source";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
-const T0 = Date.parse("2026-12-19T20:00:00.000Z");
+/** One minute into a 15-min grid cell, so a two-minute test stays in one bucket. */
+const T0 = Date.parse("2026-12-19T20:01:00.000Z");
 const LOOKBACK = 4 * HOUR;
 
 interface FakeRow {
@@ -120,7 +126,7 @@ const ids = (markets: readonly { conditionId: string }[]) =>
 	markets.map((m) => m.conditionId).sort();
 
 describe("createSportsUniverseSource", () => {
-	it("serves every caller exactly its own window's rows from one covering read", async () => {
+	it("gives each caller exactly its own window's rows; one read per horizon per ttl", async () => {
 		const rows = fakeRows();
 		const gamma = fakeGamma(rows);
 		let clock = T0;
@@ -134,10 +140,10 @@ describe("createSportsUniverseSource", () => {
 			logger,
 			now: () => clock,
 		});
-		// Prime the demand with every lookahead the lanes use, then compare.
 		const lookaheads = [HOUR, 4 * HOUR, 24 * HOUR];
 		for (const la of lookaheads) await source.read(windowAt(clock, la));
-		const reads = logger.lines.length;
+		// Different horizons never widen each other: one read each.
+		expect(logger.lines).toHaveLength(3);
 		clock += 20_000;
 		for (const la of lookaheads) {
 			const shared = await source.read(windowAt(clock, la));
@@ -147,9 +153,27 @@ describe("createSportsUniverseSource", () => {
 			}).readSportsUniverse(windowAt(clock, la));
 			expect(ids(shared.markets)).toEqual(ids(direct.markets));
 			expect(shared.markets.length).toBeGreaterThan(0);
+			expect(shared.readStartedAtMs).toBe(T0);
 		}
-		// The three lookaheads were served from cache, with no new Gamma read.
-		expect(logger.lines.length).toBe(reads);
+		// The same horizons 20 s later were served from their buckets.
+		expect(logger.lines).toHaveLength(3);
+	});
+
+	it("snaps a window to the grid so its bucket covers it", () => {
+		const window = windowAt(T0 + 7_000, 4 * HOUR);
+		const own = sportsUniverseBands(window, T0 + 7_000);
+		const bucket = bucketSportsUniverseBands(window, T0 + 7_000);
+		for (const band of ["band1", "band2"] as const) {
+			expect(bucket[band].endDateMin.getTime()).toBeLessThanOrEqual(
+				own[band].endDateMin.getTime(),
+			);
+			expect(bucket[band].endDateMax.getTime()).toBeGreaterThanOrEqual(
+				own[band].endDateMax.getTime(),
+			);
+		}
+		expect(
+			bucketSportsUniverseBands(windowAt(T0 + 60_000, 4 * HOUR), T0 + 60_000),
+		).toEqual(bucket);
 	});
 
 	it("reads Gamma once per ttl however many lanes ask", async () => {
@@ -234,36 +258,47 @@ describe("createSportsUniverseSource", () => {
 			expect(ids(result.markets)).toEqual(ids(results[0]?.markets ?? []));
 	});
 
-	it("reads again when a caller asks past the covering window, and reports truncation to every caller", async () => {
-		const read = {
-			markets: [],
-			truncatedByType: { "all:totals": 6_000 },
-			pageCapRows: 6_000,
-			pages: 60,
-		};
-		const asked: { band1Max: number }[] = [];
+	it("never hands a shared read's truncation to a caller whose own read is complete", async () => {
+		const asked: SportsUniverseBands[] = [];
 		const logger = silentLogger();
-		const source = createSportsUniverseSource({
-			client: {
-				readSportsUniverseBands: async (bands) => {
-					asked.push({ band1Max: bands.band1.endDateMax.getTime() });
-					return { ...read, bands, bandOf: new Map() };
-				},
+		const fake = (truncate: (bands: SportsUniverseBands) => boolean) => ({
+			readSportsUniverseBands: async (
+				bands: SportsUniverseBands,
+			): Promise<GammaSportsUniverseRead> => {
+				asked.push(bands);
+				return {
+					markets: [],
+					truncatedByType: truncate(bands) ? { "all:totals": 6_000 } : {},
+					pageCapRows: 6_000,
+					pages: 1,
+					bands,
+					bandsOf: new Map(),
+				};
 			},
-			logger,
-			now: () => T0,
 		});
-		const short = await source.read(windowAt(T0, HOUR));
-		expect(short.truncatedByType).toEqual({ "all:totals": 6_000 });
-		// Band 1 is floored at now + 12 h, so a 24 h lookahead is not covered.
-		const long = await source.read(windowAt(T0, 24 * HOUR));
-		expect(long.truncatedByType).toEqual({ "all:totals": 6_000 });
+		const nowMs = T0 + 7_000;
+		const window = windowAt(nowMs, HOUR);
+		const own = sportsUniverseBands(window, nowMs);
+		const sameAsOwn = (bands: SportsUniverseBands) =>
+			bands.band2.endDateMax.getTime() === own.band2.endDateMax.getTime() &&
+			bands.band1.endDateMin.getTime() === own.band1.endDateMin.getTime();
+		// The bucket read (wider) truncates; the caller's own read does not.
+		const narrow = await createSportsUniverseSource({
+			client: fake((bands) => !sameAsOwn(bands)),
+			logger,
+			now: () => nowMs,
+		}).read(window);
+		expect(narrow.truncatedByType).toEqual({});
 		expect(asked).toHaveLength(2);
-		expect(asked[1]?.band1Max).toBeGreaterThanOrEqual(T0 + 24 * HOUR);
-		// Both lookaheads are now in the demand: either is served from cache.
-		await source.read(windowAt(T0, HOUR));
-		await source.read(windowAt(T0, 24 * HOUR));
-		expect(asked).toHaveLength(2);
+		expect(asked[1]).toEqual(own);
+		expect(logger.lines[1]?.exact).toBe(true);
+		// A caller whose own read truncates is reported truncated.
+		const truncated = await createSportsUniverseSource({
+			client: fake(() => true),
+			logger,
+			now: () => nowMs,
+		}).read(window);
+		expect(truncated.truncatedByType).toEqual({ "all:totals": 6_000 });
 	});
 });
 

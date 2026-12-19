@@ -88,8 +88,8 @@ export interface SportsUniverseBands {
 /** A banded universe read: every row, the band it was listed in, and the pages read. */
 export interface GammaSportsUniverseRead extends GammaSportsUniverse {
 	readonly bands: SportsUniverseBands;
-	/** conditionId → the band of the list that supplied the row. */
-	readonly bandOf: ReadonlyMap<string, 1 | 2>;
+	/** conditionId → the bands of every list that listed the row. */
+	readonly bandsOf: ReadonlyMap<string, ReadonlySet<1 | 2>>;
 	/** Gamma requests the read spent (keyset pages over every list). */
 	readonly pages: number;
 }
@@ -120,33 +120,13 @@ export function sportsUniverseBands(
 	};
 }
 
-function windowCovers(
-	outer: GammaEndDateWindow,
-	inner: GammaEndDateWindow,
-): boolean {
-	return (
-		outer.endDateMin.getTime() <= inner.endDateMin.getTime() &&
-		outer.endDateMax.getTime() >= inner.endDateMax.getTime()
-	);
-}
-
-/** Pure: whether a read of `outer` holds every row a read of `inner` would list. */
-export function sportsUniverseBandsCover(
-	outer: SportsUniverseBands,
-	inner: SportsUniverseBands,
-): boolean {
-	return (
-		windowCovers(outer.band1, inner.band1) &&
-		windowCovers(outer.band2, inner.band2)
-	);
-}
-
 /**
  * Pure: the rows of a covering read that a read of `bands` would list — each
- * row kept when its `endDate` falls in the band of the list that supplied it
+ * row kept when its `endDate` falls in the band of any list that listed it
  * (inclusive, Gamma's filter). A row without a parsable `endDate` is kept:
  * Gamma listed it, and nothing places it outside. Truncation is passed through
- * unchanged, so a list truncated in the covering read stays truncated.
+ * unchanged: the shared source serves a truncated read only to callers whose
+ * bands equal the read's (task.1791071173), where the slice is the whole read.
  */
 export function sliceSportsUniverse(
 	read: GammaSportsUniverseRead,
@@ -155,10 +135,14 @@ export function sliceSportsUniverse(
 	const markets = read.markets.filter((game) => {
 		const endMs = Date.parse(game.endDate ?? "");
 		if (!Number.isFinite(endMs)) return true;
-		const band = read.bandOf.get(game.conditionId) === 2 ? bands.band2 : bands.band1;
-		return (
-			endMs >= band.endDateMin.getTime() && endMs <= band.endDateMax.getTime()
-		);
+		const listed = read.bandsOf.get(game.conditionId) ?? new Set([1]);
+		return [...listed].some((index) => {
+			const band = index === 2 ? bands.band2 : bands.band1;
+			return (
+				endMs >= band.endDateMin.getTime() &&
+				endMs <= band.endDateMax.getTime()
+			);
+		});
 	});
 	return {
 		markets,
@@ -1015,7 +999,15 @@ export class GammaLiveGameClient {
 				.filter((slug): slug is string => slug !== null),
 		);
 		const out = new Map<string, GammaMarketGame>();
-		const bandOf = new Map<string, 1 | 2>();
+		const bandsOf = new Map<string, Set<1 | 2>>();
+		reads.forEach((read, index) => {
+			const band = lists[index]?.window === band2Window ? 2 : 1;
+			for (const game of read.rows) {
+				const listed = bandsOf.get(game.conditionId) ?? new Set<1 | 2>();
+				listed.add(band);
+				bandsOf.set(game.conditionId, listed);
+			}
+		});
 		for (const game of soccerRows) {
 			out.set(
 				game.conditionId,
@@ -1028,10 +1020,8 @@ export class GammaLiveGameClient {
 		reads.forEach((read, index) => {
 			const list = lists[index];
 			if (list?.tag !== null) return;
-			const band = list.window === band2Window ? 2 : 1;
 			for (const game of read.rows) {
 				if (out.has(game.conditionId)) continue;
-				bandOf.set(game.conditionId, band);
 				const isSoccerEvent =
 					game.eventSlug !== null && soccerEvents.has(game.eventSlug);
 				out.set(
@@ -1050,7 +1040,7 @@ export class GammaLiveGameClient {
 			truncatedByType,
 			pageCapRows: GAMMA_UNIVERSE_PAGE_CAP_ROWS,
 			bands,
-			bandOf,
+			bandsOf,
 			pages: reads.reduce((sum, read) => sum + read.pages, 0),
 		};
 	}

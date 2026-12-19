@@ -15,15 +15,16 @@
  *   - FRESH_OR_READ — a snapshot is served only while
  *     `now - readStartedAtMs <= ttlMs`; an expired one is never served, even
  *     when Gamma fails.
+ *   - BUCKETED_SHARING — a caller's window is snapped to a fixed grid (start
+ *     down, end and now up, 15 min): callers with the same horizon share one
+ *     read; different horizons read separately, so no lane widens another's.
  *   - OWN_WINDOW_SLICE — each caller gets exactly the rows its own window's
  *     bands list (`sliceSportsUniverse`), never rows outside its lookahead.
- *   - COVERING_READ — a miss reads the widest lookback and lookahead requested
- *     in the last `demandWindowMs`, padded by the ttl, so every caller in the
- *     next ttl is covered by that one read.
- *   - SINGLE_FLIGHT — a miss joins the in-flight read when it covers the
- *     caller; a failed read rejects its joiners and caches nothing.
- *   - TRUNCATION_REACHES_EVERY_CALLER — a list truncated in the covering read
- *     is reported truncated in every slice.
+ *   - OWN_TRUNCATION_ONLY — a read that truncates a list is served only to
+ *     callers whose bands equal its own; any other caller reads its own
+ *     bands, so a caller is truncated only when its own read truncates.
+ *   - SINGLE_FLIGHT — callers of one bucket join one in-flight read; a failed
+ *     read rejects its joiners and caches nothing.
  * Side-effects: IO through the client; one `poly.market_universe.read` log line
  *   per Gamma read.
  * Links: task.1791071173, bug.5213,
@@ -41,18 +42,21 @@ import {
 	type SportsUniverseBands,
 	sliceSportsUniverse,
 	sportsUniverseBands,
-	sportsUniverseBandsCover,
 } from "./gamma-live-game";
 
-/** Default freshness window: at most two Gamma universe reads a minute per process. */
+/** Default freshness window: at most two reads a minute per window bucket. */
 export const SPORTS_UNIVERSE_TTL_MS = 30_000;
-/** How long a caller's lookback and lookahead keep widening the covering read. */
-export const SPORTS_UNIVERSE_DEMAND_WINDOW_MS = 10 * 60_000;
+/** Window grid: callers whose snapped windows match share one read. */
+export const SPORTS_UNIVERSE_GRID_MS = 15 * 60_000;
 
 /** The window a caller asks for: Gamma `end_date_min` / `end_date_max`. */
 export type SportsUniverseWindow = GammaEndDateWindow;
 
-/** One caller's view of the shared universe. Stable contract (story.5052 consumes it). */
+/**
+ * One caller's view of the shared universe. Stable contract: features consume
+ * it through an injected function (the lane's `listUniverse`), never by
+ * importing this adapter module.
+ */
 export interface SportsUniverseSnapshot extends GammaSportsUniverse {
 	/** When the Gamma read that supplied these rows began (epoch ms); rows are no older. */
 	readonly readStartedAtMs: number;
@@ -73,13 +77,38 @@ export interface SportsUniverseSourceDeps {
 	readonly logger: SportsUniverseSourceLogger;
 	readonly now?: () => number;
 	readonly ttlMs?: number;
-	readonly demandWindowMs?: number;
+	readonly gridMs?: number;
 }
 
-interface Demand {
-	readonly atMs: number;
-	readonly lookbackMs: number;
-	readonly lookaheadMs: number;
+/**
+ * Pure: the bucket bands of a caller's window — start snapped down, end and
+ * now snapped up to the grid — so they cover the caller's own bands.
+ */
+export function bucketSportsUniverseBands(
+	window: SportsUniverseWindow,
+	nowMs: number,
+	gridMs: number = SPORTS_UNIVERSE_GRID_MS,
+): SportsUniverseBands {
+	const down = (ms: number) => Math.floor(ms / gridMs) * gridMs;
+	const up = (ms: number) => Math.ceil(ms / gridMs) * gridMs;
+	return sportsUniverseBands(
+		{
+			endDateMin: new Date(down(window.endDateMin.getTime())),
+			endDateMax: new Date(up(window.endDateMax.getTime())),
+		},
+		up(nowMs),
+	);
+}
+
+function bandsKey(bands: SportsUniverseBands): string {
+	return [
+		bands.band1.endDateMin,
+		bands.band1.endDateMax,
+		bands.band2.endDateMin,
+		bands.band2.endDateMax,
+	]
+		.map((date) => date.getTime())
+		.join("|");
 }
 
 interface Settled {
@@ -88,8 +117,6 @@ interface Settled {
 }
 
 interface InFlight {
-	readonly bands: SportsUniverseBands;
-	readonly startedAtMs: number;
 	readonly promise: Promise<Settled>;
 	joined: number;
 }
@@ -99,58 +126,35 @@ export function createSportsUniverseSource(
 ): SportsUniverseSource {
 	const now = deps.now ?? Date.now;
 	const ttlMs = Math.max(0, deps.ttlMs ?? SPORTS_UNIVERSE_TTL_MS);
-	const demandWindowMs = deps.demandWindowMs ?? SPORTS_UNIVERSE_DEMAND_WINDOW_MS;
-	let snapshot: Settled | null = null;
-	let inFlight: InFlight | null = null;
+	const gridMs = Math.max(1, deps.gridMs ?? SPORTS_UNIVERSE_GRID_MS);
+	const snapshots = new Map<string, Settled>();
+	const inFlight = new Map<string, InFlight>();
 	let servedSinceRead = 0;
-	const demands: Demand[] = [];
 
-	function view(settled: Settled, bands: SportsUniverseBands): SportsUniverseSnapshot {
-		return {
-			...sliceSportsUniverse(settled.read, bands),
-			readStartedAtMs: settled.startedAtMs,
-		};
-	}
-
-	function coveringBands(nowMs: number): {
-		bands: SportsUniverseBands;
-		lookbackMs: number;
-		lookaheadMs: number;
-	} {
-		while (demands.length > 0 && nowMs - (demands[0]?.atMs ?? nowMs) > demandWindowMs)
-			demands.shift();
-		let lookbackMs = 0;
-		let lookaheadMs = 0;
-		for (const demand of demands) {
-			lookbackMs = Math.max(lookbackMs, demand.lookbackMs);
-			lookaheadMs = Math.max(lookaheadMs, demand.lookaheadMs);
-		}
-		// Padding the end by the ttl (and the band-1 floor by evaluating it at
-		// now + ttl) covers every caller that asks again before this read expires.
-		const bands = sportsUniverseBands(
-			{
-				endDateMin: new Date(nowMs - lookbackMs),
-				endDateMax: new Date(nowMs + lookaheadMs + ttlMs),
-			},
-			nowMs + ttlMs,
-		);
-		return { bands, lookbackMs, lookaheadMs };
-	}
-
-	function startRead(nowMs: number): InFlight {
-		const { bands, lookbackMs, lookaheadMs } = coveringBands(nowMs);
+	function startRead(
+		key: string,
+		bands: SportsUniverseBands,
+		nowMs: number,
+		exact: boolean,
+	): InFlight {
 		const served = servedSinceRead;
 		servedSinceRead = 0;
+		const window = {
+			lookback_ms: nowMs - bands.band1.endDateMin.getTime(),
+			band1_end_ms: bands.band1.endDateMax.getTime() - nowMs,
+			band2_end_ms: bands.band2.endDateMax.getTime() - nowMs,
+			exact,
+			ttl_ms: ttlMs,
+		};
 		const flight: InFlight = {
-			bands,
-			startedAtMs: nowMs,
 			joined: 0,
 			promise: deps.client.readSportsUniverseBands(bands).then(
 				(read) => {
 					const settled = { read, startedAtMs: nowMs };
-					if (snapshot === null || snapshot.startedAtMs <= nowMs)
-						snapshot = settled;
-					if (inFlight === flight) inFlight = null;
+					const prior = snapshots.get(key);
+					if (prior === undefined || prior.startedAtMs <= nowMs)
+						snapshots.set(key, settled);
+					if (inFlight.get(key) === flight) inFlight.delete(key);
 					deps.logger.info(
 						{
 							event: EVENT_NAMES.POLY_MARKET_UNIVERSE_READ,
@@ -160,17 +164,15 @@ export function createSportsUniverseSource(
 							duration_ms: now() - nowMs,
 							served_since_last_read: served,
 							joined: flight.joined,
-							lookback_ms: lookbackMs,
-							lookahead_ms: lookaheadMs,
-							ttl_ms: ttlMs,
 							truncated_lists: Object.keys(read.truncatedByType),
+							...window,
 						},
 						"shared sports universe read",
 					);
 					return settled;
 				},
 				(error: unknown) => {
-					if (inFlight === flight) inFlight = null;
+					if (inFlight.get(key) === flight) inFlight.delete(key);
 					deps.logger.warn(
 						{
 							event: EVENT_NAMES.POLY_MARKET_UNIVERSE_READ,
@@ -179,9 +181,7 @@ export function createSportsUniverseSource(
 							duration_ms: now() - nowMs,
 							served_since_last_read: served,
 							joined: flight.joined,
-							lookback_ms: lookbackMs,
-							lookahead_ms: lookaheadMs,
-							ttl_ms: ttlMs,
+							...window,
 						},
 						"shared sports universe read failed",
 					);
@@ -189,34 +189,50 @@ export function createSportsUniverseSource(
 				},
 			),
 		};
-		inFlight = flight;
+		inFlight.set(key, flight);
 		return flight;
+	}
+
+	/** A fresh snapshot of these bands, or the in-flight / a new read of them. */
+	async function obtain(
+		bands: SportsUniverseBands,
+		nowMs: number,
+		exact: boolean,
+	): Promise<Settled> {
+		const key = bandsKey(bands);
+		const fresh = snapshots.get(key);
+		if (fresh !== undefined && nowMs - fresh.startedAtMs <= ttlMs) {
+			servedSinceRead++;
+			return fresh;
+		}
+		const pending = inFlight.get(key);
+		if (pending !== undefined) {
+			pending.joined++;
+			return pending.promise;
+		}
+		return startRead(key, bands, nowMs, exact).promise;
 	}
 
 	return {
 		async read(window) {
 			const nowMs = now();
+			for (const [key, settled] of snapshots)
+				if (nowMs - settled.startedAtMs > ttlMs) snapshots.delete(key);
 			const want = sportsUniverseBands(window, nowMs);
-			const fresh = snapshot;
-			if (
-				fresh !== null &&
-				nowMs - fresh.startedAtMs <= ttlMs &&
-				sportsUniverseBandsCover(fresh.read.bands, want)
-			) {
-				servedSinceRead++;
-				return view(fresh, want);
-			}
-			const pending = inFlight;
-			if (pending !== null && sportsUniverseBandsCover(pending.bands, want)) {
-				pending.joined++;
-				return view(await pending.promise, want);
-			}
-			demands.push({
-				atMs: nowMs,
-				lookbackMs: Math.max(0, nowMs - window.endDateMin.getTime()),
-				lookaheadMs: Math.max(0, window.endDateMax.getTime() - nowMs),
-			});
-			return view(await startRead(nowMs).promise, want);
+			const bucket = await obtain(
+				bucketSportsUniverseBands(window, nowMs, gridMs),
+				nowMs,
+				false,
+			);
+			const settled =
+				Object.keys(bucket.read.truncatedByType).length > 0 &&
+				bandsKey(bucket.read.bands) !== bandsKey(want)
+					? await obtain(want, nowMs, true)
+					: bucket;
+			return {
+				...sliceSportsUniverse(settled.read, want),
+				readStartedAtMs: settled.startedAtMs,
+			};
 		},
 	};
 }
