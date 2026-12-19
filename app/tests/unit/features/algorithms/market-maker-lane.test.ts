@@ -6424,11 +6424,11 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 					startMs: BASE_NOW - 60_000,
 				},
 				read: async () => ({
-				nightStartMs: guardNightStartMs(clock.ms),
-				nightLossUsd: 0,
-				totalLossUsd: 0,
-				openCostUsd,
-				unmarkedShares: 0,
+					nightStartMs: guardNightStartMs(clock.ms),
+					nightLossUsd: 0,
+					totalLossUsd: 0,
+					openCostUsd,
+					unmarkedShares: 0,
 				}),
 			}),
 			createFeed: (assignment) => ({

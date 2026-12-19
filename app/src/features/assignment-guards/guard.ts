@@ -160,7 +160,12 @@ export function createAssignmentRiskGuard(
 			if (ctx.nowMs < limits.startMs) {
 				latestReading = null;
 				if (
-					!throttled(loggedAtMs, "before_start", READING_LOG_EVERY_MS, ctx.nowMs)
+					!throttled(
+						loggedAtMs,
+						"before_start",
+						READING_LOG_EVERY_MS,
+						ctx.nowMs,
+					)
 				) {
 					ctx.log.info(
 						{

@@ -171,7 +171,6 @@ export function slotCapacityUsd(input: {
 	return Math.min(input.configuredMarketCapUsd, remainingUsd / slots);
 }
 
-
 /** Account-level limits of the reference experiment preset (not part of any config hash). */
 export const REFERENCE_ASSIGNMENT_GUARD_LIMITS = Object.freeze({
 	lossBudgetUsd: 50,

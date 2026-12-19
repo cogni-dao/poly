@@ -96,7 +96,11 @@ describe("maker preset library (task.1791071126)", () => {
 
 	it("drafts carry market, maxMarkets 1, risk and the full config, with run-time fields as placeholders", () => {
 		for (const preset of MARKET_MAKER_PRESETS) {
-			const draft = marketMakerPresetDraft(preset, "g1", REFERENCE_ASSIGNMENT_GUARD_LIMITS);
+			const draft = marketMakerPresetDraft(
+				preset,
+				"g1",
+				REFERENCE_ASSIGNMENT_GUARD_LIMITS,
+			);
 			expect(draft.stopPolicy).toBe("continuous");
 			expect(draft.config.maxMarkets).toBe(1);
 			expect(draft.config.market.kind).toBe("condition");
@@ -113,8 +117,16 @@ describe("maker preset library (task.1791071126)", () => {
 
 	it("two run tags give distinct experiment ids and aliases that pass the runner checks", () => {
 		for (const preset of MARKET_MAKER_PRESETS) {
-			const a = marketMakerPresetDraft(preset, "nba-por-ind", REFERENCE_ASSIGNMENT_GUARD_LIMITS);
-			const b = marketMakerPresetDraft(preset, "nba-lal-bos", REFERENCE_ASSIGNMENT_GUARD_LIMITS);
+			const a = marketMakerPresetDraft(
+				preset,
+				"nba-por-ind",
+				REFERENCE_ASSIGNMENT_GUARD_LIMITS,
+			);
+			const b = marketMakerPresetDraft(
+				preset,
+				"nba-lal-bos",
+				REFERENCE_ASSIGNMENT_GUARD_LIMITS,
+			);
 			expect(a.experimentId).not.toBe(b.experimentId);
 			expect(a.alias).not.toBe(b.alias);
 			expect(a.arm).toBe(preset.id);
@@ -129,10 +141,18 @@ describe("maker preset library (task.1791071126)", () => {
 			}
 		}
 		expect(() =>
-			marketMakerPresetDraft(MARKET_MAKER_PRESETS[0]!, "bad tag", REFERENCE_ASSIGNMENT_GUARD_LIMITS),
+			marketMakerPresetDraft(
+				MARKET_MAKER_PRESETS[0]!,
+				"bad tag",
+				REFERENCE_ASSIGNMENT_GUARD_LIMITS,
+			),
 		).toThrow();
 		expect(() =>
-			marketMakerPresetDraft(MARKET_MAKER_PRESETS[0]!, "x".repeat(21), REFERENCE_ASSIGNMENT_GUARD_LIMITS),
+			marketMakerPresetDraft(
+				MARKET_MAKER_PRESETS[0]!,
+				"x".repeat(21),
+				REFERENCE_ASSIGNMENT_GUARD_LIMITS,
+			),
 		).toThrow();
 	});
 });

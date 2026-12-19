@@ -69,16 +69,16 @@ import {
 	rankMarkets,
 } from "@/features/algorithms/selectors";
 import type {
+	AssignmentHaltReason,
+	AssignmentRiskGuard,
+	AssignmentRiskReading,
+} from "@/features/assignment-guards";
+import type {
 	QuoteSessionDeps,
 	QuoteSessionHoldings,
 	QuoteSessionState,
 	RetainedOrders,
 } from "@/features/trading";
-import type {
-	AssignmentRiskGuard,
-	AssignmentHaltReason,
-	AssignmentRiskReading,
-} from "@/features/assignment-guards";
 import type { MakerEntry } from "@/ports";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
@@ -1138,9 +1138,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const cancel = deps.clearTimeout ?? globalThis.clearTimeout;
 	const everyMs = deps.selectEveryMs ?? 60_000;
 	const guard = deps.guard;
-	const tickEveryMs = guard
-		? Math.min(everyMs, guard.pollEveryMs)
-		: everyMs;
+	const tickEveryMs = guard ? Math.min(everyMs, guard.pollEveryMs) : everyMs;
 	const selector = deps.lane.market;
 	const sportAllowlist =
 		selector.kind === "ranked_universe" &&

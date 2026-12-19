@@ -3425,39 +3425,36 @@ function createContainer(): Container {
 							guard: guardModule.createAssignmentRiskGuard({
 								limits: guardLimits,
 								read: guardModule.createAssignmentRiskReader({
-											limits: guardLimits,
-											algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
-											exposureSince: timedMarketMakerRiskExposure(
-												(args) =>
-													orderLedger.readMakerAlgorithmExposureSince
-														? orderLedger.readMakerAlgorithmExposureSince({
-																billing_account_id: billingAccountId,
-																created_by_user_id: createdByUserId,
-																...args,
-															})
-														: orderLedger
-																.forTenant({
-																	billing_account_id: billingAccountId,
-																	created_by_user_id: createdByUserId,
-																})
-																.algorithmExposureSince(args),
-												{
-													lane: resolvedLane.lane,
-													billingAccountId,
-													implementationRevision: revision,
-													emit: (fields) =>
-														providerLog.info(
-															fields,
-															"maker risk ledger op timing",
-														),
-												},
-											),
-											readMarks: async (conditionIds) => {
-												const rows = await gamma.readMarkets(conditionIds);
-												await gammaMetadata.record(rows);
-												return rows;
-											},
-										}),
+									limits: guardLimits,
+									algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+									exposureSince: timedMarketMakerRiskExposure(
+										(args) =>
+											orderLedger.readMakerAlgorithmExposureSince
+												? orderLedger.readMakerAlgorithmExposureSince({
+														billing_account_id: billingAccountId,
+														created_by_user_id: createdByUserId,
+														...args,
+													})
+												: orderLedger
+														.forTenant({
+															billing_account_id: billingAccountId,
+															created_by_user_id: createdByUserId,
+														})
+														.algorithmExposureSince(args),
+										{
+											lane: resolvedLane.lane,
+											billingAccountId,
+											implementationRevision: revision,
+											emit: (fields) =>
+												providerLog.info(fields, "maker risk ledger op timing"),
+										},
+									),
+									readMarks: async (conditionIds) => {
+										const rows = await gamma.readMarkets(conditionIds);
+										await gammaMetadata.record(rows);
+										return rows;
+									},
+								}),
 							}),
 							readConditionTokens: async (conditionId) =>
 								(await readGammaMarket(conditionId))?.tokens ?? null,

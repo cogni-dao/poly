@@ -69,7 +69,10 @@ describe("assignment guard (story.5046)", () => {
 			reading({ nightLossUsd: -10 }),
 			ctx(),
 		);
-		expect(recovered).toEqual({ kind: "refuse", stopReason: "night_loss_stop" });
+		expect(recovered).toEqual({
+			kind: "refuse",
+			stopReason: "night_loss_stop",
+		});
 
 		const nextNight = NOW + 86_400_000;
 		expect(
@@ -93,7 +96,10 @@ describe("assignment guard (story.5046)", () => {
 		const guard = createAssignmentRiskGuard({ limits: LIMITS });
 		const fail = () => guard.readFailed(new TypeError("down"), ctx());
 		for (let i = 1; i < GUARD_UNREADABLE_HALT_AFTER; i++) {
-			expect(fail()).toEqual({ kind: "refuse", stopReason: "risk_read_failed" });
+			expect(fail()).toEqual({
+				kind: "refuse",
+				stopReason: "risk_read_failed",
+			});
 		}
 		guard.resetFailures();
 		expect(fail()).toEqual({ kind: "refuse", stopReason: "risk_read_failed" });

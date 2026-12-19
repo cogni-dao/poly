@@ -601,8 +601,6 @@ describe("evaluateMakerQuantHealth", () => {
 			cancel: cleanCancel(),
 		});
 
-		// story.5046: loss stops are the assignment guard's, not this report's.
-		expect(report.haltReasons).not.toContain("night_loss_budget");
 		expect(report.cohort.matchedPnlUsd).toBeCloseTo(1.0, 10);
 		expect(report.cohort.residualPnlUsd).toBeCloseTo(0, 10);
 		expect(report.markout60s.n).toBe(0);

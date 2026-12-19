@@ -29,6 +29,10 @@ const APP_ROOT = process.cwd();
 const ALGORITHMS_DIR = path.resolve(APP_ROOT, "src/features/algorithms");
 const TRADING_DIR = path.resolve(APP_ROOT, "src/features/trading");
 const GUARDS_DIR = path.resolve(APP_ROOT, "src/features/assignment-guards");
+// Alias or relative paths both count: `@/features/assignment-guards`, `../../assignment-guards`.
+const GUARDS_SPECIFIER = /(^@\/features\/|\/)assignment-guards(\/|$)/;
+const GUARD_FORBIDDEN_SPECIFIER =
+	/(^@\/features\/|\.\.\/)(algorithms|copy-trade)(\/|$)/;
 const CAPABILITY_PLANE_DIR = path.resolve(
 	APP_ROOT,
 	"src/features/capability-plane",
@@ -101,14 +105,9 @@ function parseModuleFacts(fileName: string, source: string): ParsedModuleFacts {
 			if (nb && ts.isNamedImports(nb)) {
 				for (const el of nb.elements) named.push(el.name.text);
 			}
-			const typeOnly =
-				clause?.isTypeOnly === true ||
-				(clause !== undefined &&
-					clause.name === undefined &&
-					nb !== undefined &&
-					ts.isNamedImports(nb) &&
-					nb.elements.length > 0 &&
-					nb.elements.every((el) => el.isTypeOnly));
+			// Whole-statement `import type` only: `import { type X }` still loads
+			// the module at runtime under this repo's compiler settings.
+			const typeOnly = clause?.isTypeOnly === true;
 			addImport(node.moduleSpecifier.text, named, typeOnly);
 		} else if (
 			ts.isExportDeclaration(node) &&
@@ -315,14 +314,11 @@ function findLayerViolations(
 				violations.push(`algorithms layer violation: ${specifier}`);
 			}
 			// story.5046 NO_BLEED: an algorithm obeys an injected guard; it imports its types only.
-			if (specifier.startsWith("@/features/assignment-guards") && !typeOnly) {
+			if (GUARDS_SPECIFIER.test(specifier) && !typeOnly) {
 				violations.push(`NO_BLEED violation: ${specifier}`);
 			}
 		} else if (layer === "assignment-guards") {
-			if (
-				specifier.startsWith("@/features/algorithms") ||
-				specifier.startsWith("@/features/copy-trade")
-			) {
+			if (GUARD_FORBIDDEN_SPECIFIER.test(specifier)) {
 				violations.push(`GUARD_IS_GENERIC violation: ${specifier}`);
 			}
 		} else if (layer === "trading") {
@@ -433,9 +429,21 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 			findLayerViolations(
 				"algorithms",
 				"lane.ts",
-				'import { createAssignmentRiskGuard } from "@/features/assignment-guards";\nimport type { AssignmentRiskGuard } from "@/features/assignment-guards";\nimport { type AssignmentRiskReading } from "@/features/assignment-guards";',
+				'import { createAssignmentRiskGuard } from "@/features/assignment-guards";\nimport type { AssignmentRiskGuard } from "@/features/assignment-guards";\nimport { type AssignmentRiskReading } from "@/features/assignment-guards";\nimport { slotCapacityUsd } from "../../../assignment-guards/limits";',
 			),
-		).toEqual(["NO_BLEED violation: @/features/assignment-guards"]);
+		).toEqual([
+			"NO_BLEED violation: @/features/assignment-guards",
+			"NO_BLEED violation: @/features/assignment-guards",
+			"NO_BLEED violation: ../../../assignment-guards/limits",
+		]);
+
+		expect(
+			findLayerViolations(
+				"assignment-guards",
+				"guard.ts",
+				'import { evaluateAlgorithm } from "../algorithms/runtime";',
+			),
+		).toEqual(["GUARD_IS_GENERIC violation: ../algorithms/runtime"]);
 
 		expect(
 			findLayerViolations(
@@ -599,10 +607,9 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 
 		for (const file of walkTsFiles(GUARDS_DIR)) {
 			const src = readFileSync(file, "utf8");
-			expect(
-				findLayerViolations("assignment-guards", file, src),
-				file,
-			).toEqual([]);
+			expect(findLayerViolations("assignment-guards", file, src), file).toEqual(
+				[],
+			);
 		}
 
 		for (const file of walkTsFiles(CAPABILITY_PLANE_DIR)) {
