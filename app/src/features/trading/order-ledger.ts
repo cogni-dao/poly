@@ -82,7 +82,10 @@ import {
 	STATEMENT_EXEC_MS_SQL,
 	timeDbOnPool,
 } from "./ledger-timing";
-import { planOwnTrades } from "./own-trades-recording";
+import {
+	normalizeOwnTradeConditionId,
+	planOwnTrades,
+} from "./own-trades-recording";
 
 import {
 	type AlgorithmExposureRow,
@@ -2731,7 +2734,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 									createdByUserId: current.createdByUserId,
 									venueTradeId: row.venueTradeId,
 									orderId: ownTradeOrderId,
-									conditionId: current.marketId,
+									conditionId: normalizeOwnTradeConditionId(
+										current.marketId,
+									),
 									tokenId: row.tokenId,
 									side: row.side,
 									price: row.price,
@@ -2749,8 +2754,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							.onConflictDoNothing({
 								target: [
 									polyOrderTrades.billingAccountId,
-									polyOrderTrades.venueTradeId,
 									polyOrderTrades.orderId,
+									polyOrderTrades.venueTradeId,
 								],
 							});
 					}

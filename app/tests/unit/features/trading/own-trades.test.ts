@@ -14,13 +14,16 @@ import {
 import { parseUnits } from "viem";
 import { describe, expect, it } from "vitest";
 import {
+	normalizeOwnTradeConditionId,
 	OWN_TRADES_MAX_ATTEMPTS,
 	ownTradesRevisitNeeded,
 	planOwnTrades,
 } from "@/features/trading/own-trades-recording";
+import { classifyOwnTradesError } from "@/features/capability-plane/own-trades-handler";
 import {
 	decodeOwnTradesCursor,
 	encodeOwnTradesCursor,
+	InvalidOwnTradesCursorError,
 	resolveOwnTradesWindow,
 } from "@/features/wallet-analysis/server/own-trades-read";
 
@@ -130,6 +133,31 @@ describe("planOwnTrades", () => {
 	});
 });
 
+describe("normalizeOwnTradeConditionId", () => {
+	const hex = `0x${"ab".repeat(32)}`;
+
+	it("strips the ledger and poly prefixes and lowercases", () => {
+		expect(normalizeOwnTradeConditionId(`prediction-market:polymarket:${hex}`)).toBe(hex);
+		expect(normalizeOwnTradeConditionId(`poly:${hex}`)).toBe(hex);
+		expect(normalizeOwnTradeConditionId(hex.toUpperCase().replace("0X", "0x"))).toBe(hex);
+		expect(
+			normalizeOwnTradeConditionId(`prediction-market:polymarket:${hex.toUpperCase().replace("0X", "0x")}`),
+		).toBe(hex);
+		expect(normalizeOwnTradeConditionId(hex)).toBe(hex);
+	});
+
+	it("stores null for anything that is not 0x plus 64 hex digits", () => {
+		expect(normalizeOwnTradeConditionId(null)).toBeNull();
+		expect(normalizeOwnTradeConditionId(undefined)).toBeNull();
+		expect(normalizeOwnTradeConditionId("")).toBeNull();
+		expect(normalizeOwnTradeConditionId("prediction-market:polymarket:")).toBeNull();
+		expect(normalizeOwnTradeConditionId(`0x${"ab".repeat(31)}`)).toBeNull();
+		expect(normalizeOwnTradeConditionId(`0x${"zz".repeat(32)}`)).toBeNull();
+		expect(normalizeOwnTradeConditionId(`kalshi:${hex}`)).toBeNull();
+		expect(normalizeOwnTradeConditionId(`poly:prediction-market:polymarket:${hex}`)).toBeNull();
+	});
+});
+
 describe("ownTradesRevisitNeeded", () => {
 	it("revisits an unmarked or differing row and stops at the cap", () => {
 		expect(ownTradesRevisitNeeded({}, 7.5)).toBe(true);
@@ -180,6 +208,11 @@ describe("poly.account.own-trades.v1 bounds", () => {
 			Date.parse("2026-12-18T00:00:00.000Z"),
 		);
 		expect(recent.untilMs).toBe(Date.parse("2026-12-18T00:00:00.000Z"));
+	});
+
+	it("renders a bad cursor as invalid input, not a failure", () => {
+		expect(classifyOwnTradesError(new InvalidOwnTradesCursorError())).toBe("invalid_input");
+		expect(classifyOwnTradesError(new Error("boom"))).toBeUndefined();
 	});
 
 	it("round-trips the cursor and rejects garbage", () => {

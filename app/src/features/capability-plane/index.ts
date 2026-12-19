@@ -78,6 +78,7 @@ export {
 	makerLedgerSnapshotExtra,
 } from "./maker-ledger-snapshot-handler";
 export {
+	classifyOwnTradesError,
 	ownTradesAccountReadHandler,
 	ownTradesExtra,
 } from "./own-trades-handler";

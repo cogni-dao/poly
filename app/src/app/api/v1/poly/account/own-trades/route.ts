@@ -14,6 +14,7 @@ import { resolveAppDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
 	ACCOUNT_READ_TERMINAL_EVENTS,
+	classifyOwnTradesError,
 	ownTradesAccountReadHandler,
 	ownTradesExtra,
 } from "@/features/capability-plane";
@@ -30,6 +31,7 @@ export const GET = wrapRouteHandlerWithLogging(
 		operation: polyAccountReadOwnTradesOperation,
 		eventName: ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadOwnTradesOperation.id],
 		handler: ownTradesAccountReadHandler,
+		classifyError: classifyOwnTradesError,
 		extra: ownTradesExtra,
 	}),
 );

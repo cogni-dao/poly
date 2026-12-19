@@ -18,6 +18,8 @@
  *     past it the row is no longer revisited.
  *   - UNKNOWN_FEE_IS_NULL: `fee_usdc` is 0 only for a proven post-only maker
  *     order whose ledger fee is 0; otherwise null.
+ *   - CONDITION_ID_IS_CANONICAL: stored `condition_id` is `0x` plus 64 lowercase
+ *     hex digits or null (`normalizeOwnTradeConditionId`).
  * Side-effects: none
  * Links: work/items/task.1791071157, hub poly-own-trades-read
  * @internal
@@ -26,6 +28,31 @@
 import type { OwnOrderTrade } from "@cogni/poly-market-provider";
 
 export const OWN_TRADES_MAX_ATTEMPTS = 5;
+
+const CONDITION_ID_PREFIXES = ["prediction-market:polymarket:", "poly:"] as const;
+const CONDITION_ID_PATTERN = /^0x[0-9a-f]{64}$/;
+
+/**
+ * Canonical Polymarket condition id stored in `poly_order_trades.condition_id`
+ * and matched by the read's `condition_id` filter: strips the ledger
+ * `prediction-market:polymarket:` and the `poly:` prefixes, lowercases, and
+ * returns null unless the result is `0x` plus 64 hex digits. Unknown is null,
+ * never a value no reader can match.
+ */
+export function normalizeOwnTradeConditionId(
+	raw: string | null | undefined,
+): string | null {
+	if (typeof raw !== "string") return null;
+	let value = raw.trim();
+	for (const prefix of CONDITION_ID_PREFIXES) {
+		if (value.toLowerCase().startsWith(prefix)) {
+			value = value.slice(prefix.length);
+			break;
+		}
+	}
+	value = value.toLowerCase();
+	return CONDITION_ID_PATTERN.test(value) ? value : null;
+}
 
 export interface OwnTradeRow {
 	venueTradeId: string;
@@ -77,11 +104,11 @@ export function ownTradesMarkerMatches(
 
 /**
  * Reconciler unchanged-row test: true while a live row's saved marker differs
- * from the receipt's cumulative shares and the attempt cap is not reached.
+ * from the shares the ledger row holds and the attempt cap is not reached.
  */
 export function ownTradesRevisitNeeded(
 	attributes: unknown,
-	receiptTotalShares: number,
+	ledgerShares: number,
 ): boolean {
 	const attrs =
 		attributes && typeof attributes === "object"
@@ -92,7 +119,7 @@ export function ownTradesRevisitNeeded(
 		return false;
 	const marker = Number(attrs.own_trades_recorded_shares);
 	if (!Number.isFinite(marker)) return true;
-	return Math.abs(marker - receiptTotalShares) > 1e-8;
+	return Math.abs(marker - ledgerShares) > 1e-8;
 }
 
 export function planOwnTrades(args: {

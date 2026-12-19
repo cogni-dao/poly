@@ -1,5 +1,5 @@
 {
-  "id": "27933ee3-6bdb-440d-bd7b-4b6ea29ca02d",
+  "id": "0bc3fbe0-4a56-4654-b4d8-6aff0c2fe947",
   "prevId": "e409d9e7-7623-48e1-a73d-d3fd2e030918",
   "version": "7",
   "dialect": "postgresql",
@@ -7377,6 +7377,12 @@
             },
             {
               "expression": "venue_trade_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "order_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"

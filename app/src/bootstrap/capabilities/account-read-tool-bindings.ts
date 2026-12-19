@@ -66,6 +66,7 @@ import {
 	copyTradePnlExtra,
 	makerLedgerSnapshotAccountReadHandler,
 	makerLedgerSnapshotExtra,
+	classifyOwnTradesError,
 	ownTradesAccountReadHandler,
 	ownTradesExtra,
 	marketDeltasAccountReadHandler,
@@ -204,6 +205,7 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 		eventName:
 			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadOwnTradesOperation.id],
 		handler: ownTradesAccountReadHandler,
+		classifyError: classifyOwnTradesError,
 		extra: ownTradesExtra,
 	}),
 	"poly.account.algorithm-net-pnl.v1": () => ({

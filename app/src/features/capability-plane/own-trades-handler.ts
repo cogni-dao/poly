@@ -7,7 +7,10 @@ import type {
 	PolyAccountOwnTradesQuery,
 	PolyAccountOwnTradesResponse,
 } from "@cogni/poly-node-contracts";
-import { getOwnTradesForAccount } from "@/features/wallet-analysis/server/own-trades-read";
+import {
+	getOwnTradesForAccount,
+	InvalidOwnTradesCursorError,
+} from "@/features/wallet-analysis/server/own-trades-read";
 import type {
 	AccountReadHandler,
 	AccountReadStatus,
@@ -18,6 +21,15 @@ export const ownTradesAccountReadHandler: AccountReadHandler<
 	PolyAccountOwnTradesQuery,
 	PolyAccountOwnTradesResponse
 > = (tx, input, accountId) => getOwnTradesForAccount(tx, accountId, input);
+
+/** An undecodable cursor is a caller problem: the executor renders it as 400 `invalid_query`. */
+export function classifyOwnTradesError(
+	error: unknown,
+): "invalid_input" | undefined {
+	return error instanceof InvalidOwnTradesCursorError
+		? "invalid_input"
+		: undefined;
+}
 
 /** Terminal-event counts and flags only; no account data. */
 export function ownTradesExtra(context: {

@@ -1084,10 +1084,12 @@ export const polyOrderTrades = pgTable(
 		primaryKey({
 			columns: [t.billingAccountId, t.orderId, t.venueTradeId],
 		}),
+		// Serves the read's keyset `(match_time, venue_trade_id, order_id)` in full.
 		index("poly_order_trades_account_time_idx").on(
 			t.billingAccountId,
 			t.matchTime,
 			t.venueTradeId,
+			t.orderId,
 		),
 	],
 );

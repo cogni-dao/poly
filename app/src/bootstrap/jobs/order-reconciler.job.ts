@@ -741,13 +741,17 @@ export async function runReconcileOnce(
 					(row.attributes?.fee_provenance_source !== "clob_associated_trades" ||
 						mergedVenueRole !== currentVenueRole);
 				// task.1791071157 — a fill first recorded without trades (placement
-				// receipt, older build) must not be skipped as unchanged.
+				// receipt, older build) must not be skipped as unchanged. The marker
+				// is compared with the shares the row holds, the same target the
+				// ledger's planner uses; a receipt that changes those shares already
+				// counts as `filledChanged`.
+				const ledgerShares = row.executed_shares;
 				const ownTradesPending =
 					row.mode === "live" &&
 					Array.isArray(receipt.attributes?.realizedTrades) &&
-					receipt.total_shares !== undefined &&
-					receipt.total_shares > 0 &&
-					ownTradesRevisitNeeded(row.attributes, receipt.total_shares);
+					ledgerShares !== undefined &&
+					ledgerShares > 0 &&
+					ownTradesRevisitNeeded(row.attributes, ledgerShares);
 				if (
 					newStatus === row.status &&
 					!filledChanged &&

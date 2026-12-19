@@ -12,6 +12,9 @@
  *   - BOUNDED_READ: window at most 7 days, `limit` at most 200, keyset cursor on
  *     `(match_time, venue_trade_id, order_id)` over `poly_order_trades_account_time_idx`.
  *   - ORDER_COMPLETE: SUM of stored shares of an order equals the ledger `shares` (scaled to 8 dp).
+ *   - ORDER_PROBES_SEEK_PK: the completeness sum and the unrecorded NOT EXISTS
+ *     filter `(billing_account_id, order_id)`, the primary-key prefix, so neither
+ *     scans the account's trade history.
  *   - UNRECORDED_IS_BOUNDED: orders observed in the window with ledger shares above zero and
  *     no stored trade, counted to `UNRECORDED_COUNT_CAP` through the account's `observed_at` index.
  * Side-effects: IO (database reads inside the caller's transaction)
@@ -27,8 +30,17 @@ import {
 } from "@cogni/poly-node-contracts";
 import { sql } from "drizzle-orm";
 import type { AgentGrantTransaction } from "@/features/agent-grants/authorization";
+import { normalizeOwnTradeConditionId } from "@/features/trading";
 
 export const OWN_TRADES_UNRECORDED_COUNT_CAP = 1_000;
+
+/** An undecodable `cursor` is a caller problem: the route and tool render it as 400 `invalid_query`. */
+export class InvalidOwnTradesCursorError extends Error {
+	constructor() {
+		super("invalid_cursor");
+		this.name = "InvalidOwnTradesCursorError";
+	}
+}
 const STATEMENT_TIMEOUT_MS = 5_000;
 
 interface TradeDbRow {
@@ -117,16 +129,24 @@ export async function getOwnTradesForAccount(
 	const cursor =
 		input.cursor !== undefined ? decodeOwnTradesCursor(input.cursor) : null;
 	if (input.cursor !== undefined && cursor === null)
-		throw new Error("own_trades_cursor_invalid");
+		throw new InvalidOwnTradesCursorError();
 
 	await tx.execute(
 		sql`SET LOCAL statement_timeout = ${sql.raw(`'${STATEMENT_TIMEOUT_MS}ms'`)}`,
 	);
 
-	const conditionFilter =
+	// Stored ids are canonical (CONDITION_ID_IS_CANONICAL); a filter that does
+	// not normalize matches no stored row.
+	const conditionId =
 		input.condition_id !== undefined
-			? sql`AND t.condition_id = ${input.condition_id}`
-			: sql``;
+			? normalizeOwnTradeConditionId(input.condition_id)
+			: undefined;
+	const conditionFilter =
+		input.condition_id === undefined
+			? sql``
+			: conditionId === null
+				? sql`AND false`
+				: sql`AND t.condition_id = ${conditionId}`;
 	const cursorFilter = cursor
 		? sql`AND (t.match_time, t.venue_trade_id, t.order_id) > (${new Date(cursor.matchTimeMs).toISOString()}::timestamptz, ${cursor.tradeId}, ${cursor.orderId})`
 		: sql``;

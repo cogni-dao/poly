@@ -19,7 +19,7 @@ CREATE TABLE "poly_order_trades" (
 	CONSTRAINT "poly_order_trades_billing_account_id_order_id_venue_trade_id_pk" PRIMARY KEY("billing_account_id","order_id","venue_trade_id")
 );
 --> statement-breakpoint
-CREATE INDEX "poly_order_trades_account_time_idx" ON "poly_order_trades" USING btree ("billing_account_id","match_time","venue_trade_id");--> statement-breakpoint
+CREATE INDEX "poly_order_trades_account_time_idx" ON "poly_order_trades" USING btree ("billing_account_id","match_time","venue_trade_id","order_id");--> statement-breakpoint
 ALTER TABLE "poly_order_trades" ENABLE ROW LEVEL SECURITY;--> statement-breakpoint
 ALTER TABLE "poly_order_trades" FORCE ROW LEVEL SECURITY;--> statement-breakpoint
 CREATE POLICY "poly_order_trades_select" ON "poly_order_trades" AS PERMISSIVE FOR SELECT TO public USING (

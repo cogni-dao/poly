@@ -1096,10 +1096,14 @@ export async function readOwnTradesBounded(
 			for (const item of asArray(res.data.trades)) {
 				const parsed = parseOwnTradeRow(item);
 				if (parsed) fills.push(parsed);
+				// The server's `complete` covers only its own page's orders.
+				if (asRecord(item)?.order_complete !== true) complete = false;
 			}
-			if (res.data.complete === false) complete = false;
 			cursor = asNonEmptyString(res.data.next_cursor) ?? null;
 			if (!cursor) {
+				// Every non-final page reports complete=false (more pages remain);
+				// the window's completeness is the last page's verdict.
+				if (res.data.complete !== true) complete = false;
 				unrecorded += Number(res.data.unrecorded_order_count ?? 0) || 0;
 				break;
 			}
