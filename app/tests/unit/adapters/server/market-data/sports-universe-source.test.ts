@@ -142,8 +142,9 @@ describe("createSportsUniverseSource", () => {
 		});
 		const lookaheads = [HOUR, 4 * HOUR, 24 * HOUR];
 		for (const la of lookaheads) await source.read(windowAt(clock, la));
-		// Different horizons never widen each other: one read each.
-		expect(logger.lines).toHaveLength(3);
+		// Lookaheads up to 12 h (1 h preset, 4 h default) share one read; the
+		// 24 h horizon reads separately and never widens theirs.
+		expect(logger.lines).toHaveLength(2);
 		clock += 20_000;
 		for (const la of lookaheads) {
 			const shared = await source.read(windowAt(clock, la));
@@ -156,7 +157,7 @@ describe("createSportsUniverseSource", () => {
 			expect(shared.readStartedAtMs).toBe(T0);
 		}
 		// The same horizons 20 s later were served from their buckets.
-		expect(logger.lines).toHaveLength(3);
+		expect(logger.lines).toHaveLength(2);
 	});
 
 	it("snaps a window to the grid so its bucket covers it", () => {
@@ -283,15 +284,22 @@ describe("createSportsUniverseSource", () => {
 			bands.band2.endDateMax.getTime() === own.band2.endDateMax.getTime() &&
 			bands.band1.endDateMin.getTime() === own.band1.endDateMin.getTime();
 		// The bucket read (wider) truncates; the caller's own read does not.
-		const narrow = await createSportsUniverseSource({
+		const shared = createSportsUniverseSource({
 			client: fake((bands) => !sameAsOwn(bands)),
 			logger,
 			now: () => nowMs,
-		}).read(window);
+		});
+		const narrow = await shared.read(window);
 		expect(narrow.truncatedByType).toEqual({});
 		expect(asked).toHaveLength(2);
 		expect(asked[1]).toEqual(own);
 		expect(logger.lines[1]?.exact).toBe(true);
+		// The truncated bucket read is cached; the caller's own read is not
+		// (no other caller can reuse it), so asking again reads only its bands.
+		await shared.read(window);
+		expect(asked).toHaveLength(3);
+		expect(asked[2]).toEqual(own);
+		asked.length = 0;
 		// A caller whose own read truncates is reported truncated.
 		const truncated = await createSportsUniverseSource({
 			client: fake(() => true),
