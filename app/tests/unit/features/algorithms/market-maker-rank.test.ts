@@ -328,14 +328,14 @@ describe("rankMarkets", () => {
 		expect("majorFallbackSports" in MARKET_RANKER_CONFIG).toBe(false);
 		expect(MARKET_RANKER_CONFIG.marketTypeScore).toEqual({
 			moneyline: 0,
-			spreads: -2,
+			spreads: -1,
 			totals: -2,
 		});
 		expect(MARKET_RANKER_CONFIG.unmeasuredMarketTypeScore).toBe(0);
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.marketTypeScore)).toBe(true);
 	});
 
-	it("v1.1 demotes line markets by 2 points but never gates them: a clearly better line book still wins, and a lines-only slate still fills", () => {
+	it("v1.1 demotes totals by 2 and spreads by 1 but never gates them: a clearly better line book still wins, and a lines-only slate still fills", () => {
 		// NHL: no league prior on any type, so the difference is the type term.
 		const base = markets.find(
 			(m) => m.conditionId === cid(23),
@@ -346,7 +346,7 @@ describe("rankMarkets", () => {
 		const other = { ...base, conditionId: cid(204), marketType: "map_handicap" };
 		const score = (m: MarketRankInput) => scoreMarket(m, NOW).score;
 		expect(score(ml) - score(total)).toBeCloseTo(2, 6);
-		expect(score(ml) - score(spread)).toBeCloseTo(2, 6);
+		expect(score(ml) - score(spread)).toBeCloseTo(1, 6);
 		expect(score(other)).toBe(score(ml));
 
 		// Equal books: the moneyline takes the one slot.
@@ -361,11 +361,12 @@ describe("rankMarkets", () => {
 		expect(rankMarkets({ ...one, markets: [ml, wideTotal] }).live).toEqual([
 			cid(202),
 		]);
-		// No admissible moneyline: line markets still admit and fill the slate.
+		// No admissible moneyline: line markets still admit and fill the slate
+		// (the spread, demoted less, ranks ahead of the equal-book total).
 		expect(
 			rankMarkets({ ...request, liveSlots: 2, markets: [total, spread] })
 				.live,
-		).toEqual([cid(202), cid(203)]);
+		).toEqual([cid(203), cid(202)]);
 		expect(isMarketAdmissibleForV1(total, NOW)).toBe(true);
 	});
 

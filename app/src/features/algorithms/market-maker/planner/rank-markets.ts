@@ -35,9 +35,12 @@
  *   - HELD_RANK — `keep` reports every held market's rank (null when it left
  *     the eligible universe); the lane's slot yield treats null as worst.
  *   - LINES_BELOW_MONEYLINES (v1.1) — `marketTypeScore` demotes line markets
- *     (`totals`, `spreads`) by a frozen score so a moneyline ranks first unless
- *     the line's microstructure is clearly better. It reorders only: it never
- *     changes admission, so slates with no admissible moneyline still fill.
+ *     (`totals` −2, `spreads` −1) so, inside one prepare start bucket and in
+ *     slot-yield order, a moneyline ranks first unless the line's book is
+ *     clearly better. It sits outside the league-prior clamp: it is a net
+ *     settled-P&L term, not a gross pair margin, and stays below the spread
+ *     curve's range. It reorders only: admission is unchanged, so slates with
+ *     no admissible moneyline still fill.
  * Side-effects: none
  * Links: task.1791071081, task.1791071109, task.1791071115; the prior's
  *   source is the PR #460 evidence bundle at
@@ -129,12 +132,13 @@ export interface MarketRankerConfig {
 	readonly negRiskWeight: number;
 	/**
 	 * Score added by Gamma `sportsMarketType` (lowercase), v1.1. Line markets
-	 * (`totals`, `spreads`) sit near 0.50 by construction, drift with the clock
-	 * between scoring jumps and so fill one leg far more often than both; on
-	 * settled net P&L they trail moneylines in Poly production (12-05→19:
-	 * moneyline +0.8%, spreads −9.4%, totals −5.3% of cost), RN1's same week
-	 * (moneyline −0.6%, spreads −6.4% t −2.8, totals −2.2% t −5.0) and RN1's
-	 * 90-day net (soccer and NBA totals fail). Reorders only; never gates.
+	 * sit near 0.50 by construction and drift with the clock between scores,
+	 * so they fill one leg more often than both. Settled net, % of cost: Poly
+	 * production 12-05→19 moneyline +0.8, spreads −9.4, totals −5.3 (gap
+	 * t ≈ 1.8); RN1 same week moneyline −0.6, spreads −6.4 (t −2.8), totals
+	 * −2.2 (t −5.0); RN1 90-day soccer and NBA totals fail net while spreads
+	 * net positive. Totals trail in every source, spreads in two of four,
+	 * hence −2 and −1. Descriptive; reorders only, never gates.
 	 */
 	readonly marketTypeScore: Readonly<Record<string, number>>;
 	/** `marketTypeScore` for a type it does not list. */
@@ -204,7 +208,7 @@ export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 	minutesHorizon: 60,
 	expectedGameMinutes: Object.freeze({ soccer: 115, nba: 150, default: 150 }),
 	negRiskWeight: 0,
-	marketTypeScore: Object.freeze({ moneyline: 0, spreads: -2, totals: -2 }),
+	marketTypeScore: Object.freeze({ moneyline: 0, spreads: -1, totals: -2 }),
 	unmeasuredMarketTypeScore: 0,
 	minLiquidityUsd: 3_000,
 	minMajorFallbackLiquidityUsd: 3_000,
