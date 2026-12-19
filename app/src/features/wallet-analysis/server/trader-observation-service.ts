@@ -75,7 +75,12 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pLimit from "p-limit";
 import type { SQL } from "drizzle-orm";
 import type { WithSelectorConnection } from "@/ports/selector-timing.port";
-import { recoverEconomicObservations, type EconomicSettlementReader } from "./economic-observation-recovery";
+import { EVENT_NAMES } from "@/shared/observability/events";
+import {
+  EconomicRecoveryDeferredError,
+  type EconomicSettlementReader,
+  recoverEconomicObservations,
+} from "./economic-observation-recovery";
 import {
   currentPositionPayloadChanged,
   currentPositionUpsertSet,
@@ -739,7 +744,9 @@ export async function runTraderObservationTick(
       });
     } catch (err: unknown) {
       if (deps.signal?.aborted) throw err;
-      log.warn({ event: "poly.economic_observation.recovery", status: "partial",
+      log.warn({ event: EVENT_NAMES.POLY_ECONOMIC_OBSERVATION_RECOVERY, status: "partial",
+        ...(err instanceof EconomicRecoveryDeferredError
+          ? { wallet: err.wallet, condition_id: err.conditionId, error_code: err.errorCode } : {}),
         err: err instanceof Error ? err.message : String(err) }, "economic recovery deferred; forward observation preserved");
     }
   }

@@ -32,6 +32,7 @@ import {
 	type GetOrderResult,
 	type OrderIntent,
 	OrderReceiptSchema,
+	type PaperSimulatorLost,
 } from "../../domain/order.js";
 import type {
 	ListMarketsParams,
@@ -366,6 +367,8 @@ export class PaperAdapter implements MarketProviderPort {
 		// 404 on cancel is idempotent — already-cancelled or never-existed orders
 		// return `not_found` without throwing so callers can inspect getOrder.
 		if (response.status === 404) return { status: "not_found" };
+		const cancelLost = await this.readSimulatorLost(response);
+		if (cancelLost) return { status: "not_found", simulatorLost: cancelLost };
 		if (!response.ok) {
 			const text = await this.safeReadText(response);
 			throw new PaperAdapterError(
@@ -408,6 +411,8 @@ export class PaperAdapter implements MarketProviderPort {
 
 		// PAPER_GETORDER_NEVER_NULL — return the discriminated `not_found` sentinel.
 		if (response.status === 404) return { status: "not_found" };
+		const lost = await this.readSimulatorLost(response);
+		if (lost) return { status: "not_found", simulatorLost: lost };
 
 		if (!response.ok) {
 			const text = await this.safeReadText(response);
@@ -426,6 +431,35 @@ export class PaperAdapter implements MarketProviderPort {
 		const json = await response.json();
 		const receipt = OrderReceiptSchema.parse(json);
 		return { found: receipt };
+	}
+
+	/**
+	 * bug.5201 — a 410 `simulator_state_lost` naming two distinct, well-formed
+	 * boots proves the order's simulator is gone. Anything else returns null
+	 * and the caller's ordinary HTTP error path keeps the body.
+	 */
+	private async readSimulatorLost(
+		response: Response,
+	): Promise<PaperSimulatorLost | null> {
+		if (response.status !== 410) return null;
+		const body = (await response
+			.clone()
+			.json()
+			.catch(() => null)) as {
+			detail?: { code?: unknown; issuedBoot?: unknown; currentBoot?: unknown };
+		} | null;
+		const detail = body?.detail;
+		const boot = /^[0-9a-f]{12}$/;
+		if (
+			detail?.code !== "simulator_state_lost" ||
+			typeof detail.issuedBoot !== "string" ||
+			typeof detail.currentBoot !== "string" ||
+			!boot.test(detail.issuedBoot) ||
+			!boot.test(detail.currentBoot) ||
+			detail.issuedBoot === detail.currentBoot
+		)
+			return null;
+		return { issuedBoot: detail.issuedBoot, currentBoot: detail.currentBoot };
 	}
 
 	/** Account-scoped open orders from the sidecar's SQLite-backed book. */

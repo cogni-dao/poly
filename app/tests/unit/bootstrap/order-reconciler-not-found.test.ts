@@ -318,6 +318,69 @@ describe("order reconciler: not_found on a closed market (bug.5135)", () => {
 		expect(notFoundLine(h)).toMatchObject({ resolution: "paper_fill_unknown" });
 	});
 
+	it("paper: a prior-boot order (simulatorLost) settles its saved fill on an open market (bug.5201)", async () => {
+		const lost = { issuedBoot: "0123456789ab", currentBoot: "ba9876543210" };
+		const partial = row({
+			mode: "paper",
+			executed_shares: 2,
+			attributes: { size_usdc: 4.95, filled_size_usdc: 1.98, condition_id: COND },
+		});
+		const h = harness([partial], { closed: false });
+		h.getOrderForTenant.mockImplementation(async () => ({
+			status: "not_found" as const,
+			simulatorLost: lost,
+		}));
+		await runReconcileOnce(h.deps);
+		expect(h.readMarketClosed).not.toHaveBeenCalled();
+		expect(h.getOrderTradesForTenant).not.toHaveBeenCalled();
+		const update = h.updateStatus.mock.calls[0]?.[0] as Record<string, unknown>;
+		expect(update).toMatchObject({
+			status: "canceled",
+			filled_size_usdc: 1.98,
+			total_shares: 2,
+			realized_fill_source: "paper_order_receipt",
+			reason: "paper_simulator_lost",
+			final_order_observation: {
+				source: "paper_simulator_lost",
+				order_id: "0xorder",
+				status: "canceled",
+				filled_size_usdc: 1.98,
+				fill_evidence: "paper_order_receipt",
+				issued_boot: lost.issuedBoot,
+				current_boot: lost.currentBoot,
+			},
+		});
+		const settled = row({
+			mode: "paper",
+			status: "canceled",
+			executed_shares: 2,
+			attributes: {
+				size_usdc: 4.95,
+				filled_size_usdc: 1.98,
+				final_order_observation: update.final_order_observation,
+			},
+		});
+		expect(isLedgerRestingOrder(settled)).toBe(false);
+		expect(ledgerCountedIntentUsdc(settled)).toBe(1.98);
+		expect(resolvedLine(h)).toMatchObject({
+			reason: "paper_simulator_lost",
+			issued_boot: lost.issuedBoot,
+			current_boot: lost.currentBoot,
+			released_usdc: 2.97,
+		});
+	});
+
+	it("live: simulatorLost on a live row proves nothing; the open market keeps it", async () => {
+		const h = harness([row()], { closed: false });
+		h.getOrderForTenant.mockImplementation(async () => ({
+			status: "not_found" as const,
+			simulatorLost: { issuedBoot: "0123456789ab", currentBoot: "ba9876543210" },
+		}));
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus).not.toHaveBeenCalled();
+		expect(notFoundLine(h)).toMatchObject({ resolution: "market_open" });
+	});
+
 	it("resolves canceled-unproven rows (e.g. a quote session's not_found cancel) and bounds work per tick", async () => {
 		const rows = Array.from(
 			{ length: MAX_NOT_FOUND_RESOLUTIONS_PER_TICK + 3 },
@@ -594,6 +657,46 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			},
 		});
 		expect(writes).toHaveLength(1);
+	});
+
+	it("updateStatus accepts paper_simulator_lost evidence on paper and refuses it on live (bug.5201)", async () => {
+		const input = {
+			client_order_id: "coid-1",
+			order_id: "0xorder",
+			status: "canceled" as const,
+			filled_size_usdc: 1.98,
+			total_shares: 2,
+			fill_price: 0.99,
+			realized_fill_source: "paper_order_receipt" as const,
+			reason: "paper_simulator_lost",
+			final_order_observation: {
+				source: "paper_simulator_lost" as const,
+				order_id: "0xorder",
+				status: "canceled" as const,
+				filled_size_usdc: 1.98,
+				observed_at: NOW.toISOString(),
+				fill_evidence: "paper_order_receipt" as const,
+				issued_boot: "0123456789ab",
+				current_boot: "ba9876543210",
+			},
+		};
+		const paper = productionLedger({
+			shares: "2",
+			status: "partial",
+			mode: "paper",
+			attributes: { size_usdc: 4.95, filled_size_usdc: 1.98 },
+		});
+		await paper.ledger.updateStatus(input);
+		expect(paper.writes).toHaveLength(1);
+		const live = productionLedger({
+			shares: "2",
+			status: "partial",
+			mode: "live",
+			attributes: { size_usdc: 4.95, filled_size_usdc: 1.98 },
+		});
+		await expect(live.ledger.updateStatus(input)).rejects.toThrow(
+			"ledger_final_accounting_unconfirmed",
+		);
 	});
 
 	// b5b43c1bb (task.1791071063), ported for story.5039: quantities compare at the

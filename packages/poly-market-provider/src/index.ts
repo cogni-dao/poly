@@ -37,6 +37,7 @@ export {
 	type FillSource,
 	FillSourceSchema,
 	type GetOrderResult,
+	type PaperSimulatorLost,
 	type LimitPriceTickNormalization,
 	normalizeLimitPriceToTick,
 	type OrderIntent,
