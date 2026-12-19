@@ -3342,6 +3342,93 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		await h.session.stop();
 	});
 
+	it("stops overlaying a slow-polled provisional fill within one tick once the reconciler settles it in the ledger (bug.5167)", async () => {
+		let call = 0;
+		let ledgerSettled = false;
+		let tapeReads = 0;
+		const plans = [
+			decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			decision({
+				signature: "s2",
+				orders: [],
+				cancellations: [{ orderId: "ord-1", tokenId: A, reason: "replace" }],
+			}),
+		];
+		const h = harness({
+			executionMode: "live",
+			decide: () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision,
+			cancelOutcomes: {
+				"ord-1": {
+					status: "not_canceled",
+					reason: "matched orders can't be canceled",
+				},
+			},
+			isMakerOrderSettled: async ({ order_id }) =>
+				ledgerSettled && order_id === "ord-1",
+			getOrder: async () => {
+				throw Object.assign(new Error("no trades"), {
+					code: "fill_accounting_pending",
+					matchedShares: 5,
+					limitPrice: 0.47,
+				});
+			},
+			getOrderFillsFromTrades: async (orderId) => {
+				tapeReads += 1;
+				return {
+					orderId,
+					filledShares: 0,
+					filledUsdc: 0,
+					fillPrice: null,
+					tradeIds: [],
+				};
+			},
+		});
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		// Past the 10-attempt budget: the entry is in slow poll.
+		for (let i = 0; i < 12; i += 1) {
+			h.tick(15_000);
+			h.fireTimer();
+			await flush();
+			await h.session.idle();
+		}
+		const tapeReadsInSlowPoll = tapeReads;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.inputs.at(-1)?.ownFills).toEqual([
+			expect.objectContaining({ tokenId: A, shares: 5, recordedAtMs: null }),
+		]);
+		// The reconciler writes the ledger fill between two slow-poll tape reads.
+		ledgerSettled = true;
+		h.tick(15_000);
+		h.fireTimer();
+		await flush();
+		await h.session.idle();
+		const settledAtMs = h.now();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		// One tick later the fill is stamped recorded, so exposure reads that
+		// start after it no longer add it on top of the ledger row.
+		expect(h.inputs.at(-1)?.ownFills).toEqual([
+			expect.objectContaining({ tokenId: A, shares: 5, recordedAtMs: settledAtMs }),
+		]);
+		expect(
+			h.lines.some((line) => line.phase === "pending_fill_settled_in_ledger"),
+		).toBe(true);
+		// Settled entries leave the queue: no further tape reads.
+		const afterSettle = tapeReads;
+		for (let i = 0; i < 10; i += 1) {
+			h.tick(15_000);
+			h.fireTimer();
+			await flush();
+			await h.session.idle();
+		}
+		expect(tapeReads).toBe(afterSettle);
+		expect(tapeReadsInSlowPoll).toBeGreaterThan(0);
+		await h.session.stop();
+	});
+
 	it("rehydrates a matched-but-untraded order from its durable marker on a new session (bug.5167)", async () => {
 		const h = harness({
 			executionMode: "live",

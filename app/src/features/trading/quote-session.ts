@@ -888,9 +888,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		return true;
 	}
 
-	function markFillRecorded(clientOrderId: string): void {
+	function markFillRecorded(clientOrderId: string, atMs = deps.now()): void {
 		const known = fills.get(clientOrderId);
-		if (known) fills.set(clientOrderId, { ...known, recordedAtMs: deps.now() });
+		if (known) fills.set(clientOrderId, { ...known, recordedAtMs: atMs });
 	}
 
 	interface CancelTarget {
@@ -929,19 +929,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const priceOf = (v: unknown): number | null =>
 			typeof v === "number" && Number.isFinite(v) && v > 0 && v < 1 ? v : null;
 		const price = priceOf(hint.limitPrice) ?? priceOf(target.limitPrice);
-		if (price === null) return { matched, price: null };
 		const shares =
 			target.shares !== undefined && target.shares > 0
 				? Math.min(matched, target.shares)
 				: matched;
+		// Without a valid price, cost the shares at 1.0 (the BUY ceiling), the
+		// same bound rehydration uses for a marker without a limit price.
 		noteFill(
 			target,
 			{
 				order_id: target.orderId,
 				client_order_id: target.clientOrderId,
 				status: "partial",
-				filled_size_usdc: shares * price,
-				fill_price: price,
+				filled_size_usdc: shares * (price ?? 1),
+				...(price !== null ? { fill_price: price } : {}),
 				total_shares: shares,
 				submitted_at: new Date(deps.now()).toISOString(),
 			},
@@ -1388,10 +1389,58 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		markFillRecorded(target.clientOrderId);
 	}
 
+	/**
+	 * bug.5167 — the cheap per-tick exit for a provisional fill. When another
+	 * writer (the reconciler) already settled this order in the ledger, the
+	 * exposure read counts it, so the overlay must stop. Stamped after the read
+	 * returns: only exposure reads started later skip the fill, so the double
+	 * count lasts at most one tick and the fill is never dropped from both.
+	 * Only the slow paged tape read is throttled, never this check.
+	 */
+	async function settledInLedger(entry: {
+		readonly target: CancelTarget;
+		readonly matchedShares?: number;
+		readonly attempts: number;
+	}): Promise<boolean> {
+		const check = deps.ledger.isMakerOrderSettled;
+		if (!check || !deps.executionMode) return false;
+		try {
+			const settled = await ledgerOp("maker_order_settled", () =>
+				check.call(deps.ledger, {
+					...deps.tenant,
+					target_id: deps.targetId,
+					market_id: deps.marketId,
+					mode: deps.executionMode as LedgerMode,
+					order_id: entry.target.orderId,
+				}),
+			);
+			if (!settled) return false;
+			markFillRecorded(entry.target.clientOrderId, deps.now());
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "pending_fill_settled_in_ledger",
+					order_id: entry.target.orderId,
+					client_order_id: entry.target.clientOrderId,
+					matched_shares: entry.matchedShares,
+					attempts: entry.attempts,
+				},
+				"another writer settled the matched order; the session stops overlaying it",
+			);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
 	async function settlePendingSettlements(): Promise<void> {
 		if (pendingSettlements.size === 0 || stopping) return;
 		for (const [key, entry] of [...pendingSettlements.entries()]) {
 			if (stopping) return;
+			if ((entry.matchedShares ?? 0) > 0 && (await settledInLedger(entry))) {
+				pendingSettlements.delete(key);
+				continue;
+			}
 			if (entry.attempts >= 10 && (entry.matchedShares ?? 0) > 0) {
 				// bug.5167: a known match is never abandoned; poll it slowly. The
 				// durable marker keeps the exposure across restart either way.
@@ -2822,7 +2871,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		for (const [key, fill] of fills) {
 			// bug.5167: a fill whose order still awaits trade accounting stays.
 			if ((pendingSettlements.get(key)?.matchedShares ?? 0) > 0) continue;
-			if (nowMs - fill.observedAtMs > fillMemoryMs) fills.delete(key);
+			// A late-recorded fill stays until exposure reads started after its
+			// ledger write have landed, so it is never missing from both.
+			const heldSinceMs = Math.max(fill.observedAtMs, fill.recordedAtMs ?? 0);
+			if (nowMs - heldSinceMs > fillMemoryMs) fills.delete(key);
 		}
 		throwEagerFailure();
 		evaluationSeq += 1;
