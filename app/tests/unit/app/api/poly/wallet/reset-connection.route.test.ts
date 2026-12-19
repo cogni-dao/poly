@@ -98,6 +98,7 @@ describe("POST /api/v1/poly/wallet/reset-connection", () => {
       balances: {
         usdcE: null,
         pusd: null,
+        usdc: null,
         pol: null,
         readErrors: [],
       },

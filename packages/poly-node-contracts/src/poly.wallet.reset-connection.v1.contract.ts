@@ -13,7 +13,8 @@
  *     revoked) are preserved for audit; nothing is deleted, and no Privy
  *     wallet or SIWE/user identity binding is touched.
  *   - NO_STRANDED_FUNDS — the reset refuses while the Deposit Wallet holds any
- *     USDC.e / pUSD / POL. A balance read that ERRORS always blocks reset.
+ *     USDC.e / pUSD / native USDC (bug.5117) / POL. A balance read that ERRORS
+ *     always blocks reset.
  *   - NO_UNSETTLED_ORDERS — the reset refuses while any mirror fill row for
  *     the tenant is still `pending | open | partial`, so a revoke can never
  *     orphan a resting CLOB order.
@@ -71,6 +72,8 @@ export const polyWalletResetConnectionOperation = {
     balances: z.object({
       usdc_e: z.number().nullable(),
       pusd: z.number().nullable(),
+      /** Native Polygon USDC (bug.5117); a residual blocks the reset. */
+      usdc: z.number().nullable(),
       pol: z.number().nullable(),
       read_errors: z.array(z.string()),
     }),

@@ -117,6 +117,7 @@ export const POST = wrapRouteHandlerWithLogging(
       balances: {
         usdc_e: result.balances.usdcE,
         pusd: result.balances.pusd,
+        usdc: result.balances.usdc,
         pol: result.balances.pol,
         read_errors: [...result.balances.readErrors],
       },

@@ -17,6 +17,8 @@
  *   - TIMEOUT_DEGRADES: a rejected RPC read yields nulls + `polygon_rpc:` error
  *   - PUSD_LEG_KEPT: a successful read returns BOTH usdcE and pusd legs
  *   - RPC_UNCONFIGURED: no `polygonRpcUrl` → nulls + `polygon_rpc_unconfigured`
+ *   - NATIVE_USDC_LEG (bug.5117): native Polygon USDC is read from its pinned
+ *     token and reported as `usdc`, separate from the USDC.e and pUSD cash legs
  * Side-effects: none
  * Links: src/adapters/server/wallet/privy-poly-trader-wallet.adapter.ts,
  *        src/app/api/v1/poly/wallet/overview/route.ts
@@ -56,6 +58,9 @@ const WALLET_ADDRESS =
   "0x1111111111111111111111111111111111111111" as `0x${string}`;
 const RPC_URL = "https://polygon-rpc.example.test";
 const BILLING_ACCOUNT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const USDC_E = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174";
+const PUSD = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB";
+const NATIVE_USDC = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359";
 
 function buildAdapter(polygonRpcUrl?: string): PrivyPolyTraderWalletAdapter {
   const leafLogger = {
@@ -108,12 +113,14 @@ describe("PrivyPolyTraderWalletAdapter balance reads (task.5010)", () => {
     expect(balances?.usdcE).toBeNull();
     expect(balances?.pusd).toBeNull();
     expect(balances?.pol).toBeNull();
-    expect(balances?.errors).toHaveLength(3);
+    expect(balances?.usdc).toBeNull();
+    expect(balances?.errors).toHaveLength(4);
     expect(balances?.errors).toEqual(
       expect.arrayContaining([
         expect.stringMatching(/^usdce_rpc: /),
         expect.stringMatching(/^pusd_rpc: /),
         expect.stringMatching(/^pol_rpc: /),
+        expect.stringMatching(/^usdc_rpc: /),
       ])
     );
   });
@@ -145,15 +152,25 @@ describe("PrivyPolyTraderWalletAdapter balance reads (task.5010)", () => {
 
   it("a successful read keeps BOTH cash legs (USDC.e AND pUSD) plus POL", async () => {
     const adapter = buildAdapter(RPC_URL);
-    fakeClient.readContract
-      .mockResolvedValueOnce(1_500_000n) // USDC.e balanceOf → 1.5
-      .mockResolvedValueOnce(987_650_000n); // pUSD balanceOf → 987.65
+    const byToken: Record<string, bigint> = {
+      [USDC_E.toLowerCase()]: 1_500_000n, // 1.5
+      [PUSD.toLowerCase()]: 987_650_000n, // 987.65
+      [NATIVE_USDC.toLowerCase()]: 10_241_032n, // 10.241032
+    };
+    fakeClient.readContract.mockImplementation(
+      async ({ address }: { address: string }) => {
+        const value = byToken[address.toLowerCase()];
+        if (value === undefined) throw new Error(`unexpected token ${address}`);
+        return value;
+      }
+    );
     fakeClient.getBalance.mockResolvedValue(420_000_000_000_000_000n); // 0.42
 
     const balances = await adapter.getBalances(BILLING_ACCOUNT);
 
     expect(balances?.usdcE).toBe(1.5);
     expect(balances?.pusd).toBe(987.65);
+    expect(balances?.usdc).toBe(10.241032);
     expect(balances?.pol).toBe(0.42);
     expect(balances?.errors).toHaveLength(0);
   });
@@ -166,6 +183,7 @@ describe("PrivyPolyTraderWalletAdapter balance reads (task.5010)", () => {
     expect(balances?.usdcE).toBeNull();
     expect(balances?.pusd).toBeNull();
     expect(balances?.pol).toBeNull();
+    expect(balances?.usdc).toBeNull();
     expect(balances?.errors).toEqual(["polygon_rpc_unconfigured"]);
     expect(createPublicClientMock).not.toHaveBeenCalled();
   });
