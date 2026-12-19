@@ -24,6 +24,7 @@ You are the **thin router** for Cogni's Poly node (`cogni-dao/poly`). Do **not**
 | If your work involves… | Load skill |
 | --- | --- |
 | Multi-task story decomposition, agent coordination, E2E proof gates | [`dev-manager`](../dev-manager/SKILL.md) |
+| Any algorithm, market-selector or assignment-guard design, change or review (required split gate) | [`poly-algorithm-principles-expert`](../poly-algorithm-principles-expert/SKILL.md) |
 | Top-0.1% sports market-making configs, safety invariants, canary/prod presets | [`poly-market-making`](../poly-market-making/SKILL.md) |
 | Strategy ranking, market-maker edge research, target wallet verdicts | [`poly-strategist`](../poly-strategist/SKILL.md) |
 | Fast local iteration (`pnpm dev:stack`) against live Polymarket | [`local-dev`](../local-dev/SKILL.md) |
