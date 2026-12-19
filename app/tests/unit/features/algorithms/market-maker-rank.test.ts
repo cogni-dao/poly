@@ -1599,14 +1599,16 @@ describe("GammaLiveGameClient.readSportsUniverse", () => {
 		};
 	}
 
-	it("pages every list until Gamma runs out, reports a list that hits the bound, and carries the soccer tag to the event's other rows", async () => {
+	it("pages every list by keyset cursor until Gamma runs out (never by offset), reports a list that hits the bound, and carries the soccer tag to the event's other rows", async () => {
 		const urls: URL[] = [];
 		const fetchImpl = (async (input: string) => {
 			const url = new URL(input);
 			urls.push(url);
 			const tag = url.searchParams.get("tag_id");
 			const type = url.searchParams.get("sports_market_types");
-			const offset = Number(url.searchParams.get("offset"));
+			expect(url.pathname).toBe("/markets/keyset");
+			expect(url.searchParams.get("offset")).toBeNull();
+			const offset = Number(url.searchParams.get("after_cursor") ?? 0);
 			let body: unknown[] = [];
 			if (tag === GAMMA_SOCCER_TAG_ID && type === "moneyline" && offset === 0) {
 				body = [row("0xs1", "epl-ars-che-2026-12-13", "moneyline")];
@@ -1621,7 +1623,17 @@ describe("GammaLiveGameClient.readSportsUniverse", () => {
 					row(`0xsp${offset + i}`, `nhl-g${offset + i}`, "spreads"),
 				);
 			}
-			return new Response(JSON.stringify(body), { status: 200 });
+			return new Response(
+				JSON.stringify(
+					new URL(input).pathname === "/markets/keyset"
+						? {
+								markets: body,
+								next_cursor: body.length === 100 ? String(offset + 100) : null,
+							}
+						: body,
+				),
+				{ status: 200 },
+			);
 		}) as unknown as typeof fetch;
 		const read = await new GammaLiveGameClient({
 			fetchImpl,
@@ -1632,7 +1644,7 @@ describe("GammaLiveGameClient.readSportsUniverse", () => {
 		expect(read.truncatedByType).toEqual({
 			"all:spreads": GAMMA_UNIVERSE_PAGE_CAP_ROWS,
 		});
-		expect(read.pageCapRows).toBe(2_500);
+		expect(read.pageCapRows).toBe(6_000);
 		const tags = Object.fromEntries(
 			read.markets.map((m) => [m.conditionId, m.sportTag]),
 		);
@@ -1645,7 +1657,7 @@ describe("GammaLiveGameClient.readSportsUniverse", () => {
 					u.searchParams.get("sports_market_types") === "spreads" &&
 					u.searchParams.get("tag_id") === null,
 			),
-		).toHaveLength(25);
+		).toHaveLength(60);
 	});
 
 	it("pads Band 1 endDateMax to now+12h, reads Band 2 +7d moneylines, deduplicates by conditionId with soccer precedence, and reports Band 2 truncation", async () => {
@@ -1661,7 +1673,9 @@ describe("GammaLiveGameClient.readSportsUniverse", () => {
 			const type = url.searchParams.get("sports_market_types");
 			const min = url.searchParams.get("end_date_min");
 			const max = url.searchParams.get("end_date_max");
-			const offset = Number(url.searchParams.get("offset"));
+			expect(url.pathname).toBe("/markets/keyset");
+			expect(url.searchParams.get("offset")).toBeNull();
+			const offset = Number(url.searchParams.get("after_cursor") ?? 0);
 			if (offset === 0) seen.push({ tag, type, min, max });
 			const isBand2 =
 				min === new Date(NOW - 3_600_000 + 6 * 86_400_000).toISOString();
@@ -1693,7 +1707,17 @@ describe("GammaLiveGameClient.readSportsUniverse", () => {
 					);
 				}
 			}
-			return new Response(JSON.stringify(body), { status: 200 });
+			return new Response(
+				JSON.stringify(
+					new URL(input).pathname === "/markets/keyset"
+						? {
+								markets: body,
+								next_cursor: body.length === 100 ? String(offset + 100) : null,
+							}
+						: body,
+				),
+				{ status: 200 },
+			);
 		}) as unknown as typeof fetch;
 
 		const read = await new GammaLiveGameClient({
@@ -1955,7 +1979,17 @@ describe("early LIVE and soccer live periods in universe ranking (bug.5144)", ()
 					}),
 				];
 			}
-			return new Response(JSON.stringify(body), { status: 200 });
+			return new Response(
+				JSON.stringify(
+					new URL(input).pathname === "/markets/keyset"
+						? {
+								markets: body,
+								next_cursor: body.length === 100 ? String(offset + 100) : null,
+							}
+						: body,
+				),
+				{ status: 200 },
+			);
 		}) as unknown as typeof fetch;
 
 		const client = new GammaLiveGameClient({ fetchImpl, now: () => NOW });
@@ -2082,7 +2116,17 @@ describe("early LIVE and soccer live periods in universe ranking (bug.5144)", ()
 					mkRow("0xsoc-3", "friendly-3-2026-12-16"),
 				];
 			}
-			return new Response(JSON.stringify(body), { status: 200 });
+			return new Response(
+				JSON.stringify(
+					new URL(input).pathname === "/markets/keyset"
+						? {
+								markets: body,
+								next_cursor: body.length === 100 ? String(offset + 100) : null,
+							}
+						: body,
+				),
+				{ status: 200 },
+			);
 		}) as unknown as typeof fetch;
 
 		const client = new GammaLiveGameClient({
