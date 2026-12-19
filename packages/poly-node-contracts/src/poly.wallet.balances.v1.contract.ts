@@ -21,7 +21,7 @@ export const polyWalletBalancesOperation = {
   summary:
     "Read the calling user's Polymarket trading wallet on-chain balances",
   description:
-    "Returns the user's per-tenant trading-wallet address plus USDC.e and native POL balances on Polygon. `connected=false` when the user has not yet provisioned a wallet; individual RPC failures surface in `errors[]`.",
+    "Returns the user's per-tenant trading-wallet address plus USDC.e, pUSD, native USDC (withdraw-only) and native POL balances on Polygon. `connected=false` when the user has not yet provisioned a wallet; individual RPC failures surface in `errors[]`.",
   input: z.object({}),
   output: z.object({
     configured: z.boolean(),
@@ -31,6 +31,11 @@ export const polyWalletBalancesOperation = {
     usdc_e: z.number().nullable(),
     /** pUSD on Polygon, decimal form. `null` on RPC failure. */
     pusd: z.number().nullable(),
+    /**
+     * Native Polygon USDC, decimal form (bug.5117). Withdraw-only: the
+     * CollateralOnramp pauses it, so it is never trading cash. `null` on RPC failure.
+     */
+    usdc: z.number().nullable(),
     /** Native POL on Polygon, decimal form. `null` on RPC failure. */
     pol: z.number().nullable(),
     errors: z.array(z.string()),

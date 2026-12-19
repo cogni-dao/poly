@@ -88,6 +88,8 @@ import type {
   PolyClobApiKeyCreds,
   PolyTraderSigningContext,
   PolyTraderWalletPort,
+  PolyWalletDeliveredAsset,
+  PolyWalletWithdrawalAsset,
   PolyWalletWithdrawalInput,
   PolyWalletWithdrawalResult,
   TradingApprovalStep,
@@ -133,6 +135,18 @@ const CREDENTIAL_PROVIDER = "polymarket_clob";
 /** USDC.e on Polygon mainnet — Polymarket's quote token. Pinned here so the */
 /* adapter never has to guess which stable it's reading. */
 const USDC_E_POLYGON = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174" as Address;
+/**
+ * Native Polygon USDC (bug.5117). Pinned, withdraw-only: the CollateralOnramp
+ * pauses it, so it never wraps (poly-collateral-pusd-wrap § Native USDC).
+ */
+const NATIVE_USDC_POLYGON =
+  "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359" as Address;
+/** ERC-20 withdrawal assets and their pinned tokens; no env or caller override. */
+const ERC20_WITHDRAWAL_TOKENS = {
+  usdc_e: USDC_E_POLYGON,
+  usdc: NATIVE_USDC_POLYGON,
+} as const satisfies Record<string, Address>;
+type Erc20WithdrawalAsset = keyof typeof ERC20_WITHDRAWAL_TOKENS;
 const USDC_DECIMALS = 6;
 
 /**
@@ -1088,6 +1102,7 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
     address: `0x${string}`;
     usdcE: number | null;
     pusd: number | null;
+    usdc: number | null;
     pol: number | null;
     errors: readonly string[];
   } | null> {
@@ -1095,8 +1110,11 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
     if (!address) return null;
 
     const errors: string[] = [];
-    const [usdcE, pusd, pol] = await this.readPolygonBalances(address, errors);
-    return { address, usdcE, pusd, pol, errors };
+    const [usdcE, pusd, pol, usdc] = await this.readPolygonBalances(
+      address,
+      errors
+    );
+    return { address, usdcE, pusd, usdc, pol, errors };
   }
 
   /**
@@ -1126,13 +1144,14 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
   private async readPolygonBalances(
     addr: `0x${string}`,
     errors: string[]
-  ): Promise<[number | null, number | null, number | null]> {
+  ): Promise<[number | null, number | null, number | null, number | null]> {
     if (!this.polygonRpcUrl) {
       errors.push("polygon_rpc_unconfigured");
-      return [null, null, null];
+      return [null, null, null, null];
     }
     const client = this.getBalancePublicClient(this.polygonRpcUrl);
-    const [usdcEResult, pusdResult, polResult] = await Promise.allSettled([
+    const [usdcEResult, pusdResult, polResult, usdcResult] =
+      await Promise.allSettled([
         client.readContract({
           address: USDC_E_POLYGON,
           abi: ERC20_BALANCEOF_ABI,
@@ -1146,7 +1165,13 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
           args: [addr],
         }),
         client.getBalance({ address: addr }),
-    ]);
+        client.readContract({
+          address: NATIVE_USDC_POLYGON,
+          abi: ERC20_BALANCEOF_ABI,
+          functionName: "balanceOf",
+          args: [addr],
+        }),
+      ]);
     const readLeg = <T>(
       name: string,
       result: PromiseSettledResult<T>,
@@ -1164,6 +1189,7 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
       readLeg("usdce_rpc", usdcEResult, USDC_DECIMALS),
       readLeg("pusd_rpc", pusdResult, USDC_DECIMALS),
       readLeg("pol_rpc", polResult, POL_DECIMALS),
+      readLeg("usdc_rpc", usdcResult, USDC_DECIMALS),
     ];
   }
 
@@ -2627,16 +2653,18 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
       signerAddress.toLowerCase() !==
       signingContext.funderAddress.toLowerCase();
 
-    if (input.asset === "usdc_e") {
+    if (input.asset === "usdc_e" || input.asset === "usdc") {
+      const asset: Erc20WithdrawalAsset = input.asset;
+      const token = ERC20_WITHDRAWAL_TOKENS[asset];
       if (usesDepositWallet) {
         return this.withdrawDepositWalletErc20({
           publicClient,
           signingContext,
           billingAccountId: input.billingAccountId,
           requestedByUserId: input.requestedByUserId,
-          token: USDC_E_POLYGON,
-          asset: "usdc_e",
-          deliveredAsset: "usdc_e",
+          token,
+          asset,
+          deliveredAsset: asset,
           destination,
           amountAtomic: input.amountAtomic,
         });
@@ -2647,9 +2675,9 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
         signingContext,
         billingAccountId: input.billingAccountId,
         requestedByUserId: input.requestedByUserId,
-        token: USDC_E_POLYGON,
-        asset: "usdc_e",
-        deliveredAsset: "usdc_e",
+        token,
+        asset,
+        deliveredAsset: asset,
         destination,
         amountAtomic: input.amountAtomic,
       });
@@ -2710,8 +2738,8 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
     billingAccountId: string;
     requestedByUserId: string;
     token: Address;
-    asset: "usdc_e";
-    deliveredAsset: "usdc_e";
+    asset: Erc20WithdrawalAsset;
+    deliveredAsset: Erc20WithdrawalAsset;
     destination: Address;
     amountAtomic: bigint;
   }): Promise<PolyWalletWithdrawalResult> {
@@ -2843,8 +2871,8 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
     billingAccountId: string;
     requestedByUserId: string;
     token: Address;
-    asset: "usdc_e";
-    deliveredAsset: "usdc_e";
+    asset: Erc20WithdrawalAsset;
+    deliveredAsset: Erc20WithdrawalAsset;
     destination: Address;
     amountAtomic: bigint;
   }): Promise<PolyWalletWithdrawalResult> {
@@ -3113,8 +3141,8 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
     billingAccountId: string;
     connectionId: string;
     requestedByUserId: string;
-    asset: "usdc_e" | "pusd" | "pol";
-    deliveredAsset: "usdc_e" | "pol";
+    asset: PolyWalletWithdrawalAsset;
+    deliveredAsset: PolyWalletDeliveredAsset;
     sourceAddress: `0x${string}`;
     destination: `0x${string}`;
     amountAtomic: bigint;

@@ -31,6 +31,7 @@ const positiveAtomicString = z.string().regex(/^[1-9][0-9]{0,38}$/, {
 
 export const polyWalletWithdrawalAssetSchema = z.enum([
   "usdc_e",
+  "usdc",
   "pusd",
   "pol",
 ]);
@@ -40,11 +41,11 @@ export const polyWalletWithdrawOperation = {
   summary:
     "Withdraw funds from the calling user's Polymarket trading wallet",
   description:
-    "Moves a typed asset from the caller's tenant trading wallet to a pasted destination address. USDC.e performs an ERC-20 transfer, pUSD unwraps to USDC.e through the pinned Polymarket CollateralOfframp, and POL performs a native Polygon transfer.",
+    "Moves a typed asset from the caller's tenant trading wallet to a pasted destination address. USDC.e and native USDC (`usdc`, bug.5117) perform an ERC-20 transfer, pUSD unwraps to USDC.e through the pinned Polymarket CollateralOfframp, and POL performs a native Polygon transfer.",
   input: z.object({
     asset: polyWalletWithdrawalAssetSchema,
     destination: walletAddressSchema,
-    /** Atomic units. USDC.e/pUSD use 6 decimals; POL uses 18 decimals. */
+    /** Atomic units. USDC.e/USDC/pUSD use 6 decimals; POL uses 18 decimals. */
     amount_atomic: positiveAtomicString,
     confirmation: z.object({
       asset: polyWalletWithdrawalAssetSchema,
@@ -55,7 +56,7 @@ export const polyWalletWithdrawOperation = {
   }),
   output: z.object({
     asset: polyWalletWithdrawalAssetSchema,
-    delivered_asset: z.enum(["usdc_e", "pol"]),
+    delivered_asset: z.enum(["usdc_e", "usdc", "pol"]),
     source_address: walletAddressSchema,
     destination: walletAddressSchema,
     amount_atomic: positiveAtomicString,
