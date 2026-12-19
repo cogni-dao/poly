@@ -63,7 +63,9 @@
  *     within the background budget, the next hit is warm. Single-flight: a
  *     module-scope per-key guard skips the kick while a heal is already in
  *     flight, so concurrent burns don't stack computes. A background-lane
- *     result that STILL burns never re-kicks (no heal loop).
+ *     result that STILL burns never re-kicks (no heal loop). The heal runs on
+ *     the SERVICE pool (`healDb`, bug.5200): the service-read pool keeps every
+ *     statement under 10 s.
  *   - REQUEST_SETTLE_CEILING (fix/prewarm-budget-split): the request lane
  *     races its cache read against the request budget, because joining the
  *     coalesced in-flight compute of a background-lane caller would otherwise
@@ -320,7 +322,16 @@ export async function getComparisonWalletCached(
   db: Db,
   address: string,
   interval: PolyWalletOverviewInterval,
-  opts: { lane?: ComparisonBudgetLane } = {}
+  opts: {
+    lane?: ComparisonBudgetLane;
+    /**
+     * HEAL_ON_SERVICE_POOL (bug.5200): the pool the background heal runs on. The
+     * request lane reads on the service-read pool, whose reads stay under 10 s; the
+     * 45 s background budget belongs on the service pool. Defaults to `db` only for
+     * callers that are already on the service pool (the prewarm job).
+     */
+    healDb?: Db;
+  } = {}
 ): Promise<TraderComparisonWalletResult> {
   const lane = opts.lane ?? "request";
   const read = fetchComparisonWallet(db, address, interval, lane);
@@ -348,7 +359,7 @@ export async function getComparisonWalletCached(
     }
   );
   if (!comparisonWalletIsCacheable(result)) {
-    kickComparisonBackgroundHeal(db, address, interval);
+    kickComparisonBackgroundHeal(opts.healDb ?? db, address, interval);
   }
   return result;
 }
@@ -364,12 +375,15 @@ export async function getComparisonWalletCached(
 export async function getTraderComparisonCached(
   db: Db,
   wallets: readonly TraderComparisonInput[],
-  interval: PolyWalletOverviewInterval
+  interval: PolyWalletOverviewInterval,
+  opts: { healDb: Db }
 ): Promise<PolyResearchTraderComparisonResponse> {
   const inputs = wallets.slice(0, 3);
   const results = await Promise.all(
     inputs.map((wallet) =>
-      getComparisonWalletCached(db, wallet.address, interval)
+      getComparisonWalletCached(db, wallet.address, interval, {
+        healDb: opts.healDb,
+      })
     )
   );
   return assembleTraderComparison(interval, inputs, results);

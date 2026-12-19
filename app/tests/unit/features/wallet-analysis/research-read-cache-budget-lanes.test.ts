@@ -132,7 +132,10 @@ describe("comparison budget lanes (fix/prewarm-budget-split)", () => {
     );
 
     // Burn: user sees the degraded partial fast (serve semantics unchanged)...
-    const burned = await getComparisonWalletCached(db, RN1, "1W");
+    const serviceDb = {} as typeof db;
+    const burned = await getComparisonWalletCached(db, RN1, "1W", {
+      healDb: serviceDb,
+    });
     expect(burned.trader).toBeNull();
     expect(burned.warnings[0]?.code).toBe(
       TRADER_COMPARISON_BUDGET_WARNING_CODE
@@ -141,6 +144,9 @@ describe("comparison budget lanes (fix/prewarm-budget-split)", () => {
     // ...the heal recomputes at the background budget and caches the result...
     await healsDrained();
     expect(budgetsPassed()).toEqual([REQUEST_BUDGET_MS, BACKGROUND_BUDGET_MS]);
+    // bug.5200: the 45 s heal runs on the service pool, never the read pool.
+    expect(computeMock.mock.calls[0]?.[0]).toBe(db);
+    expect(computeMock.mock.calls[1]?.[0]).toBe(serviceDb);
 
     // ...so the next request hits warm with NO further compute.
     const healed = await getComparisonWalletCached(db, RN1, "1W");

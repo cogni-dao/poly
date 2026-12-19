@@ -48,12 +48,31 @@ describe("db-client pool options (task.5014)", () => {
     );
   });
 
-  it("service READ pool defaults to max 2 (DEFAULT_READ_POOL_MAX) with application_name cogni_service_read", () => {
+  it("service READ pool defaults to max 2 (DEFAULT_READ_POOL_MAX) with application_name prefix cogni_service_read", () => {
     const db = track(createServiceReadDbClient(DSN));
     expect(db.$client.options.max).toBe(2);
-    expect(db.$client.options.connection.application_name).toBe(
-      "cogni_service_read"
+    expect(db.$client.options.connection.application_name).toMatch(
+      /^cogni_service_read/
     );
+  });
+
+  it("service READ pool takes a tagged generation application_name and refuses a foreign or over-long one (bug.5200)", () => {
+    const db = track(
+      createServiceReadDbClient(DSN, {
+        applicationName: "cogni_service_read:boot1:7",
+      })
+    );
+    expect(db.$client.options.connection.application_name).toMatch(
+      /^cogni_service_read:/
+    );
+    expect(() =>
+      createServiceReadDbClient(DSN, { applicationName: "cogni_service" })
+    ).toThrow("service_read_application_name_prefix");
+    expect(() =>
+      createServiceReadDbClient(DSN, {
+        applicationName: `cogni_service_read:${"x".repeat(60)}`,
+      })
+    ).toThrow("service_read_application_name_too_long");
   });
 
   it("honors an injected max on every factory", () => {

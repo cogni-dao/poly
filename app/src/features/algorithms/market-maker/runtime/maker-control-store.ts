@@ -4,6 +4,11 @@
 import type { Database } from "@cogni/db-client";
 import { sql } from "drizzle-orm";
 
+import {
+	noteServiceReadTimeout,
+	serviceReadStalledError,
+} from "@/shared/db/service-read-stall";
+
 export type MakerControlKey = {
 	billingAccountId: string;
 	environment: string;
@@ -67,36 +72,61 @@ function readTimeoutError(): Error & { code: string } {
 	});
 }
 
+type InFlightRead = {
+	pending: PendingRead<unknown>;
+	/** A caller's deadline expired while the read had not started on a backend. */
+	missedUnstarted: boolean;
+	/** Callers that joined after that miss; at most one (bug.5200). */
+	lateJoins: number;
+};
+
 /** Service-role runtime port. Account API writes use the authorized tenant transaction. */
 export function createMakerControlStore(db: Database, readDb: Database = db) {
-	const inFlight = new Map<string, PendingRead<unknown>>();
+	const inFlight = new Map<string, InFlightRead>();
 
+	// bug.5200: a read that never reached a backend is joined at most once after a
+	// caller's deadline missed it; later callers fail fast with service_read_stalled
+	// instead of queueing behind it. The read-pool watchdog then recycles the client,
+	// which settles (and evicts) the stuck read.
 	const runBoundedRead = async <T>(
 		key: string,
 		start: () => PendingRead<T>,
 	): Promise<T> => {
-		let pending = inFlight.get(key) as PendingRead<T> | undefined;
-		if (!pending) {
-			pending = start();
-			inFlight.set(key, pending);
+		let entry = inFlight.get(key);
+		if (entry?.missedUnstarted && !isActiveBackendQuery(entry.pending)) {
+			if (entry.lateJoins >= 1) {
+				noteServiceReadTimeout(readDb);
+				throw serviceReadStalledError();
+			}
+			entry.lateJoins += 1;
+		}
+		if (!entry) {
+			const created: InFlightRead = {
+				pending: start(),
+				missedUnstarted: false,
+				lateJoins: 0,
+			};
+			entry = created;
+			inFlight.set(key, created);
 			// Attach both handlers once so post-timeout driver errors never emit
 			// UnhandledPromiseRejection, and only evict if this instance still owns key.
-			void pending.then(
-				() => {
-					if (inFlight.get(key) === pending) inFlight.delete(key);
-				},
-				() => {
-					if (inFlight.get(key) === pending) inFlight.delete(key);
-				},
-			);
+			const evict = () => {
+				if (inFlight.get(key) === created) inFlight.delete(key);
+			};
+			void created.pending.then(evict, evict);
 		}
+		const owned = entry;
+		const pending = owned.pending as PendingRead<T>;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const deadline = new Promise<never>((_, reject) => {
 			timer = setTimeout(() => {
 				if (isActiveBackendQuery(pending)) {
-					if (inFlight.get(key) === pending) inFlight.delete(key);
+					if (inFlight.get(key) === owned) inFlight.delete(key);
 					void Promise.resolve(pending.cancel?.()).catch(() => {});
+				} else {
+					owned.missedUnstarted = true;
 				}
+				noteServiceReadTimeout(readDb);
 				reject(readTimeoutError());
 			}, MAKER_CONTROL_READ_TIMEOUT_MS);
 		});

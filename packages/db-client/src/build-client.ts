@@ -14,7 +14,7 @@
  *   Each app pod holds THREE postgres-js pools, each with its own `max`:
  *     1. app pool        (app_user, RLS)          — `DB_POOL_MAX`,         default 1, application_name `cogni_template_app`
  *     2. service pool    (app_service, BYPASSRLS) — `DB_SERVICE_POOL_MAX`, shared-tier default 1, application_name `cogni_service` (background jobs + writers)
- *     3. service-read pool (app_service, BYPASSRLS) — `DB_READ_POOL_MAX`,  shared-tier default 1,  application_name `cogni_service_read` (dashboard/research reads)
+ *     3. service-read pool (app_service, BYPASSRLS) — `DB_READ_POOL_MAX`,  shared-tier default 1,  application_name prefix `cogni_service_read:` + `<boot>:<generation>` (dashboard/research reads; recycled by the app watchdog, bug.5200)
  *   Release qualification may own ONE transient app-role backend per process,
  *   closed on its action deadline/finally. With the default app pool of 1,
  *   the app role is CONNECTION LIMIT 2 on candidate-a/preview (operator profile
@@ -72,14 +72,27 @@ export interface BuildClientOptions {
   /** Optional native limits for an action-owned client; existing pools keep defaults. */
   connectTimeoutSeconds?: number;
   statementTimeoutMs?: number;
+  /**
+   * Connection `statement_timeout` only (no lock or idle-in-transaction timeouts). The
+   * service-read pool sets min(10 s, role default) here (bug.5200).
+   */
+  sessionStatementTimeoutMs?: number;
 }
+
+/**
+ * Wraps the raw postgres.js client before drizzle binds to it, so a caller can observe
+ * every query it issues (the service-read watchdog, bug.5200). Must return a client
+ * that behaves exactly like the one it was given.
+ */
+export type InstrumentClient = (client: postgres.Sql) => postgres.Sql;
 
 export function buildClient(
   connectionString: string,
   applicationName: string,
-  options: BuildClientOptions = {}
+  options: BuildClientOptions = {},
+  instrument?: InstrumentClient
 ) {
-  const client = postgres(connectionString, {
+  const raw = postgres(connectionString, {
     max: options.max ?? DEFAULT_POOL_MAX,
     idle_timeout: options.idleTimeoutSeconds ?? 20,
     connect_timeout: options.connectTimeoutSeconds ?? 10,
@@ -90,8 +103,13 @@ export function buildClient(
         lock_timeout: options.statementTimeoutMs,
         idle_in_transaction_session_timeout: options.statementTimeoutMs,
       } : {}),
+      ...(options.statementTimeoutMs === undefined &&
+      options.sessionStatementTimeoutMs !== undefined
+        ? { statement_timeout: options.sessionStatementTimeoutMs }
+        : {}),
     },
   });
+  const client = instrument ? instrument(raw) : raw;
 
   return drizzle(client, { schema: fullSchema });
 }

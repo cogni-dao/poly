@@ -68,7 +68,9 @@ export function resolveServiceRoleBudgetFromEnv(): ServiceRoleBudget {
 export function logServicePoolConfigured(
   role: "service" | "service_read" | "service_trading",
   requestedMax: number,
-  budget: ServiceRoleBudget
+  budget: ServiceRoleBudget,
+  /** bug.5200: the service-read generation and its tagged application_name. */
+  generation?: { generation: number; applicationName: string }
 ): void {
   // bug.5129: a DB_TRADING_POOL_MAX that does not fit the role is clamped, never
   // honored past the limit; that configuration error logs at warn.
@@ -96,6 +98,12 @@ export function logServicePoolConfigured(
       injected: budget.injected,
       clamped: budget.clamped,
       pid: process.pid,
+      ...(generation
+        ? {
+            generation: generation.generation,
+            applicationName: generation.applicationName,
+          }
+        : {}),
     },
     EVENT_NAMES.DB_POOL_CONFIGURED
   );

@@ -17,6 +17,7 @@ import {
 	intendedReservation,
 	nonExecutionProven,
 } from "@/shared/db/order-ledger-predicates";
+import { noteServiceReadTimeout } from "@/shared/db/service-read-stall";
 import { enrolledPaperGrantMatches } from "./experiment-grant";
 
 /** Rolling spend keeps executed cost after settlement and releases only proven nonexecution. */
@@ -161,7 +162,11 @@ export function createPreviewPaperExperimentExecution(deps: {
 				pending,
 				new Promise<never>((_, reject) => {
 					timer = setTimeout(
-						() => reject(timeout()),
+						() => {
+							// bug.5200: feed the read-pool watchdog.
+							noteServiceReadTimeout(deps.readDb ?? deps.db);
+							reject(timeout());
+						},
 						Math.max(0, deadlineAt - Date.now()),
 					);
 				}),
