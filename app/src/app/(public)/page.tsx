@@ -21,6 +21,7 @@ import { getServerSessionUser } from "@/lib/auth/server";
 import { getBrandMark } from "@/shared/config/repoSpec.server";
 
 import { AuthRedirect } from "./AuthRedirect";
+import { ClearDashboardCache } from "./ClearDashboardCache";
 
 export default async function HomePage(): Promise<ReactElement> {
   const user = await getServerSessionUser();
@@ -31,6 +32,7 @@ export default async function HomePage(): Promise<ReactElement> {
   return (
     <div className="flex min-h-screen flex-col">
       <AuthRedirect brandMark={getBrandMark()} />
+      <ClearDashboardCache />
       <Hero />
       <MarketCards />
       <BrainFeed />

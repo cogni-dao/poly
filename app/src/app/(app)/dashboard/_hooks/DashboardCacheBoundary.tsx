@@ -115,7 +115,13 @@ export function DashboardCacheBoundary({
 		void (async () => {
 			const record = await readDashboardRecord(principalId);
 			if (cancelled) return;
-			if (isUsableDashboardRecord(record, buster, Date.now())) {
+			const refused = queryClient
+				.getQueryCache()
+				.findAll({ queryKey: [WALLET_DASHBOARD_QUERY_KEY] })
+				.some((query) => isRefusal(query.state.error));
+			if (refused) {
+				void deleteDashboardRecord(principalId);
+			} else if (isUsableDashboardRecord(record, buster, Date.now())) {
 				try {
 					hydrate(queryClient, record.state);
 				} catch {

@@ -14,10 +14,12 @@
  *   - BUILD_BUSTED: a record from another build or schema version is dropped,
  *     never hydrated, so a payload shape change cannot reach a component.
  *   - BOUNDED_AGE: a record older than DASHBOARD_CACHE_MAX_AGE_MS is dropped.
+ *   - SIGNED_OUT_HOLDS_NOTHING: the signed-out home page deletes every
+ *     record, so sign-out (which lands there) leaves no wallet data behind.
  *   - FAIL_OPEN: any storage error behaves like an empty cache; the live reads
  *     are unaffected.
  * Side-effects: IO (IndexedDB)
- * Links: ../_hooks/useDashboardCachePersistence.ts
+ * Links: ../_hooks/DashboardCacheBoundary.tsx, ../../../(public)/ClearDashboardCache.tsx
  * @public
  */
 
@@ -156,6 +158,23 @@ export async function deleteOtherPrincipalRecords(
 						typeof key === "string" &&
 						key.startsWith(KEY_PREFIX) &&
 						key !== keep,
+				)
+				.map((key) => run("readwrite", (store) => store.delete(key))),
+		);
+	} catch {
+		// FAIL_OPEN
+	}
+}
+
+/** Deletes every saved dashboard record in this browser. */
+export async function deleteAllDashboardRecords(): Promise<void> {
+	try {
+		const keys = await run("readonly", (store) => store.getAllKeys());
+		await Promise.all(
+			keys
+				.filter(
+					(key): key is string =>
+						typeof key === "string" && key.startsWith(KEY_PREFIX),
 				)
 				.map((key) => run("readwrite", (store) => store.delete(key))),
 		);
