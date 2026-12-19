@@ -343,7 +343,11 @@ describe("rankMarkets", () => {
 		const ml = { ...base, conditionId: cid(201) };
 		const total = { ...base, conditionId: cid(202), marketType: "totals" };
 		const spread = { ...base, conditionId: cid(203), marketType: "SPREADS " };
-		const other = { ...base, conditionId: cid(204), marketType: "map_handicap" };
+		const other = {
+			...base,
+			conditionId: cid(204),
+			marketType: "map_handicap",
+		};
 		const score = (m: MarketRankInput) => scoreMarket(m, NOW).score;
 		expect(score(ml) - score(total)).toBeCloseTo(0, 6);
 		expect(score(ml) - score(spread)).toBeCloseTo(1, 6);
@@ -364,8 +368,7 @@ describe("rankMarkets", () => {
 		// No admissible moneyline: line markets still admit and fill the slate
 		// (the total, not demoted, ranks ahead of the equal-book spread).
 		expect(
-			rankMarkets({ ...request, liveSlots: 2, markets: [total, spread] })
-				.live,
+			rankMarkets({ ...request, liveSlots: 2, markets: [total, spread] }).live,
 		).toEqual([cid(202), cid(203)]);
 		expect(isMarketAdmissibleForV1(spread, NOW)).toBe(true);
 	});
