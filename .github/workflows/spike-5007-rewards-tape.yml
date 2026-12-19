@@ -1,0 +1,109 @@
+# spike.5007 — 24h prospective public-data tape (books every minute, hourly reward config, trades).
+# Research branch only; never merged. No secrets, no orders.
+name: spike-5007-rewards-tape
+on:
+  push:
+    branches: [research/spike-5007-rewards-tape]
+permissions:
+  contents: read
+concurrency:
+  group: spike-5007-rewards-tape
+  cancel-in-progress: false
+env:
+  D: docs/research/spike-5007-rewards-2026-12-20
+jobs:
+  p1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: docs/research/spike-5007-rewards-2026-12-20 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: sha256sum $D/*.mjs $D/protocol.md && mkdir -p out && node $D/collect.mjs select out
+      - uses: actions/upload-artifact@v4
+        with: { name: tape-select, path: "out/", retention-days: 30 }
+      - run: node $D/collect.mjs run out 1 295
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with: { name: tape-p1, path: "out/*-p1*", retention-days: 30 }
+  p2:
+    needs: p1
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: docs/research/spike-5007-rewards-2026-12-20 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: tape-select, path: sel }
+      - run: mkdir -p out && cp sel/selection.json out/ && node $D/collect.mjs run out 2 295
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with: { name: tape-p2, path: "out/*-p2*", retention-days: 30, if-no-files-found: ignore }
+  p3:
+    needs: p2
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: docs/research/spike-5007-rewards-2026-12-20 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: tape-select, path: sel }
+      - run: mkdir -p out && cp sel/selection.json out/ && node $D/collect.mjs run out 3 295
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with: { name: tape-p3, path: "out/*-p3*", retention-days: 30, if-no-files-found: ignore }
+  p4:
+    needs: p3
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: docs/research/spike-5007-rewards-2026-12-20 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: tape-select, path: sel }
+      - run: mkdir -p out && cp sel/selection.json out/ && node $D/collect.mjs run out 4 295
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with: { name: tape-p4, path: "out/*-p4*", retention-days: 30, if-no-files-found: ignore }
+  p5:
+    needs: p4
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: docs/research/spike-5007-rewards-2026-12-20 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: tape-select, path: sel }
+      - run: mkdir -p out && cp sel/selection.json out/ && node $D/collect.mjs run out 5 295
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with: { name: tape-p5, path: "out/*-p5*", retention-days: 30, if-no-files-found: ignore }
+  p6:
+    needs: p5
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: docs/research/spike-5007-rewards-2026-12-20 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: tape-select, path: sel }
+      - run: mkdir -p out && cp sel/selection.json out/ && node $D/collect.mjs run out 6 295
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with: { name: tape-p6, path: "out/*-p6*", retention-days: 30, if-no-files-found: ignore }
