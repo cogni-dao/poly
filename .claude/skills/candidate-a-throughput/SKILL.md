@@ -1,6 +1,6 @@
 ---
 name: candidate-a-throughput
-description: Coordinate the shared candidate-a lane for maximum validation throughput. Use when more than one PR waits for candidate-a, or before you flight, queue, hold or release the lane. One flighter, at most 10 minutes per build, rank order, integration branches; long algorithm proofs go to preview.
+description: Coordinate the shared candidate-a lane for maximum validation throughput. Use when more than one PR waits for candidate-a, or before you flight, queue, hold or release the lane.
 ---
 
 # candidate-a-throughput
