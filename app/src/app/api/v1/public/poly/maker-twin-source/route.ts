@@ -19,6 +19,7 @@
  * @public
  */
 
+import { polyMakerArmStampOperation } from "@cogni/poly-node-contracts";
 import { NextResponse } from "next/server";
 import { wrapPublicRoute } from "@/bootstrap/http";
 import { getArmStampService, getTwinSourceService } from "@/bootstrap/twin";
@@ -37,6 +38,9 @@ export const GET = wrapPublicRoute(
 		const settled = params.get("settled") === "1";
 		// task.1791071166: `?arm=<alias>` serves one paper arm this environment names in code.
 		const arm = params.get("arm");
+		if (arm !== null && !polyMakerArmStampOperation.input.safeParse({ arm }).success) {
+			return NextResponse.json({ error: "not_found" }, { status: 404 });
+		}
 		const service = arm === null ? getTwinSourceService() : getArmStampService(arm);
 		if (!service) return NextResponse.json({ error: "not_found" }, { status: 404 });
 		const result = await service({ settled });

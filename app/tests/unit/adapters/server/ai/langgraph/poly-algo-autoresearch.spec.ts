@@ -29,7 +29,9 @@ import {
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import {
   composeToolSources,
+  createLaneReadToolSource,
   createPrincipalToolSource,
+  LANE_READ_TOOL_BUNDLE,
   PRINCIPAL_TOOL_BUNDLE,
 } from "@/bootstrap/ai/principal-tool-source";
 import { POLY_NODE_LANGGRAPH_CATALOG } from "@/bootstrap/ai/node-catalog";
@@ -45,6 +47,7 @@ const USER = "dfa8570f-d487-4239-b40a-2e39ee4513f9";
 const GRAPH = "poly-algorithm-evaluation";
 const SEARCH = "core__web_search";
 const ACCOUNT_READ = "core__poly_account_read";
+const LANE_READ = "core__poly_lane_read";
 const KNOWLEDGE_READ = "core__knowledge_read";
 const RUN_MODEL = "gpt-oss-120b";
 const FLASH_MODEL = "deepseek-v4-flash";
@@ -124,12 +127,18 @@ async function run(options: {
     },
   } as unknown as Parameters<typeof createToolBindings>[0]);
   // Composed exactly as the app composes a run: the principal-scoped account
-  // read in front of the node's core tools.
+  // read in front of the principal-free lane read (task.1791071166), in front of
+  // the node's core tools.
   const tools = composeToolSources(
       createPrincipalToolSource({
         principalId: USER,
         resolveDb: () => ({}) as never,
         accountReadBindings: {} as never,
+      }),
+      composeToolSources(
+      createLaneReadToolSource({
+        lanes: [{ lane: "preview", arms: ["reference-01"] }],
+        fetchArmStamp: vi.fn(),
       }),
       createBoundToolSource(
         POLY_CORE_TOOL_BUNDLE.filter(
@@ -140,8 +149,13 @@ async function run(options: {
         ),
         bindings
       )
+      )
   );
-  const toolBundle = [...POLY_CORE_TOOL_BUNDLE, ...PRINCIPAL_TOOL_BUNDLE];
+  const toolBundle = [
+    ...POLY_CORE_TOOL_BUNDLE,
+    ...PRINCIPAL_TOOL_BUNDLE,
+    ...LANE_READ_TOOL_BUNDLE,
+  ];
   const budget = options.toolBudget
     ? createRunToolBudget({ ...options.toolBudget, refusal: "stop" })
     : undefined;
@@ -215,12 +229,13 @@ describe("poly-algorithm-evaluation on the shared provider", () => {
     expect(result.searches).toEqual(["queue position backtester"]);
     expect(result.parent).toHaveLength(2);
     expect(result.parent[0]).toEqual(
-      expect.arrayContaining(["task", SEARCH, ACCOUNT_READ, ...WRITES])
+      expect.arrayContaining(["task", SEARCH, ACCOUNT_READ, LANE_READ, ...WRITES])
     );
     expect(result.child).toHaveLength(2);
     expect(result.child[0]).toContain(SEARCH);
     // The cheap reader gets the same saved-fact reads as the parent.
     expect(result.child[0]).toContain(ACCOUNT_READ);
+    expect(result.child[0]).toContain(LANE_READ);
     for (const forbidden of [...WRITES, "task"])
       expect(result.child[0]).not.toContain(forbidden);
   });

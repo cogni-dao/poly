@@ -45,8 +45,6 @@ const KPI_READ_TOOLS: readonly string[] = [
 ];
 /** Saved account facts. Naming an operation is a measurement read; listing the catalog is not. */
 const ACCOUNT_READ_TOOL = "core__poly_account_read";
-/** task.1791071166: the lane read answers with the same envelope status. */
-const LANE_READ_TOOL = "core__poly_lane_read";
 /** deepagents file read; a skill body arrives as /skills/<id>/SKILL.md. */
 const SKILL_READ_TOOL = "read_file";
 const DELEGATE_TOOL = "task";
@@ -111,13 +109,12 @@ function text(value: unknown): string {
 
 /**
  * The host reported success and the tool's own result did not say otherwise.
- * The account and lane reads always answer with a status, so a call the trace
- * recorded without one is not counted as a read.
+ * The account read always answers with a status, so a call the trace recorded
+ * without one is not counted as a read.
  */
 function succeeded(call: AutoresearchToolCall): boolean {
 	if (!call.ok) return false;
-	if (call.name === ACCOUNT_READ_TOOL || call.name === LANE_READ_TOOL)
-		return call.resultStatus === "ok";
+	if (call.name === ACCOUNT_READ_TOOL) return call.resultStatus === "ok";
 	return call.resultStatus === undefined || call.resultStatus === "ok";
 }
 

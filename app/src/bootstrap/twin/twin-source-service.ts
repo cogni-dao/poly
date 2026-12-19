@@ -5,7 +5,8 @@
  * Module: `@bootstrap/twin/twin-source-service`
  * Purpose: Serve this environment's public `poly.maker.twin-source.v1` stamp
  *   (task.1791071152, hub atom `production-twin`) from two `node-ai` capability reads, with the
- *   load bounds the design names.
+ *   load bounds the design names; or, with `armAlias`, one named paper arm's
+ *   `poly.maker.arm-stamp.v1` (task.1791071166), one service and cache per alias.
  * Scope: Read orchestration and caching. The body is built by the pure `buildTwinSource`.
  * Invariants:
  *   - NAMED_SOURCE_ONLY: with no named source the service answers `not_configured` and reads

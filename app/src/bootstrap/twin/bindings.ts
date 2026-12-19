@@ -5,8 +5,10 @@
  * Module: `@bootstrap/twin/bindings`
  * Purpose: The code-named accounts of the production twin per deploy environment
  *   (task.1791071152, hub atom `production-twin`): which account publishes the public
- *   twin-source stamp, and which twin follows which stamp.
- * Scope: Constants and one lookup. No I/O.
+ *   twin-source stamp, and which twin follows which stamp; plus the paper arms each environment
+ *   publishes by alias and the lane origins another environment may read them from
+ *   (task.1791071166).
+ * Scope: Constants and lookups. No I/O.
  * Invariants:
  *   - NAMED_IN_CODE: a source publishes only while it is named here. Removing the name withdraws
  *     the stamp (the route answers 404 with no database read).

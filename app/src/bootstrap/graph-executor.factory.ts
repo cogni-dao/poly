@@ -140,15 +140,26 @@ const NODE_TOOL_BUNDLE: readonly CatalogBoundTool[] = [
  * task.1791071166: the principal-free lane read over the public arm stamps of the lanes named in
  * code. Module-scoped on purpose: it holds no principal and no credential.
  */
+const LANE_STAMP_TTL_MS = 60_000;
+const laneStampCache = new Map<
+  string,
+  { at: number; result: Awaited<ReturnType<typeof fetchArmStamp>> }
+>();
 const LANE_READ_TOOL_SOURCE = createLaneReadToolSource({
   lanes: Object.keys(ARM_LANES).map((lane) => ({
     lane,
     arms: armAliasesFor(lane),
   })),
+  // A stamp's settled part changes at most hourly; caching an ok stamp 60 s keeps one tick's
+  // re-reads (other `select`s, the researcher) under the lane's public rate limit.
   fetchArmStamp: async (lane, alias) => {
     const url = armStampUrl(lane, alias);
     if (!url) return { status: "failed", reason: "not_named" };
-    return fetchArmStamp(url, alias);
+    const hit = laneStampCache.get(url);
+    if (hit && Date.now() - hit.at < LANE_STAMP_TTL_MS) return hit.result;
+    const result = await fetchArmStamp(url, alias);
+    if (result.status === "ok") laneStampCache.set(url, { at: Date.now(), result });
+    return result;
   },
 });
 

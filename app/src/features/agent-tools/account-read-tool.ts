@@ -220,7 +220,7 @@ export function project(
   const source = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const [key, subtree] of tree) {
-    if (!(key in source)) continue;
+    if (!Object.hasOwn(source, key)) continue;
     const path = prefix ? `${prefix}.${key}` : key;
     if (subtree === null) {
       out[key] = source[key];

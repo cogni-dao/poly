@@ -5,7 +5,8 @@
  * Module: `@bootstrap/twin`
  * Purpose: The process-wide public twin-source stamp service (task.1791071152, hub atom
  *   `production-twin`), bound to this environment's named source.
- * Scope: Composition only. The route calls `getTwinSourceService()`.
+ * Scope: Composition only. The route calls `getTwinSourceService()`, or `getArmStampService(alias)`
+ *   for one named paper arm (task.1791071166).
  * Invariants:
  *   - NAMED_SOURCE_ONLY: an environment with no named source gets a service that reads nothing.
  *   - NODE_AI_ON_APP_ROLE: every read is a capability read as `node-ai` on the app role.

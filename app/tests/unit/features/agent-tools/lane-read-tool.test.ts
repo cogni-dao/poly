@@ -9,6 +9,11 @@
  * Links: task.1791071166
  */
 
+import { type ToolContract, toToolSpec } from "@cogni/ai-tools";
+import {
+	PolyLaneReadToolOutputSchema,
+	polyLaneReadToolContract,
+} from "@cogni/poly-graphs";
 import { describe, expect, it, vi } from "vitest";
 import { type LaneArmStampFetch, runPolyLaneReadTool } from "@/features/agent-tools";
 
@@ -93,5 +98,40 @@ describe("core__poly_lane_read", () => {
 		expect(r).toMatchObject({ status: "unavailable", reason: "too_large" });
 		expect(r.outline?.blob?.type).toBe("string");
 		expect(r.data).toBeUndefined();
+	});
+});
+
+describe("tool contract", () => {
+	it("compiles lane, arm and select into the model-facing spec, all optional", () => {
+		expect(polyLaneReadToolContract.inputSchema.safeParse({}).success).toBe(true);
+		const { spec } = toToolSpec(
+			polyLaneReadToolContract as unknown as ToolContract<string, unknown, unknown, unknown>,
+		);
+		const schema = spec.inputSchema as {
+			properties: Record<string, unknown>;
+			required?: string[];
+		};
+		expect(Object.keys(schema.properties).sort()).toEqual(["arm", "lane", "select"]);
+		expect(schema.required ?? []).toEqual([]);
+		expect(polyLaneReadToolContract.effect).toBe("read_only");
+	});
+
+	it("every runner answer passes the contract's own output schema", async () => {
+		const answers = [
+			await run(vi.fn<LaneArmStampFetch>(), {}),
+			await run(async () => ({ status: "ok", stamp }), { lane: "preview", arm: "rank1217-i5" }),
+			await run(vi.fn<LaneArmStampFetch>(), { lane: "production", arm: "x" }),
+			await run(async () => ({ status: "failed", reason: "stamp_http_404" }), {
+				lane: "preview",
+				arm: "rank1217-i5",
+			}),
+			await run(async () => ({ status: "ok", stamp: { ...stamp, blob: "x".repeat(30_000) } }), {
+				lane: "preview",
+				arm: "rank1217-i5",
+			}),
+		];
+		for (const answer of answers) {
+			expect(PolyLaneReadToolOutputSchema.safeParse(answer).success).toBe(true);
+		}
 	});
 });
