@@ -20,7 +20,11 @@ set -u
 
 CACHE_FILE=".cogni/.cognition-cache.md"
 FETCH_TIMEOUT=6           # bound workspace setup's --refresh fetch
-SESSION_FETCH_TIMEOUT=4   # bound the fetch on every session start
+# Bound the fetch on every session start. The hub answers in 3.5-5.5 s with the
+# live strategy/goal/queue snapshot; a 4 s bound dropped 15 of 33 Poly sessions
+# (2026-12-12..19) to the recovery notice with no contract (bug filed 2026-12-19).
+# Parts 2..8 wait up to 15 s for part 1, so 8 s stays inside that window.
+SESSION_FETCH_TIMEOUT=8
 # Claude Code keeps a SessionStart context entry inline only up to ~10,000
 # characters and persists a larger one to a file behind a 2 KB preview. Each
 # --claude-part hook therefore carries one slice of at most this many bytes;
@@ -38,6 +42,15 @@ else
   REPO_ROOT="$PWD"
 fi
 cd "$REPO_ROOT" || exit 0
+
+# Every Conductor workspace is a fresh git worktree with an empty
+# .cogni/ cache, so a slow first fetch left new workspaces with nothing.
+# Worktrees share one git common dir; keep a second copy of the last complete
+# bundle there so a new worktree inherits its siblings' cache.
+SHARED_CACHE_FILE=""
+if common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+  SHARED_CACHE_FILE="${common_dir}/cogni-cognition-cache.md"
+fi
 
 
 # emit_agent_context <text> — Codex reads raw hook stdout as developer context,
@@ -105,6 +118,7 @@ fetch_bundle() {
 # replaces the last complete one (bug.0024).
 write_cache_atomic() {
   bundle_is_complete "$1" || return 1
+  [ -n "$SHARED_CACHE_FILE" ] && write_file_atomic "$SHARED_CACHE_FILE" "$1"
   write_file_atomic "$CACHE_FILE" "$1"
 }
 
@@ -138,6 +152,13 @@ session_bundle() {
   fi
   if [ -s "$CACHE_FILE" ] && ! cache_is_repo_tracked; then
     cached="$(cat "$CACHE_FILE")"
+    if bundle_is_complete "$cached"; then
+      printf '%s\n' "$cached"
+      return 0
+    fi
+  fi
+  if [ -n "$SHARED_CACHE_FILE" ] && [ -s "$SHARED_CACHE_FILE" ]; then
+    cached="$(cat "$SHARED_CACHE_FILE")"
     if bundle_is_complete "$cached"; then
       printf '%s\n' "$cached"
       return 0
