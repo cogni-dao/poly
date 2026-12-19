@@ -71,6 +71,8 @@ export const polyWalletResetConnectionOperation = {
     balances: z.object({
       usdc_e: z.number().nullable(),
       pusd: z.number().nullable(),
+      /** Native Polygon USDC (bug.5117); a residual blocks the reset. */
+      usdc: z.number().nullable(),
       pol: z.number().nullable(),
       read_errors: z.array(z.string()),
     }),
