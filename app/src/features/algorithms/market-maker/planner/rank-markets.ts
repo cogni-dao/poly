@@ -34,10 +34,11 @@
  *     parameterized overrides.
  *   - HELD_RANK — `keep` reports every held market's rank (null when it left
  *     the eligible universe); the lane's slot yield treats null as worst.
- *   - LINES_BELOW_MONEYLINES (v1.1) — `marketTypeScore` demotes line markets
- *     (`totals` −2, `spreads` −1) so, inside one prepare start bucket and in
- *     slot-yield order, a moneyline ranks first unless the line's book is
- *     clearly better. It sits outside the league-prior clamp: it is a net
+ *   - SPREADS_BELOW_MONEYLINES (v1.2) — `marketTypeScore` demotes spreads by
+ *     1 so, inside one prepare start bucket and in slot-yield order, a
+ *     moneyline ranks ahead of an equal-book spread. Totals score 0 (v1.1's
+ *     −2 is withdrawn: full taker tapes show totals ≈ moneyline once price
+ *     balance is held). It sits outside the league-prior clamp: it is a net
  *     settled-P&L term, not a gross pair margin, and stays below the spread
  *     curve's range. It reorders only: admission is unchanged, so slates with
  *     no admissible moneyline still fill.
@@ -49,15 +50,15 @@
  *   (`.context/p000-algo-loss-forensics.md`),
  *   https://poly.cognidao.org/knowledge/market-making-roadmap,
  *   https://poly.cognidao.org/knowledge/market-maker-entry-policy,
- *   https://poly.cognidao.org/knowledge/maker-market-type-score (v1.1 type
- *   score, task.1791071172)
+ *   https://poly.cognidao.org/knowledge/maker-market-type-score (type score,
+ *   task.1791071172, task.1791071179)
  * @public
  */
 
 /** Candidate admission stage: `"live"` checks traded volume; `"pre_start"` gates on book/spread/odds only. */
 export type MarketAdmissionStage = "live" | "pre_start";
 
-export const MARKET_RANKER_VERSION = "market-ranker/v1.1";
+export const MARKET_RANKER_VERSION = "market-ranker/v1.2";
 
 /** One eligible live market as the universe feed reports it. */
 export interface MarketRankInput {
@@ -133,14 +134,13 @@ export interface MarketRankerConfig {
 	/** Score added for a neg-risk market (0 in v0: logged, not weighed). */
 	readonly negRiskWeight: number;
 	/**
-	 * Score added by Gamma `sportsMarketType` (lowercase), v1.1. Line markets
-	 * sit near 0.50 by construction and drift with the clock between scores,
-	 * so they fill one leg more often than both. Settled net, % of cost: Poly
-	 * production 12-05→19 moneyline +0.8, spreads −9.4, totals −5.3 (gap
-	 * t ≈ 1.8); RN1 same week moneyline −0.6, spreads −6.4 (t −2.8), totals
-	 * −2.2 (t −5.0); RN1 90-day soccer and NBA totals fail net while spreads
-	 * net positive. Totals trail in every source, spreads in two of four,
-	 * hence −2 and −1. Descriptive; reorders only, never gates.
+	 * Score added by Gamma `sportsMarketType` (lowercase). Maker-side edge on
+	 * full taker tapes (1,503 resolved markets, 2026-12-05→19, event-cluster
+	 * CIs): spreads −6.3% [−11.7, −1.3] vs moneyline −2.0%; totals −2.3% is
+	 * indistinguishable from moneyline once price balance is held, and in the
+	 * same game a lopsided moneyline trails its totals. Hence spreads −1,
+	 * totals 0. Descriptive; reorders only, never gates. Evidence:
+	 * docs/research/maker-selection-flow-2026-12-19/.
 	 */
 	readonly marketTypeScore: Readonly<Record<string, number>>;
 	/** `marketTypeScore` for a type it does not list. */
@@ -210,7 +210,7 @@ export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 	minutesHorizon: 60,
 	expectedGameMinutes: Object.freeze({ soccer: 115, nba: 150, default: 150 }),
 	negRiskWeight: 0,
-	marketTypeScore: Object.freeze({ moneyline: 0, spreads: -1, totals: -2 }),
+	marketTypeScore: Object.freeze({ moneyline: 0, spreads: -1, totals: 0 }),
 	unmeasuredMarketTypeScore: 0,
 	minLiquidityUsd: 3_000,
 	minMajorFallbackLiquidityUsd: 3_000,

@@ -211,19 +211,19 @@ describe("rankMarkets", () => {
 		held: [],
 	};
 
-	it("ranks a 30-market fixture under uniform microstructure gates and bounded priors: at equal books every moneyline ranks above every line market, and all >=$3k pairs (including nba:totals) still admit", () => {
+	it("ranks a 30-market fixture under uniform microstructure gates and bounded priors: at equal books every moneyline ranks above every spread, totals are not demoted, and all >=$3k pairs (including nba:totals) still admit", () => {
 		const result = rankMarkets(request);
-		expect(result.version).toBe("market-ranker/v1.1");
-		expect(result.live).toEqual([6, 5, 4, 3, 2, 1, 24, 23].map(cid));
-		expect(result.paper).toEqual([22, 21, 20, 19, 18].map(cid));
+		expect(result.version).toBe("market-ranker/v1.2");
+		expect(result.live).toEqual([6, 5, 4, 3, 2, 16, 14, 13].map(cid));
+		expect(result.paper).toEqual([12, 1, 11, 24, 23].map(cid));
 		const types = result.ranked.map((m) => m.marketType);
 		expect(types.lastIndexOf("moneyline")).toBeLessThan(
-			Math.min(types.indexOf("spreads"), types.indexOf("totals")),
+			types.indexOf("spreads"),
 		);
 		const order = result.ranked.map((m) => `${m.sport}:${m.marketType}`);
 		expect(order).toContain("nba:totals");
-		expect(order.lastIndexOf("soccer:spreads")).toBeLessThan(
-			order.indexOf("nba:totals"),
+		expect(order.lastIndexOf("nba:totals")).toBeLessThan(
+			order.indexOf("soccer:spreads"),
 		);
 		expect(order.lastIndexOf("nhl:moneyline")).toBeLessThan(
 			order.indexOf("nba:moneyline"),
@@ -282,7 +282,7 @@ describe("rankMarkets", () => {
 		// It holds a slot, so only X - 1 admits fit; the admit list stays top X.
 		expect(r.live).toHaveLength(8);
 		expect(r.live[0]).toBe(inBand);
-		expect(r.admit).toEqual([6, 5, 4, 3, 2, 1, 24, 23].map(cid));
+		expect(r.admit).toEqual([6, 5, 4, 3, 2, 16, 14, 13].map(cid));
 
 		// A held market that left the universe keeps its slot with rank null
 		// (the lane's slot yield reads null as worst).
@@ -329,13 +329,13 @@ describe("rankMarkets", () => {
 		expect(MARKET_RANKER_CONFIG.marketTypeScore).toEqual({
 			moneyline: 0,
 			spreads: -1,
-			totals: -2,
+			totals: 0,
 		});
 		expect(MARKET_RANKER_CONFIG.unmeasuredMarketTypeScore).toBe(0);
 		expect(Object.isFrozen(MARKET_RANKER_CONFIG.marketTypeScore)).toBe(true);
 	});
 
-	it("v1.1 demotes totals by 2 and spreads by 1 but never gates them: a clearly better line book still wins, and a lines-only slate still fills", () => {
+	it("v1.2 demotes spreads by 1, leaves totals level with moneylines, and never gates: a clearly better spread book still wins, and a lines-only slate still fills", () => {
 		// NHL: no league prior on any type, so the difference is the type term.
 		const base = markets.find(
 			(m) => m.conditionId === cid(23),
@@ -345,29 +345,29 @@ describe("rankMarkets", () => {
 		const spread = { ...base, conditionId: cid(203), marketType: "SPREADS " };
 		const other = { ...base, conditionId: cid(204), marketType: "map_handicap" };
 		const score = (m: MarketRankInput) => scoreMarket(m, NOW).score;
-		expect(score(ml) - score(total)).toBeCloseTo(2, 6);
+		expect(score(ml) - score(total)).toBeCloseTo(0, 6);
 		expect(score(ml) - score(spread)).toBeCloseTo(1, 6);
 		expect(score(other)).toBe(score(ml));
 
-		// Equal books: the moneyline takes the one slot.
+		// Equal books: the moneyline takes the one slot from the spread.
 		const one = { ...request, liveSlots: 1, paperSlots: 0 };
-		expect(rankMarkets({ ...one, markets: [total, ml] }).live).toEqual([
+		expect(rankMarkets({ ...one, markets: [spread, ml] }).live).toEqual([
 			cid(201),
 		]);
-		// A 1c moneyline wall vs a 4c totals book: microstructure (+4.75) beats
-		// the -2 demotion, so the line market still ranks first.
-		const wideTotal = { ...total, bestBid: 0.47, bestAsk: 0.51 };
-		expect(score(wideTotal)).toBeGreaterThan(score(ml));
-		expect(rankMarkets({ ...one, markets: [ml, wideTotal] }).live).toEqual([
-			cid(202),
+		// A 1c moneyline wall vs a 4c spread book: microstructure (+4.75) beats
+		// the -1 demotion, so the line market still ranks first.
+		const wideSpread = { ...spread, bestBid: 0.47, bestAsk: 0.51 };
+		expect(score(wideSpread)).toBeGreaterThan(score(ml));
+		expect(rankMarkets({ ...one, markets: [ml, wideSpread] }).live).toEqual([
+			cid(203),
 		]);
 		// No admissible moneyline: line markets still admit and fill the slate
-		// (the spread, demoted less, ranks ahead of the equal-book total).
+		// (the total, not demoted, ranks ahead of the equal-book spread).
 		expect(
 			rankMarkets({ ...request, liveSlots: 2, markets: [total, spread] })
 				.live,
-		).toEqual([cid(203), cid(202)]);
-		expect(isMarketAdmissibleForV1(total, NOW)).toBe(true);
+		).toEqual([cid(202), cid(203)]);
+		expect(isMarketAdmissibleForV1(spread, NOW)).toBe(true);
 	});
 
 	it("scores 3-5c spreads above 1c tight books and extreme >8c/unknown spreads, and lets 3c CBB totals beat 1c $500k NBA walls", () => {
@@ -1326,7 +1326,7 @@ describe("ranked_universe lane selector", () => {
 			lines.filter(
 				(l) =>
 					l.event === "poly.market_maker.rank" &&
-					l.ranker_version === "market-ranker/v1.1",
+					l.ranker_version === "market-ranker/v1.2",
 			);
 		await lane.setExecution(true);
 		await settle();
@@ -1338,7 +1338,7 @@ describe("ranked_universe lane selector", () => {
 		expect(started).toEqual([6, 5, 4].map(cid));
 		expect(rankLines()).toHaveLength(1);
 		expect(rankLines()[0]).toMatchObject({
-			ranker_version: "market-ranker/v1.1",
+			ranker_version: "market-ranker/v1.2",
 			planner_digest: "digest-1",
 			x: 3,
 			y: 2,
@@ -1489,7 +1489,7 @@ describe("ranked_universe lane selector", () => {
 		const rankLines = lines.filter(
 			(l) =>
 				l.event === "poly.market_maker.rank" &&
-				l.ranker_version === "market-ranker/v1.1",
+				l.ranker_version === "market-ranker/v1.2",
 		);
 		expect(rankLines).toHaveLength(4);
 		expect(rankLines.at(-1)).toMatchObject({
@@ -1511,7 +1511,7 @@ describe("ranked_universe lane selector", () => {
 				.filter(
 					(l) =>
 						l.event === "poly.market_maker.rank" &&
-						l.ranker_version === "market-ranker/v1.1",
+						l.ranker_version === "market-ranker/v1.2",
 				)
 				.at(-1),
 		).toMatchObject({ active_markets: 4 });
@@ -1616,7 +1616,7 @@ describe("ranked_universe lane selector", () => {
 				.filter(
 					(l) =>
 						l.event === "poly.market_maker.rank" &&
-						l.ranker_version === "market-ranker/v1.1",
+						l.ranker_version === "market-ranker/v1.2",
 				)
 				.at(-1),
 		).toMatchObject({
@@ -1901,7 +1901,7 @@ describe("ranked_universe lane idle reason and truncation", () => {
 		const rank = lines.filter(
 			(l) =>
 				l.event === "poly.market_maker.rank" &&
-				l.ranker_version === "market-ranker/v1.1",
+				l.ranker_version === "market-ranker/v1.2",
 		);
 		expect(rank[0]).toMatchObject({
 			truncated_by_type: { "all:totals": 2_500 },
