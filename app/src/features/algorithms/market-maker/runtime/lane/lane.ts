@@ -36,11 +36,18 @@
  *     never halts the lane.
  *   - Stop cancels the timer and awaits every session and entry write.
  *     Only leader handover preserves acknowledged active orders.
- *   - RANK_HYSTERESIS — under `ranked_universe` the lane admits only the
- *     ranker's top X; a held market keeps its slot until its final or until
- *     the ranker releases it (below rank X+5, or out of the universe, on 3
- *     consecutive re-ranks): its session stops (cancels) and it is not marked
- *     finished. One `poly.market_maker.rank` line per re-rank.
+ *   - HELD_UNTIL_FINAL_OR_YIELD — a held market keeps its slot until its
+ *     final, a risk stop, Off, or a slot yield. Rank never releases a slot.
+ *     One `poly.market_maker.rank` line per re-rank.
+ *   - SLOT_YIELD (bug.5202, market-maker-entry-policy) — a newly live armed
+ *     market that finds every slot held, with slate_full as its only refusal
+ *     and its first-entry window still open, stops ONE idle session and
+ *     enters. Idle = owns nothing (no shares, no resting, placing, unsettled
+ *     or failed-cancel order, no unreconciled fill, a fresh successful
+ *     exposure read) and its latest decision refused. Unknown ownership is
+ *     never idle. Worst last rank yields first (unranked is worst), then
+ *     condition id. The idle check and the stop run in one synchronous turn.
+ *     The yielded market is spent and finished: this lane never re-enters it.
  *   - RISK_GATES_ADMISSION — a lane with `risk` limits admits a market only
  *     at or after the canary start and after a risk reading this interval
  *     holds every limit; a failed reading admits nothing, and three failed
@@ -56,6 +63,8 @@
  *     reading holds every limit again.
  * Side-effects: one timer; IO through the injected ports.
  * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf,
+ *   https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-aad3dcd4 (slot yield),
+ *   https://poly.cognidao.org/knowledge/market-maker-entry-policy,
  *   https://poly.cognidao.org/knowledge/market-making-roadmap
  * @public
  */
@@ -63,6 +72,7 @@
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import type {
 	QuoteSessionDeps,
+	QuoteSessionHoldings,
 	QuoteSessionState,
 	RetainedOrders,
 } from "@/features/trading";
@@ -76,13 +86,8 @@ import {
 	tickScale,
 	toTicks,
 } from "../../planner/plan";
-import {
-	MARKET_RANKER_CONFIG,
-	type MarketRankResult,
-	marketRankerHysteresisRule,
-	rankMarkets,
-} from "../../planner/rank-markets";
-import type { MarketMakerAssignment } from "../runtime";
+import { type MarketRankResult, rankMarkets } from "../../planner/rank-markets";
+import type { MarketMakerAssignment, MarketMakerInventory } from "../runtime";
 import {
 	createEntryJournal,
 	firstSessionId,
@@ -125,8 +130,8 @@ export type MarketMakerMarketSelector =
 	/**
 	 * task.1791071081: every live two-outcome sports market, ranked by the v0
 	 * ranker (`market-maker/rank-markets.ts`); the live slate quotes the top
-	 * `liveSlots` (clamped by the slate ceiling) under the ranker's hysteresis,
-	 * and the next `paperSlots` are the paper slate's (logged; no paper lane
+	 * `liveSlots` (clamped by the slate ceiling); held markets keep their slots
+	 * until the final or a slot yield, and the next `paperSlots` are the paper slate's (logged; no paper lane
 	 * consumes them until task.1791071082).
 	 */
 	| {
@@ -159,10 +164,76 @@ export interface MarketMakerTenantLane extends ResolvedMarketMakerLane {
 	readonly createdByUserId: string;
 }
 
+/**
+ * What a running session may own (bug.5202): the quote session's own orders,
+ * fills and latest decision, plus the runtime's inventory read.
+ */
+export interface MarketMakerSessionHoldings extends QuoteSessionHoldings {
+	/** Null when the exposure read is missing, failed or stale: unknown. */
+	readonly inventory: MarketMakerInventory | null;
+}
+
 /** The running session as the lane sees it. */
 export interface MarketMakerSessionHandle {
 	state(): QuoteSessionState;
+	/** Synchronous ownership read. Absent = unknown: the session is never idle. */
+	holdings?(): MarketMakerSessionHoldings;
 	stop(mode?: "handover"): Promise<void>;
+}
+
+/**
+ * SLOT_YIELD idleness (bug.5202): the session owns nothing and its latest
+ * decision refused. Any unknown or non-zero count is owning.
+ */
+export function isMarketMakerSessionIdle(
+	holdings: MarketMakerSessionHoldings | null | undefined,
+): boolean {
+	if (!holdings) return false;
+	const { inventory, lastDecision } = holdings;
+	return (
+		(holdings.state === "ready" || holdings.state === "blocked") &&
+		holdings.ownedOrders === 0 &&
+		holdings.placingOrders === 0 &&
+		holdings.unsettledOrders === 0 &&
+		holdings.recentFills === 0 &&
+		lastDecision !== null &&
+		!lastDecision.quoting &&
+		inventory !== null &&
+		inventory.shares === 0 &&
+		inventory.openOrders === 0 &&
+		inventory.unreconciledFills === 0
+	);
+}
+
+/** One held slot as the slot-yield rule and the `slate_full` line see it. */
+export interface MarketMakerSlotHolder {
+	readonly conditionId: string;
+	/** The last complete re-rank's position; null = unranked (worst). */
+	readonly rank: number | null;
+	readonly idle: boolean;
+	readonly lastDecisionReason: string | null;
+}
+
+/**
+ * SLOT_YIELD choice: the idle holder with the worst last rank (unranked is
+ * worst), ties by condition id; null when no holder is idle.
+ */
+export function chooseMarketMakerSlotYield(
+	holders: readonly MarketMakerSlotHolder[],
+): string | null {
+	let chosen: MarketMakerSlotHolder | null = null;
+	for (const holder of holders) {
+		if (!holder.idle) continue;
+		if (chosen === null) {
+			chosen = holder;
+			continue;
+		}
+		const a = holder.rank ?? Number.POSITIVE_INFINITY;
+		const b = chosen.rank ?? Number.POSITIVE_INFINITY;
+		if (a > b || (a === b && holder.conditionId < chosen.conditionId))
+			chosen = holder;
+	}
+	return chosen?.conditionId ?? null;
 }
 
 /** Build the immutable assignment once the market and its tokens are known. */
@@ -1213,8 +1284,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	} | null = null;
 	/** Consecutive failed risk readings. */
 	let riskFailures = 0;
-	/** Ranked selector: each held market's consecutive re-ranks below the band. */
-	const rankStrikes = new Map<string, number>();
+	/** Ranked selector: each held market's rank at the last complete re-rank (null = unranked). */
+	const lastRank = new Map<string, number | null>();
 	/** When a failed risk reading last got its line. */
 	const riskFailedAtMs = new Map<string, number>();
 	/** When the risk reading and the pre-start refusal last got their lines. */
@@ -1593,17 +1664,36 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			conditionId,
 			Math.max(candidate.startMs, candidate.endMs) + LIVE_LOOKBACK_MS,
 		);
+		const expires =
+			candidate.firstLive?.deadline ??
+			monotonicNow() +
+				deps.lane.config.firstEntryWindowMs -
+				Math.max(0, now() - observedAtMs);
 		const control =
-			executionEnabled && riskClear && sessions.size < maxMarkets
-				? deps.captureExecution?.()
-				: null;
+			executionEnabled && riskClear ? deps.captureExecution?.() : null;
 		const witness = witnesses.get(conditionId);
-		if (
-			!control ||
-			(journal &&
-				(!witness || witness.revision !== deps.entryJournal?.revision()))
-		) {
+		const witnessHolds =
+			!journal ||
+			(witness !== undefined &&
+				witness.revision === deps.entryJournal?.revision());
+		// SLOT_YIELD — only when slate_full is the newcomer's sole refusal and
+		// its first-entry window is open. Read idleness and stop the chosen
+		// session in this synchronous turn; its slot frees before we return.
+		let holders: readonly MarketMakerSlotHolder[] | null = null;
+		if (control && witnessHolds && sessions.size >= maxMarkets) {
+			holders = slotHolders();
+			// One yield must free a slot; never stop a session and still refuse.
+			const chosen =
+				monotonicNow() < expires && sessions.size === maxMarkets
+					? chooseMarketMakerSlotYield(holders)
+					: null;
+			const holder = holders.find((h) => h.conditionId === chosen);
+			if (holder) void yieldSlot(holder, conditionId);
+		}
+		if (!control || !witnessHolds || sessions.size >= maxMarkets) {
 			revoke(conditionId, "spent");
+			const slateFull =
+				executionEnabled && riskClear && sessions.size >= maxMarkets;
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1618,17 +1708,25 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 								? "slate_full"
 								: "control_unavailable",
 					observed_at_ms: observedAtMs,
+					// bug.5202 — which sessions held the slots, and whether each was
+					// idle, so "slate_full while an idle session held a slot" is countable.
+					...(slateFull
+						? {
+								window_open: monotonicNow() < expires,
+								holders: (holders ?? slotHolders()).map((h) => ({
+									condition_id: h.conditionId,
+									idle: h.idle,
+									rank: h.rank,
+									last_decision_reason: h.lastDecisionReason,
+								})),
+							}
+						: {}),
 				},
 				"maker entry opportunity discarded",
 			);
 			discard(conditionId);
 			return;
 		}
-		const expires =
-			candidate.firstLive?.deadline ??
-			monotonicNow() +
-				deps.lane.config.firstEntryWindowMs -
-				Math.max(0, now() - observedAtMs);
 		const admittedScan = scanEpoch;
 		let structuralValid = true;
 		const lastMetadataTimes = new Map(
@@ -1775,6 +1873,23 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		prepared.delete(conditionId);
 		launch(conditionId, candidate, activeGame, initialBatch);
 	}
+	/** Every held slot, bounded by `maxMarkets`, with its idleness read now. */
+	function slotHolders(): MarketMakerSlotHolder[] {
+		return [...sessions].slice(0, maxMarkets).map(([conditionId, session]) => {
+			let holdings: MarketMakerSessionHoldings | undefined;
+			try {
+				holdings = session.job.holdings?.();
+			} catch {
+				// An unreadable session is owning (unknown is never idle).
+			}
+			return {
+				conditionId,
+				rank: lastRank.get(conditionId) ?? null,
+				idle: isMarketMakerSessionIdle(holdings),
+				lastDecisionReason: holdings?.lastDecision?.reason ?? null,
+			};
+		});
+	}
 	function launch(
 		conditionId: string,
 		candidate: NonNullable<ReturnType<typeof prepared.get>>,
@@ -1845,7 +1960,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 
 	/**
 	 * The selector's live markets, in order; running and finished ones
-	 * included. The ranked selector also names held markets to release.
+	 * included. The ranked selector also records each held market's rank.
 	 */
 	async function liveConditionIds(): Promise<{
 		readonly candidates: readonly MarketMakerGameMarket[];
@@ -1853,11 +1968,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		readonly ids: readonly string[];
 		/** The planned live set (held plus admits); `ids` for other selectors. */
 		readonly planned: readonly string[];
-		readonly release: readonly {
-			conditionId: string;
-			rank: number | null;
-			strikes: number;
-		}[];
 	}> {
 		const market = deps.lane.market;
 		if (market.kind === "condition") {
@@ -1875,7 +1985,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					read !== undefined && Object.keys(read.truncatedByType).length === 0,
 				ids: [market.conditionId],
 				planned: [market.conditionId],
-				release: [],
 			};
 		}
 		const nowMs = now();
@@ -1895,62 +2004,31 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				? read.markets.filter(sportAllowed)
 				: read.markets;
 			const universe = buildMarketMakerUniverse(scopedMarkets, nowMs);
-			const held = [...sessions.keys()].map((conditionId) => ({
-				conditionId,
-				strikes: rankStrikes.get(conditionId) ?? 0,
-			}));
 			const result = rankMarkets({
 				markets: universe.eligible,
 				nowMs,
 				liveSlots: maxMarkets,
 				paperSlots: market.paperSlots,
-				held,
-			});
-			// Option B only admits markets via prepare() -> admitEntryOpportunity(),
-			// which discards on `slate_full`. Exclude non-held already-started or
-			// un-enterable markets from hysteresis capacity checks so they cannot
-			// evict active quoting sessions via `rank_hysteresis` strikes, while
-			// preserving full-universe rank telemetry on `result`.
-			const hysteresisResult = rankMarkets({
-				markets: universe.eligible.filter(
-					(entry) =>
-						sessions.has(entry.conditionId) ||
-						prepared.get(entry.conditionId)?.ready === true,
-				),
-				nowMs,
-				liveSlots: maxMarkets,
-				paperSlots: 0,
-				held,
+				held: [...sessions.keys()].map((conditionId) => ({ conditionId })),
 			});
 			const complete =
 				deps.listUniverse !== undefined &&
 				Object.keys(read.truncatedByType).length === 0;
+			// SLOT_YIELD ranks idle holders by this; a truncated scan keeps the
+			// last complete ranks. A held market outside the eligible universe
+			// has rank null: worst, so it yields first once idle.
 			if (complete) {
-				rankStrikes.clear();
-				for (const kept of hysteresisResult.keep) {
-					rankStrikes.set(kept.conditionId, kept.strikes);
-				}
+				lastRank.clear();
+				for (const held of result.keep)
+					lastRank.set(held.conditionId, held.rank);
 			}
-			const released = complete ? hysteresisResult.release : [];
-			const keptIds = new Set(hysteresisResult.keep.map((k) => k.conditionId));
+			const keptIds = new Set(result.keep.map((k) => k.conditionId));
 			const planned = [
-				...hysteresisResult.keep.map((k) => k.conditionId),
+				...result.keep.map((k) => k.conditionId),
 				...result.admit.filter((id) => !keptIds.has(id)),
 			].slice(0, maxMarkets);
 			logRank(universe, result, {
-				complete,
 				planned,
-				released,
-				struck: (complete
-					? hysteresisResult.keep
-					: [...rankStrikes.entries()].map(([conditionId, strikes]) => ({
-							conditionId,
-							rank:
-								result.ranked.find((m) => m.conditionId === conditionId)
-									?.rank ?? null,
-							strikes,
-						}))
-				).filter((k) => k.strikes > 0),
 				paperSlots: market.paperSlots,
 				read,
 			});
@@ -1959,7 +2037,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				complete,
 				ids: result.admit,
 				planned,
-				release: released,
 			};
 		}
 		const read = deps.listUniverse ? await deps.listUniverse(window) : null;
@@ -1974,7 +2051,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		return {
 			ids,
 			planned: ids,
-			release: [],
 			candidates: games,
 			complete: read !== null && Object.keys(read.truncatedByType).length === 0,
 		};
@@ -2274,11 +2350,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	function logRank(
 		universe: MarketMakerUniverse,
 		result: MarketRankResult,
-		hysteresis: {
-			readonly complete: boolean;
+		slate: {
 			readonly planned: readonly string[];
-			readonly released: MarketRankResult["release"];
-			readonly struck: MarketRankResult["keep"];
 			readonly paperSlots: number;
 			readonly read: {
 				readonly truncatedByType: Readonly<Record<string, number>>;
@@ -2286,8 +2359,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			};
 		},
 	): void {
-		const { complete, planned, released, struck, paperSlots, read } =
-			hysteresis;
+		const { planned, paperSlots, read } = slate;
 		const byId = new Map(result.ranked.map((m) => [m.conditionId, m]));
 		const held = new Set(sessions.keys());
 		const excludedByReason: Record<string, number> = {};
@@ -2301,7 +2373,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				planner_digest: deps.plannerDigest ?? null,
 				x: maxMarkets,
 				y: paperSlots,
-				hysteresis: marketRankerHysteresisRule(MARKET_RANKER_CONFIG),
 				universe_size: universe.eligible.length + universe.excluded.length,
 				eligible: universe.eligible.length,
 				excluded_count: universe.excluded.length,
@@ -2333,18 +2404,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						neg_risk: m?.negRisk ?? null,
 					};
 				}),
-				released: complete
-					? released.map((r) => ({
-							condition_id: r.conditionId,
-							rank: r.rank,
-							strikes: r.strikes,
-						}))
-					: [],
-				struck: struck.map((k) => ({
-					condition_id: k.conditionId,
-					rank: k.rank,
-					strikes: k.strikes,
-				})),
 				paper: result.paper,
 				active_markets: sessions.size,
 				...riskStatusFields(),
@@ -2354,23 +2413,33 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}
 
 	/**
-	 * Release a held market the ranker dropped (hysteresis): stop its session
-	 * (its cancels) and free the slot. Not finished: it may return later.
+	 * SLOT_YIELD: stop an idle session and free its slot for `newcomer`. The
+	 * slot frees synchronously (before the first await), so the caller admits
+	 * in the same turn it checked idleness. The market is spent and finished.
+	 * The stop's normal cancel path covers any order placed after the check.
 	 */
-	async function release(verdict: {
-		conditionId: string;
-		rank: number | null;
-		strikes: number;
-	}): Promise<void> {
-		const session = sessions.get(verdict.conditionId);
+	async function yieldSlot(
+		holder: MarketMakerSlotHolder,
+		newcomer: string,
+	): Promise<void> {
+		const session = sessions.get(holder.conditionId);
 		if (!session) return;
-		revoke(verdict.conditionId, "spent");
-		sessions.delete(verdict.conditionId);
-		activeMarketsById.delete(verdict.conditionId);
-		activeStartMsById.delete(verdict.conditionId);
-		rankStrikes.delete(verdict.conditionId);
+		revoke(holder.conditionId, "spent");
+		finished.add(holder.conditionId);
+		sessions.delete(holder.conditionId);
+		activeMarketsById.delete(holder.conditionId);
+		activeStartMsById.delete(holder.conditionId);
+		lastRank.delete(holder.conditionId);
+		// Stop in this turn (no microtask hop): the session marks itself
+		// stopping before any of its own awaits can resume and place.
+		let stopping: Promise<void>;
+		try {
+			session.stopPromise ??= session.job.stop();
+			stopping = session.stopPromise;
+		} catch (error) {
+			stopping = Promise.reject(error);
+		}
 		emitSlateSnapshot(now());
-		const stopping = stopSession(session);
 		const settled = stopping.catch(() => {});
 		finishing.add(settled);
 		try {
@@ -2380,10 +2449,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 					phase: "market_release_failed",
-					condition_id: verdict.conditionId,
+					reason: "slot_yield",
+					condition_id: holder.conditionId,
 					errorCode: errorName(error),
 				},
-				"market-maker session stop failed at a rank release; the resting sweep cancels its orders after 10 minutes",
+				"market-maker session stop failed at a slot yield; the resting sweep cancels its orders after 10 minutes",
 			);
 			return;
 		} finally {
@@ -2393,14 +2463,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 				phase: "market_released",
-				reason: "rank_hysteresis",
-				condition_id: verdict.conditionId,
-				rank: verdict.rank,
-				strikes: verdict.strikes,
+				reason: "slot_yield",
+				condition_id: holder.conditionId,
+				rank: holder.rank,
+				last_decision_reason: holder.lastDecisionReason,
+				for_condition_id: newcomer,
 				active_markets: sessions.size,
 				max_markets: maxMarkets,
 			},
-			"market-maker market released: ranked below the band on consecutive re-ranks",
+			"market-maker market released: an idle session yielded its slot to a newly live market",
 		);
 	}
 
@@ -2653,7 +2724,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		try {
 			const read = await liveConditionIds();
 			if (!live()) return;
-			await Promise.all(read.release.map((verdict) => release(verdict)));
 			await prepare(read.candidates, read.complete);
 		} catch (error) {
 			scanEpoch++;

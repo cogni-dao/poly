@@ -28,6 +28,7 @@ import {
 	type MarketMakerTokenMetadata,
 } from "@/features/algorithms/market-maker";
 import {
+	chooseMarketMakerSlotYield,
 	classifyObservationCondition,
 	createMarketMakerDecider,
 	createMarketMakerFactsFeed,
@@ -36,6 +37,7 @@ import {
 	evaluateCandidateObservation,
 	evaluateInitialBatchDispatch,
 	gameFromState,
+	isMarketMakerSessionIdle,
 	listLiveCanaryMarkets,
 	listLiveNbaMoneylines,
 	listLiveNbaMoneylinesAndTotals,
@@ -49,6 +51,7 @@ import {
 	type MarketMakerGameMarket,
 	type MarketMakerRiskLimits,
 	type MarketMakerRiskReading,
+	type MarketMakerSessionHoldings,
 	marketMakerAssignment,
 	marketMakerNightStartMs,
 	marketMakerRiskStop,
@@ -1113,6 +1116,9 @@ describe("market-maker slate (task.1791071066)", () => {
 		startLive?: boolean;
 		risk?: MarketMakerRiskLimits;
 		readRisk?: () => Promise<MarketMakerRiskReading>;
+		/** bug.5202: each job's ownership read; unset = the job has none (unknown). */
+		holdings?: (id: string) => MarketMakerSessionHoldings;
+		firstEntryWindowMs?: number;
 		market?:
 			| typeof LANE.market
 			| { kind: "live_soccer_then_nba" }
@@ -1139,6 +1145,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			metadataAt: new Map<string, number>(),
 			jobStopped: false,
 			gameGapLimitMs: 20_000,
+			captureNull: false,
 		};
 		const tokens = [
 			{ tokenId: TOKEN_A, outcome: "A" },
@@ -1218,6 +1225,9 @@ describe("market-maker slate (task.1791071066)", () => {
 				config: {
 					...DEFAULT_MARKET_MAKER_CONFIG,
 					observationSlots: opts.observationSlots ?? opts.maxMarkets,
+					...(opts.firstEntryWindowMs === undefined
+						? {}
+						: { firstEntryWindowMs: opts.firstEntryWindowMs }),
 				},
 				...(opts.risk ? { risk: opts.risk } : {}),
 			},
@@ -1305,8 +1315,12 @@ describe("market-maker slate (task.1791071066)", () => {
 				started.push(assignment.conditionId);
 				if (initialBatch)
 					fences.push(() => required(initialBatch).allowsDispatch());
+				const readHoldings = opts.holdings;
 				return {
 					state: () => (scenario.jobStopped ? "stopped" : "resting"),
+					...(readHoldings
+						? { holdings: () => readHoldings(assignment.conditionId) }
+						: {}),
 					stop: async () => {
 						stopped.push(assignment.conditionId);
 						if (opts.stopRejects?.has(assignment.conditionId))
@@ -1316,6 +1330,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				};
 			},
 			captureExecution: () => {
+				if (scenario.captureNull) return null;
 				const captured = controlEpoch;
 				return () => captured === controlEpoch;
 			},
@@ -1340,6 +1355,14 @@ describe("market-maker slate (task.1791071066)", () => {
 		};
 		const poll = async () => {
 			for (const callback of [...callbacks.values()]) callback();
+			await tick();
+		};
+		/** Only these markets go live now; the others stay pregame. */
+		const transitionOnly = async (only: readonly string[]) => {
+			nowRef.ms += 1_000;
+			for (const candidate of candidates)
+				if (only.includes(candidate.conditionId)) candidate.state.period = "1H";
+			for (const id of only) callbacks.get(id)?.();
 			await tick();
 		};
 		const begin = async () => {
@@ -1368,6 +1391,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			begin,
 			prepare,
 			transition,
+			transitionOnly,
 			control,
 			fences,
 			candidates,
@@ -2124,6 +2148,201 @@ describe("market-maker slate (task.1791071066)", () => {
 		expect(h.started).toEqual(ids.slice(0, 10));
 		await h.lane.stop();
 		expect([...h.stopped].sort()).toEqual(ids.slice(0, 10).sort());
+	});
+
+	describe("slot yield (bug.5202, market-maker-entry-policy)", () => {
+		const IDLE: MarketMakerSessionHoldings = Object.freeze({
+			state: "ready",
+			ownedOrders: 0,
+			placingOrders: 0,
+			unsettledOrders: 0,
+			recentFills: 0,
+			lastDecision: { quoting: false, reason: "extreme_odds" },
+			inventory: { shares: 0, openOrders: 0, unreconciledFills: 0 },
+		});
+		const [first, second] = [ids[0] as string, ids[1] as string];
+		/** One slot held by `first`; `second` goes live while it holds. */
+		async function fullSlate(
+			holder: MarketMakerSessionHoldings | null,
+			opts: { firstEntryWindowMs?: number } = {},
+		) {
+			const h = slateLane({
+				maxMarkets: 1,
+				observationSlots: 2,
+				live: games.slice(0, 2),
+				...(holder ? { holdings: () => holder } : {}),
+				...opts,
+			});
+			await h.prepare();
+			await h.transitionOnly([first]);
+			expect(h.started).toEqual([first]);
+			return h;
+		}
+
+		it("an idle refusing holder yields: the newcomer enters inside its window and the holder stops", async () => {
+			const h = await fullSlate(IDLE);
+			await h.transitionOnly([second]);
+			expect(h.started).toEqual([first, second]);
+			expect(h.stopped).toEqual([first]);
+			expect(h.phase("entry_discarded")).toEqual([]);
+			expect(h.phase("market_released")).toEqual([
+				expect.objectContaining({
+					reason: "slot_yield",
+					condition_id: first,
+					rank: null,
+					last_decision_reason: "extreme_odds",
+					for_condition_id: second,
+				}),
+			]);
+			// The yielded market is spent: it never re-enters this lane.
+			required(h.candidates[0]).state.period = "NS";
+			await h.run();
+			await h.transitionOnly([first]);
+			expect(h.started).toEqual([first, second]);
+			await h.lane.stop();
+		});
+
+		it.each([
+			["a resting or failed-cancel order", { ownedOrders: 1 }],
+			["a placement in flight", { placingOrders: 1 }],
+			[
+				"a matched order dropped on cancel_pending_fill_accounting",
+				{ unsettledOrders: 1 },
+			],
+			["an own fill not yet in the exposure read", { recentFills: 1 }],
+			[
+				"shares",
+				{ inventory: { shares: 5, openOrders: 0, unreconciledFills: 0 } },
+			],
+			[
+				"an open ledger row",
+				{ inventory: { shares: 0, openOrders: 1, unreconciledFills: 0 } },
+			],
+			[
+				"an unreconciled fill",
+				{ inventory: { shares: 0, openOrders: 0, unreconciledFills: 1 } },
+			],
+			["a failed or stale exposure read", { inventory: null }],
+			["no decision yet", { lastDecision: null }],
+			[
+				"a quoting latest decision",
+				{ lastDecision: { quoting: true, reason: "quoted" } },
+			],
+			["a cancel in flight", { state: "cancel_pending" as const }],
+			["a session still synchronizing", { state: "synchronizing" as const }],
+		] as const)(
+			"never yields a holder with %s",
+			async (_case, patch: Partial<MarketMakerSessionHoldings>) => {
+				const h = await fullSlate({ ...IDLE, ...patch });
+				await h.transitionOnly([second]);
+				expect(h.started).toEqual([first]);
+				expect(h.stopped).toEqual([]);
+				expect(h.phase("entry_discarded")).toEqual([
+					expect.objectContaining({
+						condition_id: second,
+						reason: "slate_full",
+						window_open: true,
+						holders: [
+							{
+								condition_id: first,
+								idle: false,
+								rank: null,
+								last_decision_reason:
+									patch.lastDecision === undefined
+										? "extreme_odds"
+										: (patch.lastDecision?.reason ?? null),
+							},
+						],
+					}),
+				]);
+				await h.lane.stop();
+			},
+		);
+
+		it("never yields a session with no ownership read (unknown is owning)", async () => {
+			const h = await fullSlate(null);
+			await h.transitionOnly([second]);
+			expect(h.started).toEqual([first]);
+			expect(h.stopped).toEqual([]);
+			expect(h.phase("entry_discarded")).toEqual([
+				expect.objectContaining({
+					reason: "slate_full",
+					holders: [expect.objectContaining({ idle: false })],
+				}),
+			]);
+			await h.lane.stop();
+		});
+
+		it("never yields after the newcomer's first-entry deadline", async () => {
+			const h = await fullSlate(IDLE, { firstEntryWindowMs: 0 });
+			await h.transitionOnly([second]);
+			expect(h.started).toEqual([first]);
+			expect(h.stopped).toEqual([]);
+			expect(h.phase("entry_discarded")).toEqual([
+				expect.objectContaining({
+					reason: "slate_full",
+					window_open: false,
+					holders: [expect.objectContaining({ idle: true })],
+				}),
+			]);
+			await h.lane.stop();
+		});
+
+		it("never yields when the newcomer has another refusal reason", async () => {
+			const h = await fullSlate(IDLE);
+			h.scenario.captureNull = true;
+			await h.transitionOnly([second]);
+			expect(h.started).toEqual([first]);
+			expect(h.stopped).toEqual([]);
+			expect(h.phase("market_released")).toEqual([]);
+			expect(h.phase("entry_discarded")).toHaveLength(1);
+			await h.lane.stop();
+		});
+
+		it("idle means owns nothing and refuses; unknown is never idle", () => {
+			expect(isMarketMakerSessionIdle(IDLE)).toBe(true);
+			expect(isMarketMakerSessionIdle({ ...IDLE, state: "blocked" })).toBe(
+				true,
+			);
+			expect(isMarketMakerSessionIdle(undefined)).toBe(false);
+			expect(isMarketMakerSessionIdle(null)).toBe(false);
+			expect(isMarketMakerSessionIdle({ ...IDLE, state: "resting" })).toBe(
+				false,
+			);
+		});
+
+		it("yields the worst rank first: unranked before ranked, ties by condition id", () => {
+			const holder = (
+				conditionId: string,
+				rank: number | null,
+				idle = true,
+			) => ({
+				conditionId,
+				rank,
+				idle,
+				lastDecisionReason: "extreme_odds",
+			});
+			expect(
+				chooseMarketMakerSlotYield([
+					holder("0xa", 9),
+					holder("0xc", null),
+					holder("0xb", null),
+					holder("0xd", 3),
+				]),
+			).toBe("0xb");
+			expect(
+				chooseMarketMakerSlotYield([
+					holder("0xa", 2),
+					holder("0xc", 7),
+					holder("0xb", 7),
+					holder("0xd", null, false),
+				]),
+			).toBe("0xb");
+			expect(
+				chooseMarketMakerSlotYield([holder("0xa", null, false)]),
+			).toBeNull();
+			expect(chooseMarketMakerSlotYield([])).toBeNull();
+		});
 	});
 
 	it("skips a market whose tokens are unreadable and fills its slot with the next one, logging the skip once a minute", async () => {

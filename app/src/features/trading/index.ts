@@ -152,6 +152,7 @@ export {
 	type QuoteSessionDeps,
 	type QuoteSessionFill,
 	type QuoteSessionHandle,
+	type QuoteSessionHoldings,
 	type QuoteSessionOrder,
 	type QuoteSessionState,
 	type QuoteTrigger,
