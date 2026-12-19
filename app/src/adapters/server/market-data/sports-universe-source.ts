@@ -4,9 +4,10 @@
 /**
  * Module: `@adapters/server/market-data/sports-universe-source`
  * Purpose: One shared Gamma sports-universe read per freshness window for every
- *   reader in the process (task.1791071173). A Gamma read is about 70 keyset
- *   pages (6,368 rows, 10.5 s, bug.5213); before this, every maker lane reread
- *   it every 60 s, so preview's ~26 lanes spent ~1,800 Gamma requests a minute.
+ *   reader in the process (task.1791071173). A lane's read is about 58 keyset
+ *   pages at lookahead up to 12 h and 118 at 24 h (design review, 2026-12-19);
+ *   before this, every maker lane reread it every 60 s, so preview's ~26 lanes
+ *   spent ~1,500 Gamma requests a minute.
  * Scope: An in-memory snapshot over `GammaLiveGameClient.readSportsUniverseBands`.
  *   No env, no DB. Build ONE per process (`processSingleton`).
  * Invariants:
@@ -25,8 +26,9 @@
  *     callers whose bands equal its own; any other caller reads its own
  *     bands (uncached: no other caller can reuse them), so a caller is
  *     truncated only when its own read truncates.
- *   - SINGLE_FLIGHT — callers of one bucket join one in-flight read; a failed
- *     read rejects its joiners and caches nothing.
+ *   - SINGLE_FLIGHT — callers of one bucket join one in-flight read started
+ *     within the ttl (an older one is not joined: a fresh read starts); a
+ *     failed read rejects its joiners and caches nothing.
  * Side-effects: IO through the client; one `poly.market_universe.read` log line
  *   per Gamma read.
  * Links: task.1791071173, bug.5213,
@@ -133,6 +135,7 @@ interface Settled {
 
 interface InFlight {
 	readonly promise: Promise<Settled>;
+	readonly startedAtMs: number;
 	joined: number;
 }
 
@@ -144,7 +147,15 @@ export function createSportsUniverseSource(
 	const gridMs = Math.max(1, deps.gridMs ?? SPORTS_UNIVERSE_GRID_MS);
 	const snapshots = new Map<string, Settled>();
 	const inFlight = new Map<string, InFlight>();
-	let servedSinceRead = 0;
+	/**
+	 * Callers served from each bucket's snapshot since that bucket's last read
+	 * (logged on the next read). A bucket re-keys at each grid edge, so an
+	 * untouched counter is dropped after a grid cell plus the ttl.
+	 */
+	const servedSinceRead = new Map<
+		string,
+		{ count: number; touchedAtMs: number }
+	>();
 
 	function startRead(
 		key: string | null,
@@ -152,8 +163,9 @@ export function createSportsUniverseSource(
 		nowMs: number,
 		exact: boolean,
 	): InFlight {
-		const served = servedSinceRead;
-		servedSinceRead = 0;
+		const served =
+			key === null ? 0 : (servedSinceRead.get(key)?.count ?? 0);
+		if (key !== null) servedSinceRead.delete(key);
 		const window = {
 			lookback_ms: nowMs - bands.band1.endDateMin.getTime(),
 			band1_end_ms: bands.band1.endDateMax.getTime() - nowMs,
@@ -163,6 +175,7 @@ export function createSportsUniverseSource(
 		};
 		const flight: InFlight = {
 			joined: 0,
+			startedAtMs: nowMs,
 			promise: deps.client.readSportsUniverseBands(bands).then(
 				(read) => {
 					const settled = { read, startedAtMs: nowMs };
@@ -219,11 +232,14 @@ export function createSportsUniverseSource(
 		const key = bandsKey(bands);
 		const fresh = snapshots.get(key);
 		if (fresh !== undefined && nowMs - fresh.startedAtMs <= ttlMs) {
-			servedSinceRead++;
+			servedSinceRead.set(key, {
+				count: (servedSinceRead.get(key)?.count ?? 0) + 1,
+				touchedAtMs: nowMs,
+			});
 			return fresh;
 		}
 		const pending = inFlight.get(key);
-		if (pending !== undefined) {
+		if (pending !== undefined && nowMs - pending.startedAtMs <= ttlMs) {
 			pending.joined++;
 			return pending.promise;
 		}
@@ -235,6 +251,9 @@ export function createSportsUniverseSource(
 			const nowMs = now();
 			for (const [key, settled] of snapshots)
 				if (nowMs - settled.startedAtMs > ttlMs) snapshots.delete(key);
+			for (const [key, served] of servedSinceRead)
+				if (nowMs - served.touchedAtMs > gridMs + ttlMs)
+					servedSinceRead.delete(key);
 			const want = sportsUniverseBands(window, nowMs);
 			const bucket = await obtain(
 				bucketSportsUniverseBands(window, nowMs, gridMs),

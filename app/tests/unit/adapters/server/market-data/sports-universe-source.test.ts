@@ -259,6 +259,89 @@ describe("createSportsUniverseSource", () => {
 			expect(ids(result.markets)).toEqual(ids(results[0]?.markets ?? []));
 	});
 
+	it("rejects every waiting caller when the shared read fails, then reads again", async () => {
+		const pending: { reject: (error: Error) => void; resolve: () => void }[] =
+			[];
+		const logger = silentLogger();
+		const source = createSportsUniverseSource({
+			client: {
+				readSportsUniverseBands: (bands) =>
+					new Promise<GammaSportsUniverseRead>((resolve, reject) => {
+						pending.push({
+							reject,
+							resolve: () =>
+								resolve({
+									markets: [],
+									truncatedByType: {},
+									pageCapRows: 6_000,
+									pages: 1,
+									bands,
+									bandsOf: new Map(),
+								}),
+						});
+					}),
+			},
+			logger,
+			now: () => T0,
+		});
+		const waiting = Array.from({ length: 5 }, () =>
+			source.read(windowAt(T0, 4 * HOUR)).then(
+				() => "ok",
+				(error: Error) => error.message,
+			),
+		);
+		expect(pending).toHaveLength(1);
+		pending[0]?.reject(new Error("gamma_http_503"));
+		expect(await Promise.all(waiting)).toEqual(Array(5).fill("gamma_http_503"));
+		expect(logger.lines).toHaveLength(1);
+		expect(logger.lines[0]).toMatchObject({ outcome: "error", joined: 4 });
+		// Nothing was cached: the next caller starts a new read.
+		const after = source.read(windowAt(T0, 4 * HOUR));
+		expect(pending).toHaveLength(2);
+		pending[1]?.resolve();
+		expect((await after).readStartedAtMs).toBe(T0);
+		expect(logger.lines.at(-1)).toMatchObject({ outcome: "ok" });
+	});
+
+	it("does not join an in-flight read started more than a ttl ago", async () => {
+		let clock = T0;
+		const started: number[] = [];
+		const releases: (() => void)[] = [];
+		const logger = silentLogger();
+		const source = createSportsUniverseSource({
+			client: {
+				readSportsUniverseBands: (bands) => {
+					started.push(clock);
+					return new Promise<GammaSportsUniverseRead>((resolve) => {
+						releases.push(() =>
+							resolve({
+								markets: [],
+								truncatedByType: {},
+								pageCapRows: 6_000,
+								pages: 1,
+								bands,
+								bandsOf: new Map(),
+							}),
+						);
+					});
+				},
+			},
+			logger,
+			now: () => clock,
+		});
+		const first = source.read(windowAt(clock, HOUR));
+		clock += 10_000;
+		const joined = source.read(windowAt(clock, HOUR));
+		expect(started).toHaveLength(1);
+		clock += SPORTS_UNIVERSE_TTL_MS;
+		const late = source.read(windowAt(clock, HOUR));
+		expect(started).toHaveLength(2);
+		for (const release of releases) release();
+		expect((await first).readStartedAtMs).toBe(T0);
+		expect((await joined).readStartedAtMs).toBe(T0);
+		expect((await late).readStartedAtMs).toBe(T0 + 10_000 + SPORTS_UNIVERSE_TTL_MS);
+	});
+
 	it("never hands a shared read's truncation to a caller whose own read is complete", async () => {
 		const asked: SportsUniverseBands[] = [];
 		const logger = silentLogger();

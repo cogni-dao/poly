@@ -746,6 +746,8 @@ export function getContainer(): Container {
 export function resetContainer(): void {
 	clearProcessSingleton(CONTAINER_KEY);
 	clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
+	clearProcessSingleton(GAMMA_LIVE_GAME_CLIENT_KEY);
+	clearProcessSingleton(SPORTS_UNIVERSE_SOURCE_KEY);
 	_webhookRegistrations = null;
 	// task.5016 — retire the elector first (releases the advisory lock,
 	// fire-and-forget: tests re-create containers; nothing blocks here), then
