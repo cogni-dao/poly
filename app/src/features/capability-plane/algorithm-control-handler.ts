@@ -60,7 +60,7 @@ export const algorithmInventoryHandler =
 	): AccountReadHandler<unknown, ReadOutput> =>
 	async (tx, _input, accountId) => {
 		const rows = await tx.execute(
-			sql`select c.*, o.observed_revision, o.leader_epoch, o.build_sha, o.stop_status, o.observed_at, o.slate from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.environment=${environment} order by c.algorithm_id limit 101`,
+			sql`select c.*, o.observed_revision, o.leader_epoch, o.build_sha, o.planner_digest, o.stop_status, o.observed_at, o.slate from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.environment=${environment} order by c.algorithm_id limit 101`,
 		);
 		const rawRows = rows as unknown as Array<{
 			environment: string;
@@ -72,6 +72,7 @@ export const algorithmInventoryHandler =
 			observed_revision: number | null;
 			leader_epoch: number | null;
 			build_sha: string | null;
+			planner_digest?: string | null;
 			stop_status: string | null;
 			observed_at: string | Date | null;
 			slate?: unknown;
@@ -144,6 +145,7 @@ export const algorithmInventoryHandler =
 						observedRevision: row.observed_revision,
 						leaderEpoch: row.leader_epoch,
 						buildSha: row.build_sha,
+						plannerDigest: row.planner_digest ?? null,
 						status: row.stop_status,
 						observedAt: Number.isFinite(time)
 							? new Date(time).toISOString()

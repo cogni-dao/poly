@@ -1,11 +1,11 @@
 ---
 name: poly-test-expert
-description: "Prove a Poly placement change live on candidate-a in minutes: give the candidate flagship a copy target on a busy public wallet with poly.account:write, then read its copy. Also sets up and manages your own copy_test_wallet. Use for: 'test this placement change', 'deterministic e2e', 'why did the flagship not copy', validate-candidate §4c, story.5037, 'copy_test_wallet', 'withdraw the test wallet'. Not for paper A/B (tenant-matrix-evaluator) or unit-test layering (test-expert)."
+description: "Prove a Poly live-venue wire change on candidate-a in minutes (maker, mirror and algorithm changes prove on a candidate-a paper account instead, per validate-candidate §4c): give the candidate flagship a copy target on a busy public wallet with poly.account:write, then read its copy. Also sets up and manages your own copy_test_wallet. Use for: 'test this live-venue wire change', 'deterministic e2e', 'why did the flagship not copy', story.5037, 'copy_test_wallet', 'withdraw the test wallet'. Not for paper A/B (tenant-matrix-evaluator) or unit-test layering (test-expert)."
 ---
 
 # Poly test expert
 
-Read first (poly hub `GET /api/v1/knowledge/{id}`): `deterministic-validation` (goal, loop, pass rules), `copy-setup-write-capability` (the agent write grant), `validate-candidate` §4c, `copy-test-wallet` (why it never places orders). Setting up a wallet: follow hub atom `poly-test-wallet-bootstrap`.
+Read first (poly hub `GET /api/v1/knowledge/{id}`): `deterministic-validation` (goal, loop, pass rules), `copy-setup-write-capability` (the agent write grant), `validate-candidate` §4c (it sends maker, mirror and algorithm changes to a candidate-a paper account, not here), `copy-test-wallet` (why it never places orders). Setting up a wallet: follow hub atom `poly-test-wallet-bootstrap`.
 
 ## Your config lives in your .env.cogni
 

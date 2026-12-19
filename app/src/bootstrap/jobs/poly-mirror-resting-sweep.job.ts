@@ -35,7 +35,11 @@ import type {
 	OrderReceipt,
 } from "@cogni/poly-market-provider";
 
-import { extractVenueFillRole, type OrderLedger } from "@/features/trading";
+import {
+	extractVenueFillRole,
+	type OrderLedger,
+	ownTradesInput,
+} from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
 
 export const MIRROR_RESTING_SWEEP_METRICS = {
@@ -326,6 +330,7 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
 								? { realized_fill_source: realizedFillSource }
 								: {}),
 							...(venueFillRole ? { venue_fill_role: venueFillRole } : {}),
+							...ownTradesInput(executed.attributes),
 						});
 						log.info(
 							{

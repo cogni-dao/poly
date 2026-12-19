@@ -2525,6 +2525,13 @@ function buildTokenComparisons(legs: readonly RawLeg[]): NonNullable<WalletExecu
 }
 
 function legEffectivePnlUsdc(leg: RawLeg): number | null {
+  // Closed leg (wallet-snapshot-coherence, bug.5195): only a complete economic
+  // proof's lifetime P/L; a partial proof is null, never a mark/realized blend.
+  if (leg.ourPositionStatus === "closed") {
+    return leg.economicFact?.economicsCoverage === "complete"
+      ? (leg.economicFact.lifetimePnlUsdc ?? null)
+      : null;
+  }
   if (
     leg.ourPositionStatus === "live" &&
     (leg.valuationUnavailable || leg.basisUnavailable)

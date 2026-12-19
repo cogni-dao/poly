@@ -25,10 +25,8 @@ import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 import type { MarketMakerSlateSnapshot } from "./lane/slate";
 import { createMakerControlFence } from "./maker-control";
 import { MAKER_CONTROL_READ_TIMEOUT_MS } from "./maker-control-store";
-import {
-	recoverMakerOrders,
-	recoveryErrorCode,
-} from "./maker-stop-recovery";
+import { recoverMakerOrders, recoveryErrorCode } from "./maker-stop-recovery";
+import { MARKET_MAKER_PLANNER_DIGEST } from "./planner-digest";
 
 export type MakerRuntimeControl = {
 	billingAccountId: string;
@@ -126,6 +124,8 @@ export function startMakerControlRuntime(deps: {
 				observedRevision: number;
 				leaderEpoch: number;
 				buildSha: string;
+				/** task.1791071152: the planner digest of the code this leader runs. */
+				plannerDigest: string;
 				stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
 				observedAt: Date;
 			},
@@ -296,6 +296,7 @@ export function startMakerControlRuntime(deps: {
 							...value,
 							leaderEpoch: deps.leaderEpoch,
 							buildSha: deps.buildSha,
+							plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
 						},
 					),
 				).then(() => {

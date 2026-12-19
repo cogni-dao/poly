@@ -4,6 +4,11 @@
 import type { Database } from "@cogni/db-client";
 import { sql } from "drizzle-orm";
 
+import {
+	noteServiceReadTimeout,
+	serviceReadStalledError,
+} from "@/shared/db/service-read-stall";
+
 export type MakerControlKey = {
 	billingAccountId: string;
 	environment: string;
@@ -14,6 +19,8 @@ export type MakerControlObservation = {
 	observedRevision: number;
 	leaderEpoch: number;
 	buildSha: string;
+	/** task.1791071152: the planner digest of the code this leader runs. */
+	plannerDigest: string;
 	stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
 	observedAt: Date;
 };
@@ -65,36 +72,61 @@ function readTimeoutError(): Error & { code: string } {
 	});
 }
 
+type InFlightRead = {
+	pending: PendingRead<unknown>;
+	/** A caller's deadline expired while the read had not started on a backend. */
+	missedUnstarted: boolean;
+	/** Callers that joined after that miss; at most one (bug.5200). */
+	lateJoins: number;
+};
+
 /** Service-role runtime port. Account API writes use the authorized tenant transaction. */
 export function createMakerControlStore(db: Database, readDb: Database = db) {
-	const inFlight = new Map<string, PendingRead<unknown>>();
+	const inFlight = new Map<string, InFlightRead>();
 
+	// bug.5200: a read that never reached a backend is joined at most once after a
+	// caller's deadline missed it; later callers fail fast with service_read_stalled
+	// instead of queueing behind it. The read-pool watchdog then recycles the client,
+	// which settles (and evicts) the stuck read.
 	const runBoundedRead = async <T>(
 		key: string,
 		start: () => PendingRead<T>,
 	): Promise<T> => {
-		let pending = inFlight.get(key) as PendingRead<T> | undefined;
-		if (!pending) {
-			pending = start();
-			inFlight.set(key, pending);
+		let entry = inFlight.get(key);
+		if (entry?.missedUnstarted && !isActiveBackendQuery(entry.pending)) {
+			if (entry.lateJoins >= 1) {
+				noteServiceReadTimeout(readDb);
+				throw serviceReadStalledError();
+			}
+			entry.lateJoins += 1;
+		}
+		if (!entry) {
+			const created: InFlightRead = {
+				pending: start(),
+				missedUnstarted: false,
+				lateJoins: 0,
+			};
+			entry = created;
+			inFlight.set(key, created);
 			// Attach both handlers once so post-timeout driver errors never emit
 			// UnhandledPromiseRejection, and only evict if this instance still owns key.
-			void pending.then(
-				() => {
-					if (inFlight.get(key) === pending) inFlight.delete(key);
-				},
-				() => {
-					if (inFlight.get(key) === pending) inFlight.delete(key);
-				},
-			);
+			const evict = () => {
+				if (inFlight.get(key) === created) inFlight.delete(key);
+			};
+			void created.pending.then(evict, evict);
 		}
+		const owned = entry;
+		const pending = owned.pending as PendingRead<T>;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const deadline = new Promise<never>((_, reject) => {
 			timer = setTimeout(() => {
 				if (isActiveBackendQuery(pending)) {
-					if (inFlight.get(key) === pending) inFlight.delete(key);
+					if (inFlight.get(key) === owned) inFlight.delete(key);
 					void Promise.resolve(pending.cancel?.()).catch(() => {});
+				} else {
+					owned.missedUnstarted = true;
 				}
+				noteServiceReadTimeout(readDb);
 				reject(readTimeoutError());
 			}, MAKER_CONTROL_READ_TIMEOUT_MS);
 		});
@@ -169,10 +201,10 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			observation: MakerControlObservation,
 		) {
 			const observedAtIso = observation.observedAt.toISOString();
-			await db.execute(sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, leader_epoch, build_sha, stop_status, observed_at)
-        select billing_account_id, environment, algorithm_id, revision, ${observation.leaderEpoch}, ${observation.buildSha}, ${observation.stopStatus}, ${observedAtIso}::timestamptz
+			await db.execute(sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, leader_epoch, build_sha, planner_digest, stop_status, observed_at)
+        select billing_account_id, environment, algorithm_id, revision, ${observation.leaderEpoch}, ${observation.buildSha}, ${observation.plannerDigest}, ${observation.stopStatus}, ${observedAtIso}::timestamptz
         from poly_algorithm_controls where billing_account_id = ${key.billingAccountId} and environment = ${key.environment} and algorithm_id = ${key.algorithmId} and revision = ${observation.observedRevision}
-        on conflict (billing_account_id, environment, algorithm_id) do update set observed_revision = excluded.observed_revision, leader_epoch = excluded.leader_epoch, build_sha = excluded.build_sha, stop_status = excluded.stop_status, observed_at = excluded.observed_at
+        on conflict (billing_account_id, environment, algorithm_id) do update set observed_revision = excluded.observed_revision, leader_epoch = excluded.leader_epoch, build_sha = excluded.build_sha, planner_digest = excluded.planner_digest, stop_status = excluded.stop_status, observed_at = excluded.observed_at
         where poly_algorithm_observations.observed_revision <= excluded.observed_revision and poly_algorithm_observations.observed_at <= excluded.observed_at`);
 		},
 		async setObservationSlate(

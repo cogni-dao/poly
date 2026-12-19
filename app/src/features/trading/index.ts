@@ -62,7 +62,9 @@ export {
 	ledgerFinalCancellationUsdc,
 	ledgerHasPositionExposure,
 	ledgerRemainingUsdc,
+	PAPER_SIMULATOR_LOST_REASON,
 	POSITION_LEDGER_STATUSES,
+	paperSavedFillTerminal,
 	RESTING_LEDGER_STATUSES,
 	readLedgerNullableString,
 	readLedgerNumber,
@@ -83,11 +85,16 @@ export {
 export {
 	createOrderLedger,
 	extractVenueFillRole,
+	ownTradesInput,
 	mergeVenueFillRole,
 	type OrderLedgerDeps,
 	SNAPSHOT_DEDUP_ROW_CAP,
 	SNAPSHOT_DEDUP_WINDOW_DAYS,
 } from "./order-ledger";
+export {
+	normalizeOwnTradeConditionId,
+	ownTradesRevisitNeeded,
+} from "./own-trades-recording";
 export {
 	type AlgorithmExposureRow,
 	AlreadyRestingError,
@@ -152,6 +159,7 @@ export {
 	type QuoteSessionDeps,
 	type QuoteSessionFill,
 	type QuoteSessionHandle,
+	type QuoteSessionHoldings,
 	type QuoteSessionOrder,
 	type QuoteSessionState,
 	type QuoteTrigger,

@@ -30,7 +30,7 @@ import {
 } from "@cogni/poly-node-contracts";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
-import { resolveServiceReadDb } from "@/bootstrap/container";
+import { resolveServiceDb, resolveServiceReadDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { getTraderComparisonCached } from "@/features/wallet-analysis/server/research-read-cache";
 import { isDbCapacityError } from "@/features/wallet-analysis/server/slice-failure";
@@ -84,7 +84,14 @@ export const GET = wrapRouteHandlerWithLogging(
           address,
           label: queryParse.data.label[index],
         })),
-        queryParse.data.interval
+        queryParse.data.interval,
+        // bug.5200: the 45 s background heal runs on the service pool.
+        {
+          healDb:
+            resolveServiceDb() as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+              Record<string, unknown>
+            >,
+        }
       );
     } catch (err) {
       // bug.5070: DB connection capacity (53300) is transient — retryable 503, not a 500.

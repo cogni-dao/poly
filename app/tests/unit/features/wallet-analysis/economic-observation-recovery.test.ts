@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildEconomicObservations,
   createEconomicSettlementReader,
+  recoverEconomicObservations,
   verifyEconomicSettlement,
 } from "@/features/wallet-analysis/server/economic-observation-recovery";
 
@@ -45,15 +46,26 @@ const proofInput = {
   chainId: 137,
 };
 const proof = verifyEconomicSettlement(proofInput)!;
+const loser = positions.find((row) => row.current_price === 0)!;
 const source = {
   walletAddress: wallet,
   conditionId,
   positions,
   activity,
   fetchedAt: new Date("2026-10-16T07:00:00Z"),
-  windowStart: new Date("2026-09-11T07:00:00Z"),
+  windowStart: new Date(0),
   settlements: [proof],
+  resolvedOutcomes: new Map([
+    [winner.token_id, "winner" as const],
+    [loser.token_id, "loser" as const],
+  ]),
+  // Real CTF balanceOfBatch for both tokens (2026-12-18): both redeemed to 0.
+  balances: new Map([
+    [winner.token_id, 0n],
+    [loser.token_id, 0n],
+  ]),
 };
+const epoch = new Date(0);
 
 describe("independent native economic recovery oracle", () => {
   it("traces the routed payout and preserves colliding venue matches without changing fill IDs", () => {
@@ -207,6 +219,9 @@ describe("independent native economic recovery oracle", () => {
       },
       { ...source, settlements: [] },
       { ...source, windowStart: new Date("2026-10-16T00:00:00Z") },
+      { ...source, balances: null },
+      // A burned CTF loser keeps the CLOSED-aggregate corroboration.
+      { ...source, positions: positions.map((row) => (row === loser ? { ...row, total_size: 15.3 } : row)) },
     ]) {
       expect(buildEconomicObservations(bad).some((row) => row.coverage === "partial")).toBe(true);
     }
@@ -236,8 +251,9 @@ describe("independent native economic recovery oracle", () => {
       walletAddress: wallet,
       conditionId: exitCondition,
       fetchedAt: new Date("2026-10-16T07:00:00Z"),
-      windowStart: new Date("2026-09-11T07:00:00Z"),
+      windowStart: epoch,
       settlements: [],
+      balances: new Map([[tokenId, 0n]]),
       positions: [
         {
           condition_id: exitCondition,
@@ -286,8 +302,9 @@ describe("independent native economic recovery oracle", () => {
       walletAddress: wallet,
       conditionId: loserCondition,
       fetchedAt: new Date("2026-10-16T07:00:00Z"),
-      windowStart: new Date("2026-09-11T07:00:00Z"),
+      windowStart: epoch,
       settlements: [],
+      balances: new Map([[tokenId, 0n]]),
       positions: [
         {
           condition_id: loserCondition,
@@ -340,8 +357,12 @@ describe("independent native economic recovery oracle", () => {
       walletAddress: wallet,
       conditionId: cond,
       fetchedAt: new Date("2026-10-16T07:00:00Z"),
-      windowStart: new Date("2026-09-11T07:00:00Z"),
+      windowStart: epoch,
       settlements: [],
+      balances: new Map([
+        [winTok, 0n],
+        [loseTok, 0n],
+      ]),
       resolvedOutcomes: new Map([
         [winTok, "winner" as const],
         [loseTok, "loser" as const],
@@ -421,7 +442,7 @@ describe("bounded settlement transport", () => {
       const reader = createEconomicSettlementReader({
         rpcUrl: "https://rpc.example.invalid",
       });
-      const result = await reader({
+      const result = await reader.readSettlement({
         walletAddress: wallet,
         conditionId,
         tokenId: winner.token_id,
@@ -442,7 +463,7 @@ describe("bounded settlement transport", () => {
     const controller = new AbortController();
     controller.abort(new Error("caller aborted"));
     await expect(
-      createEconomicSettlementReader({ rpcUrl: "https://rpc.example.invalid" })(
+      createEconomicSettlementReader({ rpcUrl: "https://rpc.example.invalid" }).readSettlement(
         {
           walletAddress: wallet,
           conditionId,
@@ -454,5 +475,235 @@ describe("bounded settlement transport", () => {
       ),
     ).rejects.toThrow("caller aborted");
     expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+// Real Protocol V2 market (bug.5195): Guanzate Gulin won; AutoRedeemer paid 30
+// pUSD for 30 winner shares, and 18.888889 loser shares are still held.
+const gulin = JSON.parse(
+  readFileSync(new URL("./fixtures/economic-recovery-gulin-v2.json", import.meta.url), "utf8"),
+);
+const v2Wallet = gulin.provenance.wallet as string;
+const v2Condition = gulin.provenance.conditionId as string;
+const v2Winner = gulin.provenance.winnerTokenId as string;
+const v2Loser = gulin.provenance.loserTokenId as string;
+const v2Receipt = {
+  ...gulin.receipt,
+  status: "success",
+  blockNumber: BigInt(gulin.receipt.blockNumber),
+  logs: gulin.receipt.logs.map((log: Record<string, unknown>) => ({
+    ...log,
+    logIndex: Number(log.logIndex),
+    blockNumber: BigInt(String(log.blockNumber)),
+  })),
+} as TransactionReceipt;
+const v2ProofInput = {
+  receipt: v2Receipt,
+  walletAddress: v2Wallet,
+  conditionId: v2Condition,
+  tokenId: v2Winner,
+  expectedAtomic: 30_000_000n,
+  canonicalBlockHash: v2Receipt.blockHash,
+  head: BigInt(gulin.provenance.head),
+  chainId: 137,
+};
+const v2Activity = gulin.activity as PolymarketActivityV2[];
+const v2Source = {
+  walletAddress: v2Wallet,
+  conditionId: v2Condition,
+  positions: gulin.closedPositions as PolymarketUserPositionV2[],
+  activity: v2Activity,
+  fetchedAt: new Date(gulin.provenance.fetchedAt),
+  windowStart: new Date(0),
+  resolvedOutcomes: new Map([
+    [v2Winner, "winner" as const],
+    [v2Loser, "loser" as const],
+  ]),
+  balances: new Map(
+    Object.entries(gulin.balances as Record<string, string>).map(([id, atoms]) => [id, BigInt(atoms)]),
+  ),
+};
+const AUTO_REDEEMER_TOPIC = "0xeebddedd";
+const PUSD = "0xc011a7e12a19f7b1f670d46f03b03f3342e82dfb";
+
+describe("Protocol V2 AutoRedeemer settlement (bug.5195, real Gulin facts)", () => {
+  const v2Proof = verifyEconomicSettlement(v2ProofInput)!;
+
+  it("proves the wallet's Redemption among 20 batched holders and closes the held loser at 0", () => {
+    expect(v2Proof).toMatchObject({
+      atomicAmount: "30000000",
+      sharesAtomic: "30000000",
+      recipient: v2Wallet,
+      tokenId: v2Winner,
+      collateral: PUSD,
+      logIndex: 187,
+    });
+    const rows = buildEconomicObservations({ ...v2Source, settlements: [v2Proof] });
+    expect(rows.map((row) => [row.tokenId, row.coverage, row.reasons])).toEqual([
+      [v2Winner, "complete", []],
+      [v2Loser, "complete", []],
+    ]);
+    expect(rows.find((row) => row.tokenId === v2Winner)).toMatchObject({
+      redeemUsdc: 30, lifetimeBuyShares: 30, lifetimePnlUsdc: 17.75,
+    });
+    // Held loser has no CLOSED row; the Data API lists it REDEEMABLE.
+    expect(rows.find((row) => row.tokenId === v2Loser)).toMatchObject({
+      closedPosition: null, redeemUsdc: 0, lifetimeBuyShares: 18.888889, lifetimePnlUsdc: -7.588889,
+    });
+    expect(rows.reduce((sum, row) => sum + (row.lifetimePnlUsdc ?? 0), 0)).toBeCloseTo(30 - 19.838889, 6);
+  });
+
+  it("refuses a second redeem, a 4-decimal balance and a missing winner consensus", () => {
+    const redeem = v2Activity.find((row) => row.type === "REDEEM")!;
+    const cases = [
+      [{ activity: [...v2Activity, { ...redeem, transaction_hash: `0x${"ab".repeat(32)}` }] }, v2Winner, "settlement_unverified"],
+      // Data API total_size 18.8888 is not the chain quantity 18.888889.
+      [{ balances: new Map([...v2Source.balances, [v2Loser, 18_888_800n]]) }, v2Loser, "native_quantity_conflict"],
+      [{ resolvedOutcomes: new Map([[v2Loser, "loser" as const]]) }, v2Winner, "settlement_unverified"],
+    ] as const;
+    for (const [bad, tokenId, reason] of cases) {
+      const rows = buildEconomicObservations({ ...v2Source, settlements: [v2Proof], ...bad });
+      expect(rows.every((row) => row.coverage === "partial" && row.lifetimePnlUsdc === null)).toBe(true);
+      expect(rows.find((row) => row.tokenId === tokenId)?.reasons).toContain(reason);
+    }
+  });
+
+  it("refuses any other V2 redeem path or a leg from the wrong emitter", () => {
+    const logs = v2Receipt.logs;
+    const at = (index: number) => logs.findIndex((log) => log.logIndex === index);
+    const redemption = at(188);
+    const exit = at(183);
+    const credit = at(187);
+    expect(logs[redemption]?.topics[0]?.startsWith(AUTO_REDEEMER_TOPIC)).toBe(true);
+    const replace = (index: number, patch: Record<string, unknown>) =>
+      logs.map((log, i) => (i === index ? { ...log, ...patch } : log));
+    const router = `0x${"0".repeat(24)}12121212006e4cd160d18e3f00711da5c3372600`;
+    for (const bad of [
+      logs.filter((_, i) => i !== redemption),
+      logs.filter((_, i) => i !== credit),
+      // Router redeem (operator is not AutoRedeemer): unspecified V2 path.
+      replace(exit, { topics: [logs[exit]!.topics[0], router, ...logs[exit]!.topics.slice(2)] }),
+      replace(credit, { address: "0x2791bca1f2de4661ed88a30c99a7a9449aa84174" }),
+      [...logs, { ...logs[redemption]!, logIndex: 9999 }],
+    ])
+      expect(verifyEconomicSettlement({ ...v2ProofInput, receipt: { ...v2Receipt, logs: bad } as TransactionReceipt })).toBeNull();
+    expect(verifyEconomicSettlement({ ...v2ProofInput, expectedAtomic: 29_999_999n })).toBeNull();
+    expect(verifyEconomicSettlement({ ...v2ProofInput, walletAddress: `0x${"ab".repeat(20)}` })).toBeNull();
+    expect(verifyEconomicSettlement({ ...v2ProofInput, tokenId: v2Loser })).toBeNull();
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+  it("reads balances with one PositionManager balanceOfBatch and refuses mixed ledgers", async () => {
+    const calls: { to: string; method: string }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init: RequestInit) => {
+      const payload = JSON.parse(String(init.body));
+      const batch = Array.isArray(payload) ? payload : [payload];
+      const words = ["20", "2", "0", "12038b9"].map((word) => word.padStart(64, "0"));
+      const replies = batch.map((rpc: { id: number; method: string; params: { to: string }[] }) => {
+        calls.push({ to: rpc.params[0]!.to.toLowerCase(), method: rpc.method });
+        return { jsonrpc: "2.0", id: rpc.id, result: `0x${words.join("")}` };
+      });
+      return new Response(JSON.stringify(Array.isArray(payload) ? replies : replies[0]),
+        { headers: { "content-type": "application/json" } });
+    }));
+    const reader = createEconomicSettlementReader({ rpcUrl: "https://rpc.example.invalid" });
+    const balances = await reader.readBalances({ walletAddress: v2Wallet, tokenIds: [v2Winner, v2Loser] });
+    expect(balances).toEqual(v2Source.balances);
+    expect(calls).toEqual([{ to: "0x006f54f7f9a22e0000cc2ab60031000000ae9fef", method: "eth_call" }]);
+    expect(await reader.readBalances({ walletAddress: v2Wallet, tokenIds: [v2Winner, winner.token_id] })).toBeNull();
+    expect(calls).toHaveLength(1);
+  });
+});
+
+// Real candidate-a flagship market: a 64-log ERC-4337 AutoRedeemer bundle that
+// redeems the SAME winner position for 10 holders; only our legs may count.
+const flagship = JSON.parse(
+  readFileSync(new URL("./fixtures/economic-recovery-flagship-v2.json", import.meta.url), "utf8"),
+);
+
+describe("batched AutoRedeemer receipt for one position (candidate flagship)", () => {
+  const p = flagship.provenance;
+  const flagReceipt = {
+    ...flagship.receipt,
+    status: "success",
+    blockNumber: BigInt(flagship.receipt.blockNumber),
+    logs: flagship.receipt.logs.map((log: Record<string, unknown>) => ({
+      ...log, logIndex: Number(log.logIndex), blockNumber: BigInt(String(log.blockNumber)),
+    })),
+  } as TransactionReceipt;
+  const input = {
+    receipt: flagReceipt, walletAddress: p.wallet, conditionId: p.conditionId, tokenId: p.winnerTokenId,
+    expectedAtomic: 9_440_000n, canonicalBlockHash: flagReceipt.blockHash, head: BigInt(p.head), chainId: 137,
+  };
+
+  it("matches only our wallet's legs among 10 holders and completes at +2.31", () => {
+    const sameposition = flagReceipt.logs.filter((log) =>
+      log.topics[0]?.startsWith(AUTO_REDEEMER_TOPIC) && BigInt(log.topics[2] ?? 0) === BigInt(p.winnerTokenId));
+    expect(sameposition.length).toBeGreaterThanOrEqual(10);
+    const flagProof = verifyEconomicSettlement(input)!;
+    expect(flagProof).toMatchObject({ atomicAmount: "9440000", sharesAtomic: "9440000", recipient: p.wallet, logIndex: 723 });
+    const rows = buildEconomicObservations({
+      walletAddress: p.wallet, conditionId: p.conditionId,
+      positions: flagship.closedPositions as PolymarketUserPositionV2[],
+      activity: flagship.activity as PolymarketActivityV2[],
+      fetchedAt: new Date(p.fetchedAt), windowStart: new Date(0), settlements: [flagProof],
+      // CLOB writer rows (payout null) reach this map through the consensus read.
+      resolvedOutcomes: new Map([[p.winnerTokenId, "winner" as const], [p.loserTokenId, "loser" as const]]),
+      balances: new Map([[p.winnerTokenId, 0n], [p.loserTokenId, 0n]]),
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ coverage: "complete", reasons: [], redeemUsdc: 9.44, lifetimeBuyUsdc: 7.13 });
+    expect(rows[0]?.lifetimePnlUsdc).toBeCloseTo(9.44 - (3.8 + 3.33), 6);
+  });
+
+  it("refuses another holder's amount for our wallet", () => {
+    expect(verifyEconomicSettlement({ ...input, expectedAtomic: 3_940_000n })).toBeNull();
+  });
+});
+
+describe("recovery attempt with no history", () => {
+  const candidate = { wallet_id: "00000000-0000-4000-8000-000000000001", wallet_address: v2Wallet,
+    condition_id: v2Condition, token_id: v2Winner };
+  // The real Gulin consensus, as the outcome read returns it.
+  const outcomes = [[v2Winner, "winner"], [v2Loser, "loser"]].map(([token_id, terminal_outcome]) => ({
+    token_id, terminal_outcome, terminal_variants: 1, payout_variants: 1, payout_consistent: true,
+    resolved_at: "2026-12-18T19:00:00Z",
+  }));
+  const run = (client: Record<string, unknown>) => {
+    // Candidate select, attempt insert, outcome read; a fourth call would be the publish.
+    const execute = vi.fn().mockResolvedValueOnce([candidate]).mockResolvedValueOnce([]).mockResolvedValueOnce(outcomes);
+    const info = vi.fn();
+    const chain = { readSettlement: vi.fn(), readBalances: vi.fn().mockResolvedValue(v2Source.balances) };
+    const done = recoverEconomicObservations({
+      db: { execute }, client: client as never, readSettlement: chain, logger: { info } as never,
+      now: new Date(gulin.provenance.fetchedAt),
+    });
+    return { done, execute, info, chain };
+  };
+
+  it("records the attempt, logs no_history and publishes nothing for a resolved market with no rows", async () => {
+    const { done, execute, info, chain } = run({
+      listUserPositionsV2Raw: vi.fn().mockResolvedValue({ positions: [], requestCount: 1 }),
+      listConditionActivityV2: vi.fn().mockResolvedValue({ activity: [], requestCount: 1 }),
+    });
+    await done;
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(chain.readBalances).toHaveBeenCalledTimes(1);
+    expect(chain.readSettlement).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "poly.economic_observation.recovery", tokens: 0, reasons: ["no_history"] }),
+      expect.any(String),
+    );
+  });
+
+  it("names the condition and error code when an attempt fails", async () => {
+    const failure = Object.assign(new Error("activity request budget exhausted"), { reason: "request_budget" });
+    const { done } = run({
+      listUserPositionsV2Raw: vi.fn().mockResolvedValue({ positions: [], requestCount: 1 }),
+      listConditionActivityV2: vi.fn().mockRejectedValue(failure),
+    });
+    await expect(done).rejects.toMatchObject({
+      name: "EconomicRecoveryDeferredError", conditionId: v2Condition, wallet: v2Wallet, errorCode: "request_budget",
+    });
   });
 });

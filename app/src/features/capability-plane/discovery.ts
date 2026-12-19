@@ -112,6 +112,11 @@ const DISCOVERY_NAMES: Record<
 		action: "readMakerLedgerSnapshot",
 		endpoint: "makerLedgerSnapshot",
 	},
+	// task.1791071157 — own CLOB executions per trade.
+	"poly.account.own-trades.v1": {
+		action: "readOwnTrades",
+		endpoint: "ownTrades",
+	},
 };
 
 export type AccountReadDiscoveryAction = {

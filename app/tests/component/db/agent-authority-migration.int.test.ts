@@ -796,6 +796,10 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 					policyname: "poly_market_delta_rows_delegated_select",
 				},
 				{
+					tablename: "poly_order_trades",
+					policyname: "poly_order_trades_select",
+				},
+				{
 					tablename: "poly_paper_experiments",
 					policyname: "paper_experiment_owner_read",
 				},
@@ -814,6 +818,10 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 				{
 					tablename: "poly_position_gap_runs",
 					policyname: "poly_position_gap_runs_select",
+				},
+				{
+					tablename: "poly_twin_version_states",
+					policyname: "poly_twin_version_states_read",
 				},
 				{
 					tablename: "poly_wallet_balance_snapshots",
