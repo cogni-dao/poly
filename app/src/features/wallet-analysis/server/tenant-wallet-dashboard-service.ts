@@ -623,6 +623,11 @@ export async function readTenantWalletDashboardIn(
     marketRead.value.truncated = true;
     warnings.push(warning("markets", "market_exposure_preview_truncated", "Market comparison is a bounded preview; exact position counts remain available separately."));
   }
+  // bug.5209: the card's `Holding (M+)` reads only this; the preview warning
+  // above also fires on closed-position and copy-target bounds.
+  if (marketRead.ok && marketRead.value.groupsTruncated === true) {
+    warnings.push(warning("markets", "market_groups_truncated", "Live market groups exceed the 200-group read bound; the Holding count is a lower bound."));
+  }
   const comparisonCoverage = !marketRead.ok || !coverageRead.ok
     ? unavailableComparisonCoverage()
     : materializeComparisonCoverage({

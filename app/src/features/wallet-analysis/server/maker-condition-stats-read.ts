@@ -12,11 +12,14 @@
  *   - ACCOUNT_AND_MODE_EXPLICIT: every query filters explicitly by
  *     `billing_account_id`, `mode`, and `algorithm_id = 'poly.market-maker.two-sided'`.
  *   - BOUNDED_SQL: input `conditionIds` are normalized, deduped, and capped at
- *     224; `readMakerSlateConditionIds` caps slate extraction at 24. Executes
- *     at most 2 set-based queries (fills + resting open orders + `terminal_latest`
- *     CTE, windowed to 7 days; bounded
+ *     224; `readMakerSlateConditionIds` caps slate extraction at 24.
+ *     `readMakerConditionStats` executes exactly 2 set-based queries (fills +
+ *     resting open orders + `terminal_latest` CTE, windowed to 7 days; bounded
  *     index-backed recent-tape CTE over
- *     `poly_copy_trade_decisions_account_algorithm_tape_idx`). Zero N+1, zero
+ *     `poly_copy_trade_decisions_account_algorithm_tape_idx`). The dashboard
+ *     stats input adds 2 more reads before it: the slate row
+ *     (`readMakerSlateConditionIds`) and the resting-condition list
+ *     (`readMakerRestingConditionIds`), so 4 per dashboard read. Zero N+1, zero
  *     `CROSS JOIN LATERAL` over arbitrary copy-trade conditions, and zero
  *     wholesale `intent` TOAST reads.
  *   - SHARED_LEDGER_PREDICATES: reuses `restingOrder`,

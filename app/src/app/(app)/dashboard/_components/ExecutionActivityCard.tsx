@@ -429,10 +429,7 @@ function MarketGroupsPanel({
   const tabCounts = ourMarketsTabCounts({
     slate,
     groups,
-    exposureUnavailable,
-    exposureTruncated: warnings.some(
-      (warning) => warning.code === "market_exposure_preview_truncated"
-    ),
+    warnings,
     upcomingRowCount: upcomingRows.length,
   });
   const closedInventoryUnavailable =
@@ -443,13 +440,7 @@ function MarketGroupsPanel({
   );
   const benchCount = upcomingRows.length - topKUpcomingRows.length;
   const displayedUpcomingRows = showBench ? upcomingRows : topKUpcomingRows;
-  const activeQuotingCount = activeRows.filter(
-    (row) => row.slate?.stage === "quoting"
-  ).length;
-  const activeSlotsCount = Math.max(
-    slate?.counts.active ?? 0,
-    activeQuotingCount
-  );
+  const activeSlotsCount = slate?.counts.active ?? 0;
   const allTargetedSlotsActive =
     maxTargetedMarkets !== null &&
     maxTargetedMarkets > 0 &&

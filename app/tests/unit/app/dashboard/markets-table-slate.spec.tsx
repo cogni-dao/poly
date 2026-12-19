@@ -1103,11 +1103,36 @@ describe("bug.5209 Our markets counts: one row per event", () => {
 			ourMarketsTabCounts({
 				slate,
 				groups,
-				exposureUnavailable: false,
-				exposureTruncated: false,
+				warnings: [],
 				upcomingRowCount: 0,
 			}),
 		).toMatchObject({ active: "2", holding: "10" });
+		// Prod has 204 closed positions, so the preview warning is always on; it
+		// must not mark Holding. Only a dropped market group does.
+		expect(
+			ourMarketsTabCounts({
+				slate,
+				groups,
+				warnings: [
+					{
+						code: "market_exposure_preview_truncated",
+						message: "closed positions exceed the 30-row preview",
+					},
+				],
+				upcomingRowCount: 0,
+			}).holding,
+		).toBe("10");
+		expect(
+			ourMarketsTabCounts({
+				slate,
+				groups,
+				warnings: [
+					{ code: "market_exposure_preview_truncated", message: "" },
+					{ code: "market_groups_truncated", message: "" },
+				],
+				upcomingRowCount: 0,
+			}).holding,
+		).toBe("10+");
 		expect(
 			mergeMarketsWithSlate(groups, slate, "holding", {
 				makerStatsByCondition: stats,
@@ -1205,8 +1230,7 @@ describe("bug.5209 Our markets counts: one row per event", () => {
 			ourMarketsTabCounts({
 				slate,
 				groups: [],
-				exposureUnavailable: false,
-				exposureTruncated: false,
+				warnings: [],
 				upcomingRowCount: upcoming.length,
 			}).upcoming;
 		expect(countsFor(capped)).toBe("22+");
@@ -1291,8 +1315,7 @@ describe("bug.5209 Our markets counts: one row per event", () => {
 		const counts = ourMarketsTabCounts({
 			slate: null,
 			groups: [LIVE_QUOTING_GROUP],
-			exposureUnavailable: false,
-			exposureTruncated: true,
+			warnings: [{ code: "market_groups_truncated" }],
 			upcomingRowCount: 0,
 		});
 		expect(counts).toEqual({ active: "—", holding: "1+", upcoming: "0" });
@@ -1300,8 +1323,7 @@ describe("bug.5209 Our markets counts: one row per event", () => {
 			ourMarketsTabCounts({
 				slate: null,
 				groups: [],
-				exposureUnavailable: true,
-				exposureTruncated: false,
+				warnings: [{ code: "market_exposure_unavailable" }],
 				upcomingRowCount: 0,
 			}).holding,
 		).toBe("—");

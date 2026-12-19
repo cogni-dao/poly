@@ -1244,3 +1244,31 @@ describe("bug.5209 resting-first stats input", () => {
 		expect(WalletExecutionMakerConditionStatsSchema.parse(stats[0])).toBeTruthy();
 	});
 });
+
+describe("bug.5209 market-group truncation flag", () => {
+	it("groupsTruncated is set only when the 200-group cap drops groups", async () => {
+		const positions = (count: number) =>
+			Array.from({ length: count }, (_, i) => {
+				const cid = `0x${(i + 1).toString(16).padStart(64, "0")}`;
+				return position({
+					positionId: `${cid}:101`,
+					conditionId: cid,
+					eventSlug: `event-${i + 1}`,
+				});
+			});
+		const read = (count: number) =>
+			buildBoundedMarketExposureGroups({
+				db: emptyExposureDb(),
+				billingAccountId: ACCOUNT_ID,
+				walletAddress: OUR_WALLET,
+				mode: "live",
+				livePositions: positions(count),
+			});
+		const under = await read(3);
+		expect(under.groups).toHaveLength(3);
+		expect(under.groupsTruncated).toBe(false);
+		const over = await read(201);
+		expect(over.groups).toHaveLength(200);
+		expect(over.groupsTruncated).toBe(true);
+	});
+});

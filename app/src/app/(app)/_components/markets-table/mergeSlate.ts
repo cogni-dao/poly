@@ -399,25 +399,32 @@ export function isUpcomingPreviewCapped(
 /**
  * Tab count labels for `Active` / `Holding` / `Upcoming` (bug.5209):
  * Active = `slate.counts.active` (markets quoting now, `—` without a slate);
- * Holding = live `market_groups` (`—` when exposure is unavailable, `M+` when
- * the bounded read is truncated); Upcoming = upcoming row count, `k+` when the
- * 24-item slate preview hides more prepared/eligible markets.
+ * Holding = live `market_groups` (`—` on `market_exposure_unavailable`, `M+`
+ * only on `market_groups_truncated`, i.e. the 200-group cap dropped groups;
+ * `market_exposure_preview_truncated` also fires on closed-position and
+ * copy-target bounds and never marks Holding); Upcoming = upcoming row count,
+ * `k+` when the 24-item slate preview hides more prepared/eligible markets.
  */
 export function ourMarketsTabCounts(input: {
 	slate: PolyAlgorithmSlate | null | undefined;
 	groups: readonly WalletExecutionMarketGroup[];
-	exposureUnavailable: boolean;
-	exposureTruncated: boolean;
+	warnings: readonly { code: string }[];
 	upcomingRowCount: number;
 }): { active: string; holding: string; upcoming: string } {
 	const holdingCount = input.groups.filter(
 		(group) => group.status === "live",
 	).length;
+	const exposureUnavailable = input.warnings.some(
+		(warning) => warning.code === "market_exposure_unavailable",
+	);
+	const groupsTruncated = input.warnings.some(
+		(warning) => warning.code === "market_groups_truncated",
+	);
 	return {
 		active: input.slate ? String(input.slate.counts.active) : "—",
-		holding: input.exposureUnavailable
+		holding: exposureUnavailable
 			? "—"
-			: `${holdingCount}${input.exposureTruncated ? "+" : ""}`,
+			: `${holdingCount}${groupsTruncated ? "+" : ""}`,
 		upcoming: `${input.upcomingRowCount}${isUpcomingPreviewCapped(input.slate) ? "+" : ""}`,
 	};
 }
