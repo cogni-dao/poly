@@ -3422,7 +3422,7 @@ function createContainer(): Container {
 											: gamma.listMoneylines(window),
 							// story.5046 — the assignment guard: the maker's own fills in the
 							// ledger, marked at Gamma prices, against the policy's limits.
-							guard: guardModule.createAssignmentGuard({
+							guard: guardModule.createAssignmentRiskGuard({
 								limits: guardLimits,
 								read: guardModule.createAssignmentRiskReader({
 											limits: guardLimits,

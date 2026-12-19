@@ -71,7 +71,7 @@ export type AssignmentGuardVerdict =
 			readonly stopReason: string;
 	  };
 
-export interface AssignmentGuard {
+export interface AssignmentRiskGuard {
 	readonly limits: AssignmentGuardLimits;
 	readonly pollEveryMs: number;
 	/** A refusal that needs no read (a spent budget, or before the risk start); null = read. */
@@ -118,9 +118,9 @@ function errorName(error: unknown): string {
 	return error instanceof Error ? error.name : "unknown";
 }
 
-export function createAssignmentGuard(
+export function createAssignmentRiskGuard(
 	deps: AssignmentGuardDeps,
-): AssignmentGuard {
+): AssignmentRiskGuard {
 	const { limits } = deps;
 	/** The current halt, if any, and the night it began in. */
 	let halt: {

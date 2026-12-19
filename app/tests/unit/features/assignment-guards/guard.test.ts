@@ -14,7 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	type AssignmentGuardContext,
 	type AssignmentRiskReading,
-	createAssignmentGuard,
+	createAssignmentRiskGuard,
 	GUARD_UNREADABLE_HALT_AFTER,
 	guardNightStartMs,
 } from "@/features/assignment-guards";
@@ -59,7 +59,7 @@ function reading(
 
 describe("assignment guard (story.5046)", () => {
 	it("holds a night stop for the rest of the night even after the loss recovers, then lifts next night", () => {
-		const guard = createAssignmentGuard({ limits: LIMITS });
+		const guard = createAssignmentRiskGuard({ limits: LIMITS });
 		const tripped = guard.readingArrived(reading({ nightLossUsd: 30 }), ctx());
 		expect(tripped).toMatchObject({ kind: "halt", reason: "night_loss_stop" });
 		if (tripped.kind !== "halt") throw new Error("expected halt");
@@ -79,7 +79,7 @@ describe("assignment guard (story.5046)", () => {
 	});
 
 	it("keeps a spent budget refused before any read in this process", () => {
-		const guard = createAssignmentGuard({ limits: LIMITS });
+		const guard = createAssignmentRiskGuard({ limits: LIMITS });
 		const v = guard.readingArrived(reading({ totalLossUsd: 100 }), ctx());
 		expect(v).toMatchObject({ kind: "halt", reason: "loss_budget_spent" });
 		guard.recordHalt("loss_budget_spent", reading({ totalLossUsd: 100 }));
@@ -90,7 +90,7 @@ describe("assignment guard (story.5046)", () => {
 	});
 
 	it("halts after three failed reads, and a reset (execution off) starts the count over", () => {
-		const guard = createAssignmentGuard({ limits: LIMITS });
+		const guard = createAssignmentRiskGuard({ limits: LIMITS });
 		const fail = () => guard.readFailed(new TypeError("down"), ctx());
 		for (let i = 1; i < GUARD_UNREADABLE_HALT_AFTER; i++) {
 			expect(fail()).toEqual({ kind: "refuse", stopReason: "risk_read_failed" });
@@ -102,7 +102,7 @@ describe("assignment guard (story.5046)", () => {
 	});
 
 	it("gives a new slot zero capacity without a reading, and its share of headroom with one", () => {
-		const guard = createAssignmentGuard({ limits: LIMITS });
+		const guard = createAssignmentRiskGuard({ limits: LIMITS });
 		expect(guard.slotCapUsd(60, 4)).toBe(0);
 		guard.readingArrived(reading({ openCostUsd: 20 }), ctx());
 		expect(guard.slotCapUsd(60, 4)).toBe(20);
@@ -111,7 +111,7 @@ describe("assignment guard (story.5046)", () => {
 	});
 
 	it("fails closed without a reader and admits nothing before the risk start", async () => {
-		const guard = createAssignmentGuard({
+		const guard = createAssignmentRiskGuard({
 			limits: { ...LIMITS, startMs: NOW + 60_000 },
 		});
 		await expect(guard.read()).rejects.toThrow("risk_reader_missing");
@@ -122,7 +122,7 @@ describe("assignment guard (story.5046)", () => {
 	});
 
 	it("changes no stop reason for a caller that is no longer live", () => {
-		const guard = createAssignmentGuard({ limits: LIMITS });
+		const guard = createAssignmentRiskGuard({ limits: LIMITS });
 		expect(
 			guard.readingArrived(reading({ nightLossUsd: 30 }), ctx(NOW, false)),
 		).toEqual({ kind: "refuse" });

@@ -75,7 +75,7 @@ import type {
 	RetainedOrders,
 } from "@/features/trading";
 import type {
-	AssignmentGuard,
+	AssignmentRiskGuard,
 	AssignmentHaltReason,
 	AssignmentRiskReading,
 } from "@/features/assignment-guards";
@@ -278,7 +278,7 @@ export interface MarketMakerLaneDeps {
 	 * The assignment guard (story.5046): the account's loss and open-cost
 	 * stops, decided outside the algorithm. Unset = no assignment limits.
 	 */
-	readonly guard?: AssignmentGuard;
+	readonly guard?: AssignmentRiskGuard;
 	readonly logger: LoggerPort;
 	/**
 	 * The ranked selector's universe read (task.1791071081): every listed
@@ -2529,7 +2529,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	 * markets are not finished: they may quote again once the halt lifts.
 	 */
 	async function haltAll(
-		active: AssignmentGuard,
+		active: AssignmentRiskGuard,
 		reason: AssignmentHaltReason,
 		reading: AssignmentRiskReading | null,
 	): Promise<void> {

@@ -433,7 +433,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 			findLayerViolations(
 				"algorithms",
 				"lane.ts",
-				'import { createAssignmentGuard } from "@/features/assignment-guards";\nimport type { AssignmentGuard } from "@/features/assignment-guards";\nimport { type AssignmentRiskReading } from "@/features/assignment-guards";',
+				'import { createAssignmentRiskGuard } from "@/features/assignment-guards";\nimport type { AssignmentRiskGuard } from "@/features/assignment-guards";\nimport { type AssignmentRiskReading } from "@/features/assignment-guards";',
 			),
 		).toEqual(["NO_BLEED violation: @/features/assignment-guards"]);
 

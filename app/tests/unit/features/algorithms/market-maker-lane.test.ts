@@ -58,7 +58,7 @@ import {
 	type AssignmentGuardLimits,
 	type AssignmentRiskReading,
 	assignmentRiskStop,
-	createAssignmentGuard,
+	createAssignmentRiskGuard,
 	createAssignmentRiskReader,
 	guardNightStartMs,
 	measureAssignmentRisk,
@@ -1251,7 +1251,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			// story.5046: the assignment guard is built from the lane's limits.
 			...(opts.risk
 				? {
-						guard: createAssignmentGuard({
+						guard: createAssignmentRiskGuard({
 							limits: opts.risk,
 							...(opts.readRisk ? { read: opts.readRisk } : {}),
 						}),
@@ -6416,7 +6416,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			}),
 			listGameMarkets: async () => liveMarkets,
 			readConditionTokens: async () => [...tokens],
-			guard: createAssignmentGuard({
+			guard: createAssignmentRiskGuard({
 				limits: {
 					nightLossStopUsd: 30,
 					lossBudgetUsd: 100,

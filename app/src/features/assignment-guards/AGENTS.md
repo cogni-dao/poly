@@ -36,7 +36,7 @@ Loss and capital stops of one algorithm assignment (story.5046), decided above t
 
 ## Public Surface
 
-- `createAssignmentGuard()` — the halt state machine over one injected risk read.
+- `createAssignmentRiskGuard()` — the halt state machine over one injected risk read.
 - `createAssignmentRiskReader()` — one reading from the tenant ledger and Gamma marks.
 - Pure: `measureAssignmentRisk()`, `assignmentRiskStop()`, `slotCapacityUsd()`, `guardNightStartMs()`, `REFERENCE_ASSIGNMENT_GUARD_LIMITS`.
 
