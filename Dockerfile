@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 # SPDX-FileCopyrightText: 2025 Cogni-DAO
 
-# Base image – shared across stages
-FROM node:24-alpine AS base
+# Base image – shared across stages. Node 24.24 pins undici >= 7.30.0, which publishes the WebSocket
+# 101 handshake on undici:request:headers (task.1791071155); the component test asserts it.
+FROM node:24.24-alpine AS base
 WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@9.12.2 --activate
 
@@ -71,7 +72,7 @@ COPY --from=builder /app/app/src/adapters/server/db/migrations ./app/src/adapter
 CMD ["tsx", "node_modules/drizzle-kit/bin.cjs", "migrate", "--config=drizzle.config.ts"]
 
 # Runner – lean production image
-FROM node:24-alpine AS runner
+FROM node:24.24-alpine AS runner
 WORKDIR /app
 
 # Create non-root user

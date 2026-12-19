@@ -302,6 +302,19 @@ export const polyDbRetentionWalkCompletedSeconds = getOrCreateGauge(
 );
 
 // =============================================================================
+// Polymarket responses (task.1791071155): one process-level diagnostics_channel
+// subscriber (polymarket-http-diagnostics.ts) counts every Polymarket HTTP response
+// and WebSocket handshake. Closed label sets, zeroed at boot; no URL, wallet, order
+// id or body in any label. Read by poly.polymarket-http@1.
+// =============================================================================
+
+export const polyPolymarketHttpResponsesTotal = getOrCreateCounter(
+  "poly_polymarket_http_responses_total",
+  "Polymarket HTTP responses and WebSocket handshakes seen by this process, by API and status class (network = transport error)",
+  ["api", "status_class"] as const
+);
+
+// =============================================================================
 // BYO-AI Auth Metrics (alertable — critical auth path)
 // =============================================================================
 
