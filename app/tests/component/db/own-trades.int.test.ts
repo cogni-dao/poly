@@ -70,6 +70,8 @@ const ACCOUNT_B = randomUUID();
 const CONDITION_A = hex64();
 const CONDITION_B = hex64();
 const tag = randomUUID().slice(0, 8);
+/** CLOB token ids are decimal strings (poly_copy_trade_fills_active_token_identity). */
+const TOKEN_ID = `7132104567925221259462638553270691275033272857194253228963137931${Date.now()}`;
 
 /** Five trades of one order at one instant, plus one trade id two orders share. */
 const TIED_AT = new Date(NOW - 20 * MINUTE).toISOString();
@@ -103,7 +105,7 @@ const trade = (
 	overrides: Partial<OwnOrderTrade> = {},
 ): OwnOrderTrade => ({
 	tradeId,
-	tokenId: `${tag}-tok`,
+	tokenId: TOKEN_ID,
 	side: "BUY",
 	price: 0.5,
 	shares,
@@ -136,7 +138,7 @@ async function seedOrder(args: {
 			orderId,
 			status: "open",
 			mode: "live",
-			attributes: { size_usdc: 100, token_id: `${tag}-tok`, placement: "limit" },
+			attributes: { size_usdc: 100, token_id: TOKEN_ID, placement: "limit" },
 			createdAt: new Date(NOW - 60 * MINUTE),
 			updatedAt: new Date(NOW - 60 * MINUTE),
 		});
