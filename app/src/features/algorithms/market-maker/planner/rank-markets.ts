@@ -37,8 +37,8 @@
  *   - SPREADS_BELOW_MONEYLINES (v1.2) — `marketTypeScore` demotes spreads by
  *     1 so, inside one prepare start bucket and in slot-yield order, a
  *     moneyline ranks ahead of an equal-book spread. Totals score 0 (v1.1's
- *     −2 is withdrawn: full taker tapes show totals ≈ moneyline once price
- *     balance is held). It sits outside the league-prior clamp: it is a net
+ *     unproven −2 is withdrawn: on full taker tapes totals are not worse
+ *     than moneylines in the same game). It sits outside the league-prior clamp: it is a net
  *     settled-P&L term, not a gross pair margin, and stays below the spread
  *     curve's range. It reorders only: admission is unchanged, so slates with
  *     no admissible moneyline still fill.
@@ -136,10 +136,10 @@ export interface MarketRankerConfig {
 	/**
 	 * Score added by Gamma `sportsMarketType` (lowercase). Maker-side edge on
 	 * full taker tapes (1,503 resolved markets, 2026-12-05→19, event-cluster
-	 * CIs): spreads −6.3% [−11.7, −1.3] vs moneyline −2.0%; totals −2.3% is
-	 * indistinguishable from moneyline once price balance is held, and in the
-	 * same game a lopsided moneyline trails its totals. Hence spreads −1,
-	 * totals 0. Descriptive; reorders only, never gates. Evidence:
+	 * CIs, each market once): spreads −6.3% [−11.7, −1.3] vs all −2.7%; same
+	 * game moneyline minus totals −2.8 [−9.4, +3.8], so totals are not worse.
+	 * Hence spreads −1, totals 0 (v1.1's unproven −2 withdrawn). Descriptive;
+	 * reorders only, never gates. Evidence:
 	 * docs/research/maker-selection-flow-2026-12-19/.
 	 */
 	readonly marketTypeScore: Readonly<Record<string, number>>;
