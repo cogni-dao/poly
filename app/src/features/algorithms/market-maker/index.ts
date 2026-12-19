@@ -9,6 +9,21 @@
  * @public
  */
 
+export {
+	type HeldMarket,
+	type HeldMarketVerdict,
+	isMarketAdmissibleForV1,
+	MARKET_RANKER_CONFIG,
+	MARKET_RANKER_VERSION,
+	type MarketAdmissionStage,
+	type MarketRankerConfig,
+	type MarketRankInput,
+	type MarketRankRequest,
+	type MarketRankResult,
+	type RankedMarket,
+	rankMarkets,
+	scoreMarket,
+} from "../selectors";
 export { MARKET_MAKER_CONTROL } from "./control";
 export {
 	MarketMakerConfigSchema,
@@ -61,21 +76,6 @@ export {
 	type MarketMakerTokenMetadata,
 	marketMakerGameStateKey,
 } from "./planner/plan";
-export {
-	type HeldMarket,
-	type HeldMarketVerdict,
-	isMarketAdmissibleForV1,
-	MARKET_RANKER_CONFIG,
-	MARKET_RANKER_VERSION,
-	type MarketAdmissionStage,
-	type MarketRankerConfig,
-	type MarketRankInput,
-	type MarketRankRequest,
-	type MarketRankResult,
-	type RankedMarket,
-	rankMarkets,
-	scoreMarket,
-} from "./planner/rank-markets";
 export {
 	MARKET_MAKER_STALE_CHECK_VERSION,
 	staleOwnedBids,

@@ -11,6 +11,7 @@
  *   assignments or boot seeding; default is disabled until configured and
  *   enabled via `poly.account:write`.
  *   The planner lives in `features/algorithms/market-maker/planner/`, the
+ *   market ranker in `features/algorithms/selectors/market-ranker/`, the
  *   decision composition, facts feed, and lane live in
  *   `features/algorithms/market-maker/runtime/`, and the serial session
  *   lives in `features/trading/quote-session.ts`.

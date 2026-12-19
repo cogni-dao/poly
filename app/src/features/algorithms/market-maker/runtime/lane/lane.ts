@@ -70,6 +70,11 @@
  */
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
+import {
+	MARKET_RANKER_SELECTOR_ID,
+	type MarketRankResult,
+	rankMarkets,
+} from "@/features/algorithms/selectors";
 import type {
 	QuoteSessionDeps,
 	QuoteSessionHoldings,
@@ -86,7 +91,6 @@ import {
 	tickScale,
 	toTicks,
 } from "../../planner/plan";
-import { type MarketRankResult, rankMarkets } from "../../planner/rank-markets";
 import type { MarketMakerAssignment, MarketMakerInventory } from "../runtime";
 import {
 	createEntryJournal,
@@ -129,7 +133,7 @@ export type MarketMakerMarketSelector =
 	| { readonly kind: "live_soccer_then_nba" }
 	/**
 	 * task.1791071081: every live two-outcome sports market, ranked by the v0
-	 * ranker (`market-maker/rank-markets.ts`); the live slate quotes the top
+	 * ranker (the `market-ranker` selector, `selectors/market-ranker/rules/rank-markets.ts`); the live slate quotes the top
 	 * `liveSlots` (clamped by the slate ceiling); held markets keep their slots
 	 * until the final or a slot yield, and the next `paperSlots` are the paper slate's (logged; no paper lane
 	 * consumes them until task.1791071082).
@@ -2309,6 +2313,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				event: EVENT_NAMES.POLY_MARKET_MAKER_RANK,
 				phase: "entry_scan",
 				build_sha: deps.entryJournal?.buildSha,
+				selector_id:
+					selector.kind === "ranked_universe"
+						? MARKET_RANKER_SELECTOR_ID
+						: null,
 				committed_entries: [...witnesses.values()].flatMap((entry) => {
 					const at = committedAt.get(entry);
 					return at === undefined
@@ -2369,6 +2377,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_MARKET_MAKER_RANK,
+				selector_id: MARKET_RANKER_SELECTOR_ID,
 				ranker_version: result.version,
 				planner_digest: deps.plannerDigest ?? null,
 				x: maxMarkets,
