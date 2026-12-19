@@ -19,3 +19,9 @@ Question: which pre-entry market features predict a two-sided BUY-only maker's e
 - There is one binary outcome per market.
 - Fill share is assumed uniform across prints; queue position is unmodelled.
 - Each market counts equally.
+
+## Robustness (independent audit, `robustness/`)
+`rob_build.py` (and the `_n1` variant, which drops the ≥5-print filter) rebuilds the rows with each print kept and markets clustered by game slug. `rob_an.py` tests weighting (each market once vs per maker dollar), clustering and size cap. `rob_an2.py` adjusts for outcome luck by reweighting favorite-won and favorite-lost markets to the favorite odds implied at start. Results: `robustness/results.txt`.
+- Each market once, after the luck adjustment: |mid−0.5| 0.2–0.3 is −7.1% [−11.0, −3.2], pre-start flow under $1k is −4.0% [−6.9, −1.1], and balanced markets with flow are +1.3–1.8% (CI crosses 0).
+- Per maker dollar: neither balance nor flow clears zero.
+- Each market once matches the maker's economics. `sizeShares` and `marketCapUsd` give every market roughly equal exposure; per-dollar weighting lets the busiest tapes dominate.

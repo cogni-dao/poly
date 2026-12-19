@@ -1,0 +1,42 @@
+== Balance buckets: event-cluster vs game-cluster, equal-wt vs $-wt, cap 1/5/inf
+|d| 0-0.1: evtCL  +0.92 [ -2.34, +4.00] n=578 cl=511 | gameCL  +0.92 [ -2.00, +3.83] n=578 cl=477 | $wt  +3.65 [ -1.49, +8.94] n=578 cl=477 | cap1  +0.76 [ -2.21, +3.67] n=578 cl=477 | capInf  +2.31 [ -2.32, +6.90] n=578 cl=477
+|d| 0.1-0.2: evtCL  -2.82 [ -6.41, +1.19] n=376 cl=332 | gameCL  -2.82 [ -6.66, +1.03] n=376 cl=302 | $wt  -2.32 [ -6.02, +1.53] n=376 cl=302 | cap1  -2.82 [ -6.68, +0.90] n=376 cl=302 | capInf  -2.31 [ -8.12, +3.73] n=376 cl=302
+|d| 0.2-0.3: evtCL  -8.01 [-12.06, -3.97] n=305 cl=274 | gameCL  -8.01 [-11.47, -4.20] n=305 cl=242 | $wt  -2.88 [ -6.78, +0.56] n=305 cl=242 | cap1  -8.18 [-11.81, -3.86] n=305 cl=242 | capInf  -6.83 [-12.39, -1.25] n=305 cl=242
+== Flow
+<1k evtCL  -4.74 [ -7.48, -1.62] n=869 cl=659 | gameCL  -4.74 [ -7.58, -1.84] n=869 cl=541 | $wt  -0.23 [ -5.02, +5.09] n=869 cl=541 | capInf  -4.21 [ -7.95, +0.01] n=869 cl=541
+>=1k evtCL  +0.13 [ -2.43, +2.81] n=634 cl=501 | gameCL  +0.13 [ -2.45, +2.71] n=634 cl=436 | $wt  +1.43 [ -1.70, +4.52] n=634 cl=436 | capInf  +2.73 [ -1.41, +6.76] n=634 cl=436
+== Price-level control: per-print edge by maker price q, balanced vs unbalanced markets (game-clustered, $-wt)
+q 0.2-0.3: bal<.1  -8.09 [-44.40,+33.83] n=381 cl=335 | bal.1-.2 -30.24 [-55.19, +6.90] n=276 cl=237 | bal.2-.3 +27.99 [ -9.57,+67.53] n=277 cl=216
+q 0.3-0.4: bal<.1  -3.41 [-26.22,+19.99] n=479 cl=407 | bal.1-.2 -15.84 [-33.94, +5.30] n=333 cl=272 | bal.2-.3 +34.60 [ -5.67,+69.97] n=200 cl=169
+q 0.4-0.5: bal<.1  -0.86 [-12.79,+11.20] n=537 cl=449 | bal.1-.2 -21.86 [-41.04, -1.33] n=254 cl=219 | bal.2-.3  +7.90 [-15.87,+27.48] n=141 cl=131
+q 0.5-0.6: bal<.1  +6.87 [ -3.53,+17.83] n=527 cl=441 | bal.1-.2  +6.83 [ -6.39,+21.05] n=257 cl=219 | bal.2-.3  -6.16 [-21.83, +9.40] n=146 cl=133
+q 0.6-0.7: bal<.1 +10.36 [ -2.51,+22.52] n=473 cl=400 | bal.1-.2  +6.33 [ -4.27,+17.57] n=333 cl=271 | bal.2-.3 -21.11 [-36.75, -2.90] n=200 cl=167
+q 0.7-0.8: bal<.1  +3.65 [ -1.49, +8.45] n=578 cl=477 | bal.1-.2  -2.32 [ -6.03, +1.27] n=376 cl=302 | bal.2-.3  -2.88 [ -6.85, +0.80] n=305 cl=242
+== Unbalanced (|d| .2-.3): favorite leg vs underdog leg (game-cl, $-wt)
+fav leg   -9.30 [-25.82, +8.47] n=304 cl=241
+dog leg  +10.05 [-23.70,+44.66] n=299 cl=238
+== Calibration / selection: favorite win rate vs m0, kept vs all decisive closed markets with a start price
+|d| 0-0.1 kept          n= 578 implied fav 0.549 realised 0.519
+|d| 0-0.1 all decisive  n= 714 implied fav 0.548 realised 0.518
+|d| 0-0.1 decisive n<5  n= 136 implied fav 0.545 realised 0.515
+|d| 0.1-0.2 kept          n= 376 implied fav 0.652 realised 0.598
+|d| 0.1-0.2 all decisive  n= 451 implied fav 0.652 realised 0.616
+|d| 0.1-0.2 decisive n<5  n=  75 implied fav 0.649 realised 0.707
+|d| 0.2-0.3 kept          n= 305 implied fav 0.746 realised 0.616
+|d| 0.2-0.3 all decisive  n= 364 implied fav 0.747 realised 0.648
+|d| 0.2-0.3 decisive n<5  n=  59 implied fav 0.747 realised 0.814
+|d|<.1             n= 578 fav realised 0.519 vs implied 0.549 | raw  +0.92 [ -2.09, +3.73] | luck-adjusted  +1.08 [ -1.76, +3.97]
+|d|.1-.2           n= 376 fav realised 0.598 vs implied 0.652 | raw  -2.82 [ -6.74, +0.95] | luck-adjusted  -2.82 [ -6.84, +1.31]
+|d|.2-.3           n= 305 fav realised 0.616 vs implied 0.746 | raw  -8.01 [-11.70, -4.41] | luck-adjusted  -5.27 [ -8.55, -1.93]
+flow<1k            n= 869 fav realised 0.581 vs implied 0.696 | raw  -4.74 [ -7.46, -2.04] | luck-adjusted  -4.10 [ -6.54, -1.47]
+flow>=1k           n= 634 fav realised 0.579 vs implied 0.625 | raw  +0.13 [ -2.31, +2.65] | luck-adjusted  +0.60 [ -1.96, +3.21]
+bal<.15&flow>=1k   n= 410 fav realised 0.522 vs implied 0.561 | raw  +1.52 [ -1.75, +4.99] | luck-adjusted  +1.82 [ -1.53, +4.98]
+neither            n= 523 fav realised 0.604 vs implied 0.776 | raw  -5.85 [ -9.38, -1.99] | luck-adjusted  -4.16 [ -7.48, -0.98]
+== no >=5-print filter
+|d|<.1             n= 634 fav realised 0.522 vs implied 0.549 | raw  +0.29 [ -3.08, +3.79] | luck-adjusted  +0.41 [ -2.87, +3.65]
+|d|.1-.2           n= 410 fav realised 0.612 vs implied 0.652 | raw  -3.49 [ -7.63, +0.81] | luck-adjusted  -3.48 [ -7.27, +0.31]
+|d|.2-.3           n= 337 fav realised 0.644 vs implied 0.747 | raw  -8.56 [-12.78, -4.18] | luck-adjusted  -7.10 [-11.03, -3.17]
+flow<1k            n=1007 fav realised 0.605 vs implied 0.698 | raw  -4.12 [ -6.94, -0.87] | luck-adjusted  -4.00 [ -6.89, -1.14]
+flow>=1k           n= 669 fav realised 0.590 vs implied 0.628 | raw  -0.33 [ -3.08, +2.63] | luck-adjusted  +0.04 [ -2.50, +2.68]
+bal<.15&flow>=1k   n= 426 fav realised 0.523 vs implied 0.561 | raw  +0.98 [ -2.57, +4.70] | luck-adjusted  +1.28 [ -1.67, +4.76]
+neither            n= 606 fav realised 0.640 vs implied 0.780 | raw  -4.54 [ -8.50, -0.23] | luck-adjusted  -4.19 [ -7.91, -0.73]
