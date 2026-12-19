@@ -3,25 +3,27 @@
 
 /**
  * Module: `@app/(app)/dashboard/_hooks/DashboardCacheBoundary`
- * Purpose: Paints the owner's last saved dashboard reads before the first
- *   render of the cards, then keeps that saved copy current, so a reload, a
- *   revisit or a phone resume never starts from a blank page.
- * Scope: Restores and saves an allowlisted slice of the shared React Query
- *   cache. Does not fetch; every card still runs its own live query, which
- *   refreshes the restored data in the background (restored data is stale).
+ * Purpose: Paints the owner's last saved portfolio snapshot before the first
+ *   render of the snapshot cards, then keeps that saved copy current, so a
+ *   reload, a revisit or a phone resume never starts from a blank page.
+ * Scope: Restores and saves the portfolio-snapshot slice of the shared React
+ *   Query cache. Does not fetch; the live query refreshes restored data in the
+ *   background (restored data is stale).
  * Invariants:
  *   - RESTORE_BEFORE_MOUNT: children mount only after the saved record was
- *     hydrated (or RESTORE_TIMEOUT_MS passed), so cards render saved data on
- *     their first paint instead of a skeleton, and no query fires twice.
- *   - NEWER_WINS: `hydrate` never replaces a newer in-memory or server-hydrated
- *     entry with an older saved one.
- *   - PERSIST_ALLOWLIST: only account reads whose staleness is shown to the
- *     owner are saved. Algorithm controls are excluded: their ENABLED/STALLED
- *     state is time-derived and the page already server-prefetches them.
- *   - SUCCESS_ONLY: only successful reads are saved; errors and pending
- *     queries never reach storage.
+ *     hydrated (or RESTORE_TIMEOUT_MS passed), so the cards paint saved data
+ *     instead of a skeleton and no query fires twice.
+ *   - NEWER_WINS: `hydrate` never replaces a newer in-memory entry.
+ *   - SNAPSHOT_ONLY: only the portfolio snapshot is saved; every card that
+ *     renders it shows its age (`SnapshotAgeLabel`). Snapshots carrying an
+ *     `*_unavailable` warning, errors and pending reads are never saved.
+ *   - REFUSAL_PURGES: a 401/403/404 from the live read drops the in-memory
+ *     snapshot and the saved record, so a revoked or signed-out principal is
+ *     never shown the saved copy as current.
+ *   - NO_BUILD_NO_COPY: without a known build id nothing is restored or saved.
  * Side-effects: IO (IndexedDB via dashboard-cache-store)
- * Links: ../_lib/dashboard-cache-store.ts, ./useWalletDashboard.tsx
+ * Links: ../_lib/dashboard-cache-store.ts, ./useWalletDashboard.tsx,
+ *   ../_components/SnapshotAgeLabel.tsx
  * @public
  */
 
@@ -31,6 +33,7 @@ import {
 	dehydrate,
 	hydrate,
 	type Query,
+	type QueryClient,
 	type QueryKey,
 	useQueryClient,
 } from "@tanstack/react-query";
@@ -43,31 +46,47 @@ import {
 	readDashboardRecord,
 	writeDashboardRecord,
 } from "../_lib/dashboard-cache-store";
-import { MARKET_DELTAS_QUERY_KEY } from "./useMarketDeltas";
 import { WALLET_DASHBOARD_QUERY_KEY } from "./useWalletDashboard";
 
 /** Upper bound on how long a slow storage read may hold the first paint. */
 const RESTORE_TIMEOUT_MS = 300;
 /** Coalesces bursts of query successes into one storage write. */
 const PERSIST_THROTTLE_MS = 1_000;
-
-const PERSISTED_KEY_ROOTS: ReadonlySet<string> = new Set([
-	WALLET_DASHBOARD_QUERY_KEY,
-	MARKET_DELTAS_QUERY_KEY,
-	"poly-maker-activity",
-	"poly-wallet-status",
-]);
+/** Live-read statuses that mean "this principal may not see this snapshot". */
+const REFUSAL_STATUSES: ReadonlySet<number> = new Set([401, 403, 404]);
 
 export function isPersistedDashboardQueryKey(queryKey: QueryKey): boolean {
-	const root = queryKey[0];
-	return typeof root === "string" && PERSISTED_KEY_ROOTS.has(root);
+	return queryKey[0] === WALLET_DASHBOARD_QUERY_KEY;
+}
+
+/** A snapshot with an unavailable leg is served live but never saved. */
+export function isSavableSnapshot(data: unknown): boolean {
+	if (!data || typeof data !== "object") return false;
+	const warnings = (data as { warnings?: unknown }).warnings;
+	if (!Array.isArray(warnings)) return true;
+	return !warnings.some(
+		(warning) =>
+			typeof (warning as { code?: unknown })?.code === "string" &&
+			(warning as { code: string }).code.endsWith("_unavailable"),
+	);
+}
+
+export function isRefusal(error: unknown): boolean {
+	const status = (error as { status?: unknown } | null)?.status;
+	return typeof status === "number" && REFUSAL_STATUSES.has(status);
 }
 
 function shouldPersistQuery(query: Query): boolean {
 	return (
 		query.state.status === "success" &&
-		isPersistedDashboardQueryKey(query.queryKey)
+		isPersistedDashboardQueryKey(query.queryKey) &&
+		isSavableSnapshot(query.state.data)
 	);
+}
+
+function purgeSnapshot(queryClient: QueryClient, principalId: string): void {
+	void queryClient.resetQueries({ queryKey: [WALLET_DASHBOARD_QUERY_KEY] });
+	void deleteDashboardRecord(principalId);
 }
 
 export function DashboardCacheBoundary({
@@ -82,10 +101,12 @@ export function DashboardCacheBoundary({
 	children: ReactNode;
 }): ReactNode {
 	const queryClient = useQueryClient();
-	const [restored, setRestored] = useState(false);
+	const enabled = buildId !== "" && buildId !== "unknown";
+	const [restored, setRestored] = useState(!enabled);
 	const buster = dashboardCacheBuster(buildId);
 
 	useEffect(() => {
+		if (!enabled) return;
 		let cancelled = false;
 		const release = () => {
 			if (!cancelled) setRestored(true);
@@ -111,10 +132,10 @@ export function DashboardCacheBoundary({
 			cancelled = true;
 			clearTimeout(timer);
 		};
-	}, [queryClient, principalId, buster]);
+	}, [enabled, queryClient, principalId, buster]);
 
 	useEffect(() => {
-		if (!restored) return;
+		if (!enabled || !restored) return;
 		let timer: ReturnType<typeof setTimeout> | null = null;
 		const flush = () => {
 			timer = null;
@@ -133,11 +154,23 @@ export function DashboardCacheBoundary({
 		};
 		const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
 			if (
-				event.type === "updated" &&
-				event.action.type === "success" &&
-				isPersistedDashboardQueryKey(event.query.queryKey)
+				event.type !== "updated" ||
+				!isPersistedDashboardQueryKey(event.query.queryKey)
 			) {
+				return;
+			}
+			if (event.action.type === "success") {
 				schedule();
+			} else if (
+				event.action.type === "error" &&
+				isRefusal(event.action.error) &&
+				event.query.state.data !== undefined
+			) {
+				if (timer !== null) {
+					clearTimeout(timer);
+					timer = null;
+				}
+				purgeSnapshot(queryClient, principalId);
 			}
 		});
 		// A phone lock or tab switch may be the last chance to write before the
@@ -159,7 +192,7 @@ export function DashboardCacheBoundary({
 			window.removeEventListener("pagehide", flushNow);
 			flushNow();
 		};
-	}, [restored, queryClient, principalId, buster]);
+	}, [enabled, restored, queryClient, principalId, buster]);
 
 	return restored ? children : fallback;
 }

@@ -302,7 +302,9 @@ export function portfolioSnapshotServerTiming(
 ): string {
   const entries = [
     `total;dur=${totalMs.toFixed(1)}`,
-    `cache;desc=${diagnostics.comparisonPath === "cache_hit" ? "hit" : "miss"}`,
+    // "reused": this request computed nothing (a cached value or a read
+    // already in flight for the same account and interval).
+    `cache;desc=${diagnostics.comparisonPath === "cache_hit" ? "reused" : "computed"}`,
   ];
   for (const [name, key] of SERVER_TIMING_LEGS) {
     const value = diagnostics[key];

@@ -283,6 +283,7 @@ export function DashboardView({
       {/* Independent algorithm controls + live markets, positions, and maker activity.
           The boundary paints the last saved reads first, so a reload or a phone
           resume shows the dashboard at once while the live reads refresh it. */}
+      <AlgorithmControlsPanel principalId={principalId} />
       <DashboardCacheBoundary
         principalId={principalId}
         buildId={buildId}
@@ -290,7 +291,6 @@ export function DashboardView({
           <CardGridSkeleton count={4} cols={{ base: 1 }} cardHeight="h-32" />
         }
       >
-        <AlgorithmControlsPanel principalId={principalId} />
         <WalletDashboardProvider>
           <TradingWalletCard />
           <ExecutionActivityCard principalId={principalId} />

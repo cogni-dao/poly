@@ -3,7 +3,11 @@
 
 /** Admission rules for the saved dashboard copy: build, age, shape, allowlist. */
 import { describe, expect, it } from "vitest";
-import { isPersistedDashboardQueryKey } from "@/app/(app)/dashboard/_hooks/DashboardCacheBoundary";
+import {
+	isPersistedDashboardQueryKey,
+	isRefusal,
+	isSavableSnapshot,
+} from "@/app/(app)/dashboard/_hooks/DashboardCacheBoundary";
 import {
 	DASHBOARD_CACHE_MAX_AGE_MS,
 	dashboardCacheBuster,
@@ -61,7 +65,7 @@ describe("dashboard cache scope", () => {
 		expect(dashboardCacheKey("user-a")).not.toBe(dashboardCacheKey("user-b"));
 	});
 
-	it("saves wallet, market, maker and status reads but never algorithm controls", () => {
+	it("saves only the portfolio snapshot", () => {
 		expect(
 			isPersistedDashboardQueryKey(["dashboard-wallet-snapshot", "1W"]),
 		).toBe(true);
@@ -71,16 +75,30 @@ describe("dashboard cache scope", () => {
 				"aggregate",
 				"1D",
 			]),
-		).toBe(true);
-		expect(
-			isPersistedDashboardQueryKey(["poly-maker-activity", "all", 50]),
-		).toBe(true);
-		expect(isPersistedDashboardQueryKey(["poly-wallet-status"])).toBe(true);
+		).toBe(false);
+		expect(isPersistedDashboardQueryKey(["poly-wallet-status"])).toBe(false);
 		expect(
 			isPersistedDashboardQueryKey(["account-algorithms", "owner", "user-a"]),
 		).toBe(false);
-		expect(isPersistedDashboardQueryKey(["dashboard-runs", "user"])).toBe(
+	});
+
+	it("never saves a snapshot with an unavailable leg", () => {
+		expect(isSavableSnapshot({ warnings: [{ code: "orders_stale" }] })).toBe(
+			true,
+		);
+		expect(
+			isSavableSnapshot({ warnings: [{ code: "positions_unavailable" }] }),
+		).toBe(false);
+		expect(isSavableSnapshot(undefined)).toBe(false);
+	});
+
+	it("treats 401, 403 and 404 as refusals that purge the saved copy", () => {
+		for (const status of [401, 403, 404]) {
+			expect(isRefusal(Object.assign(new Error("x"), { status }))).toBe(true);
+		}
+		expect(isRefusal(Object.assign(new Error("x"), { status: 500 }))).toBe(
 			false,
 		);
+		expect(isRefusal(new Error("network"))).toBe(false);
 	});
 });

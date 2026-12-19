@@ -8,6 +8,7 @@ import { Card, CardContent } from "@/components";
 import { cn } from "@/shared/util/cn";
 import { TradesPerDayChart } from "@/features/wallet-analysis";
 import { useWalletDashboard } from "../_hooks/useWalletDashboard";
+import { SnapshotAgeLabel } from "./SnapshotAgeLabel";
 import { StaleRefetchNotice } from "./StaleRefetchNotice";
 
 export function OperatorWalletChartsRow(): ReactElement {
@@ -33,6 +34,9 @@ export function OperatorWalletChartsRow(): ReactElement {
   return (
     <Card>
       <CardContent className="px-5 py-4">
+        <div className="mb-1 flex justify-end empty:hidden">
+          <SnapshotAgeLabel />
+        </div>
         {!isLoading && isError && data ? (
           <StaleRefetchNotice className="mb-3" />
         ) : null}
