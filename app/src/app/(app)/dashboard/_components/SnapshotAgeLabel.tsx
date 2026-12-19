@@ -21,11 +21,14 @@ import { timeAgo } from "./wallet-format";
 export const SNAPSHOT_AGE_LABEL_MS = 90_000;
 
 export function SnapshotAgeLabel(): ReactElement | null {
-	const { data, isFetching, isPlaceholderData } = useWalletDashboard();
+	const { data, isFetching, isPlaceholderData, isRestored } =
+		useWalletDashboard();
 	const capturedAt = data?.capturedAt;
 	if (!capturedAt) return null;
 	const ageMs = Date.now() - Date.parse(capturedAt);
-	if (!(ageMs > SNAPSHOT_AGE_LABEL_MS || isPlaceholderData)) return null;
+	if (!(ageMs > SNAPSHOT_AGE_LABEL_MS || isPlaceholderData || isRestored)) {
+		return null;
+	}
 	return (
 		<span
 			className="text-muted-foreground text-xs"

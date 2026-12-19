@@ -39,6 +39,9 @@ import { DASHBOARD_CACHE_MAX_AGE_MS } from "../_lib/dashboard-cache-store";
 
 export const WALLET_DASHBOARD_QUERY_KEY = "dashboard-wallet-snapshot";
 
+/** Page-load time: a snapshot received before it came from the saved copy. */
+const SESSION_STARTED_AT_MS = Date.now();
+
 export function invalidateWalletDashboardSnapshot(
   queryClient: Pick<QueryClient, "invalidateQueries">
 ): Promise<void> {
@@ -56,6 +59,8 @@ type WalletDashboardContextValue = {
   isFetching: boolean;
   /** `data` belongs to the previously selected interval while the new one loads. */
   isPlaceholderData: boolean;
+  /** `data` was restored from the saved copy and no live read replaced it yet. */
+  isRestored: boolean;
   interval: PolyWalletOverviewInterval;
   setInterval: (interval: PolyWalletOverviewInterval) => void;
 };
@@ -88,6 +93,10 @@ export function WalletDashboardProvider({
       isError: query.isError,
       isFetching: query.isFetching,
       isPlaceholderData: query.isPlaceholderData,
+      isRestored:
+        query.data !== undefined &&
+        query.dataUpdatedAt > 0 &&
+        query.dataUpdatedAt < SESSION_STARTED_AT_MS,
       interval,
       setInterval,
     }),
@@ -97,6 +106,7 @@ export function WalletDashboardProvider({
       query.isError,
       query.isFetching,
       query.isPlaceholderData,
+      query.dataUpdatedAt,
       interval,
     ]
   );

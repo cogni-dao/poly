@@ -40,6 +40,7 @@ import {
 import { type ReactNode, useEffect, useState } from "react";
 import { isRetainableSnapshot } from "@/features/wallet-analysis/portfolio-snapshot-transient";
 import {
+	DASHBOARD_CACHE_MAX_AGE_MS,
 	dashboardCacheBuster,
 	deleteDashboardRecord,
 	deleteOtherPrincipalRecords,
@@ -73,6 +74,7 @@ function shouldPersistQuery(query: Query): boolean {
 	return (
 		query.state.status === "success" &&
 		isPersistedDashboardQueryKey(query.queryKey) &&
+		Date.now() - query.state.dataUpdatedAt < DASHBOARD_CACHE_MAX_AGE_MS &&
 		isSavableSnapshot(query.state.data)
 	);
 }
@@ -162,14 +164,20 @@ export function DashboardCacheBoundary({
 				schedule();
 			} else if (
 				event.action.type === "error" &&
-				isRefusal(event.action.error) &&
-				event.query.state.data !== undefined
+				isRefusal(event.action.error)
 			) {
 				if (timer !== null) {
 					clearTimeout(timer);
 					timer = null;
 				}
-				purgeSnapshot(queryClient, principalId);
+				// Reset only while a snapshot is shown: resetting an empty query
+				// refetches into the same refusal and would loop.
+				const shown = queryClient
+					.getQueryCache()
+					.findAll({ queryKey: [WALLET_DASHBOARD_QUERY_KEY] })
+					.some((query) => query.state.data !== undefined);
+				if (shown) purgeSnapshot(queryClient, principalId);
+				else void deleteDashboardRecord(principalId);
 			}
 		});
 		// A phone lock or tab switch may be the last chance to write before the

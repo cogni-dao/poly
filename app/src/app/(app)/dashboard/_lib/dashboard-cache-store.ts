@@ -83,8 +83,21 @@ function openDb(): Promise<IDBDatabase> {
 				request.result.createObjectStore(STORE_NAME);
 			}
 		};
-		request.onsuccess = () => resolve(request.result);
+		request.onsuccess = () => {
+			const db = request.result;
+			// iOS Safari closes IndexedDB connections of backgrounded pages; the
+			// next read or write after a resume must reopen instead of failing.
+			db.onclose = () => {
+				dbPromise = null;
+			};
+			db.onversionchange = () => {
+				db.close();
+				dbPromise = null;
+			};
+			resolve(db);
+		};
 		request.onerror = () => reject(request.error);
+		request.onblocked = () => reject(new Error("indexedDB open blocked"));
 	});
 	dbPromise.catch(() => {
 		dbPromise = null;
@@ -99,8 +112,17 @@ function run<T>(
 	return openDb().then(
 		(db) =>
 			new Promise<T>((resolve, reject) => {
-				const tx = db.transaction(STORE_NAME, mode);
-				const request = op(tx.objectStore(STORE_NAME));
+				let request: IDBRequest<T>;
+				try {
+					request = op(
+						db.transaction(STORE_NAME, mode).objectStore(STORE_NAME),
+					);
+				} catch (error) {
+					// A closed connection throws here; drop it so the next call reopens.
+					dbPromise = null;
+					reject(error);
+					return;
+				}
 				request.onsuccess = () => resolve(request.result);
 				request.onerror = () => reject(request.error);
 			}),
