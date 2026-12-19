@@ -26,8 +26,9 @@ export interface MakerEntryScope {
 	readonly plannerDigest: string;
 }
 
-/** False means the control or prior state refused this transition. */
+/** `stale` means the in-process `current()` refused before any SQL ran (bug.5218).
+ * False means the control or prior state refused this transition in SQL. */
 export type WriteMakerEntry = (
 	entry: MakerEntry,
 	current: () => boolean,
-) => Promise<"written" | "unchanged" | false>;
+) => Promise<"written" | "unchanged" | "stale" | false>;

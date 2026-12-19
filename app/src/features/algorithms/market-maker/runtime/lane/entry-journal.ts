@@ -86,7 +86,7 @@ export function createEntryJournal(
 			if (!valid()) return false;
 			try {
 				const result = await deps.write(entry, valid);
-				if (result) {
+				if (result === "written" || result === "unchanged") {
 					log.info(
 						{ ...fields, phase: "entry_persisted", result },
 						"maker entry committed",
@@ -94,7 +94,13 @@ export function createEntryJournal(
 					return true;
 				}
 				log.warn(
-					{ ...fields, phase: "entry_refused" },
+					{
+						...fields,
+						phase: "entry_refused",
+						// bug.5218 — stale_control: the in-process current() check refused
+						// before SQL; sql_refused: the guarded upsert wrote nothing.
+						refusal: result === "stale" ? "stale_control" : "sql_refused",
+					},
 					"maker entry no longer current",
 				);
 				return false;

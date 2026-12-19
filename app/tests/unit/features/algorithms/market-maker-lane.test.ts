@@ -61,7 +61,7 @@ import {
 	selectLiveNbaMoneyline,
 	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
-import type { MakerEntry } from "@/ports";
+import type { MakerEntry, WriteMakerEntry } from "@/ports";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
 const gamma = JSON.parse(
@@ -1114,6 +1114,8 @@ describe("market-maker slate (task.1791071066)", () => {
 		stopRejects?: ReadonlySet<string>;
 		onStop?: (id: string) => Promise<void>;
 		startLive?: boolean;
+		/** bug.5218: a delayed journal write and a control fence the test can age. */
+		journal?: { write: WriteMakerEntry; controlFresh: { value: boolean } };
 		risk?: MarketMakerRiskLimits;
 		readRisk?: () => Promise<MarketMakerRiskReading>;
 		/** bug.5202: each job's ownership read; unset = the job has none (unknown). */
@@ -1132,6 +1134,10 @@ describe("market-maker slate (task.1791071066)", () => {
 		const lines: Array<Record<string, unknown>> = [];
 		const callbacks = new Map<string, () => void>();
 		const fences: Array<() => boolean> = [];
+		const batches: Array<{
+			allowsDispatch: () => boolean;
+			committed?: Promise<boolean>;
+		}> = [];
 		let controlEpoch = 0;
 		const scenario = {
 			nullGame: false,
@@ -1194,11 +1200,15 @@ describe("market-maker slate (task.1791071066)", () => {
 			},
 		};
 		const lane = startMarketMakerLane({
-			...(opts.restored
+			...(opts.restored || opts.journal
 				? {
-						restoreEntries: Array.isArray(opts.restored)
-							? opts.restored
-							: [opts.restored],
+						...(opts.restored
+							? {
+									restoreEntries: Array.isArray(opts.restored)
+										? opts.restored
+										: [opts.restored],
+								}
+							: {}),
 						entryJournal: {
 							revision: () => 1,
 							buildSha: "build",
@@ -1209,7 +1219,7 @@ describe("market-maker slate (task.1791071066)", () => {
 								configHash: "policy",
 								plannerDigest: "planner",
 							},
-							write: async () => "written" as const,
+							write: opts.journal?.write ?? (async () => "written" as const),
 						},
 					}
 				: {}),
@@ -1313,8 +1323,10 @@ describe("market-maker slate (task.1791071066)", () => {
 			},
 			startJob: (assignment, _facts, initialBatch) => {
 				started.push(assignment.conditionId);
-				if (initialBatch)
+				if (initialBatch) {
+					batches.push(initialBatch);
 					fences.push(() => required(initialBatch).allowsDispatch());
+				}
 				const readHoldings = opts.holdings;
 				return {
 					state: () => (scenario.jobStopped ? "stopped" : "resting"),
@@ -1332,7 +1344,8 @@ describe("market-maker slate (task.1791071066)", () => {
 			captureExecution: () => {
 				if (scenario.captureNull) return null;
 				const captured = controlEpoch;
-				return () => captured === controlEpoch;
+				return () =>
+					captured === controlEpoch && (opts.journal?.controlFresh.value ?? true);
 			},
 			logger: capture,
 			now: () => nowRef.ms,
@@ -1394,6 +1407,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			transitionOnly,
 			control,
 			fences,
+			batches,
 			candidates,
 			scenario,
 			poll,
@@ -1446,6 +1460,41 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop();
 		},
 	);
+
+	it("writes the entering entry on a stale control read; dispatch stays refused (bug.5218)", async () => {
+		const controlFresh = { value: true };
+		const written: string[] = [];
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const h = slateLane({
+			maxMarkets: 1,
+			live: games.slice(0, 1),
+			journal: {
+				controlFresh,
+				write: async (entry, current) => {
+					// Armed rows write at once; the entering row queues behind the
+					// shared read connection, as at a kickoff.
+					if (entry.phase === "entering") await gate;
+					if (!current()) return "stale";
+					written.push(entry.phase);
+					return "written";
+				},
+			},
+		});
+		await h.prepare();
+		await h.transition();
+		const batch = required(h.batches[0]);
+		// The control read ages past 5 s after admission, before the write resolves.
+		controlFresh.value = false;
+		release();
+		await tick();
+		expect(written).toContain("entering");
+		await expect(batch.committed).resolves.toBe(true);
+		expect(batch.allowsDispatch()).toBe(false);
+		await h.lane.stop();
+	});
 
 	it.each(["armed", "active", "entering", "spent", "wrong event"] as const)(
 		"rechecks a restored %s game before allowing execution",

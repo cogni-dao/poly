@@ -16,7 +16,7 @@ export function makerEntryWriter(
 			await tx.execute(
 				sql`select set_config('statement_timeout','2500ms',true),set_config('lock_timeout','250ms',true)`,
 			);
-			if (!current()) return false;
+			if (!current()) return "stale";
 			const admission = e.phase === "entering" || e.phase === "active";
 			const spent = admission || e.phase === "spent" ? e.expiresAtMs : null;
 			const [result] = await tx.execute(sql`

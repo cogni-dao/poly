@@ -1820,21 +1820,24 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			enteredAtMs: observedAtMs,
 		};
 		if (entering) witnesses.set(conditionId, entering);
-		const permitted = () =>
+		// bug.5218 — the journal write gate needs no fresh control read: the SQL
+		// locks the control row FOR SHARE with desired_enabled=1 and the matching
+		// revision. Dispatch and onAccepted keep the 5 s fence via `permitted`.
+		const writable = () =>
 			live() &&
 			executionEnabled &&
 			riskClear &&
-			control() &&
 			witnesses.get(conditionId) === entering;
+		const permitted = () => writable() && control();
 		const initialBatch = {
 			...(entering && journal && deps.entryJournal
 				? {
 						sessionId: firstSessionId(deps.entryJournal.scope, entering),
-						committed: journal.record(entering, permitted),
+						committed: journal.record(entering, writable),
 						onAccepted: async () => {
 							if (!permitted()) return false;
 							const active = { ...entering, phase: "active" as const };
-							if (!(await journal.record(active, permitted)) || !permitted()) {
+							if (!(await journal.record(active, writable)) || !permitted()) {
 								if (witnesses.get(conditionId) === entering)
 									revoke(conditionId, "spent");
 								return false;
