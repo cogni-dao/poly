@@ -736,15 +736,9 @@ function MakerPolicyEditor({
 		const candidate = {
 			market,
 			config: {
-				...(policy.config.observationSlots !== undefined
-					? { observationSlots: policy.config.observationSlots }
-					: {}),
-				...(policy.config.lookaheadMs !== undefined
-					? { lookaheadMs: policy.config.lookaheadMs }
-					: {}),
-				...(policy.config.firstEntryWindowMs !== undefined
-					? { firstEntryWindowMs: policy.config.firstEntryWindowMs }
-					: {}),
+				// Keep every saved key the form does not edit (engineVersion and the
+				// v1 keys); the form fields below override only what they show.
+				...policy.config,
 				pairSum: Number.parseFloat(pairSum),
 				levels: 1 as const,
 				sizeShares: Number.parseFloat(sizeShares),
