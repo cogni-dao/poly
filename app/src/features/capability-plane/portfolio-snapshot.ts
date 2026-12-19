@@ -250,6 +250,7 @@ export function portfolioSnapshotExtra(
     originReadMs: diagnostics?.originReadMs ?? null,
     activityReadMs: diagnostics?.activityReadMs ?? null,
     pnlReadMs: diagnostics?.pnlReadMs ?? null,
+    makerStatsReadMs: diagnostics?.makerStatsReadMs ?? null,
     comparisonReadPath: diagnostics?.comparisonPath ?? "unknown",
     comparisonIdentityMs: diagnostics?.comparisonIdentityMs ?? null,
     comparisonBundleTotalMs: diagnostics?.comparisonBundleTotalMs ?? null,
@@ -270,6 +271,48 @@ export function portfolioSnapshotExtra(
       diagnostics?.fallbackTargetFailureClass ?? null,
     degraded,
   };
+}
+
+/** Leg timings published as `Server-Timing` metric names. */
+const SERVER_TIMING_LEGS = [
+  ["balance", "balanceReadMs"],
+  ["order", "orderReadMs"],
+  ["economic", "economicProjectionMs"],
+  ["economicMeta", "economicMetadataMs"],
+  ["origin", "originReadMs"],
+  ["activity", "activityReadMs"],
+  ["pnl", "pnlReadMs"],
+  ["makerStats", "makerStatsReadMs"],
+  ["comparisonIdentity", "comparisonIdentityMs"],
+  ["comparisonBundle", "comparisonBundleTotalMs"],
+  ["comparisonFallbackMarket", "comparisonFallbackMarketMs"],
+] as const satisfies ReadonlyArray<
+  readonly [string, keyof WalletDashboardReadDiagnostics]
+>;
+
+/**
+ * `Server-Timing` value for one snapshot read: total wall time, the cache
+ * path, and each timed leg the read actually ran. Durations only — no account
+ * or wallet fact — so it is safe on the owner and the delegated transport, and
+ * it makes the slow leg visible from any client without a Loki read.
+ */
+export function portfolioSnapshotServerTiming(
+  totalMs: number,
+  diagnostics: WalletDashboardReadDiagnostics
+): string {
+  const entries = [
+    `total;dur=${totalMs.toFixed(1)}`,
+    // "reused": this request computed nothing (a cached value or a read
+    // already in flight for the same account and interval).
+    `cache;desc=${diagnostics.comparisonPath === "cache_hit" ? "reused" : "computed"}`,
+  ];
+  for (const [name, key] of SERVER_TIMING_LEGS) {
+    const value = diagnostics[key];
+    if (typeof value === "number" && Number.isFinite(value)) {
+      entries.push(`${name};dur=${value.toFixed(1)}`);
+    }
+  }
+  return entries.join(", ");
 }
 
 /** `<name>Status` / `Source` / `AgeMs` / `Complete`, the shape Loki already has. */

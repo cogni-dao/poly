@@ -50,6 +50,8 @@ type AccountReadRouteBinding<TOperation extends AccountReadOperation> = {
     input: z.infer<TOperation["input"]> | null;
     data: z.infer<TOperation["output"]> | null;
   }) => Record<string, unknown>;
+  /** Extra headers for a 200 response, read after the handler ran. */
+  okHeaders?: () => Record<string, string>;
 };
 
 type AccountReadRouteConfig<TOperation extends AccountReadOperation> = {
@@ -117,6 +119,7 @@ export function accountReadGetHandler<TOperation extends AccountReadOperation>(
       case "ok":
         return NextResponse.json(outcome.data, {
           status: ACCOUNT_READ_HTTP_STATUS.ok,
+          ...(binding.okHeaders ? { headers: binding.okHeaders() } : {}),
         });
       case "unavailable":
         return NextResponse.json(

@@ -15,7 +15,9 @@ export async function fetchWalletDashboard(
     { credentials: "include", cache: "no-store" }
   );
   if (!response.ok) {
-    throw new Error(`wallet dashboard failed: ${response.status}`);
+    throw Object.assign(new Error(`wallet dashboard failed: ${response.status}`), {
+      status: response.status,
+    });
   }
   return PolyAccountPortfolioSnapshotOutputSchema.parse(await response.json());
 }

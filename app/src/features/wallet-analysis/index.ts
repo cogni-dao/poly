@@ -10,6 +10,10 @@
  */
 
 export { useWalletAnalysis } from "./client/use-wallet-analysis";
+export {
+  isRetainableSnapshot,
+  PORTFOLIO_SNAPSHOT_TRANSIENT_FAILURE_CODES,
+} from "./portfolio-snapshot-transient";
 export { BalanceBar } from "./components/BalanceBar";
 export { BalanceOverTimeChart } from "./components/BalanceOverTimeChart";
 export { CopyWalletButton } from "./components/CopyWalletButton";

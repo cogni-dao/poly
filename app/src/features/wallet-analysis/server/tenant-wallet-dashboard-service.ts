@@ -84,6 +84,7 @@ export type WalletDashboardReadDiagnostics = ComparisonReadDiagnostics & Economi
   originReadMs?: number;
   activityReadMs?: number;
   pnlReadMs?: number;
+  makerStatsReadMs?: number;
   comparisonIdentityMs?: number;
   comparisonBundleTotalMs?: number;
   comparisonFallbackMarketMs?: number;
@@ -680,7 +681,7 @@ export async function readTenantWalletDashboardIn(
           .flatMap((group) => group.lines.map((line) => line.conditionId)),
       ]
     : [];
-  const makerStatsRead = await optionalRead(db, async (savepoint) => {
+  const makerStatsRead = await timedOptionalRead(db, input.diagnostics, "makerStatsReadMs", async (savepoint) => {
     const slateConditionIds = await readMakerSlateConditionIds(
       savepoint,
       input.billingAccountId,
@@ -1218,7 +1219,13 @@ async function optionalRead<T>(
 async function timedOptionalRead<T>(
   db: Db,
   diagnostics: WalletDashboardReadDiagnostics | undefined,
-  key: "balanceReadMs" | "orderReadMs" | "originReadMs" | "activityReadMs" | "pnlReadMs",
+  key:
+    | "balanceReadMs"
+    | "orderReadMs"
+    | "originReadMs"
+    | "activityReadMs"
+    | "pnlReadMs"
+    | "makerStatsReadMs",
   read: (savepoint: Db) => Promise<T>
 ): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
   const startedAt = performance.now();

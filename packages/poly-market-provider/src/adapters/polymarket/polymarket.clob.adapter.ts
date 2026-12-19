@@ -269,11 +269,24 @@ const ORDER_TRADES_END_CURSOR = "LTE=";
 export class FillAccountingPendingError extends Error {
 	readonly code = "fill_accounting_pending" as const;
 
+	/**
+	 * bug.5167 — venue-reported cumulative matched shares for this exact order,
+	 * present only after the quantity validated finite and positive. A floor on
+	 * exposure, never settlement: consideration still needs authenticated trades.
+	 */
+	readonly matchedShares?: number;
+	/** bug.5167 — the order's own validated limit price (BUY cost bound). */
+	readonly limitPrice?: number;
+
 	constructor(
 		readonly orderId: string,
 		message: string,
+		hints?: { matchedShares?: number; limitPrice?: number },
 	) {
 		super(message);
+		if (hints?.matchedShares !== undefined)
+			this.matchedShares = hints.matchedShares;
+		if (hints?.limitPrice !== undefined) this.limitPrice = hints.limitPrice;
 		this.name = "FillAccountingPendingError";
 	}
 }
@@ -2045,6 +2058,13 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			return mapOpenOrderToReceipt(open);
 		}
 
+		const limit = Number(open.price);
+		const hints = {
+			matchedShares,
+			...(Number.isFinite(limit) && limit > 0 && limit < 1
+				? { limitPrice: limit }
+				: {}),
+		};
 		const tradeIds = [
 			...new Set(
 				(open.associate_trades ?? []).filter(
@@ -2057,6 +2077,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			throw new FillAccountingPendingError(
 				open.id,
 				`PolymarketClobAdapter.getOrder: matched order ${open.id} has no associated trades`,
+				hints,
 			);
 		}
 
@@ -2095,6 +2116,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			throw new FillAccountingPendingError(
 				open.id,
 				`PolymarketClobAdapter.getOrder: incomplete associated trade IDs for ${open.id} (expected=${tradeIds.length}, observed=${tradesById.size})`,
+				hints,
 			);
 		}
 		const trades = tradeIds.map((tradeId) => tradesById.get(tradeId) as Trade);
@@ -2107,6 +2129,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			throw new FillAccountingPendingError(
 				open.id,
 				`PolymarketClobAdapter.getOrder: incomplete realized trades for ${open.id} (matched=${matchedShares}, observed=${realized?.totalShares ?? 0})`,
+				hints,
 			);
 		}
 		return mapOpenOrderToReceipt(open, realized);

@@ -17,7 +17,8 @@ const { useQuery } = vi.hoisted(() => ({
   })),
 }));
 
-vi.mock("@tanstack/react-query", () => ({ useQuery }));
+const keepPreviousData = vi.hoisted(() => (previous: unknown) => previous);
+vi.mock("@tanstack/react-query", () => ({ useQuery, keepPreviousData }));
 vi.mock("@/app/(app)/dashboard/_api/fetchWalletDashboard", () => ({
   fetchWalletDashboard: vi.fn(),
 }));
@@ -50,6 +51,8 @@ describe("WalletDashboardProvider", () => {
       queryKey: [WALLET_DASHBOARD_QUERY_KEY, "1W"],
       refetchInterval: 30_000,
       staleTime: 15_000,
+      // NEVER_BLANK_ON_INTERVAL: a 1D/1W/1M switch keeps the last snapshot.
+      placeholderData: keepPreviousData,
     });
     for (const name of ["wallet", "charts", "execution"]) {
       expect(screen.getByText(`${name}:11111111-1111-4111-8111-111111111111:2026-10-03T12:00:00.000Z`)).toBeInTheDocument();

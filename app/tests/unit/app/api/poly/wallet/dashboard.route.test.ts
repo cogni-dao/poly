@@ -59,6 +59,7 @@ vi.mock("@/features/capability-plane", () => ({
   portfolioSnapshotExtra: (...args: unknown[]) => extra(...args),
   portfolioSnapshotAccountReadHandler: (...args: unknown[]) =>
     ownerHandler(...args),
+  portfolioSnapshotServerTiming: () => "total;dur=1.0, cache;desc=computed",
 }));
 vi.mock("@/shared/env/server-env", () => ({
   serverEnv: () => ({ APP_BUILD_SHA: "sha-123" }),
@@ -162,6 +163,10 @@ describe("GET /api/v1/poly/wallet/dashboard — outcome rendering", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("X-Wallet-Snapshot-Id")).toBe(SNAPSHOT_ID);
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    // TIMED_READS: the slow leg is visible from any client (bug.5076).
+    expect(response.headers.get("Server-Timing")).toBe(
+      "total;dur=1.0, cache;desc=computed"
+    );
     expect(response.headers.get("X-Request-Id")).toBe("request-123");
     expect(await response.json()).toEqual({
       snapshotId: SNAPSHOT_ID,
