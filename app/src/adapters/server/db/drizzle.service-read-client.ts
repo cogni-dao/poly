@@ -40,6 +40,7 @@ import {
 import {
   createServiceReadHandle,
   inspectServiceReadGeneration,
+  readRoleStatementTimeoutMs,
   type ServiceReadHandle,
   terminateServiceReadGeneration,
 } from "./service-read-handle";
@@ -62,12 +63,18 @@ export function getServiceReadHandle(): ServiceReadHandle {
     const logger = makeLogger({ nodeId: getNodeId() });
     return createServiceReadHandle({
       bootId: newBootId(),
-      connect: (applicationName, instrument) =>
+      connect: (applicationName, instrument, settings) =>
         createServiceReadDbClient(env.DATABASE_SERVICE_URL, {
           max: budget.readMax,
           applicationName,
           instrument,
+          ...(settings.statementTimeoutMs !== undefined
+            ? { sessionStatementTimeoutMs: settings.statementTimeoutMs }
+            : {}),
         }),
+      // Same role on the service pool: its session default IS the role default.
+      resolveRoleStatementTimeoutMs: () =>
+        readRoleStatementTimeoutMs(getServiceDb()),
       onGeneration: (generation, applicationName) =>
         logServicePoolConfigured(
           "service_read",

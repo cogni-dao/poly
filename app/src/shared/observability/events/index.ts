@@ -24,6 +24,8 @@ export const EVENT_NAMES = {
 	// bug.5200: the service-read watchdog found a stalled generation (its pg_stat_activity rows), then recycled it.
 	DB_SERVICE_READ_STALLED: "adapter.db_service_read.stalled",
 	DB_SERVICE_READ_RECYCLED: "adapter.db_service_read.recycled",
+	// bug.5200: a retired generation's terminate missed its budget and was retried.
+	DB_SERVICE_READ_TERMINATE_RETRIED: "adapter.db_service_read.terminate_retried",
 	// task.1791071082: the leader keeps its one app connection open while a quote session runs (start, stop, ping failure).
 	DB_POOL_KEEP_WARM: "adapter.db_pool.keep_warm",
 	// Node AI sandbox (story.0090): the push-token env provider warning and the cleanup tick.

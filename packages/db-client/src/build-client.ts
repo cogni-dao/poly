@@ -72,6 +72,11 @@ export interface BuildClientOptions {
   /** Optional native limits for an action-owned client; existing pools keep defaults. */
   connectTimeoutSeconds?: number;
   statementTimeoutMs?: number;
+  /**
+   * Connection `statement_timeout` only (no lock or idle-in-transaction timeouts). The
+   * service-read pool sets min(10 s, role default) here (bug.5200).
+   */
+  sessionStatementTimeoutMs?: number;
 }
 
 /**
@@ -98,6 +103,10 @@ export function buildClient(
         lock_timeout: options.statementTimeoutMs,
         idle_in_transaction_session_timeout: options.statementTimeoutMs,
       } : {}),
+      ...(options.statementTimeoutMs === undefined &&
+      options.sessionStatementTimeoutMs !== undefined
+        ? { statement_timeout: options.sessionStatementTimeoutMs }
+        : {}),
     },
   });
   const client = instrument ? instrument(raw) : raw;

@@ -53,6 +53,8 @@ interface FakeGeneration {
   applicationName: string;
   queries: FakeQuery[];
   begins: Array<{ resolve(v: unknown): void; reject(e: unknown): void }>;
+  txQueries: FakeQuery[];
+  settings: { statementTimeoutMs?: number };
   end: ReturnType<typeof vi.fn>;
 }
 
@@ -62,12 +64,15 @@ function setup(overrides: Partial<ServiceReadHandleOptions> = {}) {
   const events: Array<Record<string, unknown>> = [];
   const connect: ServiceReadHandleOptions["connect"] = (
     applicationName,
-    instrument: InstrumentClient
+    instrument: InstrumentClient,
+    settings
   ) => {
     const gen: FakeGeneration = {
       applicationName,
       queries: [],
       begins: [],
+      txQueries: [],
+      settings,
       end: vi.fn(async () => {
         calls.push(`end:${applicationName}`);
       }),
@@ -87,9 +92,16 @@ function setup(overrides: Partial<ServiceReadHandleOptions> = {}) {
           gen.queries.push(q);
           return q;
         },
-        begin: () =>
+        // Runs the scope with its own tx sql, like postgres.js begin().
+        begin: (fn: (tx: unknown) => unknown) =>
           new Promise((resolve, reject) => {
             gen.begins.push({ resolve, reject });
+            const tx = (strings: TemplateStringsArray) => {
+              const q = FakeQuery.make(strings.join("?"));
+              gen.txQueries.push(q);
+              return q;
+            };
+            Promise.resolve(fn(tx)).then(resolve, reject);
           }),
         end: gen.end,
         options: { connection: { application_name: applicationName } },
@@ -201,7 +213,7 @@ describe("service-read handle (bug.5200)", () => {
     const read = handle.db.$client`select 1`;
     const tx = (
       handle.db as unknown as { transaction(fn: () => Promise<unknown>): Promise<unknown> }
-    ).transaction(async () => 1);
+    ).transaction(() => new Promise(() => {}));
     const readOutcome = read.then(
       () => "resolved",
       (err: unknown) => err
@@ -305,8 +317,8 @@ describe("service-read handle (bug.5200)", () => {
     expect(handle.generation()).toBe(1);
   });
 
-  it("infers a timeout from a read pending past the pool's 10 s cap", async () => {
-    const { handle } = setup();
+  it("infers a timeout from a read silent past the resolved connection statement_timeout plus margin", async () => {
+    const { handle } = setup({ resolveRoleStatementTimeoutMs: async () => 0 });
     const read = handle.db.$client`select 1`;
     const outcome = read.then(
       () => "resolved",
@@ -358,5 +370,154 @@ describe("service-read handle (bug.5200)", () => {
     const { handle } = setup({ bootId: "mj1a2b3c4d5e6f" });
     expect(Buffer.byteLength(handle.applicationName())).toBeLessThanOrEqual(63);
     expect(handle.applicationName()).toMatch(/^cogni_service_read:mj1a2b3c4d5e6f:1$/);
+  });
+  it("counts a 57014 that drizzle wrapped as cause inside db.transaction as progress", async () => {
+    const { handle, generations } = setup();
+    const tx = handle.db as unknown as {
+      transaction(fn: () => Promise<unknown>): Promise<unknown>;
+    };
+    for (let i = 0; i < 16; i++) {
+      // drizzle 0.44: DrizzleQueryError("Failed query: ...") with the PostgresError as cause.
+      const wrapped = Object.assign(new Error("Failed query: select 1"), {
+        cause: pgError("57014"),
+      });
+      void tx
+        .transaction(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+          throw wrapped;
+        })
+        .catch(() => {});
+      await vi.advanceTimersByTimeAsync(2_500);
+      noteServiceReadTimeout(handle.db);
+      await flush();
+    }
+    expect(handle.generation()).toBe(1);
+    expect(generations).toHaveLength(1);
+  });
+
+  it("never recycles a healthy transaction whose statements keep completing for over 15 s", async () => {
+    const { handle, generations } = setup({
+      resolveRoleStatementTimeoutMs: async () => 0,
+    });
+    const statements = 8;
+    const tx = (
+      handle.db as unknown as {
+        transaction(fn: (tx: unknown) => Promise<unknown>): Promise<unknown>;
+      }
+    ).transaction(async (sql) => {
+      const run = sql as (s: TemplateStringsArray) => Promise<unknown>;
+      for (let i = 0; i < statements; i++) await run`select pg_sleep(2.5)`;
+      return "committed";
+    });
+    const outcome = tx.then(
+      (v) => v,
+      (err: unknown) => err
+    );
+    for (let i = 0; i < statements; i++) {
+      await vi.advanceTimersByTimeAsync(2_500);
+      // A short caller deadline elsewhere keeps expiring meanwhile.
+      noteServiceReadTimeout(handle.db);
+      generations[0]?.txQueries[i]?.resolve([]);
+      await flush();
+    }
+    // 20 s in one transaction, every statement answered.
+    await expect(outcome).resolves.toBe("committed");
+    expect(handle.generation()).toBe(1);
+  });
+
+  it("does not count capacity (53300/53000/53400) or class 08 errors as progress", async () => {
+    const { handle, generations } = setup();
+    const codes = ["53300", "08006", "53000", "08001", "53400", "53300", "08003"];
+    for (const [i, code] of codes.entries()) {
+      void handle.db.$client`select 1`.then(
+        () => {},
+        () => {}
+      );
+      await vi.advanceTimersByTimeAsync(2_500);
+      noteServiceReadTimeout(handle.db);
+      generations[0]?.queries[i]?.reject(pgError(code));
+      await flush();
+    }
+    expect(handle.generation()).toBe(2);
+  });
+
+  it("sets the read connection statement_timeout to min(10 s, role default), 10 s when the role has none", async () => {
+    for (const [roleMs, expected] of [
+      [2_000, 2_000],
+      [0, 10_000],
+      [30_000, 10_000],
+    ] as const) {
+      const { handle, generations } = setup({
+        resolveRoleStatementTimeoutMs: async () => roleMs,
+      });
+      void handle.db.$client`select 1`.then(
+        () => {},
+        () => {}
+      );
+      await flush();
+      // Generation 1 opened before the role default resolved: the role default applies.
+      expect(generations[0]?.settings).toEqual({});
+      await handle.recycle("test");
+      void handle.db.$client`select 1`.then(
+        () => {},
+        () => {}
+      );
+      expect(generations[1]?.settings).toEqual({ statementTimeoutMs: expected });
+      await handle.close();
+    }
+  });
+
+  it("never infers a timeout before the role default resolves", async () => {
+    const { handle } = setup({
+      resolveRoleStatementTimeoutMs: () => new Promise<number>(() => {}),
+    });
+    void handle.db.$client`select 1`.then(
+      () => {},
+      () => {}
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(handle.generation()).toBe(1);
+  });
+
+  it("retries a missed terminate with backoff until it frees the old generation's slot", async () => {
+    const terminate = vi
+      .fn<(name: string) => Promise<number>>()
+      .mockImplementationOnce(() => new Promise<number>(() => {}))
+      .mockImplementationOnce(() => Promise.reject(pgError("57014")))
+      .mockResolvedValue(1);
+    const { handle, events } = setup({ terminateGeneration: terminate });
+    void handle.db.$client`select 1`.then(
+      () => {},
+      () => {}
+    );
+    await flush();
+    const recycling = handle.recycle("test");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(recycling).resolves.toMatchObject({
+      terminateError: "terminate_timeout",
+    });
+    expect(handle.unterminatedGenerations()).toEqual([
+      "cogni_service_read:boot1:1",
+    ]);
+
+    await vi.advanceTimersByTimeAsync(1_000); // retry 1 fails
+    expect(terminate).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(terminate).toHaveBeenCalledTimes(2); // backoff doubled to 2 s
+    await vi.advanceTimersByTimeAsync(1); // retry 2 frees the slot
+    expect(terminate).toHaveBeenCalledTimes(3);
+    expect(terminate.mock.calls.every(([name]) => name === "cogni_service_read:boot1:1")).toBe(
+      true
+    );
+    expect(handle.unterminatedGenerations()).toEqual([]);
+    const retries = events.filter(
+      (e) => e.event === "adapter.db_service_read.terminate_retried"
+    );
+    expect(retries).toMatchObject([
+      { generation: 1, attempt: 1, terminated: 0 },
+      { generation: 1, attempt: 2, terminated: 1, terminate_error: null },
+    ]);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(terminate).toHaveBeenCalledTimes(3);
   });
 });

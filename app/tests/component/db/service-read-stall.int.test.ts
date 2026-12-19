@@ -38,6 +38,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   createServiceReadHandle,
   inspectServiceReadGeneration,
+  readRoleStatementTimeoutMs,
   type ServiceReadHandle,
   terminateServiceReadGeneration,
 } from "@/adapters/server/db/service-read-handle";
@@ -231,12 +232,16 @@ describe("service-read pool recovers from a blackholed socket (bug.5200)", () =>
     const events: Array<Record<string, unknown>> = [];
     handle = createServiceReadHandle({
       bootId: `t${Date.now().toString(36)}`,
-      connect: (applicationName, instrument) =>
+      connect: (applicationName, instrument, settings) =>
         createServiceReadDbClient(roleUrl("127.0.0.1", proxy.port), {
           max: 1,
           applicationName,
           instrument,
+          ...(settings.statementTimeoutMs !== undefined
+            ? { sessionStatementTimeoutMs: settings.statementTimeoutMs }
+            : {}),
         }),
+      resolveRoleStatementTimeoutMs: () => readRoleStatementTimeoutMs(serviceDb),
       inspectGeneration: (name) => inspectServiceReadGeneration(serviceDb, name),
       terminateGeneration: (name) => terminateServiceReadGeneration(serviceDb, name),
       log: {
@@ -343,5 +348,8 @@ describe("service-read pool recovers from a blackholed socket (bug.5200)", () =>
       JOIN pg_stat_ssl s USING (pid) WHERE a.usename = ${ROLE}
         AND starts_with(a.application_name, 'cogni_service_read:')`;
     expect(live).toEqual([{ application_name: handle.applicationName(), ssl: true }]);
+    // The role has no default here, so the fresh generation carries the 10 s cap.
+    const [timeout] = await readDb.$client`SHOW statement_timeout`;
+    expect(timeout?.statement_timeout).toBe("10s");
   }, 60_000);
 });

@@ -93,7 +93,12 @@ export function createServiceReadDbClient(
   return buildClient(
     connectionString,
     applicationName,
-    { max: options.max ?? DEFAULT_READ_POOL_MAX },
+    {
+      max: options.max ?? DEFAULT_READ_POOL_MAX,
+      ...(options.sessionStatementTimeoutMs !== undefined
+        ? { sessionStatementTimeoutMs: options.sessionStatementTimeoutMs }
+        : {}),
+    },
     options.instrument
   );
 }
