@@ -16,7 +16,7 @@
  *   - NEWER_WINS: `hydrate` never replaces a newer in-memory entry.
  *   - SNAPSHOT_ONLY: only the portfolio snapshot is saved; every card that
  *     renders it shows its age (`SnapshotAgeLabel`). Snapshots carrying an
- *     `*_unavailable` warning, errors and pending reads are never saved.
+ *     transient-failure warning (the server cache's list), errors and pending reads are never saved.
  *   - REFUSAL_PURGES: a 401/403/404 from the live read drops the in-memory
  *     snapshot and the saved record, so a revoked or signed-out principal is
  *     never shown the saved copy as current.
@@ -38,6 +38,7 @@ import {
 	useQueryClient,
 } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useState } from "react";
+import { isRetainableSnapshot } from "@/features/wallet-analysis/portfolio-snapshot-transient";
 import {
 	dashboardCacheBuster,
 	deleteDashboardRecord,
@@ -59,17 +60,9 @@ export function isPersistedDashboardQueryKey(queryKey: QueryKey): boolean {
 	return queryKey[0] === WALLET_DASHBOARD_QUERY_KEY;
 }
 
-/** A snapshot with an unavailable leg is served live but never saved. */
-export function isSavableSnapshot(data: unknown): boolean {
-	if (!data || typeof data !== "object") return false;
-	const warnings = (data as { warnings?: unknown }).warnings;
-	if (!Array.isArray(warnings)) return true;
-	return !warnings.some(
-		(warning) =>
-			typeof (warning as { code?: unknown })?.code === "string" &&
-			(warning as { code: string }).code.endsWith("_unavailable"),
-	);
-}
+/** The server cache's own rule: a snapshot with a transient failure is never kept. */
+export const isSavableSnapshot = (data: unknown): boolean =>
+	data !== undefined && data !== null && isRetainableSnapshot(data);
 
 export function isRefusal(error: unknown): boolean {
 	const status = (error as { status?: unknown } | null)?.status;

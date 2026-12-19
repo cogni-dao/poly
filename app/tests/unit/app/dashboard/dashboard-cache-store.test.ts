@@ -86,6 +86,10 @@ describe("dashboard cache scope", () => {
 		expect(isSavableSnapshot({ warnings: [{ code: "orders_stale" }] })).toBe(
 			true,
 		);
+		// Chronic on the production CEO account; must not block saving.
+		expect(
+			isSavableSnapshot({ warnings: [{ code: "wallet_total_unavailable" }] }),
+		).toBe(true);
 		expect(
 			isSavableSnapshot({ warnings: [{ code: "positions_unavailable" }] }),
 		).toBe(false);
