@@ -32,6 +32,7 @@ You are the **thin router** for Cogni's Poly node (`cogni-dao/poly`). Do **not**
 | Account controls (`account:read`, `poly.account:write`), Privy wallets, CTF approvals | [`poly-auth-wallets`](../poly-auth-wallets/SKILL.md) |
 | Polymarket CLOB wire semantics, Data-API ground truth, `fill_id` | [`poly-market-data`](../poly-market-data/SKILL.md) |
 | Legacy copy-mirror loops, fills/decisions reconciliation, deprecation cleanup | [`poly-copy-trading`](../poly-copy-trading/SKILL.md) |
+| Coordinating the shared candidate-a lane | [`candidate-a-throughput`](../candidate-a-throughput/SKILL.md) |
 | Pre-merge candidate-a validation, placement proofs, structured logs/metrics | [`validate-candidate`](../validate-candidate/SKILL.md), [`poly-test-expert`](../poly-test-expert/SKILL.md), [`observability`](../observability/SKILL.md) |
 | Test layering, Temporal schedules/workflows, node delivery lifecycle | [`test-expert`](../test-expert/SKILL.md), [`temporal-expert`](../temporal-expert/SKILL.md), [`contribute-to-cogni`](../contribute-to-cogni/SKILL.md) |
 | Updating durable hub knowledge or fixing tripped guidance | [`contribute-knowledge-to-cogni`](../contribute-knowledge-to-cogni/SKILL.md), [`knowledge-syntropy-expert`](../knowledge-syntropy-expert/SKILL.md) |
@@ -40,5 +41,5 @@ You are the **thin router** for Cogni's Poly node (`cogni-dao/poly`). Do **not**
 
 - **Node vs operator boundary:** Node code owns `app/`, `packages/`, `sidecars/`, `graphs/`, `.github/`, `.cogni/`. The operator owns deploy overlays, OpenBao secret values, DNS, and Argo. Never add plaintext secrets or run `kubectl set env`.
 - **Trading safety:** Never use raw PKs in production paths (Privy HSM only); never skip `INSERT_BEFORE_PLACE`; respect `app/src/features/algorithms/` plugin boundaries (`poly-algorithm-plugin-layout`).
-- **Local first, serialized `candidate-a`:** Iterate locally on `pnpm dev:stack` first. Treat `https://poly-test.cognidao.org` (`candidate-a`) as a single-build shared lane—verify `/version.buildSha` and feature Loki events via `validate-candidate`.
+- **Local first, serialized `candidate-a`:** Iterate locally on `pnpm dev:stack` first. Treat `https://poly-test.cognidao.org` (`candidate-a`) as a single-build shared lane coordinated per `candidate-a-throughput`. Verify `/version.buildSha` and feature Loki events via `validate-candidate`.
 - **No repo status bloat:** Record work status on Poly work items and durable lessons on the Knowledge Hub—never add dated status cards or copied hub specs to skill markdown.
