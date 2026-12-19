@@ -1,0 +1,2 @@
+(a) hedge every fill at once: take -144.97 vs actual -34.57 -> diff -110.39 on 6308 shares
+(b) opening shares with an ask revealed after t+5s only: n 2746 sh, take -75.38 vs wait -48.72 -> diff -26.66 (-0.97c/sh)

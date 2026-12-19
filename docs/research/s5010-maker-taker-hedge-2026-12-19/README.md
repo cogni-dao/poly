@@ -16,3 +16,5 @@ FIFO per market splits fills into opening shares (add unmatched) and closing sha
 ## Run
 
 From an empty data dir: `pull.py 0x41a7…f296 7 fills.json`, `gamma.py fills.json mk.json`, `pnl.py fills.json mk.json pm.json`, `fees_tapes.py`, `s5010.py`. Raw pulls are not committed.
+
+Robustness, not pre-registered: `s5010_robust.py` → `robustness-results.txt` (hedge every fill; post-fill asks only).
