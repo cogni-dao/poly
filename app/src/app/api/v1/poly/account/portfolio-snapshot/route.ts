@@ -35,6 +35,7 @@ import {
   PORTFOLIO_SNAPSHOT_TERMINAL_EVENT,
   portfolioSnapshotAccountReadHandler,
   portfolioSnapshotExtra,
+  portfolioSnapshotServerTiming,
   type WalletDashboardReadDiagnostics,
 } from "@/features/capability-plane";
 import { serverEnv } from "@/shared/env/server-env";
@@ -58,7 +59,14 @@ export const GET = wrapRouteHandlerWithLogging(
       const diagnostics: WalletDashboardReadDiagnostics = {
         comparisonPath: "cache_hit",
       };
+      const startedAt = performance.now();
       return {
+        okHeaders: () => ({
+          "Server-Timing": portfolioSnapshotServerTiming(
+            performance.now() - startedAt,
+            diagnostics
+          ),
+        }),
         handler: portfolioSnapshotAccountReadHandler({
           adapterConfigured: isPolyTraderWalletConfigured(),
           environment: serverEnv().DEPLOY_ENVIRONMENT,

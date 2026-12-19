@@ -67,6 +67,10 @@ import {
 } from "../_hooks/useWalletDashboard";
 import { StaleRefetchNotice } from "./StaleRefetchNotice";
 import { TradingWalletBalanceBar } from "./TradingWalletBalanceBar";
+import { timeAgo } from "./wallet-format";
+
+/** A snapshot older than this is labelled with its age in the card header. */
+const SNAPSHOT_AGE_LABEL_MS = 90_000;
 
 function formatDecimal(n: number | null, fractionDigits: number): string {
   if (n === null) return "—";
@@ -108,7 +112,19 @@ export function TradingWalletCard(): ReactElement {
   const queryClient = useQueryClient();
   const dashboard = useWalletDashboard();
   const data = dashboard.data?.overview;
-  const { interval, setInterval, isLoading, isError } = dashboard;
+  const {
+    interval,
+    setInterval,
+    isLoading,
+    isError,
+    isFetching,
+    isPlaceholderData,
+  } = dashboard;
+  const capturedAt = dashboard.data?.capturedAt;
+  const snapshotAgeMs = capturedAt ? Date.now() - Date.parse(capturedAt) : 0;
+  const showSnapshotAge =
+    capturedAt !== undefined &&
+    (snapshotAgeMs > SNAPSHOT_AGE_LABEL_MS || isPlaceholderData);
   const { data: statusData } = useQuery({
     queryKey: ["poly-wallet-status"],
     queryFn: fetchWalletStatus,
@@ -162,6 +178,17 @@ export function TradingWalletCard(): ReactElement {
             Trading Wallet
           </CardTitle>
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            {showSnapshotAge && capturedAt ? (
+              <span
+                className="text-muted-foreground"
+                role="status"
+                title={`Saved snapshot captured ${capturedAt}`}
+              >
+                {isFetching
+                  ? `as of ${timeAgo(capturedAt)} · updating`
+                  : `as of ${timeAgo(capturedAt)}`}
+              </span>
+            ) : null}
             {hasPartialWarning ? (
               <span
                 className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground"
@@ -266,11 +293,19 @@ export function TradingWalletCard(): ReactElement {
               </p>
             ) : null}
             {!pnlHistoryUnavailable ? (
-              <WalletProfitLossCard
-                history={data.pnlHistory}
-                interval={interval}
-                source={data.account_kind === "paper" ? "paper" : "polymarket"}
-              />
+              <div
+                aria-busy={isPlaceholderData}
+                className={cn(
+                  "transition-opacity",
+                  isPlaceholderData && "opacity-50"
+                )}
+              >
+                <WalletProfitLossCard
+                  history={data.pnlHistory}
+                  interval={dashboard.data?.interval ?? interval}
+                  source={data.account_kind === "paper" ? "paper" : "polymarket"}
+                />
+              </div>
             ) : null}
           </div>
         )}

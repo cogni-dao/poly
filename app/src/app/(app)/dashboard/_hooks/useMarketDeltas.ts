@@ -7,7 +7,12 @@ import type {
 	PolyMarketDeltasSort,
 	PolyWalletOverviewInterval,
 } from "@cogni/poly-node-contracts";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import {
+	keepPreviousData,
+	useInfiniteQuery,
+	useQuery,
+} from "@tanstack/react-query";
+import { DASHBOARD_CACHE_MAX_AGE_MS } from "../_lib/dashboard-cache-store";
 import {
 	fetchMarketDeltas,
 	MARKET_DELTAS_PAGE_SIZE,
@@ -30,8 +35,10 @@ export function useMarketDeltasAggregate(interval: PolyWalletOverviewInterval) {
 				limit: 0,
 				includeAggregate: true,
 			}),
+		// An interval switch keeps the previous histogram on screen.
+		placeholderData: keepPreviousData,
 		staleTime: 60_000,
-		gcTime: 5 * 60_000,
+		gcTime: DASHBOARD_CACHE_MAX_AGE_MS,
 		retry: 1,
 	});
 }
@@ -54,8 +61,9 @@ export function useMarketDeltas(
 				includeAggregate: false,
 			}),
 		getNextPageParam: (lastPage) => lastPage.next_cursor ?? undefined,
+		placeholderData: keepPreviousData,
 		staleTime: 60_000,
-		gcTime: 5 * 60_000,
+		gcTime: DASHBOARD_CACHE_MAX_AGE_MS,
 		retry: 1,
 	});
 	return { aggregate, rows };

@@ -5,6 +5,7 @@
 
 import type { ReactElement } from "react";
 import { Card, CardContent } from "@/components";
+import { cn } from "@/shared/util/cn";
 import { TradesPerDayChart } from "@/features/wallet-analysis";
 import { useWalletDashboard } from "../_hooks/useWalletDashboard";
 import { StaleRefetchNotice } from "./StaleRefetchNotice";
@@ -12,7 +13,7 @@ import { StaleRefetchNotice } from "./StaleRefetchNotice";
 export function OperatorWalletChartsRow(): ReactElement {
   const dashboard = useWalletDashboard();
   const data = dashboard.data?.execution;
-  const { isLoading, isError } = dashboard;
+  const { isLoading, isError, isPlaceholderData } = dashboard;
 
   const tradeActivity = data?.tradeActivity;
   const activityBuckets = (tradeActivity?.buckets ?? []).map((point) => ({
@@ -65,11 +66,16 @@ export function OperatorWalletChartsRow(): ReactElement {
             No trade history yet.
           </div>
         ) : (
-          <TradesPerDayChart
-            daily={activityBuckets}
-            bucketUnit={tradeActivity?.bucketUnit}
-            isLoading={isLoading}
-          />
+          <div
+            aria-busy={isPlaceholderData}
+            className={cn("transition-opacity", isPlaceholderData && "opacity-50")}
+          >
+            <TradesPerDayChart
+              daily={activityBuckets}
+              bucketUnit={tradeActivity?.bucketUnit}
+              isLoading={isLoading}
+            />
+          </div>
         )}
       </CardContent>
     </Card>
