@@ -676,6 +676,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			attempts: number;
 		}
 	>();
+	/**
+	 * Settlements abandoned without a resolved receipt (retry budget spent, or no
+	 * trade-history fallback). The reconciler may still promote their fill later,
+	 * so the session counts them as owned for its lifetime and is never yielded
+	 * as idle (bug.5202 review wia-e822fc01).
+	 */
+	let abandonedSettlements = 0;
 	/** The last frame decision row (written or in flight): one row per plan. */
 	let lastFrameRow: { signature: string; correlationId: string } | null = null;
 	const scheduleInterval = deps.setInterval ?? globalThis.setInterval;
@@ -1300,6 +1307,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (stopping) return;
 			if (entry.attempts >= 10) {
 				pendingSettlements.delete(key);
+				abandonedSettlements += 1;
 				log.warn(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1343,6 +1351,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						entry.kind = "not_found_live";
 					} else {
 						pendingSettlements.delete(key);
+						abandonedSettlements += 1;
 						continue;
 					}
 				}
@@ -2946,7 +2955,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			state,
 			ownedOrders: owned.length,
 			placingOrders: placing,
-			unsettledOrders: pendingSettlements.size,
+			unsettledOrders: pendingSettlements.size + abandonedSettlements,
 			recentFills: fills.size,
 			lastDecision,
 		}),

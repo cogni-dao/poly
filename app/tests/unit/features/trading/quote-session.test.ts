@@ -2973,6 +2973,48 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		}
 	});
 
+	it("bug.5202: a settlement dropped after its retry budget still counts as owned", async () => {
+		let call = 0;
+		const plans = [
+			decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+			decision({
+				signature: "s2",
+				orders: [],
+				cancellations: [{ orderId: "ord-1", tokenId: A, reason: "replace" }],
+			}),
+		];
+		const h = harness({
+			executionMode: "live",
+			decide: () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision,
+			cancelOutcomes: {
+				"ord-1": {
+					status: "not_canceled",
+					reason: "order can't be found - already canceled or matched",
+				},
+			},
+			getOrder: async () => {
+				throw Object.assign(new Error("clob matched trade pending"), {
+					code: "fill_accounting_pending",
+				});
+			},
+		});
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.session.holdings().unsettledOrders).toBe(1);
+		for (let i = 0; i < 12; i += 1) {
+			h.fireTimer();
+			await flush();
+			await h.session.idle();
+		}
+		expect(
+			h.lines.some((line) => line.phase === "pending_settlement_dropped"),
+		).toBe(true);
+		expect(h.session.holdings().ownedOrders).toBe(0);
+		expect(h.session.holdings().unsettledOrders).toBe(1);
+		await h.session.stop();
+	});
+
 	it("keeps session alive on not_canceled FillAccountingPendingError and settles filled on tick", async () => {
 		let call = 0;
 		let readCount = 0;
