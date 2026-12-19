@@ -1,0 +1,11 @@
+spike.5010 lit check (2026-12-19): when should a MM send market orders
+VERIFIED: Guilbaud&Pham QF13(1):79-94 arXiv1106.5040 (MO region T grows w/ gamma, aggressive unwind near T; IR 2.117 vs 1.999 no-MO)
+VERIFIED: Barzykin,Bergault,Gueant MathFin33(1):41-79 2023 arXiv2106.06974 (pure internalization band; hedge outside; wider band w/ bigger franchise)
+VERIFIED: Cartea&Jaimungal QF15(8):1279-91 2015 (MOs keep inventory on schedule)
+PARTIAL: CJR Buy low sell high SIAM JFM 5 2014 DOI 10.1137/130911196 (ORA; SIAM 403) - LO-only strategy; reprint SIAM Review 60(3) 2018
+VERIFIED: Gueant Optimal market making AMF24(2):112-154 2017 arXiv1605.01862 - quotes only, no MOs
+VERIFIED: Feil&Nendel arXiv2607.17991 - quotes only; no MOs (cites GP13, BBG23 as MO/hedge extensions)
+VERIFIED: Dalen arXiv2510.15205 - no MO/taker rule; "quote where you can hedge", unhedged variance caps
+VERIFIED: Kampakis,Sun,Firoozye arXiv2612.15568 - Polymarket taker strategies -14..-53% net; passive maker +11.9% @$10 cap, -4.9% @$20
+VERIFIED: Burgi,Deng,Whelan CEPR DP20631 - Kalshi makers out-earn takers
+UNVERIFIED: CJP 2015 book ch10 section on MM with MOs (Cambridge 403); ch8 = "Optimal execution with limit and market orders" per secondary listing
