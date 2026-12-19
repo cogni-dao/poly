@@ -820,6 +820,10 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 					policyname: "poly_position_gap_runs_select",
 				},
 				{
+					tablename: "poly_twin_version_states",
+					policyname: "poly_twin_version_states_read",
+				},
+				{
 					tablename: "poly_wallet_balance_snapshots",
 					policyname: "poly_wallet_balance_snapshots_delegated_select",
 				},

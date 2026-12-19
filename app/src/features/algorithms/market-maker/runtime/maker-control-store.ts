@@ -14,6 +14,8 @@ export type MakerControlObservation = {
 	observedRevision: number;
 	leaderEpoch: number;
 	buildSha: string;
+	/** task.1791071152: the planner digest of the code this leader runs. */
+	plannerDigest: string;
 	stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
 	observedAt: Date;
 };
@@ -169,10 +171,10 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			observation: MakerControlObservation,
 		) {
 			const observedAtIso = observation.observedAt.toISOString();
-			await db.execute(sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, leader_epoch, build_sha, stop_status, observed_at)
-        select billing_account_id, environment, algorithm_id, revision, ${observation.leaderEpoch}, ${observation.buildSha}, ${observation.stopStatus}, ${observedAtIso}::timestamptz
+			await db.execute(sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, leader_epoch, build_sha, planner_digest, stop_status, observed_at)
+        select billing_account_id, environment, algorithm_id, revision, ${observation.leaderEpoch}, ${observation.buildSha}, ${observation.plannerDigest}, ${observation.stopStatus}, ${observedAtIso}::timestamptz
         from poly_algorithm_controls where billing_account_id = ${key.billingAccountId} and environment = ${key.environment} and algorithm_id = ${key.algorithmId} and revision = ${observation.observedRevision}
-        on conflict (billing_account_id, environment, algorithm_id) do update set observed_revision = excluded.observed_revision, leader_epoch = excluded.leader_epoch, build_sha = excluded.build_sha, stop_status = excluded.stop_status, observed_at = excluded.observed_at
+        on conflict (billing_account_id, environment, algorithm_id) do update set observed_revision = excluded.observed_revision, leader_epoch = excluded.leader_epoch, build_sha = excluded.build_sha, planner_digest = excluded.planner_digest, stop_status = excluded.stop_status, observed_at = excluded.observed_at
         where poly_algorithm_observations.observed_revision <= excluded.observed_revision and poly_algorithm_observations.observed_at <= excluded.observed_at`);
 		},
 		async setObservationSlate(

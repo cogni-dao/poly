@@ -16,7 +16,7 @@ CREATE TABLE "poly_order_trades" (
 	"algorithm_id" text,
 	"config_hash" text,
 	"correlation_id" text,
-	CONSTRAINT "poly_order_trades_billing_account_id_venue_trade_id_order_id_pk" PRIMARY KEY("billing_account_id","venue_trade_id","order_id")
+	CONSTRAINT "poly_order_trades_billing_account_id_order_id_venue_trade_id_pk" PRIMARY KEY("billing_account_id","order_id","venue_trade_id")
 );
 --> statement-breakpoint
 CREATE INDEX "poly_order_trades_account_time_idx" ON "poly_order_trades" USING btree ("billing_account_id","match_time","venue_trade_id");--> statement-breakpoint

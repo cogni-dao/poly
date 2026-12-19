@@ -246,6 +246,11 @@ export const EVENT_NAMES = {
 	POLY_MAKER_QUANT_BREACH: "poly.maker_quant.breach",
 	POLY_MAKER_QUANT_TELEMETRY_FLUSH_FAILED:
 		"poly.maker_quant_telemetry.flush_failed",
+	// task.1791071152 (hub atom production-twin): the public stamp read, one line per follower
+	// tick (plan, journal state, refusal) and one line per follower command.
+	POLY_MAKER_TWIN_SOURCE_COMPLETE: "feature.poly_maker.twin_source.complete",
+	POLY_MAKER_TWIN_FOLLOW_TICK: "poly.maker_twin.follow_tick",
+	POLY_MAKER_TWIN_FOLLOW_COMMAND: "poly.maker_twin.follow_command",
 	// task.1791071087 (maker-ledger-lane decision 0): one line per maker ledger operation — `op`,
 	// `outcome`, `ledger_ms`, and per pool `<pool>_db_wall_ms` / `<pool>_db_wait_ms` /
 	// `<pool>_db_exec_ms` (pool = app | trading | service), so a before/after read names the

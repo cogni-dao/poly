@@ -1,5 +1,5 @@
 {
-  "id": "ec6f867a-e416-4ab8-a811-60ccb285faa6",
+  "id": "e409d9e7-7623-48e1-a73d-d3fd2e030918",
   "prevId": "bece1121-f8e8-404f-8b89-0dd5241ec788",
   "version": "7",
   "dialect": "postgresql",
@@ -5371,6 +5371,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "planner_digest": {
+          "name": "planner_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "stop_status": {
           "name": "stop_status",
           "type": "text",
@@ -7246,158 +7252,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.poly_order_trades": {
-      "name": "poly_order_trades",
-      "schema": "",
-      "columns": {
-        "billing_account_id": {
-          "name": "billing_account_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_by_user_id": {
-          "name": "created_by_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "venue_trade_id": {
-          "name": "venue_trade_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "order_id": {
-          "name": "order_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "condition_id": {
-          "name": "condition_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "token_id": {
-          "name": "token_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "side": {
-          "name": "side",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "price": {
-          "name": "price",
-          "type": "numeric(20, 8)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "shares": {
-          "name": "shares",
-          "type": "numeric(20, 8)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "fee_rate_bps": {
-          "name": "fee_rate_bps",
-          "type": "numeric(12, 4)",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "fee_usdc": {
-          "name": "fee_usdc",
-          "type": "numeric(20, 8)",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "venue_fill_role": {
-          "name": "venue_fill_role",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "match_time": {
-          "name": "match_time",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "tx_hash": {
-          "name": "tx_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "algorithm_id": {
-          "name": "algorithm_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "config_hash": {
-          "name": "config_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "correlation_id": {
-          "name": "correlation_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "poly_order_trades_account_time_idx": {
-          "name": "poly_order_trades_account_time_idx",
-          "columns": [
-            {
-              "expression": "billing_account_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "match_time",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "venue_trade_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {
-        "poly_order_trades_billing_account_id_venue_trade_id_order_id_pk": {
-          "name": "poly_order_trades_billing_account_id_venue_trade_id_order_id_pk",
-          "columns": [
-            "billing_account_id",
-            "venue_trade_id",
-            "order_id"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.poly_retention_hour_cursors": {
       "name": "poly_retention_hour_cursors",
       "schema": "",
@@ -7435,6 +7289,112 @@
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": true
+    },
+    "public.poly_twin_version_states": {
+      "name": "poly_twin_version_states",
+      "schema": "",
+      "columns": {
+        "billing_account_id": {
+          "name": "billing_account_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "environment": {
+          "name": "environment",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "algorithm_id": {
+          "name": "algorithm_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "started_at": {
+          "name": "started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "last_seen_at": {
+          "name": "last_seen_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reason": {
+          "name": "reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source_revision": {
+          "name": "source_revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source_key": {
+          "name": "source_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source_policy_hash": {
+          "name": "source_policy_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "twin_revision": {
+          "name": "twin_revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "twin_key": {
+          "name": "twin_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "twin_policy_hash": {
+          "name": "twin_policy_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {
+        "poly_twin_version_states_billing_account_id_environment_algorithm_id_started_at_pk": {
+          "name": "poly_twin_version_states_billing_account_id_environment_algorithm_id_started_at_pk",
+          "columns": [
+            "billing_account_id",
+            "environment",
+            "algorithm_id",
+            "started_at"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "poly_twin_version_states_state_check": {
+          "name": "poly_twin_version_states_state_check",
+          "value": "\"poly_twin_version_states\".\"state\" IN ('match','skew','unknown','source_off')"
+        }
+      },
+      "isRLSEnabled": false
     },
     "public.identity_events": {
       "name": "identity_events",

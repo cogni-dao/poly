@@ -43,7 +43,8 @@ const OUTPUTS = {
 	fills_count: { unit: "fills", display: "volume" },
 	taker_order_count: { unit: "orders", display: "volume" },
 } as const;
-type Output = keyof typeof OUTPUTS;
+export type AlgorithmNetPnlOutput = keyof typeof OUTPUTS;
+type Output = AlgorithmNetPnlOutput;
 
 export const AlgorithmNetPnlParamsSchema = z.strictObject({
 	algorithm_id: PolyAlgorithmFamilyIdSchema,
@@ -79,9 +80,25 @@ type Refusal = {
 };
 
 /** Pure: the refusal for one output, or null when the output has a value. */
+/** The aggregate fields the refusal reads; the published twin stamp carries the same subset. */
+export type AlgorithmNetPnlRefusalInput = {
+	readonly modes: readonly string[];
+	readonly orders?: { readonly unproven: number };
+	readonly settled: Pick<
+		PolyAccountAlgorithmNetPnlResponse["settled"],
+		| "markets"
+		| "net_pnl_usdc"
+		| "lookback_complete"
+		| "fill_size_unknown"
+		| "unknown_fee_fills"
+		| "net_short_tokens"
+		| "outcome_conflicts"
+	>;
+};
+
 export function algorithmNetPnlRefusal(
 	output: Output,
-	a: PolyAccountAlgorithmNetPnlResponse,
+	a: AlgorithmNetPnlRefusalInput,
 ): Refusal | null {
 	const s = a.settled;
 	const incomplete = (detail: string): Refusal => ({
@@ -90,6 +107,7 @@ export function algorithmNetPnlRefusal(
 	});
 	if (a.modes.length > 1) return incomplete("mixed_modes");
 	if (output === "taker_order_count") {
+		if (!a.orders) return incomplete("orders_unavailable");
 		return a.orders.unproven > 0
 			? incomplete(`order_placement_unproven:${a.orders.unproven}`)
 			: null;

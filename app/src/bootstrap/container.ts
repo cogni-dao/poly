@@ -70,6 +70,7 @@ import {
 import { numberToPpm } from "@cogni/operator-wallet";
 import { PrivyOperatorWalletAdapter } from "@cogni/operator-wallet/adapters/privy";
 import { noopMetrics as noopMetricsForExecutor } from "@cogni/poly-market-provider";
+import { polyAccountWriteAlgorithmsOperation } from "@cogni/poly-node-contracts";
 import type { ScheduleControlPort } from "@cogni/scheduler-core";
 import type { ScheduleRunReader } from "@cogni/scheduling";
 import { PostgresScheduleRunReader } from "@cogni/scheduling/adapters/postgres";
@@ -158,7 +159,10 @@ import {
 	createGoalMetricTools,
 	createGoalProgressReader,
 } from "@/bootstrap/capabilities/goal-metrics";
-import { createNodeAiMarketDeltaReader } from "@/bootstrap/capabilities/market-delta-node-ai-reader";
+import {
+	createNodeAiMarketDeltaReader,
+	NODE_AI_PRINCIPAL_ID,
+} from "@/bootstrap/capabilities/market-delta-node-ai-reader";
 import {
 	createMetricsCapability,
 	derivePrometheusQueryUrl,
@@ -170,6 +174,10 @@ import {
 import { createRepoCapability } from "@/bootstrap/capabilities/repo";
 import { createSandboxShellCapability } from "@/bootstrap/capabilities/sandbox-workspace";
 import { createScheduleCapability } from "@/bootstrap/capabilities/schedule";
+import {
+	createTwinHostedDeltaCalculator,
+	createTwinVersionSkewCalculator,
+} from "@/bootstrap/capabilities/twin-calculators";
 import {
 	createGithubReadVcsCapability,
 	stubVcsCapability,
@@ -224,10 +232,19 @@ import {
 	startMetricsSyncOnBoot,
 } from "@/bootstrap/startup-reconcile";
 import { createStreamRedisClient } from "@/bootstrap/stream-redis-client";
+import { twinFollowBindingFor } from "@/bootstrap/twin/bindings";
+import {
+	createNodeAiTwinJournalReader,
+	createTwinJournalWriter,
+} from "@/bootstrap/twin/journal";
+import { createNodeAiMakerReads } from "@/bootstrap/twin/node-ai-maker-reads";
+import { fetchTwinStamp } from "@/bootstrap/twin/stamp-fetch";
 import {
 	type CopyTradeTargetSource,
 	dbTargetSource,
 } from "@/features/algorithms/copy-trade/runtime";
+import { executeAccountWrite } from "@/features/capability-plane";
+import { createAlgorithmApplyHandler } from "@/features/capability-plane/algorithm-control-handler";
 import {
 	createDecisionBatchWriter,
 	createOrderLedger,
@@ -515,6 +532,8 @@ let _pnlDigestBackfillStop: (() => void) | null = null;
 let _feeProvenanceReconcilerStop: (() => void) | null = null;
 // Database storage telemetry sampler (task.1791071027). Catalog reads only.
 let _dbStorageTelemetryStop: (() => void) | null = null;
+// Production twin follower (task.1791071152). Preview and candidate-a only.
+let _makerTwinFollowStop: (() => void) | null = null;
 
 // task.5016 — job-runner leader election. All background-job starts flow
 // through ONE seam (`startBackgroundJobs` inside createContainer), wrapped by
@@ -689,6 +708,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_dbStorageTelemetryStop = null;
+	}
+	if (_makerTwinFollowStop) {
+		try {
+			_makerTwinFollowStop();
+		} catch {
+			// Best-effort.
+		}
+		_makerTwinFollowStop = null;
 	}
 }
 
@@ -2970,6 +2997,89 @@ function createContainer(): Container {
 			}
 		})();
 
+		// task.1791071152 — the production twin follower: every 60 s the leader reads the named
+		// source's public stamp, keeps the named paper twin on its policy as node-ai, and
+		// journals match/skew. Only environments with a named twin start it (never production).
+		const twinFollowBinding = twinFollowBindingFor(env.DEPLOY_ENVIRONMENT);
+		if (twinFollowBinding && env.DEPLOY_ENVIRONMENT) {
+			const twinEnvironment = env.DEPLOY_ENVIRONMENT;
+			void (async () => {
+				try {
+					const { startMakerTwinFollowJob } = await import(
+						"@/bootstrap/jobs/maker-twin-follow.job"
+					);
+					const reads = createNodeAiMakerReads({
+						db: getAppDb,
+						log,
+						environment: twinEnvironment,
+						buildSha: env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA,
+						resolveVenue: (id) => executionVenueResolver(id),
+					});
+					const twinApplyHandler = createAlgorithmApplyHandler(twinEnvironment);
+					const twinFollowStop = startMakerTwinFollowJob({
+						binding: twinFollowBinding,
+						environment: twinEnvironment,
+						fetchStamp: () => fetchTwinStamp(twinFollowBinding.sourceUrl),
+						readTwin: (id) => reads.readSide(id, "poly.maker_twin.follow"),
+						readLastCommand: reads.readLastCommand,
+						apply: async ({ step, policy }) => {
+							const base = {
+								billing_account_id: twinFollowBinding.twinBillingAccountId,
+								algorithm_id: twinFollowBinding.algorithmId,
+								expected_revision: step.expectedRevision,
+								idempotency_key: step.idempotencyKey,
+							};
+							const outcome = await executeAccountWrite({
+								db: getAppDb(),
+								ctx: {
+									log,
+									reqId: crypto.randomUUID(),
+									traceId: crypto.randomUUID(),
+									routeId: "poly.maker_twin.follow",
+									clock: { now: () => new Date().toISOString() },
+								},
+								operation: polyAccountWriteAlgorithmsOperation,
+								principalId: NODE_AI_PRINCIPAL_ID,
+								rawInput:
+									step.action === "configure"
+										? { ...base, action: "configure", config: policy }
+										: { ...base, action: step.action },
+								eventName: EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE,
+								handler: twinApplyHandler,
+							});
+							if (outcome.status === "ok")
+								return { status: "ok", revision: outcome.data.revision };
+							return {
+								status: "refused",
+								code:
+									outcome.status === "conflict" ||
+									outcome.status === "invalid_input"
+										? outcome.code
+										: outcome.status,
+							};
+						},
+						journal: createTwinJournalWriter({ db: () => serviceDb }),
+						logger:
+							log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					});
+					// task.5016 — leadership was lost while this boot was in flight.
+					if (epoch !== _jobsEpoch) {
+						twinFollowStop();
+						return;
+					}
+					_makerTwinFollowStop = twinFollowStop;
+				} catch (err: unknown) {
+					log.error(
+						{
+							event: "poly.maker_twin.follow_boot_failed",
+							err: err instanceof Error ? err.message : String(err),
+						},
+						"twin follow boot failed — continuing without the twin follower",
+					);
+				}
+			})();
+		}
+
 		// task.0388 + task.0412 — event-driven redeem pipeline. Replaces the
 		// deleted `runRedeemSweep` polling loop. One pipeline per active
 		// `poly_wallet_connections` row at boot (multi-tenant fan-out); skipped
@@ -3688,6 +3798,29 @@ function createContainer(): Container {
 		});
 		knowledgeStorePort = knowledgePort;
 		metricSpecSql = doltClient;
+		// task.1791071152: one net P&L reader serves poly.algorithm-net-pnl@1 and the hosted twin delta.
+		const algorithmNetPnlReader = createNodeAiAlgorithmNetPnlReader({
+			db: getAppDb,
+			log,
+		});
+		const twinBinding = twinFollowBindingFor(env.DEPLOY_ENVIRONMENT);
+		const twinJournalReader = createNodeAiTwinJournalReader({ db: getAppDb });
+		const twinCalculators = twinBinding
+			? [
+					createTwinVersionSkewCalculator({
+						environment: env.DEPLOY_ENVIRONMENT ?? "unknown",
+						readJournal: twinJournalReader,
+					}),
+					createTwinHostedDeltaCalculator({
+						environment: env.DEPLOY_ENVIRONMENT ?? "unknown",
+						sourceEnvironment: twinBinding.sourceEnvironment,
+						fetchStamp: () =>
+							fetchTwinStamp(`${twinBinding.sourceUrl}?settled=1`),
+						readTwin: algorithmNetPnlReader,
+						readJournal: twinJournalReader,
+					}),
+				]
+			: [];
 		goalMetrics = createGoalMetrics({
 			knowledgeSql: doltClient,
 			observationsSql: serviceDb.$client,
@@ -3701,10 +3834,8 @@ function createContainer(): Container {
 				log,
 			}),
 			// task.1791071044: poly.algorithm-net-pnl@1 reads the ledger capability as node-ai (app role).
-			algorithmNetPnlReader: createNodeAiAlgorithmNetPnlReader({
-				db: getAppDb,
-				log,
-			}),
+			algorithmNetPnlReader,
+			twinCalculators,
 		});
 		knowledgeCapability = createKnowledgeCapability(knowledgePort);
 		const listGoals =
