@@ -4,7 +4,11 @@
 import { expect } from "vitest";
 import type { MakerEntry, WriteMakerEntry } from "@/ports";
 
-export async function verifyMakerEntryWriter(commit: WriteMakerEntry) {
+export async function verifyMakerEntryWriter(
+	commit: WriteMakerEntry,
+	/** Sets the control row to desired_enabled=0 at the same revision (bug.5218). */
+	disableControl?: () => Promise<void>,
+) {
 	const write = (e: MakerEntry) => commit(e, () => true);
 	const now = Date.now();
 	const armed: MakerEntry = {
@@ -27,7 +31,7 @@ export async function verifyMakerEntryWriter(commit: WriteMakerEntry) {
 	};
 	const entering = { ...armed, phase: "entering" as const, enteredAtMs: now };
 	const active = { ...entering, phase: "active" as const };
-	expect(await commit(armed, () => false)).toBe(false);
+	expect(await commit(armed, () => false)).toBe("stale");
 	expect(await write(armed)).toBe("written");
 	expect(await write(armed)).toBe("unchanged");
 	expect(await write(active)).toBe(false);
@@ -38,4 +42,10 @@ export async function verifyMakerEntryWriter(commit: WriteMakerEntry) {
 	expect(await write({ ...active, phase: "spent" })).toBe("written");
 	expect(await write(active)).toBe(false);
 	expect(await write(armed)).toBe(false);
+	if (disableControl) {
+		await disableControl();
+		// The SQL alone refuses admission once the control row is disabled.
+		const other = { ...entering, conditionId: "two" };
+		expect(await write(other)).toBe(false);
+	}
 }

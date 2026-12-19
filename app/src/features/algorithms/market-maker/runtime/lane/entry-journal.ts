@@ -77,13 +77,37 @@ export function createEntryJournal(
 			armed_at_ms: entry.armedAtMs,
 			entered_at_ms: entry.enteredAtMs,
 		};
-		const valid = () =>
-			current() &&
-			deps.revision() === entry.revision &&
-			allowed() &&
-			pending.get(id)?.entry === entry;
+		// bug.5218 — name the failing clause so a refusal says which check fired.
+		const invalid = ():
+			| "not_live"
+			| "revision_changed"
+			| "gate_closed"
+			| "superseded"
+			| null =>
+			!current()
+				? "not_live"
+				: deps.revision() !== entry.revision
+					? "revision_changed"
+					: !allowed()
+						? "gate_closed"
+						: pending.get(id)?.entry !== entry
+							? "superseded"
+							: null;
+		const valid = () => invalid() === null;
 		for (let attempt = 0; attempt < 2; attempt++) {
-			if (!valid()) return false;
+			const before = invalid();
+			if (before) {
+				log.warn(
+					{
+						...fields,
+						phase: "entry_refused",
+						stage: "pre_write",
+						refusal: before,
+					},
+					"maker entry no longer current",
+				);
+				return false;
+			}
 			try {
 				const result = await deps.write(entry, valid);
 				if (result === "written" || result === "unchanged") {
@@ -97,9 +121,13 @@ export function createEntryJournal(
 					{
 						...fields,
 						phase: "entry_refused",
-						// bug.5218 — stale_control: the in-process current() check refused
-						// before SQL; sql_refused: the guarded upsert wrote nothing.
-						refusal: result === "stale" ? "stale_control" : "sql_refused",
+						// in_write: the writer's own current() failed after the pre-write
+						// check passed; sql: the guarded upsert wrote nothing.
+						stage: result === "stale" ? "in_write" : "sql",
+						refusal:
+							result === "stale"
+								? (invalid() ?? "changed_in_write")
+								: "sql_refused",
 					},
 					"maker entry no longer current",
 				);

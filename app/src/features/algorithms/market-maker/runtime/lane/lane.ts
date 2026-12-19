@@ -1822,7 +1822,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		if (entering) witnesses.set(conditionId, entering);
 		// bug.5218 — the journal write gate needs no fresh control read: the SQL
 		// locks the control row FOR SHARE with desired_enabled=1 and the matching
-		// revision. Dispatch and onAccepted keep the 5 s fence via `permitted`.
+		// revision. Dispatch keeps the 5 s fence via `permitted`.
 		const writable = () =>
 			live() &&
 			executionEnabled &&
@@ -1834,10 +1834,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				? {
 						sessionId: firstSessionId(deps.entryJournal.scope, entering),
 						committed: journal.record(entering, writable),
+						// Orders are already accepted here, so the post-accept check uses
+						// `writable`, not the 5 s fence; the SQL still needs an enabled
+						// control row at this revision (STOP_WINS). Refusing on a stale
+						// read would revoke an entry whose orders rest on the venue.
 						onAccepted: async () => {
-							if (!permitted()) return false;
+							if (!writable()) return false;
 							const active = { ...entering, phase: "active" as const };
-							if (!(await journal.record(active, writable)) || !permitted()) {
+							if (!(await journal.record(active, writable)) || !writable()) {
 								if (witnesses.get(conditionId) === entering)
 									revoke(conditionId, "spent");
 								return false;
