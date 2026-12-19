@@ -48,6 +48,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -130,6 +131,61 @@ def _to_upstream_int(external_id: str, account_key: str) -> Optional[int]:
         return None
 
 
+_BOOT_ID_SHAPE = re.compile(r"[0-9a-f]{12}")
+_UPSTREAM_ID_SHAPE = re.compile(r"[0-9]+")
+
+# bug.5201: whether this process found no simulator files for an account on
+# its FIRST start attempt. Decided once per account per process: a failed
+# start leaves files behind that a retry must not mistake for a prior boot's.
+_FIRST_START_EMPTY: dict[str, bool] = {}
+
+
+def _prior_boot(external_id: str, account_key: str) -> Optional[str]:
+    """The issuing boot of this account's well-formed order id when another
+    process issued it (bug.5201). Returns None for this boot's ids, other
+    accounts' ids and malformed ids."""
+    prefix = f"{account_key}-"
+    if not external_id.startswith(prefix):
+        return None
+    parts = external_id[len(prefix):].split("-")
+    if len(parts) != 2:
+        return None
+    boot, raw = parts
+    if (
+        boot == BOOT_ID
+        or not _BOOT_ID_SHAPE.fullmatch(boot)
+        or not _UPSTREAM_ID_SHAPE.fullmatch(raw)
+    ):
+        return None
+    return boot
+
+
+def _missing_order(order_id: str, account_key: str, started_empty: bool) -> HTTPException:
+    """410 `simulator_state_lost` for a prior boot's id, only when this boot
+    started the account's simulator from an empty data dir; 404 otherwise. A
+    surviving data dir may still hold and fill the prior boot's orders."""
+    boot = _prior_boot(order_id, account_key) if started_empty else None
+    if boot is None:
+        return HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+    log.info(
+        "order from a prior boot",
+        extra={
+            "event": EVENT_SIMULATOR_STATE_LOST,
+            "errorCode": ERROR_SIMULATOR_STATE_LOST,
+            "order_id": order_id,
+            "issuedBoot": boot,
+        },
+    )
+    return HTTPException(
+        status_code=410,
+        detail={
+            "code": ERROR_SIMULATOR_STATE_LOST,
+            "issuedBoot": boot,
+            "currentBoot": BOOT_ID,
+        },
+    )
+
+
 # Cogni `market_id` is `"prediction-market:polymarket:<conditionId>"`
 # (nodes/poly/packages/market-provider/src/adapters/polymarket/polymarket.normalize-fill.ts:79).
 # Upstream `Engine.place_limit_order(slug_or_id, ...)` accepts a Polymarket slug
@@ -162,6 +218,7 @@ EVENT_FILL_LOOP_TICK = "adapter.paper_sidecar.fill_loop.tick_complete"
 EVENT_FILL_LOOP_ERROR = "adapter.paper_sidecar.fill_loop.error"
 EVENT_ORDER_FILLED = "adapter.paper_sidecar.order_filled"
 EVENT_FILL_LOOP_DROPPED = "adapter.paper_sidecar.fill_loop.result_dropped"
+EVENT_SIMULATOR_STATE_LOST = "adapter.paper_sidecar.simulator_state_lost"
 
 # Error code enum — every error log includes one of these so Loki/dashboards
 # can distinguish timeout vs upstream-bug vs our-bug vs market-not-found.
@@ -169,6 +226,7 @@ ERROR_UPSTREAM_ENGINE_FAILED = "upstream_engine_failed"
 ERROR_UPSTREAM_NO_ORDER_ID = "upstream_no_order_id"
 ERROR_NOT_FOUND = "not_found"
 ERROR_INVALID_ORDER_ID = "invalid_order_id"
+ERROR_SIMULATOR_STATE_LOST = "simulator_state_lost"
 ERROR_FILL_LOOP_ITERATION = "fill_loop_iteration_failed"
 ERROR_FILL_LOOP_UNMAPPED_ID = "fill_loop_result_unmapped_id"
 
@@ -491,6 +549,9 @@ class Sidecar:
         self.orders: dict[str, OrderState] = {}
         self._fill_thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        # bug.5201: True only when this boot found no prior simulator files
+        # for the account, so no earlier boot's order can survive here.
+        self.started_empty = False
 
     def start(self, deadline: ActionDeadline | None = None) -> None:
         from pm_trader.engine import Engine
@@ -500,6 +561,10 @@ class Sidecar:
         self._stop.clear()
 
         account_dir = DATA_DIR / self.account_key
+        self.started_empty = _FIRST_START_EMPTY.setdefault(
+            self.account_key,
+            not account_dir.exists() or not any(account_dir.iterdir()),
+        )
         try:
             options = {"deadline": deadline} if deadline is not None else {}
             self.engine = Engine(data_dir=account_dir, **options)
@@ -746,7 +811,7 @@ class Sidecar:
         if int_id is None:
             # Different BOOT_ID (issued by a prior process), missing prefix, or
             # not parseable as int — none of those can exist in this engine.
-            raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+            raise _missing_order(order_id, self.account_key, self.started_empty)
 
         with action_lock(self.lock, deadline):
             try:
@@ -790,7 +855,7 @@ class Sidecar:
             deadline.remaining()
         st = self.orders.get(order_id)
         if st is None:
-            raise HTTPException(status_code=404, detail="not_found")
+            raise _missing_order(order_id, self.account_key, self.started_empty)
         return _to_receipt(st)
 
     def list_open_orders(self, deadline: ActionDeadline | None = None) -> list[OrderReceipt]:

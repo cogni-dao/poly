@@ -732,6 +732,87 @@ describe("maker recovery", () => {
 		expect(cancel).toHaveBeenCalledTimes(1);
 		expect(updateStatus).toHaveBeenCalledTimes(1);
 	});
+	it("settles a prior-boot paper order at its saved fill in one pass; live and plain not_found stay unconfirmed (bug.5201)", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const lost = { issuedBoot: "0123456789ab", currentBoot: "ba9876543210" };
+		const paperRow = {
+			client_order_id: "p",
+			order_id: "acct-0123456789ab-3",
+			mode: "paper",
+			executed_shares: 2,
+			attributes: { size_usdc: 4.95, filled_size_usdc: 1.98 },
+		};
+		const run = async (
+			mode: "paper" | "live",
+			readResult: Record<string, unknown>,
+		) => {
+			const updateStatus = vi.fn();
+			const report = vi.fn();
+			const ok = await recoverMakerOrders({
+				ledger: {
+					listMakerRecoveryPage: vi.fn().mockResolvedValue([{ ...paperRow, mode }]),
+					updateStatus,
+				} as never,
+				billingAccountId: "account",
+				mode,
+				report,
+				cancel: vi.fn(async () => readResult as never),
+				read: vi.fn(async () => readResult as never),
+			});
+			const phases = report.mock.calls.map(([f]) => f.phase);
+			return { ok, updateStatus, report, phases };
+		};
+		const settled = await run("paper", { status: "not_found", simulatorLost: lost });
+		expect(settled.ok).toBe(true);
+		expect(settled.updateStatus).toHaveBeenCalledTimes(1);
+		expect(settled.updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				client_order_id: "p",
+				status: "canceled",
+				filled_size_usdc: 1.98,
+				total_shares: 2,
+				reason: "paper_simulator_lost",
+				hot: true,
+				final_order_observation: expect.objectContaining({
+					source: "paper_simulator_lost",
+					fill_evidence: "paper_order_receipt",
+					issued_boot: lost.issuedBoot,
+					current_boot: lost.currentBoot,
+				}),
+			}),
+		);
+		expect(settled.phases).toContain("terminal_simulator_lost");
+		expect(settled.phases).not.toContain("read_unconfirmed");
+		const incoherentRow = { ...paperRow, attributes: { size_usdc: 4.95, filled_size_usdc: 1 }, executed_shares: 0 };
+		const incoherentUpdate = vi.fn();
+		const incoherentReport = vi.fn();
+		expect(
+			await recoverMakerOrders({
+				ledger: {
+					listMakerRecoveryPage: vi.fn().mockResolvedValue([incoherentRow]),
+					updateStatus: incoherentUpdate,
+				} as never,
+				billingAccountId: "account",
+				mode: "paper",
+				report: incoherentReport,
+				cancel: vi.fn(async () => ({ status: "not_found", simulatorLost: lost }) as never),
+				read: vi.fn(async () => ({ status: "not_found", simulatorLost: lost }) as never),
+			}),
+		).toBe(false);
+		expect(incoherentUpdate).not.toHaveBeenCalled();
+		expect(incoherentReport.mock.calls.map(([f]) => f.phase)).toContain("read_unconfirmed");
+		for (const [mode, read] of [
+			["live", { status: "not_found", simulatorLost: lost }],
+			["paper", { status: "not_found" }],
+		] as const) {
+			const kept = await run(mode, read);
+			expect(kept.ok).toBe(false);
+			expect(kept.updateStatus).not.toHaveBeenCalled();
+			expect(kept.phases).toContain("read_unconfirmed");
+		}
+	});
 	it("cancels known maker orders before a backlog of unidentified submissions", async () => {
 		const { recoverMakerOrders } = await import(
 			"@/features/algorithms/market-maker/runtime"

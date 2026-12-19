@@ -641,6 +641,99 @@ def test_cancel_with_foreign_boot_prefix_returns_404(client):
     assert r.status_code == 404
 
 
+def test_prior_boot_id_answers_simulator_state_lost(client):
+    """bug.5201: this account's well-formed id from another boot proves the
+    order is gone, so get and cancel answer 410 with both boots. Another
+    account's id, a malformed boot and an unknown id stay 404."""
+    key = server._account_key(ACCOUNT_ID)
+    prior = "0123456789ab" if server.BOOT_ID != "0123456789ab" else "ba9876543210"
+    q = f"account_id={ACCOUNT_ID}&starting_balance_usdc={STARTING_BALANCE_USDC}"
+    lost = f"{key}-{prior}-7"
+    for r in (
+        client.get(f"/orders/{lost}?{q}"),
+        client.post(f"/orders/{lost}/cancel?{q}"),
+    ):
+        assert r.status_code == 410, r.text
+        assert r.json()["detail"] == {
+            "code": "simulator_state_lost",
+            "issuedBoot": prior,
+            "currentBoot": server.BOOT_ID,
+        }
+    other = server._account_key("other-account")
+    for oid in (f"{other}-{prior}-7", f"{key}-NOTHEX123456-7", f"{key}-{prior}-x", f"{key}-{server.BOOT_ID}-999999"):
+        assert client.get(f"/orders/{oid}?{q}").status_code == 404, oid
+        assert client.post(f"/orders/{oid}/cancel?{q}").status_code == 404, oid
+
+
+def test_prior_boot_id_stays_404_when_simulator_files_survived(client, monkeypatch):
+    """bug.5201: a surviving data dir may still hold and fill the prior boot's
+    orders, so only an account started from an empty dir answers 410."""
+    key = server._account_key(ACCOUNT_ID)
+    prior = "0123456789ab" if server.BOOT_ID != "0123456789ab" else "ba9876543210"
+    q = f"account_id={ACCOUNT_ID}&starting_balance_usdc={STARTING_BALANCE_USDC}"
+    client.get(f"/orders/{key}-{server.BOOT_ID}-1?{q}")
+    monkeypatch.setattr(server.sidecars.get(ACCOUNT_ID), "started_empty", False)
+    lost = f"{key}-{prior}-7"
+    assert client.get(f"/orders/{lost}?{q}").status_code == 404
+    assert client.post(f"/orders/{lost}/cancel?{q}").status_code == 404
+
+
+def test_started_empty_reflects_prior_simulator_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "_FIRST_START_EMPTY", {})
+    fresh = server.Sidecar("fresh-account", STARTING_BALANCE_USDC)
+    fresh.start()
+    try:
+        assert fresh.started_empty is True
+    finally:
+        fresh.stop()
+    survivor = server.Sidecar("survivor-account", STARTING_BALANCE_USDC)
+    (tmp_path / survivor.account_key).mkdir()
+    (tmp_path / survivor.account_key / "paper.db").write_text("prior boot")
+    survivor.start()
+    try:
+        assert survivor.started_empty is False
+    finally:
+        survivor.stop()
+
+
+def test_started_empty_survives_a_failed_first_start(tmp_path, monkeypatch):
+    """bug.5201 review: a first start that fails after the engine wrote its
+    files must not make the retry treat this boot's account as a survivor."""
+    monkeypatch.setattr(server, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "_FIRST_START_EMPTY", {})
+    first = server.Sidecar("retry-account", STARTING_BALANCE_USDC)
+    real_thread = server.threading.Thread
+
+    def failing_thread(*args, **kwargs):
+        (tmp_path / first.account_key).mkdir(exist_ok=True)
+        (tmp_path / first.account_key / "paper.db").write_text("this boot")
+        raise TimeoutError("deadline")
+
+    monkeypatch.setattr(server.threading, "Thread", failing_thread)
+    with pytest.raises(TimeoutError):
+        first.start()
+    monkeypatch.setattr(server.threading, "Thread", real_thread)
+    retry = server.Sidecar("retry-account", STARTING_BALANCE_USDC)
+    retry.start()
+    try:
+        assert any((tmp_path / retry.account_key).iterdir())
+        assert retry.started_empty is True
+        prior = "0123456789ab" if server.BOOT_ID != "0123456789ab" else "ba9876543210"
+        err = server._missing_order(f"{retry.account_key}-{prior}-7", retry.account_key, retry.started_empty)
+        assert err.status_code == 410
+    finally:
+        retry.stop()
+
+
+def test_prior_boot_rejects_non_ascii_digits_and_trailing_text():
+    key = server._account_key(ACCOUNT_ID)
+    prior = "0123456789ab" if server.BOOT_ID != "0123456789ab" else "ba9876543210"
+    assert server._prior_boot(f"{key}-{prior}-7", key) == prior
+    for bad in (f"{key}-{prior}-\u0667", f"{key}-{prior}\n-7", f"{key}-{prior}-7\n"):
+        assert server._prior_boot(bad, key) is None, repr(bad)
+
+
 def test_lock_serializes_engine_calls(client):
     """Smoke that the global lock prevents concurrent engine entry.
 

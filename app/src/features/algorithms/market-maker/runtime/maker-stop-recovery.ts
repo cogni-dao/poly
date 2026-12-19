@@ -12,6 +12,8 @@ import {
 	extractVenueFillRole,
 	finalCancellationObservation,
 	isFillAccountingPendingError,
+	PAPER_SIMULATOR_LOST_REASON,
+	paperSavedFillTerminal,
 	tradeHistoryZeroObservation,
 } from "@/features/trading";
 
@@ -318,6 +320,32 @@ async function recoverPage(
 								result !== null &&
 								"status" in result &&
 								result.status === "not_found";
+							// bug.5201: a prior sidecar boot issued this paper order and its
+							// simulator is gone, so only the saved paper fill can be final.
+							const simulatorLost =
+								isNotFound && deps.mode === "paper"
+									? result.simulatorLost
+									: undefined;
+							const lostTerminal = simulatorLost
+								? paperSavedFillTerminal(
+										row,
+										row.order_id,
+										new Date().toISOString(),
+										PAPER_SIMULATOR_LOST_REASON,
+										simulatorLost,
+									)
+								: null;
+							if (simulatorLost && lostTerminal) {
+								await deps.ledger.updateStatus({ ...lostTerminal, hot: true });
+								report({
+									phase: "terminal_simulator_lost",
+									order_id: row.order_id,
+									filled_usdc: lostTerminal.filled_size_usdc ?? 0,
+									issued_boot: simulatorLost.issuedBoot,
+									current_boot: simulatorLost.currentBoot,
+								});
+								continue;
+							}
 							// A refused cancel plus an unreadable order cannot be resting
 							// unless the open-order list shows it; trades settle its fills.
 							// Only a definitive client refusal counts; outages and 429 never do.
