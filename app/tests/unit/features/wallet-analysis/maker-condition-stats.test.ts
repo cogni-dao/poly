@@ -27,7 +27,9 @@ import {
 	MAKER_DECISIONS_TAPE_SCAN_LIMIT,
 	normalizeMakerConditionIds,
 	readMakerConditionStats,
+	readMakerRestingConditionIds,
 	readMakerSlateConditionIds,
+	selectMakerStatsConditionIds,
 } from "@/features/wallet-analysis/server/maker-condition-stats-read";
 import { getMakerLedgerSnapshotForAccount } from "@/features/wallet-analysis/server/maker-ledger-snapshot-read";
 import {
@@ -1120,5 +1122,125 @@ describe("tenant-wallet-dashboard-service makerStats savepoint", () => {
 				openOrdersCount: 2,
 			},
 		]);
+	});
+});
+
+describe("bug.5209 resting-first stats input", () => {
+	const CID_RESTING = `0x${"cc".repeat(32)}`;
+
+	it("keeps a resting-order condition when 230 held/slate ids exceed the 224 cap", () => {
+		const slate = Array.from(
+			{ length: 24 },
+			(_, i) => `0x${(i + 1).toString(16).padStart(64, "0")}`,
+		);
+		const held = Array.from(
+			{ length: 206 },
+			(_, i) => `0x${(i + 1000).toString(16).padStart(64, "0")}`,
+		);
+		const ids = selectMakerStatsConditionIds({
+			restingConditionIds: [CID_RESTING.toUpperCase()],
+			slateConditionIds: slate,
+			marketGroupConditionIds: held,
+		});
+		expect(ids).toHaveLength(MAKER_CONDITION_STATS_MAX_CONDITIONS);
+		expect(ids[0]).toBe(CID_RESTING);
+		// Without the resting-first order the same condition would fall off the cap.
+		expect(
+			normalizeMakerConditionIds([...slate, ...held, CID_RESTING]),
+		).not.toContain(CID_RESTING);
+	});
+
+	it("reads resting conditions account-wide with the ledger's three resting predicates and no LIMIT", async () => {
+		const captured: Array<{ sql: string; params: unknown[] }> = [];
+		const ids = await readMakerRestingConditionIds(
+			{
+				execute: async (query: SQL) => {
+					captured.push(compileSql(query));
+					return [
+						{ condition_id: CID_RESTING.toUpperCase() },
+						{ condition_id: CID_A },
+						{ condition_id: null },
+					];
+				},
+			},
+			ACCOUNT_ID,
+			"paper",
+		);
+		expect(ids).toEqual([CID_RESTING, CID_A]);
+		const query = captured[0];
+		expect(query?.sql).toContain("poly_copy_trade_fills");
+		expect(query?.sql).toContain("position_lifecycle");
+		expect(query?.sql).toContain("interval '5 minutes'");
+		expect(query?.sql).not.toContain("LIMIT");
+		expect(query?.params).toEqual(
+			expect.arrayContaining([ACCOUNT_ID, "paper", MAKER_ALGORITHM_ID]),
+		);
+	});
+
+	it("dashboard stats input carries an orders-only condition with its stored event_slug", async () => {
+		const statsInputs: unknown[][] = [];
+		const fakeDb = {
+			execute: async (query: SQL) => {
+				const { sql, params } = compileSql(query);
+				if (sql.includes("clock_timestamp")) {
+					return [{ captured_at: new Date("2026-10-01T12:00:00.000Z") }];
+				}
+				if (sql.includes("FROM poly_wallet_connections")) {
+					return [
+						{
+							address: OUR_WALLET,
+							connection_kind: "privy_live",
+							trading_approvals_ready_at: new Date("2026-09-01T00:00:00.000Z"),
+							auto_wrap_consent_at: null,
+							auto_wrap_revoked_at: null,
+							auto_wrap_floor_usdce_6dp: null,
+						},
+					];
+				}
+				if (sql.includes("poly_algorithm_observations")) {
+					return [{ slate: { items: [{ conditionId: CID_A }] } }];
+				}
+				if (sql.includes("SELECT DISTINCT lower(COALESCE(")) {
+					return [{ condition_id: CID_RESTING }];
+				}
+				if (sql.includes("FROM fill_counts fc")) {
+					statsInputs.push(params);
+					return [
+						{
+							condition_id: CID_RESTING,
+							buy_fills_count: 0,
+							sell_fills_count: 0,
+							open_orders_count: 2,
+							resting_quotes: [],
+							event_slug: "cbb-iowast-msrst",
+							market_title: "Iowa State vs Missouri State",
+						},
+					];
+				}
+				return [];
+			},
+			transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(fakeDb),
+		};
+
+		const dashboard = await readTenantWalletDashboardIn(fakeDb as never, {
+			billingAccountId: ACCOUNT_ID,
+			interval: "1W",
+			adapterConfigured: true,
+			readBalance: async () => ({
+				kind: "missing",
+				address: OUR_WALLET as `0x${string}`,
+				connectionKind: "privy_live",
+			}),
+		});
+
+		expect(statsInputs[0]).toEqual(expect.arrayContaining([CID_RESTING, CID_A]));
+		const stats = dashboard.execution.maker_condition_stats ?? [];
+		expect(stats[0]).toMatchObject({
+			conditionId: CID_RESTING,
+			openOrdersCount: 2,
+			eventSlug: "cbb-iowast-msrst",
+			marketTitle: "Iowa State vs Missouri State",
+		});
+		expect(WalletExecutionMakerConditionStatsSchema.parse(stats[0])).toBeTruthy();
 	});
 });

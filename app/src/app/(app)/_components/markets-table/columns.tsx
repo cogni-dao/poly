@@ -55,6 +55,7 @@ import {
 	formatVwapCents,
 	groupFillsAndOpen,
 	type MarketSlateRowStage,
+	type MarketsTableMarketLine,
 	type MarketsTableRowGroup,
 	summarizeGroupVwap,
 	summarizeOurPosition,
@@ -198,6 +199,10 @@ function stageBadgeSpec(
 			return { label: "Quoting", variant: "success-light" };
 		case "held":
 			return { label: "Held", variant: "success-light" };
+		case "closing":
+			return { label: "Closing", variant: "warning-light" };
+		case "unknown":
+			return { label: "—", variant: "outline" };
 		case "prepared":
 			return { label: "Prepared", variant: "warning-light" };
 		case "eligible":
@@ -237,6 +242,15 @@ export function displayWaitingReason(
 function primaryGroupMakerStats(
 	group: MarketsTableRowGroup,
 ): WalletExecutionMakerConditionStats | null {
+	if (group.marketLines) {
+		for (const market of group.marketLines) {
+			if (market.makerStats && displayWaitingReason(market.makerStats))
+				return market.makerStats;
+		}
+		return (
+			group.marketLines.find((market) => market.makerStats)?.makerStats ?? null
+		);
+	}
 	for (const line of group.lines) {
 		if (line.makerStats && displayWaitingReason(line.makerStats))
 			return line.makerStats;
@@ -244,7 +258,7 @@ function primaryGroupMakerStats(
 	for (const line of group.lines) {
 		if (line.makerStats) return line.makerStats;
 	}
-	return group.slateMakerStats ?? null;
+	return null;
 }
 
 export function hasExpandableMakerStats(
@@ -262,9 +276,16 @@ export function hasExpandableMakerStats(
 }
 
 export function canExpandMarketGroup(group: MarketsTableRowGroup): boolean {
-	return (
-		group.lines.length > 0 || hasExpandableMakerStats(group.slateMakerStats)
-	);
+	if (group.marketLines) {
+		return (
+			group.lines.length > 0 ||
+			group.marketLines.length > 1 ||
+			group.marketLines.some((market) =>
+				hasExpandableMakerStats(market.makerStats),
+			)
+		);
+	}
+	return group.lines.length > 0;
 }
 
 function closedGroupTimestamp(group: MarketsTableRowGroup): string | null {
@@ -791,53 +812,70 @@ function MarketGroupExpandedBody({
 	group: MarketsTableRowGroup;
 	showCopyColumns?: boolean | undefined;
 }): ReactElement | null {
-	if (group.lines.length === 0) {
-		if (!hasExpandableMakerStats(group.slateMakerStats)) return null;
+	// bug.5209: one block per market of the event row, each with its own
+	// stage, Open and waiting cell (MakerLineBreakdown).
+	if (group.marketLines) {
+		if (!canExpandMarketGroup(group)) return null;
 		return (
 			<div className="space-y-4 bg-muted/10 px-4 py-3">
-				<MakerLineBreakdown makerStats={group.slateMakerStats ?? null} />
+				{group.marketLines.map((market) => (
+					<MarketLineBlock
+						key={market.conditionId}
+						line={market.line}
+						title={marketLineTitle(market)}
+						eventSlug={group.eventSlug}
+						stage={market.stage}
+						showCopyColumns={showCopyColumns}
+						makerStats={market.makerStats}
+					/>
+				))}
 			</div>
 		);
 	}
+	if (group.lines.length === 0) return null;
 	return (
 		<div className="space-y-4 bg-muted/10 px-4 py-3">
 			{group.lines.map((line) => (
 				<MarketLineBlock
 					key={line.conditionId}
 					line={line}
+					title={line.marketTitle}
 					eventSlug={group.eventSlug}
 					showCopyColumns={showCopyColumns}
-					fallbackMakerStats={
-						group.slateMakerStats &&
-						group.slateMakerStats.conditionId.toLowerCase() ===
-							line.conditionId.toLowerCase()
-							? group.slateMakerStats
-							: null
-					}
+					makerStats={line.makerStats ?? null}
 				/>
 			))}
 		</div>
 	);
 }
 
+function marketLineTitle(market: MarketsTableMarketLine): string {
+	return market.marketTitle ?? `Market ${market.conditionId.slice(0, 10)}`;
+}
+
 function MarketLineBlock({
 	line,
+	title,
 	eventSlug,
+	stage,
 	showCopyColumns,
-	fallbackMakerStats,
+	makerStats,
 }: {
-	line: WalletExecutionMarketLine;
+	line: WalletExecutionMarketLine | null;
+	title: string;
 	eventSlug: string | null;
+	stage?: MarketSlateRowStage | undefined;
 	showCopyColumns: boolean;
-	fallbackMakerStats: WalletExecutionMakerConditionStats | null;
+	makerStats: WalletExecutionMakerConditionStats | null;
 }): ReactElement {
-	const href = polymarketMarketUrl(eventSlug, line.marketSlug);
-	const hasCopyTargets = line.participants.some(
-		(participant) => participant.side === "copy_target",
-	);
-	const renderCopyTable = showCopyColumns && hasCopyTargets;
-	const traderCount = line.participants.length;
-	const makerStats = line.makerStats ?? fallbackMakerStats;
+	const href = polymarketMarketUrl(eventSlug, line?.marketSlug ?? null);
+	const hasCopyTargets =
+		line?.participants.some(
+			(participant) => participant.side === "copy_target",
+		) ?? false;
+	const renderCopyTable = line !== null && showCopyColumns && hasCopyTargets;
+	const traderCount = line?.participants.length ?? 0;
+	const stageSpec = stage ? stageBadgeSpec(stage, "live") : null;
 	return (
 		<div className="space-y-2">
 			<div className="flex items-baseline gap-2">
@@ -849,23 +887,30 @@ function MarketLineBlock({
 						onClick={(e) => e.stopPropagation()}
 						className="min-w-0 truncate font-medium text-sm underline-offset-4 hover:underline"
 					>
-						{line.marketTitle}
+						{title}
 					</a>
 				) : (
-					<p className="min-w-0 truncate font-medium text-sm">
-						{line.marketTitle}
-					</p>
+					<p className="min-w-0 truncate font-medium text-sm">{title}</p>
 				)}
+				{stageSpec ? (
+					<Badge
+						variant={stageSpec.variant}
+						size="xs"
+						className="shrink-0 font-mono"
+					>
+						{stageSpec.label}
+					</Badge>
+				) : null}
 				{renderCopyTable ? (
 					<span className="shrink-0 text-muted-foreground text-xs tabular-nums">
 						{traderCount} trader{traderCount === 1 ? "" : "s"}
 					</span>
 				) : null}
 			</div>
-			{renderCopyTable ? (
+			{renderCopyTable && line ? (
 				<ParticipantsTable line={line} />
 			) : (
-				<MakerLineBreakdown line={line} makerStats={makerStats} />
+				<MakerLineBreakdown line={line ?? undefined} makerStats={makerStats} />
 			)}
 		</div>
 	);

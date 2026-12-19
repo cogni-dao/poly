@@ -20,6 +20,11 @@ import {
 	summarizeGroupVwap,
 	summarizeOurPosition,
 } from "@/app/(app)/_components/markets-table";
+import {
+	groupFillsAndOpen,
+	type MarketsTableRowGroup,
+	ourMarketsTabCounts,
+} from "@/app/(app)/_components/markets-table/mergeSlate";
 
 // Reui is excluded from app tsconfig paths resolution in unit vitest; keep
 // MarketsTable, makeColumns(), and TanStack table rendering real.
@@ -359,7 +364,7 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 			mergeMarketsWithSlate([heldLow, heldHigh], null, "all").map(
 				(r) => r.groupKey,
 			),
-		).toEqual(["held-high", "held-low"]);
+		).toEqual(["event:held-high", "event:held-low"]);
 	});
 
 	it("drops net Size/VWAP in MM mode, renders Fills/Open + score + Top K/Bench + waitingReason + 2-sided MakerLineBreakdown without raw tokenIds", async () => {
@@ -438,7 +443,8 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 		expect(screen.getByText("Knicks vs Celtics")).toBeInTheDocument();
 		expect(screen.getByText("Arsenal vs Chelsea")).toBeInTheDocument();
 		expect(screen.getByText("Lakers vs Nuggets")).toBeInTheDocument();
-		expect(screen.getByText("Quoting")).toBeInTheDocument();
+		// Row stage badge + the expanded market line's own stage badge (bug.5209).
+		expect(screen.getAllByText("Quoting")).toHaveLength(2);
 		expect(screen.getByText("Prepared")).toBeInTheDocument();
 		expect(screen.getByText("Eligible")).toBeInTheDocument();
 		expect(screen.getByText("Top K")).toBeInTheDocument();
@@ -971,5 +977,350 @@ describe("mergeMarketsWithSlate + MarketsTable", () => {
 		});
 		expect(activeUpcoming.filter((r) => r.slate?.isTargetedTopK === true)).toHaveLength(0);
 		expect(activeUpcoming.filter((r) => r.slate?.isTargetedTopK === false)).toHaveLength(18);
+	});
+});
+
+// ── bug.5209: one row per event, Active/Holding = account:read values ──────
+
+function statsRow(
+	conditionId: string,
+	openOrdersCount: number,
+	extra: Partial<WalletExecutionMakerConditionStats> = {},
+): WalletExecutionMakerConditionStats {
+	return {
+		conditionId,
+		fillsCount: 0,
+		buyFillsCount: 0,
+		sellFillsCount: 0,
+		openOrdersCount,
+		restingQuotes: [],
+		plannedQuotes: [],
+		latestDecisionAt: null,
+		latestDecisionOutcome: null,
+		latestPlanStatus: null,
+		waitingReason: null,
+		waitingDetail: null,
+		...extra,
+	};
+}
+
+function heldGroup(
+	key: string,
+	eventSlug: string | null,
+	conditionIds: readonly string[],
+): WalletExecutionMarketGroup {
+	const baseLine = LIVE_QUOTING_GROUP.lines[0];
+	if (!baseLine) throw new Error("missing base line fixture");
+	return {
+		...LIVE_QUOTING_GROUP,
+		groupKey: key,
+		eventTitle: `Event ${key}`,
+		eventSlug,
+		marketCount: conditionIds.length,
+		lines: conditionIds.map((conditionId) => ({
+			...baseLine,
+			conditionId,
+			marketTitle: `Market ${conditionId}`,
+			makerStats: null,
+		})),
+	};
+}
+
+function slateItem(
+	conditionId: string,
+	eventSlug: string,
+	stage: "quoting" | "prepared" | "eligible",
+): PolyAlgorithmSlate["items"][number] {
+	return {
+		conditionId,
+		eventSlug,
+		title: `Slate ${conditionId}`,
+		sport: "CBB",
+		marketType: "moneyline",
+		stage,
+		startsAt: "2026-12-19T02:00:00.000Z",
+		rank: null,
+		score: null,
+		liquidityUsd: 1000,
+		spreadCents: 2,
+	};
+}
+
+function sumRowOpen(rows: readonly MarketsTableRowGroup[]): number {
+	return rows.reduce((sum, row) => sum + (row.openOrdersCount ?? 0), 0);
+}
+
+function allConditionIds(rows: readonly MarketsTableRowGroup[]): string[] {
+	return rows.flatMap((row) =>
+		(row.marketLines ?? []).map((line) => line.conditionId),
+	);
+}
+
+describe("bug.5209 Our markets counts: one row per event", () => {
+	it("02:57Z fixture: Active 2, Holding 10, iowast row Open 4 over 2 market lines, no slate:0x016c0b row", () => {
+		const heldOnly = Array.from({ length: 9 }, (_, i) =>
+			heldGroup(`held-${i + 1}`, `nba-held-${i + 1}`, [`0xh${i + 1}`]),
+		);
+		const iowast = heldGroup("iowast", "cbb-iowast-msrst", [
+			"0x0aa1",
+			"0x016c0b",
+		]);
+		const groups = [...heldOnly, iowast];
+		const slate: PolyAlgorithmSlate = {
+			changedAt: "2026-12-19T02:57:00.000Z",
+			counts: { candidates: 400, eligible: 0, prepared: 0, active: 2 },
+			items: [
+				slateItem("0x0aa1", "cbb-iowast-msrst", "quoting"),
+				slateItem("0x016c0b", "cbb-iowast-msrst", "quoting"),
+			],
+		};
+		const stats = new Map([
+			["0x0aa1", statsRow("0x0aa1", 2)],
+			["0x016c0b", statsRow("0x016c0b", 2)],
+		]);
+		const rows = mergeMarketsWithSlate(groups, slate, "all", {
+			makerStatsByCondition: stats,
+		});
+		expect(rows).toHaveLength(10);
+		expect(rows.some((row) => row.groupKey.startsWith("slate:"))).toBe(false);
+		const iowastRow = rows.find(
+			(row) => row.groupKey === "event:cbb-iowast-msrst",
+		);
+		expect(iowastRow?.marketLines?.map((line) => line.conditionId)).toEqual([
+			"0x0aa1",
+			"0x016c0b",
+		]);
+		expect(iowastRow?.openOrdersCount).toBe(4);
+		expect(sumRowOpen(rows)).toBe(4);
+		const cids = allConditionIds(rows);
+		expect(new Set(cids).size).toBe(cids.length);
+
+		const activeRows = mergeMarketsWithSlate(groups, slate, "active", {
+			makerStatsByCondition: stats,
+		});
+		expect(activeRows).toHaveLength(1);
+		expect(
+			ourMarketsTabCounts({
+				slate,
+				groups,
+				exposureUnavailable: false,
+				exposureTruncated: false,
+				upcomingRowCount: 0,
+			}),
+		).toMatchObject({ active: "2", holding: "10" });
+		expect(
+			mergeMarketsWithSlate(groups, slate, "holding", {
+				makerStatsByCondition: stats,
+			}),
+		).toHaveLength(10);
+	});
+
+	it("unheld event with 2 quoting markets: 1 row, 2 market lines each with own stage, Open and waiting cell", () => {
+		const slate: PolyAlgorithmSlate = {
+			changedAt: "2026-12-19T02:57:00.000Z",
+			counts: { candidates: 40, eligible: 0, prepared: 0, active: 2 },
+			items: [
+				slateItem("0xq1", "nba-a-b", "quoting"),
+				slateItem("0xq2", "nba-a-b", "quoting"),
+			],
+		};
+		const stats = new Map([
+			["0xq1", statsRow("0xq1", 2, { waitingReason: "quoted" })],
+			["0xq2", statsRow("0xq2", 2, { waitingReason: "inventory_cap" })],
+		]);
+		const rows = mergeMarketsWithSlate([], slate, "all", {
+			makerStatsByCondition: stats,
+		});
+		expect(rows).toHaveLength(1);
+		expect(
+			rows[0]?.marketLines?.map((line) => [
+				line.conditionId,
+				line.stage,
+				line.openOrdersCount,
+			]),
+		).toEqual([
+			["0xq1", "quoting", 2],
+			["0xq2", "quoting", 2],
+		]);
+		expect(rows[0]?.openOrdersCount).toBe(4);
+
+		render(
+			<MarketsTable groups={rows} showCopyColumns={false} showSlateColumns />,
+		);
+		expect(screen.getAllByText("Waiting / Refusal")).toHaveLength(2);
+		expect(screen.getByText("inventory_cap")).toBeInTheDocument();
+		expect(screen.getAllByText("0 / 2")).toHaveLength(2);
+		expect(screen.getByText("0 / 4")).toBeInTheDocument();
+		expect(screen.getAllByText("Slate 0xq1").length).toBeGreaterThan(0);
+		expect(screen.getByText("Slate 0xq2")).toBeInTheDocument();
+	});
+
+	it("orders-only market: own Closing line on its event row, or folded into the held event row; Σ Open = ledger", () => {
+		const held = heldGroup("held-y", "nhl-y", ["0xy1"]);
+		const ledgerMakerOpenOrders = 3;
+		const orphanOwnEvent = new Map([
+			["0xorph", statsRow("0xorph", 3, { eventSlug: "nhl-x" })],
+		]);
+		const rows = mergeMarketsWithSlate([held], null, "all", {
+			makerStatsByCondition: orphanOwnEvent,
+		});
+		expect(rows).toHaveLength(2);
+		const orphanRow = rows.find((row) => row.groupKey === "event:nhl-x");
+		expect(orphanRow?.marketLines?.map((line) => line.stage)).toEqual([
+			"closing",
+		]);
+		expect(orphanRow?.openOrdersCount).toBe(3);
+		expect(sumRowOpen(rows)).toBe(ledgerMakerOpenOrders);
+
+		const orphanHeldEvent = new Map([
+			["0xorph", statsRow("0xorph", 3, { eventSlug: "NHL-Y" })],
+		]);
+		const folded = mergeMarketsWithSlate([held], null, "all", {
+			makerStatsByCondition: orphanHeldEvent,
+		});
+		expect(folded).toHaveLength(1);
+		expect(folded[0]?.marketLines?.map((line) => line.stage)).toEqual([
+			"held",
+			"closing",
+		]);
+		expect(sumRowOpen(folded)).toBe(ledgerMakerOpenOrders);
+	});
+
+	it("Upcoming shows k+ only when the 24-item preview hides more prepared/eligible markets", () => {
+		const items = [
+			slateItem("0xq1", "q-1", "quoting"),
+			slateItem("0xq2", "q-2", "quoting"),
+			...Array.from({ length: 22 }, (_, i) =>
+				slateItem(`0xe${i + 1}`, `e-${i + 1}`, "eligible"),
+			),
+		];
+		const capped: PolyAlgorithmSlate = {
+			changedAt: "2026-12-19T02:57:00.000Z",
+			counts: { candidates: 900, eligible: 140, prepared: 0, active: 2 },
+			items,
+		};
+		const upcoming = mergeMarketsWithSlate([], capped, "upcoming");
+		expect(upcoming).toHaveLength(22);
+		const countsFor = (slate: PolyAlgorithmSlate) =>
+			ourMarketsTabCounts({
+				slate,
+				groups: [],
+				exposureUnavailable: false,
+				exposureTruncated: false,
+				upcomingRowCount: upcoming.length,
+			}).upcoming;
+		expect(countsFor(capped)).toBe("22+");
+		expect(
+			countsFor({ ...capped, counts: { ...capped.counts, eligible: 22 } }),
+		).toBe("22");
+	});
+
+	it("held group with null eventSlug whose condition sits in the slate under event E lands on E's row only", () => {
+		const held = heldGroup("condition:0xn1", null, ["0xn1"]);
+		const slate: PolyAlgorithmSlate = {
+			changedAt: "2026-12-19T02:57:00.000Z",
+			counts: { candidates: 10, eligible: 1, prepared: 1, active: 0 },
+			items: [
+				slateItem("0xn1", "epl-e", "prepared"),
+				slateItem("0xn2", "epl-e", "eligible"),
+				// slate.ts falls back to the conditionId when Gamma has no slug: treat as empty.
+				slateItem("0xn3", "0xn3", "eligible"),
+			],
+		};
+		const rows = mergeMarketsWithSlate([held], slate, "all", {
+			makerStatsByCondition: new Map(),
+		});
+		expect(rows.map((row) => row.groupKey).sort()).toEqual([
+			"condition:0xn3",
+			"event:epl-e",
+		]);
+		expect(
+			rows
+				.find((row) => row.groupKey === "event:epl-e")
+				?.marketLines?.map((line) => [line.conditionId, line.stage]),
+		).toEqual([
+			["0xn1", "held"],
+			["0xn2", "eligible"],
+		]);
+	});
+
+	it("row with one held and one quoting line reads Quoting and sits under Active", () => {
+		const held = heldGroup("mix", "nba-mix", ["0xheld"]);
+		const slate: PolyAlgorithmSlate = {
+			changedAt: "2026-12-19T02:57:00.000Z",
+			counts: { candidates: 10, eligible: 0, prepared: 0, active: 1 },
+			items: [slateItem("0xquote", "nba-mix", "quoting")],
+		};
+		const rows = mergeMarketsWithSlate([held], slate, "all", {
+			makerStatsByCondition: new Map([["0xquote", statsRow("0xquote", 2)]]),
+		});
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.slate?.stage).toBe("quoting");
+		expect(mergeMarketsWithSlate([held], slate, "active")).toHaveLength(1);
+		render(
+			<MarketsTable groups={rows} showCopyColumns={false} showSlateColumns />,
+		);
+		expect(screen.getAllByText("Quoting").length).toBeGreaterThan(0);
+		expect(screen.getAllByText("Held").length).toBeGreaterThan(0);
+	});
+
+	it("paper: full preview with counts.active above its quoting items stages an orders-only line '—', not Closing", () => {
+		const items = Array.from({ length: 24 }, (_, i) =>
+			slateItem(`0xp${i + 1}`, `paper-${i + 1}`, "quoting"),
+		);
+		const fullPaper: PolyAlgorithmSlate = {
+			changedAt: "2026-12-19T02:57:00.000Z",
+			counts: { candidates: 900, eligible: 0, prepared: 0, active: 30 },
+			items,
+		};
+		const stats = new Map([
+			["0xextra", statsRow("0xextra", 2, { eventSlug: "paper-x" })],
+		]);
+		const stageOf = (slate: PolyAlgorithmSlate) =>
+			mergeMarketsWithSlate([], slate, "all", {
+				makerStatsByCondition: stats,
+			}).find((row) => row.groupKey === "event:paper-x")?.marketLines?.[0]
+				?.stage;
+		expect(stageOf(fullPaper)).toBe("unknown");
+		expect(
+			stageOf({ ...fullPaper, counts: { ...fullPaper.counts, active: 24 } }),
+		).toBe("closing");
+	});
+
+	it("slate null -> Active (—); stats unavailable -> every Open —, never 0 or a partial sum", () => {
+		const counts = ourMarketsTabCounts({
+			slate: null,
+			groups: [LIVE_QUOTING_GROUP],
+			exposureUnavailable: false,
+			exposureTruncated: true,
+			upcomingRowCount: 0,
+		});
+		expect(counts).toEqual({ active: "—", holding: "1+", upcoming: "0" });
+		expect(
+			ourMarketsTabCounts({
+				slate: null,
+				groups: [],
+				exposureUnavailable: true,
+				exposureTruncated: false,
+				upcomingRowCount: 0,
+			}).holding,
+		).toBe("—");
+
+		// LIVE_QUOTING_GROUP carries server fillsCount 6 / openOrdersCount 2 and an
+		// inline line makerStats; without the stats read neither may leak through.
+		const rows = mergeMarketsWithSlate([LIVE_QUOTING_GROUP], SLATE, "all");
+		expect(rows.every((row) => row.openOrdersCount === null)).toBe(true);
+		expect(
+			rows.every(
+				(row) =>
+					groupFillsAndOpen(row).openOrdersCount === null &&
+					groupFillsAndOpen(row).fillsCount === null,
+			),
+		).toBe(true);
+		render(
+			<MarketsTable groups={rows} showCopyColumns={false} showSlateColumns />,
+		);
+		expect(screen.queryByText("6 / 2")).not.toBeInTheDocument();
+		expect(screen.queryByText(/^0 \/ 0$/)).not.toBeInTheDocument();
 	});
 });
