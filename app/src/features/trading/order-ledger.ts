@@ -63,6 +63,7 @@ import {
 	restingOrder,
 	unresolvedOrder,
 } from "@/shared/db/order-ledger-predicates";
+import { noteServiceReadTimeout } from "@/shared/db/service-read-stall";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	diagnosticTokenId,
@@ -368,6 +369,15 @@ function materializeIntentAggregates(
 	return out;
 }
 
+/** Each maker ledger read's whole deadline: queue wait plus execution (bug.5179, bug.5200). */
+export const MAKER_READ_DEADLINE_MS = 2_500;
+
+function makerReadTimeoutError(): Error & { code: string } {
+	return Object.assign(new Error("maker_ledger_read_timeout"), {
+		code: "57014",
+	});
+}
+
 export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 	if (!deps.readDb) {
 		throw new Error("order_ledger_read_db_required");
@@ -392,13 +402,44 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		fn: (tx: PostgresJsDatabase<Record<string, unknown>>) => Promise<T>,
 	): Promise<T> =>
 		timeDbOnPool("service_read", (marks) => {
-			const read = () =>
-				deps.readDb.transaction(async (tx) => {
+			if (!admitRead) {
+				return deps.readDb.transaction(async (tx) => {
 					marks.held();
-					await tx.execute(sql`SET LOCAL statement_timeout = '2500ms'`);
+					await tx.execute(
+						sql`SET LOCAL statement_timeout = '${sql.raw(String(MAKER_READ_DEADLINE_MS))}ms'`,
+					);
 					return fn(tx);
 				});
-			return admitRead ? admitRead(read) : read();
+			}
+			// bug.5200: the queue wait counts against this read's own deadline. An
+			// expired read never runs; an admitted one gets only the time it has left.
+			const deadlineAt = Date.now() + MAKER_READ_DEADLINE_MS;
+			let expired = false;
+			const read = admitRead(() => {
+				const remainingMs = deadlineAt - Date.now();
+				if (expired || remainingMs <= 0) throw makerReadTimeoutError();
+				return deps.readDb.transaction(async (tx) => {
+					marks.held();
+					await tx.execute(
+						sql`SET LOCAL statement_timeout = '${sql.raw(String(Math.max(1, Math.trunc(remainingMs))))}ms'`,
+					);
+					return fn(tx);
+				});
+			});
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			return Promise.race([
+				read,
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(
+						() => {
+							expired = true;
+							noteServiceReadTimeout(deps.readDb);
+							reject(makerReadTimeoutError());
+						},
+						Math.max(0, deadlineAt - Date.now()),
+					);
+				}),
+			]).finally(() => clearTimeout(timer));
 		});
 
 	// `forTenant(ctx)` opens a `withTenantScope(appDb, ctx.created_by_user_id, ...)`
