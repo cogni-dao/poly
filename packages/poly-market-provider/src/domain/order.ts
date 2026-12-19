@@ -220,10 +220,41 @@ export type Fill = z.infer<typeof FillSchema>;
  *   if (result.status === "not_found") { ... }
  *   const receipt = result.found;
  */
-export type GetOrderResult = { found: OrderReceipt } | { status: "not_found" };
+export type GetOrderResult =
+	| { found: OrderReceipt }
+	| { status: "not_found"; readonly simulatorLost?: PaperSimulatorLost };
+
+/**
+ * bug.5201 — the paper sidecar proved this order id was issued by a prior
+ * sidecar boot. Every boot keeps its simulator in an ephemeral data dir, so
+ * the order no longer exists anywhere and can never fill. Paper venue only;
+ * a plain `not_found` never carries it.
+ */
+export interface PaperSimulatorLost {
+	readonly issuedBoot: string;
+	readonly currentBoot: string;
+}
 
 export const VenueFillRoleSchema = z.enum(["maker", "taker", "mixed"]);
 export type VenueFillRole = z.infer<typeof VenueFillRoleSchema>;
+
+/**
+ * One own execution of one order (task.1791071157). `role` is the leg our order
+ * played in the trade; `feeRateBps` is our leg's rate (maker_orders[].fee_rate_bps
+ * as maker, trade.fee_rate_bps as taker). `matchTime` is ISO-8601 or null when
+ * the venue stamp is unparseable (the ledger then refuses to store the order).
+ */
+export interface OwnOrderTrade {
+	readonly tradeId: string;
+	readonly tokenId: string;
+	readonly side: "BUY" | "SELL";
+	readonly price: number;
+	readonly shares: number;
+	readonly role: "maker" | "taker";
+	readonly feeRateBps: number | null;
+	readonly matchTime: string | null;
+	readonly txHash: string | null;
+}
 
 /**
  * One order's executions read from the authenticated CLOB trade history
@@ -238,6 +269,8 @@ export interface OrderTradeFills {
 	/** Volume-weighted execution price; null when nothing executed. */
 	readonly fillPrice: number | null;
 	readonly tradeIds: readonly string[];
+	/** Per-trade executions behind the aggregate (task.1791071157). */
+	readonly trades?: readonly OwnOrderTrade[];
 	/** Proven execution role across all attributed trades; null when nothing executed. */
 	readonly executionRole?: VenueFillRole | null;
 }
@@ -276,7 +309,10 @@ export interface OrderTradeFillsQuery {
 export type CancelOrderOutcome =
 	| { readonly status: "canceled" }
 	| { readonly status: "not_canceled"; readonly reason: string }
-	| { readonly status: "not_found" }
+	| {
+			readonly status: "not_found";
+			readonly simulatorLost?: PaperSimulatorLost;
+	  }
 	| { readonly status: "unconfirmed" };
 
 /** Venue reasons are free text; logs and ledger rows keep a bounded prefix. */

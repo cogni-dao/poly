@@ -564,6 +564,65 @@ describe("aggregateRealizedFillForOrder", () => {
 		expect(fill?.filledSizeUsdc).toBeCloseTo(0.3, 12);
 	});
 
+	it("returns one trade per execution with our leg's rate, side, token and time (task.1791071157)", () => {
+		const fill = aggregateRealizedFillForOrder("our-order", [
+			trade({
+				id: "t-maker",
+				side: "BUY",
+				asset_id: "token-1",
+				match_time: "1700000000",
+				transaction_hash: "0xdead",
+				fee_rate_bps: "30",
+				maker_orders: [
+					{
+						order_id: "our-order",
+						matched_amount: "2.5",
+						price: "0.12",
+						fee_rate_bps: "0",
+						asset_id: "token-1",
+					},
+				],
+			}),
+			trade({
+				id: "t-taker",
+				taker_order_id: "our-order",
+				side: "SELL",
+				asset_id: "token-2",
+				size: "1",
+				price: "0.5",
+				fee_rate_bps: "30",
+				match_time: "1700000001",
+			}),
+		]);
+		expect(fill?.trades).toEqual([
+			{
+				tradeId: "t-maker",
+				tokenId: "token-1",
+				side: "SELL",
+				price: 0.12,
+				shares: 2.5,
+				role: "maker",
+				feeRateBps: 0,
+				matchTime: "2023-11-14T22:13:20.000Z",
+				txHash: "0xdead",
+			},
+			{
+				tradeId: "t-taker",
+				tokenId: "token-2",
+				side: "SELL",
+				price: 0.5,
+				shares: 1,
+				role: "taker",
+				feeRateBps: 30,
+				matchTime: "2023-11-14T22:13:21.000Z",
+				txHash: null,
+			},
+		]);
+		expect(fill?.trades.reduce((sum, t) => sum + t.shares, 0)).toBe(
+			fill?.totalShares,
+		);
+	});
+
 	it.each([
 		["failed", [trade({ status: "FAILED" })]],
 		["wire failed", [trade({ status: "TRADE_STATUS_FAILED" })]],
@@ -1533,6 +1592,7 @@ describe("PolymarketClobAdapter", () => {
 				filledShares: 0,
 				filledUsdc: 0,
 				fillPrice: null,
+				trades: expect.any(Array),
 				tradeIds: [],
 				executionRole: null,
 			});
@@ -1712,6 +1772,7 @@ describe("PolymarketClobAdapter", () => {
 					filledShares: 4,
 					filledUsdc: 2,
 					fillPrice: 0.5,
+					trades: expect.any(Array),
 					tradeIds: ["t-m1"],
 					executionRole: "maker",
 				},
@@ -1723,6 +1784,7 @@ describe("PolymarketClobAdapter", () => {
 					filledShares: 3,
 					filledUsdc: 1.4,
 					fillPrice: 1.4 / 3,
+					trades: expect.any(Array),
 					tradeIds: ["t-m1", "t-t1"],
 					executionRole: "mixed",
 				},
@@ -1738,6 +1800,7 @@ describe("PolymarketClobAdapter", () => {
 					filledShares: 0,
 					filledUsdc: 0,
 					fillPrice: null,
+					trades: [],
 					tradeIds: [],
 					executionRole: null,
 				},

@@ -112,7 +112,7 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 import type { DecisionRowWriter } from "./decision-batch-writer";
 import { finalCancellationObservation } from "./ledger-lifecycle";
 import { timedLedgerOp } from "./ledger-timing";
-import { extractVenueFillRole } from "./order-ledger";
+import { extractVenueFillRole, ownTradesInput } from "./order-ledger";
 import {
 	AlreadyRestingError,
 	type DecisionBatchRow,
@@ -139,6 +139,28 @@ export type QuoteSessionState =
 	| "resting"
 	| "cancel_pending"
 	| "blocked";
+
+/**
+ * What the session may still own, read synchronously (bug.5202 slot yield).
+ * Every count is "may own": a caller treats any non-zero count, a missing
+ * decision or a non-idle state as owning.
+ */
+export interface QuoteSessionHoldings {
+	readonly state: QuoteSessionState;
+	/** Acknowledged orders the session believes rest; a failed cancel stays here. */
+	readonly ownedOrders: number;
+	/** Placements past their pending-row write and not yet acknowledged or refused. */
+	readonly placingOrders: number;
+	/** Matched or venue-unknown cancels whose fills are not yet in inventory. */
+	readonly unsettledOrders: number;
+	/** Own fills still held in memory (the exposure read may not show them yet). */
+	readonly recentFills: number;
+	/** The latest planned decision; null before the first. */
+	readonly lastDecision: {
+		readonly quoting: boolean;
+		readonly reason: string;
+	} | null;
+}
 
 /** An owned order the venue acknowledged and the session believes rests. */
 export interface QuoteSessionOrder {
@@ -337,6 +359,8 @@ export interface QuoteSessionHandle {
 	wake(trigger: QuoteTrigger): void;
 	state(): QuoteSessionState;
 	ownOrders(): readonly QuoteSessionOrder[];
+	/** Synchronous ownership read; no I/O (bug.5202). */
+	holdings(): QuoteSessionHoldings;
 	/** Resolves once the drain is idle; for tests and orderly shutdown. */
 	idle(): Promise<void>;
 	stop(mode?: "handover"): Promise<void>;
@@ -652,6 +676,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			attempts: number;
 		}
 	>();
+	/**
+	 * Settlements abandoned without a resolved receipt (retry budget spent, or no
+	 * trade-history fallback). The reconciler may still promote their fill later,
+	 * so the session counts them as owned for its lifetime and is never yielded
+	 * as idle (bug.5202 review wia-e822fc01).
+	 */
+	let abandonedSettlements = 0;
 	/** The last frame decision row (written or in flight): one row per plan. */
 	let lastFrameRow: { signature: string; correlationId: string } | null = null;
 	const scheduleInterval = deps.setInterval ?? globalThis.setInterval;
@@ -660,6 +691,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let firstBatch: "pending" | "claimed" | "accepted" | "uncertain" = "pending";
 	let state: QuoteSessionState = "synchronizing";
 	let owned: QuoteSessionOrder[] = [];
+	/** Placements between their pending-row write and their venue outcome. */
+	let placing = 0;
+	let lastDecision: QuoteSessionHoldings["lastDecision"] = null;
 	let pending: QuoteTrigger | null = null;
 	let draining: Promise<void> | null = null;
 	let needsSync = true;
@@ -1257,6 +1291,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					? { realized_fill_source: resolvedFillSource }
 					: {}),
 				...(venueFillRole ? { venue_fill_role: venueFillRole } : {}),
+				...ownTradesInput(receipt.attributes),
 				...(finalObservation
 					? { final_order_observation: finalObservation }
 					: {}),
@@ -1273,6 +1308,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (stopping) return;
 			if (entry.attempts >= 10) {
 				pendingSettlements.delete(key);
+				abandonedSettlements += 1;
 				log.warn(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1316,6 +1352,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						entry.kind = "not_found_live";
 					} else {
 						pendingSettlements.delete(key);
+						abandonedSettlements += 1;
 						continue;
 					}
 				}
@@ -1352,6 +1389,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 								...(fills.executionRole
 									? { venueFillRole: fills.executionRole }
 									: {}),
+								...(fills.trades ? { realizedTrades: fills.trades } : {}),
 							},
 						};
 						noteFill(entry.target, syntheticReceipt, "cancel_read");
@@ -1368,6 +1406,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							...(fills.executionRole
 								? { venue_fill_role: fills.executionRole }
 								: {}),
+							...(fills.trades ? { trades: fills.trades } : {}),
 							reason: entry.reason,
 							hot: true,
 						});
@@ -1977,7 +2016,31 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		coalescedWakes: number;
 	}
 
+	/** Counts the placement in `placing` until its outcome settles (bug.5202). */
 	async function place(
+		order: QuoteOrderIntent,
+		decision: QuoteDecision,
+		trigger: QuoteTrigger,
+		nowMs: number,
+		timing: EvaluationTiming,
+		dispatchFence?: () => boolean,
+	): Promise<"unsent" | "accepted" | "uncertain"> {
+		placing += 1;
+		try {
+			return await placeCounted(
+				order,
+				decision,
+				trigger,
+				nowMs,
+				timing,
+				dispatchFence,
+			);
+		} finally {
+			placing -= 1;
+		}
+	}
+
+	async function placeCounted(
 		order: QuoteOrderIntent,
 		decision: QuoteDecision,
 		trigger: QuoteTrigger,
@@ -2586,6 +2649,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		});
 		timing.decideMs = deps.now() - decideStartMs;
 		tracking.decided = true;
+		lastDecision = {
+			quoting: decision.status !== "blocked" && decision.quoting,
+			reason: decision.reason,
+		};
 		tracking.outcome =
 			decision.status === "blocked"
 				? "blocked"
@@ -2887,6 +2954,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		wake,
 		state: () => state,
 		ownOrders: () => [...owned],
+		holdings: () => ({
+			state,
+			ownedOrders: owned.length,
+			placingOrders: placing,
+			unsettledOrders: pendingSettlements.size + abandonedSettlements,
+			recentFills: fills.size,
+			lastDecision,
+		}),
 		async idle() {
 			while (draining) await draining;
 		},

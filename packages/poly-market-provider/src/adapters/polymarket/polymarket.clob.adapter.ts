@@ -55,6 +55,7 @@ import type {
 	OrderReceipt,
 	OrderTradeFills,
 	OrderTradeFillsQuery,
+	OwnOrderTrade,
 	VenueFillRole,
 } from "../../domain/order.js";
 import {
@@ -1911,6 +1912,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 							filledUsdc: 0,
 							fillPrice: null,
 							tradeIds: [],
+							trades: [],
 							executionRole: null,
 						},
 					});
@@ -1930,6 +1932,7 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 						filledUsdc: realized.filledSizeUsdc,
 						fillPrice: realized.fillPrice,
 						tradeIds: realized.tradeIds,
+						trades: realized.trades,
 						executionRole: realized.executionRole,
 					},
 				});
@@ -2793,7 +2796,32 @@ interface ClobRealizedFill {
 	totalShares: number;
 	fillPrice: number;
 	tradeIds: string[];
+	trades: OwnOrderTrade[];
 	executionRole: VenueFillRole;
+}
+
+/** Venue `match_time` (unix seconds, or `match_time_nano`) to ISO; null if unparseable. */
+function tradeMatchTimeIso(trade: Trade): string | null {
+	const nano = (trade as { match_time_nano?: unknown }).match_time_nano;
+	let ms: number | null = null;
+	if (typeof nano === "string" && /^[0-9]+$/.test(nano)) {
+		ms = Number(nano) / 1e6;
+	} else if (
+		typeof trade.match_time === "string" &&
+		/^[0-9]+(?:\.[0-9]+)?$/.test(trade.match_time)
+	) {
+		ms = Number(trade.match_time) * 1000;
+	} else if (typeof trade.match_time === "string") {
+		ms = Date.parse(trade.match_time);
+	}
+	if (ms === null || !Number.isFinite(ms)) return null;
+	const date = new Date(ms);
+	return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function tradeSide(value: unknown): "BUY" | "SELL" | null {
+	const upper = typeof value === "string" ? value.toUpperCase() : "";
+	return upper === "BUY" || upper === "SELL" ? upper : null;
 }
 
 /**
@@ -2809,6 +2837,7 @@ export function aggregateRealizedFillForOrder(
 	let totalShares = 0;
 	let filledSizeUsdc = 0;
 	const tradeIds: string[] = [];
+	const ownTrades: OwnOrderTrade[] = [];
 	const seen = new Set<string>();
 	let sawTaker = false;
 	let sawMaker = false;
@@ -2840,6 +2869,19 @@ export function aggregateRealizedFillForOrder(
 			filledSizeUsdc += shares * price;
 			sawTaker = true;
 			matched = true;
+			const takerSide = tradeSide(trade.side);
+			if (takerSide !== null)
+				ownTrades.push({
+				tradeId: trade.id,
+				tokenId: trade.asset_id,
+				side: takerSide,
+				price,
+				shares,
+				role: "taker",
+				feeRateBps: finiteNonNegative(trade.fee_rate_bps),
+				matchTime: tradeMatchTimeIso(trade),
+				txHash: trade.transaction_hash ?? null,
+			});
 		} else if (matchingMakers.length === 1) {
 			const maker = matchingMakers[0];
 			if (!maker) return null;
@@ -2850,6 +2892,32 @@ export function aggregateRealizedFillForOrder(
 			filledSizeUsdc += shares * price;
 			sawMaker = true;
 			matched = true;
+			// Our leg's token and side: the maker row carries them when the venue
+			// sends them; otherwise the opposite of the taker on the same token, or
+			// the taker's side on the other token (mint/merge match).
+			const takerSide = tradeSide(trade.side);
+			const makerToken = maker.asset_id || trade.asset_id;
+			const makerSide =
+				tradeSide(maker.side) ??
+				(takerSide === null
+					? null
+					: makerToken === trade.asset_id
+						? takerSide === "BUY"
+							? "SELL"
+							: "BUY"
+						: takerSide);
+			if (makerSide !== null)
+				ownTrades.push({
+				tradeId: trade.id,
+				tokenId: makerToken,
+				side: makerSide,
+				price,
+				shares,
+				role: "maker",
+				feeRateBps: finiteNonNegative(maker.fee_rate_bps),
+				matchTime: tradeMatchTimeIso(trade),
+				txHash: trade.transaction_hash ?? null,
+			});
 		}
 		if (!matched) return null;
 		tradeIds.push(trade.id);
@@ -2863,6 +2931,7 @@ export function aggregateRealizedFillForOrder(
 		totalShares,
 		fillPrice: filledSizeUsdc / totalShares,
 		tradeIds,
+		trades: ownTrades,
 		executionRole,
 	};
 }
@@ -2916,6 +2985,7 @@ export function mapOpenOrderToReceipt(
 			...(realized
 				? {
 						realizedTradeIds: realized.tradeIds,
+						realizedTrades: realized.trades,
 						venueFillRole: realized.executionRole,
 					}
 				: {}),

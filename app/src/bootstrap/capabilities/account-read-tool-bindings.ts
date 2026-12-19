@@ -33,6 +33,7 @@ import {
 	polyAccountReadCopyTradeOrdersOperation,
 	polyAccountReadCopyTradePnlOperation,
 	polyAccountReadMakerLedgerSnapshotOperation,
+	polyAccountReadOwnTradesOperation,
 	polyAccountReadMarketDeltasOperation,
 	polyAccountReadPortfolioSnapshotOperation,
 	polyAccountReadRecentAttemptsOperation,
@@ -65,6 +66,9 @@ import {
 	copyTradePnlExtra,
 	makerLedgerSnapshotAccountReadHandler,
 	makerLedgerSnapshotExtra,
+	classifyOwnTradesError,
+	ownTradesAccountReadHandler,
+	ownTradesExtra,
 	marketDeltasAccountReadHandler,
 	marketDeltasExtra,
 	PORTFOLIO_SNAPSHOT_TERMINAL_EVENT,
@@ -196,6 +200,13 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 			serverEnv().DEPLOY_ENVIRONMENT ?? "local",
 		),
 		extra: makerLedgerSnapshotExtra,
+	}),
+	"poly.account.own-trades.v1": () => ({
+		eventName:
+			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadOwnTradesOperation.id],
+		handler: ownTradesAccountReadHandler,
+		classifyError: classifyOwnTradesError,
+		extra: ownTradesExtra,
 	}),
 	"poly.account.algorithm-net-pnl.v1": () => ({
 		eventName:

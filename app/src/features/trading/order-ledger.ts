@@ -25,13 +25,14 @@
  */
 
 import { withTenantScope } from "@cogni/db-client";
+import { polyOrderTrades } from "@cogni/db-schema/copy-trade";
 import { toUserId, userActor } from "@cogni/ids";
 import {
 	polyAlgorithmInputSnapshots,
 	polyCopyTradeDecisions,
 	polyCopyTradeFills,
 } from "@cogni/poly-db-schema/copy-trade";
-import type { OrderIntent } from "@cogni/poly-market-provider";
+import type { OrderIntent, OwnOrderTrade } from "@cogni/poly-market-provider";
 import {
 	and,
 	count,
@@ -63,6 +64,7 @@ import {
 	restingOrder,
 	unresolvedOrder,
 } from "@/shared/db/order-ledger-predicates";
+import { noteServiceReadTimeout } from "@/shared/db/service-read-stall";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	diagnosticTokenId,
@@ -81,6 +83,10 @@ import {
 	STATEMENT_EXEC_MS_SQL,
 	timeDbOnPool,
 } from "./ledger-timing";
+import {
+	normalizeOwnTradeConditionId,
+	planOwnTrades,
+} from "./own-trades-recording";
 
 import {
 	type AlgorithmExposureRow,
@@ -368,6 +374,15 @@ function materializeIntentAggregates(
 	return out;
 }
 
+/** Each maker ledger read's whole deadline: queue wait plus execution (bug.5179, bug.5200). */
+export const MAKER_READ_DEADLINE_MS = 2_500;
+
+function makerReadTimeoutError(): Error & { code: string } {
+	return Object.assign(new Error("maker_ledger_read_timeout"), {
+		code: "57014",
+	});
+}
+
 export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 	if (!deps.readDb) {
 		throw new Error("order_ledger_read_db_required");
@@ -392,13 +407,44 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		fn: (tx: PostgresJsDatabase<Record<string, unknown>>) => Promise<T>,
 	): Promise<T> =>
 		timeDbOnPool("service_read", (marks) => {
-			const read = () =>
-				deps.readDb.transaction(async (tx) => {
+			if (!admitRead) {
+				return deps.readDb.transaction(async (tx) => {
 					marks.held();
-					await tx.execute(sql`SET LOCAL statement_timeout = '2500ms'`);
+					await tx.execute(
+						sql`SET LOCAL statement_timeout = '${sql.raw(String(MAKER_READ_DEADLINE_MS))}ms'`,
+					);
 					return fn(tx);
 				});
-			return admitRead ? admitRead(read) : read();
+			}
+			// bug.5200: the queue wait counts against this read's own deadline. An
+			// expired read never runs; an admitted one gets only the time it has left.
+			const deadlineAt = Date.now() + MAKER_READ_DEADLINE_MS;
+			let expired = false;
+			const read = admitRead(() => {
+				const remainingMs = deadlineAt - Date.now();
+				if (expired || remainingMs <= 0) throw makerReadTimeoutError();
+				return deps.readDb.transaction(async (tx) => {
+					marks.held();
+					await tx.execute(
+						sql`SET LOCAL statement_timeout = '${sql.raw(String(Math.max(1, Math.trunc(remainingMs))))}ms'`,
+					);
+					return fn(tx);
+				});
+			});
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			return Promise.race([
+				read,
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(
+						() => {
+							expired = true;
+							noteServiceReadTimeout(deps.readDb);
+							reject(makerReadTimeoutError());
+						},
+						Math.max(0, deadlineAt - Date.now()),
+					);
+				}),
+			]).finally(() => clearTimeout(timer));
 		});
 
 	// `forTenant(ctx)` opens a `withTenantScope(appDb, ctx.created_by_user_id, ...)`
@@ -2642,6 +2688,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							feesUsdc: polyCopyTradeFills.feesUsdc,
 							attributes: polyCopyTradeFills.attributes,
 							status: polyCopyTradeFills.status,
+							billingAccountId: polyCopyTradeFills.billingAccountId,
+							createdByUserId: polyCopyTradeFills.createdByUserId,
+							marketId: polyCopyTradeFills.marketId,
+							algorithmId: polyCopyTradeFills.algorithmId,
+							configHash: polyCopyTradeFills.configHash,
+							correlationId: polyCopyTradeFills.correlationId,
 						})
 						.from(polyCopyTradeFills)
 						.where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id))
@@ -2695,7 +2747,66 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							throw new Error("ledger_final_accounting_unconfirmed");
 					}
 
-					const attributesPatch = { ...patch, ...(fill?.attributes ?? {}) };
+					// task.1791071157 — one choke point for per-trade fills. Runs
+					// independent of fill acceptance (a row whose fill was already
+					// authoritative must still be recorded) and throws with the
+					// transaction, so trades and the cumulative fill commit together.
+					const ownTradeOrderId = input.order_id ?? current.orderId;
+					const ownTrades = planOwnTrades({
+						mode: current.mode,
+						trades: ownTradeOrderId ? input.trades : undefined,
+						targetShares: fill?.columns.shares ?? current.shares,
+						attributes: current.attributes,
+						postOnly:
+							(current.attributes as Record<string, unknown> | null)
+								?.post_only === true,
+						ledgerFeesUsdc:
+							fill?.columns.feesUsdc !== undefined
+								? fill.columns.feesUsdc
+								: current.feesUsdc,
+						toScaled: persistedLedgerShares,
+					});
+					if (ownTrades.action === "record" && ownTradeOrderId) {
+						await tx
+							.insert(polyOrderTrades)
+							.values(
+								ownTrades.rows.map((row) => ({
+									billingAccountId: current.billingAccountId,
+									createdByUserId: current.createdByUserId,
+									venueTradeId: row.venueTradeId,
+									orderId: ownTradeOrderId,
+									conditionId: normalizeOwnTradeConditionId(
+										current.marketId,
+									),
+									tokenId: row.tokenId,
+									side: row.side,
+									price: row.price,
+									shares: row.shares,
+									feeRateBps: row.feeRateBps,
+									feeUsdc: row.feeUsdc,
+									venueFillRole: row.venueFillRole,
+									matchTime: row.matchTime,
+									txHash: row.txHash,
+									algorithmId: current.algorithmId,
+									configHash: current.configHash,
+									correlationId: current.correlationId,
+								})),
+							)
+							.onConflictDoNothing({
+								target: [
+									polyOrderTrades.billingAccountId,
+									polyOrderTrades.orderId,
+									polyOrderTrades.venueTradeId,
+								],
+							});
+					}
+					const ownTradesAttributes =
+						ownTrades.action === "skip" ? {} : ownTrades.attributes;
+					const attributesPatch = {
+						...patch,
+						...(fill?.attributes ?? {}),
+						...ownTradesAttributes,
+					};
 					await tx
 						.update(polyCopyTradeFills)
 						.set({
@@ -3659,6 +3770,18 @@ export function extractVenueFillRole(
 	return raw === "maker" || raw === "taker" || raw === "mixed"
 		? raw
 		: undefined;
+}
+
+/**
+ * task.1791071157 — per-trade fills a receipt carries (`attributes.realizedTrades`),
+ * shaped as the `trades` field of `UpdateStatusInput`. Empty object when the
+ * receipt has none (the ledger then skips the own-trades step).
+ */
+export function ownTradesInput(
+	attributes: Record<string, unknown> | null | undefined,
+): { trades: readonly OwnOrderTrade[] } | Record<string, never> {
+	const raw = attributes?.realizedTrades;
+	return Array.isArray(raw) ? { trades: raw as OwnOrderTrade[] } : {};
 }
 
 /**

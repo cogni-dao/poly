@@ -15,9 +15,24 @@
  * @public
  */
 
-import { type BuildClientOptions, buildClient } from "./build-client";
+import {
+  type BuildClientOptions,
+  buildClient,
+  type InstrumentClient,
+} from "./build-client";
 
-export type { BuildClientOptions };
+export type { BuildClientOptions, InstrumentClient };
+
+/** Base `application_name` of the service-read pool; each client generation appends `:<boot>:<generation>` (bug.5200). */
+export const SERVICE_READ_APPLICATION_NAME = "cogni_service_read";
+
+/** Options of one service-read client generation (bug.5200). */
+export interface ServiceReadClientOptions extends BuildClientOptions {
+  /** Tagged `application_name`, e.g. `cogni_service_read:<boot>:<generation>`. Must start with {@link SERVICE_READ_APPLICATION_NAME}. */
+  applicationName?: string;
+  /** Observes every query this generation issues (the read watchdog). */
+  instrument?: InstrumentClient;
+}
 
 /**
  * Fallback `max` for the service (jobs/writers) pool for DIRECT callers (tests, scripts) that
@@ -52,7 +67,10 @@ export function createServiceDbClient(
  * Creates a Drizzle database client for READ-path service queries
  * (`app_service` role, BYPASSRLS — same credentials as createServiceDbClient,
  * separate pool). Dashboard/research read routes use this pool so background
- * jobs on the main service pool cannot starve them (task.5014). Role/RLS
+ * jobs on the main service pool cannot starve them (task.5014). The app builds
+ * one client per generation behind a stable read handle; each generation's
+ * `application_name` is `cogni_service_read:<boot>:<generation>` (bug.5200), so
+ * match it by prefix. Role/RLS
  * changes for the read path are explicitly out of scope here.
  *
  * @param options - Pool tuning; `max` is env-derived at the app layer
@@ -60,11 +78,29 @@ export function createServiceDbClient(
  */
 export function createServiceReadDbClient(
   connectionString: string,
-  options: BuildClientOptions = {}
+  options: ServiceReadClientOptions = {}
 ) {
-  return buildClient(connectionString, "cogni_service_read", {
-    max: options.max ?? DEFAULT_READ_POOL_MAX,
-  });
+  const applicationName =
+    options.applicationName ?? SERVICE_READ_APPLICATION_NAME;
+  if (!applicationName.startsWith(SERVICE_READ_APPLICATION_NAME)) {
+    throw new Error("service_read_application_name_prefix");
+  }
+  // Postgres truncates application_name past 63 bytes; a truncated tag could
+  // collide with another generation's, so refuse it.
+  if (Buffer.byteLength(applicationName, "utf8") > 63) {
+    throw new Error("service_read_application_name_too_long");
+  }
+  return buildClient(
+    connectionString,
+    applicationName,
+    {
+      max: options.max ?? DEFAULT_READ_POOL_MAX,
+      ...(options.sessionStatementTimeoutMs !== undefined
+        ? { sessionStatementTimeoutMs: options.sessionStatementTimeoutMs }
+        : {}),
+    },
+    options.instrument
+  );
 }
 
 /**

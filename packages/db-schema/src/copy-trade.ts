@@ -862,6 +862,11 @@ export const polyAlgorithmObservations = pgTable(
 		observedRevision: integer("observed_revision").notNull(),
 		leaderEpoch: integer("leader_epoch").notNull(),
 		buildSha: text("build_sha").notNull(),
+		/**
+		 * task.1791071152: the planner digest of the code this leader runs. Null on rows
+		 * written by older builds; readers treat null as an unknown version, never a match.
+		 */
+		plannerDigest: text("planner_digest"),
 		stopStatus: text("stop_status").notNull(),
 		observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
 		slate: jsonb("slate").$type<Record<string, unknown>>(),
@@ -943,6 +948,43 @@ export const polyMakerQuantTelemetry = pgTable(
 	],
 );
 
+/**
+ * Data class: State journal (poly-database-expert rule 1), task.1791071152.
+ * The twin follower's version state for one paper twin: one row per state change
+ * (`match`, `skew`, `unknown`, `source_off`). While a state holds, the follower
+ * refreshes `last_seen_at` every 120 s (coverage 210 s). `poly.twin-version-skew@1` folds these
+ * rows into hours of skew.
+ * Retention: the follower deletes rows whose `last_seen_at` is older than 37 days.
+ * Writer: the job leader's service pool only. SELECT RLS: owner and `account:read`.
+ */
+export const polyTwinVersionStates = pgTable(
+	"poly_twin_version_states",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		environment: text("environment").notNull(),
+		algorithmId: text("algorithm_id").notNull(),
+		startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+		lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull(),
+		state: text("state").notNull(),
+		reason: text("reason"),
+		sourceRevision: integer("source_revision"),
+		sourceKey: text("source_key"),
+		sourcePolicyHash: text("source_policy_hash"),
+		twinRevision: integer("twin_revision"),
+		twinKey: text("twin_key"),
+		twinPolicyHash: text("twin_policy_hash"),
+	},
+	(t) => [
+		primaryKey({
+			columns: [t.billingAccountId, t.environment, t.algorithmId, t.startedAt],
+		}),
+		check(
+			"poly_twin_version_states_state_check",
+			sql`${t.state} IN ('match','skew','unknown','source_off')`,
+		),
+	],
+);
+
 export type PolyMakerQuantTelemetry =
 	typeof polyMakerQuantTelemetry.$inferSelect;
 export type NewPolyMakerQuantTelemetry =
@@ -999,3 +1041,58 @@ export const polyMakerRuntimeState = pgTable(
 		index("poly_maker_runtime_state_expires_at_idx").on(t.expiresAt),
 	],
 );
+
+/**
+ * Data class: Ledger (poly-database-expert rule 1), task.1791071157.
+ * One row per own CLOB execution of one order: `(billing_account_id,
+ * order_id, venue_trade_id)`. Written forward-only by `OrderLedger.updateStatus`
+ * in the same transaction as the cumulative fill, all-or-none per order (the
+ * stored shares must sum to the ledger `shares`). Read through
+ * `poly.account.own-trades.v1` (`account:read`).
+ * Retention: kept indefinitely; ~340 B/row incl. index, ~5k maker trades/day
+ * is ~1.7 MB/day (well under the 1 GB/day line in rule 2).
+ * RLS: ENABLE + FORCE; owner and `account:read` SELECT, owner INSERT. The
+ * reconcilers write through serviceDb, so the INSERT policy is a backstop.
+ * `fee_usdc` is NULL unless it reconciles to the ledger `fees_usdc`; unknown
+ * is never zero. Lineage columns are copied from the ledger row.
+ */
+export const polyOrderTrades = pgTable(
+	"poly_order_trades",
+	{
+		billingAccountId: text("billing_account_id").notNull(),
+		createdByUserId: text("created_by_user_id").notNull(),
+		venueTradeId: text("venue_trade_id").notNull(),
+		orderId: text("order_id").notNull(),
+		conditionId: text("condition_id"),
+		tokenId: text("token_id").notNull(),
+		side: text("side").notNull(),
+		price: numeric("price", { precision: 20, scale: 8 }).notNull(),
+		shares: numeric("shares", { precision: 20, scale: 8 }).notNull(),
+		feeRateBps: numeric("fee_rate_bps", { precision: 12, scale: 4 }),
+		feeUsdc: numeric("fee_usdc", { precision: 20, scale: 8 }),
+		venueFillRole: text("venue_fill_role").notNull(),
+		matchTime: timestamp("match_time", { withTimezone: true }).notNull(),
+		txHash: text("tx_hash"),
+		algorithmId: text("algorithm_id"),
+		configHash: text("config_hash"),
+		correlationId: text("correlation_id"),
+	},
+	(t) => [
+		// (account, order, trade): the per-order completeness and unrecorded
+		// probes in the own-trades read seek this prefix instead of scanning
+		// the account's whole history.
+		primaryKey({
+			columns: [t.billingAccountId, t.orderId, t.venueTradeId],
+		}),
+		// Serves the read's keyset `(match_time, venue_trade_id, order_id)` in full.
+		index("poly_order_trades_account_time_idx").on(
+			t.billingAccountId,
+			t.matchTime,
+			t.venueTradeId,
+			t.orderId,
+		),
+	],
+);
+
+export type PolyOrderTrade = typeof polyOrderTrades.$inferSelect;
+export type NewPolyOrderTrade = typeof polyOrderTrades.$inferInsert;

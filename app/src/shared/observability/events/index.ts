@@ -21,6 +21,11 @@ export const EVENT_NAMES = {
 	...SHARED_EVENT_NAMES,
 	POLY_ORDER_TOKEN_SCOPE: "poly.order.token_scope",
 	DB_POOL_CONFIGURED: "adapter.db_pool.configured",
+	// bug.5200: the service-read watchdog found a stalled generation (its pg_stat_activity rows), then recycled it.
+	DB_SERVICE_READ_STALLED: "adapter.db_service_read.stalled",
+	DB_SERVICE_READ_RECYCLED: "adapter.db_service_read.recycled",
+	// bug.5200: a retired generation's terminate missed its budget and was retried.
+	DB_SERVICE_READ_TERMINATE_RETRIED: "adapter.db_service_read.terminate_retried",
 	// task.1791071082: the leader keeps its one app connection open while a quote session runs (start, stop, ping failure).
 	DB_POOL_KEEP_WARM: "adapter.db_pool.keep_warm",
 	// Node AI sandbox (story.0090): the push-token env provider warning and the cleanup tick.
@@ -117,6 +122,9 @@ export const EVENT_NAMES = {
 	POLY_WALLET_ENABLE_TRADING_COMPLETE:
 		"feature.poly_wallet_enable_trading.complete",
 	POLY_TRADER_TARGET_POSITIONS_V2: "poly.trader.target_positions_v2",
+	// Economic observation recovery: one attempt per observer tick, with the
+	// per-condition refusal reasons (bug.5147, bug.5195).
+	POLY_ECONOMIC_OBSERVATION_RECOVERY: "poly.economic_observation.recovery",
 	ADAPTER_POLY_WALLET_RESOLVE_ERROR: "adapter.poly_wallet.resolve_error",
 
 	// Poly redeem lifecycle bridge (task.5006)
@@ -164,6 +172,8 @@ export const EVENT_NAMES = {
 	// task.1791071044 — net P&L after fees of one algorithm over the order ledger.
 	POLY_ACCOUNT_ALGORITHM_NET_PNL_COMPLETE:
 		"feature.poly_account.algorithm_net_pnl.complete",
+	// task.1791071157 — own CLOB executions from saved facts.
+	POLY_ACCOUNT_OWN_TRADES_COMPLETE: "feature.poly_account.own_trades.complete",
 	// Account writes (story.5037): one terminal event per write capability, emitted ONLY by `executeAccountWrite`.
 	POLY_ACCOUNT_COPY_SETUP_APPLY_COMPLETE:
 		"feature.poly_account.copy_setup_apply.complete",
@@ -244,14 +254,19 @@ export const EVENT_NAMES = {
 	POLY_MAKER_QUANT_BREACH: "poly.maker_quant.breach",
 	POLY_MAKER_QUANT_TELEMETRY_FLUSH_FAILED:
 		"poly.maker_quant_telemetry.flush_failed",
+	// task.1791071152 (hub atom production-twin): the public stamp read, one line per follower
+	// tick (plan, journal state, refusal) and one line per follower command.
+	POLY_MAKER_TWIN_SOURCE_COMPLETE: "feature.poly_maker.twin_source.complete",
+	POLY_MAKER_TWIN_FOLLOW_TICK: "poly.maker_twin.follow_tick",
+	POLY_MAKER_TWIN_FOLLOW_COMMAND: "poly.maker_twin.follow_command",
 	// task.1791071087 (maker-ledger-lane decision 0): one line per maker ledger operation — `op`,
 	// `outcome`, `ledger_ms`, and per pool `<pool>_db_wall_ms` / `<pool>_db_wait_ms` /
 	// `<pool>_db_exec_ms` (pool = app | trading | service), so a before/after read names the
 	// connection that waited (`features/trading/ledger-timing.ts`).
 	POLY_QUOTE_SESSION_LEDGER_TIMING: "poly.quote_session.ledger_timing",
 	// task.1791071081: one line per re-rank of the market-maker's ranked universe — X and Y, the
-	// hysteresis rule, the chosen markets with their inputs, released markets, and the first
-	// excluded markets with reasons. Carries planner_digest (the ranker lives in the planner dir).
+	// chosen markets with their inputs, and the first excluded markets with reasons (bug.5202:
+	// rank no longer releases a slot; an idle session yields one, `market_released slot_yield`). Carries planner_digest (the ranker lives in the planner dir).
 	POLY_MARKET_MAKER_RANK: "poly.market_maker.rank",
 	// One line per minute per lane: venue frame time minus local receipt time (p50/max/min, n) of
 	// the maker's book frames, so a provider clock drift is visible. Ages never use the venue clock.

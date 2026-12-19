@@ -813,6 +813,30 @@ describe("market-exposure-service live+realized P/L, closedAt, and makerStats", 
 		expect(missingGroup?.lines[0]?.closedAt).toBeNull();
 	});
 
+	it("closed legs read only complete lifetime P/L; a partial proof stays null (bug.5195)", async () => {
+		const closed = position({ status: "closed", closedAt: "2026-10-02T15:30:00.000Z" });
+		const fact = (economicsCoverage: string, lifetimePnlUsdc: number | null): ComparisonEconomicFact => ({
+			mode: "live", conditionId: CID_A, tokenId: "101", heldShares: 0, currentValueUsdc: 0,
+			remainingBasisUsdc: 4, unrealizedPnlUsdc: -4, realizedPnlUsdc: 1.5, lifetimePnlUsdc,
+			inventoryCoverage: "complete", economicsCoverage,
+		});
+		const read = async (economicFact: ComparisonEconomicFact) =>
+			(await buildBoundedMarketExposureGroups({
+				db: emptyExposureDb({ [CID_A]: { tokenId: "101", eventSlug: "match-a" } }),
+				billingAccountId: ACCOUNT_ID, walletAddress: OUR_WALLET, mode: "live",
+				livePositions: [], closedPositions: [closed], positionFacts: [economicFact],
+			})).groups[0];
+		// The old unrealized + realized fallback would have reported -2.5 here.
+		const partial = await read(fact("partial", null));
+		const partialOwn = partial?.lines[0]?.participants.find((p) => p.side === "our_wallet");
+		expect(partialOwn?.net.pnlUsdc).toBeNull();
+		expect(partial?.lines[0]?.pnlUsd).toBeNull();
+		expect(partial?.pnlUsd).toBeNull();
+		const complete = await read(fact("complete", -7.588889));
+		expect(complete?.lines[0]?.participants.find((p) => p.side === "our_wallet")?.net.pnlUsdc).toBe(-7.59);
+		expect(complete?.pnlUsd).toBe(-7.59);
+	});
+
 	it("attachMakerConditionStatsToMarketGroups attaches makerStats per line and rolls up fillsCount & openOrdersCount", async () => {
 		const CID_COPY = `0x${"dd".repeat(32)}`;
 		const groups = await buildBoundedMarketExposureGroups({

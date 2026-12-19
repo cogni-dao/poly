@@ -39,10 +39,11 @@ export const GAMMA_SOCCER_TAG_ID = "100350";
 const SOCCER_MAX_PAGES = 3;
 /**
  * The ranked universe (task.1791071081) pages each list until Gamma runs out
- * of rows; this is only a safety bound (2,500 rows per list). A list that
- * reaches it is reported as truncated, never silently cut.
+ * of rows; this is only a safety bound (6,000 rows per list). A list that
+ * reaches it is reported as truncated, never silently cut. A Saturday slate
+ * held 2,900 open totals rows in band 1 (2026-12-19), past the old 2,500 bound.
  */
-export const GAMMA_UNIVERSE_MAX_PAGES = 25;
+export const GAMMA_UNIVERSE_MAX_PAGES = 60;
 /** Rows one list can return before it counts as truncated. */
 export const GAMMA_UNIVERSE_PAGE_CAP_ROWS =
 	GAMMA_UNIVERSE_MAX_PAGES * PAGE_LIMIT;
@@ -53,6 +54,12 @@ const GAMMA_UNIVERSE_BAND2_OFFSET_MIN_MS = 6 * 86_400_000;
 const GAMMA_UNIVERSE_BAND2_OFFSET_MAX_MS = 7 * 86_400_000;
 /** The market types the ranked universe lists for every sport. */
 const UNIVERSE_MARKET_TYPES = Object.freeze(["moneyline", "spreads", "totals"]);
+
+/** One Gamma `/markets/keyset` page. */
+const gammaKeysetPageSchema = z.object({
+	markets: z.array(z.unknown()),
+	next_cursor: z.string().nullish(),
+});
 
 /** The ranked universe's read: every row, and which lists hit the bound. */
 export interface GammaSportsUniverse {
@@ -540,6 +547,27 @@ export class GammaLiveGameClient {
 	}
 
 	private async read(url: URL): Promise<GammaMarketGame[]> {
+		return this.parseGames(await this.fetchJson(url));
+	}
+
+	/**
+	 * One `/markets/keyset` page: `{ markets, next_cursor }`. A missing or empty
+	 * cursor ends the list. Throws on a non-2xx or malformed reply.
+	 */
+	private async readKeyset(
+		url: URL,
+	): Promise<{ games: GammaMarketGame[]; nextCursor: string | null }> {
+		const body = gammaKeysetPageSchema.parse(await this.fetchJson(url));
+		return {
+			games: this.parseGames(body.markets),
+			nextCursor:
+				typeof body.next_cursor === "string" && body.next_cursor.length > 0
+					? body.next_cursor
+					: null,
+		};
+	}
+
+	private async fetchJson(url: URL): Promise<unknown> {
 		const controller = new AbortController();
 		const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 		try {
@@ -550,8 +578,15 @@ export class GammaLiveGameClient {
 			if (!response.ok) {
 				throw new Error(`gamma_http_${response.status}`);
 			}
+			return await response.json();
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	private parseGames(body: unknown): GammaMarketGame[] {
 			const nowMs = this.now();
-			const games = parseGammaMarketGames(await response.json(), {
+			const games = parseGammaMarketGames(body, {
 				nowMs,
 				resolveSport: ({ conditionId, eventSlug }) => {
 					const cidKey = conditionId.toLowerCase();
@@ -579,9 +614,6 @@ export class GammaLiveGameClient {
 				);
 			}
 			return games;
-		} finally {
-			clearTimeout(timer);
-		}
 	}
 
 	/** The game state of one condition's market; null when Gamma has no such market. */
@@ -739,10 +771,13 @@ export class GammaLiveGameClient {
 		sportsMarketType: string,
 		maxPages: number,
 	): Promise<{ rows: GammaMarketGame[]; truncated: boolean }> {
+		// Gamma refuses `/markets` offsets above 2,000 (HTTP 422 "offset too
+		// large, use /markets/keyset"), so the universe pages by keyset cursor.
 		const out: GammaMarketGame[] = [];
 		let truncated = false;
+		let cursor: string | null = null;
 		for (let page = 0; page < maxPages; page++) {
-			const url = new URL("/markets", this.baseUrl);
+			const url = new URL("/markets/keyset", this.baseUrl);
 			url.searchParams.set("sports_market_types", sportsMarketType);
 			if (tagId !== null) url.searchParams.set("tag_id", tagId);
 			url.searchParams.set("closed", "false");
@@ -751,11 +786,12 @@ export class GammaLiveGameClient {
 			url.searchParams.set("order", "volumeNum");
 			url.searchParams.set("ascending", "false");
 			url.searchParams.set("limit", String(PAGE_LIMIT));
-			url.searchParams.set("offset", String(page * PAGE_LIMIT));
-			const rows = await this.read(url);
-			out.push(...rows);
-			if (rows.length < PAGE_LIMIT) break;
+			if (cursor !== null) url.searchParams.set("after_cursor", cursor);
+			const { games, nextCursor } = await this.readKeyset(url);
+			out.push(...games);
+			if (nextCursor === null || games.length === 0) break;
 			if (page === maxPages - 1) truncated = true;
+			cursor = nextCursor;
 		}
 		return { rows: out, truncated };
 	}

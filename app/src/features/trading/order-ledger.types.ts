@@ -15,6 +15,7 @@
 import type {
 	OrderIntent,
 	OrderReceipt,
+	OwnOrderTrade,
 	VenueFillRole,
 } from "@cogni/poly-market-provider";
 
@@ -446,7 +447,25 @@ export interface NonExecutionProof {
 export type FinalOrderObservation =
 	| VenueGetOrderFinalObservation
 	| VenueTradeHistoryFinalObservation
-	| VenueCancelFinalObservation;
+	| VenueCancelFinalObservation
+	| PaperSimulatorLostFinalObservation;
+
+/**
+ * bug.5201 — the paper sidecar answered 410 `simulator_state_lost`: it started
+ * this account's simulator empty, so a prior boot's order and any unread
+ * outcome are gone. Only the fill saved from earlier paper receipts is final.
+ * Paper rows only; never a venue cancel or venue status claim.
+ */
+export interface PaperSimulatorLostFinalObservation {
+	source: "paper_simulator_lost";
+	order_id: string;
+	status: "canceled";
+	filled_size_usdc: number;
+	observed_at: string;
+	fill_evidence: "paper_order_receipt";
+	issued_boot: string;
+	current_boot: string;
+}
 
 /** The exact order read (`getOrder`) reported it canceled with this cumulative fill. */
 export interface VenueGetOrderFinalObservation {
@@ -504,6 +523,12 @@ export interface UpdateStatusInput {
 	realized_fill_source?: "clob_associated_trades" | "paper_order_receipt";
 	/** Proven venue execution role when `realized_fill_source = "clob_associated_trades"`. */
 	venue_fill_role?: VenueFillRole;
+	/**
+	 * Per-trade executions behind the cumulative fill (task.1791071157). Stored
+	 * all-or-none in `poly_order_trades` inside this transaction; absent for
+	 * callers with no CLOB trades (zero-fill cancel, paper, wallet refresh).
+	 */
+	trades?: readonly OwnOrderTrade[];
 	/**
 	 * Machine-readable promotion reason stored in `attributes.reason`.
 	 * Used by the reconciler to distinguish "clob_not_found" cancelations from

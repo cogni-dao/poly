@@ -91,7 +91,9 @@ describe("trader-comparison per-wallet SWR cache", () => {
   });
 
   it("serves the degraded response but evicts it, so the next request recomputes", async () => {
-    const degraded = await getTraderComparisonCached(hangingDb(), WALLETS, "1W");
+    const degraded = await getTraderComparisonCached(hangingDb(), WALLETS, "1W", {
+      healDb: fastEmptyDb(),
+    });
     expect(degraded.traders).toHaveLength(0);
     expect(degraded.warnings).toContainEqual(
       expect.objectContaining({
@@ -110,8 +112,9 @@ describe("trader-comparison per-wallet SWR cache", () => {
     const recovered = await getTraderComparisonCached(
       fastEmptyDb(),
       WALLETS,
-      "1W"
-    );
+      "1W", {
+      healDb: fastEmptyDb(),
+    });
     expect(recovered.traders).toHaveLength(1);
     expect(
       recovered.warnings.some(
@@ -121,16 +124,22 @@ describe("trader-comparison per-wallet SWR cache", () => {
   });
 
   it("complete per-wallet results stay cached (fresh hit answers without recompute)", async () => {
-    const first = await getTraderComparisonCached(fastEmptyDb(), WALLETS, "1W");
+    const first = await getTraderComparisonCached(fastEmptyDb(), WALLETS, "1W", {
+      healDb: fastEmptyDb(),
+    });
     // Second call passes a hanging Db: only a per-wallet cache hit can answer
     // instantly. The response is re-assembled per request, so compare content
     // (capturedAt comes from the shared cached compute → identical).
-    const second = await getTraderComparisonCached(hangingDb(), WALLETS, "1W");
+    const second = await getTraderComparisonCached(hangingDb(), WALLETS, "1W", {
+      healDb: fastEmptyDb(),
+    });
     expect(second).toEqual(first);
   });
 
   it("labels are not in the key: a differently-labeled request hits the same cache and is re-stamped", async () => {
-    const warm = await getTraderComparisonCached(fastEmptyDb(), WALLETS, "1W");
+    const warm = await getTraderComparisonCached(fastEmptyDb(), WALLETS, "1W", {
+      healDb: fastEmptyDb(),
+    });
     expect(warm.traders[0]?.label).toBe("RN1");
 
     // hangingDb proves no recompute happened — only the cached per-wallet
@@ -138,8 +147,9 @@ describe("trader-comparison per-wallet SWR cache", () => {
     const relabeled = await getTraderComparisonCached(
       hangingDb(),
       [{ address: RN1, label: "my favorite trader" }],
-      "1W"
-    );
+      "1W", {
+      healDb: fastEmptyDb(),
+    });
     expect(relabeled.traders).toHaveLength(1);
     expect(relabeled.traders[0]?.label).toBe("my favorite trader");
 
@@ -148,8 +158,9 @@ describe("trader-comparison per-wallet SWR cache", () => {
     const unlabeled = await getTraderComparisonCached(
       hangingDb(),
       [{ address: RN1 }],
-      "1W"
-    );
+      "1W", {
+      healDb: fastEmptyDb(),
+    });
     expect(unlabeled.traders[0]?.label).toBe(
       `${RN1.slice(0, 6)}...${RN1.slice(-4)}`
     );
@@ -157,7 +168,9 @@ describe("trader-comparison per-wallet SWR cache", () => {
 
   it("assembles mixed warm/cold wallets: warm target from cache, cold slow wallet degrades", async () => {
     // Warm RN1 only.
-    await getTraderComparisonCached(fastEmptyDb(), WALLETS, "1W");
+    await getTraderComparisonCached(fastEmptyDb(), WALLETS, "1W", {
+      healDb: fastEmptyDb(),
+    });
 
     // Request RN1 + swisstony against a hanging Db: RN1 answers from cache,
     // swisstony exceeds the 40ms budget and degrades to a warning.
@@ -167,8 +180,9 @@ describe("trader-comparison per-wallet SWR cache", () => {
         { address: RN1, label: "RN1" },
         { address: SWISSTONY, label: "swisstony" },
       ],
-      "1W"
-    );
+      "1W", {
+      healDb: fastEmptyDb(),
+    });
     expect(mixed.traders.map((t) => t.address)).toEqual([RN1]);
     expect(mixed.warnings).toContainEqual(
       expect.objectContaining({
@@ -187,8 +201,9 @@ describe("trader-comparison per-wallet SWR cache", () => {
         { address: RN1, label: "RN1" },
         { address: SWISSTONY, label: "swisstony" },
       ],
-      "1W"
-    );
+      "1W", {
+      healDb: fastEmptyDb(),
+    });
     expect(recovered.traders.map((t) => t.address)).toEqual([RN1, SWISSTONY]);
   });
 

@@ -217,6 +217,11 @@ export function startMarketMakerQuoteJob(
 	let stopping: Promise<void> | null = null;
 	return {
 		state: () => session.state(),
+		// bug.5202 — the lane's slot-yield read: session orders plus inventory.
+		holdings: () => ({
+			...session.holdings(),
+			inventory: runtime.inventory(),
+		}),
 		stop(mode) {
 			stopping ??= (async () => {
 				unsubscribe();

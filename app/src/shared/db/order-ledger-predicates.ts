@@ -52,7 +52,7 @@ export const finalCancellationProven = sql`(
         IN ('explicit_zero_size_matched','clob_associated_trades','paper_order_receipt'))
     OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_trade_history'
       AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'clob_order_trades_zero')
-    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' = 'venue_cancel'
+    OR (${polyCopyTradeFills.attributes}->'final_order_observation'->>'source' IN ('venue_cancel','paper_simulator_lost')
       AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'fill_evidence' = 'paper_order_receipt'))
   AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'order_id' = ${polyCopyTradeFills.orderId}
   AND ${polyCopyTradeFills.attributes}->'final_order_observation'->>'status' = 'canceled'

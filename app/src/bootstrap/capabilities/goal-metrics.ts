@@ -2,7 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 import { createMetricTools } from "@cogni-dao/ai-tools";
-import type { GoalsProgress, MetricService } from "@cogni-dao/metrics";
+import type {
+	GoalsProgress,
+	MetricCalculator,
+	MetricService,
+} from "@cogni-dao/metrics";
 /**
  * Module: `@bootstrap/capabilities/goal-metrics`
  * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@2`, `poly.algorithm-net-pnl@1`, `poly.db-runway@1`, and `poly.db-storage@1` until its row is retired).
@@ -43,9 +47,16 @@ export function createGoalMetrics(deps: {
 	marketDeltaReader?: MarketDeltaAggregateReader;
 	/** Ledger reader behind `poly.algorithm-net-pnl@1`; absent leaves it unregistered. */
 	algorithmNetPnlReader?: AlgorithmNetPnlReader;
+	/** task.1791071152: the hosted twin's calculators, built only where a twin is named. */
+	twinCalculators?: readonly MetricCalculator[];
 }) {
-	const { metricsQuery, marketDeltaReader, algorithmNetPnlReader, ...rest } =
-		deps;
+	const {
+		metricsQuery,
+		marketDeltaReader,
+		algorithmNetPnlReader,
+		twinCalculators,
+		...rest
+	} = deps;
 	return createPublishedGoalMetrics({
 		...rest,
 		node: getNodeId(),
@@ -62,6 +73,7 @@ export function createGoalMetrics(deps: {
 			...(algorithmNetPnlReader
 				? [createAlgorithmNetPnlCalculator({ read: algorithmNetPnlReader })]
 				: []),
+			...(twinCalculators ?? []),
 			// This node's own `poly_db_*` gauges, read through the same port as
 			// `http.requests@1`; absent series read unavailable (task.1791071027).
 			// `poly.db-runway@1` (days to a full volume) replaces `poly.db-storage@1`;
