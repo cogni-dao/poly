@@ -39,7 +39,9 @@ import {
 } from "./drizzle.service-client";
 import {
   createServiceReadHandle,
+  inspectServiceReadGeneration,
   type ServiceReadHandle,
+  terminateServiceReadGeneration,
 } from "./service-read-handle";
 
 /** Boot id for generation tags: 8 base36 time chars + 6 hex random, unique per process. */
@@ -83,33 +85,6 @@ export function getServiceReadHandle(): ServiceReadHandle {
       },
     });
   });
-}
-
-/** The old generation's backends as pg_stat_activity sees them (same role, exact tag). */
-export async function inspectServiceReadGeneration(
-  serviceDb: Database,
-  applicationName: string
-): Promise<Array<Record<string, unknown>>> {
-  const rows = await serviceDb.$client`SELECT pid, state, wait_event_type, wait_event,
-      backend_start, xact_start, query_start, state_change, left(query, 200) AS query
-    FROM pg_stat_activity
-    WHERE application_name = ${applicationName}
-      AND usename = current_user
-      AND pid <> pg_backend_pid()`;
-  return rows.map((row) => ({ ...row }));
-}
-
-/** pg_terminate_backend on ONLY this generation's tagged pids; returns how many ended. */
-export async function terminateServiceReadGeneration(
-  serviceDb: Database,
-  applicationName: string
-): Promise<number> {
-  const rows = await serviceDb.$client`SELECT pid, pg_terminate_backend(pid) AS terminated
-    FROM pg_stat_activity
-    WHERE application_name = ${applicationName}
-      AND usename = current_user
-      AND pid <> pg_backend_pid()`;
-  return rows.filter((row) => row.terminated === true).length;
 }
 
 /** The stable service-read handle's drizzle surface; keep it, never cache `$client` internals. */

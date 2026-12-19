@@ -98,6 +98,33 @@ export interface ServiceReadHandle {
   close(): Promise<void>;
 }
 
+/** The old generation's backends as pg_stat_activity sees them (same role, exact tag). */
+export async function inspectServiceReadGeneration(
+  serviceDb: Database,
+  applicationName: string
+): Promise<Array<Record<string, unknown>>> {
+  const rows = await serviceDb.$client`SELECT pid, state, wait_event_type, wait_event,
+      backend_start, xact_start, query_start, state_change, left(query, 200) AS query
+    FROM pg_stat_activity
+    WHERE application_name = ${applicationName}
+      AND usename = current_user
+      AND pid <> pg_backend_pid()`;
+  return rows.map((row) => ({ ...row }));
+}
+
+/** pg_terminate_backend on ONLY this generation's tagged pids; returns how many ended. */
+export async function terminateServiceReadGeneration(
+  serviceDb: Database,
+  applicationName: string
+): Promise<number> {
+  const rows = await serviceDb.$client`SELECT pid, pg_terminate_backend(pid) AS terminated
+    FROM pg_stat_activity
+    WHERE application_name = ${applicationName}
+      AND usename = current_user
+      AND pid <> pg_backend_pid()`;
+  return rows.filter((row) => row.terminated === true).length;
+}
+
 export function serviceReadApplicationName(
   bootId: string,
   generation: number,
