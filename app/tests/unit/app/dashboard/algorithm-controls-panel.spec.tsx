@@ -296,6 +296,7 @@ describe("AlgorithmControlsPanel", () => {
 	it("a dashboard save keeps the saved config keys the form does not edit (engineVersion, v1 keys)", async () => {
 		const v1Policy = {
 			...VALID_POLICY,
+			market: { ...VALID_POLICY.market, sports: ["nba", "cs2"] },
 			config: { ...VALID_POLICY.config, engineVersion: "v1", cancelP95Ms: 1500 },
 		};
 		const posts: Array<Record<string, unknown>> = [];
@@ -355,7 +356,14 @@ describe("AlgorithmControlsPanel", () => {
 		expect(posts[0]).toMatchObject({
 			action: "configure",
 			config: {
-				config: { engineVersion: "v1", cancelP95Ms: 1500, pairSum: 0.99 },
+				market: { kind: "ranked_universe", sports: ["nba", "cs2"] },
+				config: {
+					engineVersion: "v1",
+					cancelP95Ms: 1500,
+					pairSum: 0.99,
+					realizedLegCap: true,
+				},
+				risk: { nightLossStopUsd: 25 },
 			},
 		});
 	});

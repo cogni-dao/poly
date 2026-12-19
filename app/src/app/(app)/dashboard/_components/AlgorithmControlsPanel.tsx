@@ -728,6 +728,11 @@ function MakerPolicyEditor({
 						kind: "ranked_universe",
 						liveSlots: Number.parseInt(liveSlots, 10),
 						paperSlots: Number.parseInt(paperSlots, 10),
+						// The form does not edit the sports filter; keep the saved one.
+						...(policy.market.kind === "ranked_universe" &&
+						policy.market.sports !== undefined
+							? { sports: policy.market.sports }
+							: {}),
 					}
 				: marketKind === "condition"
 					? { kind: "condition", conditionId: conditionId.trim() }
