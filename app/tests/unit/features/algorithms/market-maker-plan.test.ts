@@ -3365,3 +3365,104 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		expect(afterNewFill.orders.map((o) => o.tokenId)).toEqual([B]);
 	});
 });
+
+describe("poly.market-maker.two-sided v1 inventory lean (skewSharesPerTick)", () => {
+	const LEAN: MarketMakerConfig = {
+		...DEFAULT_MARKET_MAKER_CONFIG,
+		engineVersion: "v1",
+		realizedLegCap: false,
+		cancelP95Ms: 5_000,
+		marketCapUsd: 1_000,
+		inventoryCapShares: 1_000,
+		skewSharesPerTick: 5,
+	};
+	const heldA = (shares: number): MarketMakerInput =>
+		input({
+			account: {
+				holdings:
+					shares > 0 ? [{ tokenId: A, shares, costUsdc: shares * 0.48 }] : [],
+				foreignExposure: [],
+				observedAtMs: NOW - 1_000,
+			},
+		});
+	const bidOf = (result: MarketMakerPlan, tokenId: string) =>
+		result.quotes.find((quote) => quote.tokenId === tokenId)?.limitPrice ??
+		null;
+
+	it("leans by its own step: round(n / skewSharesPerTick) ticks, heavy down and light up", () => {
+		const flat = plan(heldA(0), LEAN);
+		const leaned = plan(heldA(20), LEAN);
+		expect(flat.reason).toBe("quoted");
+		expect(bidOf(flat, A)).toBe(0.46);
+		expect(bidOf(leaned, A)).toBe(0.42);
+		// light leg rises by the lean but never above fair - 1 tick (0.51)
+		expect(bidOf(leaned, B)).toBe(0.51);
+	});
+
+	it("LEAN_NOT_CAP: below the cap, the cap value never changes a bid", () => {
+		for (let n = 0; n <= 195; n += 5) {
+			const at200 = plan(heldA(n), { ...LEAN, inventoryCapShares: 200 });
+			const at1000 = plan(heldA(n), { ...LEAN, inventoryCapShares: 1_000 });
+			expect(at200.quotes).toEqual(at1000.quotes);
+		}
+	});
+
+	it("MONOTONE: more unmatched shares never raise the heavy bid nor lower the light bid", () => {
+		let lastHeavy = Number.POSITIVE_INFINITY;
+		let lastLight = Number.NEGATIVE_INFINITY;
+		for (let n = 0; n <= 200; n += 5) {
+			const result = plan(heldA(n), LEAN);
+			const heavy = bidOf(result, A);
+			const light = bidOf(result, B);
+			if (heavy !== null) {
+				expect(heavy).toBeLessThanOrEqual(lastHeavy);
+				lastHeavy = heavy;
+			}
+			expect(light).not.toBeNull();
+			expect(light as number).toBeGreaterThanOrEqual(lastLight);
+			lastLight = light as number;
+		}
+	});
+
+	it("a heavy bid leaned below one tick withholds that leg (lean_floor) and keeps the hedge quoted", () => {
+		const result = plan(heldA(240), LEAN);
+		expect(result).toMatchObject({
+			status: "ready",
+			reason: "inventory_cap",
+			detail: "lean_floor",
+		});
+		expect(bidOf(result, A)).toBeNull();
+		expect(bidOf(result, B)).toBe(0.51);
+	});
+
+	it("absent skewSharesPerTick keeps the v1.0.0 lean round(2n / cap)", () => {
+		const { skewSharesPerTick: _omit, ...v100 } = LEAN;
+		const result = plan(heldA(20), { ...v100, inventoryCapShares: 40 });
+		// round(2 * 20 / 40) = 1 tick
+		expect(bidOf(result, A)).toBe(0.45);
+	});
+});
+
+describe("LEAN_NEUTRAL_AT_R: R + skewSharesPerTick 5 plans exactly as R", () => {
+	it("gives identical plans for every unmatched count below R's cap", async () => {
+		const { MARKET_MAKER_REFERENCE_CONFIG } = await import(
+			"@/features/algorithms/market-maker/presets"
+		);
+		const R = { ...MARKET_MAKER_REFERENCE_CONFIG, cancelP95Ms: 5_000 };
+		for (const shares of [0, 1, 2.5, 3, 5, 7.5, 8, 9, 9.99]) {
+			for (const heavy of [A, B]) {
+				const value = input({
+					account: {
+						holdings:
+							shares > 0 ? [{ tokenId: heavy, shares, costUsdc: shares * 0.5 }] : [],
+						foreignExposure: [],
+						observedAtMs: NOW - 1_000,
+					},
+				});
+				expect(plan(value, { ...R, skewSharesPerTick: 5 })).toEqual(
+					plan(value, R),
+				);
+			}
+		}
+	});
+});
