@@ -3227,7 +3227,7 @@ function createContainer(): Container {
 					universeModule,
 					sourcesModule,
 					paperModule,
-					riskModule,
+					guardModule,
 					cancelTelemetryModule,
 					metadataModule,
 				] = await Promise.all([
@@ -3239,7 +3239,7 @@ function createContainer(): Container {
 					import("@/adapters/server/market-data/sports-universe-source"),
 					import("@/bootstrap/jobs/market-maker-sources"),
 					import("@/features/paper-accounts"),
-					import("@/features/algorithms/market-maker/runtime"),
+					import("@/features/assignment-guards"),
 					import("@/features/algorithms/market-maker/runtime"),
 					import(
 						"@/features/wallet-analysis/server/poly-market-metadata-service"
@@ -3328,10 +3328,13 @@ function createContainer(): Container {
 								market: policy.market,
 								config: entryConfig,
 								maxMarkets: policy.maxMarkets,
-								risk: {
-									...policy.risk,
-									canaryStartMs: control.riskStart.getTime(),
-								},
+							};
+						// story.5046 — the assignment's loss and open-cost limits, owned
+						// outside the algorithm: the policy's `risk` plus its risk start.
+						const guardLimits: import("@/features/assignment-guards").AssignmentGuardLimits =
+							{
+								...policy.risk,
+								startMs: control.riskStart.getTime(),
 							};
 						const createdByUserId =
 							await paperModule.createPaperTenantUserResolver({
@@ -3417,13 +3420,12 @@ function createContainer(): Container {
 												"live_nba_moneyline_and_total"
 											? gamma.listMoneylinesAndNbaTotals(window)
 											: gamma.listMoneylines(window),
-							// task.1791071078 — the canary's loss stop, budget and open-cost
-							// cap: the maker's own fills in the ledger, marked at Gamma prices.
-							...(resolvedLane.risk === undefined
-								? {}
-								: {
-										readRisk: riskModule.createMarketMakerRiskReader({
-											limits: resolvedLane.risk,
+							// story.5046 — the assignment guard: the maker's own fills in the
+							// ledger, marked at Gamma prices, against the policy's limits.
+							guard: guardModule.createAssignmentGuard({
+								limits: guardLimits,
+								read: guardModule.createAssignmentRiskReader({
+											limits: guardLimits,
 											algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
 											exposureSince: timedMarketMakerRiskExposure(
 												(args) =>
@@ -3456,7 +3458,7 @@ function createContainer(): Container {
 												return rows;
 											},
 										}),
-									}),
+							}),
 							readConditionTokens: async (conditionId) =>
 								(await readGammaMarket(conditionId))?.tokens ?? null,
 							createFeed: (assignment) =>

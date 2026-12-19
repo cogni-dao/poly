@@ -28,6 +28,7 @@ import {
 const APP_ROOT = process.cwd();
 const ALGORITHMS_DIR = path.resolve(APP_ROOT, "src/features/algorithms");
 const TRADING_DIR = path.resolve(APP_ROOT, "src/features/trading");
+const GUARDS_DIR = path.resolve(APP_ROOT, "src/features/assignment-guards");
 const CAPABILITY_PLANE_DIR = path.resolve(
 	APP_ROOT,
 	"src/features/capability-plane",
@@ -39,7 +40,11 @@ const SELECTORS_DIR_NAME = "selectors";
 const SELECTORS_DIR = path.join(ALGORITHMS_DIR, SELECTORS_DIR_NAME);
 
 interface ParsedModuleFacts {
-	imports: Array<{ specifier: string; namedImports: string[] }>;
+	imports: Array<{
+		specifier: string;
+		namedImports: string[];
+		typeOnly: boolean;
+	}>;
 	impureCalls: string[];
 }
 
@@ -70,11 +75,19 @@ function parseModuleFacts(fileName: string, source: string): ParsedModuleFacts {
 		true,
 		fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
 	);
-	const imports: Array<{ specifier: string; namedImports: string[] }> = [];
+	const imports: Array<{
+		specifier: string;
+		namedImports: string[];
+		typeOnly: boolean;
+	}> = [];
 	const impureCalls: string[] = [];
 
-	function addImport(specifier: string, namedImports: string[]) {
-		imports.push({ specifier, namedImports });
+	function addImport(
+		specifier: string,
+		namedImports: string[],
+		typeOnly = false,
+	) {
+		imports.push({ specifier, namedImports, typeOnly });
 	}
 
 	function visit(node: ts.Node) {
@@ -83,11 +96,20 @@ function parseModuleFacts(fileName: string, source: string): ParsedModuleFacts {
 			ts.isStringLiteral(node.moduleSpecifier)
 		) {
 			const named: string[] = [];
-			const nb = node.importClause?.namedBindings;
+			const clause = node.importClause;
+			const nb = clause?.namedBindings;
 			if (nb && ts.isNamedImports(nb)) {
 				for (const el of nb.elements) named.push(el.name.text);
 			}
-			addImport(node.moduleSpecifier.text, named);
+			const typeOnly =
+				clause?.isTypeOnly === true ||
+				(clause !== undefined &&
+					clause.name === undefined &&
+					nb !== undefined &&
+					ts.isNamedImports(nb) &&
+					nb.elements.length > 0 &&
+					nb.elements.every((el) => el.isTypeOnly));
+			addImport(node.moduleSpecifier.text, named, typeOnly);
 		} else if (
 			ts.isExportDeclaration(node) &&
 			node.moduleSpecifier &&
@@ -272,13 +294,18 @@ function findSelectorViolations(
 }
 
 function findLayerViolations(
-	layer: "algorithms" | "trading" | "capability-plane" | "bootstrap",
+	layer:
+		| "algorithms"
+		| "trading"
+		| "capability-plane"
+		| "bootstrap"
+		| "assignment-guards",
 	fileName: string,
 	source: string,
 ): string[] {
 	const { imports } = parseModuleFacts(fileName, source);
 	const violations: string[] = [];
-	for (const { specifier } of imports) {
+	for (const { specifier, typeOnly } of imports) {
 		if (layer === "algorithms") {
 			if (
 				specifier.startsWith("@/adapters") ||
@@ -286,6 +313,17 @@ function findLayerViolations(
 				specifier.startsWith("@/app")
 			) {
 				violations.push(`algorithms layer violation: ${specifier}`);
+			}
+			// story.5046 NO_BLEED: an algorithm obeys an injected guard; it imports its types only.
+			if (specifier.startsWith("@/features/assignment-guards") && !typeOnly) {
+				violations.push(`NO_BLEED violation: ${specifier}`);
+			}
+		} else if (layer === "assignment-guards") {
+			if (
+				specifier.startsWith("@/features/algorithms") ||
+				specifier.startsWith("@/features/copy-trade")
+			) {
+				violations.push(`GUARD_IS_GENERIC violation: ${specifier}`);
 			}
 		} else if (layer === "trading") {
 			if (
@@ -382,6 +420,22 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 				'import { evaluateAlgorithm } from "@/features/algorithms";',
 			),
 		).toEqual(["TRADING_IS_GENERIC violation: @/features/algorithms"]);
+
+		expect(
+			findLayerViolations(
+				"assignment-guards",
+				"guard.ts",
+				'import { evaluateAlgorithm } from "@/features/algorithms";',
+			),
+		).toEqual(["GUARD_IS_GENERIC violation: @/features/algorithms"]);
+
+		expect(
+			findLayerViolations(
+				"algorithms",
+				"lane.ts",
+				'import { createAssignmentGuard } from "@/features/assignment-guards";\nimport type { AssignmentGuard } from "@/features/assignment-guards";\nimport { type AssignmentRiskReading } from "@/features/assignment-guards";',
+			),
+		).toEqual(["NO_BLEED violation: @/features/assignment-guards"]);
 
 		expect(
 			findLayerViolations(
@@ -541,6 +595,14 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		for (const file of walkTsFiles(TRADING_DIR)) {
 			const src = readFileSync(file, "utf8");
 			expect(findLayerViolations("trading", file, src), file).toEqual([]);
+		}
+
+		for (const file of walkTsFiles(GUARDS_DIR)) {
+			const src = readFileSync(file, "utf8");
+			expect(
+				findLayerViolations("assignment-guards", file, src),
+				file,
+			).toEqual([]);
 		}
 
 		for (const file of walkTsFiles(CAPABILITY_PLANE_DIR)) {

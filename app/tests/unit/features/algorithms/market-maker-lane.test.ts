@@ -32,8 +32,6 @@ import {
 	classifyObservationCondition,
 	createMarketMakerDecider,
 	createMarketMakerFactsFeed,
-	createMarketMakerRiskReader,
-	effectiveSlotMarketCapUsd,
 	evaluateCandidateObservation,
 	evaluateInitialBatchDispatch,
 	gameFromState,
@@ -49,18 +47,23 @@ import {
 	MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS,
 	type MarketMakerBookUpdate,
 	type MarketMakerGameMarket,
-	type MarketMakerRiskLimits,
-	type MarketMakerRiskReading,
 	type MarketMakerSessionHoldings,
 	marketMakerAssignment,
-	marketMakerNightStartMs,
-	marketMakerRiskStop,
 	marketMakerSlateSize,
-	measureMarketMakerRisk,
 	planMarketMakerSlate,
 	selectLiveNbaMoneyline,
 	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
+import {
+	type AssignmentGuardLimits,
+	type AssignmentRiskReading,
+	assignmentRiskStop,
+	createAssignmentGuard,
+	createAssignmentRiskReader,
+	guardNightStartMs,
+	measureAssignmentRisk,
+	slotCapacityUsd,
+} from "@/features/assignment-guards";
 import type { MakerEntry, WriteMakerEntry } from "@/ports";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
 
@@ -1120,8 +1123,8 @@ describe("market-maker slate (task.1791071066)", () => {
 			controlFresh: { value: boolean };
 			revision?: { value: number };
 		};
-		risk?: MarketMakerRiskLimits;
-		readRisk?: () => Promise<MarketMakerRiskReading>;
+		risk?: AssignmentGuardLimits;
+		readRisk?: () => Promise<AssignmentRiskReading>;
 		/** bug.5202: each job's ownership read; unset = the job has none (unknown). */
 		holdings?: (id: string) => MarketMakerSessionHoldings;
 		firstEntryWindowMs?: number;
@@ -1244,9 +1247,16 @@ describe("market-maker slate (task.1791071066)", () => {
 						? {}
 						: { firstEntryWindowMs: opts.firstEntryWindowMs }),
 				},
-				...(opts.risk ? { risk: opts.risk } : {}),
 			},
-			...(opts.readRisk ? { readRisk: opts.readRisk } : {}),
+			// story.5046: the assignment guard is built from the lane's limits.
+			...(opts.risk
+				? {
+						guard: createAssignmentGuard({
+							limits: opts.risk,
+							...(opts.readRisk ? { read: opts.readRisk } : {}),
+						}),
+					}
+				: {}),
 			listGameMarkets: async () =>
 				candidates.map((m) => withNormalizedLifecycle(m, nowRef.ms)),
 			listUniverse: async () => {
@@ -2530,13 +2540,13 @@ describe("market-maker slate (task.1791071066)", () => {
 		expect(h.stopped).toEqual([ids[0]]);
 	});
 	describe("broad canary money limits (task.1791071078)", () => {
-		const LIMITS: MarketMakerRiskLimits = {
+		const LIMITS: AssignmentGuardLimits = {
 			nightLossStopUsd: 30,
 			lossBudgetUsd: 100,
 			maxOpenCostUsd: 100,
-			canaryStartMs: Date.parse("2026-12-10T12:00:00Z"),
+			startMs: Date.parse("2026-12-10T12:00:00Z"),
 		};
-		const NIGHT = marketMakerNightStartMs(SLATE_NOW);
+		const NIGHT = guardNightStartMs(SLATE_NOW);
 		function riskState() {
 			const reading = {
 				nightStartMs: NIGHT,
@@ -2551,7 +2561,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				reading,
 				fails,
 				calls,
-				readRisk: async (): Promise<MarketMakerRiskReading> => {
+				readRisk: async (): Promise<AssignmentRiskReading> => {
 					calls.value += 1;
 					if (fails.value) throw new TypeError("ledger down");
 					return { ...reading };
@@ -2689,7 +2699,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			const h = slateLane({
 				maxMarkets: 10,
 				live: games.slice(0, 2),
-				risk: { ...LIMITS, canaryStartMs: SLATE_NOW + 60_000 },
+				risk: { ...LIMITS, startMs: SLATE_NOW + 60_000 },
 				readRisk: r.readRisk,
 			});
 			await h.begin();
@@ -3057,13 +3067,13 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 	});
 
 	it("starts each night at 12:00Z", () => {
-		expect(marketMakerNightStartMs(Date.parse("2026-12-13T02:00:00Z"))).toBe(
+		expect(guardNightStartMs(Date.parse("2026-12-13T02:00:00Z"))).toBe(
 			Date.parse("2026-12-12T12:00:00Z"),
 		);
-		expect(marketMakerNightStartMs(Date.parse("2026-12-12T11:59:59Z"))).toBe(
+		expect(guardNightStartMs(Date.parse("2026-12-12T11:59:59Z"))).toBe(
 			Date.parse("2026-12-11T12:00:00Z"),
 		);
-		expect(marketMakerNightStartMs(Date.parse("2026-12-12T12:00:00Z"))).toBe(
+		expect(guardNightStartMs(Date.parse("2026-12-12T12:00:00Z"))).toBe(
 			Date.parse("2026-12-12T12:00:00Z"),
 		);
 	});
@@ -3106,7 +3116,7 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		];
 		// Earlier: M2 resolved against our heavy leg (cost 14.5, worth 5).
 		const total = [...night, row(M2, "t3", 20, 12), row(M2, "t4", 5, 2.5)];
-		const reading = measureMarketMakerRisk({
+		const reading = measureAssignmentRisk({
 			nightStartMs: 7,
 			night,
 			total,
@@ -3124,7 +3134,7 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 			nightLossStopUsd: 30,
 			lossBudgetUsd: 100,
 			maxOpenCostUsd: 100,
-			canaryStartMs: 0,
+			startMs: 0,
 		};
 		const base = {
 			nightStartMs: 0,
@@ -3133,22 +3143,22 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 			openCostUsd: 99.99,
 			unmarkedShares: 0,
 		};
-		expect(marketMakerRiskStop(base, limits)).toBeNull();
-		expect(marketMakerRiskStop({ ...base, nightLossUsd: 30 }, limits)).toBe(
+		expect(assignmentRiskStop(base, limits)).toBeNull();
+		expect(assignmentRiskStop({ ...base, nightLossUsd: 30 }, limits)).toBe(
 			"night_loss_stop",
 		);
 		expect(
-			marketMakerRiskStop(
+			assignmentRiskStop(
 				{ ...base, nightLossUsd: 30, totalLossUsd: 100 },
 				limits,
 			),
 		).toBe("loss_budget_spent");
-		expect(marketMakerRiskStop({ ...base, openCostUsd: 100 }, limits)).toBe(
+		expect(assignmentRiskStop({ ...base, openCostUsd: 100 }, limits)).toBe(
 			"open_cost_cap",
 		);
 		// A profit is never a stop.
 		expect(
-			marketMakerRiskStop(
+			assignmentRiskStop(
 				{ ...base, nightLossUsd: -50, totalLossUsd: -50 },
 				limits,
 			),
@@ -3160,12 +3170,12 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		const noon = Date.parse("2026-12-14T12:00:00Z");
 		let now = noon - 1;
 		const calls: number[] = [];
-		const read = createMarketMakerRiskReader({
+		const read = createAssignmentRiskReader({
 			limits: {
 				nightLossStopUsd: 30,
 				lossBudgetUsd: 100,
 				maxOpenCostUsd: 100,
-				canaryStartMs: start,
+				startMs: start,
 			},
 			algorithmId: "poly.market-maker.two-sided",
 			exposureSince: async ({ since }) => {
@@ -3189,12 +3199,12 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 	it("reads tonight and the canary since its start from the ledger, and marks each condition once", async () => {
 		const sinces: Array<[string, string]> = [];
 		const marked: string[][] = [];
-		const read = createMarketMakerRiskReader({
+		const read = createAssignmentRiskReader({
 			limits: {
 				nightLossStopUsd: 30,
 				lossBudgetUsd: 100,
 				maxOpenCostUsd: 100,
-				canaryStartMs: Date.parse("2026-12-12T12:00:00Z"),
+				startMs: Date.parse("2026-12-12T12:00:00Z"),
 			},
 			algorithmId: "poly.market-maker.two-sided",
 			exposureSince: async (args) => {
@@ -6185,9 +6195,9 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		).toEqual({ lifecycle: "dropped", reason: "not_live_at_start" });
 	});
 
-	it("computes effectiveSlotMarketCapUsd headroom, bounds risk polling to 60s, and stamps risk_stopped on rank logs", async () => {
+	it("computes slotCapacityUsd headroom, bounds risk polling to 60s, and stamps risk_stopped on rank logs", async () => {
 		expect(
-			effectiveSlotMarketCapUsd({
+			slotCapacityUsd({
 				configuredMarketCapUsd: 50,
 				maxOpenCostUsd: 100,
 				openCostUsd: 20,
@@ -6195,7 +6205,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			}),
 		).toBe(20);
 		expect(
-			effectiveSlotMarketCapUsd({
+			slotCapacityUsd({
 				configuredMarketCapUsd: 10,
 				maxOpenCostUsd: 100,
 				openCostUsd: 0,
@@ -6203,7 +6213,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			}),
 		).toBe(10);
 		expect(
-			effectiveSlotMarketCapUsd({
+			slotCapacityUsd({
 				configuredMarketCapUsd: 10,
 				maxOpenCostUsd: 100,
 				openCostUsd: 110,
@@ -6212,7 +6222,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		).toBe(0);
 		// Bounds & NaN/Infinity guards: non-finite, non-positive limits/slots, and negative openCostUsd clamp.
 		expect(
-			effectiveSlotMarketCapUsd({
+			slotCapacityUsd({
 				configuredMarketCapUsd: 10,
 				maxOpenCostUsd: 100,
 				openCostUsd: -50,
@@ -6220,7 +6230,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			}),
 		).toBe(10);
 		expect(
-			effectiveSlotMarketCapUsd({
+			slotCapacityUsd({
 				configuredMarketCapUsd: 50,
 				maxOpenCostUsd: 100,
 				openCostUsd: -50,
@@ -6228,7 +6238,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			}),
 		).toBe(25);
 		expect(
-			effectiveSlotMarketCapUsd({
+			slotCapacityUsd({
 				configuredMarketCapUsd: 0,
 				maxOpenCostUsd: 100,
 				openCostUsd: 0,
@@ -6236,7 +6246,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			}),
 		).toBe(0);
 		expect(
-			effectiveSlotMarketCapUsd({
+			slotCapacityUsd({
 				configuredMarketCapUsd: -10,
 				maxOpenCostUsd: 100,
 				openCostUsd: 0,
@@ -6244,7 +6254,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			}),
 		).toBe(0);
 		expect(
-			effectiveSlotMarketCapUsd({
+			slotCapacityUsd({
 				configuredMarketCapUsd: 10,
 				maxOpenCostUsd: -5,
 				openCostUsd: -20,
@@ -6252,7 +6262,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			}),
 		).toBe(0);
 		expect(
-			effectiveSlotMarketCapUsd({
+			slotCapacityUsd({
 				configuredMarketCapUsd: 10,
 				maxOpenCostUsd: 0,
 				openCostUsd: 0,
@@ -6260,7 +6270,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			}),
 		).toBe(0);
 		expect(
-			effectiveSlotMarketCapUsd({
+			slotCapacityUsd({
 				configuredMarketCapUsd: 10,
 				maxOpenCostUsd: 100,
 				openCostUsd: 0,
@@ -6268,7 +6278,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			}),
 		).toBe(0);
 		expect(
-			effectiveSlotMarketCapUsd({
+			slotCapacityUsd({
 				configuredMarketCapUsd: 10,
 				maxOpenCostUsd: 100,
 				openCostUsd: 0,
@@ -6307,7 +6317,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 				targetLiveSlots: Number.POSITIVE_INFINITY,
 			},
 		]) {
-			expect(effectiveSlotMarketCapUsd(invalid)).toBe(0);
+			expect(slotCapacityUsd(invalid)).toBe(0);
 		}
 
 		const delays: number[] = [];
@@ -6398,12 +6408,6 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 					observationSlots: 4,
 				},
 				maxMarkets: 4,
-				risk: {
-					nightLossStopUsd: 30,
-					lossBudgetUsd: 100,
-					maxOpenCostUsd: 100,
-					canaryStartMs: BASE_NOW - 60_000,
-				},
 			},
 			listUniverse: async () => ({
 				markets: liveMarkets,
@@ -6412,12 +6416,20 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			}),
 			listGameMarkets: async () => liveMarkets,
 			readConditionTokens: async () => [...tokens],
-			readRisk: async () => ({
-				nightStartMs: marketMakerNightStartMs(clock.ms),
+			guard: createAssignmentGuard({
+				limits: {
+					nightLossStopUsd: 30,
+					lossBudgetUsd: 100,
+					maxOpenCostUsd: 100,
+					startMs: BASE_NOW - 60_000,
+				},
+				read: async () => ({
+				nightStartMs: guardNightStartMs(clock.ms),
 				nightLossUsd: 0,
 				totalLossUsd: 0,
 				openCostUsd,
 				unmarkedShares: 0,
+				}),
 			}),
 			createFeed: (assignment) => ({
 				current: () => ({

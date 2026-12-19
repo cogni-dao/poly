@@ -3,15 +3,14 @@
 
 /**
  * Module: `@features/copy-trade/market-maker-lane/lane`
- * Purpose: The market-maker lane (task.1791071054), its slate
- *   (task.1791071066) and the broad canary's money limits (task.1791071078):
- *   select up to `maxMarkets` live markets (live NBA moneylines in start
+ * Purpose: The market-maker lane (task.1791071054) and its slate
+ *   (task.1791071066): select up to `maxMarkets` live markets (live NBA moneylines in start
  *   order, every live NBA game's moneyline and busiest total by volume, the
  *   canary's soccer-then-NBA order, the ranked universe of task.1791071081,
  *   or one fixed condition), run one quote
  *   session per market, watch each for its final, admit the next live market
- *   while a slot is free, and halt every session when a loss stop, the loss
- *   budget or the open-cost cap is reached.
+ *   while a slot is free, and halt every session when the assignment guard
+ *   (story.5046, `@/features/assignment-guards`) says so.
  * Scope: Runtime logic behind injected ports (market list, condition tokens,
  *   feed and session factories, clock, timers, logger). Bootstrap only
  *   constructs the ports and starts/stops the lane. `planMarketMakerSlate` is
@@ -48,19 +47,13 @@
  *     never idle. Worst last rank yields first (unranked is worst), then
  *     condition id. The idle check and the stop run in one synchronous turn.
  *     The yielded market is spent and finished: this lane never re-enters it.
- *   - RISK_GATES_ADMISSION — a lane with `risk` limits admits a market only
- *     at or after the canary start and after a risk reading this interval
- *     holds every limit; a failed reading admits nothing, and three failed
- *     readings in a row halt the lane. Risk polling and logging run on a
- *     60 s bound, and each newly admitted session caps its `marketCapUsd`
- *     to its share of remaining `maxOpenCostUsd` headroom across live slots.
- *   - HALT_IS_RECOMPUTED — a halt lives in memory; after a restart the first
- *     reading recomputes it from the ledger (durable fills) and Gamma marks.
- *   - HALT_CANCELS_EVERYTHING — a reached limit stops every running session
+ *   - GUARD_GATES_ADMISSION — a lane with an assignment `guard` admits a
+ *     market only on an interval whose guard check admits; the lane never
+ *     computes risk. It polls the guard on the guard's bound and caps each
+ *     newly admitted session's `marketCapUsd` at the guard's slot capacity.
+ *   - HALT_CANCELS_EVERYTHING — a guard halt stops every running session
  *     (each cancels its owned orders) and logs one `risk_stop` line with the
- *     reason. The night stop holds until the next night (12:00Z), the loss
- *     budget for good; the open-cost cap and an unreadable risk lift once a
- *     reading holds every limit again.
+ *     reason. When a halt lifts is the guard's rule.
  * Side-effects: one timer; IO through the injected ports.
  * Links: https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-04409ecf,
  *   https://poly.cognidao.org/knowledge/inbox/contrib-poly-local-canonical-cognition-aad3dcd4 (slot yield),
@@ -81,6 +74,11 @@ import type {
 	QuoteSessionState,
 	RetainedOrders,
 } from "@/features/trading";
+import type {
+	AssignmentGuard,
+	AssignmentHaltReason,
+	AssignmentRiskReading,
+} from "@/features/assignment-guards";
 import type { MakerEntry } from "@/ports";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
@@ -106,13 +104,6 @@ import {
 	type MarketMakerGameMarket,
 	type MarketMakerUniverse,
 } from "./facts-feed";
-import {
-	effectiveSlotMarketCapUsd,
-	type MarketMakerRiskLimits,
-	type MarketMakerRiskReading,
-	type MarketMakerRiskStopReason,
-	marketMakerRiskStop,
-} from "./risk";
 import {
 	buildMarketMakerSlateSnapshot,
 	type MarketMakerSlateRankMeta,
@@ -159,8 +150,6 @@ export interface ResolvedMarketMakerLane {
 	 * `MARKET_MAKER_SLATE_MAX_MARKETS` (paper).
 	 */
 	readonly maxMarkets?: number;
-	/** The canary's money limits (task.1791071078); unset = no lane-level limits. */
-	readonly risk?: MarketMakerRiskLimits;
 }
 
 /** A resolved lane plus the tenant user read from its active connection row. */
@@ -286,10 +275,10 @@ export interface MarketMakerLaneDeps {
 	readonly captureExecution?: () => (() => boolean) | null;
 	readonly monotonicNow?: () => number;
 	/**
-	 * One risk reading (task.1791071078). Required when the lane has `risk`
-	 * limits: without it such a lane admits nothing.
+	 * The assignment guard (story.5046): the account's loss and open-cost
+	 * stops, decided outside the algorithm. Unset = no assignment limits.
 	 */
-	readonly readRisk?: () => Promise<MarketMakerRiskReading>;
+	readonly guard?: AssignmentGuard;
 	readonly logger: LoggerPort;
 	/**
 	 * The ranked selector's universe read (task.1791071081): every listed
@@ -1070,16 +1059,6 @@ export const MARKET_MAKER_SLATE_MAX_MARKETS = 50;
 export const MARKET_MAKER_LIVE_SLATE_MAX_MARKETS = 20;
 /** A refused or skipped market, or a list failure, logs at most once per window. */
 const PER_MARKET_LOG_EVERY_MS = 60_000;
-/** Risk polling and reading logs are bounded to 60 s so concurrent slots cannot drift. */
-const RISK_POLL_EVERY_MS = 60_000;
-const RISK_READING_LOG_EVERY_MS = RISK_POLL_EVERY_MS;
-/** Consecutive failed risk readings that halt the lane. */
-export const MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER = 3;
-
-/** Why a lane halted: a reached limit, or risk it could not read. */
-export type MarketMakerHaltReason =
-	| MarketMakerRiskStopReason
-	| "risk_unreadable";
 
 function errorName(error: unknown): string {
 	return error instanceof Error ? error.name : "unknown";
@@ -1158,8 +1137,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const schedule = deps.setTimeout ?? globalThis.setTimeout;
 	const cancel = deps.clearTimeout ?? globalThis.clearTimeout;
 	const everyMs = deps.selectEveryMs ?? 60_000;
-	const tickEveryMs = deps.lane.risk
-		? Math.min(everyMs, RISK_POLL_EVERY_MS)
+	const guard = deps.guard;
+	const tickEveryMs = guard
+		? Math.min(everyMs, guard.pollEveryMs)
 		: everyMs;
 	const selector = deps.lane.market;
 	const sportAllowlist =
@@ -1187,7 +1167,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let stopped = false;
 	let executionEnabled = false;
 	let riskClear = false;
-	let latestRiskReading: MarketMakerRiskReading | null = null;
 	// bumps on every execution change, so a risk read begun before it is discarded
 	let riskEpoch = 0;
 	let riskInFlight: { epoch: number; read: Promise<boolean> } | null = null;
@@ -1281,19 +1260,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	/** When the live market list last failed with a logged line. */
 	const listFailedAtMs = new Map<string, number>();
 	const skippedAtMs = new Map<string, number>();
-	/** The current halt, if any, and the night it began in. */
-	let halt: {
-		reason: MarketMakerHaltReason;
-		nightStartMs: number | null;
-	} | null = null;
-	/** Consecutive failed risk readings. */
-	let riskFailures = 0;
 	/** Ranked selector: each held market's rank at the last complete re-rank (null = unranked). */
 	const lastRank = new Map<string, number | null>();
-	/** When a failed risk reading last got its line. */
-	const riskFailedAtMs = new Map<string, number>();
-	/** When the risk reading and the pre-start refusal last got their lines. */
-	const riskLoggedAtMs = new Map<string, number>();
 
 	/** False after stop() or once the leader that started this lane lost its epoch. */
 	const live = () => !stopped && (deps.isCurrent?.() ?? true);
@@ -1336,7 +1304,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}
 	const riskStatusFields = () => ({
 		risk_stopped: !riskClear,
-		risk_stop_reason: !riskClear ? (halt?.reason ?? riskStopReason) : null,
+		risk_stop_reason: !riskClear
+			? (guard?.haltReason() ?? riskStopReason)
+			: null,
 	});
 	function stopSession(
 		session: SlateSession,
@@ -1908,18 +1878,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		initialBatch: QuoteSessionDeps["initialBatch"],
 		adoptRestingOrders?: RetainedOrders,
 	) {
-		const limits = deps.lane.risk;
-		const sessionMarketCapUsd =
-			limits && latestRiskReading
-				? effectiveSlotMarketCapUsd({
-						configuredMarketCapUsd: candidate.assignment.config.marketCapUsd,
-						maxOpenCostUsd: limits.maxOpenCostUsd,
-						openCostUsd: latestRiskReading.openCostUsd,
-						targetLiveSlots: maxMarkets,
-					})
-				: limits
-					? 0
-					: candidate.assignment.config.marketCapUsd;
+		const sessionMarketCapUsd = guard
+			? guard.slotCapUsd(candidate.assignment.config.marketCapUsd, maxMarkets)
+			: candidate.assignment.config.marketCapUsd;
 		const sessionAssignment: MarketMakerAssignment =
 			sessionMarketCapUsd === candidate.assignment.config.marketCapUsd
 				? candidate.assignment
@@ -2568,12 +2529,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	 * markets are not finished: they may quote again once the halt lifts.
 	 */
 	async function haltAll(
-		reason: MarketMakerHaltReason,
-		reading: MarketMakerRiskReading | null,
+		active: AssignmentGuard,
+		reason: AssignmentHaltReason,
+		reading: AssignmentRiskReading | null,
 	): Promise<void> {
 		riskClear = false;
-		const changed = halt?.reason !== reason;
-		halt = { reason, nightStartMs: reading?.nightStartMs ?? null };
+		const changed = active.recordHalt(reason, reading);
 		for (const id of sessions.keys()) revoke(id, "spent");
 		const running = [...sessions.entries()];
 		sessions.clear();
@@ -2586,7 +2547,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		try {
 			const results = await Promise.allSettled(stops);
 			if (!changed && running.length === 0) return;
-			const limits = deps.lane.risk;
 			log.warn(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -2596,9 +2556,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					total_loss_usd: reading?.totalLossUsd ?? null,
 					open_cost_usd: reading?.openCostUsd ?? null,
 					unmarked_shares: reading?.unmarkedShares ?? null,
-					night_loss_stop_usd: limits?.nightLossStopUsd ?? null,
-					loss_budget_usd: limits?.lossBudgetUsd ?? null,
-					max_open_cost_usd: limits?.maxOpenCostUsd ?? null,
+					...active.limitLogFields(),
 					stopped_markets: running.map(([conditionId]) => conditionId),
 					stop_failures: results.filter((r) => r.status === "rejected").length,
 				},
@@ -2610,129 +2568,52 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}
 
 	/**
-	 * The risk gate: true when this interval may admit markets. A lane without
-	 * limits always may; a lane with limits needs a reading that holds them.
+	 * The guard gate: true when this interval may admit markets. A lane without
+	 * a guard always may; with one, the guard decides (story.5046). The lane
+	 * awaits the read under its own epoch, so a stale read changes nothing.
 	 */
 	async function riskAllowsAdmission(): Promise<boolean> {
-		const limits = deps.lane.risk;
-		if (!limits) {
-			latestRiskReading = null;
+		if (!guard) {
 			riskStopReason = null;
 			return true;
 		}
-		if (halt?.reason === "loss_budget_spent") {
+		const ctx = () => ({
+			log,
+			nowMs: now(),
+			live: live(),
+			activeMarkets: sessions.size,
+		});
+		const refused = guard.refuseBeforeRead(ctx());
+		if (refused) {
 			riskClear = false;
-			latestRiskReading = null;
-			riskStopReason = halt.reason;
+			if (refused.stopReason !== undefined) riskStopReason = refused.stopReason;
 			return false;
 		}
-		// The budget counts fills from the canary start: before it, no limit
-		// could read a loss, so nothing is admitted.
-		if (now() < limits.canaryStartMs) {
-			riskClear = false;
-			latestRiskReading = null;
-			riskStopReason = "canary_not_started";
-			if (
-				!throttled(riskLoggedAtMs, "before_start", RISK_READING_LOG_EVERY_MS)
-			) {
-				log.info(
-					{
-						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-						phase: "market_pending",
-						reason: "canary_not_started",
-						canary_start_ms: limits.canaryStartMs,
-						active_markets: sessions.size,
-					},
-					"market-maker canary not started; admitting no market",
-				);
-			}
-			return false;
-		}
-		let reading: MarketMakerRiskReading;
+		let reading: AssignmentRiskReading;
 		const epoch = riskEpoch;
 		try {
-			if (!deps.readRisk) throw new Error("risk_reader_missing");
-			reading = await deps.readRisk();
+			reading = await guard.read();
 		} catch (error) {
 			// A failed read from an older execution epoch counts toward nothing.
 			if (epoch !== riskEpoch) return false;
 			riskClear = false;
-			latestRiskReading = null;
-			riskFailures += 1;
-			if (!live()) return false;
-			if (riskFailures >= MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER) {
-				riskStopReason = "risk_unreadable";
-				await haltAll("risk_unreadable", null);
-			} else {
-				riskStopReason = "risk_read_failed";
-				if (!throttled(riskFailedAtMs, "risk")) {
-					log.warn(
-						{
-							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-							phase: "risk_read_failed",
-							reason: errorName(error),
-							consecutive_failures: riskFailures,
-							halt_after: MARKET_MAKER_RISK_UNREADABLE_HALT_AFTER,
-							active_markets: sessions.size,
-						},
-						"market-maker risk reading failed; admitting no market this interval",
-					);
-				}
+			const verdict = guard.readFailed(error, ctx());
+			if (verdict.stopReason !== undefined) riskStopReason = verdict.stopReason;
+			if (verdict.kind === "halt") {
+				await haltAll(guard, verdict.reason, verdict.reading);
 			}
 			return false;
 		}
 		// bug.5180: a read begun before an execution change grants nothing,
 		// sizes nothing and resumes nothing.
 		if (epoch !== riskEpoch) return false;
-		latestRiskReading = reading;
-		riskFailures = 0;
-		riskFailedAtMs.clear();
-		if (!live()) return false;
-		if (!throttled(riskLoggedAtMs, "reading", RISK_READING_LOG_EVERY_MS)) {
-			log.info(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "risk_reading",
-					night_start_ms: reading.nightStartMs,
-					night_loss_usd: reading.nightLossUsd,
-					total_loss_usd: reading.totalLossUsd,
-					open_cost_usd: reading.openCostUsd,
-					unmarked_shares: reading.unmarkedShares,
-					halt_reason: halt?.reason ?? null,
-					active_markets: sessions.size,
-				},
-				"market-maker canary risk reading",
-			);
-		}
-		if (
-			halt?.reason === "night_loss_stop" &&
-			halt.nightStartMs === reading.nightStartMs
-		) {
-			riskStopReason = halt.reason;
+		const verdict = guard.readingArrived(reading, ctx());
+		if (verdict.stopReason !== undefined) riskStopReason = verdict.stopReason;
+		if (verdict.kind === "halt") {
+			await haltAll(guard, verdict.reason, verdict.reading);
 			return false;
 		}
-		const reason = marketMakerRiskStop(reading, limits);
-		if (reason !== null) {
-			riskStopReason = reason;
-			await haltAll(reason, reading);
-			return false;
-		}
-		riskStopReason = null;
-		if (halt !== null) {
-			log.info(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "risk_resumed",
-					previous_reason: halt.reason,
-					night_loss_usd: reading.nightLossUsd,
-					total_loss_usd: reading.totalLossUsd,
-					open_cost_usd: reading.openCostUsd,
-				},
-				"market-maker lane limits hold again; admitting markets",
-			);
-			halt = null;
-		}
-		return true;
+		return verdict.kind === "admit";
 	}
 
 	/** Scan continuously; a failed or incomplete scan invalidates witnesses. */
@@ -2815,7 +2696,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			// bug.5180: an Off observer keeps witnessing but reads no exposure.
 			if (!executionEnabled) {
 				riskClear = false;
-				latestRiskReading = null;
+				guard?.invalidate();
 			} else if (!initialRiskRead) {
 				const epoch = riskEpoch;
 				const clear = await freshRisk();
@@ -3025,8 +2906,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			riskEpoch++;
 			// No clearance survives a change: enable must read exposure fresh.
 			riskClear = false;
-			latestRiskReading = null;
-			if (!enabled) riskFailures = 0;
+			guard?.invalidate();
+			if (!enabled) guard?.resetFailures();
 			if (!restoring && enabled) {
 				const epoch = riskEpoch;
 				// A failed read fails closed; enable itself never throws on it.
