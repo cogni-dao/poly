@@ -77,9 +77,11 @@ describe("native economic observation persistence", () => {
     if (!wallet || !winner || !loser) throw new Error("fixture failed");
     const now = new Date("2026-10-15T14:35:00Z");
     // bug.5195: recovery attempts only conditions whose held tokens are terminal.
+    // CLOB writer shape (UNIQUE_WINNER_FINAL): payout null on both rows; the
+    // winner consensus must still reach the receipt read.
     await db.insert(polyMarketOutcomes).values([
-      { conditionId, tokenId: winner.token_id, outcome: "winner", payout: "1", resolvedAt: new Date("2026-10-15T13:00:00Z") },
-      { conditionId, tokenId: loser.token_id, outcome: "loser", payout: "0", resolvedAt: new Date("2026-10-15T13:00:00Z") },
+      { conditionId, tokenId: winner.token_id, outcome: "winner", payout: null, resolvedAt: new Date("2026-10-15T13:00:00Z") },
+      { conditionId, tokenId: loser.token_id, outcome: "loser", payout: null, resolvedAt: new Date("2026-10-15T13:00:00Z") },
     ]);
     await db
       .insert(polyCopyTradeFills)
@@ -297,6 +299,9 @@ describe("native economic observation persistence", () => {
     // though the newer one is more material.
     const retryOld = `0x${`d${suffix.replaceAll("-", "")}`.slice(0, 64).padEnd(64, "0")}`;
     const retryNew = `0x${`e${suffix.replaceAll("-", "")}`.slice(0, 64).padEnd(64, "0")}`;
+    // A stated winner payout other than 1 is no consensus: no receipt read.
+    const halfCond = `0x${`f${suffix.replaceAll("-", "")}`.slice(0, 64).padEnd(64, "0")}`;
+    const halfTok = "75001";
     const now = new Date("2026-10-16T12:00:00Z");
 
     await db.insert(users).values({ id: userId, name: "loser/exit recovery test" });
@@ -345,6 +350,7 @@ describe("native economic observation persistence", () => {
         { conditionId: openCond, tokenId: openTok, outcome: "unknown", payout: null, resolvedAt: null },
         ...[retryOld, retryNew].map((conditionId, i) => ({ conditionId, tokenId: `7400${i}`, outcome: "loser",
           payout: null, resolvedAt: new Date("2026-10-15T08:00:00Z") })),
+        { conditionId: halfCond, tokenId: halfTok, outcome: "winner", payout: "0.5", resolvedAt: new Date("2026-10-15T19:00:00Z") },
       ]);
       await db.insert(polyTraderPositionSnapshots).values([retryOld, retryNew].map((conditionId, i) => ({
         traderWalletId: wallet.id, conditionId, tokenId: `7400${i}`, shares: "0", costBasisUsdc: "0",
@@ -403,6 +409,18 @@ describe("native economic observation persistence", () => {
           mode: "live" as const,
           attributes: { condition_id: conditionId, token_id: `7400${i}`, size_usdc: i === 0 ? "5" : "50" },
         })),
+        {
+          billingAccountId: account,
+          createdByUserId: userId,
+          targetId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          fillId: `half-${suffix}`,
+          clientOrderId: `half-${suffix}`,
+          marketId: `prediction-market:polymarket:${halfCond}`,
+          observedAt: new Date("2026-10-15T09:00:00Z"),
+          status: "filled",
+          mode: "live",
+          attributes: { condition_id: halfCond, token_id: halfTok, size_usdc: "4" },
+        },
       ]);
 
       const readSettlement = vi.fn();
@@ -412,7 +430,7 @@ describe("native economic observation persistence", () => {
       const client = {
         listUserPositionsV2Raw: vi.fn(async (_w: string, opts: { conditions?: string[] }) => ({
           requestCount: 1,
-          positions: [retryOld, retryNew].includes(opts.conditions?.[0] ?? "") ? [] : opts.conditions?.[0] === loserCond
+          positions: [retryOld, retryNew, halfCond].includes(opts.conditions?.[0] ?? "") ? [] : opts.conditions?.[0] === loserCond
             ? [
                 {
                   condition_id: loserCond,
@@ -438,7 +456,13 @@ describe("native economic observation persistence", () => {
         })),
         listConditionActivityV2: vi.fn(async (_w: string, opts: { conditionId: string }) => ({
           requestCount: 1,
-          activity: [retryOld, retryNew].includes(opts.conditionId) ? [] : opts.conditionId === loserCond
+          activity: [retryOld, retryNew].includes(opts.conditionId) ? [] : opts.conditionId === halfCond
+            ? [
+                { type: "TRADE", id: `buy-h-${suffix}`, token_id: halfTok, side: "BUY", size: 10, usdc_size: 4 },
+                { type: "REDEEM", id: `redeem-h-${suffix}`, token_id: halfTok, size: 10, usdc_size: 10,
+                  transaction_hash: `0x${"ab".repeat(32)}` },
+              ]
+            : opts.conditionId === loserCond
             ? [{ type: "TRADE", id: `buy-l-${suffix}`, token_id: loserTok, side: "BUY", size: 25, usdc_size: 10 }]
             : [
                 { type: "TRADE", id: `buy-e-${suffix}`, token_id: exitTok, side: "BUY", size: 20, usdc_size: 8 },
@@ -457,11 +481,18 @@ describe("native economic observation persistence", () => {
       // Newly terminal first, newest resolution first (exit resolved 21:00)
       // despite lower materiality; then retries, oldest attempt first. The
       // unresolved $100 market is never attempted, so a fifth tick is idle.
-      for (let tick = 0; tick < 5; tick += 1) await recoverEconomicObservations(recoverInput);
+      for (let tick = 0; tick < 6; tick += 1) await recoverEconomicObservations(recoverInput);
+      // The 0.5-payout winner is attempted but never reaches a receipt read.
       expect(readSettlement).not.toHaveBeenCalled();
       expect(
         vi.mocked(client.listConditionActivityV2).mock.calls.map(([, opts]) => opts.conditionId),
-      ).toEqual([exitCond, loserCond, retryOld, retryNew]);
+      ).toEqual([exitCond, loserCond, halfCond, retryOld, retryNew]);
+      const half = await db.select().from(polyTraderPositionSnapshots)
+        .where(eq(polyTraderPositionSnapshots.conditionId, halfCond));
+      const halfObservation = half.map((row) => (row.raw as { economicObservationV1?: { coverage: string; reasons: string[]; tokenId?: string } })
+        .economicObservationV1).find((row) => row?.tokenId === halfTok);
+      expect(halfObservation).toMatchObject({ coverage: "partial" });
+      expect(halfObservation?.reasons).toContain("settlement_unverified");
       const openAttempts = await db
         .select()
         .from(polyTraderPositionSnapshots)
@@ -492,7 +523,7 @@ describe("native economic observation persistence", () => {
       await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, loserCond));
       await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, exitCond));
       await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, openCond));
-      for (const conditionId of [retryOld, retryNew])
+      for (const conditionId of [retryOld, retryNew, halfCond])
         await db.delete(polyMarketOutcomes).where(eq(polyMarketOutcomes.conditionId, conditionId));
       await db.delete(polyCopyTradeFills).where(eq(polyCopyTradeFills.billingAccountId, account));
       await db.delete(polyTraderWallets).where(eq(polyTraderWallets.id, wallet.id));

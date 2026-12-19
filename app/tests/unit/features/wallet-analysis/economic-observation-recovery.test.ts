@@ -615,6 +615,52 @@ describe("Protocol V2 AutoRedeemer settlement (bug.5195, real Gulin facts)", () 
   });
 });
 
+// Real candidate-a flagship market: a 64-log ERC-4337 AutoRedeemer bundle that
+// redeems the SAME winner position for 10 holders; only our legs may count.
+const flagship = JSON.parse(
+  readFileSync(new URL("./fixtures/economic-recovery-flagship-v2.json", import.meta.url), "utf8"),
+);
+
+describe("batched AutoRedeemer receipt for one position (candidate flagship)", () => {
+  const p = flagship.provenance;
+  const flagReceipt = {
+    ...flagship.receipt,
+    status: "success",
+    blockNumber: BigInt(flagship.receipt.blockNumber),
+    logs: flagship.receipt.logs.map((log: Record<string, unknown>) => ({
+      ...log, logIndex: Number(log.logIndex), blockNumber: BigInt(String(log.blockNumber)),
+    })),
+  } as TransactionReceipt;
+  const input = {
+    receipt: flagReceipt, walletAddress: p.wallet, conditionId: p.conditionId, tokenId: p.winnerTokenId,
+    expectedAtomic: 9_440_000n, canonicalBlockHash: flagReceipt.blockHash, head: BigInt(p.head), chainId: 137,
+  };
+
+  it("matches only our wallet's legs among 10 holders and completes at +2.31", () => {
+    const sameposition = flagReceipt.logs.filter((log) =>
+      log.topics[0]?.startsWith(AUTO_REDEEMER_TOPIC) && BigInt(log.topics[2] ?? 0) === BigInt(p.winnerTokenId));
+    expect(sameposition.length).toBeGreaterThanOrEqual(10);
+    const flagProof = verifyEconomicSettlement(input)!;
+    expect(flagProof).toMatchObject({ atomicAmount: "9440000", sharesAtomic: "9440000", recipient: p.wallet, logIndex: 723 });
+    const rows = buildEconomicObservations({
+      walletAddress: p.wallet, conditionId: p.conditionId,
+      positions: flagship.closedPositions as PolymarketUserPositionV2[],
+      activity: flagship.activity as PolymarketActivityV2[],
+      fetchedAt: new Date(p.fetchedAt), windowStart: new Date(0), settlements: [flagProof],
+      // CLOB writer rows (payout null) reach this map through the consensus read.
+      resolvedOutcomes: new Map([[p.winnerTokenId, "winner" as const], [p.loserTokenId, "loser" as const]]),
+      balances: new Map([[p.winnerTokenId, 0n], [p.loserTokenId, 0n]]),
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ coverage: "complete", reasons: [], redeemUsdc: 9.44, lifetimeBuyUsdc: 7.13 });
+    expect(rows[0]?.lifetimePnlUsdc).toBeCloseTo(9.44 - (3.8 + 3.33), 6);
+  });
+
+  it("refuses another holder's amount for our wallet", () => {
+    expect(verifyEconomicSettlement({ ...input, expectedAtomic: 3_940_000n })).toBeNull();
+  });
+});
+
 describe("recovery attempt with no history", () => {
   const candidate = { wallet_id: "00000000-0000-4000-8000-000000000001", wallet_address: v2Wallet,
     condition_id: v2Condition, token_id: v2Winner };

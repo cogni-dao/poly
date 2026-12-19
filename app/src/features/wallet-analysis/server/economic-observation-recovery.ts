@@ -532,7 +532,8 @@ export function buildEconomicObservations(input: {
     // Exactly one redeem whose receipt moved exactly the held winner shares.
     const settledWinner = isWinner && net > 0n && balance === 0n &&
       redemptions.length === 1 && input.settlements.length === 1 && proof.length === 1 &&
-      proved === payout && proof.every((row) => BigInt(row.sharesAtomic) === net);
+      // 1:1 binary payout: collateral atoms = redeemed share atoms = bought - sold.
+      proved === payout && proof.every((row) => BigInt(row.sharesAtomic) === net && BigInt(row.atomicAmount) === net);
     // Held loser (AutoRedeemer pays winners only), or a CTF loser burned at 0
     // in a zero-redeem or single-proof cohort. Chain holds no quantity for the
     // burned case, so it keeps the bug.5147 CLOSED-aggregate corroboration.
@@ -775,13 +776,15 @@ async function recoverCandidate(input: RecoveryInput, candidate: RecoveryCandida
         o.token_id,
         max(o.outcome) FILTER (WHERE o.outcome IN ('winner', 'loser')) AS terminal_outcome,
         count(DISTINCT o.outcome) FILTER (WHERE o.outcome IN ('winner', 'loser'))::int AS terminal_variants,
+        -- The CLOB writer records winner/loser with a null payout; null means the
+        -- binary default (winner 1, loser 0). A stated payout must match it.
         count(DISTINCT CASE
           WHEN o.outcome = 'loser' THEN COALESCE(o.payout, 0)
-          WHEN o.outcome = 'winner' THEN o.payout
+          WHEN o.outcome = 'winner' THEN COALESCE(o.payout, 1)
         END) FILTER (WHERE o.outcome IN ('winner', 'loser'))::int AS payout_variants,
         bool_and(
           (o.outcome = 'loser' AND COALESCE(o.payout, 0) = 0) OR
-          (o.outcome = 'winner' AND o.payout = 1)
+          (o.outcome = 'winner' AND COALESCE(o.payout, 1) = 1)
         ) FILTER (WHERE o.outcome IN ('winner', 'loser')) AS payout_consistent,
         min(o.resolved_at) FILTER (WHERE o.outcome IN ('winner', 'loser') AND o.resolved_at IS NOT NULL) AS resolved_at
       FROM poly_market_outcomes o
