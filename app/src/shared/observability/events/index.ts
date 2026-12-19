@@ -263,8 +263,8 @@ export const EVENT_NAMES = {
 	// connection that waited (`features/trading/ledger-timing.ts`).
 	POLY_QUOTE_SESSION_LEDGER_TIMING: "poly.quote_session.ledger_timing",
 	// task.1791071081: one line per re-rank of the market-maker's ranked universe — X and Y, the
-	// hysteresis rule, the chosen markets with their inputs, released markets, and the first
-	// excluded markets with reasons. Carries planner_digest (the ranker lives in the planner dir).
+	// chosen markets with their inputs, and the first excluded markets with reasons (bug.5202:
+	// rank no longer releases a slot; an idle session yields one, `market_released slot_yield`). Carries planner_digest (the ranker lives in the planner dir).
 	POLY_MARKET_MAKER_RANK: "poly.market_maker.rank",
 	// One line per minute per lane: venue frame time minus local receipt time (p50/max/min, n) of
 	// the maker's book frames, so a provider clock drift is visible. Ages never use the venue clock.

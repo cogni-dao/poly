@@ -5,7 +5,7 @@
  * The v1 market-ranking selector (task.1791071081, task.1791071109): the ranked
  * universe's exclusion reasons, pure v1 admission gates (liquidity, volume,
  * spread, sport/line quality, clock, core odds), held-market preservation &
- * hysteresis, determinism, and the lane's ranked selector.
+ * held-slot preservation, determinism, and the lane's ranked selector.
  */
 
 import { describe, expect, it } from "vitest";
@@ -247,9 +247,9 @@ describe("rankMarkets", () => {
 		}
 	});
 
-	it("keeps a held market (even one below v1 admission gates) inside X+5, strikes it below, and releases it on the third consecutive strike", () => {
+	it("keeps every held market (even one below v1 admission gates or far below X) and never releases by rank (bug.5202)", () => {
 		// Wait-listed thin market (cid 98 @ $2,999 liq, 12c spread, 0.10 extreme-tail mid) cannot be admitted non-held,
-		// but once already held it remains in `ranked` and keeps/releases strictly by hysteresis.
+		// but once already held it remains in `ranked` and keeps its slot on every re-rank.
 		const heldThin = {
 			...(markets.find((m) => m.conditionId === cid(23)) as MarketRankInput),
 			conditionId: cid(98),
@@ -258,42 +258,40 @@ describe("rankMarkets", () => {
 			bestBid: 0.04,
 			bestAsk: 0.16,
 		};
-		let strikes = 0;
-		const verdicts: string[] = [];
-		for (let i = 0; i < 3; i++) {
+		for (let i = 0; i < 4; i++) {
 			const r = rankMarkets({
 				...request,
 				markets: [...markets, heldThin],
-				held: [{ conditionId: cid(98), strikes }],
+				held: [{ conditionId: cid(98) }],
 			});
 			expect(r.admit).not.toContain(cid(98));
-			const kept = r.keep.find((k) => k.conditionId === cid(98));
-			verdicts.push(kept ? `keep:${kept.strikes}` : "release");
-			strikes = kept?.strikes ?? 0;
-			if (kept) expect(r.live).toContain(cid(98));
+			expect(r.keep.map((k) => k.conditionId)).toEqual([cid(98)]);
+			expect(r.live).toContain(cid(98));
+			expect(r).not.toHaveProperty("release");
 		}
-		expect(verdicts).toEqual(["keep:1", "keep:2", "release"]);
 
-		// Rank X+3 (11, cid 14) is inside X+5 (13): kept, strikes reset.
+		// Rank X+3 (11, cid 14): kept with its rank.
 		const inBand = rankMarkets(request).ranked[8 + 3 - 1]
 			?.conditionId as string;
 		const r = rankMarkets({
 			...request,
-			held: [{ conditionId: inBand, strikes: 2 }],
+			held: [{ conditionId: inBand }],
 		});
-		expect(r.keep).toEqual([{ conditionId: inBand, rank: 11, strikes: 0 }]);
+		expect(r.keep).toEqual([{ conditionId: inBand, rank: 11 }]);
 		// It holds a slot, so only X - 1 admits fit; the admit list stays top X.
 		expect(r.live).toHaveLength(8);
 		expect(r.live[0]).toBe(inBand);
 		expect(r.admit).toEqual([6, 10, 9, 5, 8, 4, 7, 3].map(cid));
 
-		// A held market that left the universe takes a strike too.
+		// A held market that left the universe keeps its slot with rank null
+		// (the lane's slot yield reads null as worst).
 		const gone = rankMarkets({
 			...request,
-			held: [{ conditionId: cid(99), strikes: 2 }],
+			held: [{ conditionId: cid(99) }, { conditionId: inBand }],
 		});
-		expect(gone.release).toEqual([
-			{ conditionId: cid(99), rank: null, strikes: 3 },
+		expect(gone.keep).toEqual([
+			{ conditionId: inBand, rank: 11 },
+			{ conditionId: cid(99), rank: null },
 		]);
 	});
 
@@ -353,10 +351,7 @@ describe("rankMarkets", () => {
 			nowMs: NOW,
 			liveSlots: 5,
 			paperSlots: 0,
-			held: [
-				{ conditionId: cid(4), strikes: 0 },
-				{ conditionId: cid(5), strikes: 0 },
-			],
+			held: [{ conditionId: cid(4) }, { conditionId: cid(5) }],
 		});
 		expect(r.ranked.map((m) => m.conditionId)).toEqual(
 			[2, 3, 4, 1, 5].map(cid),
@@ -812,7 +807,7 @@ describe("rankMarkets", () => {
 		expect(new Set(preStart.admit)).toEqual(new Set([cid(1), cid(2), cid(4)]));
 	});
 
-	it("never allows excluded high-score non-held markets to displace held markets into false hysteresis strikes", () => {
+	it("never allows excluded high-score non-held markets to displace held markets", () => {
 		const heldValid: MarketRankInput = {
 			conditionId: cid(1),
 			eventSlug: "nba-held-2026-12-15",
@@ -946,10 +941,9 @@ describe("rankMarkets", () => {
 			nowMs: NOW,
 			liveSlots: 1,
 			paperSlots: 3,
-			held: [{ conditionId: cid(1), strikes: 2 }],
+			held: [{ conditionId: cid(1) }],
 		});
-		expect(res.keep).toEqual([{ conditionId: cid(1), rank: 1, strikes: 0 }]);
-		expect(res.release).toEqual([]);
+		expect(res.keep).toEqual([{ conditionId: cid(1), rank: 1 }]);
 		expect(res.admit).toEqual([]);
 		expect(res.paper).toEqual([]);
 	});
@@ -1035,7 +1029,7 @@ describe("rankMarkets", () => {
 		const nbaRow = out.ranked.find((m) => m.conditionId === cid(10));
 		expect(nbaRow?.priorCents).toBe(0.38);
 
-		// NaN liveSlots/paperSlots/held.strikes/startedAtMs and duplicate held entries stay finite and deterministic
+		// NaN liveSlots/paperSlots/startedAtMs and duplicate held entries stay finite and deterministic
 		const highVolumeFiller = Array.from({ length: 6 }, (_, idx) => ({
 			...base,
 			conditionId: cid(50 + idx),
@@ -1052,9 +1046,9 @@ describe("rankMarkets", () => {
 			liveSlots: Number.NaN,
 			paperSlots: -2,
 			held: [
-				{ conditionId: cid(99), strikes: 2 },
-				{ conditionId: cid(99), strikes: 0 },
-				{ conditionId: cid(1), strikes: Number.NaN },
+				{ conditionId: cid(99) },
+				{ conditionId: cid(99) },
+				{ conditionId: cid(1) },
 			],
 		});
 		const dupB = rankMarkets({
@@ -1067,17 +1061,17 @@ describe("rankMarkets", () => {
 			liveSlots: Number.NaN,
 			paperSlots: -2,
 			held: [
-				{ conditionId: cid(1), strikes: Number.NaN },
-				{ conditionId: cid(99), strikes: 0 },
-				{ conditionId: cid(99), strikes: 2 },
+				{ conditionId: cid(1) },
+				{ conditionId: cid(99) },
+				{ conditionId: cid(99) },
 			],
 		});
 		expect(JSON.stringify(dupA)).toBe(JSON.stringify(dupB));
 		expect(dupA.ranked.every((m) => Number.isFinite(m.score))).toBe(true);
-		expect(dupA.release).toEqual([
-			{ conditionId: cid(99), rank: 8, strikes: 3 },
+		expect(dupA.keep).toEqual([
+			{ conditionId: cid(1), rank: 7 },
+			{ conditionId: cid(99), rank: 8 },
 		]);
-		expect(dupA.keep).toEqual([{ conditionId: cid(1), rank: 7, strikes: 1 }]);
 	});
 });
 
@@ -1200,10 +1194,11 @@ function entryFixture(
 }
 
 describe("ranked_universe lane selector", () => {
-	it("admits the top X, logs one rank line per re-rank, and releases a market after three re-ranks below the band", async () => {
+	it("admits the top X, logs one rank line per re-rank, never releases by rank, and lets an idle unranked holder yield to a newcomer (bug.5202)", async () => {
 		const timers: Array<() => void> = [];
 		const started: string[] = [];
 		const stopped: string[] = [];
+		const idle = new Set<string>();
 		const lines: Array<Record<string, unknown>> = [];
 		const capture = {
 			debug() {},
@@ -1248,8 +1243,20 @@ describe("ranked_universe lane selector", () => {
 			captureExecution: () => () => true,
 			startJob: (assignment) => {
 				started.push(assignment.conditionId);
+				const id = assignment.conditionId;
 				return {
-					state: () => "resting",
+					state: () => (idle.has(id) ? "ready" : "resting"),
+					holdings: () => ({
+						state: idle.has(id) ? "ready" : "resting",
+						ownedOrders: idle.has(id) ? 0 : 2,
+						placingOrders: 0,
+						unsettledOrders: 0,
+						recentFills: 0,
+						lastDecision: idle.has(id)
+							? { quoting: false, reason: "extreme_odds" }
+							: { quoting: true, reason: "quoted" },
+						inventory: { shares: 0, openOrders: 0, unreconciledFills: 0 },
+					}),
 					stop: async () => {
 						stopped.push(assignment.conditionId);
 					},
@@ -1292,8 +1299,6 @@ describe("ranked_universe lane selector", () => {
 			planner_digest: "digest-1",
 			x: 3,
 			y: 2,
-			hysteresis:
-				"a quoted market keeps its slot until ended or until it ranks below X+5 for 3 consecutive re-ranks",
 			eligible: 23,
 			excluded_count: 7,
 			excluded_by_reason: expect.objectContaining({ soccer_draw: 1 }),
@@ -1311,30 +1316,44 @@ describe("ranked_universe lane selector", () => {
 		});
 		expect(rankLines()[0]?.excluded_head).toHaveLength(5);
 
-		// Soccer game 6 drops out of the list: its slot holds for two re-ranks,
-		// then frees on the third; the next top-X market takes it.
+		expect(rankLines()[0]).not.toHaveProperty("hysteresis");
+		expect(rankLines()[0]).not.toHaveProperty("released");
+
+		// Soccer game 6 drops out of the list: rank never frees its slot.
 		listed = listed.filter((g) => g.conditionId !== cid(6));
 		await run();
 		await run();
-		expect(stopped).toEqual([]);
-		expect(rankLines()).toHaveLength(3);
 		await run();
+		expect(stopped).toEqual([]);
+		expect(rankLines()).toHaveLength(4);
+		// Once it owns nothing and refuses, it is the worst (unranked) idle
+		// holder: the newly live game 5 takes its slot in the same turn.
+		idle.add(cid(6));
+		idle.add(cid(9));
+		entry.transition(cid(5));
+		expect(started).toEqual([6, 10, 9, 5].map(cid));
+		expect(lines).toContainEqual(
+			expect.objectContaining({
+				phase: "entry_transition",
+				condition_id: cid(5),
+			}),
+		);
+		await settle();
 		expect(stopped).toEqual([cid(6)]);
 		expect(lines).toContainEqual(
 			expect.objectContaining({
 				phase: "market_released",
-				reason: "rank_hysteresis",
+				reason: "slot_yield",
 				condition_id: cid(6),
-				strikes: 3,
+				rank: null,
+				last_decision_reason: "extreme_odds",
+				for_condition_id: cid(5),
 			}),
 		);
-		entry.transition(cid(5));
-		expect(started).toEqual([6, 10, 9, 5].map(cid));
-		expect(rankLines()).toHaveLength(4);
 		await lane.stop();
 	});
 
-	it("keeps active sessions when un-enterable already-started markets outrank them below X+5, and still releases one that drops out (bug.5155)", async () => {
+	it("keeps active sessions when un-enterable already-started markets outrank them, and keeps one that drops out of the universe (bug.5155, bug.5202)", async () => {
 		const timers: Array<() => void> = [];
 		const started: string[] = [];
 		const stopped: string[] = [];
@@ -1432,8 +1451,6 @@ describe("ranked_universe lane selector", () => {
 		expect(rankLines).toHaveLength(4);
 		expect(rankLines.at(-1)).toMatchObject({
 			active_markets: 4,
-			struck: [],
-			released: [],
 			chosen: expect.arrayContaining(
 				targetIds.map((condition_id) =>
 					expect.objectContaining({ condition_id, held: true }),
@@ -1441,7 +1458,7 @@ describe("ranked_universe lane selector", () => {
 			),
 		});
 
-		// Missing a held session during a truncated scan logs no phantom strike or release.
+		// Missing a held session during a truncated scan releases nothing.
 		truncated = true;
 		listed = live.filter((g) => g.conditionId !== cid(22));
 		await run();
@@ -1454,25 +1471,17 @@ describe("ranked_universe lane selector", () => {
 						l.ranker_version === "market-ranker/v1",
 				)
 				.at(-1),
-		).toMatchObject({ struck: [], released: [], active_markets: 4 });
+		).toMatchObject({ active_markets: 4 });
 		truncated = false;
 
-		// Removing a held session from the live universe still releases it after 3 strikes.
+		// Removing a held session from the live universe never releases it by
+		// rank; only its final or a slot yield (once idle) frees it.
 		listed = listed.filter((g) => g.conditionId !== cid(22));
 		await run();
 		await run();
-		expect(stopped).toEqual([]);
 		await run();
-		expect(stopped).toEqual([cid(22)]);
-		expect(lines).toContainEqual(
-			expect.objectContaining({
-				phase: "market_released",
-				reason: "rank_hysteresis",
-				condition_id: cid(22),
-				strikes: 3,
-				active_markets: 3,
-			}),
-		);
+		expect(stopped).toEqual([]);
+		expect(lines.some((l) => l.phase === "market_released")).toBe(false);
 		await lane.stop();
 	});
 
@@ -1569,8 +1578,6 @@ describe("ranked_universe lane selector", () => {
 				.at(-1),
 		).toMatchObject({
 			active_markets: 1,
-			struck: [],
-			released: [],
 			risk_stopped: false,
 			risk_stop_reason: null,
 		});

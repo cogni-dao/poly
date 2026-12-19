@@ -8,8 +8,8 @@
  *   admission by uniform microstructure quality gates (liquidity, live volume,
  *   spread, endgame clock, and core-odds bands); score eligible markets and
  *   already-held sessions deterministically with microstructure dominant and
- *   gross matched league priors tightly bounded; preserve held markets under
- *   slot hysteresis.
+ *   gross matched league priors tightly bounded; held markets keep their
+ *   slots (rank never releases one).
  * Scope: Pure. No I/O, no clock, no randomness: the caller passes the
  *   universe snapshot, `nowMs` and the markets the live slate holds.
  * Invariants:
@@ -20,9 +20,9 @@
  *     frozen constants of this file, so the planner digest (the tree hash of
  *     this directory) covers them; changing any rule changes the digest.
  *   - HELD_PRESERVATION — already-held markets are never dropped from `ranked`
- *     or `keep`/`release` by v1 admission gates (they exit only via game end
- *     or hysteresis), and excluded non-held markets are dropped before ranking
- *     so they never displace held markets into false hysteresis strikes.
+ *     or `keep` by v1 admission gates; the lane frees a held slot only at the
+ *     final, a risk stop, Off, or a slot yield of an idle session (bug.5202).
+ *     Excluded non-held markets are dropped before ranking.
  *   - UNIFORM_MICROSTRUCTURE_GATE — default sport/pair blocklists and
  *     soccer-tier favoritism are empty (`blockedSports: []`,
  *     `blockedMarketPairs: []`, `coreAllowedMarketPairs: []`), so every market
@@ -32,9 +32,8 @@
  *     (`admissionStage: "pre_start"`) gates on resting liquidity/spread/odds
  *     without requiring pre-tip traded volume. Config blocklists/tiers remain
  *     parameterized overrides.
- *   - HYSTERESIS — a held market keeps its slot until it ends (the lane's
- *     final watch) or until it ranks below X + 5 (or leaves the universe) on
- *     3 consecutive re-ranks; a re-rank inside the band resets its count.
+ *   - HELD_RANK — `keep` reports every held market's rank (null when it left
+ *     the eligible universe); the lane's slot yield treats null as worst.
  * Side-effects: none
  * Links: task.1791071081, task.1791071109, task.1791071115; the prior's
  *   source is the PR #460 evidence bundle at
@@ -124,10 +123,6 @@ export interface MarketRankerConfig {
 	readonly expectedGameMinutes: Readonly<Record<string, number>>;
 	/** Score added for a neg-risk market (0 in v0: logged, not weighed). */
 	readonly negRiskWeight: number;
-	/** A held market may rank this far below X before it takes a strike. */
-	readonly hysteresisRanks: number;
-	/** Consecutive strikes that release a held market. */
-	readonly hysteresisStrikes: number;
 	/** Minimum Gamma resting liquidity (USD) for candidate admission. */
 	readonly minLiquidityUsd: number;
 	/** Fallback resting liquidity floor (USD) when `coreAllowedMarketPairs` is non-empty (matches `minLiquidityUsd` under uniform gating). */
@@ -193,8 +188,6 @@ export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 	minutesHorizon: 60,
 	expectedGameMinutes: Object.freeze({ soccer: 115, nba: 150, default: 150 }),
 	negRiskWeight: 0,
-	hysteresisRanks: 5,
-	hysteresisStrikes: 3,
 	minLiquidityUsd: 3_000,
 	minMajorFallbackLiquidityUsd: 3_000,
 	minVolumeUsd: 5_000,
@@ -206,13 +199,6 @@ export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 	blockedMarketPairs: Object.freeze([]),
 	coreAllowedMarketPairs: Object.freeze([]),
 });
-
-/** The hysteresis rule in words, for the rank decision line. */
-export function marketRankerHysteresisRule(
-	config: MarketRankerConfig = MARKET_RANKER_CONFIG,
-): string {
-	return `a quoted market keeps its slot until ended or until it ranks below X+${config.hysteresisRanks} for ${config.hysteresisStrikes} consecutive re-ranks`;
-}
 
 export interface RankedMarket {
 	readonly conditionId: string;
@@ -232,15 +218,12 @@ export interface RankedMarket {
 
 export interface HeldMarket {
 	readonly conditionId: string;
-	/** Consecutive re-ranks below the band before this one. */
-	readonly strikes: number;
 }
 
 export interface HeldMarketVerdict {
 	readonly conditionId: string;
-	/** null when the market left the universe. */
+	/** null when the market left the eligible universe. */
 	readonly rank: number | null;
-	readonly strikes: number;
 }
 
 export interface MarketRankRequest {
@@ -259,10 +242,8 @@ export interface MarketRankRequest {
 export interface MarketRankResult {
 	readonly version: string;
 	readonly ranked: readonly RankedMarket[];
-	/** Held markets that keep their slot, by rank (unranked last). */
+	/** Every held market (each keeps its slot), by rank (unranked last). */
 	readonly keep: readonly HeldMarketVerdict[];
-	/** Held markets whose slot frees now (strikes reached). */
-	readonly release: readonly HeldMarketVerdict[];
 	/** Top-X markets not held, in rank order; the lane admits from the head. */
 	readonly admit: readonly string[];
 	/** The planned live set: kept markets plus the admits that fit X. */
@@ -643,8 +624,8 @@ export function isMarketAdmissibleForV1(
 /**
  * Pure: rank eligible non-held v1 candidates alongside already-held markets
  * and plan the live and paper slates. A held market always stays in `ranked`
- * and is judged solely by hysteresis (never dropped or displaced by excluded
- * non-held candidates); free live slots and paper slots accept only non-held
+ * and keeps its slot (never dropped or displaced by excluded non-held
+ * candidates); free live slots and paper slots accept only non-held
  * markets that pass `isMarketAdmissibleForV1`.
  */
 export function rankMarkets(
@@ -658,18 +639,7 @@ export function rankMarkets(
 			? DEFAULT_ADMISSION_SETS
 			: buildAdmissionSets(config);
 
-	const heldById = new Map<string, number>();
-	for (const held of [...request.held].sort(
-		(a, b) =>
-			compareIds(a.conditionId, b.conditionId) ||
-			finiteNonNegInt(b.strikes) - finiteNonNegInt(a.strikes),
-	)) {
-		const safeStrikes = finiteNonNegInt(held.strikes);
-		const prev = heldById.get(held.conditionId);
-		if (prev === undefined || safeStrikes > prev) {
-			heldById.set(held.conditionId, safeStrikes);
-		}
-	}
+	const heldIds = new Set(request.held.map((held) => held.conditionId));
 
 	// One input per condition: the first in a canonical order.
 	const canonical = [...request.markets]
@@ -688,11 +658,11 @@ export function rankMarkets(
 
 	const admissionStage = request.admissionStage ?? "live";
 	// Preserve held markets unconditionally; filter non-held candidates by v1 gates
-	// before scoring so excluded markets never displace held markets in hysteresis.
+	// before scoring so excluded markets never displace held markets.
 	const admissibleNonHeld = new Set<string>();
 	const pool: MarketRankInput[] = [];
 	for (const market of unique.values()) {
-		if (heldById.has(market.conditionId)) {
+		if (heldIds.has(market.conditionId)) {
 			pool.push(market);
 		} else if (
 			isAdmissibleWithSets(market, request.nowMs, config, sets, admissionStage)
@@ -714,23 +684,16 @@ export function rankMarkets(
 	}));
 	const rankOf = new Map(ranked.map((m) => [m.conditionId, m.rank]));
 
-	const band = liveSlots + config.hysteresisRanks;
-	const keep: HeldMarketVerdict[] = [];
-	const release: HeldMarketVerdict[] = [];
-	for (const [conditionId, strikesBefore] of heldById) {
-		const rank = rankOf.get(conditionId) ?? null;
-		const inBand = rank !== null && rank <= band;
-		const strikes = inBand ? 0 : strikesBefore + 1;
-		const verdict = { conditionId, rank, strikes };
-		if (strikes >= config.hysteresisStrikes) release.push(verdict);
-		else keep.push(verdict);
-	}
-	const byRank = (a: HeldMarketVerdict, b: HeldMarketVerdict) =>
-		(a.rank ?? Number.POSITIVE_INFINITY) -
-			(b.rank ?? Number.POSITIVE_INFINITY) ||
-		compareIds(a.conditionId, b.conditionId);
-	keep.sort(byRank);
-	release.sort(byRank);
+	const keep: HeldMarketVerdict[] = [...heldIds].map((conditionId) => ({
+		conditionId,
+		rank: rankOf.get(conditionId) ?? null,
+	}));
+	keep.sort(
+		(a, b) =>
+			(a.rank ?? Number.POSITIVE_INFINITY) -
+				(b.rank ?? Number.POSITIVE_INFINITY) ||
+			compareIds(a.conditionId, b.conditionId),
+	);
 
 	const admit = ranked
 		.filter((m) => m.rank <= liveSlots && admissibleNonHeld.has(m.conditionId))
@@ -749,7 +712,6 @@ export function rankMarkets(
 		version: MARKET_RANKER_VERSION,
 		ranked,
 		keep,
-		release,
 		admit,
 		live,
 		paper,

@@ -214,6 +214,21 @@ function plannerTokens(
 }
 
 /**
+ * This family's inventory in the market per the last exposure read
+ * (bug.5202 slot yield). Unknown is never zero: the runtime returns null
+ * instead when no read landed, the last read failed, or the read is older
+ * than `MARKET_MAKER_STALE_AFTER_MS.account`.
+ */
+export interface MarketMakerInventory {
+	/** Own executed shares across both outcomes. */
+	readonly shares: number;
+	/** Own open ledger rows the read counted. */
+	readonly openOrders: number;
+	/** Own fills or ledger increases not yet reconciled between the session and the ledger. */
+	readonly unreconciledFills: number;
+}
+
+/**
  * The market maker's two decision entry points over ONE closure (shared
  * account read): `decide` for the queued evaluation, and `frameCancels` for
  * the quote session's per-frame cancel path (task.1791071082).
@@ -234,6 +249,8 @@ export interface MarketMakerRuntime {
 	 * every rule-6 stale bid marked `stale`; null when it cancels nothing.
 	 */
 	frameCancels(input: QuoteFrameInput): QuoteDecision | null;
+	/** Synchronous, no I/O: the last exposure read's own inventory, or null when unknown. */
+	inventory(): MarketMakerInventory | null;
 }
 
 /**
@@ -262,6 +279,8 @@ export function createMarketMakerRuntime(
 	} | null = null;
 	/** The read in flight; a second caller joins it. */
 	let reading: Promise<void> | null = null;
+	/** True when the latest finished read failed (the last good read is kept). */
+	let lastReadFailed = false;
 	const isV1 = deps.assignment.config.engineVersion === "v1";
 	let baselineExposureKnown = false;
 	// Until the first evaluation, every recovery read (including the one
@@ -405,6 +424,14 @@ export function createMarketMakerRuntime(
 			exposure = { rows, startedAtMs, observedAtMs: startedAtMs };
 		})();
 		reading = work;
+		work.then(
+			() => {
+				lastReadFailed = false;
+			},
+			() => {
+				lastReadFailed = true;
+			},
+		);
 		work
 			.finally(() => {
 				if (reading === work) reading = null;
@@ -743,8 +770,32 @@ export function createMarketMakerRuntime(
 		};
 	}
 
+	function inventory(): MarketMakerInventory | null {
+		if (
+			exposure === null ||
+			lastReadFailed ||
+			!(
+				deps.now() - exposure.observedAtMs <=
+				MARKET_MAKER_STALE_AFTER_MS.account
+			)
+		)
+			return null;
+		let shares = 0;
+		let openOrders = 0;
+		for (const row of exposure.rows) {
+			if (row.target_id !== deps.targetId) continue;
+			if (row.executed_shares > 0) shares += row.executed_shares;
+			if (row.open_orders > 0) openOrders += row.open_orders;
+		}
+		let unreconciledFills = pendingOwnSharesByToken.size;
+		for (const debts of pendingLedgerDebtsByToken.values())
+			unreconciledFills += debts.length;
+		return { shares, openOrders, unreconciledFills };
+	}
+
 	return {
 		refreshAccount,
+		inventory,
 		async decide(input) {
 			// A frame can request cancellations before inventory admission.
 			// Only the first admitted evaluation ends recovery.

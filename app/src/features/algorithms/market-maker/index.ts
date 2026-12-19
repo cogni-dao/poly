@@ -72,7 +72,6 @@ export {
 	type MarketRankInput,
 	type MarketRankRequest,
 	type MarketRankResult,
-	marketRankerHysteresisRule,
 	type RankedMarket,
 	rankMarkets,
 	scoreMarket,
