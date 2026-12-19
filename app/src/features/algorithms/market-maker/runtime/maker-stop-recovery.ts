@@ -10,6 +10,7 @@ import type {
 import type { LedgerMode, LedgerRow, OrderLedger } from "@/features/trading";
 import {
 	extractVenueFillRole,
+	ownTradesInput,
 	finalCancellationObservation,
 	isFillAccountingPendingError,
 	PAPER_SIMULATOR_LOST_REASON,
@@ -183,6 +184,7 @@ async function recoverPage(
 					...(fills.executionRole
 						? { venue_fill_role: fills.executionRole }
 						: {}),
+					...(fills.trades ? { trades: fills.trades } : {}),
 					reason: "quote_session_stopped",
 					hot: true,
 				});
@@ -433,6 +435,7 @@ async function recoverPage(
 								? { realized_fill_source: realizedFillSource }
 								: {}),
 							...(venueFillRole ? { venue_fill_role: venueFillRole } : {}),
+							...ownTradesInput(receipt.attributes),
 							...(finalObservation
 								? { final_order_observation: finalObservation }
 								: {}),

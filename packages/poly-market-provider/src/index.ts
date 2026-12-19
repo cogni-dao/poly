@@ -49,6 +49,7 @@ export {
 	type OrderStatus,
 	OrderStatusSchema,
 	type OrderTradeFills,
+	type OwnOrderTrade,
 	type OrderTradeFillsQuery,
 	type VenueFillRole,
 	VenueFillRoleSchema,

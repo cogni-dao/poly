@@ -112,7 +112,7 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 import type { DecisionRowWriter } from "./decision-batch-writer";
 import { finalCancellationObservation } from "./ledger-lifecycle";
 import { timedLedgerOp } from "./ledger-timing";
-import { extractVenueFillRole } from "./order-ledger";
+import { extractVenueFillRole, ownTradesInput } from "./order-ledger";
 import {
 	AlreadyRestingError,
 	type DecisionBatchRow,
@@ -1291,6 +1291,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					? { realized_fill_source: resolvedFillSource }
 					: {}),
 				...(venueFillRole ? { venue_fill_role: venueFillRole } : {}),
+				...ownTradesInput(receipt.attributes),
 				...(finalObservation
 					? { final_order_observation: finalObservation }
 					: {}),
@@ -1388,6 +1389,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 								...(fills.executionRole
 									? { venueFillRole: fills.executionRole }
 									: {}),
+								...(fills.trades ? { realizedTrades: fills.trades } : {}),
 							},
 						};
 						noteFill(entry.target, syntheticReceipt, "cancel_read");
@@ -1404,6 +1406,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							...(fills.executionRole
 								? { venue_fill_role: fills.executionRole }
 								: {}),
+							...(fills.trades ? { trades: fills.trades } : {}),
 							reason: entry.reason,
 							hot: true,
 						});

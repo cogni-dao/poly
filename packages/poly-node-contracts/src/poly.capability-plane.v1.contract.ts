@@ -36,6 +36,7 @@ import {
 	polyAccountRecentAttemptsOperation,
 } from "./poly.account.copy-operations.v1.contract";
 import { polyAccountMakerLedgerSnapshotOperation } from "./poly.account.maker-ledger-snapshot.v1.contract";
+import { polyAccountOwnTradesOperation } from "./poly.account.own-trades.v1.contract";
 import {
 	PolyAccountMarketDeltasOwnerQuerySchema,
 	polyAccountMarketDeltasOperation,
@@ -488,6 +489,16 @@ export const polyAccountReadMakerLedgerSnapshotOperation =
 		accountFrom: "input",
 	});
 
+/** Own CLOB executions, one row per (trade, order), from saved facts (task.1791071157). */
+export const polyAccountReadOwnTradesOperation = defineAccountReadOperation({
+	...polyAccountOwnTradesOperation,
+	requiredScope: ACCOUNT_READ_SCOPE,
+	method: "GET",
+	path: "/api/v1/poly/account/own-trades",
+	readOnly: true,
+	accountFrom: "input",
+});
+
 /**
  * Net P&L after fees of one algorithm in one account (task.1791071044). The delegable
  * agent transport; the KPI calculator `poly.algorithm-net-pnl@1` is a client of it as
@@ -558,6 +569,7 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
 	polyAccountReadAlgorithmsOperation,
 	polyAccountReadAlgorithmNetPnlOperation,
 	polyAccountReadMakerLedgerSnapshotOperation,
+	polyAccountReadOwnTradesOperation,
 ] as const;
 
 export type PolyAccountReadOperation =
