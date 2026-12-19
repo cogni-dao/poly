@@ -14,7 +14,7 @@
  *   Each app pod holds THREE postgres-js pools, each with its own `max`:
  *     1. app pool        (app_user, RLS)          — `DB_POOL_MAX`,         default 1, application_name `cogni_template_app`
  *     2. service pool    (app_service, BYPASSRLS) — `DB_SERVICE_POOL_MAX`, shared-tier default 1, application_name `cogni_service` (background jobs + writers)
- *     3. service-read pool (app_service, BYPASSRLS) — `DB_READ_POOL_MAX`,  shared-tier default 1,  application_name `cogni_service_read` (dashboard/research reads)
+ *     3. service-read pool (app_service, BYPASSRLS) — `DB_READ_POOL_MAX`,  shared-tier default 1,  application_name prefix `cogni_service_read:` + `<boot>:<generation>` (dashboard/research reads; recycled by the app watchdog, bug.5200)
  *   Release qualification may own ONE transient app-role backend per process,
  *   closed on its action deadline/finally. With the default app pool of 1,
  *   the app role is CONNECTION LIMIT 2 on candidate-a/preview (operator profile
@@ -74,12 +74,20 @@ export interface BuildClientOptions {
   statementTimeoutMs?: number;
 }
 
+/**
+ * Wraps the raw postgres.js client before drizzle binds to it, so a caller can observe
+ * every query it issues (the service-read watchdog, bug.5200). Must return a client
+ * that behaves exactly like the one it was given.
+ */
+export type InstrumentClient = (client: postgres.Sql) => postgres.Sql;
+
 export function buildClient(
   connectionString: string,
   applicationName: string,
-  options: BuildClientOptions = {}
+  options: BuildClientOptions = {},
+  instrument?: InstrumentClient
 ) {
-  const client = postgres(connectionString, {
+  const raw = postgres(connectionString, {
     max: options.max ?? DEFAULT_POOL_MAX,
     idle_timeout: options.idleTimeoutSeconds ?? 20,
     connect_timeout: options.connectTimeoutSeconds ?? 10,
@@ -92,6 +100,7 @@ export function buildClient(
       } : {}),
     },
   });
+  const client = instrument ? instrument(raw) : raw;
 
   return drizzle(client, { schema: fullSchema });
 }

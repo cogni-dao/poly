@@ -21,6 +21,9 @@ export const EVENT_NAMES = {
 	...SHARED_EVENT_NAMES,
 	POLY_ORDER_TOKEN_SCOPE: "poly.order.token_scope",
 	DB_POOL_CONFIGURED: "adapter.db_pool.configured",
+	// bug.5200: the service-read watchdog found a stalled generation (its pg_stat_activity rows), then recycled it.
+	DB_SERVICE_READ_STALLED: "adapter.db_service_read.stalled",
+	DB_SERVICE_READ_RECYCLED: "adapter.db_service_read.recycled",
 	// task.1791071082: the leader keeps its one app connection open while a quote session runs (start, stop, ping failure).
 	DB_POOL_KEEP_WARM: "adapter.db_pool.keep_warm",
 	// Node AI sandbox (story.0090): the push-token env provider warning and the cleanup tick.

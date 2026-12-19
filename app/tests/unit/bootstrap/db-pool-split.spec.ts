@@ -59,8 +59,9 @@ describe("DB pool split (task.5014)", { timeout: 30_000 }, () => {
     expect(serviceDb.$client.options.connection.application_name).toBe(
       "cogni_service"
     );
-    expect(readDb.$client.options.connection.application_name).toBe(
-      "cogni_service_read"
+    // bug.5200: the read pool is tagged per client generation; match by prefix.
+    expect(readDb.$client.options.connection.application_name).toMatch(
+      /^cogni_service_read:[0-9a-z]+:1$/
     );
   });
 
