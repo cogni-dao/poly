@@ -315,6 +315,14 @@ export interface MarketMakerConfig {
 	readonly maxUnhedgedCostUsd?: number | undefined;
 	/** Optional v1 pair-sum cap (`0 < x < 2`) on light-leg hedging bids vs held heavy VWAP. */
 	readonly maxHedgePairSum?: number | undefined;
+	/**
+	 * Optional v1 inventory lean (`> 0`): unmatched heavy-leg shares per tick of
+	 * skew, `skewTicks = round(n / skewSharesPerTick)`. Absent keeps the v1.0.0
+	 * lean `round(2n / inventoryCapShares)`. Set, the lean no longer depends on
+	 * the hard cap, and a heavy bid leaned below one tick withholds that leg
+	 * (`inventory_cap`, `lean_floor`) instead of refusing the pair.
+	 */
+	readonly skewSharesPerTick?: number | undefined;
 }
 
 export const DEFAULT_REQUOTE_TICKS = 2;
@@ -709,7 +717,9 @@ function validConfig(config: MarketMakerConfig): boolean {
 		(config.maxUnhedgedCostUsd === undefined ||
 			finitePositive(config.maxUnhedgedCostUsd)) &&
 		(config.maxHedgePairSum === undefined ||
-			(finitePositive(config.maxHedgePairSum) && config.maxHedgePairSum < 2))
+			(finitePositive(config.maxHedgePairSum) && config.maxHedgePairSum < 2)) &&
+		(config.skewSharesPerTick === undefined ||
+			finitePositive(config.skewSharesPerTick))
 	);
 }
 
@@ -933,15 +943,20 @@ function applyInventorySkewV1(
 	rawFairTicks: readonly [number, number],
 	pairSum: number,
 	scale: number,
+	skewSharesPerTick?: number,
 ): [number, number] {
 	const skewedBids: [number, number] = [baseBids[0], baseBids[1]];
 	const heavyIdx: 0 | 1 | null =
 		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
-	if (heavyIdx === null || !(capDenom > EPS)) {
+	const leanSet =
+		skewSharesPerTick !== undefined && skewSharesPerTick > EPS;
+	if (heavyIdx === null || (!leanSet && !(capDenom > EPS))) {
 		return skewedBids;
 	}
 	const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
-	const skewTicks = Math.round((2 * unmatchedShares[heavyIdx]) / capDenom);
+	const skewTicks = leanSet
+		? Math.round(unmatchedShares[heavyIdx] / (skewSharesPerTick as number))
+		: Math.round((2 * unmatchedShares[heavyIdx]) / capDenom);
 	if (skewTicks <= 0) return skewedBids;
 	const heavyBid = baseBids[heavyIdx] - skewTicks;
 	const maxLightTicks = Math.floor(rawFairTicks[lightIdx] - 1 + TICK_EPS);
@@ -977,6 +992,7 @@ function pricePairBidsV1(
 				| "inventoryCapShares"
 				| "minHalfSpreadCents"
 				| "maxHedgePairSum"
+				| "skewSharesPerTick"
 			>
 		>,
 	nowMs?: number,
@@ -1013,6 +1029,7 @@ function pricePairBidsV1(
 		effectiveFairTicks,
 		config.pairSum,
 		scale,
+		config.skewSharesPerTick,
 	);
 	let hedgeCapTicks: number | null = null;
 	const heavyIdx: 0 | 1 | null =
@@ -1029,8 +1046,23 @@ function pricePairBidsV1(
 		);
 		bidTicks[lightIdx] = Math.min(bidTicks[lightIdx], hedgeCapTicks);
 	}
+	// A set lean that pushes the heavy bid below one tick withholds that leg
+	// (`lean_floor`) so the hedging leg keeps quoting; unset keeps v1.0.0.
+	// Only the lean itself counts: a base bid already below one tick, or a
+	// leg the hard cap withholds anyway, keeps its v1.0.0 outcome and detail.
+	const leanFloorIdx: 0 | 1 | null =
+		config.skewSharesPerTick !== undefined &&
+		config.skewSharesPerTick > EPS &&
+		heavyIdx !== null &&
+		unmatchedShares[heavyIdx] < capDenom - EPS &&
+		baseBids[heavyIdx] >= 1 &&
+		bidTicks[heavyIdx] < 1
+			? heavyIdx
+			: null;
 	const bothActive =
-		unmatchedShares[0] < capDenom - EPS && unmatchedShares[1] < capDenom - EPS;
+		unmatchedShares[0] < capDenom - EPS &&
+		unmatchedShares[1] < capDenom - EPS &&
+		leanFloorIdx === null;
 	return {
 		fairATicks: smoothed.rawFairATicks,
 		effectiveFairTicks,
@@ -1041,6 +1073,7 @@ function pricePairBidsV1(
 		capDenom,
 		capTicks: [null, null],
 		hedgeCapTicks,
+		leanFloorIdx,
 		cappedExceedsPairSum:
 			bothActive && (bidTicks[0] + bidTicks[1]) / scale > config.pairSum + EPS,
 		bidTicks,
@@ -1109,13 +1142,16 @@ type PairPricingResult = {
 	readonly hedgeCapTicks: number | null;
 	readonly cappedExceedsPairSum: boolean;
 	readonly bidTicks: readonly [number, number];
+	/** `v1` with `skewSharesPerTick`: the heavy leg leaned below one tick. */
+	readonly leanFloorIdx?: 0 | 1 | null;
 };
 
 /**
  * Pure leg bid pricing shared by `planTwoSidedQuotes` and `v0` `staleOwnedBids`.
  * - `"v0"` (default): `legBidTicks` + optional `realizedLegCap`.
  * - `"v1"`: 5 s median fair, latency offset `h` (floored by `minHalfSpreadCents`),
- *   linear skew (`round(2*n/cap)`), optional `maxHedgePairSum` cap, and `capTicks = [null, null]`.
+ *   linear skew (`round(2*n/cap)`, or `round(n/skewSharesPerTick)` when set),
+ *   optional `maxHedgePairSum` cap, and `capTicks = [null, null]`.
  */
 export function pricePairBids(
 	tokens: readonly [
@@ -1139,6 +1175,7 @@ export function pricePairBids(
 				| "realizedLegCap"
 				| "minHalfSpreadCents"
 				| "maxHedgePairSum"
+				| "skewSharesPerTick"
 			>
 		>,
 	nowMs?: number,
@@ -1480,8 +1517,11 @@ export function planTwoSidedQuotes(
 
 	if (isV1) {
 		inventoryCap = capDenom ?? config.inventoryCapShares;
+		const leanFloorIdx = pricedLegs.leanFloorIdx ?? null;
 		activeSides = allSides.filter((side, index) => {
-			const over = (unmatchedShares[index] ?? 0) >= inventoryCap - EPS;
+			const over =
+				(unmatchedShares[index] ?? 0) >= inventoryCap - EPS ||
+				index === leanFloorIdx;
 			if (over) withheldTokenId = side.token.tokenId;
 			return !over;
 		});
@@ -1715,7 +1755,9 @@ export function planTwoSidedQuotes(
 			: "quoted";
 	const quoteDetail =
 		withheldTokenId !== null
-			? "unmatched_shares"
+			? isV1 && (pricedLegs.leanFloorIdx ?? null) !== null
+				? "lean_floor"
+				: "unmatched_shares"
 			: riskDetail !== null
 				? riskDetail
 				: pausedTokenIds.size > 0

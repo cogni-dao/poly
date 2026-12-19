@@ -1441,9 +1441,11 @@ describe("PolymarketClobAdapter", () => {
 		});
 		const adapter = makeAdapter({ getOrder });
 
-		await expect(adapter.getOrder("0xmatched")).rejects.toThrow(
-			FillAccountingPendingError,
-		);
+		await expect(adapter.getOrder("0xmatched")).rejects.toMatchObject({
+			name: "FillAccountingPendingError",
+			matchedShares: 9.3,
+			limitPrice: 0.386,
+		});
 	});
 
 	it("keeps incomplete or mismatched associated trades accounting-pending", async () => {

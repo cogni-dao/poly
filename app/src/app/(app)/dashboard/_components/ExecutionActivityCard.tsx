@@ -81,6 +81,7 @@ import {
   useWalletDashboard,
 } from "../_hooks/useWalletDashboard";
 import { StaleRefetchNotice } from "./StaleRefetchNotice";
+import { SnapshotAgeLabel } from "./SnapshotAgeLabel";
 
 type ExecutionView = "positions" | "markets";
 
@@ -285,10 +286,11 @@ export function ExecutionActivityCard({
     <Card id="markets">
       <CardHeader className="px-5 py-3">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-          <div>
+          <div className="flex flex-wrap items-center gap-2">
             <CardTitle className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">
               Our Markets &amp; Positions
             </CardTitle>
+            <SnapshotAgeLabel />
           </div>
 
           <ToggleGroup

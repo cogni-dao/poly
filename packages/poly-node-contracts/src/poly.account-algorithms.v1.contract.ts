@@ -45,6 +45,7 @@ export const MarketMakerPlannerConfigSchema = z
 		maxFairPrice: z.number().gt(0).lt(1).optional(),
 		maxUnhedgedCostUsd: z.number().positive().optional(),
 		maxHedgePairSum: z.number().gt(0).lt(2).optional(),
+		skewSharesPerTick: z.number().gt(0).lte(1000).optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {

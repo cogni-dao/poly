@@ -32,7 +32,7 @@ describe("maker preset library (task.1791071126)", () => {
 		);
 	});
 
-	it("ships the seven presets with unique names and complete registration text", () => {
+	it("ships the eight presets with unique names and complete registration text", () => {
 		expect(MARKET_MAKER_PRESETS.map((preset) => preset.id)).toEqual([
 			"R",
 			"I5",
@@ -41,8 +41,9 @@ describe("maker preset library (task.1791071126)", () => {
 			"F60",
 			"S3",
 			"V2",
+			"L5",
 		]);
-		expect(new Set(MARKET_MAKER_PRESETS.map((p) => p.name)).size).toBe(7);
+		expect(new Set(MARKET_MAKER_PRESETS.map((p) => p.name)).size).toBe(8);
 		for (const preset of MARKET_MAKER_PRESETS) {
 			expect(preset.hypothesis.length).toBeGreaterThan(10);
 			expect(preset.falsifier.length).toBeGreaterThan(10);
@@ -68,6 +69,7 @@ describe("maker preset library (task.1791071126)", () => {
 			F60: ["filledLegPauseMs", 60_000],
 			S3: ["minHalfSpreadCents", 3],
 			V2: ["velocityPauseCents", 2],
+			L5: ["inventoryCapShares", 50],
 		};
 		const reference = MARKET_MAKER_REFERENCE_CONFIG as unknown as Record<
 			string,
@@ -80,8 +82,9 @@ describe("maker preset library (task.1791071126)", () => {
 				continue;
 			}
 			const config = preset.config as unknown as Record<string, unknown>;
+			const neutral = new Set<string>(preset.neutralKeys ?? []);
 			const changed = Object.keys({ ...reference, ...config }).filter(
-				(key) => reference[key] !== config[key],
+				(key) => reference[key] !== config[key] && !neutral.has(key),
 			);
 			const want = expected[preset.id];
 			expect(changed).toEqual([want?.[0]]);
