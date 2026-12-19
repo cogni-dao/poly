@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/algorithms/selectors/market-ranker`
+ * Purpose: Pure barrel of the `market-ranker` market selector (story.5052):
+ *   the account policy's `market.kind: "ranked_universe"` selects it.
+ * Scope: Pure. Re-exports the frozen rule file; adds the selector id.
+ * Invariants:
+ *   - RULES_ARE_DIGESTED — `rules/` stays flat; each consuming family's
+ *     planner digest covers its files by name (market-maker:
+ *     `runtime/planner-digest.ts`).
+ *   - ONE_VERSION_PER_BUILD — `MARKET_RANKER_VERSION` names the only version.
+ * Side-effects: none
+ * Links: https://poly.cognidao.org/knowledge/market-selector-contract
+ * @public
+ */
+
+/** The selector id that `poly.market_maker.rank` lines carry. */
+export const MARKET_RANKER_SELECTOR_ID = "market-ranker";
+
+export {
+	type HeldMarket,
+	type HeldMarketVerdict,
+	isMarketAdmissibleForV1,
+	MARKET_RANKER_CONFIG,
+	MARKET_RANKER_VERSION,
+	type MarketAdmissionStage,
+	type MarketRankerConfig,
+	type MarketRankInput,
+	type MarketRankRequest,
+	type MarketRankResult,
+	type RankedMarket,
+	rankMarkets,
+	scoreMarket,
+} from "./rules/rank-markets";

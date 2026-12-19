@@ -268,6 +268,10 @@ export const EVENT_NAMES = {
 	// chosen markets with their inputs, and the first excluded markets with reasons (bug.5202:
 	// rank no longer releases a slot; an idle session yields one, `market_released slot_yield`). Carries planner_digest (the ranker lives in the planner dir).
 	POLY_MARKET_MAKER_RANK: "poly.market_maker.rank",
+	// task.1791071173: one line per Gamma sports-universe read of the process-wide shared source
+	// (outcome, pages = Gamma requests, rows, duration_ms, callers served from the previous
+	// snapshot, joiners, covering lookback/lookahead). Count per minute = universe reads per minute.
+	POLY_MARKET_UNIVERSE_READ: "poly.market_universe.read",
 	// One line per minute per lane: venue frame time minus local receipt time (p50/max/min, n) of
 	// the maker's book frames, so a provider clock drift is visible. Ages never use the venue clock.
 	POLY_MARKET_MAKER_CLOCK_SKEW: "poly.market_maker.clock_skew",

@@ -34,6 +34,9 @@ const CAPABILITY_PLANE_DIR = path.resolve(
 );
 const BOOTSTRAP_DIR = path.resolve(APP_ROOT, "src/bootstrap");
 const LEGACY_COPY_TRADE_DIR = path.resolve(APP_ROOT, "src/features/copy-trade");
+/** story.5052: the one non-family directory, holding market selector plugins. */
+const SELECTORS_DIR_NAME = "selectors";
+const SELECTORS_DIR = path.join(ALGORITHMS_DIR, SELECTORS_DIR_NAME);
 
 interface ParsedModuleFacts {
 	imports: Array<{ specifier: string; namedImports: string[] }>;
@@ -236,6 +239,38 @@ function findCrossFamilyViolations(
 	return violations;
 }
 
+/**
+ * story.5052 (market-selector-contract): selectors import no algorithm
+ * family, and code outside `selectors/` reaches a selector only through the
+ * `selectors` barrel, never a selector's directory or its `rules/`.
+ */
+function findSelectorViolations(
+	inSelectors: boolean,
+	fileName: string,
+	source: string,
+): string[] {
+	const { imports } = parseModuleFacts(fileName, source);
+	const violations: string[] = [];
+	for (const { specifier } of imports) {
+		if (inSelectors) {
+			// A selector reaches nothing in algorithms/ outside selectors/: no
+			// family, and not the root barrel that re-exports the families.
+			const leaves = specifier.startsWith(".")
+				? !path
+						.resolve(path.dirname(fileName), specifier)
+						.startsWith(`${SELECTORS_DIR}${path.sep}`)
+				: specifier === "@/features/algorithms" ||
+					(specifier.startsWith("@/features/algorithms/") &&
+						!specifier.startsWith("@/features/algorithms/selectors"));
+			if (leaves)
+				violations.push(`selector import leaves selectors/: ${specifier}`);
+		} else if (/(?:^|\/)selectors\/[^/]+/.test(specifier)) {
+			violations.push(`selector internal import: ${specifier}`);
+		}
+	}
+	return violations;
+}
+
 function findLayerViolations(
 	layer: "algorithms" | "trading" | "capability-plane" | "bootstrap",
 	fileName: string,
@@ -314,6 +349,32 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 			"cross-family import (late-settle -> market-maker): @/features/algorithms/market-maker",
 		]);
 
+		const ruleFile = path.join(
+			SELECTORS_DIR,
+			"market-ranker/rules/rank-markets.ts",
+		);
+		expect(
+			findSelectorViolations(
+				true,
+				ruleFile,
+				'import { DEFAULT_MARKET_MAKER_CONFIG } from "../../../market-maker";\nimport { hashCanonical } from "@/features/algorithms";\nimport { x } from "../../../index";\nimport type { Y } from "./types";',
+			),
+		).toEqual([
+			"selector import leaves selectors/: ../../../market-maker",
+			"selector import leaves selectors/: @/features/algorithms",
+			"selector import leaves selectors/: ../../../index",
+		]);
+
+		expect(
+			findSelectorViolations(
+				false,
+				"lane.ts",
+				'import { rankMarkets } from "@/features/algorithms/selectors/market-ranker/rules/rank-markets";\nimport { MARKET_RANKER_VERSION } from "@/features/algorithms/selectors";',
+			),
+		).toEqual([
+			"selector internal import: @/features/algorithms/selectors/market-ranker/rules/rank-markets",
+		]);
+
 		expect(
 			findLayerViolations(
 				"trading",
@@ -380,6 +441,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		const dirs = readdirSync(ALGORITHMS_DIR)
 			.filter((name) => {
 				if (name.startsWith("__")) return false;
+				if (name === SELECTORS_DIR_NAME) return false;
 				return statSync(path.join(ALGORITHMS_DIR, name)).isDirectory();
 			})
 			.sort();
@@ -422,6 +484,47 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 					file,
 				).toEqual([]);
 			}
+		}
+	});
+
+	it("keeps market selectors pure, family-free, flat-ruled, and reached only through their barrel (story.5052)", () => {
+		const selectorFiles = walkTsFiles(SELECTORS_DIR);
+		expect(selectorFiles.length).toBeGreaterThan(0);
+		for (const file of selectorFiles) {
+			const src = readFileSync(file, "utf8");
+			const isRule = file.split(path.sep).includes("rules");
+			expect(
+				findPureModuleViolations(file, src, { relativeOnly: isRule }),
+				file,
+			).toEqual([]);
+			expect(findSelectorViolations(true, file, src), file).toEqual([]);
+		}
+		for (const selector of readdirSync(SELECTORS_DIR)) {
+			const rulesDir = path.join(SELECTORS_DIR, selector, "rules");
+			if (!existsSync(rulesDir)) continue;
+			for (const entry of readdirSync(rulesDir)) {
+				expect(
+					statSync(path.join(rulesDir, entry)).isFile(),
+					`${rulesDir} must stay flat`,
+				).toBe(true);
+			}
+		}
+		const outsideFiles = [
+			...["index.ts", "contract.ts", "registry.ts"].map((f) =>
+				path.join(ALGORITHMS_DIR, f),
+			),
+			...[
+				...ALGORITHM_FAMILY_IDS.map((f) => path.join(ALGORITHMS_DIR, f)),
+				BOOTSTRAP_DIR,
+				CAPABILITY_PLANE_DIR,
+				TRADING_DIR,
+				path.resolve(APP_ROOT, "src/adapters"),
+				path.resolve(APP_ROOT, "src/app"),
+			].flatMap((root) => walkTsFiles(root)),
+		];
+		for (const file of outsideFiles) {
+			const src = readFileSync(file, "utf8");
+			expect(findSelectorViolations(false, file, src), file).toEqual([]);
 		}
 	});
 
