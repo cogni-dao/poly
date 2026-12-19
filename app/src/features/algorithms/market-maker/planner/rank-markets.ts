@@ -48,7 +48,9 @@
  *   task.1791071077); v1 gates grounded in P000 prod forensics
  *   (`.context/p000-algo-loss-forensics.md`),
  *   https://poly.cognidao.org/knowledge/market-making-roadmap,
- *   https://poly.cognidao.org/knowledge/market-maker-entry-policy
+ *   https://poly.cognidao.org/knowledge/market-maker-entry-policy,
+ *   https://poly.cognidao.org/knowledge/maker-market-type-score (v1.1 type
+ *   score, task.1791071172)
  * @public
  */
 
