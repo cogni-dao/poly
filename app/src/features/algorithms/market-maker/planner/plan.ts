@@ -1048,9 +1048,14 @@ function pricePairBidsV1(
 	}
 	// A set lean that pushes the heavy bid below one tick withholds that leg
 	// (`lean_floor`) so the hedging leg keeps quoting; unset keeps v1.0.0.
+	// Only the lean itself counts: a base bid already below one tick, or a
+	// leg the hard cap withholds anyway, keeps its v1.0.0 outcome and detail.
 	const leanFloorIdx: 0 | 1 | null =
 		config.skewSharesPerTick !== undefined &&
+		config.skewSharesPerTick > EPS &&
 		heavyIdx !== null &&
+		unmatchedShares[heavyIdx] < capDenom - EPS &&
+		baseBids[heavyIdx] >= 1 &&
 		bidTicks[heavyIdx] < 1
 			? heavyIdx
 			: null;

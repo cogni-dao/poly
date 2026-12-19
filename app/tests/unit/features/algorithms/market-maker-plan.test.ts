@@ -3435,6 +3435,16 @@ describe("poly.market-maker.two-sided v1 inventory lean (skewSharesPerTick)", ()
 		expect(bidOf(result, B)).toBe(0.51);
 	});
 
+	it("a leg the hard cap withholds keeps the v1.0.0 detail, not lean_floor", () => {
+		const result = plan(heldA(240), { ...LEAN, inventoryCapShares: 200 });
+		expect(result).toMatchObject({
+			status: "ready",
+			reason: "inventory_cap",
+			detail: "unmatched_shares",
+		});
+		expect(bidOf(result, A)).toBeNull();
+	});
+
 	it("absent skewSharesPerTick keeps the v1.0.0 lean round(2n / cap)", () => {
 		const { skewSharesPerTick: _omit, ...v100 } = LEAN;
 		const result = plan(heldA(20), { ...v100, inventoryCapShares: 40 });
