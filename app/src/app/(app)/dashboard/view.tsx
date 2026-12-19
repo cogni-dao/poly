@@ -47,6 +47,7 @@ import {
   ToggleGroupItem,
 } from "@/components";
 import type { RunCardData } from "@/components/kit/data-display/RunCard";
+import { CardGridSkeleton } from "@/components/kit/layout/CardGridSkeleton";
 import { cn } from "@/shared/util/cn";
 import { NODE_GOALS_HOST } from "../_components/goals-host";
 import { workItemClient } from "../work/_api/fetchWorkItems";
@@ -59,6 +60,7 @@ import { ExecutionActivityCard } from "./_components/ExecutionActivityCard";
 import { MakerActivityCard } from "./_components/MakerActivityCard";
 import { OperatorWalletChartsRow } from "./_components/OperatorWalletChartsRow";
 import { TradingWalletCard } from "./_components/TradingWalletCard";
+import { DashboardCacheBoundary } from "./_hooks/DashboardCacheBoundary";
 import { DashboardPrincipalProvider } from "./_hooks/useDashboardPrincipal";
 import {
   invalidateWalletDashboardSnapshot,
@@ -187,7 +189,14 @@ async function fetchOpenWorkPage(
 
 /* ─── main view ─── */
 
-export function DashboardView({ principalId }: { principalId: string }): ReactElement {
+export function DashboardView({
+  principalId,
+  buildId,
+}: {
+  principalId: string;
+  /** Deployed build; a saved dashboard copy from another build is discarded. */
+  buildId: string;
+}): ReactElement {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<Tab>("user");
   const [selectedWorkItemId, setSelectedWorkItemId] = useState<string | null>(
@@ -271,16 +280,26 @@ export function DashboardView({ principalId }: { principalId: string }): ReactEl
         </div>
       </div>
 
-      {/* Independent algorithm controls + live markets, positions, and maker activity */}
+      {/* Independent algorithm controls + live markets, positions, and maker activity.
+          The boundary paints the last saved reads first, so a reload or a phone
+          resume shows the dashboard at once while the live reads refresh it. */}
       <AlgorithmControlsPanel principalId={principalId} />
-      <WalletDashboardProvider>
-        <TradingWalletCard />
-        <ExecutionActivityCard principalId={principalId} />
-        <OperatorWalletChartsRow />
-      </WalletDashboardProvider>
-      <DashboardPrincipalProvider principalId={principalId}>
-        <MakerActivityCard />
-      </DashboardPrincipalProvider>
+      <DashboardCacheBoundary
+        principalId={principalId}
+        buildId={buildId}
+        fallback={
+          <CardGridSkeleton count={4} cols={{ base: 1 }} cardHeight="h-32" />
+        }
+      >
+        <WalletDashboardProvider>
+          <TradingWalletCard />
+          <ExecutionActivityCard principalId={principalId} />
+          <OperatorWalletChartsRow />
+        </WalletDashboardProvider>
+        <DashboardPrincipalProvider principalId={principalId}>
+          <MakerActivityCard />
+        </DashboardPrincipalProvider>
+      </DashboardCacheBoundary>
 
       {/* Two-column section: Agents + Work (demoted below the trading cards) */}
       <div className="grid gap-6 lg:grid-cols-2">

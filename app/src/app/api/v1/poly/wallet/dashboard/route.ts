@@ -52,6 +52,7 @@ import {
   PORTFOLIO_SNAPSHOT_TERMINAL_EVENT,
   portfolioSnapshotAccountReadHandler,
   portfolioSnapshotExtra,
+  portfolioSnapshotServerTiming,
   type WalletDashboardReadDiagnostics,
 } from "@/features/capability-plane";
 import { serverEnv } from "@/shared/env/server-env";
@@ -73,6 +74,7 @@ export const GET = wrapRouteHandlerWithLogging(
       comparisonPath: "cache_hit",
     };
 
+    const startedAt = performance.now();
     const outcome = await executeAccountRead({
       db: resolveAppDb(),
       ctx,
@@ -96,6 +98,10 @@ export const GET = wrapRouteHandlerWithLogging(
           headers: {
             "Cache-Control": "private, no-store",
             "X-Wallet-Snapshot-Id": outcome.data.snapshotId,
+            "Server-Timing": portfolioSnapshotServerTiming(
+              performance.now() - startedAt,
+              diagnostics
+            ),
             "X-Request-Id": ctx.reqId ?? "unknown",
           },
         });

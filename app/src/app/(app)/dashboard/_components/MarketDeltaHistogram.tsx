@@ -32,18 +32,27 @@ export function MarketDeltaHistogram({
 }): ReactElement {
 	const aggregate = useMarketDeltasAggregate(interval);
 	return (
-		<DeltaDistribution
-			aggregate={aggregate.data?.aggregate}
-			freshness={aggregate.data?.freshness}
-			closedHistoryNote={
-				aggregate.data
-					? closedHistoryNote(
-							aggregate.data.window,
-							aggregate.data.closed_coverage_days,
-						)
-					: null
+		<div
+			aria-busy={aggregate.isPlaceholderData}
+			className={
+				aggregate.isPlaceholderData
+					? "opacity-50 transition-opacity"
+					: "transition-opacity"
 			}
-			subtitle={`finished markets · ${interval}`}
-		/>
+		>
+			<DeltaDistribution
+				aggregate={aggregate.data?.aggregate}
+				freshness={aggregate.data?.freshness}
+				closedHistoryNote={
+					aggregate.data
+						? closedHistoryNote(
+								aggregate.data.window,
+								aggregate.data.closed_coverage_days,
+							)
+						: null
+				}
+				subtitle={`finished markets · ${interval}`}
+			/>
+		</div>
 	);
 }

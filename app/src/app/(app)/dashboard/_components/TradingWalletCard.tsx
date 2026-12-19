@@ -66,6 +66,7 @@ import {
   useWalletDashboard,
 } from "../_hooks/useWalletDashboard";
 import { StaleRefetchNotice } from "./StaleRefetchNotice";
+import { SnapshotAgeLabel } from "./SnapshotAgeLabel";
 import { TradingWalletBalanceBar } from "./TradingWalletBalanceBar";
 
 function formatDecimal(n: number | null, fractionDigits: number): string {
@@ -108,7 +109,8 @@ export function TradingWalletCard(): ReactElement {
   const queryClient = useQueryClient();
   const dashboard = useWalletDashboard();
   const data = dashboard.data?.overview;
-  const { interval, setInterval, isLoading, isError } = dashboard;
+  const { interval, setInterval, isLoading, isError, isPlaceholderData } =
+    dashboard;
   const { data: statusData } = useQuery({
     queryKey: ["poly-wallet-status"],
     queryFn: fetchWalletStatus,
@@ -162,6 +164,7 @@ export function TradingWalletCard(): ReactElement {
             Trading Wallet
           </CardTitle>
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            <SnapshotAgeLabel />
             {hasPartialWarning ? (
               <span
                 className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground"
@@ -266,11 +269,19 @@ export function TradingWalletCard(): ReactElement {
               </p>
             ) : null}
             {!pnlHistoryUnavailable ? (
-              <WalletProfitLossCard
-                history={data.pnlHistory}
-                interval={interval}
-                source={data.account_kind === "paper" ? "paper" : "polymarket"}
-              />
+              <div
+                aria-busy={isPlaceholderData}
+                className={cn(
+                  "transition-opacity",
+                  isPlaceholderData && "opacity-50"
+                )}
+              >
+                <WalletProfitLossCard
+                  history={data.pnlHistory}
+                  interval={dashboard.data?.interval ?? interval}
+                  source={data.account_kind === "paper" ? "paper" : "polymarket"}
+                />
+              </div>
             ) : null}
           </div>
         )}

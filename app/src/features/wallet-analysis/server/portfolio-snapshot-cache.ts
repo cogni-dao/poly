@@ -32,6 +32,7 @@
  * @public
  */
 
+import { isRetainableSnapshot } from "../portfolio-snapshot-transient";
 import { coalesce } from "./coalesce";
 
 /**
@@ -62,27 +63,6 @@ export function portfolioSnapshotTenantKeyPrefix(
   return `${PORTFOLIO_SNAPSHOT_KEY_PREFIX}${billingAccountId}`;
 }
 
-const TRANSIENT_FAILURE_CODES = new Set([
-  "positions_unavailable",
-  "history_unavailable",
-  "market_exposure_unavailable",
-  "orders_unavailable",
-]);
-
-function isCacheableSnapshot(value: unknown): boolean {
-  if (!value || typeof value !== "object") return true;
-  const warnings = (value as { warnings?: Array<{ code?: string }> }).warnings;
-  if (!Array.isArray(warnings)) return true;
-  return !warnings.some(
-    (item) => typeof item?.code === "string" && TRANSIENT_FAILURE_CODES.has(item.code)
-  );
-}
-
-/**
- * Coalesce + cache one tenant's snapshot. Concurrent callers for the same
- * account+interval share one computation (CONCURRENT_DEDUP), and thrown or
- * read-degraded snapshots are never pinned for subsequent callers.
- */
 export async function coalescePortfolioSnapshot<T>(
   billingAccountId: string,
   interval: string,
@@ -92,6 +72,6 @@ export async function coalescePortfolioSnapshot<T>(
     portfolioSnapshotCacheKey(billingAccountId, interval),
     fetcher,
     PORTFOLIO_SNAPSHOT_CACHE_TTL_MS,
-    { shouldCache: isCacheableSnapshot }
+    { shouldCache: isRetainableSnapshot }
   );
 }

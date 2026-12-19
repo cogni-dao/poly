@@ -21,6 +21,7 @@ import { NextRequest } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { GET as getAlgorithms } from "@/app/api/v1/poly/account/algorithms/route";
 import { getServerSessionUser } from "@/lib/auth/server";
+import { serverEnv } from "@/shared/env/server-env";
 import {
 	type AccountAlgorithms,
 	accountAlgorithmsQueryKey,
@@ -50,7 +51,10 @@ export default async function DashboardPage() {
 	}
 	return (
 		<HydrationBoundary state={dehydrate(queryClient)}>
-			<DashboardView principalId={user.id} />
+			<DashboardView
+				principalId={user.id}
+				buildId={serverEnv().APP_BUILD_SHA ?? "unknown"}
+			/>
 		</HydrationBoundary>
 	);
 }
