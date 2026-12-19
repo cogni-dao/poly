@@ -34,11 +34,10 @@
  *     parameterized overrides.
  *   - HELD_RANK — `keep` reports every held market's rank (null when it left
  *     the eligible universe); the lane's slot yield treats null as worst.
- *   - SPREADS_BELOW_MONEYLINES (v1.2) — `marketTypeScore` demotes spreads by
- *     1 so, inside one prepare start bucket and in slot-yield order, a
- *     moneyline ranks ahead of an equal-book spread. Totals score 0 (v1.1's
- *     unproven −2 is withdrawn: on full taker tapes totals are not worse
- *     than moneylines in the same game). It sits outside the league-prior clamp: it is a net
+ *   - TYPE_TERM_NEUTRAL (v1.2) — `marketTypeScore` is 0 for every type. v1.1's
+ *     unproven demotions (totals −2, spreads −1) are withdrawn: on full taker
+ *     tapes neither type is shown worse than moneylines in the same game. A
+ *     type demotion returns only through a paired paper arm (task.1791071179). It sits outside the league-prior clamp: it is a net
  *     settled-P&L term, not a gross pair margin, and stays below the spread
  *     curve's range. It reorders only: admission is unchanged, so slates with
  *     no admissible moneyline still fill.
@@ -134,12 +133,11 @@ export interface MarketRankerConfig {
 	/** Score added for a neg-risk market (0 in v0: logged, not weighed). */
 	readonly negRiskWeight: number;
 	/**
-	 * Score added by Gamma `sportsMarketType` (lowercase). Maker-side edge on
-	 * full taker tapes (1,503 resolved markets, 2026-12-05→19, event-cluster
-	 * CIs, each market once): spreads −6.3% [−11.7, −1.3] vs all −2.7%; same
-	 * game moneyline minus totals −2.8 [−9.4, +3.8], so totals are not worse.
-	 * Hence spreads −1, totals 0 (v1.1's unproven −2 withdrawn). Descriptive;
-	 * reorders only, never gates. Evidence:
+	 * Score added by Gamma `sportsMarketType` (lowercase). All 0: on full taker
+	 * tapes (1,503 resolved markets, 2026-12-05→19, game-clustered CIs) same
+	 * game moneyline minus totals is −2.8 [−9.4, +3.8] and moneyline minus
+	 * spreads +5.8 [−2.8, +14.6], so no type is shown worse. A non-zero value
+	 * enters only as a paired paper arm. Evidence:
 	 * docs/research/maker-selection-flow-2026-12-19/.
 	 */
 	readonly marketTypeScore: Readonly<Record<string, number>>;
@@ -210,7 +208,7 @@ export const MARKET_RANKER_CONFIG: MarketRankerConfig = Object.freeze({
 	minutesHorizon: 60,
 	expectedGameMinutes: Object.freeze({ soccer: 115, nba: 150, default: 150 }),
 	negRiskWeight: 0,
-	marketTypeScore: Object.freeze({ moneyline: 0, spreads: -1, totals: 0 }),
+	marketTypeScore: Object.freeze({ moneyline: 0, spreads: 0, totals: 0 }),
 	unmeasuredMarketTypeScore: 0,
 	minLiquidityUsd: 3_000,
 	minMajorFallbackLiquidityUsd: 3_000,
