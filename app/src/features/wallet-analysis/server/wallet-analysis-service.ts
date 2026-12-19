@@ -1072,7 +1072,9 @@ async function readWalletFillsTodoCp9(
   db: Db,
   addr: string
 ): Promise<HistoricalFillRow[]> {
-  const fetched = (await db
+  // bug.5200: every statement on the service-read pool is bounded under 10 s.
+  const fetched = (await withResearchReadTimeout(db, (tx) =>
+    tx
     .select({
       conditionId: polyTraderFills.conditionId,
       tokenId: polyTraderFills.tokenId,
@@ -1089,7 +1091,8 @@ async function readWalletFillsTodoCp9(
     )
     .where(eq(polyTraderWallets.walletAddress, addr.toLowerCase()))
     .orderBy(desc(polyTraderFills.observedAt))
-    .limit(DISTRIBUTIONS_FILLS_LIMIT_TODO_CP9)) as HistoricalFillRow[];
+    .limit(DISTRIBUTIONS_FILLS_LIMIT_TODO_CP9)
+  )) as HistoricalFillRow[];
   fetched.reverse(); // ASC for the consumer's mental model
   return fetched;
 }
