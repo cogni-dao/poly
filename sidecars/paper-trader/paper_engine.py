@@ -1,0 +1,741 @@
+# SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+# SPDX-FileCopyrightText: 2025 Cogni-DAO
+
+"""
+Hosted paper venue core (task.1791071147, hub design `hosted-paper-fill-engine`).
+
+Each paper account owns one streaming NautilusTrader `BacktestEngine`
+(L2_MBP, `trade_execution`, `queue_position` per deployment, `PolymarketFeeModel`,
+`use_message_queue=False`). One shared market feed delivers every book delta,
+trade print and instrument update; this module fans them out to the engines
+that hold the token, mirrors each print onto the complement token at 1 - p
+with the opposite aggressor (paper-venue-parity mint-match rule), and maps
+HTTP commands onto a per-engine gateway strategy.
+
+NO_POLY_FILL_CODE: this module writes no matching, queue or fee logic. Fills,
+queue position, post-only refusal, cash checks and commissions all come from
+NautilusTrader's `OrderMatchingEngine`, `RiskEngine` and `PolymarketFeeModel`.
+
+Invariants (hub atom `hosted-paper-fill-engine`):
+- ENGINE_STARTS_FROM_SNAPSHOT: an engine new to a token (or behind the feed's
+  epoch for it) first loads the shared book as one snapshot.
+- SAME_EVENTS_AFTER_START: after its snapshot an engine receives every later
+  delta, print (plus mirror) and instrument update of that token, in order.
+- COMMANDS_AT_RECEIPT: the owner loop delivers every event received before a
+  command, then applies the command at once (`use_message_queue=False`).
+- NO_FILL_WITHOUT_SNAPSHOT: no order is admitted on a token whose shared book
+  has not arrived since subscribe or the last feed gap.
+- ACCOUNT_FAULT_ISOLATED: an engine error marks only its account unavailable;
+  the process-global FORCE_STOP flag is cleared before any other engine runs.
+- UNKNOWN_NOT_ZERO: an order that rested across a feed gap reads unknown.
+
+Threading: every method here runs on the single asyncio loop thread that also
+runs the HTTP handlers and the NautilusTrader live data client. NautilusTrader
+engines are not thread-safe; nothing here takes a lock because nothing here is
+ever called from another thread.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import math
+import time
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Optional, Protocol
+
+from nautilus_trader.adapters.polymarket.common.symbol import (
+    get_polymarket_instrument_id,
+)
+from nautilus_trader.adapters.polymarket.fee_model import PolymarketFeeModel
+from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
+from nautilus_trader.common.component import (
+    is_backtest_force_stop,
+    set_backtest_force_stop,
+)
+from nautilus_trader.config import LoggingConfig, StrategyConfig
+from nautilus_trader.model.currencies import pUSD
+from nautilus_trader.model.data import OrderBookDelta, OrderBookDeltas, TradeTick
+from nautilus_trader.model.enums import (
+    AccountType,
+    AggressorSide,
+    BookAction,
+    BookType,
+    OmsType,
+    OrderSide,
+    OrderStatus,
+    RecordFlag,
+    TimeInForce,
+)
+from nautilus_trader.model.events import OrderDenied, OrderFilled, OrderRejected
+from nautilus_trader.model.identifiers import InstrumentId, TradeId, TraderId, Venue
+from nautilus_trader.model.objects import Money
+from nautilus_trader.trading.strategy import Strategy
+
+log = logging.getLogger("poly-paper-sidecar")
+
+VENUE = Venue("POLYMARKET")
+ENGINE_NAME = "nautilus_trader"
+
+EVENT_ORDER_FILLED = "adapter.paper_sidecar.order_filled"
+EVENT_ACCOUNT_FAULTED = "adapter.paper_sidecar.account_faulted"
+EVENT_FEED_GAP = "adapter.paper_sidecar.feed_gap"
+EVENT_MARKET_UNSUBSCRIBED = "adapter.paper_sidecar.market_unsubscribed"
+EVENT_HOUSEKEEPING = "adapter.paper_sidecar.housekeeping"
+
+# Bounded memory (design review seq 5): closed orders leave the NautilusTrader
+# caches after a short buffer; terminal receipts stay readable for a day so the
+# app's reconciler can still read the final state of anything it placed.
+NT_CLOSED_ORDER_BUFFER_SECONDS = 60
+RECEIPT_TTL_SECONDS = 24 * 3600
+# Unsubscribe policy: a market with no open order in any engine and no
+# admission for this long leaves the shared stream (both tokens).
+MARKET_IDLE_UNSUBSCRIBE_SECONDS = 600
+
+_OPEN = {
+    OrderStatus.INITIALIZED,
+    OrderStatus.SUBMITTED,
+    OrderStatus.ACCEPTED,
+    OrderStatus.PENDING_UPDATE,
+    OrderStatus.PENDING_CANCEL,
+    OrderStatus.PARTIALLY_FILLED,
+    OrderStatus.TRIGGERED,
+    OrderStatus.EMULATED,
+    OrderStatus.RELEASED,
+}
+_COGNI_STATUS = {
+    OrderStatus.PARTIALLY_FILLED: "partial",
+    OrderStatus.FILLED: "filled",
+    OrderStatus.CANCELED: "canceled",
+    OrderStatus.EXPIRED: "canceled",
+    OrderStatus.REJECTED: "error",
+    OrderStatus.DENIED: "error",
+}
+
+
+def account_key(account_id: str) -> str:
+    """Stable opaque namespace; tenant ids never enter logs or order ids."""
+    return hashlib.sha256(account_id.encode("utf-8")).hexdigest()[:16]
+
+
+class VenueError(Exception):
+    """A typed refusal the HTTP layer maps onto a status code and detail."""
+
+    def __init__(self, status: int, detail: Any, reason: str | None = None) -> None:
+        super().__init__(f"{status} {detail} {reason or ''}".strip())
+        self.status = status
+        self.detail = detail
+        self.reason = reason
+
+
+class Deadline(Protocol):
+    def remaining(self) -> float: ...
+
+
+class MarketFeed(Protocol):
+    """The one shared market stream. Live: NautilusTrader's Polymarket data
+    client (`live_feed.LiveFeed`). Tests: a recorded real tape."""
+
+    def now_ns(self) -> int: ...
+
+    def instrument(self, iid: InstrumentId) -> Any: ...
+
+    def book(self, iid: InstrumentId) -> Any: ...
+
+    def book_ready(self, iid: InstrumentId) -> bool: ...
+
+    def epoch(self, iid: InstrumentId) -> int: ...
+
+    def pending(self) -> int: ...
+
+    def subscribe(self, iids: list[InstrumentId]) -> None: ...
+
+    def unsubscribe(self, iids: list[InstrumentId]) -> None: ...
+
+    def health(self) -> dict[str, Any]: ...
+
+
+@dataclass
+class Market:
+    """Exact token identity of one binary market, from the public CLOB record."""
+
+    condition_id: str
+    token_ids: tuple[str, str]
+    outcomes: tuple[str, str]
+    iids: tuple[InstrumentId, InstrumentId]
+    last_used_ns: int = 0
+
+    def iid_for_token(self, token_id: str) -> Optional[InstrumentId]:
+        for token, iid in zip(self.token_ids, self.iids):
+            if token == token_id:
+                return iid
+        return None
+
+    def complement(self, iid: InstrumentId) -> InstrumentId:
+        return self.iids[1] if iid == self.iids[0] else self.iids[0]
+
+    @staticmethod
+    def from_clob(record: Any, condition_id: str) -> "Market":
+        if not isinstance(record, dict):
+            raise VenueError(422, "paper_market_unavailable", "clob_record_invalid")
+        cid = str(record.get("condition_id", ""))
+        if cid.lower() != condition_id.lower():
+            raise VenueError(422, "paper_market_unavailable", "condition_mismatch")
+        tokens = record.get("tokens")
+        if not isinstance(tokens, list) or len(tokens) != 2:
+            raise VenueError(422, "paper_market_unavailable", "not_binary")
+        token_ids: list[str] = []
+        outcomes: list[str] = []
+        for token in tokens:
+            if not isinstance(token, dict) or not token.get("token_id") or not isinstance(token.get("outcome"), str):
+                raise VenueError(422, "paper_market_unavailable", "token_record_invalid")
+            token_ids.append(str(token["token_id"]))
+            outcomes.append(token["outcome"])
+        if token_ids[0] == token_ids[1]:
+            raise VenueError(422, "paper_market_unavailable", "token_record_invalid")
+        iids = tuple(get_polymarket_instrument_id(cid, t) for t in token_ids)
+        return Market(cid, (token_ids[0], token_ids[1]), (outcomes[0], outcomes[1]), (iids[0], iids[1]))
+
+
+@dataclass
+class PaperOrder:
+    """Receipt shadow of one accepted engine order. NautilusTrader owns the
+    order's truth; this holds what the HTTP receipt needs after the engine
+    purges the closed order."""
+
+    order_id: str
+    client_order_id: str
+    nt_client_order_id: Any
+    iid: InstrumentId
+    market_id: str
+    token_id: str
+    outcome: str
+    side: str
+    price: float
+    original_size: float
+    post_only: bool
+    submitted_at: str
+    status: OrderStatus = OrderStatus.INITIALIZED
+    filled_shares: float = 0.0
+    filled_notional: float = 0.0
+    fees_paid: float = 0.0
+    maker_rebate: float = 0.0
+    avg_px: Optional[float] = None
+    liquidity: list[str] = field(default_factory=list)
+    fill_ts: list[int] = field(default_factory=list)
+    gap_unknown: bool = False
+    closed_ns: Optional[int] = None
+    reason: Optional[str] = None
+
+    @property
+    def is_open(self) -> bool:
+        return self.status in _OPEN
+
+    @property
+    def cogni_status(self) -> str:
+        return _COGNI_STATUS.get(self.status, "open")
+
+
+class Gateway(Strategy):
+    """Per-engine command port. It owns no decisions: it submits and cancels
+    what HTTP asks for and forwards order events to the receipt shadow."""
+
+    def __init__(self, on_event: Callable[[Any], None]) -> None:
+        super().__init__(StrategyConfig(strategy_id="PAPER-GATEWAY"))
+        self._on_event = on_event
+
+    def on_order_event(self, event: Any) -> None:
+        self._on_event(event)
+
+
+class AccountEngine:
+    """One paper account: one NautilusTrader matching engine plus receipts."""
+
+    def __init__(self, account_id: str, starting_balance: float, *, boot_id: str, queue_position: bool) -> None:
+        self.key = account_key(account_id)
+        self.starting_balance = starting_balance
+        self.boot_id = boot_id
+        self.faulted: Optional[str] = None
+        self.instruments: set[InstrumentId] = set()
+        self.epochs: dict[InstrumentId, int] = {}
+        self.orders: dict[str, PaperOrder] = {}
+        self._by_nt: dict[Any, PaperOrder] = {}
+        self._seq = 0
+        self.engine = BacktestEngine(
+            BacktestEngineConfig(
+                trader_id=TraderId("PAPER-001"),
+                logging=LoggingConfig(bypass_logging=True),
+            )
+        )
+        self.engine.add_venue(
+            venue=VENUE,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=None,
+            starting_balances=[Money(starting_balance, pUSD)],
+            book_type=BookType.L2_MBP,
+            queue_position=queue_position,
+            fee_model=PolymarketFeeModel(),
+            trade_execution=True,
+            use_message_queue=False,
+        )
+        self.gateway = Gateway(self._on_order_event)
+        self.engine.add_strategy(self.gateway)
+
+    # ── fault boundary ──────────────────────────────────────────────────────
+
+    def _fault(self, cause: str) -> None:
+        if self.faulted is None:
+            self.faulted = cause
+            log.error(
+                "paper account engine faulted",
+                extra={"event": EVENT_ACCOUNT_FAULTED, "account_key": self.key, "cause": cause},
+            )
+
+    def _guard(self, fn: Callable[[], Any]) -> Any:
+        """Run one engine call. Any error, or a FORCE_STOP the call set, marks
+        only this account faulted; FORCE_STOP is cleared before returning so
+        the next account's engine still runs (ACCOUNT_FAULT_ISOLATED)."""
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - isolate any engine failure
+            self._fault(f"{type(exc).__name__}: {exc}"[:300])
+            return None
+        finally:
+            if is_backtest_force_stop():
+                set_backtest_force_stop(False)
+                self._fault("force_stop")
+
+    def run(self, data: list[Any]) -> None:
+        if self.faulted is not None or not data:
+            return
+
+        def step() -> None:
+            try:
+                self.engine.add_data(data, validate=False)
+                self.engine.run(streaming=True)
+            finally:
+                self.engine.clear_data()
+
+        self._guard(step)
+
+    # ── book start ──────────────────────────────────────────────────────────
+
+    def ensure_token(self, feed: MarketFeed, iid: InstrumentId) -> None:
+        """ENGINE_STARTS_FROM_SNAPSHOT: add the instrument once, then load the
+        shared book as one snapshot whenever this engine is behind the feed's
+        epoch for the token (first use, after a gap, after resubscribe)."""
+        if iid not in self.instruments:
+            instrument = feed.instrument(iid)
+            if instrument is None:
+                raise VenueError(422, "paper_book_unavailable", "instrument_missing")
+            self._guard(lambda: self.engine.add_instrument(instrument))
+            self.instruments.add(iid)
+        epoch = feed.epoch(iid)
+        if self.epochs.get(iid) == epoch:
+            return
+        book = feed.book(iid)
+        if book is None:
+            raise VenueError(422, "paper_book_unavailable", "book_missing")
+        ts = feed.now_ns()
+        self.run([book.to_deltas_c(ts, ts)])
+        self.epochs[iid] = epoch
+
+    def drop_book(self, iid: InstrumentId, ts: int) -> None:
+        """Free the engine's levels for a token that left the shared stream."""
+        if iid not in self.instruments:
+            return
+        clear = OrderBookDelta(
+            instrument_id=iid,
+            action=BookAction.CLEAR,
+            order=None,
+            flags=RecordFlag.F_SNAPSHOT | RecordFlag.F_LAST,
+            sequence=0,
+            ts_event=ts,
+            ts_init=ts,
+        )
+        self.run([OrderBookDeltas(iid, [clear])])
+        self.epochs.pop(iid, None)
+
+    # ── commands ────────────────────────────────────────────────────────────
+
+    def place(
+        self,
+        *,
+        instrument: Any,
+        side: str,
+        size_usdc: float,
+        limit_price: float,
+        post_only: bool,
+        client_order_id: str,
+        market_id: str,
+        token_id: str,
+        outcome: str,
+        now_iso: str,
+    ) -> PaperOrder:
+        price = instrument.make_price(limit_price)
+        if not math.isclose(price.as_double(), limit_price, rel_tol=0, abs_tol=1e-9):
+            raise VenueError(422, "paper_price_off_tick", f"tick={instrument.price_increment}")
+        shares = size_usdc / limit_price
+        quantity = instrument.make_qty(shares)
+        if quantity.as_double() <= 0:
+            raise VenueError(422, "paper_order_refused", "zero_quantity")
+        order = self.gateway.order_factory.limit(
+            instrument_id=instrument.id,
+            order_side=OrderSide.BUY if side == "BUY" else OrderSide.SELL,
+            quantity=quantity,
+            price=price,
+            time_in_force=TimeInForce.GTC,
+            post_only=post_only,
+        )
+        self._seq += 1
+        po = PaperOrder(
+            order_id=f"{self.key}-{self.boot_id}-{self._seq}",
+            client_order_id=client_order_id,
+            nt_client_order_id=order.client_order_id,
+            iid=instrument.id,
+            market_id=market_id,
+            token_id=token_id,
+            outcome=outcome,
+            side=side,
+            price=limit_price,
+            original_size=shares,
+            post_only=post_only,
+            submitted_at=now_iso,
+        )
+        self._by_nt[order.client_order_id] = po
+        self._guard(lambda: self.gateway.submit_order(order))
+        po.status = order.status
+        if self.faulted is not None:
+            self._by_nt.pop(order.client_order_id, None)
+            raise VenueError(503, "paper_account_faulted")
+        if po.status in (OrderStatus.REJECTED, OrderStatus.DENIED, OrderStatus.INITIALIZED, OrderStatus.SUBMITTED):
+            self._by_nt.pop(order.client_order_id, None)
+            raise VenueError(422, "paper_order_refused", po.reason or po.status.name)
+        self.orders[po.order_id] = po
+        if not po.is_open:
+            po.closed_ns = time.time_ns()
+        return po
+
+    def cancel(self, po: PaperOrder) -> bool:
+        """True only when this call moved an open order to canceled."""
+        if not po.is_open:
+            return False
+        order = self.engine.cache.order(po.nt_client_order_id)
+        if order is None or not order.is_open:
+            return False
+        self._guard(lambda: self.gateway.cancel_order(order))
+        po.status = order.status
+        if not po.is_open and po.closed_ns is None:
+            po.closed_ns = time.time_ns()
+        return po.status == OrderStatus.CANCELED
+
+    def _on_order_event(self, event: Any) -> None:
+        po = self._by_nt.get(event.client_order_id)
+        if po is None:
+            return
+        order = self.engine.cache.order(event.client_order_id)
+        if order is not None:
+            po.status = order.status
+            if order.avg_px:
+                po.avg_px = float(order.avg_px)
+        if isinstance(event, (OrderRejected, OrderDenied)):
+            po.reason = str(event.reason)[:200]
+        if isinstance(event, OrderFilled):
+            qty = event.last_qty.as_double()
+            px = event.last_px.as_double()
+            commission = event.commission.as_double()
+            po.filled_shares += qty
+            po.filled_notional += qty * px
+            # PolymarketFeeModel books a maker rebate as a negative commission.
+            # The receipt schema carries fees as a non-negative amount, so the
+            # rebate travels separately instead of being netted away.
+            if commission >= 0:
+                po.fees_paid += commission
+            else:
+                po.maker_rebate += -commission
+            po.liquidity.append(event.liquidity_side.name)
+            po.fill_ts.append(event.ts_event)
+            log.info(
+                "order filled",
+                extra={
+                    "event": EVENT_ORDER_FILLED,
+                    "order_id": po.order_id,
+                    "client_order_id": po.client_order_id,
+                    "last_qty": qty,
+                    "last_px": px,
+                    "liquidity": event.liquidity_side.name,
+                    "commission": commission,
+                },
+            )
+        if not po.is_open and po.closed_ns is None:
+            po.closed_ns = time.time_ns()
+
+    # ── reads and upkeep ────────────────────────────────────────────────────
+
+    def taint_open(self, iid: InstrumentId) -> int:
+        """UNKNOWN_NOT_ZERO: open orders on a token that lost its feed."""
+        n = 0
+        for po in self.orders.values():
+            if po.iid == iid and po.is_open and not po.gap_unknown:
+                po.gap_unknown = True
+                n += 1
+        return n
+
+    def open_orders(self) -> list[PaperOrder]:
+        return [po for po in self.orders.values() if po.is_open]
+
+    def has_open_on(self, iid: InstrumentId) -> bool:
+        return any(po.iid == iid and po.is_open for po in self.orders.values())
+
+    def housekeep(self, now_ns: int) -> None:
+        if self.faulted is None:
+            cache = self.engine.cache
+            self._guard(lambda: cache.purge_closed_orders(now_ns, NT_CLOSED_ORDER_BUFFER_SECONDS))
+            self._guard(lambda: cache.purge_closed_positions(now_ns, NT_CLOSED_ORDER_BUFFER_SECONDS))
+            self._guard(lambda: cache.purge_account_events(now_ns, 3600))
+        wall = time.time_ns()
+        for po in list(self.orders.values()):
+            if po.is_open or po.closed_ns is None:
+                continue
+            self._by_nt.pop(po.nt_client_order_id, None)
+            if wall - po.closed_ns > RECEIPT_TTL_SECONDS * 1_000_000_000:
+                del self.orders[po.order_id]
+
+    def balance(self) -> dict[str, Any]:
+        account = self.engine.portfolio.account(VENUE)
+        if account is None:
+            return {"cash": self.starting_balance, "starting_balance": self.starting_balance}
+        return {
+            "cash": account.balance_total(pUSD).as_double(),
+            "free": account.balance_free(pUSD).as_double(),
+            "locked": account.balance_locked(pUSD).as_double(),
+            "starting_balance": self.starting_balance,
+        }
+
+    def portfolio(self) -> list[dict[str, Any]]:
+        out = []
+        for position in self.engine.cache.positions_open():
+            out.append(
+                {
+                    "instrument_id": str(position.instrument_id),
+                    "side": position.side.name,
+                    "shares": position.quantity.as_double(),
+                    "avg_px_open": position.avg_px_open,
+                    "realized_pnl": position.realized_pnl.as_double() if position.realized_pnl else 0.0,
+                }
+            )
+        return out
+
+    def history(self, limit: int) -> list[dict[str, Any]]:
+        filled = [po for po in self.orders.values() if po.filled_shares > 0]
+        filled.sort(key=lambda po: po.closed_ns or 0, reverse=True)
+        return [
+            {
+                "order_id": po.order_id,
+                "client_order_id": po.client_order_id,
+                "token_id": po.token_id,
+                "side": po.side,
+                "shares": po.filled_shares,
+                "amount_usd": po.filled_notional,
+                "avg_price": po.avg_px,
+                "fees_usdc": po.fees_paid,
+                "maker_rebate_usdc": po.maker_rebate,
+                "liquidity": po.liquidity,
+            }
+            for po in filled[:limit]
+        ]
+
+
+MarketSource = Callable[[str, Deadline], Awaitable[Any]]
+
+
+class Venue:
+    """Process registry of account engines plus the shared-feed fan-out."""
+
+    def __init__(self, feed: MarketFeed, market_source: MarketSource, *, boot_id: str, queue_position: bool) -> None:
+        self.feed = feed
+        self.market_source = market_source
+        self.boot_id = boot_id
+        self.queue_position = queue_position
+        self.accounts: dict[str, AccountEngine] = {}
+        self.token_engines: dict[InstrumentId, set[AccountEngine]] = {}
+        self.markets: dict[str, Market] = {}
+        self.market_by_iid: dict[InstrumentId, Market] = {}
+        self.subscribed: set[str] = set()
+        self._housekeeping: Optional[asyncio.Task] = None
+
+    @property
+    def queue_mode(self) -> str:
+        return "queue_position" if self.queue_position else "no_queue_position"
+
+    # ── accounts ────────────────────────────────────────────────────────────
+
+    def get_or_create(self, account_id: str, starting_balance: float) -> AccountEngine:
+        if not account_id or not math.isfinite(starting_balance) or starting_balance <= 0:
+            raise VenueError(422, "paper_account_invalid")
+        account = self.accounts.get(account_id)
+        if account is None:
+            account = AccountEngine(account_id, starting_balance, boot_id=self.boot_id, queue_position=self.queue_position)
+            self.accounts[account_id] = account
+        elif account.starting_balance != starting_balance:
+            raise VenueError(409, "account_seed_mismatch")
+        if account.faulted is not None:
+            raise VenueError(503, "paper_account_faulted")
+        return account
+
+    def get(self, account_id: str) -> AccountEngine:
+        account = self.accounts.get(account_id)
+        if account is None:
+            raise VenueError(404, "account_not_found")
+        return account
+
+    # ── market identity and book readiness ─────────────────────────────────
+
+    async def market(self, condition_id: str, deadline: Deadline) -> Market:
+        key = condition_id.lower()
+        cached = self.markets.get(key)
+        if cached is not None:
+            return cached
+        record = await self.market_source(condition_id, deadline)
+        market = Market.from_clob(record, condition_id)
+        self.markets[key] = market
+        for iid in market.iids:
+            self.market_by_iid[iid] = market
+        return market
+
+    async def settle(self, deadline: Deadline) -> None:
+        """COMMANDS_AT_RECEIPT: let the loop deliver every event the feed has
+        already received before the caller applies its command."""
+        while self.feed.pending() > 0:
+            deadline.remaining()
+            await asyncio.sleep(0)
+
+    async def wait_ready(self, market: Market, deadline: Deadline) -> bool:
+        """Subscribe both tokens and wait, within the deadline, until the
+        shared book of each arrived since subscribe or the last gap. Returns
+        True only right after a settle with no await pending, so the caller
+        can apply its command before any later event."""
+        market.last_used_ns = time.time_ns()
+        if market.condition_id not in self.subscribed:
+            self.feed.subscribe(list(market.iids))
+            self.subscribed.add(market.condition_id)
+        while True:
+            await self.settle(deadline)
+            if all(self.feed.book_ready(i) for i in market.iids):
+                return True
+            try:
+                left = deadline.remaining()
+            except TimeoutError:
+                return False
+            if left <= 0.05:
+                return False
+            await asyncio.sleep(0.05)
+
+    def prepare(self, account: AccountEngine, market: Market) -> None:
+        """Book start for both tokens of the market on this account's engine.
+        Call only from a synchronous command section right after wait_ready."""
+        for iid in market.iids:
+            if not self.feed.book_ready(iid):
+                raise VenueError(422, "paper_book_unavailable", "book_not_ready")
+            account.ensure_token(self.feed, iid)
+            self.token_engines.setdefault(iid, set()).add(account)
+        if account.faulted is not None:
+            raise VenueError(503, "paper_account_faulted")
+        market.last_used_ns = time.time_ns()
+
+    # ── fan-out (called by the feed, on the owner loop) ────────────────────
+
+    def on_deltas(self, deltas: OrderBookDeltas) -> None:
+        for account in list(self.token_engines.get(deltas.instrument_id, ())):
+            account.run([deltas])
+
+    def on_instrument(self, instrument: Any) -> None:
+        for account in list(self.token_engines.get(instrument.id, ())):
+            account.run([instrument])
+
+    def on_trade(self, trade: TradeTick) -> None:
+        mirror = self._mirror(trade)
+        holders = set(self.token_engines.get(trade.instrument_id, ()))
+        mirror_holders = set(self.token_engines.get(mirror.instrument_id, ())) if mirror is not None else set()
+        for account in holders | mirror_holders:
+            batch = []
+            if account in holders:
+                batch.append(trade)
+            if account in mirror_holders:
+                batch.append(mirror)
+            account.run(batch)
+
+    def _mirror(self, trade: TradeTick) -> Optional[TradeTick]:
+        """Mint-match mirror (paper-venue-parity): the print also lands on the
+        complement token at 1 - p with the opposite aggressor."""
+        market = self.market_by_iid.get(trade.instrument_id)
+        if market is None:
+            return None
+        complement = market.complement(trade.instrument_id)
+        instrument = self.feed.instrument(complement)
+        if instrument is None:
+            return None
+        price = 1.0 - trade.price.as_double()
+        if not 0.0 < price < 1.0:
+            return None
+        aggressor = {
+            AggressorSide.BUYER: AggressorSide.SELLER,
+            AggressorSide.SELLER: AggressorSide.BUYER,
+        }.get(trade.aggressor_side, AggressorSide.NO_AGGRESSOR)
+        return TradeTick(
+            instrument_id=complement,
+            price=instrument.make_price(price),
+            size=instrument.make_qty(trade.size.as_double()),
+            aggressor_side=aggressor,
+            trade_id=TradeId(f"{trade.trade_id.value}-m"[-36:]),
+            ts_event=trade.ts_event,
+            ts_init=trade.ts_init,
+        )
+
+    def on_gap(self, iids: list[InstrumentId]) -> None:
+        tainted = 0
+        for iid in iids:
+            for account in self.token_engines.get(iid, ()):
+                tainted += account.taint_open(iid)
+        log.warning(
+            "market feed gap",
+            extra={"event": EVENT_FEED_GAP, "tokens": len(iids), "tainted_orders": tainted},
+        )
+
+    # ── upkeep ──────────────────────────────────────────────────────────────
+
+    def housekeep(self) -> None:
+        now = self.feed.now_ns()
+        for account in list(self.accounts.values()):
+            account.housekeep(now)
+        idle_ns = MARKET_IDLE_UNSUBSCRIBE_SECONDS * 1_000_000_000
+        wall = time.time_ns()
+        for market in list(self.markets.values()):
+            if market.condition_id not in self.subscribed or wall - market.last_used_ns < idle_ns:
+                continue
+            if any(a.has_open_on(i) for i in market.iids for a in self.token_engines.get(i, ())):
+                continue
+            self.feed.unsubscribe(list(market.iids))
+            self.subscribed.discard(market.condition_id)
+            for iid in market.iids:
+                for account in list(self.token_engines.pop(iid, ())):
+                    account.drop_book(iid, now)
+            log.info("market left the shared stream", extra={"event": EVENT_MARKET_UNSUBSCRIBED})
+
+    def start(self, interval_s: float = 30.0) -> None:
+        async def loop() -> None:
+            while True:
+                await asyncio.sleep(interval_s)
+                try:
+                    self.housekeep()
+                except Exception:  # noqa: BLE001 - upkeep must never stop
+                    log.exception("housekeeping failed", extra={"event": EVENT_HOUSEKEEPING})
+
+        self._housekeeping = asyncio.get_running_loop().create_task(loop())
+
+    def stop(self) -> None:
+        if self._housekeeping is not None:
+            self._housekeeping.cancel()
+            self._housekeeping = None

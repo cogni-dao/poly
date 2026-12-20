@@ -54,7 +54,7 @@ The tool is read-only — no DB writes, no orders placed.
 
 Findings claim something about behavior. That claim must be grounded in code. Cite `file:line`:
 
-- **Twin under-fills vs live (paper-fidelity)** → `sidecars/paper-trader/vendor/pm_trader/pm_trader/engine.py` (maker-fill loop, Data-API lag, queue position), `sidecars/paper-trader/server.py` (filled_size_usdc convention, fill loop).
+- **Twin under-fills vs live (paper-fidelity)** → `sidecars/paper-trader/paper_engine.py` (NautilusTrader engine configuration, queue mode, feed fan-out), `sidecars/paper-trader/server.py` (filled_size_usdc convention, receipts).
 - **Twin over-fills vs live (structural ceiling)** → engine.py queue model; the OSS engine inherently overstates when our limit price is at the target's queue-leader level.
 - **Same algo, different decisions (algorithm divergence)** → `app/src/features/copy-trade/plan-mirror.ts` (the pure planner). This is the bug class the diff exists to surface.
 - **Twin missing a market live had (state mismatch)** → expected when live had a position pre-T0; follow-up branches (`layer`, `hedge`, `sell_close`) in `plan-mirror.ts` only fire when local position exists.

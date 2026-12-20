@@ -443,7 +443,7 @@ export interface PolyTradeExecutorFactoryDeps {
 	host?: string | undefined;
 	polygonRpcUrl?: string | undefined;
 	/**
-	 * Base URL of the `agent-next/polymarket-paper-trader` sidecar. The sidecar
+	 * Base URL of the hosted paper-trader sidecar. The sidecar
 	 * runs as a sibling container in the same k8s pod; defaults to loopback.
 	 * Bootstrap supplies this from the `PAPER_SIDECAR_URL` env var. Only
 	 * consumed by `buildPaperOnlyExecutor`; ignored by the live builder.

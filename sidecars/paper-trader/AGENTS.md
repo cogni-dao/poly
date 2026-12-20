@@ -9,12 +9,12 @@
 
 ## Purpose
 
-Python sidecar wrapping [`agent-next/polymarket-paper-trader`](https://github.com/agent-next/polymarket-paper-trader) (MIT) behind an HTTP API. The TS `PaperAdapter` in `@cogni/poly-market-provider/adapters/paper` speaks HTTP to this sidecar over an operator-derived private allocation binding. Together they implement the paper-trading backend used by `mode='paper'` copy-trade targets and the always-paper `candidate-a` / `preview` overlays.
+Hosted paper venue for Poly. Each paper account owns one streaming NautilusTrader `BacktestEngine`; one live Polymarket market-data client feeds every engine. The TS `PaperAdapter` in `@cogni/poly-market-provider/adapters/paper` speaks HTTP to this sidecar over an operator-derived private allocation binding. Together they back `mode='paper'` accounts and the always-paper `candidate-a` / `preview` overlays (task.1791071147, design atom `hosted-paper-fill-engine`).
 
 ## Pointers
 
-- [TS adapter](../../../nodes/poly/packages/market-provider/src/adapters/paper/paper.adapter.ts)
-- Upstream: `agent-next/polymarket-paper-trader` (MIT) — pinned via `UPSTREAM_PAPER_TRADER_SHA` build-arg
+- [TS adapter](../../packages/poly-market-provider/src/adapters/paper/paper.adapter.ts)
+- NautilusTrader `nautilus_trader[polymarket]==1.231.0` (LGPL-3.0), pinned in the `Dockerfile`, installed from PyPI, not vendored
 
 ## Boundaries
 
@@ -35,54 +35,60 @@ Python sidecar wrapping [`agent-next/polymarket-paper-trader`](https://github.co
 }
 ```
 
-**External deps:** `agent-next/polymarket-paper-trader` (MIT, pinned commit), `fastapi`, `uvicorn`, `pydantic`.
+**External deps:** `nautilus_trader[polymarket]` (pinned), `fastapi`, `uvicorn`, `pydantic`, `httpx`.
 
 ## Public Surface
 
-- `Dockerfile` — multi-stage. `runtime` holds runtime dependencies and command; `test` derives from it and executes pytest. Published `base` derives from `runtime` and copies a constant proof from `test`, forcing smoke success without test-only tools in the runtime. `UPSTREAM_PAPER_TRADER_SHA` build-arg pins the upstream commit (current: `8a0a3ee2` = upstream v0.1.6).
-- `server.py` — FastAPI app: `/healthz`, `/readyz`, `/version`, `POST /place-order`, `GET /orders`, `POST /orders/{id}/cancel`, `GET /orders/{id}`. One Engine + lock + fill loop per paper account keeps tenant state isolated. Daemon threads poll `engine.check_orders()` every `PAPER_CHECK_ORDERS_INTERVAL_SECONDS` (default 30s, aligns with cogni reconciler's 60s tick).
-- `tests/test_sidecar_smoke.py` — smoke suite with mapping stubs plus fresh subprocesses using the real helper, engine, HTTP client and SQLite for qualification deadline cases. The existing image test stage is a CI build-blocker (red ⇒ no image push).
+- `server.py` — FastAPI routes, request mapping, receipts, deadlines, bootId.
+- `paper_engine.py` — `Venue` (accounts, market admission, event fan-out, housekeeping) and `AccountEngine` (one `BacktestEngine` per account: `L2_MBP`, `trade_execution=True`, `queue_position` per `PAPER_QUEUE_POSITION`, `PolymarketFeeModel`, `use_message_queue=False`).
+- `live_feed.py` — one NT `TradingNode` with NT's `PolymarketDataClient` (public market WS, random placeholder credentials, no authenticated calls, no execution client) and a fan-out actor that hands every book delta, trade print and instrument update to the `Venue`.
+- `tests/` — hosted-engine and HTTP-contract suites on a recorded real public market-WS tape (`tests/fixtures/*.market-ws.json.gz`, decoded by NT's own parsers in `tests/tape_feed.py`). One opt-in live test (`PAPER_LIVE_TEST=1`, optional `PAPER_LIVE_CONDITION`). The image `test` stage runs the suite; `base` copies its proof, so red tests block publication.
 
-## HTTP contract (consumed by `PaperAdapter`)
+## Matching (all NautilusTrader, none in Poly)
 
-| Method + Path                    | Purpose                      | Success                                  | Error                          |
-| -------------------------------- | ---------------------------- | ---------------------------------------- | ------------------------------ |
-| `GET /healthz`                   | Liveness probe               | `200 {status}`                           | —                              |
-| `GET /readyz`                    | Readiness (fill loop alive)  | `200 {status}`                           | `503` if fill loop dead        |
-| `GET /version`                   | Pinned build + upstream SHAs and maker capability | `200 {buildSha, bootId, upstreamPaperTraderSha, makerAdmission}` | —                              |
-| `POST /place-maker-order-v1` | Exact-token post-only maker admission | `200 OrderReceipt` | `422` on refusal |
-| `POST /place-order`              | Submit a paper limit order   | `200 OrderReceipt`                       | `502` per upstream cause       |
-| `GET /orders?account_id=...&starting_balance_usdc=...` | Account open-order truth | `200 OrderReceipt[]` | `503` if shadow unavailable |
-| `POST /orders/{order_id}/cancel` | Idempotent cancel            | `204`                                    | `404` swallowed by adapter; `410` see Notes |
-| `GET /orders/{order_id}`         | Status lookup                | `200 OrderReceipt`                       | `404` → `not_found`; `410` see Notes |
+- **Snapshot start:** the first time an account touches a token, its engine receives the shared book as a `CLEAR` + snapshot delta batch (`OrderBook.to_deltas_c`), then the same deltas and prints every other engine receives. A feed reconnect or tick change bumps the token epoch and each engine reseeds on next use.
+- **Complement prints:** each print on one token is also fed to its complement token at `1 − p` with the opposite aggressor, same size and timestamp.
+- **Commands at receipt:** a command first drains every earlier feed event, then applies at once on the one event-loop thread that owns the feed, every engine and every handler.
+- **No book, no admission:** a market whose two token books have not both arrived inside the action deadline is refused `422 paper_book_unavailable`.
+- **Fault isolation:** an engine that raises or sets NT's process-global FORCE_STOP is marked faulted and FORCE_STOP is cleared before the next account runs. The faulted account answers `503 paper_account_faulted`; other accounts keep serving.
+- **Fees:** `PolymarketFeeModel`. Taker fees surface as `fees_usdc`; maker rebates (NT negative commission) surface as `attributes.maker_rebate_usdc` because `fees_usdc` must be ≥ 0.
+- Poly code must not add fill, queue or fee logic here. If matching needs to change, change the NT pin or configuration, or stop and report.
 
-Response shape on `200`: matches `OrderReceiptSchema` from `@cogni/poly-market-provider`. Filled receipts use the engine's realized `amount_usd`, average price, shares, and fee. Non-filled receipts omit those realized fields rather than echoing intent values.
+## HTTP contract (consumed by `PaperAdapter` and deploy qualification)
 
-`POST /place-order`, cancel, order lookup and open-order listing accept optional `action_deadline_at_ms` from the bounded qualification executor. Cold startup forwards the same lifetime through SQLite open, schema/account writes and registry/thread publication; failed startup publishes no account and stops its fill thread. Registry/account locks use the remaining lifetime. Discovery uses request-local native HTTP cancellation, including response bodies; shared client defaults never change. SQLite lock waits and VM progress are bounded, with expiry checks after acquiring write authority and before mutation/commit. Expired work rolls back, cannot insert later, and confers no retry authority. Ordinary callers omit the field.
+Every response carries header `X-Paper-Boot-Id`; every receipt carries `bootId`.
 
-## Market identity translation
+| Method + Path | Purpose | Success | Error |
+| --- | --- | --- | --- |
+| `GET /healthz` | Liveness | `200 {status}` | — |
+| `GET /readyz` | Feed health | `200 {status, feed}` | `503 feed_not_running`; `503 feed_down` when subscribed and down > `PAPER_FEED_DOWN_READY_SECONDS` (30) |
+| `GET /version` | Build + engine identity | `200 {buildSha, bootId, makerAdmission, engine, engineVersion, queueMode}` | — |
+| `POST /place-maker-order-v1` | Exact-token post-only maker admission | `200 OrderReceipt` | `422 paper_maker_admission_refused` (would take), other `422` identity refusals, `504 paper_action_expired` |
+| `POST /place-order` | Limit order (maker path when `maker_post_only`) | `200 OrderReceipt` | `422` refusal (`paper_book_unavailable`, `paper_outcome_unmapped`, `paper_price_off_tick`, `paper_order_refused`, …), `504`, `503` |
+| `GET /orders?account_id&starting_balance_usdc` | Open orders | `200 OrderReceipt[]` | `409` seed mismatch, `503 feed_gap_unknown`, `503 paper_account_faulted` |
+| `POST /orders/{id}/cancel` | Cancel | `204` | `404` not open/unknown, `410` prior boot, `503`, `504` |
+| `GET /orders/{id}` | Status | `200 OrderReceipt` | `404`, `410` prior boot, `503 feed_gap_unknown` |
+| `GET /balance`, `/portfolio`, `/history?account_id` | Engine account state | `200` | `404 account_not_found` |
 
-Cogni `market_id` is shaped `"prediction-market:polymarket:<conditionId>"` (per `polymarket.normalize-fill.ts:79`). Upstream `Engine.place_limit_order(slug_or_id, ...)` accepts either a Polymarket slug or a conditionId. The sidecar strips the cogni prefix and passes the bare conditionId; falls back to `attributes.condition_id` if the prefix is absent.
+Receipts match `OrderReceiptSchema`. Statuses: `open`, `partial`, `filled`, `canceled`, `error`. `fill_price`, `total_shares`, `fees_usdc` appear only once shares have filled and come from NT fills. `attributes` carries `tokenId`, `outcome`, `side`, `price`, `originalSize`, `sizeMatched`, `liquidity` (MAKER/TAKER per fill), `post_only`, `engine`.
 
-## Responsibilities
+`action_deadline_at_ms` (optional) bounds market discovery, book wait and command. Expired work returns `504` and creates no order.
 
-- This directory **does**: build a Python sidecar image; expose the HTTP contract above; map cogni request/response shapes to upstream's; run a background fill-poll loop; **vendor + locally patch** the upstream `agent-next/polymarket-paper-trader` source under `vendor/pm_trader/`.
-- This directory **does not**: implement fill logic, fee math, queue-position modelling, or any other simulation behaviour from scratch. All of that lives in the vendored package. Local patches on top of the vendored copy (e.g. the maker-fill branch from `bug.5005`, the real taker-fee schedule from `story.5028`) are tracked in `vendor/pm_trader/PROVENANCE.md`'s diff log.
+Market identity: `market_id` `prediction-market:polymarket:<conditionId>` (or `attributes.condition_id`); the condition must be `0x` + 64 hex and resolve on CLOB `/markets/{id}` to exactly two tokens. Non-maker outcomes resolve by token id, outcome index, then outcome name (case-insensitive).
 
-## Bumping the vendored upstream
+## Honesty rules
 
-1. Pull the new upstream commit into `/tmp/pm_trader_src/` (see the step-by-step in `vendor/pm_trader/PROVENANCE.md`).
-2. Audit the diff — focus on `engine.py` (method signatures + `check_orders` shape), `orders.py` (LimitOrder dataclass fields), `orderbook.py` (`simulate_*_fill` return shape), and the fee formula (story.5028 patch: `shares × rate × (p·(1-p))^exponent` per matched level from CLOB `/clob-markets/{conditionId}` → `fd {r, e}`, rounded 5 dp; `/fee-rate` is an on/off flag, never a rate; paper fills are charged as takers).
-3. Verify `Engine.place_limit_order`, `cancel_limit_order`, `check_orders` signatures match what `server.py` calls. If a signature changes, update `server.py` + tests in the same commit.
-4. Port-forward any local diff (see `vendor/pm_trader/PROVENANCE.md`'s diff log) onto the new upstream.
-5. Update `UPSTREAM_PAPER_TRADER_SHA` in the `Dockerfile` `ARG` line — note that this value is now **metadata-only** (surfaced on `/version.upstreamPaperTraderSha` for provenance); the actual installed code is the vendored copy.
-6. Re-run the in-image pytest. The standalone node's declared paper artifact targets `base`; its Docker dependency on `test` runs the smoke and maker-fill suites before publication.
-7. The sidecar smoke at `tests/test_sidecar_smoke.py` combines stubbed mapping tests with fresh subprocesses that exercise the real FastAPI/HTTPX/Engine/SQLite startup, placement and cancellation paths. A real fee/fill-fidelity smoke against a recorded book fixture is still pending (project roadmap PR3 follow-up).
+- **Unknown is not zero.** A feed disconnect, gap or reconnect taints every open order on the affected tokens: reads answer `503 feed_gap_unknown` rather than a fill count that might be wrong. Cancel still works.
+- **No silent reseed across restarts.** State is in memory only. An order id from another boot answers `410 {code: simulator_state_lost, issuedBoot, currentBoot}`; any other unknown id is `404`. Exactly one uvicorn worker per sidecar: bootId names that process.
+- Account starting balance is the tenant's immutable `paper_seed_usdc`; a different seed for a live account is `409 account_seed_mismatch`. Grant caps stay the authorization gate.
+
+## Memory and lifetime
+
+- Closed orders and positions are purged from NT caches 60 s after close; receipts of closed orders are kept 24 h for reads.
+- Markets with no open order for 10 min are unsubscribed from the feed. Workload request: 768Mi.
+- Settlement payouts are not credited (pre-existing gap); resolved markets simply stop printing.
 
 ## Notes
 
-- v0 ships **ephemeral SQLite** at `${PM_TRADER_DATA_DIR}/<opaque-account-key>/`. Each request carries a connection id and declared seed; one tenant can never see another tenant's cash, orders, positions, or fill loop.
-- Account starting balance comes from the tenant's immutable `paper_seed_usdc`. Cogni's grant caps remain the authorization gate; the engine balance is account state, never a deployment-wide substitute.
-- This image is a trusted private companion in the same workload allocation. The operator derives PAPER_SIDECAR_URL from its declared private port; no public ingress is allowed. Local Compose may still use loopback. AUTH_SECRET and database credentials stay on the app.
-- bug.5201: cancel and get answer `410 {code: simulator_state_lost, issuedBoot, currentBoot}` for this account's well-formed ID from another boot, only when this process found no simulator files for the account on its first start attempt. Otherwise `404`. The proof assumes one uvicorn worker per sidecar: each worker has its own `BOOT_ID`.
-- Logging: JSON-ish single-line to stdout, with `event=…` keys + `client_order_id=…` for cross-service joins in Grafana/Loki.
+- Trusted private companion in the same workload allocation; no public ingress. Local Compose may use loopback.
+- Logging: JSON single line to stdout with `event=…` and `client_order_id=…` for Loki joins.

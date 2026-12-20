@@ -3,14 +3,14 @@
 
 /**
  * Module: `@cogni/poly-market-provider/adapters/paper/paper.adapter`
- * Purpose: Paper-trading adapter — typed IPC client over the `agent-next/polymarket-paper-trader`
- *   sidecar. Same `MarketProviderPort` shape as `PolymarketClobAdapter`, but Run-phase methods
+ * Purpose: Paper-trading adapter — typed IPC client over the hosted paper-trader
+ *   sidecar (`sidecars/paper-trader`, NautilusTrader matching engine). Same `MarketProviderPort` shape as `PolymarketClobAdapter`, but Run-phase methods
  *   route to a loopback HTTP endpoint instead of the CLOB. Read-phase methods
  *   (`listMarkets`, `getMarketConstraints`) delegate to an injected live `readSource` so paper
  *   trades respect real tick + min-size constraints from Polymarket production.
- * Scope: HTTP IPC + Zod parsing. **No fill logic.** The fill model lives upstream in the
- *   `agent-next/polymarket-paper-trader` sidecar (MIT). If the sidecar misreports fees or fills,
- *   the bug is upstream — we do not patch it locally.
+ * Scope: HTTP IPC + Zod parsing. **No fill logic.** Fills, queue position and fees come from
+ *   NautilusTrader inside the sidecar. If the sidecar misreports fees or fills, fix the engine
+ *   pin or configuration there — never add fill logic here.
  * Invariants:
  *   - ADAPTERS_NOT_IN_CORE, PACKAGES_NO_ENV — sidecar URL is constructor-injected.
  *   - MARKET_PROVIDER_SHAPE_FROZEN — constructor + method list is stable from P1 on.
@@ -62,7 +62,7 @@ export interface PaperAdapterConfig extends MarketProviderConfig {
 	 */
 	providerIdentity?: MarketProvider;
 	/**
-	 * Base URL of the `agent-next/polymarket-paper-trader` sidecar. The sidecar
+	 * Base URL of the hosted paper-trader sidecar. The sidecar
 	 * is expected to run in the same k8s pod and be reachable on loopback. The
 	 * adapter itself reads no env vars (`PACKAGES_NO_ENV`); the bootstrap supplies
 	 * this from `PAPER_SIDECAR_URL`.
