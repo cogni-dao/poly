@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => ({
   setBuildInfo: vi.fn(),
   debug: vi.fn(),
   getEgressGeoblockLatch: vi.fn(),
+  getPaperSidecarReadiness: vi.fn(),
   verifySystemTenant: vi.fn(),
   warn: vi.fn(),
   // Deep-probe dependencies added with the declared-dependency registry.
@@ -77,6 +78,10 @@ vi.mock("@/shared/observability", async (original) => {
 
 vi.mock("@/lib/egress-geoblock", () => ({
   getEgressGeoblockLatch: () => mocks.getEgressGeoblockLatch(),
+}));
+
+vi.mock("@/lib/paper-sidecar-readiness", () => ({
+  getPaperSidecarReadiness: () => mocks.getPaperSidecarReadiness(),
 }));
 
 vi.mock("@/shared/env", async (importOriginal) => {
@@ -143,6 +148,7 @@ describe("GET /readyz async substrate contract", () => {
     mocks.checkEvmRpcConnectivity.mockResolvedValue({ ok: true });
     mocks.verifySystemTenant.mockResolvedValue(undefined);
     mocks.getEgressGeoblockLatch.mockReturnValue({ latched: false });
+    mocks.getPaperSidecarReadiness.mockReturnValue({ required: false, seen: false });
     // Always-declared deep probes resolve healthy by default.
     mocks.streamLength.mockResolvedValue(0);
     mocks.getKnowledge.mockResolvedValue(null);
@@ -179,6 +185,21 @@ describe("GET /readyz async substrate contract", () => {
     expect(mocks.assertTemporalConnectivity).not.toHaveBeenCalled();
     expect(mocks.assertSchedulerWorkerConnectivity).not.toHaveBeenCalled();
     expect(mocks.verifySystemTenant).not.toHaveBeenCalled();
+  });
+
+  it("503s PAPER_SIDECAR_STARTING until the paper sidecar has answered once (bug.5235)", async () => {
+    mocks.getPaperSidecarReadiness.mockReturnValue({ required: true, seen: false });
+
+    const starting = await GET(request());
+    expect(starting.status).toBe(503);
+    expect(await starting.json()).toMatchObject({
+      status: "error",
+      reason: "PAPER_SIDECAR_STARTING",
+    });
+    expect(mocks.fetch).not.toHaveBeenCalled();
+
+    mocks.getPaperSidecarReadiness.mockReturnValue({ required: true, seen: true });
+    expect((await GET(request())).status).toBe(200);
   });
 
   it("default admission does not construct the container or query dependencies", async () => {

@@ -280,7 +280,7 @@ export const SUBSTRATE_DEPENDENCIES: readonly SubstrateDependency[] = [
     readyz: {
       kind: "na",
       reason:
-        "Optional sibling paper-trading sidecar (loopback in the pod); consumed only by the paper-only executor and fails closed per trade request, never a serving dependency.",
+        "Sibling paper-trading sidecar (loopback in the pod); consumed only by the paper-only executor and fails closed per trade request. Not deep-probed: in paper mode, default readiness waits once at boot for its first answer (bug.5235), then never re-checks it.",
     },
   },
   {
