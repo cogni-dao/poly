@@ -2718,6 +2718,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 
 	// The first scan cannot evict boot candidates while the account sweep is in flight.
 	const staged = new Map<string, RetainedOrders>();
+	// bug.5231: bounds only restore()'s own waits. Adoption is judged on fresh
+	// facts in verified(), never on boot age: enable lands after the account
+	// recovery sweep, which can outlast this bound under load.
 	const recoveryDeadline = monotonicNow() + 15_000;
 	let restoring = Boolean(deps.restoreEntries?.length);
 	function verified(id: string) {
@@ -2733,7 +2736,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			!market ||
 			!live() ||
 			!riskClear ||
-			monotonicNow() > recoveryDeadline ||
 			c.facts
 				.current()
 				?.tokens.some(
@@ -2784,9 +2786,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						? "slate_full"
 						: !riskClear
 							? "risk_unavailable"
-							: monotonicNow() > recoveryDeadline
-								? "deadline"
-								: "market_not_verified",
+							: "market_not_verified",
 				},
 				"maker declined a prior active record",
 			);

@@ -873,7 +873,18 @@ export function startMakerControlRuntime(deps: {
 							acknowledgeEnabled(row);
 						}
 					})
-					.catch(async () => {
+					.catch(async (error: unknown) => {
+						// bug.5231: a failed start must say why (e.g. maker_recovery_stale).
+						deps.emit(
+							{
+								event: EVENT_NAMES.POLY_MAKER_CONTROL,
+								billing_account_id: account,
+								revision: row.revision,
+								phase: "enable_failed",
+								error_code: recoveryErrorCode(error),
+							},
+							"maker execution start failed",
+						);
 						// Failed promotion must pass account recovery again, including any skipped IDs.
 						if (existingObserver?.handle.recovery) {
 							admitted.delete(account);
