@@ -443,7 +443,7 @@ export interface PolyTradeExecutorFactoryDeps {
 	host?: string | undefined;
 	polygonRpcUrl?: string | undefined;
 	/**
-	 * Base URL of the `agent-next/polymarket-paper-trader` sidecar. The sidecar
+	 * Base URL of the hosted paper-trader sidecar. The sidecar
 	 * runs as a sibling container in the same k8s pod; defaults to loopback.
 	 * Bootstrap supplies this from the `PAPER_SIDECAR_URL` env var. Only
 	 * consumed by `buildPaperOnlyExecutor`; ignored by the live builder.
@@ -1306,6 +1306,21 @@ async function buildPaperOnlyExecutor(
 			: {}),
 		accountId: account.connectionId,
 		startingBalanceUsdc: Number(account.seedUsdc),
+		// bug.5203: a restarted sidecar re-seeds this account. Say so, loudly;
+		// the adapter labels every later receipt with the new segment.
+		onSimulatorLost: (segment) =>
+			deps.logger.error(
+				{
+					event: "adapter.paper.simulator_lost",
+					billing_account_id: billingAccountId,
+					paper_account_id: segment.accountId,
+					segment: segment.segment,
+					issued_boot: segment.issuedBoot,
+					current_boot: segment.currentBoot,
+					source: segment.source,
+				},
+				"paper sidecar restarted: account simulator state lost",
+			),
 		...(deps.paperSidecarUrl !== undefined
 			? { sidecarBaseUrl: deps.paperSidecarUrl }
 			: {}),

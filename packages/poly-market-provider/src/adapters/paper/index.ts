@@ -11,8 +11,9 @@
  */
 
 export {
-  PaperAdapter,
-  type PaperAdapterConfig,
-  PaperAdapterError,
-  PaperDispatchFenceError,
+	PaperAdapter,
+	type PaperAdapterConfig,
+	PaperAdapterError,
+	PaperDispatchFenceError,
+	type PaperSimulatorLostSegment,
 } from "./paper.adapter.js";

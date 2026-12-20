@@ -39,9 +39,6 @@ const ALLOWED_MD = [
   /^CLAUDE\.md$/,
   /^\.claude\//,
   /^\.agents\//,
-  // Vendored upstream provenance: records the pinned upstream SHA, MIT license obligation and the
-  // local diff log that make the vendored paper-trader code auditable; not hub knowledge.
-  /^sidecars\/paper-trader\/vendor\/pm_trader\/PROVENANCE\.md$/,
 ];
 
 const PINNED_GITHUB_URL = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/blob\/[0-9a-f]{40}\/\S*/gi;

@@ -101,8 +101,8 @@ deployment:
         cpu_units: 2
         memory_mi: 2048
         storage_mi: 4096
-    # Paper-trading sidecar (as-built from cogni-poly). FastAPI wrapper over the
-    # vendored polymarket-paper-trader; the app's buildPaperOnlyExecutor talks to
+    # Paper-trading sidecar (as-built from cogni-poly). FastAPI over per-account
+    # NautilusTrader matching engines; the app's buildPaperOnlyExecutor talks to
     # it over PAPER_SIDECAR_URL. Private (loopback-tier); no runtime_profile (not
     # a cogni-node-app). Gated to the paper-trading envs via `envs` (story.5043):
     # production runs live-CLOB (PAPER_ENFORCE_MODE=live) and never routes to the
