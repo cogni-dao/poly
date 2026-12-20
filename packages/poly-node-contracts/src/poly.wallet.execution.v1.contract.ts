@@ -315,6 +315,10 @@ export type WalletExecutionMakerQuoteLeg = z.infer<
 
 export const WalletExecutionMakerConditionStatsSchema = z.object({
   conditionId: z.string(),
+  /** Stored `event_slug` of the condition's resting orders (bug.5209 row key for orders-only markets). */
+  eventSlug: z.string().optional(),
+  /** Stored market `title` of the condition's resting orders. */
+  marketTitle: z.string().optional(),
   fillsCount: z.number().int().nonnegative(),
   buyFillsCount: z.number().int().nonnegative(),
   sellFillsCount: z.number().int().nonnegative(),
