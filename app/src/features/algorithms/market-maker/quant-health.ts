@@ -26,7 +26,6 @@ export type SampleDepthMilestone =
 export type WriterGuardStatus = "applied" | "unavailable";
 
 export type MakerQuantHaltReason =
-	| "night_loss_budget"
 	| "residual_exceeds_matched"
 	| "cancel_p95_breach"
 	| "adverse_markout_60s";
@@ -121,8 +120,6 @@ export interface MakerQuantEvaluationInput {
 	readonly nightWriterGuardStatus?: WriterGuardStatus;
 	readonly control: MakerControlHealthInput;
 	readonly cancel: CancelHealthInput;
-	readonly nightLossUsd?: number | null;
-	readonly nightLossStopUsd?: number | null;
 	readonly markoutHorizonMs?: number;
 }
 
@@ -168,8 +165,6 @@ export interface MakerNightSafetySummary {
 	readonly unmarkedOpenMarkets: number;
 	readonly realizedMatchedGainUsd: number;
 	readonly conservativeResidualLossUsd: number;
-	readonly nightLossUsd: number | null;
-	readonly nightLossStopUsd: number | null;
 }
 
 export interface MakerMarkoutSummary {
@@ -534,8 +529,6 @@ function summarizeNightSafety(
 	nightConditions: readonly ConditionAggregate[],
 	marksByCondition: ReadonlyMap<string, MarketMark>,
 	nightStartMs: number,
-	nightLossUsd: number | null,
-	nightLossStopUsd: number | null,
 ): MakerNightSafetySummary {
 	let closedMarkets = 0;
 	let openMarkets = 0;
@@ -582,8 +575,6 @@ function summarizeNightSafety(
 		unmarkedOpenMarkets,
 		realizedMatchedGainUsd,
 		conservativeResidualLossUsd: Math.max(0, -closedResidualPnl),
-		nightLossUsd,
-		nightLossStopUsd,
 	};
 }
 
@@ -757,10 +748,7 @@ function resolvePairVerdict(
 	) {
 		return "not_final";
 	}
-	if (
-		haltReasons.includes("residual_exceeds_matched") ||
-		haltReasons.includes("night_loss_budget")
-	) {
+	if (haltReasons.includes("residual_exceeds_matched")) {
 		return "halt";
 	}
 	if (
@@ -856,8 +844,6 @@ export function evaluateMakerQuantHealth(
 		nightGroups.conditions,
 		marksByCondition,
 		input.nightStartMs,
-		input.nightLossUsd ?? null,
-		input.nightLossStopUsd ?? null,
 	);
 
 	const horizonMs = input.markoutHorizonMs ?? DEFAULT_MARKOUT_HORIZON_MS;
@@ -882,13 +868,6 @@ export function evaluateMakerQuantHealth(
 		(input.nightWriterGuardStatus ?? input.writerGuardStatus) === "applied";
 
 	const haltReasons: MakerQuantHaltReason[] = [];
-	if (
-		night.nightLossUsd !== null &&
-		night.nightLossStopUsd !== null &&
-		night.nightLossUsd >= night.nightLossStopUsd
-	) {
-		haltReasons.push("night_loss_budget");
-	}
 	if (
 		nightGuardApplied &&
 		night.closedMarkets > 0 &&

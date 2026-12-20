@@ -22,6 +22,7 @@ import {
 	MARKET_MAKER_RUN_TAG_PATTERN,
 	marketMakerPresetDraft,
 } from "../../app/src/features/algorithms/market-maker/presets";
+import { REFERENCE_ASSIGNMENT_GUARD_LIMITS } from "../../app/src/features/assignment-guards/limits";
 
 function arg(name: string): string {
 	const index = process.argv.indexOf(`--${name}`);
@@ -62,7 +63,11 @@ for (const id of only ?? []) {
 mkdirSync(out, { recursive: true });
 for (const preset of MARKET_MAKER_PRESETS) {
 	if (only && !only.includes(preset.id)) continue;
-	const draft = marketMakerPresetDraft(preset, runTag);
+	const draft = marketMakerPresetDraft(
+		preset,
+		runTag,
+		REFERENCE_ASSIGNMENT_GUARD_LIMITS,
+	);
 	const file = path.join(out, `draft-${preset.id.toLowerCase()}.json`);
 	writeFileSync(
 		file,
