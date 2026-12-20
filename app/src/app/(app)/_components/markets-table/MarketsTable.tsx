@@ -123,6 +123,7 @@ export function MarketsTable({
   // stay visible. Hidden columns remain in the header's visibility menu.
   const [narrow, setNarrow] = useState(false);
   useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
     const query = window.matchMedia("(max-width: 639px)");
     const update = () => setNarrow(query.matches);
     update();

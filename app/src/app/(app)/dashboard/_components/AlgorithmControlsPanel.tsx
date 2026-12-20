@@ -262,7 +262,7 @@ export function AlgorithmControlsPanel({
 	// so the wallet total is in the first screen. The server renders expanded;
 	// this runs once after mount.
 	useEffect(() => {
-		if (window.matchMedia("(max-width: 639px)").matches) setCollapsed(true);
+		if (window.matchMedia?.("(max-width: 639px)").matches) setCollapsed(true);
 	}, []);
 	const [transitionUntilMs, setTransitionUntilMs] = useState<number | null>(
 		null,
