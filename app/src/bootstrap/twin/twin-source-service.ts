@@ -5,7 +5,8 @@
  * Module: `@bootstrap/twin/twin-source-service`
  * Purpose: Serve this environment's public `poly.maker.twin-source.v1` stamp
  *   (task.1791071152, hub atom `production-twin`) from two `node-ai` capability reads, with the
- *   load bounds the design names.
+ *   load bounds the design names; or, with `armAlias`, one named paper arm's
+ *   `poly.maker.arm-stamp.v1` (task.1791071166), one service and cache per alias.
  * Scope: Read orchestration and caching. The body is built by the pure `buildTwinSource`.
  * Invariants:
  *   - NAMED_SOURCE_ONLY: with no named source the service answers `not_configured` and reads
@@ -20,6 +21,8 @@
 
 import {
 	MARKET_MAKER_ALGORITHM_ID,
+	type PolyMakerArmFacts,
+	PolyMakerArmStampSchema,
 	type PolyMakerTwinSettled,
 	type PolyMakerTwinSource,
 	PolyMakerTwinSourceSchema,
@@ -37,13 +40,29 @@ export const TWIN_SOURCE_SETTLED_TTL_MS = 10 * 60_000;
 export const TWIN_SOURCE_FAILURE_TTL_MS = 5 * 60_000;
 
 export type TwinSourceResult =
-	| { readonly status: "ok"; readonly body: PolyMakerTwinSource }
+	| {
+			readonly status: "ok";
+			/** A `poly.maker.arm-stamp.v1` body when the service serves an arm. */
+			readonly body: PolyMakerTwinSource;
+	  }
 	| { readonly status: "not_configured" }
 	| { readonly status: "unavailable"; readonly reason: string };
 
+type ArmCost = Omit<PolyMakerArmFacts, "alias">;
+
 type Settled =
-	| { readonly status: "ok"; readonly value: PolyMakerTwinSettled }
+	| {
+			readonly status: "ok";
+			readonly value: PolyMakerTwinSettled;
+			readonly cost: ArmCost;
+	  }
 	| { readonly status: "unavailable"; readonly reason: string };
+
+const UNKNOWN_COST: ArmCost = {
+	buy_cost_usdc: null,
+	open_markets: null,
+	open_cost_usdc: null,
+};
 
 export function createTwinSourceService(deps: {
 	readonly sourceAccountId: string | null;
@@ -53,6 +72,11 @@ export function createTwinSourceService(deps: {
 	) => Promise<MakerSideResult>;
 	readonly readNetPnl: AlgorithmNetPnlReader;
 	readonly now?: () => number;
+	/**
+	 * task.1791071166: when set, the body is a `poly.maker.arm-stamp.v1` for this public alias:
+	 * the same twin-source body plus the alias and the settled read's buy and open cost.
+	 */
+	readonly armAlias?: string;
 }) {
 	const now = deps.now ?? Date.now;
 	let policy: { at: number; result: MakerSideResult } | null = null;
@@ -92,7 +116,15 @@ export function createTwinSourceService(deps: {
 				});
 				value =
 					r.status === "ok"
-						? { status: "ok", value: twinSettledOf(r.aggregate) }
+						? {
+								status: "ok",
+								value: twinSettledOf(r.aggregate),
+								cost: {
+									buy_cost_usdc: r.aggregate.settled.buy_cost_usdc,
+									open_markets: r.aggregate.open.markets,
+									open_cost_usdc: r.aggregate.open.cost_usdc,
+								},
+							}
 						: { status: "unavailable", reason: `settled_${r.status}` };
 			} catch {
 				value = { status: "unavailable", reason: "settled_failed" };
@@ -133,6 +165,16 @@ export function createTwinSourceService(deps: {
 			policy: side.side.policy,
 			settled: settledPart,
 		});
+		if (deps.armAlias !== undefined) {
+			const cost = settledPart.status === "ok" ? settledPart.cost : UNKNOWN_COST;
+			const arm = PolyMakerArmStampSchema.safeParse({
+				...body,
+				arm: { alias: deps.armAlias, ...cost },
+			});
+			return arm.success
+				? { status: "ok", body: arm.data }
+				: { status: "unavailable", reason: "invalid_output" };
+		}
 		const parsed = PolyMakerTwinSourceSchema.safeParse(body);
 		return parsed.success
 			? { status: "ok", body: parsed.data }

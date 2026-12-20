@@ -25,7 +25,10 @@ import {
 	POLY_ALGORITHM_EVALUATION_TOOL_IDS,
 	POLY_ALGORITHM_EVALUATION_WRITE_TOOL_IDS,
 } from "../src/graphs/poly-algorithm-evaluation";
-import { polyAccountReadToolContract } from "../src/tools";
+import {
+	polyAccountReadToolContract,
+	polyLaneReadToolContract,
+} from "../src/tools";
 
 const contracts = new Map<string, { readonly effect: string }>([
 	...CORE_TOOL_BUNDLE.map(
@@ -33,6 +36,8 @@ const contracts = new Map<string, { readonly effect: string }>([
 	),
 	// Poly's own read over the account capability plane.
 	[polyAccountReadToolContract.name, polyAccountReadToolContract],
+	// task.1791071166: public paper-arm stamps of the other lanes.
+	[polyLaneReadToolContract.name, polyLaneReadToolContract],
 ]);
 
 describe("poly-algorithm-evaluation program boundary", () => {

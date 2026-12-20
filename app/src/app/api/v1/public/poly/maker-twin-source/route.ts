@@ -10,16 +10,19 @@
  * Invariants:
  *   - OWNER_PUBLISHED_EXCEPTION: a fixed-shape body the source owner approved; no account,
  *     wallet, order or market id. Not delegated `node-ai` privilege.
- *   - NAMED_SOURCE_ONLY: no named source → 404 with no database read.
+ *   - NAMED_SOURCE_ONLY: no named source → 404 with no database read. `?arm=<alias>` serves one
+ *     paper arm named in code (`poly.maker.arm-stamp.v1`, task.1791071166); an unnamed alias 404s
+ *     with no database read.
  *   - BOUNDED: `wrapPublicRoute` rate limit; `Cache-Control` 15 s + 15 s stale.
  * Side-effects: IO (capability reads through the service).
  * Links: https://poly.cognidao.org/knowledge/production-twin, work/items/task.1791071152
  * @public
  */
 
+import { polyMakerArmStampOperation } from "@cogni/poly-node-contracts";
 import { NextResponse } from "next/server";
 import { wrapPublicRoute } from "@/bootstrap/http";
-import { getTwinSourceService } from "@/bootstrap/twin";
+import { getArmStampService, getTwinSourceService } from "@/bootstrap/twin";
 import { EVENT_NAMES } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
@@ -31,14 +34,23 @@ export const GET = wrapPublicRoute(
 		staleWhileRevalidateSeconds: 15,
 	},
 	async (ctx, request) => {
-		const settled = new URL(request.url).searchParams.get("settled") === "1";
-		const result = await getTwinSourceService()({ settled });
+		const params = new URL(request.url).searchParams;
+		const settled = params.get("settled") === "1";
+		// task.1791071166: `?arm=<alias>` serves one paper arm this environment names in code.
+		const arm = params.get("arm");
+		if (arm !== null && !polyMakerArmStampOperation.input.safeParse({ arm }).success) {
+			return NextResponse.json({ error: "not_found" }, { status: 404 });
+		}
+		const service = arm === null ? getTwinSourceService() : getArmStampService(arm);
+		if (!service) return NextResponse.json({ error: "not_found" }, { status: 404 });
+		const result = await service({ settled });
 		ctx.log.info(
 			{
 				event: EVENT_NAMES.POLY_MAKER_TWIN_SOURCE_COMPLETE,
 				outcome: result.status,
 				reason: result.status === "unavailable" ? result.reason : null,
 				settled,
+				arm,
 			},
 			"twin source stamp",
 		);

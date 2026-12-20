@@ -111,9 +111,17 @@ import {
 } from "./ai/run-tool-limit";
 import {
   composeToolSources,
+  createLaneReadToolSource,
   createPrincipalToolSource,
+  LANE_READ_TOOL_BUNDLE,
   PRINCIPAL_TOOL_BUNDLE,
 } from "./ai/principal-tool-source";
+import {
+  ARM_LANES,
+  armAliasesFor,
+  armStampUrl,
+} from "./twin/bindings";
+import { fetchArmStamp } from "./twin/stamp-fetch";
 import {
   type AiAdapterDeps,
   getContainer,
@@ -125,7 +133,35 @@ import {
 const NODE_TOOL_BUNDLE: readonly CatalogBoundTool[] = [
   ...POLY_CORE_TOOL_BUNDLE,
   ...PRINCIPAL_TOOL_BUNDLE,
+  ...LANE_READ_TOOL_BUNDLE,
 ];
+
+/**
+ * task.1791071166: the principal-free lane read over the public arm stamps of the lanes named in
+ * code. Module-scoped on purpose: it holds no principal and no credential.
+ */
+const LANE_STAMP_TTL_MS = 60_000;
+const laneStampCache = new Map<
+  string,
+  { at: number; result: Awaited<ReturnType<typeof fetchArmStamp>> }
+>();
+const LANE_READ_TOOL_SOURCE = createLaneReadToolSource({
+  lanes: Object.keys(ARM_LANES).map((lane) => ({
+    lane,
+    arms: armAliasesFor(lane),
+  })),
+  // A stamp's settled part changes at most hourly; caching an ok stamp 60 s keeps one tick's
+  // re-reads (other `select`s, the researcher) under the lane's public rate limit.
+  fetchArmStamp: async (lane, alias) => {
+    const url = armStampUrl(lane, alias);
+    if (!url) return { status: "failed", reason: "not_named" };
+    const hit = laneStampCache.get(url);
+    if (hit && Date.now() - hit.at < LANE_STAMP_TTL_MS) return hit.result;
+    const result = await fetchArmStamp(url, alias);
+    if (result.status === "ok") laneStampCache.set(url, { at: Date.now(), result });
+    return result;
+  },
+});
 
 /**
  * Factory for creating NamespaceGraphRouter with all configured providers.
@@ -637,7 +673,10 @@ function createInProcProvider(
   });
 
   const cache = getMcpCache();
-  const baseTools = composeToolSources(principalToolSource, container.toolSource);
+  const baseTools = composeToolSources(
+    principalToolSource,
+    composeToolSources(LANE_READ_TOOL_SOURCE, container.toolSource)
+  );
   return new LangGraphInProcProvider({
     catalog: POLY_NODE_LANGGRAPH_CATALOG,
     completion: inprocAdapter,
