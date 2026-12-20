@@ -617,7 +617,7 @@ describe("MakerActivityCard", () => {
 		});
 	});
 
-	it("renders resolved market titles, multi-leg quote detail, skip detail, and keeps Detail/When visible on mobile (bug.5146)", async () => {
+	it("renders resolved market titles, multi-leg quote detail, skip detail, and keeps Detail and When readable on mobile (bug.5146)", async () => {
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async () => {
@@ -765,9 +765,11 @@ describe("MakerActivityCard", () => {
 		expect(
 			screen.getByRole("columnheader", { name: "Detail" }).className,
 		).not.toContain("hidden");
+		// Below sm the When column folds into the market cell (stacked tape), so
+		// the decision time stays readable on a phone (bug.5146, task.1791071170).
 		expect(
-			screen.getByRole("columnheader", { name: "When" }).className,
-		).not.toContain("hidden");
+			screen.getByText("Celtics vs Heat").closest("td")?.querySelector("time"),
+		).not.toBeNull();
 	});
 
 	it("renders neutral Active · idle when maker is ENABLED with fresh heartbeat and old attempts, and red Stalled when heartbeat fails", async () => {
