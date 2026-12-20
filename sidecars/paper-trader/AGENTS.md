@@ -51,7 +51,8 @@ Hosted paper venue for Poly. Each paper account owns one streaming NautilusTrade
 - **Commands at receipt:** a command first drains every earlier feed event, then applies at once on the one event-loop thread that owns the feed, every engine and every handler.
 - **No book, no admission:** a market whose two token books have not both arrived inside the action deadline is refused `422 paper_book_unavailable`.
 - **Fault isolation:** an engine that raises or sets NT's process-global FORCE_STOP is marked faulted and FORCE_STOP is cleared before the next account runs. The faulted account answers `503 paper_account_faulted`; other accounts keep serving.
-- **Fees:** `PolymarketFeeModel`. Taker fees surface as `fees_usdc`; maker rebates (NT negative commission) surface as `attributes.maker_rebate_usdc` because `fees_usdc` must be ≥ 0.
+- **Taker FOK:** a NautilusTrader limit BUY with `TimeInForce.FOK`, price = cap, quantity = `size_usdc / cap` shares. The matching engine fills it whole at or under the cap or cancels it (→ `409 fok_no_match`); it never rests.
+- **Fees:** `PolymarketFeeModel` (taker pays `qty × feeSchedule.rate × p(1−p)`; the live instrument provider attaches Gamma's `feeSchedule`). Taker fees surface as `fees_usdc`; maker rebates (NT negative commission) surface as `attributes.maker_rebate_usdc` because `fees_usdc` must be ≥ 0.
 - Poly code must not add fill, queue or fee logic here. If matching needs to change, change the NT pin or configuration, or stop and report.
 
 ## HTTP contract (consumed by `PaperAdapter` and deploy qualification)
@@ -62,8 +63,9 @@ Every response carries header `X-Paper-Boot-Id`; every receipt carries `bootId`.
 | --- | --- | --- | --- |
 | `GET /healthz` | Liveness | `200 {status}` | — |
 | `GET /readyz` | Feed health | `200 {status, feed}` | `503 feed_not_running`; `503 feed_down` when subscribed and down > `PAPER_FEED_DOWN_READY_SECONDS` (30) |
-| `GET /version` | Build + engine identity | `200 {buildSha, bootId, makerAdmission, engine, engineVersion, queueMode}` | — |
+| `GET /version` | Build + engine identity | `200 {buildSha, bootId, makerAdmission, takerFok, engine, engineVersion, queueMode}` | — |
 | `POST /place-maker-order-v1` | Exact-token post-only maker admission | `200 OrderReceipt` | `422 paper_maker_admission_refused` (would take), other `422` identity refusals, `504 paper_action_expired` |
+| `POST /place-taker-fok-v1` | Exact-token fill-or-kill BUY capped at `limit_price` (task.1791071183) | `200` filled `OrderReceipt` (`attributes.placement=market_fok`, `taker=true`) | `409 fok_no_match`; `422 paper_taker_admission_refused` (SELL, placement ≠ `market_fok`, orderType ≠ `FOK`, identity, off-tick cap), `422 insufficient_balance`, `422 paper_order_rejected`, `504` |
 | `POST /place-order` | Limit order (maker path when `maker_post_only`) | `200 OrderReceipt` | `422` refusal (`paper_book_unavailable`, `paper_outcome_unmapped`, `paper_price_off_tick`, `paper_order_refused`, …), `504`, `503` |
 | `GET /orders?account_id&starting_balance_usdc` | Open orders | `200 OrderReceipt[]` | `409` seed mismatch, `503 feed_gap_unknown`, `503 paper_account_faulted` |
 | `POST /orders/{id}/cancel` | Cancel | `204` | `404` not open/unknown, `410` prior boot, `503`, `504` |

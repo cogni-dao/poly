@@ -44,6 +44,12 @@ class TapeFeed:
         with gzip.open(path, "rt") as f:
             fixture = json.load(f)
         self.market_record: dict[str, Any] = fixture["clob_market"]
+        # The live instrument provider attaches Gamma's `feeSchedule` to the
+        # CLOB record before parsing (the CLOB omits it); the tape carries the
+        # real schedule read from Gamma for this market, so taker fees match.
+        self.instrument_record: dict[str, Any] = {**self.market_record}
+        if fixture.get("gamma_fee_schedule"):
+            self.instrument_record["feeSchedule"] = fixture["gamma_fee_schedule"]
         self.frames: list[tuple[int, str]] = [(int(ns), raw) for ns, raw in fixture["frames"]]
         self.cursor = 0
         self._now = self.frames[0][0] - 1
@@ -52,7 +58,7 @@ class TapeFeed:
         for token in self.market_record["tokens"]:
             iid = get_polymarket_instrument_id(cid, token["token_id"])
             self.instruments[iid] = parse_polymarket_instrument(
-                self.market_record, token["token_id"], token["outcome"], ts_init=self._now
+                self.instrument_record, token["token_id"], token["outcome"], ts_init=self._now
             )
         self.iids = list(self.instruments)
         self.books: dict[Any, OrderBook] = {}

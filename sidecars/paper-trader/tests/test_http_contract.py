@@ -89,6 +89,7 @@ def test_health_readiness_version_and_boot_header(client):
         "buildSha": server.BUILD_SHA,
         "bootId": server.BOOT_ID,
         "makerAdmission": "exact-token-post-only-v1",
+        "takerFok": "fok-max-price-v1",
         "engine": "nautilus_trader",
         "engineVersion": "1.231.0",
         "queueMode": "queue_position",
@@ -259,3 +260,93 @@ def test_faulted_account_is_unavailable_others_serve(client):
     assert client.get("/orders", params=ACCOUNT).json()["detail"] == "paper_account_faulted"
     other = {"account_id": "acct-2", "starting_balance_usdc": SEED}
     assert client.post("/place-maker-order-v1", json={**maker_body(client, 0, bid), **other}).status_code == 200
+
+
+# ─── Taker fill-or-kill route, #603 contract (task.1791071183) ──────────────
+
+
+def taker_body(client, k: int, cap: float, shares: float = 10.0, cid: str = "t-1", **extra):
+    """Shape `lightLegTakeIntent` sends through `PaperAdapter`."""
+    return {
+        **ACCOUNT,
+        "client_order_id": cid,
+        "market_id": f"prediction-market:polymarket:{condition(client)}",
+        "token_id": token(client, k),
+        "outcome": str(k),
+        "side": "BUY",
+        "size_usdc": round(shares * cap, 2),
+        "limit_price": cap,
+        "attributes": {
+            "token_id": token(client, k),
+            "condition_id": condition(client),
+            "placement": "market_fok",
+            "orderType": "FOK",
+            "allow_taker": True,
+            "light_leg_take": True,
+        },
+        **extra,
+    }
+
+
+def test_taker_fok_fills_whole_under_cap_with_taker_fee(client):
+    client.play(at(client.feed, 60))
+    assert best(client, 1, "ask") == 0.45
+    placed = client.post("/place-taker-fok-v1", json=taker_body(client, 1, 0.46))
+    assert placed.status_code == 200, placed.text
+    receipt = placed.json()
+    assert receipt["status"] == "filled"
+    assert receipt["client_order_id"] == "t-1"
+    assert receipt["total_shares"] == pytest.approx(10.0)
+    assert receipt["fill_price"] == pytest.approx(0.45) and receipt["fill_price"] <= 0.46
+    assert receipt["filled_size_usdc"] == pytest.approx(4.5)
+    assert receipt["fees_usdc"] == pytest.approx(10 * 0.05 * 0.45 * 0.55, abs=1e-5)
+    attrs = receipt["attributes"]
+    assert attrs["tokenId"] == token(client, 1)
+    assert attrs["placement"] == "market_fok" and attrs["taker"] is True
+    assert attrs["liquidity"] == ["TAKER"] and "post_only" not in attrs
+    assert receipt["bootId"] == server.BOOT_ID
+    got = client.get(f"/orders/{receipt['order_id']}", params=ACCOUNT)
+    assert got.status_code == 200 and got.json()["status"] == "filled"
+    assert client.get("/orders", params=ACCOUNT).json() == []
+
+
+def test_taker_fok_without_enough_at_cap_is_409_and_spends_nothing(client):
+    client.play(at(client.feed, 60))
+    rich = {"account_id": "whale", "starting_balance_usdc": 500_000.0}
+    top = client.feed.book(client.feed.iids[1]).asks()[0].size()
+    short = client.post("/place-taker-fok-v1", json={**taker_body(client, 1, 0.45, shares=top + 50), **rich})
+    assert short.status_code == 409
+    assert short.json()["detail"] == "fok_no_match"
+    below = client.post("/place-taker-fok-v1", json=taker_body(client, 1, 0.44))
+    assert below.status_code == 409 and below.json()["detail"] == "fok_no_match"
+    assert client.get("/balance", params={"account_id": "whale"}).json()["cash"] == pytest.approx(500_000.0)
+    assert client.get("/balance", params={"account_id": "acct-1"}).json()["cash"] == pytest.approx(SEED)
+
+
+def test_taker_fok_refusals_are_422_before_the_engine(client):
+    client.play(at(client.feed, 60))
+    attrs = taker_body(client, 1, 0.46)["attributes"]
+    for over in (
+        {"side": "SELL"},
+        {"limit_price": 1.0},
+        {"token_id": None},
+        {"maker_post_only": True},
+        {"token_id": token(client, 0)},
+        {"outcome": "0"},
+        {"outcome": "Bears"},
+        {"attributes": {**attrs, "placement": "limit"}},
+        {"attributes": {**attrs, "orderType": "GTC"}},
+        {"attributes": {**attrs, "condition_id": "0x" + "ab" * 32}},
+        {"limit_price": 0.455},
+    ):
+        refused = client.post("/place-taker-fok-v1", json=taker_body(client, 1, 0.46, **over))
+        assert refused.status_code == 422, (over, refused.text)
+        assert refused.json()["detail"] == "paper_taker_admission_refused", over
+    assert client.get("/balance", params={"account_id": "acct-1"}).json()["cash"] == pytest.approx(SEED)
+
+
+def test_taker_fok_over_free_balance_is_422_insufficient_balance(client):
+    client.play(at(client.feed, 60))
+    broke = client.post("/place-taker-fok-v1", json=taker_body(client, 1, 0.46, shares=1000.0))
+    assert broke.status_code == 422
+    assert broke.json()["detail"] == "insufficient_balance"

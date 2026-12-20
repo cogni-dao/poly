@@ -711,6 +711,47 @@ describe("paper taker fill-or-kill (task.1791071183)", () => {
 		expect(authorize).toHaveBeenCalledTimes(1);
 	});
 
+	it("labels taker receipts with the pinned boot and a restart segment (bug.5203)", async () => {
+		const boot = (body: unknown, id: string) =>
+			new Response(JSON.stringify(body), {
+				status: 200,
+				headers: { "content-type": "application/json", "x-paper-boot-id": id },
+			});
+		const fetchImpl = vi
+			.fn()
+			.mockResolvedValueOnce(boot({ takerFok: "fok-max-price-v1" }, "0123456789ab"))
+			.mockResolvedValueOnce(boot(filled, "0123456789ab"))
+			.mockResolvedValueOnce(boot({ takerFok: "fok-max-price-v1" }, "ba9876543210"))
+			.mockResolvedValueOnce(boot(filled, "ba9876543210"));
+		const lost: unknown[] = [];
+		const adapter = new PaperAdapter({
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl,
+			bootPins: new Map(),
+			onSimulatorLost: (s) => lost.push(s),
+		});
+		const first = await adapter.placeOrder(taker());
+		expect(first.attributes).toMatchObject({
+			placement: "market_fok",
+			taker: true,
+			paper_boot_id: "0123456789ab",
+			paper_segment: 0,
+		});
+		expect(first.attributes?.paper_simulator_lost).toBeUndefined();
+		const second = await adapter.placeOrder(taker());
+		expect(second.attributes).toMatchObject({
+			taker: true,
+			paper_boot_id: "ba9876543210",
+			paper_segment: 1,
+			paper_simulator_lost: {
+				issued_boot: "0123456789ab",
+				current_boot: "ba9876543210",
+				source: "boot_changed",
+			},
+		});
+		expect(lost).toHaveLength(1);
+	});
+
 	it("refuses an old sidecar, a stopped fence and a missing token before dispatch", async () => {
 		const old = vi.fn().mockResolvedValue(jsonResponse({ buildSha: "old" }));
 		await expect(

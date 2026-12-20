@@ -216,6 +216,7 @@ class PaperOrder:
     original_size: float
     post_only: bool
     submitted_at: str
+    fill_or_kill: bool = False
     status: OrderStatus = OrderStatus.INITIALIZED
     filled_shares: float = 0.0
     filled_notional: float = 0.0
@@ -373,7 +374,11 @@ class AccountEngine:
         token_id: str,
         outcome: str,
         now_iso: str,
+        fill_or_kill: bool = False,
     ) -> PaperOrder:
+        """Submit one limit order. `fill_or_kill` sends it `TimeInForce.FOK`
+        with `limit_price` as the cap: NautilusTrader's matching engine fills
+        the whole quantity at or under the cap at once, or cancels it."""
         price = instrument.make_price(limit_price)
         if not math.isclose(price.as_double(), limit_price, rel_tol=0, abs_tol=1e-9):
             raise VenueError(422, "paper_price_off_tick", f"tick={instrument.price_increment}")
@@ -386,7 +391,7 @@ class AccountEngine:
             order_side=OrderSide.BUY if side == "BUY" else OrderSide.SELL,
             quantity=quantity,
             price=price,
-            time_in_force=TimeInForce.GTC,
+            time_in_force=TimeInForce.FOK if fill_or_kill else TimeInForce.GTC,
             post_only=post_only,
         )
         self._seq += 1
@@ -403,6 +408,7 @@ class AccountEngine:
             original_size=shares,
             post_only=post_only,
             submitted_at=now_iso,
+            fill_or_kill=fill_or_kill,
         )
         self._by_nt[order.client_order_id] = po
         self._guard(lambda: self.gateway.submit_order(order))

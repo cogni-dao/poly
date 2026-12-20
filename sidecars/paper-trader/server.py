@@ -13,9 +13,13 @@ Contract (consumed by the TS PaperAdapter at
                                         WebSocket is down over 30 s with tokens
                                         subscribed; an idle sidecar is ready
   GET  /version                       — buildSha, bootId, makerAdmission,
-                                        engine, engineVersion, queueMode
+                                        takerFok, engine, engineVersion,
+                                        queueMode
   POST /place-order                   — PlaceOrderRequest → OrderReceipt
   POST /place-maker-order-v1          — exact-token post-only admission
+  POST /place-taker-fok-v1            — exact-token fill-or-kill BUY capped at
+                                        limit_price: 200 filled | 409
+                                        fok_no_match (task.1791071183)
   POST /orders/{order_id}/cancel      — 204 on cancel, 404 when not open
   GET  /orders                        — account-scoped open OrderReceipt[]
   GET  /orders/{order_id}             — 200 OrderReceipt | 404 | 410
@@ -68,6 +72,7 @@ DEFAULT_ACTION_SECONDS = 8.0
 MAKER_ACTION_SECONDS = 10.0
 ENGINE_VERSION = nautilus_trader.__version__
 MAKER_ADMISSION = "exact-token-post-only-v1"
+TAKER_FOK = "fok-max-price-v1"
 
 # Per-process boot id. Every order id embeds it, every response carries it.
 # No paper state survives a restart (no store yet; task.1791071141 owns one),
@@ -90,6 +95,8 @@ ERROR_NOT_FOUND = "not_found"
 ERROR_SIMULATOR_STATE_LOST = "simulator_state_lost"
 ERROR_FEED_GAP_UNKNOWN = "feed_gap_unknown"
 ERROR_MAKER_REFUSED = "paper_maker_admission_refused"
+ERROR_TAKER_REFUSED = "paper_taker_admission_refused"
+ERROR_FOK_NO_MATCH = "fok_no_match"
 ERROR_ACTION_EXPIRED = "paper_action_expired"
 
 # ─── Structured JSON logging — one JSON object per line for Alloy → Loki ────
@@ -190,33 +197,47 @@ def _condition_of(req: PlaceOrderRequest) -> str:
     return condition
 
 
-def _leg(req: PlaceOrderRequest, market: Market, condition: str, maker: bool) -> tuple[Any, str]:
+MAKER, TAKER, ORDINARY = "maker", "taker", "ordinary"
+# Exact-token routes: refusal code, required placement and order type.
+_EXACT = {
+    MAKER: (ERROR_MAKER_REFUSED, "limit", "GTC"),
+    TAKER: (ERROR_TAKER_REFUSED, "market_fok", "FOK"),
+}
+
+
+def _leg(req: PlaceOrderRequest, market: Market, condition: str, mode: str) -> tuple[Any, str]:
     """Map the request onto one exact token of the market.
 
-    Maker (`/version.makerAdmission == exact-token-post-only-v1`): the token
-    is required and must agree with every identity field; never guess a leg.
-    Ordinary orders: token if given, else outcome index, else outcome name.
+    Maker (`/version.makerAdmission == exact-token-post-only-v1`) and taker
+    FOK (`/version.takerFok == fok-max-price-v1`): the token is required and
+    must agree with every identity field; never guess a leg. The taker route
+    is BUY only. Ordinary orders: token if given, else outcome index, else
+    outcome name.
     """
     attrs = req.attributes or {}
+    exact = _EXACT.get(mode)
     if req.side not in ("BUY", "SELL") or not math.isfinite(req.limit_price) or not 0 < req.limit_price < 1:
-        raise VenueError(422, "paper_order_refused", "side_or_price_invalid")
+        raise VenueError(422, exact[0] if exact else "paper_order_refused", "side_or_price_invalid")
     raw = req.outcome.strip()
-    if maker:
+    if exact:
+        refused, placement, order_type = exact
+        if mode == TAKER and req.side != "BUY":
+            raise VenueError(422, refused, "side")
         token = req.token_id
         if not token or any(key in attrs and attrs[key] != token for key in ("token_id", "asset")):
-            raise VenueError(422, ERROR_MAKER_REFUSED, "token_identity")
-        if attrs.get("placement", "limit") != "limit" or attrs.get("orderType", "GTC") != "GTC":
-            raise VenueError(422, ERROR_MAKER_REFUSED, "order_type")
+            raise VenueError(422, refused, "token_identity")
+        if attrs.get("placement", placement) != placement or attrs.get("orderType", order_type) != order_type:
+            raise VenueError(422, refused, "order_type")
         if attrs.get("condition_id", condition) != condition:
-            raise VenueError(422, ERROR_MAKER_REFUSED, "condition_identity")
+            raise VenueError(422, refused, "condition_identity")
         if market.token_ids.count(token) != 1:
-            raise VenueError(422, ERROR_MAKER_REFUSED, "token_not_in_market")
+            raise VenueError(422, refused, "token_not_in_market")
         index = market.token_ids.index(token)
         if raw.isdigit():
             if int(raw) != index:
-                raise VenueError(422, ERROR_MAKER_REFUSED, "outcome_identity")
+                raise VenueError(422, refused, "outcome_identity")
         elif raw.lower() != market.outcomes[index].lower():
-            raise VenueError(422, ERROR_MAKER_REFUSED, "outcome_identity")
+            raise VenueError(422, refused, "outcome_identity")
         return market.iids[index], token
     token = req.token_id or (attrs.get("token_id") if isinstance(attrs.get("token_id"), str) else None)
     if token:
@@ -287,6 +308,9 @@ def _receipt(po: PaperOrder, outcome: Optional[str] = None) -> dict[str, Any]:
         "sizeMatched": po.filled_shares,
         "bootId": BOOT_ID,
     }
+    if po.fill_or_kill:
+        attributes["placement"] = "market_fok"
+        attributes["taker"] = True
     if po.post_only:
         attributes["post_only"] = True
     if po.liquidity:
@@ -409,19 +433,34 @@ def create_app(feed: Any = None, market_source: Any = None) -> FastAPI:
             "buildSha": BUILD_SHA,
             "bootId": BOOT_ID,
             "makerAdmission": MAKER_ADMISSION,
+            "takerFok": TAKER_FOK,
             "engine": ENGINE_NAME,
             "engineVersion": ENGINE_VERSION,
             "queueMode": QUEUE_MODE,
         }
 
-    async def place(req: PlaceOrderRequest, maker: bool) -> dict[str, Any]:
+    def _taker_refusal(exc: VenueError) -> str:
+        """#603 taker contract: identity and price refusals are
+        `paper_taker_admission_refused`; NautilusTrader's free-balance denial
+        is `insufficient_balance`; any other engine refusal is
+        `paper_order_rejected`. Market and book refusals keep their code."""
+        if exc.detail == "paper_price_off_tick":
+            return ERROR_TAKER_REFUSED
+        if exc.detail == "paper_order_refused":
+            return "insufficient_balance" if "FREE_BALANCE" in (exc.reason or "") else "paper_order_rejected"
+        return exc.detail
+
+    async def place(req: PlaceOrderRequest, mode: str) -> dict[str, Any]:
         venue = venue_of()
-        deadline = _deadline(req.action_deadline_at_ms, MAKER_ACTION_SECONDS if maker else DEFAULT_ACTION_SECONDS)
+        maker, taker = mode == MAKER, mode == TAKER
+        deadline = _deadline(
+            req.action_deadline_at_ms, MAKER_ACTION_SECONDS if mode != ORDINARY else DEFAULT_ACTION_SECONDS
+        )
         try:
             account = account_of(venue, req.account_id, req.starting_balance_usdc)
             condition = _condition_of(req)
             market = await venue.market(condition, deadline)
-            iid, token = _leg(req, market, condition, maker)
+            iid, token = _leg(req, market, condition, mode)
             if not await venue.wait_ready(market, deadline):
                 raise VenueError(422, "paper_book_unavailable", "book_not_ready")
             # Synchronous from here: no later event can interleave
@@ -439,19 +478,30 @@ def create_app(feed: Any = None, market_source: Any = None) -> FastAPI:
                 token_id=token,
                 outcome=req.outcome,
                 now_iso=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                fill_or_kill=taker,
             )
+            if taker and po.cogni_status != "filled":
+                # NautilusTrader killed the FOK: the levels at or under the cap
+                # could not fill the whole quantity. A FOK never rests.
+                if po.filled_shares > 0 or po.is_open:
+                    raise VenueError(502, "paper_taker_fill_incoherent", po.status.name)
+                raise VenueError(409, ERROR_FOK_NO_MATCH, po.status.name)
         except TimeoutError:
             raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
         except VenueError as exc:
-            detail = ERROR_MAKER_REFUSED if maker and exc.status == 422 else exc.detail
+            detail = exc.detail
+            if maker and exc.status == 422:
+                detail = ERROR_MAKER_REFUSED
+            elif taker and exc.status == 422:
+                detail = _taker_refusal(exc)
             log.info(
                 "place_order refused",
                 extra={
                     "event": EVENT_PLACE_ERROR,
-                    "errorCode": exc.detail,
+                    "errorCode": detail,
                     "reason": exc.reason,
                     "client_order_id": req.client_order_id,
-                    "maker": maker,
+                    "mode": mode,
                 },
             )
             raise HTTPException(status_code=exc.status, detail=detail)
@@ -466,20 +516,32 @@ def create_app(feed: Any = None, market_source: Any = None) -> FastAPI:
                 "size_usdc": req.size_usdc,
                 "limit_price": req.limit_price,
                 "token_id": token,
-                "maker": maker,
+                "mode": mode,
+                "fill_price": po.avg_px,
+                "fees_usdc": po.fees_paid,
             },
         )
         return _receipt(po)
 
     @app.post("/place-order")
     async def place_order(req: PlaceOrderRequest) -> dict[str, Any]:
-        return await place(req, maker=bool(req.maker_post_only))
+        return await place(req, MAKER if req.maker_post_only else ORDINARY)
 
     @app.post("/place-maker-order-v1")
     async def place_maker_order(req: PlaceOrderRequest) -> dict[str, Any]:
         if req.maker_post_only is not True:
             raise HTTPException(status_code=422, detail="paper_maker_required")
-        return await place(req, maker=True)
+        return await place(req, MAKER)
+
+    @app.post("/place-taker-fok-v1")
+    async def place_taker_fok(req: PlaceOrderRequest) -> dict[str, Any]:
+        """One fill-or-kill taker BUY capped at `limit_price` (task.1791071183):
+        a NautilusTrader limit order with `TimeInForce.FOK` at the cap. It
+        fills whole at or under the cap with `PolymarketFeeModel` taker fees,
+        or answers 409 `fok_no_match`."""
+        if req.side != "BUY" or not req.token_id or req.maker_post_only:
+            raise HTTPException(status_code=422, detail=ERROR_TAKER_REFUSED)
+        return await place(req, TAKER)
 
     async def settled(venue: Venue, at_ms: Optional[int]) -> None:
         """Reads and cancels see every event received before them."""

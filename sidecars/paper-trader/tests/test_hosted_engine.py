@@ -260,6 +260,74 @@ def test_complement_mirror_is_one_minus_p_opposite_aggressor(tape):
     assert mirror.ts_init == trade.ts_init
 
 
+# ─── Taker fill-or-kill (task.1791071183) ───────────────────────────────────
+# At +60 s the Bills token's asks are 0.45 (122,789 shares), 0.46 (75,164),
+# 0.47 ... (real tape). The market's real Gamma feeSchedule is rate 0.05, so
+# NautilusTrader's PolymarketFeeModel charges a taker qty * 0.05 * p * (1 - p).
+
+
+def fok(venue, market, account, k, cap, shares):
+    venue.prepare(account, market)
+    return account.place(
+        instrument=venue.feed.instrument(market.iids[k]),
+        side="BUY",
+        size_usdc=round(shares * cap, 6),
+        limit_price=cap,
+        post_only=False,
+        client_order_id="take",
+        market_id=f"prediction-market:polymarket:{market.condition_id}",
+        token_id=market.token_ids[k],
+        outcome=str(k),
+        now_iso="2026-12-20T01:38:48Z",
+        fill_or_kill=True,
+    )
+
+
+def test_fok_fills_whole_at_or_under_cap_with_taker_fee(tape):
+    feed, venue, market = tape
+    feed.play_until(at(feed, 60))
+    book = feed.book(market.iids[1])
+    assert book.best_ask_price().as_double() == 0.45
+    account = venue.get_or_create("taker", 1000.0)
+    po = fok(venue, market, account, 1, 0.46, 10.0)
+    assert po.cogni_status == "filled"
+    assert po.filled_shares == pytest.approx(10.0)
+    assert po.avg_px == pytest.approx(0.45) and po.avg_px <= 0.46
+    assert po.liquidity == ["TAKER"]
+    assert po.fees_paid == pytest.approx(10 * 0.05 * 0.45 * 0.55, abs=1e-5)
+    assert account.balance()["cash"] == pytest.approx(1000.0 - 4.5 - po.fees_paid)
+    assert account.open_orders() == []
+
+
+def test_fok_short_at_cap_is_killed_whole(tape):
+    """Not enough shares at or under the cap: NautilusTrader cancels the FOK
+    with nothing filled. One tick higher, the same size fills across two
+    levels and its average stays under the cap."""
+    feed, venue, market = tape
+    feed.play_until(at(feed, 60))
+    top = feed.book(market.iids[1]).asks()[0].size()
+    account = venue.get_or_create("whale", 500_000.0)
+    killed = fok(venue, market, account, 1, 0.45, top + 50)
+    assert killed.cogni_status == "canceled" and killed.filled_shares == 0
+    assert account.balance()["cash"] == pytest.approx(500_000.0)
+    swept = fok(venue, market, account, 1, 0.46, top + 50)
+    assert swept.cogni_status == "filled"
+    assert swept.filled_shares == pytest.approx(top + 50, abs=1e-6)
+    assert 0.45 < swept.avg_px <= 0.46
+    assert swept.liquidity == ["TAKER", "TAKER"]
+
+
+def test_fok_cap_below_ask_never_fills_or_rests(tape):
+    feed, venue, market = tape
+    feed.play_until(at(feed, 60))
+    account = venue.get_or_create("cheap", 1000.0)
+    po = fok(venue, market, account, 1, 0.44, 10.0)
+    assert po.cogni_status == "canceled" and po.filled_shares == 0
+    assert account.open_orders() == []
+    feed.play_until(at(feed, 150))
+    assert po.filled_shares == 0
+
+
 @pytest.mark.skipif(os.environ.get("PAPER_LIVE_TEST") != "1", reason="opt-in live network test")
 def test_live_late_engine_refuses_post_only_at_best_ask():
     """Done when bullet 2, live: NautilusTrader's Polymarket data client on the
