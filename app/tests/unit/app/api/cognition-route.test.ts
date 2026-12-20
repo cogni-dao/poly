@@ -207,4 +207,79 @@ describe("GET /api/v1/cognition", () => {
 			vi.useRealTimers();
 		}
 	});
+	it("runs the domain scan concurrently with the snapshot reads (bug.5220)", async () => {
+		vi.useFakeTimers();
+		try {
+			const domains = ["meta", "strategy", "build-agents", "build-algorithms", "build-trading", "mission", "use-service"];
+			container.knowledgeStorePort.listDomainsFull.mockResolvedValue(
+				domains.map((id) => ({ id, description: id, entryCount: 1 })),
+			);
+			let inFlight = 0;
+			let peak = 0;
+			container.knowledgeStorePort.listKnowledge.mockImplementation(async (domain: string) => {
+				inFlight += 1;
+				peak = Math.max(peak, inFlight);
+				await new Promise((resolve) => setTimeout(resolve, 500));
+				inFlight -= 1;
+				return domain === "meta"
+					? [{ id: "poly-agent-orientation", title: "Orientation", entryType: "reference", domain }]
+					: [{ id: `${domain}-guide`, title: domain, entryType: "guide", domain }];
+			});
+			container.knowledgeStorePort.getKnowledge.mockImplementation(async (id: string) =>
+				id === "poly-agent-orientation" ? { id, content: ORIENTATION } : null,
+			);
+			container.goalProgress.mockImplementation(() => new Promise(() => {}));
+			container.doltgresWorkItems.listSummaries.mockResolvedValue({
+				items: [],
+				pageInfo: { hasMore: false, nextCursor: null },
+			});
+
+			const pending = callRoute();
+			// Serial: 7 x 500 ms scan + 1800 ms snapshot = 5300 ms. Concurrent: 3 waves of 3 = 1500 ms, overlapped with the 1800 ms snapshot budget.
+			await vi.advanceTimersByTimeAsync(1900);
+			const res = await pending;
+			expect(res.status).toBe(200);
+			const body = await res.json();
+			expect(peak).toBe(3);
+			expect(body.domainPointers.map((d: { domain: string }) => d.domain)).toEqual(domains);
+			expect(body.skillsIndex.map((s: { id: string }) => s.id)).toEqual(
+				domains.filter((d) => d !== "meta").map((d) => `${d}-guide`),
+			);
+			expect(body.markdown).toContain("<agent-contract>");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+	it("falls back to the scanned orientation before the generic seed", async () => {
+		container.knowledgeStorePort.listKnowledge.mockResolvedValue([
+			{ id: "legacy-agent-orientation", title: "Legacy", entryType: "reference", domain: "meta" },
+		]);
+		container.knowledgeStorePort.getKnowledge.mockImplementation(async (id: string) => {
+			if (id === "legacy-agent-orientation") return { id, content: `Scanned. ${ORIENTATION}` };
+			if (id === "cogni-agent-orientation") return { id, content: "Generic seed." };
+			return null;
+		});
+		container.goalProgress.mockResolvedValue({ asOf: "2026-12-20T00:00:00.000Z", environment: "production", goals: [] });
+		container.doltgresWorkItems.listSummaries.mockResolvedValue({
+			items: [],
+			pageInfo: { hasMore: false, nextCursor: null },
+		});
+
+		const res = await callRoute();
+		const body = await res.json();
+		expect(body.markdown).toContain("Scanned.");
+		expect(body.markdown).not.toContain("Generic seed.");
+	});
+
+	it("still fails the request when the hub scan fails", async () => {
+		container.knowledgeStorePort.listDomainsFull.mockRejectedValue(new Error("hub down"));
+		container.knowledgeStorePort.getKnowledge.mockResolvedValue(null);
+		container.goalProgress.mockResolvedValue({ asOf: "2026-12-20T00:00:00.000Z", environment: "production", goals: [] });
+		container.doltgresWorkItems.listSummaries.mockResolvedValue({
+			items: [],
+			pageInfo: { hasMore: false, nextCursor: null },
+		});
+
+		await expect(callRoute()).rejects.toThrow("hub down");
+	});
 });
