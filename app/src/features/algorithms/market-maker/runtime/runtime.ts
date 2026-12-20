@@ -641,12 +641,24 @@ export function createMarketMakerRuntime(
 			lastFillAtByToken.size > 0
 				? Object.fromEntries(lastFillAtByToken)
 				: undefined;
+		// Light-leg take facts (TAKE_RESOLVES_ON_READ); absent unless set, so a
+		// market without takes keeps its old input snapshot (ABSENT_IS_OLD).
+		const takeFacts = {
+			...(input.takeUnresolved === true ? { takeUnresolved: true } : {}),
+			...(input.lastTakeNoFillAtMs !== undefined
+				? { lastTakeNoFillAtMs: input.lastTakeNoFillAtMs }
+				: {}),
+		};
 		const account: MarketMakerAccountFacts | null =
 			baseAccount === null
 				? null
-				: fillTimestamps === undefined
-					? baseAccount
-					: { ...baseAccount, lastFillAtByToken: fillTimestamps };
+				: {
+						...baseAccount,
+						...(fillTimestamps === undefined
+							? {}
+							: { lastFillAtByToken: fillTimestamps }),
+						...takeFacts,
+					};
 		const facts = deps.facts.current();
 		const snapshotNowMs = Math.max(input.nowMs, deps.now());
 		return {
@@ -710,6 +722,15 @@ export function createMarketMakerRuntime(
 				limit_price: quote.limitPrice,
 				shares: quote.shares,
 			})),
+			...(plan !== null && plan.takes.length > 0
+				? {
+						takes: plan.takes.map((take) => ({
+							token_id: take.tokenId,
+							limit_price: take.limitPrice,
+							shares: take.shares,
+						})),
+					}
+				: {}),
 		});
 		const firstBook = facts?.tokens.find(
 			(token) => token.tokenId === deps.assignment.tokens[0]?.tokenId,
@@ -739,6 +760,18 @@ export function createMarketMakerRuntime(
 				reason: cancel.reason,
 				...(staleOrderIds.has(cancel.orderId) ? { stale: true } : {}),
 			})),
+			// Frame decisions only cancel; only an evaluation sends a take.
+			...(pathKind === "evaluation" && plan !== null && plan.takes.length > 0
+				? {
+						takes: plan.takes.map((take) => ({
+							tokenId: take.tokenId,
+							outcome: take.outcome,
+							limitPrice: take.limitPrice,
+							shares: take.shares,
+							sizeUsdc: take.sizeUsdc,
+						})),
+					}
+				: {}),
 			lineage: evaluation.lineage,
 			inputSnapshot: evaluation.inputSnapshot,
 			record: {
@@ -763,6 +796,7 @@ export function createMarketMakerRuntime(
 								detail: plan.detail,
 								quotes: plan.quotes,
 								cancels: plan.cancels,
+								...(plan.takes.length > 0 ? { takes: plan.takes } : {}),
 								diagnostics: plan.diagnostics,
 							},
 				run_facts: evaluation.runFacts,

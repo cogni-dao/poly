@@ -76,7 +76,16 @@
  *     if that write fails the order is cancelled at the venue, or, when that
  *     cancel fails, stays owned (resting until a price change, the refresh, a
  *     block or stop) with its receipt write retried; never resting unowned.
- *   - POST_ONLY — intents carry `placement: "limit"` and never `allow_taker`.
+ *   - POST_ONLY — quote intents carry `placement: "limit"` and never `allow_taker`.
+ *   - CANCEL_THEN_TAKE (task.1791071183, maker-light-leg-take) — a decision's
+ *     one take is sent only after its cancels resolved, no order is owned, and
+ *     no fill or frame cancel moved the epochs; the take intent is built at the
+ *     single opt-in site (`./light-leg-take-intent.ts`) and never rests: a
+ *     resting receipt is cancelled at once and disables further takes.
+ *   - TAKE_RESOLVES_ON_READ — `takeUnresolved` stays true from the take's
+ *     pending row until its ledger row is terminal and an account read started
+ *     after that write has landed; never by time. A take that ends without a
+ *     fill stamps `lastTakeNoFillAtMs`; an uncertain one keeps takes off.
  *   - CANCEL_IS_VENUE_TRUTH — a cancel the venue did not confirm (refused,
  *     e.g. matched, or not found) reads the order before any terminal ledger
  *     write; a filled order is written filled with its fill, never canceled.
@@ -108,6 +117,12 @@ import {
 } from "@cogni/poly-market-provider";
 
 import { EVENT_NAMES } from "@/shared/observability/events";
+
+import {
+	lightLegTakeIntent,
+	type QuoteTakeIntent,
+	takeAmountUsdc,
+} from "./light-leg-take-intent";
 
 import type { DecisionRowWriter } from "./decision-batch-writer";
 import { finalCancellationObservation } from "./ledger-lifecycle";
@@ -204,6 +219,10 @@ export interface QuoteDecisionInput {
 	readonly ownOrders: readonly QuoteSessionOrder[];
 	/** Fills the session saw itself in the last few minutes (OWN_FILLS_IMMEDIATE). */
 	readonly ownFills?: readonly QuoteSessionFill[];
+	/** TAKE_RESOLVES_ON_READ — an own take is not yet in a landed account read. */
+	readonly takeUnresolved?: boolean;
+	/** When the last own take ended without a fill; absent = none this session. */
+	readonly lastTakeNoFillAtMs?: number;
 }
 
 /** What the per-frame cancel check reads (FRAME_CANCELS): a decision input. */
@@ -247,7 +266,11 @@ export interface QuoteDecision {
 	 * the quote/refusal line and the reason summary, cut to 160 characters.
 	 */
 	readonly detail?: string | null;
+	/** At most one fill-or-kill taker BUY (CANCEL_THEN_TAKE); absent = none. */
+	readonly takes?: readonly QuoteTakeIntent[];
 }
+
+export type { QuoteTakeIntent };
 
 export interface QuoteVenuePort {
 	placeOrder(
@@ -710,6 +733,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let resyncAgain = false;
 	let stopping = false;
 	let orderRevision = 0;
+	/** TAKE_RESOLVES_ON_READ — the last own take until a later read shows it. */
+	let take: {
+		clientOrderId: string;
+		terminalAtMs: number | null;
+		uncertain: boolean;
+	} | null = null;
+	let lastTakeNoFillAtMs: number | undefined;
+	/** Start time of the latest account read that landed. */
+	let landedReadStartedAtMs = Number.NEGATIVE_INFINITY;
 	let evaluationSeq = 0;
 	let decisionSeq = 0;
 	let lastSignature: string | null = null;
@@ -2176,8 +2208,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	async function readAccount(): Promise<boolean> {
 		if (!deps.refreshAccount) return true;
 		const refresh = deps.refreshAccount;
+		const startedAtMs = deps.now();
 		try {
 			await ledgerOp("account_read", () => refresh());
+			landedReadStartedAtMs = Math.max(landedReadStartedAtMs, startedAtMs);
 			return true;
 		} catch (error) {
 			log.warn(
@@ -2716,6 +2750,220 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	 * An evaluation that places without a changed row still writes its input
 	 * snapshot (the pending rows carry its id) before the venue call.
 	 */
+	/** TAKE_RESOLVES_ON_READ; clears the take once a later read has landed. */
+	function takeUnresolved(): boolean {
+		if (take === null) return false;
+		if (
+			take.uncertain ||
+			take.terminalAtMs === null ||
+			landedReadStartedAtMs < take.terminalAtMs
+		) {
+			return true;
+		}
+		take = null;
+		return false;
+	}
+
+	function takeEndedWithoutFill(): void {
+		lastTakeNoFillAtMs = deps.now();
+	}
+
+	/**
+	 * CANCEL_THEN_TAKE — send one planned light-leg take. The decision's cancels
+	 * already resolved and the epochs did not move; this re-checks that nothing
+	 * is owned and no take is unresolved, then writes the pending row before
+	 * the venue call (INSERT_BEFORE_PLACE).
+	 */
+	async function sendTake(
+		planned: QuoteTakeIntent,
+		decision: QuoteDecision,
+		timing: EvaluationTiming,
+	): Promise<void> {
+		if (owned.length > 0 || takeUnresolved()) {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "take_skipped",
+					owned_orders: owned.length,
+					take_unresolved: take !== null,
+				},
+				"light-leg take skipped: an order is still owned or a take is unresolved",
+			);
+			return;
+		}
+		await persistSnapshot(decision, timing);
+		if (stopping) return;
+		orderRevision += 1;
+		const fillId = `${deps.sessionId}:take:${planned.tokenId}:${orderRevision}`;
+		const clientOrderId = clientOrderIdFor(
+			deps.tenant.billing_account_id,
+			deps.targetId,
+			fillId,
+		);
+		const intent = lightLegTakeIntent({
+			marketId: deps.marketId,
+			conditionId: deps.conditionId,
+			clientOrderId,
+			take: planned,
+			lineage: decision.lineage,
+		});
+		take = { clientOrderId, terminalAtMs: null, uncertain: false };
+		try {
+			await ledger.insertQuotePending({
+				billing_account_id: deps.tenant.billing_account_id,
+				created_by_user_id: deps.tenant.created_by_user_id,
+				target_id: deps.targetId,
+				fill_id: fillId,
+				observed_at: new Date(deps.now()),
+				intent,
+				mode: deps.executionMode,
+			});
+		} catch (error) {
+			// No row, no venue call: the take never existed.
+			take = null;
+			takeEndedWithoutFill();
+			if (error instanceof AlreadyRestingError) {
+				void requestResync();
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "take_slot_occupied",
+						token_id: planned.tokenId,
+					},
+					"light-leg take slot already holds an open ledger row; resyncing",
+				);
+				return;
+			}
+			throw error;
+		}
+		if (stopping) {
+			await ledger.markError({
+				client_order_id: clientOrderId,
+				error: "quote_session_stopped_before_place",
+				non_execution_proof: {
+					source: "pre_dispatch_retirement",
+					reason: "quote_session_stopped",
+					observed_at: new Date(deps.now()).toISOString(),
+				},
+			});
+			take = null;
+			return;
+		}
+		const sentAtMs = deps.now();
+		let receipt: OrderReceipt;
+		try {
+			receipt = await deps.venue.placeOrder(intent);
+		} catch (error) {
+			const code = errorCode(error);
+			const refusalReason =
+				error instanceof Error &&
+				error.name === "PolyTradeExecutorError" &&
+				"code" in error &&
+				error.code === "not_authorized" &&
+				"reason" in error &&
+				typeof error.reason === "string" &&
+				error.reason.length > 0
+					? error.reason
+					: null;
+			// A FOK the venue killed or refused is a known no-fill.
+			const venueNoFill = code === "fok_no_match" || code === "taker_refused";
+			await ledger.markError({
+				client_order_id: clientOrderId,
+				error: code,
+				...(refusalReason
+					? {
+							non_execution_proof: {
+								source:
+									refusalReason === "dispatch_fence"
+										? ("pre_dispatch_retirement" as const)
+										: ("executor_authorize_denied" as const),
+								reason: refusalReason,
+								observed_at: new Date(deps.now()).toISOString(),
+							},
+						}
+					: venueNoFill
+						? {
+								non_execution_proof: {
+									source: "venue_explicit_rejection" as const,
+									reason: code,
+									observed_at: new Date(deps.now()).toISOString(),
+								},
+							}
+						: {}),
+			});
+			if (refusalReason !== null || venueNoFill) {
+				take = { clientOrderId, terminalAtMs: deps.now(), uncertain: false };
+				takeEndedWithoutFill();
+			} else {
+				// Unknown outcome: the FOK may have filled. Takes stay off.
+				take = { clientOrderId, terminalAtMs: null, uncertain: true };
+			}
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "take_failed",
+					token_id: planned.tokenId,
+					limit_price: planned.limitPrice,
+					shares: planned.shares,
+					size_usdc: intent.size_usdc,
+					errorCode: code,
+					uncertain: take.uncertain,
+				},
+				"light-leg take did not fill",
+			);
+			return;
+		}
+		const venueAckMs = deps.now();
+		const rests =
+			receipt.status === "open" ||
+			receipt.status === "pending" ||
+			receipt.status === "partial";
+		noteFill({ clientOrderId, tokenId: planned.tokenId }, receipt, "place_ack");
+		try {
+			await ledger.markOrderId({ client_order_id: clientOrderId, receipt });
+		} catch (error) {
+			take = { clientOrderId, terminalAtMs: null, uncertain: true };
+			throw error;
+		}
+		markFillRecorded(clientOrderId);
+		const filledShares = receipt.total_shares ?? 0;
+		if (rests) {
+			// TAKE_NEVER_RESTS — a FOK must not rest; withdraw it and stop taking.
+			take = { clientOrderId, terminalAtMs: null, uncertain: true };
+			if (typeof receipt.order_id === "string" && receipt.order_id.length > 0) {
+				await deps.venue.cancelOrder(receipt.order_id).catch(() => null);
+			}
+			void requestResync();
+		} else {
+			take = { clientOrderId, terminalAtMs: deps.now(), uncertain: false };
+			if (!(filledShares > 0)) takeEndedWithoutFill();
+		}
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "take_result",
+				token_id: planned.tokenId,
+				limit_price: planned.limitPrice,
+				planned_shares: planned.shares,
+				size_usdc: takeAmountUsdc(planned),
+				venue_status: receipt.status,
+				filled_shares: filledShares,
+				fill_price: receipt.fill_price ?? null,
+				fees_usdc: receipt.fees_usdc ?? null,
+				// NEVER_OPEN price-improvement bound, checked per take on validation.
+				within_bound:
+					receipt.fill_price !== undefined && receipt.fill_price > 0
+						? filledShares <=
+							(planned.shares * planned.limitPrice) / receipt.fill_price + 1e-6
+						: null,
+				place_ms: venueAckMs - sentAtMs,
+				rests,
+				correlation_id: decision.lineage.correlation_id,
+			},
+			"light-leg take result",
+		);
+	}
+
 	async function persistSnapshot(
 		decision: QuoteDecision,
 		timing: EvaluationTiming,
@@ -2887,6 +3135,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			trigger,
 			ownOrders: [...owned],
 			ownFills: [...fills.values()],
+			takeUnresolved: takeUnresolved(),
+			...(lastTakeNoFillAtMs !== undefined ? { lastTakeNoFillAtMs } : {}),
 		});
 		timing.decideMs = deps.now() - decideStartMs;
 		tracking.decided = true;
@@ -2999,6 +3249,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				pending = { reason, observedAtMs: trigger.observedAtMs };
 			}
 			setState(owned.length > 0 ? "resting" : "ready", { reason });
+			return;
+		}
+		const plannedTake = decision.takes?.[0];
+		if (plannedTake !== undefined) {
+			await sendTake(plannedTake, decision, timing);
+			setState(owned.length > 0 ? "resting" : "ready", {
+				reason: decision.reason,
+			});
 			return;
 		}
 		const sides = new Set<string>();

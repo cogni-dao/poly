@@ -51,6 +51,13 @@ export const MarketMakerPlannerConfigSchema = z
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
+		if (cfg.takerHedgeBandShares !== undefined && cfg.engineVersion !== "v1") {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["takerHedgeBandShares"],
+				message: 'takerHedgeBandShares requires engineVersion "v1"',
+			});
+		}
 		if (
 			cfg.minFairPrice !== undefined &&
 			cfg.maxFairPrice !== undefined &&
