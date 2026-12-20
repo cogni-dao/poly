@@ -405,49 +405,64 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 	// Shared across tenants. Queue before acquisition so authority reads can
 	// interleave. Admission and driver wait both count toward service_read wait.
 	const admitRead = deps.serializeMakerReads ? pLimit(1) : undefined;
+	type MakerReadDb = PostgresJsDatabase<Record<string, unknown>>;
+	// bug.5200: on the gated tier the queue wait counts against this read's own
+	// deadline. An expired read never runs; an admitted one gets what is left.
+	const runGatedMakerRead = <T>(
+		gate: NonNullable<typeof admitRead>,
+		run: (remainingMs: number) => Promise<T>,
+	): Promise<T> => {
+		const deadlineAt = Date.now() + MAKER_READ_DEADLINE_MS;
+		let expired = false;
+		const read = gate(() => {
+			const remainingMs = deadlineAt - Date.now();
+			if (expired || remainingMs <= 0) throw makerReadTimeoutError();
+			return run(remainingMs);
+		});
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		return Promise.race([
+			read,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(
+					() => {
+						expired = true;
+						noteServiceReadTimeout(deps.readDb);
+						reject(makerReadTimeoutError());
+					},
+					Math.max(0, deadlineAt - Date.now()),
+				);
+			}),
+		]).finally(() => clearTimeout(timer));
+	};
 	const runMakerReadTx = <T>(
-		fn: (tx: PostgresJsDatabase<Record<string, unknown>>) => Promise<T>,
+		fn: (tx: MakerReadDb) => Promise<T>,
 	): Promise<T> =>
 		timeDbOnPool("service_read", (marks) => {
-			if (!admitRead) {
-				return deps.readDb.transaction(async (tx) => {
+			const inTx = (timeoutMs: number) =>
+				deps.readDb.transaction(async (tx) => {
 					marks.held();
 					await tx.execute(
-						sql`SET LOCAL statement_timeout = '${sql.raw(String(MAKER_READ_DEADLINE_MS))}ms'`,
+						sql`SET LOCAL statement_timeout = '${sql.raw(String(Math.max(1, Math.trunc(timeoutMs))))}ms'`,
 					);
 					return fn(tx);
 				});
-			}
-			// bug.5200: the queue wait counts against this read's own deadline. An
-			// expired read never runs; an admitted one gets only the time it has left.
-			const deadlineAt = Date.now() + MAKER_READ_DEADLINE_MS;
-			let expired = false;
-			const read = admitRead(() => {
-				const remainingMs = deadlineAt - Date.now();
-				if (expired || remainingMs <= 0) throw makerReadTimeoutError();
-				return deps.readDb.transaction(async (tx) => {
-					marks.held();
-					await tx.execute(
-						sql`SET LOCAL statement_timeout = '${sql.raw(String(Math.max(1, Math.trunc(remainingMs))))}ms'`,
-					);
-					return fn(tx);
-				});
-			});
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			return Promise.race([
-				read,
-				new Promise<never>((_, reject) => {
-					timer = setTimeout(
-						() => {
-							expired = true;
-							noteServiceReadTimeout(deps.readDb);
-							reject(makerReadTimeoutError());
-						},
-						Math.max(0, deadlineAt - Date.now()),
-					);
-				}),
-			]).finally(() => clearTimeout(timer));
+			if (!admitRead) return inTx(MAKER_READ_DEADLINE_MS);
+			return runGatedMakerRead(admitRead, inTx);
 		});
+	// bug.5224 — on the gated shared tier a single-SELECT maker read is one
+	// statement (one round trip), not BEGIN / SET LOCAL / SELECT / COMMIT (four).
+	// The gate still refuses an expired read; an admitted one is bounded by the
+	// connection's statement cap and the bug.5200 watchdog. Ungated (prod) reads
+	// keep the per-read transaction and its SET LOCAL bound.
+	const runMakerRead = <T>(fn: (db: MakerReadDb) => Promise<T>): Promise<T> => {
+		if (!admitRead) return runMakerReadTx(fn);
+		return timeDbOnPool("service_read", (marks) =>
+			runGatedMakerRead(admitRead, () => {
+				marks.held();
+				return fn(deps.readDb);
+			}),
+		);
+	};
 
 	// `forTenant(ctx)` opens a `withTenantScope(appDb, ctx.created_by_user_id, ...)`
 	// transaction around each tenant-scoped read so Postgres RLS on
@@ -2487,7 +2502,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				throw new Error("tenant_context_required");
 			}
 			assertCanonicalTokenId(args.token_id);
-			return runMakerReadTx((tx) =>
+			return runMakerRead((tx) =>
 				findOpenForMarketImpl(tx, {
 					billing_account_id: args.billing_account_id,
 					algorithm_id: SELF_MANAGED_QUOTE_ALGORITHM_ID,
@@ -2503,7 +2518,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				throw new Error("tenant_context_required");
 			}
 			const f = polyCopyTradeFills;
-			const rows = await runMakerReadTx((tx) =>
+			const rows = await runMakerRead((tx) =>
 				tx
 					.select({
 						clientOrderId: f.clientOrderId,
@@ -2569,7 +2584,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			)
 				throw new Error("maker_settlement_identity_required");
 			const f = polyCopyTradeFills;
-			const rows = await runMakerReadTx((tx) =>
+			const rows = await runMakerRead((tx) =>
 				tx
 					.select(LEDGER_ROW_COLUMNS)
 					.from(f)
@@ -2601,7 +2616,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (!args.billing_account_id || !args.created_by_user_id) {
 				throw new Error("tenant_context_required");
 			}
-			return runMakerReadTx((tx) =>
+			return runMakerRead((tx) =>
 				marketExposureImpl(tx, args.billing_account_id, args.market_id),
 			);
 		},
@@ -2618,7 +2633,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (args.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
 				throw new Error("maker_exposure_family_only");
 			}
-			return runMakerReadTx((tx) =>
+			return runMakerRead((tx) =>
 				algorithmExposureSinceImpl(tx, args.billing_account_id, {
 					algorithm_id: args.algorithm_id,
 					since: args.since,
@@ -2635,7 +2650,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			proof?: boolean;
 		}): Promise<LedgerRow[]> {
 			const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
-			const rows = await runMakerReadTx((tx) =>
+			const rows = await runMakerRead((tx) =>
 				tx
 					.select()
 					.from(polyCopyTradeFills)
@@ -2673,7 +2688,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		async listUnresolvedMakerAccounts(): Promise<
 			Array<{ billingAccountId: string; mode: LedgerMode }>
 		> {
-			const rows = await runMakerReadTx((tx) =>
+			const rows = await runMakerRead((tx) =>
 				tx
 					.selectDistinct({
 						billingAccountId: polyCopyTradeFills.billingAccountId,
