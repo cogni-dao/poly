@@ -15,9 +15,8 @@
  *     and its golden selection on the real snapshots in
  *     `app/tests/fixtures/market-selector/`, so an edit to a shipped version
  *     fails CI.
- *   - REWEIGHT_IS_DATA — a version that re-weights existing terms is an entry
- *     here. A new term or fact is rule code: weight 0 in every shipped
- *     version, and the digest re-keys once.
+ *   - CONFIG_ONLY_VERSIONS — a version is an entry here; `rules/` and
+ *     `planner_digest` stay unchanged. A new term needs a new design.
  *   - ABSENT_IS_PINNED — an absent `market.version` resolves to
  *     `MARKET_RANKER_ABSENT_VERSION` forever, never to the latest version.
  *     Resolution feeds selection, the rank line and the slate only; the stored
