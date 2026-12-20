@@ -109,10 +109,11 @@ export function createPreviewPaperExperimentExecution(deps: {
          and f.attributes->>'preview_dispatch_reserved'='true' and f.status='error'
          -- A light-leg take the venue killed (fill-or-kill, no fill) is a proven
          -- no-execution, not a safety event (task.1791071183).
-         and not (f.attributes->>'placement'='market_fok' and f.order_id is null
+         -- coalesce: a missing proof is NULL, and NOT NULL would hide the error.
+         and not coalesce(f.attributes->>'placement'='market_fok' and f.order_id is null
            and coalesce(f.shares,0)<=0
            and f.attributes->'non_execution_proof'->>'source'='venue_explicit_rejection'
-           and f.attributes->'non_execution_proof'->>'reason'='fok_no_match')) as unsafe,
+           and f.attributes->'non_execution_proof'->>'reason'='fok_no_match', false)) as unsafe,
        exists(select 1 from poly_copy_trade_fills f where f.billing_account_id=e.billing_account_id and f.mode='paper'
          and f.client_order_id=e.reserved_action_key and (f.order_id is not null or f.status<>'pending')) as first_order_completed
       from poly_paper_experiments e
