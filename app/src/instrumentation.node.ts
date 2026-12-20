@@ -23,6 +23,10 @@ import {
   resolveEgressAssertionConfig,
   runEgressGeoblockAssertion,
 } from "@/lib/egress-geoblock";
+import {
+  resolvePaperSidecarProbeConfig,
+  runPaperSidecarBootProbe,
+} from "@/lib/paper-sidecar-readiness";
 
 let sdk: NodeSDK | null = null;
 let sdkAttempt: Promise<void> | undefined;
@@ -179,6 +183,11 @@ export async function register(): Promise<void> {
   // see src/lib/egress-geoblock.ts. Fire-and-forget + fail-soft. Skipped in test.
   if (bootEnv.APP_ENV !== "test") {
     void runEgressGeoblockAssertion(resolveEgressAssertionConfig(bootEnv)).catch(
+      () => {}
+    );
+    // bug.5235: a paper-mode pod is not ready until its paper sidecar answers once,
+    // so deploy qualification never calls a sidecar that is not listening yet.
+    void runPaperSidecarBootProbe(resolvePaperSidecarProbeConfig(bootEnv)).catch(
       () => {}
     );
   }
