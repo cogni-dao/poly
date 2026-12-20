@@ -127,6 +127,18 @@ export function checkDoltgres(container: Container, env: Env): Promise<void> {
       )
     );
   }
+  // bug.0115: a held reader lane refuses every read and agent tool call while
+  // the knowledge probe below stays green, so readiness reports it too.
+  // Only a hold past the adapter's unready threshold fails: two slow reads
+  // must not pull a healthy lane.
+  const reader = container.doltgresWorkItems.readerHealth?.();
+  if (reader?.state === "held" && reader.unready) {
+    return Promise.reject(
+      new InfraConnectivityError(
+        `Work-item reader lane held ${reader.heldMs}ms since ${reader.since}: ${reader.generations} retired generations, ${reader.reclaiming} reclaiming, backoff ${reader.backoff} (native ${reader.nativeState})`
+      )
+    );
+  }
   return probeKnowledgePlane(port, DOLTGRES_READYZ_PROBE_ID, {
     wrapError: wrapInfra,
   })();

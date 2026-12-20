@@ -21,6 +21,7 @@ import type {
   WorkItemCommandPort,
   WorkItemId,
   WorkItemLeasePort,
+  WorkItemReaderHealth,
   WorkItemSummary,
   WorkItemWriterHealth,
   WorkQuery,
@@ -85,6 +86,8 @@ export interface WorkItemsDoltgresPort {
   readonly artifacts?: WorkItemArtifactStore;
   /** In-memory writer state for deep readiness; makes no database call (bug.0042). */
   writerHealth?(): WorkItemWriterHealth;
+  /** bug.0115: the reader lane's in-memory state; deep readiness fails while it is held unready. */
+  readerHealth?(): WorkItemReaderHealth;
   /** Lease authority (task.1791071023): PostgreSQL `work_item_leases`; heartbeat and release need the claim's token. */
   claim: WorkItemLeasePort["claim"];
   heartbeat: WorkItemLeasePort["heartbeat"];
