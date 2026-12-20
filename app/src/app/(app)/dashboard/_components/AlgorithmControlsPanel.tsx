@@ -258,6 +258,12 @@ export function AlgorithmControlsPanel({
 }): ReactElement {
 	const queryClient = useQueryClient();
 	const [collapsed, setCollapsed] = useState(false);
+	// MOBILE_FIRST (poly-frontend-expert): on a phone the controls start collapsed
+	// so the wallet total is in the first screen. The server renders expanded;
+	// this runs once after mount.
+	useEffect(() => {
+		if (window.matchMedia("(max-width: 639px)").matches) setCollapsed(true);
+	}, []);
 	const [transitionUntilMs, setTransitionUntilMs] = useState<number | null>(
 		null,
 	);

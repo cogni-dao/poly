@@ -302,7 +302,7 @@ export function DashboardView({
       </DashboardCacheBoundary>
 
       {/* Two-column section: Agents + Work (demoted below the trading cards) */}
-      <div className="grid gap-6 lg:grid-cols-2">
+      <div className="grid gap-6 lg:grid-cols-2 [&>*]:min-w-0">
         {/* Left — Agents */}
         <Card>
           <CardHeader className="flex flex-row items-center justify-between gap-2 px-5 py-3">
@@ -338,7 +338,9 @@ export function DashboardView({
                     <TableHead className="w-8" />
                     <TableHead>Agent</TableHead>
                     <TableHead>Status</TableHead>
-                    <TableHead className="text-right">Duration</TableHead>
+                    <TableHead className="hidden text-right sm:table-cell">
+                      Duration
+                    </TableHead>
                     <TableHead className="text-right">When</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -373,7 +375,7 @@ export function DashboardView({
                               run.status}
                           </Badge>
                         </TableCell>
-                        <TableCell className="text-right text-muted-foreground text-sm tabular-nums">
+                        <TableCell className="hidden text-right text-muted-foreground text-sm tabular-nums sm:table-cell">
                           {run.startedAt && run.completedAt
                             ? formatDuration(run.startedAt, run.completedAt)
                             : run.status === "running"

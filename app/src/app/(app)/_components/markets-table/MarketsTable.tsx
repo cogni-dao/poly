@@ -119,6 +119,17 @@ export function MarketsTable({
     return () => clearInterval(timer);
   }, []);
 
+  // MOBILE_FIRST (poly-frontend-expert): below 640 px only Market and P/L
+  // stay visible. Hidden columns remain in the header's visibility menu.
+  const [narrow, setNarrow] = useState(false);
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 639px)");
+    const update = () => setNarrow(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+
   const [columnVisibility, setColumnVisibility] =
     useState<VisibilityState>(() =>
       defaultVisibility(showCopyColumns, showSlateColumns, statusFilter)
@@ -126,8 +137,28 @@ export function MarketsTable({
 
   useEffect(() => {
     const isClosed = statusFilter === "closed";
+    if (narrow) {
+      setColumnVisibility((prev) => ({
+        ...prev,
+        stage: false,
+        starts: false,
+        size: false,
+        vwap: false,
+        ourEntry: false,
+        ourValue: false,
+        targetEntry: false,
+        targetValue: false,
+        fillsOpen: false,
+        trades: false,
+        pairEdge: false,
+        hedges: false,
+      }));
+      return;
+    }
     setColumnVisibility((prev) => ({
       ...prev,
+      ourEntry: true,
+      ourValue: true,
       stage: showSlateColumns,
       starts: showSlateColumns || isClosed,
       size: showCopyColumns && showSlateColumns,
@@ -139,7 +170,7 @@ export function MarketsTable({
       targetValue: showCopyColumns,
       hedges: showCopyColumns,
     }));
-  }, [showCopyColumns, showSlateColumns, statusFilter]);
+  }, [narrow, showCopyColumns, showSlateColumns, statusFilter]);
   const [pagination, setPagination] = useState<PaginationState>({
     pageIndex: 0,
     pageSize: PAGE_SIZE,

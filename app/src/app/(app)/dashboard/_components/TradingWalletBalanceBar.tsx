@@ -107,7 +107,7 @@ export function TradingWalletBalanceBar({
 						{fmtUsd(balance.total)}
 					</span>
 				</div>
-				<div className="flex items-center gap-4 text-muted-foreground text-xs">
+				<div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground text-xs">
 					{legs.map((leg) => (
 						<span key={leg.key} className="inline-flex items-center gap-1.5">
 							<span
