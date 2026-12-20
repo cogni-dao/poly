@@ -113,7 +113,10 @@ async function readBoundedSlice<T>(
 	}
 }
 
-const DOMAIN_READ_CONCURRENCY = 4;
+// The knowledge Doltgres client is built with postgres.js `max: 5` (the
+// @cogni/knowledge-store buildDoltgresClient default); 3 domain reads leave
+// room for the concurrent orientation, strategy and roadmap reads.
+const DOMAIN_READ_CONCURRENCY = 3;
 
 interface HubScan {
 	readonly skillsIndex: CognitionSkillPointer[];
@@ -126,7 +129,10 @@ type HubScanPort = NonNullable<
 	ReturnType<typeof getContainer>["knowledgeStorePort"]
 >;
 
-/** Map `items` with at most `limit` calls in flight, keeping input order. */
+/**
+ * Map `items` with at most `limit` calls in flight, keeping input order. The
+ * first failure stops new calls and rejects.
+ */
 async function mapBounded<T, R>(
 	items: readonly T[],
 	limit: number,
@@ -134,10 +140,16 @@ async function mapBounded<T, R>(
 ): Promise<R[]> {
 	const results = new Array<R>(items.length);
 	let next = 0;
+	let failed = false;
 	const worker = async (): Promise<void> => {
-		while (next < items.length) {
+		while (!failed && next < items.length) {
 			const index = next++;
-			results[index] = await run(items[index] as T);
+			try {
+				results[index] = await run(items[index] as T);
+			} catch (error) {
+				failed = true;
+				throw error;
+			}
 		}
 	};
 	await Promise.all(
@@ -238,8 +250,14 @@ export const GET = wrapRouteHandlerWithLogging(
 			roadmapSlice,
 			queueSlice,
 		] = await Promise.all([
+			// Exact id only here; the scanned id and the generic seed are the
+			// fallbacks below, in resolveOrientation's order.
 			port
-				? resolveOrientation(port, exactOrientationId, null)
+				? port
+						.getKnowledge(exactOrientationId)
+						.then((entry): OrientationEntry | null =>
+							entry ? { id: entry.id, content: entry.content } : null,
+						)
 				: Promise.resolve<OrientationEntry | null>(null),
 			resolveGoals(port),
 			readBoundedSlice<readonly StrategyRowSummary[]>(async () => {
@@ -302,10 +320,10 @@ export const GET = wrapRouteHandlerWithLogging(
 		]);
 
 		const { skillsIndex, domainPointers, orientationId } = await scanPromise;
-		// The direct lookup missed: fall back to an orientation the scan found.
+		// The exact lookup missed: resolve the scanned id, then the generic seed.
 		const orientation =
 			exactOrientation ??
-			(port && orientationId
+			(port
 				? await resolveOrientation(port, exactOrientationId, orientationId)
 				: null);
 

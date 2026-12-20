@@ -235,12 +235,12 @@ describe("GET /api/v1/cognition", () => {
 			});
 
 			const pending = callRoute();
-			// Serial: 7 x 500 ms scan + 1800 ms snapshot = 5300 ms. Concurrent: 2 waves of 4 = 1000 ms, overlapped with the 1800 ms snapshot budget.
+			// Serial: 7 x 500 ms scan + 1800 ms snapshot = 5300 ms. Concurrent: 3 waves of 3 = 1500 ms, overlapped with the 1800 ms snapshot budget.
 			await vi.advanceTimersByTimeAsync(1900);
 			const res = await pending;
 			expect(res.status).toBe(200);
 			const body = await res.json();
-			expect(peak).toBe(4);
+			expect(peak).toBe(3);
 			expect(body.domainPointers.map((d: { domain: string }) => d.domain)).toEqual(domains);
 			expect(body.skillsIndex.map((s: { id: string }) => s.id)).toEqual(
 				domains.filter((d) => d !== "meta").map((d) => `${d}-guide`),
@@ -249,5 +249,37 @@ describe("GET /api/v1/cognition", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+	it("falls back to the scanned orientation before the generic seed", async () => {
+		container.knowledgeStorePort.listKnowledge.mockResolvedValue([
+			{ id: "legacy-agent-orientation", title: "Legacy", entryType: "reference", domain: "meta" },
+		]);
+		container.knowledgeStorePort.getKnowledge.mockImplementation(async (id: string) => {
+			if (id === "legacy-agent-orientation") return { id, content: `Scanned. ${ORIENTATION}` };
+			if (id === "cogni-agent-orientation") return { id, content: "Generic seed." };
+			return null;
+		});
+		container.goalProgress.mockResolvedValue({ asOf: "2026-12-20T00:00:00.000Z", environment: "production", goals: [] });
+		container.doltgresWorkItems.listSummaries.mockResolvedValue({
+			items: [],
+			pageInfo: { hasMore: false, nextCursor: null },
+		});
+
+		const res = await callRoute();
+		const body = await res.json();
+		expect(body.markdown).toContain("Scanned.");
+		expect(body.markdown).not.toContain("Generic seed.");
+	});
+
+	it("still fails the request when the hub scan fails", async () => {
+		container.knowledgeStorePort.listDomainsFull.mockRejectedValue(new Error("hub down"));
+		container.knowledgeStorePort.getKnowledge.mockResolvedValue(null);
+		container.goalProgress.mockResolvedValue({ asOf: "2026-12-20T00:00:00.000Z", environment: "production", goals: [] });
+		container.doltgresWorkItems.listSummaries.mockResolvedValue({
+			items: [],
+			pageInfo: { hasMore: false, nextCursor: null },
+		});
+
+		await expect(callRoute()).rejects.toThrow("hub down");
 	});
 });
