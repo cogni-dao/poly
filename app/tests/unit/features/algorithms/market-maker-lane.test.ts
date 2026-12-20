@@ -4433,7 +4433,7 @@ describe("prepare() start-time horizon ordering (bug.5145)", () => {
 		const rankLines = h.lines.filter(
 			(l) =>
 				l.event === "poly.market_maker.rank" &&
-				l.ranker_version === "market-ranker/v1.1",
+				l.ranker_version === "market-ranker/v1.2",
 		);
 		expect(rankLines).toHaveLength(1);
 		expect(rankLines[0]).toMatchObject({
@@ -6368,7 +6368,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		const firstRank = lines.find(
 			(l) =>
 				l.event === "poly.market_maker.rank" &&
-				l.ranker_version === "market-ranker/v1.1",
+				l.ranker_version === "market-ranker/v1.2",
 		);
 		expect(firstRank).toMatchObject({
 			risk_stopped: false,
@@ -6422,7 +6422,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			lines.find(
 				(l) =>
 					l.event === "poly.market_maker.rank" &&
-					l.ranker_version === "market-ranker/v1.1",
+					l.ranker_version === "market-ranker/v1.2",
 			),
 		).toMatchObject({
 			active_markets: 0,

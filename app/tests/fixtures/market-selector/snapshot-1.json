@@ -1,7 +1,7 @@
 {
 	"source": "gamma readSportsUniverse via GammaLiveGameClient",
 	"capturedAt": "2026-12-19T22:22:10.733Z",
-	"rankerVersion": "market-ranker/v1.1",
+	"rankerVersion": "market-ranker/v1.2",
 	"universeRows": 5405,
 	"requests": [
 		{
@@ -1248,7 +1248,7 @@
 					}
 				]
 			},
-			"outputSha256": "a325f532c521851836509d45c3fb5d1c4008dc4e4673c62edb788265a5428e18"
+			"outputSha256": "5cead60483d597474d894ebed6b2d88530b803780024da482a3877aa62a89185"
 		},
 		{
 			"name": "pre_start_entry_scan",
@@ -6793,7 +6793,7 @@
 				"held": [],
 				"admissionStage": "pre_start"
 			},
-			"outputSha256": "a706ff6c07dc04538dd1b29d94ed75cc8628105a0b2fbc039866b7a0f5951229"
+			"outputSha256": "0c664c8dfbadc3a6a8425adb5b7a1f9f5d25d0a339cfdd997d7cb17e17ee915b"
 		}
 	]
 }

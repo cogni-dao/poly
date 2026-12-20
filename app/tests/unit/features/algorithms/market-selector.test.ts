@@ -111,7 +111,7 @@ describe("market selector golden replay (story.5052)", () => {
 			request,
 			outputSha256,
 		} of snapshot.requests) {
-			it(`${name} ${requestName}: selection bytes match the pre-move ranker`, () => {
+			it(`${name} ${requestName}: selection bytes match the pinned ranker version (fixture rankerVersion)`, () => {
 				const output = rankMarkets(request);
 				expect(output.ranked.length).toBeGreaterThan(0);
 				expect(
