@@ -26,20 +26,18 @@ describe("paper sidecar boot readiness (bug.5235)", () => {
     log.info.mockClear();
   });
 
-  it("is required only in paper mode with a sidecar URL", () => {
+  it("is required only in the sidecar envs with a sidecar URL", () => {
+    const url = "http://paper-trader:9100/";
+    for (const env of ["candidate-a", "preview"]) {
+      expect(
+        resolvePaperSidecarProbeConfig({ DEPLOY_ENVIRONMENT: env, PAPER_SIDECAR_URL: url }),
+      ).toEqual({ url: "http://paper-trader:9100" });
+    }
     expect(
-      resolvePaperSidecarProbeConfig({
-        PAPER_ENFORCE_MODE: "paper",
-        PAPER_SIDECAR_URL: "http://paper-trader:9100/",
-      }),
-    ).toEqual({ url: "http://paper-trader:9100" });
-    expect(
-      resolvePaperSidecarProbeConfig({
-        PAPER_ENFORCE_MODE: "live",
-        PAPER_SIDECAR_URL: "http://paper-trader:9100",
-      }),
+      resolvePaperSidecarProbeConfig({ DEPLOY_ENVIRONMENT: "production", PAPER_SIDECAR_URL: url }),
     ).toEqual({ url: null });
-    expect(resolvePaperSidecarProbeConfig({ PAPER_ENFORCE_MODE: "paper" })).toEqual({
+    expect(resolvePaperSidecarProbeConfig({ PAPER_SIDECAR_URL: url })).toEqual({ url: null });
+    expect(resolvePaperSidecarProbeConfig({ DEPLOY_ENVIRONMENT: "candidate-a" })).toEqual({
       url: null,
     });
   });

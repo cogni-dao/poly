@@ -10,8 +10,10 @@
  *   Holds no bootstrap/container wiring (dep-cruiser forbids instrumentation → bootstrap);
  *   same shape as `@/lib/egress-geoblock`.
  * Invariants:
- *   - PAPER_MODE_ONLY: required only when `PAPER_ENFORCE_MODE=paper` and
- *     `PAPER_SIDECAR_URL` is set (candidate-a, preview). A live pod never waits.
+ *   - SIDECAR_ENVS_ONLY: required only when `DEPLOY_ENVIRONMENT` is candidate-a or
+ *     preview (the envs `.cogni/repo-spec.yaml` deploys the paper-trader companion to)
+ *     and `PAPER_SIDECAR_URL` is set. Production never waits. `PAPER_ENFORCE_MODE` is
+ *     deliberately not read (declared but unread, see server-env.ts).
  *   - READYZ_READS_THE_LATCH: `/readyz` reads the latch only; the probe does the IO.
  *   - STICKY: the first 200 from `GET <url>/version` sets the latch for the life of the
  *     process. A later sidecar failure never clears it.
@@ -24,6 +26,8 @@
 import pino from "pino";
 
 const POLL_INTERVAL_MS = 500;
+/** Mirrors the paper-trader service's `envs` in `.cogni/repo-spec.yaml`. */
+const SIDECAR_ENVS = new Set(["candidate-a", "preview"]);
 const REQUEST_TIMEOUT_MS = 1_000;
 
 export interface PaperSidecarReadiness {
@@ -58,9 +62,8 @@ export function resolvePaperSidecarProbeConfig(
   env: Partial<NodeJS.ProcessEnv>,
 ): PaperSidecarProbeConfig {
   const url = env.PAPER_SIDECAR_URL?.trim();
-  return {
-    url: env.PAPER_ENFORCE_MODE === "paper" && url ? url.replace(/\/+$/, "") : null,
-  };
+  const sidecarEnv = SIDECAR_ENVS.has(env.DEPLOY_ENVIRONMENT ?? "");
+  return { url: sidecarEnv && url ? url.replace(/\/+$/, "") : null };
 }
 
 /**
