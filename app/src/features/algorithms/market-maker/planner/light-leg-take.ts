@@ -32,6 +32,9 @@ import type {
 
 const EPS = 1e-9;
 
+/** Pause after a take that ended without a fill (same span as the filled-leg pause). */
+export const TAKE_RETRY_PAUSE_MS = 30_000;
+
 /**
  * Plan reasons after which no take may be planned. The first three are the
  * facts gate. A velocity pause means the ask may be stale mid-jump; extreme
@@ -67,6 +70,16 @@ export function planLightLegTake(
 	if (plan.status === "blocked" || NO_TAKE_REASONS.has(plan.reason)) return [];
 	const account = input.account;
 	if (account === null || account.takeUnresolved === true) return [];
+	// TAKE_RETRY_PAUSE — after a take that ended without a fill, wait as long
+	// as the filled-leg pause before trying again, so a dry ask cannot turn
+	// every frame into cancel-all plus a failed take.
+	const lastNoFill = account.lastTakeNoFillAtMs;
+	if (
+		lastNoFill !== undefined &&
+		input.nowMs - lastNoFill < TAKE_RETRY_PAUSE_MS
+	) {
+		return [];
+	}
 	const [tokenA, tokenB] = input.tokens;
 	if (!tokenA || !tokenB) return [];
 

@@ -238,4 +238,17 @@ describe("maker 1.1.0 light-leg take", () => {
 		expect(result.status).toBe("blocked");
 		expect(result.takes).toEqual([]);
 	});
+
+	it("TAKE_RETRY_PAUSE: no take within 30 s of a take that did not fill", () => {
+		const base = input(40, 5);
+		const account = base.account;
+		if (account === null) throw new Error("fixture");
+		const at = (ms: number) =>
+			planTwoSidedQuotes(
+				{ ...base, account: { ...account, lastTakeNoFillAtMs: NOW - ms } },
+				BAND,
+			).takes;
+		expect(at(29_999)).toEqual([]);
+		expect(at(30_000)).toHaveLength(1);
+	});
 });

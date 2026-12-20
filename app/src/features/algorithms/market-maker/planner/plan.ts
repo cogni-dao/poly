@@ -263,10 +263,13 @@ export interface MarketMakerAccountFacts {
 	/** Most recent fill timestamp (ms) per tokenId, for `v1` filled-leg pause. */
 	readonly lastFillAtByToken?: Readonly<Record<string, number>> | undefined;
 	/**
-	 * 1.1.0 light-leg take (task.1791071183): true while an own take is not
-	 * terminal, or its fill is not yet in `holdings`. Absent reads as false.
+	 * 1.1.0 light-leg take (task.1791071183): true from the take's pending row
+	 * until its ledger row is terminal and an account read that started after
+	 * that write has landed. Never cleared by time. Absent reads as false.
 	 */
 	readonly takeUnresolved?: boolean | undefined;
+	/** When the last own take ended without a fill (killed, refused); absent = none. */
+	readonly lastTakeNoFillAtMs?: number | undefined;
 }
 
 /** One complete planner input. `tokens[0]` is outcome A, `tokens[1]` outcome B. */
