@@ -282,4 +282,32 @@ describe("GET /api/v1/cognition", () => {
 
 		await expect(callRoute()).rejects.toThrow("hub down");
 	});
+	it("serves a second session start from the memo without re-reading the hub (task.1791071187)", async () => {
+		container.knowledgeStorePort.getKnowledge.mockImplementation(async (id: string) =>
+			id === "poly-agent-orientation" ? { id, content: ORIENTATION } : null,
+		);
+		container.goalProgress.mockResolvedValue({
+			asOf: "2026-12-20T00:00:00.000Z",
+			environment: "production",
+			goals: [],
+		});
+		container.doltgresWorkItems.listSummaries.mockResolvedValue({
+			items: [],
+			pageInfo: { hasMore: false, nextCursor: null },
+		});
+
+		const first = await (await callRoute()).json();
+		const second = await (await callRoute()).json();
+
+		expect(second.markdown).toBe(first.markdown);
+		expect(container.knowledgeStorePort.listDomainsFull).toHaveBeenCalledTimes(1);
+		expect(log.info).toHaveBeenCalledWith(
+			expect.objectContaining({ served: "miss" }),
+			"cognition.bundle_served",
+		);
+		expect(log.info).toHaveBeenCalledWith(
+			expect.objectContaining({ served: "fresh" }),
+			"cognition.bundle_served",
+		);
+	});
 });
