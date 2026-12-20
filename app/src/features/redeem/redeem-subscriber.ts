@@ -68,6 +68,8 @@ export interface RedeemSubscriberDeps {
   dataApiClient: PolymarketDataApiClient;
   funderAddress: `0x${string}`;
   logger: LoggerLike;
+  /** task.1791071188: a newly enqueued pending job wakes this tenant's idle worker. */
+  onEnqueued?: () => void;
 }
 
 type Unwatch = () => void;
@@ -200,6 +202,8 @@ export class RedeemSubscriber {
       const enqueueInput = decisionToEnqueueInput(this.deps.funderAddress, c);
       if (enqueueInput === null) continue;
       const result = await this.deps.redeemJobs.enqueue(enqueueInput);
+      // A wake costs one claim; an enqueue may also revive an existing row.
+      if (enqueueInput.status !== "skipped") this.deps.onEnqueued?.();
       if (
         !result.alreadyExisted ||
         enqueueInput.status === "skipped" ||
