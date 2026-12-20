@@ -246,6 +246,19 @@ export async function executeAccountRead<
     });
   };
 
+  // NAMED_ACCOUNT_WINS (bug.5223): a `principal` transport takes an optional
+  // `billing_account_id` from the raw request, because its own input schema
+  // (an owner query) strips unknown keys. A named account then passes the same `authorize()` as on an
+  // agent transport; an unreachable one is the non-disclosing 404.
+  const named = namedAccountFromRaw(args.operation, args.rawInput);
+  if (named.status === "invalid") {
+    emit("invalid_input");
+    return {
+      status: "invalid_input",
+      message: "billing_account_id must be a UUID.",
+    };
+  }
+
   // 1. Input is validated before anything else — an unparseable request never
   //    reaches the database or the authorization seam.
   const parsedInput = args.operation.input.safeParse(args.rawInput);
@@ -276,7 +289,7 @@ export async function executeAccountRead<
         // SUBJECT_IS_NOT_CALLER that means "the single account this principal
         // can reach for this scope" — never "the account it owns", which would
         // hand a delegated agent its own empty tenant.
-        let accountId = accountIdFromInput(input);
+        let accountId = accountIdFromInput(input) ?? named.accountId;
         if (!accountId && args.operation.accountFrom === "principal") {
           const subject = await resolveSubjectAccountId(tx, {
             principalId: args.principalId,
@@ -437,6 +450,32 @@ function freshVenueObservation(data: unknown): boolean {
       : NaN;
   const age = Date.now() - observedAt;
   return Number.isFinite(age) && age >= 0 && age <= 5_000;
+}
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * NAMED_ACCOUNT_WINS: read an optional `billing_account_id` from the raw input
+ * of a `principal` transport. `input` transports carry it in their own schema.
+ */
+function namedAccountFromRaw(
+  operation: AccountReadOperation,
+  rawInput: unknown
+): { status: "ok"; accountId: string | null } | { status: "invalid" } {
+  if (
+    operation.accountFrom !== "principal" ||
+    typeof rawInput !== "object" ||
+    rawInput === null ||
+    !Object.hasOwn(rawInput, "billing_account_id")
+  ) {
+    return { status: "ok", accountId: null };
+  }
+  const named = (rawInput as Record<string, unknown>).billing_account_id;
+  if (typeof named !== "string" || !UUID_PATTERN.test(named)) {
+    return { status: "invalid" };
+  }
+  return { status: "ok", accountId: named.toLowerCase() };
 }
 
 function accountIdFromInput(input: unknown): string | null {
