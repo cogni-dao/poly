@@ -19,6 +19,9 @@
  *   - IRREDUCIBLE_INVARIANTS_ALWAYS_PRESENT: invariants + markdown render even
  *     when the hub is unconfigured or empty.
  *   - NO_INTERNAL_BIND_ADDR: origin derived from forwarded headers first.
+ *   - MEMO_SERVES_SESSIONS (task.1791071187): GET serves a process-wide
+ *     stale-while-revalidate memo per origin (`_memo.ts`), so hub read latency
+ *     never reaches session-cognition.sh's 4 s fetch bound.
  * Side-effects: IO (HTTP response, Doltgres reads via container port)
  * Links: https://node-template.cognidao.org/knowledge/knowledge-write-contract
  * @public
@@ -37,7 +40,11 @@ import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { getNodeMission, getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
-import { EVENT_NAMES, logEvent } from "@/shared/observability";
+import {
+	EVENT_NAMES,
+	logEvent,
+	type RequestContext,
+} from "@/shared/observability";
 import {
 	isCognitionEntry,
 	type OrientationEntry,
@@ -45,6 +52,7 @@ import {
 	resolveOrientation,
 	SESSION_BOOTSTRAP_INVARIANTS,
 } from "./_bundle";
+import { cognitionBundleMemo } from "./_memo";
 import {
 	OPEN_WORK_ITEM_STATUSES,
 	parseRoadmapPhases,
@@ -201,17 +209,19 @@ async function scanHub(
 	return { skillsIndex, domainPointers, orientationId };
 }
 
-export const GET = wrapRouteHandlerWithLogging(
-	{
-		routeId: "cognition.bundle",
-		auth: { mode: "required", getSessionUser },
-	},
-	async (ctx, request, sessionUser) => {
-		if (!sessionUser) {
-			return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-		}
+type CognitionBundleResponse = ReturnType<
+	typeof CognitionBundleResponseSchema.parse
+>;
+
+/**
+ * Compose the bundle from live hub and store reads. The memo in GET decides when
+ * this runs; its `cognition.bundle_success` line marks each real compose.
+ */
+async function composeBundle(
+	ctx: RequestContext,
+	origin: string,
+): Promise<CognitionBundleResponse> {
 		const container = getContainer();
-		const origin = publicOrigin(request);
 		const node = container.nodeId;
 		const name = getNodeName();
 		const mission = getNodeMission();
@@ -392,21 +402,47 @@ export const GET = wrapRouteHandlerWithLogging(
 			"cognition.bundle_success",
 		);
 
-		const response = NextResponse.json(
-			CognitionBundleResponseSchema.parse({
-				node,
-				name,
-				mission,
-				version: "v1",
-				buildSha,
-				generatedAt,
-				toolingInvariants,
-				skillsIndex,
-				domainPointers,
-				recallProtocol,
-				markdown,
-			}),
+		return CognitionBundleResponseSchema.parse({
+			node,
+			name,
+			mission,
+			version: "v1",
+			buildSha,
+			generatedAt,
+			toolingInvariants,
+			skillsIndex,
+			domainPointers,
+			recallProtocol,
+			markdown,
+		});
+}
+
+export const GET = wrapRouteHandlerWithLogging(
+	{
+		routeId: "cognition.bundle",
+		auth: { mode: "required", getSessionUser },
+	},
+	async (ctx, request, sessionUser) => {
+		if (!sessionUser) {
+			return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+		}
+		const origin = publicOrigin(request);
+		// task.1791071187: session starts read a process-wide memo, so hub read
+		// latency never reaches session-cognition.sh's 4 s fetch bound.
+		const { value, served, ageMs } = await cognitionBundleMemo<CognitionBundleResponse>().get(
+			origin,
+			() => composeBundle(ctx, origin),
+			(error) =>
+				ctx.log.warn(
+					{ reason: safeErrorReason(error) },
+					"cognition.memo_refresh_failed",
+				),
 		);
+		ctx.log.info(
+			{ served, ageMs: Number.isFinite(ageMs) ? Math.round(ageMs) : null },
+			"cognition.bundle_served",
+		);
+		const response = NextResponse.json(value);
 		response.headers.set("Cache-Control", CACHE_CONTROL);
 		return response;
 	},
