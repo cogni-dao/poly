@@ -3162,10 +3162,10 @@ function createContainer(): Container {
 					import("@cogni/poly-node-contracts"),
 				]);
 				if (!current()) return;
-				// bug.5218 — control-plane reads use the service pool, never the
-				// single shared read connection that session ledger reads saturate
-				// at kickoff (a stale 5 s fence stops every first batch).
-				const controlStore = createMakerControlStore(serviceDb);
+				const controlStore = createMakerControlStore(
+					serviceDb,
+					getServiceReadDb(),
+				);
 				const experimentExecution = getPaperVenue().experiments;
 				const controlRuntime = startMakerControlRuntime({
 					environment: deployEnvironment,
