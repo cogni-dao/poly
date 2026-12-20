@@ -268,8 +268,11 @@ function closedGroupTimestamp(group: MarketsTableRowGroup): string | null {
 
 export function makeColumns(options?: {
 	showCopyColumns?: boolean | undefined;
+	/** Below 640 px: a narrower Market column so Market and P/L fit a phone. */
+	narrow?: boolean | undefined;
 }): AnyCol[] {
 	const showCopyColumns = options?.showCopyColumns ?? true;
+	const narrow = options?.narrow ?? false;
 	return [
 		col.display({
 			id: "expand",
@@ -313,7 +316,7 @@ export function makeColumns(options?: {
 			header: ({ column }) => (
 				<DataGridColumnHeader column={column} title="Market" visibility />
 			),
-			minSize: 220,
+			minSize: narrow ? 140 : 220,
 			cell: ({ row }) => {
 				const group = row.original;
 				const label = groupLabel(group);
