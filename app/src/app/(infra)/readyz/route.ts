@@ -9,6 +9,7 @@ import { getContainer } from "@/bootstrap/container";
 import { localReadinessPreflight } from "@/bootstrap/local-readiness-preflight";
 import { withRootSpan } from "@/bootstrap/otel";
 import { getEgressGeoblockLatch } from "@/lib/egress-geoblock";
+import { getPaperSidecarReadiness } from "@/lib/paper-sidecar-readiness";
 import { getNodeId } from "@/shared/config";
 import { EnvValidationError, serverEnv } from "@/shared/env";
 import { InfraConnectivityError, RuntimeSecretError } from "@/shared/env/invariants";
@@ -18,6 +19,8 @@ import { buildDeepChecks, deepRuntime } from "./readyz-probes";
 
 export const dynamic = "force-dynamic";
 class EgressGeoblocked extends Error {}
+class PaperSidecarStarting extends Error {}
+const PAPER_SIDECAR_MESSAGE = "The paper sidecar has not answered since boot; deploy qualification would fail";
 const EGRESS_MESSAGE = "Polymarket geoblocks this pod's outbound path; this lease cannot place orders";
 
 export async function GET(request: Request): Promise<NextResponse> {
@@ -44,15 +47,19 @@ export async function GET(request: Request): Promise<NextResponse> {
           if (egress.latched) {
             throw new EgressGeoblocked();
           }
+          // bug.5235: the latch only; the boot probe does the IO.
+          const paper = getPaperSidecarReadiness();
+          if (paper.required && !paper.seen) throw new PaperSidecarStarting();
           localReadinessPreflight();
           try { setBuildInfo(process.env.npm_package_version || "unknown", env.APP_BUILD_SHA || "unknown"); } catch {}
           return { buildSha: env.APP_BUILD_SHA || undefined, version: process.env.npm_package_version || undefined };
         },
         deepChecks: () => buildDeepChecks(ctx, getContainer(), serverEnv()),
         runtime: { ...deepRuntime(ctx), log: (...args: Parameters<ReturnType<typeof deepRuntime>["log"]>) => { try { deepRuntime(ctx).log(...args); } catch {} } },
-        onFailure: (error) => { try { errorCode = error instanceof EgressGeoblocked ? "EGRESS_GEOBLOCKED" : error instanceof EnvValidationError ? "INVALID_ENV" : error instanceof RuntimeSecretError ? "MISSING_RUNTIME_SECRET" : error instanceof InfraConnectivityError ? "INFRA_UNREACHABLE" : "INTERNAL_ERROR"; } catch { errorCode = "INTERNAL_ERROR"; } },
+        onFailure: (error) => { try { errorCode = error instanceof EgressGeoblocked ? "EGRESS_GEOBLOCKED" : error instanceof PaperSidecarStarting ? "PAPER_SIDECAR_STARTING" : error instanceof EnvValidationError ? "INVALID_ENV" : error instanceof RuntimeSecretError ? "MISSING_RUNTIME_SECRET" : error instanceof InfraConnectivityError ? "INFRA_UNREACHABLE" : "INTERNAL_ERROR"; } catch { errorCode = "INTERNAL_ERROR"; } },
         describeError: (error) => {
           if (error instanceof EgressGeoblocked) return { reason: "EGRESS_GEOBLOCKED", message: EGRESS_MESSAGE };
+          if (error instanceof PaperSidecarStarting) return { reason: "PAPER_SIDECAR_STARTING", message: PAPER_SIDECAR_MESSAGE };
           if (error instanceof EnvValidationError) return { reason: error.meta.code, details: error.meta };
           if (error instanceof RuntimeSecretError || error instanceof InfraConnectivityError) return { reason: error.code, message: error.message };
           return { reason: "INTERNAL_ERROR" };
