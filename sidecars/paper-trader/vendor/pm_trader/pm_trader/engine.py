@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from pm_trader.api import PolymarketClient
@@ -759,9 +759,18 @@ class Engine:
             # plus one anonymous sample of each side; trade/limit prices are
             # public market data, not PII.
             if trades:
-                xprod = {"would_match": 0, "side_mismatch": 0, "wrong_price": 0}
+                xprod = {
+                    "would_match": 0, "side_mismatch": 0, "wrong_price": 0,
+                    "crossing_before_placement": 0, "unreadable_placement": 0,
+                }
                 for o in orders:
                     expected_taker = "SELL" if o.side == "buy" else "BUY"
+                    o_ts = self._created_ts(o)
+                    if o_ts is None:
+                        # bug.5182: kept apart so a parse failure never
+                        # reads as the gate blocking a crossing print.
+                        xprod["unreadable_placement"] += len(trades)
+                        continue
                     for t in trades:
                         if t["side"] != expected_taker:
                             xprod["side_mismatch"] += 1
@@ -773,17 +782,23 @@ class Engine:
                         if not crossed:
                             xprod["wrong_price"] += 1
                             continue
+                        # bug.5182: a crossing print the placement gate blocks.
+                        if t["timestamp"] < o_ts:
+                            xprod["crossing_before_placement"] += 1
+                            continue
                         xprod["would_match"] += 1
                 sample_o = min(orders, key=lambda o: o.id)
                 sample_t = trades[0]
                 _log.info(
                     "event=maker_fill_scan_detail token_id=%s "
                     "would_match=%d side_mismatch=%d wrong_price=%d "
+                    "crossing_before_placement=%d unreadable_placement=%d "
                     "sample_order_side=%s sample_order_limit=%.4f "
                     "sample_trade_side=%s sample_trade_price=%.4f "
                     "sample_trade_size=%.4f",
                     token_id,
                     xprod["would_match"], xprod["side_mismatch"], xprod["wrong_price"],
+                    xprod["crossing_before_placement"], xprod["unreadable_placement"],
                     sample_o.side, sample_o.limit_price,
                     sample_t["side"], sample_t["price"], sample_t["size"],
                 )
@@ -800,6 +815,17 @@ class Engine:
                 self._maker_fill_last_scan[token_id] = bounded_advance
                 continue
 
+            # Cogni-poly local patch (bug.5182). The scan cursor is per
+            # token, not per order: it can sit behind a fresh order's
+            # placement (seeded from an older pending order, held at
+            # ``now - LAG`` on empty ticks, or fed a stale Data-API page).
+            # A print can only hit an order that was resting when it
+            # printed, so each order matches only prints at or after its
+            # own ``created_at`` (second precision, inclusive: both sides
+            # are whole seconds). An unparseable ``created_at`` fails
+            # closed for the maker pass; the snapshot pass still runs.
+            placed_ts = {o.id: self._created_ts(o) for o in orders}
+
             # Walk trades oldest-first so newer trades on the same token
             # can still match an order the older trade only partially
             # exhausted. Deterministic intra-tick allocation: trade size is
@@ -809,6 +835,8 @@ class Engine:
             for trade in trades_sorted:
                 t_price = trade["price"]
                 t_side = trade["side"]
+                t_ts = trade["timestamp"]
+                t_size = trade["size"]
                 remaining_trade_size = trade["size"]
 
                 for order in sorted(orders, key=lambda o: o.id):
@@ -816,6 +844,9 @@ class Engine:
                         continue
                     if remaining_trade_size <= 0:
                         break
+                    order_ts = placed_ts[order.id]
+                    if order_ts is None or t_ts < order_ts:
+                        continue
 
                     # Side semantics: taker side opposite of resting limit.
                     # See `api.get_trades_since` docstring.
@@ -876,24 +907,37 @@ class Engine:
                     # accounting are identical in shape.
                     try:
                         if order.side == "buy":
-                            trade = self._execute_limit_buy(
+                            recorded = self._execute_limit_buy(
                                 market, order, fill, fee_rate_bps
                             )
                         else:
-                            trade = self._execute_limit_sell(
+                            recorded = self._execute_limit_sell(
                                 market, order, fill, fee_rate_bps
                             )
                         updated = mark_filled(self.db.conn, order.id)
                         filled_ids.add(order.id)
+                        # bug.5182: one line per trade-print fill, so each
+                        # fill can be checked against the public tape
+                        # (placement <= print <= fill time).
+                        _log.info(
+                            "event=maker_fill_applied order_id=%d token_id=%s "
+                            "side=%s limit=%.4f placed_ts=%.0f print_ts=%.0f "
+                            "print_side=%s print_price=%.4f print_size=%.4f "
+                            "print_size_avail=%.4f fill_shares=%.4f fill_ts=%.3f",
+                            order.id, token_id, order.side, order.limit_price,
+                            placed_ts[order.id], t_ts, t_side, t_price,
+                            t_size, remaining_trade_size, fill.total_shares,
+                            time.time(),
+                        )
                         # bug.5018 — see snapshot pass above; same shape.
                         results.append({
                             "order": _order_to_dict(updated),
                             "action": "filled",
                             "fill": {
-                                "avg_price": trade.avg_price,
-                                "total_shares": trade.shares,
-                                "fee": trade.fee,
-                                "amount_usd": trade.amount_usd,
+                                "avg_price": recorded.avg_price,
+                                "total_shares": recorded.shares,
+                                "fee": recorded.fee,
+                                "amount_usd": recorded.amount_usd,
                             },
                         })
                     except _PERMANENT_ORDER_ERRORS as e:
@@ -922,6 +966,24 @@ class Engine:
         return filled_ids
 
     @staticmethod
+    def _created_ts(order: LimitOrder) -> float | None:
+        """Order ``created_at`` as unix seconds, or ``None`` if unparseable.
+
+        Cogni-poly local patch (bug.5182). SQLite ``datetime('now')`` writes
+        UTC with no offset; a naive value is read as UTC, never host-local.
+        """
+        raw = order.created_at
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except (ValueError, AttributeError, TypeError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+
+    @staticmethod
     def _oldest_pending_created_ts(orders: list[LimitOrder]) -> float:
         """Convert oldest pending order's ``created_at`` to unix seconds.
 
@@ -933,12 +995,8 @@ class Engine:
         """
         oldest: float | None = None
         for o in orders:
-            raw = o.created_at
-            if not raw:
-                continue
-            try:
-                ts = datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
-            except (ValueError, AttributeError):
+            ts = Engine._created_ts(o)
+            if ts is None:
                 continue
             if oldest is None or ts < oldest:
                 oldest = ts

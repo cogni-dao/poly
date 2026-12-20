@@ -11,6 +11,8 @@ responses; no network access required.
 
 from __future__ import annotations
 
+import logging
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -112,6 +114,19 @@ def _mock_api(
         engine.api.get_trades_since = MagicMock(return_value=trades or [])
 
 
+# bug.5182: a print fills only orders placed at or before it. The legacy
+# fixtures print at t~1e6 (1970), so their orders are placed at the epoch.
+_EPOCH = "1970-01-01 00:00:00"
+
+
+def _set_created_at(engine: Engine, order_id: int, created_at: str) -> None:
+    engine.db.conn.execute(
+        "UPDATE limit_orders SET created_at = ? WHERE id = ?",
+        (created_at, order_id),
+    )
+    engine.db.conn.commit()
+
+
 def _make_buy(engine: Engine, *, amount: float, limit: float) -> int:
     """Place a pending BUY order; return its id."""
     order = create_order(
@@ -123,6 +138,7 @@ def _make_buy(engine: Engine, *, amount: float, limit: float) -> int:
         amount=amount,
         limit_price=limit,
     )
+    _set_created_at(engine, order.id, _EPOCH)
     return order.id
 
 
@@ -151,6 +167,7 @@ def _make_sell(engine: Engine, *, shares: float, limit: float) -> int:
         amount=shares,
         limit_price=limit,
     )
+    _set_created_at(engine, order.id, _EPOCH)
     return order.id
 
 
@@ -853,3 +870,223 @@ class TestFeeScheduleLookup:
         self._with_response(engine, {"fd": {"r": "nope"}})
         with pytest.raises(ApiError):
             engine.api.get_fee_schedule("0xdef456")
+
+
+# ---------------------------------------------------------------------------
+# Placement-time gate (bug.5182)
+# ---------------------------------------------------------------------------
+
+# Real public prints on cs2-cw-tyloo-2026-12-18, TYLOO token ...897
+# (Data API v2 /trades, 05:31:30-05:34:49 UTC). The last SELL prints at or
+# below 0.58 land at 05:31:31, 05:32:07 and 05:32:22; none follow until
+# after 05:36. Rows: (timestamp, taker side, price, size).
+_TYLOO_CONDITION = "0x019a61a2f4e706f2a5189288dc77982799000000000000000000000000000000"
+_TYLOO_TOKEN = (
+    "725081159257374558268460399729837874265749214368048311646904041030230736897"
+)
+_TYLOO_PRINTS = [
+    (1797571890, "BUY", 0.539999996, 50.12963),  # 0xf5ebd31860
+    (1797571891, "BUY", 0.5693709011, 643.46),  # 0x181d859385
+    (1797571891, "SELL", 0.5371770335, 71.06),  # 0x26d8287633
+    (1797571891, "BUY", 0.5536723079, 46.525715),  # 0xeb41d0d03e
+    (1797571912, "BUY", 0.58, 5.0),  # 0x885f48e1a0
+    (1797571912, "BUY", 0.58, 5.0),  # 0x4f30f03b76
+    (1797571927, "SELL", 0.5782558356, 643.46),  # 0x1849616808
+    (1797571941, "BUY", 0.59, 5.0),  # 0x4c795a8ce3
+    (1797571942, "SELL", 0.5633014196, 30.29),  # 0xebad3720fd
+    (1797571948, "BUY", 0.5899999957, 25.423729),  # 0x4c26a003bc
+    (1797571962, "BUY", 0.5948364835, 38.733332),  # 0xe3af013018
+    (1797571968, "BUY", 0.58, 5.0),  # 0x2c73a665a9
+    (1797571999, "BUY", 0.5899999977, 48.423729),  # 0x44070eb592
+    (1797572031, "BUY", 0.59, 16.95),  # 0x5508cf880a
+    (1797572064, "BUY", 0.64, 5.0),  # 0xd435d0edfb
+    (1797572068, "BUY", 0.64, 5.0),  # 0x162c3254c3
+    (1797572077, "BUY", 0.64, 5.0),  # 0xc21c5f28be
+    (1797572082, "BUY", 0.6499999869, 22.876922),  # 0xc1a2b3db25
+    (1797572089, "BUY", 0.6499999935, 15.384614),  # 0x8e74947da8
+]
+
+
+def _tyloo_market() -> Market:
+    return Market(
+        condition_id=_TYLOO_CONDITION,
+        slug="cs2-cw-tyloo-2026-12-18",
+        question="Counter-Strike: Chinggis Warriors vs TYLOO (BO1)",
+        description="",
+        outcomes=["Chinggis Warriors", "TYLOO"],
+        outcome_prices=[0.40, 0.60],
+        tokens=[
+            {"token_id": _TYLOO_TOKEN[:-1] + "6", "outcome": "Chinggis Warriors"},
+            {"token_id": _TYLOO_TOKEN, "outcome": "TYLOO"},
+        ],
+        active=True,
+        closed=False,
+        volume=1_000_000.0,
+        liquidity=10_000.0,
+        end_date="2026-12-31",
+        fee_rate_bps=0,
+        tick_size=0.01,
+    )
+
+
+def _tyloo_buy(engine: Engine, *, limit: float, created_at: str) -> int:
+    order = create_order(
+        engine.db.conn,
+        market_slug="cs2-cw-tyloo-2026-12-18",
+        market_condition_id=_TYLOO_CONDITION,
+        outcome="TYLOO",
+        side="buy",
+        amount=round(5 * limit, 2),
+        limit_price=limit,
+    )
+    _set_created_at(engine, order.id, created_at)
+    return order.id
+
+
+def _mock_tyloo_tape(engine: Engine) -> None:
+    """Serve the real prints newer than ``since_ts``, like the client does.
+    Book at placement was 0.59 bid / 0.61 ask, so the snapshot pass
+    cannot fill a 0.57/0.58 bid."""
+
+    def trades_since(*, condition_id, token_id, since_ts):
+        return [
+            _trade(price=p, size=sz, side=side, timestamp=float(ts), asset=token_id)
+            for ts, side, p, sz in _TYLOO_PRINTS
+            if ts > since_ts
+        ]
+
+    _mock_api(
+        engine,
+        market=_tyloo_market(),
+        book=_book(bids=[(0.59, 100.0)], asks=[(0.61, 100.0)]),
+        trades_side_effect=trades_since,
+    )
+
+
+class TestPlacementTimeGate:
+    """bug.5182: preview 2026-12-18, the sidecar filled reference-01 (BUY
+    0.57, placed 05:34:11) and rank1217-u4 (BUY 0.58, placed 05:34:07) from
+    SELL prints 110-160 s older than either order."""
+
+    def test_prints_before_placement_never_fill(
+        self, engine: Engine, caplog: pytest.LogCaptureFixture
+    ):
+        _tyloo_buy(engine, limit=0.58, created_at="2026-12-18 05:34:07")
+        _tyloo_buy(engine, limit=0.57, created_at="2026-12-18 05:34:11")
+        # The per-token cursor sits behind both orders (an older order on
+        # the token, the ``now - LAG`` hold, or a stale page).
+        engine._maker_fill_last_scan[_TYLOO_TOKEN] = 1797571880.0
+        _mock_tyloo_tape(engine)
+
+        with caplog.at_level(logging.INFO, logger="pm_trader.engine"):
+            assert engine.check_orders() == []
+        assert len(engine.get_pending_orders()) == 2
+        # Diagnostic counts only prints that match side and price: the
+        # 05:31:31 (0.537) and 05:32:22 (0.563) SELLs cross both bids, the
+        # 05:32:07 (0.578) SELL crosses only the 0.58 bid.
+        detail = [r.getMessage() for r in caplog.records
+                  if "event=maker_fill_scan_detail" in r.getMessage()]
+        assert len(detail) == 1
+        assert "would_match=0 " in detail[0]
+        assert "crossing_before_placement=5 " in detail[0]
+        assert "unreadable_placement=0 " in detail[0]
+
+    def test_print_after_placement_still_fills(
+        self, engine: Engine, caplog: pytest.LogCaptureFixture
+    ):
+        """Same tape, orders resting from 05:32:00: the 05:32:07 SELL at
+        0.578 fills the 0.58 bid, the 05:32:22 SELL at 0.563 the 0.57 bid."""
+        b58 = _tyloo_buy(engine, limit=0.58, created_at="2026-12-18 05:32:00")
+        b57 = _tyloo_buy(engine, limit=0.57, created_at="2026-12-18 05:32:00")
+        engine._maker_fill_last_scan[_TYLOO_TOKEN] = 1797571880.0
+        _mock_tyloo_tape(engine)
+
+        with caplog.at_level(logging.INFO, logger="pm_trader.engine"):
+            results = engine.check_orders()
+
+        assert [r["order"]["id"] for r in results] == [b58, b57]
+        assert {r["action"] for r in results} == {"filled"}
+        applied = [r.getMessage() for r in caplog.records
+                   if "event=maker_fill_applied" in r.getMessage()]
+        assert len(applied) == 2
+        assert f"order_id={b58} " in applied[0]
+        assert "placed_ts=1797571920 print_ts=1797571927 " in applied[0]
+        assert f"order_id={b57} " in applied[1]
+        assert "placed_ts=1797571920 print_ts=1797571942 " in applied[1]
+        # Full public print size, matchable against the Data API tape.
+        assert "print_size=643.4600 " in applied[0]
+        assert "print_size=30.2900 " in applied[1]
+
+    def test_print_in_placement_second_fills(
+        self, engine: Engine, caplog: pytest.LogCaptureFixture
+    ):
+        """Second precision, inclusive: a print stamped with the order's own
+        created second counts as after placement."""
+        b58 = _tyloo_buy(engine, limit=0.58, created_at="2026-12-18 05:32:07")
+        engine._maker_fill_last_scan[_TYLOO_TOKEN] = 1797571880.0
+        _mock_tyloo_tape(engine)
+
+        with caplog.at_level(logging.INFO, logger="pm_trader.engine"):
+            results = engine.check_orders()
+
+        assert [r["order"]["id"] for r in results] == [b58]
+        # Filled by the 05:32:07 print itself, not the later 05:32:22 one:
+        # a strict (exclusive) gate would fail here.
+        applied = [r.getMessage() for r in caplog.records
+                   if "event=maker_fill_applied" in r.getMessage()]
+        assert "print_ts=1797571927 " in applied[0]
+
+    def test_unparseable_created_at_fails_closed(
+        self, engine: Engine, caplog: pytest.LogCaptureFixture
+    ):
+        b58 = _tyloo_buy(engine, limit=0.58, created_at="not-a-time")
+        engine._maker_fill_last_scan[_TYLOO_TOKEN] = 1797571880.0
+        _mock_tyloo_tape(engine)
+
+        with caplog.at_level(logging.INFO, logger="pm_trader.engine"):
+            assert engine.check_orders() == []
+        detail = [r.getMessage() for r in caplog.records
+                  if "event=maker_fill_scan_detail" in r.getMessage()]
+        # A parse failure is never counted as a blocked crossing print.
+        assert "crossing_before_placement=0 " in detail[0]
+        assert "unreadable_placement=19 " in detail[0]
+        assert [o["id"] for o in engine.get_pending_orders()] == [b58]
+
+    def test_restart_seed_reads_created_at_as_utc(
+        self, engine: Engine, monkeypatch: pytest.MonkeyPatch
+    ):
+        """With no cursor (pod restart), the scan starts at the oldest
+        pending order's created_at, read as UTC on any host clock zone."""
+        monkeypatch.setenv("TZ", "America/Los_Angeles")
+        time.tzset()
+        try:
+            _tyloo_buy(engine, limit=0.58, created_at="2026-12-18 05:32:00")
+            _mock_tyloo_tape(engine)
+
+            engine.check_orders()
+
+            kwargs = engine.api.get_trades_since.call_args.kwargs
+            assert kwargs["since_ts"] == 1797571920.0
+        finally:
+            monkeypatch.delenv("TZ")
+            time.tzset()
+
+    def test_old_order_fills_fresh_order_blocked_by_same_print(
+        self, engine: Engine
+    ):
+        """One print, two resting bids: the order placed before the print
+        fills; the one placed after it does not."""
+        old = _tyloo_buy(engine, limit=0.58, created_at="2026-12-18 05:32:00")
+        _tyloo_buy(engine, limit=0.58, created_at="2026-12-18 05:32:10")
+        # Serve only the 05:32:07 SELL at 0.578.
+        engine._maker_fill_last_scan[_TYLOO_TOKEN] = 1797571926.0
+        _mock_tyloo_tape(engine)
+        engine.api.get_trades_since.side_effect = None
+        engine.api.get_trades_since.return_value = [
+            _trade(price=0.5782558356, size=643.46, side="SELL",
+                   timestamp=1797571927.0, asset=_TYLOO_TOKEN),
+        ]
+
+        results = engine.check_orders()
+
+        assert [r["order"]["id"] for r in results] == [old]

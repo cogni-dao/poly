@@ -19,6 +19,9 @@
  *   - IRREDUCIBLE_INVARIANTS_ALWAYS_PRESENT: invariants + markdown render even
  *     when the hub is unconfigured or empty.
  *   - NO_INTERNAL_BIND_ADDR: origin derived from forwarded headers first.
+ *   - MEMO_SERVES_SESSIONS (task.1791071187): GET serves a process-wide
+ *     stale-while-revalidate memo per origin (`_memo.ts`), so hub read latency
+ *     never reaches session-cognition.sh's 4 s fetch bound.
  * Side-effects: IO (HTTP response, Doltgres reads via container port)
  * Links: https://node-template.cognidao.org/knowledge/knowledge-write-contract
  * @public
@@ -37,7 +40,11 @@ import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { getNodeMission, getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
-import { EVENT_NAMES, logEvent } from "@/shared/observability";
+import {
+	EVENT_NAMES,
+	logEvent,
+	type RequestContext,
+} from "@/shared/observability";
 import {
 	isCognitionEntry,
 	type OrientationEntry,
@@ -45,6 +52,7 @@ import {
 	resolveOrientation,
 	SESSION_BOOTSTRAP_INVARIANTS,
 } from "./_bundle";
+import { cognitionBundleMemo } from "./_memo";
 import {
 	OPEN_WORK_ITEM_STATUSES,
 	parseRoadmapPhases,
@@ -113,65 +121,130 @@ async function readBoundedSlice<T>(
 	}
 }
 
-export const GET = wrapRouteHandlerWithLogging(
-	{
-		routeId: "cognition.bundle",
-		auth: { mode: "required", getSessionUser },
-	},
-	async (ctx, request, sessionUser) => {
-		if (!sessionUser) {
-			return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+// The knowledge Doltgres client is built with postgres.js `max: 5` (the
+// @cogni/knowledge-store buildDoltgresClient default); 3 domain reads leave
+// room for the concurrent orientation, strategy and roadmap reads.
+const DOMAIN_READ_CONCURRENCY = 3;
+
+interface HubScan {
+	readonly skillsIndex: CognitionSkillPointer[];
+	readonly domainPointers: CognitionDomainPointer[];
+	/** A `*-agent-orientation` entry found in the scan, the exact id preferred. */
+	readonly orientationId: string | null;
+}
+
+type HubScanPort = NonNullable<
+	ReturnType<typeof getContainer>["knowledgeStorePort"]
+>;
+
+/**
+ * Map `items` with at most `limit` calls in flight, keeping input order. The
+ * first failure stops new calls and rejects.
+ */
+async function mapBounded<T, R>(
+	items: readonly T[],
+	limit: number,
+	run: (item: T) => Promise<R>,
+): Promise<R[]> {
+	const results = new Array<R>(items.length);
+	let next = 0;
+	let failed = false;
+	const worker = async (): Promise<void> => {
+		while (!failed && next < items.length) {
+			const index = next++;
+			try {
+				results[index] = await run(items[index] as T);
+			} catch (error) {
+				failed = true;
+				throw error;
+			}
 		}
+	};
+	await Promise.all(
+		Array.from({ length: Math.min(limit, items.length) }, () => worker()),
+	);
+	return results;
+}
+
+/**
+ * Index-first hub scan: domain pointers plus skill/guide pointers. Domains read
+ * concurrently (bounded, so the knowledge pool keeps headroom) in domain order.
+ */
+async function scanHub(
+	port: HubScanPort,
+	exactOrientationId: string,
+): Promise<HubScan> {
+	const skillsIndex: CognitionSkillPointer[] = [];
+	const domainPointers: CognitionDomainPointer[] = [];
+	let orientationId: string | null = null;
+	// Suppress empty domains (e.g. a placeholder `nodes` with 0 entries):
+	// a bare count is noise in a precious index.
+	const domains = (await port.listDomainsFull()).filter(
+		(d) => d.entryCount !== 0,
+	);
+	const rowsByDomain = await mapBounded(domains, DOMAIN_READ_CONCURRENCY, (d) =>
+		port.listKnowledge(d.id, { limit: PER_DOMAIN_LIMIT }),
+	);
+	domains.forEach((d, i) => {
+		domainPointers.push({
+			domain: d.id,
+			description: d.description,
+			entryCount: d.entryCount,
+		});
+		for (const r of rowsByDomain[i] ?? []) {
+			if (r.id === exactOrientationId) {
+				orientationId = r.id;
+			} else if (!orientationId && r.id.endsWith("-agent-orientation")) {
+				orientationId = r.id;
+			}
+			if (!isCognitionEntry(r.entryType)) continue;
+			skillsIndex.push({
+				id: r.id,
+				title: r.title,
+				entryType: r.entryType ?? "guide",
+				domain: r.domain,
+			});
+		}
+	});
+	return { skillsIndex, domainPointers, orientationId };
+}
+
+type CognitionBundleResponse = ReturnType<
+	typeof CognitionBundleResponseSchema.parse
+>;
+
+/**
+ * Compose the bundle from live hub and store reads. The memo in GET decides when
+ * this runs; its `cognition.bundle_success` line marks each real compose.
+ */
+async function composeBundle(
+	ctx: RequestContext,
+	origin: string,
+): Promise<CognitionBundleResponse> {
 		const container = getContainer();
-		const origin = publicOrigin(request);
 		const node = container.nodeId;
 		const name = getNodeName();
 		const mission = getNodeMission();
 		const buildSha = serverEnv().APP_BUILD_SHA ?? "unknown";
 		const generatedAt = new Date().toISOString();
 
-		const skillsIndex: CognitionSkillPointer[] = [];
-		const domainPointers: CognitionDomainPointer[] = [];
-		// The current node's orientation entry id, by `<slug>-agent-orientation`
-		// convention — captured during the scan, its excerpt fetched below. A
-		// node-specific entry (`<name>-agent-orientation`) wins over the generic
-		// `cogni-agent-orientation` starter seed every node inherits.
 		const exactOrientationId = `${name}-agent-orientation`;
-		let orientationId: string | null = null;
-
 		// Cognition is delivered live from the hub; the irreducible invariants below
 		// are the only piece that must survive an unconfigured/empty hub.
 		const port = container.knowledgeStorePort;
-		if (port) {
-			const domains = await port.listDomainsFull();
-			for (const d of domains) {
-				// Suppress empty domains (e.g. a placeholder `nodes` with 0 entries):
-				// a bare count is noise in a precious index.
-				if (d.entryCount === 0) continue;
-				domainPointers.push({
-					domain: d.id,
-					description: d.description,
-					entryCount: d.entryCount,
+		// bug.5220: the hub scan and the supplemental snapshot reads run concurrently,
+		// and the per-domain reads run DOMAIN_READ_CONCURRENCY at a time, so the
+		// route answers inside session-cognition.sh's 4 s fetch bound.
+		const scanPromise = port
+			? scanHub(port, exactOrientationId)
+			: Promise.resolve<HubScan>({
+					skillsIndex: [],
+					domainPointers: [],
+					orientationId: null,
 				});
-				const rows = await port.listKnowledge(d.id, {
-					limit: PER_DOMAIN_LIMIT,
-				});
-				for (const r of rows) {
-					if (r.id === exactOrientationId) {
-						orientationId = r.id;
-					} else if (!orientationId && r.id.endsWith("-agent-orientation")) {
-						orientationId = r.id;
-					}
-					if (!isCognitionEntry(r.entryType)) continue;
-					skillsIndex.push({
-						id: r.id,
-						title: r.title,
-						entryType: r.entryType ?? "guide",
-						domain: r.domain,
-					});
-				}
-			}
-		}
+		// Observed below; this keeps a scan failure during the concurrent reads
+		// from surfacing as an unhandled rejection before that await.
+		scanPromise.catch(() => undefined);
 
 		const queueAbort = new AbortController();
 
@@ -180,15 +253,21 @@ export const GET = wrapRouteHandlerWithLogging(
 		// Supplemental Poly context reads run concurrently within a single bounded
 		// budget (inside session-cognition.sh's 4 s fetch timeout).
 		const [
-			orientation,
+			exactOrientation,
 			goals,
 			strategySlice,
 			goalProgressSlice,
 			roadmapSlice,
 			queueSlice,
 		] = await Promise.all([
+			// Exact id only here; the scanned id and the generic seed are the
+			// fallbacks below, in resolveOrientation's order.
 			port
-				? resolveOrientation(port, exactOrientationId, orientationId)
+				? port
+						.getKnowledge(exactOrientationId)
+						.then((entry): OrientationEntry | null =>
+							entry ? { id: entry.id, content: entry.content } : null,
+						)
 				: Promise.resolve<OrientationEntry | null>(null),
 			resolveGoals(port),
 			readBoundedSlice<readonly StrategyRowSummary[]>(async () => {
@@ -249,6 +328,14 @@ export const GET = wrapRouteHandlerWithLogging(
 				() => queueAbort.abort(),
 			),
 		]);
+
+		const { skillsIndex, domainPointers, orientationId } = await scanPromise;
+		// The exact lookup missed: resolve the scanned id, then the generic seed.
+		const orientation =
+			exactOrientation ??
+			(port
+				? await resolveOrientation(port, exactOrientationId, orientationId)
+				: null);
 
 		if (goals.status === "unavailable") {
 			ctx.log.warn({ reason: goals.reason }, "cognition.goals_unavailable");
@@ -315,21 +402,47 @@ export const GET = wrapRouteHandlerWithLogging(
 			"cognition.bundle_success",
 		);
 
-		const response = NextResponse.json(
-			CognitionBundleResponseSchema.parse({
-				node,
-				name,
-				mission,
-				version: "v1",
-				buildSha,
-				generatedAt,
-				toolingInvariants,
-				skillsIndex,
-				domainPointers,
-				recallProtocol,
-				markdown,
-			}),
+		return CognitionBundleResponseSchema.parse({
+			node,
+			name,
+			mission,
+			version: "v1",
+			buildSha,
+			generatedAt,
+			toolingInvariants,
+			skillsIndex,
+			domainPointers,
+			recallProtocol,
+			markdown,
+		});
+}
+
+export const GET = wrapRouteHandlerWithLogging(
+	{
+		routeId: "cognition.bundle",
+		auth: { mode: "required", getSessionUser },
+	},
+	async (ctx, request, sessionUser) => {
+		if (!sessionUser) {
+			return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+		}
+		const origin = publicOrigin(request);
+		// task.1791071187: session starts read a process-wide memo, so hub read
+		// latency never reaches session-cognition.sh's 4 s fetch bound.
+		const { value, served, ageMs } = await cognitionBundleMemo<CognitionBundleResponse>().get(
+			origin,
+			() => composeBundle(ctx, origin),
+			(error) =>
+				ctx.log.warn(
+					{ reason: safeErrorReason(error) },
+					"cognition.memo_refresh_failed",
+				),
 		);
+		ctx.log.info(
+			{ served, ageMs: Number.isFinite(ageMs) ? Math.round(ageMs) : null },
+			"cognition.bundle_served",
+		);
+		const response = NextResponse.json(value);
 		response.headers.set("Cache-Control", CACHE_CONTROL);
 		return response;
 	},
