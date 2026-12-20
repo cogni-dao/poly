@@ -4,7 +4,7 @@
 /**
  * Module: `@instrumentation`
  * Purpose: Next.js instrumentation hook — once-per-process startup orchestration.
- * Scope: Initialize OTel SDK and run preflight checks. Does NOT export SDK instance or run during build.
+ * Scope: Initialize OTel SDK, start the Polymarket response counter (task.1791071155) and run preflight checks. Does NOT export SDK instance or run during build.
  * Invariants:
  *   - OTel init happens ONLY in this file (not container module-load)
  *   - Must await sdk.start() and hard-fail in non-dev if startup fails
@@ -128,6 +128,23 @@ export async function register(): Promise<void> {
   // biome-ignore lint/style/noProcessEnv: NEXT_RUNTIME is set by Next.js, no config file
   if (process.env.NEXT_RUNTIME !== "nodejs") {
     return;
+  }
+
+  // task.1791071155: count every Polymarket response before the first call (the egress probe
+  // below, the container's jobs). Fail-soft: a telemetry failure never stops boot; the
+  // calculator reads unavailable when the series is absent.
+  try {
+    const { startPolymarketHttpDiagnostics } = await import(
+      "./shared/observability/server/polymarket-http-diagnostics"
+    );
+    startPolymarketHttpDiagnostics();
+  } catch {
+    try {
+      makeBootLogger().warn(
+        { errorCode: "POLYMARKET_HTTP_DIAGNOSTICS_FAILED", phase: "initialization" },
+        "polymarket http diagnostics not started",
+      );
+    } catch {}
   }
 
   let qualification: Promise<void> | undefined;

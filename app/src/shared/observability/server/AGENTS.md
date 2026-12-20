@@ -46,11 +46,13 @@ Server-side logging and metrics utilities. Pino logging with sync mode; Promethe
   - `httpRequestsTotal`, `httpRequestDurationMs` - HTTP metrics
   - `aiChatStreamDurationMs`, `aiLlmCallDurationMs`, `aiLlmTokensTotal`, `aiLlmCostUsdTotal`, `aiLlmErrorsTotal` - AI metrics
   - `appBuildInfo` - Build info Gauge (`version`, `commit_sha` labels)
+  - `polyPolymarketHttpResponsesTotal` - Polymarket responses Counter (`api`, `status_class`; closed sets, zeroed at boot)
+  - `startPolymarketHttpDiagnostics(options?)` (`polymarket-http-diagnostics.ts`) - Process-level diagnostics_channel subscriber feeding that counter; started once from `instrumentation.node.ts`
   - `setBuildInfo(version, commitSha)` - Set build info at runtime
   - `statusBucket(status)`, `classifyLlmError(error)` - Metric helpers
   - `LlmErrorCode` - Error code type
 - **Env/Config keys:** `PINO_LOG_LEVEL`, `NODE_ENV`, `SERVICE_NAME`, `VITEST`, `APP_BUILD_SHA`; lease log push (bug.5127, operator-injected only): `LOKI_PUSH_URL` (gate), `LOKI_PUSH_USER`, `LOKI_PUSH_PASSWORD`, `LOKI_PUSH_SOURCE`, `NODE_NAME`, `DEPLOY_ENVIRONMENT`, `COGNI_NODE_ID`
-- **Files considered API:** `index.ts`, `logger.ts`, `logEvent.ts`, `helpers.ts`, `metrics.ts`, `loki-push-stream.ts`
+- **Files considered API:** `index.ts`, `logger.ts`, `logEvent.ts`, `helpers.ts`, `metrics.ts`, `loki-push-stream.ts`, `polymarket-http-diagnostics.ts`
 
 ## Ports
 
