@@ -1,0 +1,75 @@
+## permarket.py prod (window 2026-12-06 00:29Z to 12-20 00:29Z)
+== prod  markets=309 events=216
+all        n=  309 cost=       3229 net=      -60 dollarROI= -1.87% eqROI= -3.21% sd/mkt(eq)=  81.1% sd/mkt(dw)=  41.2%
+   dollar N=100: mean  -1.81% P(>0)   33% 90%band [ -8.98,  5.43] | N=1000: mean  -1.90% P(>0)    8% 90%band [ -4.05,  0.30]
+   equal  N=100: mean  -2.97% P(>0)   35% 90%band [-16.60, 11.66] | N=1000: mean  -3.22% P(>0)   11% 90%band [ -7.58,  1.21]
+moneyline  n=  191 cost=       2144 net=       18 dollarROI=  0.82% eqROI=  3.68% sd/mkt(eq)=  78.8% sd/mkt(dw)=  38.0%
+   dollar N=100: mean   0.73% P(>0)   58% 90%band [ -5.75,  7.14] | N=1000: mean   0.82% P(>0)   75% 90%band [ -1.21,  2.87]
+   equal  N=100: mean   3.59% P(>0)   67% 90%band [ -9.09, 16.89] | N=1000: mean   3.70% P(>0)   93% 90%band [ -0.38,  7.83]
+two-sided  n=  155 cost=       2705 net=        6 dollarROI=  0.24% eqROI=  0.17% sd/mkt(eq)=  38.7% sd/mkt(dw)=  30.2%
+   dollar N=100: mean   0.23% P(>0)   53% 90%band [ -4.62,  5.21] | N=1000: mean   0.21% P(>0)   58% 90%band [ -1.34,  1.76]
+   equal  N=100: mean   0.21% P(>0)   49% 90%band [ -5.51,  7.05] | N=1000: mean   0.14% P(>0)   53% 90%band [ -1.81,  2.21]
+one-sided  n=  154 cost=        525 net=      -67 dollarROI=-12.75% eqROI= -6.61% sd/mkt(eq)= 108.2% sd/mkt(dw)=  85.1%
+   dollar N=100: mean -12.49% P(>0)    8% 90%band [-27.11,  2.11] | N=1000: mean -12.73% P(>0)    0% 90%band [-17.40, -8.01]
+   equal  N=100: mean  -6.39% P(>0)   27% 90%band [-24.14, 11.54] | N=1000: mean  -6.49% P(>0)    3% 90%band [-12.18, -0.73]
+
+## permarket.py rn1 (same window)
+== rn1  markets=12743 events=2660
+all        n=12743 cost=   14430953 net=  -115424 dollarROI= -0.80% eqROI=  4.41% sd/mkt(eq)= 931.0% sd/mkt(dw)= 119.8%
+   dollar N=100: mean  -0.56% P(>0)   48% 90%band [-22.41, 20.78] | N=1000: mean  -0.89% P(>0)   42% 90%band [ -7.66,  5.88]
+   equal  N=100: mean   4.39% P(>0)   32% 90%band [-30.18, 38.15] | N=1000: mean   4.93% P(>0)   35% 90%band [-15.15, 92.65]
+moneyline  n= 2057 cost=    7143845 net=    59510 dollarROI=  0.83% eqROI=  2.61% sd/mkt(eq)= 450.0% sd/mkt(dw)=  75.7%
+   dollar N=100: mean   1.13% P(>0)   57% 90%band [-12.43, 14.18] | N=1000: mean   0.90% P(>0)   65% 90%band [ -3.06,  4.77]
+   equal  N=100: mean   1.80% P(>0)   24% 90%band [-28.37,123.94] | N=1000: mean   2.40% P(>0)   53% 90%band [-15.38, 30.35]
+two-sided  n= 4437 cost=   11208068 net=    21081 dollarROI=  0.19% eqROI=  3.11% sd/mkt(eq)=  85.3% sd/mkt(dw)=  82.6%
+   dollar N=100: mean   0.20% P(>0)   52% 90%band [-14.84, 15.00] | N=1000: mean   0.21% P(>0)   54% 90%band [ -4.33,  4.49]
+   equal  N=100: mean   3.62% P(>0)   62% 90%band [-11.38, 20.77] | N=1000: mean   3.19% P(>0)   84% 90%band [ -2.02,  8.26]
+one-sided  n= 8306 cost=    3222884 net=  -136505 dollarROI= -4.24% eqROI=  5.10% sd/mkt(eq)=1151.5% sd/mkt(dw)= 183.8%
+   dollar N=100: mean  -4.36% P(>0)   40% 90%band [-34.51, 27.53] | N=1000: mean  -4.16% P(>0)   25% 90%band [-14.21,  5.96]
+   equal  N=100: mean   8.78% P(>0)   27% 90%band [-39.62,101.19] | N=1000: mean   5.41% P(>0)   33% 90%band [-20.84, 94.96]
+
+## rn1windows.py (Data API /v2/user-pnl interval=all, read 2026-12-20 01:20Z)
+last point 2026-12-20
+14d: economic -38,981 (-2,784/day, -0.30% of volume); position -87,016 (-0.66%); payments 48,034; volume 13,086,409 (934,743/day); trades 72,630
+30d: economic -324,802 (-10,827/day, -0.78% of volume); position -474,335 (-1.13%); payments 149,533; volume 41,809,723 (1,393,657/day); trades 229,868
+90d: economic 1,040,127 (11,557/day, 0.62% of volume); position 383,806 (0.23%); payments 656,321; volume 168,915,589 (1,876,840/day); trades 730,395
+180d: economic 5,000,921 (27,783/day, 1.17% of volume); position 3,281,024 (0.76%); payments 1,719,897; volume 428,989,041 (2,383,272/day); trades 1,948,786
+90d daily economic: mean 11,557 sd 57,824 losing days 40 t 1.90
+180d daily economic: mean 27,783 sd 76,798 losing days 68 t 4.85
+
+## rows.py (index table model; row 1 r = +0.5%)
+ 1 maker        plan   0.5% σ  40% P0.25 fail  -1.9% E  -1.30% | works: P>0 100= 55% 1000= 65% N95=   17319 | overall P>0 100= 38% 1000= 21%
+ 2 copy-maker   plan   0.2% σ  40% P0.30 fail  -2.0% E  -1.34% | works: P>0 100= 52% 1000= 56% N95=  108241 | overall P>0 100= 37% 1000= 21%
+ 3 sharp-line   plan   2.0% σ 100% P0.50 fail  -1.5% E   0.25% | works: P>0 100= 58% 1000= 74% N95=    6765 | overall P>0 100= 51% 1000= 53%
+ 4 struct-arb   plan   1.5% σ   3% P0.90 fail  -0.5% E   1.30% | works: P>0 100=100% 1000=100% N95=      11 | overall P>0 100= 90% 1000= 90%
+ 5 late-settle  plan   0.8% σ   5% P0.40 fail   0.0% E   0.32% | works: P>0 100= 95% 1000=100% N95=     106 | overall P>0 100= 38% 1000= 40%
+ 6 latency      plan   3.0% σ  30% P0.90 fail  -1.5% E   2.55% | works: P>0 100= 84% 1000=100% N95=     271 | overall P>0 100= 79% 1000= 90%
+ 7 rewards      plan   0.5% σ  10% P0.90 fail  -1.0% E   0.35% | works: P>0 100= 69% 1000= 94% N95=    1082 | overall P>0 100= 64% 1000= 85%
+ 8 rules        plan   5.0% σ 100% P0.60 fail  -1.5% E   2.40% | works: P>0 100= 69% 1000= 94% N95=    1082 | overall P>0 100= 59% 1000= 69%
+ 9 fav-carry    plan   1.5% σ  25% P0.60 fail  -0.5% E   0.70% | works: P>0 100= 73% 1000= 97% N95=     752 | overall P>0 100= 60% 1000= 69%
+10 weather      plan   3.0% σ 100% P0.50 fail  -1.5% E   0.75% | works: P>0 100= 62% 1000= 83% N95=    3007 | overall P>0 100= 53% 1000= 57%
+11 flow         plan   1.0% σ 100% P0.40 fail  -1.5% E  -0.50% | works: P>0 100= 54% 1000= 62% N95=   27060 | overall P>0 100= 48% 1000= 44%
+12 news         plan   3.0% σ 100% P0.50 fail  -1.5% E   0.75% | works: P>0 100= 62% 1000= 83% N95=    3007 | overall P>0 100= 53% 1000= 57%
+13 fade         plan   1.5% σ  80% P0.40 fail  -1.5% E  -0.30% | works: P>0 100= 57% 1000= 72% N95=    7697 | overall P>0 100= 49% 1000= 46%
+14 late-lead    plan   0.5% σ  20% P0.40 fail  -1.0% E  -0.40% | works: P>0 100= 60% 1000= 79% N95=    4330 | overall P>0 100= 42% 1000= 35%
+15 consistency  plan   1.0% σ  20% P0.60 fail  -0.5% E   0.40% | works: P>0 100= 69% 1000= 94% N95=    1082 | overall P>0 100= 58% 1000= 65%
+16 longtail-mm  plan   1.0% σ  80% P0.60 fail  -2.0% E  -0.20% | works: P>0 100= 55% 1000= 65% N95=   17319 | overall P>0 100= 49% 1000= 48%
+17 negrisk      plan   1.0% σ  30% P0.60 fail  -1.0% E   0.20% | works: P>0 100= 63% 1000= 85% N95=    2435 | overall P>0 100= 53% 1000= 57%
+18 xvenue       plan   1.5% σ   5% P0.70 fail  -0.5% E   0.90% | works: P>0 100=100% 1000=100% N95=      30 | overall P>0 100= 75% 1000= 70%
+
+## horizons.py (taker tapes 2026-12-05..19, maker BUY at every print, 0-75 min after start, price 0.20-0.80, 5-share cap)
+markets 1532 events 1003
+r60     mean  -0.09%  sd/mkt   2.1%  95%CI [ -0.19,  0.02]
+r300    mean  -0.17%  sd/mkt   5.7%  95%CI [ -0.47,  0.12]
+r900    mean  -0.23%  sd/mkt  10.1%  95%CI [ -0.72,  0.28]
+r1800   mean  -0.40%  sd/mkt  16.0%  95%CI [ -1.16,  0.37]
+r3600   mean  -1.11%  sd/mkt  24.6%  95%CI [ -2.35,  0.11]
+r7200   mean  -2.21%  sd/mkt  36.5%  95%CI [ -4.11, -0.37]
+r10800  mean  -2.33%  sd/mkt  37.6%  95%CI [ -4.22, -0.35]
+ret     mean  -2.66%  sd/mkt  38.5%  95%CI [ -4.71, -0.73]
+## pull sizes
+prod fills 1370 rn1 fills 83263 rn1 conditions 13319
+
+## split-half by event hash (horizons rows)
+half 0 n 790 r60 -0.04% r300 -0.18% r1800 -0.64% r3600 -1.03% r7200 -1.74% ret -2.32%
+half 1 n 742 r60 -0.14% r300 -0.16% r1800 -0.15% r3600 -1.20% r7200 -2.71% ret -3.03%
