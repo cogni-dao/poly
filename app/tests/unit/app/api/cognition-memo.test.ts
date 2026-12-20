@@ -18,6 +18,7 @@ function setup() {
 	const memo = createBundleMemo<string>({
 		freshMs: 30_000,
 		staleMs: 300_000,
+		maxKeys: 2,
 		now: () => t,
 	});
 	return {
@@ -106,5 +107,15 @@ describe("createBundleMemo", () => {
 			value: "B",
 			served: "miss",
 		});
+	});
+
+	it("holds at most maxKeys origins, evicting the oldest", async () => {
+		const { memo } = setup();
+		await memo.get("a", () => Promise.resolve("A"));
+		await memo.get("b", () => Promise.resolve("B"));
+		await memo.get("c", () => Promise.resolve("C"));
+		const recomputeA = vi.fn().mockResolvedValue("A2");
+		expect(await memo.get("a", recomputeA)).toMatchObject({ value: "A2", served: "miss" });
+		expect(await memo.get("c", vi.fn())).toMatchObject({ value: "C", served: "fresh" });
 	});
 });

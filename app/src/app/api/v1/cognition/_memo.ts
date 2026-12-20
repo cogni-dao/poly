@@ -15,6 +15,8 @@
  *   - SINGLE_FLIGHT: concurrent misses and refreshes for one origin share one compute.
  *   - LAST_GOOD_ON_FAILURE: a failed compute serves the last good entry when one
  *     exists; with none it rejects, as the route did before this memo.
+ *   - BOUNDED_KEYS: at most `maxKeys` origins are held; storing a new one evicts the
+ *     oldest, so client-sent forwarded hosts cannot grow the heap.
  * Side-effects: global (one memo map per process via processSingleton)
  * Links: https://poly.cognidao.org/knowledge/poly-cognition-expert, work/items/task.1791071187
  * @internal
@@ -24,6 +26,7 @@ import { processSingleton } from "@/shared/util/process-singleton";
 
 export const COGNITION_MEMO_FRESH_MS = 30_000;
 export const COGNITION_MEMO_STALE_MS = 300_000;
+export const COGNITION_MEMO_MAX_KEYS = 8;
 
 export type MemoServe = "fresh" | "stale" | "miss" | "last_good";
 
@@ -43,6 +46,7 @@ export interface BundleMemo<T> {
 export function createBundleMemo<T>(options: {
 	freshMs: number;
 	staleMs: number;
+	maxKeys: number;
 	now?: () => number;
 }): BundleMemo<T> {
 	const now = options.now ?? Date.now;
@@ -54,7 +58,13 @@ export function createBundleMemo<T>(options: {
 		if (existing) return existing;
 		const flight = compute()
 			.then((value) => {
+				entries.delete(key);
 				entries.set(key, { value, at: now() });
+				while (entries.size > options.maxKeys) {
+					const oldest = entries.keys().next().value;
+					if (oldest === undefined) break;
+					entries.delete(oldest);
+				}
 				return value;
 			})
 			.finally(() => {
@@ -94,6 +104,7 @@ export function cognitionBundleMemo<T>(): BundleMemo<T> {
 		createBundleMemo<T>({
 			freshMs: COGNITION_MEMO_FRESH_MS,
 			staleMs: COGNITION_MEMO_STALE_MS,
+			maxKeys: COGNITION_MEMO_MAX_KEYS,
 		}),
 	);
 }
