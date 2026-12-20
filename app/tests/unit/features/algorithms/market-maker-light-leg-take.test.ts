@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Falsifiers for rule set 1.1.0's light-leg take (task.1791071183,
+ * Falsifiers for the light-leg take (task.1791071183,
  * maker-light-leg-take): band trigger, NEVER_OPEN, ONE_TAKE_IN_FLIGHT,
  * FACTS_GATED, FILLABLE_SIZE, CANCEL_THEN_TAKE, HEDGE_CAP and ABSENT_IS_OLD.
  */
@@ -88,7 +88,7 @@ function input(
 	};
 }
 
-describe("maker 1.1.0 light-leg take", () => {
+describe("maker light-leg take", () => {
 	it("ABSENT_IS_OLD: without the band the plan carries no take and equals the quote plan", () => {
 		const result = planTwoSidedQuotes(input(40, 0), V1);
 		expect(result.takes).toEqual([]);

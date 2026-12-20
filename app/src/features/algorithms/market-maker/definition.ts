@@ -54,7 +54,7 @@ export const MarketMakerConfigSchema = z
 		maxUnhedgedCostUsd: z.number().positive().optional(),
 		maxHedgePairSum: z.number().gt(0).lt(2).optional(),
 		skewSharesPerTick: z.number().gt(0).lte(1000).optional(),
-		// Rule set 1.1.0 light-leg take band (task.1791071183); absent = no take.
+		// Light-leg take band (task.1791071183); absent = no take.
 		takerHedgeBandShares: z.number().min(0).max(10_000).optional(),
 	})
 	.strict()

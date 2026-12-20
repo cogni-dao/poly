@@ -3,7 +3,7 @@
 
 /**
  * Module: `@features/algorithms/market-maker/planner/light-leg-take`
- * Purpose: Rule set 1.1.0's one added rule (task.1791071183): when a market's
+ * Purpose: The light-leg take rule (task.1791071183): when a market's
  *   unmatched shares exceed `config.takerHedgeBandShares`, plan one taker BUY
  *   of the light leg, at its best ask, down to the band.
  * Scope: Pure. Facts and config in, zero or one take out. No I/O.
@@ -55,7 +55,7 @@ function finiteNonNegative(value: unknown): value is number {
 }
 
 /**
- * The 1.1.0 light-leg take for one market, or none. `plan` is the quote plan
+ * The light-leg take for one market, or none. `plan` is the quote plan
  * for the same input and config: a blocked plan or a facts-gate refusal means
  * the facts the take needs are missing, stale or forbid trading.
  */

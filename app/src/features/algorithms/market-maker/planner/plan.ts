@@ -14,7 +14,7 @@
  * Invariants:
  *   - BUY_ONLY_POST_ONLY — output is zero to two post-only BUY quotes plus
  *     cancel directives for owned orders. Never SELL. The only taker output
- *     is the 1.1.0 light-leg take (`takes`, `light-leg-take.ts`), planned only
+ *     is the light-leg take (`takes`, `light-leg-take.ts`), planned only
  *     when `takerHedgeBandShares` is set.
  *   - PAIR_NEVER_ABOVE_PAIR_SUM — bidA + bidB <= pairSum after tick rounding,
  *     else `pair_too_dear`.
@@ -263,7 +263,7 @@ export interface MarketMakerAccountFacts {
 	/** Most recent fill timestamp (ms) per tokenId, for `v1` filled-leg pause. */
 	readonly lastFillAtByToken?: Readonly<Record<string, number>> | undefined;
 	/**
-	 * 1.1.0 light-leg take (task.1791071183): true from the take's pending row
+	 * Light-leg take (task.1791071183): true from the take's pending row
 	 * until its ledger row is terminal and an account read that started after
 	 * that write has landed. Never cleared by time. Absent reads as false.
 	 */
@@ -337,7 +337,7 @@ export interface MarketMakerConfig {
 	 */
 	readonly skewSharesPerTick?: number | undefined;
 	/**
-	 * Rule set 1.1.0 light-leg take (`>= 0`, task.1791071183): unmatched shares
+	 * Light-leg take (`>= 0`, task.1791071183): unmatched shares
 	 * above this band plan one taker BUY of the light leg down to the band.
 	 * Absent: no take (v1.0.0). See `planner/light-leg-take.ts`.
 	 */
@@ -371,7 +371,7 @@ export interface MarketMakerQuote {
 }
 
 /**
- * One fill-or-kill taker BUY of the light leg at its best ask (1.1.0). The
+ * One fill-or-kill taker BUY of the light leg at its best ask. The
  * runtime sends it with the taker opt-in; it never rests.
  */
 export interface MarketMakerTake {
@@ -427,7 +427,7 @@ export interface MarketMakerPlan {
 	/** New BUY quotes to place, after the cancels. */
 	readonly intents: readonly MarketMakerQuote[];
 	readonly cancels: readonly MarketMakerCancel[];
-	/** 1.1.0 light-leg takes: at most one; empty unless `takerHedgeBandShares` is set. */
+	/** Light-leg takes: at most one; empty unless `takerHedgeBandShares` is set. */
 	readonly takes: readonly MarketMakerTake[];
 	readonly diagnostics: MarketMakerDiagnostics;
 }
@@ -1325,7 +1325,7 @@ function settledViolatesCapsV1(
 
 /** Pure `poly.market-maker.two-sided` planner (`v0` / `v1`). The runtime supplies `nowMs` and every fact. */
 /**
- * The quote plan plus the 1.1.0 light-leg take (`planner/light-leg-take.ts`).
+ * The quote plan plus the light-leg take (`planner/light-leg-take.ts`).
  * With `takerHedgeBandShares` absent, `takes` is empty and the rest of the
  * plan is exactly the quote plan.
  */
