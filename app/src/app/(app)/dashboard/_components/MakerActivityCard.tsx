@@ -359,17 +359,24 @@ export function MakerActivityCard({
 							<TableBody>
 								{rows.map((r) => (
 									<TableRow key={r.attempt_id}>
-										<TableCell className="max-w-40 truncate text-sm sm:max-w-80">
-											<span>{attemptMarketLabel(r)}</span>
+										<TableCell className="max-w-40 whitespace-normal text-sm sm:max-w-80 sm:truncate sm:whitespace-nowrap">
+											<span className="block truncate sm:inline">
+												{attemptMarketLabel(r)}
+											</span>
 											{r.outcome_label ? (
-												<span className="ml-2 text-muted-foreground text-xs">
+												<span className="ml-2 hidden text-muted-foreground text-xs sm:inline">
 													{r.outcome_label}
 												</span>
 											) : null}
 											{/* MOBILE_FIRST (poly-frontend-expert): below sm the tape
-											    stacks Outcome and When under the market; Detail stays
-											    visible and wraps (bug.5146). */}
-											<span className="mt-0.5 flex gap-2 text-xs sm:hidden">
+											    stacks Outcome and When under the market and the line
+											    wraps, never clips; Detail stays visible (bug.5146). */}
+											<span className="mt-0.5 flex flex-wrap gap-x-2 text-xs sm:hidden">
+												{r.outcome_label ? (
+													<span className="text-muted-foreground">
+														{r.outcome_label}
+													</span>
+												) : null}
 												<span className={outcomeClass(r)}>{outcomeLabel(r)}</span>
 												<time
 													dateTime={r.decided_at}
