@@ -1706,6 +1706,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				trigger,
 				ownOrders: candidates,
 				ownFills: [...fills.values()],
+				// The frame plan must see the same take facts as the evaluation,
+				// or a paused or unresolved take re-plans cancel-all every frame.
+				takeUnresolved: takeUnresolved(),
+				...(lastTakeNoFillAtMs !== undefined ? { lastTakeNoFillAtMs } : {}),
 			});
 		} catch (error) {
 			log.warn(
@@ -3148,7 +3152,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		tracking.outcome =
 			decision.status === "blocked"
 				? "blocked"
-				: decision.orders.length === 0
+				: decision.orders.length === 0 && (decision.takes?.length ?? 0) === 0
 					? "no_action"
 					: "completed";
 		// STOP_WINS — a stop that lands during any await of an evaluation ends it
@@ -3254,6 +3258,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 		const plannedTake = decision.takes?.[0];
 		if (plannedTake !== undefined) {
+			// The first-batch gate holds takes too: no take until the first quote
+			// batch is accepted (or there is no first-batch gate).
+			if (deps.initialBatch && firstBatch !== "accepted") {
+				setState(owned.length > 0 ? "resting" : "ready", {
+					reason: "take_waits_first_batch",
+				});
+				return;
+			}
 			await sendTake(plannedTake, decision, timing);
 			setState(owned.length > 0 ? "resting" : "ready", {
 				reason: decision.reason,

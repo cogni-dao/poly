@@ -3673,5 +3673,58 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			expect(takeAt).toBeGreaterThan(cancelAt);
 			await h.session.stop();
 		});
+		it("frame cancels see the take facts (no cancel-all churn during the retry pause)", async () => {
+			const frames: QuoteFrameInput[] = [];
+			let calls = 0;
+			const h = harness({
+				takeResult: () =>
+					Object.assign(new Error("fok"), {
+						details: { error_code: "fok_no_match" },
+					}),
+				refreshAccount: async () => {},
+				frameCancels: (input) => {
+					frames.push(input);
+					return null;
+				},
+				decide: () => {
+					calls += 1;
+					return calls === 1
+						? decision({
+								signature: "take",
+								reason: "light_leg_take",
+								quoting: false,
+								takes: [TAKE],
+							})
+						: decision({ signature: `q-${calls}`, orders: [quote(A, 0.46)] });
+				},
+			});
+			h.fireTimer();
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			const last = frames.at(-1);
+			expect(last?.lastTakeNoFillAtMs).toBeTypeOf("number");
+			expect(last).toHaveProperty("takeUnresolved");
+			await h.session.stop();
+		});
+
+		it("holds a take behind the first-batch gate", async () => {
+			const h = harness({
+				takeResult: filled,
+				initialBatch: { allowsDispatch: () => true },
+				decide: () =>
+					decision({
+						signature: "take",
+						reason: "light_leg_take",
+						quoting: false,
+						takes: [TAKE],
+					}),
+			});
+			await h.session.idle();
+			expect(h.log.some((line) => line.startsWith("take:"))).toBe(false);
+			await h.session.stop();
+		});
 	});
 });

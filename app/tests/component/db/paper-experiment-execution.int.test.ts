@@ -476,6 +476,36 @@ describe("preview paper execution boundary against PostgreSQL and recording pape
 		expect(f.wire).toHaveLength(0);
 	});
 
+	it.each([
+		{ label: "a venue-killed take", proven: true, eligible: 1 },
+		{ label: "an unproven take error", proven: false, eligible: 0 },
+	])(
+		"treats $label as safe only with a fok_no_match proof (task.1791071183)",
+		async ({ proven, eligible }) => {
+			const f = await fixture("continuous");
+			const take = await f.pending(5, {
+				placement: "market_fok",
+				orderType: "FOK",
+				quote_level: undefined,
+			});
+			const proof = proven
+				? {
+						non_execution_proof: {
+							source: "venue_explicit_rejection",
+							reason: "fok_no_match",
+							observed_at: new Date().toISOString(),
+						},
+					}
+				: {};
+			await f.db.execute(
+				sql`update poly_copy_trade_fills set status='error', attributes=attributes || ${JSON.stringify({ preview_dispatch_reserved: true, ...proof })}::jsonb where client_order_id=${take.client_order_id}`,
+			);
+			expect(
+				await f.experiments.checkControls([await f.control()]),
+			).toHaveLength(eligible);
+		},
+	);
+
 	it("rechecks revoked authority after slow preflight, without a shared DB transaction or native POST", async () => {
 		const f = await fixture("continuous");
 		let enter!: () => void, release!: () => void;
