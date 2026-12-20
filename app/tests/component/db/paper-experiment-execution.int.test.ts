@@ -458,6 +458,24 @@ describe("preview paper execution boundary against PostgreSQL and recording pape
 		},
 	);
 
+	it("refuses a light-leg take when the enrolled config sets no take band (task.1791071183)", async () => {
+		const f = await fixture("continuous");
+		const executor = await f.factory().getPolyTradeExecutorFor(f.account);
+		await expect(
+			executor.placeIntent(
+				await f.pending(5, {
+					placement: "market_fok",
+					orderType: "FOK",
+					quote_level: undefined,
+					allow_taker: true,
+					light_leg_take: true,
+				}),
+				() => true,
+			),
+		).rejects.toThrow("preview_paper_market_denied");
+		expect(f.wire).toHaveLength(0);
+	});
+
 	it("rechecks revoked authority after slow preflight, without a shared DB transaction or native POST", async () => {
 		const f = await fixture("continuous");
 		let enter!: () => void, release!: () => void;

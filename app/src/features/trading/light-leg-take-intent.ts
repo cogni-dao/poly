@@ -40,7 +40,7 @@ export function lightLegTakeIntent(args: {
 	readonly conditionId: string;
 	readonly clientOrderId: string;
 	readonly take: QuoteTakeIntent;
-	readonly lineage: Readonly<Record<string, unknown>>;
+	readonly lineage: object;
 }): OrderIntent {
 	return {
 		provider: "polymarket",

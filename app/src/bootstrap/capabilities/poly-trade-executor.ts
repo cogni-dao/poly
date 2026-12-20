@@ -1361,6 +1361,13 @@ async function buildPaperOnlyExecutor(
 				!(
 					error instanceof Error &&
 					error.message === "preview_paper_action_reserved"
+				) &&
+				// A killed light-leg take is a known no-fill, not a safety event
+				// (task.1791071183, maker-light-leg-take).
+				!(
+					intent.attributes?.light_leg_take === true &&
+					(error as { details?: { error_code?: unknown } } | null)?.details
+						?.error_code === "fok_no_match"
 				)
 			)
 				await paperVenue.experiments

@@ -2756,7 +2756,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (
 			take.uncertain ||
 			take.terminalAtMs === null ||
-			landedReadStartedAtMs < take.terminalAtMs
+			// A read must start strictly after the terminal write to contain it.
+			landedReadStartedAtMs <= take.terminalAtMs
 		) {
 			return true;
 		}

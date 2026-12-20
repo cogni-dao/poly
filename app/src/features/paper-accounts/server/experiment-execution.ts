@@ -330,20 +330,31 @@ export function createPreviewPaperExperimentExecution(deps: {
 				const row = await read(tx, account);
 				if (!row) return null;
 				const revision = intent.attributes?.preview_control_revision;
+				// Light-leg take (task.1791071183, maker-light-leg-take): one exact
+				// fill-or-kill shape, admitted only when the enrolled config sets
+				// the band (checked below). Every other intent must be a level-0 quote.
+				const attrs = intent.attributes;
+				const take =
+					authority.makerOnly === false &&
+					attrs?.light_leg_take === true &&
+					attrs.placement === "market_fok" &&
+					attrs.orderType === "FOK" &&
+					attrs.quote_level === undefined;
+				const quote =
+					authority.makerOnly === true &&
+					attrs?.placement === "limit" &&
+					attrs.quote_level === "0" &&
+					attrs.orderType === "GTC";
 				if (
 					!valid(row) ||
 					!row.grant_valid ||
 					!Number.isInteger(revision) ||
 					intent.side !== "BUY" ||
 					intent.provider !== "polymarket" ||
-					intent.attributes?.placement !== "limit" ||
-					intent.attributes.quote_level !== "0" ||
-					intent.attributes.orderType !== "GTC" ||
-					typeof intent.attributes.token_id !== "string" ||
-					intent.attributes.token_id.trim().length === 0 ||
-					(intent.attributes.asset !== undefined &&
-						intent.attributes.asset !== intent.attributes.token_id) ||
-					authority.makerOnly !== true ||
+					!(take || quote) ||
+					typeof attrs?.token_id !== "string" ||
+					attrs.token_id.trim().length === 0 ||
+					(attrs.asset !== undefined && attrs.asset !== attrs.token_id) ||
 					!Number.isFinite(intent.size_usdc) ||
 					intent.size_usdc <= 0 ||
 					intent.size_usdc > 8
@@ -378,6 +389,7 @@ export function createPreviewPaperExperimentExecution(deps: {
 					!policy.success ||
 					policy.data.market.kind !== "condition" ||
 					policy.data.maxMarkets !== 1 ||
+					(take && policy.data.config.takerHedgeBandShares === undefined) ||
 					policy.data.market.conditionId !== intent.attributes?.condition_id ||
 					intent.size_usdc >
 						Number(
@@ -387,7 +399,7 @@ export function createPreviewPaperExperimentExecution(deps: {
 				)
 					throw new Error("preview_paper_market_denied");
 				const prior = await tx.execute(
-					sql`select client_order_id from poly_copy_trade_fills where billing_account_id=${account} and created_by_user_id=${row.owner_user_id} and client_order_id=${intent.client_order_id} and mode='paper' and status='pending' and order_id is null and algorithm_id='poly.market-maker.two-sided' and attributes->'quote_level'='"0"'::jsonb and attributes->>'placement'='limit' and attributes->>'token_id'=${String(intent.attributes?.token_id ?? "")} and attributes->>'market_id'=${intent.market_id} and (attributes->>'size_usdc')::numeric=${intent.size_usdc} and attributes->>'preview_dispatch_reserved' is null for update`,
+					sql`select client_order_id from poly_copy_trade_fills where billing_account_id=${account} and created_by_user_id=${row.owner_user_id} and client_order_id=${intent.client_order_id} and mode='paper' and status='pending' and order_id is null and algorithm_id='poly.market-maker.two-sided' and ((${take}::boolean and attributes->'quote_level' is null and attributes->>'placement'='market_fok') or (not ${take}::boolean and attributes->'quote_level'='"0"'::jsonb and attributes->>'placement'='limit')) and attributes->>'token_id'=${String(intent.attributes?.token_id ?? "")} and attributes->>'market_id'=${intent.market_id} and (attributes->>'size_usdc')::numeric=${intent.size_usdc} and attributes->>'preview_dispatch_reserved' is null for update`,
 				);
 				if (
 					prior.length !== 1 ||
