@@ -21,6 +21,8 @@ import { serverEnv } from "@/shared/env";
 import { EVENT_NAMES, makeLogger } from "@/shared/observability";
 import { processSingleton } from "@/shared/util/process-singleton";
 
+import { createPoolUtilization } from "./pool-utilization";
+
 import {
   resolveServiceRoleBudget,
   resolveTradingPoolRequest,
@@ -115,9 +117,17 @@ function createServiceDb(): Database {
     // Pool budget: declared DB_SERVICE_POOL_MAX when injected, else default 1.
     // Backend math: packages/db-client/src/build-client.ts.
     const budget = resolveServiceRoleBudgetFromEnv();
-    const db = createServiceDbClient(env.DATABASE_SERVICE_URL, {
+    // bug.5226: once a minute, log which tables hold the service pool's connections.
+    const utilization = createPoolUtilization({
+      pool: "service",
       max: budget.serviceMax,
+      log: makeLogger({ nodeId: getNodeId() }),
     });
+    const db = createServiceDbClient(
+      env.DATABASE_SERVICE_URL,
+      { max: budget.serviceMax },
+      utilization.instrument
+    );
     logServicePoolConfigured(
       "service",
       env.DB_SERVICE_POOL_MAX ?? SHARED_TIER_SERVICE_POOL_MAX,
