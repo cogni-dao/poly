@@ -371,7 +371,7 @@ export function MakerActivityCard({
 											{/* MOBILE_FIRST (poly-frontend-expert): below sm the tape
 											    stacks Outcome and When under the market and the line
 											    wraps, never clips; Detail stays visible (bug.5146). */}
-											<span className="mt-0.5 flex flex-wrap gap-x-2 text-xs sm:hidden">
+											<span className="mt-0.5 flex flex-wrap gap-x-2 text-xs [overflow-wrap:anywhere] sm:hidden">
 												{r.outcome_label ? (
 													<span className="text-muted-foreground">
 														{r.outcome_label}
