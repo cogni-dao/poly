@@ -56,11 +56,16 @@ export const DEFAULT_READ_POOL_MAX = 2;
  */
 export function createServiceDbClient(
   connectionString: string,
-  options: BuildClientOptions = {}
+  options: BuildClientOptions = {},
+  /** bug.5226: the app observes where the pool's connections go. */
+  instrument?: InstrumentClient
 ) {
-  return buildClient(connectionString, "cogni_service", {
-    max: options.max ?? DEFAULT_SERVICE_POOL_MAX,
-  });
+  return buildClient(
+    connectionString,
+    "cogni_service",
+    { max: options.max ?? DEFAULT_SERVICE_POOL_MAX },
+    instrument
+  );
 }
 
 /**
