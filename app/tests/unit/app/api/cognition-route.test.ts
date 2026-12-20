@@ -207,4 +207,47 @@ describe("GET /api/v1/cognition", () => {
 			vi.useRealTimers();
 		}
 	});
+	it("runs the domain scan concurrently with the snapshot reads (bug.5220)", async () => {
+		vi.useFakeTimers();
+		try {
+			const domains = ["meta", "strategy", "build-agents", "build-algorithms", "build-trading", "mission", "use-service"];
+			container.knowledgeStorePort.listDomainsFull.mockResolvedValue(
+				domains.map((id) => ({ id, description: id, entryCount: 1 })),
+			);
+			let inFlight = 0;
+			let peak = 0;
+			container.knowledgeStorePort.listKnowledge.mockImplementation(async (domain: string) => {
+				inFlight += 1;
+				peak = Math.max(peak, inFlight);
+				await new Promise((resolve) => setTimeout(resolve, 500));
+				inFlight -= 1;
+				return domain === "meta"
+					? [{ id: "poly-agent-orientation", title: "Orientation", entryType: "reference", domain }]
+					: [{ id: `${domain}-guide`, title: domain, entryType: "guide", domain }];
+			});
+			container.knowledgeStorePort.getKnowledge.mockImplementation(async (id: string) =>
+				id === "poly-agent-orientation" ? { id, content: ORIENTATION } : null,
+			);
+			container.goalProgress.mockImplementation(() => new Promise(() => {}));
+			container.doltgresWorkItems.listSummaries.mockResolvedValue({
+				items: [],
+				pageInfo: { hasMore: false, nextCursor: null },
+			});
+
+			const pending = callRoute();
+			// Serial: 7 x 500 ms scan + 1800 ms snapshot = 5300 ms. Concurrent: 2 waves of 4 = 1000 ms, overlapped with the 1800 ms snapshot budget.
+			await vi.advanceTimersByTimeAsync(1900);
+			const res = await pending;
+			expect(res.status).toBe(200);
+			const body = await res.json();
+			expect(peak).toBe(4);
+			expect(body.domainPointers.map((d: { domain: string }) => d.domain)).toEqual(domains);
+			expect(body.skillsIndex.map((s: { id: string }) => s.id)).toEqual(
+				domains.filter((d) => d !== "meta").map((d) => `${d}-guide`),
+			);
+			expect(body.markdown).toContain("<agent-contract>");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
