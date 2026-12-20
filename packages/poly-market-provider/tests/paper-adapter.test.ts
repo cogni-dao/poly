@@ -508,3 +508,133 @@ describe("two-sided maker order type", () => {
 		},
 	);
 });
+
+describe("paper taker fill-or-kill (task.1791071183)", () => {
+	const takerAttrs = {
+		token_id: "tok-1",
+		condition_id: "0xabc",
+		placement: "market_fok",
+		orderType: "FOK",
+		allow_taker: true,
+	};
+	const taker = (attributes: Record<string, unknown> = takerAttrs) =>
+		makeIntent({ size_usdc: 5, limit_price: 0.55, attributes });
+	const filled = {
+		order_id: "paper-t1",
+		client_order_id: "0x" + "a".repeat(64),
+		status: "filled",
+		filled_size_usdc: 5,
+		fill_price: 0.5,
+		total_shares: 10,
+		fees_usdc: 0.02,
+		submitted_at: "2026-05-14T12:00:00Z",
+		attributes: { tokenId: "tok-1", placement: "market_fok", taker: true },
+	};
+	const capable = () => jsonResponse({ takerFok: "fok-max-price-v1" });
+
+	it("routes to /place-taker-fok-v1 after a takerFok capability preflight", async () => {
+		const fetchImpl = vi
+			.fn()
+			.mockResolvedValueOnce(capable())
+			.mockResolvedValueOnce(jsonResponse(filled));
+		const authorize = vi.fn().mockResolvedValue(undefined);
+		const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+		const receipt = await adapter.placeOrder({
+			...taker(),
+			authorize_dispatch: authorize,
+		} as OrderIntent);
+		expect(receipt.status).toBe("filled");
+		expect(String(fetchImpl.mock.calls[0]?.[0])).toContain("/version");
+		expect(String(fetchImpl.mock.calls[1]?.[0])).toContain(
+			"/place-taker-fok-v1",
+		);
+		const body = JSON.parse(
+			(fetchImpl.mock.calls[1]?.[1] as RequestInit).body as string,
+		) as Record<string, unknown>;
+		expect(body).toMatchObject({
+			token_id: "tok-1",
+			side: "BUY",
+			size_usdc: 5,
+			limit_price: 0.55,
+		});
+		expect(authorize).toHaveBeenCalledTimes(1);
+	});
+
+	it("refuses an old sidecar, a stopped fence and a missing token before dispatch", async () => {
+		const old = vi.fn().mockResolvedValue(jsonResponse({ buildSha: "old" }));
+		await expect(
+			new PaperAdapter({
+				...PAPER_ACCOUNT_CONFIG,
+				fetchImpl: old,
+			}).placeOrder(taker()),
+		).rejects.toMatchObject({
+			details: { error_code: "paper_sidecar_unavailable" },
+		});
+		expect(old).toHaveBeenCalledTimes(1);
+		const fetchImpl = vi.fn().mockResolvedValue(capable());
+		const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+		await expect(
+			adapter.placeOrder({
+				...taker(),
+				dispatch_fence: () => false,
+			} as OrderIntent),
+		).rejects.toMatchObject({ reason: "dispatch_fence" });
+		await expect(
+			adapter.placeOrder(taker({ ...takerAttrs, token_id: undefined })),
+		).rejects.toMatchObject({ details: { error_code: "paper_intent_invalid" } });
+		expect(fetchImpl).not.toHaveBeenCalled();
+	});
+
+	it("accepts only a filled receipt at or under the max price with a fee", async () => {
+		for (const bad of [
+			{ ...filled, client_order_id: "other" },
+			{ ...filled, status: "open" },
+			{ ...filled, total_shares: 0 },
+			{ ...filled, fill_price: 0.56 },
+			{ ...filled, fees_usdc: -0.01 },
+			{ ...filled, fees_usdc: undefined },
+		]) {
+			const fetchImpl = vi
+				.fn()
+				.mockResolvedValueOnce(capable())
+				.mockResolvedValueOnce(jsonResponse(bad));
+			const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+			await expect(adapter.placeOrder(taker())).rejects.toBeInstanceOf(
+				PaperAdapterError,
+			);
+		}
+		const edge = jsonResponse({ ...filled, fill_price: 0.55 });
+		const fetchImpl = vi
+			.fn()
+			.mockResolvedValueOnce(capable())
+			.mockResolvedValueOnce(edge);
+		const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+		expect((await adapter.placeOrder(taker())).fill_price).toBe(0.55);
+	});
+
+	it("maps a 409 fok_no_match to a PaperAdapterError and keeps other 409s generic", async () => {
+		const fetchImpl = vi
+			.fn()
+			.mockResolvedValueOnce(capable())
+			.mockResolvedValueOnce(jsonResponse({ detail: "fok_no_match" }, 409))
+			.mockResolvedValueOnce(capable())
+			.mockResolvedValueOnce(jsonResponse({ detail: "other" }, 409));
+		const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+		await expect(adapter.placeOrder(taker())).rejects.toMatchObject({
+			details: { error_code: "fok_no_match", http_status: 409 },
+		});
+		await expect(adapter.placeOrder(taker())).rejects.toMatchObject({
+			details: { error_code: "paper_sidecar_http_error", http_status: 409 },
+		});
+	});
+
+	it("keeps a market_fok order without the opt-in on /place-order", async () => {
+		const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(filled));
+		const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+		await adapter.placeOrder(
+			taker({ token_id: "tok-1", placement: "market_fok", orderType: "FOK" }),
+		);
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+		expect(String(fetchImpl.mock.calls[0]?.[0])).toMatch(/\/place-order$/);
+	});
+});

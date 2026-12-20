@@ -10,5 +10,10 @@ import type { OrderIntent } from "../domain/order.js";
 export function isPostOnlyIntent(intent: OrderIntent): boolean {
 	const attributes = intent.attributes;
 	if (attributes?.post_only === true) return true;
-	return attributes?.placement === "limit" && attributes?.allow_taker !== true;
+	return attributes?.placement === "limit" && !isTakerOptIn(intent);
+}
+
+/** The one reviewed taker opt-in read. Paper and live adapters use this, never the raw key. */
+export function isTakerOptIn(intent: OrderIntent): boolean {
+	return intent.attributes?.allow_taker === true;
 }

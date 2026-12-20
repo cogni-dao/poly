@@ -205,6 +205,33 @@ class TestBuy:
         with pytest.raises(OrderRejectedError, match="FOK"):
             initialized_engine.buy("btc", "yes", 100.0, order_type="fok")
 
+    def test_buy_fok_max_price_fills_when_levels_at_or_below_cover(
+        self, initialized_engine: Engine
+    ):
+        # task.1791071183: only the 0.66 level (500 sh = $330) is at or below 0.66.
+        _mock_api(initialized_engine)
+        result = initialized_engine.buy(
+            "btc", "yes", 100.0, order_type="fok", max_price=0.66
+        )
+        assert result.trade.avg_price <= 0.66 + 1e-9
+        assert result.trade.amount_usd == pytest.approx(100.0)
+
+    def test_buy_fok_max_price_rejects_when_liquidity_at_max_is_short(
+        self, initialized_engine: Engine
+    ):
+        # $330 at 0.66, more depth only above max_price: FOK must not walk past it.
+        _mock_api(initialized_engine)
+        cash = initialized_engine.get_account().cash
+        with pytest.raises(OrderRejectedError, match="FOK"):
+            initialized_engine.buy(
+                "btc", "yes", 400.0, order_type="fok", max_price=0.66
+            )
+        with pytest.raises(OrderRejectedError, match="FOK"):
+            initialized_engine.buy(
+                "btc", "yes", 10.0, order_type="fok", max_price=0.60
+            )
+        assert initialized_engine.get_account().cash == cash
+
     def test_buy_fak_partial_fill(self, initialized_engine: Engine):
         thin_book = _make_book(
             bids=[(0.64, 10)],
