@@ -4,7 +4,8 @@
 /**
  * Module: `@bootstrap/twin/stamp-fetch`
  * Purpose: One bounded GET of a public `poly.maker.twin-source.v1` stamp (task.1791071152), shared
- *   by the twin follower and the hosted-delta calculator.
+ *   by the twin follower and the hosted-delta calculator, and of one `poly.maker.arm-stamp.v1`
+ *   paper-arm stamp for `core__poly_lane_read` (task.1791071166).
  * Scope: HTTP only. No database.
  * Invariants:
  *   - BOUNDED: 5 s timeout, 64 KiB body cap, no redirects, no HTTP cache; the body must parse
@@ -15,9 +16,12 @@
  */
 
 import {
+	type PolyMakerArmStamp,
+	PolyMakerArmStampSchema,
 	type PolyMakerTwinSource,
 	PolyMakerTwinSourceSchema,
 } from "@cogni/poly-node-contracts";
+import type { z } from "zod";
 
 export const TWIN_STAMP_TIMEOUT_MS = 5_000;
 export const TWIN_STAMP_MAX_BYTES = 64 * 1024;
@@ -31,6 +35,38 @@ export async function fetchTwinStamp(
 	url: string,
 	fetchImpl: typeof fetch = fetch,
 ): Promise<StampFetchResult> {
+	const r = await fetchStamp(url, PolyMakerTwinSourceSchema, fetchImpl);
+	return r.status === "ok" ? { status: "ok", stamp: r.body } : r;
+}
+
+export type ArmStampFetchResult =
+	| { readonly status: "ok"; readonly stamp: PolyMakerArmStamp }
+	| { readonly status: "failed"; readonly reason: string };
+
+/**
+ * task.1791071166: one arm stamp, same bounds. The body must echo the alias asked for: a build
+ * without arm stamps ignores `?arm=` and returns the twin body, which this refuses.
+ */
+export async function fetchArmStamp(
+	url: string,
+	alias: string,
+	fetchImpl: typeof fetch = fetch,
+): Promise<ArmStampFetchResult> {
+	const r = await fetchStamp(url, PolyMakerArmStampSchema, fetchImpl);
+	if (r.status !== "ok") return r;
+	return r.body.arm.alias === alias
+		? { status: "ok", stamp: r.body }
+		: { status: "failed", reason: "stamp_alias_mismatch" };
+}
+
+async function fetchStamp<T>(
+	url: string,
+	schema: z.ZodType<T>,
+	fetchImpl: typeof fetch,
+): Promise<
+	| { readonly status: "ok"; readonly body: T }
+	| { readonly status: "failed"; readonly reason: string }
+> {
 	let response: Response;
 	try {
 		response = await fetchImpl(url, {
@@ -73,8 +109,8 @@ export async function fetchTwinStamp(
 	} catch {
 		return { status: "failed", reason: "stamp_invalid" };
 	}
-	const parsed = PolyMakerTwinSourceSchema.safeParse(json);
+	const parsed = schema.safeParse(json);
 	return parsed.success
-		? { status: "ok", stamp: parsed.data }
+		? { status: "ok", body: parsed.data }
 		: { status: "failed", reason: "stamp_invalid" };
 }

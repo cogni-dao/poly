@@ -49,7 +49,11 @@ it("commits first admission once and refuses stale or spent entries", async () =
 	try {
 		await db.execute(sql`insert into poly_algorithm_controls (billing_account_id,environment,algorithm_id,desired_enabled,revision,risk_start,config)
  values (${id},'local',${scope.algorithmId},1,1,now(),'{}')`);
-		await verifyMakerEntryWriter(makerEntryWriter(db, scope));
+		await verifyMakerEntryWriter(makerEntryWriter(db, scope), async () => {
+			await db.execute(
+				sql`update poly_algorithm_controls set desired_enabled=0 where billing_account_id=${id}`,
+			);
+		});
 	} finally {
 		await db.execute(
 			sql`delete from poly_maker_runtime_state where billing_account_id=${id}`,

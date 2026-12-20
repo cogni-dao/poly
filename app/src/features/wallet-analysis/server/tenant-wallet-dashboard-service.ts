@@ -23,9 +23,10 @@ import { buildEconomicPositionProjectionQuery, type EconomicPositionReadDiagnost
 import { captureEconomicProjectionPlan, type EconomicProjectionPlanProbe } from "./economic-projection-plan";
 import {
   MAKER_CONDITION_STATS_MAX_CONDITIONS,
-  normalizeMakerConditionIds,
   readMakerConditionStats,
+  readMakerRestingConditionIds,
   readMakerSlateConditionIds,
+  selectMakerStatsConditionIds,
 } from "./maker-condition-stats-read";
 import {
   attachMakerConditionStatsToMarketGroups,
@@ -623,6 +624,11 @@ export async function readTenantWalletDashboardIn(
     marketRead.value.truncated = true;
     warnings.push(warning("markets", "market_exposure_preview_truncated", "Market comparison is a bounded preview; exact position counts remain available separately."));
   }
+  // bug.5209: the card's `Holding (M+)` reads only this; the preview warning
+  // above also fires on closed-position and copy-target bounds.
+  if (marketRead.ok && marketRead.value.groupsTruncated === true) {
+    warnings.push(warning("markets", "market_groups_truncated", "Live market groups exceed the 200-group read bound; the Holding count is a lower bound."));
+  }
   const comparisonCoverage = !marketRead.ok || !coverageRead.ok
     ? unavailableComparisonCoverage()
     : materializeComparisonCoverage({
@@ -681,20 +687,28 @@ export async function readTenantWalletDashboardIn(
           .flatMap((group) => group.lines.map((line) => line.conditionId)),
       ]
     : [];
+  const makerStatsMode = connection.connectionKind === "paper" ? "paper" : "live";
   const makerStatsRead = await timedOptionalRead(db, input.diagnostics, "makerStatsReadMs", async (savepoint) => {
     const slateConditionIds = await readMakerSlateConditionIds(
       savepoint,
       input.billingAccountId,
       input.environment
     );
-    const conditionIds = normalizeMakerConditionIds(
-      [...slateConditionIds, ...marketGroupConditionIds],
-      MAKER_CONDITION_STATS_MAX_CONDITIONS
+    // bug.5209: resting-order conditions first so the cap never drops an open order.
+    const restingConditionIds = await readMakerRestingConditionIds(
+      savepoint,
+      input.billingAccountId,
+      makerStatsMode
     );
+    const conditionIds = selectMakerStatsConditionIds({
+      restingConditionIds,
+      slateConditionIds,
+      marketGroupConditionIds,
+    });
     return readMakerConditionStats({
       db: savepoint,
       billingAccountId: input.billingAccountId,
-      mode: connection.connectionKind === "paper" ? "paper" : "live",
+      mode: makerStatsMode,
       conditionIds,
     });
   });

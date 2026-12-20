@@ -14,6 +14,8 @@
  */
 
 import {
+	type PolyMakerArmStamp,
+	PolyMakerArmStampSchema,
 	type PolyMakerTwinSource,
 	PolyMakerTwinSourceSchema,
 } from "@cogni/poly-node-contracts";
@@ -22,8 +24,14 @@ import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const service = vi.fn();
+const armService = vi.fn();
+// task.1791071166: only "reference-01" is named; any other alias has no service (route 404s).
+const getArmStampService = vi.fn((alias: string) =>
+	alias === "reference-01" ? armService : null,
+);
 vi.mock("@/bootstrap/twin", () => ({
 	getTwinSourceService: () => service,
+	getArmStampService: (alias: string) => getArmStampService(alias),
 }));
 
 vi.mock("@/bootstrap/container", () => ({
@@ -86,8 +94,22 @@ const body: PolyMakerTwinSource = {
 	settled_reason: "not_requested",
 };
 
+const armBody: PolyMakerArmStamp = {
+	...body,
+	arm: {
+		alias: "reference-01",
+		buy_cost_usdc: 120.5,
+		open_markets: 2,
+		open_cost_usdc: 8.25,
+	},
+};
+
 describe("/api/v1/public/poly/maker-twin-source", () => {
-	beforeEach(() => service.mockReset());
+	beforeEach(() => {
+		service.mockReset();
+		armService.mockReset();
+		getArmStampService.mockClear();
+	});
 
 	it("answers 404 where no source is named", async () => {
 		service.mockResolvedValue({ status: "not_configured" });
@@ -120,5 +142,41 @@ describe("/api/v1/public/poly/maker-twin-source", () => {
 		const res = await GET(new NextRequest(URL_BASE));
 		expect(res.status).toBe(503);
 		expect(res.headers.get("Cache-Control")).toBe("no-store");
+	});
+
+	describe("?arm=<alias> (task.1791071166)", () => {
+		it("serves a named arm's stamp and passes ?settled=1 through", async () => {
+			armService.mockResolvedValue({ status: "ok", body: armBody });
+			const res = await GET(
+				new NextRequest(`${URL_BASE}?arm=reference-01&settled=1`),
+			);
+			expect(res.status).toBe(200);
+			expect(PolyMakerArmStampSchema.parse(await res.json())).toEqual(armBody);
+			expect(getArmStampService).toHaveBeenCalledWith("reference-01");
+			expect(armService).toHaveBeenCalledWith({ settled: true });
+			expect(service).not.toHaveBeenCalled();
+		});
+
+		it.each(["not-an-arm", "", "__proto__", "constructor"])(
+			"answers 404 for alias %j without calling any service",
+			async (alias) => {
+				const res = await GET(
+					new NextRequest(
+						`${URL_BASE}?arm=${encodeURIComponent(alias)}&settled=1`,
+					),
+				);
+				expect(res.status).toBe(404);
+				expect(armService).not.toHaveBeenCalled();
+				expect(service).not.toHaveBeenCalled();
+			},
+		);
+
+		it("leaves the twin body without an arm when no arm is asked", async () => {
+			service.mockResolvedValue({ status: "ok", body });
+			const res = await GET(new NextRequest(`${URL_BASE}?settled=1`));
+			expect(res.status).toBe(200);
+			expect(await res.json()).not.toHaveProperty("arm");
+			expect(getArmStampService).not.toHaveBeenCalled();
+		});
 	});
 });

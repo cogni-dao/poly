@@ -111,3 +111,7 @@ Its contract (`polyAccountCopyTradeOrdersToolContract`,
    entry is unreachable; a tool in the entry but absent from the node bundle is
    logged as "graph misconfigured" on every run.
 6. No write scope. `story.5006` adds none.
+
+`lane-read-tool.ts` is the one runner here with no principal: `core__poly_lane_read` reads the
+public arm stamps of the lanes named in `@bootstrap/twin/bindings` (task.1791071166). It reuses
+this module's `select`, 24 KB cap and outline, and its fetch is injected.

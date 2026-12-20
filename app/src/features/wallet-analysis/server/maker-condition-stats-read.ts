@@ -12,10 +12,14 @@
  *   - ACCOUNT_AND_MODE_EXPLICIT: every query filters explicitly by
  *     `billing_account_id`, `mode`, and `algorithm_id = 'poly.market-maker.two-sided'`.
  *   - BOUNDED_SQL: input `conditionIds` are normalized, deduped, and capped at
- *     224; `readMakerSlateConditionIds` caps slate extraction at 24. Executes
- *     at most 2 set-based queries (fills + resting open orders CTE; bounded
+ *     224; `readMakerSlateConditionIds` caps slate extraction at 24.
+ *     `readMakerConditionStats` executes exactly 2 set-based queries (fills +
+ *     resting open orders + `terminal_latest` CTE, windowed to 7 days; bounded
  *     index-backed recent-tape CTE over
- *     `poly_copy_trade_decisions_account_algorithm_tape_idx`). Zero N+1, zero
+ *     `poly_copy_trade_decisions_account_algorithm_tape_idx`). The dashboard
+ *     stats input adds 2 more reads before it: the slate row
+ *     (`readMakerSlateConditionIds`) and the resting-condition list
+ *     (`readMakerRestingConditionIds`), so 4 per dashboard read. Zero N+1, zero
  *     `CROSS JOIN LATERAL` over arbitrary copy-trade conditions, and zero
  *     wholesale `intent` TOAST reads.
  *   - SHARED_LEDGER_PREDICATES: reuses `restingOrder`,
@@ -23,7 +27,11 @@
  *     `@/shared/db/order-ledger-predicates`.
  *   - NO_FABRICATED_ZERO: query errors propagate so callers (via `optionalRead`)
  *     withhold stats instead of fabricating zeroes.
- * Links: story.5040, task.1791071104, task.1791071106
+ *   - RESTING_FIRST_INPUT (bug.5209): `selectMakerStatsConditionIds` puts every
+ *     resting-order condition (`readMakerRestingConditionIds`, account-wide,
+ *     same resting predicates as ledger `maker_open_orders`) before slate and
+ *     held ids, so the 224 cap never drops a condition with an open order.
+ * Links: story.5040, task.1791071104, task.1791071106, bug.5209
  * @public
  */
 
@@ -59,6 +67,13 @@ type FillsAndRestingRow = {
 	sell_fills_count: number | string;
 	open_orders_count: number | string;
 	resting_quotes: unknown;
+	/** Stored `attributes.event_slug` / `title` of the condition's resting orders. */
+	event_slug?: string | null;
+	market_title?: string | null;
+	/** False when the row exists only because of `terminal_latest`. */
+	has_base?: boolean | null;
+	terminal_reason?: string | null;
+	terminal_observed_at?: Date | string | null;
 };
 
 type LatestDecisionRow = {
@@ -81,6 +96,12 @@ function toIsoOrNull(value: Date | string | null | undefined): string | null {
 	if (!value) return null;
 	const date = value instanceof Date ? value : new Date(value);
 	return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+function nonEmptyTrimmed(value: unknown): string | null {
+	return typeof value === "string" && value.trim().length > 0
+		? value.trim()
+		: null;
 }
 
 function nonnegativeInt(value: unknown): number {
@@ -222,6 +243,58 @@ export async function readMakerSlateConditionIds(
 	return normalizeMakerConditionIds(conditionIds, MAKER_SLATE_MAX_CONDITIONS);
 }
 
+/**
+ * bug.5209: every condition with a resting maker order for the account and
+ * mode. Same three predicates as ledger `maker_open_orders`; no LIMIT, because
+ * any dropped condition would hide its open orders from the card. The set is
+ * bounded by the account's open orders (live <= 20 sessions, paper <= 50).
+ */
+export async function readMakerRestingConditionIds(
+	db: ExecuteDb,
+	billingAccountId: string,
+	mode: "live" | "paper",
+): Promise<string[]> {
+	const rows = rowsOf<{ condition_id: string | null }>(
+		await db.execute(sql`
+			SELECT DISTINCT lower(COALESCE(
+				NULLIF(${polyCopyTradeFills.attributes}->>'condition_id', ''),
+				regexp_replace(${polyCopyTradeFills.marketId}, '^prediction-market:polymarket:', '')
+			)) AS condition_id
+			FROM ${polyCopyTradeFills}
+			WHERE ${polyCopyTradeFills.billingAccountId} = ${billingAccountId}
+				AND ${polyCopyTradeFills.mode} = ${mode}
+				AND ${polyCopyTradeFills.algorithmId} = ${MAKER_ALGORITHM_ID}
+				AND ${restingOrder}
+				AND ${activeRestingPositionLifecycle}
+				AND ${pendingCutoffSql}
+		`),
+	);
+	const ids = rows
+		.map((row) => row.condition_id)
+		.filter((cid): cid is string => typeof cid === "string");
+	return normalizeMakerConditionIds(ids, Math.max(1, ids.length));
+}
+
+/**
+ * bug.5209 stats input: resting-order conditions first (never dropped by the
+ * cap unless they alone exceed it), then slate, then held/closed group ids.
+ */
+export function selectMakerStatsConditionIds(input: {
+	restingConditionIds: readonly string[];
+	slateConditionIds: readonly string[];
+	marketGroupConditionIds: readonly string[];
+	limit?: number;
+}): string[] {
+	return normalizeMakerConditionIds(
+		[
+			...input.restingConditionIds,
+			...input.slateConditionIds,
+			...input.marketGroupConditionIds,
+		],
+		input.limit ?? MAKER_CONDITION_STATS_MAX_CONDITIONS,
+	);
+}
+
 /** Build Query A (fills counts + resting open orders over `poly_copy_trade_fills`). */
 export function buildMakerFillsAndRestingOrdersQuery(input: {
 	billingAccountId: string;
@@ -271,6 +344,8 @@ export function buildMakerFillsAndRestingOrdersQuery(input: {
 				NULLIF(${polyCopyTradeFills.attributes}->>'token_id', '') AS token_id,
 				UPPER(COALESCE(NULLIF(${polyCopyTradeFills.attributes}->>'side', ''), 'BUY')) AS side,
 				NULLIF(${polyCopyTradeFills.attributes}->>'outcome', '') AS outcome,
+				NULLIF(${polyCopyTradeFills.attributes}->>'event_slug', '') AS event_slug,
+				NULLIF(${polyCopyTradeFills.attributes}->>'title', '') AS market_title,
 				CASE
 					WHEN (${polyCopyTradeFills.attributes}->>'limit_price') ~ '^[0-9]+(\\.[0-9]+)?$'
 						AND (${polyCopyTradeFills.attributes}->>'limit_price')::numeric >= 0
@@ -302,7 +377,9 @@ export function buildMakerFillsAndRestingOrdersQuery(input: {
 		resting_counts AS (
 			SELECT
 				condition_id,
-				COUNT(*)::int AS open_orders_count
+				COUNT(*)::int AS open_orders_count,
+				MAX(event_slug) AS event_slug,
+				MAX(market_title) AS market_title
 			FROM resting_filtered
 			GROUP BY condition_id
 		),
@@ -319,6 +396,25 @@ export function buildMakerFillsAndRestingOrdersQuery(input: {
 			WHERE token_id IS NOT NULL
 				AND limit_price IS NOT NULL
 			GROUP BY condition_id, token_id, side, limit_price
+		),
+		terminal_latest AS (
+			SELECT DISTINCT ON (condition_id)
+				${normalizedConditionExpr} AS condition_id,
+				CASE
+					WHEN ${polyCopyTradeFills.status} = 'canceled'
+						THEN NULLIF(${polyCopyTradeFills.attributes}->>'reason', '')
+					WHEN ${polyCopyTradeFills.status} = 'filled' THEN 'filled'
+					ELSE NULL
+				END AS terminal_reason,
+				${polyCopyTradeFills.observedAt} AS terminal_observed_at
+			FROM ${polyCopyTradeFills}
+			WHERE ${polyCopyTradeFills.billingAccountId} = ${input.billingAccountId}
+				AND ${polyCopyTradeFills.mode} = ${input.mode}
+				AND ${polyCopyTradeFills.algorithmId} = ${MAKER_ALGORITHM_ID}
+				AND ${polyCopyTradeFills.status} IN ('canceled', 'filled', 'error')
+				AND ${polyCopyTradeFills.observedAt} >= now() - interval '7 days'
+				AND ${normalizedConditionExpr} = ANY(${cidsArraySql})
+			ORDER BY condition_id, ${polyCopyTradeFills.updatedAt} DESC, ${polyCopyTradeFills.observedAt} DESC, ${polyCopyTradeFills.clientOrderId} DESC
 		),
 		resting_quotes_by_cond AS (
 			SELECT
@@ -338,16 +434,33 @@ export function buildMakerFillsAndRestingOrdersQuery(input: {
 			GROUP BY condition_id
 		)
 		SELECT
-			COALESCE(fc.condition_id, rc.condition_id) AS condition_id,
-			COALESCE(fc.buy_fills_count, 0)::int AS buy_fills_count,
-			COALESCE(fc.sell_fills_count, 0)::int AS sell_fills_count,
-			COALESCE(rc.open_orders_count, 0)::int AS open_orders_count,
-			COALESCE(rq.resting_quotes, '[]'::jsonb) AS resting_quotes
-		FROM fill_counts fc
-		FULL OUTER JOIN resting_counts rc
-			ON rc.condition_id = fc.condition_id
-		LEFT JOIN resting_quotes_by_cond rq
-			ON rq.condition_id = COALESCE(fc.condition_id, rc.condition_id)
+			COALESCE(base.condition_id, tl.condition_id) AS condition_id,
+			(base.condition_id IS NOT NULL) AS has_base,
+			COALESCE(base.buy_fills_count, 0)::int AS buy_fills_count,
+			COALESCE(base.sell_fills_count, 0)::int AS sell_fills_count,
+			COALESCE(base.open_orders_count, 0)::int AS open_orders_count,
+			COALESCE(base.resting_quotes, '[]'::jsonb) AS resting_quotes,
+			base.event_slug,
+			base.market_title,
+			tl.terminal_reason,
+			tl.terminal_observed_at
+		FROM (
+			SELECT
+				COALESCE(fc.condition_id, rc.condition_id) AS condition_id,
+				fc.buy_fills_count,
+				fc.sell_fills_count,
+				rc.open_orders_count,
+				rc.event_slug,
+				rc.market_title,
+				rq.resting_quotes
+			FROM fill_counts fc
+			FULL OUTER JOIN resting_counts rc
+				ON rc.condition_id = fc.condition_id
+			LEFT JOIN resting_quotes_by_cond rq
+				ON rq.condition_id = COALESCE(fc.condition_id, rc.condition_id)
+		) base
+		FULL OUTER JOIN terminal_latest tl
+			ON tl.condition_id = base.condition_id
 	`;
 }
 
@@ -413,6 +526,41 @@ export function buildMakerLatestDecisionsQuery(input: {
 }
 
 /**
+ * bug.5199: a placed decision's `quoted` is not a reason to wait. With 0 open
+ * orders and a latest placed decision, show the newest terminal order reason
+ * (only if it is not older than that decision), else null (the UI renders unknown). Skipped/error
+ * decisions keep their own reason; open orders keep the decision reason.
+ */
+export function resolveWaitingReason(input: {
+	decisionReason: string | null;
+	decisionOutcome: "placed" | "skipped" | "error" | null;
+	decidedAt: Date | string | null | undefined;
+	openOrdersCount: number;
+	terminalReason: string | null | undefined;
+	terminalObservedAt: Date | string | null | undefined;
+}): string | null {
+	if (input.decisionOutcome !== "placed" || input.openOrdersCount > 0) {
+		return input.decisionReason;
+	}
+	const terminal =
+		typeof input.terminalReason === "string" &&
+		input.terminalReason.trim().length > 0
+			? input.terminalReason.trim()
+			: null;
+	const decidedMs = new Date(input.decidedAt ?? Number.NaN).getTime();
+	const observedMs = new Date(input.terminalObservedAt ?? Number.NaN).getTime();
+	if (
+		terminal !== null &&
+		Number.isFinite(decidedMs) &&
+		Number.isFinite(observedMs) &&
+		observedMs >= decidedMs
+	) {
+		return terminal;
+	}
+	return null;
+}
+
+/**
  * Read bounded per-condition market-maker fills, resting open orders, and
  * latest decision/plan stats for up to 224 conditions using <= 2 SQL queries.
  */
@@ -459,7 +607,7 @@ export async function readMakerConditionStats(input: {
 	for (const cid of boundedCids) {
 		const fillsRow = fillsByCond.get(cid);
 		const decisionRow = decisionsByCond.get(cid);
-		if (!fillsRow && !decisionRow) continue;
+		if ((!fillsRow || fillsRow.has_base === false) && !decisionRow) continue;
 
 		const buyFillsCount = nonnegativeInt(fillsRow?.buy_fills_count);
 		const sellFillsCount = nonnegativeInt(fillsRow?.sell_fills_count);
@@ -479,19 +627,32 @@ export async function readMakerConditionStats(input: {
 			decisionRow?.plan_status === "blocked"
 				? decisionRow.plan_status
 				: null;
-		const waitingReason =
+		const decisionReason =
 			typeof decisionRow?.reason === "string" &&
 			decisionRow.reason.trim().length > 0
 				? decisionRow.reason.trim()
 				: null;
+		const waitingReason = resolveWaitingReason({
+			decisionReason,
+			decisionOutcome: latestDecisionOutcome,
+			decidedAt: decisionRow?.decided_at,
+			openOrdersCount,
+			terminalReason: fillsRow?.terminal_reason,
+			terminalObservedAt: fillsRow?.terminal_observed_at,
+		});
 		const waitingDetail =
+			waitingReason === decisionReason &&
 			typeof decisionRow?.plan_detail === "string" &&
 			decisionRow.plan_detail.trim().length > 0
 				? decisionRow.plan_detail.trim()
 				: null;
 
+		const eventSlug = nonEmptyTrimmed(fillsRow?.event_slug);
+		const marketTitle = nonEmptyTrimmed(fillsRow?.market_title);
 		out.set(cid, {
 			conditionId: cid,
+			...(eventSlug ? { eventSlug } : {}),
+			...(marketTitle ? { marketTitle } : {}),
 			fillsCount: buyFillsCount + sellFillsCount,
 			buyFillsCount,
 			sellFillsCount,

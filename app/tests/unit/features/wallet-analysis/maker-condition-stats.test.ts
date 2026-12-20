@@ -27,7 +27,9 @@ import {
 	MAKER_DECISIONS_TAPE_SCAN_LIMIT,
 	normalizeMakerConditionIds,
 	readMakerConditionStats,
+	readMakerRestingConditionIds,
 	readMakerSlateConditionIds,
+	selectMakerStatsConditionIds,
 } from "@/features/wallet-analysis/server/maker-condition-stats-read";
 import { getMakerLedgerSnapshotForAccount } from "@/features/wallet-analysis/server/maker-ledger-snapshot-read";
 import {
@@ -226,6 +228,14 @@ describe("maker-condition-stats-read", () => {
 		expect(queryA?.sql).toContain("non_execution_proof");
 		expect(queryA?.sql).toContain("position_lifecycle");
 		expect(queryA?.sql).toContain("interval '5 minutes'");
+		expect(queryA?.sql).toContain("terminal_latest AS (");
+		expect(queryA?.sql).toContain("interval '7 days'");
+		expect(queryA?.sql).toContain("DISTINCT ON (condition_id)");
+		// bug.5199: newest terminal = latest status change (updated_at), not placement time.
+		expect(queryA?.sql).toMatch(
+			/ORDER BY condition_id, "poly_copy_trade_fills"\."updated_at" DESC, "poly_copy_trade_fills"\."observed_at" DESC, "poly_copy_trade_fills"\."client_order_id" DESC/,
+		);
+		expect(queryA?.sql).not.toContain("LATERAL");
 		expect(queryA?.params).toContain(ACCOUNT_ID);
 		expect(queryA?.params).toContain("live");
 		expect(queryA?.params).toContain(MAKER_ALGORITHM_ID);
@@ -334,6 +344,148 @@ describe("maker-condition-stats-read", () => {
 			"production",
 			MAKER_ALGORITHM_ID,
 		]);
+	});
+});
+
+describe("bug.5199 waitingReason with 0 open orders", () => {
+	const DECIDED = "2026-10-01T12:00:00.000Z";
+	const LATER = "2026-10-01T12:05:00.000Z";
+	const EARLIER = "2026-10-01T11:00:00.000Z";
+
+	async function readWith(input: {
+		open: number;
+		outcome: "placed" | "skipped" | "error";
+		reason: string;
+		terminal?: { reason: string | null; at: string } | null;
+	}) {
+		let calls = 0;
+		const db = {
+			execute: async (query: SQL) => {
+				calls += 1;
+				const { sql } = compileSql(query);
+				if (sql.includes("FROM fill_counts fc")) {
+					return [
+						{
+							condition_id: CID_A,
+							has_base: true,
+							buy_fills_count: 0,
+							sell_fills_count: 0,
+							open_orders_count: input.open,
+							resting_quotes: [],
+							terminal_reason: input.terminal?.reason ?? null,
+							terminal_observed_at: input.terminal?.at ?? null,
+						},
+					];
+				}
+				return [
+					{
+						condition_id: CID_A,
+						outcome: input.outcome,
+						reason: input.reason,
+						decided_at: DECIDED,
+						plan_status: "ready",
+						plan_detail: "pair_sum=0.98",
+						plan_quotes: [],
+					},
+				];
+			},
+		};
+		const stats = await readMakerConditionStats({
+			db,
+			billingAccountId: ACCOUNT_ID,
+			mode: "live",
+			conditionIds: [CID_A],
+		});
+		expect(calls).toBe(2);
+		return stats.get(CID_A);
+	}
+
+	it("placed + 0 open + canceled terminal shows the terminal reason, never quoted", async () => {
+		const stat = await readWith({
+			open: 0,
+			outcome: "placed",
+			reason: "quoted",
+			terminal: { reason: "quote_session_stopped", at: LATER },
+		});
+		expect(stat?.waitingReason).toBe("quote_session_stopped");
+		expect(stat?.waitingDetail).toBeNull();
+	});
+
+	it("placed + open > 0 keeps quoted", async () => {
+		const stat = await readWith({
+			open: 2,
+			outcome: "placed",
+			reason: "quoted",
+			terminal: { reason: "quote_session_stopped", at: LATER },
+		});
+		expect(stat?.waitingReason).toBe("quoted");
+		expect(stat?.waitingDetail).toBe("pair_sum=0.98");
+	});
+
+	it("skipped decision keeps its skip reason with 0 open", async () => {
+		const stat = await readWith({
+			open: 0,
+			outcome: "skipped",
+			reason: "pre_event",
+			terminal: { reason: "quote_session_stopped", at: LATER },
+		});
+		expect(stat?.waitingReason).toBe("pre_event");
+	});
+
+	it("placed + 0 open + filled terminal shows filled", async () => {
+		const stat = await readWith({
+			open: 0,
+			outcome: "placed",
+			reason: "quoted",
+			terminal: { reason: "filled", at: LATER },
+		});
+		expect(stat?.waitingReason).toBe("filled");
+	});
+
+	it("placed + 0 open + error terminal, no terminal row, or terminal older than the decision is unknown", async () => {
+		for (const terminal of [
+			{ reason: null, at: LATER },
+			null,
+			{ reason: "quote_session_stopped", at: EARLIER },
+		]) {
+			const stat = await readWith({
+				open: 0,
+				outcome: "placed",
+				reason: "quoted",
+				terminal,
+			});
+			expect(stat?.waitingReason).toBeNull();
+		}
+	});
+
+	it("a terminal-only row without a decision creates no stats entry", async () => {
+		const db = {
+			execute: async (query: SQL) => {
+				const { sql } = compileSql(query);
+				if (sql.includes("FROM fill_counts fc")) {
+					return [
+						{
+							condition_id: CID_A,
+							has_base: false,
+							buy_fills_count: 0,
+							sell_fills_count: 0,
+							open_orders_count: 0,
+							resting_quotes: [],
+							terminal_reason: "quote_session_stopped",
+							terminal_observed_at: LATER,
+						},
+					];
+				}
+				return [];
+			},
+		};
+		const stats = await readMakerConditionStats({
+			db,
+			billingAccountId: ACCOUNT_ID,
+			mode: "live",
+			conditionIds: [CID_A],
+		});
+		expect(stats.size).toBe(0);
 	});
 });
 
@@ -970,5 +1122,153 @@ describe("tenant-wallet-dashboard-service makerStats savepoint", () => {
 				openOrdersCount: 2,
 			},
 		]);
+	});
+});
+
+describe("bug.5209 resting-first stats input", () => {
+	const CID_RESTING = `0x${"cc".repeat(32)}`;
+
+	it("keeps a resting-order condition when 230 held/slate ids exceed the 224 cap", () => {
+		const slate = Array.from(
+			{ length: 24 },
+			(_, i) => `0x${(i + 1).toString(16).padStart(64, "0")}`,
+		);
+		const held = Array.from(
+			{ length: 206 },
+			(_, i) => `0x${(i + 1000).toString(16).padStart(64, "0")}`,
+		);
+		const ids = selectMakerStatsConditionIds({
+			restingConditionIds: [CID_RESTING.toUpperCase()],
+			slateConditionIds: slate,
+			marketGroupConditionIds: held,
+		});
+		expect(ids).toHaveLength(MAKER_CONDITION_STATS_MAX_CONDITIONS);
+		expect(ids[0]).toBe(CID_RESTING);
+		// Without the resting-first order the same condition would fall off the cap.
+		expect(
+			normalizeMakerConditionIds([...slate, ...held, CID_RESTING]),
+		).not.toContain(CID_RESTING);
+	});
+
+	it("reads resting conditions account-wide with the ledger's three resting predicates and no LIMIT", async () => {
+		const captured: Array<{ sql: string; params: unknown[] }> = [];
+		const ids = await readMakerRestingConditionIds(
+			{
+				execute: async (query: SQL) => {
+					captured.push(compileSql(query));
+					return [
+						{ condition_id: CID_RESTING.toUpperCase() },
+						{ condition_id: CID_A },
+						{ condition_id: null },
+					];
+				},
+			},
+			ACCOUNT_ID,
+			"paper",
+		);
+		expect(ids).toEqual([CID_RESTING, CID_A]);
+		const query = captured[0];
+		expect(query?.sql).toContain("poly_copy_trade_fills");
+		expect(query?.sql).toContain("position_lifecycle");
+		expect(query?.sql).toContain("interval '5 minutes'");
+		expect(query?.sql).not.toContain("LIMIT");
+		expect(query?.params).toEqual(
+			expect.arrayContaining([ACCOUNT_ID, "paper", MAKER_ALGORITHM_ID]),
+		);
+	});
+
+	it("dashboard stats input carries an orders-only condition with its stored event_slug", async () => {
+		const statsInputs: unknown[][] = [];
+		const fakeDb = {
+			execute: async (query: SQL) => {
+				const { sql, params } = compileSql(query);
+				if (sql.includes("clock_timestamp")) {
+					return [{ captured_at: new Date("2026-10-01T12:00:00.000Z") }];
+				}
+				if (sql.includes("FROM poly_wallet_connections")) {
+					return [
+						{
+							address: OUR_WALLET,
+							connection_kind: "privy_live",
+							trading_approvals_ready_at: new Date("2026-09-01T00:00:00.000Z"),
+							auto_wrap_consent_at: null,
+							auto_wrap_revoked_at: null,
+							auto_wrap_floor_usdce_6dp: null,
+						},
+					];
+				}
+				if (sql.includes("poly_algorithm_observations")) {
+					return [{ slate: { items: [{ conditionId: CID_A }] } }];
+				}
+				if (sql.includes("SELECT DISTINCT lower(COALESCE(")) {
+					return [{ condition_id: CID_RESTING }];
+				}
+				if (sql.includes("FROM fill_counts fc")) {
+					statsInputs.push(params);
+					return [
+						{
+							condition_id: CID_RESTING,
+							buy_fills_count: 0,
+							sell_fills_count: 0,
+							open_orders_count: 2,
+							resting_quotes: [],
+							event_slug: "cbb-iowast-msrst",
+							market_title: "Iowa State vs Missouri State",
+						},
+					];
+				}
+				return [];
+			},
+			transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(fakeDb),
+		};
+
+		const dashboard = await readTenantWalletDashboardIn(fakeDb as never, {
+			billingAccountId: ACCOUNT_ID,
+			interval: "1W",
+			adapterConfigured: true,
+			readBalance: async () => ({
+				kind: "missing",
+				address: OUR_WALLET as `0x${string}`,
+				connectionKind: "privy_live",
+			}),
+		});
+
+		expect(statsInputs[0]).toEqual(expect.arrayContaining([CID_RESTING, CID_A]));
+		const stats = dashboard.execution.maker_condition_stats ?? [];
+		expect(stats[0]).toMatchObject({
+			conditionId: CID_RESTING,
+			openOrdersCount: 2,
+			eventSlug: "cbb-iowast-msrst",
+			marketTitle: "Iowa State vs Missouri State",
+		});
+		expect(WalletExecutionMakerConditionStatsSchema.parse(stats[0])).toBeTruthy();
+	});
+});
+
+describe("bug.5209 market-group truncation flag", () => {
+	it("groupsTruncated is set only when the 200-group cap drops groups", async () => {
+		const positions = (count: number) =>
+			Array.from({ length: count }, (_, i) => {
+				const cid = `0x${(i + 1).toString(16).padStart(64, "0")}`;
+				return position({
+					positionId: `${cid}:101`,
+					conditionId: cid,
+					eventSlug: `event-${i + 1}`,
+				});
+			});
+		const read = (count: number) =>
+			buildBoundedMarketExposureGroups({
+				db: emptyExposureDb(),
+				billingAccountId: ACCOUNT_ID,
+				walletAddress: OUR_WALLET,
+				mode: "live",
+				livePositions: positions(count),
+			});
+		const under = await read(3);
+		expect(under.groups).toHaveLength(3);
+		expect(under.groupsTruncated).toBe(false);
+		const over = await read(201);
+		expect(over.groups).toHaveLength(200);
+		expect(over.groupsTruncated).toBe(true);
 	});
 });

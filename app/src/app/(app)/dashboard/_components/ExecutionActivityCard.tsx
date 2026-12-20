@@ -19,7 +19,10 @@
  *   - MISSING_MODEL_IS_NOT_EMPTY: when the current-position read model is
  *     unavailable, the Live count and empty state render as unavailable rather
  *     than claiming there are zero open positions.
- *   - OUR_MARKETS_STANDARDIZED_TABLE (task.1791071102): All/Active/Upcoming/Closed
+ *   - OUR_MARKETS_COUNTS (bug.5209): Active = `slate.counts.active` and Holding =
+ *     live `market_groups` (account:read values as is); All/Upcoming/Closed are
+ *     row (event) counts; Upcoming shows `k+` over the capped slate preview.
+ *   - OUR_MARKETS_STANDARDIZED_TABLE (task.1791071102): All/Active/Holding/Upcoming/Closed
  *     under Our markets render the standardized MarketsTable (Positions tab still
  *     renders PositionsTable for token-level Close / Redeem actions).
  *   - SHARED_ACCOUNT_READ: the owner dashboard and approved account-read tools
@@ -55,6 +58,7 @@ import {
   enrichClosedMarketGroups,
   mergeMarketsWithSlate,
   type OurMarketsStageFilter,
+  ourMarketsTabCounts,
 } from "@/app/(app)/_components/markets-table/mergeSlate";
 import { PositionsTable } from "@/app/(app)/_components/positions-table";
 import {
@@ -201,9 +205,12 @@ export function ExecutionActivityCard({
   }, [parsedMakerPolicy]);
   const executionData = dashboard.data?.execution;
   const hasExecutionData = executionData !== undefined;
+  // bug.5209: undefined = stats unavailable, so every row Open renders "—".
   const makerStatsByCondition = useMemo(() => {
+    const stats = executionData?.maker_condition_stats;
+    if (stats === undefined) return undefined;
     const map = new Map<string, WalletExecutionMakerConditionStats>();
-    for (const stat of executionData?.maker_condition_stats ?? []) {
+    for (const stat of stats) {
       map.set(stat.conditionId.toLowerCase(), stat);
     }
     return map;
@@ -375,7 +382,9 @@ function MarketGroupsPanel({
 }: {
   groups: readonly WalletExecutionMarketGroup[];
   slate: PolyAlgorithmSlate | null;
-  makerStatsByCondition: ReadonlyMap<string, WalletExecutionMakerConditionStats>;
+  makerStatsByCondition:
+    | ReadonlyMap<string, WalletExecutionMakerConditionStats>
+    | undefined;
   maxTargetedMarkets: number | null;
   warnings: readonly { code: string; message: string }[];
   hasData: boolean;
@@ -385,13 +394,17 @@ function MarketGroupsPanel({
 }): ReactElement {
   const [statusFilter, setStatusFilter] = useState<OurMarketsStageFilter>("all");
   const [showBench, setShowBench] = useState(false);
-  const { allRows, activeRows, upcomingRows, closedRows } = useMemo(
+  const { allRows, activeRows, holdingRows, upcomingRows, closedRows } = useMemo(
     () => ({
       allRows: mergeMarketsWithSlate(groups, slate, "all", {
         makerStatsByCondition,
         maxTargetedMarkets,
       }),
       activeRows: mergeMarketsWithSlate(groups, slate, "active", {
+        makerStatsByCondition,
+        maxTargetedMarkets,
+      }),
+      holdingRows: mergeMarketsWithSlate(groups, slate, "holding", {
         makerStatsByCondition,
         maxTargetedMarkets,
       }),
@@ -415,6 +428,12 @@ function MarketGroupsPanel({
   const exposureUnavailable = warnings.some(
     (warning) => warning.code === "market_exposure_unavailable"
   );
+  const tabCounts = ourMarketsTabCounts({
+    slate,
+    groups,
+    warnings,
+    upcomingRowCount: upcomingRows.length,
+  });
   const closedInventoryUnavailable =
     exposureUnavailable ||
     warnings.some((warning) => CLOSED_POSITION_UNAVAILABLE_CODES.has(warning.code));
@@ -423,13 +442,7 @@ function MarketGroupsPanel({
   );
   const benchCount = upcomingRows.length - topKUpcomingRows.length;
   const displayedUpcomingRows = showBench ? upcomingRows : topKUpcomingRows;
-  const activeQuotingCount = activeRows.filter(
-    (row) => row.slate?.stage === "quoting"
-  ).length;
-  const activeSlotsCount = Math.max(
-    slate?.counts.active ?? 0,
-    activeQuotingCount
-  );
+  const activeSlotsCount = slate?.counts.active ?? 0;
   const allTargetedSlotsActive =
     maxTargetedMarkets !== null &&
     maxTargetedMarkets > 0 &&
@@ -437,7 +450,9 @@ function MarketGroupsPanel({
   const displayedRows =
     statusFilter === "active"
       ? activeRows
-      : statusFilter === "upcoming"
+      : statusFilter === "holding"
+        ? holdingRows
+        : statusFilter === "upcoming"
         ? displayedUpcomingRows
         : allRows;
 
@@ -455,6 +470,7 @@ function MarketGroupsPanel({
               if (
                 value === "all" ||
                 value === "active" ||
+                value === "holding" ||
                 value === "upcoming" ||
                 value === "closed"
               ) {
@@ -469,16 +485,30 @@ function MarketGroupsPanel({
                 ({exposureUnavailable && allRows.length === 0 ? "—" : allRows.length})
               </span>
             </ToggleGroupItem>
-            <ToggleGroupItem value="active" className="gap-1.5">
+            <ToggleGroupItem
+              value="active"
+              className="gap-1.5"
+              title="Markets quoting now; rows are events"
+            >
               <span className="text-xs">Active</span>
               <span className="font-mono text-muted-foreground text-xs tabular-nums">
-                ({exposureUnavailable && activeRows.length === 0 ? "—" : activeRows.length})
+                ({tabCounts.active})
+              </span>
+            </ToggleGroupItem>
+            <ToggleGroupItem
+              value="holding"
+              className="gap-1.5"
+              title="Events holding shares now"
+            >
+              <span className="text-xs">Holding</span>
+              <span className="font-mono text-muted-foreground text-xs tabular-nums">
+                ({tabCounts.holding})
               </span>
             </ToggleGroupItem>
             <ToggleGroupItem value="upcoming" className="gap-1.5">
               <span className="text-xs">Upcoming</span>
               <span className="font-mono text-muted-foreground text-xs tabular-nums">
-                ({upcomingRows.length})
+                ({tabCounts.upcoming})
               </span>
             </ToggleGroupItem>
             <ToggleGroupItem value="closed" className="gap-1.5">

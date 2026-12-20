@@ -216,6 +216,12 @@ type BoundedTargetLeg = Omit<
 export type BoundedMarketExposureRead = {
   groups: WalletExecutionMarketGroup[];
   truncated: boolean;
+  /**
+   * bug.5209: true only when the 200-group cap dropped market groups. `truncated`
+   * also covers copy-target and position-preview bounds, which leave every
+   * market group present.
+   */
+  groupsTruncated?: boolean;
 };
 
 export type ComparisonReadDiagnostics = {
@@ -438,6 +444,7 @@ export async function buildBoundedMarketExposureGroups(params: {
       0,
       BOUNDED_GROUP_LIMIT
     ),
+    groupsTruncated: selection.groupedCount > BOUNDED_GROUP_LIMIT,
     truncated:
       selection.groupedCount > BOUNDED_GROUP_LIMIT ||
       targetRead.totalParticipants > targetRead.hydratedParticipants ||
@@ -649,6 +656,7 @@ export async function buildBoundedMarketExposureWithCoverage(params: {
         0,
         BOUNDED_GROUP_LIMIT
       ),
+      groupsTruncated: selection.groupedCount > BOUNDED_GROUP_LIMIT,
       truncated:
         selection.groupedCount > BOUNDED_GROUP_LIMIT ||
         targetRead.totalParticipants > targetRead.hydratedParticipants ||
