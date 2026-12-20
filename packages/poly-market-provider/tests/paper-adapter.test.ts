@@ -285,9 +285,14 @@ describe("PaperAdapter — prior-boot orders (bug.5201)", () => {
 		});
 		const expected = {
 			status: "not_found",
-			simulatorLost: { issuedBoot: "0123456789ab", currentBoot: "ba9876543210" },
+			simulatorLost: {
+				issuedBoot: "0123456789ab",
+				currentBoot: "ba9876543210",
+			},
 		};
-		await expect(adapter.getOrder("k-0123456789ab-1")).resolves.toEqual(expected);
+		await expect(adapter.getOrder("k-0123456789ab-1")).resolves.toEqual(
+			expected,
+		);
 		await expect(
 			adapter.cancelOrderWithOutcome("k-0123456789ab-1"),
 		).resolves.toEqual(expected);
@@ -306,11 +311,157 @@ describe("PaperAdapter — prior-boot orders (bug.5201)", () => {
 				...PAPER_ACCOUNT_CONFIG,
 				fetchImpl,
 			});
-			await expect(adapter.getOrder("x")).rejects.toThrow(/get-order failed: 410/);
+			await expect(adapter.getOrder("x")).rejects.toThrow(
+				/get-order failed: 410/,
+			);
 			await expect(adapter.cancelOrderWithOutcome("x")).rejects.toThrow(
 				/cancel-order failed: 410/,
 			);
 		}
+	});
+});
+
+describe("PaperAdapter — boot pin (bug.5203)", () => {
+	const BOOT_A = "0123456789ab";
+	const BOOT_B = "ba9876543210";
+	const receipt = (boot: string) => ({
+		order_id: `k-${boot}-1`,
+		client_order_id: "0x" + "a".repeat(64),
+		status: "open",
+		filled_size_usdc: 0,
+		submitted_at: "2026-12-19T00:00:00Z",
+		bootId: boot,
+	});
+	const withBoot = (body: unknown, boot: string, status = 200) =>
+		new Response(JSON.stringify(body), {
+			status,
+			headers: { "content-type": "application/json", "x-paper-boot-id": boot },
+		});
+	const make = (fetchImpl: typeof fetch, accountId = "acct-pin") => {
+		const lost: unknown[] = [];
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			accountId,
+			startingBalanceUsdc: 10_000,
+			fetchImpl,
+			bootPins: new Map(),
+			onSimulatorLost: (s) => lost.push(s),
+		});
+		return { adapter, lost };
+	};
+
+	it("pins the first boot, stamps receipts, and stays quiet while the boot holds", async () => {
+		const fetchImpl = vi
+			.fn()
+			.mockImplementation(async () => withBoot([], BOOT_A));
+		const { adapter, lost } = make(fetchImpl);
+		await adapter.listOpenOrders();
+		await adapter.listOpenOrders();
+		expect(lost).toEqual([]);
+	});
+
+	it("a changed boot opens one paper_simulator_lost segment and refuses the splicing list once", async () => {
+		let boot = BOOT_A;
+		const fetchImpl = vi
+			.fn()
+			.mockImplementation(async () => withBoot([receipt(boot)], boot));
+		const { adapter, lost } = make(fetchImpl);
+		const first = await adapter.listOpenOrders();
+		expect(first[0]?.attributes).toMatchObject({
+			paper_boot_id: BOOT_A,
+			paper_segment: 0,
+		});
+		expect(first[0]?.attributes?.paper_simulator_lost).toBeUndefined();
+
+		boot = BOOT_B; // sidecar restarted: fresh simulator, fresh seed
+		await expect(adapter.listOpenOrders()).rejects.toMatchObject({
+			details: {
+				error_code: "paper_simulator_lost",
+				operation: "listOpenOrders",
+			},
+		});
+		expect(lost).toHaveLength(1);
+		expect(lost[0]).toMatchObject({
+			accountId: "acct-pin",
+			segment: 1,
+			issuedBoot: BOOT_A,
+			currentBoot: BOOT_B,
+			source: "boot_changed",
+		});
+
+		const after = await adapter.listOpenOrders();
+		expect(lost).toHaveLength(1);
+		expect(after[0]?.attributes).toMatchObject({
+			paper_boot_id: BOOT_B,
+			paper_segment: 1,
+			paper_simulator_lost: { issued_boot: BOOT_A, current_boot: BOOT_B },
+		});
+	});
+
+	it("a recorded 410 simulator_state_lost opens the segment exactly once", async () => {
+		const gone = {
+			detail: {
+				code: "simulator_state_lost",
+				issuedBoot: BOOT_A,
+				currentBoot: BOOT_B,
+			},
+		};
+		const fetchImpl = vi
+			.fn()
+			.mockImplementation(async () => withBoot(gone, BOOT_B, 410));
+		const { adapter, lost } = make(fetchImpl);
+		await expect(adapter.getOrder(`k-${BOOT_A}-1`)).resolves.toEqual({
+			status: "not_found",
+			simulatorLost: { issuedBoot: BOOT_A, currentBoot: BOOT_B },
+		});
+		await adapter.cancelOrderWithOutcome(`k-${BOOT_A}-1`);
+		expect(lost).toHaveLength(1);
+		expect(lost[0]).toMatchObject({ segment: 1, source: "http_410" });
+	});
+
+	it("a placement after the restart is labelled, never a plain continuation", async () => {
+		let boot = BOOT_A;
+		const fetchImpl = vi
+			.fn()
+			.mockImplementation(async () => withBoot(receipt(boot), boot));
+		const { adapter } = make(fetchImpl);
+		const intent = {
+			provider: "polymarket" as const,
+			market_id: "prediction-market:polymarket:0xabc",
+			outcome: "YES",
+			side: "BUY" as const,
+			size_usdc: 5,
+			limit_price: 0.42,
+			client_order_id: "0x" + "a".repeat(64),
+			attributes: { token_id: "tok-1", mode: "paper", placement: "limit" },
+		};
+		await adapter.placeOrder(intent);
+		boot = BOOT_B;
+		const placed = await adapter.placeOrder(intent);
+		expect(placed.attributes).toMatchObject({
+			paper_segment: 1,
+			paper_simulator_lost: { issued_boot: BOOT_A, current_boot: BOOT_B },
+		});
+	});
+
+	it("pins are per account", async () => {
+		const pins = new Map();
+		let boot = BOOT_A;
+		const fetchImpl = vi
+			.fn()
+			.mockImplementation(async () => withBoot([], boot));
+		const mk = (accountId: string) =>
+			new PaperAdapter({
+				sidecarBaseUrl: "http://sidecar:9100",
+				accountId,
+				startingBalanceUsdc: 10_000,
+				fetchImpl,
+				bootPins: pins,
+			});
+		await mk("a").listOpenOrders();
+		boot = BOOT_B;
+		await mk("b").listOpenOrders(); // first sight of b: pins, no loss
+		await expect(mk("a").listOpenOrders()).rejects.toThrow(/simulator lost/);
 	});
 });
 

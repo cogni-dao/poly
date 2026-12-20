@@ -1306,6 +1306,21 @@ async function buildPaperOnlyExecutor(
 			: {}),
 		accountId: account.connectionId,
 		startingBalanceUsdc: Number(account.seedUsdc),
+		// bug.5203: a restarted sidecar re-seeds this account. Say so, loudly;
+		// the adapter labels every later receipt with the new segment.
+		onSimulatorLost: (segment) =>
+			deps.logger.error(
+				{
+					event: "adapter.paper.simulator_lost",
+					billing_account_id: billingAccountId,
+					paper_account_id: segment.accountId,
+					segment: segment.segment,
+					issued_boot: segment.issuedBoot,
+					current_boot: segment.currentBoot,
+					source: segment.source,
+				},
+				"paper sidecar restarted: account simulator state lost",
+			),
 		...(deps.paperSidecarUrl !== undefined
 			? { sidecarBaseUrl: deps.paperSidecarUrl }
 			: {}),

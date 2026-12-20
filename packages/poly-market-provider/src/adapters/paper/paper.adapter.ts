@@ -20,6 +20,12 @@
  *   - PAPER_POPULATES_FILLED_USDC — the receipt's `filled_size_usdc` must reflect the sidecar's
  *     actual fill amount (0 for resting, partial for partial fills, full notional for fills).
  *     Required for `CAP_COUNTS_REALIZED_ON_CANCEL`; without it, cap accounting drifts on paper.
+ *   - PAPER_NEVER_SILENTLY_RESEEDS — the adapter pins the sidecar `X-Paper-Boot-Id` it first
+ *     sees per (sidecar, account). A different boot, or a 410 `simulator_state_lost`, opens a
+ *     new labelled segment (`paper_simulator_lost`): `onSimulatorLost` fires once, the
+ *     detecting `listOpenOrders` refuses, and every receipt placed afterwards carries
+ *     `attributes.paper_segment` + `attributes.paper_simulator_lost`. Two simulators are never
+ *     spliced into one continuous account (bug.5203).
  *   - PAPER_GETORDER_NEVER_NULL — the discriminated `GetOrderResult` is enforced exactly as in
  *     the CLOB adapter (task.0328 CP1).
  * Side-effects: HTTP IO to the loopback sidecar.
@@ -78,7 +84,35 @@ export interface PaperAdapterConfig extends MarketProviderConfig {
 	 * Injectable for tests. Defaults to globalThis.fetch.
 	 */
 	fetchImpl?: typeof fetch;
+	/** Fired once per detected simulator loss. Must not throw into the adapter. */
+	onSimulatorLost?: (segment: PaperSimulatorLostSegment) => void;
+	/** Injectable for tests. Defaults to a process-wide map. */
+	bootPins?: PaperBootPins;
 }
+
+const BOOT_SHAPE = /^[0-9a-f]{12}$/;
+
+/** One detected sidecar restart for one paper account (bug.5203). */
+export interface PaperSimulatorLostSegment {
+	readonly accountId: string;
+	/** 1 for the first restart seen, then 2, ... */
+	readonly segment: number;
+	readonly issuedBoot: string;
+	readonly currentBoot: string;
+	/** ISO-8601 detection time. */
+	readonly detectedAt: string;
+	readonly source: "boot_changed" | "http_410";
+}
+
+interface BootPin {
+	boot: string;
+	segment: number;
+	lost?: PaperSimulatorLostSegment & { listRefused: boolean };
+}
+
+/** Process-wide pins, so a rebuilt adapter for the same account keeps its pin. */
+export type PaperBootPins = Map<string, BootPin>;
+const SHARED_BOOT_PINS: PaperBootPins = new Map();
 
 /** Network timeout for a single sidecar call (ms). */
 const SIDECAR_TIMEOUT_MS = 10_000;
@@ -103,7 +137,8 @@ export class PaperAdapterError extends Error {
 			| "paper_intent_invalid"
 			| "fok_no_match"
 			| "paper_sidecar_http_error"
-			| "paper_sidecar_unavailable";
+			| "paper_sidecar_unavailable"
+			| "paper_simulator_lost";
 		reason: string;
 		error_class: "PaperAdapterError";
 		operation: "placeOrder" | "cancelOrder" | "getOrder" | "listOpenOrders";
@@ -154,6 +189,10 @@ export class PaperAdapter implements MarketProviderPort {
 	private readonly readSource: MarketProviderPort | undefined;
 	private readonly fetchImpl: typeof fetch;
 	private readonly actionDeadlineAt: number | undefined;
+	private readonly onSimulatorLost:
+		| ((segment: PaperSimulatorLostSegment) => void)
+		| undefined;
+	private readonly bootPins: PaperBootPins;
 
 	constructor(config: PaperAdapterConfig = {}) {
 		this.provider = config.providerIdentity ?? "polymarket";
@@ -164,6 +203,8 @@ export class PaperAdapter implements MarketProviderPort {
 		this.actionDeadlineAt = config.actionDeadlineAt;
 		this.startingBalanceUsdc = config.startingBalanceUsdc;
 		this.readSource = config.readSource;
+		this.onSimulatorLost = config.onSimulatorLost;
+		this.bootPins = config.bootPins ?? SHARED_BOOT_PINS;
 		this.fetchImpl =
 			config.fetchImpl ?? (globalThis.fetch.bind(globalThis) as typeof fetch);
 	}
@@ -367,7 +408,7 @@ export class PaperAdapter implements MarketProviderPort {
 				operation: "placeOrder",
 			});
 		}
-		const receipt = OrderReceiptSchema.parse(json);
+		const receipt = this.stampSegment(OrderReceiptSchema.parse(json));
 		if (
 			maker &&
 			(receipt.client_order_id !== intent.client_order_id ||
@@ -486,8 +527,7 @@ export class PaperAdapter implements MarketProviderPort {
 		}
 
 		const json = await response.json();
-		const receipt = OrderReceiptSchema.parse(json);
-		return { found: receipt };
+		return { found: this.stampSegment(OrderReceiptSchema.parse(json)) };
 	}
 
 	/**
@@ -516,6 +556,7 @@ export class PaperAdapter implements MarketProviderPort {
 			detail.issuedBoot === detail.currentBoot
 		)
 			return null;
+		this.openSegment(detail.issuedBoot, detail.currentBoot, "http_410");
 		return { issuedBoot: detail.issuedBoot, currentBoot: detail.currentBoot };
 	}
 
@@ -539,7 +580,101 @@ export class PaperAdapter implements MarketProviderPort {
 				},
 			);
 		}
-		return z.array(OrderReceiptSchema).parse(await response.json());
+		const lost = this.pinKey(account.accountId);
+		const pin = this.bootPins.get(lost);
+		if (pin?.lost && !pin.lost.listRefused) {
+			pin.lost.listRefused = true;
+			throw new PaperAdapterError(
+				`paper simulator lost: sidecar boot ${pin.lost.issuedBoot} -> ${pin.lost.currentBoot}`,
+				{
+					error_code: "paper_simulator_lost",
+					reason: `simulator_state_lost:${pin.lost.issuedBoot}->${pin.lost.currentBoot}`,
+					operation: "listOpenOrders",
+				},
+			);
+		}
+		return z
+			.array(OrderReceiptSchema)
+			.parse(await response.json())
+			.map((r) => this.stampSegment(r));
+	}
+
+	private pinKey(accountId: string): string {
+		return `${this.sidecarBaseUrl}|${accountId}`;
+	}
+
+	/**
+	 * Pin the boot this account's responses come from; a different boot opens a
+	 * new labelled segment. Responses without a well-formed header (an older
+	 * sidecar) pin nothing.
+	 */
+	private observeBoot(response: Response): void {
+		if (!this.accountId) return;
+		const boot = response.headers.get("x-paper-boot-id");
+		if (!boot || !BOOT_SHAPE.test(boot)) return;
+		const pin = this.bootPins.get(this.pinKey(this.accountId));
+		if (!pin) {
+			this.bootPins.set(this.pinKey(this.accountId), { boot, segment: 0 });
+			return;
+		}
+		if (pin.boot !== boot) this.openSegment(pin.boot, boot, "boot_changed");
+	}
+
+	private openSegment(
+		issuedBoot: string,
+		currentBoot: string,
+		source: PaperSimulatorLostSegment["source"],
+	): void {
+		if (!this.accountId) return;
+		const key = this.pinKey(this.accountId);
+		const pin = this.bootPins.get(key);
+		if (pin?.lost?.currentBoot === currentBoot) return;
+		const segment: PaperSimulatorLostSegment = {
+			accountId: this.accountId,
+			segment: (pin?.segment ?? 0) + 1,
+			issuedBoot,
+			currentBoot,
+			detectedAt: new Date().toISOString(),
+			source,
+		};
+		this.bootPins.set(key, {
+			boot: currentBoot,
+			segment: segment.segment,
+			lost: { ...segment, listRefused: false },
+		});
+		try {
+			this.onSimulatorLost?.(segment);
+		} catch {
+			// Observability must never break the adapter.
+		}
+	}
+
+	/** Label a receipt with the boot + segment that produced it. */
+	private stampSegment<T extends { attributes?: Record<string, unknown> }>(
+		receipt: T,
+	): T {
+		const pin = this.accountId
+			? this.bootPins.get(this.pinKey(this.accountId))
+			: undefined;
+		if (!pin) return receipt;
+		return {
+			...receipt,
+			attributes: {
+				...(receipt.attributes ?? {}),
+				paper_boot_id: pin.boot,
+				paper_segment: pin.segment,
+				...(pin.lost
+					? {
+							paper_simulator_lost: {
+								issued_boot: pin.lost.issuedBoot,
+								current_boot: pin.lost.currentBoot,
+								detected_at: pin.lost.detectedAt,
+								source: pin.lost.source,
+							},
+						}
+					: {}),
+			},
+		};
 	}
 
 	/** Preflight `/version` for one named sidecar capability before an admitted placement. */
@@ -557,6 +692,7 @@ export class PaperAdapter implements MarketProviderPort {
 			const response = await this.fetchImpl(`${this.sidecarBaseUrl}/version`, {
 				signal: controller.signal,
 			});
+			this.observeBoot(response);
 			const version = await response.json();
 			if (
 				!response.ok ||
@@ -637,6 +773,7 @@ export class PaperAdapter implements MarketProviderPort {
 			if (dispatchFence && !dispatchFence())
 				throw new PaperDispatchFenceError();
 			const response = await this.fetchImpl(url, request);
+			this.observeBoot(response);
 			if (!readBody) return response;
 			const bytes = await response.arrayBuffer();
 			if (deadline !== undefined && Date.now() >= deadline)

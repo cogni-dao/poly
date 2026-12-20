@@ -80,6 +80,7 @@ Market identity: `market_id` `prediction-market:polymarket:<conditionId>` (or `a
 
 - **Unknown is not zero.** A feed disconnect, gap or reconnect taints every open order on the affected tokens: reads answer `503 feed_gap_unknown` rather than a fill count that might be wrong. Cancel still works.
 - **No silent reseed across restarts.** State is in memory only. An order id from another boot answers `410 {code: simulator_state_lost, issuedBoot, currentBoot}`; any other unknown id is `404`. Exactly one uvicorn worker per sidecar: bootId names that process.
+- **App half (bug.5203).** `PaperAdapter` pins the `X-Paper-Boot-Id` it first sees per (sidecar, account). A different boot or a 410 opens a `paper_simulator_lost` segment: `adapter.paper.simulator_lost` is logged, the detecting `listOpenOrders` refuses once, and later receipts carry `attributes.paper_boot_id`, `paper_segment`, `paper_simulator_lost`. The pin is per app process; durable replay is a gap on task.1791071141.
 - Account starting balance is the tenant's immutable `paper_seed_usdc`; a different seed for a live account is `409 account_seed_mismatch`. Grant caps stay the authorization gate.
 
 ## Memory and lifetime
