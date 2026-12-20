@@ -1360,7 +1360,8 @@ describe("market-maker slate (task.1791071066)", () => {
 				if (scenario.captureNull) return null;
 				const captured = controlEpoch;
 				return () =>
-					captured === controlEpoch && (opts.journal?.controlFresh.value ?? true);
+					captured === controlEpoch &&
+					(opts.journal?.controlFresh.value ?? true);
 			},
 			logger: capture,
 			now: () => nowRef.ms,
@@ -1515,63 +1516,62 @@ describe("market-maker slate (task.1791071066)", () => {
 		await h.lane.stop();
 	});
 
-	it.each([
-		"control disabled",
-		"revision changed",
-		"risk unclear",
-	] as const)("still refuses the entering write on %s (bug.5218)", async (failure) => {
-		const revision = { value: 1 };
-		const riskFails = { value: false };
-		const written: string[] = [];
-		let release: () => void = () => {};
-		const gate = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		const h = slateLane({
-			maxMarkets: 1,
-			live: games.slice(0, 1),
-			risk: {
-				nightLossStopUsd: 30,
-				lossBudgetUsd: 100,
-				maxOpenCostUsd: 100,
-				startMs: Date.parse("2026-12-10T12:00:00Z"),
-			},
-			readRisk: async () => {
-				if (riskFails.value) throw new TypeError("ledger down");
-				return {
-					nightStartMs: guardNightStartMs(SLATE_NOW),
-					nightLossUsd: 0,
-					totalLossUsd: 0,
-					openCostUsd: 0,
-					unmarkedShares: 0,
-				};
-			},
-			journal: {
-				controlFresh: { value: true },
-				revision,
-				write: async (entry, current) => {
-					if (entry.phase === "entering") await gate;
-					if (!current()) return "stale";
-					written.push(entry.phase);
-					return "written";
+	it.each(["control disabled", "revision changed", "risk unclear"] as const)(
+		"still refuses the entering write on %s (bug.5218)",
+		async (failure) => {
+			const revision = { value: 1 };
+			const riskFails = { value: false };
+			const written: string[] = [];
+			let release: () => void = () => {};
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				risk: {
+					nightLossStopUsd: 30,
+					lossBudgetUsd: 100,
+					maxOpenCostUsd: 100,
+					startMs: Date.parse("2026-12-10T12:00:00Z"),
 				},
-			},
-		});
-		await h.prepare();
-		await h.transition();
-		const batch = required(h.batches[0]);
-		if (failure === "control disabled") await h.lane.setExecution(false);
-		else if (failure === "revision changed") revision.value = 2;
-		else {
-			riskFails.value = true;
-			await h.lane.setExecution(true);
-		}
-		release();
-		await tick();
-		await expect(batch.committed).resolves.toBe(false);
-		expect(written).not.toContain("entering");
-		await h.lane.stop();
-	});
+				readRisk: async () => {
+					if (riskFails.value) throw new TypeError("ledger down");
+					return {
+						nightStartMs: guardNightStartMs(SLATE_NOW),
+						nightLossUsd: 0,
+						totalLossUsd: 0,
+						openCostUsd: 0,
+						unmarkedShares: 0,
+					};
+				},
+				journal: {
+					controlFresh: { value: true },
+					revision,
+					write: async (entry, current) => {
+						if (entry.phase === "entering") await gate;
+						if (!current()) return "stale";
+						written.push(entry.phase);
+						return "written";
+					},
+				},
+			});
+			await h.prepare();
+			await h.transition();
+			const batch = required(h.batches[0]);
+			if (failure === "control disabled") await h.lane.setExecution(false);
+			else if (failure === "revision changed") revision.value = 2;
+			else {
+				riskFails.value = true;
+				await h.lane.setExecution(true);
+			}
+			release();
+			await tick();
+			await expect(batch.committed).resolves.toBe(false);
+			expect(written).not.toContain("entering");
+			await h.lane.stop();
+		},
+	);
 
 	it.each(["armed", "active", "entering", "spent", "wrong event"] as const)(
 		"rechecks a restored %s game before allowing execution",

@@ -483,9 +483,11 @@ function createUnavailableWorkItemCommand(): WorkItemCommandPort {
 const CONTAINER_KEY = "bootstrap.container";
 export const DECISION_BATCH_WRITER_KEY = "poly.trading.decision-batch-writer";
 /** task.1791071173 — one Gamma client (its condition caches are facts) per process. */
-export const GAMMA_LIVE_GAME_CLIENT_KEY = "poly.market-data.gamma-live-game-client";
+export const GAMMA_LIVE_GAME_CLIENT_KEY =
+	"poly.market-data.gamma-live-game-client";
 /** task.1791071173 — one shared sports-universe source per process. */
-export const SPORTS_UNIVERSE_SOURCE_KEY = "poly.market-data.sports-universe-source";
+export const SPORTS_UNIVERSE_SOURCE_KEY =
+	"poly.market-data.sports-universe-source";
 let _decisionWriter: DecisionBatchWriter | null = null;
 let _temporalConnection: TemporalConnection | null = null;
 let _workflowClient: WorkflowClient | null = null;
@@ -3253,11 +3255,14 @@ function createContainer(): Container {
 					GAMMA_LIVE_GAME_CLIENT_KEY,
 					() => new gammaModule.GammaLiveGameClient(),
 				);
-				const sportsUniverse = processSingleton(SPORTS_UNIVERSE_SOURCE_KEY, () =>
-					universeModule.createSportsUniverseSource({
-						client: gamma,
-						logger: log as unknown as import("@/adapters/server/market-data/sports-universe-source").SportsUniverseSourceLogger,
-					}),
+				const sportsUniverse = processSingleton(
+					SPORTS_UNIVERSE_SOURCE_KEY,
+					() =>
+						universeModule.createSportsUniverseSource({
+							client: gamma,
+							logger:
+								log as unknown as import("@/adapters/server/market-data/sports-universe-source").SportsUniverseSourceLogger,
+						}),
 				);
 				const gammaMetadata = metadataModule.createGammaMetadataRecorder({
 					db: serviceDb as unknown as Parameters<
