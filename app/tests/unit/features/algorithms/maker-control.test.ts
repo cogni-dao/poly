@@ -1410,6 +1410,88 @@ describe("maker recovery", () => {
 		);
 	});
 
+	it("settles a venue-cleared order (refused as gone, read pending, zero matched) from trades (bug.5233)", async () => {
+		const { recoverMakerOrders } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const cond = `0x${"d".repeat(64)}`;
+		const updateStatus = vi.fn();
+		const ledger = {
+			listMakerRecoveryPage: vi.fn().mockResolvedValue([
+				{
+					client_order_id: "c5",
+					order_id: "venue-c5",
+					mode: "live",
+					status: "open",
+					created_at: new Date("2026-12-20T06:10:30Z"),
+					// The reconciler touches the row every tick: never settled quiet.
+					updated_at: new Date(),
+					attributes: { condition_id: cond },
+				},
+			]),
+			recordMakerCancelAck: vi.fn(),
+			updateStatus,
+		} as never;
+		const refused = vi.fn(async () => ({
+			status: "not_canceled" as const,
+			reason: "order can't be found - already canceled or matched",
+		}));
+		const pendingRead = (matched: boolean) =>
+			vi.fn(async () => ({
+				found: {
+					order_id: "venue-c5",
+					client_order_id: "c5",
+					status: "pending" as const,
+					filled_size_usdc: matched ? 1.2 : 0,
+					...(matched ? { total_shares: 2.5, fill_price: 0.48 } : {}),
+					submitted_at: "2026-12-20T06:10:30Z",
+				},
+			}));
+		const zeroTrades = vi.fn().mockResolvedValue({
+			orderId: "venue-c5",
+			filledShares: 0,
+			filledUsdc: 0,
+			fillPrice: null,
+			tradeIds: [],
+		});
+		const run = (over: Record<string, unknown>) =>
+			recoverMakerOrders({
+				ledger,
+				billingAccountId: "acct",
+				mode: "live",
+				report: vi.fn(),
+				cancel: refused,
+				read: pendingRead(false),
+				strictOpenOrders: true,
+				listOpenOrders: vi.fn(async () => []),
+				readTrades: zeroTrades,
+				...over,
+			} as never);
+
+		// Still on the venue's open-order list: never settles.
+		expect(
+			await run({ listOpenOrders: vi.fn(async () => [{ orderId: "venue-c5" }]) }),
+		).toBe(false);
+		// A degraded (non-strict) open-order list never settles.
+		expect(await run({ strictOpenOrders: undefined })).toBe(false);
+		// Matched shares with no indexed trades yet never settle as zero-fill.
+		expect(await run({ read: pendingRead(true) })).toBe(false);
+		expect(updateStatus).not.toHaveBeenCalled();
+
+		expect(await run({})).toBe(true);
+		expect(updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				order_id: "venue-c5",
+				status: "canceled",
+				filled_size_usdc: 0,
+			}),
+		);
+		expect(zeroTrades).toHaveBeenCalledWith("venue-c5", {
+			market: cond,
+			afterSec: Math.floor(Date.parse("2026-12-20T06:10:30Z") / 1000) - 60,
+		});
+	});
+
 	it("ends a thrown recovery pass in one coded terminal event", async () => {
 		const { recoverMakerOrders } = await import(
 			"@/features/algorithms/market-maker/runtime"

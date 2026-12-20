@@ -146,12 +146,18 @@ async function recoverPage(
 		isNotFound: boolean;
 		/** The venue refused the cancel and the order read failed outright. */
 		refusedUnreadable?: boolean;
+		/**
+		 * bug.5233: the venue refused the cancel as gone and its own read shows
+		 * nothing matched, under a status the adapter does not recognize.
+		 */
+		refusedZeroMatched?: boolean;
 	}): Promise<"resolved" | "unconfirmed"> => {
 		if (
 			!deps.readTrades ||
 			(!opts.isNotFound &&
 				!opts.pendingFillAccounting &&
-				!opts.refusedUnreadable)
+				!opts.refusedUnreadable &&
+				!opts.refusedZeroMatched)
 		) {
 			return "unconfirmed";
 		}
@@ -206,7 +212,9 @@ async function recoverPage(
 			const settledQuiet =
 				Number.isFinite(updatedMs) &&
 				Date.now() - updatedMs >= ZERO_FILL_SETTLE_MS;
-			if (!opts.cancelProven && !settledQuiet) return "unconfirmed";
+			// The venue's own zero matched count is final; trade indexing cannot lag it.
+			if (!opts.cancelProven && !opts.refusedZeroMatched && !settledQuiet)
+				return "unconfirmed";
 			await deps.ledger.updateStatus({
 				client_order_id: opts.row.client_order_id,
 				order_id: opts.orderId,
@@ -359,13 +367,33 @@ async function recoverPage(
 								!/http_status=429/.test(readError ?? "") &&
 								(outcome?.status === "not_canceled" ||
 									outcome?.status === "not_found");
+							// bug.5233: a venue-cleared order (sports clear-book-on-start)
+							// refuses its cancel as gone yet still reads, under a status
+							// the adapter maps to pending. The strict open-order list and
+							// trade history settle it; matched shares keep it unconfirmed.
+							const refusedUnrecognized =
+								deps.strictOpenOrders === true &&
+								result !== null &&
+								"found" in result &&
+								result.found.status === "pending" &&
+								(outcome?.status === "not_canceled" ||
+									outcome?.status === "not_found");
+							const refusedZeroMatched =
+								refusedUnrecognized &&
+								result !== null &&
+								"found" in result &&
+								result.found.filled_size_usdc === 0 &&
+								result.found.total_shares === undefined;
 							const resolved = await tryResolveFromTrades({
 								row,
 								orderId: row.order_id,
 								cancelProven,
-								pendingFillAccounting,
+								pendingFillAccounting:
+									pendingFillAccounting ||
+									(refusedUnrecognized && !refusedZeroMatched),
 								isNotFound,
 								refusedUnreadable,
+								refusedZeroMatched,
 							});
 							if (resolved === "resolved") continue;
 							if (!cancelProven || (result && "found" in result))
