@@ -60,6 +60,7 @@ export const GET = wrapRouteHandlerWithLogging(
           address: null,
           usdc_e: null,
           pusd: null,
+          usdc: null,
           pol: null,
           errors: [],
         };
@@ -79,6 +80,7 @@ export const GET = wrapRouteHandlerWithLogging(
         address: null,
         usdc_e: null,
         pusd: null,
+        usdc: null,
         pol: null,
         errors: [],
       };
@@ -93,6 +95,7 @@ export const GET = wrapRouteHandlerWithLogging(
         funder_address: balances.address,
         usdc_e: balances.usdcE,
         pusd: balances.pusd,
+        usdc: balances.usdc,
         pol: balances.pol,
         error_count: balances.errors.length,
       },
@@ -105,6 +108,7 @@ export const GET = wrapRouteHandlerWithLogging(
       address: balances.address,
       usdc_e: balances.usdcE,
       pusd: balances.pusd,
+      usdc: balances.usdc,
       pol: balances.pol,
       errors: [...balances.errors],
     };
