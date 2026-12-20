@@ -1534,12 +1534,12 @@ describe("market-maker slate (task.1791071066)", () => {
 				nightLossStopUsd: 30,
 				lossBudgetUsd: 100,
 				maxOpenCostUsd: 100,
-				canaryStartMs: Date.parse("2026-12-10T12:00:00Z"),
+				startMs: Date.parse("2026-12-10T12:00:00Z"),
 			},
 			readRisk: async () => {
 				if (riskFails.value) throw new TypeError("ledger down");
 				return {
-					nightStartMs: marketMakerNightStartMs(SLATE_NOW),
+					nightStartMs: guardNightStartMs(SLATE_NOW),
 					nightLossUsd: 0,
 					totalLossUsd: 0,
 					openCostUsd: 0,
