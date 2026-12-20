@@ -117,6 +117,19 @@ describe("order ledger mode stamping (MODE_STAMPED_FROM_ACCOUNT)", () => {
 	});
 });
 
+/** A drizzle-like select chain: every call returns the chain; awaiting it settles with `result`. */
+function pendingChain(result: () => Promise<unknown>): unknown {
+	const chain: unknown = new Proxy(() => {}, {
+		get: (_target, key) =>
+			key === "then"
+				? (ok: (value: unknown) => unknown, bad: (error: unknown) => unknown) =>
+						result().then(ok, bad)
+				: () => chain,
+		apply: () => chain,
+	});
+	return chain;
+}
+
 function recordingPool(label: string, hits: string[]) {
 	const selectFake = fakeSelectDb([]) as unknown as {
 		select: (...args: unknown[]) => unknown;
@@ -202,15 +215,18 @@ describe("order ledger pool isolation (story.5041)", () => {
 		const gate = new Promise<void>((resolve) => {
 			release = resolve;
 		});
-		const transact = db.transaction.bind(db);
+		// bug.5224: a gated single-SELECT read is one statement, not a transaction.
+		const select = db.select.bind(db);
 		let submitted = 0;
-		db.transaction = async (fn) => {
+		db.select = (...args: unknown[]) => {
 			if (++submitted === 1) {
 				entered();
-				await gate;
-				throw new Error("rollback");
+				return pendingChain(async () => {
+					await gate;
+					throw new Error("rollback");
+				});
 			}
-			return transact(fn);
+			return select(...args);
 		};
 		const ledger = createOrderLedger({
 			db,
