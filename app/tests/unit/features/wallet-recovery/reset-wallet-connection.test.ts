@@ -60,6 +60,7 @@ describe("resetWalletConnection", () => {
       address: cleanState.connection?.funderAddress as `0x${string}`,
       usdcE: 0,
       pusd: 0,
+      usdc: 0,
       pol: 0,
       errors: [],
     });
@@ -87,11 +88,31 @@ describe("resetWalletConnection", () => {
     expect(revokeConnection).not.toHaveBeenCalled();
   });
 
+  it("fails closed when only the native USDC read is unavailable (bug.5117)", async () => {
+    getBalances.mockResolvedValue({
+      address: "0x2222222222222222222222222222222222222222",
+      usdcE: 0,
+      pusd: 0,
+      usdc: null,
+      pol: 0,
+      errors: [],
+    });
+
+    const result = await resetWalletConnection(deps, input);
+
+    expect(result).toMatchObject({
+      outcome: "blocked",
+      blockedReason: "balance_read_failed",
+    });
+    expect(revokeConnection).not.toHaveBeenCalled();
+  });
+
   it("fails closed when any balance read is unavailable", async () => {
     getBalances.mockResolvedValue({
       address: "0x2222222222222222222222222222222222222222",
       usdcE: null,
       pusd: 0,
+      usdc: 0,
       pol: 0,
       errors: ["polygon_rpc:timeout"],
     });
@@ -168,13 +189,14 @@ describe("resetWalletConnection", () => {
     expect(revokeConnection).not.toHaveBeenCalled();
   });
 
-  it.each(["usdcE", "pusd", "pol"] as const)(
+  it.each(["usdcE", "pusd", "usdc", "pol"] as const)(
     "blocks when %s has a residual balance",
     async (asset) => {
       getBalances.mockResolvedValue({
         address: "0x2222222222222222222222222222222222222222",
         usdcE: 0,
         pusd: 0,
+        usdc: 0,
         pol: 0,
         errors: [],
         [asset]: 0.01,
