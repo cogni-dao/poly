@@ -66,7 +66,11 @@ export function createEntryJournal(
 	const pending = new Map<string, Change>();
 	const retrying = new Map<string, MakerEntry>();
 	const writing = new Map<string, Promise<void>>();
-	async function commit(entry: MakerEntry, allowed: () => boolean) {
+	// bug.5230: "final" = the guarded upsert refused it; its causes do not clear, so no retry.
+	async function commit(
+		entry: MakerEntry,
+		allowed: () => boolean,
+	): Promise<boolean | "final"> {
 		const id = entry.conditionId;
 		const fields = {
 			event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -131,7 +135,7 @@ export function createEntryJournal(
 					},
 					"maker entry no longer current",
 				);
-				return false;
+				return result === "stale" ? false : "final";
 			} catch {
 				log.warn(
 					{ ...fields, phase: "entry_write_failed", attempt },
@@ -144,11 +148,12 @@ export function createEntryJournal(
 	async function flush(id: string) {
 		for (let change = pending.get(id); change; change = pending.get(id)) {
 			const { entry, allowed, done } = change;
-			const ok = await commit(entry, allowed);
+			const outcome = await commit(entry, allowed);
+			const ok = outcome === true;
 			if (pending.get(id) !== change) continue;
 			pending.delete(id);
 			if (
-				!ok &&
+				outcome === false &&
 				entry.phase !== "entering" &&
 				entry.phase !== "active" &&
 				deps.revision() === entry.revision
