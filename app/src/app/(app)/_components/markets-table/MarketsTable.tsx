@@ -32,6 +32,7 @@ import {
   getSortedRowModel,
   type PaginationState,
   useReactTable,
+  type Updater,
   type VisibilityState,
 } from "@tanstack/react-table";
 import type { ReactElement } from "react";
@@ -62,12 +63,46 @@ export type MarketsTableProps = {
   emptyMessage?: string | undefined;
 };
 
+const NARROW_QUERY = "(max-width: 639px)";
+
+/** True below 640 px. The table mounts client-side, so this is safe at render. */
+function isNarrowViewport(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia(NARROW_QUERY).matches
+  );
+}
+
 function defaultVisibility(
   showCopyColumns: boolean,
   showSlateColumns: boolean,
-  statusFilter: StatusFilter
+  statusFilter: StatusFilter,
+  narrow: boolean
 ): VisibilityState {
   const isClosed = statusFilter === "closed";
+  // MOBILE_FIRST (poly-frontend-expert): below 640 px only Market and P/L show;
+  // the rest stay one tap away in the column menu.
+  if (narrow) {
+    return {
+      expand: true,
+      market: true,
+      pnl: true,
+      stage: false,
+      starts: false,
+      size: false,
+      vwap: false,
+      ourEntry: false,
+      ourValue: false,
+      fillsOpen: false,
+      trades: false,
+      pairEdge: false,
+      targetEntry: false,
+      targetValue: false,
+      status: false,
+      hedges: false,
+    };
+  }
   return {
     expand: true,
     market: true,
@@ -105,9 +140,18 @@ export function MarketsTable({
     [groups, statusFilter]
   );
 
+  const [narrow, setNarrow] = useState(isNarrowViewport);
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const query = window.matchMedia(NARROW_QUERY);
+    const update = () => setNarrow(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+
   const columns = useMemo(
-    () => makeColumns({ showCopyColumns }),
-    [showCopyColumns]
+    () => makeColumns({ showCopyColumns, narrow }),
+    [showCopyColumns, narrow]
   );
   const [mounted, setMounted] = useState(false);
   const [nowMs, setNowMs] = useState<number | null>(null);
@@ -119,27 +163,30 @@ export function MarketsTable({
     return () => clearInterval(timer);
   }, []);
 
-  const [columnVisibility, setColumnVisibility] =
-    useState<VisibilityState>(() =>
-      defaultVisibility(showCopyColumns, showSlateColumns, statusFilter)
-    );
 
-  useEffect(() => {
-    const isClosed = statusFilter === "closed";
-    setColumnVisibility((prev) => ({
-      ...prev,
-      stage: showSlateColumns,
-      starts: showSlateColumns || isClosed,
-      size: showCopyColumns && showSlateColumns,
-      vwap: showCopyColumns && showSlateColumns,
-      fillsOpen: !showCopyColumns && !isClosed,
-      trades: !showCopyColumns && isClosed,
-      pairEdge: !showCopyColumns && isClosed,
-      targetEntry: showCopyColumns,
-      targetValue: showCopyColumns,
-      hedges: showCopyColumns,
-    }));
-  }, [showCopyColumns, showSlateColumns, statusFilter]);
+  // Visibility is computed at render: the defaults for this width and filter,
+  // plus only the columns the user toggled away from those defaults.
+  const defaults = useMemo(
+    () =>
+      defaultVisibility(showCopyColumns, showSlateColumns, statusFilter, narrow),
+    [showCopyColumns, showSlateColumns, statusFilter, narrow]
+  );
+  const [userVisibility, setUserVisibility] = useState<VisibilityState>({});
+  const columnVisibility = useMemo<VisibilityState>(
+    () => ({ ...defaults, ...userVisibility }),
+    [defaults, userVisibility]
+  );
+  const onColumnVisibilityChange = (updater: Updater<VisibilityState>) => {
+    setUserVisibility((prev) => {
+      const current = { ...defaults, ...prev };
+      const next = typeof updater === "function" ? updater(current) : updater;
+      const overrides: VisibilityState = {};
+      for (const [key, visible] of Object.entries(next)) {
+        if (defaults[key] !== visible) overrides[key] = visible;
+      }
+      return overrides;
+    });
+  };
   const [pagination, setPagination] = useState<PaginationState>({
     pageIndex: 0,
     pageSize: PAGE_SIZE,
@@ -148,14 +195,18 @@ export function MarketsTable({
     () => data.find((group) => canExpandMarketGroup(group))?.groupKey ?? null,
     [data]
   );
+  // Rows start collapsed on a phone; on wider screens the first expandable row opens.
   const [expanded, setExpanded] = useState<ExpandedState>(() =>
-    firstExpandableKey ? { [firstExpandableKey]: true } : {}
+    firstExpandableKey && !isNarrowViewport()
+      ? { [firstExpandableKey]: true }
+      : {}
   );
 
   // Keep the first expandable row expanded on first mount when position data arrives.
   useEffect(() => {
     setExpanded((current) => {
       if (!firstExpandableKey) return current;
+      if (isNarrowViewport()) return current;
       if (Object.keys(current).length > 0) return current;
       return { [firstExpandableKey]: true };
     });
@@ -188,7 +239,7 @@ export function MarketsTable({
     getSortedRowModel: getSortedRowModel(),
     getExpandedRowModel: getExpandedRowModel(),
     state: { columnVisibility, pagination, expanded },
-    onColumnVisibilityChange: setColumnVisibility,
+    onColumnVisibilityChange,
     onPaginationChange: setPagination,
     onExpandedChange: setExpanded,
   });

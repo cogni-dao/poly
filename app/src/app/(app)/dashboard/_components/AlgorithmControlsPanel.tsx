@@ -257,7 +257,11 @@ export function AlgorithmControlsPanel({
 	principalId: string;
 }): ReactElement {
 	const queryClient = useQueryClient();
-	const [collapsed, setCollapsed] = useState(false);
+	// MOBILE_FIRST (poly-frontend-expert): `null` means the default, set by CSS:
+	// expanded from `sm` up, collapsed on a phone so the wallet total is in the
+	// first screen. No post-mount effect, so no layout shift. A click sets an
+	// explicit choice.
+	const [collapsed, setCollapsed] = useState<boolean | null>(null);
 	const [transitionUntilMs, setTransitionUntilMs] = useState<number | null>(
 		null,
 	);
@@ -371,17 +375,30 @@ export function AlgorithmControlsPanel({
 					<button
 						type="button"
 						aria-label={
-							collapsed
+							collapsed === true
 								? "Expand algorithm controls"
-								: "Collapse algorithm controls"
+								: collapsed === false
+									? "Collapse algorithm controls"
+									: "Show or hide algorithm controls"
 						}
-						onClick={() => setCollapsed((prev) => !prev)}
+						onClick={() =>
+							setCollapsed((prev) =>
+								prev === null
+									? !window.matchMedia?.("(max-width: 639px)").matches
+									: !prev,
+							)
+						}
 						className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
 					>
-						{collapsed ? (
+						{collapsed === true ? (
 							<ChevronDown className="size-4" aria-hidden />
-						) : (
+						) : collapsed === false ? (
 							<ChevronUp className="size-4" aria-hidden />
+						) : (
+							<>
+								<ChevronDown className="size-4 sm:hidden" aria-hidden />
+								<ChevronUp className="hidden size-4 sm:block" aria-hidden />
+							</>
 						)}
 					</button>
 				</div>
@@ -407,8 +424,13 @@ export function AlgorithmControlsPanel({
 					</div>
 				) : null}
 
-				{collapsed ? null : (
-					<>
+				{collapsed === true ? null : (
+					<div
+						className={cn(
+							"flex flex-col gap-4",
+							collapsed === null && "max-sm:hidden",
+						)}
+					>
 						{grantsQuery.isError ? (
 							<p role="alert" className="text-destructive text-xs">
 								{grantsQuery.error instanceof Error
@@ -511,7 +533,7 @@ export function AlgorithmControlsPanel({
 								})}
 							</div>
 						)}
-					</>
+					</div>
 				)}
 			</CardContent>
 		</Card>
