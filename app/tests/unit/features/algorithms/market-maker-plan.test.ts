@@ -3,11 +3,10 @@
 
 /**
  * The market-maker-pricing-engine falsifiers (task.1791071054), the planner
- * purity guard, the run-fact split and the build-time planner digest.
+ * purity guard and the run-fact split (the digest test: market-selector.test.ts).
  */
 
-import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -29,10 +28,7 @@ import {
 	staleOwnedBids,
 } from "@/features/algorithms/market-maker";
 import { planTwoSidedQuotes } from "@/features/algorithms/market-maker/planner/plan";
-import {
-	createMarketMakerRuntime,
-	MARKET_MAKER_PLANNER_DIGEST,
-} from "@/features/algorithms/market-maker/runtime";
+import { createMarketMakerRuntime } from "@/features/algorithms/market-maker/runtime";
 import { createMarketMakerFactsFeed } from "@/features/algorithms/market-maker/runtime/lane/facts-feed";
 
 const NOW = Date.parse("2026-12-10T23:00:00.000Z");
@@ -1092,32 +1088,7 @@ function forbiddenPlannerUses(source: string): string[] {
 	return found;
 }
 
-/** `git rev-parse HEAD:<dir>` for a flat directory, computed from the files. */
-function gitTreeHash(dir: string): string {
-	const entries = readdirSync(dir)
-		.map((name) => {
-			const file = path.join(dir, name);
-			const stat = statSync(file);
-			if (!stat.isFile())
-				throw new Error(`planner dir must stay flat: ${name}`);
-			const data = readFileSync(file);
-			const blob = createHash("sha1")
-				.update(Buffer.concat([Buffer.from(`blob ${data.length}\0`), data]))
-				.digest();
-			const mode = stat.mode & 0o111 ? "100755" : "100644";
-			return {
-				name,
-				bytes: Buffer.concat([Buffer.from(`${mode} ${name}\0`), blob]),
-			};
-		})
-		.sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
-	const body = Buffer.concat(entries.map((entry) => entry.bytes));
-	return createHash("sha1")
-		.update(Buffer.concat([Buffer.from(`tree ${body.length}\0`), body]))
-		.digest("hex");
-}
-
-describe("market-maker planner boundary and digest", () => {
+describe("market-maker planner boundary", () => {
 	it("the purity guard rejects I/O and outside imports and accepts relative imports", () => {
 		expect(
 			forbiddenPlannerUses('import type { X } from "./plan";\nconst a = 1;'),
@@ -1131,12 +1102,11 @@ describe("market-maker planner boundary and digest", () => {
 
 	it("the planner directory imports nothing outside itself and does no I/O", () => {
 		const files = readdirSync(PLANNER_DIR);
-		// task.1791071081: the v0 ranker lives here so the planner digest covers it;
-		// task.1791071082: so does the eager stale check.
+		// task.1791071082: the eager stale check lives here so the digest covers
+		// it; story.5052: the ranker is the market-ranker selector's rule file.
 		expect(files.sort()).toEqual([
 			"input-split.ts",
 			"plan.ts",
-			"rank-markets.ts",
 			"stale-bids.ts",
 		]);
 		for (const file of files) {
@@ -1146,11 +1116,6 @@ describe("market-maker planner boundary and digest", () => {
 				),
 			).toEqual([]);
 		}
-	});
-
-	it("the committed planner digest is the git tree hash of the planner directory", () => {
-		// On drift, paste this value into market-maker-planner-digest.ts.
-		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(gitTreeHash(PLANNER_DIR));
 	});
 });
 
@@ -3363,5 +3328,116 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		});
 		expect(afterNewFill.reason).toBe("filled_leg_pause");
 		expect(afterNewFill.orders.map((o) => o.tokenId)).toEqual([B]);
+	});
+});
+
+describe("poly.market-maker.two-sided v1 inventory lean (skewSharesPerTick)", () => {
+	const LEAN: MarketMakerConfig = {
+		...DEFAULT_MARKET_MAKER_CONFIG,
+		engineVersion: "v1",
+		realizedLegCap: false,
+		cancelP95Ms: 5_000,
+		marketCapUsd: 1_000,
+		inventoryCapShares: 1_000,
+		skewSharesPerTick: 5,
+	};
+	const heldA = (shares: number): MarketMakerInput =>
+		input({
+			account: {
+				holdings:
+					shares > 0 ? [{ tokenId: A, shares, costUsdc: shares * 0.48 }] : [],
+				foreignExposure: [],
+				observedAtMs: NOW - 1_000,
+			},
+		});
+	const bidOf = (result: MarketMakerPlan, tokenId: string) =>
+		result.quotes.find((quote) => quote.tokenId === tokenId)?.limitPrice ??
+		null;
+
+	it("leans by its own step: round(n / skewSharesPerTick) ticks, heavy down and light up", () => {
+		const flat = plan(heldA(0), LEAN);
+		const leaned = plan(heldA(20), LEAN);
+		expect(flat.reason).toBe("quoted");
+		expect(bidOf(flat, A)).toBe(0.46);
+		expect(bidOf(leaned, A)).toBe(0.42);
+		// light leg rises by the lean but never above fair - 1 tick (0.51)
+		expect(bidOf(leaned, B)).toBe(0.51);
+	});
+
+	it("LEAN_NOT_CAP: below the cap, the cap value never changes a bid", () => {
+		for (let n = 0; n <= 195; n += 5) {
+			const at200 = plan(heldA(n), { ...LEAN, inventoryCapShares: 200 });
+			const at1000 = plan(heldA(n), { ...LEAN, inventoryCapShares: 1_000 });
+			expect(at200.quotes).toEqual(at1000.quotes);
+		}
+	});
+
+	it("MONOTONE: more unmatched shares never raise the heavy bid nor lower the light bid", () => {
+		let lastHeavy = Number.POSITIVE_INFINITY;
+		let lastLight = Number.NEGATIVE_INFINITY;
+		for (let n = 0; n <= 200; n += 5) {
+			const result = plan(heldA(n), LEAN);
+			const heavy = bidOf(result, A);
+			const light = bidOf(result, B);
+			if (heavy !== null) {
+				expect(heavy).toBeLessThanOrEqual(lastHeavy);
+				lastHeavy = heavy;
+			}
+			expect(light).not.toBeNull();
+			expect(light as number).toBeGreaterThanOrEqual(lastLight);
+			lastLight = light as number;
+		}
+	});
+
+	it("a heavy bid leaned below one tick withholds that leg (lean_floor) and keeps the hedge quoted", () => {
+		const result = plan(heldA(240), LEAN);
+		expect(result).toMatchObject({
+			status: "ready",
+			reason: "inventory_cap",
+			detail: "lean_floor",
+		});
+		expect(bidOf(result, A)).toBeNull();
+		expect(bidOf(result, B)).toBe(0.51);
+	});
+
+	it("a leg the hard cap withholds keeps the v1.0.0 detail, not lean_floor", () => {
+		const result = plan(heldA(240), { ...LEAN, inventoryCapShares: 200 });
+		expect(result).toMatchObject({
+			status: "ready",
+			reason: "inventory_cap",
+			detail: "unmatched_shares",
+		});
+		expect(bidOf(result, A)).toBeNull();
+	});
+
+	it("absent skewSharesPerTick keeps the v1.0.0 lean round(2n / cap)", () => {
+		const { skewSharesPerTick: _omit, ...v100 } = LEAN;
+		const result = plan(heldA(20), { ...v100, inventoryCapShares: 40 });
+		// round(2 * 20 / 40) = 1 tick
+		expect(bidOf(result, A)).toBe(0.45);
+	});
+});
+
+describe("LEAN_NEUTRAL_AT_R: R + skewSharesPerTick 5 plans exactly as R", () => {
+	it("gives identical plans for every unmatched count below R's cap", async () => {
+		const { MARKET_MAKER_REFERENCE_CONFIG } = await import(
+			"@/features/algorithms/market-maker/presets"
+		);
+		const R = { ...MARKET_MAKER_REFERENCE_CONFIG, cancelP95Ms: 5_000 };
+		for (const shares of [0, 1, 2.5, 3, 5, 7.5, 8, 9, 9.99]) {
+			for (const heavy of [A, B]) {
+				const value = input({
+					account: {
+						holdings:
+							shares > 0 ? [{ tokenId: heavy, shares, costUsdc: shares * 0.5 }] : [],
+						foreignExposure: [],
+						observedAtMs: NOW - 1_000,
+					},
+				});
+				expect(plan(value, { ...R, skewSharesPerTick: 5 })).toEqual(
+					plan(value, R),
+				);
+			}
+		}
 	});
 });

@@ -92,6 +92,7 @@ export {
 	type PortfolioSnapshotBinding,
 	portfolioSnapshotAccountReadHandler,
 	portfolioSnapshotExtra,
+	portfolioSnapshotServerTiming,
 	type WalletDashboardReadDiagnostics,
 } from "./portfolio-snapshot";
 export {

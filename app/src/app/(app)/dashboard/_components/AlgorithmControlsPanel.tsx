@@ -728,6 +728,11 @@ function MakerPolicyEditor({
 						kind: "ranked_universe",
 						liveSlots: Number.parseInt(liveSlots, 10),
 						paperSlots: Number.parseInt(paperSlots, 10),
+						// The form does not edit the sports filter; keep the saved one.
+						...(policy.market.kind === "ranked_universe" &&
+						policy.market.sports !== undefined
+							? { sports: policy.market.sports }
+							: {}),
 					}
 				: marketKind === "condition"
 					? { kind: "condition", conditionId: conditionId.trim() }
@@ -736,15 +741,9 @@ function MakerPolicyEditor({
 		const candidate = {
 			market,
 			config: {
-				...(policy.config.observationSlots !== undefined
-					? { observationSlots: policy.config.observationSlots }
-					: {}),
-				...(policy.config.lookaheadMs !== undefined
-					? { lookaheadMs: policy.config.lookaheadMs }
-					: {}),
-				...(policy.config.firstEntryWindowMs !== undefined
-					? { firstEntryWindowMs: policy.config.firstEntryWindowMs }
-					: {}),
+				// Keep every saved key the form does not edit (engineVersion and the
+				// v1 keys); the form fields below override only what they show.
+				...policy.config,
 				pairSum: Number.parseFloat(pairSum),
 				levels: 1 as const,
 				sizeShares: Number.parseFloat(sizeShares),

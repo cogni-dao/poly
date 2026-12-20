@@ -3,7 +3,7 @@
 
 /**
  * Module: `@features/algorithms/market-maker/presets`
- * Purpose: The maker algorithm library (task.1791071126): seven named presets
+ * Purpose: The maker algorithm library (task.1791071126): eight named presets
  *   of `poly.market-maker.two-sided` on one build. Each is the production
  *   revision-16 reference config plus at most one named change, with its
  *   roadmap row, hypothesis and falsifier fixed before any run.
@@ -14,8 +14,9 @@
  *   - REFERENCE_IS_PRODUCTION_R16 — `R.config` hashes to
  *     `MARKET_MAKER_REFERENCE_CONFIG_HASH` (asserted in the unit test).
  *   - ONE_CHANGE_EACH — every other preset differs from `R.config` in exactly
- *     the key named by its `changedKey`.
- *   - HYPOTHESES_ARE_DIRECTIONAL — effects are directional only; seven trials
+ *     the key named by its `changedKey`, apart from `neutralKeys` that are
+ *     proven plan-neutral at R (L5: `skewSharesPerTick` 5 equals R's lean).
+ *   - HYPOTHESES_ARE_DIRECTIONAL — effects are directional only; eight trials
  *     on few games cannot prove edge (quant-proof-checklist).
  * Side-effects: none
  * Links: https://poly.cognidao.org/work/items/task.1791071126,
@@ -70,7 +71,8 @@ export type MarketMakerPresetId =
 	| "H103"
 	| "F60"
 	| "S3"
-	| "V2";
+	| "V2"
+	| "L5";
 
 /** Which pre-registered keep/drop rule the venue per-account report is judged by. */
 export type MarketMakerPresetRule =
@@ -84,6 +86,11 @@ export interface MarketMakerPreset {
 	readonly change: string | null;
 	/** The single config key that differs from the reference; `null` for R. */
 	readonly changedKey: keyof MarketMakerConfig | null;
+	/**
+	 * Keys that also differ from R but are proven plan-neutral at R's other
+	 * values (unit test LEAN_NEUTRAL_AT_R); never verdict-bearing.
+	 */
+	readonly neutralKeys?: readonly (keyof MarketMakerConfig)[];
 	/** Roadmap row it tests (market-making-roadmap P3); `null` for R. */
 	readonly roadmapRow: string | null;
 	readonly hypothesis: string;
@@ -197,6 +204,29 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 			],
 			rule: "net_per_settled_market_not_above_R",
 			config: variant("velocityPauseCents", 2),
+		},
+		{
+			id: "L5",
+			name: "maker-l5-lean-replaces-cap-50",
+			change:
+				"inventoryCapShares 10 -> 50 at a fixed lean of 5 shares per tick (skewSharesPerTick 5, neutral at R)",
+			changedKey: "inventoryCapShares",
+			neutralKeys: ["skewSharesPerTick"],
+			roadmapRow: RESIDUAL,
+			hypothesis:
+				"R stops earning pair income once 10 shares are unmatched; a continuous lean keeps two-sided flow without raising residual loss at settlement.",
+			falsifier: FALSIFIER,
+			explanatoryReads: [
+				"unmatched settlement loss",
+				"max unmatched shares per market",
+				"decisions quoting the heavy leg at unmatched >= 10",
+			],
+			rule: "net_per_settled_market_not_above_R",
+			config: Object.freeze({
+				...MARKET_MAKER_REFERENCE_CONFIG,
+				skewSharesPerTick: 5,
+				inventoryCapShares: 50,
+			}),
 		},
 	] satisfies readonly MarketMakerPreset[],
 );

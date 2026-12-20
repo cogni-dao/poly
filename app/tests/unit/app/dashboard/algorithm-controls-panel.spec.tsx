@@ -293,6 +293,81 @@ describe("AlgorithmControlsPanel", () => {
 		});
 	});
 
+	it("a dashboard save keeps the saved config keys the form does not edit (engineVersion, v1 keys)", async () => {
+		const v1Policy = {
+			...VALID_POLICY,
+			market: { ...VALID_POLICY.market, sports: ["nba", "cs2"] },
+			config: { ...VALID_POLICY.config, engineVersion: "v1", cancelP95Ms: 1500 },
+		};
+		const posts: Array<Record<string, unknown>> = [];
+		const fetchMock = vi.fn(
+			async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input);
+				if (
+					url.includes("/api/v1/poly/account/algorithms") &&
+					init?.method === "POST"
+				) {
+					posts.push(JSON.parse(String(init.body)));
+					return new Response(
+						JSON.stringify({ code: "stop", message: "stop" }),
+						{ status: 422, headers: { "Content-Type": "application/json" } },
+					);
+				}
+				if (url.includes("/api/v1/poly/account/algorithms")) {
+					return new Response(
+						JSON.stringify({
+							billing_account_id: "acct-1",
+							environment: "local",
+							complete: true,
+							algorithms: [
+								{
+									assignmentId: "market-maker:local",
+									algorithmId: "poly.market-maker.two-sided",
+									desiredEnabled: false,
+									revision: 4,
+									configStatus: "available",
+									effectiveConfig: v1Policy,
+									riskStartMs: null,
+									stopStatus: "confirmed",
+									stopObservedAt: new Date().toISOString(),
+									observation: null,
+								},
+							],
+						}),
+						{ status: 200, headers: { "Content-Type": "application/json" } },
+					);
+				}
+				if (url.includes("/api/v1/poly/wallet/grants")) {
+					return new Response(JSON.stringify({ connected: true, grant: null }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					});
+				}
+				return new Response("Not found", { status: 404 });
+			},
+		);
+		vi.stubGlobal("fetch", fetchMock);
+
+		renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
+		fireEvent.click(await screen.findByRole("button", { name: "Config" }));
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+		await waitFor(() => expect(posts).toHaveLength(1));
+		expect(posts[0]).toMatchObject({
+			action: "configure",
+			config: {
+				market: { kind: "ranked_universe", sports: ["nba", "cs2"] },
+				config: {
+					engineVersion: "v1",
+					cancelP95Ms: 1500,
+					pairSum: 0.99,
+					realizedLegCap: true,
+				},
+				risk: { nightLossStopUsd: 25 },
+			},
+		});
+	});
+
 	it("surfaces read errors transparently instead of hiding them", async () => {
 		vi.stubGlobal(
 			"fetch",

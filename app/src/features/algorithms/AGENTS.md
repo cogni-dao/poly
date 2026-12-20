@@ -13,6 +13,7 @@ Plugin home for every Poly trading algorithm family (`copy-trade/`, `market-make
 
 ## Pointers
 
+- **Required gate:** any design, implement or review here runs [poly-algorithm-principles-expert](https://poly.cognidao.org/knowledge/poly-algorithm-principles-expert). Design and review artifacts record its `Component split` row. Algorithm, market selector and assignment guard are separate components; a change lives in exactly one, plus wiring.
 - [Poly algorithm contract](https://poly.cognidao.org/knowledge/poly-algorithm-contract)
 - [Poly copy-trade pipeline](https://poly.cognidao.org/knowledge/poly-copy-trade-pipeline)
 - Sibling layers: [../trading/AGENTS.md](../trading/AGENTS.md), [../wallet-watch/AGENTS.md](../wallet-watch/AGENTS.md), [../capability-plane/AGENTS.md](../capability-plane/AGENTS.md)
@@ -35,7 +36,8 @@ Plugin home for every Poly trading algorithm family (`copy-trade/`, `market-make
 
 - **Pure root & pure family barrels:** `index.ts`, `contract.ts`, `registry.ts`, `<family>/index.ts`, `<family>/definition.ts`, `<family>/control.ts`, and `<family>/planner/**` perform zero I/O and never import `runtime/`, `features/trading/`, `features/wallet-watch/`, DB, env, or clocks.
 - **No cross-family imports:** `<familyA>/` never imports `<familyB>/`.
-- **Flat maker planner:** `market-maker/planner/` contains only the four pure files (`input-split.ts`, `plan.ts`, `rank-markets.ts`, `stale-bids.ts`) with `./*` relative imports only; its git tree hash is `MARKET_MAKER_PLANNER_DIGEST`.
+- **Flat maker planner:** `market-maker/planner/` contains only the three pure files (`input-split.ts`, `plan.ts`, `stale-bids.ts`) with `./*` relative imports only. `MARKET_MAKER_PLANNER_DIGEST` is one git tree hash over these files plus `selectors/market-ranker/rules/*.ts`, keyed by file name (story.5052).
+- **Market selectors:** `selectors/` is the one non-family directory ([market-selector-contract](https://poly.cognidao.org/knowledge/market-selector-contract)). Selector files are pure and import no family; `rules/` stays flat with relative imports only. Code outside `selectors/` imports only the `selectors` barrel.
 - **Runtime isolation:** `<family>/runtime/` calls `evaluateAlgorithm()` and injects ports / `@/features/trading` (never `@/adapters/*`, `@/bootstrap/*`, `@/app/*`).
 
 ## Public Surface
