@@ -188,6 +188,8 @@ export const POST = wrapRouteHandlerWithLogging(
       expectedPayoutUsdc: decision.expectedPayoutUsdc.toString(),
       lifecycleState: "winner",
     });
+    // task.1791071188: an idle worker waits 60 s between claims; claim this job next tick.
+    pipeline.wakeWorker();
     await mirrorRedeemLifecycleToLedger(
       {
         orderLedger: container.orderLedger,

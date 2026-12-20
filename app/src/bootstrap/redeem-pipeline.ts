@@ -107,6 +107,8 @@ export interface RedeemPipelineHandles {
   redeemJobs: RedeemJobsPort;
   funderAddress: `0x${string}`;
   billingAccountId: string;
+  /** task.1791071188: call after any enqueue so this tenant's idle worker claims on its next tick. */
+  wakeWorker: () => void;
   stop: () => void;
 }
 
@@ -256,6 +258,8 @@ async function startOneTenantPipeline(
   const marketOutcomes = new DrizzleMarketOutcomesAdapter(deps.serviceDb);
   const dataApiClient = new PolymarketDataApiClient();
 
+  // task.1791071188: the subscriber wakes this tenant's idle worker on enqueue.
+  let wakeWorker: () => void = () => {};
   const subscriber = new RedeemSubscriber({
     redeemJobs,
     marketOutcomes,
@@ -265,6 +269,7 @@ async function startOneTenantPipeline(
     dataApiClient,
     funderAddress,
     logger: log,
+    onEnqueued: () => wakeWorker(),
   });
   const worker = new RedeemWorker({
     redeemJobs,
@@ -280,6 +285,7 @@ async function startOneTenantPipeline(
     tickIntervalMs: deps.tickIntervalMs ?? REDEEM_WORKER_DRAIN_INTERVAL_MS,
     reaperIntervalMs: REDEEM_POLL_INTERVAL_MS,
   });
+  wakeWorker = () => worker.wake();
 
   const initialFromBlock =
     deps.initialFromBlock ?? (await publicClient.getBlockNumber());
@@ -420,6 +426,7 @@ async function startOneTenantPipeline(
     redeemJobs,
     funderAddress,
     billingAccountId,
+    wakeWorker: () => worker.wake(),
     stop: () => {
       clearTimeout(firstDiffTimeout);
       clearInterval(diffTimer);
