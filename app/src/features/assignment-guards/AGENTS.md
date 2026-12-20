@@ -15,6 +15,7 @@ Loss and capital stops of one algorithm assignment (story.5046), decided above t
 
 - [Assignment guard design](https://poly.cognidao.org/knowledge/algorithm-assignment-allocation-gate)
 - [Poly algorithm contract](https://poly.cognidao.org/knowledge/poly-algorithm-contract)
+- **Required gate:** any design, implement or review here runs [poly-algorithm-principles-expert](https://poly.cognidao.org/knowledge/poly-algorithm-principles-expert). Design and review artifacts record the review rows it names. Algorithm, market selector and assignment guard are separate components; a change lives in exactly one, plus wiring.
 
 ## Boundaries
 
