@@ -98,6 +98,12 @@ export const MarketMakerMarketSelectorSchema = z.discriminatedUnion("kind", [
 				.min(1)
 				.max(50)
 				.optional(),
+			/**
+			 * Frozen market-ranker version id, e.g. `market-ranker/v1.1`
+			 * (task.1791071176). Absent runs the app's pinned absent version;
+			 * the app refuses an id its build does not ship (`config_invalid`).
+			 */
+			version: z.string().trim().min(1).max(64).optional(),
 		})
 		.strict(),
 ]);

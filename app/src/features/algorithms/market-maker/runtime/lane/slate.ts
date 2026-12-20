@@ -110,12 +110,17 @@ export function formatMarketSlateTitle(
 export function computeMarketMakerSlateDigest(input: {
 	readonly counts: MarketMakerSlateCounts;
 	readonly items: readonly PolyAlgorithmSlateItem[];
+	readonly selectorVersion?: string;
 }): string {
 	return createHash("sha256")
 		.update(
 			JSON.stringify({
 				counts: input.counts,
 				items: input.items,
+				// Absent keeps the pre-task.1791071176 digest bytes.
+				...(input.selectorVersion
+					? { selectorVersion: input.selectorVersion }
+					: {}),
 			}),
 		)
 		.digest("hex");
@@ -173,6 +178,8 @@ export function buildMarketMakerSlateSnapshot(input: {
 	readonly activeIds: ReadonlySet<string>;
 	readonly activeStartMsById?: ReadonlyMap<string, number>;
 	readonly activeBookSpreadsById?: ReadonlyMap<string, number>;
+	/** The market-ranker version that ranked this slate (task.1791071176). */
+	readonly selectorVersion?: string;
 }): MarketMakerSlateSnapshot {
 	const candidateIds = new Set<string>([
 		...input.activeIds,
@@ -275,10 +282,18 @@ export function buildMarketMakerSlateSnapshot(input: {
 		.slice(0, MARKET_MAKER_SLATE_ITEM_LIMIT)
 		.map((entry) => entry.item);
 
+	const selectorVersion = input.selectorVersion
+		? { selectorVersion: input.selectorVersion }
+		: {};
 	return {
 		changedAt: new Date(input.nowMs).toISOString(),
 		counts,
 		items,
-		digest: computeMarketMakerSlateDigest({ counts, items }),
+		...selectorVersion,
+		digest: computeMarketMakerSlateDigest({
+			counts,
+			items,
+			...selectorVersion,
+		}),
 	};
 }

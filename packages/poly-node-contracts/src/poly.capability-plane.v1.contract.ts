@@ -395,6 +395,8 @@ export const PolyAlgorithmSlateSchema = z.object({
 		active: z.number().int().nonnegative(),
 	}),
 	items: z.array(PolyAlgorithmSlateItemSchema).max(24),
+	/** The market-ranker version that ranked this slate (task.1791071176); absent before it. */
+	selectorVersion: z.string().min(1).max(64).optional(),
 });
 export type PolyAlgorithmSlate = z.infer<typeof PolyAlgorithmSlateSchema>;
 
