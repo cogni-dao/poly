@@ -902,11 +902,11 @@ class Engine:
                     # accounting are identical in shape.
                     try:
                         if order.side == "buy":
-                            trade = self._execute_limit_buy(
+                            recorded = self._execute_limit_buy(
                                 market, order, fill, fee_rate_bps
                             )
                         else:
-                            trade = self._execute_limit_sell(
+                            recorded = self._execute_limit_sell(
                                 market, order, fill, fee_rate_bps
                             )
                         updated = mark_filled(self.db.conn, order.id)
@@ -918,7 +918,7 @@ class Engine:
                             "event=maker_fill_applied order_id=%d token_id=%s "
                             "side=%s limit=%.4f placed_ts=%.0f print_ts=%.0f "
                             "print_side=%s print_price=%.4f print_size=%.4f "
-                            "print_size_left=%.4f fill_shares=%.4f fill_ts=%.3f",
+                            "print_size_avail=%.4f fill_shares=%.4f fill_ts=%.3f",
                             order.id, token_id, order.side, order.limit_price,
                             placed_ts[order.id], t_ts, t_side, t_price,
                             t_size, remaining_trade_size, fill.total_shares,
@@ -929,10 +929,10 @@ class Engine:
                             "order": _order_to_dict(updated),
                             "action": "filled",
                             "fill": {
-                                "avg_price": trade.avg_price,
-                                "total_shares": trade.shares,
-                                "fee": trade.fee,
-                                "amount_usd": trade.amount_usd,
+                                "avg_price": recorded.avg_price,
+                                "total_shares": recorded.shares,
+                                "fee": recorded.fee,
+                                "amount_usd": recorded.amount_usd,
                             },
                         })
                     except _PERMANENT_ORDER_ERRORS as e:
@@ -972,7 +972,7 @@ class Engine:
             return None
         try:
             dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, TypeError):
             return None
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
