@@ -21,6 +21,8 @@ export const EVENT_NAMES = {
 	...SHARED_EVENT_NAMES,
 	POLY_ORDER_TOKEN_SCOPE: "poly.order.token_scope",
 	DB_POOL_CONFIGURED: "adapter.db_pool.configured",
+	// bug.5226: once a minute, where a pool's connections went (units, held and queued ms, top tables; no SQL text).
+	DB_POOL_UTILIZATION: "adapter.db_pool.utilization",
 	// bug.5200: the service-read watchdog found a stalled generation (its pg_stat_activity rows), then recycled it.
 	DB_SERVICE_READ_STALLED: "adapter.db_service_read.stalled",
 	DB_SERVICE_READ_RECYCLED: "adapter.db_service_read.recycled",
