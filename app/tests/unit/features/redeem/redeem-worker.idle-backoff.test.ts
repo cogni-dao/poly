@@ -68,4 +68,18 @@ describe("RedeemWorker idle claim backoff (task.1791071188)", () => {
 		await worker.tick();
 		expect(claim).toHaveBeenCalledTimes(2);
 	});
+
+	it("a wake during an empty claim keeps the next tick claiming", async () => {
+		let worker: RedeemWorker;
+		const claim = vi.fn(async () => {
+			worker.wake(); // a job is enqueued while this claim runs
+			return null;
+		});
+		worker = idleWorker(claim);
+
+		await worker.tick();
+		vi.advanceTimersByTime(5_000);
+		await worker.tick();
+		expect(claim).toHaveBeenCalledTimes(2);
+	});
 });

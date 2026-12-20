@@ -205,6 +205,7 @@ export class RedeemWorker {
   private lastReaperAtMs = 0;
   private reaperBurstUntilMs = 0;
   private idleUntilMs = 0;
+  private wakes = 0;
   private tickInFlight = false;
 
   constructor(private readonly deps: RedeemWorkerDeps) {}
@@ -229,6 +230,7 @@ export class RedeemWorker {
 
   /** A job was enqueued for this funder: claim on the next tick, not after the idle wait. */
   wake(): void {
+    this.wakes += 1;
     this.idleUntilMs = 0;
   }
 
@@ -289,12 +291,17 @@ export class RedeemWorker {
   }
 
   private async drainOnePending(): Promise<boolean> {
+    const wakesBefore = this.wakes;
     const job = await this.deps.redeemJobs.claimNextPending(
       this.deps.funderAddress
     );
     if (job === null) {
       // task.1791071188: an empty queue backs off until the idle wait ends or wake().
-      this.idleUntilMs = Date.now() + (this.deps.idleClaimBackoffMs ?? 60_000);
+      // A wake during this claim may have enqueued after it read: do not back off.
+      if (this.wakes === wakesBefore) {
+        this.idleUntilMs =
+          Date.now() + (this.deps.idleClaimBackoffMs ?? 60_000);
+      }
       return false;
     }
 

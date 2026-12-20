@@ -107,6 +107,8 @@ export interface RedeemPipelineHandles {
   redeemJobs: RedeemJobsPort;
   funderAddress: `0x${string}`;
   billingAccountId: string;
+  /** task.1791071188: call after any enqueue so this tenant's idle worker claims on its next tick. */
+  wakeWorker: () => void;
   stop: () => void;
 }
 
@@ -424,6 +426,7 @@ async function startOneTenantPipeline(
     redeemJobs,
     funderAddress,
     billingAccountId,
+    wakeWorker: () => worker.wake(),
     stop: () => {
       clearTimeout(firstDiffTimeout);
       clearInterval(diffTimer);
