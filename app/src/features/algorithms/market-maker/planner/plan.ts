@@ -12,8 +12,10 @@
  *   calls. The runtime supplies `nowMs` and every fact. This directory has no
  *   import outside itself; its git tree hash is the planner digest.
  * Invariants:
- *   - BUY_ONLY_POST_ONLY — output is zero to two BUY quotes plus cancel
- *     directives for owned orders. Never SELL, never a taker flag.
+ *   - BUY_ONLY_POST_ONLY — output is zero to two post-only BUY quotes plus
+ *     cancel directives for owned orders. Never SELL. The only taker output
+ *     is the 1.1.0 light-leg take (`takes`, `light-leg-take.ts`), planned only
+ *     when `takerHedgeBandShares` is set.
  *   - PAIR_NEVER_ABOVE_PAIR_SUM — bidA + bidB <= pairSum after tick rounding,
  *     else `pair_too_dear`.
  *   - REALIZED_LEG_CAP (version 1, `config.realizedLegCap`) — when the
@@ -43,6 +45,8 @@
  *   (§Rule, §Versions), task.1791071054, task.1791071074, story.5036
  * @public
  */
+
+import { planLightLegTake } from "./light-leg-take";
 
 export const MARKET_MAKER_ALGORITHM_ID = "poly.market-maker.two-sided";
 
@@ -257,6 +261,11 @@ export interface MarketMakerAccountFacts {
 	readonly observedAtMs: number;
 	/** Most recent fill timestamp (ms) per tokenId, for `v1` filled-leg pause. */
 	readonly lastFillAtByToken?: Readonly<Record<string, number>> | undefined;
+	/**
+	 * 1.1.0 light-leg take (task.1791071183): true while an own take is not
+	 * terminal, or its fill is not yet in `holdings`. Absent reads as false.
+	 */
+	readonly takeUnresolved?: boolean | undefined;
 }
 
 /** One complete planner input. `tokens[0]` is outcome A, `tokens[1]` outcome B. */
@@ -323,6 +332,12 @@ export interface MarketMakerConfig {
 	 * (`inventory_cap`, `lean_floor`) instead of refusing the pair.
 	 */
 	readonly skewSharesPerTick?: number | undefined;
+	/**
+	 * Rule set 1.1.0 light-leg take (`>= 0`, task.1791071183): unmatched shares
+	 * above this band plan one taker BUY of the light leg down to the band.
+	 * Absent: no take (v1.0.0). See `planner/light-leg-take.ts`.
+	 */
+	readonly takerHedgeBandShares?: number | undefined;
 }
 
 export const DEFAULT_REQUOTE_TICKS = 2;
@@ -349,6 +364,20 @@ export interface MarketMakerQuote {
 	readonly limitPrice: number;
 	readonly shares: number;
 	readonly sizeUsdc: number;
+}
+
+/**
+ * One fill-or-kill taker BUY of the light leg at its best ask (1.1.0). The
+ * runtime sends it with the taker opt-in; it never rests.
+ */
+export interface MarketMakerTake {
+	readonly tokenId: string;
+	readonly outcome: string;
+	readonly limitPrice: number;
+	readonly shares: number;
+	readonly sizeUsdc: number;
+	/** Unmatched shares in the market before this take, for logs. */
+	readonly unmatchedBefore: number;
 }
 
 export interface MarketMakerCancel {
@@ -394,6 +423,8 @@ export interface MarketMakerPlan {
 	/** New BUY quotes to place, after the cancels. */
 	readonly intents: readonly MarketMakerQuote[];
 	readonly cancels: readonly MarketMakerCancel[];
+	/** 1.1.0 light-leg takes: at most one; empty unless `takerHedgeBandShares` is set. */
+	readonly takes: readonly MarketMakerTake[];
 	readonly diagnostics: MarketMakerDiagnostics;
 }
 
@@ -468,6 +499,7 @@ function blocked(
 		quotes: [],
 		intents: [],
 		cancels: [],
+		takes: [],
 		diagnostics: EMPTY_DIAGNOSTICS,
 	};
 }
@@ -631,6 +663,7 @@ function settle(
 		quotes: settledQuotes,
 		intents,
 		cancels,
+		takes: [],
 		diagnostics,
 	};
 }
@@ -719,7 +752,9 @@ function validConfig(config: MarketMakerConfig): boolean {
 		(config.maxHedgePairSum === undefined ||
 			(finitePositive(config.maxHedgePairSum) && config.maxHedgePairSum < 2)) &&
 		(config.skewSharesPerTick === undefined ||
-			finitePositive(config.skewSharesPerTick))
+			finitePositive(config.skewSharesPerTick)) &&
+		(config.takerHedgeBandShares === undefined ||
+			finiteNonNegative(config.takerHedgeBandShares))
 	);
 }
 
@@ -916,10 +951,7 @@ export function asymmetricCancelFairTicks(
 ): readonly [number, number] {
 	return [
 		Math.min(smoothed.rawFairATicks, smoothed.latestMidATicks),
-		Math.min(
-			scale - smoothed.rawFairATicks,
-			scale - smoothed.latestMidATicks,
-		),
+		Math.min(scale - smoothed.rawFairATicks, scale - smoothed.latestMidATicks),
 	];
 }
 
@@ -948,8 +980,7 @@ function applyInventorySkewV1(
 	const skewedBids: [number, number] = [baseBids[0], baseBids[1]];
 	const heavyIdx: 0 | 1 | null =
 		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
-	const leanSet =
-		skewSharesPerTick !== undefined && skewSharesPerTick > EPS;
+	const leanSet = skewSharesPerTick !== undefined && skewSharesPerTick > EPS;
 	if (heavyIdx === null || (!leanSet && !(capDenom > EPS))) {
 		return skewedBids;
 	}
@@ -1288,7 +1319,26 @@ function settledViolatesCapsV1(
 }
 
 /** Pure `poly.market-maker.two-sided` planner (`v0` / `v1`). The runtime supplies `nowMs` and every fact. */
+/**
+ * The quote plan plus the 1.1.0 light-leg take (`planner/light-leg-take.ts`).
+ * With `takerHedgeBandShares` absent, `takes` is empty and the rest of the
+ * plan is exactly the quote plan.
+ */
 export function planTwoSidedQuotes(
+	input: MarketMakerInput,
+	config: MarketMakerConfig,
+): MarketMakerPlan {
+	const plan = planQuotes(input, config);
+	const takes = planLightLegTake(input, config, plan);
+	if (takes.length === 0) return plan;
+	return {
+		...plan,
+		status: "ready",
+		takes,
+	};
+}
+
+function planQuotes(
 	input: MarketMakerInput,
 	config: MarketMakerConfig,
 ): MarketMakerPlan {

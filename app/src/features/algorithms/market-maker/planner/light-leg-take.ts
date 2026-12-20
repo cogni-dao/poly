@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/algorithms/market-maker/planner/light-leg-take`
+ * Purpose: Rule set 1.1.0's one added rule (task.1791071183): when a market's
+ *   unmatched shares exceed `config.takerHedgeBandShares`, plan one taker BUY
+ *   of the light leg, at its best ask, down to the band.
+ * Scope: Pure. Facts and config in, zero or one take out. No I/O.
+ * Invariants:
+ *   - ABSENT_IS_OLD — no `takerHedgeBandShares` means no take (v1.0.0).
+ *   - NEVER_OPEN — a take buys only the light leg, at most `unmatched − band`
+ *     shares, so it never opens a position or grows the heavy side.
+ *   - ONE_TAKE_IN_FLIGHT — no take while `account.takeUnresolved` is true.
+ *   - FACTS_GATED — no take on a blocked plan, before the game, after it, or
+ *     beside another algorithm's exposure.
+ *   - FILLABLE_SIZE — shares never exceed the light ask's visible size, and
+ *     meet the order minimums, or there is no take.
+ * Side-effects: none
+ * Links: https://poly.cognidao.org/knowledge/maker-light-leg-take,
+ *   https://poly.cognidao.org/work/items/task.1791071183
+ * @public
+ */
+
+import type {
+	MarketMakerConfig,
+	MarketMakerInput,
+	MarketMakerPlan,
+	MarketMakerReason,
+	MarketMakerTake,
+} from "./plan";
+
+const EPS = 1e-9;
+
+/** Plan reasons after which no take may be planned: the facts gate failed. */
+const NO_TAKE_REASONS: ReadonlySet<MarketMakerReason> = new Set([
+	"game_over",
+	"pre_game",
+	"other_algorithm_position",
+]);
+
+function finiteNonNegative(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/**
+ * The 1.1.0 light-leg take for one market, or none. `plan` is the quote plan
+ * for the same input and config: a blocked plan or a facts-gate refusal means
+ * the facts the take needs are missing, stale or forbid trading.
+ */
+export function planLightLegTake(
+	input: MarketMakerInput,
+	config: MarketMakerConfig,
+	plan: MarketMakerPlan,
+): readonly MarketMakerTake[] {
+	const band = config.takerHedgeBandShares;
+	if (band === undefined || !finiteNonNegative(band)) return [];
+	if (plan.status === "blocked" || NO_TAKE_REASONS.has(plan.reason)) return [];
+	const account = input.account;
+	if (account === null || account.takeUnresolved === true) return [];
+	const [tokenA, tokenB] = input.tokens;
+	if (!tokenA || !tokenB) return [];
+
+	const held = (tokenId: string) =>
+		account.holdings
+			.filter((holding) => holding.tokenId === tokenId)
+			.reduce((sum, holding) => sum + holding.shares, 0);
+	const sharesA = held(tokenA.tokenId);
+	const sharesB = held(tokenB.tokenId);
+	const unmatched = Math.abs(sharesA - sharesB);
+	if (!(unmatched > band + EPS)) return [];
+
+	const light = sharesA < sharesB ? tokenA : tokenB;
+	const book = light.book;
+	const meta = light.metadata;
+	if (book === null || meta === null) return [];
+	const { bestBid, bestAsk, bestAskShares } = book;
+	if (
+		bestBid === null ||
+		bestAsk === null ||
+		bestAskShares === null ||
+		!(bestAskShares > 0) ||
+		!(bestAsk > bestBid) ||
+		!(bestAsk < 1)
+	) {
+		return [];
+	}
+	if ((bestAsk - bestBid) * 100 > config.maxSpreadCents + EPS) return [];
+
+	const shares = Math.floor(Math.min(unmatched - band, bestAskShares) + EPS);
+	if (shares < meta.minOrderShares - EPS) return [];
+	if (
+		meta.minOrderUsdc !== null &&
+		shares * bestAsk < meta.minOrderUsdc - EPS
+	) {
+		return [];
+	}
+	return [
+		{
+			tokenId: light.tokenId,
+			outcome: light.outcome,
+			limitPrice: bestAsk,
+			shares,
+			sizeUsdc: Math.round(bestAsk * shares * 1e6) / 1e6,
+			unmatchedBefore: unmatched,
+		},
+	];
+}
