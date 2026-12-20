@@ -54,9 +54,18 @@ export const MarketMakerConfigSchema = z
 		maxUnhedgedCostUsd: z.number().positive().optional(),
 		maxHedgePairSum: z.number().gt(0).lt(2).optional(),
 		skewSharesPerTick: z.number().gt(0).lte(1000).optional(),
+		// Light-leg take band (task.1791071183); absent = no take.
+		takerHedgeBandShares: z.number().min(0).max(10_000).optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
+		if (cfg.takerHedgeBandShares !== undefined && cfg.engineVersion !== "v1") {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["takerHedgeBandShares"],
+				message: 'takerHedgeBandShares requires engineVersion "v1"',
+			});
+		}
 		if (
 			cfg.minFairPrice !== undefined &&
 			cfg.maxFairPrice !== undefined &&
@@ -99,21 +108,37 @@ function marketMakerDecision(
 		status:
 			plan.status === "blocked"
 				? "blocked"
-				: plan.intents.length > 0 || plan.cancels.length > 0
+				: plan.intents.length > 0 ||
+						plan.cancels.length > 0 ||
+						plan.takes.length > 0
 					? "ready"
 					: "skipped",
 		reason: plan.reason,
-		orders: plan.intents.map((quote) => ({
-			market_id: marketId,
-			condition_id: input.conditionId,
-			token_id: quote.tokenId,
-			outcome: quote.outcome,
-			side: "BUY" as const,
-			size_usdc: quote.sizeUsdc,
-			shares: quote.shares,
-			limit_price: quote.limitPrice,
-			position_branch: "market_maker",
-		})),
+		orders: [
+			...plan.intents.map((quote) => ({
+				market_id: marketId,
+				condition_id: input.conditionId,
+				token_id: quote.tokenId,
+				outcome: quote.outcome,
+				side: "BUY" as const,
+				size_usdc: quote.sizeUsdc,
+				shares: quote.shares,
+				limit_price: quote.limitPrice,
+				position_branch: "market_maker",
+			})),
+			// Light-leg take: a fill-or-kill taker BUY (maker-light-leg-take).
+			...plan.takes.map((take) => ({
+				market_id: marketId,
+				condition_id: input.conditionId,
+				token_id: take.tokenId,
+				outcome: take.outcome,
+				side: "BUY" as const,
+				size_usdc: take.sizeUsdc,
+				shares: take.shares,
+				limit_price: take.limitPrice,
+				position_branch: "market_maker_take",
+			})),
+		],
 		cancellations: plan.cancels.map((cancel) => ({
 			order_id: cancel.orderId,
 			reason: cancel.reason,

@@ -33,7 +33,7 @@ describe("maker preset library (task.1791071126)", () => {
 		);
 	});
 
-	it("ships the eight presets with unique names and complete registration text", () => {
+	it("ships the ten presets with unique names and complete registration text", () => {
 		expect(MARKET_MAKER_PRESETS.map((preset) => preset.id)).toEqual([
 			"R",
 			"I5",
@@ -43,8 +43,10 @@ describe("maker preset library (task.1791071126)", () => {
 			"S3",
 			"V2",
 			"L5",
+			"T0",
+			"T5",
 		]);
-		expect(new Set(MARKET_MAKER_PRESETS.map((p) => p.name)).size).toBe(8);
+		expect(new Set(MARKET_MAKER_PRESETS.map((p) => p.name)).size).toBe(10);
 		for (const preset of MARKET_MAKER_PRESETS) {
 			expect(preset.hypothesis.length).toBeGreaterThan(10);
 			expect(preset.falsifier.length).toBeGreaterThan(10);
@@ -71,6 +73,8 @@ describe("maker preset library (task.1791071126)", () => {
 			S3: ["minHalfSpreadCents", 3],
 			V2: ["velocityPauseCents", 2],
 			L5: ["inventoryCapShares", 50],
+			T0: ["takerHedgeBandShares", 0],
+			T5: ["takerHedgeBandShares", 5],
 		};
 		const reference = MARKET_MAKER_REFERENCE_CONFIG as unknown as Record<
 			string,

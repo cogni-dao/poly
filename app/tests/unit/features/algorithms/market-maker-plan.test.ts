@@ -1106,6 +1106,7 @@ describe("market-maker planner boundary", () => {
 		// it; story.5052: the ranker is the market-ranker selector's rule file.
 		expect(files.sort()).toEqual([
 			"input-split.ts",
+			"light-leg-take.ts",
 			"plan.ts",
 			"stale-bids.ts",
 		]);
@@ -3429,7 +3430,9 @@ describe("LEAN_NEUTRAL_AT_R: R + skewSharesPerTick 5 plans exactly as R", () => 
 				const value = input({
 					account: {
 						holdings:
-							shares > 0 ? [{ tokenId: heavy, shares, costUsdc: shares * 0.5 }] : [],
+							shares > 0
+								? [{ tokenId: heavy, shares, costUsdc: shares * 0.5 }]
+								: [],
 						foreignExposure: [],
 						observedAtMs: NOW - 1_000,
 					},

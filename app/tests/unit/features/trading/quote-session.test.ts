@@ -91,6 +91,8 @@ function harness(options: {
 		onAccepted?(): Promise<boolean>;
 	};
 	placeFailureToken?: string;
+	/** Venue answer for a light-leg take (`market_fok`): a receipt or a thrown error. */
+	takeResult?: (intent: OrderIntent) => Partial<OrderReceipt> | Error;
 	beforeDispatch?: (token: string) => void;
 	openRows?: OpenOrderRow[];
 	placeReceiptOrderId?: string;
@@ -323,6 +325,21 @@ function harness(options: {
 			fence?: () => boolean,
 		): Promise<OrderReceipt> => {
 			const token = String(intent.attributes?.token_id);
+			if (
+				intent.attributes?.placement === "market_fok" &&
+				options.takeResult
+			) {
+				intents.push(intent);
+				log.push(`take:${token}@${intent.limit_price}:${intent.size_usdc}`);
+				const result = options.takeResult(intent);
+				if (result instanceof Error) throw result;
+				return {
+					client_order_id: intent.client_order_id,
+					submitted_at: new Date(clock).toISOString(),
+					filled_size_usdc: 0,
+					...result,
+				} as OrderReceipt;
+			}
 			options.beforeDispatch?.(token);
 			if (options.placeFailureToken === token)
 				throw new Error("network uncertainty");
@@ -3481,5 +3498,233 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			total_shares: 4,
 		});
 		await h.session.stop();
+	});
+
+	describe("light-leg take (task.1791071183, maker-light-leg-take)", () => {
+		const TAKE = {
+			tokenId: B,
+			outcome: "Celtics",
+			limitPrice: 0.53,
+			shares: 7,
+			sizeUsdc: 3.71,
+		};
+		const filled = (): Partial<OrderReceipt> => ({
+			order_id: "take-ord",
+			status: "filled",
+			filled_size_usdc: 3.64,
+			fill_price: 0.52,
+			total_shares: 7,
+			fees_usdc: 0.09,
+		});
+		const killed = () =>
+			Object.assign(new Error("fok"), {
+				details: { error_code: "fok_no_match" },
+			});
+		function takeHarness(
+			result: () => Partial<OrderReceipt> | Error,
+			firstDecision: QuoteDecision = decision({
+				signature: "take",
+				reason: "light_leg_take",
+				quoting: false,
+				takes: [TAKE],
+			}),
+		) {
+			let calls = 0;
+			let reads = 0;
+			const h = harness({
+				takeResult: () => result(),
+				refreshAccount: async () => {
+					reads += 1;
+				},
+				decide: () => {
+					calls += 1;
+					return calls === 1
+						? firstDecision
+						: decision({ signature: `hold-${calls}`, orders: [] });
+				},
+			});
+			return { h, reads: () => reads };
+		}
+
+		it("sends one fill-or-kill BUY with the opt-in, amount floored to the cent", async () => {
+			const { h } = takeHarness(filled);
+			h.fireTimer();
+			await h.session.idle();
+			const take = h.intents.find(
+				(intent) => intent.attributes?.placement === "market_fok",
+			);
+			expect(take?.attributes).toMatchObject({
+				token_id: B,
+				placement: "market_fok",
+				orderType: "FOK",
+				allow_taker: true,
+				light_leg_take: true,
+			});
+			expect(take?.attributes?.quote_level).toBeUndefined();
+			expect(take?.size_usdc).toBe(3.71);
+			expect(take?.limit_price).toBe(0.53);
+			expect(h.pendingRows).toHaveLength(1);
+			expect(h.log.filter((line) => line.startsWith("place:"))).toEqual([]);
+			await h.session.stop();
+		});
+
+		it("TAKE_RESOLVES_ON_READ: unresolved until an account read started after the fill lands", async () => {
+			const { h } = takeHarness(filled);
+			h.fireTimer();
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.inputs.at(-1)?.takeUnresolved).toBe(true);
+			expect(h.inputs.at(-1)?.ownFills?.some((f) => f.shares === 7)).toBe(
+				true,
+			);
+			h.tick(1_000);
+			h.fireTimer();
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.inputs.at(-1)?.takeUnresolved).toBe(false);
+			expect(h.inputs.at(-1)?.lastTakeNoFillAtMs).toBeUndefined();
+			await h.session.stop();
+		});
+
+		it("a killed take is a known no-fill: retry pause stamped, ledger proof, resolves on the next read", async () => {
+			const { h } = takeHarness(killed);
+			h.fireTimer();
+			await h.session.idle();
+			expect(h.log).toContain("error:fok_no_match");
+			h.tick(1_000);
+			h.fireTimer();
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			const last = h.inputs.at(-1);
+			expect(last?.lastTakeNoFillAtMs).toBeTypeOf("number");
+			expect(last?.takeUnresolved).toBe(false);
+			await h.session.stop();
+		});
+
+		it("an uncertain take keeps takes off after later reads", async () => {
+			const { h } = takeHarness(() => new Error("network uncertainty"));
+			h.fireTimer();
+			await h.session.idle();
+			for (let i = 0; i < 3; i += 1) {
+				h.tick(1_000);
+				h.fireTimer();
+				await h.session.idle();
+				h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+				await h.session.idle();
+			}
+			expect(h.inputs.at(-1)?.takeUnresolved).toBe(true);
+			expect(h.inputs.at(-1)?.lastTakeNoFillAtMs).toBeUndefined();
+			await h.session.stop();
+		});
+
+		it("CANCEL_THEN_TAKE: no take while an order is still owned", async () => {
+			let calls = 0;
+			const h = harness({
+				takeResult: filled,
+				decide: () => {
+					calls += 1;
+					return calls === 1
+						? decision({ signature: "q", orders: [quote(A, 0.46)] })
+						: decision({
+								signature: "take-no-cancel",
+								reason: "light_leg_take",
+								quoting: false,
+								takes: [TAKE],
+							});
+				},
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.log.some((line) => line.startsWith("take:"))).toBe(false);
+			await h.session.stop();
+		});
+
+		it("CANCEL_THEN_TAKE: cancels resolve before the take is sent", async () => {
+			let calls = 0;
+			const h = harness({
+				takeResult: filled,
+				decide: (input) => {
+					calls += 1;
+					return calls === 1
+						? decision({ signature: "q", orders: [quote(A, 0.46)] })
+						: decision({
+								signature: "take",
+								reason: "light_leg_take",
+								quoting: false,
+								cancellations: input.ownOrders.map((order) => ({
+									orderId: order.orderId,
+									tokenId: order.tokenId,
+									reason: "light_leg_take",
+								})),
+								takes: [TAKE],
+							});
+				},
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			const cancelAt = h.log.findIndex((line) => line.startsWith("cancel:"));
+			const takeAt = h.log.findIndex((line) => line.startsWith("take:"));
+			expect(cancelAt).toBeGreaterThanOrEqual(0);
+			expect(takeAt).toBeGreaterThan(cancelAt);
+			await h.session.stop();
+		});
+		it("frame cancels see the take facts (no cancel-all churn during the retry pause)", async () => {
+			const frames: QuoteFrameInput[] = [];
+			let calls = 0;
+			const h = harness({
+				takeResult: () =>
+					Object.assign(new Error("fok"), {
+						details: { error_code: "fok_no_match" },
+					}),
+				refreshAccount: async () => {},
+				frameCancels: (input) => {
+					frames.push(input);
+					return null;
+				},
+				decide: () => {
+					calls += 1;
+					return calls === 1
+						? decision({
+								signature: "take",
+								reason: "light_leg_take",
+								quoting: false,
+								takes: [TAKE],
+							})
+						: decision({ signature: `q-${calls}`, orders: [quote(A, 0.46)] });
+				},
+			});
+			h.fireTimer();
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			const last = frames.at(-1);
+			expect(last?.lastTakeNoFillAtMs).toBeTypeOf("number");
+			expect(last).toHaveProperty("takeUnresolved");
+			await h.session.stop();
+		});
+
+		it("holds a take behind the first-batch gate", async () => {
+			const h = harness({
+				takeResult: filled,
+				initialBatch: { allowsDispatch: () => true },
+				decide: () =>
+					decision({
+						signature: "take",
+						reason: "light_leg_take",
+						quoting: false,
+						takes: [TAKE],
+					}),
+			});
+			await h.session.idle();
+			expect(h.log.some((line) => line.startsWith("take:"))).toBe(false);
+			await h.session.stop();
+		});
 	});
 });

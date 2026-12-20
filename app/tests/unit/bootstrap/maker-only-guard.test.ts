@@ -5,7 +5,7 @@
  * Module: `@tests/unit/bootstrap/maker-only-guard`
  * Purpose: Keep every fee-paying (taker) Polymarket order behind one reviewed opt-in (maker-only-placement, task.1791071040).
  * Scope: Static scan of app, package and graph source; no runtime IO beyond reading files.
- * Invariants: The taker opt-in key appears only in the shared predicate and CLOB adapter (which read it) and the trade executor (the owner's manual exit, exactly once). SDK market-order calls appear only in the CLOB adapter. A new taker path fails CI until it is reviewed and allowlisted here.
+ * Invariants: The taker opt-in key appears only in the shared predicate and CLOB adapter (which read it), the trade executor (the owner's manual exit, exactly once) and the light-leg take intent (the maker's one take site, exactly once; task.1791071183). SDK market-order calls appear only in the CLOB adapter. A new taker path fails CI until it is reviewed and allowlisted here.
  * Side-effects: reads source files
  * Links: packages/poly-market-provider/src/adapters/polymarket/polymarket.clob.adapter.ts, https://poly.cognidao.org/knowledge/maker-only-placement
  * @internal
@@ -23,9 +23,16 @@ const CLOB_ADAPTER =
 const SHARED_PREDICATE =
 	"packages/poly-market-provider/src/adapters/post-only.ts";
 const TRADE_EXECUTOR = "app/src/bootstrap/capabilities/poly-trade-executor.ts";
+const TAKE_INTENT = "app/src/features/trading/light-leg-take-intent.ts";
 
-/** Only these files may read the opt-in; only the owner exit may set it. */
-const OPT_IN_FILES = new Set([CLOB_ADAPTER, SHARED_PREDICATE, TRADE_EXECUTOR]);
+/** Only these files may set the opt-in: the owner exit and the maker's take site. */
+const OPT_IN_SETTERS = new Set([TRADE_EXECUTOR, TAKE_INTENT]);
+/** Only these files may read the opt-in. */
+const OPT_IN_FILES = new Set([
+	CLOB_ADAPTER,
+	SHARED_PREDICATE,
+	...OPT_IN_SETTERS,
+]);
 /** The only file that may call the SDK's market-order methods. */
 const MARKET_CALL_FILES = new Set([CLOB_ADAPTER]);
 
@@ -47,7 +54,7 @@ function violations(path: string, text: string): string[] {
 		out.push(`${path}: taker opt-in outside the owner exit`);
 	}
 	if (
-		path !== TRADE_EXECUTOR &&
+		!OPT_IN_SETTERS.has(path) &&
 		(OPT_IN_SET.test(code) || OPT_IN_ASSIGN.test(code))
 	) {
 		out.push(`${path}: taker opt-in set outside the owner exit`);
@@ -149,11 +156,11 @@ describe("maker-only-placement guard", () => {
 		expect(OPT_IN_ASSIGN.test(predicate)).toBe(false);
 	});
 
-	it("keeps the owner's manual exit as the single opt-in", () => {
-		const executor = stripComments(
-			readFileSync(join(REPO_ROOT, TRADE_EXECUTOR), "utf8"),
-		);
-		const sets = executor.split("\n").filter((line) => OPT_IN_SET.test(line));
-		expect(sets).toHaveLength(1);
+	it("keeps one opt-in in the owner exit and one in the take site", () => {
+		for (const path of OPT_IN_SETTERS) {
+			const code = stripComments(readFileSync(join(REPO_ROOT, path), "utf8"));
+			const sets = code.split("\n").filter((line) => OPT_IN_SET.test(line));
+			expect(sets).toHaveLength(1);
+		}
 	});
 });

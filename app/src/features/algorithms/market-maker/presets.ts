@@ -65,7 +65,9 @@ export type MarketMakerPresetId =
 	| "F60"
 	| "S3"
 	| "V2"
-	| "L5";
+	| "L5"
+	| "T0"
+	| "T5";
 
 /** Which pre-registered keep/drop rule the venue per-account report is judged by. */
 export type MarketMakerPresetRule =
@@ -220,6 +222,42 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 				skewSharesPerTick: 5,
 				inventoryCapShares: 50,
 			}),
+		},
+		{
+			id: "T0",
+			name: "maker-t0-take-band-0",
+			change: "takerHedgeBandShares absent -> 0",
+			changedKey: "takerHedgeBandShares",
+			roadmapRow: RESIDUAL,
+			hypothesis:
+				"Buying the light leg as taker whenever 5 or more shares are unmatched cuts settlement residual by more than the taker fee and crossed spread cost (task.1791071183).",
+			falsifier: FALSIFIER,
+			explanatoryReads: [
+				"takes per market",
+				"unmatched shares at settlement",
+				"pair cost",
+				"take fees",
+			],
+			rule: "net_per_settled_market_not_above_R",
+			config: variant("takerHedgeBandShares", 0),
+		},
+		{
+			id: "T5",
+			name: "maker-t5-take-band-5",
+			change: "takerHedgeBandShares absent -> 5",
+			changedKey: "takerHedgeBandShares",
+			roadmapRow: RESIDUAL,
+			hypothesis:
+				"Buying the light leg as taker only at the inventory cap (10 unmatched, down to 5) cuts settlement residual by more than the taker cost (task.1791071183).",
+			falsifier: FALSIFIER,
+			explanatoryReads: [
+				"takes per market",
+				"unmatched shares at settlement",
+				"pair cost",
+				"take fees",
+			],
+			rule: "net_per_settled_market_not_above_R",
+			config: variant("takerHedgeBandShares", 5),
 		},
 	] satisfies readonly MarketMakerPreset[],
 );

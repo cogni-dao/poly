@@ -46,9 +46,18 @@ export const MarketMakerPlannerConfigSchema = z
 		maxUnhedgedCostUsd: z.number().positive().optional(),
 		maxHedgePairSum: z.number().gt(0).lt(2).optional(),
 		skewSharesPerTick: z.number().gt(0).lte(1000).optional(),
+		// Light-leg take band (task.1791071183); absent = no take.
+		takerHedgeBandShares: z.number().min(0).max(10_000).optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
+		if (cfg.takerHedgeBandShares !== undefined && cfg.engineVersion !== "v1") {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["takerHedgeBandShares"],
+				message: 'takerHedgeBandShares requires engineVersion "v1"',
+			});
+		}
 		if (
 			cfg.minFairPrice !== undefined &&
 			cfg.maxFairPrice !== undefined &&
