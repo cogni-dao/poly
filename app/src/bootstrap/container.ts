@@ -483,9 +483,11 @@ function createUnavailableWorkItemCommand(): WorkItemCommandPort {
 const CONTAINER_KEY = "bootstrap.container";
 export const DECISION_BATCH_WRITER_KEY = "poly.trading.decision-batch-writer";
 /** task.1791071173 — one Gamma client (its condition caches are facts) per process. */
-export const GAMMA_LIVE_GAME_CLIENT_KEY = "poly.market-data.gamma-live-game-client";
+export const GAMMA_LIVE_GAME_CLIENT_KEY =
+	"poly.market-data.gamma-live-game-client";
 /** task.1791071173 — one shared sports-universe source per process. */
-export const SPORTS_UNIVERSE_SOURCE_KEY = "poly.market-data.sports-universe-source";
+export const SPORTS_UNIVERSE_SOURCE_KEY =
+	"poly.market-data.sports-universe-source";
 let _decisionWriter: DecisionBatchWriter | null = null;
 let _temporalConnection: TemporalConnection | null = null;
 let _workflowClient: WorkflowClient | null = null;
@@ -3227,7 +3229,7 @@ function createContainer(): Container {
 					universeModule,
 					sourcesModule,
 					paperModule,
-					riskModule,
+					guardModule,
 					cancelTelemetryModule,
 					metadataModule,
 				] = await Promise.all([
@@ -3239,7 +3241,7 @@ function createContainer(): Container {
 					import("@/adapters/server/market-data/sports-universe-source"),
 					import("@/bootstrap/jobs/market-maker-sources"),
 					import("@/features/paper-accounts"),
-					import("@/features/algorithms/market-maker/runtime"),
+					import("@/features/assignment-guards"),
 					import("@/features/algorithms/market-maker/runtime"),
 					import(
 						"@/features/wallet-analysis/server/poly-market-metadata-service"
@@ -3253,11 +3255,14 @@ function createContainer(): Container {
 					GAMMA_LIVE_GAME_CLIENT_KEY,
 					() => new gammaModule.GammaLiveGameClient(),
 				);
-				const sportsUniverse = processSingleton(SPORTS_UNIVERSE_SOURCE_KEY, () =>
-					universeModule.createSportsUniverseSource({
-						client: gamma,
-						logger: log as unknown as import("@/adapters/server/market-data/sports-universe-source").SportsUniverseSourceLogger,
-					}),
+				const sportsUniverse = processSingleton(
+					SPORTS_UNIVERSE_SOURCE_KEY,
+					() =>
+						universeModule.createSportsUniverseSource({
+							client: gamma,
+							logger:
+								log as unknown as import("@/adapters/server/market-data/sports-universe-source").SportsUniverseSourceLogger,
+						}),
 				);
 				const gammaMetadata = metadataModule.createGammaMetadataRecorder({
 					db: serviceDb as unknown as Parameters<
@@ -3328,10 +3333,13 @@ function createContainer(): Container {
 								market: policy.market,
 								config: entryConfig,
 								maxMarkets: policy.maxMarkets,
-								risk: {
-									...policy.risk,
-									canaryStartMs: control.riskStart.getTime(),
-								},
+							};
+						// story.5046 — the assignment's loss and open-cost limits, owned
+						// outside the algorithm: the policy's `risk` plus its risk start.
+						const guardLimits: import("@/features/assignment-guards").AssignmentGuardLimits =
+							{
+								...policy.risk,
+								startMs: control.riskStart.getTime(),
 							};
 						const createdByUserId =
 							await paperModule.createPaperTenantUserResolver({
@@ -3417,46 +3425,42 @@ function createContainer(): Container {
 												"live_nba_moneyline_and_total"
 											? gamma.listMoneylinesAndNbaTotals(window)
 											: gamma.listMoneylines(window),
-							// task.1791071078 — the canary's loss stop, budget and open-cost
-							// cap: the maker's own fills in the ledger, marked at Gamma prices.
-							...(resolvedLane.risk === undefined
-								? {}
-								: {
-										readRisk: riskModule.createMarketMakerRiskReader({
-											limits: resolvedLane.risk,
-											algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
-											exposureSince: timedMarketMakerRiskExposure(
-												(args) =>
-													orderLedger.readMakerAlgorithmExposureSince
-														? orderLedger.readMakerAlgorithmExposureSince({
-																billing_account_id: billingAccountId,
-																created_by_user_id: createdByUserId,
-																...args,
-															})
-														: orderLedger
-																.forTenant({
-																	billing_account_id: billingAccountId,
-																	created_by_user_id: createdByUserId,
-																})
-																.algorithmExposureSince(args),
-												{
-													lane: resolvedLane.lane,
-													billingAccountId,
-													implementationRevision: revision,
-													emit: (fields) =>
-														providerLog.info(
-															fields,
-															"maker risk ledger op timing",
-														),
-												},
-											),
-											readMarks: async (conditionIds) => {
-												const rows = await gamma.readMarkets(conditionIds);
-												await gammaMetadata.record(rows);
-												return rows;
-											},
-										}),
-									}),
+							// story.5046 — the assignment guard: the maker's own fills in the
+							// ledger, marked at Gamma prices, against the policy's limits.
+							guard: guardModule.createAssignmentRiskGuard({
+								limits: guardLimits,
+								read: guardModule.createAssignmentRiskReader({
+									limits: guardLimits,
+									algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+									exposureSince: timedMarketMakerRiskExposure(
+										(args) =>
+											orderLedger.readMakerAlgorithmExposureSince
+												? orderLedger.readMakerAlgorithmExposureSince({
+														billing_account_id: billingAccountId,
+														created_by_user_id: createdByUserId,
+														...args,
+													})
+												: orderLedger
+														.forTenant({
+															billing_account_id: billingAccountId,
+															created_by_user_id: createdByUserId,
+														})
+														.algorithmExposureSince(args),
+										{
+											lane: resolvedLane.lane,
+											billingAccountId,
+											implementationRevision: revision,
+											emit: (fields) =>
+												providerLog.info(fields, "maker risk ledger op timing"),
+										},
+									),
+									readMarks: async (conditionIds) => {
+										const rows = await gamma.readMarkets(conditionIds);
+										await gammaMetadata.record(rows);
+										return rows;
+									},
+								}),
+							}),
 							readConditionTokens: async (conditionId) =>
 								(await readGammaMarket(conditionId))?.tokens ?? null,
 							createFeed: (assignment) =>

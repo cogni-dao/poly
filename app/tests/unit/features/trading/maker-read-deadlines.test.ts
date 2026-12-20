@@ -37,6 +37,19 @@ function silentLogger(): Logger {
   return logger as unknown as Logger;
 }
 
+/** A drizzle-like select chain: every call returns the chain; awaiting it settles with `result`. */
+function pendingChain(result: () => Promise<unknown>): unknown {
+  const chain: unknown = new Proxy(() => {}, {
+    get: (_target, key) =>
+      key === "then"
+        ? (ok: (value: unknown) => unknown, bad: (error: unknown) => unknown) =>
+            result().then(ok, bad)
+        : () => chain,
+    apply: () => chain,
+  });
+  return chain;
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (err: unknown) => void;
@@ -121,12 +134,14 @@ describe("preview ledger pLimit queue deadline (bug.5200)", () => {
   it("counts queue wait against each read's deadline and never runs an expired read", async () => {
     const gate = deferred<never>();
     const sink = vi.fn();
-    const transaction = vi.fn(
-      (_fn: unknown): Promise<unknown> =>
-        transaction.mock.calls.length === 1 ? gate.promise : Promise.resolve([])
+    // bug.5224: a gated single-SELECT read is one statement, not a transaction.
+    const select = vi.fn((..._args: unknown[]) =>
+      select.mock.calls.length === 1
+        ? pendingChain(() => gate.promise)
+        : pendingChain(() => Promise.resolve([]))
     );
     const readDb = {
-      transaction,
+      select,
       [SERVICE_READ_TIMEOUT_SINK]: sink,
     } as unknown as PostgresJsDatabase<Record<string, unknown>>;
     const ledger = createOrderLedger({
@@ -164,9 +179,9 @@ describe("preview ledger pLimit queue deadline (bug.5200)", () => {
     // The held slot frees; the expired queued read must not run.
     gate.reject(serviceReadStalledError());
     await vi.advanceTimersByTimeAsync(0);
-    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(select).toHaveBeenCalledTimes(1);
 
     await expect(read("c")).resolves.toEqual([]);
-    expect(transaction).toHaveBeenCalledTimes(2);
+    expect(select).toHaveBeenCalledTimes(2);
   });
 });

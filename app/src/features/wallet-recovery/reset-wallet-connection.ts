@@ -27,6 +27,7 @@ export interface WalletResetResult {
   balances: {
     usdcE: number | null;
     pusd: number | null;
+    usdc: number | null;
     pol: number | null;
     readErrors: readonly string[];
   };
@@ -59,6 +60,7 @@ export async function resetWalletConnection(
   const emptyBalances = {
     usdcE: null,
     pusd: null,
+    usdc: null,
     pol: null,
     readErrors: [] as readonly string[],
   };
@@ -105,6 +107,8 @@ export async function resetWalletConnection(
   const balances = {
     usdcE: balanceRead?.usdcE ?? null,
     pusd: balanceRead?.pusd ?? null,
+    // bug.5117: native USDC is withdraw-only; a reset must not strand it.
+    usdc: balanceRead?.usdc ?? null,
     pol: balanceRead?.pol ?? null,
     readErrors: [...(balanceRead?.errors ?? [])],
   };
@@ -114,10 +118,12 @@ export async function resetWalletConnection(
       balances.readErrors.length > 0 ||
       balances.usdcE === null ||
       balances.pusd === null ||
+      balances.usdc === null ||
       balances.pol === null);
   const hasResidualBalance =
     (balances.usdcE ?? 0) > 0 ||
     (balances.pusd ?? 0) > 0 ||
+    (balances.usdc ?? 0) > 0 ||
     (balances.pol ?? 0) > 0;
 
   const blocked = (

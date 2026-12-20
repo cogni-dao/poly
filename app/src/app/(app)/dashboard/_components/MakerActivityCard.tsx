@@ -79,6 +79,14 @@ function attemptMarketLabel(row: PolyCopyTradeAttempt): string {
 	return conditionId ? `${conditionId.slice(0, 10)}…` : "—";
 }
 
+function outcomeClass(row: PolyCopyTradeAttempt): string {
+	return row.decision.outcome === "placed"
+		? "text-success"
+		: row.decision.outcome === "error"
+			? "font-medium text-destructive"
+			: "text-muted-foreground";
+}
+
 function outcomeLabel(row: PolyCopyTradeAttempt): string {
 	if (row.decision.outcome === "placed") {
 		return row.decision.reason === "quoted"
@@ -343,38 +351,54 @@ export function MakerActivityCard({
 							<TableHeader>
 								<TableRow>
 									<TableHead>Market</TableHead>
-									<TableHead>Outcome</TableHead>
+									<TableHead className="hidden sm:table-cell">Outcome</TableHead>
 									<TableHead>Detail</TableHead>
-									<TableHead>When</TableHead>
+									<TableHead className="hidden sm:table-cell">When</TableHead>
 								</TableRow>
 							</TableHeader>
 							<TableBody>
 								{rows.map((r) => (
 									<TableRow key={r.attempt_id}>
-										<TableCell className="max-w-44 truncate text-sm sm:max-w-80">
-											<span>{attemptMarketLabel(r)}</span>
+										<TableCell className="max-w-40 whitespace-normal text-sm sm:max-w-80 sm:truncate sm:whitespace-nowrap">
+											<span className="block truncate sm:inline">
+												{attemptMarketLabel(r)}
+											</span>
 											{r.outcome_label ? (
-												<span className="ml-2 text-muted-foreground text-xs">
+												<span className="ml-2 hidden text-muted-foreground text-xs sm:inline">
 													{r.outcome_label}
 												</span>
 											) : null}
+											{/* MOBILE_FIRST (poly-frontend-expert): below sm the tape
+											    stacks Outcome and When under the market and the line
+											    wraps, never clips; Detail stays visible (bug.5146). */}
+											<span className="mt-0.5 flex flex-wrap gap-x-2 text-xs [overflow-wrap:anywhere] sm:hidden">
+												{r.outcome_label ? (
+													<span className="text-muted-foreground">
+														{r.outcome_label}
+													</span>
+												) : null}
+												<span className={outcomeClass(r)}>{outcomeLabel(r)}</span>
+												<time
+													dateTime={r.decided_at}
+													suppressHydrationWarning
+													className="text-muted-foreground"
+												>
+													{formatAttemptTime(r.decided_at)}
+												</time>
+											</span>
 										</TableCell>
 										<TableCell
 											className={cn(
-												"whitespace-nowrap text-sm",
-												r.decision.outcome === "placed"
-													? "text-success"
-													: r.decision.outcome === "error"
-														? "font-medium text-destructive"
-														: "text-muted-foreground",
+												"hidden whitespace-nowrap text-sm sm:table-cell",
+												outcomeClass(r),
 											)}
 										>
 											{outcomeLabel(r)}
 										</TableCell>
-										<TableCell className="max-w-60 truncate font-mono text-muted-foreground text-xs sm:max-w-80">
+										<TableCell className="max-w-36 whitespace-normal break-words font-mono text-muted-foreground text-xs sm:max-w-80 sm:truncate sm:whitespace-nowrap">
 											{detailLabel(r)}
 										</TableCell>
-										<TableCell className="whitespace-nowrap text-muted-foreground text-xs">
+										<TableCell className="hidden whitespace-nowrap text-muted-foreground text-xs sm:table-cell">
 											<time dateTime={r.decided_at} suppressHydrationWarning>
 												{formatAttemptTime(r.decided_at)}
 											</time>

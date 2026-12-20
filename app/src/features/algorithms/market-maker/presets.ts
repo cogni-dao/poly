@@ -57,13 +57,6 @@ export const MARKET_MAKER_REFERENCE_CONFIG: MarketMakerConfig = Object.freeze({
 	velocityPauseCents: 3,
 });
 
-/** Account-level fields of the production assignment (not part of the config hash). */
-export const MARKET_MAKER_REFERENCE_RISK = Object.freeze({
-	lossBudgetUsd: 50,
-	maxOpenCostUsd: 120,
-	nightLossStopUsd: 20,
-});
-
 export type MarketMakerPresetId =
 	| "R"
 	| "I5"
@@ -285,10 +278,15 @@ export function getMarketMakerPreset(
  */
 export const MARKET_MAKER_RUN_TAG_PATTERN = /^[a-zA-Z0-9_-]{1,20}$/;
 
-/** Draft for the venue owner's `paper-runner.mjs make-spec` (run-time fields left as placeholders). */
-export function marketMakerPresetDraft(
+/**
+ * Draft for the venue owner's `paper-runner.mjs make-spec` (run-time fields left as placeholders).
+ * `risk` is the assignment guard's limits (story.5046): the caller supplies them, because
+ * guards are owned outside the algorithm.
+ */
+export function marketMakerPresetDraft<TRisk extends object>(
 	preset: MarketMakerPreset,
 	runTag: string,
+	risk: TRisk,
 ) {
 	if (!MARKET_MAKER_RUN_TAG_PATTERN.test(runTag)) {
 		throw new Error("run tag must match [a-zA-Z0-9_-]{1,20}");
@@ -305,7 +303,7 @@ export function marketMakerPresetDraft(
 			market: { kind: "condition" as const, conditionId: "CONDITION_ID" },
 			maxMarkets: 1,
 			config: { ...preset.config },
-			risk: { ...MARKET_MAKER_REFERENCE_RISK },
+			risk: { ...risk },
 		},
 	};
 }

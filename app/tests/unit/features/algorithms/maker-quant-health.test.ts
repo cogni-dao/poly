@@ -554,7 +554,7 @@ describe("evaluateMakerQuantHealth", () => {
 		expect(sampleDepthMilestone(100)).toBe("edge_proof_100");
 	});
 
-	it("halts on night_loss_budget, resolves Carve-out 1 winnerTokenId, and ignores distant out-of-window trades for 60s markout", () => {
+	it("resolves Carve-out 1 winnerTokenId and ignores distant out-of-window trades for 60s markout", () => {
 		const fills: MakerFillInput[] = [
 			{
 				conditionId: "0xc1",
@@ -599,12 +599,8 @@ describe("evaluateMakerQuantHealth", () => {
 			writerGuardStatus: "applied",
 			control: cleanControl(),
 			cancel: cleanCancel(),
-			nightLossUsd: 50,
-			nightLossStopUsd: 50,
 		});
 
-		expect(report.haltReasons).toContain("night_loss_budget");
-		expect(report.pairVerdict).toBe("halt");
 		expect(report.cohort.matchedPnlUsd).toBeCloseTo(1.0, 10);
 		expect(report.cohort.residualPnlUsd).toBeCloseTo(0, 10);
 		expect(report.markout60s.n).toBe(0);

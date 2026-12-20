@@ -170,13 +170,20 @@ export type EnableTradingPreflightError =
   | "funder_unprovisioned"
   | "backend_unreachable";
 
-export type PolyWalletWithdrawalAsset = "usdc_e" | "pusd" | "pol";
+/**
+ * `usdc` is native Polygon USDC (bug.5117). It is withdraw-only: the
+ * CollateralOnramp pauses it, so it never wraps and never counts as trading cash.
+ */
+export type PolyWalletWithdrawalAsset = "usdc_e" | "usdc" | "pusd" | "pol";
+
+/** Assets a withdrawal delivers to the destination. */
+export type PolyWalletDeliveredAsset = "usdc_e" | "usdc" | "pol";
 
 export interface PolyWalletWithdrawalInput {
   readonly billingAccountId: string;
   readonly asset: PolyWalletWithdrawalAsset;
   readonly destination: `0x${string}`;
-  /** Atomic units. USDC.e/pUSD use 6 decimals; POL uses 18 decimals. */
+  /** Atomic units. USDC.e/USDC/pUSD use 6 decimals; POL uses 18 decimals. */
   readonly amountAtomic: bigint;
   /**
    * Internal recovery-only native sweep. When true with `asset: "pol"`, the
@@ -190,7 +197,7 @@ export interface PolyWalletWithdrawalInput {
 export interface PolyWalletWithdrawalResult {
   readonly asset: PolyWalletWithdrawalAsset;
   /** pUSD withdrawals unwrap and deliver USDC.e. */
-  readonly deliveredAsset: "usdc_e" | "pol";
+  readonly deliveredAsset: PolyWalletDeliveredAsset;
   readonly sourceAddress: `0x${string}`;
   readonly destination: `0x${string}`;
   readonly amountAtomic: bigint;
@@ -307,6 +314,11 @@ export interface PolyTraderWalletPort {
     readonly usdcE: number | null;
     /** Decimal pUSD (Polymarket V2 collateral). `null` when the RPC read failed. */
     readonly pusd: number | null;
+    /**
+     * Decimal native Polygon USDC (bug.5117). Withdraw-only, never trading
+     * cash. `null` when the RPC read failed.
+     */
+    readonly usdc: number | null;
     /** Decimal native POL. `null` when the RPC read failed. */
     readonly pol: number | null;
     readonly errors: readonly string[];

@@ -12,7 +12,6 @@ export * from "./cancel-telemetry";
 export * from "./lane/entry-journal";
 export * from "./lane/facts-feed";
 export * from "./lane/lane";
-export * from "./lane/risk";
 export * from "./lane/slate";
 export * from "./maker-control";
 export * from "./maker-control-runtime";
