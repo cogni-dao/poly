@@ -1612,6 +1612,54 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop("handover");
 		},
 	);
+	// bug.5231: enable lands after the account recovery sweep, which can take
+	// longer than the boot wait. Adoption follows fresh facts, not boot age.
+	it.each([
+		["fresh", true],
+		["stale game read", false],
+	] as const)(
+		"enables a restored active game 30 s after boot with %s facts",
+		async (_label, fresh) => {
+			const conditionId = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: {
+					conditionId,
+					revision: 1,
+					phase: "active",
+					eventId: `event-${conditionId}`,
+					eventSlug: "soccer-team0-other0-2026-12-11",
+					sport: "soccer",
+					requiresLivePeriod: true,
+					startMs: SLATE_NOW + 120000,
+					endMs: SLATE_NOW + 7200000,
+					tokens: [
+						{ tokenId: TOKEN_A, outcome: "A" },
+						{ tokenId: TOKEN_B, outcome: "B" },
+					],
+					armedAtMs: SLATE_NOW - 10000,
+					enteredAtMs: SLATE_NOW - 1000,
+					expiresAtMs: SLATE_NOW + 7200000,
+				},
+			});
+			await h.lane.recoveryReady;
+			expect(h.lane.recoveryMarkets().has(conditionId)).toBe(true);
+			const bootMs = h.nowRef.ms;
+			h.nowRef.ms = bootMs + 30_000;
+			h.scenario.observationAt = fresh ? h.nowRef.ms : bootMs;
+			// The account sweep reads recoveryMarkets() late too: a stale record
+			// leaves the slate there, with a logged reason, before enable.
+			expect(h.lane.recoveryMarkets().has(conditionId)).toBe(fresh);
+			await h.prepare();
+			expect(h.started).toEqual(fresh ? [conditionId] : []);
+			expect(
+				h.phase("entry_recovery_rejected").map((l) => l.reason),
+			).toEqual(fresh ? [] : ["market_not_verified"]);
+			await h.lane.stop("handover");
+		},
+	);
 	it("refuses a restored armed game first read live with a missing book, even after books recover", async () => {
 		const conditionId = required(games[0]).conditionId;
 		const h = slateLane({
