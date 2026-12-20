@@ -113,6 +113,7 @@ export const MARKET_MAKER_QUOTE_REASONS = [
 	"quoted",
 	"inventory_cap",
 	"filled_leg_pause",
+	"light_leg_take",
 ] as const;
 export const MARKET_MAKER_REFUSAL_REASONS = [
 	"spread_too_wide",
@@ -754,7 +755,8 @@ function validConfig(config: MarketMakerConfig): boolean {
 		(config.skewSharesPerTick === undefined ||
 			finitePositive(config.skewSharesPerTick)) &&
 		(config.takerHedgeBandShares === undefined ||
-			finiteNonNegative(config.takerHedgeBandShares))
+			(finiteNonNegative(config.takerHedgeBandShares) &&
+				config.engineVersion === "v1"))
 	);
 }
 
@@ -1331,9 +1333,25 @@ export function planTwoSidedQuotes(
 	const plan = planQuotes(input, config);
 	const takes = planLightLegTake(input, config, plan);
 	if (takes.length === 0) return plan;
+	// CANCEL_THEN_TAKE — a take frame quotes nothing and cancels every owned
+	// order first, so the take cannot match our own resting bid and no light
+	// bid can fill beside it. The runtime places the take only after those
+	// cancels resolve without a fill; a fill they find re-plans.
+	const cancels: MarketMakerCancel[] = input.ownOrders.map((order) => ({
+		orderId: order.orderId,
+		tokenId: order.tokenId,
+		level: order.level,
+		reason: "light_leg_take",
+	}));
+	cancels.sort(compareCancel);
 	return {
 		...plan,
 		status: "ready",
+		reason: "light_leg_take",
+		detail: "unmatched_above_band",
+		quotes: [],
+		intents: [],
+		cancels,
 		takes,
 	};
 }

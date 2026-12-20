@@ -32,11 +32,19 @@ import type {
 
 const EPS = 1e-9;
 
-/** Plan reasons after which no take may be planned: the facts gate failed. */
+/**
+ * Plan reasons after which no take may be planned. The first three are the
+ * facts gate. A velocity pause means the ask may be stale mid-jump; extreme
+ * odds mean little variance is left to hedge; a slow cancel path means the
+ * venue path is unhealthy.
+ */
 const NO_TAKE_REASONS: ReadonlySet<MarketMakerReason> = new Set([
 	"game_over",
 	"pre_game",
 	"other_algorithm_position",
+	"price_velocity_pause",
+	"extreme_odds",
+	"latency_too_slow",
 ]);
 
 function finiteNonNegative(value: unknown): value is number {
@@ -55,6 +63,7 @@ export function planLightLegTake(
 ): readonly MarketMakerTake[] {
 	const band = config.takerHedgeBandShares;
 	if (band === undefined || !finiteNonNegative(band)) return [];
+	if (config.engineVersion !== "v1") return [];
 	if (plan.status === "blocked" || NO_TAKE_REASONS.has(plan.reason)) return [];
 	const account = input.account;
 	if (account === null || account.takeUnresolved === true) return [];
@@ -65,6 +74,13 @@ export function planLightLegTake(
 		account.holdings
 			.filter((holding) => holding.tokenId === tokenId)
 			.reduce((sum, holding) => sum + holding.shares, 0);
+	const heldCostUsdc = account.holdings
+		.filter(
+			(holding) =>
+				holding.tokenId === tokenA.tokenId ||
+				holding.tokenId === tokenB.tokenId,
+		)
+		.reduce((sum, holding) => sum + holding.costUsdc, 0);
 	const sharesA = held(tokenA.tokenId);
 	const sharesB = held(tokenB.tokenId);
 	const unmatched = Math.abs(sharesA - sharesB);
@@ -93,6 +109,11 @@ export function planLightLegTake(
 		meta.minOrderUsdc !== null &&
 		shares * bestAsk < meta.minOrderUsdc - EPS
 	) {
+		return [];
+	}
+	// HEDGE_CAP — like a hedging bid (maker-inventory-caps), a take may lift
+	// held cost to at most 2 × marketCapUsd.
+	if (heldCostUsdc + shares * bestAsk > 2 * config.marketCapUsd + EPS) {
 		return [];
 	}
 	return [

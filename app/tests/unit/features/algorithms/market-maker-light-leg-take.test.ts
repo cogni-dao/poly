@@ -4,7 +4,7 @@
 /**
  * Falsifiers for rule set 1.1.0's light-leg take (task.1791071183,
  * maker-light-leg-take): band trigger, NEVER_OPEN, ONE_TAKE_IN_FLIGHT,
- * FACTS_GATED, FILLABLE_SIZE and ABSENT_IS_OLD.
+ * FACTS_GATED, FILLABLE_SIZE, CANCEL_THEN_TAKE, HEDGE_CAP and ABSENT_IS_OLD.
  */
 
 import { describe, expect, it } from "vitest";
@@ -188,6 +188,52 @@ describe("maker 1.1.0 light-leg take", () => {
 		const result = planTwoSidedQuotes(input(40, 5), {
 			...V1,
 			takerHedgeBandShares: -1,
+		});
+		expect(result.status).toBe("blocked");
+		expect(result.takes).toEqual([]);
+	});
+
+	it("CANCEL_THEN_TAKE: a take frame quotes nothing and cancels every owned order", () => {
+		const result = planTwoSidedQuotes(
+			input(40, 5, {
+				ownOrders: [
+					{ orderId: "o-b", tokenId: B, level: 0, limitPrice: 0.5, shares: 5 },
+					{ orderId: "o-a", tokenId: A, level: 0, limitPrice: 0.46, shares: 5 },
+				],
+			}),
+			BAND,
+		);
+		expect(result.reason).toBe("light_leg_take");
+		expect(result.quotes).toEqual([]);
+		expect(result.intents).toEqual([]);
+		expect(result.cancels.map((c) => c.orderId).sort()).toEqual(["o-a", "o-b"]);
+		expect(result.cancels.every((c) => c.reason === "light_leg_take")).toBe(true);
+		expect(result.takes).toHaveLength(1);
+	});
+
+	it("HEDGE_CAP: no take that lifts held cost above 2 × marketCapUsd", () => {
+		// held cost 22.5 + take 13.25 = 35.75 > 2 × 15
+		expect(
+			planTwoSidedQuotes(input(40, 5), { ...BAND, marketCapUsd: 15 }).takes,
+		).toEqual([]);
+		expect(
+			planTwoSidedQuotes(input(40, 5), { ...BAND, marketCapUsd: 18 }).takes,
+		).toHaveLength(1);
+	});
+
+	it("no take at extreme odds", () => {
+		const result = planTwoSidedQuotes(input(40, 5), {
+			...BAND,
+			minFairPrice: 0.49,
+		});
+		expect(result.reason).toBe("extreme_odds");
+		expect(result.takes).toEqual([]);
+	});
+
+	it("the band is valid only under engine v1", () => {
+		const result = planTwoSidedQuotes(input(40, 5), {
+			...BAND,
+			engineVersion: "v0",
 		});
 		expect(result.status).toBe("blocked");
 		expect(result.takes).toEqual([]);
