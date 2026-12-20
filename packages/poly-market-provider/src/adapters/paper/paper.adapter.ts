@@ -45,7 +45,7 @@ import {
 	type MarketProviderPort,
 	OrderNotSupportedError,
 } from "../../port/market-provider.port.js";
-import { isPostOnlyIntent } from "../post-only.js";
+import { isPostOnlyIntent, isTakerOptIn } from "../post-only.js";
 
 const DEFAULT_SIDECAR_BASE_URL = "http://localhost:9100";
 
@@ -101,6 +101,7 @@ export class PaperAdapterError extends Error {
 	readonly details: {
 		error_code:
 			| "paper_intent_invalid"
+			| "fok_no_match"
 			| "paper_sidecar_http_error"
 			| "paper_sidecar_unavailable";
 		reason: string;
@@ -192,7 +193,12 @@ export class PaperAdapter implements MarketProviderPort {
 				operation: "placeOrder",
 			});
 		}
-		const deadline = maker
+		const taker =
+			!maker &&
+			intent.side === "BUY" &&
+			intent.attributes?.placement === "market_fok" &&
+			isTakerOptIn(intent);
+		const deadline = maker || taker
 			? Math.min(
 					this.actionDeadlineAt ?? Infinity,
 					intent.dispatch_deadline_at_ms ?? Infinity,
@@ -202,6 +208,21 @@ export class PaperAdapter implements MarketProviderPort {
 		const dispatchFence = (
 			intent as OrderIntent & { dispatch_fence?: () => boolean }
 		).dispatch_fence;
+		if (taker) {
+			if (dispatchFence && !dispatchFence())
+				throw new PaperDispatchFenceError();
+			if (
+				typeof intent.attributes?.token_id !== "string" ||
+				!intent.attributes.token_id
+			) {
+				throw new PaperAdapterError("paper taker token identity invalid", {
+					error_code: "paper_intent_invalid",
+					reason: "token_identity",
+					operation: "placeOrder",
+				});
+			}
+			await this.requireCapability("takerFok", "fok-max-price-v1", deadline);
+		}
 		if (maker) {
 			if (dispatchFence && !dispatchFence())
 				throw new PaperDispatchFenceError();
@@ -227,32 +248,11 @@ export class PaperAdapter implements MarketProviderPort {
 					operation: "placeOrder",
 				});
 			}
-			const controller = new AbortController();
-			const timer = setTimeout(
-				() => controller.abort(),
-				Math.max(0, (deadline ?? 0) - Date.now()),
+			await this.requireCapability(
+				"makerAdmission",
+				"exact-token-post-only-v1",
+				deadline,
 			);
-			try {
-				const response = await this.fetchImpl(
-					`${this.sidecarBaseUrl}/version`,
-					{ signal: controller.signal },
-				);
-				const version = await response.json();
-				if (
-					!response.ok ||
-					version?.makerAdmission !== "exact-token-post-only-v1" ||
-					Date.now() >= (deadline ?? 0)
-				)
-					throw new Error("unsupported maker admission");
-			} catch (err) {
-				throw new PaperAdapterError("paper maker capability unavailable", {
-					error_code: "paper_sidecar_unavailable",
-					reason: String(err),
-					operation: "placeOrder",
-				});
-			} finally {
-				clearTimeout(timer);
-			}
 		}
 		// Sidecar speaks the same shape as our OrderIntent (minus provider — implied
 		// by sidecar identity). Strip provider; the rest passes through.
@@ -296,7 +296,7 @@ export class PaperAdapter implements MarketProviderPort {
 			).authorize_dispatch;
 			if (authorize) await authorize();
 			response = await this.fetchWithTimeout(
-				`${this.sidecarBaseUrl}/${maker ? "place-maker-order-v1" : "place-order"}`,
+				`${this.sidecarBaseUrl}/${maker ? "place-maker-order-v1" : taker ? "place-taker-fok-v1" : "place-order"}`,
 				{
 					method: "POST",
 					headers: { "content-type": "application/json" },
@@ -304,7 +304,7 @@ export class PaperAdapter implements MarketProviderPort {
 				},
 				dispatchFence,
 				deadline,
-				maker,
+				maker || taker,
 			);
 		} catch (err) {
 			if (err instanceof PaperDispatchFenceError) throw err;
@@ -316,6 +316,34 @@ export class PaperAdapter implements MarketProviderPort {
 			});
 		}
 
+		if (taker && response.status === 409) {
+			const text = await this.safeReadText(response);
+			let detail: unknown;
+			try {
+				detail = (JSON.parse(text) as { detail?: unknown }).detail;
+			} catch {
+				detail = undefined;
+			}
+			if (detail === "fok_no_match") {
+				throw new PaperAdapterError("paper taker order not matched", {
+					error_code: "fok_no_match",
+					reason: "fok_no_match",
+					operation: "placeOrder",
+					http_status: 409,
+					response_body: text,
+				});
+			}
+			throw new PaperAdapterError(
+				`paper sidecar place-order failed: ${response.status} ${text}`,
+				{
+					error_code: "paper_sidecar_http_error",
+					reason: text,
+					operation: "placeOrder",
+					http_status: response.status,
+					response_body: text,
+				},
+			);
+		}
 		if (!response.ok) {
 			const text = await this.safeReadText(response);
 			throw new PaperAdapterError(
@@ -331,6 +359,14 @@ export class PaperAdapter implements MarketProviderPort {
 		}
 
 		const json = await response.json();
+		const parsedReceipt = OrderReceiptSchema.safeParse(json);
+		if (!parsedReceipt.success && taker) {
+			throw new PaperAdapterError("paper taker receipt invalid", {
+				error_code: "paper_sidecar_unavailable",
+				reason: "taker_receipt_invalid",
+				operation: "placeOrder",
+			});
+		}
 		const receipt = OrderReceiptSchema.parse(json);
 		if (
 			maker &&
@@ -343,6 +379,27 @@ export class PaperAdapter implements MarketProviderPort {
 				reason: "maker_receipt_identity",
 				operation: "placeOrder",
 			});
+		}
+		if (taker) {
+			const fee = receipt.fees_usdc;
+			const price = receipt.fill_price;
+			const shares = receipt.total_shares;
+			if (
+				receipt.client_order_id !== intent.client_order_id ||
+				receipt.status !== "filled" ||
+				shares === undefined ||
+				!(shares > 0) ||
+				price === undefined ||
+				!(price <= intent.limit_price + 1e-9) ||
+				fee === undefined ||
+				!(fee >= 0)
+			) {
+				throw new PaperAdapterError("paper taker receipt invalid", {
+					error_code: "paper_sidecar_unavailable",
+					reason: "taker_receipt_invalid",
+					operation: "placeOrder",
+				});
+			}
 		}
 		return receipt;
 	}
@@ -483,6 +540,44 @@ export class PaperAdapter implements MarketProviderPort {
 			);
 		}
 		return z.array(OrderReceiptSchema).parse(await response.json());
+	}
+
+	/** Preflight `/version` for one named sidecar capability before an admitted placement. */
+	private async requireCapability(
+		field: "makerAdmission" | "takerFok",
+		expected: string,
+		deadline: number | undefined,
+	): Promise<void> {
+		const controller = new AbortController();
+		const timer = setTimeout(
+			() => controller.abort(),
+			Math.max(0, (deadline ?? 0) - Date.now()),
+		);
+		try {
+			const response = await this.fetchImpl(`${this.sidecarBaseUrl}/version`, {
+				signal: controller.signal,
+			});
+			const version = await response.json();
+			if (
+				!response.ok ||
+				version?.[field] !== expected ||
+				Date.now() >= (deadline ?? 0)
+			)
+				throw new Error(`unsupported ${field}`);
+		} catch (err) {
+			throw new PaperAdapterError(
+				field === "takerFok"
+					? "paper taker capability unavailable"
+					: "paper maker capability unavailable",
+				{
+					error_code: "paper_sidecar_unavailable",
+					reason: String(err),
+					operation: "placeOrder",
+				},
+			);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	private actionDeadlineQuery(): string {

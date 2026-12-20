@@ -226,8 +226,9 @@ def test_version_returns_pinned_shas(client):
     r = client.get("/version")
     assert r.status_code == 200
     body = r.json()
-    assert set(body.keys()) == {"buildSha", "bootId", "upstreamPaperTraderSha", "makerAdmission"}
+    assert set(body.keys()) == {"buildSha", "bootId", "upstreamPaperTraderSha", "makerAdmission", "takerFok"}
     assert body["makerAdmission"] == "exact-token-post-only-v1"
+    assert body["takerFok"] == "fok-max-price-v1"
     assert isinstance(body["buildSha"], str) and body["buildSha"]
     assert isinstance(body["bootId"], str) and body["bootId"]
     assert isinstance(body["upstreamPaperTraderSha"], str) and body["upstreamPaperTraderSha"]
@@ -1172,3 +1173,111 @@ def test_book_age_is_rechecked_after_sqlite_write_lock(tmp_path):
     finally:
         worker.join()
         conn.close()
+
+
+# ─── Taker FOK route (task.1791071183) ──────────────────────────────────────
+
+
+def _taker_body(**over):
+    body = {
+        "account_id": "taker-account",
+        "starting_balance_usdc": STARTING_BALANCE_USDC,
+        "client_order_id": "taker-coid-1",
+        "market_id": "prediction-market:polymarket:condition",
+        "token_id": "token-yes",
+        "outcome": "0",
+        "side": "BUY",
+        "size_usdc": 10.0,
+        "limit_price": 0.55,
+        "attributes": {"token_id": "token-yes", "condition_id": "condition",
+                       "placement": "market_fok", "orderType": "FOK", "allow_taker": True},
+    }
+    body.update(over)
+    return body
+
+
+def _install_taker_engine(sidecar, *, buy):
+    class Market:
+        condition_id = "condition"
+        outcomes = ["Yes", "No"]
+
+        def get_token_id(self, name):
+            return {"yes": "token-yes", "no": "token-no"}[name.lower()]
+
+    sidecar.engine = types.SimpleNamespace(
+        api=types.SimpleNamespace(get_market=lambda *a, **k: Market()), buy=buy)
+
+
+def _taker_client(client, buy):
+    sidecar = server.sidecars.get_or_create("taker-account", STARTING_BALANCE_USDC)
+    calls = []
+
+    def recording_buy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return buy(*args, **kwargs)
+
+    _install_taker_engine(sidecar, buy=recording_buy)
+    return sidecar, calls
+
+
+def test_taker_fok_fills_under_max_price_with_fee(client):
+    trade = types.SimpleNamespace(amount_usd=10.0, avg_price=0.52, shares=10.0 / 0.52, fee=0.0123)
+    sidecar, calls = _taker_client(client, lambda *a, **k: types.SimpleNamespace(trade=trade))
+    r = client.post("/place-taker-fok-v1", json=_taker_body())
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "filled"
+    assert body["client_order_id"] == "taker-coid-1"
+    assert body["filled_size_usdc"] == 10.0
+    assert body["fill_price"] == 0.52 <= 0.55
+    assert body["total_shares"] == pytest.approx(10.0 / 0.52)
+    assert body["fees_usdc"] == 0.0123
+    assert body["attributes"]["tokenId"] == "token-yes"
+    assert body["attributes"]["placement"] == "market_fok"
+    assert body["attributes"]["taker"] is True
+    assert calls[0][0][:2] == ("condition", "Yes")
+    assert calls[0][1] == {"amount_usd": 10.0, "order_type": "fok", "max_price": 0.55}
+    got = client.get("/orders/" + body["order_id"], params={
+        "account_id": "taker-account", "starting_balance_usdc": STARTING_BALANCE_USDC})
+    assert got.status_code == 200 and got.json()["status"] == "filled"
+
+
+def test_taker_fok_short_liquidity_is_409_fok_no_match(client):
+    from pm_trader.models import OrderRejectedError
+
+    def short(*args, **kwargs):
+        raise OrderRejectedError("Insufficient liquidity in order book (FOK rejected)")
+
+    _taker_client(client, short)
+    r = client.post("/place-taker-fok-v1", json=_taker_body())
+    assert r.status_code == 409
+    assert r.json()["detail"] == "fok_no_match"
+
+
+def test_taker_fok_insufficient_balance_is_422(client):
+    from pm_trader.models import InsufficientBalanceError
+
+    def broke(*args, **kwargs):
+        raise InsufficientBalanceError(required=10.0, available=1.0)
+
+    _taker_client(client, broke)
+    r = client.post("/place-taker-fok-v1", json=_taker_body())
+    assert r.status_code == 422
+    assert r.json()["detail"] == "insufficient_balance"
+
+
+def test_taker_fok_refuses_non_buy_and_bad_identity_before_engine_buy(client):
+    def must_not_buy(*args, **kwargs):
+        raise AssertionError("refused intent reached engine.buy")
+
+    _, calls = _taker_client(client, must_not_buy)
+    for over in (
+        {"side": "SELL"},
+        {"limit_price": 1.0},
+        {"token_id": None},
+        {"token_id": "token-unknown", "attributes": {"token_id": "token-unknown"}},
+        {"outcome": "No"},
+    ):
+        r = client.post("/place-taker-fok-v1", json=_taker_body(**over))
+        assert r.status_code == 422, (over, r.text)
+    assert calls == []

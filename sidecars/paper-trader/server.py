@@ -402,6 +402,42 @@ def _maker_outcome(req: PlaceOrderRequest, engine: Any, condition: str, deadline
     return outcome, timestamp
 
 
+def _taker_outcome(req: PlaceOrderRequest, engine: Any, condition: str, deadline: ActionDeadline | None) -> str:
+    """Exact token identity for the fill-or-kill taker route.
+
+    Same identity checks as `_maker_outcome`, without its book freshness or
+    no-cross rule: a taker is meant to cross the book.
+    """
+    def reject() -> None:
+        raise HTTPException(status_code=422, detail="paper_taker_admission_refused")
+
+    attrs = req.attributes or {}
+    token = req.token_id
+    if not token or any(key in attrs and attrs[key] != token for key in ("token_id", "asset")):
+        reject()
+    if req.side != "BUY" or not math.isfinite(req.limit_price) or not 0 < req.limit_price < 1:
+        reject()
+    if attrs.get("placement", "market_fok") != "market_fok" or attrs.get("orderType", "FOK") != "FOK":
+        reject()
+    if attrs.get("condition_id", condition) != condition:
+        reject()
+    market = engine.api.get_market(condition, **({"deadline": deadline} if deadline is not None else {}))
+    if market.condition_id.lower() != condition.lower():
+        reject()
+    matches = [name for name in market.outcomes if str(market.get_token_id(name)) == token]
+    if len(matches) != 1:
+        reject()
+    outcome = matches[0]
+    raw = req.outcome.strip()
+    if raw.isdigit():
+        index = int(raw)
+        if index >= len(market.outcomes) or market.outcomes[index] != outcome:
+            reject()
+    elif raw.lower() != outcome.lower():
+        reject()
+    return outcome
+
+
 class OrderState:
     """Everything we need to construct an `OrderReceipt` from an order id.
 
@@ -806,6 +842,99 @@ class Sidecar:
         )
         return _to_receipt(st)
 
+    def place_taker_fok(self, req: PlaceOrderRequest, deadline: ActionDeadline | None = None) -> OrderReceipt:
+        """One fill-or-kill taker BUY capped at `limit_price` (task.1791071183).
+
+        Fills in full at or under the cap, or raises 409 `fok_no_match`.
+        """
+        from pm_trader.models import InsufficientBalanceError, OrderRejectedError
+
+        slug_or_id = _resolve_slug_or_id(req)
+        with action_lock(self.lock, deadline), sqlite_lifetime(
+            self.engine.db.conn if deadline is not None else None, deadline
+        ):
+            try:
+                outcome = _taker_outcome(req, self.engine, slug_or_id, deadline)
+                result = self.engine.buy(  # type: ignore[union-attr]
+                    slug_or_id,
+                    outcome,
+                    amount_usd=req.size_usdc,
+                    order_type="fok",
+                    max_price=req.limit_price,
+                )
+            except (TimeoutError, HTTPException):
+                raise
+            except InsufficientBalanceError:
+                raise HTTPException(status_code=422, detail="insufficient_balance")
+            except OrderRejectedError as e:
+                reason = str(getattr(e, "reason", e))
+                if "FOK" in reason or "liquidity" in reason.lower():
+                    raise HTTPException(status_code=409, detail="fok_no_match")
+                raise HTTPException(status_code=422, detail="paper_order_rejected")
+            except Exception as e:
+                log.error(
+                    "place_taker_fok upstream failure",
+                    extra={
+                        "event": EVENT_PLACE_ERROR,
+                        "errorCode": ERROR_UPSTREAM_ENGINE_FAILED,
+                        "errClass": type(e).__name__,
+                        "client_order_id": req.client_order_id,
+                    },
+                    exc_info=True,
+                )
+                raise HTTPException(
+                    status_code=502, detail=ERROR_UPSTREAM_ENGINE_FAILED
+                )
+
+        trade = result.trade
+        # Digits-only id: fits the prior-boot id shape, never collides with engine order ids.
+        oid = _externalize(self.account_key, uuid.uuid4().int)
+        submitted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        st = OrderState(
+            upstream_id=oid,
+            client_order_id=req.client_order_id,
+            intent_size_usdc=req.size_usdc,
+            status="filled",
+            filled_size_usdc=float(trade.amount_usd),
+            fill_price=float(trade.avg_price),
+            total_shares=float(trade.shares),
+            fees_usdc=float(trade.fee),
+            submitted_at=submitted_at,
+            extra={
+                "status": "filled",
+                "market": req.market_id,
+                "tokenId": req.token_id,
+                "outcome": req.outcome,
+                "side": req.side,
+                "price": req.limit_price,
+                "originalSize": req.size_usdc / req.limit_price,
+                "taker": True,
+            },
+        )
+        self.orders[oid] = st
+        log.info(
+            "order placed",
+            extra={
+                "event": EVENT_PLACE_COMPLETE,
+                "order_id": oid,
+                "client_order_id": req.client_order_id,
+                "status": "filled",
+                "side": req.side,
+                "size_usdc": req.size_usdc,
+                "limit_price": req.limit_price,
+                "token_id": req.token_id,
+                "fill_price": st.fill_price,
+                "fees_usdc": st.fees_usdc,
+            },
+        )
+        receipt = _to_receipt(st)
+        receipt.attributes = {
+            **(receipt.attributes or {}),
+            "placement": "market_fok",
+            "taker": True,
+        }
+        return receipt
+
     def cancel(self, order_id: str, deadline: ActionDeadline | None = None) -> None:
         int_id = _to_upstream_int(order_id, self.account_key)
         if int_id is None:
@@ -1013,6 +1142,7 @@ def version() -> dict[str, str]:
         "buildSha": BUILD_SHA,
         "bootId": BOOT_ID,
         "makerAdmission": "exact-token-post-only-v1",
+        "takerFok": "fok-max-price-v1",
         "upstreamPaperTraderSha": UPSTREAM_PAPER_TRADER_SHA,
     }
 
@@ -1038,6 +1168,19 @@ def place_maker_order(req: PlaceOrderRequest) -> OrderReceipt:
     if req.maker_post_only is not True:
         raise HTTPException(status_code=422, detail="paper_maker_required")
     return place_order(req)
+
+
+@app.post("/place-taker-fok-v1", response_model_exclude_none=True)
+def place_taker_fok(req: PlaceOrderRequest) -> OrderReceipt:
+    if req.side != "BUY" or not req.token_id:
+        raise HTTPException(status_code=422, detail="paper_taker_admission_refused")
+    deadline = ActionDeadline(req.action_deadline_at_ms) if req.action_deadline_at_ms is not None else None
+    try:
+        return sidecars.get_or_create(
+            req.account_id, req.starting_balance_usdc, deadline
+        ).place_taker_fok(req, deadline)
+    except TimeoutError:
+        raise HTTPException(status_code=504, detail="paper_action_expired")
 
 
 @app.post("/orders/{order_id}/cancel")

@@ -150,10 +150,14 @@ class Engine:
         outcome: str,
         amount_usd: float,
         order_type: str = "fok",
+        max_price: float | None = None,
     ) -> TradeResult:
         """Execute a buy order: spend amount_usd to receive shares.
 
-        Walks the real order book ASK side level-by-level.
+        Walks the real order book ASK side level-by-level. Cogni-poly local
+        patch (task.1791071183): ``max_price`` skips ask levels above it, so a
+        FOK buy rejects unless levels at or below ``max_price`` cover the
+        whole amount.
         """
         account = self._require_account()
 
@@ -180,7 +184,8 @@ class Engine:
 
         # Simulate fill against the real order book
         fill = simulate_buy_fill(
-            book, amount_usd, 0, order_type, fee_schedule=fee_schedule,
+            book, amount_usd, 0, order_type, max_price=max_price,
+            fee_schedule=fee_schedule,
         )
 
         if not fill.filled and not fill.is_partial:
