@@ -35,7 +35,6 @@ import {
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
-import { getServiceReadDb } from "@/adapters/server/db/drizzle.service-read-client";
 import { getTradingDb } from "@/adapters/server/db/drizzle.trading-client";
 import type { PaperPositionSource } from "@/bootstrap/capabilities/poly-trade-executor";
 import {
@@ -91,7 +90,9 @@ export function getPaperVenue(): PaperVenuePort {
 				? {
 						experiments: createPreviewPaperExperimentExecution({
 							db: getTradingDb(),
-							readDb: getServiceReadDb(),
+							// bug.5218 — the enrollment check gates the maker control poll,
+							// so it reads on the service pool, not the shared read connection.
+							readDb: getServiceDb(),
 							systemPrincipalId: COGNI_SYSTEM_PRINCIPAL_USER_ID,
 							environment: serverEnv().DEPLOY_ENVIRONMENT,
 						}),
