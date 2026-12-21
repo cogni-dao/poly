@@ -1779,7 +1779,7 @@ describe("leader maker control runtime", () => {
 			vi.useRealTimers();
 		}
 	});
-	it("drops a queued heartbeat whose revision was superseded before the batch flushed (task.1791071193)", async () => {
+	it("stops batching heartbeats for an account once its control is disabled at a newer revision (task.1791071193)", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(
 			"@/features/algorithms/market-maker/runtime"

@@ -602,26 +602,28 @@ export function startMakerControlRuntime(deps: {
 			return;
 		}
 		const observedAt = new Date();
-		void Promise.resolve(
-			write.call(
-				deps.store,
-				current.map(({ row }) => ({
-					key: {
-						billingAccountId: row.billingAccountId,
-						environment: row.environment,
-						algorithmId: row.algorithmId,
-					},
-					observation: {
-						observedRevision: row.revision,
-						stopStatus: "ENABLED" as const,
-						observedAt,
-						leaderEpoch: deps.leaderEpoch,
-						buildSha,
-						plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
-					},
-				})),
-			),
-		)
+		// `Promise.resolve().then` so a synchronous throw from the store clears `pending` too.
+		void Promise.resolve()
+			.then(() =>
+				write.call(
+					deps.store,
+					current.map(({ row }) => ({
+						key: {
+							billingAccountId: row.billingAccountId,
+							environment: row.environment,
+							algorithmId: row.algorithmId,
+						},
+						observation: {
+							observedRevision: row.revision,
+							stopStatus: "ENABLED" as const,
+							observedAt,
+							leaderEpoch: deps.leaderEpoch,
+							buildSha,
+							plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
+						},
+					})),
+				),
+			)
 			.then(() => {
 				for (const { row, state } of current) {
 					state.at = performance.now();
