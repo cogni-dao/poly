@@ -84,8 +84,10 @@ const markets: Market[] = [
 	{ n: 32, sc: TIES, resolvedAgoMs: 2 * HOUR, heldWins: true },
 	{ n: 33, sc: TIES, resolvedAgoMs: 3 * HOUR, heldWins: true },
 	{ n: 34, sc: TIES, resolvedAgoMs: 4 * HOUR, heldWins: true },
-	{ n: 35, sc: TIES, resolvedAgoMs: 5 * HOUR, heldWins: true },
+	// 36 is inserted BEFORE 35 so heap order alone would pick the loss; only the condition-id
+	// tie-break gives market 35 (a win) the fifth slot.
 	{ n: 36, sc: TIES, resolvedAgoMs: 5 * HOUR, heldWins: false },
+	{ n: 35, sc: TIES, resolvedAgoMs: 5 * HOUR, heldWins: true },
 	{ n: 38, sc: TIES, resolvedAgoMs: 3 * DAY, heldWins: true },
 	...[41, 42, 43, 44, 45, 46].map((n) => ({
 		n,

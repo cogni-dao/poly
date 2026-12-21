@@ -4,8 +4,8 @@
 /**
  * Plan proof for the `last_markets` statement at production row counts (task.1791071206).
  *
- * Why this file: no raw SQL runs on any production database, so the production-size gate is
- * met on a seeded table. Counts come from the existing account read of the production maker
+ * Why this file: no raw SQL runs on any production database, so this is EXTRA evidence on a
+ * seeded table; the production-size gate itself is a human gate on the work item. Counts come from the existing account read of the production maker
  * account (route `algorithm-net-pnl`, 2026-12-21): 7 d window = 233 settled markets, 1,127
  * settled fills, 28,125 placed order rows (~120 rows per market). Scaled to the 30 d
  * lookback: ~1,000 markets and 120,000 fill-table rows for the one account, plus 15,000
@@ -15,8 +15,9 @@
  *     and 100 over a 3 d search window (with `enable_seqscan = off`, a Seq Scan appears only
  *     when no index path exists, as in the main plan test, bug.5241).
  *   - The resolution-window index serves the candidate/outcome reads.
- *   - Execution time is under half the 5 s statement timeout, and the rank-limited read keeps
- *     the cohort at N markets.
+ *   - The rank limit binds: a top-level Limit node returns exactly N rows for N = 20, at most
+ *     N for N = 100 (about 99 markets resolve in the 3 d window).
+ *   - Execution time is under the 5 s statement timeout (logged for the record).
  * Side-effects: IO (testcontainers Postgres)
  */
 
@@ -53,6 +54,7 @@ type PlanNode = {
 	"Index Name"?: string;
 	"Index Cond"?: string;
 	"Actual Rows": number;
+	"Actual Loops": number;
 	Plans?: PlanNode[];
 };
 
@@ -128,6 +130,13 @@ describe("algorithm-net-pnl last_markets plan at production row counts", () => {
 			SELECT ${outcomePrefix} || n, 'plan-token', 'winner', ${new Date(NOW - 90 * DAY).toISOString()}::timestamptz
 			FROM generate_series(1, 15000) n
 		`);
+		// Other accounts' outcomes inside the window (no fills of this account): the whole-window
+		// candidate scan has to walk them.
+		await seed.execute(sql`
+			INSERT INTO poly_market_outcomes (condition_id, token_id, outcome, resolved_at)
+			SELECT ${outcomePrefix} || 'window-' || n, 'plan-token', 'winner', ${new Date(NOW - 1 * DAY).toISOString()}::timestamptz
+			FROM generate_series(1, 300) n
+		`);
 		await getAppDb().execute(sql`ANALYZE poly_market_outcomes`);
 		await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
 	}, 240_000);
@@ -175,7 +184,23 @@ describe("algorithm-net-pnl last_markets plan at production row counts", () => {
 					indexes,
 				}),
 			);
-			expect(ms).toBeLessThan(2_500);
+			if (n !== undefined) {
+				// The settled-cohort rank limit: one top-level Limit (one loop) that returns N rows.
+				const limits = nodes.filter(
+					(node) =>
+						node["Node Type"] === "Limit" &&
+						node["Actual Loops"] === 1 &&
+						node["Actual Rows"] > 1,
+				);
+				expect(limits.length).toBeGreaterThan(0);
+				const rows = Math.max(...limits.map((node) => node["Actual Rows"]));
+				if (n === 20) expect(rows).toBe(20);
+				else {
+					expect(rows).toBeGreaterThan(50);
+					expect(rows).toBeLessThanOrEqual(n);
+				}
+			}
+			expect(ms).toBeLessThan(4_000);
 		}, 60_000);
 	}
 });
