@@ -81,7 +81,7 @@ export interface ServiceReadHandleOptions {
    * (the role default applies) and only reported timeouts feed the watchdog.
    */
   resolveRoleStatementTimeoutMs?(): Promise<number>;
-  /** The generation's pg_stat_activity rows, read from the service pool. */
+  /** The generation's pg_stat_activity rows, read on the job-leader-lock connection (service-pool-diagnostics), never the service pool. */
   inspectGeneration(
     applicationName: string,
   ): Promise<ReadonlyArray<Record<string, unknown>>>;

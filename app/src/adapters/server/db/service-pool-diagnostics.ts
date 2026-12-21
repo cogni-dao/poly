@@ -23,36 +23,36 @@ import { processSingleton } from "@/shared/util/process-singleton";
 
 /** Backends of one tagged generation, read on the leader-lock session; undefined = cannot answer. */
 export type BackendInspector = (
-  applicationName: string,
+	applicationName: string,
 ) => Promise<Array<Record<string, unknown>> | undefined>;
 
 interface Slot {
-  inspector: BackendInspector | null;
+	inspector: BackendInspector | null;
 }
 
 const slot = () =>
-  processSingleton<Slot>("db.service.backend_inspector", () => ({
-    inspector: null,
-  }));
+	processSingleton<Slot>("db.service.backend_inspector", () => ({
+		inspector: null,
+	}));
 
 /** Register the session's inspector; the returned function unregisters it only if still current. */
 export function registerBackendInspector(
-  inspector: BackendInspector,
+	inspector: BackendInspector,
 ): () => void {
-  slot().inspector = inspector;
-  return () => {
-    const s = slot();
-    if (s.inspector === inspector) s.inspector = null;
-  };
+	slot().inspector = inspector;
+	return () => {
+		const s = slot();
+		if (s.inspector === inspector) s.inspector = null;
+	};
 }
 
 /** `pg_stat_activity` rows for `applicationName` from the leader-lock connection, never the service pool. */
 export async function inspectViaLeaderSession(
-  applicationName: string,
+	applicationName: string,
 ): Promise<Array<Record<string, unknown>>> {
-  const inspector = slot().inspector;
-  if (!inspector) throw new Error("inspect_no_leader_session");
-  const rows = await inspector(applicationName);
-  if (!rows) throw new Error("inspect_leader_session_unavailable");
-  return rows;
+	const inspector = slot().inspector;
+	if (!inspector) throw new Error("inspect_no_leader_session");
+	const rows = await inspector(applicationName);
+	if (!rows) throw new Error("inspect_leader_session_unavailable");
+	return rows;
 }

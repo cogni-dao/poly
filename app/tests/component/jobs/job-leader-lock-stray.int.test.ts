@@ -35,9 +35,10 @@ import { inspectViaLeaderSession } from "@/adapters/server/db/service-pool-diagn
 const REDIAL_WINDOW_MS = 3_500;
 
 /** Loopback proxy to the test Postgres whose FIRST inbound connection is reset. */
-async function startFlakyProxy(
-	target: { host: string; port: number },
-): Promise<{ port: number; dials: () => number; close: () => Promise<void> }> {
+async function startFlakyProxy(target: {
+	host: string;
+	port: number;
+}): Promise<{ port: number; dials: () => number; close: () => Promise<void> }> {
 	let dials = 0;
 	const open = new Set<net.Socket>();
 	const server = net.createServer((client) => {
@@ -90,48 +91,44 @@ describe("job leader lock: a failed connect leaves no backend (bug.5066)", () =>
 		await Promise.all(cleanups.splice(0).map((fn) => fn()));
 	});
 
-	it(
-		"first dial reset: zero strays after the retry window; the retry owns exactly one backend",
-		async () => {
-			const url = new URL(process.env.DATABASE_SERVICE_URL ?? "");
-			const proxy = await startFlakyProxy({
-				host: url.hostname,
-				port: Number(url.port),
-			});
-			cleanups.push(proxy.close);
-			url.hostname = "127.0.0.1";
-			url.port = String(proxy.port);
-			const connectionString = url.toString();
-			const applicationName = `job-leader-stray-${process.pid}`;
+	it("first dial reset: zero strays after the retry window; the retry owns exactly one backend", async () => {
+		const url = new URL(process.env.DATABASE_SERVICE_URL ?? "");
+		const proxy = await startFlakyProxy({
+			host: url.hostname,
+			port: Number(url.port),
+		});
+		cleanups.push(proxy.close);
+		url.hostname = "127.0.0.1";
+		url.port = String(proxy.port);
+		const connectionString = url.toString();
+		const applicationName = `job-leader-stray-${process.pid}`;
 
-			await expect(
-				createJobLeaderLockSession({ connectionString, applicationName }),
-			).rejects.toBeDefined();
-			expect(proxy.dials()).toBe(1);
+		await expect(
+			createJobLeaderLockSession({ connectionString, applicationName }),
+		).rejects.toBeDefined();
+		expect(proxy.dials()).toBe(1);
 
-			// Past postgres-js's re-dial backoff: nothing may have been revived.
-			await new Promise((r) => setTimeout(r, REDIAL_WINDOW_MS));
-			expect(await backendsNamed(applicationName)).toBe(0);
+		// Past postgres-js's re-dial backoff: nothing may have been revived.
+		await new Promise((r) => setTimeout(r, REDIAL_WINDOW_MS));
+		expect(await backendsNamed(applicationName)).toBe(0);
 
-			// The elector's next attempt: one backend, owned, gauge == server.
-			const session = await createJobLeaderLockSession({
-				connectionString,
-				applicationName,
-				// Private key: files run in parallel workers; never contend for the real one.
-				lockKeyText: `poly:job-runner:test-stray-${process.pid}`,
-			});
-			cleanups.push(() => session.dispose());
-			expect(await session.tryAcquire()).toBe(true);
-			expect(await backendsNamed(applicationName)).toBe(1);
-			const stats = await session.backendStats?.();
-			expect(stats?.leader).toBe(1);
-			expect(stats?.role).toBeGreaterThanOrEqual(stats?.leader ?? 99);
+		// The elector's next attempt: one backend, owned, gauge == server.
+		const session = await createJobLeaderLockSession({
+			connectionString,
+			applicationName,
+			// Private key: files run in parallel workers; never contend for the real one.
+			lockKeyText: `poly:job-runner:test-stray-${process.pid}`,
+		});
+		cleanups.push(() => session.dispose());
+		expect(await session.tryAcquire()).toBe(true);
+		expect(await backendsNamed(applicationName)).toBe(1);
+		const stats = await session.backendStats?.();
+		expect(stats?.leader).toBe(1);
+		expect(stats?.role).toBeGreaterThanOrEqual(stats?.leader ?? 99);
 
-			await session.dispose();
-			await waitForNoBackends(applicationName);
-		},
-		30_000,
-	);
+		await session.dispose();
+		await waitForNoBackends(applicationName);
+	}, 30_000);
 });
 
 async function waitForNoBackends(applicationName: string): Promise<void> {
@@ -166,9 +163,9 @@ describe("service-read inspect runs on the leader-lock connection (task.17910711
 			expect(rows[0]).toHaveProperty("state");
 			expect(rows[0]).not.toHaveProperty("application_name");
 			// A tag nobody holds reads as zero backends, not as an error.
-			expect(await inspectViaLeaderSession(`inspect-none-${process.pid}`)).toEqual(
-				[],
-			);
+			expect(
+				await inspectViaLeaderSession(`inspect-none-${process.pid}`),
+			).toEqual([]);
 		} finally {
 			await reader.dispose();
 			// The reader unregistered itself: the read now skips with a named error.

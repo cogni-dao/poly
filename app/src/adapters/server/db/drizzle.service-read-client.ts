@@ -37,13 +37,13 @@ import {
   SHARED_TIER_READ_POOL_MAX,
   resolveServiceRoleBudgetFromEnv,
 } from "./drizzle.service-client";
+import { inspectViaLeaderSession } from "./service-pool-diagnostics";
 import {
   createServiceReadHandle,
   readRoleStatementTimeoutMs,
   type ServiceReadHandle,
   terminateServiceReadGeneration,
 } from "./service-read-handle";
-import { inspectViaLeaderSession } from "./service-pool-diagnostics";
 
 /** Boot id for generation tags: 8 base36 time chars + 6 hex random, unique per process. */
 function newBootId(): string {
