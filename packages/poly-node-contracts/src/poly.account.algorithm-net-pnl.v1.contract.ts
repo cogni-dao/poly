@@ -40,6 +40,9 @@ export const POLY_ALGORITHM_NET_PNL_LOOKBACK_DAYS = 30;
 /** Longest window the capability accepts, in days. */
 export const POLY_ALGORITHM_NET_PNL_MAX_WINDOW_DAYS = 30;
 
+/** Longest search window with `last_markets`, in days. */
+export const POLY_ALGORITHM_NET_PNL_LAST_MARKETS_WINDOW_DAYS = 3;
+
 /** A dotted algorithm family id, e.g. `poly.market-maker.two-sided`. */
 export const PolyAlgorithmFamilyIdSchema = z
 	.string()
@@ -53,6 +56,11 @@ export const PolyAccountAlgorithmNetPnlQuerySchema = z
 		mode: z.enum(["live", "paper"]).optional(),
 		window_start: IsoTimestampSchema,
 		window_end: IsoTimestampSchema,
+		/**
+		 * Count only the N most recent settled markets (by `resolved_at` desc, then condition
+		 * id) inside the window; the window is then a search window of at most 3 days.
+		 */
+		last_markets: z.coerce.number().int().min(5).max(100).optional(),
 	})
 	.refine((q) => Date.parse(q.window_start) < Date.parse(q.window_end), {
 		message: "`window_start` must be before `window_end`",
@@ -63,6 +71,20 @@ export const PolyAccountAlgorithmNetPnlQuerySchema = z
 			Date.parse(q.window_end) - Date.parse(q.window_start) <=
 			POLY_ALGORITHM_NET_PNL_MAX_WINDOW_DAYS * 86_400_000,
 		{ message: "window longer than 30 days", path: ["window_end"] },
+	)
+	.refine((q) => q.last_markets === undefined || q.mode === undefined, {
+		message: "`last_markets` is not available with `mode`",
+		path: ["last_markets"],
+	})
+	.refine(
+		(q) =>
+			q.last_markets === undefined ||
+			Date.parse(q.window_end) - Date.parse(q.window_start) <=
+				POLY_ALGORITHM_NET_PNL_LAST_MARKETS_WINDOW_DAYS * 86_400_000,
+		{
+			message: "`last_markets` needs a window of at most 3 days",
+			path: ["window_end"],
+		},
 	);
 export type PolyAccountAlgorithmNetPnlQuery = z.infer<
 	typeof PolyAccountAlgorithmNetPnlQuerySchema
@@ -99,6 +121,8 @@ export const PolyAlgorithmNetPnlSettledSchema = z.object({
 	lookback_truncated: count,
 	/** False when old history may affect the resolution cohort. */
 	lookback_complete: z.boolean(),
+	/** Oldest `resolved_at` of the counted markets; present only with `last_markets`. */
+	oldest_resolved_at: IsoTimestampSchema.nullable().optional(),
 });
 export type PolyAlgorithmNetPnlSettled = z.infer<
 	typeof PolyAlgorithmNetPnlSettledSchema
@@ -111,6 +135,8 @@ export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
 	mode: z.enum(["live", "paper"]).optional(),
 	window_start: IsoTimestampSchema,
 	window_end: IsoTimestampSchema,
+	/** Echo of the request's `last_markets`; absent when it was not requested. */
+	last_markets: z.number().int().optional(),
 	/** Fills observed before this time are not read. */
 	lookback_start: IsoTimestampSchema,
 	/** Database time of the read snapshot. */

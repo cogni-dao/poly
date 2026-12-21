@@ -51,8 +51,12 @@ const OUTPUTS = {
 export type AlgorithmNetPnlOutput = keyof typeof OUTPUTS;
 type Output = AlgorithmNetPnlOutput;
 
+/** Search window of the `last_markets` mode, in days. */
+export const LAST_MARKETS_SEARCH_DAYS = 3;
+
 /**
- * Exactly one window mode: `days` (1-30) or `hours` (1-23; 24 h is `days: 1`). Rows that
+ * Exactly one window mode: `days` (1-30), `hours` (1-23; 24 h is `days: 1`) or
+ * `last_markets` (5-100; searched over a 3 d window). Rows that
  * carry `days` keep their stored params and identity.
  */
 export const AlgorithmNetPnlParamsSchema = z
@@ -61,16 +65,37 @@ export const AlgorithmNetPnlParamsSchema = z
 		billing_account_id: z.string().uuid(),
 		days: z.number().int().min(1).max(30).optional(),
 		hours: z.number().int().min(1).max(23).optional(),
+		/** The N most recent settled markets of a 3 d search window (net_per_market / settled_markets only). */
+		last_markets: z.number().int().min(5).max(100).optional(),
 		output: z.enum(Object.keys(OUTPUTS) as [Output, ...Output[]]),
 	})
-	.refine((p) => (p.days === undefined) !== (p.hours === undefined), {
-		message: "exactly one of `days` or `hours`",
-		path: ["days"],
-	});
+	.refine(
+		(p) =>
+			[p.days, p.hours, p.last_markets].filter((v) => v !== undefined)
+				.length === 1,
+		{
+			message: "exactly one of `days`, `hours` or `last_markets`",
+			path: ["days"],
+		},
+	)
+	.refine(
+		(p) =>
+			p.last_markets === undefined ||
+			p.output === "net_per_market" ||
+			p.output === "settled_markets",
+		{
+			message: "`last_markets` applies to net_per_market and settled_markets",
+			path: ["last_markets"],
+		},
+	);
 export type AlgorithmNetPnlParams = z.infer<typeof AlgorithmNetPnlParamsSchema>;
 
 export const windowSecondsOf = (p: AlgorithmNetPnlParams): number =>
-	p.days !== undefined ? p.days * 86_400 : (p.hours as number) * 3_600;
+	p.days !== undefined
+		? p.days * 86_400
+		: p.hours !== undefined
+			? p.hours * 3_600
+			: LAST_MARKETS_SEARCH_DAYS * 86_400;
 
 /**
  * Net USDC per settled market. The one definition site: null for 0 markets or an unknown
@@ -89,6 +114,8 @@ export type AlgorithmNetPnlRequest = {
 	algorithmId: string;
 	windowStart: string;
 	windowEnd: string;
+	/** Count only this many most recent settled markets of the window. */
+	lastMarkets?: number | undefined;
 };
 
 export type AlgorithmNetPnlResult =
@@ -129,6 +156,7 @@ export type AlgorithmNetPnlRefusalInput = {
 export function algorithmNetPnlRefusal(
 	output: Output,
 	a: AlgorithmNetPnlRefusalInput,
+	opts?: { readonly lastMarkets?: number | undefined },
 ): Refusal | null {
 	const s = a.settled;
 	const incomplete = (detail: string): Refusal => ({
@@ -167,6 +195,11 @@ export function algorithmNetPnlRefusal(
 			detail: "no_resolved_markets",
 		};
 	if (s.net_pnl_usdc === null) return incomplete("net_pnl_unavailable");
+	if (opts?.lastMarkets !== undefined && s.markets < opts.lastMarkets)
+		return {
+			reason: "insufficient_history",
+			detail: `markets=${s.markets}_of_${opts.lastMarkets}`,
+		};
 	return null;
 }
 
@@ -221,6 +254,9 @@ export function createAlgorithmNetPnlCalculator(deps: {
 					algorithmId: p.algorithm_id,
 					windowStart: ctx.window.start,
 					windowEnd: ctx.window.end,
+					...(p.last_markets !== undefined
+						? { lastMarkets: p.last_markets }
+						: {}),
 				}),
 			);
 			if (result.status === "timeout")
@@ -252,8 +288,25 @@ export function createAlgorithmNetPnlCalculator(deps: {
 				`open:markets=${a.open.markets},cost=${a.open.cost_usdc},unrealized=refused`,
 				`orders:placed=${a.orders.placed},taker=${a.orders.taker},unproven=${a.orders.unproven}`,
 				`outcomes_as_of=${a.outcomes_as_of ?? "none"}`,
+				...(p.last_markets !== undefined
+					? [
+							`last_markets=${p.last_markets},oldest_resolved_at=${s.oldest_resolved_at ?? "none"}`,
+						]
+					: []),
 			];
-			const refusal = algorithmNetPnlRefusal(p.output, a);
+			// The reader must echo `last_markets`: an old node would drop the param silently.
+			if (p.last_markets !== undefined && a.last_markets !== p.last_markets)
+				return unavailable(
+					{
+						reason: "incomplete_or_invalid_source",
+						detail: "last_markets_not_echoed",
+					},
+					evidenceRefs,
+					a.read_at,
+				);
+			const refusal = algorithmNetPnlRefusal(p.output, a, {
+				lastMarkets: p.last_markets,
+			});
 			if (refusal) return unavailable(refusal, evidenceRefs, a.read_at);
 			return {
 				value: outputValue(p.output, a),

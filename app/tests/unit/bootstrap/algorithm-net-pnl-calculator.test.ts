@@ -410,3 +410,140 @@ describe("poly.algorithm-net-pnl@1 short-window modes (task.1791071206)", () => 
 		expect(calculator.unitFor?.(params("net_pnl"))).toBe("usdc");
 	});
 });
+
+describe("poly.algorithm-net-pnl@1 last_markets mode (task.1791071206 slice B)", () => {
+	const lastParams = (output: string, extra: Record<string, unknown> = {}) => {
+		const { days: _days, ...rest } = params(output);
+		return { ...rest, last_markets: 5, ...extra };
+	};
+	const composeLast = (
+		n: number | undefined,
+		over: Partial<RawAlgorithmNetPnlRow> = {},
+	) =>
+		composeAlgorithmNetPnl({
+			accountId: ACCOUNT,
+			query: {
+				algorithm_id: MAKER,
+				window_start: START,
+				window_end: "2026-12-09T00:00:00.000Z",
+				...(n !== undefined ? { last_markets: n } : {}),
+			},
+			lookbackStart: "2026-11-06T00:00:00.000Z",
+			row: row({ oldest_resolved_at: "2026-12-08T20:00:00.000Z", ...over }),
+		});
+
+	it("takes exactly one window mode and only the two per-market outputs", () => {
+		const parse = (p: unknown) => AlgorithmNetPnlParamsSchema.safeParse(p);
+		expect(parse(lastParams("net_per_market")).success).toBe(true);
+		expect(
+			parse(lastParams("settled_markets", { last_markets: 100 })).success,
+		).toBe(true);
+		for (const bad of [
+			lastParams("net_per_market", { days: 7 }),
+			lastParams("net_per_market", { hours: 1 }),
+			lastParams("net_per_market", { last_markets: 4 }),
+			lastParams("net_per_market", { last_markets: 101 }),
+			lastParams("net_per_market", { last_markets: 5.5 }),
+			lastParams("net_pnl"),
+			lastParams("fills_count"),
+			lastParams("taker_order_count"),
+		]) {
+			expect(parse(bad).success).toBe(false);
+		}
+	});
+
+	it("searches a 3 day window", () => {
+		const { calculator } = calculatorFor(ok(composeLast(5)));
+		expect(calculator.windowSeconds(lastParams("net_per_market"))).toBe(
+			3 * 86_400,
+		);
+	});
+
+	it("passes last_markets to the reader; two Ns are two requests", async () => {
+		const { calculator, read } = calculatorFor(ok(composeLast(5)));
+		await calculator.compute(lastParams("net_per_market"), ctx);
+		await calculator.compute(
+			lastParams("net_per_market", { last_markets: 20 }),
+			ctx,
+		);
+		expect(read.mock.calls.map((c) => (c as unknown[])[0])).toMatchObject([
+			{ lastMarkets: 5 },
+			{ lastMarkets: 20 },
+		]);
+		// a days request carries no lastMarkets key
+		await calculator.compute(params("net_pnl"), ctx);
+		expect(read.mock.calls.at(-1)?.[0]).not.toHaveProperty("lastMarkets");
+	});
+
+	it("serves the value when N is reached and records the oldest settle in evidence", async () => {
+		const { calculator } = calculatorFor(ok(composeLast(2)));
+		const sample = await calculator
+			.compute(lastParams("net_per_market", { last_markets: 2 }), { ...ctx })
+			.catch((e) => e);
+		// N below 5 is refused by params; N = 5 against 2 settled markets is short
+		expect(sample).toBeInstanceOf(Error);
+		const reached = calculatorFor(
+			ok(composeLast(5, { settled_markets: "5" })),
+		).calculator;
+		const count = await reached.compute(lastParams("settled_markets"), ctx);
+		expect(count).toMatchObject({ value: 5, complete: true, unit: "markets" });
+		expect(count.evidenceRefs).toContain(
+			"last_markets=5,oldest_resolved_at=2026-12-08T20:00:00.000Z",
+		);
+	});
+
+	it("refuses with fewer than N markets, after the other refusals", async () => {
+		const short = calculatorFor(ok(composeLast(5))).calculator; // 2 markets
+		for (const output of ["net_per_market", "settled_markets"]) {
+			const sample = await short.compute(lastParams(output), ctx);
+			expect(sample).toMatchObject({
+				complete: false,
+				reason: "insufficient_history",
+			});
+			expect(sample.evidenceRefs).toContain("detail=markets=2_of_5");
+		}
+		const zero = calculatorFor(
+			ok(composeLast(5, { settled_markets: "0", settled_fills: "0" })),
+		).calculator;
+		expect(
+			(await zero.compute(lastParams("net_per_market"), ctx)).evidenceRefs,
+		).toContain("detail=no_resolved_markets");
+		const fee = calculatorFor(
+			ok(composeLast(5, { unknown_fee_fills: "1" })),
+		).calculator;
+		expect(await fee.compute(lastParams("net_per_market"), ctx)).toMatchObject({
+			reason: "incomplete_or_invalid_source",
+		});
+		const incomplete = calculatorFor(
+			ok(composeLast(5, { lookback_complete: false })),
+		).calculator;
+		expect(
+			(await incomplete.compute(lastParams("net_per_market"), ctx))
+				.evidenceRefs,
+		).toContain("detail=cohort_completeness_unproven");
+	});
+
+	it("refuses when the reader did not echo last_markets (old node drops the param)", async () => {
+		const { calculator } = calculatorFor(
+			ok(composeLast(undefined, { settled_markets: "9" })),
+		);
+		const sample = await calculator.compute(lastParams("net_per_market"), ctx);
+		expect(sample).toMatchObject({
+			complete: false,
+			reason: "incomplete_or_invalid_source",
+		});
+		expect(sample.evidenceRefs).toContain("detail=last_markets_not_echoed");
+	});
+
+	it("composes the echo and oldest_resolved_at only with last_markets", () => {
+		const withN = composeLast(5);
+		expect(withN.last_markets).toBe(5);
+		expect(withN.settled.oldest_resolved_at).toBe("2026-12-08T20:00:00.000Z");
+		const without = composeLast(undefined);
+		expect(without).not.toHaveProperty("last_markets");
+		expect(without.settled).not.toHaveProperty("oldest_resolved_at");
+		expect(
+			composeLast(5, { oldest_resolved_at: null }).settled.oldest_resolved_at,
+		).toBeNull();
+	});
+});
