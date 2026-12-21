@@ -3033,7 +3033,11 @@ function createContainer(): Container {
 				const fillsReportStop = asCaller("fills-unresolved-report-job", startFillsUnresolvedReportJob)({
 					db: {
 						builder: serviceDb,
-						transaction: (fn) =>
+						transaction: (
+							fn: (
+								tx: import("@/adapters/server/db/fills-unresolved-report").FillsReportTx,
+							) => Promise<unknown>,
+						) =>
 							serviceDb.transaction((tx) =>
 								fn(tx as unknown as import("@/adapters/server/db/fills-unresolved-report").FillsReportTx),
 							),

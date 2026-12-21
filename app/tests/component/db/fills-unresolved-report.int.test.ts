@@ -28,7 +28,8 @@ describe("fills unresolved report (task.1791071195)", () => {
 	const db = getSeedDb();
 	const reportDb = {
 		builder: db,
-		transaction: (fn) => db.transaction((tx) => fn(tx)),
+		transaction: (fn: (tx: unknown) => Promise<unknown>) =>
+			db.transaction((tx) => fn(tx)),
 	} as unknown as FillsReportDb;
 
 	const countFills = async () => {
