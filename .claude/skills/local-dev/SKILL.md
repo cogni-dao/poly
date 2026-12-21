@@ -5,14 +5,15 @@ description: "Run the full Poly node locally (app + LangGraph + Docker Compose i
 
 # Poly local dev
 
-This file is only the trigger. The hub owns the procedure; read these in full before acting:
+This file is only a pointer. It holds no procedure or rules; a copy here drifts from the hub.
 
-- Operator `GET https://cognidao.org/api/v1/knowledge/local-agent-development` — the node local stack (`pnpm dev:stack`, `dev:preflight`), bindings and isolation rules.
-- Poly `GET https://poly.cognidao.org/api/v1/knowledge/poly-local-bootstrap` — Poly inputs, one capped Postgres, readiness gate, geoblock oracle.
-- Poly `GET https://poly.cognidao.org/api/v1/knowledge/poly-local-iteration` — proof standard: the algorithm's native trigger through the real planner, ledger and executor.
+Read in full before acting (Bearer `COGNI_NODE_API_KEY`; operator rows with the operator key):
 
-Local orchestration uses `@cogni-dao/local-dev` (`cogni-local-dev`), which treats `DOLTGRES_URL` as optional. Docker Compose (`LOCAL_DEV_BACKEND=docker`) runs backing infra (`postgres`, `redis`, `temporal`, `litellm`) via `pnpm dev:init` -> `pnpm dev:stack` -> `pnpm dev:verify` -> `pnpm dev:login` -> `pnpm dev:down` (`pnpm dev:status` checks state; pass `--backend native` only in Docker-less sandboxes; `--volumes` wipes DB—omit during handoff). Never touch another workspace's database or port. Heavy local commands need the human's grant this session.
+| Need | Hub atom |
+| --- | --- |
+| Who holds the stack, start, sign-in, agent access, stop | `GET https://poly.cognidao.org/api/v1/knowledge/poly-local-dev` |
+| First-time setup and failure signatures | `GET https://poly.cognidao.org/api/v1/knowledge/poly-local-bootstrap` |
+| Algorithm proof through the native trigger | `GET https://poly.cognidao.org/api/v1/knowledge/poly-local-iteration` |
+| Node local stack, bindings, isolation | `GET https://cognidao.org/api/v1/knowledge/local-agent-development` |
 
-## Local trading loop
-
-Read Poly `GET https://poly.cognidao.org/api/v1/knowledge/poly-local-dev` first. It owns who may run the local stack (only the session the human named top-priority dev), the one-command loop, agent account control through standard grants, money and stop. Setup and failure signatures: `poly-local-bootstrap`.
+Fix the guidance in the hub atoms through a reviewed inbox, never here.
