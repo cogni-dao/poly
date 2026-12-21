@@ -106,7 +106,7 @@ describe("algorithm-net-pnl last_markets plan at production row counts", () => {
 			SELECT ${ACCOUNT}::uuid, ${OWNER}, ${TARGET}::uuid, ${fillPrefix} || m || '-' || k, 'prediction-market:polymarket:' || ${fillPrefix} || m,
 				${new Date(NOW).toISOString()}::timestamptz - (interval '30 days' * (${sql.raw(String(MARKETS))} - m) / ${sql.raw(String(MARKETS))}) - interval '4 hours' + (k * interval '1 second'),
 				${fillPrefix} || 'c' || m || '-' || k, ${fillPrefix} || 'o' || m || '-' || k,
-				CASE WHEN k <= ${sql.raw(String(FILLED_PER_MARKET))} THEN 'filled' ELSE 'cancelled' END, 'live', ${MAKER},
+				CASE WHEN k <= ${sql.raw(String(FILLED_PER_MARKET))} THEN 'filled' ELSE 'canceled' END, 'live', ${MAKER},
 				'sha256:' || md5(${tag} || 'v') || md5(${tag} || 'V'), 'sha256:' || md5(${tag} || 'c') || md5(${tag} || 'C'), 'sha256:' || md5(${tag} || 'i') || md5(${tag} || 'I'), ${`lm-assignment-${tag}`}, ${fillPrefix} || 'r' || m || '-' || k,
 				0.5, CASE WHEN k <= ${sql.raw(String(FILLED_PER_MARKET))} THEN 2 ELSE NULL END,
 				jsonb_build_object('condition_id', ${fillPrefix} || m, 'token_id', ${fillPrefix} || 't' || m, 'side', 'BUY', 'placement', 'limit', 'post_only', true)
