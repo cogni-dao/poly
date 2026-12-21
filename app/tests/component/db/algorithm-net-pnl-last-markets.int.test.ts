@@ -70,6 +70,7 @@ type Market = {
 	resolvedAgoMs: number;
 	heldWins: boolean;
 	observedAgoMs?: number;
+	extraRecentFill?: boolean;
 };
 const markets: Market[] = [
 	...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({
@@ -98,6 +99,9 @@ const markets: Market[] = [
 		resolvedAgoMs: 20 * HOUR,
 		heldWins: true,
 		observedAgoMs: 40 * DAY,
+		// A second, recent fill puts the market in the read cohort; the old one beyond the
+		// lookback makes it truncated whenever it is counted.
+		extraRecentFill: true,
 	},
 ];
 
@@ -177,6 +181,37 @@ describe("poly.account.algorithm-net-pnl.v1 last_markets", () => {
 				inputSnapshotId: hash(),
 				assignmentId: `last-markets-assignment-${tag}`,
 				correlationId: `last-markets-correlation-${tag}-${m.n}`,
+				price: "0.50",
+				shares: "2",
+				feesUsdc: null,
+				attributes: {
+					condition_id: condition(m.n),
+					token_id: token(m.n),
+					side: "BUY",
+					placement: "limit",
+					post_only: true,
+				},
+			})),
+		);
+		const extra = markets.filter((m) => m.extraRecentFill);
+		await seed.insert(polyCopyTradeFills).values(
+			extra.map((m) => ({
+				billingAccountId: m.sc.account,
+				createdByUserId: m.sc.owner,
+				targetId: TARGET,
+				fillId: `last-markets:${tag}:${m.n}:recent`,
+				marketId: `prediction-market:polymarket:${condition(m.n)}`,
+				observedAt: new Date(NOW - 2 * DAY),
+				clientOrderId: `last-markets-${tag}-${m.n}-recent`,
+				orderId: `last-markets-order-${tag}-${m.n}-recent`,
+				status: "filled",
+				mode: "live" as const,
+				algorithmId: MAKER,
+				algorithmVersionId: hash(),
+				configHash: hash(),
+				inputSnapshotId: hash(),
+				assignmentId: `last-markets-assignment-${tag}`,
+				correlationId: `last-markets-correlation-${tag}-${m.n}-recent`,
 				price: "0.50",
 				shares: "2",
 				feesUsdc: null,
