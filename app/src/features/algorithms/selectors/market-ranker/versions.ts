@@ -37,6 +37,67 @@ import {
 	rankMarkets,
 } from "./rules/rank-markets";
 
+/**
+ * task.1791071216 (maker board row 2, never-paired loss): the sport and slug
+ * prefixes that carry a totals market. `blockedMarketPairs` has no wildcard,
+ * so v1.4 names each one: the 13 sports of the three real snapshots in
+ * `app/tests/fixtures/market-selector/` plus every slug prefix with an open
+ * totals market in a full live Gamma keyset pull (closed=false, windows
+ * -12 h..+3 d and +3 d..+9 d, 4,068 markets in 46 prefixes) at
+ * 2026-12-21T22:02Z. A league that lists its first totals market later is not
+ * here; that is a new version, never an edit to v1.4 (FROZEN_VERSIONS).
+ */
+const TOTALS_PAIRS_2026_12_21: readonly string[] = Object.freeze([
+	"aus:totals",
+	"aze1:totals",
+	"bel1:totals",
+	"bkarg:totals",
+	"bkbsl:totals",
+	"bkcba:totals",
+	"bkeurocup:totals",
+	"bkfr1:totals",
+	"bkisrsl:totals",
+	"bkkbl:totals",
+	"bknbb:totals",
+	"bknbl:totals",
+	"bkplk:totals",
+	"boxing:totals",
+	"cbb:totals",
+	"cfb:totals",
+	"clf:totals",
+	"cs2:totals",
+	"dota2:totals",
+	"egy1:totals",
+	"el1:totals",
+	"el2:totals",
+	"enl:totals",
+	"epl:totals",
+	"es2:totals",
+	"euroleague:totals",
+	"grc:totals",
+	"gre1:totals",
+	"idn1:totals",
+	"isc:totals",
+	"isp:totals",
+	"lal:totals",
+	"mar1:totals",
+	"nba:totals",
+	"nfl:totals",
+	"nhl:totals",
+	"nirl1:totals",
+	"nls:totals",
+	"por:totals",
+	"pt2:totals",
+	"sc2:totals",
+	"soccer:totals",
+	"tha1:totals",
+	"uae1:totals",
+	"val:totals",
+	"vbliguea:totals",
+	"vbsuperliga:totals",
+	"vbvleague:totals",
+]);
+
 export const MARKET_RANKER_VERSIONS: Readonly<
 	Record<string, MarketRankerConfig>
 > = Object.freeze({
@@ -54,6 +115,15 @@ export const MARKET_RANKER_VERSIONS: Readonly<
 	}),
 	/** task.1791071180 (PR #593): demotions withdrawn; orders as v1. */
 	"market-ranker/v1.2": MARKET_RANKER_CONFIG,
+	/**
+	 * task.1791071216: v1.2 plus no entry into a totals market of the sports and
+	 * leagues in `TOTALS_PAIRS_2026_12_21` (admission only: a held market stays
+	 * held and the planner is untouched). Paper arm only until a paired verdict.
+	 */
+	"market-ranker/v1.4": Object.freeze({
+		...MARKET_RANKER_CONFIG,
+		blockedMarketPairs: TOTALS_PAIRS_2026_12_21,
+	}),
 });
 
 /** The version an account without `market.version` runs. Frozen; a test pins it. */

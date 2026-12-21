@@ -178,6 +178,18 @@ const VERSION_PINS: Readonly<
 			"2327d0361687faafe8501c6bfac233136d3e4e0985dcece6f0508301aaf70460",
 		],
 	},
+	"market-ranker/v1.4": {
+		config:
+			"sha256:8d1e3404ac02e5fb59c21e397df786dd93b9da4360c7ac74ba77883ed2834133",
+		selection: [
+			"f0f6f73aeb2447f2731338185faff33e977c1d6fe2bab19f03cdbaae396e0cf7",
+			"5a24740fdc7d098836253d821be9338958649efffce06cec17b3214da53037da",
+			"6276cfb1c2e943c39ce1b8039cb6ecc6d012fecec6d6515194999cf6653e0a6d",
+			"42ac4ac240ea0f18ba3fc1ea682c86d8cb1fc8d4461f8dd9dd260f93ee681f72",
+			"31ffdf5421d323c8136a0b8b28242e188a05fa1856d4328bda1cb4291d6bb0e5",
+			"7f1493007a12b36b2d4103fa6f0fb22f1851212f80eb5d27bfee1a32345d9312",
+		],
+	},
 };
 
 const snapshotRequests = snapshots.flatMap(([, snapshot]) =>
@@ -255,5 +267,45 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 			);
 		});
 		expect(moved).toBe(true);
+	});
+
+	it("v1.4 admits no totals market on any real snapshot request, keeps a held one, and otherwise orders as v1.2 (task.1791071216)", () => {
+		const v12 = resolveMarketRankerVersion("market-ranker/v1.2");
+		const v14 = resolveMarketRankerVersion("market-ranker/v1.4");
+		if (!v12 || !v14) throw new Error("versions must resolve");
+		let heldTotalsKept = 0;
+		let totalsRemoved = 0;
+		for (const request of snapshotRequests) {
+			const typeOf = new Map(
+				request.markets.map((m) => [m.conditionId, m.marketType]),
+			);
+			const heldIds = new Set(request.held.map((h) => h.conditionId));
+			const a = rankMarketsAtVersion(v12, request);
+			const b = rankMarketsAtVersion(v14, request);
+			// No totals market is admitted or placed on paper.
+			for (const id of [...b.admit, ...b.paper]) {
+				expect(typeOf.get(id)).not.toBe("totals");
+			}
+			// A held totals market keeps its slot (HELD_PRESERVATION).
+			for (const id of heldIds) {
+				if (typeOf.get(id) !== "totals") continue;
+				heldTotalsKept += 1;
+				expect(b.keep.some((k) => k.conditionId === id)).toBe(true);
+				expect(b.ranked.some((m) => m.conditionId === id)).toBe(true);
+			}
+			// Same order as v1.2 with only the non-held totals removed.
+			const dropped = a.ranked.filter(
+				(m) => m.marketType === "totals" && !heldIds.has(m.conditionId),
+			);
+			totalsRemoved += dropped.length;
+			expect(b.ranked.map((m) => m.conditionId)).toEqual(
+				a.ranked
+					.filter((m) => !dropped.includes(m))
+					.map((m) => m.conditionId),
+			);
+		}
+		// The real snapshots carry totals, so the refusal binds and a held one exists.
+		expect(totalsRemoved).toBeGreaterThan(0);
+		expect(heldTotalsKept).toBeGreaterThan(0);
 	});
 });
