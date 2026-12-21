@@ -88,6 +88,21 @@ describe("service pool deep probe", () => {
     expect(h.onSaturated).toHaveBeenCalledTimes(1);
   });
 
+  it("logs again when the pool recovers and then saturates a second time", async () => {
+    let calls = 0;
+    const query = () => (++calls === 2 ? Promise.resolve() : new Promise<void>(() => {}));
+    const saturated = snap({ pending: 9, oldest_pending_ms: 8_000, last_success_age_ms: 4_000 });
+    const idle = snap({ pending: 0, last_success_age_ms: 60_000 });
+    const h = harness({
+      query,
+      snapshots: [idle, saturated, idle, idle, saturated],
+    });
+    await h.probe(); // episode 1 logs
+    await h.probe(); // healthy: query answers, episode ends
+    await h.probe(); // episode 2 logs again
+    expect(h.onSaturated).toHaveBeenCalledTimes(2);
+  });
+
   it("a query that does not answer and no success in 30 s is failed", async () => {
     const h = harness({
       query: () => new Promise<void>(() => {}),

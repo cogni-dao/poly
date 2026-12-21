@@ -40,6 +40,11 @@ export const SERVICE_PROBE_SUCCESS_FRESH_MS = 30_000;
 /** A unit pending longer than this is a saturated pool (logged, never a failure). */
 export const SERVICE_PROBE_SATURATED_WAIT_MS = 3_000;
 
+/** One saturation episode: logged once, ended by any probe that sees the pool unsaturated. */
+export interface SaturationEpisode {
+  active: boolean;
+}
+
 export interface ServicePoolProbeDeps {
   /** One real query on the service pool. */
   query(): Promise<void>;
@@ -57,19 +62,21 @@ export interface ServicePoolProbeDeps {
  * The probe then reads the pool: ok when a unit finished without error in the last 30 s.
  * A rejecting query is failed and never consults the pool. Other pools keep the query.
  */
-export function createServicePoolProbe(deps: ServicePoolProbeDeps) {
-  let inEpisode = false;
+export function createServicePoolProbe(
+  deps: ServicePoolProbeDeps,
+  episode: SaturationEpisode = { active: false }
+) {
   const fresh = (snap: PoolSnapshot) =>
     snap.last_success_age_ms !== null &&
     snap.last_success_age_ms < SERVICE_PROBE_SUCCESS_FRESH_MS;
   const note = (snap: PoolSnapshot) => {
     if (snap.oldest_pending_ms > SERVICE_PROBE_SATURATED_WAIT_MS) {
-      if (!inEpisode) {
-        inEpisode = true;
+      if (!episode.active) {
+        episode.active = true;
         deps.onSaturated(snap);
       }
     } else {
-      inEpisode = false;
+      episode.active = false;
     }
   };
   return async function probe(): Promise<void> {
@@ -92,7 +99,11 @@ export function createServicePoolProbe(deps: ServicePoolProbeDeps) {
     });
     try {
       const winner = await Promise.race([query.then(() => "done" as const), timedOut]);
-      if (winner === "done") return;
+      if (winner === "done") {
+        // The database answered inside the budget: the pool is not saturated.
+        episode.active = false;
+        return;
+      }
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -106,7 +117,7 @@ export function createServicePoolProbe(deps: ServicePoolProbeDeps) {
 }
 
 /** The deep probe's postgres check for this process (shared saturation-episode state). */
-const servicePoolProbeState: { probe: ReturnType<typeof createServicePoolProbe> | null } = { probe: null };
+const servicePoolEpisode: SaturationEpisode = { active: false };
 
 export function verifyServiceDatabase(
   serviceAccountService: ServiceAccountService,
@@ -115,13 +126,16 @@ export function verifyServiceDatabase(
     onSaturated(snapshot: PoolSnapshot): void;
   }
 ): Promise<void> {
-  servicePoolProbeState.probe ??= createServicePoolProbe({
-    query: () => verifySystemTenant(serviceAccountService),
-    snapshot: getServicePoolHealth,
-    guarded:
-      options.deployEnvironment === "preview" ||
-      options.deployEnvironment === "candidate-a",
-    onSaturated: options.onSaturated,
-  });
-  return servicePoolProbeState.probe();
+  // Built per call so the saturation log carries this request's context; only the episode persists.
+  return createServicePoolProbe(
+    {
+      query: () => verifySystemTenant(serviceAccountService),
+      snapshot: getServicePoolHealth,
+      guarded:
+        options.deployEnvironment === "preview" ||
+        options.deployEnvironment === "candidate-a",
+      onSaturated: options.onSaturated,
+    },
+    servicePoolEpisode
+  )();
 }
