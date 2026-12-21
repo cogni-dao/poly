@@ -86,13 +86,11 @@ async function read(extra: Record<string, unknown> = {}) {
 describe("poly.account.algorithm-net-pnl.v1 last_markets", () => {
 	beforeAll(async () => {
 		const seed = getSeedDb();
-		await seed
-			.insert(users)
-			.values({
-				id: OWNER,
-				name: `last-markets-${OWNER}`,
-				walletAddress: `0x${tag}${"0".repeat(28)}`,
-			});
+		await seed.insert(users).values({
+			id: OWNER,
+			name: `last-markets-${OWNER}`,
+			walletAddress: `0x${tag}${"0".repeat(28)}`,
+		});
 		await seed
 			.insert(billingAccounts)
 			.values({ id: ACCOUNT, ownerUserId: OWNER, balanceCredits: 0n });
@@ -126,14 +124,28 @@ describe("poly.account.algorithm-net-pnl.v1 last_markets", () => {
 				},
 			})),
 		);
+		// Both tokens carry a terminal row; a market with no winner row reads as an outcome conflict.
 		await seed.insert(polyMarketOutcomes).values(
-			MARKETS.map((n) => ({
-				conditionId: condition(n),
-				tokenId: token(n),
-				outcome: n % 2 === 1 ? ("winner" as const) : ("loser" as const),
-				payout: null,
-				resolvedAt: new Date(NOW - (n === 9 ? 0 : n) * HOUR),
-			})),
+			MARKETS.flatMap((n) => {
+				const resolvedAt = new Date(NOW - (n === 9 ? 0 : n) * HOUR);
+				const heldWins = n % 2 === 1;
+				return [
+					{
+						conditionId: condition(n),
+						tokenId: token(n),
+						outcome: heldWins ? ("winner" as const) : ("loser" as const),
+						payout: null,
+						resolvedAt,
+					},
+					{
+						conditionId: condition(n),
+						tokenId: `${token(n)}9`,
+						outcome: heldWins ? ("loser" as const) : ("winner" as const),
+						payout: null,
+						resolvedAt,
+					},
+				];
+			}),
 		);
 	});
 
