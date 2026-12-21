@@ -128,3 +128,34 @@ with a level-mate read -0.97 c, so the 891 without one read about -2.2 c. That s
       without its 3 best events, settle not below the actual fills' settle in either half). A pass is a
       hypothesis for a book-aware quote rule (a planner input that does not exist today), not a config.
   N after T18: 42 withhold rules + 6 = 48, 27 scan cells, 3 descriptive decompositions (T15, T16, T17).
+
+ADDENDUM 7 — written 2026-12-21 18:50Z, after T18 was read (6 before-the-fill tape cells, all negative in both
+halves) and before any captured book was read for outcomes. N so far: 48 withhold rules, 27 scan cells, 3 decompositions.
+New data. Ten live games recorded tonight from about 18:40Z with scripts/quant/capture-game.mjs (--markets 4): the
+raw market channel (book, price_change, last_trade_price) with venue millisecond timestamps. Events:
+dota2-synaps-lynx, cwbb-flgc-abchr, cbb-nfl-txam, dota2-spirit1-ic, cwbb-del-buck, cwbb-port-nmx, nhl-wsh-tor,
+cbb-applst-grmbst, cs2-buster-shad, cwbb-winth-ecar (all 2026-12-21). cwbb-port-nmx is the development game: the
+script is debugged on it and it is excluded from the read. The other nine are read once.
+  T19 queue place on the live book, simulated bids (scripts/queuesim.py). Per leg, one resting bid per arm at a
+      time. Entry on a 30 s grid when the leg has a best bid p in [0.05, 0.95] and a spread of 0.05 or less: join
+      the best bid at p. The bid rests 60 s. Sell pressure on the leg = a taker SELL of it at q, or a taker BUY of
+      the other leg at 1 - q. Any sell pressure below p fills every resting arm. At p:
+      F  front: filled by the first sell pressure at p.
+      B  back, nobody ahead cancels: queue ahead = displayed size at p at entry, reduced only by trades at p;
+         filled by the trade that exceeds it.
+      M  back, cancels come from ahead: as B, and queue ahead is also capped by the displayed size at p.
+      MC M plus a book-aware cancel: the bid is pulled when p is no longer the best bid or the displayed size at p
+         falls under half its size at entry.
+  Score per fill: leg book mid 60 s and 300 s after the fill minus p, in cents a share (mid only when both sides
+      exist and the spread is 0.10 or less); also the fill count per arm and the fill rate per entry.
+  Reading rule, fixed now. Queue place matters when F - B at 60 s is +1.0 c or more with an event-clustered t of 2
+      or more. The book-aware cancel is worth a build when MC - M at 60 s is +1.0 c or more with t of 2 or more and
+      MC keeps at least 30% of M's fills. An arm is a candidate for a hosted arm only when its mean markout is 0 or
+      more at both 60 s and 300 s. Anything else is reported as not shown.
+  Calibration. Production's real fills in the captured legs are joined to the book: count, our price against the
+      best bid, displayed size at our price 1 s before. Reported whatever the count.
+  Limits. Nine games on one evening: at most nine clusters, so t is weak and this is descriptive. Simulated bids
+      do not move the book. B and M are bounds on queue place, not our place. Capture receive latency is ignored.
+  Amendment to addendum 7, 18:51Z, before any outcome was read: cwbb-port-nmx held 1 trade, too few to
+      debug on. cbb-nfl-txam (18 trades at 18:51Z, chosen by trade count alone) is a second development game.
+      Both are excluded from the read; the other eight are read once.
