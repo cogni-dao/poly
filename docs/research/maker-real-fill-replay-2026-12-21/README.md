@@ -94,7 +94,7 @@ By the reading rule of addendum 9 this is "not shown": RN1's per-fill 5-minute m
 
 ### Order age at fill (T22, descriptive, added after T21 was read)
 
-Production's own placed attempts for 24.4 hours to 2026-12-21 18:22Z (`pullattempts.py`, account:read; `age.py`): 11,146 placements carrying 19,454 quotes on 308 tokens, for 345 fills. A bid rests a median 8.6 s before the next placement on its token (quartiles 3.1 s and 31.9 s). 343 fills match a placement at their price; 329 of those placements carry a fill count of 1 or more. Median age at the fill: 22 s.
+Production's own placed attempts for 24.4 hours to 2026-12-21 18:22Z (`pullattempts.py`, account:read; `age.py`): 11,146 placements carrying 19,454 quotes on 308 tokens, for 345 fills. A bid rests a median 8.6 s before the next placement on its token (quartiles 3.1 s and 31.9 s). 343 of the 345 fills match a placement at their price. Median age at the fill: 22 s. (The attempt row's fill count is 1 or 2 on every row with a status, so it is not a check on the matching.)
 
 | Age of the bid at the fill | fills | mark5, c a share | per fill by event (t) |
 |---|---:|---:|---:|
@@ -104,6 +104,8 @@ Production's own placed attempts for 24.4 hours to 2026-12-21 18:22Z (`pullattem
 | over 120 s | 38 | −1.58 | −1.61 (−1.21) |
 
 Not shown by the reading rule of addendum 10: the markout does not rise with age, and no bucket is at or above 0. The test is truncated: only 38 fills came on a bid older than two minutes, so it cannot say what a bid that keeps its place for long would earn. My first pull kept one leg per placement and matched 114 fills; the numbers above are the corrected rerun.
+
+Post hoc, not pre-registered (`churn.py`): of 18,548 consecutive quotes on a token within 5 minutes, 7,036 (38%) re-place the same price after the earlier bid ended unfilled, and 25% more move one tick. The earlier bid ended as `quote_replaced` (2,736), with no recorded status (1,511), `quote_session_stopped` (1,338), `quote_stale` (963) or `authorize_denied` (381). The quote session also cancels and re-places any bid older than 5 minutes (`QUOTE_SESSION_DEFAULTS.orderRefreshMs`). Each re-placement goes to the back of the queue at its price. Whether queue place is worth money is T19's question.
 
 ## What this means
 

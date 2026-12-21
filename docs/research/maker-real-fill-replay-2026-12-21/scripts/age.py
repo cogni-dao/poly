@@ -40,7 +40,7 @@ for c,x in Q.conds.items():
             if m5 is not None: C["sh"]+=s;C["m5"]+=s*(m5-p);C["ev"][x["ev"]].append(100*(m5-p))
             if m30 is not None: C["sh30"]+=s;C["m30"]+=s*(m30-p)
 ages.sort()
-print("fills in window %d, matched %d, unmatched %d; matched attempts with a fill count of 1 or more: %d; median age %.1f s"%(tot,mt,un,chk,ages[len(ages)//2] if ages else float("nan")))
+print("fills in window %d, matched %d, unmatched %d; median age %.1f s"%(tot,mt,un,ages[len(ages)//2] if ages else float("nan")))
 print("%-16s fills | m5 c/sh  m30 c/sh  settle c/sh | m5 per fill by event: mean t n"%"age")
 for k in sorted(cell):
     C=cell[k];pe=[sum(v)/len(v) for v in C["ev"].values()];n=len(pe)

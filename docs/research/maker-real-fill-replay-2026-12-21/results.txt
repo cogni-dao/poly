@@ -286,3 +286,16 @@ b 5-30 s           164 |  -2.26    -0.70      +1.12 |  -1.35 t-1.27 n44
 c 30-120 s         103 |  -0.69    -0.91      -3.39 |  -1.62 t-1.74 n43
 d over 120 s        38 |  -1.58    +5.19      -1.34 |  -1.61 t-1.21 n29
 z unmatched          2 |  -3.40   +11.72      +8.55 |  -3.42 t+0.00 n1
+
+##### python3 -I scripts/churn.py DATA   (post hoc, descriptive, not pre-registered)
+quotes 19454 on 308 tokens, 2026-12-20T18:00:00Z to 2026-12-21T18:22:00Z
+consecutive quotes on a token within 5 min: 18548; price change in cents (5 = 5 or more): {0: '42%', 1: '25%', 2: '22%', 3: '5%', 4: '3%', 5: '4%'}
+same price, earlier bid not filled: 7036 (38%)
+  earlier bid ended canceled/quote_replaced                same-price re-place  2736 of  6412 (43%), median gap 13.0 s
+  earlier bid ended None/None                              same-price re-place  1511 of  5201 (29%), median gap 1.6 s
+  earlier bid ended canceled/quote_session_stopped         same-price re-place  1338 of  2898 (46%), median gap 15.7 s
+  earlier bid ended canceled/quote_stale                   same-price re-place   963 of  2290 (42%), median gap 16.4 s
+  earlier bid ended error/authorize_denied                 same-price re-place   381 of   836 (46%), median gap 9.3 s
+  earlier bid ended canceled/quote_facts_blocked           same-price re-place    57 of   136 (42%), median gap 48.0 s
+  earlier bid ended error/unknown                          same-price re-place    42 of   129 (33%), median gap 3.3 s
+  earlier bid ended error/taker_refused                    same-price re-place     5 of    97 (5%), median gap 62.8 s
