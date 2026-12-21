@@ -1171,7 +1171,8 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 			// Two decision hashes (the fill() helper draws one per row), one entry hash.
 			await seed.insert(polyCopyTradeFills).values([one, two]);
 			expect(await readLineage()).toMatchObject({
-				config_hash: null,
+				// Two decision hashes: the decision lineage is not one config.
+				complete: false,
 				entry_config_hash: entryA,
 				entry_config_hashes: 1,
 				entry_config_unstamped_fills: 0,
