@@ -546,7 +546,11 @@ describe("copy-trade investigation", () => {
       captured_at: "2026-10-04T00:00:00.000Z",
       limit: 100,
     });
-    const explained = await seedDb.execute(sql`EXPLAIN (FORMAT JSON) ${query}`);
+    // ANALYZE alone cannot pin the plan; with seqscan off a Seq Scan appears only when no index path exists (bug.5241).
+    const explained = await seedDb.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+      return tx.execute(sql`EXPLAIN (FORMAT JSON) ${query}`);
+    });
     const nodes = flattenPlan(readPlan(explained));
     expect(
       nodes.some(

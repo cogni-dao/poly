@@ -148,6 +148,8 @@ describe("recent trades sparse-wallet query plan", () => {
     // EXPLAIN under the same role after the owner has refreshed statistics.
     const explained = await seedDb.transaction(async (tx) => {
       await tx.execute(sql`SET LOCAL statement_timeout = 2000`);
+      // ANALYZE alone cannot pin the plan; with seqscan off a Seq Scan appears only when no index path exists (bug.5241).
+      await tx.execute(sql`SET LOCAL enable_seqscan = off`);
       return await tx.execute(sql`
         EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
         ${recentTradesSelect(targetWalletId)}

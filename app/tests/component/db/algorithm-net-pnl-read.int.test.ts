@@ -1238,9 +1238,12 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 							).toISOString(),
 						}),
 					);
-					const explain = (query: string) =>
+					// ANALYZE alone cannot pin the plan; with seqscan off a Seq Scan appears only when no index path exists (bug.5241). Mutant plans pass forceIndex=false: they must keep the
+					// planner's own choice so verifyPlan still rejects them.
+					const explain = (query: string, forceIndex = true) =>
 						getAppDb().$client.begin(async (tx) => {
 							await tx`SELECT set_config('app.current_user_id', ${owner}, true)`;
+							if (forceIndex) await tx`SET LOCAL enable_seqscan = off`;
 							return tx.unsafe(
 								`EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON) ${query}`,
 								compiled.params as never[],
@@ -1427,7 +1430,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 								(match, rhs: string) => (rhs === target ? "" : match),
 							);
 							expect(mutant).not.toBe(compiled.sql);
-							const mutantPlan = await explain(mutant);
+							const mutantPlan = await explain(mutant, false);
 							expect(() => verifyPlan(mutantPlan)).toThrow();
 						}
 					}
@@ -1830,10 +1833,14 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 						ORDER BY ${desc(polyCopyTradeFills.observedAt)}, ${desc(polyCopyTradeFills.clientOrderId)}
 						LIMIT 10`,
 				);
-				const emptyPlanRaw = await seed.$client.unsafe(
-					`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${step2Empty.sql}`,
-					step2Empty.params as never[],
-				);
+				// ANALYZE alone cannot pin the plan; with seqscan off a Seq Scan appears only when no index path exists (bug.5241).
+				const emptyPlanRaw = await seed.$client.begin(async (tx) => {
+					await tx`SET LOCAL enable_seqscan = off`;
+					return tx.unsafe(
+						`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${step2Empty.sql}`,
+						step2Empty.params as never[],
+					);
+				});
 				const extractRootPlan = (raw: unknown): Record<string, unknown> => {
 					const plan = (
 						raw as Array<{
@@ -1874,10 +1881,14 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 						ORDER BY ${polyCopyTradeFills.billingAccountId}
 						LIMIT 10`,
 				);
-				const step1PlanRaw = await seed.$client.unsafe(
-					`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${step1Empty.sql}`,
-					step1Empty.params as never[],
-				);
+				// ANALYZE alone cannot pin the plan; with seqscan off a Seq Scan appears only when no index path exists (bug.5241).
+				const step1PlanRaw = await seed.$client.begin(async (tx) => {
+					await tx`SET LOCAL enable_seqscan = off`;
+					return tx.unsafe(
+						`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${step1Empty.sql}`,
+						step1Empty.params as never[],
+					);
+				});
 				const step1Nodes = walkPlan(extractRootPlan(step1PlanRaw));
 				expect(
 					step1Nodes.some(
@@ -2035,10 +2046,14 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 				await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
 
 				// Populated multi-account EXPLAIN on Step 2 must use the partial index without Seq Scan.
-				const popPlanRaw = await seed.$client.unsafe(
-					`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${step2Empty.sql}`,
-					step2Empty.params as never[],
-				);
+				// ANALYZE alone cannot pin the plan; with seqscan off a Seq Scan appears only when no index path exists (bug.5241).
+				const popPlanRaw = await seed.$client.begin(async (tx) => {
+					await tx`SET LOCAL enable_seqscan = off`;
+					return tx.unsafe(
+						`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${step2Empty.sql}`,
+						step2Empty.params as never[],
+					);
+				});
 				const popNodes = walkPlan(extractRootPlan(popPlanRaw));
 				expect(
 					popNodes.some(
