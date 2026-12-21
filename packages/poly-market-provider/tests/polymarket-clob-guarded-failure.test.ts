@@ -15,9 +15,9 @@ import {
 } from "../src/adapters/polymarket/polymarket.clob.adapter.js";
 import type { OrderIntent } from "../src/domain/order.js";
 import {
+	createRecordingMetrics,
 	type LoggerPort,
 	noopLogger,
-	noopMetrics,
 } from "../src/port/observability.port.js";
 
 const INTENT: OrderIntent = {
@@ -32,10 +32,29 @@ const INTENT: OrderIntent = {
 	dispatch_signal: new AbortController().signal,
 };
 
+const SIGNED = {
+	builder: "0x0",
+	expiration: "0",
+	maker: "0x1",
+	makerAmount: "2000000",
+	metadata: "0x0",
+	salt: "123",
+	side: "BUY",
+	signature: "0xsig",
+	signatureType: 0,
+	signer: "0x2",
+	takerAmount: "5000000",
+	timestamp: "1",
+	tokenId: "7132104567",
+	orderType: "GTC",
+	postOnly: true,
+};
+
 type LogCall = { level: string; obj: Record<string, unknown>; msg?: string };
 
 function makeAdapter(fetchImpl: (url: string, init: RequestInit) => unknown) {
 	const calls: LogCall[] = [];
+	const metrics = createRecordingMetrics();
 	const logger: LoggerPort = {
 		...noopLogger,
 		error: (obj, msg) => calls.push({ level: "error", obj, msg }),
@@ -43,22 +62,11 @@ function makeAdapter(fetchImpl: (url: string, init: RequestInit) => unknown) {
 	};
 	const v2OrderClient = {
 		account: { signer: "0x2222222222222222222222222222222222222222" },
-		createLimitOrder: vi.fn().mockResolvedValue({
-			builder: "0x0",
-			expiration: "0",
-			maker: "0x1",
-			makerAmount: "2000000",
-			metadata: "0x0",
-			salt: "123",
-			side: "BUY",
-			signature: "0xsig",
-			signatureType: 0,
-			signer: "0x2",
-			takerAmount: "5000000",
-			timestamp: "1",
-			tokenId: "7132104567",
-			orderType: "GTC",
-			postOnly: true,
+		createLimitOrder: vi.fn().mockResolvedValue(SIGNED),
+		createMarketOrder: vi.fn().mockResolvedValue({
+			...SIGNED,
+			orderType: "FOK",
+			postOnly: false,
 		}),
 		placeLimitOrder: vi.fn(),
 		placeMarketOrder: vi.fn(),
@@ -80,7 +88,7 @@ function makeAdapter(fetchImpl: (url: string, init: RequestInit) => unknown) {
 	inject.funderAddress = "0x1111111111111111111111111111111111111111";
 	inject.chainId = 137;
 	inject.log = logger;
-	inject.metrics = noopMetrics;
+	inject.metrics = metrics;
 	inject.v2OrderClient = v2OrderClient;
 	inject.dispatchConfig = {
 		creds: {
@@ -90,7 +98,7 @@ function makeAdapter(fetchImpl: (url: string, init: RequestInit) => unknown) {
 		},
 		fetchImpl,
 	};
-	return { adapter, calls };
+	return { adapter, calls, metrics };
 }
 
 const json = (status: number, body: unknown) => ({
@@ -99,24 +107,45 @@ const json = (status: number, body: unknown) => ({
 	json: async () => body,
 });
 
-async function place(fetchImpl: (u: string, i: RequestInit) => unknown) {
-	const { adapter, calls } = makeAdapter(fetchImpl);
-	const err = await adapter.placeOrder(INTENT).then(
+const FOK_INTENT: OrderIntent = {
+	...INTENT,
+	attributes: { token_id: "7132104567...token", allow_taker: true },
+};
+
+async function place(
+	fetchImpl: (u: string, i: RequestInit) => unknown,
+	intent: OrderIntent = INTENT,
+) {
+	const { adapter, calls, metrics } = makeAdapter(fetchImpl);
+	// Seed a cached tick: a venue tick text must not drop it (bug.5129 stays out).
+	const cache = (adapter as unknown as { metaCache: Map<string, unknown> })
+		.metaCache;
+	const err = await adapter.placeOrder(intent).then(
 		() => null,
 		(e: unknown) => e,
 	);
 	const line = calls.find((c) => c.obj.event === "poly.clob.place");
-	return { err, line };
+	const tickCached = cache.has("tick:7132104567...token");
+	const placeTotal = metrics.emissions.find(
+		(e) => e.kind === "counter" && e.name === "poly_clob_place_total",
+	);
+	return { err, line, tickCached, placeTotal };
 }
 
 describe("guarded placement HTTP failure (bug.5246)", () => {
-	it("logs the venue code, status and text; stays an ambiguous plain error", async () => {
-		const { err, line } = await place(async () =>
+	it("logs the venue code, status and text; control flow stays what it was", async () => {
+		const { err, line, tickCached, placeTotal } = await place(async () =>
 			json(400, { error: "invalid tick size" }),
 		);
 		expect(err).toBeInstanceOf(Error);
 		expect(err).not.toBeInstanceOf(ClobRejectionError);
+		expect((err as Error).name).toBe("Error"); // receipts fall back to err.name
 		expect((err as Error).message).toBe("Guarded order HTTP failure (400)");
+		expect((err as { details?: unknown }).details).toMatchObject({
+			error_code: "invalid_price_or_tick",
+			http_status: 400,
+			error_text: "invalid tick size",
+		});
 		expect(line?.obj).toMatchObject({
 			phase: "error",
 			error_code: "invalid_price_or_tick",
@@ -124,10 +153,13 @@ describe("guarded placement HTTP failure (bug.5246)", () => {
 			response_keys: ["error"],
 			error_text: "invalid tick size",
 		});
+		expect(placeTotal?.labels).toMatchObject({ result: "error" });
+		// bug.5129's cache drop is not triggered by a guarded failure.
+		expect(tickCached).toBe(true);
 	});
 
-	it("logs a post-only cross as taker_refused but does not convert the error", async () => {
-		const { err, line } = await place(async () =>
+	it("logs a post-only cross as taker_refused but neither converts nor relabels it", async () => {
+		const { err, line, placeTotal } = await place(async () =>
 			json(400, { error: "invalid post-only order: order crosses book" }),
 		);
 		expect(err).not.toBeInstanceOf(ClobRejectionError);
@@ -135,6 +167,25 @@ describe("guarded placement HTTP failure (bug.5246)", () => {
 			phase: "error",
 			error_code: "taker_refused",
 			http_status: 400,
+		});
+		expect(placeTotal?.labels).toMatchObject({ result: "error" });
+	});
+
+	it("carries a 5xx status and keeps an empty {} body as empty_response, even for FOK", async () => {
+		const five = await place(async () => json(503, { error: "unavailable" }));
+		expect(five.line?.obj).toMatchObject({ http_status: 503, phase: "error" });
+		const empty = await place(async () => json(400, {}), FOK_INTENT);
+		expect(empty.err).not.toBeInstanceOf(ClobRejectionError);
+		// not relabelled fok_no_match: log and receipt details agree.
+		expect(empty.line?.obj).toMatchObject({
+			error_code: "empty_response",
+			http_status: 400,
+			response_keys: [],
+		});
+		expect(
+			(empty.err as { details?: { error_code?: string } }).details,
+		).toMatchObject({
+			error_code: "empty_response",
 		});
 	});
 

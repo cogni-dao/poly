@@ -1280,20 +1280,25 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			// HTTP error instead of a rejection body. It is still a known
 			// no-order: surface it as a `ClobRejectionError` so callers (e.g.
 			// Position-gap's `knownNoOrder`) skip cleanly instead of halting.
-			// bug.5246: a guarded HTTP failure is logged with the venue's code but its
-			// control flow stays ambiguous (bug.5170 owns slot release), so it is
-			// never converted here.
+			// bug.5246: a guarded HTTP failure is LOGGED with the venue's code, but
+			// every decision below stays what it was before (ambiguous error, no
+			// conversion, no cache drop, no FOK relabel); bug.5170 owns slot release.
+			const guardedHttp = err instanceof ClobHttpFailureError;
 			const takerRefused =
-				!(err instanceof ClobHttpFailureError) &&
+				!guardedHttp &&
 				details.error_code === POLY_CLOB_ERROR_CODES.takerRefused &&
 				details.http_status !== undefined &&
 				details.http_status >= 400 &&
 				details.http_status < 500;
 			// bug.5129: a tick/price rejection may mean the cached tick moved.
-			if (details.error_code === POLY_CLOB_ERROR_CODES.invalidPriceOrTick) {
+			if (
+				!guardedHttp &&
+				details.error_code === POLY_CLOB_ERROR_CODES.invalidPriceOrTick
+			) {
 				this.dropTokenMeta(tokenId);
 			}
 			if (
+				!guardedHttp &&
 				orderTypeUsed === OrderType.FOK &&
 				details.error_code === POLY_CLOB_ERROR_CODES.emptyResponse
 			) {
@@ -2516,7 +2521,7 @@ class ClobHttpFailureError extends Error {
 	readonly details: ClobFailureDetails;
 	constructor(status: number, details: ClobFailureDetails) {
 		super(`Guarded order HTTP failure (${status})`);
-		this.name = "ClobHttpFailureError";
+		// name stays "Error": receipts fall back to err.name and must not change.
 		this.details = details;
 	}
 }
