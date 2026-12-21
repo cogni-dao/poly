@@ -1,6 +1,6 @@
 # Maker lock gate: which facts known before a bid predict a 0.97 lock? (spike.5021)
 
-Pre-registered test, fit stage done, holdout pending. Item: [spike.5021](https://poly.cognidao.org/work/items/spike.5021). Rule and freeze: `PREREGISTRATION.md` (frozen at commit `05faa08f2`, before any outcome was read; two dated clarifications and the code freeze are appended, none changes a threshold). Baseline claim under test: [maker-lock-rate](https://poly.cognidao.org/knowledge/maker-lock-rate).
+Pre-registered test, fit stage done, holdout pending. Item: [spike.5021](https://poly.cognidao.org/work/items/spike.5021). Rule and freeze: `PREREGISTRATION.txt` (frozen at commit `05faa08f2`, before any outcome was read; two dated clarifications and the code freeze are appended, none changes a threshold). Baseline claim under test: [maker-lock-rate](https://poly.cognidao.org/knowledge/maker-lock-rate).
 
 ## Status
 
@@ -35,7 +35,7 @@ Pre-registered test, fit stage done, holdout pending. Item: [spike.5021](https:/
 
 | File | Content |
 |---|---|
-| `PREREGISTRATION.md` | frozen rule, clarifications, code hashes |
+| `PREREGISTRATION.txt` | frozen rule, clarifications, code hashes |
 | `fit-results.txt`, `fit-gate.json` | all 154 states at N = 3, 10, 30 and to end of tape; fit-gate states |
 | `scripts/universe.py`, `tapes.py` | Gamma universe and Data API `/v2/trades` taker tapes |
 | `scripts/units.py` | tape-only stage: first eligible maker-at-print opportunity per state and lock flags |
