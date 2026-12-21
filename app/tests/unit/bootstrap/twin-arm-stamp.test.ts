@@ -135,7 +135,9 @@ describe("arm stamp service", () => {
 
 describe("24 h window (bug.5237)", () => {
 	const reads: Array<{ windowStart: string; windowEnd: string }> = [];
-	const withAggregate = (over: Partial<typeof settledZero> = {}) =>
+	const withAggregate = (
+		over: Partial<PolyAccountAlgorithmNetPnlResponse["settled"]> = {},
+	) =>
 		createTwinSourceService({
 			sourceAccountId: ACCOUNT,
 			armAlias: "rank1217-i5",

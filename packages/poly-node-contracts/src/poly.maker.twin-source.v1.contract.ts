@@ -97,7 +97,7 @@ export type PolyMakerTwinSource = z.infer<typeof PolyMakerTwinSourceSchema>;
 export const polyMakerTwinSourceOperation = {
 	id: "poly.maker.twin-source.v1",
 	summary:
-		"Public stamp of this environment's named twin source: control revision and policy, policy hash, runtime-confirmed maker version key, and the settled net P&L subset of the last whole-hour 7-day window",
+		"Public stamp of this environment's named twin source: control revision and policy, policy hash, runtime-confirmed maker version key, and the settled net P&L subset of the last whole-hour 7-day window (24 hours with ?window=24h)",
 	input: z.object({}).strict(),
 	output: PolyMakerTwinSourceSchema,
 } as const;
@@ -126,7 +126,7 @@ export type PolyMakerArmStamp = z.infer<typeof PolyMakerArmStampSchema>;
 export const polyMakerArmStampOperation = {
 	id: "poly.maker.arm-stamp.v1",
 	summary:
-		"Public stamp of one paper arm this environment names in code: the twin-source body plus the arm alias and its settled buy cost and open cost",
+		"Public stamp of one paper arm this environment names in code: the twin-source body plus the arm alias and its settled buy cost and open cost; with ?window=24h|7d the settled part adds net and fills per settled market",
 	input: z
 		.object({
 			arm: z.string().min(1).max(40),

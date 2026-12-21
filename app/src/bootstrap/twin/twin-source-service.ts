@@ -132,7 +132,7 @@ export function createTwinSourceService(deps: {
 			return cached.value;
 		const inFlight = settledInFlight[length];
 		if (inFlight) return inFlight;
-		settledInFlight[length] = (async (): Promise<Settled> => {
+		const read = (async (): Promise<Settled> => {
 			let value: Settled;
 			try {
 				const r = await deps.readNetPnl({
@@ -169,7 +169,8 @@ export function createTwinSourceService(deps: {
 		})().finally(() => {
 			settledInFlight[length] = null;
 		});
-		return settledInFlight[length] as Promise<Settled>;
+		settledInFlight[length] = read;
+		return read;
 	};
 
 	return async (options: {

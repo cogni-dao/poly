@@ -11,8 +11,9 @@
  *   - NOTHING_MORE: only the control revision, desired flag and policy, the policy hash, the
  *     version, and the settled subset leave the node. No account id, lineage, activity, slate,
  *     build or epoch.
- *   - HOUR_WINDOW: the settled window is `[H − 7d, H)` for the start H of the current UTC hour,
- *     so every reader in one hour gets one window and the aggregate is read once per hour.
+ *   - HOUR_WINDOW: the settled window is `[H − W, H)` for the start H of the current UTC hour and
+ *     W `7d` (default) or `24h` (bug.5237), so every reader in one hour gets one window per W and
+ *     the aggregate is read once per hour per W.
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/production-twin
  * @public
