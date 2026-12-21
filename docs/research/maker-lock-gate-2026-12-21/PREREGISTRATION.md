@@ -90,3 +90,12 @@ These fix wording the frozen text left open. They add no state, fact, trial or t
 - A tape whose first fetched print is later than scheduled start + 90 min contributes no unit; tapes that run out of pages before reaching start − 600 s are excluded as truncated.
 - A bin with no data (no earlier print for family D, no print in the last 60 s for family E) leaves the unit out of that family's states but keeps it in the all-opportunities state.
 - Unit counts and the holdout size rule use tapes only; settlement is joined after counts are fixed.
+
+## Clarification 2 (2026-12-21, after a smoke test of the code on 774 of the 6,729 fit markets; no full fit run yet)
+
+The smoke test showed that the unit share (markets with a print in a state ÷ markets with any eligible print) is near 100% for most single-fact states, because over 90 minutes almost every market shows a print in almost every bin. So the 10% coverage rule would not bind. Two additions, both of which can only make a pass harder, are registered now, before any full fit or holdout result:
+
+- **Print share.** Alongside the unit share, report `print share` = eligible prints in the state ÷ all eligible prints. The 10% coverage requirement (fit gate and holdout pass) must hold on both the unit share and the print share.
+- **Class.** A state with `ℓ ≤ 0` (an unlocked leg earns money on average) is classed **directional**, not lock-driven: its `S > 0` comes from the settlement drift of the held leg, not from the lock. A directional state may pass the formal rules but cannot support a lock gate; it is reported as a separate finding (a held-leg drift) and routed to its own item.
+
+The smoke test numbers are not used anywhere and are discarded.
