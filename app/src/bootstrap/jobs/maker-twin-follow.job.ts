@@ -5,7 +5,7 @@
  * Module: `@bootstrap/jobs/maker-twin-follow.job`
  * Purpose: The production twin follower (task.1791071152, hub atom `production-twin`). Every 60 s
  *   the job leader reads the named source's public stamp and the twin's maker control, brings the
- *   twin to the source's whole policy through `executeAccountWrite` as `node-ai`, and journals
+ *   twin to the source's market, config and maxMarkets (the twin keeps its own risk) through `executeAccountWrite` as `node-ai`, and journals
  *   the tick's match/skew state.
  * Scope: Leader-only job on preview and candidate-a. Production runs no follower.
  * Invariants:
@@ -202,6 +202,13 @@ export async function runTwinFollowTick(deps: TwinFollowDeps): Promise<void> {
 		journal = "failed";
 	}
 
+	// The followed fields match while the whole policy differs: only `risk` (the twin owner's) differs.
+	const riskDiffers =
+		(planReason === "in_sync" || planReason === "resume_enable") &&
+		source !== null &&
+		twin !== null &&
+		makerPolicyHash(source.control.policy) !== makerPolicyHash(twin.policy);
+
 	log.info(
 		{
 			event: EVENT_NAMES.POLY_MAKER_TWIN_FOLLOW_TICK,
@@ -212,6 +219,7 @@ export async function runTwinFollowTick(deps: TwinFollowDeps): Promise<void> {
 				stamp.status === "ok" ? stamp.stamp.control.revision : null,
 			twin_revision: twin?.row.revision ?? null,
 			plan: planReason,
+			risk_differs: riskDiffers,
 			applied,
 			refusal,
 			state: state.state,

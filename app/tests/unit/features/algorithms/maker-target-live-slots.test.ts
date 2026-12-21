@@ -6,8 +6,8 @@ import { describe, expect, it } from "vitest";
 import { marketMakerSlateSize } from "@/features/algorithms/market-maker/runtime/lane/lane";
 
 /**
- * bug.5197: the configure-time open-cost check and the lane must count the same
- * live slots, or the check refuses a policy the lane runs (or the reverse).
+ * bug.5197: the contract's live-slot count and the lane's slate size must agree,
+ * so a reader of the policy sees the slots the lane runs.
  */
 describe("marketMakerTargetLiveSlots matches the lane's live slate size", () => {
 	it("agrees for every ranked_universe liveSlots x maxMarkets pair", () => {
