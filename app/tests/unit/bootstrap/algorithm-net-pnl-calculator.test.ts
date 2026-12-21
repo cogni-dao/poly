@@ -328,11 +328,8 @@ describe("poly.algorithm-net-pnl@1 short-window modes (task.1791071206)", () => 
 			expect(AlgorithmNetPnlParamsSchema.safeParse(bad).success).toBe(false);
 		}
 		// existing rows keep their params: days alone still parses
-		expect(
 		const stored = params("net_pnl");
 		expect(AlgorithmNetPnlParamsSchema.parse(stored)).toEqual(stored);
-			AlgorithmNetPnlParamsSchema.safeParse(params("net_pnl")).success,
-		).toBe(true);
 	});
 
 	it("windowSeconds follows the mode", () => {
