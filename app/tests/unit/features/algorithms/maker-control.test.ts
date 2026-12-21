@@ -1884,8 +1884,11 @@ describe("leader maker control runtime", () => {
 			await vi.advanceTimersByTimeAsync(1500);
 			expect(runtime.isOffAtRevision("acct", 3)).toBe(true);
 			failing = true;
+			const readsBeforeOutage = listMakerControls.mock.calls.length;
 			await vi.advanceTimersByTimeAsync(30_000);
-			expect(listMakerControls.mock.calls.length).toBeGreaterThan(5);
+			expect(listMakerControls.mock.calls.length).toBeGreaterThan(
+				readsBeforeOutage + 5,
+			);
 			expect(runtime.isOffAtRevision("acct", 3)).toBe(true);
 			expect(runtime.isOff("acct", 3)).toBe(false);
 			expect(runtime.isOffAtRevision("acct", 4)).toBe(false);

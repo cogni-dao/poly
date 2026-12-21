@@ -11,8 +11,8 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import { createMakerControlFence } from "@/features/algorithms/market-maker/runtime/maker-control";
 import { createEntryJournal } from "@/features/algorithms/market-maker/runtime/lane/entry-journal";
+import { createMakerControlFence } from "@/features/algorithms/market-maker/runtime/maker-control";
 import type { MakerEntry, WriteMakerEntry } from "@/ports";
 
 const NOW = Date.parse("2026-12-21T07:00:00Z");
