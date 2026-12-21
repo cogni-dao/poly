@@ -3453,19 +3453,25 @@ describe("maxEntryBidPrice: entry price cap (task.1791071146, maker-entry-price-
 		cancelP95Ms: 5_000,
 	};
 	const CAP = 0.39;
-	const prices = (result: MarketMakerPlan) =>
-		result.quotes.map((quote) => [quote.tokenId, quote.limitPrice]);
 	const cheapA = [
 		token(A, "Lakers", 0.27, 0.29),
 		token(B, "Celtics", 0.71, 0.73),
 	];
+	function uncappedBid(tokens: MarketMakerTokenFacts[], tokenId: string) {
+		const quote = plan(input({ tokens }), V1).quotes.find(
+			(q) => q.tokenId === tokenId,
+		);
+		if (quote === undefined) throw new Error("no uncapped quote");
+		return quote.limitPrice;
+	}
+
 	const held = (tokenId: string, shares: number, costUsdc: number) => ({
 		holdings: [{ tokenId, shares, costUsdc }],
 		foreignExposure: [],
 		observedAtMs: NOW - 1_000,
 	});
 
-	it("absent field: the plan is byte-identical to a cap that never binds", () => {
+	it("a cap that never binds plans exactly as no cap", () => {
 		for (const tokens of [input().tokens, cheapA]) {
 			for (const account of [
 				input().account,
@@ -3504,14 +3510,6 @@ describe("maxEntryBidPrice: entry price cap (task.1791071146, maker-entry-price-
 		expect(result.quotes.map((q) => q.tokenId)).toContain(A);
 	});
 
-	function uncappedBid(tokens: MarketMakerTokenFacts[], tokenId: string) {
-		const quote = plan(input({ tokens }), V1).quotes.find(
-			(q) => q.tokenId === tokenId,
-		);
-		if (quote === undefined) throw new Error("no uncapped quote");
-		return quote.limitPrice;
-	}
-
 	it("flat: both bids above the cap refuse entry_price and cancel resting orders", () => {
 		const result = plan(
 			input({
@@ -3531,12 +3529,14 @@ describe("maxEntryBidPrice: entry price cap (task.1791071146, maker-entry-price-
 	});
 
 	it("unmatched: the heavy leg above the cap is withheld; the hedging leg quotes at any price", () => {
-		// Heavy B (priced high) held; hedge A is cheap. Raise the heavy price: heavy B bid ~0.71.
-		const result = plan(
-			input({ tokens: cheapA, account: held(B, 5, 3.4) }),
-			{ ...V1, maxEntryBidPrice: CAP },
-		);
+		const heavyB = input({ tokens: cheapA, account: held(B, 5, 3.4) });
+		expect(plan(heavyB, V1).quotes.map((q) => q.tokenId)).toContain(B);
+		const result = plan(heavyB, { ...V1, maxEntryBidPrice: CAP });
 		expect(result.quotes.map((q) => q.tokenId)).toEqual([A]);
+		expect(result).toMatchObject({
+			reason: "inventory_cap",
+			detail: "entry_price_cap",
+		});
 
 		// Heavy A held, hedge B priced above the cap: B must still quote.
 		const hedge = plan(input({ tokens: cheapA, account: held(A, 5, 1.4) }), {
