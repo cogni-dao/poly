@@ -1,4 +1,5 @@
-# T19: simulated resting bids on captured live books; four queue-place arms. Usage: queuesim.py CAPTURE_DIR [exclude-slug-prefix]
+# T19: simulated resting bids on captured live books; four queue-place arms.
+# Usage: queuesim.py CAPTURE_DIR [comma-separated slug prefixes to exclude] [only this prefix]
 import sys,os,json,glob,math,bisect
 from collections import defaultdict
 CAP=sys.argv[1];EXC=sys.argv[2] if len(sys.argv)>2 else None;ONLY=sys.argv[3] if len(sys.argv)>3 else None
@@ -122,7 +123,7 @@ if __name__=="__main__":
     allf=[];ent=defaultdict(int)
     for f in sorted(glob.glob(os.path.join(CAP,"*.jsonl"))):
         b=os.path.basename(f)
-        if EXC and b.startswith(EXC): continue
+        if EXC and any(b.startswith(p) for p in EXC.split(",")): continue
         if ONLY and not b.startswith(ONLY): continue
         slug,e,out,n=run(f)
         for k,v in e.items(): ent[k]+=v

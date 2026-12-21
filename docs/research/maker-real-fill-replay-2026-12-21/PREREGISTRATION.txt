@@ -207,3 +207,7 @@ New data. Production's own placed attempts, account:read recent-attempts (outcom
       oldest such bucket is at least 1.0 c a share above the youngest. Anything else: not shown.
   Limits: 24 hours, the newer half only, revisions 39 and 40 mixed; matched by token, price and second, not by
       order id; a bid that rested longer was also quoted in a quieter market, so age is confounded with calm.
+  Second amendment to addendum 7, 19:14Z, before any outcome was read: four captures stopped at their
+      40 MB size cap between 18:56Z and 19:14Z (nhl-wsh-tor, cs2-buster-shad, cbb-applst-grmbst, dota2-spirit1-ic).
+      A continuation capture of the same four games was started at 19:14Z (files ending -b). Both files of a
+      game count as one event. The read is taken once, at about 19:40Z, on everything recorded by then.
