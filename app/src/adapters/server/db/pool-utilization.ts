@@ -14,7 +14,15 @@
  *   - On a one-connection pool, held = completion − max(call, previous completion);
  *     queued = elapsed − held. On a larger pool held = elapsed, queued = 0.
  *   - The summary carries table names and timings only: no SQL text, no parameters.
- * Side-effects: one unref'd interval timer per tracker; one info log per non-empty window.
+ *   - Freeze (poly-runtime-budgets): a one-connection pool with a pending unit and no
+ *     progress for `freezeAfterMs` on two consecutive checks. Progress = a unit completes,
+ *     or a statement (a savepoint too) is issued inside an open transaction. The clock is
+ *     max(last progress, oldest pending call), so an idle pool and the first call after
+ *     boot never trip. Larger pools never freeze. A freeze logs `adapter.db_pool.frozen`
+ *     once, then (only when `exitOnFreeze`) exits 70; it re-arms after the next progress.
+ * Side-effects: one unref'd interval timer per tracker (log window; freeze check); one
+ *   info log per window with a completed or pending unit; at most one error log and one
+ *   `exit(70)` per freeze.
  * Links: https://poly.cognidao.org/knowledge/poly-runtime-budgets, https://poly.cognidao.org/work/items/bug.5226
  * @internal
  */
@@ -25,6 +33,10 @@ import type { Sql } from "postgres";
 import { EVENT_NAMES } from "@/shared/observability";
 
 const NO_TABLE = "(none)";
+const FREEZE_AFTER_MS = 300_000;
+const FREEZE_CHECK_MS = 5_000;
+/** Distinct exit code: the platform restarts the pod; logs name the freeze. */
+export const POOL_FREEZE_EXIT_CODE = 70;
 const TOP_TABLES = 3;
 const TABLE_RE = /\b(?:from|into|update)\s+(?:"?[a-z_][a-z0-9_]*"?\.)?"?([a-z_][a-z0-9_]*)"?/i;
 
@@ -42,19 +54,42 @@ export interface PoolUtilizationSummary {
   queued_ms: number;
   wait_p50_ms: number;
   wait_max_ms: number;
+  /** Units pending at the close of the window (called, not yet completed). */
+  pending: number;
+  oldest_pending_ms: number;
   top: Array<{ table: string; held_ms: number; units: number }>;
+}
+
+export type UnitKind = "statement" | "begin" | "reserve";
+
+/** What a freeze line carries: counts, ages and one table name; no SQL text. */
+export interface PoolFreeze {
+  pool: string;
+  max: number;
+  pending: number;
+  oldest_pending_ms: number;
+  kind: UnitKind;
+  table: string;
+  since_progress_ms: number;
+  /** Statements the oldest pending unit issued (0 for a plain statement or a reservation). */
+  statements: number;
+  exiting: boolean;
 }
 
 export interface PoolUtilization {
   instrument: InstrumentClient;
-  /** Close the current window and return its summary (null when no unit completed). */
+  /** Close the current window and return its summary (null when nothing completed or is pending). */
   flush(): PoolUtilizationSummary | null;
+  /** One freeze check; the interval timer calls this every `freezeCheckMs`. */
+  check(): void;
   stop(): void;
 }
 
 interface Unit {
   calledAt: number;
   table: string | null;
+  kind: UnitKind;
+  statements: number;
 }
 
 /** First table a statement names, from its SQL text. */
@@ -75,9 +110,17 @@ function textOf(args: unknown[]): string | null {
 export function createPoolUtilization(options: {
   pool: string;
   max: number;
-  log?: { info(obj: Record<string, unknown>, msg: string): void };
+  log?: {
+    info(obj: Record<string, unknown>, msg: string): void;
+    error(obj: Record<string, unknown>, msg: string): void;
+  };
   intervalMs?: number;
   now?: () => number;
+  /** Exit when the pool freezes (preview only; the caller reads the environment). */
+  exitOnFreeze?: boolean;
+  exit?: (code: number) => void;
+  freezeAfterMs?: number;
+  freezeCheckMs?: number;
 }): PoolUtilization {
   const now = options.now ?? (() => performance.now());
   const oneConnection = options.max === 1;
@@ -87,8 +130,78 @@ export function createPoolUtilization(options: {
   let queued = 0;
   let waits: number[] = [];
   let tables = new Map<string, TableTotals>();
+  const pending = new Set<Unit>();
+  const freezeAfterMs = options.freezeAfterMs ?? FREEZE_AFTER_MS;
+  let lastProgress = Number.NEGATIVE_INFINITY;
+  let stalledChecks = 0;
+  let frozen = false;
+
+  /** Something moved: the freeze clock restarts and a reported freeze re-arms. */
+  function progress(): void {
+    lastProgress = now();
+    stalledChecks = 0;
+    frozen = false;
+  }
+
+  function begin(unit: Unit): void {
+    pending.add(unit);
+  }
+
+  /** A statement issued inside an open transaction or reservation counts as progress. */
+  function statementIssued(unit: Unit): void {
+    unit.statements += 1;
+    progress();
+  }
+
+  function oldestPending(): Unit | null {
+    let oldest: Unit | null = null;
+    for (const u of pending) if (!oldest || u.calledAt < oldest.calledAt) oldest = u;
+    return oldest;
+  }
+
+  function check(): void {
+    const oldest = oneConnection ? oldestPending() : null;
+    if (!oldest) {
+      stalledChecks = 0;
+      return;
+    }
+    const at = now();
+    const clockStart = Math.max(lastProgress, oldest.calledAt);
+    if (at - clockStart < freezeAfterMs) {
+      stalledChecks = 0;
+      return;
+    }
+    stalledChecks += 1;
+    if (stalledChecks < 2 || frozen) return;
+    frozen = true;
+    const info: PoolFreeze = {
+      pool: options.pool,
+      max: options.max,
+      pending: pending.size,
+      oldest_pending_ms: Math.round(at - oldest.calledAt),
+      kind: oldest.kind,
+      table: oldest.table ?? NO_TABLE,
+      since_progress_ms: Math.round(
+        Number.isFinite(lastProgress) ? at - lastProgress : at - oldest.calledAt,
+      ),
+      statements: oldest.statements,
+      exiting: options.exitOnFreeze === true,
+    };
+    // The line goes out before the exit so the freeze is never silent.
+    options.log?.error(
+      { event: EVENT_NAMES.DB_POOL_FROZEN, ...info },
+      EVENT_NAMES.DB_POOL_FROZEN,
+    );
+    if (options.exitOnFreeze) {
+      (options.exit ?? ((code: number) => process.exit(code)))(
+        POOL_FREEZE_EXIT_CODE,
+      );
+    }
+  }
 
   function complete(unit: Unit): void {
+    pending.delete(unit);
+    progress();
     const at = now();
     const elapsed = Math.max(0, at - unit.calledAt);
     const held = oneConnection
@@ -124,7 +237,13 @@ export function createPoolUtilization(options: {
       ) {
         if (!tracked) {
           tracked = true;
-          const unit: Unit = { calledAt: now(), table };
+          const unit: Unit = {
+            calledAt: now(),
+            table,
+            kind: "statement",
+            statements: 0,
+          };
+          begin(unit);
           originalThen.call(
             q,
             () => complete(unit),
@@ -141,6 +260,7 @@ export function createPoolUtilization(options: {
   function scope(tx: Sql, unit: Unit): Sql {
     const name = (args: unknown[]) => {
       if (unit.table === null) unit.table = firstTable(textOf(args));
+      statementIssued(unit);
     };
     return new Proxy(tx, {
       apply(target, thisArg, args) {
@@ -152,6 +272,23 @@ export function createPoolUtilization(options: {
           return (...args: Parameters<Sql["unsafe"]>) => {
             name(args);
             return target.unsafe(...args);
+          };
+        }
+        if (prop === "savepoint") {
+          return (...args: unknown[]) => {
+            statementIssued(unit);
+            const last = args.length - 1;
+            const fn = args[last];
+            const wrapped =
+              typeof fn === "function"
+                ? [
+                    ...args.slice(0, last),
+                    (sp: Sql) => (fn as (sp: Sql) => unknown)(scope(sp, unit)),
+                  ]
+                : args;
+            return (
+              target as unknown as { savepoint: (...a: unknown[]) => unknown }
+            ).savepoint(...wrapped);
           };
         }
         return Reflect.get(target, prop, target);
@@ -174,7 +311,13 @@ export function createPoolUtilization(options: {
         }
         if (prop === "begin") {
           return (...args: unknown[]) => {
-            const unit: Unit = { calledAt: now(), table: null };
+            const unit: Unit = {
+              calledAt: now(),
+              table: null,
+              kind: "begin",
+              statements: 0,
+            };
+            begin(unit);
             const last = args.length - 1;
             const fn = args[last];
             const wrapped =
@@ -194,6 +337,40 @@ export function createPoolUtilization(options: {
             return run;
           };
         }
+        if (prop === "reserve") {
+          // A reservation holds the only connection from acquire until release.
+          return async (...args: unknown[]) => {
+            const unit: Unit = {
+              calledAt: now(),
+              table: null,
+              kind: "reserve",
+              statements: 0,
+            };
+            begin(unit);
+            let reserved: { release?: () => unknown };
+            try {
+              reserved = await (
+                target as unknown as {
+                  reserve: (...a: unknown[]) => Promise<{ release?: () => unknown }>;
+                }
+              ).reserve(...args);
+            } catch (error) {
+              complete(unit);
+              throw error;
+            }
+            const release = reserved.release;
+            if (typeof release === "function") {
+              reserved.release = () => {
+                try {
+                  return release.call(reserved);
+                } finally {
+                  complete(unit);
+                }
+              };
+            }
+            return reserved;
+          };
+        }
         return Reflect.get(target, prop, target);
       },
     });
@@ -203,7 +380,8 @@ export function createPoolUtilization(options: {
     const windowMs = end - windowStart;
     windowStart = end;
     const units = waits.length;
-    if (units === 0) return null;
+    if (units === 0 && pending.size === 0) return null;
+    const oldest = oldestPending();
     const sorted = [...waits].sort((a, b) => a - b);
     const top = [...tables.entries()]
       .sort((a, b) => b[1].heldMs - a[1].heldMs)
@@ -222,6 +400,8 @@ export function createPoolUtilization(options: {
       queued_ms: Math.round(queued),
       wait_p50_ms: Math.round(sorted[Math.floor((units - 1) / 2)] ?? 0),
       wait_max_ms: Math.round(sorted[units - 1] ?? 0),
+      pending: pending.size,
+      oldest_pending_ms: oldest ? Math.round(end - oldest.calledAt) : 0,
       top,
     };
     busy = 0;
@@ -244,12 +424,20 @@ export function createPoolUtilization(options: {
       }, options.intervalMs ?? 60_000)
     : null;
   timer?.unref?.();
+  // Not behind the log guard: the freeze check must run when nothing completes.
+  const checkTimer =
+    log || options.exitOnFreeze
+      ? setInterval(check, options.freezeCheckMs ?? FREEZE_CHECK_MS)
+      : null;
+  checkTimer?.unref?.();
 
   return {
     instrument,
     flush,
+    check,
     stop: () => {
       if (timer) clearInterval(timer);
+      if (checkTimer) clearInterval(checkTimer);
     },
   };
 }

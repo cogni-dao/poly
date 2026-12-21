@@ -122,6 +122,9 @@ function createServiceDb(): Database {
       pool: "service",
       max: budget.serviceMax,
       log: makeLogger({ nodeId: getNodeId() }),
+      // bug.5227: a frozen one-connection pool restarts the pod on preview only;
+      // candidate-a, production and unset environments log the freeze and keep serving.
+      exitOnFreeze: env.DEPLOY_ENVIRONMENT === "preview",
     });
     const db = createServiceDbClient(
       env.DATABASE_SERVICE_URL,
