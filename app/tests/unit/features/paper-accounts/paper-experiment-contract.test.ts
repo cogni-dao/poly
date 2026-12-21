@@ -14,10 +14,22 @@ describe("paper experiment provisioning contract", () => {
 		stopPolicy: "first_order",
 		stopAt: "2026-12-18T00:00:00Z",
 	};
-	it("keeps elevated limits exclusive to explicit experiment enrollment", () => {
+	it("an ordinary account is no longer capped at 200 a day or required to send a grant (bug.5197)", () => {
 		expect(
 			polyPaperAccountCreateOperation.input.safeParse(normal).success,
+		).toBe(true);
+		expect(
+			polyPaperAccountCreateOperation.input.safeParse({ seedUsdc: 50_000 })
+				.success,
+		).toBe(true);
+		expect(
+			polyPaperAccountCreateOperation.input.safeParse({
+				seedUsdc: 10000,
+				experiment,
+			}).success,
 		).toBe(false);
+	});
+	it("keeps the experiment fence: seed, order cap and a required grant", () => {
 		expect(
 			polyPaperAccountCreateOperation.input.safeParse({ ...normal, experiment })
 				.success,

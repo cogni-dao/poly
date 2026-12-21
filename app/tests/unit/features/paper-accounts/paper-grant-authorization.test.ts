@@ -24,6 +24,7 @@ import { describe, expect, it } from "vitest";
 import {
 	evaluatePaperCapWindows,
 	evaluatePaperGrantPreconditions,
+	evaluatePaperRunawayFuse,
 	type PaperGrantFacts,
 } from "@/features/paper-accounts";
 
@@ -113,6 +114,52 @@ describe("paper grant preconditions", () => {
 				now: NOW,
 			}),
 		).toEqual({ ok: false, reason: "cap_exceeded_per_order" });
+	});
+});
+
+describe("ordinary paper account: one cap layer (bug.5197)", () => {
+	it("skips the per-order grant cap when told not to enforce it", () => {
+		expect(
+			evaluatePaperGrantPreconditions({
+				intent: { ...buy, usdcAmount: 500 },
+				tradingApprovalsReadyAt: READY_AT,
+				grant: grant({ perOrderUsdcCap: 20 }),
+				now: NOW,
+				enforcePerOrderCap: false,
+			}),
+		).toEqual({ ok: true, grantId: "grant-1" });
+	});
+
+	it("keeps approvals, scope and expiry checks when grant numbers are not enforced", () => {
+		expect(
+			evaluatePaperGrantPreconditions({
+				intent: buy,
+				tradingApprovalsReadyAt: null,
+				grant: grant(),
+				now: NOW,
+				enforcePerOrderCap: false,
+			}),
+		).toEqual({ ok: false, reason: "trading_not_ready" });
+	});
+
+	it("passes spend far above the old 200 USDC a day grant", () => {
+		expect(
+			evaluatePaperRunawayFuse({
+				intent: buy,
+				grant: grant({ dailyUsdcCap: 200 }),
+				spent24hUsdc: 5_000,
+			}),
+		).toEqual({ ok: true, grantId: "grant-1" });
+	});
+
+	it("stops only a runaway: spend past 1,000,000 USDC in 24 h", () => {
+		expect(
+			evaluatePaperRunawayFuse({
+				intent: buy,
+				grant: grant(),
+				spent24hUsdc: 1_000_000,
+			}),
+		).toEqual({ ok: false, reason: "cap_exceeded_daily" });
 	});
 });
 

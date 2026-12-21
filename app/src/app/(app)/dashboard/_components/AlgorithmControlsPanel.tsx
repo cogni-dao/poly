@@ -64,10 +64,12 @@ const DEFAULT_MAKER_POLICY: MarketMakerControlPolicy = {
 		realizedLegCap: true,
 	},
 	maxMarkets: 8,
+	// ONE_CAP_LAYER: no risk number is a default. The editor starts these empty
+	// (`riskUnset`) and the owner enters them; these placeholders are never shown or sent.
 	risk: {
-		nightLossStopUsd: 25,
-		lossBudgetUsd: 50,
-		maxOpenCostUsd: 100,
+		nightLossStopUsd: Number.NaN,
+		lossBudgetUsd: Number.NaN,
+		maxOpenCostUsd: Number.NaN,
 	},
 };
 
@@ -653,6 +655,7 @@ function MakerControlCard({
 			{showConfig ? (
 				<MakerPolicyEditor
 					policy={parsedConfig ?? DEFAULT_MAKER_POLICY}
+					riskUnset={!parsedConfig}
 					disabled={!billingAccountId || isOn || mutating}
 					isOn={isOn}
 					onSave={onSaveConfig}
@@ -664,11 +667,13 @@ function MakerControlCard({
 
 function MakerPolicyEditor({
 	policy,
+	riskUnset,
 	disabled,
 	isOn,
 	onSave,
 }: {
 	policy: MarketMakerControlPolicy;
+	riskUnset: boolean;
 	disabled: boolean;
 	isOn: boolean;
 	onSave: (config: MarketMakerControlPolicy) => Promise<void>;
@@ -708,13 +713,13 @@ function MakerPolicyEditor({
 		policy.config.realizedLegCap,
 	);
 	const [nightLossStopUsd, setNightLossStopUsd] = useState(
-		String(policy.risk.nightLossStopUsd),
+		riskUnset ? "" : String(policy.risk.nightLossStopUsd),
 	);
 	const [lossBudgetUsd, setLossBudgetUsd] = useState(
-		String(policy.risk.lossBudgetUsd),
+		riskUnset ? "" : String(policy.risk.lossBudgetUsd),
 	);
 	const [maxOpenCostUsd, setMaxOpenCostUsd] = useState(
-		String(policy.risk.maxOpenCostUsd),
+		riskUnset ? "" : String(policy.risk.maxOpenCostUsd),
 	);
 	const conditionFieldId = useId();
 	const legCapFieldId = useId();
@@ -737,11 +742,11 @@ function MakerPolicyEditor({
 		setMarketCapUsd(String(policy.config.marketCapUsd));
 		setMaxMarkets(String(policy.maxMarkets));
 		setRealizedLegCap(policy.config.realizedLegCap);
-		setNightLossStopUsd(String(policy.risk.nightLossStopUsd));
-		setLossBudgetUsd(String(policy.risk.lossBudgetUsd));
-		setMaxOpenCostUsd(String(policy.risk.maxOpenCostUsd));
+		setNightLossStopUsd(riskUnset ? "" : String(policy.risk.nightLossStopUsd));
+		setLossBudgetUsd(riskUnset ? "" : String(policy.risk.lossBudgetUsd));
+		setMaxOpenCostUsd(riskUnset ? "" : String(policy.risk.maxOpenCostUsd));
 		setValidationError(null);
-	}, [policy]);
+	}, [policy, riskUnset]);
 
 	function buildCandidate(): MarketMakerControlPolicy | null {
 		const market: MarketMakerControlPolicy["market"] =
