@@ -1,0 +1,36 @@
+{
+  "market": {
+    "kind": "ranked_universe",
+    "liveSlots": 20,
+    "paperSlots": 0
+  },
+  "config": {
+    "observationSlots": 20,
+    "lookaheadMs": 3600000,
+    "firstEntryWindowMs": 30000,
+    "pairSum": 0.96,
+    "levels": 1,
+    "sizeShares": 5,
+    "maxSpreadCents": 10,
+    "inventoryCapShares": 10,
+    "marketCapUsd": 60,
+    "realizedLegCap": false,
+    "engineVersion": "v1",
+    "cancelP95Ms": 93,
+    "filledLegPauseMs": 30000,
+    "requoteTicks": 2,
+    "minHalfSpreadCents": 2,
+    "velocityPauseCents": 3,
+    "minFairPrice": 0.2,
+    "maxFairPrice": 0.8,
+    "maxUnhedgedCostUsd": 20,
+    "maxHedgePairSum": 1.01,
+    "takerHedgeBandShares": 0
+  },
+  "maxMarkets": 20,
+  "risk": {
+    "nightLossStopUsd": 150,
+    "lossBudgetUsd": 300,
+    "maxOpenCostUsd": 500
+  }
+}
