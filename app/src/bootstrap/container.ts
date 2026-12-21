@@ -298,6 +298,7 @@ import {
 import { serverEnv } from "@/shared/env/server-env";
 import { makeLogger } from "@/shared/observability";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { asCaller, runAsCaller } from "@/shared/observability/pool-caller";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import {
 	clearProcessSingleton,
@@ -1189,7 +1190,10 @@ function createContainer(): Container {
 	// exactly the pre-task.5016 behavior. `epoch` is captured at start so the
 	// async boot IIFEs can detect a stop that raced them and retire their
 	// freshly created handle instead of leaking it (see stopAllJobHandles).
-	const startBackgroundJobs = (): void => {
+	const startBackgroundJobs = (): void =>
+		// task.1791071195: every timer and worker below inherits this label; a job
+		// that needs its own name wraps its start in asCaller.
+		runAsCaller("background-jobs", () => {
 		const epoch = _jobsEpoch;
 		// Autonomous 30s mirror poll per target wallet. A target-set reconciler
 		// ticks `copyTradeTargetSource.listAllActive()` every 30s and diffs the
@@ -1253,7 +1257,7 @@ function createContainer(): Container {
 					// Ledger reconciler — syncs open/pending rows from CLOB getOrder,
 					// dispatched per tenant independent of Polygon WSS URL.
 					const reconcilerClobPublic = new ReconcilerClobPublicClient();
-					const reconcilerHandle = startOrderReconciler({
+					const reconcilerHandle = asCaller("order-reconciler", startOrderReconciler)({
 						ledger: orderLedger,
 						getOrderForTenant: async (billingAccountId, orderId, mode) => {
 							const executor =
@@ -1318,7 +1322,7 @@ function createContainer(): Container {
 						const { startRestingSweep } = await import(
 							"@/bootstrap/jobs/poly-mirror-resting-sweep.job"
 						);
-						const restingSweepStop = startRestingSweep({
+						const restingSweepStop = asCaller("resting-sweep", startRestingSweep)({
 							ledger: orderLedger,
 							excludeCopyMirror: !env.POLY_COPY_MIRROR_ENABLED,
 							cancelOrderFor: async (billing_account_id, mode) => {
@@ -1373,7 +1377,7 @@ function createContainer(): Container {
 							const { and, eq, isNotNull, isNull } = await import(
 								"drizzle-orm"
 							);
-							const autoWrapHandle = startAutoWrap({
+							const autoWrapHandle = asCaller("auto-wrap", startAutoWrap)({
 								walletPort: getPolyTraderWalletAdapter(log),
 								listEligible: async (limit) => {
 									const rows = await serviceDb
@@ -1526,7 +1530,7 @@ function createContainer(): Container {
 					// `PolyTradeExecutor`, which wraps every `placeOrder` with
 					// `authorizeIntent` so scope + cap + grant-revoke checks run on the
 					// hot path.
-					const targetsReconcilerStop = startCopyTradeReconciler({
+					const targetsReconcilerStop = asCaller("copy-trade-reconciler", startCopyTradeReconciler)({
 						targetSource: copyTradeTargetSource,
 						startPollForTarget: (enumeratedTarget) => {
 							if (!algorithmImplementationRevision) {
@@ -1630,7 +1634,7 @@ function createContainer(): Container {
 										);
 
 							if (enumeratedTarget.sizingPolicyKind === "position_gap") {
-								const actor = startPositionGapActor({
+								const actor = asCaller("position-gap-actor", startPositionGapActor)({
 									implementationRevision: algorithmImplementationRevision,
 									targetRowId: enumeratedTarget.targetRowId,
 									isAssignmentCurrent,
@@ -2137,7 +2141,7 @@ function createContainer(): Container {
 
 							let stopPoll: (() => void) | null = null;
 							try {
-								stopPoll = startMirrorPoll({
+								stopPoll = asCaller("mirror-poll", startMirrorPoll)({
 									implementationRevision: algorithmImplementationRevision,
 									targetRowId: enumeratedTarget.targetRowId,
 									assignmentId: `${enumeratedTarget.targetRowId}:${enumeratedTarget.mirrorActivatedAt.toISOString()}`,
@@ -2256,7 +2260,7 @@ function createContainer(): Container {
 					await import(
 						"@/features/wallet-analysis/server/wallet-balance-snapshot-service"
 					);
-				const traderObservationStop = startTraderObservationJob({
+				const traderObservationStop = asCaller("trader-observation-job", startTraderObservationJob)({
 					withSelectorConnection: createSelectorConnectionScope(
 						serviceDb.$client,
 					),
@@ -2332,7 +2336,7 @@ function createContainer(): Container {
 					const paperLogger =
 						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
 					const paperClobClient = new PaperClobPublicClient();
-					const paperProjectionStop = startPaperProjectionJob({
+					const paperProjectionStop = asCaller("paper-projection-job", startPaperProjectionJob)({
 						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
 							Record<string, unknown>
 						>,
@@ -2389,7 +2393,7 @@ function createContainer(): Container {
 				const { startMarketOutcomeRepairJob } = await import(
 					"@/bootstrap/jobs/market-outcome-repair.job"
 				);
-				const repairStop = await startMarketOutcomeRepairJob({
+				const repairStop = await asCaller("market-outcome-repair-job", startMarketOutcomeRepairJob)({
 					db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
 						Record<string, unknown>
 					>,
@@ -2401,7 +2405,7 @@ function createContainer(): Container {
 					repairStop();
 					return;
 				}
-				const marketOutcomeStop = startMarketOutcomeJob({
+				const marketOutcomeStop = asCaller("market-outcome-job", startMarketOutcomeJob)({
 					db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
 						Record<string, unknown>
 					>,
@@ -2458,7 +2462,7 @@ function createContainer(): Container {
 					);
 					const priceHistoryLogger =
 						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-					const priceHistoryStop = startPriceHistoryJob({
+					const priceHistoryStop = asCaller("price-history-job", startPriceHistoryJob)({
 						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
 							Record<string, unknown>
 						>,
@@ -2506,7 +2510,7 @@ function createContainer(): Container {
 					);
 					const topWalletsLogger =
 						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-					const topWalletStatsStop = startTopWalletStatsJob({
+					const topWalletStatsStop = asCaller("top-wallet-stats-job", startTopWalletStatsJob)({
 						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
 							Record<string, unknown>
 						>,
@@ -2555,7 +2559,7 @@ function createContainer(): Container {
 					);
 					const { PolymarketDataApiClient: MarketDeltaDataApiClient } =
 						await import("@cogni/poly-market-provider/adapters/polymarket");
-					const marketDeltaStop = startMarketDeltaRefreshJob({
+					const marketDeltaStop = asCaller("market-delta-refresh-job", startMarketDeltaRefreshJob)({
 						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
 							Record<string, unknown>
 						>,
@@ -2631,7 +2635,7 @@ function createContainer(): Container {
 					created_by_user_id: owner.ownerUserId,
 				};
 				const tenantLedger = orderLedger.forTenant(tenant);
-				const stopLateSettle = job.startLateSettleJob({
+				const stopLateSettle = asCaller("late-settle-job", job.startLateSettleJob)({
 					assignment: {
 						assignmentId: `late-settle:${resolved.lane}:${resolved.billingAccountId}:v0`,
 						billingAccountId: resolved.billingAccountId,
@@ -2761,7 +2765,7 @@ function createContainer(): Container {
 				const { retentionModeFor } = await import(
 					"@/features/algorithms/copy-trade/runtime"
 				);
-				const lineageRetentionStop = startPositionGapLineageRetentionJob({
+				const lineageRetentionStop = asCaller("position-gap-lineage-retention-job", startPositionGapLineageRetentionJob)({
 					db: serviceDb,
 					logger:
 						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
@@ -2804,7 +2808,7 @@ function createContainer(): Container {
 					);
 					const prewarmLogger =
 						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-					const researchPrewarmStop = startResearchPrewarm({
+					const researchPrewarmStop = asCaller("research-prewarm", startResearchPrewarm)({
 						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
 							Record<string, unknown>
 						>,
@@ -2849,7 +2853,7 @@ function createContainer(): Container {
 					);
 					const backfillLogger =
 						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-					const fillRollupBackfillStop = startFillRollupBackfill({
+					const fillRollupBackfillStop = asCaller("fill-rollup-backfill", startFillRollupBackfill)({
 						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
 							Record<string, unknown>
 						>,
@@ -2884,7 +2888,7 @@ function createContainer(): Container {
 				const { startPnlDigestBackfill } = await import(
 					"@/bootstrap/jobs/pnl-condition-digest-backfill.job"
 				);
-				const pnlDigestStop = startPnlDigestBackfill({
+				const pnlDigestStop = asCaller("pnl-digest-backfill", startPnlDigestBackfill)({
 					db: serviceDb as unknown as import("@/features/wallet-analysis/server/pnl-condition-digest-backfill").PnlDigestBackfillDb,
 					logger:
 						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
@@ -2912,7 +2916,7 @@ function createContainer(): Container {
 				const { startFillFeeProvenanceReconciler } = await import(
 					"@/bootstrap/jobs/fill-fee-provenance-reconciler.job"
 				);
-				const provenanceStop = startFillFeeProvenanceReconciler({
+				const provenanceStop = asCaller("fill-fee-provenance-reconciler", startFillFeeProvenanceReconciler)({
 					ledger: orderLedger,
 					getOrdersTradesForTenant: async (
 						billingAccountId,
@@ -2985,7 +2989,7 @@ function createContainer(): Container {
 				const { startDbStorageTelemetryJob } = await import(
 					"@/bootstrap/jobs/db-storage-telemetry.job"
 				);
-				const dbStorageStop = startDbStorageTelemetryJob({
+				const dbStorageStop = asCaller("db-storage-telemetry-job", startDbStorageTelemetryJob)({
 					// Service pool, not the service-read pool: that one is reserved for
 					// research reads (poly-db-storage-telemetry).
 					db: serviceDb as unknown as import("@/adapters/server/db/storage-telemetry").StorageDb,
@@ -3028,7 +3032,7 @@ function createContainer(): Container {
 						resolveVenue: (id) => executionVenueResolver(id),
 					});
 					const twinApplyHandler = createAlgorithmApplyHandler(twinEnvironment);
-					const twinFollowStop = startMakerTwinFollowJob({
+					const twinFollowStop = asCaller("maker-twin-follow-job", startMakerTwinFollowJob)({
 						binding: twinFollowBinding,
 						environment: twinEnvironment,
 						fetchStamp: () => fetchTwinStamp(twinFollowBinding.sourceUrl),
@@ -3104,7 +3108,7 @@ function createContainer(): Container {
 				try {
 					const walletPort = getPolyTraderWalletAdapter(log);
 					const { startRedeemPipelines } = await import("./redeem-pipeline");
-					const map = await startRedeemPipelines({
+					const map = await asCaller("redeem-pipelines", startRedeemPipelines)({
 						serviceDb,
 						orderLedger,
 						walletPort,
@@ -3179,7 +3183,7 @@ function createContainer(): Container {
 					getServiceReadDb(),
 				);
 				const experimentExecution = getPaperVenue().experiments;
-				const controlRuntime = startMakerControlRuntime({
+				const controlRuntime = asCaller("maker-control-runtime", startMakerControlRuntime)({
 					environment: deployEnvironment,
 					leaderEpoch: epoch,
 					buildSha: env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA,
@@ -3404,7 +3408,7 @@ function createContainer(): Container {
 							await marketSources.close();
 							return;
 						}
-						const laneHandle = laneModule.startMarketMakerLane({
+						const laneHandle = asCaller("market-maker-lane", laneModule.startMarketMakerLane)({
 							restoreEntries,
 							entryJournal: {
 								scope,
@@ -3491,7 +3495,7 @@ function createContainer(): Container {
 								adoptRestingOrders,
 							) => {
 								const readTrades = executor.getOrderFillsFromTrades;
-								return quoteJob.startMarketMakerQuoteJob({
+								return asCaller("market-maker-quote-job", quoteJob.startMarketMakerQuoteJob)({
 									assignment,
 									facts,
 									...(initialBatch ? { initialBatch } : {}),
@@ -3596,7 +3600,7 @@ function createContainer(): Container {
 				);
 			}
 		})();
-	}; // ─── end startBackgroundJobs ─────────────────────────────────────────
+		}); // ─── end startBackgroundJobs ─────────────────────────────────────────
 
 	// Stop everything startBackgroundJobs started, including the per-tenant
 	// redeem pipelines whose handles live in this closure. stopAllJobHandles()

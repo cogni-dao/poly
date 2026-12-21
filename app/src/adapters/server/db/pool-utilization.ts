@@ -13,7 +13,10 @@
  *     `update` target in its first statement that names one); none → `(none)`.
  *   - On a one-connection pool, held = completion − max(call, previous completion);
  *     queued = elapsed − held. On a larger pool held = elapsed, queued = 0.
- *   - The summary carries table names and timings only: no SQL text, no parameters.
+ *   - A unit also carries the job label in effect when it was created (`caller`, from
+ *     `@/shared/observability/pool-caller`; `unlabeled` when none); a transaction takes the
+ *     label of its `begin`, a lazy query the label at its first `then`. Observability only.
+ *   - The summary carries table names, caller labels and timings only: no SQL text, no parameters.
  *   - Freeze (poly-runtime-budgets): a one-connection pool with a pending unit and no
  *     progress for `freezeAfterMs` on two consecutive checks. Progress = a unit completes,
  *     or a statement (a savepoint too) is issued inside an open transaction. The clock is
@@ -31,6 +34,7 @@ import type { InstrumentClient } from "@cogni/db-client/service";
 import type { Sql } from "postgres";
 
 import { EVENT_NAMES } from "@/shared/observability";
+import { currentCaller } from "@/shared/observability/pool-caller";
 
 const NO_TABLE = "(none)";
 const FREEZE_AFTER_MS = 300_000;
@@ -45,6 +49,7 @@ export const MAKER_TABLES = [
   "poly_maker_runtime_state",
 ] as const;
 const TOP_TABLES = 3;
+const TOP_CALLERS = 3;
 const TABLE_RE = /\b(?:from|into|update)\s+(?:"?[a-z_][a-z0-9_]*"?\.)?"?([a-z_][a-z0-9_]*)"?/i;
 
 interface TableTotals {
@@ -71,6 +76,8 @@ export interface PoolUtilizationSummary {
   pending: number;
   oldest_pending_ms: number;
   top: Array<{ table: string; held_ms: number; units: number }>;
+  /** Top callers by held time (task.1791071195); `unlabeled` when no job label was set. */
+  callers: Array<{ caller: string; held_ms: number; units: number }>;
 }
 
 export type UnitKind = "statement" | "begin" | "reserve";
@@ -83,6 +90,7 @@ export interface PoolFreeze {
   oldest_pending_ms: number;
   kind: UnitKind;
   table: string;
+  caller: string;
   since_progress_ms: number;
   /** Statements the oldest pending unit issued (0 for a plain statement or a reservation). */
   statements: number;
@@ -115,6 +123,8 @@ interface Unit {
   table: string | null;
   kind: UnitKind;
   statements: number;
+  /** The job label in effect when the unit was created (`unlabeled` when none). */
+  caller: string;
 }
 
 /** First table a statement names, from its SQL text. */
@@ -157,6 +167,7 @@ export function createPoolUtilization(options: {
   let queued = 0;
   let waits: number[] = [];
   let tables = new Map<string, TableTotals>();
+  let callers = new Map<string, TableTotals>();
   const pending = new Set<Unit>();
   const freezeAfterMs = options.freezeAfterMs ?? FREEZE_AFTER_MS;
   let lastProgress = Number.NEGATIVE_INFINITY;
@@ -209,6 +220,7 @@ export function createPoolUtilization(options: {
       oldest_pending_ms: Math.round(at - oldest.calledAt),
       kind: oldest.kind,
       table: oldest.table ?? NO_TABLE,
+      caller: oldest.caller,
       since_progress_ms: Math.round(
         Number.isFinite(lastProgress) ? at - lastProgress : at - oldest.calledAt,
       ),
@@ -246,6 +258,10 @@ export function createPoolUtilization(options: {
     t.heldMs += held;
     t.units += 1;
     tables.set(key, t);
+    const c = callers.get(unit.caller) ?? { heldMs: 0, units: 0 };
+    c.heldMs += held;
+    c.units += 1;
+    callers.set(unit.caller, c);
   }
 
   /** Observe a lazy postgres.js Query from its first `then` (when the driver runs it). */
@@ -272,6 +288,7 @@ export function createPoolUtilization(options: {
             table,
             kind: "statement",
             statements: 0,
+            caller: currentCaller(),
           };
           begin(unit);
           originalThen.call(
@@ -346,6 +363,7 @@ export function createPoolUtilization(options: {
               table: null,
               kind: "begin",
               statements: 0,
+              caller: currentCaller(),
             };
             begin(unit);
             const last = args.length - 1;
@@ -375,6 +393,7 @@ export function createPoolUtilization(options: {
               table: null,
               kind: "reserve",
               statements: 0,
+              caller: currentCaller(),
             };
             begin(unit);
             let reserved: { release?: () => unknown };
@@ -463,11 +482,20 @@ export function createPoolUtilization(options: {
       pending: pending.size,
       oldest_pending_ms: oldest ? Math.round(end - oldest.calledAt) : 0,
       top,
+      callers: [...callers.entries()]
+        .sort((a, b) => b[1].heldMs - a[1].heldMs)
+        .slice(0, TOP_CALLERS)
+        .map(([caller, t]) => ({
+          caller,
+          held_ms: Math.round(t.heldMs),
+          units: t.units,
+        })),
     };
     busy = 0;
     queued = 0;
     waits = [];
     tables = new Map();
+    callers = new Map();
     return summary;
   }
 

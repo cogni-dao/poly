@@ -16,6 +16,7 @@ import {
   createPoolUtilization,
   firstTable,
 } from "@/adapters/server/db/pool-utilization";
+import { asCaller, runAsCaller } from "@/shared/observability/pool-caller";
 
 /** A lazy query that runs on its first `then` and settles when `finish` is called. */
 function lazyQuery() {
@@ -521,3 +522,144 @@ describe("probe view and window fields (task.1791071193)", () => {
   });
 });
 
+
+describe("caller labels (task.1791071195)", () => {
+  function setup() {
+    let t = 0;
+    const u = createPoolUtilization({
+      pool: "service",
+      max: 1,
+      now: () => t,
+      uptimeS: () => 1,
+    });
+    const fake = fakeSql();
+    const sql = u.instrument(fake.sql);
+    return { u, fake, sql, advance: (ms: number) => (t += ms) };
+  }
+
+  it("names held time per caller, a lazy query by the label at its first then", async () => {
+    const { u, fake, sql, advance } = setup();
+    // Created under no label but first awaited under a job label: the then decides.
+    const lazy = sql.unsafe('select 1 from "poly_copy_trade_fills"');
+    const run = asCaller("order-reconciler", async () => {
+      await lazy;
+    });
+    const pending = run();
+    await tick();
+    advance(300);
+    fake.issued[0]?.finish();
+    await pending;
+    // Awaited with no label at all.
+    const bare = sql.unsafe('select 1 from "graph_runs"');
+    const bareRun = Promise.resolve(bare);
+    await tick();
+    advance(100);
+    fake.issued[1]?.finish();
+    await bareRun;
+    const s = u.flush();
+    expect(s?.callers).toEqual([
+      { caller: "order-reconciler", held_ms: 300, units: 1 },
+      { caller: "unlabeled", held_ms: 100, units: 1 },
+    ]);
+    expect(s?.top.map((r) => r.table)).toEqual(["poly_copy_trade_fills", "graph_runs"]);
+    u.stop();
+  });
+
+  it("a transaction takes the label of its begin", async () => {
+    const { u, fake, sql, advance } = setup();
+    const done = runAsCaller("maker-control-runtime", () =>
+      sql.begin(async (tx) => {
+        await tx.unsafe('insert into "poly_algorithm_observations" values (1)');
+      }),
+    );
+    await tick();
+    advance(250);
+    fake.finishTx();
+    await done;
+    const s = u.flush();
+    expect(s?.callers).toEqual([
+      { caller: "maker-control-runtime", held_ms: 250, units: 1 },
+    ]);
+    u.stop();
+  });
+
+  it("keeps the top three callers by held time", async () => {
+    const { u, fake, sql, advance } = setup();
+    const names = ["a", "b", "c", "d"];
+    for (const [i, name] of names.entries()) {
+      const p = runAsCaller(name, () =>
+        Promise.resolve(sql.unsafe('select 1 from "graph_runs"')),
+      );
+      await tick();
+      advance(100 * (i + 1));
+      fake.issued[i]?.finish();
+      await p;
+    }
+    const s = u.flush();
+    expect(s?.callers.map((c) => c.caller)).toEqual(["d", "c", "b"]);
+    u.stop();
+  });
+
+  it("a freeze line names the caller of the oldest pending unit", async () => {
+    let t = 0;
+    const errors: Record<string, unknown>[] = [];
+    const u = createPoolUtilization({
+      pool: "service",
+      max: 1,
+      now: () => t,
+      freezeAfterMs: 1000,
+      log: { info: () => undefined, error: (o) => void errors.push(o) },
+    });
+    const fake = fakeSql();
+    const sql = u.instrument(fake.sql);
+    void runAsCaller("research-prewarm", () =>
+      Promise.resolve(sql.unsafe('select 1 from "graph_runs"')),
+    );
+    await tick();
+    t += 1500;
+    u.check();
+    t += 1500;
+    u.check();
+    expect(errors[0]?.caller).toBe("research-prewarm");
+    u.stop();
+  });
+
+  it("a timer started under a label keeps it when it fires later", async () => {
+    const { u, fake, sql, advance } = setup();
+    const fired = new Promise<void>((resolve) => {
+      runAsCaller("paper-projection-job", () => {
+        setTimeout(() => {
+          void Promise.resolve(sql.unsafe('select 1 from "graph_runs"')).then(
+            () => resolve(),
+          );
+        }, 1);
+      });
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    advance(80);
+    fake.issued[0]?.finish();
+    await fired;
+    expect(u.flush()?.callers).toEqual([
+      { caller: "paper-projection-job", held_ms: 80, units: 1 },
+    ]);
+    u.stop();
+  });
+
+  it("a reservation takes the label at acquire and the next window starts empty", async () => {
+    let t = 0;
+    const u = createPoolUtilization({ pool: "service", max: 1, now: () => t });
+    const released: string[] = [];
+    const raw = Object.assign((() => undefined) as unknown as Sql, {
+      reserve: async () => ({ release: () => void released.push("r") }),
+    });
+    const sql = u.instrument(raw);
+    const reserved = await runAsCaller("redeem-pipelines", () => sql.reserve());
+    t += 120;
+    reserved.release();
+    expect(u.flush()?.callers).toEqual([
+      { caller: "redeem-pipelines", held_ms: 120, units: 1 },
+    ]);
+    expect(u.flush()).toBeNull();
+    u.stop();
+  });
+});
