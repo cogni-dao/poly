@@ -1,0 +1,352 @@
+# Real-fill counterfactual replay, production maker wallet. Data pull end 2026-12-21 18:22Z (epoch in README).
+
+##### python3 -I scripts/replay.py DATA
+events 281 fit 140 test 141 conditions 383 fills 1801
+fit window 2026-12-08 21:07:07+00:00 -> 2026-12-18 15:05:54+00:00 | test -> 2026-12-21 15:04:36+00:00
+T0 actual                          fills 1801 hedge  678 mkts 383 cost  4284.71 | FIT n 140(nz 137) net   -12.68 /ev -0.091 t -0.19 ex3   -72.16 | TEST n 141(nz 141) net   -64.31 /ev -0.456 t -1.23 ex3  -119.04 | ALL net   -76.98 roc  -1.80%
+-- T1
+T1 rev40 cap5 U2 hedge off         fills  302 hedge    0 mkts 282 cost   396.26 | FIT n 140(nz 106) net    -1.29 /ev -0.009 t -0.04 ex3   -39.00 dAct  +11.39 t +0.21 | TEST n 141(nz 108) net   -43.46 /ev -0.308 t -1.86 ex3   -60.56 dAct  +20.85 t +0.40 | ALL net   -44.75 roc -11.29%
+-- T2 entry-cap ladder, hedge off
+T2 cap5 U1.0 off                   fills  113 hedge    0 mkts  95 cost    57.79 | FIT n 140(nz  59) net    +4.48 /ev +0.032 t +0.23 ex3   -20.74 dAct  +17.16 t +0.29 | TEST n 141(nz  24) net   -11.46 /ev -0.081 t -3.32 ex3   -13.25 dAct  +52.85 t +1.00 | ALL net    -6.98 roc -12.08%
+T2 cap5 U1.5 off                   fills  231 hedge    0 mkts 211 cost   236.68 | FIT n 140(nz  92) net    -0.96 /ev -0.007 t -0.03 ex3   -34.14 dAct  +11.71 t +0.20 | TEST n 141(nz  69) net   -24.25 /ev -0.172 t -1.40 ex3   -39.15 dAct  +40.06 t +0.75 | ALL net   -25.21 roc -10.65%
+T2 cap5 U2.5 off                   fills  353 hedge    0 mkts 327 cost   559.68 | FIT n 140(nz 122) net   -12.71 /ev -0.091 t -0.34 ex3   -50.15 dAct   -0.03 t -0.00 | TEST n 141(nz 120) net  -101.00 /ev -0.716 t -3.67 ex3  -120.30 dAct  -36.70 t -0.74 | ALL net  -113.71 roc -20.32%
+T2 cap5 U3.0 off                   fills  377 hedge    0 mkts 350 cost   673.10 | FIT n 140(nz 126) net   +11.29 /ev +0.081 t +0.29 ex3   -30.66 dAct  +23.96 t +0.45 | TEST n 141(nz 130) net   -78.51 /ev -0.557 t -2.54 ex3   -98.62 dAct  -14.20 t -0.31 | ALL net   -67.22 roc  -9.99%
+T2 cap5 U5.0 off                   fills  402 hedge    0 mkts 378 cost   890.87 | FIT n 140(nz 136) net   +41.34 /ev +0.295 t +1.06 ex3    +5.02 dAct  +54.02 t +1.05 | TEST n 141(nz 141) net   -76.55 /ev -0.543 t -2.42 ex3   -95.35 dAct  -12.24 t -0.26 | ALL net   -35.21 roc  -3.95%
+-- T3 hedge ladder at U2
+T3 cap5 U2 H0.9                    fills  423 hedge   85 mkts 282 cost   623.43 | FIT n 140(nz 106) net   -10.63 /ev -0.076 t -0.37 ex3   -42.94 dAct   +2.05 t +0.04 | TEST n 141(nz 108) net   -30.49 /ev -0.216 t -1.39 ex3   -46.04 dAct  +33.82 t +0.70 | ALL net   -41.12 roc  -6.60%
+T3 cap5 U2 H0.95                   fills  473 hedge  115 mkts 282 cost   746.53 | FIT n 140(nz 106) net   -13.05 /ev -0.093 t -0.46 ex3   -45.37 dAct   -0.37 t -0.01 | TEST n 141(nz 108) net   -18.53 /ev -0.131 t -0.83 ex3   -34.92 dAct  +45.78 t +0.96 | ALL net   -31.58 roc  -4.23%
+T3 cap5 U2 H0.97                   fills  504 hedge  137 mkts 282 cost   829.17 | FIT n 140(nz 106) net   -15.26 /ev -0.109 t -0.54 ex3   -47.57 dAct   -2.58 t -0.05 | TEST n 141(nz 108) net   -22.52 /ev -0.160 t -1.05 ex3   -38.91 dAct  +41.79 t +0.90 | ALL net   -37.78 roc  -4.56%
+T3 cap5 U2 H0.99                   fills  568 hedge  176 mkts 282 cost   998.55 | FIT n 140(nz 106) net   -29.32 /ev -0.209 t -1.04 ex3   -60.99 dAct  -16.65 t -0.30 | TEST n 141(nz 108) net   -22.79 /ev -0.162 t -1.07 ex3   -39.18 dAct  +41.52 t +0.90 | ALL net   -52.11 roc  -5.22%
+T3 cap5 U2 H1.01                   fills  622 hedge  220 mkts 282 cost  1203.09 | FIT n 140(nz 102) net   -16.61 /ev -0.119 t -0.57 ex3   -49.73 dAct   -3.94 t -0.07 | TEST n 141(nz 108) net   -30.37 /ev -0.215 t -1.53 ex3   -46.27 dAct  +33.94 t +0.74 | ALL net   -46.98 roc  -3.91%
+T3 cap5 U2 HNone                   fills  817 hedge  396 mkts 282 cost  1763.27 | FIT n 140(nz 102) net   -22.78 /ev -0.163 t -0.81 ex3   -54.59 dAct  -10.10 t -0.18 | TEST n 141(nz 108) net   -43.61 /ev -0.309 t -2.35 ex3   -58.46 dAct  +20.70 t +0.44 | ALL net   -66.39 roc  -3.77%
+-- T4 hedge ladder at U20
+T4 cap5 U20 Hoff                   fills  408 hedge    0 mkts 383 cost  1025.67 | FIT n 140(nz 140) net   +64.59 /ev +0.461 t +1.64 ex3   +28.27 dAct  +77.27 t +1.50 | TEST n 141(nz 141) net   -76.80 /ev -0.545 t -2.38 ex3   -97.40 dAct  -12.49 t -0.27 | ALL net   -12.21 roc  -1.19%
+T4 cap5 U20 H0.9                   fills  570 hedge  101 mkts 383 cost  1327.81 | FIT n 140(nz 140) net   +28.47 /ev +0.203 t +0.79 ex3    +0.57 dAct  +41.14 t +0.82 | TEST n 141(nz 141) net   -80.74 /ev -0.573 t -2.64 ex3   -98.89 dAct  -16.43 t -0.36 | ALL net   -52.27 roc  -3.94%
+T4 cap5 U20 H0.95                  fills  700 hedge  172 mkts 383 cost  1622.82 | FIT n 140(nz 140) net   +29.21 /ev +0.209 t +0.80 ex3    +2.28 dAct  +41.89 t +0.87 | TEST n 141(nz 141) net   -64.89 /ev -0.460 t -2.14 ex3   -84.49 dAct   -0.58 t -0.01 | ALL net   -35.67 roc  -2.20%
+T4 cap5 U20 H0.97                  fills  772 hedge  211 mkts 383 cost  1799.25 | FIT n 140(nz 140) net   +23.93 /ev +0.171 t +0.67 ex3    -3.01 dAct  +36.60 t +0.78 | TEST n 141(nz 141) net   -57.06 /ev -0.405 t -1.77 ex3   -79.75 dAct   +7.25 t +0.19 | ALL net   -33.13 roc  -1.84%
+T4 cap5 U20 H0.99                  fills  941 hedge  313 mkts 383 cost  2206.64 | FIT n 140(nz 140) net   +18.82 /ev +0.134 t +0.53 ex3    -8.24 dAct  +31.50 t +0.68 | TEST n 141(nz 140) net   -50.63 /ev -0.359 t -1.60 ex3   -73.32 dAct  +13.68 t +0.36 | ALL net   -31.80 roc  -1.44%
+T4 cap5 U20 H1.01                  fills 1078 hedge  400 mkts 383 cost  2596.13 | FIT n 140(nz 137) net   +34.42 /ev +0.246 t +0.93 ex3    +0.61 dAct  +47.10 t +1.04 | TEST n 141(nz 141) net   -53.29 /ev -0.378 t -1.76 ex3   -77.67 dAct  +11.02 t +0.32 | ALL net   -18.86 roc  -0.73%
+T4 cap5 U20 HNone                  fills 1407 hedge  623 mkts 383 cost  3473.71 | FIT n 140(nz 137) net   -33.52 /ev -0.239 t -0.93 ex3   -60.34 dAct  -20.84 t -0.47 | TEST n 141(nz 140) net   -57.70 /ev -0.409 t -1.95 ex3   -79.23 dAct   +6.61 t +0.19 | ALL net   -91.22 roc  -2.63%
+-- T5 entry band, hedge off
+T5 cap5 band 0.40-0.60 off         fills  216 hedge    0 mkts 199 cost   516.90 | FIT n 140(nz  78) net   +13.49 /ev +0.096 t +0.52 ex3    -3.06 dAct  +26.17 t +0.43 | TEST n 141(nz  84) net   -24.23 /ev -0.172 t -0.89 ex3   -43.58 dAct  +40.08 t +0.85 | ALL net   -10.74 roc  -2.08%
+T5 cap5 band 0.60-1.00 off         fills  228 hedge    0 mkts 224 cost   969.44 | FIT n 140(nz 105) net   +26.49 /ev +0.189 t +1.03 ex3   +14.81 dAct  +39.17 t +0.55 | TEST n 141(nz  75) net    +1.65 /ev +0.012 t +0.07 ex3   -10.45 dAct  +65.96 t +1.24 | ALL net   +28.14 roc  +2.90%
+T5 cap5 band 0.20-0.40 off         fills  242 hedge    0 mkts 225 cost   355.46 | FIT n 140(nz  86) net   +10.68 /ev +0.076 t +0.47 ex3    -2.47 dAct  +23.35 t +0.38 | TEST n 141(nz 102) net   -44.76 /ev -0.317 t -1.84 ex3   -61.86 dAct  +19.54 t +0.37 | ALL net   -34.09 roc  -9.59%
+T5 cap5 band 0.00-0.20 off         fills   84 hedge    0 mkts  80 cost    82.31 | FIT n 140(nz  50) net    -9.46 /ev -0.068 t -0.38 ex3   -42.36 dAct   +3.22 t +0.06 | TEST n 141(nz  15) net    -5.85 /ev -0.041 t -0.76 ex3   -14.91 dAct  +58.46 t +1.16 | ALL net   -15.31 roc -18.60%
+T5 cap5 band 0.30-0.40 off         fills  162 hedge    0 mkts 152 cost   271.27 | FIT n 140(nz  61) net   +12.60 /ev +0.090 t +0.64 ex3    +0.55 dAct  +25.28 t +0.41 | TEST n 141(nz  75) net   -34.24 /ev -0.243 t -1.59 ex3   -47.64 dAct  +30.07 t +0.57 | ALL net   -21.63 roc  -7.97%
+-- T6 cap 10
+T6 cap10 U20 HNone                 fills 1631 hedge  659 mkts 383 cost  3963.24 | FIT n 140(nz 137) net   -15.95 /ev -0.114 t -0.34 ex3   -48.91 dAct   -3.27 t -0.12 | TEST n 141(nz 141) net   -58.12 /ev -0.412 t -1.31 ex3   -99.36 dAct   +6.19 t +0.22 | ALL net   -74.07 roc  -1.87%
+T6 cap10 U20 H0.97                 fills 1022 hedge  254 mkts 383 cost  2336.01 | FIT n 140(nz 140) net   +19.41 /ev +0.139 t +0.36 ex3   -18.43 dAct  +32.08 t +0.77 | TEST n 141(nz 141) net   -68.44 /ev -0.485 t -1.51 ex3   -98.97 dAct   -4.13 t -0.10 | ALL net   -49.03 roc  -2.10%
+
+##### python3 -I scripts/checks.py DATA
+== A. every real fill, held to settlement
+band        fills  cost    net     roc%   | FIT net  roc%  | TEST net  roc%  | events  t(ev)  ex3   win%  avgP
+0.00-0.20    153  132.68  -12.68   -9.6 |  -14.55  -12.4 |   +1.87  +12.4 |   57  -0.26  -79.17   9.7 0.107
+0.20-0.30    232  264.54  -67.22  -25.4 |  -47.99  -32.9 |  -19.23  -16.2 |  103  -1.48 -107.57  18.6 0.250
+0.30-0.40    252  411.34  -43.55  -10.6 |   +6.12   +3.2 |  -49.67  -22.5 |  127  -0.88  -83.00  30.7 0.344
+0.40-0.50    346  726.31  -94.81  -13.1 |  -62.38  -17.8 |  -32.42   -8.6 |  134  -1.83 -127.56  38.7 0.446
+0.50-0.60    338  872.25  +74.17   +8.5 |  +65.41  +15.6 |   +8.76   +1.9 |  125  +1.30  +21.30  58.8 0.542
+0.60-0.70    223  698.83  +26.93   +3.9 |   -2.32   -0.7 |  +29.25   +8.0 |  109  +0.57  -12.37  66.7 0.642
+0.70-0.80    167  596.19  +43.34   +7.3 |  +46.20  +11.8 |   -2.86   -1.4 |   77  +1.06  +13.52  79.3 0.739
+0.80-1.01     90  582.56   -3.16   -0.5 |   -3.16   -0.5 |   +0.00   +0.0 |   49  -0.09  -13.64  86.7 0.872
+== B. first real fill of each condition only (true flat-state entries)
+band        fills  cost    net     roc%   | FIT net  roc%  | TEST net  roc%  | events  t(ev)  ex3   win%  avgP
+0.00-0.20     25   26.14   -0.14   -0.5 |   +3.16  +13.8 |   -3.30 -100.0 |   23  -0.01  -23.32  10.1 0.102
+0.20-0.30     48   56.01   -0.79   -1.4 |  +13.78  +43.9 |  -14.58  -59.3 |   47  -0.05  -12.49  24.3 0.246
+0.30-0.40     61  100.40   -8.97   -8.9 |  +13.91  +34.0 |  -22.88  -38.5 |   59  -0.49  -20.23  31.0 0.340
+0.40-0.50     76  166.94  -31.78  -19.0 |   -1.46   -1.7 |  -30.32  -37.8 |   73  -1.46  -43.28  36.3 0.448
+0.50-0.60     68  180.71  +24.37  +13.5 |  +21.64  +25.9 |   +2.73   +2.8 |   64  +1.23  +14.72  60.9 0.537
+0.60-0.70     48  148.53   +1.75   +1.2 |  -12.92  -26.8 |  +14.67  +14.6 |   47  +0.11   -4.25  65.3 0.645
+0.70-0.80     31  113.27   -0.34   -0.3 |  +14.27  +19.6 |  -14.60  -36.2 |   31  -0.03   -4.79  73.8 0.741
+0.80-1.01     26  195.65  +14.14   +7.2 |  +14.14   +7.2 |   +0.00   +0.0 |   25  +1.54   +9.56  94.2 0.878
+== C. first-leg run before any other-leg fill
+band        fills  cost    net     roc%   | FIT net  roc%  | TEST net  roc%  | events  t(ev)  ex3   win%  avgP
+0.00-0.20     57   54.01   -6.01  -11.1 |   +0.65   +1.4 |   -6.66 -100.0 |   29  -0.19  -48.65   9.0 0.102
+0.20-0.30     78   89.17  -12.80  -14.4 |  +11.31  +22.6 |  -24.11  -61.6 |   59  -0.69  -28.65  21.4 0.250
+0.30-0.40     87  138.67   +4.36   +3.1 |  +24.28  +39.1 |  -19.93  -26.0 |   68  +0.17  -18.69  35.1 0.340
+0.40-0.50    103  222.76  -67.60  -30.3 |  -16.72  -14.3 |  -50.88  -48.1 |   83  -2.54  -81.65  31.2 0.447
+0.50-0.60    100  255.44   -1.35   -0.5 |  +15.90  +13.5 |  -17.25  -12.6 |   74  -0.05  -19.55  53.6 0.539
+0.60-0.70     65  201.23  -20.99  -10.4 |  -26.99  -37.4 |   +6.00   +4.7 |   52  -0.91  -31.49  57.6 0.643
+0.70-0.80     41  146.98   +6.94   +4.7 |  +18.86  +19.2 |  -11.92  -24.5 |   33  +0.49   -2.58  77.4 0.739
+0.80-1.01     37  234.84   +7.15   +3.0 |   +7.15   +3.0 |   +0.00   +0.0 |   27  +0.36   -0.75  89.6 0.870
+== D. B on moneyline only
+band        fills  cost    net     roc%   | FIT net  roc%  | TEST net  roc%  | events  t(ev)  ex3   win%  avgP
+0.00-0.20     17   17.68  -11.68  -66.1 |   -8.38  -58.3 |   -3.30 -100.0 |   16  -1.88  -14.86   3.8 0.112
+0.20-0.30     40   46.19   +4.02   +8.7 |  +13.85  +52.5 |   -9.83  -49.6 |   40  +0.29   -7.68  26.6 0.245
+0.30-0.40     40   65.58   +4.27   +6.5 |  +13.91  +45.0 |   -9.64  -27.8 |   40  +0.28   -6.93  36.2 0.340
+0.40-0.50     44   96.64  -26.48  -27.4 |   -6.00  -10.7 |  -20.48  -50.6 |   44  -1.68  -35.48  32.0 0.441
+0.50-0.60     38  101.26  +28.82  +28.5 |  +21.04  +42.9 |   +7.78  +14.9 |   38  +2.07  +21.37  69.6 0.542
+0.60-0.70     36  109.03   +6.25   +5.7 |  -15.12  -42.8 |  +21.37  +29.0 |   36  +0.45   +0.25  67.7 0.640
+0.70-0.80     20   75.86   -3.70   -4.9 |   +9.00  +20.8 |  -12.70  -38.8 |   20  -0.36   -8.09  70.6 0.743
+0.80-1.01     16  115.95  +11.84  +10.2 |  +11.84  +10.2 |   +0.00   +0.0 |   16  +1.97   +8.24  95.5 0.867
+== E. B on non-moneyline
+band        fills  cost    net     roc%   | FIT net  roc%  | TEST net  roc%  | events  t(ev)  ex3   win%  avgP
+0.00-0.20      8    8.46  +11.54 +136.4 |  +11.54 +136.4 |   +0.00   +0.0 |    7  +0.57   -5.41  20.2 0.085
+0.20-0.30      8    9.81   -4.81  -49.1 |   -0.06   -1.3 |   -4.75 -100.0 |    7  -0.89   -6.55  13.0 0.255
+0.30-0.40     21   34.82  -13.25  -38.0 |   -0.01   -0.1 |  -13.24  -53.3 |   20  -1.35  -23.45  21.1 0.340
+0.40-0.50     32   70.30   -5.30   -7.5 |   +4.54  +14.9 |   -9.84  -24.7 |   30  -0.36  -16.55  42.3 0.457
+0.50-0.60     30   79.45   -4.45   -5.6 |   +0.60   +1.7 |   -5.05  -11.2 |   27  -0.31  -14.10  50.0 0.530
+0.60-0.70     12   39.50   -4.50  -11.4 |   +2.20  +17.2 |   -6.70  -25.1 |   11  -0.55   -9.70  58.3 0.658
+0.70-0.80     11   37.40   +3.37   +9.0 |   +5.27  +17.7 |   -1.90  -25.0 |   11  +0.53   -0.95  80.3 0.737
+0.80-1.01     10   79.70   +2.30   +2.9 |   +2.30   +2.9 |   +0.00   +0.0 |   10  +0.33   -1.30  92.1 0.896
+== F. first fills: favorite (>=0.60) vs longshot (<=0.40) net by UTC day
+12-08 fav   +0.06 n   2 | long   +3.77 n   1
+12-09 fav   +4.89 n   4 | long   +4.56 n   4
+12-10 fav   +3.25 n   2 | long   +4.59 n   3
+12-13 fav   +6.64 n  25 | long   -3.94 n  39
+12-14 fav   -0.47 n  19 | long  +21.02 n  20
+12-15 fav   +1.20 n   1 | long   +0.00 n   0
+12-16 fav   +0.44 n   4 | long   +5.30 n   6
+12-17 fav   -3.20 n   1 | long   -2.95 n   2
+12-18 fav   +6.39 n   4 | long   -2.65 n   8
+12-19 fav   -3.80 n   4 | long   +5.05 n   6
+12-20 fav   +1.36 n  28 | long  -23.98 n  40
+12-21 fav   -1.20 n  11 | long  -18.68 n  14
+types [('moneyline', 251), ('totals', 69), ('spreads', 59), ('child_moneyline', 4)]
+
+##### python3 -I scripts/replay2.py DATA
+conditions 383 with tape 383 truncated 0
+T0 actual                  fills 1801 cost    4285 | m5 all -135.85 (-1.46c/sh) FIT  -83.70 t-3.74 TEST  -52.15 t-3.17 ex3  -65.88 | m30 all  -77.90 (-0.84c/sh) FIT  -69.43 t-1.81 TEST   -8.47 t-0.28 ex3  -40.75 | settle all  -76.98 (-0.83c/sh) FIT  -12.68 t-0.19 TEST  -64.31 t-1.23 ex3 -119.04 |
+T9 dist -1c optimistic     fills  963 cost    2175 | m5 all -143.44 (-3.00c/sh) FIT  -95.58 t-4.43 TEST  -47.86 t-3.87 ex3  -56.79 | m30 all  -78.83 (-1.65c/sh) FIT  -59.33 t-1.82 TEST  -19.50 t-0.94 ex3  -38.56 | settle all  -37.90 (-0.79c/sh) FIT  -26.51 t-0.46 TEST  -11.39 t-0.28 ex3  -48.27 |
+T9 dist -1c pessimistic    fills  811 cost    1883 | m5 all -151.04 (-3.68c/sh) FIT -100.61 t-4.74 TEST  -50.43 t-4.20 ex3  -58.89 | m30 all  -84.56 (-2.06c/sh) FIT  -59.66 t-1.81 TEST  -24.90 t-1.25 ex3  -44.05 | settle all  -36.44 (-0.89c/sh) FIT  -47.74 t-0.84 TEST  +11.30 t+0.27 ex3  -32.29 |
+T9 dist -2c optimistic     fills  732 cost    1629 | m5 all -116.85 (-3.26c/sh) FIT  -78.14 t-4.16 TEST  -38.71 t-3.12 ex3  -47.98 | m30 all  -70.17 (-1.96c/sh) FIT  -48.69 t-1.82 TEST  -21.48 t-1.11 ex3  -41.11 | settle all  -27.62 (-0.77c/sh) FIT  -24.96 t-0.46 TEST   -2.66 t-0.07 ex3  -35.49 |
+T9 dist -2c pessimistic    fills  643 cost    1484 | m5 all -118.57 (-3.64c/sh) FIT  -76.39 t-4.00 TEST  -42.18 t-3.38 ex3  -51.08 | m30 all  -59.73 (-1.83c/sh) FIT  -33.96 t-1.12 TEST  -25.77 t-1.31 ex3  -46.05 | settle all  -51.23 (-1.57c/sh) FIT  -49.91 t-0.94 TEST   -1.32 t-0.04 ex3  -30.79 |
+T9 dist -3c optimistic     fills  574 cost    1258 | m5 all  -91.49 (-3.28c/sh) FIT  -64.29 t-3.57 TEST  -27.20 t-2.19 ex3  -38.69 | m30 all  -40.67 (-1.46c/sh) FIT  -30.76 t-1.28 TEST   -9.91 t-0.49 ex3  -34.00 | settle all   +4.67 (+0.17c/sh) FIT  -26.10 t-0.50 TEST  +30.78 t+0.84 ex3   -7.04 |
+T9 dist -3c pessimistic    fills  498 cost    1107 | m5 all -100.31 (-4.05c/sh) FIT  -68.20 t-3.81 TEST  -32.11 t-2.61 ex3  -43.55 | m30 all  -68.86 (-2.78c/sh) FIT  -52.00 t-2.11 TEST  -16.86 t-0.80 ex3  -42.72 | settle all  -48.67 (-1.96c/sh) FIT  -52.15 t-1.13 TEST   +3.48 t+0.11 ex3  -26.76 |
+T10 velocity pause 3c      fills 1753 cost    4200 | m5 all -127.89 (-1.40c/sh) FIT  -76.62 t-3.46 TEST  -51.27 t-2.95 ex3  -66.19 | m30 all  -68.60 (-0.75c/sh) FIT  -66.54 t-1.75 TEST   -2.06 t-0.07 ex3  -35.54 | settle all  -88.83 (-0.98c/sh) FIT  -20.48 t-0.30 TEST  -68.35 t-1.31 ex3 -119.03 |
+T10 velocity pause 2c      fills 1716 cost    4125 | m5 all -126.28 (-1.41c/sh) FIT  -75.56 t-3.44 TEST  -50.73 t-2.98 ex3  -65.20 | m30 all  -62.75 (-0.70c/sh) FIT  -57.92 t-1.54 TEST   -4.84 t-0.17 ex3  -36.52 | settle all  -73.46 (-0.82c/sh) FIT   -8.31 t-0.12 TEST  -65.15 t-1.26 ex3 -113.58 |
+T10 velocity pause 1c      fills 1635 cost    3960 | m5 all -124.40 (-1.46c/sh) FIT  -75.94 t-3.37 TEST  -48.46 t-2.92 ex3  -63.62 | m30 all  -60.13 (-0.70c/sh) FIT  -51.00 t-1.35 TEST   -9.13 t-0.32 ex3  -39.37 | settle all  -42.19 (-0.49c/sh) FIT   +5.49 t+0.08 TEST  -47.68 t-0.92 ex3  -98.06 |
+T11 leg pause 60s          fills 1511 cost    3742 | m5 all -109.11 (-1.36c/sh) FIT  -58.16 t-3.53 TEST  -50.95 t-3.37 ex3  -62.65 | m30 all  -61.88 (-0.77c/sh) FIT  -54.33 t-1.85 TEST   -7.55 t-0.27 ex3  -36.67 | settle all  -50.83 (-0.63c/sh) FIT   +3.61 t+0.06 TEST  -54.44 t-1.09 ex3 -108.70 |
+T11 leg pause 120s         fills 1394 cost    3474 | m5 all  -97.32 (-1.31c/sh) FIT  -48.60 t-3.19 TEST  -48.72 t-4.12 ex3  -55.86 | m30 all  -51.21 (-0.69c/sh) FIT  -38.56 t-1.42 TEST  -12.65 t-0.53 ex3  -36.40 | settle all  -41.84 (-0.56c/sh) FIT  +23.30 t+0.44 TEST  -65.14 t-1.47 ex3 -107.74 |
+T11 leg pause 300s         fills 1236 cost    3126 | m5 all  -98.45 (-1.48c/sh) FIT  -48.47 t-3.34 TEST  -49.98 t-5.09 ex3  -54.34 | m30 all  -48.67 (-0.73c/sh) FIT  -30.23 t-1.19 TEST  -18.44 t-0.92 ex3  -37.77 | settle all  -20.42 (-0.31c/sh) FIT  +40.16 t+0.78 TEST  -60.58 t-1.55 ex3  -89.38 |
+T12 edge>=0.01             fills 1001 cost    2311 | m5 all  -79.32 (-1.56c/sh) FIT  -39.67 t-2.01 TEST  -39.65 t-3.02 ex3  -48.61 | m30 all  -40.24 (-0.79c/sh) FIT  -40.70 t-1.41 TEST   +0.46 t+0.02 ex3  -21.48 | settle all  -89.83 (-1.77c/sh) FIT  -31.32 t-0.73 TEST  -58.51 t-1.45 ex3  -90.42 |
+T12 edge>=0.02             fills  650 cost    1490 | m5 all  -61.61 (-1.89c/sh) FIT  -28.94 t-1.82 TEST  -32.67 t-2.52 ex3  -41.72 | m30 all  -15.24 (-0.47c/sh) FIT  -34.20 t-1.66 TEST  +18.96 t+0.82 ex3   +0.39 | settle all   -1.68 (-0.05c/sh) FIT   +8.22 t+0.28 TEST   -9.90 t-0.25 ex3  -43.75 |
+T13 first 30 min           fills  692 cost    1614 | m5 all  -46.86 (-1.35c/sh) FIT  -20.08 t-2.20 TEST  -26.77 t-3.68 ex3  -30.12 | m30 all  -26.51 (-0.77c/sh) FIT   -7.54 t-0.45 TEST  -18.97 t-1.22 ex3  -31.77 | settle all -101.37 (-2.93c/sh) FIT  -21.74 t-0.62 TEST  -79.63 t-2.19 ex3 -105.18 |
+T13 after 30 min           fills 1068 cost    2576 | m5 all  -89.88 (-1.59c/sh) FIT  -64.19 t-3.09 TEST  -25.69 t-1.61 ex3  -41.60 | m30 all  -54.83 (-0.97c/sh) FIT  -63.34 t-1.81 TEST   +8.51 t+0.32 ex3  -26.39 | settle all  +13.34 (+0.24c/sh) FIT   -4.08 t-0.07 TEST  +17.42 t+0.34 ex3  -40.99 |
+== edge-at-fill table (last print on the leg >=1 s before, minus our price), actual fills
+edge -3c fills  138 m5  -3.07c/sh settle  +1.19c/sh roc  +2.2%
+edge -2c fills   65 m5  -0.40c/sh settle  -8.55c/sh roc -17.1%
+edge -1c fills  119 m5  -0.31c/sh settle  +3.72c/sh roc  +8.3%
+edge +0c fills  366 m5  -1.73c/sh settle  -0.64c/sh roc  -1.4%
+edge +1c fills  394 m5  -0.65c/sh settle  -2.64c/sh roc  -5.9%
+edge +2c fills  245 m5  -1.96c/sh settle  +1.64c/sh roc  +3.5%
+edge +3c fills  176 m5  -1.62c/sh settle  -4.61c/sh roc  -9.6%
+edge +4c fills  100 m5  -1.68c/sh settle  +1.26c/sh roc  +2.7%
+edge +5c fills  193 m5  -1.76c/sh settle  -0.39c/sh roc  -0.9%
+
+##### python3 -I scripts/scan.py DATA
+cells 27
+cell                         fills  m5c/sh m30c/sh setc/sh | FIT ev m5$ t | TEST ev m5$ t | settle FIT$ TEST$ | pass
+clock:a pre                     62  -0.03  +1.52  +8.25 |   6   +0.25 +0.56 |  23   -0.34 -0.32 |  +17.81   +6.72 | 
+clock:b 0-15m                  319  -1.00  -0.27  -2.79 |  56  -10.36 -2.29 |  67   -5.87 -1.65 |  -17.76  -27.58 | 
+clock:c 15-45m                 641  -1.51  -0.46  -1.85 |  68  -19.29 -2.66 |  90  -30.32 -3.36 |   -6.32  -54.18 | 
+clock:d 45-90m                 532  -1.64  -2.40  -0.37 |  68  -31.41 -2.59 |  51  -13.30 -2.02 |   +6.58  -16.54 | 
+clock:e 90m+                   247  -1.84  +0.20  +1.04 |  44  -22.89 -1.29 |  16   -2.33 -0.16 |  -13.00  +27.27 | 
+hourUTC:00-06                  522  -1.54  -1.46  -2.66 |  34  -23.50 -2.11 |  43  -18.04 -2.52 |  -49.50  -22.22 | 
+hourUTC:06-12                  375  -1.87  -1.17  -0.46 |  21  -32.18 -2.08 |  28   -2.84 -0.22 |  -16.15   +7.46 | 
+hourUTC:12-18                  509  -0.87  -0.79  -0.64 |  49  -21.01 -2.40 |  37   -2.27 -0.54 |  +17.85  -35.05 | 
+hourUTC:18-24                  395  -1.75  +0.23  +1.00 |  46   -7.01 -1.22 |  47  -29.00 -3.43 |  +35.11  -14.49 | 
+price:a <0.30                  385  -0.38  -1.13  -3.47 |  75   -9.70 -0.95 |  56   +0.84 +0.13 |  -62.54  -17.36 | 
+price:b 0.30-0.50              598  -1.44  -1.14  -4.90 |  89  -24.16 -2.00 |  98  -16.57 -1.65 |  -56.26  -82.10 | 
+price:c 0.50-0.70              561  -2.11  -0.82  +3.75 |  76  -23.64 -2.16 |  94  -33.23 -2.95 |  +63.09  +38.01 | 
+price:d >=0.70                 257  -1.99  +0.18  +2.72 |  85  -26.20 -2.70 |  28   -3.19 -0.95 |  +43.04   -2.86 | 
+sport:cbb                      236  -1.17  +0.21  -1.11 |  11   -5.35 -2.80 |  24   -9.23 -1.95 |  +13.24  -27.04 | 
+sport:cs2                      191  +0.13  +1.56  +3.96 |   6   -1.98 -0.62 |  17   +3.14 +0.27 |  +26.02  +10.43 | 
+sport:dota2                    101  -1.85  -3.07  -3.12 |   4   -6.30 -1.08 |   4   -2.51 -1.78 |   -7.42   -7.45 | 
+sport:egy1                      78  -0.42  +0.86 +10.36 |   4   -1.82 -0.54 |   0   +0.00 +0.00 |  +44.51   +0.00 | 
+sport:itf                       86  -3.95  -2.01  -2.19 |   6  -14.62 -1.00 |  16   -2.51 -0.85 |  -10.52   +1.02 | 
+sport:nba                      286  -1.34  -0.60  +1.05 |   8  -14.62 -1.87 |  12   -5.40 -1.46 |   -2.93  +18.56 | 
+sport:ukr1                      79  -2.65  -5.78  -7.21 |   6  -11.66 -1.70 |   0   +0.00 +0.00 |  -31.69   +0.00 | 
+sport:val                       60  -0.48  -0.01  -3.30 |   1   +0.00 +0.00 |   7   -0.69 -0.42 |   +0.00   -9.93 | 
+type:moneyline                1232  -1.45  -0.58  +0.27 | 113  -58.94 -2.88 | 109  -32.66 -2.23 |   +6.31  +11.06 | 
+type:spreads                   275  -1.42  -2.07  -4.75 |  28  -12.21 -2.55 |  28   -9.09 -2.24 |   -6.78  -64.28 | 
+type:totals                    287  -1.28  -1.05  -1.75 |  26   -8.11 -1.19 |  33  -10.40 -2.03 |  -14.26  -11.09 | 
+vol:1 low<17328                566  -1.49  -1.96  -3.26 |  47  -31.66 -1.78 |  65  -12.80 -2.78 |  -39.55  -57.60 | 
+vol:2 mid                      638  -1.38  -0.14  -0.23 |  52  -16.92 -2.60 |  61  -28.73 -2.05 |  -26.49  +18.77 | 
+vol:3 high>=103209             597  -1.51  -0.49  +0.92 |  61  -35.13 -3.28 |  33  -10.62 -1.66 |  +53.36  -25.48 | 
+
+##### python3 -I scripts/allprints.py DATA
+cell                               prints   shares  notional$  m5 c/share  m5 % of notional  events
+all                                118582  47491780   23431124     +0.28        +0.57     281
+phase:in-game                      117175  46317901   22850099     +0.26        +0.53     281
+phase:pre-game                       1407   1173878     581025     +0.93        +1.88      78
+phase x sweep:in isolated          101204  39887204   19688985     +0.38        +0.76     281
+phase x sweep:in sweep              15971   6430697    3161114     -0.43        -0.88     241
+phase x sweep:pre isolated           1206    988032     490030     +0.66        +1.33      78
+phase x sweep:pre sweep               201    185847      90995     +2.36        +4.82      27
+size:a <$5                          40216    370904      98085     +0.14        +0.52     278
+size:b $5-25                        33681   1319989     413405     -0.02        -0.06     264
+size:c $25-200                      31737   5996006    2437478     -0.19        -0.46     249
+size:d >=$200                       12948  39804881   20482156     +0.36        +0.70     238
+sweep:isolated                     102410  40875236   20179014     +0.38        +0.77     281
+sweep:sweep                         16172   6616544    3252109     -0.36        -0.72     243
+ours all                             1801      9300                 -1.46
+ours not swept                       1297      6748                 -1.16
+ours swept through within 2 s         504      2552                 -2.26
+
+##### python3 -I scripts/byday.py DATA
+day   fills shares  m60c/sh m5c/sh | tape mark minus our price, 60 s before / 5 s before the fill (c/sh)
+12-08     7     38   -0.66  +4.39 |  +0.34  -0.06
+12-09    11     59   +0.54  +3.64 |  +1.92  -0.02
+12-10    12     61   -1.29  -5.28 |  +5.02  +1.95
+12-13   326   1808   -1.02  -1.10 |  +0.39  +0.39
+12-14   311   1739   -1.16  -1.36 |  +0.50  +0.26
+12-15     3     20   +0.25  +0.25 |  +0.25  -0.25
+12-16   187    982   -1.21  -1.63 |  -0.27  +0.12
+12-17   107    529   -2.55  -4.68 |  +2.49  +2.19
+12-18   115    568   -1.94  -1.54 |  +2.63  +2.56
+12-19   179    873   -0.64  +0.74 |  +0.48  +1.18
+12-20   331   1590   -1.47  -2.11 |  +2.70  +2.30
+12-21   207   1007   -0.91  -1.56 |  +3.06  +2.92
+ALL    1796   9275   -1.23  -1.46 |  +1.33  +1.25
+
+##### python3 -I scripts/prestart.py DATA   (after scripts/pullpre.py DATA)
+conditions with pre tape 383 truncated 0
+minutes to start : set     prints    shares  notional$ events | m5 c/sh  t(ev) | m30 c/sh | at-start c/sh | settle c/sh
+a -180..-60 : all            8824   8253442    4183446   235 |  -0.03  -0.23 |  +0.04 |  -0.05 | +10.05
+a -180..-60 : not through    7682   6127774    3109144   229 |  -0.10  -0.59 |  +0.07 |  +0.07 | +16.35
+a -180..-60 : through        1142   2125668    1074302   177 |  +0.16  +1.14 |  -0.04 |  -0.37 |  -8.10
+b -60..-30 : all             5138   4448959    2065738   223 |  -0.26  -0.65 |  -0.55 |  -0.48 |  +0.36
+b -60..-30 : not through     4314   3034993    1393562   210 |  -0.35  -0.88 |  -0.45 |  -0.34 |  +0.57
+b -60..-30 : through          824   1413966     672176   151 |  -0.08  -0.17 |  -0.78 |  -0.76 |  -0.11
+c -30..-10 : all             5899   8339398    4098074   220 |  +0.15  +1.13 |  -1.55 |  +0.14 | +11.29
+c -30..-10 : not through     4940   5577835    2659761   209 |  +0.09  +0.85 |  -1.34 |  +0.07 | +19.35
+c -30..-10 : through          959   2761563    1438313   156 |  +0.26  +0.97 |  -1.96 |  +0.29 |  -4.99
+d -10..0 : all               4676   7415733    3307759   224 |  +0.27  +1.32 |  +2.29 |  +0.13 |  +1.26
+d -10..0 : not through       3904   5287880    2358815   207 |  +0.15  +0.62 |  -0.03 |  +0.04 |  +4.08
+d -10..0 : through            772   2127853     948944   154 |  +0.56  +1.34 |  +8.06 |  +0.35 |  -5.74
+e in 0..30 : all            26022  11890975    6115351   274 |  -0.52  -1.03 |  -0.37 |    n/a |  +5.67
+e in 0..30 : not through    18759   7703825    3971370   257 |  -0.58  -1.33 |  -0.53 |    n/a |  +4.89
+e in 0..30 : through         7263   4187150    2143981   262 |  -0.42  -0.45 |  -0.08 |    n/a |  +7.10
+f in 30..90 : all           52672  22291822   10967079   269 |  +0.10  +0.25 |  +0.84 |    n/a |  +1.27
+f in 30..90 : not through   37116  14626195    7214222   263 |  +0.17  +0.36 |  +0.34 |    n/a |  -0.39
+f in 30..90 : through       15556   7665626    3752857   262 |  -0.03  -0.05 |  +1.80 |    n/a |  +4.44
+g in 90+ : all              57064  22821619   11424544   217 |  +0.42  +0.95 |  +1.91 |    n/a |  +1.46
+g in 90+ : not through      38176  13001870    6534174   210 |  -0.32  -0.56 |  +0.16 |    n/a |  -2.35
+g in 90+ : through          18888   9819749    4890370   205 |  +1.41  +1.51 |  +4.22 |    n/a |  +6.51
+
+##### python3 -I scripts/matched.py DATA   (T17)
+our fills with a 5-minute mark: 1801, mark5 -1.60 c a share
+ctl fills  ctl prints  ours c/sh  control c/sh  gap c/sh | gap per fill by event: FIT mean t n | TEST mean t n
+A    1748     108298     -1.64        -0.05     -1.59 |  -0.92 t-1.59 n138 |  -2.45 t-4.66 n122
+B    1697      54574     -1.70        -0.49     -1.20 |  -0.91 t-1.47 n135 |  -1.43 t-2.85 n117
+C     910       4073     -0.97        -0.65     -0.32 |  +0.28 t+0.45 n119 |  -1.12 t-1.63 n75
+
+##### python3 -I scripts/priorlevel.py DATA   (T18)
+cell                       fills | m5 c/sh  FIT usd  t     TEST usd  t    TEST ex3 | settle FIT  TEST  (actual -12.68 -64.31) | pass
+a prior at level: 0         1173 |  -1.50   -54.45 -2.98   -35.44 -2.68   -45.05 |   -38.47   -45.06 | fail
+a prior at level: 1-2        375 |  -0.71    -2.87 -0.27   -10.96 -1.63   -16.40 |    -8.08   -46.14 | fail
+a prior at level: 3+         253 |  -2.39   -26.39 -2.70    -5.74 -1.29    -9.57 |   +33.87   +26.88 | fail
+actual                      1801 |  -1.46   -83.70 -3.74   -52.15 -3.17   -65.88 |   -12.68   -64.31 | fail
+b new low                    492 |  -1.62   -25.02 -2.27   -15.18 -1.59   -21.56 |   +15.51   -49.86 | fail
+b no prior print             250 |  -1.73   -11.70 -2.04   -11.77 -3.54   -13.01 |    +3.92    -8.67 | fail
+b not new low               1059 |  -1.32   -46.99 -2.96   -25.19 -1.70   -40.13 |   -32.11    -5.78 | fail
+
+##### python3 -I scripts/deep.py DATA   (T20)
+T0 actual                  fills 1801 cost    4285 | m5 all -135.85 (-1.46c/sh) FIT  -83.70 t-3.74 TEST  -52.15 t-3.17 ex3  -65.88 | m30 all  -77.90 (-0.84c/sh) FIT  -69.43 t-1.81 TEST   -8.47 t-0.28 ex3  -40.75 | settle all  -76.98 (-0.83c/sh) FIT  -12.68 t-0.19 TEST  -64.31 t-1.23 ex3 -119.04 |
+T20 dist -5c optimistic    fills  373 cost     788 | m5 all  -73.37 (-4.11c/sh) FIT  -53.61 t-3.28 TEST  -19.76 t-2.23 ex3  -28.57 | m30 all  -49.65 (-2.78c/sh) FIT  -46.98 t-2.27 TEST   -2.68 t-0.16 ex3  -24.30 | settle all  -19.53 (-1.09c/sh) FIT  -51.99 t-1.46 TEST  +32.47 t+1.13 ex3   +1.77 |
+    events with a kept fill: FIT 61 TEST 65
+T20 dist -5c pessimistic   fills  333 cost     719 | m5 all  -72.90 (-4.45c/sh) FIT  -51.49 t-3.18 TEST  -21.41 t-2.45 ex3  -29.65 | m30 all  -57.23 (-3.49c/sh) FIT  -54.04 t-2.64 TEST   -3.19 t-0.19 ex3  -25.46 | settle all  -23.44 (-1.43c/sh) FIT  -51.45 t-1.66 TEST  +28.01 t+1.00 ex3   -2.69 |
+    events with a kept fill: FIT 57 TEST 63
+T20 dist -8c optimistic    fills  228 cost     453 | m5 all  -50.25 (-4.52c/sh) FIT  -37.61 t-2.77 TEST  -12.65 t-1.61 ex3  -20.05 | m30 all  -27.63 (-2.49c/sh) FIT  -28.53 t-1.53 TEST   +0.90 t+0.06 ex3  -19.70 | settle all  -44.51 (-4.01c/sh) FIT  -39.13 t-1.32 TEST   -5.38 t-0.27 ex3  -21.88 |
+    events with a kept fill: FIT 46 TEST 51
+T20 dist -8c pessimistic   fills  215 cost     439 | m5 all  -51.51 (-4.81c/sh) FIT  -37.58 t-2.75 TEST  -13.93 t-1.66 ex3  -21.44 | m30 all  -24.22 (-2.26c/sh) FIT  -24.55 t-1.26 TEST   +0.33 t+0.02 ex3  -20.27 | settle all  -40.44 (-3.78c/sh) FIT  -33.09 t-1.16 TEST   -7.35 t-0.38 ex3  -23.85 |
+    events with a kept fill: FIT 43 TEST 51
+T20 dist -12c optimistic   fills  131 cost     252 | m5 all  -26.54 (-4.12c/sh) FIT  -22.87 t-2.02 TEST   -3.67 t-0.58 ex3  -10.60 | m30 all   +0.86 (+0.13c/sh) FIT   -9.19 t-0.53 TEST  +10.05 t+0.72 ex3   -8.91 | settle all   -7.61 (-1.18c/sh) FIT  -10.96 t-0.47 TEST   +3.35 t+0.19 ex3  -14.25 |
+    events with a kept fill: FIT 33 TEST 37
+T20 dist -12c pessimistic  fills  116 cost     229 | m5 all  -31.15 (-5.39c/sh) FIT  -25.35 t-2.34 TEST   -5.80 t-0.99 ex3  -11.93 | m30 all   -0.76 (-0.13c/sh) FIT  -12.34 t-0.72 TEST  +11.58 t+0.89 ex3   -6.08 | settle all   -5.23 (-0.91c/sh) FIT  -14.39 t-0.62 TEST   +9.16 t+0.53 ex3   -8.24 |
+    events with a kept fill: FIT 32 TEST 31
+
+##### python3 -I scripts/rn1.py DATA   (T21, after scripts/pullrn1.py DATA)
+rows by class: {'non-trade REDEEM': 196, 'taker buy (on tape)': 373, 'maker buy': 3311, 'before window': 708}
+model fill price minus tape mark 5 s earlier: mean -0.95 c median -0.90 c n 3311
+model fill price minus our fill price, same leg within 10 min: mean +2.55 c median +0.00 c n 1142
+set                                  fills   shares | per share: m5  m30  settle c | per fill m5 c: all | FIT mean t n | TEST mean t n
+a all maker buys                      3311  1857399 |  -0.94  +1.32  +1.88 |  -0.49 |  +1.01 t+1.03 n75 |  -0.06 t-0.07 n40
+b within 10 min of ours, same leg     1142   772186 |  -2.63  +4.37  +8.51 |  -3.60 |  -0.04 t-0.04 n61 |  -0.25 t-0.26 n23
+ours, conditions the model traded      792          | per fill m5  -1.97 |  -0.87 t-1.35 n81 |  -4.33 t-4.52 n47
+set                                  score  | all usd | FIT mean usd/event t n | TEST mean usd/event t n
+a all maker buys                     m5     |  -17522.06 |   -216.14 t-1.05 n75 |    -32.80 t-0.65 n40
+a all maker buys                     m30    |  +24483.87 |   +401.27 t+0.84 n75 |   -140.28 t-1.26 n40
+a all maker buys                     settle |  +34945.71 |   +575.27 t+1.26 n75 |   -204.99 t-0.75 n40
+b within 10 min of ours, same leg    m5     |  -20306.50 |   -310.97 t-1.47 n61 |    -58.14 t-1.93 n23
+b within 10 min of ours, same leg    m30    |  +33721.91 |   +626.18 t+1.45 n61 |   -194.58 t-1.34 n23
+b within 10 min of ours, same leg    settle |  +65707.72 |  +1246.43 t+1.97 n61 |   -448.88 t-1.88 n23
+ours, conditions the model traded    m5     |     -75.22 |     -0.49 t-3.20 n81 |     -0.76 t-4.38 n47
+ours, conditions the model traded    m30    |     -11.95 |     +0.11 t+0.29 n81 |     -0.44 t-1.05 n47
+ours, conditions the model traded    settle |      -5.15 |     +0.27 t+0.59 n81 |     -0.58 t-0.79 n47
+
+##### python3 -I scripts/age.py DATA   (T22, after scripts/pullattempts.py DATA 2026-12-20T18:00:00Z 2026-12-21T18:22:00Z)
+# first pull kept one leg per placement and matched 114 of 345 fills; the pull was fixed to keep every quoted leg and rerun. This is the rerun, printed by the committed script.
+placements 11138 carrying 19454 quotes on 308 tokens; time to the next placement on the token: median 8.6 s, p25 3.1 s, p75 31.9 s
+fills in window 345, matched 343, unmatched 2; median age 22.0 s
+age              fills | m5 c/sh  m30 c/sh  settle c/sh | m5 per fill by event: mean t n
+a under 5 s         38 |  -1.68    -6.20      -7.13 |  -3.06 t-1.99 n22
+all in window      345 |  -1.67    -0.65      -1.34 |  -2.27 t-3.45 n67
+b 5-30 s           164 |  -2.26    -0.70      +1.12 |  -1.35 t-1.27 n44
+c 30-120 s         103 |  -0.69    -0.91      -3.39 |  -1.62 t-1.74 n43
+d over 120 s        38 |  -1.58    +5.19      -1.34 |  -1.61 t-1.21 n29
+z unmatched          2 |  -3.40   +11.72      +8.55 |  -3.42 t+0.00 n1
+
+##### python3 -I scripts/churn.py DATA   (post hoc, descriptive, not pre-registered)
+quotes 19454 on 308 tokens, 2026-12-20T18:00:00Z to 2026-12-21T18:22:00Z
+consecutive quotes on a token within 5 min: 18548; price change in cents (5 = 5 or more): {0: '42%', 1: '25%', 2: '22%', 3: '5%', 4: '3%', 5: '4%'}
+same price, earlier bid not filled: 7036 (38%)
+  earlier bid ended canceled/quote_replaced                same-price re-place  2736 of  6412 (43%), median gap 13.0 s
+  earlier bid ended None/None                              same-price re-place  1511 of  5201 (29%), median gap 1.6 s
+  earlier bid ended canceled/quote_session_stopped         same-price re-place  1338 of  2898 (46%), median gap 15.7 s
+  earlier bid ended canceled/quote_stale                   same-price re-place   963 of  2290 (42%), median gap 16.4 s
+  earlier bid ended error/authorize_denied                 same-price re-place   381 of   836 (46%), median gap 9.3 s
+  earlier bid ended canceled/quote_facts_blocked           same-price re-place    57 of   136 (42%), median gap 48.0 s
+  earlier bid ended error/unknown                          same-price re-place    42 of   129 (33%), median gap 3.3 s
+  earlier bid ended error/taker_refused                    same-price re-place     5 of    97 (5%), median gap 62.8 s
+
+##### python3 -I scripts/cause.py DATA   (post hoc, descriptive; after scripts/pullall.py DATA 2026-12-21T10:22:00Z 2026-12-21T18:22:00Z)
+# 'skipped/quoted' is a no-action frame (every wanted bid already rests), not a refusal.
+decisions 6395, 2026-12-21T10:22:00Z to 2026-12-21T18:22:00Z
+by decision: skipped/price_velocity_pause 1398 (22%), placed/quoted 1353 (21%), placed/inventory_cap 1292 (20%), skipped/spread_too_wide 922 (14%), skipped/quoted 554 (9%), skipped/extreme_odds 317 (5%), skipped/inventory_cap 224 (4%), skipped/missing_facts 155 (2%), skipped/below_floor 73 (1%)
+consecutive quotes on a token within 5 min: 3910; same price, earlier bid not filled: 1572 (40%)
+first refusal after the earlier bid: quoted 426 (27%), spread_too_wide 247 (16%), price_velocity_pause 235 (15%), below_floor 28 (2%), missing_facts 13 (1%), extreme_odds 6 (0%), filled_leg_pause 2 (0%)
+    543 (35%) nothing in between; earlier bid ended None
+    420 (27%) a refusal in between: quoted
+    194 (12%) a refusal in between: spread_too_wide
+    184 (12%) a refusal in between: price_velocity_pause
+     92 (6%) a refusal in between: price_velocity_pause+spread_too_wide
+     24 (2%) nothing in between; earlier bid ended unknown
+     23 (1%) a refusal in between: below_floor
+     18 (1%) nothing in between; earlier bid ended quote_replaced
+     17 (1%) nothing in between; earlier bid ended authorize_denied
+     11 (1%) a refusal in between: extreme_odds+price_velocity_pause
+      7 (0%) a refusal in between: missing_facts
+      5 (0%) nothing in between; earlier bid ended quote_stale
+
+##### python3 -I scripts/queuesim.py CAPTURES cwbb-port-nmx,cbb-nfl-txam   (T19, the one read, taken 2026-12-21T19:40Z)
+game cbb-applst-grmbst-2026-12-21     events  162417 fills {'F': 15, 'B': 6, 'M': 9, 'MC': 0}
+game cbb-applst-grmbst-2026-12-21     events   44524 fills {'F': 7, 'B': 3, 'M': 5, 'MC': 0}
+game cs2-buster-shad-2026-12-21       events  171894 fills {'F': 21, 'B': 19, 'M': 21, 'MC': 0}
+game cs2-buster-shad-2026-12-21       events   47774 fills {'F': 12, 'B': 10, 'M': 10, 'MC': 1}
+game cwbb-del-buck-2026-12-21         events   46862 fills {'F': 5, 'B': 3, 'M': 4, 'MC': 0}
+game cwbb-flgc-abchr-2026-12-21       events   43158 fills {'F': 4, 'B': 2, 'M': 2, 'MC': 0}
+game cwbb-winth-ecar-2026-12-21       events   16235 fills {'F': 0, 'B': 0, 'M': 0, 'MC': 0}
+game dota2-spirit1-ic-2026-12-21      events   91522 fills {'F': 9, 'B': 4, 'M': 4, 'MC': 0}
+game dota2-spirit1-ic-2026-12-21      events   50402 fills {'F': 6, 'B': 3, 'M': 4, 'MC': 0}
+game dota2-synaps-lynx-2026-12-21     events    5308 fills {'F': 4, 'B': 2, 'M': 2, 'MC': 0}
+game nhl-wsh-tor-2026-12-21           events  130757 fills {'F': 27, 'B': 5, 'M': 5, 'MC': 0}
+game nhl-wsh-tor-2026-12-21           events   43531 fills {'F': 52, 'B': 6, 'M': 11, 'MC': 1}
+
+arm entries fills rate | m60 c/sh n | m300 c/sh n | by event m60: mean t n
+F     1276   162 12.7% |  -0.58  157 |  -1.16  124 |  -0.61 t-1.15 n7
+B     1243    63  5.1% |  -2.04   60 |  -4.06   45 |  -1.34 t-1.53 n7
+M     1245    77  6.2% |  -1.34   74 |  -3.16   55 |  -0.61 t-1.01 n7
+MC    1688     2  0.1% |  +1.00    2 |  +2.50    2 |  +1.00 t+2.00 n2
+F - B at 60 s by event: mean +0.73 c t +1.75 n 7
+F - M at 60 s by event: mean -0.00 c t -0.00 n 7
+MC - M at 60 s by event: mean +2.03 c t +1.12 n 2
+
+##### python3 -I scripts/calib.py CAPTURES   (T19 calibration)
+production fills since the captures began: 2; in a captured leg: 1
+19:00:17 cwbb-del-buck-2026-12-21           price 0.370 | 1 s before: best bid 0.35 best ask 0.37 | size at our price None | size at better bids 0 | levels above ours 0
+
+##### pull logs (last line each script printed when the data was pulled, 2026-12-21)
+pullrn1.py: conditions 393 with rows 190 rows 4665 bad 0 18:56:43
+pullattempts.py (rerun, every quoted leg): pages 56 placed rows 19454
+pullall.py: pages 32 rows 6395
