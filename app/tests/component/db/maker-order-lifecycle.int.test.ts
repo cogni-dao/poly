@@ -58,7 +58,8 @@ const ACCOUNT_A = randomUUID();
 const ACCOUNT_B = randomUUID();
 const CONDITION = hex64();
 const ALGO = "poly.market-maker.two-sided";
-const OTHER_ALGO = "poly.copy-trade.mirror";
+const OTHER_ALGO = "poly.copy-mirror.position-gap";
+const sha = (n: string) => `sha256:${n.repeat(64).slice(0, 64)}`;
 const tag = randomUUID().slice(0, 8);
 const TOKEN_ID = `7132104567925221259462638553270691275033272857194253228963137931${Date.now()}`;
 const TIED_AT = new Date(NOW - 30 * MINUTE);
@@ -100,11 +101,14 @@ async function seedRow(args: {
 			observedAt: args.observedAt,
 			clientOrderId,
 			orderId,
-			status: "open",
+			status: orderId === null ? "pending" : "open",
 			mode: args.mode ?? "live",
 			algorithmId: args.algorithm ?? ALGO,
-			algorithmVersionId: `${args.algorithm ?? ALGO}@${tag}`,
-			configHash: `decision-${tag}`,
+			algorithmVersionId: sha("a"),
+			configHash: sha("b"),
+			inputSnapshotId: sha("c"),
+			assignmentId: randomUUID(),
+			correlationId: randomUUID(),
 			shares: args.shares ?? null,
 			attributes: {
 				size_usdc: args.sizeUsdc ?? 5,
@@ -246,8 +250,8 @@ describe("poly maker order lifecycle (real PostgreSQL)", () => {
 		expect(withFill?.side).toBe("BUY");
 		expect(withFill?.placement).toBe("limit");
 		expect(withFill?.quote_level).toBe(2);
-		expect(withFill?.decision_config_hash).toBe(`decision-${tag}`);
-		expect(withFill?.algorithm_version_id).toBe(`${ALGO}@${tag}`);
+		expect(withFill?.decision_config_hash).toBe(sha("b"));
+		expect(withFill?.algorithm_version_id).toBe(sha("a"));
 		const unfilled = result.data.orders.find(
 			(o) => o.ledger_filled_shares === null,
 		);
