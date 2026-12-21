@@ -20,7 +20,10 @@
  *     by authenticated CLOB trade receipts (`fee_provenance_source = 'clob_associated_trades'`
  *     and `venue_fill_role = 'maker'`, without contradiction) is a maker fill (fee =
  *     recorded or 0); any other fill needs a recorded fee above 0; anything else is
- *     unknown. Paper post-only rows prove nothing: the sidecar can fill as taker.
+ *     unknown. A paper fill stamped `post_only = true` with a recorded fee (0 or more) is also a
+ *     maker fill (bug.5237): the hosted engine rejects a post-only order that would cross. A paper
+ *     fill with no fee, or with fee 0 and no stamp, is unknown. Paper maker rebates count as 0
+ *     until bug.5232.
  *   - UNKNOWN_IS_NULL: an unknown fee, fill size or a net-short token makes
  *     `net_pnl_usdc` null, never 0. Unrealized marks are not computed.
  * Side-effects: none
@@ -82,7 +85,7 @@ export const PolyAlgorithmNetPnlSettledSchema = z.object({
 	fees_usdc: usd,
 	/** settlement + sell proceeds − buy cost − fees; null when any unknown count is above 0 or no market counts. */
 	net_pnl_usdc: usd.nullable(),
-	/** Live maker fills proven by placement `post_only` or CLOB trade maker provenance. */
+	/** Maker fills proven by placement `post_only`, CLOB trade maker provenance, or (paper) a stamped post-only fill with a recorded fee. */
 	maker_fills: count,
 	recorded_fee_fills: count,
 	unknown_fee_fills: count,

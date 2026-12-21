@@ -11,8 +11,9 @@
  *   - NOTHING_MORE: only the control revision, desired flag and policy, the policy hash, the
  *     version, and the settled subset leave the node. No account id, lineage, activity, slate,
  *     build or epoch.
- *   - HOUR_WINDOW: the settled window is `[H − 7d, H)` for the start H of the current UTC hour,
- *     so every reader in one hour gets one window and the aggregate is read once per hour.
+ *   - HOUR_WINDOW: the settled window is `[H − W, H)` for the start H of the current UTC hour and
+ *     W `7d` (default) or `24h` (bug.5237), so every reader in one hour gets one window per W and
+ *     the aggregate is read once per hour per W.
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/production-twin
  * @public
@@ -20,6 +21,7 @@
 
 import type {
 	PolyAccountAlgorithmNetPnlResponse,
+	PolyMakerStampWindow,
 	PolyMakerTwinSettled,
 	PolyMakerTwinSource,
 } from "@cogni/poly-node-contracts";
@@ -34,17 +36,32 @@ import {
 export const TWIN_SETTLED_WINDOW_DAYS = 7;
 const HOUR_MS = 3_600_000;
 
-export function twinSettledWindow(nowMs: number): {
+const WINDOW_HOURS: Readonly<Record<PolyMakerStampWindow, number>> = {
+	"24h": 24,
+	"7d": TWIN_SETTLED_WINDOW_DAYS * 24,
+};
+
+/** `[H − W, H)` for the start H of the current UTC hour; `W` defaults to 7 days. */
+export function twinSettledWindow(
+	nowMs: number,
+	window: PolyMakerStampWindow = "7d",
+): {
 	startMs: number;
 	endMs: number;
 } {
 	const endMs = Math.floor(nowMs / HOUR_MS) * HOUR_MS;
-	return { startMs: endMs - TWIN_SETTLED_WINDOW_DAYS * 24 * HOUR_MS, endMs };
+	return { startMs: endMs - WINDOW_HOURS[window] * HOUR_MS, endMs };
 }
 
-/** The settled subset the stamp publishes. */
+const usd = (value: number): number => Math.round(value * 1e6) / 1e6;
+
+/**
+ * The settled subset the stamp publishes. `perMarket` (bug.5237) adds the two ratios of the same
+ * aggregate; only a reader that asked for a window gets them.
+ */
 export function twinSettledOf(
 	a: PolyAccountAlgorithmNetPnlResponse,
+	options: { readonly perMarket?: boolean } = {},
 ): PolyMakerTwinSettled {
 	const s = a.settled;
 	return {
@@ -61,6 +78,15 @@ export function twinSettledOf(
 		unknown_fee_fills: s.unknown_fee_fills,
 		net_short_tokens: s.net_short_tokens,
 		outcome_conflicts: s.outcome_conflicts,
+		...(options.perMarket
+			? {
+					net_pnl_per_market_usdc:
+						s.markets > 0 && s.net_pnl_usdc !== null
+							? usd(s.net_pnl_usdc / s.markets)
+							: null,
+					fills_per_market: s.markets > 0 ? usd(s.fills / s.markets) : null,
+				}
+			: {}),
 	};
 }
 

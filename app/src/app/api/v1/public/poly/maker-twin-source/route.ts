@@ -5,7 +5,7 @@
  * Module: `@app/api/v1/public/poly/maker-twin-source/route`
  * Purpose: Public GET of this environment's `poly.maker.twin-source.v1` stamp: the named source
  *   maker's control revision and policy, policy hash, runtime-confirmed version key, and (with
- *   `?settled=1`) its settled 7-day net P&L subset (task.1791071152, hub atom `production-twin`).
+ *   `?settled=1`) its settled net P&L subset (7-day window, or 24 h with `?window=24h`, bug.5237) (task.1791071152, hub atom `production-twin`).
  * Scope: Transport only. The service reads through the capability plane as `node-ai`.
  * Invariants:
  *   - OWNER_PUBLISHED_EXCEPTION: a fixed-shape body the source owner approved; no account,
@@ -19,7 +19,10 @@
  * @public
  */
 
-import { polyMakerArmStampOperation } from "@cogni/poly-node-contracts";
+import {
+	PolyMakerStampWindowSchema,
+	polyMakerArmStampOperation,
+} from "@cogni/poly-node-contracts";
 import { NextResponse } from "next/server";
 import { wrapPublicRoute } from "@/bootstrap/http";
 import { getArmStampService, getTwinSourceService } from "@/bootstrap/twin";
@@ -41,9 +44,20 @@ export const GET = wrapPublicRoute(
 		if (arm !== null && !polyMakerArmStampOperation.input.safeParse({ arm }).success) {
 			return NextResponse.json({ error: "not_found" }, { status: 404 });
 		}
+		// bug.5237: `?window=24h|7d`. Absent keeps the old 7-day body; anything else is a 400.
+		const windowParam = params.get("window");
+		const windowResult =
+			windowParam === null
+				? undefined
+				: PolyMakerStampWindowSchema.safeParse(windowParam);
+		if (windowResult && !windowResult.success)
+			return NextResponse.json({ error: "invalid_window" }, { status: 400 });
 		const service = arm === null ? getTwinSourceService() : getArmStampService(arm);
 		if (!service) return NextResponse.json({ error: "not_found" }, { status: 404 });
-		const result = await service({ settled });
+		const result = await service({
+			settled,
+			...(windowResult?.success ? { window: windowResult.data } : {}),
+		});
 		ctx.log.info(
 			{
 				event: EVENT_NAMES.POLY_MAKER_TWIN_SOURCE_COMPLETE,
@@ -51,6 +65,7 @@ export const GET = wrapPublicRoute(
 				reason: result.status === "unavailable" ? result.reason : null,
 				settled,
 				arm,
+				window: windowResult?.success ? windowResult.data : null,
 			},
 			"twin source stamp",
 		);

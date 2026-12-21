@@ -133,6 +133,127 @@ describe("arm stamp service", () => {
 	});
 });
 
+describe("24 h window (bug.5237)", () => {
+	const reads: Array<{ windowStart: string; windowEnd: string }> = [];
+	const withAggregate = (
+		over: Partial<PolyAccountAlgorithmNetPnlResponse["settled"]> = {},
+	) =>
+		createTwinSourceService({
+			sourceAccountId: ACCOUNT,
+			armAlias: "rank1217-i5",
+			readSide: async () => ({ status: "ok", side: makerSideOf(row, "paper") }),
+			readNetPnl: async (req) => {
+				reads.push({ windowStart: req.windowStart, windowEnd: req.windowEnd });
+				const a = aggregate();
+				return {
+					status: "ok",
+					aggregate: { ...a, settled: { ...a.settled, ...over } },
+				};
+			},
+			now: () => T + 5 * 60_000,
+		});
+
+	it("reads [H - 24 h, H) and adds net and fills per settled market", async () => {
+		reads.length = 0;
+		const r = await withAggregate()({ settled: true, window: "24h" });
+		expect(r.status).toBe("ok");
+		if (r.status !== "ok") return;
+		const body = PolyMakerArmStampSchema.parse(r.body);
+		expect(reads).toEqual([
+			{
+				windowStart: new Date(T - 24 * 3_600_000).toISOString(),
+				windowEnd: new Date(T).toISOString(),
+			},
+		]);
+		// settledZero: net -2.5 over 3 markets, 12 fills.
+		expect(body.settled?.net_pnl_per_market_usdc).toBe(-0.833333);
+		expect(body.settled?.fills_per_market).toBe(4);
+		expect(body.settled?.outcomes_as_of).not.toBeNull();
+	});
+
+	it("keeps the old body shape when no window is asked for", async () => {
+		const r = await withAggregate()({ settled: true });
+		const settled = r.status === "ok" ? r.body.settled : null;
+		expect(settled && "net_pnl_per_market_usdc" in settled).toBe(false);
+		expect(settled && "fills_per_market" in settled).toBe(false);
+	});
+
+	it("is null, never zero, with no settled market or an unknown net", async () => {
+		const none = await withAggregate({ markets: 0, fills: 0, net_pnl_usdc: null })({
+			settled: true,
+			window: "24h",
+		});
+		expect(none.status === "ok" && none.body.settled).toMatchObject({
+			net_pnl_per_market_usdc: null,
+			fills_per_market: null,
+		});
+		const unknown = await withAggregate({ net_pnl_usdc: null, unknown_fee_fills: 2 })({
+			settled: true,
+			window: "24h",
+		});
+		expect(unknown.status === "ok" && unknown.body.settled).toMatchObject({
+			net_pnl_usdc: null,
+			net_pnl_per_market_usdc: null,
+			fills_per_market: 4,
+		});
+	});
+
+	it("caches each window length apart, with one read each", async () => {
+		reads.length = 0;
+		const svc = withAggregate();
+		await svc({ settled: true, window: "24h" });
+		await svc({ settled: true, window: "24h" });
+		const unasked = await svc({ settled: true });
+		const asked7d = await svc({ settled: true, window: "7d" });
+		expect(unasked.status === "ok" && "fills_per_market" in (unasked.body.settled ?? {})).toBe(false);
+		expect(asked7d.status === "ok" && asked7d.body.settled?.fills_per_market).toBe(4);
+		expect(reads.map((r) => Date.parse(r.windowEnd) - Date.parse(r.windowStart))).toEqual([
+			24 * 3_600_000,
+			7 * 24 * 3_600_000,
+		]);
+	});
+});
+
+describe("concurrent window reads (bug.5237)", () => {
+	it("returns each window its own span while the other read is in flight", async () => {
+		let release: (() => void) | null = null;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const spans: number[] = [];
+		const svc = createTwinSourceService({
+			sourceAccountId: ACCOUNT,
+			armAlias: "rank1217-i5",
+			readSide: async () => ({ status: "ok", side: makerSideOf(row, "paper") }),
+			readNetPnl: async (req) => {
+				await gate;
+				const span = Date.parse(req.windowEnd) - Date.parse(req.windowStart);
+				spans.push(span);
+				const a = aggregate();
+				return {
+					status: "ok",
+					aggregate: { ...a, window_start: req.windowStart, window_end: req.windowEnd },
+				};
+			},
+			now: () => T + 5 * 60_000,
+		});
+		const both = Promise.all([
+			svc({ settled: true, window: "24h" }),
+			svc({ settled: true, window: "7d" }),
+		]);
+		release?.();
+		const [day, week] = await both;
+		const span = (r: typeof day) =>
+			r.status === "ok" && r.body.settled
+				? Date.parse(r.body.settled.window_end) -
+					Date.parse(r.body.settled.window_start)
+				: null;
+		expect(span(day)).toBe(24 * 3_600_000);
+		expect(span(week)).toBe(7 * 24 * 3_600_000);
+		expect(spans.sort((a, b) => a - b)).toEqual([24 * 3_600_000, 7 * 24 * 3_600_000]);
+	});
+});
+
 describe("arm bindings", () => {
 	it("names the six preview arms and the candidate-a proof arm", () => {
 		expect(armAliasesFor("preview")).toEqual([
