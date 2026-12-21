@@ -99,3 +99,15 @@ The smoke test showed that the unit share (markets with a print in a state ÷ ma
 - **Class.** A state with `ℓ ≤ 0` (an unlocked leg earns money on average) is classed **directional**, not lock-driven: its `S > 0` comes from the settlement drift of the held leg, not from the lock. A directional state may pass the formal rules but cannot support a lock gate; it is reported as a separate finding (a held-leg drift) and routed to its own item.
 
 The smoke test numbers are not used anywhere and are discarded.
+
+## Analysis code frozen for the holdout (2026-12-21, after the fit run, before any holdout data exists)
+
+The fit run used these scripts unchanged at git commit `3370ff5ac` (`scripts/`). The holdout pull and run must use the same bytes; any edit voids the holdout. sha256 prefixes:
+
+- `common.py` sha256 2d69231ae83130c2
+- `universe.py` sha256 8d03b07f9055ae01
+- `tapes.py` sha256 db7abe156fa6a465
+- `units.py` sha256 d97e099e3d840caa
+- `report.py` sha256 32d08584e505c0db
+
+Fit result carried forward (`fit-results.txt`, `fit-gate.json`): the fit gate passed four states at N = 10: `B0`, `A0&B0`, `B0&D0`, `B0&D1`. So `N_h = 4` and the holdout pass level is `α = 0.05 / 4 = 0.0125`. `B0`, `B0&D0` and `B0&D1` are classed directional (`ℓ ≤ 0`). Holdout window: games starting 2026-12-21 09:00Z to 12-22 09:00Z; pull no earlier than 12-22 21:00Z.
