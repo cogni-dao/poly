@@ -1491,6 +1491,10 @@ export function startMakerControlRuntime(deps: {
 		revision(account: string) {
 			return fence.revision(account);
 		},
+		/** True when a fresh control read shows this account Off at exactly `revision`. */
+		isOff(account: string, revision: number): boolean {
+			return fence.isOff(account, revision);
+		},
 		capture(account: string): (() => boolean) | null {
 			const rev = fence.revision(account);
 			if (

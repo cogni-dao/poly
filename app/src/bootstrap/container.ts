@@ -3401,6 +3401,8 @@ function createContainer(): Container {
 								scope,
 								buildSha: revision,
 								revision: () => controlRuntime.revision(billingAccountId),
+								disabled: (revision) =>
+									controlRuntime.isOff(billingAccountId, revision),
 								write: makerEntryWriter(serviceDb, scope),
 							},
 							lane: { ...resolvedLane, createdByUserId },
