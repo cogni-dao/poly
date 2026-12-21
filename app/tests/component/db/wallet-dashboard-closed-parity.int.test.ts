@@ -522,6 +522,99 @@ describe("current quantity authority and whole-position cost", () => {
       await db.delete(polyTraderWallets).where(eq(polyTraderWallets.id, wallet.id));
     }
   });
+
+  it("prices a resolved 50-50 split winner at its 0.5 payout and a NULL-payout winner at 1 (bug.5088)", async () => {
+    const db = getSeedDb();
+    const address = `0x${"e7".repeat(20)}`;
+    const conditionId = `0x${"e7".repeat(32)}`;
+    const [wallet] = await db
+      .insert(polyTraderWallets)
+      .values({ walletAddress: address, kind: "cogni_wallet", label: "split-payout" })
+      .returning();
+    if (!wallet) throw new Error("wallet seed failed");
+    const observed = new Date("2026-10-12T11:59:00Z");
+    try {
+      await db.insert(polyTraderIngestionCursors).values({
+        traderWalletId: wallet.id,
+        source: "data-api-positions",
+        status: "ok",
+        lastSuccessAt: observed,
+      });
+      await db.insert(polyTraderCurrentPositions).values(
+        [
+          ["201", "5", "0.5", "split"],
+          ["202", "10", "1", "plain"],
+        ].map(([tokenId, value, curPrice, hash]) => ({
+          traderWalletId: wallet.id,
+          conditionId,
+          tokenId: tokenId as string,
+          shares: "10",
+          costBasisUsdc: "4",
+          currentValueUsdc: value as string,
+          avgPrice: "0.4",
+          active: false,
+          contentHash: `split-payout-${hash}`,
+          lastObservedAt: observed,
+          raw: { redeemable: true, curPrice: Number(curPrice) },
+        })),
+      );
+      await db.insert(polyTraderFills).values(
+        ["201", "202"].map((tokenId) => ({
+          traderWalletId: wallet.id,
+          source: "data-api",
+          nativeId: `split-payout-${tokenId}`,
+          conditionId,
+          tokenId,
+          side: "BUY",
+          shares: "10",
+          sizeUsdc: "4",
+          price: "0.4",
+          observedAt: new Date("2026-10-12T10:00:00Z"),
+        })),
+      );
+      await db.insert(polyMarketOutcomes).values([
+        {
+          // Chain writer: a 50-50 split is a winner row with payout 0.5.
+          conditionId,
+          tokenId: "201",
+          outcome: "winner",
+          payout: "0.5",
+          resolvedAt: new Date("2026-10-12T11:00:00Z"),
+          updatedAt: new Date("2026-10-12T11:01:00Z"),
+        },
+        {
+          // CLOB writer: a winner with no recorded payout.
+          conditionId,
+          tokenId: "202",
+          outcome: "winner",
+          payout: null,
+          resolvedAt: new Date("2026-10-12T11:00:00Z"),
+          updatedAt: new Date("2026-10-12T11:01:00Z"),
+        },
+      ]);
+      const res = await readEconomicPositionProjection({
+        db,
+        billingAccountId: "no-execution-lineage",
+        walletAddress: address,
+        connectionKind: "privy_live",
+        capturedAt: CAPTURED,
+        interval: "ALL",
+      });
+      expect(res.closedPositions.find((row) => row.asset === "201")).toMatchObject(
+        { status: "redeemable", currentPrice: 0.5 },
+      );
+      expect(res.closedPositions.find((row) => row.asset === "202")).toMatchObject(
+        { status: "redeemable", currentPrice: 1 },
+      );
+    } finally {
+      await db
+        .delete(polyMarketOutcomes)
+        .where(eq(polyMarketOutcomes.conditionId, conditionId));
+      await db
+        .delete(polyTraderWallets)
+        .where(eq(polyTraderWallets.id, wallet.id));
+    }
+  });
 });
 
 describe("paper lifetime economics from complete ledger projection", () => {

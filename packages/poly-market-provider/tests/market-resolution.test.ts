@@ -12,7 +12,10 @@
 
 import { describe, expect, it } from "vitest";
 
-import { uniqueWinnerTokenId } from "../src/analysis/market-resolution.js";
+import {
+	effectivePayout,
+	uniqueWinnerTokenId,
+} from "../src/analysis/market-resolution.js";
 
 const token = (token_id: string, winner: boolean) => ({ token_id, winner });
 
@@ -37,5 +40,36 @@ describe("uniqueWinnerTokenId", () => {
 
 	it("is null when there are no tokens", () => {
 		expect(uniqueWinnerTokenId({ tokens: [] })).toBeNull();
+	});
+});
+
+describe("effectivePayout", () => {
+	it("keeps a recorded payout: a 0.5 split pays 0.5 on a winner, a loser or an unknown row", () => {
+		expect(effectivePayout("winner", "0.5")).toBe(0.5);
+		expect(effectivePayout("loser", 0.5)).toBe(0.5);
+		expect(effectivePayout("unknown", "0.5")).toBe(0.5);
+	});
+
+	it("falls back to winner 1 and loser 0 when no payout is recorded", () => {
+		expect(effectivePayout("winner", null)).toBe(1);
+		expect(effectivePayout("winner", undefined)).toBe(1);
+		expect(effectivePayout("loser", null)).toBe(0);
+	});
+
+	it("is null for an unknown or missing outcome without a payout", () => {
+		expect(effectivePayout("unknown", null)).toBeNull();
+		expect(effectivePayout(null, null)).toBeNull();
+		expect(effectivePayout(undefined, undefined)).toBeNull();
+	});
+
+	it('treats "" and NaN as absent, never as zero', () => {
+		expect(effectivePayout("winner", "")).toBe(1);
+		expect(effectivePayout("winner", Number.NaN)).toBe(1);
+		expect(effectivePayout("winner", "not-a-number")).toBe(1);
+	});
+
+	it("keeps a recorded 0 on a winner at 0", () => {
+		expect(effectivePayout("winner", "0")).toBe(0);
+		expect(effectivePayout("winner", 0)).toBe(0);
 	});
 });

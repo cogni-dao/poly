@@ -35,10 +35,12 @@ import type {
   PolymarketUserTrade,
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import {
+  effectivePayout,
   type MarketResolutionInput,
   mapExecutionPositions,
   type OrderFlowTrade,
   summariseOrderFlow,
+  tokenPayoutPerShare,
 } from "@cogni/poly-market-provider/analysis";
 import type {
   PolyWalletExecutionOutput,
@@ -880,7 +882,7 @@ export function composeSnapshotFromAggregates(input: {
     const tokenInfo = m?.tokens.find((x) => x.token_id === p.tokenId);
     if (m?.closed && tokenInfo) {
       const held = p.buyShares - p.sellShares;
-      const payout = held > 0 && tokenInfo.winner ? held : 0;
+      const payout = held > 0 ? held * tokenPayoutPerShare(tokenInfo) : 0;
       const pnl = p.sellUsdc + payout - p.buyUsdc;
       const duration = p.firstBuyTs >= 0 ? p.lastTs - p.firstBuyTs : 0;
       resolved.push({ pnl, won: pnl > 0.5, durationSec: duration });
@@ -962,7 +964,7 @@ export function composeSnapshotFromAggregates(input: {
  * carry a non-`unknown` outcome. Conditions absent from the table do not appear
  * in the returned map — downstream math then treats them as open/unresolved.
  */
-async function readResolutionsForConditions(
+export async function readResolutionsForConditions(
   db: Db,
   conditionIds: ReadonlyArray<string>
 ): Promise<Map<string, MarketResolutionInput>> {
@@ -974,6 +976,7 @@ async function readResolutionsForConditions(
       conditionId: polyMarketOutcomes.conditionId,
       tokenId: polyMarketOutcomes.tokenId,
       outcome: polyMarketOutcomes.outcome,
+      payout: polyMarketOutcomes.payout,
     })
     .from(polyMarketOutcomes)
     .where(
@@ -982,11 +985,17 @@ async function readResolutionsForConditions(
     conditionId: string;
     tokenId: string;
     outcome: string;
+    payout: string | number | null;
   }>;
 
   const grouped = new Map<
     string,
-    Array<{ token_id: string; winner: boolean; resolved: boolean }>
+    Array<{
+      token_id: string;
+      winner: boolean;
+      resolved: boolean;
+      payout: number | undefined;
+    }>
   >();
   for (const row of rows) {
     const list = grouped.get(row.conditionId) ?? [];
@@ -994,6 +1003,8 @@ async function readResolutionsForConditions(
       token_id: row.tokenId,
       winner: row.outcome === "winner",
       resolved: row.outcome !== "unknown",
+      // The row's effective payout (bug.5088): a recorded 50-50 split pays 0.5.
+      payout: effectivePayout(row.outcome, row.payout) ?? undefined,
     });
     grouped.set(row.conditionId, list);
   }
@@ -1002,7 +1013,11 @@ async function readResolutionsForConditions(
     const closed = tokens.length > 0 && tokens.every((t) => t.resolved);
     out.set(cid, {
       closed,
-      tokens: tokens.map((t) => ({ token_id: t.token_id, winner: t.winner })),
+      tokens: tokens.map((t) => ({
+        token_id: t.token_id,
+        winner: t.winner,
+        payout: t.payout,
+      })),
     });
   }
   return out;

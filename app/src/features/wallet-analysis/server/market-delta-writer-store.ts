@@ -44,6 +44,7 @@ import {
 	polyMarketResolutions,
 	polyPublicPositionLegs,
 } from "@cogni/db-schema/market-delta";
+import { effectivePayout } from "@cogni/poly-market-provider/analysis";
 import { and, eq, isNull, type SQL, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
@@ -1011,13 +1012,10 @@ export function createDrizzleMarketDeltaStore(deps: {
 					),
 				);
 				for (const r of rows) {
-					const explicit = toNumberOrNull(r.payout);
 					out.push({
 						conditionId: r.condition_id,
 						tokenId: r.token_id,
-						payout:
-							explicit ??
-							(r.outcome === "winner" ? 1 : r.outcome === "loser" ? 0 : null),
+						payout: effectivePayout(r.outcome, r.payout),
 					});
 				}
 			}

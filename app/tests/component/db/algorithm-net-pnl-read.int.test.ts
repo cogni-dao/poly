@@ -52,6 +52,7 @@ import {
 } from "@/features/capability-plane";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import { algorithmNetPnlSelect } from "@/features/wallet-analysis/server/algorithm-net-pnl-read";
+import { effectivePayoutSql } from "@/shared/db/market-outcome-payout";
 import {
 	feeProvenanceRetryReadySql,
 	missingLiveFillFeeProvenance,
@@ -1052,6 +1053,47 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 			fill_deterministic: true,
 			outcome_deterministic: true,
 		});
+	});
+
+	it("effectivePayoutSql is the calculator's own payout rule and prices the seeded terminal rows (bug.5088)", async () => {
+		// Same text: the calculator keeps its inline copy (it is the goal KPI), so the
+		// shared fragment must render exactly that expression.
+		const fragment = new PgDialect().sqlToQuery(effectivePayoutSql("o")).sql;
+		const calculatorSource = readFileSync(
+			fileURLToPath(
+				new URL(
+					"../../../src/features/wallet-analysis/server/algorithm-net-pnl-read.ts",
+					import.meta.url,
+				),
+			),
+			"utf8",
+		);
+		expect(calculatorSource).toContain(`${fragment} AS payout`);
+		// Terminal rows this file seeds, which the settlement scenario above prices:
+		// a NULL-payout winner is 1, a NULL-payout loser 0, a recorded 0.5 void stays 0.5.
+		// (An `unknown` row never reaches settlement: the calculator counts a token
+		// settled only when every row is winner or loser; the unknown case is pinned
+		// by effective-payout.int.test.ts.)
+		const result = await getSeedDb().execute(sql`
+			SELECT o.condition_id, o.token_id, ${effectivePayoutSql("o")} AS effective
+			FROM poly_market_outcomes o
+			WHERE o.condition_id IN (${condition(1)}, ${condition(7)})
+		`);
+		const rows = (Array.isArray(result) ? result : result.rows) as Array<{
+			condition_id: string;
+			token_id: string;
+			effective: string;
+		}>;
+		const effective = new Map(
+			rows.map((row) => [
+				`${row.condition_id}:${row.token_id}`,
+				Number(row.effective),
+			]),
+		);
+		expect(effective.get(`${condition(1)}:${token(1, 1)}`)).toBe(1);
+		expect(effective.get(`${condition(1)}:${token(1, 2)}`)).toBe(0);
+		expect(effective.get(`${condition(7)}:${token(7, 1)}`)).toBe(0.5);
+		expect(effective.get(`${condition(7)}:${token(7, 2)}`)).toBe(0.5);
 	});
 
 	it("keeps outcome upserts and resolution transitions intact", async () => {

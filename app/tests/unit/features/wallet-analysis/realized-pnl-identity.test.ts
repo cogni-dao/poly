@@ -32,6 +32,7 @@ function fakeDb(rowCondition: string, walletIds = [WALLET_ID]) {
           net_shares: "2",
           current_value_usdc: "0",
           market_outcome: "winner",
+          market_payout: "1",
         },
       ];
     },

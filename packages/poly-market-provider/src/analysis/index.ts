@@ -11,7 +11,7 @@
  * @public
  */
 
-export { uniqueWinnerTokenId } from "./market-resolution.js";
+export { effectivePayout, uniqueWinnerTokenId } from "./market-resolution.js";
 export {
   buildPolymarketEventUrl,
   type ExecutionEvent,
@@ -41,6 +41,7 @@ export {
   type ComputeWalletMetricsOptions,
   computeWalletMetrics,
   type MarketResolutionInput,
+  tokenPayoutPerShare,
   type WalletMetrics,
   type WalletTradeInput,
 } from "./wallet-metrics.js";
