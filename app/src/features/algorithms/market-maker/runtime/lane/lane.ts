@@ -65,8 +65,10 @@
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
 	MARKET_RANKER_SELECTOR_ID,
+	type MarketRankerVersion,
 	type MarketRankResult,
-	rankMarkets,
+	rankMarketsAtVersion,
+	resolveMarketRankerVersion,
 } from "@/features/algorithms/selectors";
 import type {
 	AssignmentHaltReason,
@@ -134,6 +136,8 @@ export type MarketMakerMarketSelector =
 			readonly liveSlots: number;
 			readonly paperSlots: number;
 			readonly sports?: readonly string[] | undefined;
+			/** Frozen market-ranker version id (task.1791071176); absent = `MARKET_RANKER_ABSENT_VERSION`. */
+			readonly version?: string | undefined;
 	  };
 
 export interface ResolvedMarketMakerLane {
@@ -1140,6 +1144,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const guard = deps.guard;
 	const tickEveryMs = guard ? Math.min(everyMs, guard.pollEveryMs) : everyMs;
 	const selector = deps.lane.market;
+	// task.1791071176: the account's frozen market-ranker version drives every
+	// rank of this lane (live rank, prepare, slot yield). Other selector kinds
+	// rank prepare order under the absent pin. The boot refuses an unknown id.
+	const resolvedRankerVersion = resolveMarketRankerVersion(
+		selector.kind === "ranked_universe" ? selector.version : undefined,
+	);
+	if (!resolvedRankerVersion) {
+		throw new Error("market-maker lane: unknown market-ranker version");
+	}
+	const rankerVersion: MarketRankerVersion = resolvedRankerVersion;
+	const selectorVersion =
+		selector.kind === "ranked_universe" ? rankerVersion.id : null;
 	const sportAllowlist =
 		selector.kind === "ranked_universe" &&
 		selector.sports !== undefined &&
@@ -1245,6 +1261,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					activeIds: new Set(sessions.keys()),
 					activeStartMsById,
 					activeBookSpreadsById,
+					...(selectorVersion ? { selectorVersion } : {}),
 				}),
 			);
 		} catch {
@@ -1973,7 +1990,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				? read.markets.filter(sportAllowed)
 				: read.markets;
 			const universe = buildMarketMakerUniverse(scopedMarkets, nowMs);
-			const result = rankMarkets({
+			const result = rankMarketsAtVersion(rankerVersion, {
 				markets: universe.eligible,
 				nowMs,
 				liveSlots: maxMarkets,
@@ -2091,7 +2108,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			startedAtMs: time,
 		}));
 		const rankedUniverseMeta = new Map<string, MarketMakerSlateRankMeta>();
-		const rankedResult = rankMarkets({
+		const rankedResult = rankMarketsAtVersion(rankerVersion, {
 			markets: inputs,
 			nowMs: time,
 			liveSlots: deps.lane.config.observationSlots,
@@ -2282,6 +2299,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					selector.kind === "ranked_universe"
 						? MARKET_RANKER_SELECTOR_ID
 						: null,
+				selector_version: selectorVersion,
 				committed_entries: [...witnesses.values()].flatMap((entry) => {
 					const at = committedAt.get(entry);
 					return at === undefined
@@ -2343,6 +2361,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			{
 				event: EVENT_NAMES.POLY_MARKET_MAKER_RANK,
 				selector_id: MARKET_RANKER_SELECTOR_ID,
+				selector_version: result.version,
 				ranker_version: result.version,
 				planner_digest: deps.plannerDigest ?? null,
 				x: maxMarkets,

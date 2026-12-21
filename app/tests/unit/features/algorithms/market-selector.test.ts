@@ -16,11 +16,20 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { hashCanonical } from "@/features/algorithms/contract";
 import {
 	type MarketRankRequest,
 	rankMarkets,
 } from "@/features/algorithms/market-maker";
 import { MARKET_MAKER_PLANNER_DIGEST } from "@/features/algorithms/market-maker/runtime/planner-digest";
+import {
+	MARKET_RANKER_ABSENT_VERSION,
+	MARKET_RANKER_CONFIG,
+	MARKET_RANKER_VERSION,
+	MARKET_RANKER_VERSIONS,
+	rankMarketsAtVersion,
+	resolveMarketRankerVersion,
+} from "@/features/algorithms/selectors";
 
 const FIXTURE_DIR = path.resolve("tests/fixtures/market-selector");
 const PLANNER_DIR = path.resolve(
@@ -120,4 +129,131 @@ describe("market selector golden replay (story.5052)", () => {
 			});
 		}
 	}
+});
+
+/**
+ * task.1791071176 FROZEN_VERSIONS: each shipped market-ranker version pins its
+ * canonical config hash and its selection sha256 on every real snapshot
+ * request. v1 and v1.1 were cross-checked once against the historical rule
+ * files (git 57e21895^ and 57e21895, planner/rank-markets.ts): byte-identical
+ * output on all six requests. An edit to a shipped version fails here; a new
+ * selection rule is a new version.
+ */
+const VERSION_PINS: Readonly<
+	Record<string, { config: string; selection: readonly string[] }>
+> = {
+	"market-ranker/v1": {
+		config:
+			"sha256:999927c843f9d9fff9755a4fc5e9d74d690c1d04ab5a2098463f102c96b4eac2",
+		selection: [
+			"b31d0cca67506d2d7da52f91e0664fe3ea33c14e91c6ace6f5323059088b060c",
+			"8d4c8857ac8c9c613dfac2d14bc6e03c8e8b9c976f54ebd8acc7aa9bb50f474d",
+			"939a78a4ee7c7e6bc8d42dbf18816be9fbc74e96692547068f754f383af9f021",
+			"432f0df937e11f6eaeb52b46ed475a613ab0c8ee431d703d80e7b161d528a53c",
+			"4545eab2c14ce4b4355f4a6892942f704d3a54e27e5c29913131e735f88f8691",
+			"d04505031227219e989076f0b230cb2f0db3ac42fa5202b9180afa0386cc0727",
+		],
+	},
+	"market-ranker/v1.1": {
+		config:
+			"sha256:7722281c01af9ab811f07cec3fe5fbbf265895a322c99d8baa7c0f7028a74110",
+		selection: [
+			"a325f532c521851836509d45c3fb5d1c4008dc4e4673c62edb788265a5428e18",
+			"a706ff6c07dc04538dd1b29d94ed75cc8628105a0b2fbc039866b7a0f5951229",
+			"496a51b518f2c7ae2b055ae0b4b245c4d68aa88ed0d4b4514ced705caf89e448",
+			"833841f25fd2f1f8cda79bd01016006ce4ecb9735f844c7eb8316cbf6ea1f810",
+			"493a787e07d5f0b890b66d9e29fe24ba092f245711b4cb178914b2e94340a212",
+			"c374282f9d1f059c4104f1f85736c0448125b3037c815ffa26b6dd1c6d03d458",
+		],
+	},
+	"market-ranker/v1.2": {
+		config:
+			"sha256:999927c843f9d9fff9755a4fc5e9d74d690c1d04ab5a2098463f102c96b4eac2",
+		selection: [
+			"5cead60483d597474d894ebed6b2d88530b803780024da482a3877aa62a89185",
+			"0c664c8dfbadc3a6a8425adb5b7a1f9f5d25d0a339cfdd997d7cb17e17ee915b",
+			"e1b2b7ed23f90b3b2fc75b41013cd95a60c98cd72f603d95d262a2a1fc9fa5bb",
+			"58e1d069c7223bbfe1899af1ccf85c55d999d1b52e1b8cd2ee29cdc8432c10c1",
+			"5150c88532b2e44b6c50bb58a8ea7593e8fb0f19109a2c7056c4cce6daa61936",
+			"2327d0361687faafe8501c6bfac233136d3e4e0985dcece6f0508301aaf70460",
+		],
+	},
+};
+
+const snapshotRequests = snapshots.flatMap(([, snapshot]) =>
+	snapshot.requests.map((r) => r.request),
+);
+
+describe("market-ranker frozen versions (task.1791071176)", () => {
+	it("ships exactly the pinned versions, append-only", () => {
+		expect(Object.keys(MARKET_RANKER_VERSIONS)).toEqual(
+			Object.keys(VERSION_PINS),
+		);
+	});
+
+	it("absent market.version resolves to the frozen pin, never the latest", () => {
+		expect(MARKET_RANKER_ABSENT_VERSION).toBe("market-ranker/v1.2");
+		expect(resolveMarketRankerVersion(undefined)?.id).toBe(
+			MARKET_RANKER_ABSENT_VERSION,
+		);
+		// The rule file's own id and config are the absent pin, so an account
+		// that names no version ranks exactly as before this change.
+		expect(MARKET_RANKER_VERSION).toBe(MARKET_RANKER_ABSENT_VERSION);
+		expect(resolveMarketRankerVersion(undefined)?.config).toBe(
+			MARKET_RANKER_CONFIG,
+		);
+	});
+
+	it("an unknown version resolves to null (callers refuse config_invalid)", () => {
+		expect(resolveMarketRankerVersion("market-ranker/v9")).toBeNull();
+		expect(resolveMarketRankerVersion("toString")).toBeNull();
+	});
+
+	for (const [id, pin] of Object.entries(VERSION_PINS)) {
+		it(`${id}: config hash and golden selection on every snapshot are pinned`, () => {
+			const version = resolveMarketRankerVersion(id);
+			expect(version).not.toBeNull();
+			if (!version) return;
+			expect(hashCanonical(version.config)).toBe(pin.config);
+			expect(snapshotRequests).toHaveLength(pin.selection.length);
+			snapshotRequests.forEach((request, index) => {
+				const output = rankMarketsAtVersion(version, request);
+				expect(output.version).toBe(id);
+				expect(
+					createHash("sha256").update(JSON.stringify(output)).digest("hex"),
+				).toBe(pin.selection[index]);
+			});
+		});
+	}
+
+	it("the absent pin selects the same bytes as the rule file's default", () => {
+		const version = resolveMarketRankerVersion(undefined);
+		if (!version) throw new Error("absent pin must resolve");
+		for (const request of snapshotRequests) {
+			expect(rankMarketsAtVersion(version, request)).toEqual(
+				rankMarkets(request),
+			);
+		}
+	});
+
+	it("v1.1 ranks a line market below where v1 ranks it on a real snapshot", () => {
+		const v1 = resolveMarketRankerVersion("market-ranker/v1");
+		const v11 = resolveMarketRankerVersion("market-ranker/v1.1");
+		if (!v1 || !v11) throw new Error("versions must resolve");
+		const moved = snapshotRequests.some((request) => {
+			const a = rankMarketsAtVersion(v1, request).ranked;
+			const b = new Map(
+				rankMarketsAtVersion(v11, request).ranked.map((m) => [
+					m.conditionId,
+					m.rank,
+				]),
+			);
+			return a.some(
+				(m) =>
+					m.marketType !== "moneyline" &&
+					(b.get(m.conditionId) ?? 0) > m.rank,
+			);
+		});
+		expect(moved).toBe(true);
+	});
 });

@@ -243,6 +243,7 @@ import {
 	type CopyTradeTargetSource,
 	dbTargetSource,
 } from "@/features/algorithms/copy-trade/runtime";
+import { resolveMarketRankerVersion } from "@/features/algorithms/selectors";
 import { executeAccountWrite } from "@/features/capability-plane";
 import { createAlgorithmApplyHandler } from "@/features/capability-plane/algorithm-control-handler";
 import {
@@ -3306,6 +3307,14 @@ function createContainer(): Container {
 							return;
 						}
 						const policy = parsedPolicy.data;
+						// task.1791071176: a version this build does not ship is refused.
+						if (
+							policy.market.kind === "ranked_universe" &&
+							!resolveMarketRankerVersion(policy.market.version)
+						) {
+							skip(laneLabel, "config_invalid");
+							return;
+						}
 						const { billingAccountId } = control;
 						const laneVenue = await executionVenueResolver(
 							billingAccountId,
