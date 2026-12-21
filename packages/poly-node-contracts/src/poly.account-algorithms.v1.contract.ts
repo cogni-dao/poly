@@ -75,6 +75,9 @@ export type MarketMakerPlannerConfig = z.infer<
 	typeof MarketMakerPlannerConfigSchema
 >;
 
+/** Most concurrent live quote slots a policy may ask for (`liveSlots`, `maxMarkets`). */
+export const MARKET_MAKER_MAX_LIVE_SLOTS = 20;
+
 export const MarketMakerMarketSelectorSchema = z.discriminatedUnion("kind", [
 	z
 		.object({
@@ -88,7 +91,7 @@ export const MarketMakerMarketSelectorSchema = z.discriminatedUnion("kind", [
 	z
 		.object({
 			kind: z.literal("ranked_universe"),
-			liveSlots: z.number().int().min(0).max(20),
+			liveSlots: z.number().int().min(0).max(MARKET_MAKER_MAX_LIVE_SLOTS),
 			paperSlots: z.number().int().min(0).max(50),
 			sports: z
 				.array(z.string().trim().min(1).max(32))
@@ -127,14 +130,17 @@ export function marketMakerTargetLiveSlots(input: {
 		input.market.kind === "ranked_universe"
 			? Math.min(input.market.liveSlots, input.maxMarkets)
 			: input.maxMarkets;
-	return Math.min(20, Math.max(1, Math.floor(wanted)));
+	return Math.min(
+		MARKET_MAKER_MAX_LIVE_SLOTS,
+		Math.max(1, Math.floor(wanted)),
+	);
 }
 
 export const MarketMakerControlPolicySchema = z
 	.object({
 		market: MarketMakerMarketSelectorSchema,
 		config: MarketMakerPlannerConfigSchema,
-		maxMarkets: z.number().int().min(1).max(20),
+		maxMarkets: z.number().int().min(1).max(MARKET_MAKER_MAX_LIVE_SLOTS),
 		risk: MarketMakerRiskPolicySchema,
 	})
 	.strict();

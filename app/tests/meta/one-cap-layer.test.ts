@@ -13,7 +13,7 @@ import { describe, expect, it } from "vitest";
  */
 const SRC = path.resolve(__dirname, "../../src");
 const RISK_FIELD_NUMBER =
-	/\b(lossBudgetUsd|maxOpenCostUsd|nightLossStopUsd)\s*:\s*-?\d/;
+	/["']?\b(lossBudgetUsd|maxOpenCostUsd|nightLossStopUsd|loss_budget_usd|max_open_cost_usd|night_loss_stop_usd)\b["']?\s*(?::|=|\?\?)\s*["']?-?\d/;
 
 function sourceFiles(dir: string): string[] {
 	return readdirSync(dir).flatMap((name) => {

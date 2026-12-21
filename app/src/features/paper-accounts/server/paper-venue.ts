@@ -361,6 +361,8 @@ export function createPaperVenue(deps: {
 					: null;
 
 				// ONE_CAP_LAYER: enrollment decides whether grant numbers are enforced.
+				// A venue built without an experiments port (deploy qualification)
+				// treats every account as ordinary: only the fuse applies there.
 				// Read it first whenever the venue has an experiments port; an enrolled
 				// experiment keeps every grant check, an ordinary account keeps only
 				// the runaway fuse.

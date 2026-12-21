@@ -440,8 +440,14 @@ export function AlgorithmControlsPanel({
 									: "Global policy unavailable."}
 							</p>
 						) : grant ? (
-							<PolicyControls
-								label="Global policy"
+							<>
+								<p className="text-muted-foreground text-xs">
+									Wallet grant numbers. A paper account's venue does not
+									enforce them; its loss and capital limits are the risk fields
+									below.
+								</p>
+								<PolicyControls
+									label="Global policy"
 								values={{
 									per_order_usdc_cap: grant.per_order_usdc_cap,
 									daily_usdc_cap: grant.daily_usdc_cap,
@@ -450,6 +456,7 @@ export function AlgorithmControlsPanel({
 									await grantsMutation.mutateAsync(next);
 								}}
 							/>
+							</>
 						) : !grantsQuery.isLoading ? (
 							<div className="flex flex-col gap-1.5">
 								<span className="font-mono text-muted-foreground text-xs uppercase tracking-wide">
