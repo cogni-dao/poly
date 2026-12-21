@@ -94,7 +94,7 @@ By the reading rule of addendum 9 this is "not shown": RN1's per-fill 5-minute m
 
 ### Order age at fill (T22, descriptive, added after T21 was read)
 
-Production's own placed attempts for 24.4 hours to 2026-12-21 18:22Z (`pullattempts.py`, account:read; `age.py`): 11,146 placements carrying 19,454 quotes on 308 tokens, for 345 fills. A bid rests a median 8.6 s before the next placement on its token (quartiles 3.1 s and 31.9 s). 343 of the 345 fills match a placement at their price. Median age at the fill: 22 s. (The attempt row's fill count is 1 or 2 on every row with a status, so it is not a check on the matching.)
+Production's own placed attempts for 24.4 hours to 2026-12-21 18:22Z (`pullattempts.py`, account:read; `age.py`): 11,146 placements carrying 19,454 quotes on 308 tokens, for 345 fills. The next placement on a token comes a median 8.6 s after the one before (quartiles 3.1 s and 31.9 s). 343 of the 345 fills match a placement at their price. Median age at the fill: 22 s. (The attempt row's fill count is 1 or 2 on every row with a status, so it is not a check on the matching.)
 
 | Age of the bid at the fill | fills | mark5, c a share | per fill by event (t) |
 |---|---:|---:|---:|
@@ -105,7 +105,7 @@ Production's own placed attempts for 24.4 hours to 2026-12-21 18:22Z (`pullattem
 
 Not shown by the reading rule of addendum 10: the markout does not rise with age, and no bucket is at or above 0. The test is truncated: only 38 fills came on a bid older than two minutes, so it cannot say what a bid that keeps its place for long would earn. My first pull kept one leg per placement and matched 114 fills; the numbers above are the corrected rerun.
 
-Post hoc, not pre-registered (`churn.py`): of 18,548 consecutive quotes on a token within 5 minutes, 7,036 (38%) re-place the same price after the earlier bid ended unfilled, and 25% more move one tick. The earlier bid ended as `quote_replaced` (2,736), with no recorded status (1,511), `quote_session_stopped` (1,338), `quote_stale` (963) or `authorize_denied` (381). The quote session also cancels and re-places any bid older than 5 minutes (`QUOTE_SESSION_DEFAULTS.orderRefreshMs`). Each re-placement goes to the back of the queue at its price. Whether queue place is worth money is T19's question.
+Post hoc, not pre-registered (`churn.py`, `cause.py`): a quote in an attempt row is a new placement intent (the planner lists only bids it does not already hold). Of 18,548 consecutive quotes on a token within 5 minutes, 7,036 (38%) name the same price as the one before, and 25% more move one tick. For 5,094 of them (27% of all) the earlier bid has a recorded cancel: `quote_replaced` 2,736, `quote_session_stopped` 1,338, `quote_stale` 963, `quote_facts_blocked` 57. About 1,940 more follow an intent with no recorded resting order (no status 1,511, `authorize_denied` 381), so they are not known re-placements. The status is recorded per attempt, so on a two-leg attempt it may describe the other leg. Over 8 hours of all decisions (6,395 rows, one row per changed plan) `price_velocity_pause` is the most common decision (22%), ahead of `spread_too_wide` (14%). The quote session also cancels and re-places any bid older than 5 minutes (`QUOTE_SESSION_DEFAULTS.orderRefreshMs`). A re-placed bid goes to the back of the queue at its price. Whether queue place is worth money is T19's question.
 
 ## What this means
 
@@ -114,7 +114,7 @@ Post hoc, not pre-registered (`churn.py`): of 18,548 consecutive quotes on a tok
 3. Why the bad prints reach us is a hypothesis, not a tested mechanism. Queue place and a stale quote are candidates. The T16 calibration check failed, and whole-second tape features known before the fill do not separate our fills (T10, T12, T18).
 4. Moving the bid 1 to 12 ticks back read worse at 5 minutes (T9, T20), and the pre-start window is not a way out (T16).
 5. The model maker does not show a way out at the fill: its bids take the same sign of 5-minute markout share-weighted, and its settled result on these markets is positive only in the older half, with |t| under 2 (T21).
-6. A production bid lives a median 8.6 s, so it almost never holds a queue place. Within the ages we have, age at the fill does not separate good fills from bad (T22).
+6. Production re-quotes a token a median 8.6 s after its last quote, and 27% of re-quotes re-place the same price after a recorded cancel, so a bid rarely keeps a queue place. Within the ages we have, age at the fill does not separate good fills from bad (T22).
 7. Next measurement: join real fills to the sub-second book before the fill (depth at our level, our place in it), which the tape cannot show. [spike.5020](https://poly.cognidao.org/work/items/spike.5020) owns it.
 
 ## Limits
@@ -138,6 +138,7 @@ mkdir -p "$D/tapes" && python3 -I scripts/pulltapes.py "$D"
 for s in replay checks replay2 scan allprints byday matched priorlevel deep; do python3 -I scripts/$s.py "$D"; done
 python3 -I scripts/pullrn1.py "$D" && python3 -I scripts/rn1.py "$D"
 # T22 needs account:read on production (COGNI_NODE_API_KEY in the environment)
-python3 -I scripts/pullattempts.py "$D" 2026-12-20T18:00:00Z 2026-12-21T18:22:00Z && python3 -I scripts/age.py "$D"
+python3 -I scripts/pullattempts.py "$D" 2026-12-20T18:00:00Z 2026-12-21T18:22:00Z && python3 -I scripts/age.py "$D" && python3 -I scripts/churn.py "$D"
+python3 -I scripts/pullall.py "$D" 2026-12-21T10:22:00Z 2026-12-21T18:22:00Z && python3 -I scripts/cause.py "$D"
 mkdir -p "$D/pre" && python3 -I scripts/pullpre.py "$D" && python3 -I scripts/prestart.py "$D"
 ```

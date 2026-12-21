@@ -299,3 +299,22 @@ same price, earlier bid not filled: 7036 (38%)
   earlier bid ended canceled/quote_facts_blocked           same-price re-place    57 of   136 (42%), median gap 48.0 s
   earlier bid ended error/unknown                          same-price re-place    42 of   129 (33%), median gap 3.3 s
   earlier bid ended error/taker_refused                    same-price re-place     5 of    97 (5%), median gap 62.8 s
+
+##### python3 -I scripts/cause.py DATA   (post hoc, descriptive; after scripts/pullall.py DATA 2026-12-21T10:22:00Z 2026-12-21T18:22:00Z)
+# 'skipped/quoted' is a no-action frame (every wanted bid already rests), not a refusal.
+decisions 6395, 2026-12-21T10:22:00Z to 2026-12-21T18:22:00Z
+by decision: skipped/price_velocity_pause 1398 (22%), placed/quoted 1353 (21%), placed/inventory_cap 1292 (20%), skipped/spread_too_wide 922 (14%), skipped/quoted 554 (9%), skipped/extreme_odds 317 (5%), skipped/inventory_cap 224 (4%), skipped/missing_facts 155 (2%), skipped/below_floor 73 (1%)
+consecutive quotes on a token within 5 min: 3910; same price, earlier bid not filled: 1572 (40%)
+first refusal after the earlier bid: quoted 426 (27%), spread_too_wide 247 (16%), price_velocity_pause 235 (15%), below_floor 28 (2%), missing_facts 13 (1%), extreme_odds 6 (0%), filled_leg_pause 2 (0%)
+    543 (35%) nothing in between; earlier bid ended None
+    420 (27%) a refusal in between: quoted
+    194 (12%) a refusal in between: spread_too_wide
+    184 (12%) a refusal in between: price_velocity_pause
+     92 (6%) a refusal in between: price_velocity_pause+spread_too_wide
+     24 (2%) nothing in between; earlier bid ended unknown
+     23 (1%) a refusal in between: below_floor
+     18 (1%) nothing in between; earlier bid ended quote_replaced
+     17 (1%) nothing in between; earlier bid ended authorize_denied
+     11 (1%) a refusal in between: extreme_odds+price_velocity_pause
+      7 (0%) a refusal in between: missing_facts
+      5 (0%) nothing in between; earlier bid ended quote_stale
