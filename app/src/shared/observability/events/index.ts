@@ -25,6 +25,8 @@ export const EVENT_NAMES = {
 	DB_POOL_UTILIZATION: "adapter.db_pool.utilization",
 	// bug.5227: a one-connection pool had a pending unit and no progress for 300 s; names the unit (no SQL text). Preview then exits 70.
 	DB_POOL_FROZEN: "adapter.db_pool.frozen",
+	// task.1791071193: the deep readiness probe saw a one-connection pool with a unit pending over 3 s; once per episode, postgres still reads ok.
+	DB_POOL_SATURATED: "adapter.db_pool.saturated",
 	// bug.5200: the service-read watchdog found a stalled generation (its pg_stat_activity rows), then recycled it.
 	DB_SERVICE_READ_STALLED: "adapter.db_service_read.stalled",
 	DB_SERVICE_READ_RECYCLED: "adapter.db_service_read.recycled",

@@ -37,6 +37,13 @@ const FREEZE_AFTER_MS = 300_000;
 const FREEZE_CHECK_MS = 5_000;
 /** Distinct exit code: the platform restarts the pod; logs name the freeze. */
 export const POOL_FREEZE_EXIT_CODE = 70;
+/** Maker bookkeeping tables: their held ms and units are named on every window (task.1791071193). */
+export const MAKER_TABLES = [
+  "poly_algorithm_controls",
+  "poly_algorithm_observations",
+  "poly_algorithm_input_snapshots",
+  "poly_maker_runtime_state",
+] as const;
 const TOP_TABLES = 3;
 const TABLE_RE = /\b(?:from|into|update)\s+(?:"?[a-z_][a-z0-9_]*"?\.)?"?([a-z_][a-z0-9_]*)"?/i;
 
@@ -54,6 +61,12 @@ export interface PoolUtilizationSummary {
   queued_ms: number;
   wait_p50_ms: number;
   wait_max_ms: number;
+  wait_p95_ms: number;
+  /** Held ms and units for every maker table, zero when none ran. */
+  maker: Record<string, { held_ms: number; units: number }>;
+  /** Seconds since process start; separates a restart from a steady window. */
+  uptime_s: number;
+  build_sha?: string;
   /** Units pending at the close of the window (called, not yet completed). */
   pending: number;
   oldest_pending_ms: number;
@@ -76,8 +89,20 @@ export interface PoolFreeze {
   exiting: boolean;
 }
 
+/** Read-only view of the tracker for the deep readiness probe. */
+export interface PoolSnapshot {
+  pool: string;
+  max: number;
+  pending: number;
+  oldest_pending_ms: number;
+  /** Age of the last unit that finished without error; null before the first. */
+  last_success_age_ms: number | null;
+}
+
 export interface PoolUtilization {
   instrument: InstrumentClient;
+  /** Pool state now; never touches the database. */
+  snapshot(): PoolSnapshot;
   /** Close the current window and return its summary (null when nothing completed or is pending). */
   flush(): PoolUtilizationSummary | null;
   /** One freeze check; the interval timer calls this every `freezeCheckMs`. */
@@ -121,6 +146,8 @@ export function createPoolUtilization(options: {
   exit?: (code: number) => void;
   freezeAfterMs?: number;
   freezeCheckMs?: number;
+  buildSha?: string | undefined;
+  uptimeS?: () => number;
 }): PoolUtilization {
   const now = options.now ?? (() => performance.now());
   const oneConnection = options.max === 1;
@@ -133,6 +160,7 @@ export function createPoolUtilization(options: {
   const pending = new Set<Unit>();
   const freezeAfterMs = options.freezeAfterMs ?? FREEZE_AFTER_MS;
   let lastProgress = Number.NEGATIVE_INFINITY;
+  let lastSuccess = Number.NEGATIVE_INFINITY;
   let stalledChecks = 0;
   let frozen = false;
 
@@ -199,9 +227,11 @@ export function createPoolUtilization(options: {
     }
   }
 
-  function complete(unit: Unit): void {
+  function complete(unit: Unit, ok = true): void {
     pending.delete(unit);
     progress();
+    // A reservation's release is not a statement: it never counts as database success.
+    if (ok && unit.kind !== "reserve") lastSuccess = now();
     const at = now();
     const elapsed = Math.max(0, at - unit.calledAt);
     const held = oneConnection
@@ -246,8 +276,8 @@ export function createPoolUtilization(options: {
           begin(unit);
           originalThen.call(
             q,
-            () => complete(unit),
-            () => complete(unit),
+            () => complete(unit, true),
+            () => complete(unit, false),
           );
         }
         return originalThen.call(this, onFulfilled, onRejected);
@@ -331,8 +361,8 @@ export function createPoolUtilization(options: {
               target.begin as (...a: unknown[]) => Promise<unknown>
             )(...wrapped);
             run.then(
-              () => complete(unit),
-              () => complete(unit),
+              () => complete(unit, true),
+              () => complete(unit, false),
             );
             return run;
           };
@@ -355,7 +385,7 @@ export function createPoolUtilization(options: {
                 }
               ).reserve(...args);
             } catch (error) {
-              complete(unit);
+              complete(unit, false);
               throw error;
             }
             const release = reserved.release;
@@ -374,6 +404,20 @@ export function createPoolUtilization(options: {
         return Reflect.get(target, prop, target);
       },
     });
+
+  function snapshot(): PoolSnapshot {
+    const at = now();
+    const oldest = oldestPending();
+    return {
+      pool: options.pool,
+      max: options.max,
+      pending: pending.size,
+      oldest_pending_ms: oldest ? Math.round(at - oldest.calledAt) : 0,
+      last_success_age_ms: Number.isFinite(lastSuccess)
+        ? Math.round(at - lastSuccess)
+        : null,
+    };
+  }
 
   function flush(): PoolUtilizationSummary | null {
     const end = now();
@@ -400,6 +444,22 @@ export function createPoolUtilization(options: {
       queued_ms: Math.round(queued),
       wait_p50_ms: Math.round(sorted[Math.floor((units - 1) / 2)] ?? 0),
       wait_max_ms: Math.round(sorted[units - 1] ?? 0),
+      wait_p95_ms: Math.round(
+        sorted[Math.max(0, Math.ceil(units * 0.95) - 1)] ?? 0,
+      ),
+      maker: Object.fromEntries(
+        MAKER_TABLES.map((name) => {
+          const t = tables.get(name);
+          return [
+            name,
+            { held_ms: Math.round(t?.heldMs ?? 0), units: t?.units ?? 0 },
+          ];
+        }),
+      ),
+      uptime_s: Math.round(
+        options.uptimeS ? options.uptimeS() : process.uptime(),
+      ),
+      ...(options.buildSha ? { build_sha: options.buildSha } : {}),
       pending: pending.size,
       oldest_pending_ms: oldest ? Math.round(end - oldest.calledAt) : 0,
       top,
@@ -433,6 +493,7 @@ export function createPoolUtilization(options: {
 
   return {
     instrument,
+    snapshot,
     flush,
     check,
     stop: () => {

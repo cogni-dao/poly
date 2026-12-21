@@ -63,6 +63,9 @@ vi.mock("@/bootstrap/container", () => ({
 vi.mock("@/bootstrap/healthchecks", () => ({
   verifySystemTenant: (...args: unknown[]) =>
     mocks.verifySystemTenant(...args),
+  // The readyz postgres probe now calls the pool-aware wrapper (task.1791071193).
+  verifyServiceDatabase: (...args: unknown[]) =>
+    mocks.verifySystemTenant(...args),
 }));
 
 vi.mock("@/shared/config", async (original) => ({

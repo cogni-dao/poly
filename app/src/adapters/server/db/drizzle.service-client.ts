@@ -22,6 +22,7 @@ import { EVENT_NAMES, makeLogger } from "@/shared/observability";
 import { processSingleton } from "@/shared/util/process-singleton";
 
 import { createPoolUtilization } from "./pool-utilization";
+import { registerServicePoolHealth } from "./service-pool-health";
 
 import {
   resolveServiceRoleBudget,
@@ -125,7 +126,10 @@ function createServiceDb(): Database {
       // bug.5227: a frozen one-connection pool restarts the pod on preview only;
       // candidate-a, production and unset environments log the freeze and keep serving.
       exitOnFreeze: env.DEPLOY_ENVIRONMENT === "preview",
+      buildSha: env.APP_BUILD_SHA,
     });
+    // task.1791071193: the deep readiness probe reads the pool, not the database.
+    registerServicePoolHealth(utilization.snapshot);
     const db = createServiceDbClient(
       env.DATABASE_SERVICE_URL,
       { max: budget.serviceMax },
