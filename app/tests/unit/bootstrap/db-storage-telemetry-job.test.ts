@@ -33,7 +33,10 @@ import {
 	polyDbDatabaseBytes,
 	polyDbRelationBytes,
 	polyDbRelationDeadTuples,
+	polyDbRelationDeletedTuples,
+	polyDbRelationInsertedTuples,
 	polyDbRelationLastVacuumSeconds,
+	polyDbRelationLiveTuples,
 	polyDbRelationToastDeadTuples,
 	polyDbRelationVacuums,
 	polyDbStorageSampledSeconds,
@@ -131,6 +134,9 @@ describe("shapeStorageSample (pure)", () => {
 			deadTuples: 29,
 			vacuums: 0,
 			lastVacuumSeconds: null,
+			insertedTuples: 0,
+			deletedTuples: 0,
+			liveTuples: 0,
 			toast: null,
 		});
 		expect(sample.relations.map((r) => r.bytes)).toEqual(
@@ -154,6 +160,9 @@ describe("shapeStorageSample (pure)", () => {
 				deadTuples: 0,
 				vacuums: 0,
 				lastVacuumSeconds: null,
+				insertedTuples: 0,
+				deletedTuples: 0,
+				liveTuples: 0,
 				toast: null,
 			},
 			{
@@ -162,9 +171,41 @@ describe("shapeStorageSample (pure)", () => {
 				deadTuples: 0,
 				vacuums: 0,
 				lastVacuumSeconds: null,
+				insertedTuples: 0,
+				deletedTuples: 0,
+				liveTuples: 0,
 				toast: null,
 			},
 		]);
+	});
+
+	it("shapes row counters: inserted, deleted and live tuples; missing or negative read 0 (task.1791071201)", () => {
+		const sample = shapeStorageSample(
+			[{ database: "poly", database_bytes: 10 }],
+			[
+				relationRow("decisions", 9, 0, {
+					inserted_tuples: "25000",
+					deleted_tuples: "4000",
+					live_tuples: "21000",
+				}),
+				relationRow("fresh", 8, 0, {
+					inserted_tuples: "-1",
+					deleted_tuples: null,
+				}),
+			],
+		);
+		expect(sample.relations[0]).toMatchObject({
+			relation: "decisions",
+			insertedTuples: 25000,
+			deletedTuples: 4000,
+			liveTuples: 21000,
+		});
+		expect(sample.relations[1]).toMatchObject({
+			relation: "fresh",
+			insertedTuples: 0,
+			deletedTuples: 0,
+			liveTuples: 0,
+		});
 	});
 
 	it("shapes vacuum evidence: heap and TOAST, never-vacuumed reads null (not 0), no TOAST reads null", () => {
@@ -341,6 +382,58 @@ describe("db storage telemetry job", () => {
 		});
 		const labels = (await polyDbRelationVacuums.get()).values[0]?.labels;
 		expect(labels).toMatchObject({ database: "poly" });
+		stop();
+	});
+
+	it("publishes the row counters per relation and resets them with the rest (task.1791071201)", async () => {
+		let call = 0;
+		const fake = makeDb(() => {
+			call += 1;
+			return {
+				database: [{ database: "poly", database_bytes: "5000" }],
+				relations:
+					call === 1
+						? [
+								relationRow("decisions", 4000, 0, {
+									inserted_tuples: "25000",
+									deleted_tuples: "4000",
+									live_tuples: "21000",
+								}),
+								relationRow("gone", 10, 0, { inserted_tuples: "1" }),
+							]
+						: [
+								relationRow("decisions", 4000, 0, {
+									inserted_tuples: "26000",
+									deleted_tuples: "5000",
+									live_tuples: "21000",
+								}),
+							],
+			};
+		});
+		const stop = startDbStorageTelemetryJob({
+			db: fake.db,
+			logger: makeLogger() as never,
+		});
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_FIRST_SAMPLE_DELAY_MS);
+		expect(await gaugeValues(polyDbRelationInsertedTuples)).toEqual({
+			decisions: 25000,
+			gone: 1,
+		});
+		expect(await gaugeValues(polyDbRelationDeletedTuples)).toEqual({
+			decisions: 4000,
+			gone: 0,
+		});
+		expect(await gaugeValues(polyDbRelationLiveTuples)).toEqual({
+			decisions: 21000,
+			gone: 0,
+		});
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_POLL_MS);
+		expect(await gaugeValues(polyDbRelationInsertedTuples)).toEqual({
+			decisions: 26000,
+		});
+		expect(await gaugeValues(polyDbRelationDeletedTuples)).toEqual({
+			decisions: 5000,
+		});
 		stop();
 	});
 

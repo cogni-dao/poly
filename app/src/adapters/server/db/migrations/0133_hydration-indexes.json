@@ -1,0 +1,9 @@
+[
+	{
+		"name": "poly_copy_trade_decisions_maker_skipped_idx",
+		"owner": "task.1791071201",
+		"table": "poly_copy_trade_decisions",
+		"definition": "CREATE INDEX poly_copy_trade_decisions_maker_skipped_idx ON public.poly_copy_trade_decisions USING btree (decided_at) WHERE ((outcome = 'skipped'::text) AND (algorithm_id = 'poly.market-maker.two-sided'::text))",
+		"ddlHash": "edc648187b4adf3f41c046655d18f906fba68eafa5c10004277f03d181aba898"
+	}
+]

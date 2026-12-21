@@ -1,0 +1,1 @@
+CREATE INDEX IF NOT EXISTS "poly_copy_trade_decisions_maker_skipped_idx" ON "poly_copy_trade_decisions" USING btree ("decided_at") WHERE "poly_copy_trade_decisions"."outcome" = 'skipped' AND "poly_copy_trade_decisions"."algorithm_id" = 'poly.market-maker.two-sided';

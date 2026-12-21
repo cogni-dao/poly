@@ -560,6 +560,7 @@ let _feeProvenanceReconcilerStop: (() => void) | null = null;
 let _dbStorageTelemetryStop: (() => void) | null = null;
 // Unresolved-orders read report (task.1791071195). Read-only, service pool.
 let _fillsUnresolvedReportStop: (() => void) | null = null;
+let _decisionsRetentionReportStop: (() => void) | null = null;
 // Production twin follower (task.1791071152). Preview and candidate-a only.
 let _makerTwinFollowStop: (() => void) | null = null;
 
@@ -748,6 +749,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_fillsUnresolvedReportStop = null;
+	}
+	if (_decisionsRetentionReportStop) {
+		try {
+			_decisionsRetentionReportStop();
+		} catch {
+			// Best-effort.
+		}
+		_decisionsRetentionReportStop = null;
 	}
 	if (_makerTwinFollowStop) {
 		try {
@@ -3093,6 +3102,39 @@ function createContainer(): Container {
 						err: err instanceof Error ? err.message : String(err),
 					},
 					"db storage telemetry boot failed — continuing without storage gauges",
+				);
+			}
+		})();
+
+		// task.1791071201 — decision-retention dry run: once an hour the leader logs the
+		// last 24 h of poly_copy_trade_decisions by algorithm and outcome (stored bytes) and
+		// the maker skipped rows a delete would remove. Read-only, service pool, 5 s timeout;
+		// it deletes nothing, in every environment (poly-storage-retention).
+		void (async () => {
+			try {
+				const { startDecisionsRetentionReportJob } = await import(
+					"@/bootstrap/jobs/decisions-retention-report.job"
+				);
+				const decisionsReportStop = asCaller("decisions-retention-report-job", startDecisionsRetentionReportJob)({
+					db: serviceDb as unknown as import("@/adapters/server/db/decisions-retention-report").DecisionsReportDb,
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					deployEnvironment: env.DEPLOY_ENVIRONMENT,
+				});
+				// task.5016 — leadership was lost while this boot was in flight.
+				if (epoch !== _jobsEpoch) {
+					decisionsReportStop();
+					return;
+				}
+				_decisionsRetentionReportStop = decisionsReportStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_DB_RETENTION_BOOT_FAILED,
+						phase: "decisions_report_boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"decisions retention report boot failed — continuing without the dry-run report",
 				);
 			}
 		})();

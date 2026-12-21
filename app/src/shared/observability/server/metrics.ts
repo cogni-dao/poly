@@ -286,6 +286,27 @@ export const polyDbRelationLastVacuumSeconds = getOrCreateGauge(
   ["database", "relation", "part"] as const
 );
 
+// task.1791071201: row counters of the sampled tables, from pg_stat_all_tables. n_tup_ins and n_tup_del are
+// cumulative since the stats were last reset (a crash or reset sends them backwards, which reads unavailable);
+// n_live_tup is the live row estimate. Rows per day = the window difference; never a relation-bytes delta.
+export const polyDbRelationInsertedTuples = getOrCreateGauge(
+  "poly_db_relation_inserted_tuples",
+  "n_tup_ins (rows inserted since the last stats reset) of the 25 largest public tables",
+  ["database", "relation"] as const
+);
+
+export const polyDbRelationDeletedTuples = getOrCreateGauge(
+  "poly_db_relation_deleted_tuples",
+  "n_tup_del (rows deleted since the last stats reset) of the 25 largest public tables",
+  ["database", "relation"] as const
+);
+
+export const polyDbRelationLiveTuples = getOrCreateGauge(
+  "poly_db_relation_live_tuples",
+  "n_live_tup (estimated live rows) of the 25 largest public tables",
+  ["database", "relation"] as const
+);
+
 // task.1791071055: the retention window check. Only the retention job leader sets these, and only when its
 // resumable walk over every account completes with every window counted; a pod with no complete walk exports
 // no series. A completion older than 26 hours, or no series, reads unknown, never healthy.

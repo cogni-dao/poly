@@ -641,6 +641,16 @@ export const polyCopyTradeFills = pgTable(
 /**
  * Append-only log of every `decide()` outcome — `place`, `skip`, or `error`.
  * Tenant-scoped. Rows are never updated or deleted from application code.
+ *
+ * Data class (poly-database-expert): Fact series. Retention and size (task.1791071201):
+ * `placed` and `error` rows are kept (they explain money moved and pin input snapshots), and so
+ * are copy-side `skipped` rows (about 2 MB/day). The maker's `skipped` rows (refusals, frame
+ * cancels, unchanged plans; algorithm `poly.market-maker.two-sided`) are about 25k rows/day and
+ * most of this table's 185 MB/day growth. PROPOSED, not yet deleting: the maker's `skipped` rows
+ * older than 14 days expire, unless the row's input snapshot still exists (a replay sample or a
+ * pinned snapshot) or it is the account's newest budget row. A maker market whose only evidence
+ * is `skipped` rows older than 14 days reads as not found once that delete ships (the dry run
+ * reports the eligible rows first; deletion needs its own approval).
  */
 export const polyCopyTradeDecisions = pgTable(
 	"poly_copy_trade_decisions",
@@ -725,6 +735,13 @@ export const polyCopyTradeDecisions = pgTable(
 		index("poly_copy_trade_decisions_snapshot_target_idx")
 			.on(table.billingAccountId, table.inputSnapshotId)
 			.where(sql`${table.inputSnapshotId} IS NOT NULL`),
+		// task.1791071201: the retention job's selection of the maker's skipped rows by age, built CONCURRENTLY
+		// by the sidecar manifest of its own migration. Holds only maker skipped rows, so it stays small.
+		index("poly_copy_trade_decisions_maker_skipped_idx")
+			.on(table.decidedAt)
+			.where(
+				sql`${table.outcome} = 'skipped' AND ${table.algorithmId} = 'poly.market-maker.two-sided'`,
+			),
 		// bug.5075: mode-keyed recent-attempts keyset index, built CONCURRENTLY via 0119_hydration-indexes.json.
 		index("poly_copy_trade_decisions_account_mode_tape_idx").on(
 			table.billingAccountId,
