@@ -422,3 +422,98 @@ describe("freeze detection (bug.5227)", () => {
   });
 });
 
+describe("probe view and window fields (task.1791071193)", () => {
+  it("snapshot ages the last success; a rejection and a reservation release are not success", async () => {
+    let t = 0;
+    const u = createPoolUtilization({ pool: "service", max: 1, now: () => t });
+    expect(u.snapshot()).toMatchObject({
+      pending: 0,
+      oldest_pending_ms: 0,
+      last_success_age_ms: null,
+    });
+    const rejecting = {
+      // biome-ignore lint/suspicious/noThenProperty: models the driver's lazy query.
+      then: (_f?: (v: unknown) => unknown, r?: (e: unknown) => unknown) =>
+        Promise.reject(new Error("boom")).then(undefined, r),
+    };
+    const sql = u.instrument(
+      Object.assign((() => rejecting) as unknown as Sql, {
+        unsafe: () => rejecting,
+        reserve: () =>
+          Promise.resolve({ release: () => Promise.resolve() }),
+      }),
+    );
+    await Promise.resolve(sql.unsafe('select 1 from "a"')).catch(() => {});
+    await tick();
+    expect(u.snapshot().last_success_age_ms).toBeNull(); // rejected: not success
+    const reserved = await (
+      sql as unknown as {
+        reserve: () => Promise<{ release: () => Promise<void> }>;
+      }
+    ).reserve();
+    await reserved.release();
+    expect(u.snapshot().last_success_age_ms).toBeNull(); // release: not a statement
+    t = 1_000;
+    const fake = fakeSql();
+    const ok = u.instrument(fake.sql);
+    void Promise.resolve(ok.unsafe('select 1 from "b"'));
+    await tick();
+    t = 1_400;
+    fake.issued[0]?.finish();
+    await tick();
+    t = 5_400;
+    expect(u.snapshot()).toMatchObject({
+      pending: 0,
+      last_success_age_ms: 4_000,
+    });
+    u.stop();
+  });
+
+  it("snapshot names the oldest pending unit", async () => {
+    let t = 0;
+    const u = createPoolUtilization({ pool: "service", max: 1, now: () => t });
+    const fake = fakeSql();
+    void Promise.resolve(u.instrument(fake.sql).unsafe('select 1 from "a"'));
+    await tick();
+    t = 7_000;
+    expect(u.snapshot()).toMatchObject({ pending: 1, oldest_pending_ms: 7_000 });
+    u.stop();
+  });
+
+  it("the window names every maker table (zero when idle), p95, uptime and build", async () => {
+    let t = 0;
+    const u = createPoolUtilization({
+      pool: "service",
+      max: 1,
+      now: () => t,
+      buildSha: "abc1234",
+      uptimeS: () => 42,
+    });
+    const fake = fakeSql();
+    const sql = u.instrument(fake.sql);
+    for (let i = 0; i < 20; i++) {
+      void Promise.resolve(sql.unsafe('select 1 from "poly_algorithm_observations"'));
+    }
+    await tick();
+    for (let i = 0; i < 20; i++) {
+      t += 100 * (i + 1);
+      fake.issued[i]?.finish();
+      await tick();
+    }
+    const s = u.flush();
+    expect(s?.units).toBe(20);
+    expect(s?.build_sha).toBe("abc1234");
+    expect(s?.uptime_s).toBe(42);
+    expect(s?.wait_p95_ms).toBeGreaterThan(s?.wait_p50_ms ?? 0);
+    expect(Object.keys(s?.maker ?? {})).toEqual([
+      "poly_algorithm_controls",
+      "poly_algorithm_observations",
+      "poly_algorithm_input_snapshots",
+      "poly_maker_runtime_state",
+    ]);
+    expect(s?.maker.poly_algorithm_observations?.units).toBe(20);
+    expect(s?.maker.poly_algorithm_controls).toEqual({ held_ms: 0, units: 0 });
+    u.stop();
+  });
+});
+

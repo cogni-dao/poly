@@ -34,7 +34,7 @@ import {
   SUBSTRATE_ENV_KEY_PATTERN,
 } from "@cogni/substrate-health";
 import type { getContainer } from "@/bootstrap/container";
-import { verifySystemTenant } from "@/bootstrap/healthchecks";
+import { verifyServiceDatabase } from "@/bootstrap/healthchecks";
 import type { serverEnv } from "@/shared/env";
 import {
   assertSchedulerWorkerConnectivity,
@@ -42,7 +42,7 @@ import {
   checkEvmRpcConnectivity,
   InfraConnectivityError,
 } from "@/shared/env/invariants";
-import type { RequestContext } from "@/shared/observability";
+import { EVENT_NAMES, type RequestContext } from "@/shared/observability";
 
 // Re-exported from the package so `route.ts` keeps one import site and the
 // parity meta-test can assert the node uses the package's class by identity.
@@ -238,8 +238,16 @@ export const SUBSTRATE_DEPENDENCIES: readonly SubstrateDependency[] = [
     isDeclared: always,
     readyz: {
       kind: "probe",
-      run: (_ctx, container) =>
-        verifySystemTenant(container.serviceAccountService),
+      // task.1791071193: on a one-connection pool the verdict reads the pool, not a queued query.
+      run: (ctx, container, env) =>
+        verifyServiceDatabase(container.serviceAccountService, {
+          deployEnvironment: env.DEPLOY_ENVIRONMENT,
+          onSaturated: (snapshot) =>
+            ctx.log.warn(
+              { event: EVENT_NAMES.DB_POOL_SATURATED, ...snapshot },
+              EVENT_NAMES.DB_POOL_SATURATED
+            ),
+        }),
     },
   },
   {
