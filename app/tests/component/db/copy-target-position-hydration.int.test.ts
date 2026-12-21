@@ -777,9 +777,14 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 				},
 			});
 			if (!statement) throw new Error("selector did not execute");
-			const result = await db.execute(
-				sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`,
-			);
+			// ANALYZE alone cannot pin the plan; with seqscan off a Seq Scan appears
+			// only when no index path exists (bug.5240).
+			const result = await db.transaction(async (tx) => {
+				await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+				return tx.execute(
+					sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`,
+				);
+			});
 			const rows = Array.isArray(result) ? result : result.rows;
 			const raw = rows[0]?.["QUERY PLAN"];
 			const document = (typeof raw === "string" ? JSON.parse(raw) : raw)[0];
