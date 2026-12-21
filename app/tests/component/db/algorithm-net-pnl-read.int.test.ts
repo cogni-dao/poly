@@ -566,7 +566,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 				postOnly: true,
 				observedAgoMs: DAY,
 			}),
-			// Paper post-only with a recorded 0 fee proves nothing: the sidecar can fill as taker.
+			// bug.5237: a paper post-only fill with a recorded 0 fee is a maker fill at fee 0 (engine rejects a crossing post-only order).
 			fill({
 				algorithm: PAPER,
 				market: 1,
@@ -1559,7 +1559,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 		});
 	});
 
-	it("refuses what it cannot know: an outcome conflict, a truncated lookback, a paper zero fee", async () => {
+	it("refuses what it cannot know: an outcome conflict, a truncated lookback; counts a stamped paper zero fee", async () => {
 		const conflict = await read(OWNER_A, q({ algorithm_id: CONFLICT }));
 		const old = await read(OWNER_A, q({ algorithm_id: OLD }));
 		const paper = await read(OWNER_A, q({ algorithm_id: PAPER }));
@@ -1581,10 +1581,11 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 			lookback_complete: false,
 			net_pnl_usdc: null,
 		});
+		// 5 shares × 1 − 5 × 0.40 cost, fee 0.
 		expect(paper.data.settled).toMatchObject({
-			maker_fills: 0,
-			unknown_fee_fills: 1,
-			net_pnl_usdc: null,
+			maker_fills: 1,
+			unknown_fee_fills: 0,
+			net_pnl_usdc: 3,
 		});
 		expect(paper.data.modes).toEqual(["paper"]);
 		const requote = await read(OWNER_A, q({ algorithm_id: REQUOTE }));
@@ -2299,7 +2300,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 			}
 		});
 
-		it("counts CLOB-proven maker fills as ok while failing closed on contradiction, taker/mixed, unverified, or paper rows", async () => {
+		it("counts CLOB-proven maker fills and stamped paper post-only fills as ok while failing closed on contradiction, taker/mixed, unverified, or unstamped paper rows", async () => {
 			const seed = getSeedDb();
 			const cases = [
 				{
@@ -2347,6 +2348,68 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					mode: "live" as const,
 					attrs: { venue_fill_role: "maker" },
 					feesUsdc: null,
+					expectOk: false,
+					expectMakerFills: 0,
+					expectUnknownFee: 1,
+					expectUnprovenOrders: 1,
+				},
+				{
+					name: "paper_post_only_zero_fee_counts",
+					mode: "paper" as const,
+					attrs: { post_only: true },
+					feesUsdc: "0",
+					expectOk: true,
+					expectMakerFills: 1,
+					expectUnknownFee: 0,
+					expectUnprovenOrders: 0,
+				},
+				{
+					name: "paper_post_only_missing_fee_refuses",
+					mode: "paper" as const,
+					attrs: { post_only: true },
+					feesUsdc: null,
+					expectOk: false,
+					expectMakerFills: 0,
+					expectUnknownFee: 1,
+					expectUnprovenOrders: 0,
+				},
+				{
+					name: "paper_post_only_false_zero_fee_refuses",
+					mode: "paper" as const,
+					attrs: { post_only: false },
+					feesUsdc: "0",
+					expectOk: false,
+					expectMakerFills: 0,
+					expectUnknownFee: 1,
+					expectUnprovenOrders: 0,
+				},
+				{
+					name: "paper_post_only_positive_fee_is_maker_at_recorded_fee",
+					mode: "paper" as const,
+					attrs: { post_only: true },
+					feesUsdc: "0.1",
+					expectOk: true,
+					expectNet: 5.9,
+					expectMakerFills: 1,
+					expectUnknownFee: 0,
+					expectUnprovenOrders: 0,
+				},
+				{
+					name: "paper_fok_take_recorded_fee_counts",
+					mode: "paper" as const,
+					attrs: { placement: "market_fok", taker: true },
+					feesUsdc: "0.1",
+					expectOk: true,
+					expectNet: 5.9,
+					expectMakerFills: 0,
+					expectUnknownFee: 0,
+					expectUnprovenOrders: 1,
+				},
+				{
+					name: "paper_unstamped_zero_fee_refuses",
+					mode: "paper" as const,
+					attrs: {},
+					feesUsdc: "0",
 					expectOk: false,
 					expectMakerFills: 0,
 					expectUnknownFee: 1,
@@ -2447,7 +2510,9 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					expect(res.data.settled.unknown_fee_fills).toBe(c.expectUnknownFee);
 					expect(res.data.orders.unproven).toBe(c.expectUnprovenOrders);
 					if (c.expectOk) {
-						expect(res.data.settled.net_pnl_usdc).toBe(6);
+						expect(res.data.settled.net_pnl_usdc).toBe(
+							"expectNet" in c ? c.expectNet : 6,
+						);
 					} else {
 						expect(res.data.settled.net_pnl_usdc).toBeNull();
 					}

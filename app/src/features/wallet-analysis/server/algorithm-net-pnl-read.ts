@@ -123,7 +123,8 @@ export function algorithmNetPnlLookbackStart(windowStart: string): string {
  * more than one winner without a payout, no winner at all, or a token whose case-variant
  * rows disagree. Live maker fills come from placement-time `post_only = true`
  * or verified `clob_associated_trades` rows with `venue_fill_role = 'maker'`
- * (a `taker` or `mixed` trade role fails closed even if `post_only = true`).
+ * (a `taker` or `mixed` trade role fails closed even if `post_only = true`). A paper maker fill
+ * is a `post_only = true` paper row with a non-NULL fee (bug.5237).
  */
 export function algorithmNetPnlSelect(args: {
 	accountId: string;
@@ -164,6 +165,16 @@ export function algorithmNetPnlSelect(args: {
 					),
 					false
 				) AS live_maker,
+				-- bug.5237: a paper post-only fill with a recorded fee is a maker fill. The hosted
+				-- engine rejects a post-only order that would cross, so it cannot fill as taker.
+				-- A NULL fee stays unknown; an unstamped fee 0 stays unknown.
+				COALESCE(
+					${f.mode} = 'paper'
+					AND COALESCE(${f.attributes}->>'post_only', '') = 'true'
+					AND ${f.feesUsdc} IS NOT NULL
+					AND ${f.feesUsdc} >= 0,
+					false
+				) AS paper_maker,
 				${f.price} AS price,
 				${f.shares} AS shares,
 				${f.feesUsdc} AS fees_usdc,
@@ -178,7 +189,8 @@ export function algorithmNetPnlSelect(args: {
 		),
 		fv AS (
 			SELECT *, COALESCE(shares > 0 AND price IS NOT NULL AND token_id IS NOT NULL
-				AND side IN ('BUY', 'SELL'), false) AS is_fill
+				AND side IN ('BUY', 'SELL'), false) AS is_fill,
+				(live_maker OR paper_maker) AS maker_known
 			FROM f
 		),
 		legs AS (
@@ -191,12 +203,12 @@ export function algorithmNetPnlSelect(args: {
 				COALESCE(sum(shares) FILTER (WHERE is_fill AND side = 'SELL'), 0) AS sell_shares,
 				COALESCE(sum(price * shares) FILTER (WHERE is_fill AND side = 'SELL'), 0) AS sell_proceeds,
 				COALESCE(sum(CASE
-					WHEN live_maker THEN COALESCE(fees_usdc, 0)
+					WHEN maker_known THEN COALESCE(fees_usdc, 0)
 					WHEN fees_usdc > 0 THEN fees_usdc
 					ELSE 0 END) FILTER (WHERE is_fill), 0) AS fees,
-				count(*) FILTER (WHERE is_fill AND live_maker) AS maker_fills,
-				count(*) FILTER (WHERE is_fill AND NOT live_maker AND fees_usdc > 0) AS recorded_fee_fills,
-				count(*) FILTER (WHERE is_fill AND NOT live_maker
+				count(*) FILTER (WHERE is_fill AND maker_known) AS maker_fills,
+				count(*) FILTER (WHERE is_fill AND NOT maker_known AND fees_usdc > 0) AS recorded_fee_fills,
+				count(*) FILTER (WHERE is_fill AND NOT maker_known
 					AND COALESCE(fees_usdc, 0) <= 0) AS unknown_fee_fills,
 				count(*) FILTER (WHERE NOT is_fill) AS fill_size_unknown
 			FROM fv
