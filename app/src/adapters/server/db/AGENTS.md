@@ -10,6 +10,7 @@
 ## Purpose
 
 Database client singletons and tenant-scoping helpers for PostgreSQL access. App-role (`getAppDb`) and service-role (`getServiceDb`) singletons are in separate files to enable dependency-cruiser enforcement of BYPASSRLS isolation.
+- **Unresolved-orders read report (`fills-unresolved-report.ts`, task.1791071195):** facts, `EXPLAIN (FORMAT JSON)` (no ANALYZE) of `buildUnresolvedOrdersQuery` (the one statement of the order reconciler's cross-tenant read, in `shared/db/order-ledger-predicates.ts`), and an exact-predicate count, each its own READ ONLY transaction with a 5 s timeout so a 57014 in one cannot abort another. Driven by `bootstrap/jobs/fills-unresolved-report.job.ts`.
 
 ## Pointers
 

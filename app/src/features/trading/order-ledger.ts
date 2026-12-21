@@ -54,6 +54,7 @@ import { isFixedQualificationReservation } from "@/features/deploy-qualification
 import {
 	acceptedReservation,
 	activeRestingPosition,
+	buildUnresolvedOrdersQuery,
 	feeProvenanceRetryReadySql,
 	finalCancellationCost,
 	finalCancellationProven,
@@ -354,7 +355,6 @@ const reservedIntentUsdc = sql<string>`CASE
   WHEN ${polyCopyTradeFills.status} = 'filled' AND ${acceptedReservation} > 0 THEN ${acceptedReservation}
   ELSE GREATEST(${intendedReservation}, ${acceptedReservation})
 END`;
-const reconcileAttemptAt = sql`GREATEST(${polyCopyTradeFills.updatedAt}, COALESCE(${polyCopyTradeFills.syncedAt}, ${polyCopyTradeFills.createdAt}))`;
 const hasPositionLifecycleOrExecution = sql`(
   ${polyCopyTradeFills.positionLifecycle} IS NOT NULL
   OR ${polyCopyTradeFills.status} IN ('filled','partial')
@@ -3385,28 +3385,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		async listOpenOrPending(
 			opts?: ListOpenOrPendingOptions,
 		): Promise<LedgerRow[]> {
-			const olderThanMs = opts?.olderThanMs ?? 30_000;
-			const limit = opts?.limit ?? 200;
-
-			const rows = await deps.db
-				.select()
-				.from(polyCopyTradeFills)
-				.where(
-					and(
-						unresolvedOrder,
-						sql`${reconcileAttemptAt} < now() - make_interval(secs => ${olderThanMs} / 1000.0)`,
-					),
-				)
-				.orderBy(
-					// bug.5060 — rows with an exact venue order id are the only ones the
-					// reconciler can resolve; never let permanently-unidentified rows
-					// (no order_id) crowd them out of the bounded batch.
-					sql`(${polyCopyTradeFills.orderId} IS NULL)`,
-					reconcileAttemptAt,
-					polyCopyTradeFills.createdAt,
-					polyCopyTradeFills.clientOrderId,
-				)
-				.limit(limit);
+			// task.1791071195: the statement is built once in shared/db so the
+			// fills-unresolved-report job explains the exact query executed here.
+			const rows = await buildUnresolvedOrdersQuery(deps.db, {
+				olderThanMs: opts?.olderThanMs,
+				limit: opts?.limit,
+			});
 
 			return rows.map(mapLedgerRow);
 		},
