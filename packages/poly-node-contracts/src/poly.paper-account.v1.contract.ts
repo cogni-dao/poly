@@ -18,11 +18,12 @@
  *   - SEED_IS_A_DECIMAL_STRING_ON_THE_WIRE: `seed_usdc` echoes back as a
  *     fixed-point string, not a float, because it originates from a
  *     `numeric(20, 8)` column and JSON numbers cannot carry it losslessly.
- *   - GRANT_CAPS_MIRROR_LIVE: `defaultGrant` reuses the exact shape and bounds
- *     of `poly.wallet.connect.v1`. A paper account whose caps differ from the
- *     live account's is not a twin — `authorizeIntent` enforces caps
- *     identically for both kinds, so divergent caps would silently make the
- *     two un-comparable.
+ *   - ONE_CAP_LAYER (bug.5197): an ordinary paper account's venue enforces no
+ *     grant number. Its only loss, capital and spend limit is the assignment
+ *     guard `risk` policy, so a paper arm and its live twin are comparable on
+ *     identical `risk`. `defaultGrant` is optional for an ordinary account and
+ *     inert at the venue (copy-trade sizing still reads it, task.1791071196); it
+ *     is required for an experiment, whose grant caps stay its own fence.
  *   - IDEMPOTENT: re-posting for a tenant that already holds an active paper
  *     account returns that account with `created: false` rather than erroring.
  * Side-effects: none (schema only)
@@ -59,7 +60,10 @@ export const polyPaperAccountCreateOperation = {
 			 * whose NAV curve is meaningless next to the live one.
 			 */
 			seedUsdc: z.number().positive().min(1).max(1_000_000),
-			/** Mirrors `poly.wallet.connect.v1`'s `defaultGrant` exactly. */
+			/**
+			 * Required for an experiment (its fence). Optional and inert at the
+			 * venue for an ordinary account: see ONE_CAP_LAYER.
+			 */
 			defaultGrant: z
 				.object({
 					perOrderUsdcCap: z.number().positive().min(0.5).max(20),
@@ -68,19 +72,21 @@ export const polyPaperAccountCreateOperation = {
 				.refine((grant) => grant.dailyUsdcCap >= grant.perOrderUsdcCap, {
 					message: "dailyUsdcCap must be >= perOrderUsdcCap",
 					path: ["dailyUsdcCap"],
-				}),
+				})
+				.optional(),
 		})
 		.superRefine((input, ctx) => {
-			if (!input.experiment && input.defaultGrant.dailyUsdcCap > 200) {
+			if (input.experiment && !input.defaultGrant) {
 				ctx.addIssue({
 					code: z.ZodIssueCode.custom,
-					path: ["defaultGrant", "dailyUsdcCap"],
-					message: "ordinary daily cap is at most 200",
+					path: ["defaultGrant"],
+					message: "experiment requires defaultGrant",
 				});
 			}
 			if (
 				input.experiment &&
-				(input.seedUsdc !== 10000 || input.defaultGrant.perOrderUsdcCap > 8)
+				(input.seedUsdc !== 10000 ||
+					(input.defaultGrant?.perOrderUsdcCap ?? 0) > 8)
 			) {
 				ctx.addIssue({
 					code: z.ZodIssueCode.custom,

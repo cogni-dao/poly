@@ -38,6 +38,7 @@
 import type { Database } from "@cogni/db-client";
 import { polyWalletConnections } from "@cogni/db-schema/wallet-connections";
 import { polyWalletGrants } from "@cogni/db-schema/wallet-grants";
+import { PAPER_RUNAWAY_FUSE_USDC_24H } from "./paper-runaway-fuse";
 import { and, eq, isNull, sql } from "drizzle-orm";
 
 import { derivePaperAccountAddress } from "../paper-account-address";
@@ -89,7 +90,14 @@ export type ProvisionPaperAccountInput = {
 	actorKind: "user" | "agent";
 	actorId: string;
 	seedUsdc: number;
-	defaultGrant: { perOrderUsdcCap: number; dailyUsdcCap: number };
+	/**
+	 * Required for an experiment. For an ordinary account it is stored when sent
+	 * (copy-trade sizing still reads it) and the venue does not enforce it; when
+	 * absent the runaway fuse is stored (ONE_CAP_LAYER, bug.5197).
+	 */
+	defaultGrant?:
+		| { perOrderUsdcCap: number; dailyUsdcCap: number }
+		| undefined;
 	experiment?: {
 		experimentId: string;
 		arm: string;
@@ -144,14 +152,15 @@ export async function provisionPaperAccount(
 
 	if (
 		input.experiment &&
-		(input.actorKind !== "agent" ||
+		(!input.defaultGrant ||
+			input.actorKind !== "agent" ||
 			!Number.isSafeInteger(input.experiment.credentialExpiresAtMs) ||
 			new Date(input.experiment.stopAt).getTime() >
 				input.experiment.credentialExpiresAtMs ||
 			input.actorId !== input.createdByUserId ||
 			input.seedUsdc !== 10000 ||
-			input.defaultGrant.perOrderUsdcCap > 8 ||
-			input.defaultGrant.dailyUsdcCap > 10000 ||
+			(input.defaultGrant?.perOrderUsdcCap ?? 0) > 8 ||
+			(input.defaultGrant?.dailyUsdcCap ?? 0) > 10000 ||
 			new Date(input.experiment.stopAt).getTime() <= now.getTime() ||
 			new Date(input.experiment.stopAt).getTime() > now.getTime() + 86400000)
 	)
@@ -202,8 +211,8 @@ export async function provisionPaperAccount(
 				Number(row.paperSeedUsdc) !== input.seedUsdc ||
 				!grant ||
 				Number(grant.per_order_usdc_cap) !==
-					input.defaultGrant.perOrderUsdcCap ||
-				Number(grant.daily_usdc_cap) !== input.defaultGrant.dailyUsdcCap ||
+					input.defaultGrant?.perOrderUsdcCap ||
+				Number(grant.daily_usdc_cap) !== input.defaultGrant?.dailyUsdcCap ||
 				!grant.expires_at ||
 				new Date(grant.expires_at).getTime() !==
 					new Date(input.experiment.stopAt).getTime() ||
@@ -289,8 +298,12 @@ export async function provisionPaperAccount(
 			walletConnectionId: inserted.id,
 			createdByUserId: input.createdByUserId,
 			scopes: [...PAPER_GRANT_SCOPES],
-			perOrderUsdcCap: input.defaultGrant.perOrderUsdcCap.toFixed(2),
-			dailyUsdcCap: input.defaultGrant.dailyUsdcCap.toFixed(2),
+			perOrderUsdcCap: (
+				input.defaultGrant?.perOrderUsdcCap ?? PAPER_RUNAWAY_FUSE_USDC_24H
+			).toFixed(2),
+			dailyUsdcCap: (
+				input.defaultGrant?.dailyUsdcCap ?? PAPER_RUNAWAY_FUSE_USDC_24H
+			).toFixed(2),
 			hourlyFillsCap: PAPER_GRANT_HOURLY_FILLS_CAP,
 			expiresAt: input.experiment ? new Date(input.experiment.stopAt) : null,
 		})

@@ -26,6 +26,7 @@ export {
 	createPaperVenue,
 	evaluatePaperCapWindows,
 	evaluatePaperGrantPreconditions,
+	evaluatePaperRunawayFuse,
 	type PaperAccountIdentity,
 	PaperAccountUnavailableError,
 	type PaperAuthorizeResult,

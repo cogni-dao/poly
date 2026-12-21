@@ -269,16 +269,14 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
       expect(decision.ok).toBe(true);
     });
 
-    it("enforces the paper grant's per-order cap", async () => {
+    it("ONE_CAP_LAYER — an ordinary paper account is not stopped by its grant's per-order or daily number (bug.5197)", async () => {
       const venue = createPaperVenue({ db: asPgDb(getSeedDb()) });
+      // The seeded grant says 5.00 per order and 50.00 per day.
       const decision = await venue.authorizeIntent(paperOnly.billingAccountId, {
         ...BUY,
-        usdcAmount: 5.01,
+        usdcAmount: 500,
       });
-      expect(decision).toEqual({
-        ok: false,
-        reason: "cap_exceeded_per_order",
-      });
+      expect(decision.ok).toBe(true);
     });
 
     it("picks the PAPER grant even when the tenant also holds a live one", async () => {
@@ -295,11 +293,11 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
         );
       expect(paperConnection).toBeDefined();
 
-      // Tighten ONLY the paper grant. If the authorizer read the live row's
-      // grant, this would still authorize.
+      // Take the BUY scope from ONLY the paper grant. If the authorizer read the
+      // live row's grant, this would still authorize.
       await seedDb
         .update(polyWalletGrants)
-        .set({ perOrderUsdcCap: "0.50" })
+        .set({ scopes: ["poly:trade:sell"] })
         .where(
           eq(polyWalletGrants.walletConnectionId, paperConnection?.id ?? "")
         );
@@ -308,7 +306,7 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
       const decision = await venue.authorizeIntent(both.billingAccountId, BUY);
       expect(decision).toEqual({
         ok: false,
-        reason: "cap_exceeded_per_order",
+        reason: "scope_missing",
       });
     });
 
