@@ -29,7 +29,7 @@ Pre-registered test, fit stage done, holdout pending. Item: [spike.5021](https:/
 
 ## What the finding's own table shows (reproduction)
 
-`lockclass.py` reproduces the finding's class table with the proportional rule (unmatched ≤ 10% of the market's filled shares): production 222 markets, 11 locked (+11.11 USDC), 48 loose (+91.93), 36 paired 0.97–1.00 (−23.63), 36 above 1.00 (−64.64), 91 never paired (−71.46); RN1 158 / 1,229 / 249 / 1,000 / 4,305 markets. Output: `lockclass-prod-results.txt`, `lockclass-rn1-results.txt`.
+`lockclass.py` reproduces the finding's class table with the proportional rule (unmatched ≤ 10% of the market's filled shares): production 222 markets, 11 locked (+11.11 USDC), 48 loose (+91.93), 36 paired 0.97–1.00 (−23.63), 36 above 1.00 (−64.64), 91 never paired (−71.46); RN1 158 / 1,229 / 249 / 1,000 / 4,305 markets. Output: `lockclass-prod-results.txt`, `lockclass-rn1-results.txt`. The markout figures and class totals of the baseline read come from `scripts/baseline-decomp.py` and `baseline-results.txt`; that output still prints the older 5-share lock rule, and the finding uses the 10% rule of `lockclass.py`.
 
 ## Files
 
@@ -42,6 +42,7 @@ Pre-registered test, fit stage done, holdout pending. Item: [spike.5021](https:/
 | `scripts/report.py` | joins settlement, event-cluster bootstrap, fit gate and holdout pass |
 | `scripts/prod.py` | production first-fill descriptive table |
 | `scripts/lockclass.py` | proportional-rule lock classes for any wallet pull |
+| `scripts/baseline-decomp.py`, `baseline-results.txt` | the baseline read's fill decomposition and markouts (needs the baseline pull) |
 
 ## Run
 
