@@ -1,6 +1,6 @@
 # Real-fill counterfactual replay of the production sports maker (2026-12-21)
 
-**No rule built from the maker's existing config keys makes its fills profitable. Every slice of its 1,801 real fills loses about 1.5 c a share within 5 minutes, while the average maker fill on the same tapes loses nothing (+0.28 c, not distinguishable from 0). The loss is which prints reach us, not a parameter.**
+**No rule built from the maker's existing config keys makes its fills profitable. Its 1,801 real fills lose 1.46 c a share within 5 minutes, and 21 of the 22 slices with over 100 fills lose 0.4 to 2.1 c, while every print on the same tapes, as a maker bid would see it, loses nothing (+0.28 c, not distinguishable from 0). The loss is which prints reach us, not a parameter.**
 
 Work item: [task.1791071146](https://poly.cognidao.org/work/items/task.1791071146). Strategy row: [poly-strategy-index](https://poly.cognidao.org/knowledge/poly-strategy-index) row 1. Roadmap table: [market-making-roadmap](https://poly.cognidao.org/knowledge/market-making-roadmap) §Choose the next maker experiment.
 
@@ -36,7 +36,7 @@ All numbers are in `results.txt`. 43 rules, one 27-cell scan and two descriptive
 | T11 filled-leg pause (3) | 60, 120, 300 s | −1.31 to −1.48 c a share: no change |
 | T12 stale-quote filter (2) | keep fills with ≥ 1 c or ≥ 2 c of edge to the last print | −1.56, −1.89 c a share |
 | T13 game clock (2) | first 30 minutes, later | −1.35, −1.59 c a share |
-| T14 selection scan (27 cells) | sport, market type, volume, price, clock, hour | 0 cells pass; cells with over 100 fills read −0.4 to −2.1 c a share |
+| T14 selection scan (27 cells) | sport, market type, volume, price, clock, hour | 0 cells pass; 21 of the 22 cells with over 100 fills read −0.4 to −2.1 c a share (cs2, 191 fills: +0.13, negative in the older half) |
 
 Falsification of my own first read: on all fills, legs under 0.50 lose and legs above gain, which looked like an entry-price lever. On the first fill of each condition only (383 true flat entries) the bands are not monotone and flip sign between halves (0.20–0.30: +43.9% then −59.3%). The lever does not survive; no entry-band rule is proposed.
 
@@ -64,7 +64,7 @@ The pre-registered calibration check failed. A "through print" (sell pressure at
 
 ## What this means
 
-1. Makers as a group break even at 5 minutes on these markets. Poly's fills are about 1.5 c a share worse than that average at every quote distance tried and in every slice.
+1. Makers as a group break even at 5 minutes on these markets. Poly's fills are about 1.5 c a share worse than that average at every quote distance tried and in 21 of 22 large slices.
 2. Caps, hedge ceilings, entry bands, pauses and selectors do not change which prints reach us. Moving the bid back makes it worse.
 3. The average maker margin at the print is about zero and well under one 1-cent tick, so improving the bid by a tick costs more than the print pays. What separates makers is who is still resting when the adverse print arrives.
 4. Tape filters on the 5 s before a fill (velocity, stale quote) change nothing, so the adverse move starts with the print that fills us. No rule that reads only the public book before the print can avoid it.
