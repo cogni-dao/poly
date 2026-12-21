@@ -4,7 +4,8 @@
 /**
  * Module: `@bootstrap/capabilities/algorithm-net-pnl-calculator`
  * Purpose: The node calculator `poly.algorithm-net-pnl@1`: net P&L after fees of one
- *   algorithm in one billing account over `[T − days, T)`, plus its guardrails
+ *   algorithm in one billing account over `[T − days, T)` or `[T − hours, T)` (settle-time
+ *   keyed; task.1791071206), net per settled market and the settled-market count, plus its guardrails
  *   `fills_count` and `taker_order_count` (task.1791071044, design atom
  *   `independent-paper-pnl-design`). The maker canary and `goal-dao-profit` read it.
  * Scope: No venue call. It reads the aggregate of `poly.account.algorithm-net-pnl.v1`
@@ -17,6 +18,7 @@
  *   - UNKNOWN_IS_UNAVAILABLE: an unknown fee basis, fill size, net-short token, outcome
  *     conflict, lookback truncation, mixed modes or an unstamped order refuses with a
  *     stable detail; no settled market refuses `net_pnl` with `zero_denominator`.
+ *     The per-market outputs refuse `insufficient_history` at 0 markets (goal page `building`).
  *     Never a 0 reading for unknown. `net_pnl` is realized only: open markets are counted
  *     in evidence, never marked.
  * Side-effects: IO (app-role DB reads through the reader)
@@ -42,17 +44,45 @@ const OUTPUTS = {
 	net_pnl: { unit: "usdc", display: "volume" },
 	fills_count: { unit: "fills", display: "volume" },
 	taker_order_count: { unit: "orders", display: "volume" },
+	/** Net USDC per settled market (task.1791071206): one ratio of two aggregate fields. */
+	net_per_market: { unit: "usdc per market", display: "volume" },
+	settled_markets: { unit: "markets", display: "volume" },
 } as const;
 export type AlgorithmNetPnlOutput = keyof typeof OUTPUTS;
 type Output = AlgorithmNetPnlOutput;
 
-export const AlgorithmNetPnlParamsSchema = z.strictObject({
-	algorithm_id: PolyAlgorithmFamilyIdSchema,
-	billing_account_id: z.string().uuid(),
-	days: z.number().int().min(1).max(30),
-	output: z.enum(Object.keys(OUTPUTS) as [Output, ...Output[]]),
-});
+/**
+ * Exactly one window mode: `days` (1-30) or `hours` (1-23; 24 h is `days: 1`). Rows that
+ * carry `days` keep their stored params and identity.
+ */
+export const AlgorithmNetPnlParamsSchema = z
+	.strictObject({
+		algorithm_id: PolyAlgorithmFamilyIdSchema,
+		billing_account_id: z.string().uuid(),
+		days: z.number().int().min(1).max(30).optional(),
+		hours: z.number().int().min(1).max(23).optional(),
+		output: z.enum(Object.keys(OUTPUTS) as [Output, ...Output[]]),
+	})
+	.refine((p) => (p.days === undefined) !== (p.hours === undefined), {
+		message: "exactly one of `days` or `hours`",
+		path: ["days"],
+	});
 export type AlgorithmNetPnlParams = z.infer<typeof AlgorithmNetPnlParamsSchema>;
+
+export const windowSecondsOf = (p: AlgorithmNetPnlParams): number =>
+	p.days !== undefined ? p.days * 86_400 : (p.hours as number) * 3_600;
+
+/**
+ * Net USDC per settled market. The one definition site: null for 0 markets or an unknown
+ * net (never 0); the refusal chain runs first, so a served value always has both.
+ */
+export function netPerMarket(
+	net: number | null,
+	markets: number,
+): number | null {
+	if (net === null || !(markets > 0)) return null;
+	return net / markets;
+}
 
 export type AlgorithmNetPnlRequest = {
 	billingAccountId: string;
@@ -127,7 +157,15 @@ export function algorithmNetPnlRefusal(
 	if (s.outcome_conflicts > 0)
 		return incomplete(`outcome_conflict:${s.outcome_conflicts}`);
 	if (s.markets === 0)
-		return { reason: "zero_denominator", detail: "no_resolved_markets" };
+		// The per-market outputs read `building` on the goal page (insufficient_history);
+		// `net_pnl` keeps its existing reason.
+		return {
+			reason:
+				output === "net_per_market" || output === "settled_markets"
+					? "insufficient_history"
+					: "zero_denominator",
+			detail: "no_resolved_markets",
+		};
 	if (s.net_pnl_usdc === null) return incomplete("net_pnl_unavailable");
 	return null;
 }
@@ -138,6 +176,9 @@ function outputValue(
 ): number {
 	if (output === "fills_count") return a.settled.fills;
 	if (output === "taker_order_count") return a.orders.taker;
+	if (output === "settled_markets") return a.settled.markets;
+	if (output === "net_per_market")
+		return netPerMarket(a.settled.net_pnl_usdc, a.settled.markets) as number;
 	return a.settled.net_pnl_usdc as number;
 }
 
@@ -153,7 +194,7 @@ export function createAlgorithmNetPnlCalculator(deps: {
 		display: "volume",
 		displayFor: (params) => shape(params).display,
 		windowSeconds: (params) =>
-			AlgorithmNetPnlParamsSchema.parse(params).days * 86_400,
+			windowSecondsOf(AlgorithmNetPnlParamsSchema.parse(params)),
 		paramsSchema: AlgorithmNetPnlParamsSchema,
 		budget: ALGORITHM_NET_PNL_BUDGET,
 		compute: async (params, ctx): Promise<MetricSample> => {
