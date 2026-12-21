@@ -1,0 +1,38 @@
+spike.5022 pre-registration: which classes of settled production maker markets carry the loss, and does one clear the checklist as a named maker-only cut?
+Author: Quant dev. Written and committed before any per-class outcome is computed. Maker-only: no taker anything. Research only: no production write, config, paper arm or account control.
+Governing atoms: poly-quant-analyst, quant-proof-checklist, poly-algo-experiments, market-making-roadmap, prediction-market-mm-principles.
+
+DISCLOSURE (what I already know, so the read is not blind)
+- Dev-manager descriptive reads on the item task.1791071146 (2026-12-21 06:14Z, wallet 0x41a7ec25dc776bc364452c5c5cc936ffc6d5f296): 7 days 222 resolved markets, 168 events, net -56.69 USDC; one day 107 resolved markets net -64.22 USDC, of which the 28 markets that ended with 5 to 10 unmatched shares lost -71.33 USDC and the 72 that ended with 5 or fewer made +7.56. Classes there were chosen after the outcomes were read. This pre-registration does not treat those numbers as evidence. It fixes classes, cut mappings and the pass rule now, then reads once.
+- I have not computed any per-class number from raw fills before this commit. The script smoke test (below) runs only on the cap-5 era, which the primary set excludes.
+
+DATA (real data only; at most one week)
+- Production maker wallet 0x41a7ec25dc776bc364452c5c5cc936ffc6d5f296 (account 2aa53f4c), public Data API v2 /activity TRADE rows. Resolution and event cluster key from Gamma /markets by conditionId: closed true, outcomePrices a binary vector summing to 1; cluster key events[0].slug, fallback the market slug.
+- Window: markets whose first fill time is in [W0, E), W0 = run time minus 7 days. The pull starts one day earlier (8 days) only so that a market with an earlier first fill is recognised and dropped as pre-window, not scored from a partial fill list. E = 2026-12-21T08:19:33Z (the inventoryCapShares 10 -> 5 change, rev 31). Markets whose first fill is at or after E are the cap-5 era: counted and described only, never in a class test. Unresolved markets are excluded and counted.
+- Fees 0 (post-only maker; the activity feed carries no fee rows; maker-net-pnl-7d reads fees 0). Net per market = sum over outcomes of shares x payout - cost (SELL rows count negative).
+
+UNIT AND CLASSES (one unit = one market; a market belongs to one bin per dimension)
+- U: unmatched shares at settlement |sh0 - sh1|: [0,1], (1,5], (5,10], (10, inf).
+- P: price band of the market's first fill (fill price of its first TRADE row): [0.20,0.40), [0.40,0.60), [0.60,0.80], other (outside 0.20-0.80, counted not tested).
+- S: pair cost of the matched shares, sum of volume-weighted average prices of the two legs, only for markets with at least 1 matched share: <=0.96, (0.96,1.00], >1.00.
+- C: market cost in USDC: <=10, (10,30], >30.
+- G: sport = first token of the market slug; sports with fewer than 30 markets collapse into "other".
+- N (trial count) = number of bins in U, P (3 tested bins), S, C and G after collapse; recorded in the output. All bins are reported; no other cut of the data is run.
+
+CUT MAPPING (a class names a cut only through a bid-time rule with one component home)
+- U bins: the planner inventory cap (algorithm, `config.inventoryCapShares`, already 5 in production since E; this spike reports what the cap-10 era says).
+- P bins: planner `maxEntryBidPrice` (algorithm; PR #628, default off).
+- S bins: planner `pairSum` / `maxHedgePairSum` (algorithm).
+- C bins: planner `marketCapUsd` (algorithm).
+- G bins: market selector version (selector). A guard stop is never a cut.
+- The removal counterfactual is "the class's markets are not entered": saving = -class net. It ignores how other markets would change and is an upper bound on what a cut can save.
+
+PASS RULE (a loss class names a cut) all four must hold
+1. At least 30 markets and at least 20 events in the class.
+2. Event-cluster bootstrap (resample events with replacement, 20,000 resamples, seed 5022) of the class mean net per market: the (1 - 0.05/N) percentile, one-sided, is below 0.
+3. The class mean net is below 0 in both halves of a fixed random event split (half = parity of the first byte of sha256(event slug)).
+4. The class net stays below 0 after dropping its 5 worst markets.
+A class that fails any rule is reported as not named. If no class passes, the result is "no class clears the checklist" and no cut is named. Passing is a lead for a pre-registered arm, never proof of edge: quant-proof-checklist n* and the arm read still apply. Also reported, descriptively only: all-market net with an event-cluster interval; the cap-5 era n and net.
+
+RUN
+- scripts/loss_classes.py, one run on all data after this commit. The smoke test (`--smoke`) pulls the last 8 hours, which is only cap-5 era, and prints counts only. A bug fix after the first full run is allowed only if it does not change a class definition or the pass rule, and it is disclosed.
