@@ -71,6 +71,8 @@ import {
 	type LeaderLockSession,
 } from "@/bootstrap/jobs/job-leader-elector";
 
+import { registerBackendInspector } from "./service-pool-diagnostics";
+
 /** `application_name` of the leader-lock backend in pg_stat_activity. */
 export const DEFAULT_APPLICATION_NAME = "cogni_job_leader";
 
@@ -215,6 +217,37 @@ export async function createJobLeaderLockSession(
 		}
 	};
 
+	/**
+	 * task.1791071195 step 1b (poly-service-pool-callers, Diagnostics): the service-read watchdog's
+	 * pg_stat_activity inspect runs here, on this session's own connection, so it never queues a
+	 * unit on the service pool it is diagnosing. Bounded at 1 s like the watchdog's own budget;
+	 * `undefined` when the session is closed or the read fails or times out. Never throws.
+	 */
+	const inspectBackends = async (
+		inspectedApplicationName: string,
+	): Promise<Array<Record<string, unknown>> | undefined> => {
+		if (broken) return undefined;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const rows = await Promise.race([
+				sql`SELECT pid, state, wait_event_type, wait_event,
+						backend_start, xact_start, query_start, state_change, left(query, 200) AS query
+					FROM pg_stat_activity
+					WHERE application_name = ${inspectedApplicationName}
+						AND usename = current_user
+						AND pid <> pg_backend_pid()`,
+				new Promise<undefined>((resolve) => {
+					timer = setTimeout(() => resolve(undefined), 1_000);
+					timer.unref?.();
+				}),
+			]).finally(() => clearTimeout(timer));
+			return rows?.map((row) => ({ ...row }));
+		} catch {
+			return undefined;
+		}
+	};
+	const unregisterInspector = registerBackendInspector(inspectBackends);
+
 	return {
 		async tryAcquire(): Promise<boolean> {
 			if (broken) {
@@ -304,6 +337,7 @@ export async function createJobLeaderLockSession(
 			}
 		},
 		async dispose(): Promise<void> {
+			unregisterInspector();
 			if (!broken) {
 				// Releases every hold-count of every advisory lock this session
 				// took (HEARTBEAT_IS_REACQUIRE bumps the count each probe), so a

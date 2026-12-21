@@ -29,6 +29,7 @@ import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { sql } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 import { createJobLeaderLockSession } from "@/adapters/server/db/job-leader-lock.client";
+import { inspectViaLeaderSession } from "@/adapters/server/db/service-pool-diagnostics";
 
 /** Longer than postgres-js's first re-dial backoff (0.5-1.5s) on the pre-fix adapter. */
 const REDIAL_WINDOW_MS = 3_500;
@@ -141,3 +142,40 @@ async function waitForNoBackends(applicationName: string): Promise<void> {
 	}
 	expect(await backendsNamed(applicationName)).toBe(0);
 }
+
+describe("service-read inspect runs on the leader-lock connection (task.1791071195 step 1b)", () => {
+	it("reads another tagged backend's pg_stat_activity row through the session, and skips once the session is gone", async () => {
+		const connectionString = process.env.DATABASE_SERVICE_URL ?? "";
+		const targetName = `inspect-target-${process.pid}`;
+		const readerName = `inspect-reader-${process.pid}`;
+		const target = await createJobLeaderLockSession({
+			connectionString,
+			applicationName: targetName,
+			lockKeyText: `poly:job-runner:test-inspect-target-${process.pid}`,
+		});
+		const reader = await createJobLeaderLockSession({
+			connectionString,
+			applicationName: readerName,
+			lockKeyText: `poly:job-runner:test-inspect-reader-${process.pid}`,
+		});
+		try {
+			// The last session created owns the slot: its connection answers the read.
+			const rows = await inspectViaLeaderSession(targetName);
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toHaveProperty("pid");
+			expect(rows[0]).toHaveProperty("state");
+			expect(rows[0]).not.toHaveProperty("application_name");
+			// A tag nobody holds reads as zero backends, not as an error.
+			expect(await inspectViaLeaderSession(`inspect-none-${process.pid}`)).toEqual(
+				[],
+			);
+		} finally {
+			await reader.dispose();
+			// The reader unregistered itself: the read now skips with a named error.
+			await expect(inspectViaLeaderSession(targetName)).rejects.toThrow(
+				"inspect_no_leader_session",
+			);
+			await target.dispose();
+		}
+	}, 30_000);
+});

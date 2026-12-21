@@ -39,11 +39,11 @@ import {
 } from "./drizzle.service-client";
 import {
   createServiceReadHandle,
-  inspectServiceReadGeneration,
   readRoleStatementTimeoutMs,
   type ServiceReadHandle,
   terminateServiceReadGeneration,
 } from "./service-read-handle";
+import { inspectViaLeaderSession } from "./service-pool-diagnostics";
 
 /** Boot id for generation tags: 8 base36 time chars + 6 hex random, unique per process. */
 function newBootId(): string {
@@ -82,8 +82,10 @@ export function getServiceReadHandle(): ServiceReadHandle {
           budget,
           { generation, applicationName }
         ),
+      // task.1791071195 step 1b: the stalled generation's pg_stat_activity read goes over the
+      // job-leader-lock connection, never the service pool this watchdog is diagnosing.
       inspectGeneration: (applicationName) =>
-        inspectServiceReadGeneration(getServiceDb(), applicationName),
+        inspectViaLeaderSession(applicationName),
       terminateGeneration: (applicationName) =>
         terminateServiceReadGeneration(getServiceDb(), applicationName),
       log: {
