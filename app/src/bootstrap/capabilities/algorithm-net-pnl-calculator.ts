@@ -18,6 +18,7 @@
  *   - UNKNOWN_IS_UNAVAILABLE: an unknown fee basis, fill size, net-short token, outcome
  *     conflict, lookback truncation, mixed modes or an unstamped order refuses with a
  *     stable detail; no settled market refuses `net_pnl` with `zero_denominator`.
+ *     The per-market outputs refuse `insufficient_history` at 0 markets (goal page `building`).
  *     Never a 0 reading for unknown. `net_pnl` is realized only: open markets are counted
  *     in evidence, never marked.
  * Side-effects: IO (app-role DB reads through the reader)

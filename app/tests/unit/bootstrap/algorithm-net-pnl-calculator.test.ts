@@ -314,7 +314,10 @@ describe("poly.algorithm-net-pnl@1 short-window modes (task.1791071206)", () => 
 	};
 
 	it("takes exactly one of days or hours, within range", () => {
-		expect(AlgorithmNetPnlParamsSchema.safeParse(hourParams("net_per_market")).success).toBe(true);
+		expect(
+			AlgorithmNetPnlParamsSchema.safeParse(hourParams("net_per_market"))
+				.success,
+		).toBe(true);
 		for (const bad of [
 			hourParams("net_per_market", { days: 7 }),
 			{ ...hourParams("net_per_market"), hours: undefined },
@@ -325,7 +328,11 @@ describe("poly.algorithm-net-pnl@1 short-window modes (task.1791071206)", () => 
 			expect(AlgorithmNetPnlParamsSchema.safeParse(bad).success).toBe(false);
 		}
 		// existing rows keep their params: days alone still parses
-		expect(AlgorithmNetPnlParamsSchema.safeParse(params("net_pnl")).success).toBe(true);
+		expect(
+		const stored = params("net_pnl");
+		expect(AlgorithmNetPnlParamsSchema.parse(stored)).toEqual(stored);
+			AlgorithmNetPnlParamsSchema.safeParse(params("net_pnl")).success,
+		).toBe(true);
 	});
 
 	it("windowSeconds follows the mode", () => {
@@ -340,15 +347,24 @@ describe("poly.algorithm-net-pnl@1 short-window modes (task.1791071206)", () => 
 		const per = await calculator.compute(hourParams("net_per_market"), ctx);
 		const count = await calculator.compute(hourParams("settled_markets"), ctx);
 		expect(net).toMatchObject({ value: -1.1, complete: true });
-		expect(per).toMatchObject({ value: -0.55, unit: "usdc per market", complete: true });
+		expect(per).toMatchObject({
+			value: -0.55,
+			unit: "usdc per market",
+			complete: true,
+		});
 		expect(count).toMatchObject({ value: 2, unit: "markets", complete: true });
 	});
 
 	it("refuses 0 markets as insufficient_history for the new outputs, zero_denominator for net_pnl", async () => {
-		const { calculator } = calculatorFor(ok(compose({ settled_markets: "0", settled_fills: "0" })));
+		const { calculator } = calculatorFor(
+			ok(compose({ settled_markets: "0", settled_fills: "0" })),
+		);
 		for (const output of ["net_per_market", "settled_markets"]) {
 			const sample = await calculator.compute(hourParams(output), ctx);
-			expect(sample).toMatchObject({ complete: false, reason: "insufficient_history" });
+			expect(sample).toMatchObject({
+				complete: false,
+				reason: "insufficient_history",
+			});
 			expect(sample.evidenceRefs).toContain("detail=no_resolved_markets");
 		}
 		const net = await calculator.compute(hourParams("net_pnl"), ctx);
@@ -356,14 +372,29 @@ describe("poly.algorithm-net-pnl@1 short-window modes (task.1791071206)", () => 
 	});
 
 	it("lets lookback incompleteness and unknown fees beat the count check", async () => {
-		const incomplete = calculatorFor(ok(compose({ settled_markets: "0", lookback_complete: false, lookback_truncated: "1" }))).calculator;
-		expect(await incomplete.compute(hourParams("settled_markets"), ctx)).toMatchObject({
+		const incomplete = calculatorFor(
+			ok(
+				compose({
+					settled_markets: "0",
+					lookback_complete: false,
+					lookback_truncated: "1",
+				}),
+			),
+		).calculator;
+		expect(
+			await incomplete.compute(hourParams("settled_markets"), ctx),
+		).toMatchObject({
 			reason: "insufficient_history",
 		});
-		const fee = calculatorFor(ok(compose({ unknown_fee_fills: "1" }))).calculator;
+		const fee = calculatorFor(
+			ok(compose({ unknown_fee_fills: "1" })),
+		).calculator;
 		for (const output of ["net_per_market", "settled_markets"]) {
 			const sample = await fee.compute(hourParams(output), ctx);
-			expect(sample).toMatchObject({ complete: false, reason: "incomplete_or_invalid_source" });
+			expect(sample).toMatchObject({
+				complete: false,
+				reason: "incomplete_or_invalid_source",
+			});
 			expect(sample.evidenceRefs).toContain("detail=fee_basis_unavailable:1");
 		}
 	});
@@ -376,7 +407,9 @@ describe("poly.algorithm-net-pnl@1 short-window modes (task.1791071206)", () => 
 
 	it("keeps the observation unit equal to the binding unit string", () => {
 		const { calculator } = calculatorFor(ok(compose()));
-		expect(calculator.unitFor?.(hourParams("net_per_market"))).toBe("usdc per market");
+		expect(calculator.unitFor?.(hourParams("net_per_market"))).toBe(
+			"usdc per market",
+		);
 		expect(calculator.unitFor?.(params("net_pnl"))).toBe("usdc");
 	});
 });
