@@ -1190,8 +1190,15 @@ describe("saved metadata publication and indexed exact identity reads", () => {
 		const evidence = rows<unknown>(await db.execute(query));
 		const queryWallMs = performance.now() - queryStartedAt;
 		expect(evidence.length).toBeLessThanOrEqual(24);
+		// ANALYZE alone cannot pin the plan: a small table can still price a Seq Scan
+		// lowest. With seqscan off, a Seq Scan appears only when no index path exists.
 		const result = rows<{ "QUERY PLAN": ExplainedPlan[] }>(
-			await db.execute(sql`EXPLAIN (FORMAT JSON, ANALYZE, BUFFERS) ${query}`),
+			await db.transaction(async (tx) => {
+				await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+				return tx.execute(
+					sql`EXPLAIN (FORMAT JSON, ANALYZE, BUFFERS) ${query}`,
+				);
+			}),
 		);
 		const plan = result[0]?.["QUERY PLAN"][0]?.Plan;
 		if (!plan) throw new Error("Missing Postgres EXPLAIN plan");
@@ -2161,6 +2168,8 @@ describe("bounded PAPER saved-origin metadata authorization", () => {
 					);
 					expect(evidence.length).toBeLessThanOrEqual(24);
 					const plans: Plan[][] = [];
+					// Same rule as the sparse-token case: no Seq Scan means an index path exists.
+					await tx.execute(sql`SET LOCAL enable_seqscan = off`);
 					for (const query of [descriptorQuery, metadataQuery]) {
 						const result = rows<{ "QUERY PLAN": ExplainedPlan[] }>(
 							await tx.execute(

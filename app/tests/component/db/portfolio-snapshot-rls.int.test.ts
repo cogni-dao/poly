@@ -560,17 +560,22 @@ describe("portfolio snapshot delegated SELECT (migration 0075)", () => {
      * `agent_has_scope()` filter, not a join. Deliberately NOT asserted: which
      * index the planner picks. That is cost-based and fixture-size dependent.
      * With only a few owners a billing_accounts sequential scan is cheaper
-     * and legitimate, so these tests add unrelated owner/account cardinality
-     * and fresh statistics before asserting selective access. Wallet/grant
-     * fixtures and planner settings stay unchanged. Pinning an index name
-     * would still assert a fixture property rather than the policy contract.
+     * and legitimate, and a 1-row poly_wallet_connections is too, whatever its
+     * statistics (bug.5240). So these tests add unrelated owner/account
+     * cardinality and fresh statistics, then plan with seqscan off: a Seq Scan
+     * appears only when no index path exists. Wallet/grant fixtures stay
+     * unchanged. Pinning an index name would still assert a fixture property
+     * rather than the policy contract.
      */
     async function identityPlan(principalId: string): Promise<string> {
       const rows = await withTenantScope(
         db,
         userActor(toUserId(principalId)),
-        async (tx) =>
-          tx.execute(sql`
+        async (tx) => {
+          // Fresh statistics cannot pin a 1-row table: it can price a Seq Scan
+          // lowest. With seqscan off a Seq Scan appears only if no index path exists.
+          await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+          return tx.execute(sql`
             EXPLAIN (FORMAT JSON)
             SELECT
               lower(COALESCE(funder_address, address)) AS address,
@@ -583,7 +588,8 @@ describe("portfolio snapshot delegated SELECT (migration 0075)", () => {
               AND revoked_at IS NULL
             ORDER BY created_at DESC
             LIMIT 1
-          `)
+          `);
+        }
       );
       const normalized = Array.isArray(rows)
         ? rows
