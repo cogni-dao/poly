@@ -130,6 +130,27 @@ export function startMakerControlRuntime(deps: {
 				observedAt: Date;
 			},
 		): Promise<void>;
+		/**
+		 * task.1791071193: every due enabled lane's observation in one statement. When
+		 * absent the runtime writes each lane's heartbeat on its own.
+		 */
+		setObservations?(
+			items: readonly {
+				key: {
+					billingAccountId: string;
+					environment: string;
+					algorithmId: string;
+				};
+				observation: {
+					observedRevision: number;
+					leaderEpoch: number;
+					buildSha: string;
+					plannerDigest: string;
+					stopStatus: "STOPPING" | "STOPPED" | "UNCONFIRMED" | "ENABLED";
+					observedAt: Date;
+				};
+			}[],
+		): Promise<void>;
 		setObservationSlate?(
 			key: {
 				billingAccountId: string;
@@ -550,6 +571,81 @@ export function startMakerControlRuntime(deps: {
 		return allComplete;
 	};
 
+	/** Enabled lanes whose heartbeat is due; one `setObservations` statement writes them all. */
+	const dueHeartbeats = new Map<
+		string,
+		{
+			row: MakerRuntimeControl;
+			state: { revision: number; at: number; pending: boolean };
+		}
+	>();
+	const flushHeartbeats = () => {
+		if (dueHeartbeats.size === 0) return;
+		const batch = [...dueHeartbeats.values()];
+		dueHeartbeats.clear();
+		const buildSha = deps.buildSha;
+		const write = deps.store.setObservations;
+		const current = batch.filter(
+			({ row }) =>
+				active() &&
+				admitted.get(row.billingAccountId) === row.revision &&
+				controlsByAccount.get(row.billingAccountId)?.revision ===
+					row.revision &&
+				fence.allows(row.billingAccountId, row.revision),
+		);
+		for (const entry of batch) {
+			if (!current.includes(entry)) entry.state.pending = false;
+		}
+		if (current.length === 0) return;
+		if (!write || !buildSha) {
+			for (const entry of current) entry.state.pending = false;
+			return;
+		}
+		const observedAt = new Date();
+		void Promise.resolve(
+			write.call(
+				deps.store,
+				current.map(({ row }) => ({
+					key: {
+						billingAccountId: row.billingAccountId,
+						environment: row.environment,
+						algorithmId: row.algorithmId,
+					},
+					observation: {
+						observedRevision: row.revision,
+						stopStatus: "ENABLED" as const,
+						observedAt,
+						leaderEpoch: deps.leaderEpoch,
+						buildSha,
+						plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
+					},
+				})),
+			),
+		)
+			.then(() => {
+				for (const { row, state } of current) {
+					state.at = performance.now();
+					observedRevisionByAccount.set(row.billingAccountId, row.revision);
+					flushSlate(row.billingAccountId);
+				}
+			})
+			.catch(() => {
+				for (const { row } of current)
+					deps.emit(
+						{
+							event: EVENT_NAMES.POLY_MAKER_CONTROL,
+							billing_account_id: row.billingAccountId,
+							revision: row.revision,
+							phase: "observation_failed",
+						},
+						"maker observation failed",
+					);
+			})
+			.finally(() => {
+				for (const { state } of current) state.pending = false;
+			});
+	};
+
 	const acknowledgeEnabled = (row: MakerRuntimeControl) => {
 		const account = row.billingAccountId;
 		if (
@@ -576,6 +672,11 @@ export function startMakerControlRuntime(deps: {
 			return;
 		state.pending = true;
 		const snapshot = state;
+		if (deps.store.setObservations && deps.buildSha) {
+			// One statement for every lane due this tick; flushed at the top of the next poll.
+			dueHeartbeats.set(account, { row, state: snapshot });
+			return;
+		}
 		void Promise.resolve(
 			observe(row, {
 				observedRevision: row.revision,
@@ -999,6 +1100,7 @@ export function startMakerControlRuntime(deps: {
 	}
 
 	const poll = () => {
+		flushHeartbeats();
 		reconcile();
 		if (!active()) return;
 		prune();

@@ -207,6 +207,40 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
         on conflict (billing_account_id, environment, algorithm_id) do update set observed_revision = excluded.observed_revision, leader_epoch = excluded.leader_epoch, build_sha = excluded.build_sha, planner_digest = excluded.planner_digest, stop_status = excluded.stop_status, observed_at = excluded.observed_at
         where poly_algorithm_observations.observed_revision <= excluded.observed_revision and poly_algorithm_observations.observed_at <= excluded.observed_at`);
 		},
+		/**
+		 * task.1791071193 (poly-service-pool-statements, Heartbeat): every due ENABLED lane's
+		 * observation in ONE statement. INSERT first so the pool tracker names the maker
+		 * table. One row per account (callers dedupe; a repeat key in one statement cannot
+		 * update twice). Each row keeps the single-row guards: its control revision must
+		 * still match, and an older revision or timestamp never overwrites a newer row.
+		 */
+		async setObservations(
+			items: readonly {
+				key: MakerControlKey;
+				observation: MakerControlObservation;
+			}[],
+		) {
+			if (items.length === 0) return;
+			const rows = JSON.stringify(
+				items.map(({ key, observation }) => ({
+					billing_account_id: key.billingAccountId,
+					environment: key.environment,
+					algorithm_id: key.algorithmId,
+					observed_revision: observation.observedRevision,
+					leader_epoch: observation.leaderEpoch,
+					build_sha: observation.buildSha,
+					planner_digest: observation.plannerDigest,
+					stop_status: observation.stopStatus,
+					observed_at: observation.observedAt.toISOString(),
+				})),
+			);
+			await db.execute(sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, leader_epoch, build_sha, planner_digest, stop_status, observed_at)
+        select c.billing_account_id, c.environment, c.algorithm_id, c.revision, v.leader_epoch, v.build_sha, v.planner_digest, v.stop_status, v.observed_at
+        from jsonb_to_recordset(${rows}::jsonb) as v(billing_account_id text, environment text, algorithm_id text, observed_revision integer, leader_epoch integer, build_sha text, planner_digest text, stop_status text, observed_at timestamptz)
+        join poly_algorithm_controls c on c.billing_account_id = v.billing_account_id and c.environment = v.environment and c.algorithm_id = v.algorithm_id and c.revision = v.observed_revision
+        on conflict (billing_account_id, environment, algorithm_id) do update set observed_revision = excluded.observed_revision, leader_epoch = excluded.leader_epoch, build_sha = excluded.build_sha, planner_digest = excluded.planner_digest, stop_status = excluded.stop_status, observed_at = excluded.observed_at
+        where poly_algorithm_observations.observed_revision <= excluded.observed_revision and poly_algorithm_observations.observed_at <= excluded.observed_at`);
+		},
 		async setObservationSlate(
 			key: MakerControlKey,
 			write: MakerControlSlateWrite,
