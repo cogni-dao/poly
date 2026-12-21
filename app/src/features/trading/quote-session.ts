@@ -256,6 +256,12 @@ export interface QuoteDecision {
 	readonly orders: readonly QuoteOrderIntent[];
 	readonly cancellations: readonly QuoteCancelDirective[];
 	readonly lineage: OrderLedgerAlgorithmLineage;
+	/**
+	 * Hash of the resolved entry config the lane started from, stamped on order
+	 * rows as `attributes.entry_config_hash` (task.1791071163). Observation only;
+	 * absent when the assignment carries none.
+	 */
+	readonly entryConfigHash?: string;
 	readonly inputSnapshot: OrderLedgerAlgorithmInputSnapshot;
 	/** Decision-row intent body: plan, diagnostics, planner digest. */
 	readonly record: Record<string, unknown>;
@@ -2345,6 +2351,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				quote_level: String(order.level),
 				placement_meta: order.placementMeta,
 				...decision.lineage,
+				...(decision.entryConfigHash
+					? { entry_config_hash: decision.entryConfigHash }
+					: {}),
 			},
 		};
 		// QUOTE_PENDING_ON_THE_TRADING_POOL — one INSERT, this session's tenant
@@ -2811,6 +2820,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			clientOrderId,
 			take: planned,
 			lineage: decision.lineage,
+			...(decision.entryConfigHash
+				? { entryConfigHash: decision.entryConfigHash }
+				: {}),
 		});
 		take = { clientOrderId, terminalAtMs: null, uncertain: false };
 		try {

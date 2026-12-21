@@ -59,6 +59,10 @@ export type RawAlgorithmNetPnlRow = {
 	lineage_assignments: string[] | null;
 	lineage_version: string | null;
 	lineage_config: string | null;
+	lineage_entry_hash?: string | null;
+	lineage_entry_hashes?: number | string | null;
+	lineage_entry_unstamped_fills?: number | string | null;
+	lineage_entry_unstamped_orders?: number | string | null;
 	lineage_complete: boolean;
 	activity_placed: number | string;
 	activity_filled: number | string;
@@ -196,7 +200,7 @@ export function algorithmNetPnlSelect(args: {
 					regexp_replace(${f.marketId}, '^prediction-market:polymarket:', ''))) AS condition_id,
 				NULLIF(${f.attributes}->>'token_id', '') AS token_id,
 				${f.attributes}->>'side' AS side,
-                ${args.mode ? sql`${f.assignmentId} AS assignment_id, ${f.algorithmVersionId} AS algorithm_version_id, ${f.configHash} AS config_hash, ${f.updatedAt} AS updated_at, ${f.orderId} AS order_id,` : sql``}
+                ${args.mode ? sql`${f.assignmentId} AS assignment_id, ${f.algorithmVersionId} AS algorithm_version_id, ${f.configHash} AS config_hash, ${f.attributes}->>'entry_config_hash' AS entry_config_hash, ${f.updatedAt} AS updated_at, ${f.orderId} AS order_id,` : sql``}
                 ${pc ? sql`${f.marketId} AS market_id, ${f.attributes}->>'event_slug' AS event_slug,` : sql``}
 				-- Live maker provenance comes either from placement-time post_only = true
 				-- OR verified CLOB trade receipts (venue_fill_role = 'maker' under
@@ -366,7 +370,8 @@ export function algorithmNetPnlSelect(args: {
                     regexp_replace(${f.marketId}, '^prediction-market:polymarket:', ''))) AS condition_id,
                 ${f.attributes}->>'size_usdc' AS size_usdc,
                 ${f.assignmentId} AS assignment_id,
-                ${f.algorithmVersionId} AS algorithm_version_id, ${f.configHash} AS config_hash`
+                ${f.algorithmVersionId} AS algorithm_version_id, ${f.configHash} AS config_hash,
+                ${f.attributes}->>'entry_config_hash' AS entry_config_hash`
 										: sql``
 								}
                 ${pc ? sql`, ${f.marketId} AS market_id, ${f.attributes}->>'event_slug' AS event_slug` : sql``}
@@ -381,9 +386,9 @@ export function algorithmNetPnlSelect(args: {
 					args.mode
 						? sql`,
         lineage_rows AS (
-            SELECT assignment_id, algorithm_version_id, config_hash FROM f
+            SELECT assignment_id, algorithm_version_id, config_hash, entry_config_hash, 'f' AS src FROM f
             UNION ALL
-            SELECT assignment_id, algorithm_version_id, config_hash FROM orders
+            SELECT assignment_id, algorithm_version_id, config_hash, entry_config_hash, 'o' AS src FROM orders
         ),
         lineage AS (
             SELECT bool_and(assignment_id IS NOT NULL AND algorithm_version_id IS NOT NULL
@@ -393,7 +398,11 @@ export function algorithmNetPnlSelect(args: {
                 (array_agg(DISTINCT assignment_id ORDER BY assignment_id)
                     FILTER (WHERE assignment_id IS NOT NULL))[1:200] AS assignments,
                 min(algorithm_version_id) AS version,
-                min(config_hash) AS config
+                min(config_hash) AS config,
+                count(DISTINCT entry_config_hash) AS entry_hashes,
+                min(entry_config_hash) AS entry_hash,
+                count(*) FILTER (WHERE src = 'f' AND entry_config_hash IS NULL) AS entry_unstamped_fills,
+                count(*) FILTER (WHERE src = 'o' AND entry_config_hash IS NULL) AS entry_unstamped_orders
             FROM lineage_rows
         ),
         activity_orders AS (
@@ -478,6 +487,10 @@ export function algorithmNetPnlSelect(args: {
             (SELECT assignments FROM lineage) AS lineage_assignments,
             (SELECT version FROM lineage) AS lineage_version,
             (SELECT config FROM lineage) AS lineage_config,
+            (SELECT entry_hashes FROM lineage) AS lineage_entry_hashes,
+            (SELECT CASE WHEN entry_hashes = 1 THEN entry_hash END FROM lineage) AS lineage_entry_hash,
+            (SELECT entry_unstamped_fills FROM lineage) AS lineage_entry_unstamped_fills,
+            (SELECT entry_unstamped_orders FROM lineage) AS lineage_entry_unstamped_orders,
             (SELECT now() >= ${end}
                 AND COALESCE((SELECT bool_and(updated_at < ${end}) FROM f), true)
                 AND COALESCE((SELECT bool_and(updated_at < ${end}) FROM orders), true)) AS activity_as_of_complete,
@@ -773,6 +786,15 @@ export function composeAlgorithmNetPnl(args: {
 						assignment_ids: row.lineage_assignments ?? [],
 						algorithm_version_id: row.lineage_version,
 						config_hash: row.lineage_config,
+						// task.1791071163: stamped rows only; the counts say how many rows carry none.
+						entry_config_hash: row.lineage_entry_hash ?? null,
+						entry_config_hashes: int(row.lineage_entry_hashes),
+						entry_config_unstamped_fills: int(
+							row.lineage_entry_unstamped_fills,
+						),
+						entry_config_unstamped_orders: int(
+							row.lineage_entry_unstamped_orders,
+						),
 					},
 					activity: {
 						as_of_complete: row.activity_as_of_complete === true,

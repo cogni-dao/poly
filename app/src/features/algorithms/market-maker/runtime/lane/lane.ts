@@ -91,6 +91,7 @@ import {
 	tickScale,
 	toTicks,
 } from "../../planner/plan";
+import { makerConfigHash } from "../../twin/version-key";
 import type { MarketMakerAssignment, MarketMakerInventory } from "../runtime";
 import {
 	createEntryJournal,
@@ -233,6 +234,18 @@ export function chooseMarketMakerSlotYield(
 	return chosen?.conditionId ?? null;
 }
 
+/** `makerConfigHash` per lane config object: one hash per resolved entry config. */
+const ENTRY_CONFIG_HASHES = new WeakMap<object, string | null>();
+
+/** The lane's resolved entry config hash; null when the config does not parse. */
+function entryConfigHashOf(config: MarketMakerConfig): string | null {
+	const known = ENTRY_CONFIG_HASHES.get(config);
+	if (known !== undefined) return known;
+	const hash = makerConfigHash(config);
+	ENTRY_CONFIG_HASHES.set(config, hash);
+	return hash;
+}
+
 /** Build the immutable assignment once the market and its tokens are known. */
 export function marketMakerAssignment(
 	lane: MarketMakerTenantLane,
@@ -240,6 +253,7 @@ export function marketMakerAssignment(
 	tokens: readonly { tokenId: string; outcome: string }[],
 	requiresLivePeriod?: boolean,
 ): MarketMakerAssignment {
+	const entryConfigHash = entryConfigHashOf(lane.config);
 	return {
 		assignmentId: `market-maker:${lane.lane}:${conditionId}`,
 		billingAccountId: lane.billingAccountId,
@@ -247,6 +261,7 @@ export function marketMakerAssignment(
 		conditionId,
 		tokens,
 		config: lane.config,
+		...(entryConfigHash === null ? {} : { entryConfigHash }),
 		...(requiresLivePeriod === undefined ? {} : { requiresLivePeriod }),
 	};
 }
