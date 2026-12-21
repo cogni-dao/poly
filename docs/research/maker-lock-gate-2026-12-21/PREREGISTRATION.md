@@ -79,3 +79,14 @@ Every state's table row for fit and holdout (all 154, no best-of reporting), the
 ## Governance
 
 Research only: no production code, account control, trading or paper-arm change. If a state passes, the design is one default-off planner field (a versioned table plus one threshold knob) that names its home in `poly-algorithm-principles-expert` field homes (algorithm: `config.*`), its identity effect (changes the planner digest; MINOR) and its absent-field behavior (absent resolves to today's behavior), per [poly-algorithm-principles-expert](https://poly.cognidao.org/knowledge/poly-algorithm-principles-expert) and [poly-algorithm-design-axioms](https://poly.cognidao.org/knowledge/poly-algorithm-design-axioms) (ONE_PATH, FEW_INTERPRETABLE_KNOBS, ABSENT_IS_OLD). The build is a separate item.
+
+## Clarification 1 (2026-12-21, before any lock event or settlement was computed; tape pulls had begun and nothing else)
+
+These fix wording the frozen text left open. They add no state, fact, trial or threshold.
+
+- "Lower bound" in the fit gate and the holdout pass means the one-sided percentile of the event-cluster bootstrap: the 5th percentile for the fit gate and the `100 × 0.05 / N_h`-th percentile for the holdout. The 95% two-sided lower bound (2.5th percentile) is reported beside it.
+- Print order inside one second is the API's order reversed (the API lists newest first). "Strictly earlier" and "strictly later" compare whole-second timestamps; same-second prints are never used as facts or as lock fills.
+- Every unit weighs one share; `w = min(size, 5)` is used only to size the complement-fill test.
+- A tape whose first fetched print is later than scheduled start + 90 min contributes no unit; tapes that run out of pages before reaching start − 600 s are excluded as truncated.
+- A bin with no data (no earlier print for family D, no print in the last 60 s for family E) leaves the unit out of that family's states but keeps it in the all-opportunities state.
+- Unit counts and the holdout size rule use tapes only; settlement is joined after counts are fixed.
