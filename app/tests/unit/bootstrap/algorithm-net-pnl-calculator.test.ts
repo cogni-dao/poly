@@ -475,13 +475,8 @@ describe("poly.algorithm-net-pnl@1 last_markets mode (task.1791071206 slice B)",
 		expect(read.mock.calls.at(-1)?.[0]).not.toHaveProperty("lastMarkets");
 	});
 
-	it("serves the value when N is reached and records the oldest settle in evidence", async () => {
-		const { calculator } = calculatorFor(ok(composeLast(2)));
-		const sample = await calculator
-			.compute(lastParams("net_per_market", { last_markets: 2 }), { ...ctx })
-			.catch((e) => e);
-		// N below 5 is refused by params; N = 5 against 2 settled markets is short
-		expect(sample).toBeInstanceOf(Error);
+	it("serves net per market and the count when N is reached, with the oldest settle in evidence", async () => {
+		// 5 settled markets, net -1.1 (default row: 12.5 cost, 1.4 sells, 10 settlement)
 		const reached = calculatorFor(
 			ok(composeLast(5, { settled_markets: "5" })),
 		).calculator;
@@ -490,6 +485,17 @@ describe("poly.algorithm-net-pnl@1 last_markets mode (task.1791071206 slice B)",
 		expect(count.evidenceRefs).toContain(
 			"last_markets=5,oldest_resolved_at=2026-12-08T20:00:00.000Z",
 		);
+		const per = await reached.compute(lastParams("net_per_market"), ctx);
+		expect(per).toMatchObject({ complete: true, unit: "usdc per market" });
+		expect(per.value).toBeCloseTo(-0.22, 9);
+	});
+
+	it("rejects an N under 5 at the params, not at the reader", () => {
+		const bad = AlgorithmNetPnlParamsSchema.safeParse(
+			lastParams("net_per_market", { last_markets: 2 }),
+		);
+		expect(bad.success).toBe(false);
+		expect(JSON.stringify(bad.error?.issues)).toContain("last_markets");
 	});
 
 	it("refuses with fewer than N markets, after the other refusals", async () => {

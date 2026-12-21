@@ -27,7 +27,10 @@
  */
 
 import type { PolyAccountAlgorithmNetPnlResponse } from "@cogni/poly-node-contracts";
-import { PolyAlgorithmFamilyIdSchema } from "@cogni/poly-node-contracts";
+import {
+	POLY_ALGORITHM_NET_PNL_LAST_MARKETS_WINDOW_DAYS,
+	PolyAlgorithmFamilyIdSchema,
+} from "@cogni/poly-node-contracts";
 import type { MetricCalculator, MetricSample } from "@cogni-dao/metrics";
 import { z } from "zod";
 
@@ -50,9 +53,6 @@ const OUTPUTS = {
 } as const;
 export type AlgorithmNetPnlOutput = keyof typeof OUTPUTS;
 type Output = AlgorithmNetPnlOutput;
-
-/** Search window of the `last_markets` mode, in days. */
-export const LAST_MARKETS_SEARCH_DAYS = 3;
 
 /**
  * Exactly one window mode: `days` (1-30), `hours` (1-23; 24 h is `days: 1`) or
@@ -95,7 +95,7 @@ export const windowSecondsOf = (p: AlgorithmNetPnlParams): number =>
 		? p.days * 86_400
 		: p.hours !== undefined
 			? p.hours * 3_600
-			: LAST_MARKETS_SEARCH_DAYS * 86_400;
+			: POLY_ALGORITHM_NET_PNL_LAST_MARKETS_WINDOW_DAYS * 86_400;
 
 /**
  * Net USDC per settled market. The one definition site: null for 0 markets or an unknown

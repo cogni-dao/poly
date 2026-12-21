@@ -142,6 +142,9 @@ export function algorithmNetPnlSelect(args: {
 	const start = sql`${args.windowStart}::timestamptz`;
 	const end = sql`${args.windowEnd}::timestamptz`;
 	const lookback = sql`${args.lookbackStart}::timestamptz`;
+	// last_markets: the `settled` CTE ranks the terminal conditions of the window by resolved_at
+	// desc, then condition id, and keeps N BEFORE its correlated conflict / truncated subqueries
+	// run; `cand` and `coverage` stay whole-window. Absent, `settled` reads `cond` as before.
 	return sql`
 		WITH f AS (
 			SELECT
@@ -269,8 +272,6 @@ export function algorithmNetPnlSelect(args: {
 						AND old.observed_at < ${lookback}
 						-- Only an older realized fill truncates; an unfilled requote does not.
 						AND (old.shares > 0 OR old.status IN ('filled', 'partial'))) AS truncated
-			-- last_markets: rank the terminal conditions in the window by resolved_at desc, then
-			-- condition id, and keep N BEFORE the correlated conflict / truncated subqueries run.
 			FROM ${
 				args.lastMarkets
 					? sql`(SELECT * FROM cond
