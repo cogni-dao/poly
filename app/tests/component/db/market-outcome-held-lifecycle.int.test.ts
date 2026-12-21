@@ -142,6 +142,8 @@ async function explain(statement: SQL): Promise<PlanNode> {
   let plan: PlanNode | undefined;
   try {
     await db.transaction(async (tx) => {
+      // ANALYZE alone cannot pin the plan; with seqscan off a Seq Scan appears only when no index path exists (bug.5241).
+      await tx.execute(sql`SET LOCAL enable_seqscan = off`);
       const rows = (await tx.execute(
         sql`EXPLAIN (ANALYZE, FORMAT JSON) ${statement}`
       )) as unknown as Array<{ "QUERY PLAN": Array<{ Plan: PlanNode }> }>;

@@ -193,6 +193,8 @@ describe("position-gap runtime query plan proof", () => {
 					verifiedMatched: "0",
 				},
 			]);
+			// ANALYZE alone cannot pin the plan; with seqscan off a Seq Scan appears only when no index path exists (bug.5241).
+			await tx.execute(sql`SET LOCAL enable_seqscan = off`);
 			const latest = documentOf(
 				await tx.execute(
 					sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${positionGapLatestRunsSelect(accountId, [targetId])}`,
