@@ -78,3 +78,19 @@ ADDENDUM 3 — written 2026-12-21 18:30Z, after T14 was read (27 cells with at l
       and by sweep (another print on the same leg and side at a worse price for the maker within 2 s) or isolated.
       Question it answers: is the loss the market's (every maker loses at print) or ours (which prints reach us)?
       Limit: a print-level model ignores queue place; it is the average over whoever was filled.
+
+ADDENDUM 4 — written 2026-12-21 18:36Z, after T15 was read (every maker fill +0.28 c a share at 5 minutes, ours
+-1.46 c; the 1,407 prints in the 10 minutes before the scheduled start read +0.93 c).
+New data. The same conditions' public tape pulled back to 3 hours before Gamma gameStartTime (scripts/pullpre.py).
+  T16 pre-start window, descriptive, no chooser: maker markout of every taker print by minutes to the scheduled
+      start: [-180,-60), [-60,-30), [-30,-10), [-10,0), and in-game [0,30), [30,90), [90,+). Per share: mark5,
+      mark30, settle, and for pre-start prints the mark at the scheduled start. One row per bucket with prints,
+      shares, notional and events; the event-clustered t of mark5.
+  Slow-maker proxy, fixed now: a "through print" is sell pressure on a leg at a price at least one tick (0.01)
+      below that leg's tape mark 1 s earlier, i.e. a print that reaches a bid resting one tick behind the last
+      price. Calibration check: the in-game through prints should read near our own fills' -1.46 c. If they do,
+      the pre-start through prints estimate what a maker with our queue place would get before the start.
+  Reading rule, fixed now: the pre-start window is a hypothesis worth a spike only if the through prints'
+      mark5 is above 0 in at least three of the four pre-start buckets with at least 30 events each, and the
+      calibration check lands within 1 c of -1.46. Otherwise the pre-start idea is dropped here.
+  Limits: scheduled start, not the live transition; print-level, no queue; tape mark, not book mid.

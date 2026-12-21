@@ -1,6 +1,6 @@
 # Real-fill counterfactual replay of the production sports maker (2026-12-21)
 
-**No rule built from the maker's existing config keys makes its fills profitable. Every slice of its 1,801 real fills loses about 1.5 c a share within 5 minutes, while the average maker fill on the same tapes gains 0.28 c. The loss is which prints reach us, not a parameter.**
+**No rule built from the maker's existing config keys makes its fills profitable. Every slice of its 1,801 real fills loses about 1.5 c a share within 5 minutes, while the average maker fill on the same tapes loses nothing (+0.28 c, not distinguishable from 0). The loss is which prints reach us, not a parameter.**
 
 Work item: [task.1791071146](https://poly.cognidao.org/work/items/task.1791071146). Strategy row: [poly-strategy-index](https://poly.cognidao.org/knowledge/poly-strategy-index) row 1. Roadmap table: [market-making-roadmap](https://poly.cognidao.org/knowledge/market-making-roadmap) §Choose the next maker experiment.
 
@@ -21,7 +21,7 @@ Three scores per kept fill: `settle` = shares × (payout − price); `mark5` and
 
 ## Results
 
-All numbers are in `results.txt`. 43 rules and one 27-cell scan were run; none passed its pre-registered chooser.
+All numbers are in `results.txt`. 43 rules, one 27-cell scan and two descriptive decompositions (T15, T16) were run; no rule or cell passed its pre-registered chooser.
 
 | Family (trials) | What it changed | Result |
 |---|---|---|
@@ -52,14 +52,23 @@ Falsification of my own first read: on all fills, legs under 0.50 lose and legs 
 | … ours not swept | 1,297 | −1.16 |
 | … ours swept through within 2 s | 504 | −2.26 |
 
+T15 carries no event-clustered t. T16 below gives it by game phase: every phase is within ±0.5 c of 0 with |t| under 1.4, so read +0.28 c as about zero, not as a margin.
+
 By day, the at-the-touch days (12-13, 12-14, 12-16) read −1.10, −1.36 and −1.63 c a share; the days quoted 2 to 3 c back (12-17 to 12-21) read −4.68, −1.54, +0.74, −2.11 and −1.56 (`byday.py`).
+
+### Pre-start window (T16, descriptive; dropped by its own rule)
+
+The tape was pulled back to 3 hours before the scheduled start (`pullpre.py`, `prestart.py`). Maker markout of every print reads −0.03, −0.26, +0.15 and +0.27 c a share in the four pre-start buckets and −0.52, +0.10 and +0.42 in-game, all with |t| under 1.4. The +0.93 c in T15's pre-game row came from the last 10 minutes of tapes that began at our first fill, a selected sample.
+
+The pre-registered calibration check failed. A "through print" (sell pressure at least one tick under the leg's last price) was meant to stand in for a maker one tick behind the touch. In-game it reads −0.42, −0.03 and +1.41 c a share, nowhere near our −1.46 c. So a one-tick-through rule does not reproduce our fills, and the pre-start idea is dropped here. What the failure shows: among through prints, the ones that reach us are the worst ones. That is timing inside the move, not distance from the touch.
 
 ## What this means
 
-1. Makers as a group earn about a quarter of a cent a share on these markets. Poly's fills are 1.7 c a share worse than that average at every quote distance tried and in every slice.
+1. Makers as a group break even at 5 minutes on these markets. Poly's fills are about 1.5 c a share worse than that average at every quote distance tried and in every slice.
 2. Caps, hedge ceilings, entry bands, pauses and selectors do not change which prints reach us. Moving the bid back makes it worse.
-3. The available maker margin (0.28 c) is smaller than one 1-cent tick, so it goes to whoever holds queue priority and cancels first. A slow maker cannot buy that priority for less than the margin.
-4. Prints in the 10 minutes before game start pay makers more (+0.93 c), and our 62 fills before the scheduled start read −0.03 c. Both samples are thin; this is a hypothesis, and pre-start orders are a safety falsifier in the roadmap today.
+3. The average maker margin at the print is about zero and well under one 1-cent tick, so improving the bid by a tick costs more than the print pays. What separates makers is who is still resting when the adverse print arrives.
+4. Tape filters on the 5 s before a fill (velocity, stale quote) change nothing, so the adverse move starts with the print that fills us. No rule that reads only the public book before the print can avoid it.
+5. The pre-start window is not a way out on this evidence (T16).
 
 ## Limits
 
@@ -76,4 +85,5 @@ D=$(mktemp -d)   # data lives outside the scripts directory
 python3 -I scripts/pull.py "$D" 12.9 1797877315
 mkdir -p "$D/tapes" && python3 -I scripts/pulltapes.py "$D"
 for s in replay checks replay2 scan allprints byday; do python3 -I scripts/$s.py "$D"; done
+mkdir -p "$D/pre" && python3 -I scripts/pullpre.py "$D" && python3 -I scripts/prestart.py "$D"
 ```
