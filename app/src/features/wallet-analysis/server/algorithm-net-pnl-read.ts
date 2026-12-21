@@ -405,7 +405,7 @@ export function algorithmNetPnlSelect(args: {
                     FILTER (WHERE algorithm_version_id IS NOT NULL) AS version_ids,
                 array_agg(DISTINCT config_hash ORDER BY config_hash)
                     FILTER (WHERE config_hash IS NOT NULL) AS config_hashes,
-                max(event_slug) AS event_key
+                NULLIF(max(event_slug), '') AS event_key
             FROM fv GROUP BY condition_id
         ),
         placed_by_cond AS (
@@ -434,7 +434,7 @@ export function algorithmNetPnlSelect(args: {
         nofill AS (
             SELECT o.condition_id, count(DISTINCT o.order_id) AS placed,
                 array_agg(DISTINCT o.market_id) FILTER (WHERE o.market_id IS NOT NULL) AS market_ids,
-                max(o.event_slug) AS event_key
+                NULLIF(max(o.event_slug), '') AS event_key
             FROM orders o
             WHERE o.condition_id <> ''
                 AND NOT EXISTS (SELECT 1 FROM f WHERE f.condition_id = o.condition_id)
@@ -543,12 +543,46 @@ export function algorithmNetPnlSelect(args: {
 
 /** The Verdict Inputs no read can supply yet, each with the reason (task.1791071198). */
 export const NET_PNL_CONDITION_UNAVAILABLE = [
-	{ field: "planner_digest", reason: "entry_facts_unjournaled" },
-	{ field: "entry_config_hash", reason: "pin_unresolved" },
-	{ field: "window_start", reason: "entry_facts_unjournaled" },
-	{ field: "enabled_interval", reason: "entry_facts_unjournaled" },
-	{ field: "entry_mid", reason: "entry_facts_unjournaled" },
+	{
+		field: "planner_digest",
+		reason: "entry_facts_unjournaled",
+		owner: "task.1791071200",
+	},
+	{
+		field: "entry_config_hash",
+		reason: "pin_unresolved",
+		owner: "task.1791071163",
+	},
+	{
+		field: "window_start",
+		reason: "entry_facts_unjournaled",
+		owner: "task.1791071200",
+	},
+	{
+		field: "enabled_interval",
+		reason: "entry_facts_unjournaled",
+		owner: "task.1791071200",
+	},
+	{
+		field: "entry_mid",
+		reason: "entry_facts_unjournaled",
+		owner: "task.1791071200",
+	},
 ] as const;
+
+/** Every row's unavailable inputs; an absent event key adds its own entry. */
+const unavailableFor = (eventKey: string | null) => [
+	...NET_PNL_CONDITION_UNAVAILABLE.map((u) => ({ ...u })),
+	...(eventKey === null
+		? [
+				{
+					field: "event_key",
+					reason: "event_key_unsourced",
+					owner: "task.1791071198",
+				},
+			]
+		: []),
+];
 
 /** One net formula for the aggregate and every row. */
 const netOf = (parts: {
@@ -639,7 +673,7 @@ export function composeConditionRows(
 				market_ids: c.market_ids ?? [],
 				event_key: c.event_key ?? null,
 				...decisionsOf(c.condition_id),
-				unavailable: NET_PNL_CONDITION_UNAVAILABLE.map((u) => ({ ...u })),
+				unavailable: unavailableFor(c.event_key ?? null),
 			};
 		},
 	);
@@ -668,7 +702,7 @@ export function composeConditionRows(
 			market_ids: c.market_ids ?? [],
 			event_key: c.event_key ?? null,
 			...decisionsOf(c.condition_id),
-			unavailable: NET_PNL_CONDITION_UNAVAILABLE.map((u) => ({ ...u })),
+			unavailable: unavailableFor(c.event_key ?? null),
 		}),
 	);
 	return [...withFills, ...noFill];

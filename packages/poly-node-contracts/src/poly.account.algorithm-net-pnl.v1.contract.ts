@@ -117,6 +117,8 @@ export type PolyAlgorithmNetPnlSettled = z.infer<
 export const PolyAlgorithmNetPnlUnavailableInputSchema = z.object({
 	field: z.string(),
 	reason: z.string(),
+	/** The work item that owns supplying the input. */
+	owner: z.string(),
 });
 
 /** One decision count: outcome, reason and how many decisions carry that pair. */

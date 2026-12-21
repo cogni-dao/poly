@@ -256,8 +256,25 @@ describe("algorithm-net-pnl per-condition rows (task.1791071198)", () => {
 			"enabled_interval",
 			"entry_mid",
 		]);
+		expect(first?.unavailable.map((u) => u.owner)).toEqual([
+			"task.1791071200",
+			"task.1791071163",
+			"task.1791071200",
+			"task.1791071200",
+			"task.1791071200",
+		]);
 		expect(first?.market_ids).toEqual(["prediction-market:polymarket:0xaa"]);
 		expect(first?.event_key).toBe("event-0xaa");
+	});
+
+	it("an absent event key is typed unavailable on its row", () => {
+		const noKey = compose(row()).conditions?.find((c) => c.kind === "no_fill");
+		expect(noKey?.event_key).toBeNull();
+		expect(noKey?.unavailable.at(-1)).toEqual({
+			field: "event_key",
+			reason: "event_key_unsourced",
+			owner: "task.1791071198",
+		});
 	});
 
 	it("omits conditions unless asked", () => {
