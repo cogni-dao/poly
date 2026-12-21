@@ -790,18 +790,29 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 		const url = `${(config.host ?? DEFAULT_CLOB_HOST).replace(/\/$/, "")}/order`;
 		this.assertDispatchEligible(intent);
 		const response = await dispatch(url, request);
-		const result: unknown = await response.json();
+		let result: unknown;
+		try {
+			result = await response.json();
+		} catch (cause) {
+			// A non-2xx with a non-JSON body (an edge block page) still carries its
+			// status; a 2xx with a bad body stays the bare ambiguous parse error.
+			if (response.ok) throw cause;
+			throw new ClobHttpFailureError(response.status, {
+				error_code: POLY_CLOB_ERROR_CODES.httpError,
+				response_keys: [],
+				http_status: response.status,
+				reason: "unparseable_body",
+			});
+		}
 		// Receipt translation owns structured venue rejection; network/body errors
 		// must keep their ambiguous classification after a POST was attempted.
+		// bug.5246: the venue's code, status and text ride on the thrown error and
+		// reach the `poly.clob.place` log through classifyClientError.
 		if (!response.ok) {
-			const error = new Error(
-				`Guarded order HTTP failure (${response.status})`,
-			);
-			attachDetailsIfMissing(error, {
+			throw new ClobHttpFailureError(response.status, {
 				...classifyClobFailure(result),
 				http_status: response.status,
 			});
-			throw error;
 		}
 		return result;
 	}
@@ -1269,7 +1280,11 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			// HTTP error instead of a rejection body. It is still a known
 			// no-order: surface it as a `ClobRejectionError` so callers (e.g.
 			// Position-gap's `knownNoOrder`) skip cleanly instead of halting.
+			// bug.5246: a guarded HTTP failure is logged with the venue's code but its
+			// control flow stays ambiguous (bug.5170 owns slot release), so it is
+			// never converted here.
 			const takerRefused =
+				!(err instanceof ClobHttpFailureError) &&
 				details.error_code === POLY_CLOB_ERROR_CODES.takerRefused &&
 				details.http_status !== undefined &&
 				details.http_status >= 400 &&
@@ -2491,6 +2506,21 @@ export class ClobRejectionError extends Error {
 	}
 }
 
+/**
+ * A guarded `POST /order` came back non-2xx. The order may or may not have
+ * executed, so this is deliberately NOT a `ClobRejectionError`: callers keep
+ * the ambiguous treatment. `details` is the venue's own classification
+ * (code, status, text) so the adapter's log line can say why (bug.5246).
+ */
+class ClobHttpFailureError extends Error {
+	readonly details: ClobFailureDetails;
+	constructor(status: number, details: ClobFailureDetails) {
+		super(`Guarded order HTTP failure (${status})`);
+		this.name = "ClobHttpFailureError";
+		this.details = details;
+	}
+}
+
 export class ClobDispatchFenceError extends ClobRejectionError {
 	constructor() {
 		super("Order was not dispatched: dispatch_fence", {
@@ -2656,6 +2686,9 @@ export function classifyClientError(err: unknown): ClobFailureDetails {
 		...(error_class !== undefined ? { error_class } : {}),
 		...(stack_top !== undefined ? { stack_top } : {}),
 	});
+
+	// bug.5246: the guarded POST already classified the venue body.
+	if (err instanceof ClobHttpFailureError) return enrich({ ...err.details });
 
 	if (http_status === 401 || http_status === 403) {
 		return enrich({
