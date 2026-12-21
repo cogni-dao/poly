@@ -39,7 +39,6 @@ export type PlanFn = (
 	config: MarketMakerConfig,
 ) => MarketMakerPlan;
 
-/** Facts the planner reads that a capture cannot supply; listed in every header. */
 /** What the replay needs from the real planner module; the CLI passes the unmodified exports. */
 export interface ReplayPlanner {
 	readonly plan: PlanFn;
@@ -53,6 +52,7 @@ export const LANE_ONLY_KEYS = Object.freeze([
 	"observationSlots",
 ]);
 
+/** Facts the planner reads that a capture cannot supply; listed in every header. */
 export const NEUTRAL_FACTS = Object.freeze([
 	"account.foreignExposure = [] (no other algorithm in the replay)",
 	"game.requiresLivePeriod / openingLive left unset (the runtime sets them per assignment)",
@@ -436,7 +436,7 @@ export function replayWarnings(
 		config.takerHedgeBandShares > 0
 	)
 		out.push(
-			`${spec}: takerHedgeBandShares is set, takes are not simulated (a taker fill against a captured book has no queue to model), so this setting has no effect in the replay`,
+			`${spec}: takerHedgeBandShares is set: the planner's light-leg take frames quote nothing (reason light_leg_take) and the replay never executes the take, so results for this config are NOT comparable to a hosted arm`,
 		);
 	const dead = Object.keys(overrides).filter((k) => LANE_ONLY_KEYS.includes(k));
 	if (dead.length > 0)

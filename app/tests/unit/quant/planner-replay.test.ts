@@ -263,6 +263,48 @@ describe("planner replay lib", () => {
 		expect(won.markets[0]?.netUsdc).toBeCloseTo(5 * (1 - 0.4), 6);
 	});
 
+	it("a game record with prices 1/0 but closed=false stays UNSETTLED", () => {
+		const open = line({
+			kind: "game",
+			recvMs: 20_000,
+			key: "c1",
+			body: [
+				{
+					closed: false,
+					outcomePrices: '["1","0"]',
+					events: { ended: false, live: true },
+				},
+			],
+		});
+		const r = runReplay(
+			parseCaptureText(
+				head([...both(1_000), trade(3_000, A, "0.39", "50"), open]).join("\n"),
+			),
+			CFG,
+			planner,
+			OPTS,
+		);
+		expect(r.markets[0]?.settled).toBe(false);
+	});
+
+	it("markout 60 s is present and 300 s is None when the capture ends between them", () => {
+		const r = runReplay(
+			parseCaptureText(
+				head([
+					...both(1_000),
+					trade(3_000, A, "0.39", "50"),
+					book(30_000, A, "0.44", "0.46"),
+					book(100_000, A, "0.44", "0.46"),
+				]).join("\n"),
+			),
+			CFG,
+			planner,
+			OPTS,
+		);
+		expect(r.fills[0]?.markoutCents[0]).toBeCloseTo(5, 6);
+		expect(r.fills[0]?.markoutCents[1]).toBeNull();
+	});
+
 	it("a gap clears own orders and books: no fill after it until a new book frame", () => {
 		const gap = line({ kind: "gap", fromMs: 2_500, toMs: 2_900 });
 		const frames = [...both(1_000), trade(3_000, A, "0.39", "50")];
@@ -301,7 +343,7 @@ describe("planner replay lib", () => {
 		expect(() => runReplay(cap, cfg, planner, OPTS)).not.toThrow();
 		const w = replayWarnings("X", cfg, { lookaheadMs: 1 });
 		expect(w).toHaveLength(2);
-		expect(w[0]).toContain("takes are not simulated");
+		expect(w[0]).toContain("never executes the take");
 		expect(replayWarnings("X", CFG, {})).toEqual([]);
 	});
 
