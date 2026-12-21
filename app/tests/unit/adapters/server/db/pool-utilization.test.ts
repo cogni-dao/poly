@@ -565,7 +565,7 @@ describe("caller labels (task.1791071195)", () => {
     u.stop();
   });
 
-  it("a transaction takes the label of its begin; timers it starts keep it", async () => {
+  it("a transaction takes the label of its begin", async () => {
     const { u, fake, sql, advance } = setup();
     const done = runAsCaller("maker-control-runtime", () =>
       sql.begin(async (tx) => {
@@ -621,6 +621,45 @@ describe("caller labels (task.1791071195)", () => {
     t += 1500;
     u.check();
     expect(errors[0]?.caller).toBe("research-prewarm");
+    u.stop();
+  });
+
+  it("a timer started under a label keeps it when it fires later", async () => {
+    const { u, fake, sql, advance } = setup();
+    const fired = new Promise<void>((resolve) => {
+      runAsCaller("paper-projection-job", () => {
+        setTimeout(() => {
+          void Promise.resolve(sql.unsafe('select 1 from "graph_runs"')).then(
+            () => resolve(),
+          );
+        }, 1);
+      });
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    advance(80);
+    fake.issued[0]?.finish();
+    await fired;
+    expect(u.flush()?.callers).toEqual([
+      { caller: "paper-projection-job", held_ms: 80, units: 1 },
+    ]);
+    u.stop();
+  });
+
+  it("a reservation takes the label at acquire and the next window starts empty", async () => {
+    let t = 0;
+    const u = createPoolUtilization({ pool: "service", max: 1, now: () => t });
+    const released: string[] = [];
+    const raw = Object.assign((() => undefined) as unknown as Sql, {
+      reserve: async () => ({ release: () => void released.push("r") }),
+    });
+    const sql = u.instrument(raw);
+    const reserved = await runAsCaller("redeem-pipelines", () => sql.reserve());
+    t += 120;
+    reserved.release();
+    expect(u.flush()?.callers).toEqual([
+      { caller: "redeem-pipelines", held_ms: 120, units: 1 },
+    ]);
+    expect(u.flush()).toBeNull();
     u.stop();
   });
 });
