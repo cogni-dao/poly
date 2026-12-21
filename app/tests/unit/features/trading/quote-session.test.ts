@@ -127,6 +127,8 @@ function harness(options: {
 	/** markOrderId rejects this many times before it succeeds. */
 	markOrderIdFailures?: number;
 	failPlace?: boolean;
+	/** The venue throws this on every maker placement (bug.5173). */
+	placeError?: Error;
 	/** recordDecision rejects on these calls (1-based). */
 	decisionFailAt?: readonly number[];
 	/** The session's fixed execution mode (MODE_FIXED_PER_SESSION). */
@@ -355,6 +357,7 @@ function harness(options: {
 			clock += delays.venue;
 			intents.push(intent);
 			log.push(`place:${intent.attributes?.token_id}@${intent.limit_price}`);
+			if (options.placeError) throw options.placeError;
 			if (options.failPlace) throw new Error("authorize_denied");
 			return {
 				order_id: options.placeReceiptOrderId ?? `ord-${placed}`,
@@ -773,6 +776,101 @@ describe("quote session", () => {
 		expect(
 			h.lines.filter((line) => line.event === "poly.quote_session.latency"),
 		).toHaveLength(0);
+	});
+
+	describe("failed placement evidence (bug.5173)", () => {
+		const paperError = (details: Record<string, unknown>) =>
+			Object.assign(new Error("paper sidecar place-order failed"), {
+				name: "PaperAdapterError",
+				details: { error_class: "PaperAdapterError", ...details },
+			});
+
+		it("stores the sidecar's status and token, and logs the same string", async () => {
+			const h = harness({
+				decide: () => decision({ orders: [quote(A, 0.47)] }),
+				placeError: paperError({
+					error_code: "paper_sidecar_http_error",
+					http_status: 422,
+					reason_code: "paper_maker_admission_refused",
+					response_body: '{"detail":"paper_maker_admission_refused"}',
+				}),
+			});
+			await h.session.idle();
+			await h.session.stop();
+			expect(h.log).toContain(
+				"error:paper_sidecar_http_error:422:paper_maker_admission_refused",
+			);
+			const failed = h.lines.find((line) => line.phase === "place_failed");
+			expect(failed).toMatchObject({
+				errorCode: "paper_sidecar_http_error",
+				error_evidence: "paper_sidecar_http_error:422:paper_maker_admission_refused",
+			});
+			expect(JSON.stringify(h.lines)).not.toContain("response_body");
+		});
+
+		it("an HTTP failure with no token stores the status only", async () => {
+			const h = harness({
+				decide: () => decision({ orders: [quote(A, 0.47)] }),
+				placeError: paperError({
+					error_code: "paper_sidecar_http_error",
+					http_status: 502,
+				}),
+			});
+			await h.session.idle();
+			await h.session.stop();
+			expect(h.log).toContain("error:paper_sidecar_http_error:502");
+		});
+
+		it("a timeout with no status stores the code and the token", async () => {
+			const h = harness({
+				decide: () => decision({ orders: [quote(A, 0.47)] }),
+				placeError: paperError({
+					error_code: "paper_sidecar_unavailable",
+					reason_code: "timeout",
+				}),
+			});
+			await h.session.idle();
+			await h.session.stop();
+			expect(h.log).toContain("error:paper_sidecar_unavailable:timeout");
+		});
+
+		it("never stores free text: a token that is not a token is dropped", async () => {
+			const h = harness({
+				decide: () => decision({ orders: [quote(A, 0.47)] }),
+				placeError: paperError({
+					error_code: "paper_sidecar_http_error",
+					http_status: 500,
+					reason_code: "api key abc leaked",
+				}),
+			});
+			await h.session.idle();
+			await h.session.stop();
+			expect(h.log).toContain("error:paper_sidecar_http_error:500");
+			expect(h.log.join("\n")).not.toContain("leaked");
+		});
+
+		it.each([
+			["fok_no_match", "fok_no_match"],
+			["paper_simulator_lost", "paper_simulator_lost"],
+		])("%s keeps today's stored string", async (code, expected) => {
+			const h = harness({
+				decide: () => decision({ orders: [quote(A, 0.47)] }),
+				placeError: paperError({ error_code: code, reason_code: "something" }),
+			});
+			await h.session.idle();
+			await h.session.stop();
+			expect(h.log).toContain(`error:${expected}`);
+		});
+
+		it("a non-paper error keeps today's stored string", async () => {
+			const h = harness({
+				decide: () => decision({ orders: [quote(A, 0.47)] }),
+				placeError: new Error("authorize_denied"),
+			});
+			await h.session.idle();
+			await h.session.stop();
+			expect(h.log).toContain("error:Error");
+		});
 	});
 
 	it("accounts for no-action and decision errors without inventing timing samples", async () => {

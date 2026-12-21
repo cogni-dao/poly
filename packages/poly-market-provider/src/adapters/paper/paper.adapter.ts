@@ -144,6 +144,11 @@ export class PaperAdapterError extends Error {
 		operation: "placeOrder" | "cancelOrder" | "getOrder" | "listOpenOrders";
 		http_status?: number;
 		response_body?: string;
+		/**
+		 * bug.5173 — bounded evidence token for a failed placement: words and
+		 * underscores only, never body text. Absent when no safe token exists.
+		 */
+		reason_code?: string;
 	};
 	constructor(
 		message: string,
@@ -153,6 +158,47 @@ export class PaperAdapterError extends Error {
 		this.name = "PaperAdapterError";
 		this.details = { ...details, error_class: "PaperAdapterError" };
 	}
+}
+
+/**
+ * bug.5173 — a `reason_code` is a short snake_case code: lowercase words
+ * joined by underscores, no digit, no space, at most 48 characters. A hex or
+ * uuid string, a sentence and a number never match.
+ */
+const PAPER_REASON_TOKEN = /^[a-z]+(?:_[a-z]+){0,5}$/;
+
+export function isPaperReasonToken(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		value.length <= 48 &&
+		PAPER_REASON_TOKEN.test(value)
+	);
+}
+
+/**
+ * bug.5173 — the sidecar's reason for refusing a placement: only a JSON body
+ * whose `detail` is a token string, or an object carrying a token `code`. A
+ * non-JSON body, a list `detail` or free text gives none. The body text itself
+ * never becomes a token.
+ */
+export function sidecarReasonToken(body: string): string | undefined {
+	let detail: unknown;
+	try {
+		detail = (JSON.parse(body) as { detail?: unknown } | null)?.detail;
+	} catch {
+		return undefined;
+	}
+	const candidate =
+		detail && typeof detail === "object" && !Array.isArray(detail)
+			? (detail as { code?: unknown }).code
+			: detail;
+	return isPaperReasonToken(candidate) ? candidate : undefined;
+}
+
+function isTimeoutError(err: unknown): boolean {
+	const name =
+		err && typeof err === "object" ? (err as { name?: unknown }).name : null;
+	return name === "TimeoutError" || name === "AbortError";
 }
 
 /** Request body shape posted to the sidecar's place-order endpoint. */
@@ -231,6 +277,7 @@ export class PaperAdapter implements MarketProviderPort {
 			throw new PaperAdapterError("paper maker intent invalid", {
 				error_code: "paper_intent_invalid",
 				reason: "post_only_required",
+				reason_code: "post_only_required",
 				operation: "placeOrder",
 			});
 		}
@@ -259,6 +306,7 @@ export class PaperAdapter implements MarketProviderPort {
 				throw new PaperAdapterError("paper taker token identity invalid", {
 					error_code: "paper_intent_invalid",
 					reason: "token_identity",
+					reason_code: "token_identity",
 					operation: "placeOrder",
 				});
 			}
@@ -275,6 +323,7 @@ export class PaperAdapter implements MarketProviderPort {
 				throw new PaperAdapterError("paper maker order type invalid", {
 					error_code: "paper_intent_invalid",
 					reason: "unsupported_maker_order_type",
+					reason_code: "unsupported_maker_order_type",
 					operation: "placeOrder",
 				});
 			}
@@ -286,6 +335,7 @@ export class PaperAdapter implements MarketProviderPort {
 				throw new PaperAdapterError("paper maker token identity invalid", {
 					error_code: "paper_intent_invalid",
 					reason: "token_identity",
+					reason_code: "token_identity",
 					operation: "placeOrder",
 				});
 			}
@@ -323,19 +373,33 @@ export class PaperAdapter implements MarketProviderPort {
 			throw new PaperAdapterError(`paper adapter rejected intent: ${reason}`, {
 				error_code: "paper_intent_invalid",
 				reason,
+				reason_code: "request_schema_invalid",
 				operation: "placeOrder",
 			});
 		}
 		const body = parsed.data;
 
 		let response: Response;
+		// Runtime authorization commits after the capability preflight. No
+		// database transaction is held while this adapter performs network I/O.
+		const authorize = (
+			intent as OrderIntent & { authorize_dispatch?: () => Promise<void> }
+		).authorize_dispatch;
+		if (authorize) {
+			try {
+				await authorize();
+			} catch (err) {
+				if (err instanceof PaperDispatchFenceError) throw err;
+				const reason = err instanceof Error ? err.message : String(err);
+				throw new PaperAdapterError(`paper sidecar unreachable: ${reason}`, {
+					error_code: "paper_sidecar_unavailable",
+					reason,
+					reason_code: "authorize_dispatch_failed",
+					operation: "placeOrder",
+				});
+			}
+		}
 		try {
-			// Runtime authorization commits after the capability preflight. No
-			// database transaction is held while this adapter performs network I/O.
-			const authorize = (
-				intent as OrderIntent & { authorize_dispatch?: () => Promise<void> }
-			).authorize_dispatch;
-			if (authorize) await authorize();
 			response = await this.fetchWithTimeout(
 				`${this.sidecarBaseUrl}/${maker ? "place-maker-order-v1" : taker ? "place-taker-fok-v1" : "place-order"}`,
 				{
@@ -353,6 +417,7 @@ export class PaperAdapter implements MarketProviderPort {
 			throw new PaperAdapterError(`paper sidecar unreachable: ${reason}`, {
 				error_code: "paper_sidecar_unavailable",
 				reason,
+				reason_code: isTimeoutError(err) ? "timeout" : "fetch_failed",
 				operation: "placeOrder",
 			});
 		}
@@ -374,41 +439,30 @@ export class PaperAdapter implements MarketProviderPort {
 					response_body: text,
 				});
 			}
-			throw new PaperAdapterError(
-				`paper sidecar place-order failed: ${response.status} ${text}`,
-				{
-					error_code: "paper_sidecar_http_error",
-					reason: text,
-					operation: "placeOrder",
-					http_status: response.status,
-					response_body: text,
-				},
-			);
+			throw this.placeHttpError(response.status, text);
 		}
 		if (!response.ok) {
 			const text = await this.safeReadText(response);
-			throw new PaperAdapterError(
-				`paper sidecar place-order failed: ${response.status} ${text}`,
-				{
-					error_code: "paper_sidecar_http_error",
-					reason: text,
-					operation: "placeOrder",
-					http_status: response.status,
-					response_body: text,
-				},
-			);
+			throw this.placeHttpError(response.status, text);
 		}
 
-		const json = await response.json();
+		let json: unknown;
+		try {
+			json = await response.json();
+		} catch {
+			throw this.receiptUnreadable();
+		}
 		const parsedReceipt = OrderReceiptSchema.safeParse(json);
 		if (!parsedReceipt.success && taker) {
 			throw new PaperAdapterError("paper taker receipt invalid", {
 				error_code: "paper_sidecar_unavailable",
 				reason: "taker_receipt_invalid",
+				reason_code: "taker_receipt_invalid",
 				operation: "placeOrder",
 			});
 		}
-		const receipt = this.stampSegment(OrderReceiptSchema.parse(json));
+		if (!parsedReceipt.success) throw this.receiptUnreadable();
+		const receipt = this.stampSegment(parsedReceipt.data);
 		if (
 			maker &&
 			(receipt.client_order_id !== intent.client_order_id ||
@@ -418,6 +472,7 @@ export class PaperAdapter implements MarketProviderPort {
 			throw new PaperAdapterError("paper maker receipt identity invalid", {
 				error_code: "paper_sidecar_unavailable",
 				reason: "maker_receipt_identity",
+				reason_code: "maker_receipt_identity",
 				operation: "placeOrder",
 			});
 		}
@@ -438,6 +493,7 @@ export class PaperAdapter implements MarketProviderPort {
 				throw new PaperAdapterError("paper taker receipt invalid", {
 					error_code: "paper_sidecar_unavailable",
 					reason: "taker_receipt_invalid",
+					reason_code: "taker_receipt_invalid",
 					operation: "placeOrder",
 				});
 			}
@@ -688,19 +744,24 @@ export class PaperAdapter implements MarketProviderPort {
 			() => controller.abort(),
 			Math.max(0, (deadline ?? 0) - Date.now()),
 		);
+		// bug.5173 — what failed, as a bounded token: the fetch itself
+		// (unreachable), the answer (unsupported), or the deadline (timeout).
+		let reasonCode = "capability_unreachable";
 		try {
 			const response = await this.fetchImpl(`${this.sidecarBaseUrl}/version`, {
 				signal: controller.signal,
 			});
 			this.observeBoot(response);
+			reasonCode = "capability_unsupported";
 			const version = await response.json();
-			if (
-				!response.ok ||
-				version?.[field] !== expected ||
-				Date.now() >= (deadline ?? 0)
-			)
+			if (!response.ok || version?.[field] !== expected)
 				throw new Error(`unsupported ${field}`);
+			if (Date.now() >= (deadline ?? 0)) {
+				reasonCode = "capability_timeout";
+				throw new Error(`unsupported ${field}`);
+			}
 		} catch (err) {
+			if (isTimeoutError(err)) reasonCode = "capability_timeout";
 			throw new PaperAdapterError(
 				field === "takerFok"
 					? "paper taker capability unavailable"
@@ -708,12 +769,44 @@ export class PaperAdapter implements MarketProviderPort {
 				{
 					error_code: "paper_sidecar_unavailable",
 					reason: String(err),
+					reason_code: reasonCode,
 					operation: "placeOrder",
 				},
 			);
 		} finally {
 			clearTimeout(timer);
 		}
+	}
+
+	/**
+	 * bug.5173 — a placement the sidecar answered with a non-2xx status. The
+	 * message and `reason_code` name the status and, when the body is JSON with
+	 * a token `detail`, the sidecar's own code; the body text stays in
+	 * `reason` / `response_body` for the copy path and never enters the message.
+	 */
+	private placeHttpError(status: number, text: string): PaperAdapterError {
+		const token = sidecarReasonToken(text);
+		return new PaperAdapterError(
+			`paper sidecar place-order failed: ${status}${token ? ` ${token}` : ""}`,
+			{
+				error_code: "paper_sidecar_http_error",
+				reason: text,
+				operation: "placeOrder",
+				http_status: status,
+				response_body: text,
+				...(token ? { reason_code: token } : {}),
+			},
+		);
+	}
+
+	/** bug.5173 — a 2xx whose body is not a valid receipt: constant text only. */
+	private receiptUnreadable(): PaperAdapterError {
+		return new PaperAdapterError("paper sidecar receipt unreadable", {
+			error_code: "paper_sidecar_unavailable",
+			reason: "receipt_unreadable",
+			reason_code: "receipt_unreadable",
+			operation: "placeOrder",
+		});
 	}
 
 	private actionDeadlineQuery(): string {
@@ -736,6 +829,7 @@ export class PaperAdapter implements MarketProviderPort {
 				{
 					error_code: "paper_intent_invalid",
 					reason: "paper_account_unconfigured",
+					reason_code: "paper_account_unconfigured",
 					operation,
 				},
 			);

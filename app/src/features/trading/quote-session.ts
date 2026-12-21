@@ -127,6 +127,7 @@ import {
 import type { DecisionRowWriter } from "./decision-batch-writer";
 import { finalCancellationObservation } from "./ledger-lifecycle";
 import { timedLedgerOp } from "./ledger-timing";
+import { placementFailureEvidence } from "./placement-failure-evidence";
 import { extractVenueFillRole, ownTradesInput } from "./order-ledger";
 import {
 	AlreadyRestingError,
@@ -2400,6 +2401,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			receipt = await deps.venue.placeOrder(intent, dispatchFence);
 		} catch (error) {
 			const code = errorCode(error);
+			// bug.5173 — evidence for people and the owner read; control flow
+			// below keeps matching the raw `code`.
+			const evidence = placementFailureEvidence(error) ?? code;
 			timing.placementFailed = true;
 			placeCooldown.set(
 				`${order.tokenId}:${order.level}`,
@@ -2419,7 +2423,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					: null;
 			await ledger.markError({
 				client_order_id: clientOrderId,
-				error: code,
+				error: evidence,
 				...(refusalReason
 					? {
 							non_execution_proof: {
@@ -2443,6 +2447,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					shares: order.shares,
 					size_usdc: order.sizeUsdc,
 					errorCode: code,
+					error_evidence: evidence,
 				},
 				"quote placement failed",
 			);
@@ -2860,6 +2865,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			receipt = await deps.venue.placeOrder(intent);
 		} catch (error) {
 			const code = errorCode(error);
+			const evidence = placementFailureEvidence(error) ?? code;
 			const refusalReason =
 				error instanceof Error &&
 				error.name === "PolyTradeExecutorError" &&
@@ -2874,7 +2880,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			const venueNoFill = code === "fok_no_match" || code === "taker_refused";
 			await ledger.markError({
 				client_order_id: clientOrderId,
-				error: code,
+				error: evidence,
 				...(refusalReason
 					? {
 							non_execution_proof: {
@@ -2912,6 +2918,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					shares: planned.shares,
 					size_usdc: intent.size_usdc,
 					errorCode: code,
+					error_evidence: evidence,
 					uncertain: take.uncertain,
 				},
 				"light-leg take did not fill",
