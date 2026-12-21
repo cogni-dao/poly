@@ -1,0 +1,213 @@
+PRE-REGISTRATION — real-fill counterfactual replay of the production sports maker
+Written 2026-12-21 18:23Z, before any replay output was read. Work item task.1791071146.
+Guides: poly-algo-experiments (recorded data may choose an experiment; it never judges a preset),
+quant-proof-checklist (pre-register, count every trial, settle on venue truth), maker-inventory-caps (rule semantics).
+
+Purpose. Choose the next one-key paper arms. This is a chooser, not a verdict. No result here is an edge claim.
+
+Data. Every BUY fill of the production maker wallet 0x41a7...f296 from the public Data API /v2/activity,
+12.9 days to the pull at 2026-12-21 18:22Z (1,823 fills, 393 conditions), and Gamma outcomePrices for closed
+markets. Unresolved conditions are out. Fees 0 (post-only maker). Fills span several configs and planner digests.
+
+Method. Walk each condition's real fills in time order, keeping a simulated inventory. A fill is KEPT only when
+the rule under test would have let a bid rest on that leg at that price in the simulated state; otherwise it is
+dropped. Rules only withhold bids, so every kept fill is a real fill with its real queue place. Net per condition
+= sum over kept fills of shares x (payout - price). One value per event (event_slug): the sum of its conditions.
+An event with no kept fill counts 0.
+  state: unmatched n = shares(leg) - shares(other leg); heavy vwap from kept fills.
+  risk-increasing fill (leg is heavy or the market is flat or matched):
+     kept iff n < inventoryCapShares, and n x heavyVwap + size x price <= maxUnhedgedCostUsd,
+     and price inside the entry band when the rule has one.
+  hedging fill (leg is light): kept iff no hedge cap, or price <= maxHedgePairSum - heavyVwap. "off" drops all.
+Split. Events ordered by first fill time. FIT = the older half, TEST = the newer half. Both are reported.
+Chooser rule (fixed now). A rule is a paper-arm candidate when its net per event is above 0 in FIT and in TEST,
+stays above 0 in TEST without its 3 best events, and its paired difference to the actual fills (rule - actual,
+per event) is above 0 in both halves. Rank candidates by the TEST t of net per event. Report every cell and N.
+
+Trials (N counts every rule run; planned 31):
+  T0  actual: every real fill kept.
+  T1  revision 40: cap 5, unhedged 2 (entry <= 0.40), hedge off.
+  T2  entry-cap ladder, hedge off, cap 5: unhedged 1.0, 1.5, 2.5, 3.0, 5.0 (entry <= 0.20 .. 1.00).
+  T3  hedge ladder at unhedged 2, cap 5: hedge cap 0.90, 0.95, 0.97, 0.99, 1.01, none.
+  T4  hedge ladder at unhedged 20 (any entry), cap 5: off, 0.90, 0.95, 0.97, 0.99, 1.01, none.
+  T5  entry band, hedge off, cap 5: [0.40,0.60], [0.60,1.00], [0.20,0.40], [0.00,0.20], [0.30,0.40].
+  T6  cap 10 at unhedged 20: hedge none, 0.97.
+  T7  the best T1-T5 rule on moneyline conditions only and on non-moneyline only (2 trials).
+  T8  the best T1-T5 rule on the first fill within 30 minutes of game start only, and after 30 minutes only (2 trials).
+Known biases, stated before the run. (a) Dropping a fill changes later quotes in ways the replay ignores (skew,
+pauses). (b) A light-leg bid was skewed up 1-2 ticks, so a fill kept as an entry may sit above a flat bid.
+(c) The fills come from configs with caps 10 then 5 and hedge 1.01. (d) These 13 days were already read today
+for markouts and classes, so every half is in-sample to earlier looks. (e) T7 and T8 pick "best" after seeing T1-T5.
+
+ADDENDUM 1 — written 2026-12-21 18:28Z, after T0-T6 and the band checks were read, before any tape output.
+Result so far: no T1-T6 rule passed the chooser. The band checks (checks.py; 8 bands x 5 tables, descriptive)
+showed the entry-price gradient does not hold on first fills and flips between halves. T7 and T8 are dropped
+(there is no best rule to carry). N so far: 27 rules + the band tables.
+New data. Public taker tape per condition (Data API /v2/trades, taker_only), from 10 min before our first fill.
+Mark of a leg at time x = implied price of the last tape print at or before x (price if same outcome, else 1 - price).
+Scores per kept fill: settle = shares x (payout - price); mark5 / mark30 = shares x (mark at fill + 300 s / 1800 s - price).
+Base for every tape trial is the actual fill set (T0), one rule at a time.
+  T9  quote distance (minHalfSpreadCents +k): the bid rests k ticks (0.01) lower, k = 1, 2, 3. A real fill at p
+      is kept at p - k only if sell pressure prints on that leg within 120 s of the real fill at or below p - k
+      (optimistic) or strictly below it (pessimistic). Fill time = that print. 6 trials.
+  T10 velocity pause (velocityPauseCents): drop a fill when the leg's tape mark moved by V cents or more over the
+      5 s before the fill; V = 3, 2, 1. 3 trials.
+  T11 filled-leg pause (filledLegPauseMs): drop a fill on a leg within X s of the previous kept fill on that leg;
+      X = 60, 120, 300. 3 trials.
+  T12 stale quote (requoteTicks proxy): keep a fill only when the last print on its leg, at least 1 s earlier,
+      was implied at p + e or higher; e = 0.01, 0.02. 2 trials. Plus one descriptive table by that edge.
+  T13 game clock: keep fills in the first 30 min after gameStartTime only; after 30 min only. 2 trials.
+Chooser for tape trials (fixed now). Candidate when mark5 net per event is above 0 in FIT and in TEST, above 0 in
+TEST without its 3 best events, and settle net is not below the actual fills' settle net in either half.
+"Less negative" is not a pass. Rank by TEST t of mark5 net per event. Report fills kept beside every cell.
+Known limits: the tape mark carries bid-ask bounce and is not the book mid; tape times are whole seconds; a lower
+bid could also fill at times the real bid did not rest, which this misses; T9's kept fills ignore queue place.
+
+ADDENDUM 2 — written 2026-12-21 18:29Z, after T9-T13 were read (all 16 tape trials failed the chooser: mark5 is
+negative in both halves for every rule, -1.3 to -4.1 c a share). N so far: 43 rules.
+  T14 selection scan, descriptive: mark5, mark30 and settle per share of the actual fills by (a) sport = event slug
+      prefix, cells with at least 60 fills, (b) market type, (c) final-volume tercile (Gamma volumeNum, NOT
+      point-in-time), (d) price of the fill in 4 bands, (e) minutes since game start in 5 bands, (f) hour of day UTC
+      in 4 blocks. A cell is a selector candidate only when mark5 net per event is above 0 in FIT and in TEST with at
+      least 20 events in each half. The cell count is reported; this is a scan, so a passing cell is a hypothesis.
+
+ADDENDUM 3 — written 2026-12-21 18:30Z, after T14 was read (27 cells with at least 60 fills, 0 pass).
+  T15 descriptive decomposition, no chooser: 5-minute maker markout of EVERY taker print on the same 383 tapes
+      (a maker resting at the print price: taker SELL of leg j at q marks mark_j(t+300) - q; taker BUY marks
+      q - mark_j(t+300)), per share, against our own fills' -1.46 c. Split by in-game or pre-game, by print size,
+      and by sweep (another print on the same leg and side at a worse price for the maker within 2 s) or isolated.
+      Question it answers: is the loss the market's (every maker loses at print) or ours (which prints reach us)?
+      Limit: a print-level model ignores queue place; it is the average over whoever was filled.
+
+ADDENDUM 4 — written 2026-12-21 18:36Z, after T15 was read (every maker fill +0.28 c a share at 5 minutes, ours
+-1.46 c; the 1,407 prints in the 10 minutes before the scheduled start read +0.93 c).
+New data. The same conditions' public tape pulled back to 3 hours before Gamma gameStartTime (scripts/pullpre.py).
+  T16 pre-start window, descriptive, no chooser: maker markout of every taker print by minutes to the scheduled
+      start: [-180,-60), [-60,-30), [-30,-10), [-10,0), and in-game [0,30), [30,90), [90,+). Per share: mark5,
+      mark30, settle, and for pre-start prints the mark at the scheduled start. One row per bucket with prints,
+      shares, notional and events; the event-clustered t of mark5.
+  Slow-maker proxy, fixed now: a "through print" is sell pressure on a leg at a price at least one tick (0.01)
+      below that leg's tape mark 1 s earlier, i.e. a print that reaches a bid resting one tick behind the last
+      price. Calibration check: the in-game through prints should read near our own fills' -1.46 c. If they do,
+      the pre-start through prints estimate what a maker with our queue place would get before the start.
+  Reading rule, fixed now: the pre-start window is a hypothesis worth a spike only if the through prints'
+      mark5 is above 0 in at least three of the four pre-start buckets with at least 30 events each, and the
+      calibration check lands within 1 c of -1.46. Otherwise the pre-start idea is dropped here.
+  Limits: scheduled start, not the live transition; print-level, no queue; tape mark, not book mid.
+
+ADDENDUM 5 — written 2026-12-21 18:45Z, after T16 was read and before any T17 output.
+Why. T15 compared our fills (5 shares each, spread over thin markets) with every print share-weighted, which is
+dominated by large prints in liquid markets. That control is not matched. T17 matches it.
+  T17 matched control, descriptive, reading rule fixed now. For each of our real fills (condition, leg i, price p,
+      second t) score a hypothetical equal-size maker bid filled by other sell pressure in the same condition:
+      mark5 = mark_leg(t' + 300) - q per share, each control print one unit, each of our fills carries the mean
+      of its control prints, then the mean over fills that have at least one control print. Three controls:
+      (A) same market, same time: sell pressure on either leg at t' in [t-600, t+600], excluding the second t
+          itself on leg i.
+      (B) same leg, same time: as A, leg i only.
+      (C) level-mates: leg i, |q - p| under half a tick, t' in [t-600, t-10] or [t+10, t+600].
+      Reported beside our own mark5 on the same fills, with the event-clustered t of (ours - control) in FIT and TEST.
+  Reading rule. Gap = ours - control, c a share, on fills with a control.
+      Gap within 0.5 c of 0 in A and B: the loss belongs to the market and minute we quote in (selection or fair
+      value), not to our place in the queue. Gap at or below -1.0 c in A and B in both halves: the loss is which
+      prints reach us inside the same market and minute (queue place, stale quote). Anything else: mixed, report
+      the split. C at or near ours while A and B are near 0: the price level we choose, not our place on it.
+  Limits: whole-second tape; the control print may have filled a bid that was better placed in the queue than any
+      bid of ours could be; markets with no other sell pressure in the window drop out (count reported).
+
+ADDENDUM 6 — written 2026-12-21 18:46Z, after T17 was read (gap ours - control: A -1.59, B -1.20, C -0.32 c a
+share; by the reading rule "mixed": FIT gaps -0.92 and -0.91 miss the -1.0 line). Post hoc from T17: the 910 fills
+with a level-mate read -0.97 c, so the 891 without one read about -2.2 c. That split uses prints after the fill.
+  T18 the same idea with only what is known before the fill. Two features per real fill, from the tape before t:
+      (a) prior prints at our level: sell pressure on leg i with |q - p| under half a tick in [t-600, t-10];
+          cells 0, 1-2, 3 or more.
+      (b) new low: p is strictly below every sell-pressure price on leg i in [t-600, t-1] (cell "new low"),
+          or not ("not new low"), or the leg has no sell pressure in that window ("no prior print").
+      6 cells, each a withhold rule on the actual fills (keep only that cell), scored like every tape trial.
+  Chooser: the tape chooser of addendum 1, unchanged (mark5 per event above 0 in FIT and TEST, above 0 in TEST
+      without its 3 best events, settle not below the actual fills' settle in either half). A pass is a
+      hypothesis for a book-aware quote rule (a planner input that does not exist today), not a config.
+  N after T18: 42 withhold rules + 6 = 48, 27 scan cells, 3 descriptive decompositions (T15, T16, T17).
+
+ADDENDUM 7 — written 2026-12-21 18:50Z, after T18 was read (6 before-the-fill tape cells, all negative in both
+halves) and before any captured book was read for outcomes. N so far: 48 withhold rules, 27 scan cells, 3 decompositions.
+New data. Ten live games recorded tonight from about 18:40Z with scripts/quant/capture-game.mjs (--markets 4): the
+raw market channel (book, price_change, last_trade_price) with venue millisecond timestamps. Events:
+dota2-synaps-lynx, cwbb-flgc-abchr, cbb-nfl-txam, dota2-spirit1-ic, cwbb-del-buck, cwbb-port-nmx, nhl-wsh-tor,
+cbb-applst-grmbst, cs2-buster-shad, cwbb-winth-ecar (all 2026-12-21). cwbb-port-nmx is the development game: the
+script is debugged on it and it is excluded from the read. The other nine are read once.
+  T19 queue place on the live book, simulated bids (scripts/queuesim.py). Per leg, one resting bid per arm at a
+      time. Entry on a 30 s grid when the leg has a best bid p in [0.05, 0.95] and a spread of 0.05 or less: join
+      the best bid at p. The bid rests 60 s. Sell pressure on the leg = a taker SELL of it at q, or a taker BUY of
+      the other leg at 1 - q. Any sell pressure below p fills every resting arm. At p:
+      F  front: filled by the first sell pressure at p.
+      B  back, nobody ahead cancels: queue ahead = displayed size at p at entry, reduced only by trades at p;
+         filled by the trade that exceeds it.
+      M  back, cancels come from ahead: as B, and queue ahead is also capped by the displayed size at p.
+      MC M plus a book-aware cancel: the bid is pulled when p is no longer the best bid or the displayed size at p
+         falls under half its size at entry.
+  Score per fill: leg book mid 60 s and 300 s after the fill minus p, in cents a share (mid only when both sides
+      exist and the spread is 0.10 or less); also the fill count per arm and the fill rate per entry.
+  Reading rule, fixed now. Queue place matters when F - B at 60 s is +1.0 c or more with an event-clustered t of 2
+      or more. The book-aware cancel is worth a build when MC - M at 60 s is +1.0 c or more with t of 2 or more and
+      MC keeps at least 30% of M's fills. An arm is a candidate for a hosted arm only when its mean markout is 0 or
+      more at both 60 s and 300 s. Anything else is reported as not shown.
+  Calibration. Production's real fills in the captured legs are joined to the book: count, our price against the
+      best bid, displayed size at our price 1 s before. Reported whatever the count.
+  Limits. Nine games on one evening: at most nine clusters, so t is weak and this is descriptive. Simulated bids
+      do not move the book. B and M are bounds on queue place, not our place. Capture receive latency is ignored.
+  Amendment to addendum 7, 18:51Z, before any outcome was read: cwbb-port-nmx held 1 trade, too few to
+      debug on. cbb-nfl-txam (18 trades at 18:51Z, chosen by trade count alone) is a second development game.
+      Both are excluded from the read; the other eight are read once.
+
+ADDENDUM 8 — written 2026-12-21 18:54Z, before any T20 output; T19's read is still pending.
+Why. T9 stopped at 3 ticks, where the markout was still falling. The strategy row's model maker was seen filling
+5 to 6 c under our price in a spike (poly-strategy-index row 1, first live run). T20 asks whether a much deeper bid
+catches overshoot that comes back.
+  T20 deep quote distance: T9's rule with k = 5, 8, 12 ticks, optimistic and pessimistic. 6 trials.
+  Chooser: the tape chooser of addendum 1, unchanged. Also report fills kept: a rule that keeps under 60 fills
+      or under 20 events in either half cannot pass.
+  Limit, as T9: only moments within 120 s of a real fill are seen, and queue place at the deep price is ignored.
+  N after T20: 54 withhold rules, 27 scan cells, 3 decompositions, T19 pending.
+
+ADDENDUM 9 — written 2026-12-21 18:55Z, after T20 was read (6 deep-distance trials fail) and before any
+T21 data was pulled. T19's read is still pending.
+New data. The strategy row's model maker, wallet 0x2005d16a84ceefa912d4e380cd32e7ff827875ea (hub atom
+rn1-maker-audit): its fills in the same 383 conditions, public Data API /v2/activity filtered by condition
+(scripts/pullrn1.py). A BUY of leg i at q that also appears on the taker tape under its own wallet (same second,
+leg, price) is a taker fill and is dropped; the rest are counted as maker fills. SELL rows are reported, not scored.
+  T21 the model maker on our markets, descriptive. Same scores as ours (mark5, mark30, settle per share and per
+      fill), same halves, event-clustered t, on (a) all its maker BUY fills in the 383 conditions from 10 minutes
+      before our first fill, (b) those within 10 minutes of one of our fills on the same leg.
+      Beside it: its fill price against the tape mark 5 s earlier, and against our fill price on the same leg
+      within 10 minutes (cents; negative = it bought lower).
+  Reading rule, fixed now. Per-fill mark5 in set (b):
+      model at or above 0 in both halves while ours is under -1.0: a maker in the same markets and minutes avoids
+      the loss; the price and timing differences in the table choose the next design input.
+      model under -1.0 in both halves: the 5-minute loss is common to resting bids here, the model's included;
+      its profit then has to come from pairs held to settlement, and row 1's premise needs the settle columns.
+      Anything else: not shown.
+  Limits: one wallet; the maker/taker split rests on tape matching at whole seconds; its size is far larger than
+      ours, so its queue place and ours differ; in-sample to earlier reads of its activity.
+
+ADDENDUM 10 — written 2026-12-21 18:59Z, after T21 was read (model maker: not shown) and before any
+T22 data was pulled. T19's read is still pending.
+Why. Production placed 10,510 orders for 358 fills in 24 h (algorithm-net-pnl, 18:52Z): a bid is replaced within
+seconds, so it rarely holds a place in the queue. T22 asks whether fills on bids that had rested longer do better.
+New data. Production's own placed attempts, account:read recent-attempts (outcome placed), 2026-12-20 18:00Z to
+2026-12-21 18:22Z: placement time, token, limit price, fill count (scripts/pullattempts.py; needs the node key).
+  T22 order age at fill, descriptive. Age = fill second minus the placement time of the latest placed attempt on
+      the same token at the fill price, at or before the fill second + 1 s. Fills with no such attempt are counted
+      as unmatched. Buckets: under 5 s, 5 to 30 s, 30 to 120 s, over 120 s. Per bucket: fills, mark5, mark30 and
+      settle in c a share, and the event-clustered t of mark5 when the bucket has 10 events or more. Also the
+      median resting life of a placed order (time to the next placement on the same token) and the share of matched
+      attempts whose own fill count is 1 or more (a check on the matching).
+  Reading rule, fixed now. Queue priority is worth a hosted arm (one existing key, requoteTicks, chosen through
+      poly-algo-experiments) when mark5 rises with age across the buckets that hold 30 fills or more and the
+      oldest such bucket is at least 1.0 c a share above the youngest. Anything else: not shown.
+  Limits: 24 hours, the newer half only, revisions 39 and 40 mixed; matched by token, price and second, not by
+      order id; a bid that rested longer was also quoted in a quieter market, so age is confounded with calm.
+  Second amendment to addendum 7, 19:14Z, before any outcome was read: four captures stopped at their
+      40 MB size cap between 18:56Z and 19:14Z (nhl-wsh-tor, cs2-buster-shad, cbb-applst-grmbst, dota2-spirit1-ic).
+      A continuation capture of the same four games was started at 19:14Z (files ending -b). Both files of a
+      game count as one event. The read is taken once, at about 19:40Z, on everything recorded by then.
