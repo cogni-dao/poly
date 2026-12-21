@@ -1709,6 +1709,123 @@ describe("leader maker control runtime", () => {
 			vi.useRealTimers();
 		}
 	});
+	it("writes every due enabled heartbeat in one statement and retries a failed batch (task.1791071193)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const mk = (billingAccountId: string) => ({
+			billingAccountId,
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			revision: 2,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
+			updatedAt: new Date(),
+		});
+		const rows = [mk("acct-a"), mk("acct-b"), mk("acct-c")];
+		const emit = vi.fn();
+		const setObservation = vi.fn(async () => {});
+		const setObservations = vi
+			.fn()
+			.mockRejectedValueOnce(new Error("unavailable"))
+			.mockResolvedValue(undefined);
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			current: () => true,
+			emit,
+			store: {
+				listMakerControls: vi.fn(async () => rows.map((r) => ({ ...r }))),
+				setObservation,
+				setObservations,
+			},
+			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+			executor: async () => ({}) as never,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(2500);
+			// First batch failed for all three accounts; each emits its own failure.
+			expect(setObservations).toHaveBeenCalledTimes(1);
+			expect(
+				emit.mock.calls.filter(
+					([fields]) => fields?.phase === "observation_failed",
+				),
+			).toHaveLength(3);
+			await vi.advanceTimersByTimeAsync(3000);
+			// The retry is one statement holding all three accounts, never three.
+			expect(setObservations.mock.calls.length).toBeGreaterThanOrEqual(2);
+			const batch = setObservations.mock.calls[1]?.[0] as {
+				key: { billingAccountId: string };
+				observation: { stopStatus: string; observedRevision: number };
+			}[];
+			expect(batch.map((i) => i.key.billingAccountId).sort()).toEqual([
+				"acct-a",
+				"acct-b",
+				"acct-c",
+			]);
+			expect(batch.every((i) => i.observation.stopStatus === "ENABLED")).toBe(
+				true,
+			);
+			expect(
+				setObservation.mock.calls.filter(
+					([, value]) => (value as { stopStatus: string }).stopStatus === "ENABLED",
+				),
+			).toHaveLength(0);
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
+	it("stops batching heartbeats for an account once its control is disabled at a newer revision (task.1791071193)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const row = {
+			billingAccountId: "acct",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			revision: 2,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
+			updatedAt: new Date(),
+		};
+		const setObservations = vi.fn(async () => {});
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			current: () => true,
+			emit: vi.fn(),
+			store: {
+				listMakerControls: vi.fn(async () => [{ ...row }]),
+				setObservation: vi.fn(async () => {}),
+				setObservations,
+			},
+			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+			executor: async () => ({}) as never,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(1500);
+			const before = setObservations.mock.calls.length;
+			row.desiredEnabled = false;
+			row.revision = 3;
+			row.updatedAt = new Date();
+			await vi.advanceTimersByTimeAsync(6000);
+			const enabledAfter = setObservations.mock.calls
+				.slice(before)
+				.flatMap(([items]) => items as { observation: { observedRevision: number } }[])
+				.filter((i) => i.observation.observedRevision === 3);
+			expect(enabledAfter).toHaveLength(0);
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
 	it("logs a bounded read failure class without error details", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(

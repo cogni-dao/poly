@@ -81,6 +81,10 @@ describe("firstTable", () => {
     );
     expect(firstTable("set local statement_timeout = '2500ms'")).toBeNull();
   });
+  it("names the maker table for the batched heartbeat statement, not the controls it reads (task.1791071193)", () => {
+    const batched = `insert into poly_algorithm_observations (billing_account_id) select c.billing_account_id from jsonb_to_recordset($1::jsonb) as v(billing_account_id text) join poly_algorithm_controls c on c.billing_account_id = v.billing_account_id`;
+    expect(firstTable(batched)).toBe("poly_algorithm_observations");
+  });
 });
 
 describe("createPoolUtilization", () => {

@@ -36,6 +36,13 @@ export function makerEntryScope(
 export interface MakerEntryJournalDeps {
 	scope: MakerEntryScope;
 	revision(): number | undefined;
+	/**
+	 * task.1791071193 (poly-service-pool-statements, Disabled lane): true when the control
+	 * runtime's fence reads this account OFF at that exact revision. An armed or unarmed row
+	 * for a disabled lane records nothing the system reads, yet costs a transaction per
+	 * market per scan on the one-connection pool, so it is skipped. Absent = never skip.
+	 */
+	disabled?(revision: number): boolean;
 	write: WriteMakerEntry;
 	buildSha: string;
 }
@@ -166,6 +173,20 @@ export function createEntryJournal(
 	function record(entry: MakerEntry, allowed = () => true): Promise<boolean> {
 		const id = entry.conditionId;
 		retrying.delete(id);
+		// Entering, active and spent always write: they follow dispatched orders. Only the
+		// pre-entry armed/unarmed witnesses are skipped, and only while the fence reads Off.
+		if (
+			(entry.phase === "armed" || entry.phase === "unarmed") &&
+			deps.disabled?.(entry.revision) === true
+		) {
+			// A queued older intent for this condition is superseded; its caller sees false.
+			const queued = pending.get(id);
+			if (queued) {
+				pending.delete(id);
+				queued.done(false);
+			}
+			return Promise.resolve(false);
+		}
 		return new Promise((resolve) => {
 			pending.get(id)?.done(false);
 			pending.set(id, { entry, allowed, done: resolve });
