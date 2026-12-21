@@ -36,6 +36,7 @@ import {
 	polyAccountRecentAttemptsOperation,
 } from "./poly.account.copy-operations.v1.contract";
 import { polyAccountMakerLedgerSnapshotOperation } from "./poly.account.maker-ledger-snapshot.v1.contract";
+import { polyAccountMakerOrderLifecycleOperation } from "./poly.account.maker-order-lifecycle.v1.contract";
 import { polyAccountOwnTradesOperation } from "./poly.account.own-trades.v1.contract";
 import {
 	PolyAccountMarketDeltasOwnerQuerySchema,
@@ -491,6 +492,17 @@ export const polyAccountReadMakerLedgerSnapshotOperation =
 		accountFrom: "input",
 	});
 
+/** Placed live orders of one algorithm, one row per order, from the saved ledger (task.1791071199). */
+export const polyAccountReadMakerOrderLifecycleOperation =
+	defineAccountReadOperation({
+		...polyAccountMakerOrderLifecycleOperation,
+		requiredScope: ACCOUNT_READ_SCOPE,
+		method: "GET",
+		path: "/api/v1/poly/account/maker-order-lifecycle",
+		readOnly: true,
+		accountFrom: "input",
+	});
+
 /** Own CLOB executions, one row per (trade, order), from saved facts (task.1791071157). */
 export const polyAccountReadOwnTradesOperation = defineAccountReadOperation({
 	...polyAccountOwnTradesOperation,
@@ -572,6 +584,7 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
 	polyAccountReadAlgorithmNetPnlOperation,
 	polyAccountReadMakerLedgerSnapshotOperation,
 	polyAccountReadOwnTradesOperation,
+	polyAccountReadMakerOrderLifecycleOperation,
 ] as const;
 
 export type PolyAccountReadOperation =
