@@ -37,11 +37,12 @@ export interface MakerEntryJournalDeps {
 	scope: MakerEntryScope;
 	revision(): number | undefined;
 	/**
-	 * task.1791071193 / bug.5242 (poly-service-pool-statements, Disabled lane): true when the
-	 * control runtime's fence last read this account OFF at that exact revision (ageless: Off at
-	 * a revision is permanent). An armed or unarmed row for a disabled lane records nothing the
-	 * system reads, yet costs a transaction per market per scan on the one-connection pool, so
-	 * it is skipped. Absent = never skip.
+	 * task.1791071193 / bug.5242 / bug.5249 (poly-service-pool-statements, Disabled lane): true
+	 * when the control runtime's fence last read this account OFF at that exact revision
+	 * (ageless: every control change is revision + 1 by compare-and-set, so Off at a revision is
+	 * permanent). An armed, unarmed or spent row for a disabled lane records nothing the system
+	 * reads, yet costs a transaction per market per scan or per game start on the one-connection
+	 * pool, so it is skipped. Absent = never skip.
 	 */
 	disabled?(revision: number): boolean;
 	write: WriteMakerEntry;
@@ -174,10 +175,13 @@ export function createEntryJournal(
 	function record(entry: MakerEntry, allowed = () => true): Promise<boolean> {
 		const id = entry.conditionId;
 		retrying.delete(id);
-		// Entering, active and spent always write: they follow dispatched orders. Only the
-		// pre-entry armed/unarmed witnesses are skipped, and only while the fence reads Off.
+		// Entering and active always write: they follow dispatched orders. Armed, unarmed and
+		// spent rows are skipped while the fence reads Off at the entry's own revision: an Off
+		// revision admits nothing, and the only reader (`readMakerEntries`) filters on the
+		// lane's current enabled revision, so a row at an Off revision is never read (bug.5249).
 		if (
-			(entry.phase === "armed" || entry.phase === "unarmed") &&
+			entry.phase !== "entering" &&
+			entry.phase !== "active" &&
 			deps.disabled?.(entry.revision) === true
 		) {
 			// A queued older intent for this condition is superseded; its caller sees false.
