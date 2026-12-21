@@ -12,7 +12,8 @@
  *   - NAMED_SOURCE_ONLY: with no named source the service answers `not_configured` and reads
  *     nothing.
  *   - LOAD_BOUND: the policy part is cached 15 s; the settled part (only on request) is cached
- *     10 min per hour window with one read in flight; a failure is cached 5 min.
+ *     10 min per hour window and per window length (`7d` default, `24h` on request, bug.5237)
+ *     with one read in flight per length; a failure is cached 5 min.
  *   - UNKNOWN_IS_NULL: a failed settled read is `settled: null` with a reason, never zeros.
  * Side-effects: DB reads through the injected readers.
  * Links: https://poly.cognidao.org/knowledge/production-twin
@@ -23,6 +24,7 @@ import {
 	MARKET_MAKER_ALGORITHM_ID,
 	type PolyMakerArmFacts,
 	PolyMakerArmStampSchema,
+	type PolyMakerStampWindow,
 	type PolyMakerTwinSettled,
 	type PolyMakerTwinSource,
 	PolyMakerTwinSourceSchema,
@@ -64,6 +66,20 @@ const UNKNOWN_COST: ArmCost = {
 	open_cost_usdc: null,
 };
 
+/**
+ * The cache holds the per-market ratios for both window keys. A reader that sent no `window`
+ * gets the old body shape without them (rollout compatibility with strict parsers, bug.5237).
+ */
+function withoutUnaskedRatios(settled: Settled, asked: boolean): Settled {
+	if (asked || settled.status !== "ok") return settled;
+	const {
+		net_pnl_per_market_usdc: _net,
+		fills_per_market: _fills,
+		...rest
+	} = settled.value;
+	return { ...settled, value: rest };
+}
+
 export function createTwinSourceService(deps: {
 	readonly sourceAccountId: string | null;
 	readonly readSide: (
@@ -80,13 +96,19 @@ export function createTwinSourceService(deps: {
 }) {
 	const now = deps.now ?? Date.now;
 	let policy: { at: number; result: MakerSideResult } | null = null;
-	let settled: {
+	type SettledCache = {
 		windowEndMs: number;
 		at: number;
 		ttl: number;
 		value: Settled;
-	} | null = null;
-	let settledInFlight: Promise<Settled> | null = null;
+	};
+	// One cache and one read in flight per window length: at most two keys, so no unbounded map.
+	const settledCache: Record<PolyMakerStampWindow, SettledCache | null> = {
+		"7d": null,
+		"24h": null,
+	};
+	const settledInFlight: Record<PolyMakerStampWindow, Promise<Settled> | null> =
+		{ "7d": null, "24h": null };
 
 	const readPolicy = async (accountId: string): Promise<MakerSideResult> => {
 		if (policy && now() - policy.at < TWIN_SOURCE_POLICY_TTL_MS)
@@ -96,16 +118,21 @@ export function createTwinSourceService(deps: {
 		return result;
 	};
 
-	const readSettled = async (accountId: string): Promise<Settled> => {
-		const window = twinSettledWindow(now());
+	const readSettled = async (
+		accountId: string,
+		length: PolyMakerStampWindow,
+	): Promise<Settled> => {
+		const window = twinSettledWindow(now(), length);
+		const cached = settledCache[length];
 		if (
-			settled &&
-			settled.windowEndMs === window.endMs &&
-			now() - settled.at < settled.ttl
+			cached &&
+			cached.windowEndMs === window.endMs &&
+			now() - cached.at < cached.ttl
 		)
-			return settled.value;
-		if (settledInFlight) return settledInFlight;
-		settledInFlight = (async (): Promise<Settled> => {
+			return cached.value;
+		const inFlight = settledInFlight[length];
+		if (inFlight) return inFlight;
+		settledInFlight[length] = (async (): Promise<Settled> => {
 			let value: Settled;
 			try {
 				const r = await deps.readNetPnl({
@@ -118,7 +145,7 @@ export function createTwinSourceService(deps: {
 					r.status === "ok"
 						? {
 								status: "ok",
-								value: twinSettledOf(r.aggregate),
+								value: twinSettledOf(r.aggregate, { perMarket: true }),
 								cost: {
 									buy_cost_usdc: r.aggregate.settled.buy_cost_usdc,
 									open_markets: r.aggregate.open.markets,
@@ -129,7 +156,7 @@ export function createTwinSourceService(deps: {
 			} catch {
 				value = { status: "unavailable", reason: "settled_failed" };
 			}
-			settled = {
+			settledCache[length] = {
 				windowEndMs: window.endMs,
 				at: now(),
 				ttl:
@@ -140,13 +167,15 @@ export function createTwinSourceService(deps: {
 			};
 			return value;
 		})().finally(() => {
-			settledInFlight = null;
+			settledInFlight[length] = null;
 		});
-		return settledInFlight;
+		return settledInFlight[length] as Promise<Settled>;
 	};
 
 	return async (options: {
 		readonly settled: boolean;
+		/** bug.5237: the window the reader asked for. Absent: the `7d` default and the old body shape. */
+		readonly window?: PolyMakerStampWindow;
 	}): Promise<TwinSourceResult> => {
 		const accountId = deps.sourceAccountId;
 		if (!accountId) return { status: "not_configured" };
@@ -158,7 +187,10 @@ export function createTwinSourceService(deps: {
 		if (side.status === "failed")
 			return { status: "unavailable", reason: side.reason };
 		const settledPart: Settled = options.settled
-			? await readSettled(accountId)
+			? withoutUnaskedRatios(
+					await readSettled(accountId, options.window ?? "7d"),
+					options.window !== undefined,
+				)
 			: { status: "unavailable", reason: "not_requested" };
 		const body = buildTwinSource({
 			facts: side.side.facts,

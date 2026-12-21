@@ -6,7 +6,7 @@
  * Purpose: The public stamp an environment's named twin source publishes and the twin follows
  *   (task.1791071152, hub atom `production-twin`): the control revision and policy, the policy
  *   hash, the runtime-confirmed version key, and (only on request) the settled subset of its
- *   `poly.account.algorithm-net-pnl.v1` aggregate for one whole-hour 7-day window.
+ *   `poly.account.algorithm-net-pnl.v1` aggregate for one whole-hour window (7 days, or 24 hours when the reader asks for it; bug.5237).
  * Scope: Pure schemas and one operation literal. No authorization, DB, or IO.
  * Invariants:
  *   - NOTHING_MORE: no account, owner, wallet, order or build id, no lineage, no activity (the policy may name a market selector).
@@ -26,6 +26,10 @@ import { PolyAlgorithmFamilyIdSchema } from "./poly.account.algorithm-net-pnl.v1
 const IsoTimestampSchema = z.string().datetime({ offset: true });
 const Sha256Schema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const count = z.number().int().nonnegative();
+
+/** The settled windows the public stamp serves (bug.5237). `7d` is the default and the only one the twin KPIs read. */
+export const PolyMakerStampWindowSchema = z.enum(["24h", "7d"]);
+export type PolyMakerStampWindow = z.infer<typeof PolyMakerStampWindowSchema>;
 
 export const PolyMakerVersionKeySchema = z
 	.object({
@@ -54,6 +58,13 @@ export const PolyMakerTwinSettledSchema = z
 		unknown_fee_fills: count,
 		net_short_tokens: count,
 		outcome_conflicts: count,
+		/**
+		 * bug.5237: only when the reader asked for a `window`. `net_pnl_usdc` and `fills` divided by
+		 * `markets`; null when `markets` is 0 or net P&L is null. Absent without `window`, so a
+		 * reader on an older build (strict parse) never sees them unasked.
+		 */
+		net_pnl_per_market_usdc: z.number().finite().nullable().optional(),
+		fills_per_market: z.number().finite().nullable().optional(),
 	})
 	.strict();
 export type PolyMakerTwinSettled = z.infer<typeof PolyMakerTwinSettledSchema>;
@@ -116,6 +127,11 @@ export const polyMakerArmStampOperation = {
 	id: "poly.maker.arm-stamp.v1",
 	summary:
 		"Public stamp of one paper arm this environment names in code: the twin-source body plus the arm alias and its settled buy cost and open cost",
-	input: z.object({ arm: z.string().min(1).max(40) }).strict(),
+	input: z
+		.object({
+			arm: z.string().min(1).max(40),
+			window: PolyMakerStampWindowSchema.optional(),
+		})
+		.strict(),
 	output: PolyMakerArmStampSchema,
 } as const;

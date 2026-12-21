@@ -19,7 +19,10 @@
  * @public
  */
 
-import { polyMakerArmStampOperation } from "@cogni/poly-node-contracts";
+import {
+	PolyMakerStampWindowSchema,
+	polyMakerArmStampOperation,
+} from "@cogni/poly-node-contracts";
 import { NextResponse } from "next/server";
 import { wrapPublicRoute } from "@/bootstrap/http";
 import { getArmStampService, getTwinSourceService } from "@/bootstrap/twin";
@@ -41,9 +44,20 @@ export const GET = wrapPublicRoute(
 		if (arm !== null && !polyMakerArmStampOperation.input.safeParse({ arm }).success) {
 			return NextResponse.json({ error: "not_found" }, { status: 404 });
 		}
+		// bug.5237: `?window=24h|7d`. Absent keeps the old 7-day body; anything else is a 400.
+		const windowParam = params.get("window");
+		const window =
+			windowParam === null
+				? undefined
+				: PolyMakerStampWindowSchema.safeParse(windowParam);
+		if (window && !window.success)
+			return NextResponse.json({ error: "invalid_window" }, { status: 400 });
 		const service = arm === null ? getTwinSourceService() : getArmStampService(arm);
 		if (!service) return NextResponse.json({ error: "not_found" }, { status: 404 });
-		const result = await service({ settled });
+		const result = await service({
+			settled,
+			...(window?.success ? { window: window.data } : {}),
+		});
 		ctx.log.info(
 			{
 				event: EVENT_NAMES.POLY_MAKER_TWIN_SOURCE_COMPLETE,
@@ -51,6 +65,7 @@ export const GET = wrapPublicRoute(
 				reason: result.status === "unavailable" ? result.reason : null,
 				settled,
 				arm,
+				window: window?.success ? window.data : null,
 			},
 			"twin source stamp",
 		);

@@ -134,6 +134,23 @@ describe("/api/v1/public/poly/maker-twin-source", () => {
 		expect(service).toHaveBeenCalledWith({ settled: true });
 	});
 
+	it("passes ?window=24h to the service and answers 400 for any other value (bug.5237)", async () => {
+		armService.mockResolvedValue({ status: "ok", body: armBody });
+		const ok = await GET(
+			new NextRequest(`${URL_BASE}?arm=reference-01&settled=1&window=24h`),
+		);
+		expect(ok.status).toBe(200);
+		expect(armService).toHaveBeenCalledWith({ settled: true, window: "24h" });
+		armService.mockClear();
+		for (const bad of ["1h", "30d", "", "24H"]) {
+			const res = await GET(
+				new NextRequest(`${URL_BASE}?arm=reference-01&settled=1&window=${bad}`),
+			);
+			expect(res.status).toBe(400);
+		}
+		expect(armService).not.toHaveBeenCalled();
+	});
+
 	it("answers 503 no-store when the source read is unavailable", async () => {
 		service.mockResolvedValue({
 			status: "unavailable",
