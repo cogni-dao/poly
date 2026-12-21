@@ -94,3 +94,37 @@ New data. The same conditions' public tape pulled back to 3 hours before Gamma g
       mark5 is above 0 in at least three of the four pre-start buckets with at least 30 events each, and the
       calibration check lands within 1 c of -1.46. Otherwise the pre-start idea is dropped here.
   Limits: scheduled start, not the live transition; print-level, no queue; tape mark, not book mid.
+
+ADDENDUM 5 — written 2026-12-21 18:45Z, after T16 was read and before any T17 output.
+Why. T15 compared our fills (5 shares each, spread over thin markets) with every print share-weighted, which is
+dominated by large prints in liquid markets. That control is not matched. T17 matches it.
+  T17 matched control, descriptive, reading rule fixed now. For each of our real fills (condition, leg i, price p,
+      second t) score a hypothetical equal-size maker bid filled by other sell pressure in the same condition:
+      mark5 = mark_leg(t' + 300) - q per share, each control print one unit, each of our fills carries the mean
+      of its control prints, then the mean over fills that have at least one control print. Three controls:
+      (A) same market, same time: sell pressure on either leg at t' in [t-600, t+600], excluding the second t
+          itself on leg i.
+      (B) same leg, same time: as A, leg i only.
+      (C) level-mates: leg i, |q - p| under half a tick, t' in [t-600, t-10] or [t+10, t+600].
+      Reported beside our own mark5 on the same fills, with the event-clustered t of (ours - control) in FIT and TEST.
+  Reading rule. Gap = ours - control, c a share, on fills with a control.
+      Gap within 0.5 c of 0 in A and B: the loss belongs to the market and minute we quote in (selection or fair
+      value), not to our place in the queue. Gap at or below -1.0 c in A and B in both halves: the loss is which
+      prints reach us inside the same market and minute (queue place, stale quote). Anything else: mixed, report
+      the split. C at or near ours while A and B are near 0: the price level we choose, not our place on it.
+  Limits: whole-second tape; the control print may have filled a bid that was better placed in the queue than any
+      bid of ours could be; markets with no other sell pressure in the window drop out (count reported).
+
+ADDENDUM 6 — written 2026-12-21 18:46Z, after T17 was read (gap ours - control: A -1.59, B -1.20, C -0.32 c a
+share; by the reading rule "mixed": FIT gaps -0.92 and -0.91 miss the -1.0 line). Post hoc from T17: the 910 fills
+with a level-mate read -0.97 c, so the 891 without one read about -2.2 c. That split uses prints after the fill.
+  T18 the same idea with only what is known before the fill. Two features per real fill, from the tape before t:
+      (a) prior prints at our level: sell pressure on leg i with |q - p| under half a tick in [t-600, t-10];
+          cells 0, 1-2, 3 or more.
+      (b) new low: p is strictly below every sell-pressure price on leg i in [t-600, t-1] (cell "new low"),
+          or not ("not new low"), or the leg has no sell pressure in that window ("no prior print").
+      6 cells, each a withhold rule on the actual fills (keep only that cell), scored like every tape trial.
+  Chooser: the tape chooser of addendum 1, unchanged (mark5 per event above 0 in FIT and TEST, above 0 in TEST
+      without its 3 best events, settle not below the actual fills' settle in either half). A pass is a
+      hypothesis for a book-aware quote rule (a planner input that does not exist today), not a config.
+  N after T18: 42 withhold rules + 6 = 48, 27 scan cells, 3 descriptive decompositions (T15, T16, T17).

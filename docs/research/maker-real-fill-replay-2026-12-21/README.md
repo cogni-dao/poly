@@ -1,10 +1,10 @@
 # Real-fill counterfactual replay of the production sports maker (2026-12-21)
 
-**No rule built from the maker's existing config keys makes its fills profitable. Its 1,801 real fills lose 1.46 c a share within 5 minutes, and 21 of the 22 slices with over 100 fills lose 0.4 to 2.1 c, while every print on the same tapes, as a maker bid would see it, loses nothing (+0.28 c, not distinguishable from 0). The loss is which prints reach us, not a parameter.**
+**No withhold rule built from the maker's existing config keys passed its chooser, so none is worth a paper arm on this evidence. Its 1,801 real fills lose 1.46 c a share within 5 minutes, and 21 of the 22 slices with over 100 fills lose 0.4 to 2.1 c. Other makers' fills in the same market within 10 minutes read about 0 (−0.05 c, T17). Why the bad prints reach us is not shown: six tape features known before the fill do not separate them (T18).**
 
 Work item: [task.1791071146](https://poly.cognidao.org/work/items/task.1791071146). Strategy row: [poly-strategy-index](https://poly.cognidao.org/knowledge/poly-strategy-index) row 1. Roadmap table: [market-making-roadmap](https://poly.cognidao.org/knowledge/market-making-roadmap) §Choose the next maker experiment.
 
-This is a chooser, not a verdict ([poly-algo-experiments](https://poly.cognidao.org/knowledge/poly-algo-experiments): recorded data may choose an experiment, it never judges a preset). Nothing here is an edge claim ([quant-proof-checklist](https://poly.cognidao.org/knowledge/quant-proof-checklist)). `PREREGISTRATION.txt` was written before each family's output was read; its three addenda record what had been seen when each was added.
+This is a chooser, not a verdict ([poly-algo-experiments](https://poly.cognidao.org/knowledge/poly-algo-experiments): recorded data may choose an experiment, it never judges a preset). Nothing here is an edge claim ([quant-proof-checklist](https://poly.cognidao.org/knowledge/quant-proof-checklist)). `PREREGISTRATION.txt` was written before each family's output was read; its six addenda record what had been seen when each was added.
 
 ## Data
 
@@ -21,7 +21,7 @@ Three scores per kept fill: `settle` = shares × (payout − price); `mark5` and
 
 ## Results
 
-All numbers are in `results.txt`. 43 rules, one 27-cell scan and two descriptive decompositions (T15, T16) were run; no rule or cell passed its pre-registered chooser.
+All numbers are in `results.txt`. 48 withhold rules, one 27-cell scan and three descriptive decompositions (T15, T16, T17) were run; no rule or cell passed its chooser. Of the 48, 26 on existing config keys were scored on settlement only (T1–T6), 16 on existing keys were scored on the 5-minute tape markout (T9–T13), and 6 use tape features that are not config keys (T18). T0 is the unfiltered baseline. T15 to T18 were added after earlier output was read; each addendum says what had been seen.
 
 | Family (trials) | What it changed | Result |
 |---|---|---|
@@ -36,15 +36,16 @@ All numbers are in `results.txt`. 43 rules, one 27-cell scan and two descriptive
 | T11 filled-leg pause (3) | 60, 120, 300 s | −1.31 to −1.48 c a share: no change |
 | T12 stale-quote filter (2) | keep fills with ≥ 1 c or ≥ 2 c of edge to the last print | −1.56, −1.89 c a share |
 | T13 game clock (2) | first 30 minutes, later | −1.35, −1.59 c a share |
+| T18 before-the-fill tape cells (6) | prior prints at our level 0, 1–2, 3+; new low, not new low, no prior print | −0.71 to −2.39 c a share, negative in both halves in every cell |
 | T14 selection scan (27 cells) | sport, market type, volume, price, clock, hour | 0 cells pass; 21 of the 22 cells with over 100 fills read −0.4 to −2.1 c a share (cs2, 191 fills: +0.13, negative in the older half) |
 
 Falsification of my own first read: on all fills, legs under 0.50 lose and legs above gain, which looked like an entry-price lever. On the first fill of each condition only (383 true flat entries) the bands are not monotone and flip sign between halves (0.20–0.30: +43.9% then −59.3%). The lever does not survive; no entry-band rule is proposed.
 
-### Whose loss is it (T15, descriptive)
+### Whose loss is it (T15, descriptive, added after T14 was read)
 
 | Fills on the same 383 tapes | prints | mark5, c a share |
 |---|---:|---:|
-| Every maker fill (all taker prints) | 118,582 | +0.28 |
+| Every print, as a maker bid would see it | 118,582 | +0.28 |
 | … isolated prints | 102,410 | +0.38 |
 | … sweeps (a worse print on the same leg within 2 s) | 16,172 | −0.36 |
 | … in the 10 minutes before game start | 1,407 | +0.93 |
@@ -62,19 +63,37 @@ The tape was pulled back to 3 hours before the scheduled start (`pullpre.py`, `p
 
 The pre-registered calibration check failed. A "through print" (sell pressure at least one tick under the leg's last price) was meant to stand in for a maker one tick behind the touch. In-game it reads −0.42, −0.03 and +1.41 c a share, nowhere near our −1.46 c. So a one-tick-through rule does not reproduce our fills, and the pre-start idea is dropped here. What the failure shows: among through prints, the ones that reach us are the worst ones. That is timing inside the move, not distance from the touch.
 
+### Matched control (T17, descriptive, added after T16 was read)
+
+T15 weights prints by shares, so large prints in liquid markets dominate it. T17 gives each of our fills the mean markout of other sell pressure in the same condition within 10 minutes either side, one unit per print (`matched.py`).
+
+| Control | our fills with a control | ours, c a share | control | gap | gap FIT (t) | gap TEST (t) |
+|---|---:|---:|---:|---:|---:|---:|
+| A same market, either leg | 1,748 | −1.64 | −0.05 | −1.59 | −0.92 (−1.59) | −2.45 (−4.66) |
+| B same leg | 1,697 | −1.70 | −0.49 | −1.20 | −0.91 (−1.47) | −1.43 (−2.85) |
+| C same leg and price, at least 10 s away | 910 | −0.97 | −0.65 | −0.32 | +0.28 (+0.45) | −1.12 (−1.63) |
+
+By the reading rule fixed in addendum 5 this is "mixed": the gap is far from 0 in A and B, but the older half reads −0.9 c, short of the −1.0 line. Per fill, unweighted, ours reads −1.60 c (share-weighted −1.46 c).
+
+### Before-the-fill tape cells (T18, added after T17 was read)
+
+T17's C row hinted that fills at a level nobody else trades lose more. T18 rebuilt that from the tape before the fill only (`priorlevel.py`). All six cells fail: prior prints at our level 0, 1–2, 3+ read −1.50, −0.71 and −2.39 c a share; new low, not new low and no prior print read −1.62, −1.32 and −1.73. Every cell is negative in both halves. The hint did not survive.
+
 ## What this means
 
-1. Makers as a group break even at 5 minutes on these markets. Poly's fills are about 1.5 c a share worse than that average at every quote distance tried and in 21 of 22 large slices.
-2. Caps, hedge ceilings, entry bands, pauses and selectors do not change which prints reach us. Moving the bid back makes it worse.
-3. The average maker margin at the print is about zero and well under one 1-cent tick, so improving the bid by a tick costs more than the print pays. What separates makers is who is still resting when the adverse print arrives.
-4. Tape filters on the 5 s before a fill (velocity, stale quote) change nothing, so the adverse move starts with the print that fills us. No rule that reads only the public book before the print can avoid it.
-5. The pre-start window is not a way out on this evidence (T16).
+1. No existing-config withhold rule is worth a paper arm on this evidence. That is a chooser result, not a verdict on any preset: the replay cannot model how a dropped fill changes later quotes, and revision 40's own rule (T1) is neither supported nor refuted.
+2. Our fills read 1.2 to 1.6 c a share worse at 5 minutes than other sell pressure in the same market within 10 minutes (T17, mixed by its rule). Most of the loss sits inside the market and the minute, not in which markets we quote (T14).
+3. Why the bad prints reach us is a hypothesis, not a tested mechanism. Queue place and a stale quote are candidates. The T16 calibration check failed, and whole-second tape features known before the fill do not separate our fills (T10, T12, T18).
+4. Moving the bid 1 to 3 ticks back read worse (T9), and the pre-start window is not a way out (T16).
+5. Next measurement: join real fills to the sub-second book before the fill (depth at our level, our place in it), which the tape cannot show. [spike.5020](https://poly.cognidao.org/work/items/spike.5020) owns it.
 
 ## Limits
 
-- In-sample: these 13 days were read earlier for markouts and classes; the halves are not a fresh holdout. 43 rules and 27 cells were tried.
+- In-sample: these 13 days were read earlier for markouts and classes; the halves are not a fresh holdout. 48 rules and 27 cells were tried.
 - The replay only withholds. It ignores how a dropped fill changes later quotes, and it cannot model a bid closer to the touch than the real one.
 - The tape mark carries bid-ask bounce and whole-second times; it is not the book mid. A markout is not proof of settled profit (quant-proof-checklist rule 8).
+- T15 to T18 were added after earlier output was read (addenda 3 to 6); T15 has no event-clustered t.
+- T17's control prints may have filled bids placed better in the queue than any bid of ours could be; 53 of our fills had no control print.
 - T15 is a print-level average over whoever was filled; it says nothing about any one maker's queue place.
 - `gameStartTime` is Gamma's scheduled start, not the live transition.
 
@@ -84,6 +103,6 @@ The pre-registered calibration check failed. A "through print" (sell pressure at
 D=$(mktemp -d)   # data lives outside the scripts directory
 python3 -I scripts/pull.py "$D" 12.9 1797877315
 mkdir -p "$D/tapes" && python3 -I scripts/pulltapes.py "$D"
-for s in replay checks replay2 scan allprints byday; do python3 -I scripts/$s.py "$D"; done
+for s in replay checks replay2 scan allprints byday matched priorlevel; do python3 -I scripts/$s.py "$D"; done
 mkdir -p "$D/pre" && python3 -I scripts/pullpre.py "$D" && python3 -I scripts/prestart.py "$D"
 ```
