@@ -153,7 +153,10 @@ describe("guarded placement HTTP failure (bug.5246)", () => {
 			response_keys: ["error"],
 			error_text: "invalid tick size",
 		});
-		expect(placeTotal?.labels).toMatchObject({ result: "error" });
+		expect(placeTotal?.labels).toMatchObject({
+			result: "error",
+			error_code: "invalid_price_or_tick",
+		});
 		// bug.5129's cache drop is not triggered by a guarded failure.
 		expect(tickCached).toBe(true);
 	});
@@ -198,6 +201,11 @@ describe("guarded placement HTTP failure (bug.5246)", () => {
 			},
 		}));
 		expect(err).not.toBeInstanceOf(ClobRejectionError);
+		expect((err as Error).name).toBe("Error");
+		expect((err as { details?: unknown }).details).toMatchObject({
+			error_code: "http_error",
+			http_status: 403,
+		});
 		expect(line?.obj).toMatchObject({
 			phase: "error",
 			error_code: "http_error",
