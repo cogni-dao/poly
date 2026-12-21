@@ -3808,6 +3808,40 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			await h.session.stop();
 		});
 
+		it("a failed take stores the sidecar status and token, and logs the same string (bug.5173)", async () => {
+			const { h } = takeHarness(() =>
+				Object.assign(new Error("paper sidecar place-order failed"), {
+					details: {
+						error_class: "PaperAdapterError",
+						error_code: "paper_sidecar_http_error",
+						http_status: 503,
+						reason_code: "simulator_state_lost",
+						response_body: "raw body text",
+					},
+				}),
+			);
+			h.fireTimer();
+			await h.session.idle();
+			expect(h.log).toContain(
+				"error:paper_sidecar_http_error:503:simulator_state_lost",
+			);
+			const failed = h.lines.find((line) => line.phase === "take_failed");
+			expect(failed).toMatchObject({
+				errorCode: "paper_sidecar_http_error",
+				error_evidence: "paper_sidecar_http_error:503:simulator_state_lost",
+			});
+			expect(JSON.stringify(h.lines)).not.toContain("raw body text");
+			await h.session.stop();
+		});
+
+		it("a take killed by the book keeps today's stored string (bug.5173)", async () => {
+			const { h } = takeHarness(killed);
+			h.fireTimer();
+			await h.session.idle();
+			expect(h.log).toContain("error:fok_no_match");
+			await h.session.stop();
+		});
+
 		it("holds a take behind the first-batch gate", async () => {
 			const h = harness({
 				takeResult: filled,

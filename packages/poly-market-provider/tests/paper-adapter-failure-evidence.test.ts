@@ -261,6 +261,39 @@ describe("capability preflight (bug.5173)", () => {
 });
 
 describe("pre-dispatch refusals (bug.5173)", () => {
+	it("an intent with no token is `token_identity`, and nothing is sent", async () => {
+		const fetchImpl = vi.fn();
+		const e = await failure(() =>
+			adapter(fetchImpl).placeOrder(ordinary({
+					attributes: { quote_level: "0", placement: "limit" },
+				})),
+		);
+		expect(e.details).toMatchObject({
+			error_code: "paper_intent_invalid",
+			reason_code: "token_identity",
+		});
+		expect(fetchImpl).not.toHaveBeenCalled();
+	});
+
+	it("a post-only maker with a non-GTC order type is `unsupported_maker_order_type`", async () => {
+		const fetchImpl = vi.fn();
+		const e = await failure(() =>
+			adapter(fetchImpl).placeOrder(
+				ordinary({
+					attributes: {
+						token_id: "tok-1",
+						quote_level: "0",
+						post_only: true,
+						orderType: "FOK",
+					},
+				}),
+			),
+		);
+		expect(e.details.error_code).toBe("paper_intent_invalid");
+		expect(e.details.reason_code).toBe("unsupported_maker_order_type");
+		expect(fetchImpl).not.toHaveBeenCalled();
+	});
+
 	it("a maker without post-only is `post_only_required`", async () => {
 		const fetchImpl = vi.fn();
 		const e = await failure(() =>
