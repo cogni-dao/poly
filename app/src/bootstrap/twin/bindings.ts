@@ -35,7 +35,8 @@ const PREVIEW_FLEET_03_ACCOUNT_ID = "6ff6ea71-3a86-4a65-b3ed-435df1e27b0d";
 const PREVIEW_FLEET_04_ACCOUNT_ID = "e7b20f9a-27b7-43cb-be9d-61f784e318d8";
 /**
  * The preview twin (the "R arm"): fleet-03. RESERVED_TWIN: the follower owns its configuration, so
- * the fleet operator may enable or disable it and never configures it.
+ * the fleet operator may enable or disable it and never configures it (an operator rule, not
+ * enforced in code).
  */
 const PREVIEW_TWIN_ACCOUNT_ID = PREVIEW_FLEET_03_ACCOUNT_ID;
 /** Candidate-a throwaway paper owners that prove the loop before merge. */
@@ -75,7 +76,8 @@ const FOLLOWERS: Readonly<Record<string, TwinFollowBinding>> = {
 /**
  * Paper arms each environment publishes one stamp for (task.1791071166), by public alias. The ids
  * stay in code and never reach a stamp body (a stated deviation from preview-paper-experiments,
- * as for the twin above). Their owners approved publication on task.1791071166. Removing an alias
+ * as for the twin above). The legacy owners approved publication on task.1791071166; the fleet
+ * owners are this node's own paper principals and publish on task.1791071190. Removing an alias
  * withdraws its stamp: the route 404s with no database read.
  */
 const ARMS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
