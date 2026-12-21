@@ -14,6 +14,7 @@ import {
 	AlgorithmNetPnlParamsSchema,
 	type AlgorithmNetPnlResult,
 	createAlgorithmNetPnlCalculator,
+	edgePct,
 	netPerMarket,
 } from "@/bootstrap/capabilities/algorithm-net-pnl-calculator";
 import {
@@ -356,7 +357,7 @@ describe("poly.algorithm-net-pnl@1 short-window modes (task.1791071206)", () => 
 		const { calculator } = calculatorFor(
 			ok(compose({ settled_markets: "0", settled_fills: "0" })),
 		);
-		for (const output of ["net_per_market", "settled_markets"]) {
+		for (const output of ["net_per_market", "settled_markets", "edge_pct"]) {
 			const sample = await calculator.compute(hourParams(output), ctx);
 			expect(sample).toMatchObject({
 				complete: false,
@@ -386,7 +387,7 @@ describe("poly.algorithm-net-pnl@1 short-window modes (task.1791071206)", () => 
 		const fee = calculatorFor(
 			ok(compose({ unknown_fee_fills: "1" })),
 		).calculator;
-		for (const output of ["net_per_market", "settled_markets"]) {
+		for (const output of ["net_per_market", "settled_markets", "edge_pct"]) {
 			const sample = await fee.compute(hourParams(output), ctx);
 			expect(sample).toMatchObject({
 				complete: false,
@@ -400,6 +401,33 @@ describe("poly.algorithm-net-pnl@1 short-window modes (task.1791071206)", () => 
 		expect(netPerMarket(-4.7, 3)).toBeCloseTo(-1.5667, 4);
 		expect(netPerMarket(null, 3)).toBeNull();
 		expect(netPerMarket(0, 0)).toBeNull();
+	});
+
+	it("serves edge as net over buy cost in percent, from the same aggregate", async () => {
+		const { calculator } = calculatorFor(ok(compose()));
+		// net -1.10 on a buy cost of 12.50
+		const edge = await calculator.compute(hourParams("edge_pct"), ctx);
+		expect(edge).toMatchObject({ unit: "% of cost", complete: true });
+		expect(edge.value).toBeCloseTo(-8.8, 6);
+		expect(calculator.unitFor?.(hourParams("edge_pct"))).toBe("% of cost");
+		// existing rows are untouched by the new output
+		const per = await calculator.compute(hourParams("net_per_market"), ctx);
+		expect(per).toMatchObject({ value: -0.55, unit: "usdc per market" });
+	});
+
+	it("refuses edge on a buy cost of 0 as zero_denominator, never 0", async () => {
+		const { calculator } = calculatorFor(
+			ok(compose({ buy_cost: "0", settlement: "0", sell_proceeds: "0" })),
+		);
+		const edge = await calculator.compute(hourParams("edge_pct"), ctx);
+		expect(edge).toMatchObject({ complete: false, reason: "zero_denominator" });
+		expect(edge.evidenceRefs).toContain("detail=no_buy_cost");
+	});
+
+	it("edgePct is null for an unknown net or no buy cost, never 0", () => {
+		expect(edgePct(-72.32, 2691.23)).toBeCloseTo(-2.6872, 4);
+		expect(edgePct(null, 10)).toBeNull();
+		expect(edgePct(0, 0)).toBeNull();
 	});
 
 	it("keeps the observation unit equal to the binding unit string", () => {
@@ -432,9 +460,12 @@ describe("poly.algorithm-net-pnl@1 last_markets mode (task.1791071206 slice B)",
 			row: row({ oldest_resolved_at: "2026-12-08T20:00:00.000Z", ...over }),
 		});
 
-	it("takes exactly one window mode and only the two per-market outputs", () => {
+	it("takes exactly one window mode and only the settled-cohort outputs", () => {
 		const parse = (p: unknown) => AlgorithmNetPnlParamsSchema.safeParse(p);
 		expect(parse(lastParams("net_per_market")).success).toBe(true);
+		expect(parse(lastParams("edge_pct", { last_markets: 20 })).success).toBe(
+			true,
+		);
 		expect(
 			parse(lastParams("settled_markets", { last_markets: 100 })).success,
 		).toBe(true);

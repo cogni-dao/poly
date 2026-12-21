@@ -5,7 +5,8 @@
  * Module: `@bootstrap/capabilities/algorithm-net-pnl-calculator`
  * Purpose: The node calculator `poly.algorithm-net-pnl@1`: net P&L after fees of one
  *   algorithm in one billing account over `[T − days, T)` or `[T − hours, T)` (settle-time
- *   keyed; task.1791071206), net per settled market and the settled-market count, plus its guardrails
+ *   keyed; task.1791071206), net per settled market, edge (net as a percent of buy cost,
+ *   the unit of `maker-experiment-board`) and the settled-market count, plus its guardrails
  *   `fills_count` and `taker_order_count` (task.1791071044, design atom
  *   `independent-paper-pnl-design`). The maker canary and `goal-dao-profit` read it.
  * Scope: No venue call. It reads the aggregate of `poly.account.algorithm-net-pnl.v1`
@@ -18,7 +19,8 @@
  *   - UNKNOWN_IS_UNAVAILABLE: an unknown fee basis, fill size, net-short token, outcome
  *     conflict, lookback truncation, mixed modes or an unstamped order refuses with a
  *     stable detail; no settled market refuses `net_pnl` with `zero_denominator`.
- *     The per-market outputs refuse `insufficient_history` at 0 markets (goal page `building`).
+ *     The per-market outputs and `edge_pct` refuse `insufficient_history` at 0 markets (goal
+ *     page `building`); `edge_pct` refuses `zero_denominator` on a buy cost of 0.
  *     Never a 0 reading for unknown. `net_pnl` is realized only: open markets are counted
  *     in evidence, never marked.
  * Side-effects: IO (app-role DB reads through the reader)
@@ -50,9 +52,18 @@ const OUTPUTS = {
 	/** Net USDC per settled market (task.1791071206): one ratio of two aggregate fields. */
 	net_per_market: { unit: "usdc per market", display: "volume" },
 	settled_markets: { unit: "markets", display: "volume" },
+	/** Edge: net P&L after fees ÷ buy cost of the settled markets, in percent. */
+	edge_pct: { unit: "% of cost", display: "volume" },
 } as const;
 export type AlgorithmNetPnlOutput = keyof typeof OUTPUTS;
 type Output = AlgorithmNetPnlOutput;
+
+/** Outputs over the settled cohort that read `building` at 0 markets and accept `last_markets`. */
+const COHORT_OUTPUTS: ReadonlySet<Output> = new Set<Output>([
+	"net_per_market",
+	"settled_markets",
+	"edge_pct",
+]);
 
 /**
  * Exactly one window mode: `days` (1-30), `hours` (1-23; 24 h is `days: 1`) or
@@ -65,7 +76,7 @@ export const AlgorithmNetPnlParamsSchema = z
 		billing_account_id: z.string().uuid(),
 		days: z.number().int().min(1).max(30).optional(),
 		hours: z.number().int().min(1).max(23).optional(),
-		/** The N most recent settled markets of a 3 d search window (net_per_market / settled_markets only). */
+		/** The N most recent settled markets of a 3 d search window (net_per_market, settled_markets, edge_pct). */
 		last_markets: z.number().int().min(5).max(100).optional(),
 		output: z.enum(Object.keys(OUTPUTS) as [Output, ...Output[]]),
 	})
@@ -78,16 +89,11 @@ export const AlgorithmNetPnlParamsSchema = z
 			path: ["days"],
 		},
 	)
-	.refine(
-		(p) =>
-			p.last_markets === undefined ||
-			p.output === "net_per_market" ||
-			p.output === "settled_markets",
-		{
-			message: "`last_markets` applies to net_per_market and settled_markets",
-			path: ["last_markets"],
-		},
-	);
+	.refine((p) => p.last_markets === undefined || COHORT_OUTPUTS.has(p.output), {
+		message:
+			"`last_markets` applies to net_per_market, settled_markets and edge_pct",
+		path: ["last_markets"],
+	});
 export type AlgorithmNetPnlParams = z.infer<typeof AlgorithmNetPnlParamsSchema>;
 
 export const windowSecondsOf = (p: AlgorithmNetPnlParams): number =>
@@ -107,6 +113,15 @@ export function netPerMarket(
 ): number | null {
 	if (net === null || !(markets > 0)) return null;
 	return net / markets;
+}
+
+/**
+ * Edge in percent: net ÷ buy cost × 100. The one definition site: null for an unknown net
+ * or a buy cost that is not above 0 (never 0).
+ */
+export function edgePct(net: number | null, buyCost: number): number | null {
+	if (net === null || !(buyCost > 0)) return null;
+	return (net / buyCost) * 100;
 }
 
 export type AlgorithmNetPnlRequest = {
@@ -188,10 +203,9 @@ export function algorithmNetPnlRefusal(
 		// The per-market outputs read `building` on the goal page (insufficient_history);
 		// `net_pnl` keeps its existing reason.
 		return {
-			reason:
-				output === "net_per_market" || output === "settled_markets"
-					? "insufficient_history"
-					: "zero_denominator",
+			reason: COHORT_OUTPUTS.has(output)
+				? "insufficient_history"
+				: "zero_denominator",
 			detail: "no_resolved_markets",
 		};
 	if (s.net_pnl_usdc === null) return incomplete("net_pnl_unavailable");
@@ -212,6 +226,8 @@ function outputValue(
 	if (output === "settled_markets") return a.settled.markets;
 	if (output === "net_per_market")
 		return netPerMarket(a.settled.net_pnl_usdc, a.settled.markets) as number;
+	if (output === "edge_pct")
+		return edgePct(a.settled.net_pnl_usdc, a.settled.buy_cost_usdc) as number;
 	return a.settled.net_pnl_usdc as number;
 }
 
@@ -308,6 +324,12 @@ export function createAlgorithmNetPnlCalculator(deps: {
 				lastMarkets: p.last_markets,
 			});
 			if (refusal) return unavailable(refusal, evidenceRefs, a.read_at);
+			if (p.output === "edge_pct" && !(s.buy_cost_usdc > 0))
+				return unavailable(
+					{ reason: "zero_denominator", detail: "no_buy_cost" },
+					evidenceRefs,
+					a.read_at,
+				);
 			return {
 				value: outputValue(p.output, a),
 				unit,
