@@ -125,8 +125,8 @@ export type MarketMakerRiskPolicy = z.infer<typeof MarketMakerRiskPolicySchema>;
 /**
  * Concurrent live quote slots a policy asks for: `min(liveSlots, maxMarkets)` for
  * a ranked universe, else `maxMarkets`, clamped to 1..20 like the lane's slate.
- * One pure count shared by the configure-time open-cost check and read by
- * tests that pin it to the lane's own slate size (bug.5197).
+ * One pure count, pinned by tests to the lane's own slate size (bug.5197). The
+ * configure path no longer refuses on it (bug.5248).
  */
 export function marketMakerTargetLiveSlots(input: {
 	readonly market: MarketMakerMarketSelectorConfig;
@@ -207,7 +207,7 @@ export type PolyAccountAlgorithmsApplyInput = z.infer<
 >;
 
 export const PolyAccountAlgorithmsApplyOutputSchema = z.object({
-	revision: z.number().int().positive(),
+	revision: z.number().int().nonnegative(),
 	status: z.enum(["accepted", "confirming", "confirmed", "unavailable"]),
 });
 

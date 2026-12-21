@@ -368,7 +368,7 @@ export function createPaperVenue(deps: {
 				// the runaway fuse.
 				const enrollment = deps.experiments
 					? await authDb.execute(
-							sql`select 1 from poly_paper_experiments where billing_account_id=${billingAccountId} limit 1`,
+							sql`select 1 from poly_paper_experiments where billing_account_id=${billingAccountId} and not (retired_at is not null and assignment_id is null and reserved_action_key is null) limit 1`,
 						)
 					: [];
 				const enrolled = enrollment.length === 1;

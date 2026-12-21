@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+// Fixtures are hand-built frames in the capture-game.mjs shape: they prove
+// arithmetic and code paths only, never venue behaviour. No result uses them.
+// Links: https://poly.cognidao.org/work/items/task.1791071211
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+	calibrate,
+	type PlanFn,
+	pairedDifference,
+	parseCaptureText,
+	parseConfigSpec,
+	type ReplayOptions,
+	realFillsInWindows,
+	replayWarnings,
+	runReplay,
+	tstat,
+	wilson,
+} from "../../../../scripts/quant/planner-replay-lib";
+import { hashCanonical } from "../../../src/features/algorithms/contract";
+import { MarketMakerConfigSchema } from "../../../src/features/algorithms/market-maker/definition";
+import {
+	type MarketMakerConfig,
+	type MarketMakerInput,
+	type MarketMakerPlan,
+	marketMakerGameStateKey,
+	planTwoSidedQuotes,
+} from "../../../src/features/algorithms/market-maker/planner/plan";
+import { MARKET_MAKER_REFERENCE_CONFIG } from "../../../src/features/algorithms/market-maker/presets";
+
+const CFG = MARKET_MAKER_REFERENCE_CONFIG as MarketMakerConfig;
+const OPTS: ReplayOptions = {
+	cycleMs: 1_000,
+	placeLatencyMs: 100,
+	orderRefreshMs: 300_000,
+	markoutsMs: [60_000, 300_000],
+};
+const A = "A";
+const B = "B";
+
+const line = (o: unknown): string => JSON.stringify(o);
+const book = (
+	t: number,
+	token: string,
+	bid: string,
+	ask: string,
+	size = "10",
+) =>
+	line({
+		kind: "ws",
+		recvMs: t,
+		frame: [
+			{
+				event_type: "book",
+				asset_id: token,
+				timestamp: String(t),
+				bids: [{ price: bid, size }],
+				asks: [{ price: ask, size }],
+			},
+		],
+	});
+const trade = (
+	t: number,
+	token: string,
+	price: string,
+	size: string,
+	side = "SELL",
+) =>
+	line({
+		kind: "ws",
+		recvMs: t,
+		frame: [
+			{
+				event_type: "last_trade_price",
+				asset_id: token,
+				timestamp: String(t),
+				price,
+				size,
+				side,
+			},
+		],
+	});
+const head = (extra: string[] = []): string[] => [
+	line({
+		kind: "header",
+		startedAtMs: 0,
+		event: { slug: "ev" },
+		markets: [
+			{
+				conditionId: "c1",
+				slug: "m1",
+				tokenIds: [A, B],
+				outcomes: ["Aa", "Bb"],
+			},
+		],
+	}),
+	line({
+		kind: "metadata",
+		recvMs: 0,
+		key: "c1",
+		body: {
+			minimum_tick_size: 0.01,
+			minimum_order_size: 5,
+			neg_risk: false,
+			accepting_orders: true,
+			maker_base_fee: 0,
+		},
+	}),
+	line({
+		kind: "game",
+		recvMs: 0,
+		key: "c1",
+		body: [
+			{
+				closed: false,
+				outcomePrices: '["0.5","0.5"]',
+				events: {
+					startTime: "1970-01-01T00:00:00Z",
+					ended: false,
+					live: true,
+					period: "Q1",
+				},
+			},
+		],
+	}),
+	...extra,
+];
+
+// A stub planner: one BUY of A at 0.40 x5 whenever the market holds no own order.
+const seen: MarketMakerInput[] = [];
+const stub: PlanFn = (input) => {
+	seen.push(input);
+	const intents =
+		input.ownOrders.length === 0
+			? [
+					{
+						tokenId: A,
+						outcome: "Aa",
+						level: 0,
+						limitPrice: 0.4,
+						shares: 5,
+						sizeUsdc: 2,
+					},
+				]
+			: [];
+	return {
+		status: "ready",
+		reason: "quoted",
+		detail: null,
+		quotes: intents,
+		intents,
+		cancels: [],
+		takes: [],
+		diagnostics: { fairA: 0.5 },
+	} as unknown as MarketMakerPlan;
+};
+const planner = { plan: stub, gameStateKey: marketMakerGameStateKey };
+const both = (t: number) => [
+	book(t, A, "0.40", "0.60"),
+	book(t, B, "0.40", "0.60"),
+];
+
+describe("planner replay lib", () => {
+	it("queue-behind: a print under the queue ahead does not fill, a bigger one fills the excess only", () => {
+		const cap = parseCaptureText(
+			head([
+				...both(1_000),
+				trade(3_000, A, "0.40", "7"), // queue 10 -> 3, no fill
+				trade(3_500, A, "0.40", "4"), // 4 > 3: fills 1 share
+				book(400_000, A, "0.40", "0.60"),
+			]).join("\n"),
+		);
+		const r = runReplay(cap, CFG, planner, OPTS);
+		expect(r.fills).toHaveLength(1);
+		expect(r.fills[0]?.shares).toBeCloseTo(1, 9);
+		expect(r.fills[0]?.price).toBe(0.4);
+		expect(r.fills[0]?.queueAheadAtPlacement).toBe(10);
+	});
+
+	it("a print through our price fills us without queue; a print above does not", () => {
+		const cap = parseCaptureText(
+			head([
+				...both(1_000),
+				trade(3_000, A, "0.41", "50"),
+				trade(3_200, A, "0.39", "50"),
+			]).join("\n"),
+		);
+		const r = runReplay(cap, CFG, planner, OPTS);
+		expect(r.fills.map((f) => f.price)).toEqual([0.4]);
+		expect(r.fills[0]?.shares).toBe(5);
+	});
+
+	it("a BUY print on the complement presses the token at 1 - q", () => {
+		const cap = parseCaptureText(
+			head([...both(1_000), trade(3_000, B, "0.60", "20", "BUY")]).join("\n"),
+		);
+		const r = runReplay(cap, CFG, planner, OPTS);
+		expect(r.fills).toHaveLength(1); // 1 - 0.60 = 0.40 at our price, 20 > queue 10
+	});
+
+	it("markout is mid at t+h minus price in cents, and None when the capture ends first", () => {
+		const frames = [
+			...both(1_000),
+			trade(3_000, A, "0.39", "50"),
+			book(30_000, A, "0.44", "0.46"),
+		];
+		const long = runReplay(
+			parseCaptureText(
+				head([...frames, book(400_000, A, "0.44", "0.46")]).join("\n"),
+			),
+			CFG,
+			planner,
+			OPTS,
+		);
+		expect(long.fills[0]?.markoutCents[0]).toBeCloseTo(5, 6);
+		expect(long.fills[0]?.markoutCents[1]).toBeCloseTo(5, 6);
+		const short = runReplay(
+			parseCaptureText(
+				head([...frames, book(40_000, A, "0.44", "0.46")]).join("\n"),
+			),
+			CFG,
+			planner,
+			OPTS,
+		);
+		expect(short.fills[0]?.markoutCents).toEqual([null, null]);
+	});
+
+	it("net is a mark and UNSETTLED until a game record says closed with prices in {0,1}", () => {
+		const frames = [
+			...both(1_000),
+			trade(3_000, A, "0.39", "50"),
+			book(10_000, A, "0.44", "0.46"),
+		];
+		const open = runReplay(
+			parseCaptureText(head(frames).join("\n")),
+			CFG,
+			planner,
+			OPTS,
+		);
+		expect(open.markets[0]?.settled).toBe(false);
+		expect(open.markets[0]?.netUsdc).toBeCloseTo(5 * (0.45 - 0.4), 6);
+		const closed = line({
+			kind: "game",
+			recvMs: 20_000,
+			key: "c1",
+			body: [
+				{
+					closed: true,
+					outcomePrices: '["1","0"]',
+					events: { ended: true, live: false },
+				},
+			],
+		});
+		const won = runReplay(
+			parseCaptureText(head([...frames, closed]).join("\n")),
+			CFG,
+			planner,
+			OPTS,
+		);
+		expect(won.markets[0]?.settled).toBe(true);
+		expect(won.markets[0]?.netUsdc).toBeCloseTo(5 * (1 - 0.4), 6);
+	});
+
+	it("a game record with prices 1/0 but closed=false stays UNSETTLED", () => {
+		const open = line({
+			kind: "game",
+			recvMs: 20_000,
+			key: "c1",
+			body: [
+				{
+					closed: false,
+					outcomePrices: '["1","0"]',
+					events: { ended: false, live: true },
+				},
+			],
+		});
+		const r = runReplay(
+			parseCaptureText(
+				head([...both(1_000), trade(3_000, A, "0.39", "50"), open]).join("\n"),
+			),
+			CFG,
+			planner,
+			OPTS,
+		);
+		expect(r.markets[0]?.settled).toBe(false);
+	});
+
+	it("markout 60 s is present and 300 s is None when the capture ends between them", () => {
+		const r = runReplay(
+			parseCaptureText(
+				head([
+					...both(1_000),
+					trade(3_000, A, "0.39", "50"),
+					book(30_000, A, "0.44", "0.46"),
+					book(100_000, A, "0.44", "0.46"),
+				]).join("\n"),
+			),
+			CFG,
+			planner,
+			OPTS,
+		);
+		expect(r.fills[0]?.markoutCents[0]).toBeCloseTo(5, 6);
+		expect(r.fills[0]?.markoutCents[1]).toBeNull();
+	});
+
+	it("a gap clears own orders and books: no fill after it until a new book frame", () => {
+		const gap = line({ kind: "gap", fromMs: 2_500, toMs: 2_900 });
+		const frames = [...both(1_000), trade(3_000, A, "0.39", "50")];
+		const without = parseCaptureText(head(frames).join("\n"));
+		expect(runReplay(without, CFG, planner, OPTS).fills).toHaveLength(1);
+		const withGap = parseCaptureText(
+			head([
+				frames[0] as string,
+				frames[1] as string,
+				gap,
+				frames[2] as string,
+			]).join("\n"),
+		);
+		expect(runReplay(withGap, CFG, planner, OPTS).fills).toHaveLength(0);
+	});
+
+	it("passes the placement metadata the quote hold needs on the next cycle", () => {
+		seen.length = 0;
+		runReplay(
+			parseCaptureText(
+				head([...both(1_000), book(8_000, A, "0.40", "0.60")]).join("\n"),
+			),
+			CFG,
+			planner,
+			OPTS,
+		);
+		const withOrder = seen.find((i) => i.ownOrders.length > 0);
+		expect(withOrder?.ownOrders[0]?.fairAtPlacement).toBe(0.5);
+		expect(withOrder?.ownOrders[0]?.gameStateKeyAtPlacement).toContain("Q1");
+		expect(withOrder?.tokens[0]?.bookHistory?.length).toBeGreaterThan(0);
+	});
+
+	it("warns, never refuses, for takes and lane-only keys, and still runs", () => {
+		const cap = parseCaptureText(head(both(1_000)).join("\n"));
+		const cfg = { ...CFG, takerHedgeBandShares: 5 };
+		expect(() => runReplay(cap, cfg, planner, OPTS)).not.toThrow();
+		const w = replayWarnings("X", cfg, { lookaheadMs: 1 });
+		expect(w).toHaveLength(2);
+		expect(w[0]).toContain("never executes the take");
+		expect(replayWarnings("X", CFG, {})).toEqual([]);
+	});
+
+	it("the real planner refuses a one-sided book and the replay quotes nothing (falsifier)", () => {
+		const cap = parseCaptureText(
+			head([
+				book(1_000, A, "0.40", "0.60"),
+				line({
+					kind: "ws",
+					recvMs: 1_000,
+					frame: [
+						{
+							event_type: "book",
+							asset_id: B,
+							timestamp: "1000",
+							bids: [],
+							asks: [{ price: "0.60", size: "10" }],
+						},
+					],
+				}),
+				trade(5_000, A, "0.30", "100"),
+			]).join("\n"),
+		);
+		const r = runReplay(
+			cap,
+			CFG,
+			{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+			OPTS,
+		);
+		expect(r.fills).toHaveLength(0);
+		expect(
+			Object.keys(r.refusedByReason).every((k) =>
+				k.startsWith("one_sided_book"),
+			),
+		).toBe(true);
+	});
+});
+
+describe("config spec and statistics", () => {
+	it("parses preset id and key=value overrides and hashes like the app", () => {
+		const { presetId, overrides } = parseConfigSpec(
+			"R,minHalfSpreadCents=1,pairSum=0.98,realizedLegCap=false",
+		);
+		expect(presetId).toBe("R");
+		expect(overrides).toEqual({
+			minHalfSpreadCents: 1,
+			pairSum: 0.98,
+			realizedLegCap: false,
+		});
+		const cfg = MarketMakerConfigSchema.parse({ ...CFG, ...overrides });
+		expect(hashCanonical(cfg)).toMatch(/^sha256:[0-9a-f]{64}$/);
+		expect(() => parseConfigSpec("R,bad")).toThrow();
+	});
+
+	it("paired difference counts a no-fill event as 0 and the t statistic is the paired t", () => {
+		const ref = [
+			{ eventSlug: "a", net: 0, settledMarkets: 0, markets: 1, fills: 0 },
+			{ eventSlug: "b", net: 1, settledMarkets: 0, markets: 1, fills: 1 },
+			{ eventSlug: "c", net: 0, settledMarkets: 0, markets: 1, fills: 0 },
+		];
+		const arm = [
+			{ eventSlug: "a", net: 0, settledMarkets: 0, markets: 1, fills: 0 },
+			{ eventSlug: "b", net: 2, settledMarkets: 0, markets: 1, fills: 2 },
+			{ eventSlug: "c", net: 1, settledMarkets: 0, markets: 1, fills: 1 },
+		];
+		const d = pairedDifference(ref, arm);
+		expect(d).toMatchObject({ n: 3, noFillEvents: 1 });
+		expect(d.mean).toBeCloseTo(2 / 3, 9);
+		expect(d.t).toBeCloseTo(tstat([0, 1, 1]), 9);
+	});
+
+	it("calibration reports recall within 30 s and 1 tick, and says UNDERPOWERED under 20 real fills", () => {
+		const real = [
+			{ tMs: 100_000, tokenId: A, price: 0.4, shares: 5 },
+			{ tMs: 500_000, tokenId: A, price: 0.4, shares: 5 },
+		];
+		const replay = [
+			{ t: 110_000, tokenId: A, price: 0.41, shares: 5 },
+		] as never;
+		const c = calibrate(real, replay, 0.01);
+		expect(c.recallHits).toBe(1);
+		expect(c.recall).toBeCloseTo(0.5, 9);
+		expect(c.underpowered).toBe(true);
+		const [lo, hi] = wilson(1, 2);
+		expect(lo).toBeLessThan(0.5);
+		expect(hi).toBeGreaterThan(0.5);
+	});
+});
+
+describe("calibration windows", () => {
+	it("keeps a real fill only inside a captured segment of its own token, both ends", () => {
+		const w = [
+			{ tokenIds: [A, B], startMs: 1_000, endMs: 5_000 },
+			{ tokenIds: [A, B], startMs: 9_000, endMs: 12_000 },
+		];
+		const fill = (tMs: number, tokenId = A) => ({
+			tMs,
+			tokenId,
+			price: 0.4,
+			shares: 5,
+		});
+		const kept = realFillsInWindows(
+			[fill(2_000), fill(7_000), fill(10_000), fill(13_000), fill(2_000, "Z")],
+			w,
+		);
+		expect(kept.map((f) => f.tMs)).toEqual([2_000, 10_000]);
+	});
+});
+
+describe("planner replay CLI", () => {
+	const src = readFileSync(
+		join(__dirname, "../../../../scripts/quant/planner-replay.ts"),
+		"utf8",
+	);
+	it("imports the real planner entry point and mutates no hub or config", () => {
+		expect(src).toContain("market-maker/planner/plan");
+		expect(src).toContain("planTwoSidedQuotes");
+		expect(src).not.toMatch(/method:\s*"(POST|PATCH|PUT|DELETE)"/);
+		expect(src).not.toMatch(/writeFileSync|COGNI_NODE_API_KEY/);
+	});
+	it("prints the never-judge label and checks the planner tree against git", () => {
+		expect(src).toContain("NEVER JUDGES A PRESET");
+		expect(src).toContain("git");
+		expect(src).toContain("MISMATCH");
+	});
+});

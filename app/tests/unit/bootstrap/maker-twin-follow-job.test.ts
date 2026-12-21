@@ -49,7 +49,14 @@ const policy = (maxOpen: number): Record<string, unknown> => ({
 	risk: { nightLossStopUsd: 40, lossBudgetUsd: 50, maxOpenCostUsd: maxOpen },
 });
 const SOURCE_POLICY = policy(500);
-const TWIN_POLICY = policy(120);
+// Differs from production in market and maxMarkets (followed) and in risk (the twin owner's).
+const TWIN_POLICY = {
+	...policy(120),
+	market: { kind: "ranked_universe", liveSlots: 2, paperSlots: 0 },
+	maxMarkets: 2,
+};
+// Differs from production in risk only.
+const TWIN_RISK_ONLY = policy(120);
 
 function makerRow(over: Partial<MakerRow> & { revision: number }): MakerRow & {
 	revision: number;
@@ -164,6 +171,86 @@ describe("runTwinFollowTick", () => {
 		expect(record).toHaveBeenCalledWith(
 			expect.objectContaining({ state: "skew", reason: "policy" }),
 			T,
+		);
+	});
+
+	it("carries the twin's own risk into the configure it sends (bug.5244)", async () => {
+		const { d, apply } = deps();
+		await runTwinFollowTick(d);
+		const configure = apply.mock.calls
+			.map(([a]) => a as { step: { action: string }; policy: unknown })
+			.find((a) => a.step.action === "configure");
+		expect(configure?.policy).toEqual({
+			...SOURCE_POLICY,
+			risk: TWIN_POLICY.risk,
+		});
+	});
+
+	it("writes nothing to an enabled twin that differs only in risk, and logs risk_differs", async () => {
+		const { d, apply, record } = deps({
+			readTwin: async () => ({
+				status: "ok",
+				side: makerSideOf(
+					makerRow({ revision: 18, effectiveConfig: TWIN_RISK_ONLY }),
+					"paper",
+				),
+			}),
+		});
+		await runTwinFollowTick(d);
+		expect(apply).not.toHaveBeenCalled();
+		expect(record).toHaveBeenCalledWith(
+			expect.objectContaining({ state: "skew", reason: "policy" }),
+			T,
+		);
+		const tick = (d.logger.info as ReturnType<typeof vi.fn>).mock.calls.find(
+			([f]) => (f as { plan?: string }).plan !== undefined,
+		);
+		expect(tick?.[0]).toEqual(
+			expect.objectContaining({ plan: "in_sync", risk_differs: true }),
+		);
+	});
+
+	it("re-enables a follower-disabled twin that differs only in risk, without a configure", async () => {
+		const { d, apply } = deps({
+			readTwin: async () => ({
+				status: "ok",
+				side: makerSideOf(
+					makerRow({
+						revision: 9,
+						desiredEnabled: false,
+						effectiveConfig: TWIN_RISK_ONLY,
+					}),
+					"paper",
+				),
+			}),
+			readLastCommand: async () => ({
+				actorIsFollower: true,
+				action: "disable",
+				idempotencyKey: "twin-follow:40:8:disable",
+			}),
+		});
+		await runTwinFollowTick(d);
+		expect(
+			apply.mock.calls.map(([a]) => (a as { step: { action: string } }).step.action),
+		).toEqual(["enable"]);
+	});
+
+	it("logs risk_differs false when the twin equals production", async () => {
+		const { d } = deps({
+			readTwin: async () => ({
+				status: "ok",
+				side: makerSideOf(
+					makerRow({ revision: 18, effectiveConfig: SOURCE_POLICY }),
+					"paper",
+				),
+			}),
+		});
+		await runTwinFollowTick(d);
+		const tick = (d.logger.info as ReturnType<typeof vi.fn>).mock.calls.find(
+			([f]) => (f as { plan?: string }).plan !== undefined,
+		);
+		expect(tick?.[0]).toEqual(
+			expect.objectContaining({ plan: "in_sync", risk_differs: false }),
 		);
 	});
 

@@ -300,50 +300,6 @@ describe("maker configure, enable, disable and idempotency", () => {
 		});
 		expect(execute).toHaveBeenCalledTimes(3);
 	});
-	it("refuses a policy whose open-cost share per live slot is below its market cap, and accepts the boundary (bug.5197)", async () => {
-		const { createAlgorithmApplyHandler } = await import(
-			"@/features/capability-plane/algorithm-control-handler"
-		);
-		const handler = createAlgorithmApplyHandler("production");
-		const input = (maxOpenCostUsd: number, maxMarkets: number) => ({
-			billing_account_id: "account",
-			algorithm_id: "poly.market-maker.two-sided" as const,
-			action: "configure" as const,
-			expected_revision: 0,
-			idempotency_key: "k-open-cost",
-			config: {
-				...VALID_POLICY,
-				market: {
-					kind: "ranked_universe" as const,
-					liveSlots: 20,
-					paperSlots: 0,
-				},
-				maxMarkets,
-				risk: { ...VALID_POLICY.risk, maxOpenCostUsd },
-			},
-		});
-		const execute = vi.fn().mockResolvedValue([]);
-		// 400 / 20 slots = 20 per slot, equal to marketCapUsd 20: accepted past the guard.
-		const boundary = await handler(
-			{ execute } as never,
-			input(400, 20),
-			context,
-		);
-		expect(boundary).not.toMatchObject({
-			code: "open_cost_below_market_cap",
-		});
-		// 399 / 20 < 20: refused.
-		expect(
-			await handler({ execute } as never, input(399, 20), context),
-		).toMatchObject({
-			status: "conflict",
-			code: "open_cost_below_market_cap",
-		});
-		// Fewer live slots lift the share: 399 / 19 >= 20 passes.
-		expect(
-			await handler({ execute } as never, input(399, 19), context),
-		).not.toMatchObject({ code: "open_cost_below_market_cap" });
-	});
 	it("handles expected_revision=0 configure and disable safely on concurrent insert race", async () => {
 		const { createAlgorithmApplyHandler } = await import(
 			"@/features/capability-plane/algorithm-control-handler"
