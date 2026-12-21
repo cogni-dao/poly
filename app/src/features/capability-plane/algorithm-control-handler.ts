@@ -5,6 +5,7 @@ import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared/constants";
 import {
 	MAKER_OBSERVATION_TTL_MS,
 	MarketMakerControlPolicySchema,
+	marketMakerTargetLiveSlots,
 	PolyAlgorithmSlateSchema,
 	type polyAccountReadAlgorithmsOperation,
 	type polyAccountWriteAlgorithmsOperation,
@@ -12,6 +13,7 @@ import {
 import { sql } from "drizzle-orm";
 import type { z } from "zod";
 import { algorithmIdForSizingKind, hashCanonical } from "@/features/algorithms";
+import { slotCapacityUsd } from "@/features/assignment-guards/limits";
 import { enrolledPaperGrantMatches } from "@/features/paper-accounts/server/experiment-grant";
 import type { CopySetupReadBinding } from "@/features/wallet-analysis/server/copy-setup-read";
 import type { AccountReadHandler } from "./execute-account-read";
@@ -446,6 +448,22 @@ const applyAlgorithmCommand = async (
 	)[0];
 
 	if (input.action === "configure") {
+		// ONE_CAP_LAYER: a policy must not start below its own market cap. The
+		// guard's `slotCapacityUsd` is the one calculator; a stored policy is
+		// untouched and only the next configure is refused.
+		const openCostPerSlotUsd = slotCapacityUsd({
+			configuredMarketCapUsd: input.config.config.marketCapUsd,
+			maxOpenCostUsd: input.config.risk.maxOpenCostUsd,
+			openCostUsd: 0,
+			targetLiveSlots: marketMakerTargetLiveSlots(input.config),
+		});
+		if (openCostPerSlotUsd < input.config.config.marketCapUsd)
+			return {
+				status: "conflict",
+				code: "open_cost_below_market_cap",
+				message:
+					"maxOpenCostUsd divided by the live slots is below marketCapUsd; raise maxOpenCostUsd or lower marketCapUsd",
+			};
 		if (input.expected_revision === 0) {
 			if (control)
 				return {

@@ -64,10 +64,12 @@ const DEFAULT_MAKER_POLICY: MarketMakerControlPolicy = {
 		realizedLegCap: true,
 	},
 	maxMarkets: 8,
+	// ONE_CAP_LAYER: no risk number is a default. The editor starts these empty
+	// (`riskUnset`) and the owner enters them; these placeholders are never shown or sent.
 	risk: {
-		nightLossStopUsd: 25,
-		lossBudgetUsd: 50,
-		maxOpenCostUsd: 100,
+		nightLossStopUsd: Number.NaN,
+		lossBudgetUsd: Number.NaN,
+		maxOpenCostUsd: Number.NaN,
 	},
 };
 
@@ -438,8 +440,14 @@ export function AlgorithmControlsPanel({
 									: "Global policy unavailable."}
 							</p>
 						) : grant ? (
-							<PolicyControls
-								label="Global policy"
+							<>
+								<p className="text-muted-foreground text-xs">
+									Wallet grant numbers. A paper account's venue does not
+									enforce them; its loss and capital limits are the risk fields
+									below.
+								</p>
+								<PolicyControls
+									label="Global policy"
 								values={{
 									per_order_usdc_cap: grant.per_order_usdc_cap,
 									daily_usdc_cap: grant.daily_usdc_cap,
@@ -448,6 +456,7 @@ export function AlgorithmControlsPanel({
 									await grantsMutation.mutateAsync(next);
 								}}
 							/>
+							</>
 						) : !grantsQuery.isLoading ? (
 							<div className="flex flex-col gap-1.5">
 								<span className="font-mono text-muted-foreground text-xs uppercase tracking-wide">
@@ -653,6 +662,7 @@ function MakerControlCard({
 			{showConfig ? (
 				<MakerPolicyEditor
 					policy={parsedConfig ?? DEFAULT_MAKER_POLICY}
+					riskUnset={!parsedConfig}
 					disabled={!billingAccountId || isOn || mutating}
 					isOn={isOn}
 					onSave={onSaveConfig}
@@ -664,11 +674,13 @@ function MakerControlCard({
 
 function MakerPolicyEditor({
 	policy,
+	riskUnset,
 	disabled,
 	isOn,
 	onSave,
 }: {
 	policy: MarketMakerControlPolicy;
+	riskUnset: boolean;
 	disabled: boolean;
 	isOn: boolean;
 	onSave: (config: MarketMakerControlPolicy) => Promise<void>;
@@ -708,13 +720,13 @@ function MakerPolicyEditor({
 		policy.config.realizedLegCap,
 	);
 	const [nightLossStopUsd, setNightLossStopUsd] = useState(
-		String(policy.risk.nightLossStopUsd),
+		riskUnset ? "" : String(policy.risk.nightLossStopUsd),
 	);
 	const [lossBudgetUsd, setLossBudgetUsd] = useState(
-		String(policy.risk.lossBudgetUsd),
+		riskUnset ? "" : String(policy.risk.lossBudgetUsd),
 	);
 	const [maxOpenCostUsd, setMaxOpenCostUsd] = useState(
-		String(policy.risk.maxOpenCostUsd),
+		riskUnset ? "" : String(policy.risk.maxOpenCostUsd),
 	);
 	const conditionFieldId = useId();
 	const legCapFieldId = useId();
@@ -737,11 +749,11 @@ function MakerPolicyEditor({
 		setMarketCapUsd(String(policy.config.marketCapUsd));
 		setMaxMarkets(String(policy.maxMarkets));
 		setRealizedLegCap(policy.config.realizedLegCap);
-		setNightLossStopUsd(String(policy.risk.nightLossStopUsd));
-		setLossBudgetUsd(String(policy.risk.lossBudgetUsd));
-		setMaxOpenCostUsd(String(policy.risk.maxOpenCostUsd));
+		setNightLossStopUsd(riskUnset ? "" : String(policy.risk.nightLossStopUsd));
+		setLossBudgetUsd(riskUnset ? "" : String(policy.risk.lossBudgetUsd));
+		setMaxOpenCostUsd(riskUnset ? "" : String(policy.risk.maxOpenCostUsd));
 		setValidationError(null);
-	}, [policy]);
+	}, [policy, riskUnset]);
 
 	function buildCandidate(): MarketMakerControlPolicy | null {
 		const market: MarketMakerControlPolicy["market"] =

@@ -16,11 +16,17 @@ import {
 	MARKET_MAKER_REFERENCE_CONFIG_HASH,
 	marketMakerPresetDraft,
 } from "@/features/algorithms/market-maker";
-import { REFERENCE_ASSIGNMENT_GUARD_LIMITS } from "@/features/assignment-guards";
 
 const BY_ID = Object.fromEntries(
 	MARKET_MAKER_PRESETS.map((preset) => [preset.id, preset]),
 );
+
+/** Test fixture: the owner supplies risk; no default exists in source. */
+const REFERENCE_ASSIGNMENT_GUARD_LIMITS = Object.freeze({
+	lossBudgetUsd: 50,
+	maxOpenCostUsd: 120,
+	nightLossStopUsd: 20,
+});
 
 describe("maker preset library (task.1791071126)", () => {
 	it("R is production revision 16: its canonical config hash matches", () => {

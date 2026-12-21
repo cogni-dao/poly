@@ -170,10 +170,3 @@ export function slotCapacityUsd(input: {
 	const slots = Math.max(1, Math.floor(input.targetLiveSlots));
 	return Math.min(input.configuredMarketCapUsd, remainingUsd / slots);
 }
-
-/** Account-level limits of the reference experiment preset (not part of any config hash). */
-export const REFERENCE_ASSIGNMENT_GUARD_LIMITS = Object.freeze({
-	lossBudgetUsd: 50,
-	maxOpenCostUsd: 120,
-	nightLossStopUsd: 20,
-});

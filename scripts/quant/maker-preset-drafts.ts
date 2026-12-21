@@ -22,7 +22,6 @@ import {
 	MARKET_MAKER_RUN_TAG_PATTERN,
 	marketMakerPresetDraft,
 } from "../../app/src/features/algorithms/market-maker/presets";
-import { REFERENCE_ASSIGNMENT_GUARD_LIMITS } from "../../app/src/features/assignment-guards/limits";
 
 function arg(name: string): string {
 	const index = process.argv.indexOf(`--${name}`);
@@ -38,6 +37,18 @@ const tokens = arg("tokens").split(",");
 const stopAt = arg("stop-at");
 const buildSha = arg("build-sha");
 const runTag = arg("run-tag");
+// ONE_CAP_LAYER: the draft's risk block is the owner's explicit choice, never a default.
+function riskArg(name: string): number {
+	const value = Number(arg(name));
+	if (!Number.isFinite(value) || value <= 0)
+		throw new Error(`--${name} must be a positive number`);
+	return value;
+}
+const risk = {
+	lossBudgetUsd: riskArg("loss-budget-usd"),
+	maxOpenCostUsd: riskArg("max-open-cost-usd"),
+	nightLossStopUsd: riskArg("night-loss-stop-usd"),
+};
 const only = process.argv.includes("--only") ? arg("only").split(",") : null;
 if (tokens.length !== 2 || tokens.some((t) => t === "")) {
 	throw new Error("--tokens needs exactly two token ids");
@@ -63,11 +74,7 @@ for (const id of only ?? []) {
 mkdirSync(out, { recursive: true });
 for (const preset of MARKET_MAKER_PRESETS) {
 	if (only && !only.includes(preset.id)) continue;
-	const draft = marketMakerPresetDraft(
-		preset,
-		runTag,
-		REFERENCE_ASSIGNMENT_GUARD_LIMITS,
-	);
+	const draft = marketMakerPresetDraft(preset, runTag, risk);
 	const file = path.join(out, `draft-${preset.id.toLowerCase()}.json`);
 	writeFileSync(
 		file,

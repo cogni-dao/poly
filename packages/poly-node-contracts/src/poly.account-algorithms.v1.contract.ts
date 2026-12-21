@@ -75,6 +75,9 @@ export type MarketMakerPlannerConfig = z.infer<
 	typeof MarketMakerPlannerConfigSchema
 >;
 
+/** Most concurrent live quote slots a policy may ask for (`liveSlots`, `maxMarkets`). */
+export const MARKET_MAKER_MAX_LIVE_SLOTS = 20;
+
 export const MarketMakerMarketSelectorSchema = z.discriminatedUnion("kind", [
 	z
 		.object({
@@ -88,7 +91,7 @@ export const MarketMakerMarketSelectorSchema = z.discriminatedUnion("kind", [
 	z
 		.object({
 			kind: z.literal("ranked_universe"),
-			liveSlots: z.number().int().min(0).max(20),
+			liveSlots: z.number().int().min(0).max(MARKET_MAKER_MAX_LIVE_SLOTS),
 			paperSlots: z.number().int().min(0).max(50),
 			sports: z
 				.array(z.string().trim().min(1).max(32))
@@ -113,11 +116,31 @@ export const MarketMakerRiskPolicySchema = z
 
 export type MarketMakerRiskPolicy = z.infer<typeof MarketMakerRiskPolicySchema>;
 
+/**
+ * Concurrent live quote slots a policy asks for: `min(liveSlots, maxMarkets)` for
+ * a ranked universe, else `maxMarkets`, clamped to 1..20 like the lane's slate.
+ * One pure count shared by the configure-time open-cost check and read by
+ * tests that pin it to the lane's own slate size (bug.5197).
+ */
+export function marketMakerTargetLiveSlots(input: {
+	readonly market: MarketMakerMarketSelectorConfig;
+	readonly maxMarkets: number;
+}): number {
+	const wanted =
+		input.market.kind === "ranked_universe"
+			? Math.min(input.market.liveSlots, input.maxMarkets)
+			: input.maxMarkets;
+	return Math.min(
+		MARKET_MAKER_MAX_LIVE_SLOTS,
+		Math.max(1, Math.floor(wanted)),
+	);
+}
+
 export const MarketMakerControlPolicySchema = z
 	.object({
 		market: MarketMakerMarketSelectorSchema,
 		config: MarketMakerPlannerConfigSchema,
-		maxMarkets: z.number().int().min(1).max(20),
+		maxMarkets: z.number().int().min(1).max(MARKET_MAKER_MAX_LIVE_SLOTS),
 		risk: MarketMakerRiskPolicySchema,
 	})
 	.strict();

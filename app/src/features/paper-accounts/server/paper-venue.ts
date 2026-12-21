@@ -20,9 +20,12 @@
  *     live row (or vice versa) would charge one account's caps to the other.
  *   - SAME_DECISION_SEQUENCE: approvals stamp → grant presence → expiry →
  *     scope → per-order cap → daily cap → hourly fills cap, in that order,
- *     matching `PrivyPolyTraderWalletAdapter.authorizeIntent`. Reordering would
- *     make a paper account's denial reason incomparable to its live twin's,
- *     which is the entire point of running paper.
+ *     matching `PrivyPolyTraderWalletAdapter.authorizeIntent`. This holds for
+ *     an ENROLLED paper experiment. An ordinary paper account runs a separate
+ *     sequence (ONE_CAP_LAYER, bug.5197): approvals → grant presence → expiry →
+ *     scope → one runaway fuse. It enforces no grant number; its only loss,
+ *     capital and spend limit is the assignment guard `risk` policy. Enrollment
+ *     is read first whenever the venue has an experiments port.
  *   - CAP_WINDOWS_ARE_MODE_SCOPED: the 24h spend and 1h fill-count windows
  *     filter `poly_copy_trade_fills.mode = 'paper'`, so a paper account's caps
  *     count paper activity only. Without this a tenant running both kinds
@@ -67,6 +70,7 @@ import {
 	type PreviewPaperExperimentPort,
 	paperExperimentCountedUsdc,
 } from "./experiment-execution";
+import { PAPER_RUNAWAY_FUSE_USDC_24H } from "./paper-runaway-fuse";
 import { PAPER_CONNECTION_KIND } from "./provision-paper-account";
 
 /**
@@ -158,6 +162,8 @@ export function evaluatePaperGrantPreconditions(input: {
 	tradingApprovalsReadyAt: Date | null;
 	grant: PaperGrantFacts | null;
 	now: Date;
+	/** Default true. An ordinary paper account passes false (ONE_CAP_LAYER). */
+	enforcePerOrderCap?: boolean;
 }): PaperAuthorizeResult {
 	// APPROVALS_BEFORE_PLACE — paper needs no on-chain approvals and has the
 	// stamp written at provision time, so a NULL here means the row was not
@@ -175,7 +181,10 @@ export function evaluatePaperGrantPreconditions(input: {
 	if (!grant.scopes.includes(requiredScope)) {
 		return { ok: false, reason: "scope_missing" };
 	}
-	if (input.intent.usdcAmount > grant.perOrderUsdcCap) {
+	if (
+		input.enforcePerOrderCap !== false &&
+		input.intent.usdcAmount > grant.perOrderUsdcCap
+	) {
 		return { ok: false, reason: "cap_exceeded_per_order" };
 	}
 	return { ok: true, grantId: grant.id };
@@ -197,6 +206,25 @@ export function evaluatePaperCapWindows(input: {
 	}
 	if (input.fillsLastHour >= input.grant.hourlyFillsCap) {
 		return { ok: false, reason: "cap_exceeded_hourly_fills" };
+	}
+	return { ok: true, grantId: input.grant.id };
+}
+
+/**
+ * The only numeric spend limit an ordinary paper account meets in code. Pure.
+ *
+ * @public
+ */
+export function evaluatePaperRunawayFuse(input: {
+	intent: OrderIntentSummary;
+	grant: PaperGrantFacts;
+	spent24hUsdc: number;
+}): PaperAuthorizeResult {
+	if (
+		input.spent24hUsdc + input.intent.usdcAmount >
+		PAPER_RUNAWAY_FUSE_USDC_24H
+	) {
+		return { ok: false, reason: "cap_exceeded_daily" };
 	}
 	return { ok: true, grantId: input.grant.id };
 }
@@ -332,24 +360,33 @@ export function createPaperVenue(deps: {
 						}
 					: null;
 
+				// ONE_CAP_LAYER: enrollment decides whether grant numbers are enforced.
+				// A venue built without an experiments port (deploy qualification)
+				// treats every account as ordinary: only the fuse applies there.
+				// Read it first whenever the venue has an experiments port; an enrolled
+				// experiment keeps every grant check, an ordinary account keeps only
+				// the runaway fuse.
+				const enrollment = deps.experiments
+					? await authDb.execute(
+							sql`select 1 from poly_paper_experiments where billing_account_id=${billingAccountId} limit 1`,
+						)
+					: [];
+				const enrolled = enrollment.length === 1;
+
 				const preconditions = evaluatePaperGrantPreconditions({
 					intent,
 					tradingApprovalsReadyAt: connection.tradingApprovalsReadyAt,
 					grant,
 					now: now(),
+					enforcePerOrderCap: enrolled,
 				});
 				if (!preconditions.ok || grant === null) return preconditions;
 
 				// Enrolled maker callers already inserted this pending row. Exclude
 				// only that exact tenant-scoped commitment before adding it once.
-				const enrollment =
-					deps.experiments && options
-						? await authDb.execute(
-								sql`select 1 from poly_paper_experiments where billing_account_id=${billingAccountId} limit 1`,
-							)
-						: [];
+				const countsAsExperiment = enrolled && options !== undefined;
 				const currentIntentFilter =
-					enrollment.length === 1 && options
+					countsAsExperiment && options
 						? [ne(polyCopyTradeFills.clientOrderId, options.clientOrderId)]
 						: [];
 
@@ -359,7 +396,7 @@ export function createPaperVenue(deps: {
 				const [spendRow] = await authDb
 					.select({
 						spent: sum(
-							enrollment.length === 1
+							countsAsExperiment
 								? paperExperimentCountedUsdc
 								: sql<string>`COALESCE((${polyCopyTradeFills.attributes}->>'size_usdc')::numeric, 0)`,
 						),
@@ -374,13 +411,21 @@ export function createPaperVenue(deps: {
 								polyCopyTradeFills.createdAt,
 								sql`now() - interval '24 hours'`,
 							),
-							enrollment.length === 1
+							countsAsExperiment
 								? sql`(${polyCopyTradeFills.status} in ('pending','open','partial','filled') or ${polyCopyTradeFills.attributes}->>'preview_dispatch_reserved'='true')`
 								: inArray(polyCopyTradeFills.status, [
 										...IN_FLIGHT_FILL_STATUSES,
 									]),
 						),
 					);
+
+				if (!enrolled) {
+					return evaluatePaperRunawayFuse({
+						intent,
+						grant,
+						spent24hUsdc: Number(spendRow?.spent ?? 0),
+					});
+				}
 
 				const [rateRow] = await authDb
 					.select({ n: count() })
@@ -391,7 +436,7 @@ export function createPaperVenue(deps: {
 							eq(polyCopyTradeFills.mode, PAPER_LEDGER_MODE),
 							...currentIntentFilter,
 							gte(polyCopyTradeFills.createdAt, sql`now() - interval '1 hour'`),
-							enrollment.length === 1
+							countsAsExperiment
 								? sql`(${polyCopyTradeFills.status} in ('pending','open','partial','filled') or ${polyCopyTradeFills.attributes}->>'preview_dispatch_reserved'='true')`
 								: inArray(polyCopyTradeFills.status, [
 										...IN_FLIGHT_FILL_STATUSES,
