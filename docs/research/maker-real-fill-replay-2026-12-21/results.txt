@@ -345,3 +345,8 @@ MC - M at 60 s by event: mean +2.03 c t +1.12 n 2
 ##### python3 -I scripts/calib.py CAPTURES   (T19 calibration)
 production fills since the captures began: 2; in a captured leg: 1
 19:00:17 cwbb-del-buck-2026-12-21           price 0.370 | 1 s before: best bid 0.35 best ask 0.37 | size at our price None | size at better bids 0 | levels above ours 0
+
+##### pull logs (last line each script printed when the data was pulled, 2026-12-21)
+pullrn1.py: conditions 393 with rows 190 rows 4665 bad 0 18:56:43
+pullattempts.py (rerun, every quoted leg): pages 56 placed rows 19454
+pullall.py: pages 32 rows 6395

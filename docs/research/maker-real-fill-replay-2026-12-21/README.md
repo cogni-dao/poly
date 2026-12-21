@@ -1,6 +1,6 @@
 # Real-fill counterfactual replay of the production sports maker (2026-12-21)
 
-**No withhold rule built from the maker's existing config keys passed its chooser, so none is worth a paper arm on this evidence. Its 1,801 real fills lose 1.46 c a share within 5 minutes, and 21 of the 22 slices with over 100 fills lose 0.4 to 2.1 c. Other makers' fills in the same market within 10 minutes read about 0 (−0.05 c, T17). Why the bad prints reach us is not shown: six tape features known before the fill do not separate them (T18), and a queue-place simulation on eight live games is under its own line (T19: front against back +0.73 c, t +1.75).**
+**No withhold rule built from the maker's existing config keys passed its chooser, so none is worth a paper arm on this evidence. Its 1,801 real fills lose 1.46 c a share within 5 minutes, and 21 of the 22 slices with over 100 fills lose 0.4 to 2.1 c. Other sell pressure in the same market within 10 minutes reads −0.05 c on either leg and −0.49 c on the same leg (T17). Why the bad prints reach us is not shown: two tape features known before the fill (six cells) do not separate them (T18), and a queue-place simulation on eight live games is under its own line (T19: front against one back-of-queue bound +0.73 c, t +1.75; against the other 0.00 c).**
 
 Work item: [task.1791071146](https://poly.cognidao.org/work/items/task.1791071146). Strategy row: [poly-strategy-index](https://poly.cognidao.org/knowledge/poly-strategy-index) row 1. Roadmap table: [market-making-roadmap](https://poly.cognidao.org/knowledge/market-making-roadmap) §Choose the next maker experiment.
 
@@ -82,7 +82,7 @@ T17's C row hinted that fills at a level nobody else trades lose more. T18 rebui
 
 ### The model maker on the same markets (T21, descriptive, added after T20 was read)
 
-RN1's wallet (hub atom [rn1-maker-audit](https://poly.cognidao.org/knowledge/rn1-maker-audit)) traded 190 of our 383 conditions: 3,311 maker buys in our window (1.86M shares, about 560 a fill against our 5), 373 taker buys dropped, no sells (`pullrn1.py`, `rn1.py`).
+RN1's wallet (hub atom [rn1-maker-audit](https://poly.cognidao.org/knowledge/rn1-maker-audit)) traded 190 of the 393 conditions we filled in (383 of them resolved): 3,311 maker buys in our window (1.86M shares, about 560 a fill against our 5), 373 taker buys dropped, no sells (`pullrn1.py`, `rn1.py`).
 
 | Set | fills | mark5, c a share | mark30 | settle | per-fill mark5 by event, FIT (t) | TEST (t) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -90,11 +90,11 @@ RN1's wallet (hub atom [rn1-maker-audit](https://poly.cognidao.org/knowledge/rn1
 | RN1, within 10 minutes of one of our fills, same leg | 1,142 | −2.63 | +4.37 | +8.51 | −0.04 (−0.04) | −0.25 (−0.26) |
 | Ours, on the conditions RN1 traded | 792 | | | | −0.87 (−1.35) | −4.33 (−4.52) |
 
-By the reading rule of addendum 9 this is "not shown": RN1's per-fill 5-minute markout by event is about 0 in both halves, neither at or above 0 nor under −1.0. Share-weighted it is negative. In USD per event its 5-minute markout is negative in both halves (−216 and −33, |t| under 1.1) and its settled result flips sign: +575 a event in the older half (t +1.26), −205 in the newer (t −0.75). RN1 bought about 1 c under the last print and, where both filled within 10 minutes, at a mean 2.55 c above our price (median 0).
+By the reading rule of addendum 9 this is "not shown": RN1's per-fill 5-minute markout by event is about 0 in both halves, neither at or above 0 nor under −1.0. Share-weighted it is negative. In USD per event its 5-minute markout is negative in both halves (−216 and −33, |t| under 1.1) and its settled result flips sign: +575 an event in the older half (t +1.26), −205 in the newer (t −0.75). RN1 bought about 1 c under the last print and, where both filled within 10 minutes, at a mean 2.55 c above our price (median 0).
 
 ### Order age at fill (T22, descriptive, added after T21 was read)
 
-Production's own placed attempts for 24.4 hours to 2026-12-21 18:22Z (`pullattempts.py`, account:read; `age.py`): 11,146 placed attempts (11,138 distinct placement times) carrying 19,454 quotes on 308 tokens, for 345 fills. The next placement on a token comes a median 8.6 s after the one before (quartiles 3.1 s and 31.9 s). 343 of the 345 fills match a placement at their price. Median age at the fill: 22 s. (The attempt row's fill count is 1 or 2 on every row with a status, so it is not a check on the matching.)
+Production's own placed attempts for 24.4 hours to 2026-12-21 18:22Z (`pullattempts.py`, account:read; `age.py`): 11,138 distinct placement times carrying 19,454 quotes on 308 tokens, for 345 fills. The next placement on a token comes a median 8.6 s after the one before (quartiles 3.1 s and 31.9 s). 343 of the 345 fills match a placement at their price. Median age at the fill: 22 s. (The attempt row's fill count is 1 or 2 on every row with a status, so it is not a check on the matching.)
 
 | Age of the bid at the fill | fills | mark5, c a share | per fill by event (t) |
 |---|---:|---:|---:|
@@ -105,7 +105,7 @@ Production's own placed attempts for 24.4 hours to 2026-12-21 18:22Z (`pullattem
 
 Not shown by the reading rule of addendum 10: the markout does not rise with age, and no bucket is at or above 0. The test is truncated: only 38 fills came on a bid older than two minutes, so it cannot say what a bid that keeps its place for long would earn. My first pull kept one leg per placement and matched 114 fills; the numbers above are the corrected rerun.
 
-Post hoc, not pre-registered (`churn.py`, `cause.py`): a quote in an attempt row is a new placement intent (the planner lists only bids it does not already hold). Of 18,548 consecutive quotes on a token within 5 minutes, 7,036 (38%) name the same price as the one before, and 25% more move one tick. For 5,094 of them (27% of all) the earlier bid has a recorded cancel: `quote_replaced` 2,736, `quote_session_stopped` 1,338, `quote_stale` 963, `quote_facts_blocked` 57. 1,939 more follow an intent with no recorded resting order (no status 1,511, `authorize_denied` 381, other errors 47), so they are not known re-placements. The status is recorded per attempt, so on a two-leg attempt it may describe the other leg. Over 8 hours of all decisions (6,395 rows; the quote session writes one row per changed plan, `ONE_ROW_PER_FRAME_PLAN` in `quote-session.ts`) `price_velocity_pause` is the most common decision (22%), ahead of `spread_too_wide` (14%). The quote session also cancels and re-places any bid older than 5 minutes (`QUOTE_SESSION_DEFAULTS.orderRefreshMs`). A re-placed bid goes to the back of the queue at its price. Whether queue place is worth money is T19's question.
+Post hoc, not pre-registered (`churn.py`, `cause.py`): a quote in an attempt row is a new placement intent (the planner lists only bids it does not already hold). Of 18,548 consecutive quotes on a token within 5 minutes, 7,036 (38%) name the same price as the one before with the earlier bid not filled (42% counting filled ones), and 25% move one tick. For 5,094 of them (27% of all) the earlier bid has a recorded cancel: `quote_replaced` 2,736, `quote_session_stopped` 1,338, `quote_stale` 963, `quote_facts_blocked` 57. 1,942 more follow an intent with no recorded cancel (no status 1,511, `authorize_denied` 381, other 50), so they are not known re-placements. The status is recorded per attempt, so on a two-leg attempt it may describe the other leg. Over 8 hours of all decisions (6,395 rows; the quote session writes one row per changed plan, `ONE_ROW_PER_FRAME_PLAN` in `quote-session.ts`) `price_velocity_pause` is the most common skip (22% of rows), ahead of `spread_too_wide` (14%). The quote session also cancels and re-places any bid older than 5 minutes (`QUOTE_SESSION_DEFAULTS.orderRefreshMs`). A re-placed bid goes to the back of the queue at its price. Whether queue place is worth money is T19's question.
 
 ### Queue place on live books (T19, pre-registered in addendum 7 before the read; read once at 2026-12-21 19:40Z)
 
@@ -118,9 +118,9 @@ Simulated bids joining the best bid on eight games recorded tonight (`queuesim.p
 | M back, cancels come from ahead | 1,245 | 77 | −1.34 | −3.16 | −0.61 (−1.01, 7) |
 | MC M plus a book-aware cancel | 1,688 | 2 | +1.00 | +2.50 | +1.00 (2 events) |
 
-By the reading rule fixed before the read: not shown. F − B at 60 s by event is +0.73 c (t +1.75, 7 events), under the +1.0 c and t 2 line. MC kept 2 of M's 77 fills, under the 30% floor, so it is not a usable rule as specified: a bid at the back of its level sees the level shrink before it can fill, so that cancel fires first. No arm is at or above 0 at both horizons on more than 2 fills. The direction matches the queue-place hypothesis (pooled, back-of-queue fills read 1.5 c worse than front at 60 s and 2.9 c worse at 300 s), and front-of-queue fills still read negative. Seven events on one evening cannot settle it.
+By the reading rule fixed before the read: not shown. F − B at 60 s by event is +0.73 c (t +1.75, 7 events), under the +1.0 c and t 2 line. MC kept 2 of M's 77 fills, under the 30% floor, so it is not a usable rule as specified: a bid at the back of its level sees the level shrink before it can fill, so that cancel fires first. No arm is at or above 0 at both horizons on more than 2 fills. Arm B points the way the queue-place hypothesis says (pooled, its fills read 1.5 c worse than the front at 60 s and 2.9 c worse at 300 s). Arm M, the other bound, does not: front against M at 60 s by event is 0.00 c (t 0.00, 7 events). Front-of-queue fills still read negative. Seven events on one evening cannot settle it.
 
-Calibration: one production fill landed in a captured leg (19:00:17Z, 0.37). One second earlier the best bid was 0.35 and the best ask 0.37, with no bid at our price: our bid was placed inside that second, at the previous ask, and was hit. One fill is an anecdote.
+Calibration: one production fill landed in a captured leg (19:00:17Z, 0.37). One second earlier the best bid was 0.35 and the best ask 0.37, with no bid at our price, so our bid was probably placed inside that second at the previous ask (an inference from one-second timing). One fill is an anecdote.
 
 ## What this means
 
@@ -130,7 +130,7 @@ Calibration: one production fill landed in a captured leg (19:00:17Z, 0.37). One
 4. Moving the bid 1 to 12 ticks back read worse at 5 minutes (T9, T20), and the pre-start window is not a way out (T16).
 5. The model maker does not show a way out at the fill: its bids take the same sign of 5-minute markout share-weighted, and its settled result on these markets is positive only in the older half, with |t| under 2 (T21).
 6. Production re-quotes a token a median 8.6 s after its last quote, and 27% of re-quotes re-place the same price after a recorded cancel, so a bid seldom rests for minutes (median age at a fill: 22 s). Within the ages we have, age at the fill does not separate good fills from bad (T22).
-7. Queue place is not shown to be the cause on tonight's books (T19: front against back +0.73 c by event, t +1.75, 7 events), and the front of the queue is negative too. The size of the pooled gap makes a larger capture worth running.
+7. Queue place is not shown to be the cause on tonight's books (T19: front against back +0.73 c by event, t +1.75, 7 events), and the front of the queue is negative too. Front against the other back-of-queue bound (M) is 0.00 c. A larger capture is needed to say either way.
 8. Next measurement: the same simulation on whole-game captures over several days, and production's real fills joined to the book as they accumulate. [spike.5020](https://poly.cognidao.org/work/items/spike.5020) owns it; the re-quote behaviour is [task.1791071209](https://poly.cognidao.org/work/items/task.1791071209).
 
 ## Limits
