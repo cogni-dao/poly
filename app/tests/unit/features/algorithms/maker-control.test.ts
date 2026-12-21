@@ -60,6 +60,26 @@ describe("maker control dispatch fence", () => {
 		fence.update("account", { enabled: false, revision: 2 });
 		expect(fence.allows("account", 2)).toBe(false);
 	});
+
+	it("Off at a revision stays Off at that revision however old the read (bug.5242)", () => {
+		let now = 1000;
+		const fence = createMakerControlFence(() => now);
+		expect(fence.isOffAtRevision("account", 3)).toBe(false);
+		fence.update("account", { enabled: false, revision: 3 });
+		expect(fence.isOffAtRevision("account", 3)).toBe(true);
+		expect(fence.isOff("account", 3)).toBe(true);
+		now += 600_000;
+		expect(fence.isOffAtRevision("account", 3)).toBe(true);
+		// The age-limited predicate (stop confirmation, recovery sweep) is unchanged.
+		expect(fence.isOff("account", 3)).toBe(false);
+		expect(fence.isOffAtRevision("account", 4)).toBe(false);
+		expect(fence.isOffAtRevision("other", 3)).toBe(false);
+		fence.update("account", { enabled: true, revision: 4 });
+		expect(fence.isOffAtRevision("account", 4)).toBe(false);
+		expect(fence.isOffAtRevision("account", 3)).toBe(false);
+		fence.clear();
+		expect(fence.isOffAtRevision("account", 4)).toBe(false);
+	});
 });
 
 const VALID_POLICY = {
@@ -1821,6 +1841,55 @@ describe("leader maker control runtime", () => {
 				.flatMap(([items]) => items as { observation: { observedRevision: number } }[])
 				.filter((i) => i.observation.observedRevision === 3);
 			expect(enabledAfter).toHaveLength(0);
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
+	it("a failed control read leaves a disabled revision Off for the journal but stale for the stop path (bug.5242)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const row = {
+			billingAccountId: "acct",
+			environment: "production",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: false,
+			revision: 3,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
+			updatedAt: new Date(),
+		};
+		let failing = false;
+		const listMakerControls = vi.fn(async () => {
+			if (failing) throw new Error("read failed");
+			return [{ ...row }];
+		});
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			current: () => true,
+			emit: vi.fn(),
+			store: {
+				listMakerControls,
+				setObservation: vi.fn(async () => {}),
+				setObservations: vi.fn(async () => {}),
+			},
+			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+			executor: async () => ({}) as never,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(1500);
+			expect(runtime.isOffAtRevision("acct", 3)).toBe(true);
+			failing = true;
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(listMakerControls.mock.calls.length).toBeGreaterThan(5);
+			expect(runtime.isOffAtRevision("acct", 3)).toBe(true);
+			expect(runtime.isOff("acct", 3)).toBe(false);
+			expect(runtime.isOffAtRevision("acct", 4)).toBe(false);
+			expect(runtime.isOffAtRevision("other", 3)).toBe(false);
 		} finally {
 			await runtime.stop();
 			vi.useRealTimers();
