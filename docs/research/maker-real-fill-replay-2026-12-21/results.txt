@@ -318,3 +318,30 @@ first refusal after the earlier bid: quoted 426 (27%), spread_too_wide 247 (16%)
      11 (1%) a refusal in between: extreme_odds+price_velocity_pause
       7 (0%) a refusal in between: missing_facts
       5 (0%) nothing in between; earlier bid ended quote_stale
+
+##### python3 -I scripts/queuesim.py CAPTURES cwbb-port-nmx,cbb-nfl-txam   (T19, the one read, taken 2026-12-21T19:40Z)
+game cbb-applst-grmbst-2026-12-21     events  162417 fills {'F': 15, 'B': 6, 'M': 9, 'MC': 0}
+game cbb-applst-grmbst-2026-12-21     events   44524 fills {'F': 7, 'B': 3, 'M': 5, 'MC': 0}
+game cs2-buster-shad-2026-12-21       events  171894 fills {'F': 21, 'B': 19, 'M': 21, 'MC': 0}
+game cs2-buster-shad-2026-12-21       events   47774 fills {'F': 12, 'B': 10, 'M': 10, 'MC': 1}
+game cwbb-del-buck-2026-12-21         events   46862 fills {'F': 5, 'B': 3, 'M': 4, 'MC': 0}
+game cwbb-flgc-abchr-2026-12-21       events   43158 fills {'F': 4, 'B': 2, 'M': 2, 'MC': 0}
+game cwbb-winth-ecar-2026-12-21       events   16235 fills {'F': 0, 'B': 0, 'M': 0, 'MC': 0}
+game dota2-spirit1-ic-2026-12-21      events   91522 fills {'F': 9, 'B': 4, 'M': 4, 'MC': 0}
+game dota2-spirit1-ic-2026-12-21      events   50402 fills {'F': 6, 'B': 3, 'M': 4, 'MC': 0}
+game dota2-synaps-lynx-2026-12-21     events    5308 fills {'F': 4, 'B': 2, 'M': 2, 'MC': 0}
+game nhl-wsh-tor-2026-12-21           events  130757 fills {'F': 27, 'B': 5, 'M': 5, 'MC': 0}
+game nhl-wsh-tor-2026-12-21           events   43531 fills {'F': 52, 'B': 6, 'M': 11, 'MC': 1}
+
+arm entries fills rate | m60 c/sh n | m300 c/sh n | by event m60: mean t n
+F     1276   162 12.7% |  -0.58  157 |  -1.16  124 |  -0.61 t-1.15 n7
+B     1243    63  5.1% |  -2.04   60 |  -4.06   45 |  -1.34 t-1.53 n7
+M     1245    77  6.2% |  -1.34   74 |  -3.16   55 |  -0.61 t-1.01 n7
+MC    1688     2  0.1% |  +1.00    2 |  +2.50    2 |  +1.00 t+2.00 n2
+F - B at 60 s by event: mean +0.73 c t +1.75 n 7
+F - M at 60 s by event: mean -0.00 c t -0.00 n 7
+MC - M at 60 s by event: mean +2.03 c t +1.12 n 2
+
+##### python3 -I scripts/calib.py CAPTURES   (T19 calibration)
+production fills since the captures began: 2; in a captured leg: 1
+19:00:17 cwbb-del-buck-2026-12-21           price 0.370 | 1 s before: best bid 0.35 best ask 0.37 | size at our price None | size at better bids 0 | levels above ours 0

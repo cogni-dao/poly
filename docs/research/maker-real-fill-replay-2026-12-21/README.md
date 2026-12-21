@@ -1,6 +1,6 @@
 # Real-fill counterfactual replay of the production sports maker (2026-12-21)
 
-**No withhold rule built from the maker's existing config keys passed its chooser, so none is worth a paper arm on this evidence. Its 1,801 real fills lose 1.46 c a share within 5 minutes, and 21 of the 22 slices with over 100 fills lose 0.4 to 2.1 c. Other makers' fills in the same market within 10 minutes read about 0 (−0.05 c, T17). Why the bad prints reach us is not shown: six tape features known before the fill do not separate them (T18).**
+**No withhold rule built from the maker's existing config keys passed its chooser, so none is worth a paper arm on this evidence. Its 1,801 real fills lose 1.46 c a share within 5 minutes, and 21 of the 22 slices with over 100 fills lose 0.4 to 2.1 c. Other makers' fills in the same market within 10 minutes read about 0 (−0.05 c, T17). Why the bad prints reach us is not shown: six tape features known before the fill do not separate them (T18), and a queue-place simulation on eight live games is under its own line (T19: front against back +0.73 c, t +1.75).**
 
 Work item: [task.1791071146](https://poly.cognidao.org/work/items/task.1791071146). Strategy row: [poly-strategy-index](https://poly.cognidao.org/knowledge/poly-strategy-index) row 1. Roadmap table: [market-making-roadmap](https://poly.cognidao.org/knowledge/market-making-roadmap) §Choose the next maker experiment.
 
@@ -21,7 +21,7 @@ Three scores per kept fill: `settle` = shares × (payout − price); `mark5` and
 
 ## Results
 
-All numbers are in `results.txt`. 54 withhold rules, one 27-cell scan and five descriptive decompositions (T15, T16, T17, T21, T22) were run; no rule or cell passed its chooser. T7 and T8 were dropped before they ran (addendum 1: no best rule to carry). Of the 54, 26 on existing config keys were scored on settlement only (T1–T6), 22 on existing keys were scored on the 5-minute tape markout (T9–T13, T20), and 6 use tape features that are not config keys (T18). T0 is the unfiltered baseline. T15 to T22 were added after earlier output was read; each addendum says what had been seen.
+All numbers are in `results.txt`. 54 withhold rules, one 27-cell scan and five descriptive decompositions (T15, T16, T17, T21, T22) and one four-arm simulation on live books (T19) were run; no rule or cell passed its chooser. T7 and T8 were dropped before they ran (addendum 1: no best rule to carry). Of the 54, 26 on existing config keys were scored on settlement only (T1–T6), 22 on existing keys were scored on the 5-minute tape markout (T9–T13, T20), and 6 use tape features that are not config keys (T18). T0 is the unfiltered baseline. T15 to T22 were added after earlier output was read; each addendum says what had been seen.
 
 | Family (trials) | What it changed | Result |
 |---|---|---|
@@ -107,15 +107,31 @@ Not shown by the reading rule of addendum 10: the markout does not rise with age
 
 Post hoc, not pre-registered (`churn.py`, `cause.py`): a quote in an attempt row is a new placement intent (the planner lists only bids it does not already hold). Of 18,548 consecutive quotes on a token within 5 minutes, 7,036 (38%) name the same price as the one before, and 25% more move one tick. For 5,094 of them (27% of all) the earlier bid has a recorded cancel: `quote_replaced` 2,736, `quote_session_stopped` 1,338, `quote_stale` 963, `quote_facts_blocked` 57. 1,939 more follow an intent with no recorded resting order (no status 1,511, `authorize_denied` 381, other errors 47), so they are not known re-placements. The status is recorded per attempt, so on a two-leg attempt it may describe the other leg. Over 8 hours of all decisions (6,395 rows; the quote session writes one row per changed plan, `ONE_ROW_PER_FRAME_PLAN` in `quote-session.ts`) `price_velocity_pause` is the most common decision (22%), ahead of `spread_too_wide` (14%). The quote session also cancels and re-places any bid older than 5 minutes (`QUOTE_SESSION_DEFAULTS.orderRefreshMs`). A re-placed bid goes to the back of the queue at its price. Whether queue place is worth money is T19's question.
 
+### Queue place on live books (T19, pre-registered in addendum 7 before the read; read once at 2026-12-21 19:40Z)
+
+Simulated bids joining the best bid on eight games recorded tonight (`queuesim.py`; two more games were used only to debug). Seven events produced fills.
+
+| Arm | entries | fills | 60 s book-mid markout, c a share | 300 s | per event at 60 s (t, n) |
+|---|---:|---:|---:|---:|---:|
+| F front of the queue | 1,276 | 162 | −0.58 | −1.16 | −0.61 (−1.15, 7) |
+| B back, nobody ahead cancels | 1,243 | 63 | −2.04 | −4.06 | −1.34 (−1.53, 7) |
+| M back, cancels come from ahead | 1,245 | 77 | −1.34 | −3.16 | −0.61 (−1.01, 7) |
+| MC M plus a book-aware cancel | 1,688 | 2 | +1.00 | +2.50 | +1.00 (2 events) |
+
+By the reading rule fixed before the read: not shown. F − B at 60 s by event is +0.73 c (t +1.75, 7 events), under the +1.0 c and t 2 line. MC kept 2 of M's 77 fills, under the 30% floor, so it is not a usable rule as specified: a bid at the back of its level sees the level shrink before it can fill, so that cancel fires first. No arm is at or above 0 at both horizons on more than 2 fills. The direction matches the queue-place hypothesis (pooled, back-of-queue fills read 1.5 c worse than front at 60 s and 2.9 c worse at 300 s), and front-of-queue fills still read negative. Seven events on one evening cannot settle it.
+
+Calibration: one production fill landed in a captured leg (19:00:17Z, 0.37). One second earlier the best bid was 0.35 and the best ask 0.37, with no bid at our price: our bid was placed inside that second, at the previous ask, and was hit. One fill is an anecdote.
+
 ## What this means
 
 1. No existing-config withhold rule is worth a paper arm on this evidence. That is a chooser result, not a verdict on any preset: the replay cannot model how a dropped fill changes later quotes, and revision 40's own rule (T1) is neither supported nor refuted.
-2. Which markets we quote does not explain it (T14). In the same market and minute, other sell pressure reads −0.05 c a share against our −1.64 c (T17 control A); mixed by its rule, because the older half's gap (−0.92 c) misses the −1.0 line.
+2. Our fills read 1.2 to 1.6 c a share worse than other sell pressure in the same market within 10 minutes (T17 controls B and A: −0.49 and −0.05 c against our −1.70 and −1.64 c). Which markets we quote does not explain that (T14). T17 is mixed by its rule, because the older half's gap (−0.92 c) misses the −1.0 line.
 3. Why the bad prints reach us is a hypothesis, not a tested mechanism. Queue place and a stale quote are candidates. The T16 calibration check failed, and whole-second tape features known before the fill do not separate our fills (T10, T12, T18).
 4. Moving the bid 1 to 12 ticks back read worse at 5 minutes (T9, T20), and the pre-start window is not a way out (T16).
 5. The model maker does not show a way out at the fill: its bids take the same sign of 5-minute markout share-weighted, and its settled result on these markets is positive only in the older half, with |t| under 2 (T21).
 6. Production re-quotes a token a median 8.6 s after its last quote, and 27% of re-quotes re-place the same price after a recorded cancel, so a bid seldom rests for minutes (median age at a fill: 22 s). Within the ages we have, age at the fill does not separate good fills from bad (T22).
-7. Next measurement: join real fills to the sub-second book before the fill (depth at our level, our place in it), which the tape cannot show. [spike.5020](https://poly.cognidao.org/work/items/spike.5020) owns it.
+7. Queue place is not shown to be the cause on tonight's books (T19: front against back +0.73 c by event, t +1.75, 7 events), and the front of the queue is negative too. The size of the pooled gap makes a larger capture worth running.
+8. Next measurement: the same simulation on whole-game captures over several days, and production's real fills joined to the book as they accumulate. [spike.5020](https://poly.cognidao.org/work/items/spike.5020) owns it; the re-quote behaviour is [task.1791071209](https://poly.cognidao.org/work/items/task.1791071209).
 
 ## Limits
 
@@ -125,6 +141,7 @@ Post hoc, not pre-registered (`churn.py`, `cause.py`): a quote in an attempt row
 - T15 to T22 were added after earlier output was read (addenda 3 to 6 and 8 to 10); T15 has no event-clustered t.
 - T17's control prints may have filled bids placed better in the queue than any bid of ours could be; 53 of our fills had no control print.
 - Four implementation choices are not in the pre-registration: T9's optimistic arm sizes a kept fill by min(size, traded volume); T13 drops fills more than 5 minutes before the start from both arms; T17 ignores prints outside 0.02 to 0.98; T22 looks back at most 3,600 s for the placement.
+- T19 is eight games on one evening with seven events that filled; its bids are simulated, enter only when a book event arrives for the leg, and do not move the book; B and M bound queue place, they are not our place.
 - T22 covers 24 hours of the newer half, matches by token, price and second, and age is confounded with a calm market.
 - T21 is one wallet whose fills are about 100 times our size; its maker and taker split rests on whole-second tape matching.
 - T15 is a print-level average over whoever was filled; it says nothing about any one maker's queue place.
@@ -140,6 +157,8 @@ for s in replay checks replay2 scan allprints byday matched priorlevel deep; do 
 python3 -I scripts/pullrn1.py "$D" && python3 -I scripts/rn1.py "$D"
 # T22 needs account:read on production (COGNI_NODE_API_KEY in the environment)
 python3 -I scripts/pullattempts.py "$D" 2026-12-20T18:00:00Z 2026-12-21T18:22:00Z && python3 -I scripts/age.py "$D" && python3 -I scripts/churn.py "$D"
+# T19 needs book captures: node scripts/quant/capture-game.mjs --event <slug> --markets 4 --out <dir>/<slug>.jsonl
+# python3 -I scripts/queuesim.py <dir> cwbb-port-nmx,cbb-nfl-txam && python3 -I scripts/calib.py <dir>
 python3 -I scripts/pullall.py "$D" 2026-12-21T10:22:00Z 2026-12-21T18:22:00Z && python3 -I scripts/cause.py "$D"
 mkdir -p "$D/pre" && python3 -I scripts/pullpre.py "$D" && python3 -I scripts/prestart.py "$D"
 ```
