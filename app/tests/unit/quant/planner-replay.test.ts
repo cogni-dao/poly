@@ -13,8 +13,8 @@ import {
 	parseCaptureText,
 	parseConfigSpec,
 	type ReplayOptions,
-	ReplayRefusal,
 	realFillsInWindows,
+	replayWarnings,
 	runReplay,
 	tstat,
 	wilson,
@@ -295,11 +295,14 @@ describe("planner replay lib", () => {
 		expect(withOrder?.tokens[0]?.bookHistory?.length).toBeGreaterThan(0);
 	});
 
-	it("refuses a config with takerHedgeBandShares", () => {
+	it("warns, never refuses, for takes and lane-only keys, and still runs", () => {
 		const cap = parseCaptureText(head(both(1_000)).join("\n"));
-		expect(() =>
-			runReplay(cap, { ...CFG, takerHedgeBandShares: 5 }, planner, OPTS),
-		).toThrow(ReplayRefusal);
+		const cfg = { ...CFG, takerHedgeBandShares: 5 };
+		expect(() => runReplay(cap, cfg, planner, OPTS)).not.toThrow();
+		const w = replayWarnings("X", cfg, { lookaheadMs: 1 });
+		expect(w).toHaveLength(2);
+		expect(w[0]).toContain("takes are not simulated");
+		expect(replayWarnings("X", CFG, {})).toEqual([]);
 	});
 
 	it("the real planner refuses a one-sided book and the replay quotes nothing (falsifier)", () => {

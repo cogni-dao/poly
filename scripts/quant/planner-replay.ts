@@ -38,7 +38,6 @@ import {
 	type EventNet,
 	eventNet,
 	finishCapture,
-	LANE_ONLY_KEYS,
 	mean,
 	NEUTRAL_FACTS,
 	pairedDifference,
@@ -49,6 +48,7 @@ import {
 	type ReplayResult,
 	realFillsFromActivity,
 	realFillsInWindows,
+	replayWarnings,
 	runReplay,
 } from "./planner-replay-lib";
 
@@ -206,6 +206,8 @@ async function main(): Promise<void> {
 	if (!args.config)
 		throw new Error("--config <presetId>[,key=value...] is required");
 	if (files.length === 0) throw new Error("--capture <file|dir> is required");
+	if (!(args.placeLatencyMs >= 0))
+		throw new Error("--place-latency-ms must be zero or positive");
 	if (!(args.cycleMs > 0))
 		throw new Error("--cycle-ms must be a positive number");
 	const options = {
@@ -215,23 +217,11 @@ async function main(): Promise<void> {
 	};
 	const specs = [args.config, ...(args.versus ? [args.versus] : [])];
 	const resolved = specs.map((s) => ({ spec: s, ...resolveConfig(s) }));
-	for (const c of resolved) {
-		const dead = Object.keys(parseConfigSpec(c.spec).overrides).filter((k) =>
-			LANE_ONLY_KEYS.includes(k),
-		);
-		if (dead.length > 0)
-			throw new Error(
-				`${c.spec}: ${dead.join(", ")} is read by the lane, not the planner; overriding it changes nothing in a replay`,
-			);
-		if (
-			typeof c.config.takerHedgeBandShares === "number" &&
-			c.config.takerHedgeBandShares > 0
-		)
-			throw new Error(
-				`${c.spec}: takerHedgeBandShares is set (presets T0, T5): takes are not simulated, so this config is not replayable`,
-			);
-	}
+	const warnings = resolved.flatMap((c) =>
+		replayWarnings(c.spec, c.config, parseConfigSpec(c.spec).overrides),
+	);
 	console.log(LABEL);
+	for (const w of warnings) console.log(`WARNING: ${w}`);
 	console.log(
 		`planner digest (committed constant, not recomputed) ${MARKET_MAKER_PLANNER_DIGEST}; ${plannerTreeState()}`,
 	);

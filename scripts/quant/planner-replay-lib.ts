@@ -424,7 +424,27 @@ export interface ReplayResult {
 	readonly endMs: number;
 }
 
-export class ReplayRefusal extends Error {}
+/** Loud notes about a config the replay cannot model faithfully; the replay still runs (no refusal). */
+export function replayWarnings(
+	spec: string,
+	config: MarketMakerConfig,
+	overrides: Readonly<Record<string, unknown>>,
+): string[] {
+	const out: string[] = [];
+	if (
+		typeof config.takerHedgeBandShares === "number" &&
+		config.takerHedgeBandShares > 0
+	)
+		out.push(
+			`${spec}: takerHedgeBandShares is set, takes are not simulated (a taker fill against a captured book has no queue to model), so this setting has no effect in the replay`,
+		);
+	const dead = Object.keys(overrides).filter((k) => LANE_ONLY_KEYS.includes(k));
+	if (dead.length > 0)
+		out.push(
+			`${spec}: ${dead.join(", ")} is read by the lane, not the planner, so overriding it has no effect in the replay`,
+		);
+	return out;
+}
 
 interface Gamestate {
 	startedAtMs: number | null;
@@ -460,13 +480,6 @@ export function runReplay(
 	planner: ReplayPlanner,
 	options: ReplayOptions = DEFAULT_REPLAY_OPTIONS,
 ): ReplayResult {
-	if (
-		typeof config.takerHedgeBandShares === "number" &&
-		config.takerHedgeBandShares > 0
-	)
-		throw new ReplayRefusal(
-			"takerHedgeBandShares is set: a taker fill against a captured book has no queue to model, so the replay refuses this config",
-		);
 	const { header, events } = capture;
 	const books = new Map<string, TokenBook>();
 	const marketOf = new Map<string, CaptureMarket>();
