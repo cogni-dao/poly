@@ -38,10 +38,12 @@ export {
 	twinSettledWindow,
 } from "./source";
 export {
+	followedPolicyOf,
 	type MakerRunningFacts,
 	type MakerVersionKey,
 	type MakerVersionState,
 	makerConfigHash,
+	makerFollowedPolicyHash,
 	makerPolicyHash,
 	resolveMakerVersion,
 	type Sha256Text,
