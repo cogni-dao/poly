@@ -159,3 +159,13 @@ script is debugged on it and it is excluded from the read. The other nine are re
   Amendment to addendum 7, 18:51Z, before any outcome was read: cwbb-port-nmx held 1 trade, too few to
       debug on. cbb-nfl-txam (18 trades at 18:51Z, chosen by trade count alone) is a second development game.
       Both are excluded from the read; the other eight are read once.
+
+ADDENDUM 8 — written 2026-12-21 18:54Z, before any T20 output; T19's read is still pending.
+Why. T9 stopped at 3 ticks, where the markout was still falling. The strategy row's model maker was seen filling
+5 to 6 c under our price in a spike (poly-strategy-index row 1, first live run). T20 asks whether a much deeper bid
+catches overshoot that comes back.
+  T20 deep quote distance: T9's rule with k = 5, 8, 12 ticks, optimistic and pessimistic. 6 trials.
+  Chooser: the tape chooser of addendum 1, unchanged. Also report fills kept: a rule that keeps under 60 fills
+      or under 20 events in either half cannot pass.
+  Limit, as T9: only moments within 120 s of a real fill are seen, and queue place at the deep price is ignored.
+  N after T20: 54 withhold rules, 27 scan cells, 3 decompositions, T19 pending.

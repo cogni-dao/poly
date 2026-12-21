@@ -240,3 +240,18 @@ actual                      1801 |  -1.46   -83.70 -3.74   -52.15 -3.17   -65.88
 b new low                    492 |  -1.62   -25.02 -2.27   -15.18 -1.59   -21.56 |   +15.51   -49.86 | fail
 b no prior print             250 |  -1.73   -11.70 -2.04   -11.77 -3.54   -13.01 |    +3.92    -8.67 | fail
 b not new low               1059 |  -1.32   -46.99 -2.96   -25.19 -1.70   -40.13 |   -32.11    -5.78 | fail
+
+##### python3 -I scripts/deep.py DATA   (T20)
+T0 actual                  fills 1801 cost    4285 | m5 all -135.85 (-1.46c/sh) FIT  -83.70 t-3.74 TEST  -52.15 t-3.17 ex3  -65.88 | m30 all  -77.90 (-0.84c/sh) FIT  -69.43 t-1.81 TEST   -8.47 t-0.28 ex3  -40.75 | settle all  -76.98 (-0.83c/sh) FIT  -12.68 t-0.19 TEST  -64.31 t-1.23 ex3 -119.04 |
+T20 dist -5c optimistic    fills  373 cost     788 | m5 all  -73.37 (-4.11c/sh) FIT  -53.61 t-3.28 TEST  -19.76 t-2.23 ex3  -28.57 | m30 all  -49.65 (-2.78c/sh) FIT  -46.98 t-2.27 TEST   -2.68 t-0.16 ex3  -24.30 | settle all  -19.53 (-1.09c/sh) FIT  -51.99 t-1.46 TEST  +32.47 t+1.13 ex3   +1.77 |
+    events with a kept fill: FIT 61 TEST 65
+T20 dist -5c pessimistic   fills  333 cost     719 | m5 all  -72.90 (-4.45c/sh) FIT  -51.49 t-3.18 TEST  -21.41 t-2.45 ex3  -29.65 | m30 all  -57.23 (-3.49c/sh) FIT  -54.04 t-2.64 TEST   -3.19 t-0.19 ex3  -25.46 | settle all  -23.44 (-1.43c/sh) FIT  -51.45 t-1.66 TEST  +28.01 t+1.00 ex3   -2.69 |
+    events with a kept fill: FIT 57 TEST 63
+T20 dist -8c optimistic    fills  228 cost     453 | m5 all  -50.25 (-4.52c/sh) FIT  -37.61 t-2.77 TEST  -12.65 t-1.61 ex3  -20.05 | m30 all  -27.63 (-2.49c/sh) FIT  -28.53 t-1.53 TEST   +0.90 t+0.06 ex3  -19.70 | settle all  -44.51 (-4.01c/sh) FIT  -39.13 t-1.32 TEST   -5.38 t-0.27 ex3  -21.88 |
+    events with a kept fill: FIT 46 TEST 51
+T20 dist -8c pessimistic   fills  215 cost     439 | m5 all  -51.51 (-4.81c/sh) FIT  -37.58 t-2.75 TEST  -13.93 t-1.66 ex3  -21.44 | m30 all  -24.22 (-2.26c/sh) FIT  -24.55 t-1.26 TEST   +0.33 t+0.02 ex3  -20.27 | settle all  -40.44 (-3.78c/sh) FIT  -33.09 t-1.16 TEST   -7.35 t-0.38 ex3  -23.85 |
+    events with a kept fill: FIT 43 TEST 51
+T20 dist -12c optimistic   fills  131 cost     252 | m5 all  -26.54 (-4.12c/sh) FIT  -22.87 t-2.02 TEST   -3.67 t-0.58 ex3  -10.60 | m30 all   +0.86 (+0.13c/sh) FIT   -9.19 t-0.53 TEST  +10.05 t+0.72 ex3   -8.91 | settle all   -7.61 (-1.18c/sh) FIT  -10.96 t-0.47 TEST   +3.35 t+0.19 ex3  -14.25 |
+    events with a kept fill: FIT 33 TEST 37
+T20 dist -12c pessimistic  fills  116 cost     229 | m5 all  -31.15 (-5.39c/sh) FIT  -25.35 t-2.34 TEST   -5.80 t-0.99 ex3  -11.93 | m30 all   -0.76 (-0.13c/sh) FIT  -12.34 t-0.72 TEST  +11.58 t+0.89 ex3   -6.08 | settle all   -5.23 (-0.91c/sh) FIT  -14.39 t-0.62 TEST   +9.16 t+0.53 ex3   -8.24 |
+    events with a kept fill: FIT 32 TEST 31
