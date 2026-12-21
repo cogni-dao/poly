@@ -278,7 +278,7 @@ describe("poly.twin-version-skew@1", () => {
 	};
 	const params = {
 		algorithm_id: MAKER,
-		twin_billing_account_id: "4d8118c7-aaa5-478b-9bce-687c8ab12dbf",
+		twin_billing_account_id: "6ff6ea71-3a86-4a65-b3ed-435df1e27b0d",
 		days: 7,
 	};
 
