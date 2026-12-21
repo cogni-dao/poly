@@ -53,6 +53,15 @@ export const PolyAccountAlgorithmNetPnlQuerySchema = z
 		mode: z.enum(["live", "paper"]).optional(),
 		window_start: IsoTimestampSchema,
 		window_end: IsoTimestampSchema,
+		/**
+		 * `"true"` also returns one row per settled condition (task.1791071198). A GET query
+		 * string cannot carry a boolean, so the wire form is the string. Requires `mode`.
+		 */
+		per_condition: z.enum(["true", "false"]).optional(),
+	})
+	.refine((q) => q.per_condition !== "true" || q.mode !== undefined, {
+		message: "`per_condition` requires `mode`",
+		path: ["per_condition"],
 	})
 	.refine((q) => Date.parse(q.window_start) < Date.parse(q.window_end), {
 		message: "`window_start` must be before `window_end`",
@@ -102,6 +111,65 @@ export const PolyAlgorithmNetPnlSettledSchema = z.object({
 });
 export type PolyAlgorithmNetPnlSettled = z.infer<
 	typeof PolyAlgorithmNetPnlSettledSchema
+>;
+
+/** A Verdict Input the row cannot supply yet, with the reason and no value. */
+export const PolyAlgorithmNetPnlUnavailableInputSchema = z.object({
+	field: z.string(),
+	reason: z.string(),
+});
+
+/** One decision count: outcome, reason and how many decisions carry that pair. */
+export const PolyAlgorithmNetPnlDecisionCountSchema = z.object({
+	outcome: z.string(),
+	reason: z.string().nullable(),
+	count: count,
+});
+
+/**
+ * One condition of a paired paper comparison (task.1791071198). `settled` rows come from the
+ * same statement as the aggregate, so for every counted field their sum equals `settled.*`.
+ * `no_fill` rows are conditions with orders and no fill whose outcome settled in the window
+ * (net 0 when complete). `unresolved` rows are conditions whose fills carry no token and so can
+ * never settle. A row that is not `complete` has a null net; consumers drop it.
+ */
+export const PolyAlgorithmNetPnlConditionSchema = z.object({
+	condition_id: z.string(),
+	kind: z.enum(["settled", "no_fill", "unresolved"]),
+	/** Row flags AND the read's global `lookback_complete` and single-mode flags. */
+	complete: z.boolean(),
+	/** Latest `resolved_at` of the condition's outcome rows. */
+	settled_at: IsoTimestampSchema.nullable(),
+	fills: count,
+	/** Distinct order ids observed in the window. */
+	placed_orders: count,
+	buy_cost_usdc: usd,
+	sell_proceeds_usdc: usd,
+	settlement_usdc: usd,
+	fees_usdc: usd,
+	net_pnl_usdc: usd.nullable(),
+	maker_fills: count,
+	recorded_fee_fills: count,
+	unknown_fee_fills: count,
+	fill_size_unknown: count,
+	net_short_tokens: count,
+	outcome_conflict: z.boolean(),
+	lookback_truncated: z.boolean(),
+	/** Distinct algorithm version ids of the condition's ledger rows, sorted. */
+	algorithm_version_ids: z.array(z.string()),
+	/** Distinct DECISION config hashes, sorted. Not the resolved entry hash (bug.5187). */
+	decision_config_hashes: z.array(z.string()),
+	/** Exact market id strings stored on the condition's ledger rows. */
+	market_ids: z.array(z.string()),
+	event_key: z.string().nullable(),
+	/** Decisions by (outcome, reason) over the read window; null with a reason when not read. */
+	decisions: z.array(PolyAlgorithmNetPnlDecisionCountSchema).nullable(),
+	decisions_unavailable: z.string().nullable(),
+	/** Verdict Inputs this read cannot supply, each with its reason. */
+	unavailable: z.array(PolyAlgorithmNetPnlUnavailableInputSchema),
+});
+export type PolyAlgorithmNetPnlCondition = z.infer<
+	typeof PolyAlgorithmNetPnlConditionSchema
 >;
 
 export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
@@ -155,6 +223,8 @@ export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
 		unproven: count,
 	}),
 	spine: z.literal("poly_copy_trade_fills"),
+	/** Present only when the query asked for `per_condition=true`. */
+	conditions: z.array(PolyAlgorithmNetPnlConditionSchema).optional(),
 });
 export type PolyAccountAlgorithmNetPnlResponse = z.infer<
 	typeof PolyAccountAlgorithmNetPnlResponseSchema
