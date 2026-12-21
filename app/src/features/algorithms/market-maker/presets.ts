@@ -3,10 +3,10 @@
 
 /**
  * Module: `@features/algorithms/market-maker/presets`
- * Purpose: The maker algorithm library (task.1791071126): eight named presets
- *   of `poly.market-maker.two-sided` on one build. Each is the production
- *   revision-16 reference config plus at most one named change, with its
- *   roadmap row, hypothesis and falsifier fixed before any run.
+ * Purpose: The maker algorithm library (task.1791071126, task.1791071191):
+ *   twelve named presets of `poly.market-maker.two-sided` on one build. Each
+ *   is the production revision-16 reference config plus at most one named
+ *   change, with its roadmap row, hypothesis and falsifier fixed before any run.
  * Scope: Pure data. No I/O, no clocks, no runtime imports; outside `planner/`,
  *   so `MARKET_MAKER_PLANNER_DIGEST` is untouched. Selection by name needs no
  *   contract change: account controls already accept a full config.
@@ -16,10 +16,11 @@
  *   - ONE_CHANGE_EACH — every other preset differs from `R.config` in exactly
  *     the key named by its `changedKey`, apart from `neutralKeys` that are
  *     proven plan-neutral at R (L5: `skewSharesPerTick` 5 equals R's lean).
- *   - HYPOTHESES_ARE_DIRECTIONAL — effects are directional only; eight trials
+ *   - HYPOTHESES_ARE_DIRECTIONAL — effects are directional only; twelve trials
  *     on few games cannot prove edge (quant-proof-checklist).
  * Side-effects: none
  * Links: https://poly.cognidao.org/work/items/task.1791071126,
+ *   https://poly.cognidao.org/work/items/task.1791071191,
  *   https://poly.cognidao.org/knowledge/poly-algorithm-contract,
  *   https://poly.cognidao.org/knowledge/poly-algorithm-plugin-layout,
  *   https://poly.cognidao.org/knowledge/market-maker-pricing-engine,
@@ -67,9 +68,11 @@ export type MarketMakerPresetId =
 	| "V2"
 	| "L5"
 	| "T0"
-	| "T5";
+	| "T5"
+	| "Q1"
+	| "H99";
 
-/** Which pre-registered keep/drop rule the venue per-account report is judged by. */
+/** Which pre-registered rule judges the preset: the Verdict rule of poly-algo-experiments. */
 export type MarketMakerPresetRule =
 	| "control"
 	| "net_per_settled_market_not_above_R";
@@ -258,6 +261,40 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 			],
 			rule: "net_per_settled_market_not_above_R",
 			config: variant("takerHedgeBandShares", 5),
+		},
+		{
+			id: "Q1",
+			name: "maker-q1-requote-ticks-1",
+			change: "requoteTicks 2 -> 1",
+			changedKey: "requoteTicks",
+			roadmapRow: "adverse first-fill markout",
+			hypothesis:
+				"R holds a resting bid through a one-tick fair move; re-pricing after one tick leaves fewer stale bids to be hit, so net per settled market rises, with more cancels and possibly fewer fills (task.1791071191).",
+			falsifier: FALSIFIER,
+			explanatoryReads: [
+				"60 s mid markout",
+				"fills per market",
+				"cancels per market",
+			],
+			rule: "net_per_settled_market_not_above_R",
+			config: variant("requoteTicks", 1),
+		},
+		{
+			id: "H99",
+			name: "maker-h99-hedge-pair-sum-99",
+			change: "maxHedgePairSum 1.01 -> 0.99",
+			changedKey: "maxHedgePairSum",
+			roadmapRow: RESIDUAL,
+			hypothesis:
+				"Capping each hedge bid so its pair cost against held shares stays at or under 0.99 gives up pairs at 0.99 to 1.01, and wins if the pairs bought above 1.00 lose more than the pairs at 0.99 to 1.00 earn plus the extra unmatched inventory costs (task.1791071191).",
+			falsifier: FALSIFIER,
+			explanatoryReads: [
+				"pair cost",
+				"share of pairs above 1.00",
+				"unmatched shares at settlement",
+			],
+			rule: "net_per_settled_market_not_above_R",
+			config: variant("maxHedgePairSum", 0.99),
 		},
 	] satisfies readonly MarketMakerPreset[],
 );

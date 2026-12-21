@@ -29,7 +29,7 @@ import { MARKET_MAKER_REFERENCE_CONFIG } from "@/features/algorithms/market-make
 const MAKER = "poly.market-maker.two-sided" as const;
 const DIGEST = "46037dc0cb10916235b0bf6daabd09145b240b58";
 const T = Date.parse("2026-12-18T21:00:00.000Z");
-const ACCOUNT = "fc6aa251-572a-48ec-89cd-6d38ee28ad56";
+const ACCOUNT = "e7b20f9a-27b7-43cb-be9d-61f784e318d8";
 
 const row: MakerRow & { revision: number } = {
 	assignmentId: "market-maker:preview",
@@ -103,12 +103,12 @@ function service(over: { armAlias?: string } = {}) {
 
 describe("arm stamp service", () => {
 	it("adds the alias and settled cost, and never an account id", async () => {
-		const r = await service({ armAlias: "rank1217-i5" })({ settled: true });
+		const r = await service({ armAlias: "fleet-04" })({ settled: true });
 		expect(r.status).toBe("ok");
 		if (r.status !== "ok") return;
 		const body = PolyMakerArmStampSchema.parse(r.body);
 		expect(body.arm).toEqual({
-			alias: "rank1217-i5",
+			alias: "fleet-04",
 			buy_cost_usdc: 41.5,
 			open_markets: 2,
 			open_cost_usdc: 18.25,
@@ -118,9 +118,9 @@ describe("arm stamp service", () => {
 	});
 
 	it("keeps cost unknown, not zero, when the settled part is not requested", async () => {
-		const r = await service({ armAlias: "rank1217-i5" })({ settled: false });
+		const r = await service({ armAlias: "fleet-04" })({ settled: false });
 		expect(r.status === "ok" && PolyMakerArmStampSchema.parse(r.body).arm).toEqual({
-			alias: "rank1217-i5",
+			alias: "fleet-04",
 			buy_cost_usdc: null,
 			open_markets: null,
 			open_cost_usdc: null,
@@ -140,7 +140,7 @@ describe("24 h window (bug.5237)", () => {
 	) =>
 		createTwinSourceService({
 			sourceAccountId: ACCOUNT,
-			armAlias: "rank1217-i5",
+			armAlias: "fleet-04",
 			readSide: async () => ({ status: "ok", side: makerSideOf(row, "paper") }),
 			readNetPnl: async (req) => {
 				reads.push({ windowStart: req.windowStart, windowEnd: req.windowEnd });
@@ -223,7 +223,7 @@ describe("concurrent window reads (bug.5237)", () => {
 		const spans: number[] = [];
 		const svc = createTwinSourceService({
 			sourceAccountId: ACCOUNT,
-			armAlias: "rank1217-i5",
+			armAlias: "fleet-04",
 			readSide: async () => ({ status: "ok", side: makerSideOf(row, "paper") }),
 			readNetPnl: async (req) => {
 				await gate;
@@ -255,29 +255,27 @@ describe("concurrent window reads (bug.5237)", () => {
 });
 
 describe("arm bindings", () => {
-	it("names the six preview arms and the candidate-a proof arm", () => {
+	it("names the four preview fleet arms and the candidate-a proof arm", () => {
 		expect(armAliasesFor("preview")).toEqual([
-			"reference-01",
-			"hedge-100-01",
-			"rank1217-i5",
-			"rank1217-u4",
-			"rank1217-h103",
-			"rank1217-s3",
+			"fleet-t0b",
+			"fleet-t5b",
+			"fleet-03",
+			"fleet-04",
 		]);
 		expect(armAliasesFor("candidate-a")).toEqual(["proof-source-01"]);
 		expect(armAliasesFor("production")).toEqual([]);
 	});
 
 	it("resolves nothing for an unnamed alias, lane or prototype key", () => {
-		expect(armAccountFor("preview", "rank1217-i5")).toBe(ACCOUNT);
+		expect(armAccountFor("preview", "fleet-04")).toBe(ACCOUNT);
 		expect(armAccountFor("preview", "nope")).toBeNull();
 		expect(armAccountFor("preview", "constructor")).toBeNull();
-		expect(armAccountFor("production", "rank1217-i5")).toBeNull();
-		expect(armStampUrl("preview", "rank1217-i5")).toBe(
-			"https://poly-preview.cognidao.org/api/v1/public/poly/maker-twin-source?arm=rank1217-i5&settled=1",
+		expect(armAccountFor("production", "fleet-04")).toBeNull();
+		expect(armStampUrl("preview", "fleet-04")).toBe(
+			"https://poly-preview.cognidao.org/api/v1/public/poly/maker-twin-source?arm=fleet-04&settled=1",
 		);
 		expect(armStampUrl("preview", "proof-source-01")).toBeNull();
-		expect(armStampUrl("https://evil.example", "rank1217-i5")).toBeNull();
+		expect(armStampUrl("https://evil.example", "fleet-04")).toBeNull();
 	});
 });
 
@@ -288,19 +286,19 @@ describe("fetchArmStamp", () => {
 	it("refuses a twin body from a build that ignores ?arm=", async () => {
 		const r = await service()({ settled: true });
 		const twin = (r.status === "ok" ? r.body : null) as PolyMakerTwinSource;
-		expect(await fetchArmStamp("https://x.invalid", "rank1217-i5", respond(twin))).toEqual({
+		expect(await fetchArmStamp("https://x.invalid", "fleet-04", respond(twin))).toEqual({
 			status: "failed",
 			reason: "stamp_invalid",
 		});
 	});
 
 	it("refuses a stamp for another alias, and accepts its own", async () => {
-		const r = await service({ armAlias: "rank1217-u4" })({ settled: true });
+		const r = await service({ armAlias: "fleet-03" })({ settled: true });
 		const body = r.status === "ok" ? r.body : null;
-		expect(await fetchArmStamp("https://x.invalid", "rank1217-i5", respond(body))).toEqual({
+		expect(await fetchArmStamp("https://x.invalid", "fleet-04", respond(body))).toEqual({
 			status: "failed",
 			reason: "stamp_alias_mismatch",
 		});
-		expect((await fetchArmStamp("https://x.invalid", "rank1217-u4", respond(body))).status).toBe("ok");
+		expect((await fetchArmStamp("https://x.invalid", "fleet-03", respond(body))).status).toBe("ok");
 	});
 });

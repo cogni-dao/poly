@@ -98,7 +98,7 @@ function stamp(revision: number): PolyMakerTwinSource {
 const binding: TwinFollowBinding = {
 	sourceEnvironment: "production",
 	sourceUrl: "https://example.invalid/api/v1/public/poly/maker-twin-source",
-	twinBillingAccountId: "4d8118c7-aaa5-478b-9bce-687c8ab12dbf",
+	twinBillingAccountId: "6ff6ea71-3a86-4a65-b3ed-435df1e27b0d",
 	algorithmId: MAKER,
 };
 
