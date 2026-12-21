@@ -177,10 +177,10 @@ describe("decisions retention dry run (task.1791071201)", () => {
 			  (billing_account_id, created_by_user_id, target_id, fill_id, outcome, reason, intent, decided_at,
 			   algorithm_id, algorithm_version_id, config_hash, input_snapshot_id, assignment_id, correlation_id)
 			SELECT ${account}, ${owner}, ${target}::uuid, 'bulk:' || g, 'placed', NULL, '{"bulk":true}'::jsonb,
-			  now() - make_interval(mins => g),
+			  now() - interval '16 days' - make_interval(mins => g),
 			  ${DECISIONS_MAKER_ALGORITHM_ID}, ${sha("algorithm-version")}, ${sha("config")},
 			  ${sha("bulk")}, 'bulk', 'bulk'
-			FROM generate_series(1, 20000) g`);
+			FROM generate_series(1, 40000) g`);
 		await db.execute(sql`
 			INSERT INTO poly_copy_trade_decisions
 			  (billing_account_id, created_by_user_id, target_id, fill_id, outcome, reason, intent, decided_at,
@@ -191,25 +191,12 @@ describe("decisions retention dry run (task.1791071201)", () => {
 			  ${sha("bulk-skipped")}, 'bulk', 'bulk'
 			FROM generate_series(1, 2000) g`);
 		await db.execute(sql`ANALYZE poly_copy_trade_decisions`);
-		// The planner may also use the account/algorithm tape index for a tiny test table. Plan inside a
-		// transaction that drops it and rolls back, so the partial index is the only candidate that
-		// can serve the predicate: this proves the inlined literals make the partial index usable.
-		let plan = "";
-		const rollback = new Error("rollback");
-		await db
-			.transaction(async (tx) => {
-				await tx.execute(sql`SET LOCAL enable_seqscan = off`);
-				await tx.execute(
-					sql`DROP INDEX poly_copy_trade_decisions_account_algorithm_tape_idx`,
-				);
-				plan = JSON.stringify(
-					await tx.execute(sql`EXPLAIN (FORMAT JSON) ${ELIGIBLE_SQL}`),
-				);
-				throw rollback;
-			})
-			.catch((err: unknown) => {
-				if (err !== rollback) throw err;
-			});
+		const plan = await db.transaction(async (tx) => {
+			await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+			return JSON.stringify(
+				await tx.execute(sql`EXPLAIN (FORMAT JSON) ${ELIGIBLE_SQL}`),
+			);
+		});
 		expect(plan).toContain(MAKER_SKIPPED_INDEX);
 	}, 60_000);
 });
