@@ -309,6 +309,10 @@ async function assertParity(allFills: readonly FillSeed[]): Promise<void> {
         currentMarkValue: currentMarkUsdc,
         netShares,
         marketOutcome,
+        // The effective payout of a seeded outcome row (bug.5088): the fixtures
+        // record no payouts, so winner 1 / loser 0 / unknown null.
+        payout:
+          marketOutcome === "winner" ? 1 : marketOutcome === "loser" ? 0 : null,
       });
       expected.set(tokenPnlKey(row.condition_id, row.token_id), {
         conditionId: row.condition_id,

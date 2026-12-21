@@ -312,3 +312,38 @@ describe("computeWalletMetrics", () => {
     expect(m.topMarkets).toEqual(["Alpha", "Beta"]);
   });
 });
+
+describe("computeWalletMetrics payout (bug.5088)", () => {
+  const trades: WalletTradeInput[] = [
+    {
+      side: "BUY",
+      asset: "tok-a",
+      conditionId: "cid-split",
+      size: 100,
+      price: 0.5,
+      timestamp: NOW - 3600,
+    },
+  ];
+  const resolve = (token: {
+    token_id: string;
+    winner: boolean;
+    payout?: number;
+  }): Map<string, MarketResolutionInput> =>
+    new Map([["cid-split", { closed: true, tokens: [token] }]]);
+  const pnl = (token: Parameters<typeof resolve>[0]) =>
+    computeWalletMetrics(trades, resolve(token), {
+      nowSec: NOW,
+      minResolvedForMetrics: 1,
+    }).realizedPnlUsdc;
+
+  it("values a 50-50 split winner at 0.5 a share", () => {
+    // 100 shares bought for $50: a 0.5 payout returns the $50 cost.
+    expect(pnl({ token_id: "tok-a", winner: true, payout: 0.5 })).toBe(0);
+  });
+
+  it("keeps a winner without a payout at $1 a share and a loser at 0", () => {
+    expect(pnl({ token_id: "tok-a", winner: true })).toBe(50);
+    expect(pnl({ token_id: "tok-a", winner: false })).toBe(-50);
+  });
+});
+

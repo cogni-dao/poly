@@ -30,3 +30,26 @@ export function uniqueWinnerTokenId(
   }
   return winner;
 }
+
+/**
+ * Payout per share of one resolved token row: the recorded payout when
+ * present, else winner 1 / loser 0, else `null` (open or unknown). The same
+ * rule as the SQL fragment `effectivePayoutSql` and the net-P&L calculator's
+ * `COALESCE(o.payout, CASE outcome WHEN 'winner' THEN 1 WHEN 'loser' THEN 0 END)`:
+ * a 50-50 split recorded at 0.5 pays 0.5, never 1. Drizzle returns `numeric`
+ * as a string, so null, undefined and `""` are absent before `Number()`
+ * (`Number("") === 0` would value a winner at zero); a non-finite parse also
+ * falls back to the outcome rule.
+ */
+export function effectivePayout(
+  outcome: string | null | undefined,
+  payout: string | number | null | undefined
+): number | null {
+  if (payout !== null && payout !== undefined && payout !== "") {
+    const parsed = Number(payout);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (outcome === "winner") return 1;
+  if (outcome === "loser") return 0;
+  return null;
+}

@@ -73,6 +73,7 @@ import {
   isStatementTimeoutError,
   logSliceFailure,
 } from "./slice-failure";
+import { effectivePayoutSql } from "@/shared/db/market-outcome-payout";
 import { getPnlSlice } from "./wallet-analysis-service";
 
 type Db =
@@ -505,8 +506,8 @@ async function readTradeSizePnlForWalletId(
           WHEN COALESCE(cc.closed, false) AND o.token_id IS NOT NULL
           THEN tf.sell_usdc
                + CASE
-                   WHEN (tf.buy_shares - tf.sell_shares) > 0 AND o.outcome = 'winner'
-                   THEN tf.buy_shares - tf.sell_shares
+                   WHEN (tf.buy_shares - tf.sell_shares) > 0
+                   THEN (tf.buy_shares - tf.sell_shares) * COALESCE(${effectivePayoutSql("o")}, 0)
                    ELSE 0
                  END
                - tf.buy_usdc

@@ -26,7 +26,9 @@
  *     from outcome alone — `currentMarkValue` is only consulted for
  *     unresolved markets. This sidesteps Polymarket's stale-echo race
  *     (Data API rows continue to mid-price after CTF burn) and yields
- *     the deterministic redemption payout for closed winners.
+ *     the deterministic redemption payout for closed winners. The payout is
+ *     the effective payout (`effectivePayoutSql`, bug.5088): a recorded
+ *     50-50 split pays 0.5 a share, a NULL-payout winner 1, a loser 0.
  *   - PERSISTENCE_READY_SHAPE: the returned per-leg fields
  *     (`totalBuyNotionalUsdc`, `realizedCashUsdc`, `netShares`,
  *     `redemptionProceedsUsdc`, `marketOutcome`) are the exact columns
@@ -40,6 +42,8 @@
 
 import type { WalletExecutionPosition } from "@cogni/poly-node-contracts";
 import { type SQL, sql } from "drizzle-orm";
+
+import { effectivePayoutSql } from "@/shared/db/market-outcome-payout";
 
 import { liveCurrentPositionSql } from "./current-position-staleness";
 import { EPOCH_ISO, windowedFillFlowsSelect } from "./fill-rollup-service";
@@ -70,6 +74,7 @@ type Row = {
   net_shares: string | number | null;
   current_value_usdc: string | number | null;
   market_outcome: string | null;
+  market_payout: string | number | null;
 };
 
 /**
@@ -167,13 +172,14 @@ export async function readWalletTokenPnlMap(params: {
         fa.realized_cash,
         fa.net_shares,
         COALESCE(cm.current_value_usdc, 0) AS current_value_usdc,
-        pmo.outcome AS market_outcome
+        pmo.outcome AS market_outcome,
+        pmo.payout AS market_payout
       FROM fills_agg fa
       LEFT JOIN current_mark cm
         ON cm.condition_id = fa.condition_id
        AND cm.token_id = fa.token_id
       LEFT JOIN LATERAL (
-        SELECT candidate.outcome
+        SELECT candidate.outcome, ${effectivePayoutSql("candidate")} AS payout
         FROM poly_market_outcomes candidate
         WHERE lower(candidate.condition_id) = fa.condition_id
           AND candidate.token_id = fa.token_id
@@ -199,12 +205,16 @@ export async function readWalletTokenPnlMap(params: {
     const netShares = toNumber(row.net_shares);
     const currentMarkUsdc = toNumber(row.current_value_usdc);
     const marketOutcome = normalizeOutcome(row.market_outcome);
+    // The lateral already applied the effective-payout rule in SQL (bug.5088):
+    // a NULL-payout winner is 1, a recorded 0.5 split stays 0.5.
+    const payout = row.market_payout === null ? null : toNumber(row.market_payout);
     const { pnlUsd, pnlPct, redemptionProceeds } = computeRealizedPnl({
       totalBuyNotional,
       realizedCash,
       currentMarkValue: currentMarkUsdc,
       netShares,
       marketOutcome,
+      payout,
     });
     map.set(tokenPnlKey(row.condition_id, row.token_id), {
       conditionId: row.condition_id,

@@ -36,8 +36,22 @@ export type MarketResolutionInput = {
   readonly tokens: ReadonlyArray<{
     readonly token_id: string;
     readonly winner: boolean;
+    /**
+     * Effective payout per share of a resolved row (`effectivePayout`): a
+     * recorded 50-50 split pays 0.5. Absent (CLOB-direct reads) falls back to
+     * winner 1 / loser 0.
+     */
+    readonly payout?: number | undefined;
   }>;
 };
+
+/** Payout per share of one resolved token: the recorded payout, else winner 1 / loser 0. */
+export function tokenPayoutPerShare(token: {
+  readonly winner: boolean;
+  readonly payout?: number | undefined;
+}): number {
+  return token.payout ?? (token.winner ? 1 : 0);
+}
 
 /** Computed per-wallet metrics. Null on all numeric metrics when resolved sample is too small. */
 export type WalletMetrics = {
@@ -149,7 +163,7 @@ export function computeWalletMetrics(
     const tokenInfo = m?.tokens.find((x) => x.token_id === tokenId);
     if (m?.closed && tokenInfo) {
       const held = a.buyShares - a.sellShares;
-      const payout = held > 0 && tokenInfo.winner ? held : 0;
+      const payout = held > 0 ? held * tokenPayoutPerShare(tokenInfo) : 0;
       const pnl = a.sellUsdc + payout - a.buyUsdc;
       const duration =
         a.firstTs !== Number.POSITIVE_INFINITY ? a.lastTs - a.firstTs : 0;

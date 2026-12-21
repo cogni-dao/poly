@@ -152,7 +152,8 @@ type RawLeg = {
   ourPositionStatus: WalletExecutionMarketLineStatus | null;
   /**
    * Realized P/L for the leg computed from
-   * `poly_trader_fills` + `poly_market_outcomes` via `computeRealizedPnl`.
+   * `poly_trader_fills` + `poly_market_outcomes` (the realized-pnl reader's
+   * effective payout rule).
    * Always present; falls back to `currentValueUsdc − costBasisUsdc` when
    * the rollup is missing (target leg observed only via snapshot,
    * fresh-pre-backfill our wallet).
@@ -2706,8 +2707,9 @@ export function canonicalIdentity(value: string): string {
  * live-scan oracle).
  *
  * Per-token (not per-condition) is required because CTF redemption pays
- * the winning token at $1/share while the losing token pays $0;
- * `computeRealizedPnl` reads `(marketOutcome, netShares)` per leg.
+ * the winning token its payout (normally $1/share) while the losing token pays $0;
+ * the realized-pnl reader values each leg at its effective payout (a 50-50
+ * split pays 0.5 a share).
  *
  * Bounded SQL aggregation per data-research skill — V8 hydrates one row
  * per (wallet, condition, token), never raw fills.

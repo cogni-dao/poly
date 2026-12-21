@@ -18,6 +18,7 @@ import type {
   WalletExecutionPosition,
 } from "@cogni/poly-node-contracts";
 import { type SQL, sql } from "drizzle-orm";
+import { effectivePayoutSql } from "@/shared/db/market-outcome-payout";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import type { EconomicObservationV1 } from "./economic-observation-recovery";
 import { computeRealizedPnl } from "./market-return-math";
@@ -65,6 +66,12 @@ type EconomicRow = {
   condition_id: string | null;
   token_id: string | null;
   market_outcome: "winner" | "loser" | null;
+  /**
+   * Effective payout per share of the terminal row (`effectivePayoutSql`; null
+   * when the terminal rows disagree), or the observation's 1/0 only when no
+   * terminal row exists. Mirrors `market_outcome` (bug.5088).
+   */
+  market_payout: string | number | null;
   lifecycle_state: string | null;
   opened_at: Date | string | null;
   closed_at: Date | string | null;
@@ -527,6 +534,11 @@ export function buildEconomicPositionProjectionQuery(
           (o.outcome = 'winner' AND o.payout = 1)
         )) FILTER (WHERE o.outcome IN ('winner', 'loser')) AS payout_consistent,
         max(o.outcome) FILTER (WHERE o.outcome IN ('winner', 'loser')) AS terminal_outcome,
+        CASE WHEN count(DISTINCT ${effectivePayoutSql("o")}) FILTER (
+          WHERE o.outcome IN ('winner', 'loser')
+        ) = 1 THEN max(${effectivePayoutSql("o")}) FILTER (
+          WHERE o.outcome IN ('winner', 'loser')
+        ) END AS terminal_payout,
         min(o.resolved_at) FILTER (
           WHERE o.outcome IN ('winner', 'loser') AND o.resolved_at IS NOT NULL
         ) AS resolved_at
@@ -553,6 +565,7 @@ export function buildEconomicPositionProjectionQuery(
         COALESCE(oc.terminal_variants, 0) AS terminal_variants,
         COALESCE(oc.payout_variants, 0) AS payout_variants,
         oc.terminal_outcome,
+        oc.terminal_payout,
         (k.condition_id ~ '^0x[0-9a-f]{64}$'
           AND k.token_id ~ '^(0|[1-9][0-9]*)$'
           AND oc.terminal_variants = 1 AND oc.payout_variants = 1
@@ -819,6 +832,9 @@ export function buildEconomicPositionProjectionQuery(
       p.token_id,
       COALESCE(p.terminal_outcome, CASE WHEN p.history_complete
         THEN CASE (CASE WHEN p.obs_from_current THEN cf.observation ELSE hf.observation END)->'closedPosition'->>'current_price' WHEN '1' THEN 'winner' WHEN '0' THEN 'loser' END END) AS market_outcome,
+      CASE WHEN p.terminal_outcome IS NOT NULL THEN p.terminal_payout
+        WHEN p.history_complete
+        THEN CASE (CASE WHEN p.obs_from_current THEN cf.observation ELSE hf.observation END)->'closedPosition'->>'current_price' WHEN '1' THEN 1::numeric WHEN '0' THEN 0::numeric END END AS market_payout,
       CASE
         WHEN (
           COALESCE(p.total_buy_shares, 0) > 0
@@ -1161,6 +1177,10 @@ function toPosition(row: EconomicRow, capturedAt: Date, mode: "live" | "paper"):
           currentMarkValue: currentValue ?? 0,
           netShares,
           marketOutcome: row.market_outcome,
+          payout:
+            row.market_payout === null || row.market_payout === undefined
+              ? null
+              : numberOf(row.market_payout),
         })
       : null;
   const openedAt = iso(row.opened_at) ?? capturedAt.toISOString();
@@ -1212,7 +1232,9 @@ function toPosition(row: EconomicRow, capturedAt: Date, mode: "live" | "paper"):
   const currentPrice =
     row.economic_bucket === "closed"
       ? row.market_outcome === "winner"
-        ? 1
+        ? row.market_payout === null || row.market_payout === undefined
+          ? savedCurrentPrice
+          : numberOf(row.market_payout)
         : row.market_outcome === "loser"
           ? 0
           : savedCurrentPrice
