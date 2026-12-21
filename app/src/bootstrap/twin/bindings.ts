@@ -24,8 +24,20 @@ import { MARKET_MAKER_ALGORITHM_ID } from "@cogni/poly-node-contracts";
 
 /** The production maker account; its owner approves publication on task.1791071152. */
 const PRODUCTION_MAKER_ACCOUNT_ID = "2aa53f4c-65bd-40af-8b53-b41722e39d4f";
-/** Preview reference-01 (paper). */
-const PREVIEW_REFERENCE_01_ACCOUNT_ID = "4d8118c7-aaa5-478b-9bce-687c8ab12dbf";
+/**
+ * The preview paper fleet (task.1791071190): four keyed paper accounts that one fleet operator
+ * principal reads and switches. The six keyless legacy arms (reference-01, hedge-100-01,
+ * rank1217-*) were stopped and are no longer named here.
+ */
+const PREVIEW_FLEET_T0B_ACCOUNT_ID = "ea50fc8f-e918-45f5-a939-857a14404a2b";
+const PREVIEW_FLEET_T5B_ACCOUNT_ID = "8cd920df-5f7b-463e-b607-fe9a7bd81f07";
+const PREVIEW_FLEET_03_ACCOUNT_ID = "6ff6ea71-3a86-4a65-b3ed-435df1e27b0d";
+const PREVIEW_FLEET_04_ACCOUNT_ID = "e7b20f9a-27b7-43cb-be9d-61f784e318d8";
+/**
+ * The preview twin (the "R arm"): fleet-03. RESERVED_TWIN: the follower owns its configuration, so
+ * the fleet operator may enable or disable it and never configures it.
+ */
+const PREVIEW_TWIN_ACCOUNT_ID = PREVIEW_FLEET_03_ACCOUNT_ID;
 /** Candidate-a throwaway paper owners that prove the loop before merge. */
 const CANDIDATE_PROOF_SOURCE_ACCOUNT_ID =
 	"edf5393f-5bec-49ad-8972-00bc8dc8434b";
@@ -49,7 +61,7 @@ const FOLLOWERS: Readonly<Record<string, TwinFollowBinding>> = {
 	preview: {
 		sourceEnvironment: "production",
 		sourceUrl: `https://poly.cognidao.org${TWIN_SOURCE_PATH}`,
-		twinBillingAccountId: PREVIEW_REFERENCE_01_ACCOUNT_ID,
+		twinBillingAccountId: PREVIEW_TWIN_ACCOUNT_ID,
 		algorithmId: MARKET_MAKER_ALGORITHM_ID,
 	},
 	"candidate-a": {
@@ -68,12 +80,10 @@ const FOLLOWERS: Readonly<Record<string, TwinFollowBinding>> = {
  */
 const ARMS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
 	preview: {
-		"reference-01": PREVIEW_REFERENCE_01_ACCOUNT_ID,
-		"hedge-100-01": "1d235132-4c9b-491d-88c6-3f7f1a945dfa",
-		"rank1217-i5": "fc6aa251-572a-48ec-89cd-6d38ee28ad56",
-		"rank1217-u4": "c8878651-5d0a-4cc2-8a02-06cf17ea8464",
-		"rank1217-h103": "091c34a2-fcd2-4f19-8199-b44f7a7993e0",
-		"rank1217-s3": "ab72a688-214f-4ebe-a035-99e8530569c1",
+		"fleet-t0b": PREVIEW_FLEET_T0B_ACCOUNT_ID,
+		"fleet-t5b": PREVIEW_FLEET_T5B_ACCOUNT_ID,
+		"fleet-03": PREVIEW_FLEET_03_ACCOUNT_ID,
+		"fleet-04": PREVIEW_FLEET_04_ACCOUNT_ID,
 	},
 	"candidate-a": {
 		"proof-source-01": CANDIDATE_PROOF_SOURCE_ACCOUNT_ID,
