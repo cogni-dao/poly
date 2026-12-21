@@ -189,3 +189,21 @@ leg, price) is a taker fill and is dropped; the rest are counted as maker fills.
       Anything else: not shown.
   Limits: one wallet; the maker/taker split rests on tape matching at whole seconds; its size is far larger than
       ours, so its queue place and ours differ; in-sample to earlier reads of its activity.
+
+ADDENDUM 10 — written 2026-12-21 18:59Z, after T21 was read (model maker: not shown) and before any
+T22 data was pulled. T19's read is still pending.
+Why. Production placed 10,510 orders for 358 fills in 24 h (algorithm-net-pnl, 18:52Z): a bid is replaced within
+seconds, so it rarely holds a place in the queue. T22 asks whether fills on bids that had rested longer do better.
+New data. Production's own placed attempts, account:read recent-attempts (outcome placed), 2026-12-20 18:00Z to
+2026-12-21 18:22Z: placement time, token, limit price, fill count (scripts/pullattempts.py; needs the node key).
+  T22 order age at fill, descriptive. Age = fill second minus the placement time of the latest placed attempt on
+      the same token at the fill price, at or before the fill second + 1 s. Fills with no such attempt are counted
+      as unmatched. Buckets: under 5 s, 5 to 30 s, 30 to 120 s, over 120 s. Per bucket: fills, mark5, mark30 and
+      settle in c a share, and the event-clustered t of mark5 when the bucket has 10 events or more. Also the
+      median resting life of a placed order (time to the next placement on the same token) and the share of matched
+      attempts whose own fill count is 1 or more (a check on the matching).
+  Reading rule, fixed now. Queue priority is worth a hosted arm (one existing key, requoteTicks, chosen through
+      poly-algo-experiments) when mark5 rises with age across the buckets that hold 30 fills or more and the
+      oldest such bucket is at least 1.0 c a share above the youngest. Anything else: not shown.
+  Limits: 24 hours, the newer half only, revisions 39 and 40 mixed; matched by token, price and second, not by
+      order id; a bid that rested longer was also quoted in a quieter market, so age is confounded with calm.
