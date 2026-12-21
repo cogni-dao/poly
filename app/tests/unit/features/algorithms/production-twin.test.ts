@@ -249,6 +249,132 @@ describe("planTwinFollow", () => {
 		]);
 	});
 
+	describe("risk is the twin owner's (bug.5244)", () => {
+		const TWIN_RISK = {
+			nightLossStopUsd: 40,
+			lossBudgetUsd: 50,
+			maxOpenCostUsd: 1200,
+		};
+		const REV22_TWIN_RISK = policy(4, TWIN_RISK);
+		const followerDisable = {
+			actorIsFollower: true,
+			action: "disable",
+			idempotencyKey: "twin-follow:40:8:disable",
+		};
+
+		it("writes nothing to an enabled twin that differs only in risk", () => {
+			expect(
+				planTwinFollow({
+					source,
+					twin: {
+						revision: 9,
+						desiredEnabled: true,
+						effectiveConfig: REV22_TWIN_RISK,
+					},
+					lastTwinCommand: null,
+					lastSourceRevision: 22,
+				}),
+			).toEqual({ kind: "none", reason: "in_sync" });
+		});
+
+		it("re-enables a follower-disabled twin that differs only in risk, with no configure", () => {
+			const plan = planTwinFollow({
+				source,
+				twin: {
+					revision: 9,
+					desiredEnabled: false,
+					effectiveConfig: REV22_TWIN_RISK,
+				},
+				lastTwinCommand: followerDisable,
+				lastSourceRevision: 22,
+			});
+			expect(plan.kind === "apply" && plan.reason).toBe("resume_enable");
+			expect(plan.kind === "apply" && plan.steps.map((s) => s.action)).toEqual([
+				"enable",
+			]);
+		});
+
+		it("never writes an owner-disabled twin that differs only in risk", () => {
+			expect(
+				planTwinFollow({
+					source,
+					twin: {
+						revision: 9,
+						desiredEnabled: false,
+						effectiveConfig: REV22_TWIN_RISK,
+					},
+					lastTwinCommand: ownerDisable,
+					lastSourceRevision: 22,
+				}),
+			).toEqual({ kind: "none", reason: "twin_off_by_owner" });
+		});
+
+		it("configures production's market, config and maxMarkets with the twin's own risk", () => {
+			const plan = planTwinFollow({
+				source,
+				twin: {
+					revision: 18,
+					desiredEnabled: true,
+					effectiveConfig: policy(2, TWIN_RISK),
+				},
+				lastTwinCommand: null,
+				lastSourceRevision: 19,
+			});
+			expect(plan.kind).toBe("apply");
+			if (plan.kind !== "apply") return;
+			expect(plan.policy).toEqual({ ...REV22, risk: TWIN_RISK });
+			expect(plan.steps.map((s) => s.action)).toEqual([
+				"disable",
+				"configure",
+				"enable",
+			]);
+		});
+
+		it("carries the twin's own risk through a resumed cycle", () => {
+			const plan = planTwinFollow({
+				source,
+				twin: {
+					revision: 19,
+					desiredEnabled: false,
+					effectiveConfig: policy(2, TWIN_RISK),
+				},
+				lastTwinCommand: followerDisable,
+				lastSourceRevision: 22,
+			});
+			expect(plan.kind === "apply" && plan.reason).toBe("resume_cycle");
+			expect(plan.kind === "apply" && plan.policy).toEqual({
+				...REV22,
+				risk: TWIN_RISK,
+			});
+		});
+
+		it("falls back to the source's risk when the twin has none", () => {
+			const { risk: _risk, ...noRisk } = REV19;
+			const plan = planTwinFollow({
+				source,
+				twin: { revision: 18, desiredEnabled: true, effectiveConfig: noRisk },
+				lastTwinCommand: null,
+				lastSourceRevision: 19,
+			});
+			expect(plan.kind === "apply" && plan.policy).toEqual(REV22);
+		});
+
+		it("still reads a risk-only difference as skew (policy) in the journal", () => {
+			expect(
+				twinStateOf({
+					source: {
+						version: running(MARKET_MAKER_REFERENCE_CONFIG),
+						policyHash: makerPolicyHash(REV22),
+					},
+					twin: {
+						version: running(MARKET_MAKER_REFERENCE_CONFIG),
+						policyHash: makerPolicyHash(REV22_TWIN_RISK),
+					},
+				}),
+			).toEqual({ state: "skew", reason: "policy" });
+		});
+	});
+
 	it("refuses a source revision lower than the journal's newest", () => {
 		expect(
 			planTwinFollow({

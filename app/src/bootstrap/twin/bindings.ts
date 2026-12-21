@@ -34,9 +34,10 @@ const PREVIEW_FLEET_T5B_ACCOUNT_ID = "8cd920df-5f7b-463e-b607-fe9a7bd81f07";
 const PREVIEW_FLEET_03_ACCOUNT_ID = "6ff6ea71-3a86-4a65-b3ed-435df1e27b0d";
 const PREVIEW_FLEET_04_ACCOUNT_ID = "e7b20f9a-27b7-43cb-be9d-61f784e318d8";
 /**
- * The preview twin (the "R arm"): fleet-03. RESERVED_TWIN: the follower owns its configuration, so
- * the fleet operator may enable or disable it and never configures it (an operator rule, not
- * enforced in code).
+ * The preview twin (the "R arm"): fleet-03. RESERVED_TWIN: the follower owns its `market`, `config`
+ * and `maxMarkets`, so the fleet operator may enable or disable it and never configures those (an
+ * operator rule, not enforced in code). Its `risk` stays its owner's: the owner raises it through
+ * `poly.account:write`, and the follower writes it back unchanged (bug.5244).
  */
 const PREVIEW_TWIN_ACCOUNT_ID = PREVIEW_FLEET_03_ACCOUNT_ID;
 /** Candidate-a throwaway paper owners that prove the loop before merge. */
