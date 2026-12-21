@@ -1,0 +1,79 @@
+# Real-fill counterfactual replay of the production sports maker (2026-12-21)
+
+**No rule built from the maker's existing config keys makes its fills profitable. Every slice of its 1,801 real fills loses about 1.5 c a share within 5 minutes, while the average maker fill on the same tapes gains 0.28 c. The loss is which prints reach us, not a parameter.**
+
+Work item: [task.1791071146](https://poly.cognidao.org/work/items/task.1791071146). Strategy row: [poly-strategy-index](https://poly.cognidao.org/knowledge/poly-strategy-index) row 1. Roadmap table: [market-making-roadmap](https://poly.cognidao.org/knowledge/market-making-roadmap) §Choose the next maker experiment.
+
+This is a chooser, not a verdict ([poly-algo-experiments](https://poly.cognidao.org/knowledge/poly-algo-experiments): recorded data may choose an experiment, it never judges a preset). Nothing here is an edge claim ([quant-proof-checklist](https://poly.cognidao.org/knowledge/quant-proof-checklist)). `PREREGISTRATION.txt` was written before each family's output was read; its three addenda record what had been seen when each was added.
+
+## Data
+
+- Fills: every BUY of the production maker wallet `0x41a7…f296`, public Data API `/v2/activity`, 12.9 days ending 2026-12-21 18:21:55Z (epoch 1797877315). 1,823 fills, 393 conditions; 383 conditions and 1,801 fills resolved (Gamma `outcomePrices`), 281 events. Fees 0: zero taker orders.
+- Tape: public taker prints per condition, Data API `/v2/trades?taker_only=true`, from 10 minutes before our first fill. 383 tapes, none truncated, 118,582 prints.
+- Halves: events ordered by first fill. FIT 140 events (2026-12-08 to 12-18 15:05Z), TEST 141 events (to 12-21 15:04Z).
+- The fills span several configs and planner digests. On 12-13 to 12-16 our price sat within 0.5 c of the last print 5 s earlier (at the touch); from 12-17 it sat 2 to 3 c under it (`byday.py`).
+
+## Method
+
+Walk each condition's real fills in time order with a simulated inventory. A fill is kept only when the rule under test would have let that bid rest ([maker-inventory-caps](https://poly.cognidao.org/knowledge/maker-inventory-caps) semantics); otherwise it is dropped. Rules only withhold bids, so a kept fill is a real fill with its real queue place. One value per event; an event with no kept fill counts 0.
+
+Three scores per kept fill: `settle` = shares × (payout − price); `mark5` and `mark30` = shares × (tape mark 300 s or 1,800 s after the fill − price). The tape mark of a leg is the implied price of the last print at or before that time. `mark5` has far less spread than `settle`, so it separates rules that `settle` cannot.
+
+## Results
+
+All numbers are in `results.txt`. 43 rules and one 27-cell scan were run; none passed its pre-registered chooser.
+
+| Family (trials) | What it changed | Result |
+|---|---|---|
+| T0 actual (1) | every real fill | settle −76.98 USDC (−1.80% of cost); mark5 −1.46 c a share, t −3.74 FIT and −3.17 TEST |
+| T1 revision 40 (1) | cap 5, entry ≤ 0.40, hedge off | settle −1.29 FIT, −43.46 TEST (t −1.86); −11.3% of cost. Neither supported nor refuted |
+| T2 entry-cap ladder (5) | entry ≤ 0.20 … 1.00, hedge off | every cell negative in TEST |
+| T3, T4 hedge ladders (13) | `maxHedgePairSum` off, 0.90 … 1.01, none | no cell positive in both halves; the ladder is not monotone |
+| T5 entry band (5) | hold one price band | only 0.60–1.00 is positive in both halves (+26.49, +1.65) and it fails without its 3 best events (−10.45) |
+| T6 cap 10 (2) | `inventoryCapShares` 10 | negative in TEST |
+| T9 quote distance (6) | bid 1, 2, 3 ticks lower, kept on a trade-through | mark5 gets worse: −3.00 to −4.05 c a share. A wider half-spread keeps the most adverse fills |
+| T10 velocity pause (3) | drop fills after a 1–3 c move in 5 s | −1.40 to −1.46 c a share: no change |
+| T11 filled-leg pause (3) | 60, 120, 300 s | −1.31 to −1.48 c a share: no change |
+| T12 stale-quote filter (2) | keep fills with ≥ 1 c or ≥ 2 c of edge to the last print | −1.56, −1.89 c a share |
+| T13 game clock (2) | first 30 minutes, later | −1.35, −1.59 c a share |
+| T14 selection scan (27 cells) | sport, market type, volume, price, clock, hour | 0 cells pass; cells with over 100 fills read −0.4 to −2.1 c a share |
+
+Falsification of my own first read: on all fills, legs under 0.50 lose and legs above gain, which looked like an entry-price lever. On the first fill of each condition only (383 true flat entries) the bands are not monotone and flip sign between halves (0.20–0.30: +43.9% then −59.3%). The lever does not survive; no entry-band rule is proposed.
+
+### Whose loss is it (T15, descriptive)
+
+| Fills on the same 383 tapes | prints | mark5, c a share |
+|---|---:|---:|
+| Every maker fill (all taker prints) | 118,582 | +0.28 |
+| … isolated prints | 102,410 | +0.38 |
+| … sweeps (a worse print on the same leg within 2 s) | 16,172 | −0.36 |
+| … in the 10 minutes before game start | 1,407 | +0.93 |
+| Our fills | 1,801 | −1.46 |
+| … ours not swept | 1,297 | −1.16 |
+| … ours swept through within 2 s | 504 | −2.26 |
+
+By day, the at-the-touch days (12-13, 12-14, 12-16) read −1.10, −1.36 and −1.63 c a share; the days quoted 2 to 3 c back (12-17 to 12-21) read −4.68, −1.54, +0.74, −2.11 and −1.56 (`byday.py`).
+
+## What this means
+
+1. Makers as a group earn about a quarter of a cent a share on these markets. Poly's fills are 1.7 c a share worse than that average at every quote distance tried and in every slice.
+2. Caps, hedge ceilings, entry bands, pauses and selectors do not change which prints reach us. Moving the bid back makes it worse.
+3. The available maker margin (0.28 c) is smaller than one 1-cent tick, so it goes to whoever holds queue priority and cancels first. A slow maker cannot buy that priority for less than the margin.
+4. Prints in the 10 minutes before game start pay makers more (+0.93 c), and our 62 fills before the scheduled start read −0.03 c. Both samples are thin; this is a hypothesis, and pre-start orders are a safety falsifier in the roadmap today.
+
+## Limits
+
+- In-sample: these 13 days were read earlier for markouts and classes; the halves are not a fresh holdout. 43 rules and 27 cells were tried.
+- The replay only withholds. It ignores how a dropped fill changes later quotes, and it cannot model a bid closer to the touch than the real one.
+- The tape mark carries bid-ask bounce and whole-second times; it is not the book mid. A markout is not proof of settled profit (quant-proof-checklist rule 8).
+- T15 is a print-level average over whoever was filled; it says nothing about any one maker's queue place.
+- `gameStartTime` is Gamma's scheduled start, not the live transition.
+
+## Reproduce
+
+```sh
+D=$(mktemp -d)   # data lives outside the scripts directory
+python3 -I scripts/pull.py "$D" 12.9 1797877315
+mkdir -p "$D/tapes" && python3 -I scripts/pulltapes.py "$D"
+for s in replay checks replay2 scan allprints byday; do python3 -I scripts/$s.py "$D"; done
+```
