@@ -34,7 +34,7 @@ for cid,m in ms.items():
     st=t0(m)
     ts=[r["timestamp"] for r in rows]
     ML=[maker(r) for r in rows]
-    recs=[];first={}
+    recs=[];first={};pc=collections.Counter();pall=0
     for a,r in enumerate(rows):
         t=ts[a]
         if not(st<=t<st+WIN): continue
@@ -48,7 +48,9 @@ for cid,m in ms.items():
         Sj=sum(rows[k]["size"] for k in range(w0,lo) if ML[k][0]==j);Sc=sum(rows[k]["size"] for k in range(w0,lo) if ML[k][0]!=j)
         flow=(Sj-Sc)/(Sj+Sc) if Sj+Sc>0 else None
         b=bins(m["sportsMarketType"],q,(t-st)/60,gap,flow,lo-w0)
-        ks=[k for k in keys(b) if k not in first]
+        allk=keys(b);pall+=1
+        for k in allk: pc[k]+=1
+        ks=[k for k in allk if k not in first]
         if not ks: continue
         idx=len(recs);recs.append({"j":j,"q":q,"w":min(r["size"],CAP),"t":t-st,"b":b,"a":a})
         for k in ks: first[k]=idx
@@ -64,7 +66,7 @@ for cid,m in ms.items():
                 if jb==c and qb<=lim: tot+=min(rows[k]["size"],w)
             lk[name]=int(tot>=0.9*w-1e-12)
         rc["lock"]=lk;del rc["a"]
-    out[cid]={"event":event_of(m),"type":m["sportsMarketType"],"recs":recs,"first":first}
+    out[cid]={"event":event_of(m),"type":m["sportsMarketType"],"recs":recs,"first":first,"pc":dict(pc),"pall":pall}
     stat["markets_with_unit"]+=1
 json.dump(out,open(OUT,"w"))
 ev={v["event"] for v in out.values()}
