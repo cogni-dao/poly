@@ -12,6 +12,8 @@
  *   - SETTLED_COHORT: a market counts when every token the algorithm holds in it has a
  *     terminal outcome row (winner or loser, payout and resolved_at set) and its latest
  *     resolved_at lies in `[window_start, window_end)`.
+ *     With `last_markets` = N the window is a search window of at most 3 days and only its
+ *     N most recent such markets count (latest resolved_at descending, then condition id).
  *   - SETTLEMENT_ONCE: per token, net shares × payout + sell proceeds − buy cost. Redeems
  *     are not read, so a settlement counts once.
  *   - PAYOUT: the recorded payout (redeem's chain payout), else 1 for `winner` and 0 for

@@ -17,7 +17,7 @@
  *   - The resolution-window index serves the candidate/outcome reads.
  *   - The rank limit binds: a top-level Limit node returns exactly N rows for N = 20, at most
  *     N for N = 100 (about 99 markets resolve in the 3 d window).
- *   - Execution time is under the 5 s statement timeout (logged for the record).
+ *   - Execution time is under half the 5 s statement timeout (logged for the record).
  * Side-effects: IO (testcontainers Postgres)
  */
 
@@ -200,7 +200,7 @@ describe("algorithm-net-pnl last_markets plan at production row counts", () => {
 					expect(rows).toBeLessThanOrEqual(n);
 				}
 			}
-			expect(ms).toBeLessThan(4_000);
+			expect(ms).toBeLessThan(2_500);
 		}, 60_000);
 	}
 });
