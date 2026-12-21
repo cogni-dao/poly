@@ -77,3 +77,37 @@ moneyline volume and the three biggest sports are US basketball, hockey and foot
 or thin markets; two to three evenings give at most about 50 clusters; a markout is not settled profit (quant-proof-checklist
 step 8, maker-loss-markout-horizon); production's config changes between samples are not modelled. Failure of the scheduler
 or a capture process loses games, never selects them; the loss is listed.
+
+ADDENDUM A — sequential read. Written 2026-12-21 21:05Z, before any capture of this trial exists (first launch 2026-12-21 23:20Z) and
+before any markout was run. Reason: Derek, about 21:00Z: "i HATE the idea of freezes and 'tonights captures'. we need to
+systemetize the fastest possible iteration loops and continuous measurement (sub 1 hour, systematically)." Work item story.5055.
+Guide basis: quant-proof-checklist, significance row: "A result read continuously instead passes when an anytime-valid
+e-process for H0 'mean net return per event <= 0' reaches a threshold ... threshold is the larger of 44 (z = 2) or 741
+(z = 3) and 20 x N ... A separate e-process for H0 'mean net return >= r_min' reaching 20 is a kill. Pre-register which
+path the run uses." This trial uses the e-process path. It REPLACES the fixed-date t test of rule 1 and rules 3 and the
+"no markout before the read time" clause above; everything else in this text stands (data, selection, QUALIFYING rule,
+frozen queuesim.py, one primary statistic F - B at 60 s by event, calibration, limits).
+Statistic. For event e (one game) d(e) = mean 60 s markout of arm F minus arm B over e's fills, c a share, from the frozen
+queuesim.run; events without both an F and a B fill are listed, not scored. scripts/eseq.py (sha256 prefix fef1b286ffe577ed) holds the
+rule; its constants are frozen now: winsor bound B = 5.0 c on d for the e-process only (T19 per-event sd 1.10 c); bet sizes
+0.25, 0.5, 0.75, 0.9 with equal weights (a mixture of fixed-bet martingales, valid at any stopping time); trial count N = 2
+(T19's primary F - B test and this one; F - M, MC - M, arm rates and 300 s carry no test), so the pass threshold is
+max(44, 20 x N) = 44; r_min = 1.0 c; kill threshold 20.
+Rule, read after each qualifying capture ends, in footer order, once per capture (eseq.py add):
+  PASS ("queue place matters, shown"): E_pass >= 44 and mean d >= +1.0 c and mean F - M >= +0.5 c, all at the same read.
+    E_pass >= 44 and mean d >= +1.0 c with mean F - M < +0.5 c is "bound-dependent, not shown" and the trial goes on.
+  KILL ("queue place is not worth 1.0 c a share at 60 s on these books"): E_kill >= 20 for H0 'mean winsorised d >= 1.0 c'.
+    The trial stops there and later captures are not read for this test.
+  Otherwise the trial goes on. No minimum event count: the e-values are valid at every count.
+Final read: 2026-12-24 06:00Z stays as the stop read: every qualifying capture ended by then is read in footer order, and
+calibmark.py and the 300 s, F - M, MC - M and sport splits are run once, descriptive. If neither PASS nor KILL by then, the result is
+"not shown" with the e-values and event count; with fewer than 30 events the read moves 24 h, at most twice, as above.
+Rules 4 and 5 of the original text stand with 'F - B' tested as here; the MC build rule (MC - M +1.0 c at 60 s with
+t of 2 or more, MC keeps 30% of M's fills) is read once at the final read.
+Power, from eseq.py sim (normal d, 400 paths, seed fixed in the script; a check of the rule, not of the data): false pass 0 of
+400 at true 0 c (the guarantee is 1/44, about 2.3%, by Ville); at true +1.0 c a share pass 79% within 80 events at sd 1.1 c
+and 77% at sd 1.8 c, median 29-32 events; at true +1.5 c 100% within 80 events, median 21-23; at true +0.73 c (T19's point)
+17-36%, because mean d must also reach +1.0 c. It costs more events than the fixed 30-event t test when the true effect is
+small and gives an answer after about 21-32 games when it is not. Limits added: winsorising makes the e-process a test of
+the clipped mean (the +1.0 c point condition is on the unclipped mean); N = 2 counts T19 as one primary test, a larger N
+only raises the threshold.
