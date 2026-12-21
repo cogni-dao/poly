@@ -143,8 +143,9 @@ describe("sampleDecisionsRetentionReport", () => {
 		const report = await sampleDecisionsRetentionReport(db, "production");
 		expect(report.mode).toBe("dry_run");
 		expect(report.retentionDays).toBe(MAKER_SKIPPED_RETENTION_DAYS);
-		expect(statements[0]).toContain("statement_timeout = '5s'");
-		for (const text of statements.slice(1)) {
+		expect(statements[0]).toContain("READ ONLY");
+		expect(statements[1]).toContain("statement_timeout = '5s'");
+		for (const text of statements.slice(2)) {
 			expect(text.trimStart().toUpperCase()).toMatch(/^(SELECT|WITH)/);
 			expect(text).not.toMatch(/\b(DELETE|UPDATE|INSERT)\b/i);
 		}
@@ -206,6 +207,26 @@ describe("startDecisionsRetentionReportJob", () => {
 		stop();
 		await vi.advanceTimersByTimeAsync(DECISIONS_REPORT_POLL_MS * 2);
 		expect(reports()).toHaveLength(2);
+	});
+
+	it("never overlaps: a report still running when the next interval fires is skipped", async () => {
+		let calls = 0;
+		const db: DecisionsReportDb = {
+			transaction() {
+				calls += 1;
+				return new Promise(() => {});
+			},
+		};
+		const logger = makeLogger();
+		const stop = startDecisionsRetentionReportJob({
+			db,
+			logger: logger as never,
+			deployEnvironment: "production",
+		});
+		await vi.advanceTimersByTimeAsync(DECISIONS_REPORT_FIRST_RUN_DELAY_MS);
+		await vi.advanceTimersByTimeAsync(DECISIONS_REPORT_POLL_MS * 3);
+		expect(calls).toBe(1);
+		stop();
 	});
 
 	it("warns poly.db_retention.skipped and reads no eligible rows when the index is missing", async () => {

@@ -74,7 +74,14 @@ describe("decisions retention dry run (task.1791071201)", () => {
 		...lineage(algorithmId, sha(snapshotTag)),
 	});
 
+	let baseline: Awaited<ReturnType<typeof sampleDecisionsRetentionReport>>;
+
 	beforeAll(async () => {
+		// The database is shared with other files: assert this account's rows as deltas over a baseline.
+		baseline = await sampleDecisionsRetentionReport(
+			db as unknown as DecisionsReportDb,
+			"production",
+		);
 		await db.insert(users).values({
 			id: owner,
 			name: "Decisions retention",
@@ -141,10 +148,22 @@ describe("decisions retention dry run (task.1791071201)", () => {
 		);
 		expect(report.mode).toBe("dry_run");
 		expect(report.indexReady).toBe(true);
-		// Other tests share the database, so assert at least this account's rows.
-		expect(report.eligible?.eligible).toBeGreaterThanOrEqual(2);
-		expect(report.eligible?.keptSnapshotExists).toBeGreaterThanOrEqual(1);
-		expect(report.eligible?.keptNewestBudgetRow).toBeGreaterThanOrEqual(1);
+		// Seeded: 2 eligible, 1 kept by an existing snapshot, 1 kept as the newest budget row; the
+		// young, placed, error and copy-side rows are not candidates.
+		expect(
+			(report.eligible?.eligible ?? 0) - (baseline.eligible?.eligible ?? 0),
+		).toBe(2);
+		expect(
+			(report.eligible?.keptSnapshotExists ?? 0) -
+				(baseline.eligible?.keptSnapshotExists ?? 0),
+		).toBe(1);
+		expect(
+			(report.eligible?.keptNewestBudgetRow ?? 0) -
+				(baseline.eligible?.keptNewestBudgetRow ?? 0),
+		).toBe(1);
+		expect(
+			(report.eligible?.sampled ?? 0) - (baseline.eligible?.sampled ?? 0),
+		).toBe(4);
 		const after = await db.$count(
 			polyCopyTradeDecisions,
 			eq(polyCopyTradeDecisions.billingAccountId, account),
@@ -172,12 +191,25 @@ describe("decisions retention dry run (task.1791071201)", () => {
 			  ${sha("bulk-skipped")}, 'bulk', 'bulk'
 			FROM generate_series(1, 2000) g`);
 		await db.execute(sql`ANALYZE poly_copy_trade_decisions`);
-		const plan = await db.transaction(async (tx) => {
-			await tx.execute(sql`SET LOCAL enable_seqscan = off`);
-			return JSON.stringify(
-				await tx.execute(sql`EXPLAIN (FORMAT JSON) ${ELIGIBLE_SQL}`),
-			);
-		});
+		// The planner may also use the account/algorithm tape index for a tiny test table. Plan inside a
+		// transaction that drops it and rolls back, so the partial index is the only candidate that
+		// can serve the predicate: this proves the inlined literals make the partial index usable.
+		let plan = "";
+		const rollback = new Error("rollback");
+		await db
+			.transaction(async (tx) => {
+				await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+				await tx.execute(
+					sql`DROP INDEX poly_copy_trade_decisions_account_algorithm_tape_idx`,
+				);
+				plan = JSON.stringify(
+					await tx.execute(sql`EXPLAIN (FORMAT JSON) ${ELIGIBLE_SQL}`),
+				);
+				throw rollback;
+			})
+			.catch((err: unknown) => {
+				if (err !== rollback) throw err;
+			});
 		expect(plan).toContain(MAKER_SKIPPED_INDEX);
 	}, 60_000);
 });

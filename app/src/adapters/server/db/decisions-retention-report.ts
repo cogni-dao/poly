@@ -140,7 +140,7 @@ export const COMPOSITION_SQL = sql`
     FROM poly_copy_trade_decisions d
    WHERE d.decided_at >= now() - interval '24 hours'
    GROUP BY 1, 2
-   ORDER BY 3 DESC`;
+   ORDER BY count(*) DESC`;
 
 const INDEX_READY_SQL = sql`
   SELECT (EXISTS (
@@ -184,6 +184,7 @@ export async function sampleDecisionsRetentionReport(
 	deployEnvironment: string | undefined,
 ): Promise<DecisionsRetentionReport> {
 	return db.transaction(async (tx) => {
+		await tx.execute(sql`SET TRANSACTION READ ONLY`);
 		await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
 		const composition24h = shapeComposition(
 			rowsOf(await tx.execute(COMPOSITION_SQL)),
