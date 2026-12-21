@@ -368,7 +368,7 @@ describe("poly.account.algorithm-net-pnl.v1 last_markets", () => {
 
 	it("keys the node-ai reader cache on last_markets", async () => {
 		const seed = getSeedDb();
-		const grantId = await seedAccountGrant(seed, {
+		await seedAccountGrant(seed, {
 			principalId: NODE_AI_PRINCIPAL_ID,
 			accountId: MAIN.account,
 			approvedBy: MAIN.owner,
