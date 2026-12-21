@@ -44,6 +44,10 @@ export default defineConfig({
       "tests/component/db/doltgres-*.int.test.ts",
     ],
     environment: "node",
+    // Real Postgres round trips on a shared CI runner: Vitest's 5 s default
+    // fails slow-but-correct cases on unrelated PRs (bug.5225). Same budget as
+    // the unit lane; a case that needs more sets its own timeout.
+    testTimeout: 30_000,
     setupFiles: ["./tests/setup.ts"],
     globalSetup: ["./tests/component/setup/testcontainers-postgres.global.ts"],
     // Files share the global-setup PostgreSQL database. Table-wide lock fixtures
