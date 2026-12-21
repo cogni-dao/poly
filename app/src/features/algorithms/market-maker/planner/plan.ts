@@ -127,6 +127,7 @@ export const MARKET_MAKER_REFUSAL_REASONS = [
 	"latency_too_slow",
 	"price_velocity_pause",
 	"extreme_odds",
+	"entry_price",
 ] as const;
 export const MARKET_MAKER_BLOCK_REASONS = [
 	"invalid_input",
@@ -342,6 +343,14 @@ export interface MarketMakerConfig {
 	 * Absent: no take (v1.0.0). See `planner/light-leg-take.ts`.
 	 */
 	readonly takerHedgeBandShares?: number | undefined;
+	/**
+	 * Entry price cap (`0 < x < 1`, v1 only, task.1791071146): a risk-adding bid
+	 * priced above this is not quoted (`inventory_cap`, `entry_price_cap`); when
+	 * the filter removes the last bid the plan refuses `entry_price`. The
+	 * hedging (light) leg is never withheld. Absent: no cap (v1.0.0 plans).
+	 * Design: `maker-entry-price-cap`.
+	 */
+	readonly maxEntryBidPrice?: number | undefined;
 }
 
 export const DEFAULT_REQUOTE_TICKS = 2;
@@ -759,6 +768,10 @@ function validConfig(config: MarketMakerConfig): boolean {
 			finitePositive(config.skewSharesPerTick)) &&
 		(config.takerHedgeBandShares === undefined ||
 			(finiteNonNegative(config.takerHedgeBandShares) &&
+				config.engineVersion === "v1")) &&
+		(config.maxEntryBidPrice === undefined ||
+			(finitePositive(config.maxEntryBidPrice) &&
+				config.maxEntryBidPrice < 1 &&
 				config.engineVersion === "v1"))
 	);
 }
@@ -1272,6 +1285,23 @@ function marketCapCeilingForQuotes(
 	return hedgingOnly ? 2 * marketCapUsd : marketCapUsd;
 }
 
+/**
+ * `maxEntryBidPrice` test shared by the quote filter and the settled-caps
+ * check (one predicate, so a held order cannot outlive a withheld quote). The
+ * hedging (light) leg is never a risk-adding bid.
+ */
+function entryBidAboveCapV1(
+	quote: MarketMakerQuote,
+	config: MarketMakerConfig,
+	lightTokenId: string | null,
+): boolean {
+	return (
+		config.maxEntryBidPrice !== undefined &&
+		!(lightTokenId !== null && quote.tokenId === lightTokenId) &&
+		quote.limitPrice > config.maxEntryBidPrice + EPS
+	);
+}
+
 function settledViolatesCapsV1(
 	settledQuotes: readonly MarketMakerQuote[],
 	config: MarketMakerConfig,
@@ -1292,6 +1322,13 @@ function settledViolatesCapsV1(
 	if (
 		settledCostUsdc + heldCostUsdc >
 		marketCapCeilingForQuotes(settledQuotes, config.marketCapUsd, riskCtx) + EPS
+	) {
+		return true;
+	}
+	if (
+		settledQuotes.some((quote) =>
+			entryBidAboveCapV1(quote, config, riskCtx.lightTokenId),
+		)
 	) {
 		return true;
 	}
@@ -1740,6 +1777,26 @@ function planQuotes(
 		: null;
 	let riskWithheldTokenId: string | null = null;
 	let riskDetail: string | null = null;
+	if (isV1 && config.maxEntryBidPrice !== undefined && quotes.length > 0) {
+		const kept = quotes.filter((quote) => {
+			if (!entryBidAboveCapV1(quote, config, lightTokenId)) return true;
+			riskWithheldTokenId = quote.tokenId;
+			riskDetail = "entry_price_cap";
+			return false;
+		});
+		if (kept.length === 0) {
+			return refuse(input, "entry_price", "entry_price_cap", {
+				...priced,
+				unmatchedShares,
+				plannedCostUsdc: 0,
+				heldCostUsdc,
+				withheldTokenId: withheldTokenId ?? riskWithheldTokenId,
+				sizeShares: size,
+				inventoryCapShares: inventoryCap,
+			});
+		}
+		quotes = kept;
+	}
 	if (isV1 && config.maxUnhedgedCostUsd !== undefined && quotes.length > 0) {
 		const filtered = quotes.filter((quote) => {
 			if (lightTokenId !== null && quote.tokenId === lightTokenId) {

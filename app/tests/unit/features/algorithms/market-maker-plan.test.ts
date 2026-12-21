@@ -3444,3 +3444,181 @@ describe("LEAN_NEUTRAL_AT_R: R + skewSharesPerTick 5 plans exactly as R", () => 
 		}
 	});
 });
+
+describe("maxEntryBidPrice: entry price cap (task.1791071146, maker-entry-price-cap)", () => {
+	const V1: MarketMakerConfig = {
+		...DEFAULT_MARKET_MAKER_CONFIG,
+		engineVersion: "v1",
+		realizedLegCap: false,
+		cancelP95Ms: 5_000,
+	};
+	const CAP = 0.39;
+	const prices = (result: MarketMakerPlan) =>
+		result.quotes.map((quote) => [quote.tokenId, quote.limitPrice]);
+	const cheapA = [
+		token(A, "Lakers", 0.27, 0.29),
+		token(B, "Celtics", 0.71, 0.73),
+	];
+	const held = (tokenId: string, shares: number, costUsdc: number) => ({
+		holdings: [{ tokenId, shares, costUsdc }],
+		foreignExposure: [],
+		observedAtMs: NOW - 1_000,
+	});
+
+	it("absent field: the plan is byte-identical to a cap that never binds", () => {
+		for (const tokens of [input().tokens, cheapA]) {
+			for (const account of [
+				input().account,
+				held(A, 2, 1),
+				held(B, 6, 3.2),
+			]) {
+				const value = input({ tokens, account });
+				expect(plan(value, { ...V1, maxEntryBidPrice: 0.99 })).toEqual(
+					plan(value, V1),
+				);
+			}
+		}
+	});
+
+	it("flat: quotes only the bid at or below the cap, with the withhold detail", () => {
+		const uncapped = plan(input({ tokens: cheapA }), V1);
+		expect(uncapped.quotes.map((q) => q.tokenId)).toEqual([A, B]);
+		const capped = plan(input({ tokens: cheapA }), {
+			...V1,
+			maxEntryBidPrice: CAP,
+		});
+		expect(capped.quotes.map((q) => q.tokenId)).toEqual([A]);
+		expect(capped.quotes[0]?.limitPrice).toBeLessThanOrEqual(CAP);
+		expect(capped).toMatchObject({
+			reason: "inventory_cap",
+			detail: "entry_price_cap",
+		});
+	});
+
+	it("the cap is inclusive: a bid exactly at the cap still quotes", () => {
+		const at = uncappedBid(cheapA, A);
+		const result = plan(input({ tokens: cheapA }), {
+			...V1,
+			maxEntryBidPrice: at,
+		});
+		expect(result.quotes.map((q) => q.tokenId)).toContain(A);
+	});
+
+	function uncappedBid(tokens: MarketMakerTokenFacts[], tokenId: string) {
+		const quote = plan(input({ tokens }), V1).quotes.find(
+			(q) => q.tokenId === tokenId,
+		);
+		if (quote === undefined) throw new Error("no uncapped quote");
+		return quote.limitPrice;
+	}
+
+	it("flat: both bids above the cap refuse entry_price and cancel resting orders", () => {
+		const result = plan(
+			input({
+				ownOrders: [order("rest-a", A, 0.46), order("rest-b", B, 0.5)],
+			}),
+			{ ...V1, maxEntryBidPrice: CAP },
+		);
+		expect(result).toMatchObject({
+			reason: "entry_price",
+			detail: "entry_price_cap",
+			quotes: [],
+		});
+		expect(result.cancels.map((c) => c.orderId).sort()).toEqual([
+			"rest-a",
+			"rest-b",
+		]);
+	});
+
+	it("unmatched: the heavy leg above the cap is withheld; the hedging leg quotes at any price", () => {
+		// Heavy B (priced high) held; hedge A is cheap. Raise the heavy price: heavy B bid ~0.71.
+		const result = plan(
+			input({ tokens: cheapA, account: held(B, 5, 3.4) }),
+			{ ...V1, maxEntryBidPrice: CAP },
+		);
+		expect(result.quotes.map((q) => q.tokenId)).toEqual([A]);
+
+		// Heavy A held, hedge B priced above the cap: B must still quote.
+		const hedge = plan(input({ tokens: cheapA, account: held(A, 5, 1.4) }), {
+			...V1,
+			maxEntryBidPrice: CAP,
+		});
+		expect(hedge.quotes.map((q) => q.tokenId)).toContain(B);
+		expect(
+			hedge.quotes.find((q) => q.tokenId === B)?.limitPrice,
+		).toBeGreaterThan(CAP);
+	});
+
+	it("unmatched: heavy leg withheld and hedging leg paused leaves nothing: refuses entry_price", () => {
+		const account = {
+			...held(A, 5, 2.3),
+			lastFillAtByToken: { [B]: NOW - 5_000 },
+		};
+		const result = plan(input({ account }), { ...V1, maxEntryBidPrice: CAP });
+		expect(result).toMatchObject({
+			status: "no_action",
+			reason: "entry_price",
+			quotes: [],
+		});
+	});
+
+	it("a frame with no bid before the filter keeps its own reason", () => {
+		const account = {
+			...input().account,
+			lastFillAtByToken: { [A]: NOW - 5_000, [B]: NOW - 5_000 },
+		};
+		const without = plan(input({ account }), V1);
+		const withCap = plan(input({ account }), { ...V1, maxEntryBidPrice: CAP });
+		expect(withCap.reason).toBe(without.reason);
+		expect(withCap.reason).not.toBe("entry_price");
+	});
+
+	it("a held order above the cap is replaced, not kept", () => {
+		const base = input({ tokens: cheapA });
+		const gameKey = marketMakerGameStateKey(
+			base.game as NonNullable<MarketMakerInput["game"]>,
+		);
+		const quoteA = plan(base, V1).quotes.find((q) => q.tokenId === A);
+		if (quoteA === undefined) throw new Error("no uncapped quote");
+		const target = quoteA.limitPrice;
+		const resting: MarketMakerOwnOrder = {
+			orderId: "hold-a",
+			tokenId: A,
+			level: 0,
+			limitPrice: Number((target + 0.01).toFixed(2)),
+			shares: quoteA.shares,
+			placedAtMs: NOW - 10_000,
+			fairAtPlacement: 0.28,
+			gameStateKeyAtPlacement: gameKey,
+		};
+		const config = { ...V1, requoteTicks: 3 };
+		const control = plan(input({ tokens: cheapA, ownOrders: [resting] }), config);
+		// Control: no cap, the held order stays on the book.
+		expect(control.cancels.map((c) => c.orderId)).not.toContain("hold-a");
+		// The cap sits at the new quote: the new quote passes, the held order is above it.
+		const capped = plan(input({ tokens: cheapA, ownOrders: [resting] }), {
+			...config,
+			maxEntryBidPrice: target,
+		});
+		expect(capped.cancels.map((c) => c.orderId)).toContain("hold-a");
+		expect(
+			capped.quotes.filter((q) => q.tokenId === A).map((q) => q.limitPrice),
+		).toEqual([target]);
+	});
+
+	it("rejects maxEntryBidPrice outside (0, 1) and under engine v0", () => {
+		const def = ALGORITHM_DEFINITIONS["poly.market-maker.two-sided"];
+		const parse = (config: Record<string, unknown>) =>
+			def.parseConfig({ ...V1, ...config }).success;
+		expect(parse({ maxEntryBidPrice: CAP })).toBe(true);
+		expect(parse({ maxEntryBidPrice: 0 })).toBe(false);
+		expect(parse({ maxEntryBidPrice: 1 })).toBe(false);
+		expect(parse({ maxEntryBidPrice: CAP, engineVersion: "v0" })).toBe(false);
+		expect(
+			planTwoSidedQuotes(input(), {
+				...DEFAULT_MARKET_MAKER_CONFIG,
+				maxEntryBidPrice: CAP,
+			}),
+		).toMatchObject({ status: "blocked", reason: "invalid_input" });
+	});
+});

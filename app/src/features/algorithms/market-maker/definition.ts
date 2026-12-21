@@ -56,6 +56,8 @@ export const MarketMakerConfigSchema = z
 		skewSharesPerTick: z.number().gt(0).lte(1000).optional(),
 		// Light-leg take band (task.1791071183); absent = no take.
 		takerHedgeBandShares: z.number().min(0).max(10_000).optional(),
+		// Entry price cap (task.1791071146); absent = no cap, v1 only.
+		maxEntryBidPrice: z.number().gt(0).lt(1).optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
@@ -64,6 +66,13 @@ export const MarketMakerConfigSchema = z
 				code: z.ZodIssueCode.custom,
 				path: ["takerHedgeBandShares"],
 				message: 'takerHedgeBandShares requires engineVersion "v1"',
+			});
+		}
+		if (cfg.maxEntryBidPrice !== undefined && cfg.engineVersion !== "v1") {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["maxEntryBidPrice"],
+				message: 'maxEntryBidPrice requires engineVersion "v1"',
 			});
 		}
 		if (
