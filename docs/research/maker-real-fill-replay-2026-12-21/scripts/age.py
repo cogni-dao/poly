@@ -15,7 +15,7 @@ for k in by:
     by[k].sort()
     for a,b in zip(by[k],by[k][1:]): lives.append(b[0]-a[0])
 lives.sort()
-print("placed attempts %d on %d tokens; resting life to the next placement on the token: median %.1f s, p25 %.1f s, p75 %.1f s"%(len(A["rows"]),len(by),lives[len(lives)//2],lives[len(lives)//4],lives[3*len(lives)//4]))
+print("placements %d carrying %d quotes on %d tokens; time to the next placement on the token: median %.1f s, p25 %.1f s, p75 %.1f s"%(len({r["t"] for r in A["rows"]}),len(A["rows"]),len(by),lives[len(lives)//2],lives[len(lives)//4],lives[3*len(lives)//4]))
 B=("a under 5 s","b 5-30 s","c 30-120 s","d over 120 s")
 cell=defaultdict(lambda:{"n":0,"sh":0.0,"m5":0.0,"sh30":0.0,"m30":0.0,"se":0.0,"ev":defaultdict(list)})
 tot=0;un=0;chk=0;mt=0;ages=[]

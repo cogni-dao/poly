@@ -8,10 +8,10 @@ This is a chooser, not a verdict ([poly-algo-experiments](https://poly.cognidao.
 
 ## Data
 
-- Fills: every BUY of the production maker wallet `0x41a7…f296`, public Data API `/v2/activity`, 12.9 days ending 2026-12-21 18:21:55Z (epoch 1797877315). 1,823 fills, 393 conditions; 383 conditions and 1,801 fills resolved (Gamma `outcomePrices`), 281 events. Fees 0: zero taker orders.
+- Fills: every BUY of the production maker wallet `0x41a7…f296`, public Data API `/v2/activity`, 12.9 days ending 2026-12-21 18:21:55Z (epoch 1797877315). 1,823 fills, 393 conditions; 383 conditions and 1,801 fills resolved (Gamma `outcomePrices`), 281 events. Fees are taken as 0: the account's algorithm-net-pnl read reports `fees_usdc` 0 and no taker orders (24 hours to 2026-12-21 18:52Z).
 - Tape: public taker prints per condition, Data API `/v2/trades?taker_only=true`, from 10 minutes before our first fill. 383 tapes, none truncated, 118,582 prints.
 - Halves: events ordered by first fill. FIT 140 events (2026-12-08 to 12-18 15:05Z), TEST 141 events (to 12-21 15:04Z).
-- The fills span several configs and planner digests. On 12-13 to 12-16 our price sat within 0.5 c of the last print 5 s earlier (at the touch); from 12-17 it sat 2 to 3 c under it (`byday.py`).
+- The fills span several configs and planner digests. On 12-13 to 12-16 our price sat within 0.5 c of the last print 5 s earlier (at the touch); from 12-17 it sat 1.2 to 2.9 c under it (`byday.py`).
 
 ## Method
 
@@ -21,7 +21,7 @@ Three scores per kept fill: `settle` = shares × (payout − price); `mark5` and
 
 ## Results
 
-All numbers are in `results.txt`. 54 withhold rules, one 27-cell scan and five descriptive decompositions (T15, T16, T17, T21, T22) were run; no rule or cell passed its chooser. Of the 54, 26 on existing config keys were scored on settlement only (T1–T6), 22 on existing keys were scored on the 5-minute tape markout (T9–T13, T20), and 6 use tape features that are not config keys (T18). T0 is the unfiltered baseline. T15 to T22 were added after earlier output was read; each addendum says what had been seen.
+All numbers are in `results.txt`. 54 withhold rules, one 27-cell scan and five descriptive decompositions (T15, T16, T17, T21, T22) were run; no rule or cell passed its chooser. T7 and T8 were dropped before they ran (addendum 1: no best rule to carry). Of the 54, 26 on existing config keys were scored on settlement only (T1–T6), 22 on existing keys were scored on the 5-minute tape markout (T9–T13, T20), and 6 use tape features that are not config keys (T18). T0 is the unfiltered baseline. T15 to T22 were added after earlier output was read; each addendum says what had been seen.
 
 | Family (trials) | What it changed | Result |
 |---|---|---|
@@ -54,15 +54,15 @@ Falsification of my own first read: on all fills, legs under 0.50 lose and legs 
 | … ours not swept | 1,297 | −1.16 |
 | … ours swept through within 2 s | 504 | −2.26 |
 
-T15 carries no event-clustered t. T16 below gives it by game phase: every phase is within ±0.5 c of 0 with |t| under 1.4, so read +0.28 c as about zero, not as a margin.
+T15 carries no event-clustered t. T16 below gives it by game phase: every phase is within about 0.5 c of 0 (−0.52 to +0.42) with |t| under 1.4, so read +0.28 c as about zero, not as a margin.
 
-By day, the at-the-touch days (12-13, 12-14, 12-16) read −1.10, −1.36 and −1.63 c a share; the days quoted 2 to 3 c back (12-17 to 12-21) read −4.68, −1.54, +0.74, −2.11 and −1.56 (`byday.py`).
+By day, the at-the-touch days (12-13, 12-14, 12-16) read −1.10, −1.36 and −1.63 c a share; the days quoted 1 to 3 c back (12-17 to 12-21) read −4.68, −1.54, +0.74, −2.11 and −1.56 (`byday.py`).
 
 ### Pre-start window (T16, descriptive; dropped by its own rule)
 
 The tape was pulled back to 3 hours before the scheduled start (`pullpre.py`, `prestart.py`). Maker markout of every print reads −0.03, −0.26, +0.15 and +0.27 c a share in the four pre-start buckets and −0.52, +0.10 and +0.42 in-game, all with |t| under 1.4. The +0.93 c in T15's pre-game row came from the last 10 minutes of tapes that began at our first fill, a selected sample.
 
-The pre-registered calibration check failed. A "through print" (sell pressure at least one tick under the leg's last price) was meant to stand in for a maker one tick behind the touch. In-game it reads −0.42, −0.03 and +1.41 c a share, nowhere near our −1.46 c. So a one-tick-through rule does not reproduce our fills, and the pre-start idea is dropped here. What the failure shows: among through prints, the ones that reach us are the worst ones. That is timing inside the move, not distance from the touch.
+The pre-registered calibration check failed. A "through print" (sell pressure at least one tick under the leg's last price) was meant to stand in for a maker one tick behind the touch. In-game it reads −0.42, −0.03 and +1.41 c a share, nowhere near our −1.46 c. So a one-tick-through rule does not reproduce our fills, and the pre-start idea is dropped here. A failed proxy does not say why. One untested hypothesis: among through prints, the ones that reach us are the worst ones. The rule's first condition was met (through prints above 0 in three of the four pre-start buckets: +0.16, −0.08, +0.26, +0.56); the idea is dropped on the calibration alone.
 
 ### Matched control (T17, descriptive, added after T16 was read)
 
@@ -94,7 +94,7 @@ By the reading rule of addendum 9 this is "not shown": RN1's per-fill 5-minute m
 
 ### Order age at fill (T22, descriptive, added after T21 was read)
 
-Production's own placed attempts for 24.4 hours to 2026-12-21 18:22Z (`pullattempts.py`, account:read; `age.py`): 11,146 placements carrying 19,454 quotes on 308 tokens, for 345 fills. The next placement on a token comes a median 8.6 s after the one before (quartiles 3.1 s and 31.9 s). 343 of the 345 fills match a placement at their price. Median age at the fill: 22 s. (The attempt row's fill count is 1 or 2 on every row with a status, so it is not a check on the matching.)
+Production's own placed attempts for 24.4 hours to 2026-12-21 18:22Z (`pullattempts.py`, account:read; `age.py`): 11,146 placed attempts (11,138 distinct placement times) carrying 19,454 quotes on 308 tokens, for 345 fills. The next placement on a token comes a median 8.6 s after the one before (quartiles 3.1 s and 31.9 s). 343 of the 345 fills match a placement at their price. Median age at the fill: 22 s. (The attempt row's fill count is 1 or 2 on every row with a status, so it is not a check on the matching.)
 
 | Age of the bid at the fill | fills | mark5, c a share | per fill by event (t) |
 |---|---:|---:|---:|
@@ -105,16 +105,16 @@ Production's own placed attempts for 24.4 hours to 2026-12-21 18:22Z (`pullattem
 
 Not shown by the reading rule of addendum 10: the markout does not rise with age, and no bucket is at or above 0. The test is truncated: only 38 fills came on a bid older than two minutes, so it cannot say what a bid that keeps its place for long would earn. My first pull kept one leg per placement and matched 114 fills; the numbers above are the corrected rerun.
 
-Post hoc, not pre-registered (`churn.py`, `cause.py`): a quote in an attempt row is a new placement intent (the planner lists only bids it does not already hold). Of 18,548 consecutive quotes on a token within 5 minutes, 7,036 (38%) name the same price as the one before, and 25% more move one tick. For 5,094 of them (27% of all) the earlier bid has a recorded cancel: `quote_replaced` 2,736, `quote_session_stopped` 1,338, `quote_stale` 963, `quote_facts_blocked` 57. About 1,940 more follow an intent with no recorded resting order (no status 1,511, `authorize_denied` 381), so they are not known re-placements. The status is recorded per attempt, so on a two-leg attempt it may describe the other leg. Over 8 hours of all decisions (6,395 rows, one row per changed plan) `price_velocity_pause` is the most common decision (22%), ahead of `spread_too_wide` (14%). The quote session also cancels and re-places any bid older than 5 minutes (`QUOTE_SESSION_DEFAULTS.orderRefreshMs`). A re-placed bid goes to the back of the queue at its price. Whether queue place is worth money is T19's question.
+Post hoc, not pre-registered (`churn.py`, `cause.py`): a quote in an attempt row is a new placement intent (the planner lists only bids it does not already hold). Of 18,548 consecutive quotes on a token within 5 minutes, 7,036 (38%) name the same price as the one before, and 25% more move one tick. For 5,094 of them (27% of all) the earlier bid has a recorded cancel: `quote_replaced` 2,736, `quote_session_stopped` 1,338, `quote_stale` 963, `quote_facts_blocked` 57. 1,939 more follow an intent with no recorded resting order (no status 1,511, `authorize_denied` 381, other errors 47), so they are not known re-placements. The status is recorded per attempt, so on a two-leg attempt it may describe the other leg. Over 8 hours of all decisions (6,395 rows; the quote session writes one row per changed plan, `ONE_ROW_PER_FRAME_PLAN` in `quote-session.ts`) `price_velocity_pause` is the most common decision (22%), ahead of `spread_too_wide` (14%). The quote session also cancels and re-places any bid older than 5 minutes (`QUOTE_SESSION_DEFAULTS.orderRefreshMs`). A re-placed bid goes to the back of the queue at its price. Whether queue place is worth money is T19's question.
 
 ## What this means
 
 1. No existing-config withhold rule is worth a paper arm on this evidence. That is a chooser result, not a verdict on any preset: the replay cannot model how a dropped fill changes later quotes, and revision 40's own rule (T1) is neither supported nor refuted.
-2. Our fills read 1.2 to 1.6 c a share worse at 5 minutes than other sell pressure in the same market within 10 minutes (T17, mixed by its rule). Most of the loss sits inside the market and the minute, not in which markets we quote (T14).
+2. Which markets we quote does not explain it (T14). In the same market and minute, other sell pressure reads −0.05 c a share against our −1.64 c (T17 control A); mixed by its rule, because the older half's gap (−0.92 c) misses the −1.0 line.
 3. Why the bad prints reach us is a hypothesis, not a tested mechanism. Queue place and a stale quote are candidates. The T16 calibration check failed, and whole-second tape features known before the fill do not separate our fills (T10, T12, T18).
 4. Moving the bid 1 to 12 ticks back read worse at 5 minutes (T9, T20), and the pre-start window is not a way out (T16).
 5. The model maker does not show a way out at the fill: its bids take the same sign of 5-minute markout share-weighted, and its settled result on these markets is positive only in the older half, with |t| under 2 (T21).
-6. Production re-quotes a token a median 8.6 s after its last quote, and 27% of re-quotes re-place the same price after a recorded cancel, so a bid rarely keeps a queue place. Within the ages we have, age at the fill does not separate good fills from bad (T22).
+6. Production re-quotes a token a median 8.6 s after its last quote, and 27% of re-quotes re-place the same price after a recorded cancel, so a bid seldom rests for minutes (median age at a fill: 22 s). Within the ages we have, age at the fill does not separate good fills from bad (T22).
 7. Next measurement: join real fills to the sub-second book before the fill (depth at our level, our place in it), which the tape cannot show. [spike.5020](https://poly.cognidao.org/work/items/spike.5020) owns it.
 
 ## Limits
@@ -122,8 +122,9 @@ Post hoc, not pre-registered (`churn.py`, `cause.py`): a quote in an attempt row
 - In-sample: these 13 days were read earlier for markouts and classes; the halves are not a fresh holdout. 54 rules and 27 cells were tried.
 - The replay only withholds. It ignores how a dropped fill changes later quotes, and it cannot model a bid closer to the touch than the real one.
 - The tape mark carries bid-ask bounce and whole-second times; it is not the book mid. A markout is not proof of settled profit (quant-proof-checklist rule 8).
-- T15 to T22 were added after earlier output was read (addenda 3 to 6); T15 has no event-clustered t.
+- T15 to T22 were added after earlier output was read (addenda 3 to 6 and 8 to 10); T15 has no event-clustered t.
 - T17's control prints may have filled bids placed better in the queue than any bid of ours could be; 53 of our fills had no control print.
+- Four implementation choices are not in the pre-registration: T9's optimistic arm sizes a kept fill by min(size, traded volume); T13 drops fills more than 5 minutes before the start from both arms; T17 ignores prints outside 0.02 to 0.98; T22 looks back at most 3,600 s for the placement.
 - T22 covers 24 hours of the newer half, matches by token, price and second, and age is confounded with a calm market.
 - T21 is one wallet whose fills are about 100 times our size; its maker and taker split rests on whole-second tape matching.
 - T15 is a print-level average over whoever was filled; it says nothing about any one maker's queue place.
