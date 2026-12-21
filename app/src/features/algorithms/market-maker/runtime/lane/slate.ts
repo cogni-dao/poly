@@ -117,7 +117,9 @@ export function computeMarketMakerSlateDigest(input: {
 			JSON.stringify({
 				counts: input.counts,
 				items: input.items,
-				// Absent keeps the pre-task.1791071176 digest bytes.
+				// No version keeps the old digest bytes. A ranked_universe lane always
+				// names one, so its slate digest changes once at deploy (the slate
+				// digest only; policy_hash and the witness hash do not move).
 				...(input.selectorVersion
 					? { selectorVersion: input.selectorVersion }
 					: {}),
