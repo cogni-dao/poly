@@ -1,5 +1,5 @@
 PRE-REGISTRATION T23 — queue place on live books, a fresh multi-day sample
-Written 2026-12-21 21:00Z, before any capture of this trial exists or was read. Work item spike.5020 (strategy row 1,
+Written 2026-12-21 20:51Z, before any capture of this trial exists or was read. Work item spike.5020 (strategy row 1,
 roadmap row "Measure queue place at the fill first"); author Quant dev. Follows T19 (addendum 7 and its amendments of
 docs/research/maker-real-fill-replay-2026-12-21/PREREGISTRATION.txt, merged in PR #648).
 Guides: poly-algo-experiments (recorded data may choose an experiment, never judge a preset), quant-proof-checklist
