@@ -3,6 +3,7 @@
 
 /**
  * Links: https://poly.cognidao.org/work/items/task.1791071126,
+ *   https://poly.cognidao.org/work/items/task.1791071191,
  *   https://poly.cognidao.org/knowledge/poly-algorithm-contract
  */
 
@@ -33,7 +34,7 @@ describe("maker preset library (task.1791071126)", () => {
 		);
 	});
 
-	it("ships the ten presets with unique names and complete registration text", () => {
+	it("ships the twelve presets with unique names and complete registration text", () => {
 		expect(MARKET_MAKER_PRESETS.map((preset) => preset.id)).toEqual([
 			"R",
 			"I5",
@@ -45,8 +46,10 @@ describe("maker preset library (task.1791071126)", () => {
 			"L5",
 			"T0",
 			"T5",
+			"Q1",
+			"H99",
 		]);
-		expect(new Set(MARKET_MAKER_PRESETS.map((p) => p.name)).size).toBe(10);
+		expect(new Set(MARKET_MAKER_PRESETS.map((p) => p.name)).size).toBe(12);
 		for (const preset of MARKET_MAKER_PRESETS) {
 			expect(preset.hypothesis.length).toBeGreaterThan(10);
 			expect(preset.falsifier.length).toBeGreaterThan(10);
@@ -75,6 +78,8 @@ describe("maker preset library (task.1791071126)", () => {
 			L5: ["inventoryCapShares", 50],
 			T0: ["takerHedgeBandShares", 0],
 			T5: ["takerHedgeBandShares", 5],
+			Q1: ["requoteTicks", 1],
+			H99: ["maxHedgePairSum", 0.99],
 		};
 		const reference = MARKET_MAKER_REFERENCE_CONFIG as unknown as Record<
 			string,
