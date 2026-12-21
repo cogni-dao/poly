@@ -9,14 +9,16 @@ while True:
     if cur:q["cursor"]=cur
     for i in range(5):
         try:
-            with urllib.request.urlopen(urllib.request.Request("https://poly.cognidao.org/api/v1/poly/account/recent-attempts?"+urllib.parse.urlencode(q),headers={"Authorization":"Bearer "+K}),timeout=90) as r: d=json.load(r);break
+            with urllib.request.urlopen(urllib.request.Request("https://poly.cognidao.org/api/v1/poly/account/recent-attempts?"+urllib.parse.urlencode(q),headers={"Authorization":"Bearer "+K,"User-Agent":"curl/8 research","Accept":"application/json"}),timeout=90) as r: d=json.load(r);break
         except Exception as e:
             err=e;time.sleep(2+3*i)
     else: raise err
     for x in d["attempts"]:
         if x["decision"]["outcome"]!="placed": continue
         it=x["intended"];ex=x.get("executed") or {}
-        rows.append({"t":x["decided_at"],"token":it.get("token_id"),"price":it.get("limit_price"),"fills":ex.get("fill_count"),"status":ex.get("status"),"end":ex.get("terminal_reason")})
+        qs=it.get("quotes") or [{"token_id":it.get("token_id"),"limit_price":it.get("limit_price")}]
+        for q in qs:
+            rows.append({"t":x["decided_at"],"token":q.get("token_id"),"price":q.get("limit_price"),"fills":ex.get("fill_count"),"status":ex.get("status"),"end":ex.get("terminal_reason"),"nq":len(qs)})
     pages+=1;cur=d.get("next_cursor")
     if pages%10==0: print("pages",pages,"rows",len(rows),d["attempts"][-1]["decided_at"] if d["attempts"] else None,flush=True)
     if not cur or not d["attempts"] or pages>400: break
