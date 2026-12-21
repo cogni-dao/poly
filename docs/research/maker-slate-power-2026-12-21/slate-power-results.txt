@@ -1,0 +1,19 @@
+PRODUCTION RATES (cap-10 week, frozen 236 markets): markets 236 events 183 (1.29 markets/event) days 6.83 -> 34.6 markets/day, 26.8 events/day; fills 1260 = 5.3 fills/market, 185 fills/day
+per-market net: mean -0.182 sd 4.957; per-event net: mean -0.235 sd 5.544 (cluster-robust sd per market ~ 4.882)
+BINDING PROXIES (from real fills; counterfactual ignores path change; 'bound' = at least one R fill the preset would have refused):
+  U2 maxUnhedgedCostUsd 20->2: markets bound 193 of 236 (82%), fills bound 613; of which markets whose FIRST fill priced >0.40: 151 (64%)
+  H99 maxHedgePairSum 1.01->0.99: markets bound 87 (37%), hedge fills bound 216
+  F60 filledLegPauseMs 30000->60000: markets bound 31 (13%), same-leg fills 30-60 s after the previous one: 64
+  V2 velocityPauseCents 3->2: markets with a 5 s taker-print range of 2-3 c while the maker was active (upper-bound proxy; prints exceed book mids): 104 of 236 (44%)
+  Q1 requoteTicks 2->1: markets with any 5 s print range >= 1 c (proxy): 157 of 236 (67%); true binding = held-vs-replaced orders, measured on the arm
+SAMPLE SIZE: unit sd 4.957; slate comparisons N=5 -> t threshold max(2, 2.326) = 2.326; power 80% (z_b 0.84)
+  n* = ((t + 0.84) * sd_diff / r_min)^2 markets per arm, same markets as R (paired)
+    independent arms (rho 0): sd_diff=sqrt2*sd   r_min 0.5 -> n*  1971 markets; days at production rate 34.6/day =  57.0; at paper rate 0.29/day =   6797
+    independent arms (rho 0): sd_diff=sqrt2*sd   r_min 1.0 -> n*   493 markets; days at production rate 34.6/day =  14.3; at paper rate 0.29/day =   1699
+    independent arms (rho 0): sd_diff=sqrt2*sd   r_min 1.5 -> n*   219 markets; days at production rate 34.6/day =   6.3; at paper rate 0.29/day =    755
+    paired rho 0.5: sd_diff=sd                   r_min 0.5 -> n*   986 markets; days at production rate 34.6/day =  28.5; at paper rate 0.29/day =   3398
+    paired rho 0.5: sd_diff=sd                   r_min 1.0 -> n*   246 markets; days at production rate 34.6/day =   7.1; at paper rate 0.29/day =    850
+    paired rho 0.5: sd_diff=sd                   r_min 1.5 -> n*   110 markets; days at production rate 34.6/day =   3.2; at paper rate 0.29/day =    378
+    paired rho 0.8: sd_diff=sd*sqrt(0.4)         r_min 0.5 -> n*   394 markets; days at production rate 34.6/day =  11.4; at paper rate 0.29/day =   1359
+    paired rho 0.8: sd_diff=sd*sqrt(0.4)         r_min 1.0 -> n*    99 markets; days at production rate 34.6/day =   2.9; at paper rate 0.29/day =    340
+    paired rho 0.8: sd_diff=sd*sqrt(0.4)         r_min 1.5 -> n*    44 markets; days at production rate 34.6/day =   1.3; at paper rate 0.29/day =    151
