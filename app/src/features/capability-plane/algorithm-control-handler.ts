@@ -335,7 +335,8 @@ const applyAlgorithmCommand = async (
             and ${enrolledPaperGrantMatches}
             and g.expires_at = e.stop_at and g.expires_at > now() and g.per_order_usdc_cap <= 8
             and g.daily_usdc_cap <= 10000 and g.scopes @> ARRAY['poly:trade:buy','poly:trade:sell']::text[]) as valid_authority
-      from poly_paper_experiments e where e.billing_account_id=${accountId} limit 1`,
+      from poly_paper_experiments e where e.billing_account_id=${accountId}
+        and not (e.retired_at is not null and e.assignment_id is null and e.reserved_action_key is null) limit 1`,
 	);
 	const experiment = (
 		experiments as unknown as Array<{
@@ -553,6 +554,68 @@ const applyAlgorithmCommand = async (
 	}
 
 	if (input.action === "disable") {
+		if (input.retire && input.expected_revision === 0) {
+			// bug.5247, use-account-controls: an owner de-enrolls an enrollment that
+			// never ran once its deadline has passed. The row stays, retired; the
+			// grant stops expiring; readers then treat the account as ordinary.
+			const denied: AlgorithmWriteResult = {
+				status: "conflict",
+				code: "paper_experiment_retirement_denied",
+				message: "Owner enrollment is unavailable for de-enrollment",
+			};
+			if (
+				!experiment ||
+				context.systemStop ||
+				principalId !== experiment.owner_user_id ||
+				experiment.environment !== environment ||
+				experiment.retired_at !== null ||
+				experiment.assignment_id !== null ||
+				experiment.reserved_action_key !== null ||
+				new Date(experiment.stop_at).getTime() > Date.now()
+			)
+				return denied;
+			const ran = await tx.execute(sql`select
+                exists (select 1 from poly_algorithm_controls where billing_account_id=${accountId}) as has_control,
+                exists (select 1 from poly_algorithm_commands where billing_account_id=${accountId}) as has_command,
+                exists (select 1 from poly_copy_trade_fills where billing_account_id=${accountId} and mode='paper') as has_fill,
+                exists (select 1 from poly_paper_experiments e join poly_wallet_grants g on g.id=e.grant_id and g.billing_account_id=e.billing_account_id
+                  where e.billing_account_id=${accountId} and g.revoked_at is null) as grant_live`);
+			const facts = (
+				ran as unknown as Array<{
+					has_control: boolean;
+					has_command: boolean;
+					has_fill: boolean;
+					grant_live: boolean;
+				}>
+			)[0];
+			if (
+				!facts ||
+				facts.has_control ||
+				facts.has_command ||
+				facts.has_fill ||
+				!facts.grant_live
+			)
+				return denied;
+			const retired = await tx.execute(
+				sql`update poly_paper_experiments set retired_at=now() where billing_account_id=${accountId} and environment=${environment} and owner_user_id=${principalId} and retired_at is null and assignment_id is null and reserved_action_key is null and stop_at <= now() returning grant_id`,
+			);
+			const enrollGrantId = (
+				retired as unknown as Array<{ grant_id: string }>
+			)[0]?.grant_id;
+			const freed = enrollGrantId
+				? await tx.execute(
+						sql`update poly_wallet_grants set expires_at=null where id=${enrollGrantId} and billing_account_id=${accountId} and revoked_at is null returning id`,
+					)
+				: [];
+			// Throw, not return: a partial write must roll back with the transaction.
+			if (retired.length !== 1 || freed.length !== 1)
+				throw new Error("paper_experiment_deenroll_incomplete");
+			const result: WriteOutput = { revision: 0, status: "accepted" };
+			await tx.execute(
+				sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, deenrolled: true })}::jsonb)`,
+			);
+			return { status: "ok", data: result };
+		}
 		if (input.retire) {
 			if (
 				!experiment ||
