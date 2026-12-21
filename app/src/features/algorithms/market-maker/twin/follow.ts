@@ -118,7 +118,10 @@ export function planTwinFollow(input: {
 		return { kind: "none", reason: "source_revision_backwards" };
 	if (!twin) return { kind: "none", reason: "twin_control_missing" };
 
-	const policy = configurePolicyOf(source.effectiveConfig, twin.effectiveConfig);
+	const policy = configurePolicyOf(
+		source.effectiveConfig,
+		twin.effectiveConfig,
+	);
 	const resume = startedByFollower(input.lastTwinCommand);
 	const r = twin.revision;
 	const same =

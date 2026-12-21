@@ -10,9 +10,9 @@ import type {
 import type { LedgerMode, LedgerRow, OrderLedger } from "@/features/trading";
 import {
 	extractVenueFillRole,
-	ownTradesInput,
 	finalCancellationObservation,
 	isFillAccountingPendingError,
+	ownTradesInput,
 	PAPER_SIMULATOR_LOST_REASON,
 	paperSavedFillTerminal,
 	tradeHistoryZeroObservation,
@@ -101,9 +101,14 @@ export async function recoverMakerOrders(deps: {
 		deps.report(fields);
 	};
 	try {
-		return await recoverPage(deps, report, () => unresolved, (rows) => {
-			rowCount = rows;
-		});
+		return await recoverPage(
+			deps,
+			report,
+			() => unresolved,
+			(rows) => {
+				rowCount = rows;
+			},
+		);
 	} catch (err) {
 		// A thrown pass still ends in exactly one terminal event.
 		report({
@@ -302,10 +307,9 @@ async function recoverPage(
 						let readError: string | undefined;
 						const result = await deps.read(row.order_id).catch((err) => {
 							pendingFillAccounting = isFillAccountingPendingError(err);
-							readError = (err instanceof Error ? err.message : String(err)).slice(
-								0,
-								160,
-							);
+							readError = (
+								err instanceof Error ? err.message : String(err)
+							).slice(0, 160);
 							return null;
 						});
 						if (
