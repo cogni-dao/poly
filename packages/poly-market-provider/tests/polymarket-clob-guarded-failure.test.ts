@@ -117,7 +117,7 @@ async function place(
 	intent: OrderIntent = INTENT,
 ) {
 	const { adapter, calls, metrics } = makeAdapter(fetchImpl);
-	// Seed a cached tick: a venue tick text must not drop it (bug.5129 stays out).
+	// Placement caches the tick; a venue tick text must not drop it (bug.5129 stays out).
 	const cache = (adapter as unknown as { metaCache: Map<string, unknown> })
 		.metaCache;
 	const err = await adapter.placeOrder(intent).then(
