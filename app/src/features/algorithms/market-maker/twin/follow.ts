@@ -9,8 +9,11 @@
  * Scope: Pure. The job reads the stamp and the twin, calls this, and runs the commands through
  *   `executeAccountWrite` as `node-ai`.
  * Invariants:
- *   - FOLLOW_THE_WHOLE_POLICY: the twin gets the source's whole control policy (`market`,
- *     `config`, `maxMarkets`, `risk`), compared by canonical hash.
+ *   - FOLLOW_SELECTOR_AND_ALGORITHM: the twin gets the source's `market`, `config` and `maxMarkets`,
+ *     compared by canonical hash. `risk` is the assignment guard's and stays the twin owner's:
+ *     a configure carries the twin's own current `risk` (the source's only when the twin has
+ *     none readable), so a risk-only difference writes nothing and the guard is never asked to
+ *     take the source's cap (bug.5244).
  *   - KEEP_THE_OWNERS_CHOICE: an enabled twin is disabled, configured and enabled again; a
  *     disabled twin is written only to finish a cycle this follower started: its latest command is a
  *     follower `disable` or `configure`. A twin the owner disabled, or never configured, gets no
@@ -26,7 +29,7 @@
 import type { TwinState, TwinStateReason } from "./skew";
 import {
 	type MakerVersionState,
-	makerPolicyHash,
+	makerFollowedPolicyHash,
 	type Sha256Text,
 } from "./version-key";
 
@@ -85,6 +88,15 @@ function startedByFollower(last: TwinLastCommand | null): boolean {
 	);
 }
 
+/** The source's followed fields with the twin's own `risk`; the source's only when the twin has none. */
+function configurePolicyOf(
+	source: Readonly<Record<string, unknown>>,
+	twin: Readonly<Record<string, unknown>> | null,
+): Readonly<Record<string, unknown>> {
+	const risk = twin?.risk;
+	return risk === undefined || risk === null ? source : { ...source, risk };
+}
+
 export function planTwinFollow(input: {
 	readonly source: {
 		readonly revision: number;
@@ -106,11 +118,12 @@ export function planTwinFollow(input: {
 		return { kind: "none", reason: "source_revision_backwards" };
 	if (!twin) return { kind: "none", reason: "twin_control_missing" };
 
-	const policy = source.effectiveConfig;
+	const policy = configurePolicyOf(source.effectiveConfig, twin.effectiveConfig);
 	const resume = startedByFollower(input.lastTwinCommand);
 	const r = twin.revision;
 	const same =
-		makerPolicyHash(twin.effectiveConfig) === makerPolicyHash(policy);
+		makerFollowedPolicyHash(twin.effectiveConfig) ===
+		makerFollowedPolicyHash(source.effectiveConfig);
 
 	if (same) {
 		if (twin.desiredEnabled === false && !resume)
