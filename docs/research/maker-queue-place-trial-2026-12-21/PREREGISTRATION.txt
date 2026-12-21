@@ -1,0 +1,79 @@
+PRE-REGISTRATION T23 — queue place on live books, a fresh multi-day sample
+Written 2026-12-21 21:00Z, before any capture of this trial exists or was read. Work item spike.5020 (strategy row 1,
+roadmap row "Measure queue place at the fill first"); author Quant dev. Follows T19 (addendum 7 and its amendments of
+docs/research/maker-real-fill-replay-2026-12-21/PREREGISTRATION.txt, merged in PR #648).
+Guides: poly-algo-experiments (recorded data may choose an experiment, never judge a preset), quant-proof-checklist
+(pre-register, count every trial, one read), market-making-roadmap (Algorithm row), poly-quant-analyst.
+
+Question. Does the place of a resting bid in the queue at its price change the 60 s book-mid markout of its fills by
+1.0 c a share or more? T19 read once on eight games of one evening and did not show it: front against back-of-queue bound B
++0.73 c a share at 60 s by event (t +1.75, 7 events); front against bound M 0.00 c. Those eight captures are in-sample now
+and are never read again as a test. This trial is a new sample, a new read.
+
+Data. Whole-game captures of the raw market channel (book, price_change, last_trade_price, venue ms timestamps) made with
+scripts/quant/capture-game.mjs (--markets 4, --max-hours 5, --max-mb 800; sha256 prefix 87030ce3770d9d8b, git a8d54351f),
+scheduled by scripts/schedule_captures.py of this directory (sha256 prefix 38580e0d2ef5e8bf) by one fixed rule:
+  - event slug begins nba-, nhl-, nfl-, cbb-, cwbb-, cs2- or dota2- (the sports production traded most in the last 4 days:
+    cs2 185, nba 156, cbb 129, dota2 34, cwbb 31, nfl 26, nhl 13 of 864 trades);
+  - the event's moneyline market has volume24hr of 10,000 USDC or more when the game is first seen inside the horizon;
+  - gameStartTime is more than 10 minutes and at most 9 hours ahead of that look (refreshed every 30 minutes);
+  - one capture per event, started 10 minutes before the scheduled start; no capture is scheduled after the look at
+    2026-12-23 15:00Z.
+  The first look (2026-12-21 20:50Z, dry run) lists 16 games: cbb-utahst-geows, cbb-buck-hofst, nba-phi-cha, nba-nyk-cle,
+  nba-sac-orl, nba-por-bkn, nba-chi-mia, nba-phx-min, nba-mem-nop, nba-mil-sas, nba-ind-lal, nba-den-lac, nfl-ne-kc,
+  nhl-stl-fla, nhl-cbj-phi, nhl-car-las. Later looks add games by the same rule; the list as launched is the scheduler's
+  state file and log, kept with the results.
+  A capture QUALIFIES when its log footer says reason=game_ended, it was started before the scheduled game start, and its
+  footer counts gaps are 3 or fewer. Anything else (max_size, max_hours, a missed start, a crashed process) is listed and
+  excluded; no capture is dropped for its result. Games the rule did not select are not recorded and not read.
+
+Method (frozen, not changed after this text). scripts/queuesim.py of docs/research/maker-real-fill-replay-2026-12-21
+(sha256 prefix 5977414508eee3aa62a3) run unchanged on the qualifying captures: per leg one resting bid per arm at a time,
+entry on a 30 s grid on a book event when the best bid p is in [0.05, 0.95] and the spread is 0.05 or less, join the best
+bid at p, rest 60 s; sell pressure below p fills every arm; at p arm F is filled by the first sell pressure, B by the
+trade that exceeds the displayed size at entry reduced only by trades at p (nobody ahead cancels), M as B with the queue
+capped by the displayed size, MC as M with a book-aware cancel. Score per fill: leg book mid 60 s and 300 s after the fill
+minus p, c a share (mid only when both sides exist and the spread is 0.10 or less). One value per event (game): the mean
+over its fills of an arm; the paired difference F - B (and F - M, MC - M) per event over events where both arms filled;
+event-clustered t of that difference. One read.
+
+Sample size. From T19, the per-event F - B difference had sd 1.10 c (0.73 c x sqrt(7) / 1.75). To read t of 2 or more at a
+true 0.73 c with 80% power takes about ((2.0 + 0.84) x 1.10 / 0.73)^2 = 18 events; with the sd at the upper 80% bound
+of 7 events (1.82 c) it takes about 50. The trial needs 30 qualifying events with at least one F and one B fill each
+(minimum detectable 0.57 c at sd 1.10, 0.94 c at sd 1.82, 80% power). At about 16 qualifying games tonight and 15-25 a day
+after, with 7 of 8 games filling in T19, about 2.2 game-days reach 30; the sample window is every game the rule schedules
+from 2026-12-21 21:00Z to the look at 2026-12-23 15:00Z (about 50 expected).
+
+Read time (the one read). 2026-12-24 06:00Z, on every qualifying capture that has ended by then. If fewer than 30 events
+have both an F and a B fill, the read is not taken; it moves by 24 hours, at most twice (to 2026-12-26 06:00Z), the
+scheduler's stop moving by the same amount; if 30 is still not reached the result is "underpowered, descriptive". No look
+at outcomes earlier than the read time: capture files, logs and the state file may be listed (names, sizes, footers) but
+queuesim.py, calibmark.py or any markout is not run on them before then.
+
+Reading rule, fixed now.
+  1. Queue place matters (shown) when ALL hold: F - B at 60 s is +1.0 c or more with event-clustered t of 2 or more over
+     30 or more events; and F - M at 60 s is +0.5 c or more. The +0.5 c on M was set after T19 showed 0.00 on M; it is a
+     stated floor, not a blind prediction.
+  2. F - B meets rule 1 but F - M is under +0.5 c: "bound-dependent, not shown".
+  3. 30 or more events and the upper end of the 80% interval of F - B (mean + 1.28 x its standard error) is under +1.0 c:
+     "queue place is not worth 1.0 c a share at 60 s on these books".
+  4. Anything else: not shown.
+  5. The book-aware cancel is worth a build only if MC - M at 60 s is +1.0 c or more with t of 2 or more and MC keeps at
+     least 30% of M's fills. An arm is a candidate for a hosted arm only when its mean markout is 0 or more at both 60 s
+     and 300 s on 30 or more fills over 10 or more events.
+  Trial count: one primary test (F - B at 60 s). F - M, MC - M, fill rates, the 300 s markouts, and splits by sport
+  (nba, nhl, other) are reported and carry no test.
+  Calibration. scripts/calibmark.py (sha256 prefix 4c0973e89a725062) joins production's real maker BUY fills in the captured legs
+  (public Data API /v2/activity, wallet 0x41a7...f296) to the book 1 s before the fill second and scores each with the
+  same 60 s and 300 s book-mid markout. Reported whatever the count. A statement about OUR place in the queue is allowed only
+  with 30 or more production fills in captured legs, and then only as where their mean 60 s markout sits against the F, M and
+  B arm means. With fewer, the arms are not tied to production and the result describes the simulated bounds only. (T19: one
+  production fill; production placed 10,510 orders for 358 fills in 24 h before its config tightened, so the count may stay
+  low.)
+
+Limits, stated before the read. Simulated bids do not move the book and enter only when a book event arrives for the leg;
+B and M are bounds on queue place, not our place; capture receive latency is ignored; the games are chosen by 24 h
+moneyline volume and the three biggest sports are US basketball, hockey and football, so a result may not carry to esports
+or thin markets; two to three evenings give at most about 50 clusters; a markout is not settled profit (quant-proof-checklist
+step 8, maker-loss-markout-horizon); production's config changes between samples are not modelled. Failure of the scheduler
+or a capture process loses games, never selects them; the loss is listed.
