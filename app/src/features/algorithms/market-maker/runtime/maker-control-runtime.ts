@@ -211,6 +211,9 @@ export function startMakerControlRuntime(deps: {
 						changedAt: latest.snapshot.changedAt,
 						counts: latest.snapshot.counts,
 						items: latest.snapshot.items,
+						...(latest.snapshot.selectorVersion
+							? { selectorVersion: latest.snapshot.selectorVersion }
+							: {}),
 					},
 				},
 			),

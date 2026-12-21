@@ -10,7 +10,10 @@
  *   - RULES_ARE_DIGESTED — `rules/` stays flat; each consuming family's
  *     planner digest covers its files by name (market-maker:
  *     `runtime/planner-digest.ts`).
- *   - ONE_VERSION_PER_BUILD — `MARKET_RANKER_VERSION` names the only version.
+ *   - FROZEN_VERSIONS — `versions.ts` (outside the digested `rules/`) holds
+ *     every shipped version; an account names one in `market.version`
+ *     (task.1791071176). `MARKET_RANKER_VERSION` is the rule file's own id,
+ *     equal to `MARKET_RANKER_ABSENT_VERSION`.
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/market-selector-contract
  * @public
@@ -34,3 +37,10 @@ export {
 	rankMarkets,
 	scoreMarket,
 } from "./rules/rank-markets";
+export {
+	MARKET_RANKER_ABSENT_VERSION,
+	MARKET_RANKER_VERSIONS,
+	type MarketRankerVersion,
+	rankMarketsAtVersion,
+	resolveMarketRankerVersion,
+} from "./versions";

@@ -48,6 +48,7 @@ import {
 	type MarketMakerBookUpdate,
 	type MarketMakerGameMarket,
 	type MarketMakerSessionHoldings,
+	buildMarketMakerSlateSnapshot,
 	marketMakerAssignment,
 	marketMakerSlateSize,
 	planMarketMakerSlate,
@@ -3343,6 +3344,7 @@ function allSportsHarness(opts: {
 	readonly liveSlots?: number;
 	readonly lookaheadMs?: number;
 	readonly visibleIds?: Set<string> | null;
+	readonly version?: string;
 }) {
 	const clock = { ms: (opts.nowMs ?? BASE_NOW) + (opts.startOffsetMs ?? 0) };
 	const timers: Array<() => void> = [];
@@ -3403,6 +3405,7 @@ function allSportsHarness(opts: {
 				liveSlots,
 				paperSlots: 0,
 				...(opts.sports !== undefined ? { sports: opts.sports } : {}),
+				...(opts.version !== undefined ? { version: opts.version } : {}),
 			},
 			maxMarkets: liveSlots,
 			config: {
@@ -4615,6 +4618,96 @@ describe("prepare() start-time horizon ordering (bug.5145)", () => {
 			chosen: [expect.objectContaining({ condition_id: "0xalready-live-atp" })],
 		});
 		await h.lane.stop();
+	});
+});
+
+describe("per-account market-ranker version (task.1791071176)", () => {
+	const PROD_NOW = Date.parse("2026-12-15T10:00:30Z");
+	const NINE_HOURS_MS = 9 * 3_600_000;
+	const markets = [
+		{
+			conditionId: "0xalready-live-atp",
+			eventSlug: "nfl-live-2026-12-15",
+			sportTag: "nfl",
+			startMs: PROD_NOW - 60_000,
+			period: "S1",
+			volumeUsd: 5_000,
+		},
+		{
+			conditionId: "0xwave-soccer",
+			eventSlug: "epl-wave-2026-12-15",
+			sportTag: "soccer",
+			sportsMarketType: "moneyline",
+			startMs: PROD_NOW + 10 * 60_000,
+			period: "NS",
+			volumeUsd: 5_000,
+		},
+	];
+
+	it("absent version stamps the absent pin on both rank lines", async () => {
+		const h = allSportsHarness({
+			nowMs: PROD_NOW,
+			observationSlots: 1,
+			liveSlots: 1,
+			lookaheadMs: NINE_HOURS_MS,
+			markets,
+		});
+		await h.prepare();
+		const rank = h.lines.filter((l) => l.event === "poly.market_maker.rank");
+		expect(rank.length).toBeGreaterThan(0);
+		for (const line of rank)
+			expect(line.selector_version).toBe("market-ranker/v1.2");
+		await h.lane.stop();
+	});
+
+	it("a named version drives the account's ranks and every rank line names it", async () => {
+		const h = allSportsHarness({
+			nowMs: PROD_NOW,
+			observationSlots: 1,
+			liveSlots: 1,
+			lookaheadMs: NINE_HOURS_MS,
+			markets,
+			version: "market-ranker/v1.1",
+		});
+		await h.prepare();
+		const rank = h.lines.filter((l) => l.event === "poly.market_maker.rank");
+		expect(rank.length).toBeGreaterThan(0);
+		for (const line of rank)
+			expect(line.selector_version).toBe("market-ranker/v1.1");
+		const live = rank.filter((l) => l.ranker_version !== undefined);
+		expect(live.length).toBeGreaterThan(0);
+		for (const line of live)
+			expect(line.ranker_version).toBe("market-ranker/v1.1");
+		await h.lane.stop();
+	});
+
+	it("an unknown version is refused at lane start", () => {
+		expect(() =>
+			allSportsHarness({
+				nowMs: PROD_NOW,
+				markets,
+				version: "market-ranker/v9",
+			}),
+		).toThrow("unknown market-ranker version");
+	});
+
+	it("the slate names its version; absent keeps the pre-change digest", () => {
+		const input = {
+			nowMs: PROD_NOW,
+			candidatesCount: 0,
+			rankedIds: [],
+			marketsById: new Map(),
+			preparedIds: new Set<string>(),
+			activeIds: new Set<string>(),
+		};
+		const absent = buildMarketMakerSlateSnapshot(input);
+		const named = buildMarketMakerSlateSnapshot({
+			...input,
+			selectorVersion: "market-ranker/v1.1",
+		});
+		expect(absent).not.toHaveProperty("selectorVersion");
+		expect(named.selectorVersion).toBe("market-ranker/v1.1");
+		expect(named.digest).not.toBe(absent.digest);
 	});
 });
 

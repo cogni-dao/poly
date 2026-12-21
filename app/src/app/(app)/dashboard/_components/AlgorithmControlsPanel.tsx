@@ -767,6 +767,11 @@ function MakerPolicyEditor({
 						policy.market.sports !== undefined
 							? { sports: policy.market.sports }
 							: {}),
+						// Nor the selector version: a save must not reset a named arm.
+						...(policy.market.kind === "ranked_universe" &&
+						policy.market.version !== undefined
+							? { version: policy.market.version }
+							: {}),
 					}
 				: marketKind === "condition"
 					? { kind: "condition", conditionId: conditionId.trim() }

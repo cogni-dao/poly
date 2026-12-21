@@ -13,6 +13,7 @@ import {
 import { sql } from "drizzle-orm";
 import type { z } from "zod";
 import { algorithmIdForSizingKind, hashCanonical } from "@/features/algorithms";
+import { resolveMarketRankerVersion } from "@/features/algorithms/selectors";
 import { slotCapacityUsd } from "@/features/assignment-guards/limits";
 import { enrolledPaperGrantMatches } from "@/features/paper-accounts/server/experiment-grant";
 import type { CopySetupReadBinding } from "@/features/wallet-analysis/server/copy-setup-read";
@@ -463,6 +464,16 @@ const applyAlgorithmCommand = async (
 				code: "open_cost_below_market_cap",
 				message:
 					"maxOpenCostUsd divided by the live slots is below marketCapUsd; raise maxOpenCostUsd or lower marketCapUsd",
+			};
+		// task.1791071176: name only a market-ranker version this build ships.
+		if (
+			input.config.market.kind === "ranked_universe" &&
+			!resolveMarketRankerVersion(input.config.market.version)
+		)
+			return {
+				status: "conflict",
+				code: "config_invalid",
+				message: "Unknown market selector version",
 			};
 		if (input.expected_revision === 0) {
 			if (control)
