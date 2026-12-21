@@ -169,3 +169,23 @@ catches overshoot that comes back.
       or under 20 events in either half cannot pass.
   Limit, as T9: only moments within 120 s of a real fill are seen, and queue place at the deep price is ignored.
   N after T20: 54 withhold rules, 27 scan cells, 3 decompositions, T19 pending.
+
+ADDENDUM 9 — written 2026-12-21 18:55Z, after T20 was read (6 deep-distance trials fail) and before any
+T21 data was pulled. T19's read is still pending.
+New data. The strategy row's model maker, wallet 0x2005d16a84ceefa912d4e380cd32e7ff827875ea (hub atom
+rn1-maker-audit): its fills in the same 383 conditions, public Data API /v2/activity filtered by condition
+(scripts/pullrn1.py). A BUY of leg i at q that also appears on the taker tape under its own wallet (same second,
+leg, price) is a taker fill and is dropped; the rest are counted as maker fills. SELL rows are reported, not scored.
+  T21 the model maker on our markets, descriptive. Same scores as ours (mark5, mark30, settle per share and per
+      fill), same halves, event-clustered t, on (a) all its maker BUY fills in the 383 conditions from 10 minutes
+      before our first fill, (b) those within 10 minutes of one of our fills on the same leg.
+      Beside it: its fill price against the tape mark 5 s earlier, and against our fill price on the same leg
+      within 10 minutes (cents; negative = it bought lower).
+  Reading rule, fixed now. Per-fill mark5 in set (b):
+      model at or above 0 in both halves while ours is under -1.0: a maker in the same markets and minutes avoids
+      the loss; the price and timing differences in the table choose the next design input.
+      model under -1.0 in both halves: the 5-minute loss is common to resting bids here, the model's included;
+      its profit then has to come from pairs held to settlement, and row 1's premise needs the settle columns.
+      Anything else: not shown.
+  Limits: one wallet; the maker/taker split rests on tape matching at whole seconds; its size is far larger than
+      ours, so its queue place and ours differ; in-sample to earlier reads of its activity.

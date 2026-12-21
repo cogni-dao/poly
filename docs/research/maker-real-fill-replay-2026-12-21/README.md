@@ -4,7 +4,7 @@
 
 Work item: [task.1791071146](https://poly.cognidao.org/work/items/task.1791071146). Strategy row: [poly-strategy-index](https://poly.cognidao.org/knowledge/poly-strategy-index) row 1. Roadmap table: [market-making-roadmap](https://poly.cognidao.org/knowledge/market-making-roadmap) §Choose the next maker experiment.
 
-This is a chooser, not a verdict ([poly-algo-experiments](https://poly.cognidao.org/knowledge/poly-algo-experiments): recorded data may choose an experiment, it never judges a preset). Nothing here is an edge claim ([quant-proof-checklist](https://poly.cognidao.org/knowledge/quant-proof-checklist)). `PREREGISTRATION.txt` was written before each family's output was read; its eight addenda record what had been seen when each was added.
+This is a chooser, not a verdict ([poly-algo-experiments](https://poly.cognidao.org/knowledge/poly-algo-experiments): recorded data may choose an experiment, it never judges a preset). Nothing here is an edge claim ([quant-proof-checklist](https://poly.cognidao.org/knowledge/quant-proof-checklist)). `PREREGISTRATION.txt` was written before each family's output was read; its nine addenda record what had been seen when each was added.
 
 ## Data
 
@@ -21,7 +21,7 @@ Three scores per kept fill: `settle` = shares × (payout − price); `mark5` and
 
 ## Results
 
-All numbers are in `results.txt`. 54 withhold rules, one 27-cell scan and three descriptive decompositions (T15, T16, T17) were run; no rule or cell passed its chooser. Of the 54, 26 on existing config keys were scored on settlement only (T1–T6), 22 on existing keys were scored on the 5-minute tape markout (T9–T13, T20), and 6 use tape features that are not config keys (T18). T0 is the unfiltered baseline. T15 to T20 were added after earlier output was read; each addendum says what had been seen.
+All numbers are in `results.txt`. 54 withhold rules, one 27-cell scan and four descriptive decompositions (T15, T16, T17, T21) were run; no rule or cell passed its chooser. Of the 54, 26 on existing config keys were scored on settlement only (T1–T6), 22 on existing keys were scored on the 5-minute tape markout (T9–T13, T20), and 6 use tape features that are not config keys (T18). T0 is the unfiltered baseline. T15 to T21 were added after earlier output was read; each addendum says what had been seen.
 
 | Family (trials) | What it changed | Result |
 |---|---|---|
@@ -80,21 +80,35 @@ By the reading rule fixed in addendum 5 this is "mixed": the gap is far from 0 i
 
 T17's C row hinted that fills at a level nobody else trades lose more. T18 rebuilt that from the tape before the fill only (`priorlevel.py`). All six cells fail: prior prints at our level 0, 1–2, 3+ read −1.50, −0.71 and −2.39 c a share; new low, not new low and no prior print read −1.62, −1.32 and −1.73. Every cell is negative in both halves. The hint did not survive.
 
+### The model maker on the same markets (T21, descriptive, added after T20 was read)
+
+RN1's wallet (hub atom [rn1-maker-audit](https://poly.cognidao.org/knowledge/rn1-maker-audit)) traded 190 of our 383 conditions: 3,311 maker buys in our window (1.86M shares, about 560 a fill against our 5), 373 taker buys dropped, no sells (`pullrn1.py`, `rn1.py`).
+
+| Set | fills | mark5, c a share | mark30 | settle | per-fill mark5 by event, FIT (t) | TEST (t) |
+|---|---:|---:|---:|---:|---:|---:|
+| RN1, all maker buys | 3,311 | −0.94 | +1.32 | +1.88 | +1.01 (+1.03) | −0.06 (−0.07) |
+| RN1, within 10 minutes of one of our fills, same leg | 1,142 | −2.63 | +4.37 | +8.51 | −0.04 (−0.04) | −0.25 (−0.26) |
+| Ours, on the conditions RN1 traded | 792 | | | | −0.87 (−1.35) | −4.33 (−4.52) |
+
+By the reading rule of addendum 9 this is "not shown": RN1's per-fill 5-minute markout by event is about 0 in both halves, neither at or above 0 nor under −1.0. Share-weighted it is negative. In USD per event its 5-minute markout is negative in both halves (−216 and −33, |t| under 1.1) and its settled result flips sign: +575 a event in the older half (t +1.26), −205 in the newer (t −0.75). RN1 bought about 1 c under the last print and, where both filled within 10 minutes, at a mean 2.55 c above our price (median 0).
+
 ## What this means
 
 1. No existing-config withhold rule is worth a paper arm on this evidence. That is a chooser result, not a verdict on any preset: the replay cannot model how a dropped fill changes later quotes, and revision 40's own rule (T1) is neither supported nor refuted.
 2. Our fills read 1.2 to 1.6 c a share worse at 5 minutes than other sell pressure in the same market within 10 minutes (T17, mixed by its rule). Most of the loss sits inside the market and the minute, not in which markets we quote (T14).
 3. Why the bad prints reach us is a hypothesis, not a tested mechanism. Queue place and a stale quote are candidates. The T16 calibration check failed, and whole-second tape features known before the fill do not separate our fills (T10, T12, T18).
 4. Moving the bid 1 to 12 ticks back read worse at 5 minutes (T9, T20), and the pre-start window is not a way out (T16).
-5. Next measurement: join real fills to the sub-second book before the fill (depth at our level, our place in it), which the tape cannot show. [spike.5020](https://poly.cognidao.org/work/items/spike.5020) owns it.
+5. The model maker does not show a way out at the fill: its bids take the same sign of 5-minute markout share-weighted, and its settled result on these markets is positive only in the older half, with |t| under 2 (T21).
+6. Next measurement: join real fills to the sub-second book before the fill (depth at our level, our place in it), which the tape cannot show. [spike.5020](https://poly.cognidao.org/work/items/spike.5020) owns it.
 
 ## Limits
 
 - In-sample: these 13 days were read earlier for markouts and classes; the halves are not a fresh holdout. 54 rules and 27 cells were tried.
 - The replay only withholds. It ignores how a dropped fill changes later quotes, and it cannot model a bid closer to the touch than the real one.
 - The tape mark carries bid-ask bounce and whole-second times; it is not the book mid. A markout is not proof of settled profit (quant-proof-checklist rule 8).
-- T15 to T20 were added after earlier output was read (addenda 3 to 6); T15 has no event-clustered t.
+- T15 to T21 were added after earlier output was read (addenda 3 to 6); T15 has no event-clustered t.
 - T17's control prints may have filled bids placed better in the queue than any bid of ours could be; 53 of our fills had no control print.
+- T21 is one wallet whose fills are about 100 times our size; its maker and taker split rests on whole-second tape matching.
 - T15 is a print-level average over whoever was filled; it says nothing about any one maker's queue place.
 - `gameStartTime` is Gamma's scheduled start, not the live transition.
 
@@ -105,5 +119,6 @@ D=$(mktemp -d)   # data lives outside the scripts directory
 python3 -I scripts/pull.py "$D" 12.9 1797877315
 mkdir -p "$D/tapes" && python3 -I scripts/pulltapes.py "$D"
 for s in replay checks replay2 scan allprints byday matched priorlevel deep; do python3 -I scripts/$s.py "$D"; done
+python3 -I scripts/pullrn1.py "$D" && python3 -I scripts/rn1.py "$D"
 mkdir -p "$D/pre" && python3 -I scripts/pullpre.py "$D" && python3 -I scripts/prestart.py "$D"
 ```
