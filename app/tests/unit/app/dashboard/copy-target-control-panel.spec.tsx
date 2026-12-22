@@ -167,10 +167,6 @@ vi.mock("@/components", () => ({
   SelectItem: (_props: { children: ReactNode }) => null,
 }));
 
-vi.mock("@/components/kit/policy/PolicyControls", () => ({
-  PolicyControls: () => <div>Global policy controls</div>,
-}));
-
 vi.mock("@/features/wallet-analysis", () => ({
   WalletQuickJump: () => <div>Wallet quick jump</div>,
 }));
@@ -215,6 +211,7 @@ describe("CopyTargetControlPanel algorithm selector", () => {
     );
 
     expect(screen.getByText("Configured: Position gap")).toBeInTheDocument();
+    expect(screen.queryByText(/Global policy/i)).not.toBeInTheDocument();
     expect(screen.queryByText("Active: Position gap")).not.toBeInTheDocument();
     expect(screen.getByText("build f3e49318")).toBeInTheDocument();
     expect(screen.queryByText(/recommended/i)).not.toBeInTheDocument();
