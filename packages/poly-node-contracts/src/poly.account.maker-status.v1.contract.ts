@@ -49,14 +49,14 @@ export const PolyMakerStatusSourceSchema = z.enum([
 	"account",
 	"algorithm",
 	"mode",
-	"net_pnl",
+	"orders",
 	"decisions",
 ]);
 export type PolyMakerStatusSource = z.infer<typeof PolyMakerStatusSourceSchema>;
 
 export const PolyMakerStatusErrorSchema = z.object({
 	source: PolyMakerStatusSourceSchema,
-	/** `source_failed`, `no_maker_control`, `mode_unavailable`, `no_mode_for_net_pnl`. */
+	/** `source_failed`, `no_maker_control`, `mode_unavailable`, `no_mode`. */
 	code: z.string().min(1).max(60),
 });
 export type PolyMakerStatusError = z.infer<typeof PolyMakerStatusErrorSchema>;
@@ -95,8 +95,18 @@ export const PolyMakerStatusSchema = z
 				id: z.string(),
 				config_hash: z.string().nullable(),
 				/** `no_order_in_window` when `config_hash` is null because no order was placed. */
+				/**
+				 * `orders_in_window`: every order row has the same non-null hash. `no_order_in_window`: no row.
+				 * `unstamped_rows`: some row has no hash. `several_configs`: two or more hashes. Null when the
+				 * orders source failed or mode is null.
+				 */
 				config_hash_basis: z
-					.enum(["lineage", "no_order_in_window", "unavailable"])
+					.enum([
+						"orders_in_window",
+						"no_order_in_window",
+						"unstamped_rows",
+						"several_configs",
+					])
 					.nullable(),
 				control_state: PolyMakerControlStateSchema,
 				control_revision: z.number().int().nullable(),
@@ -118,32 +128,18 @@ export const PolyMakerStatusSchema = z
 		orders: z
 			.object({
 				placed: count,
-				/** Null with a `net_pnl` `activity_unavailable` error when the read has no activity block. */
-				filled: count.nullable(),
 				taker: count,
 				unproven: count,
 				...AsOf,
 			})
 			.nullable(),
-		fills: z
+		net_pnl_read: z
 			.object({
-				count,
-				cost_usdc: z.number(),
-				/** The net-pnl read counts fills of settled markets only; open fills are in `open`. */
-				basis: z.literal("settled_markets"),
-				...AsOf,
-			})
-			.nullable(),
-		open: z
-			.object({ markets: count, cost_usdc: z.number(), ...AsOf })
-			.nullable(),
-		settled: z
-			.object({
-				markets: count,
-				net_pnl_usdc: z.number().nullable(),
-				cost_usdc: z.number(),
-				lookback_complete: z.boolean(),
-				...AsOf,
+				path: z.literal("/api/v1/poly/account/algorithm-net-pnl"),
+				billing_account_id: z.string().uuid(),
+				mode: z.enum(["paper", "live"]),
+				window_start: IsoTimestampSchema,
+				window_end: IsoTimestampSchema,
 			})
 			.nullable(),
 		slate: z
@@ -160,6 +156,9 @@ export const PolyMakerStatusSchema = z
 				top_skip_reasons: z
 					.array(z.object({ reason: z.string().nullable(), n: count }))
 					.max(POLY_MAKER_STATUS_TOP_SKIP_REASONS),
+				/** False when the scan hit its row cap; then only rows from `scanned_since` on were counted. */
+				complete: z.boolean(),
+				scanned_since: IsoTimestampSchema.nullable(),
 				...AsOf,
 			})
 			.nullable(),
@@ -172,9 +171,7 @@ export const PolyMakerStatusSchema = z
 			"algorithm",
 			"quoting_now",
 			"orders",
-			"fills",
-			"open",
-			"settled",
+			"net_pnl_read",
 			"slate",
 			"decisions",
 		] as const;

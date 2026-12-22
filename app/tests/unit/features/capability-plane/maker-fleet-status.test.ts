@@ -16,7 +16,6 @@ import { type ToolContract, toToolSpec } from "@cogni/ai-tools";
 import { polyFleetStatusToolContract } from "@cogni/poly-graphs";
 import {
 	MARKET_MAKER_ALGORITHM_ID,
-	type PolyAccountAlgorithmNetPnlResponse,
 	PolyFleetStatusSchema,
 	type PolyMakerStatus,
 	PolyMakerStatusSchema,
@@ -30,6 +29,7 @@ import {
 	type AccountReadOutcome,
 	type MakerFleetStatusDeps,
 	makerStatusAccountReadHandler,
+	makerStatusExtra,
 	runMakerFleetStatus,
 } from "@/features/capability-plane";
 
@@ -60,92 +60,82 @@ function fakeTx(rows: Rows) {
 	return { tx: tx as unknown as AgentGrantTransaction, execute };
 }
 
-const inventoryRow = (over: Record<string, unknown> = {}) => ({
-	assignmentId: "market-maker:test",
-	algorithmId: MARKET_MAKER_ALGORITHM_ID,
-	desiredEnabled: true,
+const NOW_MS = Date.parse(READ_AT);
+const controlRow = (over: Record<string, unknown> = {}) => ({
+	environment: "test",
+	algorithm_id: MARKET_MAKER_ALGORITHM_ID,
+	desired_enabled: 1,
 	revision: 7,
-	observation: {
-		observedRevision: 7,
-		buildSha: "abc",
-		status: "ENABLED",
-		observedAt: READ_AT,
-		slate: { counts: { candidates: 5, eligible: 5, prepared: 5, active: 4 } },
+	config: {},
+	risk_start: "2026-12-01T00:00:00.000Z",
+	control_updated_at: "2026-12-21T10:00:00.000Z",
+	observed_revision: 7,
+	leader_epoch: 1,
+	build_sha: "abc",
+	planner_digest: null,
+	stop_status: "ENABLED",
+	observed_at: new Date(NOW_MS).toISOString(),
+	slate: {
+		changedAt: READ_AT,
+		counts: { candidates: 5, eligible: 5, prepared: 5, active: 4 },
+		items: [],
 	},
 	...over,
 });
-const copyRow = {
-	assignmentId: "copy-trade:0xabc",
-	algorithmId: "poly.copy-trade.mirror",
-	desiredEnabled: true,
-	revision: 1,
-	observation: null,
-};
 
-const netPnl = (placed: number, hash: string | null) =>
-	({
-		orders: { placed, taker: 0, unproven: 0 },
-		activity: { filled_orders: 0 },
-		settled: {
-			fills: 0,
-			buy_cost_usdc: 0,
-			markets: 0,
-			net_pnl_usdc: null,
-			lookback_complete: true,
-		},
-		open: { markets: 0, cost_usdc: 0 },
-		lineage: { config_hash: hash },
-	}) as unknown as PolyAccountAlgorithmNetPnlResponse;
+const ordersRow = (over: Record<string, unknown> = {}) => ({
+	placed: 0,
+	taker: 0,
+	unproven: 0,
+	hashed: 0,
+	distinct_hashes: 0,
+	config_hash: null,
+	...over,
+});
 
-function handlerWith(opts: {
-	inventory?: unknown[];
-	inventoryError?: Error;
-	netPnl?: () => Promise<PolyAccountAlgorithmNetPnlResponse>;
-}) {
-	return makerStatusAccountReadHandler({
-		environment: "test",
-		inventory: async () => {
-			if (opts.inventoryError) throw opts.inventoryError;
-			return { algorithms: opts.inventory ?? [inventoryRow()] } as never;
-		},
-		readNetPnl: opts.netPnl ?? (async () => netPnl(0, null)),
-	});
-}
+const handler = makerStatusAccountReadHandler({ environment: "test" });
 
 const healthyRows: Rows = {
 	"select now()": [{ t: READ_AT }],
 	"from billing_accounts": [{ one: 1 }],
-	"from poly_algorithm_controls": [{ updated_at: "2026-12-21T10:00:00.000Z" }],
+	"from poly_algorithm_controls": [controlRow()],
 	"from poly_wallet_connections": [{ kind: "paper" }],
+	"from poly_copy_trade_fills": [ordersRow()],
 	"from poly_copy_trade_decisions": [
-		{ outcome: "placed", reason: null, n: 2 },
-		{ outcome: "skipped", reason: "a", n: 9 },
-		{ outcome: "skipped", reason: "b", n: 3 },
+		{ outcome: "placed", reason: null, n: 2, scanned: 14, oldest: null },
+		{ outcome: "skipped", reason: "a", n: 9, scanned: 14, oldest: null },
+		{ outcome: "skipped", reason: "b", n: 3, scanned: 14, oldest: null },
 	],
 };
 
 const query = { billing_account_id: ACCOUNT, window_minutes: 60 };
 
 describe("poly.account.maker-status.v1 handler", () => {
-	it("is false for quoting_now with a healthy slate and zero orders, and ignores copy rows", async () => {
+	it("is false for quoting_now with a healthy slate and zero orders, and carries no net numbers", async () => {
 		const { tx } = fakeTx(healthyRows);
-		const out = await handlerWith({ inventory: [copyRow, inventoryRow()] })(
-			tx,
-			query,
-			ACCOUNT,
-		);
-		expect(out).not.toBeNull();
+		const out = await handler(tx, query, ACCOUNT);
 		const status = PolyMakerStatusSchema.parse(out);
 		expect(status.quoting_now?.value).toBe(false);
-		expect(status.orders?.placed).toBe(0);
-		expect(status.algorithm?.id).toBe(MARKET_MAKER_ALGORITHM_ID);
+		expect(status.orders).toMatchObject({ placed: 0, taker: 0, unproven: 0 });
 		expect(status.algorithm?.control_state).toBe("enabled");
+		expect(status.algorithm?.control_updated_at).toBe(
+			"2026-12-21T10:00:00.000Z",
+		);
 		expect(status.algorithm?.config_hash).toBeNull();
 		expect(status.algorithm?.config_hash_basis).toBe("no_order_in_window");
 		expect(status.slate?.value).toMatchObject({ counts: { active: 4 } });
 		expect(status.mode?.value).toBe("paper");
 		expect(status.account?.access).toBe("owner");
 		expect(status.errors).toEqual([]);
+		expect(status.net_pnl_read).toEqual({
+			path: "/api/v1/poly/account/algorithm-net-pnl",
+			billing_account_id: ACCOUNT,
+			mode: "paper",
+			window_start: "2026-12-21T11:34:00.000Z",
+			window_end: "2026-12-21T12:34:00.000Z",
+		});
+		for (const gone of ["settled", "fills", "open"])
+			expect(gone in status).toBe(false);
 		expect(status.window).toEqual({
 			from: "2026-12-21T11:34:00.000Z",
 			to: "2026-12-21T12:34:00.000Z",
@@ -153,6 +143,8 @@ describe("poly.account.maker-status.v1 handler", () => {
 		expect(status.decisions).toMatchObject({
 			place_decided: 2,
 			skip_decided: 12,
+			complete: true,
+			scanned_since: null,
 			top_skip_reasons: [
 				{ reason: "a", n: 9 },
 				{ reason: "b", n: 3 },
@@ -160,38 +152,105 @@ describe("poly.account.maker-status.v1 handler", () => {
 		});
 	});
 
-	it("is true for quoting_now only when orders were placed, and reads the lineage hash", async () => {
-		const { tx } = fakeTx(healthyRows);
-		const status = (await handlerWith({
-			netPnl: async () => netPnl(3, "cfg1"),
-		})(tx, query, ACCOUNT)) as PolyMakerStatus;
+	it("is true for quoting_now only when orders were placed, and reads one shared hash", async () => {
+		const { tx } = fakeTx({
+			...healthyRows,
+			"from poly_copy_trade_fills": [
+				ordersRow({
+					placed: 3,
+					taker: 1,
+					hashed: 3,
+					distinct_hashes: 1,
+					config_hash: "cfg1",
+				}),
+			],
+		});
+		const status = (await handler(tx, query, ACCOUNT)) as PolyMakerStatus;
 		expect(status.quoting_now?.value).toBe(true);
+		expect(status.orders).toMatchObject({ placed: 3, taker: 1 });
 		expect(status.algorithm?.config_hash).toBe("cfg1");
-		expect(status.algorithm?.config_hash_basis).toBe("lineage");
+		expect(status.algorithm?.config_hash_basis).toBe("orders_in_window");
 	});
 
-	it("makes a failed source a named error and a null block while the others stay", async () => {
-		const { tx } = fakeTx(healthyRows);
-		const status = (await handlerWith({
-			netPnl: async () => {
-				throw new Error("canceling statement due to statement timeout");
-			},
-		})(tx, query, ACCOUNT)) as PolyMakerStatus;
+	it("counts a row with a NULL post_only as unproven (as the net read does)", async () => {
+		const { tx, execute } = fakeTx({
+			...healthyRows,
+			"from poly_copy_trade_fills": [
+				ordersRow({
+					placed: 2,
+					unproven: 1,
+					hashed: 2,
+					distinct_hashes: 1,
+					config_hash: "c",
+				}),
+			],
+		});
+		const status = (await handler(tx, query, ACCOUNT)) as PolyMakerStatus;
+		expect(status.orders?.unproven).toBe(1);
+		// The SQL carries the net read's own predicates.
+		const text = execute.mock.calls
+			.map((c) => dialect.sqlToQuery(c[0]).sql)
+			.find((t) => t.includes("poly_copy_trade_fills")) as string;
+		expect(text).toContain(
+			"post_only' is null or attributes->>'post_only' not in ('true', 'false')",
+		);
+		expect(text).toContain("post_only' = 'false'");
+		expect(text).toContain("order_id is not null");
+		expect(text).toContain("algorithm_id =");
+		expect(text).toContain("mode =");
+	});
+
+	it("gives unstamped_rows when any order row has no hash, never skipping the NULL", async () => {
+		const { tx } = fakeTx({
+			...healthyRows,
+			"from poly_copy_trade_fills": [
+				ordersRow({
+					placed: 3,
+					hashed: 2,
+					distinct_hashes: 1,
+					config_hash: "cfg1",
+				}),
+			],
+		});
+		const status = (await handler(tx, query, ACCOUNT)) as PolyMakerStatus;
+		expect(status.algorithm?.config_hash).toBeNull();
+		expect(status.algorithm?.config_hash_basis).toBe("unstamped_rows");
+	});
+
+	it("gives several_configs when two hashes appear", async () => {
+		const { tx } = fakeTx({
+			...healthyRows,
+			"from poly_copy_trade_fills": [
+				ordersRow({
+					placed: 4,
+					hashed: 4,
+					distinct_hashes: 2,
+					config_hash: "a",
+				}),
+			],
+		});
+		const status = (await handler(tx, query, ACCOUNT)) as PolyMakerStatus;
+		expect(status.algorithm?.config_hash).toBeNull();
+		expect(status.algorithm?.config_hash_basis).toBe("several_configs");
+	});
+
+	it("makes a failed orders source a null orders block, null hash and basis, and an error; the rest stay", async () => {
+		const { tx } = fakeTx({
+			...healthyRows,
+			"from poly_copy_trade_fills": new Error(
+				"canceling statement due to statement timeout",
+			),
+		});
+		const status = (await handler(tx, query, ACCOUNT)) as PolyMakerStatus;
 		expect(PolyMakerStatusSchema.safeParse(status).success).toBe(true);
-		for (const block of [
-			"orders",
-			"fills",
-			"open",
-			"settled",
-			"quoting_now",
-		] as const) {
-			expect(status[block]).toBeNull();
-		}
+		expect(status.orders).toBeNull();
+		expect(status.quoting_now).toBeNull();
+		expect(status.algorithm?.config_hash).toBeNull();
+		expect(status.algorithm?.config_hash_basis).toBeNull();
 		expect(status.errors).toContainEqual({
-			source: "net_pnl",
+			source: "orders",
 			code: "source_failed",
 		});
-		expect(status.algorithm).not.toBeNull();
 		expect(status.mode).not.toBeNull();
 		expect(status.decisions).not.toBeNull();
 	});
@@ -201,11 +260,7 @@ describe("poly.account.maker-status.v1 handler", () => {
 			...healthyRows,
 			"from poly_copy_trade_decisions": new Error("boom"),
 		});
-		const status = (await handlerWith({})(
-			tx,
-			query,
-			ACCOUNT,
-		)) as PolyMakerStatus;
+		const status = (await handler(tx, query, ACCOUNT)) as PolyMakerStatus;
 		expect(status.decisions).toBeNull();
 		expect(status.errors).toEqual([
 			{ source: "decisions", code: "source_failed" },
@@ -213,24 +268,61 @@ describe("poly.account.maker-status.v1 handler", () => {
 		expect(status.orders).not.toBeNull();
 	});
 
-	it("names an unreadable mode and skips net P&L instead of guessing", async () => {
-		const readNetPnl = vi.fn();
+	it("sets complete false and scanned_since when the decisions cap is hit, counting the first 20,000", async () => {
 		const { tx } = fakeTx({
+			...healthyRows,
+			"from poly_copy_trade_decisions": [
+				{
+					outcome: "skipped",
+					reason: "a",
+					n: 19_990,
+					scanned: 20_001,
+					oldest: "2026-12-21T12:00:00.000Z",
+				},
+				{
+					outcome: "placed",
+					reason: null,
+					n: 10,
+					scanned: 20_001,
+					oldest: "2026-12-21T12:00:00.000Z",
+				},
+				{
+					outcome: "skipped",
+					reason: "z",
+					n: 0,
+					scanned: 20_001,
+					oldest: "2026-12-21T12:00:00.000Z",
+				},
+			],
+		});
+		const status = (await handler(tx, query, ACCOUNT)) as PolyMakerStatus;
+		expect(status.decisions).toMatchObject({
+			complete: false,
+			scanned_since: "2026-12-21T12:00:00.000Z",
+			place_decided: 10,
+			skip_decided: 19_990,
+		});
+		expect(status.decisions?.top_skip_reasons).toEqual([
+			{ reason: "a", n: 19_990 },
+		]);
+	});
+
+	it("names an unreadable mode and reads no orders instead of guessing", async () => {
+		const { tx, execute } = fakeTx({
 			...healthyRows,
 			"from poly_wallet_connections": [],
 		});
-		const status = (await makerStatusAccountReadHandler({
-			environment: "test",
-			inventory: async () => ({ algorithms: [inventoryRow()] }) as never,
-			readNetPnl,
-		})(tx, query, ACCOUNT)) as PolyMakerStatus;
-		expect(readNetPnl).not.toHaveBeenCalled();
+		const status = (await handler(tx, query, ACCOUNT)) as PolyMakerStatus;
+		const texts = execute.mock.calls.map((c) => dialect.sqlToQuery(c[0]).sql);
+		expect(texts.some((t) => t.includes("poly_copy_trade_fills"))).toBe(false);
 		expect(status.mode).toBeNull();
+		expect(status.net_pnl_read).toBeNull();
 		expect(status.errors).toContainEqual({
 			source: "mode",
 			code: "mode_unavailable",
 		});
 		expect(status.quoting_now).toBeNull();
+		expect(status.algorithm?.config_hash_basis).toBeNull();
 	});
 
 	it("lets live win when both connections are active", async () => {
@@ -241,21 +333,16 @@ describe("poly.account.maker-status.v1 handler", () => {
 				{ kind: "privy_live" },
 			],
 		});
-		const status = (await handlerWith({})(
-			tx,
-			query,
-			ACCOUNT,
-		)) as PolyMakerStatus;
+		const status = (await handler(tx, query, ACCOUNT)) as PolyMakerStatus;
 		expect(status.mode?.value).toBe("live");
 	});
 
 	it("reports an account with no maker row as absent, with an error, reading nothing else", async () => {
-		const { tx, execute } = fakeTx(healthyRows);
-		const status = (await handlerWith({ inventory: [copyRow] })(
-			tx,
-			query,
-			ACCOUNT,
-		)) as PolyMakerStatus;
+		const { tx, execute } = fakeTx({
+			...healthyRows,
+			"from poly_algorithm_controls": [],
+		});
+		const status = (await handler(tx, query, ACCOUNT)) as PolyMakerStatus;
 		expect(PolyMakerStatusSchema.safeParse(status).success).toBe(true);
 		expect(status.algorithm?.control_state).toBe("absent");
 		expect(status.errors).toContainEqual({
@@ -266,19 +353,42 @@ describe("poly.account.maker-status.v1 handler", () => {
 		expect(texts.some((t) => t.includes("poly_copy_trade_decisions"))).toBe(
 			false,
 		);
+		expect(texts.some((t) => t.includes("poly_copy_trade_targets"))).toBe(
+			false,
+		);
 	});
 
-	it("sets its own statement_timeout in every savepoint before the source query", async () => {
+	it("sets its own statement_timeout, at its budget, before each source query", async () => {
 		const { tx, execute } = fakeTx(healthyRows);
-		await handlerWith({})(tx, query, ACCOUNT);
+		await handler(tx, query, ACCOUNT);
 		const texts = execute.mock.calls.map((c) => dialect.sqlToQuery(c[0]).sql);
-		const timeouts = texts.filter((t) => t.includes("statement_timeout"));
-		expect(timeouts.length).toBe(5);
+		const budgets = texts
+			.filter((t) => t.includes("statement_timeout"))
+			.map((t) => Number(t.split("=")[1]));
+		expect(budgets).toEqual([50, 100, 50, 300, 700]);
 		for (const [i, text] of texts.entries()) {
 			if (text.includes("from billing_accounts")) {
 				expect(texts[i - 1]).toContain("statement_timeout");
 			}
 		}
+	});
+
+	it("puts sourceMs in the terminal event extra, never in the body", async () => {
+		const { tx } = fakeTx(healthyRows);
+		const input = { ...query };
+		const data = (await handler(tx, input, ACCOUNT)) as PolyMakerStatus;
+		expect(JSON.stringify(data)).not.toContain("sourceMs");
+		const extra = makerStatusExtra({ status: "ok", input, data });
+		const sourceMs = extra.sourceMs as Record<string, number>;
+		expect(Object.keys(sourceMs).sort()).toEqual([
+			"account",
+			"algorithm",
+			"decisions",
+			"mode",
+			"orders",
+		]);
+		for (const v of Object.values(sourceMs))
+			expect(Number.isInteger(v)).toBe(true);
 	});
 });
 
@@ -308,9 +418,7 @@ function status(
 		},
 		quoting_now: null,
 		orders: null,
-		fills: null,
-		open: null,
-		settled: null,
+		net_pnl_read: null,
 		slate: null,
 		decisions: null,
 		errors: [{ source: "mode", code: "mode_unavailable" }],
