@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+// bug.5292 restart probe: comment only, same planner digest as #754, a new build for the restart row. Never merge.
 /**
  * Module: `@features/copy-trade/market-maker-lane/lane`
  * Purpose: The market-maker lane (task.1791071054) and its slate
