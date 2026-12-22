@@ -275,7 +275,7 @@ describe("order ledger pool isolation (story.5041)", () => {
 					created_by_user_id: "user-1",
 					target_id: "11111111-1111-4111-8111-111111111111",
 					market_id: "prediction-market:polymarket:0xc0ffee",
-					token_id: "1001",
+					token_ids: ["1001"],
 				}) ?? Promise.resolve([]),
 			(fields) => timingLines.push(fields),
 		);

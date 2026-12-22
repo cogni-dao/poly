@@ -33,7 +33,8 @@ export const EVENT_NAMES = {
 	DB_SERVICE_READ_STALLED: "adapter.db_service_read.stalled",
 	DB_SERVICE_READ_RECYCLED: "adapter.db_service_read.recycled",
 	// bug.5200: a retired generation's terminate missed its budget and was retried.
-	DB_SERVICE_READ_TERMINATE_RETRIED: "adapter.db_service_read.terminate_retried",
+	DB_SERVICE_READ_TERMINATE_RETRIED:
+		"adapter.db_service_read.terminate_retried",
 	// task.1791071082: the leader keeps its one app connection open while a quote session runs (start, stop, ping failure).
 	DB_POOL_KEEP_WARM: "adapter.db_pool.keep_warm",
 	// Node AI sandbox (story.0090): the push-token env provider warning and the cleanup tick.
@@ -281,6 +282,12 @@ export const EVENT_NAMES = {
 	// `<pool>_db_exec_ms` (pool = app | trading | service), so a before/after read names the
 	// connection that waited (`features/trading/ledger-timing.ts`).
 	POLY_QUOTE_SESSION_LEDGER_TIMING: "poly.quote_session.ledger_timing",
+	// bug.5264 (maker-ledger-lane decision 7): one line per minute of the maker read gate's own
+	// admissions — per op statements, members (find_open_rows: one per token requested), expired,
+	// errors, distinct scopes, wait/exec p95 and max, and since-boot statements_total /
+	// members_total, so counts are exact across lost lines. Written at the first admission after a
+	// minute boundary; a minute with no admission writes nothing.
+	POLY_MAKER_READ_GATE_MINUTE: "poly.maker_read_gate.minute",
 	// task.1791071081: one line per re-rank of the market-maker's ranked universe — X and Y, the
 	// chosen markets with their inputs, and the first excluded markets with reasons (bug.5202:
 	// rank no longer releases a slot; an idle session yields one, `market_released slot_yield`). Carries planner_digest (the ranker lives in the planner dir).
