@@ -5,6 +5,9 @@
 # Job 2, replay-tape: syncs the chosen boot roots with the same read-only key, replays the
 # recorded paper commands through the paper sidecar's own Venue (replay_tape.py) and scores
 # each order against the recorded paper fills. Summary to the job summary, JSON as an artifact.
+# Job 3, planner-replay: converts the same boot roots into planner-replay captures
+# (scripts/quant/planner-replay-tape.py) and runs the real planner for --config versus
+# --versus (scripts/quant/planner-replay.ts): fills, 60 s / 300 s markout and n per arm.
 # A branch push runs it with the defaults too (dispatch needs the file on the default branch).
 name: poly-backtest
 
@@ -23,12 +26,19 @@ on:
       since_hours:
         description: "Replay boots with an object written in the last N hours (0: all boots)"
         default: "24"
+      config:
+        description: "planner-replay --config (job 3), e.g. R"
+        default: "R"
+      versus:
+        description: "planner-replay --versus (job 3): R plus one change, e.g. R,inventoryCapShares=5"
+        default: "R,inventoryCapShares=5"
   push:
     branches: [derekg1729/poly-backtest-runner]
     paths:
       - .github/workflows/poly-backtest.yml
       - sidecars/paper-trader/catalog_feed.py
       - sidecars/paper-trader/replay_tape.py
+      - scripts/quant/planner-replay-tape.py
 
 permissions:
   contents: read
@@ -163,4 +173,55 @@ jobs:
             replay-report.json
             replay-summary.md
             roots.txt
+          if-no-files-found: ignore
+      - name: Keep the synced tape for job 3
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: poly-backtest-tape-${{ github.run_id }}
+          path: tape
+          retention-days: 1
+
+  planner-replay:
+    needs: replay-tape
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: poly-backtest-tape-${{ github.run_id }}
+          path: tape
+      - uses: pnpm/action-setup@c5ba7f7862a0f64c1b1a05fbac13e0b8e86ba08c # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.24"
+          cache: pnpm
+      - name: Install
+        run: |
+          pnpm install --frozen-lockfile
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet --no-cache-dir "nautilus_trader[polymarket]==1.231.0"
+      - name: Convert the tape to captures
+        env:
+          ENV_PREFIX: ${{ inputs.env_prefix || 'candidate-a/' }}
+        run: |
+          set -euo pipefail
+          .venv/bin/python -I scripts/quant/planner-replay-tape.py --tape "tape/${ENV_PREFIX%/}" --out captures
+          du -sh captures; ls captures | wc -l
+      - name: Replay the planner, config versus one change
+        env:
+          CONFIG: ${{ inputs.config || 'R' }}
+          VERSUS: ${{ inputs.versus || 'R,inventoryCapShares=5' }}
+          NODE_OPTIONS: --max-old-space-size=12288
+        run: |
+          set -euo pipefail
+          [[ "$CONFIG$VERSUS" =~ ^[A-Za-z0-9.,=_-]+$ ]] || { echo "config and versus take letters, digits and . , = _ -"; exit 1; }
+          pnpm exec tsx scripts/quant/planner-replay.ts --capture captures --config "$CONFIG" --versus "$VERSUS" | tee planner-replay.txt
+          { echo "### Planner replay: $CONFIG versus $VERSUS"; echo; echo '```'; grep -E '^(summary|paired|fill model|biases|  powered|n <|DIRECTION)' planner-replay.txt || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the replay output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: poly-backtest-planner-${{ github.run_id }}
+          path: planner-replay.txt
           if-no-files-found: ignore
