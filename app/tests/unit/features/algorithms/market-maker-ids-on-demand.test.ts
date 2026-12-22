@@ -9,6 +9,9 @@
  * Strict equality matters: `toEqual` ignores keys whose value is `undefined`.
  */
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -134,6 +137,114 @@ const FULL = {
 		},
 	],
 } as const satisfies DeepRequired<MarketMakerInput>;
+
+/**
+ * Runtime key coverage (CI does not type-check tests, so `satisfies` above is not
+ * enough): every property path of `MarketMakerInput`, optional and nested ones
+ * included, must be set in `FULL`. Walks the planner's own source with the
+ * TypeScript compiler API, so a new key fails this file without a type check.
+ */
+function collectTypeKeyPaths(sourceText: string, rootName: string): string[] {
+	const sf = ts.createSourceFile(
+		"plan.ts",
+		sourceText,
+		ts.ScriptTarget.Latest,
+		true,
+	);
+	const decls = new Map<string, ts.Node>();
+	sf.forEachChild((node) => {
+		if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) {
+			decls.set(node.name.text, node);
+		}
+	});
+	const out = new Set<string>();
+	const visiting = new Set<string>();
+
+	const walkType = (type: ts.TypeNode, prefix: string): void => {
+		if (ts.isParenthesizedTypeNode(type)) {
+			walkType(type.type, prefix);
+			return;
+		}
+		if (ts.isTypeOperatorNode(type)) {
+			walkType(type.type, prefix);
+			return;
+		}
+		if (ts.isArrayTypeNode(type)) {
+			walkType(type.elementType, `${prefix}[]`);
+			return;
+		}
+		if (ts.isUnionTypeNode(type) || ts.isIntersectionTypeNode(type)) {
+			for (const member of type.types) walkType(member, prefix);
+			return;
+		}
+		if (ts.isTypeLiteralNode(type)) {
+			walkMembers(type.members, prefix);
+			return;
+		}
+		if (ts.isTypeReferenceNode(type)) {
+			const name = type.typeName.getText(sf);
+			if (name === "Array" || name === "ReadonlyArray") {
+				const element = type.typeArguments?.[0];
+				if (element) walkType(element, `${prefix}[]`);
+				return;
+			}
+			const decl = decls.get(name);
+			if (decl === undefined || visiting.has(name)) return; // Record, Readonly, literals: leaves
+			visiting.add(name);
+			if (ts.isInterfaceDeclaration(decl)) walkMembers(decl.members, prefix);
+			else walkType(decl.type, prefix);
+			visiting.delete(name);
+		}
+	};
+	const walkMembers = (
+		members: ts.NodeArray<ts.TypeElement>,
+		prefix: string,
+	): void => {
+		for (const member of members) {
+			if (!ts.isPropertySignature(member) || member.type === undefined)
+				continue;
+			const path =
+				prefix === ""
+					? member.name.getText(sf)
+					: `${prefix}.${member.name.getText(sf)}`;
+			out.add(path);
+			walkType(member.type, path);
+		}
+	};
+	const root = decls.get(rootName);
+	if (root === undefined || !ts.isInterfaceDeclaration(root)) {
+		throw new Error(`${rootName} is not an interface in the source`);
+	}
+	walkMembers(root.members, "");
+	return [...out].sort();
+}
+
+/** Every property path set on `value`, arrays folded to `[]` (union over elements). */
+function valueKeyPaths(value: unknown, prefix = ""): string[] {
+	const out = new Set<string>();
+	const visit = (v: unknown, at: string): void => {
+		if (Array.isArray(v)) {
+			for (const item of v) visit(item, `${at}[]`);
+			return;
+		}
+		if (v === null || typeof v !== "object") return;
+		for (const [key, child] of Object.entries(v)) {
+			const next = at === "" ? key : `${at}.${key}`;
+			out.add(next);
+			visit(child, next);
+		}
+	};
+	visit(value, prefix);
+	return [...out].sort();
+}
+
+const PLAN_SOURCE = readFileSync(
+	path.resolve(
+		process.cwd(),
+		"src/features/algorithms/market-maker/planner/plan.ts",
+	),
+	"utf8",
+);
 
 function deepFreeze<T>(value: T): T {
 	if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
@@ -308,6 +419,46 @@ describe("bug.5283: the maker can decide on its validated input", () => {
 			"ownOrders",
 			"tokens",
 		]);
+	});
+
+	it("sets every MarketMakerInput property path in the full fixture, optional and nested ones included", () => {
+		const declared = collectTypeKeyPaths(PLAN_SOURCE, "MarketMakerInput");
+		const set = new Set(valueKeyPaths(FULL));
+		const missing = declared.filter((key) => !set.has(key));
+		expect(missing).toStrictEqual([]);
+		expect(declared).toContain("tokens[].bookHistory[].bestBid");
+		expect(declared).toContain("account.lastTakeNoFillAtMs");
+		expect(declared).toContain("ownOrders[].gameStateKeyAtPlacement");
+	});
+
+	it("the key walker reports a key the fixture lacks (a new input key would fail the test above)", () => {
+		const withNewKey = PLAN_SOURCE.replace(
+			"readonly nowMs: number;\n\treadonly conditionId: string;",
+			"readonly nowMs: number;\n\treadonly brandNewFact?: number | undefined;\n\treadonly conditionId: string;",
+		);
+		expect(withNewKey).not.toBe(PLAN_SOURCE);
+		const declared = collectTypeKeyPaths(withNewKey, "MarketMakerInput");
+		const set = new Set(valueKeyPaths(FULL));
+		expect(declared.filter((key) => !set.has(key))).toStrictEqual([
+			"brandNewFact",
+		]);
+		const nested = PLAN_SOURCE.replace(
+			"readonly negRisk: boolean;",
+			"readonly negRisk: boolean;\n\treadonly brandNewMeta?: number | undefined;",
+		);
+		expect(
+			collectTypeKeyPaths(nested, "MarketMakerInput").filter(
+				(key) => !set.has(key),
+			),
+		).toStrictEqual(["tokens[].metadata.brandNewMeta"]);
+	});
+
+	it("flags a key that split drops: a fixture key missing from split+join breaks strict equality", () => {
+		const frozen = deepFreeze(clone(FULL)) as unknown as MarketMakerInput;
+		const { facts, runFacts } = splitMarketMakerInput(frozen);
+		expect(valueKeyPaths(joinMarketMakerInput(facts, runFacts))).toStrictEqual(
+			valueKeyPaths(frozen),
+		);
 	});
 
 	for (const [name, variant] of VARIANTS) {
