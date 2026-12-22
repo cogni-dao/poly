@@ -412,7 +412,7 @@ def create_app(
             the_slate = slate_mod.Slate(venue, slate_cfg, fetch=slate_fetch)
             venue.slate = the_slate
             the_slate.start()
-        elif slate_reason != "slate_off" or slate_cfg is not None:
+        elif slate_cfg is not None or slate_reason == "slate_off":
             log.info(
                 "market slate disabled",
                 extra={"event": slate_mod.EVENT_SLATE_DISABLED, "reason": slate_reason or "recorder_off"},

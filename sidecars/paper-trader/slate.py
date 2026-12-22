@@ -54,11 +54,10 @@ PAGE_SIZE = 50  # Gamma answers 406 above 50
 _CONDITION = re.compile(r"^0x[0-9a-fA-F]{64}$")
 _TOKEN = re.compile(r"^[0-9]{1,100}$")
 
-# Measured on live preview-shaped data (see AGENTS.md "Slate budget"): with the
-# concurrent upload pool a flush costs the same few seconds whatever the market
-# count, so the cap is set by memory (one flush window of events) and the 2 GB
-# daily byte cap, not by PUT time.
-DEFAULT_MAX_MARKETS = 120
+# First default: half of the 120 markets measured locally. Preview's paper-trader
+# lease is 500m CPU / 768Mi (bug.5267) and rung 2 paper arms share the process,
+# so raise this constant only after a measured preview hour.
+DEFAULT_MAX_MARKETS = 60
 
 
 @dataclass(frozen=True)
@@ -75,19 +74,16 @@ class SlateConfig:
     batch: int = 10
 
 
-_ON = ("on", "1", "true", "yes")
-
-
 def config_from_environ(environ: Mapping[str, str], *, env: str) -> tuple[Optional[SlateConfig], str]:
     """`(config, "")` when the slate is on, else `(None, reason)`.
 
-    On only when `PAPER_RECORD_SLATE` is on AND `DEPLOY_ENVIRONMENT` is
-    `preview`: a stray value on candidate-a changes nothing."""
-    flag = (environ.get("PAPER_RECORD_SLATE") or "").strip().lower()
-    if flag not in _ON:
-        return None, "slate_off"
+    On whenever `DEPLOY_ENVIRONMENT` is `preview` (the caller also needs the
+    recorder on). `PAPER_RECORD_SLATE=off` is an undeclared local kill switch;
+    no deploy setting is needed or declared."""
     if env != "preview":
         return None, f"slate_not_preview:{env}"
+    if (environ.get("PAPER_RECORD_SLATE") or "").strip().lower() in ("off", "0", "false", "no"):
+        return None, "slate_off"
     try:
         cap = int((environ.get("PAPER_RECORD_SLATE_MAX") or "").strip() or DEFAULT_MAX_MARKETS)
     except ValueError:

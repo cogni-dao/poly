@@ -96,16 +96,29 @@ def test_choose_ranks_by_volume_caps_and_never_evicts_a_held_market():
 # ── env gating ──────────────────────────────────────────────────────────────
 
 
-def test_slate_is_on_only_in_preview_and_only_when_asked():
-    on = {"PAPER_RECORD_SLATE": "on"}
-    assert sl.config_from_environ(on, env="preview")[0] is not None
-    assert sl.config_from_environ(on, env="candidate-a") == (None, "slate_not_preview:candidate-a")
-    assert sl.config_from_environ(on, env="production")[0] is None
-    assert sl.config_from_environ({}, env="preview") == (None, "slate_off")
-    assert sl.config_from_environ({"PAPER_RECORD_SLATE": "off"}, env="preview")[0] is None
-    cfg, _ = sl.config_from_environ({**on, "PAPER_RECORD_SLATE_MAX": "37"}, env="preview")
+def test_slate_is_on_in_preview_without_any_setting_and_off_elsewhere():
+    assert sl.DEFAULT_MAX_MARKETS == 60
+    cfg, reason = sl.config_from_environ({}, env="preview")
+    assert cfg is not None and cfg.max_markets == 60 and reason == ""
+    assert sl.config_from_environ({}, env="candidate-a") == (None, "slate_not_preview:candidate-a")
+    assert sl.config_from_environ({"PAPER_RECORD_SLATE": "on"}, env="production")[0] is None
+    assert sl.config_from_environ({}, env="unknown")[0] is None  # a local run is off unless it says preview
+    assert sl.config_from_environ({"PAPER_RECORD_SLATE": "off"}, env="preview") == (None, "slate_off")
+    cfg, _ = sl.config_from_environ({"PAPER_RECORD_SLATE_MAX": "37"}, env="preview")
     assert cfg is not None and cfg.max_markets == 37
-    assert sl.config_from_environ({**on, "PAPER_RECORD_SLATE_MAX": "x"}, env="preview")[0] is None
+    assert sl.config_from_environ({"PAPER_RECORD_SLATE_MAX": "x"}, env="preview")[0] is None
+
+
+def test_slate_needs_the_recorder_and_the_catalog_declares_nothing_for_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEPLOY_ENVIRONMENT", "preview")
+    recorder = rec.Recorder.disabled("no_tape_settings")
+    feed = TapeFeed()
+    app = server.create_app(feed=feed, market_source=lambda c, d: None, recorder=recorder)
+    with TestClient(app) as client:
+        assert app.state.venue.slate is None  # recorder off: no slate
+        assert "slate" not in client.get("/recorder-v1").json()
+    repo = Path(__file__).resolve().parents[3]
+    assert "PAPER_RECORD_SLATE" not in (repo / ".cogni" / "secrets-catalog.yaml").read_text()
 
 
 # ── the slate on a real venue ───────────────────────────────────────────────
