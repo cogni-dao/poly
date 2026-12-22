@@ -1734,6 +1734,22 @@ describe("maker recovery", () => {
 			expect(h.updateStatus).not.toHaveBeenCalled();
 		});
 
+		it("restarts the run when the cancel answer changes from refused to not found", async () => {
+			let calls = 0;
+			const h = await setup("paper-5262-flip", {
+				cancel: async () =>
+					++calls <= 9
+						? { status: "not_canceled" as const, reason: "matched" }
+						: { status: "not_found" as const },
+			});
+			// Nine refusals, then not_found: the tenth pass is only the first of its kind.
+			for (let i = 1; i <= 10; i++) expect(await h.pass()).toBe(false);
+			expect(h.updateStatus).not.toHaveBeenCalled();
+			for (let i = 1; i < h.N - 1; i++) expect(await h.pass()).toBe(false);
+			expect(await h.pass()).toBe(true);
+			expect(h.updateStatus).toHaveBeenCalledTimes(1);
+		});
+
 		it("never counts a pass whose fill accounting is still pending", async () => {
 			const h = await setup("paper-5262-pending", {
 				read: async () => {

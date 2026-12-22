@@ -73,7 +73,10 @@ export function recoveryErrorCode(err: unknown): string {
  * a recorded block, never a silent one.
  */
 export const RECOVERY_UNREADABLE_PASSES = 10;
-const unreadablePasses = new Map<string, { passes: number; firstAt: string }>();
+const unreadablePasses = new Map<
+	string,
+	{ passes: number; firstAt: string; kind: string }
+>();
 
 const UNRESOLVED_PHASES = new Set([
 	"missing_order_id",
@@ -403,7 +406,10 @@ async function recoverPage(
 							const counted =
 								paperUnreadable ||
 								(refusedAndUnreadable && !definitiveClientRefusal);
-							const seen = unreadablePasses.get(passKey);
+							// A run counts one kind of refusal; a different answer restarts it.
+							const kind = outcome?.status ?? "none";
+							const previous = unreadablePasses.get(passKey);
+							const seen = previous?.kind === kind ? previous : undefined;
 							const passes = counted ? (seen?.passes ?? 0) + 1 : 0;
 							const firstUnresolvedAt =
 								seen?.firstAt ?? new Date().toISOString();
@@ -411,6 +417,7 @@ async function recoverPage(
 								unreadablePasses.set(passKey, {
 									passes,
 									firstAt: firstUnresolvedAt,
+									kind,
 								});
 							else unreadablePasses.delete(passKey);
 							const exhausted = passes >= RECOVERY_UNREADABLE_PASSES;
