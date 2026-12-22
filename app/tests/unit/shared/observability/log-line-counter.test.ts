@@ -28,7 +28,65 @@ describe("log line counter (bug.5261)", () => {
 			lines_since_last: 2,
 			bytes_since_last: 11,
 			window_ms: 60_000,
+			stdout_write_ms_total: 0,
+			stdout_write_ms_max: 0,
 		});
+	});
+
+	it("times each stdout write: sum and slowest per window, reset after each heartbeat (bug.5283)", () => {
+		const counter = createLogLineCounter(0);
+		const durations = [2, 3000.04, 10];
+		let nowMs = 0;
+		let step = 0;
+		// Each write reads the clock twice: before and after the write.
+		const clock = () => {
+			const call = step++;
+			if (call % 2 === 0) return nowMs;
+			nowMs += durations[(call - 1) / 2] ?? 0;
+			return nowMs;
+		};
+		const stream = countStdoutWrites(
+			{ write: (_c: string) => true },
+			counter,
+			clock,
+		);
+		stream.write("a\n");
+		stream.write("b\n");
+		stream.write("c\n");
+		const first = counter.snapshot(60_000);
+		expect(first.stdout_write_ms_total).toBe(3012);
+		expect(first.stdout_write_ms_max).toBe(3000);
+		expect(first.lines_since_last).toBe(3);
+		const second = counter.snapshot(120_000);
+		expect(second.stdout_write_ms_total).toBe(0);
+		expect(second.stdout_write_ms_max).toBe(0);
+	});
+
+	it("times a write that throws, passes the error on, and a failing clock never stops the write (bug.5283)", () => {
+		const counter = createLogLineCounter(0);
+		let t = 0;
+		const throwing = countStdoutWrites(
+			{
+				write: (_c: string) => {
+					throw new Error("EPIPE");
+				},
+			},
+			counter,
+			() => (t += 5),
+		);
+		expect(() => throwing.write("x\n")).toThrow("EPIPE");
+		expect(counter.snapshot(1).stdout_write_ms_max).toBe(5);
+
+		const written: string[] = [];
+		const brokenClock = countStdoutWrites(
+			{ write: (c: string) => written.push(c) },
+			counter,
+			() => {
+				throw new Error("no clock");
+			},
+		);
+		expect(() => brokenClock.write("y\n")).not.toThrow();
+		expect(written).toEqual(["y\n"]);
 	});
 
 	it("is cumulative: a lost heartbeat still leaves the next one with the full count and a seq gap", () => {
