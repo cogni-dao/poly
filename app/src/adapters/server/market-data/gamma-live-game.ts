@@ -139,7 +139,8 @@ export function sliceSportsUniverse(
 		return [...listed].some((index) => {
 			const band = index === 2 ? bands.band2 : bands.band1;
 			return (
-				endMs >= band.endDateMin.getTime() && endMs <= band.endDateMax.getTime()
+				endMs >= band.endDateMin.getTime() &&
+				endMs <= band.endDateMax.getTime()
 			);
 		});
 	});
@@ -666,35 +667,35 @@ export class GammaLiveGameClient {
 	}
 
 	private parseGames(body: unknown): GammaMarketGame[] {
-		const nowMs = this.now();
-		const games = parseGammaMarketGames(body, {
-			nowMs,
-			resolveSport: ({ conditionId, eventSlug }) => {
-				const cidKey = conditionId.toLowerCase();
-				const cachedTag = this.getMap(this.sportTagByCondition, cidKey);
-				const gated =
-					this.hasSet(this.periodGatedByCondition, cidKey) ||
-					(eventSlug !== null &&
-						this.hasSet(this.periodGatedByEvent, eventSlug));
-				return {
-					...(cachedTag !== undefined
-						? { sportTag: cachedTag }
-						: gated
-							? { sportTag: "soccer" }
-							: {}),
-					...(gated ? { requiresLivePeriod: true } : {}),
-				};
-			},
-		});
-		for (const game of games) {
-			this.cacheGameMetadata(
-				game.conditionId.toLowerCase(),
-				game.sportTag,
-				game.requiresLivePeriod === true,
-				game.eventSlug,
-			);
-		}
-		return games;
+			const nowMs = this.now();
+			const games = parseGammaMarketGames(body, {
+				nowMs,
+				resolveSport: ({ conditionId, eventSlug }) => {
+					const cidKey = conditionId.toLowerCase();
+					const cachedTag = this.getMap(this.sportTagByCondition, cidKey);
+					const gated =
+						this.hasSet(this.periodGatedByCondition, cidKey) ||
+						(eventSlug !== null &&
+							this.hasSet(this.periodGatedByEvent, eventSlug));
+					return {
+						...(cachedTag !== undefined
+							? { sportTag: cachedTag }
+							: gated
+								? { sportTag: "soccer" }
+								: {}),
+						...(gated ? { requiresLivePeriod: true } : {}),
+					};
+				},
+			});
+			for (const game of games) {
+				this.cacheGameMetadata(
+					game.conditionId.toLowerCase(),
+					game.sportTag,
+					game.requiresLivePeriod === true,
+					game.eventSlug,
+				);
+			}
+			return games;
 	}
 
 	/** bug.5316: one request in flight per condition id; no TTL, nothing kept after it settles. */

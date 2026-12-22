@@ -3046,8 +3046,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	async function fill(): Promise<void> {
 		try {
 			const read = await liveConditionIds();
-			if (!live()) return;
+			if (!live() || !executionEnabled) return;
 			await prepare(read.candidates, read.complete);
+			// bug.5317: Off arrived during the scan; setExecution(false) already ran, so drop what it made.
+			if (!executionEnabled)
+				for (const id of [...prepared.keys()]) discard(id, "control_off");
 		} catch (error) {
 			scanEpoch++;
 			for (const id of prepared.keys()) discard(id, "list_failed");

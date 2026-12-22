@@ -1175,6 +1175,8 @@ describe("market-maker slate (task.1791071066)", () => {
 			/** bug.5292: the CLOB metadata flag, and a metadata read that fails. */
 			accepting: true,
 			noMetadata: false,
+			/** bug.5317: a scan waits here; tests hold it to flip the switch mid-scan. */
+			scanGate: Promise.resolve() as Promise<void>,
 		};
 		const tokens = [
 			{ tokenId: TOKEN_A, outcome: "A" },
@@ -1295,6 +1297,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				candidates.map((m) => withNormalizedLifecycle(m, nowRef.ms)),
 			listUniverse: async () => {
 				if (opts.listFails?.value) throw new TypeError("gamma down");
+				await scenario.scanGate;
 				return {
 					get gameGapLimitMs() {
 						return scenario.gameGapLimitMs;
@@ -2571,6 +2574,29 @@ describe("market-maker slate (task.1791071066)", () => {
 		expect(h.started).toEqual([]);
 		// bug.5317: Off drops the witness before the transition, so nothing is spent.
 		expect(h.phase("entry_discarded")).toHaveLength(0);
+		await h.lane.stop();
+	});
+
+	it("Off arriving while a scan is in flight leaves no feed behind (bug.5317)", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await h.prepare();
+		expect(h.feedsCreated()).toBe(1);
+		await h.control(false);
+		let release = () => {};
+		h.scenario.scanGate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		// A scan begins while On, then the switch goes Off before the universe returns.
+		await h.control(true);
+		await tick();
+		await h.control(false);
+		release();
+		await tick();
+		await tick();
+		expect(h.observed()).toEqual([]);
+		await h.run();
+		await tick();
+		expect(h.observed()).toEqual([]);
 		await h.lane.stop();
 	});
 
