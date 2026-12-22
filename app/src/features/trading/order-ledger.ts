@@ -417,8 +417,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 	// Deadlines (bug.5200, bug.5263). A guard read's 2.5 s deadline counts its
 	// queue wait, and an expired guard read never runs. A session read has no
 	// caller deadline, as ungated production reads had none before bug.5263: it
-	// is bounded server-side by the read connection's statement_timeout (at most
-	// 10 s, ROLE_BOUNDED_TIMEOUT) and, on a silent connection, by the read
+	// is bounded server-side by the read connection's statement_timeout
+	// (min(10 s, role default), ROLE_BOUNDED_TIMEOUT; 2 s on the service role
+	// today) and, on a silent connection, by the read
 	// handle's 15 s stall recycle (RECYCLE_RULE). A slot frees when its read
 	// settles, so the gate never holds more reads than the pool is wide.
 	const runGuardRead = <T>(run: () => Promise<T>): Promise<T> => {
