@@ -2419,6 +2419,22 @@ describe("market-maker slate (task.1791071066)", () => {
 			await halfTime.lane.stop();
 		});
 
+		it("keeps other selector kinds on the start-of-game entry: entryPhase is a no-op there", async () => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				market: { kind: "live_soccer_then_nba" },
+				journal: journalOf([]),
+			});
+			await h.prepare();
+			await h.poll();
+			expect(h.phase("entry_live_first_read")).toEqual([]);
+			expect(h.phase("entry_live_waiting")).toEqual([]);
+			await h.lane.stop();
+		});
+
 		it("leaves at_start exactly as before: a game in play is not prepared", async () => {
 			const h = slateLane({
 				maxMarkets: 1,
@@ -6169,6 +6185,34 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 			reason: "not_live_at_start",
 		});
 		expect(evaluate(market("1H", true), "live").lifecycle).toBe("dropped");
+		// A clock past the start with no live phase is not in-play evidence.
+		const unlabelled: MarketMakerGameMarket = {
+			...market("1H"),
+			requiresLivePeriod: false,
+			sportTag: "nba",
+			lifecyclePhase: undefined,
+			state: {
+				...required(market("1H").state),
+				period: null,
+				startedAt: new Date(BASE_NOW - 40 * 60_000).toISOString(),
+			},
+		};
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xlp",
+				candidate: {
+					...candidate,
+					requiresLivePeriod: false,
+					startMs: BASE_NOW - 40 * 60_000,
+				},
+				market: unlabelled,
+				observedAtMs: BASE_NOW,
+				previousReadMs: BASE_NOW - 10_000,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+				entryPhase: "live",
+			}),
+		).toEqual({ lifecycle: "dropped", reason: "not_live_at_start" });
 		expect(
 			evaluate(market("1H"), "live", { reason: "book_one_sided" }),
 		).toEqual({ lifecycle: "dropped", reason: "book_one_sided" });
