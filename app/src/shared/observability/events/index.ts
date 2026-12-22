@@ -21,6 +21,8 @@ export const EVENT_NAMES = {
 	...SHARED_EVENT_NAMES,
 	POLY_ORDER_TOKEN_SCOPE: "poly.order.token_scope",
 	DB_POOL_CONFIGURED: "adapter.db_pool.configured",
+	// bug.5261: once a minute, cumulative log lines and bytes this process wrote to stdout (compare with what Loki holds).
+	APP_LOG_LINE_COUNT: "app.log_line_count",
 	// bug.5226: once a minute, where a pool's connections went (units, held and queued ms, top tables; no SQL text).
 	DB_POOL_UTILIZATION: "adapter.db_pool.utilization",
 	// bug.5227: a one-connection pool had a pending unit and no progress for 300 s; names the unit (no SQL text). Preview then exits 70.
