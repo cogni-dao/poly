@@ -3426,8 +3426,9 @@ function createContainer(): Container {
 							return;
 						}
 						const readGammaMarket = async (conditionId: string) => {
+							const requestedAtMs = Date.now();
 							const market = await gamma.readMarket(conditionId);
-							riskMarks.recordFed(conditionId, market);
+							riskMarks.recordFed(conditionId, market, requestedAtMs);
 							if (market) await gammaMetadata.record([market]);
 							return market;
 						};

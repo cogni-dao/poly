@@ -54,6 +54,7 @@ function harness(start = 1_000_000) {
 		asked,
 		lines,
 		context,
+		now: () => clock,
 		advance: (ms: number) => {
 			clock += ms;
 		},
@@ -97,7 +98,7 @@ describe("marketMakerGameGapLimitMs (bug.5289)", () => {
 describe("createMakerRiskMarks (bug.5289)", () => {
 	it("serves a fresh fed row with no Gamma call, keyed lowercase", async () => {
 		const h = harness();
-		h.marks.recordFed("0xABC", row("0xABC", false, [0.4, 0.6]));
+		h.marks.recordFed("0xABC", row("0xABC", false, [0.4, 0.6]), h.now());
 		const marks = await h.marks.read(["0xabc", "0xAbC"], h.context);
 		expect(marks).toEqual([
 			{
@@ -124,7 +125,7 @@ describe("createMakerRiskMarks (bug.5289)", () => {
 
 	it("sends a fed row older than the gap limit to Gamma", async () => {
 		const h = harness();
-		h.marks.recordFed("0xa", row("0xa", false, [0.4, 0.6]));
+		h.marks.recordFed("0xa", row("0xa", false, [0.4, 0.6]), h.now());
 		h.advance(20_001);
 		h.answer(() => [row("0xa", false, [0.3, 0.7])]);
 		const marks = await h.marks.read(["0xa"], h.context);
@@ -139,8 +140,8 @@ describe("createMakerRiskMarks (bug.5289)", () => {
 
 	it("drops the fed row when a poll finds no market", async () => {
 		const h = harness();
-		h.marks.recordFed("0xa", row("0xa", false, [0.4, 0.6]));
-		h.marks.recordFed("0xa", null);
+		h.marks.recordFed("0xa", row("0xa", false, [0.4, 0.6]), h.now());
+		h.marks.recordFed("0xa", null, h.now());
 		h.answer(() => [row("0xa", true, [1, 0])]);
 		await h.marks.read(["0xa"], h.context);
 		expect(h.asked).toEqual([["0xa"]]);
@@ -173,23 +174,63 @@ describe("createMakerRiskMarks (bug.5289)", () => {
 		expect(h.lines[1]).toMatchObject({ marks_final: 0, rest_closed: 1 });
 	});
 
-	it("rejects the whole read when the rest fails, and still counts the call", async () => {
+	it("rejects the whole read when the rest fails, logging and counting the call", async () => {
 		const h = harness();
-		h.marks.recordFed("0xa", row("0xa", false, [0.4, 0.6]));
+		h.marks.recordFed("0xa", row("0xa", false, [0.4, 0.6]), h.now());
 		h.answer(() => {
 			throw new Error("gamma_http_429");
 		});
 		await expect(h.marks.read(["0xa", "0xb"], h.context)).rejects.toThrow(
 			"gamma_http_429",
 		);
-		expect(h.lines).toEqual([]);
+		expect(h.lines[0]).toMatchObject({
+			failed: true,
+			marks_fed: 1,
+			rest_conditions: 1,
+			venue_calls: 1,
+			venue_calls_total: 1,
+		});
 		h.answer(() => [row("0xb", false, [0.5, 0.5])]);
 		await h.marks.read(["0xa", "0xb"], h.context);
-		expect(h.lines[0]).toMatchObject({
+		expect(h.lines[1]).toMatchObject({
+			failed: false,
 			marks_fed: 1,
 			marks_read: 1,
 			reads_total: 2,
 			venue_calls_total: 2,
+			baseline_calls_total: 4,
+		});
+	});
+
+	it("stamps a fed row when its poll was sent, so a slow poll ages from then", async () => {
+		const h = harness();
+		const sentAtMs = h.now();
+		h.advance(11_000);
+		h.marks.recordFed("0xa", row("0xa", false, [0.4, 0.6]), sentAtMs);
+		h.advance(9_001);
+		h.answer(() => [row("0xa", false, [0.4, 0.6])]);
+		await h.marks.read(["0xa"], h.context);
+		expect(h.asked).toEqual([["0xa"]]);
+	});
+
+	it("serves a settled row from a poll with no Gamma call", async () => {
+		const h = harness();
+		h.marks.recordFed("0xa", row("0xa", true, [0, 1]), h.now());
+		h.advance(3_600_000);
+		const marks = await h.marks.read(["0xa"], h.context);
+		expect(h.asked).toEqual([]);
+		expect(marks[0]).toMatchObject({ closed: true, outcomePrices: [0, 1] });
+		expect(h.lines[0]).toMatchObject({ marks_final: 1, venue_calls: 0 });
+	});
+
+	it("counts the old code's two requests per 50 ids as the baseline", async () => {
+		const h = harness();
+		const ids = Array.from({ length: 51 }, (_, i) => `0x${i}`);
+		h.answer((asked) => asked.map((id) => row(id, false, [0.5, 0.5])));
+		await h.marks.read(ids, h.context);
+		expect(h.lines[0]).toMatchObject({
+			window_conditions: 51,
+			rest_conditions: 51,
 			baseline_calls_total: 4,
 		});
 	});
@@ -226,6 +267,18 @@ describe("GammaLiveGameClient.readMarkets (bug.5289)", () => {
 		expect(rows.map((r) => r.conditionId)).toEqual(["0xa", "0xb"]);
 		expect(urls.map((u) => u.searchParams.get("closed"))).toEqual(["false"]);
 		expect(requests.count).toBe(1);
+	});
+
+	it("batches 50 ids per request and dedupes repeats", async () => {
+		const ids = Array.from({ length: 51 }, (_, i) => `0x${i}`);
+		const { client, urls } = gamma(ids, []);
+		const requests = { count: 0 };
+		const rows = await client.readMarkets([...ids, "0x0"], requests);
+		expect(rows).toHaveLength(51);
+		expect(
+			urls.map((u) => u.searchParams.getAll("condition_ids").length),
+		).toEqual([50, 1]);
+		expect(requests.count).toBe(2);
 	});
 
 	it("asks closed=true only for the ids the open call did not return", async () => {

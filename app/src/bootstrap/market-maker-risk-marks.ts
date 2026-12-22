@@ -19,6 +19,11 @@
  *     memory or asks Gamma once per batch.
  *   - KEYS_ARE_LOWERCASE — condition ids are keyed lowercase, as the guard
  *     matches them (`measureAssignmentRisk`).
+ *   - FED_AGE_FROM_REQUEST — a fed row is stamped when its poll was sent, not
+ *     when it answered, so a slow poll cannot stretch the gap limit.
+ *   - BOUNDED_BY_USE — each read drops fed rows past the gap limit (no timer).
+ *     Final rows stay for the process's life: one per market a guarded
+ *     account traded, cleared on restart.
  * Side-effects: one log line per read; the rest read through `readRest`.
  * Links: https://poly.cognidao.org/knowledge/algorithm-assignment-allocation-gate,
  *   https://poly.cognidao.org/work/items/bug.5289
@@ -53,8 +58,15 @@ export interface MakerRiskMarksReadContext {
 }
 
 export interface MakerRiskMarks {
-	/** One lane's per-game poll result; a null row drops the fed mark. */
-	recordFed(conditionId: string, row: RiskMarkRow | null): void;
+	/**
+	 * One lane's per-game poll result, stamped at `requestedAtMs` (when the
+	 * poll was sent); a null row drops the fed mark.
+	 */
+	recordFed(
+		conditionId: string,
+		row: RiskMarkRow | null,
+		requestedAtMs: number,
+	): void;
 	read(
 		conditionIds: readonly string[],
 		context: MakerRiskMarksReadContext,
@@ -83,7 +95,7 @@ export function createMakerRiskMarks(deps: MakerRiskMarksDeps): MakerRiskMarks {
 	const totals = { reads: 0, venueCalls: 0, baselineCalls: 0 };
 
 	return {
-		recordFed(conditionId, row) {
+		recordFed(conditionId, row, requestedAtMs) {
 			const key = conditionId.toLowerCase();
 			if (row === null) {
 				fed.delete(key);
@@ -91,7 +103,7 @@ export function createMakerRiskMarks(deps: MakerRiskMarksDeps): MakerRiskMarks {
 			}
 			const mark = markOf(row);
 			if (deps.isFinal(mark)) final.set(key, mark);
-			fed.set(key, { mark, atMs: now() });
+			fed.set(key, { mark, atMs: requestedAtMs });
 		},
 
 		async read(conditionIds, context) {
@@ -105,6 +117,9 @@ export function createMakerRiskMarks(deps: MakerRiskMarksDeps): MakerRiskMarks {
 			let marksFed = 0;
 			let marksFinal = 0;
 			const nowMs = now();
+			for (const [key, entry] of fed) {
+				if (nowMs - entry.atMs > deps.freshForMs) fed.delete(key);
+			}
 			for (const [key, id] of byKey) {
 				const kept = final.get(key);
 				if (kept) {
@@ -113,7 +128,7 @@ export function createMakerRiskMarks(deps: MakerRiskMarksDeps): MakerRiskMarks {
 					continue;
 				}
 				const entry = fed.get(key);
-				if (entry && nowMs - entry.atMs <= deps.freshForMs) {
+				if (entry) {
 					marks.push(entry.mark);
 					marksFed += 1;
 					continue;
@@ -125,6 +140,21 @@ export function createMakerRiskMarks(deps: MakerRiskMarksDeps): MakerRiskMarks {
 			totals.baselineCalls += 2 * Math.ceil(byKey.size / GAMMA_BATCH);
 			let restClosed = 0;
 			let marksRead = 0;
+			const emit = (failed: boolean) =>
+				context.emit({
+					event: EVENT_NAMES.POLY_MAKER_RISK_MARKS_READ,
+					failed,
+					window_conditions: byKey.size,
+					marks_fed: marksFed,
+					marks_final: marksFinal,
+					marks_read: marksRead,
+					rest_conditions: rest.length,
+					rest_closed: restClosed,
+					venue_calls: requests.count,
+					reads_total: totals.reads,
+					venue_calls_total: totals.venueCalls,
+					baseline_calls_total: totals.baselineCalls,
+				});
 			try {
 				if (rest.length > 0) {
 					const rows = await context.readRest(rest, requests);
@@ -138,22 +168,14 @@ export function createMakerRiskMarks(deps: MakerRiskMarksDeps): MakerRiskMarks {
 						marksRead += 1;
 					}
 				}
-			} finally {
+			} catch (error) {
+				// FAIL_CLOSED: count and log the refused read, then reject it.
 				totals.venueCalls += requests.count;
+				emit(true);
+				throw error;
 			}
-			context.emit({
-				event: EVENT_NAMES.POLY_MAKER_RISK_MARKS_READ,
-				window_conditions: byKey.size,
-				marks_fed: marksFed,
-				marks_final: marksFinal,
-				marks_read: marksRead,
-				rest_conditions: rest.length,
-				rest_closed: restClosed,
-				venue_calls: requests.count,
-				reads_total: totals.reads,
-				venue_calls_total: totals.venueCalls,
-				baseline_calls_total: totals.baselineCalls,
-			});
+			totals.venueCalls += requests.count;
+			emit(false);
 			return marks;
 		},
 	};
