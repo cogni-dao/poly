@@ -118,7 +118,8 @@ export const PolyMakerStatusSchema = z
 		orders: z
 			.object({
 				placed: count,
-				filled: count,
+				/** Null with a `net_pnl` `activity_unavailable` error when the read has no activity block. */
+				filled: count.nullable(),
 				taker: count,
 				unproven: count,
 				...AsOf,

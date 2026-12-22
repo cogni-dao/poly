@@ -257,9 +257,11 @@ export function makerStatusAccountReadHandler(
 			if (net.ok) {
 				const r = net.value;
 				const placed = r.orders.placed;
+				// NO_FABRICATED_VALUES: no activity block means the filled count is unknown, not 0.
+				if (!r.activity) fail("net_pnl", "activity_unavailable");
 				status.orders = {
 					placed,
-					filled: r.activity?.filled_orders ?? 0,
+					filled: r.activity ? r.activity.filled_orders : null,
 					taker: r.orders.taker,
 					unproven: r.orders.unproven,
 					...asOf,
@@ -387,6 +389,8 @@ export function makerStatusCache(now: () => number = Date.now) {
 			_access: { accessKind: "owner" | "delegated" },
 			data: PolyMakerStatus,
 		): Promise<void> => {
+			// A read with a failed source is not cached, so a one-off timeout is not served for a minute.
+			if (data.errors.length > 0) return;
 			if (cacheEntries.size >= CACHE_MAX_ENTRIES) {
 				const oldest = cacheEntries.keys().next().value;
 				if (oldest !== undefined) cacheEntries.delete(oldest);
