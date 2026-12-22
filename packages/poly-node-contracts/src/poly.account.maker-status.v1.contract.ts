@@ -226,7 +226,7 @@ export type PolyFleetStatus = z.infer<typeof PolyFleetStatusSchema>;
 export const polyAccountMakerStatusOperation = {
 	id: "poly.account.maker-status.v1",
 	summary:
-		"One maker account's status in one fixed schema: mode, control and lane observation, orders placed in the window, quoting_now (orders only), fills, open, settled, slate, decision counts, and a named error for every block that could not be read",
+		"One maker account's status in one fixed schema: mode, control and lane observation, orders placed in the window, quoting_now (orders only), config_hash with its basis, a net_pnl_read pointer to algorithm-net-pnl for fills, open and settled net, slate, decision counts, and a named error for every block that could not be read",
 	input: PolyMakerStatusQuerySchema,
 	output: PolyMakerStatusSchema,
 } as const;

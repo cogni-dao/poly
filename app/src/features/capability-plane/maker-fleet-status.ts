@@ -64,7 +64,7 @@ export type MakerFleetStatusDeps = {
 	environment: string;
 	/** The serving pod's `APP_BUILD_SHA`. */
 	servedBuild: string | null;
-	/** Inventory handler and net P&L read, as the per-account handler takes them. */
+	/** The per-account handler's deps (its environment). */
 	status: MakerStatusDeps;
 	/** Test seams. */
 	now?: () => number;
