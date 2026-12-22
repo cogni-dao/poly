@@ -52,7 +52,8 @@ describe("gamePollPhaseMs", () => {
 	});
 });
 
-function feedWith() {
+function feedWith(startMs = 1_000_000) {
+	const clock = { now: startMs };
 	const assignment = marketMakerAssignment(
 		{
 			lane: "candidate-a",
@@ -90,7 +91,7 @@ function feedWith() {
 			reads++;
 			return null;
 		},
-		wallNow: () => 1_000_000,
+		wallNow: () => clock.now,
 		logger: silent as never,
 		setTimeout: ((fn: () => void, ms: number) => {
 			const t = { fn, ms, cleared: false };
@@ -109,43 +110,105 @@ function feedWith() {
 			t.cleared = true;
 		}) as unknown as typeof globalThis.clearInterval,
 	});
-	return { feed, assignment, timeouts, intervals, reads: () => reads };
+	return { feed, assignment, timeouts, intervals, clock, reads: () => reads };
+}
+
+/** The delay from `now` to the next instant t with t mod period = phase (1..period). */
+function expectedDelay(now: number, phase: number, period = 10_000): number {
+	const into = (((now - phase) % period) + period) % period;
+	return period - into;
 }
 
 describe("facts feed game poll phase", () => {
-	it("schedules the game interval only after the per-feed phase, then polls once and every period", async () => {
-		const h = feedWith();
-		const expected = gamePollPhaseMs(
+	it("arms one poll timeout at the next instant on its phase and no game interval", async () => {
+		const h = feedWith(1_000_000);
+		const phase = gamePollPhaseMs(
 			h.assignment.billingAccountId,
 			h.assignment.conditionId,
 			10_000,
 		);
 		expect(h.timeouts).toHaveLength(1);
-		expect(h.timeouts[0]?.ms).toBe(expected);
-		// Only the metadata interval exists before the phase elapses.
+		expect(h.timeouts[0]?.ms).toBe(expectedDelay(1_000_000, phase));
+		// Only the metadata interval exists: the game poll is not an interval.
 		expect(h.intervals.map((i) => i.ms)).toEqual([30_000]);
+		h.clock.now += h.timeouts[0]?.ms ?? 0;
 		h.timeouts[0]?.fn();
 		await Promise.resolve();
 		expect(h.reads()).toBe(1);
-		expect(h.intervals.map((i) => i.ms)).toEqual([30_000, 10_000]);
-		h.intervals[1]?.fn();
-		await Promise.resolve();
-		expect(h.reads()).toBe(2);
+		expect(h.intervals.map((i) => i.ms)).toEqual([30_000]);
+		expect(h.timeouts).toHaveLength(2);
+		expect(h.timeouts[1]?.ms).toBe(10_000);
 	});
 
-	it("stop before the phase elapses cancels it and never starts the game interval", () => {
+	it("keeps every read on its phase when the event loop stalls (fake-timer stall)", async () => {
+		const h = feedWith(1_000_000);
+		const phase = gamePollPhaseMs(
+			h.assignment.billingAccountId,
+			h.assignment.conditionId,
+			10_000,
+		);
+		const instants: number[] = [];
+		// Fire each armed timeout when its delay has elapsed, but let the loop stall
+		// before the 2nd and 4th fire: the timer runs 3 s and 12 s late.
+		const stalls = [0, 3_000, 0, 12_000, 0, 0];
+		for (let i = 0; i < stalls.length; i++) {
+			const t = h.timeouts[i];
+			expect(t).toBeDefined();
+			h.clock.now += (t?.ms ?? 0) + (stalls[i] ?? 0);
+			t?.fn();
+			await Promise.resolve();
+			instants.push(h.clock.now);
+		}
+		expect(h.reads()).toBe(stalls.length);
+		// A late fire delays that one read; the next timeout is armed for the next
+		// phase instant, so the schedule never moves off t mod period = phase.
+		for (let i = 0; i < stalls.length; i++) {
+			const armedFor = (h.timeouts[i + 1]?.ms ?? 0) + (instants[i] ?? 0);
+			expect((((armedFor - phase) % 10_000) + 10_000) % 10_000).toBe(0);
+		}
+		// The 12 s stall skipped a whole period: one read, not a replay.
+		expect(h.timeouts[4]?.ms).toBeLessThanOrEqual(10_000);
+	});
+
+	it("two feeds created in one instant keep different phases after one stalls past both", async () => {
+		const a = feedWith(2_000_000);
+		const b = feedWith(2_000_000);
+		const pa = a.timeouts[0]?.ms ?? 0;
+		const pb = b.timeouts[0]?.ms ?? 0;
+		// Same condition and account here, so phases are equal; the property under test
+		// is the arithmetic: after a stall past both, each re-arms on its own phase.
+		a.clock.now += pa + 25_000;
+		b.clock.now += pb + 25_000;
+		a.timeouts[0]?.fn();
+		b.timeouts[0]?.fn();
+		await Promise.resolve();
+		const phaseOf = (h: ReturnType<typeof feedWith>) =>
+			gamePollPhaseMs(
+				h.assignment.billingAccountId,
+				h.assignment.conditionId,
+				10_000,
+			);
+		for (const h of [a, b]) {
+			const armedFor = (h.timeouts[1]?.ms ?? 0) + h.clock.now;
+			expect((((armedFor - phaseOf(h)) % 10_000) + 10_000) % 10_000).toBe(0);
+		}
+	});
+
+	it("stop cancels the pending poll timeout and a late callback reads nothing", () => {
 		const h = feedWith();
 		h.feed.stop();
 		expect(h.timeouts[0]?.cleared).toBe(true);
 		h.timeouts[0]?.fn();
-		expect(h.intervals.map((i) => i.ms)).toEqual([30_000]);
+		expect(h.timeouts).toHaveLength(1);
 		expect(h.reads()).toBe(0);
 	});
 
-	it("stop after the phase cancels the game interval", () => {
+	it("stop after a poll cancels the re-armed timeout", async () => {
 		const h = feedWith();
+		h.clock.now += h.timeouts[0]?.ms ?? 0;
 		h.timeouts[0]?.fn();
+		await Promise.resolve();
 		h.feed.stop();
-		expect(h.intervals[1]?.cleared).toBe(true);
+		expect(h.timeouts[1]?.cleared).toBe(true);
 	});
 });

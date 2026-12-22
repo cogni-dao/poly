@@ -807,27 +807,46 @@ export function createMarketMakerFactsFeed(
 		() => void refreshMetadata(),
 		deps.metadataRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.metadataRefreshMs,
 	);
-	// The periodic game poll starts at a fixed per-feed phase (see gamePollPhaseMs):
-	// one read at the phase, then one per period. The caller's explicit `refresh()`
-	// is the read at creation, so the first gap is the phase (under one period) and
-	// every later gap is one period, inside the lane's `gameGapLimitMs`.
+	// The periodic game poll is anchored to the wall clock at a fixed per-feed phase
+	// (see gamePollPhaseMs): one read at every instant t with t mod period = phase.
+	// Each read arms the next from the intended instant, not from when the timer
+	// fired, so a stalled event loop delays one read and never re-aligns feeds the
+	// way a setTimeout(phase) followed by setInterval(period) would. A read missed by
+	// a whole period is skipped, not replayed. The caller's explicit `refresh()` is
+	// the read at creation, so the first gap is under one period and every later gap
+	// is one period, inside the lane's `gameGapLimitMs`.
 	const scheduleTimeout = deps.setTimeout ?? globalThis.setTimeout;
 	const cancelTimeout = deps.clearTimeout ?? globalThis.clearTimeout;
-	let gameTimer: ReturnType<typeof scheduleInterval> | null = null;
-	const gamePhaseTimer = scheduleTimeout(
-		() => {
-			if (stopped) return;
-			void refreshGame();
-			gameTimer = scheduleInterval(() => void refreshGame(), gameRefreshMs);
-			(gameTimer as { unref?: () => void }).unref?.();
-		},
-		gamePollPhaseMs(
-			assignment.billingAccountId,
-			assignment.conditionId,
-			gameRefreshMs,
-		),
+	const pollPhaseMs = gamePollPhaseMs(
+		assignment.billingAccountId,
+		assignment.conditionId,
+		gameRefreshMs,
 	);
-	(gamePhaseTimer as { unref?: () => void }).unref?.();
+	/** The first instant after `nowMs` that is on this feed's phase. */
+	const nextPollInstantAfter = (nowMs: number): number =>
+		nowMs -
+		((((nowMs - pollPhaseMs) % gameRefreshMs) + gameRefreshMs) %
+			gameRefreshMs) +
+		gameRefreshMs;
+	let nextPollAtMs = nextPollInstantAfter(deps.wallNow());
+	let gamePhaseTimer: ReturnType<typeof scheduleTimeout> | null = null;
+	const armGamePoll = (): void => {
+		gamePhaseTimer = scheduleTimeout(
+			() => {
+				if (stopped) return;
+				void refreshGame();
+				const firedAtMs = deps.wallNow();
+				nextPollAtMs += gameRefreshMs;
+				if (nextPollAtMs <= firedAtMs) {
+					nextPollAtMs = nextPollInstantAfter(firedAtMs);
+				}
+				armGamePoll();
+			},
+			Math.max(0, nextPollAtMs - deps.wallNow()),
+		);
+		(gamePhaseTimer as { unref?: () => void }).unref?.();
+	};
+	armGamePoll();
 	(metadataTimer as { unref?: () => void }).unref?.();
 
 	const latestBook = (tokenId: string): MarketMakerBookUpdate | null =>
@@ -900,8 +919,7 @@ export function createMarketMakerFactsFeed(
 			if (stopped) return;
 			stopped = true;
 			cancelInterval(metadataTimer);
-			cancelTimeout(gamePhaseTimer);
-			if (gameTimer !== null) cancelInterval(gameTimer);
+			if (gamePhaseTimer !== null) cancelTimeout(gamePhaseTimer);
 			unsubscribeBooks();
 			listeners.clear();
 			gameListeners.clear();
