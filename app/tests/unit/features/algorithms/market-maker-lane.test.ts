@@ -1616,6 +1616,14 @@ describe("market-maker slate (task.1791071066)", () => {
 		// A lane stopped with a ready market drops the witness unarmed, with its reason.
 		const stopped = await reasons("stop");
 		expect(stopped).toEqual([["unarmed", "lane_stop", expect.any(String)]]);
+		// The entry scan says whether execution and control were available.
+		const scanned = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await scanned.prepare();
+		expect(scanned.phase("entry_scan").at(-1)).toMatchObject({
+			execution_enabled: expect.any(Boolean),
+			control_allowed: expect.any(Boolean),
+		});
+		await scanned.lane.stop();
 	});
 
 	it.each(["control disabled", "revision changed", "risk unclear"] as const)(

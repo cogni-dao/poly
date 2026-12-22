@@ -325,7 +325,6 @@ export interface MarketMakerLaneDeps {
 	readonly clearTimeout?: typeof globalThis.clearTimeout;
 }
 
-/** Live games start within this window before now; the list read is bounded to it. */
 /** bug.5268 — why an armed witness (or its prepared candidate) was dropped. */
 type RevokeReason =
 	| "not_selected"
@@ -338,7 +337,7 @@ type RevokeReason =
 	| "slate_full"
 	| "control_unavailable"
 	| "game_over"
-	| "journal_refused"
+	| "write_refused"
 	| "launch_failed"
 	| "slot_yield"
 	| "risk_halt"
@@ -351,8 +350,10 @@ type RevokeReason =
 	| "list_failed"
 	| "prepare_failed"
 	| "declined_active_record"
-	| "lane_stop";
+	| "lane_stop"
+	| "lane_inactive";
 
+/** Live games start within this window before now; the list read is bounded to it. */
 const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
 
 /**
@@ -2066,7 +2067,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							const active = { ...entering, phase: "active" as const };
 							if (!(await journal.record(active, writable)) || !writable()) {
 								if (witnesses.get(conditionId) === entering)
-									revoke(conditionId, "spent", "journal_refused");
+									revoke(conditionId, "spent", "write_refused");
 								return false;
 							}
 							committedAt.set(active, now());
@@ -2567,7 +2568,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				subscribe(id, candidate);
 				await facts.refresh();
 				if (!live()) {
-					discard(id, "lane_stop");
+					discard(id, "lane_inactive");
 					return;
 				}
 				observe(id);

@@ -772,9 +772,7 @@ describe("maker recovery", () => {
 			const report = vi.fn();
 			const ok = await recoverMakerOrders({
 				ledger: {
-					listMakerRecoveryPage: vi
-						.fn()
-						.mockResolvedValue([{ ...paperRow, mode }]),
+					listMakerRecoveryPage: vi.fn().mockResolvedValue([{ ...paperRow, mode }]),
 					updateStatus,
 				} as never,
 				billingAccountId: "account",
@@ -786,10 +784,7 @@ describe("maker recovery", () => {
 			const phases = report.mock.calls.map(([f]) => f.phase);
 			return { ok, updateStatus, report, phases };
 		};
-		const settled = await run("paper", {
-			status: "not_found",
-			simulatorLost: lost,
-		});
+		const settled = await run("paper", { status: "not_found", simulatorLost: lost });
 		expect(settled.ok).toBe(true);
 		expect(settled.updateStatus).toHaveBeenCalledTimes(1);
 		expect(settled.updateStatus).toHaveBeenCalledWith(
@@ -810,11 +805,7 @@ describe("maker recovery", () => {
 		);
 		expect(settled.phases).toContain("terminal_simulator_lost");
 		expect(settled.phases).not.toContain("read_unconfirmed");
-		const incoherentRow = {
-			...paperRow,
-			attributes: { size_usdc: 4.95, filled_size_usdc: 1 },
-			executed_shares: 0,
-		};
+		const incoherentRow = { ...paperRow, attributes: { size_usdc: 4.95, filled_size_usdc: 1 }, executed_shares: 0 };
 		const incoherentUpdate = vi.fn();
 		const incoherentReport = vi.fn();
 		expect(
@@ -826,18 +817,12 @@ describe("maker recovery", () => {
 				billingAccountId: "account",
 				mode: "paper",
 				report: incoherentReport,
-				cancel: vi.fn(
-					async () => ({ status: "not_found", simulatorLost: lost }) as never,
-				),
-				read: vi.fn(
-					async () => ({ status: "not_found", simulatorLost: lost }) as never,
-				),
+				cancel: vi.fn(async () => ({ status: "not_found", simulatorLost: lost }) as never),
+				read: vi.fn(async () => ({ status: "not_found", simulatorLost: lost }) as never),
 			}),
 		).toBe(false);
 		expect(incoherentUpdate).not.toHaveBeenCalled();
-		expect(incoherentReport.mock.calls.map(([f]) => f.phase)).toContain(
-			"read_unconfirmed",
-		);
+		expect(incoherentReport.mock.calls.map(([f]) => f.phase)).toContain("read_unconfirmed");
 		for (const [mode, read] of [
 			["live", { status: "not_found", simulatorLost: lost }],
 			["paper", { status: "not_found" }],
@@ -1352,9 +1337,7 @@ describe("maker recovery", () => {
 			reason: "order can't be found - already canceled or matched",
 		}));
 		const unreadable = vi.fn(async () => {
-			throw new Error(
-				"PolymarketClobAdapter.getOrder: CLOB read failed (http_status=400)",
-			);
+			throw new Error("PolymarketClobAdapter.getOrder: CLOB read failed (http_status=400)");
 		});
 		expect(
 			await recoverMakerOrders({
@@ -1507,9 +1490,7 @@ describe("maker recovery", () => {
 
 		// Still on the venue's open-order list: never settles.
 		expect(
-			await run({
-				listOpenOrders: vi.fn(async () => [{ orderId: "venue-c5" }]),
-			}),
+			await run({ listOpenOrders: vi.fn(async () => [{ orderId: "venue-c5" }]) }),
 		).toBe(false);
 		// A degraded (non-strict) open-order list never settles.
 		expect(await run({ strictOpenOrders: undefined })).toBe(false);
@@ -1766,8 +1747,7 @@ describe("leader maker control runtime", () => {
 			);
 			expect(
 				setObservation.mock.calls.filter(
-					([, value]) =>
-						(value as { stopStatus: string }).stopStatus === "ENABLED",
+					([, value]) => (value as { stopStatus: string }).stopStatus === "ENABLED",
 				),
 			).toHaveLength(0);
 		} finally {
@@ -1814,9 +1794,7 @@ describe("leader maker control runtime", () => {
 			await vi.advanceTimersByTimeAsync(6000);
 			const enabledAfter = setObservations.mock.calls
 				.slice(before)
-				.flatMap(
-					([items]) => items as { observation: { observedRevision: number } }[],
-				)
+				.flatMap(([items]) => items as { observation: { observedRevision: number } }[])
 				.filter((i) => i.observation.observedRevision === 3);
 			expect(enabledAfter).toHaveLength(0);
 		} finally {
@@ -4070,6 +4048,20 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 			mode = "off";
 			await vi.advanceTimersByTimeAsync(2_000);
 			expect(phases("control_stale_teardown")).toHaveLength(1);
+
+			// Teardown, then Off, then On: the re-enable line never spans the Off period.
+			mode = "ok";
+			await vi.advanceTimersByTimeAsync(2_000);
+			mode = "fail";
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(phases("control_stale_teardown")).toHaveLength(2);
+			mode = "off";
+			await vi.advanceTimersByTimeAsync(5_000);
+			mode = "ok";
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(
+				phases("lane_reenable_ok").filter(([f]) => f.elapsed_ms > 20_000),
+			).toHaveLength(0);
 		} finally {
 			await runtime.stop();
 			vi.useRealTimers();

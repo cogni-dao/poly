@@ -784,6 +784,7 @@ export function startMakerControlRuntime(deps: {
 				nowMs - lastFreshReadAtMs <= MAKER_CONTROL_STALE_TEARDOWN_MS;
 			if (!permitted && !gracePermitted && admitted.has(account)) {
 				if (
+					active() &&
 					running !== undefined &&
 					row?.desiredEnabled &&
 					rev !== undefined &&
@@ -810,6 +811,7 @@ export function startMakerControlRuntime(deps: {
 			if (!gracePermitted) {
 				graceWarnLogged.delete(account);
 			}
+			if (!row?.desiredEnabled) staleTeardownAtMs.delete(account);
 			if (gracePermitted && !graceWarnLogged.has(account)) {
 				graceWarnLogged.add(account);
 				deps.emit(
@@ -1617,6 +1619,7 @@ export function startMakerControlRuntime(deps: {
 					[...stops.values()].map((entry) => entry.stop().catch(() => {})),
 				);
 			stops.clear();
+			staleTeardownAtMs.clear();
 			graceWarnLogged.clear();
 			await Promise.all(
 				[...observers.values()].map((entry) =>
