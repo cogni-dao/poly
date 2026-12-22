@@ -13,7 +13,12 @@
  * @internal
  */
 
-import { monitorEventLoopDelay } from "node:perf_hooks";
+import { readFileSync } from "node:fs";
+import {
+  monitorEventLoopDelay,
+  PerformanceObserver,
+  performance,
+} from "node:perf_hooks";
 import type { NodeStreamPort, ProcessHealthEvent } from "@cogni/node-streams";
 import type { Logger } from "pino";
 
@@ -27,13 +32,65 @@ interface PublisherDeps {
   signal: AbortSignal;
   logger: Logger;
   environment: string;
+  /** Test seam: the cgroup cpu.stat text, or null when unreadable. */
+  readCpuStat?: () => string | null;
+}
+
+/** bug.5283 — the container's CPU throttle counters, cumulative. */
+export interface CgroupCpuStat {
+  readonly source: "v2" | "v1";
+  readonly throttledPeriods: number;
+  readonly throttledMs: number;
+}
+
+/**
+ * Parse a cgroup `cpu.stat`. v2 reports `throttled_usec`, v1 `throttled_time`
+ * (ns); both report `nr_throttled`. Null when the counters are absent.
+ */
+export function parseCgroupCpuStat(text: string): CgroupCpuStat | null {
+  const values = new Map<string, number>();
+  for (const line of text.split("\n")) {
+    const [key, raw] = line.trim().split(/\s+/);
+    const value = Number(raw);
+    if (key && Number.isFinite(value)) values.set(key, value);
+  }
+  const periods = values.get("nr_throttled");
+  if (periods === undefined) return null;
+  const usec = values.get("throttled_usec");
+  if (usec !== undefined) {
+    return { source: "v2", throttledPeriods: periods, throttledMs: usec / 1e3 };
+  }
+  const nsec = values.get("throttled_time");
+  if (nsec !== undefined) {
+    return { source: "v1", throttledPeriods: periods, throttledMs: nsec / 1e6 };
+  }
+  return null;
+}
+
+const CGROUP_CPU_STAT_PATHS = [
+  "/sys/fs/cgroup/cpu.stat",
+  "/sys/fs/cgroup/cpu/cpu.stat",
+] as const;
+
+function readCgroupCpuStatText(): string | null {
+  for (const path of CGROUP_CPU_STAT_PATHS) {
+    try {
+      return readFileSync(path, "utf8");
+    } catch {
+      // Not mounted here (local dev, tests): try the next path, then null.
+    }
+  }
+  return null;
 }
 
 /**
  * Start process health publisher. Call once after container wiring.
  * Publishes heap/RSS/uptime/event-loop-delay every 60s, and logs the window's
  * event-loop delay max/p99 (bug.5520). The histogram resets each window so
- * both figures describe the last 60s, not process lifetime.
+ * both figures describe the last 60s, not process lifetime. The same line
+ * carries the window's CPU time, GC pauses and container CPU-throttle delta
+ * (bug.5283), so a stalled minute says whether the cause was synchronous work,
+ * a GC pause, CPU throttling, or none of them (blocked on I/O).
  *
  * This is the ONLY acceptable bootstrap publisher pattern.
  * External sources (GitHub, Polymarket, etc.) flow through
@@ -45,21 +102,86 @@ export function startProcessHealthPublisher({
   signal,
   logger,
   environment,
+  readCpuStat: readCpuStatDep,
 }: PublisherDeps): void {
   const histogram = monitorEventLoopDelay({ resolution: 20 });
   histogram.enable();
   signal.addEventListener("abort", () => histogram.disable());
 
+  // bug.5283 — what the process was doing in a stalled minute, on the same
+  // line as the stall: CPU time against wall time, GC pauses, container CPU
+  // throttling. Observation only; it changes no read, write or timer.
+  let gcPauseTotalMs = 0;
+  let gcPauseMaxMs = 0;
+  let gcCount = 0;
+  try {
+    const gcObserver = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        gcPauseTotalMs += entry.duration;
+        gcPauseMaxMs = Math.max(gcPauseMaxMs, entry.duration);
+        gcCount += 1;
+      }
+    });
+    gcObserver.observe({ entryTypes: ["gc"] });
+    signal.addEventListener("abort", () => gcObserver.disconnect());
+  } catch {
+    // GC entries unavailable on this runtime: the fields read 0, the rest stay.
+  }
+  const readCpuStat = readCpuStatDep ?? readCgroupCpuStatText;
+  let lastCpu = process.cpuUsage();
+  let lastWallMs = performance.now();
+  let lastThrottle: CgroupCpuStat | null = null;
+
   const publish = async () => {
     const eventLoopDelayMaxMs = Math.round(histogram.max / 1e6);
     const eventLoopDelayP99Ms = Math.round(histogram.percentile(99) / 1e6);
     histogram.reset();
+    const nowMs = performance.now();
+    const cpu = process.cpuUsage();
+    const cpuUserMs = Math.round((cpu.user - lastCpu.user) / 1e3);
+    const cpuSystemMs = Math.round((cpu.system - lastCpu.system) / 1e3);
+    const elapsedMs = Math.round(nowMs - lastWallMs);
+    lastCpu = cpu;
+    lastWallMs = nowMs;
+    let throttledPeriods: number | null = null;
+    let throttledMs: number | null = null;
+    let cgroupSource: "v2" | "v1" | null = null;
+    try {
+      const text = readCpuStat();
+      const stat = text === null ? null : parseCgroupCpuStat(text);
+      if (stat) {
+        cgroupSource = stat.source;
+        if (lastThrottle?.source === stat.source) {
+          throttledPeriods =
+            stat.throttledPeriods - lastThrottle.throttledPeriods;
+          throttledMs = Math.round(stat.throttledMs - lastThrottle.throttledMs);
+        }
+        lastThrottle = stat;
+      }
+    } catch {
+      // The counters are best effort; the line still goes out.
+    }
+    const gcTotalMs = Math.round(gcPauseTotalMs);
+    const gcMaxMs = Math.round(gcPauseMaxMs);
+    const gcWindowCount = gcCount;
+    gcPauseTotalMs = 0;
+    gcPauseMaxMs = 0;
+    gcCount = 0;
     logger.info(
       {
         event: EVENT_NAMES.PROCESS_EVENT_LOOP_DELAY,
         event_loop_delay_max_ms: eventLoopDelayMaxMs,
         event_loop_delay_p99_ms: eventLoopDelayP99Ms,
         window_ms: HEALTH_INTERVAL_MS,
+        window_elapsed_ms: elapsedMs,
+        cpu_user_ms: cpuUserMs,
+        cpu_system_ms: cpuSystemMs,
+        gc_pause_total_ms: gcTotalMs,
+        gc_pause_max_ms: gcMaxMs,
+        gc_count: gcWindowCount,
+        cgroup_cpu_stat: cgroupSource,
+        cgroup_throttled_periods: throttledPeriods,
+        cgroup_throttled_ms: throttledMs,
       },
       "event loop delay"
     );

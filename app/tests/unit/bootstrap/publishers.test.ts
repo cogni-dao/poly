@@ -14,7 +14,10 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { startProcessHealthPublisher } from "@/bootstrap/publishers";
+import {
+  parseCgroupCpuStat,
+  startProcessHealthPublisher,
+} from "@/bootstrap/publishers";
 import { EVENT_NAMES } from "@/shared/observability/events";
 
 function createMockPort() {
@@ -178,5 +181,106 @@ describe("startProcessHealthPublisher", () => {
     await vi.advanceTimersByTimeAsync(120_000); // two intervals
     // Should still be 1 (initial only, no interval fires after abort)
     expect(port.publish).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("parseCgroupCpuStat (bug.5283)", () => {
+  it("reads cgroup v2 throttle counters in ms", () => {
+    expect(
+      parseCgroupCpuStat(
+        "usage_usec 100\nnr_periods 50\nnr_throttled 7\nthrottled_usec 2500000\n"
+      )
+    ).toEqual({ source: "v2", throttledPeriods: 7, throttledMs: 2500 });
+  });
+
+  it("reads cgroup v1 throttle counters (ns) in ms", () => {
+    expect(
+      parseCgroupCpuStat("nr_periods 50\nnr_throttled 3\nthrottled_time 4000000\n")
+    ).toEqual({ source: "v1", throttledPeriods: 3, throttledMs: 4 });
+  });
+
+  it("is null when the counters are absent", () => {
+    expect(parseCgroupCpuStat("usage_usec 100\n")).toBeNull();
+    expect(parseCgroupCpuStat("")).toBeNull();
+  });
+});
+
+describe("process health stall attribution fields (bug.5283)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("puts CPU, GC and wall time on the event-loop line and the throttle delta from the second window", async () => {
+    const port = createMockPort();
+    const logger = createMockLogger();
+    const controller = new AbortController();
+    const stats = [
+      "nr_periods 10\nnr_throttled 2\nthrottled_usec 1000000\n",
+      "nr_periods 20\nnr_throttled 5\nthrottled_usec 4500000\n",
+    ];
+    let reads = 0;
+    startProcessHealthPublisher({
+      port: port as never,
+      streamKey: "node:test:events",
+      signal: controller.signal,
+      logger: logger as never,
+      environment: "test",
+      readCpuStat: () => stats[Math.min(reads++, stats.length - 1)] ?? null,
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    const first = logger.info.mock.calls[0]?.[0];
+    expect(first).toMatchObject({
+      event: EVENT_NAMES.PROCESS_EVENT_LOOP_DELAY,
+      cgroup_cpu_stat: "v2",
+      cgroup_throttled_periods: null,
+      cgroup_throttled_ms: null,
+    });
+    for (const key of [
+      "window_elapsed_ms",
+      "cpu_user_ms",
+      "cpu_system_ms",
+      "gc_pause_total_ms",
+      "gc_pause_max_ms",
+      "gc_count",
+    ]) {
+      expect(typeof first[key]).toBe("number");
+    }
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    const second = logger.info.mock.calls[1]?.[0];
+    expect(second).toMatchObject({
+      cgroup_cpu_stat: "v2",
+      cgroup_throttled_periods: 3,
+      cgroup_throttled_ms: 3500,
+    });
+
+    controller.abort();
+  });
+
+  it("still logs the line when the cgroup counters are unreadable or throw", async () => {
+    const port = createMockPort();
+    const logger = createMockLogger();
+    const controller = new AbortController();
+    startProcessHealthPublisher({
+      port: port as never,
+      streamKey: "node:test:events",
+      signal: controller.signal,
+      logger: logger as never,
+      environment: "test",
+      readCpuStat: () => {
+        throw new Error("no cgroup here");
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(logger.info.mock.calls[0]?.[0]).toMatchObject({
+      event: EVENT_NAMES.PROCESS_EVENT_LOOP_DELAY,
+      cgroup_cpu_stat: null,
+      cgroup_throttled_ms: null,
+    });
+    controller.abort();
   });
 });
