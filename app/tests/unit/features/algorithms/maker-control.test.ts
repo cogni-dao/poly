@@ -1543,6 +1543,55 @@ describe("maker recovery", () => {
 			]);
 		});
 
+		it("counts a live run through alternating refusal kinds, as #689 does", async () => {
+			const h = await setup("venue-5262-alt", () => []);
+			let n = 0;
+			const { recoverMakerOrders } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			const ledger = {
+				listMakerRecoveryPage: vi.fn().mockResolvedValue([
+					{
+						client_order_id: "c-alt",
+						order_id: "venue-5262-alt",
+						mode: "live",
+						status: "canceled",
+						created_at: new Date("2026-12-14T00:00:00Z"),
+						updated_at: new Date("2026-12-14T00:00:00Z"),
+						attributes: { condition_id: `0x${"d".repeat(64)}` },
+					},
+				]),
+				recordMakerCancelAck: vi.fn(),
+				updateStatus: h.updateStatus,
+			} as never;
+			const pass = () =>
+				recoverMakerOrders({
+					ledger,
+					billingAccountId: "acct-5262-alt",
+					mode: "live",
+					report: vi.fn(),
+					cancel: vi.fn(async () =>
+						++n % 2
+							? { status: "not_canceled" as const, reason: "matched" }
+							: { status: "not_found" as const },
+					),
+					read: vi.fn(async () => {
+						throw new Error("CLOB read failed (http_status=503)");
+					}),
+					strictOpenOrders: true,
+					listOpenOrders: vi.fn(async () => []),
+					readTrades: vi.fn().mockResolvedValue({
+						orderId: "venue-5262-alt",
+						filledShares: 0,
+						filledUsdc: 0,
+						fillPrice: null,
+						tradeIds: [],
+					}),
+				});
+			for (let i = 1; i < h.N; i++) expect(await pass()).toBe(false);
+			expect(await pass()).toBe(true);
+		});
+
 		it("starts the count over when a pass is not a counted pass (the cancel is acknowledged)", async () => {
 			const h = await setup("venue-5262-c", () => []);
 			for (let i = 1; i < h.N; i++) expect(await h.pass()).toBe(false);
