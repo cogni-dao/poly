@@ -21,7 +21,8 @@ export function makerEntryWriter(
 			const spent = admission || e.phase === "spent" ? e.expiresAtMs : null;
 			const [result] = await tx.execute(sql`
 			 with control as materialized (
-			  select billing_account_id, environment, algorithm_id, revision
+			  select billing_account_id, environment, algorithm_id, revision,
+			   coalesce(enabled_revision, revision) enabled_from
 			  from poly_algorithm_controls
 			  where billing_account_id=${scope.billingAccountId} and environment=${scope.environment}
 			   and algorithm_id=${scope.algorithmId} and revision=${e.revision}
@@ -42,12 +43,13 @@ export function makerEntryWriter(
 			   ${e.armedAtMs},${e.enteredAtMs},${spent},${new Date(e.expiresAtMs).toISOString()}::timestamptz
 			  from control
 			  where not exists(select from prior where control_revision > ${e.revision})
-			   -- bug.5299: revision, config and both times identify the admission; a
-			   -- new planner version re-stamps an active record it adopted.
+			   -- bug.5306: both times identify the admission, which lives from the last
+			   -- enable until Off; a new lane (new revision, config or planner) re-stamps
+			   -- an active record it adopted.
 			   and (${e.phase !== "active"}::boolean or exists(
-			   select from prior where phase in ('entering','active') and control_revision=${e.revision}
-			    and config_hash=${scope.configHash}
-			    and armed_at_ms=${e.armedAtMs} and entered_at_ms=${e.enteredAtMs}
+			   select from prior p join control c using (billing_account_id,environment,algorithm_id)
+			    where p.phase in ('entering','active') and p.control_revision >= c.enabled_from
+			    and p.armed_at_ms=${e.armedAtMs} and p.entered_at_ms=${e.enteredAtMs}
 			  ))
 			  on conflict (billing_account_id,environment,algorithm_id,condition_id) do update set
 			   (control_revision,config_hash,planner_digest,phase,event_id,event_slug,sport_tag,
@@ -85,16 +87,20 @@ export function makerEntryWriter(
 		});
 }
 
-/** Only this exact policy and venue may inherit admission. Old trial rows
- * cannot match the versioned config hash. An active record from an older planner
- * digest is still returned, with its digest, so the next planner version can
- * inherit the live game (bug.5299); armed, spent and entering rows need the
- * current digest. Limit the boot read without changing the pool. */
+/** A game admitted since the last enable survives every later revision until Off
+ * (bug.5306): active rows load from `enabledRevision` on, any config or planner
+ * digest, and the lane restores each through its one path; spent rows load from the
+ * same bound at the current digest, so a barred game stays barred; armed and
+ * entering rows need the current revision, config and digest. A null
+ * `enabledRevision` reads as `revision` (today's rule). Limit the boot read without
+ * changing the pool. */
 export async function readMakerEntries(
 	db: Database,
 	scope: MakerEntryScope,
 	revision: number,
+	enabledRevision: number | null = null,
 ): Promise<MakerEntry[]> {
+	const from = Math.min(enabledRevision ?? revision, revision);
 	const rows = await db.transaction(async (tx) => {
 		await tx.execute(sql`select set_config('statement_timeout','2500ms',true)`);
 		return tx.execute(sql`
@@ -102,9 +108,11 @@ export async function readMakerEntries(
  start_ms,end_ms,tokens,armed_at_ms,entered_at_ms,extract(epoch from expires_at)*1000 expiry,planner_digest
  from poly_maker_runtime_state
  where billing_account_id=${scope.billingAccountId} and environment=${scope.environment}
- and algorithm_id=${scope.algorithmId} and control_revision=${revision}
- and config_hash=${scope.configHash}
- and (phase = 'active' or planner_digest=${scope.plannerDigest})
+ and algorithm_id=${scope.algorithmId}
+ and control_revision>=${from} and control_revision<=${revision}
+ and (phase = 'active'
+  or (phase = 'spent' and planner_digest=${scope.plannerDigest})
+  or (control_revision=${revision} and config_hash=${scope.configHash} and planner_digest=${scope.plannerDigest}))
  and expires_at>now() and phase in ('active','armed','spent','entering')
  and armed_at_ms > 0 and armed_at_ms <= extract(epoch from now())*1000
  and (phase <> 'active' or (entered_at_ms>=armed_at_ms and entered_at_ms<=extract(epoch from now())*1000))

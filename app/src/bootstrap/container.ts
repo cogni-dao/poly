@@ -3450,14 +3450,16 @@ function createContainer(): Container {
 							return market;
 						};
 						const scope = laneModule.makerEntryScope(control, laneVenue);
-						const restoreEntries =
-							control.desiredEnabled && control.priorEnabled
-								? await readMakerEntries(
-										getServiceReadDb(),
-										scope,
-										control.revision,
-									)
-								: [];
+						// bug.5306: every On boot restores the games admitted since the last
+						// enable; a fresh enable has no row at or above its own revision.
+						const restoreEntries = control.desiredEnabled
+							? await readMakerEntries(
+									getServiceReadDb(),
+									scope,
+									control.revision,
+									control.enabledRevision ?? null,
+								)
+							: [];
 						if (!current()) {
 							await marketSources.close();
 							return;

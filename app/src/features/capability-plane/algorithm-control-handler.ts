@@ -514,11 +514,24 @@ const applyAlgorithmCommand = async (
 				code: "revision_conflict",
 				message: "Refresh the algorithm settings before changing them",
 			};
-		if (control.desired_enabled !== 0)
+		// bug.5306: configure applies while On. The running lane stops at the
+		// revision change and the games in play are restored under the new policy;
+		// an On account still passes enable's own checks.
+		const enabledNow = control.desired_enabled === 1;
+		if (enabledNow && !control.has_wallet_connection)
 			return {
 				status: "conflict",
-				code: "already_enabled",
-				message: "Disable the algorithm before updating configuration",
+				code: "wallet_connection_missing",
+				message: "Connect an active trading wallet before enabling",
+			};
+		if (
+			enabledNow &&
+			!MarketMakerControlPolicySchema.safeParse(input.config).success
+		)
+			return {
+				status: "conflict",
+				code: "config_invalid",
+				message: "Configure a valid policy before enabling",
 			};
 		const wasConfigured = MarketMakerControlPolicySchema.safeParse(
 			control.config,
@@ -550,7 +563,7 @@ const applyAlgorithmCommand = async (
 		);
 		const result: WriteOutput = { revision, status: "accepted" };
 		await tx.execute(
-			sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, before: { enabled: false, revision: control.revision, configured: wasConfigured }, after: { enabled: false, revision, configured: true } })}::jsonb)`,
+			sql`insert into poly_algorithm_commands (billing_account_id, environment, algorithm_id, idempotency_key, actor_id, grant_id, request, result) values (${accountId}, ${environment}, ${input.algorithm_id}, ${input.idempotency_key}, ${principalId}, ${grantId}, ${JSON.stringify(input)}::jsonb, ${JSON.stringify({ ...result, before: { enabled: enabledNow, revision: control.revision, configured: wasConfigured }, after: { enabled: enabledNow, revision, configured: true } })}::jsonb)`,
 		);
 		return { status: "ok", data: result };
 	}

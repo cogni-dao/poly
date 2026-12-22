@@ -470,6 +470,81 @@ describe("maker configure, enable, disable and idempotency", () => {
 		});
 		expect(params).toContain(originalRiskStart.toISOString());
 	});
+	it("configure applies while On, keeps enable's checks, and records the account as still On (bug.5306)", async () => {
+		const { PgDialect } = await import("drizzle-orm/pg-core");
+		const { createAlgorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const dialect = new PgDialect();
+		const onRow = (patch: Record<string, unknown> = {}) => ({
+			environment: "production",
+			revision: 7,
+			desired_enabled: 1,
+			config: VALID_POLICY,
+			risk_start: new Date("2026-12-10T00:00:00Z"),
+			observed_revision: 7,
+			stop_status: "ENABLED",
+			observation_fresh: true,
+			has_wallet_connection: true,
+			...patch,
+		});
+		const configure = {
+			billing_account_id: "account",
+			algorithm_id: "poly.market-maker.two-sided" as const,
+			action: "configure" as const,
+			expected_revision: 7,
+			idempotency_key: "k-on",
+			config: VALID_POLICY,
+		};
+		const statements: string[] = [];
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([onRow()])
+			.mockImplementation(
+				async (q: Parameters<typeof dialect.sqlToQuery>[0]) => {
+					const query = dialect.sqlToQuery(q);
+					statements.push(`${query.sql} ${JSON.stringify(query.params)}`);
+					return [];
+				},
+			);
+		expect(
+			await createAlgorithmApplyHandler("production")(
+				{ execute } as never,
+				configure,
+				context,
+			),
+		).toEqual({ status: "ok", data: { revision: 8, status: "accepted" } });
+		const update = statements.find((q) =>
+			q.includes("update poly_algorithm_controls"),
+		);
+		// The handler never writes desired_enabled or enabled_revision on configure.
+		expect(update).toBeDefined();
+		expect(update).not.toContain("desired_enabled");
+		expect(update).not.toContain("enabled_revision");
+		const command = statements.find((q) =>
+			q.includes("insert into poly_algorithm_commands"),
+		);
+		expect(command).toContain(
+			'\\"after\\":{\\"enabled\\":true,\\"revision\\":8',
+		);
+
+		const refused = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([onRow({ has_wallet_connection: false })]);
+		expect(
+			await createAlgorithmApplyHandler("production")(
+				{ execute: refused } as never,
+				configure,
+				context,
+			),
+		).toMatchObject({ status: "conflict", code: "wallet_connection_missing" });
+	});
 	it("permits enable uniformly across local, candidate-a, and production without historical/stale lockouts", async () => {
 		const { createAlgorithmApplyHandler } = await import(
 			"@/features/capability-plane/algorithm-control-handler"
