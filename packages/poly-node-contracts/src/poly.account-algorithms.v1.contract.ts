@@ -50,9 +50,22 @@ export const MarketMakerPlannerConfigSchema = z
 		skewSharesPerTick: z.number().gt(0).lte(1000).optional(),
 		// Light-leg take band (task.1791071183); absent = no take.
 		takerHedgeBandShares: z.number().min(0).max(10_000).optional(),
+		// Hedge-cap basis (bug.5273); absent = whole-token VWAP.
+		hedgeCapBasis: z.literal("unmatched").optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
+		if (
+			cfg.hedgeCapBasis !== undefined &&
+			(cfg.engineVersion !== "v1" || cfg.maxHedgePairSum === undefined)
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["hedgeCapBasis"],
+				message:
+					'hedgeCapBasis requires engineVersion "v1" and maxHedgePairSum',
+			});
+		}
 		if (cfg.takerHedgeBandShares !== undefined && cfg.engineVersion !== "v1") {
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,
@@ -138,10 +151,7 @@ export function marketMakerTargetLiveSlots(input: {
 		input.market.kind === "ranked_universe"
 			? Math.min(input.market.liveSlots, input.maxMarkets)
 			: input.maxMarkets;
-	return Math.min(
-		MARKET_MAKER_MAX_LIVE_SLOTS,
-		Math.max(1, Math.floor(wanted)),
-	);
+	return Math.min(MARKET_MAKER_MAX_LIVE_SLOTS, Math.max(1, Math.floor(wanted)));
 }
 
 export const MarketMakerControlPolicySchema = z

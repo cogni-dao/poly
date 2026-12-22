@@ -126,22 +126,60 @@ export function marketMakerAccountFacts(
 	rows: readonly MarketExposureRow[],
 	ownTargetId: string,
 	observedAtMs: number,
+	options: { readonly hedgeCapBasis?: "unmatched" | undefined } = {},
 ): MarketMakerAccountFacts {
-	const holdings = rows
-		.filter(
-			(row) =>
-				row.target_id === ownTargetId &&
-				row.token_id !== null &&
-				row.executed_shares > 0,
-		)
-		.map((row) => ({
-			tokenId: row.token_id as string,
-			shares: row.executed_shares,
-			costUsdc: row.executed_usdc,
-		}))
-		.sort((a, b) =>
-			a.tokenId < b.tokenId ? -1 : a.tokenId > b.tokenId ? 1 : 0,
-		);
+	const ownRows = rows.filter(
+		(row) =>
+			row.target_id === ownTargetId &&
+			row.token_id !== null &&
+			row.executed_shares > 0,
+	);
+	const byToken = (a: { tokenId: string }, b: { tokenId: string }) =>
+		a.tokenId < b.tokenId ? -1 : a.tokenId > b.tokenId ? 1 : 0;
+	// bug.5273: with `hedgeCapBasis` set, one holding per token carries its lots,
+	// merged across the token's rows and ordered by fill time, then client order
+	// id (empty last). The two sort keys are dropped here, so no stamp reaches the
+	// hashed facts. Key absent: holdings and facts are exactly as before.
+	const holdings =
+		options.hedgeCapBasis === "unmatched"
+			? [...new Set(ownRows.map((row) => row.token_id as string))]
+					.map((tokenId) => {
+						const group = ownRows.filter((row) => row.token_id === tokenId);
+						const allLots = group.every((row) => row.lots !== undefined);
+						const lots = allLots
+							? group
+									.flatMap((row) => row.lots ?? [])
+									.sort(
+										(x, y) =>
+											x.atMs - y.atMs ||
+											(x.clientOrderId === "" ? 1 : 0) -
+												(y.clientOrderId === "" ? 1 : 0) ||
+											(x.clientOrderId < y.clientOrderId
+												? -1
+												: x.clientOrderId > y.clientOrderId
+													? 1
+													: 0),
+									)
+									.map((lot) => ({
+										shares: lot.shares,
+										costUsdc: lot.costUsdc,
+									}))
+							: undefined;
+						return {
+							tokenId,
+							shares: group.reduce((sum, row) => sum + row.executed_shares, 0),
+							costUsdc: group.reduce((sum, row) => sum + row.executed_usdc, 0),
+							...(lots !== undefined ? { lots } : {}),
+						};
+					})
+					.sort(byToken)
+			: ownRows
+					.map((row) => ({
+						tokenId: row.token_id as string,
+						shares: row.executed_shares,
+						costUsdc: row.executed_usdc,
+					}))
+					.sort(byToken);
 	const foreignExposure = rows
 		.filter((row) => row.target_id !== ownTargetId)
 		.map((row) => ({
@@ -642,6 +680,7 @@ export function createMarketMakerRuntime(
 						mergedRows,
 						deps.targetId,
 						exposure.observedAtMs,
+						{ hedgeCapBasis: deps.assignment.config.hedgeCapBasis },
 					);
 		const fillTimestamps =
 			lastFillAtByToken.size > 0
