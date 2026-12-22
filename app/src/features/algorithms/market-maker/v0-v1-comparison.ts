@@ -15,6 +15,7 @@
  *   on both sides and reporting `unavailable` on truncation or error.
  */
 
+import { resolveTapeMarkoutPrice } from "./maker-markout";
 import {
 	type CancelHealthInput,
 	collectConditionGroups,
@@ -313,31 +314,6 @@ function summarizeMarkoutHorizon(input: {
 		return closest ? closest.mid : null;
 	};
 
-	const resolveFromTrades = (
-		prints: readonly MakerTradePrint[],
-		fillTs: number,
-		targetTs: number,
-	): number | null => {
-		let weightedSum = 0;
-		let weightTotal = 0;
-		let lastBeforeTarget: MakerTradePrint | null = null;
-		for (const p of prints) {
-			if (p.timestampMs <= fillTs) continue;
-			if (p.timestampMs > targetTs + MARKOUT_WINDOW_MS) break;
-			if (p.timestampMs <= targetTs) lastBeforeTarget = p;
-			if (Math.abs(p.timestampMs - targetTs) <= MARKOUT_WINDOW_MS) {
-				const w =
-					typeof p.size === "number" && Number.isFinite(p.size) && p.size > 0
-						? p.size
-						: 1;
-				weightedSum += p.price * w;
-				weightTotal += w;
-			}
-		}
-		if (weightTotal > 0) return weightedSum / weightTotal;
-		return lastBeforeTarget ? lastBeforeTarget.price : null;
-	};
-
 	for (const fill of input.fills) {
 		if (fill.side.toUpperCase() !== "BUY") continue;
 		if (
@@ -371,7 +347,12 @@ function summarizeMarkoutHorizon(input: {
 		if (truncatedTradeConditions.has(cid)) partial = true;
 		const prints = sortedTradesByKey.get(key);
 		if (prints) {
-			const proxy = resolveFromTrades(prints, fill.timestampMs, targetTs);
+			const proxy = resolveTapeMarkoutPrice(
+				prints,
+				fill.tokenId,
+				fill.timestampMs,
+				targetTs,
+			);
 			if (proxy !== null) {
 				proxyDeltas.push(proxy - fill.price);
 				continue;

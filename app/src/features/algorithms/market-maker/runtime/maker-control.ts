@@ -37,6 +37,23 @@ export function createMakerControlFence(
 			const age = now() - snapshot.readAt;
 			return age >= 0 && age <= 5_000;
 		},
+		/**
+		 * bug.5242 (poly-service-pool-statements, Disabled lane): the entry journal's skip
+		 * predicate. A control read that said disabled at revision R stays true for R forever:
+		 * every control change writes revision+1 with a compare-and-set, no row is deleted, and
+		 * the snapshot is replaced only by a later successful read. So no age test: a read
+		 * outage must not make a disabled lane write again. No snapshot, an enabled snapshot or a
+		 * different revision read false (the lane writes, as before). `allows` and `isOff` keep
+		 * their five-second freshness: a stale read never admits trading or confirms a stop.
+		 */
+		isOffAtRevision(accountId: string, revision: number): boolean {
+			const snapshot = snapshots.get(accountId);
+			return (
+				snapshot !== undefined &&
+				!snapshot.enabled &&
+				snapshot.revision === revision
+			);
+		},
 		clear(): void {
 			snapshots.clear();
 		},

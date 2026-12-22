@@ -6,9 +6,12 @@
  * Zero I/O, zero clocks, and outside `planner/` so `MARKET_MAKER_PLANNER_DIGEST` stays untouched.
  */
 
+import { computeMakerMarkout, normalizeConditionKey } from "./maker-markout";
+
+export { normalizeConditionKey };
+
 const DAY_MS = 86_400_000;
 const NOON_MS = 43_200_000;
-const POLYMARKET_MARKET_PREFIX = "prediction-market:polymarket:";
 
 export const DEFAULT_CANCEL_P95_LIMIT_MS = 2_000;
 export const DEFAULT_CANCEL_MIN_SAMPLES = 20;
@@ -217,14 +220,6 @@ export interface ConditionAggregate {
 }
 
 /** Normalizes condition IDs across ledger rows, Data API fills, and Gamma markets. */
-export function normalizeConditionKey(raw: string): string {
-	const trimmed = raw.trim().toLowerCase();
-	if (trimmed.startsWith(POLYMARKET_MARKET_PREFIX)) {
-		return trimmed.slice(POLYMARKET_MARKET_PREFIX.length);
-	}
-	return trimmed;
-}
-
 /** Computes the 12:00Z UTC night session start timestamp from an instant. */
 export function computeMakerNightStartMs(nowMs: number): number {
 	return Math.floor((nowMs - NOON_MS) / DAY_MS) * DAY_MS + NOON_MS;
@@ -578,46 +573,6 @@ function summarizeNightSafety(
 	};
 }
 
-const MARKOUT_TOLERANCE_MS = 5_000;
-
-function resolveMarkoutSamplePrice(
-	sortedTrades: readonly MakerTradePrint[],
-	tokenId: string,
-	fillTimestampMs: number,
-	targetTs: number,
-): number | null {
-	let weightedShares = 0;
-	let weightedNotional = 0;
-	let lastBeforeTarget: MakerTradePrint | null = null;
-
-	for (const trade of sortedTrades) {
-		if (trade.tokenId !== tokenId) continue;
-		if (trade.timestampMs <= fillTimestampMs) continue;
-		if (!Number.isFinite(trade.price)) continue;
-
-		// Parity with market-maker-canary-read.mjs: size-weighted prints in [target ± 5s],
-		// else the latest print inside (fillTs, targetTs]; never unbounded hours later.
-		if (Math.abs(trade.timestampMs - targetTs) <= MARKOUT_TOLERANCE_MS) {
-			const sz =
-				typeof trade.size === "number" &&
-				Number.isFinite(trade.size) &&
-				trade.size > 0
-					? trade.size
-					: 1;
-			weightedShares += sz;
-			weightedNotional += sz * trade.price;
-		}
-		if (trade.timestampMs <= targetTs) {
-			lastBeforeTarget = trade;
-		} else if (trade.timestampMs > targetTs + MARKOUT_TOLERANCE_MS) {
-			break;
-		}
-	}
-
-	if (weightedShares > 0) return weightedNotional / weightedShares;
-	return lastBeforeTarget ? lastBeforeTarget.price : null;
-}
-
 function summarizeMarkout60s(
 	fills: readonly MakerFillInput[],
 	sinceMs: number,
@@ -630,79 +585,26 @@ function summarizeMarkout60s(
 	readonly markout60s: MakerMarkoutSummary;
 	readonly markoutPartial: boolean;
 } {
-	let markoutPartial = false;
-	const sortedTradesByCond = new Map<string, readonly MakerTradePrint[]>();
-	const getSortedTrades = (conditionId: string): readonly MakerTradePrint[] => {
-		const cached = sortedTradesByCond.get(conditionId);
-		if (cached) return cached;
-		const raw = tradesByCondition.get(conditionId) ?? [];
-		const sorted = [...raw].sort((a, b) => a.timestampMs - b.timestampMs);
-		sortedTradesByCond.set(conditionId, sorted);
-		return sorted;
-	};
-
-	const deltas: number[] = [];
-	for (const fill of fills) {
-		if (fill.side.toUpperCase() !== "BUY") continue;
-		if (fill.timestampMs === undefined || !Number.isFinite(fill.timestampMs)) {
-			continue;
-		}
-		if (!isInHalfOpenWindow(fill.timestampMs, sinceMs, untilMs)) continue;
-		if (typeof fill.price !== "number" || !Number.isFinite(fill.price)) {
-			continue;
-		}
-		const conditionId = normalizeConditionKey(fill.conditionId);
-		if (!conditionId || contaminated.has(conditionId)) continue;
-
-		if (truncatedTradeConditions.has(conditionId)) {
-			markoutPartial = true;
-		}
-
-		const targetTs = fill.timestampMs + horizonMs;
-		if (targetTs > untilMs) continue;
-
-		const trades = getSortedTrades(conditionId);
-		const laterPrice = resolveMarkoutSamplePrice(
-			trades,
-			fill.tokenId,
-			fill.timestampMs,
-			targetTs,
-		);
-		if (laterPrice !== null) {
-			deltas.push(laterPrice - fill.price);
-		}
-	}
-
-	const n = deltas.length;
-	if (n === 0) {
-		return {
-			markout60s: { horizonMs, n: 0, mean: null, std: null, tStat: null },
-			markoutPartial,
-		};
-	}
-
-	let sum = 0;
-	for (const d of deltas) sum += d;
-	const mean = sum / n;
-	if (n < 2) {
-		return {
-			markout60s: { horizonMs, n, mean, std: null, tStat: null },
-			markoutPartial,
-		};
-	}
-
-	let sumSq = 0;
-	for (const d of deltas) {
-		const diff = d - mean;
-		sumSq += diff * diff;
-	}
-	const std = Math.sqrt(sumSq / (n - 1));
-	const se = std / Math.sqrt(n);
-	const tStat = se > 0 ? mean / se : null;
-
+	// ONE_CALCULATOR: the tape rule lives in maker-markout.ts (poly.maker-markout@1).
+	const { byHorizon, partial } = computeMakerMarkout({
+		fills,
+		sinceMs,
+		untilMs,
+		horizonsMs: [horizonMs],
+		contaminated,
+		tradesByCondition,
+		truncatedTradeConditions,
+	});
+	const h = byHorizon[horizonMs];
 	return {
-		markout60s: { horizonMs, n, mean, std, tStat },
-		markoutPartial,
+		markout60s: {
+			horizonMs,
+			n: h?.n ?? 0,
+			mean: h?.mean ?? null,
+			std: h?.std ?? null,
+			tStat: h?.tStat ?? null,
+		},
+		markoutPartial: partial,
 	};
 }
 
