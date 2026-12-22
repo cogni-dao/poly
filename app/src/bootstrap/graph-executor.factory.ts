@@ -58,7 +58,10 @@ import {
   POLY_FAILURE_BUG_FILE_ENVELOPE_VERSION,
   POLY_FAILURE_BUG_FILE_TOOL_NAME,
 } from "@cogni/poly-graphs";
-import { refusalMessage } from "@/features/agent-tools";
+import {
+  refusalMessage,
+  usesFailureBugRunSlot,
+} from "@/features/agent-tools";
 import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared";
 import type { WriteRunKind } from "@cogni/work-items";
 import {
@@ -803,8 +806,8 @@ function composeScheduleTools(
         "This run already recorded one hypothesis. Record at most one in a tick; put anything else in your receipt."
       )
     : undefined;
-  // One failure bug a run, counted by what was CREATED (task.1791071150): a refusal or an `exists` answer is an
-  // ordinary result and keeps the slot. A second created bug is refused here with the tool's own typed answer and
+  // One failure bug a run, counted by what was CREATED (task.1791071150), including a create whose read-back did
+  // not match: a refusal before the write or an `exists` answer is an ordinary result and keeps the slot. A second created bug is refused here with the tool's own typed answer and
   // terminal event.
   const failureBug = autoresearch
     ? base.getBoundTool(POLY_FAILURE_BUG_FILE_TOOL_NAME)
@@ -812,8 +815,7 @@ function composeScheduleTools(
   const limitedFailureBug = failureBug
     ? limitCountedResultsPerRun(failureBug, {
         max: 1,
-        counts: (result) =>
-          (result as { outcome?: unknown } | null)?.outcome === "created",
+        counts: usesFailureBugRunSlot,
         exhausted: (args) => {
           const input = args as {
             account?: string;

@@ -22,6 +22,7 @@ import {
 	failureClassLabel,
 	fileFailureBug,
 	sanitizeCause,
+	usesFailureBugRunSlot,
 } from "@/features/agent-tools/failure-bug-file";
 
 const ACCOUNT = "0f5e8a19-1111-4222-8333-444455556666";
@@ -190,6 +191,17 @@ describe("core__poly_failure_bug_file: filing", () => {
 		const quoted = body.split("> ")[1] ?? "";
 		expect(quoted.length).toBeLessThanOrEqual(600);
 		expect(sanitizeCause("a".repeat(700))).toHaveLength(600);
+	});
+
+	it("never writes a full account id, even when the model puts one in the cause", async () => {
+		const h = harness();
+		await fileFailureBug(h.ports, {
+			...input,
+			cause: `Account ${ACCOUNT} and ${ACCOUNT.toUpperCase()} held missing_facts.`,
+		});
+		const body = h.created[0]?.summary ?? "";
+		expect(body.toLowerCase()).not.toContain(ACCOUNT);
+		expect(body).toContain(`${ACCOUNT.slice(0, 8)}…`);
 	});
 });
 
@@ -514,7 +526,7 @@ describe("limitCountedResultsPerRun: only a created bug uses the slot", () => {
 	const limited = (rt: BoundToolRuntime) =>
 		limitCountedResultsPerRun(rt, {
 			max: 1,
-			counts: (r) => (r as { outcome?: string }).outcome === "created",
+			counts: usesFailureBugRunSlot,
 			exhausted: () => ({ outcome: "refused", reason: "run_slot_used" }),
 		});
 	const call = (rt: BoundToolRuntime) =>
@@ -534,6 +546,29 @@ describe("limitCountedResultsPerRun: only a created bug uses the slot", () => {
 			reason: "run_slot_used",
 		});
 		expect(inner.exec).toHaveBeenCalledTimes(3);
+	});
+
+	it("a readback_mismatch landed a write, so it uses the slot too", async () => {
+		const inner: BoundToolRuntime = {
+			id: "core__poly_failure_bug_file",
+			exec: vi
+				.fn()
+				.mockResolvedValueOnce({
+					outcome: "refused",
+					reason: "readback_mismatch",
+				})
+				.mockResolvedValue({ outcome: "created" }),
+		} as unknown as BoundToolRuntime;
+		const rt = limited(inner);
+		expect((await call(rt)).reason).toBe("readback_mismatch");
+		expect(await call(rt)).toEqual({
+			outcome: "refused",
+			reason: "run_slot_used",
+		});
+		expect(inner.exec).toHaveBeenCalledTimes(1);
+		expect(
+			usesFailureBugRunSlot({ outcome: "refused", reason: "backpressure" }),
+		).toBe(false);
 	});
 
 	it("two calls in one model turn cannot both create", async () => {
