@@ -4,11 +4,12 @@
 /**
  * Module: `@app/(app)/dashboard/_components/AlgorithmControlsPanel`
  * Purpose: Helps a human decide whether `poly.market-maker.two-sided` is
- *   configured, enabled, and operating safely within Global policy.
+ *   configured, enabled, and operating safely within its risk limits.
  *   Reuses CopyTargetControlPanel visual primitives (status pill, `role="switch"`
  *   toggle, compact inline editor, inline errors) without copy-trade clutter.
  * Scope: Client component. Uses `/api/v1/poly/account/algorithms` (`account:read`,
- *   `poly.account:write`) and `/api/v1/poly/wallet/grants`.
+ *   `poly.account:write`). No wallet-grant numbers: money limits are the
+ *   policy's `risk` (https://poly.cognidao.org/knowledge/grant-custody-limit-homes).
  * @public
  */
 
@@ -19,7 +20,6 @@ import {
 	MARKET_MAKER_ALGORITHM_ID,
 	type MarketMakerControlPolicy,
 	MarketMakerControlPolicySchema,
-	type PolyWalletGrantsPutInput,
 } from "@cogni/poly-node-contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronUp, Radio, Settings2 } from "lucide-react";
@@ -36,7 +36,6 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/components";
-import { PolicyControls } from "@/components/kit/policy/PolicyControls";
 import { cn } from "@/shared/util/cn";
 import {
 	type AccountAlgorithm,
@@ -46,11 +45,6 @@ import {
 	applyAlgorithmAction,
 	getAlgorithmsClockOffsetMs,
 } from "../_api/fetchAccountAlgorithms";
-import {
-	fetchWalletGrants,
-	POLY_WALLET_GRANTS_QUERY_KEY,
-	putWalletGrants,
-} from "../_api/fetchWalletGrants";
 
 const DEFAULT_MAKER_POLICY: MarketMakerControlPolicy = {
 	market: { kind: "ranked_universe", liveSlots: 8, paperSlots: 0 },
@@ -298,20 +292,6 @@ export function AlgorithmControlsPanel({
 		},
 	});
 
-	const grantsQuery = useQuery({
-		queryKey: POLY_WALLET_GRANTS_QUERY_KEY,
-		queryFn: fetchWalletGrants,
-		staleTime: 10_000,
-		gcTime: 60_000,
-		retry: 1,
-	});
-
-	const grantsMutation = useMutation({
-		mutationFn: (next: PolyWalletGrantsPutInput) => putWalletGrants(next),
-		onSuccess: () =>
-			queryClient.invalidateQueries({ queryKey: POLY_WALLET_GRANTS_QUERY_KEY }),
-	});
-
 	const maker = inventory.data?.algorithms.find(
 		(item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID,
 	);
@@ -365,7 +345,6 @@ export function AlgorithmControlsPanel({
 	const effectiveNowMs =
 		nowMs === null ? Number.NEGATIVE_INFINITY : nowMs + clockOffsetMs;
 	const makerState = deriveAlgorithmState(maker, effectiveNowMs);
-	const grant = grantsQuery.data?.connected ? grantsQuery.data.grant : null;
 
 	return (
 		<Card>
@@ -433,41 +412,6 @@ export function AlgorithmControlsPanel({
 							collapsed === null && "max-sm:hidden",
 						)}
 					>
-						{grantsQuery.isError ? (
-							<p role="alert" className="text-destructive text-xs">
-								{grantsQuery.error instanceof Error
-									? grantsQuery.error.message
-									: "Global policy unavailable."}
-							</p>
-						) : grant ? (
-							<>
-								<p className="text-muted-foreground text-xs">
-									Wallet grant numbers. A paper account's venue does not
-									enforce them; its loss and capital limits are the risk fields
-									below.
-								</p>
-								<PolicyControls
-									label="Global policy"
-								values={{
-									per_order_usdc_cap: grant.per_order_usdc_cap,
-									daily_usdc_cap: grant.daily_usdc_cap,
-								}}
-								onSave={async (next) => {
-									await grantsMutation.mutateAsync(next);
-								}}
-							/>
-							</>
-						) : !grantsQuery.isLoading ? (
-							<div className="flex flex-col gap-1.5">
-								<span className="font-mono text-muted-foreground text-xs uppercase tracking-wide">
-									Global policy
-								</span>
-								<div className="rounded-md bg-muted/40 px-3 py-2 text-muted-foreground text-sm">
-									Unlocks after wallet setup.
-								</div>
-							</div>
-						) : null}
-
 						{inventory.isLoading ? (
 							<div className="h-28 animate-pulse rounded-md bg-muted/50" />
 						) : !inventory.data ? null : (

@@ -3,50 +3,29 @@
 
 /**
  * Module: `@app/api/v1/poly/wallet/grants`
- * Purpose: HTTP GET + PUT for the calling user's active wallet-grants row. Powers the Money-page policy editor (task.0347). Read returns `{configured, connected, grant}`; write applies a partial update of `(per_order_usdc_cap, daily_usdc_cap)` only.
- * Scope: Thin route shell — Zod validate, delegate to facade, map facade errors to HTTP. No DB access here. v1 surface explicitly excludes `hourly_fills_cap` editing.
+ * Purpose: HTTP GET for the calling user's active wallet-grants row. Read returns `{configured, connected, grant}`.
+ * Scope: Thin route shell — delegate to facade. No DB access here. Read-only: there is no write method, so PUT answers 405 (grant-custody-limit-homes, subtask.5014).
  * Invariants:
- *   - TENANT_SCOPED: facade reads/writes via `withTenantScope(appDb, sessionUser.id)`. Tenant comes from session, never the wire.
- *   - CHECK_AT_WIRE: PUT body validated against contract refinement (`daily >= per_order`, `> 0`); 422 returned with `code: 'invalid_caps'` before any DB call.
- *   - SAFE_SUCCESS_SHAPE: GET returns 200 with `connected: false` for users without an active grant — never 404 (the Money page falls back to onboarding messaging).
+ *   - TENANT_SCOPED: facade reads via `withTenantScope(appDb, sessionUser.id)`. Tenant comes from session, never the wire.
+ *   - READ_ONLY: only provisioning and revoke write a grant; money limits are the assignment guard `risk` set through `poly.account:write`.
+ *   - SAFE_SUCCESS_SHAPE: GET returns 200 with `connected: false` for users without an active grant — never 404.
  * Side-effects: IO via facade.
- * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-tenant-and-collateral.md,
- *        https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-tenant-and-collateral.md,
+ * Links: https://poly.cognidao.org/knowledge/grant-custody-limit-homes,
  *        nodes/poly/packages/node-contracts/src/poly.wallet.grants.v1.contract.ts,
- *        nodes/poly/app/src/app/_facades/poly/wallet-grants.server.ts,
- *        task.0347
+ *        nodes/poly/app/src/app/_facades/poly/wallet-grants.server.ts
  * @public
  */
 
 import {
-  type PolyWalletGrantsErrorOutput,
   type PolyWalletGrantsGetOutput,
-  type PolyWalletGrantsPutOutput,
-  polyWalletGrantsErrorOutput,
   polyWalletGrantsGetOperation,
-  polyWalletGrantsPutOperation,
 } from "@cogni/poly-node-contracts";
 import { NextResponse } from "next/server";
-import {
-  getWalletGrantsFacade,
-  PolyWalletGrantsError,
-  putWalletGrantsFacade,
-} from "@/app/_facades/poly/wallet-grants.server";
+import { getWalletGrantsFacade } from "@/app/_facades/poly/wallet-grants.server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 
 export const dynamic = "force-dynamic";
-
-function errorResponse(
-  err: PolyWalletGrantsError,
-  status: number
-): NextResponse<PolyWalletGrantsErrorOutput> {
-  const body: PolyWalletGrantsErrorOutput = polyWalletGrantsErrorOutput.parse({
-    code: err.code,
-    message: err.message,
-  });
-  return NextResponse.json(body, { status });
-}
 
 export const GET = wrapRouteHandlerWithLogging(
   {
@@ -60,50 +39,5 @@ export const GET = wrapRouteHandlerWithLogging(
       ctx.log
     );
     return NextResponse.json(polyWalletGrantsGetOperation.output.parse(result));
-  }
-);
-
-export const PUT = wrapRouteHandlerWithLogging(
-  {
-    routeId: "poly.wallet.grants.write",
-    auth: { mode: "required", getSessionUser },
-  },
-  async (ctx, request, sessionUser) => {
-    if (!sessionUser) throw new Error("sessionUser required");
-
-    let body: unknown;
-    try {
-      body = await request.json();
-    } catch {
-      const err = new PolyWalletGrantsError(
-        "invalid_caps",
-        "Request body must be valid JSON"
-      );
-      return errorResponse(err, 400);
-    }
-
-    const parsed = polyWalletGrantsPutOperation.input.safeParse(body);
-    if (!parsed.success) {
-      const message = parsed.error.issues.map((i) => i.message).join("; ");
-      const err = new PolyWalletGrantsError("invalid_caps", message);
-      return errorResponse(err, 422);
-    }
-
-    try {
-      const result: PolyWalletGrantsPutOutput = await putWalletGrantsFacade(
-        sessionUser,
-        parsed.data,
-        ctx.log
-      );
-      return NextResponse.json(
-        polyWalletGrantsPutOperation.output.parse(result)
-      );
-    } catch (err) {
-      if (err instanceof PolyWalletGrantsError) {
-        const status = err.code === "no_active_grant" ? 404 : 422;
-        return errorResponse(err, status);
-      }
-      throw err;
-    }
   }
 );
