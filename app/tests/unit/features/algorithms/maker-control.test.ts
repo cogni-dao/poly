@@ -3564,6 +3564,119 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			vi.useRealTimers();
 		}
 	});
+	it("a failed enable aborts without disabling, and the next enable runs the sweep again (bug.5280)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const id = `0x${"1".repeat(64)}`,
+			billingAccountId = "acct",
+			environment = "candidate-a",
+			orderId = "old";
+		const control = {
+			billingAccountId,
+			environment,
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			priorEnabled: true,
+			revision: 1,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
+			updatedAt: new Date(),
+		};
+		const retained = new Map([[id, new Map()]]);
+		const enable = vi
+				.fn(async () => {})
+				.mockRejectedValueOnce(new Error("maker_recovery_stale")),
+			disable = vi.fn(async () => {}),
+			abortEnable = vi.fn(async () => {}),
+			cancel = vi.fn(async () => ({ status: "canceled" }));
+		const rt = startMakerControlRuntime({
+			current: () => true,
+			environment,
+			leaderEpoch: 1,
+			buildSha: "new",
+			emit: vi.fn(),
+			store: {
+				listMakerControls: async () => [{ ...control }],
+				setObservation: vi.fn(),
+			},
+			ledger: {
+				listMakerRecoveryPage: async ({ mode }: { mode: string }) =>
+					mode === "live"
+						? [
+								{
+									target_id: marketMakerTargetId(id),
+									billing_account_id: billingAccountId,
+									mode,
+									status: "open",
+									order_id: orderId,
+									created_at: new Date(),
+									client_order_id: "coid",
+									attributes: {
+										market_id: `prediction-market:polymarket:${id}`,
+										condition_id: id,
+										token_id: "1001",
+										side: "BUY",
+										size_usdc: 2.35,
+										limit_price: 0.47,
+									},
+								},
+							]
+						: [],
+				recordMakerCancelAck: vi.fn(),
+				updateStatus: vi.fn(),
+			} as never,
+			resolveVenue: async () => "live",
+			readVenue: async () => ({
+				orders: [
+					{
+						orderId,
+						conditionId: id,
+						tokenId: "1001",
+						price: "0.47",
+						side: "BUY",
+						originalSize: "5",
+						matchedSize: "0",
+					},
+				],
+			}),
+			executor: async () =>
+				({
+					cancelOrderWithOutcome: cancel,
+					getOrder: async () => ({
+						found: {
+							order_id: orderId,
+							status: "canceled",
+							filled_size_usdc: 0,
+						},
+					}),
+				}) as never,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(500);
+			expect(cancel).not.toHaveBeenCalled();
+			rt.setObserver(async () => ({
+				enable,
+				disable,
+				abortEnable,
+				stop: vi.fn(async () => {}),
+				recovery: { revision: 1, venue: "live", markets: () => retained },
+			}));
+			await vi.advanceTimersByTimeAsync(1100);
+			expect(enable).toHaveBeenCalledOnce();
+			expect(abortEnable).toHaveBeenCalledOnce();
+			expect(disable).not.toHaveBeenCalled();
+			expect(cancel).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(4000);
+			expect(enable).toHaveBeenCalledTimes(2);
+			expect(abortEnable).toHaveBeenCalledOnce();
+			expect(disable).not.toHaveBeenCalled();
+		} finally {
+			await rt.stop();
+			vi.useRealTimers();
+		}
+	});
 	it("sweeps without retention and never admits when the venue listing fails", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(

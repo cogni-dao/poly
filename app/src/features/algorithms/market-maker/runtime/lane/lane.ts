@@ -1221,6 +1221,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	recoveryReady: Promise<void>;
 	recoveryMarkets(): ReadonlyMap<string, RetainedOrders>;
 	setExecution(enabled: boolean): Promise<void>;
+	/**
+	 * bug.5280: undo a failed enable without turning the control Off. While the
+	 * lane is still restoring, the staged and prepared records stay as they are
+	 * (nothing is revoked or spent) and the next enable judges them again.
+	 */
+	abortEnable(): Promise<void>;
 	stop(mode?: "handover"): Promise<void>;
 } {
 	const now = deps.now ?? Date.now;
@@ -1310,7 +1316,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	 */
 	const deferred = new Map<
 		string,
-		NonNullable<ReturnType<typeof prepared.get>>
+		{
+			held: NonNullable<ReturnType<typeof prepared.get>>;
+			// The orders an account sweep already retained for this record, so a
+			// late adoption owns them instead of starting beside them (bug.5280).
+			ids: RetainedOrders;
+		}
 	>();
 	// Keep the receipt on the existing bounded slot. Repeat it with the scan
 	// so a missing log interval cannot hide a successful admission.
@@ -3131,9 +3142,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					limitHalt === "risk_unreadable") &&
 				verified(id, held, false)
 			) {
+				const ids = staged.get(id) ?? new Map();
 				staged.delete(id);
 				prepared.delete(id);
-				deferred.set(id, held);
+				deferred.set(id, { held, ids });
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -3167,8 +3179,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		return staged;
 	}
 	function dropDeferred(id: string, reason: string) {
-		const held = deferred.get(id);
-		if (!held) return;
+		const entry = deferred.get(id);
+		if (!entry) return;
+		const { held } = entry;
 		deferred.delete(id);
 		revoke(id, "spent", "deferred_dropped");
 		held.unsubscribe();
@@ -3190,7 +3203,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	/** Runs each tick before fill(): launch deferred records once risk reads clear. */
 	function adoptDeferred() {
 		if (deferred.size === 0) return;
-		for (const [id, held] of [...deferred]) {
+		for (const [id, entry_] of [...deferred]) {
+			const { held, ids } = entry_;
 			const at = now();
 			const entry = witnesses.get(id);
 			const market = held.facts.gameObservation?.()?.market;
@@ -3218,7 +3232,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			try {
 				deferred.delete(id);
 				held.lastReadMs = held.facts.gameObservation?.()?.observedAtMs ?? null;
-				launch(id, held, market, undefined, new Map());
+				launch(id, held, market, undefined, ids);
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -3238,7 +3252,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					},
 					"maker could not launch a deferred active record",
 				);
-				deferred.set(id, held);
+				deferred.set(id, entry_);
 				dropDeferred(id, "launch_failed");
 			}
 		}
@@ -3365,6 +3379,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (!live()) return;
 				if (enabled) riskClear = await riskAllowsAdmission();
 				if (!live()) return;
+				// bug.5280: the enable read follows the rule the boot read has. A
+				// record that fails only because risk is unreadable is deferred, not
+				// spent; one that fails for a real reason is declined as at boot.
+				if (enabled) recoveryMarkets();
 				if (
 					enabled &&
 					(!deps.captureExecution?.() ||
@@ -3424,6 +3442,26 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					finishing.delete(settled);
 				}
 			}
+		},
+		async abortEnable() {
+			// A restoring lane keeps every staged and prepared record: nothing is
+			// revoked or spent, and the next enable judges them again (bug.5280).
+			if (!restoring) return this.setExecution(false);
+			executionEnabled = false;
+			riskEpoch++;
+			riskClear = false;
+			guard?.invalidate();
+			guard?.resetFailures();
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "enable_aborted",
+					build_sha: deps.entryJournal?.buildSha,
+					staged: [...staged.keys()],
+					deferred: [...deferred.keys()],
+				},
+				"maker enable failed; restored records kept for the next enable",
+			);
 		},
 		stop(mode) {
 			stopping ??= (async () => {

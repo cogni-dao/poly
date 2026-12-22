@@ -3580,6 +3580,7 @@ function createContainer(): Container {
 							},
 							enable: () => laneHandle.setExecution(true),
 							disable: () => laneHandle.setExecution(false),
+							abortEnable: () => laneHandle.abortEnable(),
 							stop: stopLane,
 						};
 					} catch (err: unknown) {
