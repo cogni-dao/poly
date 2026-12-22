@@ -22,6 +22,8 @@
  *     read cannot find counts as open.
  *   - ONE_STOP_REASON — the stop rule returns the first limit reached, in the
  *     order total budget, night stop, open cost.
+ *   - FINAL_IS_CLOSED_AND_SETTLED — only a closed mark whose every price is 0
+ *     or 1 is final (bug.5289); the guard owns what a mark means.
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/algorithm-assignment-allocation-gate,
  *   https://poly.cognidao.org/work/items/story.5046
@@ -48,6 +50,23 @@ export interface AssignmentMarketMark {
 	readonly closed: boolean | null;
 	readonly tokens: readonly { tokenId: string }[] | null;
 	readonly outcomePrices: readonly number[] | null;
+}
+
+/**
+ * Pure: a mark that can never change again, so it may be kept for the
+ * process's life (bug.5289): the market closed, it has its tokens, and every
+ * outcome price is exactly 0 or 1. A void or unpriced closed market is not
+ * final and is read again.
+ */
+export function isFinalMark(mark: AssignmentMarketMark): boolean {
+	return (
+		mark.closed === true &&
+		mark.tokens !== null &&
+		mark.outcomePrices !== null &&
+		mark.outcomePrices.length > 0 &&
+		mark.outcomePrices.length === mark.tokens.length &&
+		mark.outcomePrices.every((price) => price === 0 || price === 1)
+	);
 }
 
 export interface AssignmentRiskReading {

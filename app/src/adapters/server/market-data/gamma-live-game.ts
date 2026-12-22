@@ -139,8 +139,7 @@ export function sliceSportsUniverse(
 		return [...listed].some((index) => {
 			const band = index === 2 ? bands.band2 : bands.band1;
 			return (
-				endMs >= band.endDateMin.getTime() &&
-				endMs <= band.endDateMax.getTime()
+				endMs >= band.endDateMin.getTime() && endMs <= band.endDateMax.getTime()
 			);
 		});
 	});
@@ -667,35 +666,35 @@ export class GammaLiveGameClient {
 	}
 
 	private parseGames(body: unknown): GammaMarketGame[] {
-			const nowMs = this.now();
-			const games = parseGammaMarketGames(body, {
-				nowMs,
-				resolveSport: ({ conditionId, eventSlug }) => {
-					const cidKey = conditionId.toLowerCase();
-					const cachedTag = this.getMap(this.sportTagByCondition, cidKey);
-					const gated =
-						this.hasSet(this.periodGatedByCondition, cidKey) ||
-						(eventSlug !== null &&
-							this.hasSet(this.periodGatedByEvent, eventSlug));
-					return {
-						...(cachedTag !== undefined
-							? { sportTag: cachedTag }
-							: gated
-								? { sportTag: "soccer" }
-								: {}),
-						...(gated ? { requiresLivePeriod: true } : {}),
-					};
-				},
-			});
-			for (const game of games) {
-				this.cacheGameMetadata(
-					game.conditionId.toLowerCase(),
-					game.sportTag,
-					game.requiresLivePeriod === true,
-					game.eventSlug,
-				);
-			}
-			return games;
+		const nowMs = this.now();
+		const games = parseGammaMarketGames(body, {
+			nowMs,
+			resolveSport: ({ conditionId, eventSlug }) => {
+				const cidKey = conditionId.toLowerCase();
+				const cachedTag = this.getMap(this.sportTagByCondition, cidKey);
+				const gated =
+					this.hasSet(this.periodGatedByCondition, cidKey) ||
+					(eventSlug !== null &&
+						this.hasSet(this.periodGatedByEvent, eventSlug));
+				return {
+					...(cachedTag !== undefined
+						? { sportTag: cachedTag }
+						: gated
+							? { sportTag: "soccer" }
+							: {}),
+					...(gated ? { requiresLivePeriod: true } : {}),
+				};
+			},
+		});
+		for (const game of games) {
+			this.cacheGameMetadata(
+				game.conditionId.toLowerCase(),
+				game.sportTag,
+				game.requiresLivePeriod === true,
+				game.eventSlug,
+			);
+		}
+		return games;
 	}
 
 	/** The game state of one condition's market; null when Gamma has no such market. */
@@ -711,23 +710,33 @@ export class GammaLiveGameClient {
 	}
 
 	/**
-	 * The market rows of these conditions, open and closed (Gamma's default
-	 * list hides closed markets, so this reads both). Batches of 50 ids.
+	 * The market rows of these conditions, open and closed. Gamma's default
+	 * list hides closed markets, so each batch of 50 ids asks `closed=false`,
+	 * then `closed=true` only for the ids the first call did not return, and
+	 * skips that call when it returned them all (bug.5289). `requests`, when
+	 * given, counts every request sent, including one that throws.
 	 */
 	async readMarkets(
 		conditionIds: readonly string[],
+		requests?: { count: number },
 	): Promise<GammaMarketGame[]> {
 		const out: GammaMarketGame[] = [];
 		const unique = [...new Set(conditionIds)];
+		const ask = async (ids: readonly string[], closed: "false" | "true") => {
+			const url = new URL("/markets", this.baseUrl);
+			for (const id of ids) url.searchParams.append("condition_ids", id);
+			url.searchParams.set("closed", closed);
+			url.searchParams.set("limit", String(PAGE_LIMIT));
+			if (requests) requests.count += 1;
+			return this.read(url);
+		};
 		for (let i = 0; i < unique.length; i += 50) {
 			const batch = unique.slice(i, i + 50);
-			for (const closed of ["false", "true"]) {
-				const url = new URL("/markets", this.baseUrl);
-				for (const id of batch) url.searchParams.append("condition_ids", id);
-				url.searchParams.set("closed", closed);
-				url.searchParams.set("limit", String(PAGE_LIMIT));
-				out.push(...(await this.read(url)));
-			}
+			const open = await ask(batch, "false");
+			out.push(...open);
+			const seen = new Set(open.map((row) => row.conditionId.toLowerCase()));
+			const missing = batch.filter((id) => !seen.has(id.toLowerCase()));
+			if (missing.length > 0) out.push(...(await ask(missing, "true")));
 		}
 		return out;
 	}
