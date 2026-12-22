@@ -80,6 +80,7 @@ describe("order ledger mode stamping (MODE_STAMPED_FROM_ACCOUNT)", () => {
 		const { db, rows } = captureDb();
 		const ledger = createOrderLedger({
 			db,
+			makerReadConcurrency: 1,
 			readDb: db,
 			hotDb: db,
 			logger: silentLogger(),
@@ -101,6 +102,7 @@ describe("order ledger mode stamping (MODE_STAMPED_FROM_ACCOUNT)", () => {
 		const { db, rows } = captureDb();
 		const ledger = createOrderLedger({
 			db,
+			makerReadConcurrency: 1,
 			readDb: db,
 			hotDb: db,
 			logger: silentLogger(),
@@ -215,7 +217,7 @@ describe("order ledger pool isolation (story.5041)", () => {
 		const gate = new Promise<void>((resolve) => {
 			release = resolve;
 		});
-		// bug.5224: a gated single-SELECT read is one statement, not a transaction.
+		// bug.5224 / bug.5263: a maker read is one statement on every environment.
 		const select = db.select.bind(db);
 		let submitted = 0;
 		db.select = (...args: unknown[]) => {
@@ -231,8 +233,8 @@ describe("order ledger pool isolation (story.5041)", () => {
 		const ledger = createOrderLedger({
 			db,
 			hotDb: db,
+			makerReadConcurrency: 1,
 			readDb: db,
-			serializeMakerReads: true,
 			logger: silentLogger(),
 			resolveExecutionMode: async () => "paper",
 		});
@@ -258,6 +260,7 @@ describe("order ledger pool isolation (story.5041)", () => {
 		const ledger = createOrderLedger({
 			db: recordingPool("service", hits),
 			hotDb: recordingPool("trading", hits),
+			makerReadConcurrency: 1,
 			readDb: recordingPool("service_read", hits),
 			logger: silentLogger(),
 			resolveExecutionMode: async () => "live",
@@ -324,11 +327,12 @@ describe("order ledger pool isolation (story.5041)", () => {
 			hot: true,
 		});
 
+		// bug.5263: one-statement maker reads on every environment.
 		expect(hits).toEqual([
-			"service_read:transaction",
-			"service_read:transaction",
-			"service_read:transaction",
-			"service_read:transaction",
+			"service_read:select",
+			"service_read:select",
+			"service_read:select",
+			"service_read:select",
 			"trading:update_returning",
 			"trading:transaction",
 		]);
@@ -352,6 +356,7 @@ describe("order ledger pool isolation (story.5041)", () => {
 		const ledger = createOrderLedger({
 			db: recordingPool("service", hits),
 			hotDb: failingHot,
+			makerReadConcurrency: 1,
 			readDb: recordingPool("service_read", hits),
 			logger: silentLogger(),
 			resolveExecutionMode: async () => "live",

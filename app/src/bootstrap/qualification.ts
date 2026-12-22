@@ -144,6 +144,7 @@ export function resolveQualificationDependencies(
 	};
 	const ledger = createOrderLedger({
 		db,
+		makerReadConcurrency: 1,
 		readDb: db,
 		hotDb: db,
 		appDb: db,

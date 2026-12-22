@@ -2686,6 +2686,7 @@ describe("quote session", () => {
 			};
 			const realLedger = createOrderLedger({
 				db: fakeDb as never,
+				makerReadConcurrency: 1,
 				readDb: fakeDb as never,
 				hotDb: fakeDb as never,
 				logger: {
