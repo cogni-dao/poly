@@ -25,6 +25,7 @@ import {
 import { createMarketMakerRuntime } from "@/features/algorithms/market-maker/runtime";
 
 const captured: MarketMakerInput[] = [];
+const planner = { throwing: false };
 
 vi.mock("@/features/algorithms/market-maker/planner/plan", async (original) => {
 	const actual =
@@ -38,6 +39,7 @@ vi.mock("@/features/algorithms/market-maker/planner/plan", async (original) => {
 			config: MarketMakerConfig,
 		) => {
 			captured.push(input);
+			if (planner.throwing) throw new Error("planner exploded");
 			return actual.planTwoSidedQuotes(input, config);
 		},
 	};
@@ -243,26 +245,30 @@ describe("bug.5283: the runtime carries what evaluateAlgorithm returns", () => {
 		await runtime.refreshAccount();
 		captured.length = 0;
 		const decision = await runtime.decide(frame("session-1:bad-config"));
-		const expected = oracle(
-			{
-				nowMs: NOW,
-				conditionId: CONDITION,
-				tokens: tokens.current,
-				game: GAME,
-				account: null,
-				ownOrders: [],
-			},
-			"session-1:bad-config",
-			{ config: bad },
-		);
+		expect(captured).toHaveLength(0);
+		// The same facts through a valid-config runtime give the exact planner input
+		// the invalid-config runtime builds but never plans on.
+		const valid = runtimeOn(tokens);
+		await valid.refreshAccount();
+		captured.length = 0;
+		await valid.decide(frame("session-1:bad-config"));
+		const planned = captured.at(-1);
+		expect(planned).toBeDefined();
+		const expected = oracle(planned, "session-1:bad-config", { config: bad });
 		expect(decision.status).toBe("blocked");
 		expect(decision.reason).toBe("invalid_input");
-		expect(captured).toHaveLength(0);
 		const carried = decision.carry();
 		expect(carried.lineage.config_hash).toBe(expected.lineage.config_hash);
 		expect(carried.lineage.algorithm_version_id).toBe(
 			expected.lineage.algorithm_version_id,
 		);
+		// The snapshot id is the old path's placeholder too, and the whole record matches.
+		expect(carried.lineage.input_snapshot_id).toBe(
+			expected.lineage.input_snapshot_id,
+		);
+		expect(carried.lineage).toStrictEqual(expected.lineage);
+		expect(carried.inputSnapshot).toStrictEqual(expected.inputSnapshot);
+		expect(carried.runFacts).toStrictEqual(expected.runFacts);
 	});
 
 	it("matches the old path when the implementation revision is not a Git SHA", async () => {
@@ -316,6 +322,73 @@ describe("bug.5283: the runtime carries what evaluateAlgorithm returns", () => {
 		expect(carried.lineage).toStrictEqual(expected.lineage);
 		expect(carried.inputSnapshot).toStrictEqual(expected.inputSnapshot);
 		expect(carried.runFacts).toStrictEqual(expected.runFacts);
+	});
+
+	it("matches the old path when decide throws: real ids, blocked, invalid_input", async () => {
+		const tokens = {
+			current: [
+				token(A, "Lakers", 0.47, 0.49),
+				token(B, "Celtics", 0.51, 0.53),
+			],
+		};
+		const runtime = runtimeOn(tokens);
+		await runtime.refreshAccount();
+		captured.length = 0;
+		planner.throwing = true;
+		try {
+			const decision = await runtime.decide(frame("session-1:throws"));
+			const planned = captured.at(-1);
+			expect(planned).toBeDefined();
+			const expected = oracle(planned, "session-1:throws");
+			expect(expected.decision.status).toBe("blocked");
+			expect(decision.status).toBe("blocked");
+			expect(decision.reason).toBe(expected.decision.reason);
+			const carried = decision.carry();
+			expect(carried.lineage).toStrictEqual(expected.lineage);
+			expect(carried.inputSnapshot).toStrictEqual(expected.inputSnapshot);
+			expect(carried.runFacts).toStrictEqual(expected.runFacts);
+			// Real ids, not the invalid-config or invalid-input placeholders.
+			expect(carried.lineage.input_snapshot_id).toMatch(
+				/^sha256:[a-f0-9]{64}$/,
+			);
+		} finally {
+			planner.throwing = false;
+		}
+	});
+
+	it("carries the same value after an awaited tick as at return, on a deep-frozen planner input", async () => {
+		const tokens = {
+			current: [
+				token(A, "Lakers", 0.47, 0.49),
+				token(B, "Celtics", 0.51, 0.53),
+			],
+		};
+		const runtime = runtimeOn(tokens);
+		await runtime.refreshAccount();
+		captured.length = 0;
+		const decision = await runtime.decide(frame("session-1:tick"));
+		const planned = captured.at(-1);
+		expect(planned).toBeDefined();
+		const freeze = (value: unknown): void => {
+			if (
+				value !== null &&
+				typeof value === "object" &&
+				!Object.isFrozen(value)
+			) {
+				Object.freeze(value);
+				for (const child of Object.values(value)) freeze(child);
+			}
+		};
+		freeze(planned);
+		const atReturn = decision.carry();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		await Promise.resolve();
+		const afterTick = decision.carry();
+		expect(afterTick).toStrictEqual(atReturn);
+		const expected = oracle(planned, "session-1:tick");
+		expect(afterTick.lineage).toStrictEqual(expected.lineage);
+		expect(afterTick.inputSnapshot).toStrictEqual(expected.inputSnapshot);
+		expect(afterTick.runFacts).toStrictEqual(expected.runFacts);
 	});
 
 	it("derives ids only on carry(): deciding alone hashes nothing it carries", async () => {
