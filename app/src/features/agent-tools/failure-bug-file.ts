@@ -131,9 +131,14 @@ export type FailureBugPorts = {
 	readonly emit: (event: FailureBugTerminal) => void;
 };
 
-/** Cut model text down to plain words: no links, headings or mentions, one cap. */
+/** Any UUID-shaped token, so a full account id never reaches the bug body (NO_FULL_ACCOUNT_ID). */
+const UUID_ANYWHERE =
+	/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+
+/** Cut model text down to plain words: no links, headings, mentions or UUIDs, one cap. */
 export function sanitizeCause(raw: string): string {
 	const plain = raw
+		.replace(UUID_ANYWHERE, (id) => `${id.slice(0, 8)}…`)
 		.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
 		.replace(/<?\b(?:https?|ftp):\/\/[^\s>)]+>?/gi, "")
 		.replace(/\bwww\.[^\s>)]+/gi, "")
@@ -206,6 +211,18 @@ export function refusalMessage(reason: PolyFailureBugFileRefusal): string {
 }
 
 const alias = (account: string) => account.slice(0, 8);
+
+/**
+ * Whether a tool answer used the run's one bug slot: a created bug, or a `readback_mismatch`, where the create
+ * landed but its read-back did not match. Refusals before the write and `exists` answers keep the slot.
+ */
+export function usesFailureBugRunSlot(result: unknown): boolean {
+	const r = result as { outcome?: unknown; reason?: unknown } | null;
+	return (
+		r?.outcome === "created" ||
+		(r?.outcome === "refused" && r.reason === "readback_mismatch")
+	);
+}
 
 export async function fileFailureBug(
 	ports: FailureBugPorts,

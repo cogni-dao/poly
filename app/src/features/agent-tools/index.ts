@@ -46,4 +46,5 @@ export {
   fileFailureBug,
   refusalMessage,
   sanitizeCause,
+  usesFailureBugRunSlot,
 } from "./failure-bug-file";
