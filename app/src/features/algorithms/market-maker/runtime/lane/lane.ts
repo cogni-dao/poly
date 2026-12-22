@@ -1316,12 +1316,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	 */
 	const deferred = new Map<
 		string,
-		{
-			held: NonNullable<ReturnType<typeof prepared.get>>;
-			// The orders an account sweep already retained for this record, so a
-			// late adoption owns them instead of starting beside them (bug.5280).
-			ids: RetainedOrders;
-		}
+		NonNullable<ReturnType<typeof prepared.get>>
 	>();
 	// Keep the receipt on the existing bounded slot. Repeat it with the scan
 	// so a missing log interval cannot hide a successful admission.
@@ -3142,10 +3137,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					limitHalt === "risk_unreadable") &&
 				verified(id, held, false)
 			) {
-				const ids = staged.get(id) ?? new Map();
 				staged.delete(id);
 				prepared.delete(id);
-				deferred.set(id, { held, ids });
+				deferred.set(id, held);
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -3179,9 +3173,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		return staged;
 	}
 	function dropDeferred(id: string, reason: string) {
-		const entry = deferred.get(id);
-		if (!entry) return;
-		const { held } = entry;
+		const held = deferred.get(id);
+		if (!held) return;
 		deferred.delete(id);
 		revoke(id, "spent", "deferred_dropped");
 		held.unsubscribe();
@@ -3203,8 +3196,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	/** Runs each tick before fill(): launch deferred records once risk reads clear. */
 	function adoptDeferred() {
 		if (deferred.size === 0) return;
-		for (const [id, entry_] of [...deferred]) {
-			const { held, ids } = entry_;
+		for (const [id, held] of [...deferred]) {
 			const at = now();
 			const entry = witnesses.get(id);
 			const market = held.facts.gameObservation?.()?.market;
@@ -3232,7 +3224,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			try {
 				deferred.delete(id);
 				held.lastReadMs = held.facts.gameObservation?.()?.observedAtMs ?? null;
-				launch(id, held, market, undefined, ids);
+				launch(id, held, market, undefined, new Map());
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -3252,7 +3244,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					},
 					"maker could not launch a deferred active record",
 				);
-				deferred.set(id, entry_);
+				deferred.set(id, held);
 				dropDeferred(id, "launch_failed");
 			}
 		}
@@ -3379,10 +3371,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (!live()) return;
 				if (enabled) riskClear = await riskAllowsAdmission();
 				if (!live()) return;
-				// bug.5280: the enable read follows the rule the boot read has. A
-				// record that fails only because risk is unreadable is deferred, not
-				// spent; one that fails for a real reason is declined as at boot.
-				if (enabled) recoveryMarkets();
 				if (
 					enabled &&
 					(!deps.captureExecution?.() ||
@@ -3445,13 +3433,16 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		},
 		async abortEnable() {
 			// A restoring lane keeps every staged and prepared record: nothing is
-			// revoked or spent, and the next enable judges them again (bug.5280).
+			// revoked or spent. The control runtime's retry runs the account sweep
+			// again, whose recoveryMarkets() applies the boot rule (defer on an
+			// unreadable risk, decline for a real reason, cancel what it does not
+			// retain), then enables again (bug.5280). The failure count is kept, so
+			// the 10-read bound counts across retries.
 			if (!restoring) return this.setExecution(false);
 			executionEnabled = false;
 			riskEpoch++;
 			riskClear = false;
 			guard?.invalidate();
-			guard?.resetFailures();
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
