@@ -1227,6 +1227,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	 * (nothing is revoked or spent) and the next enable judges them again.
 	 */
 	abortEnable(): Promise<void>;
+	/**
+	 * bug.5268: a stale control read stops the lane without ending its games.
+	 * Resting orders are cancelled, active records stay unspent, and the lane
+	 * returns to the boot state so the next enable restores them.
+	 */
+	suspend(): Promise<void>;
 	stop(mode?: "handover"): Promise<void>;
 } {
 	const now = deps.now ?? Date.now;
@@ -3053,7 +3059,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				"market-maker lane tick failed; retrying next interval",
 			);
 		} finally {
-			if (live()) timer = schedule(() => void tick(), tickEveryMs);
+			// A suspended lane is in the boot state: its next enable starts the loop.
+			if (live() && !restoring)
+				timer = schedule(() => void tick(), tickEveryMs);
 		}
 	}
 
@@ -3062,7 +3070,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	// bug.5231: bounds only restore()'s own waits. Adoption is judged on fresh
 	// facts in verified(), never on boot age: enable lands after the account
 	// recovery sweep, which can outlast this bound under load.
-	const recoveryDeadline = monotonicNow() + 15_000;
+	let recoveryDeadline = monotonicNow() + 15_000;
 	let restoring = Boolean(deps.restoreEntries?.length);
 	function verified(
 		id: string,
@@ -3344,13 +3352,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			"maker boot checked persisted entries",
 		);
 	}
-	const recoveryReady = restoring
+	let recoveryReady = restoring
 		? restore(deps.restoreEntries ?? [])
 		: Promise.resolve();
 	if (!restoring) void tick();
 	let stopping: Promise<void> | null = null;
 	return {
-		recoveryReady,
+		get recoveryReady() {
+			return recoveryReady;
+		},
 		recoveryMarkets,
 		async setExecution(enabled: boolean) {
 			executionEnabled = enabled;
@@ -3430,6 +3440,60 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					finishing.delete(settled);
 				}
 			}
+		},
+		async suspend() {
+			if (restoring || stopped) return this.abortEnable();
+			// bug.5268: the control read went stale, which is lost knowledge, not an
+			// Off. Orders are cancelled as for any stop; nothing is written to the
+			// journal, so every active record stays unspent for the next enable.
+			executionEnabled = false;
+			riskEpoch++;
+			riskClear = false;
+			guard?.invalidate();
+			restoring = true;
+			if (timer) {
+				cancel(timer);
+				timer = null;
+			}
+			const entries = [...witnesses.values()].filter(
+				(e) => e.phase === "active" || e.phase === "armed",
+			);
+			const running = [...sessions.values()];
+			sessions.clear();
+			activeMarketsById.clear();
+			activeStartMsById.clear();
+			for (const c of [...prepared.values(), ...deferred.values()]) {
+				c.unsubscribe();
+				c.facts.stop();
+			}
+			prepared.clear();
+			deferred.clear();
+			witnesses.clear();
+			staged.clear();
+			emitSlateSnapshot(now());
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "lane_suspended",
+					build_sha: deps.entryJournal?.buildSha,
+					kept: entries.map((e) => e.conditionId),
+					running: running.length,
+				},
+				"maker lane suspended by a stale control read; active records kept for the next enable",
+			);
+			const stops = running.map((session) => stopSession(session));
+			const settled = Promise.allSettled(stops).then(() => {});
+			finishing.add(settled);
+			try {
+				const results = await Promise.allSettled(stops);
+				const failed = results.find((result) => result.status === "rejected");
+				if (failed) throw failed.reason;
+			} finally {
+				finishing.delete(settled);
+			}
+			recoveryDeadline = monotonicNow() + 15_000;
+			recoveryReady = restore(entries);
+			await recoveryReady;
 		},
 		async abortEnable() {
 			// A restoring lane keeps every staged and prepared record: nothing is
