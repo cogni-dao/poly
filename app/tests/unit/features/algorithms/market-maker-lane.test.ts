@@ -2547,19 +2547,39 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop();
 		});
 
-		it("bounds the book grace of a never-armed live candidate by the armed window, from its first read", () => {
-			const startMs = SLATE_NOW - 10 * 60_000;
+		// Captured from candidate-a at 02:24:36Z on 2026-12-22 (account c424c617,
+		// build 853d7c35): both games ranked first every scan and were dropped
+		// silently on the first read, because the book had not landed yet.
+		describe.each([
+			{
+				name: "nfl-ne-kc spreads, Q2",
+				conditionId:
+					"0x01742c282542b297e9ea22f25c18063737000000000000000000000000000000",
+				eventSlug: "nfl-ne-kc-2026-12-22",
+				startedAtMs: 1797902100000,
+				period: "Q2",
+			},
+			{
+				name: "nhl-utah-van moneyline, P1",
+				conditionId:
+					"0x013fc47d82a2703d5374b4a3a627307d33000000000000000000000000000000",
+				eventSlug: "nhl-utah-van-2026-12-21",
+				startedAtMs: 1797904800000,
+				period: "P1",
+			},
+		])("real in-play state: $name", (real) => {
+			const observedAtMs = 1797906276925;
 			const tokens = [
 				{ tokenId: "tok-a", outcome: "Yes" },
 				{ tokenId: "tok-b", outcome: "No" },
 			] as const;
 			const market = {
-				conditionId: "0xlive",
+				conditionId: real.conditionId,
 				question: "Q",
-				slug: "nba",
+				slug: real.eventSlug,
 				eventId: "evt",
-				eventSlug: "nba-a-b-2026-12-21",
-				sportTag: "nba",
+				eventSlug: real.eventSlug,
+				sportTag: real.eventSlug.split("-")[0] ?? "nfl",
 				closed: false,
 				acceptingOrders: true,
 				tokens: [...tokens],
@@ -2567,66 +2587,84 @@ describe("market-maker slate (task.1791071066)", () => {
 				openingLive: true,
 				state: {
 					id: "g",
-					startedAt: new Date(startMs).toISOString(),
+					startedAt: new Date(real.startedAtMs).toISOString(),
 					live: true,
 					ended: false,
-					period: "Q2",
+					period: real.period,
 					elapsed: null,
 				},
 			};
 			const base = {
-				conditionId: "0xlive",
+				conditionId: real.conditionId,
 				market,
+				observedAtMs,
 				previousReadMs: null,
-				gameGapLimitMs: 120_000,
+				gameGapLimitMs: 20_000,
 				factsFailure: { reason: "book_missing" },
+				entryPhase: "live" as const,
 			};
 			const candidate = {
 				eventId: "evt",
-				eventSlug: "nba-a-b-2026-12-21",
+				eventSlug: real.eventSlug,
 				requiresLivePeriod: false,
-				startMs,
+				startMs: real.startedAtMs,
 				ready: false,
 				tokens,
 			};
-			const firstReadMs = SLATE_NOW;
 			const graceMs = MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS;
-			// Inside the window from the first read: retry, do not drop.
-			expect(
-				evaluateCandidateObservation({
-					...base,
-					candidate: { ...candidate, liveFirstReadMs: firstReadMs },
-					observedAtMs: firstReadMs + graceMs,
-					entryPhase: "live",
-				}),
-			).toEqual({ lifecycle: "delayed_start_grace" });
-			// Past the window: the same drop as before.
-			expect(
-				evaluateCandidateObservation({
-					...base,
-					candidate: { ...candidate, liveFirstReadMs: firstReadMs },
-					observedAtMs: firstReadMs + graceMs + 1,
-					entryPhase: "live",
-				}),
-			).toEqual({ lifecycle: "dropped", reason: "book_missing" });
-			// Without entryPhase live nothing changes: a never-armed candidate drops.
-			expect(
-				evaluateCandidateObservation({
-					...base,
-					candidate: { ...candidate, liveFirstReadMs: firstReadMs },
-					observedAtMs: firstReadMs,
-				}),
-			).toEqual({ lifecycle: "dropped", reason: "book_missing" });
-			// A non-transient failure is never retried.
-			expect(
-				evaluateCandidateObservation({
-					...base,
-					candidate: { ...candidate, liveFirstReadMs: firstReadMs },
-					observedAtMs: firstReadMs,
-					factsFailure: { reason: "metadata_stale" },
-					entryPhase: "live",
-				}),
-			).toEqual({ lifecycle: "dropped", reason: "metadata_stale" });
+
+			it("retries a first read whose book has not landed instead of dropping", () => {
+				expect(
+					evaluateCandidateObservation({
+						...base,
+						candidate: { ...candidate, liveFirstReadMs: observedAtMs },
+					}),
+				).toEqual({ lifecycle: "delayed_start_grace" });
+			});
+
+			it("bounds the retry by the armed window, counted from the first read", () => {
+				expect(
+					evaluateCandidateObservation({
+						...base,
+						observedAtMs: observedAtMs + graceMs,
+						candidate: { ...candidate, liveFirstReadMs: observedAtMs },
+					}),
+				).toEqual({ lifecycle: "delayed_start_grace" });
+				expect(
+					evaluateCandidateObservation({
+						...base,
+						observedAtMs: observedAtMs + graceMs + 1,
+						candidate: { ...candidate, liveFirstReadMs: observedAtMs },
+					}),
+				).toEqual({ lifecycle: "dropped", reason: "book_missing" });
+			});
+
+			it("enters once the book is there", () => {
+				expect(
+					evaluateCandidateObservation({
+						...base,
+						factsFailure: null,
+						candidate: { ...candidate, liveFirstReadMs: observedAtMs },
+					}),
+				).toEqual({ lifecycle: "ready_to_enter" });
+			});
+
+			it("never retries a non-transient failure, and changes nothing without entryPhase live", () => {
+				expect(
+					evaluateCandidateObservation({
+						...base,
+						factsFailure: { reason: "metadata_stale" },
+						candidate: { ...candidate, liveFirstReadMs: observedAtMs },
+					}),
+				).toEqual({ lifecycle: "dropped", reason: "metadata_stale" });
+				expect(
+					evaluateCandidateObservation({
+						...base,
+						entryPhase: undefined,
+						candidate: { ...candidate, liveFirstReadMs: observedAtMs },
+					}),
+				).toEqual({ lifecycle: "dropped", reason: "book_missing" });
+			});
 		});
 	});
 
