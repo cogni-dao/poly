@@ -150,3 +150,67 @@ it("returns an active record from an older planner digest, not an armed one, and
 		);
 	}
 });
+
+// bug.5306 (algorithm-account-lifecycle, Config while On, step 5 (a)): a revision
+// change while On stops the lane through disable(), which revokes every session as
+// spent at the old revision. The writer's control CTE selects the control row only
+// at revision = e.revision, so those writes land 0 rows and the active row survives
+// for the next lane to restore. Grounding: maker-restore-in-play.
+it("a spent write at the old revision after a revision bump lands nothing; the active row stays", async () => {
+	const db = getSeedDb();
+	const id = randomUUID();
+	const scope = {
+		billingAccountId: id,
+		algorithmId: "poly.market-maker.two-sided",
+		environment: "local",
+		configHash: "config",
+		plannerDigest: "planner",
+	};
+	const now = Date.now();
+	const entering = {
+		conditionId: "held",
+		revision: 1,
+		phase: "entering" as const,
+		eventId: "1",
+		eventSlug: "event",
+		sport: "nba",
+		requiresLivePeriod: false,
+		startMs: now,
+		endMs: now + 60000,
+		tokens: [
+			{ tokenId: "a", outcome: "Home" },
+			{ tokenId: "b", outcome: "Away" },
+		],
+		armedAtMs: now - 1000,
+		enteredAtMs: now,
+		expiresAtMs: now + 3600000,
+	};
+	try {
+		await db.execute(sql`insert into poly_algorithm_controls (billing_account_id,environment,algorithm_id,desired_enabled,revision,risk_start,config)
+ values (${id},'local',${scope.algorithmId},1,1,now(),'{}')`);
+		const write = makerEntryWriter(db, scope);
+		expect(await write(entering, () => true)).toBe("written");
+		expect(await write({ ...entering, phase: "active" }, () => true)).toBe(
+			"written",
+		);
+		// A configure while On: same account, still On, revision 1 -> 2.
+		await db.execute(
+			sql`update poly_algorithm_controls set revision=2 where billing_account_id=${id}`,
+		);
+		expect(await write({ ...entering, phase: "spent" }, () => true)).toBe(
+			false,
+		);
+		expect(
+			await db.execute(
+				sql`select phase, control_revision from poly_maker_runtime_state where billing_account_id=${id}`,
+			),
+		).toEqual([{ phase: "active", control_revision: 1 }]);
+	} finally {
+		await db.execute(
+			sql`delete from poly_maker_runtime_state where billing_account_id=${id}`,
+		);
+		await db.execute(
+			sql`delete from poly_algorithm_controls where billing_account_id=${id}`,
+		);
+	}
+});

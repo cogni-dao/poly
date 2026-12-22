@@ -48,9 +48,10 @@ export type MakerControlRecord = {
 	billingAccountId: string;
 	environment: string;
 	algorithmId: string;
-	priorEnabled?: boolean;
 	desiredEnabled: boolean;
 	revision: number;
+	/** bug.5306: revision of the last enable (trigger-written); null while Off. */
+	enabledRevision?: number | null;
 	config: unknown;
 	riskStart: Date;
 	updatedAt: Date;
@@ -258,9 +259,8 @@ export function createMakerControlStore(
 	};
 
 	const listControlsQuery = (client: MakerControlSql, environment: string) =>
-		client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.config, c.risk_start, c.updated_at,
- (o.observed_revision=c.revision and o.stop_status='ENABLED') prior_enabled
- from poly_algorithm_controls c left join poly_algorithm_observations o using (billing_account_id,environment,algorithm_id)
+		client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.enabled_revision, c.config, c.risk_start, c.updated_at
+ from poly_algorithm_controls c
  where c.algorithm_id = 'poly.market-maker.two-sided' and c.environment = ${environment} order by c.updated_at desc limit 101` as unknown as PendingRead<
 			unknown[]
 		>;
@@ -386,9 +386,9 @@ export function createMakerControlStore(
 					billing_account_id: string;
 					environment: string;
 					algorithm_id: string;
-					prior_enabled: boolean | null;
 					desired_enabled: number;
 					revision: number;
+					enabled_revision: number | null;
 					config: unknown;
 					risk_start: string | Date;
 					updated_at: string | Date;
@@ -399,9 +399,9 @@ export function createMakerControlStore(
 					billingAccountId: row.billing_account_id,
 					environment: row.environment,
 					algorithmId: row.algorithm_id,
-					priorEnabled: row.prior_enabled === true,
 					desiredEnabled: row.desired_enabled === 1,
 					revision: row.revision,
+					enabledRevision: row.enabled_revision ?? null,
 					config: row.config,
 					riskStart: controlTimestamp(row.risk_start),
 					updatedAt: controlTimestamp(row.updated_at),

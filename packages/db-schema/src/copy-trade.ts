@@ -841,6 +841,12 @@ export const polyAlgorithmControls = pgTable(
 		algorithmId: text("algorithm_id").notNull(),
 		desiredEnabled: integer("desired_enabled").notNull().default(0),
 		revision: integer("revision").notNull().default(1),
+		/**
+		 * bug.5306: the revision of the last enable, written only by the
+		 * `poly_algorithm_controls_enabled_revision` trigger (null while Off). Readers
+		 * use coalesce(enabled_revision, revision).
+		 */
+		enabledRevision: integer("enabled_revision"),
 		config: jsonb("config").notNull(),
 		riskStart: timestamp("risk_start", { withTimezone: true }).notNull(),
 		updatedAt: timestamp("updated_at", { withTimezone: true })

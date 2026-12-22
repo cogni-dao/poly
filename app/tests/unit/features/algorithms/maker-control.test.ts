@@ -470,6 +470,81 @@ describe("maker configure, enable, disable and idempotency", () => {
 		});
 		expect(params).toContain(originalRiskStart.toISOString());
 	});
+	it("configure applies while On, keeps enable's checks, and records the account as still On (bug.5306)", async () => {
+		const { PgDialect } = await import("drizzle-orm/pg-core");
+		const { createAlgorithmApplyHandler } = await import(
+			"@/features/capability-plane/algorithm-control-handler"
+		);
+		const dialect = new PgDialect();
+		const onRow = (patch: Record<string, unknown> = {}) => ({
+			environment: "production",
+			revision: 7,
+			desired_enabled: 1,
+			config: VALID_POLICY,
+			risk_start: new Date("2026-12-10T00:00:00Z"),
+			observed_revision: 7,
+			stop_status: "ENABLED",
+			observation_fresh: true,
+			has_wallet_connection: true,
+			...patch,
+		});
+		const configure = {
+			billing_account_id: "account",
+			algorithm_id: "poly.market-maker.two-sided" as const,
+			action: "configure" as const,
+			expected_revision: 7,
+			idempotency_key: "k-on",
+			config: VALID_POLICY,
+		};
+		const statements: string[] = [];
+		const execute = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([onRow()])
+			.mockImplementation(
+				async (q: Parameters<typeof dialect.sqlToQuery>[0]) => {
+					const query = dialect.sqlToQuery(q);
+					statements.push(`${query.sql} ${JSON.stringify(query.params)}`);
+					return [];
+				},
+			);
+		expect(
+			await createAlgorithmApplyHandler("production")(
+				{ execute } as never,
+				configure,
+				context,
+			),
+		).toEqual({ status: "ok", data: { revision: 8, status: "accepted" } });
+		const update = statements.find((q) =>
+			q.includes("update poly_algorithm_controls"),
+		);
+		// The handler never writes desired_enabled or enabled_revision on configure.
+		expect(update).toBeDefined();
+		expect(update).not.toContain("desired_enabled");
+		expect(update).not.toContain("enabled_revision");
+		const command = statements.find((q) =>
+			q.includes("insert into poly_algorithm_commands"),
+		);
+		expect(command).toContain(
+			'\\"after\\":{\\"enabled\\":true,\\"revision\\":8',
+		);
+
+		const refused = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([onRow({ has_wallet_connection: false })]);
+		expect(
+			await createAlgorithmApplyHandler("production")(
+				{ execute: refused } as never,
+				configure,
+				context,
+			),
+		).toMatchObject({ status: "conflict", code: "wallet_connection_missing" });
+	});
 	it("permits enable uniformly across local, candidate-a, and production without historical/stale lockouts", async () => {
 		const { createAlgorithmApplyHandler } = await import(
 			"@/features/capability-plane/algorithm-control-handler"
@@ -3011,6 +3086,242 @@ describe("leader maker control runtime", () => {
 			vi.useRealTimers();
 		}
 	});
+	describe("a configure while On replaces the observer, so the new one restores (bug.5306)", () => {
+		// Grounding: maker-restore-in-play, poly-algorithm-contract. The restore read runs
+		// only at observer boot, so every revision change while On must boot a new observer;
+		// an Off then On keeps the warm one. Each row runs across passes, including the
+		// stop's .finally re-entry of reconcile().
+		const setup = async (
+			opts: {
+				enableGate?: () => Promise<void>;
+				failRead?: () => boolean;
+				bootGate?: () => Promise<void>;
+				onAt?: number;
+			} = {},
+		) => {
+			const { startMakerControlRuntime } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			const row = {
+				billingAccountId: "acct",
+				environment: "candidate-a",
+				algorithmId: "poly.market-maker.two-sided",
+				desiredEnabled: opts.onAt !== undefined,
+				revision: opts.onAt ?? 1,
+				enabledRevision: (opts.onAt ?? null) as number | null,
+				config: { ...VALID_POLICY, maxMarkets: 2 },
+				riskStart: new Date(1000),
+				updatedAt: new Date(),
+			};
+			const events: string[] = [];
+			const runtime = startMakerControlRuntime({
+				environment: "candidate-a",
+				leaderEpoch: 1,
+				buildSha: "sha",
+				current: () => true,
+				emit: vi.fn(),
+				store: {
+					listMakerControls: vi.fn(async () => {
+						if (opts.failRead?.())
+							throw Object.assign(new Error("timeout"), { code: "57014" });
+						return [{ ...row }];
+					}),
+					setObservation: vi.fn(async () => {}),
+				},
+				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+				executor: async () =>
+					({
+						placeIntent: vi.fn(),
+						cancelOrderWithOutcome: vi.fn(),
+						getOrder: vi.fn(),
+					}) as never,
+			});
+			runtime.setObserver(async (control) => {
+				events.push(`boot:r${control.revision}`);
+				await opts.bootGate?.();
+				return {
+					enable: async () => {
+						events.push(`enable:r${control.revision}`);
+						await opts.enableGate?.();
+					},
+					disable: async () => {
+						events.push(`disable:r${control.revision}`);
+					},
+					suspend: async () => {
+						events.push(`suspend:r${control.revision}`);
+					},
+					stop: async () => {
+						events.push(`stop:r${control.revision}`);
+					},
+				};
+			});
+			const on = async (revision: number) => {
+				row.desiredEnabled = true;
+				row.revision = revision;
+				row.enabledRevision = revision;
+				await vi.advanceTimersByTimeAsync(1000);
+			};
+			return { runtime, row, events, on };
+		};
+		const afterFirstEnable = ["boot:r1", "enable:r1"];
+
+		it("a configure that re-sends the same policy boots a new observer and enables on it", async () => {
+			vi.useFakeTimers();
+			const { runtime, row, events, on } = await setup();
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				await on(2);
+				expect(events).toEqual(afterFirstEnable);
+				row.revision = 3; // configure while On; policy and enabled_revision unchanged
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(events).toEqual([
+					...afterFirstEnable,
+					"disable:r1",
+					"stop:r1",
+					"boot:r3",
+					"enable:r3",
+				]);
+			} finally {
+				await runtime.stop();
+				vi.useRealTimers();
+			}
+		});
+
+		it("a policy changed and back before the next poll also boots a new observer", async () => {
+			vi.useFakeTimers();
+			const { runtime, row, events, on } = await setup();
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				await on(2);
+				// Two configures between polls: the runtime only sees revision 4 with the
+				// original policy.
+				row.revision = 4;
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(events).toEqual([
+					...afterFirstEnable,
+					"disable:r1",
+					"stop:r1",
+					"boot:r4",
+					"enable:r4",
+				]);
+			} finally {
+				await runtime.stop();
+				vi.useRealTimers();
+			}
+		});
+
+		it("a configure during a stale-read suspension boots a new observer when reads resume", async () => {
+			vi.useFakeTimers();
+			let failing = false;
+			const { runtime, row, events, on } = await setup({
+				failRead: () => failing,
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				await on(2);
+				failing = true;
+				await vi.advanceTimersByTimeAsync(40_000);
+				expect(events).toContain("suspend:r1");
+				row.revision = 3; // the configure lands while reads fail
+				failing = false;
+				await vi.advanceTimersByTimeAsync(5000);
+				const tail = events.slice(events.indexOf("suspend:r1") + 1);
+				expect(tail).toEqual(["stop:r1", "boot:r3", "enable:r3"]);
+			} finally {
+				await runtime.stop();
+				vi.useRealTimers();
+			}
+		});
+
+		it("a configure landing while an enable is in flight boots a new observer", async () => {
+			vi.useFakeTimers();
+			let release: () => void = () => {};
+			let gated = true;
+			const { runtime, row, events, on } = await setup({
+				enableGate: () =>
+					gated
+						? new Promise<void>((resolve) => {
+								release = () => {
+									gated = false;
+									resolve();
+								};
+							})
+						: Promise.resolve(),
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				await on(2);
+				expect(events).toEqual(afterFirstEnable);
+				row.revision = 3; // configure while the enable at revision 2 is pending
+				await vi.advanceTimersByTimeAsync(1000);
+				release();
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(events).toEqual([
+					...afterFirstEnable,
+					"disable:r1",
+					"stop:r1",
+					"boot:r3",
+					"enable:r3",
+				]);
+			} finally {
+				await runtime.stop();
+				vi.useRealTimers();
+			}
+		});
+
+		it("a configure after an observer's boot began and before its first enable boots a new observer", async () => {
+			vi.useFakeTimers();
+			let release: () => void = () => {};
+			let gated = true;
+			const { runtime, row, events } = await setup({
+				onAt: 2,
+				bootGate: () =>
+					gated
+						? new Promise<void>((resolve) => {
+								release = () => {
+									gated = false;
+									resolve();
+								};
+							})
+						: Promise.resolve(),
+			});
+			try {
+				// The account is On at revision 2 when the observer starts booting.
+				await vi.advanceTimersByTimeAsync(0);
+				expect(events).toEqual(["boot:r2"]);
+				row.revision = 3; // configure while On, before the observer registers
+				await vi.advanceTimersByTimeAsync(1000);
+				release();
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(events).toEqual(["boot:r2", "stop:r2", "boot:r3", "enable:r3"]);
+			} finally {
+				await runtime.stop();
+				vi.useRealTimers();
+			}
+		});
+
+		it("an Off then On keeps the warm observer (fresh enable restores nothing)", async () => {
+			vi.useFakeTimers();
+			const { runtime, row, events, on } = await setup();
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				await on(2);
+				row.desiredEnabled = false;
+				row.revision = 3;
+				row.enabledRevision = null;
+				await vi.advanceTimersByTimeAsync(1000);
+				await on(4);
+				expect(events).toEqual([
+					...afterFirstEnable,
+					"disable:r1",
+					"enable:r1",
+				]);
+			} finally {
+				await runtime.stop();
+				vi.useRealTimers();
+			}
+		});
+	});
 	it("resolves and validates entry config defaults from account control policy", async () => {
 		const { resolveMarketMakerEntryConfig } = await import(
 			"@/bootstrap/jobs/market-maker-quote.job"
@@ -3556,7 +3867,7 @@ describe("maker observation availability", () => {
 });
 
 describe("orphan 27a13983 recovery and boot failure handling", () => {
-	it("waits for the boot sweep and retains only a verified exact order until Off", async () => {
+	it("waits for the boot sweep and retains nothing: every identified owned order on a restored market is cancelled (bug.5306)", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(
 			"@/features/algorithms/market-maker/runtime"
@@ -3570,7 +3881,6 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			environment,
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
-			priorEnabled: true,
 			revision: 1,
 			config: VALID_POLICY,
 			riskStart: new Date(0),
@@ -3579,7 +3889,11 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 		const retained = new Map([[id, new Map()]]);
 		const enable = vi.fn(async () => {}),
 			disable = vi.fn(async () => {}),
-			cancel = vi.fn(async () => ({ status: "canceled" }));
+			cancel = vi.fn(async () => {
+				listed = false;
+				return { status: "canceled" };
+			});
+		let listed = true;
 		const rt = startMakerControlRuntime({
 			current: () => true,
 			environment,
@@ -3618,17 +3932,19 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			} as never,
 			resolveVenue: async () => "live",
 			readVenue: async () => ({
-				orders: [
-					{
-						orderId,
-						conditionId: id,
-						tokenId: "1001",
-						price: "0.47",
-						side: "BUY",
-						originalSize: "5",
-						matchedSize: "0",
-					},
-				],
+				orders: listed
+					? [
+							{
+								orderId,
+								conditionId: id,
+								tokenId: "1001",
+								price: "0.47",
+								side: "BUY",
+								originalSize: "5",
+								matchedSize: "0",
+							},
+						]
+					: [],
 			}),
 			executor: async () =>
 				({
@@ -3651,15 +3967,86 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 				stop: vi.fn(async () => {}),
 				recovery: { revision: 1, venue: "live", markets: () => retained },
 			}));
-			await vi.advanceTimersByTimeAsync(1100);
+			await vi.advanceTimersByTimeAsync(3000);
+			// Nothing is retained: the order is cancelled, and execution starts only
+			// on the pass after the venue no longer lists it.
+			expect(retained.get(id)?.size).toBe(0);
+			expect(cancel).toHaveBeenCalledWith(orderId);
 			expect(enable).toHaveBeenCalledOnce();
-			expect(retained.get(id)?.has(orderId)).toBe(true);
-			expect(cancel).not.toHaveBeenCalled();
 			control.desiredEnabled = false;
 			control.revision++;
 			await vi.advanceTimersByTimeAsync(1500);
 			expect(disable).toHaveBeenCalledOnce();
-			expect(cancel).toHaveBeenCalledWith(orderId);
+		} finally {
+			await rt.stop();
+			vi.useRealTimers();
+		}
+	});
+	it("a listed order the ledger does not hold on a restored market is never cancelled and blocks the first placement (bug.5165, bug.5306)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const id = `0x${"1".repeat(64)}`,
+			billingAccountId = "acct",
+			environment = "candidate-a";
+		const control = {
+			billingAccountId,
+			environment,
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			revision: 1,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
+			updatedAt: new Date(),
+		};
+		const enable = vi.fn(async () => {}),
+			cancel = vi.fn(async () => ({ status: "canceled" }));
+		const rt = startMakerControlRuntime({
+			current: () => true,
+			environment,
+			leaderEpoch: 1,
+			buildSha: "new",
+			emit: vi.fn(),
+			store: {
+				listMakerControls: async () => [{ ...control }],
+				setObservation: vi.fn(),
+			},
+			ledger: {
+				listMakerRecoveryPage: async () => [],
+				recordMakerCancelAck: vi.fn(),
+				updateStatus: vi.fn(),
+			} as never,
+			resolveVenue: async () => "live",
+			readVenue: async () => ({
+				orders: [
+					{
+						orderId: "unknown",
+						conditionId: id,
+						tokenId: "1001",
+						price: "0.47",
+						side: "BUY",
+						originalSize: "5",
+						matchedSize: "0",
+					},
+				],
+			}),
+			executor: async () => ({ cancelOrderWithOutcome: cancel }) as never,
+		});
+		try {
+			rt.setObserver(async () => ({
+				enable,
+				disable: vi.fn(async () => {}),
+				stop: vi.fn(async () => {}),
+				recovery: {
+					revision: 1,
+					venue: "live",
+					markets: () => new Map([[id, new Map()]]),
+				},
+			}));
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(cancel).not.toHaveBeenCalled();
+			expect(enable).not.toHaveBeenCalled();
 		} finally {
 			await rt.stop();
 			vi.useRealTimers();
@@ -3679,7 +4066,6 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			environment,
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
-			priorEnabled: true,
 			revision: 1,
 			config: VALID_POLICY,
 			riskStart: new Date(0),
@@ -3691,7 +4077,11 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 				.mockRejectedValueOnce(new Error("maker_recovery_stale")),
 			disable = vi.fn(async () => {}),
 			abortEnable = vi.fn(async () => {}),
-			cancel = vi.fn(async () => ({ status: "canceled" }));
+			cancel = vi.fn(async () => {
+				listed = false;
+				return { status: "canceled" };
+			});
+		let listed = true;
 		const rt = startMakerControlRuntime({
 			current: () => true,
 			environment,
@@ -3730,17 +4120,19 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			} as never,
 			resolveVenue: async () => "live",
 			readVenue: async () => ({
-				orders: [
-					{
-						orderId,
-						conditionId: id,
-						tokenId: "1001",
-						price: "0.47",
-						side: "BUY",
-						originalSize: "5",
-						matchedSize: "0",
-					},
-				],
+				orders: listed
+					? [
+							{
+								orderId,
+								conditionId: id,
+								tokenId: "1001",
+								price: "0.47",
+								side: "BUY",
+								originalSize: "5",
+								matchedSize: "0",
+							},
+						]
+					: [],
 			}),
 			executor: async () =>
 				({
@@ -3764,11 +4156,12 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 				stop: vi.fn(async () => {}),
 				recovery: { revision: 1, venue: "live", markets: () => retained },
 			}));
-			await vi.advanceTimersByTimeAsync(1100);
+			await vi.advanceTimersByTimeAsync(3000);
 			expect(enable).toHaveBeenCalledOnce();
 			expect(abortEnable).toHaveBeenCalledOnce();
 			expect(disable).not.toHaveBeenCalled();
-			expect(cancel).not.toHaveBeenCalled();
+			// Nothing is retained: the sweep cancelled the identified order.
+			expect(cancel).toHaveBeenCalledWith(orderId);
 			await vi.advanceTimersByTimeAsync(4000);
 			expect(enable).toHaveBeenCalledTimes(2);
 			expect(abortEnable).toHaveBeenCalledOnce();
@@ -3795,7 +4188,6 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 				environment: "preview",
 				algorithmId: "poly.market-maker.two-sided",
 				desiredEnabled: true,
-				priorEnabled: true,
 				revision: 1,
 				config: VALID_POLICY,
 				riskStart: new Date(0),
@@ -3866,7 +4258,6 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			environment: "preview",
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
-			priorEnabled: true,
 			revision: 1,
 			config: VALID_POLICY,
 			riskStart: new Date(0),
@@ -3947,7 +4338,6 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			environment,
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
-			priorEnabled: true,
 			revision: 1,
 			config: VALID_POLICY,
 			riskStart: new Date(0),

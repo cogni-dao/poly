@@ -44,7 +44,6 @@ const ROW = {
 	billing_account_id: "acct",
 	environment: "preview",
 	algorithm_id: "poly.market-maker.two-sided",
-	prior_enabled: false,
 	desired_enabled: 1,
 	revision: 3,
 	config: {},

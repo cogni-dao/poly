@@ -1147,6 +1147,12 @@ describe("market-maker slate (task.1791071066)", () => {
 		const nowRef = { ms: SLATE_NOW };
 		const timers: Array<() => void> = [];
 		const started: string[] = [];
+		/** What each session was launched with: its entry batch and retained orders. */
+		const launches: Array<{
+			conditionId: string;
+			initialBatch: boolean;
+			retained: ReadonlyMap<string, unknown> | undefined;
+		}> = [];
 		const stopped: string[] = [];
 		const ended = new Set<string>();
 		const lines: Array<Record<string, unknown>> = [];
@@ -1385,8 +1391,13 @@ describe("market-maker slate (task.1791071066)", () => {
 					bookQuality: () => scenario.bookQuality,
 				};
 			},
-			startJob: (assignment, _facts, initialBatch) => {
+			startJob: (assignment, _facts, initialBatch, adoptRestingOrders) => {
 				started.push(assignment.conditionId);
+				launches.push({
+					conditionId: assignment.conditionId,
+					initialBatch: Boolean(initialBatch),
+					retained: adoptRestingOrders,
+				});
 				if (initialBatch) {
 					batches.push(initialBatch);
 					fences.push(() => required(initialBatch).allowsDispatch());
@@ -1466,6 +1477,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			nowRef,
 			timers,
 			started,
+			launches,
 			stopped,
 			ended,
 			lines,
@@ -1532,7 +1544,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			expect(h.started).toEqual([id]);
 			expect(restoreRow(h, id)).toEqual(
 				expect.objectContaining({
-					outcome: "restored",
+					outcome: "adopted",
 					reason: "no_over_signal",
 				}),
 			);
@@ -1569,10 +1581,10 @@ describe("market-maker slate (task.1791071066)", () => {
 			});
 			h.ended.add(id);
 			await h.lane.recoveryReady;
-			expect(h.lane.recoveryMarkets().has(id)).toBe(false);
+			expect(h.lane.recoveryMarkets().has(id)).toBe(true);
 			expect(h.phase("entry_recovery_rejected")).toEqual([]);
 			expect(h.phase("entry_recovery_deferred").map((l) => l.reason)).toEqual([
-				"over_signal",
+				"restored",
 			]);
 			await expect(h.lane.setExecution(true)).resolves.not.toThrow();
 			for (let i = 0; i < 3; i++) await h.run();
@@ -1593,7 +1605,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			});
 			h.scenario.accepting = false;
 			await h.lane.recoveryReady;
-			expect(h.lane.recoveryMarkets().has(id)).toBe(false);
+			expect(h.lane.recoveryMarkets().has(id)).toBe(true);
 			await h.lane.setExecution(true);
 			await h.run();
 			expect(h.phase("entry_recovery_dropped")).toEqual([]);
@@ -1636,7 +1648,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			});
 			h.scenario.noMetadata = true;
 			await h.lane.recoveryReady;
-			expect(h.lane.recoveryMarkets().has(id)).toBe(false);
+			expect(h.lane.recoveryMarkets().has(id)).toBe(true);
 			await h.lane.setExecution(true);
 			await h.run();
 			expect(h.started).toEqual([]);
@@ -1655,7 +1667,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				restored: [record(a, 0), record(b, 1)],
 			});
 			await h.lane.recoveryReady;
-			expect([...h.lane.recoveryMarkets().keys()]).toEqual([a]);
+			expect([...h.lane.recoveryMarkets().keys()]).toEqual([a, b]);
 			expect(h.phase("entry_recovery_rejected")).toEqual([]);
 			await h.prepare();
 			expect(h.started).toEqual([a]);
@@ -1672,6 +1684,139 @@ describe("market-maker slate (task.1791071066)", () => {
 			expect(restoreRow(h, b)).toEqual(
 				expect.objectContaining({ outcome: "adopted" }),
 			);
+			await h.lane.stop("handover");
+		});
+		// bug.5306 (algorithm-account-lifecycle, Config while On): one restore path.
+		it("a same-revision restart defers the record, then adopts it with an empty retained map: the old orders are cancelled and the game requotes", async () => {
+			const id = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: record(id),
+			});
+			await h.lane.recoveryReady;
+			expect(h.started).toEqual([]);
+			expect(h.phase("entry_recovery_deferred")).toEqual([
+				expect.objectContaining({ condition_id: id }),
+			]);
+			// The handle names the market with nothing retained.
+			expect(h.lane.recoveryMarkets()).toEqual(new Map([[id, new Map()]]));
+			await h.prepare();
+			expect(h.launches).toEqual([
+				{ conditionId: id, initialBatch: false, retained: new Map() },
+			]);
+			expect(restoreRow(h, id)).toEqual(
+				expect.objectContaining({ outcome: "adopted" }),
+			);
+			await h.lane.stop("handover");
+		});
+
+		it("drops a kept record as revision_changed when the account went Off and On under a reused lane, and never launches it (bug.5306)", async () => {
+			const id = required(games[0]).conditionId;
+			const revision = { value: 1 as number | undefined };
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: record(id),
+				journal: { revision },
+			});
+			await h.lane.recoveryReady;
+			// Off then On while this lane was kept (suspended or not yet enabled):
+			// the control revision moved past the record's.
+			revision.value = 3;
+			await h.prepare();
+			expect(h.launches).toEqual([]);
+			expect(h.phase("entry_recovery_dropped")).toEqual([
+				expect.objectContaining({
+					condition_id: id,
+					reason: "revision_changed",
+				}),
+			]);
+			await h.lane.stop("handover");
+		});
+
+		it("adopts a restored game by keep's rule long after its first-entry window, so a held game quotes its hedge leg at once", async () => {
+			const id = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: record(id),
+			});
+			await h.lane.recoveryReady;
+			h.nowRef.ms += 600_000;
+			await h.prepare();
+			// No entry batch and no entry window: the session plans from its first
+			// tick, and the planner quotes the light leg of a game that holds
+			// unmatched shares (it has no recent fill to pause on).
+			expect(h.launches).toEqual([
+				{ conditionId: id, initialBatch: false, retained: new Map() },
+			]);
+			await h.lane.stop("handover");
+		});
+
+		it("keeps held games deferred slate_full under a lowered maxMarkets, never spends them, and adopts them as slots free", async () => {
+			const live = games.slice(0, 3);
+			const [a, b, c] = live.map((g) => g.conditionId) as [
+				string,
+				string,
+				string,
+			];
+			const writes: MakerEntry[] = [];
+			const h = slateLane({
+				maxMarkets: 1,
+				observationSlots: 3,
+				live,
+				startLive: true,
+				restored: [record(a, 0), record(b, 1), record(c, 2)],
+				journal: {
+					write: (async (entry: MakerEntry) => {
+						writes.push(entry);
+						return "written" as const;
+					}) as WriteMakerEntry,
+					controlFresh: { value: true },
+				},
+			});
+			await h.lane.recoveryReady;
+			await h.prepare();
+			await h.run();
+			expect(h.started).toEqual([a]);
+			for (const id of [b, c])
+				expect(restoreRow(h, id)).toEqual(
+					expect.objectContaining({
+						outcome: "deferred",
+						reason: "slate_full",
+					}),
+				);
+			expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+			h.ended.add(a);
+			for (let i = 0; i < 4; i++) await h.run();
+			expect(h.started).toEqual([a, b]);
+			h.ended.add(b);
+			for (let i = 0; i < 4; i++) await h.run();
+			expect(h.started).toEqual([a, b, c]);
+			expect(
+				writes.filter((w) => w.phase === "spent").map((w) => w.conditionId),
+			).not.toContain(c);
+			await h.lane.stop("handover");
+		});
+
+		it("does not restore an entering row", async () => {
+			const id = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: { ...record(id), phase: "entering" },
+			});
+			await h.lane.recoveryReady;
+			expect(h.lane.recoveryMarkets().size).toBe(0);
+			expect(h.phase("entry_recovery_deferred")).toEqual([]);
+			expect(restoreRow(h, id)).toBeUndefined();
+			await h.prepare();
+			expect(h.started).toEqual([]);
 			await h.lane.stop("handover");
 		});
 	});
@@ -1984,15 +2129,26 @@ describe("market-maker slate (task.1791071066)", () => {
 			const bootMs = h.nowRef.ms;
 			h.nowRef.ms = bootMs + 30_000;
 			h.scenario.observationAt = fresh ? h.nowRef.ms : bootMs;
-			// The account sweep reads recoveryMarkets() late too: a stale record
-			// leaves the slate there, with a logged reason, before enable.
-			expect(h.lane.recoveryMarkets().has(conditionId)).toBe(fresh);
+			// The account sweep reads recoveryMarkets() late too: the record stays
+			// in the handle (with no retained order) until it is adopted or dropped.
+			expect(h.lane.recoveryMarkets().has(conditionId)).toBe(true);
 			await h.prepare();
 			expect(h.started).toEqual(fresh ? [conditionId] : []);
 			// bug.5288: a record that cannot be verified yet is deferred, not spent.
 			expect(h.phase("entry_recovery_rejected")).toEqual([]);
-			expect(h.phase("entry_recovery_deferred").map((l) => l.reason)).toEqual(
-				fresh ? [] : ["game_read_unavailable"],
+			expect(h.phase("entry_recovery_deferred").map((l) => l.reason)).toEqual([
+				"restored",
+			]);
+			expect(
+				h.slateSnapshots
+					.at(-1)
+					?.restore?.find((row) => row.conditionId === conditionId),
+			).toEqual(
+				expect.objectContaining(
+					fresh
+						? { outcome: "adopted" }
+						: { outcome: "deferred", reason: "game_read_unavailable" },
+				),
 			);
 			await h.lane.stop("handover");
 		},
@@ -2107,8 +2263,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		const restored = live.map(
 			({ conditionId }, i): MakerEntry => ({
 				conditionId,
-				// bug.5292: a changed revision still declines (event ID no longer does).
-				revision: i === 0 ? 0 : 1,
+				revision: 1,
 				phase: "active",
 				eventId: `event-${conditionId}`,
 				eventSlug: `soccer-team${i}-other${i}-2026-12-11`,
@@ -2155,7 +2310,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		await h.lane.stop("handover");
 	});
 	it.each([1, 3])(
-		"refills %i observation slots after a rejected game",
+		"bounds restored active records by %i observation slots (bug.5306)",
 		async (observationSlots) => {
 			const { live, restored } = activeRecords();
 			const h = slateLane({
@@ -2166,11 +2321,11 @@ describe("market-maker slate (task.1791071066)", () => {
 				restored,
 			});
 			await h.lane.recoveryReady;
-			expect([...h.lane.recoveryMarkets().keys()]).toEqual([
-				required(live[1]).conditionId,
-			]);
+			expect([...h.lane.recoveryMarkets().keys()]).toEqual(
+				live.slice(0, observationSlots).map((g) => g.conditionId),
+			);
 			await h.prepare();
-			expect(h.started).toEqual([required(live[1]).conditionId]);
+			expect(h.started).toEqual([required(live[0]).conditionId]);
 			await h.lane.stop("handover");
 		},
 	);
@@ -3812,13 +3967,12 @@ describe("market-maker slate (task.1791071066)", () => {
 				expect(h.phase("entry_recovery_deferred")).toEqual([
 					expect.objectContaining({
 						condition_id: id,
-						reason: "risk_unavailable",
+						reason: "restored",
 					}),
 				]);
 				expect(h.phase("entry_recovery")).toEqual([
 					expect.objectContaining({
 						active_records: 1,
-						eligible: [],
 						deferred: [id],
 					}),
 				]);
@@ -3832,18 +3986,6 @@ describe("market-maker slate (task.1791071066)", () => {
 				expect(h.phase("entry_recovery_adopted_late")).toHaveLength(1);
 				await h.run();
 				expect(h.started).toEqual([id]);
-				await h.lane.stop("handover");
-			});
-
-			it("still spends the record when a limit halts at boot", async () => {
-				const r = riskState();
-				r.reading.nightLossUsd = 30;
-				const h = bootLane(r);
-				await h.lane.recoveryReady;
-				expect(h.phase("entry_recovery_deferred")).toEqual([]);
-				expect(h.phase("entry_recovery_rejected")).toEqual([
-					expect.objectContaining({ reason: "night_loss_stop" }),
-				]);
 				await h.lane.stop("handover");
 			});
 
@@ -3909,8 +4051,9 @@ describe("market-maker slate (task.1791071066)", () => {
 				await h.lane.stop("handover");
 			});
 
-			// bug.5299: a release that changes the planner digest inherits live games.
-			describe("an active record from an older planner version (bug.5299)", () => {
+			// bug.5306 (algorithm-account-lifecycle, Config while On): every restored
+			// active record takes one path, whatever its planner digest.
+			describe("one restore path for an active record (bug.5299, bug.5306)", () => {
 				const inheritLane = (plannerDigest: string) => {
 					const writes: MakerEntry[] = [];
 					const h = slateLane({
@@ -3931,66 +4074,52 @@ describe("market-maker slate (task.1791071066)", () => {
 					return { h, writes };
 				};
 
-				it("defers it as planner_changed outside the sweep, launches it with no retained orders, and re-stamps it active", async () => {
-					const { h, writes } = inheritLane("older-planner");
-					const id = required(games[0]).conditionId;
-					await h.lane.recoveryReady;
-					// Never staged: the account sweep retains none of its orders.
-					expect(h.lane.recoveryMarkets().has(id)).toBe(false);
-					expect(h.phase("entry_recovery_deferred")).toEqual([
-						expect.objectContaining({
-							condition_id: id,
-							reason: "planner_changed",
-							prior_planner_digest: "older-planner",
-						}),
-					]);
-					expect(h.phase("entry_recovery")).toEqual([
-						expect.objectContaining({
-							active_records: 1,
-							prior_version: 1,
-							eligible: [],
-							deferred: [id],
-						}),
-					]);
-					await h.lane.setExecution(true);
-					await h.run();
-					expect(h.started).toEqual([id]);
-					expect(h.phase("entry_recovery_adopted_late")).toHaveLength(1);
-					expect(h.phase("entry_restored")).toEqual([
-						expect.objectContaining({
-							condition_id: id,
-							retained_order_ids: [],
-						}),
-					]);
-					const active = writes.filter((w) => w.phase === "active");
-					expect(active).toEqual([
-						expect.objectContaining({
-							conditionId: id,
-							armedAtMs: SLATE_NOW - 10000,
-							enteredAtMs: SLATE_NOW - 1000,
-						}),
-					]);
-					expect(active[0]).not.toHaveProperty("plannerDigest");
-					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
-					await h.run();
-					expect(h.started).toEqual([id]);
-					await h.lane.stop("handover");
-				});
-
-				it("restores a record at the current digest through the staged path, as before", async () => {
-					const { h, writes } = inheritLane("planner");
-					const id = required(games[0]).conditionId;
-					await h.lane.recoveryReady;
-					expect(h.lane.recoveryMarkets().has(id)).toBe(true);
-					expect(h.phase("entry_recovery_deferred")).toEqual([]);
-					expect(h.phase("entry_recovery")).toEqual([
-						expect.objectContaining({ prior_version: 0, eligible: [id] }),
-					]);
-					await h.lane.setExecution(true);
-					expect(h.started).toEqual([id]);
-					expect(writes.filter((w) => w.phase === "active")).toEqual([]);
-					await h.lane.stop("handover");
-				});
+				it.each([
+					["an older planner digest", "older-planner"],
+					["the current planner digest", "planner"],
+				])(
+					"a restart with %s defers the record, launches it with an empty retained map and re-stamps it active",
+					async (_label, digest) => {
+						const { h, writes } = inheritLane(digest);
+						const id = required(games[0]).conditionId;
+						await h.lane.recoveryReady;
+						// The handle names the market with no retained order: the sweep
+						// cancels every order it can identify.
+						expect(h.lane.recoveryMarkets()).toEqual(
+							new Map([[id, new Map()]]),
+						);
+						expect(h.phase("entry_recovery_deferred")).toEqual([
+							expect.objectContaining({ condition_id: id, reason: "restored" }),
+						]);
+						expect(h.phase("entry_recovery")).toEqual([
+							expect.objectContaining({ active_records: 1, deferred: [id] }),
+						]);
+						await h.lane.setExecution(true);
+						await h.run();
+						expect(h.started).toEqual([id]);
+						expect(h.phase("entry_recovery_adopted_late")).toHaveLength(1);
+						expect(h.phase("entry_restored")).toEqual([
+							expect.objectContaining({
+								condition_id: id,
+								retained_order_ids: [],
+							}),
+						]);
+						expect(h.lane.recoveryMarkets().size).toBe(0);
+						const active = writes.filter((w) => w.phase === "active");
+						expect(active).toEqual([
+							expect.objectContaining({
+								conditionId: id,
+								armedAtMs: SLATE_NOW - 10000,
+								enteredAtMs: SLATE_NOW - 1000,
+							}),
+						]);
+						expect(active[0]).not.toHaveProperty("plannerDigest");
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						await h.run();
+						expect(h.started).toEqual([id]);
+						await h.lane.stop("handover");
+					},
+				);
 
 				it("bounds inherited records by the observation slots", async () => {
 					const second = required(games[1]).conditionId;
@@ -4015,11 +4144,11 @@ describe("market-maker slate (task.1791071066)", () => {
 					expect(h.phase("entry_recovery_deferred")).toEqual([
 						expect.objectContaining({
 							condition_id: required(games[0]).conditionId,
-							reason: "planner_changed",
+							reason: "restored",
 						}),
 					]);
 					expect(h.phase("entry_recovery")).toEqual([
-						expect.objectContaining({ active_records: 2, prior_version: 2 }),
+						expect.objectContaining({ active_records: 2 }),
 					]);
 					expect(h.phase("entry_recovery_dropped")).toEqual([
 						expect.objectContaining({
@@ -4042,7 +4171,6 @@ describe("market-maker slate (task.1791071066)", () => {
 					expect(h.phase("entry_recovery")).toEqual([
 						expect.objectContaining({
 							active_records: 0,
-							prior_version: 0,
 							loaded: 0,
 						}),
 					]);
@@ -4099,72 +4227,58 @@ describe("market-maker slate (task.1791071066)", () => {
 					// pre_game until the start.
 					expect(h.lane.recoveryMarkets().has(id)).toBe(true);
 					expect(h.phase("entry_recovery_rejected")).toEqual([]);
-					expect(h.phase("entry_recovery_deferred")).toEqual([]);
 					await h.lane.setExecution(true);
 					await h.run();
 					expect(h.started).toEqual([id]);
 					expect(h.slateSnapshots.at(-1)?.restore).toEqual([
-						expect.objectContaining({ conditionId: id, outcome: "restored" }),
+						expect.objectContaining({ conditionId: id, outcome: "adopted" }),
 					]);
 					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
 					await h.lane.stop("handover");
 				});
 
-				it("still declines a restored active record that can never trade again, with a logged reason (bug.5288)", async () => {
+				it("drops a restored active record that can never trade again at its first tick, with a logged reason (bug.5288)", async () => {
 					const r = riskState();
 					const { h, writes } = bootWithJournal(r);
+					const id = required(games[0]).conditionId;
 					await h.lane.recoveryReady;
 					h.nowRef.ms = SLATE_NOW + 7_300_000;
-					expect(
-						h.lane.recoveryMarkets().has(required(games[0]).conditionId),
-					).toBe(false);
-					expect(h.phase("entry_recovery_deferred")).toEqual([]);
-					expect(h.phase("entry_recovery_rejected")).toEqual([
+					// Nothing is judged in the handle: the record stays named there.
+					expect(h.lane.recoveryMarkets().has(id)).toBe(true);
+					expect(h.phase("entry_recovery_rejected")).toEqual([]);
+					await h.lane.setExecution(true);
+					await h.run();
+					expect(h.phase("entry_recovery_dropped")).toEqual([
 						expect.objectContaining({ reason: "witness_expired" }),
 					]);
 					expect(writes.some((w) => w.phase === "spent")).toBe(true);
-					await h.lane.setExecution(true);
-					await h.run();
 					expect(h.slateSnapshots.at(-1)?.restore).toEqual([
 						expect.objectContaining({
-							conditionId: required(games[0]).conditionId,
-							outcome: "declined",
+							conditionId: id,
+							outcome: "dropped",
 							reason: "witness_expired",
 						}),
 					]);
+					expect(h.started).toEqual([]);
 					await h.lane.stop("handover");
 				});
 
-				it("keeps the record when the enable read fails; the retry sweep defers it at boot rule, and it is adopted once risk reads", async () => {
+				it("keeps the record deferred when the enable read fails, and adopts it once risk reads", async () => {
 					const r = riskState();
 					const { h, writes } = bootWithJournal(r);
 					const id = required(games[0]).conditionId;
 					await h.lane.recoveryReady;
 					expect(h.phase("entry_recovery")).toEqual([
-						expect.objectContaining({ eligible: [id], deferred: [] }),
+						expect.objectContaining({ deferred: [id] }),
 					]);
 					r.fails.value = true;
-					await expect(h.lane.setExecution(true)).rejects.toThrow(
-						"maker_recovery_stale",
-					);
-					await h.lane.abortEnable();
-					// The failed enable spent nothing and kept the record staged.
-					expect(h.phase("entry_revoked")).toEqual([]);
-					expect(h.phase("enable_aborted")).toEqual([
-						expect.objectContaining({ staged: [id], deferred: [] }),
-					]);
-					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
-					// The control runtime's retry sweep reads recoveryMarkets(): the
-					// boot rule defers a record that fails only on risk.
-					expect(h.lane.recoveryMarkets().has(id)).toBe(false);
-					expect(h.phase("entry_recovery_deferred")).toEqual([
-						expect.objectContaining({
-							condition_id: id,
-							reason: "risk_unavailable",
-						}),
-					]);
-					await h.prepare();
+					await h.lane.setExecution(true);
+					await h.run();
+					// The failed read spent nothing and kept the record deferred.
 					expect(h.started).toEqual([]);
+					expect(h.phase("entry_revoked")).toEqual([]);
+					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+					expect(h.lane.recoveryMarkets().has(id)).toBe(true);
 					r.fails.value = false;
 					await h.run();
 					expect(h.started).toEqual([id]);
@@ -4174,58 +4288,19 @@ describe("market-maker slate (task.1791071066)", () => {
 					await h.lane.stop("handover");
 				});
 
-				it("counts consecutive failed reads across aborted enables", async () => {
-					const r = riskState();
-					const { h } = bootWithJournal(r);
-					await h.lane.recoveryReady;
-					r.fails.value = true;
-					for (let n = 0; n < 2; n++) {
-						await expect(h.lane.setExecution(true)).rejects.toThrow();
-						await h.lane.abortEnable();
-					}
-					expect(
-						h.phase("risk_read_failed").map((l) => l.consecutive_failures),
-					).toEqual([1, 2]);
-					await h.lane.stop("handover");
-				});
-
-				it("still declines a record whose game ended at the retry sweep, as at boot", async () => {
-					const r = riskState();
-					const { h, writes } = bootWithJournal(r);
-					await h.lane.recoveryReady;
-					h.nowRef.ms = SLATE_NOW + 7_300_000;
-					await expect(h.lane.setExecution(true)).rejects.toThrow(
-						"maker_recovery_stale",
-					);
-					await h.lane.abortEnable();
-					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
-					expect(
-						h.lane.recoveryMarkets().has(required(games[0]).conditionId),
-					).toBe(false);
-					// Declined, not deferred: the label follows the boot rule (riskClear is
-					// false after the abort), the verdict does not.
-					expect(h.phase("entry_recovery_deferred")).toEqual([]);
-					expect(h.phase("entry_recovery_rejected")).toHaveLength(1);
-					await h.lane.stop("handover");
-				});
-
-				it("keeps the restored records when the enable throws, and a later enable launches them", async () => {
+				it("keeps the restored record when no execution can be captured, and a later tick launches it", async () => {
 					const r = riskState();
 					const { h, writes } = bootWithJournal(r);
 					const id = required(games[0]).conditionId;
 					await h.lane.recoveryReady;
 					h.scenario.captureNull = true;
-					await expect(h.lane.setExecution(true)).rejects.toThrow(
-						"maker_recovery_stale",
-					);
-					await h.lane.abortEnable();
+					await h.lane.setExecution(true);
+					await h.run();
+					expect(h.started).toEqual([]);
 					expect(h.phase("entry_revoked")).toEqual([]);
-					expect(h.phase("enable_aborted")).toEqual([
-						expect.objectContaining({ staged: [id] }),
-					]);
 					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
 					h.scenario.captureNull = false;
-					await h.prepare();
+					await h.run();
 					expect(h.started).toEqual([id]);
 					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
 					await h.lane.stop("handover");
@@ -4375,46 +4450,39 @@ describe("market-maker slate (task.1791071066)", () => {
 						const { h } = await enabled(r);
 						await h.lane.suspend();
 						await h.lane.setExecution(false);
-						expect(h.phase("entry_revoked")).toEqual([
-							expect.objectContaining({ reason: "restore_control_off" }),
+						expect(h.phase("entry_recovery_dropped")).toEqual([
+							expect.objectContaining({ reason: "control_off" }),
 						]);
 						await h.lane.stop("handover");
 					});
 
-					it("keeps the record when the enable read fails, and declines it once its game ended", async () => {
+					it("keeps the record when no execution can be captured, and drops it once its witness expired", async () => {
 						const r = riskState();
 						const { h, writes } = await enabled(r);
 						await h.lane.suspend();
 						h.scenario.captureNull = true;
-						await expect(h.lane.setExecution(true)).rejects.toThrow(
-							"maker_recovery_stale",
-						);
-						await h.lane.abortEnable();
+						await h.lane.setExecution(true);
+						await h.run();
 						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
 						h.scenario.captureNull = false;
 						h.nowRef.ms = SLATE_NOW + 7_300_000;
-						await expect(h.lane.setExecution(true)).rejects.toThrow(
-							"maker_recovery_stale",
-						);
-						await h.lane.abortEnable();
-						expect(
-							h.lane.recoveryMarkets().has(required(games[0]).conditionId),
-						).toBe(false);
-						expect(h.phase("entry_recovery_rejected")).not.toEqual([]);
+						await h.run();
+						expect(h.phase("entry_recovery_dropped")).toEqual([
+							expect.objectContaining({ reason: "witness_expired" }),
+						]);
 						await h.lane.stop("handover");
 					});
 				});
 
-				it("a control Off after the aborted enable still spends the record", async () => {
+				it("a control Off while a restored record waits still spends it", async () => {
 					const r = riskState();
 					const { h, writes } = bootWithJournal(r);
 					await h.lane.recoveryReady;
 					h.scenario.captureNull = true;
-					await expect(h.lane.setExecution(true)).rejects.toThrow();
-					await h.lane.abortEnable();
+					await h.lane.setExecution(true);
 					await h.lane.setExecution(false);
-					expect(h.phase("entry_revoked")).toEqual([
-						expect.objectContaining({ reason: "restore_control_off" }),
+					expect(h.phase("entry_recovery_dropped")).toEqual([
+						expect.objectContaining({ reason: "control_off" }),
 					]);
 					expect(writes.some((w) => w.phase === "spent")).toBe(true);
 					await h.lane.stop("handover");
