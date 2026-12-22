@@ -787,12 +787,18 @@ export function startMakerControlRuntime(deps: {
 		if (reenableBlocker.delete(account)) flushSlate(account);
 	};
 
+	const endTeardown = (account: string) => {
+		staleTeardownAtMs.delete(account);
+		clearReenableBlocker(account);
+	};
+
 	const reportReenableBlocked = (account: string, revision: number) => {
 		const tornDownAt = staleTeardownAtMs.get(account);
-		if (tornDownAt === undefined || admitted.get(account) === revision) return;
+		if (tornDownAt === undefined || stops.has(account)) return;
 		const nowMs = performance.now();
 		const backoff = recoveryBackoff.get(account);
 		const fields = {
+			admitted: admitted.get(account) === revision,
 			busy: busy.has(account),
 			stopPending: stops.has(account),
 			inflight: inflight.get(account) ?? 0,
@@ -899,7 +905,7 @@ export function startMakerControlRuntime(deps: {
 			if (!gracePermitted) {
 				graceWarnLogged.delete(account);
 			}
-			if (!row?.desiredEnabled) staleTeardownAtMs.delete(account);
+			if (!row?.desiredEnabled) endTeardown(account);
 			if (gracePermitted && !graceWarnLogged.has(account)) {
 				graceWarnLogged.add(account);
 				deps.emit(
@@ -1091,8 +1097,7 @@ export function startMakerControlRuntime(deps: {
 							stops.set(account, { revision: row.revision, stop: handle });
 							const teardownAt = staleTeardownAtMs.get(account);
 							if (teardownAt !== undefined) {
-								staleTeardownAtMs.delete(account);
-								clearReenableBlocker(account);
+								endTeardown(account);
 								deps.emit(
 									{
 										event: EVENT_NAMES.POLY_MAKER_CONTROL,
@@ -1277,12 +1282,12 @@ export function startMakerControlRuntime(deps: {
 				for (const row of rows) {
 					if (row.environment !== deps.environment) continue;
 					const account = row.billingAccountId;
+					reportReenableBlocked(account, row.revision);
 					if (row.desiredEnabled && admitted.get(account) === row.revision) {
 						acknowledgeEnabled(row);
 						continue;
 					}
 					admitted.delete(account);
-					reportReenableBlocked(account, row.revision);
 					let state = started.get(account);
 					if (!state || state.revision !== row.revision) {
 						state = {
@@ -1524,6 +1529,7 @@ export function startMakerControlRuntime(deps: {
 						if (row.desiredEnabled) {
 							if (confirmed) {
 								recoveryBackoff.delete(account);
+								lastSweepVerdict.delete(account);
 								admitted.set(account, row.revision);
 								acknowledgeEnabled(row);
 								started.delete(account);
@@ -1722,6 +1728,9 @@ export function startMakerControlRuntime(deps: {
 				);
 			stops.clear();
 			staleTeardownAtMs.clear();
+			lastSweepVerdict.clear();
+			reenableBlockedSig.clear();
+			reenableBlocker.clear();
 			graceWarnLogged.clear();
 			await Promise.all(
 				[...observers.values()].map((entry) =>

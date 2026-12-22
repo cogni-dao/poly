@@ -4661,17 +4661,19 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 			"@/features/algorithms/market-maker/runtime"
 		);
 		const slateWrites: Array<Record<string, unknown>> = [];
-		let mode: "ok" | "fail" = "ok";
+		let mode: "ok" | "fail" | "off" = "ok";
 		const listMakerControls = vi.fn(async () => {
 			if (mode === "fail") throw new Error("timeout");
+			if (mode === "off")
+				return [baseRow({ desiredEnabled: false, revision: 2 })];
 			return [baseRow()];
 		});
 		const emit = vi.fn();
 		let release: () => void = () => {};
-		let first = true;
+		let hang = true;
 		const sessionStop = vi.fn(async () => {
-			if (!first) return;
-			first = false;
+			if (!hang) return;
+			hang = false;
 			await new Promise<void>((resolve) => {
 				release = resolve;
 			});
@@ -4751,6 +4753,24 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 			const count = phases("lane_reenable_blocked").length;
 			await vi.advanceTimersByTimeAsync(40_000);
 			expect(phases("lane_reenable_blocked")).toHaveLength(count);
+
+			// Teardown held by an unsettled stop, then the operator turns the lane Off:
+			// the blocker leaves the slate and does not come back with the next On.
+			hang = true;
+			mode = "fail";
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(phases("control_stale_teardown")).toHaveLength(2);
+			mode = "ok";
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(slateWrites.at(-1)).toHaveProperty("reenableBlocked");
+			mode = "off";
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(slateWrites.at(-1)).not.toHaveProperty("reenableBlocked");
+			const afterOff = phases("lane_reenable_blocked").length;
+			mode = "ok";
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(slateWrites.at(-1)).not.toHaveProperty("reenableBlocked");
+			expect(phases("lane_reenable_blocked")).toHaveLength(afterOff);
 		} finally {
 			release();
 			await runtime.stop();
