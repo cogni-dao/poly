@@ -62,6 +62,7 @@ async function harness() {
 		.values({ id: account, ownerUserId: userId, balanceCredits: 0n });
 	const ledger = createOrderLedger({
 		db: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+		makerReadConcurrency: 1,
 		readDb: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
 		hotDb: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
 		appDb: getAppDb() as unknown as PostgresJsDatabase<Record<string, unknown>>,
@@ -231,6 +232,47 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 		expect(await h.tenant.findOpenForMarket(token101)).toMatchObject([
 			{ client_order_id: replacement.intent.client_order_id },
 		]);
+	});
+
+	it("stores a sha256 entry config hash on the pending row and keeps it through receipt and cancel; a malformed one is dropped (task.1791071163)", async () => {
+		const h = await harness();
+		const entry = hash("e");
+		const stamped = h.quote("101", "0");
+		stamped.intent.attributes = {
+			...stamped.intent.attributes,
+			entry_config_hash: entry,
+		};
+		await h.ledger.insertPending(stamped);
+		const malformed = h.quote("202", "0");
+		malformed.intent.attributes = {
+			...malformed.intent.attributes,
+			entry_config_hash: "not-a-hash",
+		};
+		await h.ledger.insertPending(malformed);
+		const orderId = `quote-${stamped.intent.client_order_id}`;
+		await h.ledger.markOrderId({
+			client_order_id: stamped.intent.client_order_id,
+			receipt: {
+				order_id: orderId,
+				client_order_id: stamped.intent.client_order_id,
+				status: "open",
+				filled_size_usdc: 0,
+				submitted_at: new Date().toISOString(),
+			},
+		});
+		await h.ledger.markCanceled({
+			client_order_id: stamped.intent.client_order_id,
+			reason: "quote_replaced",
+		});
+		const rows = await h.ledger.listRecent({ billing_account_id: h.account });
+		const byClient = (id: string) =>
+			rows.find((row) => row.client_order_id === id);
+		expect(
+			byClient(stamped.intent.client_order_id)?.attributes?.entry_config_hash,
+		).toBe(entry);
+		expect(
+			byClient(malformed.intent.client_order_id)?.attributes,
+		).not.toHaveProperty("entry_config_hash");
 	});
 
 	it("an error row with no order id is reserved but never resting (story.5039)", async () => {

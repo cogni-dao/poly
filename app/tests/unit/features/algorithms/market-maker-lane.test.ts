@@ -55,6 +55,7 @@ import {
 	selectLiveNbaMoneyline,
 	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
+import { makerConfigHash } from "@/features/algorithms/market-maker/twin/version-key";
 import {
 	type AssignmentGuardLimits,
 	type AssignmentRiskReading,
@@ -1122,7 +1123,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		journal?: {
 			write: WriteMakerEntry;
 			controlFresh: { value: boolean };
-			revision?: { value: number };
+			revision?: { value: number | undefined };
 			/** bug.5249: the control fence's Off-at-revision read; unset = never skip. */
 			disabled?: (revision: number) => boolean;
 		};
@@ -1131,6 +1132,12 @@ describe("market-maker slate (task.1791071066)", () => {
 		/** bug.5202: each job's ownership read; unset = the job has none (unknown). */
 		holdings?: (id: string) => MarketMakerSessionHoldings;
 		firstEntryWindowMs?: number;
+		/** task.1791071225: `live` lets a never-armed lane enter a game in play. */
+		entryPhase?: "live";
+		/** Games began this long ago, already in 1H (default: start in two minutes); negative = not started. */
+		startedAgoMs?: number | ((index: number) => number);
+		/** Period of a game in play (default 1H). */
+		livePeriod?: string;
 		market?:
 			| typeof LANE.market
 			| { kind: "live_soccer_then_nba" }
@@ -1168,6 +1175,11 @@ describe("market-maker slate (task.1791071066)", () => {
 			{ tokenId: TOKEN_A, outcome: "A" },
 			{ tokenId: TOKEN_B, outcome: "B" },
 		];
+		const agoMs = (i: number) =>
+			typeof opts.startedAgoMs === "function"
+				? opts.startedAgoMs(i)
+				: opts.startedAgoMs;
+		let feedsCreated = 0;
 		const candidates = opts.live.map((game, i) => ({
 			...game,
 			eventId: `event-${game.conditionId}`,
@@ -1188,8 +1200,15 @@ describe("market-maker slate (task.1791071066)", () => {
 			state: {
 				...required(
 					recordedGame(
-						new Date(SLATE_NOW + 120_000).toISOString(),
-						opts.startLive ? "1H" : "NS",
+						new Date(
+							agoMs(i) === undefined
+								? SLATE_NOW + 120_000
+								: SLATE_NOW - (agoMs(i) as number),
+						).toISOString(),
+						(agoMs(i) !== undefined && (agoMs(i) as number) >= 0) ||
+							opts.startLive
+							? (opts.livePeriod ?? "1H")
+							: "NS",
 					),
 				),
 				ended: false,
@@ -1221,7 +1240,8 @@ describe("market-maker slate (task.1791071066)", () => {
 								}
 							: {}),
 						entryJournal: {
-							revision: () => opts.journal?.revision?.value ?? 1,
+							revision: () =>
+								opts.journal?.revision ? opts.journal.revision.value : 1,
 							buildSha: "build",
 							scope: {
 								billingAccountId: LANE.billingAccountId,
@@ -1252,6 +1272,9 @@ describe("market-maker slate (task.1791071066)", () => {
 					...(opts.firstEntryWindowMs === undefined
 						? {}
 						: { firstEntryWindowMs: opts.firstEntryWindowMs }),
+					...(opts.entryPhase === undefined
+						? {}
+						: { entryPhase: opts.entryPhase }),
 				},
 			},
 			// story.5046: the assignment guard is built from the lane's limits.
@@ -1287,6 +1310,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			readConditionTokens: async (id) =>
 				opts.tokensUnreadable?.has(id) ? null : tokens,
 			createFeed: (assignment) => {
+				feedsCreated += 1;
 				const market = required(
 					candidates.find(
 						(candidate) => candidate.conditionId === assignment.conditionId,
@@ -1434,6 +1458,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			scenario,
 			poll,
 			observed: () => [...callbacks.keys()],
+			feedsCreated: () => feedsCreated,
 		};
 	}
 
@@ -2289,6 +2314,360 @@ describe("market-maker slate (task.1791071066)", () => {
 		await h.lane.stop();
 	});
 
+	describe("entry phase live (task.1791071225)", () => {
+		const journalOf = (writes: MakerEntry[]) => ({
+			write: (async (entry: MakerEntry) => {
+				writes.push(entry);
+				return "written" as const;
+			}) as WriteMakerEntry,
+			controlFresh: { value: true },
+		});
+
+		it("enters a game already in play without a pregame witness, writing entering at the admitting read", async () => {
+			const writes: MakerEntry[] = [];
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				journal: journalOf(writes),
+			});
+			await h.prepare();
+			expect(h.observed()).toEqual([ids[0]]);
+			await h.poll();
+			await tick();
+			expect(h.started).toEqual([ids[0]]);
+			expect(h.phase("entry_live_first_read")).toHaveLength(1);
+			const entering = writes.find((w) => w.phase === "entering");
+			expect(entering?.armedAtMs).toBe(SLATE_NOW);
+			expect(entering?.enteredAtMs).toBe(SLATE_NOW);
+			expect(writes.some((w) => w.phase === "armed")).toBe(false);
+			await h.lane.stop();
+		});
+
+		it("keeps the config_hash of a config without entryPhase; live changes it; other values do not parse", () => {
+			const base = { ...DEFAULT_MARKET_MAKER_CONFIG };
+			const plain = makerConfigHash(base);
+			expect(plain).not.toBeNull();
+			expect(makerConfigHash({ ...base, entryPhase: undefined })).toBe(plain);
+			const live = makerConfigHash({ ...base, entryPhase: "live" });
+			expect(live).not.toBeNull();
+			expect(live).not.toBe(plain);
+			expect(makerConfigHash({ ...base, entryPhase: "at_start" })).toBeNull();
+			expect(makerConfigHash({ ...base, entryPhase: "pre_start" })).toBeNull();
+		});
+
+		it("waits on a stale control read and on a missing journal revision without creating feeds", async () => {
+			const revision = { value: undefined as number | undefined };
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				journal: { ...journalOf([]), revision },
+			});
+			await tick();
+			await tick();
+			const feeds = h.feedsCreated();
+			await h.control(true);
+			h.nowRef.ms += 10_000;
+			await h.poll();
+			expect(h.started).toEqual([]);
+			expect(h.phase("entry_live_waiting").map((l) => l.reason)).toContain(
+				"journal_revision_unavailable",
+			);
+			revision.value = 1;
+			h.scenario.captureNull = true;
+			h.nowRef.ms += 10_000;
+			await h.poll();
+			expect(h.started).toEqual([]);
+			expect(h.phase("entry_live_waiting").map((l) => l.reason)).toContain(
+				"control_unavailable",
+			);
+			expect(h.phase("entry_discarded")).toEqual([]);
+			expect(h.feedsCreated()).toBe(feeds);
+			h.scenario.captureNull = false;
+			h.nowRef.ms += 10_000;
+			await h.poll();
+			await tick();
+			expect(h.started).toEqual([ids[0]]);
+			await h.lane.stop();
+		});
+
+		it("ranks a game in play before a pre-start game and leaves soccer half-time out", async () => {
+			const h = slateLane({
+				maxMarkets: 2,
+				live: games.slice(0, 2),
+				entryPhase: "live",
+				// index 0 starts in two minutes, index 1 began ten minutes ago.
+				startedAgoMs: (i) => (i === 0 ? -120_000 : 10 * 60_000),
+				journal: journalOf([]),
+			});
+			await h.prepare();
+			expect(h.observed()).toEqual([ids[1], ids[0]]);
+			await h.lane.stop();
+			const halfTime = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				livePeriod: "HT",
+				journal: journalOf([]),
+			});
+			await halfTime.prepare();
+			expect(halfTime.observed()).toEqual([]);
+			await halfTime.lane.stop();
+		});
+
+		it("keeps other selector kinds on the start-of-game entry: entryPhase is a no-op there", async () => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				market: { kind: "live_soccer_then_nba" },
+				journal: journalOf([]),
+			});
+			await h.prepare();
+			await h.poll();
+			expect(h.phase("entry_live_first_read")).toEqual([]);
+			expect(h.phase("entry_live_waiting")).toEqual([]);
+			await h.lane.stop();
+		});
+
+		it("leaves at_start exactly as before: a game in play is not prepared", async () => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startedAgoMs: 10 * 60_000,
+				journal: journalOf([]),
+			});
+			await h.prepare();
+			await h.poll();
+			expect(h.observed()).toEqual([]);
+			expect(h.started).toEqual([]);
+			expect(h.phase("entry_live_first_read")).toEqual([]);
+			await h.lane.stop();
+		});
+
+		it("does not admit a started game the live ranker rejects (volume floor, elapsed bound)", async () => {
+			const lowVolume = slateLane({
+				maxMarkets: 1,
+				live: [{ ...required(games[0]), volumeUsd: 0 }],
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				journal: journalOf([]),
+			});
+			await lowVolume.prepare();
+			expect(lowVolume.observed()).toEqual([]);
+			await lowVolume.lane.stop();
+			const tooLate = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 100 * 60_000,
+				journal: journalOf([]),
+			});
+			await tooLate.prepare();
+			expect(tooLate.observed()).toEqual([]);
+			await tooLate.lane.stop();
+		});
+
+		it("waits while the switch is Off, neither spent nor discarded, and enters once it is On", async () => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				journal: journalOf([]),
+			});
+			// The lane scans before the switch is On: the game is prepared and read.
+			await tick();
+			await tick();
+			expect(h.observed()).toEqual([ids[0]]);
+			for (let i = 0; i < 3; i++) {
+				h.nowRef.ms += 10_000;
+				await h.poll();
+			}
+			expect(h.started).toEqual([]);
+			expect(h.phase("entry_discarded")).toEqual([]);
+			// Re-observed every game poll, logged once inside the throttle window.
+			expect(h.phase("entry_live_waiting")).toHaveLength(1);
+			await h.control(true);
+			h.nowRef.ms += 10_000;
+			await h.poll();
+			await tick();
+			expect(h.started).toEqual([ids[0]]);
+			await h.lane.stop();
+		});
+
+		it("retries a book that has not landed on the first read, then enters, without a drop", async () => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				journal: journalOf([]),
+			});
+			h.scenario.book = "disconnected";
+			await h.prepare();
+			for (let i = 0; i < 3; i++) {
+				h.nowRef.ms += 10_000;
+				await h.poll();
+			}
+			expect(h.started).toEqual([]);
+			expect(h.observed()).toEqual([ids[0]]);
+			expect(h.phase("entry_live_dropped")).toEqual([]);
+			h.scenario.book = "fresh";
+			h.nowRef.ms += 10_000;
+			await h.poll();
+			await tick();
+			expect(h.started).toEqual([ids[0]]);
+			expect(h.phase("entry_live_first_read")).toHaveLength(1);
+			await h.lane.stop();
+		});
+
+		it("logs entry_live_dropped with the reason when a never-armed candidate leaves", async () => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				journal: journalOf([]),
+			});
+			h.scenario.book = "crossed";
+			await h.prepare();
+			h.nowRef.ms += 10_000;
+			await h.poll();
+			expect(h.started).toEqual([]);
+			const dropped = h.phase("entry_live_dropped");
+			expect(dropped).toHaveLength(1);
+			expect(dropped[0]?.reason).toEqual(expect.any(String));
+			expect(dropped[0]?.condition_id).toBe(ids[0]);
+			await h.lane.stop();
+		});
+
+		// Captured from candidate-a at 02:24:36Z on 2026-12-22 (account c424c617,
+		// build 853d7c35): both games ranked first every scan and were dropped
+		// silently on the first read, because the book had not landed yet.
+		describe.each([
+			{
+				name: "nfl-ne-kc spreads, Q2",
+				conditionId:
+					"0x01742c282542b297e9ea22f25c18063737000000000000000000000000000000",
+				eventSlug: "nfl-ne-kc-2026-12-22",
+				startedAtMs: 1797902100000,
+				period: "Q2",
+			},
+			{
+				name: "nhl-utah-van moneyline, P1",
+				conditionId:
+					"0x013fc47d82a2703d5374b4a3a627307d33000000000000000000000000000000",
+				eventSlug: "nhl-utah-van-2026-12-21",
+				startedAtMs: 1797904800000,
+				period: "P1",
+			},
+		])("real in-play state: $name", (real) => {
+			const observedAtMs = 1797906276925;
+			const tokens = [
+				{ tokenId: "tok-a", outcome: "Yes" },
+				{ tokenId: "tok-b", outcome: "No" },
+			] as const;
+			const market = {
+				conditionId: real.conditionId,
+				question: "Q",
+				slug: real.eventSlug,
+				eventId: "evt",
+				eventSlug: real.eventSlug,
+				sportTag: real.eventSlug.split("-")[0] ?? "nfl",
+				closed: false,
+				acceptingOrders: true,
+				tokens: [...tokens],
+				lifecyclePhase: "live" as const,
+				openingLive: true,
+				state: {
+					id: "g",
+					startedAt: new Date(real.startedAtMs).toISOString(),
+					live: true,
+					ended: false,
+					period: real.period,
+					elapsed: null,
+				},
+			};
+			const base = {
+				conditionId: real.conditionId,
+				market,
+				observedAtMs,
+				previousReadMs: null,
+				gameGapLimitMs: 20_000,
+				factsFailure: { reason: "book_missing" },
+				entryPhase: "live" as const,
+			};
+			const candidate = {
+				eventId: "evt",
+				eventSlug: real.eventSlug,
+				requiresLivePeriod: false,
+				startMs: real.startedAtMs,
+				ready: false,
+				tokens,
+			};
+			const graceMs = MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS;
+
+			it("retries a first read whose book has not landed instead of dropping", () => {
+				expect(
+					evaluateCandidateObservation({
+						...base,
+						candidate: { ...candidate, liveFirstReadMs: observedAtMs },
+					}),
+				).toEqual({ lifecycle: "delayed_start_grace" });
+			});
+
+			it("bounds the retry by the armed window, counted from the first read", () => {
+				expect(
+					evaluateCandidateObservation({
+						...base,
+						observedAtMs: observedAtMs + graceMs,
+						candidate: { ...candidate, liveFirstReadMs: observedAtMs },
+					}),
+				).toEqual({ lifecycle: "delayed_start_grace" });
+				expect(
+					evaluateCandidateObservation({
+						...base,
+						observedAtMs: observedAtMs + graceMs + 1,
+						candidate: { ...candidate, liveFirstReadMs: observedAtMs },
+					}),
+				).toEqual({ lifecycle: "dropped", reason: "book_missing" });
+			});
+
+			it("enters once the book is there", () => {
+				expect(
+					evaluateCandidateObservation({
+						...base,
+						factsFailure: null,
+						candidate: { ...candidate, liveFirstReadMs: observedAtMs },
+					}),
+				).toEqual({ lifecycle: "ready_to_enter" });
+			});
+
+			it("never retries a non-transient failure, and changes nothing without entryPhase live", () => {
+				expect(
+					evaluateCandidateObservation({
+						...base,
+						factsFailure: { reason: "metadata_stale" },
+						candidate: { ...candidate, liveFirstReadMs: observedAtMs },
+					}),
+				).toEqual({ lifecycle: "dropped", reason: "metadata_stale" });
+				expect(
+					evaluateCandidateObservation({
+						...base,
+						entryPhase: undefined,
+						candidate: { ...candidate, liveFirstReadMs: observedAtMs },
+					}),
+				).toEqual({ lifecycle: "dropped", reason: "book_missing" });
+			});
+		});
+	});
+
 	it("invalidates an initial dispatch permission across Off and On", async () => {
 		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
 		await h.begin();
@@ -2754,7 +3133,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop();
 		});
 
-		it("admits nothing on a failed reading and halts after three in a row", async () => {
+		it("admits nothing on a failed reading, keeps running sessions, and halts on the tenth in a row (bug.5263)", async () => {
 			const r = riskState();
 			const h = slateLane({
 				maxMarkets: 10,
@@ -2765,24 +3144,185 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.begin();
 			expect(h.started).toEqual(ids.slice(0, 3));
 			r.fails.value = true;
-			await h.run();
-			await h.run();
+			for (let i = 0; i < 9; i++) await h.run();
 			expect(h.stopped).toEqual([]);
-			expect(h.phase("risk_read_failed")).toEqual([
-				expect.objectContaining({
-					reason: "TypeError",
-					consecutive_failures: 1,
-				}),
-			]);
+			expect(h.phase("risk_stop")).toEqual([]);
+			expect(
+				h.phase("risk_read_failed").map((l) => l.consecutive_failures),
+			).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
 			await h.run();
 			expect(h.stopped).toEqual(ids.slice(0, 3));
 			expect(h.phase("risk_stop")).toEqual([
-				expect.objectContaining({ reason: "risk_unreadable" }),
+				expect.objectContaining({
+					reason: "risk_unreadable",
+					consecutive_failures: 10,
+				}),
 			]);
 			r.fails.value = false;
 			await h.run();
 			expect(h.started).toHaveLength(3);
 			await h.lane.stop();
+		});
+
+		it("a good reading between failures resets the count: nine, one good, nine more never halt (bug.5263)", async () => {
+			const r = riskState();
+			const h = slateLane({
+				maxMarkets: 10,
+				live: games.slice(0, 2),
+				risk: LIMITS,
+				readRisk: r.readRisk,
+			});
+			await h.begin();
+			r.fails.value = true;
+			for (let i = 0; i < 9; i++) await h.run();
+			r.fails.value = false;
+			await h.run();
+			r.fails.value = true;
+			for (let i = 0; i < 9; i++) await h.run();
+			expect(h.stopped).toEqual([]);
+			expect(h.phase("risk_stop")).toEqual([]);
+			await h.lane.stop();
+		});
+
+		// bug.5260: one failed risk read at boot must not spend every active record.
+		describe("boot recovery with an unreadable risk (bug.5260)", () => {
+			const activeRecord = () => {
+				const conditionId = required(games[0]).conditionId;
+				return {
+					conditionId,
+					revision: 1,
+					phase: "active" as const,
+					eventId: `event-${conditionId}`,
+					eventSlug: "soccer-team0-other0-2026-12-11",
+					sport: "soccer",
+					requiresLivePeriod: true,
+					startMs: SLATE_NOW + 120000,
+					endMs: SLATE_NOW + 7200000,
+					tokens: [
+						{ tokenId: TOKEN_A, outcome: "A" },
+						{ tokenId: TOKEN_B, outcome: "B" },
+					],
+					armedAtMs: SLATE_NOW - 10000,
+					enteredAtMs: SLATE_NOW - 1000,
+					expiresAtMs: SLATE_NOW + 7200000,
+				};
+			};
+			const bootLane = (r: ReturnType<typeof riskState>) =>
+				slateLane({
+					maxMarkets: 1,
+					live: games.slice(0, 1),
+					startLive: true,
+					risk: LIMITS,
+					readRisk: r.readRisk,
+					restored: activeRecord(),
+				});
+
+			it("defers the record, never spends it, and launches it once risk reads (no second entry)", async () => {
+				const r = riskState();
+				r.fails.value = true;
+				const h = bootLane(r);
+				const id = required(games[0]).conditionId;
+				await h.lane.recoveryReady;
+				expect(h.phase("entry_recovery_rejected")).toEqual([]);
+				expect(h.phase("entry_recovery_deferred")).toEqual([
+					expect.objectContaining({
+						condition_id: id,
+						reason: "risk_unavailable",
+					}),
+				]);
+				expect(h.phase("entry_recovery")).toEqual([
+					expect.objectContaining({
+						active_records: 1,
+						eligible: [],
+						deferred: [id],
+					}),
+				]);
+				// Enable while risk still fails: nothing starts, the live scan does not re-enter it.
+				await h.prepare();
+				expect(h.started).toEqual([]);
+				expect(h.phase("entry_recovery_dropped")).toEqual([]);
+				r.fails.value = false;
+				await h.run();
+				expect(h.started).toEqual([id]);
+				expect(h.phase("entry_recovery_adopted_late")).toHaveLength(1);
+				await h.run();
+				expect(h.started).toEqual([id]);
+				await h.lane.stop("handover");
+			});
+
+			it("still spends the record when a limit halts at boot", async () => {
+				const r = riskState();
+				r.reading.nightLossUsd = 30;
+				const h = bootLane(r);
+				await h.lane.recoveryReady;
+				expect(h.phase("entry_recovery_deferred")).toEqual([]);
+				expect(h.phase("entry_recovery_rejected")).toEqual([
+					expect.objectContaining({ reason: "risk_unavailable" }),
+				]);
+				await h.lane.stop("handover");
+			});
+
+			it("drops a deferred record when its witness expires, with a logged reason", async () => {
+				const r = riskState();
+				r.fails.value = true;
+				const h = bootLane(r);
+				await h.lane.recoveryReady;
+				await h.prepare();
+				expect(h.phase("entry_recovery_dropped")).toEqual([]);
+				h.nowRef.ms = SLATE_NOW + 7_300_000;
+				r.fails.value = false;
+				await h.run();
+				expect(h.phase("entry_recovery_dropped")).toEqual([
+					expect.objectContaining({ reason: "witness_expired" }),
+				]);
+				expect(h.started).toEqual([]);
+				await h.lane.stop("handover");
+			});
+
+			it("drops a deferred record when a limit halts", async () => {
+				const r = riskState();
+				r.fails.value = true;
+				const h = bootLane(r);
+				await h.lane.recoveryReady;
+				await h.prepare();
+				expect(h.phase("entry_recovery_dropped")).toEqual([]);
+				r.fails.value = false;
+				r.reading.nightLossUsd = 30;
+				await h.run();
+				expect(h.phase("entry_recovery_dropped")).toEqual([
+					expect.objectContaining({ reason: "night_loss_stop" }),
+				]);
+				expect(h.started).toEqual([]);
+				await h.lane.stop("handover");
+			});
+
+			it("clears deferred records on stop without spending the persisted record", async () => {
+				const r = riskState();
+				r.fails.value = true;
+				const h = bootLane(r);
+				await h.lane.recoveryReady;
+				await h.lane.stop("handover");
+				expect(h.phase("entry_recovery_dropped")).toEqual([
+					expect.objectContaining({ reason: "lane_stopped" }),
+				]);
+				expect(h.started).toEqual([]);
+			});
+
+			it("clears deferred records when control turns off", async () => {
+				const r = riskState();
+				r.fails.value = true;
+				const h = bootLane(r);
+				await h.lane.recoveryReady;
+				await h.lane.setExecution(false);
+				expect(h.phase("entry_recovery_dropped")).toEqual([
+					expect.objectContaining({ reason: "control_off" }),
+				]);
+				r.fails.value = false;
+				await h.lane.setExecution(true);
+				await h.run();
+				expect(h.started).toEqual([]);
+				await h.lane.stop("handover");
+			});
 		});
 
 		it("discards a transition before the canary starts instead of banking it", async () => {
@@ -5910,6 +6450,101 @@ describe("kickoff transient book grace and bounded startedAt schedule drift (bug
 		await h.lane.stop();
 	});
 
+	it("evaluates the live entry phase: a never-armed game in play enters only when the adapter calls it live", () => {
+		const startMs = BASE_NOW - 10 * 60_000;
+		const tokens = [
+			{ tokenId: "tok-a", outcome: "Yes" },
+			{ tokenId: "tok-b", outcome: "No" },
+		] as const;
+		const candidate = {
+			eventId: "evt-lp",
+			eventSlug: "epl-a-b-2026-12-15",
+			requiresLivePeriod: true,
+			startMs,
+			ready: false,
+			tokens,
+		};
+		const market = (period: string, ended = false): MarketMakerGameMarket =>
+			withNormalizedLifecycle({
+				conditionId: "0xlp",
+				question: "A vs B",
+				slug: "a-b",
+				eventId: "evt-lp",
+				eventSlug: "epl-a-b-2026-12-15",
+				sportTag: "soccer",
+				requiresLivePeriod: true,
+				closed: false,
+				acceptingOrders: true,
+				tokens: [...tokens],
+				state: {
+					id: "g-lp",
+					startedAt: new Date(startMs).toISOString(),
+					live: false,
+					ended,
+					period,
+					elapsed: null,
+				},
+			});
+		const evaluate = (
+			m: MarketMakerGameMarket,
+			entryPhase?: "live",
+			factsFailure: { reason: string } | null = null,
+		) =>
+			evaluateCandidateObservation({
+				conditionId: "0xlp",
+				candidate,
+				market: m,
+				observedAtMs: BASE_NOW,
+				previousReadMs: null,
+				gameGapLimitMs: 120_000,
+				factsFailure,
+				...(entryPhase ? { entryPhase } : {}),
+			});
+		expect(evaluate(market("1H"), "live")).toEqual({
+			lifecycle: "ready_to_enter",
+		});
+		expect(evaluate(market("1H"))).toEqual({
+			lifecycle: "dropped",
+			reason: "not_live_at_start",
+		});
+		expect(evaluate(market("2H"), "live")).toEqual({
+			lifecycle: "dropped",
+			reason: "not_live_at_start",
+		});
+		expect(evaluate(market("1H", true), "live").lifecycle).toBe("dropped");
+		// A clock past the start with no live phase is not in-play evidence.
+		const unlabelled: MarketMakerGameMarket = {
+			...market("1H"),
+			requiresLivePeriod: false,
+			sportTag: "nba",
+			lifecyclePhase: undefined,
+			state: {
+				...required(market("1H").state),
+				period: null,
+				startedAt: new Date(BASE_NOW - 40 * 60_000).toISOString(),
+			},
+		};
+		expect(
+			evaluateCandidateObservation({
+				conditionId: "0xlp",
+				candidate: {
+					...candidate,
+					requiresLivePeriod: false,
+					startMs: BASE_NOW - 40 * 60_000,
+				},
+				market: unlabelled,
+				observedAtMs: BASE_NOW,
+				previousReadMs: BASE_NOW - 10_000,
+				gameGapLimitMs: 120_000,
+				factsFailure: null,
+				entryPhase: "live",
+			}),
+		).toEqual({ lifecycle: "dropped", reason: "not_live_at_start" });
+		expect(
+			evaluate(market("1H"), "live", { reason: "book_one_sided" }),
+		).toEqual({ lifecycle: "dropped", reason: "book_one_sided" });
+	});
+
 	it("evaluates witness lifecycle transitions cleanly via pure classifier and state machine", () => {
 		const startMs = BASE_NOW + 60_000;
 		const tokens = [
@@ -7190,5 +7825,67 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			structuralValid: false,
 			reason: "not_live",
 		});
+	});
+});
+
+describe("market-maker entry config hash stamp (task.1791071163)", () => {
+	async function decideWith(assignment: typeof ASSIGNMENT) {
+		const { books, feed } = feedWith(
+			recordedGame("2026-12-11T00:30:00Z", "Q2"),
+		);
+		books.emit(top(TOKEN_A, 0.45, 0.46));
+		books.emit(top(TOKEN_B, 0.54, 0.55));
+		await feed.refresh();
+		const decide = createMarketMakerDecider({
+			assignment,
+			targetId: marketMakerTargetId(CONDITION),
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			plannerDigest: "f".repeat(40),
+			facts: feed,
+			readMarketExposure: async () => [],
+			now: () => NOW,
+		});
+		const decision = await decide(decideInput);
+		feed.stop();
+		return decision;
+	}
+
+	it("stamps makerConfigHash(lane.config) on every assignment of the lane", () => {
+		const hash = makerConfigHash(LANE.config);
+		expect(hash).toMatch(/^sha256:[a-f0-9]{64}$/);
+		expect(ASSIGNMENT.entryConfigHash).toBe(hash);
+		const other = marketMakerAssignment(LANE, "0xother", [
+			{ tokenId: TOKEN_A, outcome: "A" },
+		]);
+		expect(other.entryConfigHash).toBe(hash);
+		const changed = marketMakerAssignment(
+			{ ...LANE, config: { ...LANE.config, marketCapUsd: 77 } },
+			CONDITION,
+			[{ tokenId: TOKEN_A, outcome: "A" }],
+		);
+		expect(changed.entryConfigHash).not.toBe(hash);
+	});
+
+	it("carries the entry hash on the decision; it equals the decision hash when no cap rewrite happens", async () => {
+		const decision = await decideWith(ASSIGNMENT);
+		expect(decision.entryConfigHash).toBe(ASSIGNMENT.entryConfigHash);
+		expect(decision.lineage.config_hash).toBe(ASSIGNMENT.entryConfigHash);
+	});
+
+	it("keeps the entry hash across the guard's slot-cap rewrite while the decision hash moves", async () => {
+		const rewritten = {
+			...ASSIGNMENT,
+			config: { ...ASSIGNMENT.config, marketCapUsd: 49.63 },
+		};
+		const base = await decideWith(ASSIGNMENT);
+		const moved = await decideWith(rewritten);
+		expect(moved.entryConfigHash).toBe(base.entryConfigHash);
+		expect(moved.lineage.config_hash).not.toBe(base.lineage.config_hash);
+	});
+
+	it("leaves the field absent when the assignment carries none (ABSENT_IS_OLD)", async () => {
+		const { entryConfigHash: _drop, ...bare } = ASSIGNMENT;
+		const decision = await decideWith(bare);
+		expect("entryConfigHash" in decision).toBe(false);
 	});
 });

@@ -4,14 +4,16 @@
 /**
  * Module: `@tests/unit/features/trading/maker-read-deadlines`
  * Purpose: Maker reads fail at their own deadlines on a stalled service-read pool (bug.5200).
- * Scope: Control-store runBoundedRead single join and the preview pLimit ledger queue
- *   deadline, with fake read pools and fake timers.
+ * Scope: Control-store runBoundedRead single join and the one maker read gate (bug.5263):
+ *   guard-first admission, guard deadline from enqueue, no caller deadline on session reads,
+ *   width = read pool size; fake read pools and fake timers.
  * Invariants: a never-started control read is joined at most once, later callers fail fast
- *   with service_read_stalled; a queued ledger read's deadline includes its queue wait and an
- *   expired read never runs; every expiry feeds the read watchdog.
+ *   with service_read_stalled; a queued guard read's deadline includes its queue wait and an
+ *   expired guard read never runs; a session read waits for a slot and is bounded by the
+ *   pool, not by a caller timer; every guard expiry feeds the read watchdog.
  * Side-effects: none
  * Links: src/features/algorithms/market-maker/runtime/maker-control-store.ts,
- *   src/features/trading/order-ledger.ts, work/items/bug.5200
+ *   src/features/trading/order-ledger.ts, work/items/bug.5200, work/items/bug.5263
  * @internal
  */
 
@@ -21,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createMakerControlStore } from "@/features/algorithms/market-maker/runtime";
 import { createOrderLedger } from "@/features/trading/order-ledger";
+import { SELF_MANAGED_QUOTE_ALGORITHM_ID } from "@/features/trading/order-ledger.types";
 import {
   SERVICE_READ_TIMEOUT_SINK,
   serviceReadStalledError,
@@ -130,58 +133,114 @@ describe("control store runBoundedRead on a stalled read pool (bug.5200)", () =>
   });
 });
 
-describe("preview ledger pLimit queue deadline (bug.5200)", () => {
-  it("counts queue wait against each read's deadline and never runs an expired read", async () => {
-    const gate = deferred<never>();
-    const sink = vi.fn();
-    // bug.5224: a gated single-SELECT read is one statement, not a transaction.
-    const select = vi.fn((..._args: unknown[]) =>
-      select.mock.calls.length === 1
-        ? pendingChain(() => gate.promise)
-        : pendingChain(() => Promise.resolve([]))
+/**
+ * A fake service_read pool. Each maker read is one statement (bug.5224, bug.5263);
+ * the n-th statement settles per `plan(n)`, measured from its admission.
+ */
+function gatedLedger(width: number, plan: (n: number) => () => Promise<unknown[]>) {
+  const sink = vi.fn();
+  let started = 0;
+  const select = vi.fn((..._args: unknown[]) => pendingChain(plan(++started)));
+  const readDb = {
+    select,
+    [SERVICE_READ_TIMEOUT_SINK]: sink,
+  } as unknown as PostgresJsDatabase<Record<string, unknown>>;
+  const ledger = createOrderLedger({
+    db: {} as PostgresJsDatabase<Record<string, unknown>>,
+    hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
+    readDb,
+    makerReadConcurrency: width,
+    logger: silentLogger(),
+    resolveExecutionMode: async () => "paper",
+  });
+  const session = (account: string) =>
+    ledger.readMakerMarketExposure?.({
+      billing_account_id: account,
+      created_by_user_id: `user-${account}`,
+      market_id: "prediction-market:polymarket:0xc0ffee",
+    }) as Promise<unknown>;
+  const guard = (account: string) =>
+    ledger.readMakerAlgorithmExposureSince?.({
+      billing_account_id: account,
+      created_by_user_id: `user-${account}`,
+      algorithm_id: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+      since: new Date(0),
+    }) as Promise<unknown>;
+  return { session, guard, select, sink };
+}
+
+const after = (ms: number) => () =>
+  new Promise<unknown[]>((resolve) => setTimeout(() => resolve([]), ms));
+
+describe("one maker read gate on every environment (bug.5263)", () => {
+  it("counts a guard read's queue wait against its deadline and never runs it once expired", async () => {
+    const held = deferred<unknown[]>();
+    const { session, guard, select, sink } = gatedLedger(1, (n) =>
+      n === 1 ? () => held.promise : after(0)
     );
-    const readDb = {
-      select,
-      [SERVICE_READ_TIMEOUT_SINK]: sink,
-    } as unknown as PostgresJsDatabase<Record<string, unknown>>;
-    const ledger = createOrderLedger({
-      db: {} as PostgresJsDatabase<Record<string, unknown>>,
-      hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
-      readDb,
-      serializeMakerReads: true,
-      logger: silentLogger(),
-      resolveExecutionMode: async () => "paper",
-    });
-    const read = (account: string) =>
-      ledger.readMakerMarketExposure?.({
-        billing_account_id: account,
-        created_by_user_id: `user-${account}`,
-        market_id: "prediction-market:polymarket:0xc0ffee",
-      }) as Promise<unknown>;
-
-    const first = settled(read("a"));
+    const first = settled(session("a"));
     await vi.advanceTimersByTimeAsync(1_000);
-    const queued = settled(read("b"));
-    await vi.advanceTimersByTimeAsync(1_500);
-    expect(first.error).toMatchObject({ code: "57014" });
-    expect(first.at).toBe(2_500);
+    const queued = settled(guard("g"));
+    await vi.advanceTimersByTimeAsync(2_499);
     expect(queued.done).toBe(false);
-
-    await vi.advanceTimersByTimeAsync(1_000);
-    // Enqueued at 1 s: fails at 3.5 s although the slot is still held.
-    expect(queued.error).toMatchObject({
-      code: "57014",
-      message: "maker_ledger_read_timeout",
-    });
+    await vi.advanceTimersByTimeAsync(1);
+    // Enqueued at 1 s: fails at 3.5 s while the slot is still held.
+    expect(queued.error).toMatchObject({ code: "57014", message: "maker_ledger_read_timeout" });
     expect(queued.at).toBe(3_500);
-    expect(sink).toHaveBeenCalledTimes(2);
+    expect(sink).toHaveBeenCalledTimes(1);
+    // The session read holding the slot has no caller deadline.
+    expect(first.done).toBe(false);
 
-    // The held slot frees; the expired queued read must not run.
-    gate.reject(serviceReadStalledError());
+    held.reject(serviceReadStalledError());
     await vi.advanceTimersByTimeAsync(0);
+    expect(first.error).toMatchObject({ code: "service_read_stalled" });
+    // The expired guard read never reached the pool.
     expect(select).toHaveBeenCalledTimes(1);
+  });
 
-    await expect(read("c")).resolves.toEqual([]);
+  it("lets a session read wait in the queue and run once a slot frees", async () => {
+    const held = deferred<unknown[]>();
+    const { session, sink } = gatedLedger(1, (n) => (n === 1 ? () => held.promise : after(200)));
+    const first = settled(session("a"));
+    const queued = settled(session("b"));
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(first.done).toBe(false);
+    expect(queued.done).toBe(false);
+    held.resolve([]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(first.value).toEqual([]);
+    expect(queued.value).toEqual([]);
+    expect(queued.at).toBe(9_200);
+    expect(sink).not.toHaveBeenCalled();
+  });
+
+  it("admits a queued guard read ahead of earlier queued session reads", async () => {
+    const held = deferred<unknown[]>();
+    const { session, guard } = gatedLedger(1, (n) => (n === 1 ? () => held.promise : after(100)));
+    void session("a");
+    const s1 = settled(session("b"));
+    const s2 = settled(session("c"));
+    const g = settled(guard("g"));
+    await vi.advanceTimersByTimeAsync(500);
+    held.resolve([]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(g.value).toEqual([]);
+    expect(g.at).toBe(600);
+    expect(s1.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(s1.at).toBe(700);
+    expect(s2.at).toBe(800);
+  });
+
+  it("runs as many maker reads at once as the read pool is wide", async () => {
+    const { session, select } = gatedLedger(2, () => after(1_000));
+    void session("a");
+    void session("b");
+    void session("c");
+    await vi.advanceTimersByTimeAsync(0);
     expect(select).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(select).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1_000);
   });
 });

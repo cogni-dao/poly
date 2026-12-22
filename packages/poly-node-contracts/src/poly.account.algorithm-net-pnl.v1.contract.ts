@@ -229,6 +229,18 @@ export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
 			assignment_ids: z.array(z.string()).max(200),
 			algorithm_version_id: z.string().nullable(),
 			config_hash: z.string().nullable(),
+			/**
+			 * Resolved entry config hash stamped on ledger rows (task.1791071163):
+			 * the one hash among stamped rows; null when none or more than one.
+			 * Unlike `config_hash` it does not move with the guard's slot cap.
+			 */
+			entry_config_hash: z.string().nullable().optional(),
+			/** Distinct entry hashes among stamped rows. */
+			entry_config_hashes: z.number().int().nonnegative().optional(),
+			/** Fill-side rows (30-day lookback, NULL `order_id` included) with no stamp. */
+			entry_config_unstamped_fills: z.number().int().nonnegative().optional(),
+			/** Window order rows with no stamp. */
+			entry_config_unstamped_orders: z.number().int().nonnegative().optional(),
 		})
 		.optional(),
 	activity: z

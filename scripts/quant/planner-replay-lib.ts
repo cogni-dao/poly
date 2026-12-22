@@ -47,6 +47,7 @@ export interface ReplayPlanner {
 
 /** Config keys the lane reads, not the planner: overriding one changes nothing in a replay. */
 export const LANE_ONLY_KEYS = Object.freeze([
+	"entryPhase",
 	"firstEntryWindowMs",
 	"lookaheadMs",
 	"observationSlots",

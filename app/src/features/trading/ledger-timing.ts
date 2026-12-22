@@ -43,6 +43,7 @@ import {
 	recordPlacementStage,
 	runInPlacementStage,
 } from "@/shared/observability/placement-stage";
+import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 
 export type LedgerPool = "app" | "trading" | "service" | "service_read";
 
@@ -156,20 +157,26 @@ export async function timedLedgerOp<T>(
 	const record: PlacementStageRecord = {};
 	const startedAt = now();
 	let outcome: LedgerOpOutcome = "error";
+	let failure: unknown;
 	try {
 		const result = await runInPlacementStage(record, fn);
 		outcome = "ok";
 		return result;
+	} catch (err) {
+		failure = err;
+		throw err;
 	} finally {
 		try {
-			emit(
-				ledgerTimingFields({
+			emit({
+				...ledgerTimingFields({
 					op,
 					record,
 					ledgerMs: now() - startedAt,
 					outcome,
 				}),
-			);
+				// bug.5266: a failed op names the error class, code and the driver cause's code and message.
+				...(outcome === "error" ? safeErrorDimensions(failure) : {}),
+			});
 		} catch {
 			// Timing is observability only.
 		}
