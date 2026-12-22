@@ -489,6 +489,23 @@ export function startMakerControlRuntime(deps: {
 							},
 						}
 					: {}),
+				...(deps.ledger.recordMakerRecovery
+					? {
+							recordMakerRecovery: (
+								args: Parameters<
+									NonNullable<OrderLedger["recordMakerRecovery"]>
+								>[0],
+							) => {
+								const recordBlock = deps.ledger.recordMakerRecovery;
+								if (!recordBlock) return Promise.resolve();
+								return ledgerOp(
+									"record_maker_recovery",
+									() => recordBlock(args),
+									timingContext,
+								);
+							},
+						}
+					: {}),
 				updateStatus: (args: Parameters<OrderLedger["updateStatus"]>[0]) =>
 					ledgerOp(
 						"update_status",

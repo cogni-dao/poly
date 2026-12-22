@@ -450,6 +450,15 @@ export interface ListOpenOrPendingOptions {
 	limit?: number;
 }
 
+/** bug.5262: what recovery last knew about an order it could not settle. */
+export interface MakerRecoveryBlock {
+	state: "blocked_open_or_unreadable";
+	attempts: number;
+	first_unresolved_at: string;
+	last_error_code: string;
+	observed_at: string;
+}
+
 /** Affirmative no-order evidence; absence and transport failure remain ambiguous. */
 export interface NonExecutionProof {
 	source:
@@ -465,7 +474,24 @@ export type FinalOrderObservation =
 	| VenueGetOrderFinalObservation
 	| VenueTradeHistoryFinalObservation
 	| VenueCancelFinalObservation
-	| PaperSimulatorLostFinalObservation;
+	| PaperSimulatorLostFinalObservation
+	| PaperReadUnavailableFinalObservation;
+
+/**
+ * bug.5262 — the paper sidecar answered the cancel as not found and kept
+ * failing the order read for a bounded number of recovery passes. Paper has no
+ * venue book to disagree with: the order is gone from the simulator, so only
+ * the fill saved from earlier paper receipts is final. Paper rows only.
+ */
+export interface PaperReadUnavailableFinalObservation {
+	source: "read_unavailable";
+	order_id: string;
+	status: "canceled";
+	filled_size_usdc: number;
+	observed_at: string;
+	fill_evidence: "paper_order_receipt";
+	unreadable_passes: number;
+}
 
 /**
  * bug.5201 — the paper sidecar answered 410 `simulator_state_lost`: it started
@@ -1080,6 +1106,17 @@ export interface OrderLedger {
 		clientOrderId: string;
 		orderId: string;
 		observedAt: string;
+	}): Promise<void>;
+	/**
+	 * bug.5262: record that recovery cannot settle this order yet. Attributes
+	 * only, `updated_at` untouched; the settling `updateStatus` removes it.
+	 */
+	recordMakerRecovery?(opts: {
+		billingAccountId: string;
+		mode: LedgerMode;
+		clientOrderId: string;
+		orderId: string;
+		recovery: MakerRecoveryBlock;
 	}): Promise<void>;
 	listMakerRecoveryPage?(opts: {
 		billingAccountId: string;

@@ -192,7 +192,8 @@ export function ledgerFinalCancellationUsdc(row: Pick<LedgerRow, "mode" | "order
 			(final.source === "venue_trade_history" &&
 				final.fill_evidence === "clob_order_trades_zero") ||
 			((final.source === "venue_cancel" ||
-				final.source === "paper_simulator_lost") &&
+				final.source === "paper_simulator_lost" ||
+				final.source === "read_unavailable") &&
 				final.fill_evidence === "paper_order_receipt" &&
 				row.mode === "paper")) &&
 		final.order_id === row.order_id &&
@@ -287,6 +288,9 @@ export function tradeHistoryZeroObservation(
 /** bug.5201 — `attributes.reason` for a paper row settled because its sidecar boot is gone. */
 export const PAPER_SIMULATOR_LOST_REASON = "paper_simulator_lost";
 
+/** bug.5262 — `attributes.reason` for a paper row settled because its read stayed unavailable. */
+export const PAPER_READ_UNAVAILABLE_REASON = "paper_read_unavailable";
+
 /**
  * Terminal write for a paper order that can no longer execute: settle the fill
  * already saved from its paper receipts (poly-order-lifecycle rule 4). Callers
@@ -300,6 +304,8 @@ export function paperSavedFillTerminal(
   observedAt: string,
   reason: string,
   simulatorLost?: PaperSimulatorLost,
+  /** bug.5262: cancel said not found and the read stayed unavailable for this many passes. */
+  readUnavailablePasses?: number,
 ): UpdateStatusInput | null {
   if (row.mode !== "paper") return null;
   const rawCost = row.attributes?.filled_size_usdc;
@@ -337,6 +343,16 @@ export function paperSavedFillTerminal(
           issued_boot: simulatorLost.issuedBoot,
           current_boot: simulatorLost.currentBoot,
         }
+      : readUnavailablePasses !== undefined
+        ? {
+            source: "read_unavailable",
+            order_id: orderId,
+            status: "canceled",
+            filled_size_usdc: cost,
+            observed_at: observedAt,
+            fill_evidence: "paper_order_receipt",
+            unreadable_passes: readUnavailablePasses,
+          }
       : {
           source: "venue_get_order",
           order_id: orderId,

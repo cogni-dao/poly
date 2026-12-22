@@ -13,6 +13,7 @@ import {
 	finalCancellationObservation,
 	isFillAccountingPendingError,
 	ownTradesInput,
+	PAPER_READ_UNAVAILABLE_REASON,
 	PAPER_SIMULATOR_LOST_REASON,
 	paperSavedFillTerminal,
 	tradeHistoryZeroObservation,
@@ -55,10 +56,12 @@ function cancelReasonCode(reason: string): string {
 	return "other";
 }
 
-/** Stable code for a thrown recovery error; internal maker_* codes pass through. */
+/** Stable code for a thrown recovery error; internal maker_* and ledger_* codes pass through. */
 export function recoveryErrorCode(err: unknown): string {
 	const message = err instanceof Error ? err.message : String(err);
-	return /^maker_[a-z_]+$/.test(message) ? message : readErrorCode(message);
+	return /^(?:maker|ledger)_[a-z_]+$/.test(message)
+		? message
+		: readErrorCode(message);
 }
 
 /**
@@ -70,7 +73,7 @@ export function recoveryErrorCode(err: unknown): string {
  * a recorded block, never a silent one.
  */
 export const RECOVERY_UNREADABLE_PASSES = 10;
-const unreadablePasses = new Map<string, number>();
+const unreadablePasses = new Map<string, { passes: number; firstAt: string }>();
 
 const UNRESOLVED_PHASES = new Set([
 	"missing_order_id",
@@ -373,6 +376,15 @@ async function recoverPage(
 								});
 								continue;
 							}
+							// bug.5262: the paper sidecar's read keeps failing. Settles only
+							// when its cancel says the order is gone; a refusal as matched stays
+							// a recorded block.
+							const paperUnreadable =
+								deps.mode === "paper" &&
+								result === null &&
+								!pendingFillAccounting &&
+								(outcome?.status === "not_found" ||
+									outcome?.status === "not_canceled");
 							// A refused cancel plus an unreadable order cannot be resting
 							// unless the open-order list shows it; trades settle its fills.
 							// Only a definitive client refusal counts; outages and 429 never do.
@@ -388,13 +400,48 @@ async function recoverPage(
 							// bug.5262: count consecutive passes of a refused cancel with an
 							// unreadable order; any other outcome starts the count over.
 							const passKey = passKeyOf(row.order_id);
-							const passes =
-								refusedAndUnreadable && !definitiveClientRefusal
-									? (unreadablePasses.get(passKey) ?? 0) + 1
-									: 0;
-							if (passes > 0) unreadablePasses.set(passKey, passes);
+							const counted =
+								paperUnreadable ||
+								(refusedAndUnreadable && !definitiveClientRefusal);
+							const seen = unreadablePasses.get(passKey);
+							const passes = counted ? (seen?.passes ?? 0) + 1 : 0;
+							const firstUnresolvedAt =
+								seen?.firstAt ?? new Date().toISOString();
+							if (counted)
+								unreadablePasses.set(passKey, {
+									passes,
+									firstAt: firstUnresolvedAt,
+								});
 							else unreadablePasses.delete(passKey);
 							const exhausted = passes >= RECOVERY_UNREADABLE_PASSES;
+							if (
+								paperUnreadable &&
+								outcome?.status === "not_found" &&
+								exhausted
+							) {
+								const unreadableTerminal = paperSavedFillTerminal(
+									row,
+									row.order_id,
+									new Date().toISOString(),
+									PAPER_READ_UNAVAILABLE_REASON,
+									undefined,
+									passes,
+								);
+								if (unreadableTerminal) {
+									await deps.ledger.updateStatus({
+										...unreadableTerminal,
+										hot: true,
+									});
+									unreadablePasses.delete(passKey);
+									report({
+										phase: "terminal_read_unavailable",
+										order_id: row.order_id,
+										filled_usdc: unreadableTerminal.filled_size_usdc ?? 0,
+										unreadable_passes: passes,
+									});
+									continue;
+								}
+							}
 							const refusedUnreadable =
 								refusedAndUnreadable && (definitiveClientRefusal || exhausted);
 							// bug.5233: a venue-cleared order (sports clear-book-on-start)
@@ -429,7 +476,7 @@ async function recoverPage(
 								unreadablePasses.delete(passKey);
 								continue;
 							}
-							if (exhausted && passes % RECOVERY_UNREADABLE_PASSES === 0)
+							if (exhausted && passes % RECOVERY_UNREADABLE_PASSES === 0) {
 								report({
 									phase: "maker_recovery_blocked",
 									order_id: row.order_id,
@@ -437,6 +484,24 @@ async function recoverPage(
 									unreadable_passes: passes,
 									read_error_code: readErrorCode(readError),
 								});
+								// The row carries the block too, so an account read sees it.
+								// A failed write never changes what this pass decides.
+								await Promise.resolve(
+									deps.ledger.recordMakerRecovery?.({
+										billingAccountId: deps.billingAccountId,
+										mode: deps.mode,
+										clientOrderId: row.client_order_id,
+										orderId: row.order_id,
+										recovery: {
+											state: "blocked_open_or_unreadable",
+											attempts: passes,
+											first_unresolved_at: firstUnresolvedAt,
+											last_error_code: readErrorCode(readError),
+											observed_at: new Date().toISOString(),
+										},
+									}),
+								).catch(() => undefined);
+							}
 							if (!cancelProven || (result && "found" in result))
 								complete = false;
 							report({

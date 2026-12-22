@@ -1557,6 +1557,207 @@ describe("maker recovery", () => {
 		});
 	});
 
+	describe("paper order whose read stays unavailable (bug.5262 part 2)", () => {
+		const setup = async (
+			orderId: string,
+			opts: {
+				attributes?: Record<string, unknown>;
+				executedShares?: number;
+				cancel?: () => Promise<unknown>;
+				read?: () => Promise<unknown>;
+				recordMakerRecovery?: ReturnType<typeof vi.fn>;
+			} = {},
+		) => {
+			const { recoverMakerOrders, RECOVERY_UNREADABLE_PASSES } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			const updateStatus = vi.fn();
+			const report = vi.fn();
+			const recordMakerRecovery =
+				opts.recordMakerRecovery ?? vi.fn().mockResolvedValue(undefined);
+			const ledger = {
+				listMakerRecoveryPage: vi.fn().mockResolvedValue([
+					{
+						client_order_id: `c-${orderId}`,
+						order_id: orderId,
+						mode: "paper",
+						status: "open",
+						executed_shares: opts.executedShares ?? 0,
+						created_at: new Date("2026-12-14T00:00:00Z"),
+						updated_at: new Date("2026-12-14T00:00:00Z"),
+						attributes: opts.attributes ?? {},
+					},
+				]),
+				recordMakerCancelAck: vi.fn(),
+				recordMakerRecovery,
+				updateStatus,
+			} as never;
+			const pass = () =>
+				recoverMakerOrders({
+					ledger,
+					billingAccountId: "acct-5262-paper",
+					mode: "paper",
+					report,
+					cancel: vi.fn(
+						opts.cancel ?? (async () => ({ status: "not_found" as const })),
+					) as never,
+					read: vi.fn(
+						opts.read ??
+							(async () => {
+								throw new Error(
+									"paper sidecar get-order failed: 422 unprocessable",
+								);
+							}),
+					) as never,
+				});
+			return {
+				pass,
+				updateStatus,
+				report,
+				recordMakerRecovery,
+				N: RECOVERY_UNREADABLE_PASSES,
+			};
+		};
+
+		it("stays incomplete for nine passes, then settles from the saved fill as read_unavailable", async () => {
+			const h = await setup("paper-5262-a", {
+				attributes: { filled_size_usdc: 2.5 },
+				executedShares: 5,
+			});
+			for (let i = 1; i < h.N; i++) expect(await h.pass()).toBe(false);
+			expect(h.updateStatus).not.toHaveBeenCalled();
+			expect(await h.pass()).toBe(true);
+			expect(h.updateStatus).toHaveBeenCalledTimes(1);
+			expect(h.updateStatus).toHaveBeenCalledWith(
+				expect.objectContaining({
+					order_id: "paper-5262-a",
+					status: "canceled",
+					filled_size_usdc: 2.5,
+					total_shares: 5,
+					reason: "paper_read_unavailable",
+					final_order_observation: expect.objectContaining({
+						source: "read_unavailable",
+						fill_evidence: "paper_order_receipt",
+						filled_size_usdc: 2.5,
+						unreadable_passes: h.N,
+					}),
+				}),
+			);
+			expect(h.report).toHaveBeenCalledWith(
+				expect.objectContaining({
+					phase: "terminal_read_unavailable",
+					unreadable_passes: h.N,
+				}),
+			);
+		});
+
+		it("settles a zero-fill paper order at zero", async () => {
+			const h = await setup("paper-5262-zero");
+			for (let i = 1; i < h.N; i++) await h.pass();
+			expect(await h.pass()).toBe(true);
+			expect(h.updateStatus).toHaveBeenCalledWith(
+				expect.objectContaining({
+					status: "canceled",
+					filled_size_usdc: 0,
+					final_order_observation: expect.objectContaining({
+						source: "read_unavailable",
+						filled_size_usdc: 0,
+					}),
+				}),
+			);
+		});
+
+		it("never settles a cancel refused as matched; it records the block on the row instead", async () => {
+			const h = await setup("paper-5262-matched", {
+				cancel: async () => ({
+					status: "not_canceled" as const,
+					reason: "order can't be found - already canceled or matched",
+				}),
+			});
+			for (let i = 1; i <= h.N * 2; i++) expect(await h.pass()).toBe(false);
+			expect(h.updateStatus).not.toHaveBeenCalled();
+			expect(h.recordMakerRecovery).toHaveBeenCalledTimes(2);
+			expect(h.recordMakerRecovery).toHaveBeenNthCalledWith(
+				1,
+				expect.objectContaining({
+					billingAccountId: "acct-5262-paper",
+					mode: "paper",
+					orderId: "paper-5262-matched",
+					recovery: expect.objectContaining({
+						state: "blocked_open_or_unreadable",
+						attempts: h.N,
+						last_error_code: "other",
+						first_unresolved_at: expect.any(String),
+					}),
+				}),
+			);
+			expect(h.recordMakerRecovery).toHaveBeenNthCalledWith(
+				2,
+				expect.objectContaining({
+					recovery: expect.objectContaining({ attempts: h.N * 2 }),
+				}),
+			);
+		});
+
+		it("a failed block write does not change what the pass decides", async () => {
+			const h = await setup("paper-5262-write", {
+				cancel: async () => ({
+					status: "not_canceled" as const,
+					reason: "matched",
+				}),
+				recordMakerRecovery: vi.fn().mockRejectedValue(new Error("db down")),
+			});
+			for (let i = 1; i <= h.N; i++) expect(await h.pass()).toBe(false);
+			expect(h.updateStatus).not.toHaveBeenCalled();
+		});
+
+		it("starts the count over when the read answers", async () => {
+			let reads = 0;
+			const h = await setup("paper-5262-reset", {
+				read: async () => {
+					reads++;
+					if (reads === 5)
+						return {
+							found: {
+								order_id: "paper-5262-reset",
+								status: "pending",
+								filled_size_usdc: 0,
+							},
+						};
+					throw new Error("paper sidecar get-order failed: 422");
+				},
+			});
+			for (let i = 1; i <= 8; i++) await h.pass();
+			// Passes 6..8 are the first three counted passes after the answer; two
+			// more would settle only if the count had survived the answer.
+			for (let i = 1; i <= h.N - 4; i++) expect(await h.pass()).toBe(false);
+			expect(h.updateStatus).not.toHaveBeenCalled();
+		});
+
+		it("never counts a pass whose fill accounting is still pending", async () => {
+			const h = await setup("paper-5262-pending", {
+				read: async () => {
+					throw Object.assign(new Error("fill accounting pending"), {
+						code: "fill_accounting_pending",
+					});
+				},
+			});
+			for (let i = 1; i <= h.N * 2; i++) await h.pass();
+			expect(h.updateStatus).not.toHaveBeenCalled();
+			expect(h.recordMakerRecovery).not.toHaveBeenCalled();
+		});
+
+		it("leaves an incoherent saved fill unresolved instead of guessing", async () => {
+			const h = await setup("paper-5262-incoherent", {
+				attributes: { filled_size_usdc: 2.5 },
+				executedShares: 0,
+			});
+			for (let i = 1; i <= h.N; i++) expect(await h.pass()).toBe(false);
+			expect(h.updateStatus).not.toHaveBeenCalled();
+			expect(h.recordMakerRecovery).toHaveBeenCalledTimes(1);
+		});
+	});
+
 	it("settles a venue-cleared order (refused as gone, read pending, zero matched) from trades (bug.5233)", async () => {
 		const { recoverMakerOrders } = await import(
 			"@/features/algorithms/market-maker/runtime"
