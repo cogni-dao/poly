@@ -79,10 +79,19 @@ export function makeLogger(bindings?: Record<string, unknown>): Logger {
       : stdout
   );
   // bug.5261: one heartbeat per process reports the cumulative stdout line count.
+  // The heartbeat writes through its own logger with fixed bindings: the first
+  // caller's bindings (route, traceId) must not label a process-wide line.
   if (!isTestTooling) {
+    const heartbeat = pino(
+      {
+        ...config,
+        base: { app: "cogni-template", service: serviceName, component: "log-line-counter" },
+      },
+      stdout
+    );
     startLogLineHeartbeat((snapshot) =>
-      logger.info(
-        { event: EVENT_NAMES.APP_LOG_LINE_COUNT, ...snapshot },
+      heartbeat.info(
+        { event: EVENT_NAMES.APP_LOG_LINE_COUNT, pid: process.pid, ...snapshot },
         "log line count"
       )
     );

@@ -97,6 +97,8 @@ export function countStdoutWrites<
 >(stream: S, counter: LogLineCounter): S {
 	const original = stream.write.bind(stream) as (chunk: never) => unknown;
 	stream.write = ((chunk: string | Uint8Array) => {
+		// Counts attempts: a line is counted before it is written, and the heartbeat's own
+		// line lands in the next window.
 		try {
 			counter.note(chunk);
 		} catch {
