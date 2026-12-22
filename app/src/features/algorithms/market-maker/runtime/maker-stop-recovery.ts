@@ -10,9 +10,9 @@ import type {
 import type { LedgerMode, LedgerRow, OrderLedger } from "@/features/trading";
 import {
 	extractVenueFillRole,
-	ownTradesInput,
 	finalCancellationObservation,
 	isFillAccountingPendingError,
+	ownTradesInput,
 	PAPER_SIMULATOR_LOST_REASON,
 	paperSavedFillTerminal,
 	tradeHistoryZeroObservation,
@@ -61,6 +61,17 @@ export function recoveryErrorCode(err: unknown): string {
 	return /^maker_[a-z_]+$/.test(message) ? message : readErrorCode(message);
 }
 
+/**
+ * bug.5262: consecutive passes a refused cancel plus a non-4xx read error may
+ * leave one order unresolved before recovery treats the refusal as definitive.
+ * A retry bound inside recovery, the same on every environment; it adds no gate.
+ * Past it, the existing evidence (strict open-order list plus trade history)
+ * settles an order the venue no longer holds; an open or unknowable order stays
+ * a recorded block, never a silent one.
+ */
+export const RECOVERY_UNREADABLE_PASSES = 10;
+const unreadablePasses = new Map<string, number>();
+
 const UNRESOLVED_PHASES = new Set([
 	"missing_order_id",
 	"order_identity_mismatch",
@@ -101,9 +112,14 @@ export async function recoverMakerOrders(deps: {
 		deps.report(fields);
 	};
 	try {
-		return await recoverPage(deps, report, () => unresolved, (rows) => {
-			rowCount = rows;
-		});
+		return await recoverPage(
+			deps,
+			report,
+			() => unresolved,
+			(rows) => {
+				rowCount = rows;
+			},
+		);
 	} catch (err) {
 		// A thrown pass still ends in exactly one terminal event.
 		report({
@@ -126,6 +142,8 @@ async function recoverPage(
 	if (!deps.ledger.listMakerRecoveryPage)
 		throw new Error("maker_recovery_unavailable");
 	const scan = deps.scan ?? { complete: true };
+	const passKeyOf = (orderId: string) =>
+		`${deps.billingAccountId}:${deps.mode}:${orderId}`;
 	let after = scan.after;
 	let complete = scan.complete;
 	let openOrderIdsPromise: Promise<Set<string>> | null = null;
@@ -302,10 +320,9 @@ async function recoverPage(
 						let readError: string | undefined;
 						const result = await deps.read(row.order_id).catch((err) => {
 							pendingFillAccounting = isFillAccountingPendingError(err);
-							readError = (err instanceof Error ? err.message : String(err)).slice(
-								0,
-								160,
-							);
+							readError = (
+								err instanceof Error ? err.message : String(err)
+							).slice(0, 160);
 							return null;
 						});
 						if (
@@ -359,14 +376,27 @@ async function recoverPage(
 							// A refused cancel plus an unreadable order cannot be resting
 							// unless the open-order list shows it; trades settle its fills.
 							// Only a definitive client refusal counts; outages and 429 never do.
-							const refusedUnreadable =
+							const refusedAndUnreadable =
 								deps.strictOpenOrders === true &&
 								result === null &&
 								!pendingFillAccounting &&
-								/http_status=4\d\d/.test(readError ?? "") &&
-								!/http_status=429/.test(readError ?? "") &&
 								(outcome?.status === "not_canceled" ||
 									outcome?.status === "not_found");
+							const definitiveClientRefusal =
+								/http_status=4\d\d/.test(readError ?? "") &&
+								!/http_status=429/.test(readError ?? "");
+							// bug.5262: count consecutive passes of a refused cancel with an
+							// unreadable order; any other outcome starts the count over.
+							const passKey = passKeyOf(row.order_id);
+							const passes =
+								refusedAndUnreadable && !definitiveClientRefusal
+									? (unreadablePasses.get(passKey) ?? 0) + 1
+									: 0;
+							if (passes > 0) unreadablePasses.set(passKey, passes);
+							else unreadablePasses.delete(passKey);
+							const exhausted = passes >= RECOVERY_UNREADABLE_PASSES;
+							const refusedUnreadable =
+								refusedAndUnreadable && (definitiveClientRefusal || exhausted);
 							// bug.5233: a venue-cleared order (sports clear-book-on-start)
 							// refuses its cancel as gone yet still reads, under a status
 							// the adapter maps to pending. The strict open-order list and
@@ -395,7 +425,18 @@ async function recoverPage(
 								refusedUnreadable,
 								refusedZeroMatched,
 							});
-							if (resolved === "resolved") continue;
+							if (resolved === "resolved") {
+								unreadablePasses.delete(passKey);
+								continue;
+							}
+							if (exhausted && passes % RECOVERY_UNREADABLE_PASSES === 0)
+								report({
+									phase: "maker_recovery_blocked",
+									order_id: row.order_id,
+									state: "blocked_open_or_unreadable",
+									unreadable_passes: passes,
+									read_error_code: readErrorCode(readError),
+								});
 							if (!cancelProven || (result && "found" in result))
 								complete = false;
 							report({
@@ -420,6 +461,7 @@ async function recoverPage(
 							continue;
 						}
 						const receipt = result.found;
+						unreadablePasses.delete(passKeyOf(row.order_id));
 						report({
 							phase: "terminal_read",
 							order_id: row.order_id,
