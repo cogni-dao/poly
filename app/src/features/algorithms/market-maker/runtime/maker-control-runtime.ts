@@ -35,10 +35,29 @@ export type MakerRuntimeControl = {
 	priorEnabled?: boolean;
 	desiredEnabled: boolean;
 	revision: number;
+	/** bug.5306: the revision of the last enable; null or absent reads as `revision`. */
+	enabledRevision?: number | null;
 	config: unknown;
 	riskStart: Date;
 	updatedAt: Date;
 };
+
+/**
+ * bug.5306: an observer serves one run of On. A revision change while the account
+ * stayed On (no Off and On since the observer booted or last enabled) retires it, so
+ * its replacement boots with a restore read. Durable facts only, so the test holds
+ * across the stop's re-entry, a suspension and an in-flight enable.
+ */
+function observerRetired(
+	observer: { executedRevision: number },
+	row: MakerRuntimeControl | undefined,
+): boolean {
+	return (
+		row?.desiredEnabled === true &&
+		row.revision > observer.executedRevision &&
+		(row.enabledRevision ?? row.revision) <= observer.executedRevision
+	);
+}
 
 function readFailureClass(error: unknown): string {
 	const code =
@@ -365,7 +384,7 @@ export function startMakerControlRuntime(deps: {
 	>();
 	const observers = new Map<
 		string,
-		{ policyKey: string; handle: MakerObserverHandle }
+		{ policyKey: string; handle: MakerObserverHandle; executedRevision: number }
 	>();
 	const busy = new Set<string>();
 	const observerBusy = new Set<string>();
@@ -918,7 +937,8 @@ export function startMakerControlRuntime(deps: {
 			const existingObserver = observers.get(account);
 			const observerPolicyChanged =
 				existingObserver !== undefined &&
-				desiredKey !== existingObserver.policyKey;
+				(desiredKey !== existingObserver.policyKey ||
+					observerRetired(existingObserver, row));
 			const running = stops.get(account);
 			const revisionChanged =
 				running !== undefined && row !== undefined && running.revision !== rev;
@@ -1093,7 +1113,11 @@ export function startMakerControlRuntime(deps: {
 						if (!active() || currentKey !== desiredKey) {
 							await handle.stop().catch(() => {});
 						} else {
-							observers.set(account, { policyKey: desiredKey, handle });
+							observers.set(account, {
+								policyKey: desiredKey,
+								handle,
+								executedRevision: row.revision,
+							});
 						}
 					})
 					.catch(() => {
@@ -1123,7 +1147,7 @@ export function startMakerControlRuntime(deps: {
 				(observeBoot
 					? existingObserver !== undefined &&
 						!observerBusy.has(account) &&
-						desiredKey === existingObserver.policyKey
+						!observerPolicyChanged
 					: boot !== undefined)
 			) {
 				const backoff = bootBackoff.get(account);
@@ -1136,14 +1160,13 @@ export function startMakerControlRuntime(deps: {
 				busy.add(account);
 				const startExecution = observeBoot
 					? existingObserver
-						? existingObserver.handle
-								.enable()
-								.then(
-									() => (reason?: "stale") =>
-										reason === "stale" && existingObserver.handle.suspend
-											? existingObserver.handle.suspend()
-											: existingObserver.handle.disable(),
-								)
+						? ((existingObserver.executedRevision = row.revision),
+							existingObserver.handle.enable()).then(
+								() => (reason?: "stale") =>
+									reason === "stale" && existingObserver.handle.suspend
+										? existingObserver.handle.suspend()
+										: existingObserver.handle.disable(),
+							)
 						: Promise.resolve(undefined)
 					: boot
 						? boot(row)
