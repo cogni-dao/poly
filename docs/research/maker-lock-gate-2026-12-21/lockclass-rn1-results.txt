@@ -1,0 +1,6 @@
+resolved markets 6941 (unresolved excluded 2) events 1144 cost 6622147.48 net 1454.26
+locked: pair<=0.97, unmatched<=10%           mkts   158 (   2%) cost    540422.8 net    70835.67 roi   13.1% halves   40337.96/  30497.71
+paired <=0.97, unmatched >10% (loose)        mkts  1229 (  18%) cost   1587629.2 net   293559.14 roi   18.5% halves  165203.49/ 128355.65
+paired 0.97-1.00                             mkts   249 (   4%) cost    439446.4 net   -24849.58 roi   -5.7% halves   -8411.89/ -16437.70
+paired >1.00                                 mkts  1000 (  14%) cost   2508779.2 net  -298674.90 roi  -11.9% halves -158074.98/-140599.92
+never paired (one leg only)                  mkts  4305 (  62%) cost   1545869.9 net   -39416.07 roi   -2.5% halves   -4784.36/ -34631.71

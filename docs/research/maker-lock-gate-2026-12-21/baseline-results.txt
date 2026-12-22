@@ -1,0 +1,198 @@
+# Production maker wallet 0x41a7ec25dc776bc364452c5c5cc936ffc6d5f296, fills 2026-12-14 06:14Z -> 2026-12-21 06:14Z
+# Sources: Data API /v2/activity (all types), Gamma markets (final outcomePrices, type, start, volume), Data API /v2/trades taker tapes per condition. Descriptive, not pre-registered; wallet read spanning planner digests.
+
+##### decomp.py
+window 2026-12-14 06:14:43 -> 2026-12-21 06:14:43 UTC; BUY fills 1274 cost 2946.19
+non trade/redeem rows 0
+
+resolved markets 222 (events 168) cost 2855.71 pnl -56.69 roi -1.99% | unresolved 15 cost 90.47
+matched-pair margin 60.37 on 2134 pairs, pair cost 0.9717
+unmatched residual -117.06 on 2005 shares; of which one-sided mkts -71.46 (91 mkts, cost 258.17); two-sided excess -45.60
+two-sided mkts 131 pnl 14.77 cost 2597.54
+unmatched share of filled shares 32.0%
+pair cost pctl 10/25/50/75/90: [0.885, 0.933, 0.975, 1.007, 1.053] share<=0.97: 45% share>1.00: 27%
+
+market type               n    cost     pnl   roi%  matched   resid
+spreads                  40   465.2  -64.10  -13.8     2.68  -66.78
+totals                   50   507.0  -14.76   -2.9     3.13  -17.89
+moneyline               132  1883.5   22.17    1.2    54.56  -32.39
+
+sidedness                 n    cost     pnl   roi%  matched   resid
+one-sided                91   258.2  -71.46  -27.7     0.00  -71.46
+two                     131  2597.5   14.77    0.6    60.37  -45.60
+
+unmatched residual by heavy-leg avg price (markets with unmatched>0)
+<0.30      n  43 unmatched cost   104.1 resid  -28.13 roi  -27.0% win rate   16%
+0.30-0.45  n  67 unmatched cost   217.8 resid  -71.81 roi  -33.0% win rate   24%
+0.45-0.55  n  33 unmatched cost   134.9 resid  -20.37 roi  -15.1% win rate   42%
+0.55-0.70  n  45 unmatched cost   266.5 resid  -14.18 roi   -5.3% win rate   60%
+>=0.70     n  11 unmatched cost    58.3 resid   17.42 roi   29.9% win rate  100%
+
+worst 8 markets:
+   -19.65 cost   39.6 two=True un=30@0.62 spreads    cbb-coast-troy-2026-12-19-spread-home-1pt5
+   -14.42 cost   39.4 two=True un=26@0.48 moneyline  itf-karthi1-car1-2026-12-17
+   -13.11 cost   13.1 two=False un=43@0.30 spreads    cbb-iona-stmry-2026-12-18-spread-home-21pt5
+   -11.48 cost   33.1 two=True un=12@0.68 spreads    cfb-ntx-buf-2026-12-15-spread-away-13pt5
+   -10.34 cost   61.3 two=True un=30@0.39 moneyline  nba-lac-cha-2026-12-16
+    -8.25 cost   16.7 two=True un=12@0.58 moneyline  ahl-ham-abb-2026-12-16
+    -8.14 cost   15.1 two=True un=33@0.23 totals     isp-ker-pun-2026-12-14-total-2pt5
+    -7.49 cost   92.7 two=True un=11@0.43 moneyline  dota2-newzea-zaf-2026-12-16
+pnl excluding worst 5 markets: 12.31 ; excluding best 5: -151.58
+per-event mean -0.337 sd 5.72 n 168 t -0.76
+
+fills in resolved markets 1237 shares 6273.925016
+markout 60s :   -81.10 USDC ( -2.84% of cost), mean  -1.29c/fill, event-clustered -1.54c t -5.85 n_ev 168
+markout 5m  :  -102.81 USDC ( -3.60% of cost), mean  -1.69c/fill, event-clustered -2.13c t -5.79 n_ev 168
+markout 30m :   -90.96 USDC ( -3.19% of cost), mean  -1.38c/fill, event-clustered -2.42c t -2.82 n_ev 168
+markout 2h  :    12.12 USDC (  0.42% of cost), mean   0.57c/fill, event-clustered -1.45c t -0.80 n_ev 168
+settlement  :   -56.69 USDC (-1.99% of cost)
+
+settled pnl by minutes since game start at fill
+<0       fills   46 cost   105.4 pnl   23.12 roi   21.9%
+0-30     fills  500 cost  1135.7 pnl  -95.09 roi   -8.4%
+30-60    fills  344 cost   840.1 pnl    6.90 roi    0.8%
+60-90    fills  234 cost   528.7 pnl    1.71 roi    0.3%
+90-150   fills  113 cost   245.8 pnl    6.67 roi    2.7%
+
+settled pnl by fill price
+<0.30      fills  242 cost   248.2 pnl  -14.20 roi   -5.7%
+0.30-0.45  fills  314 cost   552.0 pnl  -70.47 roi  -12.8%
+0.45-0.55  fills  265 cost   629.9 pnl  -15.77 roi   -2.5%
+0.55-0.70  fills  276 cost   824.9 pnl   31.37 roi    3.8%
+>=0.70     fills  140 cost   600.7 pnl   12.39 roi    2.1%
+
+first-passage after FIRST fill of each market (tape prints strictly after fill, until tape end)
+  swing +1c traded through: 173/222 = 77.9% (martingale bench 97.4%), median wait 7.7 min, p90 55 min; misses 49: mean settle -31.8c/share, 5 won anyway; EV/share if exit at +d on hit, hold on miss: -6.24c
+  swing +2c traded through: 165/222 = 74.3% (martingale bench 95.0%), median wait 9.9 min, p90 58 min; misses 57: mean settle -32.7c/share, 5 won anyway; EV/share if exit at +d on hit, hold on miss: -6.92c
+  swing +3c traded through: 160/222 = 72.1% (martingale bench 92.8%), median wait 12.8 min, p90 61 min; misses 62: mean settle -33.2c/share, 5 won anyway; EV/share if exit at +d on hit, hold on miss: -7.10c
+  swing +4c traded through: 160/222 = 72.1% (martingale bench 90.7%), median wait 16.1 min, p90 63 min; misses 62: mean settle -33.2c/share, 5 won anyway; EV/share if exit at +d on hit, hold on miss: -6.38c
+  swing +5c traded through: 158/222 = 71.2% (martingale bench 88.7%), median wait 18.4 min, p90 63 min; misses 64: mean settle -32.0c/share, 6 won anyway; EV/share if exit at +d on hit, hold on miss: -5.66c
+  +3c by first-fill price / type / elapsed:
+    price <0.30      17/32 = 53%  EV -6.84c
+    price 0.30-0.45  43/63 = 68%  EV -9.41c
+    price 0.45-0.55  45/58 = 78%  EV -7.16c
+    price 0.55-0.70  34/46 = 74%  EV -8.04c
+    price >=0.70     21/23 = 91%  EV 0.91c
+    type moneyline    105/132 = 80%  EV -4.62c
+    type spreads      22/40 = 55%  EV -14.03c
+    type totals       33/50 = 66%  EV -8.10c
+    elapsed -inf..15 min 96/125 = 77%  EV -4.17c
+    elapsed 15..45 min 51/77 = 66%  EV -12.43c
+    elapsed 45..90 min 10/17 = 59%  EV -6.29c
+    elapsed 90..inf min 3/3 = 100%  EV 3.00c
+
+##### robust.py
+== by elapsed minutes since scheduled start
+elapsed -inf..0                    fills   46 ev  19 cost   105.4 pnl    23.12 (  21.9%) ex-worst3    30.11 halves   12.66/  10.46 | 60s mo   -1.18 (-1.12%)
+elapsed 0..10                      fills  153 ev  70 cost   374.4 pnl   -19.46 (  -5.2%) ex-worst3    -3.26 halves   -1.98/ -17.48 | 60s mo   -2.50 (-0.67%)
+elapsed 10..20                     fills  178 ev  80 cost   398.6 pnl   -12.16 (  -3.0%) ex-worst3     6.17 halves  -13.19/   1.03 | 60s mo  -13.33 (-3.34%)
+elapsed 20..30                     fills  169 ev  73 cost   362.7 pnl   -63.47 ( -17.5%) ex-worst3   -37.17 halves  -37.34/ -26.12 | 60s mo  -12.61 (-3.48%)
+elapsed 30..60                     fills  344 ev  79 cost   840.1 pnl     6.90 (   0.8%) ex-worst3    46.59 halves  -12.45/  19.34 | 60s mo  -15.46 (-1.84%)
+elapsed 60..90                     fills  234 ev  61 cost   528.7 pnl     1.71 (   0.3%) ex-worst3    29.45 halves   -6.03/   7.74 | 60s mo  -18.08 (-3.42%)
+elapsed 90..inf                    fills  113 ev  26 cost   245.8 pnl     6.67 (   2.7%) ex-worst3    35.82 halves  -26.04/  32.71 | 60s mo  -17.94 (-7.30%)
+== type x elapsed
+moneyline 0-30                     fills  342 ev  94 cost   759.2 pnl   -27.24 (  -3.6%) ex-worst3    -0.70 halves    4.65/ -31.90 | 60s mo  -20.97 (-2.76%)
+moneyline 30+                      fills  438 ev  67 cost  1018.9 pnl    26.29 (   2.6%) ex-worst3    60.58 halves   38.53/ -12.25 | 60s mo  -41.31 (-4.05%)
+spreads 0-30                       fills   73 ev  31 cost   172.5 pnl   -59.43 ( -34.4%) ex-worst3   -35.84 halves  -30.62/ -28.81 | 60s mo   -1.27 (-0.74%)
+spreads 30+                        fills  126 ev  26 cost   292.7 pnl    -4.67 (  -1.6%) ex-worst3    32.48 halves   -7.55/   2.88 | 60s mo   -7.71 (-2.63%)
+totals 0-30                        fills   85 ev  32 cost   204.0 pnl    -8.42 (  -4.1%) ex-worst3     8.68 halves   -7.27/  -1.15 | 60s mo   -6.20 (-3.04%)
+totals 30+                         fills  127 ev  27 cost   303.0 pnl    -6.34 (  -2.1%) ex-worst3    12.10 halves   -2.12/  -4.22 | 60s mo   -2.47 (-0.81%)
+== price side
+fill price <0.45                   fills  556 ev 136 cost   800.2 pnl   -84.67 ( -10.6%) ex-worst3   -25.69 halves  -85.28/   0.61 | 60s mo  -25.27 (-3.16%)
+fill price 0.45-0.55               fills  265 ev  77 cost   629.9 pnl   -15.77 (  -2.5%) ex-worst3     8.00 halves   -4.48/ -11.30 | 60s mo  -19.20 (-3.05%)
+fill price >=0.55                  fills  416 ev 116 cost  1425.7 pnl    43.75 (   3.1%) ex-worst3   108.05 halves   38.98/   4.77 | 60s mo  -36.63 (-2.57%)
+moneyline <0.45                    fills  395 ev 101 cost   562.8 pnl   -96.00 ( -17.1%) ex-worst3   -37.03 halves  -15.25/ -80.75 | 60s mo  -21.74 (-3.86%)
+moneyline >=0.55                   fills  284 ev  86 cost   977.3 pnl   122.43 (  12.5%) ex-worst3   169.72 halves   -8.12/ 130.55 | 60s mo  -26.74 (-2.74%)
+lines <0.45                        fills  161 ev  49 cost   237.3 pnl    11.33 (   4.8%) ex-worst3    43.78 halves   -1.19/  12.52 | 60s mo   -3.53 (-1.49%)
+lines >=0.55                       fills  132 ev  41 cost   448.4 pnl   -78.68 ( -17.5%) ex-worst3   -21.95 halves  -11.73/ -66.95 | 60s mo   -9.89 (-2.21%)
+== by UTC day of fill
+day 12-14                          fills  223 ev  15 cost   477.7 pnl     8.75 (   1.8%) ex-worst3    40.78 halves  -15.91/  24.66 | 60s mo  -12.28 (-2.57%)
+day 12-15                          fills    3 ev   2 cost    13.8 pnl     1.25 (   9.1%) ex-worst3     0.00 halves    1.20/   0.05 | 60s mo    0.05 ( 0.36%)
+day 12-16                          fills  187 ev  25 cost   457.7 pnl    -2.23 (  -0.5%) ex-worst3    25.72 halves  -15.29/  13.06 | 60s mo  -11.84 (-2.59%)
+day 12-17                          fills  107 ev   7 cost   255.1 pnl   -33.09 ( -13.0%) ex-worst3    -4.73 halves  -26.79/  -6.30 | 60s mo  -13.47 (-5.28%)
+day 12-18                          fills  116 ev  20 cost   279.0 pnl    11.94 (   4.3%) ex-worst3    32.14 halves   11.14/   0.80 | 60s mo  -11.00 (-3.94%)
+day 12-19                          fills  179 ev  16 cost   429.0 pnl    14.90 (   3.5%) ex-worst3    38.11 halves   20.47/  -5.57 | 60s mo   -5.63 (-1.31%)
+day 12-20                          fills  327 ev  78 cost   722.9 pnl   -37.65 (  -5.2%) ex-worst3   -14.00 halves  -16.98/ -20.66 | 60s mo  -24.08 (-3.33%)
+day 12-21                          fills   95 ev  11 cost   220.6 pnl   -20.57 (  -9.3%) ex-worst3     2.03 halves   -9.68/ -10.89 | 60s mo   -2.85 (-1.29%)
+== fill vs prior print (how far below the last print we filled)
+at/above prior print               fills  411 ev 105 cost  1000.5 pnl    14.54 (   1.5%) ex-worst3    43.62 halves   -2.30/  16.84 | 60s mo  -22.67 (-2.27%)
+1c below                           fills  252 ev  92 cost   561.8 pnl   -41.11 (  -7.3%) ex-worst3   -17.61 halves  -16.01/ -25.11 | 60s mo  -11.93 (-2.12%)
+2-3c below                         fills  333 ev 103 cost   761.2 pnl   -34.07 (  -4.5%) ex-worst3    -4.20 halves    1.62/ -35.69 | 60s mo  -27.99 (-3.68%)
+>=4c below                         fills  238 ev  92 cost   527.5 pnl     3.71 (   0.7%) ex-worst3    29.46 halves  -17.76/  21.47 | 60s mo  -17.74 (-3.36%)
+first fill of market               fills  225 ev 168 cost   539.6 pnl    -2.46 (  -0.5%) ex-worst3    17.59 halves    2.46/  -4.92 | 60s mo  -14.14 (-2.62%)
+later fills                        fills 1012 ev 113 cost  2316.1 pnl   -54.23 (  -2.3%) ex-worst3   -12.44 halves  -20.19/ -34.05 | 60s mo  -66.96 (-2.89%)
+
+pair margin: positive pairs 87.22, over-1.00 pairs -26.85 (36 of 131 two-sided markets)
+second leg ever filled: 131/222 = 59%; wait median 10.3 min p75 20.9 p90 46.5
+
+##### sel.py
+
+period x type              mkts  ev fills    cost     pnl    roi%
+earlier spreads              20  18   113   265.4  -49.25   -18.6
+last30h moneyline            69  65   269   587.8  -34.83    -5.9
+last30h spreads              20  20    86   199.9  -14.85    -7.4
+last30h totals               27  23    67   155.8   -8.54    -5.5
+earlier totals               23  20   145   351.2   -6.22    -1.8
+earlier moneyline            63  56   557  1295.7   56.99     4.4
+
+sport, last 30h            mkts  ev fills    cost     pnl    roi%
+nhl                           8   4    13    29.5  -19.50   -66.1
+cbb                          15  13    30    73.7  -13.65   -18.5
+dota2                         2   2    23    54.2   -9.70   -17.9
+nfl                          11   5    26    59.2   -9.20   -15.5
+val                           7   6    46   106.2   -6.18    -5.8
+tur                           2   2    13    21.1   -4.51   -21.4
+lal                           2   2     9    22.6   -2.60   -11.5
+cs2                           8   8    35    75.6   -2.06    -2.7
+itf                           8   8    30    71.5   -1.50    -2.1
+bl2                           4   3    15    29.7    0.26     0.9
+cwbb                          6   6     8    17.4    7.65    44.1
+nba                          20   8   131   302.8   32.16    10.6
+
+sport, earlier             mkts  ev fills    cost     pnl    roi%
+nba                           6   6    56   128.5  -27.49   -21.4
+isp                           4   2    44    89.9  -23.44   -26.1
+ukr1                         10   4    69   156.4  -12.68    -8.1
+cfb                           2   1    27    69.8  -12.21   -17.5
+itf                           7   7    23    63.5   -7.47   -11.8
+dota2                         4   4    75   168.6   -7.42    -4.4
+cbb                          26  21   193   480.0   -2.10    -0.4
+nhl                           9   7    36    86.0    2.22     2.6
+atp                           6   6    46   106.4    3.56     3.3
+cwbb                          3   3    15    36.0    4.00    11.1
+cs2                           8   8   115   282.5   44.37    15.7
+egy1                         11   4    78   153.5   44.51    29.0
+
+market volume (final)      mkts  ev fills    cost     pnl    roi%
+vol<20k                     101  86   522  1195.1  -48.48    -4.1
+100k-1M                      43  36   249   579.5   -4.40    -0.8
+20-100k                      66  60   382   889.1   -2.82    -0.3
+>=1M                         12  11    84   192.0   -0.99    -0.5
+
+league tier x type         mkts  ev fills    cost     pnl    roi%
+major line                   67  52   324   779.5  -78.46   -10.1
+minor moneyline              88  79   569  1275.6   -3.60    -0.3
+minor line                   23  13    87   192.7   -0.40    -0.2
+major moneyline              44  42   257   607.9   25.76     4.2
+
+##### lock.py
+== lock classes (per opened, resolved market)
+locked: pair cost<=0.97, unmatched<=5 sh     mkts  24 (  11%) cost   260.6 pnl    10.36 roi    4.0% halves    3.38/   6.98 ex-worst3   15.96
+paired <=0.97 but unmatched >5 sh            mkts  35 (  16%) cost   875.9 pnl    92.68 roi   10.6% halves  -18.38/ 111.06 ex-worst3  117.14
+paired 0.97-1.00                             mkts  36 (  16%) cost   672.5 pnl   -23.63 roi   -3.5% halves   -9.68/ -13.94 ex-worst3   -3.46
+paired >1.00 (bought a loss)                 mkts  36 (  16%) cost   788.5 pnl   -64.64 roi   -8.2% halves  -17.72/ -46.93 ex-worst3  -19.09
+never paired (one leg only)                  mkts  91 (  41%) cost   258.2 pnl   -71.46 roi  -27.7% halves  -43.45/ -28.01 ex-worst3  -38.20
+== thin markets (Gamma final volume; not point-in-time)
+vol <20k                                     mkts 101 (  45%) cost  1195.1 pnl   -48.48 roi   -4.1% halves  -23.76/ -24.72 ex-worst3   -8.58
+   vol <20k moneyline                        mkts  45 (  20%) cost   611.8 pnl     2.84 roi    0.5% halves   14.78/ -11.93 ex-worst3   38.21
+   vol <20k lines                            mkts  56 (  25%) cost   583.3 pnl   -51.32 roi   -8.8% halves  -29.96/ -21.36 ex-worst3  -11.06
+vol 20k-100k                                 mkts  66 (  30%) cost   889.1 pnl    -2.82 roi   -0.3% halves  -33.78/  30.96 ex-worst3   17.32
+   vol 20k-100k moneyline                    mkts  48 (  22%) cost   733.2 pnl    18.27 roi    2.5% halves    5.69/  12.58 ex-worst3   32.75
+   vol 20k-100k lines                        mkts  18 (   8%) cost   155.9 pnl   -21.09 roi  -13.5% halves   -0.27/ -20.82 ex-worst3   -0.95
+vol >=100k                                   mkts  55 (  25%) cost   771.5 pnl    -5.39 roi   -0.7% halves  -35.65/  30.26 ex-worst3   24.71
+   vol >=100k moneyline                      mkts  39 (  18%) cost   538.5 pnl     1.06 roi    0.2% halves   -6.87/   7.93 ex-worst3   23.25
+   vol >=100k lines                          mkts  16 (   7%) cost   233.0 pnl    -6.45 roi   -2.8% halves    7.43/ -13.88 ex-worst3   13.63
+
+unmatched shares 2005.2511120000001 avg per market 9.032662666666667 markets with unmatched>10: 51 their resid -15.08
+
+##### lock classes on the proportional rule (unmatched <= 10% of the market's filled shares), production; see rn1-results.txt for RN1
