@@ -407,7 +407,8 @@ async function recoverPage(
 								paperUnreadable ||
 								(refusedAndUnreadable && !definitiveClientRefusal);
 							// A run counts one kind of refusal; a different answer restarts it.
-							const kind = outcome?.status ?? "none";
+							const kind =
+								deps.mode === "paper" ? (outcome?.status ?? "none") : "live";
 							const previous = unreadablePasses.get(passKey);
 							const seen = previous?.kind === kind ? previous : undefined;
 							const passes = counted ? (seen?.passes ?? 0) + 1 : 0;
