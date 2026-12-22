@@ -982,3 +982,74 @@ def test_recorder_on_or_off_gives_identical_receipts(tmp_path):
     assert any(r.get("fees_usdc", 0) > 0 for r in [off["fok"][1]])
     assert sum(1 for r in off["reads"] if r["status"] == "filled") >= 1
     assert len(table_rows(recorder._root, rec.TABLE_COMMANDS)) == 4
+
+
+def test_control_rows_stay_bounded_when_every_upload_fails(tmp_path, monkeypatch):
+    """N1: rows are carried across data drops, so they need their own ceiling.
+    A bad key (every upload fails) with a steady command stream must neither
+    grow the heap nor lose the loss: the oldest rows go, a gap says which."""
+    recorder = make_recorder(tmp_path, max_events=2_000, max_row_events=3_000, max_row_bytes=2_000_000)
+    feed, venue = make_venue(recorder)
+
+    def broken(job):
+        raise OSError("bad key")
+
+    async def scenario() -> None:
+        await recorder.start()
+        await touch(feed, venue)
+        monkeypatch.setattr(recorder, "_put", broken)
+        peak = 0
+        for flush in range(12):
+            for n in range(1_000):
+                recorder.command(
+                    command="place_maker",
+                    account_hash="h",
+                    received_ns=flush * 10_000 + n,
+                    result="accepted",
+                    http_status=200,
+                    client_order_id=f"c-{flush}-{n}",
+                    request={"pad": "x" * 200},
+                )
+            await recorder.flush()
+            status = recorder.status()
+            peak = max(peak, status["buffer_bytes"])
+        status = recorder.status()
+        assert status["upload_failures"] >= 12
+        assert peak <= 2_000_000 + 400_000  # the byte ceiling plus a flush's slack, never 12 MB+
+        assert status["buffer_depth"] <= 3_000 + 100
+        assert status["dropped_rows"]["paper_commands"] >= 8_000
+        monkeypatch.undo()
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    markers = table_rows(recorder._root, rec.TABLE_MARKERS)
+    gaps = [json.loads(m["detail"]) for m in markers if m["kind"] == "gap"]
+    rows_gaps = [g for g in gaps if g["cause"] == "recorder_rows_overflow"]
+    assert rows_gaps
+    assert sum(g["dropped_rows"]["paper_commands"] for g in rows_gaps) >= 8_000
+    assert all(set(g["dropped_rows"]) == {"feed_markers", "paper_commands", "paper_fills"} for g in rows_gaps)
+    assert all(g["from_seq"] <= g["to_seq"] for g in rows_gaps)
+    assert len(table_rows(recorder._root, rec.TABLE_COMMANDS)) <= 3_100  # the newest rows survived
+
+
+def test_a_rows_only_batch_that_cannot_be_built_is_visible(tmp_path, monkeypatch):
+    recorder = make_recorder(tmp_path)
+    feed, venue = make_venue(recorder)
+
+    def boom(*_a, **_k):
+        raise ValueError("schema broke")
+
+    async def scenario() -> None:
+        await recorder.start()  # boot_start is the only row: a rows-only batch
+        monkeypatch.setattr(rec, "_rows_table", boom)
+        await recorder.flush()
+        status = recorder.status()
+        assert status["prepare_failures"] == 1
+        monkeypatch.undo()
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    markers = table_rows(recorder._root, rec.TABLE_MARKERS)
+    gap = next(json.loads(m["detail"]) for m in markers if m["kind"] == "gap")
+    assert gap["cause"] == "recorder_prepare_failed" and "schema broke" in gap["error"]
+    assert "boot_start" in {m["kind"] for m in markers}  # carried, then written

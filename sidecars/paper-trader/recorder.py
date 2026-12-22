@@ -106,6 +106,10 @@ class RecorderConfig:
     close_poll_seconds: float = 300.0
     maintain_seconds: float = 30.0
     slice_rows: int = 10_000
+    # Markers, commands and fills are carried across a data drop, so they get
+    # their own ceiling: whichever of the two is hit first.
+    max_row_events: int = 20_000
+    max_row_bytes: int = 8_000_000
     write_timeout_seconds: float = 120.0
 
     def protocol_and_root(self) -> tuple[str, str]:
@@ -321,6 +325,8 @@ class Recorder:
         self._bytes_today = 0
         self._cap_logged_day = ""
         self._upload_failures = 0
+        self._prepare_failures = 0
+        self._dropped_rows: dict[str, int] = {TABLE_MARKERS: 0, TABLE_COMMANDS: 0, TABLE_FILLS: 0}
         self._dropped_events = 0
         self._total_events = 0
         self._total_bytes = 0
@@ -667,6 +673,8 @@ class Recorder:
         batch.bytes += nbytes
         batch.touch(ts)
         self._after_add(1, nbytes)
+        if not self._dropping:
+            self._enforce_rows()
 
     def _after_add(self, events: int, nbytes: int) -> None:
         cfg = self.config
@@ -703,10 +711,13 @@ class Recorder:
             if len(rows) > 1:
                 rows.sort(key=lambda r: r["seq"])
 
-    def _lose(self, cause: str, events: int, nbytes: int, victims: list[_Batch], **extra: Any) -> None:
+    def _lose(
+        self, cause: str, events: int, nbytes: int, victims: list[_Batch], *, force: bool = False, **extra: Any
+    ) -> None:
         """Account for lost market data and write the gap marker that names
-        the tokens (GAP_IS_RECORDED)."""
-        if events <= 0:
+        the tokens (GAP_IS_RECORDED). `force` writes it even when no market
+        data was lost (a rows-only batch that could not be built)."""
+        if events <= 0 and not force:
             return
         instruments = sorted({str(i) for v in victims for i in v.iids})
         first = min((v.first_ns for v in victims if v.first_ns), default=0)
@@ -739,6 +750,89 @@ class Recorder:
         finally:
             self._dropping = False
 
+    def _row_load(self) -> tuple[int, int]:
+        """Rows still waiting for an upload, across every batch."""
+        events = nbytes = 0
+        for batch in (*self._pending, self._open):
+            done = {j.rows for j in (batch.jobs or []) if j.rows and j.done}
+            for name, rows in batch.rows.items():
+                if rows and name not in done:
+                    events += len(rows)
+                    nbytes += len(rows) * _ROW_BYTES[name]
+        return events, nbytes
+
+    def _enforce_rows(self) -> None:
+        """The control rows (markers, commands, fills) survive a data drop, so
+        they need a ceiling of their own (BOUNDED): past it the oldest rows go,
+        and a `gap` marker says which kinds were lost and how many. A failing
+        upload can therefore never grow the heap through them."""
+        cfg = self.config
+        if cfg is None:
+            return
+        events, nbytes = self._row_load()
+        if events <= cfg.max_row_events and nbytes <= cfg.max_row_bytes:
+            return
+        lost = {name: 0 for name in _ROW_BYTES}
+        salvage: list[dict[str, Any]] = []
+        first_seq = last_seq = 0
+        for batch in [*(b for b in self._pending if not b.inflight), self._open]:
+            if events <= cfg.max_row_events and nbytes <= cfg.max_row_bytes:
+                break
+            done = {j.rows for j in (batch.jobs or []) if j.rows and j.done}
+            for name, rows in batch.rows.items():
+                if not rows or name in done:
+                    continue
+                salvage += [r for r in rows if name == TABLE_MARKERS and r["kind"] == "gap"]
+                seqs = [r["seq"] for r in rows]
+                first_seq = min(first_seq or seqs[0], seqs[0])
+                last_seq = max(last_seq, seqs[-1])
+                lost[name] += len(rows)
+                events -= len(rows)
+                nbytes -= len(rows) * _ROW_BYTES[name]
+                batch.events -= len(rows)
+                batch.bytes -= len(rows) * _ROW_BYTES[name]
+                self._buffer_events -= len(rows)
+                self._buffer_bytes -= len(rows) * _ROW_BYTES[name]
+                rows.clear()
+                if batch.jobs:
+                    batch.jobs = [j for j in batch.jobs if j.rows != name]
+            if batch is not self._open and batch.events <= 0:
+                self._pending.remove(batch)
+        total = sum(lost.values())
+        if total == 0:
+            return
+        for name, n in lost.items():
+            self._dropped_rows[name] += n
+        # An earlier gap marker is the record of an earlier loss: keep the
+        # newest of them, a few bytes each.
+        for row in sorted(salvage, key=lambda r: r["seq"])[-100:]:
+            self._open.rows[TABLE_MARKERS].append(row)
+            self._open.events += 1
+            self._open.bytes += BYTES_MARKER
+            self._buffer_events += 1
+            self._buffer_bytes += BYTES_MARKER
+        self._sort_open_rows()
+        log.error(
+            "recorder control rows over their ceiling, oldest rows dropped",
+            extra={
+                "event": EVENT_RECORDER_OVERFLOW,
+                "cause": "recorder_rows_overflow",
+                "dropped_rows": lost,
+                "buffer_depth": self._buffer_events,
+            },
+        )
+        self._dropping = True
+        try:
+            self.marker(
+                "gap",
+                cause="recorder_rows_overflow",
+                dropped_rows={"feed_markers": lost[TABLE_MARKERS], "paper_commands": lost[TABLE_COMMANDS], "paper_fills": lost[TABLE_FILLS]},
+                from_seq=first_seq,
+                to_seq=last_seq,
+            )
+        finally:
+            self._dropping = False
+
     def _enforce_cap(self) -> None:
         """Past the cap, drop the oldest batch's market data and record the
         loss as a gap (BOUNDED, GAP_IS_RECORDED). Markers, commands and fills
@@ -761,6 +855,7 @@ class Recorder:
             victims.append(victim)
         self._sort_open_rows()
         self._lose("recorder_buffer_overflow", events, nbytes, victims)
+        self._enforce_rows()
 
     # ── flush ───────────────────────────────────────────────────────────────
 
@@ -854,13 +949,16 @@ class Recorder:
                             batch.jobs = await self._prepare(batch)
                         except Exception as exc:  # noqa: BLE001 - a batch that cannot be built is lost, not retried
                             self._pending.popleft()
+                            self._prepare_failures += 1
                             events, nbytes = self._discard(batch)
                             self._sort_open_rows()
+                            self._enforce_rows()
                             self._lose(
                                 "recorder_prepare_failed",
                                 events,
                                 nbytes,
                                 [batch],
+                                force=True,
                                 error=f"{type(exc).__name__}: {exc}"[:200],
                             )
                             continue
@@ -956,6 +1054,8 @@ class Recorder:
             **self._fields(self._wall() - self._last_flush),
             "buffer_bytes": self._buffer_bytes,
             "dropped_events": self._dropped_events,
+            "dropped_rows": dict(self._dropped_rows),
+            "prepare_failures": self._prepare_failures,
             "markets_held": len(self._holds),
             "total_events": self._total_events,
             "total_bytes": self._total_bytes,
