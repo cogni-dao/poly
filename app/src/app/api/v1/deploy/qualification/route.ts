@@ -19,6 +19,10 @@ import { getCurrentTraceId, withRootSpan } from "@/bootstrap/otel";
 import { qualificationOperation } from "@/contracts/deploy.qualification.v1.contract";
 import { QualificationError } from "@/features/deploy-qualification/challenge";
 import {
+	classifyQualificationFailure,
+	QUALIFICATION_FAILED,
+} from "@/features/deploy-qualification/failure-code";
+import {
 	createRequestContext,
 	httpRequestDurationMs,
 	httpRequestsTotal,
@@ -27,7 +31,6 @@ import {
 	makeLogger,
 	statusBucket,
 } from "@/shared/observability";
-import { isDbCapacityError } from "@/shared/observability/db-capacity-error";
 
 // Only fixed labels and allowlisted SQLSTATEs may leave the failure boundary.
 function failureDiagnostics(error: unknown): {
@@ -38,7 +41,7 @@ function failureDiagnostics(error: unknown): {
 } {
 	try {
 		const known = error instanceof QualificationError;
-		let code = "qualification_failed";
+		let code = QUALIFICATION_FAILED;
 		let status = 503;
 		if (known) {
 			const codeDescriptor = Object.getOwnPropertyDescriptor(error, "code");
@@ -58,8 +61,9 @@ function failureDiagnostics(error: unknown): {
 			code = codeDescriptor.value;
 			status = statusDescriptor.value;
 		}
-		const capacity = !known && isDbCapacityError(error);
-		if (capacity) code = "qualification_db_budget_exhausted";
+		// bug.5298: an unclassified failure names its dependency class, not one generic code.
+		if (!known) code = classifyQualificationFailure(error);
+		const capacity = code === "qualification_db_budget_exhausted";
 		let errorClass = "unknown";
 		if (known) errorClass = "qualification_error";
 		else if (capacity) errorClass = "db_capacity_error";
@@ -94,7 +98,7 @@ function failureDiagnostics(error: unknown): {
 		}
 		return { code, status, errorClass, ...(dbCode ? { dbCode } : {}) };
 	} catch {
-		return { code: "qualification_failed", status: 503, errorClass: "unknown" };
+		return { code: QUALIFICATION_FAILED, status: 503, errorClass: "unknown" };
 	}
 }
 

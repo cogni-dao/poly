@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
+import { classifyReachFailure } from "@/features/deploy-qualification/failure-code";
+
 /** Native configured HTTP resource. Feature code owns wire parsing and observation policy. */
 export function createPaperCompanionTransport(
 	binding: string,
@@ -21,10 +23,17 @@ export function createPaperCompanionTransport(
 					observationSignal.throwIfAborted();
 					if (deadlineAt !== undefined && Date.now() >= deadlineAt)
 						throw timeoutError();
-					return fetch(url, {
-						redirect: "error",
-						cache: "no-store",
-						signal: observationSignal,
+					return Promise.resolve(
+						fetch(url, {
+							redirect: "error",
+							cache: "no-store",
+							signal: observationSignal,
+						}),
+					).catch((error: unknown) => {
+						throw classifyReachFailure(
+							error,
+							"qualification_companion_unreachable",
+						);
 					});
 				},
 			};
