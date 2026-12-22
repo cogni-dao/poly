@@ -9,6 +9,10 @@ import { and, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { getContainer } from "@/bootstrap/container";
 import { createPaperCompanionTransport } from "@/bootstrap/qualification-companion";
 import { QualificationError } from "@/features/deploy-qualification/challenge";
+import {
+	classifyDbConnectFailure,
+	classifyReachFailure,
+} from "@/features/deploy-qualification/failure-code";
 import { assertQualificationFixture } from "@/features/deploy-qualification/fixture-access";
 import type { QualificationFixture } from "@/features/deploy-qualification/fixtures";
 import {
@@ -116,13 +120,14 @@ export function resolveQualificationDependencies(
 			} catch (error) {
 				// Only a refusal before the body ran (connection establishment) is
 				// retried; the single owned backend can't be refused once established.
+				if (entered) throw error;
 				if (
-					entered ||
 					!isDbCapacityError(error) ||
 					Date.now() + CAPACITY_RETRY_DELAY_MS >=
 						deadlineAt - CAPACITY_RETRY_RESERVE_MS
 				)
-					throw error;
+					// bug.5298: a connect failure here names the database in the timeline.
+					throw classifyDbConnectFailure(error);
 				await pause(CAPACITY_RETRY_DELAY_MS, signal);
 			}
 		}
@@ -190,7 +195,12 @@ export function resolveQualificationDependencies(
 					requestSignal.throwIfAborted();
 					if (Date.now() >= deadlineAt)
 						throw new QualificationError("qualification_timeout");
-					return fetch(url, init);
+					return Promise.resolve(fetch(url, init)).catch((error: unknown) => {
+						throw classifyReachFailure(
+							error,
+							"qualification_discovery_unreachable",
+						);
+					});
 				},
 			}).listMarkets({ activeOnly: true, limit: 20 });
 		}),
