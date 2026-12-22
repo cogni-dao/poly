@@ -19,6 +19,9 @@
  *   - LEDGER_INSERT_IS_NOTED_BY_THE_LEDGER: the tenant ledger notes its pending-insert
  *     duration against the intent object it was given (INSERT_BEFORE_PLACE). A caller
  *     that places a different object, or writes the row itself, logs `null`.
+ *   - LEDGER_READ_AGE_IS_NOTED_BY_THE_CALLER (bug.5301): a quote session notes the age
+ *     of the account read its plan used against the client order id; any other caller
+ *     logs `null`.
  *   - ONE_PER_PROCESS (bug.5066): the side channel lives in the process registry.
  * Side-effects: a short unref'd interval timer per placement (the lag probe).
  * Links: work/items/bug.5129, src/shared/observability/placement-stage.ts
@@ -54,6 +57,45 @@ export function ledgerInsertMsFor(intent: object): number | null {
   return ledgerInsertMsByIntent.get(intent) ?? null;
 }
 
+// bug.5301: keyed by client order id, not by intent object. The maker's
+// controlRuntime.place hands the executor a copy of the intent, so an
+// object-keyed note never reaches the place_timing line (the older
+// ledger_insert_ms is lost the same way on that path).
+const LEDGER_READ_AGE_NOTES_MAX = 512;
+const ledgerReadAgeMsByOrder = processSingleton(
+  "poly.trading.place-timing.ledger-read-age-ms",
+  () => new Map<string, number>(),
+  { persistent: true }
+);
+
+/**
+ * Record the age of the ledger read the plan used (bug.5301): now minus the start
+ * of the account read that landed, so it includes any wait behind the read gate.
+ * The note is read once, by the place_timing line of the same client order id; a
+ * placement that never reaches the executor leaves one entry, and the oldest goes
+ * first past LEDGER_READ_AGE_NOTES_MAX.
+ */
+export function noteLedgerReadAgeMs(
+  intent: { client_order_id: string },
+  ms: number
+): void {
+  if (!(Number.isFinite(ms) && ms >= 0)) return;
+  ledgerReadAgeMsByOrder.set(intent.client_order_id, ms);
+  if (ledgerReadAgeMsByOrder.size > LEDGER_READ_AGE_NOTES_MAX) {
+    const oldest = ledgerReadAgeMsByOrder.keys().next().value;
+    if (oldest !== undefined) ledgerReadAgeMsByOrder.delete(oldest);
+  }
+}
+
+/** The noted read age for this client order id, once (null: no plan noted it). */
+export function ledgerReadAgeMsFor(intent: {
+  client_order_id: string;
+}): number | null {
+  const ms = ledgerReadAgeMsByOrder.get(intent.client_order_id);
+  ledgerReadAgeMsByOrder.delete(intent.client_order_id);
+  return ms ?? null;
+}
+
 /**
  * Start a lag probe: an interval timer that records how late it fires. Its max over
  * the placement is the worst event-loop stall the placement sat through. `stop()`
@@ -85,7 +127,7 @@ const nullable = (value: number | undefined): number | null =>
 
 /** Fields of the `poly.trade.executor.place_timing` line. */
 export function placeTimingFields(input: {
-  intent: object;
+  intent: { client_order_id: string };
   stage: PlaceStageTimings;
   startedAtMs: number;
   endedAtMs: number;
@@ -111,6 +153,7 @@ export function placeTimingFields(input: {
     collateral_ms: nullable(stage.collateral_ms),
     venue_ms: nullable(stage.venue_ms),
     ledger_insert_ms: ledgerInsertMsFor(input.intent),
+    ledger_read_age_ms: ledgerReadAgeMsFor(input.intent),
     event_loop_lag_max_ms: nullable(input.eventLoopLagMaxMs),
     executor_total_ms: Math.max(0, input.endedAtMs - input.startedAtMs),
   };

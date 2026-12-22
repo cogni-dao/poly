@@ -137,6 +137,7 @@ import {
 	type OrderLedgerAlgorithmLineage,
 	type TenantContext,
 } from "./order-ledger.types";
+import { noteLedgerReadAgeMs } from "./place-timing";
 
 function formatCancelTimingOutcome(outcome: CancelOrderOutcome | null): string {
 	if (!outcome) return "error";
@@ -2411,6 +2412,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					: {}),
 			},
 		};
+		// bug.5301: the place_timing line reads the age of the account read this plan used.
+		noteLedgerReadAgeMs(intent, nowMs - landedReadStartedAtMs);
 		// QUOTE_PENDING_ON_THE_TRADING_POOL — one INSERT, this session's tenant
 		// and mode; the evaluation's row and snapshot already committed.
 		const insertStartMs = deps.now();

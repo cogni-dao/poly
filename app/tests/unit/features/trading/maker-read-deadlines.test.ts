@@ -390,7 +390,7 @@ describe("session read statements and the gate minute line (bug.5264)", () => {
     expect(timed.error).toMatchObject({ message: "maker_ledger_read_timeout" });
     expect(lines[0]).toMatchObject({
       op: "risk_exposure_since",
-      ahead_op: "account_read",
+      ahead_op: "account_batch",
       ahead_ms: 2_500,
       ahead_count: 1,
     });
@@ -445,10 +445,37 @@ describe("session read statements and the gate minute line (bug.5264)", () => {
       window_start: "1970-01-01T00:00:00.000Z",
       width: 1,
       ops: {
-        find_open_rows: { statements: 1, members: 2, scopes: 1 },
-        account_read: { statements: 1, members: 1 },
+        account_batch: { statements: 2, members: 2 },
       },
     });
+  });
+
+  it("counts a joined statement's members, its largest batch and each member's wait (bug.5301)", async () => {
+    const minutes: MakerReadMinuteSummary[] = [];
+    const gate = createMakerReadGate(1, { onMinute: (summary) => minutes.push(summary) });
+    void gate.run("session", { op: "other" }, sleep(300));
+    // Three requests queued at 0, 100 and 200 ms behind one slot holder: one statement, admitted at 300 ms.
+    const queuedAt = [0, 100, 200];
+    void gate.run(
+      "session",
+      { op: "account_batch", units: () => queuedAt.length, memberEnqueuedAt: () => queuedAt },
+      sleep(50)
+    );
+    await vi.advanceTimersByTimeAsync(400);
+    vi.setSystemTime(61_000);
+    const last = gate.run("session", { op: "other" }, sleep(1));
+    await vi.advanceTimersByTimeAsync(5);
+    await last;
+    expect(minutes[0]?.ops.account_batch).toMatchObject({
+      statements: 1,
+      members: 3,
+      members_total: 3,
+      max_batch: 3,
+      member_wait_ms_p50: 200,
+      member_wait_ms_p95: 300,
+    });
+    // A plain read is one member whose wait is its statement's wait.
+    expect(minutes[0]?.ops.other).toMatchObject({ max_batch: 1, member_wait_ms_p95: 0 });
   });
 
   it("counts both slot holders at width 2, the slot-freeing op first on equal hold", async () => {

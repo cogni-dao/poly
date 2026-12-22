@@ -427,6 +427,250 @@ function makerReadTimeoutError(): Error & { code: string } {
 	});
 }
 
+/**
+ * The grouped exposure read's expressions, shared by the one-market read and
+ * the joined account read (bug.5301), so the two cannot drift.
+ */
+function exposureExpressions() {
+	const executedUsdc = sql<string>`COALESCE(SUM(CASE
+      WHEN NOT (${notPositionTerminal}) THEN 0
+      WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+        THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
+      ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
+    END), 0)`;
+	const executedShares = sql<string>`COALESCE(SUM(CASE WHEN ${notPositionTerminal} THEN COALESCE(${polyCopyTradeFills.shares}, 0) ELSE 0 END), 0)`;
+	const openOrders = sql<string>`COUNT(*) FILTER (WHERE ${unresolvedOrder})`;
+	// Equal receipts can update updated_at. Only legacy fills need that upper bound.
+	const lastIncrease = sql<string | null>`MAX(CASE
+ WHEN ${polyCopyTradeFills.attributes}->>'last_fill_increase_ms' ~ '^[0-9]{1,15}$'
+ THEN (${polyCopyTradeFills.attributes}->>'last_fill_increase_ms')::bigint
+ ELSE ceil(extract(epoch from ${polyCopyTradeFills.updatedAt})*1000)
+ END) FILTER (WHERE ${notPositionTerminal} AND ${polyCopyTradeFills.shares}>0)`;
+	const tokenId = sql<
+		string | null
+	>`${polyCopyTradeFills.attributes}->>'token_id'`;
+	// bug.5273: one lot per executed order row, same filter and cost expression as
+	// the group sums above, so the lots add up to the row. Bounded by the orders
+	// of one tenant in one market.
+	const lotAt = sql`(CASE
+ WHEN ${polyCopyTradeFills.attributes}->>'last_fill_increase_ms' ~ '^[0-9]{1,15}$'
+ THEN (${polyCopyTradeFills.attributes}->>'last_fill_increase_ms')::bigint
+ ELSE ceil(extract(epoch from ${polyCopyTradeFills.updatedAt})*1000)::bigint
+ END)`;
+	const lotUsdc = sql`(CASE
+      WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+        THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
+      ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
+    END)`;
+	const lots = sql<Array<{
+		s: string;
+		u: string;
+		a: string;
+		c: string;
+	}> | null>`jsonb_agg(jsonb_build_object('s', ${polyCopyTradeFills.shares}::text, 'u', ${lotUsdc}::text, 'a', ${lotAt}::text, 'c', ${polyCopyTradeFills.clientOrderId}) ORDER BY ${lotAt}, ${polyCopyTradeFills.clientOrderId}) FILTER (WHERE ${notPositionTerminal} AND ${polyCopyTradeFills.shares} > 0)`;
+	return {
+		executedUsdc,
+		executedShares,
+		openOrders,
+		lastIncrease,
+		tokenId,
+		lots,
+	};
+}
+
+type ExposureGroupRow = {
+	targetId: string;
+	algorithmId: string | null;
+	tokenId: string | null;
+	executedShares: string;
+	executedUsdc: string;
+	openOrders: string;
+	lastIncrease: string | null;
+	lots?: Array<{ s: string; u: string; a: string; c: string }> | null;
+};
+
+function exposureRowOf(row: ExposureGroupRow): MarketExposureRow {
+	return {
+		target_id: row.targetId,
+		algorithm_id: row.algorithmId,
+		token_id: row.tokenId,
+		executed_shares: Number(row.executedShares),
+		executed_usdc: Number(row.executedUsdc),
+		open_orders: Number(row.openOrders),
+		...(row.lastIncrease !== null
+			? { last_fill_increase_ms: Number(row.lastIncrease) }
+			: {}),
+		...(row.lots !== undefined && row.lots !== null && row.lots.length > 0
+			? {
+					lots: row.lots.map((lot) => ({
+						shares: Number(lot.s),
+						costUsdc: Number(lot.u),
+						atMs: Number(lot.a),
+						clientOrderId: lot.c,
+					})),
+				}
+			: {}),
+	};
+}
+
+type OpenRowRaw = {
+	clientOrderId: string;
+	fillId: string;
+	orderId: string | null;
+	status: string;
+	billingAccountId: string;
+	targetId: string;
+	marketId: string;
+	createdAt: Date;
+	mode: string;
+	quoteLevel: string | null;
+	sizeUsdc: string | null;
+	placementMeta: unknown;
+	limitPrice: string | null;
+	tokenId: string | null;
+};
+
+function openOrderRowOf(r: OpenRowRaw): OpenOrderRow {
+	return {
+		...(r.quoteLevel ? { quote_level: Number(r.quoteLevel) } : {}),
+		...(r.sizeUsdc ? { size_usdc: Number(r.sizeUsdc) } : {}),
+		placement_meta: r.placementMeta,
+		client_order_id: r.clientOrderId,
+		fill_id: r.fillId,
+		order_id: r.orderId,
+		status: r.status as LedgerRow["status"],
+		billing_account_id: r.billingAccountId,
+		target_id: r.targetId,
+		market_id: r.marketId,
+		token_id: r.tokenId,
+		created_at: r.createdAt,
+		mode: r.mode as LedgerRow["mode"],
+		limit_price: parseLimitPrice(r.limitPrice),
+	};
+}
+
+/**
+ * bug.5301 ONE_ACCOUNT_READ — one account's queued maker reads as one
+ * statement. Every branch selects the same text columns, so the exposure
+ * groups and the open rows of any number of markets share one result set:
+ * `k` is 'e' (exposure group) or 'o' (open row), `mk` market, `tg` target,
+ * `tk` token; `a1..a10` carry the rest of each shape, NULL where it has none.
+ */
+interface AccountReadRow {
+	k: string | null;
+	mk: string | null;
+	tg: string | null;
+	tk: string | null;
+	a: Array<string | null>;
+}
+
+type AccountReadWant =
+	| { kind: "exposure"; marketId: string; withLots: boolean }
+	| {
+			kind: "open";
+			targetId: string;
+			marketId: string;
+			tokenIds: readonly string[];
+	  };
+
+const nullText = sql<string | null>`NULL::text`;
+
+function accountReadStatement(
+	db: PostgresJsDatabase<Record<string, unknown>>,
+	billingAccountId: string,
+	wants: readonly AccountReadWant[],
+): Promise<AccountReadRow[]> {
+	const f = polyCopyTradeFills;
+	const exposureWants = wants.filter((w) => w.kind === "exposure");
+	// One statement carries lots when any member asks; the others drop them.
+	const withLots = exposureWants.some((w) => w.withLots);
+	const openWants = wants.filter((w) => w.kind === "open");
+	const tokenId = sql<string | null>`${f.attributes}->>'token_id'`;
+	const exposure = () => {
+		const e = exposureExpressions();
+		return db
+			.select({
+				k: sql<string | null>`'e'::text`,
+				mk: sql<string | null>`${f.marketId}::text`,
+				tg: sql<string | null>`${f.targetId}::text`,
+				tk: sql<string | null>`${tokenId}::text`,
+				a1: sql<string | null>`${f.algorithmId}::text`,
+				a2: sql<string | null>`${e.executedShares}::text`,
+				a3: sql<string | null>`${e.executedUsdc}::text`,
+				a4: sql<string | null>`${e.openOrders}::text`,
+				a5: sql<string | null>`${e.lastIncrease}::text`,
+				a6: withLots ? sql<string | null>`${e.lots}::text` : nullText,
+				a7: nullText,
+				a8: nullText,
+				a9: nullText,
+				a10: nullText,
+			})
+			.from(f)
+			.where(
+				and(
+					eq(f.billingAccountId, billingAccountId),
+					inArray(f.marketId, [
+						...new Set(exposureWants.map((w) => w.marketId)),
+					]),
+					sql`(${notPositionTerminal} OR ${unresolvedOrder})`,
+				),
+			)
+			.groupBy(f.marketId, f.targetId, f.algorithmId, tokenId)
+			.having(sql`${e.executedShares} > 0 OR ${e.openOrders} > 0`);
+	};
+	const open = () =>
+		db
+			.select({
+				k: sql<string | null>`'o'::text`,
+				mk: sql<string | null>`${f.marketId}::text`,
+				tg: sql<string | null>`${f.targetId}::text`,
+				tk: sql<string | null>`${tokenId}::text`,
+				a1: sql<string | null>`${f.clientOrderId}::text`,
+				a2: sql<string | null>`${f.fillId}::text`,
+				a3: sql<string | null>`${f.orderId}::text`,
+				a4: sql<string | null>`${f.status}::text`,
+				a5: sql<
+					string | null
+				>`floor(extract(epoch from ${f.createdAt}) * 1000)::bigint::text`,
+				a6: sql<string | null>`${f.mode}::text`,
+				a7: sql<string | null>`${f.attributes}->>'quote_level'`,
+				a8: sql<string | null>`${f.attributes}->>'size_usdc'`,
+				a9: sql<string | null>`(${f.attributes}->'placement_meta')::text`,
+				a10: sql<string | null>`${f.attributes}->>'limit_price'`,
+			})
+			.from(f)
+			.where(
+				and(
+					eq(f.billingAccountId, billingAccountId),
+					eq(f.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID),
+					or(
+						...openWants.map((w) =>
+							and(eq(f.targetId, w.targetId), eq(f.marketId, w.marketId)),
+						),
+					),
+					inArray(tokenId, [
+						...new Set(openWants.flatMap((w) => [...w.tokenIds])),
+					]),
+					restingOrder,
+				),
+			);
+	const query =
+		exposureWants.length === 0
+			? open()
+			: openWants.length === 0
+				? exposure()
+				: exposure().unionAll(open());
+	return query.then((rows) =>
+		rows.map((r) => ({
+			k: r.k,
+			mk: r.mk,
+			tg: r.tg,
+			tk: r.tk,
+			a: [r.a1, r.a2, r.a3, r.a4, r.a5, r.a6, r.a7, r.a8, r.a9, r.a10],
+		})),
+	);
+}
+
 export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 	if (!deps.readDb) {
 		throw new Error("order_ledger_read_db_required");
@@ -568,6 +812,92 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					return fn(tx);
 				}),
 			),
+		);
+
+	// bug.5301 ONE_ACCOUNT_READ: maker reads of one account that queue behind the
+	// gate join one statement, which runs when a slot frees. The batch closes at
+	// admission; an idle gate admits a request alone, so statements then equal
+	// requests. Each member gets back only its own rows and records its own wait
+	// and exec (`marks.held()` at admission).
+	interface AccountReadMember {
+		readonly want: AccountReadWant;
+		readonly enqueuedAt: number;
+		readonly marks: DbTimingMarks;
+		deliver(rows: readonly AccountReadRow[]): void;
+		fail(err: unknown): void;
+	}
+	const queuedAccountReads = new Map<string, AccountReadMember[]>();
+	const joinAccountRead = <T>(
+		billingAccountId: string,
+		want: AccountReadWant,
+		pick: (rows: readonly AccountReadRow[]) => T,
+	): Promise<T> =>
+		timeDbOnPool(
+			"service_read",
+			(marks) =>
+				new Promise<T>((resolve, reject) => {
+					const member: AccountReadMember = {
+						want,
+						enqueuedAt: Date.now(),
+						marks,
+						deliver: (rows) => resolve(pick(rows)),
+						fail: reject,
+					};
+					const key = billingAccountId;
+					const joined = queuedAccountReads.get(key);
+					if (joined) {
+						joined.push(member);
+						return;
+					}
+					const members = [member];
+					queuedAccountReads.set(key, members);
+					gate
+						.run(
+							"session",
+							{
+								op: "account_batch",
+								scope: billingAccountId,
+								units: () => members.length,
+								memberEnqueuedAt: () => members.map((m) => m.enqueuedAt),
+							},
+							async () => {
+								queuedAccountReads.delete(key);
+								for (const m of members) m.marks.held();
+								let rows: AccountReadRow[];
+								try {
+									rows = await accountReadStatement(
+										deps.readDb,
+										billingAccountId,
+										members.map((m) => m.want),
+									);
+								} catch (err) {
+									// Reject first: a throwing logger must never leave a member waiting.
+									for (const m of members) m.fail(err);
+									log.warn(
+										{
+											event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
+											errorCode: "account_read_batch_fail_closed",
+											billing_account_id: billingAccountId,
+											members: members.length,
+											...safeErrorDimensions(err),
+										},
+										"order-ledger account read failed; every joined request fails and asks again",
+									);
+									throw err;
+								}
+								for (const m of members) {
+									try {
+										m.deliver(rows);
+									} catch (err) {
+										m.fail(err);
+									}
+								}
+							},
+						)
+						.catch(() => {
+							// Every member already failed inside the task.
+						});
+				}),
 		);
 
 	// bug.5281 — the guard statement's plan, once per ledger (the container
@@ -1307,52 +1637,15 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		marketId: string,
 		withLots = false,
 	): Promise<MarketExposureRow[]> {
-		const executedUsdc = sql<string>`COALESCE(SUM(CASE
-      WHEN NOT (${notPositionTerminal}) THEN 0
-      WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
-        THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
-      ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
-    END), 0)`;
-		const executedShares = sql<string>`COALESCE(SUM(CASE WHEN ${notPositionTerminal} THEN COALESCE(${polyCopyTradeFills.shares}, 0) ELSE 0 END), 0)`;
-		const openOrders = sql<string>`COUNT(*) FILTER (WHERE ${unresolvedOrder})`;
-		// Equal receipts can update updated_at. Only legacy fills need that upper bound.
-		const lastIncrease = sql<string | null>`MAX(CASE
- WHEN ${polyCopyTradeFills.attributes}->>'last_fill_increase_ms' ~ '^[0-9]{1,15}$'
- THEN (${polyCopyTradeFills.attributes}->>'last_fill_increase_ms')::bigint
- ELSE ceil(extract(epoch from ${polyCopyTradeFills.updatedAt})*1000)
- END) FILTER (WHERE ${notPositionTerminal} AND ${polyCopyTradeFills.shares}>0)`;
-		const tokenId = sql<
-			string | null
-		>`${polyCopyTradeFills.attributes}->>'token_id'`;
-		// bug.5273: one lot per executed order row, same filter and cost expression as
-		// the group sums above, so the lots add up to the row. Bounded by the orders
-		// of one tenant in one market.
-		const lotAt = sql`(CASE
- WHEN ${polyCopyTradeFills.attributes}->>'last_fill_increase_ms' ~ '^[0-9]{1,15}$'
- THEN (${polyCopyTradeFills.attributes}->>'last_fill_increase_ms')::bigint
- ELSE ceil(extract(epoch from ${polyCopyTradeFills.updatedAt})*1000)::bigint
- END)`;
-		const lotUsdc = sql`(CASE
-      WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
-        THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
-      ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
-    END)`;
-		const lots = sql<Array<{
-			s: string;
-			u: string;
-			a: string;
-			c: string;
-		}> | null>`jsonb_agg(jsonb_build_object('s', ${polyCopyTradeFills.shares}::text, 'u', ${lotUsdc}::text, 'a', ${lotAt}::text, 'c', ${polyCopyTradeFills.clientOrderId}) ORDER BY ${lotAt}, ${polyCopyTradeFills.clientOrderId}) FILTER (WHERE ${notPositionTerminal} AND ${polyCopyTradeFills.shares} > 0)`;
-		const rows: Array<{
-			targetId: string;
-			algorithmId: string | null;
-			tokenId: string | null;
-			executedShares: string;
-			executedUsdc: string;
-			openOrders: string;
-			lastIncrease: string | null;
-			lots?: Array<{ s: string; u: string; a: string; c: string }> | null;
-		}> = await db
+		const {
+			executedUsdc,
+			executedShares,
+			openOrders,
+			lastIncrease,
+			tokenId,
+			lots,
+		} = exposureExpressions();
+		const rows: ExposureGroupRow[] = await db
 			.select({
 				targetId: polyCopyTradeFills.targetId,
 				algorithmId: polyCopyTradeFills.algorithmId,
@@ -1379,27 +1672,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				tokenId,
 			)
 			.having(sql`${executedShares} > 0 OR ${openOrders} > 0`);
-		return rows.map((row) => ({
-			target_id: row.targetId,
-			algorithm_id: row.algorithmId,
-			token_id: row.tokenId,
-			executed_shares: Number(row.executedShares),
-			executed_usdc: Number(row.executedUsdc),
-			open_orders: Number(row.openOrders),
-			...(row.lastIncrease !== null
-				? { last_fill_increase_ms: Number(row.lastIncrease) }
-				: {}),
-			...(row.lots !== undefined && row.lots !== null && row.lots.length > 0
-				? {
-						lots: row.lots.map((lot) => ({
-							shares: Number(lot.s),
-							costUsdc: Number(lot.u),
-							atMs: Number(lot.a),
-							clientOrderId: lot.c,
-						})),
-					}
-				: {}),
-		}));
+		return rows.map(exposureRowOf);
 	}
 
 	/**
@@ -1489,6 +1762,40 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		return { night, total };
 	}
 
+	function logOpenLookupCompleted(
+		args: {
+			billing_account_id: string;
+			target_id: string;
+			market_id: string;
+			token_id?: string;
+			token_ids?: readonly string[];
+		},
+		rows: readonly OpenRowRaw[],
+	): void {
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_ORDER_TOKEN_SCOPE,
+				phase: "ledger_lookup_completed",
+				billing_account_id: args.billing_account_id,
+				target_id: args.target_id,
+				market_id: args.market_id,
+				token_scope:
+					args.token_id === undefined && args.token_ids === undefined
+						? "market_safety_cleanup"
+						: "exact_token",
+				...(args.token_ids !== undefined
+					? {
+							requested_token_ids: args.token_ids.map((tokenId) =>
+								diagnosticTokenId(tokenId),
+							),
+						}
+					: { requested_token_id: diagnosticTokenId(args.token_id) }),
+				...summarizeOrderTokens(rows, (row) => row.tokenId),
+			},
+			"order-ledger: active resting identity lookup completed",
+		);
+	}
+
 	async function findOpenForMarketImpl(
 		db: AnyDb,
 		args: {
@@ -1514,22 +1821,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		const tokenIdSql = sql<
 			string | null
 		>`${polyCopyTradeFills.attributes}->>'token_id'`;
-		let rows: Array<{
-			clientOrderId: string;
-			fillId: string;
-			orderId: string | null;
-			status: string;
-			billingAccountId: string;
-			targetId: string;
-			marketId: string;
-			createdAt: Date;
-			mode: string;
-			quoteLevel: string | null;
-			sizeUsdc: string | null;
-			placementMeta: unknown;
-			limitPrice: string | null;
-			tokenId: string | null;
-		}>;
+		let rows: OpenRowRaw[];
 		try {
 			rows = await db
 				.select({
@@ -1593,44 +1885,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			);
 			throw err;
 		}
-		log.info(
-			{
-				event: EVENT_NAMES.POLY_ORDER_TOKEN_SCOPE,
-				phase: "ledger_lookup_completed",
-				billing_account_id: args.billing_account_id,
-				target_id: args.target_id,
-				market_id: args.market_id,
-				token_scope:
-					args.token_id === undefined && args.token_ids === undefined
-						? "market_safety_cleanup"
-						: "exact_token",
-				...(args.token_ids !== undefined
-					? {
-							requested_token_ids: args.token_ids.map((tokenId) =>
-								diagnosticTokenId(tokenId),
-							),
-						}
-					: { requested_token_id: diagnosticTokenId(args.token_id) }),
-				...summarizeOrderTokens(rows, (row) => row.tokenId),
-			},
-			"order-ledger: active resting identity lookup completed",
-		);
-		return rows.map((r) => ({
-			...(r.quoteLevel ? { quote_level: Number(r.quoteLevel) } : {}),
-			...(r.sizeUsdc ? { size_usdc: Number(r.sizeUsdc) } : {}),
-			placement_meta: r.placementMeta,
-			client_order_id: r.clientOrderId,
-			fill_id: r.fillId,
-			order_id: r.orderId,
-			status: r.status as LedgerRow["status"],
-			billing_account_id: r.billingAccountId,
-			target_id: r.targetId,
-			market_id: r.marketId,
-			token_id: r.tokenId,
-			created_at: r.createdAt,
-			mode: r.mode as LedgerRow["mode"],
-			limit_price: parseLimitPrice(r.limitPrice),
-		}));
+		logOpenLookupCompleted(args, rows);
+		return rows.map(openOrderRowOf);
 	}
 
 	/**
@@ -2836,20 +3092,51 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			for (const tokenId of args.token_ids) assertCanonicalTokenId(tokenId);
 			// bug.5264 — no token, no statement (and never the market-wide read).
 			if (args.token_ids.length === 0) return Promise.resolve([]);
-			return runMakerRead(
+			const { billing_account_id, target_id, market_id, token_ids } = args;
+			const tokens = new Set(token_ids);
+			return joinAccountRead(
+				billing_account_id,
 				{
-					op: "find_open_rows",
-					units: args.token_ids.length,
-					scope: `${args.billing_account_id}:${args.market_id}`,
+					kind: "open",
+					targetId: target_id,
+					marketId: market_id,
+					tokenIds: token_ids,
 				},
-				(tx) =>
-					findOpenForMarketImpl(tx, {
-						billing_account_id: args.billing_account_id,
-						algorithm_id: SELF_MANAGED_QUOTE_ALGORITHM_ID,
-						target_id: args.target_id,
-						market_id: args.market_id,
-						token_ids: args.token_ids,
-					}),
+				(rows) => {
+					const own = rows
+						.filter(
+							(r) =>
+								r.k === "o" &&
+								r.tg === target_id &&
+								r.mk === market_id &&
+								r.tk !== null &&
+								tokens.has(r.tk),
+						)
+						.map(
+							(r): OpenRowRaw => ({
+								clientOrderId: r.a[0] ?? "",
+								fillId: r.a[1] ?? "",
+								orderId: r.a[2] ?? null,
+								status: r.a[3] ?? "",
+								billingAccountId: billing_account_id,
+								targetId: target_id,
+								marketId: market_id,
+								createdAt: new Date(Number(r.a[4])),
+								mode: r.a[5] ?? "",
+								tokenId: r.tk,
+								quoteLevel: r.a[6] ?? null,
+								sizeUsdc: r.a[7] ?? null,
+								placementMeta:
+									r.a[8] === null ? null : JSON.parse(r.a[8] ?? "null"),
+								limitPrice: r.a[9] ?? null,
+							}),
+						);
+					logOpenLookupCompleted(
+						{ billing_account_id, target_id, market_id, token_ids },
+						own,
+					);
+					return own.map(openOrderRowOf);
+				},
 			);
 		},
 
@@ -2959,18 +3246,32 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (!args.billing_account_id || !args.created_by_user_id) {
 				throw new Error("tenant_context_required");
 			}
-			return runMakerRead(
+			const { billing_account_id, market_id } = args;
+			return joinAccountRead(
+				billing_account_id,
 				{
-					op: "account_read",
-					scope: `${args.billing_account_id}:${args.market_id}`,
+					kind: "exposure",
+					marketId: market_id,
+					withLots: args.with_lots === true,
 				},
-				(tx) =>
-					marketExposureImpl(
-						tx,
-						args.billing_account_id,
-						args.market_id,
-						args.with_lots === true,
-					),
+				(rows) =>
+					rows
+						.filter((r) => r.k === "e" && r.mk === market_id)
+						.map((r) =>
+							exposureRowOf({
+								targetId: r.tg ?? "",
+								algorithmId: r.a[0] ?? null,
+								tokenId: r.tk,
+								executedShares: r.a[1] ?? "0",
+								executedUsdc: r.a[2] ?? "0",
+								openOrders: r.a[3] ?? "0",
+								lastIncrease: r.a[4] ?? null,
+								lots:
+									args.with_lots === true && r.a[5] !== null
+										? JSON.parse(r.a[5] ?? "null")
+										: null,
+							}),
+						),
 			);
 		},
 

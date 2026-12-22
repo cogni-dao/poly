@@ -26,6 +26,9 @@
  *   - IDLE_ON_RELEASE (bug.5281): a `whenIdle` callback runs once, at
  *     registration if idle, else from the slot release that leaves the gate
  *     idle, after the queue is pumped; never while a task is admitted or queued.
+ *   - JOINED_UNITS_AT_SETTLE (bug.5301): a joined statement closes its batch inside
+ *     the task, so `units` may be a function read after settle; `members_total`
+ *     then counts joined requests, and `memberEnqueuedAt` feeds the per-member wait.
  *   - KNOWS_NO_DOMAIN: `op` and `scope` are opaque strings from the caller.
  * Side-effects: none
  * Links: work/items/bug.5263, work/items/bug.5264, work/items/bug.5200,
@@ -35,10 +38,16 @@
 
 export type MakerReadClass = "guard" | "session";
 
-/** What the caller says a read is. `units` = requests it serves (default 1). */
+/**
+ * What the caller says a read is. `units` = requests it serves (default 1); a
+ * joined statement (bug.5301) passes a function, read after the task settles,
+ * because its batch closes inside the task. `memberEnqueuedAt` lists when each
+ * joined request queued, read at the same time, for the per-member wait.
+ */
 export interface MakerReadTag {
 	readonly op: string;
-	readonly units?: number;
+	readonly units?: number | (() => number);
+	readonly memberEnqueuedAt?: () => readonly number[];
 	/** Opaque distinct-count key, e.g. billing account and market. */
 	readonly scope?: string;
 	/**
@@ -70,6 +79,9 @@ export interface MakerReadOpMinute {
 	readonly errors: number;
 	readonly scopes: number;
 	readonly max_batch: number;
+	/** Per joined request (a statement's members), not per statement (bug.5301). */
+	readonly member_wait_ms_p50: number;
+	readonly member_wait_ms_p95: number;
 	readonly wait_ms_p95: number;
 	readonly wait_ms_max: number;
 	readonly exec_ms_p95: number;
@@ -127,6 +139,8 @@ interface OpWindow {
 	errors: number;
 	scopes: Set<string>;
 	waits: number[];
+	memberWaits: number[];
+	maxBatch: number;
 	execs: number[];
 }
 
@@ -134,12 +148,11 @@ function maxOf(values: readonly number[]): number {
 	return values.reduce((max, value) => (value > max ? value : max), 0);
 }
 
-function p95(values: readonly number[]): number {
+function quantile(values: readonly number[], q: number): number {
 	if (values.length === 0) return 0;
 	const sorted = [...values].sort((a, b) => a - b);
 	return (
-		sorted[Math.min(sorted.length - 1, Math.ceil(0.95 * sorted.length) - 1)] ??
-		0
+		sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)] ?? 0
 	);
 }
 
@@ -189,6 +202,8 @@ export function createMakerReadGate(
 				errors: 0,
 				scopes: new Set(),
 				waits: [],
+				memberWaits: [],
+				maxBatch: 0,
 				execs: [],
 			};
 			window.set(op, w);
@@ -210,11 +225,12 @@ export function createMakerReadGate(
 						expired: w.expired,
 						errors: w.errors,
 						scopes: w.scopes.size,
-						// One statement per admission until coalescing (bug.5264 slice 2).
-						max_batch: w.statements > 0 ? 1 : 0,
-						wait_ms_p95: Math.round(p95(w.waits)),
+						max_batch: w.maxBatch,
+						member_wait_ms_p50: Math.round(quantile(w.memberWaits, 0.5)),
+						member_wait_ms_p95: Math.round(quantile(w.memberWaits, 0.95)),
+						wait_ms_p95: Math.round(quantile(w.waits, 0.95)),
 						wait_ms_max: Math.round(maxOf(w.waits)),
-						exec_ms_p95: Math.round(p95(w.execs)),
+						exec_ms_p95: Math.round(quantile(w.execs, 0.95)),
 						exec_ms_max: Math.round(maxOf(w.execs)),
 						statements_total: total.statements,
 						members_total: total.members,
@@ -303,10 +319,15 @@ export function createMakerReadGate(
 					const self: Running = { op: tag.op, admittedAt };
 					running.add(self);
 					let skipped = false;
-					const units =
-						tag.units !== undefined && Number.isFinite(tag.units)
-							? Math.max(0, tag.units)
+					// bug.5301: a joined statement closes its batch inside the task, so
+					// its member count is read once the task has settled.
+					const unitsOf = (): number => {
+						const raw =
+							typeof tag.units === "function" ? tag.units() : tag.units;
+						return raw !== undefined && Number.isFinite(raw)
+							? Math.max(0, raw)
 							: 1;
+					};
 					let result: Promise<T>;
 					try {
 						result = task({
@@ -323,6 +344,7 @@ export function createMakerReadGate(
 						try {
 							const settledAt = now();
 							settle(self, settledAt);
+							const units = unitsOf();
 							const w = opWindow(tag.op);
 							if (skipped) {
 								w.expired += 1;
@@ -331,6 +353,13 @@ export function createMakerReadGate(
 								w.members += units;
 								if (tag.scope !== undefined) w.scopes.add(tag.scope);
 								w.waits.push(Math.max(0, admittedAt - enqueuedAt));
+								for (const at of tag.memberEnqueuedAt?.() ?? [enqueuedAt]) {
+									w.memberWaits.push(Math.max(0, admittedAt - at));
+								}
+								w.maxBatch = Math.max(
+									w.maxBatch,
+									typeof tag.units === "function" ? units : 1,
+								);
 								w.execs.push(Math.max(0, settledAt - admittedAt));
 								const total = totals.get(tag.op) ?? {
 									statements: 0,
