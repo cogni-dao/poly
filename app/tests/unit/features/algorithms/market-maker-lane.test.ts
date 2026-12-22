@@ -3514,6 +3514,40 @@ describe("market-maker slate (task.1791071066)", () => {
 						await h.lane.stop("handover");
 					});
 
+					it("keeps the records when a cancel fails during the suspension (bug.5268)", async () => {
+						const r = riskState();
+						const id = required(games[0]).conditionId;
+						const writes: MakerEntry[] = [];
+						const h = slateLane({
+							maxMarkets: 1,
+							live: games.slice(0, 1),
+							startLive: true,
+							risk: LIMITS,
+							readRisk: r.readRisk,
+							restored: activeRecord(),
+							stopRejects: new Set([id]),
+							journal: {
+								write: (async (entry: MakerEntry) => {
+									writes.push(entry);
+									return "written" as const;
+								}) as WriteMakerEntry,
+								controlFresh: { value: true },
+							},
+						});
+						await h.lane.recoveryReady;
+						await h.lane.setExecution(true);
+						await h.run();
+						expect(h.started).toEqual([id]);
+						await expect(h.lane.suspend()).rejects.toBeDefined();
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						// The failed cancel did not lose the record: the next enable restores it.
+						await h.lane.setExecution(true);
+						await h.run();
+						expect(h.started).toEqual([id, id]);
+						expect(h.phase("entry_restored")).toHaveLength(2);
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+					});
+
 					it("a control Off after the suspension still spends the record", async () => {
 						const r = riskState();
 						const { h } = await enabled(r);
