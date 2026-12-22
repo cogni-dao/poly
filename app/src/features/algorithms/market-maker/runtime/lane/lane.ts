@@ -3103,6 +3103,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		for (const id of sessions.keys()) revoke(id, "spent", "risk_halt");
 		const running = [...sessions.entries()];
 		sessions.clear();
+		waitedPastWindow.clear();
 		activeMarketsById.clear();
 		activeStartMsById.clear();
 		emitSlateSnapshot(now());
@@ -3861,6 +3862,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				for (const id of sessions.keys()) revoke(id, "spent", "control_off");
 				const running = [...sessions.values()];
 				sessions.clear();
+				waitedPastWindow.clear();
 				activeMarketsById.clear();
 				activeStartMsById.clear();
 				emitSlateSnapshot(now());
@@ -3903,6 +3905,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const stopAll = () => {
 				const running = [...sessions.values()];
 				sessions.clear();
+				waitedPastWindow.clear();
 				activeMarketsById.clear();
 				activeStartMsById.clear();
 				return running.map((session) => stopSession(session));

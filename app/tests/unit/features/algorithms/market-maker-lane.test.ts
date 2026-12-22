@@ -3134,6 +3134,62 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop();
 		});
 
+		it("makes a live-entry lane wait on a stale read, then consume the game once the window ends", async () => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				firstEntryWindowMs: 5_000,
+				journal: { ...journalOpts({ value: true }), revision: { value: 1 } },
+			});
+			await tick();
+			await tick();
+			await h.control(true);
+			h.scenario.captureNull = true;
+			h.scenario.controlStale = true;
+			h.nowRef.ms += 1_000;
+			await h.poll();
+			expect(h.started).toEqual([]);
+			expect(h.phase("entry_live_waiting").map((l) => l.reason)).toContain(
+				"control_stale",
+			);
+			h.nowRef.ms += 6_000;
+			await h.poll();
+			h.scenario.captureNull = false;
+			h.scenario.controlStale = false;
+			h.nowRef.ms += 1_000;
+			await h.poll();
+			await h.run();
+			expect(h.started).toEqual([]);
+			expect(h.phase("entry_revoked").map((l) => l.revoke_phase)).not.toContain(
+				"spent",
+			);
+			await h.lane.stop();
+		});
+
+		it("abandons a waited-out first batch even when the stopped session's cleanup rejects", async () => {
+			const fresh = { value: true };
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				firstEntryWindowMs: 5_000,
+				stopRejects: new Set([ids[0] as string]),
+				journal: journalOpts(fresh),
+			});
+			await h.begin();
+			fresh.value = false;
+			h.scenario.controlStale = true;
+			h.nowRef.ms += 6_000;
+			expect(h.fences[0]?.()).toBe(false);
+			h.scenario.jobStopped = true;
+			await h.run();
+			expect(
+				h.phase("entry_revoked").map((l) => [l.revoke_phase, l.reason]),
+			).toEqual([["unarmed", "entry_abandoned"]]);
+			await h.lane.stop().catch(() => {});
+		});
+
 		it("abandons a stopped first batch that waited out the window, but spends one that did not wait", async () => {
 			const outcome = async (stale: boolean, pending: boolean) => {
 				const fresh = { value: true };
