@@ -114,6 +114,25 @@ describe("computeMakerMarkout", () => {
 		expect(r.byHorizon[H300]?.skippedAfterWindow).toBe(1);
 	});
 
+	it("lets a late fill reach its 5 min mark when the tape ends later than the fill window", () => {
+		const lateFill = fill({ timestampMs: T0 + 9 * 60_000 });
+		const base = {
+			fills: [lateFill],
+			sinceMs: T0,
+			untilMs: T0 + 10 * 60_000,
+			horizonsMs: [H300],
+			tradesByCondition: tape({
+				"0xc1": [print({ price: 0.45, timestampMs: T0 + 9 * 60_000 + H300 })],
+			}),
+		};
+		const bound = computeMakerMarkout(base);
+		expect(bound.byHorizon[H300]?.n).toBe(0);
+		expect(bound.byHorizon[H300]?.skippedAfterWindow).toBe(1);
+		const open = computeMakerMarkout({ ...base, tapeEndMs: T0 + 15 * 60_000 });
+		expect(open.byHorizon[H300]?.n).toBe(1);
+		expect(open.byHorizon[H300]?.mean).toBeCloseTo(-0.05, 10);
+	});
+
 	it("flags partial when a tape was truncated, and counts no-sample fills", () => {
 		const r = computeMakerMarkout({
 			fills: [fill()],

@@ -11,8 +11,8 @@
  *   read outside any transaction; the arithmetic is `computeMakerMarkout` (one calculator).
  * Invariants:
  *   - ONE_CALCULATOR: every value comes from `computeMakerMarkout`; this file selects an output and maps refusals.
- *   - WINDOW: the engine window is 35 minutes; fills count in its first 30, so the longest horizon (5 min) of the
- *     last counted fill still ends inside the read window.
+ *   - WINDOW: the engine window is 35 minutes; fills count in its first 30, and the tape is read to the window end,
+ *     so the 5 min mark of the last counted fill still lands inside the read window.
  *   - CONFIG_PINNED: two entry config hashes among the counted fills refuse with `config_changed:<count>`; a
  *     fill with no hash refuses with `config_hash_unknown:<count>`. Never a blended reading.
  *   - UNKNOWN_IS_UNAVAILABLE: a truncated tape, no fill with a tape sample, or a missing read grant refuses with a
@@ -195,6 +195,7 @@ export function createMakerMarkoutCalculator(deps: {
 				fills: buys,
 				sinceMs,
 				untilMs,
+				tapeEndMs: endMs,
 				horizonsMs: [horizonMs],
 				...(result.contaminatedConditions
 					? { contaminated: result.contaminatedConditions }

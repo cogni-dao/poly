@@ -15,7 +15,8 @@
  *     the fill's own token inside `[t + h ± 5 s]`; else the latest print in `(t, t + h]`; else no sample.
  *     Never a print from hours later.
  *   - OWN_BUYS_ONLY: only BUY fills with a finite price and timestamp inside the half-open window
- *     `[sinceMs, untilMs)` count; a fill whose horizon ends after `untilMs` is skipped, never extrapolated.
+ *     `[sinceMs, untilMs)` count; a fill whose mark falls after `tapeEndMs` (default `untilMs`) is skipped,
+ *     never extrapolated.
  *   - CLUSTERED_BY_EVENT: fills of one event are not independent. The standard error and t use the
  *     cluster-robust variance of the fill mean, one cluster per event key (the condition when no event key
  *     is given). Fewer than 2 clusters gives no standard error.
@@ -206,11 +207,17 @@ export function computeMakerMarkout(input: {
 	readonly fills: readonly MarkoutFill[];
 	readonly sinceMs: number;
 	readonly untilMs: number;
+	/**
+	 * Latest instant a mark may land on. Defaults to `untilMs` (the job's rule). The node
+	 * calculator passes the read time, so a fill late in the count window still gets its 5 min mark.
+	 */
+	readonly tapeEndMs?: number;
 	readonly horizonsMs: readonly number[];
 	readonly contaminated?: ReadonlySet<string>;
 	readonly tradesByCondition: ReadonlyMap<string, readonly MarkoutTradePrint[]>;
 	readonly truncatedTradeConditions?: ReadonlySet<string>;
 }): MarkoutResult {
+	const tapeEndMs = input.tapeEndMs ?? input.untilMs;
 	const contaminated = input.contaminated ?? new Set<string>();
 	const truncated = input.truncatedTradeConditions ?? new Set<string>();
 	let partial = false;
@@ -253,7 +260,7 @@ export function computeMakerMarkout(input: {
 		for (const h of input.horizonsMs) {
 			const a = acc.get(h) as Accumulator;
 			const targetTs = ts + h;
-			if (targetTs > input.untilMs) {
+			if (targetTs > tapeEndMs) {
 				a.skippedAfterWindow += 1;
 				continue;
 			}

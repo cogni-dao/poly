@@ -122,6 +122,30 @@ describe("poly.maker-markout@1", () => {
 		expect(ev.value).toBe(1);
 	});
 
+	it("marks a fill in the last 5 minutes of the count window at 300 s, with the tape read to the window end", async () => {
+		const f = fill({ timestampMs: UNTIL - 60_000 });
+		const { c } = calc(
+			ok({
+				fills: [f],
+				tradesByCondition: new Map([
+					[
+						"0xc1",
+						[
+							{
+								tokenId: "tok",
+								price: 0.4,
+								timestampMs: (f.timestampMs ?? 0) + 300_000,
+							},
+						],
+					],
+				]),
+			}),
+		);
+		const s = await c.compute(params({ horizon_s: 300 }), ctx);
+		expect(s.complete).toBe(true);
+		expect(s.value).toBeCloseTo(-10, 8);
+	});
+
 	it("refuses config_changed when two entry config hashes fall in the window", async () => {
 		const { c } = calc(
 			ok({
