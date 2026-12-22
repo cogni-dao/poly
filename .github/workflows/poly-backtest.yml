@@ -1,0 +1,270 @@
+# Hosted backtest runner (task.1791071223; hub atom hosted-market-tape).
+# Job 1, list-tape: proves what the paper sidecar recorder uploaded, by listing the
+# market-tape bucket with the READ-ONLY key pair. It prints object counts, bytes and
+# keys per boot root (<env>/<bootId>/), never a secret.
+# Job 2, replay-tape: syncs the chosen boot roots with the same read-only key, replays the
+# recorded paper commands through the paper sidecar's own Venue (replay_tape.py) and scores
+# each order against the recorded paper fills. Summary to the job summary, JSON as an artifact.
+# Job 3, planner-replay: converts the same boot roots into planner-replay captures
+# (scripts/quant/planner-replay-tape.py) and runs the real planner for --config versus
+# --versus (scripts/quant/planner-replay.ts): fills, 60 s / 300 s markout and n per arm.
+# capture_prefix (dispatch input; empty on a branch push): job 2
+# is skipped and job 3 syncs ready-made planner-replay captures (*.jsonl) from the bucket
+# instead of converting a tape.
+# This repo is public: job summaries and artifacts are world-readable. They hold aggregates
+# and 8-character account prefixes only, never an order id, a key or a secret.
+# A branch push runs it with the defaults too (dispatch needs the file on the default branch).
+name: poly-backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      prefixes:
+        description: "Space-separated key prefixes to list (job 1)"
+        default: "candidate-a/ preview/"
+      env_prefix:
+        description: "Environment prefix to replay (job 2), e.g. candidate-a/ or preview/"
+        default: "preview/"
+      boot_id:
+        description: "Replay only this bootId under the prefix (empty: every boot in the window)"
+        default: ""
+      since_hours:
+        description: "Replay boots with an object written in the last N hours (0: all boots)"
+        default: "24"
+      capture_prefix:
+        description: "Bucket prefix of ready planner-replay captures, ending in / (empty: convert the env_prefix tape)"
+        default: ""
+      config:
+        description: "planner-replay --config (job 3), e.g. R"
+        default: "R"
+      versus:
+        description: "planner-replay --versus arms (job 3), ';'-separated, each R plus one change"
+        default: "R,maxFairPrice=0.40;R,requoteTicks=4;R,velocityPauseCents=20"
+  push:
+    branches: [derekg1729/poly-backtest-runner]
+    paths:
+      - .github/workflows/poly-backtest.yml
+      - sidecars/paper-trader/catalog_feed.py
+      - sidecars/paper-trader/replay_tape.py
+      - scripts/quant/planner-replay-tape.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: poly-backtest-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  list-tape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: List tape objects
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.POLY_TAPE_S3_READ_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.POLY_TAPE_S3_READ_SECRET }}
+          AWS_DEFAULT_REGION: auto
+          TAPE_ENDPOINT: ${{ secrets.POLY_TAPE_S3_ENDPOINT }}
+          TAPE_BUCKET: ${{ secrets.POLY_TAPE_S3_BUCKET }}
+          PREFIXES: ${{ inputs.prefixes || 'candidate-a/ preview/' }}
+        run: |
+          set -euo pipefail
+          read -ra PFX <<< "$PREFIXES"
+          for p in "${PFX[@]}"; do
+            [[ "$p" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "a prefix has odd characters"; exit 1; }
+            aws s3api list-objects-v2 --endpoint-url "$TAPE_ENDPOINT" --bucket "$TAPE_BUCKET" \
+              --prefix "$p" --output json > "list.json"
+            python3 - "$p" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import collections, json, sys
+          prefix = sys.argv[1]
+          raw = open("list.json").read().strip()
+          objs = json.loads(raw).get("Contents", []) if raw else []
+          print(f"### {prefix}: {len(objs)} objects, {sum(o['Size'] for o in objs):,} bytes\n")
+          roots = collections.defaultdict(lambda: [0, 0, "", collections.Counter()])
+          for o in objs:
+              parts = o["Key"].split("/")
+              root = "/".join(parts[:2])
+              kind = parts[3] if len(parts) > 3 and parts[2] in ("data", "tables") else parts[2] if len(parts) > 2 else "?"
+              r = roots[root]
+              r[0] += 1; r[1] += o["Size"]; r[2] = max(r[2], o["LastModified"]); r[3][kind] += 1
+          print("| root | objects | bytes | newest | by kind |\n| --- | --- | --- | --- | --- |")
+          for root, (n, b, newest, kinds) in sorted(roots.items()):
+              print(f"| {root} | {n} | {b:,} | {newest} | {', '.join(f'{k} {v}' for k, v in sorted(kinds.items()))} |")
+          print("\nFirst keys:\n```")
+          for o in sorted(objs, key=lambda o: o["LastModified"])[:10]:
+              print(f"{o['LastModified']}  {o['Size']:>10,}  {o['Key']}")
+          print("```\n")
+          PY
+          done
+
+  replay-tape:
+    needs: list-tape
+    # Ready captures are not a tape: nothing to replay through the venue.
+    if: ${{ (inputs.capture_prefix || '') == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      roots: ${{ steps.choose.outputs.roots }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          sparse-checkout: sidecars/paper-trader
+      - name: Choose the boot roots
+        id: choose
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.POLY_TAPE_S3_READ_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.POLY_TAPE_S3_READ_SECRET }}
+          AWS_DEFAULT_REGION: auto
+          TAPE_ENDPOINT: ${{ secrets.POLY_TAPE_S3_ENDPOINT }}
+          TAPE_BUCKET: ${{ secrets.POLY_TAPE_S3_BUCKET }}
+          ENV_PREFIX: ${{ inputs.env_prefix || 'preview/' }}
+          BOOT_ID: ${{ inputs.boot_id || '' }}
+          SINCE_HOURS: ${{ inputs.since_hours || '24' }}
+        run: |
+          set -euo pipefail
+          [[ "$ENV_PREFIX" =~ ^[A-Za-z0-9._-]+/$ ]] || { echo "env_prefix must look like candidate-a/"; exit 1; }
+          [[ "$BOOT_ID" =~ ^[A-Za-z0-9._-]*$ ]] || { echo "boot_id has odd characters"; exit 1; }
+          [[ "$SINCE_HOURS" =~ ^[0-9]+$ ]] || { echo "since_hours must be a whole number"; exit 1; }
+          aws s3api list-objects-v2 --endpoint-url "$TAPE_ENDPOINT" --bucket "$TAPE_BUCKET" \
+            --prefix "$ENV_PREFIX" --output json > list.json
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import datetime as dt, json, os, re, sys
+          raw = open("list.json").read().strip()
+          objs = json.loads(raw).get("Contents", []) if raw else []
+          boot, hours = os.environ["BOOT_ID"], int(os.environ["SINCE_HOURS"])
+          cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours) if hours else None
+          roots = {}
+          for o in objs:
+              parts = o["Key"].split("/")
+              if len(parts) < 4 or (boot and parts[1] != boot) or not all(re.fullmatch(r"[A-Za-z0-9._-]+", x) for x in parts[:2]):
+                  continue
+              r = roots.setdefault("/".join(parts[:2]), [0, 0, ""])
+              r[0] += 1; r[1] += o["Size"]; r[2] = max(r[2], o["LastModified"])
+          keep = {k: v for k, v in roots.items()
+                  if cutoff is None or dt.datetime.fromisoformat(v[2].replace("Z", "+00:00")) >= cutoff}
+          newest = sorted(keep.items(), key=lambda kv: kv[1][2], reverse=True)[:10]
+          print(f"### Replay input: {os.environ['ENV_PREFIX']} boot={boot or 'any'} since={f'{hours}h' if hours else 'all'}\n")
+          print(f"{len(roots)} roots under the prefix, {len(keep)} in the window, replaying {len(newest)} (newest 10 at most).\n")
+          for k, v in newest:
+              print(f"- {k}: {v[0]} objects, {v[1]:,} bytes, newest {v[2]}")
+          open("roots.txt", "w").write("".join(k + "\n" for k, _ in newest))
+          if not newest:
+              print("\nNo boot root to replay.")
+              sys.exit(1)
+          PY
+          echo "roots=$(paste -sd' ' roots.txt)" >> "$GITHUB_OUTPUT"
+      - name: Sync the tape
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.POLY_TAPE_S3_READ_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.POLY_TAPE_S3_READ_SECRET }}
+          AWS_DEFAULT_REGION: auto
+          TAPE_ENDPOINT: ${{ secrets.POLY_TAPE_S3_ENDPOINT }}
+          TAPE_BUCKET: ${{ secrets.POLY_TAPE_S3_BUCKET }}
+        run: |
+          set -euo pipefail
+          while read -r root; do
+            aws s3 sync "s3://$TAPE_BUCKET/$root/" "tape/$root/" --endpoint-url "$TAPE_ENDPOINT" --only-show-errors
+          done < roots.txt
+          du -sh tape
+      - name: Install the pinned engine
+        # Same pin as sidecars/paper-trader/Dockerfile; ubuntu-24.04's python3 is 3.12 like the image.
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet --no-cache-dir "nautilus_trader[polymarket]==1.231.0"
+      - name: Replay and score
+        env:
+          ENV_PREFIX: ${{ inputs.env_prefix || 'preview/' }}
+        run: |
+          set -euo pipefail
+          .venv/bin/python sidecars/paper-trader/replay_tape.py "tape/${ENV_PREFIX%/}" \
+            --json replay-report.json --md replay-summary.md > /dev/null
+          cat replay-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: poly-backtest-replay-${{ github.run_id }}
+          path: |
+            replay-report.json
+            replay-summary.md
+          retention-days: 7
+          if-no-files-found: ignore
+
+  planner-replay:
+    needs: replay-tape
+    # Job 2 is skipped when ready captures are named; then job 3 runs on its own.
+    if: ${{ !cancelled() && ((inputs.capture_prefix || '') != '' || needs.replay-tape.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CAPTURE_PREFIX: ${{ inputs.capture_prefix || '' }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24.24"
+          cache: pnpm
+      - name: Install
+        run: |
+          pnpm install --frozen-lockfile
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet --no-cache-dir "nautilus_trader[polymarket]==1.231.0"
+      - name: Sync the captures or the tape (read key only here)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.POLY_TAPE_S3_READ_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.POLY_TAPE_S3_READ_SECRET }}
+          AWS_DEFAULT_REGION: auto
+          TAPE_ENDPOINT: ${{ secrets.POLY_TAPE_S3_ENDPOINT }}
+          TAPE_BUCKET: ${{ secrets.POLY_TAPE_S3_BUCKET }}
+          ROOTS: ${{ needs.replay-tape.outputs.roots }}
+        run: |
+          set -euo pipefail
+          mkdir -p captures
+          if [ -n "$CAPTURE_PREFIX" ]; then
+            [[ "$CAPTURE_PREFIX" =~ ^[A-Za-z0-9._/-]+/$ && "$CAPTURE_PREFIX" != *..* ]] || { echo "capture_prefix must match [A-Za-z0-9._/-]* and end with /"; exit 1; }
+            aws s3 sync "s3://$TAPE_BUCKET/$CAPTURE_PREFIX" captures/ --endpoint-url "$TAPE_ENDPOINT" \
+              --exclude "*" --include "*.jsonl" --only-show-errors
+          else
+            # The roots job 2 chose (same selection), synced here with the read key.
+            for root in $ROOTS; do
+              [[ "$root" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "odd root"; exit 1; }
+              aws s3 sync "s3://$TAPE_BUCKET/$root/" "tape/$root/" --endpoint-url "$TAPE_ENDPOINT" --only-show-errors
+            done
+          fi
+      - name: Convert the tape to captures (no secrets)
+        if: env.CAPTURE_PREFIX == ''
+        env:
+          ENV_PREFIX: ${{ inputs.env_prefix || 'preview/' }}
+        run: .venv/bin/python -I scripts/quant/planner-replay-tape.py --tape "tape/${ENV_PREFIX%/}" --out captures
+      - name: Check the captures
+        run: |
+          test -n "$(ls captures)" || { echo "no captures"; exit 1; }
+          du -sh captures; ls captures | wc -l
+      - name: Replay the planner, config versus each change
+        env:
+          CONFIG: ${{ inputs.config || 'R' }}
+          VERSUS: ${{ inputs.versus || 'R,maxFairPrice=0.40;R,requoteTicks=4;R,velocityPauseCents=20' }}
+          SOURCE: ${{ env.CAPTURE_PREFIX || inputs.env_prefix || 'preview/' }}
+          NODE_OPTIONS: --max-old-space-size=12288
+        run: |
+          set -euo pipefail
+          [[ "$CONFIG;$VERSUS" =~ ^[A-Za-z0-9.,=_\;-]+$ ]] || { echo "config and versus take letters, digits and . , = _ - ;"; exit 1; }
+          : > planner-replay.txt
+          { echo "### Planner replay on ${SOURCE} ($(ls captures | wc -l) captures): $CONFIG versus each arm"; echo; echo "DIRECTION ONLY: game facts approximated from Gamma start and close times; planner-replay fill model; mid-based markout."; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          IFS=';' read -ra ARMS <<< "$VERSUS"
+          for arm in "${ARMS[@]}"; do
+            echo "=== $CONFIG versus $arm" | tee -a planner-replay.txt
+            pnpm exec tsx scripts/quant/planner-replay.ts --capture captures --config "$CONFIG" --versus "$arm" | tee -a planner-replay.txt \
+              | grep -E '^(summary|paired)' >> "$GITHUB_STEP_SUMMARY" || true
+          done
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the replay output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: poly-backtest-planner-${{ github.run_id }}
+          path: planner-replay.txt
+          retention-days: 7
+          if-no-files-found: ignore

@@ -43,6 +43,8 @@ Hosted paper venue for Poly. Each paper account owns one streaming NautilusTrade
 - `paper_engine.py` — `Venue` (accounts, market admission, event fan-out, housekeeping) and `AccountEngine` (one `BacktestEngine` per account: `L2_MBP`, `trade_execution=True`, `queue_position` per `PAPER_QUEUE_POSITION`, `PolymarketFeeModel`, `use_message_queue=False`).
 - `live_feed.py` — one NT `TradingNode` with NT's `PolymarketDataClient` (public market WS, random placeholder credentials, no authenticated calls, no execution client) and a fan-out actor that hands every book delta, trade print and instrument update to the `Venue`.
 - `recorder.py` — market-tape recorder (task.1791071223, hub `hosted-market-tape`); see Recorder below.
+- `catalog_feed.py` — `CatalogFeed`, a `MarketFeed` over recorded tape roots (local or fsspec/s3) with a simulated clock; see Replay below.
+- `replay_tape.py` — CLI: replays recorded `paper_commands` through `Venue` and scores them against `paper_fills`.
 - `tests/` — hosted-engine and HTTP-contract suites on a recorded real public market-WS tape (`tests/fixtures/*.market-ws.json.gz`, decoded by NT's own parsers in `tests/tape_feed.py`). One opt-in live test (`PAPER_LIVE_TEST=1`, optional `PAPER_LIVE_CONDITION`). The image `test` stage runs the suite; `base` copies its proof, so red tests block publication.
 
 ## Matching (all NautilusTrader, none in Poly)
@@ -89,6 +91,13 @@ Market identity: `market_id` `prediction-market:polymarket:<conditionId>` (or `a
 - **Write path:** the feed thread only appends. Flush every 300 s or 100,000 events and once on shutdown. Buffer cap 200,000 events and 40 MB (estimated); past it the oldest batch's market data is dropped (markers, commands and fills are carried forward, under their own ceiling of 20,000 rows or 8 MB: past it the oldest rows go and a `recorder_rows_overflow` gap lists the lost kinds with counts) and a `gap` marker naming the tokens (`cause=recorder_buffer_overflow`, or `recorder_prepare_failed`) is written. A failed upload retries at the next flush. Each flush logs `adapter.paper_sidecar.recorder_flushed` (events, bytes, flush_age_s, buffer_depth, bytes_today, upload_failures). 2 GB a day in-process cap: no new market, `recorder_cap_reached`.
 - **Never breaks serving:** every recorder hook is exception-safe (first error logged, all counted as `hook_errors` in `/recorder-v1`); a store or s3fs init error turns the recorder off with a reason instead of aborting boot; the final flush runs even if the feed stop raises.
 - **No NautilusTrader call off the loop thread.** `write_data` in a worker hung forever beside a live `TradingNode`. The loop thread builds each Arrow table (slices of 10,000 rows, yielding between slices: 22 ms for the 11,365-event NFL tape); one worker thread does only pyarrow encode and fsspec upload.
+
+## Replay (task.1791071223 slice 2; CI job `replay-tape` in `.github/workflows/poly-backtest.yml`)
+
+- `python replay_tape.py <root-or-parent>... --json r.json --md r.md` (roots: path, `file://`, `s3://` with JSON options in the env var named by `--storage-options-env`, never argv). Each applied command runs through the same `Venue` with `queue_position=True` at its recorded `applied_ns` (else `received_ns`), ordered by `seq`; each order is compared with `paper_fills` on qty, average price, fee and rebate.
+- `CatalogFeed` queries one catalog file at a time (NT will not merge files of different `price_precision`), plays instrument updates, deltas, trades and markers in time order, makes `book_ready` true only after a `raw_book` marker, and ends every open order at a boot change (fresh `Venue`). Boots overlap by shadow state: only the active boot reaches the `Venue`.
+- Report: orders, agree, filled_live, filled_live_agree, replay_only_fills, refused, fills per account per hour (live and replay), faults per account with cause. Orders placed before the tape holds a raw book for the token are skipped as `before_record`, not scored.
+- Replay writes no fill logic and never changes the recorder.
 
 ## Honesty rules
 
