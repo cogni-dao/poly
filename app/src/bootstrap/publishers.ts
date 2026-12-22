@@ -111,6 +111,10 @@ export function startProcessHealthPublisher({
   // bug.5283 — what the process was doing in a stalled minute, on the same
   // line as the stall: CPU time against wall time, GC pauses, container CPU
   // throttling. Observation only; it changes no read, write or timer.
+  // Limits: window_elapsed_ms includes reporter lateness and the first line
+  // covers ~0 ms; cpu_user + cpu_system can exceed wall time (helper threads);
+  // a GC entry can be delivered after the window it happened in, so it lands in
+  // the next line.
   let gcPauseTotalMs = 0;
   let gcPauseMaxMs = 0;
   let gcCount = 0;
@@ -151,7 +155,14 @@ export function startProcessHealthPublisher({
       const stat = text === null ? null : parseCgroupCpuStat(text);
       if (stat) {
         cgroupSource = stat.source;
-        if (lastThrottle?.source === stat.source) {
+        // A counter that moves backwards (cgroup reset, container restart
+        // inside the same process) gives a null delta for that window, never
+        // a negative one; the next window resumes from the new baseline.
+        if (
+          lastThrottle?.source === stat.source &&
+          stat.throttledPeriods >= lastThrottle.throttledPeriods &&
+          stat.throttledMs >= lastThrottle.throttledMs
+        ) {
           throttledPeriods =
             stat.throttledPeriods - lastThrottle.throttledPeriods;
           throttledMs = Math.round(stat.throttledMs - lastThrottle.throttledMs);
