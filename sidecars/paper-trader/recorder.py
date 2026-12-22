@@ -118,7 +118,9 @@ class RecorderConfig:
     # instrument only in each file's metadata, so a flush is one Parquet per
     # instrument and type (a mixed file reads back as the first instrument). Those
     # files upload from a bounded pool instead of one after another.
-    upload_concurrency: int = 8
+    # 4, not 8: the upload is PUT-latency-bound (240 files x 1.1 s / 4 = 66 s of a
+    # 300 s interval), and under a 500m quota 8 encoding threads throttle the loop.
+    upload_concurrency: int = 4
 
     def protocol_and_root(self) -> tuple[str, str]:
         """fsspec protocol and the `<env>/<bootId>` root in that filesystem."""

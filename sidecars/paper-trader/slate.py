@@ -47,6 +47,7 @@ log = logging.getLogger("poly-paper-sidecar")
 EVENT_SLATE_DISABLED = "adapter.paper_sidecar.slate_disabled"
 EVENT_SLATE_STARTED = "adapter.paper_sidecar.slate_started"
 EVENT_SLATE_REFRESHED = "adapter.paper_sidecar.slate_refreshed"
+EVENT_SLATE_BACKOFF = "adapter.paper_sidecar.slate_backoff"
 EVENT_SLATE_FAILED = "adapter.paper_sidecar.slate_refresh_failed"
 
 SLATE_TYPES = ("moneyline", "totals", "spreads")
@@ -58,6 +59,12 @@ _TOKEN = re.compile(r"^[0-9]{1,100}$")
 # lease is 500m CPU / 768Mi (bug.5267) and rung 2 paper arms share the process,
 # so raise this constant only after a measured preview hour.
 DEFAULT_MAX_MARKETS = 60
+
+# New slate markets wait while the shared feed's queue is this deep, so the
+# paper arms are served first. A steady feed at 2,800 events/s drains each
+# callback batch in well under a second; a queue past 1,000 events means the
+# loop is behind (not measured under load: tune after a preview hour).
+BACKOFF_PENDING = 1_000
 
 
 @dataclass(frozen=True)
@@ -327,7 +334,14 @@ class Slate:
         self.released = {c: t for c, t in self.released.items() if now - t < cfg.released_ttl_seconds}
         held = {c for c in self.markets if self.venue.recorder.holds(c)}
         to_add, capped = choose(candidates, held, self.released, cfg.max_markets)
-        added = refused = 0
+        added = refused = skipped = 0
+        pending = self.venue.feed.pending()
+        if to_add and pending > BACKOFF_PENDING:
+            skipped, to_add = len(to_add), []
+            log.warning(
+                "market slate backed off, feed queue deep",
+                extra={"event": EVENT_SLATE_BACKOFF, "pending": pending, "skipped": skipped, "threshold": BACKOFF_PENDING},
+            )
         for i, cand in enumerate(to_add):
             if self.add(cand):
                 added += 1
@@ -346,6 +360,7 @@ class Slate:
             "released": released,
             "capped_out": capped,
             "refused": refused,
+            "backoff_skipped": skipped,
             "max_markets": cfg.max_markets,
             "fetch_ms": round(fetch_ms),
             "pages": meta.get("pages", 0),
