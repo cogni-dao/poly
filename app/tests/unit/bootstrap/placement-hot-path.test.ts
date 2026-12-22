@@ -105,6 +105,26 @@ describe("poly.trade.executor.place_timing (one line per placeIntent)", () => {
     expect(() => recordPlacementStage("authorize_db_wall_ms", 1)).not.toThrow();
   });
 
+  it("carries the read age to the line when the executor receives a copy of the intent, once (bug.5301)", async () => {
+    const info = vi.fn();
+    const planned = { ...intent(), client_order_id: "coid-copy" };
+    noteLedgerReadAgeMs(planned, 900);
+    // The maker's control runtime hands the executor a copy with new attributes.
+    const copy = { ...planned, attributes: { ...planned.attributes, rev: 3 } };
+    for (let n = 0; n < 2; n++) {
+      await runTimedPlacement(
+        { info } as never,
+        { billing_account_id: "acct", execution_mode: "paper" },
+        copy,
+        async () => ({ order_id: "o-copy" }) as unknown as OrderReceipt,
+        steppingClock(1_000, 1_010)
+      );
+    }
+    expect(info.mock.calls[0]?.[0]).toMatchObject({ ledger_read_age_ms: 900 });
+    // Read once: a repeated placement of the same id logs null.
+    expect(info.mock.calls[1]?.[0]).toMatchObject({ ledger_read_age_ms: null });
+  });
+
   it("logs a refusal as denied with its reason, null for stages that never ran, and rethrows", async () => {
     const info = vi.fn();
     const denial = new PolyTradeExecutorError(

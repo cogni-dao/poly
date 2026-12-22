@@ -871,6 +871,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 										members.map((m) => m.want),
 									);
 								} catch (err) {
+									// Reject first: a throwing logger must never leave a member waiting.
+									for (const m of members) m.fail(err);
 									log.warn(
 										{
 											event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
@@ -881,7 +883,6 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 										},
 										"order-ledger account read failed; every joined request fails and asks again",
 									);
-									for (const m of members) m.fail(err);
 									throw err;
 								}
 								for (const m of members) {
