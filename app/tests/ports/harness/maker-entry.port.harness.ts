@@ -42,6 +42,21 @@ export async function verifyMakerEntryWriter(
 	expect(await write({ ...active, phase: "spent" })).toBe("written");
 	expect(await write(active)).toBe(false);
 	expect(await write(armed)).toBe(false);
+	// bug.5291: an `entering` row whose first batch placed nothing may become
+	// `unarmed` at its own armed and entered times, and no other way.
+	const third = { ...armed, conditionId: "three" };
+	const thirdEntering = {
+		...third,
+		phase: "entering" as const,
+		enteredAtMs: now,
+	};
+	expect(await write(third)).toBe("written");
+	expect(await write(thirdEntering)).toBe("written");
+	expect(
+		await write({ ...thirdEntering, phase: "unarmed", enteredAtMs: now + 1 }),
+	).toBe(false);
+	expect(await write({ ...thirdEntering, phase: "unarmed" })).toBe("written");
+	expect(await write({ ...thirdEntering, phase: "unarmed" })).toBe("unchanged");
 	if (disableControl) {
 		await disableControl();
 		// The SQL alone refuses admission once the control row is disabled.

@@ -30,6 +30,17 @@ export function createMakerControlFence(
 			const age = now() - snapshot.readAt;
 			return age >= 0 && age <= 5_000;
 		},
+		/**
+		 * bug.5291: the snapshot is enabled at `revision` and `allows` refuses it only
+		 * because it is older than five seconds. Read-only; no age bound of its own,
+		 * because the stale teardown bounds the wait.
+		 */
+		staleOnly(accountId: string, revision: number): boolean {
+			const snapshot = snapshots.get(accountId);
+			if (!snapshot || !snapshot.enabled || snapshot.revision !== revision)
+				return false;
+			return now() - snapshot.readAt > 5_000;
+		},
 		isOff(accountId: string, revision: number): boolean {
 			const snapshot = snapshots.get(accountId);
 			if (!snapshot || snapshot.enabled || snapshot.revision !== revision)

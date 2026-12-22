@@ -64,8 +64,9 @@ export function makerEntryWriter(
 			   and (s.control_revision < excluded.control_revision or s.config_hash <> excluded.config_hash
 			     or s.planner_digest <> excluded.planner_digest or s.expires_at <= now()
 			     or s.phase in ('armed','unarmed') or (excluded.phase='spent' and s.armed_at_ms=excluded.armed_at_ms)
-			     or (s.phase='entering' and excluded.phase='active'
-			         and s.entered_at_ms=excluded.entered_at_ms and s.armed_at_ms=excluded.armed_at_ms))
+			     or (s.phase='entering' and excluded.phase in ('active','unarmed')
+			         and s.entered_at_ms=excluded.entered_at_ms and s.armed_at_ms=excluded.armed_at_ms
+			         and (excluded.phase='active' or s.control_revision=excluded.control_revision)))
 			  returning 1
 			 )
 			 select exists(select from changed) as written, exists(

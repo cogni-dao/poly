@@ -353,6 +353,12 @@ export interface QuoteSessionDeps {
 	/** One immutable authorization shared by all legs of the first batch. */
 	readonly initialBatch?: {
 		allowsDispatch(): boolean;
+		/**
+		 * bug.5291: true when the last refusal was a control read that is stale
+		 * and nothing else. The session then waits (state `ready`) and asks again
+		 * on its next evaluation; it neither stops nor latches the gate.
+		 */
+		waitsForControl?(): boolean;
 		sessionId?: string;
 		committed?: Promise<boolean>;
 		onAccepted?(): Promise<boolean>;
@@ -410,6 +416,8 @@ export interface QuoteSessionHandle {
 	holdings(): QuoteSessionHoldings;
 	/** Resolves once the drain is idle; for tests and orderly shutdown. */
 	idle(): Promise<void>;
+	/** bug.5291: the first batch has placed nothing (and holds no claim). */
+	firstBatchPending(): boolean;
 	stop(mode?: "handover"): Promise<void>;
 }
 
@@ -2349,7 +2357,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		nowMs: number,
 		timing: EvaluationTiming,
 		dispatchFence?: () => boolean,
-	): Promise<"unsent" | "accepted" | "uncertain"> {
+	): Promise<"unsent" | "fence_refused" | "accepted" | "uncertain"> {
 		placing += 1;
 		try {
 			return await placeCounted(
@@ -2374,7 +2382,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		nowMs: number,
 		timing: EvaluationTiming,
 		dispatchFence?: () => boolean,
-	): Promise<"unsent" | "accepted" | "uncertain"> {
+	): Promise<"unsent" | "fence_refused" | "accepted" | "uncertain"> {
 		orderRevision += 1;
 		const fillId = `${deps.sessionId}:${order.tokenId}:${order.level}:${orderRevision}`;
 		const clientOrderId = clientOrderIdFor(
@@ -2502,6 +2510,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				},
 				"quote placement failed",
 			);
+			// bug.5291: a dispatch refusal that the control runtime tagged as a stale
+			// read, and nothing else, placed nothing and may be retried.
+			if (
+				refusalReason === "dispatch_fence" &&
+				(error as { fenceCause?: unknown }).fenceCause === "control_stale"
+			)
+				return "fence_refused";
 			return refusalReason ? "unsent" : "uncertain";
 		}
 		// The order rests once the venue acknowledges it; the ledger receipt
@@ -3382,6 +3397,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			firstBatch === "pending" &&
 			!deps.initialBatch.allowsDispatch()
 		) {
+			if (deps.initialBatch.waitsForControl?.()) {
+				setState(owned.length > 0 ? "resting" : "ready", {
+					reason: "initial_batch_waits_control",
+				});
+				return;
+			}
 			stopping = true;
 			cancelInterval(resyncTimer);
 			pending = null;
@@ -3433,6 +3454,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				if (initial.onAccepted && !(await initial.onAccepted()))
 					throw new Error("first_batch_not_committed");
 				firstBatch = "accepted";
+			} else if (
+				placed.every(
+					(result) =>
+						result.status === "fulfilled" && result.value === "fence_refused",
+				)
+			) {
+				// bug.5291: every leg was refused by a stale control read and nothing
+				// else, so nothing was placed. The batch returns to pending; the
+				// per-side cooldown set above holds the retry.
+				firstBatch = "pending";
+				setState(owned.length > 0 ? "resting" : "ready", {
+					reason: "initial_batch_waits_control",
+				});
+				return;
 			} else {
 				stopping = true;
 				cancelInterval(resyncTimer);
@@ -3571,6 +3606,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		async idle() {
 			while (draining) await draining;
 		},
+		firstBatchPending: () =>
+			deps.initialBatch !== undefined && firstBatch === "pending",
 		stop(mode) {
 			stopPromise ??= stopSession(mode);
 			return stopPromise;

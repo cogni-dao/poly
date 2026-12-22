@@ -182,6 +182,8 @@ export interface MarketMakerSessionHandle {
 	state(): QuoteSessionState;
 	/** Synchronous ownership read. Absent = unknown: the session is never idle. */
 	holdings?(): MarketMakerSessionHoldings;
+	/** bug.5291: the first batch placed nothing. Absent = unknown: never abandon. */
+	firstBatchPending?(): boolean;
 	stop(mode?: "handover"): Promise<void>;
 }
 
@@ -298,6 +300,11 @@ export interface MarketMakerLaneDeps {
 	) => MarketMakerSessionHandle;
 	/** Captures the admitted leader/control revision at the transition. */
 	readonly captureExecution?: () => (() => boolean) | null;
+	/**
+	 * bug.5291: the control read is stale and nothing else (enabled at this
+	 * revision, refused only by the 5 s fence). Unset = never a wait.
+	 */
+	readonly controlStale?: (revision?: number) => boolean;
 	readonly monotonicNow?: () => number;
 	/**
 	 * The assignment guard (story.5046): the account's loss and open-cost
@@ -355,7 +362,8 @@ type RevokeReason =
 	| "declined_active_record"
 	| "lane_stop"
 	| "lane_inactive"
-	| "deferred_dropped";
+	| "deferred_dropped"
+	| "entry_abandoned";
 
 /** Live games start within this window before now; the list read is bounded to it. */
 const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
@@ -913,6 +921,8 @@ export type InitialBatchDispatchDecision =
 			readonly structuralValid: boolean;
 			readonly reason: string;
 			readonly nextStartMs?: number;
+			/** bug.5291: a stale control read refused it; wait, never latch or spend. */
+			readonly wait?: true;
 	  };
 
 /**
@@ -923,6 +933,8 @@ export type InitialBatchDispatchDecision =
 export function evaluateInitialBatchDispatch(input: {
 	readonly structuralValid: boolean;
 	readonly runtimeActive: boolean;
+	/** bug.5291: runtime inactive only because the control read is stale. */
+	readonly controlStale?: boolean;
 	readonly windowOpen: boolean;
 	readonly metadataStale: boolean;
 	readonly conditionId: string;
@@ -957,18 +969,21 @@ export function evaluateInitialBatchDispatch(input: {
 			reason: "structural_closed",
 		};
 	}
-	if (!input.runtimeActive) {
-		return {
-			allowed: false,
-			structuralValid: false,
-			reason: "control_inactive",
-		};
-	}
+	// bug.5291: the window is tested first, so a stale evaluation after the
+	// window ends reads `window_expired`, not a wait.
 	if (!input.windowOpen) {
 		return {
 			allowed: false,
 			structuralValid: false,
 			reason: "window_expired",
+		};
+	}
+	const controlWait = !input.runtimeActive && input.controlStale === true;
+	if (!input.runtimeActive && !controlWait) {
+		return {
+			allowed: false,
+			structuralValid: false,
+			reason: "control_inactive",
 		};
 	}
 	if (input.metadataStale) {
@@ -1084,6 +1099,16 @@ export function evaluateInitialBatchDispatch(input: {
 			structuralValid: isTransient,
 			reason: input.factsFailure.reason,
 			...(isTransient ? nextStartField : {}),
+		};
+	}
+	if (controlWait) {
+		// Every structural check passed; only the 5 s fence refuses.
+		return {
+			allowed: false,
+			structuralValid: true,
+			reason: "control_stale",
+			wait: true,
+			...nextStartField,
 		};
 	}
 	return { allowed: true, structuralValid: true, ...nextStartField };
@@ -1338,6 +1363,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
 	/** Running sessions by condition id; insertion order is admission order. */
 	const sessions = new Map<string, SlateSession>();
+	/**
+	 * bug.5291: per first-batch session, whether its stop was a stale control
+	 * wait that outlasted the entry window (its last control answer was a stale
+	 * read and its refusal `window_expired`). Read when the session has stopped.
+	 */
+	const waitedPastWindow = new Map<string, () => boolean>();
 	const activeMarketsById = new Map<string, MarketMakerGameMarket>();
 	const activeStartMsById = new Map<string, number>();
 	let latestScan: {
@@ -1838,6 +1869,68 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 	}
 
+	/**
+	 * bug.5291: an entry the 5 s fence alone refuses waits instead of spending.
+	 * The first wait anchors the first-entry window at `candidate.firstLive`; once
+	 * the window is over the game is abandoned `unarmed` (never `spent`) and
+	 * marked consumed so the live-entry filter does not re-admit it late.
+	 * Returns true when it handled the opportunity (waiting or abandoned).
+	 */
+	function staleControlEntryWait(
+		conditionId: string,
+		candidate: NonNullable<ReturnType<typeof prepared.get>>,
+		observedAtMs: number,
+	): boolean {
+		if (
+			!live() ||
+			!executionEnabled ||
+			!riskClear ||
+			deps.controlStale?.(
+				witnesses.get(conditionId)?.revision ?? deps.entryJournal?.revision(),
+			) !== true
+		)
+			return false;
+		candidate.firstLive ??= {
+			at: observedAtMs,
+			deadline:
+				monotonicNow() +
+				deps.lane.config.firstEntryWindowMs -
+				Math.max(0, now() - observedAtMs),
+		};
+		if (monotonicNow() < candidate.firstLive.deadline) {
+			if (!throttled(skippedAtMs, `live_wait:${conditionId}:control_stale`)) {
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "entry_live_waiting",
+						condition_id: conditionId,
+						event_id: candidate.eventId,
+						reason: "control_stale",
+						observed_at_ms: observedAtMs,
+					},
+					"maker entry waits for a stale control read",
+				);
+			}
+			return true;
+		}
+		if (spent.size >= MAX_SPENT || now() <= retentionOverflowUntil) {
+			retentionOverflowUntil = Math.max(
+				retentionOverflowUntil,
+				candidate.endMs + LIVE_LOOKBACK_MS,
+				candidate.startMs + LIVE_LOOKBACK_MS,
+			);
+			revoke(conditionId, "spent", "retention_overflow");
+			discard(conditionId, "retention_overflow");
+			return true;
+		}
+		spent.set(
+			conditionId,
+			Math.max(candidate.startMs, candidate.endMs) + LIVE_LOOKBACK_MS,
+		);
+		discard(conditionId, "entry_abandoned");
+		return true;
+	}
+
 	function admitEntryOpportunity(
 		conditionId: string,
 		candidate: NonNullable<ReturnType<typeof prepared.get>>,
@@ -1858,6 +1951,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						: null;
 			precapturedControl =
 				waiting === null ? (deps.captureExecution?.() ?? null) : null;
+			if (
+				waiting === null &&
+				!precapturedControl &&
+				staleControlEntryWait(conditionId, candidate, observedAtMs)
+			)
+				return;
 			const reason =
 				waiting ?? (precapturedControl ? null : "control_unavailable");
 			if (reason !== null) {
@@ -1876,6 +1975,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}
 				return;
 			}
+		}
+		if (!liveEntry && executionEnabled && riskClear) {
+			// Non-live entry decides on one capture: a stale read waits (bug.5291).
+			precapturedControl = deps.captureExecution?.() ?? null;
+			if (
+				!precapturedControl &&
+				staleControlEntryWait(conditionId, candidate, observedAtMs)
+			)
+				return;
 		}
 		candidate.ready = false;
 		if (spent.size >= MAX_SPENT || now() <= retentionOverflowUntil) {
@@ -2020,6 +2128,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		// reason, but only report it when a real placement is refused.
 		let refusal: Record<string, unknown> | undefined;
 		let reported = false;
+		// bug.5291: the last control answer was a stale read and nothing else. An
+		// allowed or any other answer clears it; the tick reads it when the
+		// session stops on `window_expired`.
+		let controlWaiting = false;
+		let waitLogged = false;
 		const evaluate = (dispatching: boolean) => {
 			if (!structuralValid) return false;
 			const last = candidate.facts.gameObservation?.();
@@ -2048,9 +2161,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				running && executionEnabled && riskClear ? control() : null;
 			const sameScan = scanEpoch === admittedScan;
 			const windowOpen = monotonicNow() < expires;
+			// Asked read-only even when the window is over, so the wait mark is set.
+			controlWaiting =
+				controlAllowed === false &&
+				sameScan &&
+				deps.controlStale?.(
+					witnesses.get(conditionId)?.revision ?? deps.entryJournal?.revision(),
+				) === true;
 			const decision = evaluateInitialBatchDispatch({
 				structuralValid,
 				runtimeActive: controlAllowed === true && sameScan,
+				controlStale: controlWaiting,
 				windowOpen,
 				metadataStale,
 				conditionId,
@@ -2072,7 +2193,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					at,
 				),
 			});
-			if (!decision.allowed && (!decision.structuralValid || dispatching)) {
+			if (
+				!decision.allowed &&
+				decision.wait !== true &&
+				(!decision.structuralValid || dispatching)
+			) {
 				refusal = {
 					reason: decision.reason,
 					observed_at_ms: at,
@@ -2131,9 +2256,22 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						},
 					}
 				: {}),
+			waitsForControl: () => controlWaiting && structuralValid,
 			allowsDispatch: () => {
 				const allowed = evaluate(true);
-				if (!allowed && !reported) {
+				if (!allowed && controlWaiting && structuralValid && !waitLogged) {
+					waitLogged = true;
+					log.info(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "initial_batch_waits_control",
+							condition_id: conditionId,
+							event_id: candidate.eventId,
+						},
+						"maker first placement waits for a stale control read",
+					);
+				}
+				if (!allowed && !reported && !(controlWaiting && structuralValid)) {
 					reported = true;
 					log.info(
 						{
@@ -2157,6 +2295,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		candidate.facts.subscribeMetadata?.(observe);
 		candidate.facts.subscribe(observe);
 		prepared.delete(conditionId);
+		waitedPastWindow.set(
+			conditionId,
+			() => controlWaiting && refusal?.reason === "window_expired",
+		);
 		launch(conditionId, candidate, activeGame, initialBatch);
 	}
 	/** Every held slot, bounded by `maxMarkets`, with its idleness read now. */
@@ -2823,6 +2965,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		revoke(holder.conditionId, "spent", "slot_yield");
 		finished.add(holder.conditionId);
 		sessions.delete(holder.conditionId);
+		waitedPastWindow.delete(holder.conditionId);
 		activeMarketsById.delete(holder.conditionId);
 		activeStartMsById.delete(holder.conditionId);
 		lastRank.delete(holder.conditionId);
@@ -2892,6 +3035,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		revoke(conditionId, "spent", "game_over");
 		finished.add(conditionId);
 		sessions.delete(conditionId);
+		waitedPastWindow.delete(conditionId);
 		activeMarketsById.delete(conditionId);
 		activeStartMsById.delete(conditionId);
 		emitSlateSnapshot(now());
@@ -3109,23 +3253,34 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const over: string[] = [];
 			for (const [conditionId, session] of sessions) {
 				if (session.job.state() === "stopped") {
-					revoke(conditionId, "spent", "session_stopped");
 					const cleanup = stopSession(session);
 					const settled = cleanup.catch(() => {});
 					finishing.add(settled);
 					try {
-						await cleanup;
-					} catch (error) {
-						log.error(
-							{
-								event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-								phase: "market_stop_failed",
-								condition_id: conditionId,
-								errorCode: errorName(error),
-							},
-							"market-maker stopped session cleanup failed",
-						);
+						try {
+							await cleanup;
+						} catch (error) {
+							log.error(
+								{
+									event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+									phase: "market_stop_failed",
+									condition_id: conditionId,
+									errorCode: errorName(error),
+								},
+								"market-maker stopped session cleanup failed",
+							);
+						}
+						// bug.5291: decided after the stop has settled, whatever its
+						// outcome. A first batch that placed nothing and only waited on a
+						// stale control read until the window ended is abandoned, not spent.
+						if (
+							waitedPastWindow.get(conditionId)?.() === true &&
+							session.job.firstBatchPending?.() === true
+						)
+							revoke(conditionId, "unarmed", "entry_abandoned");
+						else revoke(conditionId, "spent", "session_stopped");
 					} finally {
+						waitedPastWindow.delete(conditionId);
 						finishing.delete(settled);
 						if (sessions.get(conditionId) === session) {
 							sessions.delete(conditionId);
@@ -3740,6 +3895,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const entries = [...witnesses.values()].filter(
 				(e) => e.phase === "active" || e.phase === "armed",
 			);
+			// bug.5291: sessions holding an `entering` row whose first batch may still
+			// be pending; read again once their stop has settled.
+			const entering = [...sessions].filter(
+				([id]) => witnesses.get(id)?.phase === "entering",
+			);
 			const stopAll = () => {
 				const running = [...sessions.values()];
 				sessions.clear();
@@ -3774,6 +3934,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				stops.push(...stopAll());
 				const results = await Promise.allSettled(stops);
 				failed = results.find((result) => result.status === "rejected");
+				// bug.5291: a first batch that placed nothing is abandoned, not left
+				// `entering` for the restore to spend. Orders accepted before this
+				// stop keep their `entering` row: that entry happened.
+				for (const [id, session] of entering)
+					if (session.job.firstBatchPending?.() === true)
+						revoke(id, "unarmed", "entry_abandoned");
+				await journal?.drain();
 			} finally {
 				finishing.delete(settled);
 				for (const c of [...prepared.values(), ...deferred.values()]) {

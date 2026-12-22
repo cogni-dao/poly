@@ -1155,6 +1155,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		const fences: Array<() => boolean> = [];
 		const batches: Array<{
 			allowsDispatch: () => boolean;
+			waitsForControl?: () => boolean;
 			committed?: Promise<boolean>;
 			onAccepted?: () => Promise<boolean>;
 		}> = [];
@@ -1178,6 +1179,10 @@ describe("market-maker slate (task.1791071066)", () => {
 			/** bug.5317: a scan waits here; tests hold it to flip the switch mid-scan. */
 			scanGate: Promise.resolve() as Promise<void>,
 			tokensGate: Promise.resolve() as Promise<void>,
+			/** bug.5291: the control read is stale and nothing else. */
+			controlStale: false,
+			/** bug.5291: the stopped job's first batch placed nothing. */
+			firstBatchPending: true,
 		};
 		const tokens = [
 			{ tokenId: TOKEN_A, outcome: "A" },
@@ -1389,6 +1394,7 @@ describe("market-maker slate (task.1791071066)", () => {
 				const readHoldings = opts.holdings;
 				return {
 					state: () => (scenario.jobStopped ? "stopped" : "resting"),
+					firstBatchPending: () => scenario.firstBatchPending,
 					...(readHoldings
 						? { holdings: () => readHoldings(assignment.conditionId) }
 						: {}),
@@ -1407,6 +1413,7 @@ describe("market-maker slate (task.1791071066)", () => {
 					captured === controlEpoch &&
 					(opts.journal?.controlFresh.value ?? true);
 			},
+			controlStale: () => scenario.controlStale,
 			onSlate: (snapshot) => {
 				slateSnapshots.push(snapshot);
 			},
@@ -3011,6 +3018,174 @@ describe("market-maker slate (task.1791071066)", () => {
 			}),
 		]);
 		await h.lane.stop();
+	});
+
+	describe("a control read stale inside the grace waits and never spends (bug.5291)", () => {
+		const journalOpts = (fresh: { value: boolean }) => ({
+			controlFresh: fresh,
+			revision: { value: 3 },
+			write: async (
+				_entry: unknown,
+				current: () => boolean,
+			): Promise<"written" | "stale"> => (current() ? "written" : "stale"),
+		});
+
+		it("makes an entry wait on a stale read, then enter once the read is fresh", async () => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				journal: journalOpts({ value: true }),
+			});
+			await h.prepare();
+			h.scenario.captureNull = true;
+			h.scenario.controlStale = true;
+			await h.transition();
+			expect(h.phase("entry_live_waiting")).toEqual([
+				expect.objectContaining({ reason: "control_stale" }),
+			]);
+			expect(h.phase("entry_revoked")).toEqual([]);
+			expect(h.started).toEqual([]);
+			h.scenario.captureNull = false;
+			h.scenario.controlStale = false;
+			h.nowRef.ms += 1_000;
+			await h.poll();
+			expect(h.started).toEqual([ids[0]]);
+			await h.lane.stop();
+		});
+
+		it("still spends an entry whose control is missing for another reason", async () => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				journal: journalOpts({ value: true }),
+			});
+			await h.prepare();
+			h.scenario.captureNull = true;
+			await h.transition();
+			expect(
+				h.phase("entry_revoked").map((l) => [l.revoke_phase, l.reason]),
+			).toEqual([["spent", "control_unavailable"]]);
+			await h.lane.stop();
+		});
+
+		it("abandons a waiting entry unarmed once the window ends, and never re-admits it", async () => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				firstEntryWindowMs: 5_000,
+				journal: journalOpts({ value: true }),
+			});
+			await h.prepare();
+			h.scenario.captureNull = true;
+			h.scenario.controlStale = true;
+			await h.transition();
+			expect(h.phase("entry_live_waiting")).toHaveLength(1);
+			h.nowRef.ms += 6_000;
+			await h.poll();
+			expect(
+				h.phase("entry_revoked").map((l) => [l.revoke_phase, l.reason]),
+			).toEqual([["unarmed", "entry_abandoned"]]);
+			h.scenario.captureNull = false;
+			h.scenario.controlStale = false;
+			await h.poll();
+			await h.run();
+			expect(h.started).toEqual([]);
+			await h.lane.stop();
+		});
+
+		it("answers wait to a stale first-batch read without latching, and allows once fresh", async () => {
+			const fresh = { value: true };
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				firstEntryWindowMs: 5_000,
+				journal: journalOpts(fresh),
+			});
+			await h.begin();
+			fresh.value = false;
+			h.scenario.controlStale = true;
+			expect(h.fences[0]?.()).toBe(false);
+			expect(h.batches[0]?.waitsForControl?.()).toBe(true);
+			expect(h.phase("initial_batch_refused")).toEqual([]);
+			expect(h.phase("initial_batch_waits_control")).toHaveLength(1);
+			fresh.value = true;
+			h.scenario.controlStale = false;
+			expect(h.fences[0]?.()).toBe(true);
+			expect(h.batches[0]?.waitsForControl?.()).toBe(false);
+			await h.lane.stop();
+		});
+
+		it("refuses structurally, not as a wait, when the stale read is not the only refusal", async () => {
+			const fresh = { value: true };
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				journal: journalOpts(fresh),
+			});
+			await h.begin();
+			fresh.value = false;
+			// Not stale: an Off or a new revision reads as control_inactive.
+			h.scenario.controlStale = false;
+			expect(h.fences[0]?.()).toBe(false);
+			expect(h.batches[0]?.waitsForControl?.()).toBe(false);
+			expect(h.phase("initial_batch_refused")).toEqual([
+				expect.objectContaining({ reason: "control_inactive" }),
+			]);
+			await h.lane.stop();
+		});
+
+		it("abandons a stopped first batch that waited out the window, but spends one that did not wait", async () => {
+			const outcome = async (stale: boolean, pending: boolean) => {
+				const fresh = { value: true };
+				const h = slateLane({
+					maxMarkets: 1,
+					live: games.slice(0, 1),
+					firstEntryWindowMs: 5_000,
+					journal: journalOpts(fresh),
+				});
+				await h.begin();
+				fresh.value = false;
+				h.scenario.controlStale = stale;
+				h.nowRef.ms += 6_000;
+				expect(h.fences[0]?.()).toBe(false);
+				h.scenario.jobStopped = true;
+				h.scenario.firstBatchPending = pending;
+				await h.run();
+				const revoked = h
+					.phase("entry_revoked")
+					.map((l) => [l.revoke_phase, l.reason]);
+				await h.lane.stop();
+				return revoked;
+			};
+			expect(await outcome(true, true)).toEqual([
+				["unarmed", "entry_abandoned"],
+			]);
+			// Orders may have been placed: the entry happened, as today.
+			expect(await outcome(true, false)).toEqual([
+				["spent", "session_stopped"],
+			]);
+			// The window ended without a stale read: a structural stop, as today.
+			expect(await outcome(false, true)).toEqual([
+				["spent", "session_stopped"],
+			]);
+		});
+
+		it("abandons a pending first batch at suspend and leaves a placed one entering", async () => {
+			const suspended = async (pending: boolean) => {
+				const fresh = { value: true };
+				const h = slateLane({
+					maxMarkets: 1,
+					live: games.slice(0, 1),
+					journal: journalOpts(fresh),
+				});
+				await h.begin();
+				h.scenario.firstBatchPending = pending;
+				await h.lane.suspend();
+				return h.phase("entry_revoked").map((l) => [l.revoke_phase, l.reason]);
+			};
+			expect(await suspended(true)).toEqual([["unarmed", "entry_abandoned"]]);
+			expect(await suspended(false)).toEqual([]);
+		});
 	});
 
 	it("finishes an active session and does not admit a previously unobserved live market", async () => {

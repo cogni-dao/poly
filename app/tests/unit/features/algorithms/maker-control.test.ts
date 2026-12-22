@@ -64,6 +64,23 @@ describe("maker control dispatch fence", () => {
 		expect(fence.allows("account", 2)).toBe(false);
 	});
 
+	it("names a snapshot refused only by age as stale, and nothing else (bug.5291)", () => {
+		let now = 1000;
+		const fence = createMakerControlFence(() => now);
+		expect(fence.staleOnly("account", 1)).toBe(false);
+		fence.update("account", { enabled: true, revision: 1 });
+		expect(fence.staleOnly("account", 1)).toBe(false);
+		now = 6000;
+		expect(fence.staleOnly("account", 1)).toBe(false);
+		now = 6001;
+		expect(fence.staleOnly("account", 1)).toBe(true);
+		expect(fence.staleOnly("account", 2)).toBe(false);
+		expect(fence.staleOnly("other", 1)).toBe(false);
+		fence.update("account", { enabled: false, revision: 2 });
+		now = 20_000;
+		expect(fence.staleOnly("account", 2)).toBe(false);
+	});
+
 	it("Off at a revision stays Off at that revision however old the read (bug.5242)", () => {
 		let now = 1000;
 		const fence = createMakerControlFence(() => now);
@@ -2825,6 +2842,83 @@ describe("leader maker control runtime", () => {
 		expect(boot).not.toHaveBeenCalled();
 		await runtime.stop();
 		vi.useRealTimers();
+	});
+	it("tags a dispatch refused by a stale control read, and only that one (bug.5291)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const row = {
+			billingAccountId: "acct",
+			environment: "candidate-a",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			revision: 2,
+			config: { ...VALID_POLICY, maxMarkets: 2 },
+			riskStart: new Date(1000),
+			updatedAt: new Date(),
+		};
+		let readsFail = false;
+		const executor = {
+			placeIntent: vi.fn(async (_i: unknown, fence: () => boolean) => {
+				if (!fence())
+					throw Object.assign(new Error("fenced"), {
+						name: "PolyTradeExecutorError",
+					});
+				return { ok: true };
+			}),
+			cancelOrderWithOutcome: vi.fn(),
+			getOrder: vi.fn(),
+		};
+		const runtime = startMakerControlRuntime({
+			environment: "candidate-a",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			current: () => true,
+			emit: vi.fn(),
+			store: {
+				listMakerControls: vi.fn(async () => {
+					if (readsFail) throw new Error("db down");
+					return [{ ...row }];
+				}),
+				setObservation: vi.fn(async () => {}),
+			},
+			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+			executor: async () => executor as never,
+		});
+		runtime.setObserver(async () => ({
+			enable: async () => {},
+			disable: async () => {},
+			stop: async () => {},
+		}));
+		try {
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(runtime.capture("acct")).not.toBeNull();
+			expect(runtime.controlStale("acct")).toBe(false);
+			readsFail = true;
+			await vi.advanceTimersByTimeAsync(7000);
+			// Older than 5 s, inside the 30 s grace: the fence refuses on age only.
+			expect(runtime.capture("acct")).toBeNull();
+			expect(runtime.controlStale("acct")).toBe(true);
+			expect(runtime.controlStale("acct", 2)).toBe(true);
+			expect(runtime.controlStale("acct", 3)).toBe(false);
+			expect(runtime.controlStale("other")).toBe(false);
+			const stale = await runtime
+				.place("acct", executor as never, {} as never)
+				.catch((error: unknown) => error as { fenceCause?: string });
+			expect(stale).toMatchObject({ fenceCause: "control_stale" });
+			// A refusal by the caller's own fence, with the read fresh, is not tagged.
+			readsFail = false;
+			await vi.advanceTimersByTimeAsync(1500);
+			expect(runtime.controlStale("acct")).toBe(false);
+			const own = await runtime
+				.place("acct", executor as never, {} as never, () => false)
+				.catch((error: unknown) => error as { fenceCause?: string });
+			expect((own as { fenceCause?: string }).fenceCause).toBeUndefined();
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
 	});
 	it("keeps observers running across Off/On/Off and only restarts on policy change", async () => {
 		vi.useFakeTimers();
