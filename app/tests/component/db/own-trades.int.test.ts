@@ -91,6 +91,7 @@ function ledgerFor() {
 	const db = getSeedDb() as unknown as Db;
 	return createOrderLedger({
 		db,
+		makerReadConcurrency: 1,
 		readDb: db,
 		hotDb: db,
 		appDb: getAppDb() as unknown as Db,

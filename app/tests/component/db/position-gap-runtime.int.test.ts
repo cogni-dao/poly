@@ -1537,6 +1537,7 @@ describe("position-gap runtime persistence", () => {
 		};
 		const ledger = createOrderLedger({
 			db,
+			makerReadConcurrency: 1,
 			readDb: db,
 			hotDb: db,
 			logger: {
@@ -1747,6 +1748,7 @@ describe("position-gap runtime persistence", () => {
 		};
 		const ledger = createOrderLedger({
 			db,
+			makerReadConcurrency: 1,
 			readDb: db,
 			hotDb: db,
 			logger: logger as never,
@@ -1798,6 +1800,7 @@ describe("position-gap runtime persistence", () => {
 		};
 		const ledger = createOrderLedger({
 			db,
+			makerReadConcurrency: 1,
 			readDb: db,
 			hotDb: db,
 			logger: logger as never,
@@ -2021,6 +2024,7 @@ describe("position-gap runtime persistence", () => {
 		).toMatchObject({ from: "verified", to: "verified" });
 		const ledgerPort = createOrderLedger({
 			db,
+			makerReadConcurrency: 1,
 			readDb: db,
 			hotDb: db,
 			logger: {

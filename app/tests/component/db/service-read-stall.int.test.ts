@@ -257,8 +257,8 @@ describe("service-read pool recovers from a blackholed socket (bug.5200)", () =>
     const ledger = createOrderLedger({
       db: serviceDb as unknown as PostgresJsDatabase<Record<string, unknown>>,
       hotDb: serviceDb as unknown as PostgresJsDatabase<Record<string, unknown>>,
+      makerReadConcurrency: 1,
       readDb: readDb as unknown as PostgresJsDatabase<Record<string, unknown>>,
-      serializeMakerReads: true,
       logger: silentLogger(),
       resolveExecutionMode: async () => "paper",
     });
