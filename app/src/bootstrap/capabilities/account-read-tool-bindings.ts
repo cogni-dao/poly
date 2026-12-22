@@ -25,6 +25,7 @@
  */
 
 import {
+	polyAccountReadAlgorithmFailuresOperation,
 	polyAccountReadAlgorithmNetPnlOperation,
 	polyAccountReadAlgorithmsOperation,
 	polyAccountReadCopySetupOperation,
@@ -33,27 +34,31 @@ import {
 	polyAccountReadCopyTradeOrdersOperation,
 	polyAccountReadCopyTradePnlOperation,
 	polyAccountReadMakerLedgerSnapshotOperation,
-	polyAccountReadAlgorithmFailuresOperation,
 	polyAccountReadMakerOrderLifecycleOperation,
-	polyAccountReadOwnTradesOperation,
+	polyAccountReadMakerStatusOperation,
 	polyAccountReadMarketDeltasOperation,
+	polyAccountReadOwnTradesOperation,
 	polyAccountReadPortfolioSnapshotOperation,
 	polyAccountReadRecentAttemptsOperation,
 	polyAccountReadTargetPositionsOperation,
 	polyAccountReadVenueOpenOrdersOperation,
 } from "@cogni/poly-node-contracts";
-
+import { makerStatusDeps } from "@/bootstrap/capabilities/maker-status-binding";
 import { sizingPolicyKindForTargetWallet } from "@/bootstrap/jobs/copy-trade-mirror.job";
 import { isPolyTraderWalletConfigured } from "@/bootstrap/poly-trader-wallet";
 import { readVenueOpenOrders } from "@/bootstrap/poly-venue-open-orders";
 import type { AccountReadToolBindings } from "@/features/agent-tools";
 import {
 	ACCOUNT_READ_TERMINAL_EVENTS,
+	algorithmFailuresAccountReadHandler,
+	algorithmFailuresExtra,
 	algorithmImplementationRevision,
 	algorithmNetPnlAccountReadHandler,
 	algorithmNetPnlExtra,
 	classifyInvestigationEvidenceError,
+	classifyMakerOrderLifecycleError,
 	classifyMarketDeltasError,
+	classifyOwnTradesError,
 	classifyRecentAttemptsError,
 	classifyTargetPositionsError,
 	copySetupAccountReadHandler,
@@ -68,16 +73,15 @@ import {
 	copyTradePnlExtra,
 	makerLedgerSnapshotAccountReadHandler,
 	makerLedgerSnapshotExtra,
-	algorithmFailuresAccountReadHandler,
-	algorithmFailuresExtra,
-	classifyMakerOrderLifecycleError,
-	classifyOwnTradesError,
 	makerOrderLifecycleAccountReadHandler,
 	makerOrderLifecycleExtra,
-	ownTradesAccountReadHandler,
-	ownTradesExtra,
+	makerStatusAccountReadHandler,
+	makerStatusCache,
+	makerStatusExtra,
 	marketDeltasAccountReadHandler,
 	marketDeltasExtra,
+	ownTradesAccountReadHandler,
+	ownTradesExtra,
 	PORTFOLIO_SNAPSHOT_TERMINAL_EVENT,
 	portfolioSnapshotAccountReadHandler,
 	portfolioSnapshotExtra,
@@ -142,9 +146,7 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 	}),
 	"poly.copy-trade.orders.v1": () => ({
 		eventName:
-			ACCOUNT_READ_TERMINAL_EVENTS[
-				polyAccountReadCopyTradeOrdersOperation.id
-			],
+			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadCopyTradeOrdersOperation.id],
 		handler: copyTradeOrdersAccountReadHandler,
 		extra: copyTradeOrdersExtra,
 	}),
@@ -169,9 +171,7 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 	},
 	"poly.account.target-positions.v1": () => ({
 		eventName:
-			ACCOUNT_READ_TERMINAL_EVENTS[
-				polyAccountReadTargetPositionsOperation.id
-			],
+			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadTargetPositionsOperation.id],
 		handler: targetPositionsAccountReadHandler({
 			resolveEffectiveKind: sizingPolicyKindForTargetWallet,
 		}),
@@ -225,6 +225,13 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 		handler: algorithmFailuresAccountReadHandler,
 		extra: algorithmFailuresExtra,
 	}),
+	"poly.account.maker-status.v1": () => ({
+		eventName:
+			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadMakerStatusOperation.id],
+		handler: makerStatusAccountReadHandler(makerStatusDeps()),
+		cache: makerStatusCache(),
+		extra: makerStatusExtra,
+	}),
 	"poly.account.own-trades.v1": () => ({
 		eventName:
 			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadOwnTradesOperation.id],
@@ -234,17 +241,13 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 	}),
 	"poly.account.algorithm-net-pnl.v1": () => ({
 		eventName:
-			ACCOUNT_READ_TERMINAL_EVENTS[
-				polyAccountReadAlgorithmNetPnlOperation.id
-			],
+			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadAlgorithmNetPnlOperation.id],
 		handler: algorithmNetPnlAccountReadHandler,
 		extra: algorithmNetPnlExtra,
 	}),
 	"poly.account.venue-open-orders.v1": () => ({
 		eventName:
-			ACCOUNT_READ_TERMINAL_EVENTS[
-				polyAccountReadVenueOpenOrdersOperation.id
-			],
+			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadVenueOpenOrdersOperation.id],
 		// The venue is read after authorization and outside the transaction;
 		// the saved-fact handler is never the source for this operation.
 		handler: async () => ({ status: "unavailable" as const }),
