@@ -6017,6 +6017,178 @@ describe("delayed-start period=null grace window for period-gated sports (bug.51
 		expect(started).toEqual([]);
 		await lane.stop();
 	});
+
+	it("a held game read (same observation, same sequence) keeps readiness through a missed poll; a null observation drops it (bug.5275)", async () => {
+		const startMs = BASE_NOW + 30_000;
+		const clock = { ms: BASE_NOW };
+		const callbacks = new Map<string, () => void>();
+		const bookCallbacks = new Map<string, () => void>();
+		const started: string[] = [];
+		const lines: Array<Record<string, unknown>> = [];
+		const capture = {
+			debug() {},
+			info(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			warn(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			error(fields: Record<string, unknown>) {
+				lines.push(fields);
+			},
+			child() {
+				return capture;
+			},
+		};
+		const market = (id: string): MarketMakerGameMarket => ({
+			conditionId: id,
+			eventId: `evt-${id}`,
+			eventSlug: `epl-${id}-2026-12-15`,
+			marketSlug: `epl-${id}-ml`,
+			sportTag: "soccer",
+			sportsMarketType: "moneyline",
+			acceptingOrders: true,
+			closed: false,
+			tokens: TOKENS,
+			tickSize: 0.01,
+			outcomeCount: 2,
+			liquidityUsd: 15_000,
+			bestBid: 0.48,
+			bestAsk: 0.5,
+			volumeUsd: 10_000,
+			endDate: new Date(startMs + 6 * 3_600_000).toISOString(),
+			state: {
+				teams: [],
+				period: null,
+				ended: false,
+				score: null,
+				startedAt: new Date(startMs).toISOString(),
+				finishedAt: null,
+				sport: "soccer",
+			},
+		});
+		const candidates = [market("0xsoc-held"), market("0xsoc-null")];
+		// One observation object per feed; a held read is this same object, presented again.
+		const observations = new Map<
+			string,
+			{
+				market: MarketMakerGameMarket | null;
+				observedAtMs: number;
+				sequence: number;
+			}
+		>();
+		const poll = (id: string, good: boolean) => {
+			const prior = observations.get(id);
+			observations.set(id, {
+				market: good
+					? withNormalizedLifecycle(
+							required(candidates.find((c) => c.conditionId === id)),
+							clock.ms,
+						)
+					: null,
+				observedAtMs: clock.ms,
+				sequence: (prior?.sequence ?? 0) + 1,
+			});
+		};
+		for (const c of candidates) poll(c.conditionId, true);
+		const lane = startMarketMakerLane({
+			lane: {
+				...LANE,
+				market: { kind: "ranked_universe", liveSlots: 2, paperSlots: 0 },
+				maxMarkets: 2,
+				config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 2 },
+			},
+			listGameMarkets: async () =>
+				candidates.map((c) => withNormalizedLifecycle(c, clock.ms)),
+			listUniverse: async () => ({
+				markets: candidates.map((c) => withNormalizedLifecycle(c, clock.ms)),
+				truncatedByType: {},
+				pageCapRows: 2500,
+			}),
+			readConditionTokens: async () => TOKENS,
+			createFeed: (assignment) => ({
+				current: () => ({
+					conditionId: assignment.conditionId,
+					game: null,
+					tokens: TOKENS.map((token) => ({
+						...token,
+						book: {
+							...required(top(token.tokenId, 0.45, 0.5).book),
+							observedAtMs: clock.ms,
+						},
+						metadata: { ...RULES, observedAtMs: clock.ms },
+					})),
+				}),
+				gameObservation: () => observations.get(assignment.conditionId) ?? null,
+				subscribe: (callback) => {
+					bookCallbacks.set(assignment.conditionId, () => callback(clock.ms));
+					return () => bookCallbacks.delete(assignment.conditionId);
+				},
+				subscribeGame: (callback) => {
+					callbacks.set(assignment.conditionId, callback);
+					return () => callbacks.delete(assignment.conditionId);
+				},
+				stop() {},
+				refresh: async () => {},
+				bookQuality: () => ({}),
+			}),
+			startJob: (assignment) => {
+				started.push(assignment.conditionId);
+				return { state: () => "resting", stop: async () => {} };
+			},
+			captureExecution: () => () => true,
+			logger: capture,
+			now: () => clock.ms,
+			monotonicNow: () => clock.ms,
+			setTimeout: (() => 0) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+		});
+		const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+		await lane.setExecution(true);
+		await settle();
+		expect(lines.filter((l) => l.phase === "entry_ready")).toHaveLength(2);
+
+		// Healthy polls every 10 s up to +30 s, each a new good observation.
+		for (let i = 0; i < 3; i++) {
+			clock.ms += 10_000;
+			for (const c of candidates) {
+				poll(c.conditionId, true);
+				bookCallbacks.get(c.conditionId)?.();
+				callbacks.get(c.conditionId)?.();
+			}
+			await settle();
+		}
+		expect(lines.some((l) => l.phase === "entry_readiness_lost")).toBe(false);
+
+		// A poll is missed. Held: the same observation, same sequence, presented again.
+		// Null: today's handling of the failed poll.
+		clock.ms += 10_000;
+		poll("0xsoc-null", false);
+		callbacks.get("0xsoc-held")?.();
+		callbacks.get("0xsoc-null")?.();
+		await settle();
+		const lost = lines.filter((l) => l.phase === "entry_readiness_lost");
+		expect(lost).toEqual([
+			expect.objectContaining({
+				condition_id: "0xsoc-null",
+				reason: "game_read_unavailable",
+			}),
+		]);
+
+		// The Residual: the next good read lands 20.5 s after the held one, past the
+		// 2-period limit, so the held session still ends at game_poll_gap.
+		clock.ms += 10_500;
+		poll("0xsoc-held", true);
+		callbacks.get("0xsoc-held")?.();
+		await settle();
+		expect(
+			lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" && l.condition_id === "0xsoc-held",
+			),
+		).toEqual([expect.objectContaining({ reason: "game_poll_gap" })]);
+		await lane.stop();
+	});
 });
 
 describe("kickoff transient book grace and bounded startedAt schedule drift (bug.5151)", () => {

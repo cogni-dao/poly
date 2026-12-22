@@ -30,6 +30,9 @@ export const MarketMakerPlannerConfigSchema = z
 		firstEntryWindowMs: z.number().int().min(1_000).max(60_000).optional(),
 		// Lane-only entry phase (task.1791071225); absent = start-of-game entry.
 		entryPhase: z.literal("live").optional(),
+		// Lane-only game-read hold (bug.5275): 1 keeps the last good game read across one
+		// failed poll; absent or 0 = today's behaviour. Other values are rejected here.
+		gameMissedPollsHeld: z.union([z.literal(0), z.literal(1)]).optional(),
 		pairSum: z.number().gt(0).lt(2),
 		levels: z.literal(1),
 		sizeShares: z.number().positive(),
