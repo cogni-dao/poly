@@ -136,7 +136,11 @@ describe("paper account dashboard onboarding", () => {
       screen.getByRole("button", { name: "Start paper trading" })
     ).toBeInTheDocument();
     expect(screen.getByText(/\$10,000 simulated balance/i)).toBeInTheDocument();
-    expect(screen.getByText(/\$20 per order and \$200 per day/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/You set loss and capital limits per algorithm/i),
+    ).toBeInTheDocument();
+    // ONE_CAP_LAYER (grant-custody-limit-homes slice 1): no grant numbers offered.
+    expect(screen.queryByText(/per order/i)).not.toBeInTheDocument();
     expect(
       screen.getByRole("link", { name: "Connect live wallet →" })
     ).toHaveAttribute("href", "/credits");
@@ -165,7 +169,6 @@ describe("paper account dashboard onboarding", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         seedUsdc: 10_000,
-        defaultGrant: { perOrderUsdcCap: 20, dailyUsdcCap: 200 },
       }),
     });
     await waitFor(() =>

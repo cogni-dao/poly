@@ -90,7 +90,7 @@ async function fetchWalletStatus(): Promise<PolyWalletStatusOutput> {
  * only, and its money limits are the algorithm's `risk` fields (ONE_CAP_LAYER,
  * https://poly.cognidao.org/knowledge/grant-custody-limit-homes).
  */
-export const PAPER_ACCOUNT_TERMS = {
+const PAPER_ACCOUNT_TERMS = {
   seedUsdc: 10_000,
 } as const;
 

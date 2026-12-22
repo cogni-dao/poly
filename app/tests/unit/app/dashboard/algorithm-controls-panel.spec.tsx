@@ -3,10 +3,7 @@
 
 /** AlgorithmControlsPanel + MakerActivityCard unit tests. @vitest-environment jsdom */
 
-import {
-	MAKER_OBSERVATION_TTL_MS,
-	polyPaperAccountCreateOperation,
-} from "@cogni/poly-node-contracts";
+import { MAKER_OBSERVATION_TTL_MS } from "@cogni/poly-node-contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
 	act,
@@ -927,18 +924,5 @@ describe("MakerActivityCard", () => {
 
 		const stalledBadge = await screen.findByText(/Stalled · 20m ago/);
 		expect(stalledBadge.className).toContain("text-destructive");
-	});
-});
-
-describe("dashboard paper account terms", () => {
-	it("creates an ordinary paper account with no grant numbers (ONE_CAP_LAYER)", async () => {
-		const { PAPER_ACCOUNT_TERMS } = await import(
-			"@/app/(app)/dashboard/_components/TradingWalletCard"
-		);
-		expect(PAPER_ACCOUNT_TERMS).toEqual({ seedUsdc: 10_000 });
-		expect(
-			polyPaperAccountCreateOperation.input.safeParse(PAPER_ACCOUNT_TERMS)
-				.success,
-		).toBe(true);
 	});
 });
