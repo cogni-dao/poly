@@ -1,0 +1,68 @@
+Pre-registration, task.1791071222, written 2026-12-21 ~23:45Z before any candidate output was read.
+
+Data: 14 captures at /Users/derek/conductor/workspaces/poly/fable-dev-manager/.context/captures (read-only), 10 events.
+Split, time-forward: FIT = the 10 first-segment captures (start 18:40:28Z). TEST = the 4 "-b" continuations
+(start 19:14:20Z: cbb-applst-grmbst, cs2-buster-shad, dota2-spirit1-ic, nhl-wsh-tor). No candidate or threshold
+was fitted on TEST.
+
+Engine: scripts/quant/planner-replay-lib.ts runReplay (queue-behind fill model, cycle 5 s, place latency 500 ms,
+mid markout at 60 s and 300 s), real planTwoSidedQuotes. Candidates are one wrapper rule applied to the
+planner's output: a withheld leg drops its quote and intent and cancels our order on that token.
+
+Base config P = production revision 43, hash sha256:0ff73d82 (R + minHalfSpreadCents 1, pairSum 0.98,
+maxHedgePairSum 0.05, maxUnhedgedCostUsd 2, inventoryCapShares 5).
+Mechanism regime U = P with inventory throttles lifted (inventoryCapShares 1000, maxUnhedgedCostUsd 1000,
+marketCapUsd 10000) so the pricing rule fills often enough to read; U is a chooser aid, not a config to ship.
+
+Candidates (one planner rule each; grid read on FIT only):
+ K1 queue-imbalance gate: withhold a leg when its top imbalance bidSz/(bidSz+askSz) < theta, theta in {0.2, 0.33, 0.5}.
+ K2 downtick gate: withhold a leg when its own latest mid is below its 5 s median mid by >= d ticks, d in {0.5, 1}.
+ K3 thin-touch gate: withhold a leg when its best-bid queue is under S shares, S in {50, 200, 1000}.
+
+Choose on FIT: per family, the grid value with the highest pooled 300 s markout in regime U that keeps at least
+30% of P's U-regime fills. Carry exactly that value to TEST.
+Read on TEST (one read): pooled share-weighted markout at 60 s and 300 s with n fills and n events, both regimes,
+beside P. A candidate passes the chooser when, on TEST in regime U, both horizons are >= 0 and above P,
+and it keeps >= 30% of P's fills. The paper-arm pick is the passing candidate with the highest 300 s markout;
+if none passes, the best TEST improvement over P is reported as "not passed" and no arm is asked for.
+Rule out (falsifier for any pick): the gain disappears when the single best TEST event is dropped, or the gain
+comes only from fewer fills (kept fills' markout not above P's).
+
+Addendum 1 (written after the planner-level run was read; what had been seen: fill counts only).
+The planner-level run produced 1 FIT and 3 TEST fills at P, 3 and 7 under U: no chooser can read n under 10.
+Diagnosis (nhl-wsh-tor -b, regime U): 2,037 quoted market-cycles, 177 intents, 1 fill. The v1 bid is
+floor(fair - 1 tick); in a 1-tick-spread book it rests one tick behind the best bid and fills only when a print
+trades through the touch. The planner-level table is reported as recorded, with its n, and decides nothing.
+
+Powered read added (B-series), same split, same candidates and grids, same choose and pass rules:
+For every taker print in the 14 captures, the pressured leg is the token whose bid it hits (a SELL print on the
+token, or a BUY print on its complement at 1 - price). Using that leg's book 1,000 ms before the print (the
+time a gate must decide by), compute the production bid q = floor(mid*ticks - 1) / ticks (minHalfSpreadCents 1,
+latest mid, no smoothing; legs with fair outside 0.20..0.80 or spread above 10 c are skipped as production
+skips them). The print would fill q when its price < q, or equals q and its size exceeds the displayed size at q
+1,000 ms before. Fill price q, 5 shares. Markout = leg mid at t+60 s and t+300 s minus q, in cents.
+Each candidate gate is evaluated on the same lagged book. One unit per fill; event-clustered t as well.
+Biases: our order never moves the book; inventory, pause and pair rules are ignored (the gates are leg rules).
+
+Addendum 2 (written 2026-12-22 ~00:05Z after the B-series FIT and TEST were read; results-b1.txt).
+Read: no gate passes. FIT picks K1 0.5 and K2 0.5 tick (K3 keeps under 30% at every S); on TEST K1 0.5 reads
+-7.89 c at 300 s against P -5.31, K2 0.5 tick -4.50. 358 of 366 TEST opportunities are prints through our level.
+New candidate, conceived from prior evidence (T15: an average print marks out +0.28 c to a maker bid at the touch,
+sweeps -0.36; T19: front of queue -0.58 c at 60 s against back -2.04 c) and from one TEST descriptive line
+(8 at-level fills, +4.00 c at 300 s). Because TEST was read before it, TEST is NOT a clean holdout for it.
+ K4 round toward the touch: the v1 bid is ceil(fair*ticks - h_ticks) instead of floor(...). In a 1-tick book it
+ joins the best bid instead of resting one tick behind it; in a 3-tick book it improves the bid by one tick and
+ rests alone at the front. Fill rule as addendum 1, with queue ahead = displayed size at the new price 1,000 ms
+ before (0 when the price improves the book).
+Its clean read is a fresh capture window (games not yet recorded) or the paper arm itself.
+
+Addendum 3 (2026-12-22 ~00:50Z, after a fresh review of PR #664; all B-series output had been read).
+Correction, not a new candidate: the B-series counted every print as a fill, so one sweep (several prints, or a
+SELL on A plus the mirrored BUY on B) counted several times. A resting 5-share bid fills once. Primary results now
+keep one fill per leg per 5 s (the planner cycle): results-b1-dedupe.txt, results-k4-dedupe.txt. DEDUPE=0
+reproduces the first read (results-b1.txt, results-k4.txt). The B-series reads production config P only; the
+regime-U wording above applies to the planner-level run. The pass rule is unchanged. FIT picks under dedupe:
+K1 0.5 (-5.18), K2 0.5 tick (-4.60), K3 50 (keeps 31%; -5.75).
+The dedupe was applied after TEST had been read. It moved K1 from worst on TEST (-7.89 against -5.31) to best
+(-1.94 against -3.25). The FIT picks above were re-derived on FIT after the change: K1 and K2 are unchanged, and K3 is
+now picked at S=50.
