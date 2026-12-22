@@ -3011,6 +3011,205 @@ describe("leader maker control runtime", () => {
 			vi.useRealTimers();
 		}
 	});
+	describe("a configure while On replaces the observer, so the new one restores (bug.5306)", () => {
+		// Grounding: maker-restore-in-play, poly-algorithm-contract. The restore read runs
+		// only at observer boot, so every revision change while On must boot a new observer;
+		// an Off then On keeps the warm one. Each row runs across passes, including the
+		// stop's .finally re-entry of reconcile().
+		const setup = async (
+			opts: { enableGate?: () => Promise<void>; failRead?: () => boolean } = {},
+		) => {
+			const { startMakerControlRuntime } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			const row = {
+				billingAccountId: "acct",
+				environment: "candidate-a",
+				algorithmId: "poly.market-maker.two-sided",
+				desiredEnabled: false,
+				revision: 1,
+				enabledRevision: null as number | null,
+				config: { ...VALID_POLICY, maxMarkets: 2 },
+				riskStart: new Date(1000),
+				updatedAt: new Date(),
+			};
+			const events: string[] = [];
+			const runtime = startMakerControlRuntime({
+				environment: "candidate-a",
+				leaderEpoch: 1,
+				buildSha: "sha",
+				current: () => true,
+				emit: vi.fn(),
+				store: {
+					listMakerControls: vi.fn(async () => {
+						if (opts.failRead?.())
+							throw Object.assign(new Error("timeout"), { code: "57014" });
+						return [{ ...row }];
+					}),
+					setObservation: vi.fn(async () => {}),
+				},
+				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+				executor: async () =>
+					({
+						placeIntent: vi.fn(),
+						cancelOrderWithOutcome: vi.fn(),
+						getOrder: vi.fn(),
+					}) as never,
+			});
+			runtime.setObserver(async (control) => {
+				events.push(`boot:r${control.revision}`);
+				return {
+					enable: async () => {
+						events.push(`enable:r${control.revision}`);
+						await opts.enableGate?.();
+					},
+					disable: async () => {
+						events.push(`disable:r${control.revision}`);
+					},
+					suspend: async () => {
+						events.push(`suspend:r${control.revision}`);
+					},
+					stop: async () => {
+						events.push(`stop:r${control.revision}`);
+					},
+				};
+			});
+			const on = async (revision: number) => {
+				row.desiredEnabled = true;
+				row.revision = revision;
+				row.enabledRevision = revision;
+				await vi.advanceTimersByTimeAsync(1000);
+			};
+			return { runtime, row, events, on };
+		};
+		const afterFirstEnable = ["boot:r1", "enable:r1"];
+
+		it("a configure that re-sends the same policy boots a new observer and enables on it", async () => {
+			vi.useFakeTimers();
+			const { runtime, row, events, on } = await setup();
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				await on(2);
+				expect(events).toEqual(afterFirstEnable);
+				row.revision = 3; // configure while On; policy and enabled_revision unchanged
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(events).toEqual([
+					...afterFirstEnable,
+					"disable:r1",
+					"stop:r1",
+					"boot:r3",
+					"enable:r3",
+				]);
+			} finally {
+				await runtime.stop();
+				vi.useRealTimers();
+			}
+		});
+
+		it("a policy changed and back before the next poll also boots a new observer", async () => {
+			vi.useFakeTimers();
+			const { runtime, row, events, on } = await setup();
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				await on(2);
+				// Two configures between polls: the runtime only sees revision 4 with the
+				// original policy.
+				row.revision = 4;
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(events).toEqual([
+					...afterFirstEnable,
+					"disable:r1",
+					"stop:r1",
+					"boot:r4",
+					"enable:r4",
+				]);
+			} finally {
+				await runtime.stop();
+				vi.useRealTimers();
+			}
+		});
+
+		it("a configure during a stale-read suspension boots a new observer when reads resume", async () => {
+			vi.useFakeTimers();
+			let failing = false;
+			const { runtime, row, events, on } = await setup({
+				failRead: () => failing,
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				await on(2);
+				failing = true;
+				await vi.advanceTimersByTimeAsync(40_000);
+				expect(events).toContain("suspend:r1");
+				row.revision = 3; // the configure lands while reads fail
+				failing = false;
+				await vi.advanceTimersByTimeAsync(5000);
+				const tail = events.slice(events.indexOf("suspend:r1") + 1);
+				expect(tail).toEqual(["stop:r1", "boot:r3", "enable:r3"]);
+			} finally {
+				await runtime.stop();
+				vi.useRealTimers();
+			}
+		});
+
+		it("a configure landing while an enable is in flight boots a new observer", async () => {
+			vi.useFakeTimers();
+			let release: () => void = () => {};
+			let gated = true;
+			const { runtime, row, events, on } = await setup({
+				enableGate: () =>
+					gated
+						? new Promise<void>((resolve) => {
+								release = () => {
+									gated = false;
+									resolve();
+								};
+							})
+						: Promise.resolve(),
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				await on(2);
+				expect(events).toEqual(afterFirstEnable);
+				row.revision = 3; // configure while the enable at revision 2 is pending
+				await vi.advanceTimersByTimeAsync(1000);
+				release();
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(events).toEqual([
+					...afterFirstEnable,
+					"disable:r1",
+					"stop:r1",
+					"boot:r3",
+					"enable:r3",
+				]);
+			} finally {
+				await runtime.stop();
+				vi.useRealTimers();
+			}
+		});
+
+		it("an Off then On keeps the warm observer (fresh enable restores nothing)", async () => {
+			vi.useFakeTimers();
+			const { runtime, row, events, on } = await setup();
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				await on(2);
+				row.desiredEnabled = false;
+				row.revision = 3;
+				row.enabledRevision = null;
+				await vi.advanceTimersByTimeAsync(1000);
+				await on(4);
+				expect(events).toEqual([
+					...afterFirstEnable,
+					"disable:r1",
+					"enable:r1",
+				]);
+			} finally {
+				await runtime.stop();
+				vi.useRealTimers();
+			}
+		});
+	});
 	it("resolves and validates entry config defaults from account control policy", async () => {
 		const { resolveMarketMakerEntryConfig } = await import(
 			"@/bootstrap/jobs/market-maker-quote.job"
