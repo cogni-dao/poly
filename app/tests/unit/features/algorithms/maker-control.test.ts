@@ -3867,7 +3867,7 @@ describe("maker observation availability", () => {
 });
 
 describe("orphan 27a13983 recovery and boot failure handling", () => {
-	it("waits for the boot sweep and retains only a verified exact order until Off", async () => {
+	it("waits for the boot sweep and retains nothing: every identified owned order on a restored market is cancelled (bug.5306)", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(
 			"@/features/algorithms/market-maker/runtime"
@@ -3881,7 +3881,6 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			environment,
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
-			priorEnabled: true,
 			revision: 1,
 			config: VALID_POLICY,
 			riskStart: new Date(0),
@@ -3890,7 +3889,11 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 		const retained = new Map([[id, new Map()]]);
 		const enable = vi.fn(async () => {}),
 			disable = vi.fn(async () => {}),
-			cancel = vi.fn(async () => ({ status: "canceled" }));
+			cancel = vi.fn(async () => {
+				listed = false;
+				return { status: "canceled" };
+			});
+		let listed = true;
 		const rt = startMakerControlRuntime({
 			current: () => true,
 			environment,
@@ -3929,17 +3932,19 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			} as never,
 			resolveVenue: async () => "live",
 			readVenue: async () => ({
-				orders: [
-					{
-						orderId,
-						conditionId: id,
-						tokenId: "1001",
-						price: "0.47",
-						side: "BUY",
-						originalSize: "5",
-						matchedSize: "0",
-					},
-				],
+				orders: listed
+					? [
+							{
+								orderId,
+								conditionId: id,
+								tokenId: "1001",
+								price: "0.47",
+								side: "BUY",
+								originalSize: "5",
+								matchedSize: "0",
+							},
+						]
+					: [],
 			}),
 			executor: async () =>
 				({
@@ -3962,15 +3967,86 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 				stop: vi.fn(async () => {}),
 				recovery: { revision: 1, venue: "live", markets: () => retained },
 			}));
-			await vi.advanceTimersByTimeAsync(1100);
+			await vi.advanceTimersByTimeAsync(3000);
+			// Nothing is retained: the order is cancelled, and execution starts only
+			// on the pass after the venue no longer lists it.
+			expect(retained.get(id)?.size).toBe(0);
+			expect(cancel).toHaveBeenCalledWith(orderId);
 			expect(enable).toHaveBeenCalledOnce();
-			expect(retained.get(id)?.has(orderId)).toBe(true);
-			expect(cancel).not.toHaveBeenCalled();
 			control.desiredEnabled = false;
 			control.revision++;
 			await vi.advanceTimersByTimeAsync(1500);
 			expect(disable).toHaveBeenCalledOnce();
-			expect(cancel).toHaveBeenCalledWith(orderId);
+		} finally {
+			await rt.stop();
+			vi.useRealTimers();
+		}
+	});
+	it("a listed order the ledger does not hold on a restored market is never cancelled and blocks the first placement (bug.5165, bug.5306)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const id = `0x${"1".repeat(64)}`,
+			billingAccountId = "acct",
+			environment = "candidate-a";
+		const control = {
+			billingAccountId,
+			environment,
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			revision: 1,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
+			updatedAt: new Date(),
+		};
+		const enable = vi.fn(async () => {}),
+			cancel = vi.fn(async () => ({ status: "canceled" }));
+		const rt = startMakerControlRuntime({
+			current: () => true,
+			environment,
+			leaderEpoch: 1,
+			buildSha: "new",
+			emit: vi.fn(),
+			store: {
+				listMakerControls: async () => [{ ...control }],
+				setObservation: vi.fn(),
+			},
+			ledger: {
+				listMakerRecoveryPage: async () => [],
+				recordMakerCancelAck: vi.fn(),
+				updateStatus: vi.fn(),
+			} as never,
+			resolveVenue: async () => "live",
+			readVenue: async () => ({
+				orders: [
+					{
+						orderId: "unknown",
+						conditionId: id,
+						tokenId: "1001",
+						price: "0.47",
+						side: "BUY",
+						originalSize: "5",
+						matchedSize: "0",
+					},
+				],
+			}),
+			executor: async () => ({ cancelOrderWithOutcome: cancel }) as never,
+		});
+		try {
+			rt.setObserver(async () => ({
+				enable,
+				disable: vi.fn(async () => {}),
+				stop: vi.fn(async () => {}),
+				recovery: {
+					revision: 1,
+					venue: "live",
+					markets: () => new Map([[id, new Map()]]),
+				},
+			}));
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(cancel).not.toHaveBeenCalled();
+			expect(enable).not.toHaveBeenCalled();
 		} finally {
 			await rt.stop();
 			vi.useRealTimers();
@@ -3990,7 +4066,6 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			environment,
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
-			priorEnabled: true,
 			revision: 1,
 			config: VALID_POLICY,
 			riskStart: new Date(0),
@@ -4002,7 +4077,11 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 				.mockRejectedValueOnce(new Error("maker_recovery_stale")),
 			disable = vi.fn(async () => {}),
 			abortEnable = vi.fn(async () => {}),
-			cancel = vi.fn(async () => ({ status: "canceled" }));
+			cancel = vi.fn(async () => {
+				listed = false;
+				return { status: "canceled" };
+			});
+		let listed = true;
 		const rt = startMakerControlRuntime({
 			current: () => true,
 			environment,
@@ -4041,17 +4120,19 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			} as never,
 			resolveVenue: async () => "live",
 			readVenue: async () => ({
-				orders: [
-					{
-						orderId,
-						conditionId: id,
-						tokenId: "1001",
-						price: "0.47",
-						side: "BUY",
-						originalSize: "5",
-						matchedSize: "0",
-					},
-				],
+				orders: listed
+					? [
+							{
+								orderId,
+								conditionId: id,
+								tokenId: "1001",
+								price: "0.47",
+								side: "BUY",
+								originalSize: "5",
+								matchedSize: "0",
+							},
+						]
+					: [],
 			}),
 			executor: async () =>
 				({
@@ -4075,11 +4156,12 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 				stop: vi.fn(async () => {}),
 				recovery: { revision: 1, venue: "live", markets: () => retained },
 			}));
-			await vi.advanceTimersByTimeAsync(1100);
+			await vi.advanceTimersByTimeAsync(3000);
 			expect(enable).toHaveBeenCalledOnce();
 			expect(abortEnable).toHaveBeenCalledOnce();
 			expect(disable).not.toHaveBeenCalled();
-			expect(cancel).not.toHaveBeenCalled();
+			// Nothing is retained: the sweep cancelled the identified order.
+			expect(cancel).toHaveBeenCalledWith(orderId);
 			await vi.advanceTimersByTimeAsync(4000);
 			expect(enable).toHaveBeenCalledTimes(2);
 			expect(abortEnable).toHaveBeenCalledOnce();
@@ -4106,7 +4188,6 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 				environment: "preview",
 				algorithmId: "poly.market-maker.two-sided",
 				desiredEnabled: true,
-				priorEnabled: true,
 				revision: 1,
 				config: VALID_POLICY,
 				riskStart: new Date(0),
@@ -4177,7 +4258,6 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			environment: "preview",
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
-			priorEnabled: true,
 			revision: 1,
 			config: VALID_POLICY,
 			riskStart: new Date(0),
@@ -4258,7 +4338,6 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			environment,
 			algorithmId: "poly.market-maker.two-sided",
 			desiredEnabled: true,
-			priorEnabled: true,
 			revision: 1,
 			config: VALID_POLICY,
 			riskStart: new Date(0),
