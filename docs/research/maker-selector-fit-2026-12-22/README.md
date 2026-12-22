@@ -53,3 +53,26 @@ Each fact leans negative, so the union rule drops 95% of markets. Kept − dropp
 ## Run
 
 From this directory: `python3 scripts/fit.py`. It reuses `pnl.py` from `../maker-market-type-2026-12-19/scripts`. `prod.json` and `prod_mk.json` come from that directory's `pull.py` (wallet, start 2026-12-05) and `gamma.py`. Raw pulls are not committed. `results.txt` is the one run.
+
+## Pre-registration 6: score trained on RN1, tested on our markets — FAIL
+
+Pre-registered on the item (rev 17) before RN1 was pulled. Data:
+- RN1 (`0x2005d16a84ceefa912d4e380cd32e7ff827875ea`): 104,642 fills, 16,814 resolved markets from 12-05 to 12-21. FIT 11,351, TEST 5,463.
+- Ours: the same 551 markets as pre-registration 5.
+
+Method:
+- **Score:** the sum of the six fact effects. Each effect is a level's mean ROI on RN1 FIT minus the RN1 base, shrunk by n/(n+200), and set to 0 below n 50. The sixth fact is sibling markets of the same event entered before.
+- **Threshold:** the median score of our FIT markets.
+
+| our TEST | n | mean USDC | total USDC |
+|---|---|---|---|
+| all | 209 | −0.251 | −52.55 |
+| kept | 116 | −0.179 | −20.72 |
+| dropped | 93 | −0.342 | −31.83 |
+
+Kept minus dropped is +0.164 USDC per market, Welch t 0.26. The kept mean is below 0, so the result is FAIL.
+Out of time on RN1 TEST, the score points the wrong way: kept ROI −0.050 against dropped −0.010, t −0.32.
+
+The per-market mean ROI is outlier-driven. For example, the effect for `bol1` is +3.3 ROI on n 103, driven by cheap longshot buys. A cost-weighted target would be the next pre-registration, not a refit of this one.
+
+Run: `python3 scripts/pull_rn1.py`, then `gamma.py rn1.json rn1_mk.json`, then `python3 scripts/fit2.py rn1.json rn1_mk.json prod.json prod_mk.json`. Output: `results-rn1.txt`.

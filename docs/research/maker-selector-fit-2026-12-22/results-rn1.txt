@@ -1,0 +1,19 @@
+RN1 resolved markets 16814 (FIT 11351, TEST 5463); ours 551 (FIT 342, TEST 209)
+RN1 FIT base ROI +0.0393; threshold (median score of our FIT) +0.08405
+10 largest |effects| (RN1 FIT ROI vs base, shrunk):
+  f1 bol1         n    103 effect +3.3094
+  f2 soccer_exact_score n    891 effect +0.9984
+  f6 0            n   2715 effect +0.3726
+  f3 >=60         n   3830 effect +0.2148
+  f1 cwbb         n    170 effect +0.2040
+  f1 sea          n    333 effect -0.1768
+  f1 elc          n    260 effect -0.1590
+  f5 0-6          n   3850 effect +0.1529
+  f1 lal          n    375 effect +0.1502
+  f2 totals       n   3783 effect -0.1485
+OUR TEST all n 209 mean -0.251 total -52.55
+OUR TEST kept n 116 mean -0.179 total -20.72
+OUR TEST dropped n 93 mean -0.342 total -31.83
+kept-dropped +0.164 USDC per market, Welch t 0.26
+VERDICT: FAIL (a) kept mean >= 0: False; (b) diff > 0 and t >= 2: False
+SECONDARY RN1 TEST kept n 1168 ROI -0.0503; dropped n 4295 ROI -0.0103; diff -0.0401, Welch t -0.32
