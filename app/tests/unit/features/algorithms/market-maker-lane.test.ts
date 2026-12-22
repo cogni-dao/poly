@@ -3374,6 +3374,109 @@ describe("market-maker slate (task.1791071066)", () => {
 				await h.lane.stop("handover");
 			});
 
+			// bug.5299: a release that changes the planner digest inherits live games.
+			describe("an active record from an older planner version (bug.5299)", () => {
+				const inheritLane = (plannerDigest: string) => {
+					const writes: MakerEntry[] = [];
+					const h = slateLane({
+						maxMarkets: 1,
+						live: games.slice(0, 1),
+						startLive: true,
+						risk: LIMITS,
+						readRisk: riskState().readRisk,
+						restored: { ...activeRecord(), plannerDigest },
+						journal: {
+							write: (async (entry: MakerEntry) => {
+								writes.push(entry);
+								return "written" as const;
+							}) as WriteMakerEntry,
+							controlFresh: { value: true },
+						},
+					});
+					return { h, writes };
+				};
+
+				it("defers it as planner_changed outside the sweep, launches it with no retained orders, and re-stamps it active", async () => {
+					const { h, writes } = inheritLane("older-planner");
+					const id = required(games[0]).conditionId;
+					await h.lane.recoveryReady;
+					// Never staged: the account sweep retains none of its orders.
+					expect(h.lane.recoveryMarkets().has(id)).toBe(false);
+					expect(h.phase("entry_recovery_deferred")).toEqual([
+						expect.objectContaining({
+							condition_id: id,
+							reason: "planner_changed",
+							prior_planner_digest: "older-planner",
+						}),
+					]);
+					expect(h.phase("entry_recovery")).toEqual([
+						expect.objectContaining({
+							active_records: 1,
+							prior_version: 1,
+							eligible: [],
+							deferred: [id],
+						}),
+					]);
+					await h.lane.setExecution(true);
+					await h.run();
+					expect(h.started).toEqual([id]);
+					expect(h.phase("entry_recovery_adopted_late")).toHaveLength(1);
+					expect(h.phase("entry_restored")).toEqual([
+						expect.objectContaining({
+							condition_id: id,
+							retained_order_ids: [],
+						}),
+					]);
+					const active = writes.filter((w) => w.phase === "active");
+					expect(active).toEqual([
+						expect.objectContaining({
+							conditionId: id,
+							armedAtMs: SLATE_NOW - 10000,
+							enteredAtMs: SLATE_NOW - 1000,
+						}),
+					]);
+					expect(active[0]).not.toHaveProperty("plannerDigest");
+					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+					await h.run();
+					expect(h.started).toEqual([id]);
+					await h.lane.stop("handover");
+				});
+
+				it("restores a record at the current digest through the staged path, as before", async () => {
+					const { h, writes } = inheritLane("planner");
+					const id = required(games[0]).conditionId;
+					await h.lane.recoveryReady;
+					expect(h.lane.recoveryMarkets().has(id)).toBe(true);
+					expect(h.phase("entry_recovery_deferred")).toEqual([]);
+					expect(h.phase("entry_recovery")).toEqual([
+						expect.objectContaining({ prior_version: 0, eligible: [id] }),
+					]);
+					await h.lane.setExecution(true);
+					expect(h.started).toEqual([id]);
+					expect(writes.filter((w) => w.phase === "active")).toEqual([]);
+					await h.lane.stop("handover");
+				});
+
+				it("logs the boot line when no record is offered", async () => {
+					const h = slateLane({
+						maxMarkets: 1,
+						live: games.slice(0, 1),
+						journal: {
+							write: (async () => "written" as const) as WriteMakerEntry,
+							controlFresh: { value: true },
+						},
+					});
+					expect(h.phase("entry_recovery")).toEqual([
+						expect.objectContaining({
+							active_records: 0,
+							prior_version: 0,
+							loaded: 0,
+						}),
+					]);
+					await h.lane.stop("handover");
+				});
+			});
+
 			// bug.5280: the boot read passed, the read taken at enable failed.
 			describe("a failed enable (bug.5280)", () => {
 				const bootWithJournal = (r: ReturnType<typeof riskState>) => {

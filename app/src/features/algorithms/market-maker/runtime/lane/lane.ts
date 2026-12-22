@@ -1344,6 +1344,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		marketsById: ReadonlyMap<string, MarketMakerGameMarket>;
 		rankedMeta?: ReadonlyMap<string, MarketMakerSlateRankMeta>;
 	} | null = null;
+	/** bug.5299: an active record last written under another planner digest. */
+	const priorVersion = (e: MakerEntry) =>
+		e.phase === "active" &&
+		e.plannerDigest !== undefined &&
+		e.plannerDigest !== deps.entryJournal?.scope.plannerDigest;
 	/**
 	 * bug.5288: what the restore did with each prior active game, kept for the
 	 * account read so a lost log line cannot hide a spent or deferred game.
@@ -3338,6 +3343,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				held.lastReadMs = held.facts.gameObservation?.()?.observedAtMs ?? null;
 				launch(id, held, market, undefined, new Map());
 				noteRestore(id, "adopted", "verified");
+				const inherited = witnesses.get(id);
+				if (inherited && priorVersion(inherited)) {
+					// bug.5299: the record now names the planner running the game, so a
+					// later restart on this build restores it like any other.
+					const { plannerDigest: _prior, ...entry } = inherited;
+					witnesses.set(id, entry);
+					if (live()) void journal?.record({ ...entry, phase: "active" });
+				}
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -3402,6 +3415,27 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					unseenPregame: e.phase === "armed",
 				};
 				witnesses.set(id, e);
+				// bug.5299: an active record from an older planner version is
+				// inherited, never adopted with its orders. It skips `staged`, so the
+				// account sweep retains none of its orders and cancels them; it is
+				// launched with an empty retained map once verified.
+				if (priorVersion(e)) {
+					deferred.set(id, candidate);
+					noteRestore(id, "deferred", "planner_changed");
+					log.info(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "entry_recovery_deferred",
+							build_sha: deps.entryJournal?.buildSha,
+							condition_id: id,
+							reason: "planner_changed",
+							prior_planner_digest: e.plannerDigest,
+						},
+						"maker deferred a prior active record written by an older planner version",
+					);
+					refreshes.push(facts.refresh());
+					continue;
+				}
 				prepared.set(id, candidate);
 				if (e.phase === "active") staged.set(id, new Map());
 				// Capture each opening before a later poll can replace it while
@@ -3450,6 +3484,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				phase: "entry_recovery",
 				build_sha: deps.entryJournal?.buildSha,
 				active_records: entries.filter((e) => e.phase === "active").length,
+				prior_version: entries.filter(priorVersion).length,
 				eligible: [...staged.keys()],
 				deferred: [...deferred.keys()],
 				loaded: entries.length,
@@ -3461,6 +3496,21 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let recoveryReady = restoring
 		? restore(deps.restoreEntries ?? [])
 		: Promise.resolve();
+	// bug.5299: an empty offer is logged too; its silence hid a dropped slate.
+	if (!restoring && deps.entryJournal)
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "entry_recovery",
+				build_sha: deps.entryJournal.buildSha,
+				active_records: 0,
+				prior_version: 0,
+				eligible: [],
+				deferred: [],
+				loaded: 0,
+			},
+			"maker boot checked persisted entries",
+		);
 	if (!restoring) void tick();
 	let stopping: Promise<void> | null = null;
 	return {
