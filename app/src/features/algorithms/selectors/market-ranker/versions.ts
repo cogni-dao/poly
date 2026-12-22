@@ -66,6 +66,18 @@ export const MARKET_RANKER_VERSIONS: Readonly<
 	"market-ranker/v1.2": MARKET_RANKER_CONFIG,
 	/** task.1791071235: the v1.2 ranking; its market types exclude spreads (`MARKET_RANKER_MARKET_TYPES`). */
 	[MARKET_RANKER_V1_3]: MARKET_RANKER_CONFIG,
+	/**
+	 * task.1791071179: v1.2 plus price balance weighted 6 (was 1.5). On full
+	 * taker tapes (1,503 markets, 2026-12-05..19) maker edge per dollar turns
+	 * negative past |mid−0.5| 0.10. 6 is the smallest of {3, 6, 12, 24} that
+	 * puts the entry slate's mean |mid−0.5| below 0.10 on all 3 real snapshots.
+	 * No type set: it ranks every market type, as v1.2 does. Paper arm only
+	 * until a paired verdict.
+	 */
+	"market-ranker/v1.4": Object.freeze({
+		...MARKET_RANKER_CONFIG,
+		oddsCentralityWeight: 6,
+	}),
 });
 
 /**
