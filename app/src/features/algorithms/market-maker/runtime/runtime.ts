@@ -59,7 +59,6 @@ import {
 	deriveInputSnapshot,
 	hashCanonical,
 	invalidInputDecision,
-	splitValidatedInput,
 } from "../../registry";
 import {
 	MARKET_MAKER_STALE_AFTER_MS,
@@ -763,14 +762,16 @@ export function createMarketMakerRuntime(
 		pathKind: "evaluation" | "frame",
 	): QuoteDecision {
 		const parsedInput = DEFINITION.parseInput(plannerInput);
-		const split = splitValidatedInput(DEFINITION, parsedInput);
 		const decision =
 			!ids.revisionValid || !ids.parsedConfig.success || !parsedInput.success
 				? invalidInputDecision()
 				: decideValidated({
 						definition: DEFINITION,
+						// Decide on the validated input: no split and join on the hot
+						// path. The differential test (market-maker-ids-on-demand.test.ts)
+						// proves join(split(input)) strictly equals the input.
 						input: parsedInput.data,
-						split,
+						split: null,
 						config: ids.parsedConfig.data,
 					});
 		const plan = (decision.diagnostics.source_plan ??
@@ -814,7 +815,7 @@ export function createMarketMakerRuntime(
 			// IDS_ON_DEMAND: hash the input only for a row or log line that
 			// carries the snapshot id. An object-literal closure, not memoized.
 			carry() {
-				const snapshot = deriveInputSnapshot(DEFINITION, parsedInput, split);
+				const snapshot = deriveInputSnapshot(DEFINITION, parsedInput);
 				return {
 					lineage: buildLineage({
 						definition: DEFINITION,
