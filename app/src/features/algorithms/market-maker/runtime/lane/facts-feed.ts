@@ -565,6 +565,8 @@ export interface MarketMakerFactsFeedDeps {
 	readonly gameRefreshMs?: number;
 	readonly setInterval?: typeof globalThis.setInterval;
 	readonly clearInterval?: typeof globalThis.clearInterval;
+	readonly setTimeout?: typeof globalThis.setTimeout;
+	readonly clearTimeout?: typeof globalThis.clearTimeout;
 }
 
 export const MARKET_MAKER_FEED_DEFAULTS = Object.freeze({
@@ -584,6 +586,27 @@ export interface MarketMakerFactsFeedHandle extends MarketMakerFactsFeed {
 	/** Run both polls once now; resolves when both reads settle. */
 	refresh(): Promise<void>;
 	bookQuality(): Readonly<Record<string, string | null>>;
+}
+
+/**
+ * bug.5253 — the poll phase of one game feed, in `[0, periodMs)`. Every lane of a
+ * process creates its feeds together, so on one shared period they all poll Gamma in
+ * the same second (about 100 reads at once on preview). A fixed phase per
+ * (account, condition) spreads those reads across the period. Same value on every
+ * environment; it moves when a feed first polls, never how often.
+ */
+export function gamePollPhaseMs(
+	billingAccountId: string,
+	conditionId: string,
+	periodMs: number,
+): number {
+	if (!(periodMs > 0)) return 0;
+	let hash = 0x811c9dc5;
+	for (const char of `${billingAccountId}:${conditionId}`) {
+		hash ^= char.codePointAt(0) ?? 0;
+		hash = Math.imul(hash, 0x01000193) >>> 0;
+	}
+	return hash % Math.floor(periodMs);
 }
 
 export function createMarketMakerFactsFeed(
@@ -610,6 +633,8 @@ export function createMarketMakerFactsFeed(
 		sequence: number;
 	} | null = null;
 	let gameReadSequence = 0;
+	const gameRefreshMs =
+		deps.gameRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs;
 	const listeners = new Set<(observedAtMs: number) => void>();
 	const gameListeners = new Set<() => void>();
 	const metadataListeners = new Set<() => void>();
@@ -742,12 +767,57 @@ export function createMarketMakerFactsFeed(
 		() => void refreshMetadata(),
 		deps.metadataRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.metadataRefreshMs,
 	);
-	const gameTimer = scheduleInterval(
-		() => void refreshGame(),
-		deps.gameRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs,
+	// The periodic game poll is anchored to the wall clock at a fixed per-feed phase
+	// (see gamePollPhaseMs): one read at every instant t with t mod period = phase.
+	// Each read arms the next from the intended instant, not from when the timer
+	// fired, so a stalled event loop delays one read and never re-aligns feeds the
+	// way a setTimeout(phase) followed by setInterval(period) would. A read missed by
+	// a whole period is skipped, not replayed. The caller's explicit `refresh()` is
+	// the read at creation, so the first gap is under one period and every later gap
+	// is one period.
+	const scheduleTimeout = deps.setTimeout ?? globalThis.setTimeout;
+	const cancelTimeout = deps.clearTimeout ?? globalThis.clearTimeout;
+	const pollPhaseMs = gamePollPhaseMs(
+		assignment.billingAccountId,
+		assignment.conditionId,
+		gameRefreshMs,
 	);
+	/** The first instant after `nowMs` that is on this feed's phase. */
+	const nextPollInstantAfter = (nowMs: number): number =>
+		nowMs -
+		((((nowMs - pollPhaseMs) % gameRefreshMs) + gameRefreshMs) %
+			gameRefreshMs) +
+		gameRefreshMs;
+	let nextPollAtMs = nextPollInstantAfter(deps.wallNow());
+	let gamePhaseTimer: ReturnType<typeof scheduleTimeout> | null = null;
+	const armGamePoll = (): void => {
+		gamePhaseTimer = scheduleTimeout(
+			() => {
+				if (stopped) return;
+				void refreshGame();
+				const firedAtMs = deps.wallNow();
+				nextPollAtMs += gameRefreshMs;
+				// Behind the clock (a stall of a period or more) or more than a period
+				// plus a tenth ahead of it (the wall clock stepped back): re-snap onto
+				// the phase. The tenth keeps a timer that fires a few ms early from
+				// re-snapping onto the instant it just served. Known and accepted: a
+				// stall that ends within a tenth of a period of the next phase instant
+				// can leave two reads about a millisecond apart; there is no minimum-gap
+				// guard (one cap layer), and a read is idempotent.
+				if (
+					nextPollAtMs <= firedAtMs ||
+					nextPollAtMs - firedAtMs > gameRefreshMs + gameRefreshMs / 10
+				) {
+					nextPollAtMs = nextPollInstantAfter(firedAtMs);
+				}
+				armGamePoll();
+			},
+			Math.max(0, nextPollAtMs - deps.wallNow()),
+		);
+		(gamePhaseTimer as { unref?: () => void }).unref?.();
+	};
+	armGamePoll();
 	(metadataTimer as { unref?: () => void }).unref?.();
-	(gameTimer as { unref?: () => void }).unref?.();
 
 	const latestBook = (tokenId: string): MarketMakerBookUpdate | null =>
 		deps.books.current
@@ -822,7 +892,7 @@ export function createMarketMakerFactsFeed(
 			if (stopped) return;
 			stopped = true;
 			cancelInterval(metadataTimer);
-			cancelInterval(gameTimer);
+			if (gamePhaseTimer !== null) cancelTimeout(gamePhaseTimer);
 			unsubscribeBooks();
 			listeners.clear();
 			gameListeners.clear();
