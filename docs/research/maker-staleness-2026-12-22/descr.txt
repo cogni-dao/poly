@@ -1,0 +1,4 @@
+race - no race: -1.78 (n 1264) vs -0.82 (n 525); diff -0.96, 95% CI [-1.89, +0.02]; halves [-0.96, -0.94]
+stall - no stall: -2.52 (n 549) vs -1.08 (n 1240); diff -1.44, 95% CI [-2.94, +0.03]; halves [-8.15, -1.43]
+race&stall - neither: -2.81 (n 392) vs -0.45 (n 368); diff -2.36, 95% CI [-3.79, -1.02]; halves [-8.64, -2.26]
+no race and no stall: -0.45 c/sh, n 368
