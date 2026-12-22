@@ -2858,6 +2858,35 @@ describe("market-maker slate (task.1791071066)", () => {
 				await h.lane.stop("handover");
 			});
 
+			it("drops a deferred record when a limit halts", async () => {
+				const r = riskState();
+				r.fails.value = true;
+				const h = bootLane(r);
+				await h.lane.recoveryReady;
+				await h.prepare();
+				expect(h.phase("entry_recovery_dropped")).toEqual([]);
+				r.fails.value = false;
+				r.reading.nightLossUsd = 30;
+				await h.run();
+				expect(h.phase("entry_recovery_dropped")).toEqual([
+					expect.objectContaining({ reason: "night_loss_stop" }),
+				]);
+				expect(h.started).toEqual([]);
+				await h.lane.stop("handover");
+			});
+
+			it("clears deferred records on stop without spending the persisted record", async () => {
+				const r = riskState();
+				r.fails.value = true;
+				const h = bootLane(r);
+				await h.lane.recoveryReady;
+				await h.lane.stop("handover");
+				expect(h.phase("entry_recovery_dropped")).toEqual([
+					expect.objectContaining({ reason: "lane_stopped" }),
+				]);
+				expect(h.started).toEqual([]);
+			});
+
 			it("clears deferred records when control turns off", async () => {
 				const r = riskState();
 				r.fails.value = true;

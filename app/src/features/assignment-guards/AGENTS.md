@@ -45,5 +45,5 @@ Loss and capital stops of one algorithm assignment (story.5046), decided above t
 
 - **SAME_SEMANTICS** — thresholds, readings, stop order and log lines are those the maker lane enforced before story.5046.
 - **NO_BLEED** — no guard field enters an algorithm or selector config or type.
-- **FAIL_CLOSED** — a missing or failing reader admits nothing; three failed reads halt.
+- **FAIL_CLOSED** — a missing or failing reader admits nothing; running sessions keep quoting through failures 1 to 9, and ten failed reads in a row halt (bug.5263).
 - **ONE_HALT_OWNER** — only the guard decides a halt.
