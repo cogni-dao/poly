@@ -352,3 +352,21 @@ def test_a_refusal_agrees_only_with_a_venue_refusal_of_the_same_class(tmp_path):
     # a venue refusal of another class than the live one disagrees, and is scorable
     report = rewrite(code="paper_order_refused:insufficient")
     assert (report["refused_agree"], report["refused_not_scorable"]) == (0, 0)
+
+
+def test_a_second_boot_start_in_a_shadow_root_does_not_make_it_active(tmp_path):
+    with Session(tmp_path, "aaaaaaaaaaaa") as a:
+        a.play(a.at(90))
+        a.play(a.at(95))
+    with Session(tmp_path, "bbbbbbbbbbbb", shift_ns=50 * 1_000_000_000) as b:  # overlaps A from +50 s
+        b.play(b.at(60))
+    (path,) = (b.root / "tables" / "feed_markers").glob("*.parquet")
+    schema = pq.read_table(path).schema
+    rows = pq.read_table(path).to_pylist()
+    restart = {**rows[0], "seq": 10**6, "ts_ns": a.at(70), "kind": "boot_start", "instrument_id": None, "detail": None}
+    pq.write_table(pa.Table.from_pylist([*rows, restart], schema=schema), path)
+    feed = cf.CatalogFeed([str(a.root), str(b.root)])
+    feed.play_until(a.at(80))  # past B's restart marker, inside A's window
+    assert feed.active_boot == "aaaaaaaaaaaa" and feed.boot_changes == []
+    feed.drain()
+    assert [c["to"] for c in feed.boot_changes] == ["bbbbbbbbbbbb"]

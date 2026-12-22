@@ -28,8 +28,11 @@ Rules, each from a failure of the first prototype:
   starts from the books it had recorded.
 - `play_until(ns)` advances the simulated clock; `now_ns()` reads it.
 
-Memory: each stream loads one catalog file at a time and the streams are
-merged lazily, so a multi-gigabyte tape never sits in memory at once.
+Memory: every stream (one per class and instrument) holds the one catalog file
+it is reading, and `heapq.merge` opens the first file of every stream up front.
+Resident data is therefore bounded by (number of streams) x (largest single
+file), about 5 minutes of one instrument and class (a few MB), plus the marker
+tables and the books; it does not grow with the length of the tape.
 """
 
 from __future__ import annotations
@@ -397,7 +400,12 @@ class CatalogFeed:
         detail = json.loads(m["detail"]) if m["detail"] else {}
         if kind == "boot_start":
             if self._seen_boot_start[idx]:
-                self._change_boot(idx, m["ts_ns"])  # a second start in one root: the process restarted
+                # A second start in one root: the process restarted. Only the active boot
+                # hands the Venue over; a shadow boot just forgets its own state.
+                if idx == self._active:
+                    self._change_boot(idx, m["ts_ns"])
+                else:
+                    self._states[idx] = _BootState()
             self._seen_boot_start[idx] = True
         elif kind == "subscribe" and iid is not None:
             state.subscribed.add(iid)
