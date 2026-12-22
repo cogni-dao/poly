@@ -187,7 +187,7 @@ describe("deriveAlgorithmState", () => {
 });
 
 describe("AlgorithmControlsPanel", () => {
-	it("preserves Global policy, filters copy-mirror clutter, simplifies config, and surfaces errors", async () => {
+	it("shows no wallet-grant editor, filters copy-mirror clutter, simplifies config, and surfaces errors", async () => {
 		const fetchMock = vi.fn(
 			async (input: RequestInfo | URL, init?: RequestInit) => {
 				const url = String(input);
@@ -240,18 +240,6 @@ describe("AlgorithmControlsPanel", () => {
 						{ status: 200, headers: { "Content-Type": "application/json" } },
 					);
 				}
-				if (url.includes("/api/v1/poly/wallet/grants")) {
-					return new Response(
-						JSON.stringify({
-							connected: true,
-							grant: {
-								per_order_usdc_cap: 20,
-								daily_usdc_cap: 200,
-							},
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				}
 				if (
 					url.includes("/api/v1/poly/account/algorithms") &&
 					init?.method === "POST"
@@ -272,8 +260,13 @@ describe("AlgorithmControlsPanel", () => {
 		renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
 
 		expect(await screen.findByText("STOPPED")).toBeInTheDocument();
-		expect(screen.getByText(/Global policy/i)).toBeInTheDocument();
-		expect(screen.getByText("$20.00")).toBeInTheDocument();
+		// grant-custody-limit-homes slice 1: no grant number is shown or editable.
+		expect(screen.queryByText(/Global policy/i)).not.toBeInTheDocument();
+		expect(
+			fetchMock.mock.calls.some(([input]) =>
+				String(input).includes("/api/v1/poly/wallet/grants"),
+			),
+		).toBe(false);
 		expect(screen.queryByText(/position-gap/i)).not.toBeInTheDocument();
 		expect(screen.queryByText(/rev 4/i)).not.toBeInTheDocument();
 		expect(screen.queryByText(/Ranked \(8L\/0P\)/i)).not.toBeInTheDocument();
@@ -336,12 +329,6 @@ describe("AlgorithmControlsPanel", () => {
 						}),
 						{ status: 200, headers: { "Content-Type": "application/json" } },
 					);
-				}
-				if (url.includes("/api/v1/poly/wallet/grants")) {
-					return new Response(JSON.stringify({ connected: true, grant: null }), {
-						status: 200,
-						headers: { "Content-Type": "application/json" },
-					});
 				}
 				return new Response("Not found", { status: 404 });
 			},
