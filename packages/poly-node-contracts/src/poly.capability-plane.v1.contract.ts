@@ -409,12 +409,13 @@ export const PolyAlgorithmSlateSchema = z.object({
 			tornDownAt: z.string(),
 			checkedAt: z.string(),
 			admitted: z.boolean(),
+			observerReady: z.boolean(),
 			busy: z.boolean(),
-			stopPending: z.boolean(),
 			inflight: z.number().int().nonnegative(),
 			sweeping: z.boolean(),
 			sweepAttempts: z.number().int().nonnegative(),
 			bootFailures: z.number().int().nonnegative(),
+			retryInMs: z.number().int().nonnegative(),
 			sweep: z
 				.object({
 					venueUnread: z.boolean(),

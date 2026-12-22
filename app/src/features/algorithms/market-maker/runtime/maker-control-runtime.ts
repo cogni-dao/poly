@@ -774,7 +774,10 @@ export function startMakerControlRuntime(deps: {
 		notQuiet: boolean;
 		incomplete: boolean;
 	};
-	const lastSweepVerdict = new Map<string, SweepVerdict>();
+	const lastSweepVerdict = new Map<
+		string,
+		{ revision: number; verdict: SweepVerdict }
+	>();
 	const reenableBlockedSig = new Map<string, { sig: string; at: number }>();
 	/** What the account read shows next to the slate while a torn-down lane is held back. */
 	const reenableBlocker = new Map<string, Record<string, unknown>>();
@@ -796,19 +799,36 @@ export function startMakerControlRuntime(deps: {
 		const tornDownAt = staleTeardownAtMs.get(account);
 		if (tornDownAt === undefined || stops.has(account)) return;
 		const nowMs = performance.now();
-		const backoff = recoveryBackoff.get(account);
+		// Every figure is for this revision only: an edit during the teardown
+		// starts them again.
+		const sweepBackoff = recoveryBackoff.get(account);
+		const bootWait = bootBackoff.get(account);
+		const sweepBackoffNow =
+			sweepBackoff?.revision === revision ? sweepBackoff : undefined;
+		const bootWaitNow = bootWait?.revision === revision ? bootWait : undefined;
+		const verdict = lastSweepVerdict.get(account);
+		const retryAt = Math.max(
+			sweepBackoffNow?.retryAt ?? 0,
+			bootWaitNow?.retryAt ?? 0,
+		);
 		const fields = {
 			admitted: admitted.get(account) === revision,
+			observerReady: observers.has(account) && !observerBusy.has(account),
 			busy: busy.has(account),
-			stopPending: stops.has(account),
 			inflight: inflight.get(account) ?? 0,
 			sweeping: recovering.has(account),
-			sweepAttempts: backoff?.attempts ?? 0,
-			bootFailures: bootBackoff.get(account)?.failures ?? 0,
-			sweep: lastSweepVerdict.get(account) ?? null,
+			sweepAttempts: sweepBackoffNow?.attempts ?? 0,
+			bootFailures: bootWaitNow?.failures ?? 0,
+			retryInMs: Math.max(0, Math.round(retryAt - nowMs)),
+			sweep: verdict?.revision === revision ? verdict.verdict : null,
 		};
 		// A change writes at once; an unchanged blocker repeats every minute.
-		const { sweeping: _s, sweepAttempts: _a, ...stable } = fields;
+		const {
+			sweeping: _s,
+			sweepAttempts: _a,
+			retryInMs: _r,
+			...stable
+		} = fields;
 		const signature = JSON.stringify(stable);
 		const last = reenableBlockedSig.get(account);
 		if (last?.sig === signature && nowMs - last.at < 60_000) return;
@@ -1548,13 +1568,17 @@ export function startMakerControlRuntime(deps: {
 										emitContext: { revision: row.revision },
 									});
 								}
-								lastSweepVerdict.set(account, {
-									venueUnread,
-									unknownOrder: Boolean(unknown),
-									unstable: !stable,
-									notQuiet: !quietAtStart,
-									incomplete: !complete,
-								});
+								if (stillCurrent())
+									lastSweepVerdict.set(account, {
+										revision: row.revision,
+										verdict: {
+											venueUnread,
+											unknownOrder: Boolean(unknown),
+											unstable: !stable,
+											notQuiet: !quietAtStart,
+											incomplete: !complete,
+										},
+									});
 								recordRecoveryBackoff(account, row.revision, true);
 							}
 							return;

@@ -1,5 +1,8 @@
 import net from "node:net";
-import { MAKER_OBSERVATION_TTL_MS } from "@cogni/poly-node-contracts";
+import {
+	MAKER_OBSERVATION_TTL_MS,
+	PolyAlgorithmSlateSchema,
+} from "@cogni/poly-node-contracts";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { describe, expect, it, vi } from "vitest";
@@ -4734,11 +4737,19 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 				| Record<string, unknown>
 				| undefined;
 			expect(shown).toMatchObject({
+				admitted: false,
+				observerReady: false,
 				busy: true,
 				inflight: 0,
+				bootFailures: 0,
+				sweep: { notQuiet: true },
 				tornDownAt: expect.any(String),
 				checkedAt: expect.any(String),
 			});
+			// The account read parses the whole slate; a drifting blocker would null it.
+			expect(
+				PolyAlgorithmSlateSchema.safeParse(slateWrites.at(-1)).success,
+			).toBe(true);
 			// A blocker that stays is written again every minute.
 			const blockedLines = phases("lane_reenable_blocked").length;
 			await vi.advanceTimersByTimeAsync(60_000);
