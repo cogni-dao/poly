@@ -85,12 +85,13 @@ async function fetchWalletStatus(): Promise<PolyWalletStatusOutput> {
   return (await response.json()) as PolyWalletStatusOutput;
 }
 
-const PAPER_ACCOUNT_TERMS = {
+/**
+ * An ordinary paper account sends no `defaultGrant`: its grant carries custody
+ * only, and its money limits are the algorithm's `risk` fields (ONE_CAP_LAYER,
+ * https://poly.cognidao.org/knowledge/grant-custody-limit-homes).
+ */
+export const PAPER_ACCOUNT_TERMS = {
   seedUsdc: 10_000,
-  defaultGrant: {
-    perOrderUsdcCap: 20,
-    dailyUsdcCap: 200,
-  },
 } as const;
 
 async function createPaperAccount(): Promise<void> {
@@ -305,9 +306,9 @@ function PaperAccountOnboarding({
         No trading account exists for this login yet.
       </p>
       <p className="max-w-xl text-muted-foreground text-xs">
-        Start with a declared $10,000 simulated balance and safety caps of $20
-        per order and $200 per day. No wallet, key, deposit, or real funds are
-        created.
+        Start with a declared $10,000 simulated balance. You set loss and
+        capital limits per algorithm. No wallet, key, deposit, or real funds
+        are created.
       </p>
       <div className="flex flex-wrap justify-center gap-2">
         <Button
