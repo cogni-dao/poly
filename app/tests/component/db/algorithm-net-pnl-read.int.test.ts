@@ -87,6 +87,7 @@ const TIMING = "poly.test.timing";
 const TIMING_OLD = "poly.test.timing-old";
 const OLD_EMPTY = "poly.test.old-empty";
 const MODE_ACTIVITY = "poly.test.mode-activity";
+const ENTRY_HASH = "poly.test.entry-hash";
 const REQUOTE = "poly.copy-mirror.target-percentile-scaled";
 const PER_CONDITION = "poly.test.per-condition";
 
@@ -108,6 +109,7 @@ const scenarioAccounts: Record<string, string> = Object.fromEntries(
 		TIMING_OLD,
 		MODE_ACTIVITY,
 		PER_CONDITION,
+		ENTRY_HASH,
 	].map((scenario) => [scenario, randomUUID()]),
 );
 function required<T>(value: T | undefined): T {
@@ -1050,6 +1052,11 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 				assignment_ids: [assignment],
 				algorithm_version_id: version,
 				config_hash: config,
+				// Nothing is stamped: one filled row and two order rows carry no entry hash.
+				entry_config_hash: null,
+				entry_config_hashes: 0,
+				entry_config_unstamped_fills: 1,
+				entry_config_unstamped_orders: 2,
 			});
 			expect(paperRead.data.activity).toMatchObject({
 				complete: true,
@@ -1100,6 +1107,96 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 						live.fillId,
 					]),
 				);
+		}
+	});
+
+	it("reads the stamped entry config hash across decision-hash drift and counts unstamped rows (task.1791071163)", async () => {
+		const seed = getSeedDb();
+		const algorithm = ENTRY_HASH;
+		const entryA = hash();
+		const entryB = hash();
+		const stamped = (entry: string, market: number) => {
+			const row = fill({
+				algorithm,
+				market,
+				side: 1,
+				price: "0.4",
+				shares: "2",
+				postOnly: true,
+				observedAgoMs: HOUR,
+			});
+			return {
+				...row,
+				mode: "paper" as const,
+				createdAt: new Date(NOW - HOUR),
+				updatedAt: new Date(NOW - HOUR),
+				attributes: {
+					...row.attributes,
+					size_usdc: "5",
+					entry_config_hash: entry,
+				},
+			};
+		};
+		const one = stamped(entryA, 5);
+		const two = stamped(entryA, 6);
+		const bare = (() => {
+			const row = fill({
+				algorithm,
+				market: 7,
+				side: 1,
+				price: "0.4",
+				shares: "2",
+				postOnly: true,
+				observedAgoMs: HOUR,
+			});
+			return {
+				...row,
+				mode: "paper" as const,
+				orderId: null,
+				createdAt: new Date(NOW - HOUR),
+				updatedAt: new Date(NOW - HOUR),
+			};
+		})();
+		const other = stamped(entryB, 8);
+		const ids = [one.fillId, two.fillId, bare.fillId, other.fillId];
+		const readLineage = async () => {
+			const result = await read(
+				OWNER_A,
+				q({ algorithm_id: algorithm, mode: "paper" }),
+			);
+			if (result.status !== "ok") throw new Error("read failed");
+			return result.data.lineage;
+		};
+		try {
+			// Two decision hashes (the fill() helper draws one per row), one entry hash.
+			await seed.insert(polyCopyTradeFills).values([one, two]);
+			expect(await readLineage()).toMatchObject({
+				// Two decision hashes: the decision lineage is not one config.
+				complete: false,
+				entry_config_hash: entryA,
+				entry_config_hashes: 1,
+				entry_config_unstamped_fills: 0,
+				entry_config_unstamped_orders: 0,
+			});
+			// A filled row with a NULL order_id and no stamp feeds the P&L: counted.
+			await seed.insert(polyCopyTradeFills).values([bare]);
+			expect(await readLineage()).toMatchObject({
+				entry_config_hash: entryA,
+				entry_config_hashes: 1,
+				entry_config_unstamped_fills: 1,
+				entry_config_unstamped_orders: 0,
+			});
+			// Two entry hashes: no single one.
+			await seed.insert(polyCopyTradeFills).values([other]);
+			expect(await readLineage()).toMatchObject({
+				entry_config_hash: null,
+				entry_config_hashes: 2,
+				entry_config_unstamped_fills: 1,
+			});
+		} finally {
+			await seed
+				.delete(polyCopyTradeFills)
+				.where(inArray(polyCopyTradeFills.fillId, ids));
 		}
 	});
 
