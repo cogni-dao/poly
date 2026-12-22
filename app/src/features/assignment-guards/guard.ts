@@ -72,6 +72,8 @@ export type AssignmentGuardVerdict =
 			readonly reason: AssignmentHaltReason;
 			readonly reading: AssignmentRiskReading | null;
 			readonly stopReason: string;
+			/** Consecutive failed reads behind an unreadable-risk halt. */
+			readonly consecutiveFailures?: number;
 	  };
 
 export interface AssignmentRiskGuard {

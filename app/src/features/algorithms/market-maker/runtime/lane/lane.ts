@@ -1208,6 +1208,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 	>();
 	const witnesses = new Map<string, MakerEntry>();
+	/**
+	 * bug.5260: active records a boot recovery could not verify only because
+	 * risk was unreadable. Not in `prepared` (the scan cannot discard them) and
+	 * not revoked: the witness stays `active` and its id stays in `spent`, so no
+	 * first-entry path sees them. A later tick launches them once risk reads
+	 * clear, or drops them on a definitive failure.
+	 */
+	const deferred = new Map<
+		string,
+		NonNullable<ReturnType<typeof prepared.get>>
+	>();
 	// Keep the receipt on the existing bounded slot. Repeat it with the scan
 	// so a missing log interval cannot hide a successful admission.
 	const committedAt = new WeakMap<MakerEntry, number>();
@@ -2552,6 +2563,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	): Promise<void> {
 		riskClear = false;
 		const changed = active.recordHalt(reason, reading);
+		if (reason !== "risk_unreadable") clearDeferred(reason);
 		for (const id of sessions.keys()) revoke(id, "spent");
 		const running = [...sessions.entries()];
 		sessions.clear();
@@ -2679,7 +2691,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	/** One interval: finals first, then free slots. Always reschedules while live. */
 	async function tick(initialRiskRead = false): Promise<void> {
 		timer = null;
-		if (!live()) return;
+		if (!live()) {
+			clearDeferred("lane_not_live");
+			return;
+		}
 		try {
 			journal?.retry(now());
 			const over: string[] = [];
@@ -2727,6 +2742,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				const clear = await freshRisk();
 				if (epoch === riskEpoch) riskClear = clear;
 			}
+			adoptDeferred();
 			await fill();
 		} catch (error) {
 			riskClear = false;
@@ -2751,8 +2767,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	// recovery sweep, which can outlast this bound under load.
 	const recoveryDeadline = monotonicNow() + 15_000;
 	let restoring = Boolean(deps.restoreEntries?.length);
-	function verified(id: string) {
-		const c = prepared.get(id);
+	function verified(
+		id: string,
+		candidate:
+			| NonNullable<ReturnType<typeof prepared.get>>
+			| undefined = prepared.get(id),
+		riskRequired = true,
+	) {
+		const c = candidate;
 		const e = witnesses.get(id);
 		const read = c?.facts.gameObservation?.();
 		const market = read?.market,
@@ -2763,7 +2785,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			!read ||
 			!market ||
 			!live() ||
-			!riskClear ||
+			(riskRequired && !riskClear) ||
 			c.facts
 				.current()
 				?.tokens.some(
@@ -2804,6 +2826,35 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				accepted++;
 				continue;
 			}
+			// bug.5260: risk alone failed it. A limit halt still spends; an unreadable
+			// or not-yet-started risk defers.
+			const held = prepared.get(id);
+			const limitHalt = guard?.haltReason();
+			if (
+				held &&
+				!full &&
+				guard &&
+				!riskClear &&
+				(limitHalt === null ||
+					limitHalt === undefined ||
+					limitHalt === "risk_unreadable") &&
+				verified(id, held, false)
+			) {
+				staged.delete(id);
+				prepared.delete(id);
+				deferred.set(id, held);
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "entry_recovery_deferred",
+						build_sha: deps.entryJournal?.buildSha,
+						condition_id: id,
+						reason: "risk_unavailable",
+					},
+					"maker deferred a prior active record until risk reads",
+				);
+				continue;
+			}
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -2823,6 +2874,83 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			discard(id);
 		}
 		return staged;
+	}
+	function dropDeferred(id: string, reason: string) {
+		const held = deferred.get(id);
+		if (!held) return;
+		deferred.delete(id);
+		revoke(id, "spent");
+		held.unsubscribe();
+		held.facts.stop();
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "entry_recovery_dropped",
+				build_sha: deps.entryJournal?.buildSha,
+				condition_id: id,
+				reason,
+			},
+			"maker dropped a deferred active record",
+		);
+	}
+	function clearDeferred(reason: string) {
+		for (const id of [...deferred.keys()]) dropDeferred(id, reason);
+	}
+	/** Runs each tick before fill(): launch deferred records once risk reads clear. */
+	function adoptDeferred() {
+		if (deferred.size === 0) return;
+		for (const [id, held] of [...deferred]) {
+			const at = now();
+			const entry = witnesses.get(id);
+			const market = held.facts.gameObservation?.()?.market;
+			const definitive = !entry
+				? "witness_missing"
+				: entry.revision !== deps.entryJournal?.revision()
+					? "revision_changed"
+					: entry.expiresAtMs <= at
+						? "witness_expired"
+						: market?.state?.ended === true
+							? "game_ended"
+							: market && !sportAllowed(market)
+								? "sport_not_allowed"
+								: null;
+			if (definitive) {
+				dropDeferred(id, definitive);
+				continue;
+			}
+			if (!executionEnabled || !riskClear) continue;
+			if (sessions.size >= maxMarkets) {
+				dropDeferred(id, "slate_full");
+				continue;
+			}
+			if (!deps.captureExecution?.() || !verified(id, held)) continue;
+			try {
+				deferred.delete(id);
+				held.lastReadMs = held.facts.gameObservation?.()?.observedAtMs ?? null;
+				launch(id, held, market, undefined, new Map());
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "entry_recovery_adopted_late",
+						build_sha: deps.entryJournal?.buildSha,
+						condition_id: id,
+					},
+					"maker adopted a deferred active record once risk read clear",
+				);
+			} catch (error) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "maker_recovery_launch_failed",
+						condition_id: id,
+						errorCode: errorName(error),
+					},
+					"maker could not launch a deferred active record",
+				);
+				deferred.set(id, held);
+				dropDeferred(id, "launch_failed");
+			}
+		}
 	}
 	async function restore(entries: readonly MakerEntry[]) {
 		for (const e of entries)
@@ -2912,6 +3040,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				build_sha: deps.entryJournal?.buildSha,
 				active_records: entries.filter((e) => e.phase === "active").length,
 				eligible: [...staged.keys()],
+				deferred: [...deferred.keys()],
 				loaded: entries.length,
 				...riskStatusFields(),
 			},
@@ -2983,6 +3112,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			}
 
 			if (!enabled) {
+				clearDeferred("control_off");
 				for (const id of sessions.keys()) revoke(id, "spent");
 				const running = [...sessions.values()];
 				sessions.clear();
@@ -3004,6 +3134,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		stop(mode) {
 			stopping ??= (async () => {
 				stopped = true;
+				clearDeferred("lane_stopped");
 				for (const id of prepared.keys()) discard(id);
 				if (timer) cancel(timer);
 				// Every session gets its stop even when another one rejects.
