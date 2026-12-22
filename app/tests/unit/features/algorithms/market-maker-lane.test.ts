@@ -55,6 +55,7 @@ import {
 	selectLiveNbaMoneyline,
 	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
+import type { MarketMakerSlateSnapshot } from "@/features/algorithms/market-maker/runtime/lane/slate";
 import { makerConfigHash } from "@/features/algorithms/market-maker/twin/version-key";
 import {
 	type AssignmentGuardLimits,
@@ -1149,6 +1150,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		const stopped: string[] = [];
 		const ended = new Set<string>();
 		const lines: Array<Record<string, unknown>> = [];
+		const slateSnapshots: MarketMakerSlateSnapshot[] = [];
 		const callbacks = new Map<string, () => void>();
 		const fences: Array<() => boolean> = [];
 		const batches: Array<{
@@ -1393,6 +1395,9 @@ describe("market-maker slate (task.1791071066)", () => {
 					captured === controlEpoch &&
 					(opts.journal?.controlFresh.value ?? true);
 			},
+			onSlate: (snapshot) => {
+				slateSnapshots.push(snapshot);
+			},
 			logger: capture,
 			now: () => nowRef.ms,
 			monotonicNow: () => nowRef.ms,
@@ -1445,6 +1450,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			stopped,
 			ended,
 			lines,
+			slateSnapshots,
 			run,
 			phase,
 			begin,
@@ -3424,10 +3430,21 @@ describe("market-maker slate (task.1791071066)", () => {
 					await h.run();
 					expect(h.started).toEqual([]);
 					// The game reads live: the deferred record is judged again and launched.
+					// The account read carries the deferral where a lost log line cannot.
+					expect(h.slateSnapshots.at(-1)?.restore).toEqual([
+						expect.objectContaining({
+							conditionId: id,
+							outcome: "deferred",
+							reason: "market_unverified",
+						}),
+					]);
 					await h.transition();
 					await h.run();
 					expect(h.started).toEqual([id]);
 					expect(h.phase("entry_recovery_adopted_late")).toHaveLength(1);
+					expect(h.slateSnapshots.at(-1)?.restore).toEqual([
+						expect.objectContaining({ conditionId: id, outcome: "adopted" }),
+					]);
 					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
 					await h.lane.stop("handover");
 				});
@@ -3445,6 +3462,15 @@ describe("market-maker slate (task.1791071066)", () => {
 						expect.objectContaining({ reason: "witness_expired" }),
 					]);
 					expect(writes.some((w) => w.phase === "spent")).toBe(true);
+					await h.lane.setExecution(true);
+					await h.run();
+					expect(h.slateSnapshots.at(-1)?.restore).toEqual([
+						expect.objectContaining({
+							conditionId: required(games[0]).conditionId,
+							outcome: "declined",
+							reason: "witness_expired",
+						}),
+					]);
 					await h.lane.stop("handover");
 				});
 

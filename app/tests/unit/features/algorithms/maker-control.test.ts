@@ -4392,6 +4392,76 @@ describe("maker control query cancellation and dedup (bug.5143)", () => {
 		}
 	});
 
+	it("writes the restore outcome into the slate row, and the account read schema keeps it (bug.5288)", async () => {
+		vi.useFakeTimers();
+		try {
+			const { startMakerControlRuntime } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			const { PolyAlgorithmSlateSchema } = await import(
+				"@cogni/poly-node-contracts"
+			);
+			const written: unknown[] = [];
+			const runtime = startMakerControlRuntime({
+				environment: "local",
+				leaderEpoch: 1,
+				buildSha: "sha-restore-outcome",
+				current: () => true,
+				emit: vi.fn(),
+				store: {
+					listMakerControls: async () => [
+						{
+							billingAccountId: "acct",
+							environment: "local",
+							algorithmId: "poly.market-maker.two-sided",
+							desiredEnabled: false,
+							revision: 1,
+							config: VALID_POLICY,
+							riskStart: new Date(0),
+							updatedAt: new Date(),
+						},
+					],
+					setObservation: vi.fn(async () => {}),
+					setObservationSlate: vi.fn(async (_key, val) => {
+						written.push(val.slate);
+						return true;
+					}),
+				},
+				ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+				executor: async () =>
+					({
+						placeIntent: vi.fn(),
+						cancelOrderWithOutcome: vi.fn(),
+						getOrder: vi.fn(),
+					}) as never,
+			});
+			const restore = [
+				{
+					conditionId: "0xabc",
+					outcome: "deferred" as const,
+					reason: "market_unverified",
+					at: "2026-12-22T11:23:36.700Z",
+				},
+			];
+			runtime.reportSlate("acct", "poly.market-maker.two-sided", {
+				changedAt: "2026-12-22T11:23:37.000Z",
+				counts: { candidates: 1, eligible: 1, prepared: 0, active: 0 },
+				items: [],
+				restore,
+				digest: "digest-restore",
+			});
+			await vi.advanceTimersByTimeAsync(1_200);
+			expect(written).toHaveLength(1);
+			expect(written[0]).toMatchObject({ restore });
+			expect(PolyAlgorithmSlateSchema.parse(written[0]).restore).toEqual(
+				restore,
+			);
+			await runtime.stop();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("does not tight-loop when setObservationSlate rejects, and retries on next trigger", async () => {
 		vi.useFakeTimers();
 		try {

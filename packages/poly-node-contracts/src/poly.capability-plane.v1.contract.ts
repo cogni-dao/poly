@@ -401,6 +401,27 @@ export const PolyAlgorithmSlateSchema = z.object({
 	/** The market-ranker version that ranked this slate (task.1791071176); absent before it. */
 	selectorVersion: z.string().min(1).max(64).optional(),
 	/**
+	 * bug.5288: what the boot restore did with each prior active game, written to
+	 * the database so a lost log line cannot hide a spent game. Newest 24.
+	 */
+	restore: z
+		.array(
+			z.object({
+				conditionId: z.string(),
+				outcome: z.enum([
+					"restored",
+					"deferred",
+					"adopted",
+					"declined",
+					"dropped",
+				]),
+				reason: z.string().max(64),
+				at: z.string(),
+			}),
+		)
+		.max(24)
+		.optional(),
+	/**
 	 * bug.5268: present while a lane torn down for a stale control read is not yet
 	 * back, naming what holds it. Read from the database, not from logs.
 	 */

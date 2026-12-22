@@ -114,6 +114,7 @@ import {
 } from "./facts-feed";
 import {
 	buildMarketMakerSlateSnapshot,
+	MARKET_MAKER_SLATE_ITEM_LIMIT,
 	type MarketMakerSlateRankMeta,
 	type MarketMakerSlateSnapshot,
 } from "./slate";
@@ -1343,6 +1344,35 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		marketsById: ReadonlyMap<string, MarketMakerGameMarket>;
 		rankedMeta?: ReadonlyMap<string, MarketMakerSlateRankMeta>;
 	} | null = null;
+	/**
+	 * bug.5288: what the restore did with each prior active game, kept for the
+	 * account read so a lost log line cannot hide a spent or deferred game.
+	 */
+	const restoreOutcomes = new Map<
+		string,
+		{
+			conditionId: string;
+			outcome: "restored" | "deferred" | "adopted" | "declined" | "dropped";
+			reason: string;
+			at: string;
+		}
+	>();
+	const noteRestore = (
+		id: string,
+		outcome: "restored" | "deferred" | "adopted" | "declined" | "dropped",
+		reason: string,
+	) => {
+		restoreOutcomes.delete(id);
+		restoreOutcomes.set(id, {
+			conditionId: id,
+			outcome,
+			reason,
+			at: new Date(now()).toISOString(),
+		});
+		// Newest first out of the map's insertion order, bounded by the slate limit.
+		while (restoreOutcomes.size > MARKET_MAKER_SLATE_ITEM_LIMIT)
+			restoreOutcomes.delete(restoreOutcomes.keys().next().value as string);
+	};
 	const emitSlateSnapshot = (scanNowMs?: number) => {
 		if (!deps.onSlate || !live() || !latestScan) return;
 		const mergedMarkets = new Map<string, MarketMakerGameMarket>(
@@ -1380,6 +1410,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					activeStartMsById,
 					activeBookSpreadsById,
 					...(selectorVersion ? { selectorVersion } : {}),
+					...(restoreOutcomes.size > 0
+						? { restore: [...restoreOutcomes.values()] }
+						: {}),
 				}),
 			);
 		} catch {
@@ -3190,6 +3223,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const full = accepted >= maxMarkets;
 			if (!full && verified(id)) {
 				accepted++;
+				if (restoreOutcomes.get(id)?.outcome !== "restored")
+					noteRestore(id, "restored", "verified");
 				continue;
 			}
 			// bug.5260 / bug.5288: a record that cannot be verified yet is deferred,
@@ -3207,6 +3242,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				staged.delete(id);
 				prepared.delete(id);
 				deferred.set(id, held);
+				noteRestore(
+					id,
+					"deferred",
+					!riskClear ? "risk_unavailable" : "market_unverified",
+				);
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -3232,6 +3272,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				},
 				"maker declined a prior active record",
 			);
+			noteRestore(
+				id,
+				"declined",
+				full
+					? "slate_full"
+					: (definitive ??
+							(!riskClear ? "risk_unavailable" : "market_not_verified")),
+			);
 			staged.delete(id);
 			revoke(id, "spent", "declined_active_record");
 			discard(id, "declined_active_record");
@@ -3242,6 +3290,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const held = deferred.get(id);
 		if (!held) return;
 		deferred.delete(id);
+		noteRestore(id, "dropped", reason);
 		revoke(id, "spent", "deferred_dropped");
 		held.unsubscribe();
 		held.facts.stop();
@@ -3279,6 +3328,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				deferred.delete(id);
 				held.lastReadMs = held.facts.gameObservation?.()?.observedAtMs ?? null;
 				launch(id, held, market, undefined, new Map());
+				noteRestore(id, "adopted", "verified");
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -3384,6 +3434,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			prepared.size < deps.lane.config.observationSlots
 		);
 		for (const id of prepared.keys()) if (!staged.has(id)) observe(id, true);
+		emitSlateSnapshot(now());
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
