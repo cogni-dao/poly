@@ -240,6 +240,8 @@ describe("MarketMaker slate snapshot builder", () => {
 			},
 		});
 
+		// bug.5317: an Off lane scans nothing; the slate comes once it is On.
+		await lane.setExecution(true);
 		await vi.waitFor(() => expect(callCount).toBeGreaterThanOrEqual(1));
 		await lane.setExecution(false);
 		expect(snapshots.length).toBeGreaterThanOrEqual(1);

@@ -20,35 +20,37 @@ const CONDITION = `0x${"cd".repeat(32)}`;
 
 describe("gamePollPhaseMs", () => {
 	it("is deterministic and inside the period", () => {
-		const a = gamePollPhaseMs("acct-1", CONDITION, 10_000);
-		expect(gamePollPhaseMs("acct-1", CONDITION, 10_000)).toBe(a);
+		const a = gamePollPhaseMs(CONDITION, 10_000);
+		expect(gamePollPhaseMs(CONDITION, 10_000)).toBe(a);
 		expect(a).toBeGreaterThanOrEqual(0);
 		expect(a).toBeLessThan(10_000);
 	});
 
-	it("spreads 6 lanes x 20 conditions over the period instead of one second", () => {
-		const slots = new Set<number>();
-		const perSecond = new Map<number, number>();
+	it("is the same for every account: lanes poll one game at one instant (bug.5316)", () => {
+		const phases = new Set<number>();
 		for (let lane = 0; lane < 6; lane++) {
-			for (let c = 0; c < 20; c++) {
-				const phase = gamePollPhaseMs(
-					`acct-${lane}`,
-					`0x${c.toString(16).padStart(64, "0")}`,
-					10_000,
-				);
-				slots.add(phase);
-				const sec = Math.floor(phase / 1000);
-				perSecond.set(sec, (perSecond.get(sec) ?? 0) + 1);
-			}
+			phases.add(gamePollPhaseMs(CONDITION, 10_000));
 		}
-		expect(slots.size).toBeGreaterThan(100);
-		expect(perSecond.size).toBe(10);
-		expect(Math.max(...perSecond.values())).toBeLessThanOrEqual(24);
+		expect(phases.size).toBe(1);
+	});
+
+	it("spreads 20 conditions over the period instead of one second (bug.5253)", () => {
+		const perSecond = new Map<number, number>();
+		for (let c = 0; c < 20; c++) {
+			const phase = gamePollPhaseMs(
+				`0x${c.toString(16).padStart(64, "0")}`,
+				10_000,
+			);
+			const sec = Math.floor(phase / 1000);
+			perSecond.set(sec, (perSecond.get(sec) ?? 0) + 1);
+		}
+		expect(perSecond.size).toBeGreaterThanOrEqual(7);
+		expect(Math.max(...perSecond.values())).toBeLessThanOrEqual(5);
 	});
 
 	it("returns 0 for a period that is not positive", () => {
-		expect(gamePollPhaseMs("a", CONDITION, 0)).toBe(0);
-		expect(gamePollPhaseMs("a", CONDITION, -5)).toBe(0);
+		expect(gamePollPhaseMs(CONDITION, 0)).toBe(0);
+		expect(gamePollPhaseMs(CONDITION, -5)).toBe(0);
 	});
 });
 
@@ -122,11 +124,7 @@ function expectedDelay(now: number, phase: number, period = 10_000): number {
 describe("facts feed game poll phase", () => {
 	it("arms one poll timeout at the next instant on its phase and no game interval", async () => {
 		const h = feedWith(1_000_000);
-		const phase = gamePollPhaseMs(
-			h.assignment.billingAccountId,
-			h.assignment.conditionId,
-			10_000,
-		);
+		const phase = gamePollPhaseMs(h.assignment.conditionId, 10_000);
 		expect(h.timeouts).toHaveLength(1);
 		expect(h.timeouts[0]?.ms).toBe(expectedDelay(1_000_000, phase));
 		// Only the metadata interval exists: the game poll is not an interval.
@@ -142,11 +140,7 @@ describe("facts feed game poll phase", () => {
 
 	it("keeps every read on its phase when the event loop stalls (fake-timer stall)", async () => {
 		const h = feedWith(1_000_000);
-		const phase = gamePollPhaseMs(
-			h.assignment.billingAccountId,
-			h.assignment.conditionId,
-			10_000,
-		);
+		const phase = gamePollPhaseMs(h.assignment.conditionId, 10_000);
 		const instants: number[] = [];
 		// Fire each armed timeout when its delay has elapsed, but let the loop stall
 		// before the 2nd and 4th fire: the timer runs 3 s and 12 s late.
@@ -185,11 +179,7 @@ describe("facts feed game poll phase", () => {
 		b.timeouts[0]?.fn();
 		await Promise.resolve();
 		const phaseOf = (h: ReturnType<typeof feedWith>) =>
-			gamePollPhaseMs(
-				h.assignment.billingAccountId,
-				h.assignment.conditionId,
-				10_000,
-			);
+			gamePollPhaseMs(h.assignment.conditionId, 10_000);
 		for (const h of [a, b]) {
 			const armedFor = (h.timeouts[1]?.ms ?? 0) + h.clock.now;
 			expect((((armedFor - phaseOf(h)) % 10_000) + 10_000) % 10_000).toBe(0);
@@ -216,11 +206,7 @@ describe("facts feed game poll phase", () => {
 
 	it("a wall clock that steps back more than a period re-snaps onto the phase", async () => {
 		const h = feedWith(1_000_000);
-		const phase = gamePollPhaseMs(
-			h.assignment.billingAccountId,
-			h.assignment.conditionId,
-			10_000,
-		);
+		const phase = gamePollPhaseMs(h.assignment.conditionId, 10_000);
 		h.clock.now += h.timeouts[0]?.ms ?? 0;
 		h.clock.now -= 30_000; // NTP step back before the callback runs
 		h.timeouts[0]?.fn();
@@ -250,16 +236,8 @@ describe("facts feed game poll phase", () => {
 		const other = `0x${"ab".repeat(32)}`;
 		const a = feedWith(2_000_000, CONDITION);
 		const b = feedWith(2_000_000, other);
-		const phaseA = gamePollPhaseMs(
-			a.assignment.billingAccountId,
-			a.assignment.conditionId,
-			10_000,
-		);
-		const phaseB = gamePollPhaseMs(
-			b.assignment.billingAccountId,
-			b.assignment.conditionId,
-			10_000,
-		);
+		const phaseA = gamePollPhaseMs(a.assignment.conditionId, 10_000);
+		const phaseB = gamePollPhaseMs(b.assignment.conditionId, 10_000);
 		expect(phaseA).not.toBe(phaseB);
 		// One stall that outlasts both pending timeouts: both fire at the same instant.
 		const stalledUntil = 2_000_000 + 25_000;

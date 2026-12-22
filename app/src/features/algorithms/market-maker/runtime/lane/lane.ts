@@ -2556,7 +2556,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		for (const id of ranked) {
 			if (
 				selected.size >= deps.lane.config.observationSlots - sessions.size ||
-				!live()
+				!live() ||
+				!executionEnabled
 			)
 				break;
 			if (sessions.has(id)) continue;
@@ -2588,6 +2589,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				continue;
 			try {
 				const tokens = await deps.readConditionTokens(id);
+				// bug.5317: Off arrived while the tokens were read: open no feed.
+				if (!executionEnabled) break;
 				if (
 					!live() ||
 					!tokens ||
@@ -3046,8 +3049,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	async function fill(): Promise<void> {
 		try {
 			const read = await liveConditionIds();
-			if (!live()) return;
+			if (!live() || !executionEnabled) return;
 			await prepare(read.candidates, read.complete);
+			// bug.5317: Off arrived during the scan; setExecution(false) already ran, so drop what it made.
+			if (!executionEnabled)
+				for (const id of [...prepared.keys()]) discard(id, "control_off");
 		} catch (error) {
 			scanEpoch++;
 			for (const id of prepared.keys()) discard(id, "list_failed");
@@ -3146,7 +3152,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (epoch === riskEpoch) riskClear = clear;
 			}
 			adoptDeferred();
-			await fill();
+			// bug.5317: an Off lane opens no per-market feed (one Gamma poll each, every 10 s).
+			// Enable runs the scan at once (setExecution); stop and recovery do not depend on it.
+			if (executionEnabled) await fill();
 		} catch (error) {
 			riskClear = false;
 			riskStopReason = "lane_tick_failed";
@@ -3633,6 +3641,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (epoch === riskEpoch && executionEnabled && live())
 					riskClear = clear;
 			}
+			// bug.5317: an Off lane scans nothing, so enable scans now, not at the next tick.
+			if (
+				!restoring &&
+				enabled &&
+				executionEnabled &&
+				timer !== null &&
+				live()
+			) {
+				cancel(timer);
+				timer = null;
+				void tick(true);
+			}
 			if (restoring) {
 				await recoveryReady;
 				if (!live()) return;
@@ -3681,6 +3701,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 
 			if (!enabled) {
 				clearDeferred("control_off");
+				// bug.5317: stop the per-market feeds an On lane had prepared.
+				for (const id of [...prepared.keys()]) discard(id, "control_off");
 				for (const id of sessions.keys()) revoke(id, "spent", "control_off");
 				const running = [...sessions.values()];
 				sessions.clear();

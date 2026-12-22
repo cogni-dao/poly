@@ -3439,9 +3439,12 @@ function createContainer(): Container {
 							await marketSources.close();
 							return;
 						}
-						const readGammaMarket = async (conditionId: string) => {
+						const readGammaMarket = async (
+							conditionId: string,
+							onJoin?: () => void,
+						) => {
 							const requestedAtMs = Date.now();
-							const market = await gamma.readMarket(conditionId);
+							const market = await gamma.readMarket(conditionId, onJoin);
 							riskMarks.recordFed(conditionId, market, requestedAtMs);
 							if (market) await gammaMetadata.record([market]);
 							return market;
@@ -3546,7 +3549,8 @@ function createContainer(): Container {
 									assignment,
 									books: marketSources.books,
 									readMetadata: marketSources.readMetadata,
-									readGame: (conditionId) => readGammaMarket(conditionId),
+									readGame: (conditionId, onJoin) =>
+										readGammaMarket(conditionId, onJoin),
 									wallNow: Date.now,
 									logger: providerLog,
 									// bug.5253: one recorder per process, one summary line per lane per minute.

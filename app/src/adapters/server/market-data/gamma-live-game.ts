@@ -698,16 +698,41 @@ export class GammaLiveGameClient {
 			return games;
 	}
 
-	/** The game state of one condition's market; null when Gamma has no such market. */
-	async readMarket(conditionId: string): Promise<GammaMarketGame | null> {
+	/** bug.5316: one request in flight per condition id; no TTL, nothing kept after it settles. */
+	private readonly marketReadsInFlight = new Map<
+		string,
+		Promise<GammaMarketGame | null>
+	>();
+
+	/**
+	 * The game state of one condition's market; null when Gamma has no such market.
+	 * A caller that finds a read of the same condition in flight joins it (and calls
+	 * `onJoin`): every lane of the process that polls one game shares one request. A
+	 * failed read rejects every joiner and caches nothing.
+	 */
+	readMarket(
+		conditionId: string,
+		onJoin?: () => void,
+	): Promise<GammaMarketGame | null> {
+		const key = conditionId.toLowerCase();
+		const inFlight = this.marketReadsInFlight.get(key);
+		if (inFlight) {
+			onJoin?.();
+			return inFlight;
+		}
 		const url = new URL("/markets", this.baseUrl);
 		url.searchParams.set("condition_ids", conditionId);
-		const games = await this.read(url);
-		return (
-			games.find(
-				(game) => game.conditionId.toLowerCase() === conditionId.toLowerCase(),
-			) ?? null
-		);
+		const read: Promise<GammaMarketGame | null> = this.read(url)
+			.then(
+				(games) =>
+					games.find((game) => game.conditionId.toLowerCase() === key) ?? null,
+			)
+			.finally(() => {
+				if (this.marketReadsInFlight.get(key) === read)
+					this.marketReadsInFlight.delete(key);
+			});
+		this.marketReadsInFlight.set(key, read);
+		return read;
 	}
 
 	/**
