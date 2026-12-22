@@ -127,6 +127,11 @@ const DISCOVERY_NAMES: Record<
 		action: "readAlgorithmFailures",
 		endpoint: "algorithmFailures",
 	},
+	// task.1791071233 — one maker account's status in one fixed schema.
+	"poly.account.maker-status.v1": {
+		action: "readMakerStatus",
+		endpoint: "makerStatus",
+	},
 };
 
 export type AccountReadDiscoveryAction = {
