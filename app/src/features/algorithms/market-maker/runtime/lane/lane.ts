@@ -2233,6 +2233,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					};
 			// task.1791071235: a version's market types. No set = the read as is.
 			const typedMarkets = filterMarketTypes(rankerVersion, read.markets);
+			const typeDropped = countDroppedMarketTypes(rankerVersion, read.markets);
 			const scopedMarkets = sportAllowlist
 				? typedMarkets.filter(sportAllowed)
 				: typedMarkets;
@@ -2265,14 +2266,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				paperSlots: market.paperSlots,
 				read,
 				// Rows the version's market types dropped, by type; unset without a set.
-				...(rankerVersion.marketTypes === undefined
-					? {}
-					: {
-							typeFiltered: countDroppedMarketTypes(
-								rankerVersion,
-								read.markets,
-							),
-						}),
+				...(typeDropped === undefined ? {} : { typeFiltered: typeDropped }),
 			});
 			return {
 				candidates: scopedMarkets,
