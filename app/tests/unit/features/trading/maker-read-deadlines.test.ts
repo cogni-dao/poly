@@ -21,7 +21,11 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { readFileSync } from "node:fs";
+
 import { createMakerControlStore } from "@/features/algorithms/market-maker/runtime";
+import { timedLedgerOp } from "@/features/trading/ledger-timing";
+import { createMakerReadGate, type MakerReadMinuteSummary } from "@/features/trading/maker-read-gate";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import { SELF_MANAGED_QUOTE_ALGORITHM_ID } from "@/features/trading/order-ledger.types";
 import {
@@ -166,7 +170,15 @@ function gatedLedger(width: number, plan: (n: number) => () => Promise<unknown[]
       algorithm_id: SELF_MANAGED_QUOTE_ALGORITHM_ID,
       since: new Date(0),
     }) as Promise<unknown>;
-  return { session, guard, select, sink };
+  const openRows = (tokenIds: string[]) =>
+    ledger.findOpenForMakerMarket?.({
+      billing_account_id: "acct",
+      created_by_user_id: "user-acct",
+      target_id: "11111111-1111-4111-8111-111111111111",
+      market_id: "prediction-market:polymarket:0xc0ffee",
+      token_ids: tokenIds,
+    }) as Promise<unknown[]>;
+  return { session, guard, openRows, select, sink };
 }
 
 const after = (ms: number) => () =>
@@ -242,5 +254,124 @@ describe("one maker read gate on every environment (bug.5263)", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(select).toHaveBeenCalledTimes(3);
     await vi.advanceTimersByTimeAsync(1_000);
+  });
+});
+
+const empty = () => Promise.resolve<unknown[]>([]);
+const sleep = (ms: number) => () => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+describe("session read statements and the gate minute line (bug.5264)", () => {
+  it("reads every token of a session in one statement, and an empty token list in none", async () => {
+    const { openRows, select } = gatedLedger(1, () => empty);
+    const both = settled(openRows(["1001", "1002"]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(both.value).toEqual([]);
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(await openRows([])).toEqual([]);
+    expect(select).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes one summary per finished minute at the next admission, with since-boot totals", async () => {
+    const minutes: MakerReadMinuteSummary[] = [];
+    const gate = createMakerReadGate(1, { onMinute: (m) => minutes.push(m) });
+    void gate.run("session", { op: "find_open_rows", units: 2, scope: "a:m1" }, sleep(100));
+    void gate.run("session", { op: "find_open_rows", units: 2, scope: "a:m2" }, sleep(100));
+    void gate.run("session", { op: "account_read", scope: "a:m1" }, sleep(100));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(minutes).toEqual([]);
+    // An idle minute writes nothing; the next admission writes the minute that ended.
+    vi.setSystemTime(150_000);
+    void gate.run("session", { op: "account_read", scope: "a:m2" }, sleep(100));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(minutes).toHaveLength(1);
+    expect(minutes[0]).toMatchObject({
+      window_start_ms: 0,
+      width: 1,
+      ops: {
+        find_open_rows: {
+          statements: 2,
+          members: 4,
+          scopes: 2,
+          wait_ms_max: 100,
+          exec_ms_max: 100,
+          statements_total: 2,
+          members_total: 4,
+        },
+        account_read: { statements: 1, members: 1, wait_ms_max: 200, statements_total: 1 },
+      },
+    });
+    vi.setSystemTime(185_000);
+    void gate.run("session", { op: "find_open_rows", units: 2 }, sleep(10));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(minutes).toHaveLength(2);
+    expect(minutes[1]).toMatchObject({
+      window_start_ms: 120_000,
+      ops: { account_read: { statements: 1, statements_total: 2, members_total: 2 } },
+    });
+    // The 60-120 s minute was idle: no line, and the totals did not move across it.
+    expect(minutes[1]?.ops.find_open_rows).toBeUndefined();
+  });
+
+  it("names the op that held a slot longest while a guard read waited", async () => {
+    const gate = createMakerReadGate(1);
+    const idle: unknown[] = [];
+    await gate.run("guard", { op: "risk_exposure_since" }, async ({ ahead }) => {
+      idle.push(ahead);
+    });
+    expect(idle).toEqual([{ op: "none", ms: 0, count: 0 }]);
+
+    void gate.run("session", { op: "maker_recovery_page" }, sleep(1_692));
+    await vi.advanceTimersByTimeAsync(10);
+    void gate.run("guard", { op: "risk_exposure_since" }, sleep(414));
+    const seen: unknown[] = [];
+    void gate.run("guard", { op: "risk_exposure_since" }, async ({ ahead }) => {
+      seen.push(ahead);
+    });
+    await vi.advanceTimersByTimeAsync(3_000);
+    // The second guard read waited behind the page (1,682 ms of its wait) and the
+    // first guard read (414 ms): it names the page.
+    expect(seen).toEqual([{ op: "maker_recovery_page", ms: 1_682, count: 2 }]);
+  });
+
+  it("puts ahead_op on a guard read's ledger_timing line, also when it expires in the queue", async () => {
+    const held = deferred<unknown[]>();
+    const { session, guard } = gatedLedger(1, (n) => (n === 1 ? () => held.promise : empty));
+    void session("a");
+    const lines: Record<string, unknown>[] = [];
+    const timed = settled(
+      timedLedgerOp("risk_exposure_since", () => guard("g"), (fields) => lines.push(fields))
+    );
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(timed.error).toMatchObject({ message: "maker_ledger_read_timeout" });
+    expect(lines[0]).toMatchObject({
+      op: "risk_exposure_since",
+      ahead_op: "account_read",
+      ahead_ms: 2_500,
+      ahead_count: 1,
+    });
+    held.resolve([]);
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it("counts an expired guard read as expired, not as a statement", async () => {
+    const minutes: MakerReadMinuteSummary[] = [];
+    const gate = createMakerReadGate(1, { onMinute: (m) => minutes.push(m) });
+    await gate.run("guard", { op: "risk_exposure_since" }, async ({ skip }) => skip());
+    vi.setSystemTime(60_000);
+    await gate.run("session", { op: "account_read" }, async () => {});
+    expect(minutes[0]?.ops.risk_exposure_since).toMatchObject({
+      statements: 0,
+      expired: 1,
+      statements_total: 0,
+    });
+  });
+
+  it("keeps the gate pure: it imports nothing and hands its summary to the injected sink", () => {
+    const source = readFileSync(
+      new URL("../../../../src/features/trading/maker-read-gate.ts", import.meta.url),
+      "utf8"
+    );
+    expect(source).not.toMatch(/^import /m);
+    expect(source).not.toMatch(/setTimeout|setInterval|process\.env/);
   });
 });
