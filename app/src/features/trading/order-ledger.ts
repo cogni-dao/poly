@@ -568,9 +568,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						billing_account_id: ctx.billing_account_id,
 					}),
 				),
-			marketExposure: (market_id) =>
+			marketExposure: (market_id, options) =>
 				scoped(async (tx) =>
-					marketExposureImpl(tx, ctx.billing_account_id, market_id),
+					marketExposureImpl(
+						tx,
+						ctx.billing_account_id,
+						market_id,
+						options?.with_lots === true,
+					),
 				),
 			algorithmExposureSince: (args) =>
 				scoped(async (tx) =>
@@ -1136,6 +1141,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		db: AnyDb,
 		billingAccountId: string,
 		marketId: string,
+		withLots = false,
 	): Promise<MarketExposureRow[]> {
 		const executedUsdc = sql<string>`COALESCE(SUM(CASE
       WHEN NOT (${notPositionTerminal}) THEN 0
@@ -1181,7 +1187,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			executedUsdc: string;
 			openOrders: string;
 			lastIncrease: string | null;
-			lots: Array<{ s: string; u: string; a: string; c: string }> | null;
+			lots?: Array<{ s: string; u: string; a: string; c: string }> | null;
 		}> = await db
 			.select({
 				targetId: polyCopyTradeFills.targetId,
@@ -1191,7 +1197,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				executedUsdc,
 				openOrders,
 				lastIncrease,
-				lots,
+				// bug.5273: the lots aggregate joins the select only when asked for, so
+				// the query text and the read count are today's while the key is absent.
+				...(withLots ? { lots } : {}),
 			})
 			.from(polyCopyTradeFills)
 			.where(
@@ -1217,7 +1225,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			...(row.lastIncrease !== null
 				? { last_fill_increase_ms: Number(row.lastIncrease) }
 				: {}),
-			...(row.lots !== null && row.lots.length > 0
+			...(row.lots !== undefined && row.lots !== null && row.lots.length > 0
 				? {
 						lots: row.lots.map((lot) => ({
 							shares: Number(lot.s),
@@ -2670,12 +2678,18 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			billing_account_id: string;
 			created_by_user_id: string;
 			market_id: string;
+			with_lots?: boolean;
 		}): Promise<MarketExposureRow[]> {
 			if (!args.billing_account_id || !args.created_by_user_id) {
 				throw new Error("tenant_context_required");
 			}
 			return runMakerRead((tx) =>
-				marketExposureImpl(tx, args.billing_account_id, args.market_id),
+				marketExposureImpl(
+					tx,
+					args.billing_account_id,
+					args.market_id,
+					args.with_lots === true,
+				),
 			);
 		},
 

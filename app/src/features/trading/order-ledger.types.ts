@@ -768,7 +768,10 @@ export interface TenantOrderLedger {
 	 * realized shares and USDC plus open order count. Groups with neither are
 	 * omitted. Throws on DB error; callers treat the read as unavailable.
 	 */
-	marketExposure(market_id: string): Promise<MarketExposureRow[]>;
+	marketExposure(
+		market_id: string,
+		options?: { with_lots?: boolean },
+	): Promise<MarketExposureRow[]>;
 
 	/**
 	 * task.1791071078 — this tenant's executed shares and USDC for one
@@ -1136,6 +1139,8 @@ export interface OrderLedger {
 		billing_account_id: string;
 		created_by_user_id: string;
 		market_id: string;
+		/** bug.5273: add one aggregate of per-order lots to the same grouped read; absent keeps the query as it was. */
+		with_lots?: boolean;
 	}): Promise<MarketExposureRow[]>;
 	/** story.5041 — explicit self-managed algorithm exposure read on `service_read` pool (off shared `appDb`). */
 	readMakerAlgorithmExposureSince?(args: {

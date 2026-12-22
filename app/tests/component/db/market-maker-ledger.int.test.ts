@@ -11,7 +11,9 @@ import { randomUUID } from "node:crypto";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { and, eq } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
+import { drizzle } from "drizzle-orm/postgres-js";
 import pino from "pino";
+import postgres from "postgres";
 import { describe, expect, it, vi } from "vitest";
 import { getAppDb } from "@/adapters/server/db/client";
 import { createOrderLedger } from "@/features/trading/order-ledger";
@@ -368,7 +370,7 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 			price: "0.29",
 		});
 		await h.seed({ status: "open", ageMinutes: 2 });
-		const rows = await h.tenant.marketExposure(h.market);
+		const rows = await h.tenant.marketExposure(h.market, { with_lots: true });
 		const row = rows.find(
 			(candidate) =>
 				candidate.target_id === h.target && candidate.token_id === "101",
@@ -391,10 +393,64 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 			token: "202",
 		});
 		expect(openOnly).toBeTruthy();
-		const again = await h.tenant.marketExposure(h.market);
+		const again = await h.tenant.marketExposure(h.market, { with_lots: true });
 		expect(
 			again.find((candidate) => candidate.token_id === "202")?.lots,
 		).toBeUndefined();
+		// Key absent (no option): no lots on any row.
+		const plain = await h.tenant.marketExposure(h.market);
+		expect(plain.some((candidate) => candidate.lots !== undefined)).toBe(false);
+	});
+
+	it("the exposure read is one grouped query with or without lots, and its text has no lots aggregate while the key is absent (bug.5273)", async () => {
+		const h = await harness();
+		await h.seed({
+			status: "filled",
+			ageMinutes: 2,
+			shares: "5",
+			price: "0.20",
+		});
+		const statements: string[] = [];
+		const logged = drizzle(
+			postgres(process.env.DATABASE_SERVICE_URL as string, { max: 1 }),
+			{ logger: { logQuery: (query) => void statements.push(query) } },
+		);
+		const ledger = createOrderLedger({
+			db: logged as unknown as PostgresJsDatabase<Record<string, unknown>>,
+			makerReadConcurrency: 1,
+			readDb: logged as unknown as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb: logged as unknown as PostgresJsDatabase<Record<string, unknown>>,
+			appDb: logged as unknown as PostgresJsDatabase<Record<string, unknown>>,
+			logger: pino({ enabled: false }),
+			resolveExecutionMode: async () => "paper",
+		});
+		const tenantArgs = {
+			billing_account_id: h.account,
+			created_by_user_id: (
+				await h.db
+					.select()
+					.from(billingAccounts)
+					.where(eq(billingAccounts.id, h.account))
+			)[0]?.ownerUserId as string,
+			market_id: h.market,
+		};
+		const grouped = () =>
+			statements.filter(
+				(statement) =>
+					statement.includes("poly_copy_trade_fills") &&
+					statement.toLowerCase().includes("group by"),
+			);
+		await ledger.readMakerMarketExposure?.(tenantArgs);
+		const absent = grouped();
+		expect(absent).toHaveLength(1);
+		expect(absent[0]).not.toContain("jsonb_agg");
+		statements.length = 0;
+		await ledger.readMakerMarketExposure?.({ ...tenantArgs, with_lots: true });
+		const set = grouped();
+		expect(set).toHaveLength(1);
+		expect(set[0]).toContain("jsonb_agg");
+		// The same read otherwise: removing the lots clause leaves today's text.
+		expect(set[0]?.length).toBeGreaterThan(absent[0]?.length ?? 0);
 	});
 
 	it("reads one algorithm's executed fills since a time, by market and token (task.1791071078)", async () => {

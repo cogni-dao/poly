@@ -118,6 +118,7 @@ describe("config.hedgeCapBasis unmatched (bug.5273)", () => {
 		const plan = planTwoSidedQuotes(input(T5B(false)), V1);
 		expect(bidOf(plan, B)).toBe(0.71);
 		expect(plan.diagnostics).not.toHaveProperty("hedgeLotsUnknown");
+		expect(plan.diagnostics).not.toHaveProperty("hedgeCapBound");
 		// Lots on the holdings change nothing while the key is absent.
 		expect(bidOf(planTwoSidedQuotes(input(T5B(true)), V1), B)).toBe(0.71);
 	});
@@ -127,6 +128,8 @@ describe("config.hedgeCapBasis unmatched (bug.5273)", () => {
 		expect(bidOf(plan, B)).toBe(0.67);
 		expect(0.29 + 0.67).toBeCloseTo(0.96, 10);
 		expect(plan.diagnostics).not.toHaveProperty("hedgeLotsUnknown");
+		// Mechanism read: the lot cap lowered the hedge bid (0.73 base, capped to 0.67).
+		expect(plan.diagnostics.hedgeCapBound).toBe(true);
 	});
 
 	it("uses the highest lot price inside the unmatched window", () => {

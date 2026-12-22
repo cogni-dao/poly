@@ -440,6 +440,12 @@ export interface MarketMakerDiagnostics {
 	 * applied (bug.5273). Absent otherwise.
 	 */
 	readonly hedgeLotsUnknown?: true;
+	/**
+	 * Set (true) only when `hedgeCapBasis` is `"unmatched"` and the cap lowered the
+	 * hedge bid (bug.5273 mechanism read). Absent otherwise, so key-absent plans
+	 * keep their diagnostics.
+	 */
+	readonly hedgeCapBound?: true;
 }
 
 export interface MarketMakerPlan {
@@ -1145,6 +1151,7 @@ function pricePairBidsV1(
 	);
 	let hedgeCapTicks: number | null = null;
 	let hedgeLotsUnknown = false;
+	let hedgeCapBound = false;
 	const heavyIdx: 0 | 1 | null =
 		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
 	// `hedgeCapBasis: "unmatched"` (bug.5273): unmatched shares at or under the
@@ -1172,6 +1179,12 @@ function pricePairBidsV1(
 		hedgeCapTicks = Math.floor(
 			(config.maxHedgePairSum - heavyVwap) * scale + TICK_EPS,
 		);
+		if (
+			config.hedgeCapBasis === "unmatched" &&
+			bidTicks[lightIdx] > hedgeCapTicks
+		) {
+			hedgeCapBound = true;
+		}
 		bidTicks[lightIdx] = Math.min(bidTicks[lightIdx], hedgeCapTicks);
 	}
 	// A set lean that pushes the heavy bid below one tick withholds that leg
@@ -1202,6 +1215,7 @@ function pricePairBidsV1(
 		capTicks: [null, null],
 		hedgeCapTicks,
 		...(hedgeLotsUnknown ? { hedgeLotsUnknown: true as const } : {}),
+		...(hedgeCapBound ? { hedgeCapBound: true as const } : {}),
 		leanFloorIdx,
 		cappedExceedsPairSum:
 			bothActive && (bidTicks[0] + bidTicks[1]) / scale > config.pairSum + EPS,
@@ -1271,6 +1285,8 @@ type PairPricingResult = {
 	readonly hedgeCapTicks: number | null;
 	/** `hedgeCapBasis` "unmatched" fell back to the whole-token cap: lots missing or inconsistent. */
 	readonly hedgeLotsUnknown?: true;
+	/** `hedgeCapBasis` "unmatched": the lot cap lowered the hedge bid. */
+	readonly hedgeCapBound?: true;
 	readonly cappedExceedsPairSum: boolean;
 	readonly bidTicks: readonly [number, number];
 	/** `v1` with `skewSharesPerTick`: the heavy leg leaned below one tick. */
@@ -1653,6 +1669,7 @@ function planQuotes(
 			ticks === null ? null : fromTicks(ticks, scale),
 		),
 		...(pricedLegs.hedgeLotsUnknown ? { hedgeLotsUnknown: true as const } : {}),
+		...(pricedLegs.hedgeCapBound ? { hedgeCapBound: true as const } : {}),
 	};
 	const heldCostUsdc = roundUsdc(
 		pricedLegs.held[0].costUsdc + pricedLegs.held[1].costUsdc,
