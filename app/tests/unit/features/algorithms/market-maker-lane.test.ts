@@ -3226,6 +3226,36 @@ describe("market-maker slate (task.1791071066)", () => {
 			]);
 		});
 
+		it("abandons a waited-out first batch when suspend runs while the stopped session's cleanup is still pending", async () => {
+			const fresh = { value: true };
+			let release = () => {};
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				firstEntryWindowMs: 5_000,
+				journal: journalOpts(fresh),
+				onStop: () =>
+					new Promise<void>((resolve) => {
+						release = resolve;
+					}),
+			});
+			await h.begin();
+			fresh.value = false;
+			h.scenario.controlStale = true;
+			h.nowRef.ms += 6_000;
+			expect(h.fences[0]?.()).toBe(false);
+			h.scenario.jobStopped = true;
+			const running = h.run();
+			await tick();
+			const suspending = h.lane.suspend();
+			await tick();
+			release();
+			await Promise.all([running, suspending]);
+			expect(
+				h.phase("entry_revoked").map((l) => [l.revoke_phase, l.reason]),
+			).toEqual([["unarmed", "entry_abandoned"]]);
+		});
+
 		it("abandons a pending first batch at suspend and leaves a placed one entering", async () => {
 			const suspended = async (pending: boolean) => {
 				const fresh = { value: true };

@@ -3905,7 +3905,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const stopAll = () => {
 				const running = [...sessions.values()];
 				sessions.clear();
-				waitedPastWindow.clear();
+				// Keep waitedPastWindow: a tick still awaiting a stopped session's
+				// cleanup reads its mark to abandon, not spend, the waited-out batch.
 				activeMarketsById.clear();
 				activeStartMsById.clear();
 				return running.map((session) => stopSession(session));
