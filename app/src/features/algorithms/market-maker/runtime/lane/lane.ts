@@ -2996,6 +2996,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	// bug.5268: suspend() waits for a tick already running, and bumps the epoch so
 	// that tick does not reschedule itself into the next enable's loop.
 	let tickEpoch = 0;
+	let suspendRestoring = false;
 	const tickRuns = new Set<Promise<void>>();
 
 	/** One interval: finals first, then free slots. Always reschedules while live. */
@@ -3377,7 +3378,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		get recoveryReady() {
 			return recoveryReady;
 		},
-		recoveryMarkets,
+		// bug.5268: while a suspension's restore is still reading, the account
+		// sweep sees the kept records as they are. Judging them now would decline
+		// (and spend) active games before their first game read has landed.
+		recoveryMarkets: () => (suspendRestoring ? staged : recoveryMarkets()),
 		async setExecution(enabled: boolean) {
 			executionEnabled = enabled;
 			riskEpoch++;
@@ -3524,7 +3528,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				// The records are kept even when a cancel failed; the next enable
 				// restores them and the retry sweep applies the boot rule.
 				recoveryDeadline = monotonicNow() + RECOVERY_WAIT_MS;
-				recoveryReady = restore(entries);
+				if (live()) {
+					suspendRestoring = true;
+					recoveryReady = restore(entries).finally(() => {
+						suspendRestoring = false;
+					});
+				}
 				// Not awaited: the next enable awaits it, and a hung read must not
 				// hold the account's stop slot.
 				recoveryReady.catch(() => {});

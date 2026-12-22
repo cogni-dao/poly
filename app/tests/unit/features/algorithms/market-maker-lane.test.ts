@@ -3572,6 +3572,23 @@ describe("market-maker slate (task.1791071066)", () => {
 						await h.lane.stop("handover");
 					});
 
+					it("the account sweep does not decline a kept record while the suspension's restore is still reading (bug.5268)", async () => {
+						const r = riskState();
+						const { h, writes } = await enabled(r);
+						const id = required(games[0]).conditionId;
+						await h.lane.suspend();
+						// The sweep asks before the restore has read risk or the game.
+						expect(h.lane.recoveryMarkets().has(id)).toBe(true);
+						expect(h.phase("entry_recovery_rejected")).toEqual([]);
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						await h.lane.recoveryReady;
+						await h.lane.setExecution(true);
+						await h.run();
+						expect(h.started).toEqual([id, id]);
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						await h.lane.stop("handover");
+					});
+
 					it("keeps the records when a cancel fails during the suspension (bug.5268)", async () => {
 						const r = riskState();
 						const id = required(games[0]).conditionId;
