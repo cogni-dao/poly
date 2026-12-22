@@ -57,6 +57,7 @@ import type {
 } from "../runtime";
 import {
 	classifyGameReadFailure,
+	type GameReadFailure,
 	type GameReadKind,
 	type GameReadStats,
 } from "./game-read-stats";
@@ -728,22 +729,26 @@ export function createMarketMakerFactsFeed(
 		const sequence = ++gameReadSequence;
 		let read: Awaited<ReturnType<typeof deps.readGame>>;
 		const startedAtMs = deps.wallNow();
-		const recordRead = (
-			failure: ReturnType<typeof classifyGameReadFailure> | null,
-		) =>
-			deps.gameReadStats?.record({
-				billingAccountId: assignment.billingAccountId,
-				conditionId: assignment.conditionId,
-				startedAtMs,
-				durationMs: Math.max(0, deps.wallNow() - startedAtMs),
-				kind,
-				failure,
-			});
+		// Observability never reaches the read: a recorder or classifier error is dropped.
+		const recordRead = (failureOf: () => GameReadFailure | null) => {
+			try {
+				deps.gameReadStats?.record({
+					billingAccountId: assignment.billingAccountId,
+					conditionId: assignment.conditionId,
+					startedAtMs,
+					durationMs: Math.max(0, deps.wallNow() - startedAtMs),
+					kind,
+					failure: failureOf(),
+				});
+			} catch {
+				// dropped on purpose
+			}
+		};
 		try {
 			read = await deps.readGame(assignment.conditionId);
-			recordRead(null);
+			recordRead(() => null);
 		} catch (error) {
-			recordRead(classifyGameReadFailure(error));
+			recordRead(() => classifyGameReadFailure(error));
 			if (stopped || sequence !== gameReadSequence) return;
 			const failedAtMs = deps.wallNow();
 			// Age at the poll's start, not at the failure: a read that times out
