@@ -25,7 +25,7 @@ import { readFileSync } from "node:fs";
 
 import { createMakerControlStore } from "@/features/algorithms/market-maker/runtime";
 import { timedLedgerOp } from "@/features/trading/ledger-timing";
-import { createMakerReadGate, type MakerReadMinuteSummary } from "@/features/trading/maker-read-gate";
+import { createMakerReadGate, type MakerReadMinuteSummary } from "@/features/trading";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import { SELF_MANAGED_QUOTE_ALGORITHM_ID } from "@/features/trading/order-ledger.types";
 import {
