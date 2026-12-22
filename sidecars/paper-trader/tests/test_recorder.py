@@ -1158,3 +1158,14 @@ def test_nautilus_catalog_cannot_hold_two_instruments_in_one_file(tmp_path):
     table = catalog._objects_to_table(got, OrderBookDelta)
     assert "instrument_id" not in table.schema.names
     assert table.schema.metadata[b"instrument_id"].decode() == str(got[0].instrument_id)
+
+
+def test_default_caps_let_the_event_trigger_fire_before_either_buffer_cap():
+    """Slate runs flush on time (300 s) or at 900k events. The byte estimate of
+    a full buffer must not bind first, or a burst drops data a flush would keep
+    (measured with 200k-event flushes under a 40 MB cap: 197,667 events dropped
+    in the first 3 minutes)."""
+    cfg = rec.RecorderConfig(uri="file:///x", env="e", boot_id="b")
+    assert (cfg.flush_seconds, cfg.flush_events, cfg.max_events) == (300.0, 900_000, 1_200_000)
+    assert cfg.max_events * rec.BYTES_DATA_EVENT <= cfg.max_bytes
+    assert cfg.flush_events < cfg.max_events
