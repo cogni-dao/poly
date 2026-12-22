@@ -247,6 +247,17 @@ export interface MarketMakerHolding {
 	readonly tokenId: string;
 	readonly shares: number;
 	readonly costUsdc: number;
+	/**
+	 * Fill lots of this holding, oldest first (bug.5273). Present only when the
+	 * assignment sets `hedgeCapBasis`; absent keeps the facts unchanged.
+	 */
+	readonly lots?: readonly MarketMakerHoldingLot[];
+}
+
+/** One filled order's executed shares and cost, in fill order. */
+export interface MarketMakerHoldingLot {
+	readonly shares: number;
+	readonly costUsdc: number;
 }
 
 /** A position or open order in this market from another algorithm. */
@@ -342,6 +353,14 @@ export interface MarketMakerConfig {
 	 * Absent: no take (v1.0.0). See `planner/light-leg-take.ts`.
 	 */
 	readonly takerHedgeBandShares?: number | undefined;
+	/**
+	 * Optional v1 hedge-cap basis (bug.5273). Absent: the `maxHedgePairSum` cap
+	 * prices against the heavy token's whole-position VWAP (v1.5.0). `"unmatched"`:
+	 * against the highest lot price among the newest unmatched heavy shares (FIFO
+	 * pairing), so every hedge fill locks a FIFO pair at or under the sum. Needs
+	 * `engineVersion` "v1" and `maxHedgePairSum`.
+	 */
+	readonly hedgeCapBasis?: "unmatched" | undefined;
 }
 
 export const DEFAULT_REQUOTE_TICKS = 2;
@@ -415,6 +434,12 @@ export interface MarketMakerDiagnostics {
 	/** Common size per side and the effective inventory cap, max(cap, size). */
 	readonly sizeShares: number | null;
 	readonly inventoryCapShares: number | null;
+	/**
+	 * Set (true) only when `hedgeCapBasis` is `"unmatched"` and the heavy token's
+	 * lots were missing or did not sum to its holding, so the whole-token cap
+	 * applied (bug.5273). Absent otherwise.
+	 */
+	readonly hedgeLotsUnknown?: true;
 }
 
 export interface MarketMakerPlan {
@@ -759,7 +784,11 @@ function validConfig(config: MarketMakerConfig): boolean {
 			finitePositive(config.skewSharesPerTick)) &&
 		(config.takerHedgeBandShares === undefined ||
 			(finiteNonNegative(config.takerHedgeBandShares) &&
-				config.engineVersion === "v1"))
+				config.engineVersion === "v1")) &&
+		(config.hedgeCapBasis === undefined ||
+			(config.hedgeCapBasis === "unmatched" &&
+				config.engineVersion === "v1" &&
+				config.maxHedgePairSum !== undefined))
 	);
 }
 
@@ -810,10 +839,56 @@ export function legBidTicks(
 	};
 }
 
-export type PairHeld = readonly [
-	{ shares: number; costUsdc: number },
-	{ shares: number; costUsdc: number },
-];
+export type PairHeldSide = {
+	shares: number;
+	costUsdc: number;
+	/** Lots of every holding of the token, in holding order; undefined if any holding has none. */
+	lots?: readonly MarketMakerHoldingLot[];
+};
+export type PairHeld = readonly [PairHeldSide, PairHeldSide];
+
+/** Unmatched shares at or under this count as flat for the lot-based hedge cap. */
+const HEDGE_LOT_FLAT_EPS = 1e-4;
+/** Relative tolerance when lots must sum to their holding. */
+const HEDGE_LOT_SUM_TOLERANCE = 1e-6;
+
+/**
+ * Heavy-side price basis for `hedgeCapBasis: "unmatched"`: the highest lot
+ * price among the newest `unmatched` shares (FIFO: the oldest `held - unmatched`
+ * shares are matched). A lot enters the window only above `HEDGE_LOT_FLAT_EPS`
+ * shares, so ledger float dust never pulls in a neighbour lot; if no lot passes,
+ * the newest lot's price. Null when the lots are missing or do not sum to the
+ * holding.
+ */
+export function unmatchedHeavyBasis(
+	heavy: PairHeldSide,
+	unmatched: number,
+): number | null {
+	const lots = heavy.lots;
+	if (lots === undefined || lots.length === 0) return null;
+	let total = 0;
+	for (const lot of lots) {
+		if (!(lot.shares > 0) || !finiteNonNegative(lot.costUsdc)) return null;
+		total += lot.shares;
+	}
+	if (Math.abs(total - heavy.shares) > HEDGE_LOT_SUM_TOLERANCE * heavy.shares) {
+		return null;
+	}
+	let remaining = unmatched;
+	let basis: number | null = null;
+	for (let i = lots.length - 1; i >= 0 && remaining > 0; i--) {
+		const lot = lots[i] as MarketMakerHoldingLot;
+		const inWindow = Math.min(lot.shares, remaining);
+		remaining -= inWindow;
+		if (inWindow > HEDGE_LOT_FLAT_EPS) {
+			const price = lot.costUsdc / lot.shares;
+			basis = basis === null ? price : Math.max(basis, price);
+		}
+	}
+	if (basis !== null) return basis;
+	const newest = lots[lots.length - 1] as MarketMakerHoldingLot;
+	return newest.costUsdc / newest.shares;
+}
 
 /**
  * Canonical `v1` Rule 2 offset `h` in cents from measured `cancelP95Ms`.
@@ -1029,6 +1104,7 @@ function pricePairBidsV1(
 				| "minHalfSpreadCents"
 				| "maxHedgePairSum"
 				| "skewSharesPerTick"
+				| "hedgeCapBasis"
 			>
 		>,
 	nowMs?: number,
@@ -1068,15 +1144,31 @@ function pricePairBidsV1(
 		config.skewSharesPerTick,
 	);
 	let hedgeCapTicks: number | null = null;
+	let hedgeLotsUnknown = false;
 	const heavyIdx: 0 | 1 | null =
 		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
+	// `hedgeCapBasis: "unmatched"` (bug.5273): unmatched shares at or under the
+	// flat epsilon are float dust, so the market counts as flat and takes no cap.
+	const flatForLotCap =
+		config.hedgeCapBasis === "unmatched" &&
+		heavyIdx !== null &&
+		unmatchedShares[heavyIdx] <= HEDGE_LOT_FLAT_EPS;
 	if (
 		config.maxHedgePairSum !== undefined &&
 		heavyIdx !== null &&
-		held[heavyIdx].shares > EPS
+		held[heavyIdx].shares > EPS &&
+		!flatForLotCap
 	) {
 		const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
-		const heavyVwap = held[heavyIdx].costUsdc / held[heavyIdx].shares;
+		const lotBasis =
+			config.hedgeCapBasis === "unmatched"
+				? unmatchedHeavyBasis(held[heavyIdx], unmatchedShares[heavyIdx])
+				: null;
+		if (config.hedgeCapBasis === "unmatched" && lotBasis === null) {
+			hedgeLotsUnknown = true;
+		}
+		const heavyVwap =
+			lotBasis ?? held[heavyIdx].costUsdc / held[heavyIdx].shares;
 		hedgeCapTicks = Math.floor(
 			(config.maxHedgePairSum - heavyVwap) * scale + TICK_EPS,
 		);
@@ -1109,6 +1201,7 @@ function pricePairBidsV1(
 		capDenom,
 		capTicks: [null, null],
 		hedgeCapTicks,
+		...(hedgeLotsUnknown ? { hedgeLotsUnknown: true as const } : {}),
 		leanFloorIdx,
 		cappedExceedsPairSum:
 			bothActive && (bidTicks[0] + bidTicks[1]) / scale > config.pairSum + EPS,
@@ -1176,6 +1269,8 @@ type PairPricingResult = {
 	readonly capDenom: number | null;
 	readonly capTicks: readonly (number | null)[];
 	readonly hedgeCapTicks: number | null;
+	/** `hedgeCapBasis` "unmatched" fell back to the whole-token cap: lots missing or inconsistent. */
+	readonly hedgeLotsUnknown?: true;
 	readonly cappedExceedsPairSum: boolean;
 	readonly bidTicks: readonly [number, number];
 	/** `v1` with `skewSharesPerTick`: the heavy leg leaned below one tick. */
@@ -1211,6 +1306,7 @@ export function pricePairBids(
 				| "realizedLegCap"
 				| "minHalfSpreadCents"
 				| "maxHedgePairSum"
+				| "hedgeCapBasis"
 				| "skewSharesPerTick"
 			>
 		>,
@@ -1223,9 +1319,14 @@ export function pricePairBids(
 				finiteNonNegative(holding.shares) &&
 				finiteNonNegative(holding.costUsdc),
 		);
+		const withLots =
+			rows.length > 0 && rows.every((holding) => holding.lots !== undefined);
 		return {
 			shares: rows.reduce((sum, holding) => sum + holding.shares, 0),
 			costUsdc: rows.reduce((sum, holding) => sum + holding.costUsdc, 0),
+			...(withLots
+				? { lots: rows.flatMap((holding) => holding.lots ?? []) }
+				: {}),
 		};
 	};
 	const held: PairHeld = [
@@ -1551,6 +1652,7 @@ function planQuotes(
 		realizedLegCaps: capTicks.map((ticks) =>
 			ticks === null ? null : fromTicks(ticks, scale),
 		),
+		...(pricedLegs.hedgeLotsUnknown ? { hedgeLotsUnknown: true as const } : {}),
 	};
 	const heldCostUsdc = roundUsdc(
 		pricedLegs.held[0].costUsdc + pricedLegs.held[1].costUsdc,

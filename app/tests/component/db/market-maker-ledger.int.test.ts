@@ -107,6 +107,7 @@ async function harness() {
 		ageMinutes: number;
 		token?: string;
 		shares?: string;
+		price?: string;
 		positionLifecycle?: string;
 		/** `null` = a row that never got a venue order id (e.g. a CLOB rejection). */
 		orderId?: string | null;
@@ -130,7 +131,7 @@ async function harness() {
 				limit_price: 0.47,
 				quote_level: "0",
 			},
-			...(row.shares ? { shares: row.shares, price: "0.47" } : {}),
+			...(row.shares ? { shares: row.shares, price: row.price ?? "0.47" } : {}),
 			...(row.positionLifecycle
 				? { positionLifecycle: row.positionLifecycle }
 				: {}),
@@ -351,6 +352,51 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 			executed_shares: 3,
 		});
 	});
+	it("returns one lot per filled order, oldest fill first, adding up to the row (bug.5273)", async () => {
+		const h = await harness();
+		// t5b W35 Pune: Desai 5 at 0.20, then 5 at 0.29; an open order and a canceled one add no lot.
+		await h.seed({
+			status: "filled",
+			ageMinutes: 3,
+			shares: "5",
+			price: "0.20",
+		});
+		await h.seed({
+			status: "filled",
+			ageMinutes: 1,
+			shares: "5",
+			price: "0.29",
+		});
+		await h.seed({ status: "open", ageMinutes: 2 });
+		const rows = await h.tenant.marketExposure(h.market);
+		const row = rows.find(
+			(candidate) =>
+				candidate.target_id === h.target && candidate.token_id === "101",
+		);
+		expect(row?.executed_shares).toBe(10);
+		expect(row?.executed_usdc).toBeCloseTo(2.45, 6);
+		expect(
+			row?.lots?.map(({ shares, costUsdc }) => [shares, costUsdc]),
+		).toEqual([
+			[5, 1],
+			[5, 1.45],
+		]);
+		expect(row?.lots?.[0]?.atMs).toBeLessThan(row?.lots?.[1]?.atMs ?? 0);
+		const sum = (row?.lots ?? []).reduce((acc, lot) => acc + lot.shares, 0);
+		expect(sum).toBe(row?.executed_shares);
+		// A token with only an open order has no lots.
+		const openOnly = await h.seed({
+			status: "open",
+			ageMinutes: 1,
+			token: "202",
+		});
+		expect(openOnly).toBeTruthy();
+		const again = await h.tenant.marketExposure(h.market);
+		expect(
+			again.find((candidate) => candidate.token_id === "202")?.lots,
+		).toBeUndefined();
+	});
+
 	it("reads one algorithm's executed fills since a time, by market and token (task.1791071078)", async () => {
 		const h = await harness();
 		await h.seed({ status: "filled", ageMinutes: 60, shares: "5" });

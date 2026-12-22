@@ -197,6 +197,18 @@ export const SELF_MANAGED_SWEEP_AFTER_MINUTES = 10;
  * whose position is not terminal. Executed figures are realized fills only;
  * resting intent is counted in `open_orders`, never as held shares.
  */
+/**
+ * One filled order of a `MarketExposureRow` (bug.5273). `atMs` and
+ * `clientOrderId` are wiring-only sort keys (fill time, then client order id,
+ * empty last); they never enter planner facts.
+ */
+export interface MarketExposureLot {
+	shares: number;
+	costUsdc: number;
+	atMs: number;
+	clientOrderId: string;
+}
+
 export interface MarketExposureRow {
 	/** Latest accepted quantity increase, or conservative update bound on legacy holdings. */
 	last_fill_increase_ms?: number;
@@ -206,6 +218,8 @@ export interface MarketExposureRow {
 	executed_shares: number;
 	executed_usdc: number;
 	open_orders: number;
+	/** Executed orders of this group, oldest fill first; sums to `executed_shares` and `executed_usdc`. */
+	lots?: MarketExposureLot[];
 }
 
 /**
