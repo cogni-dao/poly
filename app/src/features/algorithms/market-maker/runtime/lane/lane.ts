@@ -780,7 +780,10 @@ export function evaluateCandidateObservation(input: {
 	const trustedOpeningLive = trustMarketLifecycle
 		? input.market?.openingLive
 		: undefined;
+	// A never-armed entry has no pregame witness, so it needs positive in-play
+	// evidence: the adapter's own `live` phase, not just a clock past the start.
 	if (
+		(!neverArmedLive || trustedLifecyclePhase === "live") &&
 		isEntryTransitionLive({
 			requiresLivePeriod,
 			lifecyclePhase: trustedLifecyclePhase,
@@ -2216,6 +2219,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const liveCandidates = eligible.filter(
 			(m) =>
 				isLiveEntryCandidate(m) &&
+				m.lifecyclePhase === "live" &&
 				isEntryTransitionLive({
 					requiresLivePeriod: m.requiresLivePeriod === true,
 					lifecyclePhase: m.lifecyclePhase,
