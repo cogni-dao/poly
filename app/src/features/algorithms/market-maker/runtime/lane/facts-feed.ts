@@ -57,6 +57,7 @@ import type {
 } from "../runtime";
 import {
 	classifyGameReadFailure,
+	type GameReadFailure,
 	type GameReadKind,
 	type GameReadStats,
 } from "./game-read-stats";
