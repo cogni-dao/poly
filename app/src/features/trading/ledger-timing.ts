@@ -44,6 +44,7 @@ import {
 	placementStageLabelsOf,
 	recordPlacementStage,
 	runInPlacementStage,
+	setPlacementStage,
 } from "@/shared/observability/placement-stage";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 
@@ -65,7 +66,8 @@ export interface DbTimingMarks {
 	/** The server's own execution time of a single statement, read in-band. */
 	exec(ms: unknown): void;
 	/**
-	 * bug.5264 — one extra field for the operation's record. Applied when the
+	 * bug.5264 — one extra field for the operation's record, set (not added;
+	 * the last note of a key wins). Applied when the
 	 * unit settles, in the caller's context, so it is safe to call from code
 	 * that runs in another context (a gate task pumped by another read).
 	 */
@@ -133,7 +135,7 @@ export async function timeDbOnPool<T>(
 		}
 		for (const [key, value] of notes) {
 			if (typeof value === "string") labelPlacementStage(key, value);
-			else recordPlacementStage(key, value);
+			else setPlacementStage(key, value);
 		}
 	}
 }

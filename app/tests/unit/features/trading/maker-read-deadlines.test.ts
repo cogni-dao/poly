@@ -33,6 +33,15 @@ import {
   serviceReadStalledError,
 } from "@/shared/db/service-read-stall";
 
+function capturingLogger(): { logger: Logger; lines: Record<string, unknown>[] } {
+  const lines: Record<string, unknown>[] = [];
+  const push = (fields: unknown) => {
+    if (fields && typeof fields === "object") lines.push(fields as Record<string, unknown>);
+  };
+  const logger = { debug: push, info: push, warn: push, error: push, child: () => logger };
+  return { logger: logger as unknown as Logger, lines };
+}
+
 function silentLogger(): Logger {
   const logger = {
     debug: () => {},
@@ -141,7 +150,11 @@ describe("control store runBoundedRead on a stalled read pool (bug.5200)", () =>
  * A fake service_read pool. Each maker read is one statement (bug.5224, bug.5263);
  * the n-th statement settles per `plan(n)`, measured from its admission.
  */
-function gatedLedger(width: number, plan: (n: number) => () => Promise<unknown[]>) {
+function gatedLedger(
+  width: number,
+  plan: (n: number) => () => Promise<unknown[]>,
+  logger: Logger = silentLogger()
+) {
   const sink = vi.fn();
   let started = 0;
   const select = vi.fn((..._args: unknown[]) => pendingChain(plan(++started)));
@@ -154,7 +167,7 @@ function gatedLedger(width: number, plan: (n: number) => () => Promise<unknown[]
     hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
     readDb,
     makerReadConcurrency: width,
-    logger: silentLogger(),
+    logger,
     resolveExecutionMode: async () => "paper",
   });
   const session = (account: string) =>
@@ -373,5 +386,62 @@ describe("session read statements and the gate minute line (bug.5264)", () => {
     );
     expect(source).not.toMatch(/^import /m);
     expect(source).not.toMatch(/setTimeout|setInterval|process\.env/);
+  });
+
+  it("logs the array scope of a session read as exact_token with requested_token_ids", async () => {
+    const { logger, lines } = capturingLogger();
+    const { openRows } = gatedLedger(1, () => empty, logger);
+    await openRows(["1001", "1002"]);
+    const scope = lines.find((line) => line.event === "poly.order.token_scope");
+    expect(scope).toMatchObject({
+      token_scope: "exact_token",
+      requested_token_ids: ["1001", "1002"],
+    });
+    expect(scope).not.toHaveProperty("requested_token_id");
+  });
+
+  it("writes poly.maker_read_gate.minute from the ledger with an ISO window_start", async () => {
+    const { logger, lines } = capturingLogger();
+    const { session, openRows } = gatedLedger(1, () => empty, logger);
+    await openRows(["1001", "1002"]);
+    await session("a");
+    vi.setSystemTime(61_000);
+    await session("a");
+    const minute = lines.filter((line) => line.event === "poly.maker_read_gate.minute");
+    expect(minute).toHaveLength(1);
+    expect(minute[0]).toMatchObject({
+      window_start: "1970-01-01T00:00:00.000Z",
+      width: 1,
+      ops: {
+        find_open_rows: { statements: 1, members: 2, scopes: 1 },
+        account_read: { statements: 1, members: 1 },
+      },
+    });
+  });
+
+  it("counts both slot holders at width 2, the slot-freeing op first on equal hold", async () => {
+    const gate = createMakerReadGate(2);
+    void gate.run("session", { op: "account_read" }, sleep(300));
+    void gate.run("session", { op: "maker_recovery_page" }, sleep(1_000));
+    const seen: unknown[] = [];
+    void gate.run("guard", { op: "risk_exposure_since" }, async ({ ahead }) => {
+      seen.push(ahead);
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Admitted at 300 ms when account_read freed its slot; the page held the other slot
+    // for the same 300 ms (counted at admission), so the tie keeps the settled op.
+    expect(seen).toEqual([{ op: "account_read", ms: 300, count: 2 }]);
+  });
+
+  it("leaves no tally behind once a guard read whose caller gave up is admitted", async () => {
+    const gate = createMakerReadGate(1);
+    void gate.run("session", { op: "maker_recovery_page" }, sleep(3_000));
+    void gate.run("guard", { op: "risk_exposure_since" }, async ({ skip }) => skip());
+    await vi.advanceTimersByTimeAsync(3_000);
+    const seen: unknown[] = [];
+    await gate.run("guard", { op: "risk_exposure_since" }, async ({ ahead }) => {
+      seen.push(ahead);
+    });
+    expect(seen).toEqual([{ op: "none", ms: 0, count: 0 }]);
   });
 });

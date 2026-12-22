@@ -65,6 +65,13 @@ export function placementStageLabelsOf(
   return placementStageLabels.get(record) ?? {};
 }
 
+/** Set `key` to `value` on the open placement record, if any (no adding). */
+export function setPlacementStage(key: string, value: number): void {
+  const record = placementStageStore.getStore();
+  if (!record || !Number.isFinite(value)) return;
+  record[key] = value;
+}
+
 /** Add `value` to `key` on the open placement record, if any. */
 export function recordPlacementStage(key: string, value: number): void {
   const record = placementStageStore.getStore();

@@ -121,6 +121,10 @@ interface OpWindow {
 	execs: number[];
 }
 
+function maxOf(values: readonly number[]): number {
+	return values.reduce((max, value) => (value > max ? value : max), 0);
+}
+
 function p95(values: readonly number[]): number {
 	if (values.length === 0) return 0;
 	const sorted = [...values].sort((a, b) => a - b);
@@ -170,30 +174,32 @@ export function createMakerReadGate(
 	const rollWindow = (at: number): void => {
 		const start = Math.floor(at / MINUTE_MS) * MINUTE_MS;
 		if (windowStart === start) return;
-		if (windowStart !== null && window.size > 0 && onMinute) {
-			const ops: Record<string, MakerReadOpMinute> = {};
-			for (const [op, w] of window) {
-				const total = totals.get(op) ?? { statements: 0, members: 0 };
-				ops[op] = {
-					statements: w.statements,
-					members: w.members,
-					expired: w.expired,
-					errors: w.errors,
-					scopes: w.scopes.size,
-					max_batch: w.statements > 0 ? 1 : 0,
-					wait_ms_p95: Math.round(p95(w.waits)),
-					wait_ms_max: Math.round(Math.max(0, ...w.waits)),
-					exec_ms_p95: Math.round(p95(w.execs)),
-					exec_ms_max: Math.round(Math.max(0, ...w.execs)),
-					statements_total: total.statements,
-					members_total: total.members,
-				};
-			}
-			try {
+		// Counting is observability only: nothing here may throw into admission.
+		try {
+			if (windowStart !== null && window.size > 0 && onMinute) {
+				const ops: Record<string, MakerReadOpMinute> = {};
+				for (const [op, w] of window) {
+					const total = totals.get(op) ?? { statements: 0, members: 0 };
+					ops[op] = {
+						statements: w.statements,
+						members: w.members,
+						expired: w.expired,
+						errors: w.errors,
+						scopes: w.scopes.size,
+						// One statement per admission until coalescing (bug.5264 slice 2).
+						max_batch: w.statements > 0 ? 1 : 0,
+						wait_ms_p95: Math.round(p95(w.waits)),
+						wait_ms_max: Math.round(maxOf(w.waits)),
+						exec_ms_p95: Math.round(p95(w.execs)),
+						exec_ms_max: Math.round(maxOf(w.execs)),
+						statements_total: total.statements,
+						members_total: total.members,
+					};
+				}
 				onMinute({ window_start_ms: windowStart, width, ops });
-			} catch {
-				// Counting is observability only.
 			}
+		} catch {
+			// A failed summary drops one line, never a slot.
 		}
 		windowStart = start;
 		window = new Map();
@@ -262,9 +268,13 @@ export function createMakerReadGate(
 					let ahead: MakerReadAhead | null = null;
 					if (guard) {
 						waitingGuards.delete(guard);
-						ahead = enqueuing
-							? { op: "none", ms: 0, count: 0 }
-							: aheadOf(guard, admittedAt);
+						try {
+							ahead = enqueuing
+								? { op: "none", ms: 0, count: 0 }
+								: aheadOf(guard, admittedAt);
+						} catch {
+							ahead = null;
+						}
 					}
 					const self: Running = { op: tag.op, admittedAt };
 					running.add(self);
@@ -285,26 +295,31 @@ export function createMakerReadGate(
 						result = Promise.reject(err);
 					}
 					const finish = (failed: boolean): void => {
-						const settledAt = now();
-						settle(self, settledAt);
-						const w = opWindow(tag.op);
-						if (skipped) {
-							w.expired += 1;
-						} else {
-							w.statements += 1;
-							w.members += units;
-							if (tag.scope !== undefined) w.scopes.add(tag.scope);
-							w.waits.push(Math.max(0, admittedAt - enqueuedAt));
-							w.execs.push(Math.max(0, settledAt - admittedAt));
-							const total = totals.get(tag.op) ?? {
-								statements: 0,
-								members: 0,
-							};
-							total.statements += 1;
-							total.members += units;
-							totals.set(tag.op, total);
+						// SLOT_FOLLOWS_TASK: counting can fail, the slot release cannot.
+						try {
+							const settledAt = now();
+							settle(self, settledAt);
+							const w = opWindow(tag.op);
+							if (skipped) {
+								w.expired += 1;
+							} else {
+								w.statements += 1;
+								w.members += units;
+								if (tag.scope !== undefined) w.scopes.add(tag.scope);
+								w.waits.push(Math.max(0, admittedAt - enqueuedAt));
+								w.execs.push(Math.max(0, settledAt - admittedAt));
+								const total = totals.get(tag.op) ?? {
+									statements: 0,
+									members: 0,
+								};
+								total.statements += 1;
+								total.members += units;
+								totals.set(tag.op, total);
+							}
+							if (failed) w.errors += 1;
+						} catch {
+							running.delete(self);
 						}
-						if (failed) w.errors += 1;
 						active -= 1;
 						pump();
 					};
