@@ -14,7 +14,7 @@
 # This repo is public: job summaries and artifacts are world-readable. They hold aggregates
 # and 8-character account prefixes only, never an order id, a key or a secret.
 # A branch push runs it with the defaults too (dispatch needs the file on the default branch).
-# Schedule: every hour at :17 with the defaults (preview tape of the last 24 h), so the rung-1 read
+# Schedule: every hour at :12 with the defaults (preview tape of the last 24 h), so the rung-1 read
 # refreshes without anyone's laptop. Default config is production's pinned config (hash dfd8b217 on
 # 2026-12-21; preset R is revision 16 and differs); each versus arm is that base plus one change.
 # When production's config hash changes, update the base in both defaults.
@@ -47,7 +47,7 @@ on:
         description: "planner-replay --versus arms (job 3), ';'-separated, each the base plus one change"
         default: "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched"
   schedule:
-    - cron: "17 * * * *"
+    - cron: "12 * * * *"
   push:
     branches: [derekg1729/poly-backtest-runner]
     paths:
