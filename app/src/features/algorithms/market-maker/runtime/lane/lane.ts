@@ -1221,6 +1221,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	recoveryReady: Promise<void>;
 	recoveryMarkets(): ReadonlyMap<string, RetainedOrders>;
 	setExecution(enabled: boolean): Promise<void>;
+	/**
+	 * bug.5280: undo a failed enable without turning the control Off. While the
+	 * lane is still restoring, the staged and prepared records stay as they are
+	 * (nothing is revoked or spent) and the next enable judges them again.
+	 */
+	abortEnable(): Promise<void>;
 	stop(mode?: "handover"): Promise<void>;
 } {
 	const now = deps.now ?? Date.now;
@@ -3424,6 +3430,29 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					finishing.delete(settled);
 				}
 			}
+		},
+		async abortEnable() {
+			// A restoring lane keeps every staged and prepared record: nothing is
+			// revoked or spent. The control runtime's retry runs the account sweep
+			// again, whose recoveryMarkets() applies the boot rule (defer on an
+			// unreadable risk, decline for a real reason, cancel what it does not
+			// retain), then enables again (bug.5280). The failure count is kept, so
+			// the 10-read bound counts across retries.
+			if (!restoring) return this.setExecution(false);
+			executionEnabled = false;
+			riskEpoch++;
+			riskClear = false;
+			guard?.invalidate();
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "enable_aborted",
+					build_sha: deps.entryJournal?.buildSha,
+					staged: [...staged.keys()],
+					deferred: [...deferred.keys()],
+				},
+				"maker enable failed; restored records kept for the next enable",
+			);
 		},
 		stop(mode) {
 			stopping ??= (async () => {

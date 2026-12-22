@@ -3365,6 +3365,156 @@ describe("market-maker slate (task.1791071066)", () => {
 				expect(h.started).toEqual([]);
 				await h.lane.stop("handover");
 			});
+
+			// bug.5280: the boot read passed, the read taken at enable failed.
+			describe("a failed enable (bug.5280)", () => {
+				const bootWithJournal = (r: ReturnType<typeof riskState>) => {
+					const writes: MakerEntry[] = [];
+					const h = slateLane({
+						maxMarkets: 1,
+						live: games.slice(0, 1),
+						startLive: true,
+						risk: LIMITS,
+						readRisk: r.readRisk,
+						restored: activeRecord(),
+						journal: {
+							write: (async (entry: MakerEntry) => {
+								writes.push(entry);
+								return "written" as const;
+							}) as WriteMakerEntry,
+							controlFresh: { value: true },
+						},
+					});
+					return { h, writes };
+				};
+
+				it("keeps the record when the enable read fails; the retry sweep defers it at boot rule, and it is adopted once risk reads", async () => {
+					const r = riskState();
+					const { h, writes } = bootWithJournal(r);
+					const id = required(games[0]).conditionId;
+					await h.lane.recoveryReady;
+					expect(h.phase("entry_recovery")).toEqual([
+						expect.objectContaining({ eligible: [id], deferred: [] }),
+					]);
+					r.fails.value = true;
+					await expect(h.lane.setExecution(true)).rejects.toThrow(
+						"maker_recovery_stale",
+					);
+					await h.lane.abortEnable();
+					// The failed enable spent nothing and kept the record staged.
+					expect(h.phase("entry_revoked")).toEqual([]);
+					expect(h.phase("enable_aborted")).toEqual([
+						expect.objectContaining({ staged: [id], deferred: [] }),
+					]);
+					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+					// The control runtime's retry sweep reads recoveryMarkets(): the
+					// boot rule defers a record that fails only on risk.
+					expect(h.lane.recoveryMarkets().has(id)).toBe(false);
+					expect(h.phase("entry_recovery_deferred")).toEqual([
+						expect.objectContaining({
+							condition_id: id,
+							reason: "risk_unavailable",
+						}),
+					]);
+					await h.prepare();
+					expect(h.started).toEqual([]);
+					r.fails.value = false;
+					await h.run();
+					expect(h.started).toEqual([id]);
+					expect(h.phase("entry_recovery_adopted_late")).toHaveLength(1);
+					expect(h.phase("entry_revoked")).toEqual([]);
+					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+					await h.lane.stop("handover");
+				});
+
+				it("counts consecutive failed reads across aborted enables", async () => {
+					const r = riskState();
+					const { h } = bootWithJournal(r);
+					await h.lane.recoveryReady;
+					r.fails.value = true;
+					for (let n = 0; n < 2; n++) {
+						await expect(h.lane.setExecution(true)).rejects.toThrow();
+						await h.lane.abortEnable();
+					}
+					expect(
+						h.phase("risk_read_failed").map((l) => l.consecutive_failures),
+					).toEqual([1, 2]);
+					await h.lane.stop("handover");
+				});
+
+				it("still declines a record whose game ended at the retry sweep, as at boot", async () => {
+					const r = riskState();
+					const { h, writes } = bootWithJournal(r);
+					await h.lane.recoveryReady;
+					h.nowRef.ms = SLATE_NOW + 7_300_000;
+					await expect(h.lane.setExecution(true)).rejects.toThrow(
+						"maker_recovery_stale",
+					);
+					await h.lane.abortEnable();
+					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+					expect(
+						h.lane.recoveryMarkets().has(required(games[0]).conditionId),
+					).toBe(false);
+					// Declined, not deferred: the label follows the boot rule (riskClear is
+					// false after the abort), the verdict does not.
+					expect(h.phase("entry_recovery_deferred")).toEqual([]);
+					expect(h.phase("entry_recovery_rejected")).toHaveLength(1);
+					await h.lane.stop("handover");
+				});
+
+				it("keeps the restored records when the enable throws, and a later enable launches them", async () => {
+					const r = riskState();
+					const { h, writes } = bootWithJournal(r);
+					const id = required(games[0]).conditionId;
+					await h.lane.recoveryReady;
+					h.scenario.captureNull = true;
+					await expect(h.lane.setExecution(true)).rejects.toThrow(
+						"maker_recovery_stale",
+					);
+					await h.lane.abortEnable();
+					expect(h.phase("entry_revoked")).toEqual([]);
+					expect(h.phase("enable_aborted")).toEqual([
+						expect.objectContaining({ staged: [id] }),
+					]);
+					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+					h.scenario.captureNull = false;
+					await h.prepare();
+					expect(h.started).toEqual([id]);
+					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+					await h.lane.stop("handover");
+				});
+
+				it("a control Off after the aborted enable still spends the record", async () => {
+					const r = riskState();
+					const { h, writes } = bootWithJournal(r);
+					await h.lane.recoveryReady;
+					h.scenario.captureNull = true;
+					await expect(h.lane.setExecution(true)).rejects.toThrow();
+					await h.lane.abortEnable();
+					await h.lane.setExecution(false);
+					expect(h.phase("entry_revoked")).toEqual([
+						expect.objectContaining({ reason: "restore_control_off" }),
+					]);
+					expect(writes.some((w) => w.phase === "spent")).toBe(true);
+					await h.lane.stop("handover");
+				});
+
+				it("logs the scrubbed error class and message of a failed risk read", async () => {
+					const r = riskState();
+					r.fails.value = true;
+					const h = bootLane(r);
+					await h.lane.recoveryReady;
+					expect(h.phase("risk_read_failed")).toEqual([
+						expect.objectContaining({
+							reason: "TypeError",
+							err_class: "TypeError",
+							err: "ledger down",
+							consecutive_failures: 1,
+						}),
+					]);
+					await h.lane.stop("handover");
+				});
+			});
 		});
 
 		it("discards a transition before the canary starts instead of banking it", async () => {
