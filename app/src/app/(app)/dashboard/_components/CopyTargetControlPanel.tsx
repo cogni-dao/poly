@@ -4,11 +4,13 @@
 /**
  * Module: `@app/(app)/dashboard/_components/CopyTargetControlPanel`
  * Purpose: Dashboard-first copy-trading controls for the two curated target
- *          wallets, plus the global wallet-grant policy and wallet quick jump.
- * Scope: Client component. Owns React Query wiring for copy targets and grants;
+ *          wallets, plus wallet quick jump. No wallet-grant editor: grant
+ *          numbers are not editable (grant-custody-limit-homes).
+ * Scope: Client component. Owns React Query wiring for copy targets;
  *        delegates shared visual controls to kit components.
- * Side-effects: IO (fetch copy targets, mutate target rows, read/write grants).
+ * Side-effects: IO (fetch copy targets, mutate target rows).
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-copy-trade-execution.md,
+ *        https://poly.cognidao.org/knowledge/grant-custody-limit-homes,
  *        nodes/poly/packages/node-contracts/src/poly.copy-trade.targets.v1.contract.ts
  * @public
  */
@@ -19,7 +21,6 @@ import type {
   PolyCopyTradeTargetCreateInput,
   PolyCopyTradeTargetUpdateInput,
   PolyTrackedTarget,
-  PolyWalletGrantsPutInput,
   SizingPolicyKind,
 } from "@cogni/poly-node-contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -39,7 +40,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components";
-import { PolicyControls } from "@/components/kit/policy/PolicyControls";
 import { WalletQuickJump } from "@/features/wallet-analysis";
 import { cn } from "@/shared/util/cn";
 
@@ -50,11 +50,6 @@ import {
   fetchCopyTargets,
   updateCopyTargetPolicy,
 } from "../_api/fetchCopyTargets";
-import {
-  fetchWalletGrants,
-  POLY_WALLET_GRANTS_QUERY_KEY,
-  putWalletGrants,
-} from "../_api/fetchWalletGrants";
 
 export const COPY_TARGETS_QUERY_KEY = ["dashboard-copy-targets"] as const;
 
@@ -87,13 +82,6 @@ export function CopyTargetControlPanel(): ReactElement {
     queryFn: fetchCopyTargets,
     staleTime: 30_000,
     gcTime: 5 * 60_000,
-    retry: 1,
-  });
-  const grantsQuery = useQuery({
-    queryKey: POLY_WALLET_GRANTS_QUERY_KEY,
-    queryFn: fetchWalletGrants,
-    staleTime: 10_000,
-    gcTime: 60_000,
     retry: 1,
   });
 
@@ -152,13 +140,6 @@ export function CopyTargetControlPanel(): ReactElement {
       }
     },
   });
-  const grantsMutation = useMutation({
-    mutationFn: (next: PolyWalletGrantsPutInput) => putWalletGrants(next),
-    onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: POLY_WALLET_GRANTS_QUERY_KEY }),
-  });
-
-  const grant = grantsQuery.data?.connected ? grantsQuery.data.grant : null;
   const targetStates = targetCards.map((curated) => ({
     label: curated.label,
     target: targetsByWallet.get(curated.wallet),
@@ -197,29 +178,9 @@ export function CopyTargetControlPanel(): ReactElement {
     <Card>
       <CardContent className="flex flex-col gap-4 p-5">
         <div className="flex items-start gap-3">
-          <div className="min-w-0 flex-1">
-            {grant ? (
-              <PolicyControls
-                label="Global policy"
-                values={{
-                  per_order_usdc_cap: grant.per_order_usdc_cap,
-                  daily_usdc_cap: grant.daily_usdc_cap,
-                }}
-                onSave={async (next) => {
-                  await grantsMutation.mutateAsync(next);
-                }}
-              />
-            ) : (
-              <div className="flex flex-col gap-2">
-                <span className="font-mono text-muted-foreground text-xs uppercase tracking-wide">
-                  Global policy
-                </span>
-                <div className="rounded-md bg-muted/40 px-3 py-2 text-muted-foreground text-sm">
-                  Policy unlocks after the trading wallet is enabled.
-                </div>
-              </div>
-            )}
-          </div>
+          <h2 className="min-w-0 flex-1 font-semibold text-muted-foreground text-xs uppercase tracking-wider">
+            Copy targets
+          </h2>
           <button
             type="button"
             aria-label="Collapse copy controls"
@@ -230,9 +191,6 @@ export function CopyTargetControlPanel(): ReactElement {
           </button>
         </div>
 
-        <h2 className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">
-          Copy targets
-        </h2>
         <div className="grid gap-3 lg:grid-cols-2">
           {targetCards.map((curated) => {
             const target = targetsByWallet.get(curated.wallet);
