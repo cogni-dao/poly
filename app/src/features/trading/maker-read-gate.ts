@@ -23,6 +23,9 @@
  *   - AHEAD_IS_LONGEST_HOLDER (bug.5264): a guard read that waited names the op
  *     that held a slot longest between its enqueue and its admission. Tallies
  *     live only while the guard read waits; no ring, no size constant.
+ *   - IDLE_ON_RELEASE (bug.5281): a `whenIdle` callback runs once, at
+ *     registration if idle, else from the slot release that leaves the gate
+ *     idle, after the queue is pumped; never while a task is admitted or queued.
  *   - KNOWS_NO_DOMAIN: `op` and `scope` are opaque strings from the caller.
  * Side-effects: none
  * Links: work/items/bug.5263, work/items/bug.5264, work/items/bug.5200,
@@ -96,6 +99,12 @@ export interface MakerReadGate {
 		tag: MakerReadTag,
 		task: (admission: MakerReadAdmission) => Promise<T>,
 	): Promise<T>;
+	/**
+	 * bug.5281: call `cb` once, at the first moment no task is admitted and none
+	 * is queued: now if the gate is idle, else from the slot release that
+	 * leaves it idle, after the queue is pumped. No timer.
+	 */
+	whenIdle(cb: () => void): void;
 }
 
 const MINUTE_MS = 60_000;
@@ -150,6 +159,21 @@ export function createMakerReadGate(
 	let active = 0;
 	const running = new Set<Running>();
 	const waitingGuards = new Set<GuardWait>();
+	let idleCallbacks: Array<() => void> = [];
+	const isIdle = (): boolean =>
+		active === 0 && queues.guard.length === 0 && queues.session.length === 0;
+	const fireIdle = (): void => {
+		if (idleCallbacks.length === 0 || !isIdle()) return;
+		const due = idleCallbacks;
+		idleCallbacks = [];
+		for (const cb of due) {
+			try {
+				cb();
+			} catch {
+				// An idle callback is the caller's; it never breaks a slot release.
+			}
+		}
+	};
 
 	// Per-minute counting (bug.5264).
 	let windowStart: number | null = null;
@@ -322,6 +346,7 @@ export function createMakerReadGate(
 						}
 						active -= 1;
 						pump();
+						fireIdle();
 					};
 					result.then(
 						(value) => {
@@ -338,6 +363,10 @@ export function createMakerReadGate(
 			});
 			enqueuing = false;
 			return promise;
+		},
+		whenIdle(cb: () => void): void {
+			idleCallbacks.push(cb);
+			fireIdle();
 		},
 	};
 }

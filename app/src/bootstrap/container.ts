@@ -3454,10 +3454,10 @@ function createContainer(): Container {
 								read: guardModule.createAssignmentRiskReader({
 									limits: guardLimits,
 									algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
-									exposureSince: timedMarketMakerRiskExposure(
+									exposureWindows: timedMarketMakerRiskExposure(
 										(args) =>
-											orderLedger.readMakerAlgorithmExposureSince
-												? orderLedger.readMakerAlgorithmExposureSince({
+											orderLedger.readMakerAlgorithmExposureWindows
+												? orderLedger.readMakerAlgorithmExposureWindows({
 														billing_account_id: billingAccountId,
 														created_by_user_id: createdByUserId,
 														...args,
@@ -3467,7 +3467,7 @@ function createContainer(): Container {
 															billing_account_id: billingAccountId,
 															created_by_user_id: createdByUserId,
 														})
-														.algorithmExposureSince(args),
+														.algorithmExposureWindows(args),
 										{
 											lane: resolvedLane.lane,
 											billingAccountId,

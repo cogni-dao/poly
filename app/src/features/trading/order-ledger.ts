@@ -38,6 +38,7 @@ import {
 	count,
 	desc,
 	eq,
+	getTableColumns,
 	gte,
 	inArray,
 	lt,
@@ -45,6 +46,7 @@ import {
 	sql,
 	sum,
 } from "drizzle-orm";
+import { QueryBuilder } from "drizzle-orm/pg-core";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
 import { parseUnits } from "viem";
@@ -64,6 +66,7 @@ import {
 	unresolvedOrder,
 } from "@/shared/db/order-ledger-predicates";
 import { noteServiceReadTimeout } from "@/shared/db/service-read-stall";
+import { summarizeDbPlan } from "@/shared/observability/db-plan-summary";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import {
@@ -93,6 +96,7 @@ import {
 
 import {
 	type AlgorithmExposureRow,
+	type AlgorithmExposureWindows,
 	AlreadyRestingError,
 	type DecisionBatchRow,
 	type InsertPendingInput,
@@ -393,6 +397,30 @@ function materializeIntentAggregates(
 /** Each maker ledger read's whole deadline: queue wait plus execution (bug.5179, bug.5200). */
 export const MAKER_READ_DEADLINE_MS = 2_500;
 
+/** bug.5281 — the fills table's own column names: the only condition labels a plan line may carry. */
+const FILL_PLAN_COLUMNS: ReadonlySet<string> = new Set(
+	Object.values(getTableColumns(polyCopyTradeFills)).map(
+		(column) => column.name,
+	),
+);
+
+/** The first plan object of an `EXPLAIN (FORMAT JSON)` result. */
+function planDetailOf(result: unknown): Record<string, unknown> | null {
+	const rows: unknown = Array.isArray(result)
+		? result
+		: result && typeof result === "object" && "rows" in result
+			? (result as { rows: unknown }).rows
+			: null;
+	if (!Array.isArray(rows)) return null;
+	const cell: unknown = (rows[0] as Record<string, unknown> | undefined)?.[
+		"QUERY PLAN"
+	];
+	const first: unknown = Array.isArray(cell) ? cell[0] : null;
+	return first && typeof first === "object"
+		? (first as Record<string, unknown>)
+		: null;
+}
+
 function makerReadTimeoutError(): Error & { code: string } {
 	return Object.assign(new Error("maker_ledger_read_timeout"), {
 		code: "57014",
@@ -542,6 +570,85 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			),
 		);
 
+	// bug.5281 — the guard statement's plan, once per ledger (the container
+	// builds one per process): maker-ledger-lane decision 10. Armed by the first
+	// successful windows read; runs when the gate is next idle, as a session-class
+	// read, with no ANALYZE and outside timeDbOnPool, so no ledger_timing line
+	// carries its time. Its failure is logged and never reaches a guard result.
+	let guardPlanArmed = false;
+	const armGuardPlanProbe = (
+		billingAccountId: string,
+		args: { algorithm_id: string; since: Date; night_since: Date },
+	): void => {
+		if (guardPlanArmed) return;
+		guardPlanArmed = true;
+		gate.whenIdle(() => {
+			void probeGuardPlan(billingAccountId, args);
+		});
+	};
+	const probeGuardPlan = async (
+		billingAccountId: string,
+		args: { algorithm_id: string; since: Date; night_since: Date },
+	): Promise<void> => {
+		const startedAt = Date.now();
+		const fields = {
+			event: EVENT_NAMES.POLY_MAKER_GUARD_READ_PLAN,
+			billing_account_id: billingAccountId,
+			since_age_ms: Math.max(0, startedAt - args.since.getTime()),
+			night_since_age_ms: Math.max(0, startedAt - args.night_since.getTime()),
+		};
+		try {
+			const plan = await gate.run(
+				"session",
+				{ op: "guard_exposure_plan" },
+				async () => {
+					// Built without a connection: the probe's only statement is the EXPLAIN.
+					const query = algorithmExposureWindowsQuery(
+						new QueryBuilder(),
+						billingAccountId,
+						args,
+					).getSQL();
+					const result: unknown = await deps.readDb.execute(
+						sql`EXPLAIN (FORMAT JSON) ${query}`,
+					);
+					const detail = planDetailOf(result);
+					if (!detail) throw new Error("guard_plan_missing");
+					return summarizeDbPlan(detail, {
+						conditionColumns: FILL_PLAN_COLUMNS,
+					});
+				},
+			);
+			log.info(
+				{
+					...fields,
+					probe: {
+						status: "captured",
+						durationMs: Date.now() - startedAt,
+						plan,
+					},
+				},
+				"maker guard read plan",
+			);
+		} catch (err) {
+			const { err_class, err_code, cause_class, cause_code } =
+				safeErrorDimensions(err);
+			log.warn(
+				{
+					...fields,
+					probe: {
+						status: "failed",
+						durationMs: Date.now() - startedAt,
+						err_class,
+						err_code,
+						cause_class,
+						cause_code,
+					},
+				},
+				"maker guard read plan",
+			);
+		}
+	};
+
 	// `forTenant(ctx)` opens a `withTenantScope(appDb, ctx.created_by_user_id, ...)`
 	// transaction around each tenant-scoped read so Postgres RLS on
 	// `poly_copy_trade_{fills,decisions}` (keyed on `current_setting('app.current_user_id',
@@ -634,9 +741,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						options?.with_lots === true,
 					),
 				),
-			algorithmExposureSince: (args) =>
+			algorithmExposureWindows: (args) =>
 				scoped(async (tx) =>
-					algorithmExposureSinceImpl(tx, ctx.billing_account_id, args),
+					algorithmExposureWindowsImpl(tx, ctx.billing_account_id, args),
 				),
 			// bug.5022 — writes also run inside `withTenantScope(appDb, ...)` so
 			// RLS on `poly_copy_trade_{fills,decisions}` enforces tenant isolation
@@ -1295,32 +1402,42 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		}));
 	}
 
-	/** task.1791071078 — one algorithm's executed fills since a time, by (market, token). */
-	async function algorithmExposureSinceImpl(
+	/**
+	 * bug.5281 — the assignment guard's two windows in one statement
+	 * (maker-ledger-lane decision 9): one algorithm's executed fills by (market,
+	 * token) since `since`, with the same sums again over rows created at or
+	 * after `night_since`. Each array equals the old one-window read.
+	 */
+	function algorithmExposureWindowsQuery(
 		db: AnyDb,
 		billingAccountId: string,
-		args: { algorithm_id: string; since: Date; created_by_user_id?: string },
-	): Promise<AlgorithmExposureRow[]> {
-		const executedUsdc = sql<string>`COALESCE(SUM(CASE
+		args: { algorithm_id: string; since: Date; night_since: Date },
+	) {
+		if (!(args.night_since.getTime() >= args.since.getTime())) {
+			throw new Error("exposure_window_order");
+		}
+		const usdc = sql`CASE
       WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
         THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
       ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
-    END), 0)`;
-		const executedShares = sql<string>`COALESCE(SUM(COALESCE(${polyCopyTradeFills.shares}, 0)), 0)`;
+    END`;
+		const shares = sql`COALESCE(${polyCopyTradeFills.shares}, 0)`;
+		const inNight = sql`${polyCopyTradeFills.createdAt} >= ${args.night_since.toISOString()}::timestamptz`;
+		const totalShares = sql<string>`COALESCE(SUM(${shares}), 0)`;
+		const totalUsdc = sql<string>`COALESCE(SUM(${usdc}), 0)`;
+		const nightShares = sql<string>`COALESCE(SUM(${shares}) FILTER (WHERE ${inNight}), 0)`;
+		const nightUsdc = sql<string>`COALESCE(SUM(${usdc}) FILTER (WHERE ${inNight}), 0)`;
 		const tokenId = sql<
 			string | null
 		>`${polyCopyTradeFills.attributes}->>'token_id'`;
-		const rows: Array<{
-			marketId: string;
-			tokenId: string | null;
-			executedShares: string;
-			executedUsdc: string;
-		}> = await db
+		return db
 			.select({
 				marketId: polyCopyTradeFills.marketId,
 				tokenId,
-				executedShares,
-				executedUsdc,
+				totalShares,
+				totalUsdc,
+				nightShares,
+				nightUsdc,
 			})
 			.from(polyCopyTradeFills)
 			.where(
@@ -1331,13 +1448,45 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				),
 			)
 			.groupBy(polyCopyTradeFills.marketId, tokenId)
-			.having(sql`${executedShares} > 0`);
-		return rows.map((row) => ({
-			market_id: row.marketId,
-			token_id: row.tokenId,
-			executed_shares: Number(row.executedShares),
-			executed_usdc: Number(row.executedUsdc),
-		}));
+			.having(sql`${totalShares} > 0 OR ${nightShares} > 0`);
+	}
+
+	async function algorithmExposureWindowsImpl(
+		db: AnyDb,
+		billingAccountId: string,
+		args: { algorithm_id: string; since: Date; night_since: Date },
+	): Promise<AlgorithmExposureWindows> {
+		const rows: Array<{
+			marketId: string;
+			tokenId: string | null;
+			totalShares: string;
+			totalUsdc: string;
+			nightShares: string;
+			nightUsdc: string;
+		}> = await algorithmExposureWindowsQuery(db, billingAccountId, args);
+		const night: AlgorithmExposureRow[] = [];
+		const total: AlgorithmExposureRow[] = [];
+		for (const row of rows) {
+			const totalShares = Number(row.totalShares);
+			if (totalShares > 0) {
+				total.push({
+					market_id: row.marketId,
+					token_id: row.tokenId,
+					executed_shares: totalShares,
+					executed_usdc: Number(row.totalUsdc),
+				});
+			}
+			const nightShares = Number(row.nightShares);
+			if (nightShares > 0) {
+				night.push({
+					market_id: row.marketId,
+					token_id: row.tokenId,
+					executed_shares: nightShares,
+					executed_usdc: Number(row.nightUsdc),
+				});
+			}
+		}
+		return { night, total };
 	}
 
 	async function findOpenForMarketImpl(
@@ -2825,28 +2974,35 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			);
 		},
 
-		readMakerAlgorithmExposureSince(args: {
+		readMakerAlgorithmExposureWindows(args: {
 			billing_account_id: string;
 			created_by_user_id: string;
 			algorithm_id: string;
 			since: Date;
-		}): Promise<AlgorithmExposureRow[]> {
+			night_since: Date;
+		}): Promise<AlgorithmExposureWindows> {
 			if (!args.billing_account_id || !args.created_by_user_id) {
 				throw new Error("tenant_context_required");
 			}
 			if (args.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
 				throw new Error("maker_exposure_family_only");
 			}
+			const windows = {
+				algorithm_id: args.algorithm_id,
+				since: args.since,
+				night_since: args.night_since,
+			};
 			// bug.5263 — the assignment guard's risk read is admitted first.
+			// bug.5281 — one statement for both windows; the op string stays.
 			return runMakerRead(
 				{ op: "risk_exposure_since" },
 				(tx) =>
-					algorithmExposureSinceImpl(tx, args.billing_account_id, {
-						algorithm_id: args.algorithm_id,
-						since: args.since,
-					}),
+					algorithmExposureWindowsImpl(tx, args.billing_account_id, windows),
 				"guard",
-			);
+			).then((read) => {
+				armGuardPlanProbe(args.billing_account_id, windows);
+				return read;
+			});
 		},
 
 		// Visit exact venue IDs first; cursor carries the identity class across pages.

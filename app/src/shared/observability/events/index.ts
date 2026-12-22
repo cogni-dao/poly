@@ -288,6 +288,8 @@ export const EVENT_NAMES = {
 	// members_total, so counts are exact across lost lines. Written at the first admission after a
 	// minute boundary; a minute with no admission writes nothing.
 	POLY_MAKER_READ_GATE_MINUTE: "poly.maker_read_gate.minute",
+	// bug.5281 — the guard exposure statement's plan, once per process.
+	POLY_MAKER_GUARD_READ_PLAN: "poly.maker_guard_read.plan",
 	// task.1791071081: one line per re-rank of the market-maker's ranked universe — X and Y, the
 	// chosen markets with their inputs, and the first excluded markets with reasons (bug.5202:
 	// rank no longer releases a slot; an idle session yields one, `market_released slot_yield`). Carries planner_digest (the ranker lives in the planner dir).

@@ -3988,11 +3988,11 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		).toBeNull();
 	});
 
-	it("shares only identical exposure windows within a reading and splits them at noon", async () => {
+	it("reads both exposure windows in one ledger read and moves the night start at noon (bug.5281)", async () => {
 		const start = Date.parse("2026-12-13T23:00:00Z");
 		const noon = Date.parse("2026-12-14T12:00:00Z");
 		let now = noon - 1;
-		const calls: number[] = [];
+		const calls: Array<[number, number]> = [];
 		const read = createAssignmentRiskReader({
 			limits: {
 				nightLossStopUsd: 30,
@@ -4001,10 +4001,11 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 				startMs: start,
 			},
 			algorithmId: "poly.market-maker.two-sided",
-			exposureSince: async ({ since }) => {
-				calls.push(since.getTime());
+			exposureWindows: async ({ since, night_since }) => {
+				calls.push([since.getTime(), night_since.getTime()]);
 				if (calls.length === 2) throw new Error("ledger unavailable");
-				return [row(M1, "t1", 10, 6.2)];
+				const rows = [row(M1, "t1", 10, 6.2)];
+				return { night: rows, total: rows };
 			},
 			readMarks: async () => marks,
 			now: () => now,
@@ -4013,14 +4014,22 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		expect(reading.nightLossUsd).toBeCloseTo(0.2);
 		expect(reading.totalLossUsd).toBe(reading.nightLossUsd);
 		await expect(read()).rejects.toThrow("ledger unavailable");
-		expect(calls).toEqual([start, start]);
+		// Before noon the night starts at the assignment start.
+		expect(calls).toEqual([
+			[start, start],
+			[start, start],
+		]);
 		now = noon;
 		await read();
-		expect(calls).toEqual([start, start, noon, start]);
+		expect(calls).toEqual([
+			[start, start],
+			[start, start],
+			[start, noon],
+		]);
 	});
 
-	it("reads tonight and the canary since its start from the ledger, and marks each condition once", async () => {
-		const sinces: Array<[string, string]> = [];
+	it("reads tonight and the canary since its start from one ledger read, and marks each condition once", async () => {
+		const reads: Array<[string, string, string]> = [];
 		const marked: string[][] = [];
 		const read = createAssignmentRiskReader({
 			limits: {
@@ -4030,15 +4039,20 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 				startMs: Date.parse("2026-12-12T12:00:00Z"),
 			},
 			algorithmId: "poly.market-maker.two-sided",
-			exposureSince: async (args) => {
-				sinces.push([args.algorithm_id, args.since.toISOString()]);
-				return args.since.toISOString() === "2026-12-13T12:00:00.000Z"
-					? [row(M1, "t1", 10, 6.2)]
-					: [
-							row(M1, "t1", 10, 6.2),
-							row(M2, "t3", 20, 12),
-							row(M2, "t4", 5, 2.5),
-						];
+			exposureWindows: async (args) => {
+				reads.push([
+					args.algorithm_id,
+					args.since.toISOString(),
+					args.night_since.toISOString(),
+				]);
+				return {
+					night: [row(M1, "t1", 10, 6.2)],
+					total: [
+						row(M1, "t1", 10, 6.2),
+						row(M2, "t3", 20, 12),
+						row(M2, "t4", 5, 2.5),
+					],
+				};
 			},
 			readMarks: async (conditionIds) => {
 				marked.push([...conditionIds]);
@@ -4047,9 +4061,12 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 			now: () => Date.parse("2026-12-14T01:00:00Z"),
 		});
 		const reading = await read();
-		expect(sinces.sort()).toEqual([
-			["poly.market-maker.two-sided", "2026-12-12T12:00:00.000Z"],
-			["poly.market-maker.two-sided", "2026-12-13T12:00:00.000Z"],
+		expect(reads).toEqual([
+			[
+				"poly.market-maker.two-sided",
+				"2026-12-12T12:00:00.000Z",
+				"2026-12-13T12:00:00.000Z",
+			],
 		]);
 		expect(marked).toEqual([[M1, M2]]);
 		expect(reading.nightStartMs).toBe(Date.parse("2026-12-13T12:00:00Z"));

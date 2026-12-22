@@ -453,7 +453,7 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 		expect(set[0]?.length).toBeGreaterThan(absent[0]?.length ?? 0);
 	});
 
-	it("reads one algorithm's executed fills since a time, by market and token (task.1791071078)", async () => {
+	it("reads one algorithm's executed fills over both guard windows in one statement (task.1791071078, bug.5281)", async () => {
 		const h = await harness();
 		await h.seed({ status: "filled", ageMinutes: 60, shares: "5" });
 		// A redeemed position still carries its cost.
@@ -472,21 +472,37 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 			target: randomUUID(),
 			shares: "3",
 		});
-		const recent = await h.tenant.algorithmExposureSince({
+		// bug.5281: both windows in one statement; each equals its one-window read.
+		const nightSince = new Date(Date.now() - 30 * 60_000);
+		const since = new Date(Date.now() - 2 * 60 * 60_000);
+		const windows = await h.tenant.algorithmExposureWindows({
 			algorithm_id: FAMILY,
-			since: new Date(Date.now() - 30 * 60_000),
+			since,
+			night_since: nightSince,
 		});
-		expect(recent).toHaveLength(1);
-		expect(recent[0]).toMatchObject({
+		// Token 101 traded only before the night start: total only.
+		expect(windows.night).toHaveLength(1);
+		expect(windows.night[0]).toMatchObject({
 			market_id: h.market,
 			token_id: "202",
 			executed_shares: 4,
 		});
-		expect(recent[0]?.executed_usdc).toBeCloseTo(1.88, 6);
-		const all = await h.tenant.algorithmExposureSince({
+		expect(windows.night[0]?.executed_usdc).toBeCloseTo(1.88, 6);
+		const all = windows.total;
+		expect(all.find((row) => row.token_id === "202")?.executed_shares).toBe(4);
+		const same = await h.tenant.algorithmExposureWindows({
 			algorithm_id: FAMILY,
-			since: new Date(Date.now() - 2 * 60 * 60_000),
+			since,
+			night_since: since,
 		});
+		expect(same.night).toEqual(same.total);
+		await expect(
+			h.tenant.algorithmExposureWindows({
+				algorithm_id: FAMILY,
+				since: nightSince,
+				night_since: since,
+			}),
+		).rejects.toThrow("exposure_window_order");
 		expect(all.map((row) => row.token_id).sort()).toEqual(["101", "202"]);
 	});
 });
