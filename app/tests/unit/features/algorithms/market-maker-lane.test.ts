@@ -3484,6 +3484,180 @@ describe("market-maker slate (task.1791071066)", () => {
 					await h.lane.stop("handover");
 				});
 
+				// bug.5268: a stale control read stops the lane; it is not an Off.
+				describe("suspended by a stale control read (bug.5268)", () => {
+					const enabled = async (r: ReturnType<typeof riskState>) => {
+						const made = bootWithJournal(r);
+						await made.h.lane.recoveryReady;
+						await made.h.lane.setExecution(true);
+						await made.h.run();
+						return made;
+					};
+
+					it("stops the session without spending the active game, and the next enable restores it", async () => {
+						const r = riskState();
+						const { h, writes } = await enabled(r);
+						const id = required(games[0]).conditionId;
+						expect(h.started).toEqual([id]);
+						await h.lane.suspend();
+						expect(h.phase("lane_suspended")).toEqual([
+							expect.objectContaining({ kept: [id], running: 1 }),
+						]);
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						expect(h.phase("entry_revoked")).toEqual([]);
+						await h.lane.setExecution(true);
+						await h.run();
+						expect(h.started).toEqual([id, id]);
+						expect(h.phase("entry_restored")).toHaveLength(2);
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						expect(h.phase("entry_revoked")).toEqual([]);
+						await h.lane.stop("handover");
+					});
+
+					it("waits for a tick already running, past the boot deadline, so the restored records survive it (bug.5268)", async () => {
+						const r = riskState();
+						const id = required(games[0]).conditionId;
+						const writes: MakerEntry[] = [];
+						const gate: { open: () => void; on: boolean } = {
+							open: () => {},
+							on: false,
+						};
+						const h = slateLane({
+							maxMarkets: 1,
+							live: games.slice(0, 1),
+							startLive: true,
+							risk: LIMITS,
+							readRisk: async () => {
+								if (gate.on)
+									await new Promise<void>((resolve) => {
+										gate.open = resolve;
+									});
+								return r.readRisk();
+							},
+							restored: activeRecord(),
+							journal: {
+								write: (async (entry: MakerEntry) => {
+									writes.push(entry);
+									return "written" as const;
+								}) as WriteMakerEntry,
+								controlFresh: { value: true },
+							},
+						});
+						await h.lane.recoveryReady;
+						await h.lane.setExecution(true);
+						await h.run();
+						// Long after the boot restore bound, a tick is waiting on its risk read.
+						h.nowRef.ms += 60_000;
+						gate.on = true;
+						const ticking = h.run();
+						await tick();
+						let suspended = false;
+						const suspending = h.lane.suspend().then(() => {
+							suspended = true;
+						});
+						await tick();
+						await tick();
+						expect(suspended).toBe(false);
+						gate.on = false;
+						gate.open();
+						await ticking;
+						await suspending;
+						expect(suspended).toBe(true);
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						expect(h.phase("entry_revoked")).toEqual([]);
+						await h.lane.setExecution(true);
+						await h.run();
+						expect(h.started).toEqual([id, id]);
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						await h.lane.stop("handover");
+					});
+
+					it("the account sweep does not decline a kept record while the suspension's restore is still reading (bug.5268)", async () => {
+						const r = riskState();
+						const { h, writes } = await enabled(r);
+						const id = required(games[0]).conditionId;
+						await h.lane.suspend();
+						// The sweep asks before the restore has read risk or the game.
+						expect(h.lane.recoveryMarkets().has(id)).toBe(true);
+						expect(h.phase("entry_recovery_rejected")).toEqual([]);
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						await h.lane.recoveryReady;
+						await h.lane.setExecution(true);
+						await h.run();
+						expect(h.started).toEqual([id, id]);
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						await h.lane.stop("handover");
+					});
+
+					it("keeps the records when a cancel fails during the suspension (bug.5268)", async () => {
+						const r = riskState();
+						const id = required(games[0]).conditionId;
+						const writes: MakerEntry[] = [];
+						const h = slateLane({
+							maxMarkets: 1,
+							live: games.slice(0, 1),
+							startLive: true,
+							risk: LIMITS,
+							readRisk: r.readRisk,
+							restored: activeRecord(),
+							stopRejects: new Set([id]),
+							journal: {
+								write: (async (entry: MakerEntry) => {
+									writes.push(entry);
+									return "written" as const;
+								}) as WriteMakerEntry,
+								controlFresh: { value: true },
+							},
+						});
+						await h.lane.recoveryReady;
+						await h.lane.setExecution(true);
+						await h.run();
+						expect(h.started).toEqual([id]);
+						await expect(h.lane.suspend()).rejects.toBeDefined();
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						// The failed cancel did not lose the record: the next enable restores it.
+						await h.lane.setExecution(true);
+						await h.run();
+						expect(h.started).toEqual([id, id]);
+						expect(h.phase("entry_restored")).toHaveLength(2);
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+					});
+
+					it("a control Off after the suspension still spends the record", async () => {
+						const r = riskState();
+						const { h } = await enabled(r);
+						await h.lane.suspend();
+						await h.lane.setExecution(false);
+						expect(h.phase("entry_revoked")).toEqual([
+							expect.objectContaining({ reason: "restore_control_off" }),
+						]);
+						await h.lane.stop("handover");
+					});
+
+					it("keeps the record when the enable read fails, and declines it once its game ended", async () => {
+						const r = riskState();
+						const { h, writes } = await enabled(r);
+						await h.lane.suspend();
+						h.scenario.captureNull = true;
+						await expect(h.lane.setExecution(true)).rejects.toThrow(
+							"maker_recovery_stale",
+						);
+						await h.lane.abortEnable();
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						h.scenario.captureNull = false;
+						h.nowRef.ms = SLATE_NOW + 7_300_000;
+						await expect(h.lane.setExecution(true)).rejects.toThrow(
+							"maker_recovery_stale",
+						);
+						await h.lane.abortEnable();
+						expect(
+							h.lane.recoveryMarkets().has(required(games[0]).conditionId),
+						).toBe(false);
+						expect(h.phase("entry_recovery_rejected")).not.toEqual([]);
+						await h.lane.stop("handover");
+					});
+				});
+
 				it("a control Off after the aborted enable still spends the record", async () => {
 					const r = riskState();
 					const { h, writes } = bootWithJournal(r);

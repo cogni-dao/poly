@@ -3757,6 +3757,84 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			}
 		},
 	);
+	it("a stale-read teardown suspends the lane and keeps its games; an Off still disables it (bug.5268)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		let mode: "ok" | "fail" | "off" = "ok";
+		const control = {
+			billingAccountId: "acct",
+			environment: "preview",
+			algorithmId: "poly.market-maker.two-sided",
+			desiredEnabled: true,
+			priorEnabled: true,
+			revision: 1,
+			config: VALID_POLICY,
+			riskStart: new Date(0),
+			updatedAt: new Date(),
+		};
+		const enable = vi.fn(async () => {}),
+			disable = vi.fn(async () => {}),
+			suspend = vi.fn(async () => {});
+		const rt = startMakerControlRuntime({
+			current: () => true,
+			environment: "preview",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			emit: vi.fn(),
+			store: {
+				listMakerControls: async () => {
+					if (mode === "fail") throw new Error("timeout");
+					return [
+						mode === "off"
+							? { ...control, desiredEnabled: false, revision: 2 }
+							: { ...control },
+					];
+				},
+				setObservation: vi.fn(),
+			},
+			ledger: {
+				listMakerRecoveryPage: async () => [],
+				recordMakerCancelAck: vi.fn(),
+				updateStatus: vi.fn(),
+			} as never,
+			resolveVenue: async () => "paper",
+			readVenue: async () => ({ orders: [] }),
+			executor: async () =>
+				({
+					cancelOrderWithOutcome: vi.fn(),
+					getOrder: vi.fn(),
+				}) as never,
+		});
+		try {
+			rt.setObserver(async () => ({
+				enable,
+				disable,
+				suspend,
+				stop: vi.fn(async () => {}),
+				recovery: { revision: 1, venue: "paper", markets: () => new Map() },
+			}));
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(enable).toHaveBeenCalledTimes(1);
+			mode = "fail";
+			await vi.advanceTimersByTimeAsync(40_000);
+			// The stale read is lost knowledge: no game is ended.
+			expect(suspend).toHaveBeenCalledTimes(1);
+			expect(disable).not.toHaveBeenCalled();
+			mode = "ok";
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(enable).toHaveBeenCalledTimes(2);
+			// A human Off is intent: it still ends the games in progress.
+			mode = "off";
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(disable).toHaveBeenCalledTimes(1);
+			expect(suspend).toHaveBeenCalledTimes(1);
+		} finally {
+			await rt.stop();
+			vi.useRealTimers();
+		}
+	});
 	it("sweeps without retention and never admits when the venue listing fails", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(
@@ -4785,6 +4863,155 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 		} finally {
 			release();
 			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
+
+	it("names a failed enable that no stale teardown preceded, and clears it at the re-enable (bug.5268)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const slateWrites: Array<Record<string, unknown>> = [];
+		const emit = vi.fn();
+		const enable = vi
+			.fn(async () => {})
+			.mockRejectedValueOnce(new Error("maker_recovery_stale"))
+			.mockRejectedValueOnce(new Error("maker_recovery_stale"));
+		const rt = startMakerControlRuntime({
+			current: () => true,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha",
+			emit,
+			store: {
+				listMakerControls: async () => [baseRow()],
+				setObservation: vi.fn(),
+				// The heartbeat statement never settles: no deadline guards it.
+				setObservations: vi.fn(() => new Promise<void>(() => {})),
+				setObservationSlate: vi.fn(async (_key, val) => {
+					slateWrites.push(val.slate);
+					return true;
+				}),
+			},
+			ledger: {
+				listMakerRecoveryPage: async () => [],
+				recordMakerCancelAck: vi.fn(),
+				updateStatus: vi.fn(),
+			} as never,
+			resolveVenue: async () => "paper",
+			readVenue: async () => ({ orders: [] }),
+			executor: async () =>
+				({ cancelOrderWithOutcome: vi.fn(), getOrder: vi.fn() }) as never,
+		});
+		const phases = (phase: string) =>
+			emit.mock.calls.filter(([f]) => f.phase === phase);
+		try {
+			rt.reportSlate("acct", "poly.market-maker.two-sided", {
+				changedAt: "2026-12-15T00:00:00.000Z",
+				counts: { candidates: 1, eligible: 1, prepared: 1, active: 0 },
+				items: [],
+				digest: "digest-a",
+			});
+			rt.setObserver(async () => ({
+				enable,
+				disable: vi.fn(async () => {}),
+				stop: vi.fn(async () => {}),
+				recovery: { revision: 1, venue: "paper", markets: () => new Map() },
+			}));
+			await vi.advanceTimersByTimeAsync(3_500);
+			// No stale teardown happened: the enable failed, and the read says so.
+			expect(phases("control_stale_teardown")).toHaveLength(0);
+			const failed = phases("lane_reenable_blocked");
+			expect(failed.length).toBeGreaterThanOrEqual(1);
+			expect(failed[0]?.[0]).toMatchObject({
+				since_teardown_ms: null,
+				bootFailures: expect.any(Number),
+			});
+			// The line names the failed enable. The account read carries it only once an
+			// observation exists for the revision, as for every slate write.
+			// The enable lands on its third try; the blocker leaves the read.
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(enable).toHaveBeenCalledTimes(3);
+			const blockedBefore = phases("lane_reenable_blocked").length;
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(phases("lane_reenable_blocked")).toHaveLength(blockedBefore);
+		} finally {
+			await rt.stop();
+			vi.useRealTimers();
+		}
+	});
+
+	it("the blocker names how long a heartbeat write has been unsettled (bug.5268)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const slateWrites: Array<Record<string, unknown>> = [];
+		let mode: "ok" | "fail" = "ok";
+		const emit = vi.fn();
+		let release: () => void = () => {};
+		let hang = true;
+		const sessionStop = vi.fn(async () => {
+			if (!hang) return;
+			hang = false;
+			await new Promise<void>((resolve) => {
+				release = resolve;
+			});
+		});
+		const rt = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha-5268",
+			current: () => true,
+			emit,
+			store: {
+				listMakerControls: async () => {
+					if (mode === "fail") throw new Error("timeout");
+					return [baseRow()];
+				},
+				setObservation: vi.fn(async () => {}),
+				// The first heartbeat lands; the next one never settles.
+				setObservations: vi
+					.fn(() => new Promise<void>(() => {}))
+					.mockResolvedValueOnce(undefined),
+				setObservationSlate: vi.fn(async (_key, val) => {
+					slateWrites.push(val.slate);
+					return true;
+				}),
+			},
+			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+			executor: async () =>
+				({
+					placeIntent: vi.fn(),
+					cancelOrderWithOutcome: vi.fn(),
+					getOrder: vi.fn(),
+				}) as never,
+		});
+		rt.setBoot(vi.fn(async () => sessionStop));
+		try {
+			rt.reportSlate("acct", "poly.market-maker.two-sided", {
+				changedAt: "2026-12-15T00:00:00.000Z",
+				counts: { candidates: 1, eligible: 1, prepared: 1, active: 0 },
+				items: [],
+				digest: "digest-a",
+			});
+			await vi.advanceTimersByTimeAsync(10_000);
+			mode = "fail";
+			await vi.advanceTimersByTimeAsync(40_000);
+			mode = "ok";
+			await vi.advanceTimersByTimeAsync(5_000);
+			const shown = slateWrites.at(-1)?.reenableBlocked as
+				| Record<string, unknown>
+				| undefined;
+			expect(shown?.writePendingMs).toBeGreaterThan(30_000);
+			expect(shown?.writePendingMs).toBeGreaterThan(30_000);
+			expect(
+				PolyAlgorithmSlateSchema.safeParse(slateWrites.at(-1)).success,
+			).toBe(true);
+		} finally {
+			release();
+			await rt.stop();
 			vi.useRealTimers();
 		}
 	});

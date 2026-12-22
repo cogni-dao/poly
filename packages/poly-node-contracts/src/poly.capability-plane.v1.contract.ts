@@ -406,7 +406,8 @@ export const PolyAlgorithmSlateSchema = z.object({
 	 */
 	reenableBlocked: z
 		.object({
-			tornDownAt: z.string(),
+			// Null when a failed or aborted enable holds the lane, not a stale read.
+			tornDownAt: z.string().nullable(),
 			checkedAt: z.string(),
 			admitted: z.boolean(),
 			observerReady: z.boolean(),
@@ -416,6 +417,8 @@ export const PolyAlgorithmSlateSchema = z.object({
 			sweepAttempts: z.number().int().nonnegative(),
 			bootFailures: z.number().int().nonnegative(),
 			retryInMs: z.number().int().nonnegative(),
+			// Age of the oldest heartbeat write not yet settled; null when none is.
+			writePendingMs: z.number().int().nonnegative().nullable().optional(),
 			sweep: z
 				.object({
 					venueUnread: z.boolean(),

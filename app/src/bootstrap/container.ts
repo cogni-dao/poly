@@ -3614,6 +3614,7 @@ function createContainer(): Container {
 							enable: () => laneHandle.setExecution(true),
 							disable: () => laneHandle.setExecution(false),
 							abortEnable: () => laneHandle.abortEnable(),
+							suspend: () => laneHandle.suspend(),
 							stop: stopLane,
 						};
 					} catch (err: unknown) {
