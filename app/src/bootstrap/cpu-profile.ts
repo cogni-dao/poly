@@ -45,6 +45,8 @@ export interface V8CpuProfile {
 			readonly functionName: string;
 			readonly url: string;
 			readonly lineNumber: number;
+			/** 0-based, like lineNumber; V8 always sets it. */
+			readonly columnNumber?: number;
 		};
 	}[];
 	readonly samples?: readonly number[];
@@ -76,9 +78,13 @@ function frameKey(node: V8CpuProfile["nodes"][number]): string {
 	const name = node.callFrame.functionName || "(anonymous)";
 	const where = shortUrl(node.callFrame.url);
 	// Engine pseudo-frames, (program) (idle) (garbage collector) (root), carry no url.
-	return where === ""
-		? name
-		: `${name} ${where}:${node.callFrame.lineNumber + 1}`;
+	if (where === "") return name;
+	// The column matters in a minified bundle: every function is on line 1 (bug.5283).
+	const column =
+		node.callFrame.columnNumber === undefined
+			? ""
+			: `:${node.callFrame.columnNumber + 1}`;
+	return `${name} ${where}:${node.callFrame.lineNumber + 1}${column}`;
 }
 
 /**
