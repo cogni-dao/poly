@@ -214,6 +214,10 @@ import {
 	startOrderReconciler,
 } from "@/bootstrap/jobs/order-reconciler.job";
 import { localReadinessPreflight } from "@/bootstrap/local-readiness-preflight";
+import {
+	createMakerRiskMarks,
+	MAKER_RISK_MARKS_KEY,
+} from "@/bootstrap/market-maker-risk-marks";
 import { timedMarketMakerRiskExposure } from "@/bootstrap/market-maker-risk-timing";
 import {
 	createAdminCheckNodeAdminAuthority,
@@ -772,6 +776,7 @@ export function resetContainer(): void {
 	clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
 	clearProcessSingleton(GAMMA_LIVE_GAME_CLIENT_KEY);
 	clearProcessSingleton(SPORTS_UNIVERSE_SOURCE_KEY);
+	clearProcessSingleton(MAKER_RISK_MARKS_KEY);
 	clearGameReadStats();
 	_webhookRegistrations = null;
 	// task.5016 — retire the elector first (releases the advisory lock,
@@ -3289,6 +3294,16 @@ function createContainer(): Container {
 								log as unknown as import("@/adapters/server/market-data/sports-universe-source").SportsUniverseSourceLogger,
 						}),
 				);
+				// bug.5289 — ONE marks store per process: every lane's per-game poll
+				// leaves its row here, so the guard asks Gamma only for the rest.
+				const riskMarks = processSingleton(MAKER_RISK_MARKS_KEY, () =>
+					createMakerRiskMarks({
+						freshForMs: laneModule.marketMakerGameGapLimitMs({
+							missedPollsHeld: 0,
+						}),
+						isFinal: guardModule.isFinalMark,
+					}),
+				);
 				const gammaMetadata = metadataModule.createGammaMetadataRecorder({
 					db: serviceDb as unknown as Parameters<
 						typeof metadataModule.createGammaMetadataRecorder
@@ -3411,7 +3426,9 @@ function createContainer(): Container {
 							return;
 						}
 						const readGammaMarket = async (conditionId: string) => {
+							const requestedAtMs = Date.now();
 							const market = await gamma.readMarket(conditionId);
+							riskMarks.recordFed(conditionId, market, requestedAtMs);
 							if (market) await gammaMetadata.record([market]);
 							return market;
 						};
@@ -3489,11 +3506,23 @@ function createContainer(): Container {
 												providerLog.info(fields, "maker risk ledger op timing"),
 										},
 									),
-									readMarks: async (conditionIds) => {
-										const rows = await gamma.readMarkets(conditionIds);
-										await gammaMetadata.record(rows);
-										return rows;
-									},
+									readMarks: (conditionIds) =>
+										riskMarks.read(conditionIds, {
+											readRest: async (ids, requests) => {
+												const rows = await gamma.readMarkets(ids, requests);
+												await gammaMetadata.record(rows);
+												return rows;
+											},
+											emit: (fields) =>
+												providerLog.info(
+													{
+														...fields,
+														lane: resolvedLane.lane,
+														billing_account_id: billingAccountId,
+													},
+													"maker risk marks read",
+												),
+										}),
 								}),
 							}),
 							readConditionTokens: async (conditionId) =>
