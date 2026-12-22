@@ -357,3 +357,70 @@ describe("facts feed records its per-game reads", () => {
 		expect(bad.feed.gameObservation?.()?.market).toBeNull();
 	});
 });
+
+describe("joined reads (bug.5316)", () => {
+	it("counts reads that joined another lane's request; requests sent = reads - joined", () => {
+		const stats = createGameReadStats({
+			periodMs: 10_000,
+			windowStartedAtMs: T0,
+		});
+		stats.record(read({ startedAtMs: T0 + 1_000 }));
+		stats.record(read({ startedAtMs: T0 + 1_010, joined: true }));
+		stats.record(
+			read({ startedAtMs: T0 + 1_020, joined: true, kind: "initial" }),
+		);
+		const [summary] = stats.flush(T0 + 60_000);
+		expect(summary?.reads).toBe(3);
+		expect(summary?.joined).toBe(2);
+	});
+
+	it("the feed marks a read that its source says joined", async () => {
+		const records: GameReadRecord[] = [];
+		const clock = { now: T0 };
+		const silent = {
+			debug() {},
+			info() {},
+			warn() {},
+			error() {},
+			child() {
+				return silent;
+			},
+		};
+		const assignment = marketMakerAssignment(
+			{
+				lane: "candidate-a",
+				billingAccountId: "7d9d3380-cc6f-4a43-9c68-dc0c4830c900",
+				createdByUserId: "22222222-2222-4222-8222-222222222222",
+				venue: "paper",
+				market: { kind: "first_live_nba_moneyline" },
+				config: DEFAULT_MARKET_MAKER_CONFIG,
+			},
+			`0x${"cd".repeat(32)}`,
+			[
+				{ tokenId: "1111", outcome: "Home" },
+				{ tokenId: "2222", outcome: "Away" },
+			],
+		);
+		const feed = createMarketMakerFactsFeed({
+			assignment,
+			books: { subscribe: () => () => {} } as unknown as Parameters<
+				typeof createMarketMakerFactsFeed
+			>[0]["books"],
+			readMetadata: async () => null,
+			readGame: async (_id, onJoin) => {
+				onJoin?.();
+				return null;
+			},
+			wallNow: () => clock.now,
+			logger: silent as never,
+			gameReadStats: { record: (r) => records.push(r) },
+			setTimeout: (() => 0) as unknown as typeof globalThis.setTimeout,
+			clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+			setInterval: (() => 0) as unknown as typeof globalThis.setInterval,
+			clearInterval: (() => {}) as unknown as typeof globalThis.clearInterval,
+		});
+		await feed.refresh();
+		expect(records.at(-1)?.joined).toBe(true);
+		feed.stop();
+	});
+});

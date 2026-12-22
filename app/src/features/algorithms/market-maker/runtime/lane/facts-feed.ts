@@ -565,6 +565,8 @@ export interface MarketMakerFactsFeedDeps {
 	readonly readMetadata: MarketMakerMetadataReader;
 	readonly readGame: (
 		conditionId: string,
+		/** bug.5316: called when this read joined another lane's request for the same condition. */
+		onJoin?: () => void,
 	) => Promise<SportsEventState | MarketMakerGameMarket | null>;
 	readonly wallNow: () => number;
 	readonly logger: LoggerPort;
@@ -620,14 +622,10 @@ export interface MarketMakerFactsFeedHandle extends MarketMakerFactsFeed {
  * (account, condition) spreads those reads across the period. Same value on every
  * environment; it moves when a feed first polls, never how often.
  */
-export function gamePollPhaseMs(
-	billingAccountId: string,
-	conditionId: string,
-	periodMs: number,
-): number {
+export function gamePollPhaseMs(conditionId: string, periodMs: number): number {
 	if (!(periodMs > 0)) return 0;
 	let hash = 0x811c9dc5;
-	for (const char of `${billingAccountId}:${conditionId}`) {
+	for (const char of conditionId) {
 		hash ^= char.codePointAt(0) ?? 0;
 		hash = Math.imul(hash, 0x01000193) >>> 0;
 	}
@@ -732,6 +730,7 @@ export function createMarketMakerFactsFeed(
 		// One record per read. Observability never reaches the read: a recorder or
 		// classifier error is dropped.
 		let recorded = false;
+		let joined = false;
 		const recordRead = (
 			failureOf: () => GameReadFailure | null,
 			hold?: GameReadHold,
@@ -746,6 +745,7 @@ export function createMarketMakerFactsFeed(
 					durationMs: Math.max(0, deps.wallNow() - startedAtMs),
 					kind,
 					failure: failureOf(),
+					...(joined ? { joined } : {}),
 					...(hold ? { hold } : {}),
 				});
 			} catch {
@@ -755,7 +755,9 @@ export function createMarketMakerFactsFeed(
 		try {
 			let read: Awaited<ReturnType<typeof deps.readGame>>;
 			try {
-				read = await deps.readGame(assignment.conditionId);
+				read = await deps.readGame(assignment.conditionId, () => {
+					joined = true;
+				});
 			} catch (error) {
 				// bug.5275: only a rejected read can be held, and only when the poll just
 				// before it left a good observation (a null, a dropped superseded poll or
@@ -858,11 +860,7 @@ export function createMarketMakerFactsFeed(
 	// is one period.
 	const scheduleTimeout = deps.setTimeout ?? globalThis.setTimeout;
 	const cancelTimeout = deps.clearTimeout ?? globalThis.clearTimeout;
-	const pollPhaseMs = gamePollPhaseMs(
-		assignment.billingAccountId,
-		assignment.conditionId,
-		gameRefreshMs,
-	);
+	const pollPhaseMs = gamePollPhaseMs(assignment.conditionId, gameRefreshMs);
 	/** The first instant after `nowMs` that is on this feed's phase. */
 	const nextPollInstantAfter = (nowMs: number): number =>
 		nowMs -

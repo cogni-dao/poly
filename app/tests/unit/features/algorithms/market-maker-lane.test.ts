@@ -1766,18 +1766,27 @@ describe("market-maker slate (task.1791071066)", () => {
 				},
 			});
 			await h.prepare();
-			// Control goes Off before the game starts: the opportunity is discarded
-			// `control_off` and revoked as spent.
+			// Control goes Off before the game starts: the Off lane drops its
+			// feeds and the witness (bug.5317), so the start finds nothing to spend.
+			// An enabled lane without control spends it `control_unavailable`.
 			if (off) await h.lane.setExecution(false);
 			else h.scenario.captureNull = true;
 			await h.transition();
 			await tick();
 			await h.lane.stop();
-			return { written, discarded: h.phase("entry_discarded") };
+			return {
+				written,
+				discarded: h.phase("entry_discarded"),
+				revoked: h.phase("entry_revoked"),
+			};
 		};
 		const disabledLane = await run(true);
-		expect(disabledLane.discarded).toEqual([
-			expect.objectContaining({ reason: "control_off" }),
+		expect(disabledLane.discarded).toEqual([]);
+		expect(disabledLane.revoked).toEqual([
+			expect.objectContaining({
+				revoke_phase: "unarmed",
+				reason: "control_off",
+			}),
 		]);
 		expect(disabledLane.written).not.toContain("spent");
 		const enabledLane = await run(false);
@@ -1809,7 +1818,8 @@ describe("market-maker slate (task.1791071066)", () => {
 				.map((f) => [f.revoke_phase, f.reason, f.condition_id]);
 		};
 		const off = await reasons("off");
-		expect(off).toEqual([["spent", "control_off", expect.any(String)]]);
+		// bug.5317: an Off lane drops its prepared market at once, unarmed.
+		expect(off).toEqual([["unarmed", "control_off", expect.any(String)]]);
 		const noControl = await reasons("no_control");
 		expect(noControl).toEqual([
 			["spent", "control_unavailable", expect.any(String)],
@@ -2559,7 +2569,28 @@ describe("market-maker slate (task.1791071066)", () => {
 		await h.control(true);
 		await h.run();
 		expect(h.started).toEqual([]);
-		expect(h.phase("entry_discarded")).toHaveLength(1);
+		// bug.5317: Off drops the witness before the transition, so nothing is spent.
+		expect(h.phase("entry_discarded")).toHaveLength(0);
+		await h.lane.stop();
+	});
+
+	it("an Off lane opens no per-market feed and scans on enable (bug.5317)", async () => {
+		const h = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await tick();
+		await h.run();
+		await tick();
+		expect(h.feedsCreated()).toBe(0);
+		expect(h.observed()).toEqual([]);
+		expect(h.phase("entry_scan")).toEqual([]);
+		await h.control(true);
+		await tick();
+		expect(h.feedsCreated()).toBe(1);
+		expect(h.observed()).toEqual([ids[0]]);
+		await h.control(false);
+		expect(h.observed()).toEqual([]);
+		await h.run();
+		await tick();
+		expect(h.feedsCreated()).toBe(1);
 		await h.lane.stop();
 	});
 
@@ -2617,8 +2648,9 @@ describe("market-maker slate (task.1791071066)", () => {
 			});
 			await tick();
 			await tick();
-			const feeds = h.feedsCreated();
 			await h.control(true);
+			await tick();
+			const feeds = h.feedsCreated();
 			h.nowRef.ms += 10_000;
 			await h.poll();
 			expect(h.started).toEqual([]);
@@ -2722,7 +2754,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			await tooLate.lane.stop();
 		});
 
-		it("waits while the switch is Off, neither spent nor discarded, and enters once it is On", async () => {
+		it("opens no feed while the switch is Off, then enters a game in play once it is On (bug.5317)", async () => {
 			const h = slateLane({
 				maxMarkets: 1,
 				live: games.slice(0, 1),
@@ -2730,19 +2762,16 @@ describe("market-maker slate (task.1791071066)", () => {
 				startedAgoMs: 10 * 60_000,
 				journal: journalOf([]),
 			});
-			// The lane scans before the switch is On: the game is prepared and read.
+			// The lane ticks before the switch is On: no feed, no read, nothing spent.
 			await tick();
 			await tick();
-			expect(h.observed()).toEqual([ids[0]]);
-			for (let i = 0; i < 3; i++) {
-				h.nowRef.ms += 10_000;
-				await h.poll();
-			}
+			expect(h.feedsCreated()).toBe(0);
+			expect(h.observed()).toEqual([]);
 			expect(h.started).toEqual([]);
 			expect(h.phase("entry_discarded")).toEqual([]);
-			// Re-observed every game poll, logged once inside the throttle window.
-			expect(h.phase("entry_live_waiting")).toHaveLength(1);
 			await h.control(true);
+			await tick();
+			expect(h.observed()).toEqual([ids[0]]);
 			h.nowRef.ms += 10_000;
 			await h.poll();
 			await tick();

@@ -68,6 +68,8 @@ export interface GameReadRecord {
 	readonly failure: GameReadFailure | null;
 	/** Set only on a failed poll the hold covered or would cover. */
 	readonly hold?: GameReadHold;
+	/** bug.5316: true when this read joined another lane's in-flight request instead of sending its own. */
+	readonly joined?: boolean;
 }
 
 export interface GameReadLaneSummary {
@@ -76,6 +78,8 @@ export interface GameReadLaneSummary {
 	readonly window_ms: number;
 	readonly feeds: number;
 	readonly reads: number;
+	/** bug.5316: reads that joined another lane's request; Gamma requests sent = reads - joined. */
+	readonly joined: number;
 	readonly initial_reads: number;
 	readonly ok: number;
 	readonly failed: number;
@@ -133,6 +137,7 @@ interface FeedPhase {
 
 interface LaneAcc {
 	reads: number;
+	joined: number;
 	initial: number;
 	ok: number;
 	failed: Record<GameReadFailure, number>;
@@ -151,6 +156,7 @@ const BINS = 10;
 function newLane(): LaneAcc {
 	return {
 		reads: 0,
+		joined: 0,
 		initial: 0,
 		ok: 0,
 		failed: { timeout: 0, rate_limited: 0, http_5xx: 0, other: 0 },
@@ -188,6 +194,7 @@ export function createGameReadStats(opts: {
 					lanes.set(read.billingAccountId, lane);
 				}
 				lane.reads += 1;
+				if (read.joined) lane.joined += 1;
 				const second = Math.floor(read.startedAtMs / 1_000);
 				lane.perSecond.set(second, (lane.perSecond.get(second) ?? 0) + 1);
 				processPerSecond.set(second, (processPerSecond.get(second) ?? 0) + 1);
@@ -251,6 +258,7 @@ export function createGameReadStats(opts: {
 					window_ms: windowMs,
 					feeds: lane.feeds.size,
 					reads: lane.reads,
+					joined: lane.joined,
 					initial_reads: lane.initial,
 					ok: lane.ok,
 					failed: lane.reads - lane.ok,
