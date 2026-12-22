@@ -1,27 +1,46 @@
-It's time to hand #$ITEM off to a new developer. Assume they have no context of the task you've been working on, but avoid over-prescribing implementation details. The handoff is the work item itself: write no Markdown file and do not create `work/handoffs/`.
+A human typed `/handoff`. You are handing your lane to a fresh agent. Give it pointers, not your conclusions, so it can recheck your work with fresh eyes while keeping the same goal and the same hub. The handoff lives in the hub: write no Markdown file and create no `work/handoffs/`.
 
-Read, in order, with your saved COGNI key before acting:
+ARGUMENTS: $ARGUMENTS (a work item id, or empty for your session's item)
 
-1. `GET https://cognidao.org/api/v1/knowledge/work-item-field-reference` — "Keep a current brief" and the PATCH contract.
-2. `GET https://cognidao.org/api/v1/knowledge/knowledge-syntropy-protocol` — rule 6: work briefs are current state.
+## 1. Name the lane
 
-Then reconcile the item in place on the Poly hub (`GET https://poly.cognidao.org/api/v1/work/items/{id}`, key `COGNI_NODE_API_KEY`):
+Pick your lane from the Lanes table in [poly-edo-loop](https://poly.cognidao.org/knowledge/poly-edo-loop). Re-fetch that atom first. Then note the lane's domain and the entry atoms the next agent reads:
 
-- Read the current `revision`. Keep the approved Goal and Done when byte-for-byte.
-- `summary`: the goal, the observed gap and the expected effect, in domain terms.
-- `outcome`: one current checklist, proof links (PR, commits, hub atoms) and the next gate. State what the next developer owns now and the E2E validation signal. If deploy behavior is in scope, name the candidate-a proof: URL, `/version` `buildSha`, SHA match. State what must not regress and which boundaries hold. Record the branch, open PRs and last commit.
-- Point the reader at the highest-signal links (hub atoms, PR, files, functions). Paste no logs, transcripts or long code.
-- Apply ONE `PATCH` with `expectedRevision`, `set` and a one-line `reason`. Read the item back.
+| Lane | Domain | Entry atoms |
+| --- | --- | --- |
+| Algorithm | `build-algorithms` | [poly-strategist](https://poly.cognidao.org/knowledge/poly-strategist), [maker-experiment-board](https://poly.cognidao.org/knowledge/maker-experiment-board), [poly-algo-experiments](https://poly.cognidao.org/knowledge/poly-algo-experiments) |
+| Infra | `build-trading` | [poly-dev-manager](https://poly.cognidao.org/knowledge/poly-dev-manager), [candidate-a-throughput](https://poly.cognidao.org/knowledge/candidate-a-throughput), [poly-runtime-budgets](https://poly.cognidao.org/knowledge/poly-runtime-budgets) |
+| Agent syntropy | `meta` | [poly-cognition-expert](https://poly.cognidao.org/knowledge/poly-cognition-expert), [knowledge-syntropy-expert](https://node-template.cognidao.org/knowledge/knowledge-syntropy-expert) |
 
-Do not append a dated update or archive the old text. Version history keeps it.
+## 2. Close your loop before you hand off
 
-## Final output to the user
+Leave nothing durable only in your head, the chat or the work item ([record-homes](https://node-template.cognidao.org/knowledge/record-homes): work items hold state, not substance).
 
-End with a fenced block the incoming developer can paste or read cold — no prose summary above it, no decorative headings. Include, in this order:
+- Every change you made carries its bet. Resolve your lane's due bets ([poly-edo-loop](https://poly.cognidao.org/knowledge/poly-edo-loop) steps 1, 4 and 5).
+- Every learning goes into an atom through your open inbox ([knowledge-syntropy-protocol](https://node-template.cognidao.org/knowledge/knowledge-syntropy-protocol)). If the inbox is not merged, say so in the pointer block. The next agent owns it now.
+- Commit or WIP-commit the worktree. Never use `git stash`.
 
-1. **Worktree** — absolute path (`pwd` output).
-2. **Branch** — current branch (`git branch --show-current`) and upstream (`git rev-parse --abbrev-ref @{u}` if it exists).
-3. **Work item** — its URL on the node hub.
-4. **Immediate next action** — always of the shape: _"Read the work item + <supporting hub atoms or files>, then <the first concrete thing to do>, and from there you are in charge."_ If a human must unblock it (missing auth, revoked access, a decision the agent cannot make), say what blocks it and who unblocks it. Do not hand the loop to the next agent only to have them bounce.
+## 3. Reconcile the work item in place
 
-ARGUMENTS: $ARGUMENTS
+Read the operator's [work-item-field-reference](https://cognidao.org/knowledge/work-item-field-reference) ("Keep a current brief" and the PATCH contract). Then send one `PATCH` to `https://poly.cognidao.org/api/v1/work/items/{id}` with `expectedRevision`, `set` and a reason of at most 25 words:
+
+- Keep the approved Goal and Done when byte for byte.
+- `outcome` holds the current state only: the checklist, proof links (PR, SHA, inbox, bet ids) and the next gate. Add no dated log, prediction or learning; those belong in bets and atoms.
+
+Read the item back.
+
+## 4. Final output to the human
+
+Send one fenced block that the incoming agent reads cold, with no prose above it:
+
+1. **Worktree**: the `pwd` output.
+2. **Branch**: `git branch --show-current`, its upstream and the last commit.
+3. **Lane**: lane, domain and entry atoms (step 1).
+4. **Goal and read**: the item's Goal, plus the specific read it moves with its baseline and source. Never name the goal's 7-day P&L.
+5. **Work item**: its URL and status.
+6. **Open bets**: id, read and `evaluateAt` for each open bet in the lane.
+7. **Open inboxes and PRs**: URLs, each with its reviewed-or-not state.
+8. **First action**: always "Run the orientation recall, resolve due bets, read the work item and the entry atoms, then <first concrete step>. Recheck my last plan and bet against the atoms before you trust them; from there you are in charge."
+9. **Human unblock**: what only the human can do (intent, permission or money) and the link, or `none`.
+
+Name atoms, items, bets and files. Paste no logs, transcripts, findings or long code.
