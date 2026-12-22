@@ -20,6 +20,14 @@ import {
 } from "@/bootstrap/publishers";
 import { EVENT_NAMES } from "@/shared/observability/events";
 
+// bug.5283: these tests read the event-loop line; the profiler has its own tests.
+const NO_PROFILER = {
+  last: () => null,
+  captureAtBoot() {},
+  onEventLoopMax() {},
+  dispose() {},
+};
+
 function createMockPort() {
   return {
     publish: vi.fn().mockResolvedValue(undefined),
@@ -61,6 +69,7 @@ describe("startProcessHealthPublisher", () => {
       signal: controller.signal,
       logger: logger as never,
       environment: "test",
+      cpuProfiler: NO_PROFILER,
     });
 
     // Flush the immediate void publish()
@@ -94,6 +103,7 @@ describe("startProcessHealthPublisher", () => {
       signal: controller.signal,
       logger: logger as never,
       environment: "test",
+      cpuProfiler: NO_PROFILER,
     });
 
     await vi.advanceTimersByTimeAsync(0);
@@ -112,6 +122,45 @@ describe("startProcessHealthPublisher", () => {
     controller.abort();
   });
 
+  it("starts the boot capture once, reports each window's event-loop max to the profiler, and disposes on abort (bug.5283)", async () => {
+    const port = createMockPort();
+    const logger = createMockLogger();
+    const controller = new AbortController();
+    const profiler = {
+      captureAtBoot: vi.fn(),
+      onEventLoopMax: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    startProcessHealthPublisher({
+      port: port as never,
+      streamKey: "node:test:events",
+      signal: controller.signal,
+      logger: logger as never,
+      environment: "test",
+      cpuProfiler: profiler,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(profiler.captureAtBoot).toHaveBeenCalledTimes(1);
+    expect(profiler.onEventLoopMax).toHaveBeenCalledTimes(1);
+    const line = logger.info.mock.calls[0]?.[0];
+    expect(profiler.onEventLoopMax).toHaveBeenLastCalledWith(
+      line.event_loop_delay_max_ms
+    );
+    // After the line that reports the same window.
+    expect(logger.info.mock.invocationCallOrder[0]).toBeLessThan(
+      profiler.onEventLoopMax.mock.invocationCallOrder[0] as number
+    );
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(profiler.captureAtBoot).toHaveBeenCalledTimes(1);
+    expect(profiler.onEventLoopMax).toHaveBeenCalledTimes(2);
+
+    expect(profiler.dispose).not.toHaveBeenCalled();
+    controller.abort();
+    expect(profiler.dispose).toHaveBeenCalledTimes(1);
+  });
+
   it("publishes again after 60s interval", async () => {
     const port = createMockPort();
     const logger = createMockLogger();
@@ -123,6 +172,7 @@ describe("startProcessHealthPublisher", () => {
       signal: controller.signal,
       logger: logger as never,
       environment: "test",
+      cpuProfiler: NO_PROFILER,
     });
 
     await vi.advanceTimersByTimeAsync(0); // initial publish
@@ -146,6 +196,7 @@ describe("startProcessHealthPublisher", () => {
       signal: controller.signal,
       logger: logger as never,
       environment: "test",
+      cpuProfiler: NO_PROFILER,
     });
 
     await vi.advanceTimersByTimeAsync(0); // initial publish (fails)
@@ -173,6 +224,7 @@ describe("startProcessHealthPublisher", () => {
       signal: controller.signal,
       logger: logger as never,
       environment: "test",
+      cpuProfiler: NO_PROFILER,
     });
 
     await vi.advanceTimersByTimeAsync(0); // initial
@@ -228,6 +280,7 @@ describe("process health stall attribution fields (bug.5283)", () => {
       signal: controller.signal,
       logger: logger as never,
       environment: "test",
+      cpuProfiler: NO_PROFILER,
       readCpuStat: () => stats[Math.min(reads++, stats.length - 1)] ?? null,
     });
 
@@ -271,6 +324,7 @@ describe("process health stall attribution fields (bug.5283)", () => {
       signal: controller.signal,
       logger: logger as never,
       environment: "test",
+      cpuProfiler: NO_PROFILER,
       readCpuStat: () => {
         throw new Error("no cgroup here");
       },
@@ -280,6 +334,37 @@ describe("process health stall attribution fields (bug.5283)", () => {
       event: EVENT_NAMES.PROCESS_EVENT_LOOP_DELAY,
       cgroup_cpu_stat: null,
       cgroup_throttled_ms: null,
+    });
+    controller.abort();
+  });
+
+  it("carries the newest cpu capture on the process_health event, and omits it before the first", async () => {
+    const summary = {
+      trigger: "boot" as const,
+      at: "2026-12-22T12:00:00.000Z",
+      window_ms: 45_000,
+      samples: 9000,
+      total_ms: 45_000,
+      top: [{ frame: "hot app/x.ts:10", self_ms: 900, pct: 2 }],
+    };
+    let current: typeof summary | null = null;
+    const port = createMockPort();
+    const controller = new AbortController();
+    startProcessHealthPublisher({
+      port: port as never,
+      streamKey: "node:test:events",
+      signal: controller.signal,
+      logger: createMockLogger() as never,
+      environment: "test",
+      cpuProfiler: { ...NO_PROFILER, last: () => current },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(port.publish.mock.calls[0]?.[1]).not.toHaveProperty("cpuProfile");
+    current = summary;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(port.publish.mock.calls[1]?.[1]).toMatchObject({
+      type: "process_health",
+      cpuProfile: summary,
     });
     controller.abort();
   });

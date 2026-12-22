@@ -38,6 +38,14 @@ vi.mock("node:perf_hooks", async (importOriginal) => {
   };
 });
 
+// bug.5283: these tests read the event-loop line; the profiler has its own tests.
+const NO_PROFILER = {
+  last: () => null,
+  captureAtBoot() {},
+  onEventLoopMax() {},
+  dispose() {},
+};
+
 function setup(readCpuStat?: () => string | null) {
   const port = {
     publish: vi.fn().mockResolvedValue(undefined),
@@ -61,6 +69,7 @@ function setup(readCpuStat?: () => string | null) {
     signal: controller.signal,
     logger: logger as never,
     environment: "test",
+    cpuProfiler: NO_PROFILER,
     ...(readCpuStat ? { readCpuStat } : {}),
   });
   return { logger, controller };

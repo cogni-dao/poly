@@ -65,6 +65,15 @@ export interface ProcessHealthEvent extends NodeEventBase {
   eventLoopDelayMs: number;
   /** Deployment environment (local/preview/production). */
   environment: string;
+  /** Newest finished CPU capture (bug.5283): top self-time frames; absent until the first capture ends. */
+  cpuProfile?: {
+    trigger: "boot" | "stall";
+    at: string;
+    window_ms: number;
+    samples: number;
+    total_ms: number;
+    top: { frame: string; self_ms: number; pct: number }[];
+  };
 }
 
 /** Convenience union of common node event types. Nodes define their own unions for domain events. */

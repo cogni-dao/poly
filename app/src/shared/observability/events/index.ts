@@ -346,6 +346,8 @@ export const EVENT_NAMES = {
 	// Process health (bug.5520). One info line per 60s window: the max event-loop
 	// block is the direct signal for in-process sync work stalling every request.
 	PROCESS_EVENT_LOOP_DELAY: "process.event_loop_delay",
+	// bug.5283: one bounded sampled CPU capture per boot and one after a stalled minute, as one info line of the top self-time frames.
+	PROCESS_CPU_PROFILE: "process.cpu_profile",
 	// Cognition session snapshot (task.1791071097): a live strategy, goal-progress,
 	// roadmap, or work-queue slice timed out, errored, or failed parsing.
 	COGNITION_SNAPSHOT_DEGRADED: "cognition.snapshot_degraded",
