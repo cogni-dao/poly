@@ -53,12 +53,14 @@ export function createNodeAiAlgorithmNetPnlReader(deps: {
 		algorithm_id: string;
 		window_start: string;
 		window_end: string;
+		last_markets?: number | undefined;
 	}) =>
 		JSON.stringify([
 			input.billing_account_id,
 			input.algorithm_id,
 			new Date(input.window_start).toISOString(),
 			new Date(input.window_end).toISOString(),
+			input.last_markets ?? null,
 		]);
 	return async (request) => {
 		let stagedKey: string | null = null;
@@ -79,6 +81,9 @@ export function createNodeAiAlgorithmNetPnlReader(deps: {
 				algorithm_id: request.algorithmId,
 				window_start: request.windowStart,
 				window_end: request.windowEnd,
+				...(request.lastMarkets !== undefined
+					? { last_markets: request.lastMarkets }
+					: {}),
 			},
 			eventName:
 				ACCOUNT_READ_TERMINAL_EVENTS[
