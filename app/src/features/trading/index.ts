@@ -106,6 +106,7 @@ export {
 } from "./own-trades-recording";
 export {
 	type AlgorithmExposureRow,
+	type AlgorithmExposureWindows,
 	AlreadyRestingError,
 	type DecisionBatchRow,
 	type FinalOrderObservation,

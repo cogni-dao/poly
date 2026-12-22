@@ -4162,11 +4162,11 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		).toBeNull();
 	});
 
-	it("shares only identical exposure windows within a reading and splits them at noon", async () => {
+	it("reads both exposure windows in one ledger read and moves the night start at noon (bug.5281)", async () => {
 		const start = Date.parse("2026-12-13T23:00:00Z");
 		const noon = Date.parse("2026-12-14T12:00:00Z");
 		let now = noon - 1;
-		const calls: number[] = [];
+		const calls: Array<[number, number]> = [];
 		const read = createAssignmentRiskReader({
 			limits: {
 				nightLossStopUsd: 30,
@@ -4175,10 +4175,11 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 				startMs: start,
 			},
 			algorithmId: "poly.market-maker.two-sided",
-			exposureSince: async ({ since }) => {
-				calls.push(since.getTime());
+			exposureWindows: async ({ since, night_since }) => {
+				calls.push([since.getTime(), night_since.getTime()]);
 				if (calls.length === 2) throw new Error("ledger unavailable");
-				return [row(M1, "t1", 10, 6.2)];
+				const rows = [row(M1, "t1", 10, 6.2)];
+				return { night: rows, total: rows };
 			},
 			readMarks: async () => marks,
 			now: () => now,
@@ -4187,14 +4188,22 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 		expect(reading.nightLossUsd).toBeCloseTo(0.2);
 		expect(reading.totalLossUsd).toBe(reading.nightLossUsd);
 		await expect(read()).rejects.toThrow("ledger unavailable");
-		expect(calls).toEqual([start, start]);
+		// Before noon the night starts at the assignment start.
+		expect(calls).toEqual([
+			[start, start],
+			[start, start],
+		]);
 		now = noon;
 		await read();
-		expect(calls).toEqual([start, start, noon, start]);
+		expect(calls).toEqual([
+			[start, start],
+			[start, start],
+			[start, noon],
+		]);
 	});
 
-	it("reads tonight and the canary since its start from the ledger, and marks each condition once", async () => {
-		const sinces: Array<[string, string]> = [];
+	it("reads tonight and the canary since its start from one ledger read, and marks each condition once", async () => {
+		const reads: Array<[string, string, string]> = [];
 		const marked: string[][] = [];
 		const read = createAssignmentRiskReader({
 			limits: {
@@ -4204,15 +4213,20 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 				startMs: Date.parse("2026-12-12T12:00:00Z"),
 			},
 			algorithmId: "poly.market-maker.two-sided",
-			exposureSince: async (args) => {
-				sinces.push([args.algorithm_id, args.since.toISOString()]);
-				return args.since.toISOString() === "2026-12-13T12:00:00.000Z"
-					? [row(M1, "t1", 10, 6.2)]
-					: [
-							row(M1, "t1", 10, 6.2),
-							row(M2, "t3", 20, 12),
-							row(M2, "t4", 5, 2.5),
-						];
+			exposureWindows: async (args) => {
+				reads.push([
+					args.algorithm_id,
+					args.since.toISOString(),
+					args.night_since.toISOString(),
+				]);
+				return {
+					night: [row(M1, "t1", 10, 6.2)],
+					total: [
+						row(M1, "t1", 10, 6.2),
+						row(M2, "t3", 20, 12),
+						row(M2, "t4", 5, 2.5),
+					],
+				};
 			},
 			readMarks: async (conditionIds) => {
 				marked.push([...conditionIds]);
@@ -4221,9 +4235,12 @@ describe("broad canary selector and risk read (task.1791071078)", () => {
 			now: () => Date.parse("2026-12-14T01:00:00Z"),
 		});
 		const reading = await read();
-		expect(sinces.sort()).toEqual([
-			["poly.market-maker.two-sided", "2026-12-12T12:00:00.000Z"],
-			["poly.market-maker.two-sided", "2026-12-13T12:00:00.000Z"],
+		expect(reads).toEqual([
+			[
+				"poly.market-maker.two-sided",
+				"2026-12-12T12:00:00.000Z",
+				"2026-12-13T12:00:00.000Z",
+			],
 		]);
 		expect(marked).toEqual([[M1, M2]]);
 		expect(reading.nightStartMs).toBe(Date.parse("2026-12-13T12:00:00Z"));
@@ -5626,6 +5643,114 @@ describe("per-account market-ranker version (task.1791071176)", () => {
 		expect(live.length).toBeGreaterThan(0);
 		for (const line of live)
 			expect(line.ranker_version).toBe("market-ranker/v1.1");
+		await h.lane.stop();
+	});
+
+	it("market-ranker/v1.3 drops spread markets from the universe; the default and v1.2 keep them (task.1791071235)", async () => {
+		const start = PROD_NOW + 30 * 60_000;
+		const game = (type: string, id: string) => ({
+			conditionId: id,
+			eventSlug: "nba-bos-nyk-2026-12-22",
+			sportTag: "nba",
+			sportsMarketType: type,
+			startMs: start,
+			period: "NS" as const,
+			volumeUsd: 50_000,
+		});
+		const universe = [
+			game("moneyline", "0xml"),
+			game("spreads", "0xsp"),
+			game("totals", "0xtot"),
+		];
+		const rankLines: Record<string, Record<string, unknown>[]> = {};
+		const observedFor = async (version?: string) => {
+			const h = allSportsHarness({
+				nowMs: PROD_NOW,
+				observationSlots: 5,
+				liveSlots: 5,
+				lookaheadMs: NINE_HOURS_MS,
+				markets: universe,
+				...(version !== undefined ? { version } : {}),
+			});
+			await h.prepare();
+			const seen = h.observed().sort();
+			rankLines[version ?? "absent"] = h.lines.filter(
+				(l) =>
+					l.event === "poly.market_maker.rank" && l.universe_size !== undefined,
+			);
+			await h.lane.stop();
+			return seen;
+		};
+		const dflt = await observedFor();
+		expect(dflt).toEqual(["0xml", "0xsp", "0xtot"]);
+		expect(await observedFor("market-ranker/v1.2")).toEqual(dflt);
+		expect(await observedFor("market-ranker/v1.3")).toEqual(["0xml", "0xtot"]);
+		// The rank line counts the rows the version's types dropped; the
+		// default and v1.2 lines carry no such key.
+		const v13Lines = rankLines["market-ranker/v1.3"] ?? [];
+		expect(v13Lines.length).toBeGreaterThan(0);
+		for (const line of v13Lines) {
+			expect(line.type_filtered).toBe(1);
+			expect(line.type_filtered_by_type).toEqual({ spreads: 1 });
+			expect(line.selector_version).toBe("market-ranker/v1.3");
+		}
+		for (const key of ["absent", "market-ranker/v1.2"])
+			for (const line of rankLines[key] ?? [])
+				expect("type_filtered" in line || "type_filtered_by_type" in line).toBe(
+					false,
+				);
+	});
+
+	it("type_filtered counts only the rows the sports allowlist leaves (task.1791071235)", async () => {
+		const start = PROD_NOW + 30 * 60_000;
+		const h = allSportsHarness({
+			nowMs: PROD_NOW,
+			observationSlots: 5,
+			liveSlots: 5,
+			lookaheadMs: NINE_HOURS_MS,
+			sports: ["nba"],
+			version: "market-ranker/v1.3",
+			markets: [
+				{
+					conditionId: "0xnba-ml",
+					eventSlug: "nba-bos-nyk-2026-12-22",
+					sportTag: "nba",
+					sportsMarketType: "moneyline",
+					startMs: start,
+					period: "NS",
+					volumeUsd: 50_000,
+				},
+				{
+					conditionId: "0xnba-sp",
+					eventSlug: "nba-bos-nyk-2026-12-22",
+					sportTag: "nba",
+					sportsMarketType: "spreads",
+					startMs: start,
+					period: "NS",
+					volumeUsd: 50_000,
+				},
+				{
+					conditionId: "0xepl-sp",
+					eventSlug: "epl-ars-che-2026-12-22",
+					sportTag: "soccer",
+					sportsMarketType: "spreads",
+					startMs: start,
+					period: "NS",
+					volumeUsd: 50_000,
+				},
+			],
+		});
+		await h.prepare();
+		const lines = h.lines.filter(
+			(l) =>
+				l.event === "poly.market_maker.rank" && l.universe_size !== undefined,
+		);
+		expect(lines.length).toBeGreaterThan(0);
+		for (const line of lines) {
+			expect(line.type_filtered_by_type).toEqual({ spreads: 1 });
+			expect(line.universe_size).toBe(1);
+		}
+		expect(h.observed()).toEqual(["0xnba-ml"]);
 		await h.lane.stop();
 	});
 

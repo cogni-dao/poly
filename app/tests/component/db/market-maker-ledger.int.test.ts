@@ -12,7 +12,7 @@ import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { and, eq } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { drizzle } from "drizzle-orm/postgres-js";
-import pino from "pino";
+import pino, { type Logger } from "pino";
 import postgres from "postgres";
 import { describe, expect, it, vi } from "vitest";
 import { getAppDb } from "@/adapters/server/db/client";
@@ -152,7 +152,7 @@ async function harness() {
 		});
 		return id;
 	}
-	return { db, account, market, target, ledger, tenant, quote, seed };
+	return { db, userId, account, market, target, ledger, tenant, quote, seed };
 }
 
 describe("market-maker ledger identity (real PostgreSQL)", () => {
@@ -453,7 +453,7 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 		expect(set[0]?.length).toBeGreaterThan(absent[0]?.length ?? 0);
 	});
 
-	it("reads one algorithm's executed fills since a time, by market and token (task.1791071078)", async () => {
+	it("reads one algorithm's executed fills over both guard windows in one statement (task.1791071078, bug.5281)", async () => {
 		const h = await harness();
 		await h.seed({ status: "filled", ageMinutes: 60, shares: "5" });
 		// A redeemed position still carries its cost.
@@ -472,22 +472,105 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 			target: randomUUID(),
 			shares: "3",
 		});
-		const recent = await h.tenant.algorithmExposureSince({
+		// bug.5281: both windows in one statement; each equals its one-window read.
+		const nightSince = new Date(Date.now() - 30 * 60_000);
+		const since = new Date(Date.now() - 2 * 60 * 60_000);
+		const windows = await h.tenant.algorithmExposureWindows({
 			algorithm_id: FAMILY,
-			since: new Date(Date.now() - 30 * 60_000),
+			since,
+			night_since: nightSince,
 		});
-		expect(recent).toHaveLength(1);
-		expect(recent[0]).toMatchObject({
+		// Token 101 traded only before the night start: total only.
+		expect(windows.night).toHaveLength(1);
+		expect(windows.night[0]).toMatchObject({
 			market_id: h.market,
 			token_id: "202",
 			executed_shares: 4,
 		});
-		expect(recent[0]?.executed_usdc).toBeCloseTo(1.88, 6);
-		const all = await h.tenant.algorithmExposureSince({
+		expect(windows.night[0]?.executed_usdc).toBeCloseTo(1.88, 6);
+		const all = windows.total;
+		expect(all.find((row) => row.token_id === "202")?.executed_shares).toBe(4);
+		const same = await h.tenant.algorithmExposureWindows({
+			algorithm_id: FAMILY,
+			since,
+			night_since: since,
+		});
+		expect(same.night).toEqual(same.total);
+		await expect(
+			h.tenant.algorithmExposureWindows({
+				algorithm_id: FAMILY,
+				since: nightSince,
+				night_since: since,
+			}),
+		).rejects.toThrow("exposure_window_order");
+		expect(all.map((row) => row.token_id).sort()).toEqual(["101", "202"]);
+	});
+});
+
+describe("guard exposure plan probe on real PostgreSQL (bug.5281)", () => {
+	it("explains the folded statement once after the first guard read and logs labels only", async () => {
+		const h = await harness();
+		await h.seed({ status: "filled", ageMinutes: 60, shares: "5" });
+		await h.seed({
+			status: "filled",
+			ageMinutes: 10,
+			token: "202",
+			shares: "4",
+		});
+		const lines: Record<string, unknown>[] = [];
+		const push = (fields: unknown) => {
+			if (fields && typeof fields === "object")
+				lines.push(fields as Record<string, unknown>);
+		};
+		const logger = {
+			debug: push,
+			info: push,
+			warn: push,
+			error: push,
+			child: () => logger,
+		};
+		const db = h.db as unknown as PostgresJsDatabase<Record<string, unknown>>;
+		const ledger = createOrderLedger({
+			db,
+			makerReadConcurrency: 1,
+			readDb: db,
+			hotDb: db,
+			logger: logger as unknown as Logger,
+			resolveExecutionMode: async () => "paper",
+		});
+		const args = {
+			billing_account_id: h.account,
+			created_by_user_id: h.userId,
 			algorithm_id: FAMILY,
 			since: new Date(Date.now() - 2 * 60 * 60_000),
-		});
-		expect(all.map((row) => row.token_id).sort()).toEqual(["101", "202"]);
+			night_since: new Date(Date.now() - 30 * 60_000),
+		};
+		const windows = await ledger.readMakerAlgorithmExposureWindows?.(args);
+		expect(windows?.night.map((row) => row.token_id)).toEqual(["202"]);
+		expect(windows?.total.map((row) => row.token_id).sort()).toEqual([
+			"101",
+			"202",
+		]);
+		const planLines = () =>
+			lines.filter((line) => line.event === "poly.maker_guard_read.plan");
+		for (let i = 0; i < 100 && planLines().length === 0; i += 1)
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		await ledger.readMakerAlgorithmExposureWindows?.(args);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(planLines()).toHaveLength(1);
+		const probe = planLines()[0]?.probe as {
+			status: string;
+			plan: { nodes: Array<{ relation: string | null; node: string | null }> };
+		};
+		expect(probe.status).toBe("captured");
+		expect(
+			probe.plan.nodes.some(
+				(node) => node.relation === "poly_copy_trade_fills",
+			),
+		).toBe(true);
+		const text = JSON.stringify(probe.plan);
+		expect(text).not.toContain(h.account);
+		expect(text).not.toContain(FAMILY);
 	});
 });
 

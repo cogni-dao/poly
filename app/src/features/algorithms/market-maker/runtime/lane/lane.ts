@@ -64,6 +64,8 @@
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
+	countDroppedMarketTypes,
+	filterMarketTypes,
 	MARKET_RANKER_SELECTOR_ID,
 	type MarketRankerVersion,
 	type MarketRankResult,
@@ -2235,9 +2237,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						truncatedByType: {},
 						pageCapRows: null,
 					};
-			const scopedMarkets = sportAllowlist
+			// task.1791071235: a version's market types, applied after the sports
+			// allowlist so `type_filtered*` counts the rows this account would
+			// otherwise rank. No set = the read as is.
+			const sportScoped = sportAllowlist
 				? read.markets.filter(sportAllowed)
 				: read.markets;
+			const typeDropped = countDroppedMarketTypes(rankerVersion, sportScoped);
+			const scopedMarkets = filterMarketTypes(rankerVersion, sportScoped);
 			const universe = buildMarketMakerUniverse(scopedMarkets, nowMs);
 			const result = rankMarketsAtVersion(rankerVersion, {
 				markets: universe.eligible,
@@ -2266,6 +2273,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				planned,
 				paperSlots: market.paperSlots,
 				read,
+				// Rows the version's market types dropped, by type; unset without a set.
+				...(typeDropped === undefined ? {} : { typeFiltered: typeDropped }),
 			});
 			return {
 				candidates: scopedMarkets,
@@ -2662,6 +2671,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				readonly truncatedByType: Readonly<Record<string, number>>;
 				readonly pageCapRows: number | null;
 			};
+			/** task.1791071235: rows dropped by the version's market types, by type. */
+			readonly typeFiltered?: Readonly<Record<string, number>>;
 		},
 	): void {
 		const { planned, paperSlots, read } = slate;
@@ -2681,6 +2692,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				x: maxMarkets,
 				y: paperSlots,
 				universe_size: universe.eligible.length + universe.excluded.length,
+				...(slate.typeFiltered === undefined
+					? {}
+					: {
+							type_filtered: Object.values(slate.typeFiltered).reduce(
+								(sum, n) => sum + n,
+								0,
+							),
+							type_filtered_by_type: slate.typeFiltered,
+						}),
 				eligible: universe.eligible.length,
 				excluded_count: universe.excluded.length,
 				// Lists that hit the page bound: markets past it are not seen.

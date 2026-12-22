@@ -4,10 +4,10 @@
 /** Bounded planning-only diagnostics; never executes a projection or changes wallet truth. */
 import { type SQL, sql } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
+import { summarizeDbPlan } from "@/shared/observability/db-plan-summary";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 
 type Db = PostgresJsDatabase<Record<string, unknown>>;
-type Plan = Record<string, unknown> & { Plans?: Plan[] };
 const COOLDOWN_MS = 5 * 60_000;
 const PLAN_TIMEOUT_MS = 1_000;
 const CTE_NAMES = new Set([
@@ -37,15 +37,6 @@ const CTE_NAMES = new Set([
 	"ranked",
 	"preview",
 ]);
-const metric = (value: unknown): number | null => {
-	if (value === null || value === undefined) return null;
-	const n = Number(value);
-	return Number.isFinite(n) ? n : null;
-};
-const label = (value: unknown): string | null =>
-	typeof value === "string" && /^[A-Za-z][A-Za-z0-9_ .-]{0,119}$/.test(value)
-		? value
-		: null;
 const rows = <T>(value: unknown): T[] =>
 	Array.isArray(value)
 		? value
@@ -60,66 +51,7 @@ const rows = <T>(value: unknown): T[] =>
 export function summarizeEconomicProjectionPlan(
 	detail: Record<string, unknown>,
 ) {
-	if (!detail.Plan || typeof detail.Plan !== "object")
-		throw new Error("Missing projection plan");
-	const plan = detail.Plan as Plan;
-	const nodes: Plan[] = [];
-	const visit = (node: Plan): void => {
-		nodes.push(node);
-		for (const child of node.Plans ?? []) visit(child);
-	};
-	visit(plan);
-	const selected = [...nodes].sort(
-		(a, b) => (metric(b["Total Cost"]) ?? 0) - (metric(a["Total Cost"]) ?? 0),
-	);
-	const jit = detail.JIT as
-		| { Functions?: unknown; Options?: Record<string, unknown> }
-		| undefined;
-	const option = (name: string): boolean | null =>
-		typeof jit?.Options?.[name] === "boolean"
-			? (jit.Options[name] as boolean)
-			: null;
-	return {
-		estimatedCost: metric(plan["Total Cost"]),
-		estimatedRows: metric(plan["Plan Rows"]),
-		estimatedWidth: metric(plan["Plan Width"]),
-		maxNodeCost: Math.max(
-			0,
-			...nodes.map((node) => metric(node["Total Cost"]) ?? 0),
-		),
-		maxEstimatedRows: Math.max(
-			0,
-			...nodes.map((node) => metric(node["Plan Rows"]) ?? 0),
-		),
-		estimatedJit: jit
-			? {
-					functions: metric(jit.Functions),
-					inlining: option("Inlining"),
-					optimization: option("Optimization"),
-					expressions: option("Expressions"),
-					deforming: option("Deforming"),
-				}
-			: null,
-		totalNodeCount: nodes.length,
-		selectedNodeCount: nodes.length,
-		emittedNodeCount: Math.min(nodes.length, 24),
-		truncated: nodes.length > 24,
-		nodes: selected.slice(0, 24).map((node) => {
-			const cte =
-				label(node["CTE Name"]) ??
-				label(node["Subplan Name"])?.replace(/^CTE /, "");
-			return {
-				node: label(node["Node Type"]),
-				relation: label(node["Relation Name"]),
-				index: label(node["Index Name"]),
-				cte: cte && CTE_NAMES.has(cte) ? cte : null,
-				startupCost: metric(node["Startup Cost"]),
-				totalCost: metric(node["Total Cost"]),
-				estimatedRows: metric(node["Plan Rows"]),
-				estimatedWidth: metric(node["Plan Width"]),
-			};
-		}),
-	};
+	return summarizeDbPlan(detail, { cteNames: CTE_NAMES });
 }
 export type EconomicProjectionPlanSummary = ReturnType<
 	typeof summarizeEconomicProjectionPlan

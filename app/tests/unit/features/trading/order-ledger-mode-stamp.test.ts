@@ -291,11 +291,12 @@ describe("order ledger pool isolation (story.5041)", () => {
 			created_by_user_id: "user-1",
 			market_id: "prediction-market:polymarket:0xc0ffee",
 		});
-		await ledger.readMakerAlgorithmExposureSince?.({
+		await ledger.readMakerAlgorithmExposureWindows?.({
 			billing_account_id: "acct-1",
 			created_by_user_id: "user-1",
 			algorithm_id: "poly.market-maker.two-sided",
 			since: new Date(0),
+			night_since: new Date(0),
 		});
 		await ledger.listMakerRecoveryPage?.({
 			billingAccountId: "acct-1",
@@ -328,10 +329,12 @@ describe("order ledger pool isolation (story.5041)", () => {
 		});
 
 		// bug.5263: one-statement maker reads on every environment.
+		// bug.5281: the first guard read arms the one plan probe, an EXPLAIN on readDb.
 		expect(hits).toEqual([
 			"service_read:select",
 			"service_read:select",
 			"service_read:select",
+			"service_read:execute",
 			"service_read:select",
 			"trading:update_returning",
 			"trading:transaction",
