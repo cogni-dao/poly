@@ -68,7 +68,8 @@ describe("summariseCpuProfile", () => {
 	});
 });
 
-function harness(opts: { failAt?: string } = {}) {
+function harness(opts: { failAt?: string; holdAt?: string } = {}) {
+	const held: (() => void)[] = [];
 	const posts: { method: string; params: unknown }[] = [];
 	let connected = 0;
 	let disconnected = 0;
@@ -81,11 +82,13 @@ function harness(opts: { failAt?: string } = {}) {
 		},
 		post(method, params, cb) {
 			posts.push({ method, params });
-			queueMicrotask(() => {
+			const reply = () => {
 				if (opts.failAt === method) return cb(new Error("boom"));
 				if (method === "Profiler.stop") return cb(null, { profile: PROFILE });
 				cb(null, {});
-			});
+			};
+			if (opts.holdAt === method) held.push(reply);
+			else queueMicrotask(reply);
 		},
 	};
 	const timers: { fn: () => void; ms: number; cleared: boolean }[] = [];
@@ -125,6 +128,11 @@ function harness(opts: { failAt?: string } = {}) {
 		finish,
 		settle,
 		counts: () => ({ connected, disconnected }),
+		/** Answer the held inspector call, then let the capture settle. */
+		release: async () => {
+			for (const fn of held.splice(0)) fn();
+			await settle();
+		},
 	};
 }
 
@@ -272,6 +280,40 @@ describe("createCpuProfiler", () => {
 		h.profiler.onEventLoopMax(9000);
 		await h.settle();
 		expect(h.timers).toHaveLength(1);
+	});
+
+	it("dispose while Profiler.start is pending: no window timer, no stop, no log, session released", async () => {
+		const h = harness({ holdAt: "Profiler.start" });
+		h.profiler.captureAtBoot();
+		await h.settle();
+		h.profiler.dispose();
+		await h.release();
+		expect(h.timers).toHaveLength(0);
+		expect(h.logger.info).not.toHaveBeenCalled();
+		expect(h.logger.warn).not.toHaveBeenCalled();
+		expect(h.posts.map((p) => p.method)).not.toContain("Profiler.stop");
+		expect(h.counts()).toEqual({ connected: 1, disconnected: 1 });
+	});
+
+	it("dispose while Profiler.stop is pending: nothing is logged, session released", async () => {
+		const h = harness({ holdAt: "Profiler.stop" });
+		h.profiler.captureAtBoot();
+		await h.settle();
+		h.timers[0]?.fn();
+		await h.settle();
+		h.profiler.dispose();
+		await h.release();
+		expect(h.logger.info).not.toHaveBeenCalled();
+		expect(h.logger.warn).not.toHaveBeenCalled();
+		expect(h.counts()).toEqual({ connected: 1, disconnected: 1 });
+	});
+
+	it("a NaN minute max never starts a capture", async () => {
+		const h = harness();
+		h.profiler.onEventLoopMax(Number.NaN);
+		await h.settle();
+		expect(h.timers).toHaveLength(0);
+		expect(h.posts).toHaveLength(0);
 	});
 });
 

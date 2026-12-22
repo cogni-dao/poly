@@ -195,6 +195,7 @@ export function createCpuProfiler(deps: CpuProfilerDeps): CpuProfiler {
 			const stopped = (await send(session, "Profiler.stop")) as {
 				profile?: V8CpuProfile;
 			};
+			if (disposed) return;
 			if (!stopped?.profile) throw new Error("no_profile");
 			const summary = summariseCpuProfile(stopped.profile);
 			deps.logger.info(
@@ -210,6 +211,7 @@ export function createCpuProfiler(deps: CpuProfilerDeps): CpuProfiler {
 				"cpu profile",
 			);
 		} catch (err) {
+			if (disposed) return;
 			deps.logger.warn(
 				{
 					event: EVENT_NAMES.PROCESS_CPU_PROFILE,
@@ -240,7 +242,7 @@ export function createCpuProfiler(deps: CpuProfilerDeps): CpuProfiler {
 			void capture("boot", BOOT_CAPTURE_MS).catch(() => undefined);
 		},
 		onEventLoopMax(maxMs) {
-			if (disposed || active || maxMs <= STALL_THRESHOLD_MS) return;
+			if (disposed || active || !(maxMs > STALL_THRESHOLD_MS)) return;
 			const nowMs = now();
 			if (
 				lastStallStartMs !== null &&
