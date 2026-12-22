@@ -186,6 +186,8 @@ export const EVENT_NAMES = {
 	// task.1791071228 — one algorithm's decision reasons classed, failures first.
 	POLY_ACCOUNT_ALGORITHM_FAILURES_COMPLETE:
 		"feature.poly_account.algorithm_failures.complete",
+	// task.1791071150 — one terminal event per `core__poly_failure_bug_file` call: created, exists, or the refusal reason.
+	POLY_FAILURE_BUG_FILE_COMPLETE: "feature.poly_failure_bug.file.complete",
 	// Account writes (story.5037): one terminal event per write capability, emitted ONLY by `executeAccountWrite`.
 	POLY_ACCOUNT_COPY_SETUP_APPLY_COMPLETE:
 		"feature.poly_account.copy_setup_apply.complete",

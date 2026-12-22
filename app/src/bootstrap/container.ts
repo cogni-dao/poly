@@ -150,6 +150,7 @@ import {
 	createAgentToolAuthority,
 } from "@/bootstrap/agent-authority";
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
+import { FAILURE_BUG_TOOL_BUNDLE } from "@/bootstrap/ai/principal-tool-source";
 import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
 import { createNodeAiAlgorithmNetPnlReader } from "@/bootstrap/algorithm-net-pnl-node-ai-reader";
@@ -4047,7 +4048,8 @@ function createContainer(): Container {
 		sql: serviceDb.$client as unknown as AgentAuthoritySql,
 		nodeAdmin: createApproversNodeAdminAuthority(),
 		log,
-		toolBundle: [...POLY_CORE_TOOL_BUNDLE],
+		// task.1791071150: Poly's own failure-bug write declares the node lock `work:file`, so the authority must know its `requires` for the /admin row and the guard.
+		toolBundle: [...POLY_CORE_TOOL_BUNDLE, ...FAILURE_BUG_TOOL_BUNDLE],
 		// NO_NESTED_SERVICE_CONNECTION (bug.5084): the authority calls this INSIDE its own service-role transaction, which holds the
 		// service pool's connection (pool max 1 on shared-tier lanes). A service-pool query here waits for itself until the
 		// connection closes (30 s, 503 on Approve). The person's own (app_user) pool is a separate connection and is the right plane.

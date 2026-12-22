@@ -115,3 +115,8 @@ Its contract (`polyAccountCopyTradeOrdersToolContract`,
 `lane-read-tool.ts` is the one runner here with no principal: `core__poly_lane_read` reads the
 public arm stamps of the lanes named in `@bootstrap/twin/bindings` (task.1791071166). It reuses
 this module's `select`, 24 KB cap and outline, and its fetch is injected.
+
+`failure-bug-file.ts` (`fileFailureBug`, pure, injected ports) and `failure-bug-file-tool.ts`
+(`runPolyFailureBugFileTool`) back `core__poly_failure_bug_file` (task.1791071150): the host re-reads
+`poly.account.algorithm-failures.v1` as the run's subject, builds the label and evidence, dedupes, files
+one bug as the node AI and reads it back. Rules: hub `graph-poly-algorithm-evaluation` §Failure bugs.
