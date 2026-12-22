@@ -1555,6 +1555,7 @@ describe("bounded PAPER saved-origin metadata authorization", () => {
 			const log = pino({ enabled: false });
 			const ledger = createOrderLedger({
 				db: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
+				makerReadConcurrency: 1,
 				readDb: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
 				hotDb: db as unknown as PostgresJsDatabase<Record<string, unknown>>,
 				appDb: getAppDb() as unknown as PostgresJsDatabase<

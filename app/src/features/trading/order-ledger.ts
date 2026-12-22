@@ -46,7 +46,6 @@ import {
 	sum,
 } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
-import pLimit from "p-limit";
 import type { Logger } from "pino";
 import { parseUnits } from "viem";
 import { isFixedQualificationReservation } from "@/features/deploy-qualification/service";
@@ -133,6 +132,10 @@ import {
 	type UpdateStatusInput,
 	type VenueFillRole,
 } from "./order-ledger.types";
+import {
+	createMakerReadGate,
+	type MakerReadClass,
+} from "./maker-read-gate";
 import { noteLedgerInsertMs } from "./place-timing";
 
 /**
@@ -196,8 +199,11 @@ export interface OrderLedgerDeps {
 	 * recovery pages) so they stay off `appDb` and off `serviceDb` (`/readyz`).
 	 */
 	readDb: PostgresJsDatabase<Record<string, unknown>>;
-	/** Submit only one maker transaction at a time to the shared read pool. */
-	serializeMakerReads?: boolean;
+	/**
+	 * bug.5263 — width of the one maker read gate on every environment: the
+	 * resolved service_read pool size (`readMax`). No environment switch.
+	 */
+	makerReadConcurrency: number;
 	/**
 	 * bug.5129 — the trading hot-path pool (service role, BYPASSRLS) for
 	 * per-order writes on the placement and cancel paths: `markOrderId`,
@@ -405,67 +411,81 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		write: (db: AnyDb, marks: DbTimingMarks) => Promise<T>,
 	): Promise<T> => timeDbOnPool("trading", (marks) => write(deps.hotDb, marks));
 
-	// Shared across tenants. Queue before acquisition so authority reads can
-	// interleave. Admission and driver wait both count toward service_read wait.
-	const admitRead = deps.serializeMakerReads ? pLimit(1) : undefined;
+	// bug.5263 — one maker read gate on every environment, as wide as the read
+	// pool, shared across tenants. Queue before acquisition so the guard's risk
+	// reads go ahead of queued session reads. Admission and driver wait both
+	// count toward service_read wait.
+	const gate = createMakerReadGate(deps.makerReadConcurrency);
 	type MakerReadDb = PostgresJsDatabase<Record<string, unknown>>;
-	// bug.5200: on the gated tier the queue wait counts against this read's own
-	// deadline. An expired read never runs; an admitted one gets what is left.
-	const runGatedMakerRead = <T>(
-		gate: NonNullable<typeof admitRead>,
-		run: (remainingMs: number) => Promise<T>,
-	): Promise<T> => {
+	// Deadlines (bug.5200, bug.5263). A guard read's 2.5 s deadline counts its
+	// queue wait, and an expired guard read never runs. A session read has no
+	// caller deadline, as ungated production reads had none before bug.5263: it
+	// is bounded server-side by the read connection's statement_timeout
+	// (min(10 s, role default), ROLE_BOUNDED_TIMEOUT; 2 s on the service role
+	// today) and, on a silent connection, by the read
+	// handle's 15 s stall recycle (RECYCLE_RULE). A slot frees when its read
+	// settles, so the gate never holds more reads than the pool is wide.
+	const runGuardRead = <T>(run: () => Promise<T>): Promise<T> => {
 		const deadlineAt = Date.now() + MAKER_READ_DEADLINE_MS;
-		let expired = false;
-		const read = gate(() => {
-			const remainingMs = deadlineAt - Date.now();
-			if (expired || remainingMs <= 0) throw makerReadTimeoutError();
-			return run(remainingMs);
-		});
+		let done = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		return Promise.race([
-			read,
-			new Promise<never>((_, reject) => {
-				timer = setTimeout(
-					() => {
-						expired = true;
-						noteServiceReadTimeout(deps.readDb);
-						reject(makerReadTimeoutError());
-					},
-					Math.max(0, deadlineAt - Date.now()),
-				);
-			}),
-		]).finally(() => clearTimeout(timer));
+		return new Promise<T>((resolve, reject) => {
+			const expire = () => {
+				if (done) return;
+				done = true;
+				noteServiceReadTimeout(deps.readDb);
+				reject(makerReadTimeoutError());
+			};
+			timer = setTimeout(expire, MAKER_READ_DEADLINE_MS);
+			void gate.run("guard", async () => {
+				if (done) return;
+				if (deadlineAt - Date.now() <= 0) {
+					clearTimeout(timer);
+					expire();
+					return;
+				}
+				try {
+					const value = await run();
+					if (done) return;
+					done = true;
+					clearTimeout(timer);
+					resolve(value);
+				} catch (err) {
+					if (done) return;
+					done = true;
+					clearTimeout(timer);
+					reject(err);
+				}
+			});
+		});
 	};
-	const runMakerReadTx = <T>(
-		fn: (tx: MakerReadDb) => Promise<T>,
+	// bug.5224 / bug.5263: a single-SELECT maker read is one statement (one round
+	// trip), not BEGIN / SET LOCAL / SELECT / COMMIT, on every environment.
+	const runMakerRead = <T>(
+		fn: (db: MakerReadDb) => Promise<T>,
+		cls: MakerReadClass = "session",
 	): Promise<T> =>
 		timeDbOnPool("service_read", (marks) => {
-			const inTx = (timeoutMs: number) =>
+			const run = () => {
+				marks.held();
+				return fn(deps.readDb);
+			};
+			return cls === "guard" ? runGuardRead(run) : gate.run("session", run);
+		});
+	// The one multi-statement maker scan keeps its own transaction, each
+	// statement bounded by SET LOCAL statement_timeout.
+	const runMakerReadTx = <T>(fn: (tx: MakerReadDb) => Promise<T>): Promise<T> =>
+		timeDbOnPool("service_read", (marks) =>
+			gate.run("session", () =>
 				deps.readDb.transaction(async (tx) => {
 					marks.held();
 					await tx.execute(
-						sql`SET LOCAL statement_timeout = '${sql.raw(String(Math.max(1, Math.trunc(timeoutMs))))}ms'`,
+						sql`SET LOCAL statement_timeout = '${sql.raw(String(MAKER_READ_DEADLINE_MS))}ms'`,
 					);
 					return fn(tx);
-				});
-			if (!admitRead) return inTx(MAKER_READ_DEADLINE_MS);
-			return runGatedMakerRead(admitRead, inTx);
-		});
-	// bug.5224 — on the gated shared tier a single-SELECT maker read is one
-	// statement (one round trip), not BEGIN / SET LOCAL / SELECT / COMMIT (four).
-	// The gate still refuses an expired read; an admitted one is bounded by the
-	// connection's statement cap and the bug.5200 watchdog. Ungated (prod) reads
-	// keep the per-read transaction and its SET LOCAL bound.
-	const runMakerRead = <T>(fn: (db: MakerReadDb) => Promise<T>): Promise<T> => {
-		if (!admitRead) return runMakerReadTx(fn);
-		return timeDbOnPool("service_read", (marks) =>
-			runGatedMakerRead(admitRead, () => {
-				marks.held();
-				return fn(deps.readDb);
-			}),
+				}),
+			),
 		);
-	};
 
 	// `forTenant(ctx)` opens a `withTenantScope(appDb, ctx.created_by_user_id, ...)`
 	// transaction around each tenant-scoped read so Postgres RLS on
@@ -2642,11 +2662,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (args.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
 				throw new Error("maker_exposure_family_only");
 			}
-			return runMakerRead((tx) =>
-				algorithmExposureSinceImpl(tx, args.billing_account_id, {
-					algorithm_id: args.algorithm_id,
-					since: args.since,
-				}),
+			// bug.5263 — the assignment guard's risk read is admitted first.
+			return runMakerRead(
+				(tx) =>
+					algorithmExposureSinceImpl(tx, args.billing_account_id, {
+						algorithm_id: args.algorithm_id,
+						since: args.since,
+					}),
+				"guard",
 			);
 		},
 

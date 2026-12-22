@@ -109,6 +109,7 @@ function ledgerHarness(openOrders: OpenOrderRow[] = []) {
 				}),
 			}),
 		} as unknown as Parameters<typeof createOrderLedger>[0]["db"],
+		makerReadConcurrency: 1,
 		readDb: {} as Parameters<typeof createOrderLedger>[0]["readDb"],
 		hotDb: {} as Parameters<typeof createOrderLedger>[0]["hotDb"],
 		logger: recordingLogger([]) as unknown as Parameters<
@@ -1143,6 +1144,7 @@ describe("accepted execution survives secondary failures (bug.5042)", () => {
 		>[0]["db"];
 		const risk = createOrderLedger({
 			db: riskDb,
+			makerReadConcurrency: 1,
 			readDb: riskDb,
 			hotDb: riskDb,
 			logger: recordingLogger([]) as unknown as Parameters<

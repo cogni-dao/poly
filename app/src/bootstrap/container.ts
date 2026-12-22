@@ -131,7 +131,10 @@ import {
 	PlatformModelProvider,
 } from "@/adapters/server/ai/providers";
 import { createPolyWorkItemStore } from "@/adapters/server/db/doltgres/work-items-adapter";
-import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
+import {
+	getServiceDb,
+	resolveServiceRoleBudgetFromEnv,
+} from "@/adapters/server/db/drizzle.service-client";
 import { getServiceReadDb } from "@/adapters/server/db/drizzle.service-read-client";
 import { getTradingDb } from "@/adapters/server/db/drizzle.trading-client";
 import { createJobLeaderLockSession } from "@/adapters/server/db/job-leader-lock.client";
@@ -1107,11 +1110,10 @@ function createContainer(): Container {
 	const executionVenueResolver = getExecutionVenueResolver();
 	const orderLedger = createOrderLedger({
 		db: serviceDb,
-		// Leave room for control and enrollment reads on the single read slot of
-		// every shared-tier env that hosts paper sessions (bug.5179, bug.5218).
-		serializeMakerReads:
-			env.DEPLOY_ENVIRONMENT === "preview" ||
-			env.DEPLOY_ENVIRONMENT === "candidate-a",
+		// bug.5263 — one maker read gate on every environment, as wide as the
+		// resolved read pool (NO_ENV_FORK). Maker reads never hold more than the
+		// pool, so control and enrollment reads still interleave (bug.5179).
+		makerReadConcurrency: resolveServiceRoleBudgetFromEnv().readMax,
 		// story.5041 — service_read pool for periodic maker exposure/open-row/recovery reads.
 		readDb:
 			getServiceReadDb() as unknown as import("drizzle-orm/postgres-js").PostgresJsDatabase<
