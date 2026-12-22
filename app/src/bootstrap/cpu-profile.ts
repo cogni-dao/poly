@@ -174,7 +174,7 @@ export function createCpuProfiler(deps: CpuProfilerDeps): CpuProfiler {
 	let bootStarted = false;
 	let lastStallStartMs: number | null = null;
 	let disposed = false;
-	let current: { session: ProfilerSession; timer: unknown } | null = null;
+	let current: { timer: unknown; release: () => void } | null = null;
 
 	const capture = async (trigger: CpuProfileTrigger, windowMs: number) => {
 		active = true;
@@ -187,9 +187,9 @@ export function createCpuProfiler(deps: CpuProfilerDeps): CpuProfiler {
 				interval: SAMPLING_INTERVAL_US,
 			});
 			await send(session, "Profiler.start");
+			if (disposed) return;
 			await new Promise<void>((resolve) => {
-				const timer = schedule(resolve, windowMs);
-				current = { session: session as ProfilerSession, timer };
+				current = { timer: schedule(resolve, windowMs), release: resolve };
 			});
 			if (disposed) return;
 			const stopped = (await send(session, "Profiler.stop")) as {
@@ -237,7 +237,7 @@ export function createCpuProfiler(deps: CpuProfilerDeps): CpuProfiler {
 		captureAtBoot() {
 			if (bootStarted || active || disposed) return;
 			bootStarted = true;
-			void capture("boot", BOOT_CAPTURE_MS);
+			void capture("boot", BOOT_CAPTURE_MS).catch(() => undefined);
 		},
 		onEventLoopMax(maxMs) {
 			if (disposed || active || maxMs <= STALL_THRESHOLD_MS) return;
@@ -249,18 +249,15 @@ export function createCpuProfiler(deps: CpuProfilerDeps): CpuProfiler {
 				return;
 			}
 			lastStallStartMs = nowMs;
-			void capture("stall", STALL_CAPTURE_MS);
+			void capture("stall", STALL_CAPTURE_MS).catch(() => undefined);
 		},
 		dispose() {
 			disposed = true;
+			// Release the waiting capture: it skips the stop and the log, then its
+			// finally disables the profiler and disconnects the session.
 			if (current) {
 				cancel(current.timer);
-				try {
-					current.session.post("Profiler.stop", undefined, () => undefined);
-					current.session.disconnect();
-				} catch {
-					// The session is already gone.
-				}
+				current.release();
 			}
 		},
 	};

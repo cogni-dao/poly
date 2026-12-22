@@ -146,6 +146,10 @@ describe("startProcessHealthPublisher", () => {
     expect(profiler.onEventLoopMax).toHaveBeenLastCalledWith(
       line.event_loop_delay_max_ms
     );
+    // After the line that reports the same window.
+    expect(logger.info.mock.invocationCallOrder[0]).toBeLessThan(
+      profiler.onEventLoopMax.mock.invocationCallOrder[0] as number
+    );
 
     await vi.advanceTimersByTimeAsync(60_000);
     expect(profiler.captureAtBoot).toHaveBeenCalledTimes(1);

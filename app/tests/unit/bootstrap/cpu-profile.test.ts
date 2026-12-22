@@ -192,11 +192,14 @@ describe("createCpuProfiler", () => {
 		});
 	});
 
-	it("stall captures start at most once per ten minutes, measured from the last start", async () => {
+	it("stall captures start at most once per ten minutes, measured from the last START not the end", async () => {
 		const h = harness();
 		h.profiler.onEventLoopMax(4000);
+		await h.settle();
+		// The capture runs for its whole window before it ends.
+		h.clock.now += STALL_CAPTURE_MS;
 		await h.finish();
-		h.clock.now += STALL_MIN_GAP_MS - 1;
+		h.clock.now += STALL_MIN_GAP_MS - STALL_CAPTURE_MS - 1;
 		h.profiler.onEventLoopMax(4000);
 		await h.settle();
 		expect(h.timers).toHaveLength(1);
@@ -204,6 +207,21 @@ describe("createCpuProfiler", () => {
 		h.profiler.onEventLoopMax(4000);
 		await h.settle();
 		expect(h.timers).toHaveLength(2);
+	});
+
+	it("a failed stall capture also uses up its ten minutes", async () => {
+		const h = harness({ failAt: "Profiler.start" });
+		h.profiler.onEventLoopMax(4000);
+		await h.settle();
+		expect(h.logger.warn).toHaveBeenCalledTimes(1);
+		h.clock.now += 60_000;
+		h.profiler.onEventLoopMax(4000);
+		await h.settle();
+		expect(h.logger.warn).toHaveBeenCalledTimes(1);
+		h.clock.now += STALL_MIN_GAP_MS;
+		h.profiler.onEventLoopMax(4000);
+		await h.settle();
+		expect(h.logger.warn).toHaveBeenCalledTimes(2);
 	});
 
 	it("never overlaps: a stall during a running capture starts nothing and does not use up the ten minutes", async () => {
@@ -237,16 +255,20 @@ describe("createCpuProfiler", () => {
 		expect(h.logger.warn).toHaveBeenCalledTimes(2);
 	});
 
-	it("dispose during a capture cancels the window and logs nothing", async () => {
+	it("dispose during a capture cancels the window, logs nothing, and releases the session", async () => {
 		const h = harness();
 		h.profiler.captureAtBoot();
 		await h.settle();
 		h.profiler.dispose();
+		await h.settle();
 		expect(h.timers[0]?.cleared).toBe(true);
-		await h.settle();
-		h.timers[0]?.fn();
-		await h.settle();
 		expect(h.logger.info).not.toHaveBeenCalled();
+		expect(h.logger.warn).not.toHaveBeenCalled();
+		expect(h.posts.map((p) => p.method)).not.toContain("Profiler.stop");
+		expect(h.posts.map((p) => p.method).slice(-1)).toEqual([
+			"Profiler.disable",
+		]);
+		expect(h.counts()).toEqual({ connected: 1, disconnected: 1 });
 		h.profiler.onEventLoopMax(9000);
 		await h.settle();
 		expect(h.timers).toHaveLength(1);
