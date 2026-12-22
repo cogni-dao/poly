@@ -15,8 +15,19 @@ import {
 	type OrderIntent,
 	type OrderReceipt,
 } from "@cogni/poly-market-provider";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import {
+	ALGORITHM_DEFINITIONS,
+	evaluateAlgorithm,
+} from "@/features/algorithms";
+import {
+	DEFAULT_MARKET_MAKER_CONFIG,
+	type MarketMakerConfig,
+	type MarketMakerInput,
+	type MarketMakerTokenFacts,
+} from "@/features/algorithms/market-maker";
+import { createMarketMakerRuntime } from "@/features/algorithms/market-maker/runtime";
 import {
 	AlreadyRestingError,
 	type DecisionBatchRow,
@@ -34,6 +45,26 @@ import {
 	startQuoteSession,
 	withSessionFills,
 } from "@/features/trading/quote-session";
+
+/** bug.5283 oracle: the planner input of each decision, captured at the planner call. */
+const plannerCapture = vi.hoisted(() => ({ inputs: [] as unknown[] }));
+
+vi.mock("@/features/algorithms/market-maker/planner/plan", async (original) => {
+	const actual =
+		await original<
+			typeof import("@/features/algorithms/market-maker/planner/plan")
+		>();
+	return {
+		...actual,
+		planTwoSidedQuotes: (
+			input: MarketMakerInput,
+			config: MarketMakerConfig,
+		) => {
+			plannerCapture.inputs.push(input);
+			return actual.planTwoSidedQuotes(input, config);
+		},
+	};
+});
 
 const A = "1001";
 const B = "1002";
@@ -1121,6 +1152,373 @@ describe("quote session", () => {
 			expect(frameDecision.calls.n).toBe(1);
 			expect(c.calls.n).toBeGreaterThanOrEqual(evaluationCarries);
 			await h.session.stop();
+		});
+		it("a frame whose plan equals the last frame row reuses that row and carries nothing more", async () => {
+			const frameDecision = counted(() =>
+				decision({
+					signature: "frame-same",
+					status: "ready",
+					reason: "stale_bid",
+					quoting: false,
+				}),
+			);
+			let frameCalls = 0;
+			const h = harness({
+				decide: () =>
+					decision({
+						signature: "s1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
+				frameCancels: (input) => {
+					frameCalls += 1;
+					if (input.ownOrders.length === 0) return null;
+					const made = frameDecision.make();
+					return {
+						...made,
+						correlation_id: input.correlationId,
+						cancellations: input.ownOrders.map((order) => ({
+							orderId: order.orderId,
+							tokenId: order.tokenId,
+							reason: "stale_bid",
+							stale: true,
+						})),
+					};
+				},
+			});
+			await h.session.idle();
+			h.log.length = 0;
+			await wakeOnce(h);
+			expect(h.log.filter((row) => row.startsWith("cancel:")).length).toBe(2);
+			expect(frameDecision.calls.n).toBe(1);
+			// The evaluation re-quotes; the next frame has the same plan: its cancels
+			// leave but it writes no new row and derives nothing.
+			await wakeOnce(h);
+			const cancels = h.log.filter((row) => row.startsWith("cancel:")).length;
+			expect(cancels).toBeGreaterThan(2);
+			expect(frameCalls).toBeGreaterThan(1);
+			expect(frameDecision.calls.n).toBe(1);
+			await h.session.stop();
+		});
+
+		it("a frame decision that names no owned order carries nothing and cancels nothing", async () => {
+			const frameDecision = counted(() =>
+				decision({
+					signature: "frame-none",
+					status: "ready",
+					reason: "stale_bid",
+					quoting: false,
+					cancellations: [
+						{
+							orderId: "not-owned",
+							tokenId: A,
+							reason: "stale_bid",
+							stale: true,
+						},
+					],
+				}),
+			);
+			let frameCalls = 0;
+			const h = harness({
+				decide: () =>
+					decision({
+						signature: "s1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
+				frameCancels: (input) => {
+					frameCalls += 1;
+					return {
+						...frameDecision.make(),
+						correlation_id: input.correlationId,
+					};
+				},
+			});
+			await h.session.idle();
+			h.log.length = 0;
+			await wakeOnce(h);
+			expect(frameCalls).toBeGreaterThan(0);
+			expect(h.log.some((row) => row.startsWith("cancel:"))).toBe(false);
+			expect(frameDecision.calls.n).toBe(0);
+			await h.session.stop();
+		});
+
+		it("a throwing carry() fails the evaluation before any decision cancel leaves", async () => {
+			let call = 0;
+			const h = harness({
+				decide: () => {
+					call += 1;
+					if (call === 1) {
+						return decision({
+							signature: "s1",
+							orders: [quote(A, 0.47), quote(B, 0.52)],
+						});
+					}
+					return {
+						...decision({
+							signature: "s2",
+							status: "ready",
+							reason: "stale_bid",
+							quoting: false,
+							cancellations: [
+								{
+									orderId: "ord-1",
+									tokenId: A,
+									reason: "stale_bid",
+									stale: true,
+								},
+							],
+						}),
+						carry: () => {
+							throw new Error("carry exploded");
+						},
+					};
+				},
+			});
+			await h.session.idle();
+			h.log.length = 0;
+			h.markCanceledCalls.length = 0;
+			await wakeOnce(h);
+			expect(h.lines.some((row) => row.phase === "evaluation_failed")).toBe(
+				true,
+			);
+			// The decision's own cancel (`quote_replaced`) never left; only the fail-safe
+			// withdrawal did, once per owned order.
+			expect(
+				h.markCanceledCalls.some((row) => row.reason === "quote_replaced"),
+			).toBe(false);
+			expect(h.markCanceledCalls.map((row) => row.reason)).toEqual([
+				"quote_facts_blocked",
+				"quote_facts_blocked",
+			]);
+			expect(h.log.filter((row) => row.startsWith("cancel:"))).toEqual([
+				"cancel:ord-1",
+				"cancel:ord-2",
+			]);
+		});
+
+		it("an unchanged plan that takes carries once and sends the take with the carried lineage", async () => {
+			const TAKE = {
+				tokenId: B,
+				outcome: "Celtics",
+				limitPrice: 0.53,
+				shares: 7,
+				sizeUsdc: 3.71,
+			};
+			let takes: (typeof TAKE)[] = [];
+			const c = counted(() =>
+				decision({ signature: "same", reason: "light_leg_take", takes }),
+			);
+			const h = harness({
+				decide: c.make,
+				takeResult: () => ({
+					order_id: "take-ord",
+					status: "filled",
+					filled_size_usdc: 3.64,
+					fill_price: 0.52,
+					total_shares: 7,
+					fees_usdc: 0.09,
+				}),
+				refreshAccount: async () => {},
+			});
+			await h.session.idle();
+			expect(c.calls.n).toBe(1);
+			await wakeOnce(h);
+			await wakeOnce(h);
+			expect(c.calls.n).toBe(1);
+			takes = [TAKE];
+			await wakeOnce(h);
+			expect(c.calls.n).toBe(2);
+			const take = h.intents.find(
+				(intent) => intent.attributes?.placement === "market_fok",
+			);
+			expect(take?.attributes?.input_snapshot_id).toBe(SNAPSHOT);
+			expect(take?.attributes?.config_hash).toBe(`sha256:${"c".repeat(64)}`);
+			await h.session.stop();
+		});
+		describe("bug.5283 oracle: a session over the real maker runtime writes what the old evaluateAlgorithm path returns", () => {
+			const DEFINITION = ALGORITHM_DEFINITIONS["poly.market-maker.two-sided"];
+			const REVISION = "0123456789abcdef0123456789abcdef01234567";
+			const NOW = Date.parse("2026-12-10T23:00:00.000Z");
+			const tokenFacts = (
+				tokenId: string,
+				outcome: string,
+				bid: number,
+				ask: number,
+			): MarketMakerTokenFacts => ({
+				tokenId,
+				outcome,
+				book: {
+					bestBid: bid,
+					bestBidShares: 120,
+					bestAsk: ask,
+					bestAskShares: 80,
+					observedAtMs: NOW - 200,
+				},
+				metadata: {
+					tickSize: 0.01,
+					minOrderShares: 5,
+					minOrderUsdc: 1,
+					feeRateBps: 0,
+					negRisk: false,
+					acceptingOrders: true,
+					observedAtMs: NOW - 30_000,
+				},
+			});
+			const GAME = {
+				startedAtMs: NOW - 20 * 60_000,
+				ended: false,
+				period: "Q2",
+				observedAtMs: NOW - 5_000,
+			};
+
+			it("every decision row, snapshot row and pending-row attribute equals the old path for the planner input it was decided on", async () => {
+				const facts = {
+					tokens: [
+						tokenFacts(A, "Lakers", 0.47, 0.49),
+						tokenFacts(B, "Celtics", 0.51, 0.53),
+					],
+				};
+				const runtime = createMarketMakerRuntime({
+					assignment: {
+						assignmentId: "assignment-1",
+						billingAccountId: "billing-1",
+						createdByUserId: "user-1",
+						conditionId: "0xc0ffee",
+						tokens: [
+							{ tokenId: A, outcome: "Lakers" },
+							{ tokenId: B, outcome: "Celtics" },
+						],
+						config: DEFAULT_MARKET_MAKER_CONFIG,
+					},
+					targetId: TARGET,
+					implementationRevision: REVISION,
+					plannerDigest: "f".repeat(40),
+					facts: {
+						current: () => ({
+							conditionId: "0xc0ffee",
+							tokens: facts.tokens,
+							game: GAME,
+						}),
+						subscribe: () => () => {},
+						stop: () => {},
+					},
+					readMarketExposure: async (): Promise<[]> => [],
+					now: () => NOW,
+				});
+				await runtime.refreshAccount();
+				const plannedBy = new Map<string, unknown>();
+				const h = harness({
+					refreshAccount: () => runtime.refreshAccount(),
+					decide: ((input: QuoteDecisionInput) => {
+						plannerCapture.inputs.length = 0;
+						const pending = runtime.decide({ ...input, nowMs: NOW });
+						return pending.then((made) => {
+							plannedBy.set(input.correlationId, plannerCapture.inputs.at(-1));
+							return made;
+						});
+					}) as unknown as (input: QuoteDecisionInput) => QuoteDecision,
+					frameCancels: (input) => {
+						plannerCapture.inputs.length = 0;
+						const made = runtime.frameCancels({ ...input, nowMs: NOW });
+						if (made !== null) {
+							plannedBy.set(input.correlationId, plannerCapture.inputs.at(-1));
+						}
+						return made;
+					},
+				});
+				await h.session.idle();
+				const script: [number, number, number, number][] = [
+					[0.47, 0.49, 0.51, 0.53],
+					[0.47, 0.49, 0.51, 0.53],
+					[0.46, 0.48, 0.52, 0.54],
+					[0.4, 0.6, 0.4, 0.6],
+					[0.47, 0.49, 0.51, 0.53],
+				];
+				for (const [aBid, aAsk, bBid, bAsk] of script) {
+					facts.tokens = [
+						tokenFacts(A, "Lakers", aBid, aAsk),
+						tokenFacts(B, "Celtics", bBid, bAsk),
+					];
+					h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+					await h.session.idle();
+				}
+				await h.session.stop();
+
+				const expectedFor = (correlationId: string) => {
+					const planned = plannedBy.get(correlationId);
+					expect(planned, `planner input for ${correlationId}`).toBeDefined();
+					return evaluateAlgorithm({
+						definition: DEFINITION,
+						input: planned,
+						config: DEFAULT_MARKET_MAKER_CONFIG,
+						implementationRevision: REVISION,
+						assignmentId: "assignment-1",
+						correlationId,
+					});
+				};
+				const decisionRows = h.batchRows.flatMap((row) =>
+					row.decision === null ? [] : [row.decision],
+				);
+				expect(decisionRows.length).toBeGreaterThan(0);
+				expect(decisionRows.length).toBeLessThanOrEqual(h.inputs.length);
+				for (const row of decisionRows) {
+					const lineage = row.lineage;
+					expect(lineage).toBeDefined();
+					const expected = expectedFor(String(lineage?.correlation_id));
+					expect(lineage).toStrictEqual(expected.lineage);
+					expect(
+						(row.intent as Record<string, unknown>).run_facts,
+					).toStrictEqual(expected.runFacts);
+				}
+				const snapshots = h.batchRows.flatMap((row) =>
+					row.input_snapshot === null ? [] : [row.input_snapshot],
+				);
+				expect(snapshots.length).toBeGreaterThan(0);
+				for (const row of decisionRows) {
+					const expected = expectedFor(String(row.lineage?.correlation_id));
+					expect(
+						snapshots.some(
+							(snap) =>
+								snap.input_snapshot_id === expected.lineage.input_snapshot_id,
+						),
+					).toBe(true);
+					expect(
+						snapshots.find(
+							(snap) =>
+								snap.input_snapshot_id === expected.lineage.input_snapshot_id,
+						),
+					).toStrictEqual(expected.inputSnapshot);
+				}
+				expect(h.pendingRows.length).toBeGreaterThan(0);
+				for (const pending of h.pendingRows) {
+					const attributes = pending.intent.attributes as Record<
+						string,
+						unknown
+					>;
+					const expected = expectedFor(String(attributes.correlation_id));
+					expect(attributes.config_hash).toBe(expected.lineage.config_hash);
+					expect(attributes.algorithm_version_id).toBe(
+						expected.lineage.algorithm_version_id,
+					);
+					expect(attributes.input_snapshot_id).toBe(
+						expected.lineage.input_snapshot_id,
+					);
+				}
+				// The log lineage matches too.
+				for (const line of h.lines) {
+					const id = line.input_snapshot_id;
+					if (
+						typeof id === "string" &&
+						typeof line.correlation_id === "string"
+					) {
+						const planned = plannedBy.get(line.correlation_id);
+						if (planned !== undefined) {
+							expect(id).toBe(
+								expectedFor(line.correlation_id).lineage.input_snapshot_id,
+							);
+						}
+					}
+				}
+			});
 		});
 	});
 
