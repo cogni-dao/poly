@@ -104,6 +104,7 @@ import {
 	type ListRecentOptions,
 	type ListTenantPositionsOptions,
 	type LiveFillMissingFeeProvenanceRow,
+	type MakerRecoveryBlock,
 	type MarketExposureRow,
 	type MarkPositionClosedByAssetInput,
 	type MarkPositionLifecycleByAssetInput,
@@ -2521,6 +2522,43 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				throw new Error("maker_cancel_ack_identity_mismatch");
 		},
 
+		async recordMakerRecovery(opts: {
+			billingAccountId: string;
+			mode: LedgerMode;
+			clientOrderId: string;
+			orderId: string;
+			recovery: MakerRecoveryBlock;
+		}): Promise<void> {
+			// Attributes only: `updated_at` stays, because the zero-fill quiet wait reads it.
+			const rows = await onHotPool(async (db, marks) => {
+				const updated = await db
+					.update(polyCopyTradeFills)
+					.set({
+						attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify({ maker_recovery: opts.recovery })}::jsonb`,
+					})
+					.where(
+						and(
+							eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
+							eq(polyCopyTradeFills.mode, opts.mode),
+							eq(
+								polyCopyTradeFills.algorithmId,
+								SELF_MANAGED_QUOTE_ALGORITHM_ID,
+							),
+							eq(polyCopyTradeFills.clientOrderId, opts.clientOrderId),
+							eq(polyCopyTradeFills.orderId, opts.orderId),
+						),
+					)
+					.returning({
+						clientOrderId: polyCopyTradeFills.clientOrderId,
+						execMs: STATEMENT_EXEC_MS_SQL,
+					});
+				if (updated[0]) marks.exec(updated[0].execMs);
+				return updated;
+			});
+			if (rows.length !== 1)
+				throw new Error("maker_recovery_identity_mismatch");
+		},
+
 		findOpenForMakerMarket(args: {
 			billing_account_id: string;
 			created_by_user_id: string;
@@ -2935,9 +2973,15 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 								: {}),
 							...(fill?.columns ?? {}),
 							updatedAt: new Date(),
-							...(Object.keys(attributesPatch).length > 0
+							// bug.5262: a settled order no longer carries its recovery block.
+							...(Object.keys(attributesPatch).length > 0 ||
+							nextStatus === "filled" ||
+							nextStatus === "canceled"
 								? {
-										attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(attributesPatch)}::jsonb`,
+										attributes:
+											nextStatus === "filled" || nextStatus === "canceled"
+												? sql`(COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) - 'maker_recovery') || ${JSON.stringify(attributesPatch)}::jsonb`
+												: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(attributesPatch)}::jsonb`,
 									}
 								: {}),
 						})
