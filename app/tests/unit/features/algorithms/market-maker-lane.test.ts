@@ -5510,6 +5510,59 @@ describe("per-account market-ranker version (task.1791071176)", () => {
 				);
 	});
 
+	it("type_filtered counts only the rows the sports allowlist leaves (task.1791071235)", async () => {
+		const start = PROD_NOW + 30 * 60_000;
+		const h = allSportsHarness({
+			nowMs: PROD_NOW,
+			observationSlots: 5,
+			liveSlots: 5,
+			lookaheadMs: NINE_HOURS_MS,
+			sports: ["nba"],
+			version: "market-ranker/v1.3",
+			markets: [
+				{
+					conditionId: "0xnba-ml",
+					eventSlug: "nba-bos-nyk-2026-12-22",
+					sportTag: "nba",
+					sportsMarketType: "moneyline",
+					startMs: start,
+					period: "NS",
+					volumeUsd: 50_000,
+				},
+				{
+					conditionId: "0xnba-sp",
+					eventSlug: "nba-bos-nyk-2026-12-22",
+					sportTag: "nba",
+					sportsMarketType: "spreads",
+					startMs: start,
+					period: "NS",
+					volumeUsd: 50_000,
+				},
+				{
+					conditionId: "0xepl-sp",
+					eventSlug: "epl-ars-che-2026-12-22",
+					sportTag: "soccer",
+					sportsMarketType: "spreads",
+					startMs: start,
+					period: "NS",
+					volumeUsd: 50_000,
+				},
+			],
+		});
+		await h.prepare();
+		const lines = h.lines.filter(
+			(l) =>
+				l.event === "poly.market_maker.rank" && l.universe_size !== undefined,
+		);
+		expect(lines.length).toBeGreaterThan(0);
+		for (const line of lines) {
+			expect(line.type_filtered_by_type).toEqual({ spreads: 1 });
+			expect(line.universe_size).toBe(1);
+		}
+		expect(h.observed()).toEqual(["0xnba-ml"]);
+		await h.lane.stop();
+	});
+
 	it("an unknown version is refused at lane start", () => {
 		expect(() =>
 			allSportsHarness({

@@ -2231,12 +2231,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						truncatedByType: {},
 						pageCapRows: null,
 					};
-			// task.1791071235: a version's market types. No set = the read as is.
-			const typedMarkets = filterMarketTypes(rankerVersion, read.markets);
-			const typeDropped = countDroppedMarketTypes(rankerVersion, read.markets);
-			const scopedMarkets = sportAllowlist
-				? typedMarkets.filter(sportAllowed)
-				: typedMarkets;
+			// task.1791071235: a version's market types, applied after the sports
+			// allowlist so `type_filtered*` counts the rows this account would
+			// otherwise rank. No set = the read as is.
+			const sportScoped = sportAllowlist
+				? read.markets.filter(sportAllowed)
+				: read.markets;
+			const typeDropped = countDroppedMarketTypes(rankerVersion, sportScoped);
+			const scopedMarkets = filterMarketTypes(rankerVersion, sportScoped);
 			const universe = buildMarketMakerUniverse(scopedMarkets, nowMs);
 			const result = rankMarketsAtVersion(rankerVersion, {
 				markets: universe.eligible,
