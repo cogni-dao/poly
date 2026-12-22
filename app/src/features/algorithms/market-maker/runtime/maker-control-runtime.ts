@@ -734,6 +734,8 @@ export function startMakerControlRuntime(deps: {
 	let lastOrphanSweepAt = Number.NEGATIVE_INFINITY;
 	let lastFreshReadAtMs: number | null = null;
 	const graceWarnLogged = new Set<string>();
+	// bug.5268: when the stale-read grace ended for a running lane, for the re-enable line.
+	const staleTeardownAtMs = new Map<string, number>();
 	let closed = false;
 	const active = () => !closed && deps.current();
 
@@ -781,6 +783,27 @@ export function startMakerControlRuntime(deps: {
 				nowMs >= lastFreshReadAtMs &&
 				nowMs - lastFreshReadAtMs <= MAKER_CONTROL_STALE_TEARDOWN_MS;
 			if (!permitted && !gracePermitted && admitted.has(account)) {
+				if (
+					running !== undefined &&
+					row?.desiredEnabled &&
+					rev !== undefined &&
+					rev === row.revision &&
+					running.revision === rev &&
+					lastFreshReadAtMs !== null &&
+					nowMs - lastFreshReadAtMs > MAKER_CONTROL_STALE_TEARDOWN_MS
+				) {
+					staleTeardownAtMs.set(account, nowMs);
+					deps.emit(
+						{
+							event: EVENT_NAMES.POLY_MAKER_CONTROL,
+							billing_account_id: account,
+							revision: rev,
+							phase: "control_stale_teardown",
+							stale_ms: Math.round(nowMs - lastFreshReadAtMs),
+						},
+						"maker control read stale past grace: lane stopped",
+					);
+				}
 				admitted.delete(account);
 				started.delete(account);
 			}
@@ -976,6 +999,20 @@ export function startMakerControlRuntime(deps: {
 							await handle();
 						} else {
 							stops.set(account, { revision: row.revision, stop: handle });
+							const teardownAt = staleTeardownAtMs.get(account);
+							if (teardownAt !== undefined) {
+								staleTeardownAtMs.delete(account);
+								deps.emit(
+									{
+										event: EVENT_NAMES.POLY_MAKER_CONTROL,
+										billing_account_id: account,
+										revision: row.revision,
+										phase: "lane_reenable_ok",
+										elapsed_ms: Math.round(performance.now() - teardownAt),
+									},
+									"maker lane re-enabled after a stale control read",
+								);
+							}
 							acknowledgeEnabled(row);
 						}
 					})
