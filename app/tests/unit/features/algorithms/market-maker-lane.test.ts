@@ -5749,6 +5749,9 @@ describe("per-account market-ranker version (task.1791071176)", () => {
 		for (const line of lines) {
 			expect(line.type_filtered_by_type).toEqual({ spreads: 1 });
 			expect(line.universe_size).toBe(1);
+			// bug.5283: the ranking pass's own time rides the line next to the universe size.
+			expect(line.rank_ms).toEqual(expect.any(Number));
+			expect(line.rank_ms as number).toBeGreaterThanOrEqual(0);
 		}
 		expect(h.observed()).toEqual(["0xnba-ml"]);
 		await h.lane.stop();
@@ -7989,6 +7992,7 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		expect(firstEntryScan).toMatchObject({
 			risk_stopped: false,
 			risk_stop_reason: null,
+			rank_ms: expect.any(Number),
 		});
 
 		// Both concurrent sessions start at t = +60s and receive effective marketCapUsd = (100 - 20) / 4 = 20.
