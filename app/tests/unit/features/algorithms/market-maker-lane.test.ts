@@ -55,6 +55,7 @@ import {
 	selectLiveNbaMoneyline,
 	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
+import { makerConfigHash } from "@/features/algorithms/market-maker/twin/version-key";
 import {
 	type AssignmentGuardLimits,
 	type AssignmentRiskReading,
@@ -7148,5 +7149,67 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			structuralValid: false,
 			reason: "not_live",
 		});
+	});
+});
+
+describe("market-maker entry config hash stamp (task.1791071163)", () => {
+	async function decideWith(assignment: typeof ASSIGNMENT) {
+		const { books, feed } = feedWith(
+			recordedGame("2026-12-11T00:30:00Z", "Q2"),
+		);
+		books.emit(top(TOKEN_A, 0.45, 0.46));
+		books.emit(top(TOKEN_B, 0.54, 0.55));
+		await feed.refresh();
+		const decide = createMarketMakerDecider({
+			assignment,
+			targetId: marketMakerTargetId(CONDITION),
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			plannerDigest: "f".repeat(40),
+			facts: feed,
+			readMarketExposure: async () => [],
+			now: () => NOW,
+		});
+		const decision = await decide(decideInput);
+		feed.stop();
+		return decision;
+	}
+
+	it("stamps makerConfigHash(lane.config) on every assignment of the lane", () => {
+		const hash = makerConfigHash(LANE.config);
+		expect(hash).toMatch(/^sha256:[a-f0-9]{64}$/);
+		expect(ASSIGNMENT.entryConfigHash).toBe(hash);
+		const other = marketMakerAssignment(LANE, "0xother", [
+			{ tokenId: TOKEN_A, outcome: "A" },
+		]);
+		expect(other.entryConfigHash).toBe(hash);
+		const changed = marketMakerAssignment(
+			{ ...LANE, config: { ...LANE.config, marketCapUsd: 77 } },
+			CONDITION,
+			[{ tokenId: TOKEN_A, outcome: "A" }],
+		);
+		expect(changed.entryConfigHash).not.toBe(hash);
+	});
+
+	it("carries the entry hash on the decision; it equals the decision hash when no cap rewrite happens", async () => {
+		const decision = await decideWith(ASSIGNMENT);
+		expect(decision.entryConfigHash).toBe(ASSIGNMENT.entryConfigHash);
+		expect(decision.lineage.config_hash).toBe(ASSIGNMENT.entryConfigHash);
+	});
+
+	it("keeps the entry hash across the guard's slot-cap rewrite while the decision hash moves", async () => {
+		const rewritten = {
+			...ASSIGNMENT,
+			config: { ...ASSIGNMENT.config, marketCapUsd: 49.63 },
+		};
+		const base = await decideWith(ASSIGNMENT);
+		const moved = await decideWith(rewritten);
+		expect(moved.entryConfigHash).toBe(base.entryConfigHash);
+		expect(moved.lineage.config_hash).not.toBe(base.lineage.config_hash);
+	});
+
+	it("leaves the field absent when the assignment carries none (ABSENT_IS_OLD)", async () => {
+		const { entryConfigHash: _drop, ...bare } = ASSIGNMENT;
+		const decision = await decideWith(bare);
+		expect("entryConfigHash" in decision).toBe(false);
 	});
 });
