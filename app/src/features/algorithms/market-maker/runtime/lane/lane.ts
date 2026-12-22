@@ -2991,6 +2991,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		return flight.read;
 	}
 
+	/** The existing bound on restore()'s waits; suspend() waits for a running tick no longer. */
+	const RECOVERY_WAIT_MS = 15_000;
 	// bug.5268: suspend() waits for a tick already running, and bumps the epoch so
 	// that tick does not reschedule itself into the next enable's loop.
 	let tickEpoch = 0;
@@ -3084,7 +3086,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	// bug.5231: bounds only restore()'s own waits. Adoption is judged on fresh
 	// facts in verified(), never on boot age: enable lands after the account
 	// recovery sweep, which can outlast this bound under load.
-	let recoveryDeadline = monotonicNow() + 15_000;
+	let recoveryDeadline = monotonicNow() + RECOVERY_WAIT_MS;
 	let restoring = Boolean(deps.restoreEntries?.length);
 	function verified(
 		id: string,
@@ -3502,10 +3504,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				await Promise.race([
 					Promise.allSettled([...tickRuns]),
 					new Promise((resolve) => {
-						bound = globalThis.setTimeout(
-							resolve,
-							Math.max(0, recoveryDeadline - monotonicNow()),
-						);
+						bound = globalThis.setTimeout(resolve, RECOVERY_WAIT_MS);
 					}),
 				]).finally(() => globalThis.clearTimeout(bound));
 				stops.push(...stopAll());
@@ -3524,7 +3523,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				emitSlateSnapshot(now());
 				// The records are kept even when a cancel failed; the next enable
 				// restores them and the retry sweep applies the boot rule.
-				recoveryDeadline = monotonicNow() + 15_000;
+				recoveryDeadline = monotonicNow() + RECOVERY_WAIT_MS;
 				recoveryReady = restore(entries);
 				// Not awaited: the next enable awaits it, and a hung read must not
 				// hold the account's stop slot.

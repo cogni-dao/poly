@@ -3514,6 +3514,64 @@ describe("market-maker slate (task.1791071066)", () => {
 						await h.lane.stop("handover");
 					});
 
+					it("waits for a tick already running, past the boot deadline, so the restored records survive it (bug.5268)", async () => {
+						const r = riskState();
+						const id = required(games[0]).conditionId;
+						const writes: MakerEntry[] = [];
+						const gate: { open: () => void; on: boolean } = {
+							open: () => {},
+							on: false,
+						};
+						const h = slateLane({
+							maxMarkets: 1,
+							live: games.slice(0, 1),
+							startLive: true,
+							risk: LIMITS,
+							readRisk: async () => {
+								if (gate.on)
+									await new Promise<void>((resolve) => {
+										gate.open = resolve;
+									});
+								return r.readRisk();
+							},
+							restored: activeRecord(),
+							journal: {
+								write: (async (entry: MakerEntry) => {
+									writes.push(entry);
+									return "written" as const;
+								}) as WriteMakerEntry,
+								controlFresh: { value: true },
+							},
+						});
+						await h.lane.recoveryReady;
+						await h.lane.setExecution(true);
+						await h.run();
+						// Long after the boot restore bound, a tick is waiting on its risk read.
+						h.nowRef.ms += 60_000;
+						gate.on = true;
+						const ticking = h.run();
+						await tick();
+						let suspended = false;
+						const suspending = h.lane.suspend().then(() => {
+							suspended = true;
+						});
+						await tick();
+						await tick();
+						expect(suspended).toBe(false);
+						gate.on = false;
+						gate.open();
+						await ticking;
+						await suspending;
+						expect(suspended).toBe(true);
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						expect(h.phase("entry_revoked")).toEqual([]);
+						await h.lane.setExecution(true);
+						await h.run();
+						expect(h.started).toEqual([id, id]);
+						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+						await h.lane.stop("handover");
+					});
+
 					it("keeps the records when a cancel fails during the suspension (bug.5268)", async () => {
 						const r = riskState();
 						const id = required(games[0]).conditionId;
