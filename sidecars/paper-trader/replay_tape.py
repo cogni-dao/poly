@@ -41,7 +41,27 @@ import paper_engine as pe  # noqa: E402
 from catalog_feed import TABLE_COMMANDS, TABLE_FILLS, CatalogFeed, discover_roots, read_rows  # noqa: E402
 
 TOL = 1e-6
-PLACE_COMMANDS = ("place_maker", "place_taker", "place_order")
+PLACE_COMMANDS = ("place_maker", "place_taker_fok", "place_order")
+# The refusal codes server.py answers (it imports fastapi, which this CLI must not need).
+MAKER_REFUSED = "paper_maker_admission_refused"
+TAKER_REFUSED = "paper_taker_admission_refused"
+
+
+def refusal_class(command: str, exc: "pe.VenueError") -> Optional[str]:
+    """The code `server.place` would answer for this venue refusal, or None when the
+    refusal says nothing about the live venue (a faulted replay account)."""
+    detail = str(exc.detail)
+    if detail == "paper_account_faulted":
+        return None
+    if command == "place_maker" and exc.status == 422:
+        return MAKER_REFUSED
+    if command == "place_taker_fok" and exc.status == 422:
+        if detail == "paper_price_off_tick":
+            return TAKER_REFUSED
+        if detail == "paper_order_refused":
+            return "insufficient_balance" if "FREE_BALANCE" in (exc.reason or "") else "paper_order_rejected"
+    return detail
+
 
 
 def _hour(ns: int) -> str:
@@ -89,7 +109,7 @@ class Replay:
         return self.accounts[key]
 
     def place(self, row: dict[str, Any], boot: str, ts: int) -> dict[str, Any]:
-        rec: dict[str, Any] = {"live": row, "boot": boot, "t": ts, "account": row["account_hash"], "po": None, "error": None}
+        rec: dict[str, Any] = {"live": row, "boot": boot, "t": ts, "account": row["account_hash"], "po": None, "error": None, "refusal": None}
         feed, venue = self.feed, self.venue
         assert venue is not None
         iid = feed.iid_for_token(row["token_id"] or "")
@@ -108,6 +128,8 @@ class Replay:
             return rec
         try:
             account = self._account(boot, acct, balance)
+            # Venue internals the replay must set: its markets, market_by_iid and subscribed
+            # sets, which `Venue.market` and `wait_ready` fill from HTTP and the live feed.
             venue.markets.setdefault(market.condition_id.lower(), market)
             for i in market.iids:
                 venue.market_by_iid.setdefault(i, market)
@@ -128,11 +150,12 @@ class Replay:
                 fill_or_kill=fok,
             )
             if fok and po.cogni_status != "filled":
-                rec["error"] = "fok_no_match"
+                rec["error"] = rec["refusal"] = "fok_no_match"
             else:
                 rec["po"] = po
         except pe.VenueError as exc:
             rec["error"] = f"{exc.detail}:{exc.reason}" if exc.reason else str(exc.detail)
+            rec["refusal"] = refusal_class(row["command"], exc)
         except Exception as exc:  # noqa: BLE001 - one account's failure must not stop the replay
             rec["error"] = f"{type(exc).__name__}: {exc}"[:200]
         acc = venue.accounts.get(acct)
@@ -255,7 +278,13 @@ def score(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, A
     live_filled = [r for r in rows if r["live"]["qty"] > 0]
     replay_only = [r for r in rows if r["live"]["qty"] == 0 and r["replay"] and r["replay"]["qty"] > 0]
     refused_live = replay.refused
-    refused_agree = sum(1 for r in refused_live if r["po"] is None)
+    # Agree only when the replay refused with a venue refusal of the live code's class. A
+    # replay that could not run the order (token off the tape, no balance, faulted account)
+    # says nothing about the venue: not scorable. A replay that accepted disagrees.
+    refused_agree = sum(
+        1 for r in refused_live if r["refusal"] is not None and r["refusal"] == (r["live"]["code"] or "").split(":")[0]
+    )
+    refused_not_scorable = sum(1 for r in refused_live if r["po"] is None and r["refusal"] is None)
 
     # fills per account per recorded hour, live and replay
     hours: dict[str, dict[str, dict[str, float]]] = collections.defaultdict(
@@ -294,6 +323,7 @@ def score(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, A
         "replay_only_fills": len(replay_only),
         "refused_live": len(refused_live),
         "refused_agree": refused_agree,
+        "refused_not_scorable": refused_not_scorable,
         "ended_by_boot_change": replay.ended_by_boot,
         "disagree_causes": dict(causes),
         "fills_per_account_hour": fills_per_hour,
@@ -347,10 +377,10 @@ def markdown(report: dict[str, Any]) -> str:
         f"instrument updates {t['instrument_updates']}; book resets {t['book_resets']}; tape gaps {t['tape_gap_count']}; "
         f"read errors {t['read_error_count']}.",
         "",
-        "| orders | agree | filled live | filled live agree | replay-only fills | refused live | refused agree | ended by boot |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| orders | agree | filled live | filled live agree | replay-only fills | refused live | refused agree | refused not scorable | ended by boot |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         f"| {report['orders']} | {report['agree']} | {report['filled_live']} | {report['filled_live_agree']} | "
-        f"{report['replay_only_fills']} | {report['refused_live']} | {report['refused_agree']} | {report['ended_by_boot_change']} |",
+        f"{report['replay_only_fills']} | {report['refused_live']} | {report['refused_agree']} | {report['refused_not_scorable']} | {report['ended_by_boot_change']} |",
         "",
     ]
     if report["disagree_causes"]:

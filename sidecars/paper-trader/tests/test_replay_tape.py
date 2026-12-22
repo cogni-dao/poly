@@ -213,7 +213,7 @@ def test_replay_agrees_on_the_real_tape_for_fills_cancels_and_refusals(tmp_path)
     assert report["faults"] == [] and report["tape"]["read_error_count"] == 0
     (hour,) = report["fills_per_account_hour"].values()
     assert [c["live_fills"] for c in hour.values()] == [c["replay_fills"] for c in hour.values()] == [2]
-    assert "| 2 | 2 | 1 | 1 | 0 | 1 | 1 | 0 |" in rt.markdown(report)
+    assert "| 2 | 2 | 1 | 1 | 0 | 1 | 1 | 0 | 0 |" in rt.markdown(report)
 
 
 def test_book_ready_waits_for_the_raw_book_marker(tmp_path):
@@ -325,3 +325,30 @@ def test_cli_writes_json_and_markdown_and_finds_roots_under_a_parent(tmp_path, c
     assert "Hosted paper replay" in md.read_text()
     (tmp_path / "empty").mkdir()
     assert rt.main([str(tmp_path / "empty")]) == 2
+
+
+def test_a_refusal_agrees_only_with_a_venue_refusal_of_the_same_class(tmp_path):
+    with Session(tmp_path, "aaaaaaaaaaaa") as s:
+        s.play(s.at(90))
+        ask = s.feed.book(s.feed.iids[1]).best_ask_price().as_double()
+        assert s.maker(1, ask, "c-cross").status_code == 422
+        s.play(s.at(95))
+    report = replay(s.root)
+    assert (report["refused_live"], report["refused_agree"], report["refused_not_scorable"]) == (1, 1, 0)
+
+    (path,) = (s.root / "tables" / "paper_commands").glob("*.parquet")
+    schema = pq.read_table(path).schema
+    (row,) = table(s.root, "paper_commands")
+
+    def rewrite(**changes: Any) -> dict[str, Any]:
+        pq.write_table(pa.Table.from_pylist([{**row, **changes}], schema=schema), path)
+        return replay(s.root)
+
+    # the replay could not run it: not scorable, never agree
+    report = rewrite(token_id="not-a-token")
+    assert (report["refused_agree"], report["refused_not_scorable"]) == (0, 1)
+    report = rewrite(request=json.dumps({"starting_balance_usdc": 0}), account_hash="unseen-account")
+    assert (report["refused_agree"], report["refused_not_scorable"]) == (0, 1)
+    # a venue refusal of another class than the live one disagrees, and is scorable
+    report = rewrite(code="paper_order_refused:insufficient")
+    assert (report["refused_agree"], report["refused_not_scorable"]) == (0, 0)
