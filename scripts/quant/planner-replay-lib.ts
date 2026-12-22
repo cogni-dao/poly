@@ -28,6 +28,7 @@ import type {
 	MarketMakerBookFrame,
 	MarketMakerConfig,
 	MarketMakerGameState,
+	MarketMakerHoldingLot,
 	MarketMakerInput,
 	MarketMakerOwnOrder,
 	MarketMakerPlan,
@@ -423,6 +424,12 @@ export interface ReplayResult {
 	readonly refusedByReason: Readonly<Record<string, number>>;
 	readonly postOnlyRejects: number;
 	readonly endMs: number;
+	/** planner.plan calls (one per market per cycle with books). */
+	readonly plans: number;
+	/** Plans whose hedge bid the hedgeCapBasis cap lowered (bug.5273); 0 when the key is unset. */
+	readonly hedgeCapBound: number;
+	/** Plans that fell back to the whole-token cap because the simulated lots did not sum to the holding. */
+	readonly hedgeLotsUnknown: number;
 }
 
 /** Loud notes about a config the replay cannot model faithfully; the replay still runs (no refusal). */
@@ -432,6 +439,10 @@ export function replayWarnings(
 	overrides: Readonly<Record<string, unknown>>,
 ): string[] {
 	const out: string[] = [];
+	if (config.hedgeCapBasis !== undefined)
+		out.push(
+			`${spec}: hedgeCapBasis is set: its lots are SIMULATED (the replay's own fills, oldest first), not production's ledger lots, so hedgeCapBound counts how often the cap binds on simulated inventory only`,
+		);
 	if (
 		typeof config.takerHedgeBandShares === "number" &&
 		config.takerHedgeBandShares > 0
@@ -499,7 +510,13 @@ export function runReplay(
 	const games = new Map<string, Gamestate>();
 	const metas = new Map<string, Extract<ReplayEvent, { kind: "meta" }>>();
 	const orders: SimOrder[] = [];
-	const holdings = new Map<string, { shares: number; costUsdc: number }>();
+	const holdings = new Map<
+		string,
+		{ shares: number; costUsdc: number; lots: MarketMakerHoldingLot[] }
+	>();
+	let plans = 0;
+	let hedgeCapBound = 0;
+	let hedgeLotsUnknown = 0;
 	const lastFillAt = new Map<string, number>();
 	const fills: (ReplayFill & { h: number })[] = [];
 	const refused: Record<string, number> = {};
@@ -581,10 +598,12 @@ export function runReplay(
 			}
 			if (take > 1e-9) {
 				o.remaining -= take;
-				const h = holdings.get(tokenId) ?? { shares: 0, costUsdc: 0 };
+				const h = holdings.get(tokenId) ?? { shares: 0, costUsdc: 0, lots: [] };
 				holdings.set(tokenId, {
 					shares: h.shares + take,
 					costUsdc: h.costUsdc + take * p,
+					// Simulated lots, oldest first (bug.5273 hedgeCapBasis); the sim only buys.
+					lots: [...h.lots, { shares: take, costUsdc: take * p }],
 				});
 				lastFillAt.set(tokenId, t);
 				fills.push({
@@ -698,10 +717,19 @@ export function runReplay(
 			const account: MarketMakerAccountFacts = {
 				holdings: m.tokenIds
 					.filter((id) => holdings.has(id))
-					.map((id) => ({
-						tokenId: id,
-						...(holdings.get(id) as { shares: number; costUsdc: number }),
-					})),
+					.map((id) => {
+						const h = holdings.get(id) as {
+							shares: number;
+							costUsdc: number;
+							lots: MarketMakerHoldingLot[];
+						};
+						return {
+							tokenId: id,
+							shares: h.shares,
+							costUsdc: h.costUsdc,
+							...(config.hedgeCapBasis !== undefined ? { lots: h.lots } : {}),
+						};
+					}),
 				foreignExposure: [],
 				observedAtMs: t,
 				lastFillAtByToken: Object.fromEntries(
@@ -726,6 +754,9 @@ export function runReplay(
 				? `${result.reason}:${result.detail}`
 				: result.reason;
 			refused[rk] = (refused[rk] ?? 0) + 1;
+			plans += 1;
+			if (result.diagnostics.hedgeCapBound) hedgeCapBound += 1;
+			if (result.diagnostics.hedgeLotsUnknown) hedgeLotsUnknown += 1;
 			for (const c of result.cancels) {
 				const i = orders.findIndex((o) => o.orderId === c.orderId);
 				if (i >= 0) orders.splice(i, 1);
@@ -890,6 +921,9 @@ export function runReplay(
 		refusedByReason: refused,
 		postOnlyRejects,
 		endMs,
+		plans,
+		hedgeCapBound,
+		hedgeLotsUnknown,
 	};
 }
 

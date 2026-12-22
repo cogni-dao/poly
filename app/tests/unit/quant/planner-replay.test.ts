@@ -347,6 +347,52 @@ describe("planner replay lib", () => {
 		expect(replayWarnings("X", CFG, {})).toEqual([]);
 	});
 
+	it("hedgeCapBasis: passes the simulated fills as lots, oldest first, counts bound plans and warns SIMULATED", () => {
+		const cap = parseCaptureText(
+			head([
+				...both(1_000),
+				trade(3_000, A, "0.39", "50"), // fills our 5 @0.40
+				trade(9_000, A, "0.39", "50"), // the next order fills 5 more
+				book(20_000, A, "0.40", "0.60"),
+			]).join("\n"),
+		);
+		const cfg = { ...CFG, hedgeCapBasis: "unmatched" as const };
+		const bound: PlanFn = (input) => {
+			const p = stub(input) as unknown as { diagnostics: object };
+			return {
+				...p,
+				diagnostics: { ...p.diagnostics, hedgeCapBound: true },
+			} as unknown as MarketMakerPlan;
+		};
+		seen.length = 0;
+		const r = runReplay(
+			cap,
+			cfg,
+			{ plan: bound, gameStateKey: marketMakerGameStateKey },
+			OPTS,
+		);
+		expect(r.fills.length).toBeGreaterThanOrEqual(2);
+		const last = seen[seen.length - 1];
+		const held = last?.account.holdings.find((h) => h.tokenId === A);
+		expect(held?.lots?.map((l) => l.shares)).toEqual(
+			r.fills.map((f) => f.shares),
+		);
+		expect(held?.lots?.reduce((a, l) => a + l.shares, 0)).toBeCloseTo(
+			held?.shares ?? -1,
+			9,
+		);
+		expect(r.plans).toBeGreaterThan(0);
+		expect(r.hedgeCapBound).toBe(r.plans);
+		expect(replayWarnings("X", cfg, {})[0]).toContain("SIMULATED");
+
+		seen.length = 0;
+		const plain = runReplay(cap, CFG, planner, OPTS);
+		expect(plain.hedgeCapBound).toBe(0);
+		expect(
+			seen.every((i) => i.account.holdings.every((h) => h.lots === undefined)),
+		).toBe(true);
+	});
+
 	it("the real planner refuses a one-sided book and the replay quotes nothing (falsifier)", () => {
 		const cap = parseCaptureText(
 			head([

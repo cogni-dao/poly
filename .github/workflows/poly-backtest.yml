@@ -18,6 +18,8 @@
 # refreshes without anyone's laptop. Default config is production's pinned config (hash dfd8b217 on
 # 2026-12-21; preset R is revision 16 and differs); each versus arm is that base plus one change.
 # When production's config hash changes, update the base in both defaults.
+# The hedgeCapBasis=unmatched arm (bug.5273) runs on SIMULATED lots (the replay's own fills); its
+# hedge-cap line counts plans where the cap bound (binding), never production's ledger lots.
 name: poly-backtest
 
 on:
@@ -43,7 +45,7 @@ on:
         default: "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96"
       versus:
         description: "planner-replay --versus arms (job 3), ';'-separated, each the base plus one change"
-        default: "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20"
+        default: "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched"
   schedule:
     - cron: "17 * * * *"
   push:
@@ -251,7 +253,7 @@ jobs:
       - name: Replay the planner, config versus each change
         env:
           CONFIG: ${{ inputs.config || 'R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96' }}
-          VERSUS: ${{ inputs.versus || 'R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20' }}
+          VERSUS: ${{ inputs.versus || 'R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched' }}
           SOURCE: ${{ env.CAPTURE_PREFIX || inputs.env_prefix || 'preview/' }}
           NODE_OPTIONS: --max-old-space-size=12288
         run: |
@@ -263,7 +265,7 @@ jobs:
           for arm in "${ARMS[@]}"; do
             echo "=== $CONFIG versus $arm" | tee -a planner-replay.txt
             pnpm exec tsx scripts/quant/planner-replay.ts --capture captures --config "$CONFIG" --versus "$arm" | tee -a planner-replay.txt \
-              | grep -E '^(summary|paired)' >> "$GITHUB_STEP_SUMMARY" || true
+              | grep -E '^(summary|paired|hedge-cap)' >> "$GITHUB_STEP_SUMMARY" || true
           done
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the replay output
