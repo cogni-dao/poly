@@ -14,7 +14,7 @@
 #   2. only if every node write succeeded, sets the GitHub Actions secrets
 #      POLY_TAPE_S3_{ENDPOINT,BUCKET,READ_KEY_ID,READ_SECRET} on cogni-dao/poly
 #      (for the hosted backtest runner).
-# Run it after PR 668 (which declares these keys for paper-trader) is merged.
+# Run it once .cogni/secrets-catalog.yaml on main declares these keys for paper-trader.
 # It prints only written, version and path per key. No value goes to argv, a
 # log, the screen or shell history: values reach curl and gh on stdin.
 #
