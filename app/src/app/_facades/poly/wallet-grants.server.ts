@@ -3,17 +3,15 @@
 
 /**
  * Module: `@app/_facades/poly/wallet-grants.server`
- * Purpose: Server-side facade that powers `GET/PUT /api/v1/poly/wallet/grants`. Reads/updates the calling user's active `polyWalletGrants` row under tenant-scoped RLS (`withTenantScope(appDb, userId)`), maps DB row → contract DTO, translates PG check-constraint errors into typed `PolyWalletGrantsError` for clean route responses.
- * Scope: Server-only. Does not provision grants (that's `provisionWithGrant` at wallet onboarding) and does not enforce caps at place-time (that's `authorizeIntent`). v1 surface is read + partial-update of `(per_order_usdc_cap, daily_usdc_cap)` only — `hourly_fills_cap` is provisioned default, no editor.
+ * Purpose: Server-side facade that powers `GET /api/v1/poly/wallet/grants`. Reads the calling user's active `polyWalletGrants` row under tenant-scoped RLS (`withTenantScope(appDb, userId)`) and maps DB row → contract DTO.
+ * Scope: Server-only, read-only. Does not provision grants (that's `provisionWithGrant` at wallet onboarding), does not edit them, and does not enforce caps at place-time (that's `authorizeIntent`).
  * Invariants:
- *   - TENANT_SCOPED: every read / write goes through `withTenantScope(appDb, sessionUser.id)`. The route never accepts a `billing_account_id` from the wire; tenant comes from the session.
- *   - SINGLE_ACTIVE_GRANT: the v0 schema admits only one non-revoked, non-expired grant per tenant (composite filter on `revoked_at IS NULL` + `(expires_at IS NULL OR expires_at > now())`). This facade selects exactly that row.
- *   - CHECK_AT_WIRE: caller's Zod contract enforces `daily_usdc_cap >= per_order_usdc_cap` and `> 0` before this facade runs; the DB CHECK is belt-and-suspenders. PG `23514` → `code: 'invalid_caps'`.
- *   - NO_HOURLY_EDIT: the input type does not carry `hourly_fills_cap`; it is read-only on this surface.
- * Side-effects: IO (Postgres reads + writes via appDb).
- * Notes: facades own DTO mapping (DB row → contract), routes own HTTP shape. Errors bubble as typed instances; the route maps `PolyWalletGrantsError` → 4xx.
- * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-tenant-and-collateral.md,
- *        https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-tenant-and-collateral.md,
+ *   - TENANT_SCOPED: every read goes through `withTenantScope(appDb, sessionUser.id)`. The route never accepts a `billing_account_id` from the wire; tenant comes from the session.
+ *   - NEWEST_ACTIVE_GRANT: selects the newest non-revoked, unexpired grant of the tenant. A tenant with a paper and a live connection holds one grant each; this read does not say which connection it belongs to (task.1791071196 slice 2).
+ *   - READ_ONLY: no grant write lives here. The removed PUT overwrote caps on every active grant of the tenant, enrolled experiment fences included (grant-custody-limit-homes, subtask.5014).
+ * Side-effects: IO (Postgres reads via appDb).
+ * Notes: facades own DTO mapping (DB row → contract), routes own HTTP shape.
+ * Links: https://poly.cognidao.org/knowledge/grant-custody-limit-homes,
  *        nodes/poly/packages/db-schema/src/wallet-grants.ts,
  *        nodes/poly/packages/node-contracts/src/poly.wallet.grants.v1.contract.ts,
  *        task.0347
@@ -24,30 +22,15 @@ import { withTenantScope } from "@cogni/db-client";
 import { toUserId, userActor } from "@cogni/ids";
 import type { SessionUser } from "@cogni/node-shared/auth/session";
 import { polyWalletGrants } from "@cogni/poly-db-schema";
-import type {
-  PolyWalletGrantsErrorCode,
-  PolyWalletGrantsGetOutput,
-  PolyWalletGrantsPutInput,
-  PolyWalletGrantsPutOutput,
-} from "@cogni/poly-node-contracts";
+import type { PolyWalletGrantsGetOutput } from "@cogni/poly-node-contracts";
 import { and, desc, gt, isNull, or, sql } from "drizzle-orm";
 import type { Logger } from "pino";
 
-import { getContainer, resolveAppDb } from "@/bootstrap/container";
+import { resolveAppDb } from "@/bootstrap/container";
 import {
   getPolyTraderWalletAdapter,
   WalletAdapterUnconfiguredError,
 } from "@/bootstrap/poly-trader-wallet";
-
-export class PolyWalletGrantsError extends Error {
-  constructor(
-    readonly code: PolyWalletGrantsErrorCode,
-    message: string
-  ) {
-    super(message);
-    this.name = "PolyWalletGrantsError";
-  }
-}
 
 interface ActiveGrantRow {
   id: string;
@@ -116,68 +99,4 @@ export async function getWalletGrantsFacade(
     connected: grant !== null,
     grant,
   };
-}
-
-export async function putWalletGrantsFacade(
-  sessionUser: SessionUser,
-  input: PolyWalletGrantsPutInput,
-  logger: Logger
-): Promise<PolyWalletGrantsPutOutput> {
-  if (!isConfigured(logger)) {
-    throw new PolyWalletGrantsError(
-      "no_active_grant",
-      "Wallet adapter not configured on this deployment"
-    );
-  }
-
-  // Defense-in-depth — resolve the billing account so the user has one. RLS
-  // enforces per-tenant isolation; this surfaces a clean 404-ish for users
-  // who haven't onboarded yet.
-  await getContainer()
-    .accountsForUser(toUserId(sessionUser.id))
-    .getOrCreateBillingAccountForUser({ userId: sessionUser.id });
-
-  const actor = userActor(toUserId(sessionUser.id));
-  const db = resolveAppDb();
-
-  try {
-    const updated = await withTenantScope(db, actor, async (tx) => {
-      const [row] = await tx
-        .update(polyWalletGrants)
-        .set({
-          perOrderUsdcCap: input.per_order_usdc_cap.toFixed(2),
-          dailyUsdcCap: input.daily_usdc_cap.toFixed(2),
-        })
-        .where(activeWhere)
-        .returning({
-          id: polyWalletGrants.id,
-          perOrderUsdcCap: polyWalletGrants.perOrderUsdcCap,
-          dailyUsdcCap: polyWalletGrants.dailyUsdcCap,
-          hourlyFillsCap: polyWalletGrants.hourlyFillsCap,
-        });
-      return row ? rowToContract(row) : null;
-    });
-
-    if (!updated) {
-      throw new PolyWalletGrantsError(
-        "no_active_grant",
-        "No active wallet grant for this tenant"
-      );
-    }
-    return { grant: updated };
-  } catch (err) {
-    if (err instanceof PolyWalletGrantsError) throw err;
-    if (
-      typeof err === "object" &&
-      err &&
-      "code" in err &&
-      (err as { code?: string }).code === "23514"
-    ) {
-      throw new PolyWalletGrantsError(
-        "invalid_caps",
-        "daily_usdc_cap must be >= per_order_usdc_cap and both must be > 0"
-      );
-    }
-    throw err;
-  }
 }
