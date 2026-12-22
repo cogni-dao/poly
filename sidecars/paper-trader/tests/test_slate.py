@@ -109,7 +109,7 @@ def test_slate_is_on_in_preview_without_any_setting_and_off_elsewhere():
     assert sl.config_from_environ({"PAPER_RECORD_SLATE_MAX": "x"}, env="preview")[0] is None
 
 
-def test_slate_needs_the_recorder_and_the_catalog_declares_nothing_for_it(tmp_path, monkeypatch):
+def test_slate_needs_the_recorder(tmp_path, monkeypatch):
     monkeypatch.setenv("DEPLOY_ENVIRONMENT", "preview")
     recorder = rec.Recorder.disabled("no_tape_settings")
     feed = TapeFeed()
@@ -117,7 +117,8 @@ def test_slate_needs_the_recorder_and_the_catalog_declares_nothing_for_it(tmp_pa
     with TestClient(app) as client:
         assert app.state.venue.slate is None  # recorder off: no slate
         assert "slate" not in client.get("/recorder-v1").json()
-    # The image's test stage copies only tests/ to /app, so the repo catalog is checked from a checkout only.
+    # Local-only: CI runs pytest only in the image test stage, which has no repo checkout, so this
+    # catalog assertion runs only when pytest runs from a checkout. CI never checks it.
     here = Path(__file__).resolve()
     catalog = here.parents[3] / ".cogni" / "secrets-catalog.yaml" if len(here.parents) > 3 else None
     if catalog is not None and catalog.is_file():
