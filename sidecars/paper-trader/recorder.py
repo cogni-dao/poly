@@ -98,9 +98,12 @@ class RecorderConfig:
     boot_id: str
     storage_options: dict[str, Any] = field(default_factory=dict)
     flush_seconds: float = 300.0
-    flush_events: int = 100_000
-    max_events: int = 200_000
-    max_bytes: int = 40_000_000
+    # Sized for the preview slate (60 markets, about 2,800 events/s measured):
+    # flushes are time-driven at 300 s, so a flush's files (about 240) are not
+    # PUT every minute. Peak RSS 435 MB at a full 900k-event buffer.
+    flush_events: int = 900_000
+    max_events: int = 1_200_000
+    max_bytes: int = 240_000_000  # max_events x BYTES_DATA_EVENT: the event cap binds first
     daily_cap_bytes: int = 2_000_000_000
     hold_seconds: float = 6 * 3600.0
     close_poll_seconds: float = 300.0
@@ -111,6 +114,13 @@ class RecorderConfig:
     max_row_events: int = 20_000
     max_row_bytes: int = 8_000_000
     write_timeout_seconds: float = 120.0
+    # NautilusTrader's catalog keeps one directory per instrument and records the
+    # instrument only in each file's metadata, so a flush is one Parquet per
+    # instrument and type (a mixed file reads back as the first instrument). Those
+    # files upload from a bounded pool instead of one after another.
+    # 4, not 8: the upload is PUT-latency-bound (240 files x 1.1 s / 4 = 66 s of a
+    # 300 s interval), and under a 500m quota 8 encoding threads throttle the loop.
+    upload_concurrency: int = 4
 
     def protocol_and_root(self) -> tuple[str, str]:
         """fsspec protocol and the `<env>/<bootId>` root in that filesystem."""
@@ -235,6 +245,7 @@ class _Job:
     rows: Optional[str] = None  # the row table's name; None for catalog data
     done: bool = False
     size: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)  # one attempt at a time per file
 
 
 class _Batch:
@@ -876,7 +887,9 @@ class Recorder:
         loop = asyncio.get_running_loop()
         self._wake = asyncio.Event()
         self._lock = asyncio.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recorder-io")
+        self._executor = ThreadPoolExecutor(
+            max_workers=max(1, self.config.upload_concurrency if self.config else 1), thread_name_prefix="recorder-io"
+        )
         self._last_flush = self._wall()
         self.marker("boot_start", root=self._root)
         self._tasks = [
@@ -1116,52 +1129,59 @@ class Recorder:
         return start, end
 
     async def _upload(self, batch: _Batch) -> None:
+        """Upload every file of the batch from the worker pool. Files that
+        landed stay marked done, so a retry sends only the rest."""
         cfg = self.config
         assert cfg is not None and self._executor is not None
-        jobs = batch.jobs or []
         loop = asyncio.get_running_loop()
-        await asyncio.wait_for(
-            loop.run_in_executor(self._executor, self._put_all, jobs),
-            timeout=cfg.write_timeout_seconds,
-        )
+        futures = [loop.run_in_executor(self._executor, self._put, job) for job in (batch.jobs or []) if not job.done]
+        if futures:
+            done, pending = await asyncio.wait(futures, timeout=cfg.write_timeout_seconds)
+            for future in pending:
+                future.cancel()
+            errors = [e for e in (f.exception() for f in done) if e is not None]
+            if pending:
+                raise asyncio.TimeoutError("recorder upload timed out")
+            if errors:
+                raise errors[0]
         batch.jobs = []
 
-    def _put_all(self, jobs: list[_Job]) -> None:
-        """Worker thread. pyarrow and fsspec only: no NautilusTrader call."""
-        for job in jobs:
-            if not job.done:
-                self._put(job)
-
     def _put(self, job: _Job) -> None:
+        """Worker thread. pyarrow and fsspec only: no NautilusTrader call.
+        An object-store PUT is idempotent, so it skips the existence probe
+        (two extra round trips per file); a local write keeps it."""
         import pyarrow as pa
         import pyarrow.parquet as pq
 
-        fs = self._fs
-        if fs.exists(job.path):
-            job.done = True  # an earlier attempt landed; it counted its own bytes
+        with job.lock:
+            if job.done:
+                return  # a straggling attempt landed while this one waited
+            fs = self._fs
+            if self._local and fs.exists(job.path):
+                job.done = True  # an earlier attempt landed; it counted its own bytes
+                job.table = None
+                return
+            sink = pa.BufferOutputStream()
+            pq.write_table(job.table, sink, row_group_size=5_000)
+            data = sink.getvalue().to_pybytes()
+            if self._local:
+                fs.mkdirs(job.path.rsplit("/", 1)[0], exist_ok=True)
+                # A half-written local file must never sit at its final name.
+                tmp_dir = f"{self._root}/_tmp"
+                fs.mkdirs(tmp_dir, exist_ok=True)
+                tmp = f"{tmp_dir}/{uuid.uuid4().hex}.tmp"
+                with fs.open(tmp, "wb") as f:
+                    f.write(data)
+                fs.mv(tmp, job.path)
+            else:
+                # An object-store PUT lands whole or not at all.
+                with fs.open(job.path, "wb") as f:
+                    f.write(data)
+            job.size = len(data)
+            job.done = True
             job.table = None
-            return
-        sink = pa.BufferOutputStream()
-        pq.write_table(job.table, sink, row_group_size=5_000)
-        data = sink.getvalue().to_pybytes()
-        fs.mkdirs(job.path.rsplit("/", 1)[0], exist_ok=True)
-        if self._local:
-            # A half-written local file must never sit at its final name.
-            tmp_dir = f"{self._root}/_tmp"
-            fs.mkdirs(tmp_dir, exist_ok=True)
-            tmp = f"{tmp_dir}/{uuid.uuid4().hex}.tmp"
-            with fs.open(tmp, "wb") as f:
-                f.write(data)
-            fs.mv(tmp, job.path)
-        else:
-            # An object-store PUT lands whole or not at all.
-            with fs.open(job.path, "wb") as f:
-                f.write(data)
-        job.size = len(data)
-        job.done = True
-        job.table = None
-        with self._uploaded_lock:
-            self._uploaded += job.size
+            with self._uploaded_lock:
+                self._uploaded += job.size
 
 
 # ─── helpers ────────────────────────────────────────────────────────────────
