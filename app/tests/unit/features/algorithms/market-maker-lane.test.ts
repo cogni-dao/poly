@@ -1712,6 +1712,31 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop("handover");
 		});
 
+		it("drops a kept record as revision_changed when the account went Off and On under a reused lane, and never launches it (bug.5306)", async () => {
+			const id = required(games[0]).conditionId;
+			const revision = { value: 1 as number | undefined };
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: record(id),
+				journal: { revision },
+			});
+			await h.lane.recoveryReady;
+			// Off then On while this lane was kept (suspended or not yet enabled):
+			// the control revision moved past the record's.
+			revision.value = 3;
+			await h.prepare();
+			expect(h.launches).toEqual([]);
+			expect(h.phase("entry_recovery_dropped")).toEqual([
+				expect.objectContaining({
+					condition_id: id,
+					reason: "revision_changed",
+				}),
+			]);
+			await h.lane.stop("handover");
+		});
+
 		it("adopts a restored game by keep's rule long after its first-entry window, so a held game quotes its hedge leg at once", async () => {
 			const id = required(games[0]).conditionId;
 			const h = slateLane({

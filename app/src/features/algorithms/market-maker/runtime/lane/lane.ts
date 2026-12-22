@@ -3411,15 +3411,21 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	): string | null {
 		const entry = witnesses.get(id);
 		const market = held?.facts.gameObservation?.()?.market;
+		const revision = deps.entryJournal?.revision();
 		return !entry
 			? "witness_missing"
-			: entry.expiresAtMs <= now()
-				? "witness_expired"
-				: // bug.5292: an over signal is judged by keep's two-tick counter in
-					// adoptDeferred, not on one read here.
-					market && !sportAllowed(market)
-					? "sport_not_allowed"
-					: null;
+			: // bug.5306: a new lane stamps every restored record with its own
+				// revision, so a differing one is a record a reused observer kept across
+				// an Off and On (a suspended or never-enabled lane); it never trades.
+				revision !== undefined && entry.revision !== revision
+				? "revision_changed"
+				: entry.expiresAtMs <= now()
+					? "witness_expired"
+					: // bug.5292: an over signal is judged by keep's two-tick counter in
+						// adoptDeferred, not on one read here.
+						market && !sportAllowed(market)
+						? "sport_not_allowed"
+						: null;
 	}
 	function dropDeferred(id: string, reason: string) {
 		const held = deferred.get(id);
