@@ -1316,11 +1316,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	>();
 	const witnesses = new Map<string, MakerEntry>();
 	/**
-	 * bug.5260: active records a boot recovery could not verify only because
-	 * risk was unreadable. Not in `prepared` (the scan cannot discard them) and
+	 * bug.5260 / bug.5288: active records a boot recovery could not verify yet
+	 * (risk unreadable, a moved start, a cold feed). Not in `prepared` (the scan cannot discard them) and
 	 * not revoked: the witness stays `active` and its id stays in `spent`, so no
-	 * first-entry path sees them. A later tick launches them once risk reads
-	 * clear, or drops them on a definitive failure.
+	 * first-entry path sees them. A later tick launches them once they verify and
+	 * risk reads clear, or drops them on a definitive failure (definitiveDecline).
 	 */
 	const deferred = new Map<
 		string,
@@ -3227,9 +3227,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					condition_id: id,
 					reason: full
 						? "slate_full"
-						: !riskClear
-							? "risk_unavailable"
-							: (definitive ?? "market_not_verified"),
+						: (definitive ??
+							(!riskClear ? "risk_unavailable" : "market_not_verified")),
 				},
 				"maker declined a prior active record",
 			);
