@@ -1,0 +1,17 @@
+[
+	{
+		"env": "production",
+		"base_url": "https://poly.cognidao.org",
+		"key_var": "COGNI_NODE_API_KEY"
+	},
+	{
+		"env": "preview",
+		"base_url": "https://poly-preview.cognidao.org",
+		"key_var": "COGNI_NODE_API_KEY_PREVIEW"
+	},
+	{
+		"env": "candidate-a",
+		"base_url": "https://poly-test.cognidao.org",
+		"key_var": "COGNI_NODE_API_KEY_CANDIDATE"
+	}
+]
