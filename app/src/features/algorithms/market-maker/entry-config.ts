@@ -26,4 +26,6 @@ export type MarketMakerEntryPhase = "live";
 
 export type MarketMakerEntryConfig = MarketMakerConfig & {
 	readonly entryPhase?: MarketMakerEntryPhase | undefined;
+	/** bug.5275: 1 keeps the last good game read across one failed poll; absent or 0 = today. */
+	readonly gameMissedPollsHeld?: 0 | 1 | undefined;
 };

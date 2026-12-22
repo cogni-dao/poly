@@ -17,6 +17,7 @@ import {
 	classifyGameReadFailure,
 	createGameReadStats,
 	GAME_READ_DETAIL_MAX_FEEDS,
+	GAME_READ_DETAIL_MAX_HELD_PER_FEED,
 	GAME_READ_DETAIL_MAX_READS_PER_FEED,
 	type GameReadRecord,
 } from "@/features/algorithms/market-maker/runtime/lane/game-read-stats";
@@ -207,6 +208,43 @@ describe("createGameReadStats", () => {
 		expect(l?.feeds).toBe(GAME_READ_DETAIL_MAX_FEEDS + 5);
 		expect(l?.feed_reads).toHaveLength(GAME_READ_DETAIL_MAX_FEEDS);
 		expect(l?.feed_reads_dropped).toBe(5);
+	});
+
+	it("counts held and would-be-held polls apart from failed, lists their starts per feed, caps them and counts the cut (bug.5275)", () => {
+		const stats = createGameReadStats({
+			periodMs: 10_000,
+			windowStartedAtMs: T0,
+		});
+		stats.record(read({ startedAtMs: T0, failure: "timeout", hold: "held" }));
+		stats.record(
+			read({
+				startedAtMs: T0 + 10_000,
+				failure: "timeout",
+				hold: "would_hold",
+			}),
+		);
+		stats.record(read({ startedAtMs: T0 + 20_000, failure: "timeout" }));
+		for (let i = 0; i < GAME_READ_DETAIL_MAX_HELD_PER_FEED + 2; i++) {
+			stats.record(
+				read({
+					conditionId: "0xc2",
+					startedAtMs: T0 + i,
+					failure: "timeout",
+					hold: "held",
+				}),
+			);
+		}
+		const l = stats.flush(T0 + 60_000)[0];
+		expect(l?.failed).toBe(3 + GAME_READ_DETAIL_MAX_HELD_PER_FEED + 2);
+		expect(l?.held).toBe(1 + GAME_READ_DETAIL_MAX_HELD_PER_FEED + 2);
+		expect(l?.would_hold).toBe(1);
+		const c1 = l?.feed_reads.find((f) => f.condition_id === "0xc1");
+		expect(c1?.held_starts_ms).toEqual([T0, T0 + 10_000]);
+		const c2 = l?.feed_reads.find((f) => f.condition_id === "0xc2");
+		expect(c2?.held_starts_ms).toHaveLength(GAME_READ_DETAIL_MAX_HELD_PER_FEED);
+		expect(l?.held_starts_dropped).toBe(2);
+		const next = stats.flush(T0 + 120_000);
+		expect(next).toEqual([]);
 	});
 });
 

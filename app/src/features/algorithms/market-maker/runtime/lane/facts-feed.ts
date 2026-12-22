@@ -58,6 +58,7 @@ import type {
 import {
 	classifyGameReadFailure,
 	type GameReadFailure,
+	type GameReadHold,
 	type GameReadKind,
 	type GameReadStats,
 } from "./game-read-stats";
@@ -643,6 +644,13 @@ export function createMarketMakerFactsFeed(
 	let gameReadSequence = 0;
 	const gameRefreshMs =
 		deps.gameRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs;
+	// bug.5275: how many failed polls in a row keep the last good game read. Only 0
+	// or 1; absent or any stored value other than 1 reads as 0 (today's behaviour).
+	const missedPollsHeld =
+		(assignment.config as { gameMissedPollsHeld?: unknown })
+			.gameMissedPollsHeld === 1
+			? 1
+			: 0;
 	const listeners = new Set<(observedAtMs: number) => void>();
 	const gameListeners = new Set<() => void>();
 	const metadataListeners = new Set<() => void>();
@@ -708,7 +716,10 @@ export function createMarketMakerFactsFeed(
 		// One record per read. Observability never reaches the read: a recorder or
 		// classifier error is dropped.
 		let recorded = false;
-		const recordRead = (failureOf: () => GameReadFailure | null) => {
+		const recordRead = (
+			failureOf: () => GameReadFailure | null,
+			hold?: GameReadHold,
+		) => {
 			if (recorded) return;
 			recorded = true;
 			try {
@@ -719,13 +730,37 @@ export function createMarketMakerFactsFeed(
 					durationMs: Math.max(0, deps.wallNow() - startedAtMs),
 					kind,
 					failure: failureOf(),
+					...(hold ? { hold } : {}),
 				});
 			} catch {
 				// dropped on purpose
 			}
 		};
 		try {
-			const read = await deps.readGame(assignment.conditionId);
+			let read: Awaited<ReturnType<typeof deps.readGame>>;
+			try {
+				read = await deps.readGame(assignment.conditionId);
+			} catch (error) {
+				// bug.5275: only a rejected read can be held, and only when the poll just
+				// before it left a good observation (a null, a dropped superseded poll or
+				// an earlier hold in between means no hold). At count 0 nothing changes:
+				// the poll is only recorded as one the hold would have covered.
+				const prior = observation;
+				const holdable =
+					!stopped &&
+					sequence === gameReadSequence &&
+					prior !== null &&
+					prior.market !== null &&
+					prior.sequence === sequence - 1;
+				const hold: GameReadHold | undefined = holdable
+					? missedPollsHeld === 1
+						? "held"
+						: "would_hold"
+					: undefined;
+				recordRead(() => classifyGameReadFailure(error), hold);
+				if (hold === "held") return;
+				throw error;
+			}
 			recordRead(() => null);
 			if (stopped || sequence !== gameReadSequence) return;
 			const observedAtMs = deps.wallNow();
