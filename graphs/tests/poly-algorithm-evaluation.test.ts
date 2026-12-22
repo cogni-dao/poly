@@ -27,6 +27,7 @@ import {
 } from "../src/graphs/poly-algorithm-evaluation";
 import {
 	polyAccountReadToolContract,
+	polyFailureBugFileToolContract,
 	polyLaneReadToolContract,
 } from "../src/tools";
 
@@ -38,6 +39,8 @@ const contracts = new Map<string, { readonly effect: string }>([
 	[polyAccountReadToolContract.name, polyAccountReadToolContract],
 	// task.1791071166: public paper-arm stamps of the other lanes.
 	[polyLaneReadToolContract.name, polyLaneReadToolContract],
+	// task.1791071150: the failure-bug write.
+	[polyFailureBugFileToolContract.name, polyFailureBugFileToolContract],
 ]);
 
 describe("poly-algorithm-evaluation program boundary", () => {
@@ -59,6 +62,7 @@ describe("poly-algorithm-evaluation program boundary", () => {
 		expect(POLY_ALGORITHM_EVALUATION_WRITE_TOOL_IDS).toEqual([
 			"core__edo_hypothesize",
 			"core__edo_record_outcome",
+			"core__poly_failure_bug_file",
 		]);
 		for (const forbidden of [
 			"core__knowledge_write",
