@@ -330,13 +330,13 @@ export function makerStatusAccountReadHandler(
 			}>(
 				await sp.execute(
 					sql`with scan as (
-							select outcome, reason, decided_at from poly_copy_trade_decisions
+							select id, outcome, reason, decided_at from poly_copy_trade_decisions
 							where billing_account_id = ${accountId} and algorithm_id = ${MARKET_MAKER_ALGORITHM_ID}
 								and decided_at >= ${window.from}::timestamptz and decided_at < ${window.to}::timestamptz
 							order by decided_at desc, id desc
 							limit ${cap + 1}
 						), ranked as (
-							select outcome, reason, decided_at, row_number() over (order by decided_at desc) as rn from scan
+							select outcome, reason, decided_at, row_number() over (order by decided_at desc, id desc) as rn from scan
 						)
 						select outcome, reason,
 							count(*) filter (where rn <= ${cap})::int as n,
