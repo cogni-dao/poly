@@ -338,7 +338,6 @@ export interface MarketMakerLaneDeps {
 /** bug.5268 — why an armed witness (or its prepared candidate) was dropped. */
 type RevokeReason =
 	| "not_selected"
-	| "revision_mismatch"
 	| "slot_evicted"
 	| "retention_overflow"
 	| "readiness_lost"
@@ -352,7 +351,6 @@ type RevokeReason =
 	| "slot_yield"
 	| "risk_halt"
 	| "session_stopped"
-	| "restore_revision_mismatch"
 	| "restore_control_off"
 	| "start_passed"
 	| "unseen_pregame"
@@ -1251,7 +1249,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	setExecution(enabled: boolean): Promise<void>;
 	/**
 	 * bug.5280: undo a failed enable without turning the control Off. While the
-	 * lane is still restoring, the staged and prepared records stay as they are
+	 * lane is still restoring, the deferred and prepared records stay as they are
 	 * (nothing is revoked or spent) and the next enable judges them again.
 	 */
 	abortEnable(): Promise<void>;
@@ -1377,11 +1375,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		marketsById: ReadonlyMap<string, MarketMakerGameMarket>;
 		rankedMeta?: ReadonlyMap<string, MarketMakerSlateRankMeta>;
 	} | null = null;
-	/** bug.5299: an active record last written under another planner digest. */
-	const priorVersion = (e: MakerEntry) =>
-		e.phase === "active" &&
-		e.plannerDigest !== undefined &&
-		e.plannerDigest !== deps.entryJournal?.scope.plannerDigest;
 	/**
 	 * bug.5288: what the restore did with each prior active game, kept for the
 	 * account read so a lost log line cannot hide a spent or deferred game.
@@ -1715,14 +1708,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					: read.sequence === candidate.lastSequence))
 		)
 			return;
-		if (
-			candidate.ready &&
-			journal &&
-			witnesses.get(conditionId)?.revision !== deps.entryJournal?.revision()
-		) {
-			revoke(conditionId, "unarmed", "revision_mismatch");
-			candidate.ready = false;
-		}
 		const previous = candidate.lastReadMs;
 		if (liveEntry && !candidate.ready) {
 			candidate.liveFirstReadMs ??= read.observedAtMs;
@@ -2037,15 +2022,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			synthesizedLiveWitness = true;
 		}
 		const witness = witnesses.get(conditionId);
-		const witnessHolds =
-			!journal ||
-			(witness !== undefined &&
-				witness.revision === deps.entryJournal?.revision());
 		// SLOT_YIELD — only when slate_full is the newcomer's sole refusal and
 		// its first-entry window is open. Read idleness and stop the chosen
 		// session in this synchronous turn; its slot frees before we return.
 		let holders: readonly MarketMakerSlotHolder[] | null = null;
-		if (control && witnessHolds && sessions.size >= maxMarkets) {
+		if (control && sessions.size >= maxMarkets) {
 			holders = slotHolders();
 			// One yield must free a slot; never stop a session and still refuse.
 			const chosen =
@@ -2061,10 +2042,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				? "risk_unavailable"
 				: sessions.size >= maxMarkets
 					? "slate_full"
-					: !witnessHolds
-						? "revision_mismatch"
-						: "control_unavailable";
-		if (!control || !witnessHolds || sessions.size >= maxMarkets) {
+					: "control_unavailable";
+		if (!control || sessions.size >= maxMarkets) {
 			revoke(conditionId, "spent", dropReason);
 			const slateFull =
 				executionEnabled && riskClear && sessions.size >= maxMarkets;
@@ -3233,7 +3212,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	// bug.5268: suspend() waits for a tick already running, and bumps the epoch so
 	// that tick does not reschedule itself into the next enable's loop.
 	let tickEpoch = 0;
-	let suspendRestoring = false;
 	const tickRuns = new Set<Promise<void>>();
 
 	/** One interval: finals first, then free slots. Always reschedules while live. */
@@ -3333,7 +3311,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}
 
 	// The first scan cannot evict boot candidates while the account sweep is in flight.
-	const staged = new Map<string, RetainedOrders>();
 	// bug.5231: bounds only restore()'s own waits. Adoption is judged on fresh
 	// facts in verified(), never on boot age: enable lands after the account
 	// recovery sweep, which can outlast this bound under load.
@@ -3367,7 +3344,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				) ||
 			!e.armedAtMs ||
 			e.expiresAtMs <= at ||
-			e.revision !== deps.entryJournal?.revision() ||
 			at < read.observedAtMs ||
 			at - read.observedAtMs > (c.facts.gameGapLimitMs ?? 20000) ||
 			// bug.5292: restore is keep's rule. A game in play resumes on a fresh read
@@ -3437,82 +3413,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const market = held?.facts.gameObservation?.()?.market;
 		return !entry
 			? "witness_missing"
-			: entry.revision !== deps.entryJournal?.revision()
-				? "revision_changed"
-				: entry.expiresAtMs <= now()
-					? "witness_expired"
-					: // bug.5292: an over signal is judged by keep's two-tick counter in
-						// adoptDeferred, not on one read here.
-						market && !sportAllowed(market)
-						? "sport_not_allowed"
-						: null;
-	}
-	function recoveryMarkets() {
-		// Older writers may leave more active records than the trading cap.
-		// A rejected candidate must never consume a slot ahead of a live game.
-		let accepted = 0;
-		for (const id of staged.keys()) {
-			const full = accepted >= maxMarkets;
-			if (!full && verified(id)) {
-				accepted++;
-				const restoredHeld = prepared.get(id);
-				if (restoredHeld && restoreOutcomes.get(id)?.outcome !== "restored")
-					noteRestore(id, "restored", launchReason(restoredHeld));
-				continue;
-			}
-			// bug.5260 / bug.5288: a record that cannot be verified yet is deferred,
-			// not spent, unless something definitive says it can never trade again
-			// (ended, expired, revision changed, sport not allowed) or a real limit
-			// halt holds. A moved start, a cold feed and an unread risk are not that.
-			const held = prepared.get(id);
-			const limitHalt = guard?.haltReason();
-			const limited =
-				limitHalt !== null &&
-				limitHalt !== undefined &&
-				limitHalt !== "risk_unreadable";
-			const definitive = definitiveDecline(id, held);
-			// bug.5305: a full slate defers the record instead of spending it; it
-			// holds no slot and waits for one in adoptDeferred.
-			if (held && !limited && definitive === null) {
-				const reason = full ? "slate_full" : restoreReason(held);
-				staged.delete(id);
-				prepared.delete(id);
-				deferred.set(id, held);
-				noteRestore(id, "deferred", reason);
-				log.info(
-					{
-						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-						phase: "entry_recovery_deferred",
-						build_sha: deps.entryJournal?.buildSha,
-						condition_id: id,
-						reason,
-					},
-					"maker deferred a prior active record until it can be verified",
-				);
-				continue;
-			}
-			const declineReason = full
-				? "slate_full"
-				: limited
-					? String(limitHalt)
-					: (definitive ??
-						(!riskClear ? "risk_unavailable" : "market_not_verified"));
-			log.info(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "entry_recovery_rejected",
-					build_sha: deps.entryJournal?.buildSha,
-					condition_id: id,
-					reason: declineReason,
-				},
-				"maker declined a prior active record",
-			);
-			noteRestore(id, "declined", declineReason);
-			staged.delete(id);
-			revoke(id, "spent", "declined_active_record");
-			discard(id, "declined_active_record");
-		}
-		return staged;
+			: entry.expiresAtMs <= now()
+				? "witness_expired"
+				: // bug.5292: an over signal is judged by keep's two-tick counter in
+					// adoptDeferred, not on one read here.
+					market && !sportAllowed(market)
+					? "sport_not_allowed"
+					: null;
 	}
 	function dropDeferred(id: string, reason: string) {
 		const held = deferred.get(id);
@@ -3578,11 +3485,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				held.lastReadMs = held.facts.gameObservation?.()?.observedAtMs ?? null;
 				launch(id, held, market, undefined, new Map());
 				noteRestore(id, "adopted", launchReason(held));
-				const inherited = witnesses.get(id);
-				if (inherited && priorVersion(inherited)) {
-					// bug.5299: the record now names the planner running the game, so a
-					// later restart on this build restores it like any other.
-					const { plannerDigest: _prior, ...entry } = inherited;
+				const restored = witnesses.get(id);
+				if (restored) {
+					// The record now names the revision, config and planner running the
+					// game, so a later restart restores it like any other.
+					const { plannerDigest: _prior, ...entry } = restored;
 					witnesses.set(id, entry);
 					if (live()) void journal?.record({ ...entry, phase: "active" });
 				}
@@ -3614,131 +3521,106 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		for (const e of entries)
 			if (e.phase !== "armed") spent.set(e.conditionId, e.expiresAtMs);
 		const riskRead = riskAllowsAdmission();
-		const pending = entries.values();
-		let next = pending.next();
-		// bug.5299: inherited records hold feeds too, so they share the
-		// observation bound with prepared ones.
-		let inherited = 0;
-		// Refill slots released by rejected records from the same bounded
-		// page. All batches share the original deadline and risk read.
-		do {
-			const refreshes: Promise<void>[] = [];
-			while (
-				!next.done &&
-				prepared.size + inherited < deps.lane.config.observationSlots
-			) {
-				const e = next.value;
-				next = pending.next();
-				const id = e.conditionId;
-				if (
-					e.revision !== deps.entryJournal?.revision() ||
-					!e.armedAtMs ||
-					e.expiresAtMs <= now() ||
-					(e.phase !== "armed" && e.phase !== "active") ||
-					(e.phase === "active" && !e.enteredAtMs)
-				)
-					continue;
-				const assignment = marketMakerAssignment(
-					deps.lane,
-					id,
-					e.tokens,
-					e.requiresLivePeriod,
-				);
-				const facts = deps.createFeed(assignment);
-				const candidate = {
-					...e,
-					assignment,
-					facts,
-					ready: true,
-					unsubscribe: () => {},
-					lastReadMs: null,
-					lastSequence: null,
-					unseenPregame: e.phase === "armed",
-				};
-				witnesses.set(id, e);
-				// bug.5299: an active record from an older planner version is
-				// inherited, never adopted with its orders. It skips `staged`, so the
-				// account sweep retains none of its orders and cancels them; it is
-				// launched with an empty retained map once verified.
-				if (priorVersion(e)) {
-					inherited++;
-					deferred.set(id, candidate);
-					noteRestore(id, "deferred", "planner_changed");
-					log.info(
-						{
-							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-							phase: "entry_recovery_deferred",
-							build_sha: deps.entryJournal?.buildSha,
-							condition_id: id,
-							reason: "planner_changed",
-							prior_planner_digest: e.plannerDigest,
-						},
-						"maker deferred a prior active record written by an older planner version",
-					);
-					refreshes.push(facts.refresh());
-					continue;
-				}
-				prepared.set(id, candidate);
-				if (e.phase === "active") staged.set(id, new Map());
-				// Capture each opening before a later poll can replace it while
-				// another feed is still warming. Active games have no first batch.
-				else subscribe(id, candidate);
-				refreshes.push(
-					facts.refresh().then(() => {
-						if (e.phase === "armed") observe(id);
-					}),
-				);
-			}
-			const [risk] = await Promise.all([
-				riskRead,
-				Promise.allSettled(refreshes),
-			]);
-			riskClear = risk;
-			// The WS subscription and Gamma poll start independently.
-			for (
-				let i = 0;
-				i < 30 &&
-				monotonicNow() < recoveryDeadline &&
-				live() &&
-				[...prepared.values()].some((c) =>
-					factsReadinessFailure(
-						c.assignment,
-						c.facts,
-						now(),
-					)?.reason.startsWith("book_"),
-				);
-				i++
+		// Active records hold feeds too, so they share the observation bound with
+		// prepared ones.
+		let restored = 0;
+		const refreshes: Promise<void>[] = [];
+		const left: MakerEntry[] = [];
+		for (const e of entries) {
+			const id = e.conditionId;
+			if (
+				!e.armedAtMs ||
+				e.expiresAtMs <= now() ||
+				(e.phase !== "armed" && e.phase !== "active") ||
+				(e.phase === "active" && !e.enteredAtMs)
 			)
-				await new Promise((resolve) => globalThis.setTimeout(resolve, 100));
-			if (!live()) return;
-			recoveryMarkets();
-		} while (
-			!next.done &&
-			riskClear &&
+				continue;
+			if (prepared.size + restored >= deps.lane.config.observationSlots) {
+				left.push(e);
+				continue;
+			}
+			const assignment = marketMakerAssignment(
+				deps.lane,
+				id,
+				e.tokens,
+				e.requiresLivePeriod,
+			);
+			const facts = deps.createFeed(assignment);
+			const candidate = {
+				...e,
+				assignment,
+				facts,
+				ready: true,
+				unsubscribe: () => {},
+				lastReadMs: null,
+				lastSequence: null,
+				unseenPregame: e.phase === "armed",
+			};
+			witnesses.set(id, e);
+			// One path: an active record is never adopted with its orders. It is
+			// deferred, so the account sweep retains none of its orders and cancels
+			// them, and adoptDeferred launches it with an empty retained map.
+			if (e.phase === "active") {
+				restored++;
+				deferred.set(id, candidate);
+				noteRestore(id, "deferred", "restored");
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "entry_recovery_deferred",
+						build_sha: deps.entryJournal?.buildSha,
+						condition_id: id,
+						reason: "restored",
+					},
+					"maker deferred a prior active record until it can be verified",
+				);
+				refreshes.push(facts.refresh());
+				continue;
+			}
+			prepared.set(id, candidate);
+			// Capture each opening before a later poll can replace it while
+			// another feed is still warming.
+			subscribe(id, candidate);
+			refreshes.push(
+				facts.refresh().then(() => {
+					observe(id);
+				}),
+			);
+		}
+		const [risk] = await Promise.all([riskRead, Promise.allSettled(refreshes)]);
+		riskClear = risk;
+		// The WS subscription and Gamma poll start independently.
+		for (
+			let i = 0;
+			i < 30 &&
 			monotonicNow() < recoveryDeadline &&
-			prepared.size + inherited < deps.lane.config.observationSlots
-		);
-		// bug.5299: an inherited record left unread past the bound is named, so
-		// every game not adopted has a reason.
-		const leftReason =
-			prepared.size + inherited >= deps.lane.config.observationSlots
-				? "observation_slots"
-				: "restore_ended";
-		for (let r = next; !r.done; r = pending.next()) {
-			if (!priorVersion(r.value)) continue;
-			noteRestore(r.value.conditionId, "dropped", leftReason);
+			live() &&
+			[...prepared.values(), ...deferred.values()].some((c) =>
+				factsReadinessFailure(c.assignment, c.facts, now())?.reason.startsWith(
+					"book_",
+				),
+			);
+			i++
+		)
+			await new Promise((resolve) => globalThis.setTimeout(resolve, 100));
+		if (!live()) return;
+		// An active record left unread past the bound is named, so every game not
+		// adopted has a reason.
+		for (const e of left) {
+			if (e.phase !== "active") continue;
+			noteRestore(e.conditionId, "dropped", "observation_slots");
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 					phase: "entry_recovery_dropped",
 					build_sha: deps.entryJournal?.buildSha,
-					condition_id: r.value.conditionId,
-					reason: leftReason,
+					condition_id: e.conditionId,
+					reason: "observation_slots",
 				},
-				"maker could not read an inherited active record within the observation bound",
+				"maker could not read an active record within the observation bound",
 			);
 		}
-		for (const id of prepared.keys()) if (!staged.has(id)) observe(id, true);
+		for (const id of prepared.keys()) observe(id, true);
 		emitSlateSnapshot(now());
 		log.info(
 			{
@@ -3746,8 +3628,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				phase: "entry_recovery",
 				build_sha: deps.entryJournal?.buildSha,
 				active_records: entries.filter((e) => e.phase === "active").length,
-				prior_version: entries.filter(priorVersion).length,
-				eligible: [...staged.keys()],
 				deferred: [...deferred.keys()],
 				loaded: entries.length,
 				...riskStatusFields(),
@@ -3766,8 +3646,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				phase: "entry_recovery",
 				build_sha: deps.entryJournal.buildSha,
 				active_records: 0,
-				prior_version: 0,
-				eligible: [],
 				deferred: [],
 				loaded: 0,
 			},
@@ -3779,10 +3657,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		get recoveryReady() {
 			return recoveryReady;
 		},
-		// bug.5268: while a suspension's restore is still reading, the account
-		// sweep sees the kept records as they are. Judging them now would decline
-		// (and spend) active games before their first game read has landed.
-		recoveryMarkets: () => (suspendRestoring ? staged : recoveryMarkets()),
+		// The restored records loaded so far, each with no retained order: the
+		// account sweep still reads the venue for these markets, and cancels every
+		// owned order it can identify.
+		recoveryMarkets: () =>
+			new Map<string, RetainedOrders>(
+				[...deferred.keys()].map((id) => [id, new Map()]),
+			),
 		async setExecution(enabled: boolean) {
 			executionEnabled = enabled;
 			riskEpoch++;
@@ -3814,45 +3695,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (!live()) return;
 				if (enabled) riskClear = await riskAllowsAdmission();
 				if (!live()) return;
-				if (
-					enabled &&
-					(!deps.captureExecution?.() ||
-						[...staged.keys()].some((id) => !verified(id)))
-				)
-					throw new Error("maker_recovery_stale");
 				restoring = false;
-				try {
-					for (const [id, ids] of staged) {
-						const c = prepared.get(id);
-						if (!c) continue;
-						if (!enabled) {
-							noteRestore(id, "dropped", "restore_control_off");
-							revoke(id, "spent", "restore_control_off");
-							discard(id, "restore_control_off");
-							continue;
-						}
-						const read = c.facts.gameObservation?.();
-						prepared.delete(id);
-						c.lastReadMs = read?.observedAtMs ?? null;
-						launch(id, c, read?.market, undefined, ids);
-					}
-					for (const id of prepared.keys()) {
-						if (
-							!enabled ||
-							witnesses.get(id)?.revision !== deps.entryJournal?.revision()
-						) {
-							discard(
-								id,
-								!enabled ? "restore_control_off" : "restore_revision_mismatch",
-							);
-							continue;
-						}
-						observe(id, true);
-					}
-				} finally {
-					staged.clear();
-					void tick(enabled);
+				for (const id of [...prepared.keys()]) {
+					if (enabled) observe(id, true);
+					else discard(id, "restore_control_off");
 				}
+				void tick(enabled);
 			}
 
 			if (!enabled) {
@@ -3955,17 +3803,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				deferred.clear();
 				deferredOverChecks.clear();
 				witnesses.clear();
-				staged.clear();
 				emitSlateSnapshot(now());
 				// The records are kept even when a cancel failed; the next enable
 				// restores them and the retry sweep applies the boot rule.
 				recoveryDeadline = monotonicNow() + RECOVERY_WAIT_MS;
-				if (live()) {
-					suspendRestoring = true;
-					recoveryReady = restore(entries).finally(() => {
-						suspendRestoring = false;
-					});
-				}
+				if (live()) recoveryReady = restore(entries);
 				// Not awaited: the next enable awaits it, and a hung read must not
 				// hold the account's stop slot.
 				recoveryReady.catch(() => {});
@@ -3973,11 +3815,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			if (failed?.status === "rejected") throw failed.reason;
 		},
 		async abortEnable() {
-			// A restoring lane keeps every staged and prepared record: nothing is
+			// A restoring lane keeps every deferred and prepared record: nothing is
 			// revoked or spent. The control runtime's retry runs the account sweep
-			// again, whose recoveryMarkets() applies the boot rule (defer on an
-			// unreadable risk, decline for a real reason, cancel what it does not
-			// retain), then enables again (bug.5280). The failure count is kept, so
+			// again, which cancels every identified owned order, then enables again
+			// (bug.5280). The failure count is kept, so
 			// the 10-read bound counts across retries.
 			if (!restoring) return this.setExecution(false);
 			executionEnabled = false;
@@ -3989,7 +3830,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 					phase: "enable_aborted",
 					build_sha: deps.entryJournal?.buildSha,
-					staged: [...staged.keys()],
 					deferred: [...deferred.keys()],
 				},
 				"maker enable failed; restored records kept for the next enable",
