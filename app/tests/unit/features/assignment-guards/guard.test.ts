@@ -92,9 +92,10 @@ describe("assignment guard (story.5046)", () => {
 		});
 	});
 
-	it("halts after three failed reads, and a reset (execution off) starts the count over", () => {
+	it("retries nine failed reads, gives up on the tenth, and a reset (execution off) starts the count over (bug.5263)", () => {
 		const guard = createAssignmentRiskGuard({ limits: LIMITS });
 		const fail = () => guard.readFailed(new TypeError("down"), ctx());
+		expect(GUARD_UNREADABLE_HALT_AFTER).toBe(10);
 		for (let i = 1; i < GUARD_UNREADABLE_HALT_AFTER; i++) {
 			expect(fail()).toEqual({
 				kind: "refuse",
@@ -102,9 +103,38 @@ describe("assignment guard (story.5046)", () => {
 			});
 		}
 		guard.resetFailures();
-		expect(fail()).toEqual({ kind: "refuse", stopReason: "risk_read_failed" });
-		expect(fail()).toEqual({ kind: "refuse", stopReason: "risk_read_failed" });
-		expect(fail()).toMatchObject({ kind: "halt", reason: "risk_unreadable" });
+		for (let i = 1; i < GUARD_UNREADABLE_HALT_AFTER; i++) {
+			expect(fail()).toEqual({
+				kind: "refuse",
+				stopReason: "risk_read_failed",
+			});
+		}
+		expect(fail()).toMatchObject({
+			kind: "halt",
+			reason: "risk_unreadable",
+			consecutiveFailures: GUARD_UNREADABLE_HALT_AFTER,
+		});
+	});
+
+	it("logs one line per failed read, each with its count, and a good reading resets the count (bug.5263)", () => {
+		const guard = createAssignmentRiskGuard({ limits: LIMITS });
+		const lines: Record<string, unknown>[] = [];
+		const c = {
+			...ctx(),
+			log: {
+				...ctx().log,
+				warn: (f: Record<string, unknown>) => lines.push(f),
+			},
+		} as ReturnType<typeof ctx>;
+		for (let i = 0; i < 3; i++) guard.readFailed(new TypeError("down"), c);
+		expect(lines.map((l) => l.consecutive_failures)).toEqual([1, 2, 3]);
+		expect(lines[2]).toMatchObject({
+			phase: "risk_read_failed",
+			halt_after: GUARD_UNREADABLE_HALT_AFTER,
+		});
+		guard.readingArrived(reading({}), ctx());
+		guard.readFailed(new TypeError("down"), c);
+		expect(lines.at(-1)?.consecutive_failures).toBe(1);
 	});
 
 	it("gives a new slot zero capacity without a reading, and its share of headroom with one", () => {

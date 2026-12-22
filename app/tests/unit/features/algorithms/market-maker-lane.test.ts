@@ -28,6 +28,7 @@ import {
 	type MarketMakerTokenMetadata,
 } from "@/features/algorithms/market-maker";
 import {
+	buildMarketMakerSlateSnapshot,
 	chooseMarketMakerSlotYield,
 	classifyObservationCondition,
 	createMarketMakerDecider,
@@ -48,7 +49,6 @@ import {
 	type MarketMakerBookUpdate,
 	type MarketMakerGameMarket,
 	type MarketMakerSessionHoldings,
-	buildMarketMakerSlateSnapshot,
 	marketMakerAssignment,
 	marketMakerSlateSize,
 	planMarketMakerSlate,
@@ -1655,9 +1655,9 @@ describe("market-maker slate (task.1791071066)", () => {
 			expect(h.lane.recoveryMarkets().has(conditionId)).toBe(fresh);
 			await h.prepare();
 			expect(h.started).toEqual(fresh ? [conditionId] : []);
-			expect(
-				h.phase("entry_recovery_rejected").map((l) => l.reason),
-			).toEqual(fresh ? [] : ["market_not_verified"]);
+			expect(h.phase("entry_recovery_rejected").map((l) => l.reason)).toEqual(
+				fresh ? [] : ["market_not_verified"],
+			);
 			await h.lane.stop("handover");
 		},
 	);
@@ -2712,7 +2712,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop();
 		});
 
-		it("admits nothing on a failed reading and halts after three in a row", async () => {
+		it("admits nothing on a failed reading, keeps running sessions, and halts on the tenth in a row (bug.5263)", async () => {
 			const r = riskState();
 			const h = slateLane({
 				maxMarkets: 10,
@@ -2723,23 +2723,43 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.begin();
 			expect(h.started).toEqual(ids.slice(0, 3));
 			r.fails.value = true;
-			await h.run();
-			await h.run();
+			for (let i = 0; i < 9; i++) await h.run();
 			expect(h.stopped).toEqual([]);
-			expect(h.phase("risk_read_failed")).toEqual([
-				expect.objectContaining({
-					reason: "TypeError",
-					consecutive_failures: 1,
-				}),
-			]);
+			expect(h.phase("risk_stop")).toEqual([]);
+			expect(
+				h.phase("risk_read_failed").map((l) => l.consecutive_failures),
+			).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
 			await h.run();
 			expect(h.stopped).toEqual(ids.slice(0, 3));
 			expect(h.phase("risk_stop")).toEqual([
-				expect.objectContaining({ reason: "risk_unreadable" }),
+				expect.objectContaining({
+					reason: "risk_unreadable",
+					consecutive_failures: 10,
+				}),
 			]);
 			r.fails.value = false;
 			await h.run();
 			expect(h.started).toHaveLength(3);
+			await h.lane.stop();
+		});
+
+		it("a good reading between failures resets the count: nine, one good, nine more never halt (bug.5263)", async () => {
+			const r = riskState();
+			const h = slateLane({
+				maxMarkets: 10,
+				live: games.slice(0, 2),
+				risk: LIMITS,
+				readRisk: r.readRisk,
+			});
+			await h.begin();
+			r.fails.value = true;
+			for (let i = 0; i < 9; i++) await h.run();
+			r.fails.value = false;
+			await h.run();
+			r.fails.value = true;
+			for (let i = 0; i < 9; i++) await h.run();
+			expect(h.stopped).toEqual([]);
+			expect(h.phase("risk_stop")).toEqual([]);
 			await h.lane.stop();
 		});
 

@@ -2548,6 +2548,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		active: AssignmentRiskGuard,
 		reason: AssignmentHaltReason,
 		reading: AssignmentRiskReading | null,
+		consecutiveFailures?: number,
 	): Promise<void> {
 		riskClear = false;
 		const changed = active.recordHalt(reason, reading);
@@ -2572,6 +2573,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					total_loss_usd: reading?.totalLossUsd ?? null,
 					open_cost_usd: reading?.openCostUsd ?? null,
 					unmarked_shares: reading?.unmarkedShares ?? null,
+					...(consecutiveFailures === undefined
+						? {}
+						: { consecutive_failures: consecutiveFailures }),
 					...active.limitLogFields(),
 					stopped_markets: running.map(([conditionId]) => conditionId),
 					stop_failures: results.filter((r) => r.status === "rejected").length,
@@ -2616,7 +2620,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const verdict = guard.readFailed(error, ctx());
 			if (verdict.stopReason !== undefined) riskStopReason = verdict.stopReason;
 			if (verdict.kind === "halt") {
-				await haltAll(guard, verdict.reason, verdict.reading);
+				await haltAll(
+					guard,
+					verdict.reason,
+					verdict.reading,
+					verdict.consecutiveFailures,
+				);
 			}
 			return false;
 		}

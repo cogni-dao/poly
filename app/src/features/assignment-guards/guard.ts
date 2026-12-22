@@ -37,12 +37,15 @@ import {
 	slotCapacityUsd,
 } from "./limits";
 
-/** Consecutive failed risk readings that halt the assignment. */
-export const GUARD_UNREADABLE_HALT_AFTER = 3;
+/**
+ * Consecutive failed risk readings that halt the assignment. Failures before
+ * it are retries: nothing new is admitted and running sessions keep quoting
+ * (bug.5263). The count is the recorded give-up point, same on every environment.
+ */
+export const GUARD_UNREADABLE_HALT_AFTER = 10;
 /** Risk polling and reading logs are bounded to 60 s so concurrent slots cannot drift. */
 export const GUARD_POLL_EVERY_MS = 60_000;
 const READING_LOG_EVERY_MS = GUARD_POLL_EVERY_MS;
-const FAILED_LOG_EVERY_MS = 60_000;
 
 /** Why an assignment halted: a reached limit, or risk it could not read. */
 export type AssignmentHaltReason = AssignmentRiskStopReason | "risk_unreadable";
@@ -130,8 +133,6 @@ export function createAssignmentRiskGuard(
 	let latestReading: AssignmentRiskReading | null = null;
 	/** Consecutive failed risk readings. */
 	let failures = 0;
-	/** When a failed risk reading last got its line. */
-	const failedAtMs = new Map<string, number>();
 	/** When the risk reading and the pre-start refusal last got their lines. */
 	const loggedAtMs = new Map<string, number>();
 
@@ -196,27 +197,26 @@ export function createAssignmentRiskGuard(
 					reason: "risk_unreadable",
 					reading: null,
 					stopReason: "risk_unreadable",
+					consecutiveFailures: failures,
 				};
 			}
-			if (!throttled(failedAtMs, "risk", FAILED_LOG_EVERY_MS, ctx.nowMs)) {
-				ctx.log.warn(
-					{
-						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-						phase: "risk_read_failed",
-						reason: errorName(error),
-						consecutive_failures: failures,
-						halt_after: GUARD_UNREADABLE_HALT_AFTER,
-						active_markets: ctx.activeMarkets,
-					},
-					"market-maker risk reading failed; admitting no market this interval",
-				);
-			}
+			// One line per failure, so the give-up count is countable (bug.5263).
+			ctx.log.warn(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "risk_read_failed",
+					reason: errorName(error),
+					consecutive_failures: failures,
+					halt_after: GUARD_UNREADABLE_HALT_AFTER,
+					active_markets: ctx.activeMarkets,
+				},
+				"market-maker risk reading failed; admitting no market this interval",
+			);
 			return { kind: "refuse", stopReason: "risk_read_failed" };
 		},
 		readingArrived(reading, ctx) {
 			latestReading = reading;
 			failures = 0;
-			failedAtMs.clear();
 			if (!ctx.live) return { kind: "refuse" };
 			if (!throttled(loggedAtMs, "reading", READING_LOG_EVERY_MS, ctx.nowMs)) {
 				ctx.log.info(
