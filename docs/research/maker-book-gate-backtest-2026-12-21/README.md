@@ -1,6 +1,6 @@
 # Book-state planner rules for maker fill quality: backtest (2026-12-21)
 
-**No candidate passed. I tested four one-rule planner changes that read the book: queue imbalance, a falling mid, a thin best bid, and rounding the bid toward the touch. Three could be read on the games they were not fitted on, and each leaves the maker's simulated fills at −1.7 to −4.5 c a share at 5 minutes, against production's −3.25 c. The fourth, the thin-touch gate, keeps too few fills and does better on neither half. No paper arm is asked for on this evidence.**
+**No candidate passed. Four one-rule planner changes that read the book were read on the TEST games: queue imbalance, a falling mid, a thin best bid, and rounding the bid toward the touch. K4 has no clean holdout. All four leave the maker's simulated fills at −1.9 to −4.5 c a share at 5 minutes, against production's −3.25 c. K1, the queue-imbalance gate, comes closest and is still below 0. No paper arm is asked for on this evidence.**
 
 Work item: [task.1791071222](https://poly.cognidao.org/work/items/task.1791071222). Strategy row: [poly-strategy-index](https://poly.cognidao.org/knowledge/poly-strategy-index) row 1, through [maker-experiment-board](https://poly.cognidao.org/knowledge/maker-experiment-board). Component: algorithm only ([poly-algorithm-principles-expert](https://poly.cognidao.org/knowledge/poly-algorithm-principles-expert) ONE_HOME).
 
@@ -62,6 +62,7 @@ Primary results are in `results-b1-dedupe.txt` and `results-k4-dedupe.txt`. The 
 - The fill model is queue-behind: our order never moves the book, and a cancel never moves us up. The rules ignore inventory, pause and pair constraints. The bid uses the latest mid, not the 5 s median.
 - The K2 median is taken over book-change snapshots, not weighted by time. `backtest.ts` uses the planner's `bookHistory` instead.
 - The first read after a `gap` can use a snapshot from before the gap.
+- Dedupe runs before the gates: when a gate withholds the first print in a 5 s window, the later prints in that window are already gone, which slightly understates gated n.
 - The planner-level replay has no power. The fill-opportunity read models a bid, not the planner.
 
 ## Reproduce

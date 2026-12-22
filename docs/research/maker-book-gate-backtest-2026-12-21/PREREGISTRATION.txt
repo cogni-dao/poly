@@ -63,3 +63,6 @@ keep one fill per leg per 5 s (the planner cycle): results-b1-dedupe.txt, result
 reproduces the first read (results-b1.txt, results-k4.txt). The B-series reads production config P only; the
 regime-U wording above applies to the planner-level run. The pass rule is unchanged. FIT picks under dedupe:
 K1 0.5 (-5.18), K2 0.5 tick (-4.60), K3 50 (keeps 31%; -5.75).
+The dedupe was applied after TEST had been read. It moved K1 from worst on TEST (-7.89 against -5.31) to best
+(-1.94 against -3.25). The FIT picks above were re-derived on FIT after the change: K1 and K2 are unchanged, and K3 is
+now picked at S=50.
