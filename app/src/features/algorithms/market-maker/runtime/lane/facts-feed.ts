@@ -837,7 +837,12 @@ export function createMarketMakerFactsFeed(
 				void refreshGame();
 				const firedAtMs = deps.wallNow();
 				nextPollAtMs += gameRefreshMs;
-				if (nextPollAtMs <= firedAtMs) {
+				// Behind the clock (a stall of a period or more) or more than a period
+				// ahead of it (the wall clock stepped back): re-snap onto the phase.
+				if (
+					nextPollAtMs <= firedAtMs ||
+					nextPollAtMs - firedAtMs > gameRefreshMs
+				) {
 					nextPollAtMs = nextPollInstantAfter(firedAtMs);
 				}
 				armGamePoll();

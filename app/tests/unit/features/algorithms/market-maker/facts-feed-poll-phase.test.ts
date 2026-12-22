@@ -166,11 +166,13 @@ describe("facts feed game poll phase", () => {
 			const armedFor = (h.timeouts[i + 1]?.ms ?? 0) + (instants[i] ?? 0);
 			expect((((armedFor - phase) % 10_000) + 10_000) % 10_000).toBe(0);
 		}
-		// The 12 s stall skipped a whole period: one read, not a replay.
+		// The 12 s stall skipped a whole period: one read per fire, not a replay.
+		expect(h.reads()).toBe(stalls.length);
+		expect(h.timeouts[4]?.ms).toBeGreaterThan(0);
 		expect(h.timeouts[4]?.ms).toBeLessThanOrEqual(10_000);
 	});
 
-	it("two feeds created in one instant keep different phases after one stalls past both", async () => {
+	it("after a stall past two periods the next read is back on the phase", async () => {
 		const a = feedWith(2_000_000);
 		const b = feedWith(2_000_000);
 		const pa = a.timeouts[0]?.ms ?? 0;
@@ -210,5 +212,24 @@ describe("facts feed game poll phase", () => {
 		await Promise.resolve();
 		h.feed.stop();
 		expect(h.timeouts[1]?.cleared).toBe(true);
+	});
+
+	it("a wall clock that steps back more than a period re-snaps onto the phase", async () => {
+		const h = feedWith(1_000_000);
+		const phase = gamePollPhaseMs(
+			h.assignment.billingAccountId,
+			h.assignment.conditionId,
+			10_000,
+		);
+		h.clock.now += h.timeouts[0]?.ms ?? 0;
+		h.clock.now -= 30_000; // NTP step back before the callback runs
+		h.timeouts[0]?.fn();
+		await Promise.resolve();
+		const delay = h.timeouts[1]?.ms ?? 0;
+		expect(delay).toBeGreaterThan(0);
+		expect(delay).toBeLessThanOrEqual(10_000);
+		expect((((h.clock.now + delay - phase) % 10_000) + 10_000) % 10_000).toBe(
+			0,
+		);
 	});
 });
