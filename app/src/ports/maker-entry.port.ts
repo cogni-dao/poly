@@ -16,6 +16,11 @@ export interface MakerEntry {
 	readonly armedAtMs: number;
 	readonly enteredAtMs: number | null;
 	readonly expiresAtMs: number;
+	/**
+	 * bug.5299: the planner digest the record was last written under, read back at
+	 * boot. Absent means the current digest. Only an active record may differ.
+	 */
+	readonly plannerDigest?: string;
 }
 
 export interface MakerEntryScope {

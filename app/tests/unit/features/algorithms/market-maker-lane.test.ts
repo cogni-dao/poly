@@ -1172,6 +1172,9 @@ describe("market-maker slate (task.1791071066)", () => {
 			jobStopped: false,
 			gameGapLimitMs: 20_000,
 			captureNull: false,
+			/** bug.5292: the CLOB metadata flag, and a metadata read that fails. */
+			accepting: true,
+			noMetadata: false,
 		};
 		const tokens = [
 			{ tokenId: TOKEN_A, outcome: "A" },
@@ -1337,11 +1340,14 @@ describe("market-maker slate (task.1791071066)", () => {
 											observedAtMs:
 												scenario.bookAt.get(token.tokenId) ?? nowRef.ms,
 										},
-							metadata: {
-								...RULES,
-								observedAtMs:
-									scenario.metadataAt.get(token.tokenId) ?? nowRef.ms,
-							},
+							metadata: scenario.noMetadata
+								? undefined
+								: {
+										...RULES,
+										acceptingOrders: scenario.accepting,
+										observedAtMs:
+											scenario.metadataAt.get(token.tokenId) ?? nowRef.ms,
+									},
 						})),
 						game: {
 							startedAtMs: SLATE_NOW + 120_000,
@@ -1467,6 +1473,195 @@ describe("market-maker slate (task.1791071066)", () => {
 			feedsCreated: () => feedsCreated,
 		};
 	}
+
+	// bug.5292 / bug.5305 (market-maker-entry-policy, "One rule for a game in play
+	// after a restart"): restore is keep's rule, and a full slate holds a record.
+	describe("restore uses keep's rule (bug.5292, bug.5305)", () => {
+		const record = (conditionId: string, i = 0): MakerEntry => ({
+			conditionId,
+			revision: 1,
+			phase: "active",
+			eventId: `event-${conditionId}`,
+			eventSlug: `soccer-team${i}-other${i}-2026-12-11`,
+			sport: "soccer",
+			requiresLivePeriod: true,
+			startMs: SLATE_NOW + 120000,
+			endMs: SLATE_NOW + 7200000,
+			tokens: [
+				{ tokenId: TOKEN_A, outcome: "A" },
+				{ tokenId: TOKEN_B, outcome: "B" },
+			],
+			armedAtMs: SLATE_NOW - 10000,
+			enteredAtMs: SLATE_NOW - 1000 - i,
+			expiresAtMs: SLATE_NOW + 7200000,
+		});
+		const restoreRow = (h: ReturnType<typeof slateLane>, id: string) =>
+			h.slateSnapshots.at(-1)?.restore?.find((row) => row.conditionId === id);
+
+		it("restores a Crint-shaped game: no ended value, no period, a past start, CLOB accepting", async () => {
+			const id = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: record(id),
+			});
+			const c = required(h.candidates[0]);
+			c.state = {
+				...c.state,
+				ended: undefined,
+				period: null,
+				startedAt: new Date(SLATE_NOW - 3_600_000).toISOString(),
+			} as unknown as typeof c.state;
+			await h.lane.recoveryReady;
+			expect(h.lane.recoveryMarkets().has(id)).toBe(true);
+			await h.prepare();
+			expect(h.started).toEqual([id]);
+			expect(restoreRow(h, id)).toEqual(
+				expect.objectContaining({
+					outcome: "restored",
+					reason: "no_over_signal",
+				}),
+			);
+			await h.lane.stop("handover");
+		});
+
+		it("restores a game in a resumable DELAYED period and never spends it: the planner refuses game_over", async () => {
+			const id = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				livePeriod: "DELAYED",
+				restored: record(id),
+			});
+			await h.lane.recoveryReady;
+			expect(h.lane.recoveryMarkets().has(id)).toBe(true);
+			await h.prepare();
+			await h.run();
+			await h.run();
+			expect(h.started).toEqual([id]);
+			expect(h.phase("entry_recovery_dropped")).toEqual([]);
+			expect(h.phase("entry_recovery_rejected")).toEqual([]);
+			await h.lane.stop("handover");
+		});
+
+		it("defers an ended game at boot without failing the enable, then drops it over_signal on the second over tick", async () => {
+			const id = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: record(id),
+			});
+			h.ended.add(id);
+			await h.lane.recoveryReady;
+			expect(h.lane.recoveryMarkets().has(id)).toBe(false);
+			expect(h.phase("entry_recovery_rejected")).toEqual([]);
+			expect(h.phase("entry_recovery_deferred").map((l) => l.reason)).toEqual([
+				"over_signal",
+			]);
+			await expect(h.lane.setExecution(true)).resolves.not.toThrow();
+			for (let i = 0; i < 3; i++) await h.run();
+			expect(h.started).toEqual([]);
+			expect(h.phase("entry_recovery_dropped").map((l) => l.reason)).toEqual([
+				"over_signal",
+			]);
+			await h.lane.stop("handover");
+		});
+
+		it("holds a deferred record through one over tick (a flicker) and adopts it when the signal clears", async () => {
+			const id = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: record(id),
+			});
+			h.scenario.accepting = false;
+			await h.lane.recoveryReady;
+			expect(h.lane.recoveryMarkets().has(id)).toBe(false);
+			await h.lane.setExecution(true);
+			await h.run();
+			expect(h.phase("entry_recovery_dropped")).toEqual([]);
+			h.scenario.accepting = true;
+			await h.run();
+			expect(h.started).toEqual([id]);
+			expect(h.phase("entry_recovery_dropped")).toEqual([]);
+			expect(restoreRow(h, id)).toEqual(
+				expect.objectContaining({ outcome: "adopted", reason: "ended_false" }),
+			);
+			await h.lane.stop("handover");
+		});
+
+		it("drops a deferred record when CLOB acceptingOrders stays false for two ticks", async () => {
+			const id = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: record(id),
+			});
+			h.scenario.accepting = false;
+			await h.lane.recoveryReady;
+			await h.lane.setExecution(true);
+			for (let i = 0; i < 3; i++) await h.run();
+			expect(h.started).toEqual([]);
+			expect(h.phase("entry_recovery_dropped").map((l) => l.reason)).toEqual([
+				"over_signal",
+			]);
+			await h.lane.stop("handover");
+		});
+
+		it("keeps a record whose token metadata cannot be read deferred, never restored", async () => {
+			const id = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: record(id),
+			});
+			h.scenario.noMetadata = true;
+			await h.lane.recoveryReady;
+			expect(h.lane.recoveryMarkets().has(id)).toBe(false);
+			await h.lane.setExecution(true);
+			await h.run();
+			expect(h.started).toEqual([]);
+			expect(h.phase("entry_recovery_dropped")).toEqual([]);
+			await h.lane.stop("handover");
+		});
+
+		it("holds records above the slate at boot as slate_full, then adopts one on the tick a slot frees", async () => {
+			const live = games.slice(0, 2);
+			const [a, b] = live.map((g) => g.conditionId) as [string, string];
+			const h = slateLane({
+				maxMarkets: 1,
+				observationSlots: 2,
+				live,
+				startLive: true,
+				restored: [record(a, 0), record(b, 1)],
+			});
+			await h.lane.recoveryReady;
+			expect([...h.lane.recoveryMarkets().keys()]).toEqual([a]);
+			expect(h.phase("entry_recovery_rejected")).toEqual([]);
+			await h.prepare();
+			expect(h.started).toEqual([a]);
+			await h.run();
+			expect(restoreRow(h, b)).toEqual(
+				expect.objectContaining({ outcome: "deferred", reason: "slate_full" }),
+			);
+			// A's game ends: its session stops after keep's two over ticks and frees
+			// the slot; B is adopted on that tick, before fill() admits a newcomer.
+			h.ended.add(a);
+			for (let i = 0; i < 4; i++) await h.run();
+			expect(h.started).toEqual([a, b]);
+			expect(h.phase("entry_recovery_dropped")).toEqual([]);
+			expect(restoreRow(h, b)).toEqual(
+				expect.objectContaining({ outcome: "adopted" }),
+			);
+			await h.lane.stop("handover");
+		});
+	});
 
 	it.each([
 		"null poll",
@@ -1718,12 +1913,13 @@ describe("market-maker slate (task.1791071066)", () => {
 			});
 			await h.lane.recoveryReady;
 			expect(h.started).toEqual([]);
-			expect(h.lane.recoveryMarkets().has(conditionId)).toBe(
-				phase === "active",
-			);
+			// bug.5292: restore is keep's rule. Event ID and slug are labels a running
+			// session never checks, so a changed event no longer holds an active game.
+			const restores = phase === "active" || phase === "wrong event";
+			expect(h.lane.recoveryMarkets().has(conditionId)).toBe(restores);
 			await h.prepare();
 			// A restored armed game first read live missed its transition: cold refusal.
-			expect(h.started).toEqual(phase === "active" ? [conditionId] : []);
+			expect(h.started).toEqual(restores ? [conditionId] : []);
 			expect(h.fences).toHaveLength(0);
 			await h.lane.stop("handover");
 		},
@@ -1773,7 +1969,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			// bug.5288: a record that cannot be verified yet is deferred, not spent.
 			expect(h.phase("entry_recovery_rejected")).toEqual([]);
 			expect(h.phase("entry_recovery_deferred").map((l) => l.reason)).toEqual(
-				fresh ? [] : ["market_unverified"],
+				fresh ? [] : ["game_read_unavailable"],
 			);
 			await h.lane.stop("handover");
 		},
@@ -1888,9 +2084,10 @@ describe("market-maker slate (task.1791071066)", () => {
 		const restored = live.map(
 			({ conditionId }, i): MakerEntry => ({
 				conditionId,
-				revision: 1,
+				// bug.5292: a changed revision still declines (event ID no longer does).
+				revision: i === 0 ? 0 : 1,
 				phase: "active",
-				eventId: i === 0 ? "stale" : `event-${conditionId}`,
+				eventId: `event-${conditionId}`,
 				eventSlug: `soccer-team${i}-other${i}-2026-12-11`,
 				sport: "soccer",
 				requiresLivePeriod: true,
@@ -3374,6 +3571,147 @@ describe("market-maker slate (task.1791071066)", () => {
 				await h.lane.stop("handover");
 			});
 
+			// bug.5299: a release that changes the planner digest inherits live games.
+			describe("an active record from an older planner version (bug.5299)", () => {
+				const inheritLane = (plannerDigest: string) => {
+					const writes: MakerEntry[] = [];
+					const h = slateLane({
+						maxMarkets: 1,
+						live: games.slice(0, 1),
+						startLive: true,
+						risk: LIMITS,
+						readRisk: riskState().readRisk,
+						restored: { ...activeRecord(), plannerDigest },
+						journal: {
+							write: (async (entry: MakerEntry) => {
+								writes.push(entry);
+								return "written" as const;
+							}) as WriteMakerEntry,
+							controlFresh: { value: true },
+						},
+					});
+					return { h, writes };
+				};
+
+				it("defers it as planner_changed outside the sweep, launches it with no retained orders, and re-stamps it active", async () => {
+					const { h, writes } = inheritLane("older-planner");
+					const id = required(games[0]).conditionId;
+					await h.lane.recoveryReady;
+					// Never staged: the account sweep retains none of its orders.
+					expect(h.lane.recoveryMarkets().has(id)).toBe(false);
+					expect(h.phase("entry_recovery_deferred")).toEqual([
+						expect.objectContaining({
+							condition_id: id,
+							reason: "planner_changed",
+							prior_planner_digest: "older-planner",
+						}),
+					]);
+					expect(h.phase("entry_recovery")).toEqual([
+						expect.objectContaining({
+							active_records: 1,
+							prior_version: 1,
+							eligible: [],
+							deferred: [id],
+						}),
+					]);
+					await h.lane.setExecution(true);
+					await h.run();
+					expect(h.started).toEqual([id]);
+					expect(h.phase("entry_recovery_adopted_late")).toHaveLength(1);
+					expect(h.phase("entry_restored")).toEqual([
+						expect.objectContaining({
+							condition_id: id,
+							retained_order_ids: [],
+						}),
+					]);
+					const active = writes.filter((w) => w.phase === "active");
+					expect(active).toEqual([
+						expect.objectContaining({
+							conditionId: id,
+							armedAtMs: SLATE_NOW - 10000,
+							enteredAtMs: SLATE_NOW - 1000,
+						}),
+					]);
+					expect(active[0]).not.toHaveProperty("plannerDigest");
+					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+					await h.run();
+					expect(h.started).toEqual([id]);
+					await h.lane.stop("handover");
+				});
+
+				it("restores a record at the current digest through the staged path, as before", async () => {
+					const { h, writes } = inheritLane("planner");
+					const id = required(games[0]).conditionId;
+					await h.lane.recoveryReady;
+					expect(h.lane.recoveryMarkets().has(id)).toBe(true);
+					expect(h.phase("entry_recovery_deferred")).toEqual([]);
+					expect(h.phase("entry_recovery")).toEqual([
+						expect.objectContaining({ prior_version: 0, eligible: [id] }),
+					]);
+					await h.lane.setExecution(true);
+					expect(h.started).toEqual([id]);
+					expect(writes.filter((w) => w.phase === "active")).toEqual([]);
+					await h.lane.stop("handover");
+				});
+
+				it("bounds inherited records by the observation slots", async () => {
+					const second = required(games[1]).conditionId;
+					const h = slateLane({
+						maxMarkets: 1,
+						observationSlots: 1,
+						live: games.slice(0, 2),
+						startLive: true,
+						risk: LIMITS,
+						readRisk: riskState().readRisk,
+						restored: [
+							{ ...activeRecord(), plannerDigest: "older-planner" },
+							{
+								...activeRecord(),
+								conditionId: second,
+								eventId: `event-${second}`,
+								plannerDigest: "older-planner",
+							},
+						],
+					});
+					await h.lane.recoveryReady;
+					expect(h.phase("entry_recovery_deferred")).toEqual([
+						expect.objectContaining({
+							condition_id: required(games[0]).conditionId,
+							reason: "planner_changed",
+						}),
+					]);
+					expect(h.phase("entry_recovery")).toEqual([
+						expect.objectContaining({ active_records: 2, prior_version: 2 }),
+					]);
+					expect(h.phase("entry_recovery_dropped")).toEqual([
+						expect.objectContaining({
+							condition_id: second,
+							reason: "observation_slots",
+						}),
+					]);
+					await h.lane.stop("handover");
+				});
+
+				it("logs the boot line when no record is offered", async () => {
+					const h = slateLane({
+						maxMarkets: 1,
+						live: games.slice(0, 1),
+						journal: {
+							write: (async () => "written" as const) as WriteMakerEntry,
+							controlFresh: { value: true },
+						},
+					});
+					expect(h.phase("entry_recovery")).toEqual([
+						expect.objectContaining({
+							active_records: 0,
+							prior_version: 0,
+							loaded: 0,
+						}),
+					]);
+					await h.lane.stop("handover");
+				});
+			});
+
 			// bug.5280: the boot read passed, the read taken at enable failed.
 			describe("a failed enable (bug.5280)", () => {
 				const bootWithJournal = (r: ReturnType<typeof riskState>) => {
@@ -3398,7 +3736,7 @@ describe("market-maker slate (task.1791071066)", () => {
 
 				// bug.5288: a restart with a game in play whose schedule moved or whose
 				// feed is cold must not spend it.
-				it("defers a restored active record whose game is not live at the boot sweep, and adopts it once the game reads live (bug.5288)", async () => {
+				it("restores an active record whose game is not live yet but shows no over signal: entry's live test is not a restore test (bug.5292)", async () => {
 					const r = riskState();
 					const writes: MakerEntry[] = [];
 					const h = slateLane({
@@ -3418,32 +3756,17 @@ describe("market-maker slate (task.1791071066)", () => {
 					});
 					const id = required(games[0]).conditionId;
 					await h.lane.recoveryReady;
-					// The sweep asks while the game reads not live (start moved).
-					expect(h.lane.recoveryMarkets().has(id)).toBe(false);
+					// The sweep asks while the game reads not live (start moved): keep's
+					// rule has no live test, so the record restores; the planner refuses
+					// pre_game until the start.
+					expect(h.lane.recoveryMarkets().has(id)).toBe(true);
 					expect(h.phase("entry_recovery_rejected")).toEqual([]);
-					expect(h.phase("entry_recovery_deferred")).toEqual([
-						expect.objectContaining({ condition_id: id }),
-					]);
-					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
-					expect(h.phase("entry_revoked")).toEqual([]);
+					expect(h.phase("entry_recovery_deferred")).toEqual([]);
 					await h.lane.setExecution(true);
 					await h.run();
-					expect(h.started).toEqual([]);
-					// The game reads live: the deferred record is judged again and launched.
-					// The account read carries the deferral where a lost log line cannot.
-					expect(h.slateSnapshots.at(-1)?.restore).toEqual([
-						expect.objectContaining({
-							conditionId: id,
-							outcome: "deferred",
-							reason: "market_unverified",
-						}),
-					]);
-					await h.transition();
-					await h.run();
 					expect(h.started).toEqual([id]);
-					expect(h.phase("entry_recovery_adopted_late")).toHaveLength(1);
 					expect(h.slateSnapshots.at(-1)?.restore).toEqual([
-						expect.objectContaining({ conditionId: id, outcome: "adopted" }),
+						expect.objectContaining({ conditionId: id, outcome: "restored" }),
 					]);
 					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
 					await h.lane.stop("handover");

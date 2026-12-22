@@ -1327,6 +1327,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		string,
 		NonNullable<ReturnType<typeof prepared.get>>
 	>();
+	/** bug.5292: consecutive ticks each deferred record read over (keep's count). */
+	const deferredOverChecks = new Map<string, number>();
 	// Keep the receipt on the existing bounded slot. Repeat it with the scan
 	// so a missing log interval cannot hide a successful admission.
 	const committedAt = new WeakMap<MakerEntry, number>();
@@ -1344,6 +1346,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		marketsById: ReadonlyMap<string, MarketMakerGameMarket>;
 		rankedMeta?: ReadonlyMap<string, MarketMakerSlateRankMeta>;
 	} | null = null;
+	/** bug.5299: an active record last written under another planner digest. */
+	const priorVersion = (e: MakerEntry) =>
+		e.phase === "active" &&
+		e.plannerDigest !== undefined &&
+		e.plannerDigest !== deps.entryJournal?.scope.plannerDigest;
 	/**
 	 * bug.5288: what the restore did with each prior active game, kept for the
 	 * account read so a lost log line cannot hide a spent or deferred game.
@@ -3186,23 +3193,58 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			e.revision !== deps.entryJournal?.revision() ||
 			at < read.observedAtMs ||
 			at - read.observedAtMs > (c.facts.gameGapLimitMs ?? 20000) ||
-			market.lifecyclePhase !== "live" ||
-			market.state?.ended !== false ||
+			// bug.5292: restore is keep's rule. A game in play resumes on a fresh read
+			// with no over signal, whatever the feed omits; entry's live phase and
+			// `ended === false` are entry-only tests (market-maker-entry-policy,
+			// "One rule for a game in play after a restart").
+			marketOver(c.facts) ||
 			!sportAllowed(market) ||
 			factsReadinessFailure(c.assignment, c.facts, at)
 		)
 			return false;
-		const result = classifyObservationCondition({
-			conditionId: id,
-			candidate: { ...e, ready: true },
-			market,
-			period: normalizedPeriod(market.state.period),
-			observedAtMs: read.observedAtMs,
-			previousReadMs: null,
-			gameGapLimitMs: 20000,
-			factsFailure: null,
-		});
-		return result.kind !== "fatal";
+		return true;
+	}
+	/** bug.5292: the first failing restore check, named on the restore row. */
+	function restoreReason(
+		held: NonNullable<ReturnType<typeof prepared.get>>,
+	): string {
+		if (!riskClear) return "risk_unavailable";
+		const read = held.facts.gameObservation?.();
+		const at = now();
+		if (
+			!read?.market ||
+			at < read.observedAtMs ||
+			at - read.observedAtMs > (held.facts.gameGapLimitMs ?? 20000)
+		)
+			return "game_read_unavailable";
+		if (marketOver(held.facts)) return "over_signal";
+		const failure = factsReadinessFailure(held.assignment, held.facts, at);
+		if (failure) return failure.reason;
+		if (
+			held.facts
+				.current()
+				?.tokens.some(
+					(t) =>
+						!t.book ||
+						at - t.book.observedAtMs > MARKET_MAKER_STALE_AFTER_MS.book,
+				)
+		)
+			return "book_stale";
+		return "market_unverified";
+	}
+	/** bug.5292: the evidence a launched restore used. */
+	function launchReason(
+		held: NonNullable<ReturnType<typeof prepared.get>>,
+	): string {
+		return held.facts.gameObservation?.()?.market?.state?.ended === false
+			? "ended_false"
+			: "no_over_signal";
+	}
+	/** Rewrite a deferred row only when its reason changes, so it keeps its place. */
+	function noteDeferred(id: string, reason: string) {
+		const prior = restoreOutcomes.get(id);
+		if (prior?.outcome === "deferred" && prior.reason === reason) return;
+		noteRestore(id, "deferred", reason);
 	}
 	/**
 	 * bug.5288: why a restored active record can never trade again. Anything else
@@ -3222,11 +3264,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				? "revision_changed"
 				: entry.expiresAtMs <= now()
 					? "witness_expired"
-					: market?.state?.ended === true
-						? "game_ended"
-						: market && !sportAllowed(market)
-							? "sport_not_allowed"
-							: null;
+					: // bug.5292: an over signal is judged by keep's two-tick counter in
+						// adoptDeferred, not on one read here.
+						market && !sportAllowed(market)
+						? "sport_not_allowed"
+						: null;
 	}
 	function recoveryMarkets() {
 		// Older writers may leave more active records than the trading cap.
@@ -3236,8 +3278,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const full = accepted >= maxMarkets;
 			if (!full && verified(id)) {
 				accepted++;
-				if (restoreOutcomes.get(id)?.outcome !== "restored")
-					noteRestore(id, "restored", "verified");
+				const restoredHeld = prepared.get(id);
+				if (restoredHeld && restoreOutcomes.get(id)?.outcome !== "restored")
+					noteRestore(id, "restored", launchReason(restoredHeld));
 				continue;
 			}
 			// bug.5260 / bug.5288: a record that cannot be verified yet is deferred,
@@ -3251,22 +3294,21 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				limitHalt !== undefined &&
 				limitHalt !== "risk_unreadable";
 			const definitive = definitiveDecline(id, held);
-			if (held && !full && !limited && definitive === null) {
+			// bug.5305: a full slate defers the record instead of spending it; it
+			// holds no slot and waits for one in adoptDeferred.
+			if (held && !limited && definitive === null) {
+				const reason = full ? "slate_full" : restoreReason(held);
 				staged.delete(id);
 				prepared.delete(id);
 				deferred.set(id, held);
-				noteRestore(
-					id,
-					"deferred",
-					!riskClear ? "risk_unavailable" : "market_unverified",
-				);
+				noteRestore(id, "deferred", reason);
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 						phase: "entry_recovery_deferred",
 						build_sha: deps.entryJournal?.buildSha,
 						condition_id: id,
-						reason: !riskClear ? "risk_unavailable" : "market_unverified",
+						reason,
 					},
 					"maker deferred a prior active record until it can be verified",
 				);
@@ -3299,6 +3341,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const held = deferred.get(id);
 		if (!held) return;
 		deferred.delete(id);
+		deferredOverChecks.delete(id);
 		noteRestore(id, "dropped", reason);
 		revoke(id, "spent", "deferred_dropped");
 		held.unsubscribe();
@@ -3327,17 +3370,45 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				dropDeferred(id, definitive);
 				continue;
 			}
-			if (!executionEnabled || !riskClear) continue;
-			if (sessions.size >= maxMarkets) {
-				dropDeferred(id, "slate_full");
+			// bug.5292: keep's over rule — the same predicate (marketOver) and the
+			// same two consecutive ticks a running session needs before it stops.
+			const overChecks = marketOver(held.facts)
+				? (deferredOverChecks.get(id) ?? 0) + 1
+				: 0;
+			deferredOverChecks.set(id, overChecks);
+			if (overChecks >= 2) {
+				dropDeferred(id, "over_signal");
 				continue;
 			}
-			if (!deps.captureExecution?.() || !verified(id, held)) continue;
+			if (!executionEnabled || !riskClear) {
+				if (!riskClear) noteDeferred(id, "risk_unavailable");
+				continue;
+			}
+			if (!verified(id, held)) {
+				noteDeferred(id, restoreReason(held));
+				continue;
+			}
+			// bug.5305: a full slate holds a verified record; it takes no slot and
+			// is adopted ahead of newcomers on the tick a slot frees.
+			if (sessions.size >= maxMarkets) {
+				noteDeferred(id, "slate_full");
+				continue;
+			}
+			if (!deps.captureExecution?.()) continue;
 			try {
 				deferred.delete(id);
+				deferredOverChecks.delete(id);
 				held.lastReadMs = held.facts.gameObservation?.()?.observedAtMs ?? null;
 				launch(id, held, market, undefined, new Map());
-				noteRestore(id, "adopted", "verified");
+				noteRestore(id, "adopted", launchReason(held));
+				const inherited = witnesses.get(id);
+				if (inherited && priorVersion(inherited)) {
+					// bug.5299: the record now names the planner running the game, so a
+					// later restart on this build restores it like any other.
+					const { plannerDigest: _prior, ...entry } = inherited;
+					witnesses.set(id, entry);
+					if (live()) void journal?.record({ ...entry, phase: "active" });
+				}
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -3368,11 +3439,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const riskRead = riskAllowsAdmission();
 		const pending = entries.values();
 		let next = pending.next();
+		// bug.5299: inherited records hold feeds too, so they share the
+		// observation bound with prepared ones.
+		let inherited = 0;
 		// Refill slots released by rejected records from the same bounded
 		// page. All batches share the original deadline and risk read.
 		do {
 			const refreshes: Promise<void>[] = [];
-			while (!next.done && prepared.size < deps.lane.config.observationSlots) {
+			while (
+				!next.done &&
+				prepared.size + inherited < deps.lane.config.observationSlots
+			) {
 				const e = next.value;
 				next = pending.next();
 				const id = e.conditionId;
@@ -3402,6 +3479,28 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					unseenPregame: e.phase === "armed",
 				};
 				witnesses.set(id, e);
+				// bug.5299: an active record from an older planner version is
+				// inherited, never adopted with its orders. It skips `staged`, so the
+				// account sweep retains none of its orders and cancels them; it is
+				// launched with an empty retained map once verified.
+				if (priorVersion(e)) {
+					inherited++;
+					deferred.set(id, candidate);
+					noteRestore(id, "deferred", "planner_changed");
+					log.info(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "entry_recovery_deferred",
+							build_sha: deps.entryJournal?.buildSha,
+							condition_id: id,
+							reason: "planner_changed",
+							prior_planner_digest: e.plannerDigest,
+						},
+						"maker deferred a prior active record written by an older planner version",
+					);
+					refreshes.push(facts.refresh());
+					continue;
+				}
 				prepared.set(id, candidate);
 				if (e.phase === "active") staged.set(id, new Map());
 				// Capture each opening before a later poll can replace it while
@@ -3440,8 +3539,28 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			!next.done &&
 			riskClear &&
 			monotonicNow() < recoveryDeadline &&
-			prepared.size < deps.lane.config.observationSlots
+			prepared.size + inherited < deps.lane.config.observationSlots
 		);
+		// bug.5299: an inherited record left unread past the bound is named, so
+		// every game not adopted has a reason.
+		const leftReason =
+			prepared.size + inherited >= deps.lane.config.observationSlots
+				? "observation_slots"
+				: "restore_ended";
+		for (let r = next; !r.done; r = pending.next()) {
+			if (!priorVersion(r.value)) continue;
+			noteRestore(r.value.conditionId, "dropped", leftReason);
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "entry_recovery_dropped",
+					build_sha: deps.entryJournal?.buildSha,
+					condition_id: r.value.conditionId,
+					reason: leftReason,
+				},
+				"maker could not read an inherited active record within the observation bound",
+			);
+		}
 		for (const id of prepared.keys()) if (!staged.has(id)) observe(id, true);
 		emitSlateSnapshot(now());
 		log.info(
@@ -3450,6 +3569,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				phase: "entry_recovery",
 				build_sha: deps.entryJournal?.buildSha,
 				active_records: entries.filter((e) => e.phase === "active").length,
+				prior_version: entries.filter(priorVersion).length,
 				eligible: [...staged.keys()],
 				deferred: [...deferred.keys()],
 				loaded: entries.length,
@@ -3461,6 +3581,21 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	let recoveryReady = restoring
 		? restore(deps.restoreEntries ?? [])
 		: Promise.resolve();
+	// bug.5299: an empty offer is logged too; its silence hid a dropped slate.
+	if (!restoring && deps.entryJournal)
+		log.info(
+			{
+				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+				phase: "entry_recovery",
+				build_sha: deps.entryJournal.buildSha,
+				active_records: 0,
+				prior_version: 0,
+				eligible: [],
+				deferred: [],
+				loaded: 0,
+			},
+			"maker boot checked persisted entries",
+		);
 	if (!restoring) void tick();
 	let stopping: Promise<void> | null = null;
 	return {
@@ -3612,6 +3747,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				}
 				prepared.clear();
 				deferred.clear();
+				deferredOverChecks.clear();
 				witnesses.clear();
 				staged.clear();
 				emitSlateSnapshot(now());

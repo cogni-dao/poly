@@ -6,7 +6,10 @@ import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { verifyMakerEntryWriter } from "@tests/ports/harness/maker-entry.port.harness";
 import { sql } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { makerEntryWriter } from "@/adapters/server/maker-entry";
+import {
+	makerEntryWriter,
+	readMakerEntries,
+} from "@/adapters/server/maker-entry";
 import { pruneExpiredMakerState } from "@/adapters/server/maker-runtime-retention";
 
 it("bounds recovery expiry and preserves unexpired and foreign state", async () => {
@@ -54,6 +57,90 @@ it("commits first admission once and refuses stale or spent entries", async () =
 				sql`update poly_algorithm_controls set desired_enabled=0 where billing_account_id=${id}`,
 			);
 		});
+	} finally {
+		await db.execute(
+			sql`delete from poly_maker_runtime_state where billing_account_id=${id}`,
+		);
+		await db.execute(
+			sql`delete from poly_algorithm_controls where billing_account_id=${id}`,
+		);
+	}
+});
+
+// bug.5299: a new planner version inherits an active record and re-stamps it.
+it("returns an active record from an older planner digest, not an armed one, and lets the new digest re-stamp it", async () => {
+	const db = getSeedDb();
+	const id = randomUUID();
+	const base = {
+		billingAccountId: id,
+		algorithmId: "poly.market-maker.two-sided",
+		environment: "local",
+		configHash: "config",
+	};
+	const older = { ...base, plannerDigest: "older" };
+	const newer = { ...base, plannerDigest: "newer" };
+	const now = Date.now();
+	const entry = (conditionId: string) => ({
+		conditionId,
+		revision: 1,
+		eventId: `event-${conditionId}`,
+		eventSlug: `slug-${conditionId}`,
+		sport: "soccer",
+		requiresLivePeriod: false,
+		startMs: now - 600_000,
+		endMs: now + 3_600_000,
+		tokens: [
+			{ tokenId: `${conditionId}-a`, outcome: "A" },
+			{ tokenId: `${conditionId}-b`, outcome: "B" },
+		],
+		armedAtMs: now - 900_000,
+		expiresAtMs: now + 7_200_000,
+	});
+	try {
+		await db.execute(sql`insert into poly_algorithm_controls (billing_account_id,environment,algorithm_id,desired_enabled,revision,risk_start,config)
+ values (${id},'local',${base.algorithmId},1,1,now(),'{}')`);
+		const writeOlder = makerEntryWriter(db, older);
+		const live = entry("live-game");
+		const enteredAtMs = now - 500_000;
+		expect(
+			await writeOlder({ ...live, phase: "entering", enteredAtMs }, () => true),
+		).toBe("written");
+		expect(
+			await writeOlder({ ...live, phase: "active", enteredAtMs }, () => true),
+		).toBe("written");
+		expect(
+			await writeOlder(
+				{ ...entry("pregame"), phase: "armed", enteredAtMs: null },
+				() => true,
+			),
+		).toBe("written");
+
+		const offered = await readMakerEntries(db, newer, 1);
+		expect(offered).toEqual([
+			expect.objectContaining({
+				conditionId: "live-game",
+				phase: "active",
+				plannerDigest: "older",
+				enteredAtMs,
+			}),
+		]);
+
+		const writeNewer = makerEntryWriter(db, newer);
+		expect(
+			await writeNewer(
+				{ ...live, phase: "active", enteredAtMs: enteredAtMs + 1 },
+				() => true,
+			),
+		).toBe(false);
+		expect(
+			await writeNewer({ ...live, phase: "active", enteredAtMs }, () => true),
+		).toBe("written");
+		expect(await readMakerEntries(db, newer, 1)).toEqual([
+			expect.objectContaining({
+				conditionId: "live-game",
+				plannerDigest: "newer",
+			}),
+		]);
 	} finally {
 		await db.execute(
 			sql`delete from poly_maker_runtime_state where billing_account_id=${id}`,

@@ -42,9 +42,11 @@ export function makerEntryWriter(
 			   ${e.armedAtMs},${e.enteredAtMs},${spent},${new Date(e.expiresAtMs).toISOString()}::timestamptz
 			  from control
 			  where not exists(select from prior where control_revision > ${e.revision})
+			   -- bug.5299: revision, config and both times identify the admission; a
+			   -- new planner version re-stamps an active record it adopted.
 			   and (${e.phase !== "active"}::boolean or exists(
 			   select from prior where phase in ('entering','active') and control_revision=${e.revision}
-			    and config_hash=${scope.configHash} and planner_digest=${scope.plannerDigest}
+			    and config_hash=${scope.configHash}
 			    and armed_at_ms=${e.armedAtMs} and entered_at_ms=${e.enteredAtMs}
 			  ))
 			  on conflict (billing_account_id,environment,algorithm_id,condition_id) do update set
@@ -83,7 +85,10 @@ export function makerEntryWriter(
 }
 
 /** Only this exact policy and venue may inherit admission. Old trial rows
- * cannot match the versioned config hash. Limit the boot read without changing the pool. */
+ * cannot match the versioned config hash. An active record from an older planner
+ * digest is still returned, with its digest, so the next planner version can
+ * inherit the live game (bug.5299); armed, spent and entering rows need the
+ * current digest. Limit the boot read without changing the pool. */
 export async function readMakerEntries(
 	db: Database,
 	scope: MakerEntryScope,
@@ -93,11 +98,12 @@ export async function readMakerEntries(
 		await tx.execute(sql`select set_config('statement_timeout','2500ms',true)`);
 		return tx.execute(sql`
  select condition_id,phase,event_id,event_slug,sport_tag,requires_live_period,
- start_ms,end_ms,tokens,armed_at_ms,entered_at_ms,extract(epoch from expires_at)*1000 expiry
+ start_ms,end_ms,tokens,armed_at_ms,entered_at_ms,extract(epoch from expires_at)*1000 expiry,planner_digest
  from poly_maker_runtime_state
  where billing_account_id=${scope.billingAccountId} and environment=${scope.environment}
  and algorithm_id=${scope.algorithmId} and control_revision=${revision}
- and config_hash=${scope.configHash} and planner_digest=${scope.plannerDigest}
+ and config_hash=${scope.configHash}
+ and (phase = 'active' or planner_digest=${scope.plannerDigest})
  and expires_at>now() and phase in ('active','armed','spent','entering')
  and armed_at_ms > 0 and armed_at_ms <= extract(epoch from now())*1000
  and (phase <> 'active' or (entered_at_ms>=armed_at_ms and entered_at_ms<=extract(epoch from now())*1000))
@@ -139,6 +145,7 @@ export async function readMakerEntries(
 				enteredAtMs:
 					row.entered_at_ms === null ? null : Number(row.entered_at_ms),
 				expiresAtMs: Number(row.expiry),
+				plannerDigest: String(row.planner_digest),
 			},
 		];
 	});
