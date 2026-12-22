@@ -241,7 +241,7 @@ export function chooseMarketMakerSlotYield(
 const ENTRY_CONFIG_HASHES = new WeakMap<object, string | null>();
 
 /** The lane's resolved entry config hash; null when the config does not parse. */
-function entryConfigHashOf(config: MarketMakerConfig): string | null {
+function entryConfigHashOf(config: MarketMakerEntryConfig): string | null {
 	const known = ENTRY_CONFIG_HASHES.get(config);
 	if (known !== undefined) return known;
 	const hash = makerConfigHash(config);
