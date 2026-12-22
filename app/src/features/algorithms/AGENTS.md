@@ -42,7 +42,7 @@ Plugin home for every Poly trading algorithm family (`copy-trade/`, `market-make
 
 ## Public Surface
 
-- **Pure barrel (`@/features/algorithms`):** `ALGORITHM_PLUGINS`, `ALGORITHM_DEFINITIONS`, `evaluateAlgorithm()`, `hashCanonical()`, `getAlgorithmPlugin()`, `getAlgorithmControlDescriptor()`, `POLY_ALGORITHM_IDS`, `ALGORITHM_FAMILY_IDS`, `AlgorithmDefinition`, `AlgorithmPlugin`, `AlgorithmControlDescriptor`, pure config schemas/defaults.
+- **Pure barrel (`@/features/algorithms`):** `ALGORITHM_PLUGINS`, `ALGORITHM_DEFINITIONS`, `evaluateAlgorithm()`, the contract pieces it composes (`deriveAssignmentIds()`, `splitValidatedInput()`, `deriveInputSnapshot()`, `buildLineage()`, `decideValidated()`, `invalidInputDecision()`), `hashCanonical()`, `getAlgorithmPlugin()`, `getAlgorithmControlDescriptor()`, `POLY_ALGORITHM_IDS`, `ALGORITHM_FAMILY_IDS`, `AlgorithmDefinition`, `AlgorithmPlugin`, `AlgorithmControlDescriptor`, pure config schemas/defaults.
 - **Pure family barrels (`@/features/algorithms/<family>`):** Pure definition, `control` descriptor, schemas, defaults, and pure helper types.
 - **Runtime family barrels (`@/features/algorithms/<family>/runtime`):** Family tick loops, pipelines, actors, lane runners, control runtimes/stores/recovery, and target source.
 - **Production twin (`@/features/algorithms/market-maker/twin`):** Pure version key (`algorithm_id`, `planner_digest`, entry-config hash) plus `policy_hash`, the public stamp builder, the follower plan and the skew fold ([production-twin](https://poly.cognidao.org/knowledge/production-twin), task.1791071152). Stays outside `planner/`.
