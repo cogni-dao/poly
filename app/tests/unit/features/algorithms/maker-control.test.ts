@@ -3017,7 +3017,12 @@ describe("leader maker control runtime", () => {
 		// an Off then On keeps the warm one. Each row runs across passes, including the
 		// stop's .finally re-entry of reconcile().
 		const setup = async (
-			opts: { enableGate?: () => Promise<void>; failRead?: () => boolean } = {},
+			opts: {
+				enableGate?: () => Promise<void>;
+				failRead?: () => boolean;
+				bootGate?: () => Promise<void>;
+				onAt?: number;
+			} = {},
 		) => {
 			const { startMakerControlRuntime } = await import(
 				"@/features/algorithms/market-maker/runtime"
@@ -3026,9 +3031,9 @@ describe("leader maker control runtime", () => {
 				billingAccountId: "acct",
 				environment: "candidate-a",
 				algorithmId: "poly.market-maker.two-sided",
-				desiredEnabled: false,
-				revision: 1,
-				enabledRevision: null as number | null,
+				desiredEnabled: opts.onAt !== undefined,
+				revision: opts.onAt ?? 1,
+				enabledRevision: (opts.onAt ?? null) as number | null,
 				config: { ...VALID_POLICY, maxMarkets: 2 },
 				riskStart: new Date(1000),
 				updatedAt: new Date(),
@@ -3058,6 +3063,7 @@ describe("leader maker control runtime", () => {
 			});
 			runtime.setObserver(async (control) => {
 				events.push(`boot:r${control.revision}`);
+				await opts.bootGate?.();
 				return {
 					enable: async () => {
 						events.push(`enable:r${control.revision}`);
@@ -3182,6 +3188,37 @@ describe("leader maker control runtime", () => {
 					"boot:r3",
 					"enable:r3",
 				]);
+			} finally {
+				await runtime.stop();
+				vi.useRealTimers();
+			}
+		});
+
+		it("a configure after an observer's boot began and before its first enable boots a new observer", async () => {
+			vi.useFakeTimers();
+			let release: () => void = () => {};
+			let gated = true;
+			const { runtime, row, events } = await setup({
+				onAt: 2,
+				bootGate: () =>
+					gated
+						? new Promise<void>((resolve) => {
+								release = () => {
+									gated = false;
+									resolve();
+								};
+							})
+						: Promise.resolve(),
+			});
+			try {
+				// The account is On at revision 2 when the observer starts booting.
+				await vi.advanceTimersByTimeAsync(0);
+				expect(events).toEqual(["boot:r2"]);
+				row.revision = 3; // configure while On, before the observer registers
+				await vi.advanceTimersByTimeAsync(1000);
+				release();
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(events).toEqual(["boot:r2", "stop:r2", "boot:r3", "enable:r3"]);
 			} finally {
 				await runtime.stop();
 				vi.useRealTimers();
