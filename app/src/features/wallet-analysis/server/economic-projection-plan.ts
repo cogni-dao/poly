@@ -8,7 +8,6 @@ import { summarizeDbPlan } from "@/shared/observability/db-plan-summary";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 
 type Db = PostgresJsDatabase<Record<string, unknown>>;
-type Plan = Record<string, unknown> & { Plans?: Plan[] };
 const COOLDOWN_MS = 5 * 60_000;
 const PLAN_TIMEOUT_MS = 1_000;
 const CTE_NAMES = new Set([

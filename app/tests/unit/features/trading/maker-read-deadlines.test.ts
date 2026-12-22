@@ -24,6 +24,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 
 import { createMakerControlStore } from "@/features/algorithms/market-maker/runtime";
+import { createAssignmentRiskReader } from "@/features/assignment-guards";
 import { timedLedgerOp } from "@/features/trading/ledger-timing";
 import { createMakerReadGate, type MakerReadMinuteSummary } from "@/features/trading";
 import { createOrderLedger } from "@/features/trading/order-ledger";
@@ -525,7 +526,10 @@ describe("guard exposure read: one statement, plan once per process (bug.5281)",
       (n) => (n === 2 ? () => held.promise : empty),
       logger
     );
-    const first = settled(guard("g"));
+    const timing: Record<string, unknown>[] = [];
+    const first = settled(
+      timedLedgerOp("risk_exposure_since", () => guard("g"), (fields) => timing.push(fields))
+    );
     // Queued behind the guard read, this session read holds the slot when the probe arms.
     const busy = settled(session("a"));
     await vi.advanceTimersByTimeAsync(0);
@@ -539,6 +543,9 @@ describe("guard exposure read: one statement, plan once per process (bug.5281)",
     const explained = execute.mock.calls[0]?.[0] as { queryChunks: Array<{ value?: string[] }> };
     const chunk = explained.queryChunks[0]?.value?.join("");
     expect(chunk).toBe("EXPLAIN (FORMAT JSON) ");
+    // The guard read's one timing line is its own: the probe is not timed into it.
+    expect(timing).toHaveLength(1);
+    expect(timing[0]).toMatchObject({ op: "risk_exposure_since", pools: ["service_read"] });
     await guard("g");
     await guard("h");
     await vi.advanceTimersByTimeAsync(0);
@@ -564,6 +571,38 @@ describe("guard exposure read: one statement, plan once per process (bug.5281)",
     });
     const text = JSON.stringify(plans[0]);
     expect(text).not.toMatch(/2026-12-22|'acct'|Filter|Recheck Cond/);
+    // A session-class gate read with its own op on the minute line.
+    vi.setSystemTime(61_000);
+    await session("a");
+    const minute = lines.filter((line) => line.event === "poly.maker_read_gate.minute");
+    expect(minute[0]).toMatchObject({
+      ops: { guard_exposure_plan: { statements: 1, members: 1 } },
+    });
+  });
+
+  it("makes one guard read per check, so a check never waits behind its own pair", async () => {
+    const { ledger } = gatedLedger(1, () => empty);
+    const timing: Record<string, unknown>[] = [];
+    const read = createAssignmentRiskReader({
+      limits: { nightLossStopUsd: 30, lossBudgetUsd: 100, maxOpenCostUsd: 100, startMs: 1 },
+      algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+      exposureWindows: (args) =>
+        timedLedgerOp(
+          "risk_exposure_since",
+          async () =>
+            (await ledger.readMakerAlgorithmExposureWindows?.({
+              billing_account_id: "acct",
+              created_by_user_id: "user-acct",
+              ...args,
+            })) ?? { night: [], total: [] },
+          (fields) => timing.push(fields)
+        ),
+      readMarks: async () => [],
+      now: () => Date.parse("2026-12-13T20:00:00Z"),
+    });
+    await read();
+    expect(timing).toHaveLength(1);
+    expect(timing[0]).toMatchObject({ op: "risk_exposure_since", ahead_op: "none" });
   });
 
   it("logs a failed probe and leaves the guard result and its timing line alone", async () => {
