@@ -117,6 +117,11 @@ const DISCOVERY_NAMES: Record<
 		action: "readOwnTrades",
 		endpoint: "ownTrades",
 	},
+	// task.1791071199 — placed live orders of one algorithm per order.
+	"poly.account.maker-order-lifecycle.v1": {
+		action: "readMakerOrderLifecycle",
+		endpoint: "makerOrderLifecycle",
+	},
 };
 
 export type AccountReadDiscoveryAction = {

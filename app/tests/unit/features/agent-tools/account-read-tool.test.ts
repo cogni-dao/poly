@@ -157,8 +157,9 @@ describe("catalog", () => {
     expect(catalogText).toContain('"format":"uuid"');
     // A rule that no `format` states stays: a wallet address keeps its pattern.
     expect(catalogText).toContain("0x[a-fA-F0-9]{40}");
-    // 8_500 since own-trades (task.1791071157) added one operation's input schema.
-    expect(catalogText.length).toBeLessThan(8_500);
+    // 8_500 since own-trades (task.1791071157) added one operation's input schema;
+    // 9_000 since maker-order-lifecycle (task.1791071199) added another.
+    expect(catalogText.length).toBeLessThan(9_000);
     expect(executeAccountRead).not.toHaveBeenCalled();
     // The catalog itself has to fit a small model's context.
     expect(JSON.stringify(out).length).toBeLessThan(40_000);

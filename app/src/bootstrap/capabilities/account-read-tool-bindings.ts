@@ -33,6 +33,7 @@ import {
 	polyAccountReadCopyTradeOrdersOperation,
 	polyAccountReadCopyTradePnlOperation,
 	polyAccountReadMakerLedgerSnapshotOperation,
+	polyAccountReadMakerOrderLifecycleOperation,
 	polyAccountReadOwnTradesOperation,
 	polyAccountReadMarketDeltasOperation,
 	polyAccountReadPortfolioSnapshotOperation,
@@ -66,7 +67,10 @@ import {
 	copyTradePnlExtra,
 	makerLedgerSnapshotAccountReadHandler,
 	makerLedgerSnapshotExtra,
+	classifyMakerOrderLifecycleError,
 	classifyOwnTradesError,
+	makerOrderLifecycleAccountReadHandler,
+	makerOrderLifecycleExtra,
 	ownTradesAccountReadHandler,
 	ownTradesExtra,
 	marketDeltasAccountReadHandler,
@@ -200,6 +204,15 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 			serverEnv().DEPLOY_ENVIRONMENT ?? "local",
 		),
 		extra: makerLedgerSnapshotExtra,
+	}),
+	"poly.account.maker-order-lifecycle.v1": () => ({
+		eventName:
+			ACCOUNT_READ_TERMINAL_EVENTS[
+				polyAccountReadMakerOrderLifecycleOperation.id
+			],
+		handler: makerOrderLifecycleAccountReadHandler,
+		classifyError: classifyMakerOrderLifecycleError,
+		extra: makerOrderLifecycleExtra,
 	}),
 	"poly.account.own-trades.v1": () => ({
 		eventName:

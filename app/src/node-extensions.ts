@@ -42,6 +42,7 @@ export const POLY_ACCOUNT_READ_ROUTE_IDS = [
 	"poly.account.algorithm_net_pnl",
 	"poly.account.maker_ledger_snapshot",
 	"poly.account.own_trades",
+	"poly.account.maker_order_lifecycle",
 ] as const;
 
 const ACCOUNT_READ_REQUIRES = accountCreditsReadContract.requires;

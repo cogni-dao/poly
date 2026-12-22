@@ -5,3 +5,5 @@ For `algorithm-net-pnl-read.int.test.ts` and `maker-quant-telemetry.int.test.ts`
 `paper-experiment-execution.int.test.ts` may import the paper experiment feature, algorithm command writer, and executor bootstrap to prove the actual tenant reservation/dispatch boundary against isolated PostgreSQL with recording HTTP. No live venue, signer or external network may be used.
 
 `own-trades.int.test.ts` may import `createOrderLedger` and the `features/capability-plane` own-trades read to prove the per-fill write (all-or-none, retry) and the delegated `poly.account.own-trades.v1` read against PostgreSQL under APP-role RLS (task.1791071157).
+
+`maker-order-lifecycle.int.test.ts` may import the `features/capability-plane` read and the SQL builder in `features/wallet-analysis/server/maker-order-lifecycle-read` to prove the delegated `poly.account.maker-order-lifecycle.v1` read and its plan against PostgreSQL under APP-role RLS (task.1791071199).
