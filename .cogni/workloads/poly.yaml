@@ -15,9 +15,19 @@ metadata:
     cogni.dev/qualification-timeout-ms: "20000"
     # story.5141: Poly owns its placement. Polymarket-allowed countries only
     # (https://docs.polymarket.com/api-reference/geoblock). Read by the operator at this source SHA.
+    # bug.5298: a country is in a lane's list only when BOTH hold: the geoblock page lists it nowhere, and an
+    # online Akash provider there declares featEndpointCustomDomain (registry read 2026-12-22: PT 4, FI 2, BG 2,
+    # ES 2, UA 1). A provider's country does not prove its outbound IP (hub akash-egress-clob): the in-pod
+    # probe (app/src/lib/egress-geoblock.ts, event poly.egress.geoblock) is the proof, per lane.
+    # candidate-a and preview: CZ and NL are out because no online provider there can serve the public host
+    # (a cheap bid would win, then 404 the host); re-add one when a capable provider appears. ES is in to widen
+    # the pool: listed nowhere on the geoblock page, 2 audited capable providers; its egress is not yet proven.
+    # RO stays out: its lease probe returned unreachable 3 of 3 on 2026-12-22. IE and JP (frontend-only
+    # restriction, API open) have no online provider.
+    # production keeps its list until a signed order has been proven from a lease in each added country.
     cogni.dev/placement-countries-production: "BG,CZ,FI,NL,PT,UA"
-    cogni.dev/placement-countries-candidate-a: "BG,CZ,FI,NL,PT,UA"
-    cogni.dev/placement-countries-preview: "BG,CZ,FI,NL,PT,UA"
+    cogni.dev/placement-countries-candidate-a: "BG,ES,FI,PT,UA"
+    cogni.dev/placement-countries-preview: "BG,ES,FI,PT,UA"
 containers:
   app:
     image: .
