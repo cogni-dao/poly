@@ -58,6 +58,16 @@ function readFailureClass(error: unknown): string {
 	return "other";
 }
 
+function readFailureConnection(error: unknown): string | undefined {
+	const connection =
+		typeof error === "object" && error !== null && "connection" in error
+			? error.connection
+			: undefined;
+	return connection === "leader" || connection === "read"
+		? connection
+		: undefined;
+}
+
 type Executor = {
 	placeIntent(
 		intent: OrderIntent,
@@ -1695,6 +1705,8 @@ export function startMakerControlRuntime(deps: {
 						phase: "read_failed",
 						elapsed_ms: Math.round(performance.now() - readStarted),
 						error_class: readFailureClass(error),
+						// bug.5293: which connection the poll used (`leader` or `read`).
+						connection: readFailureConnection(error),
 					},
 					"maker control read failed",
 				);
