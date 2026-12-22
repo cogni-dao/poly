@@ -838,10 +838,12 @@ export function createMarketMakerFactsFeed(
 				const firedAtMs = deps.wallNow();
 				nextPollAtMs += gameRefreshMs;
 				// Behind the clock (a stall of a period or more) or more than a period
-				// ahead of it (the wall clock stepped back): re-snap onto the phase.
+				// plus a tenth ahead of it (the wall clock stepped back): re-snap onto
+				// the phase. The tenth keeps a timer that fires a few ms early from
+				// re-snapping onto the instant it just served and reading twice.
 				if (
 					nextPollAtMs <= firedAtMs ||
-					nextPollAtMs - firedAtMs > gameRefreshMs
+					nextPollAtMs - firedAtMs > gameRefreshMs + gameRefreshMs / 10
 				) {
 					nextPollAtMs = nextPollInstantAfter(firedAtMs);
 				}

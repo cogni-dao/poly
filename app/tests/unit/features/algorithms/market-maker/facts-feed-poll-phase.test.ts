@@ -232,4 +232,17 @@ describe("facts feed game poll phase", () => {
 			0,
 		);
 	});
+
+	it.each([1, 5, 40])(
+		"a timer firing %i ms early arms one full period, not a second read",
+		async (earlyMs) => {
+			const h = feedWith(1_000_000);
+			h.clock.now += (h.timeouts[0]?.ms ?? 0) - earlyMs;
+			h.timeouts[0]?.fn();
+			await Promise.resolve();
+			expect(h.reads()).toBe(1);
+			expect(h.timeouts).toHaveLength(2);
+			expect(h.timeouts[1]?.ms).toBe(10_000 + earlyMs);
+		},
+	);
 });
