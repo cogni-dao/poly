@@ -3092,6 +3092,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		);
 	}
 
+	/** An evaluation carries its input snapshot id on a changed row, a placement or a take. */
+	function evaluationCarries(decision: QuoteDecision, changed: boolean) {
+		return (
+			changed || decision.orders.length > 0 || (decision.takes?.length ?? 0) > 0
+		);
+	}
+
+	/** The carried value of a path that records, places or takes; absent is a bug. */
+	function carriedOf(carried: QuoteDecisionCarry | null): QuoteDecisionCarry {
+		if (carried === null) throw new Error("quote_decision_carry_missing");
+		return carried;
+	}
+
 	type EvaluationOutcome =
 		| "pre_decision"
 		| "blocked"
@@ -3223,9 +3236,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// STOP_WINS — a stop that lands during any await of an evaluation ends it
 		// before the next action; stopSession then cancels what is owned.
 		if (stopping) return;
-		// IDS_ON_DEMAND (bug.5283): the one carry site of an evaluation. It runs
+		// IDS_ON_DEMAND (bug.5283): the one carry site of an evaluation. Only a
+		// changed plan (its row), a placement or a take carries the input snapshot
+		// id; an unchanged plan with nothing to send derives nothing. It runs
 		// before any cancel, so a throw fails the evaluation before a decision cancel.
-		const carried = decision.carry();
+		const changed = decision.signature !== lastSignature;
+		const carried = evaluationCarries(decision, changed)
+			? decision.carry()
+			: null;
 		reasonCounts[decision.reason] = (reasonCounts[decision.reason] ?? 0) + 1;
 		const detail = boundedDetail(decision.detail);
 		if (detail !== null) reasonDetails[decision.reason] = detail;
@@ -3236,8 +3254,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// alongside them, so a stale quote never waits for the decision write.
 		// Placements still wait for the row (DECISION_BEFORE_PLACE).
 		const recordChanged = async (): Promise<void> => {
-			if (decision.signature === lastSignature) return;
-			await recordChangedRow(decision, carried, nowMs, timing);
+			if (!changed) return;
+			await recordChangedRow(decision, carriedOf(carried), nowMs, timing);
 		};
 		if (decision.status === "blocked") {
 			// FAIL_SAFE: every owned order is withdrawn; the cancels go first.
@@ -3334,7 +3352,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				});
 				return;
 			}
-			await sendTake(plannedTake, decision, carried, timing);
+			await sendTake(plannedTake, decision, carriedOf(carried), timing);
 			setState(owned.length > 0 ? "resting" : "ready", {
 				reason: decision.reason,
 			});
@@ -3372,7 +3390,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 		if (placements.length > 0) {
 			// The pending rows carry this evaluation's snapshot id.
-			await persistSnapshot(carried, timing);
+			await persistSnapshot(carriedOf(carried), timing);
 			// STOP_WINS — a stop during the flush places nothing.
 			if (stopping) return;
 		}
@@ -3384,7 +3402,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const dispatchFence = initial ? () => initial.allowsDispatch() : undefined;
 		const placed = await Promise.allSettled(
 			placements.map((order) =>
-				place(order, decision, carried, trigger, nowMs, timing, dispatchFence),
+				place(
+					order,
+					decision,
+					carriedOf(carried),
+					trigger,
+					nowMs,
+					timing,
+					dispatchFence,
+				),
 			),
 		);
 		if (initial) {

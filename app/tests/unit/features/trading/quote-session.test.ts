@@ -995,6 +995,135 @@ describe("quote session", () => {
 		expect(h.session.ownOrders()).toEqual([]);
 	});
 
+	describe("ids on demand: carry() runs only for a record that carries the snapshot id (bug.5283)", () => {
+		/** A decision whose carry() is counted. */
+		function counted(make: () => QuoteDecision) {
+			const calls = { n: 0 };
+			return {
+				calls,
+				make: (): QuoteDecision => {
+					const base = make();
+					return {
+						...base,
+						carry: () => {
+							calls.n += 1;
+							return base.carry();
+						},
+					};
+				},
+			};
+		}
+		const wakeOnce = async (h: ReturnType<typeof harness>) => {
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+		};
+
+		it("carries the first plan (its row), then nothing while the plan is unchanged and sends nothing", async () => {
+			const c = counted(() => decision({ signature: "same" }));
+			const h = harness({ decide: c.make });
+			await h.session.idle();
+			expect(c.calls.n).toBe(1);
+			const decides = h.inputs.length;
+			await wakeOnce(h);
+			await wakeOnce(h);
+			await wakeOnce(h);
+			expect(h.inputs.length).toBeGreaterThan(decides);
+			expect(c.calls.n).toBe(1);
+			await h.session.stop();
+		});
+
+		it("carries once on each changed plan", async () => {
+			let version = 0;
+			const c = counted(() => decision({ signature: `plan-${version}` }));
+			const h = harness({ decide: c.make });
+			await h.session.idle();
+			expect(c.calls.n).toBe(1);
+			version = 1;
+			await wakeOnce(h);
+			expect(c.calls.n).toBe(2);
+			await wakeOnce(h);
+			expect(c.calls.n).toBe(2);
+			version = 2;
+			await wakeOnce(h);
+			expect(c.calls.n).toBe(3);
+			await h.session.stop();
+		});
+
+		it("carries an unchanged plan that places an order (the pending row carries the snapshot id)", async () => {
+			let orders: QuoteOrderIntent[] = [];
+			const c = counted(() => decision({ signature: "same", orders }));
+			const h = harness({ decide: c.make });
+			await h.session.idle();
+			expect(c.calls.n).toBe(1);
+			orders = [quote(A, 0.47)];
+			await wakeOnce(h);
+			expect(h.log.some((line) => line.startsWith("place:1001"))).toBe(true);
+			// Unchanged signature, but an order was placed: exactly one more carry.
+			expect(c.calls.n).toBe(2);
+			await h.session.stop();
+		});
+
+		it("carries a blocked plan only when its row changes", async () => {
+			const c = counted(() =>
+				decision({
+					signature: "blocked",
+					status: "blocked",
+					reason: "stale_facts",
+					quoting: false,
+				}),
+			);
+			const h = harness({ decide: c.make });
+			await h.session.idle();
+			expect(c.calls.n).toBe(1);
+			await wakeOnce(h);
+			await wakeOnce(h);
+			expect(c.calls.n).toBe(1);
+			await h.session.stop();
+		});
+
+		it("a frame decision with cancels carries once, and a frame with no decision carries nothing", async () => {
+			const frames = { calls: 0, armed: false };
+			const c = counted(() =>
+				decision({
+					signature: "s1",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				}),
+			);
+			const frameDecision = counted(() =>
+				decision({
+					signature: "frame-1",
+					status: "ready",
+					reason: "stale_bid",
+					quoting: false,
+					cancellations: [
+						{ orderId: "ord-1", tokenId: A, reason: "stale_bid", stale: true },
+					],
+				}),
+			);
+			const h = harness({
+				decide: c.make,
+				frameCancels: (input) => {
+					frames.calls += 1;
+					if (!frames.armed) return null;
+					const made = frameDecision.make();
+					return { ...made, correlation_id: input.correlationId };
+				},
+			});
+			await h.session.idle();
+			const evaluationCarries = c.calls.n;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(frames.calls).toBeGreaterThan(0);
+			expect(frameDecision.calls.n).toBe(0);
+			frames.armed = true;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(frameDecision.calls.n).toBe(1);
+			expect(c.calls.n).toBeGreaterThanOrEqual(evaluationCarries);
+			await h.session.stop();
+		});
+	});
+
 	describe("cancel before the decision write (story.5036)", () => {
 		const replaceThenPlace = () => {
 			const plans = [
