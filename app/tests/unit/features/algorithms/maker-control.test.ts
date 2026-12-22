@@ -772,7 +772,9 @@ describe("maker recovery", () => {
 			const report = vi.fn();
 			const ok = await recoverMakerOrders({
 				ledger: {
-					listMakerRecoveryPage: vi.fn().mockResolvedValue([{ ...paperRow, mode }]),
+					listMakerRecoveryPage: vi
+						.fn()
+						.mockResolvedValue([{ ...paperRow, mode }]),
 					updateStatus,
 				} as never,
 				billingAccountId: "account",
@@ -784,7 +786,10 @@ describe("maker recovery", () => {
 			const phases = report.mock.calls.map(([f]) => f.phase);
 			return { ok, updateStatus, report, phases };
 		};
-		const settled = await run("paper", { status: "not_found", simulatorLost: lost });
+		const settled = await run("paper", {
+			status: "not_found",
+			simulatorLost: lost,
+		});
 		expect(settled.ok).toBe(true);
 		expect(settled.updateStatus).toHaveBeenCalledTimes(1);
 		expect(settled.updateStatus).toHaveBeenCalledWith(
@@ -805,7 +810,11 @@ describe("maker recovery", () => {
 		);
 		expect(settled.phases).toContain("terminal_simulator_lost");
 		expect(settled.phases).not.toContain("read_unconfirmed");
-		const incoherentRow = { ...paperRow, attributes: { size_usdc: 4.95, filled_size_usdc: 1 }, executed_shares: 0 };
+		const incoherentRow = {
+			...paperRow,
+			attributes: { size_usdc: 4.95, filled_size_usdc: 1 },
+			executed_shares: 0,
+		};
 		const incoherentUpdate = vi.fn();
 		const incoherentReport = vi.fn();
 		expect(
@@ -817,12 +826,18 @@ describe("maker recovery", () => {
 				billingAccountId: "account",
 				mode: "paper",
 				report: incoherentReport,
-				cancel: vi.fn(async () => ({ status: "not_found", simulatorLost: lost }) as never),
-				read: vi.fn(async () => ({ status: "not_found", simulatorLost: lost }) as never),
+				cancel: vi.fn(
+					async () => ({ status: "not_found", simulatorLost: lost }) as never,
+				),
+				read: vi.fn(
+					async () => ({ status: "not_found", simulatorLost: lost }) as never,
+				),
 			}),
 		).toBe(false);
 		expect(incoherentUpdate).not.toHaveBeenCalled();
-		expect(incoherentReport.mock.calls.map(([f]) => f.phase)).toContain("read_unconfirmed");
+		expect(incoherentReport.mock.calls.map(([f]) => f.phase)).toContain(
+			"read_unconfirmed",
+		);
 		for (const [mode, read] of [
 			["live", { status: "not_found", simulatorLost: lost }],
 			["paper", { status: "not_found" }],
@@ -1337,7 +1352,9 @@ describe("maker recovery", () => {
 			reason: "order can't be found - already canceled or matched",
 		}));
 		const unreadable = vi.fn(async () => {
-			throw new Error("PolymarketClobAdapter.getOrder: CLOB read failed (http_status=400)");
+			throw new Error(
+				"PolymarketClobAdapter.getOrder: CLOB read failed (http_status=400)",
+			);
 		});
 		expect(
 			await recoverMakerOrders({
@@ -1430,6 +1447,116 @@ describe("maker recovery", () => {
 		);
 	});
 
+	// bug.5262: a refused cancel plus a read that keeps failing with a non-4xx error
+	// is a retry, then a recorded end state; same code on every environment.
+	describe("bounded recovery of an unreadable order (bug.5262)", () => {
+		const cond = `0x${"d".repeat(64)}`;
+		const setup = async (
+			orderId: string,
+			open: () => Array<{ orderId: string }>,
+		) => {
+			const { recoverMakerOrders, RECOVERY_UNREADABLE_PASSES } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			const ctl = { cancelRefused: true };
+			const updateStatus = vi.fn();
+			const report = vi.fn();
+			const ledger = {
+				listMakerRecoveryPage: vi.fn().mockResolvedValue([
+					{
+						client_order_id: `c-${orderId}`,
+						order_id: orderId,
+						mode: "live",
+						status: "canceled",
+						created_at: new Date("2026-12-14T00:00:00Z"),
+						updated_at: new Date("2026-12-14T00:00:00Z"),
+						attributes: { condition_id: cond },
+					},
+				]),
+				recordMakerCancelAck: vi.fn(),
+				updateStatus,
+			} as never;
+			const pass = () =>
+				recoverMakerOrders({
+					ledger,
+					billingAccountId: "acct-5262",
+					mode: "live",
+					report,
+					cancel: vi.fn(async () =>
+						ctl.cancelRefused
+							? {
+									status: "not_canceled" as const,
+									reason: "order can't be found - already canceled or matched",
+								}
+							: { status: "canceled" as const },
+					),
+					read: vi.fn(async () => {
+						throw new Error(
+							"PolymarketClobAdapter.getOrder: CLOB read failed (http_status=503)",
+						);
+					}),
+					strictOpenOrders: true,
+					listOpenOrders: vi.fn(async () => open()),
+					readTrades: vi.fn().mockResolvedValue({
+						orderId,
+						filledShares: 0,
+						filledUsdc: 0,
+						fillPrice: null,
+						tradeIds: [],
+					}),
+				});
+			return { pass, updateStatus, report, ctl, N: RECOVERY_UNREADABLE_PASSES };
+		};
+
+		it("keeps retrying nine passes, then settles an order the venue no longer holds", async () => {
+			const h = await setup("venue-5262-a", () => []);
+			for (let i = 1; i < h.N; i++) expect(await h.pass()).toBe(false);
+			expect(h.updateStatus).not.toHaveBeenCalled();
+			expect(h.report).not.toHaveBeenCalledWith(
+				expect.objectContaining({ phase: "maker_recovery_blocked" }),
+			);
+			expect(await h.pass()).toBe(true);
+			expect(h.updateStatus).toHaveBeenCalledWith(
+				expect.objectContaining({
+					order_id: "venue-5262-a",
+					status: "canceled",
+					filled_size_usdc: 0,
+				}),
+			);
+		});
+
+		it("records a block, never a settlement, while the venue still lists the order open", async () => {
+			const h = await setup("venue-5262-b", () => [
+				{ orderId: "venue-5262-b" },
+			]);
+			for (let i = 1; i <= h.N * 2; i++) expect(await h.pass()).toBe(false);
+			expect(h.updateStatus).not.toHaveBeenCalled();
+			const blocked = h.report.mock.calls
+				.map(([f]) => f)
+				.filter((f) => f.phase === "maker_recovery_blocked");
+			expect(blocked).toEqual([
+				expect.objectContaining({
+					state: "blocked_open_or_unreadable",
+					unreadable_passes: h.N,
+				}),
+				expect.objectContaining({ unreadable_passes: h.N * 2 }),
+			]);
+		});
+
+		it("starts the count over when a pass is not a counted pass (the cancel is acknowledged)", async () => {
+			const h = await setup("venue-5262-c", () => []);
+			for (let i = 1; i < h.N; i++) expect(await h.pass()).toBe(false);
+			// One pass where the venue acknowledges the cancel: not counted, count resets.
+			h.ctl.cancelRefused = false;
+			await h.pass();
+			h.ctl.cancelRefused = true;
+			// Without the reset the next pass would be the tenth and settle.
+			for (let i = 1; i < h.N; i++) expect(await h.pass()).toBe(false);
+			expect(h.updateStatus).not.toHaveBeenCalled();
+			expect(await h.pass()).toBe(true);
+		});
+	});
+
 	it("settles a venue-cleared order (refused as gone, read pending, zero matched) from trades (bug.5233)", async () => {
 		const { recoverMakerOrders } = await import(
 			"@/features/algorithms/market-maker/runtime"
@@ -1490,7 +1617,9 @@ describe("maker recovery", () => {
 
 		// Still on the venue's open-order list: never settles.
 		expect(
-			await run({ listOpenOrders: vi.fn(async () => [{ orderId: "venue-c5" }]) }),
+			await run({
+				listOpenOrders: vi.fn(async () => [{ orderId: "venue-c5" }]),
+			}),
 		).toBe(false);
 		// A degraded (non-strict) open-order list never settles.
 		expect(await run({ strictOpenOrders: undefined })).toBe(false);
@@ -1747,7 +1876,8 @@ describe("leader maker control runtime", () => {
 			);
 			expect(
 				setObservation.mock.calls.filter(
-					([, value]) => (value as { stopStatus: string }).stopStatus === "ENABLED",
+					([, value]) =>
+						(value as { stopStatus: string }).stopStatus === "ENABLED",
 				),
 			).toHaveLength(0);
 		} finally {
@@ -1794,7 +1924,9 @@ describe("leader maker control runtime", () => {
 			await vi.advanceTimersByTimeAsync(6000);
 			const enabledAfter = setObservations.mock.calls
 				.slice(before)
-				.flatMap(([items]) => items as { observation: { observedRevision: number } }[])
+				.flatMap(
+					([items]) => items as { observation: { observedRevision: number } }[],
+				)
 				.filter((i) => i.observation.observedRevision === 3);
 			expect(enabledAfter).toHaveLength(0);
 		} finally {
