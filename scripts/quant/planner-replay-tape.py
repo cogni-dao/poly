@@ -44,6 +44,7 @@ Reads only public Gamma. Writes nothing but the capture files and the cache.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -191,6 +192,7 @@ class Root:
         self.markers: list[dict[str, Any]] = []
         self.first_ns = 0
         self.last_ns = 0
+        self.end_ns = 0  # the boot_end marker, else the last recorded data
         self.marker_source = "none"
 
     def files(self, cls: str) -> dict[str, list[str]]:
@@ -253,6 +255,8 @@ class Root:
         ends = [int(v["ts"][-1]) for v in [*self.deltas.values(), *self.trades.values()] if len(v.get("ts", ()))]
         self.first_ns = min(stamps, default=0)
         self.last_ns = max(ends, default=0)
+        boot_ends = [m["ts"] for m in self.markers if m["kind"] == "boot_end"]
+        self.end_ns = max(boot_ends) if boot_ends else self.last_ns
 
     def _load_markers(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -645,6 +649,33 @@ def run_token(token: str, d: dict[str, np.ndarray], controls: list[tuple[int, st
         j += 1
 
 
+def clip(root: Root, lo: int, hi: int) -> Root:
+    """The root as the live process served it inside [lo, hi): data and markers outside are dropped.
+
+    A rolling deploy overlaps two roots; each is active from its first data until the next root's
+    first data, or until its own boot_end (the same rule `CatalogFeed` applies). A root that needs
+    no clipping is returned as is, so nothing is copied for the common single-boot tape.
+    """
+    if lo <= 0 and hi > root.last_ns and hi > root.end_ns:
+        return root
+    c = copy.copy(root)
+
+    def cut(series: dict[str, dict[str, np.ndarray]]) -> dict[str, dict[str, np.ndarray]]:
+        kept: dict[str, dict[str, np.ndarray]] = {}
+        for tok, d in series.items():
+            ts = d["ts"]
+            m = (ts >= lo) & (ts < hi)
+            if m.all():
+                kept[tok] = d
+            elif m.any():
+                kept[tok] = {k: v[m] for k, v in d.items()}
+        return kept
+
+    c.deltas, c.trades = cut(root.deltas), cut(root.trades)
+    c.markers = [m for m in root.markers if lo <= m["ts"] < hi]
+    return c
+
+
 def event_gaps(root: Root, tokens: set[str], conds: set[str]) -> list[dict[str, Any]]:
     """Merge this event's gap-like markers into gap entries (one per instant)."""
     entries: list[dict[str, Any]] = []
@@ -695,7 +726,6 @@ def convert_event_root(
                 if m["kind"] == "raw_book":
                     raw[tok].append(m["ts"])
     for g in gaps:
-        own = g["feed"] | g["lost"] | g["left"]
         if g["feed"]:  # the gap ends when the first of its tokens gets a fresh raw book
             ends = [next((r for r in raw[t] if r >= g["ts"]), g["ts"]) for t in g["feed"]]
             g["to"] = max(g["to"], *ends)
@@ -704,7 +734,6 @@ def convert_event_root(
             controls[tok].append((g["ts"], kind))
         out.add(g["ts"] // 1_000_000, "gap", json.dumps({"kind": "gap", "fromMs": g["ts"] // 1_000_000, "toMs": g["to"] // 1_000_000}))
         stats["gaps"] += 1
-        del own
     for tok in tokens:
         run_token(tok, root.deltas.get(tok, {}), sorted(controls[tok], key=lambda c: c[0]), out, stats)
         tr = root.trades.get(tok)
@@ -773,6 +802,12 @@ def convert(tape: str, out_dir: Path, *, offline: bool, refresh: bool, gamma_cac
     for r in roots:
         if r.marker_source == "none":
             warn(f"root {r.name} has no feed markers: no gaps, raw_book or release are known; books are rebuilt from deltas only")
+    # Active windows: first root from the start; each later root from its first data. A root ends at
+    # the next root's first data or its own boot_end, whichever is first.
+    windows = [
+        clip(r, 0 if i == 0 else r.first_ns, min(roots[i + 1].first_ns if i + 1 < len(roots) else 1 << 62, r.end_ns + 1))
+        for i, r in enumerate(roots)
+    ]
     conds = sorted({o["cond"] for r in roots for o in r.options})
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_path = gamma_cache or out_dir.with_name(out_dir.name + ".gamma-cache.json")
@@ -801,14 +836,14 @@ def convert(tape: str, out_dir: Path, *, offline: bool, refresh: bool, gamma_cac
         spans: list[tuple[int, int]] = []
         prev_last: Optional[int] = None
         used: list[dict[str, Any]] = []
-        for r in roots:
+        for r in windows:
             span = convert_event_root(r, ms, out, stats) if tokens & {*r.deltas, *r.trades} else None
             if span is None:
                 continue
             if prev_last is not None:  # a boot change: books and orders do not survive it
-                out.add(prev_last, "gap", json.dumps({"kind": "gap", "fromMs": prev_last, "toMs": span[0]}))
+                out.add(prev_last, "gap", json.dumps({"kind": "gap", "fromMs": prev_last, "toMs": max(span[0], prev_last)}))
                 stats["gaps"] += 1
-            prev_last = span[1]
+            prev_last = max(span[1], prev_last or 0)
             spans.append(span)
         if not spans:
             continue

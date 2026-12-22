@@ -183,3 +183,51 @@ def test_fixed_point_decode_and_game_spec() -> None:
     assert g["start"] == 1_797_897_600_000 and g["end"] == g["start"] + 3 * 3600_000 and g["prices"] == [1.0, 0.0]
     after = json.loads(tape.game_line(g["end"], "c", g))["body"][0]
     assert after["events"]["ended"] is True and after["closed"] is True and after["outcomePrices"] == "[1.0, 0.0]"
+
+
+def write_trades(root: Path, tok: str, name: str, rows: list[tuple]) -> None:
+    """rows: (t_ms, aggressor, price, size)"""
+    t = pa.table(
+        {
+            "price": pa.array([raw(r[2]) for r in rows], pa.binary(16)),
+            "size": pa.array([raw(r[3]) for r in rows], pa.binary(16)),
+            "aggressor_side": pa.array([r[1] for r in rows], pa.uint8()),
+            "trade_id": pa.array([f"t{r[0]}" for r in rows]),
+            "ts_event": pa.array([(BASE + r[0]) * NS for r in rows], pa.uint64()),
+            "ts_init": pa.array([(BASE + r[0]) * NS for r in rows], pa.uint64()),
+        }
+    )
+    d = root / "data" / "trade_tick" / iid(tok)
+    d.mkdir(parents=True, exist_ok=True)
+    pq.write_table(t, d / name)
+
+
+def test_two_overlapping_roots_are_clipped_to_their_active_windows(tmp_path: Path) -> None:
+    boot1 = build(tmp_path)  # active 0..4000 ms: boot2's first data is at 4000
+    write_trades(boot1, TOK_A, "c_d.parquet", [(5000, 1, 0.43, 9.0)])  # boot1 still recorded this print
+    boot2 = tmp_path / "dev" / "boot2"
+    for tok in (TOK_A, TOK_B):
+        write_deltas(
+            boot2,
+            tok,
+            [
+                (4000, 4, 0, 0.0, 0.0, 32),
+                (4000, 1, 1, 0.42, 70.0, 32),
+                (4000, 1, 2, 0.46, 60.0, 32 | 128),
+                (7000, 2, 1, 0.42, 65.0, 128),
+            ],
+        )
+    write_trades(boot2, TOK_A, "a_b.parquet", [(5000, 1, 0.43, 9.0), (7000, 2, 0.42, 3.0)])
+    out = tmp_path / "out"
+    tape.convert(str(tmp_path / "dev"), out, offline=True, refresh=False, gamma_cache=None)
+    (cap,) = out.glob("*.jsonl")
+    lines = [json.loads(line) for line in cap.read_text().splitlines()]
+    trades = frames(lines, "last_trade_price", TOK_A)
+    # boot1 up to its handover, boot2 after it: the print at 5000 appears once, not twice
+    assert [(t["timestamp"] - BASE, t["price"]) for t in trades] == [(3000, 0.4), (3000, 0.41), (5000, 0.43), (7000, 0.42)]
+    books = frames(lines, "book", TOK_A)
+    assert [b["timestamp"] - BASE for b in books if b["timestamp"] - BASE >= 4000][:1] == [4000]
+    assert all(b["timestamp"] - BASE < 4000 or b["bids"][0]["price"] == 0.42 for b in books if b["timestamp"] - BASE >= 4000 and b["bids"])
+    gaps = [ln for ln in lines if ln["kind"] == "gap"]
+    assert gaps and all(g["toMs"] >= g["fromMs"] for g in gaps)
+    assert [(g["fromMs"] - BASE, g["toMs"] - BASE) for g in gaps] == [(3000, 4000)]  # the boot change; boot1's 8 s gap is outside its window
