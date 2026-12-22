@@ -8,7 +8,9 @@
  *   lines after the app wrote them; the shipper, Alloy and Loki sit outside this repo).
  * Scope: A process-wide pair of cumulative counters, fed by the stdout write, and a
  *   once-a-minute heartbeat that reports them. Nothing parses a line, changes a line or
- *   waits on a line.
+ *   waits on a line. bug.5283: the same heartbeat reports how long the stdout writes took
+ *   in the window (total and slowest), because the write is synchronous and a blocked
+ *   pipe would block the event loop for that long.
  * Invariants:
  *   - CUMULATIVE_SURVIVES_LOSS: `lines_total` and `bytes_total` only grow, so a lost
  *     heartbeat costs nothing: the next one still carries the full count, and `seq`
@@ -31,11 +33,17 @@ export interface LogLineSnapshot {
 	bytes_since_last: number;
 	/** Milliseconds since the previous heartbeat. */
 	window_ms: number;
+	/** bug.5283: milliseconds spent inside stdout writes in this window (sum). */
+	stdout_write_ms_total: number;
+	/** bug.5283: the slowest single stdout write in this window, in milliseconds. */
+	stdout_write_ms_max: number;
 }
 
 export interface LogLineCounter {
 	/** Count one stdout write. */
 	note(line: string | Uint8Array): void;
+	/** bug.5283: record how long one stdout write took, in milliseconds. */
+	noteWrite?(ms: number): void;
 	/** Read the counters and advance the heartbeat window. */
 	snapshot(nowMs: number): LogLineSnapshot;
 }
@@ -47,6 +55,8 @@ export function createLogLineCounter(startedAtMs: number): LogLineCounter {
 	let lastLines = 0;
 	let lastBytes = 0;
 	let lastAtMs = startedAtMs;
+	let writeMsTotal = 0;
+	let writeMsMax = 0;
 	return {
 		note(line) {
 			try {
@@ -57,6 +67,11 @@ export function createLogLineCounter(startedAtMs: number): LogLineCounter {
 				// counting never reaches the write
 			}
 		},
+		noteWrite(ms) {
+			if (!(ms >= 0)) return;
+			writeMsTotal += ms;
+			if (ms > writeMsMax) writeMsMax = ms;
+		},
 		snapshot(nowMs) {
 			seq += 1;
 			const out: LogLineSnapshot = {
@@ -66,7 +81,11 @@ export function createLogLineCounter(startedAtMs: number): LogLineCounter {
 				lines_since_last: lines - lastLines,
 				bytes_since_last: bytes - lastBytes,
 				window_ms: Math.max(0, nowMs - lastAtMs),
+				stdout_write_ms_total: Math.round(writeMsTotal * 10) / 10,
+				stdout_write_ms_max: Math.round(writeMsMax * 10) / 10,
 			};
+			writeMsTotal = 0;
+			writeMsMax = 0;
 			lastLines = lines;
 			lastBytes = bytes;
 			lastAtMs = nowMs;
@@ -94,7 +113,11 @@ export function processLogLineCounter(): LogLineCounter {
 /** Wrap a stdout stream's `write` so every line is counted before it is written. */
 export function countStdoutWrites<
 	S extends { write: (chunk: never) => unknown },
->(stream: S, counter: LogLineCounter): S {
+>(
+	stream: S,
+	counter: LogLineCounter,
+	clockMs: () => number = () => performance.now(),
+): S {
 	const original = stream.write.bind(stream) as (chunk: never) => unknown;
 	stream.write = ((chunk: string | Uint8Array) => {
 		// Counts attempts: a line is counted before it is written, and the heartbeat's own
@@ -104,7 +127,24 @@ export function countStdoutWrites<
 		} catch {
 			// counting never reaches the write
 		}
-		return original(chunk as never);
+		let startMs: number | null = null;
+		try {
+			startMs = clockMs();
+		} catch {
+			// timing never reaches the write
+		}
+		try {
+			return original(chunk as never);
+		} finally {
+			// The time is taken whether the write returns or throws.
+			if (startMs !== null) {
+				try {
+					counter.noteWrite?.(clockMs() - startMs);
+				} catch {
+					// timing never reaches the write
+				}
+			}
+		}
 	}) as unknown as S["write"];
 	return stream;
 }
