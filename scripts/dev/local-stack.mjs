@@ -10,7 +10,7 @@
 // @cogni-dao/local-dev does them itself.
 // Links: https://poly.cognidao.org/work/items/bug.5255
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
 	createHash,
 	createHmac,
@@ -26,6 +26,7 @@ export const SIDECAR_IMAGE = "poly-paper-trader:local";
 export const SIDECAR_CONTAINER = "poly-paper-sidecar";
 const SIDECAR_TREE_LABEL = "com.cogni.paper-trader.tree";
 const SIDECAR_CONTAINER_PORT = 9100;
+// Fallback only: the image of a container already holding the volume wins.
 const POSTGRES_IMAGE = "mirror.gcr.io/library/postgres:15-alpine";
 
 // ---------- pure helpers (tested in local-stack.test.mjs) ----------
@@ -85,7 +86,7 @@ function newestMtime(dir) {
 	return newest;
 }
 
-/** Workspace packages whose dist exists but is older than their src. Missing dists are the CLI's job. */
+/** Workspace packages whose dist exists but is older than src, package.json or build config. Missing dists are the CLI's job. */
 export function findStalePackages(root) {
 	const packagesDir = join(root, "packages");
 	if (!existsSync(packagesDir)) return [];
@@ -105,7 +106,14 @@ export function findStalePackages(root) {
 			.filter((path) => statSync(path).isFile());
 		if (distFiles.length === 0) continue;
 		const lastBuild = Math.max(...distFiles.map((p) => statSync(p).mtimeMs));
-		const inputs = Math.max(newestMtime(src), statSync(pkgPath).mtimeMs);
+		const configs = readdirSync(dir)
+			.filter((f) => /^(tsup\.config\..+|tsconfig.*\.json)$/.test(f))
+			.map((f) => statSync(join(dir, f)).mtimeMs);
+		const inputs = Math.max(
+			newestMtime(src),
+			statSync(pkgPath).mtimeMs,
+			...configs,
+		);
 		if (inputs > lastBuild) stale.push(pkg.name ?? entry.name);
 	}
 	return stale;
@@ -129,6 +137,26 @@ function docker(args, options) {
 	return run("docker", args, options);
 }
 
+/** Async docker call: unlike spawnSync, it lets SIGINT/SIGTERM handlers run mid-call. */
+function dockerAsync(args, { input } = {}) {
+	return new Promise((resolveRun) => {
+		const child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (d) => {
+			stdout += d;
+		});
+		child.stderr.on("data", (d) => {
+			stderr += d;
+		});
+		child.on("error", (error) =>
+			resolveRun({ status: 1, stdout, stderr: String(error) }),
+		);
+		child.on("close", (status) => resolveRun({ status, stdout, stderr }));
+		child.stdin.end(input ?? "");
+	});
+}
+
 function dockerUp() {
 	return docker(["version", "--format", "{{.Server.Version}}"]).status === 0;
 }
@@ -150,50 +178,116 @@ async function waitFor(check, timeoutMs, label) {
 	throw new Error(`${label} not ready after ${timeoutMs / 1000}s`);
 }
 
-/** A. Re-align role passwords in an existing volume. Never prints a secret. */
-export async function alignRoles(root, env) {
-	const volume = `cogni-${nodeSlug(root)}_pg_data`;
-	if (docker(["volume", "inspect", volume]).status !== 0) {
+/** Containers (any state) that mount `volume`, as {id, name, state, image}. */
+async function volumeHolders(volume) {
+	return (
+		await dockerAsync([
+			"ps",
+			"-a",
+			"--filter",
+			`volume=${volume}`,
+			"--format",
+			"{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Image}}",
+		])
+	).stdout
+		.trim()
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => {
+			const [id, name, state, image] = line.split("\t");
+			return { id, name, state, image };
+		});
+}
+
+/**
+ * A. Re-align role passwords in an existing volume. Never prints a secret.
+ * Exactly one postmaster may own the volume: reuse the one running container, else start a
+ * named temporary container (the fixed name is the mutex) and stop it on exit or signal.
+ */
+export async function alignRoles(root, env, envPath = ".env.local") {
+	const slug = nodeSlug(root);
+	const volume = `cogni-${slug}_pg_data`;
+	const tempName = `cogni-${slug}-role-align`;
+	if ((await dockerAsync(["volume", "inspect", volume])).status !== 0) {
 		console.log(
 			`[local-stack] roles: no ${volume} yet; initdb will create them.`,
 		);
 		return;
 	}
 	const targets = roleTargets(env);
-	const running = docker([
-		"ps",
-		"-q",
-		"--filter",
-		`volume=${volume}`,
-	]).stdout.trim();
-	let container = running.split("\n")[0];
+	let holders = await volumeHolders(volume);
+	const leftover = holders.find((h) => h.name === tempName);
+	if (leftover) {
+		// A crashed earlier run; its postmaster must stop before anything else touches the volume.
+		await dockerAsync(["rm", "-f", tempName]);
+		holders = await volumeHolders(volume);
+	}
+	const live = holders.filter(
+		(h) => h.state !== "exited" && h.state !== "created" && h.state !== "dead",
+	);
+	if (live.some((h) => h.state !== "running") || live.length > 1)
+		throw new Error(
+			`${volume} is held by ${live.map((h) => `${h.name} (${h.state})`).join(", ")}; stop it and retry`,
+		);
+	let container = live[0]?.id;
 	let temporary = false;
+	const stopTemp = () => {
+		if (temporary) docker(["rm", "-f", tempName]);
+		temporary = false;
+	};
+	const onSignal = (signal) => {
+		stopTemp();
+		process.exit(signal === "SIGINT" ? 130 : 143);
+	};
 	if (!container) {
-		const started = docker([
+		const image = holders[0]?.image || POSTGRES_IMAGE;
+		process.once("SIGINT", onSignal);
+		process.once("SIGTERM", onSignal);
+		temporary = true;
+		// Self-stop after 120 s, so even a SIGKILLed wrapper leaves no postmaster behind for long.
+		const started = await dockerAsync([
 			"run",
 			"-d",
 			"--rm",
+			"--name",
+			tempName,
+			"--label",
+			"com.cogni.local-dev.role-align=true",
 			"-v",
 			`${volume}:/var/lib/postgresql/data`,
-			POSTGRES_IMAGE,
+			"--entrypoint",
+			"timeout",
+			image,
+			"120",
+			"docker-entrypoint.sh",
+			"postgres",
 		]);
-		if (started.status !== 0)
+		if (started.status !== 0) {
+			temporary = false;
 			throw new Error(
-				`could not start Postgres on ${volume}: ${started.stderr}`,
+				`could not start Postgres on ${volume} (another dev:stack may be aligning): ${started.stderr.trim()}`,
 			);
+		}
 		container = started.stdout.trim();
-		temporary = true;
 	}
 	try {
 		await waitFor(
-			() =>
-				docker(["exec", container, "pg_isready", "-U", "postgres", "-q"])
-					.status === 0,
+			async () =>
+				(
+					await dockerAsync([
+						"exec",
+						container,
+						"pg_isready",
+						"-U",
+						"postgres",
+						"-q",
+					])
+				).status === 0,
 			60_000,
 			"Postgres",
 		);
 		const psql = (sql) =>
-			docker(
+			dockerAsync(
 				[
 					"exec",
 					"-i",
@@ -209,7 +303,7 @@ export async function alignRoles(root, env) {
 				],
 				{ input: sql },
 			);
-		const read = psql(
+		const read = await psql(
 			`SELECT rolname, coalesce(rolpassword, '') FROM pg_authid WHERE rolname IN (${targets
 				.map((t) => `'${t.role}'`)
 				.join(",")});\n`,
@@ -234,13 +328,22 @@ export async function alignRoles(root, env) {
 				continue;
 			}
 			if (scramMatches(stored.get(role), password)) continue;
-			if (psql(alterRoleSql(role, password)).status !== 0)
-				throw new Error(`could not re-align ${role}`);
-			console.log(`[local-stack] roles: re-aligned ${role} to ${key}.`);
+			// Keep a failing statement (which holds the password) out of the server log.
+			const result = await psql(
+				`SET log_min_error_statement = panic;\nSET log_statement = 'none';\n${alterRoleSql(role, password)}`,
+			);
+			if (result.status !== 0) throw new Error(`could not re-align ${role}`);
+			console.log(
+				`[local-stack] roles: re-aligned ${role} to ${key} from ${envPath}.`,
+			);
 		}
 	} finally {
-		if (temporary) docker(["stop", container]);
+		stopTemp();
+		process.off("SIGINT", onSignal);
+		process.off("SIGTERM", onSignal);
 	}
+	if ((await dockerAsync(["inspect", tempName])).status === 0)
+		throw new Error(`${tempName} still exists; remove it before dev:stack`);
 }
 
 function gitOut(root, args) {
@@ -251,12 +354,25 @@ function gitOut(root, args) {
 /** B. Build (when the sidecar tree changed) and run the paper-trader sidecar. */
 export async function startSidecar(root, env, name = SIDECAR_CONTAINER) {
 	const port = localSidecarPort(env.PAPER_SIDECAR_URL);
-	if (port === null) return;
+	if (port === null) {
+		console.warn(
+			"[local-stack] sidecar: PAPER_SIDECAR_URL is unset or not loopback; paper orders will not fill locally.",
+		);
+		return;
+	}
 	const context = join(root, "sidecars/paper-trader");
-	const dirty = gitOut(root, ["status", "--porcelain", "--", context]) !== "";
+	const status = gitOut(root, ["status", "--porcelain", "--", context]);
+	const dirty =
+		status === ""
+			? ""
+			: `-dirty-${createHash("sha256")
+					.update(status)
+					.update(gitOut(root, ["diff", "HEAD", "--", context]))
+					.digest("hex")
+					.slice(0, 12)}`;
 	const tree =
 		(gitOut(root, ["rev-parse", "HEAD:sidecars/paper-trader"]) || "unknown") +
-		(dirty ? "-dirty" : "");
+		dirty;
 	const imageTree = docker([
 		"image",
 		"inspect",
@@ -264,7 +380,7 @@ export async function startSidecar(root, env, name = SIDECAR_CONTAINER) {
 		`{{ index .Config.Labels "${SIDECAR_TREE_LABEL}" }}`,
 		SIDECAR_IMAGE,
 	]).stdout.trim();
-	if (dirty || imageTree !== tree) {
+	if (imageTree !== tree) {
 		console.log(`[local-stack] sidecar: building ${SIDECAR_IMAGE} (${tree}).`);
 		const built = docker(
 			[
@@ -295,7 +411,12 @@ export async function startSidecar(root, env, name = SIDECAR_CONTAINER) {
 		"{{.State.Running}} {{.Image}}",
 		name,
 	]).stdout.trim();
-	if (current !== `true ${imageId}`) {
+	if (current.startsWith("true ") && current !== `true ${imageId}`) {
+		// Another worktree's stack may be reading it; never replace a running sidecar.
+		console.warn(
+			`[local-stack] sidecar: ${name} runs an older image; run pnpm dev:down to refresh it.`,
+		);
+	} else if (current !== `true ${imageId}`) {
 		docker(["rm", "-f", name]);
 		const started = docker([
 			"run",
@@ -357,8 +478,14 @@ async function main(argv) {
 		args.push("--build");
 	}
 	if (dockerUp()) {
-		await alignRoles(root, env);
-		await startSidecar(root, env);
+		await alignRoles(root, env, envPath);
+		try {
+			await startSidecar(root, env);
+		} catch (error) {
+			console.warn(
+				`[local-stack] sidecar: ${error.message}; continuing without it (paper orders will not fill).`,
+			);
+		}
 	} else {
 		console.warn(
 			"[local-stack] Docker is down; skipping role alignment and the paper sidecar.",
