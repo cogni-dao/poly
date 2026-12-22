@@ -37,10 +37,11 @@ export interface MakerEntryJournalDeps {
 	scope: MakerEntryScope;
 	revision(): number | undefined;
 	/**
-	 * task.1791071193 (poly-service-pool-statements, Disabled lane): true when the control
-	 * runtime's fence reads this account OFF at that exact revision. An armed or unarmed row
-	 * for a disabled lane records nothing the system reads, yet costs a transaction per
-	 * market per scan on the one-connection pool, so it is skipped. Absent = never skip.
+	 * task.1791071193 / bug.5242 (poly-service-pool-statements, Disabled lane): true when the
+	 * control runtime's fence last read this account OFF at that exact revision (ageless: Off at
+	 * a revision is permanent). An armed or unarmed row for a disabled lane records nothing the
+	 * system reads, yet costs a transaction per market per scan on the one-connection pool, so
+	 * it is skipped. Absent = never skip.
 	 */
 	disabled?(revision: number): boolean;
 	write: WriteMakerEntry;

@@ -12,6 +12,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { createEntryJournal } from "@/features/algorithms/market-maker/runtime/lane/entry-journal";
+import { createMakerControlFence } from "@/features/algorithms/market-maker/runtime/maker-control";
 import type { MakerEntry, WriteMakerEntry } from "@/ports";
 
 const NOW = Date.parse("2026-12-21T07:00:00Z");
@@ -113,5 +114,20 @@ describe("entry journal on a disabled lane (task.1791071193)", () => {
 		await j.drain();
 		expect(await queued).toBe(false);
 		await inFlight;
+	});
+
+	it("a control read that is a minute old still skips armed/unarmed, and still writes spent (bug.5242)", async () => {
+		let now = 1000;
+		const fence = createMakerControlFence(() => now);
+		fence.update("acct", { enabled: false, revision: 4 });
+		now += 60_000; // control reads failing for a minute: the five-second window is long gone
+		expect(fence.isOff("acct", 4)).toBe(false);
+		const write = vi.fn<WriteMakerEntry>(async () => "written");
+		const j = journal(write, (rev) => fence.isOffAtRevision("acct", rev));
+		expect(await j.record(entry("armed"))).toBe(false);
+		expect(await j.record(entry("unarmed"))).toBe(false);
+		expect(write).not.toHaveBeenCalled();
+		expect(await j.record(entry("spent"))).toBe(true);
+		expect(write).toHaveBeenCalledTimes(1);
 	});
 });
