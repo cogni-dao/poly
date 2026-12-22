@@ -319,27 +319,38 @@ GAMMA_KEEP = (
 )
 
 
+# Gamma /markets hides closed markets unless closed=true is sent, and with closed=true
+# it matches condition_ids reliably only when a limit is set (read 2026-12-22: six closed
+# sports markets, 0 of 6 found by default, 6 of 6 with closed=true&limit=5). A replay reads
+# games that have ended, so a market not found open is looked up again as closed.
+GAMMA_QUERIES = ({}, {"closed": "true", "limit": "5"})
+
+
 def _fetch_gamma(cond: str) -> Optional[dict[str, Any]]:
-    url = f"{GAMMA_URL}?{urllib.parse.urlencode({'condition_ids': cond})}"
     last: Optional[Exception] = None
-    for attempt in range(3):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "planner-replay-tape/1", "Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                rows = json.load(resp)
-            for m in rows:
-                if str(m.get("conditionId", "")).lower() == cond.lower():
-                    keep = {k: m.get(k) for k in GAMMA_KEEP}
-                    keep["events"] = [
-                        {k: e.get(k) for k in ("slug", "startTime", "endDate", "closed", "ended", "live", "period")}
-                        for e in (m.get("events") or [])
-                    ]
-                    return keep
-            return None
-        except Exception as exc:  # noqa: BLE001 - reported, then the tape fallback runs
-            last = exc
-            time.sleep(0.5 * (attempt + 1))
-    raise RuntimeError(f"{type(last).__name__}: {last}")
+    for extra in GAMMA_QUERIES:
+        url = f"{GAMMA_URL}?{urllib.parse.urlencode({'condition_ids': cond, **extra})}"
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "planner-replay-tape/1", "Accept": "application/json"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    rows = json.load(resp)
+                last = None
+                break
+            except Exception as exc:  # noqa: BLE001 - reported, then the tape fallback runs
+                last = exc
+                time.sleep(0.5 * (attempt + 1))
+        if last is not None:
+            raise RuntimeError(f"{type(last).__name__}: {last}")
+        for m in rows:
+            if str(m.get("conditionId", "")).lower() == cond.lower():
+                keep = {k: m.get(k) for k in GAMMA_KEEP}
+                keep["events"] = [
+                    {k: e.get(k) for k in ("slug", "startTime", "endDate", "closed", "ended", "live", "period")}
+                    for e in (m.get("events") or [])
+                ]
+                return keep
+    return None
 
 
 def load_gamma(conds: list[str], cache_path: Path, *, offline: bool, refresh: bool) -> dict[str, Optional[dict[str, Any]]]:
