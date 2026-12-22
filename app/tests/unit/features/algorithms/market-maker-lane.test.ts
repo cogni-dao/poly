@@ -3623,7 +3623,7 @@ describe("market-maker slate (task.1791071066)", () => {
 						expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
 					});
 
-					it("a control Off after the suspension still spends the record", async () => {
+					it("the lane's own Off call after a suspension spends the kept record (the control runtime reaches it only at the next enable)", async () => {
 						const r = riskState();
 						const { h } = await enabled(r);
 						await h.lane.suspend();
