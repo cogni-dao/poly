@@ -292,6 +292,10 @@ export const EVENT_NAMES = {
 	POLY_MAKER_READ_GATE_MINUTE: "poly.maker_read_gate.minute",
 	// bug.5281 — the guard exposure statement's plan, once per process.
 	POLY_MAKER_GUARD_READ_PLAN: "poly.maker_guard_read.plan",
+	// bug.5289 — one line per assignment-guard marks read: how many marks came from the
+	// feed, from kept final rows and from Gamma, the Gamma requests sent, and
+	// process-cumulative totals (with the old code's request count) that survive log loss.
+	POLY_MAKER_RISK_MARKS_READ: "poly.maker_risk_marks.read",
 	// task.1791071081: one line per re-rank of the market-maker's ranked universe — X and Y, the
 	// chosen markets with their inputs, and the first excluded markets with reasons (bug.5202:
 	// rank no longer releases a slot; an idle session yields one, `market_released slot_yield`). Carries planner_digest (the ranker lives in the planner dir).
