@@ -9,7 +9,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-
+import { hashCanonical } from "@/features/algorithms/contract";
 import {
 	DEFAULT_MARKET_MAKER_CONFIG,
 	type MarketMakerConfig,
@@ -246,6 +246,85 @@ describe("config.hedgeCapBasis unmatched (bug.5273)", () => {
 		expect(bidOf(planTwoSidedQuotes(input(holdings), UNMATCHED), B)).toBe(0.74);
 	});
 
+	it("works with the heavy token at index 1 (B): cap 0.20 against the unmatched 0.76 lot, today's 0.23", () => {
+		const holdings = [
+			{
+				tokenId: A,
+				shares: 5,
+				costUsdc: 1.2,
+				lots: [{ shares: 5, costUsdc: 1.2 }],
+			},
+			{
+				tokenId: B,
+				shares: 10,
+				costUsdc: 3.5 + 3.8,
+				lots: [
+					{ shares: 5, costUsdc: 3.5 },
+					{ shares: 5, costUsdc: 3.8 },
+				],
+			},
+		];
+		expect(bidOf(planTwoSidedQuotes(input(holdings), V1), A)).toBe(0.23);
+		expect(bidOf(planTwoSidedQuotes(input(holdings), UNMATCHED), A)).toBe(0.2);
+	});
+
+	it("concatenates the lots of a token held in two rows, in row order", () => {
+		const split = [
+			{
+				tokenId: A,
+				shares: 5,
+				costUsdc: 1.0,
+				lots: [{ shares: 5, costUsdc: 1.0 }],
+			},
+			{
+				tokenId: A,
+				shares: 5,
+				costUsdc: 1.45,
+				lots: [{ shares: 5, costUsdc: 1.45 }],
+			},
+			{
+				tokenId: B,
+				shares: 2,
+				costUsdc: 1.48,
+				lots: [{ shares: 2, costUsdc: 1.48 }],
+			},
+			{
+				tokenId: B,
+				shares: 3,
+				costUsdc: 2.22,
+				lots: [{ shares: 3, costUsdc: 2.22 }],
+			},
+		];
+		expect(bidOf(planTwoSidedQuotes(input(split), UNMATCHED), B)).toBe(0.67);
+	});
+
+	it("an unmatched lot priced above maxHedgePairSum leaves no hedge bid: pair_too_dear", () => {
+		const holdings = [
+			{
+				tokenId: A,
+				shares: 10,
+				costUsdc: 1.0 + 4.85,
+				lots: [
+					{ shares: 5, costUsdc: 1.0 },
+					{ shares: 5, costUsdc: 4.85 },
+				],
+			},
+			{
+				tokenId: B,
+				shares: 5,
+				costUsdc: 3.7,
+				lots: [{ shares: 5, costUsdc: 3.7 }],
+			},
+		];
+		expect(planTwoSidedQuotes(input(holdings), V1).reason).not.toBe(
+			"pair_too_dear",
+		);
+		expect(planTwoSidedQuotes(input(holdings), UNMATCHED)).toMatchObject({
+			status: "no_action",
+			reason: "pair_too_dear",
+		});
+	});
+
 	it("the config schema refuses hedgeCapBasis without engineVersion v1 and maxHedgePairSum", () => {
 		const base = { ...V1 } as Record<string, unknown>;
 		expect(
@@ -301,6 +380,20 @@ describe("marketMakerAccountFacts lots (bug.5273)", () => {
 				observedAtMs: NOW,
 			}),
 		);
+	});
+
+	it("key absent: the hashed facts are identical with or without lots on the exposure rows", () => {
+		const plain = marketMakerAccountFacts([row({})], "t1", NOW);
+		const withLots = marketMakerAccountFacts(
+			[
+				row({
+					lots: [{ shares: 5, costUsdc: 1, atMs: 1, clientOrderId: "a" }],
+				}),
+			],
+			"t1",
+			NOW,
+		);
+		expect(hashCanonical(withLots)).toBe(hashCanonical(plain));
 	});
 
 	it("key set: merges the rows of one token, orders by time then client order id (empty last), drops the sort keys", () => {
