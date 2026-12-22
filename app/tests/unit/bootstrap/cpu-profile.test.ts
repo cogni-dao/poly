@@ -24,19 +24,40 @@ import {
 	type V8CpuProfile,
 } from "@/bootstrap/cpu-profile";
 
-const frame = (id: number, functionName: string, url = "", lineNumber = 0) => ({
+const frame = (
+	id: number,
+	functionName: string,
+	url = "",
+	lineNumber = 0,
+	columnNumber?: number,
+) => ({
 	id,
-	callFrame: { functionName, url, lineNumber },
+	callFrame:
+		columnNumber === undefined
+			? { functionName, url, lineNumber }
+			: { functionName, url, lineNumber, columnNumber },
 });
 
 // Samples hit node 2 four times, node 3 twice, node 4 once; node 5 is the same function as node 2 at the same line.
 const PROFILE: V8CpuProfile = {
 	nodes: [
 		frame(1, "(root)"),
-		frame(2, "rankCandidates", "file:///app/.next/server/chunks/scan.js", 41),
+		frame(
+			2,
+			"rankCandidates",
+			"file:///app/.next/server/chunks/scan.js",
+			41,
+			6,
+		),
 		frame(3, "(garbage collector)"),
 		frame(4, "JSON.stringify"),
-		frame(5, "rankCandidates", "file:///app/.next/server/chunks/scan.js", 41),
+		frame(
+			5,
+			"rankCandidates",
+			"file:///app/.next/server/chunks/scan.js",
+			41,
+			6,
+		),
 	],
 	samples: [2, 2, 3, 5, 4, 3, 2],
 	// Each sample's time is the delta to the next one (the first delta is the start offset).
@@ -50,12 +71,31 @@ describe("summariseCpuProfile", () => {
 		expect(out.samples).toBe(7);
 		expect(out.total_ms).toBe(35);
 		expect(out.top.map((t) => [t.frame, t.self_ms])).toEqual([
-			["rankCandidates server/chunks/scan.js:42", 20],
+			["rankCandidates server/chunks/scan.js:42:7", 20],
 			["(garbage collector)", 10],
 			["JSON.stringify", 5],
 		]);
 		expect(out.top[0]?.pct).toBe(57.1);
 		expect(out.top[1]?.pct).toBe(28.6);
+	});
+
+	it("keeps one-letter functions on the same minified line apart by their column", () => {
+		const url = "file:///app/.next/server/chunks/lane.js";
+		const out = summariseCpuProfile({
+			nodes: [
+				frame(1, "(root)"),
+				frame(2, "e", url, 0, 120),
+				frame(3, "e", url, 0, 4200),
+				frame(4, "legacy", url, 7),
+			],
+			samples: [4, 2, 3, 3],
+			timeDeltas: [0, 3000, 1000, 1000],
+		});
+		expect(out.top.map((t) => t.frame)).toEqual([
+			"e server/chunks/lane.js:1:4201",
+			"legacy server/chunks/lane.js:8",
+			"e server/chunks/lane.js:1:121",
+		]);
 	});
 
 	it("returns at most the asked number of frames and tolerates an empty profile", () => {
