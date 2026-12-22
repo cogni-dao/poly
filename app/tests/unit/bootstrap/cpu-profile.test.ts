@@ -172,6 +172,21 @@ describe("createCpuProfiler", () => {
 		]);
 		expect(h.counts()).toEqual({ connected: 1, disconnected: 1 });
 		expect(h.logger.warn).not.toHaveBeenCalled();
+		expect(h.profiler.last()).toMatchObject({
+			trigger: "boot",
+			window_ms: BOOT_CAPTURE_MS,
+			samples: 7,
+			total_ms: 35,
+		});
+		expect(h.profiler.last()?.top).toHaveLength(3);
+	});
+
+	it("keeps no summary before the first capture ends or after a failed or disposed one", async () => {
+		const h = harness({ failAt: "Profiler.start" });
+		expect(h.profiler.last()).toBeNull();
+		h.profiler.captureAtBoot();
+		await h.settle();
+		expect(h.profiler.last()).toBeNull();
 	});
 
 	it("the boot capture runs once per process", async () => {

@@ -22,6 +22,7 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 
 // bug.5283: these tests read the event-loop line; the profiler has its own tests.
 const NO_PROFILER = {
+  last: () => null,
   captureAtBoot() {},
   onEventLoopMax() {},
   dispose() {},
@@ -333,6 +334,37 @@ describe("process health stall attribution fields (bug.5283)", () => {
       event: EVENT_NAMES.PROCESS_EVENT_LOOP_DELAY,
       cgroup_cpu_stat: null,
       cgroup_throttled_ms: null,
+    });
+    controller.abort();
+  });
+
+  it("carries the newest cpu capture on the process_health event, and omits it before the first", async () => {
+    const summary = {
+      trigger: "boot" as const,
+      at: "2026-12-22T12:00:00.000Z",
+      window_ms: 45_000,
+      samples: 9000,
+      total_ms: 45_000,
+      top: [{ frame: "hot app/x.ts:10", self_ms: 900, pct: 2 }],
+    };
+    let current: typeof summary | null = null;
+    const port = createMockPort();
+    const controller = new AbortController();
+    startProcessHealthPublisher({
+      port: port as never,
+      streamKey: "node:test:events",
+      signal: controller.signal,
+      logger: createMockLogger() as never,
+      environment: "test",
+      cpuProfiler: { ...NO_PROFILER, last: () => current },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(port.publish.mock.calls[0]?.[1]).not.toHaveProperty("cpuProfile");
+    current = summary;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(port.publish.mock.calls[1]?.[1]).toMatchObject({
+      type: "process_health",
+      cpuProfile: summary,
     });
     controller.abort();
   });

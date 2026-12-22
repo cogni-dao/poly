@@ -29,6 +29,7 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 export const BOOT_CAPTURE_MS = 45_000;
 export const STALL_CAPTURE_MS = 20_000;
 export const STALL_THRESHOLD_MS = 1_000;
+/** The manager's bound (bug.5283, 09:36Z): it limits the diagnostic's own overhead and gates no trading decision. */
 export const STALL_MIN_GAP_MS = 10 * 60_000;
 /** Sampling interval in microseconds (V8's default is 1000). */
 export const SAMPLING_INTERVAL_US = 5_000;
@@ -134,7 +135,19 @@ export interface CpuProfilerDeps {
 	readonly now?: () => number;
 }
 
+/** The newest finished capture, kept so the health read can carry it when the log line is dropped (bug.5261). */
+export interface LastCpuProfile {
+	readonly trigger: CpuProfileTrigger;
+	readonly at: string;
+	readonly window_ms: number;
+	readonly samples: number;
+	readonly total_ms: number;
+	readonly top: readonly CpuProfileFrame[];
+}
+
 export interface CpuProfiler {
+	/** Summary of the newest finished capture, or null before the first one. */
+	last(): LastCpuProfile | null;
 	/** Start the one boot capture; a second call does nothing. */
 	captureAtBoot(): void;
 	/** Report a minute's event-loop max; over the threshold, starts a stall capture if allowed. */
@@ -174,6 +187,7 @@ export function createCpuProfiler(deps: CpuProfilerDeps): CpuProfiler {
 	let bootStarted = false;
 	let lastStallStartMs: number | null = null;
 	let disposed = false;
+	let lastSummary: LastCpuProfile | null = null;
 	let current: { timer: unknown; release: () => void } | null = null;
 
 	const capture = async (trigger: CpuProfileTrigger, windowMs: number) => {
@@ -198,6 +212,14 @@ export function createCpuProfiler(deps: CpuProfilerDeps): CpuProfiler {
 			if (disposed) return;
 			if (!stopped?.profile) throw new Error("no_profile");
 			const summary = summariseCpuProfile(stopped.profile);
+			lastSummary = {
+				trigger,
+				at: new Date(now()).toISOString(),
+				window_ms: windowMs,
+				samples: summary.samples,
+				total_ms: summary.total_ms,
+				top: summary.top,
+			};
 			deps.logger.info(
 				{
 					event: EVENT_NAMES.PROCESS_CPU_PROFILE,
@@ -236,6 +258,7 @@ export function createCpuProfiler(deps: CpuProfilerDeps): CpuProfiler {
 	};
 
 	return {
+		last: () => lastSummary,
 		captureAtBoot() {
 			if (bootStarted || active || disposed) return;
 			bootStarted = true;

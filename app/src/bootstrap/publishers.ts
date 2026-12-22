@@ -219,6 +219,10 @@ export function startProcessHealthPublisher({
         eventLoopDelayMs: eventLoopDelayP99Ms,
         environment,
       };
+      const lastProfile = profiler.last();
+      if (lastProfile) {
+        event.cpuProfile = { ...lastProfile, top: [...lastProfile.top] };
+      }
       await port.publish(streamKey, event);
     } catch (err) {
       logger.warn(
