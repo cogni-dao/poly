@@ -2284,7 +2284,9 @@ describe("market-maker slate (task.1791071066)", () => {
 		expect([...h.observed()].sort()).toEqual(
 			[ids[1] as string, ids[2] as string].sort(),
 		);
-		for (let i = 0; i < 13; i += 1) {
+		// Rank decides the victim only once no armed witness is inside its
+		// first-entry window after its start (bug.5287).
+		for (let i = 0; i < 16; i += 1) {
 			h.nowRef.ms += 10_000;
 			await h.poll();
 		}
@@ -4395,6 +4397,8 @@ function allSportsHarness(opts: {
 	readonly liveSlots?: number;
 	readonly lookaheadMs?: number;
 	readonly visibleIds?: Set<string> | null;
+	/** Markets whose universe row has no two-sided book (the kickoff flush). */
+	readonly flushedIds?: Set<string>;
 	readonly version?: string;
 }) {
 	const clock = { ms: (opts.nowMs ?? BASE_NOW) + (opts.startOffsetMs ?? 0) };
@@ -4446,6 +4450,10 @@ function allSportsHarness(opts: {
 			sport: m.sportTag ?? m.eventSlug.split("-")[0] ?? null,
 		},
 	}));
+	const universeRow = <T extends { conditionId: string }>(c: T) =>
+		opts.flushedIds?.has(c.conditionId)
+			? { ...c, bestBid: null, bestAsk: null }
+			: c;
 	const observationSlots = opts.observationSlots ?? 10;
 	const liveSlots = opts.liveSlots ?? observationSlots;
 	const lane = startMarketMakerLane({
@@ -4468,12 +4476,12 @@ function allSportsHarness(opts: {
 			},
 		},
 		listGameMarkets: async () =>
-			candidates.map((c) => withNormalizedLifecycle(c, clock.ms)),
+			candidates.map((c) => withNormalizedLifecycle(universeRow(c), clock.ms)),
 		listUniverse: async () => ({
 			markets: (opts.visibleIds
 				? candidates.filter((c) => opts.visibleIds?.has(c.conditionId))
 				: candidates
-			).map((c) => withNormalizedLifecycle(c, clock.ms)),
+			).map((c) => withNormalizedLifecycle(universeRow(c), clock.ms)),
 			truncatedByType: {},
 			pageCapRows: 2500,
 		}),
@@ -8640,5 +8648,76 @@ describe("market-maker entry config hash stamp (task.1791071163)", () => {
 		const { entryConfigHash: _drop, ...bare } = ASSIGNMENT;
 		const decision = await decideWith(bare);
 		expect("entryConfigHash" in decision).toBe(false);
+	});
+});
+
+describe("armed witness inside its entry window is not an eviction victim (bug.5287)", () => {
+	const T0 = Date.parse("2026-12-15T10:00:00Z");
+	const NINE_HOURS_MS = 9 * 3_600_000;
+	const market = (conditionId: string, startMs: number, sport = "nfl") => ({
+		conditionId,
+		eventSlug: `${sport}-${conditionId.slice(2)}-2026-12-15`,
+		sportTag: sport,
+		startMs,
+		period: null as string | null,
+		volumeUsd: 5_000,
+	});
+	// The kickoff flush drops the armed market from the ranked universe (no_book)
+	// while it stays armed; a newcomer then needs the only slot.
+	async function flushedAtStart(offsetAfterStartMs: number, slots = 1) {
+		const startMs = T0 + 20_000;
+		const visibleIds = new Set(["0xarmed"]);
+		const flushedIds = new Set<string>();
+		const h = allSportsHarness({
+			nowMs: T0,
+			observationSlots: slots,
+			liveSlots: slots,
+			lookaheadMs: NINE_HOURS_MS,
+			visibleIds,
+			flushedIds,
+			markets: [
+				// The game has not started on the feed yet (explicit pre-start period),
+				// so the lane waits for the live transition read.
+				{ ...market("0xarmed", startMs), period: "Scheduled" },
+				market("0xnew", T0 + 60_000, "nhl"),
+				market("0xfar", T0 + 3_600_000, "mlb"),
+			],
+		});
+		await h.prepare();
+		if (slots > 1) {
+			visibleIds.add("0xfar");
+			await h.run();
+		}
+		expect(h.observed()).toContain("0xarmed");
+		// Game reads keep arriving every few seconds, as the live feed does.
+		while (h.clock.ms + 4_000 < startMs + offsetAfterStartMs) {
+			h.advanceTo(h.clock.ms + 4_000);
+			await h.poll();
+		}
+		h.advanceTo(startMs + offsetAfterStartMs);
+		await h.poll();
+		flushedIds.add("0xarmed");
+		visibleIds.add("0xnew");
+		await h.run();
+		return h;
+	}
+
+	it("keeps the armed witness and makes the newcomer wait when no other victim exists", async () => {
+		const h = await flushedAtStart(6_000);
+		expect(h.observed()).toEqual(["0xarmed"]);
+		await h.lane.stop();
+	});
+
+	it("evicts it as before once its window has closed (a delayed game stays evictable)", async () => {
+		const h = await flushedAtStart(31_000);
+		expect(h.observed()).toEqual(["0xnew"]);
+		await h.lane.stop();
+	});
+
+	it("takes another prepared market's slot for the newcomer and keeps the armed witness", async () => {
+		const h = await flushedAtStart(6_000, 2);
+		// The newcomer takes the far market's slot, not the armed witness's.
+		expect(h.observed().sort()).toEqual(["0xarmed", "0xnew"]);
+		await h.lane.stop();
 	});
 });
