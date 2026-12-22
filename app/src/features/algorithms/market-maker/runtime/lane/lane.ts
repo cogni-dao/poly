@@ -1369,7 +1369,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			reason,
 			at: new Date(now()).toISOString(),
 		});
-		// Newest first out of the map's insertion order, bounded by the slate limit.
+		// Oldest first in insertion order; the oldest goes when over the slate limit.
 		while (restoreOutcomes.size > MARKET_MAKER_SLATE_ITEM_LIMIT)
 			restoreOutcomes.delete(restoreOutcomes.keys().next().value as string);
 	};
