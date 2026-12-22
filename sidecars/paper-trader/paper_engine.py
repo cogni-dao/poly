@@ -73,6 +73,8 @@ from nautilus_trader.model.identifiers import InstrumentId, TradeId, TraderId, V
 from nautilus_trader.model.objects import Money
 from nautilus_trader.trading.strategy import Strategy
 
+from recorder import Recorder
+
 log = logging.getLogger("poly-paper-sidecar")
 
 VENUE = Venue("POLYMARKET")
@@ -253,8 +255,17 @@ class Gateway(Strategy):
 class AccountEngine:
     """One paper account: one NautilusTrader matching engine plus receipts."""
 
-    def __init__(self, account_id: str, starting_balance: float, *, boot_id: str, queue_position: bool) -> None:
+    def __init__(
+        self,
+        account_id: str,
+        starting_balance: float,
+        *,
+        boot_id: str,
+        queue_position: bool,
+        recorder: Optional[Recorder] = None,
+    ) -> None:
         self.key = account_key(account_id)
+        self.recorder = recorder or Recorder.disabled()
         self.starting_balance = starting_balance
         self.boot_id = boot_id
         self.faulted: Optional[str] = None
@@ -463,6 +474,7 @@ class AccountEngine:
                 po.maker_rebate += -commission
             po.liquidity.append(event.liquidity_side.name)
             po.fill_ts.append(event.ts_event)
+            self.recorder.fill(self.key, po, event)
             log.info(
                 "order filled",
                 extra={
@@ -560,8 +572,18 @@ MarketSource = Callable[[str, Deadline], Awaitable[Any]]
 class Venue:
     """Process registry of account engines plus the shared-feed fan-out."""
 
-    def __init__(self, feed: MarketFeed, market_source: MarketSource, *, boot_id: str, queue_position: bool) -> None:
+    def __init__(
+        self,
+        feed: MarketFeed,
+        market_source: MarketSource,
+        *,
+        boot_id: str,
+        queue_position: bool,
+        recorder: Optional[Recorder] = None,
+    ) -> None:
         self.feed = feed
+        self.recorder = recorder or Recorder.disabled()
+        self.recorder.attach(clock=feed.now_ns, on_release=self.recorder_released)
         self.market_source = market_source
         self.boot_id = boot_id
         self.queue_position = queue_position
@@ -583,7 +605,13 @@ class Venue:
             raise VenueError(422, "paper_account_invalid")
         account = self.accounts.get(account_id)
         if account is None:
-            account = AccountEngine(account_id, starting_balance, boot_id=self.boot_id, queue_position=self.queue_position)
+            account = AccountEngine(
+                account_id,
+                starting_balance,
+                boot_id=self.boot_id,
+                queue_position=self.queue_position,
+                recorder=self.recorder,
+            )
             self.accounts[account_id] = account
         elif account.starting_balance != starting_balance:
             raise VenueError(409, "account_seed_mismatch")
@@ -624,12 +652,18 @@ class Venue:
         True only right after a settle with no await pending, so the caller
         can apply its command before any later event."""
         market.last_used_ns = time.time_ns()
-        if market.condition_id not in self.subscribed:
-            self.feed.subscribe(list(market.iids))
-            self.subscribed.add(market.condition_id)
+        cid = market.condition_id
+        fresh = not self._feed_held(cid)
+        self.recorder.touch(market)
+        if cid not in self.subscribed:
+            if fresh:
+                self.feed.subscribe(list(market.iids))
+                self._mark_tokens("subscribe", market)
+            self.subscribed.add(cid)
         while True:
             await self.settle(deadline)
             if all(self.feed.book_ready(i) for i in market.iids):
+                self.recorder.record_instruments(market, self.feed)
                 return True
             try:
                 left = deadline.remaining()
@@ -654,14 +688,17 @@ class Venue:
     # ── fan-out (called by the feed, on the owner loop) ────────────────────
 
     def on_deltas(self, deltas: OrderBookDeltas) -> None:
+        self.recorder.deltas(deltas)
         for account in list(self.token_engines.get(deltas.instrument_id, ())):
             account.run([deltas])
 
     def on_instrument(self, instrument: Any) -> None:
+        self.recorder.instrument(instrument)
         for account in list(self.token_engines.get(instrument.id, ())):
             account.run([instrument])
 
     def on_trade(self, trade: TradeTick) -> None:
+        self.recorder.trade(trade)  # RECORD_RAW_ONLY: before the mirror
         mirror = self._mirror(trade)
         holders = set(self.token_engines.get(trade.instrument_id, ()))
         mirror_holders = set(self.token_engines.get(mirror.instrument_id, ())) if mirror is not None else set()
@@ -701,6 +738,8 @@ class Venue:
         )
 
     def on_gap(self, iids: list[InstrumentId]) -> None:
+        for iid in iids:
+            self.recorder.marker("gap", iid=iid, epoch=self.feed.epoch(iid), cause="feed")
         tainted = 0
         for iid in iids:
             for account in self.token_engines.get(iid, ()):
@@ -723,12 +762,39 @@ class Venue:
                 continue
             if any(a.has_open_on(i) for i in market.iids for a in self.token_engines.get(i, ())):
                 continue
-            self.feed.unsubscribe(list(market.iids))
+            # The recorder holds its own count: a token it holds stays on the
+            # shared stream after the last account lets go.
+            if not self.recorder.holds(market.condition_id):
+                self.feed.unsubscribe(list(market.iids))
+                self._mark_tokens("unsubscribe", market)
             self.subscribed.discard(market.condition_id)
             for iid in market.iids:
                 for account in list(self.token_engines.pop(iid, ())):
                     account.drop_book(iid, now)
             log.info("market left the shared stream", extra={"event": EVENT_MARKET_UNSUBSCRIBED})
+
+    def _feed_held(self, condition_id: str) -> bool:
+        return condition_id in self.subscribed or self.recorder.holds(condition_id)
+
+    def _mark_tokens(self, kind: str, market: Market) -> None:
+        for token, iid in zip(market.token_ids, market.iids):
+            self.recorder.marker(
+                kind, iid=iid, token_id=token, condition_id=market.condition_id, epoch=self.feed.epoch(iid)
+            )
+
+    def recorder_released(self, condition_id: str) -> None:
+        """The recorder let a market go (closed or 6 h): leave the shared
+        stream unless an account still holds it."""
+        market = self.markets.get(condition_id)
+        if market is None or condition_id in self.subscribed:
+            return
+        self.feed.unsubscribe(list(market.iids))
+        self._mark_tokens("unsubscribe", market)
+
+    def account_token_count(self, feed_subscribed: int) -> int:
+        """`/readyz` counts only account-held tokens: the feed's count minus
+        tokens only the recorder holds."""
+        return max(0, feed_subscribed - self.recorder.recorder_only_tokens(self.subscribed))
 
     def start(self, interval_s: float = 30.0) -> None:
         async def loop() -> None:

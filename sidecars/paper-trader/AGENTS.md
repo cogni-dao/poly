@@ -35,13 +35,14 @@ Hosted paper venue for Poly. Each paper account owns one streaming NautilusTrade
 }
 ```
 
-**External deps:** `nautilus_trader[polymarket]` (pinned), `fastapi`, `uvicorn`, `pydantic`, `httpx`.
+**External deps:** `nautilus_trader[polymarket]` (pinned), `fastapi`, `uvicorn`, `pydantic`, `httpx`, `s3fs` (recorder object store).
 
 ## Public Surface
 
 - `server.py` — FastAPI routes, request mapping, receipts, deadlines, bootId.
 - `paper_engine.py` — `Venue` (accounts, market admission, event fan-out, housekeeping) and `AccountEngine` (one `BacktestEngine` per account: `L2_MBP`, `trade_execution=True`, `queue_position` per `PAPER_QUEUE_POSITION`, `PolymarketFeeModel`, `use_message_queue=False`).
 - `live_feed.py` — one NT `TradingNode` with NT's `PolymarketDataClient` (public market WS, random placeholder credentials, no authenticated calls, no execution client) and a fan-out actor that hands every book delta, trade print and instrument update to the `Venue`.
+- `recorder.py` — market-tape recorder (task.1791071223, hub `hosted-market-tape`); see Recorder below.
 - `tests/` — hosted-engine and HTTP-contract suites on a recorded real public market-WS tape (`tests/fixtures/*.market-ws.json.gz`, decoded by NT's own parsers in `tests/tape_feed.py`). One opt-in live test (`PAPER_LIVE_TEST=1`, optional `PAPER_LIVE_CONDITION`). The image `test` stage runs the suite; `base` copies its proof, so red tests block publication.
 
 ## Matching (all NautilusTrader, none in Poly)
@@ -71,12 +72,22 @@ Every response carries header `X-Paper-Boot-Id`; every receipt carries `bootId`.
 | `POST /orders/{id}/cancel` | Cancel | `204` | `404` not open/unknown, `410` prior boot, `503`, `504` |
 | `GET /orders/{id}` | Status | `200 OrderReceipt` | `404`, `410` prior boot, `503 feed_gap_unknown` |
 | `GET /balance`, `/portfolio`, `/history?account_id` | Engine account state | `200` | `404 account_not_found` |
+| `GET /recorder-v1` | Recorder counters (additive) | `200 {enabled:false, reason}` when off; else `{enabled, root, events, bytes, flush_age_s, buffer_depth, buffer_bytes, bytes_today, upload_failures, dropped_events, markets_held, total_events, total_bytes, seq, cap_reached}` | — |
 
 Receipts match `OrderReceiptSchema`. Statuses: `open`, `partial`, `filled`, `canceled`, `error`. `fill_price`, `total_shares`, `fees_usdc` appear only once shares have filled and come from NT fills. `attributes` carries `tokenId`, `outcome`, `side`, `price`, `originalSize`, `sizeMatched`, `liquidity` (MAKER/TAKER per fill), `post_only`, `engine`.
 
 `action_deadline_at_ms` (optional) bounds market discovery, book wait and command. Expired work returns `504` and creates no order.
 
 Market identity: `market_id` `prediction-market:polymarket:<conditionId>` (or `attributes.condition_id`); the condition must be `0x` + 64 hex and resolve on CLOB `/markets/{id}` to exactly two tokens. Non-maker outcomes resolve by token id, outcome index, then outcome name (case-insensitive).
+
+## Recorder (off unless configured)
+
+- **On when** `PAPER_RECORD_URI` (`file://…`, tests and local runs) or all four `POLY_TAPE_S3_ENDPOINT|BUCKET|WRITE_KEY_ID|WRITE_SECRET` are set (catalog rows, `workloads: [paper-trader]`, `required: false`). Otherwise it logs `adapter.paper_sidecar.recorder_disabled` once and changes nothing.
+- **Store:** `<uri>/<DEPLOY_ENVIRONMENT>/<bootId>/`, one writer per root. `data/…` is NautilusTrader's `ParquetDataCatalog` (raw `OrderBookDelta`, `TradeTick`, instruments). `tables/{feed_markers,paper_commands,paper_fills}` are pyarrow Parquet. Markers (subscribe, unsubscribe, raw_book, book_reset, gap, reconnect, boot_start, boot_end, record_release), commands (place maker, place taker FOK, place order, cancel: receipt time, request, result or refusal) and fills share one `seq` counter. The account id is stored only as `account_key`.
+- **Raw only:** `Venue.on_trade` records before `_mirror`. `Venue` and `LiveFeed` call the injected recorder; `MarketFeed` and the prior HTTP routes are unchanged.
+- **Holds:** an account touch holds the market until the CLOB reports `closed` (polled at most every 5 min) or 6 h after first touch. `Venue.housekeep` unsubscribes a token only when no account and no recorder holds it; `/readyz` counts only account-held tokens.
+- **Write path:** the feed thread only appends. Flush every 300 s or 100,000 events and once on shutdown. Buffer cap 200,000 events and 40 MB (estimated); past it the oldest batch is dropped and a `gap` marker (`cause=recorder_buffer_overflow`) is written. A failed upload retries at the next flush. Each flush logs `adapter.paper_sidecar.recorder_flushed` (events, bytes, flush_age_s, buffer_depth, bytes_today, upload_failures). 2 GB a day in-process cap: no new market, `recorder_cap_reached`.
+- **No NautilusTrader call off the loop thread.** `write_data` in a worker hung forever beside a live `TradingNode`. The loop thread builds each Arrow table (slices of 10,000 rows, yielding between slices: 22 ms for the 11,365-event NFL tape); one worker thread does only pyarrow encode and fsspec upload.
 
 ## Honesty rules
 
@@ -88,7 +99,7 @@ Market identity: `market_id` `prediction-market:polymarket:<conditionId>` (or `a
 ## Memory and lifetime
 
 - Closed orders and positions are purged from NT caches 60 s after close; receipts of closed orders are kept 24 h for reads.
-- Markets with no open order for 10 min are unsubscribed from the feed. Workload request: 768Mi.
+- Markets with no open order for 10 min are unsubscribed from the feed unless the recorder holds them. Workload request: 768Mi.
 - Settlement payouts are not credited (pre-existing gap); resolved markets simply stop printing.
 
 ## Notes
