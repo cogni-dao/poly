@@ -3314,12 +3314,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				);
 				continue;
 			}
-			const declineReason = full
-				? "slate_full"
-				: limited
-					? String(limitHalt)
-					: (definitive ??
-						(!riskClear ? "risk_unavailable" : "market_not_verified"));
+			// bug.5292 validation (wia-7084e46e): a full slate no longer declines,
+			// so the label names the limit or the definitive reason.
+			const declineReason = limited
+				? String(limitHalt)
+				: (definitive ??
+					(!riskClear ? "risk_unavailable" : "market_not_verified"));
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
