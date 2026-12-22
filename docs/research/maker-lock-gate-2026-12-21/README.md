@@ -8,8 +8,19 @@ Pre-registered test, fit stage done, holdout pending. Item: [spike.5021](https:/
 |---|---|
 | Pre-registration | frozen, 2026-12-21 |
 | Fit set: games 2026-12-05 to 12-21 09:00Z | done: 5,983 markets with an eligible print, 2,888 events (6,729 universe markets; 36 unresolved or not decisive) |
-| Holdout: games 2026-12-21 09:00Z to 12-22 09:00Z | not pulled; tape pull no earlier than 12-22 21:00Z, verdict after it |
+| Holdout: games 2026-12-21 09:00Z to 12-22 09:00Z | tapes pulled 12-22 21:08Z for counts only; thresholds not met (259 markets with an eligible opportunity, 85 events; need 300 and 150). Extension rule applies; see Holdout window extension. `report.py` not run; no settlement joined. |
 | Verdict | pending the holdout; this README gets a Verdict section from the holdout run |
+
+## Holdout window extension (pre-registered rule, counts from tapes only)
+
+Scripts unchanged: sha256 prefixes of `common`, `universe`, `tapes`, `units`, `report` equal `PREREGISTRATION.txt` (2d69231a, 8d03b07f, db7abe15, d97e099e, 32d08584) and `git diff scripts/` was clean on 2026-12-22 21:08Z. Counts below come from `universe.py`, `tapes.py` and `units.py` only; no settlement was read and `report.py` has not run.
+
+| Window (scheduled starts) | Universe markets | Markets with an eligible opportunity | Events | Meets 300 and 150 |
+|---|---|---|---|---|
+| [12-21 09:00Z, 12-22 09:00Z) | 286 | 259 | 85 | no |
+| extension 1: to 12-22 21:00Z | 398 | 353 | 142 | no (events short by 8) |
+
+Extension 2 (to 12-23 09:00Z) is required and uses the same rule. Its games have not started. The pull is at least 12 h after the last start in the extended window, so no earlier than 12-23 21:00Z, then `report.py ... --holdout fit_gate.json` runs once. Three extension blocks are allowed; two are expected to suffice. The preliminary tape pulls are repeated at the final pull, which replaces them.
 
 ## Fit-stage result (N = 10 minutes, per-share, event-cluster bootstrap)
 
