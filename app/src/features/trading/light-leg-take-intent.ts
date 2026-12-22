@@ -41,6 +41,8 @@ export function lightLegTakeIntent(args: {
 	readonly clientOrderId: string;
 	readonly take: QuoteTakeIntent;
 	readonly lineage: object;
+	/** Resolved entry config hash, stamped beside the lineage (task.1791071163). */
+	readonly entryConfigHash?: string;
 }): OrderIntent {
 	return {
 		provider: "polymarket",
@@ -58,6 +60,9 @@ export function lightLegTakeIntent(args: {
 			allow_taker: true,
 			light_leg_take: true,
 			...args.lineage,
+			...(args.entryConfigHash
+				? { entry_config_hash: args.entryConfigHash }
+				: {}),
 		},
 	};
 }

@@ -1168,6 +1168,37 @@ describe("quote session", () => {
 		}
 	});
 
+	it("stamps the entry config hash on a pending quote row only when the decision carries one (task.1791071163)", async () => {
+		const entryConfigHash = `sha256:${"e".repeat(64)}`;
+		const stamped = harness({
+			decide: () =>
+				decision({
+					signature: "plan-stamped",
+					orders: [quote(A, 0.47)],
+					entryConfigHash,
+				}),
+		});
+		await stamped.session.idle();
+		expect(stamped.pendingRows.length).toBeGreaterThan(0);
+		for (const row of stamped.pendingRows) {
+			expect(row.intent.attributes?.entry_config_hash).toBe(entryConfigHash);
+			expect(row.intent.attributes?.config_hash).toBe(
+				`sha256:${"c".repeat(64)}`,
+			);
+		}
+		await stamped.session.stop();
+		const bare = harness({
+			decide: () =>
+				decision({ signature: "plan-bare", orders: [quote(A, 0.47)] }),
+		});
+		await bare.session.idle();
+		expect(bare.pendingRows.length).toBeGreaterThan(0);
+		for (const row of bare.pendingRows) {
+			expect(row.intent.attributes).not.toHaveProperty("entry_config_hash");
+		}
+		await bare.session.stop();
+	});
+
 	describe("every cancel leaves on its frame (task.1791071082)", () => {
 		const eagerOf =
 			(armed: { on: boolean; orderIds: string[] }) =>
@@ -3545,6 +3576,28 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			});
 			return { h, reads: () => reads };
 		}
+
+		it("stamps the entry config hash on the take row beside the lineage (task.1791071163)", async () => {
+			const entryConfigHash = `sha256:${"e".repeat(64)}`;
+			const { h } = takeHarness(
+				filled,
+				decision({
+					signature: "take",
+					reason: "light_leg_take",
+					quoting: false,
+					takes: [TAKE],
+					entryConfigHash,
+				}),
+			);
+			h.fireTimer();
+			await h.session.idle();
+			const take = h.intents.find(
+				(intent) => intent.attributes?.placement === "market_fok",
+			);
+			expect(take?.attributes?.entry_config_hash).toBe(entryConfigHash);
+			expect(take?.attributes?.config_hash).toBe(`sha256:${"c".repeat(64)}`);
+			await h.session.stop();
+		});
 
 		it("sends one fill-or-kill BUY with the opt-in, amount floored to the cent", async () => {
 			const { h } = takeHarness(filled);
