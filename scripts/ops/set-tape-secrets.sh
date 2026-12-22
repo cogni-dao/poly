@@ -11,16 +11,17 @@
 #   1. writes POLY_TAPE_S3_{ENDPOINT,BUCKET,WRITE_KEY_ID,WRITE_SECRET} for the
 #      paper-trader sidecar on preview and candidate-a through the operator
 #      secrets API (POST /api/v1/nodes/poly/secrets);
-#   2. sets the GitHub Actions secrets POLY_TAPE_S3_READ_KEY_ID and
-#      POLY_TAPE_S3_READ_SECRET, and the variables POLY_TAPE_S3_ENDPOINT and
-#      POLY_TAPE_S3_BUCKET, on cogni-dao/poly (for the hosted backtest runner).
+#   2. only if every node write succeeded, sets the GitHub Actions secrets
+#      POLY_TAPE_S3_{ENDPOINT,BUCKET,READ_KEY_ID,READ_SECRET} on cogni-dao/poly
+#      (for the hosted backtest runner).
+# Run it after PR 668 (which declares these keys for paper-trader) is merged.
 # It prints only written, version and path per key. No value goes to argv, a
 # log, the screen or shell history: values reach curl and gh on stdin.
 #
 # Needs: a Cogni API key with the `secrets_manager` grant on node poly
 # (`developer` alone answers 403), `gh` signed in with admin on cogni-dao/poly,
 # curl and jq. Akash does not reload secrets: the values take effect at the
-# sidecar's next real deployment (a flight or promotion that changes it).
+# sidecar's next deployment that changes its rendered state.
 # See https://cognidao.org/knowledge/node-self-serve-secrets and
 # https://cognidao.org/knowledge/akash-secret-needs-redeploy.
 
@@ -53,7 +54,8 @@ ask WRITE_KEY_ID "R2 write Access Key ID"
 ask WRITE_SECRET "R2 write Secret Access Key"
 ask READ_KEY_ID "R2 read Access Key ID"
 ask READ_SECRET "R2 read Secret Access Key"
-R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+[[ "$R2_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] || { echo "R2 account id must be 32 hex characters (not a URL)" >&2; exit 1; }
+R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"  # default jurisdiction; EU/FedRAMP buckets need another host
 
 echo "Will write 4 keys each to: ${ENVS[*]} (node $NODE via $OPERATOR_URL),"
 echo "and 2 secrets + 2 variables to GitHub $REPO."
@@ -75,47 +77,46 @@ put_secret() { # put_secret ENV KEY VALUE
   resp="${resp%$'\n'*}"
   if [ "$status" != "200" ] && [ "$status" != "201" ]; then
     printf '%-12s %-28s FAILED http=%s code=%s\n' "$env" "$key" "$status" \
-      "$(printf '%s' "$resp" | jq -r '.errorCode // .code // .error // "unknown"' 2>/dev/null || echo unknown)"
+      "$(printf '%s' "$resp" | jq -r '(.errorCode // .code // (.error | strings) // "unknown") | tostring' 2>/dev/null || echo unknown)"
     return 1
   fi
   printf '%s' "$resp" | jq -r --arg env "$env" --arg key "$key" \
     '"\($env)\t\($key)\twritten=\(.written)\tversion=\(.version)\tpath=\(.path // .logicalPath // "?")"'
-  if [ "$(printf '%s' "$resp" | jq -r '(.written == true) and ((.version // 0) > 0)')" != "true" ]; then
-    echo "  ^ not a valid receipt (needs written=true and version>0)" >&2
+  if [ "$(printf '%s' "$resp" | jq -r --arg p "cogni/$env/$NODE/$key" \
+      '(.written == true) and ((.version | type) == "number") and (.version > 0) and ((.path // .logicalPath) == $p)')" != "true" ]; then
+    echo "  ^ not a valid receipt (needs written=true, numeric version>0, path cogni/$env/$NODE/$key)" >&2
     return 1
   fi
 }
 
 fail=0
+# The first write proves the grant and the custodian; stop before anything else on failure.
+put_secret "${ENVS[0]}" POLY_TAPE_S3_ENDPOINT "$R2_ENDPOINT" || { echo "First write failed; nothing else was written." >&2; exit 1; }
+first=1
 for env in "${ENVS[@]}"; do
-  put_secret "$env" POLY_TAPE_S3_ENDPOINT "$R2_ENDPOINT" || fail=1
+  if [ "$first" = 1 ]; then first=0; else put_secret "$env" POLY_TAPE_S3_ENDPOINT "$R2_ENDPOINT" || fail=1; fi
   put_secret "$env" POLY_TAPE_S3_BUCKET "$R2_BUCKET" || fail=1
   put_secret "$env" POLY_TAPE_S3_WRITE_KEY_ID "$WRITE_KEY_ID" || fail=1
   put_secret "$env" POLY_TAPE_S3_WRITE_SECRET "$WRITE_SECRET" || fail=1
 done
+if [ "$fail" -ne 0 ]; then
+  echo "Some node writes failed; GitHub was not touched. Rerun is safe (each write is a versioned set)." >&2
+  exit 1
+fi
 
 gh_secret() { # value on stdin; gh prints nothing we keep
-  if printf '%s' "$2" | gh secret set "$1" -R "$REPO" >/dev/null 2>&1; then
+  local err
+  if err="$(printf '%s' "$2" | gh secret set "$1" -R "$REPO" 2>&1 >/dev/null)"; then
     printf 'github\t%s\tsecret set\n' "$1"
   else
-    printf 'github\t%s\tFAILED\n' "$1"; fail=1
-  fi
-}
-gh_variable() {
-  if printf '%s' "$2" | gh variable set "$1" -R "$REPO" >/dev/null 2>&1; then
-    printf 'github\t%s\tvariable set\n' "$1"
-  else
-    printf 'github\t%s\tFAILED\n' "$1"; fail=1
+    printf 'github\t%s\tFAILED: %s\n' "$1" "$(printf '%s' "$err" | head -1)"; fail=1
   fi
 }
 gh_secret POLY_TAPE_S3_READ_KEY_ID "$READ_KEY_ID"
 gh_secret POLY_TAPE_S3_READ_SECRET "$READ_SECRET"
-gh_variable POLY_TAPE_S3_ENDPOINT "$R2_ENDPOINT"
-gh_variable POLY_TAPE_S3_BUCKET "$R2_BUCKET"
+gh_secret POLY_TAPE_S3_ENDPOINT "$R2_ENDPOINT"
+gh_secret POLY_TAPE_S3_BUCKET "$R2_BUCKET"
 
 unset COGNI_SECRETS_API_KEY WRITE_SECRET READ_SECRET WRITE_KEY_ID READ_KEY_ID
-if [ "$fail" -ne 0 ]; then
-  echo "Some writes failed; rerun is safe (each write is a versioned set)." >&2
-  exit 1
-fi
-echo "Done. The sidecar uses the keys from its next deployment on each lane."
+if [ "$fail" -ne 0 ]; then echo "Some GitHub writes failed; rerun is safe." >&2; exit 1; fi
+echo "Done. Each lane's sidecar uses the keys from its next deployment that changes the paper-trader (a same-SHA flight can be a no-op)."
