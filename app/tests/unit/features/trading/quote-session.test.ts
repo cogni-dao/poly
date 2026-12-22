@@ -123,9 +123,12 @@ function harness(options: {
 	isMakerOrderSettled?: (args: { order_id: string }) => Promise<boolean>;
 	initialBatch?: {
 		allowsDispatch(): boolean;
+		waitsForControl?(): boolean;
 		committed?: Promise<boolean>;
 		onAccepted?(): Promise<boolean>;
 	};
+	/** bug.5291: tokens whose dispatch-fence refusal the control runtime tagged as a stale read. */
+	staleFenceTokens?: readonly string[];
 	placeFailureToken?: string;
 	/** Venue answer for a light-leg take (`market_fok`): a receipt or a thrown error. */
 	takeResult?: (intent: OrderIntent) => Partial<OrderReceipt> | Error;
@@ -381,6 +384,9 @@ function harness(options: {
 					name: "PolyTradeExecutorError",
 					code: "not_authorized",
 					reason: "dispatch_fence",
+					...(options.staleFenceTokens?.includes(token)
+						? { fenceCause: "control_stale" }
+						: {}),
 				});
 				throw error;
 			}
@@ -783,6 +789,78 @@ describe("quote session", () => {
 		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 		await h.session.idle();
 		expect(h.intents).toHaveLength(0);
+	});
+
+	it("waits, neither stopped nor latched, while the first batch gate answers a stale control read (bug.5291)", async () => {
+		let stale = true;
+		const h = harness({
+			initialBatch: {
+				allowsDispatch: () => !stale,
+				waitsForControl: () => stale,
+			},
+			decide: () =>
+				decision({
+					signature: "first",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				}),
+		});
+		await h.session.idle();
+		expect(h.intents).toHaveLength(0);
+		expect(h.session.state()).toBe("ready");
+		expect(h.session.firstBatchPending()).toBe(true);
+		stale = false;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.intents).toHaveLength(2);
+		expect(h.session.firstBatchPending()).toBe(false);
+	});
+
+	it("returns a first batch to pending when every leg is refused by a stale control read, and retries after the cooldown (bug.5291)", async () => {
+		let refusing = false;
+		let released = false;
+		const h = harness({
+			initialBatch: { allowsDispatch: () => !refusing },
+			staleFenceTokens: [A, B],
+			beforeDispatch: () => {
+				if (!released) refusing = true;
+			},
+			decide: () =>
+				decision({
+					signature: "first",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				}),
+		});
+		await h.session.idle();
+		expect(h.intents).toHaveLength(0);
+		expect(h.session.state()).toBe("ready");
+		expect(h.session.firstBatchPending()).toBe(true);
+		refusing = false;
+		released = true;
+		h.tick(6_000);
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.intents).toHaveLength(2);
+		expect(h.session.state()).toBe("resting");
+	});
+
+	it("stops, as before, when only some legs are refused by a stale read (bug.5291)", async () => {
+		let refusing = false;
+		const h = harness({
+			initialBatch: { allowsDispatch: () => !refusing },
+			staleFenceTokens: [A],
+			beforeDispatch: () => {
+				refusing = true;
+			},
+			decide: () =>
+				decision({
+					signature: "first",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				}),
+		});
+		await h.session.idle();
+		// Leg B was refused with no stale cause: the batch is not all fence_refused.
+		expect(h.session.state()).toBe("stopped");
+		expect(h.session.firstBatchPending()).toBe(false);
 	});
 
 	it("summarizes denied evaluations independently of venue acknowledgment", async () => {

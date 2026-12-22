@@ -1748,6 +1748,13 @@ export function startMakerControlRuntime(deps: {
 	};
 	poll();
 	const timer = setInterval(poll, 1_000);
+	function staleOnlyRefusal(account: string, revision?: number): boolean {
+		const rev = fence.revision(account);
+		if (rev === undefined || !active()) return false;
+		if (revision !== undefined && revision !== rev) return false;
+		if (!fence.staleOnly(account, rev)) return false;
+		return admitted.get(account) === rev || staleTeardownAtMs.has(account);
+	}
 	return {
 		revision(account: string) {
 			return fence.revision(account);
@@ -1759,6 +1766,15 @@ export function startMakerControlRuntime(deps: {
 		/** Ageless Off-at-revision for the entry journal's skip (bug.5242). */
 		isOffAtRevision(account: string, revision: number): boolean {
 			return fence.isOffAtRevision(account, revision);
+		},
+		/**
+		 * bug.5291: the control read is stale and nothing else (enabled at this
+		 * revision, refused only by the 5 s fence). Also true between the stale
+		 * teardown and the suspend it triggers. Off, a new revision, a stopped
+		 * runtime and a missing snapshot answer no.
+		 */
+		controlStale(account: string, revision?: number): boolean {
+			return staleOnlyRefusal(account, revision);
 		},
 		capture(account: string): (() => boolean) | null {
 			const rev = fence.revision(account);
@@ -1797,6 +1813,10 @@ export function startMakerControlRuntime(deps: {
 		) {
 			const rev = fence.revision(account);
 			inflight.set(account, (inflight.get(account) ?? 0) + 1);
+			// bug.5291: whether the composed gate refused this order because the
+			// control read was stale and nothing else. The executor reports every
+			// dispatch-fence refusal alike, so the cause is read here, per order.
+			let staleRefusal = false;
 			try {
 				return await executor.placeIntent(
 					{
@@ -1810,6 +1830,8 @@ export function startMakerControlRuntime(deps: {
 							admitted.get(account) === rev &&
 							fence.allows(account, rev) &&
 							(dispatchFence?.() ?? true);
+						staleRefusal =
+							!allowed && rev !== undefined && staleOnlyRefusal(account, rev);
 						if (allowed)
 							deps.emit(
 								{
@@ -1823,6 +1845,11 @@ export function startMakerControlRuntime(deps: {
 						return allowed;
 					},
 				);
+			} catch (error) {
+				if (staleRefusal && error instanceof Error)
+					(error as Error & { fenceCause?: string }).fenceCause =
+						"control_stale";
+				throw error;
 			} finally {
 				inflight.set(account, (inflight.get(account) ?? 1) - 1);
 			}

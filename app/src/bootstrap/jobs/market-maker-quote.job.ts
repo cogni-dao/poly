@@ -231,6 +231,7 @@ export function startMarketMakerQuoteJob(
 			...session.holdings(),
 			inventory: runtime.inventory(),
 		}),
+		firstBatchPending: () => session.firstBatchPending(),
 		stop(mode) {
 			stopping ??= (async () => {
 				unsubscribe();

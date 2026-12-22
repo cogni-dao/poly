@@ -3475,6 +3475,8 @@ function createContainer(): Container {
 							lane: { ...resolvedLane, createdByUserId },
 							isCurrent: current,
 							captureExecution: () => controlRuntime.capture(billingAccountId),
+							controlStale: (revision) =>
+								controlRuntime.controlStale(billingAccountId, revision),
 							// task.1791071081 — the ranked universe, with truncation reported.
 							// task.1791071173 — through the process-wide shared source.
 							listUniverse: (window) =>
