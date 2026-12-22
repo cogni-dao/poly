@@ -110,7 +110,21 @@ export function rankMarketsAtVersion(
 	version: MarketRankerVersion,
 	request: MarketRankRequest,
 ): MarketRankResult {
-	return { ...rankMarkets(request, version.config), version: version.id };
+	// A version with a type set ranks only its types, so replaying a stored
+	// snapshot at that version gives the lane's bytes. The lane filters first
+	// (the universe, `candidates` and the rank line count the same rows), so
+	// here the filter changes nothing (idempotent). No set: the request as is.
+	const kept = version.marketTypes;
+	const typed =
+		kept === undefined
+			? request
+			: {
+					...request,
+					markets: request.markets.filter((market) =>
+						kept.includes(market.marketType.trim().toLowerCase()),
+					),
+				};
+	return { ...rankMarkets(typed, version.config), version: version.id };
 }
 
 /**

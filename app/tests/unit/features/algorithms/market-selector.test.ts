@@ -187,12 +187,12 @@ const VERSION_PINS: Readonly<
 		config:
 			"sha256:999927c843f9d9fff9755a4fc5e9d74d690c1d04ab5a2098463f102c96b4eac2",
 		selection: [
-			"ed77bc01bc2b8a1fa92f045d9a4e8cca419f191afe6119135eff9a038d22a671",
-			"08f1433ffe5a143a4d55daa1949b15f04493a5db8632c9c3060e4fa795435a06",
-			"be3fbb0c59e30f168b5737fac30f4e8ed3d5c6f01991b2cb077cb7498c5fd11f",
-			"cd45c99b81407d0950dc1646212cf400919874d8abe434c3b6bbfe02f0d8984e",
-			"6c4ceadf5b058214b9b1a887acc29e66fe9e51c3561766a7975f4fc3cd634bb2",
-			"6e7159554411bd77400ef328dcbb8b6049f144fa6f736f8bb47e3244a0e2a896",
+			"b3cd97c62c8828b36af341246811cca8a84389f3d8f8c64bb5f7cb1f379d7efc",
+			"8cc71fab8d27a24fa394bc14d7f34a5e08da4565382eae2f151087c4ad9fff25",
+			"d954df1e8dd8fb9710b3d4af29511f4a67730e39000051865aadb6041b08f71e",
+			"67fbd11399ca62facb6e9b05fcd2e42f6def74cd5a4c674944eb53659a871051",
+			"3e723876cfd33ad64bf4489046cb054aa1a9a097bca6935c6784e5fe17e53c05",
+			"b2c47885579f4ebdf667b9b076ffe02303a59c55ed50d3f4ab75b90e92c4f891",
 		],
 	},
 };
@@ -230,6 +230,25 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 			expect(Object.keys(MARKET_RANKER_VERSIONS)).toContain(id);
 			expect(MARKET_RANKER_MARKET_TYPES[id]?.length).toBeGreaterThan(0);
 		}
+	});
+
+	it("ranking a stored snapshot at v1.3 drops spreads; v1.2 ranks them (replay matches the lane)", () => {
+		const v12 = resolveMarketRankerVersion("market-ranker/v1.2");
+		const v13 = resolveMarketRankerVersion("market-ranker/v1.3");
+		if (!v12 || !v13) throw new Error("versions must resolve");
+		const spreadsAt = (version: typeof v12) =>
+			snapshotRequests.reduce(
+				(n, request) =>
+					n +
+					rankMarketsAtVersion(version, request).ranked.filter(
+						(m) =>
+							request.markets.find((r) => r.conditionId === m.conditionId)
+								?.marketType === "spreads",
+					).length,
+				0,
+			);
+		expect(spreadsAt(v12)).toBeGreaterThan(0);
+		expect(spreadsAt(v13)).toBe(0);
 	});
 
 	it("filterMarketTypes hands a version without a set its input untouched, and removes a type from one with a set", () => {
