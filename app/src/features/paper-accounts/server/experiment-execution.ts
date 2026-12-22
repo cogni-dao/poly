@@ -88,13 +88,19 @@ export function createPreviewPaperExperimentExecution(deps: {
 	const startedAt = Date.now();
 	const allowedEnvironment = () =>
 		deps.environment === "preview" || deps.environment === "local";
+	// bug.5247: a de-enrolled account (retired, never assigned, no reservation)
+	// is an ordinary account; only `includeDeenrolled` readers still see its row.
 	const readMany = async (
 		tx: Pick<Database, "execute">,
 		accounts: string[],
+		includeDeenrolled = false,
 	) => {
 		if (accounts.length === 0) return [];
 		if (accounts.length > 100)
 			throw new Error("experiment_control_batch_too_large");
+		const deenrolledFilter = includeDeenrolled
+			? sql``
+			: sql`and not (e.retired_at is not null and e.assignment_id is null and e.reserved_action_key is null)`;
 		const rows = await tx.execute(sql`select e.*,
       (b.owner_user_id=e.owner_user_id and w.created_by_user_id=e.owner_user_id
        and w.custodial_consent_actor_kind='agent' and w.custodial_consent_actor_id=e.owner_user_id
@@ -122,11 +128,15 @@ export function createPreviewPaperExperimentExecution(deps: {
       where e.billing_account_id in (${sql.join(
 				accounts.map((account) => sql`${account}`),
 				sql`,`,
-			)}) limit 100`);
+			)})
+      ${deenrolledFilter} limit 100`);
 		return rows as unknown as Experiment[];
 	};
-	const read = async (tx: Pick<Database, "execute">, account: string) =>
-		(await readMany(tx, [account]))[0] ?? null;
+	const read = async (
+		tx: Pick<Database, "execute">,
+		account: string,
+		includeDeenrolled = false,
+	) => (await readMany(tx, [account], includeDeenrolled))[0] ?? null;
 	let enrollmentRead: Promise<Experiment[]> | undefined;
 	const readControls = async (accounts: string[]) => {
 		if (accounts.length === 0) return [];
@@ -246,7 +256,7 @@ export function createPreviewPaperExperimentExecution(deps: {
 		stop,
 		authorizeDispatch,
 		async assertVenue(account, venue) {
-			const row = await read(deps.db, account);
+			const row = await read(deps.db, account, true);
 			if (
 				row &&
 				(venue !== "paper" ||

@@ -74,6 +74,8 @@ export type RawAlgorithmNetPnlRow = {
 	outcomes_as_of: string | Date | null;
 	modes: string[] | null;
 	settled_markets: number | string;
+	/** Present only with `last_markets`. */
+	oldest_resolved_at?: string | Date | null;
 	outcome_conflicts: number | string;
 	lookback_truncated: number | string;
 	lookback_complete: boolean;
@@ -176,12 +178,17 @@ export function algorithmNetPnlSelect(args: {
 	lookbackStart: string;
 	/** task.1791071198: also return per-condition rows. Needs `mode`; absent = same SQL as before. */
 	perCondition?: boolean | undefined;
+	/** Keep only the N most recent settled markets of the window (task.1791071206). */
+	lastMarkets?: number | undefined;
 }): SQL {
 	const f = polyCopyTradeFills;
 	const pc = Boolean(args.perCondition && args.mode);
 	const start = sql`${args.windowStart}::timestamptz`;
 	const end = sql`${args.windowEnd}::timestamptz`;
 	const lookback = sql`${args.lookbackStart}::timestamptz`;
+	// last_markets: the `settled` CTE ranks the terminal conditions of the window by resolved_at
+	// desc, then condition id, and keeps N BEFORE its correlated conflict / truncated subqueries
+	// run; `cand` and `coverage` stay whole-window. Absent, `settled` reads `cond` as before.
 	return sql`
 		WITH f AS (
 			SELECT
@@ -293,7 +300,7 @@ export function algorithmNetPnlSelect(args: {
 				AND resolved_at < ${end}
 		),
 		settled AS (
-			SELECT c.condition_id,
+			SELECT c.condition_id${args.lastMarkets ? sql`, c.resolved_at` : sql``},
 				(SELECT
 					count(DISTINCT w.token_id) FILTER (WHERE w.outcome = 'winner' AND w.payout IS NULL) > 1
 					OR count(*) FILTER (WHERE w.outcome = 'winner') = 0
@@ -311,7 +318,14 @@ export function algorithmNetPnlSelect(args: {
 						AND old.observed_at < ${lookback}
 						-- Only an older realized fill truncates; an unfilled requote does not.
 						AND (old.shares > 0 OR old.status IN ('filled', 'partial'))) AS truncated
-			FROM cond c
+			FROM ${
+				args.lastMarkets
+					? sql`(SELECT * FROM cond
+				WHERE terminal AND resolved_at >= ${start} AND resolved_at < ${end}
+				ORDER BY resolved_at DESC, condition_id
+				LIMIT ${args.lastMarkets}) c`
+					: sql`cond c`
+			}
 			WHERE c.terminal AND c.resolved_at >= ${start} AND c.resolved_at < ${end}
 		),
 		coverage AS (
@@ -518,6 +532,7 @@ export function algorithmNetPnlSelect(args: {
 			(SELECT max(outcome_updated_at) FROM oc) AS outcomes_as_of,
 			(SELECT array_agg(DISTINCT mode ORDER BY mode) FROM f) AS modes,
 			(SELECT count(*) FROM settled) AS settled_markets,
+			${args.lastMarkets ? sql`(SELECT min(resolved_at) FROM settled) AS oldest_resolved_at,` : sql``}
 			(SELECT count(*) FROM settled WHERE conflict) AS outcome_conflicts,
 			(SELECT count(*) FROM settled WHERE truncated) AS lookback_truncated,
 			(SELECT complete FROM coverage) AS lookback_complete,
@@ -744,6 +759,9 @@ export function composeAlgorithmNetPnl(args: {
 		...(args.query.mode ? { mode: args.query.mode } : {}),
 		window_start: new Date(args.query.window_start).toISOString(),
 		window_end: new Date(args.query.window_end).toISOString(),
+		...(args.query.last_markets
+			? { last_markets: args.query.last_markets }
+			: {}),
 		lookback_start: args.lookbackStart,
 		read_at: isoOf(row.read_at),
 		outcomes_as_of: row.outcomes_as_of ? isoOf(row.outcomes_as_of) : null,
@@ -796,6 +814,13 @@ export function composeAlgorithmNetPnl(args: {
 			outcome_conflicts: conflicts,
 			lookback_truncated: truncated,
 			lookback_complete: row.lookback_complete,
+			...(args.query.last_markets
+				? {
+						oldest_resolved_at: row.oldest_resolved_at
+							? isoOf(row.oldest_resolved_at)
+							: null,
+					}
+				: {}),
 		},
 		open: {
 			markets: int(row.open_markets),
@@ -930,6 +955,7 @@ export async function getAlgorithmNetPnlForAccount(
 				windowEnd: new Date(query.window_end).toISOString(),
 				lookbackStart,
 				perCondition: query.per_condition === "true",
+				lastMarkets: query.last_markets,
 			}),
 		),
 	);
