@@ -533,15 +533,30 @@ export type CandidateObservationDecision =
 			readonly bookAgeMs?: number;
 	  };
 
+/**
+ * One bounded retry for a book that has not landed yet. An armed candidate runs
+ * it from its scheduled start; a never-armed live candidate (`entryPhase: live`,
+ * task.1791071225) runs the same window from its first read, because its start
+ * is already in the past. Same window, same reasons, no new gate.
+ */
 function isTransientBookGraceActive(
-	candidate: { readonly startMs: number; readonly ready: boolean },
+	candidate: {
+		readonly startMs: number;
+		readonly ready: boolean;
+		readonly liveFirstReadMs?: number | undefined;
+	},
 	failure: ReadinessFailure,
 	atMs: number,
 ): boolean {
+	if (!MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS.has(failure.reason)) {
+		return false;
+	}
+	const graceFromMs = candidate.ready
+		? candidate.startMs
+		: candidate.liveFirstReadMs;
 	return (
-		candidate.ready &&
-		MARKET_MAKER_TRANSIENT_BOOK_GRACE_REASONS.has(failure.reason) &&
-		atMs <= candidate.startMs + MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS
+		graceFromMs !== undefined &&
+		atMs <= graceFromMs + MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS
 	);
 }
 
@@ -631,6 +646,7 @@ export function classifyObservationCondition(input: {
 		readonly eventSlug: string;
 		readonly startMs: number;
 		readonly ready: boolean;
+		readonly liveFirstReadMs?: number | undefined;
 		readonly tokens: readonly {
 			readonly tokenId: string;
 			readonly outcome: string;
@@ -664,7 +680,11 @@ export function classifyObservationCondition(input: {
 				: { bookAgeMs: input.factsFailure.bookAgeMs };
 		if (
 			isTransientBookGraceActive(
-				{ startMs: reconciledStartMs, ready: input.candidate.ready },
+				{
+					startMs: reconciledStartMs,
+					ready: input.candidate.ready,
+					liveFirstReadMs: input.candidate.liveFirstReadMs,
+				},
 				input.factsFailure,
 				input.observedAtMs,
 			)
@@ -701,6 +721,8 @@ export function evaluateCandidateObservation(input: {
 		readonly requiresLivePeriod: boolean;
 		readonly startMs: number;
 		readonly ready: boolean;
+		/** First read of a never-armed live candidate; starts its book grace. */
+		readonly liveFirstReadMs?: number | undefined;
 		readonly tokens: readonly {
 			readonly tokenId: string;
 			readonly outcome: string;
@@ -717,7 +739,13 @@ export function evaluateCandidateObservation(input: {
 	const period = normalizedPeriod(input.market?.state?.period);
 	const condition = classifyObservationCondition({
 		conditionId: input.conditionId,
-		candidate: input.candidate,
+		candidate: {
+			...input.candidate,
+			liveFirstReadMs:
+				input.entryPhase === "live"
+					? input.candidate.liveFirstReadMs
+					: undefined,
+		},
 		market: input.market,
 		period,
 		observedAtMs: input.observedAtMs,
@@ -1237,6 +1265,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			lastReadMs: number | null;
 			lastSequence: number | null;
 			firstLive?: { at: number; deadline: number };
+			/** First read of a never-armed live candidate: start of its book grace. */
+			liveFirstReadMs?: number;
 			/** Restored armed witness this process has not yet read pregame. */
 			unseenPregame?: boolean;
 		}
@@ -1553,6 +1583,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			candidate.ready = false;
 		}
 		const previous = candidate.lastReadMs;
+		if (liveEntry && !candidate.ready) {
+			candidate.liveFirstReadMs ??= read.observedAtMs;
+		}
 		candidate.lastReadMs = read.observedAtMs;
 		candidate.lastSequence = read.sequence ?? null;
 		const decision = evaluateCandidateObservation({
@@ -1563,6 +1596,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				requiresLivePeriod: candidate.requiresLivePeriod,
 				startMs: candidate.startMs,
 				ready: candidate.ready,
+				liveFirstReadMs: candidate.liveFirstReadMs,
 				tokens: candidate.assignment.tokens,
 			},
 			market: read.market,
@@ -1585,6 +1619,33 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 		switch (decision.lifecycle) {
 			case "dropped": {
+				// A never-armed live candidate has no readiness to lose, so say why
+				// it left; throttled per condition and reason.
+				if (
+					liveEntry &&
+					!candidate.ready &&
+					!throttled(
+						skippedAtMs,
+						`live_dropped:${conditionId}:${decision.reason}`,
+					)
+				) {
+					log.info(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "entry_live_dropped",
+							condition_id: conditionId,
+							event_id: candidate.eventId,
+							event_slug: candidate.eventSlug,
+							reason: decision.reason,
+							...(decision.bookAgeMs === undefined
+								? {}
+								: { book_age_ms: decision.bookAgeMs }),
+							period: normalizedPeriod(read.market?.state?.period),
+							observed_at_ms: read.observedAtMs,
+						},
+						"maker live entry candidate dropped",
+					);
+				}
 				loseReadiness(conditionId, candidate, read.observedAtMs, {
 					reason: decision.reason,
 					...(decision.bookAgeMs === undefined
