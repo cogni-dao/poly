@@ -7,7 +7,7 @@
 	{
 		"env": "preview",
 		"base_url": "https://poly-preview.cognidao.org",
-		"key_var": "COGNI_NODE_API_KEY_PREVIEW"
+		"key_var": "COGNI_PREVIEW_FLEET_OPERATOR_KEY"
 	},
 	{
 		"env": "candidate-a",
