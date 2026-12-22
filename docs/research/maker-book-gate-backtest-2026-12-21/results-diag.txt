@@ -1,0 +1,7 @@
+nhl-wsh-tor-2026-12-21-b.jsonl cycles 570 intents 177 postOnlyRejects 0 fills 1
+[
+  [ 'quoted', 2037 ],
+  [ 'pair_too_dear:pair_sum', 231 ],
+  [ 'price_velocity_pause:book_mid_swing', 8 ],
+  [ 'extreme_odds:fair_outside_band', 4 ]
+]

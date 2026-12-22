@@ -1,0 +1,43 @@
+B-SERIES: CHOOSES AN EXPERIMENT, NEVER JUDGES A PRESET (bid rounding floor (production))
+
+== FIT: gate | fills kept (share) | 60s c/sh (n) | 300s c/sh (n) | 300s by event (t, events) | withheld fills 300s
+P               |  134 (1.00) |  -3.28 (125) |  -6.25 (83) | -6.07 (t -5.89, 4) | – (0)
+K1 imb<0.2      |  109 (0.81) |  -3.21 (100) |  -6.49 (68) | -6.42 (t -6.19, 4) | -5.13 (15)
+K1 imb<0.33     |   98 (0.73) |  -3.17 (89) |  -6.75 (66) | -6.66 (t -6.43, 4) | -4.29 (17)
+K1 imb<0.5      |   65 (0.49) |  -2.17 (56) |  -5.53 (34) | -7.47 (t -5.32, 3) | -6.74 (49)
+K2 down>=0.5t   |  108 (0.81) |  -3.25 (99) |  -6.20 (63) | -6.08 (t -6.00, 4) | -6.40 (20)
+K2 down>=1t     |  129 (0.96) |  -3.22 (120) |  -6.25 (78) | -6.07 (t -5.89, 4) | -6.20 (5)
+K3 touch<50     |   24 (0.18) |  -1.31 (24) |  -4.81 (24) | -3.78 (t -1.25, 4) | -6.83 (59)
+K3 touch<200    |   14 (0.10) |  -0.39 (14) |  -5.82 (14) | -6.85 (t -4.13, 3) | -6.33 (69)
+K3 touch<1000   |    0 (0.00) |      – (0) |      – (0) | – (t –, 0) | -6.25 (83)
+  K1 imb<0.2 minus P at 300s by event: cbb-nfl-txam -0.23; cs2-buster-shad -0.21; cwbb-del-buck -0.98; nhl-wsh-tor 0.00
+  K1 imb<0.33 minus P at 300s by event: cbb-nfl-txam -0.23; cs2-buster-shad -0.50; cwbb-del-buck -1.61; nhl-wsh-tor 0.00
+  K1 imb<0.5 minus P at 300s by event: cbb-nfl-txam -0.92; cs2-buster-shad 1.35; cwbb-del-buck -2.56; nhl-wsh-tor –
+  K2 down>=0.5t minus P at 300s by event: cbb-nfl-txam 0.08; cs2-buster-shad -0.13; cwbb-del-buck 0.00; nhl-wsh-tor 0.00
+  K2 down>=1t minus P at 300s by event: cbb-nfl-txam 0.00; cs2-buster-shad -0.01; cwbb-del-buck 0.00; nhl-wsh-tor 0.00
+  K3 touch<50 minus P at 300s by event: cbb-nfl-txam -0.23; cs2-buster-shad 11.01; cwbb-del-buck -1.61; nhl-wsh-tor 0.00
+  K3 touch<200 minus P at 300s by event: cbb-nfl-txam -0.92; cs2-buster-shad –; cwbb-del-buck -1.61; nhl-wsh-tor 0.00
+  K3 touch<1000 minus P at 300s by event: cbb-nfl-txam –; cs2-buster-shad –; cwbb-del-buck –; nhl-wsh-tor –
+  P per event 300s: cbb-nfl-txam -8.83 (9); cs2-buster-shad -6.26 (59); cwbb-del-buck -5.19 (8); nhl-wsh-tor -4.00 (7)
+  descriptive: through-prints 132 300s -6.23; at-level 2 300s -7.00; spread 1 tick 0 300s –; spread >=2 134 300s -6.25
+
+== TEST: gate | fills kept (share) | 60s c/sh (n) | 300s c/sh (n) | 300s by event (t, events) | withheld fills 300s
+P               |  366 (1.00) |  -2.15 (352) |  -5.31 (333) | -3.03 (t -1.83, 4) | – (0)
+K1 imb<0.2      |  306 (0.84) |  -2.33 (292) |  -6.43 (273) | -2.56 (t -1.41, 4) | -0.19 (60)
+K1 imb<0.33     |  254 (0.69) |  -1.69 (240) |  -5.61 (221) | -3.40 (t -1.55, 4) | -4.72 (112)
+K1 imb<0.5      |  173 (0.47) |  -2.10 (159) |  -7.89 (153) | -4.31 (t -1.93, 4) | -3.12 (180)
+K2 down>=0.5t   |  292 (0.80) |  -2.12 (289) |  -4.50 (270) | -2.79 (t -1.82, 4) | -8.78 (63)
+K2 down>=1t     |  337 (0.92) |  -1.96 (324) |  -4.47 (305) | -2.83 (t -1.81, 4) | -14.50 (28)
+K3 touch<50     |   79 (0.22) |  -1.30 (69) |  -3.16 (63) | -2.46 (t -1.90, 4) | -5.81 (270)
+K3 touch<200    |   14 (0.04) |  -3.29 (14) |  -3.71 (14) | -3.40 (t -2.24, 4) | -5.38 (319)
+K3 touch<1000   |    0 (0.00) |      – (0) |      – (0) | – (t –, 0) | -5.31 (333)
+  K1 imb<0.2 minus P at 300s by event: cbb-applst-grmbst 2.25; cs2-buster-shad -1.38; dota2-spirit1-ic 0.42; nhl-wsh-tor 0.60
+  K1 imb<0.33 minus P at 300s by event: cbb-applst-grmbst -1.95; cs2-buster-shad -0.55; dota2-spirit1-ic 0.42; nhl-wsh-tor 0.60
+  K1 imb<0.5 minus P at 300s by event: cbb-applst-grmbst -1.95; cs2-buster-shad -2.48; dota2-spirit1-ic -1.28; nhl-wsh-tor 0.60
+  K2 down>=0.5t minus P at 300s by event: cbb-applst-grmbst 0.19; cs2-buster-shad 0.80; dota2-spirit1-ic 0.00; nhl-wsh-tor 0.00
+  K2 down>=1t minus P at 300s by event: cbb-applst-grmbst -0.08; cs2-buster-shad 0.91; dota2-spirit1-ic 0.00; nhl-wsh-tor 0.00
+  K3 touch<50 minus P at 300s by event: cbb-applst-grmbst 0.46; cs2-buster-shad 2.51; dota2-spirit1-ic -1.28; nhl-wsh-tor 0.60
+  K3 touch<200 minus P at 300s by event: cbb-applst-grmbst 0.46; cs2-buster-shad -0.23; dota2-spirit1-ic -2.28; nhl-wsh-tor 0.60
+  K3 touch<1000 minus P at 300s by event: cbb-applst-grmbst –; cs2-buster-shad –; dota2-spirit1-ic –; nhl-wsh-tor –
+  P per event 300s: cbb-applst-grmbst -6.05 (11); cs2-buster-shad -5.77 (294); dota2-spirit1-ic -0.22 (23); nhl-wsh-tor -0.10 (5)
+  descriptive: through-prints 358 300s -5.54; at-level 8 300s 4.00; spread 1 tick 34 300s -12.24; spread >=2 332 300s -4.52
