@@ -894,9 +894,16 @@ export function createMarketMakerFactsFeed(
 			metadataListeners.add(onObservation);
 			return () => metadataListeners.delete(onObservation);
 		},
+		// bug.5275 slice 2: the lane ends a session when two good reads are further apart
+		// than this. Today that is 2 polls (a poll of slack), so one failed poll in
+		// between leaves the next good read at 2 polls plus jitter, a few ms over, and the
+		// held read is lost at the gap check. The hold counts polls, so the limit counts
+		// them too: the polls held, plus the same 2. At 0 the value is exactly today's;
+		// at 1 it is 3 polls, so a held poll cannot trip it. The cap is unchanged.
 		gameGapLimitMs: Math.min(
 			60_000,
-			2 * (deps.gameRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs),
+			(2 + missedPollsHeld) *
+				(deps.gameRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs),
 		),
 		gameObservation: () => observation,
 		subscribeGame(onObservation) {
