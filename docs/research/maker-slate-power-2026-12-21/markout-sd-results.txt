@@ -1,0 +1,14 @@
+  60s markout USDC: per fill mean -0.0643 sd 0.2650 (n=1260); per market mean -0.3434 sd 0.8186 (n=236)
+    markout/market n*: paired rho 0.5 (sd_diff=sd)    r_min 0.10 USDC/market ->    672 markets
+    markout/market n*: paired rho 0.5 (sd_diff=sd)    r_min 0.25 USDC/market ->    107 markets
+    markout/market n*: paired rho 0.5 (sd_diff=sd)    r_min 0.50 USDC/market ->     27 markets
+    markout/market n*: independent (sqrt2*sd)         r_min 0.10 USDC/market ->   1343 markets
+    markout/market n*: independent (sqrt2*sd)         r_min 0.25 USDC/market ->    215 markets
+    markout/market n*: independent (sqrt2*sd)         r_min 0.50 USDC/market ->     54 markets
+ 300s markout USDC: per fill mean -0.0837 sd 0.5585 (n=1260); per market mean -0.4468 sd 1.5889 (n=236)
+    markout/market n*: paired rho 0.5 (sd_diff=sd)    r_min 0.10 USDC/market ->   2530 markets
+    markout/market n*: paired rho 0.5 (sd_diff=sd)    r_min 0.25 USDC/market ->    405 markets
+    markout/market n*: paired rho 0.5 (sd_diff=sd)    r_min 0.50 USDC/market ->    101 markets
+    markout/market n*: independent (sqrt2*sd)         r_min 0.10 USDC/market ->   5061 markets
+    markout/market n*: independent (sqrt2*sd)         r_min 0.25 USDC/market ->    810 markets
+    markout/market n*: independent (sqrt2*sd)         r_min 0.50 USDC/market ->    202 markets

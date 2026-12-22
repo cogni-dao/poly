@@ -1,0 +1,45 @@
+B0 units 5614 events 2824; halves by event (seed 7): A 2765 units, B 2849 units; bootstrap 10000, seed 5022
+
+## primary
+set	hps	window_min	net_c/sh	CI95_lo	CI95_hi	halfA	halfB	min_half	pairs_filled%	mean_hedge_frac%	mean_pair_cost_c(locked)
+primary	1.01	none	-1.05	-1.44	-0.67	-0.73	-1.36	-1.36	87.5	87.8	97.0
+primary	0.97	none	-0.85	-1.34	-0.38	-0.66	-1.04	-1.04	81.0	81.2	94.0
+primary	0.9	none	0.85	0.24	1.46	1.15	0.57	0.57	71.9	72.1	87.3
+primary	0.8	none	2.37	1.59	3.16	2.61	2.13	2.13	61.4	61.7	77.8
+primary	none	none	5.27	3.85	6.70	5.09	5.45	5.09	0.0	0.0	nan
+primary	1.01	3	3.26	2.10	4.41	2.88	3.63	2.88	32.0	32.8	98.5
+primary	1.01	10	2.11	1.16	3.04	1.92	2.30	1.92	54.3	55.1	98.2
+primary	1.01	30	0.69	-0.01	1.38	0.60	0.77	0.60	73.1	73.6	97.7
+primary	0.97	3	3.94	2.63	5.22	3.37	4.49	3.37	14.4	14.8	95.9
+primary	0.97	10	2.67	1.55	3.76	2.22	3.11	2.22	35.9	36.5	95.5
+primary	0.97	30	1.22	0.36	2.08	0.95	1.49	0.95	60.0	60.5	94.9
+
+## noodds
+set	hps	window_min	net_c/sh	CI95_lo	CI95_hi	halfA	halfB	min_half	pairs_filled%	mean_hedge_frac%	mean_pair_cost_c(locked)
+noodds	1.01	none	-1.26	-1.62	-0.90	-1.02	-1.49	-1.49	88.3	88.6	97.4
+noodds	0.97	none	-1.12	-1.58	-0.66	-0.98	-1.25	-1.25	81.6	81.8	94.4
+noodds	0.9	none	0.59	0.00	1.18	0.80	0.38	0.38	72.5	72.7	87.6
+noodds	0.8	none	2.14	1.38	2.92	2.36	1.93	1.93	62.2	62.4	77.9
+noodds	none	none	5.27	3.85	6.70	5.09	5.45	5.09	0.0	0.0	nan
+
+## vel
+set	hps	window_min	net_c/sh	CI95_lo	CI95_hi	halfA	halfB	min_half	pairs_filled%	mean_hedge_frac%	mean_pair_cost_c(locked)
+vel	1.01	none	-1.00	-1.40	-0.62	-0.64	-1.35	-1.35	87.2	87.5	96.9
+vel	0.97	none	-0.82	-1.31	-0.34	-0.61	-1.02	-1.02	80.4	80.7	93.9
+vel	0.9	none	0.99	0.36	1.61	1.28	0.71	0.71	71.4	71.6	87.0
+vel	0.8	none	2.56	1.75	3.36	2.86	2.26	2.26	60.6	60.9	77.4
+vel	none	none	5.27	3.85	6.70	5.09	5.45	5.09	0.0	0.0	nan
+
+## paired differences (primary), c/share, event-cluster 95% and one-sided 2.5% lower bound
+hps 1.01 minus 0.97: -0.20 [-0.45, 0.06] halfA -0.08 halfB -0.33
+hps 0.9 minus 0.97: 1.70 [1.37, 2.04] halfA 1.80 halfB 1.61
+hps 0.8 minus 0.97: 3.22 [2.67, 3.78] halfA 3.27 halfB 3.17
+hps none minus 0.97: 6.12 [4.82, 7.46] halfA 5.75 halfB 6.49
+hps 1.01 window 3 min minus no window: 4.32 [3.25, 5.39] halfA 3.62 halfB 5.00
+hps 1.01 window 10 min minus no window: 3.16 [2.34, 3.99] halfA 2.65 halfB 3.66
+hps 1.01 window 30 min minus no window: 1.74 [1.19, 2.28] halfA 1.34 halfB 2.14
+hps 0.97 window 3 min minus no window: 4.79 [3.57, 5.96] halfA 4.02 halfB 5.53
+hps 0.97 window 10 min minus no window: 3.52 [2.55, 4.49] halfA 2.87 halfB 4.15
+hps 0.97 window 30 min minus no window: 2.07 [1.40, 2.74] halfA 1.60 halfB 2.53
+
+NAMED HOLDOUT CELL by rule: maxHedgePairSum none (max over cells of min(halfA, halfB) = 5.09 c/share; cells within 0.10 c: ['none'])
