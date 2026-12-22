@@ -247,6 +247,9 @@ export function startMakerControlRuntime(deps: {
 						...(latest.snapshot.selectorVersion
 							? { selectorVersion: latest.snapshot.selectorVersion }
 							: {}),
+						...(latest.snapshot.restore
+							? { restore: latest.snapshot.restore }
+							: {}),
 						...(blocker ? { reenableBlocked: blocker } : {}),
 					},
 				},
