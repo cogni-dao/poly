@@ -15,9 +15,10 @@ metadata:
     cogni.dev/qualification-timeout-ms: "20000"
     # story.5141: Poly owns its placement. Polymarket-allowed countries only
     # (https://docs.polymarket.com/api-reference/geoblock). Read by the operator at this source SHA.
-    # bug.5298: preview and candidate-a add RO. Paper lanes place no real order, so a country only has
-    # to be absent from the geoblock page (RO is, re-read 2026-12-22). Production keeps its list:
-    # real orders need proof the venue accepts that country, and a paper lane cannot give it.
+    # bug.5298: preview and candidate-a add RO (on none of the geoblock page's lists, re-read
+    # 2026-12-22). A provider's country does not prove its outbound IP (hub akash-egress-clob):
+    # the in-pod egress probe (app/src/lib/egress-geoblock.ts) is the proof on every lane.
+    # Production keeps its list until a signed order has been proven from a lease in that country.
     cogni.dev/placement-countries-production: "BG,CZ,FI,NL,PT,UA"
     cogni.dev/placement-countries-candidate-a: "BG,CZ,FI,NL,PT,RO,UA"
     cogni.dev/placement-countries-preview: "BG,CZ,FI,NL,PT,RO,UA"
