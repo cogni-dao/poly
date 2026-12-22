@@ -635,7 +635,6 @@ export function createMarketMakerFactsFeed(
 	let gameReadSequence = 0;
 	const gameRefreshMs =
 		deps.gameRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs;
-	const gameGapLimitMs = Math.min(60_000, 2 * gameRefreshMs);
 	const listeners = new Set<(observedAtMs: number) => void>();
 	const gameListeners = new Set<() => void>();
 	const metadataListeners = new Set<() => void>();
@@ -695,117 +694,73 @@ export function createMarketMakerFactsFeed(
 		if (!stopped) for (const listener of metadataListeners) listener();
 	}
 
-	// bug.5253 — a failed per-game read must not unarm a game whose last good
-	// read can still reach the lane's own gap check. The hold reuses the lane's
-	// `gameGapLimitMs`: it keeps the last good observation only while the next
-	// good read, one poll later, still lands within that limit. Past it, the
-	// observation turns null exactly as before and the lane unarms.
 	async function refreshGame(): Promise<void> {
-		try {
-			await readGameOnce();
-		} catch (error) {
-			// Never reject: the timer calls this with `void`. A listener or
-			// state error here must not rewrite the observation.
-			log.warn(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "game_refresh_error",
-					error: error instanceof Error ? error.message : String(error),
-				},
-				"market-maker game refresh failed after the read",
-			);
-		}
-	}
-
-	async function readGameOnce(): Promise<void> {
 		const sequence = ++gameReadSequence;
-		let read: Awaited<ReturnType<typeof deps.readGame>>;
-		const startedAtMs = deps.wallNow();
 		try {
-			read = await deps.readGame(assignment.conditionId);
-		} catch (error) {
+			const read = await deps.readGame(assignment.conditionId);
 			if (stopped || sequence !== gameReadSequence) return;
-			const failedAtMs = deps.wallNow();
-			// Age at the poll's start, not at the failure: a read that times out
-			// after several seconds must not age the last good read past the hold
-			// (bug.5275). The next poll starts one period after this one regardless
-			// of how long this read took.
-			const ageMs =
-				observation === null ? null : startedAtMs - observation.observedAtMs;
-			const held =
-				observation !== null &&
-				observation.market !== null &&
-				ageMs !== null &&
-				ageMs + gameRefreshMs <= gameGapLimitMs;
-			log.warn(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "game_read_failed",
-					held,
-					last_good_age_ms: ageMs,
-					error: error instanceof Error ? error.message : String(error),
+			const observedAtMs = deps.wallNow();
+			const market = read !== null && "conditionId" in read ? read : null;
+			const state = market ? market.state : (read as SportsEventState | null);
+			const periodGateDowngraded =
+				assignment.requiresLivePeriod === true &&
+				market?.requiresLivePeriod === false;
+			const requiresLivePeriod =
+				assignment.requiresLivePeriod === true
+					? true
+					: (market?.requiresLivePeriod ?? assignment.requiresLivePeriod);
+			const lifecyclePhase = periodGateDowngraded
+				? undefined
+				: market?.lifecyclePhase;
+			const openingLive = periodGateDowngraded
+				? undefined
+				: market?.openingLive;
+			const lifecycle =
+				lifecyclePhase !== undefined ||
+				requiresLivePeriod !== undefined ||
+				openingLive !== undefined
+					? {
+							...(lifecyclePhase !== undefined ? { lifecyclePhase } : {}),
+							...(requiresLivePeriod !== undefined
+								? { requiresLivePeriod }
+								: {}),
+							...(openingLive !== undefined ? { openingLive } : {}),
+						}
+					: undefined;
+			observation = { market, observedAtMs, sequence };
+			game = gameFromState(state, observedAtMs, lifecycle);
+			const signature = JSON.stringify(
+				game && {
+					s: game.startedAtMs,
+					e: game.ended,
+					ec: game.endedConfirmed ?? false,
+					p: game.period,
+					lp: game.lifecyclePhase ?? null,
+					rlp: game.requiresLivePeriod ?? null,
+					ol: game.openingLive ?? null,
 				},
-				"market-maker game read failed",
 			);
-			if (held) return;
-			observation = { market: null, observedAtMs: failedAtMs, sequence };
+			if (signature !== gameSignature) {
+				gameSignature = signature;
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "game_state",
+						started_at_ms: game?.startedAtMs ?? null,
+						ended: game?.ended ?? null,
+						ended_confirmed: game?.endedConfirmed ?? null,
+						period: game?.period ?? null,
+					},
+					"market-maker game state changed",
+				);
+				if (!stopped) notify(observedAtMs);
+			}
 			for (const listener of gameListeners) listener();
-			return;
+		} catch {
+			if (stopped || sequence !== gameReadSequence) return;
+			observation = { market: null, observedAtMs: deps.wallNow(), sequence };
+			for (const listener of gameListeners) listener();
 		}
-		if (stopped || sequence !== gameReadSequence) return;
-		const observedAtMs = deps.wallNow();
-		const market = read !== null && "conditionId" in read ? read : null;
-		const state = market ? market.state : (read as SportsEventState | null);
-		const periodGateDowngraded =
-			assignment.requiresLivePeriod === true &&
-			market?.requiresLivePeriod === false;
-		const requiresLivePeriod =
-			assignment.requiresLivePeriod === true
-				? true
-				: (market?.requiresLivePeriod ?? assignment.requiresLivePeriod);
-		const lifecyclePhase = periodGateDowngraded
-			? undefined
-			: market?.lifecyclePhase;
-		const openingLive = periodGateDowngraded ? undefined : market?.openingLive;
-		const lifecycle =
-			lifecyclePhase !== undefined ||
-			requiresLivePeriod !== undefined ||
-			openingLive !== undefined
-				? {
-						...(lifecyclePhase !== undefined ? { lifecyclePhase } : {}),
-						...(requiresLivePeriod !== undefined ? { requiresLivePeriod } : {}),
-						...(openingLive !== undefined ? { openingLive } : {}),
-					}
-				: undefined;
-		observation = { market, observedAtMs, sequence };
-		game = gameFromState(state, observedAtMs, lifecycle);
-		const signature = JSON.stringify(
-			game && {
-				s: game.startedAtMs,
-				e: game.ended,
-				ec: game.endedConfirmed ?? false,
-				p: game.period,
-				lp: game.lifecyclePhase ?? null,
-				rlp: game.requiresLivePeriod ?? null,
-				ol: game.openingLive ?? null,
-			},
-		);
-		if (signature !== gameSignature) {
-			gameSignature = signature;
-			log.info(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "game_state",
-					started_at_ms: game?.startedAtMs ?? null,
-					ended: game?.ended ?? null,
-					ended_confirmed: game?.endedConfirmed ?? null,
-					period: game?.period ?? null,
-				},
-				"market-maker game state changed",
-			);
-			if (!stopped) notify(observedAtMs);
-		}
-		for (const listener of gameListeners) listener();
 	}
 
 	const metadataTimer = scheduleInterval(
@@ -819,7 +774,7 @@ export function createMarketMakerFactsFeed(
 	// way a setTimeout(phase) followed by setInterval(period) would. A read missed by
 	// a whole period is skipped, not replayed. The caller's explicit `refresh()` is
 	// the read at creation, so the first gap is under one period and every later gap
-	// is one period, inside the lane's `gameGapLimitMs`.
+	// is one period.
 	const scheduleTimeout = deps.setTimeout ?? globalThis.setTimeout;
 	const cancelTimeout = deps.clearTimeout ?? globalThis.clearTimeout;
 	const pollPhaseMs = gamePollPhaseMs(
@@ -874,7 +829,10 @@ export function createMarketMakerFactsFeed(
 			metadataListeners.add(onObservation);
 			return () => metadataListeners.delete(onObservation);
 		},
-		gameGapLimitMs,
+		gameGapLimitMs: Math.min(
+			60_000,
+			2 * (deps.gameRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs),
+		),
 		gameObservation: () => observation,
 		subscribeGame(onObservation) {
 			gameListeners.add(onObservation);
