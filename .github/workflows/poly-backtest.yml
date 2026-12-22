@@ -1,18 +1,34 @@
 # Hosted backtest runner (task.1791071223; hub atom hosted-market-tape).
 # Job 1, list-tape: proves what the paper sidecar recorder uploaded, by listing the
 # market-tape bucket with the READ-ONLY key pair. It prints object counts, bytes and
-# keys per boot root (<env>/<bootId>/), never a secret. Replay jobs come next.
+# keys per boot root (<env>/<bootId>/), never a secret.
+# Job 2, replay-tape: syncs the chosen boot roots with the same read-only key, replays the
+# recorded paper commands through the paper sidecar's own Venue (replay_tape.py) and scores
+# each order against the recorded paper fills. Summary to the job summary, JSON as an artifact.
+# A branch push runs it with the defaults too (dispatch needs the file on the default branch).
 name: poly-backtest
 
 on:
   workflow_dispatch:
     inputs:
       prefixes:
-        description: "Space-separated key prefixes to list"
+        description: "Space-separated key prefixes to list (job 1)"
         default: "candidate-a/ preview/"
+      env_prefix:
+        description: "Environment prefix to replay (job 2), e.g. candidate-a/ or preview/"
+        default: "candidate-a/"
+      boot_id:
+        description: "Replay only this bootId under the prefix (empty: every boot in the window)"
+        default: ""
+      since_hours:
+        description: "Replay boots with an object written in the last N hours (0: all boots)"
+        default: "24"
   push:
     branches: [derekg1729/poly-backtest-runner]
-    paths: [.github/workflows/poly-backtest.yml]
+    paths:
+      - .github/workflows/poly-backtest.yml
+      - sidecars/paper-trader/catalog_feed.py
+      - sidecars/paper-trader/replay_tape.py
 
 permissions:
   contents: read
@@ -61,3 +77,90 @@ jobs:
           print("```\n")
           PY
           done
+
+  replay-tape:
+    needs: list-tape
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          sparse-checkout: sidecars/paper-trader
+      - name: Choose the boot roots
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.POLY_TAPE_S3_READ_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.POLY_TAPE_S3_READ_SECRET }}
+          AWS_DEFAULT_REGION: auto
+          TAPE_ENDPOINT: ${{ secrets.POLY_TAPE_S3_ENDPOINT }}
+          TAPE_BUCKET: ${{ secrets.POLY_TAPE_S3_BUCKET }}
+          ENV_PREFIX: ${{ inputs.env_prefix || 'candidate-a/' }}
+          BOOT_ID: ${{ inputs.boot_id || '' }}
+          SINCE_HOURS: ${{ inputs.since_hours || '24' }}
+        run: |
+          set -euo pipefail
+          [[ "$ENV_PREFIX" =~ ^[A-Za-z0-9._-]+/$ ]] || { echo "env_prefix must look like candidate-a/"; exit 1; }
+          [[ "$BOOT_ID" =~ ^[A-Za-z0-9._-]*$ ]] || { echo "boot_id has odd characters"; exit 1; }
+          [[ "$SINCE_HOURS" =~ ^[0-9]+$ ]] || { echo "since_hours must be a whole number"; exit 1; }
+          aws s3api list-objects-v2 --endpoint-url "$TAPE_ENDPOINT" --bucket "$TAPE_BUCKET" \
+            --prefix "$ENV_PREFIX" --output json > list.json
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import datetime as dt, json, os, sys
+          raw = open("list.json").read().strip()
+          objs = json.loads(raw).get("Contents", []) if raw else []
+          boot, hours = os.environ["BOOT_ID"], int(os.environ["SINCE_HOURS"])
+          cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours) if hours else None
+          roots = {}
+          for o in objs:
+              parts = o["Key"].split("/")
+              if len(parts) < 4 or (boot and parts[1] != boot):
+                  continue
+              r = roots.setdefault("/".join(parts[:2]), [0, 0, ""])
+              r[0] += 1; r[1] += o["Size"]; r[2] = max(r[2], o["LastModified"])
+          keep = {k: v for k, v in roots.items()
+                  if cutoff is None or dt.datetime.fromisoformat(v[2].replace("Z", "+00:00")) >= cutoff}
+          newest = sorted(keep.items(), key=lambda kv: kv[1][2], reverse=True)[:10]
+          print(f"### Replay input: {os.environ['ENV_PREFIX']} boot={boot or 'any'} since={f'{hours}h' if hours else 'all'}\n")
+          print(f"{len(roots)} roots under the prefix, {len(keep)} in the window, replaying {len(newest)} (newest 10 at most).\n")
+          for k, v in newest:
+              print(f"- {k}: {v[0]} objects, {v[1]:,} bytes, newest {v[2]}")
+          open("roots.txt", "w").write("".join(k + "\n" for k, _ in newest))
+          if not newest:
+              print("\nNo boot root to replay.")
+              sys.exit(1)
+          PY
+      - name: Sync the tape
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.POLY_TAPE_S3_READ_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.POLY_TAPE_S3_READ_SECRET }}
+          AWS_DEFAULT_REGION: auto
+          TAPE_ENDPOINT: ${{ secrets.POLY_TAPE_S3_ENDPOINT }}
+          TAPE_BUCKET: ${{ secrets.POLY_TAPE_S3_BUCKET }}
+        run: |
+          set -euo pipefail
+          while read -r root; do
+            aws s3 sync "s3://$TAPE_BUCKET/$root/" "tape/$root/" --endpoint-url "$TAPE_ENDPOINT" --only-show-errors
+          done < roots.txt
+          du -sh tape
+      - name: Install the pinned engine
+        # Same pin as sidecars/paper-trader/Dockerfile; ubuntu-24.04's python3 is 3.12 like the image.
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet --no-cache-dir "nautilus_trader[polymarket]==1.231.0"
+      - name: Replay and score
+        env:
+          ENV_PREFIX: ${{ inputs.env_prefix || 'candidate-a/' }}
+        run: |
+          set -euo pipefail
+          .venv/bin/python sidecars/paper-trader/replay_tape.py "tape/${ENV_PREFIX%/}" \
+            --json replay-report.json --md replay-summary.md > /dev/null
+          cat replay-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: poly-backtest-replay-${{ github.run_id }}
+          path: |
+            replay-report.json
+            replay-summary.md
+            roots.txt
+          if-no-files-found: ignore
