@@ -2222,6 +2222,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					: "maker recovered active market",
 			);
 		} catch {
+			if (restoreOutcomes.has(conditionId))
+				noteRestore(conditionId, "dropped", "launch_failed");
 			revoke(conditionId, "spent", "launch_failed");
 			candidate.facts.stop();
 			if (adoptRestingOrders) throw new Error("maker_recovery_launch_failed");
@@ -3493,6 +3495,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						const c = prepared.get(id);
 						if (!c) continue;
 						if (!enabled) {
+							noteRestore(id, "dropped", "restore_control_off");
 							revoke(id, "spent", "restore_control_off");
 							discard(id, "restore_control_off");
 							continue;
