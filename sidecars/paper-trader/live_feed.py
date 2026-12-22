@@ -317,7 +317,11 @@ class LiveFeed:
         ws = self.client._ws_client if self.client is not None else None
         if holds is None or ws is None:
             return True
-        for token in ws._client_subscriptions.get(client_id, []):
+        try:
+            tokens = list(ws._client_subscriptions.get(client_id, []))
+        except AttributeError:
+            return True  # NautilusTrader changed its internals: count the client, never 500 /readyz
+        for token in tokens:
             iid = self._subscribed.get(token)
             if iid is not None and holds(iid):
                 return True

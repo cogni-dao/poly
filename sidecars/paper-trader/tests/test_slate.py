@@ -293,3 +293,33 @@ def test_recorder_status_reports_the_slate(tmp_path):
         app.state.venue.slate = slate
         body = client.get("/recorder-v1").json()
         assert body["slate"]["enabled"] is True and body["slate"]["markets"] == 0
+
+
+def test_refresh_backs_off_while_the_feed_queue_is_deep(tmp_path, caplog):
+    recorder, feed, venue, slate, _ = make_slate(tmp_path)
+    depth = {"n": sl.BACKOFF_PENDING + 1}
+    feed.pending = lambda: depth["n"]  # type: ignore[method-assign]
+
+    async def scenario():
+        await recorder.start()
+        with caplog.at_level(logging.INFO, logger="poly-paper-sidecar"):
+            deep = await slate.refresh()
+            depth["n"] = 0
+            clear = await slate.refresh()
+        await recorder.stop()
+        return deep, clear
+
+    deep, clear = asyncio.run(scenario())
+    assert deep["added"] == 0 and deep["backoff_skipped"] == 3
+    assert clear["added"] == 3 and clear["backoff_skipped"] == 0
+    events = [r for r in caplog.records if getattr(r, "event", "") == sl.EVENT_SLATE_BACKOFF]
+    assert len(events) == 1 and events[0].pending == sl.BACKOFF_PENDING + 1 and events[0].skipped == 3
+
+
+def test_health_survives_a_websocket_client_without_the_subscription_map():
+    feed = live_feed.LiveFeed()
+    feed._subscribed = {"tokA": "iid"}
+    feed.client = SimpleNamespace(_ws_client=SimpleNamespace())  # no _client_subscriptions
+    feed.venue = SimpleNamespace(account_holds_iid=lambda iid: False)
+    feed._down_since = {1: time.monotonic() - 50}
+    assert feed.health()["down_seconds"] >= 50  # counted as an account client, no AttributeError
