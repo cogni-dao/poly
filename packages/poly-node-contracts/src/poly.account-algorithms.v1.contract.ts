@@ -207,7 +207,7 @@ export type PolyAccountAlgorithmsApplyInput = z.infer<
 >;
 
 export const PolyAccountAlgorithmsApplyOutputSchema = z.object({
-	revision: z.number().int().positive(),
+	revision: z.number().int().nonnegative(),
 	status: z.enum(["accepted", "confirming", "confirmed", "unavailable"]),
 });
 
