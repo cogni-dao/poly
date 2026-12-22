@@ -29,6 +29,10 @@ export {
   runPolyAccountCopyTradeOrdersTool,
 } from "./copy-trade-orders-tool";
 export {
+  type PolyFleetStatusToolDeps,
+  runPolyFleetStatusTool,
+} from "./fleet-status-tool";
+export {
   LANE_ARM_STAMP_OPERATION,
   type LaneArmStampFetch,
   type PolyLaneReadToolDeps,

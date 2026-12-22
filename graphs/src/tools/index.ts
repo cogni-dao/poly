@@ -44,6 +44,15 @@ export {
   polyAccountReadToolContract,
 } from "./poly-account-read";
 export {
+  POLY_FLEET_STATUS_TOOL_NAME,
+  type PolyFleetStatusToolInput,
+  PolyFleetStatusToolInputSchema,
+  type PolyFleetStatusToolOutput,
+  PolyFleetStatusToolOutputSchema,
+  polyFleetStatusBoundTool,
+  polyFleetStatusToolContract,
+} from "./poly-fleet-status";
+export {
   POLY_LANE_READ_TOOL_NAME,
   type PolyLaneReadToolInput,
   PolyLaneReadToolInputSchema,

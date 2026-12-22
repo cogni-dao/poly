@@ -15,6 +15,10 @@
  */
 
 export {
+	algorithmFailuresAccountReadHandler,
+	algorithmFailuresExtra,
+} from "./algorithm-failures-handler";
+export {
 	algorithmNetPnlAccountReadHandler,
 	algorithmNetPnlExtra,
 } from "./algorithm-net-pnl-handler";
@@ -74,6 +78,10 @@ export {
 	copyTradePnlExtra,
 } from "./handlers";
 export {
+	type MakerFleetStatusDeps,
+	runMakerFleetStatus,
+} from "./maker-fleet-status";
+export {
 	makerLedgerSnapshotAccountReadHandler,
 	makerLedgerSnapshotExtra,
 } from "./maker-ledger-snapshot-handler";
@@ -83,19 +91,21 @@ export {
 	makerOrderLifecycleExtra,
 } from "./maker-order-lifecycle-handler";
 export {
-	algorithmFailuresAccountReadHandler,
-	algorithmFailuresExtra,
-} from "./algorithm-failures-handler";
-export {
-	classifyOwnTradesError,
-	ownTradesAccountReadHandler,
-	ownTradesExtra,
-} from "./own-trades-handler";
+	type MakerStatusDeps,
+	makerStatusAccountReadHandler,
+	makerStatusCache,
+	makerStatusExtra,
+} from "./maker-status-handler";
 export {
 	classifyMarketDeltasError,
 	marketDeltasAccountReadHandler,
 	marketDeltasExtra,
 } from "./market-deltas-handler";
+export {
+	classifyOwnTradesError,
+	ownTradesAccountReadHandler,
+	ownTradesExtra,
+} from "./own-trades-handler";
 export {
 	PORTFOLIO_SNAPSHOT_TERMINAL_EVENT,
 	type PortfolioSnapshotBinding,
