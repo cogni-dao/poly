@@ -36,6 +36,7 @@ import {
 	polyAccountRecentAttemptsOperation,
 } from "./poly.account.copy-operations.v1.contract";
 import { polyAccountMakerLedgerSnapshotOperation } from "./poly.account.maker-ledger-snapshot.v1.contract";
+import { polyAccountAlgorithmFailuresOperation } from "./poly.account.algorithm-failures.v1.contract";
 import { polyAccountMakerOrderLifecycleOperation } from "./poly.account.maker-order-lifecycle.v1.contract";
 import { polyAccountOwnTradesOperation } from "./poly.account.own-trades.v1.contract";
 import {
@@ -503,6 +504,17 @@ export const polyAccountReadMakerOrderLifecycleOperation =
 		accountFrom: "input",
 	});
 
+/** One algorithm's decision reasons classed and ranked, failures first (task.1791071228). */
+export const polyAccountReadAlgorithmFailuresOperation =
+	defineAccountReadOperation({
+		...polyAccountAlgorithmFailuresOperation,
+		requiredScope: ACCOUNT_READ_SCOPE,
+		method: "GET",
+		path: "/api/v1/poly/account/algorithm-failures",
+		readOnly: true,
+		accountFrom: "input",
+	});
+
 /** Own CLOB executions, one row per (trade, order), from saved facts (task.1791071157). */
 export const polyAccountReadOwnTradesOperation = defineAccountReadOperation({
 	...polyAccountOwnTradesOperation,
@@ -585,6 +597,7 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
 	polyAccountReadMakerLedgerSnapshotOperation,
 	polyAccountReadOwnTradesOperation,
 	polyAccountReadMakerOrderLifecycleOperation,
+	polyAccountReadAlgorithmFailuresOperation,
 ] as const;
 
 export type PolyAccountReadOperation =

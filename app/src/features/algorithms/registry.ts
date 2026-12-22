@@ -17,6 +17,7 @@
 
 import type {
 	AlgorithmControlDescriptor,
+	AlgorithmDecisionClass,
 	AlgorithmFamilyId,
 	AlgorithmPlugin,
 	PolyAlgorithmId,
@@ -71,4 +72,32 @@ export function getAlgorithmControlDescriptor(
 		}
 	}
 	return undefined;
+}
+
+/**
+ * Pure class of one saved decision row (poly-algorithm-contract §Reason classes).
+ * Outcome `error` is always a failure. A placed decision with no reason acts.
+ * A reason the family does not map, or an unknown algorithm, reads `unclassified`.
+ */
+export function classifyAlgorithmDecision(decision: {
+	readonly algorithmId: string | null;
+	readonly outcome: string;
+	readonly reason: string | null;
+}): AlgorithmDecisionClass {
+	if (decision.outcome === "error") return "failure";
+	const definitions: Readonly<Record<string, RegisteredAlgorithmDefinition>> =
+		ALGORITHM_DEFINITIONS;
+	const definition =
+		decision.algorithmId !== null &&
+		Object.hasOwn(definitions, decision.algorithmId)
+			? definitions[decision.algorithmId]
+			: undefined;
+	if (decision.reason === null || decision.reason === "") {
+		return decision.outcome === "placed" ? "acting" : "unclassified";
+	}
+	const classes = definition?.reasonClasses;
+	if (classes === undefined || !Object.hasOwn(classes, decision.reason)) {
+		return "unclassified";
+	}
+	return classes[decision.reason] ?? "unclassified";
 }

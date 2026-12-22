@@ -90,6 +90,8 @@ export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
 	"poly.account.own-trades.v1": EVENT_NAMES.POLY_ACCOUNT_OWN_TRADES_COMPLETE,
 	"poly.account.maker-order-lifecycle.v1":
 		EVENT_NAMES.POLY_ACCOUNT_MAKER_ORDER_LIFECYCLE_COMPLETE,
+	"poly.account.algorithm-failures.v1":
+		EVENT_NAMES.POLY_ACCOUNT_ALGORITHM_FAILURES_COMPLETE,
 };
 
 /**
