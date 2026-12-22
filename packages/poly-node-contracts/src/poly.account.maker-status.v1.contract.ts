@@ -56,7 +56,7 @@ export type PolyMakerStatusSource = z.infer<typeof PolyMakerStatusSourceSchema>;
 
 export const PolyMakerStatusErrorSchema = z.object({
 	source: PolyMakerStatusSourceSchema,
-	/** `source_failed`, `no_maker_control`, `mode_unavailable`, `no_mode`. */
+	/** `no_maker_control`, `mode_unavailable`, `no_mode`. */
 	code: z.string().min(1).max(60),
 });
 export type PolyMakerStatusError = z.infer<typeof PolyMakerStatusErrorSchema>;
@@ -98,7 +98,7 @@ export const PolyMakerStatusSchema = z
 				/**
 				 * `orders_in_window`: every order row has the same non-null hash. `no_order_in_window`: no row.
 				 * `unstamped_rows`: some row has no hash. `several_configs`: two or more hashes. Null when the
-				 * orders source failed or mode is null.
+				 * mode is null, so no order was read.
 				 */
 				config_hash_basis: z
 					.enum([
@@ -226,7 +226,7 @@ export type PolyFleetStatus = z.infer<typeof PolyFleetStatusSchema>;
 export const polyAccountMakerStatusOperation = {
 	id: "poly.account.maker-status.v1",
 	summary:
-		"One maker account's status in one fixed schema: mode, control and lane observation, orders placed in the window, quoting_now (orders only), config_hash with its basis, a net_pnl_read pointer to algorithm-net-pnl for fills, open and settled net, slate, decision counts, and a named error for every block that could not be read",
+		"One maker account's status in one fixed schema: mode, control and lane observation, orders placed in the window, quoting_now (orders only), config_hash with its basis, a net_pnl_read pointer to algorithm-net-pnl for fills, open and settled net, slate, decision counts, and a named error for every block with no data",
 	input: PolyMakerStatusQuerySchema,
 	output: PolyMakerStatusSchema,
 } as const;
