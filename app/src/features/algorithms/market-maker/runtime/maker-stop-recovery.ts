@@ -142,6 +142,8 @@ async function recoverPage(
 	if (!deps.ledger.listMakerRecoveryPage)
 		throw new Error("maker_recovery_unavailable");
 	const scan = deps.scan ?? { complete: true };
+	const passKeyOf = (orderId: string) =>
+		`${deps.billingAccountId}:${deps.mode}:${orderId}`;
 	let after = scan.after;
 	let complete = scan.complete;
 	let openOrderIdsPromise: Promise<Set<string>> | null = null;
@@ -385,7 +387,7 @@ async function recoverPage(
 								!/http_status=429/.test(readError ?? "");
 							// bug.5262: count consecutive passes of a refused cancel with an
 							// unreadable order; any other outcome starts the count over.
-							const passKey = `${deps.billingAccountId}:${deps.mode}:${row.order_id}`;
+							const passKey = passKeyOf(row.order_id);
 							const passes =
 								refusedAndUnreadable && !definitiveClientRefusal
 									? (unreadablePasses.get(passKey) ?? 0) + 1
@@ -459,9 +461,7 @@ async function recoverPage(
 							continue;
 						}
 						const receipt = result.found;
-						unreadablePasses.delete(
-							`${deps.billingAccountId}:${deps.mode}:${row.order_id}`,
-						);
+						unreadablePasses.delete(passKeyOf(row.order_id));
 						report({
 							phase: "terminal_read",
 							order_id: row.order_id,

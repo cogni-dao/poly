@@ -1438,6 +1438,7 @@ describe("maker recovery", () => {
 			const { recoverMakerOrders, RECOVERY_UNREADABLE_PASSES } = await import(
 				"@/features/algorithms/market-maker/runtime"
 			);
+			const ctl = { cancelRefused: true };
 			const updateStatus = vi.fn();
 			const report = vi.fn();
 			const ledger = {
@@ -1461,10 +1462,14 @@ describe("maker recovery", () => {
 					billingAccountId: "acct-5262",
 					mode: "live",
 					report,
-					cancel: vi.fn(async () => ({
-						status: "not_canceled" as const,
-						reason: "order can't be found - already canceled or matched",
-					})),
+					cancel: vi.fn(async () =>
+						ctl.cancelRefused
+							? {
+									status: "not_canceled" as const,
+									reason: "order can't be found - already canceled or matched",
+								}
+							: { status: "canceled" as const },
+					),
 					read: vi.fn(async () => {
 						throw new Error(
 							"PolymarketClobAdapter.getOrder: CLOB read failed (http_status=503)",
@@ -1480,7 +1485,7 @@ describe("maker recovery", () => {
 						tradeIds: [],
 					}),
 				});
-			return { pass, updateStatus, report, N: RECOVERY_UNREADABLE_PASSES };
+			return { pass, updateStatus, report, ctl, N: RECOVERY_UNREADABLE_PASSES };
 		};
 
 		it("keeps retrying nine passes, then settles an order the venue no longer holds", async () => {
@@ -1518,16 +1523,17 @@ describe("maker recovery", () => {
 			]);
 		});
 
-		it("starts the count over when the venue answers in between", async () => {
-			let down = true;
-			const h = await setup("venue-5262-c", () => {
-				if (down) throw new Error("open orders unavailable");
-				return [{ orderId: "venue-5262-c" }];
-			});
-			for (let i = 1; i < h.N; i++) await h.pass();
-			down = false;
-			expect(await h.pass()).toBe(false);
+		it("starts the count over when a pass is not a counted pass (the cancel is acknowledged)", async () => {
+			const h = await setup("venue-5262-c", () => []);
+			for (let i = 1; i < h.N; i++) expect(await h.pass()).toBe(false);
+			// One pass where the venue acknowledges the cancel: not counted, count resets.
+			h.ctl.cancelRefused = false;
+			await h.pass();
+			h.ctl.cancelRefused = true;
+			// Without the reset the next pass would be the tenth and settle.
+			for (let i = 1; i < h.N; i++) expect(await h.pass()).toBe(false);
 			expect(h.updateStatus).not.toHaveBeenCalled();
+			expect(await h.pass()).toBe(true);
 		});
 	});
 
