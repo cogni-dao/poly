@@ -4,7 +4,7 @@
 /**
  * bug.5253 — a failed per-game Gamma read keeps the last good observation for
  * ONE missed poll (age + gameRefreshMs <= gameGapLimitMs) and no longer. The
- * hold reuses the lane's existing gap limit; it adds no threshold. Past it the
+ * hold reuses the lane's existing gap limit; it adds no threshold. Age is measured at the poll's start, so a read that times out slowly is held like a fast failure. Past it the
  * observation turns null as before and the lane unarms.
  */
 
@@ -52,7 +52,7 @@ function goodMarket(): MarketMakerGameMarket {
 	} as unknown as MarketMakerGameMarket;
 }
 
-type Step = "good" | "fail" | "null";
+type Step = "good" | "fail" | "slow_fail" | "null";
 
 function harness(opts: { listenerThrows?: boolean } = {}) {
 	let now = 1_000_000;
@@ -83,6 +83,10 @@ function harness(opts: { listenerThrows?: boolean } = {}) {
 		readGame: async () => {
 			const step = steps.shift() ?? "good";
 			if (step === "fail") throw new Error("gamma_http_429");
+			if (step === "slow_fail") {
+				now += 5_800;
+				throw new Error("This operation was aborted");
+			}
 			if (step === "null") return null;
 			return goodMarket();
 		},
@@ -112,6 +116,37 @@ function harness(opts: { listenerThrows?: boolean } = {}) {
 }
 
 describe("facts feed game read hold (bug.5253)", () => {
+	it("keeps the last good observation when the failed read times out after several seconds (bug.5275)", async () => {
+		const h = harness();
+		h.at(0);
+		await h.poll("good");
+		const before = h.feed.gameObservation?.();
+		const calls = h.notified();
+		h.at(10_000);
+		await h.poll("slow_fail");
+		expect(h.feed.gameObservation?.()).toBe(before);
+		expect(h.notified()).toBe(calls);
+		expect(h.lines).toEqual([
+			{
+				phase: "game_read_failed",
+				held: true,
+				error: "This operation was aborted",
+			},
+		]);
+	});
+
+	it("drops the hold when a second poll also times out", async () => {
+		const h = harness();
+		h.at(0);
+		await h.poll("good");
+		h.at(10_000);
+		await h.poll("slow_fail");
+		h.at(20_000);
+		await h.poll("slow_fail");
+		expect(h.lines.map((l) => l.held)).toEqual([true, false]);
+		expect(h.feed.gameObservation?.()?.market).toBeNull();
+	});
+
 	it("keeps the last good observation across one failed poll and calls no listener", async () => {
 		const h = harness();
 		h.at(0);

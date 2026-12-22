@@ -720,13 +720,18 @@ export function createMarketMakerFactsFeed(
 	async function readGameOnce(): Promise<void> {
 		const sequence = ++gameReadSequence;
 		let read: Awaited<ReturnType<typeof deps.readGame>>;
+		const startedAtMs = deps.wallNow();
 		try {
 			read = await deps.readGame(assignment.conditionId);
 		} catch (error) {
 			if (stopped || sequence !== gameReadSequence) return;
 			const failedAtMs = deps.wallNow();
+			// Age at the poll's start, not at the failure: a read that times out
+			// after several seconds must not age the last good read past the hold
+			// (bug.5275). The next poll starts one period after this one regardless
+			// of how long this read took.
 			const ageMs =
-				observation === null ? null : failedAtMs - observation.observedAtMs;
+				observation === null ? null : startedAtMs - observation.observedAtMs;
 			const held =
 				observation !== null &&
 				observation.market !== null &&
