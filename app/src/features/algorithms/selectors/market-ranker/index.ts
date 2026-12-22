@@ -38,7 +38,10 @@ export {
 	scoreMarket,
 } from "./rules/rank-markets";
 export {
+	filterMarketTypes,
 	MARKET_RANKER_ABSENT_VERSION,
+	MARKET_RANKER_MARKET_TYPES,
+	MARKET_RANKER_V1_3,
 	MARKET_RANKER_VERSIONS,
 	type MarketRankerVersion,
 	rankMarketsAtVersion,

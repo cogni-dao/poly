@@ -23,6 +23,13 @@
  *     policy, `policy_hash` and the entry-witness scope hash are unchanged.
  *   - UNKNOWN_IS_REFUSED — an id not listed here resolves to null; callers
  *     refuse the policy (`config_invalid`).
+ *   - MARKET_TYPES_ARE_THE_VERSION'S (task.1791071235) — the Gamma market
+ *     types a version ranks are one field per version, `MARKET_RANKER_MARKET_TYPES`,
+ *     beside (not inside) the digested `MarketRankerConfig`. A version without
+ *     an entry has no type filter at all: `filterMarketTypes` returns its input
+ *     untouched, so v1, v1.1, v1.2 and an absent `market.version` see exactly
+ *     the universe they saw before. A version with an entry keeps only rows of
+ *     the listed types (lowercase Gamma `sportsMarketType`).
  * Side-effects: none
  * Links: https://poly.cognidao.org/work/items/task.1791071176,
  *   https://poly.cognidao.org/knowledge/market-selector-contract
@@ -36,6 +43,9 @@ import {
 	type MarketRankResult,
 	rankMarkets,
 } from "./rules/rank-markets";
+
+/** task.1791071235: v1.2 ranking over moneylines and totals only (no spreads). */
+export const MARKET_RANKER_V1_3 = "market-ranker/v1.3";
 
 export const MARKET_RANKER_VERSIONS: Readonly<
 	Record<string, MarketRankerConfig>
@@ -54,6 +64,19 @@ export const MARKET_RANKER_VERSIONS: Readonly<
 	}),
 	/** task.1791071180 (PR #593): demotions withdrawn; orders as v1. */
 	"market-ranker/v1.2": MARKET_RANKER_CONFIG,
+	/** task.1791071235: the v1.2 ranking; its market types exclude spreads (`MARKET_RANKER_MARKET_TYPES`). */
+	[MARKET_RANKER_V1_3]: MARKET_RANKER_CONFIG,
+});
+
+/**
+ * Per version, the Gamma market types it ranks (lowercase). Append-only. A
+ * version absent here has no type filter. An entry names the types kept, so a
+ * version removes a type by leaving it out.
+ */
+export const MARKET_RANKER_MARKET_TYPES: Readonly<
+	Record<string, readonly string[]>
+> = Object.freeze({
+	[MARKET_RANKER_V1_3]: Object.freeze(["moneyline", "totals"]),
 });
 
 /** The version an account without `market.version` runs. Frozen; a test pins it. */
@@ -62,6 +85,8 @@ export const MARKET_RANKER_ABSENT_VERSION = "market-ranker/v1.2";
 export interface MarketRankerVersion {
 	readonly id: string;
 	readonly config: MarketRankerConfig;
+	/** The Gamma market types this version keeps; undefined = no type filter. */
+	readonly marketTypes?: readonly string[];
 }
 
 /** The named version, the absent pin when `version` is undefined, or null when unknown. */
@@ -72,7 +97,12 @@ export function resolveMarketRankerVersion(
 	const config = Object.hasOwn(MARKET_RANKER_VERSIONS, id)
 		? MARKET_RANKER_VERSIONS[id]
 		: undefined;
-	return config ? { id, config } : null;
+	const marketTypes = Object.hasOwn(MARKET_RANKER_MARKET_TYPES, id)
+		? MARKET_RANKER_MARKET_TYPES[id]
+		: undefined;
+	return config
+		? { id, config, ...(marketTypes === undefined ? {} : { marketTypes }) }
+		: null;
 }
 
 /** Rank one snapshot under a resolved version; the result names that version. */
@@ -81,4 +111,19 @@ export function rankMarketsAtVersion(
 	request: MarketRankRequest,
 ): MarketRankResult {
 	return { ...rankMarkets(request, version.config), version: version.id };
+}
+
+/**
+ * Pure: the rows a version ranks. A version without a type set gets its input
+ * back untouched (the same array); one with a set keeps the rows whose
+ * lowercase `sportsMarketType` it lists.
+ */
+export function filterMarketTypes<
+	T extends { readonly sportsMarketType: string | null },
+>(version: MarketRankerVersion, markets: readonly T[]): readonly T[] {
+	const kept = version.marketTypes;
+	if (kept === undefined) return markets;
+	return markets.filter((market) =>
+		kept.includes((market.sportsMarketType ?? "").trim().toLowerCase()),
+	);
 }

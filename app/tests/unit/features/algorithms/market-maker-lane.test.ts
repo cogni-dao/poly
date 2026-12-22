@@ -5455,6 +5455,42 @@ describe("per-account market-ranker version (task.1791071176)", () => {
 		await h.lane.stop();
 	});
 
+	it("market-ranker/v1.3 drops spread markets from the universe; the default and v1.2 keep them (task.1791071235)", async () => {
+		const start = PROD_NOW + 30 * 60_000;
+		const game = (type: string, id: string) => ({
+			conditionId: id,
+			eventSlug: "nba-bos-nyk-2026-12-22",
+			sportTag: "nba",
+			sportsMarketType: type,
+			startMs: start,
+			period: "NS" as const,
+			volumeUsd: 50_000,
+		});
+		const universe = [
+			game("moneyline", "0xml"),
+			game("spreads", "0xsp"),
+			game("totals", "0xtot"),
+		];
+		const observedFor = async (version?: string) => {
+			const h = allSportsHarness({
+				nowMs: PROD_NOW,
+				observationSlots: 5,
+				liveSlots: 5,
+				lookaheadMs: NINE_HOURS_MS,
+				markets: universe,
+				...(version !== undefined ? { version } : {}),
+			});
+			await h.prepare();
+			const seen = h.observed().sort();
+			await h.lane.stop();
+			return seen;
+		};
+		const dflt = await observedFor();
+		expect(dflt).toEqual(["0xml", "0xsp", "0xtot"]);
+		expect(await observedFor("market-ranker/v1.2")).toEqual(dflt);
+		expect(await observedFor("market-ranker/v1.3")).toEqual(["0xml", "0xtot"]);
+	});
+
 	it("an unknown version is refused at lane start", () => {
 		expect(() =>
 			allSportsHarness({

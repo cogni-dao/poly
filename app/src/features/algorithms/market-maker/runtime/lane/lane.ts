@@ -64,6 +64,7 @@
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
+	filterMarketTypes,
 	MARKET_RANKER_SELECTOR_ID,
 	type MarketRankerVersion,
 	type MarketRankResult,
@@ -2229,9 +2230,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						truncatedByType: {},
 						pageCapRows: null,
 					};
+			// task.1791071235: a version's market types. No set = the read as is.
+			const typedMarkets = filterMarketTypes(rankerVersion, read.markets);
 			const scopedMarkets = sportAllowlist
-				? read.markets.filter(sportAllowed)
-				: read.markets;
+				? typedMarkets.filter(sportAllowed)
+				: typedMarkets;
 			const universe = buildMarketMakerUniverse(scopedMarkets, nowMs);
 			const result = rankMarketsAtVersion(rankerVersion, {
 				markets: universe.eligible,
