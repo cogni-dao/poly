@@ -162,14 +162,22 @@ export function startMarketMakerQuoteJob(
 		plannerDigest: deps.plannerDigest,
 		facts: deps.facts,
 		readMarketExposure: () => {
+			// bug.5273: per-order lots ride the same grouped read, only when the
+			// assignment sets `hedgeCapBasis`; the read is today's otherwise.
+			const withLots = assignment.config.hedgeCapBasis === "unmatched";
 			const marketId = `prediction-market:polymarket:${assignment.conditionId}`;
 			return deps.ledger.readMakerMarketExposure
 				? deps.ledger.readMakerMarketExposure({
 						billing_account_id: tenant.billing_account_id,
 						created_by_user_id: tenant.created_by_user_id,
 						market_id: marketId,
+						...(withLots ? { with_lots: true } : {}),
 					})
-				: deps.ledger.forTenant(tenant).marketExposure(marketId);
+				: withLots
+					? deps.ledger
+							.forTenant(tenant)
+							.marketExposure(marketId, { with_lots: true })
+					: deps.ledger.forTenant(tenant).marketExposure(marketId);
 		},
 		now,
 	});

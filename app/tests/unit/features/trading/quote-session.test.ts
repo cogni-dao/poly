@@ -325,10 +325,7 @@ function harness(options: {
 			fence?: () => boolean,
 		): Promise<OrderReceipt> => {
 			const token = String(intent.attributes?.token_id);
-			if (
-				intent.attributes?.placement === "market_fok" &&
-				options.takeResult
-			) {
+			if (intent.attributes?.placement === "market_fok" && options.takeResult) {
 				intents.push(intent);
 				log.push(`take:${token}@${intent.limit_price}:${intent.size_usdc}`);
 				const result = options.takeResult(intent);
@@ -1988,8 +1985,44 @@ describe("quote session", () => {
 					executed_shares: 5,
 					executed_usdc: 3,
 					open_orders: 0,
+					lots: [{ shares: 5, costUsdc: 3, atMs: 1_000, clientOrderId: "" }],
 				},
 			]);
+		});
+
+		it("adds each overlay fill as one lot, newest last (bug.5273)", () => {
+			const withLots: MarketExposureRow = {
+				...own(A, 5),
+				lots: [{ shares: 5, costUsdc: 2.5, atMs: 400, clientOrderId: "old" }],
+			};
+			const rows = withSessionFills(
+				[withLots],
+				[fill(A, 3, 1_500), fill(B, 2, null), fill(B, 4, 1_700)],
+				TARGET,
+				1_000,
+			);
+			expect(rows[0]?.lots).toEqual([
+				{ shares: 5, costUsdc: 2.5, atMs: 400, clientOrderId: "old" },
+				{ shares: 3, costUsdc: 3 * 0.6, atMs: 1_500, clientOrderId: "" },
+			]);
+			// Two overlay fills on a token with no ledger row both count, in order.
+			const second = rows.find((row) => row.token_id === B);
+			expect(second?.executed_shares).toBe(6);
+			expect(second?.lots).toEqual([
+				{ shares: 2, costUsdc: 2 * 0.6, atMs: 1_000, clientOrderId: "" },
+				{ shares: 4, costUsdc: 4 * 0.6, atMs: 1_700, clientOrderId: "" },
+			]);
+		});
+
+		it("a row that holds shares but carries no lots keeps none (the planner treats them as unknown)", () => {
+			const rows = withSessionFills(
+				[own(A, 5)],
+				[fill(A, 3, null)],
+				TARGET,
+				1_000,
+			);
+			expect(rows[0]?.executed_shares).toBe(8);
+			expect(rows[0]).not.toHaveProperty("lots");
 		});
 	});
 
@@ -3460,7 +3493,11 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		// One tick later the fill is stamped recorded, so exposure reads that
 		// start after it no longer add it on top of the ledger row.
 		expect(h.inputs.at(-1)?.ownFills).toEqual([
-			expect.objectContaining({ tokenId: A, shares: 5, recordedAtMs: settledAtMs }),
+			expect.objectContaining({
+				tokenId: A,
+				shares: 5,
+				recordedAtMs: settledAtMs,
+			}),
 		]);
 		expect(
 			h.lines.some((line) => line.phase === "pending_fill_settled_in_ledger"),
@@ -3629,9 +3666,7 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
 			await h.session.idle();
 			expect(h.inputs.at(-1)?.takeUnresolved).toBe(true);
-			expect(h.inputs.at(-1)?.ownFills?.some((f) => f.shares === 7)).toBe(
-				true,
-			);
+			expect(h.inputs.at(-1)?.ownFills?.some((f) => f.shares === 7)).toBe(true);
 			h.tick(1_000);
 			h.fireTimer();
 			await h.session.idle();

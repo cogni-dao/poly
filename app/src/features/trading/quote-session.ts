@@ -117,16 +117,14 @@ import {
 } from "@cogni/poly-market-provider";
 
 import { EVENT_NAMES } from "@/shared/observability/events";
-
+import type { DecisionRowWriter } from "./decision-batch-writer";
+import { finalCancellationObservation } from "./ledger-lifecycle";
+import { timedLedgerOp } from "./ledger-timing";
 import {
 	lightLegTakeIntent,
 	type QuoteTakeIntent,
 	takeAmountUsdc,
 } from "./light-leg-take-intent";
-
-import type { DecisionRowWriter } from "./decision-batch-writer";
-import { finalCancellationObservation } from "./ledger-lifecycle";
-import { timedLedgerOp } from "./ledger-timing";
 import { extractVenueFillRole, ownTradesInput } from "./order-ledger";
 import {
 	AlreadyRestingError,
@@ -442,9 +440,21 @@ export function withSessionFills(
 			(candidate) =>
 				candidate.target_id === targetId && candidate.token_id === fill.tokenId,
 		);
+		// bug.5273: the overlay fill is one more lot, newest last. A row that holds
+		// shares but carries no lots keeps none (the planner then treats the lots as
+		// unknown); a new or empty row starts its list.
+		const lot = {
+			shares: fill.shares,
+			costUsdc: fill.costUsdc,
+			atMs: fill.recordedAtMs ?? readStartedAtMs,
+			clientOrderId: "",
+		};
 		if (row) {
+			const hadShares = row.executed_shares > 0;
 			row.executed_shares += fill.shares;
 			row.executed_usdc += fill.costUsdc;
+			if (row.lots !== undefined) row.lots = [...row.lots, lot];
+			else if (!hadShares) row.lots = [lot];
 		} else {
 			out.push({
 				target_id: targetId,
@@ -453,6 +463,7 @@ export function withSessionFills(
 				executed_shares: fill.shares,
 				executed_usdc: fill.costUsdc,
 				open_orders: 0,
+				lots: [lot],
 			});
 		}
 	}
