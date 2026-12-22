@@ -942,7 +942,7 @@ export function startOrderReconciler(
 				{
 					event: EVENT_NAMES.POLY_MIRROR_RECONCILE_TICK_ERROR,
 					errorCode: "tick_escaped_handler",
-					err: err instanceof Error ? err.message : String(err),
+					...safeErrorDimensions(err),
 				},
 				"order reconciler: tick threw (continuing)",
 			);

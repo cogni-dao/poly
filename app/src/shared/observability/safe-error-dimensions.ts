@@ -34,17 +34,29 @@ function sanitizedMessage(value: unknown): string | undefined {
 				? value
 				: stringProperty(value, ["message", "detail"]);
 	if (!raw) return undefined;
-	return raw
-		.replace(/\bBearer\s+\S+/gi, "Bearer <redacted>")
-		.replace(
-			/\b(password|token|secret|api[_-]?key|authorization)\s*[=:]\s*\S+/gi,
-			"$1=<redacted>",
-		)
-		.replace(/:\/\/[^@\s/]+@/g, "://<redacted>@")
-		.replace(/'(?:[^']|'')*'/g, "'<redacted>'")
-		.replace(/\s+/g, " ")
-		.trim()
-		.slice(0, MAX_ERROR_MESSAGE_LENGTH);
+	// A drizzle wrapper's SQL double-quotes identifiers (table names): keep them.
+	const quotedValues = !raw.startsWith("Failed query:");
+	return (
+		raw
+			// bug.5266: drizzle's `Failed query: <sql>\nparams: <values>` keeps the SQL
+			// (it names the query) and drops the bound values.
+			.replace(/\n\s*params:[\s\S]*$/, "")
+			.replace(/\bBearer\s+\S+/gi, "Bearer <redacted>")
+			.replace(
+				/\b(password|token|secret|api[_-]?key|authorization)\s*[=:]\s*\S+/gi,
+				"$1=<redacted>",
+			)
+			.replace(/:\/\/[^@\s/]+@/g, "://<redacted>@")
+			.replace(/'(?:[^']|'')*'/g, "'<redacted>'")
+			// Postgres quotes offending values in double quotes (class 22 errors) and
+			// names the peer as host:port or an address on connection failures.
+			.replace(/"[^"]*"/g, (quoted) => (quotedValues ? '"<redacted>"' : quoted))
+			.replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g, "<addr>")
+			.replace(/\b[a-z0-9.-]+\.[a-z]{2,}:\d+\b/gi, "<addr>")
+			.replace(/\s+/g, " ")
+			.trim()
+			.slice(0, MAX_ERROR_MESSAGE_LENGTH)
+	);
 }
 
 function safeLabel(value: string | undefined): string | undefined {
