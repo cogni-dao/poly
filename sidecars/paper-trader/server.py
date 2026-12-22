@@ -60,6 +60,7 @@ from paper_engine import (
     Venue,
     VenueError,
 )
+import slate as slate_mod
 from recorder import EVENT_RECORDER_DISABLED, Recorder
 
 # ─── Config ─────────────────────────────────────────────────────────────────
@@ -366,7 +367,9 @@ async def clob_closed_probe(condition_id: str) -> bool:
     return bool(isinstance(record, dict) and record.get("closed"))
 
 
-def create_app(feed: Any = None, market_source: Any = None, recorder: Optional[Recorder] = None) -> FastAPI:
+def create_app(
+    feed: Any = None, market_source: Any = None, recorder: Optional[Recorder] = None, slate_fetch: Any = None
+) -> FastAPI:
     """`feed` and `market_source` default to the live Polymarket stream and
     the public CLOB; tests inject a recorded real tape. `recorder` defaults to
     the market-tape recorder the environment configures (off when absent)."""
@@ -401,6 +404,19 @@ def create_app(feed: Any = None, market_source: Any = None, recorder: Optional[R
         await the_feed.start()
         await the_recorder.start()
         venue.start()
+        the_slate = None
+        slate_cfg, slate_reason = slate_mod.config_from_environ(
+            os.environ, env=os.environ.get("DEPLOY_ENVIRONMENT", "unknown")
+        )
+        if slate_cfg is not None and the_recorder.enabled:
+            the_slate = slate_mod.Slate(venue, slate_cfg, fetch=slate_fetch)
+            venue.slate = the_slate
+            the_slate.start()
+        elif slate_reason != "slate_off" or slate_cfg is not None:
+            log.info(
+                "market slate disabled",
+                extra={"event": slate_mod.EVENT_SLATE_DISABLED, "reason": slate_reason or "recorder_off"},
+            )
         app.state.venue = venue
         log.info(
             "sidecar started",
@@ -415,6 +431,8 @@ def create_app(feed: Any = None, market_source: Any = None, recorder: Optional[R
             yield
         finally:
             venue.stop()
+            if the_slate is not None:
+                await the_slate.stop()
             try:
                 await the_feed.stop()
             finally:
@@ -460,7 +478,11 @@ def create_app(feed: Any = None, market_source: Any = None, recorder: Optional[R
 
     @app.get("/recorder-v1")
     async def recorder_status() -> dict[str, Any]:
-        return venue_of().recorder.status()
+        venue = venue_of()
+        body = venue.recorder.status()
+        if venue.slate is not None:
+            body["slate"] = venue.slate.status()
+        return body
 
     @app.get("/version")
     async def version() -> dict[str, str]:
