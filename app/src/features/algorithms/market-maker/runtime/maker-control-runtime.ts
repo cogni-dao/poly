@@ -1500,6 +1500,10 @@ export function startMakerControlRuntime(deps: {
 		isOff(account: string, revision: number): boolean {
 			return fence.isOff(account, revision);
 		},
+		/** Ageless Off-at-revision for the entry journal's skip (bug.5242). */
+		isOffAtRevision(account: string, revision: number): boolean {
+			return fence.isOffAtRevision(account, revision);
+		},
 		capture(account: string): (() => boolean) | null {
 			const rev = fence.revision(account);
 			if (

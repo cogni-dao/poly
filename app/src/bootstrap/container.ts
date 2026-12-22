@@ -3420,7 +3420,7 @@ function createContainer(): Container {
 								buildSha: revision,
 								revision: () => controlRuntime.revision(billingAccountId),
 								disabled: (revision) =>
-									controlRuntime.isOff(billingAccountId, revision),
+									controlRuntime.isOffAtRevision(billingAccountId, revision),
 								write: makerEntryWriter(serviceDb, scope),
 							},
 							lane: { ...resolvedLane, createdByUserId },
