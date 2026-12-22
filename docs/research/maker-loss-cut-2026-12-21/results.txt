@@ -1,0 +1,22 @@
+meta: activity rows 1996 trades 1691 condition_ids 341 resolved 236 unresolved(excluded) 6 pre-window(excluded) 99 primary 236 cap5-era 0
+ALL primary: n=236 events=183 net=-42.94 mean/market=-0.182  95% event-cluster [-0.780, 0.464]
+cap5-era (descriptive only): n=0 net=0.00
+N=15 tested bins, alpha one-sided=0.00333
+class              n    ev       net  mean/mkt   hi(1-a)  worst5out   halfA   halfB   upper<0 NAMES_CUT
+C(10,30]          72    63     26.88     0.373     2.104      69.98  -0.383   1.495     False no 1000
+C<=10            145   117    -36.21    -0.250     0.691      -6.25   0.061  -0.548     False no 1001
+C>30              19    17    -33.61    -1.769     4.730      29.77  -1.452  -2.455     False no 0010
+G:cbb             44    35    -13.80    -0.314     1.354      37.17  -0.590   0.171     False no 1000
+G:other          192   148    -29.14    -0.152     0.878      23.49  -0.146  -0.158     False no 1010
+P-other           17    15     11.23     0.661  (counted, not tested)
+P[.20,.40)        68    65     44.06     0.648     2.487      70.71   0.826   0.459     False no 1000
+P[.40,.60)        98    89    -94.41    -0.963     0.355     -25.41  -1.229  -0.637     False no 1011
+P[.60,.80]        53    52     -3.81    -0.072     1.339      29.47  -0.530   0.626     False no 1000
+S(.96,1.00]       51    49     17.54     0.344     2.216      47.11   0.435   0.224     False no 1000
+S<=.96            50    44     68.53     1.371     4.286      98.34   1.969   0.544     False no 1000
+S>1.00            35    32    -58.81    -1.680     0.842       3.13  -3.631   0.637     False no 1000
+U(1,5]           104    96    -10.98    -0.106     0.476       7.12   0.005  -0.225     False no 1000
+U(10,inf)         49    43     11.50     0.235     3.903      80.50   0.036   0.576     False no 1000
+U(5,10]           52    48    -55.20    -1.061     0.730     -22.65  -1.501  -0.654     False no 1011
+U[0,1]            31    26     11.74     0.379     0.705      12.74   0.300   0.474     False no 1000
+NAMED CUTS: none: no class clears the checklist
