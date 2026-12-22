@@ -565,6 +565,8 @@ export interface MarketMakerFactsFeedDeps {
 	readonly gameRefreshMs?: number;
 	readonly setInterval?: typeof globalThis.setInterval;
 	readonly clearInterval?: typeof globalThis.clearInterval;
+	readonly setTimeout?: typeof globalThis.setTimeout;
+	readonly clearTimeout?: typeof globalThis.clearTimeout;
 }
 
 export const MARKET_MAKER_FEED_DEFAULTS = Object.freeze({
@@ -584,6 +586,27 @@ export interface MarketMakerFactsFeedHandle extends MarketMakerFactsFeed {
 	/** Run both polls once now; resolves when both reads settle. */
 	refresh(): Promise<void>;
 	bookQuality(): Readonly<Record<string, string | null>>;
+}
+
+/**
+ * bug.5253 — the poll phase of one game feed, in `[0, periodMs)`. Every lane of a
+ * process creates its feeds together, so on one shared period they all poll Gamma in
+ * the same second (about 100 reads at once on preview). A fixed phase per
+ * (account, condition) spreads those reads across the period. Same value on every
+ * environment; it moves when a feed first polls, never how often.
+ */
+export function gamePollPhaseMs(
+	billingAccountId: string,
+	conditionId: string,
+	periodMs: number,
+): number {
+	if (!(periodMs > 0)) return 0;
+	let hash = 0x811c9dc5;
+	for (const char of `${billingAccountId}:${conditionId}`) {
+		hash ^= char.codePointAt(0) ?? 0;
+		hash = Math.imul(hash, 0x01000193) >>> 0;
+	}
+	return hash % Math.floor(periodMs);
 }
 
 export function createMarketMakerFactsFeed(
@@ -784,9 +807,28 @@ export function createMarketMakerFactsFeed(
 		() => void refreshMetadata(),
 		deps.metadataRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.metadataRefreshMs,
 	);
-	const gameTimer = scheduleInterval(() => void refreshGame(), gameRefreshMs);
+	// The periodic game poll starts at a fixed per-feed phase (see gamePollPhaseMs):
+	// one read at the phase, then one per period. The caller's explicit `refresh()`
+	// is the read at creation, so the first gap is the phase (under one period) and
+	// every later gap is one period, inside the lane's `gameGapLimitMs`.
+	const scheduleTimeout = deps.setTimeout ?? globalThis.setTimeout;
+	const cancelTimeout = deps.clearTimeout ?? globalThis.clearTimeout;
+	let gameTimer: ReturnType<typeof scheduleInterval> | null = null;
+	const gamePhaseTimer = scheduleTimeout(
+		() => {
+			if (stopped) return;
+			void refreshGame();
+			gameTimer = scheduleInterval(() => void refreshGame(), gameRefreshMs);
+			(gameTimer as { unref?: () => void }).unref?.();
+		},
+		gamePollPhaseMs(
+			assignment.billingAccountId,
+			assignment.conditionId,
+			gameRefreshMs,
+		),
+	);
+	(gamePhaseTimer as { unref?: () => void }).unref?.();
 	(metadataTimer as { unref?: () => void }).unref?.();
-	(gameTimer as { unref?: () => void }).unref?.();
 
 	const latestBook = (tokenId: string): MarketMakerBookUpdate | null =>
 		deps.books.current
@@ -858,7 +900,8 @@ export function createMarketMakerFactsFeed(
 			if (stopped) return;
 			stopped = true;
 			cancelInterval(metadataTimer);
-			cancelInterval(gameTimer);
+			cancelTimeout(gamePhaseTimer);
+			if (gameTimer !== null) cancelInterval(gameTimer);
 			unsubscribeBooks();
 			listeners.clear();
 			gameListeners.clear();
