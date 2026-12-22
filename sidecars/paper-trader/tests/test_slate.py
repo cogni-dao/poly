@@ -117,8 +117,11 @@ def test_slate_needs_the_recorder_and_the_catalog_declares_nothing_for_it(tmp_pa
     with TestClient(app) as client:
         assert app.state.venue.slate is None  # recorder off: no slate
         assert "slate" not in client.get("/recorder-v1").json()
-    repo = Path(__file__).resolve().parents[3]
-    assert "PAPER_RECORD_SLATE" not in (repo / ".cogni" / "secrets-catalog.yaml").read_text()
+    # The image's test stage copies only tests/ to /app, so the repo catalog is checked from a checkout only.
+    here = Path(__file__).resolve()
+    catalog = here.parents[3] / ".cogni" / "secrets-catalog.yaml" if len(here.parents) > 3 else None
+    if catalog is not None and catalog.is_file():
+        assert "PAPER_RECORD_SLATE" not in catalog.read_text()
 
 
 # ── the slate on a real venue ───────────────────────────────────────────────
