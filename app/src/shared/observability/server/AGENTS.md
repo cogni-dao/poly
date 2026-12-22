@@ -41,6 +41,7 @@ Server-side logging and metrics utilities. Pino logging with sync mode; Promethe
   - `logEvent(logger, eventName, fields, message?)` - Type-safe event logger
   - `logRequestStart/End/Error/Warn` - Request lifecycle helpers
   - `REDACT_PATHS` - Sensitive field redaction
+  - `log-line-counter.ts` - process-wide stdout line and byte counters plus a once-a-minute `app.log_line_count` heartbeat (bug.5261); read-only, never changes a write
   - `Logger` - Pino type
   - `metricsRegistry` - prom-client Registry singleton (globalThis-backed)
   - `httpRequestsTotal`, `httpRequestDurationMs` - HTTP metrics
