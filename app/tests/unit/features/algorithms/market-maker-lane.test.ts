@@ -3133,7 +3133,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop();
 		});
 
-		it("admits nothing on a failed reading and halts after three in a row", async () => {
+		it("admits nothing on a failed reading, keeps running sessions, and halts on the tenth in a row (bug.5263)", async () => {
 			const r = riskState();
 			const h = slateLane({
 				maxMarkets: 10,
@@ -3144,24 +3144,185 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.begin();
 			expect(h.started).toEqual(ids.slice(0, 3));
 			r.fails.value = true;
-			await h.run();
-			await h.run();
+			for (let i = 0; i < 9; i++) await h.run();
 			expect(h.stopped).toEqual([]);
-			expect(h.phase("risk_read_failed")).toEqual([
-				expect.objectContaining({
-					reason: "TypeError",
-					consecutive_failures: 1,
-				}),
-			]);
+			expect(h.phase("risk_stop")).toEqual([]);
+			expect(
+				h.phase("risk_read_failed").map((l) => l.consecutive_failures),
+			).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
 			await h.run();
 			expect(h.stopped).toEqual(ids.slice(0, 3));
 			expect(h.phase("risk_stop")).toEqual([
-				expect.objectContaining({ reason: "risk_unreadable" }),
+				expect.objectContaining({
+					reason: "risk_unreadable",
+					consecutive_failures: 10,
+				}),
 			]);
 			r.fails.value = false;
 			await h.run();
 			expect(h.started).toHaveLength(3);
 			await h.lane.stop();
+		});
+
+		it("a good reading between failures resets the count: nine, one good, nine more never halt (bug.5263)", async () => {
+			const r = riskState();
+			const h = slateLane({
+				maxMarkets: 10,
+				live: games.slice(0, 2),
+				risk: LIMITS,
+				readRisk: r.readRisk,
+			});
+			await h.begin();
+			r.fails.value = true;
+			for (let i = 0; i < 9; i++) await h.run();
+			r.fails.value = false;
+			await h.run();
+			r.fails.value = true;
+			for (let i = 0; i < 9; i++) await h.run();
+			expect(h.stopped).toEqual([]);
+			expect(h.phase("risk_stop")).toEqual([]);
+			await h.lane.stop();
+		});
+
+		// bug.5260: one failed risk read at boot must not spend every active record.
+		describe("boot recovery with an unreadable risk (bug.5260)", () => {
+			const activeRecord = () => {
+				const conditionId = required(games[0]).conditionId;
+				return {
+					conditionId,
+					revision: 1,
+					phase: "active" as const,
+					eventId: `event-${conditionId}`,
+					eventSlug: "soccer-team0-other0-2026-12-11",
+					sport: "soccer",
+					requiresLivePeriod: true,
+					startMs: SLATE_NOW + 120000,
+					endMs: SLATE_NOW + 7200000,
+					tokens: [
+						{ tokenId: TOKEN_A, outcome: "A" },
+						{ tokenId: TOKEN_B, outcome: "B" },
+					],
+					armedAtMs: SLATE_NOW - 10000,
+					enteredAtMs: SLATE_NOW - 1000,
+					expiresAtMs: SLATE_NOW + 7200000,
+				};
+			};
+			const bootLane = (r: ReturnType<typeof riskState>) =>
+				slateLane({
+					maxMarkets: 1,
+					live: games.slice(0, 1),
+					startLive: true,
+					risk: LIMITS,
+					readRisk: r.readRisk,
+					restored: activeRecord(),
+				});
+
+			it("defers the record, never spends it, and launches it once risk reads (no second entry)", async () => {
+				const r = riskState();
+				r.fails.value = true;
+				const h = bootLane(r);
+				const id = required(games[0]).conditionId;
+				await h.lane.recoveryReady;
+				expect(h.phase("entry_recovery_rejected")).toEqual([]);
+				expect(h.phase("entry_recovery_deferred")).toEqual([
+					expect.objectContaining({
+						condition_id: id,
+						reason: "risk_unavailable",
+					}),
+				]);
+				expect(h.phase("entry_recovery")).toEqual([
+					expect.objectContaining({
+						active_records: 1,
+						eligible: [],
+						deferred: [id],
+					}),
+				]);
+				// Enable while risk still fails: nothing starts, the live scan does not re-enter it.
+				await h.prepare();
+				expect(h.started).toEqual([]);
+				expect(h.phase("entry_recovery_dropped")).toEqual([]);
+				r.fails.value = false;
+				await h.run();
+				expect(h.started).toEqual([id]);
+				expect(h.phase("entry_recovery_adopted_late")).toHaveLength(1);
+				await h.run();
+				expect(h.started).toEqual([id]);
+				await h.lane.stop("handover");
+			});
+
+			it("still spends the record when a limit halts at boot", async () => {
+				const r = riskState();
+				r.reading.nightLossUsd = 30;
+				const h = bootLane(r);
+				await h.lane.recoveryReady;
+				expect(h.phase("entry_recovery_deferred")).toEqual([]);
+				expect(h.phase("entry_recovery_rejected")).toEqual([
+					expect.objectContaining({ reason: "risk_unavailable" }),
+				]);
+				await h.lane.stop("handover");
+			});
+
+			it("drops a deferred record when its witness expires, with a logged reason", async () => {
+				const r = riskState();
+				r.fails.value = true;
+				const h = bootLane(r);
+				await h.lane.recoveryReady;
+				await h.prepare();
+				expect(h.phase("entry_recovery_dropped")).toEqual([]);
+				h.nowRef.ms = SLATE_NOW + 7_300_000;
+				r.fails.value = false;
+				await h.run();
+				expect(h.phase("entry_recovery_dropped")).toEqual([
+					expect.objectContaining({ reason: "witness_expired" }),
+				]);
+				expect(h.started).toEqual([]);
+				await h.lane.stop("handover");
+			});
+
+			it("drops a deferred record when a limit halts", async () => {
+				const r = riskState();
+				r.fails.value = true;
+				const h = bootLane(r);
+				await h.lane.recoveryReady;
+				await h.prepare();
+				expect(h.phase("entry_recovery_dropped")).toEqual([]);
+				r.fails.value = false;
+				r.reading.nightLossUsd = 30;
+				await h.run();
+				expect(h.phase("entry_recovery_dropped")).toEqual([
+					expect.objectContaining({ reason: "night_loss_stop" }),
+				]);
+				expect(h.started).toEqual([]);
+				await h.lane.stop("handover");
+			});
+
+			it("clears deferred records on stop without spending the persisted record", async () => {
+				const r = riskState();
+				r.fails.value = true;
+				const h = bootLane(r);
+				await h.lane.recoveryReady;
+				await h.lane.stop("handover");
+				expect(h.phase("entry_recovery_dropped")).toEqual([
+					expect.objectContaining({ reason: "lane_stopped" }),
+				]);
+				expect(h.started).toEqual([]);
+			});
+
+			it("clears deferred records when control turns off", async () => {
+				const r = riskState();
+				r.fails.value = true;
+				const h = bootLane(r);
+				await h.lane.recoveryReady;
+				await h.lane.setExecution(false);
+				expect(h.phase("entry_recovery_dropped")).toEqual([
+					expect.objectContaining({ reason: "control_off" }),
+				]);
+				r.fails.value = false;
+				await h.lane.setExecution(true);
+				await h.run();
+				expect(h.started).toEqual([]);
+				await h.lane.stop("handover");
+			});
 		});
 
 		it("discards a transition before the canary starts instead of banking it", async () => {
