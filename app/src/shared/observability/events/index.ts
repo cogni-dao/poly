@@ -253,6 +253,8 @@ export const EVENT_NAMES = {
 	POLY_MAKER_CONTROL_DISPATCH: "poly.maker_control.dispatch",
 	POLY_MAKER_CONTROL_CANCEL: "poly.maker_control.cancel",
 	POLY_QUOTE_SESSION_STATE: "poly.quote_session.state",
+	// bug.5253: one line per lane per minute: per-game Gamma reads, their phase bins, failures by kind, reads per second.
+	POLY_MARKET_MAKER_GAME_READ_SUMMARY: "poly.market_maker.game_read_summary",
 	POLY_QUOTE_SESSION_QUOTE: "poly.quote_session.quote",
 	POLY_QUOTE_SESSION_REFUSAL: "poly.quote_session.refusal",
 	POLY_QUOTE_SESSION_LATENCY: "poly.quote_session.latency",
