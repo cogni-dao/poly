@@ -30,8 +30,8 @@ on:
         description: "planner-replay --config (job 3), e.g. R"
         default: "R"
       versus:
-        description: "planner-replay --versus (job 3): R plus one change, e.g. R,inventoryCapShares=5"
-        default: "R,inventoryCapShares=5"
+        description: "planner-replay --versus (job 3): R plus one change, e.g. R,maxFairPrice=0.40"
+        default: "R,maxFairPrice=0.40"
   push:
     branches: [derekg1729/poly-backtest-runner]
     paths:
@@ -211,7 +211,7 @@ jobs:
       - name: Replay the planner, config versus one change
         env:
           CONFIG: ${{ inputs.config || 'R' }}
-          VERSUS: ${{ inputs.versus || 'R,inventoryCapShares=5' }}
+          VERSUS: ${{ inputs.versus || 'R,maxFairPrice=0.40' }}
           NODE_OPTIONS: --max-old-space-size=12288
         run: |
           set -euo pipefail
