@@ -24,6 +24,7 @@
 		"db:check:generate-clean": "node scripts/db/check-generate-clean.mjs",
 		"db:migrate:direct": "tsx node_modules/drizzle-kit/bin.cjs migrate --config=drizzle.config.ts",
 		"db:migrate:poly:doltgres": "dotenv -e .env.local -- bash -c 'DATABASE_URL=$DOLTGRES_URL_POLY tsx node_modules/drizzle-kit/bin.cjs migrate --config=drizzle.doltgres.config.ts'",
+		"fleet:status": "node scripts/agent/fleet-status.mjs",
 		"typecheck": "pnpm --filter @cogni/poly-graphs typecheck && pnpm --filter @cogni/node-template-doltgres-schema typecheck && pnpm --filter @cogni/node-template-app typecheck",
 		"test": "pnpm --filter @cogni/poly-graphs test && pnpm --filter @cogni/node-template-app test && pnpm --filter @cogni/poly-market-provider test && pnpm --filter @cogni/poly-ai-tools test",
 		"test:ci": "pnpm test",

@@ -26,8 +26,10 @@ import type {
 import {
   POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
   POLY_ACCOUNT_READ_TOOL_NAME,
+  POLY_FLEET_STATUS_TOOL_NAME,
   polyAccountCopyTradeOrdersBoundTool,
   polyAccountReadBoundTool,
+  polyFleetStatusBoundTool,
 } from "@cogni/poly-graphs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -260,6 +262,7 @@ describe("composition", () => {
     expect(composed.listToolSpecs().map((spec) => spec.name)).toEqual([
       POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
       POLY_ACCOUNT_READ_TOOL_NAME,
+      POLY_FLEET_STATUS_TOOL_NAME,
       "core__web_search",
       "core__get_current_time",
     ]);
@@ -275,9 +278,11 @@ describe("node bundle", () => {
       polyAccountCopyTradeOrdersBoundTool
     );
     expect(PRINCIPAL_TOOL_BUNDLE).toContain(polyAccountReadBoundTool);
+    expect(PRINCIPAL_TOOL_BUNDLE).toContain(polyFleetStatusBoundTool);
     expect(PRINCIPAL_TOOL_IDS).toEqual([
       POLY_ACCOUNT_COPY_TRADE_ORDERS_TOOL_NAME,
       POLY_ACCOUNT_READ_TOOL_NAME,
+      POLY_FLEET_STATUS_TOOL_NAME,
     ]);
   });
 
