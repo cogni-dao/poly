@@ -231,3 +231,24 @@ def test_two_overlapping_roots_are_clipped_to_their_active_windows(tmp_path: Pat
     gaps = [ln for ln in lines if ln["kind"] == "gap"]
     assert gaps and all(g["toMs"] >= g["fromMs"] for g in gaps)
     assert [(g["fromMs"] - BASE, g["toMs"] - BASE) for g in gaps] == [(3000, 4000)]  # the boot change; boot1's 8 s gap is outside its window
+
+
+def test_gamma_lookup_retries_a_closed_market_with_closed_true(monkeypatch) -> None:
+    import io
+
+    cond = "0xabc"
+    seen: list[str] = []
+
+    def fake_urlopen(req, timeout=20):  # noqa: ANN001
+        url = req.full_url
+        seen.append(url)
+        rows = [{"conditionId": cond, "slug": "s", "closed": True, "events": []}] if "closed=true" in url else []
+        return io.BytesIO(json.dumps(rows).encode())
+
+    monkeypatch.setattr(tape.urllib.request, "urlopen", fake_urlopen)
+    got = tape._fetch_gamma(cond)
+    assert got is not None and got["closed"] is True
+    assert len(seen) == 2 and "closed" not in seen[0] and "closed=true" in seen[1] and "limit=5" in seen[1]
+
+    monkeypatch.setattr(tape.urllib.request, "urlopen", lambda req, timeout=20: io.BytesIO(b"[]"))
+    assert tape._fetch_gamma(cond) is None
