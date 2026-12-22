@@ -1,0 +1,16 @@
+fills 1820; with m5 1820; matched 1789 (98.3%)
+all fills m5 -1.46 c/sh (n 1820)
+FRESH (age<30s, no race): m5 -0.95 c/sh, n 270 (15.1% of matched)
+STALE (age>=30s or race): m5 -1.60 c/sh, n 1519 (84.9% of matched)
+  age 0-5 s: m5 -1.09, n 172
+  age 5-30 s: m5 -1.57, n 756
+  age 30-120 s: m5 -1.16, n 572
+  age 120-inf s: m5 -2.29, n 289
+  race: m5 -1.78, n 1264
+  no race: m5 -0.82, n 525
+  stall minute (covered 1789 of 1789 matched): m5 -2.52, n 549
+  no stall (covered 1789 of 1789 matched): m5 -1.08, n 1240
+STALE-FRESH -0.65 c/sh, event bootstrap 95% CI [-2.01, +0.79]
+  older half: STALE -1.64 (n 886) FRESH -1.32 (n 149) diff -0.31
+  newer half: STALE -1.53 (n 633) FRESH -0.42 (n 121) diff -1.11
+VERDICT: FAIL (1) FRESH>=-0.25: False; (2) diff<=-1.0 & CI<0: False; (3) same sign both halves: True
