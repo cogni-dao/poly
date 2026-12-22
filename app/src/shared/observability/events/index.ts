@@ -254,6 +254,10 @@ export const EVENT_NAMES = {
 	// (latency_ms = book change observed -> resting ack, the p95 < 1 s proof read).
 	POLY_MAKER_CONTROL: "poly.maker_control.state",
 	POLY_MAKER_STATE_PRUNED: "poly.maker_runtime_state.pruned",
+	// bug.5293: one line per minute per leader: the connection the 1 s control poll used
+	// (`leader` session or `read` pool), poll counts per connection, failed leader polls and
+	// fallback reasons. The falsifier's leader share reads these, not a transition line.
+	POLY_MAKER_CONTROL_CONNECTION: "poly.maker_control.connection",
 	POLY_MAKER_CONTROL_DISPATCH: "poly.maker_control.dispatch",
 	POLY_MAKER_CONTROL_CANCEL: "poly.maker_control.cancel",
 	POLY_QUOTE_SESSION_STATE: "poly.quote_session.state",

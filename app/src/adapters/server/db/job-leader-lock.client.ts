@@ -65,11 +65,16 @@ import postgres from "postgres";
 
 import {
 	JOB_LEADER_LOCK_KEY_TEXT,
+	LEADER_SESSION_BROKEN,
 	LEADER_SESSION_IDLE_TIMEOUT_MS,
 	type LeaderBackendStats,
 	type LeaderContender,
 	type LeaderLockSession,
+	type PinnedSql,
 } from "@/bootstrap/jobs/job-leader-elector";
+
+/** Server-side bound on every statement of the leader session (bug.5293). */
+export const LEADER_SESSION_STATEMENT_TIMEOUT_MS = 2_000;
 
 /** `application_name` of the leader-lock backend in pg_stat_activity. */
 export const DEFAULT_APPLICATION_NAME = "cogni_job_leader";
@@ -187,7 +192,10 @@ export async function createJobLeaderLockSession(
 			idle_session_timeout:
 				options.idleSessionTimeoutMs ?? LEADER_SESSION_IDLE_TIMEOUT_MS,
 			// A slow pg_stat_activity read must never outlive the probe fence.
-			statement_timeout: 5_000,
+			// bug.5293 HEARTBEAT_BOUND: the maker control poll also runs here and
+			// is never cancelled client-side, so the server ends any statement at
+			// 2 s; a heartbeat waits behind at most one of them.
+			statement_timeout: LEADER_SESSION_STATEMENT_TIMEOUT_MS,
 		},
 	});
 
@@ -293,6 +301,18 @@ export async function createJobLeaderLockSession(
 			} catch {
 				return null;
 			}
+		},
+		readMakerControls<T>(query: (sql: PinnedSql) => T): T {
+			// DEAD_SESSION_IS_NEVER_QUERIED: refuse before touching `sql`, which
+			// would re-dial a fresh lock-less backend. An error of the read itself
+			// (57014 at the 2 s statement_timeout, a network error) does NOT set
+			// `broken`: only the lock probe and `onclose` decide session health.
+			if (broken) {
+				throw Object.assign(new Error(LEADER_SESSION_BROKEN), {
+					code: LEADER_SESSION_BROKEN,
+				});
+			}
+			return query(sql as unknown as PinnedSql);
 		},
 		async advertiseQualified(iat: number): Promise<void> {
 			if (broken || !self || !(iat > 0)) return;

@@ -203,7 +203,10 @@ import {
 	startAutoWrap,
 } from "@/bootstrap/jobs/auto-wrap.job";
 import { startMirrorPoll } from "@/bootstrap/jobs/copy-trade-mirror.job";
-import { startJobLeaderElector } from "@/bootstrap/jobs/job-leader-elector";
+import {
+	type LeaderControlReader,
+	startJobLeaderElector,
+} from "@/bootstrap/jobs/job-leader-elector";
 import {
 	onQualifiedForLeadership,
 	qualifiedLeadershipIat,
@@ -573,6 +576,10 @@ let _jobsEpoch = 0;
 let _stopBackgroundJobs: (() => void) | null = null;
 // Elector handle stop — resolves after the lock connection is released.
 let _jobLeaderElectorStop: (() => Promise<void>) | null = null;
+// bug.5293 (poly-service-pool-design, REACH): the elector's lock session while
+// this pod leads with a fresh heartbeat. Null when election is disabled or not
+// started yet; the maker control store then reads on service_read as before.
+let _jobLeaderSession: (() => LeaderControlReader | null) | null = null;
 // FENCE_BEFORE_UNLOCK (task.1791071116): settles when the order-placing quote
 // stops fired by the last stopAllJobHandles() have finished, so a yielding
 // leader can wait for them before it releases the lock.
@@ -784,6 +791,7 @@ export function resetContainer(): void {
 	// sweep every job. _stopBackgroundJobs also covers the closure-scoped
 	// redeem pipelines; the module-level sweep is the fallback when the
 	// container was never fully created.
+	_jobLeaderSession = null;
 	if (_jobLeaderElectorStop) {
 		void _jobLeaderElectorStop().catch(() => {});
 		_jobLeaderElectorStop = null;
@@ -3206,6 +3214,12 @@ function createContainer(): Container {
 				const controlStore = createMakerControlStore(
 					serviceDb,
 					getServiceReadDb(),
+					{
+						// bug.5293: the 1 s control poll runs on the leader session,
+						// never queued behind maker session reads on service_read.
+						leaderSession: () => _jobLeaderSession?.() ?? null,
+						emit: (fields, message) => log.info(fields, message),
+					},
 				);
 				const experimentExecution = getPaperVenue().experiments;
 				const controlRuntime = asCaller("maker-control-runtime", startMakerControlRuntime)({
@@ -3733,6 +3747,7 @@ function createContainer(): Container {
 			},
 		});
 		_jobLeaderElectorStop = elector.stop;
+		_jobLeaderSession = elector.leaderSession;
 		// Release the advisory lock promptly on graceful shutdown so a standby
 		// pod promotes immediately instead of waiting for TCP keepalive to
 		// notice the dead session.
