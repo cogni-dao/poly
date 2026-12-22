@@ -1764,8 +1764,10 @@ describe("market-maker slate (task.1791071066)", () => {
 			expect(h.lane.recoveryMarkets().has(conditionId)).toBe(fresh);
 			await h.prepare();
 			expect(h.started).toEqual(fresh ? [conditionId] : []);
-			expect(h.phase("entry_recovery_rejected").map((l) => l.reason)).toEqual(
-				fresh ? [] : ["market_not_verified"],
+			// bug.5288: a record that cannot be verified yet is deferred, not spent.
+			expect(h.phase("entry_recovery_rejected")).toEqual([]);
+			expect(h.phase("entry_recovery_deferred").map((l) => l.reason)).toEqual(
+				fresh ? [] : ["market_unverified"],
 			);
 			await h.lane.stop("handover");
 		},
@@ -3387,6 +3389,64 @@ describe("market-maker slate (task.1791071066)", () => {
 					});
 					return { h, writes };
 				};
+
+				// bug.5288: a restart with a game in play whose schedule moved or whose
+				// feed is cold must not spend it.
+				it("defers a restored active record whose game is not live at the boot sweep, and adopts it once the game reads live (bug.5288)", async () => {
+					const r = riskState();
+					const writes: MakerEntry[] = [];
+					const h = slateLane({
+						maxMarkets: 1,
+						live: games.slice(0, 1),
+						startLive: false,
+						risk: LIMITS,
+						readRisk: r.readRisk,
+						restored: activeRecord(),
+						journal: {
+							write: (async (entry: MakerEntry) => {
+								writes.push(entry);
+								return "written" as const;
+							}) as WriteMakerEntry,
+							controlFresh: { value: true },
+						},
+					});
+					const id = required(games[0]).conditionId;
+					await h.lane.recoveryReady;
+					// The sweep asks while the game reads not live (start moved).
+					expect(h.lane.recoveryMarkets().has(id)).toBe(false);
+					expect(h.phase("entry_recovery_rejected")).toEqual([]);
+					expect(h.phase("entry_recovery_deferred")).toEqual([
+						expect.objectContaining({ condition_id: id }),
+					]);
+					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+					expect(h.phase("entry_revoked")).toEqual([]);
+					await h.lane.setExecution(true);
+					await h.run();
+					expect(h.started).toEqual([]);
+					// The game reads live: the deferred record is judged again and launched.
+					await h.transition();
+					await h.run();
+					expect(h.started).toEqual([id]);
+					expect(h.phase("entry_recovery_adopted_late")).toHaveLength(1);
+					expect(writes.filter((w) => w.phase === "spent")).toEqual([]);
+					await h.lane.stop("handover");
+				});
+
+				it("still declines a restored active record that can never trade again, with a logged reason (bug.5288)", async () => {
+					const r = riskState();
+					const { h, writes } = bootWithJournal(r);
+					await h.lane.recoveryReady;
+					h.nowRef.ms = SLATE_NOW + 7_300_000;
+					expect(
+						h.lane.recoveryMarkets().has(required(games[0]).conditionId),
+					).toBe(false);
+					expect(h.phase("entry_recovery_deferred")).toEqual([]);
+					expect(h.phase("entry_recovery_rejected")).toEqual([
+						expect.objectContaining({ reason: "witness_expired" }),
+					]);
+					expect(writes.some((w) => w.phase === "spent")).toBe(true);
+					await h.lane.stop("handover");
+				});
 
 				it("keeps the record when the enable read fails; the retry sweep defers it at boot rule, and it is adopted once risk reads", async () => {
 					const r = riskState();

@@ -3158,6 +3158,30 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		});
 		return result.kind !== "fatal";
 	}
+	/**
+	 * bug.5288: why a restored active record can never trade again. Anything else
+	 * (a moved start, a cold feed, an unread risk) is lost knowledge, so the record
+	 * waits in the deferred list and is judged again on a later read; it ends at
+	 * its own expiry, the bound the record already carries.
+	 */
+	function definitiveDecline(
+		id: string,
+		held: NonNullable<ReturnType<typeof prepared.get>> | undefined,
+	): string | null {
+		const entry = witnesses.get(id);
+		const market = held?.facts.gameObservation?.()?.market;
+		return !entry
+			? "witness_missing"
+			: entry.revision !== deps.entryJournal?.revision()
+				? "revision_changed"
+				: entry.expiresAtMs <= now()
+					? "witness_expired"
+					: market?.state?.ended === true
+						? "game_ended"
+						: market && !sportAllowed(market)
+							? "sport_not_allowed"
+							: null;
+	}
 	function recoveryMarkets() {
 		// Older writers may leave more active records than the trading cap.
 		// A rejected candidate must never consume a slot ahead of a live game.
@@ -3168,20 +3192,18 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				accepted++;
 				continue;
 			}
-			// bug.5260: risk alone failed it. A limit halt still spends; an unreadable
-			// or not-yet-started risk defers.
+			// bug.5260 / bug.5288: a record that cannot be verified yet is deferred,
+			// not spent, unless something definitive says it can never trade again
+			// (ended, expired, revision changed, sport not allowed) or a real limit
+			// halt holds. A moved start, a cold feed and an unread risk are not that.
 			const held = prepared.get(id);
 			const limitHalt = guard?.haltReason();
-			if (
-				held &&
-				!full &&
-				guard &&
-				!riskClear &&
-				(limitHalt === null ||
-					limitHalt === undefined ||
-					limitHalt === "risk_unreadable") &&
-				verified(id, held, false)
-			) {
+			const limited =
+				limitHalt !== null &&
+				limitHalt !== undefined &&
+				limitHalt !== "risk_unreadable";
+			const definitive = definitiveDecline(id, held);
+			if (held && !full && !limited && definitive === null) {
 				staged.delete(id);
 				prepared.delete(id);
 				deferred.set(id, held);
@@ -3191,9 +3213,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						phase: "entry_recovery_deferred",
 						build_sha: deps.entryJournal?.buildSha,
 						condition_id: id,
-						reason: "risk_unavailable",
+						reason: !riskClear ? "risk_unavailable" : "market_unverified",
 					},
-					"maker deferred a prior active record until risk reads",
+					"maker deferred a prior active record until it can be verified",
 				);
 				continue;
 			}
@@ -3207,7 +3229,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						? "slate_full"
 						: !riskClear
 							? "risk_unavailable"
-							: "market_not_verified",
+							: (definitive ?? "market_not_verified"),
 				},
 				"maker declined a prior active record",
 			);
@@ -3242,20 +3264,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	function adoptDeferred() {
 		if (deferred.size === 0) return;
 		for (const [id, held] of [...deferred]) {
-			const at = now();
-			const entry = witnesses.get(id);
 			const market = held.facts.gameObservation?.()?.market;
-			const definitive = !entry
-				? "witness_missing"
-				: entry.revision !== deps.entryJournal?.revision()
-					? "revision_changed"
-					: entry.expiresAtMs <= at
-						? "witness_expired"
-						: market?.state?.ended === true
-							? "game_ended"
-							: market && !sportAllowed(market)
-								? "sport_not_allowed"
-								: null;
+			const definitive = definitiveDecline(id, held);
 			if (definitive) {
 				dropDeferred(id, definitive);
 				continue;
