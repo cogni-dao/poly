@@ -296,24 +296,108 @@ export function evaluateAlgorithm(args: {
 	}
 }
 
+/**
+ * Canonical sha256 of a value. The bytes are frozen (poly-algorithm-contract, Canonical bytes):
+ * persisted `config_hash`, `input_snapshot_id` and version ids are joined by read models.
+ * bug.5257: the walk streams pieces into the hash in ~32 KB chunks instead of building nested
+ * strings, so a maker input with hundreds of book frames no longer allocates per-level copies.
+ */
 export function hashCanonical(value: unknown): `sha256:${string}` {
-	return `sha256:${createHash("sha256").update(stableJson(value)).digest("hex")}`;
+	const hash = createHash("sha256");
+	if (value === null || typeof value !== "object") {
+		// Same throw as before for a top-level undefined, function or symbol (update(undefined)).
+		hash.update(primitiveJson(value) as string);
+		return `sha256:${hash.digest("hex")}`;
+	}
+	const sink: CanonicalSink = { hash, pieces: [], size: 0 };
+	writeCanonical(sink, value);
+	if (sink.pieces.length > 0) hash.update(sink.pieces.join(""));
+	return `sha256:${hash.digest("hex")}`;
 }
 
-function stableJson(value: unknown): string {
+const CANONICAL_CHUNK_CHARS = 32_768;
+const INSERTION_SORT_MAX_KEYS = 16;
+
+interface CanonicalSink {
+	readonly hash: ReturnType<typeof createHash>;
+	readonly pieces: string[];
+	size: number;
+}
+
+function emit(sink: CanonicalSink, piece: string): void {
+	sink.pieces.push(piece);
+	sink.size += piece.length;
+	if (sink.size >= CANONICAL_CHUNK_CHARS) {
+		sink.hash.update(sink.pieces.join(""));
+		sink.pieces.length = 0;
+		sink.size = 0;
+	}
+}
+
+/** JSON text of a non-object, or undefined for undefined, functions and symbols. */
+function primitiveJson(value: unknown): string | undefined {
+	if (typeof value === "number" && !Number.isFinite(value)) {
+		return JSON.stringify(String(value));
+	}
+	return JSON.stringify(value);
+}
+
+function writeCanonical(sink: CanonicalSink, value: unknown): void {
 	if (value === null || typeof value !== "object") {
-		if (typeof value === "number" && !Number.isFinite(value)) {
-			return JSON.stringify(String(value));
-		}
-		return JSON.stringify(value);
+		const json = primitiveJson(value);
+		// Inside an object a function or symbol value prints as the text "undefined".
+		emit(sink, json === undefined ? "undefined" : json);
+		return;
 	}
 	if (Array.isArray(value)) {
-		return `[${value.map(stableJson).join(",")}]`;
+		emit(sink, "[");
+		for (let index = 0; index < value.length; index += 1) {
+			if (index > 0) emit(sink, ",");
+			if (!(index in value)) continue; // a hole joins as an empty slot
+			const element: unknown = value[index];
+			if (element !== null && typeof element === "object") {
+				writeCanonical(sink, element);
+				continue;
+			}
+			const json = primitiveJson(element);
+			if (json !== undefined) emit(sink, json); // undefined, function, symbol: empty slot
+		}
+		emit(sink, "]");
+		return;
 	}
 	const record = value as Record<string, unknown>;
-	return `{${Object.keys(record)
-		.filter((key) => record[key] !== undefined)
-		.sort()
-		.map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`)
-		.join(",")}}`;
+	const keys = Object.keys(record);
+	let kept = 0;
+	for (const key of keys) {
+		if (record[key] !== undefined) keys[kept++] = key;
+	}
+	keys.length = kept;
+	sortKeys(keys);
+	emit(sink, "{");
+	for (let index = 0; index < keys.length; index += 1) {
+		const key = keys[index] as string;
+		emit(
+			sink,
+			index > 0 ? `,${JSON.stringify(key)}:` : `${JSON.stringify(key)}:`,
+		);
+		writeCanonical(sink, record[key]);
+	}
+	emit(sink, "}");
+}
+
+/** In place, UTF-16 code-unit order: the same order as Array.prototype.sort() on strings. */
+function sortKeys(keys: string[]): void {
+	if (keys.length > INSERTION_SORT_MAX_KEYS) {
+		keys.sort();
+		return;
+	}
+	for (let index = 1; index < keys.length; index += 1) {
+		const key = keys[index] as string;
+		let slot = index - 1;
+		while (slot >= 0 && (keys[slot] as string) > key) {
+			keys[slot + 1] = keys[slot] as string;
+			slot -= 1;
+		}
+		keys[slot + 1] = key;
+	}
 }
