@@ -114,6 +114,8 @@ function makerStatusStatement(args: {
 	const { accountId, environment, windowMinutes } = args;
 	const algorithmId = MARKET_MAKER_ALGORITHM_ID;
 	const cap = MAKER_STATUS_DECISIONS_SCAN_CAP;
+	// Window bounds are inline stable expressions (now() is fixed per transaction), not a join to
+	// `t`, so the planner can walk the tape index newest-first and stop at the LIMIT.
 	return sql`with t as (
 			select now() as read_at,
 				date_trunc('minute', now()) as win_to,
@@ -146,18 +148,20 @@ function makerStatusStatement(args: {
 				count(f.config_hash)::int as hashed,
 				count(distinct f.config_hash)::int as distinct_hashes,
 				min(f.config_hash) as config_hash
-			from poly_copy_trade_fills f, t, conn
+			from poly_copy_trade_fills f, conn
 			where exists (select 1 from ctl) and conn.mode is not null
 				and f.billing_account_id = ${accountId} and f.algorithm_id = ${algorithmId}
 				and f.mode = conn.mode
-				and f.observed_at >= t.win_from and f.observed_at < t.win_to
+				and f.observed_at >= date_trunc('minute', now()) - make_interval(mins => ${windowMinutes}::int)
+				and f.observed_at < date_trunc('minute', now())
 				and f.order_id is not null
 		), scan as (
 			select d.id, d.outcome, d.reason, d.decided_at
-			from poly_copy_trade_decisions d, t
+			from poly_copy_trade_decisions d
 			where exists (select 1 from ctl)
 				and d.billing_account_id = ${accountId} and d.algorithm_id = ${algorithmId}
-				and d.decided_at >= t.win_from and d.decided_at < t.win_to
+				and d.decided_at >= date_trunc('minute', now()) - make_interval(mins => ${windowMinutes}::int)
+				and d.decided_at < date_trunc('minute', now())
 			order by d.decided_at desc, d.id desc
 			limit ${cap + 1}
 		), ranked as (
