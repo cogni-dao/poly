@@ -85,6 +85,11 @@ import {
 	timeDbOnPool,
 } from "./ledger-timing";
 import {
+	normalizeOwnTradeConditionId,
+	planOwnTrades,
+} from "./own-trades-recording";
+
+import {
 	type AlgorithmExposureRow,
 	AlreadyRestingError,
 	type DecisionBatchRow,
@@ -129,10 +134,6 @@ import {
 	type UpdateStatusInput,
 	type VenueFillRole,
 } from "./order-ledger.types";
-import {
-	normalizeOwnTradeConditionId,
-	planOwnTrades,
-} from "./own-trades-recording";
 import { noteLedgerInsertMs } from "./place-timing";
 
 /**
