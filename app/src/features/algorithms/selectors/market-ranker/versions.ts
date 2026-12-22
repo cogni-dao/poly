@@ -127,3 +127,21 @@ export function filterMarketTypes<
 		kept.includes((market.sportsMarketType ?? "").trim().toLowerCase()),
 	);
 }
+
+/**
+ * Pure: how many rows a version's market types drop, by lowercase type (a row
+ * with no type counts under ""). Undefined for a version without a type set.
+ */
+export function countDroppedMarketTypes(
+	version: MarketRankerVersion,
+	markets: readonly { readonly sportsMarketType: string | null }[],
+): Readonly<Record<string, number>> | undefined {
+	const kept = version.marketTypes;
+	if (kept === undefined) return undefined;
+	const dropped: Record<string, number> = {};
+	for (const market of markets) {
+		const type = (market.sportsMarketType ?? "").trim().toLowerCase();
+		if (!kept.includes(type)) dropped[type] = (dropped[type] ?? 0) + 1;
+	}
+	return dropped;
+}

@@ -64,6 +64,7 @@
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
+	countDroppedMarketTypes,
 	filterMarketTypes,
 	MARKET_RANKER_SELECTOR_ID,
 	type MarketRankerVersion,
@@ -2263,10 +2264,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				planned,
 				paperSlots: market.paperSlots,
 				read,
-				// Rows the version's market types dropped; unset without a set.
+				// Rows the version's market types dropped, by type; unset without a set.
 				...(rankerVersion.marketTypes === undefined
 					? {}
-					: { typeFiltered: read.markets.length - typedMarkets.length }),
+					: {
+							typeFiltered: countDroppedMarketTypes(
+								rankerVersion,
+								read.markets,
+							),
+						}),
 			});
 			return {
 				candidates: scopedMarkets,
@@ -2663,8 +2669,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				readonly truncatedByType: Readonly<Record<string, number>>;
 				readonly pageCapRows: number | null;
 			};
-			/** task.1791071235: rows dropped by the version's market types. */
-			readonly typeFiltered?: number;
+			/** task.1791071235: rows dropped by the version's market types, by type. */
+			readonly typeFiltered?: Readonly<Record<string, number>>;
 		},
 	): void {
 		const { planned, paperSlots, read } = slate;
@@ -2686,7 +2692,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				universe_size: universe.eligible.length + universe.excluded.length,
 				...(slate.typeFiltered === undefined
 					? {}
-					: { type_filtered: slate.typeFiltered }),
+					: {
+							type_filtered: Object.values(slate.typeFiltered).reduce(
+								(sum, n) => sum + n,
+								0,
+							),
+							type_filtered_by_type: slate.typeFiltered,
+						}),
 				eligible: universe.eligible.length,
 				excluded_count: universe.excluded.length,
 				// Lists that hit the page bound: markets past it are not seen.

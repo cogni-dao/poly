@@ -5500,11 +5500,14 @@ describe("per-account market-ranker version (task.1791071176)", () => {
 		expect(v13Lines.length).toBeGreaterThan(0);
 		for (const line of v13Lines) {
 			expect(line.type_filtered).toBe(1);
+			expect(line.type_filtered_by_type).toEqual({ spreads: 1 });
 			expect(line.selector_version).toBe("market-ranker/v1.3");
 		}
 		for (const key of ["absent", "market-ranker/v1.2"])
 			for (const line of rankLines[key] ?? [])
-				expect("type_filtered" in line).toBe(false);
+				expect("type_filtered" in line || "type_filtered_by_type" in line).toBe(
+					false,
+				);
 	});
 
 	it("an unknown version is refused at lane start", () => {
