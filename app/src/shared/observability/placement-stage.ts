@@ -39,6 +39,39 @@ export function runInPlacementStage<T>(
   return placementStageStore.run(record, fn);
 }
 
+/**
+ * bug.5264 — string fields of a record (e.g. the op a guard read waited
+ * behind). Kept beside the numeric record so its consumers stay numeric.
+ */
+const placementStageLabels = processSingleton(
+  "poly.placement-stage.labels",
+  () => new WeakMap<PlacementStageRecord, Record<string, string>>(),
+  { persistent: true }
+);
+
+/** Set the string field `key` on the open placement record, if any. */
+export function labelPlacementStage(key: string, value: string): void {
+  const record = placementStageStore.getStore();
+  if (!record) return;
+  const labels = placementStageLabels.get(record) ?? {};
+  labels[key] = value;
+  placementStageLabels.set(record, labels);
+}
+
+/** The string fields set on `record` (empty when none). */
+export function placementStageLabelsOf(
+  record: PlacementStageRecord
+): Readonly<Record<string, string>> {
+  return placementStageLabels.get(record) ?? {};
+}
+
+/** Set `key` to `value` on the open placement record, if any (no adding). */
+export function setPlacementStage(key: string, value: number): void {
+  const record = placementStageStore.getStore();
+  if (!record || !Number.isFinite(value)) return;
+  record[key] = value;
+}
+
 /** Add `value` to `key` on the open placement record, if any. */
 export function recordPlacementStage(key: string, value: number): void {
   const record = placementStageStore.getStore();

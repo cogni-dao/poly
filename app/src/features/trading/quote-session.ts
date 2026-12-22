@@ -613,13 +613,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		findOpenForMarket: (args: {
 			target_id: string;
 			market_id: string;
-			token_id: string;
+			token_ids: readonly string[];
 		}) => ReturnType<
 			ReturnType<typeof deps.ledger.forTenant>["findOpenForMarket"]
 		>;
 	} = {
 		findOpenForMarket: (args) =>
-			ledgerOp("find_open_rows", () => {
+			ledgerOp("find_open_rows", async () => {
 				if (findOpenForMakerMarket) {
 					return findOpenForMakerMarket({
 						billing_account_id: deps.tenant.billing_account_id,
@@ -627,8 +627,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						...args,
 					});
 				}
+				// Test-only RLS fallback: the single-token tenant read, per token.
 				fallbackTenantLedger ??= deps.ledger.forTenant(deps.tenant);
-				return fallbackTenantLedger.findOpenForMarket(args);
+				const rows = [];
+				for (const tokenId of args.token_ids) {
+					rows.push(
+						...(await fallbackTenantLedger.findOpenForMarket({
+							target_id: args.target_id,
+							market_id: args.market_id,
+							token_id: tokenId,
+						})),
+					);
+				}
+				return rows;
 			}),
 	};
 	const ledger: Pick<
@@ -1880,19 +1891,16 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		return results.filter((result) => result.status === "rejected").length;
 	}
 
-	/** Open ledger rows of this session's identity, across its tokens. */
-	async function readOpenRows() {
-		const rows = [];
-		for (const tokenId of deps.tokenIds) {
-			rows.push(
-				...(await tenantLedger.findOpenForMarket({
-					target_id: deps.targetId,
-					market_id: deps.marketId,
-					token_id: tokenId,
-				})),
-			);
-		}
-		return rows;
+	/**
+	 * Open ledger rows of this session's identity, across its tokens, in one
+	 * statement (bug.5264). Row order is unspecified, as it always was.
+	 */
+	function readOpenRows() {
+		return tenantLedger.findOpenForMarket({
+			target_id: deps.targetId,
+			market_id: deps.marketId,
+			token_ids: deps.tokenIds,
+		});
 	}
 
 	/**
