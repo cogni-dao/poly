@@ -31,7 +31,10 @@ import {
   PolyTradeExecutorError,
   runTimedPlacement,
 } from "@/bootstrap/capabilities/poly-trade-executor";
-import { noteLedgerInsertMs } from "@/features/trading/place-timing";
+import {
+  noteLedgerInsertMs,
+  noteLedgerReadAgeMs,
+} from "@/features/trading/place-timing";
 import { recordPlacementStage } from "@/shared/observability/placement-stage";
 
 function intent(): OrderIntent {
@@ -58,6 +61,7 @@ describe("poly.trade.executor.place_timing (one line per placeIntent)", () => {
     const info = vi.fn();
     const placed = intent();
     noteLedgerInsertMs(placed, 41);
+    noteLedgerReadAgeMs(placed, 1_250);
     const receipt = { order_id: "o-1" } as unknown as OrderReceipt;
 
     const out = await runTimedPlacement(
@@ -93,6 +97,7 @@ describe("poly.trade.executor.place_timing (one line per placeIntent)", () => {
       collateral_ms: 3,
       venue_ms: 250,
       ledger_insert_ms: 41,
+      ledger_read_age_ms: 1_250,
       executor_total_ms: 270,
     });
     expect(typeof info.mock.calls[0]?.[0].event_loop_lag_max_ms).toBe("number");
@@ -129,6 +134,7 @@ describe("poly.trade.executor.place_timing (one line per placeIntent)", () => {
       collateral_ms: null,
       venue_ms: null,
       ledger_insert_ms: null,
+      ledger_read_age_ms: null,
       executor_total_ms: 9,
     });
   });
