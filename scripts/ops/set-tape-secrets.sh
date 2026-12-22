@@ -58,7 +58,7 @@ ask READ_SECRET "R2 read Secret Access Key"
 R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"  # default jurisdiction; EU/FedRAMP buckets need another host
 
 echo "Will write 4 keys each to: ${ENVS[*]} (node $NODE via $OPERATOR_URL),"
-echo "and 2 secrets + 2 variables to GitHub $REPO."
+echo "and 4 secrets to GitHub $REPO."
 IFS= read -r -p "Proceed? [y/N] " ok </dev/tty
 [ "$ok" = "y" ] || { echo "aborted"; exit 1; }
 
