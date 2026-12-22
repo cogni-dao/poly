@@ -55,6 +55,11 @@ import type {
 	MarketMakerFactsFeed,
 	MarketMakerMarketFacts,
 } from "../runtime";
+import {
+	classifyGameReadFailure,
+	type GameReadKind,
+	type GameReadStats,
+} from "./game-read-stats";
 
 /** One book update for one token, already in planner types. */
 export interface MarketMakerBookUpdate {
@@ -567,6 +572,8 @@ export interface MarketMakerFactsFeedDeps {
 	readonly clearInterval?: typeof globalThis.clearInterval;
 	readonly setTimeout?: typeof globalThis.setTimeout;
 	readonly clearTimeout?: typeof globalThis.clearTimeout;
+	/** bug.5253 — receives one record per per-game read; absent records nothing. Never changes a read. */
+	readonly gameReadStats?: Pick<GameReadStats, "record">;
 }
 
 export const MARKET_MAKER_FEED_DEFAULTS = Object.freeze({
@@ -694,10 +701,31 @@ export function createMarketMakerFactsFeed(
 		if (!stopped) for (const listener of metadataListeners) listener();
 	}
 
-	async function refreshGame(): Promise<void> {
+	async function refreshGame(kind: GameReadKind = "poll"): Promise<void> {
 		const sequence = ++gameReadSequence;
+		const startedAtMs = deps.wallNow();
+		// One record per read. Observability never reaches the read: a recorder or
+		// classifier error is dropped.
+		let recorded = false;
+		const recordRead = (failureOf: () => GameReadFailure | null) => {
+			if (recorded) return;
+			recorded = true;
+			try {
+				deps.gameReadStats?.record({
+					billingAccountId: assignment.billingAccountId,
+					conditionId: assignment.conditionId,
+					startedAtMs,
+					durationMs: Math.max(0, deps.wallNow() - startedAtMs),
+					kind,
+					failure: failureOf(),
+				});
+			} catch {
+				// dropped on purpose
+			}
+		};
 		try {
 			const read = await deps.readGame(assignment.conditionId);
+			recordRead(() => null);
 			if (stopped || sequence !== gameReadSequence) return;
 			const observedAtMs = deps.wallNow();
 			const market = read !== null && "conditionId" in read ? read : null;
@@ -756,7 +784,8 @@ export function createMarketMakerFactsFeed(
 				if (!stopped) notify(observedAtMs);
 			}
 			for (const listener of gameListeners) listener();
-		} catch {
+		} catch (error) {
+			recordRead(() => classifyGameReadFailure(error));
 			if (stopped || sequence !== gameReadSequence) return;
 			observation = { market: null, observedAtMs: deps.wallNow(), sequence };
 			for (const listener of gameListeners) listener();
@@ -871,7 +900,7 @@ export function createMarketMakerFactsFeed(
 		async refresh() {
 			// Populate metadata first so the initial game observation sees full facts.
 			await refreshMetadata();
-			await refreshGame();
+			await refreshGame("initial");
 		},
 		bookQuality() {
 			return Object.fromEntries(
