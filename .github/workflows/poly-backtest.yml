@@ -1,0 +1,63 @@
+# Hosted backtest runner (task.1791071223; hub atom hosted-market-tape).
+# Job 1, list-tape: proves what the paper sidecar recorder uploaded, by listing the
+# market-tape bucket with the READ-ONLY key pair. It prints object counts, bytes and
+# keys per boot root (<env>/<bootId>/), never a secret. Replay jobs come next.
+name: poly-backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      prefixes:
+        description: "Space-separated key prefixes to list"
+        default: "candidate-a/ preview/"
+  push:
+    branches: [derekg1729/poly-backtest-runner]
+    paths: [.github/workflows/poly-backtest.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: poly-backtest-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  list-tape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: List tape objects
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.POLY_TAPE_S3_READ_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.POLY_TAPE_S3_READ_SECRET }}
+          AWS_DEFAULT_REGION: auto
+          TAPE_ENDPOINT: ${{ secrets.POLY_TAPE_S3_ENDPOINT }}
+          TAPE_BUCKET: ${{ secrets.POLY_TAPE_S3_BUCKET }}
+          PREFIXES: ${{ inputs.prefixes || 'candidate-a/ preview/' }}
+        run: |
+          set -euo pipefail
+          for p in $PREFIXES; do
+            aws s3api list-objects-v2 --endpoint-url "$TAPE_ENDPOINT" --bucket "$TAPE_BUCKET" \
+              --prefix "$p" --output json > "list.json"
+            python3 - "$p" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import collections, json, sys
+          prefix = sys.argv[1]
+          raw = open("list.json").read().strip()
+          objs = json.loads(raw).get("Contents", []) if raw else []
+          print(f"### {prefix}: {len(objs)} objects, {sum(o['Size'] for o in objs):,} bytes\n")
+          roots = collections.defaultdict(lambda: [0, 0, "", collections.Counter()])
+          for o in objs:
+              parts = o["Key"].split("/")
+              root = "/".join(parts[:2])
+              kind = parts[3] if len(parts) > 3 and parts[2] in ("data", "tables") else parts[2] if len(parts) > 2 else "?"
+              r = roots[root]
+              r[0] += 1; r[1] += o["Size"]; r[2] = max(r[2], o["LastModified"]); r[3][kind] += 1
+          print("| root | objects | bytes | newest | by kind |\n| --- | --- | --- | --- | --- |")
+          for root, (n, b, newest, kinds) in sorted(roots.items()):
+              print(f"| {root} | {n} | {b:,} | {newest} | {', '.join(f'{k} {v}' for k, v in sorted(kinds.items()))} |")
+          print("\nFirst keys:\n```")
+          for o in sorted(objs, key=lambda o: o["LastModified"])[:10]:
+              print(f"{o['LastModified']}  {o['Size']:>10,}  {o['Key']}")
+          print("```\n")
+          PY
+          done
