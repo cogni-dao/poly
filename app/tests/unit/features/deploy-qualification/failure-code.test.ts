@@ -56,6 +56,15 @@ describe("classifyReachFailure", () => {
 				),
 			),
 		).toBe("qualification_companion_unreachable");
+		for (const code of ["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"])
+			expect(
+				codeOf(
+					classifyReachFailure(
+						withCause(code),
+						"qualification_companion_unreachable",
+					),
+				),
+			).toBe("qualification_companion_unreachable");
 		expect(
 			codeOf(
 				classifyReachFailure(

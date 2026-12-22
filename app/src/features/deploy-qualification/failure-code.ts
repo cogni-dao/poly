@@ -17,7 +17,7 @@ import { isDbCapacityError } from "@/shared/observability/db-capacity-error";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import { QualificationError } from "./challenge";
 
-/** Network-level connect failures: Node errno values and the Postgres driver's own codes. */
+/** Network-level connect failures: Node errno values, undici socket codes and the Postgres driver's own codes. */
 const CONNECT_CODES: ReadonlySet<string> = new Set([
 	"ECONNREFUSED",
 	"ECONNRESET",
@@ -31,6 +31,8 @@ const CONNECT_CODES: ReadonlySet<string> = new Set([
 	"CONNECTION_CLOSED",
 	"CONNECTION_DESTROYED",
 	"CONNECTION_ENDED",
+	"UND_ERR_CONNECT_TIMEOUT",
+	"UND_ERR_SOCKET",
 ]);
 
 /** Fallback when no dependency class is known. */
