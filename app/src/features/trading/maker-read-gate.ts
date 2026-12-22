@@ -26,6 +26,9 @@
  *   - IDLE_ON_RELEASE (bug.5281): a `whenIdle` callback runs once, at
  *     registration if idle, else from the slot release that leaves the gate
  *     idle, after the queue is pumped; never while a task is admitted or queued.
+ *   - JOINED_UNITS_AT_SETTLE (bug.5301): a joined statement closes its batch inside
+ *     the task, so `units` may be a function read after settle; `members_total`
+ *     then counts joined requests, and `memberEnqueuedAt` feeds the per-member wait.
  *   - KNOWS_NO_DOMAIN: `op` and `scope` are opaque strings from the caller.
  * Side-effects: none
  * Links: work/items/bug.5263, work/items/bug.5264, work/items/bug.5200,

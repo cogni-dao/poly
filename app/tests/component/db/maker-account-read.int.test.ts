@@ -289,4 +289,53 @@ describe("ONE_ACCOUNT_READ (real PostgreSQL, bug.5301)", () => {
 			}),
 		).toThrow();
 	});
+
+	it("a failed statement rejects every joined member once and the next read still runs", async () => {
+		const a = await account();
+		const m = marketOf();
+		let fail = true;
+		const real = getSeedDb() as unknown as PostgresJsDatabase<
+			Record<string, unknown>
+		>;
+		const flaky = new Proxy(real, {
+			get(target, key, receiver) {
+				if (key === "select" && fail) {
+					return () => {
+						throw new Error("boom");
+					};
+				}
+				return Reflect.get(target, key, receiver);
+			},
+		});
+		const ledger = createOrderLedger({
+			db: real,
+			makerReadConcurrency: 1,
+			readDb: flaky,
+			hotDb: real,
+			appDb: getAppDb() as unknown as PostgresJsDatabase<
+				Record<string, unknown>
+			>,
+			logger: pino({ enabled: false }),
+			resolveExecutionMode: async () => "paper",
+		});
+		const args = {
+			billing_account_id: a.id,
+			created_by_user_id: a.userId,
+			market_id: m.market,
+		};
+		const results = await Promise.allSettled([
+			ledger.readMakerMarketExposure?.(args),
+			ledger.readMakerMarketExposure?.(args),
+			ledger.readMakerMarketExposure?.(args),
+			ledger.readMakerMarketExposure?.(args),
+		]);
+		expect(results.map((r) => r.status)).toEqual([
+			"rejected",
+			"rejected",
+			"rejected",
+			"rejected",
+		]);
+		fail = false;
+		await expect(ledger.readMakerMarketExposure?.(args)).resolves.toEqual([]);
+	});
 });
