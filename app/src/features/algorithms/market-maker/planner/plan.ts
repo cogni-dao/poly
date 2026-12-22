@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+// bug.5292 digest probe: comment only, for the candidate-a two-build flight of #747. Never merge.
 /**
  * Module: `@features/copy-trade/market-maker/plan`
  * Purpose: Pure `poly.market-maker.two-sided` planner (`engineVersion`:
