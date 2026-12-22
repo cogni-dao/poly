@@ -122,6 +122,11 @@ const DISCOVERY_NAMES: Record<
 		action: "readMakerOrderLifecycle",
 		endpoint: "makerOrderLifecycle",
 	},
+	// task.1791071228 — one algorithm's decision reasons, classed, failures first.
+	"poly.account.algorithm-failures.v1": {
+		action: "readAlgorithmFailures",
+		endpoint: "algorithmFailures",
+	},
 };
 
 export type AccountReadDiscoveryAction = {

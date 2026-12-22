@@ -64,15 +64,20 @@ import {
   polyAccountCopyTradeOrdersToolContract,
   polyAccountReadBoundTool,
   polyAccountReadToolContract,
+  polyFailureBugFileBoundTool,
+  polyFailureBugFileToolContract,
   polyLaneReadBoundTool,
   polyLaneReadToolContract,
 } from "@cogni/poly-graphs";
+import type { WriteAttribution } from "@cogni/work-items";
 import { trace } from "@opentelemetry/api";
 
 import {
   type AccountReadToolBindings,
+  type FailureBugWorkItems,
   type LaneArmStampFetch,
   runPolyAccountCopyTradeOrdersTool,
+  runPolyFailureBugFileTool,
   runPolyAccountReadTool,
   runPolyLaneReadTool,
 } from "@/features/agent-tools";
@@ -198,6 +203,62 @@ export function createLaneReadToolSource(deps: {
         principalBoundToolRuntime(polyLaneReadToolContract, (input) =>
           runPolyLaneReadTool(
             { ...deps, now: () => new Date().toISOString() },
+            input
+          )
+        ),
+      ],
+    ])
+  );
+}
+
+/** Contract bundle of the failure-bug write, appended to the node bundle (task.1791071150). */
+export const FAILURE_BUG_TOOL_BUNDLE: readonly CatalogBoundTool[] = [
+  polyFailureBugFileBoundTool as CatalogBoundTool,
+];
+
+export type FailureBugToolSourceDeps = {
+  /** The run's subject: the principal the failures re-read authorizes. */
+  readonly principalId: string;
+  readonly resolveDb: () => Database;
+  readonly accountReadBindings: AccountReadToolBindings;
+  /** The work-item store, read at call time (the container reassigns it when Doltgres is configured). */
+  readonly workItems: () => FailureBugWorkItems;
+  /** The run's attribution: actor is the node AI, requester the run's subject. */
+  readonly attribution: () => WriteAttribution;
+  readonly environment: () => string;
+  readonly build: () => string;
+  readonly baseLog?: Logger;
+};
+
+/**
+ * The `core__poly_failure_bug_file` source (task.1791071150). PER REQUEST, like the account read: the
+ * re-read runs as the run's subject, so this source closes over `principalId` and must never be cached.
+ * The tool's authority (node lock `work:file`, admin) is enforced by the host guard from the contract's
+ * `requires`; this source adds no authorization of its own.
+ */
+export function createFailureBugToolSource(
+  deps: FailureBugToolSourceDeps
+): ToolSourcePort {
+  const log = deps.baseLog ?? makeLogger({ component: "FailureBugToolSource" });
+  return new MapToolSource(
+    new Map<string, BoundToolRuntime>([
+      [
+        polyFailureBugFileToolContract.name,
+        principalBoundToolRuntime(polyFailureBugFileToolContract, (input, ctx) =>
+          runPolyFailureBugFileTool(
+            {
+              db: deps.resolveDb(),
+              principalId: deps.principalId,
+              ctx: toolRequestContext(log, ctx, {
+                routeId: "poly.agent.failure_bug_file",
+              }),
+              failuresBinding:
+                deps.accountReadBindings["poly.account.algorithm-failures.v1"],
+              workItems: deps.workItems(),
+              attribution: deps.attribution,
+              environment: deps.environment(),
+              build: deps.build(),
+            },
             input
           )
         ),

@@ -124,8 +124,10 @@ deployment:
       bindings: {}
       bind_host: 0.0.0.0
       resources:
-        cpu_units: 0.5
-        memory_mi: 384
+        # task.1791071223: the market-tape recorder's 40 MB buffer, Arrow
+        # tables and parquet encode need the room (hub `hosted-market-tape`).
+        cpu_units: 1
+        memory_mi: 768
         storage_mi: 1024
     # Remote code-execution workspace (OpenSandbox execd behind Caddy) that the node AI's
     # shell tool calls over HTTPS (story.0090). A separate worker workload of its own
