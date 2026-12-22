@@ -41,3 +41,43 @@ describe("algorithm-net-pnl query: last_markets", () => {
 		).toBe(true);
 	});
 });
+
+describe("algorithm-net-pnl query: per_condition with last_markets (task.1791071198 + task.1791071206)", () => {
+	const messages = (extra: Record<string, unknown>) => {
+		const r = parse(extra);
+		return r.success ? [] : r.error.issues.map((i) => i.message);
+	};
+
+	it("per_condition=true needs mode, and mode and last_markets exclude each other, so the pair is always refused", () => {
+		// per_condition alone with mode stays valid
+		expect(parse({ per_condition: "true", mode: "paper" }).success).toBe(true);
+		// per_condition without mode is refused
+		expect(messages({ per_condition: "true" })).toContain(
+			"`per_condition` requires `mode`",
+		);
+		// per_condition with last_markets is refused with and without mode
+		for (const mode of [undefined, "paper", "live"]) {
+			const extra = {
+				per_condition: "true",
+				last_markets: "20",
+				...(mode ? { mode } : {}),
+			};
+			expect(parse(extra).success).toBe(false);
+			expect(messages(extra)).toContain(
+				"`per_condition` is not available with `last_markets`",
+			);
+		}
+	});
+
+	it("per_condition=false and an absent per_condition leave last_markets and mode as before", () => {
+		expect(parse({ per_condition: "false", last_markets: "20" }).success).toBe(
+			true,
+		);
+		expect(parse({ last_markets: "20" }).success).toBe(true);
+		expect(parse({ per_condition: "false", mode: "paper" }).success).toBe(true);
+		expect(
+			parse({ per_condition: "false", last_markets: "20", mode: "paper" })
+				.success,
+		).toBe(false);
+	});
+});

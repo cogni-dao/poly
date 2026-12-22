@@ -32,11 +32,15 @@
  * @public
  */
 
-import { polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
+import {
+	polyCopyTradeDecisions,
+	polyCopyTradeFills,
+} from "@cogni/poly-db-schema/copy-trade";
 import {
 	POLY_ALGORITHM_NET_PNL_LOOKBACK_DAYS,
 	type PolyAccountAlgorithmNetPnlQuery,
 	type PolyAccountAlgorithmNetPnlResponse,
+	type PolyAlgorithmNetPnlCondition,
 } from "@cogni/poly-node-contracts";
 import { type SQL, sql } from "drizzle-orm";
 
@@ -92,6 +96,43 @@ export type RawAlgorithmNetPnlRow = {
 	orders_placed: number | string;
 	orders_taker: number | string;
 	orders_unproven: number | string;
+	/** `per_condition` only: one object per settled (or unresolved) condition with ledger rows. */
+	conditions_with_fills?: RawConditionWithFills[] | string | null;
+	/** `per_condition` only: one object per no-fill condition whose outcome settled in the window. */
+	conditions_no_fill?: RawConditionNoFill[] | string | null;
+};
+
+/** Postgres jsonb for one condition grouped from `tok`; numerics arrive as JSON numbers. */
+export type RawConditionWithFills = {
+	condition_id: string;
+	kind: "settled" | "unresolved";
+	fills: number | string;
+	buy_cost: number | string;
+	sell_proceeds: number | string;
+	settlement: number | string;
+	fees: number | string;
+	maker_fills: number | string;
+	recorded_fee_fills: number | string;
+	unknown_fee_fills: number | string;
+	fill_size_unknown: number | string;
+	net_short_tokens: number | string;
+	conflict: boolean;
+	truncated: boolean;
+	settled_at: string | null;
+	placed_orders: number | string;
+	event_key: string | null;
+	market_ids: string[];
+	version_ids: string[];
+	config_hashes: string[];
+};
+
+/** Postgres jsonb for one condition with orders, no fill row, and a settled outcome. */
+export type RawConditionNoFill = {
+	condition_id: string;
+	placed_orders: number | string;
+	market_ids: string[];
+	event_key: string | null;
+	settled_at: string | null;
 };
 
 const rowsOf = <T>(result: unknown): T[] =>
@@ -135,10 +176,13 @@ export function algorithmNetPnlSelect(args: {
 	windowStart: string;
 	windowEnd: string;
 	lookbackStart: string;
+	/** task.1791071198: also return per-condition rows. Needs `mode`; absent = same SQL as before. */
+	perCondition?: boolean | undefined;
 	/** Keep only the N most recent settled markets of the window (task.1791071206). */
 	lastMarkets?: number | undefined;
 }): SQL {
 	const f = polyCopyTradeFills;
+	const pc = Boolean(args.perCondition && args.mode);
 	const start = sql`${args.windowStart}::timestamptz`;
 	const end = sql`${args.windowEnd}::timestamptz`;
 	const lookback = sql`${args.lookbackStart}::timestamptz`;
@@ -153,6 +197,7 @@ export function algorithmNetPnlSelect(args: {
 				NULLIF(${f.attributes}->>'token_id', '') AS token_id,
 				${f.attributes}->>'side' AS side,
                 ${args.mode ? sql`${f.assignmentId} AS assignment_id, ${f.algorithmVersionId} AS algorithm_version_id, ${f.configHash} AS config_hash, ${f.updatedAt} AS updated_at, ${f.orderId} AS order_id,` : sql``}
+                ${pc ? sql`${f.marketId} AS market_id, ${f.attributes}->>'event_slug' AS event_slug,` : sql``}
 				-- Live maker provenance comes either from placement-time post_only = true
 				-- OR verified CLOB trade receipts (venue_fill_role = 'maker' under
 				-- clob_associated_trades). An absent stamp or contradictory
@@ -240,6 +285,7 @@ export function algorithmNetPnlSelect(args: {
 				COALESCE(bool_and(outcome IN ('winner', 'loser') AND resolved_at IS NOT NULL)
 					FILTER (WHERE token_id IS NOT NULL), false) AS terminal,
 				max(resolved_at) AS resolved_at
+				${pc ? sql`, bool_and(token_id IS NULL) AS no_token` : sql``}
 			FROM oc
 			GROUP BY condition_id
 		),
@@ -306,6 +352,7 @@ export function algorithmNetPnlSelect(args: {
 		tok AS (
 			SELECT oc.*, s.condition_id IS NOT NULL AS is_settled,
 				NOT COALESCE(c.terminal, false) AS is_open
+				${pc ? sql`, COALESCE(s.conflict, false) AS conflict, COALESCE(s.truncated, false) AS truncated, c.resolved_at AS cond_resolved_at, c.no_token AS no_token` : sql``}
 			FROM oc
 			JOIN cond c USING (condition_id)
 			LEFT JOIN settled s USING (condition_id)
@@ -322,6 +369,7 @@ export function algorithmNetPnlSelect(args: {
                 ${f.algorithmVersionId} AS algorithm_version_id, ${f.configHash} AS config_hash`
 										: sql``
 								}
+                ${pc ? sql`, ${f.marketId} AS market_id, ${f.attributes}->>'event_slug' AS event_slug` : sql``}
             FROM ${f}
             WHERE ${f.billingAccountId} = ${args.accountId}
                 AND ${f.algorithmId} = ${args.algorithmId}
@@ -361,6 +409,68 @@ export function algorithmNetPnlSelect(args: {
         )`
 						: sql``
 				}
+        ${
+					pc
+						? sql`,
+        pc_meta AS (
+            SELECT condition_id,
+                array_agg(DISTINCT market_id) FILTER (WHERE market_id IS NOT NULL) AS market_ids,
+                array_agg(DISTINCT algorithm_version_id ORDER BY algorithm_version_id)
+                    FILTER (WHERE algorithm_version_id IS NOT NULL) AS version_ids,
+                array_agg(DISTINCT config_hash ORDER BY config_hash)
+                    FILTER (WHERE config_hash IS NOT NULL) AS config_hashes,
+                NULLIF(max(event_slug), '') AS event_key
+            FROM fv GROUP BY condition_id
+        ),
+        placed_by_cond AS (
+            SELECT condition_id, count(DISTINCT order_id) AS placed FROM orders GROUP BY condition_id
+        ),
+        percond AS (
+            SELECT condition_id,
+                CASE WHEN bool_or(is_settled) THEN 'settled' ELSE 'unresolved' END AS kind,
+                COALESCE(sum(fills), 0) AS fills,
+                COALESCE(sum(buy_cost), 0) AS buy_cost,
+                COALESCE(sum(sell_proceeds), 0) AS sell_proceeds,
+                COALESCE(sum((buy_shares - sell_shares) * payout) FILTER (WHERE token_id IS NOT NULL), 0) AS settlement,
+                COALESCE(sum(fees), 0) AS fees,
+                COALESCE(sum(maker_fills), 0) AS maker_fills,
+                COALESCE(sum(recorded_fee_fills), 0) AS recorded_fee_fills,
+                COALESCE(sum(unknown_fee_fills), 0) AS unknown_fee_fills,
+                COALESCE(sum(fill_size_unknown), 0) AS fill_size_unknown,
+                count(*) FILTER (WHERE buy_shares - sell_shares < 0) AS net_short_tokens,
+                COALESCE(bool_or(conflict), false) AS conflict,
+                COALESCE(bool_or(truncated), false) AS truncated,
+                max(cond_resolved_at) AS settled_at
+            FROM tok
+            WHERE is_settled OR (is_open AND no_token)
+            GROUP BY condition_id
+        ),
+        nofill AS (
+            SELECT o.condition_id, count(DISTINCT o.order_id) AS placed,
+                array_agg(DISTINCT o.market_id) FILTER (WHERE o.market_id IS NOT NULL) AS market_ids,
+                NULLIF(max(o.event_slug), '') AS event_key
+            FROM orders o
+            WHERE o.condition_id <> ''
+                AND NOT EXISTS (SELECT 1 FROM f WHERE f.condition_id = o.condition_id)
+            GROUP BY o.condition_id
+        ),
+        nofill_settled AS (
+            SELECT n.*, t.settled_at
+            FROM nofill n
+            CROSS JOIN LATERAL (
+                SELECT bool_and(x.outcome IN ('winner', 'loser') AND x.resolved_at IS NOT NULL) AS terminal,
+                    max(x.resolved_at) AS settled_at
+                FROM (
+                    SELECT DISTINCT ON (token_id) token_id, outcome, resolved_at
+                    FROM poly_market_outcomes
+                    WHERE lower(condition_id) = n.condition_id
+                    ORDER BY token_id, updated_at DESC
+                ) x
+            ) t
+            WHERE t.terminal AND t.settled_at >= ${start} AND t.settled_at < ${end}
+        )`
+						: sql``
+				}
         SELECT
             ${
 							args.mode
@@ -394,6 +504,30 @@ export function algorithmNetPnlSelect(args: {
             COALESCE(bool_and(fill_size_unknown = 0) FILTER (WHERE is_open), true) AS open_cost_complete,`
 								: sql``
 						}
+			${
+				pc
+					? sql`(SELECT COALESCE(jsonb_agg(jsonb_build_object(
+					'condition_id', p.condition_id, 'kind', p.kind, 'fills', p.fills,
+					'buy_cost', p.buy_cost, 'sell_proceeds', p.sell_proceeds,
+					'settlement', p.settlement, 'fees', p.fees, 'maker_fills', p.maker_fills,
+					'recorded_fee_fills', p.recorded_fee_fills, 'unknown_fee_fills', p.unknown_fee_fills,
+					'fill_size_unknown', p.fill_size_unknown, 'net_short_tokens', p.net_short_tokens,
+					'conflict', p.conflict, 'truncated', p.truncated, 'settled_at', p.settled_at,
+					'placed_orders', COALESCE(pb.placed, 0), 'event_key', m.event_key,
+					'market_ids', COALESCE(m.market_ids, ARRAY[]::text[]),
+					'version_ids', COALESCE(m.version_ids, ARRAY[]::text[]),
+					'config_hashes', COALESCE(m.config_hashes, ARRAY[]::text[])
+				) ORDER BY p.condition_id), '[]'::jsonb)
+				FROM percond p
+				LEFT JOIN pc_meta m USING (condition_id)
+				LEFT JOIN placed_by_cond pb USING (condition_id)) AS conditions_with_fills,
+			(SELECT COALESCE(jsonb_agg(jsonb_build_object(
+					'condition_id', n.condition_id, 'placed_orders', n.placed,
+					'market_ids', COALESCE(n.market_ids, ARRAY[]::text[]),
+					'event_key', n.event_key, 'settled_at', n.settled_at
+				) ORDER BY n.condition_id), '[]'::jsonb) FROM nofill_settled n) AS conditions_no_fill,`
+					: sql``
+			}
 			now() AS read_at,
 			(SELECT max(outcome_updated_at) FROM oc) AS outcomes_as_of,
 			(SELECT array_agg(DISTINCT mode ORDER BY mode) FROM f) AS modes,
@@ -422,12 +556,181 @@ export function algorithmNetPnlSelect(args: {
 	`;
 }
 
+/** The Verdict Inputs no read can supply yet, each with the reason (task.1791071198). */
+export const NET_PNL_CONDITION_UNAVAILABLE = [
+	{
+		field: "planner_digest",
+		reason: "entry_facts_unjournaled",
+		owner: "task.1791071200",
+	},
+	{
+		field: "entry_config_hash",
+		reason: "pin_unresolved",
+		owner: "task.1791071163",
+	},
+	{
+		field: "window_start",
+		reason: "entry_facts_unjournaled",
+		owner: "task.1791071200",
+	},
+	{
+		field: "enabled_interval",
+		reason: "entry_facts_unjournaled",
+		owner: "task.1791071200",
+	},
+	{
+		field: "entry_mid",
+		reason: "entry_facts_unjournaled",
+		owner: "task.1791071200",
+	},
+] as const;
+
+/** Every row's unavailable inputs; an absent event key adds its own entry. */
+const unavailableFor = (eventKey: string | null) => [
+	...NET_PNL_CONDITION_UNAVAILABLE.map((u) => ({ ...u })),
+	...(eventKey === null
+		? [
+				{
+					field: "event_key",
+					reason: "event_key_unsourced",
+					owner: "task.1791071198",
+				},
+			]
+		: []),
+];
+
+/** One net formula for the aggregate and every row. */
+const netOf = (parts: {
+	settlement: number;
+	sellProceeds: number;
+	buyCost: number;
+	fees: number;
+}): number =>
+	usd(parts.settlement + parts.sellProceeds - parts.buyCost - parts.fees);
+
+/** One condition's decision counts, or why they were not read. */
+export type ConditionDecisions =
+	| { counts: { outcome: string; reason: string | null; count: number }[] }
+	| { unavailable: string };
+
+const jsonList = <T>(value: T[] | string | null | undefined): T[] =>
+	typeof value === "string"
+		? (JSON.parse(value) as T[])
+		: Array.isArray(value)
+			? value
+			: [];
+
+/**
+ * Pure: shape the per-condition rows. A row is `complete` only when its own flags and the
+ * read's global `lookback_complete` and single-mode flags hold; its net is null otherwise,
+ * never 0. A `no_fill` row has net 0 only when complete.
+ */
+export function composeConditionRows(
+	row: RawAlgorithmNetPnlRow,
+	decisionsByCondition: ReadonlyMap<string, ConditionDecisions>,
+): PolyAlgorithmNetPnlCondition[] {
+	const globalOk = row.lookback_complete && (row.modes ?? []).length <= 1;
+	const decisionsOf = (conditionId: string) => {
+		const found = decisionsByCondition.get(conditionId);
+		if (!found)
+			return { decisions: null, decisions_unavailable: "decisions_unmatched" };
+		if ("unavailable" in found)
+			return { decisions: null, decisions_unavailable: found.unavailable };
+		return {
+			decisions: found.counts.map((c) => ({
+				outcome: c.outcome,
+				reason: c.reason,
+				count: c.count,
+			})),
+			decisions_unavailable: null,
+		};
+	};
+	const withFills = jsonList(row.conditions_with_fills).map(
+		(c): PolyAlgorithmNetPnlCondition => {
+			const buyCost = num(c.buy_cost);
+			const sellProceeds = num(c.sell_proceeds);
+			const settlement = num(c.settlement);
+			const fees = num(c.fees);
+			const unknownFee = int(c.unknown_fee_fills);
+			const sizeUnknown = int(c.fill_size_unknown);
+			const netShort = int(c.net_short_tokens);
+			const complete =
+				c.kind === "settled" &&
+				globalOk &&
+				!c.conflict &&
+				!c.truncated &&
+				unknownFee === 0 &&
+				sizeUnknown === 0 &&
+				netShort === 0;
+			return {
+				condition_id: c.condition_id,
+				kind: c.kind,
+				complete,
+				settled_at: c.settled_at ? isoOf(c.settled_at) : null,
+				fills: int(c.fills),
+				placed_orders: int(c.placed_orders),
+				buy_cost_usdc: usd(buyCost),
+				sell_proceeds_usdc: usd(sellProceeds),
+				settlement_usdc: usd(settlement),
+				fees_usdc: usd(fees),
+				net_pnl_usdc: complete
+					? netOf({ settlement, sellProceeds, buyCost, fees })
+					: null,
+				maker_fills: int(c.maker_fills),
+				recorded_fee_fills: int(c.recorded_fee_fills),
+				unknown_fee_fills: unknownFee,
+				fill_size_unknown: sizeUnknown,
+				net_short_tokens: netShort,
+				outcome_conflict: c.conflict,
+				lookback_truncated: c.truncated,
+				algorithm_version_ids: c.version_ids ?? [],
+				decision_config_hashes: c.config_hashes ?? [],
+				market_ids: c.market_ids ?? [],
+				event_key: c.event_key ?? null,
+				...decisionsOf(c.condition_id),
+				unavailable: unavailableFor(c.event_key ?? null),
+			};
+		},
+	);
+	const noFill = jsonList(row.conditions_no_fill).map(
+		(c): PolyAlgorithmNetPnlCondition => ({
+			condition_id: c.condition_id,
+			kind: "no_fill",
+			complete: globalOk,
+			settled_at: c.settled_at ? isoOf(c.settled_at) : null,
+			fills: 0,
+			placed_orders: int(c.placed_orders),
+			buy_cost_usdc: 0,
+			sell_proceeds_usdc: 0,
+			settlement_usdc: 0,
+			fees_usdc: 0,
+			net_pnl_usdc: globalOk ? 0 : null,
+			maker_fills: 0,
+			recorded_fee_fills: 0,
+			unknown_fee_fills: 0,
+			fill_size_unknown: 0,
+			net_short_tokens: 0,
+			outcome_conflict: false,
+			lookback_truncated: false,
+			algorithm_version_ids: [],
+			decision_config_hashes: [],
+			market_ids: c.market_ids ?? [],
+			event_key: c.event_key ?? null,
+			...decisionsOf(c.condition_id),
+			unavailable: unavailableFor(c.event_key ?? null),
+		}),
+	);
+	return [...withFills, ...noFill];
+}
+
 /** Pure: reshape the aggregate row into the contract response. */
 export function composeAlgorithmNetPnl(args: {
 	accountId: string;
 	query: AlgorithmNetPnlReadQuery;
 	lookbackStart: string;
 	row: RawAlgorithmNetPnlRow;
+	/** Present only for `per_condition=true`. */
+	decisions?: ReadonlyMap<string, ConditionDecisions> | undefined;
 }): PolyAccountAlgorithmNetPnlResponse {
 	const { row } = args;
 	const markets = int(row.settled_markets);
@@ -501,7 +804,7 @@ export function composeAlgorithmNetPnl(args: {
 			settlement_usdc: usd(settlement),
 			fees_usdc: usd(fees),
 			net_pnl_usdc: known
-				? usd(settlement + sellProceeds - buyCost - fees)
+				? netOf({ settlement, sellProceeds, buyCost, fees })
 				: null,
 			maker_fills: int(row.maker_fills),
 			recorded_fee_fills: int(row.recorded_fee_fills),
@@ -529,7 +832,107 @@ export function composeAlgorithmNetPnl(args: {
 			unproven: int(row.orders_unproven),
 		},
 		spine: "poly_copy_trade_fills",
+		...(args.decisions
+			? { conditions: composeConditionRows(row, args.decisions) }
+			: {}),
 	};
+}
+
+/**
+ * Decisions by (outcome, reason) per condition: one probe per exact stored market id through
+ * `poly_copy_trade_decisions_investigation_idx` (account, `intent->>'market_id'`, mode,
+ * `decided_at`). The expression is not wrapped, so the index applies. It runs as its own
+ * statement under a savepoint: a timeout makes the field unavailable and cannot abort the
+ * aggregate. Zero rows for a condition is reported as unmatched, never as 0.
+ */
+export function conditionDecisionsSelect(args: {
+	accountId: string;
+	algorithmId: string;
+	mode: "live" | "paper";
+	windowStart: string;
+	windowEnd: string;
+	pairs: readonly { conditionId: string; marketId: string }[];
+}): SQL {
+	const d = polyCopyTradeDecisions;
+	const conds = sql.join(
+		args.pairs.map((p) => sql`${p.conditionId}`),
+		sql`, `,
+	);
+	const markets = sql.join(
+		args.pairs.map((p) => sql`${p.marketId}`),
+		sql`, `,
+	);
+	return sql`
+		SELECT m.condition_id, d.outcome, d.reason, count(*)::int AS n
+		FROM unnest(ARRAY[${conds}]::text[], ARRAY[${markets}]::text[]) AS m(condition_id, market_id)
+		JOIN ${d} d
+			ON d.billing_account_id = ${args.accountId}
+			AND (d.intent->>'market_id') = m.market_id
+			AND d.mode = ${args.mode}
+			AND d.decided_at >= ${args.windowStart}::timestamptz
+			AND d.decided_at < ${args.windowEnd}::timestamptz
+		WHERE d.algorithm_id = ${args.algorithmId}
+		GROUP BY m.condition_id, d.outcome, d.reason
+	`;
+}
+
+type DecisionRow = {
+	condition_id: string;
+	outcome: string;
+	reason: string | null;
+	n: number | string;
+};
+
+async function readConditionDecisions(
+	tx: AgentGrantTransaction,
+	args: {
+		accountId: string;
+		algorithmId: string;
+		mode: "live" | "paper";
+		windowStart: string;
+		windowEnd: string;
+		row: RawAlgorithmNetPnlRow;
+	},
+): Promise<Map<string, ConditionDecisions>> {
+	const pairs: { conditionId: string; marketId: string }[] = [];
+	const wanted = new Set<string>();
+	for (const c of [
+		...jsonList(args.row.conditions_with_fills),
+		...jsonList(args.row.conditions_no_fill),
+	]) {
+		wanted.add(c.condition_id);
+		for (const marketId of c.market_ids ?? [])
+			pairs.push({ conditionId: c.condition_id, marketId });
+	}
+	const out = new Map<string, ConditionDecisions>();
+	if (pairs.length === 0) return out;
+	await tx.execute(sql.raw("SAVEPOINT net_pnl_decisions"));
+	try {
+		const rows = rowsOf<DecisionRow>(
+			await tx.execute(
+				conditionDecisionsSelect({
+					accountId: args.accountId,
+					algorithmId: args.algorithmId,
+					mode: args.mode,
+					windowStart: args.windowStart,
+					windowEnd: args.windowEnd,
+					pairs,
+				}),
+			),
+		);
+		await tx.execute(sql.raw("RELEASE SAVEPOINT net_pnl_decisions"));
+		for (const r of rows) {
+			const entry = out.get(r.condition_id);
+			const count = { outcome: r.outcome, reason: r.reason, count: int(r.n) };
+			if (entry && "counts" in entry) entry.counts.push(count);
+			else out.set(r.condition_id, { counts: [count] });
+		}
+	} catch {
+		await tx.execute(sql.raw("ROLLBACK TO SAVEPOINT net_pnl_decisions"));
+		for (const id of wanted)
+			out.set(id, { unavailable: "decisions_read_failed" });
+	}
+	return out;
 }
 
 /** The capability read: one bounded statement on the authorized transaction. */
@@ -551,10 +954,27 @@ export async function getAlgorithmNetPnlForAccount(
 				windowStart: new Date(query.window_start).toISOString(),
 				windowEnd: new Date(query.window_end).toISOString(),
 				lookbackStart,
+				perCondition: query.per_condition === "true",
 				lastMarkets: query.last_markets,
 			}),
 		),
 	);
 	if (!row) throw new Error("algorithm_net_pnl_no_aggregate_row");
-	return composeAlgorithmNetPnl({ accountId, query, lookbackStart, row });
+	if (query.per_condition !== "true" || !query.mode)
+		return composeAlgorithmNetPnl({ accountId, query, lookbackStart, row });
+	const decisions = await readConditionDecisions(tx, {
+		accountId,
+		algorithmId: query.algorithm_id,
+		mode: query.mode,
+		windowStart: new Date(query.window_start).toISOString(),
+		windowEnd: new Date(query.window_end).toISOString(),
+		row,
+	});
+	return composeAlgorithmNetPnl({
+		accountId,
+		query,
+		lookbackStart,
+		row,
+		decisions,
+	});
 }

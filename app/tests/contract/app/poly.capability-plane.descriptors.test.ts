@@ -191,6 +191,8 @@ describe("account-read descriptors", () => {
     expect(action?.endpoint).toBe(`${ORIGIN}/api/v1/poly/account/algorithm-net-pnl`);
     expect(JSON.stringify(action?.inputSchema)).toContain("algorithm_id");
     expect(JSON.stringify(action?.outputSchema)).toContain("net_pnl_usdc");
+    expect(JSON.stringify(action?.inputSchema)).toContain("per_condition");
+    expect(JSON.stringify(action?.outputSchema)).toContain("decision_config_hashes");
     const account = "9d6b6c9e-6a3b-4b36-8a2e-2f6f9c7d1a01";
     const valid = {
       billing_account_id: account,
@@ -199,6 +201,10 @@ describe("account-read descriptors", () => {
       window_end: "2026-12-13T00:00:00.000Z",
     };
     expect(op.input.safeParse(valid).success).toBe(true);
+    expect(op.input.safeParse({ ...valid, per_condition: "true" }).success).toBe(false);
+    expect(
+      op.input.safeParse({ ...valid, mode: "paper", per_condition: "true" }).success,
+    ).toBe(true);
     for (const bad of [
       { window_start: "2026-12-13T00:00:00.000Z" },
       { window_start: "2026-11-01T00:00:00.000Z" },

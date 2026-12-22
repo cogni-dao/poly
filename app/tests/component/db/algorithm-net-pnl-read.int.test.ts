@@ -23,7 +23,10 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { polyCopyTradeFills } from "@cogni/poly-db-schema/copy-trade";
+import {
+	polyCopyTradeDecisions,
+	polyCopyTradeFills,
+} from "@cogni/poly-db-schema/copy-trade";
 import { polyMarketOutcomes } from "@cogni/poly-db-schema/trader-activity";
 import {
 	type PolyAccountAlgorithmNetPnlResponse,
@@ -51,7 +54,10 @@ import {
 	executeAccountRead,
 } from "@/features/capability-plane";
 import { createOrderLedger } from "@/features/trading/order-ledger";
-import { algorithmNetPnlSelect } from "@/features/wallet-analysis/server/algorithm-net-pnl-read";
+import {
+	algorithmNetPnlSelect,
+	conditionDecisionsSelect,
+} from "@/features/wallet-analysis/server/algorithm-net-pnl-read";
 import {
 	feeProvenanceRetryReadySql,
 	missingLiveFillFeeProvenance,
@@ -82,6 +88,7 @@ const TIMING_OLD = "poly.test.timing-old";
 const OLD_EMPTY = "poly.test.old-empty";
 const MODE_ACTIVITY = "poly.test.mode-activity";
 const REQUOTE = "poly.copy-mirror.target-percentile-scaled";
+const PER_CONDITION = "poly.test.per-condition";
 
 const OWNER_A = randomUUID();
 const OWNER_B = randomUUID();
@@ -100,6 +107,7 @@ const scenarioAccounts: Record<string, string> = Object.fromEntries(
 		TIMING,
 		TIMING_OLD,
 		MODE_ACTIVITY,
+		PER_CONDITION,
 	].map((scenario) => [scenario, randomUUID()]),
 );
 function required<T>(value: T | undefined): T {
@@ -115,7 +123,8 @@ const condition = (n: number) => `0x${tag}${String(n).padStart(52, "0")}`;
 const token = (n: number, side: 1 | 2) =>
 	`${n}${side}${tag.replace(/\D/g, "1")}`;
 const CONDITIONS = [
-	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23,
+	24,
 ].map(condition);
 const CASE_SIBLINGS = [
 	condition(18).toUpperCase(),
@@ -659,6 +668,13 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 		const seed = getSeedDb();
 		await deleteAccountGrants(seed, [ACCOUNT_A]);
 		await seed
+			.delete(polyCopyTradeDecisions)
+			.where(
+				inArray(polyCopyTradeDecisions.billingAccountId, [
+					...Object.values(scenarioAccounts),
+				]),
+			);
+		await seed
 			.delete(polyCopyTradeFills)
 			.where(
 				inArray(polyCopyTradeFills.billingAccountId, [
@@ -724,6 +740,231 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 		expect(orders).toEqual({ placed: 9, taker: 1, unproven: 1 });
 		expect(modes).toEqual(["live"]);
 		expect(result.data.spine).toBe("poly_copy_trade_fills");
+	});
+
+	it("returns one row per settled condition that sums to the aggregate, plus no-fill and incomplete rows (task.1791071198)", async () => {
+		const seed = getSeedDb();
+		const account = required(scenarioAccounts[PER_CONDITION]);
+		const owner = required(scenarioOwners[account]);
+		await seed.insert(polyCopyTradeFills).values([
+			// Market 21: both legs, maker. Cost 4 + 5, payout 10, net +1.
+			fill({
+				algorithm: PER_CONDITION,
+				market: 21,
+				side: 1,
+				price: "0.40",
+				shares: "10",
+				postOnly: true,
+				observedAgoMs: 2 * DAY,
+			}),
+			fill({
+				algorithm: PER_CONDITION,
+				market: 21,
+				side: 2,
+				price: "0.50",
+				shares: "10",
+				postOnly: true,
+				observedAgoMs: 2 * DAY,
+			}),
+			// Market 22: a taker fill with no recorded fee. The condition is incomplete, net unknown.
+			fill({
+				algorithm: PER_CONDITION,
+				market: 22,
+				side: 1,
+				price: "0.60",
+				shares: "5",
+				postOnly: false,
+				observedAgoMs: 2 * DAY,
+			}),
+			// Market 23: an order and no fill; its outcome settled in the window.
+			fill({
+				algorithm: PER_CONDITION,
+				market: 23,
+				side: 1,
+				price: null,
+				shares: null,
+				status: "canceled",
+				postOnly: true,
+				observedAgoMs: 2 * DAY,
+			}),
+			// Market 24: an order and no fill; its outcome settled before the window. No row.
+			fill({
+				algorithm: PER_CONDITION,
+				market: 24,
+				side: 1,
+				price: null,
+				shares: null,
+				status: "canceled",
+				postOnly: true,
+				observedAgoMs: 2 * DAY,
+			}),
+		]);
+		await seed
+			.insert(polyMarketOutcomes)
+			.values([
+				outcome(21, 1, "winner", DAY),
+				outcome(21, 2, "loser", DAY),
+				outcome(22, 1, "loser", DAY),
+				outcome(23, 1, "winner", DAY),
+				outcome(23, 2, "loser", DAY),
+				outcome(24, 1, "winner", 20 * DAY),
+				outcome(24, 2, "loser", 20 * DAY),
+			]);
+		await seed.insert(polyCopyTradeDecisions).values({
+			billingAccountId: account,
+			createdByUserId: owner,
+			targetId: TARGET,
+			fillId: `net-pnl-decision:${tag}:21`,
+			outcome: "placed",
+			reason: "quoted",
+			mode: "live",
+			algorithmId: MAKER,
+			algorithmVersionId: hash(),
+			configHash: hash(),
+			inputSnapshotId: hash(),
+			assignmentId: `net-pnl-assignment-${tag}`,
+			correlationId: `net-pnl-decision-correlation-${tag}`,
+			decidedAt: new Date(NOW - 2 * DAY),
+			intent: {
+				market_id: `prediction-market:polymarket:${condition(21)}`,
+			},
+		});
+		const query = { algorithm_id: PER_CONDITION, mode: "live" };
+		const plain = await read(OWNER_A, q(query));
+		const result = await read(OWNER_A, q({ ...query, per_condition: "true" }));
+		expect(plain.status).toBe("ok");
+		expect(result.status).toBe("ok");
+		if (plain.status !== "ok" || result.status !== "ok") return;
+		expect(plain.data.conditions).toBeUndefined();
+		// The aggregate is the same with and without the rows (read_at moves; the facts do not).
+		expect(result.data.settled).toEqual(plain.data.settled);
+		expect(result.data.orders).toEqual(plain.data.orders);
+		// Independent oracle: two settled markets, three fills, cost 4 + 5 + 3, payout 10, 0 sold.
+		expect(plain.data.settled).toMatchObject({
+			markets: 2,
+			fills: 3,
+			buy_cost_usdc: 12,
+			sell_proceeds_usdc: 0,
+			settlement_usdc: 10,
+			unknown_fee_fills: 1,
+			net_pnl_usdc: null,
+		});
+		const rows = required(result.data.conditions);
+		const settled = rows.filter((r) => r.kind === "settled");
+		const noFill = rows.filter((r) => r.kind === "no_fill");
+		expect(settled).toHaveLength(result.data.settled.markets);
+		const total = (pick: (r: (typeof rows)[number]) => number) =>
+			settled.reduce((sum, r) => sum + pick(r), 0);
+		expect(total((r) => r.fills)).toBe(result.data.settled.fills);
+		expect(total((r) => r.buy_cost_usdc)).toBeCloseTo(
+			result.data.settled.buy_cost_usdc,
+			6,
+		);
+		expect(total((r) => r.sell_proceeds_usdc)).toBeCloseTo(
+			result.data.settled.sell_proceeds_usdc,
+			6,
+		);
+		expect(total((r) => r.settlement_usdc)).toBeCloseTo(
+			result.data.settled.settlement_usdc,
+			6,
+		);
+		expect(total((r) => r.fees_usdc)).toBeCloseTo(
+			result.data.settled.fees_usdc,
+			6,
+		);
+		expect(total((r) => r.maker_fills)).toBe(result.data.settled.maker_fills);
+		expect(total((r) => r.unknown_fee_fills)).toBe(
+			result.data.settled.unknown_fee_fills,
+		);
+		// Per-order placement: distinct order ids per condition; no-fill and unsettled orders sit outside.
+		expect(total((r) => r.placed_orders)).toBeLessThanOrEqual(
+			result.data.orders.placed,
+		);
+		const m21 = required(rows.find((r) => r.condition_id === condition(21)));
+		expect(m21).toMatchObject({
+			kind: "settled",
+			complete: true,
+			fills: 2,
+			placed_orders: 2,
+			buy_cost_usdc: 9,
+			settlement_usdc: 10,
+			net_pnl_usdc: 1,
+			maker_fills: 2,
+		});
+		expect(m21.market_ids).toEqual([
+			`prediction-market:polymarket:${condition(21)}`,
+		]);
+		expect(m21.decisions).toEqual([
+			{ outcome: "placed", reason: "quoted", count: 1 },
+		]);
+		const m22 = required(rows.find((r) => r.condition_id === condition(22)));
+		expect(m22).toMatchObject({
+			kind: "settled",
+			complete: false,
+			net_pnl_usdc: null,
+			unknown_fee_fills: 1,
+		});
+		expect(m22.decisions).toBeNull();
+		expect(m22.decisions_unavailable).toBe("decisions_unmatched");
+		// The no-fill condition settled in the window counts as a row; the one settled before does not.
+		expect(noFill.map((r) => r.condition_id)).toEqual([condition(23)]);
+		expect(noFill[0]).toMatchObject({
+			fills: 0,
+			placed_orders: 1,
+			net_pnl_usdc: 0,
+			complete: true,
+		});
+		expect(rows.some((r) => r.condition_id === condition(24))).toBe(false);
+		expect(m21.unavailable.map((u) => u.field)).toContain("planner_digest");
+
+		// The decisions probe seeks the investigation index: with seqscan off, a Seq Scan on the
+		// decisions table appears only when no index path exists (bug.5241).
+		const probe = new PgDialect().sqlToQuery(
+			conditionDecisionsSelect({
+				accountId: account,
+				algorithmId: MAKER,
+				mode: "live",
+				windowStart: WINDOW_START,
+				windowEnd: WINDOW_END,
+				pairs: m21.market_ids.map((marketId) => ({
+					conditionId: m21.condition_id,
+					marketId,
+				})),
+			}),
+		);
+		const planRows = await seed.$client.begin(async (tx) => {
+			await tx.unsafe("ANALYZE poly_copy_trade_decisions");
+			await tx`SET LOCAL enable_seqscan = off`;
+			return tx.unsafe(
+				`EXPLAIN (FORMAT JSON) ${probe.sql}`,
+				probe.params as never[],
+			);
+		});
+		type ProbeNode = {
+			"Node Type": string;
+			"Relation Name"?: string;
+			"Index Name"?: string;
+			Plans?: ProbeNode[];
+		};
+		const walk = (node: ProbeNode): ProbeNode[] => [
+			node,
+			...(node.Plans ?? []).flatMap(walk),
+		];
+		const nodes = walk(
+			(planRows[0] as unknown as { "QUERY PLAN": Array<{ Plan: ProbeNode }> })[
+				"QUERY PLAN"
+			][0].Plan,
+		);
+		expect(
+			nodes.filter(
+				(n) =>
+					n["Node Type"] === "Seq Scan" &&
+					n["Relation Name"] === "poly_copy_trade_decisions",
+			),
+		).toEqual([]);
+		expect(
+			nodes.some((n) => n["Relation Name"] === "poly_copy_trade_decisions"),
+		).toBe(true);
 	});
 
 	it("isolates mode and reports scoped distinct activity and frozen lineage", async () => {
