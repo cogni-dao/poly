@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Real-Postgres proof for `poly.account.maker-order-lifecycle.v1` (task.1791071199) through
+ * `executeAccountRead` under APP-role RLS.
+ *
+ * Invariants proven:
+ *   - ORDER_ROWS_ONLY: a ledger row with no order id is counted, never listed.
+ *   - LIVE_AND_ALGORITHM_ONLY: paper rows, other algorithms and other accounts are not returned.
+ *   - SIZE_AND_CONDITION_SHAPING: `size_shares` is `size_usdc / limit_price`; the ledger's
+ *     prefixed market id becomes the canonical condition id.
+ *   - KEYSET_PAGING: pages cross equal `observed_at` values without a gap or a duplicate.
+ *   - ACCOUNT_IS_EXPLICIT: a stranger is denied; a bad cursor is `invalid_input`.
+ *   - PLAN: the page statement reads through an index with seqscan off after ANALYZE (bug.5241).
+ * Side-effects: IO (testcontainers Postgres)
+ */
+
+import { randomUUID } from "node:crypto";
+import {
+	type PolyAccountMakerOrderLifecycleResponse,
+	polyAccountReadMakerOrderLifecycleOperation,
+} from "@cogni/poly-node-contracts";
+import {
+	deleteAccountGrants,
+	seedAccountGrant,
+} from "@tests/_fixtures/db/account-grants";
+import { getSeedDb } from "@tests/_fixtures/db/seed-client";
+import { inArray, sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import pino from "pino";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { getAppDb } from "@/adapters/server/db/client";
+import {
+	ACCOUNT_READ_TERMINAL_EVENTS,
+	classifyMakerOrderLifecycleError,
+	executeAccountRead,
+	makerOrderLifecycleAccountReadHandler,
+} from "@/features/capability-plane";
+import { makerOrderLifecycleSelect } from "@/features/wallet-analysis/server/maker-order-lifecycle-read";
+import { billingAccounts, polyCopyTradeFills, users } from "@/shared/db/schema";
+
+vi.mock("@/bootstrap/container", () => ({
+	getContainer: () => ({ log: pino({ enabled: false }) }),
+}));
+
+const NOW = Date.now();
+const MINUTE = 60_000;
+const hex40 = () => `0x${randomUUID().replaceAll("-", "")}${"0".repeat(8)}`;
+const hex64 = () =>
+	`0x${randomUUID().replaceAll("-", "")}${randomUUID().replaceAll("-", "")}`;
+
+const OWNER_A = randomUUID();
+const OWNER_B = randomUUID();
+const DELEGATE = randomUUID();
+const STRANGER = randomUUID();
+const ACCOUNT_A = randomUUID();
+const ACCOUNT_B = randomUUID();
+const CONDITION = hex64();
+const ALGO = "poly.market-maker.two-sided";
+const OTHER_ALGO = "poly.copy-mirror.position-gap";
+const sha = (n: string) => `sha256:${n.repeat(64).slice(0, 64)}`;
+const tag = randomUUID().slice(0, 8);
+const TOKEN_ID = `7132104567925221259462638553270691275033272857194253228963137931${Date.now()}`;
+const TIED_AT = new Date(NOW - 30 * MINUTE);
+
+const log = {
+	info: () => undefined,
+	warn: () => undefined,
+	error: () => undefined,
+	debug: () => undefined,
+	child() {
+		return log;
+	},
+} as never;
+
+type Seeded = { orderId: string | null; clientOrderId: string };
+
+async function seedRow(args: {
+	account?: string;
+	owner?: string;
+	algorithm?: string;
+	mode?: "live" | "paper";
+	orderId?: string | null;
+	observedAt: Date;
+	sizeUsdc?: number;
+	limitPrice?: number;
+	shares?: string;
+}): Promise<Seeded> {
+	const clientOrderId = randomUUID();
+	const orderId =
+		args.orderId === undefined ? `0x${tag}-${randomUUID()}` : args.orderId;
+	await getSeedDb()
+		.insert(polyCopyTradeFills)
+		.values({
+			billingAccountId: args.account ?? ACCOUNT_A,
+			createdByUserId: args.owner ?? OWNER_A,
+			targetId: randomUUID(),
+			fillId: randomUUID(),
+			marketId: `prediction-market:polymarket:${CONDITION.toUpperCase().replace("0X", "0x")}`,
+			observedAt: args.observedAt,
+			clientOrderId,
+			orderId,
+			status: orderId === null ? "pending" : "open",
+			mode: args.mode ?? "live",
+			algorithmId: args.algorithm ?? ALGO,
+			algorithmVersionId: sha("a"),
+			configHash: sha("b"),
+			inputSnapshotId: sha("c"),
+			assignmentId: randomUUID(),
+			correlationId: randomUUID(),
+			shares: args.shares ?? null,
+			attributes: {
+				size_usdc: args.sizeUsdc ?? 5,
+				limit_price: args.limitPrice ?? 0.5,
+				token_id: TOKEN_ID,
+				side: "BUY",
+				placement: "limit",
+				quote_level: "2",
+			},
+			createdAt: args.observedAt,
+			updatedAt: args.observedAt,
+		});
+	return { orderId, clientOrderId };
+}
+
+async function read(
+	principalId: string,
+	input: Record<string, unknown>,
+): Promise<
+	| { status: "ok"; data: PolyAccountMakerOrderLifecycleResponse }
+	| { status: string }
+> {
+	const outcome = await executeAccountRead({
+		db: getAppDb(),
+		ctx: {
+			log,
+			reqId: randomUUID(),
+			traceId: randomUUID(),
+			routeId: "test.maker_order_lifecycle",
+			clock: { now: () => new Date().toISOString() },
+		},
+		operation: polyAccountReadMakerOrderLifecycleOperation,
+		principalId,
+		rawInput: input,
+		eventName:
+			ACCOUNT_READ_TERMINAL_EVENTS[
+				polyAccountReadMakerOrderLifecycleOperation.id
+			],
+		handler: makerOrderLifecycleAccountReadHandler,
+		classifyError: classifyMakerOrderLifecycleError,
+	});
+	return outcome.status === "ok"
+		? { status: "ok", data: outcome.data }
+		: { status: outcome.status };
+}
+
+const window = (extra: Record<string, unknown> = {}) => ({
+	billing_account_id: ACCOUNT_A,
+	algorithm_id: ALGO,
+	since: new Date(NOW - 6 * 60 * MINUTE).toISOString(),
+	until: new Date(NOW + 60 * MINUTE).toISOString(),
+	...extra,
+});
+
+describe("poly maker order lifecycle (real PostgreSQL)", () => {
+	const placed: Seeded[] = [];
+
+	beforeAll(async () => {
+		const seed = getSeedDb();
+		await seed.insert(users).values(
+			[OWNER_A, OWNER_B, DELEGATE, STRANGER].map((id) => ({
+				id,
+				name: `maker-order-lifecycle-${id}`,
+				walletAddress: hex40(),
+			})),
+		);
+		await seed.insert(billingAccounts).values([
+			{ id: ACCOUNT_A, ownerUserId: OWNER_A, balanceCredits: 0n },
+			{ id: ACCOUNT_B, ownerUserId: OWNER_B, balanceCredits: 0n },
+		]);
+		await seedAccountGrant(seed, {
+			principalId: DELEGATE,
+			accountId: ACCOUNT_A,
+			approvedBy: OWNER_A,
+			expiresAt: new Date("2099-01-01T00:00:00.000Z"),
+		});
+		// Three orders at one instant (ties), then two later ones.
+		for (let i = 0; i < 3; i += 1)
+			placed.push(
+				await seedRow({
+					observedAt: TIED_AT,
+					sizeUsdc: 5,
+					limitPrice: 0.5,
+					shares: i === 0 ? "4" : undefined,
+				}),
+			);
+		placed.push(await seedRow({ observedAt: new Date(NOW - 20 * MINUTE) }));
+		placed.push(await seedRow({ observedAt: new Date(NOW - 10 * MINUTE) }));
+		// Rows that must not appear: no order id, paper, other algorithm, other account.
+		await seedRow({ observedAt: TIED_AT, orderId: null });
+		await seedRow({ observedAt: TIED_AT, mode: "paper" });
+		await seedRow({ observedAt: TIED_AT, algorithm: OTHER_ALGO });
+		await seedRow({
+			account: ACCOUNT_B,
+			owner: OWNER_B,
+			observedAt: TIED_AT,
+		});
+		await getSeedDb().execute(sql`ANALYZE poly_copy_trade_fills`);
+	});
+
+	afterAll(async () => {
+		const seed = getSeedDb();
+		const accounts = [ACCOUNT_A, ACCOUNT_B];
+		await deleteAccountGrants(seed, accounts);
+		await seed
+			.delete(polyCopyTradeFills)
+			.where(inArray(polyCopyTradeFills.billingAccountId, accounts));
+		await seed
+			.delete(billingAccounts)
+			.where(inArray(billingAccounts.id, accounts));
+		await seed
+			.delete(users)
+			.where(inArray(users.id, [OWNER_A, OWNER_B, DELEGATE, STRANGER]));
+	});
+
+	it("lists placed live orders of the algorithm only and counts the unplaced row", async () => {
+		const result = await read(DELEGATE, window());
+		expect(result.status).toBe("ok");
+		if (result.status !== "ok") return;
+		const ids = result.data.orders.map((o) => o.order_id).sort();
+		expect(ids).toEqual(placed.map((p) => p.orderId as string).sort());
+		expect(result.data.complete).toBe(true);
+		expect(result.data.next_cursor).toBeNull();
+		expect(result.data.unplaced_row_count).toBe(1);
+		expect(result.data.unplaced_row_count_capped).toBe(false);
+	});
+
+	it("shapes size_shares, the canonical condition id and the decision hash", async () => {
+		const result = await read(DELEGATE, window());
+		if (result.status !== "ok") throw new Error("expected ok");
+		const withFill = result.data.orders.find(
+			(o) => o.ledger_filled_shares === 4,
+		);
+		expect(withFill).toBeDefined();
+		expect(withFill?.size_shares).toBe(10);
+		expect(withFill?.limit_price).toBe(0.5);
+		expect(withFill?.condition_id).toBe(CONDITION);
+		expect(withFill?.token_id).toBe(TOKEN_ID);
+		expect(withFill?.side).toBe("BUY");
+		expect(withFill?.placement).toBe("limit");
+		expect(withFill?.quote_level).toBe(2);
+		expect(withFill?.decision_config_hash).toBe(sha("b"));
+		expect(withFill?.algorithm_version_id).toBe(sha("a"));
+		const unfilled = result.data.orders.find(
+			(o) => o.ledger_filled_shares === null,
+		);
+		expect(unfilled).toBeDefined();
+	});
+
+	it("pages across equal observed_at values without a gap or a duplicate", async () => {
+		const seen: string[] = [];
+		let cursor: string | undefined;
+		for (let page = 0; page < 6; page += 1) {
+			const result = await read(
+				DELEGATE,
+				window({ limit: 2, ...(cursor ? { cursor } : {}) }),
+			);
+			if (result.status !== "ok") throw new Error("expected ok");
+			seen.push(...result.data.orders.map((o) => o.order_id));
+			if (!result.data.next_cursor) {
+				expect(result.data.complete).toBe(true);
+				break;
+			}
+			expect(result.data.complete).toBe(false);
+			cursor = result.data.next_cursor;
+		}
+		expect(seen).toHaveLength(placed.length);
+		expect(new Set(seen).size).toBe(placed.length);
+	});
+
+	it("denies a stranger and renders a bad cursor as invalid_input", async () => {
+		const denied = await read(STRANGER, window());
+		expect(denied.status).not.toBe("ok");
+		const bad = await read(DELEGATE, window({ cursor: "not-a-cursor" }));
+		expect(bad.status).toBe("invalid_input");
+	});
+
+	it("plans the page statement through an index with seqscan off after ANALYZE", async () => {
+		const compiled = new PgDialect().sqlToQuery(
+			makerOrderLifecycleSelect({
+				accountId: ACCOUNT_A,
+				algorithmId: ALGO,
+				since: new Date(NOW - 6 * 60 * MINUTE),
+				until: new Date(NOW + 60 * MINUTE),
+				cursor: null,
+				limit: 101,
+			}),
+		);
+		const rows = await getAppDb().$client.begin(async (tx) => {
+			await tx`SELECT set_config('app.current_user_id', ${OWNER_A}, true)`;
+			await tx`SET LOCAL enable_seqscan = off`;
+			return tx.unsafe(
+				`EXPLAIN (FORMAT JSON) ${compiled.sql}`,
+				compiled.params as never[],
+			);
+		});
+		const plan = JSON.stringify(rows);
+		expect(plan).not.toContain("Seq Scan");
+		expect(plan).toContain("poly_copy_trade_fills");
+	});
+});

@@ -180,6 +180,9 @@ export const EVENT_NAMES = {
 		"feature.poly_account.algorithm_net_pnl.complete",
 	// task.1791071157 — own CLOB executions from saved facts.
 	POLY_ACCOUNT_OWN_TRADES_COMPLETE: "feature.poly_account.own_trades.complete",
+	// task.1791071199 — placed live orders of one algorithm from the saved ledger.
+	POLY_ACCOUNT_MAKER_ORDER_LIFECYCLE_COMPLETE:
+		"feature.poly_account.maker_order_lifecycle.complete",
 	// Account writes (story.5037): one terminal event per write capability, emitted ONLY by `executeAccountWrite`.
 	POLY_ACCOUNT_COPY_SETUP_APPLY_COMPLETE:
 		"feature.poly_account.copy_setup_apply.complete",
