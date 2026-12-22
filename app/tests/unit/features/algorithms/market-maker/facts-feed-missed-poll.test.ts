@@ -27,7 +27,7 @@ const MARKET = { conditionId: CONDITION, state: null } as never;
 
 type Step = "good" | "reject" | "resolved_null";
 
-function setup(heldConfig?: unknown) {
+function setup(heldConfig?: unknown, gameRefreshMs?: number) {
 	const clock = { now: 1_000_000 };
 	const assignment = marketMakerAssignment(
 		{
@@ -63,6 +63,7 @@ function setup(heldConfig?: unknown) {
 	};
 	const feed = createMarketMakerFactsFeed({
 		assignment,
+		...(gameRefreshMs === undefined ? {} : { gameRefreshMs }),
 		books: { subscribe: () => () => {} } as never,
 		readMetadata: async () => null,
 		readGame: async () => {
@@ -282,5 +283,33 @@ describe("gameMissedPollsHeld config (bug.5275)", () => {
 
 	it("the default config does not carry the field, so stored config hashes do not move", () => {
 		expect("gameMissedPollsHeld" in DEFAULT_MARKET_MAKER_CONFIG).toBe(false);
+	});
+});
+
+describe("the gap limit counts polls like the hold does (bug.5275 slice 2)", () => {
+	it("count 0 or absent: exactly today's 2 polls (20 s at the 10 s default), byte-identical", () => {
+		expect(setup().feed.gameGapLimitMs).toBe(20_000);
+		expect(setup(0).feed.gameGapLimitMs).toBe(20_000);
+		expect(setup("1").feed.gameGapLimitMs).toBe(20_000);
+		expect(setup(2).feed.gameGapLimitMs).toBe(20_000);
+		expect(setup(0, 7_000).feed.gameGapLimitMs).toBe(14_000);
+	});
+
+	it("count 1: 3 polls, so a held poll cannot trip it (tonight's 20.004 s gap sits inside 30 s, outside 20 s)", () => {
+		const held = setup(1).feed.gameGapLimitMs ?? 0;
+		const off = setup(0).feed.gameGapLimitMs ?? 0;
+		expect(held).toBe(30_000);
+		// The gaps the first live use saw: 20.004 s and 20.006 s ended at count 0's limit.
+		expect(20_004).toBeGreaterThan(off);
+		expect(20_006).toBeGreaterThan(off);
+		expect(20_004).toBeLessThanOrEqual(held);
+		expect(20_006).toBeLessThanOrEqual(held);
+	});
+
+	it("the 60 s cap holds at both counts, and the polls held are the only difference", () => {
+		expect(setup(0, 25_000).feed.gameGapLimitMs).toBe(50_000);
+		expect(setup(1, 25_000).feed.gameGapLimitMs).toBe(60_000);
+		expect(setup(1, 40_000).feed.gameGapLimitMs).toBe(60_000);
+		expect(setup(0, 40_000).feed.gameGapLimitMs).toBe(60_000);
 	});
 });
