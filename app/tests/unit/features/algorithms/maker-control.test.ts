@@ -4933,7 +4933,9 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 			mode = "ok";
 			await vi.advanceTimersByTimeAsync(40_000);
 			expect(slateWrites.at(-1)).not.toHaveProperty("reenableBlocked");
-			expect(phases("lane_reenable_blocked")).toHaveLength(afterOff);
+			// bug.5307: the next On is an enable that the unsettled stop still holds,
+			// so its line is written (Loki only; the slate does not carry it).
+			expect(phases("lane_reenable_blocked").length).toBeGreaterThan(afterOff);
 		} finally {
 			release();
 			await runtime.stop();

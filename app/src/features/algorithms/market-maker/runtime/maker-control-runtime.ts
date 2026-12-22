@@ -815,12 +815,19 @@ export function startMakerControlRuntime(deps: {
 		clearReenableBlocker(account);
 	};
 
-	const reportReenableBlocked = (account: string, revision: number) => {
+	const reportReenableBlocked = (
+		account: string,
+		revision: number,
+		desiredEnabled: boolean,
+	) => {
 		const tornDownAt = staleTeardownAtMs.get(account);
 		// A lane held back after a stale teardown, or by an enable that failed or
 		// was aborted (a boot wait for this revision): both name what holds it.
 		const failedEnable = bootBackoff.get(account)?.revision === revision;
-		if (tornDownAt === undefined && !failedEnable) {
+		// bug.5307: an enable that cannot start because an older lane's stop or
+		// start still holds `busy`. An Off row held by `busy` is not a blocked enable.
+		const busyHeld = desiredEnabled && busy.has(account);
+		if (tornDownAt === undefined && !failedEnable && !busyHeld) {
 			clearReenableBlocker(account);
 			return;
 		}
@@ -889,7 +896,7 @@ export function startMakerControlRuntime(deps: {
 				...fields,
 				write_pending_ms: writePendingMs,
 			},
-			"maker lane not re-enabled after a stale control read or a failed enable",
+			"maker lane not re-enabled after a stale control read, a failed enable or a lane stop that holds it",
 		);
 	};
 
@@ -1354,7 +1361,7 @@ export function startMakerControlRuntime(deps: {
 				for (const row of rows) {
 					if (row.environment !== deps.environment) continue;
 					const account = row.billingAccountId;
-					reportReenableBlocked(account, row.revision);
+					reportReenableBlocked(account, row.revision, row.desiredEnabled);
 					if (row.desiredEnabled && admitted.get(account) === row.revision) {
 						acknowledgeEnabled(row);
 						continue;
@@ -1390,7 +1397,12 @@ export function startMakerControlRuntime(deps: {
 						performance.now() - state.bootAt < 15000
 					)
 						continue;
-					if (recovering.has(account)) {
+					// bug.5307: the guard is keyed by revision. A pending recovery for an
+					// older revision never holds a newer enable; an Off still waits.
+					if (
+						recovering.has(account) &&
+						!(row.desiredEnabled && recovering.get(account) !== row.revision)
+					) {
 						const snapshot = state;
 						if (
 							recovering.get(account) !== row.revision &&
@@ -1439,6 +1451,22 @@ export function startMakerControlRuntime(deps: {
 						performance.now() < existingBackoff.retryAt
 					) {
 						continue;
+					}
+					const supersededRevision = recovering.get(account);
+					if (
+						supersededRevision !== undefined &&
+						supersededRevision !== row.revision
+					) {
+						deps.emit(
+							{
+								event: EVENT_NAMES.POLY_MAKER_CONTROL,
+								billing_account_id: account,
+								revision: row.revision,
+								superseded_revision: supersededRevision,
+								phase: "recovery_superseded",
+							},
+							"maker recovery superseded by a newer enable revision",
+						);
 					}
 					recovering.set(account, row.revision);
 					const snapshot = state;
@@ -1695,7 +1723,10 @@ export function startMakerControlRuntime(deps: {
 								"maker recovery failed",
 							);
 						})
-						.finally(() => recovering.delete(account));
+						.finally(() => {
+							if (recovering.get(account) === row.revision)
+								recovering.delete(account);
+						});
 				}
 			})
 			.catch((error: unknown) => {
