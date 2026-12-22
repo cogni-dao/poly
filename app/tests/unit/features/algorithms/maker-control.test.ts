@@ -4059,9 +4059,8 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 			await vi.advanceTimersByTimeAsync(5_000);
 			mode = "ok";
 			await vi.advanceTimersByTimeAsync(10_000);
-			expect(
-				phases("lane_reenable_ok").filter(([f]) => f.elapsed_ms > 20_000),
-			).toHaveLength(0);
+			expect(boot).toHaveBeenCalledTimes(4);
+			expect(phases("lane_reenable_ok")).toHaveLength(1);
 		} finally {
 			await runtime.stop();
 			vi.useRealTimers();
