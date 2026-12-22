@@ -3,30 +3,21 @@
 
 /**
  * Module: `@contracts/poly.wallet.grants.v1.contract`
- * Purpose: Contract for the calling user's active `polyWalletGrants` row — GET reads, PUT updates `per_order_usdc_cap` + `daily_usdc_cap`. Powers the Money-page policy editor (task.0347).
- * Scope: Schema-only. TENANT_SCOPED via session auth; routes never accept billing_account_id from the wire. Does not provision grants, does not move funds, does not touch hourly_fills_cap.
+ * Purpose: Contract for reading the calling user's active `polyWalletGrants` row (GET only).
+ * Scope: Schema-only. TENANT_SCOPED via session auth; routes never accept billing_account_id from the wire. Does not provision, edit, or revoke grants, and does not move funds.
  * Invariants:
- *   - DAILY_GE_PER_ORDER — Zod refinement mirrors DB CHECK; malformed PUT 422s before the DB rejects.
- *   - CAPS_POSITIVE — both caps > 0.
- *   - NO_HOURLY_FILLS_EDIT — schema field exists but is not on the wire.
+ *   - READ_ONLY: no grant number is editable through this surface. A grant carries custody; money limits are the assignment guard `risk` set through `poly.account:write` (grant-custody-limit-homes, subtask.5014).
+ *   - CAPS_POSITIVE — both caps > 0 on read.
  * Side-effects: none
- * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-tenant-and-collateral.md,
+ * Links: https://poly.cognidao.org/knowledge/grant-custody-limit-homes,
  *        nodes/poly/packages/db-schema/src/wallet-grants.ts,
- *        task.0347
+ *        task.1791071196
  * @public
  */
 
 import { z } from "zod";
 
 const usdcCap = z.number().positive().finite();
-
-export const polyWalletGrantsErrorCode = z.enum([
-  "no_active_grant",
-  "invalid_caps",
-]);
-export type PolyWalletGrantsErrorCode = z.infer<
-  typeof polyWalletGrantsErrorCode
->;
 
 export const polyWalletGrantsGetOperation = {
   id: "poly.wallet.grants.get.v1",
@@ -50,43 +41,4 @@ export const polyWalletGrantsGetOperation = {
 
 export type PolyWalletGrantsGetOutput = z.infer<
   typeof polyWalletGrantsGetOperation.output
->;
-
-export const polyWalletGrantsPutOperation = {
-  id: "poly.wallet.grants.put.v1",
-  summary: "Update per-order and per-day USDC caps on the active grant",
-  description:
-    "Partial update: only `per_order_usdc_cap` and `daily_usdc_cap` can be edited via this surface. Hourly fills cap is provisioned-only in v1. RLS-clamped — a tenant cannot mutate another tenant's grant.",
-  input: z
-    .object({
-      per_order_usdc_cap: usdcCap,
-      daily_usdc_cap: usdcCap,
-    })
-    .refine((v) => v.daily_usdc_cap >= v.per_order_usdc_cap, {
-      message: "daily_usdc_cap must be >= per_order_usdc_cap",
-      path: ["daily_usdc_cap"],
-    }),
-  output: z.object({
-    grant: z.object({
-      id: z.string().uuid(),
-      per_order_usdc_cap: usdcCap,
-      daily_usdc_cap: usdcCap,
-      hourly_fills_cap: z.number().int().positive(),
-    }),
-  }),
-} as const;
-
-export type PolyWalletGrantsPutInput = z.infer<
-  typeof polyWalletGrantsPutOperation.input
->;
-export type PolyWalletGrantsPutOutput = z.infer<
-  typeof polyWalletGrantsPutOperation.output
->;
-
-export const polyWalletGrantsErrorOutput = z.object({
-  code: polyWalletGrantsErrorCode,
-  message: z.string(),
-});
-export type PolyWalletGrantsErrorOutput = z.infer<
-  typeof polyWalletGrantsErrorOutput
 >;

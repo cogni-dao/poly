@@ -9,7 +9,7 @@
 
 ## Purpose
 
-Presentational UI for trading-policy controls — the user-facing surface over `polyWalletGrants` (per-trade / per-day caps) and `polyCopyTradeTargets` (per-target active flag). Composes into the Money page (editable global) and Research wallet detail (readonly caps + active toggle). No fetching, no DB awareness, no business logic — pure props in, callback out.
+Presentational UI for copy-target policy controls — the user-facing surface over `polyCopyTradeTargets` (per-target active flag and copy policy). Composes into the dashboard and Research wallet detail. No fetching, no DB awareness, no business logic — pure props in, callback out.
 
 ## Pointers
 
@@ -38,7 +38,6 @@ Presentational UI for trading-policy controls — the user-facing surface over `
 ## Public Surface
 
 - **Exports:**
-  - `PolicyControls` — two-row caps editor (`Per trade`, `Per day`). Editable mode owns draft state + validates `daily >= per_order`; readonly mode renders the values + `Edit on Money →` link.
   - `TargetActiveToggle` — single-row enable/disable button for one copy-trade target. `active` prop is the source of truth; `onToggle` Promise rejection silently reverts.
 
 ## Conventions
@@ -56,5 +55,5 @@ Presentational UI for trading-policy controls — the user-facing surface over `
 
 ## Notes
 
-- Caps editor uses numeric inputs, not sliders — caps have no natural anchor (range $0 → $∞). Sliders return for the v2 allocation-% surface where the range is implicitly 0-100%.
+- No wallet-grant caps editor: grant numbers are not editable; money limits are the assignment guard `risk` ([grant-custody-limit-homes](https://poly.cognidao.org/knowledge/grant-custody-limit-homes)).
 - The Input kit primitive is intentionally NOT used here: its CVA-only style contract conflicts with the bare borderless inline-edit treatment this surface needs. Raw `<input>` is fine within a single, audited kit family.
