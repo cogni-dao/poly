@@ -28,6 +28,7 @@ import {
 	type MarketMakerTokenMetadata,
 } from "@/features/algorithms/market-maker";
 import {
+	buildMarketMakerSlateSnapshot,
 	chooseMarketMakerSlotYield,
 	classifyObservationCondition,
 	createMarketMakerDecider,
@@ -48,7 +49,6 @@ import {
 	type MarketMakerBookUpdate,
 	type MarketMakerGameMarket,
 	type MarketMakerSessionHoldings,
-	buildMarketMakerSlateSnapshot,
 	marketMakerAssignment,
 	marketMakerSlateSize,
 	planMarketMakerSlate,
@@ -1124,6 +1124,8 @@ describe("market-maker slate (task.1791071066)", () => {
 			write: WriteMakerEntry;
 			controlFresh: { value: boolean };
 			revision?: { value: number | undefined };
+			/** bug.5249: the control fence's Off-at-revision read; unset = never skip. */
+			disabled?: (revision: number) => boolean;
 		};
 		risk?: AssignmentGuardLimits;
 		readRisk?: () => Promise<AssignmentRiskReading>;
@@ -1249,6 +1251,9 @@ describe("market-maker slate (task.1791071066)", () => {
 								plannerDigest: "planner",
 							},
 							write: opts.journal?.write ?? (async () => "written" as const),
+							...(opts.journal?.disabled
+								? { disabled: opts.journal.disabled }
+								: {}),
 						},
 					}
 				: {}),
@@ -1542,6 +1547,43 @@ describe("market-maker slate (task.1791071066)", () => {
 		await h.lane.stop();
 	});
 
+	it("a lane whose control is Off at its revision journals no spent row for a ready market; an enabled lane still does (bug.5249)", async () => {
+		const run = async (off: boolean) => {
+			const written: string[] = [];
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				journal: {
+					controlFresh: { value: true },
+					revision: { value: 3 },
+					disabled: (revision) => off && revision === 3,
+					write: async (entry, current) => {
+						if (!current()) return "stale";
+						written.push(entry.phase);
+						return "written";
+					},
+				},
+			});
+			await h.prepare();
+			// Control goes Off before the game starts: the opportunity is discarded
+			// `control_off` and revoked as spent.
+			if (off) await h.lane.setExecution(false);
+			else h.scenario.captureNull = true;
+			await h.transition();
+			await tick();
+			await h.lane.stop();
+			return { written, discarded: h.phase("entry_discarded") };
+		};
+		const disabledLane = await run(true);
+		expect(disabledLane.discarded).toEqual([
+			expect.objectContaining({ reason: "control_off" }),
+		]);
+		expect(disabledLane.written).not.toContain("spent");
+		const enabledLane = await run(false);
+		expect(enabledLane.discarded).toHaveLength(1);
+		expect(enabledLane.written).toContain("spent");
+	});
+
 	it.each(["control disabled", "revision changed", "risk unclear"] as const)(
 		"still refuses the entering write on %s (bug.5218)",
 		async (failure) => {
@@ -1680,9 +1722,9 @@ describe("market-maker slate (task.1791071066)", () => {
 			expect(h.lane.recoveryMarkets().has(conditionId)).toBe(fresh);
 			await h.prepare();
 			expect(h.started).toEqual(fresh ? [conditionId] : []);
-			expect(
-				h.phase("entry_recovery_rejected").map((l) => l.reason),
-			).toEqual(fresh ? [] : ["market_not_verified"]);
+			expect(h.phase("entry_recovery_rejected").map((l) => l.reason)).toEqual(
+				fresh ? [] : ["market_not_verified"],
+			);
 			await h.lane.stop("handover");
 		},
 	);
