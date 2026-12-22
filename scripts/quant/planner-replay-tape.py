@@ -653,7 +653,7 @@ def clip(root: Root, lo: int, hi: int) -> Root:
     """The root as the live process served it inside [lo, hi): data and markers outside are dropped.
 
     A rolling deploy overlaps two roots; each is active from its first data until the next root's
-    first data, or until its own boot_end (the same rule `CatalogFeed` applies). A root that needs
+    first data, or until its own boot_end. This differs from `CatalogFeed`, which stays on the earlier boot until its boot_end or last data; the converter hands over at the next root's first data so no frame is emitted twice. A root that needs
     no clipping is returned as is, so nothing is copied for the common single-boot tape.
     """
     if lo <= 0 and hi > root.last_ns and hi > root.end_ns:
