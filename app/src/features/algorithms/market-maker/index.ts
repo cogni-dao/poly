@@ -30,6 +30,10 @@ export {
 	marketMakerDefinition,
 	marketMakerPlugin,
 } from "./definition";
+export type {
+	MarketMakerEntryConfig,
+	MarketMakerEntryPhase,
+} from "./entry-config";
 export {
 	joinMarketMakerInput,
 	MARKET_MAKER_INPUT_CONTRACT_V2,
