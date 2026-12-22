@@ -98,9 +98,12 @@ class RecorderConfig:
     boot_id: str
     storage_options: dict[str, Any] = field(default_factory=dict)
     flush_seconds: float = 300.0
-    flush_events: int = 100_000
-    max_events: int = 200_000
-    max_bytes: int = 40_000_000
+    # Sized for the preview slate (60 markets, about 2,800 events/s measured):
+    # flushes are time-driven at 300 s, so a flush's files (about 240) are not
+    # PUT every minute. Peak RSS 435 MB at a full 900k-event buffer.
+    flush_events: int = 900_000
+    max_events: int = 1_200_000
+    max_bytes: int = 240_000_000  # max_events x BYTES_DATA_EVENT: the event cap binds first
     daily_cap_bytes: int = 2_000_000_000
     hold_seconds: float = 6 * 3600.0
     close_poll_seconds: float = 300.0
