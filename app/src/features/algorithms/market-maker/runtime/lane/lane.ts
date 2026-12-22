@@ -2540,6 +2540,19 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			ranked.map((rankedId, index) => [rankedId, index]),
 		);
 		const selected = new Set<string>();
+		// An armed witness inside its entry window is the one market the lane has
+		// committed to. The kickoff book flush drops it from `ranked` (no_book)
+		// while the transient-book grace keeps it armed, so rank alone would evict
+		// it for a newcomer or sweep it out as not_selected (bug.5287). It keeps its
+		// slot, counted against capacity, until the first-entry window after its
+		// start closes.
+		for (const [id, held] of prepared)
+			if (
+				held.ready &&
+				time >= held.startMs &&
+				time - held.startMs <= deps.lane.config.firstEntryWindowMs
+			)
+				selected.add(id);
 		for (const id of ranked) {
 			if (
 				selected.size >= deps.lane.config.observationSlots - sessions.size ||
