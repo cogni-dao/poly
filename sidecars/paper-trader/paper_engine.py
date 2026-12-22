@@ -596,6 +596,7 @@ class Venue:
         self.markets: dict[str, Market] = {}
         self.market_by_iid: dict[InstrumentId, Market] = {}
         self.subscribed: set[str] = set()
+        self.slate: Any = None  # record-only market slate (slate.py), preview only
         self._housekeeping: Optional[asyncio.Task] = None
 
     @property
@@ -790,10 +791,40 @@ class Venue:
         """The recorder let a market go (closed or 6 h): leave the shared
         stream unless an account still holds it."""
         market = self.markets.get(condition_id)
+        if self.slate is not None:
+            market = self.slate.on_release(condition_id) or market
         if market is None or condition_id in self.subscribed:
             return
         self.feed.unsubscribe(list(market.iids))
         self._mark_tokens("unsubscribe", market)
+
+    def slate_hold(self, market: Market) -> bool:
+        """Record-only hold for the slate: the recorder holds the market and
+        the shared stream carries its tokens. No account engine is touched, so
+        no account sees them, and `subscribed` (the account-held set that
+        `/readyz` counts) is unchanged."""
+        cid = market.condition_id
+        if self.recorder.holds(cid):
+            return False
+        fresh = not self._feed_held(cid)
+        if not self.recorder.touch(market, feed_live=not fresh):
+            return False
+        if fresh:
+            try:
+                self.feed.subscribe(list(market.iids))
+            except Exception:  # noqa: BLE001 - feed not running: hold nothing
+                self.slate_market_failed(market)
+                return False
+            self._mark_tokens("subscribe", market)
+        return True
+
+    def slate_market_failed(self, market: Market) -> None:
+        self.recorder.release(market.condition_id, "slate_subscribe_failed")
+
+    def account_holds_iid(self, iid: InstrumentId) -> bool:
+        """True when an account holds this token (not only the recorder)."""
+        market = self.market_by_iid.get(iid)
+        return market is not None and market.condition_id in self.subscribed
 
     def account_token_count(self, feed_subscribed: int) -> int:
         """`/readyz` counts only account-held tokens: the feed's count minus
