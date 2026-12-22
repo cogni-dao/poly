@@ -9,7 +9,8 @@
  * Scope: Pure bookkeeping. No I/O, no clock, no timer: the caller passes the times and flushes on its own
  *   interval. It changes no read, delay or hold.
  * Invariants:
- *   - COUNTS_ONLY: a summary holds counts, bins and milliseconds. No error text, no URL, no condition id.
+ *   - NO_TEXT: a summary holds counts, bins and milliseconds, plus the condition id of each polled feed (a market
+ *     id already on every feed log line). No error text, no URL.
  *   - ONE_SUMMARY_PER_LANE: a lane is a billing account. A flush returns one summary per lane with a read in
  *     the window, then resets.
  *   - PHASE_IS_START_MOD_PERIOD: a poll's phase is its start time modulo the poll period; the first read a feed
@@ -81,7 +82,24 @@ export interface GameReadLaneSummary {
 	/** Largest circular distance of a feed's poll phase from its first poll in the window; stable feeds read near 0. */
 	readonly feed_phase_drift_ms_max: number;
 	readonly max_duration_ms: number;
+	/**
+	 * Per feed of this lane: each poll's start (epoch ms) and its offset within the period (ms).
+	 * `start % period_ms` is the offset. Capped; `feed_reads_dropped` counts what the caps cut.
+	 */
+	readonly feed_reads: readonly GameReadFeedDetail[];
+	readonly feed_reads_dropped: number;
 }
+
+export interface GameReadFeedDetail {
+	readonly condition_id: string;
+	readonly starts_ms: readonly number[];
+	readonly offsets_ms: readonly number[];
+	readonly failed: number;
+}
+
+/** Caps that bound one summary line: reads kept per feed, and feeds listed per lane. */
+export const GAME_READ_DETAIL_MAX_READS_PER_FEED = 12;
+export const GAME_READ_DETAIL_MAX_FEEDS = 40;
 
 export interface GameReadStats {
 	record(read: GameReadRecord): void;
@@ -91,6 +109,9 @@ export interface GameReadStats {
 interface FeedPhase {
 	first: number;
 	drift: number;
+	starts: number[];
+	offsets: number[];
+	failed: number;
 }
 
 interface LaneAcc {
@@ -102,6 +123,7 @@ interface LaneAcc {
 	perSecond: Map<number, number>;
 	feeds: Map<string, FeedPhase>;
 	maxDuration: number;
+	dropped: number;
 }
 
 const BINS = 10;
@@ -116,6 +138,7 @@ function newLane(): LaneAcc {
 		perSecond: new Map(),
 		feeds: new Map(),
 		maxDuration: 0,
+		dropped: 0,
 	};
 }
 
@@ -157,14 +180,28 @@ export function createGameReadStats(opts: {
 				const phase = ((read.startedAtMs % period) + period) % period;
 				const bin = Math.min(BINS - 1, Math.floor((phase * BINS) / period));
 				lane.bins[bin] = (lane.bins[bin] ?? 0) + 1;
-				const feed = lane.feeds.get(read.conditionId);
+				let feed = lane.feeds.get(read.conditionId);
 				if (!feed) {
-					lane.feeds.set(read.conditionId, { first: phase, drift: 0 });
+					feed = {
+						first: phase,
+						drift: 0,
+						starts: [],
+						offsets: [],
+						failed: 0,
+					};
+					lane.feeds.set(read.conditionId, feed);
 				} else {
 					feed.drift = Math.max(
 						feed.drift,
 						circularDistance(phase, feed.first, period),
 					);
+				}
+				if (read.failure !== null) feed.failed += 1;
+				if (feed.starts.length < GAME_READ_DETAIL_MAX_READS_PER_FEED) {
+					feed.starts.push(read.startedAtMs);
+					feed.offsets.push(phase);
+				} else {
+					lane.dropped += 1;
 				}
 			} catch {
 				// Observability must never break a read.
@@ -193,6 +230,19 @@ export function createGameReadStats(opts: {
 						...[...lane.feeds.values()].map((f) => f.drift),
 					),
 					max_duration_ms: lane.maxDuration,
+					feed_reads: [...lane.feeds.entries()]
+						.slice(0, GAME_READ_DETAIL_MAX_FEEDS)
+						.map(([conditionId, f]) => ({
+							condition_id: conditionId,
+							starts_ms: [...f.starts],
+							offsets_ms: [...f.offsets],
+							failed: f.failed,
+						})),
+					feed_reads_dropped:
+						lane.dropped +
+						[...lane.feeds.values()]
+							.slice(GAME_READ_DETAIL_MAX_FEEDS)
+							.reduce((n, f) => n + f.starts.length, 0),
 				});
 			}
 			lanes = new Map();

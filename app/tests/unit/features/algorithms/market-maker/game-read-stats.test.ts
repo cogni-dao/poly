@@ -16,6 +16,8 @@ import {
 import {
 	classifyGameReadFailure,
 	createGameReadStats,
+	GAME_READ_DETAIL_MAX_FEEDS,
+	GAME_READ_DETAIL_MAX_READS_PER_FEED,
 	type GameReadRecord,
 } from "@/features/algorithms/market-maker/runtime/lane/game-read-stats";
 
@@ -164,20 +166,55 @@ describe("createGameReadStats", () => {
 		expect(stats.flush(T0 + 120_000)).toHaveLength(0);
 	});
 
-	it("holds only counts: no condition id or text appears in a summary", () => {
+	it("lists each polled feed's start times and offsets, capped, and carries no error text", () => {
 		const stats = createGameReadStats({
 			periodMs: 10_000,
 			windowStartedAtMs: T0,
 		});
-		stats.record(read({ conditionId: "0xSECRETCONDITION", failure: "other" }));
-		expect(JSON.stringify(stats.flush(T0 + 60_000))).not.toContain(
-			"SECRETCONDITION",
+		for (let k = 0; k < GAME_READ_DETAIL_MAX_READS_PER_FEED + 3; k++) {
+			stats.record(
+				read({
+					conditionId: "0xfeed",
+					startedAtMs: T0 + 3_210 + k * 10_000,
+					failure: k === 0 ? "timeout" : null,
+				}),
+			);
+		}
+		stats.record(
+			read({ conditionId: "0xinit", kind: "initial", startedAtMs: T0 + 500 }),
 		);
+		const l = stats.flush(T0 + 200_000)[0];
+		expect(l?.feed_reads).toHaveLength(1);
+		const f = l?.feed_reads[0];
+		expect(f?.condition_id).toBe("0xfeed");
+		expect(f?.starts_ms).toHaveLength(GAME_READ_DETAIL_MAX_READS_PER_FEED);
+		expect(f?.starts_ms[0]).toBe(T0 + 3_210);
+		expect(f?.offsets_ms.every((o) => o === 3_210)).toBe(true);
+		expect(f?.failed).toBe(1);
+		expect(l?.feed_reads_dropped).toBe(3);
+		expect(JSON.stringify(l)).not.toContain("aborted");
+	});
+
+	it("lists at most the feed cap per lane and counts what it cut", () => {
+		const stats = createGameReadStats({
+			periodMs: 10_000,
+			windowStartedAtMs: T0,
+		});
+		for (let i = 0; i < GAME_READ_DETAIL_MAX_FEEDS + 5; i++) {
+			stats.record(read({ conditionId: `0x${i}`, startedAtMs: T0 + i }));
+		}
+		const l = stats.flush(T0 + 60_000)[0];
+		expect(l?.feeds).toBe(GAME_READ_DETAIL_MAX_FEEDS + 5);
+		expect(l?.feed_reads).toHaveLength(GAME_READ_DETAIL_MAX_FEEDS);
+		expect(l?.feed_reads_dropped).toBe(5);
 	});
 });
 
 describe("facts feed records its per-game reads", () => {
-	function feedWith(readGame: () => Promise<null>) {
+	function feedWith(
+		readGame: () => Promise<null>,
+		recorder?: { record: (r: GameReadRecord) => void },
+	) {
 		const records: GameReadRecord[] = [];
 		const assignment = marketMakerAssignment(
 			{
@@ -213,7 +250,7 @@ describe("facts feed records its per-game reads", () => {
 			readGame,
 			wallNow: () => T0 + 1_234,
 			logger: silent as never,
-			gameReadStats: { record: (r) => records.push(r) },
+			gameReadStats: recorder ?? { record: (r) => records.push(r) },
 			setTimeout: ((fn: () => void, ms: number) => {
 				timers.push({ fn, ms });
 				return { fn };
@@ -252,5 +289,21 @@ describe("facts feed records its per-game reads", () => {
 		await h.feed.refresh();
 		expect(h.records[0]).toMatchObject({ kind: "initial", failure: "timeout" });
 		expect(h.feed.gameObservation?.()?.market).toBeNull();
+	});
+
+	it("a throwing recorder changes neither a good read nor the failure handling", async () => {
+		const boom = {
+			record: () => {
+				throw new Error("recorder down");
+			},
+		};
+		const good = feedWith(async () => null, boom);
+		await expect(good.feed.refresh()).resolves.toBeUndefined();
+		expect(good.feed.gameObservation?.()?.observedAtMs).toBe(T0 + 1_234);
+		const bad = feedWith(async () => {
+			throw new Error("This operation was aborted");
+		}, boom);
+		await expect(bad.feed.refresh()).resolves.toBeUndefined();
+		expect(bad.feed.gameObservation?.()?.market).toBeNull();
 	});
 });
