@@ -83,10 +83,13 @@ import type {
 } from "@/features/trading";
 import type { MakerEntry } from "@/ports";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import type {
+	MarketMakerEntryConfig,
+	MarketMakerEntryPhase,
+} from "../../entry-config";
 import {
 	MARKET_MAKER_NOT_STARTED_PERIODS,
 	MARKET_MAKER_STALE_AFTER_MS,
-	type MarketMakerConfig,
 	type MarketMakerGameLifecyclePhase,
 	tickScale,
 	toTicks,
@@ -146,7 +149,7 @@ export interface ResolvedMarketMakerLane {
 	/** The venue the account must resolve to; the boot refuses a mismatch. */
 	readonly venue: "paper" | "live";
 	readonly market: MarketMakerMarketSelector;
-	readonly config: MarketMakerConfig;
+	readonly config: MarketMakerEntryConfig;
 	/**
 	 * Slate size: concurrent quote sessions, one market each. Unset means
 	 * `MARKET_MAKER_SLATE_DEFAULT_MARKETS`; clamped to
@@ -693,6 +696,8 @@ export function evaluateCandidateObservation(input: {
 	readonly previousReadMs: number | null;
 	readonly gameGapLimitMs: number;
 	readonly factsFailure: ReadinessFailure | null;
+	/** `live`: a never-armed candidate may enter a game already in play (task.1791071225). */
+	readonly entryPhase?: MarketMakerEntryPhase | undefined;
 }): CandidateObservationDecision {
 	const period = normalizedPeriod(input.market?.state?.period);
 	const condition = classifyObservationCondition({
@@ -759,7 +764,9 @@ export function evaluateCandidateObservation(input: {
 		};
 	}
 
-	if (!input.candidate.ready) {
+	// ABSENT_IS_OLD: without `entryPhase: "live"` a never-armed candidate drops.
+	const neverArmedLive = input.entryPhase === "live" && !input.candidate.ready;
+	if (!input.candidate.ready && !neverArmedLive) {
 		return { lifecycle: "dropped", reason: "not_live_at_start" };
 	}
 
@@ -785,6 +792,10 @@ export function evaluateCandidateObservation(input: {
 		})
 	) {
 		return { lifecycle: "ready_to_enter", ...nextStartField };
+	}
+
+	if (neverArmedLive) {
+		return { lifecycle: "dropped", reason: "not_live_at_start" };
 	}
 
 	if (
@@ -1540,6 +1551,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				candidate.facts,
 				restoring || recheck ? now() : read.observedAtMs,
 			),
+			entryPhase: deps.lane.config.entryPhase,
 		});
 		if (
 			decision.lifecycle !== "dropped" &&
@@ -1638,6 +1650,39 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		observedAtMs: number,
 		activeGame: MarketMakerGameMarket | null | undefined,
 	) {
+		// task.1791071225 — a live-phase candidate waits instead of burning: the
+		// first scan after a config write sits before the switch is On, and a
+		// consumed candidate stays spent for hours. No spend, no revoke, no discard.
+		let precapturedControl: (() => boolean) | null | undefined;
+		if (deps.lane.config.entryPhase === "live") {
+			const waiting = !executionEnabled
+				? "control_off"
+				: !riskClear
+					? "risk_unavailable"
+					: journal && deps.entryJournal?.revision() === undefined
+						? "journal_revision_unavailable"
+						: null;
+			precapturedControl =
+				waiting === null ? (deps.captureExecution?.() ?? null) : null;
+			const reason =
+				waiting ?? (precapturedControl ? null : "control_unavailable");
+			if (reason !== null) {
+				if (!throttled(skippedAtMs, `live_wait:${conditionId}`)) {
+					log.info(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "entry_live_waiting",
+							condition_id: conditionId,
+							event_id: candidate.eventId,
+							reason,
+							observed_at_ms: observedAtMs,
+						},
+						"maker live entry waiting for the switch and risk",
+					);
+				}
+				return;
+			}
+		}
 		candidate.ready = false;
 		if (spent.size >= MAX_SPENT || now() <= retentionOverflowUntil) {
 			retentionOverflowUntil = Math.max(
@@ -1659,7 +1704,48 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				deps.lane.config.firstEntryWindowMs -
 				Math.max(0, now() - observedAtMs);
 		const control =
-			executionEnabled && riskClear ? deps.captureExecution?.() : null;
+			precapturedControl !== undefined
+				? precapturedControl
+				: executionEnabled && riskClear
+					? deps.captureExecution?.()
+					: null;
+		// A never-armed live-phase entry has no pregame witness: the lane builds
+		// the one `arm()` would, at the admitting read, in memory only (no `armed`
+		// journal write; the journal keeps one pending value per condition).
+		const liveRevision =
+			deps.lane.config.entryPhase === "live" && journal
+				? deps.entryJournal?.revision()
+				: undefined;
+		if (liveRevision !== undefined && control && !witnesses.has(conditionId)) {
+			witnesses.set(conditionId, {
+				conditionId,
+				revision: liveRevision,
+				eventId: candidate.eventId,
+				eventSlug: candidate.eventSlug,
+				sport: candidate.sport,
+				requiresLivePeriod: candidate.requiresLivePeriod,
+				startMs: candidate.startMs,
+				endMs: candidate.endMs,
+				tokens: candidate.assignment.tokens,
+				armedAtMs: observedAtMs,
+				enteredAtMs: null,
+				phase: "armed",
+				expiresAtMs:
+					Math.max(candidate.startMs, candidate.endMs) + LIVE_LOOKBACK_MS,
+			});
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "entry_live_first_read",
+					condition_id: conditionId,
+					event_id: candidate.eventId,
+					event_slug: candidate.eventSlug,
+					sport: candidate.sport,
+					observed_at_ms: observedAtMs,
+				},
+				"maker live entry admitted without a pregame witness",
+			);
+		}
 		const witness = witnesses.get(conditionId);
 		const witnessHolds =
 			!journal ||
@@ -2070,6 +2156,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			return;
 		}
 		const byId = new Map(markets.map((m) => [m.conditionId, m]));
+		// task.1791071225 — `live` also admits games already in play (ranked_universe only).
+		const liveEntry =
+			deps.lane.config.entryPhase === "live" &&
+			selector.kind === "ranked_universe";
 		const eligible = markets.filter((m) => {
 			const start = Date.parse(m.state?.startedAt ?? "");
 			const period = normalizedPeriod(m.state?.period);
@@ -2088,6 +2178,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				start <= time + deps.lane.config.lookaheadMs &&
 				(start > time ||
 					preStartPastScheduled ||
+					(liveEntry && start >= time - LIVE_LOOKBACK_MS) ||
 					(prepared.get(m.conditionId)?.ready === true &&
 						start >= time - LIVE_LOOKBACK_MS)) &&
 				!spent.has(m.conditionId)
@@ -2100,7 +2191,46 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				startMsById.set(m.conditionId, start);
 			}
 		}
-		const universe = buildMarketMakerUniverse(eligible, time, {
+		// A started, never-armed game the lane may enter live goes ONLY to the live
+		// ranker (volume floor, elapsed bound, real start); everything else ranks
+		// at pre_start exactly as before. The adapter's own entry test filters
+		// states the evaluator would drop (soccer HT/2H), so they are not churned.
+		const isLiveEntryCandidate = (m: MarketMakerGameMarket) => {
+			if (!liveEntry) return false;
+			const start = Date.parse(m.state?.startedAt ?? "");
+			const period = normalizedPeriod(m.state?.period);
+			return (
+				start <= time &&
+				prepared.get(m.conditionId)?.ready !== true &&
+				!isWithinDelayedPreStartWindow({
+					period,
+					ended: m.state?.ended,
+					nowMs: time,
+					startMs: start,
+				})
+			);
+		};
+		const liveCandidates = eligible.filter(
+			(m) =>
+				isLiveEntryCandidate(m) &&
+				isEntryTransitionLive({
+					requiresLivePeriod: m.requiresLivePeriod === true,
+					lifecyclePhase: m.lifecyclePhase,
+					openingLive: m.openingLive,
+					period: normalizedPeriod(m.state?.period),
+					ended: m.state?.ended,
+					observedAtMs: time,
+					startMs: Date.parse(m.state?.startedAt ?? ""),
+				}),
+		);
+		const liveCandidateIds = new Set(liveCandidates.map((m) => m.conditionId));
+		const preStartEligible = liveEntry
+			? eligible.filter(
+					(m) =>
+						!liveCandidateIds.has(m.conditionId) && !isLiveEntryCandidate(m),
+				)
+			: eligible;
+		const universe = buildMarketMakerUniverse(preStartEligible, time, {
 			admissionStage: "pre_start",
 		});
 		const inputs = universe.eligible.map((m) => ({
@@ -2116,7 +2246,27 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			held: [],
 			admissionStage: "pre_start",
 		});
-		for (const entry of rankedResult.ranked) {
+		const liveRanked = liveEntry
+			? rankMarketsAtVersion(rankerVersion, {
+					markets: buildMarketMakerUniverse(liveCandidates, time, {
+						admissionStage: "live",
+					}).eligible,
+					nowMs: time,
+					liveSlots: deps.lane.config.observationSlots,
+					paperSlots: 0,
+					held: [],
+					admissionStage: "live",
+				}).ranked
+			: [];
+		// One composite order: live ranks first, pre_start ranks offset after them.
+		const compositeRanked = [
+			...liveRanked,
+			...rankedResult.ranked.map((entry) => ({
+				...entry,
+				rank: entry.rank + liveRanked.length,
+			})),
+		];
+		for (const entry of compositeRanked) {
 			rankedUniverseMeta.set(entry.conditionId, {
 				rank: entry.rank,
 				score: entry.score,
@@ -2126,7 +2276,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				marketType: entry.marketType,
 			});
 		}
-		const qualityOrder = rankedResult.ranked.map((m) => m.conditionId);
+		const qualityOrder = compositeRanked.map((m) => m.conditionId);
 		const qualityIndex = new Map(
 			qualityOrder.map((conditionId, index) => [conditionId, index]),
 		);
@@ -2198,6 +2348,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const period = normalizedPeriod(market.state.period);
 			if (
 				startMs <= time &&
+				!(liveEntry && startMs >= time - LIVE_LOOKBACK_MS) &&
 				!isWithinDelayedPreStartWindow({
 					period,
 					ended: market.state.ended,
