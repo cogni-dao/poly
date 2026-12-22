@@ -2280,6 +2280,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				: read.markets;
 			const typeDropped = countDroppedMarketTypes(rankerVersion, sportScoped);
 			const scopedMarkets = filterMarketTypes(rankerVersion, sportScoped);
+			const rankStartMs = monotonicNow();
 			const universe = buildMarketMakerUniverse(scopedMarkets, nowMs);
 			const result = rankMarketsAtVersion(rankerVersion, {
 				markets: universe.eligible,
@@ -2288,6 +2289,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				paperSlots: market.paperSlots,
 				held: [...sessions.keys()].map((conditionId) => ({ conditionId })),
 			});
+			const rankMs = monotonicNow() - rankStartMs;
 			const complete =
 				deps.listUniverse !== undefined &&
 				Object.keys(read.truncatedByType).length === 0;
@@ -2308,6 +2310,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				planned,
 				paperSlots: market.paperSlots,
 				read,
+				rankMs,
 				// Rows the version's market types dropped, by type; unset without a set.
 				...(typeDropped === undefined ? {} : { typeFiltered: typeDropped }),
 			});
@@ -2434,6 +2437,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						!liveCandidateIds.has(m.conditionId) && !isLiveEntryCandidate(m),
 				)
 			: eligible;
+		const scanRankStartMs = monotonicNow();
 		const universe = buildMarketMakerUniverse(preStartEligible, time, {
 			admissionStage: "pre_start",
 		});
@@ -2499,6 +2503,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					(qualityIndex.get(b) ?? Number.POSITIVE_INFINITY)
 			);
 		});
+		const scanRankMs = monotonicNow() - scanRankStartMs;
 		const specialized = eligible.map((m) => ({
 			...m,
 			lifecyclePhase: "live" as const,
@@ -2672,6 +2677,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							];
 				}),
 				candidates: markets.length,
+				// bug.5283: this scan's universe build + ranking + ordering, in ms.
+				rank_ms: Math.round(scanRankMs * 10) / 10,
 				eligible: ranked.length,
 				prepared: prepared.size,
 				execution_enabled: executionEnabled,
@@ -2706,6 +2713,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				readonly truncatedByType: Readonly<Record<string, number>>;
 				readonly pageCapRows: number | null;
 			};
+			/** bug.5283: synchronous time of the universe build plus the ranking, in ms. */
+			readonly rankMs: number;
 			/** task.1791071235: rows dropped by the version's market types, by type. */
 			readonly typeFiltered?: Readonly<Record<string, number>>;
 		},
@@ -2727,6 +2736,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				x: maxMarkets,
 				y: paperSlots,
 				universe_size: universe.eligible.length + universe.excluded.length,
+				// bug.5283: the ranking pass's own time (universe build + rank, not the read).
+				rank_ms: Math.round(slate.rankMs * 10) / 10,
 				...(slate.typeFiltered === undefined
 					? {}
 					: {
