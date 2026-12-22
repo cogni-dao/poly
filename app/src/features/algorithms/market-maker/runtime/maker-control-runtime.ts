@@ -80,8 +80,6 @@ export type MakerObserverHandle = {
 	 * the lane restored; absent, a failed enable falls back to disable().
 	 */
 	abortEnable?(): Promise<void>;
-	/** bug.5268: stop for a stale control read; active records stay unspent. */
-	suspend?(): Promise<void>;
 	stop(mode?: "handover"): Promise<void>;
 	recovery?: {
 		revision: number;
@@ -348,7 +346,7 @@ export function startMakerControlRuntime(deps: {
 	const fence = createMakerControlFence();
 	const stops = new Map<
 		string,
-		{ revision: number; stop: (reason?: "stale") => Promise<void> }
+		{ revision: number; stop: () => Promise<void> }
 	>();
 	const observers = new Map<
 		string,
@@ -613,8 +611,6 @@ export function startMakerControlRuntime(deps: {
 			state: { revision: number; at: number; pending: boolean };
 		}
 	>();
-	/** Heartbeat writes not yet settled, by start time (monotonic ms). */
-	const heartbeatWrites = new Set<{ at: number }>();
 	const flushHeartbeats = () => {
 		if (dueHeartbeats.size === 0) return;
 		const batch = [...dueHeartbeats.values()];
@@ -638,8 +634,6 @@ export function startMakerControlRuntime(deps: {
 			return;
 		}
 		const observedAt = new Date();
-		const inFlight = { at: performance.now() };
-		heartbeatWrites.add(inFlight);
 		// `Promise.resolve().then` so a synchronous throw from the store clears `pending` too.
 		void Promise.resolve()
 			.then(() =>
@@ -682,7 +676,6 @@ export function startMakerControlRuntime(deps: {
 					);
 			})
 			.finally(() => {
-				heartbeatWrites.delete(inFlight);
 				for (const { state } of current) state.pending = false;
 			});
 	};
@@ -804,14 +797,7 @@ export function startMakerControlRuntime(deps: {
 
 	const reportReenableBlocked = (account: string, revision: number) => {
 		const tornDownAt = staleTeardownAtMs.get(account);
-		// A lane held back after a stale teardown, or by an enable that failed or
-		// was aborted (a boot wait for this revision): both name what holds it.
-		const failedEnable = bootBackoff.get(account)?.revision === revision;
-		if (tornDownAt === undefined && !failedEnable) {
-			clearReenableBlocker(account);
-			return;
-		}
-		if (stops.has(account)) return;
+		if (tornDownAt === undefined || stops.has(account)) return;
 		const nowMs = performance.now();
 		// Every figure is for this revision only: an edit during the teardown
 		// starts them again.
@@ -836,33 +822,22 @@ export function startMakerControlRuntime(deps: {
 			retryInMs: Math.max(0, Math.round(retryAt - nowMs)),
 			sweep: verdict?.revision === revision ? verdict.verdict : null,
 		};
-		// How long the oldest heartbeat write has been unsettled: it has no
-		// deadline, so a write that never settles keeps its lanes' stamp frozen.
-		let oldestWrite: number | null = null;
-		for (const w of heartbeatWrites)
-			oldestWrite = Math.min(oldestWrite ?? w.at, w.at);
-		const writePendingMs =
-			oldestWrite === null ? null : Math.round(nowMs - oldestWrite);
 		// A change writes at once; an unchanged blocker repeats every minute.
 		const {
 			sweeping: _s,
 			sweepAttempts: _a,
 			retryInMs: _r,
 			...stable
-		} = { ...fields, writePending: writePendingMs !== null };
+		} = fields;
 		const signature = JSON.stringify(stable);
 		const last = reenableBlockedSig.get(account);
 		if (last?.sig === signature && nowMs - last.at < 60_000) return;
 		reenableBlockedSig.set(account, { sig: signature, at: nowMs });
 		const wallNow = Date.now();
 		reenableBlocker.set(account, {
-			tornDownAt:
-				tornDownAt === undefined
-					? null
-					: new Date(wallNow - (nowMs - tornDownAt)).toISOString(),
+			tornDownAt: new Date(wallNow - (nowMs - tornDownAt)).toISOString(),
 			checkedAt: new Date(wallNow).toISOString(),
 			...fields,
-			writePendingMs,
 		});
 		flushSlate(account);
 		deps.emit(
@@ -871,12 +846,10 @@ export function startMakerControlRuntime(deps: {
 				billing_account_id: account,
 				revision,
 				phase: "lane_reenable_blocked",
-				since_teardown_ms:
-					tornDownAt === undefined ? null : Math.round(nowMs - tornDownAt),
+				since_teardown_ms: Math.round(nowMs - tornDownAt),
 				...fields,
-				write_pending_ms: writePendingMs,
 			},
-			"maker lane not re-enabled after a stale control read or a failed enable",
+			"maker lane not re-enabled after a stale control read",
 		);
 	};
 
@@ -975,14 +948,8 @@ export function startMakerControlRuntime(deps: {
 			) {
 				stops.delete(account);
 				busy.add(account);
-				// bug.5268: a stale read is lost knowledge, not an Off, so its stop keeps
-				// the active games; Off, a revision or a policy change still end them.
-				const staleStop =
-					staleTeardownAtMs.has(account) &&
-					!revisionChanged &&
-					!observerPolicyChanged;
 				void running
-					.stop(staleStop ? "stale" : undefined)
+					.stop()
 					.catch(() => {
 						deps.emit(
 							{
@@ -1118,12 +1085,7 @@ export function startMakerControlRuntime(deps: {
 					? existingObserver
 						? existingObserver.handle
 								.enable()
-								.then(
-									() => (reason?: "stale") =>
-										reason === "stale" && existingObserver.handle.suspend
-											? existingObserver.handle.suspend()
-											: existingObserver.handle.disable(),
-								)
+								.then(() => () => existingObserver.handle.disable())
 						: Promise.resolve(undefined)
 					: boot
 						? boot(row)
@@ -1145,7 +1107,6 @@ export function startMakerControlRuntime(deps: {
 							return;
 						}
 						bootBackoff.delete(account);
-						if (!staleTeardownAtMs.has(account)) clearReenableBlocker(account);
 						if (
 							!active() ||
 							!fence.allows(account, row.revision) ||

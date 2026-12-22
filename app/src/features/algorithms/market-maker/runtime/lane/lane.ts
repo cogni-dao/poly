@@ -1229,12 +1229,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	 * (nothing is revoked or spent) and the next enable judges them again.
 	 */
 	abortEnable(): Promise<void>;
-	/**
-	 * bug.5268: a stale control read stops the lane without ending its games.
-	 * Resting orders are cancelled, active records stay unspent, and the lane
-	 * returns to the boot state so the next enable restores them.
-	 */
-	suspend(): Promise<void>;
 	stop(mode?: "handover"): Promise<void>;
 } {
 	const now = deps.now ?? Date.now;
@@ -3011,14 +3005,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		return flight.read;
 	}
 
-	/** The existing bound on restore()'s waits; suspend() waits for a running tick no longer. */
-	const RECOVERY_WAIT_MS = 15_000;
-	// bug.5268: suspend() waits for a tick already running, and bumps the epoch so
-	// that tick does not reschedule itself into the next enable's loop.
-	let tickEpoch = 0;
-	let suspendRestoring = false;
-	const tickRuns = new Set<Promise<void>>();
-
 	/** One interval: finals first, then free slots. Always reschedules while live. */
 	async function tick(initialRiskRead = false): Promise<void> {
 		timer = null;
@@ -3026,12 +3012,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			clearDeferred("lane_not_live");
 			return;
 		}
-		const epoch = tickEpoch;
-		let release = () => {};
-		const done = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		tickRuns.add(done);
 		try {
 			journal?.retry(now());
 			const over: string[] = [];
@@ -3093,12 +3073,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				"market-maker lane tick failed; retrying next interval",
 			);
 		} finally {
-			tickRuns.delete(done);
-			release();
-			// A suspended lane is in the boot state: its next enable starts the
-			// loop, and a tick that began before the suspension never reschedules.
-			if (live() && !restoring && epoch === tickEpoch)
-				timer = schedule(() => void tick(), tickEveryMs);
+			if (live()) timer = schedule(() => void tick(), tickEveryMs);
 		}
 	}
 
@@ -3107,7 +3082,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	// bug.5231: bounds only restore()'s own waits. Adoption is judged on fresh
 	// facts in verified(), never on boot age: enable lands after the account
 	// recovery sweep, which can outlast this bound under load.
-	let recoveryDeadline = monotonicNow() + RECOVERY_WAIT_MS;
+	const recoveryDeadline = monotonicNow() + 15_000;
 	let restoring = Boolean(deps.restoreEntries?.length);
 	function verified(
 		id: string,
@@ -3389,19 +3364,14 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			"maker boot checked persisted entries",
 		);
 	}
-	let recoveryReady = restoring
+	const recoveryReady = restoring
 		? restore(deps.restoreEntries ?? [])
 		: Promise.resolve();
 	if (!restoring) void tick();
 	let stopping: Promise<void> | null = null;
 	return {
-		get recoveryReady() {
-			return recoveryReady;
-		},
-		// bug.5268: while a suspension's restore is still reading, the account
-		// sweep sees the kept records as they are. Judging them now would decline
-		// (and spend) active games before their first game read has landed.
-		recoveryMarkets: () => (suspendRestoring ? staged : recoveryMarkets()),
+		recoveryReady,
+		recoveryMarkets,
 		async setExecution(enabled: boolean) {
 			executionEnabled = enabled;
 			riskEpoch++;
@@ -3480,85 +3450,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					finishing.delete(settled);
 				}
 			}
-		},
-		async suspend() {
-			if (restoring || stopped) return this.abortEnable();
-			// bug.5268: the control read went stale, which is lost knowledge, not an
-			// Off. Orders are cancelled as for any stop; nothing is written to the
-			// journal, so every active record stays unspent for the next enable.
-			executionEnabled = false;
-			riskEpoch++;
-			riskClear = false;
-			guard?.invalidate();
-			restoring = true;
-			tickEpoch++;
-			if (timer) {
-				cancel(timer);
-				timer = null;
-			}
-			// Taken before any wait: a tick still running may discard witnesses.
-			const entries = [...witnesses.values()].filter(
-				(e) => e.phase === "active" || e.phase === "armed",
-			);
-			const stopAll = () => {
-				const running = [...sessions.values()];
-				sessions.clear();
-				activeMarketsById.clear();
-				activeStartMsById.clear();
-				return running.map((session) => stopSession(session));
-			};
-			const stops = stopAll();
-			const settled = Promise.allSettled(stops).then(() => {});
-			finishing.add(settled);
-			log.info(
-				{
-					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-					phase: "lane_suspended",
-					build_sha: deps.entryJournal?.buildSha,
-					kept: entries.map((e) => e.conditionId),
-					running: stops.length,
-				},
-				"maker lane suspended by a stale control read; active records kept for the next enable",
-			);
-			let failed: PromiseSettledResult<void> | undefined;
-			try {
-				// A tick already running finishes first, within the restore bound, so
-				// it cannot discard the records restored below.
-				let bound: ReturnType<typeof globalThis.setTimeout> | undefined;
-				await Promise.race([
-					Promise.allSettled([...tickRuns]),
-					new Promise((resolve) => {
-						bound = globalThis.setTimeout(resolve, RECOVERY_WAIT_MS);
-					}),
-				]).finally(() => globalThis.clearTimeout(bound));
-				stops.push(...stopAll());
-				const results = await Promise.allSettled(stops);
-				failed = results.find((result) => result.status === "rejected");
-			} finally {
-				finishing.delete(settled);
-				for (const c of [...prepared.values(), ...deferred.values()]) {
-					c.unsubscribe();
-					c.facts.stop();
-				}
-				prepared.clear();
-				deferred.clear();
-				witnesses.clear();
-				staged.clear();
-				emitSlateSnapshot(now());
-				// The records are kept even when a cancel failed; the next enable
-				// restores them and the retry sweep applies the boot rule.
-				recoveryDeadline = monotonicNow() + RECOVERY_WAIT_MS;
-				if (live()) {
-					suspendRestoring = true;
-					recoveryReady = restore(entries).finally(() => {
-						suspendRestoring = false;
-					});
-				}
-				// Not awaited: the next enable awaits it, and a hung read must not
-				// hold the account's stop slot.
-				recoveryReady.catch(() => {});
-			}
-			if (failed?.status === "rejected") throw failed.reason;
 		},
 		async abortEnable() {
 			// A restoring lane keeps every staged and prepared record: nothing is
