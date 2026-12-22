@@ -300,13 +300,28 @@ class LiveFeed:
                 self.actor.unsubscribe_instrument(iid)
 
     def health(self) -> dict[str, Any]:
-        down = max((time.monotonic() - t for t in self._down_since.values()), default=0.0)
+        """`down_seconds` covers only WebSocket clients that carry at least one
+        account-held token: a down connection that carries only record-only
+        slate tokens never makes `/readyz` fail."""
+        now = time.monotonic()
+        down = max((now - t for c, t in self._down_since.items() if self._carries_account_token(c)), default=0.0)
         return {
             "running": self._running(),
             "connected": not self._down_since,
             "down_seconds": round(down, 3),
             "subscribed": len(self._subscribed),
         }
+
+    def _carries_account_token(self, client_id: int) -> bool:
+        holds = getattr(self.venue, "account_holds_iid", None)
+        ws = self.client._ws_client if self.client is not None else None
+        if holds is None or ws is None:
+            return True
+        for token in ws._client_subscriptions.get(client_id, []):
+            iid = self._subscribed.get(token)
+            if iid is not None and holds(iid):
+                return True
+        return False
 
     # ── WebSocket-layer signals ─────────────────────────────────────────────
 
