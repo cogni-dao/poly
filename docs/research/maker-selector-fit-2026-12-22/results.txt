@@ -1,0 +1,7 @@
+markets 551 FIT 342 TEST 209
+DROPPED LEVELS (FIT): [('f2', 'totals', 70, -0.689, -1.98), ('f3', '0-30', 124, -0.455, -1.36), ('f4', '0.30-0.70', 202, -0.387, -1.61), ('f4', '>0.70', 84, -0.284, -1.14), ('f5', '6-12', 41, -0.719, -1.51)]
+TEST all n 209 mean -0.251 total -52.55
+TEST kept n 10 mean 1.405 t 0.86 total 14.05
+TEST dropped n 199 mean -0.335 t -1.09 total -66.60  share dropped 95.2%
+kept-dropped diff 1.740 Welch t 1.05
+VERDICT: n too small
