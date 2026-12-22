@@ -415,9 +415,11 @@ def create_app(feed: Any = None, market_source: Any = None, recorder: Optional[R
             yield
         finally:
             venue.stop()
-            await the_feed.stop()
-            await the_recorder.stop()  # one last flush
-            app.state.venue = None
+            try:
+                await the_feed.stop()
+            finally:
+                await the_recorder.stop()  # one last flush, even if the feed stop raised
+                app.state.venue = None
 
     app = FastAPI(title="poly-paper-sidecar", version="2.0.0", lifespan=lifespan)
     app.state.venue = None

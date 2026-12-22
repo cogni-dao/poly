@@ -583,7 +583,11 @@ class Venue:
     ) -> None:
         self.feed = feed
         self.recorder = recorder or Recorder.disabled()
-        self.recorder.attach(clock=feed.now_ns, on_release=self.recorder_released)
+        self.recorder.attach(
+            clock=feed.now_ns,
+            on_release=self.recorder_released,
+            account_held=lambda cid: cid in self.subscribed,
+        )
         self.market_source = market_source
         self.boot_id = boot_id
         self.queue_position = queue_position
@@ -654,7 +658,7 @@ class Venue:
         market.last_used_ns = time.time_ns()
         cid = market.condition_id
         fresh = not self._feed_held(cid)
-        self.recorder.touch(market)
+        self.recorder.touch(market, feed_live=not fresh)
         if cid not in self.subscribed:
             if fresh:
                 self.feed.subscribe(list(market.iids))

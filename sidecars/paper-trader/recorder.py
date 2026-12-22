@@ -29,7 +29,7 @@ Invariants (hub atom `hosted-market-tape`):
 - NO_IO_ON_FEED_THREAD: the feed thread only appends to memory.
 - GAP_IS_RECORDED: a dropped batch writes a `gap` marker.
 - BOUNDED: event cap AND byte cap on the buffer, a daily byte cap, and a
-  hold that ends when the market closes or after 6 h.
+  hold that ends when the market closes, or after 6 h with no account on it.
 
 Write path (finding from a live prototype, 2026-12-21): `asyncio.to_thread(
 catalog.write_data, batch)` hung forever once NautilusTrader's live
@@ -44,8 +44,10 @@ conversion: 22 ms for the 11,365-event NFL tape (about 2 ms per 1,000 rows).
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
+import threading
 import time
 import uuid
 from collections import deque
@@ -61,6 +63,8 @@ EVENT_RECORDER_FLUSHED = "adapter.paper_sidecar.recorder_flushed"
 EVENT_RECORDER_FLUSH_FAILED = "adapter.paper_sidecar.recorder_flush_failed"
 EVENT_RECORDER_OVERFLOW = "adapter.paper_sidecar.recorder_overflow"
 EVENT_RECORDER_CAP_REACHED = "adapter.paper_sidecar.recorder_cap_reached"
+EVENT_RECORDER_HOOK_FAILED = "adapter.paper_sidecar.recorder_hook_failed"
+EVENT_RECORDER_INIT_FAILED = "adapter.paper_sidecar.recorder_init_failed"
 
 # Measured on the real NFL tape: about 200 bytes an event in memory.
 BYTES_DATA_EVENT = 200
@@ -72,6 +76,7 @@ BYTES_FILL = 400
 TABLE_MARKERS = "feed_markers"
 TABLE_COMMANDS = "paper_commands"
 TABLE_FILLS = "paper_fills"
+_ROW_BYTES = {TABLE_MARKERS: BYTES_MARKER, TABLE_COMMANDS: BYTES_COMMAND, TABLE_FILLS: BYTES_FILL}
 
 MARKER_KINDS = (
     "subscribe",
@@ -223,12 +228,13 @@ class _Job:
     path: str
     table: Any
     events: int
+    rows: Optional[str] = None  # the row table's name; None for catalog data
     done: bool = False
     size: int = 0
 
 
 class _Batch:
-    __slots__ = ("data", "rows", "events", "bytes", "first_ns", "last_ns", "jobs", "inflight")
+    __slots__ = ("data", "rows", "events", "bytes", "first_ns", "last_ns", "jobs", "inflight", "iids")
 
     def __init__(self) -> None:
         self.data: dict[str, list[Any]] = {"deltas": [], "trades": [], "instruments": []}
@@ -239,6 +245,10 @@ class _Batch:
         self.last_ns = 0
         self.jobs: Optional[list[_Job]] = None
         self.inflight = False
+        self.iids: set[Any] = set()  # instruments whose data this batch holds
+
+    def row_count(self) -> int:
+        return sum(len(r) for r in self.rows.values())
 
     def touch(self, ts: int) -> None:
         if not self.first_ns or ts < self.first_ns:
@@ -254,9 +264,29 @@ class _Hold:
     first_touch: float
     last_poll: float
     instruments_recorded: bool = False
+    resumed: bool = False  # held again while the feed kept delivering: needs a snapshot
 
 
 ClosedProbe = Callable[[str], Awaitable[bool]]
+
+
+def _safe(default: Any = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """A recorder hook runs inside the feed and command paths. An error in it
+    must never skip `account.run` or fault an account: log the first of each
+    hook, count every one (`hook_errors` in `/recorder-v1`), return `default`."""
+
+    def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def wrapper(self: "Recorder", *args: Any, **kwargs: Any) -> Any:
+            try:
+                return fn(self, *args, **kwargs)
+            except Exception as exc:  # noqa: BLE001 - recording never breaks serving
+                self._hook_failed(fn.__name__, exc)
+                return default
+
+        return wrapper
+
+    return deco
 
 
 class Recorder:
@@ -303,13 +333,37 @@ class Recorder:
         self._executor: Optional[ThreadPoolExecutor] = None
         self._dropping = False
         self._stopped = False
+        self._hook_errors = 0
+        self._hook_logged: set[str] = set()
+        self._uploaded = 0  # bytes of every upload that completed, drained at each flush
+        self._uploaded_lock = threading.Lock()
+        self._account_held: Callable[[str], bool] = lambda _cid: False
         self._schemas: dict[str, Any] = {}
         self._catalog: Any = None
         self._fs: Any = None
         self._root = ""
         self._local = False
         if config is not None:
-            self._open_store(config)
+            try:
+                self._open_store(config)
+            except Exception as exc:  # noqa: BLE001 - a store init error must never abort boot
+                self.enabled = False
+                self.config = None
+                self.reason = f"store_init_failed:{type(exc).__name__}"
+                log.error(
+                    "market-tape store init failed, recorder off",
+                    extra={"event": EVENT_RECORDER_INIT_FAILED, "error": f"{type(exc).__name__}: {exc}"[:300]},
+                )
+
+    def _hook_failed(self, name: str, exc: Exception) -> None:
+        self._hook_errors += 1
+        if name not in self._hook_logged:
+            self._hook_logged.add(name)
+            log.error(
+                "recorder hook failed",
+                extra={"event": EVENT_RECORDER_HOOK_FAILED, "hook": name, "error": f"{type(exc).__name__}: {exc}"[:300]},
+                exc_info=True,
+            )
 
     @classmethod
     def disabled(cls, reason: str = "disabled") -> "Recorder":
@@ -324,8 +378,15 @@ class Recorder:
         env: str,
         closed_probe: Optional[ClosedProbe] = None,
     ) -> "Recorder":
-        config, reason = config_from_environ(environ, boot_id=boot_id, env=env)
-        return cls(config, reason=reason, closed_probe=closed_probe)
+        try:
+            config, reason = config_from_environ(environ, boot_id=boot_id, env=env)
+            return cls(config, reason=reason, closed_probe=closed_probe)
+        except Exception as exc:  # noqa: BLE001 - never abort boot
+            log.error(
+                "market-tape settings unusable, recorder off",
+                extra={"event": EVENT_RECORDER_INIT_FAILED, "error": f"{type(exc).__name__}: {exc}"[:300]},
+            )
+            return cls(None, reason=f"settings_failed:{type(exc).__name__}")
 
     def _open_store(self, config: RecorderConfig) -> None:
         from nautilus_trader.persistence.catalog import ParquetDataCatalog
@@ -344,31 +405,47 @@ class Recorder:
 
     # ── binding ─────────────────────────────────────────────────────────────
 
-    def attach(self, *, clock: Callable[[], int], on_release: Callable[[str], None]) -> None:
+    def attach(
+        self,
+        *,
+        clock: Callable[[], int],
+        on_release: Callable[[str], None],
+        account_held: Optional[Callable[[str], bool]] = None,
+    ) -> None:
         """The venue hands over the feed clock (so replay and live share one
-        time base) and the callback that frees a released market."""
+        time base), the callback that frees a released market and the test
+        for a market an account still holds."""
         self._clock = clock
         self._on_release = on_release
+        if account_held is not None:
+            self._account_held = account_held
 
     # ── hooks: raw feed events (loop thread, append only) ───────────────────
 
+    @_safe(False)
     def accepts(self, iid: Any) -> bool:
         return self.enabled and iid in self._held_iids
 
+    @_safe()
     def deltas(self, deltas: Any) -> None:
         if not self.accepts(deltas.instrument_id):
             return
         items = deltas.deltas
-        self._add_data("deltas", items, len(items) * BYTES_DATA_EVENT, items[-1].ts_init if items else 0)
+        self._add_data(
+            "deltas", items, len(items) * BYTES_DATA_EVENT, items[-1].ts_init if items else 0, deltas.instrument_id
+        )
 
+    @_safe()
     def trade(self, tick: Any) -> None:
         if self.accepts(tick.instrument_id):
-            self._add_data("trades", [tick], BYTES_DATA_EVENT, tick.ts_init)
+            self._add_data("trades", [tick], BYTES_DATA_EVENT, tick.ts_init, tick.instrument_id)
 
+    @_safe()
     def instrument(self, instrument: Any) -> None:
         if self.accepts(instrument.id):
-            self._add_data("instruments", [instrument], BYTES_INSTRUMENT, instrument.ts_init)
+            self._add_data("instruments", [instrument], BYTES_INSTRUMENT, instrument.ts_init, instrument.id)
 
+    @_safe()
     def marker(
         self,
         kind: str,
@@ -395,11 +472,13 @@ class Recorder:
         }
         self._add_row(TABLE_MARKERS, row, BYTES_MARKER, ts)
 
+    @_safe((0, 0))
     def stamp(self) -> tuple[int, int]:
         """`(seq, ts_ns)` for a command about to be applied. Taken before the
         engine runs, so the command orders before the fills it causes."""
         return (self._next_seq() if self.enabled else 0), self._clock()
 
+    @_safe()
     def command(
         self,
         *,
@@ -450,6 +529,7 @@ class Recorder:
         }
         self._add_row(TABLE_COMMANDS, row, BYTES_COMMAND, received_ns)
 
+    @_safe()
     def fill(self, account_hash: str, order: Any, event: Any) -> None:
         if not self.enabled:
             return
@@ -471,20 +551,26 @@ class Recorder:
 
     # ── which markets stay recorded ─────────────────────────────────────────
 
+    @_safe(False)
     def holds(self, condition_id: str) -> bool:
         return condition_id in self._holds
 
     def held_conditions(self) -> set[str]:
         return set(self._holds)
 
+    @_safe(0)
     def recorder_only_tokens(self, account_conditions: Any) -> int:
         """Tokens only the recorder holds, so `/readyz` can leave them out."""
         return sum(len(h.iids) for c, h in self._holds.items() if c not in account_conditions)
 
-    def touch(self, market: Any) -> bool:
+    @_safe(False)
+    def touch(self, market: Any, *, feed_live: bool = False) -> bool:
         """An account touched this market: hold it from first touch until the
-        CLOB reports it closed or 6 h pass. False when recording is off or the
-        daily cap is spent (no new market is added)."""
+        CLOB reports it closed, or 6 h pass with no account on it. False when
+        recording is off or the daily cap is spent (no new market is added).
+        `feed_live` says the shared stream already delivers the market, so
+        the events between the last hold and now were not recorded: write a
+        gap marker per token and a book snapshot (`record_instruments`)."""
         if not self.enabled or self._stopped:
             return False
         cid = market.condition_id
@@ -493,15 +579,32 @@ class Recorder:
         if self._cap_reached():
             return False
         now = self._wall()
-        self._holds[cid] = _Hold(cid, tuple(market.iids), now, now)
+        hold = _Hold(cid, tuple(market.iids), now, now)
+        self._holds[cid] = hold
         self._held_iids.update(market.iids)
+        if feed_live:
+            hold.resumed = True
+            for token, iid in zip(market.token_ids, market.iids):
+                self.marker("gap", iid=iid, token_id=token, condition_id=cid, cause="record_resumed")
         return True
 
+    @_safe()
     def record_instruments(self, market: Any, feed: Any) -> None:
         """First touch: the instruments (tick size, fee schedule) as they
         stand now. Later updates arrive through `instrument()`."""
         hold = self._holds.get(market.condition_id)
-        if hold is None or hold.instruments_recorded:
+        if hold is None:
+            return
+        if hold.resumed:
+            # Resumed recording: the book as it stands is the new start. One
+            # CLEAR + snapshot batch, the same shape an engine reseeds from.
+            hold.resumed = False
+            ts = feed.now_ns()
+            for iid in market.iids:
+                book = feed.book(iid)
+                if book is not None:
+                    self.deltas(book.to_deltas_c(ts, ts))
+        if hold.instruments_recorded:
             return
         hold.instruments_recorded = True
         for iid in market.iids:
@@ -509,6 +612,7 @@ class Recorder:
             if inst is not None:
                 self.instrument(inst)
 
+    @_safe()
     def release(self, condition_id: str, reason: str) -> None:
         hold = self._holds.pop(condition_id, None)
         if hold is None:
@@ -519,14 +623,16 @@ class Recorder:
             self._on_release(condition_id)
 
     async def sweep(self) -> None:
-        """Release held markets: 6 h after first touch, or when the CLOB
-        reports the market closed (polled at most every 5 minutes)."""
+        """Release held markets: when the CLOB reports the market closed
+        (polled at most every 5 minutes), or 6 h after first touch when no
+        account still holds it. A market an account quotes is never dropped
+        at 6 h, so the book an account trades on never goes unrecorded."""
         cfg = self.config
         if cfg is None:
             return
         for cid, hold in list(self._holds.items()):
             now = self._wall()
-            if now - hold.first_touch >= cfg.hold_seconds:
+            if now - hold.first_touch >= cfg.hold_seconds and not self._account_held(cid):
                 self.release(cid, "hold_expired")
             elif self._closed_probe is not None and now - hold.last_poll >= cfg.close_poll_seconds:
                 hold.last_poll = now
@@ -544,9 +650,11 @@ class Recorder:
         self._seq += 1
         return self._seq
 
-    def _add_data(self, key: str, items: list[Any], nbytes: int, ts: int) -> None:
+    def _add_data(self, key: str, items: list[Any], nbytes: int, ts: int, iid: Any = None) -> None:
         batch = self._open
         batch.data[key].extend(items)
+        if iid is not None:
+            batch.iids.add(iid)
         batch.events += len(items)
         batch.bytes += nbytes
         batch.touch(ts)
@@ -571,67 +679,105 @@ class Recorder:
         if self._open.events >= cfg.flush_events and self._wake is not None:
             self._wake.set()
 
+    def _discard(self, victim: _Batch) -> tuple[int, int]:
+        """Drop one batch's market data; carry its rows forward. Markers,
+        commands and fills are small and each one is a fact a replay needs
+        (subscribe, release, boot, orders, fills), so only a row whose file
+        already uploaded is not carried. Returns `(data_events, data_bytes)`."""
+        carried_events = carried_bytes = 0
+        done = {j.rows for j in (victim.jobs or []) if j.rows and j.done}
+        for name, rows in victim.rows.items():
+            if rows and name not in done:
+                self._open.rows[name].extend(rows)
+                carried_events += len(rows)
+                carried_bytes += len(rows) * _ROW_BYTES[name]
+        row_events = victim.row_count()
+        self._open.events += carried_events
+        self._open.bytes += carried_bytes
+        self._buffer_events -= victim.events - carried_events
+        self._buffer_bytes -= victim.bytes - carried_bytes
+        return victim.events - row_events, max(0, victim.bytes - sum(len(r) * _ROW_BYTES[n] for n, r in victim.rows.items()))
+
+    def _sort_open_rows(self) -> None:
+        for rows in self._open.rows.values():
+            if len(rows) > 1:
+                rows.sort(key=lambda r: r["seq"])
+
+    def _lose(self, cause: str, events: int, nbytes: int, victims: list[_Batch], **extra: Any) -> None:
+        """Account for lost market data and write the gap marker that names
+        the tokens (GAP_IS_RECORDED)."""
+        if events <= 0:
+            return
+        instruments = sorted({str(i) for v in victims for i in v.iids})
+        first = min((v.first_ns for v in victims if v.first_ns), default=0)
+        last = max((v.last_ns for v in victims), default=0)
+        self._dropped_events += events
+        log.error(
+            "recorder dropped market data",
+            extra={
+                "event": EVENT_RECORDER_OVERFLOW,
+                "cause": cause,
+                "dropped_events": events,
+                "dropped_bytes": nbytes,
+                "buffer_depth": self._buffer_events,
+                "instruments": instruments,
+                **extra,
+            },
+        )
+        self._dropping = True
+        try:
+            self.marker(
+                "gap",
+                cause=cause,
+                dropped_events=events,
+                instruments=instruments,
+                tokens=sorted({i.rsplit("-", 1)[-1].split(".")[0] for i in instruments}),
+                from_ns=first,
+                to_ns=last,
+                **extra,
+            )
+        finally:
+            self._dropping = False
+
     def _enforce_cap(self) -> None:
-        """Past the cap, drop the oldest batch and record the loss as a gap
-        (GAP_IS_RECORDED, BOUNDED). A batch an upload is reading stays."""
+        """Past the cap, drop the oldest batch's market data and record the
+        loss as a gap (BOUNDED, GAP_IS_RECORDED). Markers, commands and fills
+        are carried forward. A batch an upload is reading stays."""
         cfg = self.config
         assert cfg is not None
-        dropped_events = dropped_bytes = 0
-        first_ns = last_ns = 0
-        salvage: list[dict[str, Any]] = []
+        events = nbytes = 0
+        victims: list[_Batch] = []
         while self._buffer_events > cfg.max_events or self._buffer_bytes > cfg.max_bytes:
             victim = next((b for b in self._pending if not b.inflight), None)
             if victim is not None:
                 self._pending.remove(victim)
-            elif self._open.events > 0:
+            elif self._open.events > self._open.row_count():
                 victim, self._open = self._open, _Batch()
             else:
-                break
-            # A gap marker is the record of an earlier loss: it must outlive
-            # the batch that carried it (GAP_IS_RECORDED).
-            kept = [r for r in victim.rows[TABLE_MARKERS] if r["kind"] == "gap" and _is_overflow(r)]
-            salvage += kept
-            dropped_events += victim.events - len(kept)
-            dropped_bytes += victim.bytes - len(kept) * BYTES_MARKER
-            first_ns = min(first_ns or victim.first_ns, victim.first_ns or first_ns)
-            last_ns = max(last_ns, victim.last_ns)
-            self._buffer_events -= victim.events
-            self._buffer_bytes -= victim.bytes
-        if salvage:
-            salvage.sort(key=lambda r: r["seq"])
-            self._open.rows[TABLE_MARKERS][:0] = salvage
-            self._open.events += len(salvage)
-            self._open.bytes += len(salvage) * BYTES_MARKER
-            self._buffer_events += len(salvage)
-            self._buffer_bytes += len(salvage) * BYTES_MARKER
-        if dropped_events:
-            self._dropped_events += dropped_events
-            log.error(
-                "recorder buffer over cap, oldest batch dropped",
-                extra={
-                    "event": EVENT_RECORDER_OVERFLOW,
-                    "dropped_events": dropped_events,
-                    "dropped_bytes": dropped_bytes,
-                    "buffer_depth": self._buffer_events,
-                },
-            )
-            self._dropping = True
-            try:
-                self.marker(
-                    "gap",
-                    cause="recorder_buffer_overflow",
-                    dropped_events=dropped_events,
-                    from_ns=first_ns,
-                    to_ns=last_ns,
-                )
-            finally:
-                self._dropping = False
+                break  # only rows are left: nothing to drop
+            e, b = self._discard(victim)
+            events += e
+            nbytes += b
+            victims.append(victim)
+        self._sort_open_rows()
+        self._lose("recorder_buffer_overflow", events, nbytes, victims)
 
     # ── flush ───────────────────────────────────────────────────────────────
 
     async def start(self) -> None:
         if not self.enabled:
             return
+        try:
+            self._start_tasks()
+        except Exception as exc:  # noqa: BLE001 - never abort boot
+            self.enabled = False
+            self.reason = f"start_failed:{type(exc).__name__}"
+            log.error(
+                "recorder start failed, recorder off",
+                extra={"event": EVENT_RECORDER_INIT_FAILED, "error": f"{type(exc).__name__}: {exc}"[:300]},
+            )
+
+    def _start_tasks(self) -> None:
         loop = asyncio.get_running_loop()
         self._wake = asyncio.Event()
         self._lock = asyncio.Lock()
@@ -698,14 +844,27 @@ class Recorder:
             if self._open.events > 0:
                 self._pending.append(self._open)
                 self._open = _Batch()
-            flushed_events = flushed_bytes = 0
+            flushed_events = 0
             while self._pending:
                 batch = self._pending[0]
                 batch.inflight = True
                 try:
                     if batch.jobs is None:
-                        batch.jobs = await self._prepare(batch)
-                    written = await self._upload(batch)
+                        try:
+                            batch.jobs = await self._prepare(batch)
+                        except Exception as exc:  # noqa: BLE001 - a batch that cannot be built is lost, not retried
+                            self._pending.popleft()
+                            events, nbytes = self._discard(batch)
+                            self._sort_open_rows()
+                            self._lose(
+                                "recorder_prepare_failed",
+                                events,
+                                nbytes,
+                                [batch],
+                                error=f"{type(exc).__name__}: {exc}"[:200],
+                            )
+                            continue
+                    await self._upload(batch)
                 except Exception as exc:  # noqa: BLE001 - retry at the next flush
                     self._upload_failures += 1
                     log.warning(
@@ -725,9 +884,17 @@ class Recorder:
                     self._buffer_events -= batch.events
                     self._buffer_bytes -= batch.bytes
                 flushed_events += batch.events
-                flushed_bytes += written
+            # Bytes are counted once, as each file completes, so a timed-out
+            # attempt that lands late (or whose batch was dropped) is neither
+            # missed nor counted twice.
+            flushed_bytes = self._drain_uploaded()
             if flushed_events or flushed_bytes:
                 self._record_flush(flushed_events, flushed_bytes)
+
+    def _drain_uploaded(self) -> int:
+        with self._uploaded_lock:
+            n, self._uploaded = self._uploaded, 0
+        return n
 
     def _roll_day(self) -> None:
         day = time.strftime("%Y-%m-%d", time.gmtime(self._wall()))
@@ -793,6 +960,7 @@ class Recorder:
             "total_events": self._total_events,
             "total_bytes": self._total_bytes,
             "seq": self._seq,
+            "hook_errors": self._hook_errors,
             "cap_reached": self._bytes_today >= (self.config.daily_cap_bytes if self.config else 0),
         }
 
@@ -800,21 +968,29 @@ class Recorder:
 
     async def _prepare(self, batch: _Batch) -> list[_Job]:
         """Every NautilusTrader call lives here, on the loop thread, in slices
-        that yield between them. The jobs hold plain Arrow tables."""
+        that yield between them (grouping, the ordering check and the Arrow
+        conversion alike). The jobs hold plain Arrow tables. The batch keeps
+        its data and rows until the caller has the jobs, so a failure here
+        loses nothing silently."""
         cfg = self.config
         assert cfg is not None
+        step = cfg.slice_rows
         jobs: list[_Job] = []
         groups: dict[tuple[type, str], list[Any]] = {}
         for key in ("instruments", "deltas", "trades"):
-            for obj in batch.data[key]:
-                ident = obj.id.value if key == "instruments" else obj.instrument_id.value
-                groups.setdefault((type(obj), ident), []).append(obj)
-        batch.data = {"deltas": [], "trades": [], "instruments": []}
+            items = batch.data[key]
+            for i in range(0, len(items), step):
+                for obj in items[i : i + step]:
+                    ident = obj.id.value if key == "instruments" else obj.instrument_id.value
+                    groups.setdefault((type(obj), ident), []).append(obj)
+                await asyncio.sleep(0)
+        planned: list[tuple[str, type, list[Any]]] = []
         for (cls, ident), objs in groups.items():
-            objs = _by_ts_init(objs)
+            planned.append((ident, cls, await _by_ts_init(objs, step)))
+        for ident, cls, objs in planned:
             directory = self._catalog._make_path(data_cls=cls, identifier=ident)
-            for i in range(0, len(objs), cfg.slice_rows):
-                chunk = objs[i : i + cfg.slice_rows]
+            for i in range(0, len(objs), step):
+                chunk = objs[i : i + step]
                 table = self._catalog._objects_to_table(chunk, data_cls=cls)
                 start, end = self._interval(directory, chunk[0].ts_init, chunk[-1].ts_init)
                 jobs.append(_Job(f"{directory}/{_filename(start, end)}", table, len(chunk)))
@@ -824,8 +1000,8 @@ class Recorder:
                 continue
             table = _rows_table(rows, self._schemas[name])
             first, last = rows[0]["seq"], rows[-1]["seq"]
-            jobs.append(_Job(f"{self._root}/tables/{name}/{first:012d}-{last:012d}.parquet", table, len(rows)))
-        batch.rows = {TABLE_MARKERS: [], TABLE_COMMANDS: [], TABLE_FILLS: []}
+            jobs.append(_Job(f"{self._root}/tables/{name}/{first:012d}-{last:012d}.parquet", table, len(rows), rows=name))
+        batch.data = {"deltas": [], "trades": [], "instruments": []}
         return jobs
 
     def _interval(self, directory: str, start: int, end: int) -> tuple[int, int]:
@@ -839,7 +1015,7 @@ class Recorder:
         self._last_ends[directory] = end
         return start, end
 
-    async def _upload(self, batch: _Batch) -> int:
+    async def _upload(self, batch: _Batch) -> None:
         cfg = self.config
         assert cfg is not None and self._executor is not None
         jobs = batch.jobs or []
@@ -849,7 +1025,6 @@ class Recorder:
             timeout=cfg.write_timeout_seconds,
         )
         batch.jobs = []
-        return sum(job.size for job in jobs)
 
     def _put_all(self, jobs: list[_Job]) -> None:
         """Worker thread. pyarrow and fsspec only: no NautilusTrader call."""
@@ -863,7 +1038,7 @@ class Recorder:
 
         fs = self._fs
         if fs.exists(job.path):
-            job.done = True  # an earlier attempt landed before the error
+            job.done = True  # an earlier attempt landed; it counted its own bytes
             job.table = None
             return
         sink = pa.BufferOutputStream()
@@ -885,22 +1060,24 @@ class Recorder:
         job.size = len(data)
         job.done = True
         job.table = None
+        with self._uploaded_lock:
+            self._uploaded += job.size
 
 
 # ─── helpers ────────────────────────────────────────────────────────────────
 
 
-def _is_overflow(row: dict[str, Any]) -> bool:
-    return bool(row.get("detail")) and json.loads(row["detail"]).get("cause") == "recorder_buffer_overflow"
-
-
-def _by_ts_init(objs: list[Any]) -> list[Any]:
+async def _by_ts_init(objs: list[Any], step: int) -> list[Any]:
+    """Receipt order. The monotonic check yields between slices; an unordered
+    group (rare: a clock step) is sorted whole, which is the one long block."""
     prev = -1
-    for obj in objs:
-        ts = obj.ts_init
-        if ts < prev:
-            return sorted(objs, key=lambda o: o.ts_init)
-        prev = ts
+    for i in range(0, len(objs), step):
+        for obj in objs[i : i + step]:
+            ts = obj.ts_init
+            if ts < prev:
+                return sorted(objs, key=lambda o: o.ts_init)
+            prev = ts
+        await asyncio.sleep(0)
     return objs
 
 

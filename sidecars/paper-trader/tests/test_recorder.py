@@ -586,26 +586,399 @@ def test_write_runs_beside_a_running_loop_and_node(tmp_path):
     assert len(catalog_of(recorder).order_book_deltas()) == feed.emitted_deltas
 
 
-def test_loop_thread_cost_per_flush_is_small(tmp_path):
+def synthetic_deltas(feed: TapeFeed, n: int):
+    """`n` real-shaped book deltas on both tokens with rising receipt times,
+    handed over 100 at a time like the feed does."""
+    from nautilus_trader.model.data import BookOrder, OrderBookDelta, OrderBookDeltas
+    from nautilus_trader.model.enums import BookAction, OrderSide, RecordFlag
+
+    base = feed.now_ns()
+    out = []
+    for start in range(0, n, 100):
+        iid = feed.iids[(start // 100) % 2]
+        inst = feed.instruments[iid]
+        deltas = []
+        for k in range(start, min(start + 100, n)):
+            ts = base + k * 1_000
+            deltas.append(
+                OrderBookDelta(
+                    instrument_id=iid,
+                    action=BookAction.UPDATE,
+                    order=BookOrder(
+                        side=OrderSide.BUY,
+                        price=inst.make_price(0.30 + (k % 20) * 0.01),
+                        size=inst.make_qty(10 + k % 7),
+                        order_id=0,
+                    ),
+                    flags=RecordFlag.F_LAST,
+                    sequence=0,
+                    ts_event=ts,
+                    ts_init=ts,
+                )
+            )
+        out.append(OrderBookDeltas(iid, deltas))
+    return out
+
+
+def test_longest_loop_block_on_a_100k_event_flush(tmp_path):
+    """Measures the longest single stretch the loop thread was held while a
+    100,000-event batch was grouped, ordered, converted to Arrow and handed to
+    the worker (the worker's own time is not a loop block)."""
     recorder = make_recorder(tmp_path)
     feed, venue = make_venue(recorder)
-    cost: dict[str, float] = {}
+    result: dict[str, Any] = {}
 
     async def scenario() -> None:
         await recorder.start()
         await touch(feed, venue)
-        feed.play_until(feed.frames[-1][0])
-        batch = recorder._open
-        recorder._pending.append(batch)
-        recorder._open = rec._Batch()
+        for batch in synthetic_deltas(feed, 100_000):
+            recorder.deltas(batch)
+        assert recorder.status()["buffer_depth"] >= 100_000
+        gaps: list[float] = []
+        stop = asyncio.Event()
+
+        async def ticker() -> None:
+            last = time.perf_counter()
+            while not stop.is_set():
+                await asyncio.sleep(0.001)
+                now = time.perf_counter()
+                gaps.append(now - last - 0.001)
+                last = now
+
+        task = asyncio.ensure_future(ticker())
+        await asyncio.sleep(0.05)
         t0 = time.perf_counter()
-        jobs = await recorder._prepare(batch)
-        cost["prepare_s"] = time.perf_counter() - t0
-        cost["rows"] = sum(j.events for j in jobs)
-        batch.jobs = jobs
-        recorder._pending.clear()
+        await recorder.flush()
+        result["flush_s"] = time.perf_counter() - t0
+        stop.set()
+        await task
+        result["longest_block_s"] = max(gaps)
         await recorder.stop()
 
     asyncio.run(scenario())
-    assert cost["rows"] > 10_000
-    assert cost["prepare_s"] < 2.0  # the 148 s busy tape; measured value in AGENTS.md
+    print(f"\nLOOP_BLOCK longest={result['longest_block_s']:.4f}s flush_total={result['flush_s']:.2f}s")
+    assert recorder.status()["upload_failures"] == 0
+    assert len(catalog_of(recorder).order_book_deltas()) >= 100_000
+    assert result["longest_block_s"] < 0.15
+
+
+def test_reholding_a_released_market_writes_a_gap_and_a_snapshot(tmp_path):
+    """A market closes while an account still quotes it: the recorder lets go,
+    the feed keeps delivering. The next touch holds it again, and that must be
+    a recorded gap plus a fresh book, never a silent stale book."""
+    clock = {"now": 1_000.0}
+    closed = {"value": True}
+
+    async def probe(condition_id: str) -> bool:
+        return closed["value"]
+
+    recorder = rec.Recorder(
+        rec.RecorderConfig(
+            uri=f"file://{tmp_path}", env=ENV, boot_id=BOOT, maintain_seconds=3600.0, flush_seconds=3600.0
+        ),
+        closed_probe=probe,
+        wall=lambda: clock["now"],
+    )
+    feed, venue = make_venue(recorder)
+    result: dict[str, Any] = {}
+
+    async def scenario() -> None:
+        await recorder.start()
+        market = await touch(feed, venue)
+        feed.play_until(at(feed, 30))
+        clock["now"] += 301
+        await recorder.sweep()  # closed: released, though an account holds it
+        assert not recorder.holds(market.condition_id)
+        assert set(feed.subscribed) == set(market.iids)  # the account still holds the feed
+        before = len(recorder._open.data["deltas"])
+        feed.play_until(at(feed, 60))  # delivered, not recorded
+        assert len(recorder._open.data["deltas"]) == before
+        result["resume_ns"] = feed.now_ns()
+        closed["value"] = False
+        await venue.wait_ready(market, Budget())
+        assert recorder.holds(market.condition_id)
+        feed.play_until(at(feed, 80))
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    markers = table_rows(recorder._root, rec.TABLE_MARKERS)
+    resumed = [m for m in markers if m["kind"] == "gap" and json.loads(m["detail"])["cause"] == "record_resumed"]
+    assert len(resumed) == 2 and all(m["instrument_id"] for m in resumed)
+    from nautilus_trader.model.enums import BookAction
+
+    clears = [d for d in catalog_of(recorder).order_book_deltas() if d.action == BookAction.CLEAR]
+    assert any(d.ts_init >= result["resume_ns"] for d in clears)  # the snapshot batch
+
+
+def test_six_hours_never_releases_a_market_an_account_still_holds(tmp_path):
+    clock = {"now": 5_000.0}
+    recorder = rec.Recorder(
+        rec.RecorderConfig(uri=f"file://{tmp_path}", env=ENV, boot_id=BOOT, maintain_seconds=3600.0),
+        wall=lambda: clock["now"],
+    )
+    feed, venue = make_venue(recorder)
+
+    async def scenario() -> None:
+        await recorder.start()
+        market = await touch(feed, venue)
+        clock["now"] += 7 * 3600
+        await recorder.sweep()
+        assert recorder.holds(market.condition_id)  # an account still quotes it
+        assert feed.subscribed == set(market.iids)
+        market.last_used_ns = 0
+        venue.housekeep()  # the last account lets go
+        await recorder.sweep()
+        assert not recorder.holds(market.condition_id) and feed.subscribed == set()
+        await recorder.stop()
+
+    asyncio.run(scenario())
+
+
+def test_cap_drop_keeps_markers_commands_and_fills_and_names_the_tokens(tmp_path, monkeypatch):
+    recorder = make_recorder(tmp_path, max_events=3_000, max_bytes=10**9)
+    feed, venue = make_venue(recorder)
+
+    async def scenario() -> None:
+        await recorder.start()
+        await touch(feed, venue)
+        stamp = recorder.stamp()
+        recorder.command(
+            command="place_maker", account_hash="h", received_ns=1, result="accepted", http_status=200, stamp=stamp
+        )
+        feed.play_until(at(feed, 120))  # far past the cap, nothing flushed yet
+        assert recorder.status()["dropped_events"] > 0
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    markers = table_rows(recorder._root, rec.TABLE_MARKERS)
+    kinds = [m["kind"] for m in markers]
+    assert kinds[0] == "boot_start" and kinds.count("subscribe") == 2 and "raw_book" in kinds
+    assert len(table_rows(recorder._root, rec.TABLE_COMMANDS)) == 1
+    gap = next(json.loads(m["detail"]) for m in markers if m["kind"] == "gap")
+    tokens = {t["token_id"] for t in feed.market_record["tokens"]}
+    assert set(gap["tokens"]) == tokens and gap["dropped_events"] > 0 and gap["from_ns"] <= gap["to_ns"]
+
+
+def test_a_batch_that_cannot_be_built_is_a_recorded_gap_not_silent_loss(tmp_path, monkeypatch):
+    recorder = make_recorder(tmp_path)
+    feed, venue = make_venue(recorder)
+
+    async def scenario() -> None:
+        await recorder.start()
+        await touch(feed, venue)
+        feed.play_until(at(feed, 40))
+        real = recorder._catalog._objects_to_table
+
+        def boom(*_a, **_k):
+            raise ValueError("serializer broke")
+
+        monkeypatch.setattr(recorder._catalog, "_objects_to_table", boom)
+        await recorder.flush()
+        status = recorder.status()
+        assert status["dropped_events"] > 0 and status["buffer_depth"] > 0  # rows carried, not lost
+        monkeypatch.setattr(recorder._catalog, "_objects_to_table", real)
+        feed.play_until(at(feed, 60))
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    markers = table_rows(recorder._root, rec.TABLE_MARKERS)
+    gap = next(json.loads(m["detail"]) for m in markers if m["kind"] == "gap")
+    assert gap["cause"] == "recorder_prepare_failed" and "serializer broke" in gap["error"]
+    assert gap["dropped_events"] > 0 and len(gap["tokens"]) == 2
+    assert {"boot_start", "subscribe", "raw_book"} <= {m["kind"] for m in markers}
+    assert len(catalog_of(recorder).order_book_deltas()) > 0  # later data still recorded
+
+
+def test_a_raising_hook_never_skips_the_engine_or_faults_an_account(tmp_path, monkeypatch):
+    recorder = make_recorder(tmp_path)
+    feed, venue = make_venue(recorder)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("hook exploded")
+
+    async def scenario() -> None:
+        await recorder.start()
+        market = await touch(feed, venue)
+        feed.play_until(at(feed, 90))
+        monkeypatch.setattr(recorder, "_add_data", boom)
+        monkeypatch.setattr(recorder, "_add_row", boom)
+        account = venue.get_or_create("acct", 1000.0)
+        venue.prepare(account, market)
+        order = account.place(
+            instrument=feed.instrument(market.iids[1]),
+            side="BUY",
+            size_usdc=4.3,
+            limit_price=0.43,
+            post_only=True,
+            client_order_id="c",
+            market_id="m",
+            token_id=market.token_ids[1],
+            outcome="1",
+            now_iso="2026-12-20T01:39:00Z",
+        )
+        feed.play_until(feed.frames[-1][0])
+        assert account.faulted is None
+        assert order.filled_shares == pytest.approx(10.0)  # the real print still filled it
+        assert recorder.status()["hook_errors"] > 3
+        assert recorder.holds(market.condition_id)
+        await recorder.stop()
+
+    asyncio.run(scenario())
+
+
+def test_store_init_failure_degrades_to_disabled_and_boot_continues(tmp_path, monkeypatch, caplog):
+    bad = rec.Recorder(rec.RecorderConfig(uri="zzz-not-a-protocol://x", env=ENV, boot_id=BOOT))
+    assert bad.enabled is False and bad.reason.startswith("store_init_failed")
+    assert bad.status()["enabled"] is False
+
+    monkeypatch.setenv("PAPER_RECORD_URI", "no-scheme-at-all")
+    feed = TapeFeed()
+
+    async def source(condition_id, deadline):
+        return feed.market_record
+
+    with TestClient(server.create_app(feed=feed, market_source=source)) as client:
+        body = client.get("/recorder-v1").json()
+        assert body["enabled"] is False and body["reason"].startswith("store_init_failed")
+        assert client.get("/healthz").status_code == 200
+
+
+def test_bytes_today_counts_each_file_once_across_a_write_timeout(tmp_path, monkeypatch):
+    recorder = make_recorder(tmp_path, write_timeout_seconds=0.2)
+    feed, venue = make_venue(recorder)
+    real_put = recorder._put
+
+    def slow_put(job):
+        time.sleep(0.3)
+        real_put(job)
+
+    async def scenario() -> None:
+        await recorder.start()
+        await touch(feed, venue)
+        feed.play_until(at(feed, 20))
+        monkeypatch.setattr(recorder, "_put", slow_put)
+        await recorder.flush()  # times out; the worker keeps going
+        assert recorder.status()["upload_failures"] == 1
+        await asyncio.sleep(3.0)  # the abandoned attempt lands every file
+        monkeypatch.setattr(recorder, "_put", real_put)
+        await recorder.flush()
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    on_disk = sum(p.stat().st_size for p in Path(recorder._root).rglob("*.parquet"))
+    assert on_disk > 0
+    assert recorder.status()["bytes_today"] == on_disk == recorder.status()["total_bytes"]
+    assert recorder.status()["buffer_depth"] == 0
+
+
+def test_final_flush_runs_even_when_the_feed_stop_raises(tmp_path):
+    recorder = make_recorder(tmp_path)
+    feed = TapeFeed()
+
+    async def failing_stop() -> None:
+        raise RuntimeError("feed stop failed")
+
+    feed.stop = failing_stop  # type: ignore[method-assign]
+
+    async def source(condition_id, deadline):
+        return feed.market_record
+
+    app = server.create_app(feed=feed, market_source=source, recorder=recorder)
+    cond = feed.market_record["condition_id"]
+    with pytest.raises(RuntimeError, match="feed stop failed"):
+        with TestClient(app) as client:
+            venue = client.app.state.venue
+
+            async def touch_market() -> None:
+                market = await venue.market(cond, Budget())
+                task = asyncio.ensure_future(venue.wait_ready(market, Budget()))
+                await asyncio.sleep(0)
+                feed.play_until(at(feed, 30))
+                await task
+
+            client.portal.call(touch_market)
+    assert len(catalog_of(recorder).order_book_deltas()) == feed.emitted_deltas > 0
+
+
+def run_session(recorder):
+    """The same orders on the same tape; returns every receipt and read."""
+    feed = TapeFeed()
+
+    async def source(condition_id, deadline):
+        return feed.market_record
+
+    app = server.create_app(feed=feed, market_source=source, recorder=recorder)
+    account = {"account_id": "ab-acct", "starting_balance_usdc": 100.0}
+    cond = feed.market_record["condition_id"]
+    tokens = [t["token_id"] for t in feed.market_record["tokens"]]
+
+    def body(k: int, price: float, cid: str, shares: float, **extra: Any) -> dict[str, Any]:
+        return {
+            **account,
+            "client_order_id": cid,
+            "market_id": f"prediction-market:polymarket:{cond}",
+            "token_id": tokens[k],
+            "outcome": str(k),
+            "side": "BUY",
+            "size_usdc": round(shares * price, 6),
+            "limit_price": price,
+            **extra,
+        }
+
+    out: dict[str, Any] = {}
+    with TestClient(app) as client:
+        venue = client.app.state.venue
+
+        async def first_touch() -> None:
+            market = await venue.market(cond, Budget())
+            task = asyncio.ensure_future(venue.wait_ready(market, Budget()))
+            await asyncio.sleep(0)
+            feed.play_until(feed.first_ns("book") + 1)
+            await task
+            feed.play_until(at(feed, 90))
+
+        client.portal.call(first_touch)
+        maker_attrs = {"orderType": "GTC", "placement": "limit"}
+        ids = []
+        for cid, price in (("a", 0.43), ("b", 0.42)):
+            r = client.post(
+                "/place-maker-order-v1", json=body(1, price, cid, 10.0, maker_post_only=True, attributes=maker_attrs)
+            )
+            assert r.status_code == 200, r.text
+            ids.append(r.json())
+        ask = feed.book(feed.iids[0]).best_ask_price().as_double()
+        fok = client.post(
+            "/place-taker-fok-v1",
+            json=body(0, ask, "t", 5.0, attributes={"placement": "market_fok", "orderType": "FOK"}),
+        )
+        out["fok"] = (fok.status_code, fok.json())
+        assert client.post(f"/orders/{ids[1]['order_id']}/cancel", params=account).status_code == 204
+        client.portal.call(feed.play_until, feed.frames[-1][0])
+        reads = []
+        for receipt in ids:
+            reads.append(client.get(f"/orders/{receipt['order_id']}", params=account).json())
+        out["placed"], out["reads"] = ids, reads
+        out["history"] = client.get("/history", params={"account_id": "ab-acct"}).json()
+        out["balance"] = client.get("/balance", params={"account_id": "ab-acct"}).json()
+        out["portfolio"] = client.get("/portfolio", params={"account_id": "ab-acct"}).json()
+
+    def strip(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: strip(v) for k, v in value.items() if k != "submitted_at"}
+        if isinstance(value, (list, tuple)):
+            return [strip(v) for v in value]
+        return value
+
+    return strip(out)
+
+
+def test_recorder_on_or_off_gives_identical_receipts(tmp_path):
+    off = run_session(None)
+    recorder = make_recorder(tmp_path)
+    on = run_session(recorder)
+    assert on == off
+    # The session is not vacuous: a maker fill and a FOK take happened.
+    assert off["fok"][0] == 200 and off["history"]
+    assert any(r.get("fees_usdc", 0) > 0 for r in [off["fok"][1]])
+    assert sum(1 for r in off["reads"] if r["status"] == "filled") >= 1
+    assert len(table_rows(recorder._root, rec.TABLE_COMMANDS)) == 4
