@@ -338,8 +338,15 @@ async function main(argv) {
 		return status;
 	}
 	if (command !== "stack") throw new Error(`unknown command ${command}`);
-	const envPath = resolve(root, ".env.local");
-	if (!existsSync(envPath)) return cli(["stack", ...rest]);
+	// A fresh worktree has no .env.local until the CLI copies the primary clone's; read that one.
+	const primary = /^worktree (.+)$/m.exec(
+		gitOut(root, ["worktree", "list", "--porcelain"]),
+	)?.[1];
+	const envPath = [root, primary]
+		.filter(Boolean)
+		.map((dir) => resolve(dir, ".env.local"))
+		.find((path) => existsSync(path));
+	if (!envPath) return cli(["stack", ...rest]);
 	const env = parseEnv(readFileSync(envPath, "utf8"));
 	const args = [...rest];
 	const stale = findStalePackages(root);
