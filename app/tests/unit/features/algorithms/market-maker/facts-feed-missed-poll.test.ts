@@ -9,6 +9,7 @@
  * the poll is only recorded as one the hold would have covered.
  */
 
+import { MarketMakerPlannerConfigSchema } from "@cogni/poly-node-contracts";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -208,6 +209,44 @@ describe("missed-poll hold (bug.5275)", () => {
 	});
 });
 
+describe("missed-poll hold: listeners and supersession (bug.5275)", () => {
+	it("a held poll makes no game-listener call (the observation is unchanged)", async () => {
+		const { feed, script, poll } = setup(1);
+		script.push("good", "good", "reject");
+		await feed.refresh();
+		await poll();
+		let calls = 0;
+		feed.subscribeGame?.(() => {
+			calls += 1;
+		});
+		await poll();
+		expect(calls).toBe(0);
+	});
+
+	it("a rejection superseded by a newer poll is not held even with a good observation before it", async () => {
+		const { feed, script, poll, records } = setup(1);
+		let rejectSlow: (e: Error) => void = () => {};
+		const slow = new Promise((_, reject) => {
+			rejectSlow = reject;
+		});
+		let resolveSlow2: (v: unknown) => void = () => {};
+		const slow2 = new Promise((resolve) => {
+			resolveSlow2 = resolve;
+		});
+		script.push("good", slow, slow2);
+		await feed.refresh(); // sequence 1, good
+		await poll(); // poll 2 pending
+		await poll(); // poll 3 pending: poll 2 is superseded
+		rejectSlow(new Error("aborted"));
+		await new Promise((r) => setTimeout(r, 0));
+		expect(obs(feed)?.market).not.toBeNull(); // poll 2's rejection is dropped, nothing changes
+		expect(records.some((r) => r.hold)).toBe(false);
+		resolveSlow2(MARKET);
+		await new Promise((r) => setTimeout(r, 0));
+		expect(obs(feed)?.sequence).toBe(3);
+	});
+});
+
 describe("gameMissedPollsHeld config (bug.5275)", () => {
 	const base = { ...DEFAULT_MARKET_MAKER_CONFIG };
 	it("accepts absent, 0 and 1 and rejects 2 at write", () => {
@@ -223,6 +262,21 @@ describe("gameMissedPollsHeld config (bug.5275)", () => {
 		expect(
 			MarketMakerConfigSchema.safeParse({ ...base, gameMissedPollsHeld: 2 })
 				.success,
+		).toBe(false);
+	});
+
+	it("the contract package schema rejects 2 as well", () => {
+		expect(
+			MarketMakerPlannerConfigSchema.safeParse({
+				...base,
+				gameMissedPollsHeld: 1,
+			}).success,
+		).toBe(true);
+		expect(
+			MarketMakerPlannerConfigSchema.safeParse({
+				...base,
+				gameMissedPollsHeld: 2,
+			}).success,
 		).toBe(false);
 	});
 

@@ -196,6 +196,8 @@ export function createGameReadStats(opts: {
 				if (read.durationMs > lane.maxDuration) {
 					lane.maxDuration = read.durationMs;
 				}
+				if (read.hold === "held") lane.held += 1;
+				else if (read.hold === "would_hold") lane.wouldHold += 1;
 				if (read.kind === "initial") {
 					lane.initial += 1;
 					return;
@@ -222,8 +224,6 @@ export function createGameReadStats(opts: {
 				}
 				if (read.failure !== null) feed.failed += 1;
 				if (read.hold) {
-					if (read.hold === "held") lane.held += 1;
-					else lane.wouldHold += 1;
 					if (feed.heldStarts.length < GAME_READ_DETAIL_MAX_HELD_PER_FEED) {
 						feed.heldStarts.push(read.startedAtMs);
 					} else {

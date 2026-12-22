@@ -245,6 +245,18 @@ describe("createGameReadStats", () => {
 		expect(l?.held_starts_dropped).toBe(2);
 		const next = stats.flush(T0 + 120_000);
 		expect(next).toEqual([]);
+		// An initial read that is held still counts in `held` (it stays out of the phase bins).
+		stats.record(
+			read({
+				kind: "initial",
+				failure: "timeout",
+				hold: "held",
+				startedAtMs: T0,
+			}),
+		);
+		const init = stats.flush(T0 + 180_000)[0];
+		expect(init?.held).toBe(1);
+		expect(init?.initial_reads).toBe(1);
 	});
 });
 
