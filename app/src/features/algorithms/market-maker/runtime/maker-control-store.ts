@@ -1,6 +1,19 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+/**
+ * Module: `@features/algorithms/market-maker/runtime/maker-control-store`
+ * Purpose: Maker control rows: the leader's 1 s control read and the
+ *   observation writes.
+ * Scope: Statements and their bounds. No control logic.
+ * Invariants: the rules live in the hub atom below (Maker control read
+ *   isolation); this file never cancels on the leader session.
+ * Side-effects: IO (database reads and writes)
+ * Links: knowledge/poly-service-pool-design, work/items/bug.5293,
+ *   work/items/bug.5200
+ * @internal
+ */
+
 import type { Database } from "@cogni/db-client";
 import { sql } from "drizzle-orm";
 import {

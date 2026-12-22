@@ -47,6 +47,7 @@
  *     cut off from the database demotes (jobs stopped FIRST) before the server's
  *     idle timeout frees the lock for a standby. See DEFAULT_LEADER_PROBE_TIMEOUT_MS.
  * Links: work/items/task.5016,
+ *   knowledge/poly-service-pool-design (leaderSession for the maker control poll),
  *   src/adapters/server/db/job-leader-lock.client.ts (session adapter),
  *   src/features/trading/order-ledger.ts (advisory keyspace note),
  *   src/bootstrap/jobs/syncGovernanceSchedules.job.ts (sibling

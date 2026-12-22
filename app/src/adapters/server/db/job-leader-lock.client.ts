@@ -57,7 +57,8 @@
  *     timeout lets a standby acquire. idle timeout alone would give two leaders.
  * Side-effects: IO (one database connection per created session)
  * Links: work/items/task.5016, src/bootstrap/jobs/job-leader-elector.ts,
- *   packages/db-client/src/build-client.ts (pool backend math)
+ *   packages/db-client/src/build-client.ts (pool backend math),
+ *   knowledge/poly-service-pool-design (maker control read isolation, bug.5293)
  * @internal
  */
 
