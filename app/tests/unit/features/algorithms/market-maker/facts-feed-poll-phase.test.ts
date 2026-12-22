@@ -52,7 +52,7 @@ describe("gamePollPhaseMs", () => {
 	});
 });
 
-function feedWith(startMs = 1_000_000) {
+function feedWith(startMs = 1_000_000, conditionId = CONDITION) {
 	const clock = { now: startMs };
 	const assignment = marketMakerAssignment(
 		{
@@ -63,7 +63,7 @@ function feedWith(startMs = 1_000_000) {
 			market: { kind: "first_live_nba_moneyline" },
 			config: DEFAULT_MARKET_MAKER_CONFIG,
 		},
-		CONDITION,
+		conditionId,
 		[
 			{ tokenId: "1111", outcome: "Home" },
 			{ tokenId: "2222", outcome: "Away" },
@@ -245,4 +245,33 @@ describe("facts feed game poll phase", () => {
 			expect(h.timeouts[1]?.ms).toBe(10_000 + earlyMs);
 		},
 	);
+
+	it("two feeds with different phases arm different instants after the same stall", async () => {
+		const other = `0x${"ab".repeat(32)}`;
+		const a = feedWith(2_000_000, CONDITION);
+		const b = feedWith(2_000_000, other);
+		const phaseA = gamePollPhaseMs(
+			a.assignment.billingAccountId,
+			a.assignment.conditionId,
+			10_000,
+		);
+		const phaseB = gamePollPhaseMs(
+			b.assignment.billingAccountId,
+			b.assignment.conditionId,
+			10_000,
+		);
+		expect(phaseA).not.toBe(phaseB);
+		// One stall that outlasts both pending timeouts: both fire at the same instant.
+		const stalledUntil = 2_000_000 + 25_000;
+		a.clock.now = stalledUntil;
+		b.clock.now = stalledUntil;
+		a.timeouts[0]?.fn();
+		b.timeouts[0]?.fn();
+		await Promise.resolve();
+		const armedA = stalledUntil + (a.timeouts[1]?.ms ?? 0);
+		const armedB = stalledUntil + (b.timeouts[1]?.ms ?? 0);
+		expect(armedA).not.toBe(armedB);
+		expect((((armedA - phaseA) % 10_000) + 10_000) % 10_000).toBe(0);
+		expect((((armedB - phaseB) % 10_000) + 10_000) % 10_000).toBe(0);
+	});
 });

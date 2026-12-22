@@ -840,7 +840,10 @@ export function createMarketMakerFactsFeed(
 				// Behind the clock (a stall of a period or more) or more than a period
 				// plus a tenth ahead of it (the wall clock stepped back): re-snap onto
 				// the phase. The tenth keeps a timer that fires a few ms early from
-				// re-snapping onto the instant it just served and reading twice.
+				// re-snapping onto the instant it just served. Known and accepted: a
+				// stall that ends within a tenth of a period of the next phase instant
+				// can leave two reads about a millisecond apart; there is no minimum-gap
+				// guard (one cap layer), and a read is idempotent.
 				if (
 					nextPollAtMs <= firedAtMs ||
 					nextPollAtMs - firedAtMs > gameRefreshMs + gameRefreshMs / 10
