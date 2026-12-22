@@ -115,8 +115,8 @@ export function algorithmFailuresSelect(args: {
 			WHERE d.billing_account_id = ${args.accountId}
 				AND d.algorithm_id = ${args.algorithmId}
 				AND d.algorithm_id IS NOT NULL
-				AND d.decided_at >= ${args.since}
-				AND d.decided_at < ${args.until}
+				AND d.decided_at >= ${args.since.toISOString()}::timestamptz
+				AND d.decided_at < ${args.until.toISOString()}::timestamptz
 			ORDER BY d.decided_at DESC NULLS FIRST, d.id DESC NULLS FIRST
 			LIMIT ${args.scanCap}
 		),
