@@ -28,6 +28,7 @@
  */
 
 import { z } from "zod";
+import { polyAccountAlgorithmFailuresOperation } from "./poly.account.algorithm-failures.v1.contract";
 import { polyAccountAlgorithmNetPnlOperation } from "./poly.account.algorithm-net-pnl.v1.contract";
 import {
 	PolyAccountCopySetupOwnerQuerySchema,
@@ -36,13 +37,13 @@ import {
 	polyAccountRecentAttemptsOperation,
 } from "./poly.account.copy-operations.v1.contract";
 import { polyAccountMakerLedgerSnapshotOperation } from "./poly.account.maker-ledger-snapshot.v1.contract";
-import { polyAccountAlgorithmFailuresOperation } from "./poly.account.algorithm-failures.v1.contract";
 import { polyAccountMakerOrderLifecycleOperation } from "./poly.account.maker-order-lifecycle.v1.contract";
-import { polyAccountOwnTradesOperation } from "./poly.account.own-trades.v1.contract";
+import { polyAccountMakerStatusOperation } from "./poly.account.maker-status.v1.contract";
 import {
 	PolyAccountMarketDeltasOwnerQuerySchema,
 	polyAccountMarketDeltasOperation,
 } from "./poly.account.market-deltas.v1.contract";
+import { polyAccountOwnTradesOperation } from "./poly.account.own-trades.v1.contract";
 import {
 	PolyAccountPortfolioSnapshotOwnerQuerySchema,
 	polyAccountPortfolioSnapshotOperation,
@@ -515,6 +516,16 @@ export const polyAccountReadAlgorithmFailuresOperation =
 		accountFrom: "input",
 	});
 
+/** One maker account's status in one fixed schema; the fleet read loops it (task.1791071233). */
+export const polyAccountReadMakerStatusOperation = defineAccountReadOperation({
+	...polyAccountMakerStatusOperation,
+	requiredScope: ACCOUNT_READ_SCOPE,
+	method: "GET",
+	path: "/api/v1/poly/account/maker-status",
+	readOnly: true,
+	accountFrom: "input",
+});
+
 /** Own CLOB executions, one row per (trade, order), from saved facts (task.1791071157). */
 export const polyAccountReadOwnTradesOperation = defineAccountReadOperation({
 	...polyAccountOwnTradesOperation,
@@ -598,6 +609,7 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
 	polyAccountReadOwnTradesOperation,
 	polyAccountReadMakerOrderLifecycleOperation,
 	polyAccountReadAlgorithmFailuresOperation,
+	polyAccountReadMakerStatusOperation,
 ] as const;
 
 export type PolyAccountReadOperation =
