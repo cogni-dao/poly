@@ -66,35 +66,34 @@ export function makeLogger(bindings?: Record<string, unknown>): Logger {
   // tee every line to the in-process Loki push sink. Absent that env (k3s,
   // local, tests) this is exactly the historical single-destination logger.
   const lokiPush = getLokiPushStream();
-  const logger = pino(
-    config,
-    lokiPush
-      ? pino.multistream(
-          [
-            { level: pinoLogLevel as pino.Level, stream: stdout },
-            { level: pinoLogLevel as pino.Level, stream: lokiPush },
-          ],
-          { dedupe: false }
-        )
-      : stdout
-  );
+  const destination = lokiPush
+    ? pino.multistream(
+        [
+          { level: pinoLogLevel as pino.Level, stream: stdout },
+          { level: pinoLogLevel as pino.Level, stream: lokiPush },
+        ],
+        { dedupe: false }
+      )
+    : stdout;
+  const logger = pino(config, destination);
   // bug.5261: one heartbeat per process reports the cumulative stdout line count.
-  // The heartbeat writes through its own logger with fixed bindings: the first
-  // caller's bindings (route, traceId) must not label a process-wide line.
+  // It writes through its own logger with fixed bindings (the first caller's route
+  // and traceId must not label a process-wide line), built only when the timer
+  // starts, and to the same destination as the app (lease pushes included).
   if (!isTestTooling) {
-    const heartbeat = pino(
-      {
-        ...config,
-        base: { app: "cogni-template", service: serviceName, component: "log-line-counter" },
-      },
-      stdout
-    );
-    startLogLineHeartbeat((snapshot) =>
+    startLogLineHeartbeat((snapshot) => {
+      const heartbeat = pino(
+        {
+          ...config,
+          base: { app: "cogni-template", service: serviceName, component: "log-line-counter" },
+        },
+        destination
+      );
       heartbeat.info(
         { event: EVENT_NAMES.APP_LOG_LINE_COUNT, pid: process.pid, ...snapshot },
         "log line count"
-      )
-    );
+      );
+    });
   }
   return logger;
 }
