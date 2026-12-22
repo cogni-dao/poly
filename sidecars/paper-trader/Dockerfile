@@ -17,15 +17,17 @@ ARG BUILD_SHA=unknown
 ENV BUILD_SHA=${BUILD_SHA}
 
 # One resolution pass so the solver picks a starlette that satisfies fastapi's
-# pin alongside nautilus_trader's polymarket extra. Do not split.
+# pin alongside nautilus_trader's polymarket extra (and s3fs, for the market-tape
+# recorder's object store, task.1791071223). Do not split.
 RUN pip install --no-cache-dir \
   "nautilus_trader[polymarket]==1.231.0" \
   "fastapi>=0.115,<0.116" \
   "uvicorn[standard]>=0.32,<0.33" \
   "pydantic>=2.9,<3" \
-  "httpx>=0.27,<1"
+  "httpx>=0.27,<1" \
+  "s3fs>=2024.6,<2027"
 
-COPY server.py paper_engine.py live_feed.py /app/
+COPY server.py paper_engine.py live_feed.py recorder.py /app/
 
 ENV PAPER_QUEUE_POSITION=true
 ENV PINO_LOG_LEVEL=info

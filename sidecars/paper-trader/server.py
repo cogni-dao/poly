@@ -24,6 +24,9 @@ Contract (consumed by the TS PaperAdapter at
   GET  /orders                        — account-scoped open OrderReceipt[]
   GET  /orders/{order_id}             — 200 OrderReceipt | 404 | 410
   GET  /balance, /portfolio, /history — operator diagnostics
+  GET  /recorder-v1                   — market-tape recorder counters
+                                        (task.1791071223); `{enabled: false}`
+                                        when no tape store is configured
 
 Every response carries the `X-Paper-Boot-Id` header; receipts also carry
 `bootId`. This file maps HTTP onto `paper_engine.Venue` and writes no fill,
@@ -51,11 +54,13 @@ from pydantic import BaseModel, Field, StrictBool
 from paper_engine import (
     ENGINE_NAME,
     AccountEngine,
+    account_key,
     Market,
     PaperOrder,
     Venue,
     VenueError,
 )
+from recorder import EVENT_RECORDER_DISABLED, Recorder
 
 # ─── Config ─────────────────────────────────────────────────────────────────
 
@@ -198,6 +203,7 @@ def _condition_of(req: PlaceOrderRequest) -> str:
 
 
 MAKER, TAKER, ORDINARY = "maker", "taker", "ordinary"
+_COMMAND_NAME = {MAKER: "place_maker", TAKER: "place_taker_fok", ORDINARY: "place_order"}
 # Exact-token routes: refusal code, required placement and order type.
 _EXACT = {
     MAKER: (ERROR_MAKER_REFUSED, "limit", "GTC"),
@@ -354,9 +360,16 @@ async def clob_market_source(condition_id: str, deadline: ActionDeadline) -> Any
 # ─── App ────────────────────────────────────────────────────────────────────
 
 
-def create_app(feed: Any = None, market_source: Any = None) -> FastAPI:
+async def clob_closed_probe(condition_id: str) -> bool:
+    """True when the public CLOB record reports the market closed."""
+    record = await clob_market_source(condition_id, _deadline(None, 5.0))
+    return bool(isinstance(record, dict) and record.get("closed"))
+
+
+def create_app(feed: Any = None, market_source: Any = None, recorder: Optional[Recorder] = None) -> FastAPI:
     """`feed` and `market_source` default to the live Polymarket stream and
-    the public CLOB; tests inject a recorded real tape."""
+    the public CLOB; tests inject a recorded real tape. `recorder` defaults to
+    the market-tape recorder the environment configures (off when absent)."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -366,14 +379,27 @@ def create_app(feed: Any = None, market_source: Any = None) -> FastAPI:
             the_feed: Any = LiveFeed(down_ready_seconds=FEED_DOWN_READY_SECONDS)
         else:
             the_feed = feed
+        the_recorder = recorder or Recorder.from_environ(
+            os.environ,
+            boot_id=BOOT_ID,
+            env=os.environ.get("DEPLOY_ENVIRONMENT", "unknown"),
+            closed_probe=clob_closed_probe,
+        )
+        if not the_recorder.enabled:
+            log.info(
+                "market-tape recorder disabled",
+                extra={"event": EVENT_RECORDER_DISABLED, "reason": the_recorder.reason},
+            )
         venue = Venue(
             the_feed,
             market_source or clob_market_source,
             boot_id=BOOT_ID,
             queue_position=QUEUE_POSITION,
+            recorder=the_recorder,
         )
         the_feed.attach(venue)
         await the_feed.start()
+        await the_recorder.start()
         venue.start()
         app.state.venue = venue
         log.info(
@@ -389,8 +415,11 @@ def create_app(feed: Any = None, market_source: Any = None) -> FastAPI:
             yield
         finally:
             venue.stop()
-            await the_feed.stop()
-            app.state.venue = None
+            try:
+                await the_feed.stop()
+            finally:
+                await the_recorder.stop()  # one last flush, even if the feed stop raised
+                app.state.venue = None
 
     app = FastAPI(title="poly-paper-sidecar", version="2.0.0", lifespan=lifespan)
     app.state.venue = None
@@ -423,9 +452,15 @@ def create_app(feed: Any = None, market_source: Any = None) -> FastAPI:
         health = venue.feed.health()
         if not health.get("running"):
             raise HTTPException(status_code=503, detail="feed_not_running")
-        if health.get("subscribed", 0) > 0 and health.get("down_seconds", 0) > FEED_DOWN_READY_SECONDS:
+        # Only account-held tokens count; a token only the recorder holds does
+        # not make a down feed unready.
+        if venue.account_token_count(health.get("subscribed", 0)) > 0 and health.get("down_seconds", 0) > FEED_DOWN_READY_SECONDS:
             raise HTTPException(status_code=503, detail="feed_down")
         return {"status": "ok", "feed": health}
+
+    @app.get("/recorder-v1")
+    async def recorder_status() -> dict[str, Any]:
+        return venue_of().recorder.status()
 
     @app.get("/version")
     async def version() -> dict[str, str]:
@@ -456,17 +491,53 @@ def create_app(feed: Any = None, market_source: Any = None) -> FastAPI:
         deadline = _deadline(
             req.action_deadline_at_ms, MAKER_ACTION_SECONDS if mode != ORDINARY else DEFAULT_ACTION_SECONDS
         )
+        rec = venue.recorder
+        received_ns = venue.feed.now_ns()
+        stamp: Optional[tuple[int, int]] = None
+        token_seen: Optional[str] = None
+
+        def record(result: str, status: int, code: Optional[str] = None, po: Optional[PaperOrder] = None) -> None:
+            if not rec.enabled:
+                return
+            rec.command(
+                command=_COMMAND_NAME[mode],
+                account_hash=account_key(req.account_id),
+                received_ns=received_ns,
+                result=result,
+                http_status=status,
+                code=code,
+                stamp=stamp,
+                client_order_id=req.client_order_id,
+                order_id=po.order_id if po is not None else None,
+                market_id=req.market_id,
+                token_id=token_seen or req.token_id,
+                outcome=req.outcome,
+                side=req.side,
+                size_usdc=req.size_usdc,
+                limit_price=req.limit_price,
+                post_only=maker,
+                fill_or_kill=taker,
+                request={
+                    "action_deadline_at_ms": req.action_deadline_at_ms,
+                    "starting_balance_usdc": req.starting_balance_usdc,
+                    "attributes": req.attributes,
+                },
+                receipt=_receipt(po) if po is not None else None,
+            )
+
         try:
             account = account_of(venue, req.account_id, req.starting_balance_usdc)
             condition = _condition_of(req)
             market = await venue.market(condition, deadline)
             iid, token = _leg(req, market, condition, mode)
+            token_seen = token
             if not await venue.wait_ready(market, deadline):
                 raise VenueError(422, "paper_book_unavailable", "book_not_ready")
             # Synchronous from here: no later event can interleave
             # (COMMANDS_AT_RECEIPT), and expired work never starts.
             deadline.remaining()
             venue.prepare(account, market)
+            stamp = rec.stamp()  # ordered before the fills this command causes
             po = account.place(
                 instrument=venue.feed.instrument(iid),
                 side=req.side,
@@ -487,6 +558,7 @@ def create_app(feed: Any = None, market_source: Any = None) -> FastAPI:
                     raise VenueError(502, "paper_taker_fill_incoherent", po.status.name)
                 raise VenueError(409, ERROR_FOK_NO_MATCH, po.status.name)
         except TimeoutError:
+            record("expired", 504, ERROR_ACTION_EXPIRED)
             raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
         except VenueError as exc:
             detail = exc.detail
@@ -494,6 +566,7 @@ def create_app(feed: Any = None, market_source: Any = None) -> FastAPI:
                 detail = ERROR_MAKER_REFUSED
             elif taker and exc.status == 422:
                 detail = _taker_refusal(exc)
+            record("refused", exc.status, f"{detail}:{exc.reason}" if exc.reason else str(detail))
             log.info(
                 "place_order refused",
                 extra={
@@ -521,6 +594,7 @@ def create_app(feed: Any = None, market_source: Any = None) -> FastAPI:
                 "fees_usdc": po.fees_paid,
             },
         )
+        record("accepted", 200, po=po)
         return _receipt(po)
 
     @app.post("/place-order")
@@ -559,17 +633,52 @@ def create_app(feed: Any = None, market_source: Any = None) -> FastAPI:
     ) -> Response:
         venue = venue_of()
         account = account_of(venue, account_id, starting_balance_usdc)
+        rec = venue.recorder
+        received_ns = venue.feed.now_ns()
+        stamp: Optional[tuple[int, int]] = None
         po = account.orders.get(order_id)
+
+        def record(result: str, status: int, code: Optional[str] = None) -> None:
+            if not rec.enabled:
+                return
+            rec.command(
+                command="cancel",
+                account_hash=account.key,
+                received_ns=received_ns,
+                result=result,
+                http_status=status,
+                code=code,
+                stamp=stamp,
+                client_order_id=po.client_order_id if po is not None else "",
+                order_id=order_id,
+                market_id=po.market_id if po is not None else "",
+                token_id=po.token_id if po is not None else None,
+                outcome=po.outcome if po is not None else "",
+                side=po.side if po is not None else "",
+                request={"action_deadline_at_ms": action_deadline_at_ms},
+            )
+
         if po is None:
-            raise _missing_order(order_id, account)
-        await settled(venue, action_deadline_at_ms)
+            exc = _missing_order(order_id, account)
+            record("refused", exc.status_code, ERROR_SIMULATOR_STATE_LOST if exc.status_code == 410 else ERROR_NOT_FOUND)
+            raise exc
+        try:
+            await settled(venue, action_deadline_at_ms)
+        except HTTPException as exc:
+            record("expired", exc.status_code, ERROR_ACTION_EXPIRED)
+            raise
         if action_deadline_at_ms is not None and time.time() * 1000 >= action_deadline_at_ms:
+            record("expired", 504, ERROR_ACTION_EXPIRED)
             raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
+        stamp = rec.stamp()
         canceled = account.cancel(po)
         if account.faulted is not None:
+            record("refused", 503, "paper_account_faulted")
             raise HTTPException(status_code=503, detail="paper_account_faulted")
         if not canceled:
+            record("not_open", 404, ERROR_NOT_FOUND)
             raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+        record("canceled", 204)
         log.info(
             "order cancelled",
             extra={"event": EVENT_CANCEL_COMPLETE, "order_id": order_id, "client_order_id": po.client_order_id},
