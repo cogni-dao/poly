@@ -55,3 +55,11 @@ sweeps -0.36; T19: front of queue -0.58 c at 60 s against back -2.04 c) and from
  rests alone at the front. Fill rule as addendum 1, with queue ahead = displayed size at the new price 1,000 ms
  before (0 when the price improves the book).
 Its clean read is a fresh capture window (games not yet recorded) or the paper arm itself.
+
+Addendum 3 (2026-12-22 ~00:50Z, after a fresh review of PR #664; all B-series output had been read).
+Correction, not a new candidate: the B-series counted every print as a fill, so one sweep (several prints, or a
+SELL on A plus the mirrored BUY on B) counted several times. A resting 5-share bid fills once. Primary results now
+keep one fill per leg per 5 s (the planner cycle): results-b1-dedupe.txt, results-k4-dedupe.txt. DEDUPE=0
+reproduces the first read (results-b1.txt, results-k4.txt). The B-series reads production config P only; the
+regime-U wording above applies to the planner-level run. The pass rule is unchanged. FIT picks under dedupe:
+K1 0.5 (-5.18), K2 0.5 tick (-4.60), K3 50 (keeps 31%; -5.75).

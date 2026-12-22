@@ -23,6 +23,9 @@ import {
 
 const LAG_MS = 1_000;
 const HORIZONS = [60_000, 300_000] as const;
+/** Addendum 3: one fill per leg per 5 s (the planner cycle). DEDUPE=0 reproduces results-b1.txt. */
+const DEDUPE = process.env.DEDUPE !== "0";
+const DEDUPE_MS = 5_000;
 /** K4 (addendum 2): PRICE=ceil rounds the bid toward the touch; default floor is production. */
 const ROUND = process.env.PRICE === "ceil" ? Math.ceil : Math.floor;
 
@@ -38,6 +41,7 @@ interface Snap {
 
 interface Opp {
 	event: string;
+	token: string;
 	split: "FIT" | "TEST";
 	t: number;
 	q: number;
@@ -203,6 +207,7 @@ async function oneCapture(file: string): Promise<Opp[]> {
 				: lag.mid;
 		out.push({
 			event: cap.header.eventSlug,
+			token: p.token,
 			split,
 			t: p.t,
 			q,
@@ -218,7 +223,16 @@ async function oneCapture(file: string): Promise<Opp[]> {
 			}),
 		});
 	}
-	return out;
+	// Addendum 3 (review of PR #664): a resting 5-share bid fills once. Keep the
+	// first opportunity per leg and drop later ones within DEDUPE_MS, so one sweep
+	// (several prints, or a SELL on A plus the mirrored BUY on B) counts once.
+	const lastKept = new Map<string, number>();
+	return out.filter((o) => {
+		const prev = lastKept.get(o.token);
+		if (DEDUPE && prev !== undefined && o.t - prev < DEDUPE_MS) return false;
+		lastKept.set(o.token, o.t);
+		return true;
+	});
 }
 
 function stats(xs: Opp[], h: 0 | 1) {
@@ -259,7 +273,7 @@ async function main() {
 	}
 	const fmt = (x: number) => (Number.isFinite(x) ? x.toFixed(2) : "–");
 	console.log(
-		`B-SERIES: CHOOSES AN EXPERIMENT, NEVER JUDGES A PRESET (bid rounding ${process.env.PRICE === "ceil" ? "ceil (K4)" : "floor (production)"})`,
+		`B-SERIES: CHOOSES AN EXPERIMENT, NEVER JUDGES A PRESET (bid rounding ${process.env.PRICE === "ceil" ? "ceil (K4)" : "floor (production)"}; ${DEDUPE ? "one fill per leg per 5 s" : "every print, no dedupe"})`,
 	);
 	for (const split of ["FIT", "TEST"] as const) {
 		const s = all.filter((o) => o.split === split);
