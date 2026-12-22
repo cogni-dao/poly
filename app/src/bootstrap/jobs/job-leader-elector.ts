@@ -47,6 +47,7 @@
  *     cut off from the database demotes (jobs stopped FIRST) before the server's
  *     idle timeout frees the lock for a standby. See DEFAULT_LEADER_PROBE_TIMEOUT_MS.
  * Links: work/items/task.5016,
+ *   knowledge/poly-service-pool-design (leaderSession for the maker control poll),
  *   src/adapters/server/db/job-leader-lock.client.ts (session adapter),
  *   src/features/trading/order-ledger.ts (advisory keyspace note),
  *   src/bootstrap/jobs/syncGovernanceSchedules.job.ts (sibling
@@ -135,7 +136,29 @@ export interface LeaderLockSession {
 	 * session so other pods can see it. Never throws. Optional for fakes.
 	 */
 	advertiseQualified?(iat: number): Promise<void>;
+	/**
+	 * bug.5293 (poly-service-pool-design, REACH): run one maker control read on
+	 * this session's pinned connection, beside the heartbeat. Throws
+	 * `leader_session_broken` synchronously once the connection has closed and
+	 * never re-dials (DEAD_SESSION_IS_NEVER_QUERIED). The caller never cancels
+	 * the returned query: a cancel could land on the heartbeat. Optional so
+	 * unit-test fakes stay flat.
+	 */
+	readMakerControls?<T>(query: (sql: PinnedSql) => T): T;
 }
+
+/** The pinned connection's tagged-template call, as the control read uses it. */
+export type PinnedSql = (
+	strings: TemplateStringsArray,
+	...values: unknown[]
+) => Promise<unknown[]>;
+
+/** What `leaderSession()` hands the maker control store (bug.5293). */
+export interface LeaderControlReader {
+	readMakerControls<T>(query: (sql: PinnedSql) => T): T;
+}
+
+export const LEADER_SESSION_BROKEN = "leader_session_broken" as const;
 
 /** A qualified newer build's leader-lock session seen in pg_stat_activity. */
 export interface LeaderContender {
@@ -187,6 +210,8 @@ export interface JobLeaderElectorDeps {
 	 * Absent = never qualified (today's behavior).
 	 */
 	qualifiedIat?: () => number;
+	/** Clock for `leaderSession()` freshness; default `Date.now`. */
+	now?: () => number;
 	/** Wake-up registration for the moment this process is qualified. */
 	onQualified?: (listener: () => void) => void;
 	/**
@@ -203,6 +228,13 @@ export const YIELD_DRAIN_TIMEOUT_MS = 15_000;
 export interface JobLeaderElectorHandle {
 	/** True while this instance holds the lock and its jobs are started. */
 	isLeader(): boolean;
+	/**
+	 * bug.5293 (REACH): the lock session while this pod leads and its last lock
+	 * probe answered within heartbeat + probe timeout, else `null`. The acquire
+	 * probe stamps that time, so the first poll after a handover already sees
+	 * the session. `null` also when the session cannot run a control read.
+	 */
+	leaderSession(): LeaderControlReader | null;
 	/** Stop electing: stop jobs if leader, release the lock, clear timers. */
 	stop(): Promise<void>;
 }
@@ -238,6 +270,9 @@ export function startJobLeaderElector(
 	let timer: ReturnType<typeof setTimeout> | null = null;
 	let ticking = false;
 	let standbyLogged = false;
+	/** Wall time of the last lock probe that answered (bug.5293 REACH). */
+	let lastProbeOkAtMs: number | null = null;
+	const now = deps.now ?? Date.now;
 
 	/** Real-backend snapshot (bug.5066) for log lines; never throws. */
 	async function stats(): Promise<Record<string, unknown>> {
@@ -327,6 +362,7 @@ export function startJobLeaderElector(
 	async function disposeSession(): Promise<void> {
 		const s = session;
 		session = null;
+		lastProbeOkAtMs = null;
 		if (s) {
 			try {
 				await s.dispose();
@@ -435,6 +471,7 @@ export function startJobLeaderElector(
 			let acquired: boolean;
 			try {
 				acquired = await probe(session);
+				lastProbeOkAtMs = now();
 			} catch (err) {
 				// Connection died — or went silent (ProbeTimeoutError). If leader:
 				// the lock is auto-released server-side once the session ends (now,
@@ -566,6 +603,16 @@ export function startJobLeaderElector(
 
 	return {
 		isLeader: () => leader,
+		leaderSession: () => {
+			const s = session;
+			if (!leader || stopped || !s?.readMakerControls) return null;
+			if (
+				lastProbeOkAtMs === null ||
+				now() - lastProbeOkAtMs > heartbeatMs + probeTimeoutMs
+			)
+				return null;
+			return s as LeaderControlReader;
+		},
 		stop: async () => {
 			if (stopped) return;
 			stopped = true;

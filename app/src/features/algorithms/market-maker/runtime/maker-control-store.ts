@@ -1,13 +1,26 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+/**
+ * Module: `@features/algorithms/market-maker/runtime/maker-control-store`
+ * Purpose: Maker control rows: the leader's 1 s control read and the
+ *   observation writes.
+ * Scope: Statements and their bounds. No control logic.
+ * Invariants: the rules live in the hub atom below (Maker control read
+ *   isolation); this file never cancels on the leader session.
+ * Side-effects: IO (database reads and writes)
+ * Links: knowledge/poly-service-pool-design, work/items/bug.5293,
+ *   work/items/bug.5200
+ * @internal
+ */
+
 import type { Database } from "@cogni/db-client";
 import { sql } from "drizzle-orm";
-
 import {
 	noteServiceReadTimeout,
 	serviceReadStalledError,
 } from "@/shared/db/service-read-stall";
+import { EVENT_NAMES } from "@/shared/observability/events";
 
 export type MakerControlKey = {
 	billingAccountId: string;
@@ -72,6 +85,50 @@ function readTimeoutError(): Error & { code: string } {
 	});
 }
 
+/** The leader session's tagged-template call (bug.5293); structural, no bootstrap import. */
+export type MakerControlSql = (
+	strings: TemplateStringsArray,
+	...values: unknown[]
+) => Promise<unknown[]>;
+
+/** The job-leader lock session as the control poll sees it (bug.5293 REACH). */
+export type MakerControlLeaderReader = {
+	readMakerControls<T>(query: (sql: MakerControlSql) => T): T;
+};
+
+export type MakerControlConnection = "leader" | "read";
+
+/** Thrown with code `leader_read_stalled` when a leader-session read never reached its backend. */
+export const LEADER_READ_STALLED = "leader_read_stalled" as const;
+const LEADER_SESSION_BROKEN = "leader_session_broken";
+
+/** After this many consecutive failed leader polls the poll reads on `readDb` (bug.5293 FALLBACK). */
+export const MAKER_CONTROL_LEADER_FAILURES_BEFORE_FALLBACK = 2;
+/** While fallen back after failures, the poll retries the session this often (one heartbeat). */
+export const MAKER_CONTROL_LEADER_RETRY_MS = 10_000;
+/** The `poly.maker_control.connection` summary window. */
+export const MAKER_CONTROL_CONNECTION_WINDOW_MS = 60_000;
+
+type FallbackReason = "no_session" | "failures" | "broken";
+
+function leaderReadStalledError(): Error & { code: string } {
+	return Object.assign(new Error(LEADER_READ_STALLED), {
+		code: LEADER_READ_STALLED,
+	});
+}
+
+function tagConnection(error: unknown, connection: MakerControlConnection) {
+	if (typeof error === "object" && error !== null) {
+		try {
+			(error as { connection?: MakerControlConnection }).connection =
+				connection;
+		} catch {
+			// Frozen error object: the line simply lacks the field.
+		}
+	}
+	return error;
+}
+
 type InFlightRead = {
 	pending: PendingRead<unknown>;
 	/** A caller's deadline expired while the read had not started on a backend. */
@@ -80,21 +137,84 @@ type InFlightRead = {
 	lateJoins: number;
 };
 
+export type MakerControlStoreOptions = {
+	/**
+	 * bug.5293 (poly-service-pool-design, REACH): the job-leader lock session
+	 * while this pod leads with a fresh heartbeat, else `null`. Resolved on
+	 * every poll. Absent = every poll reads on `readDb` (pre-bug.5293).
+	 */
+	leaderSession?: () => MakerControlLeaderReader | null;
+	/** Sink for the per-minute `poly.maker_control.connection` line. */
+	emit?: (fields: Record<string, unknown>, message: string) => void;
+	/** Wall clock for the fallback retry and the summary window; default `Date.now`. */
+	nowMs?: () => number;
+};
+
 /** Service-role runtime port. Account API writes use the authorized tenant transaction. */
-export function createMakerControlStore(db: Database, readDb: Database = db) {
+export function createMakerControlStore(
+	db: Database,
+	readDb: Database = db,
+	options: MakerControlStoreOptions = {},
+) {
 	const inFlight = new Map<string, InFlightRead>();
+	const nowMs = options.nowMs ?? Date.now;
+
+	// bug.5293 FALLBACK state. A new session object (handover, re-created
+	// session) starts a new generation: its pending-read key differs, so a stuck
+	// read of an old session can never fail-fast the new one, and the failure
+	// count starts over.
+	let leaderSeen: MakerControlLeaderReader | null = null;
+	let leaderGeneration = 0;
+	let leaderFailures = 0;
+	let lastLeaderAttemptAtMs = Number.NEGATIVE_INFINITY;
+	let current: MakerControlConnection | null = null;
+	let windowStartMs = nowMs();
+	const windowCounts = {
+		leader_polls: 0,
+		read_polls: 0,
+		leader_failed: 0,
+		fallback_no_session: 0,
+		fallback_failures: 0,
+		fallback_broken: 0,
+	};
+	const flushWindow = (atMs: number) => {
+		if (atMs - windowStartMs < MAKER_CONTROL_CONNECTION_WINDOW_MS) return;
+		if (options.emit && current !== null) {
+			options.emit(
+				{
+					event: EVENT_NAMES.POLY_MAKER_CONTROL_CONNECTION,
+					connection: current,
+					window_ms: Math.round(atMs - windowStartMs),
+					...windowCounts,
+				},
+				"maker control read connection",
+			);
+		}
+		windowStartMs = atMs;
+		for (const k of Object.keys(windowCounts) as Array<
+			keyof typeof windowCounts
+		>)
+			windowCounts[k] = 0;
+	};
 
 	// bug.5200: a read that never reached a backend is joined at most once after a
 	// caller's deadline missed it; later callers fail fast with service_read_stalled
 	// instead of queueing behind it. The read-pool watchdog then recycles the client,
 	// which settles (and evicts) the stuck read.
+	// bug.5293 NO_CLIENT_CANCEL: on the leader session the deadline only rejects the
+	// caller. It never cancels (a cancel could kill the heartbeat's lock probe) and
+	// never feeds the read-pool watchdog; the session's 2 s statement_timeout ends
+	// the statement server-side.
 	const runBoundedRead = async <T>(
 		key: string,
 		start: () => PendingRead<T>,
+		connection: MakerControlConnection = "read",
 	): Promise<T> => {
+		const onRead = connection === "read";
 		let entry = inFlight.get(key);
 		if (entry?.missedUnstarted && !isActiveBackendQuery(entry.pending)) {
 			if (entry.lateJoins >= 1) {
+				if (!onRead) throw leaderReadStalledError();
 				noteServiceReadTimeout(readDb);
 				throw serviceReadStalledError();
 			}
@@ -120,13 +240,13 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const deadline = new Promise<never>((_, reject) => {
 			timer = setTimeout(() => {
-				if (isActiveBackendQuery(pending)) {
+				if (onRead && isActiveBackendQuery(pending)) {
 					if (inFlight.get(key) === owned) inFlight.delete(key);
 					void Promise.resolve(pending.cancel?.()).catch(() => {});
-				} else {
+				} else if (!isActiveBackendQuery(pending)) {
 					owned.missedUnstarted = true;
 				}
-				noteServiceReadTimeout(readDb);
+				if (onRead) noteServiceReadTimeout(readDb);
 				reject(readTimeoutError());
 			}, MAKER_CONTROL_READ_TIMEOUT_MS);
 		});
@@ -134,6 +254,106 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 			return await Promise.race([pending, deadline]);
 		} finally {
 			if (timer !== undefined) clearTimeout(timer);
+		}
+	};
+
+	const listControlsQuery = (client: MakerControlSql, environment: string) =>
+		client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.config, c.risk_start, c.updated_at,
+ (o.observed_revision=c.revision and o.stop_status='ENABLED') prior_enabled
+ from poly_algorithm_controls c left join poly_algorithm_observations o using (billing_account_id,environment,algorithm_id)
+ where c.algorithm_id = 'poly.market-maker.two-sided' and c.environment = ${environment} order by c.updated_at desc limit 101` as unknown as PendingRead<
+			unknown[]
+		>;
+
+	const readOn = async (
+		connection: MakerControlConnection,
+		key: string,
+		start: () => PendingRead<unknown[]>,
+	): Promise<unknown[]> => {
+		current = connection;
+		windowCounts[connection === "leader" ? "leader_polls" : "read_polls"] += 1;
+		try {
+			return await runBoundedRead(key, start, connection);
+		} catch (error) {
+			throw tagConnection(error, connection);
+		}
+	};
+
+	const readOnReadDb = (environment: string, reason: FallbackReason) => {
+		windowCounts[`fallback_${reason}`] += 1;
+		return readOn("read", `listMakerControls:${environment}:read`, () =>
+			listControlsQuery(
+				readDb.$client as unknown as MakerControlSql,
+				environment,
+			),
+		);
+	};
+
+	/** bug.5293 REACH + FALLBACK: the leader session when usable, else `readDb`. */
+	const readControls = async (environment: string): Promise<unknown[]> => {
+		const atMs = nowMs();
+		flushWindow(atMs);
+		if (!options.leaderSession) {
+			return readOn("read", `listMakerControls:${environment}:read`, () =>
+				listControlsQuery(
+					readDb.$client as unknown as MakerControlSql,
+					environment,
+				),
+			);
+		}
+		let leader: MakerControlLeaderReader | null = null;
+		try {
+			leader = options.leaderSession();
+		} catch {
+			leader = null;
+		}
+		if (!leader) return readOnReadDb(environment, "no_session");
+		if (leader !== leaderSeen) {
+			leaderSeen = leader;
+			leaderGeneration += 1;
+			leaderFailures = 0;
+		}
+		if (
+			leaderFailures >= MAKER_CONTROL_LEADER_FAILURES_BEFORE_FALLBACK &&
+			atMs - lastLeaderAttemptAtMs < MAKER_CONTROL_LEADER_RETRY_MS
+		)
+			return readOnReadDb(environment, "failures");
+		lastLeaderAttemptAtMs = atMs;
+		const session = leader;
+		const key = `listMakerControls:${environment}:leader:${leaderGeneration}`;
+		let started: PendingRead<unknown[]> | undefined;
+		try {
+			started = inFlight.has(key)
+				? undefined
+				: session.readMakerControls((client) =>
+						listControlsQuery(client, environment),
+					);
+		} catch (error) {
+			if (
+				typeof error === "object" &&
+				error !== null &&
+				(error as { code?: unknown }).code === LEADER_SESSION_BROKEN
+			)
+				return readOnReadDb(environment, "broken");
+			current = "leader";
+			windowCounts.leader_polls += 1;
+			windowCounts.leader_failed += 1;
+			leaderFailures += 1;
+			throw tagConnection(error, "leader");
+		}
+		try {
+			const rows = await readOn("leader", key, () => {
+				if (started) return started;
+				return session.readMakerControls((client) =>
+					listControlsQuery(client, environment),
+				);
+			});
+			leaderFailures = 0;
+			return rows;
+		} catch (error) {
+			windowCounts.leader_failed += 1;
+			leaderFailures += 1;
+			throw error;
 		}
 	};
 
@@ -160,16 +380,7 @@ export function createMakerControlStore(db: Database, readDb: Database = db) {
 		async listMakerControls(
 			environment: string,
 		): Promise<MakerControlRecord[]> {
-			const rows = await runBoundedRead(
-				`listMakerControls:${environment}`,
-				() =>
-					readDb.$client`select c.billing_account_id, c.environment, c.algorithm_id, c.desired_enabled, c.revision, c.config, c.risk_start, c.updated_at,
- (o.observed_revision=c.revision and o.stop_status='ENABLED') prior_enabled
- from poly_algorithm_controls c left join poly_algorithm_observations o using (billing_account_id,environment,algorithm_id)
- where c.algorithm_id = 'poly.market-maker.two-sided' and c.environment = ${environment} order by c.updated_at desc limit 101` as unknown as PendingRead<
-						unknown[]
-					>,
-			);
+			const rows = await readControls(environment);
 			return (
 				rows as unknown as Array<{
 					billing_account_id: string;

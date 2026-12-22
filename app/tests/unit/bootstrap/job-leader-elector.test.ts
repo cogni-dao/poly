@@ -627,4 +627,92 @@ describe("job-leader-elector state machine", () => {
 			),
 		).toHaveLength(0);
 	});
+
+	describe("leaderSession() for the maker control poll (bug.5293 REACH)", () => {
+		const withReader = (session: FakeSession): FakeSession =>
+			Object.assign(session, {
+				readMakerControls: <T>(query: (sql: never) => T): T =>
+					query((() => Promise.resolve([])) as never),
+			});
+
+		it("is the session while leading and null on standby", async () => {
+			const held = withReader(makeSession([false]));
+			const { handle: h } = start({
+				sessions: [held],
+				startJobs: vi.fn(),
+				stopJobs: vi.fn(),
+			});
+			await flushMicrotasks();
+			expect(h.isLeader()).toBe(false);
+			expect(h.leaderSession()).toBeNull();
+		});
+
+		it("is set by the acquire probe and kept fresh by each heartbeat", async () => {
+			const session = withReader(makeSession([true]));
+			const { handle: h } = start({
+				sessions: [session],
+				startJobs: vi.fn(),
+				stopJobs: vi.fn(),
+			});
+			await flushMicrotasks();
+			expect(h.leaderSession()).toBe(session);
+			await advance(HEARTBEAT_MS * 5);
+			expect(h.leaderSession()).toBe(session);
+		});
+
+		it("stays usable until heartbeat + probe timeout after the last answered probe, then goes null with the fence", async () => {
+			const session = withReader({
+				...makeSession([true]),
+				tryAcquire: vi
+					.fn<() => Promise<boolean>>()
+					.mockResolvedValueOnce(true)
+					.mockImplementation(() => new Promise<boolean>(() => {})),
+			});
+			const { handle: h } = start({
+				sessions: [session],
+				startJobs: vi.fn(),
+				stopJobs: vi.fn(),
+			});
+			await flushMicrotasks();
+			expect(h.leaderSession()).toBe(session);
+			// The heartbeat at HEARTBEAT_MS hangs. The session stays usable until
+			// heartbeat + probe timeout after the acquire, then the fence demotes.
+			await advance(HEARTBEAT_MS + DEFAULT_LEADER_PROBE_TIMEOUT_MS - 1);
+			expect(h.isLeader()).toBe(true);
+			expect(h.leaderSession()).toBe(session);
+			await advance(1);
+			expect(h.isLeader()).toBe(false);
+			expect(h.leaderSession()).toBeNull();
+		});
+
+		it("goes null at once on a heartbeat session error and after stop()", async () => {
+			const session = withReader(makeSession([true, new Error("closed")]));
+			const next = withReader(makeSession([true]));
+			const { handle: h } = start({
+				sessions: [session, next],
+				startJobs: vi.fn(),
+				stopJobs: vi.fn(),
+			});
+			await flushMicrotasks();
+			expect(h.leaderSession()).toBe(session);
+			await advance(HEARTBEAT_MS);
+			expect(h.isLeader()).toBe(false);
+			expect(h.leaderSession()).toBeNull();
+			await advance(RETRY_MS);
+			expect(h.leaderSession()).toBe(next);
+			await h.stop();
+			expect(h.leaderSession()).toBeNull();
+		});
+
+		it("is null for a session that cannot run a control read", async () => {
+			const { handle: h } = start({
+				sessions: [makeSession([true])],
+				startJobs: vi.fn(),
+				stopJobs: vi.fn(),
+			});
+			await flushMicrotasks();
+			expect(h.isLeader()).toBe(true);
+			expect(h.leaderSession()).toBeNull();
+		});
+	});
 });
