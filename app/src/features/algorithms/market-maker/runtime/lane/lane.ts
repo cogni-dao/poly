@@ -2556,7 +2556,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		for (const id of ranked) {
 			if (
 				selected.size >= deps.lane.config.observationSlots - sessions.size ||
-				!live()
+				!live() ||
+				!executionEnabled
 			)
 				break;
 			if (sessions.has(id)) continue;
@@ -2588,6 +2589,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				continue;
 			try {
 				const tokens = await deps.readConditionTokens(id);
+				// bug.5317: Off arrived while the tokens were read: open no feed.
+				if (!executionEnabled) break;
 				if (
 					!live() ||
 					!tokens ||

@@ -1177,6 +1177,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			noMetadata: false,
 			/** bug.5317: a scan waits here; tests hold it to flip the switch mid-scan. */
 			scanGate: Promise.resolve() as Promise<void>,
+			tokensGate: Promise.resolve() as Promise<void>,
 		};
 		const tokens = [
 			{ tokenId: TOKEN_A, outcome: "A" },
@@ -1315,8 +1316,10 @@ describe("market-maker slate (task.1791071066)", () => {
 					pageCapRows: 2500,
 				};
 			},
-			readConditionTokens: async (id) =>
-				opts.tokensUnreadable?.has(id) ? null : tokens,
+			readConditionTokens: async (id) => {
+				await scenario.tokensGate;
+				return opts.tokensUnreadable?.has(id) ? null : tokens;
+			},
 			createFeed: (assignment) => {
 				feedsCreated += 1;
 				const market = required(
@@ -2596,6 +2599,23 @@ describe("market-maker slate (task.1791071066)", () => {
 		expect(h.observed()).toEqual([]);
 		await h.run();
 		await tick();
+		expect(h.observed()).toEqual([]);
+		await h.lane.stop();
+	});
+
+	it("Off arriving while a scan reads market tokens opens no feed (bug.5317)", async () => {
+		const h = slateLane({ maxMarkets: 2, live: games.slice(0, 2) });
+		let release = () => {};
+		h.scenario.tokensGate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		await h.control(true);
+		await tick();
+		await h.control(false);
+		release();
+		await tick();
+		await tick();
+		expect(h.feedsCreated()).toBe(0);
 		expect(h.observed()).toEqual([]);
 		await h.lane.stop();
 	});
