@@ -16,3 +16,7 @@ next-env.d.ts
 .context
 .cogni/.cognition-cache.md
 .playwright-cli/
+
+# Python bytecode (task.1791071223)
+__pycache__/
+*.pyc
