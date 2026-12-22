@@ -400,6 +400,31 @@ export const PolyAlgorithmSlateSchema = z.object({
 	items: z.array(PolyAlgorithmSlateItemSchema).max(24),
 	/** The market-ranker version that ranked this slate (task.1791071176); absent before it. */
 	selectorVersion: z.string().min(1).max(64).optional(),
+	/**
+	 * bug.5268: present while a lane torn down for a stale control read is not yet
+	 * back, naming what holds it. Read from the database, not from logs.
+	 */
+	reenableBlocked: z
+		.object({
+			tornDownAt: z.string(),
+			checkedAt: z.string(),
+			busy: z.boolean(),
+			stopPending: z.boolean(),
+			inflight: z.number().int().nonnegative(),
+			sweeping: z.boolean(),
+			sweepAttempts: z.number().int().nonnegative(),
+			bootFailures: z.number().int().nonnegative(),
+			sweep: z
+				.object({
+					venueUnread: z.boolean(),
+					unknownOrder: z.boolean(),
+					unstable: z.boolean(),
+					notQuiet: z.boolean(),
+					incomplete: z.boolean(),
+				})
+				.nullable(),
+		})
+		.optional(),
 });
 export type PolyAlgorithmSlate = z.infer<typeof PolyAlgorithmSlateSchema>;
 

@@ -203,6 +203,10 @@ export function startMakerControlRuntime(deps: {
 	// receipt with subsequent slate events without rerunning maintenance.
 	let lastExpiry: { completed_at: string; count: number } | undefined;
 	const slateInFlight = new Set<string>();
+	const slateKey = (account: string, digest: string) => {
+		const blocker = reenableBlocker.get(account);
+		return blocker ? `${digest}|${JSON.stringify(blocker)}` : digest;
+	};
 	const flushSlate = (account: string) => {
 		const setSlate = deps.store.setObservationSlate;
 		if (!setSlate || !active() || slateInFlight.has(account)) return;
@@ -213,15 +217,16 @@ export function startMakerControlRuntime(deps: {
 		const latest = latestSlates.get(account);
 		if (!latest) return;
 		const persisted = persistedSlates.get(account);
+		const blocker = reenableBlocker.get(account);
+		const attemptDigest = slateKey(account, latest.snapshot.digest);
 		if (
 			persisted &&
 			persisted.revision === observedRev &&
-			persisted.digest === latest.snapshot.digest
+			persisted.digest === attemptDigest
 		) {
 			return;
 		}
 		slateInFlight.add(account);
-		const attemptDigest = latest.snapshot.digest;
 		let succeeded = false;
 		void Promise.resolve(
 			setSlate(
@@ -240,6 +245,7 @@ export function startMakerControlRuntime(deps: {
 						...(latest.snapshot.selectorVersion
 							? { selectorVersion: latest.snapshot.selectorVersion }
 							: {}),
+						...(blocker ? { reenableBlocked: blocker } : {}),
 					},
 				},
 			),
@@ -295,7 +301,8 @@ export function startMakerControlRuntime(deps: {
 				if (
 					nextLatest &&
 					nextObservedRev !== undefined &&
-					(nextLatest.snapshot.digest !== nextPersisted?.digest ||
+					(slateKey(account, nextLatest.snapshot.digest) !==
+						nextPersisted?.digest ||
 						nextObservedRev !== nextPersisted?.revision)
 				) {
 					flushSlate(account);
@@ -758,8 +765,67 @@ export function startMakerControlRuntime(deps: {
 	const graceWarnLogged = new Set<string>();
 	// bug.5268: when the stale-read grace ended for a running lane, for the re-enable line.
 	const staleTeardownAtMs = new Map<string, number>();
+	// bug.5268: why a torn-down lane is not back yet. The last account sweep's
+	// verdict and the last line written, so the line fires on a change only.
+	type SweepVerdict = {
+		venueUnread: boolean;
+		unknownOrder: boolean;
+		unstable: boolean;
+		notQuiet: boolean;
+		incomplete: boolean;
+	};
+	const lastSweepVerdict = new Map<string, SweepVerdict>();
+	const reenableBlockedSig = new Map<string, { sig: string; at: number }>();
+	/** What the account read shows next to the slate while a torn-down lane is held back. */
+	const reenableBlocker = new Map<string, Record<string, unknown>>();
 	let closed = false;
 	const active = () => !closed && deps.current();
+
+	const clearReenableBlocker = (account: string) => {
+		lastSweepVerdict.delete(account);
+		reenableBlockedSig.delete(account);
+		if (reenableBlocker.delete(account)) flushSlate(account);
+	};
+
+	const reportReenableBlocked = (account: string, revision: number) => {
+		const tornDownAt = staleTeardownAtMs.get(account);
+		if (tornDownAt === undefined || admitted.get(account) === revision) return;
+		const nowMs = performance.now();
+		const backoff = recoveryBackoff.get(account);
+		const fields = {
+			busy: busy.has(account),
+			stopPending: stops.has(account),
+			inflight: inflight.get(account) ?? 0,
+			sweeping: recovering.has(account),
+			sweepAttempts: backoff?.attempts ?? 0,
+			bootFailures: bootBackoff.get(account)?.failures ?? 0,
+			sweep: lastSweepVerdict.get(account) ?? null,
+		};
+		// A change writes at once; an unchanged blocker repeats every minute.
+		const { sweeping: _s, sweepAttempts: _a, ...stable } = fields;
+		const signature = JSON.stringify(stable);
+		const last = reenableBlockedSig.get(account);
+		if (last?.sig === signature && nowMs - last.at < 60_000) return;
+		reenableBlockedSig.set(account, { sig: signature, at: nowMs });
+		const wallNow = Date.now();
+		reenableBlocker.set(account, {
+			tornDownAt: new Date(wallNow - (nowMs - tornDownAt)).toISOString(),
+			checkedAt: new Date(wallNow).toISOString(),
+			...fields,
+		});
+		flushSlate(account);
+		deps.emit(
+			{
+				event: EVENT_NAMES.POLY_MAKER_CONTROL,
+				billing_account_id: account,
+				revision,
+				phase: "lane_reenable_blocked",
+				since_teardown_ms: Math.round(nowMs - tornDownAt),
+				...fields,
+			},
+			"maker lane not re-enabled after a stale control read",
+		);
+	};
 
 	const reconcile = () => {
 		const accounts = new Set<string>([
@@ -1026,6 +1092,7 @@ export function startMakerControlRuntime(deps: {
 							const teardownAt = staleTeardownAtMs.get(account);
 							if (teardownAt !== undefined) {
 								staleTeardownAtMs.delete(account);
+								clearReenableBlocker(account);
 								deps.emit(
 									{
 										event: EVENT_NAMES.POLY_MAKER_CONTROL,
@@ -1215,6 +1282,7 @@ export function startMakerControlRuntime(deps: {
 						continue;
 					}
 					admitted.delete(account);
+					reportReenableBlocked(account, row.revision);
 					let state = started.get(account);
 					if (!state || state.revision !== row.revision) {
 						state = {
@@ -1474,6 +1542,13 @@ export function startMakerControlRuntime(deps: {
 										emitContext: { revision: row.revision },
 									});
 								}
+								lastSweepVerdict.set(account, {
+									venueUnread,
+									unknownOrder: Boolean(unknown),
+									unstable: !stable,
+									notQuiet: !quietAtStart,
+									incomplete: !complete,
+								});
 								recordRecoveryBackoff(account, row.revision, true);
 							}
 							return;
