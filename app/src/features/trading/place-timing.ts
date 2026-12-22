@@ -19,6 +19,9 @@
  *   - LEDGER_INSERT_IS_NOTED_BY_THE_LEDGER: the tenant ledger notes its pending-insert
  *     duration against the intent object it was given (INSERT_BEFORE_PLACE). A caller
  *     that places a different object, or writes the row itself, logs `null`.
+ *   - LEDGER_READ_AGE_IS_NOTED_BY_THE_CALLER (bug.5301): a quote session notes the age
+ *     of the account read its plan used against the intent object; any other caller
+ *     logs `null`.
  *   - ONE_PER_PROCESS (bug.5066): the side channel lives in the process registry.
  * Side-effects: a short unref'd interval timer per placement (the lag probe).
  * Links: work/items/bug.5129, src/shared/observability/placement-stage.ts
@@ -52,6 +55,25 @@ export function noteLedgerInsertMs(intent: object, ms: number): void {
 /** The noted pending-insert duration for this intent object, if any. */
 export function ledgerInsertMsFor(intent: object): number | null {
   return ledgerInsertMsByIntent.get(intent) ?? null;
+}
+
+const ledgerReadAgeMsByIntent = processSingleton(
+  "poly.trading.place-timing.ledger-read-age-ms",
+  () => new WeakMap<object, number>(),
+  { persistent: true }
+);
+
+/**
+ * Record the age of the ledger read the plan used (bug.5301): now minus the start
+ * of the account read that landed, so it includes any wait behind the read gate.
+ */
+export function noteLedgerReadAgeMs(intent: object, ms: number): void {
+  if (Number.isFinite(ms) && ms >= 0) ledgerReadAgeMsByIntent.set(intent, ms);
+}
+
+/** The noted read age for this intent object, if any (null: no plan noted it). */
+export function ledgerReadAgeMsFor(intent: object): number | null {
+  return ledgerReadAgeMsByIntent.get(intent) ?? null;
 }
 
 /**
@@ -111,6 +133,7 @@ export function placeTimingFields(input: {
     collateral_ms: nullable(stage.collateral_ms),
     venue_ms: nullable(stage.venue_ms),
     ledger_insert_ms: ledgerInsertMsFor(input.intent),
+    ledger_read_age_ms: ledgerReadAgeMsFor(input.intent),
     event_loop_lag_max_ms: nullable(input.eventLoopLagMaxMs),
     executor_total_ms: Math.max(0, input.endedAtMs - input.startedAtMs),
   };

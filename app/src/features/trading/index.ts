@@ -94,16 +94,12 @@ export {
 export {
 	createOrderLedger,
 	extractVenueFillRole,
-	ownTradesInput,
 	mergeVenueFillRole,
 	type OrderLedgerDeps,
+	ownTradesInput,
 	SNAPSHOT_DEDUP_ROW_CAP,
 	SNAPSHOT_DEDUP_WINDOW_DAYS,
 } from "./order-ledger";
-export {
-	normalizeOwnTradeConditionId,
-	ownTradesRevisitNeeded,
-} from "./own-trades-recording";
 export {
 	type AlgorithmExposureRow,
 	type AlgorithmExposureWindows,
@@ -146,8 +142,14 @@ export {
 	type VenueTradeHistoryFinalObservation,
 } from "./order-ledger.types";
 export {
+	normalizeOwnTradeConditionId,
+	ownTradesRevisitNeeded,
+} from "./own-trades-recording";
+export {
 	ledgerInsertMsFor,
+	ledgerReadAgeMsFor,
 	noteLedgerInsertMs,
+	noteLedgerReadAgeMs,
 	type PlaceStageTimings,
 	type PlaceTimingOutcome,
 	placeTimingFields,
