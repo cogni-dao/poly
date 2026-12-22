@@ -10,6 +10,7 @@
  */
 
 const MAX_ERROR_MESSAGE_LENGTH = 300;
+const MAX_RAW_MESSAGE_LENGTH = 4_000;
 const MAX_ERROR_LABEL_LENGTH = 80;
 const MAX_CAUSE_DEPTH = 6;
 
@@ -34,17 +35,31 @@ function sanitizedMessage(value: unknown): string | undefined {
 				? value
 				: stringProperty(value, ["message", "detail"]);
 	if (!raw) return undefined;
-	return raw
-		.replace(/\bBearer\s+\S+/gi, "Bearer <redacted>")
-		.replace(
-			/\b(password|token|secret|api[_-]?key|authorization)\s*[=:]\s*\S+/gi,
-			"$1=<redacted>",
-		)
-		.replace(/:\/\/[^@\s/]+@/g, "://<redacted>@")
-		.replace(/'(?:[^']|'')*'/g, "'<redacted>'")
-		.replace(/\s+/g, " ")
-		.trim()
-		.slice(0, MAX_ERROR_MESSAGE_LENGTH);
+	return (
+		// Bound the text before any pattern runs (no pathological backtracking).
+		raw
+			.slice(0, MAX_RAW_MESSAGE_LENGTH)
+			// bug.5266: drizzle's `Failed query: <sql>\nparams: <values>` keeps the SQL
+			// (it names the query) and drops the bound values.
+			.replace(/\n\s*params:[\s\S]*$/, "")
+			.replace(/\bBearer\s+\S+/gi, "Bearer <redacted>")
+			.replace(
+				/\b(password|token|secret|api[_-]?key|authorization)\s*[=:]\s*\S+/gi,
+				"$1=<redacted>",
+			)
+			.replace(/:\/\/[^@\s/]+@/g, "://<redacted>@")
+			.replace(/'(?:[^']|'')*'/g, "'<redacted>'")
+			// Postgres quotes an offending value in double quotes after `: ` or
+			// `value ` (class 22); constraint and relation names stay readable.
+			.replace(/(:\s*|\bvalue\s+)"[^"]*"/gi, '$1"<redacted>"')
+			// A connection failure names its peer: IPv4, IPv6 or host:port.
+			.replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g, "<addr>")
+			.replace(/\[[0-9a-f:]+\](?::\d+)?/gi, "<addr>")
+			.replace(/\b[a-z0-9-]+(?:\.[a-z0-9-]+)*:\d{2,5}\b/gi, "<addr>")
+			.replace(/\s+/g, " ")
+			.trim()
+			.slice(0, MAX_ERROR_MESSAGE_LENGTH)
+	);
 }
 
 function safeLabel(value: string | undefined): string | undefined {

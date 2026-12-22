@@ -65,6 +65,7 @@ import {
 } from "@/shared/db/order-ledger-predicates";
 import { noteServiceReadTimeout } from "@/shared/db/service-read-stall";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import {
 	diagnosticTokenId,
 	summarizeOrderTokens,
@@ -1326,7 +1327,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					billing_account_id: args.billing_account_id,
 					target_id: args.target_id,
 					market_id: args.market_id,
-					err: err instanceof Error ? err.message : String(err),
+					...safeErrorDimensions(err),
 				},
 				"order-ledger findOpenForMarket failed; rethrowing so caller skips this tick",
 			);
