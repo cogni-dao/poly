@@ -98,4 +98,37 @@ describe("safeErrorDimensions", () => {
 		expect(refused.cause_code).toBe("CONNECT_TIMEOUT");
 		expect(refused.cause_message).toBe("write CONNECT_TIMEOUT <addr>");
 	});
+	it("keeps constraint and relation names, redacts values, scrubs dotless and IPv6 peers, and bounds huge input", () => {
+		const unique = safeErrorDimensions({
+			message: "Failed query: select 1",
+			cause: {
+				code: "23505",
+				message:
+					'duplicate key value violates unique constraint "uniq_open_order"',
+			},
+		});
+		expect(unique.cause_message).toContain('"uniq_open_order"');
+
+		const value = safeErrorDimensions({
+			message: "Failed query: select 1",
+			cause: {
+				code: "22003",
+				message: 'value "99999999999" is out of range for type integer',
+			},
+		});
+		expect(value.cause_message).not.toContain("99999999999");
+
+		const peers = safeErrorDimensions({
+			message: "Failed query: select 1",
+			cause: {
+				code: "ECONNREFUSED",
+				message: "connect ECONNREFUSED postgres:5432 [::1]:5432",
+			},
+		});
+		expect(peers.cause_message).toBe("connect ECONNREFUSED <addr> <addr>");
+
+		const started = Date.now();
+		safeErrorDimensions({ message: "a.".repeat(100_000) });
+		expect(Date.now() - started).toBeLessThan(500);
+	});
 });

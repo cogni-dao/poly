@@ -1719,7 +1719,6 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
           intent_side: intent.side,
           intent_usdc: intent.usdcAmount,
           op: "authorize_intent",
-          reason: "backend_unreachable",
           ...safeErrorDimensions(err),
         },
         "poly.authorize.outcome — backend unreachable"
