@@ -583,6 +583,22 @@ export const MARKET_MAKER_FEED_DEFAULTS = Object.freeze({
 	gameRefreshMs: 10_000,
 });
 
+/**
+ * Pure: the longest gap between two good per-game reads the lane accepts: the
+ * polls held plus 2, capped at 60 s (bug.5275). The assignment guard's fed
+ * marks use it with no held polls (bug.5289), so the two never disagree.
+ */
+export function marketMakerGameGapLimitMs(input: {
+	readonly gameRefreshMs?: number | undefined;
+	readonly missedPollsHeld: number;
+}): number {
+	return Math.min(
+		60_000,
+		(2 + input.missedPollsHeld) *
+			(input.gameRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs),
+	);
+}
+
 export interface MarketMakerFactsFeedHandle extends MarketMakerFactsFeed {
 	subscribeMetadata?(onObservation: () => void): () => void;
 	readonly gameGapLimitMs?: number;
@@ -900,11 +916,10 @@ export function createMarketMakerFactsFeed(
 		// held read is lost at the gap check. The hold counts polls, so the limit counts
 		// them too: the polls held, plus the same 2. At 0 the value is exactly today's;
 		// at 1 it is 3 polls, so a held poll cannot trip it. The cap is unchanged.
-		gameGapLimitMs: Math.min(
-			60_000,
-			(2 + missedPollsHeld) *
-				(deps.gameRefreshMs ?? MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs),
-		),
+		gameGapLimitMs: marketMakerGameGapLimitMs({
+			gameRefreshMs: deps.gameRefreshMs,
+			missedPollsHeld,
+		}),
 		gameObservation: () => observation,
 		subscribeGame(onObservation) {
 			gameListeners.add(onObservation);
