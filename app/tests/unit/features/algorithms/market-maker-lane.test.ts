@@ -2500,6 +2500,134 @@ describe("market-maker slate (task.1791071066)", () => {
 			expect(h.started).toEqual([ids[0]]);
 			await h.lane.stop();
 		});
+
+		it("retries a book that has not landed on the first read, then enters, without a drop", async () => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				journal: journalOf([]),
+			});
+			h.scenario.book = "disconnected";
+			await h.prepare();
+			for (let i = 0; i < 3; i++) {
+				h.nowRef.ms += 10_000;
+				await h.poll();
+			}
+			expect(h.started).toEqual([]);
+			expect(h.observed()).toEqual([ids[0]]);
+			expect(h.phase("entry_live_dropped")).toEqual([]);
+			h.scenario.book = "fresh";
+			h.nowRef.ms += 10_000;
+			await h.poll();
+			await tick();
+			expect(h.started).toEqual([ids[0]]);
+			expect(h.phase("entry_live_first_read")).toHaveLength(1);
+			await h.lane.stop();
+		});
+
+		it("logs entry_live_dropped with the reason when a never-armed candidate leaves", async () => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				journal: journalOf([]),
+			});
+			h.scenario.book = "crossed";
+			await h.prepare();
+			h.nowRef.ms += 10_000;
+			await h.poll();
+			expect(h.started).toEqual([]);
+			const dropped = h.phase("entry_live_dropped");
+			expect(dropped).toHaveLength(1);
+			expect(dropped[0]?.reason).toEqual(expect.any(String));
+			expect(dropped[0]?.condition_id).toBe(ids[0]);
+			await h.lane.stop();
+		});
+
+		it("bounds the book grace of a never-armed live candidate by the armed window, from its first read", () => {
+			const startMs = SLATE_NOW - 10 * 60_000;
+			const tokens = [
+				{ tokenId: "tok-a", outcome: "Yes" },
+				{ tokenId: "tok-b", outcome: "No" },
+			] as const;
+			const market = {
+				conditionId: "0xlive",
+				question: "Q",
+				slug: "nba",
+				eventId: "evt",
+				eventSlug: "nba-a-b-2026-12-21",
+				sportTag: "nba",
+				closed: false,
+				acceptingOrders: true,
+				tokens: [...tokens],
+				lifecyclePhase: "live" as const,
+				openingLive: true,
+				state: {
+					id: "g",
+					startedAt: new Date(startMs).toISOString(),
+					live: true,
+					ended: false,
+					period: "Q2",
+					elapsed: null,
+				},
+			};
+			const base = {
+				conditionId: "0xlive",
+				market,
+				previousReadMs: null,
+				gameGapLimitMs: 120_000,
+				factsFailure: { reason: "book_missing" },
+			};
+			const candidate = {
+				eventId: "evt",
+				eventSlug: "nba-a-b-2026-12-21",
+				requiresLivePeriod: false,
+				startMs,
+				ready: false,
+				tokens,
+			};
+			const firstReadMs = SLATE_NOW;
+			const graceMs = MARKET_MAKER_DELAYED_START_NULL_PERIOD_GRACE_MS;
+			// Inside the window from the first read: retry, do not drop.
+			expect(
+				evaluateCandidateObservation({
+					...base,
+					candidate: { ...candidate, liveFirstReadMs: firstReadMs },
+					observedAtMs: firstReadMs + graceMs,
+					entryPhase: "live",
+				}),
+			).toEqual({ lifecycle: "delayed_start_grace" });
+			// Past the window: the same drop as before.
+			expect(
+				evaluateCandidateObservation({
+					...base,
+					candidate: { ...candidate, liveFirstReadMs: firstReadMs },
+					observedAtMs: firstReadMs + graceMs + 1,
+					entryPhase: "live",
+				}),
+			).toEqual({ lifecycle: "dropped", reason: "book_missing" });
+			// Without entryPhase live nothing changes: a never-armed candidate drops.
+			expect(
+				evaluateCandidateObservation({
+					...base,
+					candidate: { ...candidate, liveFirstReadMs: firstReadMs },
+					observedAtMs: firstReadMs,
+				}),
+			).toEqual({ lifecycle: "dropped", reason: "book_missing" });
+			// A non-transient failure is never retried.
+			expect(
+				evaluateCandidateObservation({
+					...base,
+					candidate: { ...candidate, liveFirstReadMs: firstReadMs },
+					observedAtMs: firstReadMs,
+					factsFailure: { reason: "metadata_stale" },
+					entryPhase: "live",
+				}),
+			).toEqual({ lifecycle: "dropped", reason: "metadata_stale" });
+		});
 	});
 
 	it("invalidates an initial dispatch permission across Off and On", async () => {
