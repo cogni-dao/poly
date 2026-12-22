@@ -111,6 +111,7 @@ export function computeMarketMakerSlateDigest(input: {
 	readonly counts: MarketMakerSlateCounts;
 	readonly items: readonly PolyAlgorithmSlateItem[];
 	readonly selectorVersion?: string;
+	readonly restore?: NonNullable<PolyAlgorithmSlate["restore"]>;
 }): string {
 	return createHash("sha256")
 		.update(
@@ -123,6 +124,8 @@ export function computeMarketMakerSlateDigest(input: {
 				...(input.selectorVersion
 					? { selectorVersion: input.selectorVersion }
 					: {}),
+				// Absent keeps the old digest bytes; a decision changes it once.
+				...(input.restore?.length ? { restore: input.restore } : {}),
 			}),
 		)
 		.digest("hex");
@@ -182,6 +185,8 @@ export function buildMarketMakerSlateSnapshot(input: {
 	readonly activeBookSpreadsById?: ReadonlyMap<string, number>;
 	/** The market-ranker version that ranked this slate (task.1791071176). */
 	readonly selectorVersion?: string;
+	/** bug.5288: what the boot restore did with each prior active game. */
+	readonly restore?: NonNullable<PolyAlgorithmSlate["restore"]>;
 }): MarketMakerSlateSnapshot {
 	const candidateIds = new Set<string>([
 		...input.activeIds,
@@ -287,15 +292,18 @@ export function buildMarketMakerSlateSnapshot(input: {
 	const selectorVersion = input.selectorVersion
 		? { selectorVersion: input.selectorVersion }
 		: {};
+	const restore = input.restore?.length ? { restore: input.restore } : {};
 	return {
 		changedAt: new Date(input.nowMs).toISOString(),
 		counts,
 		items,
 		...selectorVersion,
+		...restore,
 		digest: computeMarketMakerSlateDigest({
 			counts,
 			items,
 			...selectorVersion,
+			...restore,
 		}),
 	};
 }

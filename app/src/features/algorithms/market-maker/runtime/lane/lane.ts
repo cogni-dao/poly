@@ -114,6 +114,7 @@ import {
 } from "./facts-feed";
 import {
 	buildMarketMakerSlateSnapshot,
+	MARKET_MAKER_SLATE_ITEM_LIMIT,
 	type MarketMakerSlateRankMeta,
 	type MarketMakerSlateSnapshot,
 } from "./slate";
@@ -1316,11 +1317,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	>();
 	const witnesses = new Map<string, MakerEntry>();
 	/**
-	 * bug.5260: active records a boot recovery could not verify only because
-	 * risk was unreadable. Not in `prepared` (the scan cannot discard them) and
+	 * bug.5260 / bug.5288: active records a boot recovery could not verify yet
+	 * (risk unreadable, a moved start, a cold feed). Not in `prepared` (the scan cannot discard them) and
 	 * not revoked: the witness stays `active` and its id stays in `spent`, so no
-	 * first-entry path sees them. A later tick launches them once risk reads
-	 * clear, or drops them on a definitive failure.
+	 * first-entry path sees them. A later tick launches them once they verify and
+	 * risk reads clear, or drops them on a definitive failure (definitiveDecline).
 	 */
 	const deferred = new Map<
 		string,
@@ -1343,6 +1344,35 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		marketsById: ReadonlyMap<string, MarketMakerGameMarket>;
 		rankedMeta?: ReadonlyMap<string, MarketMakerSlateRankMeta>;
 	} | null = null;
+	/**
+	 * bug.5288: what the restore did with each prior active game, kept for the
+	 * account read so a lost log line cannot hide a spent or deferred game.
+	 */
+	const restoreOutcomes = new Map<
+		string,
+		{
+			conditionId: string;
+			outcome: "restored" | "deferred" | "adopted" | "declined" | "dropped";
+			reason: string;
+			at: string;
+		}
+	>();
+	const noteRestore = (
+		id: string,
+		outcome: "restored" | "deferred" | "adopted" | "declined" | "dropped",
+		reason: string,
+	) => {
+		restoreOutcomes.delete(id);
+		restoreOutcomes.set(id, {
+			conditionId: id,
+			outcome,
+			reason,
+			at: new Date(now()).toISOString(),
+		});
+		// Oldest first in insertion order; the oldest goes when over the slate limit.
+		while (restoreOutcomes.size > MARKET_MAKER_SLATE_ITEM_LIMIT)
+			restoreOutcomes.delete(restoreOutcomes.keys().next().value as string);
+	};
 	const emitSlateSnapshot = (scanNowMs?: number) => {
 		if (!deps.onSlate || !live() || !latestScan) return;
 		const mergedMarkets = new Map<string, MarketMakerGameMarket>(
@@ -1380,6 +1410,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					activeStartMsById,
 					activeBookSpreadsById,
 					...(selectorVersion ? { selectorVersion } : {}),
+					...(restoreOutcomes.size > 0
+						? { restore: [...restoreOutcomes.values()] }
+						: {}),
 				}),
 			);
 		} catch {
@@ -2189,6 +2222,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					: "maker recovered active market",
 			);
 		} catch {
+			if (restoreOutcomes.has(conditionId))
+				noteRestore(conditionId, "dropped", "launch_failed");
 			revoke(conditionId, "spent", "launch_failed");
 			candidate.facts.stop();
 			if (adoptRestingOrders) throw new Error("maker_recovery_launch_failed");
@@ -3169,6 +3204,30 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		});
 		return result.kind !== "fatal";
 	}
+	/**
+	 * bug.5288: why a restored active record can never trade again. Anything else
+	 * (a moved start, a cold feed, an unread risk) is lost knowledge, so the record
+	 * waits in the deferred list and is judged again on a later read; it ends at
+	 * its own expiry, the bound the record already carries.
+	 */
+	function definitiveDecline(
+		id: string,
+		held: NonNullable<ReturnType<typeof prepared.get>> | undefined,
+	): string | null {
+		const entry = witnesses.get(id);
+		const market = held?.facts.gameObservation?.()?.market;
+		return !entry
+			? "witness_missing"
+			: entry.revision !== deps.entryJournal?.revision()
+				? "revision_changed"
+				: entry.expiresAtMs <= now()
+					? "witness_expired"
+					: market?.state?.ended === true
+						? "game_ended"
+						: market && !sportAllowed(market)
+							? "sport_not_allowed"
+							: null;
+	}
 	function recoveryMarkets() {
 		// Older writers may leave more active records than the trading cap.
 		// A rejected candidate must never consume a slot ahead of a live game.
@@ -3177,51 +3236,59 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			const full = accepted >= maxMarkets;
 			if (!full && verified(id)) {
 				accepted++;
+				if (restoreOutcomes.get(id)?.outcome !== "restored")
+					noteRestore(id, "restored", "verified");
 				continue;
 			}
-			// bug.5260: risk alone failed it. A limit halt still spends; an unreadable
-			// or not-yet-started risk defers.
+			// bug.5260 / bug.5288: a record that cannot be verified yet is deferred,
+			// not spent, unless something definitive says it can never trade again
+			// (ended, expired, revision changed, sport not allowed) or a real limit
+			// halt holds. A moved start, a cold feed and an unread risk are not that.
 			const held = prepared.get(id);
 			const limitHalt = guard?.haltReason();
-			if (
-				held &&
-				!full &&
-				guard &&
-				!riskClear &&
-				(limitHalt === null ||
-					limitHalt === undefined ||
-					limitHalt === "risk_unreadable") &&
-				verified(id, held, false)
-			) {
+			const limited =
+				limitHalt !== null &&
+				limitHalt !== undefined &&
+				limitHalt !== "risk_unreadable";
+			const definitive = definitiveDecline(id, held);
+			if (held && !full && !limited && definitive === null) {
 				staged.delete(id);
 				prepared.delete(id);
 				deferred.set(id, held);
+				noteRestore(
+					id,
+					"deferred",
+					!riskClear ? "risk_unavailable" : "market_unverified",
+				);
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 						phase: "entry_recovery_deferred",
 						build_sha: deps.entryJournal?.buildSha,
 						condition_id: id,
-						reason: "risk_unavailable",
+						reason: !riskClear ? "risk_unavailable" : "market_unverified",
 					},
-					"maker deferred a prior active record until risk reads",
+					"maker deferred a prior active record until it can be verified",
 				);
 				continue;
 			}
+			const declineReason = full
+				? "slate_full"
+				: limited
+					? String(limitHalt)
+					: (definitive ??
+						(!riskClear ? "risk_unavailable" : "market_not_verified"));
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 					phase: "entry_recovery_rejected",
 					build_sha: deps.entryJournal?.buildSha,
 					condition_id: id,
-					reason: full
-						? "slate_full"
-						: !riskClear
-							? "risk_unavailable"
-							: "market_not_verified",
+					reason: declineReason,
 				},
 				"maker declined a prior active record",
 			);
+			noteRestore(id, "declined", declineReason);
 			staged.delete(id);
 			revoke(id, "spent", "declined_active_record");
 			discard(id, "declined_active_record");
@@ -3232,6 +3299,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const held = deferred.get(id);
 		if (!held) return;
 		deferred.delete(id);
+		noteRestore(id, "dropped", reason);
 		revoke(id, "spent", "deferred_dropped");
 		held.unsubscribe();
 		held.facts.stop();
@@ -3253,20 +3321,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	function adoptDeferred() {
 		if (deferred.size === 0) return;
 		for (const [id, held] of [...deferred]) {
-			const at = now();
-			const entry = witnesses.get(id);
 			const market = held.facts.gameObservation?.()?.market;
-			const definitive = !entry
-				? "witness_missing"
-				: entry.revision !== deps.entryJournal?.revision()
-					? "revision_changed"
-					: entry.expiresAtMs <= at
-						? "witness_expired"
-						: market?.state?.ended === true
-							? "game_ended"
-							: market && !sportAllowed(market)
-								? "sport_not_allowed"
-								: null;
+			const definitive = definitiveDecline(id, held);
 			if (definitive) {
 				dropDeferred(id, definitive);
 				continue;
@@ -3281,6 +3337,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				deferred.delete(id);
 				held.lastReadMs = held.facts.gameObservation?.()?.observedAtMs ?? null;
 				launch(id, held, market, undefined, new Map());
+				noteRestore(id, "adopted", "verified");
 				log.info(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -3386,6 +3443,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			prepared.size < deps.lane.config.observationSlots
 		);
 		for (const id of prepared.keys()) if (!staged.has(id)) observe(id, true);
+		emitSlateSnapshot(now());
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -3444,6 +3502,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						const c = prepared.get(id);
 						if (!c) continue;
 						if (!enabled) {
+							noteRestore(id, "dropped", "restore_control_off");
 							revoke(id, "spent", "restore_control_off");
 							discard(id, "restore_control_off");
 							continue;
