@@ -3261,27 +3261,23 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				);
 				continue;
 			}
+			const declineReason = full
+				? "slate_full"
+				: limited
+					? String(limitHalt)
+					: (definitive ??
+						(!riskClear ? "risk_unavailable" : "market_not_verified"));
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 					phase: "entry_recovery_rejected",
 					build_sha: deps.entryJournal?.buildSha,
 					condition_id: id,
-					reason: full
-						? "slate_full"
-						: (definitive ??
-							(!riskClear ? "risk_unavailable" : "market_not_verified")),
+					reason: declineReason,
 				},
 				"maker declined a prior active record",
 			);
-			noteRestore(
-				id,
-				"declined",
-				full
-					? "slate_full"
-					: (definitive ??
-							(!riskClear ? "risk_unavailable" : "market_not_verified")),
-			);
+			noteRestore(id, "declined", declineReason);
 			staged.delete(id);
 			revoke(id, "spent", "declined_active_record");
 			discard(id, "declined_active_record");
