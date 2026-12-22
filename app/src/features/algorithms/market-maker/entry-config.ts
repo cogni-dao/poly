@@ -19,8 +19,8 @@
 import type { MarketMakerConfig } from "./planner/plan";
 
 /**
- * `live`: the lane may enter a game already in play (a paper-arm experiment;
- * production accounts leave it unset and keep the start-of-game entry).
+ * `live`: the lane may enter a game already in play (an arm experiment;
+ * an account that leaves it unset keeps the start-of-game entry).
  */
 export type MarketMakerEntryPhase = "live";
 

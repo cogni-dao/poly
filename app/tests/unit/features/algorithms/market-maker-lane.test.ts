@@ -1123,7 +1123,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		journal?: {
 			write: WriteMakerEntry;
 			controlFresh: { value: boolean };
-			revision?: { value: number };
+			revision?: { value: number | undefined };
 		};
 		risk?: AssignmentGuardLimits;
 		readRisk?: () => Promise<AssignmentRiskReading>;
@@ -1132,8 +1132,10 @@ describe("market-maker slate (task.1791071066)", () => {
 		firstEntryWindowMs?: number;
 		/** task.1791071225: `live` lets a never-armed lane enter a game in play. */
 		entryPhase?: "live";
-		/** Games began this long ago, already in 1H (default: start in two minutes). */
-		startedAgoMs?: number;
+		/** Games began this long ago, already in 1H (default: start in two minutes); negative = not started. */
+		startedAgoMs?: number | ((index: number) => number);
+		/** Period of a game in play (default 1H). */
+		livePeriod?: string;
 		market?:
 			| typeof LANE.market
 			| { kind: "live_soccer_then_nba" }
@@ -1171,6 +1173,11 @@ describe("market-maker slate (task.1791071066)", () => {
 			{ tokenId: TOKEN_A, outcome: "A" },
 			{ tokenId: TOKEN_B, outcome: "B" },
 		];
+		const agoMs = (i: number) =>
+			typeof opts.startedAgoMs === "function"
+				? opts.startedAgoMs(i)
+				: opts.startedAgoMs;
+		let feedsCreated = 0;
 		const candidates = opts.live.map((game, i) => ({
 			...game,
 			eventId: `event-${game.conditionId}`,
@@ -1192,11 +1199,14 @@ describe("market-maker slate (task.1791071066)", () => {
 				...required(
 					recordedGame(
 						new Date(
-							opts.startedAgoMs === undefined
+							agoMs(i) === undefined
 								? SLATE_NOW + 120_000
-								: SLATE_NOW - opts.startedAgoMs,
+								: SLATE_NOW - (agoMs(i) as number),
 						).toISOString(),
-						opts.startLive || opts.startedAgoMs !== undefined ? "1H" : "NS",
+						(agoMs(i) !== undefined && (agoMs(i) as number) >= 0) ||
+							opts.startLive
+							? (opts.livePeriod ?? "1H")
+							: "NS",
 					),
 				),
 				ended: false,
@@ -1228,7 +1238,8 @@ describe("market-maker slate (task.1791071066)", () => {
 								}
 							: {}),
 						entryJournal: {
-							revision: () => opts.journal?.revision?.value ?? 1,
+							revision: () =>
+								opts.journal?.revision ? opts.journal.revision.value : 1,
 							buildSha: "build",
 							scope: {
 								billingAccountId: LANE.billingAccountId,
@@ -1294,6 +1305,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			readConditionTokens: async (id) =>
 				opts.tokensUnreadable?.has(id) ? null : tokens,
 			createFeed: (assignment) => {
+				feedsCreated += 1;
 				const market = required(
 					candidates.find(
 						(candidate) => candidate.conditionId === assignment.conditionId,
@@ -1441,6 +1453,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			scenario,
 			poll,
 			observed: () => [...callbacks.keys()],
+			feedsCreated: () => feedsCreated,
 		};
 	}
 
@@ -2300,6 +2313,68 @@ describe("market-maker slate (task.1791071066)", () => {
 			expect(live).not.toBe(plain);
 			expect(makerConfigHash({ ...base, entryPhase: "at_start" })).toBeNull();
 			expect(makerConfigHash({ ...base, entryPhase: "pre_start" })).toBeNull();
+		});
+
+		it("waits on a stale control read and on a missing journal revision without creating feeds", async () => {
+			const revision = { value: undefined as number | undefined };
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				journal: { ...journalOf([]), revision },
+			});
+			await tick();
+			await tick();
+			const feeds = h.feedsCreated();
+			await h.control(true);
+			h.nowRef.ms += 10_000;
+			await h.poll();
+			expect(h.started).toEqual([]);
+			expect(h.phase("entry_live_waiting").map((l) => l.reason)).toContain(
+				"journal_revision_unavailable",
+			);
+			revision.value = 1;
+			h.scenario.captureNull = true;
+			h.nowRef.ms += 10_000;
+			await h.poll();
+			expect(h.started).toEqual([]);
+			expect(h.phase("entry_live_waiting").map((l) => l.reason)).toContain(
+				"control_unavailable",
+			);
+			expect(h.phase("entry_discarded")).toEqual([]);
+			expect(h.feedsCreated()).toBe(feeds);
+			h.scenario.captureNull = false;
+			h.nowRef.ms += 10_000;
+			await h.poll();
+			await tick();
+			expect(h.started).toEqual([ids[0]]);
+			await h.lane.stop();
+		});
+
+		it("ranks a game in play before a pre-start game and leaves soccer half-time out", async () => {
+			const h = slateLane({
+				maxMarkets: 2,
+				live: games.slice(0, 2),
+				entryPhase: "live",
+				// index 0 starts in two minutes, index 1 began ten minutes ago.
+				startedAgoMs: (i) => (i === 0 ? -120_000 : 10 * 60_000),
+				journal: journalOf([]),
+			});
+			await h.prepare();
+			expect(h.observed()).toEqual([ids[1], ids[0]]);
+			await h.lane.stop();
+			const halfTime = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: 10 * 60_000,
+				livePeriod: "HT",
+				journal: journalOf([]),
+			});
+			await halfTime.prepare();
+			expect(halfTime.observed()).toEqual([]);
+			await halfTime.lane.stop();
 		});
 
 		it("leaves at_start exactly as before: a game in play is not prepared", async () => {
