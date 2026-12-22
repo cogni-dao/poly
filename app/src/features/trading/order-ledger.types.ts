@@ -1146,13 +1146,16 @@ export interface OrderLedger {
 	listUnresolvedMakerAccounts?(): Promise<
 		Array<{ billingAccountId: string; mode: LedgerMode }>
 	>;
-	/** story.5041 — explicit self-managed quote open-row read on `service_read` pool (off shared `appDb`). */
+	/**
+	 * story.5041 — explicit self-managed quote open-row read on `service_read` pool (off shared `appDb`).
+	 * bug.5264 — every token of the session in one statement; `[]` issues none.
+	 */
 	findOpenForMakerMarket?(args: {
 		billing_account_id: string;
 		created_by_user_id: string;
 		target_id: string;
 		market_id: string;
-		token_id: string;
+		token_ids: readonly string[];
 	}): Promise<OpenOrderRow[]>;
 	/** bug.5167 — canceled rows still carrying an unsettled matched-share marker. */
 	findPendingFillMarkers?(args: {

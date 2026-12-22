@@ -83,7 +83,13 @@ import {
 	STATEMENT_EXEC_MS_SQL,
 	timeDbOnPool,
 } from "./ledger-timing";
-import { createMakerReadGate, type MakerReadClass } from "./maker-read-gate";
+import {
+	createMakerReadGate,
+	type MakerReadAdmission,
+	type MakerReadAhead,
+	type MakerReadClass,
+	type MakerReadTag,
+} from "./maker-read-gate";
 
 import {
 	type AlgorithmExposureRow,
@@ -414,7 +420,21 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 	// pool, shared across tenants. Queue before acquisition so the guard's risk
 	// reads go ahead of queued session reads. Admission and driver wait both
 	// count toward service_read wait.
-	const gate = createMakerReadGate(deps.makerReadConcurrency);
+	// bug.5264 — one summary line per minute of the gate's own admissions:
+	// statements and members per op, with since-boot totals, so counts survive
+	// lost log lines (maker-ledger-lane decision 7).
+	const gate = createMakerReadGate(deps.makerReadConcurrency, {
+		onMinute: (summary) =>
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_MAKER_READ_GATE_MINUTE,
+					window_start: new Date(summary.window_start_ms).toISOString(),
+					width: summary.width,
+					ops: summary.ops,
+				},
+				"maker read gate minute",
+			),
+	});
 	type MakerReadDb = PostgresJsDatabase<Record<string, unknown>>;
 	// Deadlines (bug.5200, bug.5263). A guard read's 2.5 s deadline counts its
 	// queue wait, and an expired guard read never runs. A session read has no
@@ -424,43 +444,70 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 	// today) and, on a silent connection, by the read
 	// handle's 15 s stall recycle (RECYCLE_RULE). A slot frees when its read
 	// settles, so the gate never holds more reads than the pool is wide.
-	const runGuardRead = <T>(run: () => Promise<T>): Promise<T> => {
+	// bug.5264: a guard read names the op that held a slot longest while it
+	// waited (`noteAhead`), at admission or, if its deadline fires first, then.
+	const runGuardRead = <T>(
+		tag: MakerReadTag,
+		run: (admission: MakerReadAdmission) => Promise<T>,
+		noteAhead: (ahead: MakerReadAhead) => void,
+	): Promise<T> => {
 		const deadlineAt = Date.now() + MAKER_READ_DEADLINE_MS;
 		let done = false;
+		let admitted = false;
+		let aheadSoFar: (() => MakerReadAhead) | null = null;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		return new Promise<T>((resolve, reject) => {
 			const expire = () => {
 				if (done) return;
 				done = true;
+				if (!admitted && aheadSoFar) noteAhead(aheadSoFar());
 				noteServiceReadTimeout(deps.readDb);
 				reject(makerReadTimeoutError());
 			};
 			timer = setTimeout(expire, MAKER_READ_DEADLINE_MS);
-			void gate.run("guard", async () => {
-				if (done) return;
-				if (deadlineAt - Date.now() <= 0) {
-					clearTimeout(timer);
-					expire();
-					return;
-				}
-				try {
-					const value = await run();
-					if (done) return;
-					done = true;
-					clearTimeout(timer);
-					resolve(value);
-				} catch (err) {
-					if (done) return;
-					done = true;
-					clearTimeout(timer);
-					reject(err);
-				}
-			});
+			void gate.run(
+				"guard",
+				{
+					...tag,
+					onWaiting: (peek) => {
+						aheadSoFar = peek;
+					},
+				},
+				async (admission) => {
+					if (done) {
+						admission.skip();
+						return;
+					}
+					admitted = true;
+					if (admission.ahead) noteAhead(admission.ahead);
+					if (deadlineAt - Date.now() <= 0) {
+						admission.skip();
+						clearTimeout(timer);
+						expire();
+						return;
+					}
+					try {
+						const value = await run(admission);
+						if (done) return;
+						done = true;
+						clearTimeout(timer);
+						resolve(value);
+					} catch (err) {
+						if (done) return;
+						done = true;
+						clearTimeout(timer);
+						reject(err);
+					}
+				},
+			);
 		});
 	};
 	// bug.5224 / bug.5263: a single-SELECT maker read is one statement (one round
 	// trip), not BEGIN / SET LOCAL / SELECT / COMMIT, on every environment.
+	// bug.5264: every read names its op (the ledger_timing op), so the gate's
+	// minute line counts statements per op.
 	const runMakerRead = <T>(
+		tag: MakerReadTag,
 		fn: (db: MakerReadDb) => Promise<T>,
 		cls: MakerReadClass = "session",
 	): Promise<T> =>
@@ -469,13 +516,22 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				marks.held();
 				return fn(deps.readDb);
 			};
-			return cls === "guard" ? runGuardRead(run) : gate.run("session", run);
+			return cls === "guard"
+				? runGuardRead(tag, run, (ahead) => {
+						marks.note("ahead_op", ahead.op);
+						marks.note("ahead_ms", ahead.ms);
+						marks.note("ahead_count", ahead.count);
+					})
+				: gate.run("session", tag, run);
 		});
 	// The one multi-statement maker scan keeps its own transaction, each
 	// statement bounded by SET LOCAL statement_timeout.
-	const runMakerReadTx = <T>(fn: (tx: MakerReadDb) => Promise<T>): Promise<T> =>
+	const runMakerReadTx = <T>(
+		tag: MakerReadTag,
+		fn: (tx: MakerReadDb) => Promise<T>,
+	): Promise<T> =>
 		timeDbOnPool("service_read", (marks) =>
-			gate.run("session", () =>
+			gate.run("session", tag, () =>
 				deps.readDb.transaction(async (tx) => {
 					marks.held();
 					await tx.execute(
@@ -1293,9 +1349,22 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			target_id: string;
 			market_id: string;
 			token_id?: string;
+			/** bug.5264 — exact-token read of several tokens in one statement. */
+			token_ids?: readonly string[];
 		},
 	): Promise<OpenOrderRow[]> {
+		if (args.token_id !== undefined && args.token_ids !== undefined) {
+			throw new Error("find_open_token_scope_ambiguous");
+		}
 		if (args.token_id !== undefined) assertCanonicalTokenId(args.token_id);
+		if (args.token_ids !== undefined) {
+			for (const tokenId of args.token_ids) assertCanonicalTokenId(tokenId);
+			// An empty list is no token, not the market-wide read.
+			if (args.token_ids.length === 0) return [];
+		}
+		const tokenIdSql = sql<
+			string | null
+		>`${polyCopyTradeFills.attributes}->>'token_id'`;
 		let rows: Array<{
 			clientOrderId: string;
 			fillId: string;
@@ -1347,9 +1416,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							: []),
 						eq(polyCopyTradeFills.targetId, args.target_id),
 						eq(polyCopyTradeFills.marketId, args.market_id),
-						args.token_id === undefined
-							? undefined
-							: sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
+						args.token_ids !== undefined
+							? inArray(tokenIdSql, [...args.token_ids])
+							: args.token_id === undefined
+								? undefined
+								: sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
 						restingOrder,
 					),
 				);
@@ -1381,8 +1452,16 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				target_id: args.target_id,
 				market_id: args.market_id,
 				token_scope:
-					args.token_id === undefined ? "market_safety_cleanup" : "exact_token",
-				requested_token_id: diagnosticTokenId(args.token_id),
+					args.token_id === undefined && args.token_ids === undefined
+						? "market_safety_cleanup"
+						: "exact_token",
+				...(args.token_ids !== undefined
+					? {
+							requested_token_ids: args.token_ids.map((tokenId) =>
+								diagnosticTokenId(tokenId),
+							),
+						}
+					: { requested_token_id: diagnosticTokenId(args.token_id) }),
 				...summarizeOrderTokens(rows, (row) => row.tokenId),
 			},
 			"order-ledger: active resting identity lookup completed",
@@ -2600,20 +2679,28 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			created_by_user_id: string;
 			target_id: string;
 			market_id: string;
-			token_id: string;
+			token_ids: readonly string[];
 		}): Promise<OpenOrderRow[]> {
 			if (!args.billing_account_id || !args.created_by_user_id) {
 				throw new Error("tenant_context_required");
 			}
-			assertCanonicalTokenId(args.token_id);
-			return runMakerRead((tx) =>
-				findOpenForMarketImpl(tx, {
-					billing_account_id: args.billing_account_id,
-					algorithm_id: SELF_MANAGED_QUOTE_ALGORITHM_ID,
-					target_id: args.target_id,
-					market_id: args.market_id,
-					token_id: args.token_id,
-				}),
+			for (const tokenId of args.token_ids) assertCanonicalTokenId(tokenId);
+			// bug.5264 — no token, no statement (and never the market-wide read).
+			if (args.token_ids.length === 0) return Promise.resolve([]);
+			return runMakerRead(
+				{
+					op: "find_open_rows",
+					units: args.token_ids.length,
+					scope: `${args.billing_account_id}:${args.market_id}`,
+				},
+				(tx) =>
+					findOpenForMarketImpl(tx, {
+						billing_account_id: args.billing_account_id,
+						algorithm_id: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+						target_id: args.target_id,
+						market_id: args.market_id,
+						token_ids: args.token_ids,
+					}),
 			);
 		},
 
@@ -2622,30 +2709,32 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				throw new Error("tenant_context_required");
 			}
 			const f = polyCopyTradeFills;
-			const rows = await runMakerRead((tx) =>
-				tx
-					.select({
-						clientOrderId: f.clientOrderId,
-						orderId: f.orderId,
-						createdAt: f.createdAt,
-						tokenId: sql<string | null>`${f.attributes}->>'token_id'`,
-						marker: sql<unknown>`${f.attributes}->'pending_fill'`,
-					})
-					.from(f)
-					.where(
-						and(
-							eq(f.billingAccountId, args.billing_account_id),
-							eq(f.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID),
-							eq(f.targetId, args.target_id),
-							eq(f.marketId, args.market_id),
-							eq(f.mode, args.mode),
-							eq(f.status, "canceled"),
-							sql`${f.orderId} IS NOT NULL`,
-							sql`${f.attributes}->'pending_fill' IS NOT NULL`,
-							sql`(${f.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'`,
-						),
-					)
-					.limit(50),
+			const rows = await runMakerRead(
+				{ op: "find_pending_fill_markers" },
+				(tx) =>
+					tx
+						.select({
+							clientOrderId: f.clientOrderId,
+							orderId: f.orderId,
+							createdAt: f.createdAt,
+							tokenId: sql<string | null>`${f.attributes}->>'token_id'`,
+							marker: sql<unknown>`${f.attributes}->'pending_fill'`,
+						})
+						.from(f)
+						.where(
+							and(
+								eq(f.billingAccountId, args.billing_account_id),
+								eq(f.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID),
+								eq(f.targetId, args.target_id),
+								eq(f.marketId, args.market_id),
+								eq(f.mode, args.mode),
+								eq(f.status, "canceled"),
+								sql`${f.orderId} IS NOT NULL`,
+								sql`${f.attributes}->'pending_fill' IS NOT NULL`,
+								sql`(${f.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'`,
+							),
+						)
+						.limit(50),
 			);
 			const out: PendingFillMarker[] = [];
 			for (const row of rows) {
@@ -2688,7 +2777,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			)
 				throw new Error("maker_settlement_identity_required");
 			const f = polyCopyTradeFills;
-			const rows = await runMakerRead((tx) =>
+			const rows = await runMakerRead({ op: "maker_order_settled" }, (tx) =>
 				tx
 					.select(LEDGER_ROW_COLUMNS)
 					.from(f)
@@ -2721,13 +2810,18 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (!args.billing_account_id || !args.created_by_user_id) {
 				throw new Error("tenant_context_required");
 			}
-			return runMakerRead((tx) =>
-				marketExposureImpl(
-					tx,
-					args.billing_account_id,
-					args.market_id,
-					args.with_lots === true,
-				),
+			return runMakerRead(
+				{
+					op: "account_read",
+					scope: `${args.billing_account_id}:${args.market_id}`,
+				},
+				(tx) =>
+					marketExposureImpl(
+						tx,
+						args.billing_account_id,
+						args.market_id,
+						args.with_lots === true,
+					),
 			);
 		},
 
@@ -2745,6 +2839,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			}
 			// bug.5263 — the assignment guard's risk read is admitted first.
 			return runMakerRead(
+				{ op: "risk_exposure_since" },
 				(tx) =>
 					algorithmExposureSinceImpl(tx, args.billing_account_id, {
 						algorithm_id: args.algorithm_id,
@@ -2763,7 +2858,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			proof?: boolean;
 		}): Promise<LedgerRow[]> {
 			const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
-			const rows = await runMakerRead((tx) =>
+			const rows = await runMakerRead({ op: "maker_recovery_page" }, (tx) =>
 				tx
 					.select()
 					.from(polyCopyTradeFills)
@@ -2801,26 +2896,28 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		async listUnresolvedMakerAccounts(): Promise<
 			Array<{ billingAccountId: string; mode: LedgerMode }>
 		> {
-			const rows = await runMakerRead((tx) =>
-				tx
-					.selectDistinct({
-						billingAccountId: polyCopyTradeFills.billingAccountId,
-						mode: polyCopyTradeFills.mode,
-					})
-					.from(polyCopyTradeFills)
-					.where(
-						and(
-							sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
-							inArray(polyCopyTradeFills.status, [
-								"pending",
-								"open",
-								"partial",
-							]),
-							pendingCutoffSql,
-							unresolvedOrder,
-						),
-					)
-					.limit(100),
+			const rows = await runMakerRead(
+				{ op: "unresolved_maker_accounts" },
+				(tx) =>
+					tx
+						.selectDistinct({
+							billingAccountId: polyCopyTradeFills.billingAccountId,
+							mode: polyCopyTradeFills.mode,
+						})
+						.from(polyCopyTradeFills)
+						.where(
+							and(
+								sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
+								inArray(polyCopyTradeFills.status, [
+									"pending",
+									"open",
+									"partial",
+								]),
+								pendingCutoffSql,
+								unresolvedOrder,
+							),
+						)
+						.limit(100),
 			);
 			return rows.map((row) => ({
 				billingAccountId: row.billingAccountId,
@@ -3456,7 +3553,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					: []),
 			);
 
-			return runMakerReadTx(async (tx) => {
+			return runMakerReadTx({ op: "fee_provenance_scan" }, async (tx) => {
 				const afterCursor = opts.afterBillingAccountId?.trim() || null;
 				const seenAccounts: string[] = [];
 				if (afterCursor) {
