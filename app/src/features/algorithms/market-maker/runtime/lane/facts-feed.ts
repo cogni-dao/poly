@@ -55,6 +55,11 @@ import type {
 	MarketMakerFactsFeed,
 	MarketMakerMarketFacts,
 } from "../runtime";
+import {
+	classifyGameReadFailure,
+	type GameReadKind,
+	type GameReadStats,
+} from "./game-read-stats";
 
 /** One book update for one token, already in planner types. */
 export interface MarketMakerBookUpdate {
@@ -567,6 +572,8 @@ export interface MarketMakerFactsFeedDeps {
 	readonly clearInterval?: typeof globalThis.clearInterval;
 	readonly setTimeout?: typeof globalThis.setTimeout;
 	readonly clearTimeout?: typeof globalThis.clearTimeout;
+	/** bug.5253 — receives one record per per-game read; absent records nothing. Never changes a read. */
+	readonly gameReadStats?: Pick<GameReadStats, "record">;
 }
 
 export const MARKET_MAKER_FEED_DEFAULTS = Object.freeze({
@@ -700,9 +707,9 @@ export function createMarketMakerFactsFeed(
 	// `gameGapLimitMs`: it keeps the last good observation only while the next
 	// good read, one poll later, still lands within that limit. Past it, the
 	// observation turns null exactly as before and the lane unarms.
-	async function refreshGame(): Promise<void> {
+	async function refreshGame(kind: GameReadKind = "poll"): Promise<void> {
 		try {
-			await readGameOnce();
+			await readGameOnce(kind);
 		} catch (error) {
 			// Never reject: the timer calls this with `void`. A listener or
 			// state error here must not rewrite the observation.
@@ -717,12 +724,26 @@ export function createMarketMakerFactsFeed(
 		}
 	}
 
-	async function readGameOnce(): Promise<void> {
+	async function readGameOnce(kind: GameReadKind): Promise<void> {
 		const sequence = ++gameReadSequence;
 		let read: Awaited<ReturnType<typeof deps.readGame>>;
+		const startedAtMs = deps.wallNow();
+		const recordRead = (
+			failure: ReturnType<typeof classifyGameReadFailure> | null,
+		) =>
+			deps.gameReadStats?.record({
+				billingAccountId: assignment.billingAccountId,
+				conditionId: assignment.conditionId,
+				startedAtMs,
+				durationMs: Math.max(0, deps.wallNow() - startedAtMs),
+				kind,
+				failure,
+			});
 		try {
 			read = await deps.readGame(assignment.conditionId);
+			recordRead(null);
 		} catch (error) {
+			recordRead(classifyGameReadFailure(error));
 			if (stopped || sequence !== gameReadSequence) return;
 			const failedAtMs = deps.wallNow();
 			const ageMs =
@@ -879,7 +900,7 @@ export function createMarketMakerFactsFeed(
 		async refresh() {
 			// Populate metadata first so the initial game observation sees full facts.
 			await refreshMetadata();
-			await refreshGame();
+			await refreshGame("initial");
 		},
 		bookQuality() {
 			return Object.fromEntries(
