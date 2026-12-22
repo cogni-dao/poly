@@ -34,3 +34,16 @@ export {
   type PolyLaneReadToolDeps,
   runPolyLaneReadTool,
 } from "./lane-read-tool";
+export {
+  type FailureBugWorkItems,
+  type PolyFailureBugFileToolDeps,
+  runPolyFailureBugFileTool,
+} from "./failure-bug-file-tool";
+export {
+  type FailureBugItem,
+  type FailureBugPorts,
+  type FailureBugTerminal,
+  fileFailureBug,
+  refusalMessage,
+  sanitizeCause,
+} from "./failure-bug-file";

@@ -37,7 +37,9 @@ The direction that stays forbidden is the reverse one.
 - **Exports:** `createToolBindings()`, `createBoundToolSource()`, `ToolBindings`, `ToolBindingDeps`,
   `createPrincipalToolSource()`, `composeToolSources()`, `PRINCIPAL_TOOL_BUNDLE`,
   `PRINCIPAL_TOOL_IDS`, `createLaneReadToolSource()` and `LANE_READ_TOOL_BUNDLE` (the
-  principal-free `core__poly_lane_read` over other lanes' public arm stamps, task.1791071166)
+  principal-free `core__poly_lane_read` over other lanes' public arm stamps, task.1791071166),
+  `createFailureBugToolSource()` and `FAILURE_BUG_TOOL_BUNDLE` (per-request `core__poly_failure_bug_file`
+  behind the admin node lock `work:file`, task.1791071150), `limitCountedResultsPerRun()` in `run-tool-limit.ts`
 - **Files considered API:** `tool-bindings.ts`, `tool-source.factory.ts`,
   `principal-tool-source.ts`
 
