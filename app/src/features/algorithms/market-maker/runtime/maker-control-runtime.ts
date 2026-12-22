@@ -203,6 +203,10 @@ export function startMakerControlRuntime(deps: {
 	// receipt with subsequent slate events without rerunning maintenance.
 	let lastExpiry: { completed_at: string; count: number } | undefined;
 	const slateInFlight = new Set<string>();
+	const slateKey = (account: string, digest: string) => {
+		const blocker = reenableBlocker.get(account);
+		return blocker ? `${digest}|${JSON.stringify(blocker)}` : digest;
+	};
 	const flushSlate = (account: string) => {
 		const setSlate = deps.store.setObservationSlate;
 		if (!setSlate || !active() || slateInFlight.has(account)) return;
@@ -213,15 +217,16 @@ export function startMakerControlRuntime(deps: {
 		const latest = latestSlates.get(account);
 		if (!latest) return;
 		const persisted = persistedSlates.get(account);
+		const blocker = reenableBlocker.get(account);
+		const attemptDigest = slateKey(account, latest.snapshot.digest);
 		if (
 			persisted &&
 			persisted.revision === observedRev &&
-			persisted.digest === latest.snapshot.digest
+			persisted.digest === attemptDigest
 		) {
 			return;
 		}
 		slateInFlight.add(account);
-		const attemptDigest = latest.snapshot.digest;
 		let succeeded = false;
 		void Promise.resolve(
 			setSlate(
@@ -240,6 +245,7 @@ export function startMakerControlRuntime(deps: {
 						...(latest.snapshot.selectorVersion
 							? { selectorVersion: latest.snapshot.selectorVersion }
 							: {}),
+						...(blocker ? { reenableBlocked: blocker } : {}),
 					},
 				},
 			),
@@ -295,7 +301,8 @@ export function startMakerControlRuntime(deps: {
 				if (
 					nextLatest &&
 					nextObservedRev !== undefined &&
-					(nextLatest.snapshot.digest !== nextPersisted?.digest ||
+					(slateKey(account, nextLatest.snapshot.digest) !==
+						nextPersisted?.digest ||
 						nextObservedRev !== nextPersisted?.revision)
 				) {
 					flushSlate(account);
@@ -758,8 +765,93 @@ export function startMakerControlRuntime(deps: {
 	const graceWarnLogged = new Set<string>();
 	// bug.5268: when the stale-read grace ended for a running lane, for the re-enable line.
 	const staleTeardownAtMs = new Map<string, number>();
+	// bug.5268: why a torn-down lane is not back yet. The last account sweep's
+	// verdict and the last line written, so the line fires on a change only.
+	type SweepVerdict = {
+		venueUnread: boolean;
+		unknownOrder: boolean;
+		unstable: boolean;
+		notQuiet: boolean;
+		incomplete: boolean;
+	};
+	const lastSweepVerdict = new Map<
+		string,
+		{ revision: number; verdict: SweepVerdict }
+	>();
+	const reenableBlockedSig = new Map<string, { sig: string; at: number }>();
+	/** What the account read shows next to the slate while a torn-down lane is held back. */
+	const reenableBlocker = new Map<string, Record<string, unknown>>();
 	let closed = false;
 	const active = () => !closed && deps.current();
+
+	const clearReenableBlocker = (account: string) => {
+		lastSweepVerdict.delete(account);
+		reenableBlockedSig.delete(account);
+		if (reenableBlocker.delete(account)) flushSlate(account);
+	};
+
+	const endTeardown = (account: string) => {
+		staleTeardownAtMs.delete(account);
+		clearReenableBlocker(account);
+	};
+
+	const reportReenableBlocked = (account: string, revision: number) => {
+		const tornDownAt = staleTeardownAtMs.get(account);
+		if (tornDownAt === undefined || stops.has(account)) return;
+		const nowMs = performance.now();
+		// Every figure is for this revision only: an edit during the teardown
+		// starts them again.
+		const sweepBackoff = recoveryBackoff.get(account);
+		const bootWait = bootBackoff.get(account);
+		const sweepBackoffNow =
+			sweepBackoff?.revision === revision ? sweepBackoff : undefined;
+		const bootWaitNow = bootWait?.revision === revision ? bootWait : undefined;
+		const verdict = lastSweepVerdict.get(account);
+		const retryAt = Math.max(
+			sweepBackoffNow?.retryAt ?? 0,
+			bootWaitNow?.retryAt ?? 0,
+		);
+		const fields = {
+			admitted: admitted.get(account) === revision,
+			observerReady: observers.has(account) && !observerBusy.has(account),
+			busy: busy.has(account),
+			inflight: inflight.get(account) ?? 0,
+			sweeping: recovering.has(account),
+			sweepAttempts: sweepBackoffNow?.attempts ?? 0,
+			bootFailures: bootWaitNow?.failures ?? 0,
+			retryInMs: Math.max(0, Math.round(retryAt - nowMs)),
+			sweep: verdict?.revision === revision ? verdict.verdict : null,
+		};
+		// A change writes at once; an unchanged blocker repeats every minute.
+		const {
+			sweeping: _s,
+			sweepAttempts: _a,
+			retryInMs: _r,
+			...stable
+		} = fields;
+		const signature = JSON.stringify(stable);
+		const last = reenableBlockedSig.get(account);
+		if (last?.sig === signature && nowMs - last.at < 60_000) return;
+		reenableBlockedSig.set(account, { sig: signature, at: nowMs });
+		const wallNow = Date.now();
+		reenableBlocker.set(account, {
+			tornDownAt: new Date(wallNow - (nowMs - tornDownAt)).toISOString(),
+			checkedAt: new Date(wallNow).toISOString(),
+			...fields,
+		});
+		flushSlate(account);
+		deps.emit(
+			{
+				event: EVENT_NAMES.POLY_MAKER_CONTROL,
+				billing_account_id: account,
+				revision,
+				phase: "lane_reenable_blocked",
+				since_teardown_ms: Math.round(nowMs - tornDownAt),
+				...fields,
+			},
+			"maker lane not re-enabled after a stale control read",
+		);
+	};
 
 	const reconcile = () => {
 		const accounts = new Set<string>([
@@ -833,7 +925,7 @@ export function startMakerControlRuntime(deps: {
 			if (!gracePermitted) {
 				graceWarnLogged.delete(account);
 			}
-			if (!row?.desiredEnabled) staleTeardownAtMs.delete(account);
+			if (!row?.desiredEnabled) endTeardown(account);
 			if (gracePermitted && !graceWarnLogged.has(account)) {
 				graceWarnLogged.add(account);
 				deps.emit(
@@ -1025,7 +1117,7 @@ export function startMakerControlRuntime(deps: {
 							stops.set(account, { revision: row.revision, stop: handle });
 							const teardownAt = staleTeardownAtMs.get(account);
 							if (teardownAt !== undefined) {
-								staleTeardownAtMs.delete(account);
+								endTeardown(account);
 								deps.emit(
 									{
 										event: EVENT_NAMES.POLY_MAKER_CONTROL,
@@ -1210,6 +1302,7 @@ export function startMakerControlRuntime(deps: {
 				for (const row of rows) {
 					if (row.environment !== deps.environment) continue;
 					const account = row.billingAccountId;
+					reportReenableBlocked(account, row.revision);
 					if (row.desiredEnabled && admitted.get(account) === row.revision) {
 						acknowledgeEnabled(row);
 						continue;
@@ -1456,6 +1549,7 @@ export function startMakerControlRuntime(deps: {
 						if (row.desiredEnabled) {
 							if (confirmed) {
 								recoveryBackoff.delete(account);
+								lastSweepVerdict.delete(account);
 								admitted.set(account, row.revision);
 								acknowledgeEnabled(row);
 								started.delete(account);
@@ -1474,6 +1568,17 @@ export function startMakerControlRuntime(deps: {
 										emitContext: { revision: row.revision },
 									});
 								}
+								if (stillCurrent())
+									lastSweepVerdict.set(account, {
+										revision: row.revision,
+										verdict: {
+											venueUnread,
+											unknownOrder: Boolean(unknown),
+											unstable: !stable,
+											notQuiet: !quietAtStart,
+											incomplete: !complete,
+										},
+									});
 								recordRecoveryBackoff(account, row.revision, true);
 							}
 							return;
@@ -1647,6 +1752,9 @@ export function startMakerControlRuntime(deps: {
 				);
 			stops.clear();
 			staleTeardownAtMs.clear();
+			lastSweepVerdict.clear();
+			reenableBlockedSig.clear();
+			reenableBlocker.clear();
 			graceWarnLogged.clear();
 			await Promise.all(
 				[...observers.values()].map((entry) =>

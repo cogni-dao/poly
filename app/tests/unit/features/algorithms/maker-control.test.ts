@@ -1,5 +1,8 @@
 import net from "node:net";
-import { MAKER_OBSERVATION_TTL_MS } from "@cogni/poly-node-contracts";
+import {
+	MAKER_OBSERVATION_TTL_MS,
+	PolyAlgorithmSlateSchema,
+} from "@cogni/poly-node-contracts";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { describe, expect, it, vi } from "vitest";
@@ -3677,6 +3680,83 @@ describe("orphan 27a13983 recovery and boot failure handling", () => {
 			vi.useRealTimers();
 		}
 	});
+	it.each([
+		["empty", false],
+		["restored", true],
+	])(
+		"a lane torn down for a stale control read starts again once reads recover, %s recovery map (bug.5268)",
+		async (_name, restored) => {
+			vi.useFakeTimers();
+			const { startMakerControlRuntime } = await import(
+				"@/features/algorithms/market-maker/runtime"
+			);
+			const id = `0x${"1".repeat(64)}`;
+			let mode: "ok" | "fail" = "ok";
+			const control = {
+				billingAccountId: "acct",
+				environment: "preview",
+				algorithmId: "poly.market-maker.two-sided",
+				desiredEnabled: true,
+				priorEnabled: true,
+				revision: 1,
+				config: VALID_POLICY,
+				riskStart: new Date(0),
+				updatedAt: new Date(),
+			};
+			const markets = new Map(restored ? [[id, new Map()]] : []);
+			const enable = vi.fn(async () => {}),
+				disable = vi.fn(async () => {}),
+				emit = vi.fn();
+			const rt = startMakerControlRuntime({
+				current: () => true,
+				environment: "preview",
+				leaderEpoch: 1,
+				buildSha: "sha",
+				emit,
+				store: {
+					listMakerControls: async () => {
+						if (mode === "fail") throw new Error("timeout");
+						return [{ ...control }];
+					},
+					setObservation: vi.fn(),
+				},
+				ledger: {
+					listMakerRecoveryPage: async () => [],
+					recordMakerCancelAck: vi.fn(),
+					updateStatus: vi.fn(),
+				} as never,
+				resolveVenue: async () => "paper",
+				readVenue: async () => ({ orders: [] }),
+				executor: async () =>
+					({
+						cancelOrderWithOutcome: vi.fn(),
+						getOrder: vi.fn(),
+					}) as never,
+			});
+			try {
+				rt.setObserver(async () => ({
+					enable,
+					disable,
+					stop: vi.fn(async () => {}),
+					recovery: { revision: 1, venue: "paper", markets: () => markets },
+				}));
+				await vi.advanceTimersByTimeAsync(20_000);
+				expect(enable).toHaveBeenCalledTimes(1);
+				mode = "fail";
+				await vi.advanceTimersByTimeAsync(40_000);
+				expect(disable).toHaveBeenCalledTimes(1);
+				mode = "ok";
+				await vi.advanceTimersByTimeAsync(60_000);
+				expect(enable).toHaveBeenCalledTimes(2);
+				expect(
+					emit.mock.calls.filter(([f]) => f.phase === "lane_reenable_ok"),
+				).toHaveLength(1);
+			} finally {
+				await rt.stop();
+				vi.useRealTimers();
+			}
+		},
+	);
 	it("sweeps without retention and never admits when the venue listing fails", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(
@@ -4573,6 +4653,137 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 			expect(boot).toHaveBeenCalledTimes(4);
 			expect(phases("lane_reenable_ok")).toHaveLength(1);
 		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
+
+	it("names what holds a torn-down lane back while its stop has not settled, then re-enables (bug.5268)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		const slateWrites: Array<Record<string, unknown>> = [];
+		let mode: "ok" | "fail" | "off" = "ok";
+		const listMakerControls = vi.fn(async () => {
+			if (mode === "fail") throw new Error("timeout");
+			if (mode === "off")
+				return [baseRow({ desiredEnabled: false, revision: 2 })];
+			return [baseRow()];
+		});
+		const emit = vi.fn();
+		let release: () => void = () => {};
+		let hang = true;
+		const sessionStop = vi.fn(async () => {
+			if (!hang) return;
+			hang = false;
+			await new Promise<void>((resolve) => {
+				release = resolve;
+			});
+		});
+		const boot = vi.fn(async () => sessionStop);
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha-5268",
+			current: () => true,
+			emit,
+			store: {
+				listMakerControls,
+				setObservation: vi.fn(async () => {}),
+				setObservationSlate: vi.fn(async (_key, val) => {
+					slateWrites.push(val.slate);
+					return true;
+				}),
+			},
+			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+			executor: async () =>
+				({
+					placeIntent: vi.fn(),
+					cancelOrderWithOutcome: vi.fn(),
+					getOrder: vi.fn(),
+				}) as never,
+		});
+		runtime.setBoot(boot);
+		const phases = (phase: string) =>
+			emit.mock.calls.filter(([f]) => f.phase === phase);
+		try {
+			await vi.advanceTimersByTimeAsync(1_100);
+			runtime.reportSlate("acct", "poly.market-maker.two-sided", {
+				changedAt: "2026-12-15T00:00:00.000Z",
+				counts: { candidates: 1, eligible: 1, prepared: 1, active: 0 },
+				items: [],
+				digest: "digest-a",
+			});
+			await vi.advanceTimersByTimeAsync(100);
+			expect(slateWrites).toHaveLength(1);
+			expect(slateWrites[0]).not.toHaveProperty("reenableBlocked");
+			mode = "fail";
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(phases("control_stale_teardown")).toHaveLength(1);
+			mode = "ok";
+			// Reads are back but the stop never settled: the lane cannot start, and the line says why.
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(boot).toHaveBeenCalledTimes(1);
+			const blocked = phases("lane_reenable_blocked");
+			expect(blocked.length).toBeGreaterThanOrEqual(1);
+			expect(blocked[0]?.[0]).toMatchObject({
+				busy: true,
+				billing_account_id: "acct",
+			});
+			// The stop settles: the lane starts, the re-enable line is written, no more blocked lines.
+			// The account read carries the same facts, from the database, not from logs.
+			const shown = slateWrites.at(-1)?.reenableBlocked as
+				| Record<string, unknown>
+				| undefined;
+			expect(shown).toMatchObject({
+				admitted: false,
+				observerReady: false,
+				busy: true,
+				inflight: 0,
+				bootFailures: 0,
+				sweep: { notQuiet: true },
+				tornDownAt: expect.any(String),
+				checkedAt: expect.any(String),
+			});
+			// The account read parses the whole slate; a drifting blocker would null it.
+			expect(
+				PolyAlgorithmSlateSchema.safeParse(slateWrites.at(-1)).success,
+			).toBe(true);
+			// A blocker that stays is written again every minute.
+			const blockedLines = phases("lane_reenable_blocked").length;
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(phases("lane_reenable_blocked").length).toBeGreaterThan(
+				blockedLines,
+			);
+			release();
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(slateWrites.at(-1)).not.toHaveProperty("reenableBlocked");
+			expect(boot).toHaveBeenCalledTimes(2);
+			expect(phases("lane_reenable_ok")).toHaveLength(1);
+			const count = phases("lane_reenable_blocked").length;
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(phases("lane_reenable_blocked")).toHaveLength(count);
+
+			// Teardown held by an unsettled stop, then the operator turns the lane Off:
+			// the blocker leaves the slate and does not come back with the next On.
+			hang = true;
+			mode = "fail";
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(phases("control_stale_teardown")).toHaveLength(2);
+			mode = "ok";
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(slateWrites.at(-1)).toHaveProperty("reenableBlocked");
+			mode = "off";
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(slateWrites.at(-1)).not.toHaveProperty("reenableBlocked");
+			const afterOff = phases("lane_reenable_blocked").length;
+			mode = "ok";
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(slateWrites.at(-1)).not.toHaveProperty("reenableBlocked");
+			expect(phases("lane_reenable_blocked")).toHaveLength(afterOff);
+		} finally {
+			release();
 			await runtime.stop();
 			vi.useRealTimers();
 		}
