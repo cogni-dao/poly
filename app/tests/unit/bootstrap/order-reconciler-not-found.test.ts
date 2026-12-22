@@ -577,6 +577,7 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		};
 		const ledger = createOrderLedger({
 			db: db as unknown as Parameters<typeof createOrderLedger>[0]["db"],
+			makerReadConcurrency: 1,
 			readDb: db as unknown as Parameters<
 				typeof createOrderLedger
 			>[0]["readDb"],

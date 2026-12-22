@@ -145,6 +145,7 @@ function tenantLedger(appDb: PostgresJsDatabase<Record<string, unknown>>) {
 	const unusedRoot = {} as PostgresJsDatabase<Record<string, unknown>>;
 	return createOrderLedger({
 		db: unusedRoot,
+		makerReadConcurrency: 1,
 		readDb: unusedRoot,
 		hotDb: unusedRoot,
 		appDb,
@@ -201,6 +202,7 @@ describe("tenant pending insert keeps the per-token cap atomic (bug.5004, bug.51
 		const { db, log } = recordingDb("0");
 		const ledger = createOrderLedger({
 			db,
+			makerReadConcurrency: 1,
 			readDb: db,
 			hotDb: db,
 			logger: silentLogger(),
@@ -226,6 +228,7 @@ describe("a fixed execution mode skips the per-write venue read (task.1791071082
 		const unusedRoot = {} as PostgresJsDatabase<Record<string, unknown>>;
 		const ledger = createOrderLedger({
 			db: unusedRoot,
+			makerReadConcurrency: 1,
 			readDb: unusedRoot,
 			hotDb: unusedRoot,
 			appDb: db,
@@ -338,6 +341,7 @@ describe("resting reads vs reservations (story.5039)", () => {
 	const ledgerOn = (db: PostgresJsDatabase<Record<string, unknown>>) =>
 		createOrderLedger({
 			db,
+			makerReadConcurrency: 1,
 			readDb: db,
 			hotDb: db,
 			logger: silentLogger(),

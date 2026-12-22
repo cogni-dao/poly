@@ -270,6 +270,7 @@ function productionLedger(row: LedgerRow) {
 	};
 	const ledger = createOrderLedger({
 		db: db as unknown as Parameters<typeof createOrderLedger>[0]["db"],
+		makerReadConcurrency: 1,
 		readDb: db as unknown as Parameters<typeof createOrderLedger>[0]["readDb"],
 		hotDb: db as unknown as Parameters<typeof createOrderLedger>[0]["hotDb"],
 		logger: logger() as unknown as Parameters<
@@ -3521,6 +3522,7 @@ describe("ownership repair", () => {
 				};
 				const ledger = createOrderLedger({
 					db: db as never,
+					makerReadConcurrency: 1,
 					readDb: db as never,
 					hotDb: db as never,
 					logger: logger() as never,
@@ -3681,6 +3683,7 @@ describe("ownership repair", () => {
 		};
 		const ledger = createOrderLedger({
 			db: db as never,
+			makerReadConcurrency: 1,
 			readDb: db as never,
 			hotDb: db as never,
 			logger: logger() as never,

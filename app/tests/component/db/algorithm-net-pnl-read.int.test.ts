@@ -2107,6 +2107,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 			const silentLogger = pino({ enabled: false });
 			const ledger = createOrderLedger({
 				db: seed as unknown as PostgresJsDatabase<Record<string, unknown>>,
+				makerReadConcurrency: 1,
 				readDb: seed as unknown as PostgresJsDatabase<Record<string, unknown>>,
 				hotDb: seed as unknown as PostgresJsDatabase<Record<string, unknown>>,
 				logger: silentLogger,
