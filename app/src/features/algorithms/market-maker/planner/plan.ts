@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+// bug.5299 digest probe: comment only, for a candidate-a hand-over test. Never merge.
 /**
  * Module: `@features/copy-trade/market-maker/plan`
  * Purpose: Pure `poly.market-maker.two-sided` planner (`engineVersion`:
