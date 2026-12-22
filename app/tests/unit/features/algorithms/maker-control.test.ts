@@ -3989,6 +3989,84 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 		}
 	});
 
+	it("names a stale-read teardown and the re-enable after it, and stays silent on Off (bug.5268)", async () => {
+		vi.useFakeTimers();
+		const { startMakerControlRuntime } = await import(
+			"@/features/algorithms/market-maker/runtime"
+		);
+		let mode: "ok" | "fail" | "off" = "ok";
+		const listMakerControls = vi.fn(async () => {
+			if (mode === "fail")
+				throw Object.assign(new Error("timeout"), { code: "57014" });
+			if (mode === "off")
+				return [baseRow({ desiredEnabled: false, revision: 2 })];
+			return [baseRow()];
+		});
+		const emit = vi.fn();
+		const sessionStop = vi.fn(async () => {});
+		const boot = vi.fn(async () => sessionStop);
+		const runtime = startMakerControlRuntime({
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: "sha-5268",
+			current: () => true,
+			emit,
+			store: { listMakerControls, setObservation: vi.fn() },
+			ledger: { listMakerRecoveryPage: vi.fn(async () => []) } as never,
+			executor: async () =>
+				({
+					placeIntent: vi.fn(),
+					cancelOrderWithOutcome: vi.fn(),
+					getOrder: vi.fn(),
+				}) as never,
+		});
+		runtime.setBoot(boot);
+		const phases = (phase: string) =>
+			emit.mock.calls.filter(([f]) => f.phase === phase);
+		try {
+			await vi.advanceTimersByTimeAsync(1_100);
+			expect(boot).toHaveBeenCalledTimes(1);
+			expect(phases("control_stale_teardown")).toHaveLength(0);
+
+			// A control-read outage longer than the grace stops the lane, once, with its age.
+			mode = "fail";
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(sessionStop).toHaveBeenCalledTimes(1);
+			const teardown = phases("control_stale_teardown");
+			expect(teardown).toHaveLength(1);
+			expect(teardown[0]?.[0].stale_ms).toBeGreaterThan(30_000);
+
+			// Reads resume: the lane starts again and the line says how long it took.
+			mode = "ok";
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(boot).toHaveBeenCalledTimes(2);
+			const reenabled = phases("lane_reenable_ok");
+			expect(reenabled).toHaveLength(1);
+			expect(reenabled[0]?.[0].elapsed_ms).toBeGreaterThan(0);
+
+			// An operator Off is not a stale-read teardown.
+			mode = "off";
+			await vi.advanceTimersByTimeAsync(2_000);
+			expect(phases("control_stale_teardown")).toHaveLength(1);
+
+			// Teardown, then Off, then On: the re-enable line never spans the Off period.
+			mode = "ok";
+			await vi.advanceTimersByTimeAsync(2_000);
+			mode = "fail";
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(phases("control_stale_teardown")).toHaveLength(2);
+			mode = "off";
+			await vi.advanceTimersByTimeAsync(5_000);
+			mode = "ok";
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(boot).toHaveBeenCalledTimes(4);
+			expect(phases("lane_reenable_ok")).toHaveLength(1);
+		} finally {
+			await runtime.stop();
+			vi.useRealTimers();
+		}
+	});
+
 	it("never lets >2.5s discarded reads extend the 30s grace window and tears down at 0ms on disable/revision/policy/leader-loss/missing-row", async () => {
 		vi.useFakeTimers();
 		const { startMakerControlRuntime } = await import(

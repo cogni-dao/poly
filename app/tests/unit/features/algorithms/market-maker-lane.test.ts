@@ -1584,6 +1584,48 @@ describe("market-maker slate (task.1791071066)", () => {
 		expect(enabledLane.written).toContain("spent");
 	});
 
+	it("names why each armed witness is dropped, once per witness (bug.5268)", async () => {
+		const reasons = async (mode: "off" | "no_control" | "stop") => {
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				journal: {
+					controlFresh: { value: true },
+					revision: { value: 3 },
+					write: async (_entry, current) => (current() ? "written" : "stale"),
+				},
+			});
+			await h.prepare();
+			if (mode === "off") await h.lane.setExecution(false);
+			if (mode === "no_control") h.scenario.captureNull = true;
+			if (mode !== "stop") {
+				await h.transition();
+				await tick();
+			}
+			await h.lane.stop();
+			return h
+				.phase("entry_revoked")
+				.map((f) => [f.revoke_phase, f.reason, f.condition_id]);
+		};
+		const off = await reasons("off");
+		expect(off).toEqual([["spent", "control_off", expect.any(String)]]);
+		const noControl = await reasons("no_control");
+		expect(noControl).toEqual([
+			["spent", "control_unavailable", expect.any(String)],
+		]);
+		// A lane stopped with a ready market drops the witness unarmed, with its reason.
+		const stopped = await reasons("stop");
+		expect(stopped).toEqual([["unarmed", "lane_stop", expect.any(String)]]);
+		// The entry scan says whether execution and control were available.
+		const scanned = slateLane({ maxMarkets: 1, live: games.slice(0, 1) });
+		await scanned.prepare();
+		expect(scanned.phase("entry_scan").at(-1)).toMatchObject({
+			execution_enabled: expect.any(Boolean),
+			control_allowed: expect.any(Boolean),
+		});
+		await scanned.lane.stop();
+	});
+
 	it.each(["control disabled", "revision changed", "risk unclear"] as const)(
 		"still refuses the entering write on %s (bug.5218)",
 		async (failure) => {
