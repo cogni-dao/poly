@@ -3483,6 +3483,26 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			monotonicNow() < recoveryDeadline &&
 			prepared.size + inherited < deps.lane.config.observationSlots
 		);
+		// bug.5299: an inherited record left unread past the bound is named, so
+		// every game not adopted has a reason.
+		const leftReason =
+			prepared.size + inherited >= deps.lane.config.observationSlots
+				? "observation_slots"
+				: "restore_ended";
+		for (let r = next; !r.done; r = pending.next()) {
+			if (!priorVersion(r.value)) continue;
+			noteRestore(r.value.conditionId, "dropped", leftReason);
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "entry_recovery_dropped",
+					build_sha: deps.entryJournal?.buildSha,
+					condition_id: r.value.conditionId,
+					reason: leftReason,
+				},
+				"maker could not read an inherited active record within the observation bound",
+			);
+		}
 		for (const id of prepared.keys()) if (!staged.has(id)) observe(id, true);
 		emitSlateSnapshot(now());
 		log.info(

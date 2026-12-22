@@ -3486,6 +3486,12 @@ describe("market-maker slate (task.1791071066)", () => {
 					expect(h.phase("entry_recovery")).toEqual([
 						expect.objectContaining({ active_records: 2, prior_version: 2 }),
 					]);
+					expect(h.phase("entry_recovery_dropped")).toEqual([
+						expect.objectContaining({
+							condition_id: second,
+							reason: "observation_slots",
+						}),
+					]);
 					await h.lane.stop("handover");
 				});
 
