@@ -22,6 +22,11 @@
  */
 
 export type GameReadKind = "poll" | "initial";
+/**
+ * bug.5275: a failed poll the missed-poll hold kept (`held`) or would have kept at count 0
+ * (`would_hold`). Both are recorded, so production measures the exposure before anything is switched.
+ */
+export type GameReadHold = "held" | "would_hold";
 export type GameReadFailure = "timeout" | "rate_limited" | "http_5xx" | "other";
 
 export const GAME_READ_FAILURES: readonly GameReadFailure[] = [
@@ -61,6 +66,8 @@ export interface GameReadRecord {
 	readonly kind: GameReadKind;
 	/** Null when the read returned. */
 	readonly failure: GameReadFailure | null;
+	/** Set only on a failed poll the hold covered or would cover. */
+	readonly hold?: GameReadHold;
 }
 
 export interface GameReadLaneSummary {
@@ -88,6 +95,11 @@ export interface GameReadLaneSummary {
 	 */
 	readonly feed_reads: readonly GameReadFeedDetail[];
 	readonly feed_reads_dropped: number;
+	/** bug.5275: failed polls the hold kept, and ones it would have kept at count 0, in this window. */
+	readonly held: number;
+	readonly would_hold: number;
+	/** Held starts the per-feed cap cut (counted in `held`/`would_hold`, absent from `held_starts_ms`). */
+	readonly held_starts_dropped: number;
 }
 
 export interface GameReadFeedDetail {
@@ -95,11 +107,15 @@ export interface GameReadFeedDetail {
 	readonly starts_ms: readonly number[];
 	readonly offsets_ms: readonly number[];
 	readonly failed: number;
+	/** bug.5275: start (epoch ms) of each failed poll the hold kept or would have kept. Capped. */
+	readonly held_starts_ms: readonly number[];
 }
 
 /** Caps that bound one summary line: reads kept per feed, and feeds listed per lane. */
 export const GAME_READ_DETAIL_MAX_READS_PER_FEED = 12;
 export const GAME_READ_DETAIL_MAX_FEEDS = 40;
+/** Held starts kept per feed in one summary; the rest are counted in `held_starts_dropped`. */
+export const GAME_READ_DETAIL_MAX_HELD_PER_FEED = 12;
 
 export interface GameReadStats {
 	record(read: GameReadRecord): void;
@@ -112,6 +128,7 @@ interface FeedPhase {
 	starts: number[];
 	offsets: number[];
 	failed: number;
+	heldStarts: number[];
 }
 
 interface LaneAcc {
@@ -124,6 +141,9 @@ interface LaneAcc {
 	feeds: Map<string, FeedPhase>;
 	maxDuration: number;
 	dropped: number;
+	held: number;
+	wouldHold: number;
+	heldDropped: number;
 }
 
 const BINS = 10;
@@ -139,6 +159,9 @@ function newLane(): LaneAcc {
 		feeds: new Map(),
 		maxDuration: 0,
 		dropped: 0,
+		held: 0,
+		wouldHold: 0,
+		heldDropped: 0,
 	};
 }
 
@@ -173,6 +196,8 @@ export function createGameReadStats(opts: {
 				if (read.durationMs > lane.maxDuration) {
 					lane.maxDuration = read.durationMs;
 				}
+				if (read.hold === "held") lane.held += 1;
+				else if (read.hold === "would_hold") lane.wouldHold += 1;
 				if (read.kind === "initial") {
 					lane.initial += 1;
 					return;
@@ -188,6 +213,7 @@ export function createGameReadStats(opts: {
 						starts: [],
 						offsets: [],
 						failed: 0,
+						heldStarts: [],
 					};
 					lane.feeds.set(read.conditionId, feed);
 				} else {
@@ -197,6 +223,13 @@ export function createGameReadStats(opts: {
 					);
 				}
 				if (read.failure !== null) feed.failed += 1;
+				if (read.hold) {
+					if (feed.heldStarts.length < GAME_READ_DETAIL_MAX_HELD_PER_FEED) {
+						feed.heldStarts.push(read.startedAtMs);
+					} else {
+						lane.heldDropped += 1;
+					}
+				}
 				if (feed.starts.length < GAME_READ_DETAIL_MAX_READS_PER_FEED) {
 					feed.starts.push(read.startedAtMs);
 					feed.offsets.push(phase);
@@ -237,12 +270,20 @@ export function createGameReadStats(opts: {
 							starts_ms: [...f.starts],
 							offsets_ms: [...f.offsets],
 							failed: f.failed,
+							held_starts_ms: [...f.heldStarts],
 						})),
 					feed_reads_dropped:
 						lane.dropped +
 						[...lane.feeds.values()]
 							.slice(GAME_READ_DETAIL_MAX_FEEDS)
 							.reduce((n, f) => n + f.starts.length, 0),
+					held: lane.held,
+					would_hold: lane.wouldHold,
+					held_starts_dropped:
+						lane.heldDropped +
+						[...lane.feeds.values()]
+							.slice(GAME_READ_DETAIL_MAX_FEEDS)
+							.reduce((n, f) => n + f.heldStarts.length, 0),
 				});
 			}
 			lanes = new Map();
