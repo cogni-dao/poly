@@ -99,6 +99,12 @@ export interface MarketMakerAssignment {
 	readonly config: MarketMakerConfig;
 	/** Preserved from discovery/universe read so condition-only game reads retain period-gating semantics. */
 	readonly requiresLivePeriod?: boolean;
+	/**
+	 * `makerConfigHash` of the lane's resolved entry config, taken before the
+	 * guard's slot-cap rewrite (task.1791071163). Observation only: no decision,
+	 * digest or version reads it.
+	 */
+	readonly entryConfigHash?: string;
 }
 
 export interface MarketMakerDeciderDeps {
@@ -773,6 +779,9 @@ export function createMarketMakerRuntime(
 					}
 				: {}),
 			lineage: evaluation.lineage,
+			...(deps.assignment.entryConfigHash
+				? { entryConfigHash: deps.assignment.entryConfigHash }
+				: {}),
 			inputSnapshot: evaluation.inputSnapshot,
 			record: {
 				planner_digest: deps.plannerDigest,

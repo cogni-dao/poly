@@ -273,6 +273,9 @@ type StoredAlgorithmLineage = {
 	correlation_id: string;
 };
 
+/** A `sha256:<64 hex>` identity, as `hashCanonical` writes it. */
+const SHA256_TEXT = /^sha256:[a-f0-9]{64}$/;
+
 /** Promote an all-or-nothing provenance envelope; partial lineage is corrupt. */
 function readAlgorithmLineage(value: unknown): StoredAlgorithmLineage | null {
 	if (!value || typeof value !== "object") return null;
@@ -1457,6 +1460,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			transaction_hash:
 				typeof input.intent.attributes?.transaction_hash === "string"
 					? input.intent.attributes.transaction_hash
+					: undefined,
+			// task.1791071163 — resolved entry config hash (sha256 text only).
+			entry_config_hash:
+				typeof input.intent.attributes?.entry_config_hash === "string" &&
+				SHA256_TEXT.test(input.intent.attributes.entry_config_hash)
+					? input.intent.attributes.entry_config_hash
 					: undefined,
 			...(lineage ?? {}),
 		};
