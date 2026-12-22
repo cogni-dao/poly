@@ -1,0 +1,35 @@
+Pre-registration, task.1791071222 (research 2: a fair value that leads our own book), written 2026-12-22 ~00:55Z.
+No output of this study had been read. The data pull (PR #648 pull.py, pulltapes.py) was still running.
+Seen before writing: the PR #648 results (T0-T22), including T10 (5 s velocity, no change) and T17 (matched control).
+Guides: poly-algo-experiments (a backtest chooses, never judges), quant-proof-checklist (pre-register, count every cell).
+
+Data: every BUY fill of the production maker wallet 0x41a7...f296 in the 12.9 days to epoch 1797877315
+(2026-12-21 18:21:55Z). Resolved conditions only (1,801 fills expected). Public taker tapes per condition, as in PR #648.
+F3 adds tapes of the sibling conditions of the same Gamma event (moneyline and spread), pulled by event slug.
+Split: events ordered by first fill. FIT = the older half, TEST = the later half (PR #648 replay.py split).
+TEST is the holdout; it is read once.
+
+Unit: the 5-minute markout of a real fill = tape mark of its leg at t+300 s minus fill price, in c a share. Mark =
+the implied price of the last print at or before that time, as in T0. Every signal uses only prints at or before
+t-1 s (whole-second timestamps).
+
+Cells: 9 withhold rules. Each keeps a fill only when the signal is not adverse. Signals in price units of our leg:
+ F1 signed taker flow on our leg over the prior W seconds: buys of our leg plus sells of its complement, minus the
+    reverse, in shares. W = 60, 300. Keep when flow >= 0. (2 cells)
+ F2 tape drift of our leg's mark over the prior W: mark(t-1) - mark(t-1-W). W = 60, 300, 900. Keep when drift >= 0.
+    T10 tried 5 s. (3 cells)
+ F3 sibling lead, for moneyline and spread fills only, siblings matched by outcome name (same team). The same-team
+    sibling mark drift minus our leg's drift over the prior W. W = 60, 300. Keep when >= 0; keep when there is no
+    sibling or no sibling print. Totals have no team side and are kept. (2 cells)
+ F4 time since the last jump. Gamma keeps no score history, so a jump stands in for a score change: our leg's mark
+    moving 3 c or more within 5 s. Keep when the last jump is at least X earlier, X = 120 s, 600 s. Keep when there
+    was no jump. (2 cells)
+Descriptive only, not cells: the markout by quintile of each continuous signal, FIT and TEST.
+
+Pass rule, all required:
+ (a) the kept fills' share-weighted 5-min markout is >= 0 in FIT and in TEST;
+ (b) the per-event mean of (kept minus actual) is > 0 in both halves, with TEST t >= 2.0 (N = 9 cells, stated);
+ (c) the kept fills are at least 30% of the fills in each half;
+ (d) TEST stays >= 0 without its 3 best events.
+Pick: the passing cell with the highest TEST t. If none passes: a clean "no", and the best cell is reported as
+direction only. Any later cell gets an addendum that says what had been seen.
