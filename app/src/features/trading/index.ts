@@ -164,6 +164,7 @@ export {
 	QUOTE_SESSION_DEFAULTS,
 	type QuoteCancelDirective,
 	type QuoteDecision,
+	type QuoteDecisionCarry,
 	type QuoteDecisionInput,
 	type QuoteFrameInput,
 	type QuoteOrderIntent,

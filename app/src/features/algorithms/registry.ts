@@ -9,7 +9,7 @@
  *   logging/trading/executor imports.
  * Invariants:
  *   - ALGORITHM_DEFINED_ONCE — every supported family and algorithm ID is registered here.
- *   - REGISTRY_IS_THE_ONLY_PLANNER_SEAM — runtime code calls `evaluateAlgorithm()`, never raw family planners.
+ *   - REGISTRY_IS_THE_ONLY_PLANNER_SEAM — runtime code composes the contract's exported pieces (`evaluateAlgorithm()` or `deriveAssignmentIds()`, `deriveInputSnapshot()`, `decideValidated()`), never raw family planners.
  * Side-effects: none.
  * Links: story.5042, https://poly.cognidao.org/knowledge/poly-algorithm-contract
  * @public

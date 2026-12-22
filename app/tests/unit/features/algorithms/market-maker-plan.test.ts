@@ -1301,7 +1301,8 @@ describe("per-frame cancels from the pure planner (task.1791071082)", () => {
 			{ orderId: "o-a", tokenId: A, reason: "replaced", stale: true },
 			{ orderId: "o-b", tokenId: B, reason: "replaced" },
 		]);
-		expect(decision?.lineage.correlation_id).toBe("session-1:frame:1");
+		expect(decision?.correlation_id).toBe("session-1:frame:1");
+		expect(decision?.carry().lineage.correlation_id).toBe("session-1:frame:1");
 		expect(decision?.record).toMatchObject({
 			frame_cancel: true,
 			stale_order_ids: ["o-a"],

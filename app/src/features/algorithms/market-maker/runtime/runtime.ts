@@ -10,8 +10,13 @@
  * Scope: Runtime composition behind injected ports. The planner stays pure in
  *   `./market-maker/`; this module reads, caches and translates.
  * Invariants:
- *   - REGISTRY_IS_THE_ONLY_PLANNER_SEAM — evaluation goes through
- *     `evaluateAlgorithm(ALGORITHM_DEFINITIONS["poly.market-maker.two-sided"])`.
+ *   - REGISTRY_IS_THE_ONLY_PLANNER_SEAM — evaluation composes the contract's
+ *     exported pieces over `ALGORITHM_DEFINITIONS["poly.market-maker.two-sided"]`
+ *     (`deriveAssignmentIds`, `deriveInputSnapshot`, `decideValidated`), the
+ *     same pieces `evaluateAlgorithm` composes.
+ *   - IDS_ON_DEMAND (bug.5283) — `config_hash` and `algorithm_version_id` are
+ *     derived once when the runtime starts; the input snapshot id is derived
+ *     only for a row or log line that carries it.
  *   - UNKNOWN_IS_UNAVAILABLE — a missing feed snapshot, token fact or account
  *     read reaches the planner as null and blocks; nothing is defaulted.
  *   - ACCOUNT_READ_OFF_THE_DECISION (task.1791071087, maker-ledger-lane
@@ -48,8 +53,12 @@ import type {
 import { withSessionFills } from "@/features/trading/quote-session";
 import {
 	ALGORITHM_DEFINITIONS,
-	evaluateAlgorithm,
+	buildLineage,
+	decideValidated,
+	deriveAssignmentIds,
+	deriveInputSnapshot,
 	hashCanonical,
+	invalidInputDecision,
 } from "../../registry";
 import {
 	MARKET_MAKER_STALE_AFTER_MS,
@@ -327,6 +336,13 @@ export function createMarketMakerRuntime(
 	/** True when the latest finished read failed (the last good read is kept). */
 	let lastReadFailed = false;
 	const isV1 = deps.assignment.config.engineVersion === "v1";
+	// The assignment is fixed for this runtime: parse the config and hash the
+	// assignment ids once, never per evaluation (bug.5283).
+	const ids = deriveAssignmentIds({
+		definition: DEFINITION,
+		config: deps.assignment.config,
+		implementationRevision: deps.implementationRevision,
+	});
 	let baselineExposureKnown = false;
 	// Until the first evaluation, every recovery read (including the one
 	// after settlement) is part of the durable inventory baseline.
@@ -745,19 +761,23 @@ export function createMarketMakerRuntime(
 		staleOrderIds: ReadonlySet<string>,
 		pathKind: "evaluation" | "frame",
 	): QuoteDecision {
-		const evaluation = evaluateAlgorithm({
-			definition: DEFINITION,
-			input: plannerInput,
-			config: deps.assignment.config,
-			implementationRevision: deps.implementationRevision,
-			assignmentId: deps.assignment.assignmentId,
-			correlationId: input.correlationId,
-		});
-		const plan = (evaluation.decision.diagnostics.source_plan ??
+		const parsedInput = DEFINITION.parseInput(plannerInput);
+		const decision =
+			!ids.revisionValid || !ids.parsedConfig.success || !parsedInput.success
+				? invalidInputDecision()
+				: decideValidated({
+						definition: DEFINITION,
+						// Decide on the validated input: no split and join on the hot
+						// path. The differential test (market-maker-ids-on-demand.test.ts)
+						// proves join(split(input)) strictly equals the input.
+						input: parsedInput.data,
+						split: null,
+						config: ids.parsedConfig.data,
+					});
+		const plan = (decision.diagnostics.source_plan ??
 			null) as MarketMakerPlan | null;
-		const decision = evaluation.decision;
 		const signature = hashCanonical({
-			algorithm_version_id: evaluation.lineage.algorithm_version_id,
+			algorithm_version_id: ids.algorithmVersionId,
 			status: decision.status === "blocked" ? "blocked" : "planned",
 			reason: decision.reason,
 			detail: plan?.detail ?? null,
@@ -791,6 +811,23 @@ export function createMarketMakerRuntime(
 			spreadCents,
 			quoting: plan !== null && plan.quotes.length > 0,
 			signature,
+			correlation_id: input.correlationId,
+			// IDS_ON_DEMAND: hash the input only for a row or log line that
+			// carries the snapshot id. An object-literal closure, not memoized.
+			carry() {
+				const snapshot = deriveInputSnapshot(DEFINITION, parsedInput);
+				return {
+					lineage: buildLineage({
+						definition: DEFINITION,
+						ids,
+						inputSnapshot: snapshot.inputSnapshot,
+						assignmentId: deps.assignment.assignmentId,
+						correlationId: input.correlationId,
+					}),
+					inputSnapshot: snapshot.inputSnapshot,
+					runFacts: snapshot.runFacts,
+				};
+			},
 			orders: (plan?.intents ?? []).map((quote) => ({
 				tokenId: quote.tokenId,
 				level: quote.level,
@@ -817,11 +854,9 @@ export function createMarketMakerRuntime(
 						})),
 					}
 				: {}),
-			lineage: evaluation.lineage,
 			...(deps.assignment.entryConfigHash
 				? { entryConfigHash: deps.assignment.entryConfigHash }
 				: {}),
-			inputSnapshot: evaluation.inputSnapshot,
 			record: {
 				planner_digest: deps.plannerDigest,
 				code_version: DEFINITION.codeVersion,
@@ -847,7 +882,6 @@ export function createMarketMakerRuntime(
 								...(plan.takes.length > 0 ? { takes: plan.takes } : {}),
 								diagnostics: plan.diagnostics,
 							},
-				run_facts: evaluation.runFacts,
 				book_quality: deps.facts.bookQuality?.() ?? null,
 			},
 		};

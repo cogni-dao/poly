@@ -159,8 +159,11 @@ export interface AlgorithmDefinition<TInput, TConfig> {
 	/**
 	 * Optional. Splits a validated input into hashed decision facts and per-run
 	 * facts. Both or neither of `splitInput` and `joinInput` must exist.
-	 * `decide` always receives `joinInput(facts, runFacts)`, so a replay that joins
-	 * stored facts reads the same bytes as the run did.
+	 * `evaluateAlgorithm` decides on `joinInput(facts, runFacts)`, so a replay that
+	 * joins stored facts reads the same bytes as the run did. A runtime may decide
+	 * on the validated input instead (`decideValidated` without a split) only when
+	 * a CI test proves `join(split(input))` strictly equals `input` and decides the
+	 * same plan.
 	 */
 	splitInput?(input: TInput): { facts: unknown; runFacts: unknown };
 	joinInput?(facts: unknown, runFacts: unknown): TInput;
@@ -196,51 +199,37 @@ export function schemaParser<T>(
 	};
 }
 
-export function evaluateAlgorithm(args: {
+/**
+ * The assignment ids: they depend only on the config and the build, so a
+ * runtime with a fixed config derives them once (poly-algorithm-contract,
+ * Canonical bytes, Ids on demand). An invalid config or revision hashes the
+ * same placeholder or raw string it always did.
+ */
+export type AssignmentIds = Readonly<{
+	parsedConfig: ParseResult<unknown>;
+	/** True when the implementation revision is a 40-hex Git SHA. */
+	revisionValid: boolean;
+	configHash: `sha256:${string}`;
+	algorithmVersionId: `sha256:${string}`;
+}>;
+
+export function deriveAssignmentIds(args: {
 	definition: RegisteredAlgorithmDefinition;
-	input: unknown;
 	config: unknown;
 	/** Exact deployed/local Git SHA supplied by the runtime composition root. */
 	implementationRevision: string;
-	assignmentId: string;
-	correlationId: string;
-}): AlgorithmEvaluation {
+}): AssignmentIds {
 	const implementationRevision = z
 		.string()
 		.regex(/^[a-f0-9]{40}$/)
 		.safeParse(args.implementationRevision);
 	const parsedConfig = args.definition.parseConfig(args.config);
-	const parsedInput = args.definition.parseInput(args.input);
 	const configHash = hashCanonical(
 		parsedConfig.success
 			? parsedConfig.data
 			: { invalid_config_for: args.definition.algorithmId },
 	);
-	const split =
-		parsedInput.success &&
-		args.definition.splitInput &&
-		args.definition.joinInput
-			? args.definition.splitInput(parsedInput.data)
-			: null;
-	const runFacts = split ? split.runFacts : null;
-	const canonicalInput = parsedInput.success
-		? split
-			? split.facts
-			: parsedInput.data
-		: { invalid_input_for: args.definition.algorithmId };
-	const inputSnapshotId = hashCanonical({
-		algorithm_id: args.definition.algorithmId,
-		input_contract_version: args.definition.inputContractVersion,
-		canonical_input: canonicalInput,
-	});
-	const inputSnapshot: AlgorithmInputSnapshot = {
-		input_snapshot_id: inputSnapshotId,
-		algorithm_id: args.definition.algorithmId,
-		input_contract_version: args.definition.inputContractVersion,
-		canonical_input: canonicalInput,
-		quality: { validation: parsedInput.success ? "validated" : "invalid" },
-	};
-	const versionId = hashCanonical({
+	const algorithmVersionId = hashCanonical({
 		algorithm_id: args.definition.algorithmId,
 		implementation_revision: implementationRevision.success
 			? implementationRevision.data
@@ -250,73 +239,159 @@ export function evaluateAlgorithm(args: {
 		config_schema_version: args.definition.configSchemaVersion,
 		config_hash: configHash,
 	});
-	const lineage = AlgorithmLineageSchema.parse({
+	return {
+		parsedConfig,
+		revisionValid: implementationRevision.success,
+		configHash,
+		algorithmVersionId,
+	};
+}
+
+/** The hashed decision facts and per-run facts of one validated input. */
+export type SplitInput = Readonly<{ facts: unknown; runFacts: unknown }>;
+
+/** The split of a validated input, or null for a family that hashes its whole input. */
+export function splitValidatedInput(
+	definition: RegisteredAlgorithmDefinition,
+	parsedInput: ParseResult<unknown>,
+): SplitInput | null {
+	return parsedInput.success && definition.splitInput && definition.joinInput
+		? definition.splitInput(parsedInput.data)
+		: null;
+}
+
+/**
+ * The stored input snapshot and its run facts: the one place the snapshot id is
+ * hashed. A row or log line that carries the id calls this; nothing else does.
+ */
+export function deriveInputSnapshot(
+	definition: RegisteredAlgorithmDefinition,
+	parsedInput: ParseResult<unknown>,
+	split: SplitInput | null = splitValidatedInput(definition, parsedInput),
+): Readonly<{ inputSnapshot: AlgorithmInputSnapshot; runFacts: unknown }> {
+	const canonicalInput = parsedInput.success
+		? split
+			? split.facts
+			: parsedInput.data
+		: { invalid_input_for: definition.algorithmId };
+	const inputSnapshot: AlgorithmInputSnapshot = {
+		input_snapshot_id: hashCanonical({
+			algorithm_id: definition.algorithmId,
+			input_contract_version: definition.inputContractVersion,
+			canonical_input: canonicalInput,
+		}),
+		algorithm_id: definition.algorithmId,
+		input_contract_version: definition.inputContractVersion,
+		canonical_input: canonicalInput,
+		quality: { validation: parsedInput.success ? "validated" : "invalid" },
+	};
+	return { inputSnapshot, runFacts: split ? split.runFacts : null };
+}
+
+/** The lineage of one evaluation: assignment ids, snapshot id and the run's own ids. */
+export function buildLineage(args: {
+	definition: RegisteredAlgorithmDefinition;
+	ids: AssignmentIds;
+	inputSnapshot: AlgorithmInputSnapshot;
+	assignmentId: string;
+	correlationId: string;
+}): AlgorithmLineage {
+	return AlgorithmLineageSchema.parse({
 		algorithm_id: args.definition.algorithmId,
-		algorithm_version_id: versionId,
-		config_hash: configHash,
-		input_snapshot_id: inputSnapshotId,
+		algorithm_version_id: args.ids.algorithmVersionId,
+		config_hash: args.ids.configHash,
+		input_snapshot_id: args.inputSnapshot.input_snapshot_id,
 		assignment_id: args.assignmentId,
 		correlation_id: args.correlationId,
 	});
-	if (
-		!implementationRevision.success ||
-		!parsedConfig.success ||
-		!parsedInput.success
-	) {
-		return {
-			lineage,
-			inputSnapshot,
-			runFacts,
-			decision: {
-				status: "blocked",
-				reason: "invalid_input",
-				orders: [],
-				cancellations: [],
-				diagnostics: {},
-			},
-		};
-	}
+}
+
+/** The decision of an invalid config, revision or input, or of a `decide` that threw. */
+export function invalidInputDecision(): CanonicalAlgorithmDecision {
+	return {
+		status: "blocked",
+		reason: "invalid_input",
+		orders: [],
+		cancellations: [],
+		diagnostics: {},
+	};
+}
+
+/**
+ * Decide on a validated input. With a `split` the family decides on
+ * `joinInput(facts, runFacts)`; without one it decides on the validated input
+ * as is. A throw, or a `blocked`/`invalid_input` decision, reads as
+ * `invalidInputDecision()`.
+ */
+export function decideValidated(args: {
+	definition: RegisteredAlgorithmDefinition;
+	input: unknown;
+	split: SplitInput | null;
+	config: unknown;
+}): CanonicalAlgorithmDecision {
 	try {
 		const decision = args.definition.decide(
-			split && args.definition.joinInput
-				? args.definition.joinInput(split.facts, split.runFacts)
-				: parsedInput.data,
-			parsedConfig.data,
+			args.split && args.definition.joinInput
+				? args.definition.joinInput(args.split.facts, args.split.runFacts)
+				: args.input,
+			args.config,
 		);
 		if (decision.status === "blocked" && decision.reason === "invalid_input") {
-			return {
-				lineage,
-				inputSnapshot,
-				runFacts,
-				decision: {
-					status: "blocked",
-					reason: "invalid_input",
-					orders: [],
-					cancellations: [],
-					diagnostics: {},
-				},
-			};
+			return invalidInputDecision();
 		}
-		return {
-			lineage,
-			inputSnapshot,
-			runFacts,
-			decision,
-		};
+		return decision;
 	} catch {
+		return invalidInputDecision();
+	}
+}
+
+export function evaluateAlgorithm(args: {
+	definition: RegisteredAlgorithmDefinition;
+	input: unknown;
+	config: unknown;
+	/** Exact deployed/local Git SHA supplied by the runtime composition root. */
+	implementationRevision: string;
+	assignmentId: string;
+	correlationId: string;
+}): AlgorithmEvaluation {
+	const ids = deriveAssignmentIds({
+		definition: args.definition,
+		config: args.config,
+		implementationRevision: args.implementationRevision,
+	});
+	const parsedInput = args.definition.parseInput(args.input);
+	const split = splitValidatedInput(args.definition, parsedInput);
+	const { inputSnapshot, runFacts } = deriveInputSnapshot(
+		args.definition,
+		parsedInput,
+		split,
+	);
+	const lineage = buildLineage({
+		definition: args.definition,
+		ids,
+		inputSnapshot,
+		assignmentId: args.assignmentId,
+		correlationId: args.correlationId,
+	});
+	if (!ids.revisionValid || !ids.parsedConfig.success || !parsedInput.success) {
 		return {
 			lineage,
 			inputSnapshot,
 			runFacts,
-			decision: {
-				status: "blocked",
-				reason: "invalid_input",
-				orders: [],
-				cancellations: [],
-				diagnostics: {},
-			},
+			decision: invalidInputDecision(),
 		};
 	}
+	return {
+		lineage,
+		inputSnapshot,
+		runFacts,
+		decision: decideValidated({
+			definition: args.definition,
+			input: parsedInput.data,
+			split,
+			config: ids.parsedConfig.data,
+		}),
+	};
 }
 
 /**

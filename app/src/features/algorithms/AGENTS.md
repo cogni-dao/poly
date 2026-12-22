@@ -38,11 +38,11 @@ Plugin home for every Poly trading algorithm family (`copy-trade/`, `market-make
 - **No cross-family imports:** `<familyA>/` never imports `<familyB>/`.
 - **Flat maker planner:** `market-maker/planner/` contains only the three pure files (`input-split.ts`, `plan.ts`, `stale-bids.ts`) with `./*` relative imports only. `MARKET_MAKER_PLANNER_DIGEST` is one git tree hash over these files plus `selectors/market-ranker/rules/*.ts`, keyed by file name (story.5052).
 - **Market selectors:** `selectors/` is the one non-family directory ([market-selector-contract](https://poly.cognidao.org/knowledge/market-selector-contract)). Selector files are pure and import no family; `rules/` stays flat with relative imports only. Code outside `selectors/` imports only the `selectors` barrel.
-- **Runtime isolation:** `<family>/runtime/` calls `evaluateAlgorithm()` and injects ports / `@/features/trading` (never `@/adapters/*`, `@/bootstrap/*`, `@/app/*`).
+- **Runtime isolation:** `<family>/runtime/` calls `evaluateAlgorithm()` (or composes the contract's exported pieces, as the maker does) and injects ports / `@/features/trading` (never `@/adapters/*`, `@/bootstrap/*`, `@/app/*`).
 
 ## Public Surface
 
-- **Pure barrel (`@/features/algorithms`):** `ALGORITHM_PLUGINS`, `ALGORITHM_DEFINITIONS`, `evaluateAlgorithm()`, `hashCanonical()`, `getAlgorithmPlugin()`, `getAlgorithmControlDescriptor()`, `POLY_ALGORITHM_IDS`, `ALGORITHM_FAMILY_IDS`, `AlgorithmDefinition`, `AlgorithmPlugin`, `AlgorithmControlDescriptor`, pure config schemas/defaults.
+- **Pure barrel (`@/features/algorithms`):** `ALGORITHM_PLUGINS`, `ALGORITHM_DEFINITIONS`, `evaluateAlgorithm()`, the contract pieces it composes (`deriveAssignmentIds()`, `splitValidatedInput()`, `deriveInputSnapshot()`, `buildLineage()`, `decideValidated()`, `invalidInputDecision()`), `hashCanonical()`, `getAlgorithmPlugin()`, `getAlgorithmControlDescriptor()`, `POLY_ALGORITHM_IDS`, `ALGORITHM_FAMILY_IDS`, `AlgorithmDefinition`, `AlgorithmPlugin`, `AlgorithmControlDescriptor`, pure config schemas/defaults.
 - **Pure family barrels (`@/features/algorithms/<family>`):** Pure definition, `control` descriptor, schemas, defaults, and pure helper types.
 - **Runtime family barrels (`@/features/algorithms/<family>/runtime`):** Family tick loops, pipelines, actors, lane runners, control runtimes/stores/recovery, and target source.
 - **Production twin (`@/features/algorithms/market-maker/twin`):** Pure version key (`algorithm_id`, `planner_digest`, entry-config hash) plus `policy_hash`, the public stamp builder, the follower plan and the skew fold ([production-twin](https://poly.cognidao.org/knowledge/production-twin), task.1791071152). Stays outside `planner/`.
@@ -50,6 +50,6 @@ Plugin home for every Poly trading algorithm family (`copy-trade/`, `market-make
 ## Invariants
 
 - **ALGORITHM_DEFINED_ONCE** — Every family registers in `ALGORITHM_PLUGINS` (`registry.ts`) and declares its `AlgorithmControlDescriptor` (`control.ts`).
-- **REGISTRY_IS_THE_ONLY_PLANNER_SEAM** — Runtimes evaluate decisions via `evaluateAlgorithm()`. Raw planners (`planMirrorFromFill`, `planPositionGapBook`, `planLateSettle`, `planTwoSidedQuotes` outside the `frameCancels` pre-check) stay behind `definition.ts`.
+- **REGISTRY_IS_THE_ONLY_PLANNER_SEAM** — Runtimes evaluate decisions via `evaluateAlgorithm()` or the contract's exported pieces (`deriveAssignmentIds()`, `deriveInputSnapshot()`, `decideValidated()`). Raw planners (`planMirrorFromFill`, `planPositionGapBook`, `planLateSettle`, `planTwoSidedQuotes` outside the `frameCancels` pre-check) stay behind `definition.ts`.
 - **TRADING_IS_GENERIC** — `features/trading/` never imports `features/algorithms/` or `features/wallet-watch/`.
 - **ENFORCED_IN_CI** — `app/tests/meta/algorithm-plugin-contract.test.ts` parses the TypeScript AST in the CI `unit` lane to enforce plugin layout, purity, barrel isolation, and `TRADING_IS_GENERIC`.
