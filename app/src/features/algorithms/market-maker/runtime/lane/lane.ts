@@ -351,7 +351,8 @@ type RevokeReason =
 	| "prepare_failed"
 	| "declined_active_record"
 	| "lane_stop"
-	| "lane_inactive";
+	| "lane_inactive"
+	| "deferred_dropped";
 
 /** Live games start within this window before now; the list read is bounded to it. */
 const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
@@ -3169,7 +3170,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const held = deferred.get(id);
 		if (!held) return;
 		deferred.delete(id);
-		revoke(id, "spent");
+		revoke(id, "spent", "deferred_dropped");
 		held.unsubscribe();
 		held.facts.stop();
 		log.info(
