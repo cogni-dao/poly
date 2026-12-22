@@ -147,7 +147,7 @@ function ledgerHarness(openOrders: OpenOrderRow[] = []) {
 			),
 		findOpenForMarketSafetyCancellation: async () => openOrders,
 		marketExposure: async () => [],
-		algorithmExposureSince: async () => [],
+		algorithmExposureWindows: async () => ({ night: [], total: [] }),
 		recordDecision: async (decision) => {
 			await decisionLedger.recordDecision({
 				...decision,

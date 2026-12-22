@@ -235,6 +235,16 @@ export interface AlgorithmExposureRow {
 }
 
 /**
+ * bug.5281 — the assignment guard's two windows from one statement: `total`
+ * since the assignment start, `night` since the later night start. Each equals
+ * the one-window read of its own window.
+ */
+export interface AlgorithmExposureWindows {
+	night: AlgorithmExposureRow[];
+	total: AlgorithmExposureRow[];
+}
+
+/**
  * Thrown by `insertPending` when the partial unique index
  * `poly_copy_trade_fills_one_open_per_market` rejects a second open row for
  * the same `(billing_account_id, target_id, market_id)` where the existing row
@@ -800,16 +810,19 @@ export interface TenantOrderLedger {
 	): Promise<MarketExposureRow[]>;
 
 	/**
-	 * task.1791071078 — this tenant's executed shares and USDC for one
-	 * algorithm, grouped by (market, token), over rows created at or after
-	 * `since`, position-terminal rows included. Groups with no executed shares
-	 * are omitted. The market-maker lane's loss stop and budget read it.
-	 * Throws on DB error; callers treat the read as unavailable.
+	 * task.1791071078, bug.5281 — this tenant's executed shares and USDC for one
+	 * algorithm, grouped by (market, token), position-terminal rows included,
+	 * over two windows in one statement: `total` from `since`, `night` from
+	 * `night_since` (at or after `since`, else it throws
+	 * `exposure_window_order`). Groups with no executed shares in a window are
+	 * omitted from it. The assignment guard reads it. Throws on DB error;
+	 * callers treat the read as unavailable.
 	 */
-	algorithmExposureSince(args: {
+	algorithmExposureWindows(args: {
 		algorithm_id: string;
 		since: Date;
-	}): Promise<AlgorithmExposureRow[]>;
+		night_since: Date;
+	}): Promise<AlgorithmExposureWindows>;
 
 	/**
 	 * Append a `poly_copy_trade_decisions` row scoped to this tenant. `input`
@@ -1182,13 +1195,14 @@ export interface OrderLedger {
 		/** bug.5273: add one aggregate of per-order lots to the same grouped read; absent keeps the query as it was. */
 		with_lots?: boolean;
 	}): Promise<MarketExposureRow[]>;
-	/** story.5041 — explicit self-managed algorithm exposure read on `service_read` pool (off shared `appDb`). */
-	readMakerAlgorithmExposureSince?(args: {
+	/** story.5041, bug.5281 — the self-managed guard's two-window exposure read on the `service_read` pool, one guard-class statement. */
+	readMakerAlgorithmExposureWindows?(args: {
 		billing_account_id: string;
 		created_by_user_id: string;
 		algorithm_id: string;
 		since: Date;
-	}): Promise<AlgorithmExposureRow[]>;
+		night_since: Date;
+	}): Promise<AlgorithmExposureWindows>;
 
 	/** Cross-tenant candidate scan + single-row provenance writers for self-healing fee provenance (bug.5162). */
 	listLiveFillsMissingFeeProvenance?(

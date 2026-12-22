@@ -24,6 +24,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 
 import { createMakerControlStore } from "@/features/algorithms/market-maker/runtime";
+import { createAssignmentRiskReader } from "@/features/assignment-guards";
 import { timedLedgerOp } from "@/features/trading/ledger-timing";
 import { createMakerReadGate, type MakerReadMinuteSummary } from "@/features/trading";
 import { createOrderLedger } from "@/features/trading/order-ledger";
@@ -153,13 +154,16 @@ describe("control store runBoundedRead on a stalled read pool (bug.5200)", () =>
 function gatedLedger(
   width: number,
   plan: (n: number) => () => Promise<unknown[]>,
-  logger: Logger = silentLogger()
+  logger: Logger = silentLogger(),
+  explain: () => Promise<unknown> = async () => [{ "QUERY PLAN": [PLAN] }]
 ) {
   const sink = vi.fn();
   let started = 0;
   const select = vi.fn((..._args: unknown[]) => pendingChain(plan(++started)));
+  const execute = vi.fn((_query: unknown) => explain());
   const readDb = {
     select,
+    execute,
     [SERVICE_READ_TIMEOUT_SINK]: sink,
   } as unknown as PostgresJsDatabase<Record<string, unknown>>;
   const ledger = createOrderLedger({
@@ -177,11 +181,12 @@ function gatedLedger(
       market_id: "prediction-market:polymarket:0xc0ffee",
     }) as Promise<unknown>;
   const guard = (account: string) =>
-    ledger.readMakerAlgorithmExposureSince?.({
+    ledger.readMakerAlgorithmExposureWindows?.({
       billing_account_id: account,
       created_by_user_id: `user-${account}`,
       algorithm_id: SELF_MANAGED_QUOTE_ALGORITHM_ID,
       since: new Date(0),
+      night_since: new Date(0),
     }) as Promise<unknown>;
   const openRows = (tokenIds: string[]) =>
     ledger.findOpenForMakerMarket?.({
@@ -191,8 +196,35 @@ function gatedLedger(
       market_id: "prediction-market:polymarket:0xc0ffee",
       token_ids: tokenIds,
     }) as Promise<unknown[]>;
-  return { session, guard, openRows, select, sink };
+  return { session, guard, openRows, select, execute, sink, ledger };
 }
+
+/** A minimal EXPLAIN (FORMAT JSON) plan: a bitmap scan with created_at only in its filter. */
+const ROWS = [
+  // Traded only before the night start: total only.
+  { marketId: "m1", tokenId: "101", totalShares: "5", totalUsdc: "2.5", nightShares: "0", nightUsdc: "0" },
+  { marketId: "m1", tokenId: "202", totalShares: "6", totalUsdc: "3", nightShares: "4", nightUsdc: "1.88" },
+];
+
+const PLAN = {
+  Plan: {
+    "Node Type": "Aggregate",
+    "Total Cost": 120,
+    "Plan Rows": 4,
+    "Plan Width": 64,
+    Plans: [
+      {
+        "Node Type": "Bitmap Heap Scan",
+        "Relation Name": "poly_copy_trade_fills",
+        "Total Cost": 110,
+        "Plan Rows": 900,
+        "Plan Width": 64,
+        "Recheck Cond": "((billing_account_id = 'acct'::text) AND (algorithm_id = 'maker'::text))",
+        Filter: "(created_at >= '2026-12-22 00:00:00+00'::timestamp with time zone)",
+      },
+    ],
+  },
+};
 
 const after = (ms: number) => () =>
   new Promise<unknown[]>((resolve) => setTimeout(() => resolve([]), ms));
@@ -249,7 +281,7 @@ describe("one maker read gate on every environment (bug.5263)", () => {
     await vi.advanceTimersByTimeAsync(500);
     held.resolve([]);
     await vi.advanceTimersByTimeAsync(100);
-    expect(g.value).toEqual([]);
+    expect(g.value).toEqual({ night: [], total: [] });
     expect(g.at).toBe(600);
     expect(s1.done).toBe(false);
     await vi.advanceTimersByTimeAsync(200);
@@ -443,5 +475,172 @@ describe("session read statements and the gate minute line (bug.5264)", () => {
       seen.push(ahead);
     });
     expect(seen).toEqual([{ op: "none", ms: 0, count: 0 }]);
+  });
+});
+
+describe("guard exposure read: one statement, plan once per process (bug.5281)", () => {
+  it("reads both windows in one guard statement and splits the rows by window", async () => {
+    let statements = 0;
+    const { ledger } = gatedLedger(1, () => async () => {
+      statements += 1;
+      return ROWS;
+    });
+    const read = await ledger.readMakerAlgorithmExposureWindows?.({
+      billing_account_id: "acct",
+      created_by_user_id: "user-acct",
+      algorithm_id: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+      since: new Date(0),
+      night_since: new Date(1_000),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    // One statement ran; the plan probe only explains it.
+    expect(statements).toBe(1);
+    expect(read).toEqual({
+      night: [{ market_id: "m1", token_id: "202", executed_shares: 4, executed_usdc: 1.88 }],
+      total: [
+        { market_id: "m1", token_id: "101", executed_shares: 5, executed_usdc: 2.5 },
+        { market_id: "m1", token_id: "202", executed_shares: 6, executed_usdc: 3 },
+      ],
+    });
+  });
+
+  it("refuses a night window that starts before the total window", async () => {
+    const { ledger, select } = gatedLedger(1, () => empty);
+    await expect(
+      ledger.readMakerAlgorithmExposureWindows?.({
+        billing_account_id: "acct",
+        created_by_user_id: "user-acct",
+        algorithm_id: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+        since: new Date(1_000),
+        night_since: new Date(0),
+      })
+    ).rejects.toThrow("exposure_window_order");
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it("explains the statement once, when the gate is next idle, without ANALYZE, and logs labels only", async () => {
+    const { logger, lines } = capturingLogger();
+    const held = deferred<unknown[]>();
+    const { guard, session, execute } = gatedLedger(
+      1,
+      (n) => (n === 2 ? () => held.promise : empty),
+      logger
+    );
+    const timing: Record<string, unknown>[] = [];
+    const first = settled(
+      timedLedgerOp("risk_exposure_since", () => guard("g"), (fields) => timing.push(fields))
+    );
+    // Queued behind the guard read, this session read holds the slot when the probe arms.
+    const busy = settled(session("a"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.done).toBe(true);
+    expect(busy.done).toBe(false);
+    expect(execute).not.toHaveBeenCalled();
+    held.resolve([]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(busy.done).toBe(true);
+    expect(execute).toHaveBeenCalledTimes(1);
+    const explained = execute.mock.calls[0]?.[0] as { queryChunks: Array<{ value?: string[] }> };
+    const chunk = explained.queryChunks[0]?.value?.join("");
+    expect(chunk).toBe("EXPLAIN (FORMAT JSON) ");
+    // The guard read's one timing line is its own: the probe is not timed into it.
+    expect(timing).toHaveLength(1);
+    expect(timing[0]).toMatchObject({ op: "risk_exposure_since", pools: ["service_read"] });
+    await guard("g");
+    await guard("h");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(execute).toHaveBeenCalledTimes(1);
+    const plans = lines.filter((line) => line.event === "poly.maker_guard_read.plan");
+    expect(plans).toHaveLength(1);
+    expect(plans[0]).toMatchObject({
+      billing_account_id: "g",
+      probe: {
+        status: "captured",
+        plan: {
+          nodes: expect.arrayContaining([
+            expect.objectContaining({
+              node: "Bitmap Heap Scan",
+              relation: "poly_copy_trade_fills",
+              indexCondColumns: [],
+              recheckCondColumns: ["algorithm_id", "billing_account_id"],
+              filterColumns: ["created_at"],
+            }),
+          ]),
+        },
+      },
+    });
+    const text = JSON.stringify(plans[0]);
+    expect(text).not.toMatch(/2026-12-22|'acct'|Filter|Recheck Cond/);
+    // A session-class gate read with its own op on the minute line.
+    vi.setSystemTime(61_000);
+    await session("a");
+    const minute = lines.filter((line) => line.event === "poly.maker_read_gate.minute");
+    expect(minute[0]).toMatchObject({
+      ops: { guard_exposure_plan: { statements: 1, members: 1 } },
+    });
+  });
+
+  it("makes one guard read per check, so a check never waits behind its own pair", async () => {
+    const { ledger } = gatedLedger(1, () => empty);
+    const timing: Record<string, unknown>[] = [];
+    const read = createAssignmentRiskReader({
+      limits: { nightLossStopUsd: 30, lossBudgetUsd: 100, maxOpenCostUsd: 100, startMs: 1 },
+      algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+      exposureWindows: (args) =>
+        timedLedgerOp(
+          "risk_exposure_since",
+          async () =>
+            (await ledger.readMakerAlgorithmExposureWindows?.({
+              billing_account_id: "acct",
+              created_by_user_id: "user-acct",
+              ...args,
+            })) ?? { night: [], total: [] },
+          (fields) => timing.push(fields)
+        ),
+      readMarks: async () => [],
+      now: () => Date.parse("2026-12-13T20:00:00Z"),
+    });
+    await read();
+    expect(timing).toHaveLength(1);
+    expect(timing[0]).toMatchObject({ op: "risk_exposure_since", ahead_op: "none" });
+  });
+
+  it("logs a failed probe and leaves the guard result and its timing line alone", async () => {
+    const { logger, lines } = capturingLogger();
+    const { guard, execute } = gatedLedger(1, () => empty, logger, async () => {
+      throw Object.assign(new Error("canceling statement due to statement timeout"), {
+        code: "57014",
+      });
+    });
+    const timing: Record<string, unknown>[] = [];
+    const value = await timedLedgerOp("risk_exposure_since", () => guard("g"), (fields) =>
+      timing.push(fields)
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(value).toEqual({ night: [], total: [] });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(timing).toHaveLength(1);
+    expect(timing[0]).toMatchObject({ op: "risk_exposure_since", outcome: "ok" });
+    const plans = lines.filter((line) => line.event === "poly.maker_guard_read.plan");
+    expect(plans).toEqual([
+      expect.objectContaining({ probe: expect.objectContaining({ status: "failed", err_code: "57014" }) }),
+    ]);
+  });
+
+  it("calls whenIdle at once on an idle gate, else after the release that leaves it idle", async () => {
+    const gate = createMakerReadGate(1);
+    const calls: string[] = [];
+    gate.whenIdle(() => calls.push("idle-now"));
+    expect(calls).toEqual(["idle-now"]);
+    void gate.run("session", { op: "account_read" }, sleep(100));
+    void gate.run("guard", { op: "risk_exposure_since" }, sleep(100));
+    gate.whenIdle(() => calls.push("after"));
+    await vi.advanceTimersByTimeAsync(100);
+    // One task still runs: not idle yet.
+    expect(calls).toEqual(["idle-now"]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(calls).toEqual(["idle-now", "after"]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(calls).toEqual(["idle-now", "after"]);
   });
 });

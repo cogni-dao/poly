@@ -42,8 +42,9 @@ Cross-cutting observability concerns: structured logging, request context, and e
   - `logRequestStart/End/Error/Warn(log, ...)` - Request lifecycle helpers
   - `Logger`, `RequestContext`, `Clock` - Types
   - `AiLlmCallEvent`, `PaymentsConfirmedEvent`, etc. - Strict payload types (optional)
+  - `summarizeDbPlan(detail, { cteNames?, conditionColumns? })` (`db-plan-summary.ts`) - an `EXPLAIN (FORMAT JSON)` plan reduced to estimates and schema labels; condition columns opt-in (bug.5281)
 - **Env/Config keys:** `PINO_LOG_LEVEL`, `NODE_ENV`, `SERVICE_NAME`, `VITEST`
-- **Files considered API:** `index.ts`, `events/index.ts`, `server/index.ts`, `client/index.ts`
+- **Files considered API:** `index.ts`, `events/index.ts`, `server/index.ts`, `client/index.ts`, `db-plan-summary.ts`
 
 ## Ports
 

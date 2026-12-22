@@ -7,15 +7,15 @@ import { createAssignmentRiskReader } from "@/features/assignment-guards";
 import { timeDbOnPool } from "@/features/trading/ledger-timing";
 
 describe("maker risk ledger timing", () => {
-	it("records both parallel risk reads with tenant, lane, build and app-pool timing", async () => {
+	it("records the one two-window risk read with tenant, lane, build and app-pool timing (bug.5281)", async () => {
 		const lines: Record<string, unknown>[] = [];
-		const calls: Date[] = [];
-		const exposureSince = timedMarketMakerRiskExposure(
+		const calls: Array<[Date, Date]> = [];
+		const exposureWindows = timedMarketMakerRiskExposure(
 			async (args) =>
 				timeDbOnPool("app", async (marks) => {
-					calls.push(args.since);
+					calls.push([args.since, args.night_since]);
 					marks.held();
-					return [];
+					return { night: [], total: [] };
 				}),
 			{
 				lane: "candidate",
@@ -32,13 +32,15 @@ describe("maker risk ledger timing", () => {
 				startMs: 1,
 			},
 			algorithmId: "maker",
-			exposureSince,
+			exposureWindows,
 			readMarks: async () => [],
 			now: () => Date.parse("2026-12-13T20:00:00Z"),
 		});
 		await read();
-		expect(calls).toHaveLength(2);
-		expect(lines).toHaveLength(2);
+		expect(calls).toEqual([
+			[new Date(1), new Date(Date.parse("2026-12-13T12:00:00Z"))],
+		]);
+		expect(lines).toHaveLength(1);
 		for (const line of lines)
 			expect(line).toMatchObject({
 				event: "poly.quote_session.ledger_timing",
@@ -69,7 +71,7 @@ describe("maker risk ledger timing", () => {
 			},
 		);
 		await expect(
-			read({ algorithm_id: "maker", since: new Date(0) }),
+			read({ algorithm_id: "maker", since: new Date(0), night_since: new Date(0) }),
 		).rejects.toThrow("unavailable");
 		expect(lines).toEqual([
 			expect.objectContaining({
