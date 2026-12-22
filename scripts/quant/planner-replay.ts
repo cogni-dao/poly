@@ -166,6 +166,13 @@ function printRun(
 		.filter((x): x is number => x !== null && x !== undefined);
 	const markets = results.flatMap((x) => x.r.markets);
 	const settled = markets.filter((m) => m.settled);
+	const plans = results.reduce((a, x) => a + x.r.plans, 0);
+	const bound = results.reduce((a, x) => a + x.r.hedgeCapBound, 0);
+	const lotsUnknown = results.reduce((a, x) => a + x.r.hedgeLotsUnknown, 0);
+	if (name.includes("hedgeCapBasis"))
+		console.log(
+			`\nhedge-cap ${name}: hedgeCapBound ${bound} of ${plans} plans (${plans > 0 ? ((100 * bound) / plans).toFixed(1) : "0.0"}%), hedgeLotsUnknown ${lotsUnknown}; SIMULATED LOTS (the replay's own fills), not production's`,
+		);
 	console.log(
 		`\nsummary ${name}: fills ${all.length}; markout 60s mean ${mean(m60).toFixed(2)} c/sh (n ${m60.length}); 300s mean ${mean(m300).toFixed(2)} c/sh (n ${m300.length}); markets with fills ${markets.filter((m) => m.fills > 0).length}; settled ${settled.length} net ${settled.reduce((a, m) => a + m.netUsdc, 0).toFixed(2)} USDC; unsettled ${markets.length - settled.length} (mark, not a result)`,
 	);
