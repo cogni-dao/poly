@@ -3457,6 +3457,38 @@ describe("market-maker slate (task.1791071066)", () => {
 					await h.lane.stop("handover");
 				});
 
+				it("bounds inherited records by the observation slots", async () => {
+					const second = required(games[1]).conditionId;
+					const h = slateLane({
+						maxMarkets: 1,
+						observationSlots: 1,
+						live: games.slice(0, 2),
+						startLive: true,
+						risk: LIMITS,
+						readRisk: riskState().readRisk,
+						restored: [
+							{ ...activeRecord(), plannerDigest: "older-planner" },
+							{
+								...activeRecord(),
+								conditionId: second,
+								eventId: `event-${second}`,
+								plannerDigest: "older-planner",
+							},
+						],
+					});
+					await h.lane.recoveryReady;
+					expect(h.phase("entry_recovery_deferred")).toEqual([
+						expect.objectContaining({
+							condition_id: required(games[0]).conditionId,
+							reason: "planner_changed",
+						}),
+					]);
+					expect(h.phase("entry_recovery")).toEqual([
+						expect.objectContaining({ active_records: 2, prior_version: 2 }),
+					]);
+					await h.lane.stop("handover");
+				});
+
 				it("logs the boot line when no record is offered", async () => {
 					const h = slateLane({
 						maxMarkets: 1,

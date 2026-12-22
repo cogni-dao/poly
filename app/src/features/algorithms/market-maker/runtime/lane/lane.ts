@@ -3381,11 +3381,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const riskRead = riskAllowsAdmission();
 		const pending = entries.values();
 		let next = pending.next();
+		// bug.5299: inherited records hold feeds too, so they share the
+		// observation bound with prepared ones.
+		let inherited = 0;
 		// Refill slots released by rejected records from the same bounded
 		// page. All batches share the original deadline and risk read.
 		do {
 			const refreshes: Promise<void>[] = [];
-			while (!next.done && prepared.size < deps.lane.config.observationSlots) {
+			while (
+				!next.done &&
+				prepared.size + inherited < deps.lane.config.observationSlots
+			) {
 				const e = next.value;
 				next = pending.next();
 				const id = e.conditionId;
@@ -3420,6 +3426,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				// account sweep retains none of its orders and cancels them; it is
 				// launched with an empty retained map once verified.
 				if (priorVersion(e)) {
+					inherited++;
 					deferred.set(id, candidate);
 					noteRestore(id, "deferred", "planner_changed");
 					log.info(
@@ -3474,7 +3481,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			!next.done &&
 			riskClear &&
 			monotonicNow() < recoveryDeadline &&
-			prepared.size < deps.lane.config.observationSlots
+			prepared.size + inherited < deps.lane.config.observationSlots
 		);
 		for (const id of prepared.keys()) if (!staged.has(id)) observe(id, true);
 		emitSlateSnapshot(now());
