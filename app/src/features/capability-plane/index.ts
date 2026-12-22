@@ -83,6 +83,10 @@ export {
 	makerOrderLifecycleExtra,
 } from "./maker-order-lifecycle-handler";
 export {
+	algorithmFailuresAccountReadHandler,
+	algorithmFailuresExtra,
+} from "./algorithm-failures-handler";
+export {
 	classifyOwnTradesError,
 	ownTradesAccountReadHandler,
 	ownTradesExtra,

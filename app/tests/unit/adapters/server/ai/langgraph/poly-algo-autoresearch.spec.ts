@@ -29,8 +29,10 @@ import {
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import {
   composeToolSources,
+  createFailureBugToolSource,
   createLaneReadToolSource,
   createPrincipalToolSource,
+  FAILURE_BUG_TOOL_BUNDLE,
   LANE_READ_TOOL_BUNDLE,
   PRINCIPAL_TOOL_BUNDLE,
 } from "@/bootstrap/ai/principal-tool-source";
@@ -51,7 +53,13 @@ const LANE_READ = "core__poly_lane_read";
 const KNOWLEDGE_READ = "core__knowledge_read";
 const RUN_MODEL = "gpt-oss-120b";
 const FLASH_MODEL = "deepseek-v4-flash";
-const WRITES = ["core__edo_hypothesize", "core__edo_record_outcome"];
+// The failure-bug write (task.1791071150) is a write too: the researcher child is never offered it.
+const FAILURE_BUG = "core__poly_failure_bug_file";
+const WRITES = [
+  "core__edo_hypothesize",
+  "core__edo_record_outcome",
+  FAILURE_BUG,
+];
 
 const SCOPE = {
   actorUserId: USER,
@@ -130,6 +138,16 @@ async function run(options: {
   // read in front of the principal-free lane read (task.1791071166), in front of
   // the node's core tools.
   const tools = composeToolSources(
+    createFailureBugToolSource({
+      principalId: USER,
+      resolveDb: () => ({}) as never,
+      accountReadBindings: {} as never,
+      workItems: () => ({}) as never,
+      attribution: () => ({ actor: "node-ai" }),
+      environment: () => "test",
+      build: () => "test",
+    }),
+    composeToolSources(
       createPrincipalToolSource({
         principalId: USER,
         resolveDb: () => ({}) as never,
@@ -150,11 +168,13 @@ async function run(options: {
         bindings
       )
       )
+    )
   );
   const toolBundle = [
     ...POLY_CORE_TOOL_BUNDLE,
     ...PRINCIPAL_TOOL_BUNDLE,
     ...LANE_READ_TOOL_BUNDLE,
+    ...FAILURE_BUG_TOOL_BUNDLE,
   ];
   const budget = options.toolBudget
     ? createRunToolBudget({ ...options.toolBudget, refusal: "stop" })

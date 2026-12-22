@@ -6,12 +6,15 @@ import { EDO_HYPOTHESIZE_NAME, EDO_RECORD_OUTCOME_NAME } from "@cogni/ai-tools";
 import {
 	POLY_ACCOUNT_READ_TOOL_NAME,
 	POLY_ALGORITHM_EVALUATION_GRAPH_NAME,
+	POLY_FAILURE_BUG_FILE_SCOPE,
+	POLY_FAILURE_BUG_FILE_TOOL_NAME,
 	POLY_LANE_READ_TOOL_NAME,
 } from "@cogni/poly-graphs";
 import { describe, expect, it } from "vitest";
 
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import {
+	FAILURE_BUG_TOOL_BUNDLE,
 	LANE_READ_TOOL_BUNDLE,
 	PRINCIPAL_TOOL_BUNDLE,
 } from "@/bootstrap/ai/principal-tool-source";
@@ -34,6 +37,7 @@ describe("poly algorithm-evaluation runtime catalog", () => {
 				...POLY_CORE_TOOL_BUNDLE,
 				...PRINCIPAL_TOOL_BUNDLE,
 				...LANE_READ_TOOL_BUNDLE,
+				...FAILURE_BUG_TOOL_BUNDLE,
 			].map(
 				(tool) => tool.contract.name,
 			),
@@ -44,6 +48,10 @@ describe("poly algorithm-evaluation runtime catalog", () => {
 		// task.1791071166: the lane read over other lanes' public arm stamps.
 		expect(POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS).toContain(
 			POLY_LANE_READ_TOOL_NAME,
+		);
+		// task.1791071150: the failure-bug write, behind the admin lock `work:file`.
+		expect(POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS).toContain(
+			POLY_FAILURE_BUG_FILE_TOOL_NAME,
 		);
 		expect(
 			POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS.every((toolId) =>
@@ -94,5 +102,35 @@ describe("poly algorithm-evaluation runtime catalog", () => {
 		expect(POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS).toContain(
 			"core__goal_progress",
 		);
+	});
+
+	it("pins core__poly_failure_bug_file: a state change behind the admin node lock work:file", () => {
+		const bound = FAILURE_BUG_TOOL_BUNDLE.find(
+			(tool) => tool.contract.name === POLY_FAILURE_BUG_FILE_TOOL_NAME,
+		);
+		expect(bound?.contract.effect).toBe("state_change");
+		expect(bound?.contract.requires).toMatchObject({
+			scope: POLY_FAILURE_BUG_FILE_SCOPE,
+			kind: "node",
+			subject: "admin",
+		});
+		expect(POLY_FAILURE_BUG_FILE_SCOPE).toBe("work:file");
+		// The only state-changing tools the graph offers: the two EDO writes and this one.
+		const all = [
+			...POLY_CORE_TOOL_BUNDLE,
+			...PRINCIPAL_TOOL_BUNDLE,
+			...LANE_READ_TOOL_BUNDLE,
+			...FAILURE_BUG_TOOL_BUNDLE,
+		];
+		const writes = POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS.filter(
+			(toolId) =>
+				all.find((tool) => tool.contract.name === toolId)?.contract.effect ===
+				"state_change",
+		);
+		expect(writes).toEqual([
+			EDO_HYPOTHESIZE_NAME,
+			EDO_RECORD_OUTCOME_NAME,
+			POLY_FAILURE_BUG_FILE_TOOL_NAME,
+		]);
 	});
 });

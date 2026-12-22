@@ -310,12 +310,28 @@ class LiveFeed:
 
     # ── WebSocket-layer signals ─────────────────────────────────────────────
 
+    def _mark(self, kind: str, iid: Optional[InstrumentId] = None, **detail: Any) -> None:
+        """Feed marker for the market-tape recorder (hosted-market-tape);
+        append-only, a no-op when recording is off."""
+        recorder = getattr(self.venue, "recorder", None)
+        if recorder is None or not recorder.enabled:
+            return
+        recorder.marker(
+            kind,
+            iid=iid,
+            token_id=get_polymarket_token_id(iid) if iid is not None else "",
+            epoch=self._epochs.get(iid, 0) if iid is not None else None,
+            **detail,
+        )
+
     def on_raw_book(self, iid: InstrumentId) -> None:
         if get_polymarket_token_id(iid) in self._subscribed:
             self._raw_seen.add(iid)
+            self._mark("raw_book", iid)
 
     def on_book_reset(self, iid: InstrumentId) -> None:
         self._raw_seen.discard(iid)
+        self._mark("book_reset", iid, cause="tick_size_change")
 
     def _client_tokens(self, client_id: int) -> list[InstrumentId]:
         ws = self.client._ws_client if self.client is not None else None
@@ -338,6 +354,7 @@ class LiveFeed:
             self._gap(self._client_tokens(client_id))
         self._down_since.pop(client_id, None)
         self._ever_connected.add(client_id)
+        self._mark("reconnect", ws_client=client_id)
         log.info("paper market feed reconnected", extra={"event": EVENT_FEED_UP, "ws_client": client_id})
 
     async def _monitor(self) -> None:

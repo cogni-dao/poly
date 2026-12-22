@@ -33,6 +33,7 @@ import {
 	polyAccountReadCopyTradeOrdersOperation,
 	polyAccountReadCopyTradePnlOperation,
 	polyAccountReadMakerLedgerSnapshotOperation,
+	polyAccountReadAlgorithmFailuresOperation,
 	polyAccountReadMakerOrderLifecycleOperation,
 	polyAccountReadOwnTradesOperation,
 	polyAccountReadMarketDeltasOperation,
@@ -67,6 +68,8 @@ import {
 	copyTradePnlExtra,
 	makerLedgerSnapshotAccountReadHandler,
 	makerLedgerSnapshotExtra,
+	algorithmFailuresAccountReadHandler,
+	algorithmFailuresExtra,
 	classifyMakerOrderLifecycleError,
 	classifyOwnTradesError,
 	makerOrderLifecycleAccountReadHandler,
@@ -213,6 +216,14 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 		handler: makerOrderLifecycleAccountReadHandler,
 		classifyError: classifyMakerOrderLifecycleError,
 		extra: makerOrderLifecycleExtra,
+	}),
+	"poly.account.algorithm-failures.v1": () => ({
+		eventName:
+			ACCOUNT_READ_TERMINAL_EVENTS[
+				polyAccountReadAlgorithmFailuresOperation.id
+			],
+		handler: algorithmFailuresAccountReadHandler,
+		extra: algorithmFailuresExtra,
 	}),
 	"poly.account.own-trades.v1": () => ({
 		eventName:

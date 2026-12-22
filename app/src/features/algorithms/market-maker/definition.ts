@@ -29,6 +29,7 @@ import {
 	type MarketMakerPlan,
 	planTwoSidedQuotes,
 } from "./planner/plan";
+import { MARKET_MAKER_REASON_CLASSES } from "./reason-classes";
 
 export const MarketMakerConfigSchema = z
 	.object({
@@ -165,6 +166,7 @@ export const marketMakerDefinition: AlgorithmDefinition<
 		MarketMakerConfigSchema as z.ZodType<MarketMakerConfig>,
 	),
 	decide: marketMakerDecision,
+	reasonClasses: MARKET_MAKER_REASON_CLASSES,
 	splitInput: splitMarketMakerInput,
 	joinInput(facts: unknown, runFacts: unknown) {
 		return joinMarketMakerInput(

@@ -96,15 +96,16 @@ export const POLY_GOAL_KPI_READ_TOOL_IDS: readonly string[] = [
 ];
 
 /**
- * Algorithm autoresearch: the graph's own read set and its two EDO learning writes, plus
- * the node-scoped goal KPI reads. It has no trading, account, work-item or direct
- * knowledge write.
+ * Algorithm autoresearch: the graph's own read set, its two EDO learning writes and the
+ * failure bug write (core__poly_failure_bug_file, lock `work:file`, task.1791071150), plus
+ * the node-scoped goal KPI reads. It has no trading, account or direct knowledge write.
  */
 export const POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS: readonly string[] = [
   // core__edo_hypothesize and core__edo_record_outcome require the node lock `edo:write`.
   // They stay OFFERED: the /admin AI-access page lists a lock row only for scopes a
-  // principal's graphs offer, so removing them hides the switch. Until the admin turns
-  // the row On, each run ends cleanly as agent_run.denied (designed).
+  // principal's graphs offer, so removing them hides the switch. A tool whose lock is Off
+  // is withheld from the run; an unattended run ends as agent_run.denied only when every
+  // write tool (edo:write and work:file) is withheld (designed).
   ...POLY_ALGORITHM_EVALUATION_TOOL_IDS,
   ...POLY_GOAL_KPI_READ_TOOL_IDS.filter(
     (id) => !(POLY_ALGORITHM_EVALUATION_TOOL_IDS as readonly string[]).includes(id)

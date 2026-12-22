@@ -55,7 +55,13 @@ import {
   POLY_ALGO_AUTORESEARCH_EDO_DOMAIN,
   POLY_ALGO_AUTORESEARCH_TAG,
   POLY_ALGORITHM_EVALUATION_GRAPH_NAME,
+  POLY_FAILURE_BUG_FILE_ENVELOPE_VERSION,
+  POLY_FAILURE_BUG_FILE_TOOL_NAME,
 } from "@cogni/poly-graphs";
+import {
+  refusalMessage,
+  usesFailureBugRunSlot,
+} from "@/features/agent-tools";
 import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared";
 import type { WriteRunKind } from "@cogni/work-items";
 import {
@@ -100,19 +106,23 @@ import type {
 } from "@/ports";
 import { getNodeMission, getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
-import { EVENT_NAMES, makeLogger } from "@/shared/observability";
+import { EVENT_NAMES, logEvent, makeLogger } from "@/shared/observability";
+import { runAttribution } from "./run-attribution";
 import { POLY_NODE_LANGGRAPH_CATALOG } from "./ai/node-catalog";
 import {
   budgetToolSource,
   createRunToolBudget,
+  limitCountedResultsPerRun,
   limitToolSuccessesPerRun,
   withFixedArgs,
   withFixedTag,
 } from "./ai/run-tool-limit";
 import {
   composeToolSources,
+  createFailureBugToolSource,
   createLaneReadToolSource,
   createPrincipalToolSource,
+  FAILURE_BUG_TOOL_BUNDLE,
   LANE_READ_TOOL_BUNDLE,
   PRINCIPAL_TOOL_BUNDLE,
 } from "./ai/principal-tool-source";
@@ -134,6 +144,7 @@ const NODE_TOOL_BUNDLE: readonly CatalogBoundTool[] = [
   ...POLY_CORE_TOOL_BUNDLE,
   ...PRINCIPAL_TOOL_BUNDLE,
   ...LANE_READ_TOOL_BUNDLE,
+  ...FAILURE_BUG_TOOL_BUNDLE,
 ];
 
 /**
@@ -672,10 +683,26 @@ function createInProcProvider(
     baseLog: container.log,
   });
 
+  // task.1791071150: the failure-bug write also closes over this request's principal (the re-read runs as the
+  // run's subject), so it is built here per request, never at module scope. Its lock `work:file` is the host guard's.
+  const failureBugToolSource = createFailureBugToolSource({
+    principalId: userId,
+    resolveDb: resolveAppDb,
+    accountReadBindings: ACCOUNT_READ_TOOL_BINDINGS,
+    workItems: () => getContainer().doltgresWorkItems,
+    attribution: runAttribution,
+    environment: () => serverEnv().DEPLOY_ENVIRONMENT ?? "unknown",
+    build: () => serverEnv().APP_BUILD_SHA ?? "unknown",
+    baseLog: container.log,
+  });
+
   const cache = getMcpCache();
   const baseTools = composeToolSources(
-    principalToolSource,
-    composeToolSources(LANE_READ_TOOL_SOURCE, container.toolSource)
+    failureBugToolSource,
+    composeToolSources(
+      principalToolSource,
+      composeToolSources(LANE_READ_TOOL_SOURCE, container.toolSource)
+    )
   );
   return new LangGraphInProcProvider({
     catalog: POLY_NODE_LANGGRAPH_CATALOG,
@@ -779,6 +806,41 @@ function composeScheduleTools(
         "This run already recorded one hypothesis. Record at most one in a tick; put anything else in your receipt."
       )
     : undefined;
+  // One failure bug a run, counted by what was CREATED (task.1791071150), including a create whose read-back did
+  // not match: a refusal before the write or an `exists` answer is an ordinary result and keeps the slot. A second created bug is refused here with the tool's own typed answer and
+  // terminal event.
+  const failureBug = autoresearch
+    ? base.getBoundTool(POLY_FAILURE_BUG_FILE_TOOL_NAME)
+    : undefined;
+  const limitedFailureBug = failureBug
+    ? limitCountedResultsPerRun(failureBug, {
+        max: 1,
+        counts: usesFailureBugRunSlot,
+        exhausted: (args) => {
+          const input = args as {
+            account?: string;
+            algorithm?: string;
+            mode?: string;
+          };
+          logEvent(runFuseLog, EVENT_NAMES.POLY_FAILURE_BUG_FILE_COMPLETE, {
+            reqId: req.runId,
+            routeId: "poly.agent.failure_bug_file",
+            outcome: "refused",
+            reason: "run_slot_used",
+            algorithm: input.algorithm ?? "",
+            mode: input.mode ?? "",
+            accountAlias: (input.account ?? "").slice(0, 8),
+            durationMs: 0,
+          });
+          return {
+            envelope: POLY_FAILURE_BUG_FILE_ENVELOPE_VERSION,
+            outcome: "refused",
+            reason: "run_slot_used",
+            message: refusalMessage("run_slot_used"),
+          };
+        },
+      })
+    : undefined;
   // A_RUN_ENDS: one fuse for the whole run, the researcher's calls included. On candidate-a one free-model run
   // made 207 tool calls over 10 min 38 s, longer than its tick. The model is never told a number to manage.
   const budget = autoresearch
@@ -805,7 +867,9 @@ function composeScheduleTools(
       overrides[id]?.runtime ??
       (id === EDO_HYPOTHESIZE_NAME && limitedHypothesize
         ? limitedHypothesize
-        : base.getBoundTool(id)),
+        : id === POLY_FAILURE_BUG_FILE_TOOL_NAME && limitedFailureBug
+          ? limitedFailureBug
+          : base.getBoundTool(id)),
     listToolSpecs: () => base.listToolSpecs(),
     hasToolId: (id) => id in overrides || base.hasToolId(id),
   };
