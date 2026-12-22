@@ -578,11 +578,12 @@ def test_write_runs_beside_a_running_loop_and_node(tmp_path):
         node_task.cancel()  # a bare node's stop_async only times out; drop it with the loop
 
     asyncio.run(scenario())
-    # The flush took well over 1 s of worker sleeps, and the loop ticked on
-    # through it instead of blocking.
-    assert timings["flush_s"] >= 1.0
+    # The flush spent at least one 0.25 s worker sleep (the pool overlaps the
+    # files), and the loop ticked on through it instead of blocking.
+    assert timings["flush_s"] >= 0.25
     assert timings["ticks"] >= timings["flush_s"] / 0.01 * 0.5
-    assert "recorder-io_0" in threads and threading.main_thread().name not in threads
+    assert threads and all(t.startswith("recorder-io") for t in threads)
+    assert threading.main_thread().name not in threads
     assert len(catalog_of(recorder).order_book_deltas()) == feed.emitted_deltas
 
 
@@ -1053,3 +1054,107 @@ def test_a_rows_only_batch_that_cannot_be_built_is_visible(tmp_path, monkeypatch
     gap = next(json.loads(m["detail"]) for m in markers if m["kind"] == "gap")
     assert gap["cause"] == "recorder_prepare_failed" and "schema broke" in gap["error"]
     assert "boot_start" in {m["kind"] for m in markers}  # carried, then written
+
+
+# ── flush shape (task.1791071223, G3) ───────────────────────────────────────
+
+
+def test_a_flush_uploads_its_files_from_a_bounded_pool(tmp_path, monkeypatch):
+    """One Parquet per instrument and type (NautilusTrader's layout), uploaded
+    8 at a time: wall time follows files / pool, never more than the pool at once."""
+    recorder = make_recorder(tmp_path, upload_concurrency=4, slice_rows=50)
+    feed, venue = make_venue(recorder)
+    real_put = recorder._put
+    live = {"now": 0, "max": 0, "calls": 0}
+    lock = threading.Lock()
+
+    def slow_put(job):
+        with lock:
+            live["now"] += 1
+            live["calls"] += 1
+            live["max"] = max(live["max"], live["now"])
+        time.sleep(0.1)
+        real_put(job)
+        with lock:
+            live["now"] -= 1
+
+    async def scenario() -> float:
+        await recorder.start()
+        await touch(feed, venue)
+        feed.play_until(at(feed, 30))
+        monkeypatch.setattr(recorder, "_put", slow_put)
+        t0 = time.perf_counter()
+        await recorder.flush()
+        wall = time.perf_counter() - t0
+        await recorder.stop()
+        return wall
+
+    wall = asyncio.run(scenario())
+    assert live["calls"] >= 12  # many small files: slices of 50 rows
+    assert 2 <= live["max"] <= 4
+    assert wall < live["calls"] * 0.1 * 0.6  # well under the serial time
+    assert len(catalog_of(recorder).order_book_deltas()) == feed.emitted_deltas
+
+
+def test_an_object_store_put_skips_the_existence_probe_and_the_mkdir(tmp_path):
+    """Two of three round trips per file on S3 were `exists` and `mkdirs`."""
+    import io
+
+    recorder = make_recorder(tmp_path)
+    calls: list[str] = []
+
+    class Buffer(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class FakeS3:
+        def exists(self, path):
+            calls.append("exists")
+            return False
+
+        def mkdirs(self, path, exist_ok=False):
+            calls.append("mkdirs")
+
+        def open(self, path, mode):
+            calls.append(f"open:{mode}")
+            return Buffer()
+
+    recorder._fs = FakeS3()
+    recorder._local = False
+    import pyarrow as pa
+
+    job = rec._Job("bucket/env/boot/data/x/1_2.parquet", pa.table({"a": [1, 2, 3]}), 3)
+    recorder._put(job)
+    recorder._put(job)  # already done: no second request
+    assert calls == ["open:wb"] and job.done and job.size > 0
+
+
+def test_nautilus_catalog_cannot_hold_two_instruments_in_one_file(tmp_path):
+    """Why the flush is not one Parquet per data type: NautilusTrader records
+    the instrument only in the file's schema metadata, so a mixed table is read
+    back as its first instrument."""
+    from nautilus_trader.model.data import OrderBookDelta
+
+    feed = TapeFeed()
+    got: list[Any] = []
+
+    class Sink:
+        recorder = None
+
+        def on_deltas(self, d):
+            got.extend(d.deltas)
+
+        def on_trade(self, t):
+            pass
+
+    feed.venue = Sink()
+    feed.subscribe(feed.iids)
+    feed.play_until(at(feed, 20))
+    assert {d.instrument_id for d in got} == set(feed.iids)
+    catalog = ParquetDataCatalog(str(tmp_path))
+    table = catalog._objects_to_table(got, OrderBookDelta)
+    assert "instrument_id" not in table.schema.names
+    assert table.schema.metadata[b"instrument_id"].decode() == str(got[0].instrument_id)
