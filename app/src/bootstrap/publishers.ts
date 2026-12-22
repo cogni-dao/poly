@@ -24,6 +24,8 @@ import type { Logger } from "pino";
 
 import { EVENT_NAMES } from "@/shared/observability/events";
 
+import { type CpuProfiler, createCpuProfiler } from "./cpu-profile";
+
 const HEALTH_INTERVAL_MS = 60_000;
 
 interface PublisherDeps {
@@ -34,6 +36,8 @@ interface PublisherDeps {
   environment: string;
   /** Test seam: the cgroup cpu.stat text, or null when unreadable. */
   readCpuStat?: () => string | null;
+  /** Test seam: the bug.5283 CPU profiler. */
+  cpuProfiler?: CpuProfiler;
 }
 
 /** bug.5283 — the container's CPU throttle counters, cumulative. */
@@ -103,6 +107,7 @@ export function startProcessHealthPublisher({
   logger,
   environment,
   readCpuStat: readCpuStatDep,
+  cpuProfiler,
 }: PublisherDeps): void {
   const histogram = monitorEventLoopDelay({ resolution: 20 });
   histogram.enable();
@@ -131,6 +136,11 @@ export function startProcessHealthPublisher({
   } catch {
     // GC entries unavailable on this runtime: the fields read 0, the rest stay.
   }
+  // bug.5283 — where the CPU goes: one bounded capture per boot, one after a minute
+  // whose event-loop max is over a second (rate-limited), each one log line.
+  const profiler = cpuProfiler ?? createCpuProfiler({ logger });
+  signal.addEventListener("abort", () => profiler.dispose());
+  profiler.captureAtBoot();
   const readCpuStat = readCpuStatDep ?? readCgroupCpuStatText;
   let lastCpu = process.cpuUsage();
   let lastWallMs = performance.now();
@@ -196,6 +206,7 @@ export function startProcessHealthPublisher({
       },
       "event loop delay"
     );
+    profiler.onEventLoopMax(eventLoopDelayMaxMs);
     try {
       const mem = process.memoryUsage();
       const event: ProcessHealthEvent = {
@@ -208,6 +219,10 @@ export function startProcessHealthPublisher({
         eventLoopDelayMs: eventLoopDelayP99Ms,
         environment,
       };
+      const lastProfile = profiler.last();
+      if (lastProfile) {
+        event.cpuProfile = { ...lastProfile, top: [...lastProfile.top] };
+      }
       await port.publish(streamKey, event);
     } catch (err) {
       logger.warn(
