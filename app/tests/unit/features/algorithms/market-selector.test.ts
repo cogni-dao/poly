@@ -180,9 +180,10 @@ const VERSION_PINS: Readonly<
 			"2327d0361687faafe8501c6bfac233136d3e4e0985dcece6f0508301aaf70460",
 		],
 	},
-	// task.1791071235: v1.3 ranks as v1.2 (same config hash). These golden
-	// hashes pin that ranking only (they differ from v1.2's by the version
-	// label); the type filter is pinned by MARKET_TYPE_PINS and the lane test.
+	// task.1791071235: v1.3 ranks as v1.2 (same config hash) over its own
+	// types. These golden hashes rank the real snapshots through v1.3's type
+	// filter (no spreads), so they differ from v1.2's; MARKET_TYPE_PINS pins
+	// the list itself.
 	"market-ranker/v1.3": {
 		config:
 			"sha256:999927c843f9d9fff9755a4fc5e9d74d690c1d04ab5a2098463f102c96b4eac2",
