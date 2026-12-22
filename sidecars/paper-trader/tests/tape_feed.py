@@ -70,6 +70,7 @@ class TapeFeed:
         self.connected = True
         self._decoder = msgspec.json.Decoder(MARKET_WS_MESSAGE)
         self.trades: list[Any] = []
+        self.emitted_deltas = 0  # raw deltas handed to the venue, for recorder parity
 
     # ── MarketFeed ──────────────────────────────────────────────────────────
 
@@ -168,6 +169,9 @@ class TapeFeed:
             if old is not None:
                 deltas = compute_effective_deltas(old, new, inst)
             self._raw_seen.add(iid)
+            recorder = getattr(self.venue, "recorder", None)
+            if recorder is not None:
+                recorder.marker("raw_book", iid=iid, epoch=self._epochs.get(iid, 0))
             if deltas:
                 self._emit_deltas(deltas)
         elif isinstance(msg, PolymarketQuotes):
@@ -212,5 +216,6 @@ class TapeFeed:
         if book is None:
             book = self.books[deltas.instrument_id] = OrderBook(deltas.instrument_id, book_type=BookType.L2_MBP)
         book.apply_deltas(deltas)
+        self.emitted_deltas += len(deltas.deltas)
         if self.venue is not None:
             self.venue.on_deltas(deltas)
