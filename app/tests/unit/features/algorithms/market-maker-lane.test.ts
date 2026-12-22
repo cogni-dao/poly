@@ -5471,6 +5471,7 @@ describe("per-account market-ranker version (task.1791071176)", () => {
 			game("spreads", "0xsp"),
 			game("totals", "0xtot"),
 		];
+		const rankLines: Record<string, Record<string, unknown>[]> = {};
 		const observedFor = async (version?: string) => {
 			const h = allSportsHarness({
 				nowMs: PROD_NOW,
@@ -5482,6 +5483,10 @@ describe("per-account market-ranker version (task.1791071176)", () => {
 			});
 			await h.prepare();
 			const seen = h.observed().sort();
+			rankLines[version ?? "absent"] = h.lines.filter(
+				(l) =>
+					l.event === "poly.market_maker.rank" && l.universe_size !== undefined,
+			);
 			await h.lane.stop();
 			return seen;
 		};
@@ -5489,6 +5494,17 @@ describe("per-account market-ranker version (task.1791071176)", () => {
 		expect(dflt).toEqual(["0xml", "0xsp", "0xtot"]);
 		expect(await observedFor("market-ranker/v1.2")).toEqual(dflt);
 		expect(await observedFor("market-ranker/v1.3")).toEqual(["0xml", "0xtot"]);
+		// The rank line counts the rows the version's types dropped; the
+		// default and v1.2 lines carry no such key.
+		const v13Lines = rankLines["market-ranker/v1.3"] ?? [];
+		expect(v13Lines.length).toBeGreaterThan(0);
+		for (const line of v13Lines) {
+			expect(line.type_filtered).toBe(1);
+			expect(line.selector_version).toBe("market-ranker/v1.3");
+		}
+		for (const key of ["absent", "market-ranker/v1.2"])
+			for (const line of rankLines[key] ?? [])
+				expect("type_filtered" in line).toBe(false);
 	});
 
 	it("an unknown version is refused at lane start", () => {
