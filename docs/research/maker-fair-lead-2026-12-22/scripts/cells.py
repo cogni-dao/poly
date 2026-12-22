@@ -106,14 +106,17 @@ def best3drop(keep,S):
     drop=set(sorted(tot,key=lambda e:-tot[e])[:3])
     return pooled([f for e,fs in by.items() if e not in drop for f in fs])[0]
 print("RESEARCH 2: CHOOSES AN EXPERIMENT, NEVER JUDGES A PRESET")
-print(f"fills {len(fills)} resolved; events {len(order)}; FIT {len(FIT)} events, TEST {len(TEST)}")
+print(f"fills {len(fills)} resolved on {len({f['c'] for f in fills})} conditions; events {len(order)}; FIT {len(FIT)} events, TEST {len(TEST)}")
+import os
+print(f"sibling tapes on disk: {sum(1 for c,_,_ in (x for v in sib.values() for x in v) if os.path.exists(D+'/tapes/'+c+'.json.gz'))} moneyline/spread conditions with a tape")
 for name,S in (("FIT",FIT),("TEST",TEST)):
     fs=[f for f in fills if f["e"] in S]; a,n=pooled(fs)
     print(f"\n== {name}: actual (T0) fills {len(fs)}, 5-min markout {a:.2f} c/sh (n {n})")
     print("cell              | kept (share) | 5-min c/sh (n) | kept-actual by event (t, events) | ex-best-3 | pass parts")
     for cname,keep in CELLS:
         k=[f for f in fs if keep(f)]; km,kn=pooled(k); dm,dt,de=evdiff(keep,S); b3=best3drop(keep,S)
-        print(f"{cname:17s} | {len(k):4d} ({len(k)/len(fs):.2f}) | {km:6.2f} ({kn}) | {dm:+.2f} (t {dt:+.2f}, {de}) | {b3:6.2f}")
+        parts=f"a{'Y' if km>=0 else 'n'} b{'Y' if dm>0 and (name=='FIT' or dt>=2.0) else 'n'} c{'Y' if len(k)>=0.3*len(fs) else 'n'} d{'Y' if (name=='FIT' or b3>=0) else 'n'}"
+        print(f"{cname:17s} | {len(k):4d} ({len(k)/len(fs):.2f}) | {km:6.2f} ({kn}) | {dm:+.2f} (t {dt:+.2f}, {de}) | {b3:6.2f} | {parts}")
 print("\nDescriptive: 5-min markout by quintile of each signal (all fills with the signal)")
 for key in ("flow60","flow300","d60","d300","d900","sib60","sib300","sincejump"):
     for name,S in (("FIT",FIT),("TEST",TEST)):
