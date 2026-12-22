@@ -29,6 +29,7 @@
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import {
 	type AssignmentGuardLimits,
 	type AssignmentRiskReading,
@@ -208,6 +209,8 @@ export function createAssignmentRiskGuard(
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 					phase: "risk_read_failed",
 					reason: errorName(error),
+					// bug.5280: the driver cause, scrubbed and bounded (as bug.5266).
+					...safeErrorDimensions(error),
 					consecutive_failures: failures,
 					halt_after: GUARD_UNREADABLE_HALT_AFTER,
 					active_markets: ctx.activeMarkets,

@@ -75,6 +75,11 @@ type Executor = {
 export type MakerObserverHandle = {
 	enable(): Promise<void>;
 	disable(): Promise<void>;
+	/**
+	 * bug.5280: undo a failed enable. Unlike disable() it never spends a record
+	 * the lane restored; absent, a failed enable falls back to disable().
+	 */
+	abortEnable?(): Promise<void>;
 	stop(mode?: "handover"): Promise<void>;
 	recovery?: {
 		revision: number;
@@ -1050,7 +1055,12 @@ export function startMakerControlRuntime(deps: {
 						// Failed promotion must pass account recovery again, including any skipped IDs.
 						if (existingObserver?.handle.recovery) {
 							admitted.delete(account);
-							await existingObserver.handle.disable().catch(() => {});
+							await (
+								existingObserver.handle.abortEnable ??
+								existingObserver.handle.disable
+							)
+								.call(existingObserver.handle)
+								.catch(() => {});
 						}
 						const failures =
 							backoff?.revision === row.revision ? backoff.failures + 1 : 1;
