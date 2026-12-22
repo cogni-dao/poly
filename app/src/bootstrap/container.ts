@@ -179,6 +179,11 @@ import {
 	createTwinVersionSkewCalculator,
 } from "@/bootstrap/capabilities/twin-calculators";
 import {
+	absentTwinLiveStateReader,
+	absentTwinReplayReader,
+	createTwinFidelityCalculator,
+} from "@/bootstrap/capabilities/twin-fidelity-calculator";
+import {
 	createGithubReadVcsCapability,
 	stubVcsCapability,
 } from "@/bootstrap/capabilities/vcs";
@@ -3862,6 +3867,13 @@ function createContainer(): Container {
 					}),
 				]
 			: [];
+		// task.1791071142 part A: the production maker's replay fidelity rows live on the production
+		// hub, where there is no twin binding, so this calculator registers on its own. Until
+		// task.1791071199 supplies the readers, both report `source_absent` (never 0).
+		const twinFidelityCalculator = createTwinFidelityCalculator({
+			readReplay: absentTwinReplayReader,
+			readLiveState: absentTwinLiveStateReader,
+		});
 		goalMetrics = createGoalMetrics({
 			knowledgeSql: doltClient,
 			observationsSql: serviceDb.$client,
@@ -3876,7 +3888,7 @@ function createContainer(): Container {
 			}),
 			// task.1791071044: poly.algorithm-net-pnl@1 reads the ledger capability as node-ai (app role).
 			algorithmNetPnlReader,
-			twinCalculators,
+			twinCalculators: [...twinCalculators, twinFidelityCalculator],
 		});
 		knowledgeCapability = createKnowledgeCapability(knowledgePort);
 		const listGoals =
