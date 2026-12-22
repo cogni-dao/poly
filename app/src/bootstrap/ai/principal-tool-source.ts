@@ -64,18 +64,23 @@ import {
   polyAccountCopyTradeOrdersToolContract,
   polyAccountReadBoundTool,
   polyAccountReadToolContract,
+  polyFleetStatusBoundTool,
+  polyFleetStatusToolContract,
   polyLaneReadBoundTool,
   polyLaneReadToolContract,
 } from "@cogni/poly-graphs";
 import { trace } from "@opentelemetry/api";
 
+import { makerFleetDeps } from "@/bootstrap/capabilities/maker-status-binding";
 import {
   type AccountReadToolBindings,
   type LaneArmStampFetch,
   runPolyAccountCopyTradeOrdersTool,
   runPolyAccountReadTool,
+  runPolyFleetStatusTool,
   runPolyLaneReadTool,
 } from "@/features/agent-tools";
+import { runMakerFleetStatus } from "@/features/capability-plane";
 import {
   type Logger,
   makeLogger,
@@ -95,6 +100,7 @@ import {
 export const PRINCIPAL_TOOL_BUNDLE: readonly CatalogBoundTool[] = [
   polyAccountCopyTradeOrdersBoundTool as CatalogBoundTool,
   polyAccountReadBoundTool as CatalogBoundTool,
+  polyFleetStatusBoundTool as CatalogBoundTool,
 ];
 
 /** Tool ids served by the per-request source. Used by the catalog overlay. */
@@ -166,6 +172,28 @@ export function createPrincipalToolSource(
             ctx: toolRequestContext(log, ctx, {
               routeId: "poly.agent.account_read",
             }),
+          },
+          input
+        )
+      ),
+    ],
+    [
+      // task.1791071233: the same fleet function as GET /api/v1/poly/fleet/maker-status, for this principal.
+      polyFleetStatusToolContract.name,
+      principalBoundToolRuntime(polyFleetStatusToolContract, (input, ctx) =>
+        runPolyFleetStatusTool(
+          {
+            run: (query) =>
+              runMakerFleetStatus(
+                makerFleetDeps({
+                  db: deps.resolveDb(),
+                  principalId: deps.principalId,
+                  ctx: toolRequestContext(log, ctx, {
+                    routeId: "poly.agent.fleet_status",
+                  }),
+                }),
+                query
+              ),
           },
           input
         )

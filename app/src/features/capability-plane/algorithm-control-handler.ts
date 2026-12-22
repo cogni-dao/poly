@@ -54,6 +54,118 @@ function requestHash(input: Record<string, unknown>): string {
 	return hashCanonical(rest);
 }
 
+/** One `poly_algorithm_controls` row left-joined to its observation, as the inventory query returns it. */
+export type RawMakerControlRow = {
+	environment: string;
+	algorithm_id: string;
+	desired_enabled: number;
+	revision: number;
+	config: unknown;
+	risk_start: string | Date | null;
+	observed_revision: number | null;
+	leader_epoch: number | null;
+	build_sha: string | null;
+	planner_digest?: string | null;
+	stop_status: string | null;
+	observed_at: string | Date | null;
+	slate?: unknown;
+};
+
+/**
+ * The inventory's own control + observation mapping for one maker row. Shared with
+ * `poly.account.maker-status.v1`, so both reads state the same facts (task.1791071233).
+ */
+export function mapMakerControlRow(
+	row: RawMakerControlRow,
+	now: number,
+): ReadOutput["algorithms"][number] {
+	const parsedPolicy = MarketMakerControlPolicySchema.safeParse(row.config);
+	const time = row.observed_at
+		? new Date(row.observed_at).getTime()
+		: Number.NaN;
+	const riskStartTime = row.risk_start
+		? new Date(row.risk_start).getTime()
+		: Number.NaN;
+	const isConfirmedStopped =
+		row.desired_enabled === 0 &&
+		row.stop_status === "STOPPED" &&
+		row.observed_revision === row.revision;
+	const reason: NonNullable<
+		ReadOutput["algorithms"][number]["observation"]
+	>["availabilityReason"] =
+		row.observed_revision === null ||
+		row.leader_epoch === null ||
+		row.build_sha === null ||
+		!Number.isFinite(time) ||
+		row.stop_status === null
+			? "missing"
+			: row.observed_revision !== row.revision
+				? "revision_mismatch"
+				: time > now
+					? "future_timestamp"
+					: now - time >= MAKER_OBSERVATION_TTL_MS && !isConfirmedStopped
+						? "stale"
+						: !(row.desired_enabled === 1
+									? row.stop_status === "ENABLED"
+									: row.desired_enabled === 0 &&
+										(row.stop_status === "STOPPED" ||
+											row.stop_status === "STOPPING"))
+							? "unconfirmed"
+							: null;
+	const parsedSlate =
+		reason !== "missing" &&
+		reason !== "revision_mismatch" &&
+		row.slate !== null &&
+		row.slate !== undefined
+			? PolyAlgorithmSlateSchema.safeParse(row.slate)
+			: null;
+	return {
+		assignmentId: `market-maker:${row.environment}`,
+		algorithmId: row.algorithm_id,
+		desiredEnabled:
+			row.desired_enabled === 1
+				? true
+				: row.desired_enabled === 0
+					? false
+					: null,
+		revision: row.revision,
+		configStatus: parsedPolicy.success
+			? ("available" as const)
+			: ("unavailable" as const),
+		effectiveConfig: parsedPolicy.success
+			? (parsedPolicy.data as Record<string, unknown>)
+			: null,
+		riskStartMs: Number.isFinite(riskStartTime) ? riskStartTime : null,
+		observation: {
+			observedRevision: row.observed_revision,
+			leaderEpoch: row.leader_epoch,
+			buildSha: row.build_sha,
+			plannerDigest: row.planner_digest ?? null,
+			status: row.stop_status,
+			observedAt: Number.isFinite(time) ? new Date(time).toISOString() : null,
+			freshUntil:
+				Number.isFinite(time) && !(isConfirmedStopped && reason === null)
+					? new Date(time + MAKER_OBSERVATION_TTL_MS).toISOString()
+					: null,
+			availabilityReason: reason,
+			slate: parsedSlate?.success ? parsedSlate.data : null,
+		},
+		stopObservedAt: Number.isFinite(time) ? new Date(time).toISOString() : null,
+		stopStatus:
+			row.desired_enabled === 1
+				? null
+				: row.desired_enabled !== 0
+					? ("unavailable" as const)
+					: reason !== null
+						? ("unavailable" as const)
+						: row.stop_status === "STOPPED"
+							? ("confirmed" as const)
+							: row.stop_status === "STOPPING"
+								? ("confirming" as const)
+								: ("unavailable" as const),
+	};
+}
+
 export const algorithmInventoryHandler =
 	(
 		binding: CopySetupReadBinding,
@@ -82,99 +194,7 @@ export const algorithmInventoryHandler =
 		const now = Date.now();
 		const algorithms: ReadOutput["algorithms"] = rawRows
 			.slice(0, 100)
-			.map((row) => {
-				const parsedPolicy = MarketMakerControlPolicySchema.safeParse(
-					row.config,
-				);
-				const time = row.observed_at
-					? new Date(row.observed_at).getTime()
-					: Number.NaN;
-				const riskStartTime = row.risk_start
-					? new Date(row.risk_start).getTime()
-					: Number.NaN;
-				const isConfirmedStopped =
-					row.desired_enabled === 0 &&
-					row.stop_status === "STOPPED" &&
-					row.observed_revision === row.revision;
-				const reason: NonNullable<
-					ReadOutput["algorithms"][number]["observation"]
-				>["availabilityReason"] =
-					row.observed_revision === null ||
-					row.leader_epoch === null ||
-					row.build_sha === null ||
-					!Number.isFinite(time) ||
-					row.stop_status === null
-						? "missing"
-						: row.observed_revision !== row.revision
-							? "revision_mismatch"
-							: time > now
-								? "future_timestamp"
-								: now - time >= MAKER_OBSERVATION_TTL_MS && !isConfirmedStopped
-									? "stale"
-									: !(row.desired_enabled === 1
-												? row.stop_status === "ENABLED"
-												: row.desired_enabled === 0 &&
-													(row.stop_status === "STOPPED" ||
-														row.stop_status === "STOPPING"))
-										? "unconfirmed"
-										: null;
-				const parsedSlate =
-					reason !== "missing" &&
-					reason !== "revision_mismatch" &&
-					row.slate !== null &&
-					row.slate !== undefined
-						? PolyAlgorithmSlateSchema.safeParse(row.slate)
-						: null;
-				return {
-					assignmentId: `market-maker:${row.environment}`,
-					algorithmId: row.algorithm_id,
-					desiredEnabled:
-						row.desired_enabled === 1
-							? true
-							: row.desired_enabled === 0
-								? false
-								: null,
-					revision: row.revision,
-					configStatus: parsedPolicy.success
-						? ("available" as const)
-						: ("unavailable" as const),
-					effectiveConfig: parsedPolicy.success
-						? (parsedPolicy.data as Record<string, unknown>)
-						: null,
-					riskStartMs: Number.isFinite(riskStartTime) ? riskStartTime : null,
-					observation: {
-						observedRevision: row.observed_revision,
-						leaderEpoch: row.leader_epoch,
-						buildSha: row.build_sha,
-						plannerDigest: row.planner_digest ?? null,
-						status: row.stop_status,
-						observedAt: Number.isFinite(time)
-							? new Date(time).toISOString()
-							: null,
-						freshUntil:
-							Number.isFinite(time) && !(isConfirmedStopped && reason === null)
-								? new Date(time + MAKER_OBSERVATION_TTL_MS).toISOString()
-								: null,
-						availabilityReason: reason,
-						slate: parsedSlate?.success ? parsedSlate.data : null,
-					},
-					stopObservedAt: Number.isFinite(time)
-						? new Date(time).toISOString()
-						: null,
-					stopStatus:
-						row.desired_enabled === 1
-							? null
-							: row.desired_enabled !== 0
-								? ("unavailable" as const)
-								: reason !== null
-									? ("unavailable" as const)
-									: row.stop_status === "STOPPED"
-										? ("confirmed" as const)
-										: row.stop_status === "STOPPING"
-											? ("confirming" as const)
-											: ("unavailable" as const),
-				};
-			});
+			.map((row) => mapMakerControlRow(row, now));
 		const rawTargetRows = await tx.execute(
 			sql`select id, target_wallet, mirror_filter_percentile, mirror_max_usdc_per_trade, sizing_policy_kind, min_entry_price, mirror_capital_budget_usdc, mirror_activated_at, disabled_at from poly_copy_trade_targets where billing_account_id=${accountId} order by (disabled_at is null) desc, created_at asc, id asc limit ${COPY_INVENTORY_LIMIT + 1}`,
 		);
