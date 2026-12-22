@@ -27,7 +27,7 @@ RUN pip install --no-cache-dir \
   "httpx>=0.27,<1" \
   "s3fs>=2024.6,<2027"
 
-COPY server.py paper_engine.py live_feed.py recorder.py slate.py catalog_feed.py replay_tape.py /app/
+COPY server.py paper_engine.py live_feed.py recorder.py slate.py export_tape.py catalog_feed.py replay_tape.py /app/
 
 ENV PAPER_QUEUE_POSITION=true
 ENV PINO_LOG_LEVEL=info
