@@ -14,6 +14,7 @@ import {
 } from "@cogni/ai-tools";
 
 import { POLY_ACCOUNT_READ_TOOL_NAME } from "../../tools/poly-account-read";
+import { POLY_FAILURE_BUG_FILE_TOOL_NAME } from "../../tools/poly-failure-bug-file";
 import { POLY_LANE_READ_TOOL_NAME } from "../../tools/poly-lane-read";
 
 /** Reads the program and its researcher child share. */
@@ -29,14 +30,18 @@ export const POLY_ALGORITHM_EVALUATION_READ_TOOL_IDS = [
 	POLY_LANE_READ_TOOL_NAME,
 ] as const;
 
-/** The only writes: a hypothesis and its later outcome. Both need the node lock `edo:write`. */
+/**
+ * The only writes: a hypothesis and its later outcome (node lock `edo:write`), and one failure bug
+ * (node lock `work:file`, admin only; task.1791071150). The researcher child never gets them.
+ */
 export const POLY_ALGORITHM_EVALUATION_WRITE_TOOL_IDS = [
 	EDO_HYPOTHESIZE_NAME,
 	EDO_RECORD_OUTCOME_NAME,
+	POLY_FAILURE_BUG_FILE_TOOL_NAME,
 ] as const;
 
 /**
- * No trading, account, algorithm-config, work-item or direct knowledge write is in this
+ * No trading, account, algorithm-config, general work-item or direct knowledge write is in this
  * list. The node adds its goal KPI reads when it binds the graph.
  */
 export const POLY_ALGORITHM_EVALUATION_TOOL_IDS = [

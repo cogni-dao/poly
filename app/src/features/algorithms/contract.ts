@@ -41,6 +41,23 @@ export const POLY_ALGORITHM_IDS = [
 export type PolyAlgorithmId = (typeof POLY_ALGORITHM_IDS)[number];
 
 /**
+ * Reason classes (poly-algorithm-contract §Reason classes, task.1791071228).
+ * `acting`: the plan quotes, places or cancels by its rules. `expected_hold`: the
+ * algorithm waits by its own rule on good facts. `failure`: it cannot decide on
+ * good facts, or Poly is too slow to act. A family maps every reason code it emits.
+ */
+export const ALGORITHM_REASON_CLASSES = [
+	"acting",
+	"expected_hold",
+	"failure",
+] as const;
+
+export type AlgorithmReasonClass = (typeof ALGORITHM_REASON_CLASSES)[number];
+
+/** A saved decision's class: a reason class, or `unclassified` when no family map covers it. */
+export type AlgorithmDecisionClass = AlgorithmReasonClass | "unclassified";
+
+/**
  * Registered native trigger kinds (poly-algorithm-contract §Required input
  * envelope). `book_change` fires on a book frame for either outcome token, an
  * owned order's fill or cancel, or a game-state change.
@@ -147,6 +164,12 @@ export interface AlgorithmDefinition<TInput, TConfig> {
 	 */
 	splitInput?(input: TInput): { facts: unknown; runFacts: unknown };
 	joinInput?(facts: unknown, runFacts: unknown): TInput;
+	/**
+	 * Optional. Class of every reason code `decide` can return (§Reason classes).
+	 * A family declares it with `satisfies Record<Reason, AlgorithmReasonClass>`
+	 * so a new reason cannot ship unclassified. Absent: every reason reads `unclassified`.
+	 */
+	readonly reasonClasses?: Readonly<Record<string, AlgorithmReasonClass>>;
 }
 
 export type RegisteredAlgorithmDefinition = AlgorithmDefinition<

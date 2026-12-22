@@ -51,6 +51,44 @@ export function limitToolSuccessesPerRun(
   };
 }
 
+/**
+ * One tool may land `max` counted results per run, and only a counted result uses a slot.
+ * `limitToolSuccessesPerRun` counts any call that does not throw; a tool whose refusals and
+ * duplicate answers are ordinary results (`core__poly_failure_bug_file`: `refused`, `exists`)
+ * must not spend its one write on them (task.1791071150).
+ *   - Calls run one at a time: a call made in the same model turn waits for the one in flight,
+ *     then sees the true count, so a second `created` cannot land and a pending `exists` does
+ *     not block a later write.
+ *   - Past the budget the tool is not invoked; `exhausted()` supplies the typed result (the
+ *     tool's own terminal event is the caller's to emit there).
+ *   - A call that throws does not use a slot.
+ */
+export function limitCountedResultsPerRun(
+  runtime: BoundToolRuntime,
+  options: {
+    readonly max: number;
+    readonly counts: (result: unknown) => boolean;
+    readonly exhausted: (args: unknown) => unknown;
+  }
+): BoundToolRuntime {
+  let counted = 0;
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    ...runtime,
+    exec: (validatedArgs, ctx, ...rest) => {
+      const turn = tail.then(async () => {
+        if (counted >= options.max) return options.exhausted(validatedArgs);
+        const result = await runtime.exec(validatedArgs, ctx, ...rest);
+        if (options.counts(result)) counted += 1;
+        return result;
+      });
+      // The next call waits for this one to settle either way.
+      tail = turn.catch(() => undefined);
+      return turn;
+    },
+  };
+}
+
 /** The abort reason a run carries when it ignored its tool budget. */
 export const RUN_TOOL_BUDGET_EXCEEDED = "run_tool_budget_exceeded" as const;
 
