@@ -23,8 +23,10 @@ import {
 } from "@/features/algorithms/market-maker";
 import { MARKET_MAKER_PLANNER_DIGEST } from "@/features/algorithms/market-maker/runtime/planner-digest";
 import {
+	filterMarketTypes,
 	MARKET_RANKER_ABSENT_VERSION,
 	MARKET_RANKER_CONFIG,
+	MARKET_RANKER_MARKET_TYPES,
 	MARKET_RANKER_VERSION,
 	MARKET_RANKER_VERSIONS,
 	rankMarketsAtVersion,
@@ -178,6 +180,35 @@ const VERSION_PINS: Readonly<
 			"2327d0361687faafe8501c6bfac233136d3e4e0985dcece6f0508301aaf70460",
 		],
 	},
+	// task.1791071235: v1.3 ranks as v1.2 (same config hash) over its own
+	// types. These golden hashes rank the real snapshots through v1.3's type
+	// filter (no spreads), so they differ from v1.2's; MARKET_TYPE_PINS pins
+	// the list itself.
+	"market-ranker/v1.3": {
+		config:
+			"sha256:999927c843f9d9fff9755a4fc5e9d74d690c1d04ab5a2098463f102c96b4eac2",
+		selection: [
+			"b3cd97c62c8828b36af341246811cca8a84389f3d8f8c64bb5f7cb1f379d7efc",
+			"8cc71fab8d27a24fa394bc14d7f34a5e08da4565382eae2f151087c4ad9fff25",
+			"d954df1e8dd8fb9710b3d4af29511f4a67730e39000051865aadb6041b08f71e",
+			"67fbd11399ca62facb6e9b05fcd2e42f6def74cd5a4c674944eb53659a871051",
+			"3e723876cfd33ad64bf4489046cb054aa1a9a097bca6935c6784e5fe17e53c05",
+			"b2c47885579f4ebdf667b9b076ffe02303a59c55ed50d3f4ab75b90e92c4f891",
+		],
+	},
+};
+
+/**
+ * task.1791071235: the market types a version keeps are pinned too. A version
+ * absent here has no type filter. An edit to a shipped set fails here.
+ */
+const MARKET_TYPE_PINS: Readonly<
+	Record<string, readonly string[] | undefined>
+> = {
+	"market-ranker/v1": undefined,
+	"market-ranker/v1.1": undefined,
+	"market-ranker/v1.2": undefined,
+	"market-ranker/v1.3": ["moneyline", "totals"],
 };
 
 const snapshotRequests = snapshots.flatMap(([, snapshot]) =>
@@ -188,6 +219,52 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 	it("ships exactly the pinned versions, append-only", () => {
 		expect(Object.keys(MARKET_RANKER_VERSIONS)).toEqual(
 			Object.keys(VERSION_PINS),
+		);
+	});
+
+	it("each version's market types are pinned; versions without a set have no type filter", () => {
+		expect(Object.keys(MARKET_TYPE_PINS)).toEqual(Object.keys(VERSION_PINS));
+		for (const [id, types] of Object.entries(MARKET_TYPE_PINS))
+			expect(resolveMarketRankerVersion(id)?.marketTypes).toEqual(types);
+		expect(resolveMarketRankerVersion(undefined)?.marketTypes).toBeUndefined();
+		for (const id of Object.keys(MARKET_RANKER_MARKET_TYPES)) {
+			expect(Object.keys(MARKET_RANKER_VERSIONS)).toContain(id);
+			expect(MARKET_RANKER_MARKET_TYPES[id]?.length).toBeGreaterThan(0);
+		}
+	});
+
+	it("ranking a stored snapshot at v1.3 drops spreads; v1.2 ranks them (replay matches the lane)", () => {
+		const v12 = resolveMarketRankerVersion("market-ranker/v1.2");
+		const v13 = resolveMarketRankerVersion("market-ranker/v1.3");
+		if (!v12 || !v13) throw new Error("versions must resolve");
+		const spreadsAt = (version: typeof v12) =>
+			snapshotRequests.reduce(
+				(n, request) =>
+					n +
+					rankMarketsAtVersion(version, request).ranked.filter(
+						(m) =>
+							request.markets.find((r) => r.conditionId === m.conditionId)
+								?.marketType === "spreads",
+					).length,
+				0,
+			);
+		expect(spreadsAt(v12)).toBeGreaterThan(0);
+		expect(spreadsAt(v13)).toBe(0);
+	});
+
+	it("filterMarketTypes hands a version without a set its input untouched, and removes a type from one with a set", () => {
+		const rows = [
+			{ sportsMarketType: "moneyline" },
+			{ sportsMarketType: "Spreads" },
+			{ sportsMarketType: "totals" },
+			{ sportsMarketType: null },
+		];
+		const v12 = resolveMarketRankerVersion("market-ranker/v1.2");
+		const v13 = resolveMarketRankerVersion("market-ranker/v1.3");
+		if (!v12 || !v13) throw new Error("versions must resolve");
+		expect(filterMarketTypes(v12, rows)).toBe(rows);
+		expect(filterMarketTypes(v13, rows).map((r) => r.sportsMarketType)).toEqual(
+			["moneyline", "totals"],
 		);
 	});
 
@@ -250,8 +327,7 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 			);
 			return a.some(
 				(m) =>
-					m.marketType !== "moneyline" &&
-					(b.get(m.conditionId) ?? 0) > m.rank,
+					m.marketType !== "moneyline" && (b.get(m.conditionId) ?? 0) > m.rank,
 			);
 		});
 		expect(moved).toBe(true);
