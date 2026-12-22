@@ -30,6 +30,7 @@ import {
 } from "@/features/trading";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import type { LedgerRow } from "@/features/trading/order-ledger.types";
+import { finalCancellationProven } from "@/shared/db/order-ledger-predicates";
 
 const NOW = new Date("2026-12-13T00:20:00Z");
 const COND = `0x${"ab".repeat(32)}`;
@@ -697,6 +698,93 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		});
 		await expect(live.ledger.updateStatus(input)).rejects.toThrow(
 			"ledger_final_accounting_unconfirmed",
+		);
+	});
+
+	it("updateStatus accepts read_unavailable evidence on paper, refuses it on live, and drops the recovery block (bug.5262)", async () => {
+		const input = {
+			client_order_id: "coid-1",
+			order_id: "0xorder",
+			status: "canceled" as const,
+			filled_size_usdc: 1.98,
+			total_shares: 2,
+			fill_price: 0.99,
+			realized_fill_source: "paper_order_receipt" as const,
+			reason: "paper_read_unavailable",
+			final_order_observation: {
+				source: "read_unavailable" as const,
+				order_id: "0xorder",
+				status: "canceled" as const,
+				filled_size_usdc: 1.98,
+				observed_at: NOW.toISOString(),
+				fill_evidence: "paper_order_receipt" as const,
+				unreadable_passes: 10,
+			},
+		};
+		const paper = productionLedger({
+			shares: "2",
+			status: "partial",
+			mode: "paper",
+			attributes: {
+				size_usdc: 4.95,
+				filled_size_usdc: 1.98,
+				maker_recovery: { state: "blocked_open_or_unreadable", attempts: 10 },
+			},
+		});
+		await paper.ledger.updateStatus(input);
+		expect(paper.writes).toHaveLength(1);
+		// The settling write removes the block before it merges the new evidence.
+		expect(renderedPatchSql(paper.writes[0]).attrSql).toContain(
+			"- 'maker_recovery'",
+		);
+		const live = productionLedger({
+			shares: "2",
+			status: "partial",
+			mode: "live",
+			attributes: { size_usdc: 4.95, filled_size_usdc: 1.98 },
+		});
+		await expect(live.ledger.updateStatus(input)).rejects.toThrow(
+			"ledger_final_accounting_unconfirmed",
+		);
+		const settled = row({
+			mode: "paper",
+			status: "canceled",
+			executed_shares: 2,
+			attributes: {
+				size_usdc: 4.95,
+				filled_size_usdc: 1.98,
+				final_order_observation: input.final_order_observation,
+			},
+		});
+		expect(ledgerFinalCancellationUsdc(settled)).toBe(1.98);
+		expect(
+			ledgerFinalCancellationUsdc({ ...settled, mode: "live" }),
+		).toBeNull();
+		const dialect = new PgDialect();
+		expect(dialect.sqlToQuery(finalCancellationProven).sql).toContain(
+			"'read_unavailable'",
+		);
+	});
+
+	it("a non-terminal status write keeps the recovery block (bug.5262)", async () => {
+		const open = productionLedger({
+			shares: null,
+			status: "open",
+			mode: "paper",
+			attributes: {
+				size_usdc: 4.95,
+				maker_recovery: { state: "blocked_open_or_unreadable", attempts: 10 },
+			},
+		});
+		await open.ledger.updateStatus({
+			client_order_id: "coid-1",
+			order_id: "0xorder",
+			status: "open",
+			filled_size_usdc: 0,
+			reason: "reconcile_open",
+		});
+		expect(renderedPatchSql(open.writes[0]).attrSql).not.toContain(
+			"maker_recovery",
 		);
 	});
 
