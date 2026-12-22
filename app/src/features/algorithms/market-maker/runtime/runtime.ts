@@ -764,14 +764,6 @@ export function createMarketMakerRuntime(
 	): QuoteDecision {
 		const parsedInput = DEFINITION.parseInput(plannerInput);
 		const split = splitValidatedInput(DEFINITION, parsedInput);
-		const snapshot = deriveInputSnapshot(DEFINITION, parsedInput, split);
-		const lineage = buildLineage({
-			definition: DEFINITION,
-			ids,
-			inputSnapshot: snapshot.inputSnapshot,
-			assignmentId: deps.assignment.assignmentId,
-			correlationId: input.correlationId,
-		});
 		const decision =
 			!ids.revisionValid || !ids.parsedConfig.success || !parsedInput.success
 				? invalidInputDecision()
@@ -818,6 +810,23 @@ export function createMarketMakerRuntime(
 			spreadCents,
 			quoting: plan !== null && plan.quotes.length > 0,
 			signature,
+			correlation_id: input.correlationId,
+			// IDS_ON_DEMAND: hash the input only for a row or log line that
+			// carries the snapshot id. An object-literal closure, not memoized.
+			carry() {
+				const snapshot = deriveInputSnapshot(DEFINITION, parsedInput, split);
+				return {
+					lineage: buildLineage({
+						definition: DEFINITION,
+						ids,
+						inputSnapshot: snapshot.inputSnapshot,
+						assignmentId: deps.assignment.assignmentId,
+						correlationId: input.correlationId,
+					}),
+					inputSnapshot: snapshot.inputSnapshot,
+					runFacts: snapshot.runFacts,
+				};
+			},
 			orders: (plan?.intents ?? []).map((quote) => ({
 				tokenId: quote.tokenId,
 				level: quote.level,
@@ -844,11 +853,9 @@ export function createMarketMakerRuntime(
 						})),
 					}
 				: {}),
-			lineage,
 			...(deps.assignment.entryConfigHash
 				? { entryConfigHash: deps.assignment.entryConfigHash }
 				: {}),
-			inputSnapshot: snapshot.inputSnapshot,
 			record: {
 				planner_digest: deps.plannerDigest,
 				code_version: DEFINITION.codeVersion,
@@ -874,7 +881,6 @@ export function createMarketMakerRuntime(
 								...(plan.takes.length > 0 ? { takes: plan.takes } : {}),
 								diagnostics: plan.diagnostics,
 							},
-				run_facts: snapshot.runFacts,
 				book_quality: deps.facts.bookQuality?.() ?? null,
 			},
 		};

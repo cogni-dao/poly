@@ -244,6 +244,19 @@ export interface QuoteCancelDirective {
 	readonly stale?: boolean;
 }
 
+/**
+ * What a decision row, input snapshot, ledger row or log line carries: the
+ * lineage, the stored input snapshot and the run facts. Derived on demand
+ * (bug.5283): most evaluations change no plan and place nothing, so no record
+ * carries their input snapshot id.
+ */
+export interface QuoteDecisionCarry {
+	readonly lineage: OrderLedgerAlgorithmLineage;
+	readonly inputSnapshot: OrderLedgerAlgorithmInputSnapshot;
+	/** Per-run observations the input id does not hash; `null` when none. */
+	readonly runFacts: unknown;
+}
+
 export interface QuoteDecision {
 	readonly status: "ready" | "skipped" | "blocked";
 	readonly reason: string;
@@ -251,16 +264,22 @@ export interface QuoteDecision {
 	readonly quoting: boolean;
 	/** Plan identity: an equal signature writes no new decision row. */
 	readonly signature: string;
+	/** The evaluation's `correlation_id`; every row and log line of it joins on this. */
+	readonly correlation_id: string;
 	readonly orders: readonly QuoteOrderIntent[];
 	readonly cancellations: readonly QuoteCancelDirective[];
-	readonly lineage: OrderLedgerAlgorithmLineage;
+	/**
+	 * Derive the lineage, input snapshot and run facts. Called at one site per
+	 * path, for a record that carries them; it hashes the input, so the session
+	 * never calls it for an evaluation that writes nothing. Not memoized.
+	 */
+	carry(): QuoteDecisionCarry;
 	/**
 	 * Hash of the resolved entry config the lane started from, stamped on order
 	 * rows as `attributes.entry_config_hash` (task.1791071163). Observation only;
 	 * absent when the assignment carries none.
 	 */
 	readonly entryConfigHash?: string;
-	readonly inputSnapshot: OrderLedgerAlgorithmInputSnapshot;
 	/** Decision-row intent body: plan, diagnostics, planner digest. */
 	readonly record: Record<string, unknown>;
 	/** Bid/ask spread of the first outcome in cents, when its book is known. */
@@ -1774,8 +1793,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				? lastFrameRow
 				: null;
 		if (decision !== null) {
-			const correlationId =
-				reuseRow?.correlationId ?? decision.lineage.correlation_id;
+			const correlationId = reuseRow?.correlationId ?? decision.correlation_id;
 			if (decision.status === "blocked") {
 				// FAIL_SAFE — a blocked plan withdraws every owned order.
 				for (const order of candidates) {
@@ -1826,22 +1844,29 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (frameDecision !== null) {
 			lastFrameRow = {
 				signature: frameDecision.signature,
-				correlationId: frameDecision.lineage.correlation_id,
+				correlationId: frameDecision.correlation_id,
 			};
 		}
 		const cancelledOrderIds = [...named];
 		const written =
 			frameDecision === null
 				? Promise.resolve(null)
-				: settledError(
-						recordDecision(frameDecision, startMs, "frame", cancelledOrderIds),
+				: // carry() runs inside the write wrapper, after the cancels left: a
+					// throw is a row-write failure and takes the fail-safe below.
+					settledError(
+						(async () =>
+							recordDecision(
+								frameDecision,
+								frameDecision.carry(),
+								startMs,
+								"frame",
+								cancelledOrderIds,
+							))(),
 					);
 		const work = (async () => {
 			const [, writeFailure] = await Promise.all([cancelled, written]);
 			if (writeFailure === null || frameDecision === null) return;
-			if (
-				lastFrameRow?.correlationId === frameDecision.lineage.correlation_id
-			) {
+			if (lastFrameRow?.correlationId === frameDecision.correlation_id) {
 				lastFrameRow = null;
 			}
 			eagerFailure ??= writeFailure;
@@ -1849,7 +1874,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 					phase: "frame_decision_write_failed",
-					correlation_id: frameDecision.lineage.correlation_id,
+					correlation_id: frameDecision.correlation_id,
 					errorCode: errorCode(writeFailure.error),
 				},
 				"a frame cancel's decision row failed; the session fails safe",
@@ -2319,6 +2344,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	async function place(
 		order: QuoteOrderIntent,
 		decision: QuoteDecision,
+		carried: QuoteDecisionCarry,
 		trigger: QuoteTrigger,
 		nowMs: number,
 		timing: EvaluationTiming,
@@ -2329,6 +2355,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			return await placeCounted(
 				order,
 				decision,
+				carried,
 				trigger,
 				nowMs,
 				timing,
@@ -2342,6 +2369,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	async function placeCounted(
 		order: QuoteOrderIntent,
 		decision: QuoteDecision,
+		carried: QuoteDecisionCarry,
 		trigger: QuoteTrigger,
 		nowMs: number,
 		timing: EvaluationTiming,
@@ -2369,7 +2397,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				orderType: "GTC",
 				quote_level: String(order.level),
 				placement_meta: order.placementMeta,
-				...decision.lineage,
+				...carried.lineage,
 				...(decision.entryConfigHash
 					? { entry_config_hash: decision.entryConfigHash }
 					: {}),
@@ -2537,7 +2565,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				shares: order.shares,
 				venue_status: receipt.status,
 				rests,
-				correlation_id: decision.lineage.correlation_id,
+				correlation_id: decision.correlation_id,
 			},
 			"quote acknowledged by the venue",
 		);
@@ -2728,6 +2756,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	/** The decision row of `decision`; takes the next decision sequence number. */
 	function decisionRow(
 		decision: QuoteDecision,
+		carried: QuoteDecisionCarry,
 		nowMs: number,
 		placedOrderCount: number,
 	): NonNullable<DecisionBatchRow["decision"]> {
@@ -2743,21 +2772,23 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				session_id: deps.sessionId,
 				status: decision.status,
 				...decision.record,
+				run_facts: carried.runFacts,
 			},
 			receipt: null,
 			decided_at: new Date(nowMs),
-			lineage: decision.lineage,
+			lineage: carried.lineage,
 		};
 	}
 
 	/** Write a changed plan's row alone and mark the plan recorded. */
 	async function recordChangedRow(
 		decision: QuoteDecision,
+		carried: QuoteDecisionCarry,
 		nowMs: number,
 		timing: EvaluationTiming,
 	): Promise<void> {
 		const writeStartMs = deps.now();
-		await recordDecision(decision, nowMs);
+		await recordDecision(decision, carried, nowMs);
 		timing.decisionWriteMs = deps.now() - writeStartMs;
 		timing.snapshotPersisted = true;
 		lastSignature = decision.signature;
@@ -2765,6 +2796,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 
 	async function recordDecision(
 		decision: QuoteDecision,
+		carried: QuoteDecisionCarry,
 		nowMs: number,
 		kind: "plan" | "frame" = "plan",
 		cancelledOrderIds?: readonly string[],
@@ -2772,10 +2804,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// Frame ticks only cancel; they never place orders, so never stamp "placed".
 		const placedOrderCount = kind === "frame" ? 0 : decision.orders.length;
 		await writeDecisionRow({
-			decision: decisionRow(decision, nowMs, placedOrderCount),
-			input_snapshot: decision.inputSnapshot,
+			decision: decisionRow(decision, carried, nowMs, placedOrderCount),
+			input_snapshot: carried.inputSnapshot,
 		});
-		logDecision(decision, kind, cancelledOrderIds);
+		logDecision(decision, carried, kind, cancelledOrderIds);
 	}
 
 	/**
@@ -2810,6 +2842,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	async function sendTake(
 		planned: QuoteTakeIntent,
 		decision: QuoteDecision,
+		carried: QuoteDecisionCarry,
 		timing: EvaluationTiming,
 	): Promise<void> {
 		if (owned.length > 0 || takeUnresolved()) {
@@ -2824,7 +2857,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			);
 			return;
 		}
-		await persistSnapshot(decision, timing);
+		await persistSnapshot(carried, timing);
 		if (stopping) return;
 		orderRevision += 1;
 		const fillId = `${deps.sessionId}:take:${planned.tokenId}:${orderRevision}`;
@@ -2838,7 +2871,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			conditionId: deps.conditionId,
 			clientOrderId,
 			take: planned,
-			lineage: decision.lineage,
+			lineage: carried.lineage,
 			...(decision.entryConfigHash
 				? { entryConfigHash: decision.entryConfigHash }
 				: {}),
@@ -2994,21 +3027,21 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						: null,
 				place_ms: venueAckMs - sentAtMs,
 				rests,
-				correlation_id: decision.lineage.correlation_id,
+				correlation_id: decision.correlation_id,
 			},
 			"light-leg take result",
 		);
 	}
 
 	async function persistSnapshot(
-		decision: QuoteDecision,
+		carried: QuoteDecisionCarry,
 		timing: EvaluationTiming,
 	): Promise<void> {
 		if (timing.snapshotPersisted) return;
 		const writeStartMs = deps.now();
 		await writeDecisionRow({
 			decision: null,
-			input_snapshot: decision.inputSnapshot,
+			input_snapshot: carried.inputSnapshot,
 		});
 		timing.decisionWriteMs += deps.now() - writeStartMs;
 		timing.snapshotPersisted = true;
@@ -3016,6 +3049,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 
 	function logDecision(
 		decision: QuoteDecision,
+		carried: QuoteDecisionCarry,
 		kind: "plan" | "frame" = "plan",
 		cancelledOrderIds?: readonly string[],
 	): void {
@@ -3029,7 +3063,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					cancelled_orders:
 						cancelledOrderIds ??
 						decision.cancellations.map((cancel) => cancel.orderId),
-					...decision.lineage,
+					...carried.lineage,
 				},
 				"frame cancel decision recorded",
 			);
@@ -3052,7 +3086,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					limit_price: order.limitPrice,
 					shares: order.shares,
 				})),
-				...decision.lineage,
+				...carried.lineage,
 			},
 			quoting ? "quote plan changed" : "quote plan refused",
 		);
@@ -3189,6 +3223,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// STOP_WINS — a stop that lands during any await of an evaluation ends it
 		// before the next action; stopSession then cancels what is owned.
 		if (stopping) return;
+		// IDS_ON_DEMAND (bug.5283): the one carry site of an evaluation. It runs
+		// before any cancel, so a throw fails the evaluation before a decision cancel.
+		const carried = decision.carry();
 		reasonCounts[decision.reason] = (reasonCounts[decision.reason] ?? 0) + 1;
 		const detail = boundedDetail(decision.detail);
 		if (detail !== null) reasonDetails[decision.reason] = detail;
@@ -3200,7 +3237,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// Placements still wait for the row (DECISION_BEFORE_PLACE).
 		const recordChanged = async (): Promise<void> => {
 			if (decision.signature === lastSignature) return;
-			await recordChangedRow(decision, nowMs, timing);
+			await recordChangedRow(decision, carried, nowMs, timing);
 		};
 		if (decision.status === "blocked") {
 			// FAIL_SAFE: every owned order is withdrawn; the cancels go first.
@@ -3211,7 +3248,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						"blocked",
 						trigger,
 						timing,
-						decision.lineage.correlation_id,
+						decision.correlation_id,
 					),
 				),
 				settledError(recordChanged()),
@@ -3244,7 +3281,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 								"replace",
 								trigger,
 								timing,
-								decision.lineage.correlation_id,
+								decision.correlation_id,
 							),
 						),
 					),
@@ -3297,7 +3334,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				});
 				return;
 			}
-			await sendTake(plannedTake, decision, timing);
+			await sendTake(plannedTake, decision, carried, timing);
 			setState(owned.length > 0 ? "resting" : "ready", {
 				reason: decision.reason,
 			});
@@ -3335,7 +3372,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 		if (placements.length > 0) {
 			// The pending rows carry this evaluation's snapshot id.
-			await persistSnapshot(decision, timing);
+			await persistSnapshot(carried, timing);
 			// STOP_WINS — a stop during the flush places nothing.
 			if (stopping) return;
 		}
@@ -3347,7 +3384,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const dispatchFence = initial ? () => initial.allowsDispatch() : undefined;
 		const placed = await Promise.allSettled(
 			placements.map((order) =>
-				place(order, decision, trigger, nowMs, timing, dispatchFence),
+				place(order, decision, carried, trigger, nowMs, timing, dispatchFence),
 			),
 		);
 		if (initial) {

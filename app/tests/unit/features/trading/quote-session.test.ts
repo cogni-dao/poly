@@ -55,27 +55,32 @@ function quote(tokenId: string, limitPrice: number): QuoteOrderIntent {
 function decision(
 	overrides: Partial<QuoteDecision> & { signature: string },
 ): QuoteDecision {
+	const correlationId = overrides.correlation_id ?? "session-1:1";
 	return {
 		status: "ready",
 		reason: "quoted",
 		quoting: true,
 		orders: [],
 		cancellations: [],
-		lineage: {
-			algorithm_id: "poly.market-maker.two-sided",
-			algorithm_version_id: `sha256:${"b".repeat(64)}`,
-			config_hash: `sha256:${"c".repeat(64)}`,
-			input_snapshot_id: SNAPSHOT,
-			assignment_id: "assignment-1",
-			correlation_id: "session-1:1",
-		},
-		inputSnapshot: {
-			input_snapshot_id: SNAPSHOT,
-			algorithm_id: "poly.market-maker.two-sided",
-			input_contract_version: "market-maker-facts-v1",
-			canonical_input: {},
-			quality: { validation: "validated" },
-		},
+		correlation_id: correlationId,
+		carry: () => ({
+			lineage: {
+				algorithm_id: "poly.market-maker.two-sided",
+				algorithm_version_id: `sha256:${"b".repeat(64)}`,
+				config_hash: `sha256:${"c".repeat(64)}`,
+				input_snapshot_id: SNAPSHOT,
+				assignment_id: "assignment-1",
+				correlation_id: correlationId,
+			},
+			inputSnapshot: {
+				input_snapshot_id: SNAPSHOT,
+				algorithm_id: "poly.market-maker.two-sided",
+				input_contract_version: "market-maker-facts-v1",
+				canonical_input: {},
+				quality: { validation: "validated" },
+			},
+			runFacts: null,
+		}),
 		record: { planner_digest: "d".repeat(40) },
 		...overrides,
 	};
@@ -1216,10 +1221,7 @@ describe("quote session", () => {
 						reason: "stale_bid",
 						stale: true,
 					})),
-					lineage: {
-						...decision({ signature: "x" }).lineage,
-						correlation_id: input.correlationId,
-					},
+					correlation_id: input.correlationId,
 				});
 			};
 
@@ -1280,10 +1282,7 @@ describe("quote session", () => {
 								cancellations: [
 									{ orderId: "ord-2", tokenId: B, reason: "replaced" },
 								],
-								lineage: {
-									...decision({ signature: "x" }).lineage,
-									correlation_id: input.correlationId,
-								},
+								correlation_id: input.correlationId,
 							})
 						: null,
 			});
@@ -1326,10 +1325,7 @@ describe("quote session", () => {
 								status: "blocked",
 								reason: "stale_facts",
 								quoting: false,
-								lineage: {
-									...decision({ signature: "x" }).lineage,
-									correlation_id: input.correlationId,
-								},
+								correlation_id: input.correlationId,
 							})
 						: null,
 			});
@@ -1402,10 +1398,7 @@ describe("quote session", () => {
 										stale: true,
 									},
 								],
-								lineage: {
-									...decision({ signature: "x" }).lineage,
-									correlation_id: input.correlationId,
-								},
+								correlation_id: input.correlationId,
 							})
 						: null,
 			});
@@ -1538,6 +1531,44 @@ describe("quote session", () => {
 					(row) => row.phase === "transition" && row.to === "blocked",
 				),
 			).toBe(true);
+		});
+
+		it("bug.5283: a frame decision whose carry() throws sends its cancels, then takes the row-write fail-safe", async () => {
+			const armed = { on: false, orderIds: ["ord-1"] };
+			const h = harness({
+				decide: () =>
+					decision({
+						signature: "s1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
+				frameCancels: (input) => {
+					const base = eagerOf(armed)(input);
+					return base === null
+						? null
+						: {
+								...base,
+								carry: () => {
+									throw new Error("carry exploded");
+								},
+							};
+				},
+			});
+			await h.session.idle();
+			armed.on = true;
+			h.log.length = 0;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			// The cancel left in the wake, before carry() ran.
+			expect(h.log[0]).toBe("cancel:ord-1");
+			await h.session.idle();
+			expect(
+				h.lines.some((row) => row.phase === "frame_decision_write_failed"),
+			).toBe(true);
+			expect(h.lines.some((row) => row.phase === "frame_check_failed")).toBe(
+				false,
+			);
+			expect(h.lines.some((row) => row.phase === "evaluation_failed")).toBe(
+				true,
+			);
 		});
 
 		it("re-plans before placing when an eager cancel finds a fill", async () => {

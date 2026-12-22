@@ -8622,7 +8622,9 @@ describe("market-maker entry config hash stamp (task.1791071163)", () => {
 	it("carries the entry hash on the decision; it equals the decision hash when no cap rewrite happens", async () => {
 		const decision = await decideWith(ASSIGNMENT);
 		expect(decision.entryConfigHash).toBe(ASSIGNMENT.entryConfigHash);
-		expect(decision.lineage.config_hash).toBe(ASSIGNMENT.entryConfigHash);
+		expect(decision.carry().lineage.config_hash).toBe(
+			ASSIGNMENT.entryConfigHash,
+		);
 	});
 
 	it("keeps the entry hash across the guard's slot-cap rewrite while the decision hash moves", async () => {
@@ -8633,7 +8635,9 @@ describe("market-maker entry config hash stamp (task.1791071163)", () => {
 		const base = await decideWith(ASSIGNMENT);
 		const moved = await decideWith(rewritten);
 		expect(moved.entryConfigHash).toBe(base.entryConfigHash);
-		expect(moved.lineage.config_hash).not.toBe(base.lineage.config_hash);
+		expect(moved.carry().lineage.config_hash).not.toBe(
+			base.carry().lineage.config_hash,
+		);
 	});
 
 	it("leaves the field absent when the assignment carries none (ABSENT_IS_OLD)", async () => {

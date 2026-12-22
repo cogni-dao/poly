@@ -94,16 +94,12 @@ export {
 export {
 	createOrderLedger,
 	extractVenueFillRole,
-	ownTradesInput,
 	mergeVenueFillRole,
 	type OrderLedgerDeps,
+	ownTradesInput,
 	SNAPSHOT_DEDUP_ROW_CAP,
 	SNAPSHOT_DEDUP_WINDOW_DAYS,
 } from "./order-ledger";
-export {
-	normalizeOwnTradeConditionId,
-	ownTradesRevisitNeeded,
-} from "./own-trades-recording";
 export {
 	type AlgorithmExposureRow,
 	type AlgorithmExposureWindows,
@@ -146,6 +142,10 @@ export {
 	type VenueTradeHistoryFinalObservation,
 } from "./order-ledger.types";
 export {
+	normalizeOwnTradeConditionId,
+	ownTradesRevisitNeeded,
+} from "./own-trades-recording";
+export {
 	ledgerInsertMsFor,
 	noteLedgerInsertMs,
 	type PlaceStageTimings,
@@ -164,6 +164,7 @@ export {
 	QUOTE_SESSION_DEFAULTS,
 	type QuoteCancelDirective,
 	type QuoteDecision,
+	type QuoteDecisionCarry,
 	type QuoteDecisionInput,
 	type QuoteFrameInput,
 	type QuoteOrderIntent,
