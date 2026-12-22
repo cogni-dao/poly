@@ -128,6 +128,7 @@ import {
 import { polygon } from "viem/chains";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { recordPlacementStage } from "@/shared/observability/placement-stage";
+import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 
 /** Provider identifier pinned into the AEAD AAD envelope. */
 const CREDENTIAL_PROVIDER = "polymarket_clob";
@@ -1717,7 +1718,8 @@ export class PrivyPolyTraderWalletAdapter implements PolyTraderWalletPort {
           billing_account_id: billingAccountId,
           intent_side: intent.side,
           intent_usdc: intent.usdcAmount,
-          err: err instanceof Error ? err.message : String(err),
+          op: "authorize_intent",
+          ...safeErrorDimensions(err),
         },
         "poly.authorize.outcome — backend unreachable"
       );
