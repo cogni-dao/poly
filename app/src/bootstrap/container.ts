@@ -489,6 +489,9 @@ function createUnavailableWorkItemCommand(): WorkItemCommandPort {
 // registry (see shared/util/process-singleton.ts), not in a module variable.
 const CONTAINER_KEY = "bootstrap.container";
 export const DECISION_BATCH_WRITER_KEY = "poly.trading.decision-batch-writer";
+/** bug.5253 — one per-game read recorder and its flush timer per process. */
+export const GAME_READ_STATS_KEY = "poly.market-maker.game-read-stats";
+const GAME_READ_SUMMARY_MS = 60_000;
 /** task.1791071173 — one Gamma client (its condition caches are facts) per process. */
 export const GAMMA_LIVE_GAME_CLIENT_KEY =
 	"poly.market-data.gamma-live-game-client";
@@ -748,6 +751,15 @@ export function getContainer(): Container {
 	});
 }
 
+/** bug.5253 — stop the summary timer and forget the recorder (tests and reset). */
+function clearGameReadStats(): void {
+	const held = processSingleton<{
+		timer: ReturnType<typeof setInterval>;
+	} | null>(GAME_READ_STATS_KEY, () => null);
+	if (held) clearInterval(held.timer);
+	clearProcessSingleton(GAME_READ_STATS_KEY);
+}
+
 /**
  * Reset the singleton container.
  * For tests only - allows fresh container between test runs.
@@ -757,6 +769,7 @@ export function resetContainer(): void {
 	clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
 	clearProcessSingleton(GAMMA_LIVE_GAME_CLIENT_KEY);
 	clearProcessSingleton(SPORTS_UNIVERSE_SOURCE_KEY);
+	clearGameReadStats();
 	_webhookRegistrations = null;
 	// task.5016 — retire the elector first (releases the advisory lock,
 	// fire-and-forget: tests re-create containers; nothing blocks here), then
@@ -3491,6 +3504,26 @@ function createContainer(): Container {
 									readGame: (conditionId) => readGammaMarket(conditionId),
 									wallNow: Date.now,
 									logger: providerLog,
+									// bug.5253: one recorder per process, one summary line per lane per minute.
+									gameReadStats: processSingleton(GAME_READ_STATS_KEY, () => {
+										const stats = feedModule.createGameReadStats({
+											periodMs: feedModule.MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs,
+											windowStartedAtMs: Date.now(),
+										});
+										const timer = setInterval(() => {
+											for (const summary of stats.flush(Date.now())) {
+												log.info(
+													{
+														event: EVENT_NAMES.POLY_MARKET_MAKER_GAME_READ_SUMMARY,
+														...summary,
+													},
+													"market-maker game read summary",
+												);
+											}
+										}, GAME_READ_SUMMARY_MS);
+										(timer as { unref?: () => void }).unref?.();
+										return { timer, ...stats };
+									}),
 								}),
 							// story.5041 — active quote sessions leave appDb completely untouched.
 							startJob: (
