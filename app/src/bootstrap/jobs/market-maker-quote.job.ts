@@ -32,8 +32,8 @@ import type { LoggerPort } from "@cogni/poly-market-provider";
 import type { MarketMakerPlannerConfig } from "@cogni/poly-node-contracts";
 import {
 	DEFAULT_MARKET_MAKER_CONFIG,
-	type MarketMakerConfig,
 	MarketMakerConfigSchema,
+	type MarketMakerEntryConfig,
 } from "@/features/algorithms/market-maker";
 import {
 	createMarketMakerRuntime,
@@ -58,13 +58,13 @@ export function resolveMarketMakerEntryConfig(
 	market: MarketMakerMarketSelector,
 	maxMarkets: number | undefined,
 	venue: "live" | "paper",
-): MarketMakerConfig | null {
+): MarketMakerEntryConfig | null {
 	const observationDefault = marketMakerSlateSize(
 		maxMarkets ??
 			(market.kind === "ranked_universe" ? market.liveSlots : undefined),
 		venue,
 	);
-	const resolved: MarketMakerConfig = {
+	const resolved: MarketMakerEntryConfig = {
 		...DEFAULT_MARKET_MAKER_CONFIG,
 		...policyConfig,
 		observationSlots: policyConfig.observationSlots ?? observationDefault,
