@@ -925,6 +925,20 @@
       "when": 1797977537104,
       "tag": "0132_enabled_revision",
       "breakpoints": true
+    },
+    {
+      "idx": 133,
+      "version": "7",
+      "when": 1797977637104,
+      "tag": "0133_decisions_maker_skipped_idx",
+      "breakpoints": true
+    },
+    {
+      "idx": 134,
+      "version": "7",
+      "when": 1797977737104,
+      "tag": "0134_decisions_autovacuum",
+      "breakpoints": true
     }
   ]
 }

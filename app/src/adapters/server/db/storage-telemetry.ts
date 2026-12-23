@@ -25,7 +25,10 @@ import {
 	polyDbDatabaseBytes,
 	polyDbRelationBytes,
 	polyDbRelationDeadTuples,
+	polyDbRelationDeletedTuples,
+	polyDbRelationInsertedTuples,
 	polyDbRelationLastVacuumSeconds,
+	polyDbRelationLiveTuples,
 	polyDbRelationToastDeadTuples,
 	polyDbRelationVacuums,
 	polyDbStorageSampledSeconds,
@@ -52,6 +55,12 @@ export interface StorageRelation {
 	readonly deadTuples: number;
 	readonly vacuums: number;
 	readonly lastVacuumSeconds: number | null;
+	/** `n_tup_ins`: rows inserted since the stats were last reset (task.1791071201). */
+	readonly insertedTuples: number;
+	/** `n_tup_del`: rows deleted since the stats were last reset. */
+	readonly deletedTuples: number;
+	/** `n_live_tup`: estimated live rows. */
+	readonly liveTuples: number;
 	/** Null when the table has no TOAST relation. */
 	readonly toast: StorageVacuum | null;
 }
@@ -123,6 +132,9 @@ export function shapeStorageSample(
 							deadTuples: nonNegativeNumber(row.dead_tuples),
 							vacuums: nonNegativeNumber(row.vacuums),
 							lastVacuumSeconds: optionalEpochSeconds(row.last_vacuum_seconds),
+							insertedTuples: nonNegativeNumber(row.inserted_tuples),
+							deletedTuples: nonNegativeNumber(row.deleted_tuples),
+							liveTuples: nonNegativeNumber(row.live_tuples),
 							toast: truthy(row.has_toast)
 								? {
 										deadTuples: nonNegativeNumber(row.toast_dead_tuples),
@@ -167,6 +179,9 @@ export async function sampleDatabaseStorage(
         SELECT c.relname::text AS relation,
                pg_total_relation_size(c.oid)::text AS bytes,
                COALESCE(s.n_dead_tup, 0)::text AS dead_tuples,
+               COALESCE(s.n_tup_ins, 0)::text AS inserted_tuples,
+               COALESCE(s.n_tup_del, 0)::text AS deleted_tuples,
+               COALESCE(s.n_live_tup, 0)::text AS live_tuples,
                (COALESCE(s.vacuum_count, 0) + COALESCE(s.autovacuum_count, 0))::text AS vacuums,
                extract(epoch FROM greatest(s.last_vacuum, s.last_autovacuum))::text AS last_vacuum_seconds,
                (c.reltoastrelid <> 0) AS has_toast,
@@ -202,6 +217,9 @@ export function publishStorageGauges(
 	polyDbDatabaseBytes.reset();
 	polyDbRelationBytes.reset();
 	polyDbRelationDeadTuples.reset();
+	polyDbRelationInsertedTuples.reset();
+	polyDbRelationDeletedTuples.reset();
+	polyDbRelationLiveTuples.reset();
 	polyDbRelationToastDeadTuples.reset();
 	polyDbRelationVacuums.reset();
 	polyDbRelationLastVacuumSeconds.reset();
@@ -212,6 +230,10 @@ export function publishStorageGauges(
 		polyDbRelationDeadTuples
 			.labels({ database, relation: r.relation })
 			.set(r.deadTuples);
+		const rel = { database, relation: r.relation };
+		polyDbRelationInsertedTuples.labels(rel).set(r.insertedTuples);
+		polyDbRelationDeletedTuples.labels(rel).set(r.deletedTuples);
+		polyDbRelationLiveTuples.labels(rel).set(r.liveTuples);
 		const heap = { database, relation: r.relation, part: "heap" };
 		polyDbRelationVacuums.labels(heap).set(r.vacuums);
 		if (r.lastVacuumSeconds !== null) {

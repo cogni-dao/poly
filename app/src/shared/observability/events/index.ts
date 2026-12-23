@@ -98,6 +98,8 @@ export const EVENT_NAMES = {
 	POLY_DB_RETENTION_SKIPPED: "poly.db_retention.skipped",
 	// The retention job failed to start at boot: unreferenced lineage is not expiring.
 	POLY_DB_RETENTION_BOOT_FAILED: "poly.db_retention.boot_failed",
+	// Decision-retention dry run (task.1791071201): the last 24 h of poly_copy_trade_decisions by algorithm and outcome with stored bytes, and the maker skipped rows a delete would remove. Deletes nothing.
+	POLY_DB_RETENTION_DECISIONS_REPORT: "poly.db_retention.decisions_report",
 	// A retention unit failed (statement timeout, connection loss); `code` is the Postgres error code. The next tick resumes.
 	POLY_DB_RETENTION_FAILED: "poly.db_retention.failed",
 	// Goal metrics (story.0021): refresh dispatch receipt and goals read.
