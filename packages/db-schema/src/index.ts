@@ -18,6 +18,7 @@ export * from "./auth";
 export * from "./billing";
 export * from "./connections";
 export * from "./copy-trade";
+export * from "./db-storage-samples";
 export * from "./position-gap";
 export * from "./identity";
 export * from "./market-delta";

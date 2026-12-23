@@ -6,6 +6,7 @@
  * Purpose: Read Poly's own database storage from the Postgres catalog and publish it as prom-client gauges, so the first storage alert is a metric and not `ENOSPC`
  *   (bug.5540: 105 GB on a 100 GiB volume, 85% in one table). The operator cannot read node databases, so the node measures itself.
  * Scope: The catalog SQL, the pure shaping of its rows, and the gauge publication. No scheduling (the leader job owns cadence), no user-table reads, no writes.
+ *   The sample row (`poly_db_storage_samples`) is written by `./storage-samples.ts` in its own transaction; this module stays catalog-only and read-only (bug.5326).
  * Invariants:
  *   - CATALOG_ONLY: reads `pg_database_size`, `pg_total_relation_size`, `pg_class`, `pg_namespace` and `pg_stat_all_tables` (the table and its TOAST relation). Never a user table, never a row value.
  *   - BOUNDED_READ: one transaction with `SET LOCAL statement_timeout = '5s'`; at most `STORAGE_TOP_RELATIONS` relations come back.

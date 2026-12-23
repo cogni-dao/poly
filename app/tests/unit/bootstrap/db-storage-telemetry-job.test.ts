@@ -18,6 +18,10 @@ import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	DB_STORAGE_SAMPLE_RETENTION_DAYS,
+	persistStorageSample,
+} from "@/adapters/server/db/storage-samples";
+import {
 	STORAGE_TOP_RELATIONS,
 	type StorageDb,
 	shapeStorageSample,
@@ -43,36 +47,55 @@ import {
 } from "@/shared/observability/server/metrics";
 
 const dialect = new PgDialect();
-const sqlText = (q: SQL): string => dialect.sqlToQuery(q).sql;
 
 type Rows = Record<string, unknown>[];
 
-/** Fake service db: records statements; answers by statement shape. */
-function makeDb(answers: () => { database: Rows; relations: Rows } | Error): {
+/**
+ * Fake service db: records statements and their params; answers by statement shape. The sample read and the persist write are two transactions;
+ * `answers` is consulted once per sample (at its first catalog statement), `persistError` once per persist write.
+ */
+function makeDb(
+	answers: () => { database: Rows; relations: Rows } | Error,
+	persistError?: () => Error | undefined,
+): {
 	db: StorageDb;
 	statements: string[];
+	params: unknown[][];
 	transactions: () => number;
 } {
 	const statements: string[] = [];
+	const params: unknown[][] = [];
 	let transactions = 0;
+	let current: { database: Rows; relations: Rows } | undefined;
 	const db: StorageDb = {
 		async transaction(fn) {
 			transactions += 1;
-			const a = answers();
-			if (a instanceof Error) throw a;
 			return fn({
 				async execute(q) {
-					const text = sqlText(q);
+					const compiled = dialect.sqlToQuery(q);
+					const text = compiled.sql;
 					statements.push(text);
-					// postgres-js shape (bare array) for the size read, node-postgres ({ rows }) for the relation read.
-					if (text.includes("pg_database_size")) return a.database;
-					if (text.includes("pg_class")) return { rows: a.relations };
+					params.push(compiled.params);
+					if (text.includes("poly_db_storage_samples")) {
+						const err = persistError?.();
+						if (err) throw err;
+						return [];
+					}
+					if (text.includes("pg_database_size")) {
+						const a = answers();
+						if (a instanceof Error) throw a;
+						current = a;
+						// postgres-js shape (bare array) for the size read, node-postgres ({ rows }) for the relation read.
+						return a.database;
+					}
+					if (text.includes("pg_class"))
+						return { rows: current?.relations ?? [] };
 					return [];
 				},
 			});
 		},
 	};
-	return { db, statements, transactions: () => transactions };
+	return { db, statements, params, transactions: () => transactions };
 }
 
 function makeLogger() {
@@ -299,10 +322,12 @@ describe("db storage telemetry job", () => {
 
 		expect(fake.transactions()).toBe(0);
 		await vi.advanceTimersByTimeAsync(DB_STORAGE_FIRST_SAMPLE_DELAY_MS);
-		expect(fake.transactions()).toBe(1);
+		// The catalog read and the sample-row write are separate transactions.
+		expect(fake.transactions()).toBe(2);
 
 		expect(fake.statements[0]).toContain("SET LOCAL statement_timeout = '5s'");
-		const all = fake.statements.join("\n");
+		const all = fake.statements.slice(0, 3).join("\n");
+		expect(all).not.toContain("poly_db_storage_samples");
 		expect(all).toContain("pg_database_size(current_database())");
 		expect(all).toContain("pg_total_relation_size(c.oid)");
 		expect(all).toContain("pg_stat_all_tables");
@@ -515,6 +540,89 @@ describe("db storage telemetry job", () => {
 		stop();
 	});
 
+	it("persists one row with the same instant as the gauges, then deletes past 14 days, in its own 2 s transaction", async () => {
+		const fake = makeDb(() => ({
+			database: [{ database: "poly", database_bytes: "189446487399" }],
+			relations: [],
+		}));
+		const stop = startDbStorageTelemetryJob({
+			db: fake.db,
+			logger: makeLogger() as never,
+		});
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_FIRST_SAMPLE_DELAY_MS);
+
+		const at = fake.statements.findIndex((t) =>
+			t.includes("INSERT INTO poly_db_storage_samples"),
+		);
+		expect(at).toBeGreaterThan(2);
+		expect(fake.statements[at - 1]).toContain(
+			"SET LOCAL statement_timeout = '2s'",
+		);
+		expect(fake.statements[at]).toContain(
+			"ON CONFLICT (sampled_at) DO NOTHING",
+		);
+		const instant = new Date(Date.now()).toISOString();
+		expect(fake.params[at]).toEqual([instant, "poly", "189446487399"]);
+		// Same instant as poly_db_storage_sampled_seconds.
+		expect((await polyDbStorageSampledSeconds.get()).values[0]?.value).toBe(
+			Date.parse(instant) / 1000,
+		);
+		expect(fake.statements[at + 1]).toContain(
+			"DELETE FROM poly_db_storage_samples",
+		);
+		expect(fake.statements[at + 1]).toContain(
+			`interval '${DB_STORAGE_SAMPLE_RETENTION_DAYS} days'`,
+		);
+		expect(fake.params[at + 1]).toEqual([instant]);
+		expect(DB_STORAGE_SAMPLE_RETENTION_DAYS).toBe(14);
+		stop();
+	});
+
+	it("a failed persist (table missing on a pod ahead of its migration) logs persist_failed with the code only, keeps gauges and the sampled log, and keeps ticking", async () => {
+		const missing = new Error(
+			'relation "poly_db_storage_samples" does not exist password=hunter2',
+		) as Error & { code?: string };
+		missing.code = "42P01";
+		const fake = makeDb(
+			() => ({
+				database: [{ database: "poly", database_bytes: "3" }],
+				relations: [],
+			}),
+			() => missing,
+		);
+		const logger = makeLogger();
+		const stop = startDbStorageTelemetryJob({
+			db: fake.db,
+			logger: logger as never,
+		});
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_FIRST_SAMPLE_DELAY_MS);
+
+		const failed = logger.warn.mock.calls.find(
+			(c) => c[0]?.event === EVENT_NAMES.POLY_DB_STORAGE_SAMPLE_PERSIST_FAILED,
+		);
+		expect(failed?.[0]).toMatchObject({ error_code: "42P01" });
+		expect(JSON.stringify(failed)).not.toContain("hunter2");
+		expect(EVENT_NAMES.POLY_DB_STORAGE_SAMPLE_PERSIST_FAILED).toBe(
+			"poly.db_storage.sample_persist_failed",
+		);
+		// The sample itself did not fail.
+		expect(
+			logger.warn.mock.calls.some(
+				(c) => c[0]?.event === EVENT_NAMES.POLY_DB_STORAGE_SAMPLE_FAILED,
+			),
+		).toBe(false);
+		expect(
+			logger.info.mock.calls.some(
+				(c) => c[0]?.event === EVENT_NAMES.POLY_DB_STORAGE_SAMPLED,
+			),
+		).toBe(true);
+		expect((await polyDbDatabaseBytes.get()).values[0]?.value).toBe(3);
+
+		await vi.advanceTimersByTimeAsync(DB_STORAGE_POLL_MS);
+		expect(fake.transactions()).toBe(4);
+		stop();
+	});
+
 	it("skips a tick while the previous sample is still running", async () => {
 		let release: (() => void) | undefined;
 		let started = 0;
@@ -552,5 +660,23 @@ describe("db storage telemetry job", () => {
 		stop();
 		await vi.advanceTimersByTimeAsync(DB_STORAGE_POLL_MS * 2);
 		expect(fake.transactions()).toBe(0);
+	});
+});
+
+describe("persistStorageSample (pure module)", () => {
+	it("rejects when the write fails so the caller can log it", async () => {
+		const fake = makeDb(
+			() => new Error("unused"),
+			() => Object.assign(new Error("boom"), { code: "57014" }),
+		);
+		await expect(
+			persistStorageSample(
+				fake.db,
+				{ database: "poly", databaseBytes: 1 },
+				Date.parse("2026-12-23T12:00:00.000Z"),
+			),
+		).rejects.toMatchObject({ code: "57014" });
+		// The insert failed, so no retention delete ran.
+		expect(fake.statements.some((t) => t.includes("DELETE"))).toBe(false);
 	});
 });
