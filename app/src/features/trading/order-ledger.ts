@@ -3421,6 +3421,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			let canceledCount = 0;
 			let wrapped = false;
 			let failedPageBoundary: Date | undefined;
+			let boundaryReadOk = false;
 			try {
 				while (
 					pages < RECONCILE_CANCELED_PAGES_PER_TICK &&
@@ -3428,9 +3429,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				) {
 					pages += 1;
 					failedPageBoundary = undefined;
+					boundaryReadOk = false;
 					const [boundary] = await buildCanceledPageBoundaryQuery(deps.db, {
 						createdBefore: canceledSweepCursor,
 					});
+					boundaryReadOk = true;
 					failedPageBoundary = boundary?.createdAt;
 					const requested = wanted - canceledCount;
 					const page = await buildUnresolvedOrdersQuery(deps.db, {
@@ -3485,7 +3488,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				);
 				// Step past the page that failed (its lower bound) so one slow page cannot
 				// wedge the sweep; no bound known (the boundary read failed) keeps the cursor.
-				canceledSweepCursor = failedPageBoundary ?? canceledSweepCursor;
+				// A boundary read that succeeded with no row means the failed page is the tail:
+				// wrap, or a failing tail page would pin the cursor and the sweep never laps.
+				canceledSweepCursor = boundaryReadOk
+					? failedPageBoundary
+					: canceledSweepCursor;
 				canceledStayTicks = 0;
 			}
 
