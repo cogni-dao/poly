@@ -65,6 +65,7 @@ import {
 	notPositionTerminal,
 	pendingCutoffSql,
 	RECONCILE_CANCELED_PAGES_PER_TICK,
+	RECONCILE_CANCELED_SWEEP_BUDGET_MS,
 	RECONCILE_LIMIT_DEFAULT,
 	restingOrder,
 	unresolvedOrder,
@@ -3425,7 +3426,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			try {
 				while (
 					pages < RECONCILE_CANCELED_PAGES_PER_TICK &&
-					canceledCount < wanted
+					canceledCount < wanted &&
+					(pages === 0 ||
+						Date.now() - sweepStartedAt < RECONCILE_CANCELED_SWEEP_BUDGET_MS)
 				) {
 					pages += 1;
 					failedPageBoundary = undefined;
@@ -3459,6 +3462,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						wrapped = true;
 						break;
 					}
+					// An empty page ends this tick's sweep: the cursor has moved on, and the
+					// next tick resumes there. Empty pages never pile up inside one tick.
+					if (page.length === 0) break;
 				}
 				log.info(
 					{
