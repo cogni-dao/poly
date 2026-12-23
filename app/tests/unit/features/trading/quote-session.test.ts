@@ -132,6 +132,8 @@ function harness(options: {
 	/** The paper sidecar refuses the maker admission for this token (bug.5320). */
 	makerRefused?: (token: string) => boolean;
 	placeFailureToken?: string;
+	/** What a failed placement throws; defaults to an ambiguous network error. */
+	placeFailureError?: Error;
 	/** Venue answer for a light-leg take (`market_fok`): a receipt or a thrown error. */
 	takeResult?: (intent: OrderIntent) => Partial<OrderReceipt> | Error;
 	beforeDispatch?: (token: string) => void;
@@ -382,7 +384,7 @@ function harness(options: {
 			}
 			options.beforeDispatch?.(token);
 			if (options.placeFailureToken === token)
-				throw new Error("network uncertainty");
+				throw options.placeFailureError ?? new Error("network uncertainty");
 			if (options.makerRefused?.(token))
 				throw Object.assign(
 					new Error("paper sidecar place-order failed: 422"),
@@ -4698,5 +4700,85 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			expect(h.log.some((line) => line.startsWith("take:"))).toBe(false);
 			await h.session.stop();
 		});
+	});
+});
+
+describe("placement failure ledger proof", () => {
+	const failureOf = (error: Error) => {
+		const h = harness({
+			placeFailureToken: A,
+			placeFailureError: error,
+			decide: () => decision({ signature: "first", orders: [quote(A, 0.47)] }),
+		});
+		return h;
+	};
+
+	it("proves a below-floor refusal never reached the venue", async () => {
+		const h = failureOf(
+			Object.assign(new Error("below floor"), {
+				name: "BelowMarketMinError",
+				code: "BELOW_MARKET_MIN",
+				details: { error_code: "below_min_order_size" },
+			}),
+		);
+		await h.session.idle();
+		expect(h.markErrorCalls).toHaveLength(1);
+		expect(h.markErrorCalls[0]).toMatchObject({
+			error: "below_min_order_size",
+			non_execution_proof: {
+				source: "pre_dispatch_retirement",
+				reason: "intent_below_market_floor",
+			},
+		});
+	});
+
+	it("proves a post-only cross the venue refused with a 4xx", async () => {
+		const h = failureOf(
+			Object.assign(new Error("crosses book"), {
+				details: { error_code: "taker_refused", http_status: 400 },
+			}),
+		);
+		await h.session.idle();
+		expect(h.markErrorCalls[0]).toMatchObject({
+			error: "taker_refused",
+			non_execution_proof: {
+				source: "venue_explicit_rejection",
+				reason: "taker_refused",
+			},
+		});
+	});
+
+	it("proves a taker_refused thrown as a venue rejection", async () => {
+		const h = failureOf(
+			Object.assign(new Error("refused"), {
+				name: "ClobRejectionError",
+				details: { error_code: "taker_refused" },
+			}),
+		);
+		await h.session.idle();
+		expect(h.markErrorCalls[0]?.non_execution_proof).toMatchObject({
+			source: "venue_explicit_rejection",
+		});
+	});
+
+	it.each([
+		["a 5xx taker_refused", { error_code: "taker_refused", http_status: 503 }],
+		["a taker_refused with no status", { error_code: "taker_refused" }],
+		[
+			"a 4xx with another code",
+			{ error_code: "invalid_signature", http_status: 400 },
+		],
+		["an unclassified error", { error_code: "unknown" }],
+	])("leaves %s ambiguous", async (_label, details) => {
+		const h = failureOf(Object.assign(new Error("failed"), { details }));
+		await h.session.idle();
+		expect(h.markErrorCalls).toHaveLength(1);
+		expect(h.markErrorCalls[0]?.non_execution_proof).toBeUndefined();
+	});
+
+	it("leaves a network error with no details ambiguous", async () => {
+		const h = failureOf(new Error("network uncertainty"));
+		await h.session.idle();
+		expect(h.markErrorCalls[0]?.non_execution_proof).toBeUndefined();
 	});
 });

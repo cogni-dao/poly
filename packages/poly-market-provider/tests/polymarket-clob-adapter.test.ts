@@ -32,6 +32,7 @@ import {
 	withSuppressedClobSdkDiagnostics,
 } from "../src/adapters/polymarket/polymarket.clob.adapter.js";
 import type { OrderIntent } from "../src/domain/order.js";
+import { BELOW_MARKET_MIN_CODE } from "../src/port/market-provider.port.js";
 import {
 	createRecordingMetrics,
 	type LoggerPort,
@@ -447,6 +448,16 @@ describe("classifyClobFailure (bug.0335 diagnostics)", () => {
 });
 
 describe("classifyClientError (axios / network)", () => {
+	it("classifies the adapter's below-floor refusal, not as unknown", () => {
+		const err = Object.assign(new Error("intent below market floor"), {
+			name: "BelowMarketMinError",
+			code: BELOW_MARKET_MIN_CODE,
+		});
+		const details = classifyClientError(err);
+		expect(details.error_code).toBe(POLY_CLOB_ERROR_CODES.belowMinOrderSize);
+		expect(details.reason).toBe("below_market_floor");
+	});
+
 	it("surfaces http_status and routes 401 → stale_api_key", () => {
 		const axiosErr = {
 			message: "Request failed with status code 401",
