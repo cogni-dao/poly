@@ -41,6 +41,7 @@ import {
 	ownTradesInput,
 } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 
 export const MIRROR_RESTING_SWEEP_METRICS = {
 	/** Counter — one increment per row whose CLOB cancel + ledger mark succeeded. */
@@ -193,7 +194,7 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
 				{
 					event: EVENT_NAMES.POLY_MIRROR_DECISION,
 					phase: "sweep_tick_error",
-					err: err instanceof Error ? err.message : String(err),
+					...safeErrorDimensions(err),
 				},
 				"mirror resting-sweep: findStaleOpen failed; skipping tick",
 			);
@@ -241,7 +242,7 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
 						phase: "executor_resolve_failed",
 						billing_account_id: billingAccountId,
 						execution_mode: mode,
-						err: err instanceof Error ? err.message : String(err),
+						...safeErrorDimensions(err),
 					},
 					"mirror resting-sweep: failed to resolve tenant executor",
 				);
@@ -265,7 +266,7 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
 							event: EVENT_NAMES.POLY_MIRROR_DECISION,
 							phase: "sweep_read_unavailable",
 							billing_account_id: billingAccountId,
-							err: err instanceof Error ? err.message : String(err),
+							...safeErrorDimensions(err),
 						},
 						"mirror resting-sweep: order read unavailable; canceling without fill check",
 					);
@@ -296,7 +297,7 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
 									phase: "sweep_read_failed",
 									client_order_id: row.client_order_id,
 									order_id: row.order_id,
-									err: err instanceof Error ? err.message : String(err),
+									...safeErrorDimensions(err),
 								},
 								"mirror resting-sweep: order read failed; canceling without fill check",
 							);
@@ -373,7 +374,7 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
 							phase: "sweep_cancel_failed",
 							client_order_id: row.client_order_id,
 							order_id: row.order_id,
-							err: err instanceof Error ? err.message : String(err),
+							...safeErrorDimensions(err),
 						},
 						"mirror resting-sweep: cancel failed; row stays open for next tick",
 					);

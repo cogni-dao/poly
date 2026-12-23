@@ -1537,7 +1537,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					errorCode: "snapshot_fail_closed",
 					target_id,
 					billing_account_id,
-					err: err instanceof Error ? err.message : String(err),
+					...safeErrorDimensions(err),
 				},
 				"order-ledger snapshot failed; returning zeroes",
 			);
@@ -1593,7 +1593,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					billing_account_id,
 					market_id,
 					token_id,
-					err: err instanceof Error ? err.message : String(err),
+					...safeErrorDimensions(err),
 				},
 				"order-ledger cumulativeIntentForMarketToken failed; returning Infinity (skip placement)",
 			);
@@ -1634,7 +1634,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					billing_account_id: args.billing_account_id,
 					target_id: args.target_id,
 					market_id: args.market_id,
-					err: err instanceof Error ? err.message : String(err),
+					...safeErrorDimensions(err),
 				},
 				"order-ledger hasOpenForMarket failed; returning true (skip placement)",
 			);
