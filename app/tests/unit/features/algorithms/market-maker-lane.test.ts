@@ -3535,6 +3535,97 @@ describe("market-maker slate (task.1791071066)", () => {
 		expect([...h.stopped].sort()).toEqual(ids.slice(0, 10).sort());
 	});
 
+	describe("idle session past its entry lifetime (bug.5323)", () => {
+		// Gamma and the CLOB leave a finished hockey game open (no ended, no period,
+		// accepting orders, one-sided book) until UMA resolves it: no over signal.
+		const IDLE: MarketMakerSessionHoldings = Object.freeze({
+			state: "blocked",
+			ownedOrders: 0,
+			placingOrders: 0,
+			unsettledOrders: 0,
+			recentFills: 0,
+			lastDecision: { quoting: false, reason: "missing_facts" },
+			inventory: { shares: 0, openOrders: 0, unreconciledFills: 0 },
+		});
+		const first = ids[0] as string;
+		// The fixture's game ends two hours in; its entry lasts four hours past that.
+		const PAST_LIFETIME_MS = 7 * 60 * 60_000;
+		async function held(holder: MarketMakerSessionHoldings | null) {
+			const h = slateLane({
+				maxMarkets: 2,
+				observationSlots: 4,
+				live: games.slice(0, 1),
+				journal: {
+					controlFresh: { value: true },
+					write: async (_entry, current) => (current() ? "written" : "stale"),
+				},
+				...(holder ? { holdings: () => holder } : {}),
+			});
+			await h.prepare();
+			await h.transitionOnly([first]);
+			expect(h.started).toEqual([first]);
+			return h;
+		}
+
+		it("keeps an idle session inside the lookback", async () => {
+			const h = await held(IDLE);
+			await h.run();
+			await h.run();
+			await h.run();
+			expect(h.stopped).toEqual([]);
+			await h.lane.stop();
+		});
+
+		it("finishes an idle session once its entry lifetime has passed, after two ticks", async () => {
+			const h = await held(IDLE);
+			h.nowRef.ms += PAST_LIFETIME_MS;
+			await h.run();
+			expect(h.stopped).toEqual([]);
+			await h.run();
+			expect(h.stopped).toEqual([first]);
+			expect(h.phase("market_finished")).toEqual([
+				expect.objectContaining({ condition_id: first, active_markets: 0 }),
+			]);
+			await h.lane.stop();
+		});
+
+		it.each([
+			["a resting order", { ownedOrders: 1 }],
+			["a placement in flight", { placingOrders: 1 }],
+			["an own fill not yet read", { recentFills: 1 }],
+			[
+				"shares",
+				{ inventory: { shares: 5, openOrders: 0, unreconciledFills: 0 } },
+			],
+			["a failed exposure read", { inventory: null }],
+			[
+				"a quoting latest decision",
+				{ lastDecision: { quoting: true, reason: "quoted" } },
+			],
+		] as const)(
+			"keeps a session past its lifetime that has %s",
+			async (_case, patch: Partial<MarketMakerSessionHoldings>) => {
+				const h = await held({ ...IDLE, ...patch });
+				h.nowRef.ms += PAST_LIFETIME_MS;
+				await h.run();
+				await h.run();
+				await h.run();
+				expect(h.stopped).toEqual([]);
+				await h.lane.stop();
+			},
+		);
+
+		it("keeps a session whose ownership is unknown", async () => {
+			const h = await held(null);
+			h.nowRef.ms += PAST_LIFETIME_MS;
+			await h.run();
+			await h.run();
+			await h.run();
+			expect(h.stopped).toEqual([]);
+			await h.lane.stop();
+		});
+	});
+
 	describe("slot yield (bug.5202, market-maker-entry-policy)", () => {
 		const IDLE: MarketMakerSessionHoldings = Object.freeze({
 			state: "ready",
