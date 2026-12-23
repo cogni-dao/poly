@@ -671,9 +671,28 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 		expect(recovery.some((r) => r.client_order_id === id)).toBe(true);
 	});
 
-	it("bug.5060: an identified order_id row is selected ahead of 200 older no-ID rows", async () => {
+	it("reads open rows first and canceled-unproven rows through the paged sweep (task.1791071195 stage 2)", async () => {
 		const h = await harness();
-		for (let n = 0; n < 200; n++) await h.seed("error");
+		const openId = await h.seed("pending", {}, `venue-open-${h.account}`);
+		const canceledId = await h.seed(
+			"canceled",
+			{ filled_size_usdc: 2 },
+			`venue-canceled-${h.account}`,
+		);
+		const batch = await h.ledger.listOpenOrPending({
+			olderThanMs: 0,
+			limit: 10000,
+		});
+		const ids = batch.map((r) => r.client_order_id);
+		expect(ids).toContain(openId);
+		expect(ids).toContain(canceledId);
+		expect(ids.indexOf(openId)).toBeLessThan(ids.indexOf(canceledId));
+	});
+
+	it("wave 4: the reconciler reads an identified order_id row and none of 200 older no-ID error rows", async () => {
+		const h = await harness();
+		const noId: string[] = [];
+		for (let n = 0; n < 200; n++) noId.push(await h.seed("error"));
 		const identified = await h.seed("pending", {}, `venue-${h.account}`);
 		await h.db
 			.update(polyCopyTradeFills)
@@ -694,72 +713,31 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 			.where(
 				sql`${polyCopyTradeFills.billingAccountId} <> ${h.account} AND ${polyCopyTradeFills.orderId} IS NOT NULL`,
 			);
-		const batch = await h.ledger.listOpenOrPending({ limit: 200 });
+		const batch = await h.ledger.listOpenOrPending({
+			olderThanMs: 0,
+			limit: 200,
+		});
 		expect(batch[0]?.client_order_id).toBe(identified);
+		expect(batch.some((r) => noId.includes(r.client_order_id))).toBe(false);
+		expect(batch.every((r) => r.order_id !== null)).toBe(true);
 	});
 
-	it("reads open rows first and canceled-unproven rows through the paged sweep (task.1791071195 stage 2)", async () => {
+	it("wave 4: ambiguous error and canceled rows without an order_id are never read and never stamped", async () => {
 		const h = await harness();
-		const openId = await h.seed("pending", {}, `venue-open-${h.account}`);
-		const canceledId = await h.seed(
-			"canceled",
-			{ filled_size_usdc: 2 },
-			`venue-canceled-${h.account}`,
-		);
+		const ids: string[] = [];
+		for (let n = 0; n < 201; n++) ids.push(await h.seed("error"));
+		ids.push(await h.seed("canceled", { filled_size_usdc: 0 }));
 		const batch = await h.ledger.listOpenOrPending({
 			olderThanMs: 0,
 			limit: 10000,
 		});
-		const ids = batch.map((r) => r.client_order_id);
-		expect(ids).toContain(openId);
-		expect(ids).toContain(canceledId);
-		expect(ids.indexOf(openId)).toBeLessThan(ids.indexOf(canceledId));
-	});
-
-	it("rotates 200 ambiguous no-ID rows ahead of the next eligible recovery row", async () => {
-		const h = await harness();
-		const ids = [];
-		for (let n = 0; n < 201; n++) ids.push(await h.seed("error"));
-		// Cross-tenant scheduler may include other tests' rows. Pin this test's own
-		// rows ahead of every regular fixture, then exercise the real selector.
-		await h.db
-			.update(polyCopyTradeFills)
-			.set({
-				createdAt: new Date("2000-01-01"),
-				updatedAt: new Date("2000-01-01"),
-			})
-			.where(sql`${polyCopyTradeFills.billingAccountId} = ${h.account}`);
-		// bug.5060 — identified (order_id) rows now sort ahead of unidentified
-		// ones. Park other tests' identified fixtures as freshly attempted so
-		// only this test's no-ID rows compete for the bounded batch.
-		await h.db
-			.update(polyCopyTradeFills)
-			.set({ updatedAt: sql`now() + interval '1 hour'` })
-			.where(
-				sql`${polyCopyTradeFills.billingAccountId} <> ${h.account} AND ${polyCopyTradeFills.orderId} IS NOT NULL`,
-			);
-		const first = await h.ledger.listOpenOrPending({ limit: 200 });
-		expect(first).toHaveLength(200);
-		await h.ledger.markReconcileAttempted(first.map((r) => r.client_order_id));
-		const second = await h.ledger.listOpenOrPending({ limit: 200 });
-		expect(
-			second.some(
-				(r) =>
-					ids.includes(r.client_order_id) &&
-					!first.some((x) => x.client_order_id === r.client_order_id),
-			),
-		).toBe(true);
-		const changed = await h.db
+		expect(batch.some((r) => ids.includes(r.client_order_id))).toBe(false);
+		const stored = await h.db
 			.select()
 			.from(polyCopyTradeFills)
-			.where(
-				eq(
-					polyCopyTradeFills.clientOrderId,
-					first[0]?.client_order_id ?? "missing",
-				),
-			);
-		expect(changed[0]?.status).toBe("error");
-		expect(changed[0]?.syncedAt).toBeNull();
+			.where(eq(polyCopyTradeFills.clientOrderId, ids[0] ?? "missing"));
+		expect(stored[0]?.status).toBe("error");
+		expect(stored[0]?.syncedAt).toBeNull();
 	});
 });
 

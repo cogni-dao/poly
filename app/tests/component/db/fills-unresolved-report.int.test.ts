@@ -45,6 +45,7 @@ describe("fills unresolved report (task.1791071195)", () => {
 		expect(report.facts.ok).toBe(true);
 		expect(report.plan.ok).toBe(true);
 		expect(report.count.ok).toBe(true);
+		expect(report.unidentified.ok).toBe(true);
 		if (report.plan.ok) {
 			expect(report.plan.plan?.relations).toContain("poly_copy_trade_fills");
 			expect(report.plan.plan?.topNode.length).toBeGreaterThan(0);

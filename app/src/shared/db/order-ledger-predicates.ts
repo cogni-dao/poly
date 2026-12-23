@@ -134,6 +134,9 @@ export type UnresolvedOrdersArm = "all" | "open" | "canceled";
  * orders. `arm: "all"` is the original single statement (the `fills-unresolved-report` job still
  * runs `EXPLAIN (FORMAT JSON)` over it as the baseline). The ledger executes the two arms:
  *   - `open`: `status IN ('pending','open','partial','error')` rows, on `(status, created_at)`;
+ *     both arms (task.1791071246) read only rows with an `order_id`: a row without one cannot be
+ *     resolved by the reconciler (it can only be retired by a writer's `non_execution_proof`), so
+ *     the tick neither scans nor stamps it; the hourly report counts those rows instead;
  *   - `canceled`: `status = 'canceled' AND NOT finalCancellationProven`, always inside a
  *     `created_at` page (`createdFrom` <= created_at < `createdBefore`) so the jsonb proof runs
  *     on one bounded page, never on every canceled row ever written.
@@ -157,9 +160,9 @@ export function buildUnresolvedOrdersQuery(
 	const arm = opts?.arm ?? "all";
 	const armWhere =
 		arm === "open"
-			? sql`NOT COALESCE(${nonExecutionProven}, false) AND ${polyCopyTradeFills.status} IN ('pending','open','partial','error')`
+			? sql`${polyCopyTradeFills.orderId} IS NOT NULL AND NOT COALESCE(${nonExecutionProven}, false) AND ${polyCopyTradeFills.status} IN ('pending','open','partial','error')`
 			: arm === "canceled"
-				? sql`NOT COALESCE(${nonExecutionProven}, false) AND ${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false)`
+				? sql`${polyCopyTradeFills.orderId} IS NOT NULL AND NOT COALESCE(${nonExecutionProven}, false) AND ${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false)`
 				: unresolvedOrder;
 	return db
 		.select()
