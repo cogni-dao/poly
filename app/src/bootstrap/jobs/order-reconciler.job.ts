@@ -173,10 +173,12 @@ function hasSettledMakerCancelAck(
 	return true;
 }
 const POLYMARKET_MARKET_PREFIX = "prediction-market:polymarket:";
-// task.1791071195: the read's defaults live with its statement in shared/db, so the
-// fills-unresolved-report job explains exactly what this job executes.
+// task.1791071195: the read's defaults live with its statements in shared/db, next to the
+// baseline statement the fills-unresolved-report job explains.
 const DEFAULT_OLDER_THAN_MS = RECONCILE_OLDER_THAN_MS_DEFAULT;
 const DEFAULT_LIMIT = RECONCILE_LIMIT_DEFAULT;
+/** Canceled rows one pass may add beyond DEFAULT_LIMIT when the open arm is full. */
+const DEFAULT_CANCELED_RESERVE = 50;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public interface
@@ -349,6 +351,9 @@ export async function runReconcileOnce(
 		rows = await deps.ledger.listOpenOrPending({
 			olderThanMs: DEFAULT_OLDER_THAN_MS,
 			limit: DEFAULT_LIMIT,
+			// task.1791071195 stage 2: canceled rows come from a paged sweep and are never
+			// starved by a full open arm.
+			canceledReserve: DEFAULT_CANCELED_RESERVE,
 		});
 	} catch (err: unknown) {
 		const fields = failureFields(err);

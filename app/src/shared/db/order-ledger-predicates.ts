@@ -13,7 +13,7 @@
  */
 
 import { polyCopyTradeFills } from "@cogni/db-schema/copy-trade";
-import { and, sql } from "drizzle-orm";
+import { and, desc, gte, lt, sql } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 
 export const nonTerminalPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} NOT IN ('closed','redeemed','loser','dust','abandoned'))`;
@@ -120,24 +120,60 @@ export const RECONCILE_OLDER_THAN_MS_DEFAULT = 30_000;
 export const RECONCILE_LIMIT_DEFAULT = 200;
 
 /**
- * task.1791071195 stage 1 - the ONE statement of the order reconciler's cross-tenant read of
- * unresolved orders. The ledger executes it and the `fills-unresolved-report` job runs
- * `EXPLAIN (FORMAT JSON)` over the same builder, so the explained plan cannot drift from the
- * executed statement. Not a gate: it only names what is read.
+ * task.1791071195 stage 2 - the canceled arm is read one bounded page of rows by `created_at`
+ * per statement, never the whole canceled set. Rows scanned per page (the jsonb proof runs on
+ * at most this many) and pages read per reconciler tick.
+ */
+export const RECONCILE_CANCELED_PAGE_ROWS = 2_000;
+export const RECONCILE_CANCELED_PAGES_PER_TICK = 4;
+
+export type UnresolvedOrdersArm = "all" | "open" | "canceled";
+
+/**
+ * task.1791071195 - the statements of the order reconciler's cross-tenant read of unresolved
+ * orders. `arm: "all"` is the original single statement (the `fills-unresolved-report` job still
+ * runs `EXPLAIN (FORMAT JSON)` over it as the baseline). The ledger executes the two arms:
+ *   - `open`: `status IN ('pending','open','partial','error')` rows, on `(status, created_at)`;
+ *   - `canceled`: `status = 'canceled' AND NOT finalCancellationProven`, always inside a
+ *     `created_at` page (`createdFrom` <= created_at < `createdBefore`) so the jsonb proof runs
+ *     on one bounded page, never on every canceled row ever written.
+ * Same predicate text as `unresolvedOrder`, split by status: arm "open" plus arm "canceled"
+ * select exactly the rows `arm: "all"` selects. Not a gate: it only names what is read.
  */
 export function buildUnresolvedOrdersQuery(
 	db: PostgresJsDatabase<Record<string, unknown>>,
-	opts?: { olderThanMs?: number | undefined; limit?: number | undefined },
+	opts?: {
+		olderThanMs?: number | undefined;
+		limit?: number | undefined;
+		arm?: UnresolvedOrdersArm | undefined;
+		/** Canceled arm only: page upper bound, exclusive. */
+		createdBefore?: Date | undefined;
+		/** Canceled arm only: page lower bound, inclusive. */
+		createdFrom?: Date | undefined;
+	},
 ) {
 	const olderThanMs = opts?.olderThanMs ?? RECONCILE_OLDER_THAN_MS_DEFAULT;
 	const limit = opts?.limit ?? RECONCILE_LIMIT_DEFAULT;
+	const arm = opts?.arm ?? "all";
+	const armWhere =
+		arm === "open"
+			? sql`NOT COALESCE(${nonExecutionProven}, false) AND ${polyCopyTradeFills.status} IN ('pending','open','partial','error')`
+			: arm === "canceled"
+				? sql`NOT COALESCE(${nonExecutionProven}, false) AND ${polyCopyTradeFills.status} = 'canceled' AND NOT COALESCE(${finalCancellationProven}, false)`
+				: unresolvedOrder;
 	return db
 		.select()
 		.from(polyCopyTradeFills)
 		.where(
 			and(
-				unresolvedOrder,
+				armWhere,
 				sql`${reconcileAttemptAt} < now() - make_interval(secs => ${olderThanMs} / 1000.0)`,
+				opts?.createdBefore
+					? lt(polyCopyTradeFills.createdAt, opts.createdBefore)
+					: undefined,
+				opts?.createdFrom
+					? gte(polyCopyTradeFills.createdAt, opts.createdFrom)
+					: undefined,
 			),
 		)
 		.orderBy(
@@ -150,4 +186,31 @@ export function buildUnresolvedOrdersQuery(
 			polyCopyTradeFills.clientOrderId,
 		)
 		.limit(limit);
+}
+
+/**
+ * task.1791071195 stage 2 - the lower bound of the next canceled page: the `created_at` of the
+ * `pageRows`-th newest canceled row older than `createdBefore`. An index-only walk of
+ * `(status, created_at)` over `pageRows` entries, no row data and no jsonb. No row returned
+ * means fewer than `pageRows` canceled rows remain: the page is the tail of the sweep.
+ */
+export function buildCanceledPageBoundaryQuery(
+	db: PostgresJsDatabase<Record<string, unknown>>,
+	opts?: { createdBefore?: Date | undefined; pageRows?: number | undefined },
+) {
+	const pageRows = opts?.pageRows ?? RECONCILE_CANCELED_PAGE_ROWS;
+	return db
+		.select({ createdAt: polyCopyTradeFills.createdAt })
+		.from(polyCopyTradeFills)
+		.where(
+			and(
+				sql`${polyCopyTradeFills.status} = 'canceled'`,
+				opts?.createdBefore
+					? lt(polyCopyTradeFills.createdAt, opts.createdBefore)
+					: undefined,
+			),
+		)
+		.orderBy(desc(polyCopyTradeFills.createdAt))
+		.limit(1)
+		.offset(pageRows - 1);
 }

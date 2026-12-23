@@ -86,6 +86,8 @@ export const EVENT_NAMES = {
 	POLY_MIRROR_RECONCILE_LIST_OPEN: "poly.mirror.reconcile.list_open",
 	POLY_MIRROR_RECONCILE_LIST_OPEN_FAILED:
 		"poly.mirror.reconcile.list_open_failed",
+	// Reconciler canceled sweep (task.1791071195 stage 2): pages read, canceled rows returned, open rows, whether the sweep wrapped to the newest rows.
+	POLY_MIRROR_RECONCILE_CANCELED_SWEEP: "poly.mirror.reconcile.canceled_sweep",
 	// Hourly read-only report of the unresolved-orders read (task.1791071195): table facts, plan summary, predicate count, one code per step.
 	POLY_FILLS_UNRESOLVED_REPORT: "poly.fills_unresolved.report",
 	// Position-gap lineage retention (task.1791071028, poly-storage-retention). Pruned: delete-mode tick with rows/bytes per table.
