@@ -166,6 +166,12 @@ describe("guarded placement HTTP failure (bug.5246)", () => {
 			json(400, { error: "invalid post-only order: order crosses book" }),
 		);
 		expect(err).not.toBeInstanceOf(ClobRejectionError);
+		// quote-session's placementNoOrderProof reads exactly these details off the
+		// thrown error to prove a 4xx post-only refusal; keep them pinned here.
+		expect((err as { details?: unknown }).details).toMatchObject({
+			error_code: "taker_refused",
+			http_status: 400,
+		});
 		expect(line?.obj).toMatchObject({
 			phase: "error",
 			error_code: "taker_refused",

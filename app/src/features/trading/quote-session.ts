@@ -605,6 +605,10 @@ function executorRefusalReason(error: unknown): string | null {
  *  - a post-only cross refusal the venue answered with a 4xx (or a
  *    `ClobRejectionError`) is an explicit rejection. A 5xx or a missing status
  *    could be a transport failure after the order was accepted, so it is not.
+ *    The adapter's guarded POST throws a plain Error carrying `details`
+ *    (`ClobHttpFailureError`, bug.5246) so its control flow stays unchanged;
+ *    its `details.http_status` is the venue's own answer, pinned by
+ *    polymarket-clob-guarded-failure.test.ts.
  */
 export function placementNoOrderProof(
 	error: unknown,
