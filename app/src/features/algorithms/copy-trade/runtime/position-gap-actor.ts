@@ -45,7 +45,11 @@ import {
 	type PositionGapFillEvidencePort,
 	reconcilePositionGapFillEvidence,
 } from "./position-gap-fill-evidence";
-import { isStructuredClobRejection } from "./position-gap-placement-errors";
+import {
+	isStructuredClobRejection,
+	placementFailureNonExecutionProof,
+	retireBuyAction,
+} from "./position-gap-placement-errors";
 import {
 	type PositionGapAccountBuyExposure,
 	type PositionGapAccountingTransition,
@@ -65,7 +69,7 @@ import type {
 	PositionGapVenueConditionV1,
 } from "../planner/position-gap-v3/model";
 import { netTargetBook } from "../planner/position-gap-v3/netting";
-import type { OrderLedger } from "@/features/trading";
+import type { NonExecutionProof, OrderLedger } from "@/features/trading";
 import type { WalletActivitySource } from "@/features/wallet-watch";
 import { EVENT_NAMES, logEvent } from "@/shared/observability";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
@@ -1556,11 +1560,14 @@ export function startPositionGapActor(
 			} catch (error) {
 				const detail = error instanceof Error ? error.message : String(error);
 				// No venue call has occurred; releasing this reservation is exact.
-				await deps.store.markKnownRejected(buy.id, detail);
-				await deps.ledger.markError({
-					client_order_id: prepared.clientOrderId,
-					error: detail,
-				});
+				// A resumed action is reserved or ledgered, never submitting, and
+				// placeBuy runs only after this iteration's markSubmitting.
+				await retireBuyAction(
+					deps,
+					{ id: buy.id, clientOrderId: prepared.clientOrderId },
+					detail,
+					preDispatchProof("pending_insert_failed"),
+				);
 				await tenantLedger.recordDecision({
 					...decisionBase,
 					reason: "pending_insert_failed",
@@ -1583,11 +1590,13 @@ export function startPositionGapActor(
 				!(await assignmentStillCurrent("placement_dispatch", persisted.runId))
 			) {
 				const detail = "assignment retired before venue dispatch";
-				await deps.store.markKnownRejected(buy.id, detail);
-				await deps.ledger.markError({
-					client_order_id: prepared.clientOrderId,
-					error: detail,
-				});
+				// placeBuy for this action has not run: it follows this check.
+				await retireBuyAction(
+					deps,
+					{ id: buy.id, clientOrderId: prepared.clientOrderId },
+					detail,
+					preDispatchProof("assignment_retired"),
+				);
 				await tenantLedger.recordDecision({
 					...decisionBase,
 					reason: "assignment_retired",
@@ -1655,11 +1664,15 @@ export function startPositionGapActor(
 			} catch (error) {
 				const detail = error instanceof Error ? error.message : String(error);
 				if (knownNoOrder(error)) {
-					await deps.store.markKnownRejected(buy.id, detail);
-					await deps.ledger.markError({
-						client_order_id: prepared.clientOrderId,
-						error: detail,
-					});
+					await retireBuyAction(
+						deps,
+						{ id: buy.id, clientOrderId: prepared.clientOrderId },
+						detail,
+						placementFailureNonExecutionProof(
+							error,
+							new Date(now()).toISOString(),
+						),
+					);
 					await tenantLedger.recordDecision({
 						...decisionBase,
 						reason: "placement_failed",
@@ -1794,6 +1807,14 @@ export function startPositionGapActor(
 		}
 	}
 
+	function preDispatchProof(reason: string): NonExecutionProof {
+		return {
+			source: "pre_dispatch_retirement",
+			reason,
+			observed_at: new Date(now()).toISOString(),
+		};
+	}
+
 	async function cancelAll(
 		reason: "disabled" | "invalid_budget_group" | "stale_snapshot",
 	): Promise<void> {
@@ -1804,11 +1825,14 @@ export function startPositionGapActor(
 				!action.orderId &&
 				(action.status === "reserved" || action.status === "ledgered")
 			) {
-				await deps.store.markKnownRejected(action.id, `runtime_${reason}`);
-				await deps.ledger.markError({
-					client_order_id: action.clientOrderId,
-					error: `runtime_${reason}`,
-				});
+				// Never submitted: placeBuy follows a durable markSubmitting, and
+				// cancelAll runs inside the same serialized drain as placement.
+				await retireBuyAction(
+					deps,
+					action,
+					`runtime_${reason}`,
+					preDispatchProof(`runtime_${reason}`),
+				);
 			}
 			if (
 				!action.orderId &&

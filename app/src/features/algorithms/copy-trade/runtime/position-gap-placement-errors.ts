@@ -3,6 +3,9 @@
 
 import { POLY_CLOB_ERROR_CODES } from "@cogni/poly-market-provider/adapters/polymarket";
 
+import type { NonExecutionProof, OrderLedger } from "@/features/trading";
+import type { PositionGapRuntimeStore } from "./position-gap-runtime-store";
+
 const CLOB_ERROR_CODES = new Set<string>(Object.values(POLY_CLOB_ERROR_CODES));
 
 export type RecoverableHardClobRejectionCode =
@@ -96,4 +99,73 @@ export function recoverableHardClobRejectionCode(
 		return "insufficient_allowance";
 	}
 	return null;
+}
+
+/**
+ * Proof that a failed `placeBuy` never executed, or null when its outcome is
+ * not proven. Same rule as quote-session's placement catch:
+ * - the injected trade executor throws `not_authorized` only before venue
+ *   submission (authorize, preflight and dispatch-fence refusals; the paper and
+ *   CLOB fences sit immediately before their single order POST), so
+ *   `dispatch_fence` is a pre-dispatch retirement and every other reason an
+ *   executor authorize denial;
+ * - a structured CLOB `fok_no_match` or `taker_refused` is the venue's (or the
+ *   adapter's pre-dispatch) explicit no-fill.
+ * Every other rejection stays unproven: a `success:false` body can carry an
+ * order id, and transport errors are ambiguous.
+ */
+export function placementFailureNonExecutionProof(
+	error: unknown,
+	observedAt: string,
+): NonExecutionProof | null {
+	if (error instanceof Error && error.name === "PolyTradeExecutorError") {
+		const refusal = error as Error & { code?: unknown; reason?: unknown };
+		if (
+			refusal.code !== "not_authorized" ||
+			typeof refusal.reason !== "string" ||
+			refusal.reason.length === 0
+		)
+			return null;
+		return {
+			source:
+				refusal.reason === "dispatch_fence"
+					? "pre_dispatch_retirement"
+					: "executor_authorize_denied",
+			reason: refusal.reason,
+			observed_at: observedAt,
+		};
+	}
+	if (!isStructuredClobRejection(error)) return null;
+	const code = (error as { details: { error_code: string } }).details
+		.error_code;
+	return code === POLY_CLOB_ERROR_CODES.fokNoMatch ||
+		code === POLY_CLOB_ERROR_CODES.takerRefused
+		? {
+				source: "venue_explicit_rejection",
+				reason: code,
+				observed_at: observedAt,
+			}
+		: null;
+}
+
+/**
+ * Release a BUY action as known-rejected, then mark its ledger row errored.
+ * The row carries `proof` only when the action itself transitioned here: a
+ * row whose action had already moved on keeps today's unproven error.
+ */
+export async function retireBuyAction(
+	deps: {
+		store: Pick<PositionGapRuntimeStore, "markKnownRejected">;
+		ledger: Pick<OrderLedger, "markError">;
+	},
+	action: { id: string; clientOrderId: string },
+	detail: string,
+	proof: NonExecutionProof | null,
+): Promise<void> {
+	const retired = await deps.store.markKnownRejected(action.id, detail);
+	await deps.ledger.markError({
+		client_order_id: action.clientOrderId,
+		error: detail,
+		...(retired && proof ? { non_execution_proof: proof } : {}),
+	});
 }
