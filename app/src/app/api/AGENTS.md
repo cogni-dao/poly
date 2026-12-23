@@ -82,7 +82,7 @@ routes direct adapter, persistence or feature-policy ownership.
   - `/api/v1/poly/account/target-positions` [GET] - delegated, account-scoped saved target positions
   - `/api/v1/poly/research/target-positions` [GET] - owner-session saved target positions
   - `/api/v1/poly/account/market-deltas` [GET] - delegated, account-scoped saved market-delta rows and SQL aggregates (story.5031)
-  - `/api/v1/poly/account/maker-ledger-snapshot` [GET] - delegated, account-scoped saved live maker fills, resting open orders, Carve-out 1 outcomes, writer-guard, and telemetry snapshot (`task.1791071099`)
+  - `/api/v1/poly/account/maker-ledger-snapshot` [GET] - delegated, account-scoped saved maker fills (live by default, `mode=paper` on request), resting open orders, Carve-out 1 outcomes, writer-guard, and telemetry snapshot (`task.1791071099`)
   - `/api/v1/poly/wallet/market-deltas` [GET] - owner-session saved market-delta rows and SQL aggregates
   - `/api/v1/poly/account/maker-order-lifecycle` [GET] - delegated, account-scoped placed live orders of one algorithm per order from the saved ledger (bounded window, cursor; task.1791071199)
   - `/api/v1/poly/account/algorithm-failures` [GET] - delegated, account-scoped decision reasons of one algorithm in a window, classed failure/hold/acting from the family reason map, failures ranked first (bounded scan; task.1791071228)

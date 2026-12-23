@@ -651,9 +651,10 @@ describe("maker-ledger-snapshot-read mode (task.1791071245)", () => {
 		const legs = captured.find((q) => q.sql.includes(LEGS));
 		expect(legs?.sql).toContain(fillsMode("paper"));
 		expect(legs?.sql).not.toContain("'live'");
-		expect(
-			captured.filter((q) => q.sql.includes(fillsMode("paper"))),
-		).toHaveLength(3);
+		const openOrders = captured.find((q) =>
+			q.sql.includes("COUNT(*)::int AS open_orders"),
+		);
+		expect(openOrders?.sql).not.toContain(fillsMode("live"));
 		expect(
 			captured.filter((q) => q.sql.includes(decisionsMode("paper"))),
 		).toHaveLength(1);

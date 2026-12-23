@@ -8,7 +8,8 @@
  *   legs, maker-scoped unresolved open orders, Carve-out 1 `poly_market_outcomes`
  *   resolution fallback, writer-guard non-maker checks, and `poly_maker_quant_telemetry`.
  *   `mode` (`live` default, or `paper`) picks which ledger mode the fills, open orders,
- *   writer guard and condition stats are read from (task.1791071245).
+ *   writer guard and condition stats are read from (task.1791071245). The `telemetry`
+ *   row is keyed by account, environment and algorithm only, so it is the same in both modes.
  * Scope: Pure Zod metadata only. No DB, no env, no handler.
  * Links: story.5043, task.1791071099
  * @public
