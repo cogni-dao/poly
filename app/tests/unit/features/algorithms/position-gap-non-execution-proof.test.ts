@@ -3,8 +3,8 @@
 
 /**
  * Writer-side `non_execution_proof` at position-gap `markError` sites that
- * provably never reached the venue (pending insert failed, assignment retired
- * before dispatch, a known no-order placement refusal, runtime teardown of a
+ * provably never reached the venue (pending insert failed,
+ * a known no-order placement refusal, runtime teardown of a
  * reserved or ledgered action). Every other failure keeps today's unproven error.
  */
 
@@ -104,7 +104,7 @@ describe("placementFailureNonExecutionProof (site: knownNoOrder placement failur
 	});
 });
 
-describe("retireBuyAction (sites: pending insert failed, assignment retired, knownNoOrder, runtime teardown)", () => {
+describe("retireBuyAction (sites: pending insert failed, knownNoOrder, runtime teardown)", () => {
 	const proof = {
 		source: "pre_dispatch_retirement" as const,
 		reason: "assignment_retired",

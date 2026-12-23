@@ -1591,14 +1591,15 @@ export function startPositionGapActor(
 				!(await assignmentStillCurrent("placement_dispatch", persisted.runId))
 			) {
 				const detail = "assignment retired before venue dispatch";
-				// placeBuy for this action has not run: it follows this check.
-				await retireBuyAction(
-					deps,
-					{ id: buy.id, clientOrderId: prepared.clientOrderId },
-					detail,
-					preDispatchProof("assignment_retired"),
-					true,
-				);
+				// bug.5322: no non_execution_proof here. This check runs after
+				// markSubmitting, which does not report whether this process won the
+				// ledgered -> submitting transition, so another process's dispatch of
+				// the same action cannot be ruled out.
+				await deps.store.markKnownRejected(buy.id, detail);
+				await deps.ledger.markError({
+					client_order_id: prepared.clientOrderId,
+					error: detail,
+				});
 				await tenantLedger.recordDecision({
 					...decisionBase,
 					reason: "assignment_retired",
