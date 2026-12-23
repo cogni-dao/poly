@@ -129,6 +129,8 @@ function harness(options: {
 	};
 	/** bug.5291: tokens whose dispatch-fence refusal the control runtime tagged as a stale read. */
 	staleFenceTokens?: readonly string[];
+	/** The paper sidecar refuses the maker admission for this token (bug.5320). */
+	makerRefused?: (token: string) => boolean;
 	placeFailureToken?: string;
 	/** Venue answer for a light-leg take (`market_fok`): a receipt or a thrown error. */
 	takeResult?: (intent: OrderIntent) => Partial<OrderReceipt> | Error;
@@ -228,6 +230,7 @@ function harness(options: {
 	/** `mode_override` of every tenant ledger write, in call order. */
 	const writeModes: string[] = [];
 	const recordMakerCancelAckCalls: Array<Record<string, unknown>> = [];
+	const markErrorCalls: Array<Record<string, unknown>> = [];
 	const markCanceledCalls: Array<{
 		client_order_id: string;
 		reason: string;
@@ -321,6 +324,7 @@ function harness(options: {
 			log.push(`ack:${params.receipt.order_id}`);
 		},
 		markError: async (params: { client_order_id: string; error: string }) => {
+			markErrorCalls.push(params as Record<string, unknown>);
 			log.push(`error:${params.error}`);
 		},
 		updateStatus: async (params: {
@@ -379,6 +383,14 @@ function harness(options: {
 			options.beforeDispatch?.(token);
 			if (options.placeFailureToken === token)
 				throw new Error("network uncertainty");
+			if (options.makerRefused?.(token))
+				throw Object.assign(
+					new Error("paper sidecar place-order failed: 422"),
+					{
+						name: "PaperAdapterError",
+						details: { error_code: "paper_maker_admission_refused" },
+					},
+				);
 			if (fence && !fence()) {
 				const error = Object.assign(new Error("fenced"), {
 					name: "PolyTradeExecutorError",
@@ -492,6 +504,7 @@ function harness(options: {
 		sequence,
 		decisionWriter,
 		markCanceledCalls,
+		markErrorCalls,
 		updateStatusCalls,
 		recordMakerCancelAckCalls,
 		tick(ms: number) {
@@ -841,6 +854,51 @@ describe("quote session", () => {
 		await h.session.idle();
 		expect(h.intents).toHaveLength(2);
 		expect(h.session.state()).toBe("resting");
+	});
+
+	it("proves non-execution for a sidecar maker refusal and retries the first batch after the cooldown (bug.5320)", async () => {
+		let refusing = true;
+		const h = harness({
+			initialBatch: { allowsDispatch: () => true },
+			makerRefused: () => refusing,
+			decide: () =>
+				decision({
+					signature: "first",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				}),
+		});
+		await h.session.idle();
+		expect(h.intents).toHaveLength(0);
+		expect(h.session.state()).toBe("ready");
+		expect(h.session.firstBatchPending()).toBe(true);
+		expect(h.markErrorCalls).toHaveLength(2);
+		for (const call of h.markErrorCalls) {
+			expect(call).toMatchObject({
+				error: "paper_maker_admission_refused",
+				non_execution_proof: {
+					source: "venue_explicit_rejection",
+					reason: "paper_maker_admission_refused",
+				},
+			});
+		}
+		refusing = false;
+		h.tick(6_000);
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(h.intents).toHaveLength(2);
+		expect(h.session.state()).toBe("resting");
+	});
+
+	it("leaves an unknown-outcome place failure without a non-execution proof (bug.5320)", async () => {
+		const h = harness({
+			initialBatch: { allowsDispatch: () => true },
+			placeFailureToken: A,
+			decide: () => decision({ signature: "first", orders: [quote(A, 0.47)] }),
+		});
+		await h.session.idle();
+		expect(h.markErrorCalls).toHaveLength(1);
+		expect(h.markErrorCalls[0]).not.toHaveProperty("non_execution_proof");
+		expect(h.session.state()).toBe("blocked");
 	});
 
 	it("stops, as before, when only some legs are refused by a stale read (bug.5291)", async () => {

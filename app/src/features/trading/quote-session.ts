@@ -2358,7 +2358,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		nowMs: number,
 		timing: EvaluationTiming,
 		dispatchFence?: () => boolean,
-	): Promise<"unsent" | "fence_refused" | "accepted" | "uncertain"> {
+	): Promise<
+		"unsent" | "fence_refused" | "refused" | "accepted" | "uncertain"
+	> {
 		placing += 1;
 		try {
 			return await placeCounted(
@@ -2383,7 +2385,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		nowMs: number,
 		timing: EvaluationTiming,
 		dispatchFence?: () => boolean,
-	): Promise<"unsent" | "fence_refused" | "accepted" | "uncertain"> {
+	): Promise<
+		"unsent" | "fence_refused" | "refused" | "accepted" | "uncertain"
+	> {
 		orderRevision += 1;
 		const fillId = `${deps.sessionId}:${order.tokenId}:${order.level}:${orderRevision}`;
 		const clientOrderId = clientOrderIdFor(
@@ -2484,6 +2488,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				error.reason.length > 0
 					? error.reason
 					: null;
+			// bug.5320: the paper sidecar refused the maker admission (422) before
+			// any order existed. A venue's explicit refusal is a known no-execution.
+			const venueRefused = code === "paper_maker_admission_refused";
 			await ledger.markError({
 				client_order_id: clientOrderId,
 				error: code,
@@ -2498,7 +2505,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 								observed_at: new Date(deps.now()).toISOString(),
 							},
 						}
-					: {}),
+					: venueRefused
+						? {
+								non_execution_proof: {
+									source: "venue_explicit_rejection" as const,
+									reason: code,
+									observed_at: new Date(deps.now()).toISOString(),
+								},
+							}
+						: {}),
 			});
 			log.warn(
 				{
@@ -2520,6 +2535,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				(error as { fenceCause?: unknown }).fenceCause === "control_stale"
 			)
 				return "fence_refused";
+			// Nothing was placed and the per-side cooldown holds the retry.
+			if (venueRefused) return "refused";
 			return refusalReason ? "unsent" : "uncertain";
 		}
 		// The order rests once the venue acknowledges it; the ledger receipt
@@ -3460,7 +3477,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			} else if (
 				placed.every(
 					(result) =>
-						result.status === "fulfilled" && result.value === "fence_refused",
+						result.status === "fulfilled" &&
+						(result.value === "fence_refused" || result.value === "refused"),
 				)
 			) {
 				// bug.5291: every leg was refused by a stale control read and nothing
