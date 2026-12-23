@@ -20,6 +20,7 @@ import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import {
+	MAX_NOT_FOUND_BATCH_ORDERS,
 	MAX_NOT_FOUND_BATCH_READS_PER_TICK,
 	MAX_NOT_FOUND_MARKET_READS_PER_TICK,
 	MAX_NOT_FOUND_RESOLUTIONS_PER_TICK,
@@ -1224,11 +1225,12 @@ describe("order reconciler: settled-cancel-ack rows resolve from one batched tra
 
 	it("a failed batch read falls back to the single-order read; nothing resolves from the failure itself", async () => {
 		const h = harness([ackRow("a"), ackRow("b")]);
-		batchOf(h, async () => {
+		const batch = batchOf(h, async () => {
 			throw new Error("page cap");
 		});
 		await runReconcileOnce(h.deps);
 		expect(h.getOrderTradesForTenant).toHaveBeenCalledTimes(2);
+		expect(batch).toHaveBeenCalledTimes(1);
 		// Single reads answer zero for the harness default order id only: identity mismatch keeps both.
 		expect(h.updateStatus).not.toHaveBeenCalled();
 	});
@@ -1285,6 +1287,31 @@ describe("order reconciler: settled-cancel-ack rows resolve from one batched tra
 		expect(JSON.stringify(h.leaf.info.mock.calls)).toContain(
 			"budget_exhausted",
 		);
+	});
+
+	it("an order with no usable placement time makes the whole read unbounded (no afterSec)", async () => {
+		const bad = ackRow("bad");
+		bad.created_at = new Date(Number.NaN);
+		const h = harness([ackRow("a"), bad]);
+		const batch = batchOf(h, allZero);
+		await runReconcileOnce(h.deps);
+		expect(batch).toHaveBeenCalledTimes(1);
+		expect(batch.mock.calls[0]?.[2]).toEqual({ market: COND });
+	});
+
+	it("names at most MAX_NOT_FOUND_BATCH_ORDERS orders per read; the rest fall back to the single read", async () => {
+		const n = MAX_NOT_FOUND_BATCH_ORDERS + 5;
+		const h = harness(
+			Array.from({ length: n }, (_, i) => ackRow(String(i).padStart(4, "0"))),
+		);
+		const batch = batchOf(h, allZero);
+		await runReconcileOnce(h.deps);
+		expect(batch).toHaveBeenCalledTimes(1);
+		expect(batch.mock.calls[0]?.[1]).toHaveLength(MAX_NOT_FOUND_BATCH_ORDERS);
+		// The 5 beyond the cap fall back to single reads; the harness single read answers a
+		// different order id, so they stay reserved (never resolved from the batch's silence).
+		expect(h.getOrderTradesForTenant).toHaveBeenCalledTimes(5);
+		expect(h.updateStatus).toHaveBeenCalledTimes(MAX_NOT_FOUND_BATCH_ORDERS);
 	});
 
 	it("without the batch dep the single-order read still serves settled-ack rows", async () => {

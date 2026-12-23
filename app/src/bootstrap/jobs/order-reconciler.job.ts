@@ -472,7 +472,16 @@ export async function runReconcileOnce(
 			if (batchReadBudget <= 0) return "budget_exhausted";
 			batchReadBudget--;
 			const orderIds = new Set<string>([orderId]);
-			let earliestMs = row.created_at.getTime();
+			// An order with no usable placement time reads the whole history (no afterSec): a
+			// window that starts after its placement could miss its trades.
+			let earliestMs = Number.POSITIVE_INFINITY;
+			let unbounded = false;
+			const consider = (placedMs: number) => {
+				if (Number.isFinite(placedMs))
+					earliestMs = Math.min(earliestMs, placedMs);
+				else unbounded = true;
+			};
+			consider(row.created_at.getTime());
 			for (const other of rows) {
 				if (orderIds.size >= MAX_NOT_FOUND_BATCH_ORDERS) break;
 				if (
@@ -483,16 +492,15 @@ export async function runReconcileOnce(
 					!hasSettledMakerCancelAck(other, other.order_id, nowMs)
 				)
 					continue;
+				if (orderIds.has(other.order_id)) continue;
 				orderIds.add(other.order_id);
-				const otherMs = other.created_at.getTime();
-				if (Number.isFinite(otherMs) && !(otherMs >= earliestMs))
-					earliestMs = otherMs;
+				consider(other.created_at.getTime());
 			}
 			read =
 				// biome-ignore lint/style/noNonNullAssertion: checked by the caller
 				deps.getOrdersTradesForTenant!(row.billing_account_id, [...orderIds], {
 					market: conditionId,
-					...(Number.isFinite(earliestMs)
+					...(!unbounded && Number.isFinite(earliestMs)
 						? {
 								afterSec: Math.floor(earliestMs / 1000) - TRADE_READ_SLACK_SEC,
 							}
