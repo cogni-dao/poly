@@ -12,11 +12,15 @@
  * @internal
  */
 
-import type { OrderTradeFills } from "@cogni/poly-market-provider";
+import type {
+	BatchOrderTradeFillsResult,
+	OrderTradeFills,
+} from "@cogni/poly-market-provider";
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import {
+	MAX_NOT_FOUND_BATCH_READS_PER_TICK,
 	MAX_NOT_FOUND_MARKET_READS_PER_TICK,
 	MAX_NOT_FOUND_RESOLUTIONS_PER_TICK,
 	type OrderReconcilerDeps,
@@ -324,7 +328,11 @@ describe("order reconciler: not_found on a closed market (bug.5135)", () => {
 		const partial = row({
 			mode: "paper",
 			executed_shares: 2,
-			attributes: { size_usdc: 4.95, filled_size_usdc: 1.98, condition_id: COND },
+			attributes: {
+				size_usdc: 4.95,
+				filled_size_usdc: 1.98,
+				condition_id: COND,
+			},
 		});
 		const h = harness([partial], { closed: false });
 		h.getOrderForTenant.mockImplementation(async () => ({
@@ -375,7 +383,10 @@ describe("order reconciler: not_found on a closed market (bug.5135)", () => {
 		const h = harness([row()], { closed: false });
 		h.getOrderForTenant.mockImplementation(async () => ({
 			status: "not_found" as const,
-			simulatorLost: { issuedBoot: "0123456789ab", currentBoot: "ba9876543210" },
+			simulatorLost: {
+				issuedBoot: "0123456789ab",
+				currentBoot: "ba9876543210",
+			},
 		}));
 		await runReconcileOnce(h.deps);
 		expect(h.updateStatus).not.toHaveBeenCalled();
@@ -1049,5 +1060,239 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 		await runReconcileOnce(hFresh.deps);
 		expect(hFresh.readMarketClosed).toHaveBeenCalledWith(COND);
 		expect(hFresh.updateStatus).not.toHaveBeenCalled();
+	});
+});
+
+describe("order reconciler: settled-cancel-ack rows resolve from one batched trade read per account+market (task.1791071252)", () => {
+	const cond = (n: number) => `0x${n.toString(16).padStart(64, "0")}`;
+	const ackRow = (
+		id: string,
+		over: {
+			acct?: string;
+			condition?: string;
+			createdAt?: string;
+			ageMs?: number;
+		} = {},
+	) => {
+		const acct = over.acct ?? "acct-1";
+		const ackAt = new Date(NOW.getTime() - (over.ageMs ?? 45_000));
+		return row({
+			client_order_id: `coid-${id}`,
+			order_id: `0x${id}`,
+			billing_account_id: acct,
+			status: "canceled",
+			created_at: new Date(over.createdAt ?? "2026-12-12T22:00:00Z"),
+			updated_at: ackAt,
+			attributes: {
+				size_usdc: 4.95,
+				condition_id: over.condition ?? COND,
+				maker_cancel_ack: {
+					source: "venue_cancel_ack",
+					billing_account_id: acct,
+					mode: "live",
+					order_id: `0x${id}`,
+					observed_at: ackAt.toISOString(),
+				},
+			},
+		});
+	};
+	const zero = (orderId: string): BatchOrderTradeFillsResult => ({
+		status: "ok",
+		fills: fills({ orderId }),
+	});
+	const batchOf = (
+		h: ReturnType<typeof harness>,
+		impl: (
+			acct: string,
+			ids: readonly string[],
+		) => Promise<ReadonlyMap<string, BatchOrderTradeFillsResult>>,
+	) => {
+		const batch = vi.fn(
+			async (acct: string, ids: readonly string[], _q: unknown) =>
+				impl(acct, ids),
+		);
+		(
+			h.deps as unknown as { getOrdersTradesForTenant: typeof batch }
+		).getOrdersTradesForTenant = batch;
+		return batch;
+	};
+	const allZero = async (_a: string, ids: readonly string[]) =>
+		new Map(ids.map((id) => [id, zero(id)] as const));
+	const written = (h: ReturnType<typeof harness>) =>
+		h.updateStatus.mock.calls.map(([i]) => i.client_order_id).sort();
+
+	it("one read names every settled-ack order of the account on the market, from the earliest placement; each resolves canceled with zero-trade evidence", async () => {
+		const h = harness(
+			[
+				ackRow("a", { createdAt: "2026-12-12T22:00:00Z" }),
+				ackRow("b", { createdAt: "2026-12-12T20:00:00Z" }),
+				ackRow("c", { createdAt: "2026-12-12T23:00:00Z" }),
+				ackRow("fresh", { ageMs: 5_000 }), // not settled: never named
+				ackRow("other-market", { condition: cond(2) }),
+				ackRow("other-acct", { acct: "acct-2" }),
+			],
+			{ closed: false },
+		);
+		const batch = batchOf(h, allZero);
+		await runReconcileOnce(h.deps);
+		const calls = batch.mock.calls.map(([a, ids, q]) => [
+			a,
+			[...ids].sort(),
+			q,
+		]);
+		expect(calls).toHaveLength(3);
+		expect(calls).toContainEqual([
+			"acct-1",
+			["0xa", "0xb", "0xc"],
+			{
+				market: COND,
+				afterSec: Math.floor(Date.parse("2026-12-12T20:00:00Z") / 1000) - 300,
+			},
+		]);
+		expect(h.getOrderTradesForTenant).not.toHaveBeenCalled();
+		expect(h.readMarketClosed).toHaveBeenCalledWith(COND); // the unsettled row only
+		expect(written(h)).toEqual([
+			"coid-a",
+			"coid-b",
+			"coid-c",
+			"coid-other-acct",
+			"coid-other-market",
+		]);
+		expect(h.updateStatus).toHaveBeenCalledWith({
+			client_order_id: "coid-b",
+			order_id: "0xb",
+			status: "canceled",
+			filled_size_usdc: 0,
+			reason: "not_found_cancel_ack_settled",
+			final_order_observation: tradeHistoryZeroObservation(
+				"0xb",
+				NOW.toISOString(),
+			),
+		});
+	});
+
+	it("a backlog on one market clears in one tick with one venue read, not one read per order", async () => {
+		const h = harness(
+			Array.from({ length: 60 }, (_, i) => ackRow(String(i).padStart(3, "0"))),
+		);
+		const batch = batchOf(h, allZero);
+		await runReconcileOnce(h.deps);
+		expect(batch).toHaveBeenCalledTimes(1);
+		expect(h.updateStatus).toHaveBeenCalledTimes(60);
+		expect(MAX_NOT_FOUND_RESOLUTIONS_PER_TICK).toBeLessThan(60);
+	});
+
+	it("an order with attributed trades resolves filled; the others in the read still resolve canceled", async () => {
+		const h = harness([ackRow("a"), ackRow("b")]);
+		batchOf(h, async (_a, ids) => {
+			const m = new Map<string, BatchOrderTradeFillsResult>();
+			for (const id of ids)
+				m.set(
+					id,
+					id === "0xa"
+						? {
+								status: "ok",
+								fills: fills({
+									orderId: id,
+									filledShares: 3,
+									filledUsdc: 1.5,
+									fillPrice: 0.5,
+									tradeIds: ["t1"],
+								}),
+							}
+						: zero(id),
+				);
+			return m;
+		});
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				client_order_id: "coid-a",
+				status: "filled",
+				filled_size_usdc: 1.5,
+				total_shares: 3,
+				realized_fill_source: "clob_associated_trades",
+			}),
+		);
+		expect(h.updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				client_order_id: "coid-b",
+				status: "canceled",
+			}),
+		);
+	});
+
+	it("a failed batch read falls back to the single-order read; nothing resolves from the failure itself", async () => {
+		const h = harness([ackRow("a"), ackRow("b")]);
+		batchOf(h, async () => {
+			throw new Error("page cap");
+		});
+		await runReconcileOnce(h.deps);
+		expect(h.getOrderTradesForTenant).toHaveBeenCalledTimes(2);
+		// Single reads answer zero for the harness default order id only: identity mismatch keeps both.
+		expect(h.updateStatus).not.toHaveBeenCalled();
+	});
+
+	it("a failed batch read then an unreadable single read keeps every reservation", async () => {
+		const h = harness([ackRow("a")], {
+			trades: async () => {
+				throw new Error("unreadable");
+			},
+		});
+		batchOf(h, async () => {
+			throw new Error("incomplete");
+		});
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus).not.toHaveBeenCalled();
+		expect(JSON.stringify(h.leaf.info.mock.calls)).toContain(
+			"trades_unreadable",
+		);
+	});
+
+	it("an unattributable or missing order in the batch is never a zero; it falls back and stays reserved when unreadable", async () => {
+		const h = harness([ackRow("a"), ackRow("b"), ackRow("c")], {
+			trades: async () => {
+				throw new Error("unattributable");
+			},
+		});
+		batchOf(h, async (_a, ids) => {
+			const m = new Map<string, BatchOrderTradeFillsResult>();
+			for (const id of ids) {
+				if (id === "0xa") m.set(id, { status: "unattributable", orderId: id });
+				else if (id === "0xb") m.set(id, zero("0xother")); // identity mismatch
+				// 0xc absent from the map
+			}
+			return m;
+		});
+		await runReconcileOnce(h.deps);
+		expect(h.updateStatus).not.toHaveBeenCalled();
+		expect(h.getOrderTradesForTenant).toHaveBeenCalledTimes(3);
+	});
+
+	it("bounds batched reads per tick; rows beyond it keep their reservation and say budget_exhausted", async () => {
+		const n = MAX_NOT_FOUND_BATCH_READS_PER_TICK + 1;
+		const h = harness(
+			Array.from({ length: n }, (_, i) =>
+				ackRow(String(i).padStart(3, "0"), { condition: cond(i + 1) }),
+			),
+		);
+		const batch = batchOf(h, allZero);
+		await runReconcileOnce(h.deps);
+		expect(batch).toHaveBeenCalledTimes(MAX_NOT_FOUND_BATCH_READS_PER_TICK);
+		expect(h.updateStatus).toHaveBeenCalledTimes(
+			MAX_NOT_FOUND_BATCH_READS_PER_TICK,
+		);
+		expect(JSON.stringify(h.leaf.info.mock.calls)).toContain(
+			"budget_exhausted",
+		);
+	});
+
+	it("without the batch dep the single-order read still serves settled-ack rows", async () => {
+		const h = harness([ackRow("a")], {
+			trades: async () => fills({ orderId: "0xa" }),
+		});
+		await runReconcileOnce(h.deps);
+		expect(h.getOrderTradesForTenant).toHaveBeenCalledTimes(1);
+		expect(written(h)).toEqual(["coid-a"]);
 	});
 });

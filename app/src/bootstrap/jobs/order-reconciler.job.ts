@@ -37,7 +37,9 @@
  *     the reservation. Paper rows have no CLOB trade history: the paper
  *     sidecar's own order read answering not_found resolves them at their saved
  *     paper fill (`paper_order_receipt`). Bounded per tick
- *     (MAX_NOT_FOUND_RESOLUTIONS_PER_TICK for trade/paper resolutions,
+ *     (MAX_NOT_FOUND_RESOLUTIONS_PER_TICK for single-order/paper resolutions,
+ *     MAX_NOT_FOUND_BATCH_READS_PER_TICK for batched reads of settled-cancel-ack rows: one
+ *     account+market pagination pass answers every such order in the list (task.1791071252),
  *     MAX_NOT_FOUND_MARKET_READS_PER_TICK for distinct market-state reads).
  *   - FAIR_RECOVERY — every attempted row rotates through a timestamp-only
  *     scheduling write, including no-ID, not_found and exception outcomes.
@@ -63,6 +65,7 @@
 // TODO(task.0329): redemption-sync will add `getOperatorPositions` back.
 import { randomUUID } from "node:crypto";
 import type {
+	BatchOrderTradeFillsResult,
 	GetOrderResult,
 	LoggerPort,
 	MetricsPort,
@@ -136,6 +139,16 @@ export const MAX_NOT_FOUND_MARKET_READS_PER_TICK = 100;
  * is picked up when it ends.
  */
 export const ACCOUNT_UNAVAILABLE_EXCLUDE_MS = 5 * 60_000;
+/**
+ * task.1791071252 — at most this many batched trade-history reads per tick for settled
+ * maker-cancel-ack rows. One read pages one account's market once and answers every such order
+ * of that account on that market, so a backlog costs one read per (account, market) and not
+ * one read per order. Single-order reads (closed-market rows, batch fallback) keep
+ * MAX_NOT_FOUND_RESOLUTIONS_PER_TICK.
+ */
+export const MAX_NOT_FOUND_BATCH_READS_PER_TICK = 20;
+/** Orders one batched read names; the rest wait for the next tick. */
+export const MAX_NOT_FOUND_BATCH_ORDERS = 200;
 /** Trades are read from before the ledger row's insert, to absorb clock skew. */
 const TRADE_READ_SLACK_SEC = 300;
 /** Attribution on the releasing write; the night read sums released USD by it. */
@@ -225,6 +238,17 @@ export interface OrderReconcilerDeps {
 		order_id: string,
 		query: OrderTradeFillsQuery,
 	) => Promise<OrderTradeFills>;
+	/**
+	 * task.1791071252 — the same exhaustive read for several live orders of one account on one
+	 * market in a single pagination pass (`getOrdersFillsFromTrades`, bug.5162). Used only for
+	 * canceled rows with a settled `maker_cancel_ack`. Throws when the read is incomplete; a
+	 * per-order `unattributable` result is never a zero. Absent → the single-order read is used.
+	 */
+	getOrdersTradesForTenant?: (
+		billing_account_id: string,
+		order_ids: readonly string[],
+		query: OrderTradeFillsQuery,
+	) => Promise<ReadonlyMap<string, BatchOrderTradeFillsResult>>;
 	logger: LoggerPort;
 	metrics: MetricsPort;
 	/**
@@ -423,6 +447,64 @@ export async function runReconcileOnce(
 	const marketClosedByCondition = new Map<string, Promise<boolean | null>>();
 	let notFoundBudget = MAX_NOT_FOUND_RESOLUTIONS_PER_TICK;
 	let marketReadBudget = MAX_NOT_FOUND_MARKET_READS_PER_TICK;
+	let batchReadBudget = MAX_NOT_FOUND_BATCH_READS_PER_TICK;
+	// One batched trade-history read per (account, market) per tick; null = the read failed.
+	const settledCancelBatches = new Map<
+		string,
+		Promise<ReadonlyMap<string, BatchOrderTradeFillsResult> | null>
+	>();
+	/**
+	 * Exact-order trade history for a settled-cancel-ack row from the tick's one batched read
+	 * of its account+market. The batch names every such order in this tick's list, and its
+	 * `afterSec` is the earliest of their placements (a wider window only reads more trades;
+	 * attribution stays by exact order id). null means the batch could not answer for this
+	 * order (failed, incomplete, unattributable): the caller falls back to the single read.
+	 */
+	async function readSettledCancelBatch(
+		row: LedgerRow,
+		orderId: string,
+		conditionId: string,
+		nowMs: number,
+	): Promise<OrderTradeFills | "budget_exhausted" | null> {
+		const key = `${row.billing_account_id}:${conditionId}`;
+		let read = settledCancelBatches.get(key);
+		if (!read) {
+			if (batchReadBudget <= 0) return "budget_exhausted";
+			batchReadBudget--;
+			const orderIds = new Set<string>([orderId]);
+			let earliestMs = row.created_at.getTime();
+			for (const other of rows) {
+				if (orderIds.size >= MAX_NOT_FOUND_BATCH_ORDERS) break;
+				if (
+					other.mode !== "live" ||
+					!other.order_id ||
+					other.billing_account_id !== row.billing_account_id ||
+					rowConditionId(other) !== conditionId ||
+					!hasSettledMakerCancelAck(other, other.order_id, nowMs)
+				)
+					continue;
+				orderIds.add(other.order_id);
+				const otherMs = other.created_at.getTime();
+				if (Number.isFinite(otherMs) && !(otherMs >= earliestMs))
+					earliestMs = otherMs;
+			}
+			read =
+				// biome-ignore lint/style/noNonNullAssertion: checked by the caller
+				deps.getOrdersTradesForTenant!(row.billing_account_id, [...orderIds], {
+					market: conditionId,
+					...(Number.isFinite(earliestMs)
+						? {
+								afterSec: Math.floor(earliestMs / 1000) - TRADE_READ_SLACK_SEC,
+							}
+						: {}),
+				}).catch(() => null);
+			settledCancelBatches.set(key, read);
+		}
+		const result = (await read)?.get(orderId);
+		return result?.status === "ok" && result.fills.orderId === orderId
+			? result.fills
+			: null;
+	}
 	/**
 	 * poly-order-lifecycle rule 3: resolve a not_found order only on a market
 	 * that can no longer match it (or on a live canceled row carrying a settled
@@ -483,31 +565,46 @@ export async function runReconcileOnce(
 			if (closed === null) return "market_unreadable";
 			if (!closed) return "market_open";
 		}
-		// Only a trade-history / paper resolution spends the resolution budget.
-		if (notFoundBudget <= 0) return "budget_exhausted";
-		notFoundBudget--;
+		// task.1791071252: a settled-cancel-ack row is answered from the tick's one batched read
+		// of its account+market when the dep exists; null falls back to the single read below.
+		const batched =
+			!paper && settledCancelAck && deps.getOrdersTradesForTenant
+				? await readSettledCancelBatch(row, orderId, conditionId, nowMs)
+				: null;
+		if (batched === "budget_exhausted") return "budget_exhausted";
+		// A single-order / paper resolution spends the resolution budget; a batched one spent
+		// the batch budget when its read was issued.
+		if (!batched) {
+			if (notFoundBudget <= 0) return "budget_exhausted";
+			notFoundBudget--;
+		}
 		if (paper) return resolvePaperNotFound(row, orderId, conditionId);
 		const createdAtMs = row.created_at.getTime();
 		let fills: OrderTradeFills;
-		try {
-			// biome-ignore lint/style/noNonNullAssertion: checked above for live rows
-			fills = await deps.getOrderTradesForTenant!(
-				row.billing_account_id,
-				orderId,
-				{
-					// Whole market, never one token: attribution is by order id only.
-					market: conditionId,
-					...(Number.isFinite(createdAtMs)
-						? {
-								afterSec: Math.floor(createdAtMs / 1000) - TRADE_READ_SLACK_SEC,
-							}
-						: {}),
-				},
-			);
-			if (fills.orderId !== orderId)
-				throw new Error("order_trades_identity_mismatch");
-		} catch {
-			return "trades_unreadable";
+		if (batched) {
+			fills = batched;
+		} else {
+			try {
+				// biome-ignore lint/style/noNonNullAssertion: checked above for live rows
+				fills = await deps.getOrderTradesForTenant!(
+					row.billing_account_id,
+					orderId,
+					{
+						// Whole market, never one token: attribution is by order id only.
+						market: conditionId,
+						...(Number.isFinite(createdAtMs)
+							? {
+									afterSec:
+										Math.floor(createdAtMs / 1000) - TRADE_READ_SLACK_SEC,
+								}
+							: {}),
+					},
+				);
+				if (fills.orderId !== orderId)
+					throw new Error("order_trades_identity_mismatch");
+			} catch {
+				return "trades_unreadable";
+			}
 		}
 		const reservedBefore = ledgerCountedIntentUsdc(row);
 		const observedAt = new Date(nowMs).toISOString();

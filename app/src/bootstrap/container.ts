@@ -1333,6 +1333,20 @@ function createContainer(): Container {
 								throw new Error("order_trades_unavailable");
 							return executor.getOrderFillsFromTrades(orderId, query);
 						},
+						getOrdersTradesForTenant: async (
+							billingAccountId,
+							orderIds,
+							query,
+						) => {
+							const executor =
+								await executorFactory.getPolyTradeExecutorForVenue(
+									billingAccountId,
+									"live",
+								);
+							if (!executor.getOrdersFillsFromTrades)
+								throw new Error("order_trades_unavailable");
+							return executor.getOrdersFillsFromTrades(orderIds, query);
+						},
 						logger: mirrorLogger,
 						metrics: noopMetrics,
 						notFoundGraceMs: env.POLY_CLOB_NOT_FOUND_GRACE_MS,
