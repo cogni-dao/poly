@@ -106,6 +106,7 @@
  */
 
 import {
+	BELOW_MARKET_MIN_CODE,
 	type CancelOrderOutcome,
 	clientOrderIdFor,
 	type GetOrderResult,
@@ -132,6 +133,7 @@ import {
 	type LedgerCancelReason,
 	type LedgerMode,
 	type MarketExposureRow,
+	type NonExecutionProof,
 	type OrderLedger,
 	type OrderLedgerAlgorithmInputSnapshot,
 	type OrderLedgerAlgorithmLineage,
@@ -576,6 +578,84 @@ function errorCode(error: unknown): string {
 		if (typeof name === "string" && name.length > 0) return name;
 	}
 	return "unknown";
+}
+
+/**
+ * The injected executor emits not_authorized only before submission.
+ * Adapter/network errors remain uncertain even if their label looks similar.
+ */
+function executorRefusalReason(error: unknown): string | null {
+	return error instanceof Error &&
+		error.name === "PolyTradeExecutorError" &&
+		"code" in error &&
+		error.code === "not_authorized" &&
+		"reason" in error &&
+		typeof error.reason === "string" &&
+		error.reason.length > 0
+		? error.reason
+		: null;
+}
+
+/**
+ * Affirmative no-order evidence for a failed post-only placement, or null while
+ * the outcome stays ambiguous (adapter/network errors never prove anything):
+ *  - the injected executor's `not_authorized` is thrown only before submission;
+ *  - the adapter's below-floor refusal is thrown before the order is signed or
+ *    sent (`BELOW_MARKET_MIN`);
+ *  - a post-only cross refusal the venue answered with a 4xx (or a
+ *    `ClobRejectionError`) is an explicit rejection. A 5xx or a missing status
+ *    could be a transport failure after the order was accepted, so it is not.
+ */
+export function placementNoOrderProof(
+	error: unknown,
+	code: string,
+	observedAt: string,
+): NonExecutionProof | null {
+	if (!(error instanceof Error)) return null;
+	const record = error as Error & {
+		code?: unknown;
+		details?: { http_status?: unknown };
+	};
+	const refusalReason = executorRefusalReason(error);
+	if (refusalReason) {
+		return {
+			source:
+				refusalReason === "dispatch_fence"
+					? "pre_dispatch_retirement"
+					: "executor_authorize_denied",
+			reason: refusalReason,
+			observed_at: observedAt,
+		};
+	}
+	if (record.code === BELOW_MARKET_MIN_CODE) {
+		return {
+			source: "pre_dispatch_retirement",
+			reason: "intent_below_market_floor",
+			observed_at: observedAt,
+		};
+	}
+	// bug.5320: the paper sidecar refused the maker admission (422) before any
+	// order existed. A venue's explicit refusal is a known no-execution.
+	if (code === "paper_maker_admission_refused") {
+		return {
+			source: "venue_explicit_rejection",
+			reason: code,
+			observed_at: observedAt,
+		};
+	}
+	const status = record.details?.http_status;
+	if (
+		code === "taker_refused" &&
+		(error.name === "ClobRejectionError" ||
+			(typeof status === "number" && status >= 400 && status < 500))
+	) {
+		return {
+			source: "venue_explicit_rejection",
+			reason: code,
+			observed_at: observedAt,
+		};
+	}
+	return null;
 }
 
 export function isFillAccountingPendingError(error: unknown): boolean {
@@ -2547,44 +2627,17 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				`${order.tokenId}:${order.level}`,
 				deps.now() + placeRetryMs,
 			);
-			// The injected executor emits not_authorized only before submission.
-			// Adapter/network errors remain uncertain even if their label looks similar.
-			const refusalReason =
-				error instanceof Error &&
-				error.name === "PolyTradeExecutorError" &&
-				"code" in error &&
-				error.code === "not_authorized" &&
-				"reason" in error &&
-				typeof error.reason === "string" &&
-				error.reason.length > 0
-					? error.reason
-					: null;
-			// bug.5320: the paper sidecar refused the maker admission (422) before
-			// any order existed. A venue's explicit refusal is a known no-execution.
+			const refusalReason = executorRefusalReason(error);
 			const venueRefused = code === "paper_maker_admission_refused";
+			const proof = placementNoOrderProof(
+				error,
+				code,
+				new Date(deps.now()).toISOString(),
+			);
 			await ledger.markError({
 				client_order_id: clientOrderId,
 				error: code,
-				...(refusalReason
-					? {
-							non_execution_proof: {
-								source:
-									refusalReason === "dispatch_fence"
-										? ("pre_dispatch_retirement" as const)
-										: ("executor_authorize_denied" as const),
-								reason: refusalReason,
-								observed_at: new Date(deps.now()).toISOString(),
-							},
-						}
-					: venueRefused
-						? {
-								non_execution_proof: {
-									source: "venue_explicit_rejection" as const,
-									reason: code,
-									observed_at: new Date(deps.now()).toISOString(),
-								},
-							}
-						: {}),
+				...(proof ? { non_execution_proof: proof } : {}),
 			});
 			log.warn(
 				{

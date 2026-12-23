@@ -2754,6 +2754,20 @@ export function classifyClientError(err: unknown): ClobFailureDetails {
 	// bug.5246: the guarded POST already classified the venue body.
 	if (err instanceof ClobHttpFailureError) return enrich({ ...err.details });
 
+	// The adapter's own below-floor refusal is thrown before anything is signed
+	// or sent; it is an intent-shape problem, not an unclassified failure.
+	if (
+		err &&
+		typeof err === "object" &&
+		(err as { code?: unknown }).code === BELOW_MARKET_MIN_CODE
+	) {
+		return enrich({
+			error_code: POLY_CLOB_ERROR_CODES.belowMinOrderSize,
+			response_keys: [],
+			reason: "below_market_floor",
+		});
+	}
+
 	if (http_status === 401 || http_status === 403) {
 		return enrich({
 			error_code: POLY_CLOB_ERROR_CODES.staleApiKey,
