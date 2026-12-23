@@ -157,6 +157,7 @@ import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
 import { createNodeAiAlgorithmNetPnlReader } from "@/bootstrap/algorithm-net-pnl-node-ai-reader";
 import { createCitationLinksPort } from "@/bootstrap/capabilities/citation-links";
+import { createDbRunwaySamplesReader } from "@/bootstrap/capabilities/db-runway-samples-reader";
 import {
 	createGoalMetrics,
 	createGoalMetricTools,
@@ -4070,6 +4071,11 @@ function createContainer(): Container {
 			}),
 			// task.1791071044: poly.algorithm-net-pnl@1 reads the ledger capability as node-ai (app role).
 			algorithmNetPnlReader,
+			// bug.5326: poly.db-runway@2 reads poly_db_storage_samples (service-only table) on the service pool, bounded
+			// by statement_timeout 2 s and a 2.5 s acquire-and-run timer. Not service-read: see db-runway-samples-reader.ts.
+			dbRunwaySamplesReader: createDbRunwaySamplesReader({
+				sql: serviceDb.$client,
+			}),
 			twinCalculators: [...twinCalculators, twinFidelityCalculator],
 		});
 		knowledgeCapability = createKnowledgeCapability(knowledgePort);

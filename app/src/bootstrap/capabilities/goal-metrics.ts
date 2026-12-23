@@ -9,7 +9,7 @@ import type {
 } from "@cogni-dao/metrics";
 /**
  * Module: `@bootstrap/capabilities/goal-metrics`
- * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@2`, `poly.algorithm-net-pnl@1`, `poly.maker-markout@1`, `poly.db-runway@1`, `poly.polymarket-http@1`, and `poly.db-storage@1` until its row is retired).
+ * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@2`, `poly.algorithm-net-pnl@1`, `poly.maker-markout@1`, `poly.db-runway@1`, `poly.db-runway@2` (Postgres samples, bug.5326), `poly.polymarket-http@1`, and `poly.db-storage@1` until its row is retired).
  * Scope: Composition only; no measurement logic lives here.
  * Invariants: Observations are scoped to this node's id and deploy environment; the HTTP route and core__goal_progress share one goal-progress reader.
  * Side-effects: none (factories only)
@@ -29,6 +29,10 @@ import {
 	createAlgorithmNetPnlCalculator,
 } from "./algorithm-net-pnl-calculator";
 import { createDbRunwayCalculator } from "./db-runway-calculator";
+import {
+	createDbRunwayV2Calculator,
+	type DbRunwaySamplesReader,
+} from "./db-runway-v2-calculator";
 import { createDbStorageCalculator } from "./db-storage-calculator";
 import {
 	createMakerMarkoutCalculator,
@@ -54,6 +58,8 @@ export function createGoalMetrics(deps: {
 	algorithmNetPnlReader?: AlgorithmNetPnlReader;
 	/** Fills-and-tape reader behind `poly.maker-markout@1` (task.1791071207); absent leaves it unregistered. */
 	makerMarkoutReader?: MakerMarkoutReader;
+	/** Service-pool sample reader behind `poly.db-runway@2` (bug.5326); absent leaves @2 unregistered. */
+	dbRunwaySamplesReader?: DbRunwaySamplesReader;
 	/** task.1791071152: the hosted twin's calculators, built only where a twin is named. */
 	twinCalculators?: readonly MetricCalculator[];
 }) {
@@ -62,6 +68,7 @@ export function createGoalMetrics(deps: {
 		marketDeltaReader,
 		algorithmNetPnlReader,
 		makerMarkoutReader,
+		dbRunwaySamplesReader,
 		twinCalculators,
 		...rest
 	} = deps;
@@ -95,6 +102,11 @@ export function createGoalMetrics(deps: {
 				environment: deps.environment,
 				...(metricsQuery ? { prometheus: { query: metricsQuery } } : {}),
 			}),
+			// bug.5326: the same runway from this node's own `poly_db_storage_samples` table, so the metric no
+			// longer depends on Mimir keeping the `poly_db_*` series. @1 stays until the row switches.
+			...(dbRunwaySamplesReader
+				? [createDbRunwayV2Calculator({ read: dbRunwaySamplesReader })]
+				: []),
 			// task.1791071155: Polymarket responses by API and status class, counted by the
 			// process-level diagnostics_channel subscriber; a diagnostic, not a goal KPI.
 			createPolymarketHttpCalculator({
