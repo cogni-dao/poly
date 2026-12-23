@@ -359,7 +359,8 @@ export async function runReconcileOnce(
 	// own key: `errorCode` stays the constant the tick catch logs) and rethrows to the tick catch.
 	const listStartedAt = Date.now();
 	const excludeAccounts: Array<{ billingAccountId: string; mode: string }> = [];
-	const listClockMs = clock().getTime();
+	// Read the clock only when there is something to prune (tests count clock calls per stage).
+	const listClockMs = unavailableUntil?.size ? clock().getTime() : 0;
 	for (const [key, entry] of unavailableUntil ?? []) {
 		if (entry.until <= listClockMs) unavailableUntil?.delete(key);
 		else
