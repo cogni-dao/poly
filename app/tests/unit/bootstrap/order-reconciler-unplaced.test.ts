@@ -4,7 +4,7 @@
 /** Recovery reads may repair accepted orders, never infer nonexecution or PLACE. */
 import { describe, expect, it, vi } from "vitest";
 import type { OrderReconcilerDeps } from "@/bootstrap/jobs/order-reconciler.job";
-import { ORDER_RECONCILER_METRICS, runReconcileOnce } from "@/bootstrap/jobs/order-reconciler.job";
+import { ACCOUNT_UNAVAILABLE_EXCLUDE_MS, ORDER_RECONCILER_METRICS, runReconcileOnce } from "@/bootstrap/jobs/order-reconciler.job";
 import type { LedgerRow } from "@/features/trading/order-ledger.types";
 
 const NOW = new Date("2026-10-16T00:00:00Z");
@@ -450,6 +450,41 @@ describe("known-order failure boundary diagnostics", () => {
       expect(h.markSynced).toHaveBeenCalledExactlyOnceWith(["b1"]);
       expect(h.markReconcileAttempted).toHaveBeenCalledExactlyOnceWith(["a1", "a2", "a3", "b1"]);
       expect(h.place).not.toHaveBeenCalled();
+    });
+
+    it("leaves a proven-walletless account out of the next lists until the wait ends, then probes it again", async () => {
+      const get = vi.fn(async (acct: string, orderId: string) => {
+        if (acct === "acct-1") throw noWallet();
+        return { found: receipt({ order_id: orderId }) };
+      });
+      const h = harness([row({ client_order_id: "a1", order_id: "v1" })], get);
+      const list = vi.fn(async (_opts?: unknown) => [row({ client_order_id: "a1", order_id: "v1" })]);
+      (h.deps.ledger as unknown as { listOpenOrPending: typeof list }).listOpenOrPending = list;
+      let nowMs = NOW.getTime();
+      h.deps.clock = () => new Date(nowMs);
+      const state = new Map<string, { until: number; billingAccountId: string; mode: string }>();
+
+      await runReconcileOnce(h.deps, "t1", state);
+      expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ excludeAccounts: [] }));
+      expect(state.get("acct-1:live")).toEqual({
+        until: NOW.getTime() + ACCOUNT_UNAVAILABLE_EXCLUDE_MS, billingAccountId: "acct-1", mode: "live",
+      });
+
+      nowMs += ACCOUNT_UNAVAILABLE_EXCLUDE_MS - 1;
+      await runReconcileOnce(h.deps, "t2", state);
+      expect(list).toHaveBeenLastCalledWith(expect.objectContaining({
+        excludeAccounts: [{ billingAccountId: "acct-1", mode: "live" }],
+      }));
+      expect(h.leaf.info).toHaveBeenCalledWith(
+        expect.objectContaining({ event: "poly.mirror.reconcile.list_open", excluded_accounts: 1 }),
+        expect.any(String),
+      );
+
+      nowMs += 1;
+      await runReconcileOnce(h.deps, "t3", state);
+      expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ excludeAccounts: [] }));
+      // Skipped rows never settled: no status write, no reservation release.
+      expect(h.updateStatus).not.toHaveBeenCalled();
     });
 
     it("keeps healthy accounts silent and still logs per-row errors with the executor reason", async () => {

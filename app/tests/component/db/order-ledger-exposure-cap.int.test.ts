@@ -1432,6 +1432,44 @@ describe("exact-token resting slots (bug.5054)", () => {
 			).toHaveLength(1);
 		},
 	);
+	it("listOpenOrPending leaves an excluded account out of both arms and keeps its rows unresolved", async () => {
+		const h = await harness("live");
+		const openId = await h.seed("open", {}, `open-${h.account}`);
+		const canceledId = await h.seed(
+			"canceled",
+			{ filled_size_usdc: 0 },
+			`cancel-${h.account}`,
+		);
+		const ids = async (
+			excludeAccounts?: Array<{ billingAccountId: string; mode: string }>,
+		) =>
+			(
+				await h.ledger.listOpenOrPending({
+					olderThanMs: 0,
+					limit: 10000,
+					canceledReserve: 10000,
+					excludeAccounts,
+				})
+			).map((r) => r.client_order_id);
+		expect(await ids()).toEqual(expect.arrayContaining([openId, canceledId]));
+		const excluded = await ids([{ billingAccountId: h.account, mode: "live" }]);
+		expect(excluded).not.toContain(openId);
+		expect(excluded).not.toContain(canceledId);
+		// A different mode or account leaves the rows in the read.
+		for (const other of [
+			{ billingAccountId: h.account, mode: "paper" },
+			{ billingAccountId: randomUUID(), mode: "live" },
+		])
+			expect(await ids([other])).toEqual(
+				expect.arrayContaining([openId, canceledId]),
+			);
+		// Excluding only hides rows from the read: the ledger rows are unchanged.
+		const rows = await h.db
+			.select()
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.billingAccountId, h.account));
+		expect(rows.map((r) => r.status).sort()).toEqual(["canceled", "open"]);
+	});
 	it("rejects active rows with unknown token identity instead of opening a NULL slot", async () => {
 		const h = await harness("paper");
 		for (const token_id of [

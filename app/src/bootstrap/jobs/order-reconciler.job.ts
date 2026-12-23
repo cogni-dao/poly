@@ -129,6 +129,13 @@ export const MAX_NOT_FOUND_RESOLUTIONS_PER_TICK = 20;
  * tick (open or closed) cost nothing; an open-market backlog clears in one tick.
  */
 export const MAX_NOT_FOUND_MARKET_READS_PER_TICK = 100;
+/**
+ * An account proven unconstructable (`no_connection`) is left out of the next lists for this
+ * long. Its rows stay unresolved with reservations retained; the wait only stops one walletless
+ * account's rows from re-filling every sweep slot each tick. A wallet connected inside the wait
+ * is picked up when it ends.
+ */
+export const ACCOUNT_UNAVAILABLE_EXCLUDE_MS = 5 * 60_000;
 /** Trades are read from before the ledger row's insert, to absorb clock skew. */
 const TRADE_READ_SLACK_SEC = 300;
 /** Attribution on the releasing write; the night read sums released USD by it. */
@@ -337,6 +344,11 @@ function receiptFillSource(row: LedgerRow, receipt: OrderReceipt) {
 export async function runReconcileOnce(
 	deps: OrderReconcilerDeps,
 	tickId?: string,
+	/** Accounts to leave out of the list until their expiry (epoch ms); kept by the caller across ticks. */
+	unavailableUntil?: Map<
+		string,
+		{ until: number; billingAccountId: string; mode: string }
+	>,
 ): Promise<void> {
 	const log = deps.logger.child({ component: "order-reconciler" });
 	const clock = deps.clock ?? (() => new Date());
@@ -346,6 +358,16 @@ export async function runReconcileOnce(
 	// itself ran past the cap. The failure line names the phase and the SQLSTATE (`sqlstate`, its
 	// own key: `errorCode` stays the constant the tick catch logs) and rethrows to the tick catch.
 	const listStartedAt = Date.now();
+	const excludeAccounts: Array<{ billingAccountId: string; mode: string }> = [];
+	const listClockMs = clock().getTime();
+	for (const [key, entry] of unavailableUntil ?? []) {
+		if (entry.until <= listClockMs) unavailableUntil?.delete(key);
+		else
+			excludeAccounts.push({
+				billingAccountId: entry.billingAccountId,
+				mode: entry.mode,
+			});
+	}
 	let rows: LedgerRow[];
 	try {
 		rows = await deps.ledger.listOpenOrPending({
@@ -354,6 +376,7 @@ export async function runReconcileOnce(
 			// task.1791071195 stage 2: canceled rows come from a paged sweep and are never
 			// starved by a full open arm.
 			canceledReserve: DEFAULT_CANCELED_RESERVE,
+			excludeAccounts,
 		});
 	} catch (err: unknown) {
 		const fields = failureFields(err);
@@ -376,6 +399,7 @@ export async function runReconcileOnce(
 			tick_id: tickId,
 			duration_ms: Date.now() - listStartedAt,
 			rows: rows.length,
+			excluded_accounts: excludeAccounts.length,
 		},
 		"order reconciler: listed unresolved orders (duration includes the pool wait)",
 	);
@@ -912,7 +936,13 @@ export async function runReconcileOnce(
 		await deps.ledger.markReconcileAttempted(attemptedIds);
 	}
 
-	for (const acct of unavailableAccounts.values()) {
+	for (const [key, acct] of unavailableAccounts) {
+		if (unavailableUntil && (acct.mode === "live" || acct.mode === "paper"))
+			unavailableUntil.set(key, {
+				until: clock().getTime() + ACCOUNT_UNAVAILABLE_EXCLUDE_MS,
+				billingAccountId: acct.billing_account_id,
+				mode: acct.mode,
+			});
 		log.warn(
 			{
 				event: EVENT_NAMES.POLY_MIRROR_RECONCILE_ACCOUNT_UNAVAILABLE,
@@ -973,12 +1003,18 @@ export function startOrderReconciler(
 	// (after markSynced completes). Null before first tick completes.
 	// SYNC_HEALTH_IS_PUBLIC invariant (task.0328 CP4).
 	let lastTickAt: Date | null = null;
+	// Accounts proven unconstructable, left out of the lists for a short while (see
+	// ACCOUNT_UNAVAILABLE_EXCLUDE_MS). In memory: a restart simply re-proves them on the first tick.
+	const unavailableUntil = new Map<
+		string,
+		{ until: number; billingAccountId: string; mode: string }
+	>();
 
 	async function tick(): Promise<void> {
 		const tickId = randomUUID().slice(0, 8);
 		const tickStartedAt = Date.now();
 		try {
-			await runReconcileOnce(deps, tickId);
+			await runReconcileOnce(deps, tickId, unavailableUntil);
 			// Stamp AFTER the full tick (including markSynced) succeeds.
 			lastTickAt = new Date();
 		} catch (err: unknown) {

@@ -3408,6 +3408,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				olderThanMs: opts?.olderThanMs,
 				limit,
 				arm: "open",
+				excludeAccounts: opts?.excludeAccounts,
 			});
 			const rows = openRows.map(mapLedgerRow);
 
@@ -3445,6 +3446,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						arm: "canceled",
 						createdBefore: canceledSweepCursor,
 						createdFrom: boundary?.createdAt,
+						excludeAccounts: opts?.excludeAccounts,
 					});
 					for (const row of page) rows.push(mapLedgerRow(row));
 					canceledCount += page.length;
