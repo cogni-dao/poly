@@ -687,6 +687,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 	// this. Undefined starts at the newest canceled row. Process memory only: a restart begins
 	// again from the newest rows, so a backlog never has to be re-walked from the oldest.
 	let canceledSweepCursor: Date | undefined;
+	// Ticks the sweep has stayed on one page because it returned every slot asked for (more
+	// eligible rows may remain on it); bounded so one dense page can never wedge the sweep.
+	let canceledStayTicks = 0;
 	// bug.5129 / story.5041 — per-order placement/cancel writes go directly to
 	// `deps.hotDb` (trading pool) and maker reads go directly to `deps.readDb`
 	// (service_read pool) with zero fallback to `deps.db`.
@@ -3429,15 +3432,23 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						createdBefore: canceledSweepCursor,
 					});
 					failedPageBoundary = boundary?.createdAt;
+					const requested = wanted - canceledCount;
 					const page = await buildUnresolvedOrdersQuery(deps.db, {
 						olderThanMs: opts?.olderThanMs,
-						limit: wanted - canceledCount,
+						limit: requested,
 						arm: "canceled",
 						createdBefore: canceledSweepCursor,
 						createdFrom: boundary?.createdAt,
 					});
 					for (const row of page) rows.push(mapLedgerRow(row));
 					canceledCount += page.length;
+					// A page that filled every slot may hold more eligible rows: stay on it
+					// (rows read now rank last next tick) for at most two more ticks.
+					if (page.length >= requested && canceledStayTicks < 2) {
+						canceledStayTicks += 1;
+						break;
+					}
+					canceledStayTicks = 0;
 					// No boundary: fewer than a page of canceled rows remained, so this page
 					// was the tail. Restart from the newest rows on the next step.
 					canceledSweepCursor = boundary?.createdAt;
@@ -3473,8 +3484,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					"order reconciler: canceled sweep failed; open orders still reconcile",
 				);
 				// Step past the page that failed (its lower bound) so one slow page cannot
-				// wedge the sweep; no bound known (the boundary read failed) restarts newest.
-				canceledSweepCursor = failedPageBoundary;
+				// wedge the sweep; no bound known (the boundary read failed) keeps the cursor.
+				canceledSweepCursor = failedPageBoundary ?? canceledSweepCursor;
+				canceledStayTicks = 0;
 			}
 
 			return rows;

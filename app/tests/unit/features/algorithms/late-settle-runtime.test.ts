@@ -3667,7 +3667,12 @@ describe("ownership repair", () => {
 							projection && "sum" in projection ? [{ sum: "0" }] : [],
 						);
 						return Object.assign(result, {
-							orderBy: () => ({ limit: async () => [] }),
+							orderBy: () => ({
+								limit: () =>
+									Object.assign(Promise.resolve([]), {
+										offset: async () => [],
+									}),
+							}),
 							limit: async () => [],
 						});
 					},
@@ -3721,7 +3726,8 @@ describe("ownership repair", () => {
 			market_id: "market",
 			token_id: "111",
 		});
-		expect(selected).toHaveLength(5);
+		// listOpenOrPending now runs the open arm, the canceled page boundary and one canceled page.
+		expect(selected).toHaveLength(7);
 		for (const query of selected) {
 			const sql = new PgDialect().sqlToQuery(query.predicate).sql;
 			expect(sql).not.toContain('"position_lifecycle"');
