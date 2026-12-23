@@ -252,3 +252,57 @@ def test_gamma_lookup_retries_a_closed_market_with_closed_true(monkeypatch) -> N
 
     monkeypatch.setattr(tape.urllib.request, "urlopen", lambda req, timeout=20: io.BytesIO(b"[]"))
     assert tape._fetch_gamma(cond) is None
+
+
+def load_root(tmp_path: Path):
+    build(tmp_path)
+    ((fs, path),) = tape.find_roots(str(tmp_path / "dev"))
+    root = tape.Root(fs, path)
+    root.load()
+    return root
+
+
+def test_loading_a_root_reads_only_ts_init_and_the_series_come_on_demand(tmp_path: Path, monkeypatch) -> None:
+    build(tmp_path)
+    reads: list[tuple[str, object]] = []
+    real = tape.read_table
+
+    def spy(fs, path, columns=None):
+        reads.append((path, columns))
+        return real(fs, path, columns)
+
+    monkeypatch.setattr(tape, "read_table", spy)
+    ((fs, path),) = tape.find_roots(str(tmp_path / "dev"))
+    root = tape.Root(fs, path)
+    root.load()
+    book_reads = [c for p, c in reads if "/order_book_deltas/" in p or "/trade_tick/" in p]
+    assert book_reads and all(c == ["ts_init"] for c in book_reads)  # no row of either series was held
+    assert set(root.deltas) == {TOK_A, TOK_B} and set(root.trades) == {TOK_A}
+    assert TOK_A in root.deltas and "999" not in root.deltas and TOK_B not in root.trades
+    assert (root.first_ns, root.last_ns) == (BASE * NS, (BASE + 6500) * NS)
+    reads.clear()
+    assert "999" not in root.deltas and TOK_A in root.deltas  # a membership test reads nothing
+    assert reads == []
+    d = root.deltas[TOK_A]  # now the whole table
+    assert len(d["ts"]) == 6 and [c for _, c in reads] == [None]
+    assert root.deltas.get("999", {}) == {}
+
+
+def test_a_clipped_root_gives_the_arrays_an_up_front_cut_gave(tmp_path: Path) -> None:
+    root = load_root(tmp_path)
+    lo, hi = (BASE + 1000) * NS, (BASE + 6500) * NS  # deltas straddle both edges, trades sit inside
+    clipped = tape.clip(root, lo, hi)
+    d = root.deltas[TOK_A]
+    m = (d["ts"] >= lo) & (d["ts"] < hi)
+    got = clipped.deltas[TOK_A]
+    assert list(got["ts"]) == list(d["ts"][m]) and list(got["price"]) == list(d["price"][m])
+    assert 0 < len(got["ts"]) < len(d["ts"])
+    assert set(clipped.deltas) == {TOK_A, TOK_B} and set(clipped.trades) == {TOK_A}
+    assert len(clipped.trades[TOK_A]["ts"]) == 3  # all inside: returned as is
+    assert len(tape.clip(root, (BASE - 1) * NS, (BASE + 7000) * NS).deltas[TOK_A]["ts"]) == 6
+    # straddles both edges but has no row inside: absent, like an empty cut
+    gap = tape.clip(root, (BASE + 2500) * NS, (BASE + 6000) * NS)
+    assert TOK_A not in gap.deltas and set(gap.deltas) == set() and set(gap.trades) == {TOK_A}
+    # wholly outside
+    none = tape.clip(root, (BASE + 20000) * NS, (BASE + 30000) * NS)
+    assert set(none.deltas) == set() and set(none.trades) == set() and len(none.deltas) == 0
