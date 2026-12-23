@@ -131,11 +131,22 @@ export class PaperDispatchFenceError extends Error {
 	}
 }
 
+/** The FastAPI `detail` string of a sidecar error body, or undefined. */
+function sidecarDetail(text: string): string | undefined {
+	try {
+		const detail = (JSON.parse(text) as { detail?: unknown }).detail;
+		return typeof detail === "string" ? detail : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export class PaperAdapterError extends Error {
 	readonly details: {
 		error_code:
 			| "paper_intent_invalid"
 			| "fok_no_match"
+			| "paper_maker_admission_refused"
 			| "paper_sidecar_http_error"
 			| "paper_sidecar_unavailable"
 			| "paper_simulator_lost";
@@ -387,10 +398,20 @@ export class PaperAdapter implements MarketProviderPort {
 		}
 		if (!response.ok) {
 			const text = await this.safeReadText(response);
+			// bug.5320: the sidecar answers a maker admission refusal (book not yet
+			// ready, would-be taker, balance) with 422 before any order exists. That
+			// is a known no-execution, so it gets its own code instead of the
+			// "unknown outcome" paper_sidecar_http_error bucket.
+			const refused =
+				maker &&
+				response.status === 422 &&
+				sidecarDetail(text) === "paper_maker_admission_refused";
 			throw new PaperAdapterError(
 				`paper sidecar place-order failed: ${response.status} ${text}`,
 				{
-					error_code: "paper_sidecar_http_error",
+					error_code: refused
+						? "paper_maker_admission_refused"
+						: "paper_sidecar_http_error",
 					reason: text,
 					operation: "placeOrder",
 					http_status: response.status,

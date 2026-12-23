@@ -579,6 +579,32 @@ describe("two-sided maker receipt and dispatch", () => {
 		).rejects.toMatchObject({ reason: "dispatch_fence" });
 		expect(fetchImpl).toHaveBeenCalledTimes(1);
 	});
+	it("names a 422 maker admission refusal, and keeps every other failure unknown (bug.5320)", async () => {
+		const cases: Array<[Response, string]> = [
+			[
+				jsonResponse({ detail: "paper_maker_admission_refused" }, 422),
+				"paper_maker_admission_refused",
+			],
+			[
+				jsonResponse({ detail: "paper_maker_admission_refused" }, 504),
+				"paper_sidecar_http_error",
+			],
+			[jsonResponse({ detail: "other" }, 422), "paper_sidecar_http_error"],
+			[new Response("not json", { status: 422 }), "paper_sidecar_http_error"],
+		];
+		for (const [answer, expected] of cases) {
+			const fetchImpl = vi
+				.fn()
+				.mockResolvedValueOnce(
+					jsonResponse({ makerAdmission: "exact-token-post-only-v1" }),
+				)
+				.mockResolvedValueOnce(answer);
+			const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
+			await expect(adapter.placeOrder(maker())).rejects.toMatchObject({
+				details: { error_code: expected, operation: "placeOrder" },
+			});
+		}
+	});
 	it("accepts only receipts binding client, token and post-only admission", async () => {
 		const valid = {
 			order_id: "1",
