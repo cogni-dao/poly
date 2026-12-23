@@ -258,6 +258,11 @@ export class ClobServiceUnavailableError extends Error {
 
 /** bug.5135 — bound on one order's trade-history read; past it the read is incomplete. */
 export const ORDER_TRADES_MAX_PAGES = 10;
+/**
+ * Seconds before an order's `created_at` that its tape read starts, the same
+ * lower bound the quote session's trade-history settlement uses.
+ */
+const ORDER_TAPE_PLACEMENT_SLACK_SEC = 300;
 /** CLOB pagination sentinel for the last page (clob-client `END_CURSOR`). */
 const ORDER_TRADES_END_CURSOR = "LTE=";
 
@@ -2094,6 +2099,8 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			),
 		];
 		if (tradeIds.length === 0) {
+			const tape = await this.realizedFromMarketTape(open, matchedShares);
+			if (tape) return mapOpenOrderToReceipt(open, tape);
 			throw new FillAccountingPendingError(
 				open.id,
 				`PolymarketClobAdapter.getOrder: matched order ${open.id} has no associated trades`,
@@ -2133,6 +2140,8 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			tradesById.set(trade.id, trade);
 		}
 		if (tradesById.size !== tradeIds.length) {
+			const tape = await this.realizedFromMarketTape(open, matchedShares);
+			if (tape) return mapOpenOrderToReceipt(open, tape);
 			throw new FillAccountingPendingError(
 				open.id,
 				`PolymarketClobAdapter.getOrder: incomplete associated trade IDs for ${open.id} (expected=${tradeIds.length}, observed=${tradesById.size})`,
@@ -2146,6 +2155,8 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			Math.abs(realized.totalShares - matchedShares) >
 				Math.max(1e-6, matchedShares * 1e-9)
 		) {
+			const tape = await this.realizedFromMarketTape(open, matchedShares);
+			if (tape) return mapOpenOrderToReceipt(open, tape);
 			throw new FillAccountingPendingError(
 				open.id,
 				`PolymarketClobAdapter.getOrder: incomplete realized trades for ${open.id} (matched=${matchedShares}, observed=${realized?.totalShares ?? 0})`,
@@ -2153,6 +2164,54 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			);
 		}
 		return mapOpenOrderToReceipt(open, realized);
+	}
+
+	/**
+	 * bug.5319 — Polymarket can report `size_matched` on our maker order while
+	 * `associate_trades` stays empty or short until the order is purged (prod,
+	 * 20 to 45 minutes). Read the authenticated market trade tape by exact
+	 * order id, the read the not_found path already settles from, and accept it
+	 * only when it accounts for every matched share. Anything else, including a
+	 * failed or partial tape read, returns null so the caller still raises
+	 * fill accounting pending with its hints.
+	 */
+	private async realizedFromMarketTape(
+		open: ClobOpenOrderLike,
+		matchedShares: number,
+	): Promise<ClobRealizedFill | null> {
+		const market = typeof open.market === "string" ? open.market.trim() : "";
+		if (market.length === 0) return null;
+		try {
+			const fills = await this.getOrderFillsFromTrades(open.id, {
+				market,
+				...(typeof open.created_at === "number" &&
+				Number.isFinite(open.created_at) &&
+				open.created_at > 0
+					? {
+							afterSec:
+								Math.floor(open.created_at) - ORDER_TAPE_PLACEMENT_SLACK_SEC,
+						}
+					: {}),
+			});
+			if (
+				fills.orderId !== open.id ||
+				fills.fillPrice === null ||
+				!fills.executionRole ||
+				Math.abs(fills.filledShares - matchedShares) >
+					Math.max(1e-6, matchedShares * 1e-9)
+			)
+				return null;
+			return {
+				filledSizeUsdc: fills.filledUsdc,
+				totalShares: fills.filledShares,
+				fillPrice: fills.fillPrice,
+				tradeIds: [...fills.tradeIds],
+				trades: [...(fills.trades ?? [])],
+				executionRole: fills.executionRole,
+			};
+		} catch {
+			return null;
+		}
 	}
 
 	async listOpenOrders(params?: {

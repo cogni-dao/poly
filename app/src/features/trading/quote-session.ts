@@ -744,13 +744,13 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	 * retries and frame rows during a venue outage or refusal loop.
 	 */
 	const cancelCooldown = new Map<string, number>();
-	/** Pending terminal fill/trade-history reconciliations for matched or `not_found` cancels. */
+	/** Pending terminal fill/trade-history reconciliations for matched, `not_found` or confirmed live cancels. */
 	const pendingSettlements = new Map<
 		string,
 		{
 			target: CancelTarget;
 			reason: LedgerCancelReason;
-			kind: "fill_accounting_pending" | "not_found_live";
+			kind: "fill_accounting_pending" | "not_found_live" | "cancel_confirmed";
 			knownMatchedPendingFill: boolean;
 			/** bug.5167 — venue-matched shares known while trade details lag. */
 			matchedShares?: number;
@@ -1261,6 +1261,21 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						: {}),
 				}),
 			);
+			// bug.5319: a confirmed cancel ends only the unmatched remainder; the
+			// venue may have matched part of the order first. Read it once off the
+			// cancel path so that fill counts within one tick, not when the
+			// reconciler next revisits canceled rows. A paper row already carries
+			// its fill in the same cancel write.
+			if (deps.executionMode === "live") {
+				pendingSettlements.set(target.clientOrderId, {
+					target,
+					reason,
+					kind: "cancel_confirmed",
+					knownMatchedPendingFill: false,
+					enqueuedAtMs: deps.now(),
+					attempts: 0,
+				});
+			}
 			return;
 		}
 		// Refused (matched or already cancelled) or unknown to the venue: read
@@ -1521,6 +1536,55 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 	}
 
+	/**
+	 * bug.5319 — the one off-path read after a confirmed live cancel. A receipt
+	 * with shares settles them; a zero-share or unknown order needs no write
+	 * (the confirmed cancel is already in the ledger and the reconciler stays
+	 * the backstop); a matched order whose trades lag joins the bug.5167
+	 * pending-fill path with its provisional floor.
+	 */
+	async function settleConfirmedCancel(
+		key: string,
+		entry: NonNullable<ReturnType<typeof pendingSettlements.get>>,
+	): Promise<void> {
+		let read: GetOrderResult;
+		try {
+			read = await deps.venue.getOrder(entry.target.orderId);
+		} catch (error) {
+			if (!isFillAccountingPendingError(error)) throw error;
+			const provisional = noteProvisionalFill(entry.target, error);
+			entry.kind = "fill_accounting_pending";
+			entry.knownMatchedPendingFill = true;
+			if (provisional.matched > 0) {
+				entry.matchedShares = provisional.matched;
+				await ledger.markCanceled({
+					client_order_id: entry.target.clientOrderId,
+					reason: entry.reason,
+					...pendingMarker(provisional),
+				});
+			}
+			return;
+		}
+		if (!("found" in read) || read.found.order_id !== entry.target.orderId) {
+			pendingSettlements.delete(key);
+			return;
+		}
+		const receipt = read.found;
+		const filled =
+			(receipt.total_shares ?? 0) > 0 || receipt.filled_size_usdc > 0;
+		if (!filled) {
+			if (!RESTING_STATUSES.has(receipt.status)) pendingSettlements.delete(key);
+			return;
+		}
+		if (RESTING_STATUSES.has(receipt.status)) {
+			// Contradicts the confirmed cancel: count the fill, keep reading.
+			noteFill(entry.target, receipt, "cancel_read");
+			return;
+		}
+		await applyOrderReceipt(entry.target, receipt, entry.reason);
+		pendingSettlements.delete(key);
+	}
+
 	async function settlePendingSettlements(): Promise<void> {
 		if (pendingSettlements.size === 0 || stopping) return;
 		for (const [key, entry] of [...pendingSettlements.entries()]) {
@@ -1536,7 +1600,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				if (entry.attempts % 10 !== 0) continue;
 			} else if (entry.attempts >= 10) {
 				pendingSettlements.delete(key);
-				abandonedSettlements += 1;
+				// bug.5319 review wia-8440959d: an unread confirmed cancel holds no
+				// known match; dropping it restores the pre-read state (reconciler
+				// backstop) instead of keeping the session owned for its lifetime.
+				if (entry.kind !== "cancel_confirmed") abandonedSettlements += 1;
 				log.warn(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1552,6 +1619,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			}
 			if (entry.attempts < 10) entry.attempts += 1;
 			try {
+				if (entry.kind === "cancel_confirmed") {
+					await settleConfirmedCancel(key, entry);
+					continue;
+				}
 				let tradesFallback = entry.kind === "not_found_live";
 				if (entry.kind === "fill_accounting_pending") {
 					let read: GetOrderResult | null = null;

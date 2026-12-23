@@ -3697,6 +3697,195 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		}
 	});
 
+	describe("confirmed live cancel reads the order once off the cancel path (bug.5319)", () => {
+		const cancelPlans = () => {
+			let call = 0;
+			const plans = [
+				decision({ signature: "s1", orders: [quote(A, 0.47)] }),
+				decision({
+					signature: "s2",
+					orders: [],
+					cancellations: [{ orderId: "ord-1", tokenId: A, reason: "replace" }],
+				}),
+			];
+			return () => plans[Math.min(call++, plans.length - 1)] as QuoteDecision;
+		};
+		const canceledReceipt = (orderId: string, shares: number) => ({
+			found: {
+				order_id: orderId,
+				client_order_id: "coid-1",
+				status: "canceled" as const,
+				filled_size_usdc: shares * 0.46,
+				...(shares > 0 ? { fill_price: 0.46, total_shares: shares } : {}),
+				submitted_at: new Date(0).toISOString(),
+				attributes: { realizedFillSource: "clob_associated_trades" },
+			},
+		});
+
+		it("settles a fill matched before the venue confirmed the cancel within one tick", async () => {
+			const h = harness({
+				executionMode: "live",
+				decide: cancelPlans(),
+				getOrder: async (orderId) => canceledReceipt(orderId, 3.703704),
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			// The cancel path itself never reads the order.
+			expect(h.log).toContain("cancel:ord-1");
+			expect(h.log).not.toContain("get_order:ord-1");
+			expect(h.markCanceledCalls[0]).toMatchObject({
+				confirmed_cancel: { order_id: "ord-1" },
+			});
+			expect(h.session.holdings().unsettledOrders).toBe(1);
+
+			h.fireTimer();
+			await flush();
+			await h.session.idle();
+			expect(h.log).toContain("get_order:ord-1");
+			expect(h.updateStatusCalls[0]).toMatchObject({
+				order_id: "ord-1",
+				status: "canceled",
+				total_shares: 3.703704,
+				realized_fill_source: "clob_associated_trades",
+				hot: true,
+			});
+			expect(
+				h.lines.some(
+					(line) =>
+						line.phase === "own_fill" && line.filled_shares === 3.703704,
+				),
+			).toBe(true);
+			expect(h.session.holdings().unsettledOrders).toBe(0);
+			expect(h.session.holdings().recentFills).toBe(1);
+			await h.session.stop();
+		});
+
+		it("writes nothing more for a zero-fill cancel and stops reading it", async () => {
+			let reads = 0;
+			const h = harness({
+				executionMode: "live",
+				decide: cancelPlans(),
+				getOrder: async (orderId) => {
+					reads += 1;
+					return canceledReceipt(orderId, 0);
+				},
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			for (let i = 0; i < 3; i += 1) {
+				h.fireTimer();
+				await flush();
+				await h.session.idle();
+			}
+			expect(reads).toBe(1);
+			expect(h.updateStatusCalls).toHaveLength(0);
+			expect(h.markCanceledCalls).toHaveLength(1);
+			expect(h.session.holdings().unsettledOrders).toBe(0);
+			expect(h.session.holdings().recentFills).toBe(0);
+			await h.session.stop();
+		});
+
+		it("drops an order the venue no longer knows without inferring zero fill", async () => {
+			const h = harness({
+				executionMode: "live",
+				decide: cancelPlans(),
+				getOrder: async () => ({ status: "not_found" }),
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			h.fireTimer();
+			await flush();
+			await h.session.idle();
+			expect(h.updateStatusCalls).toHaveLength(0);
+			expect(h.session.holdings().unsettledOrders).toBe(0);
+			await h.session.stop();
+		});
+
+		it("protects a matched order whose trades lag with its provisional floor", async () => {
+			const h = harness({
+				executionMode: "live",
+				decide: cancelPlans(),
+				getOrder: async (orderId) => {
+					throw Object.assign(new Error("clob matched trade pending"), {
+						name: "FillAccountingPendingError",
+						code: "fill_accounting_pending",
+						orderId,
+						matchedShares: 3.703704,
+						limitPrice: 0.46,
+					});
+				},
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			h.fireTimer();
+			await flush();
+			await h.session.idle();
+			expect(
+				h.lines.some(
+					(line) =>
+						line.phase === "own_fill" && line.filled_shares === 3.703704,
+				),
+			).toBe(true);
+			expect(h.markCanceledCalls[1]).toMatchObject({
+				client_order_id: h.markCanceledCalls[0]?.client_order_id,
+				pending_fill: { matched_shares: 3.703704, limit_price: 0.46 },
+			});
+			// It stays owned as a known match, never abandoned.
+			expect(h.session.holdings().unsettledOrders).toBe(1);
+			await h.session.stop();
+		});
+
+		it("drops an unreadable zero-knowledge cancel after the retry budget without holding the session owned", async () => {
+			const h = harness({
+				executionMode: "live",
+				decide: cancelPlans(),
+				getOrder: async () => {
+					throw new Error("venue down");
+				},
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.session.holdings().unsettledOrders).toBe(1);
+			for (let i = 0; i < 12; i += 1) {
+				h.fireTimer();
+				await flush();
+				await h.session.idle();
+			}
+			expect(
+				h.lines.some(
+					(line) =>
+						line.phase === "pending_settlement_dropped" &&
+						line.kind === "cancel_confirmed",
+				),
+			).toBe(true);
+			expect(h.session.holdings().unsettledOrders).toBe(0);
+			expect(h.updateStatusCalls).toHaveLength(0);
+			await h.session.stop();
+		});
+
+		it("never reads after a paper cancel: the paper row already carries its fill", async () => {
+			const h = harness({
+				executionMode: "paper",
+				decide: cancelPlans(),
+				getOrder: async (orderId) => canceledReceipt(orderId, 3.703704),
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			h.fireTimer();
+			await flush();
+			await h.session.idle();
+			expect(h.log).not.toContain("get_order:ord-1");
+			expect(h.session.holdings().unsettledOrders).toBe(0);
+			await h.session.stop();
+		});
+	});
+
 	it("bug.5202: a settlement dropped after its retry budget still counts as owned", async () => {
 		let call = 0;
 		const plans = [

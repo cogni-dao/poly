@@ -1465,6 +1465,142 @@ describe("PolymarketClobAdapter", () => {
 		);
 	});
 
+	describe("getOrder market-tape fallback (bug.5319)", () => {
+		// Prod 2026-12-23: a matched maker order kept `associate_trades` empty
+		// until the venue purged it; the market tape named it by order id.
+		const CREATED_AT = 1_800_000_000;
+		const matchedOrder = (overrides: Record<string, unknown> = {}) => ({
+			id: "0xmaker",
+			status: "CANCELED",
+			side: "BUY",
+			original_size: "5",
+			size_matched: "3.703704",
+			price: "0.46",
+			associate_trades: [],
+			market: "0xcond",
+			asset_id: "token-1",
+			created_at: CREATED_AT,
+			...overrides,
+		});
+		const makerTrade = (matched: string) => ({
+			id: "t-maker",
+			taker_order_id: "someone-else",
+			market: "0xcond",
+			asset_id: "token-1",
+			side: "SELL",
+			size: matched,
+			fee_rate_bps: "0",
+			price: "0.46",
+			status: "CONFIRMED",
+			match_time: "0",
+			last_update: "0",
+			outcome: "YES",
+			bucket_index: 0,
+			owner: "owner",
+			maker_address: "maker",
+			maker_orders: [
+				{ order_id: "0xmaker", matched_amount: matched, price: "0.46" },
+			],
+			trader_side: "TAKER",
+		});
+		const tape = (trades: unknown[]) =>
+			vi.fn().mockResolvedValue({
+				trades,
+				next_cursor: "LTE=",
+				limit: 100,
+				count: trades.length,
+			});
+
+		it("settles a matched order with no associated trades from the market tape", async () => {
+			const getOrder = vi.fn().mockResolvedValue(matchedOrder());
+			const getTradesPaginated = tape([makerTrade("3.703704")]);
+			const adapter = makeAdapter({ getOrder, getTradesPaginated });
+
+			const result = await adapter.getOrder("0xmaker");
+
+			expect(getTradesPaginated).toHaveBeenCalledWith(
+				{ market: "0xcond", after: String(CREATED_AT - 300) },
+				undefined,
+			);
+			expect("found" in result).toBe(true);
+			if ("found" in result) {
+				expect(result.found.status).toBe("canceled");
+				expect(result.found.total_shares).toBeCloseTo(3.703704, 9);
+				expect(result.found.filled_size_usdc).toBeCloseTo(3.703704 * 0.46, 9);
+				expect(result.found.fill_price).toBeCloseTo(0.46, 9);
+				expect(result.found.attributes?.realizedFillSource).toBe(
+					"clob_associated_trades",
+				);
+				expect(result.found.attributes?.venueFillRole).toBe("maker");
+				expect(result.found.attributes?.realizedTradeIds).toEqual(["t-maker"]);
+			}
+		});
+
+		it("settles from the tape when associated trade reads come back short", async () => {
+			const getOrder = vi
+				.fn()
+				.mockResolvedValue(matchedOrder({ associate_trades: ["t-maker"] }));
+			const getTrades = vi.fn().mockResolvedValue([]);
+			const getTradesPaginated = tape([makerTrade("3.703704")]);
+			const adapter = makeAdapter({ getOrder, getTrades, getTradesPaginated });
+
+			const result = await adapter.getOrder("0xmaker");
+
+			expect("found" in result && result.found.total_shares).toBeCloseTo(
+				3.703704,
+				9,
+			);
+		});
+
+		it("stays accounting-pending when the tape covers fewer shares than matched", async () => {
+			const getOrder = vi.fn().mockResolvedValue(matchedOrder());
+			const getTradesPaginated = tape([makerTrade("2")]);
+			const adapter = makeAdapter({ getOrder, getTradesPaginated });
+
+			await expect(adapter.getOrder("0xmaker")).rejects.toMatchObject({
+				name: "FillAccountingPendingError",
+				matchedShares: 3.703704,
+				limitPrice: 0.46,
+			});
+		});
+
+		it("stays accounting-pending when the tape names no trade for the order", async () => {
+			const getOrder = vi.fn().mockResolvedValue(matchedOrder());
+			const getTradesPaginated = tape([]);
+			const adapter = makeAdapter({ getOrder, getTradesPaginated });
+
+			await expect(adapter.getOrder("0xmaker")).rejects.toBeInstanceOf(
+				FillAccountingPendingError,
+			);
+		});
+
+		it("raises accounting-pending with its hints, not the read error, when the tape read fails", async () => {
+			const getOrder = vi.fn().mockResolvedValue(matchedOrder());
+			const getTradesPaginated = vi
+				.fn()
+				.mockRejectedValue(new Error("socket hang up"));
+			const adapter = makeAdapter({ getOrder, getTradesPaginated });
+
+			await expect(adapter.getOrder("0xmaker")).rejects.toMatchObject({
+				name: "FillAccountingPendingError",
+				matchedShares: 3.703704,
+			});
+		});
+
+		it("does not read the tape without the order's market", async () => {
+			const getOrder = vi
+				.fn()
+				.mockResolvedValue(matchedOrder({ market: undefined }));
+			const getTradesPaginated = tape([makerTrade("3.703704")]);
+			const adapter = makeAdapter({ getOrder, getTradesPaginated });
+
+			await expect(adapter.getOrder("0xmaker")).rejects.toBeInstanceOf(
+				FillAccountingPendingError,
+			);
+			expect(getTradesPaginated).not.toHaveBeenCalled();
+		});
+	});
+
 	describe("getOrderFillsFromTrades (bug.5135)", () => {
 		const tradeRow = (overrides: Record<string, unknown>) => ({
 			id: "trade-x",
