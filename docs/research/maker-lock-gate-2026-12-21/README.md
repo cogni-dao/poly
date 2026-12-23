@@ -34,7 +34,7 @@ Scripts unchanged: sha256 prefixes of `common`, `universe`, `tapes`, `units`, `r
 | [12-21 09:00Z, 12-22 09:00Z) | 286 | 259 | 85 | no |
 | extension 1: to 12-22 21:00Z | 398 | 353 | 142 | no (events short by 8) |
 
-Extension 2 (to 12-23 09:00Z) is required and uses the same rule. Its games have not started. The pull is at least 12 h after the last start in the extended window, so no earlier than 12-23 21:00Z, then `report.py ... --holdout fit_gate.json` runs once. Three extension blocks are allowed; two are expected to suffice. The preliminary tape pulls are repeated at the final pull, which replaces them.
+Extension 2 (to 12-23 09:00Z) was required and used the same rule; its result is under Verdict. The pull ran after 12-23 21:00Z, at least 12 h after the last start in the window, and `report.py ... --holdout fit_gate.json` ran once. Three extension blocks are allowed; two are expected to suffice. The preliminary tape pulls are repeated at the final pull, which replaces them.
 
 ## Fit-stage result (N = 10 minutes, per-share, event-cluster bootstrap)
 
