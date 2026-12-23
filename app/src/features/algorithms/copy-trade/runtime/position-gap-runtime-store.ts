@@ -1670,6 +1670,19 @@ export class PositionGapRuntimeStore {
 	}
 
 	async markKnownRejected(actionId: string, detail: string): Promise<boolean> {
+		return (await this.markKnownRejectedFrom(actionId, detail)) !== null;
+	}
+
+	/**
+	 * bug.5322: the same known-rejected transition, returning the status the
+	 * action moved from (null when it did not move). A caller that writes a
+	 * pre-dispatch non-execution proof needs the action to have left `reserved`
+	 * or `ledgered`, never `submitting`.
+	 */
+	async markKnownRejectedFrom(
+		actionId: string,
+		detail: string,
+	): Promise<string | null> {
 		return this.db.transaction(async (tx) => {
 			await tx.execute(
 				sql`SELECT 1 FROM ${polyPositionGapActions} WHERE ${polyPositionGapActions.id} = ${actionId} FOR UPDATE`,
@@ -1679,7 +1692,7 @@ export class PositionGapRuntimeStore {
 				.from(polyPositionGapActions)
 				.where(eq(polyPositionGapActions.id, actionId))
 				.limit(1);
-			if (!before) return false;
+			if (!before) return null;
 			const recoverableAmbiguity =
 				before.status === "ambiguous" &&
 				recoverableHardClobRejectionCode(
@@ -1690,7 +1703,7 @@ export class PositionGapRuntimeStore {
 				!["reserved", "ledgered", "submitting"].includes(before.status) &&
 				!recoverableAmbiguity
 			)
-				return false;
+				return null;
 			const durableDetail = recoverableAmbiguity
 				? (before.errorDetail ?? detail)
 				: detail;
@@ -1710,7 +1723,7 @@ export class PositionGapRuntimeStore {
 					),
 				)
 				.returning();
-			if (!action) return false;
+			if (!action) return null;
 			await tx
 				.update(polyPositionGapReservations)
 				.set({
@@ -1756,7 +1769,7 @@ export class PositionGapRuntimeStore {
 						),
 					);
 			}
-			return true;
+			return before.status;
 		});
 	}
 
