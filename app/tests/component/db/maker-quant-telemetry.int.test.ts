@@ -434,7 +434,11 @@ describe("poly_maker_quant_telemetry & poly.account.maker-ledger-snapshot.v1", (
 
 	it("runs poly.account.maker-ledger-snapshot.v1 via executeAccountRead & createNodeAiMakerQuantReader", async () => {
 		const appDb = getAppDb();
-		const callAs = (principalId: string, accountId = ACCOUNT_A) =>
+		const callAs = (
+			principalId: string,
+			accountId = ACCOUNT_A,
+			mode?: "paper",
+		) =>
 			executeAccountRead({
 				db: appDb,
 				ctx: {
@@ -450,6 +454,7 @@ describe("poly_maker_quant_telemetry & poly.account.maker-ledger-snapshot.v1", (
 					billing_account_id: accountId,
 					since: sinceIso,
 					until: untilIso,
+					...(mode ? { mode } : {}),
 				},
 				eventName: "feature.poly_account.maker_ledger_snapshot.complete",
 				handler: makerLedgerSnapshotAccountReadHandler("production"),
@@ -497,6 +502,23 @@ describe("poly_maker_quant_telemetry & poly.account.maker-ledger-snapshot.v1", (
 			COND_DECISION_CONTAM.toLowerCase(),
 		);
 		expect(ownerRes.data.telemetry?.cancel_p95_ms).toBe(450);
+		expect(ownerRes.data.mode).toBe("live");
+
+		// task.1791071245: mode=paper reads only the paper fill (50 shares at 0.40) and echoes the mode.
+		const paperRes = await callAs(OWNER_A, ACCOUNT_A, "paper");
+		expect(paperRes.status).toBe("ok");
+		if (paperRes.status === "ok") {
+			expect(paperRes.data.mode).toBe("paper");
+			const paperLeg = paperRes.data.legs.find(
+				(l) => l.condition_id === COND_CLEAN.toLowerCase(),
+			);
+			expect(paperLeg).toMatchObject({
+				shares: 50,
+				notional_usd: 20,
+				fills_count: 1,
+			});
+			expect(paperRes.data.maker_open_orders).toBe(0);
+		}
 
 		// NODE_AI_PRINCIPAL_ID requires grant
 		const reader = createNodeAiMakerQuantReader({ db: () => appDb, log });

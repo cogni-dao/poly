@@ -107,7 +107,7 @@ const DISCOVERY_NAMES: Record<
 		action: "readAlgorithmNetPnl",
 		endpoint: "algorithmNetPnl",
 	},
-	// story.5043 Task B — saved live maker fill legs, open orders, outcomes, and telemetry.
+	// story.5043 Task B — saved maker fill legs (live by default, paper on request), open orders, outcomes, and telemetry.
 	"poly.account.maker-ledger-snapshot.v1": {
 		action: "readMakerLedgerSnapshot",
 		endpoint: "makerLedgerSnapshot",

@@ -534,7 +534,7 @@ export type PolyAccountAlgorithmsResponse = z.infer<
 	typeof polyAccountReadAlgorithmsOperation.output
 >;
 
-/** Saved-facts live market-maker ledger snapshot (`story.5043` Task B). */
+/** Saved-facts market-maker ledger snapshot, live by default, paper on request (`story.5043` Task B, task.1791071245). */
 export const polyAccountReadMakerLedgerSnapshotOperation =
 	defineAccountReadOperation({
 		...polyAccountMakerLedgerSnapshotOperation,

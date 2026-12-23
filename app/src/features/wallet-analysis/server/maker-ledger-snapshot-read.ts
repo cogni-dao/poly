@@ -6,13 +6,14 @@
  * Purpose: Saved-facts SQL aggregation for `poly.account.maker-ledger-snapshot.v1`
  *   (`story.5043` Task B). Runs inside `executeAccountRead`'s `REPEATABLE READ READ ONLY`
  *   app-role transaction with explicit `billing_account_id = accountId` (`ACCOUNT_IS_EXPLICIT`).
+ *   `input.mode` (`live` when omitted, or `paper`) is applied to every fills and decisions read.
  * Scope: SQL reads only. No external HTTP calls, no service-role handles.
  * Invariants:
- *   - ACCOUNT_IS_EXPLICIT: every query filters explicitly by `billing_account_id = accountId` and `mode = 'live'`.
+ *   - ACCOUNT_IS_EXPLICIT: every query filters explicitly by `billing_account_id = accountId` and the requested `mode`.
  *   - BOUNDED_SQL: deterministic sort + `LIMIT 2001` truncation detection on grouped legs and writer-guard queries.
  *   - SHARED_LEDGER_PREDICATES: reuses `restingOrder`, `nonExecutionProven`, and `pendingCutoffSql` from `@/shared/db`.
  *   - CARVE_OUT_1_OUTCOMES: joins `poly_market_outcomes` with `row_number()` + `identity_ambiguous`.
- * Links: story.5043, task.1791071099
+ * Links: story.5043, task.1791071099, task.1791071245
  * @public
  */
 
@@ -85,6 +86,11 @@ export async function getMakerLedgerSnapshotForAccount(
 	await tx.execute(
 		sql.raw(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`),
 	);
+	// task.1791071245: `live` unless the caller asks for `paper`; one handler, one SQL path.
+	const mode = input.mode ?? "live";
+	// A fixed literal from the closed enum, never a bound parameter: the live SQL text stays
+	// byte-identical, and the partial indexes whose predicate is mode = 'live' stay usable.
+	const modeLiteral = mode === "paper" ? sql`'paper'` : sql`'live'`;
 	const sinceIso = input.since;
 	const untilIso = input.until ?? null;
 
@@ -103,7 +109,7 @@ export async function getMakerLedgerSnapshotForAccount(
 				sum(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares})::text AS notional_usd
 			FROM poly_copy_trade_fills
 			WHERE ${polyCopyTradeFills.billingAccountId} = ${accountId}
-				AND ${polyCopyTradeFills.mode} = 'live'
+				AND ${polyCopyTradeFills.mode} = ${modeLiteral}
 				AND ${polyCopyTradeFills.algorithmId} = ${MAKER_ALGORITHM_ID}
 				AND ${polyCopyTradeFills.shares} > 0
 				AND ${polyCopyTradeFills.price} IS NOT NULL
@@ -141,7 +147,7 @@ export async function getMakerLedgerSnapshotForAccount(
 			SELECT COUNT(*)::int AS open_orders
 			FROM poly_copy_trade_fills
 			WHERE ${polyCopyTradeFills.billingAccountId} = ${accountId}
-				AND ${polyCopyTradeFills.mode} = 'live'
+				AND ${polyCopyTradeFills.mode} = ${modeLiteral}
 				AND ${polyCopyTradeFills.algorithmId} = ${MAKER_ALGORITHM_ID}
 				AND ${restingOrder}
 				AND (${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} IN ('unresolved', 'open', 'closing'))
@@ -154,7 +160,7 @@ export async function getMakerLedgerSnapshotForAccount(
 	const conditionStatsMap = await readMakerConditionStats({
 		db: tx,
 		billingAccountId: accountId,
-		mode: "live",
+		mode,
 		conditionIds: distinctConditions.slice(
 			0,
 			MAKER_CONDITION_STATS_MAX_CONDITIONS,
@@ -211,7 +217,7 @@ export async function getMakerLedgerSnapshotForAccount(
 				regexp_replace(lower(${polyCopyTradeFills.marketId}), '^prediction-market:polymarket:', '') AS condition_id
 			FROM poly_copy_trade_fills
 			WHERE ${polyCopyTradeFills.billingAccountId} = ${accountId}
-				AND ${polyCopyTradeFills.mode} = 'live'
+				AND ${polyCopyTradeFills.mode} = ${modeLiteral}
 				AND ${polyCopyTradeFills.algorithmId} IS DISTINCT FROM ${MAKER_ALGORITHM_ID}
 				AND ${polyCopyTradeFills.observedAt} >= ${sinceIso}::timestamptz
 				${untilFillsPred}
@@ -233,7 +239,7 @@ export async function getMakerLedgerSnapshotForAccount(
 				regexp_replace(lower(${polyCopyTradeDecisions.intent}->>'market_id'), '^prediction-market:polymarket:', '') AS condition_id
 			FROM poly_copy_trade_decisions
 			WHERE ${polyCopyTradeDecisions.billingAccountId} = ${accountId}
-				AND ${polyCopyTradeDecisions.mode} = 'live'
+				AND ${polyCopyTradeDecisions.mode} = ${modeLiteral}
 				AND ${polyCopyTradeDecisions.algorithmId} IS DISTINCT FROM ${MAKER_ALGORITHM_ID}
 				AND ${polyCopyTradeDecisions.outcome} = 'placed'
 				AND ${polyCopyTradeDecisions.decidedAt} >= ${sinceIso}::timestamptz
@@ -271,7 +277,7 @@ export async function getMakerLedgerSnapshotForAccount(
 		billing_account_id: accountId,
 		environment,
 		algorithm_id: MAKER_ALGORITHM_ID,
-		mode: "live",
+		mode,
 		since: sinceIso,
 		until: untilIso,
 		fills_truncated: fillsTruncated,
