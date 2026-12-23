@@ -458,7 +458,11 @@ describe("known-order failure boundary diagnostics", () => {
         return { found: receipt({ order_id: orderId }) };
       });
       const h = harness([row({ client_order_id: "a1", order_id: "v1" })], get);
-      const list = vi.fn(async (_opts?: unknown) => [row({ client_order_id: "a1", order_id: "v1" })]);
+      // Like the real read: rows of an excluded account are not returned.
+      const list = vi.fn(async (opts?: { excludeAccounts?: Array<{ billingAccountId: string; mode: string }> }) =>
+        opts?.excludeAccounts?.some((a) => a.billingAccountId === "acct-1" && a.mode === "live")
+          ? []
+          : [row({ client_order_id: "a1", order_id: "v1" })]);
       (h.deps.ledger as unknown as { listOpenOrPending: typeof list }).listOpenOrPending = list;
       let nowMs = NOW.getTime();
       h.deps.clock = () => new Date(nowMs);
