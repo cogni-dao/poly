@@ -13,7 +13,8 @@
  */
 
 import { polyCopyTradeFills } from "@cogni/db-schema/copy-trade";
-import { sql } from "drizzle-orm";
+import { and, sql } from "drizzle-orm";
+import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 
 export const nonTerminalPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} NOT IN ('closed','redeemed','loser','dust','abandoned'))`;
 export const activeRestingPositionLifecycle = sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} IN ('unresolved','open','closing'))`;
@@ -108,4 +109,45 @@ export function feeProvenanceRetryReadySql(nowIso: string) {
     THEN (${polyCopyTradeFills.attributes}->>'fee_provenance_next_retry_at')::timestamptz <= ${nowIso}::timestamptz
     ELSE true
   END`;
+}
+
+/** The last time the reconciler (or a write) touched a ledger row; the reconciler reads the stalest first. */
+export const reconcileAttemptAt = sql`GREATEST(${polyCopyTradeFills.updatedAt}, COALESCE(${polyCopyTradeFills.syncedAt}, ${polyCopyTradeFills.createdAt}))`;
+
+/** A row is read by the reconciler only once it has been untouched this long. */
+export const RECONCILE_OLDER_THAN_MS_DEFAULT = 30_000;
+/** One reconciler pass reads at most this many rows. */
+export const RECONCILE_LIMIT_DEFAULT = 200;
+
+/**
+ * task.1791071195 stage 1 - the ONE statement of the order reconciler's cross-tenant read of
+ * unresolved orders. The ledger executes it and the `fills-unresolved-report` job runs
+ * `EXPLAIN (FORMAT JSON)` over the same builder, so the explained plan cannot drift from the
+ * executed statement. Not a gate: it only names what is read.
+ */
+export function buildUnresolvedOrdersQuery(
+	db: PostgresJsDatabase<Record<string, unknown>>,
+	opts?: { olderThanMs?: number | undefined; limit?: number | undefined },
+) {
+	const olderThanMs = opts?.olderThanMs ?? RECONCILE_OLDER_THAN_MS_DEFAULT;
+	const limit = opts?.limit ?? RECONCILE_LIMIT_DEFAULT;
+	return db
+		.select()
+		.from(polyCopyTradeFills)
+		.where(
+			and(
+				unresolvedOrder,
+				sql`${reconcileAttemptAt} < now() - make_interval(secs => ${olderThanMs} / 1000.0)`,
+			),
+		)
+		.orderBy(
+			// bug.5060 - rows with an exact venue order id are the only ones the
+			// reconciler can resolve; never let permanently-unidentified rows
+			// (no order_id) crowd them out of the bounded batch.
+			sql`(${polyCopyTradeFills.orderId} IS NULL)`,
+			reconcileAttemptAt,
+			polyCopyTradeFills.createdAt,
+			polyCopyTradeFills.clientOrderId,
+		)
+		.limit(limit);
 }

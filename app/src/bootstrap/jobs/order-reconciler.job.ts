@@ -61,6 +61,7 @@
  */
 
 // TODO(task.0329): redemption-sync will add `getOperatorPositions` back.
+import { randomUUID } from "node:crypto";
 import type {
 	GetOrderResult,
 	LoggerPort,
@@ -87,6 +88,11 @@ import {
 	paperSavedFillTerminal,
 	tradeHistoryZeroObservation,
 } from "@/features/trading";
+import {
+	RECONCILE_LIMIT_DEFAULT,
+	RECONCILE_OLDER_THAN_MS_DEFAULT,
+} from "@/shared/db/order-ledger-predicates";
+import { failureFields } from "@/shared/observability/db-error-fields";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 
@@ -167,8 +173,10 @@ function hasSettledMakerCancelAck(
 	return true;
 }
 const POLYMARKET_MARKET_PREFIX = "prediction-market:polymarket:";
-const DEFAULT_OLDER_THAN_MS = 30_000;
-const DEFAULT_LIMIT = 200;
+// task.1791071195: the read's defaults live with its statement in shared/db, so the
+// fills-unresolved-report job explains exactly what this job executes.
+const DEFAULT_OLDER_THAN_MS = RECONCILE_OLDER_THAN_MS_DEFAULT;
+const DEFAULT_LIMIT = RECONCILE_LIMIT_DEFAULT;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public interface
@@ -326,14 +334,46 @@ function receiptFillSource(row: LedgerRow, receipt: OrderReceipt) {
  */
 export async function runReconcileOnce(
 	deps: OrderReconcilerDeps,
+	tickId?: string,
 ): Promise<void> {
 	const log = deps.logger.child({ component: "order-reconciler" });
 	const clock = deps.clock ?? (() => new Date());
 
-	const rows: LedgerRow[] = await deps.ledger.listOpenOrPending({
-		olderThanMs: DEFAULT_OLDER_THAN_MS,
-		limit: DEFAULT_LIMIT,
-	});
+	// task.1791071195: time the cross-tenant list read. `duration_ms` includes the wait for the
+	// one service-pool connection, so it overstates statement time; a 57014 proves the statement
+	// itself ran past the cap. The failure line names the phase and the SQLSTATE (`sqlstate`, its
+	// own key: `errorCode` stays the constant the tick catch logs) and rethrows to the tick catch.
+	const listStartedAt = Date.now();
+	let rows: LedgerRow[];
+	try {
+		rows = await deps.ledger.listOpenOrPending({
+			olderThanMs: DEFAULT_OLDER_THAN_MS,
+			limit: DEFAULT_LIMIT,
+		});
+	} catch (err: unknown) {
+		const fields = failureFields(err);
+		log.error(
+			{
+				event: EVENT_NAMES.POLY_MIRROR_RECONCILE_LIST_OPEN_FAILED,
+				phase: "list_open",
+				tick_id: tickId,
+				duration_ms: Date.now() - listStartedAt,
+				sqlstate: fields.causeCode ?? fields.errorCode ?? "unknown",
+				errorName: fields.errorName,
+			},
+			"order reconciler: list of unresolved orders failed",
+		);
+		throw err;
+	}
+	log.info(
+		{
+			event: EVENT_NAMES.POLY_MIRROR_RECONCILE_LIST_OPEN,
+			tick_id: tickId,
+			duration_ms: Date.now() - listStartedAt,
+			rows: rows.length,
+		},
+		"order reconciler: listed unresolved orders (duration includes the pool wait)",
+	);
 
 	// Collect ids for which getOrder returned a typed answer (found OR not_found).
 	// Rows where getOrder threw (network error) are excluded — their staleness
@@ -930,19 +970,28 @@ export function startOrderReconciler(
 	let lastTickAt: Date | null = null;
 
 	async function tick(): Promise<void> {
+		const tickId = randomUUID().slice(0, 8);
+		const tickStartedAt = Date.now();
 		try {
-			await runReconcileOnce(deps);
+			await runReconcileOnce(deps, tickId);
 			// Stamp AFTER the full tick (including markSynced) succeeds.
 			lastTickAt = new Date();
 		} catch (err: unknown) {
 			// Belt-and-suspenders: `runReconcileOnce` already catches per-row errors.
 			// Anything escaping here is a structural bug (e.g. ledger query threw).
 			deps.metrics.incr(ORDER_RECONCILER_METRICS.errorsTotal, {});
+			// task.1791071195: `errorCode` stays the constant (the filter behind the failure
+			// counts); the SQLSTATE rides under `sqlstate`, joined to `list_open_failed` by tick_id.
+			const fields = failureFields(err);
 			log.error(
 				{
 					event: EVENT_NAMES.POLY_MIRROR_RECONCILE_TICK_ERROR,
 					errorCode: "tick_escaped_handler",
 					...safeErrorDimensions(err),
+					tick_id: tickId,
+					duration_ms: Date.now() - tickStartedAt,
+					sqlstate: fields.causeCode ?? fields.errorCode ?? "unknown",
+					errorName: fields.errorName,
 				},
 				"order reconciler: tick threw (continuing)",
 			);

@@ -10,6 +10,7 @@
 ## Purpose
 
 Job modules that wire business logic to the application container for ops-triggered tasks (CLI and internal routes). Each job acquires an advisory lock, resolves dependencies from the container, and delegates to a service function.
+- `fills-unresolved-report.job.ts` (task.1791071195): leader-only, first run 75 s after leadership then hourly, three separate read-only transactions on the service pool (`statement_timeout` 5s each) that log `poly.fills_unresolved.report`: the `poly_copy_trade_fills` status mix and statistics, the plan of the exact order-reconciler statement, and the count of rows matching the unresolved predicate, one code per step. Reads only; refuses nothing.
 
 ## Pointers
 

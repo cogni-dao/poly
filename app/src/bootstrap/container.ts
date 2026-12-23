@@ -558,6 +558,8 @@ let _pnlDigestBackfillStop: (() => void) | null = null;
 let _feeProvenanceReconcilerStop: (() => void) | null = null;
 // Database storage telemetry sampler (task.1791071027). Catalog reads only.
 let _dbStorageTelemetryStop: (() => void) | null = null;
+// Unresolved-orders read report (task.1791071195). Read-only, service pool.
+let _fillsUnresolvedReportStop: (() => void) | null = null;
 // Production twin follower (task.1791071152). Preview and candidate-a only.
 let _makerTwinFollowStop: (() => void) | null = null;
 
@@ -738,6 +740,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_dbStorageTelemetryStop = null;
+	}
+	if (_fillsUnresolvedReportStop) {
+		try {
+			_fillsUnresolvedReportStop();
+		} catch {
+			// Best-effort.
+		}
+		_fillsUnresolvedReportStop = null;
 	}
 	if (_makerTwinFollowStop) {
 		try {
@@ -3008,6 +3018,47 @@ function createContainer(): Container {
 						err_code,
 					},
 					"fee provenance reconciler boot failed",
+				);
+			}
+		})();
+
+		// task.1791071195 — hourly read-only report of the order reconciler's
+		// unresolved-orders read: status mix, plan of the exact statement, predicate
+		// count, one code per step. Service pool, three short transactions.
+		void (async () => {
+			try {
+				const { startFillsUnresolvedReportJob } = await import(
+					"@/bootstrap/jobs/fills-unresolved-report.job"
+				);
+				const fillsReportStop = asCaller("fills-unresolved-report-job", startFillsUnresolvedReportJob)({
+					db: {
+						builder: serviceDb,
+						transaction: (
+							fn: (
+								tx: import("@/adapters/server/db/fills-unresolved-report").FillsReportTx,
+							) => Promise<unknown>,
+						) =>
+							serviceDb.transaction((tx) =>
+								fn(tx as unknown as import("@/adapters/server/db/fills-unresolved-report").FillsReportTx),
+							),
+					} as unknown as import("@/adapters/server/db/fills-unresolved-report").FillsReportDb,
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					deployEnvironment: env.DEPLOY_ENVIRONMENT,
+				});
+				// task.5016 — leadership was lost while this boot was in flight.
+				if (epoch !== _jobsEpoch) {
+					fillsReportStop();
+					return;
+				}
+				_fillsUnresolvedReportStop = fillsReportStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: "poly.fills_unresolved.boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"fills unresolved report boot failed",
 				);
 			}
 		})();

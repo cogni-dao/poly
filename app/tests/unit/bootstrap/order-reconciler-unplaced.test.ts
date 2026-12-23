@@ -398,7 +398,8 @@ describe("known-order failure boundary diagnostics", () => {
     if (stage === "persist_status") h.updateStatus.mockRejectedValueOnce(databaseFailure("23514"));
     if (stage === "notify_order_changed") callback.mockImplementationOnce(fail);
     if (stage === "record_update_metric") vi.mocked(h.deps.metrics.incr).mockImplementationOnce(fail);
-    if (stage === "log_status_updated") h.leaf.info.mockImplementationOnce(fail);
+    // task.1791071195: the first info call of a tick is now the list_open line; the failure targets the second (log_status_updated).
+    if (stage === "log_status_updated") h.leaf.info.mockImplementationOnce(() => undefined).mockImplementationOnce(fail);
     await runReconcileOnce(h.deps);
     const postWrite = stage !== "prepare_status_update" && stage !== "persist_status";
     expect(committed).toEqual(postWrite ? ["coid-1", "coid-2"] : ["coid-2"]);

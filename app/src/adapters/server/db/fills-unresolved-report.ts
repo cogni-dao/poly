@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@adapters/server/db/fills-unresolved-report`
+ * Purpose: Name why the order reconciler's cross-tenant read of unresolved orders is slow or fails on preview (task.1791071195 stage 1): the table's status mix and
+ *   statistics, the plan of the exact reconciler statement, and how long the exact unresolved predicate takes to count. It changes nothing.
+ * Scope: Three independent bounded read-only transactions and the pure shaping of their rows. No scheduling (the job owns cadence), no writes.
+ * Invariants:
+ *   - READ_ONLY: every statement is a SELECT or an EXPLAIN without ANALYZE; each transaction is `SET TRANSACTION READ ONLY`.
+ *   - STEPS_ARE_INDEPENDENT: facts, plan and count each run in their own transaction with their own `statement_timeout = '5s'`, so a timeout (57014) in one cannot abort
+ *     another and the one-connection service pool is released between steps. The 5 s bounds only this diagnostic; it is not a limit on any product statement.
+ *   - SAME_STATEMENT_AS_THE_LEDGER: the plan is of `buildUnresolvedOrdersQuery` (shared/db), the builder the ledger executes. EXPLAIN plans with the bound values (a custom
+ *     plan); the executed prepared statement may switch to a generic plan after five runs. Estimates only: the jsonb predicate's selectivity is a default guess, and scan
+ *     time and sort time are not separable from them.
+ *   - EXPECTED_COUNT_TIMEOUT: the count runs the expensive predicate under 5 s on an environment where the statement takes 6-7 s, so a 57014 is the expected outcome and
+ *     reads only as "over 5 s"; the candidate-status counts of the facts step are the cost signal (rows put through the jsonb proofs). A 22P02 would instead name a bad
+ *     `filled_size_usdc` reaching the unguarded `::numeric` cast of `acceptedReservation`.
+ *   - CODE_ONLY: a failed step reports `sqlstate` and `errorName` from `failureFields`, never a message (NEVER_THE_MESSAGE_OR_DETAIL).
+ * Side-effects: three short read-only transactions on the service pool.
+ * Links: https://poly.cognidao.org/knowledge/poly-runtime-budgets, https://poly.cognidao.org/knowledge/poly-service-pool-statements, work/items/task.1791071195
+ * @public
+ */
+
+import { type SQL, sql } from "drizzle-orm";
+import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
+import {
+	buildUnresolvedOrdersQuery,
+	unresolvedOrder,
+} from "@/shared/db/order-ledger-predicates";
+import { failureFields } from "@/shared/observability/db-error-fields";
+
+/** The statuses the unresolved predicate can match; rows in these statuses are the reconciler's candidates. */
+export const CANDIDATE_STATUSES = [
+	"pending",
+	"open",
+	"partial",
+	"error",
+	"canceled",
+] as const;
+
+export interface FillsReportTx {
+	execute(query: SQL): Promise<unknown>;
+}
+
+export interface FillsReportDb {
+	/** Builds the reconciler statement; nothing runs on the connection until a transaction executes it. */
+	readonly builder: PostgresJsDatabase<Record<string, unknown>>;
+	transaction<T>(fn: (tx: FillsReportTx) => Promise<T>): Promise<T>;
+}
+
+export interface StepFailure {
+	readonly ok: false;
+	readonly durationMs: number;
+	readonly sqlstate: string;
+	readonly errorName: string;
+}
+
+export interface FactsStep {
+	readonly ok: true;
+	readonly durationMs: number;
+	readonly byStatus: Readonly<Record<string, number>>;
+	readonly candidates: number;
+	readonly stats: {
+		readonly liveTuples: number;
+		readonly deadTuples: number;
+		readonly lastAnalyze: string | null;
+		readonly lastAutoanalyze: string | null;
+	} | null;
+}
+
+export interface PlanSummary {
+	readonly topNode: string;
+	readonly relations: readonly string[];
+	readonly indexes: readonly string[];
+	readonly nodeTypes: readonly string[];
+	readonly estimatedRows: number;
+	readonly totalCost: number;
+}
+
+export interface PlanStep {
+	readonly ok: true;
+	readonly durationMs: number;
+	readonly plan: PlanSummary | null;
+}
+
+export interface CountStep {
+	readonly ok: true;
+	readonly durationMs: number;
+	readonly unresolved: number;
+}
+
+export interface FillsUnresolvedReport {
+	readonly facts: FactsStep | StepFailure;
+	readonly plan: PlanStep | StepFailure;
+	readonly count: CountStep | StepFailure;
+}
+
+/** `execute()` returns a bare array on postgres-js and `{ rows }` on node-postgres. */
+const rowsOf = (result: unknown): Record<string, unknown>[] =>
+	Array.isArray(result)
+		? (result as Record<string, unknown>[])
+		: (((result as { rows?: Record<string, unknown>[] } | null)?.rows ??
+				[]) as Record<string, unknown>[]);
+
+function count(value: unknown): number {
+	const parsed = typeof value === "number" ? value : Number(value);
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+const iso = (value: unknown): string | null =>
+	value instanceof Date
+		? value.toISOString()
+		: typeof value === "string" && value.length > 0
+			? value
+			: null;
+
+const FACTS_STATUS_SQL = sql`
+  SELECT status::text AS status, count(*)::text AS rows
+    FROM poly_copy_trade_fills
+   GROUP BY status`;
+
+const FACTS_STATS_SQL = sql`
+  SELECT n_live_tup::text AS live_tuples, n_dead_tup::text AS dead_tuples,
+         last_analyze, last_autoanalyze
+    FROM pg_stat_user_tables
+   WHERE relname = 'poly_copy_trade_fills'`;
+
+const COUNT_SQL = sql`
+  SELECT count(*)::text AS unresolved
+    FROM poly_copy_trade_fills
+   WHERE ${unresolvedOrder}`;
+
+/** Pure: the facts rows. A row without a status is dropped. */
+export function shapeFacts(
+	statusRows: readonly Record<string, unknown>[],
+	statsRow: Record<string, unknown> | undefined,
+	durationMs: number,
+): FactsStep {
+	const byStatus: Record<string, number> = {};
+	for (const row of statusRows) {
+		if (typeof row.status === "string" && row.status.length > 0) {
+			byStatus[row.status] = count(row.rows);
+		}
+	}
+	const candidates = CANDIDATE_STATUSES.reduce(
+		(sum, status) => sum + (byStatus[status] ?? 0),
+		0,
+	);
+	return {
+		ok: true,
+		durationMs,
+		byStatus,
+		candidates,
+		stats: statsRow
+			? {
+					liveTuples: count(statsRow.live_tuples),
+					deadTuples: count(statsRow.dead_tuples),
+					lastAnalyze: iso(statsRow.last_analyze),
+					lastAutoanalyze: iso(statsRow.last_autoanalyze),
+				}
+			: null,
+	};
+}
+
+interface PlanNode {
+	"Node Type"?: unknown;
+	"Relation Name"?: unknown;
+	"Index Name"?: unknown;
+	"Plan Rows"?: unknown;
+	"Total Cost"?: unknown;
+	Plans?: unknown;
+}
+
+/** Pure: summarise one `EXPLAIN (FORMAT JSON)` result row (`QUERY PLAN` is a parsed array or its JSON text). */
+export function summarizePlan(
+	row: Record<string, unknown> | undefined,
+): PlanSummary | null {
+	let raw: unknown = row?.["QUERY PLAN"];
+	if (typeof raw === "string") {
+		try {
+			raw = JSON.parse(raw);
+		} catch {
+			return null;
+		}
+	}
+	const root = (Array.isArray(raw) ? raw[0] : raw) as
+		| { Plan?: PlanNode }
+		| undefined;
+	const top = root?.Plan;
+	if (!top || typeof top !== "object") return null;
+	const relations = new Set<string>();
+	const indexes = new Set<string>();
+	const nodeTypes = new Set<string>();
+	const walk = (node: PlanNode): void => {
+		if (typeof node["Node Type"] === "string") nodeTypes.add(node["Node Type"]);
+		if (typeof node["Relation Name"] === "string")
+			relations.add(node["Relation Name"]);
+		if (typeof node["Index Name"] === "string")
+			indexes.add(node["Index Name"]);
+		if (Array.isArray(node.Plans)) {
+			for (const child of node.Plans) walk(child as PlanNode);
+		}
+	};
+	walk(top);
+	return {
+		topNode: typeof top["Node Type"] === "string" ? top["Node Type"] : "unknown",
+		relations: [...relations],
+		indexes: [...indexes],
+		nodeTypes: [...nodeTypes],
+		estimatedRows: count(top["Plan Rows"]),
+		totalCost: count(top["Total Cost"]),
+	};
+}
+
+function failed(err: unknown, startedAt: number): StepFailure {
+	const fields = failureFields(err);
+	return {
+		ok: false,
+		durationMs: Date.now() - startedAt,
+		sqlstate: fields.causeCode ?? fields.errorCode ?? "unknown",
+		errorName: fields.errorName,
+	};
+}
+
+async function readOnlyTx<T>(
+	db: FillsReportDb,
+	fn: (tx: FillsReportTx) => Promise<T>,
+): Promise<T> {
+	return db.transaction(async (tx) => {
+		await tx.execute(sql`SET TRANSACTION READ ONLY`);
+		await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
+		return fn(tx);
+	});
+}
+
+/** Three independent bounded read-only steps; a step that fails reports its code and the others still run. */
+export async function sampleFillsUnresolvedReport(
+	db: FillsReportDb,
+): Promise<FillsUnresolvedReport> {
+	const factsStartedAt = Date.now();
+	const facts = await readOnlyTx(db, async (tx) => {
+		const statusRows = rowsOf(await tx.execute(FACTS_STATUS_SQL));
+		const statsRow = rowsOf(await tx.execute(FACTS_STATS_SQL))[0];
+		return shapeFacts(statusRows, statsRow, Date.now() - factsStartedAt);
+	}).catch((err: unknown) => failed(err, factsStartedAt));
+
+	const planStartedAt = Date.now();
+	const plan = await readOnlyTx(db, async (tx) => {
+		const query = buildUnresolvedOrdersQuery(db.builder);
+		const rows = rowsOf(
+			await tx.execute(sql`EXPLAIN (FORMAT JSON) ${query}`),
+		);
+		return {
+			ok: true as const,
+			durationMs: Date.now() - planStartedAt,
+			plan: summarizePlan(rows[0]),
+		};
+	}).catch((err: unknown) => failed(err, planStartedAt));
+
+	// Last: the expensive predicate; a timeout here is the expected outcome on preview.
+	const countStartedAt = Date.now();
+	const counted = await readOnlyTx(db, async (tx) => {
+		const row = rowsOf(await tx.execute(COUNT_SQL))[0];
+		return {
+			ok: true as const,
+			durationMs: Date.now() - countStartedAt,
+			unresolved: count(row?.unresolved),
+		};
+	}).catch((err: unknown) => failed(err, countStartedAt));
+
+	return { facts, plan, count: counted };
+}

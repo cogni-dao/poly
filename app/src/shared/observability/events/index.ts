@@ -82,6 +82,12 @@ export const EVENT_NAMES = {
 	// Reconciler skipped an account with no buildable executor (bug.5050): one per account per tick.
 	POLY_MIRROR_RECONCILE_ACCOUNT_UNAVAILABLE:
 		"poly.mirror.reconcile.account_unavailable",
+	// Reconciler list read (task.1791071195): one line per tick with duration_ms and rows; the failure line names phase and sqlstate.
+	POLY_MIRROR_RECONCILE_LIST_OPEN: "poly.mirror.reconcile.list_open",
+	POLY_MIRROR_RECONCILE_LIST_OPEN_FAILED:
+		"poly.mirror.reconcile.list_open_failed",
+	// Hourly read-only report of the unresolved-orders read (task.1791071195): table facts, plan summary, predicate count, one code per step.
+	POLY_FILLS_UNRESOLVED_REPORT: "poly.fills_unresolved.report",
 	// Position-gap lineage retention (task.1791071028, poly-storage-retention). Pruned: delete-mode tick with rows/bytes per table.
 	POLY_DB_RETENTION_PRUNED: "poly.db_retention.pruned",
 	// Production dry run: exact rows and stored bytes a delete would remove, for the human delete decision.
