@@ -360,6 +360,7 @@ describe("db storage telemetry job", () => {
 		);
 		expect(sampled?.[0]).toMatchObject({
 			database_bytes: 5000,
+			persisted: true,
 			top_relations: [
 				{ relation: "big", bytes: 4000 },
 				{ relation: "small", bytes: 10 },
@@ -612,10 +613,10 @@ describe("db storage telemetry job", () => {
 			),
 		).toBe(false);
 		expect(
-			logger.info.mock.calls.some(
+			logger.info.mock.calls.find(
 				(c) => c[0]?.event === EVENT_NAMES.POLY_DB_STORAGE_SAMPLED,
-			),
-		).toBe(true);
+			)?.[0],
+		).toMatchObject({ persisted: false });
 		expect((await polyDbDatabaseBytes.get()).values[0]?.value).toBe(3);
 
 		await vi.advanceTimersByTimeAsync(DB_STORAGE_POLL_MS);

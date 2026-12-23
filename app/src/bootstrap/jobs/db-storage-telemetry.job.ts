@@ -82,8 +82,10 @@ export function startDbStorageTelemetryJob(
 			const sampledAtMs = Date.now();
 			publishStorageGauges(sample, sampledAtMs);
 			// bug.5326: the runway metric reads this row, not the gauges. Its failure never fails the sample.
+			let persisted = false;
 			try {
 				await persistStorageSample(deps.db, sample, sampledAtMs);
+				persisted = true;
 			} catch (persistErr: unknown) {
 				const persistFields = failureFields(persistErr);
 				log.warn(
@@ -99,6 +101,7 @@ export function startDbStorageTelemetryJob(
 				{
 					event: EVENT_NAMES.POLY_DB_STORAGE_SAMPLED,
 					database_bytes: sample.databaseBytes,
+					persisted,
 					top_relations: topRelationsForLog(sample),
 					duration_ms: Date.now() - startedAt,
 				},
