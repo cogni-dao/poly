@@ -150,22 +150,30 @@ export function placementFailureNonExecutionProof(
 
 /**
  * Release a BUY action as known-rejected, then mark its ledger row errored.
- * The row carries `proof` only when the action itself transitioned here: a
- * row whose action had already moved on keeps today's unproven error.
+ * The row carries `proof` only when this call moved the action. A proof that
+ * rests on the action never having been submitted (`requireUnsubmitted`) also
+ * needs it to have moved from `reserved` or `ledgered`: an action another
+ * process already moved to `submitting` may be on the venue (bug.5322). A
+ * proof read off this call's own placement error does not depend on row state.
  */
 export async function retireBuyAction(
 	deps: {
-		store: Pick<PositionGapRuntimeStore, "markKnownRejected">;
+		store: Pick<PositionGapRuntimeStore, "markKnownRejectedFrom">;
 		ledger: Pick<OrderLedger, "markError">;
 	},
 	action: { id: string; clientOrderId: string },
 	detail: string,
 	proof: NonExecutionProof | null,
+	requireUnsubmitted: boolean,
 ): Promise<void> {
-	const retired = await deps.store.markKnownRejected(action.id, detail);
+	const from = await deps.store.markKnownRejectedFrom(action.id, detail);
+	const proven =
+		proof !== null &&
+		from !== null &&
+		(!requireUnsubmitted || from === "reserved" || from === "ledgered");
 	await deps.ledger.markError({
 		client_order_id: action.clientOrderId,
 		error: detail,
-		...(retired && proof ? { non_execution_proof: proof } : {}),
+		...(proven ? { non_execution_proof: proof } : {}),
 	});
 }

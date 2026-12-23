@@ -1567,6 +1567,7 @@ export function startPositionGapActor(
 					{ id: buy.id, clientOrderId: prepared.clientOrderId },
 					detail,
 					preDispatchProof("pending_insert_failed"),
+					true,
 				);
 				await tenantLedger.recordDecision({
 					...decisionBase,
@@ -1596,6 +1597,7 @@ export function startPositionGapActor(
 					{ id: buy.id, clientOrderId: prepared.clientOrderId },
 					detail,
 					preDispatchProof("assignment_retired"),
+					true,
 				);
 				await tenantLedger.recordDecision({
 					...decisionBase,
@@ -1672,6 +1674,7 @@ export function startPositionGapActor(
 							error,
 							new Date(now()).toISOString(),
 						),
+						false,
 					);
 					await tenantLedger.recordDecision({
 						...decisionBase,
@@ -1832,6 +1835,7 @@ export function startPositionGapActor(
 					action,
 					`runtime_${reason}`,
 					preDispatchProof(`runtime_${reason}`),
+					true,
 				);
 			}
 			if (

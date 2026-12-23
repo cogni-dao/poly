@@ -110,66 +110,67 @@ describe("retireBuyAction (sites: pending insert failed, assignment retired, kno
 		reason: "assignment_retired",
 		observed_at: AT,
 	};
-
-	it("releases the action first, then writes the proof when the action transitioned", async () => {
+	const retire = async (
+		from: string | null,
+		withProof: typeof proof | null,
+		requireUnsubmitted: boolean,
+	) => {
 		const calls: string[] = [];
-		const markKnownRejected = vi.fn(async () => {
-			calls.push("markKnownRejected");
-			return true;
+		const markKnownRejectedFrom = vi.fn(async () => {
+			calls.push("markKnownRejectedFrom");
+			return from;
 		});
 		const markError = vi.fn(async () => {
 			calls.push("markError");
 		});
 		await retireBuyAction(
-			{ store: { markKnownRejected }, ledger: { markError } as never },
+			{ store: { markKnownRejectedFrom }, ledger: { markError } as never },
 			{ id: "action-1", clientOrderId: "coid-1" },
 			"assignment retired before venue dispatch",
-			proof,
+			withProof,
+			requireUnsubmitted,
 		);
-		expect(calls).toEqual(["markKnownRejected", "markError"]);
-		expect(markKnownRejected).toHaveBeenCalledWith(
+		expect(calls).toEqual(["markKnownRejectedFrom", "markError"]);
+		expect(markKnownRejectedFrom).toHaveBeenCalledWith(
 			"action-1",
 			"assignment retired before venue dispatch",
 		);
-		expect(markError).toHaveBeenCalledWith({
-			client_order_id: "coid-1",
-			error: "assignment retired before venue dispatch",
+		return markError.mock.calls[0]?.[0];
+	};
+	const unproven = {
+		client_order_id: "coid-1",
+		error: "assignment retired before venue dispatch",
+	};
+
+	it.each(["reserved", "ledgered"])(
+		"a pre-dispatch site writes the proof when the action moved from %s",
+		async (from) => {
+			expect(await retire(from, proof, true)).toEqual({
+				...unproven,
+				non_execution_proof: proof,
+			});
+		},
+	);
+
+	it("a pre-dispatch site writes no proof when the action moved from submitting (another process may have dispatched it)", async () => {
+		expect(await retire("submitting", proof, true)).toEqual(unproven);
+	});
+
+	it("an error-derived proof (knownNoOrder) holds from submitting", async () => {
+		expect(await retire("submitting", proof, false)).toEqual({
+			...unproven,
 			non_execution_proof: proof,
 		});
 	});
 
-	it("keeps today's unproven error when the action had already moved on", async () => {
-		const markError = vi.fn(async () => undefined);
-		await retireBuyAction(
-			{
-				store: { markKnownRejected: vi.fn(async () => false) },
-				ledger: { markError } as never,
-			},
-			{ id: "action-1", clientOrderId: "coid-1" },
-			"pending insert failed",
-			proof,
-		);
-		expect(markError).toHaveBeenCalledWith({
-			client_order_id: "coid-1",
-			error: "pending insert failed",
-		});
+	it("keeps today's unproven error when the action did not move", async () => {
+		expect(await retire(null, proof, true)).toEqual(unproven);
+		expect(await retire(null, proof, false)).toEqual(unproven);
 	});
 
 	it("keeps today's unproven error when the failure has no proof", async () => {
-		const markError = vi.fn(async () => undefined);
-		await retireBuyAction(
-			{
-				store: { markKnownRejected: vi.fn(async () => true) },
-				ledger: { markError } as never,
-			},
-			{ id: "action-1", clientOrderId: "coid-1" },
-			"insufficient_balance",
-			null,
-		);
-		expect(markError).toHaveBeenCalledWith({
-			client_order_id: "coid-1",
-			error: "insufficient_balance",
-		});
+		expect(await retire("ledgered", null, true)).toEqual(unproven);
+		expect(await retire("submitting", null, false)).toEqual(unproven);
 	});
 });
 
@@ -191,7 +192,7 @@ describe("runtime teardown (site: cancelAll on a reserved or ledgered action)", 
 			limitPrice: 0.5,
 			status: "ledgered",
 		};
-		const markKnownRejected = vi.fn(async () => true);
+		const markKnownRejectedFrom = vi.fn(async () => "ledgered");
 		const markError = vi.fn(async () => undefined);
 		const placeBuy = vi.fn();
 		const logger = {
@@ -230,7 +231,7 @@ describe("runtime teardown (site: cancelAll on a reserved or ledgered action)", 
 					openBuyOrders: [],
 					activeBuys: [ledgered],
 				})),
-				markKnownRejected,
+				markKnownRejectedFrom,
 			} as never,
 			ledger: { markError } as never,
 			getExecutionMode: vi.fn(async () => "paper" as const),
@@ -247,7 +248,7 @@ describe("runtime teardown (site: cancelAll on a reserved or ledgered action)", 
 		});
 
 		await vi.waitFor(() => expect(markError).toHaveBeenCalled());
-		expect(markKnownRejected).toHaveBeenCalledWith(
+		expect(markKnownRejectedFrom).toHaveBeenCalledWith(
 			"action-ledgered",
 			"runtime_disabled",
 		);
