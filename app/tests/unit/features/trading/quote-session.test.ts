@@ -891,6 +891,125 @@ describe("quote session", () => {
 		expect(h.session.state()).toBe("resting");
 	});
 
+	describe("the decision row says placed only for orders the session sends", () => {
+		const outcomes = (log: readonly string[]) =>
+			log.filter((line) => line.startsWith("decision:"));
+
+		it("stamps placed when every planned order is sent", async () => {
+			const h = harness({
+				decide: () =>
+					decision({
+						signature: "first",
+						reason: "quoted",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
+			});
+			await h.session.idle();
+			expect(h.intents).toHaveLength(2);
+			expect(outcomes(h.log)).toEqual(["decision:quoted:placed"]);
+		});
+
+		it("stamps skipped when every planned order is on a side that already rests", async () => {
+			let plan = 0;
+			const h = harness({
+				decide: () =>
+					decision({
+						signature: `plan-${plan}`,
+						reason: plan++ === 0 ? "quoted" : "requoted",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.intents).toHaveLength(2);
+			expect(outcomes(h.log)).toEqual([
+				"decision:quoted:placed",
+				"decision:requoted:skipped",
+			]);
+		});
+
+		it("stamps placed when only some planned orders are filtered out", async () => {
+			let plan = 0;
+			const h = harness({
+				decide: () =>
+					plan++ === 0
+						? decision({
+								signature: "a-only",
+								reason: "quoted",
+								orders: [quote(A, 0.47)],
+							})
+						: decision({
+								signature: "both",
+								reason: "widened",
+								orders: [quote(A, 0.47), quote(B, 0.52)],
+							}),
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			// A still rests; only B is new.
+			expect(h.intents).toHaveLength(2);
+			expect(outcomes(h.log)).toEqual([
+				"decision:quoted:placed",
+				"decision:widened:placed",
+			]);
+		});
+
+		it("counts a side whose resting order this plan cancels as sent", async () => {
+			let plan = 0;
+			const h = harness({
+				decide: () =>
+					plan++ === 0
+						? decision({
+								signature: "first",
+								reason: "quoted",
+								orders: [quote(A, 0.47)],
+							})
+						: decision({
+								signature: "moved",
+								reason: "requoted",
+								orders: [quote(A, 0.48)],
+								cancellations: [
+									{ orderId: "ord-1", tokenId: A, reason: "replaced" },
+								],
+							}),
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.intents).toHaveLength(2);
+			expect(outcomes(h.log)).toEqual([
+				"decision:quoted:placed",
+				"decision:requoted:placed",
+			]);
+		});
+
+		it("stamps skipped when every planned side is cooling down after a refused placement", async () => {
+			let plan = 0;
+			const h = harness({
+				initialBatch: { allowsDispatch: () => true },
+				makerRefused: () => true,
+				decide: () =>
+					decision({
+						signature: `plan-${plan}`,
+						reason: plan++ === 0 ? "first" : "retry",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
+			});
+			await h.session.idle();
+			// Both legs were refused and now cool down; a re-plan inside the cooldown
+			// sends nothing.
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.intents).toHaveLength(0);
+			expect(outcomes(h.log)).toEqual([
+				"decision:first:placed",
+				"decision:retry:skipped",
+			]);
+		});
+	});
+
 	it("leaves an unknown-outcome place failure without a non-execution proof (bug.5320)", async () => {
 		const h = harness({
 			initialBatch: { allowsDispatch: () => true },
@@ -2578,7 +2697,8 @@ describe("quote session", () => {
 				"decision:quoted:placed",
 				"get_order:ord-1",
 				"updated:filled:5:quote_replaced",
-				"decision:inventory_cap:placed",
+				// Side B already rests, so the capped plan sends nothing: not `placed`.
+				"decision:inventory_cap:skipped",
 			]);
 			expect(h.log).not.toContain("marked_canceled:quote_replaced");
 			expect(h.log.some((line) => line.startsWith("place:1001"))).toBe(false);
