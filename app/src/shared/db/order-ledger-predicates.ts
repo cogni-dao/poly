@@ -159,8 +159,13 @@ export function buildUnresolvedOrdersQuery(
 		createdBefore?: Date | undefined;
 		/** Canceled arm only: page lower bound, inclusive. */
 		createdFrom?: Date | undefined;
+		/** Accounts (account + mode) whose rows are left out of the read; capped at 50 pairs. */
+		excludeAccounts?:
+			| ReadonlyArray<{ billingAccountId: string; mode: string }>
+			| undefined;
 	},
 ) {
+	const excluded = (opts?.excludeAccounts ?? []).slice(0, 50);
 	const olderThanMs = opts?.olderThanMs ?? RECONCILE_OLDER_THAN_MS_DEFAULT;
 	const limit = opts?.limit ?? RECONCILE_LIMIT_DEFAULT;
 	const arm = opts?.arm ?? "all";
@@ -182,6 +187,15 @@ export function buildUnresolvedOrdersQuery(
 					: undefined,
 				opts?.createdFrom
 					? gte(polyCopyTradeFills.createdAt, opts.createdFrom)
+					: undefined,
+				excluded.length > 0
+					? sql`NOT (${sql.join(
+							excluded.map(
+								(a) =>
+									sql`(${polyCopyTradeFills.billingAccountId} = ${a.billingAccountId} AND ${polyCopyTradeFills.mode} = ${a.mode})`,
+							),
+							sql` OR `,
+						)})`
 					: undefined,
 			),
 		)

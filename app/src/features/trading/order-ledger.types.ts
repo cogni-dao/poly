@@ -478,6 +478,13 @@ export interface ListOpenOrPendingOptions {
 	 * exceeds `limit`, and the sweep fills only what the open arm left.
 	 */
 	canceledReserve?: number;
+	/**
+	 * Accounts whose rows the read skips on both arms. The reconciler passes the accounts it
+	 * just proved unconstructable (`no_connection`: no trading wallet) for a short TTL, so one
+	 * walletless account's rows stop re-filling every sweep slot each tick. The rows stay
+	 * unresolved with their reservations retained; this only names what the read leaves out.
+	 */
+	excludeAccounts?: ReadonlyArray<{ billingAccountId: string; mode: string }>;
 }
 
 /** bug.5262: what recovery last knew about an order it could not settle. */
