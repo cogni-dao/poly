@@ -5,10 +5,10 @@
  * Module: `@adapters/server/db/fills-unresolved-report`
  * Purpose: Name why the order reconciler's cross-tenant read of unresolved orders is slow or fails on preview (task.1791071195 stage 1): the table's status mix and
  *   statistics, the plan of the exact reconciler statement, and how long the exact unresolved predicate takes to count. It changes nothing.
- * Scope: Three independent bounded read-only transactions and the pure shaping of their rows. No scheduling (the job owns cadence), no writes.
+ * Scope: Five independent bounded read-only transactions and the pure shaping of their rows. No scheduling (the job owns cadence), no writes.
  * Invariants:
  *   - READ_ONLY: every statement is a SELECT or an EXPLAIN without ANALYZE; each transaction is `SET TRANSACTION READ ONLY`.
- *   - STEPS_ARE_INDEPENDENT: facts, plan and count each run in their own transaction with their own `statement_timeout = '5s'`, so a timeout (57014) in one cannot abort
+ *   - STEPS_ARE_INDEPENDENT: facts, plan, count, unidentified (task.1791071246) and error groups each run in their own transaction with their own `statement_timeout = '5s'`, so a timeout (57014) in one cannot abort
  *     another and the one-connection service pool is released between steps. The 5 s bounds only this diagnostic; it is not a limit on any product statement.
  *   - BASELINE_STATEMENT: the plan is of `buildUnresolvedOrdersQuery` with arm "all" (shared/db), the single statement the ledger executed before stage 2; the ledger now executes its open and paged canceled arms (same predicate text, split by status). EXPLAIN plans with the bound values (a custom
  *     plan); the executed prepared statement may switch to a generic plan after five runs. Estimates only: the jsonb predicate's selectivity is a default guess, and scan
@@ -17,7 +17,7 @@
  *     reads only as "over 5 s"; the candidate-status counts of the facts step are the cost signal (rows put through the jsonb proofs). A 22P02 would instead name a bad
  *     `filled_size_usdc` reaching the unguarded `::numeric` cast of `acceptedReservation`.
  *   - CODE_ONLY: a failed step reports `sqlstate` and `errorName` from `failureFields`, never a message (NEVER_THE_MESSAGE_OR_DETAIL).
- * Side-effects: three short read-only transactions on the service pool.
+ * Side-effects: five short read-only transactions on the service pool.
  * Links: https://poly.cognidao.org/knowledge/poly-runtime-budgets, https://poly.cognidao.org/knowledge/poly-service-pool-statements, work/items/task.1791071195
  * @public
  */
@@ -102,12 +102,18 @@ export interface ErrorGroup {
 	readonly sizeUsdc: number;
 }
 
-/** Unresolved rows the reconciler no longer reads (no `order_id`) and the error rows behind them. */
+/** Unresolved rows the reconciler no longer reads (no `order_id`). */
 export interface UnidentifiedStep {
 	readonly ok: true;
 	readonly durationMs: number;
 	readonly unresolvedNoOrderId: number;
-	readonly errorGroups: readonly ErrorGroup[];
+}
+
+/** The 20 largest groups of `status = 'error'` rows. */
+export interface ErrorGroupsStep {
+	readonly ok: true;
+	readonly durationMs: number;
+	readonly groups: readonly ErrorGroup[];
 }
 
 export interface FillsUnresolvedReport {
@@ -116,6 +122,8 @@ export interface FillsUnresolvedReport {
 	readonly count: CountStep | StepFailure;
 	/** task.1791071246: rows the reconciler cannot act on, counted here instead of on every tick. */
 	readonly unidentified: UnidentifiedStep | StepFailure;
+	/** task.1791071246: what the error rows are (own step: the unresolved count above can time out without losing it). */
+	readonly errorGroups: ErrorGroupsStep | StepFailure;
 }
 
 /** `execute()` returns a bare array on postgres-js and `{ rows }` on node-postgres. */
@@ -171,20 +179,18 @@ const ERROR_GROUPS_SQL = sql`
     FROM poly_copy_trade_fills
    WHERE ${polyCopyTradeFills.status} = 'error'
    GROUP BY 1, 2, 3, 4
-   ORDER BY count(*) DESC
+   ORDER BY count(*) DESC, 1, 2, 3, 4
    LIMIT 20`;
 
-/** Pure: the unidentified rows and error groups. A group row that is not an object is dropped. */
-export function shapeUnidentified(
-	countRow: Record<string, unknown> | undefined,
+/** Pure: the error groups. A value of the wrong type falls back to a safe default. */
+export function shapeErrorGroups(
 	groupRows: readonly Record<string, unknown>[],
 	durationMs: number,
-): UnidentifiedStep {
+): ErrorGroupsStep {
 	return {
 		ok: true,
 		durationMs,
-		unresolvedNoOrderId: count(countRow?.unidentified),
-		errorGroups: groupRows.map((row) => ({
+		groups: groupRows.map((row) => ({
 			mode: typeof row.mode === "string" ? row.mode : "unknown",
 			noOrderId: row.no_order_id === true,
 			proven: row.proven === true,
@@ -331,17 +337,25 @@ export async function sampleFillsUnresolvedReport(
 		};
 	}).catch((err: unknown) => failed(err, countStartedAt));
 
-	// task.1791071246: the rows the reconciler skips (no order_id) and what the error rows are.
+	// task.1791071246: the unresolved rows the reconciler skips (no order_id), own transaction.
 	const unidentifiedStartedAt = Date.now();
 	const unidentified = await readOnlyTx(db, async (tx) => {
-		const countRow = rowsOf(await tx.execute(UNIDENTIFIED_COUNT_SQL))[0];
-		const groupRows = rowsOf(await tx.execute(ERROR_GROUPS_SQL));
-		return shapeUnidentified(
-			countRow,
-			groupRows,
-			Date.now() - unidentifiedStartedAt,
-		);
+		const row = rowsOf(await tx.execute(UNIDENTIFIED_COUNT_SQL))[0];
+		return {
+			ok: true as const,
+			durationMs: Date.now() - unidentifiedStartedAt,
+			unresolvedNoOrderId: count(row?.unidentified),
+		};
 	}).catch((err: unknown) => failed(err, unidentifiedStartedAt));
 
-	return { facts, plan, count: counted, unidentified };
+	// task.1791071246: what the error rows are; its own transaction so a timeout above cannot lose it.
+	const groupsStartedAt = Date.now();
+	const errorGroups = await readOnlyTx(db, async (tx) =>
+		shapeErrorGroups(
+			rowsOf(await tx.execute(ERROR_GROUPS_SQL)),
+			Date.now() - groupsStartedAt,
+		),
+	).catch((err: unknown) => failed(err, groupsStartedAt));
+
+	return { facts, plan, count: counted, unidentified, errorGroups };
 }

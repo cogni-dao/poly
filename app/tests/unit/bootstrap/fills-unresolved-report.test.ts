@@ -17,8 +17,8 @@ import {
 	CANDIDATE_STATUSES,
 	type FillsReportDb,
 	sampleFillsUnresolvedReport,
+	shapeErrorGroups,
 	shapeFacts,
-	shapeUnidentified,
 	summarizePlan,
 } from "@/adapters/server/db/fills-unresolved-report";
 import {
@@ -117,10 +117,9 @@ describe("reconciler arms read only rows with an order id (task.1791071246)", ()
 		expect(baseline).not.toMatch(lead);
 	});
 
-	it("shapes the unidentified count and error groups, dropping unusable values to safe defaults", () => {
+	it("shapes the error groups, dropping unusable values to safe defaults", () => {
 		expect(
-			shapeUnidentified(
-				{ unidentified: "7" },
+			shapeErrorGroups(
 				[
 					{
 						mode: "paper",
@@ -137,8 +136,7 @@ describe("reconciler arms read only rows with an order id (task.1791071246)", ()
 		).toEqual({
 			ok: true,
 			durationMs: 12,
-			unresolvedNoOrderId: 7,
-			errorGroups: [
+			groups: [
 				{
 					mode: "paper",
 					noOrderId: false,
@@ -212,7 +210,11 @@ describe("pure shaping", () => {
 	});
 });
 
-function makeReportDb(opts: { failCount?: string; failPlan?: string }): {
+function makeReportDb(opts: {
+	failCount?: string;
+	failPlan?: string;
+	failUnidentified?: string;
+}): {
 	db: FillsReportDb;
 	statements: string[][];
 } {
@@ -227,8 +229,10 @@ function makeReportDb(opts: { failCount?: string; failPlan?: string }): {
 					const text = sqlText(q);
 					tx.push(text);
 					if (text.startsWith("SET")) return [];
-					if (text.includes("AS unidentified"))
+					if (text.includes("AS unidentified")) {
+						if (opts.failUnidentified) throw pgFailure(opts.failUnidentified);
 						return [{ unidentified: "31000" }];
+					}
 					if (text.includes("AS error_prefix"))
 						return [
 							{
@@ -264,10 +268,10 @@ function makeReportDb(opts: { failCount?: string; failPlan?: string }): {
 }
 
 describe("sampleFillsUnresolvedReport", () => {
-	it("runs four read-only transactions, each READ ONLY first with a 5 s timeout, and explains the shared statement", async () => {
+	it("runs five read-only transactions, each READ ONLY first with a 5 s timeout, and explains the shared statement", async () => {
 		const { db, statements } = makeReportDb({});
 		const report = await sampleFillsUnresolvedReport(db);
-		expect(statements).toHaveLength(4);
+		expect(statements).toHaveLength(5);
 		for (const tx of statements) {
 			expect(tx[0]).toBe("SET TRANSACTION READ ONLY");
 			expect(tx[1]).toBe("SET LOCAL statement_timeout = '5s'");
@@ -283,7 +287,10 @@ describe("sampleFillsUnresolvedReport", () => {
 		expect(report.unidentified).toMatchObject({
 			ok: true,
 			unresolvedNoOrderId: 31000,
-			errorGroups: [
+		});
+		expect(report.errorGroups).toMatchObject({
+			ok: true,
+			groups: [
 				{
 					mode: "live",
 					noOrderId: true,
@@ -306,6 +313,14 @@ describe("sampleFillsUnresolvedReport", () => {
 		expect(report.plan.ok).toBe(true);
 		expect(report.count).toMatchObject({ ok: false, sqlstate: "57014" });
 		expect(JSON.stringify(report.count)).not.toMatch(/Failed query|canceling/);
+	});
+
+	it("a 57014 in the unidentified count is a result and the error groups still report", async () => {
+		const { db } = makeReportDb({ failUnidentified: "57014" });
+		const report = await sampleFillsUnresolvedReport(db);
+		expect(report.unidentified).toMatchObject({ ok: false, sqlstate: "57014" });
+		expect(report.errorGroups).toMatchObject({ ok: true });
+		expect(report.count).toMatchObject({ ok: true, unresolved: 12 });
 	});
 
 	it("a failed plan step reports its code and the count still runs", async () => {

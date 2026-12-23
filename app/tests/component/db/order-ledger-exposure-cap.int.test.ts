@@ -671,6 +671,24 @@ describe("order exposure reservation (real PostgreSQL)", () => {
 		expect(recovery.some((r) => r.client_order_id === id)).toBe(true);
 	});
 
+	it("reads open rows first and canceled-unproven rows through the paged sweep (task.1791071195 stage 2)", async () => {
+		const h = await harness();
+		const openId = await h.seed("pending", {}, `venue-open-${h.account}`);
+		const canceledId = await h.seed(
+			"canceled",
+			{ filled_size_usdc: 2 },
+			`venue-canceled-${h.account}`,
+		);
+		const batch = await h.ledger.listOpenOrPending({
+			olderThanMs: 0,
+			limit: 10000,
+		});
+		const ids = batch.map((r) => r.client_order_id);
+		expect(ids).toContain(openId);
+		expect(ids).toContain(canceledId);
+		expect(ids.indexOf(openId)).toBeLessThan(ids.indexOf(canceledId));
+	});
+
 	it("wave 4: the reconciler reads an identified order_id row and none of 200 older no-ID error rows", async () => {
 		const h = await harness();
 		const noId: string[] = [];
