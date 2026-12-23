@@ -62,6 +62,13 @@ jobs:
       - name: Verify game capture coverage and file limits
         run: node scripts/quant/capture-game.test.mjs
 
+      # The backtest's tape converter (task.1791071242) ran in no CI lane; its pytest needs only these three libraries.
+      - name: Planner replay tape converter tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tape-venv"
+          "$RUNNER_TEMP/tape-venv/bin/pip" install --quiet numpy pyarrow fsspec pytest
+          "$RUNNER_TEMP/tape-venv/bin/python" -I -m pytest -q scripts/quant/test_planner_replay_tape.py
+
   component:
     runs-on: ubuntu-latest
     env:

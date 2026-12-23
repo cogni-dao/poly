@@ -16,6 +16,10 @@
 # Default config is production's pinned config (hash dfd8b217 on 2026-12-21; preset R is revision 16
 # and differs); each versus arm is that base plus one change.
 # When production's config hash changes, update the base in both defaults.
+# Memory (task.1791071242): the converter reads each event's book and trade series on demand, the
+# replay runs every arm in one pass and deletes each capture after it, and the replay heap is capped
+# at heap_mb (2048; the largest capture of 1.77 M events needs 1.0 to 1.5 GB). The step summary prints
+# the peak resident set of the convert and of the replay (GNU time), the first measured Python peak.
 # The hedgeCapBasis=unmatched arm (bug.5273) runs on SIMULATED lots (the replay's own fills); its
 # hedge-cap line counts plans where the cap bound (binding), never production's ledger lots.
 name: poly-backtest
@@ -41,6 +45,9 @@ on:
       config:
         description: "planner-replay --config (job 3): the base, production's pinned config"
         default: "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96"
+      heap_mb:
+        description: "Node heap cap for the replay (job 3), in MiB"
+        default: "2048"
       versus:
         description: "planner-replay --versus arms (job 3), ';'-separated, each the base plus one change"
         default: "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched"
@@ -234,7 +241,12 @@ jobs:
         if: env.CAPTURE_PREFIX == ''
         env:
           ENV_PREFIX: ${{ inputs.env_prefix || 'preview/' }}
-        run: .venv/bin/python -I scripts/quant/planner-replay-tape.py --tape "tape/${ENV_PREFIX%/}" --out captures
+        run: |
+          set -euo pipefail
+          command -v /usr/bin/time >/dev/null || sudo apt-get install -y -qq time
+          /usr/bin/time -v -o convert-rss.txt \
+            .venv/bin/python -I scripts/quant/planner-replay-tape.py --tape "tape/${ENV_PREFIX%/}" --out captures
+          echo "convert: $(grep -E 'Maximum resident set size|Elapsed' convert-rss.txt | sed 's/^[[:space:]]*//' | paste -sd';' -)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check the captures
         run: |
           test -n "$(ls captures)" || { echo "no captures"; exit 1; }
@@ -244,19 +256,24 @@ jobs:
           CONFIG: ${{ inputs.config || 'R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96' }}
           VERSUS: ${{ inputs.versus || 'R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched' }}
           SOURCE: ${{ env.CAPTURE_PREFIX || inputs.env_prefix || 'preview/' }}
-          NODE_OPTIONS: --max-old-space-size=12288
+          HEAP_MB: ${{ inputs.heap_mb || '2048' }}
         run: |
           set -euo pipefail
           [[ "$CONFIG;$VERSUS" =~ ^[A-Za-z0-9.,=_\;-]+$ ]] || { echo "config and versus take letters, digits and . , = _ - ;"; exit 1; }
-          : > planner-replay.txt
-          { echo "### Planner replay on ${SOURCE} ($(ls captures | wc -l) captures): $CONFIG versus each arm"; echo; echo "DIRECTION ONLY: game facts approximated from Gamma start and close times; planner-replay fill model; mid-based markout."; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          IFS=';' read -ra ARMS <<< "$VERSUS"
-          for arm in "${ARMS[@]}"; do
-            echo "=== $CONFIG versus $arm" | tee -a planner-replay.txt
-            pnpm exec tsx scripts/quant/planner-replay.ts --capture captures --config "$CONFIG" --versus "$arm" | tee -a planner-replay.txt \
-              | grep -E '^(summary|paired|hedge-cap)' >> "$GITHUB_STEP_SUMMARY" || true
-          done
+          [[ "$HEAP_MB" =~ ^[0-9]+$ ]] || { echo "heap_mb must be a whole number"; exit 1; }
+          command -v /usr/bin/time >/dev/null || sudo apt-get install -y -qq time
+          export NODE_OPTIONS="--max-old-space-size=$HEAP_MB"
+          { echo "### Planner replay on ${SOURCE} ($(ls captures | wc -l) captures): $CONFIG versus each arm, heap cap ${HEAP_MB} MiB"; echo; echo "DIRECTION ONLY: game facts approximated from Gamma start and close times; planner-replay fill model; mid-based markout."; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # One pass over the arms, the base replayed once, each capture deleted after every arm has replayed it.
+          # A failed replay fails the step (an out-of-memory kill at the heap cap shows here), after the output is kept.
+          status=0
+          /usr/bin/time -v -o replay-rss.txt \
+            pnpm exec tsx scripts/quant/planner-replay.ts --capture captures --config "$CONFIG" --versus "$VERSUS" --delete-captures \
+            > planner-replay.txt || status=$?
+          grep -E '^(summary|paired|hedge-cap)' planner-replay.txt >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "replay: exit $status; $(grep -E 'Maximum resident set size|Elapsed' replay-rss.txt | sed 's/^[[:space:]]*//' | paste -sd';' -)" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - name: Upload the replay output
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -11,13 +11,21 @@
  *     --capture /path/to/captures --config R --versus R,velocityPauseCents=20
  *   ... --config R,inventoryCapShares=5 --fills fills.json   (calibration against real fills; fills.json is the
  *       `data` array of the public Data API /v2/activity for the production maker wallet, saved with curl)
+ *   ... --versus "R,a=1;R,b=2" --delete-captures   (several arms in one pass, base replayed once; each capture file
+ *       is deleted after every arm has replayed it, so a runner with little disk holds one capture at a time)
  *
  * Output is stdout only. It writes no hub item, touches no config, places no order.
  * A replay may CHOOSE an experiment; it NEVER JUDGES a preset (poly-algo-experiments).
  */
 
 import { execFileSync } from "node:child_process";
-import { createReadStream, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+	createReadStream,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+} from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { hashCanonical } from "../../app/src/features/algorithms/contract";
@@ -61,6 +69,7 @@ interface Args {
 	cycleMs: number;
 	placeLatencyMs: number;
 	fills: string | null;
+	deleteCaptures: boolean;
 }
 
 function parseArgs(argv: readonly string[]): Args {
@@ -71,6 +80,7 @@ function parseArgs(argv: readonly string[]): Args {
 		cycleMs: DEFAULT_REPLAY_OPTIONS.cycleMs,
 		placeLatencyMs: DEFAULT_REPLAY_OPTIONS.placeLatencyMs,
 		fills: null,
+		deleteCaptures: false,
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const k = argv[i];
@@ -85,6 +95,7 @@ function parseArgs(argv: readonly string[]): Args {
 		else if (k === "--cycle-ms") a.cycleMs = Number(v());
 		else if (k === "--place-latency-ms") a.placeLatencyMs = Number(v());
 		else if (k === "--fills") a.fills = v();
+		else if (k === "--delete-captures") a.deleteCaptures = true;
 		else throw new Error(`unknown argument ${k}`);
 	}
 	return a;
@@ -222,7 +233,12 @@ async function main(): Promise<void> {
 		cycleMs: args.cycleMs,
 		placeLatencyMs: args.placeLatencyMs,
 	};
-	const specs = [args.config, ...(args.versus ? [args.versus] : [])];
+	// `--versus` takes one arm, or several joined by ";" (a config spec holds no ";").
+	const versusArms = (args.versus ?? "")
+		.split(";")
+		.map((x) => x.trim())
+		.filter((x) => x !== "");
+	const specs = [args.config, ...versusArms];
 	const resolved = specs.map((s) => ({ spec: s, ...resolveConfig(s) }));
 	const warnings = resolved.flatMap((c) =>
 		replayWarnings(c.spec, c.config, parseConfigSpec(c.spec).overrides),
@@ -262,11 +278,13 @@ async function main(): Promise<void> {
 		console.log(
 			`replayed ${path.basename(file)} (${cap.events.length} events)`,
 		);
+		// Every arm has replayed this capture; nothing reads it again.
+		if (args.deleteCaptures) rmSync(file);
 	}
 	for (const [i, c] of resolved.entries())
 		printRun(c.spec, c.hash, runs[i] as { slug: string; r: ReplayResult }[]);
 
-	if (resolved.length === 2) {
+	if (resolved.length >= 2) {
 		// Segments of one event (a -b continuation shares the event slug) sum into one event; a no-fill event counts 0.
 		const nets = runs.map((rs) => {
 			const byEvent = new Map<string, EventNet>();
@@ -289,22 +307,25 @@ async function main(): Promise<void> {
 			return [...byEvent.values()];
 		});
 		const refNets = nets[0] as EventNet[];
-		const vsNets = nets[1] as EventNet[];
-		console.log(
-			`\nper event: ${resolved[0]?.spec} | ${resolved[1]?.spec} | diff (net USDC; fills; settled/markets)`,
-		);
-		for (const v of vsNets) {
-			const r = refNets.find((x) => x.eventSlug === v.eventSlug);
-			if (r)
-				console.log(
-					`  ${v.eventSlug.slice(0, 34)}  ${r.net.toFixed(2)} (${r.fills}f ${r.settledMarkets}/${r.markets}) | ${v.net.toFixed(2)} (${v.fills}f ${v.settledMarkets}/${v.markets}) | ${(v.net - r.net).toFixed(2)}`,
-				);
+		// One block per versus arm, each against the base; with one arm the output is what it always was.
+		for (let vi = 1; vi < resolved.length; vi++) {
+			const vsNets = nets[vi] as EventNet[];
+			console.log(
+				`\nper event: ${resolved[0]?.spec} | ${resolved[vi]?.spec} | diff (net USDC; fills; settled/markets)`,
+			);
+			for (const v of vsNets) {
+				const r = refNets.find((x) => x.eventSlug === v.eventSlug);
+				if (r)
+					console.log(
+						`  ${v.eventSlug.slice(0, 34)}  ${r.net.toFixed(2)} (${r.fills}f ${r.settledMarkets}/${r.markets}) | ${v.net.toFixed(2)} (${v.fills}f ${v.settledMarkets}/${v.markets}) | ${(v.net - r.net).toFixed(2)}`,
+					);
+			}
+			const d = pairedDifference(refNets, vsNets);
+			const settledTotal = vsNets.reduce((a, e) => a + e.settledMarkets, 0);
+			console.log(
+				`\npaired ${resolved[vi]?.spec} minus ${resolved[0]?.spec}: net per event n ${d.n} mean ${d.mean.toFixed(3)} USDC t ${d.t.toFixed(2)}; events with no fill in either arm ${d.noFillEvents}. ${d.n < 50 ? "n < 50: DIRECTION ONLY, no size" : ""} Settled markets in the versus arm: ${settledTotal}; the rest are marks, not results. (${LABEL})`,
+			);
 		}
-		const d = pairedDifference(refNets, vsNets);
-		const settledTotal = vsNets.reduce((a, e) => a + e.settledMarkets, 0);
-		console.log(
-			`\npaired ${resolved[1]?.spec} minus ${resolved[0]?.spec}: net per event n ${d.n} mean ${d.mean.toFixed(3)} USDC t ${d.t.toFixed(2)}; events with no fill in either arm ${d.noFillEvents}. ${d.n < 50 ? "n < 50: DIRECTION ONLY, no size" : ""} Settled markets in the versus arm: ${settledTotal}; the rest are marks, not results. (${LABEL})`,
-		);
 	}
 
 	if (args.fills) {

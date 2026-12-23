@@ -39,6 +39,11 @@ What the tape gives and what this fills in:
     (`approximations`) and printed to stderr.
 
 Reads only public Gamma. Writes nothing but the capture files and the cache.
+
+Memory (task.1791071242): a root's book and trade series are read from the parquet files when an
+event is converted and dropped after it, so the peak is the largest event, not the whole window.
+Loading a root reads only the ts_init column of each file (LazySeries). The output rows of one
+event are still held until its file is written.
 """
 
 from __future__ import annotations
@@ -54,6 +59,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import defaultdict
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -181,13 +187,120 @@ class Series:
         return {k: v[order] for k, v in out.items()}
 
 
+def delta_part(t: pa.Table) -> dict[str, np.ndarray]:
+    return {
+        "ts": t.column("ts_init").to_numpy().astype(np.int64),
+        "action": t.column("action").to_numpy(),
+        "side": t.column("side").to_numpy(),
+        "flags": t.column("flags").to_numpy(),
+        "price": decode128(t.column("price")),
+        "size": decode128(t.column("size")),
+    }
+
+
+def trade_part(t: pa.Table) -> dict[str, np.ndarray]:
+    return {
+        "ts": t.column("ts_init").to_numpy().astype(np.int64),
+        "agg": t.column("aggressor_side").to_numpy(),
+        "price": decode128(t.column("price")),
+        "size": decode128(t.column("size")),
+    }
+
+
+def read_ts(fs: Any, files: list[str]) -> np.ndarray:
+    """Only the ts_init column of these files: the cheap pass that finds a series' bounds."""
+    parts = [read_table(fs, f, ["ts_init"]).column("ts_init").to_numpy().astype(np.int64) for f in files]
+    return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+
+
+class LazySeries(Mapping):  # type: ignore[type-arg]
+    """token -> that token's rows (the dict `Series.cat` returns), read from its parquet files on each access.
+
+    Nothing but the row count and the first and last ts_init of each token is held, so loading a root
+    costs one column read, and the arrays of an event's tokens are freed once the event is converted.
+    Peak memory is then the largest event, not the whole tape. Keys are every token with a file, as
+    when every series was read up front.
+    """
+
+    def __init__(self, fs: Any, files_by_token: dict[str, list[str]], part: Callable[[pa.Table], dict[str, np.ndarray]]) -> None:
+        self.fs = fs
+        self.files = files_by_token
+        self.part = part
+        self.bounds: dict[str, tuple[int, int, int]] = {}  # token -> (rows, first ts, last ts)
+        for tok, files in files_by_token.items():
+            ts = read_ts(fs, files)
+            self.bounds[tok] = (len(ts), int(ts.min()), int(ts.max())) if len(ts) else (0, 0, 0)
+
+    def ts(self, tok: str) -> np.ndarray:
+        return read_ts(self.fs, self.files[tok])
+
+    def __getitem__(self, tok: str) -> dict[str, np.ndarray]:
+        files = self.files[tok]  # KeyError for a token with no file
+        s = Series()
+        for f in files:  # file by file: a file's own price_precision never meets another's
+            s.add(self.part(read_table(self.fs, f)))
+        return s.cat()
+
+    def __contains__(self, tok: object) -> bool:  # the Mapping default would read the arrays
+        return tok in self.files
+
+    def __iter__(self) -> Any:
+        return iter(self.files)
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+
+class ClippedSeries(Mapping):  # type: ignore[type-arg]
+    """A LazySeries cut to [lo, hi): the keys and arrays that cutting every series up front gave.
+
+    A token whose rows all lie inside the window is returned as is, one with none is absent, and an
+    empty one stays (as before). Only a token that straddles an edge reads its ts_init to decide.
+    """
+
+    def __init__(self, base: LazySeries, lo: int, hi: int) -> None:
+        self.base = base
+        self.lo = lo
+        self.hi = hi
+        self._straddle: dict[str, bool] = {}
+
+    def _kept(self, tok: str) -> bool:
+        n, first, last = self.base.bounds[tok]
+        if n == 0 or (self.lo <= first and last < self.hi):
+            return True
+        if last < self.lo or first >= self.hi:
+            return False
+        if tok not in self._straddle:
+            ts = self.base.ts(tok)
+            self._straddle[tok] = bool(((ts >= self.lo) & (ts < self.hi)).any())
+        return self._straddle[tok]
+
+    def __getitem__(self, tok: str) -> dict[str, np.ndarray]:
+        if tok not in self.base.bounds or not self._kept(tok):
+            raise KeyError(tok)
+        d = self.base[tok]
+        if self.base.bounds[tok][0] == 0:
+            return d
+        m = (d["ts"] >= self.lo) & (d["ts"] < self.hi)
+        return d if m.all() else {k: v[m] for k, v in d.items()}
+
+    def __contains__(self, tok: object) -> bool:  # the Mapping default would read the arrays
+        return tok in self.base.bounds and self._kept(str(tok))
+
+    def __iter__(self) -> Any:
+        return (tok for tok in self.base if self._kept(tok))
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+
 class Root:
     def __init__(self, fs: Any, path: str) -> None:
         self.fs = fs
         self.path = path
         self.name = path.rsplit("/", 1)[-1]
-        self.deltas: dict[str, dict[str, np.ndarray]] = {}
-        self.trades: dict[str, dict[str, np.ndarray]] = {}
+        self.deltas: Mapping[str, dict[str, np.ndarray]] = {}  # type: ignore[type-arg]
+        self.trades: Mapping[str, dict[str, np.ndarray]] = {}  # type: ignore[type-arg]
         self.options: list[dict[str, Any]] = []  # BinaryOption rows, every update
         self.markers: list[dict[str, Any]] = []
         self.first_ns = 0
@@ -202,34 +315,16 @@ class Root:
         return {k: sorted(v, key=lambda p: p.rsplit("/", 1)[-1]) for k, v in by.items()}
 
     def load(self) -> None:
+        # The book and trade series are not read here: only their bounds are (see LazySeries).
+        # A token named by two instrument ids keeps the later one, as when each was assigned in turn.
+        delta_files: dict[str, list[str]] = {}
         for iid, files in self.files("order_book_deltas").items():
-            s = Series()
-            for f in files:  # file by file: a file's own price_precision never meets another's
-                t = read_table(self.fs, f)
-                s.add(
-                    {
-                        "ts": t.column("ts_init").to_numpy().astype(np.int64),
-                        "action": t.column("action").to_numpy(),
-                        "side": t.column("side").to_numpy(),
-                        "flags": t.column("flags").to_numpy(),
-                        "price": decode128(t.column("price")),
-                        "size": decode128(t.column("size")),
-                    }
-                )
-            self.deltas[split_iid(iid)[1]] = s.cat()
+            delta_files[split_iid(iid)[1]] = files
+        trade_files: dict[str, list[str]] = {}
         for iid, files in self.files("trade_tick").items():
-            s = Series()
-            for f in files:
-                t = read_table(self.fs, f)
-                s.add(
-                    {
-                        "ts": t.column("ts_init").to_numpy().astype(np.int64),
-                        "agg": t.column("aggressor_side").to_numpy(),
-                        "price": decode128(t.column("price")),
-                        "size": decode128(t.column("size")),
-                    }
-                )
-            self.trades[split_iid(iid)[1]] = s.cat()
+            trade_files[split_iid(iid)[1]] = files
+        self.deltas = LazySeries(self.fs, delta_files, delta_part)
+        self.trades = LazySeries(self.fs, trade_files, trade_part)
         for _iid, files in self.files("binary_option").items():
             for f in files:
                 for r in read_table(self.fs, f).to_pylist():
@@ -251,8 +346,9 @@ class Root:
                     )
         self.options.sort(key=lambda o: o["ts"])
         self.markers = self._load_markers()
-        stamps = [int(v["ts"][0]) for v in [*self.deltas.values(), *self.trades.values()] if len(v.get("ts", ()))]
-        ends = [int(v["ts"][-1]) for v in [*self.deltas.values(), *self.trades.values()] if len(v.get("ts", ()))]
+        bounds = [b for series in (self.deltas, self.trades) for b in series.bounds.values() if b[0]]  # type: ignore[attr-defined]
+        stamps = [b[1] for b in bounds]
+        ends = [b[2] for b in bounds]
         self.first_ns = min(stamps, default=0)
         self.last_ns = max(ends, default=0)
         boot_ends = [m["ts"] for m in self.markers if m["kind"] == "boot_end"]
@@ -670,19 +766,8 @@ def clip(root: Root, lo: int, hi: int) -> Root:
     if lo <= 0 and hi > root.last_ns and hi > root.end_ns:
         return root
     c = copy.copy(root)
-
-    def cut(series: dict[str, dict[str, np.ndarray]]) -> dict[str, dict[str, np.ndarray]]:
-        kept: dict[str, dict[str, np.ndarray]] = {}
-        for tok, d in series.items():
-            ts = d["ts"]
-            m = (ts >= lo) & (ts < hi)
-            if m.all():
-                kept[tok] = d
-            elif m.any():
-                kept[tok] = {k: v[m] for k, v in d.items()}
-        return kept
-
-    c.deltas, c.trades = cut(root.deltas), cut(root.trades)
+    # Cut on demand (see ClippedSeries): no second copy of the tape is held.
+    c.deltas, c.trades = ClippedSeries(root.deltas, lo, hi), ClippedSeries(root.trades, lo, hi)  # type: ignore[arg-type]
     c.markers = [m for m in root.markers if lo <= m["ts"] < hi]
     return c
 
