@@ -2859,6 +2859,34 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		}
 	}
 
+	/**
+	 * The orders of `decision` this session will send:
+	 * one per side, none on a side `rows` already rests on, none on a side in its
+	 * placement cooldown. The decision row's `placed` stamp and the placement
+	 * loop both read it, so a row never says `placed` for an order that is dropped.
+	 */
+	function plannedPlacements(
+		decision: QuoteDecision,
+		rows: readonly QuoteSessionOrder[],
+		nowMs: number,
+	): QuoteDecision["orders"] {
+		const sides = new Set<string>();
+		return decision.orders.filter((order) => {
+			const side = `${order.tokenId}:${order.level}`;
+			if (sides.has(side)) return false;
+			sides.add(side);
+			if (
+				rows.some(
+					(row) => row.tokenId === order.tokenId && row.level === order.level,
+				)
+			) {
+				return false;
+			}
+			const coolingUntil = placeCooldown.get(side);
+			return coolingUntil === undefined || nowMs >= coolingUntil;
+		});
+	}
+
 	/** The decision row of `decision`; takes the next decision sequence number. */
 	function decisionRow(
 		decision: QuoteDecision,
@@ -2892,9 +2920,17 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		carried: QuoteDecisionCarry,
 		nowMs: number,
 		timing: EvaluationTiming,
+		placedOrderCount: number,
 	): Promise<void> {
 		const writeStartMs = deps.now();
-		await recordDecision(decision, carried, nowMs);
+		await recordDecision(
+			decision,
+			carried,
+			nowMs,
+			"plan",
+			undefined,
+			placedOrderCount,
+		);
 		timing.decisionWriteMs = deps.now() - writeStartMs;
 		timing.snapshotPersisted = true;
 		lastSignature = decision.signature;
@@ -2906,11 +2942,16 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		nowMs: number,
 		kind: "plan" | "frame" = "plan",
 		cancelledOrderIds?: readonly string[],
+		placedOrderCount = 0,
 	): Promise<void> {
 		// Frame ticks only cancel; they never place orders, so never stamp "placed".
-		const placedOrderCount = kind === "frame" ? 0 : decision.orders.length;
 		await writeDecisionRow({
-			decision: decisionRow(decision, carried, nowMs, placedOrderCount),
+			decision: decisionRow(
+				decision,
+				carried,
+				nowMs,
+				kind === "frame" ? 0 : placedOrderCount,
+			),
 			input_snapshot: carried.inputSnapshot,
 		});
 		logDecision(decision, carried, kind, cancelledOrderIds);
@@ -3361,7 +3402,24 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// Placements still wait for the row (DECISION_BEFORE_PLACE).
 		const recordChanged = async (): Promise<void> => {
 			if (!changed) return;
-			await recordChangedRow(decision, carriedOf(carried), nowMs, timing);
+			// The row is written beside the cancels, before the placement filter runs:
+			// count the orders that filter will keep once this plan's cancels settle.
+			const cancelling = new Set(decision.cancellations.map((d) => d.orderId));
+			const placedOrderCount =
+				decision.status === "blocked" || decision.takes?.[0] !== undefined
+					? 0
+					: plannedPlacements(
+							decision,
+							owned.filter((row) => !cancelling.has(row.orderId)),
+							nowMs,
+						).length;
+			await recordChangedRow(
+				decision,
+				carriedOf(carried),
+				nowMs,
+				timing,
+				placedOrderCount,
+			);
 		};
 		if (decision.status === "blocked") {
 			// FAIL_SAFE: every owned order is withdrawn; the cancels go first.
@@ -3464,21 +3522,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			});
 			return;
 		}
-		const sides = new Set<string>();
-		const placements = decision.orders.filter((order) => {
-			const side = `${order.tokenId}:${order.level}`;
-			if (sides.has(side)) return false;
-			sides.add(side);
-			if (
-				owned.some(
-					(row) => row.tokenId === order.tokenId && row.level === order.level,
-				)
-			) {
-				return false;
-			}
-			const coolingUntil = placeCooldown.get(`${order.tokenId}:${order.level}`);
-			return coolingUntil === undefined || nowMs >= coolingUntil;
-		});
+		const placements = plannedPlacements(decision, owned, nowMs);
 		if (deps.initialBatch && firstBatch === "uncertain") {
 			setState("blocked", { reason: "initial_batch_uncertain" });
 			return;
