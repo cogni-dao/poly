@@ -52,24 +52,14 @@ import type {
 	AuthorizationFailure,
 	OrderIntentSummary,
 } from "@cogni/poly-wallet";
-import {
-	and,
-	count,
-	desc,
-	eq,
-	gte,
-	inArray,
-	isNull,
-	ne,
-	sql,
-	sum,
-} from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
-
+import { recordPlacementStage } from "@/shared/observability/placement-stage";
 import {
 	type PreviewPaperExperimentPort,
 	paperExperimentCountedUsdc,
 } from "./experiment-execution";
+
 import { PAPER_RUNAWAY_FUSE_USDC_24H } from "./paper-runaway-fuse";
 import { PAPER_CONNECTION_KIND } from "./provision-paper-account";
 
@@ -325,30 +315,108 @@ export function createPaperVenue(deps: {
 			options?: { clientOrderId: string },
 		): Promise<PaperAuthorizeResult> {
 			try {
-				const connection = await readPaperConnection(authDb, billingAccountId);
-				if (!connection) return { ok: false, reason: "no_connection" };
+				// ONE_STATEMENT (bug.5129, ported from the live adapter): the active
+				// paper connection, its latest non-revoked grant, enrollment and the
+				// cap-window counters come back from ONE statement on the hot-path
+				// pool. It used to be up to five serial statements, each queued for
+				// the trading pool's connection; on preview that wait spent the
+				// dispatch fence. Decision order and every deny reason are unchanged.
+				const experimentPort = deps.experiments !== undefined;
+				// Enrolled maker callers already inserted this pending row; the
+				// experiment counters exclude only that exact commitment.
+				const experimentCounts = experimentPort && options !== undefined;
+				// CAPS_COUNT_INTENTS + CAP_WINDOWS_ARE_MODE_SCOPED. Filter on
+				// `created_at` (intent insertion), not `observed_at` (upstream fill
+				// time), so replayed historical target activity cannot backdate caps.
+				const capWindow = (window: "24h" | "1h", experiment: boolean) =>
+					and(
+						eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+						eq(polyCopyTradeFills.mode, PAPER_LEDGER_MODE),
+						...(experiment && options
+							? [ne(polyCopyTradeFills.clientOrderId, options.clientOrderId)]
+							: []),
+						gte(
+							polyCopyTradeFills.createdAt,
+							window === "24h"
+								? sql`now() - interval '24 hours'`
+								: sql`now() - interval '1 hour'`,
+						),
+						experiment
+							? sql`(${polyCopyTradeFills.status} in ('pending','open','partial','filled') or ${polyCopyTradeFills.attributes}->>'preview_dispatch_reserved'='true')`
+							: inArray(polyCopyTradeFills.status, [
+									...IN_FLIGHT_FILL_STATUSES,
+								]),
+					);
+				const spent24h = (experiment: boolean) =>
+					sql<
+						string | number | null
+					>`(select coalesce(sum(${experiment ? paperExperimentCountedUsdc : sql`coalesce((${polyCopyTradeFills.attributes}->>'size_usdc')::numeric, 0)`}), 0) from ${polyCopyTradeFills} where ${capWindow("24h", experiment)})`;
+				const fillsLastHour = (experiment: boolean) =>
+					sql<
+						string | number | null
+					>`(select count(*) from ${polyCopyTradeFills} where ${capWindow("1h", experiment)})`;
+				const none = sql<null>`null`;
 
-				const grantRows = await authDb
+				const statementStartedAt = performance.now();
+				const [row] = await authDb
 					.select({
-						id: polyWalletGrants.id,
-						scopes: polyWalletGrants.scopes,
-						perOrderUsdcCap: polyWalletGrants.perOrderUsdcCap,
-						dailyUsdcCap: polyWalletGrants.dailyUsdcCap,
-						hourlyFillsCap: polyWalletGrants.hourlyFillsCap,
-						expiresAt: polyWalletGrants.expiresAt,
+						connectionId: polyWalletConnections.id,
+						tradingApprovalsReadyAt:
+							polyWalletConnections.tradingApprovalsReadyAt,
+						grant: polyWalletGrants,
+						// ONE_CAP_LAYER: enrollment decides whether grant numbers are
+						// enforced. A venue built without an experiments port (deploy
+						// qualification) treats every account as ordinary.
+						enrolled: experimentPort
+							? sql<boolean>`exists(select 1 from poly_paper_experiments where billing_account_id=${billingAccountId} and not (retired_at is not null and assignment_id is null and reserved_action_key is null))`
+							: sql<boolean>`false`,
+						ordinarySpent24h: spent24h(false),
+						// Read only where the decision can use it: an enrolled account
+						// without a client order id counts ordinary rows for both caps.
+						ordinaryFillsLastHour:
+							experimentPort && !experimentCounts ? fillsLastHour(false) : none,
+						experimentSpent24h: experimentCounts ? spent24h(true) : none,
+						experimentFillsLastHour: experimentCounts
+							? fillsLastHour(true)
+							: none,
+						// Server-side execution time, evaluated last in the select list
+						// (approximate: excludes parse and result transfer).
+						dbExecMs: sql<
+							string | number | null
+						>`extract(epoch from (clock_timestamp() - statement_timestamp())) * 1000`,
 					})
-					.from(polyWalletGrants)
-					.where(
+					.from(polyWalletConnections)
+					.leftJoin(
+						polyWalletGrants,
 						and(
 							eq(polyWalletGrants.billingAccountId, billingAccountId),
-							eq(polyWalletGrants.walletConnectionId, connection.id),
+							eq(polyWalletGrants.walletConnectionId, polyWalletConnections.id),
 							isNull(polyWalletGrants.revokedAt),
+						),
+					)
+					.where(
+						and(
+							eq(polyWalletConnections.billingAccountId, billingAccountId),
+							// PAPER_ROWS_ONLY; one active paper row per tenant (tenant_active_idx).
+							eq(polyWalletConnections.kind, PAPER_CONNECTION_KIND),
+							isNull(polyWalletConnections.revokedAt),
 						),
 					)
 					.orderBy(desc(polyWalletGrants.createdAt))
 					.limit(1);
+				// Same wait-vs-statement split the live authorize writes to place_timing:
+				// wall = pool acquire wait + network + execution; exec = execution only.
+				recordPlacementStage(
+					"authorize_db_wall_ms",
+					Math.round(performance.now() - statementStartedAt),
+				);
+				const dbExecMs = Number(row?.dbExecMs ?? Number.NaN);
+				if (Number.isFinite(dbExecMs))
+					recordPlacementStage("authorize_db_exec_ms", Math.round(dbExecMs));
 
-				const grantRow = grantRows[0];
+				if (!row) return { ok: false, reason: "no_connection" };
+
+				const grantRow = row.grant;
 				const grant: PaperGrantFacts | null = grantRow
 					? {
 							id: grantRow.id,
@@ -359,96 +427,37 @@ export function createPaperVenue(deps: {
 							expiresAt: grantRow.expiresAt,
 						}
 					: null;
-
-				// ONE_CAP_LAYER: enrollment decides whether grant numbers are enforced.
-				// A venue built without an experiments port (deploy qualification)
-				// treats every account as ordinary: only the fuse applies there.
-				// Read it first whenever the venue has an experiments port; an enrolled
-				// experiment keeps every grant check, an ordinary account keeps only
-				// the runaway fuse.
-				const enrollment = deps.experiments
-					? await authDb.execute(
-							sql`select 1 from poly_paper_experiments where billing_account_id=${billingAccountId} and not (retired_at is not null and assignment_id is null and reserved_action_key is null) limit 1`,
-						)
-					: [];
-				const enrolled = enrollment.length === 1;
+				const enrolled = row.enrolled === true;
 
 				const preconditions = evaluatePaperGrantPreconditions({
 					intent,
-					tradingApprovalsReadyAt: connection.tradingApprovalsReadyAt,
+					tradingApprovalsReadyAt: row.tradingApprovalsReadyAt,
 					grant,
 					now: now(),
 					enforcePerOrderCap: enrolled,
 				});
 				if (!preconditions.ok || grant === null) return preconditions;
 
-				// Enrolled maker callers already inserted this pending row. Exclude
-				// only that exact tenant-scoped commitment before adding it once.
 				const countsAsExperiment = enrolled && options !== undefined;
-				const currentIntentFilter =
-					countsAsExperiment && options
-						? [ne(polyCopyTradeFills.clientOrderId, options.clientOrderId)]
-						: [];
-
-				// CAPS_COUNT_INTENTS + CAP_WINDOWS_ARE_MODE_SCOPED. Filter on
-				// `created_at` (intent insertion), not `observed_at` (upstream fill
-				// time), so replayed historical target activity cannot backdate caps.
-				const [spendRow] = await authDb
-					.select({
-						spent: sum(
-							countsAsExperiment
-								? paperExperimentCountedUsdc
-								: sql<string>`COALESCE((${polyCopyTradeFills.attributes}->>'size_usdc')::numeric, 0)`,
-						),
-					})
-					.from(polyCopyTradeFills)
-					.where(
-						and(
-							eq(polyCopyTradeFills.billingAccountId, billingAccountId),
-							eq(polyCopyTradeFills.mode, PAPER_LEDGER_MODE),
-							...currentIntentFilter,
-							gte(
-								polyCopyTradeFills.createdAt,
-								sql`now() - interval '24 hours'`,
-							),
-							countsAsExperiment
-								? sql`(${polyCopyTradeFills.status} in ('pending','open','partial','filled') or ${polyCopyTradeFills.attributes}->>'preview_dispatch_reserved'='true')`
-								: inArray(polyCopyTradeFills.status, [
-										...IN_FLIGHT_FILL_STATUSES,
-									]),
-						),
-					);
+				const spent24hUsdc = Number(
+					(countsAsExperiment
+						? row.experimentSpent24h
+						: row.ordinarySpent24h) ?? 0,
+				);
 
 				if (!enrolled) {
-					return evaluatePaperRunawayFuse({
-						intent,
-						grant,
-						spent24hUsdc: Number(spendRow?.spent ?? 0),
-					});
+					return evaluatePaperRunawayFuse({ intent, grant, spent24hUsdc });
 				}
-
-				const [rateRow] = await authDb
-					.select({ n: count() })
-					.from(polyCopyTradeFills)
-					.where(
-						and(
-							eq(polyCopyTradeFills.billingAccountId, billingAccountId),
-							eq(polyCopyTradeFills.mode, PAPER_LEDGER_MODE),
-							...currentIntentFilter,
-							gte(polyCopyTradeFills.createdAt, sql`now() - interval '1 hour'`),
-							countsAsExperiment
-								? sql`(${polyCopyTradeFills.status} in ('pending','open','partial','filled') or ${polyCopyTradeFills.attributes}->>'preview_dispatch_reserved'='true')`
-								: inArray(polyCopyTradeFills.status, [
-										...IN_FLIGHT_FILL_STATUSES,
-									]),
-						),
-					);
 
 				return evaluatePaperCapWindows({
 					intent,
 					grant,
-					spent24hUsdc: Number(spendRow?.spent ?? 0),
-					fillsLastHour: Number(rateRow?.n ?? 0),
+					spent24hUsdc,
+					fillsLastHour: Number(
+						(countsAsExperiment
+							? row.experimentFillsLastHour
+							: row.ordinaryFillsLastHour) ?? 0,
+					),
 				});
 			} catch {
 				// FAIL_CLOSED — identical to the live adapter: any DB failure denies.

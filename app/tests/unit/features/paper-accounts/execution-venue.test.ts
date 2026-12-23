@@ -23,6 +23,7 @@ import {
 	createPaperVenue,
 	ExecutionVenueUnresolvedError,
 } from "@/features/paper-accounts";
+import { runInPlacementStage } from "@/shared/observability/placement-stage";
 
 function resolverOver(kinds: string[]) {
 	return createExecutionVenueResolver({
@@ -97,5 +98,115 @@ describe("execution venue resolution", () => {
 			}),
 		).resolves.toEqual({ ok: false, reason: "no_connection" });
 		expect(hits).toEqual(["trading"]);
+	});
+});
+
+// ONE_STATEMENT (bug.5129 live shape, ported to paper): one hot-path statement
+// decides, and place_timing gets the same authorize_db split live writes.
+describe("paper authorize: one statement", () => {
+	const grant = {
+		id: "grant-1",
+		scopes: ["poly:trade:buy"],
+		perOrderUsdcCap: "10",
+		dailyUsdcCap: "100",
+		hourlyFillsCap: 10,
+		expiresAt: null,
+	};
+	const row = (over: Record<string, unknown>) => ({
+		connectionId: "conn-1",
+		tradingApprovalsReadyAt: new Date(0),
+		grant,
+		enrolled: false,
+		ordinarySpent24h: "0",
+		ordinaryFillsLastHour: null,
+		experimentSpent24h: null,
+		experimentFillsLastHour: null,
+		dbExecMs: "3.4",
+		...over,
+	});
+	const buy = {
+		side: "BUY" as const,
+		usdcAmount: 10,
+		marketConditionId: "0xc0ffee",
+	};
+
+	it("authorizes an ordinary account from one statement and records the authorize_db split", async () => {
+		const hits: string[] = [];
+		const venue = createPaperVenue({
+			db: trackDb("service", hits, []),
+			hotPathDb: trackDb("trading", hits, [row({})]),
+		});
+		const stage: Record<string, number> = {};
+		await expect(
+			runInPlacementStage(stage, () => venue.authorizeIntent("acct-1", buy)),
+		).resolves.toEqual({ ok: true, grantId: "grant-1" });
+		expect(hits).toEqual(["trading"]);
+		expect(stage.authorize_db_exec_ms).toBe(3);
+		expect(stage.authorize_db_wall_ms).toBeGreaterThanOrEqual(0);
+	});
+
+	it("an enrolled caller with a client order id is judged on the experiment counters, not the ordinary ones", async () => {
+		const hits: string[] = [];
+		const venue = createPaperVenue({
+			db: trackDb("service", hits, []),
+			hotPathDb: trackDb("trading", hits, [
+				row({
+					enrolled: true,
+					ordinarySpent24h: "0",
+					experimentSpent24h: "95",
+					experimentFillsLastHour: "0",
+				}),
+			]),
+			experiments: {} as never,
+		});
+		await expect(
+			venue.authorizeIntent("acct-1", buy, { clientOrderId: "coid-1" }),
+		).resolves.toEqual({ ok: false, reason: "cap_exceeded_daily" });
+		expect(hits).toEqual(["trading"]);
+	});
+
+	it("an enrolled caller without a client order id is judged on the ordinary counters", async () => {
+		const venue = createPaperVenue({
+			db: trackDb("service", [], []),
+			hotPathDb: trackDb(
+				"trading",
+				[],
+				[
+					row({
+						enrolled: true,
+						ordinarySpent24h: "0",
+						ordinaryFillsLastHour: "10",
+					}),
+				],
+			),
+			experiments: {} as never,
+		});
+		await expect(venue.authorizeIntent("acct-1", buy)).resolves.toEqual({
+			ok: false,
+			reason: "cap_exceeded_hourly_fills",
+		});
+	});
+
+	it("a grant precondition still denies first, and a DB error still fails closed", async () => {
+		const venue = createPaperVenue({
+			db: trackDb("service", [], []),
+			hotPathDb: trackDb("trading", [], [row({ grant: null })]),
+		});
+		await expect(venue.authorizeIntent("acct-1", buy)).resolves.toEqual({
+			ok: false,
+			reason: "no_active_grant",
+		});
+		const broken = createPaperVenue({
+			db: trackDb("service", [], []),
+			hotPathDb: {
+				select: () => {
+					throw new Error("pool closed");
+				},
+			} as never,
+		});
+		await expect(broken.authorizeIntent("acct-1", buy)).resolves.toEqual({
+			ok: false,
+			reason: "backend_unreachable",
+		});
 	});
 });
