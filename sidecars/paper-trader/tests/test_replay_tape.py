@@ -258,6 +258,38 @@ def test_a_tick_size_change_mid_tape_replays_without_a_fault(tmp_path):
     assert report["filled_live"] >= 1 and report["filled_live_agree"] == report["filled_live"]
 
 
+def test_a_fault_raised_while_the_tape_plays_is_named_in_the_report(tmp_path, monkeypatch):
+    """bug.5329: an account engine that faults while the tape plays (book deltas, trades) was
+    only ever noticed if a replayed command touched it right after, so its later orders scored
+    `account_faulted` while `faults` stayed empty."""
+    with Session(tmp_path, "aaaaaaaaaaaa") as s:
+        s.play(s.at(90))
+        assert s.maker(1, 0.43, "c-1").status_code == 200
+        s.play(s.at(95))
+        assert s.maker(1, 0.42, "c-2").status_code == 200
+        s.play(s.feed.frames[-1][0])
+    assert replay(s.root)["faults"] == []  # the control: nothing faults without the injection
+
+    original_place = rt.Replay.place
+
+    def place(self, row, boot, ts):
+        rec = original_place(self, row, boot, ts)
+        if row["client_order_id"] == "c-1":
+            # The engine faults after the command returned, as it does when the tape's deltas or trades
+            # reach it: no replayed command is touching the account at that moment.
+            self.venue.accounts[row["account_hash"]]._fault("RuntimeError: injected while the tape played")
+        return rec
+
+    monkeypatch.setattr(rt.Replay, "place", place)
+    report = replay(s.root)
+    (fault,) = report["faults"]
+    assert fault["cause"] == "RuntimeError: injected while the tape played"
+    assert fault["boot"] == "aaaaaaaaaaaa" and fault["orders_refused_after"] == 1
+    assert report["disagree_causes"].get("account_faulted") == 1
+    md = rt.markdown(report)
+    assert "Faults: none" not in md and "RuntimeError: injected while the tape played" in md
+
+
 def test_a_boot_change_ends_every_open_order(tmp_path):
     with Session(tmp_path, "aaaaaaaaaaaa") as a:
         a.play(a.at(90))
