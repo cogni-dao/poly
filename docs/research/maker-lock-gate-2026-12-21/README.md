@@ -1,6 +1,6 @@
 # Maker lock gate: which facts known before a bid predict a 0.97 lock? (spike.5021)
 
-Pre-registered test, fit stage done, holdout pending. Item: [spike.5021](https://poly.cognidao.org/work/items/spike.5021). Rule and freeze: `PREREGISTRATION.txt` (frozen at commit `05faa08f2`, before any outcome was read; two dated clarifications and the code freeze are appended, none changes a threshold). Baseline claim under test: [maker-lock-rate](https://poly.cognidao.org/knowledge/maker-lock-rate).
+Pre-registered test, fit and holdout done: verdict KILL. Item: [spike.5021](https://poly.cognidao.org/work/items/spike.5021). Rule and freeze: `PREREGISTRATION.txt` (frozen at commit `05faa08f2`, before any outcome was read; two dated clarifications and the code freeze are appended, none changes a threshold). Baseline claim under test: [maker-lock-rate](https://poly.cognidao.org/knowledge/maker-lock-rate).
 
 ## Status
 
@@ -9,7 +9,21 @@ Pre-registered test, fit stage done, holdout pending. Item: [spike.5021](https:/
 | Pre-registration | frozen, 2026-12-21 |
 | Fit set: games 2026-12-05 to 12-21 09:00Z | done: 5,983 markets with an eligible print, 2,888 events (6,729 universe markets; 36 unresolved or not decisive) |
 | Holdout: games 2026-12-21 09:00Z to 12-22 09:00Z | tapes pulled 12-22 21:08Z for counts only; thresholds not met (259 markets with an eligible opportunity, 85 events; need 300 and 150). Extension rule applies; see Holdout window extension. `report.py` not run; no settlement joined. |
-| Verdict | pending the holdout; this README gets a Verdict section from the holdout run |
+| Holdout final: games 12-21 09:00Z to 12-23 09:00Z (extension 2) | pulled once 2026-12-23 22:2xZ; 530 universe markets, all closed; 471 with an eligible opportunity, 190 events (meets 300 and 150); `report.py ... 10000 --holdout fit_gate.json` run once; `holdout-results.txt` |
+| Verdict | KILL of the lock gate: 0 of 4 fit-gate states pass; see Verdict |
+
+## Verdict (holdout, run once 2026-12-23)
+
+Scripts unchanged (sha256 prefixes 2d69231a, 8d03b07f, db7abe15, d97e099e, 32d08584 match `PREREGISTRATION.txt`; `git diff scripts/` clean). Window extension 2 (scheduled starts 12-21 09:00Z to 12-23 09:00Z) met the counts: 530 universe markets (0 unresolved), 471 markets with an eligible opportunity, 190 events. Output: `holdout-results.txt`. Gate states from `fit-gate.json`: B0, A0&B0, B0&D0, B0&D1. Pass needs the one-sided Bonferroni lower bound of S above 0 (alpha 0.0125).
+
+| State | n | events | share | lock rate P | break-even P* | net c/share | S lower bound (c) | e lower bound (c) |
+|---|---|---|---|---|---|---|---|---|
+| B0 | 446 | 187 | 94.7% | 37.9% | 0.0% | +1.25 | -26.5 | -2.26 |
+| A0&B0 | 180 | 153 | 38.2% | 46.1% | 0.0% | +2.03 | -23.5 | -2.28 |
+| B0&D0 | 394 | 182 | 83.7% | 39.3% | 43.5% | -0.22 | -32.4 | -3.33 |
+| B0&D1 | 373 | 179 | 79.2% | 39.7% | 60.8% | -1.62 | -38.0 | -4.96 |
+
+Result: no state passes (report line `HOLDOUT passing states (0): []`). The all-opportunities state earns -5.84 c a share (P 28.5%, break-even 75.7%). Two states have a positive point estimate (B0 +1.25 c, A0&B0 +2.03 c a share) but both lower bounds are below zero and the minimum detectable edge at this n is 4.84 c a share (80% power, ignoring clusters), larger than either estimate. Per the pre-registration, this is a kill of the lock gate and a strategy-index row 1 evidence cell, not a design for a planner field.
 
 ## Holdout window extension (pre-registered rule, counts from tapes only)
 
