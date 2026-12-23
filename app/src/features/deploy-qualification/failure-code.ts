@@ -35,6 +35,15 @@ const CONNECT_CODES: ReadonlySet<string> = new Set([
 	"UND_ERR_SOCKET",
 ]);
 
+/** Undici read timeouts after the socket connected: the dependency accepted, then went silent. */
+const READ_TIMEOUT_CODES: ReadonlySet<string> = new Set([
+	"UND_ERR_HEADERS_TIMEOUT",
+	"UND_ERR_BODY_TIMEOUT",
+]);
+
+/** A non-database dependency a qualification attempt reaches over HTTP. */
+export type ReachDependency = "discovery" | "companion";
+
 /** Fallback when no dependency class is known. */
 export const QUALIFICATION_FAILED = "qualification_failed";
 
@@ -48,6 +57,19 @@ function errorCode(error: unknown): string | undefined {
 export function isConnectFailure(error: unknown): boolean {
 	const code = errorCode(error);
 	return code !== undefined && CONNECT_CODES.has(code);
+}
+
+/**
+ * True when a read ran out of its own time budget: an AbortSignal.timeout() reason
+ * (TimeoutError, thrown or wrapped) or an undici headers/body timeout.
+ * A plain AbortError is the caller hanging up, not a slow dependency, so it is not a timeout.
+ */
+export function isReadTimeout(error: unknown): boolean {
+	const dims = safeErrorDimensions(error);
+	if (dims.err_class === "TimeoutError" || dims.cause_class === "TimeoutError")
+		return true;
+	const code = errorCode(error);
+	return code !== undefined && READ_TIMEOUT_CODES.has(code);
 }
 
 /**
@@ -67,9 +89,37 @@ export function classifyDbConnectFailure(error: unknown): unknown {
 	return error;
 }
 
-/** A connect failure at a non-database call, named by the caller; other errors pass through. */
-export function classifyReachFailure(error: unknown, code: string): unknown {
-	return isConnectFailure(error) ? new QualificationError(code) : error;
+/**
+ * A transport failure at a non-database call, named by the caller's dependency:
+ * connect failure -> qualification_<dependency>_unreachable, read timeout ->
+ * qualification_<dependency>_timeout. Other errors, including a QualificationError
+ * abort reason and a plain AbortError, pass through.
+ */
+export function classifyReachFailure(
+	error: unknown,
+	dependency: ReachDependency,
+): unknown {
+	if (isConnectFailure(error))
+		return new QualificationError(`qualification_${dependency}_unreachable`);
+	if (isReadTimeout(error))
+		return new QualificationError(`qualification_${dependency}_timeout`);
+	return error;
+}
+
+/**
+ * A non-2xx answer from a dependency whose caller has no status policy of its own, named by
+ * status class: qualification_<dependency>_http_429, _http_5xx or _http_4xx (any other non-2xx).
+ * An ok response passes through unchanged.
+ */
+export function classifyReachResponse(
+	response: Response,
+	dependency: ReachDependency,
+): Response {
+	if (response.ok) return response;
+	void response.body?.cancel().catch(() => {});
+	const status = response.status;
+	const bucket = status === 429 ? "429" : status >= 500 ? "5xx" : "4xx";
+	throw new QualificationError(`qualification_${dependency}_http_${bucket}`);
 }
 
 /** Code for a thrown value that is not a QualificationError. */
@@ -80,5 +130,10 @@ export function classifyQualificationFailure(error: unknown): string {
 		return "qualification_secret_missing";
 	if (error instanceof InfraConnectivityError)
 		return "qualification_infra_unreachable";
+	// A timeout at a call that did not name its dependency: the class is known, the dependency is not.
+	if (isReadTimeout(error)) return "qualification_dependency_timeout";
+	// The request signal aborted without the deadline's QualificationError: the caller hung up.
+	if (safeErrorDimensions(error).err_class === "AbortError")
+		return "qualification_request_aborted";
 	return QUALIFICATION_FAILED;
 }
