@@ -74,6 +74,7 @@ export function startFillsUnresolvedReportJob(
 					facts: report.facts,
 					plan: report.plan,
 					count: report.count,
+					unidentified: report.unidentified,
 					duration_ms: Date.now() - startedAt,
 				},
 				"fills unresolved report",

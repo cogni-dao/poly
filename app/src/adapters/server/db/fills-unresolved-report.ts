@@ -22,6 +22,7 @@
  * @public
  */
 
+import { polyCopyTradeFills } from "@cogni/db-schema/copy-trade";
 import { type SQL, sql } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import {
@@ -90,10 +91,31 @@ export interface CountStep {
 	readonly unresolved: number;
 }
 
+/** One group of `status = 'error'` rows (task.1791071246). `sizeUsdc` is the sum of the rows' `attributes.size_usdc` that parse as a number. */
+export interface ErrorGroup {
+	readonly mode: string;
+	readonly noOrderId: boolean;
+	/** The row carries a `non_execution_proof` source (it is retired from the unresolved set when the rest of the proof holds). */
+	readonly proven: boolean;
+	readonly errorPrefix: string;
+	readonly rows: number;
+	readonly sizeUsdc: number;
+}
+
+/** Unresolved rows the reconciler no longer reads (no `order_id`) and the error rows behind them. */
+export interface UnidentifiedStep {
+	readonly ok: true;
+	readonly durationMs: number;
+	readonly unresolvedNoOrderId: number;
+	readonly errorGroups: readonly ErrorGroup[];
+}
+
 export interface FillsUnresolvedReport {
 	readonly facts: FactsStep | StepFailure;
 	readonly plan: PlanStep | StepFailure;
 	readonly count: CountStep | StepFailure;
+	/** task.1791071246: rows the reconciler cannot act on, counted here instead of on every tick. */
+	readonly unidentified: UnidentifiedStep | StepFailure;
 }
 
 /** `execute()` returns a bare array on postgres-js and `{ rows }` on node-postgres. */
@@ -130,6 +152,48 @@ const COUNT_SQL = sql`
   SELECT count(*)::text AS unresolved
     FROM poly_copy_trade_fills
    WHERE ${unresolvedOrder}`;
+
+/** Unresolved rows with no `order_id`: the rows the reconciler skips (task.1791071246). */
+const UNIDENTIFIED_COUNT_SQL = sql`
+  SELECT count(*)::text AS unidentified
+    FROM poly_copy_trade_fills
+   WHERE (${unresolvedOrder}) AND ${polyCopyTradeFills.orderId} IS NULL`;
+
+/** Error rows by mode, order id presence, proof presence and the first 40 chars of the error; the 20 largest groups. */
+const ERROR_GROUPS_SQL = sql`
+  SELECT ${polyCopyTradeFills.mode}::text AS mode,
+         (${polyCopyTradeFills.orderId} IS NULL) AS no_order_id,
+         (${polyCopyTradeFills.attributes}->'non_execution_proof'->>'source' IS NOT NULL) AS proven,
+         left(COALESCE(${polyCopyTradeFills.attributes}->>'error', ''), 40) AS error_prefix,
+         count(*)::text AS rows,
+         COALESCE(sum(CASE WHEN ${polyCopyTradeFills.attributes}->>'size_usdc' ~ '^[0-9]+([.][0-9]+)?$'
+           THEN (${polyCopyTradeFills.attributes}->>'size_usdc')::numeric ELSE 0 END), 0)::text AS size_usdc
+    FROM poly_copy_trade_fills
+   WHERE ${polyCopyTradeFills.status} = 'error'
+   GROUP BY 1, 2, 3, 4
+   ORDER BY count(*) DESC
+   LIMIT 20`;
+
+/** Pure: the unidentified rows and error groups. A group row that is not an object is dropped. */
+export function shapeUnidentified(
+	countRow: Record<string, unknown> | undefined,
+	groupRows: readonly Record<string, unknown>[],
+	durationMs: number,
+): UnidentifiedStep {
+	return {
+		ok: true,
+		durationMs,
+		unresolvedNoOrderId: count(countRow?.unidentified),
+		errorGroups: groupRows.map((row) => ({
+			mode: typeof row.mode === "string" ? row.mode : "unknown",
+			noOrderId: row.no_order_id === true,
+			proven: row.proven === true,
+			errorPrefix: typeof row.error_prefix === "string" ? row.error_prefix : "",
+			rows: count(row.rows),
+			sizeUsdc: count(row.size_usdc),
+		})),
+	};
+}
 
 /** Pure: the facts rows. A row without a status is dropped. */
 export function shapeFacts(
@@ -196,15 +260,15 @@ export function summarizePlan(
 		if (typeof node["Node Type"] === "string") nodeTypes.add(node["Node Type"]);
 		if (typeof node["Relation Name"] === "string")
 			relations.add(node["Relation Name"]);
-		if (typeof node["Index Name"] === "string")
-			indexes.add(node["Index Name"]);
+		if (typeof node["Index Name"] === "string") indexes.add(node["Index Name"]);
 		if (Array.isArray(node.Plans)) {
 			for (const child of node.Plans) walk(child as PlanNode);
 		}
 	};
 	walk(top);
 	return {
-		topNode: typeof top["Node Type"] === "string" ? top["Node Type"] : "unknown",
+		topNode:
+			typeof top["Node Type"] === "string" ? top["Node Type"] : "unknown",
 		relations: [...relations],
 		indexes: [...indexes],
 		nodeTypes: [...nodeTypes],
@@ -234,7 +298,7 @@ async function readOnlyTx<T>(
 	});
 }
 
-/** Three independent bounded read-only steps; a step that fails reports its code and the others still run. */
+/** Four independent bounded read-only steps; a step that fails reports its code and the others still run. */
 export async function sampleFillsUnresolvedReport(
 	db: FillsReportDb,
 ): Promise<FillsUnresolvedReport> {
@@ -248,9 +312,7 @@ export async function sampleFillsUnresolvedReport(
 	const planStartedAt = Date.now();
 	const plan = await readOnlyTx(db, async (tx) => {
 		const query = buildUnresolvedOrdersQuery(db.builder);
-		const rows = rowsOf(
-			await tx.execute(sql`EXPLAIN (FORMAT JSON) ${query}`),
-		);
+		const rows = rowsOf(await tx.execute(sql`EXPLAIN (FORMAT JSON) ${query}`));
 		return {
 			ok: true as const,
 			durationMs: Date.now() - planStartedAt,
@@ -269,5 +331,17 @@ export async function sampleFillsUnresolvedReport(
 		};
 	}).catch((err: unknown) => failed(err, countStartedAt));
 
-	return { facts, plan, count: counted };
+	// task.1791071246: the rows the reconciler skips (no order_id) and what the error rows are.
+	const unidentifiedStartedAt = Date.now();
+	const unidentified = await readOnlyTx(db, async (tx) => {
+		const countRow = rowsOf(await tx.execute(UNIDENTIFIED_COUNT_SQL))[0];
+		const groupRows = rowsOf(await tx.execute(ERROR_GROUPS_SQL));
+		return shapeUnidentified(
+			countRow,
+			groupRows,
+			Date.now() - unidentifiedStartedAt,
+		);
+	}).catch((err: unknown) => failed(err, unidentifiedStartedAt));
+
+	return { facts, plan, count: counted, unidentified };
 }
