@@ -126,6 +126,12 @@ export const RECONCILE_LIMIT_DEFAULT = 200;
  */
 export const RECONCILE_CANCELED_PAGE_ROWS = 2_000;
 export const RECONCILE_CANCELED_PAGES_PER_TICK = 4;
+/**
+ * task.1791071246 wave 4b - a tick keeps reading canceled pages only while the previous page
+ * found a row and this much time has not passed: an empty page ends the tick's sweep (the
+ * cursor has already moved on), so an empty canceled backlog costs two statements, not eight.
+ */
+export const RECONCILE_CANCELED_SWEEP_BUDGET_MS = 600;
 
 export type UnresolvedOrdersArm = "all" | "open" | "canceled";
 
