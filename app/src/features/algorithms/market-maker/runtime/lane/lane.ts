@@ -3007,6 +3007,28 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	}
 
 	/**
+	 * bug.5323: a market whose Gamma event and CLOB market both stay open after
+	 * the game (no live/ended/period, accepting orders, a one-sided book at a
+	 * decided price) sends no over signal until UMA resolves it. The entry's
+	 * `expiresAtMs` (start + LIVE_LOOKBACK_MS) already ends its life at a restart
+	 * (restore drops it); in-process it ends only an idle session: one that owns
+	 * nothing and whose latest decision refused (SLOT_YIELD idleness). A session
+	 * that holds orders, shares or an unread exposure keeps its slot.
+	 */
+	function pastLookbackAndIdle(
+		conditionId: string,
+		session: { job: { holdings?: () => MarketMakerSessionHoldings } },
+	): boolean {
+		const entry = witnesses.get(conditionId);
+		if (!entry || entry.expiresAtMs > now()) return false;
+		try {
+			return isMarketMakerSessionIdle(session.job.holdings?.());
+		} catch {
+			return false;
+		}
+	}
+
+	/**
 	 * Stop a finished market's session; its slot frees once the stop settles.
 	 * A rejected stop is logged and never halts the lane: the market stays
 	 * finished and the resting sweep cancels any order it left after 10 minutes.
@@ -3273,9 +3295,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					}
 					continue;
 				}
-				session.overChecks = marketOver(session.facts)
-					? session.overChecks + 1
-					: 0;
+				session.overChecks =
+					marketOver(session.facts) || pastLookbackAndIdle(conditionId, session)
+						? session.overChecks + 1
+						: 0;
 				if (session.overChecks >= 2) over.push(conditionId);
 			}
 			await Promise.all(over.map((conditionId) => finish(conditionId)));
