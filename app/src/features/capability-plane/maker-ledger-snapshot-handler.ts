@@ -25,6 +25,7 @@ export function makerLedgerSnapshotAccountReadHandler(
 		getMakerLedgerSnapshotForAccount(tx, accountId, environment, {
 			since: input.since,
 			...(input.until !== undefined ? { until: input.until } : {}),
+			...(input.mode !== undefined ? { mode: input.mode } : {}),
 		});
 }
 

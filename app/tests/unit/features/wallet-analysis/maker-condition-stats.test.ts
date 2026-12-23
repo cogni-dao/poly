@@ -574,6 +574,102 @@ describe("maker-ledger-snapshot-read condition_stats reuse", () => {
 	});
 });
 
+describe("maker-ledger-snapshot-read mode (task.1791071245)", () => {
+	function captureTx(captured: ReturnType<typeof compileSql>[]) {
+		return {
+			execute: async (query: SQL) => {
+				const compiled = compileSql(query);
+				captured.push(compiled);
+				if (compiled.sql.includes('sum("poly_copy_trade_fills"."shares")')) {
+					return [
+						{
+							condition_id: CID_A,
+							token_id: "101",
+							side: "BUY",
+							fills_count: 1,
+							shares: "50",
+							notional_usd: "20",
+						},
+					];
+				}
+				return [];
+			},
+			select: () => ({
+				from: () => ({
+					where: () => ({
+						limit: async () => [],
+					}),
+				}),
+			}),
+		};
+	}
+
+	const LEGS = 'sum("poly_copy_trade_fills"."shares")';
+	const fillsMode = (mode: string) =>
+		`"poly_copy_trade_fills"."mode" = '${mode}'`;
+	const decisionsMode = (mode: string) =>
+		`"poly_copy_trade_decisions"."mode" = '${mode}'`;
+
+	it("reads live when mode is omitted, with the same fixed 'live' predicates as before", async () => {
+		const captured: ReturnType<typeof compileSql>[] = [];
+		const snapshot = await getMakerLedgerSnapshotForAccount(
+			captureTx(captured) as never,
+			ACCOUNT_ID,
+			"production",
+			{ since: "2026-10-01T00:00:00.000Z" },
+		);
+		expect(snapshot.mode).toBe("live");
+		const legs = captured.find((q) => q.sql.includes(LEGS));
+		expect(legs?.sql).toContain(fillsMode("live"));
+		expect(legs?.sql).not.toContain("'paper'");
+		// legs, open orders, non-maker fills and non-maker decisions all keep a literal 'live'.
+		expect(
+			captured.filter((q) => q.sql.includes(fillsMode("live"))),
+		).toHaveLength(3);
+		expect(
+			captured.filter((q) => q.sql.includes(decisionsMode("live"))),
+		).toHaveLength(1);
+	});
+
+	it("reads paper when mode is paper, in every fills, decisions and condition-stats read", async () => {
+		const captured: ReturnType<typeof compileSql>[] = [];
+		const snapshot = await getMakerLedgerSnapshotForAccount(
+			captureTx(captured) as never,
+			ACCOUNT_ID,
+			"preview",
+			{ since: "2026-10-01T00:00:00.000Z", mode: "paper" },
+		);
+		expect(snapshot.mode).toBe("paper");
+		expect(snapshot.legs).toEqual([
+			expect.objectContaining({
+				condition_id: CID_A,
+				shares: 50,
+				notional_usd: 20,
+				vwap: 0.4,
+			}),
+		]);
+		const legs = captured.find((q) => q.sql.includes(LEGS));
+		expect(legs?.sql).toContain(fillsMode("paper"));
+		expect(legs?.sql).not.toContain("'live'");
+		expect(
+			captured.filter((q) => q.sql.includes(fillsMode("paper"))),
+		).toHaveLength(3);
+		expect(
+			captured.filter((q) => q.sql.includes(decisionsMode("paper"))),
+		).toHaveLength(1);
+		// No read keeps a live predicate; the shared condition-stats reads bind the mode.
+		expect(
+			captured.filter(
+				(q) =>
+					q.sql.includes(fillsMode("live")) ||
+					q.sql.includes(decisionsMode("live")),
+			),
+		).toHaveLength(0);
+		expect(captured.some((q) => q.params.includes("paper"))).toBe(true);
+		expect(captured.some((q) => q.params.includes("live"))).toBe(false);
+	});
+});
+
 describe("market-exposure-service live+realized P/L, closedAt, and makerStats", () => {
 	it("computes live unrealized + realized P/L across leg, line, participant, and group when lifetimePnlUsdc is null", async () => {
 		const fact: ComparisonEconomicFact = {
