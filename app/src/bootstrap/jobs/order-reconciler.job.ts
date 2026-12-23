@@ -147,7 +147,7 @@ export const ACCOUNT_UNAVAILABLE_EXCLUDE_MS = 5 * 60_000;
  * MAX_NOT_FOUND_RESOLUTIONS_PER_TICK.
  */
 export const MAX_NOT_FOUND_BATCH_READS_PER_TICK = 20;
-/** Orders one batched read names; the rest wait for the next tick. */
+/** Orders one batched read names; the rest of that account+market fall back to single reads this tick. */
 export const MAX_NOT_FOUND_BATCH_ORDERS = 200;
 /** Trades are read from before the ledger row's insert, to absorb clock skew. */
 const TRADE_READ_SLACK_SEC = 300;

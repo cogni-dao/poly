@@ -1314,6 +1314,21 @@ describe("order reconciler: settled-cancel-ack rows resolve from one batched tra
 		expect(h.updateStatus).toHaveBeenCalledTimes(MAX_NOT_FOUND_BATCH_ORDERS);
 	});
 
+	it("a failed batch read then a complete single read of the same order still resolves it, and a paper or other-mode row never joins a batch", async () => {
+		const paper = ackRow("paper");
+		paper.mode = "paper";
+		const h = harness([ackRow("a"), paper], {
+			trades: async () => fills({ orderId: "0xa" }),
+		});
+		const batch = batchOf(h, async () => {
+			throw new Error("incomplete");
+		});
+		await runReconcileOnce(h.deps);
+		expect(batch).toHaveBeenCalledTimes(1);
+		expect(batch.mock.calls[0]?.[1]).toEqual(["0xa"]);
+		expect(written(h)).toContain("coid-a");
+	});
+
 	it("without the batch dep the single-order read still serves settled-ack rows", async () => {
 		const h = harness([ackRow("a")], {
 			trades: async () => fills({ orderId: "0xa" }),
