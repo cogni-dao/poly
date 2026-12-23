@@ -24,8 +24,9 @@ metadata:
     # the pool: listed nowhere on the geoblock page, 2 audited capable providers; its egress is not yet proven.
     # RO stays out: its lease probe returned unreachable 3 of 3 on 2026-12-22. IE and JP (frontend-only
     # restriction, API open) have no online provider.
-    # production keeps its list until a signed order has been proven from a lease in each added country.
-    cogni.dev/placement-countries-production: "BG,CZ,FI,NL,PT,UA"
+    # production drops CZ and NL for the same reason (0 capable providers) and adds nothing: it adds a country
+    # only after a signed order from a lease there has reached the CLOB without a 403 (ES is not in yet).
+    cogni.dev/placement-countries-production: "BG,FI,PT,UA"
     cogni.dev/placement-countries-candidate-a: "BG,ES,FI,PT,UA"
     cogni.dev/placement-countries-preview: "BG,ES,FI,PT,UA"
 containers:
