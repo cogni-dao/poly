@@ -30,10 +30,7 @@ export function createPaperCompanionTransport(
 							signal: observationSignal,
 						}),
 					).catch((error: unknown) => {
-						throw classifyReachFailure(
-							error,
-							"qualification_companion_unreachable",
-						);
+						throw classifyReachFailure(error, "companion");
 					});
 				},
 			};

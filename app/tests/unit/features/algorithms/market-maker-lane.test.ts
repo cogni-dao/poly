@@ -1712,6 +1712,31 @@ describe("market-maker slate (task.1791071066)", () => {
 			await h.lane.stop("handover");
 		});
 
+		it("Off marks an adopted restore row dropped control_off, so a later On that restores nothing never shows it adopted (bug.5306)", async () => {
+			const id = required(games[0]).conditionId;
+			const h = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				startLive: true,
+				restored: record(id),
+			});
+			await h.lane.recoveryReady;
+			await h.prepare();
+			expect(restoreRow(h, id)).toEqual(
+				expect.objectContaining({ outcome: "adopted" }),
+			);
+			await h.lane.setExecution(false);
+			expect(restoreRow(h, id)).toEqual(
+				expect.objectContaining({ outcome: "dropped", reason: "control_off" }),
+			);
+			await h.lane.setExecution(true);
+			await h.run();
+			expect(h.slateSnapshots.at(-1)?.restore ?? []).not.toContainEqual(
+				expect.objectContaining({ outcome: "adopted" }),
+			);
+			await h.lane.stop("handover");
+		});
+
 		it("drops a kept record as revision_changed when the account went Off and On under a reused lane, and never launches it (bug.5306)", async () => {
 			const id = required(games[0]).conditionId;
 			const revision = { value: 1 as number | undefined };

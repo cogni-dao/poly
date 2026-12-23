@@ -7,6 +7,7 @@ import {
 	classifyDbConnectFailure,
 	classifyQualificationFailure,
 	classifyReachFailure,
+	classifyReachResponse,
 	QUALIFICATION_FAILED,
 } from "@/features/deploy-qualification/failure-code";
 import {
@@ -48,38 +49,74 @@ describe("classifyDbConnectFailure", () => {
 
 describe("classifyReachFailure", () => {
 	it("names the caller's dependency for a connect failure", () => {
-		expect(
-			codeOf(
-				classifyReachFailure(
-					withCause("ECONNREFUSED"),
-					"qualification_companion_unreachable",
-				),
-			),
-		).toBe("qualification_companion_unreachable");
-		for (const code of ["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"])
-			expect(
-				codeOf(
-					classifyReachFailure(
-						withCause(code),
-						"qualification_companion_unreachable",
-					),
-				),
-			).toBe("qualification_companion_unreachable");
-		expect(
-			codeOf(
-				classifyReachFailure(
-					withCause("ENOTFOUND"),
-					"qualification_discovery_unreachable",
-				),
-			),
-		).toBe("qualification_discovery_unreachable");
+		for (const code of [
+			"ECONNREFUSED",
+			"ENOTFOUND",
+			"UND_ERR_CONNECT_TIMEOUT",
+			"UND_ERR_SOCKET",
+		]) {
+			expect(codeOf(classifyReachFailure(withCause(code), "companion"))).toBe(
+				"qualification_companion_unreachable",
+			);
+			expect(codeOf(classifyReachFailure(withCause(code), "discovery"))).toBe(
+				"qualification_discovery_unreachable",
+			);
+		}
 	});
 
-	it("leaves aborts, timeouts and other errors untouched", () => {
+	it("names a read timeout: AbortSignal.timeout reason, thrown or wrapped, and undici read timeouts", () => {
+		const timeout = new DOMException("timed out", "TimeoutError");
+		expect(codeOf(classifyReachFailure(timeout, "companion"))).toBe(
+			"qualification_companion_timeout",
+		);
+		expect(
+			codeOf(
+				classifyReachFailure(
+					new TypeError("fetch failed", { cause: timeout }),
+					"discovery",
+				),
+			),
+		).toBe("qualification_discovery_timeout");
+		for (const code of ["UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"])
+			expect(codeOf(classifyReachFailure(withCause(code), "discovery"))).toBe(
+				"qualification_discovery_timeout",
+			);
+	});
+
+	it("passes a caller abort, the deadline's own error and other errors through", () => {
 		const abort = new DOMException("aborted", "AbortError");
-		expect(classifyReachFailure(abort, "x")).toBe(abort);
+		expect(classifyReachFailure(abort, "companion")).toBe(abort);
+		const deadline = new QualificationError("qualification_timeout");
+		expect(classifyReachFailure(deadline, "discovery")).toBe(deadline);
 		const other = new TypeError("bad url");
-		expect(classifyReachFailure(other, "x")).toBe(other);
+		expect(classifyReachFailure(other, "discovery")).toBe(other);
+	});
+});
+
+describe("classifyReachResponse", () => {
+	it("passes an ok response through", () => {
+		const ok = new Response("[]", { status: 200 });
+		expect(classifyReachResponse(ok, "discovery")).toBe(ok);
+	});
+
+	it.each([
+		[429, "qualification_discovery_http_429"],
+		[500, "qualification_discovery_http_5xx"],
+		[503, "qualification_discovery_http_5xx"],
+		[403, "qualification_discovery_http_4xx"],
+		[404, "qualification_discovery_http_4xx"],
+	])("names a %i answer by status class", (status, expected) => {
+		let thrown: unknown;
+		try {
+			classifyReachResponse(
+				new Response("upstream text 10.1.2.3", { status }),
+				"discovery",
+			);
+		} catch (error) {
+			thrown = error;
+		}
+		expect(codeOf(thrown)).toBe(expected);
+		expect(codeOf(thrown)).toMatch(/^[a-z][a-z0-9_]{0,80}$/);
 	});
 });
 
@@ -103,6 +140,18 @@ describe("classifyQualificationFailure", () => {
 		expect(classifyQualificationFailure(new InfraConnectivityError("x"))).toBe(
 			"qualification_infra_unreachable",
 		);
+	});
+
+	it("names a timeout or a caller abort at a call that named no dependency", () => {
+		expect(
+			classifyQualificationFailure(new DOMException("t", "TimeoutError")),
+		).toBe("qualification_dependency_timeout");
+		expect(
+			classifyQualificationFailure(withCause("UND_ERR_HEADERS_TIMEOUT")),
+		).toBe("qualification_dependency_timeout");
+		expect(
+			classifyQualificationFailure(new DOMException("a", "AbortError")),
+		).toBe("qualification_request_aborted");
 	});
 
 	it("keeps the generic code for anything unclassified", () => {

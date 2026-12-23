@@ -3711,6 +3711,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 
 			if (!enabled) {
 				clearDeferred("control_off");
+				// bug.5306: Off spends every restored game this lane still holds, so its
+				// restore row says so; a later On that restores nothing never reads adopted.
+				for (const id of [...prepared.keys(), ...sessions.keys()])
+					if (restoreOutcomes.has(id))
+						noteRestore(id, "dropped", "control_off");
 				// bug.5317: stop the per-market feeds an On lane had prepared.
 				for (const id of [...prepared.keys()]) discard(id, "control_off");
 				for (const id of sessions.keys()) revoke(id, "spent", "control_off");

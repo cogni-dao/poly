@@ -12,6 +12,7 @@ import { QualificationError } from "@/features/deploy-qualification/challenge";
 import {
 	classifyDbConnectFailure,
 	classifyReachFailure,
+	classifyReachResponse,
 } from "@/features/deploy-qualification/failure-code";
 import { assertQualificationFixture } from "@/features/deploy-qualification/fixture-access";
 import type { QualificationFixture } from "@/features/deploy-qualification/fixtures";
@@ -195,12 +196,13 @@ export function resolveQualificationDependencies(
 					requestSignal.throwIfAborted();
 					if (Date.now() >= deadlineAt)
 						throw new QualificationError("qualification_timeout");
-					return Promise.resolve(fetch(url, init)).catch((error: unknown) => {
-						throw classifyReachFailure(
-							error,
-							"qualification_discovery_unreachable",
-						);
-					});
+					// bug.5298: transport failures and non-2xx answers name venue discovery.
+					return Promise.resolve(fetch(url, init)).then(
+						(response) => classifyReachResponse(response, "discovery"),
+						(error: unknown) => {
+							throw classifyReachFailure(error, "discovery");
+						},
+					);
 				},
 			}).listMarkets({ activeOnly: true, limit: 20 });
 		}),

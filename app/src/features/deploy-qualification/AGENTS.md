@@ -9,7 +9,7 @@ Bounded release proof for Poly's declared private paper companion. The service o
 - `verifyQualificationChallenge`: wire v1 HKDF/jose verification against runtime node, environment and full source SHA.
 - `observePaperCompanion`: wire and before/after identity policy through the injected native HTTP transport; no native fetch or adapter construction.
 - `createQualificationIntentSelector`: useful-work market policy through injected discovery.
-- `classifyQualificationFailure`, `classifyDbConnectFailure`, `classifyReachFailure`: fixed snake_case codes that name the failing dependency (database, paper companion, venue discovery, env, secret, infra) for the operator timeline; a connect failure is named at its call, never from errno alone.
+- `classifyQualificationFailure`, `classifyDbConnectFailure`, `classifyReachFailure`, `classifyReachResponse`: fixed snake_case codes that name the failing dependency (database, paper companion, venue discovery, env, secret, infra) and its class (unreachable, timeout, http_429/4xx/5xx) for the operator timeline; a connect failure is named at its call, never from errno alone. A timeout at an unnamed call is `qualification_dependency_timeout`; a caller abort is `qualification_request_aborted`.
 - `qualifyRelease`: fixed-fixture reservation, authorized placement, cancellation, persisted receipt and current-helper readback.
 - `qualificationFixtures`: public IDs created through normal per-environment agent registration. Keys never belong here.
 - `assertQualificationFixture`: registered machine owner, consent principal, paper-only connection and real wallet-grant checks under owner RLS.
