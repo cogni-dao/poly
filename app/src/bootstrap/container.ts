@@ -212,6 +212,7 @@ import {
 	qualifiedLeadershipIat,
 } from "@/bootstrap/jobs/leader-qualification";
 import { isMarketDeltaWriterLane } from "@/bootstrap/jobs/market-delta-lanes";
+import { isNonProdLane } from "@/bootstrap/jobs/non-prod-lanes";
 import {
 	type OrderReconcilerHandle,
 	startOrderReconciler,
@@ -2544,10 +2545,19 @@ function createContainer(): Container {
 		// (`GET /api/v1/poly/top-wallets`) reads only `poly_top_wallet_stats`
 		// (PAGE_LOAD_DB_ONLY); this every-15-min tick is the sole Polymarket
 		// caller for that data. Default ON; the gate exists as an emergency brake.
-		if (!env.POLY_TOP_WALLET_STATS_WRITER_ENABLED) {
+		// task.1791071253 — preview and candidate-a skip it: their databases share the production
+		// VM (bug.5206) and the tick only re-fetches production's leaderboard (~1,600 upserts and
+		// ~2-4k Data API calls an hour per lane). Their card serves the rows already stored.
+		if (!env.POLY_TOP_WALLET_STATS_WRITER_ENABLED || isNonProdLane(env.DEPLOY_ENVIRONMENT)) {
 			log.info(
-				{ event: "poly.top-wallet-stats.disabled" },
-				"top-wallet-stats writer disabled (POLY_TOP_WALLET_STATS_WRITER_ENABLED=false) — page-load reads serve existing rows",
+				{
+					event: "poly.top-wallet-stats.disabled",
+					reason: env.POLY_TOP_WALLET_STATS_WRITER_ENABLED
+						? "non_prod_lane"
+						: "POLY_TOP_WALLET_STATS_WRITER_ENABLED=false",
+					lane: env.DEPLOY_ENVIRONMENT ?? "local",
+				},
+				"top-wallet-stats writer disabled — page-load reads serve existing rows",
 			);
 		} else
 			void (async () => {
