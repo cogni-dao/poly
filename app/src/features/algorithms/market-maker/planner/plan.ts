@@ -106,6 +106,12 @@ export function isMarketMakerEarlyLive(
 /** An observation stamped further than this in the future is incoherent. */
 const FUTURE_SKEW_MS = 1_000;
 const EPS = 1e-9;
+/**
+ * Polymarket settles fills to 1e-6 shares, so a full order can fill as 4.999999.
+ * Unmatched shares within this of the inventory cap count as at the cap
+ * (bug.5318); the same tolerance as `HEDGE_LOT_FLAT_EPS`, in the other direction.
+ */
+const CAP_DUST_SHARES = 1e-4;
 /** Tolerance in ticks when flooring a cap: 0.99 - 0.62 is 37 ticks, not 36. */
 const TICK_EPS = 1e-6;
 
@@ -1078,7 +1084,7 @@ function applyInventorySkewV1(
 	const heavyBid = baseBids[heavyIdx] - skewTicks;
 	const maxLightTicks = Math.floor(rawFairTicks[lightIdx] - 1 + TICK_EPS);
 	const pairSumTicks = Math.floor(pairSum * scale + TICK_EPS);
-	const heavyWithheld = unmatchedShares[heavyIdx] >= capDenom - EPS;
+	const heavyWithheld = unmatchedShares[heavyIdx] >= capDenom - CAP_DUST_SHARES;
 	const lightBounds = [baseBids[lightIdx] + skewTicks, maxLightTicks];
 	if (!heavyWithheld) {
 		lightBounds.push(pairSumTicks - heavyBid);
@@ -1195,14 +1201,14 @@ function pricePairBidsV1(
 		config.skewSharesPerTick !== undefined &&
 		config.skewSharesPerTick > EPS &&
 		heavyIdx !== null &&
-		unmatchedShares[heavyIdx] < capDenom - EPS &&
+		unmatchedShares[heavyIdx] < capDenom - CAP_DUST_SHARES &&
 		baseBids[heavyIdx] >= 1 &&
 		bidTicks[heavyIdx] < 1
 			? heavyIdx
 			: null;
 	const bothActive =
-		unmatchedShares[0] < capDenom - EPS &&
-		unmatchedShares[1] < capDenom - EPS &&
+		unmatchedShares[0] < capDenom - CAP_DUST_SHARES &&
+		unmatchedShares[1] < capDenom - CAP_DUST_SHARES &&
 		leanFloorIdx === null;
 	return {
 		fairATicks: smoothed.rawFairATicks,
@@ -1710,7 +1716,7 @@ function planQuotes(
 		const leanFloorIdx = pricedLegs.leanFloorIdx ?? null;
 		activeSides = allSides.filter((side, index) => {
 			const over =
-				(unmatchedShares[index] ?? 0) >= inventoryCap - EPS ||
+				(unmatchedShares[index] ?? 0) >= inventoryCap - CAP_DUST_SHARES ||
 				index === leanFloorIdx;
 			if (over) withheldTokenId = side.token.tokenId;
 			return !over;

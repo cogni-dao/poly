@@ -1893,6 +1893,39 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		]);
 	});
 
+	it("treats Polymarket fill dust at the cap as at the cap: 4.999999 of 5 and 9.999999 of 10 place no extra heavy-leg order (bug.5318)", () => {
+		const heldA = (shares: number, cap: number) =>
+			plan(
+				input({
+					account: {
+						holdings: [{ tokenId: A, shares, costUsdc: shares * 0.47 }],
+						foreignExposure: [],
+						observedAtMs: NOW - 1_000,
+					},
+				}),
+				{ ...V1, inventoryCapShares: cap },
+			);
+		for (const [shares, cap] of [
+			[4.999999, 5],
+			[9.999999, 10],
+			[5, 5],
+			[10, 10],
+		] as const) {
+			const atCap = heldA(shares, cap);
+			expect(atCap.reason, `${shares} of ${cap}`).toBe("inventory_cap");
+			expect(atCap.quotes.map((quote) => quote.tokenId)).toEqual([B]);
+		}
+		// A real gap under the cap still quotes both legs.
+		for (const [shares, cap] of [
+			[4.99, 5],
+			[9.99, 10],
+		] as const) {
+			const underCap = heldA(shares, cap);
+			expect(underCap.reason, `${shares} of ${cap}`).toBe("quoted");
+			expect(underCap.quotes.map((quote) => quote.tokenId)).toEqual([A, B]);
+		}
+	});
+
 	it("enforces strict v1 inventoryCap (>= cap without 2*size inflation), refuses below_floor above cap, and refuses would_cross instead of clamping to ask-1", () => {
 		// size=5, inventoryCapShares=10 -> effective cap = 10 (no 2*commonSize inflation).
 		const atNine = plan(
