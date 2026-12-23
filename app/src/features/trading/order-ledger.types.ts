@@ -472,6 +472,12 @@ export interface ListOpenOrPendingOptions {
 	olderThanMs?: number;
 	/** Max rows to return. Default 200. */
 	limit?: number;
+	/**
+	 * Canceled rows the paged sweep may add beyond `limit` when the open arm fills it (the
+	 * reconciler passes this so canceled rows are never starved). Default 0: the batch never
+	 * exceeds `limit`, and the sweep fills only what the open arm left.
+	 */
+	canceledReserve?: number;
 }
 
 /** bug.5262: what recovery last knew about an order it could not settle. */

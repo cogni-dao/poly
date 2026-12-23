@@ -10,7 +10,7 @@
  *   - READ_ONLY: every statement is a SELECT or an EXPLAIN without ANALYZE; each transaction is `SET TRANSACTION READ ONLY`.
  *   - STEPS_ARE_INDEPENDENT: facts, plan and count each run in their own transaction with their own `statement_timeout = '5s'`, so a timeout (57014) in one cannot abort
  *     another and the one-connection service pool is released between steps. The 5 s bounds only this diagnostic; it is not a limit on any product statement.
- *   - SAME_STATEMENT_AS_THE_LEDGER: the plan is of `buildUnresolvedOrdersQuery` (shared/db), the builder the ledger executes. EXPLAIN plans with the bound values (a custom
+ *   - BASELINE_STATEMENT: the plan is of `buildUnresolvedOrdersQuery` with arm "all" (shared/db), the single statement the ledger executed before stage 2; the ledger now executes its open and paged canceled arms (same predicate text, split by status). EXPLAIN plans with the bound values (a custom
  *     plan); the executed prepared statement may switch to a generic plan after five runs. Estimates only: the jsonb predicate's selectivity is a default guess, and scan
  *     time and sort time are not separable from them.
  *   - EXPECTED_COUNT_TIMEOUT: the count runs the expensive predicate under 5 s on an environment where the statement takes 6-7 s, so a 57014 is the expected outcome and

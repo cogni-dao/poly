@@ -54,6 +54,7 @@ import { isFixedQualificationReservation } from "@/features/deploy-qualification
 import {
 	acceptedReservation,
 	activeRestingPosition,
+	buildCanceledPageBoundaryQuery,
 	buildUnresolvedOrdersQuery,
 	feeProvenanceRetryReadySql,
 	finalCancellationCost,
@@ -63,10 +64,13 @@ import {
 	nonExecutionProven,
 	notPositionTerminal,
 	pendingCutoffSql,
+	RECONCILE_CANCELED_PAGES_PER_TICK,
+	RECONCILE_LIMIT_DEFAULT,
 	restingOrder,
 	unresolvedOrder,
 } from "@/shared/db/order-ledger-predicates";
 import { noteServiceReadTimeout } from "@/shared/db/service-read-stall";
+import { failureFields } from "@/shared/observability/db-error-fields";
 import { summarizeDbPlan } from "@/shared/observability/db-plan-summary";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
@@ -679,6 +683,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		throw new Error("order_ledger_hot_db_required");
 	}
 	const log = deps.logger.child({ component: "order-ledger" });
+	// task.1791071195 stage 2 - where the reconciler's canceled sweep resumes: rows older than
+	// this. Undefined starts at the newest canceled row. Process memory only: a restart begins
+	// again from the newest rows, so a backlog never has to be re-walked from the oldest.
+	let canceledSweepCursor: Date | undefined;
+	// Ticks the sweep has stayed on one page because it returned every slot asked for (more
+	// eligible rows may remain on it); bounded so one dense page can never wedge the sweep.
+	let canceledStayTicks = 0;
 	// bug.5129 / story.5041 — per-order placement/cancel writes go directly to
 	// `deps.hotDb` (trading pool) and maker reads go directly to `deps.readDb`
 	// (service_read pool) with zero fallback to `deps.db`.
@@ -3385,14 +3396,107 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		async listOpenOrPending(
 			opts?: ListOpenOrPendingOptions,
 		): Promise<LedgerRow[]> {
-			// task.1791071195: the statement is built once in shared/db so the
-			// fills-unresolved-report job explains the exact query executed here.
-			const rows = await buildUnresolvedOrdersQuery(deps.db, {
+			// task.1791071195 stage 2: two statements built in shared/db. The open arm
+			// (pending/open/partial/error) runs on (status, created_at) and always
+			// returns; its failure throws as before. The canceled arm reads one bounded
+			// created_at page per step, newest first, resuming where the last tick
+			// stopped, so the jsonb cancellation proof never runs over every canceled row
+			// and a slow or failed canceled read cannot starve an open order.
+			const limit = opts?.limit ?? RECONCILE_LIMIT_DEFAULT;
+			const openRows = await buildUnresolvedOrdersQuery(deps.db, {
 				olderThanMs: opts?.olderThanMs,
-				limit: opts?.limit,
+				limit,
+				arm: "open",
 			});
+			const rows = openRows.map(mapLedgerRow);
 
-			return rows.map(mapLedgerRow);
+			const wanted = Math.max(
+				opts?.canceledReserve ?? 0,
+				limit - openRows.length,
+			);
+			if (wanted <= 0) return rows;
+
+			const sweepStartedAt = Date.now();
+			let pages = 0;
+			let canceledCount = 0;
+			let wrapped = false;
+			let failedPageBoundary: Date | undefined;
+			let boundaryReadOk = false;
+			try {
+				while (
+					pages < RECONCILE_CANCELED_PAGES_PER_TICK &&
+					canceledCount < wanted
+				) {
+					pages += 1;
+					failedPageBoundary = undefined;
+					boundaryReadOk = false;
+					const [boundary] = await buildCanceledPageBoundaryQuery(deps.db, {
+						createdBefore: canceledSweepCursor,
+					});
+					boundaryReadOk = true;
+					failedPageBoundary = boundary?.createdAt;
+					const requested = wanted - canceledCount;
+					const page = await buildUnresolvedOrdersQuery(deps.db, {
+						olderThanMs: opts?.olderThanMs,
+						limit: requested,
+						arm: "canceled",
+						createdBefore: canceledSweepCursor,
+						createdFrom: boundary?.createdAt,
+					});
+					for (const row of page) rows.push(mapLedgerRow(row));
+					canceledCount += page.length;
+					// A page that filled every slot may hold more eligible rows: stay on it
+					// (rows read now rank last next tick) for at most two more ticks.
+					if (page.length >= requested && canceledStayTicks < 2) {
+						canceledStayTicks += 1;
+						break;
+					}
+					canceledStayTicks = 0;
+					// No boundary: fewer than a page of canceled rows remained, so this page
+					// was the tail. Restart from the newest rows on the next step.
+					canceledSweepCursor = boundary?.createdAt;
+					if (!boundary) {
+						wrapped = true;
+						break;
+					}
+				}
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_MIRROR_RECONCILE_CANCELED_SWEEP,
+						pages,
+						canceled_rows: canceledCount,
+						open_rows: openRows.length,
+						wrapped,
+						duration_ms: Date.now() - sweepStartedAt,
+					},
+					"order reconciler: canceled sweep read",
+				);
+			} catch (err: unknown) {
+				// The canceled read is best-effort per tick: open orders still reconcile.
+				const fields = failureFields(err);
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_MIRROR_RECONCILE_LIST_OPEN_FAILED,
+						phase: "canceled_sweep",
+						pages,
+						open_rows: openRows.length,
+						duration_ms: Date.now() - sweepStartedAt,
+						sqlstate: fields.causeCode ?? fields.errorCode ?? "unknown",
+						errorName: fields.errorName,
+					},
+					"order reconciler: canceled sweep failed; open orders still reconcile",
+				);
+				// Step past the page that failed (its lower bound) so one slow page cannot
+				// wedge the sweep; no bound known (the boundary read failed) keeps the cursor.
+				// A boundary read that succeeded with no row means the failed page is the tail:
+				// wrap, or a failing tail page would pin the cursor and the sweep never laps.
+				canceledSweepCursor = boundaryReadOk
+					? failedPageBoundary
+					: canceledSweepCursor;
+				canceledStayTicks = 0;
+			}
+
+			return rows;
 		},
 
 		async updateStatus(input: UpdateStatusInput): Promise<void> {
