@@ -3839,6 +3839,35 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 			await h.session.stop();
 		});
 
+		it("drops an unreadable zero-knowledge cancel after the retry budget without holding the session owned", async () => {
+			const h = harness({
+				executionMode: "live",
+				decide: cancelPlans(),
+				getOrder: async () => {
+					throw new Error("venue down");
+				},
+			});
+			await h.session.idle();
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.session.holdings().unsettledOrders).toBe(1);
+			for (let i = 0; i < 12; i += 1) {
+				h.fireTimer();
+				await flush();
+				await h.session.idle();
+			}
+			expect(
+				h.lines.some(
+					(line) =>
+						line.phase === "pending_settlement_dropped" &&
+						line.kind === "cancel_confirmed",
+				),
+			).toBe(true);
+			expect(h.session.holdings().unsettledOrders).toBe(0);
+			expect(h.updateStatusCalls).toHaveLength(0);
+			await h.session.stop();
+		});
+
 		it("never reads after a paper cancel: the paper row already carries its fill", async () => {
 			const h = harness({
 				executionMode: "paper",

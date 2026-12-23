@@ -1600,7 +1600,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				if (entry.attempts % 10 !== 0) continue;
 			} else if (entry.attempts >= 10) {
 				pendingSettlements.delete(key);
-				abandonedSettlements += 1;
+				// bug.5319 review wia-8440959d: an unread confirmed cancel holds no
+				// known match; dropping it restores the pre-read state (reconciler
+				// backstop) instead of keeping the session owned for its lifetime.
+				if (entry.kind !== "cancel_confirmed") abandonedSettlements += 1;
 				log.warn(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
