@@ -226,6 +226,30 @@ function withNormalizedLifecycle<T extends MarketMakerGameMarket>(
 	};
 }
 
+describe("Gamma suspended-period lifecycle (bug.5323)", () => {
+	const base = {
+		requiresLivePeriod: false,
+		ended: false,
+		live: true,
+		startedAt: "2026-12-23T10:00:00Z",
+		nowMs: Date.parse("2026-12-23T12:00:00Z"),
+	} as const;
+
+	it("classifies a suspended match (period SUS, live true, ended false) as terminal, as it does SUSP", () => {
+		for (const period of ["SUS", "sus", " SUS ", "SUSP"]) {
+			expect(
+				classifyGammaMarketLifecycle({ ...base, period }).lifecyclePhase,
+			).toBe("terminal");
+		}
+	});
+
+	it("keeps a running match live", () => {
+		expect(
+			classifyGammaMarketLifecycle({ ...base, period: "S2" }).lifecyclePhase,
+		).toBe("live");
+	});
+});
+
 describe("market-maker facts feed", () => {
 	it("reports failed game reads and ignores an older overlapping poll", async () => {
 		const market = required(parseGammaMarketGames(gamma.market)[0]);

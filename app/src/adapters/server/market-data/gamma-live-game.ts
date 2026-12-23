@@ -167,6 +167,9 @@ const GAMMA_TERMINAL_OR_POSTPONED_PERIODS: ReadonlySet<string> = new Set([
 	"DELAYED",
 	"ABD",
 	"SUSP",
+	// bug.5323: Gamma reports a suspended ITF match as period "SUS" with live true and
+	// ended false; it stays that way until the match resumes, so it is not live.
+	"SUS",
 	"FT",
 	"VFT",
 	"FINAL",
