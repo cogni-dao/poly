@@ -201,11 +201,11 @@ function printRun(
 	console.log(
 		`\nsummary ${name}: fills ${all.length}; markout 60s mean ${mean(m60).toFixed(2)} c/sh (n ${m60.length}); 300s mean ${mean(m300).toFixed(2)} c/sh (n ${m300.length}); markets with fills ${markets.filter((m) => m.fills > 0).length}; settled ${settled.length} net ${settled.reduce((a, m) => a + m.netUsdc, 0).toFixed(2)} USDC; unsettled ${markets.length - settled.length} (mark, not a result)`,
 	);
-	// Reads, never judges: stdout only (REPLAY_CHOOSES_NEVER_JUDGES). Under 10 fills is unreadable, as on the experiment board.
+	// Reads, never judges: stdout only (REPLAY_CHOOSES_NEVER_JUDGES). Under 10 markets with fills is unreadable, the experiment board's floor.
 	const pairLine = (label: string, ms: readonly MarketResult[]): string => {
 		const p = pairingStats(ms);
 		const fills = ms.reduce((a, m) => a + m.fills, 0);
-		return `summary-pairing${label} ${name}: both-outcomes markets ${p.marketsPaired} of ${p.marketsWithFills} with fills (${p.bothOutcomesPct.toFixed(1)}%), n ${fills} fills${fills < 10 ? " UNREADABLE (under 10 fills)" : ""}; matched-share ${p.matchedSharePct.toFixed(1)}% (${p.matchedShares.toFixed(1)} of ${p.heldShares.toFixed(1)} held shares); median pair cost ${p.medianPairCost === null ? "n/a (no market paired)" : p.medianPairCost.toFixed(4)} (whole-token VWAP, simulated lots, includes unmatched lots)`;
+		return `summary-pairing${label} ${name}: both-outcomes markets ${p.marketsPaired} of ${p.marketsWithFills} with fills (${p.bothOutcomesPct.toFixed(1)}%), n ${p.marketsWithFills} markets, ${fills} fills${p.marketsWithFills < 10 ? " UNREADABLE (under 10 markets with fills)" : ""}; matched-share ${p.matchedSharePct.toFixed(1)}% (${p.matchedShares.toFixed(1)} of ${p.heldShares.toFixed(1)} held shares); median pair cost ${p.medianPairCost === null ? "n/a (no market paired)" : p.medianPairCost.toFixed(4)} (whole-token VWAP, simulated lots, includes unmatched lots)`;
 	};
 	console.log(pairLine("", markets));
 	console.log(pairLine("-settled", settled));

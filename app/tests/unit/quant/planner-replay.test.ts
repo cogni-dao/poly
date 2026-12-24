@@ -559,6 +559,17 @@ describe("pairingStats", () => {
 		expect(r.medianPairCost).toBeCloseTo((0.96 + 0.99) / 2, 10);
 	});
 
+	it("counts markets with fills, not fills, for the readable floor input", () => {
+		// 14 fills in 8 markets: marketsWithFills is 8, which the printed line marks UNREADABLE (under 10).
+		const r = pairingStats(
+			Array.from({ length: 8 }, (_, i) =>
+				mk(i < 6 ? 2 : 1, [{ shares: 5, costUsdc: 2.4 }]),
+			),
+		);
+		expect(r.marketsWithFills).toBe(8);
+		expect(r.marketsPaired).toBe(0);
+	});
+
 	it("is zero and null when nothing is held or paired", () => {
 		expect(pairingStats([])).toMatchObject({
 			matchedSharePct: 0,
