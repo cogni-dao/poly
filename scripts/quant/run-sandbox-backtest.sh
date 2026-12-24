@@ -71,8 +71,11 @@ CONFIG=""
 VERSUS=""
 HEAP_MB=""
 WAVE_MB=""
+REPLAY_ENGINE="legacy"
 SKIP_PARITY=""
 FORCE_PARITY=""
+CATALOG_SIDECAR_PID=""
+CATALOG_HEALTH_JSON="null"
 PATCH_SHA256=""
 PATCHED_FILES_JSON="[]"
 PATCH_FILE="${RUN_DIR}/candidate.patch"
@@ -179,9 +182,46 @@ for entry in proc.iterdir():
 ' "$CANDIDATE_DROP_UID" 2>/dev/null || true
 }
 
+stop_catalog_sidecar() {
+  if [ -z "${CATALOG_SIDECAR_PID:-}" ]; then
+    return 0
+  fi
+  local spid="$CATALOG_SIDECAR_PID"
+  CATALOG_SIDECAR_PID=""
+  if kill -0 "$spid" 2>/dev/null; then
+    kill -TERM "$spid" 2>/dev/null || true
+    for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      if ! kill -0 "$spid" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+    kill -KILL "$spid" 2>/dev/null || true
+  fi
+  wait "$spid" 2>/dev/null || true
+}
+
+scrub_tail() {
+  local file="$1"
+  [ -f "$file" ] || return 0
+  tail -c 512 "$file" | python3 -I -c '
+import re, sys
+text = sys.stdin.read()
+for pat in (
+    r"\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{30,})\b",
+    r"\bAKIA[0-9A-Z]{16}\b",
+    r"(?i)(?:POLY_TAPE_S3_(?:READ|WRITE)_(?:KEY_ID|SECRET)|SANDBOX_EXECD_TOKEN|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID)\s*[:=]\s*\S+",
+    r"(?i)Bearer\s+[A-Za-z0-9._-]{16,}",
+):
+    text = re.sub(pat, "[REDACTED]", text)
+sys.stdout.write(" ".join(text.split())[:300])
+' 2>/dev/null || true
+}
+
 cleanup() {
   local rc=$?
   IN_CLEANUP=1
+  stop_catalog_sidecar
   reap_candidate_uid
   rm -f "${RUN_DIR}/candidate-drop.uid"
   rm -rf "$WORK_DIR"
@@ -214,6 +254,7 @@ CONFIG="$(jq -r '.config // "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCost
 VERSUS="$(jq -r 'if has("versus") then (.versus // "") else "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched" end' "$REQUEST_FILE")"
 HEAP_MB="$(jq -r '.heapMb // 2048' "$REQUEST_FILE")"
 WAVE_MB="$(jq -r '.waveMb // 768' "$REQUEST_FILE")"
+REPLAY_ENGINE="$(jq -r '.replayEngine // "legacy"' "$REQUEST_FILE")"
 SKIP_PARITY="$(jq -r '.skipParity // false' "$REQUEST_FILE")"
 FORCE_PARITY="$(jq -r '.forceParity // false' "$REQUEST_FILE")"
 PATCH_SHA256="$(jq -r '.patchSha256 // ""' "$REQUEST_FILE")"
@@ -230,6 +271,7 @@ PATCHED_FILES_JSON="$(jq -c '.patchedFiles // []' "$REQUEST_FILE")"
 [[ "$CONFIG;$VERSUS" =~ ^[A-Za-z0-9.,=_\;-]+$ ]] || fail_with "invalid_request" "config/versus contain disallowed characters" 1
 [[ "$HEAP_MB" =~ ^[0-9]+$ ]] && [ "$HEAP_MB" -ge 512 ] && [ "$HEAP_MB" -le 2560 ] || fail_with "invalid_request" "heapMb must be 512..2560" 1
 [[ "$WAVE_MB" =~ ^[0-9]+$ ]] && [ "$WAVE_MB" -ge 64 ] && [ "$WAVE_MB" -le 1024 ] || fail_with "invalid_request" "waveMb must be 64..1024" 1
+[ "$REPLAY_ENGINE" = "legacy" ] || [ "$REPLAY_ENGINE" = "catalog" ] || fail_with "invalid_request" "replayEngine must be legacy or catalog" 1
 [ "$SKIP_PARITY" = "true" ] || [ "$SKIP_PARITY" = "false" ] || fail_with "invalid_request" "skipParity must be boolean" 1
 [ "$FORCE_PARITY" = "true" ] || [ "$FORCE_PARITY" = "false" ] || fail_with "invalid_request" "forceParity must be boolean" 1
 if [ "$SKIP_PARITY" = "true" ] && [ "$FORCE_PARITY" = "true" ]; then
@@ -464,128 +506,40 @@ if [ "${#PARITY_ROOTS[@]}" -gt 0 ]; then
   fi
 fi
 
-# Purge incomplete capture cache dirs stranded by SIGKILL and enforce LRU ceiling.
-"$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-evict \
-  --capture-dir "$CAPTURE_CACHE_DIR" \
-  --max-cache-mb "$CAPTURE_CACHE_MB" > /dev/null
-
-# Per-boot persistent `.jsonl.gz` capture cache; convert only misses in sequential waves.
 GAMMA_CACHE="${CACHE_DIR}/gamma-cache.json"
-CAP_ENTRIES_JSON="${WORK_DIR}/capture-entries.json"
-printf '[]' > "$CAP_ENTRIES_JSON"
-capture_hits=0
-capture_misses=0
-capture_cache_bytes=0
-convert_idx=0
-CONVERT_RSS_FILES=()
-ROOT_COUNT="$(jq -r '.roots | length' "$SYNC_JSON")"
-for ((ri=0; ri<ROOT_COUNT; ri++)); do
-  r_boot="$(jq -r ".roots[$ri].bootId" "$SYNC_JSON")"
-  r_path="$(jq -r ".roots[$ri].path" "$SYNC_JSON")"
-  r_digest="$(jq -r ".roots[$ri].manifestDigest" "$SYNC_JSON")"
-
-  lookup_json="${WORK_DIR}/cap-lookup-${ri}.json"
-  if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-lookup \
-    --capture-dir "$CAPTURE_CACHE_DIR" \
-    --boot-id "$r_boot" \
-    --converter "$SCRIPT_DIR/planner-replay-tape.py" \
-    --manifest-digest "$r_digest" > "$lookup_json"; then
-    fail_with "convert_failed" "capture cache lookup failed for ${r_boot}" 1
-  fi
-
-  if [ "$(jq -r '.hit' "$lookup_json")" = "true" ]; then
-    capture_hits=$((capture_hits + 1))
-    jq -sc '.[0] + [.[1]]' "$CAP_ENTRIES_JSON" "$lookup_json" > "${CAP_ENTRIES_JSON}.tmp"
-    mv "${CAP_ENTRIES_JSON}.tmp" "$CAP_ENTRIES_JSON"
-    continue
-  fi
-
-  capture_misses=$((capture_misses + 1))
-  boot_raw_dir="${WORK_DIR}/raw-${ri}"
-  boot_stage_dir="${WORK_DIR}/stage-${ri}"
-  boot_manifest="${WORK_DIR}/manifest-${ri}.json"
-  mkdir -p "$boot_raw_dir" "$boot_stage_dir"
-  from=""
-  cwave=0
-  while :; do
-    cwave=$((cwave + 1))
-    convert_idx=$((convert_idx + 1))
-    write_status "running" "convert_${r_boot}_${cwave}"
-    check_disk "$WORK_DIR" "$((MIN_FREE_MB + WAVE_MB))" "convert ${r_boot} wave ${cwave}"
-    rm -rf "$boot_raw_dir"
-    mkdir -p "$boot_raw_dir"
-    rss_file="${WORK_DIR}/convert-rss-${convert_idx}.txt"
-    CONVERT_RSS_FILES+=("$rss_file")
-    convert_cmd=("$PY_BIN" -I "$SCRIPT_DIR/planner-replay-tape.py" --tape "$r_path" --out "$boot_raw_dir" --gamma-cache "$GAMMA_CACHE" --wave-mb "$WAVE_MB")
-    if [ -n "$from" ]; then
-      convert_cmd+=(--from "$from")
-    fi
-    if ! run_timed "$rss_file" "${convert_cmd[@]}" > "${WORK_DIR}/convert-${convert_idx}.json"; then
-      fail_with "convert_failed" "planner-replay-tape.py failed for ${r_boot} wave ${cwave}" 1
-    fi
-    if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-stage-wave \
-      --raw-dir "$boot_raw_dir" \
-      --staging-dir "$boot_stage_dir" \
-      --manifest "$boot_manifest" > /dev/null; then
-      fail_with "convert_failed" "failed to compress capture wave for ${r_boot}" 1
-    fi
-    next="$(jq -r '.next // empty' "${WORK_DIR}/convert-${convert_idx}.json")"
-    if [ -n "$next" ] && [ "$next" = "$from" ]; then
-      fail_with "wave_stalled" "convert wave ${cwave} made no progress at slug ${next}" 1
-    fi
-    if [ -z "$next" ]; then
-      break
-    fi
-    from="$next"
-  done
-  rm -rf "$boot_raw_dir"
-
-  commit_json="${WORK_DIR}/cap-commit-${ri}.json"
-  if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-commit \
-    --capture-dir "$CAPTURE_CACHE_DIR" \
-    --staging-dir "$boot_stage_dir" \
-    --boot-id "$r_boot" \
-    --converter "$SCRIPT_DIR/planner-replay-tape.py" \
-    --manifest-digest "$r_digest" \
-    --manifest "$boot_manifest" \
-    --max-cache-mb "$CAPTURE_CACHE_MB" \
-    --protected-json "$CAP_ENTRIES_JSON" > "$commit_json"; then
-    fail_with "convert_failed" "failed to commit capture cache for ${r_boot}" 1
-  fi
-  capture_cache_bytes="$(jq -r '.cacheBytes // 0' "$commit_json")"
-  jq -sc '.[0] + [.[1]]' "$CAP_ENTRIES_JSON" "$commit_json" > "${CAP_ENTRIES_JSON}.tmp"
-  mv "${CAP_ENTRIES_JSON}.tmp" "$CAP_ENTRIES_JSON"
-done
-if [ "$capture_cache_bytes" -eq 0 ]; then
-  capture_cache_bytes="$("$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-evict --capture-dir "$CAPTURE_CACHE_DIR" --max-cache-mb "$CAPTURE_CACHE_MB" | jq -r '.cacheBytes // 0')"
-fi
-
-# Fail closed early if candidatePatch metadata exists without a regular candidate.patch file.
-if [ -n "$PATCH_SHA256" ] && { [ ! -f "$PATCH_FILE" ] || [ -L "$PATCH_FILE" ]; }; then
-  fail_with "patch_apply_failed" "request references patchSha256 but candidate.patch is missing" 1
-fi
+NODE_BIN_DIR="$(dirname "$(command -v node 2>/dev/null || echo /usr/local/bin/node)")"
+SAFE_REPLAY_PATH="${NODE_BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export NODE_OPTIONS="--max-old-space-size=${HEAP_MB}"
 
 # Never allow candidate/child processes to see write or AWS credentials either.
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN POLY_TAPE_S3_WRITE_KEY_ID POLY_TAPE_S3_WRITE_SECRET || true
 
-# Sequential replay wave loop: materialize one wave of uncompressed `.jsonl`, replay, delete.
 REPLAY_REPO_DIR="$REPO_DIR"
-if [ -L "$PATCH_FILE" ]; then
-  fail_with "patch_apply_failed" "candidate.patch must not be a symlink" 1
-fi
-if [ -f "$PATCH_FILE" ]; then
+prepare_candidate_isolation() {
+  # Fail closed early if candidatePatch metadata exists without a regular candidate.patch file.
+  if [ -n "$PATCH_SHA256" ] && { [ ! -f "$PATCH_FILE" ] || [ -L "$PATCH_FILE" ]; }; then
+    fail_with "patch_apply_failed" "request references patchSha256 but candidate.patch is missing" 1
+  fi
+  if [ -L "$PATCH_FILE" ]; then
+    fail_with "patch_apply_failed" "candidate.patch must not be a symlink" 1
+  fi
+  if [ ! -f "$PATCH_FILE" ]; then
+    return 0
+  fi
+
   CANDIDATE_ACTIVE=1
   CANDIDATE_REPO="${WORK_DIR}/candidate-repo"
   CANDIDATE_OUT="${WORK_DIR}/candidate-out"
   mkdir -p "$CANDIDATE_OUT"
   PATCH_JSON="${WORK_DIR}/patch-prepare.json"
   PATCH_ERR="${WORK_DIR}/patch-prepare.err"
-  prc=0
+  local prc=0
   "$PY_BIN" -I "$SCRIPT_DIR/sandbox_patch_guard.py" prepare \
     --repo "$REPO_DIR" \
     --patch "$PATCH_FILE" \
     --out "$CANDIDATE_REPO" > "$PATCH_JSON" 2> "$PATCH_ERR" || prc=$?
   if [ "$prc" -ne 0 ]; then
+    local pcode pmsg
     pcode="$(jq -r '.errorCode // empty' "$PATCH_ERR" 2>/dev/null || true)"
     if [ -z "$pcode" ]; then
       case "$prc" in
@@ -598,16 +552,18 @@ if [ -f "$PATCH_FILE" ]; then
     [ -n "$pmsg" ] || pmsg="candidate patch validation or apply failed"
     fail_with "$pcode" "$pmsg" 1
   fi
-  ACTUAL_PATCH_SHA="$(jq -r '.sha256 // ""' "$PATCH_JSON")"
-  if [ -n "$PATCH_SHA256" ] && [ "$ACTUAL_PATCH_SHA" != "$PATCH_SHA256" ]; then
+  local actual_patch_sha
+  actual_patch_sha="$(jq -r '.sha256 // ""' "$PATCH_JSON")"
+  if [ -n "$PATCH_SHA256" ] && [ "$actual_patch_sha" != "$PATCH_SHA256" ]; then
     fail_with "patch_apply_failed" "candidate.patch sha256 mismatch" 1
   fi
-  PATCH_SHA256="$ACTUAL_PATCH_SHA"
+  PATCH_SHA256="$actual_patch_sha"
   PATCHED_FILES_JSON="$(jq -c '.files // []' "$PATCH_JSON")"
 
   ISOLATION_JSON="${WORK_DIR}/patch-isolation.json"
   ISOLATION_ERR="${WORK_DIR}/patch-isolation.err"
   if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_patch_guard.py" check-isolation --exclude-dir "$CACHE_DIR" > "$ISOLATION_JSON" 2> "$ISOLATION_ERR"; then
+    local icode imsg
     icode="$(jq -r '.errorCode // empty' "$ISOLATION_ERR" 2>/dev/null || true)"
     [ -n "$icode" ] || icode="unsupported_candidate"
     imsg="$(jq -r '.message // empty' "$ISOLATION_ERR" 2>/dev/null || true)"
@@ -630,90 +586,321 @@ if [ -f "$PATCH_FILE" ]; then
     chmod 600 "${RUN_DIR}/candidate-drop.uid"
   fi
   REPLAY_REPO_DIR="$CANDIDATE_REPO"
-fi
+}
 
-REPLAY_PLAN_JSON="${WORK_DIR}/replay-plan.json"
-if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" replay-plan \
-  --entries-json "$CAP_ENTRIES_JSON" \
-  --wave-mb "$WAVE_MB" > "$REPLAY_PLAN_JSON"; then
-  fail_with "replay_failed" "failed to plan replay waves" 1
-fi
-TOTAL_WAVES="$(jq -r '.waves | length' "$REPLAY_PLAN_JSON")"
-if [ "$TOTAL_WAVES" -eq 0 ]; then
-  fail_with "convert_failed" "no capture files generated across selected boots" 1
-fi
-
-CAPTURES_DIR="${WORK_DIR}/captures"
-RUNS_JSON="${WORK_DIR}/runs.json"
-if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
-  RUNS_JSON="${CANDIDATE_OUT}/runs.json"
-fi
-: > "$PLANNER_OUT"
-NODE_BIN_DIR="$(dirname "$(command -v node 2>/dev/null || echo /usr/local/bin/node)")"
-SAFE_REPLAY_PATH="${NODE_BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-export NODE_OPTIONS="--max-old-space-size=${HEAP_MB}"
-max_wave_bytes=0
+CONVERT_RSS_FILES=()
 REPLAY_RSS_FILES=()
-for ((wi=0; wi<TOTAL_WAVES; wi++)); do
-  wave_num=$((wi + 1))
-  write_status "running" "planner_wave_${wave_num}"
-  check_disk "$WORK_DIR" "$((MIN_FREE_MB + WAVE_MB))" "replay wave ${wave_num}"
-  rm -rf "$CAPTURES_DIR"
-  mkdir -p "$CAPTURES_DIR"
-  wave_json="${WORK_DIR}/wave-${wave_num}.json"
-  jq -c ".waves[$wi]" "$REPLAY_PLAN_JSON" > "$wave_json"
-  mat_json="${WORK_DIR}/materialize-${wave_num}.json"
-  if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" materialize-wave \
-    --wave-json "$wave_json" \
-    --out-dir "$CAPTURES_DIR" > "$mat_json"; then
-    fail_with "replay_failed" "failed to materialize replay wave ${wave_num}" 1
-  fi
-  wave_bytes="$(jq -r '.rawBytes // 0' "$mat_json")"
-  if [ "$wave_bytes" -gt "$max_wave_bytes" ]; then
-    max_wave_bytes="$wave_bytes"
+capture_hits=0
+capture_misses=0
+capture_cache_bytes=0
+max_wave_bytes=0
+waves=0
+
+if [ "$REPLAY_ENGINE" = "catalog" ]; then
+  # Direct Nautilus PAPER_FEED=catalog replay skips Parquet->JSONL conversion and capture cache.
+  ROOTS_CSV="$(jq -r '[.roots[].path | select(type == "string" and length > 0)] | join(",")' "$SYNC_JSON")"
+  if [ -z "$ROOTS_CSV" ]; then
+    fail_with "no_tape_roots" "no synced tape roots available for catalog replay" 1
   fi
 
-  rss_file="${WORK_DIR}/replay-rss-${wave_num}.txt"
+  write_status "running" "catalog_meta"
+  CATALOG_META_JSON="${WORK_DIR}/catalog-meta.json"
+  CATALOG_META_ERR="${WORK_DIR}/catalog-meta.err"
+  meta_cmd=("$PY_BIN" -I "$SCRIPT_DIR/catalog_replay_meta.py" --roots "$ROOTS_CSV" --out "$CATALOG_META_JSON")
+  if [ -f "$GAMMA_CACHE" ]; then
+    meta_cmd+=(--gamma-cache "$GAMMA_CACHE")
+  fi
+  if ! "${meta_cmd[@]}" 2> "$CATALOG_META_ERR"; then
+    meta_tail="$(scrub_tail "$CATALOG_META_ERR")"
+    fail_with "replay_failed" "catalog_replay_meta.py failed${meta_tail:+: $meta_tail}" 1
+  fi
+
+  prepare_candidate_isolation
+  if [ "$CANDIDATE_ACTIVE" -eq 1 ] && [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
+    # Non-secret market/condition metadata only; readable by candidate UID through 0711 $WORK_DIR.
+    chmod 0644 "$CATALOG_META_JSON"
+  fi
+
+  write_status "running" "catalog_replay"
+  CATALOG_SIDECAR_LOG="${WORK_DIR}/catalog-sidecar.log"
+  install -m 600 /dev/null "$CATALOG_SIDECAR_LOG"
+  CATALOG_PORT="$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+  (cd "$REPO_DIR/sidecars/paper-trader" && exec env -i PATH="$SAFE_REPLAY_PATH" PAPER_FEED=catalog PAPER_CATALOG_ROOTS="$ROOTS_CSV" PAPER_CATALOG_STORAGE_OPTIONS="" PAPER_RECORD_URI="" "$PY_BIN" -m uvicorn server:app --host 127.0.0.1 --port "$CATALOG_PORT" --log-level warning) > "$CATALOG_SIDECAR_LOG" 2>&1 &
+  CATALOG_SIDECAR_PID=$!
+
+  ready=0
+  deadline=$(( $(date +%s) + 30 ))
+  while :; do
+    if ! kill -0 "$CATALOG_SIDECAR_PID" 2>/dev/null; then
+      break
+    fi
+    if python3 -I -c 'import sys, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    with opener.open(sys.argv[1], timeout=1) as resp:
+        sys.exit(0 if 200 <= resp.status < 300 else 1)
+except Exception:
+    sys.exit(1)
+' "http://127.0.0.1:${CATALOG_PORT}/readyz"; then
+      ready=1
+      break
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      break
+    fi
+    sleep 0.2
+  done
+  if [ "$ready" -ne 1 ]; then
+    sidecar_tail="$(scrub_tail "$CATALOG_SIDECAR_LOG")"
+    stop_catalog_sidecar
+    fail_with "replay_failed" "catalog sidecar failed to become ready${sidecar_tail:+: $sidecar_tail}" 1
+  fi
+
+  : > "$PLANNER_OUT"
+  rss_file="${WORK_DIR}/replay-rss-catalog.txt"
   REPLAY_RSS_FILES+=("$rss_file")
-  replay_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/planner-replay.ts" --capture "$CAPTURES_DIR" --config "$CONFIG" --versus "$VERSUS" --delete-captures)
-  if [ "$wave_num" -gt 1 ]; then
-    replay_cmd+=(--load-runs "$RUNS_JSON")
-  fi
-  if [ "$wave_num" -lt "$TOTAL_WAVES" ]; then
-    replay_cmd+=(--save-runs "$RUNS_JSON")
-  fi
+  catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "http://127.0.0.1:${CATALOG_PORT}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS")
+  cat_rc=0
   if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
-    # Keep wave_out in root-owned $WORK_DIR so candidate code cannot replace it with a symlink/FIFO.
-    wave_out="${WORK_DIR}/wave-${wave_num}.out"
-    rm -f "$wave_out"
+    CATALOG_OUT="${WORK_DIR}/catalog.out"
+    rm -f "$CATALOG_OUT"
     timeout_prefix=()
     if command -v timeout >/dev/null 2>&1; then
       timeout_prefix=(timeout --signal=TERM --kill-after=10 "$CANDIDATE_WAVE_TIMEOUT_S")
     fi
     if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
-      chown -R "${CANDIDATE_DROP_UID}:${CANDIDATE_DROP_GID}" "$CAPTURES_DIR"
-      chmod 0700 "$CAPTURES_DIR"
-      wave_rc=0
-      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${replay_cmd[@]}") > "$wave_out" || wave_rc=$?
+      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${catalog_cmd[@]}") > "$CATALOG_OUT" || cat_rc=$?
       reap_candidate_uid
-      if [ "$wave_rc" -ne 0 ]; then
-        fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num} (rc=${wave_rc})" 1
-      fi
     else
-      wave_rc=0
-      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${replay_cmd[@]}") > "$wave_out" || wave_rc=$?
-      if [ "$wave_rc" -ne 0 ]; then
-        fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num} (rc=${wave_rc})" 1
-      fi
+      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${catalog_cmd[@]}") > "$CATALOG_OUT" || cat_rc=$?
     fi
-    cat "$wave_out" >> "$PLANNER_OUT"
+    stop_catalog_sidecar
+    if [ "$cat_rc" -ne 0 ]; then
+      fail_with "replay_failed" "catalog-replay.ts failed on candidate (rc=${cat_rc})" 1
+    fi
+    cat "$CATALOG_OUT" > "$PLANNER_OUT"
   else
-    if ! (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${replay_cmd[@]}") >> "$PLANNER_OUT"; then
-      fail_with "replay_failed" "planner-replay.ts failed on wave ${wave_num}" 1
+    (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${catalog_cmd[@]}") > "$PLANNER_OUT" || cat_rc=$?
+    stop_catalog_sidecar
+    if [ "$cat_rc" -ne 0 ]; then
+      fail_with "replay_failed" "catalog-replay.ts failed (rc=${cat_rc})" 1
     fi
   fi
-done
-waves="$TOTAL_WAVES"
+
+  CATALOG_HEALTH_JSON="$(python3 -I -c '
+import json, re, sys
+pat = re.compile(
+    r"^catalog health:\s+"
+    r"bootChanges (\d+), tapeGaps (\d+), feedGapUnknownEvents (\d+), "
+    r"readErrors (\d+), instrumentUpdates (\d+), bookResets (\d+), "
+    r"stateLostEvents (\d+), accountFaults (\d+), placeRefused (\d+)"
+    r"(?:\s+(\{.*\}))?\s*$"
+)
+result = None
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        m = pat.match(line.rstrip("\r\n"))
+        if not m:
+            continue
+        obj = {
+            "bootChanges": int(m.group(1)),
+            "tapeGaps": int(m.group(2)),
+            "feedGapUnknownEvents": int(m.group(3)),
+            "readErrors": int(m.group(4)),
+            "instrumentUpdates": int(m.group(5)),
+            "bookResets": int(m.group(6)),
+            "stateLostEvents": int(m.group(7)),
+            "accountFaults": int(m.group(8)),
+            "placeRefused": int(m.group(9)),
+        }
+        raw_reasons = m.group(10)
+        if raw_reasons is not None:
+            try:
+                parsed = json.loads(raw_reasons)
+                if isinstance(parsed, dict) and all(
+                    isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                    for k, v in parsed.items()
+                ):
+                    obj["placeRefusedByReason"] = parsed
+            except ValueError:
+                pass
+        result = obj
+print(json.dumps(result))
+' "$PLANNER_OUT")"
+  waves=1
+  max_wave_bytes=0
+else
+  # Purge incomplete capture cache dirs stranded by SIGKILL and enforce LRU ceiling.
+  "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-evict \
+    --capture-dir "$CAPTURE_CACHE_DIR" \
+    --max-cache-mb "$CAPTURE_CACHE_MB" > /dev/null
+
+  # Per-boot persistent `.jsonl.gz` capture cache; convert only misses in sequential waves.
+  CAP_ENTRIES_JSON="${WORK_DIR}/capture-entries.json"
+  printf '[]' > "$CAP_ENTRIES_JSON"
+  convert_idx=0
+  ROOT_COUNT="$(jq -r '.roots | length' "$SYNC_JSON")"
+  for ((ri=0; ri<ROOT_COUNT; ri++)); do
+    r_boot="$(jq -r ".roots[$ri].bootId" "$SYNC_JSON")"
+    r_path="$(jq -r ".roots[$ri].path" "$SYNC_JSON")"
+    r_digest="$(jq -r ".roots[$ri].manifestDigest" "$SYNC_JSON")"
+
+    lookup_json="${WORK_DIR}/cap-lookup-${ri}.json"
+    if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-lookup \
+      --capture-dir "$CAPTURE_CACHE_DIR" \
+      --boot-id "$r_boot" \
+      --converter "$SCRIPT_DIR/planner-replay-tape.py" \
+      --manifest-digest "$r_digest" > "$lookup_json"; then
+      fail_with "convert_failed" "capture cache lookup failed for ${r_boot}" 1
+    fi
+
+    if [ "$(jq -r '.hit' "$lookup_json")" = "true" ]; then
+      capture_hits=$((capture_hits + 1))
+      jq -sc '.[0] + [.[1]]' "$CAP_ENTRIES_JSON" "$lookup_json" > "${CAP_ENTRIES_JSON}.tmp"
+      mv "${CAP_ENTRIES_JSON}.tmp" "$CAP_ENTRIES_JSON"
+      continue
+    fi
+
+    capture_misses=$((capture_misses + 1))
+    boot_raw_dir="${WORK_DIR}/raw-${ri}"
+    boot_stage_dir="${WORK_DIR}/stage-${ri}"
+    boot_manifest="${WORK_DIR}/manifest-${ri}.json"
+    mkdir -p "$boot_raw_dir" "$boot_stage_dir"
+    from=""
+    cwave=0
+    while :; do
+      cwave=$((cwave + 1))
+      convert_idx=$((convert_idx + 1))
+      write_status "running" "convert_${r_boot}_${cwave}"
+      check_disk "$WORK_DIR" "$((MIN_FREE_MB + WAVE_MB))" "convert ${r_boot} wave ${cwave}"
+      rm -rf "$boot_raw_dir"
+      mkdir -p "$boot_raw_dir"
+      rss_file="${WORK_DIR}/convert-rss-${convert_idx}.txt"
+      CONVERT_RSS_FILES+=("$rss_file")
+      convert_cmd=("$PY_BIN" -I "$SCRIPT_DIR/planner-replay-tape.py" --tape "$r_path" --out "$boot_raw_dir" --gamma-cache "$GAMMA_CACHE" --wave-mb "$WAVE_MB")
+      if [ -n "$from" ]; then
+        convert_cmd+=(--from "$from")
+      fi
+      if ! run_timed "$rss_file" "${convert_cmd[@]}" > "${WORK_DIR}/convert-${convert_idx}.json"; then
+        fail_with "convert_failed" "planner-replay-tape.py failed for ${r_boot} wave ${cwave}" 1
+      fi
+      if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-stage-wave \
+        --raw-dir "$boot_raw_dir" \
+        --staging-dir "$boot_stage_dir" \
+        --manifest "$boot_manifest" > /dev/null; then
+        fail_with "convert_failed" "failed to compress capture wave for ${r_boot}" 1
+      fi
+      next="$(jq -r '.next // empty' "${WORK_DIR}/convert-${convert_idx}.json")"
+      if [ -n "$next" ] && [ "$next" = "$from" ]; then
+        fail_with "wave_stalled" "convert wave ${cwave} made no progress at slug ${next}" 1
+      fi
+      if [ -z "$next" ]; then
+        break
+      fi
+      from="$next"
+    done
+    rm -rf "$boot_raw_dir"
+
+    commit_json="${WORK_DIR}/cap-commit-${ri}.json"
+    if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-commit \
+      --capture-dir "$CAPTURE_CACHE_DIR" \
+      --staging-dir "$boot_stage_dir" \
+      --boot-id "$r_boot" \
+      --converter "$SCRIPT_DIR/planner-replay-tape.py" \
+      --manifest-digest "$r_digest" \
+      --manifest "$boot_manifest" \
+      --max-cache-mb "$CAPTURE_CACHE_MB" \
+      --protected-json "$CAP_ENTRIES_JSON" > "$commit_json"; then
+      fail_with "convert_failed" "failed to commit capture cache for ${r_boot}" 1
+    fi
+    capture_cache_bytes="$(jq -r '.cacheBytes // 0' "$commit_json")"
+    jq -sc '.[0] + [.[1]]' "$CAP_ENTRIES_JSON" "$commit_json" > "${CAP_ENTRIES_JSON}.tmp"
+    mv "${CAP_ENTRIES_JSON}.tmp" "$CAP_ENTRIES_JSON"
+  done
+  if [ "$capture_cache_bytes" -eq 0 ]; then
+    capture_cache_bytes="$("$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-evict --capture-dir "$CAPTURE_CACHE_DIR" --max-cache-mb "$CAPTURE_CACHE_MB" | jq -r '.cacheBytes // 0')"
+  fi
+
+  prepare_candidate_isolation
+
+  REPLAY_PLAN_JSON="${WORK_DIR}/replay-plan.json"
+  if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" replay-plan \
+    --entries-json "$CAP_ENTRIES_JSON" \
+    --wave-mb "$WAVE_MB" > "$REPLAY_PLAN_JSON"; then
+    fail_with "replay_failed" "failed to plan replay waves" 1
+  fi
+  TOTAL_WAVES="$(jq -r '.waves | length' "$REPLAY_PLAN_JSON")"
+  if [ "$TOTAL_WAVES" -eq 0 ]; then
+    fail_with "convert_failed" "no capture files generated across selected boots" 1
+  fi
+
+  CAPTURES_DIR="${WORK_DIR}/captures"
+  RUNS_JSON="${WORK_DIR}/runs.json"
+  if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
+    RUNS_JSON="${CANDIDATE_OUT}/runs.json"
+  fi
+  : > "$PLANNER_OUT"
+  for ((wi=0; wi<TOTAL_WAVES; wi++)); do
+    wave_num=$((wi + 1))
+    write_status "running" "planner_wave_${wave_num}"
+    check_disk "$WORK_DIR" "$((MIN_FREE_MB + WAVE_MB))" "replay wave ${wave_num}"
+    rm -rf "$CAPTURES_DIR"
+    mkdir -p "$CAPTURES_DIR"
+    wave_json="${WORK_DIR}/wave-${wave_num}.json"
+    jq -c ".waves[$wi]" "$REPLAY_PLAN_JSON" > "$wave_json"
+    mat_json="${WORK_DIR}/materialize-${wave_num}.json"
+    if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" materialize-wave \
+      --wave-json "$wave_json" \
+      --out-dir "$CAPTURES_DIR" > "$mat_json"; then
+      fail_with "replay_failed" "failed to materialize replay wave ${wave_num}" 1
+    fi
+    wave_bytes="$(jq -r '.rawBytes // 0' "$mat_json")"
+    if [ "$wave_bytes" -gt "$max_wave_bytes" ]; then
+      max_wave_bytes="$wave_bytes"
+    fi
+
+    rss_file="${WORK_DIR}/replay-rss-${wave_num}.txt"
+    REPLAY_RSS_FILES+=("$rss_file")
+    replay_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/planner-replay.ts" --capture "$CAPTURES_DIR" --config "$CONFIG" --versus "$VERSUS" --delete-captures)
+    if [ "$wave_num" -gt 1 ]; then
+      replay_cmd+=(--load-runs "$RUNS_JSON")
+    fi
+    if [ "$wave_num" -lt "$TOTAL_WAVES" ]; then
+      replay_cmd+=(--save-runs "$RUNS_JSON")
+    fi
+    if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
+      # Keep wave_out in root-owned $WORK_DIR so candidate code cannot replace it with a symlink/FIFO.
+      wave_out="${WORK_DIR}/wave-${wave_num}.out"
+      rm -f "$wave_out"
+      timeout_prefix=()
+      if command -v timeout >/dev/null 2>&1; then
+        timeout_prefix=(timeout --signal=TERM --kill-after=10 "$CANDIDATE_WAVE_TIMEOUT_S")
+      fi
+      if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
+        chown -R "${CANDIDATE_DROP_UID}:${CANDIDATE_DROP_GID}" "$CAPTURES_DIR"
+        chmod 0700 "$CAPTURES_DIR"
+        wave_rc=0
+        (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${replay_cmd[@]}") > "$wave_out" || wave_rc=$?
+        reap_candidate_uid
+        if [ "$wave_rc" -ne 0 ]; then
+          fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num} (rc=${wave_rc})" 1
+        fi
+      else
+        wave_rc=0
+        (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${replay_cmd[@]}") > "$wave_out" || wave_rc=$?
+        if [ "$wave_rc" -ne 0 ]; then
+          fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num} (rc=${wave_rc})" 1
+        fi
+      fi
+      cat "$wave_out" >> "$PLANNER_OUT"
+    else
+      if ! (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${replay_cmd[@]}") >> "$PLANNER_OUT"; then
+        fail_with "replay_failed" "planner-replay.ts failed on wave ${wave_num}" 1
+      fi
+    fi
+  done
+  waves="$TOTAL_WAVES"
+fi
 
 if [ "${#CONVERT_RSS_FILES[@]}" -gt 0 ]; then
   CONVERT_PEAK_KB="$(peak_kb "${CONVERT_RSS_FILES[@]}")"
@@ -747,6 +934,8 @@ jq -nc \
   --arg versus "$VERSUS" \
   --argjson heapMb "$HEAP_MB" \
   --argjson waveMb "$WAVE_MB" \
+  --arg replayEngine "$REPLAY_ENGINE" \
+  --argjson catalogHealth "$CATALOG_HEALTH_JSON" \
   --argjson waves "$waves" \
   --argjson maxWaveBytes "$max_wave_bytes" \
   --argjson convertPeakKb "$CONVERT_PEAK_KB" \
@@ -778,6 +967,8 @@ jq -nc \
     versus: $versus,
     heapMb: $heapMb,
     waveMb: $waveMb,
+    replayEngine: $replayEngine,
+    catalogHealth: $catalogHealth,
     waves: $waves,
     maxWaveBytes: $maxWaveBytes,
     convertPeakKb: $convertPeakKb,
