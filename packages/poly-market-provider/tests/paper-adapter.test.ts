@@ -215,6 +215,73 @@ describe("PaperAdapter — sidecar IPC", () => {
 		);
 	});
 
+	it("maps 503 feed_gap_unknown to paper_feed_gap_unknown on getOrder and listOpenOrders", async () => {
+		const fetchImpl = vi
+			.fn()
+			.mockResolvedValueOnce(jsonResponse({ detail: "feed_gap_unknown" }, 503))
+			.mockResolvedValueOnce(jsonResponse({ detail: "feed_gap_unknown" }, 503))
+			.mockResolvedValueOnce(
+				jsonResponse({ detail: "paper_account_faulted" }, 503),
+			)
+			.mockResolvedValueOnce(
+				new Response("temporarily unavailable", { status: 503 }),
+			)
+			.mockResolvedValueOnce(
+				jsonResponse({ detail: "paper_account_faulted" }, 503),
+			)
+			.mockResolvedValueOnce(
+				new Response("temporarily unavailable", { status: 503 }),
+			);
+		const adapter = new PaperAdapter({
+			sidecarBaseUrl: "http://sidecar:9100",
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl,
+		});
+
+		await expect(adapter.getOrder("paper-gap")).rejects.toMatchObject({
+			details: {
+				error_code: "paper_feed_gap_unknown",
+				operation: "getOrder",
+				http_status: 503,
+			},
+		});
+		await expect(adapter.listOpenOrders()).rejects.toMatchObject({
+			details: {
+				error_code: "paper_feed_gap_unknown",
+				operation: "listOpenOrders",
+				http_status: 503,
+			},
+		});
+		await expect(adapter.getOrder("paper-fault")).rejects.toMatchObject({
+			details: {
+				error_code: "paper_sidecar_http_error",
+				operation: "getOrder",
+				http_status: 503,
+			},
+		});
+		await expect(adapter.getOrder("paper-text")).rejects.toMatchObject({
+			details: {
+				error_code: "paper_sidecar_http_error",
+				operation: "getOrder",
+				http_status: 503,
+			},
+		});
+		await expect(adapter.listOpenOrders()).rejects.toMatchObject({
+			details: {
+				error_code: "paper_sidecar_http_error",
+				operation: "listOpenOrders",
+				http_status: 503,
+			},
+		});
+		await expect(adapter.listOpenOrders()).rejects.toMatchObject({
+			details: {
+				error_code: "paper_sidecar_http_error",
+				operation: "listOpenOrders",
+				http_status: 503,
+			},
+		});
+	});
+
 	it("cancelOrder swallows 404s but throws on other non-2xx", async () => {
 		const fetchImpl = vi.fn().mockImplementation(async (url) => {
 			const u = url as string;

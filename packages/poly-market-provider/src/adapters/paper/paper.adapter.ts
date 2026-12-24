@@ -147,6 +147,7 @@ export class PaperAdapterError extends Error {
 			| "paper_intent_invalid"
 			| "fok_no_match"
 			| "paper_maker_admission_refused"
+			| "paper_feed_gap_unknown"
 			| "paper_sidecar_http_error"
 			| "paper_sidecar_unavailable"
 			| "paper_simulator_lost";
@@ -535,10 +536,14 @@ export class PaperAdapter implements MarketProviderPort {
 
 		if (!response.ok) {
 			const text = await this.safeReadText(response);
+			const gapUnknown =
+				response.status === 503 && sidecarDetail(text) === "feed_gap_unknown";
 			throw new PaperAdapterError(
 				`paper sidecar get-order failed: ${response.status} ${text}`,
 				{
-					error_code: "paper_sidecar_http_error",
+					error_code: gapUnknown
+						? "paper_feed_gap_unknown"
+						: "paper_sidecar_http_error",
 					reason: text,
 					operation: "getOrder",
 					http_status: response.status,
@@ -590,10 +595,14 @@ export class PaperAdapter implements MarketProviderPort {
 		);
 		if (!response.ok) {
 			const text = await this.safeReadText(response);
+			const gapUnknown =
+				response.status === 503 && sidecarDetail(text) === "feed_gap_unknown";
 			throw new PaperAdapterError(
 				`paper sidecar list-open-orders failed: ${response.status} ${text}`,
 				{
-					error_code: "paper_sidecar_http_error",
+					error_code: gapUnknown
+						? "paper_feed_gap_unknown"
+						: "paper_sidecar_http_error",
 					reason: text,
 					operation: "listOpenOrders",
 					http_status: response.status,
