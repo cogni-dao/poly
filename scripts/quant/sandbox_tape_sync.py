@@ -67,9 +67,9 @@ def validate_selectors(
     max_roots: int,
     max_tape_mb: int = 3072,
 ) -> None:
-    if not ENV_PREFIX_RE.fullmatch(env_prefix) or ".." in env_prefix:
-        raise TapeSyncError("invalid_request", "env_prefix must match ^[A-Za-z0-9._-]+/$ without '..'")
-    if not BOOT_ID_RE.fullmatch(boot_id) or ".." in boot_id:
+    if env_prefix == "./" or not ENV_PREFIX_RE.fullmatch(env_prefix) or ".." in env_prefix:
+        raise TapeSyncError("invalid_request", "env_prefix must match ^[A-Za-z0-9._-]+/$ without '.' or '..'")
+    if boot_id == "." or not BOOT_ID_RE.fullmatch(boot_id) or ".." in boot_id:
         raise TapeSyncError("invalid_request", "boot_id contains invalid characters")
     if since_hours < 0 or since_hours > 720:
         raise TapeSyncError("invalid_request", "since_hours must be between 0 and 720")
@@ -162,7 +162,14 @@ def select_roots(
             continue
         if boot_id and parts[1] != boot_id:
             continue
-        if not PART_RE.fullmatch(parts[0]) or not PART_RE.fullmatch(parts[1]) or ".." in parts[0] or ".." in parts[1]:
+        if (
+            parts[0] == "."
+            or parts[1] == "."
+            or not PART_RE.fullmatch(parts[0])
+            or not PART_RE.fullmatch(parts[1])
+            or ".." in parts[0]
+            or ".." in parts[1]
+        ):
             continue
         if f"{parts[0]}/" != env_prefix:
             continue

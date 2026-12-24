@@ -137,6 +137,10 @@ class TestSandboxTapeSync(unittest.TestCase):
             sync.validate_selectors("preview/", "", 24, 201, 3072)
         with self.assertRaises(sync.TapeSyncError):
             sync.validate_selectors("preview/", "", 24, 200, 0)
+        with self.assertRaises(sync.TapeSyncError):
+            sync.validate_selectors("./", "", 24, 200, 3072)
+        with self.assertRaises(sync.TapeSyncError):
+            sync.validate_selectors("preview/", ".", 24, 200, 3072)
 
     def test_safe_object_relpath_blocks_traversal(self) -> None:
         with self.assertRaises(sync.TapeSyncError) as ctx:

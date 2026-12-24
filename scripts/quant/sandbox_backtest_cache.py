@@ -41,7 +41,7 @@ class CacheError(RuntimeError):
 
 
 def validate_boot_id(boot_id: str) -> str:
-    if not boot_id or not BOOT_ID_RE.fullmatch(boot_id) or ".." in boot_id:
+    if not boot_id or boot_id == "." or not BOOT_ID_RE.fullmatch(boot_id) or ".." in boot_id:
         raise CacheError("invalid_request", f"invalid bootId: {boot_id!r}")
     return boot_id
 
@@ -109,6 +109,8 @@ def check_parity_marker(
     manifest_digest: str,
 ) -> bool:
     validate_boot_id(boot_id)
+    if not nautilus_version or nautilus_version == "unknown":
+        return False
     marker = parity_dir / f"{boot_id}.ok"
     if not marker.is_file():
         return False
@@ -229,23 +231,26 @@ def record_parity_markers(
     report: Mapping[str, Any] | None,
     parity_exit: int,
 ) -> int:
-    """Write `.ok` markers only for clean boots (exit 0, 0 read errors, no boot fault)."""
-    if parity_exit != 0 or not report:
+    """Write `.ok` markers only for clean boots (exit 0, int read_error_count == 0, no boot fault)."""
+    if parity_exit != 0 or not report or not nautilus_version or nautilus_version == "unknown":
         return 0
     tape = report.get("tape") or {}
-    if int(tape.get("read_error_count") or 0) != 0:
+    read_err = tape.get("read_error_count")
+    if not isinstance(read_err, int) or isinstance(read_err, bool) or read_err != 0:
         return 0
     faulted_boots = {
-        str(f.get("boot") or "")
+        str(f.get("boot"))
         for f in (report.get("faults") or [])
-        if isinstance(f, Mapping)
+        if isinstance(f, Mapping) and f.get("boot")
     }
     orders = report.get("orders")
     agree = report.get("agree")
     written = 0
     for r in boots_run:
         boot_id = str(r["bootId"])
-        if boot_id in faulted_boots:
+        # sidecars/paper-trader/replay_tape.py truncates venue.boot_id to f"replay-{boot_id}"[:24].
+        truncated_boot_id = f"replay-{boot_id}"[:24].removeprefix("replay-")
+        if boot_id in faulted_boots or truncated_boot_id in faulted_boots:
             continue
         write_parity_marker(
             parity_dir,
@@ -386,9 +391,11 @@ def lookup_capture_cache(
     if meta.get("key") != key or meta.get("bootId") != boot_id:
         return None
     files = meta.get("files") or []
+    if not files:
+        return None
     for f in files:
         name = str(f.get("name") or "")
-        if not SAFE_FILE_RE.fullmatch(name) or not (entry_dir / name).is_file():
+        if not SAFE_FILE_RE.fullmatch(name) or ".." in name or not (entry_dir / name).is_file():
             return None
     ts = now if now is not None else time.time()
     meta["lastUsedAt"] = ts
@@ -415,7 +422,7 @@ def stage_capture_wave(raw_dir: Path, staging_dir: Path, *, compresslevel: int =
         if raw_path.is_symlink() or not raw_path.is_file():
             continue
         gz_name = f"{raw_path.name}.gz"
-        if not SAFE_FILE_RE.fullmatch(gz_name):
+        if not SAFE_FILE_RE.fullmatch(gz_name) or ".." in gz_name:
             raise CacheError("invalid_object_key", f"unsafe capture filename: {raw_path.name}")
         raw_bytes = raw_path.stat().st_size
         gz_path = staging_dir / gz_name
@@ -453,7 +460,7 @@ def commit_capture_cache(
     )
     total_gz_bytes = sum(int(f["gzBytes"]) for f in files)
     max_bytes = max_cache_mb * 1024 * 1024
-    if total_gz_bytes > max_bytes:
+    if not files or total_gz_bytes > max_bytes:
         return {
             "cached": False,
             "hit": False,

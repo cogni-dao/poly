@@ -166,6 +166,62 @@ class TestParityMarkers(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.code, "invalid_request")
 
+            # Faulted boot longer than 17 chars matches replay_tape.py's [:24] truncation (no false .ok marker).
+            long_boot = "boot-long-identifier-1234567890"
+            trunc = f"replay-{long_boot}"[:24].removeprefix("replay-")
+            self.assertEqual(
+                cache.record_parity_markers(
+                    [{"bootId": long_boot, "path": f"/tape/preview/{long_boot}", "manifestDigest": "d-long"}],
+                    parity_dir,
+                    nautilus_version="1.231.0",
+                    replay_tape_sha256="sha-r1",
+                    report={"orders": 1, "agree": 1, "tape": {"read_error_count": 0}, "faults": [{"boot": trunc}]},
+                    parity_exit=0,
+                ),
+                0,
+            )
+            self.assertFalse((parity_dir / f"{long_boot}.ok").exists())
+
+            # Missing/null/bool read_error_count and nautilus_version="unknown" fail closed.
+            for bad_report in (
+                {"orders": 1, "agree": 1, "tape": {}, "faults": []},
+                {"orders": 1, "agree": 1, "tape": {"read_error_count": None}, "faults": []},
+                {"orders": 1, "agree": 1, "tape": {"read_error_count": False}, "faults": []},
+            ):
+                self.assertEqual(
+                    cache.record_parity_markers(
+                        [{"bootId": "boot-bad-rc", "path": "/p", "manifestDigest": "d"}],
+                        parity_dir,
+                        nautilus_version="1.231.0",
+                        replay_tape_sha256="sha-r1",
+                        report=bad_report,
+                        parity_exit=0,
+                    ),
+                    0,
+                )
+            self.assertEqual(
+                cache.record_parity_markers(
+                    [{"bootId": "boot-unk", "path": "/p", "manifestDigest": "d"}],
+                    parity_dir,
+                    nautilus_version="unknown",
+                    replay_tape_sha256="sha-r1",
+                    report={"orders": 1, "agree": 1, "tape": {"read_error_count": 0}, "faults": []},
+                    parity_exit=0,
+                ),
+                0,
+            )
+            self.assertFalse(
+                cache.check_parity_marker(
+                    parity_dir,
+                    boot_id="boot-a",
+                    nautilus_version="unknown",
+                    replay_tape_sha256="sha-r1",
+                    manifest_digest="d-a1",
+                )
+            )
+            with self.assertRaises(cache.CacheError):
+                cache.validate_boot_id(".")
+
 
 class TestCaptureCache(unittest.TestCase):
     def test_stage_commit_lookup_invalidation_and_waves(self) -> None:
@@ -293,6 +349,31 @@ class TestCaptureCache(unittest.TestCase):
             self.assertFalse(res["cached"])
             self.assertEqual(res["dir"], str(big_stage))
             self.assertTrue(big_stage.exists())
+
+            # Empty capture boot stays uncached and lookup ignores empty meta files.
+            empty_stage = root / "empty-stage"
+            empty_stage.mkdir()
+            empty_res = cache.commit_capture_cache(
+                cap_dir,
+                empty_stage,
+                boot_id="boot-empty",
+                converter_sha256="c",
+                manifest_digest="d",
+                files=[],
+                max_cache_mb=10,
+            )
+            self.assertFalse(empty_res["cached"])
+            self.assertIsNone(
+                cache.lookup_capture_cache(cap_dir, boot_id="boot-empty", converter_sha256="c", manifest_digest="d")
+            )
+
+            # Dot-dot capture filenames fail closed during staging.
+            dotdot_raw = root / "dotdot-raw"
+            dotdot_raw.mkdir()
+            (dotdot_raw / "bad..slug.jsonl").write_text("{}\n")
+            with self.assertRaises(cache.CacheError) as stage_err:
+                cache.stage_capture_wave(dotdot_raw, root / "dotdot-stage")
+            self.assertEqual(stage_err.exception.code, "invalid_object_key")
 
 
 if __name__ == "__main__":

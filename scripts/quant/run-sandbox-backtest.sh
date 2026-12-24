@@ -158,8 +158,8 @@ FORCE_PARITY="$(jq -r '.forceParity // false' "$REQUEST_FILE")"
 # Strict parameter validation before touching disk or lock.
 [[ "$RUN_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || fail_with "invalid_request" "runId must be a lowercase UUID" 1
 [ -z "$COMMIT_SHA" ] || [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || fail_with "invalid_request" "commitSha must be a 40-char hex SHA" 1
-[[ "$ENV_PREFIX" =~ ^[A-Za-z0-9._-]+/$ ]] && [[ "$ENV_PREFIX" != *..* ]] || fail_with "invalid_request" "envPrefix must match ^[A-Za-z0-9._-]+/$ without '..'" 1
-[[ "$BOOT_ID" =~ ^[A-Za-z0-9._-]*$ ]] && [[ "$BOOT_ID" != *..* ]] || fail_with "invalid_request" "bootId has invalid characters" 1
+[[ "$ENV_PREFIX" =~ ^[A-Za-z0-9._-]+/$ ]] && [ "$ENV_PREFIX" != "./" ] && [[ "$ENV_PREFIX" != *..* ]] || fail_with "invalid_request" "envPrefix must match ^[A-Za-z0-9._-]+/$ without '.' or '..'" 1
+[[ "$BOOT_ID" =~ ^[A-Za-z0-9._-]*$ ]] && [ "$BOOT_ID" != "." ] && [[ "$BOOT_ID" != *..* ]] || fail_with "invalid_request" "bootId has invalid characters" 1
 [[ "$SINCE_HOURS" =~ ^[0-9]+$ ]] && [ "$SINCE_HOURS" -ge 0 ] && [ "$SINCE_HOURS" -le 720 ] || fail_with "invalid_request" "sinceHours must be 0..720" 1
 [[ "$MAX_ROOTS" =~ ^[0-9]+$ ]] && [ "$MAX_ROOTS" -ge 1 ] && [ "$MAX_ROOTS" -le 200 ] || fail_with "invalid_request" "maxRoots must be 1..200" 1
 [[ "$CONFIG;$VERSUS" =~ ^[A-Za-z0-9.,=_\;-]+$ ]] || fail_with "invalid_request" "config/versus contain disallowed characters" 1
@@ -272,11 +272,13 @@ write_status "running" "installing"
 # Retain only the newest 10 run directories to bound ephemeral disk usage.
 if [ -d "${BACKTEST_ROOT}/runs" ]; then
   mapfile -t old_runs < <(ls -1t "${BACKTEST_ROOT}/runs" 2>/dev/null | tail -n +11)
-  for old in "${old_runs[@]}"; do
-    [ -n "$old" ] || continue
-    [ "$old" = "$RUN_ID" ] && continue
-    rm -rf "${BACKTEST_ROOT}/runs/${old}"
-  done
+  if [ "${#old_runs[@]}" -gt 0 ]; then
+    for old in "${old_runs[@]}"; do
+      [ -n "$old" ] || continue
+      [ "$old" = "$RUN_ID" ] && continue
+      rm -rf "${BACKTEST_ROOT}/runs/${old}"
+    done
+  fi
 fi
 
 # Cached Python venv (same pinned NautilusTrader version as sidecars/paper-trader/Dockerfile).
@@ -556,7 +558,7 @@ PARITY_PEAK_KB="$(peak_kb "${WORK_DIR}"/parity-rss.txt)"
 DURATION_SECONDS="$(( $(date +%s) - STARTED_EPOCH ))"
 if [ "$DURATION_SECONDS" -lt 0 ]; then DURATION_SECONDS=0; fi
 FINISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-PLANNER_LINES_JSON="$(grep -E '^(summary|paired|hedge-cap)' "$PLANNER_OUT" | jq -R -s 'split("\n") | map(select(length > 0))' || echo '[]')"
+PLANNER_LINES_JSON="$({ grep -E '^(summary|paired|hedge-cap)' "$PLANNER_OUT" || true; } | jq -R -s 'split("\n") | map(select(length > 0))')"
 PARITY_JSON="null"
 if [ -f "$REPLAY_JSON" ]; then
   PARITY_JSON="$(jq '{orders: (.orders // null), agree: (.agree // null), filledLive: (.filled_live // null), filledLiveAgree: (.filled_live_agree // null), replayOnlyFills: (.replay_only_fills // null), refusedLive: (.refused_live // null), refusedAgree: (.refused_agree // null), tapeGapCount: (.tape.tape_gap_count // null), readErrorCount: (.tape.read_error_count // null), faults: (.faults // [])}' "$REPLAY_JSON" 2>/dev/null || echo 'null')"

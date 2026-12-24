@@ -57,10 +57,8 @@ export async function requireBacktestAccess(
 	if (user === "unavailable") return refuse("authz_unavailable", 503);
 	if (!user) return refuse("unauthorized", 401);
 
-	const via: "bearer" | "session" = request.headers
-		.get("authorization")
-		?.toLowerCase()
-		.startsWith("bearer ")
+	const authHeader = request.headers.get("authorization") ?? "";
+	const via: "bearer" | "session" = /^bearer\s+\S+/i.test(authHeader.trim())
 		? "bearer"
 		: "session";
 

@@ -48,12 +48,18 @@ export const BacktestStartInputSchema = z
 		envPrefix: z
 			.string()
 			.regex(ENV_PREFIX_RE, "envPrefix must look like preview/")
-			.refine((v) => !v.includes(".."), "envPrefix must not contain '..'")
+			.refine(
+				(v) => v !== "./" && !v.includes(".."),
+				"envPrefix must not be './' or contain '..'",
+			)
 			.default("preview/"),
 		bootId: z
 			.string()
 			.regex(BOOT_ID_RE, "bootId contains invalid characters")
-			.refine((v) => !v.includes(".."), "bootId must not contain '..'")
+			.refine(
+				(v) => v !== "." && !v.includes(".."),
+				"bootId must not be '.' or contain '..'",
+			)
 			.default(""),
 		sinceHours: z.number().int().min(0).max(720).default(24),
 		maxRoots: z.number().int().min(1).max(200).default(200),
