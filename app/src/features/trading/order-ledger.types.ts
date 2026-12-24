@@ -1009,6 +1009,12 @@ export interface OrderLedger {
 		 * (never lowered) and read back by `findPendingFillMarkers`.
 		 */
 		pending_fill?: PendingFillMarkerWrite;
+		/**
+		 * task.1791071281 — durable boolean marker for `cancel_pending_fill_accounting`
+		 * so orders where `provisional.matched === 0` are still counted by
+		 * `poly.maker-execution-health@1`.
+		 */
+		cancel_pending_fill_accounting?: boolean;
 		/** Explicit venue `canceled` ack; paper rows record `VenueCancelFinalObservation`. */
 		confirmed_cancel?: { order_id: string; observed_at: string };
 		/** Live maker confirmed cancel ack coalesced into the single hot-pool cancel write. */

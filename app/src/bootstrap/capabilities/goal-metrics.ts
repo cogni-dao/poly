@@ -9,7 +9,7 @@ import type {
 } from "@cogni-dao/metrics";
 /**
  * Module: `@bootstrap/capabilities/goal-metrics`
- * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@2`, `poly.algorithm-net-pnl@1`, `poly.maker-markout@1`, `poly.db-runway@1`, `poly.db-runway@2` (Postgres samples, bug.5326), `poly.polymarket-http@1`, and `poly.db-storage@1` until its row is retired).
+ * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@2`, `poly.algorithm-net-pnl@1`, `poly.maker-markout@1`, `poly.maker-execution-health@1`, `poly.db-runway@1`, `poly.db-runway@2` (Postgres samples, bug.5326), `poly.polymarket-http@1`, and `poly.db-storage@1` until its row is retired).
  * Scope: Composition only; no measurement logic lives here.
  * Invariants: Observations are scoped to this node's id and deploy environment; the HTTP route and core__goal_progress share one goal-progress reader.
  * Side-effects: none (factories only)
@@ -35,6 +35,10 @@ import {
 } from "./db-runway-v2-calculator";
 import { createDbStorageCalculator } from "./db-storage-calculator";
 import {
+	createMakerExecutionHealthCalculator,
+	type MakerExecutionHealthReader,
+} from "./maker-execution-health-calculator";
+import {
 	createMakerMarkoutCalculator,
 	type MakerMarkoutReader,
 } from "./maker-markout-calculator";
@@ -58,6 +62,8 @@ export function createGoalMetrics(deps: {
 	algorithmNetPnlReader?: AlgorithmNetPnlReader;
 	/** Fills-and-tape reader behind `poly.maker-markout@1` (task.1791071207); absent leaves it unregistered. */
 	makerMarkoutReader?: MakerMarkoutReader;
+	/** App-role ledger reader behind `poly.maker-execution-health@1` (task.1791071281); absent leaves it unregistered. */
+	makerExecutionHealthReader?: MakerExecutionHealthReader;
 	/** Service-pool sample reader behind `poly.db-runway@2` (bug.5326); absent leaves @2 unregistered. */
 	dbRunwaySamplesReader?: DbRunwaySamplesReader;
 	/** task.1791071152: the hosted twin's calculators, built only where a twin is named. */
@@ -68,6 +74,7 @@ export function createGoalMetrics(deps: {
 		marketDeltaReader,
 		algorithmNetPnlReader,
 		makerMarkoutReader,
+		makerExecutionHealthReader,
 		dbRunwaySamplesReader,
 		twinCalculators,
 		...rest
@@ -91,6 +98,14 @@ export function createGoalMetrics(deps: {
 			// task.1791071207: the 60 s / 5 min tape markout of a maker account's own fills.
 			...(makerMarkoutReader
 				? [createMakerMarkoutCalculator({ read: makerMarkoutReader })]
+				: []),
+			// task.1791071281: cancel-pending-fill rate and sub-cent quote share from poly_copy_trade_fills (app role).
+			...(makerExecutionHealthReader
+				? [
+						createMakerExecutionHealthCalculator({
+							read: makerExecutionHealthReader,
+						}),
+					]
 				: []),
 			...(twinCalculators ?? []),
 			// This node's own `poly_db_*` gauges, read through the same port as
