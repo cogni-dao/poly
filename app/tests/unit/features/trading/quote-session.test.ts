@@ -551,6 +551,12 @@ describe("quote session", () => {
 			expect(h.inputs).toHaveLength(0);
 			expect(h.intents).toHaveLength(0);
 			await h.session.stop("handover");
+			expect(h.session.stopReason?.()).toBe("handover");
+			expect(
+				h.lines.find(
+					(line) => line.phase === "transition" && line.to === "stopped",
+				),
+			).toMatchObject({ reason: "handover" });
 		},
 	);
 	it.each([A, B])(
@@ -715,6 +721,16 @@ describe("quote session", () => {
 			expect(calls).toBe(committed ? 1 : 0);
 			expect(h.intents).toHaveLength(committed ? 1 : 0);
 			await h.session.stop();
+			expect(h.session.stopReason?.()).toBe(
+				committed ? "stop" : "first_batch_not_committed",
+			);
+			expect(
+				h.lines.find(
+					(line) => line.phase === "transition" && line.to === "stopped",
+				),
+			).toMatchObject({
+				reason: committed ? "stop" : "first_batch_not_committed",
+			});
 		}
 	});
 
@@ -5148,6 +5164,7 @@ describe("cancel backoff and paper feed_gap_unknown (bug.5300)", () => {
 		await new Promise((resolve) => setTimeout(resolve, 0));
 
 		expect(h.session.state()).toBe("stopped");
+		expect(h.session.stopReason?.()).toBe("paper_feed_gap_unknown");
 		expect(h.session.ownOrders().map((order) => order.orderId)).toEqual([
 			"ord-1",
 		]);
@@ -5171,6 +5188,7 @@ describe("cancel backoff and paper feed_gap_unknown (bug.5300)", () => {
 				(line) => line.phase === "transition" && line.to === "stopped",
 			),
 		).toMatchObject({
+			reason: "paper_feed_gap_unknown",
 			cancel_failures: 1,
 			gap_unknown_orders: 1,
 		});

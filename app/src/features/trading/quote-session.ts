@@ -421,6 +421,8 @@ export interface QuoteSessionHandle {
 	idle(): Promise<void>;
 	/** bug.5291: the first batch has placed nothing (and holds no claim). */
 	firstBatchPending(): boolean;
+	/** bug.5294: why the session stopped (self-stop or external stop), or null while live. */
+	stopReason?(): string | null;
 	stop(mode?: "handover"): Promise<void>;
 }
 
@@ -897,6 +899,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	let resyncing: Promise<void> | null = null;
 	let resyncAgain = false;
 	let stopping = false;
+	let stopReason: string | null = null;
 	let orderRevision = 0;
 	/** TAKE_RESOLVES_ON_READ — the last own take until a later read shows it. */
 	let take: {
@@ -1466,6 +1469,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				}
 				if (!stopping) {
 					stopping = true;
+					stopReason ??= "paper_feed_gap_unknown";
 					cancelInterval(resyncTimer);
 					pending = null;
 					// Defer stopSession() past drain()'s finally so `while (draining)` cannot deadlock.
@@ -3404,6 +3408,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (stopping) return;
 			if (!committed) {
 				stopping = true;
+				stopReason ??= "first_batch_not_committed";
 				cancelInterval(resyncTimer);
 				pending = null;
 				setState("stopped", { reason: "first_batch_not_committed" });
@@ -3703,6 +3708,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				return;
 			}
 			stopping = true;
+			stopReason ??= "initial_batch_expired";
 			cancelInterval(resyncTimer);
 			pending = null;
 			setState("stopped", { reason: "initial_batch_expired" });
@@ -3770,6 +3776,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				return;
 			} else {
 				stopping = true;
+				stopReason ??= "initial_batch_unsent";
 				cancelInterval(resyncTimer);
 				pending = null;
 				setState("stopped", { reason: "initial_batch_unsent" });
@@ -3913,6 +3920,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		},
 		firstBatchPending: () =>
 			deps.initialBatch !== undefined && firstBatch === "pending",
+		stopReason: () => stopReason,
 		stop(mode) {
 			stopPromise ??= stopSession(mode);
 			return stopPromise;
@@ -3921,6 +3929,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 
 	async function stopSession(mode?: "handover"): Promise<void> {
 		stopping = true;
+		stopReason ??= mode === "handover" ? "handover" : "stop";
 		cancelInterval(resyncTimer);
 		pending = null;
 		while (draining) await draining;
@@ -3929,7 +3938,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		flushEvaluationTiming();
 		logReasonSummary();
 		if (mode === "handover") {
-			setState("stopped", { handover_order_ids: owned.map((o) => o.orderId) });
+			setState("stopped", {
+				reason: stopReason,
+				handover_order_ids: owned.map((o) => o.orderId),
+			});
 			return;
 		}
 		const failed = await cancelAll(
@@ -3983,6 +3995,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			);
 		}
 		setState("stopped", {
+			reason: stopReason,
 			cancel_failures: failed,
 			orphans_cancelled: orphans,
 			...(gapUnknownOrders.size > 0

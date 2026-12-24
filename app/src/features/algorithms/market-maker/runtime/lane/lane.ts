@@ -1471,6 +1471,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		id: string,
 		phase: "unarmed" | "spent",
 		reason: RevokeReason,
+		stopReason?: string,
 	) {
 		const entry = witnesses.get(id);
 		if (!entry) return;
@@ -1484,6 +1485,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				condition_id: id,
 				revoke_phase: phase,
 				reason,
+				...(stopReason ? { stop_reason: stopReason } : {}),
 			},
 			"maker entry witness revoked",
 		);
@@ -3282,7 +3284,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							session.job.firstBatchPending?.() === true
 						)
 							revoke(conditionId, "unarmed", "entry_abandoned");
-						else revoke(conditionId, "spent", "session_stopped");
+						else
+							revoke(
+								conditionId,
+								"spent",
+								"session_stopped",
+								session.job.stopReason?.() ?? "unknown",
+							);
 					} finally {
 						waitedPastWindow.delete(conditionId);
 						finishing.delete(settled);
