@@ -67,7 +67,6 @@ export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
 	// the two new capabilities are separate Loki streams because they have
 	// different cardinality and are alerted on differently.
 	"poly.account.algorithms.v1": EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_COMPLETE,
-	"poly.account.copy-setup.v1": EVENT_NAMES.POLY_ACCOUNT_COPY_SETUP_COMPLETE,
 	"poly.account.recent-attempts.v1":
 		EVENT_NAMES.POLY_ACCOUNT_RECENT_ATTEMPTS_COMPLETE,
 	"poly.account.target-positions.v1":

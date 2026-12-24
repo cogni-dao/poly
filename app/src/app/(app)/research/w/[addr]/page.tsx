@@ -20,35 +20,27 @@
 import { PolyAddressSchema } from "@cogni/poly-node-contracts";
 import { notFound, redirect } from "next/navigation";
 import type { ReactElement } from "react";
-import {
-  CopyWalletButton,
-  WalletAnalysisSurface,
-} from "@/features/wallet-analysis";
+import { WalletAnalysisSurface } from "@/features/wallet-analysis";
 import { getServerSessionUser } from "@/lib/auth/server";
 
 type PageProps = {
-  params: Promise<{ addr: string }>;
+	params: Promise<{ addr: string }>;
 };
 
 export default async function WalletAnalysisPage({
-  params,
+	params,
 }: PageProps): Promise<ReactElement> {
-  const user = await getServerSessionUser();
-  if (!user) redirect("/");
+	const user = await getServerSessionUser();
+	if (!user) redirect("/");
 
-  const { addr: rawAddr } = await params;
-  const parsed = PolyAddressSchema.safeParse(rawAddr);
-  if (!parsed.success) notFound();
-  const addr = parsed.data;
+	const { addr: rawAddr } = await params;
+	const parsed = PolyAddressSchema.safeParse(rawAddr);
+	if (!parsed.success) notFound();
+	const addr = parsed.data;
 
-  return (
-    <main className="px-4 py-6 md:px-8 md:py-10">
-      <WalletAnalysisSurface
-        addr={addr}
-        variant="page"
-        size="default"
-        headerActions={<CopyWalletButton addr={addr} />}
-      />
-    </main>
-  );
+	return (
+		<main className="px-4 py-6 md:px-8 md:py-10">
+			<WalletAnalysisSurface addr={addr} variant="page" size="default" />
+		</main>
+	);
 }

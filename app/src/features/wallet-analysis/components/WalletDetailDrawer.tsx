@@ -18,54 +18,50 @@ import Link from "next/link";
 import type { ReactElement } from "react";
 
 import { Sheet, SheetContent, SheetTitle } from "@/components";
-import { CopyWalletButton } from "./CopyWalletButton";
 import { WalletAnalysisSurface } from "./WalletAnalysisSurface";
 
 export type WalletDetailDrawerProps = {
-  /** 0x address to render. `null` keeps the sheet closed. */
-  addr: string | null;
-  /** Controlled open state — driven by the table's selected row. */
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+	/** 0x address to render. `null` keeps the sheet closed. */
+	addr: string | null;
+	/** Controlled open state — driven by the table's selected row. */
+	open: boolean;
+	onOpenChange: (open: boolean) => void;
 };
 
 export function WalletDetailDrawer({
-  addr,
-  open,
-  onOpenChange,
+	addr,
+	open,
+	onOpenChange,
 }: WalletDetailDrawerProps): ReactElement {
-  return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        side="right"
-        className="w-full overflow-y-auto p-0 sm:max-w-3xl"
-      >
-        <SheetTitle className="sr-only">Wallet analysis</SheetTitle>
+	return (
+		<Sheet open={open} onOpenChange={onOpenChange}>
+			<SheetContent
+				side="right"
+				className="w-full overflow-y-auto p-0 sm:max-w-3xl"
+			>
+				<SheetTitle className="sr-only">Wallet analysis</SheetTitle>
 
-        <div className="px-4 py-4 md:px-6 md:py-6">
-          {addr ? (
-            <WalletAnalysisSurface
-              addr={addr}
-              enabled={open}
-              variant="page"
-              size="default"
-              headerActions={
-                <>
-                  <CopyWalletButton addr={addr} />
-                  <Link
-                    href={`/research/w/${addr.toLowerCase()}`}
-                    className="inline-flex items-center gap-1 text-primary text-xs underline-offset-2 hover:underline"
-                    title="Open the full page (shareable URL)"
-                  >
-                    Open in page
-                    <ExternalLink className="size-3" aria-hidden />
-                  </Link>
-                </>
-              }
-            />
-          ) : null}
-        </div>
-      </SheetContent>
-    </Sheet>
-  );
+				<div className="px-4 py-4 md:px-6 md:py-6">
+					{addr ? (
+						<WalletAnalysisSurface
+							addr={addr}
+							enabled={open}
+							variant="page"
+							size="default"
+							headerActions={
+								<Link
+									href={`/research/w/${addr.toLowerCase()}`}
+									className="inline-flex items-center gap-1 text-primary text-xs underline-offset-2 hover:underline"
+									title="Open the full page (shareable URL)"
+								>
+									Open in page
+									<ExternalLink className="size-3" aria-hidden />
+								</Link>
+							}
+						/>
+					) : null}
+				</div>
+			</SheetContent>
+		</Sheet>
+	);
 }

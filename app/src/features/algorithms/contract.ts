@@ -18,20 +18,11 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 
-export const ALGORITHM_FAMILY_IDS = [
-	"copy-trade",
-	"market-maker",
-	"late-settle",
-] as const;
+export const ALGORITHM_FAMILY_IDS = ["market-maker", "late-settle"] as const;
 
 export type AlgorithmFamilyId = (typeof ALGORITHM_FAMILY_IDS)[number];
 
 export const POLY_ALGORITHM_IDS = [
-	"poly.copy-mirror.min-bet",
-	"poly.copy-mirror.target-percentile",
-	"poly.copy-mirror.target-percentile-scaled",
-	"poly.copy-mirror.fill-exact",
-	"poly.copy-mirror.position-gap",
 	// Target-free family (task.1791071059): no target wallet, no fill trigger.
 	"poly.late-settle",
 	// Independent (target-free) family, task.1791071054: two-sided post-only quotes.
@@ -39,6 +30,22 @@ export const POLY_ALGORITHM_IDS = [
 ] as const;
 
 export type PolyAlgorithmId = (typeof POLY_ALGORITHM_IDS)[number];
+
+/**
+ * Algorithm ids that old stored rows (orders, decisions, fills, lineage) carry
+ * from the deleted copy-trade family (task.1791071283). Readers of stored rows
+ * may recognize these literals; nothing registers, runs or accepts them.
+ */
+export const LEGACY_COPY_MIRROR_ALGORITHM_IDS = [
+	"poly.copy-mirror.min-bet",
+	"poly.copy-mirror.target-percentile",
+	"poly.copy-mirror.target-percentile-scaled",
+	"poly.copy-mirror.fill-exact",
+	"poly.copy-mirror.position-gap",
+] as const;
+
+export type LegacyCopyMirrorAlgorithmId =
+	(typeof LEGACY_COPY_MIRROR_ALGORITHM_IDS)[number];
 
 /**
  * Reason classes (poly-algorithm-contract §Reason classes, task.1791071228).
@@ -62,13 +69,9 @@ export type AlgorithmDecisionClass = AlgorithmReasonClass | "unclassified";
  * envelope). `book_change` fires on a book frame for either outcome token, an
  * owned order's fill or cancel, or a game-state change.
  */
-export type AlgorithmTriggerKind =
-	| "target_fill"
-	| "portfolio_reconcile"
-	| "book_change";
+export type AlgorithmTriggerKind = "book_change";
 
 export type AlgorithmControlSurfaceKind =
-	| "copy_setup_target"
 	| "account_algorithm_control"
 	| "lane_assignment"
 	| "planner_only";
@@ -77,7 +80,7 @@ export type AlgorithmControlDescriptor = Readonly<{
 	family: AlgorithmFamilyId;
 	controlSurface: AlgorithmControlSurfaceKind;
 	capabilityIds: readonly string[];
-	targetMode: "copy_target" | "independent";
+	targetMode: "independent";
 	supportsAccountWrite: boolean;
 }>;
 

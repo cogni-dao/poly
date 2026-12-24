@@ -27,10 +27,8 @@ import {
 } from "@cogni/poly-node-contracts";
 import { sql } from "drizzle-orm";
 import type { Logger } from "pino";
-import { sizingPolicyKindForTargetWallet } from "@/bootstrap/jobs/copy-trade-mirror.job";
 import {
 	ACCOUNT_READ_TERMINAL_EVENTS,
-	algorithmImplementationRevision,
 	executeAccountRead,
 	makerLedgerSnapshotAccountReadHandler,
 	makerLedgerSnapshotExtra,
@@ -176,15 +174,7 @@ export function createNodeAiMakerQuantReader(deps: {
 			},
 			eventName:
 				ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadAlgorithmsOperation.id],
-			handler: algorithmInventoryHandler(
-				{
-					resolveEffectiveKind: sizingPolicyKindForTargetWallet,
-					implementationRevision: algorithmImplementationRevision(
-						request.buildSha,
-					),
-				},
-				request.environment,
-			),
+			handler: algorithmInventoryHandler(request.environment),
 		});
 
 		if (algorithmsOutcome.status === "ok") {

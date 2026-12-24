@@ -23,7 +23,6 @@ import type {
 	PolyAlgorithmId,
 	RegisteredAlgorithmDefinition,
 } from "./contract";
-import { copyTradeDefinitions, copyTradePlugin } from "./copy-trade/definition";
 import {
 	lateSettleDefinition,
 	lateSettlePlugin,
@@ -34,23 +33,15 @@ import {
 } from "./market-maker/definition";
 
 export * from "./contract";
-export {
-	algorithmIdForSizingKind,
-	type FillAlgorithmConfig,
-	fillAlgorithmConfig,
-	type PositionGapAlgorithmConfig,
-} from "./copy-trade/definition";
 export type { LateSettleAlgorithmInput } from "./late-settle/definition";
 export { MarketMakerConfigSchema } from "./market-maker/definition";
 
 export const ALGORITHM_PLUGINS = Object.freeze({
-	"copy-trade": copyTradePlugin,
 	"market-maker": marketMakerPlugin,
 	"late-settle": lateSettlePlugin,
 } as const satisfies Record<AlgorithmFamilyId, AlgorithmPlugin>);
 
 export const ALGORITHM_DEFINITIONS = Object.freeze({
-	...copyTradeDefinitions,
 	"poly.late-settle": lateSettleDefinition as RegisteredAlgorithmDefinition,
 	"poly.market-maker.two-sided":
 		marketMakerDefinition as RegisteredAlgorithmDefinition,

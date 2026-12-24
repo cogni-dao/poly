@@ -15,12 +15,11 @@
  *     account from the caller (SUBJECT_IS_NOT_CALLER).
  *   - GENERATED_DISCOVERY: discovery, handler binding and terminal events derive from `POLY_ACCOUNT_WRITE_OPERATIONS`.
  * Side-effects: none
- * Links: story.5037, task.1791071047, https://poly.cognidao.org/knowledge/capability-plane-contract, https://poly.cognidao.org/knowledge/copy-setup-write-capability
+ * Links: story.5037, task.1791071047, https://poly.cognidao.org/knowledge/capability-plane-contract
  * @public
  */
 
 import type { z } from "zod";
-import { polyAccountCopySetupApplyOperation } from "./poly.account.copy-setup-apply.v1.contract";
 import {
 	PolyAccountAlgorithmsApplyInputSchema,
 	PolyAccountAlgorithmsApplyOutputSchema,
@@ -65,21 +64,6 @@ export function defineAccountWriteOperation<
 	return operation;
 }
 
-/**
- * `POST /api/v1/poly/account/copy-setup`: create, tune or disable one copy target (capability A, task.1791071047).
- * @deprecated Legacy copy-target write endpoint; will fold into `/api/v1/poly/account/algorithms` in a follow-up.
- */
-export const polyAccountWriteCopySetupApplyOperation =
-	defineAccountWriteOperation({
-		...polyAccountCopySetupApplyOperation,
-		summary: `[DEPRECATED] ${polyAccountCopySetupApplyOperation.summary} (planned migration to /api/v1/poly/account/algorithms)`,
-		requiredScope: POLY_ACCOUNT_WRITE_SCOPE,
-		method: "POST",
-		path: "/api/v1/poly/account/copy-setup",
-		readOnly: false,
-		accountFrom: "input",
-	});
-
 export const polyAccountWriteAlgorithmsOperation = defineAccountWriteOperation({
 	id: "poly.account.algorithms-apply.v1",
 	summary:
@@ -98,7 +82,6 @@ export const polyAccountWriteAlgorithmsOperation = defineAccountWriteOperation({
  * wiring every surface is a type error.
  */
 export const POLY_ACCOUNT_WRITE_OPERATIONS = [
-	polyAccountWriteCopySetupApplyOperation,
 	polyAccountWriteAlgorithmsOperation,
 ] as const;
 

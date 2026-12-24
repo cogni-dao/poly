@@ -72,8 +72,6 @@ export interface RestingSweepDeps {
 	intervalMs?: number;
 	/** Max age (minutes) for an open mirror order. Default 2. */
 	ttlMinutes?: number;
-	/** Exclude copy-mirror (`poly.copy-mirror.%` & legacy NULL) rows when copy-mirror jobs are paused. */
-	excludeCopyMirror?: boolean;
 }
 
 export type RestingSweepStopFn = () => void;
@@ -187,7 +185,6 @@ export function startRestingSweep(deps: RestingSweepDeps): RestingSweepStopFn {
 		try {
 			rows = await deps.ledger.findStaleOpen({
 				max_age_minutes: ttlMinutes,
-				...(deps.excludeCopyMirror ? { excludeCopyMirror: true } : {}),
 			});
 		} catch (err: unknown) {
 			log.error(

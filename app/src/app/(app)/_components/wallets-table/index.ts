@@ -10,14 +10,11 @@
  * @public
  */
 
-export {
-  buildCopyTradedWalletRows,
-  buildWalletRows,
-} from "./buildWalletRows";
+export { buildWalletRows } from "./buildWalletRows";
 export type { WalletRow, WalletStatsSource } from "./columns";
 export {
-  WalletsTable,
-  type WalletsTableFullState,
-  type WalletsTableProps,
-  type WalletsTableVariant,
+	WalletsTable,
+	type WalletsTableFullState,
+	type WalletsTableProps,
+	type WalletsTableVariant,
 } from "./WalletsTable";

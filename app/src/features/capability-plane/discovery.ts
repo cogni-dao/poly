@@ -74,10 +74,6 @@ const DISCOVERY_NAMES: Record<
 		action: "readAlgorithms",
 		endpoint: "algorithms",
 	},
-	"poly.account.copy-setup.v1": {
-		action: "readCopySetup",
-		endpoint: "copySetup",
-	},
 	"poly.account.recent-attempts.v1": {
 		action: "readRecentAttempts",
 		endpoint: "recentAttempts",
@@ -214,10 +210,6 @@ const WRITE_DISCOVERY_NAMES: Record<
 	"poly.account.algorithms-apply.v1": {
 		action: "applyAlgorithm",
 		endpoint: "algorithmApply",
-	},
-	"poly.account.copy-setup-apply.v1": {
-		action: "applyCopySetup",
-		endpoint: "copySetupApply",
 	},
 };
 

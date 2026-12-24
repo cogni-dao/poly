@@ -11,39 +11,11 @@ import {
 } from "@cogni/poly-node-contracts";
 import { sql } from "drizzle-orm";
 import type { z } from "zod";
-import { algorithmIdForSizingKind, hashCanonical } from "@/features/algorithms";
+import { hashCanonical } from "@/features/algorithms";
 import { resolveMarketRankerVersion } from "@/features/algorithms/selectors";
 import { enrolledPaperGrantMatches } from "@/features/paper-accounts/server/experiment-grant";
-import type { CopySetupReadBinding } from "@/features/wallet-analysis/server/copy-setup-read";
 import type { AccountReadHandler } from "./execute-account-read";
 import type { AccountWriteHandler } from "./execute-account-write";
-
-const COPY_INVENTORY_LIMIT = 100;
-const STORED_KINDS = new Set([
-	"auto",
-	"min_bet",
-	"target_percentile_scaled",
-	"position_gap",
-	"mirror_fill_exact",
-]);
-
-function coerceInventorySizingKind(value: string) {
-	return (STORED_KINDS.has(value) ? value : "auto") as Parameters<
-		CopySetupReadBinding["resolveEffectiveKind"]
-	>[1];
-}
-
-function nullableInventoryNum(value: number | string | null): number | null {
-	if (value === null) return null;
-	const parsed = Number(value);
-	return Number.isFinite(parsed) ? parsed : null;
-}
-
-function inventoryIso(value: string | Date): string {
-	return value instanceof Date
-		? value.toISOString()
-		: new Date(value).toISOString();
-}
 
 type ReadOutput = z.infer<typeof polyAccountReadAlgorithmsOperation.output>;
 type WriteInput = z.infer<typeof polyAccountWriteAlgorithmsOperation.input>;
@@ -167,10 +139,7 @@ export function mapMakerControlRow(
 }
 
 export const algorithmInventoryHandler =
-	(
-		binding: CopySetupReadBinding,
-		environment: string,
-	): AccountReadHandler<unknown, ReadOutput> =>
+	(environment: string): AccountReadHandler<unknown, ReadOutput> =>
 	async (tx, _input, accountId) => {
 		const rows = await tx.execute(
 			sql`select c.*, o.observed_revision, o.leader_epoch, o.build_sha, o.planner_digest, o.stop_status, o.observed_at, o.slate from poly_algorithm_controls c left join poly_algorithm_observations o on o.billing_account_id=c.billing_account_id and o.environment=c.environment and o.algorithm_id=c.algorithm_id where c.billing_account_id=${accountId} and c.environment=${environment} order by c.algorithm_id limit 101`,
@@ -195,72 +164,6 @@ export const algorithmInventoryHandler =
 		const algorithms: ReadOutput["algorithms"] = rawRows
 			.slice(0, 100)
 			.map((row) => mapMakerControlRow(row, now));
-		const rawTargetRows = await tx.execute(
-			sql`select id, target_wallet, mirror_filter_percentile, mirror_max_usdc_per_trade, sizing_policy_kind, min_entry_price, mirror_capital_budget_usdc, mirror_activated_at, disabled_at from poly_copy_trade_targets where billing_account_id=${accountId} order by (disabled_at is null) desc, created_at asc, id asc limit ${COPY_INVENTORY_LIMIT + 1}`,
-		);
-		const targetRows = rawTargetRows as unknown as Array<{
-			id: string;
-			target_wallet: string;
-			mirror_filter_percentile: number;
-			mirror_max_usdc_per_trade: number | string;
-			sizing_policy_kind: string;
-			min_entry_price: number | string | null;
-			mirror_capital_budget_usdc: number | string | null;
-			mirror_activated_at: string | Date;
-			disabled_at: string | Date | null;
-		}>;
-		const copyTruncated = targetRows.length > COPY_INVENTORY_LIMIT;
-		const copies: ReadOutput["algorithms"] = targetRows
-			.slice(0, COPY_INVENTORY_LIMIT)
-			.map((target) => {
-				const declaredKind = coerceInventorySizingKind(
-					target.sizing_policy_kind,
-				);
-				const effectiveKind = binding.resolveEffectiveKind(
-					target.target_wallet as `0x${string}`,
-					declaredKind,
-				);
-				const resolution =
-					declaredKind === "auto"
-						? effectiveKind === "target_percentile_scaled"
-							? ("auto_snapshot" as const)
-							: ("auto_no_snapshot" as const)
-						: declaredKind === "target_percentile_scaled" &&
-								effectiveKind === "min_bet"
-							? ("explicit_fallback_no_snapshot" as const)
-							: ("explicit" as const);
-				const active = target.disabled_at === null;
-				return {
-					assignmentId: `copy:${target.id}`,
-					algorithmId: algorithmIdForSizingKind(effectiveKind),
-					desiredEnabled: active,
-					revision: null,
-					configStatus: "available",
-					effectiveConfig: {
-						target_id: target.id,
-						target_wallet: target.target_wallet,
-						active,
-						mirror_activated_at: inventoryIso(target.mirror_activated_at),
-						disabled_at: target.disabled_at
-							? inventoryIso(target.disabled_at)
-							: null,
-						declared_kind: declaredKind,
-						effective_kind: effectiveKind,
-						resolution,
-						implementation_revision: binding.implementationRevision,
-						mirror_filter_percentile: target.mirror_filter_percentile,
-						mirror_max_usdc_per_trade: Number(target.mirror_max_usdc_per_trade),
-						min_entry_price: nullableInventoryNum(target.min_entry_price),
-						mirror_capital_budget_usdc: nullableInventoryNum(
-							target.mirror_capital_budget_usdc,
-						),
-					},
-					riskStartMs: null,
-					stopStatus: null,
-					stopObservedAt: null,
-					observation: null,
-				};
-			});
 		// The authorized subject is explicit; enrollment identity is owner-only.
 		const experimentRows =
 			environment === "local" || environment === "preview"
@@ -310,8 +213,8 @@ export const algorithmInventoryHandler =
 					}
 				: null,
 			evaluatedAt: new Date(now).toISOString(),
-			algorithms: [...algorithms, ...copies],
-			complete: !truncated && !copyTruncated,
+			algorithms,
+			complete: !truncated,
 		};
 	};
 

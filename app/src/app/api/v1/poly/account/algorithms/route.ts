@@ -11,8 +11,6 @@ import { accountReadGetHandler } from "@/app/_lib/capability-plane/account-read-
 import { accountWritePostHandler } from "@/app/_lib/capability-plane/account-write-route";
 import { resolveAppDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
-import { sizingPolicyKindForTargetWallet } from "@/bootstrap/jobs/copy-trade-mirror.job";
-import { algorithmImplementationRevision } from "@/features/capability-plane";
 import {
 	algorithmInventoryHandler,
 	createAlgorithmApplyHandler,
@@ -28,16 +26,7 @@ const requireEnvironment = (): string => {
 	return environment;
 };
 
-const binding = () =>
-	algorithmInventoryHandler(
-		{
-			resolveEffectiveKind: sizingPolicyKindForTargetWallet,
-			implementationRevision: algorithmImplementationRevision(
-				serverEnv().APP_BUILD_SHA ?? serverEnv().COGNI_REPO_SHA,
-			),
-		},
-		requireEnvironment(),
-	);
+const binding = () => algorithmInventoryHandler(requireEnvironment());
 
 const explicitGet = accountReadGetHandler({
 	resolveDb: resolveAppDb,

@@ -28,7 +28,7 @@
  * Side-effects: starts timers; Postgres DELETEs and hour-cursor upserts through the injected
  *   service database; sets two process-local gauges.
  * Links: task.1791071028, task.1791071055, story.5034, bug.5125,
- *   src/features/copy-trade/position-gap-lineage-retention.ts,
+ *   src/features/lineage-retention/position-gap-lineage-retention.ts,
  *   https://poly.cognidao.org/knowledge/poly-storage-retention
  * @internal
  */
@@ -43,7 +43,7 @@ import {
 	type RetentionMode,
 	retentionErrorCode,
 	runPositionGapLineageRetentionTick,
-} from "@/features/algorithms/copy-trade/runtime";
+} from "@/features/lineage-retention";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	polyDbRetentionEligibleOver7d,

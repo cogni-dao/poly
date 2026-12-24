@@ -11,16 +11,6 @@
 
 export * from "./contract";
 export {
-	COPY_TRADE_CONTROL,
-	copyTradeDefinitions,
-	copyTradePlugin,
-	type MirrorReason,
-	type MirrorTargetConfig,
-	MirrorTargetConfigSchema,
-	type SizingPolicy,
-	SizingPolicySchema,
-} from "./copy-trade";
-export {
 	LATE_SETTLE_CONTROL,
 	LateSettleConfigSchema,
 	LateSettleInputSchema,

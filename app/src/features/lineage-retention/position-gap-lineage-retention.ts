@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Module: `@features/copy-trade/position-gap-lineage-retention`
+ * Module: `@features/lineage-retention/position-gap-lineage-retention`
  * Purpose: Expire unreferenced Position-gap lineage after 48 hours. Before contract
  *   `position-gap-book-input-v3` every 30s reconcile persisted a new multi-MB
  *   `poly_algorithm_input_snapshots` row (bug.5540: 89.5 GB of a 105 GB database).
@@ -745,7 +745,8 @@ export function createLineageRetentionStore(
 			return rowsOf(await tx.execute(statement));
 		});
 	}
-	const count = (rows: Array<Record<string, unknown>>) => Number(rows[0]?.n ?? 0);
+	const count = (rows: Array<Record<string, unknown>>) =>
+		Number(rows[0]?.n ?? 0);
 	const sized = (rows: Array<Record<string, unknown>>) => ({
 		rows: Number(rows[0]?.n ?? 0),
 		bytes: Number(rows[0]?.bytes ?? 0),
@@ -938,7 +939,10 @@ export function createLineageRetentionStore(
 					sampleBytes: Number(r.sample_bytes ?? 0),
 				})),
 				keptFill: rows.reduce((n, r) => n + Number(r.kept_fill ?? 0), 0),
-				keptDecision: rows.reduce((n, r) => n + Number(r.kept_decision ?? 0), 0),
+				keptDecision: rows.reduce(
+					(n, r) => n + Number(r.kept_decision ?? 0),
+					0,
+				),
 				keptRun: rows.reduce((n, r) => n + Number(r.kept_run ?? 0), 0),
 				eligibleOver7d: rows.reduce(
 					(n, r) => n + Number(r.eligible_over_7d ?? 0),
@@ -1146,7 +1150,8 @@ export async function pruneUnreferencedPositionGapLineage(
 
 	try {
 		const discoveryStart = now();
-		const walk = deps.mode === "dry_run" ? (deps.dryRunWalk ?? newDryRunWalk()) : null;
+		const walk =
+			deps.mode === "dry_run" ? (deps.dryRunWalk ?? newDryRunWalk()) : null;
 		if (walk && walk.completedAtMs !== null) {
 			if (now() - walk.completedAtMs < DRY_RUN_REFRESH_MS) {
 				result.dryRunFresh = true;
@@ -1193,7 +1198,8 @@ export async function pruneUnreferencedPositionGapLineage(
 		const accounts = await deps.store.snapshotAccounts();
 		result.phaseMs.discovery = now() - discoveryStart;
 		result.accountsSeen = accounts.length;
-		const hourPhaseOver = () => now() - startedAt >= deadlineMs * HOUR_PHASE_SHARE;
+		const hourPhaseOver = () =>
+			now() - startedAt >= deadlineMs * HOUR_PHASE_SHARE;
 
 		// Replay-sample hour batches. Each account walks UTC hours oldest first from a stored
 		// cursor that skips kept rows (bug.5125); the cursor resets daily, measured from its stored
@@ -1246,7 +1252,13 @@ export async function pruneUnreferencedPositionGapLineage(
 				).toISOString();
 				const ok = await unit(
 					() =>
-						deps.store.pruneSampleHour(account, after, limit, skipHour, resetAt),
+						deps.store.pruneSampleHour(
+							account,
+							after,
+							limit,
+							skipHour,
+							resetAt,
+						),
 					(v) => {
 						step = v;
 					},
@@ -1255,7 +1267,10 @@ export async function pruneUnreferencedPositionGapLineage(
 				result.snapshotStatements += 1;
 				const got = step as SampleHourStep | null;
 				if (!ok) {
-					cursors.failures.set(account, (cursors.failures.get(account) ?? 0) + 1);
+					cursors.failures.set(
+						account,
+						(cursors.failures.get(account) ?? 0) + 1,
+					);
 					continue;
 				}
 				cursors.failures.delete(account);
@@ -1410,7 +1425,8 @@ export async function runPositionGapLineageRetentionTick(
 				eligible_snapshots: d.eligibleSnapshots,
 				eligible_snapshot_bytes: d.eligibleSnapshotBytes,
 				eligible_snapshots_before_sample: d.eligibleSnapshotsBeforeSample,
-				eligible_snapshot_bytes_before_sample: d.eligibleSnapshotBytesBeforeSample,
+				eligible_snapshot_bytes_before_sample:
+					d.eligibleSnapshotBytesBeforeSample,
 				total_snapshots: d.totalSnapshots,
 				total_snapshot_bytes: d.totalSnapshotBytes,
 				sample_rows: d.sampleRows,

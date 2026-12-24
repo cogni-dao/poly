@@ -154,8 +154,7 @@ export interface StateSnapshot {
 	/**
 	 * Per-(market_id, token_id) intent aggregates for the target's active fills.
 	 * Empty array on fail-closed read OR when the target has no active fills.
-	 * Generic shape — copy-trade's mirror-pipeline overlays mirror semantics
-	 * on top via `aggregatePositionRows()` from `@/features/algorithms/copy-trade`.
+	 * Generic shape; no copy-trade overlay remains.
 	 */
 	position_aggregates: PositionIntentAggregate[];
 }
@@ -1080,10 +1079,7 @@ export interface OrderLedger {
 	 * All rows across all tenants whose `created_at < now() - max_age_minutes`
 	 * AND `status IN ('pending','open','partial')`. Used by the TTL sweeper.
 	 */
-	findStaleOpen(args: {
-		max_age_minutes: number;
-		excludeCopyMirror?: boolean;
-	}): Promise<OpenOrderRow[]>;
+	findStaleOpen(args: { max_age_minutes: number }): Promise<OpenOrderRow[]>;
 
 	/**
 	 * Append-only `poly_copy_trade_decisions` insert. Called for EVERY decide()
