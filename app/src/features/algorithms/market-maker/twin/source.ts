@@ -28,6 +28,7 @@ import type {
 import type { TwinSideVersion } from "./follow";
 import {
 	type MakerRunningFacts,
+	makerFollowedPolicyHash,
 	makerPolicyHash,
 	resolveMakerVersion,
 	type Sha256Text,
@@ -117,7 +118,7 @@ export function buildTwinSource(input: {
 	};
 }
 
-/** The source side's version and policy hash, read back from a parsed stamp. */
+/** The source side's version and followed policy hash, read back from a parsed stamp. */
 export function sourceSideOf(source: PolyMakerTwinSource): TwinSideVersion {
 	const v = source.version;
 	const version: TwinSideVersion["version"] =
@@ -135,6 +136,6 @@ export function sourceSideOf(source: PolyMakerTwinSource): TwinSideVersion {
 				: { state: "unknown", reason: v.reason ?? "unknown" };
 	return {
 		version,
-		policyHash: source.policy_hash as Sha256Text | null,
+		followedPolicyHash: makerFollowedPolicyHash(source.control.policy),
 	};
 }

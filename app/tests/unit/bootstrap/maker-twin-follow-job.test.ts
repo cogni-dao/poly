@@ -186,7 +186,7 @@ describe("runTwinFollowTick", () => {
 		});
 	});
 
-	it("writes nothing to an enabled twin that differs only in risk, and logs risk_differs", async () => {
+	it("writes nothing to an enabled twin that differs only in risk, journals match with full policy hashes, and logs risk_differs (bug.5339)", async () => {
 		const { d, apply, record } = deps({
 			readTwin: async () => ({
 				status: "ok",
@@ -199,14 +199,43 @@ describe("runTwinFollowTick", () => {
 		await runTwinFollowTick(d);
 		expect(apply).not.toHaveBeenCalled();
 		expect(record).toHaveBeenCalledWith(
-			expect.objectContaining({ state: "skew", reason: "policy" }),
+			expect.objectContaining({
+				state: "match",
+				reason: null,
+				sourcePolicyHash: makerPolicyHash(SOURCE_POLICY),
+				twinPolicyHash: makerPolicyHash(TWIN_RISK_ONLY),
+			}),
 			T,
+		);
+		expect(makerPolicyHash(SOURCE_POLICY)).not.toBe(
+			makerPolicyHash(TWIN_RISK_ONLY),
 		);
 		const tick = (d.logger.info as ReturnType<typeof vi.fn>).mock.calls.find(
 			([f]) => (f as { plan?: string }).plan !== undefined,
 		);
 		expect(tick?.[0]).toEqual(
-			expect.objectContaining({ plan: "in_sync", risk_differs: true }),
+			expect.objectContaining({
+				plan: "in_sync",
+				risk_differs: true,
+				state: "match",
+				state_reason: null,
+			}),
+		);
+	});
+
+	it("never writes and journals source_unknown when the stamp policy is missing", async () => {
+		const missingPolicyStamp: PolyMakerTwinSource = {
+			...stamp(22),
+			control: { revision: 22, desired_enabled: true, policy: null },
+		};
+		const { d, apply, record } = deps({
+			fetchStamp: async () => ({ status: "ok", stamp: missingPolicyStamp }),
+		});
+		await runTwinFollowTick(d);
+		expect(apply).not.toHaveBeenCalled();
+		expect(record).toHaveBeenCalledWith(
+			expect.objectContaining({ state: "unknown", reason: "source_unknown" }),
+			T,
 		);
 	});
 
@@ -231,7 +260,9 @@ describe("runTwinFollowTick", () => {
 		});
 		await runTwinFollowTick(d);
 		expect(
-			apply.mock.calls.map(([a]) => (a as { step: { action: string } }).step.action),
+			apply.mock.calls.map(
+				([a]) => (a as { step: { action: string } }).step.action,
+			),
 		).toEqual(["enable"]);
 	});
 

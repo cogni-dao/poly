@@ -33,6 +33,7 @@ import { sizingPolicyKindForTargetWallet } from "@/bootstrap/jobs/copy-trade-mir
 import { resolveMarketMakerEntryConfig } from "@/bootstrap/jobs/market-maker-quote.job";
 import {
 	type MakerRunningFacts,
+	makerFollowedPolicyHash,
 	makerPolicyHash,
 	type Sha256Text,
 	TWIN_FOLLOW_KEY_PREFIX,
@@ -53,6 +54,7 @@ export interface MakerSideRead {
 	readonly facts: MakerRunningFacts;
 	readonly policy: Readonly<Record<string, unknown>> | null;
 	readonly policyHash: Sha256Text | null;
+	readonly followedPolicyHash: Sha256Text | null;
 }
 
 export type MakerSideResult =
@@ -89,6 +91,7 @@ export function makerSideOf(
 		row,
 		policy,
 		policyHash: makerPolicyHash(policy),
+		followedPolicyHash: makerFollowedPolicyHash(policy),
 		facts: {
 			algorithmId: row.algorithmId,
 			revision: row.revision,
