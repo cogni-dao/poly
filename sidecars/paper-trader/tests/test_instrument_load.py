@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 import pytest
-from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_instrument_id
+from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_condition_id, get_polymarket_instrument_id
 from nautilus_trader.adapters.polymarket.providers import PolymarketInstrumentProviderConfig
 from nautilus_trader.common.component import LiveClock
 from py_clob_client_v2.exceptions import PolyApiException
@@ -114,7 +114,7 @@ def test_pre_hydration_404_is_transient_and_the_rest_load(record):
     p = provider(clob)
     transient = load(p, clob.ids())
     assert transient == {clob.cids[2]}
-    assert all(p.find(i) is None for i in clob.ids() if clob.cids[2] in str(i))
+    assert all(p.find(i) is None for i in clob.ids() if get_polymarket_condition_id(i) == clob.cids[2])
     assert sum(p.find(i) is not None for i in clob.ids()) == 6
 
 
@@ -124,4 +124,24 @@ def test_other_fetch_failure_propagates_and_leaves_nothing_in_flight(record):
     p = provider(clob)
     with pytest.raises(PolyApiException):
         load(p, clob.ids())
-    assert p._prefetch == {}
+    assert p._prefetch.get(None) is None
+
+
+def test_overlapping_loads_each_get_every_instrument_and_share_the_cap(record):
+    """A subscribe that misses while a batch is in flight starts the next
+    batch before the first ends; neither may disturb the other's fetches."""
+    clob = FakeClob(record, markets=24, delay=0.05)
+    p = provider(clob)
+    ids = clob.ids()
+    first, second = ids[: 2 * 12], ids[2 * 12 :]
+
+    async def both() -> None:
+        a = asyncio.ensure_future(p.load_ids_async(first, transient_condition_ids=set()))
+        await asyncio.sleep(0.06)
+        await p.load_ids_async(second, transient_condition_ids=set())
+        await a
+
+    asyncio.run(both())
+    assert sorted(clob.calls) == sorted(clob.cids)
+    assert all(p.find(i) is not None for i in ids)
+    assert clob.max_inflight <= live_feed.INSTRUMENT_LOAD_CONCURRENCY

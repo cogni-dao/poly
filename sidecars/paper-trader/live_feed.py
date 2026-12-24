@@ -24,6 +24,7 @@ engines reseed and resting orders read unknown (UNKNOWN_NOT_ZERO).
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import secrets
 import signal
@@ -115,38 +116,49 @@ class PrefetchingInstrumentProvider(PolymarketInstrumentProvider):
     tokens of a market fetch the same record) and wakes every waiting
     subscribe only after the whole batch is in. A cold sidecar that subscribes
     its slate (120 tokens) therefore sends no WebSocket subscribe until about
-    120 sequential fetches finish. Here each market is fetched once, with up to
-    `INSTRUMENT_LOAD_CONCURRENCY` fetches in flight; the parent still parses
-    both tokens of every record, so the loaded instruments are the same.
+    120 sequential fetches finish. Here each market is fetched once, with at
+    most `INSTRUMENT_LOAD_CONCURRENCY` fetches in flight across all loads; the
+    parent still parses both tokens of every record, so the loaded instruments
+    are the same.
+
+    Loads can overlap (a subscribe that misses while a batch is in flight
+    starts the next one), so the fetch tasks of one load live in a context
+    variable, never on the provider.
     """
 
-    _prefetch: dict[Any, "asyncio.Future[Any]"] = {}
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._load_gate = asyncio.Semaphore(INSTRUMENT_LOAD_CONCURRENCY)
+        self._prefetch: contextvars.ContextVar[dict[Any, "asyncio.Future[Any]"]] = contextvars.ContextVar(
+            "paper_instrument_prefetch"
+        )
 
-    async def _load_markets_seq(self, instrument_ids, filters=None, *, transient_condition_ids=None):  # type: ignore[no-untyped-def]
+    async def _load_markets_seq(
+        self, instrument_ids: list[Any], filters: Any = None, *, transient_condition_ids: Any = None
+    ) -> None:
         by_market: dict[str, Any] = {}
         for iid in instrument_ids:
             by_market.setdefault(get_polymarket_condition_id(iid), iid)
         firsts = list(by_market.values())
-        gate = asyncio.Semaphore(INSTRUMENT_LOAD_CONCURRENCY)
 
         async def fetch(iid: Any) -> Any:
-            async with gate:
+            async with self._load_gate:
                 return await super(PrefetchingInstrumentProvider, self)._fetch_market_for_load(
                     iid, transient_condition_ids=transient_condition_ids
                 )
 
-        self._prefetch = {iid: asyncio.ensure_future(fetch(iid)) for iid in firsts}
+        tasks = {iid: asyncio.ensure_future(fetch(iid)) for iid in firsts}
+        token = self._prefetch.set(tasks)
         try:
             await super()._load_markets_seq(firsts, filters, transient_condition_ids=transient_condition_ids)
         finally:
-            pending = list(self._prefetch.values())
-            self._prefetch = {}
-            for task in pending:
+            self._prefetch.reset(token)
+            for task in tasks.values():
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
 
-    async def _fetch_market_for_load(self, instrument_id, *, transient_condition_ids):  # type: ignore[no-untyped-def]
-        task = self._prefetch.get(instrument_id)
+    async def _fetch_market_for_load(self, instrument_id: Any, *, transient_condition_ids: Any) -> Any:
+        task = self._prefetch.get({}).get(instrument_id)
         if task is None:
             return await super()._fetch_market_for_load(
                 instrument_id, transient_condition_ids=transient_condition_ids
