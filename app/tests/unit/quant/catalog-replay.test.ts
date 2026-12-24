@@ -12,6 +12,7 @@ import {
 	type CatalogReplayClient,
 	type CatalogReplayMeta,
 	type CatalogStateResponse,
+	createHttpCatalogReplayClient,
 	type PaperBalanceResponse,
 	type PaperHistoryRow,
 	type PaperOrderReceipt,
@@ -290,6 +291,7 @@ function stubPlannerFor(priceByCap: (input: MarketMakerInput) => number) {
 describe("catalog replay lib", () => {
 	it("drives base and challenger arms in one forward pass with isolated accountIds and exact pairing stats", async () => {
 		const client = new FakeCatalogClient({
+			fillPriceByAcct: { "arm-0": 0.44, "arm-1": 0.47 },
 			onAdvance(t, self) {
 				if (t === BASE_MS + 5_000) {
 					// Fill arm-0 partially (3 of 5) then completely at next step; fill arm-1 fully.
@@ -336,11 +338,11 @@ describe("catalog replay lib", () => {
 		).toBeCloseTo(5, 9);
 		expect(report.arms[0]?.result.markets[0]?.settled).toBe(true);
 		expect(report.arms[0]?.result.markets[0]?.netUsdc).toBeCloseTo(
-			5 * (1 - 0.45),
+			5 * (1 - 0.44),
 			9,
 		);
 		expect(report.arms[1]?.result.markets[0]?.netUsdc).toBeCloseTo(
-			5 * (1 - 0.45),
+			5 * (1 - 0.47),
 			9,
 		);
 		const arm0 = report.arms[0];
@@ -352,7 +354,7 @@ describe("catalog replay lib", () => {
 		);
 		const d = pairedDifference(arm0?.eventNets ?? [], arm1?.eventNets ?? []);
 		expect(d.n).toBe(1);
-		expect(d.mean).toBeCloseTo(0, 9);
+		expect(d.mean).toBeCloseTo(-0.15, 9);
 	});
 
 	it("handles same-root boot_start reset via X-Paper-Boot-Id without crashing or issuing 410 cancels", async () => {
@@ -447,19 +449,30 @@ describe("catalog replay lib", () => {
 		);
 	});
 
-	it("ceils sub-millisecond initial now_ns so advance() never steps backwards", async () => {
-		const seenTargets: number[] = [];
-		const client = new FakeCatalogClient();
-		const origState = client.state.bind(client);
-		const origAdvance = client.advance.bind(client);
-		client.state = async () => ({
-			...(await origState()),
-			now_ns: BASE_MS * 1_000_000 + 80_999,
-		});
-		client.advance = async (untilMs: number) => {
-			seenTargets.push(untilMs);
-			return origAdvance(untilMs);
+	it("preserves exact +1ns now_ns from raw JSON text so advance() never steps backwards", async () => {
+		const exactNs = `${BigInt(BASE_MS) * 1_000_000n + 1n}`;
+		const seenBodies: string[] = [];
+		const fakeFetch: typeof fetch = async (url, init) => {
+			const s = String(url);
+			if (s.endsWith("/replay/state-v1")) {
+				return new Response(
+					`{"now_ns":${exactNs},"boot_id":"r","exhausted":true,"subscribed":[],"books":{}}`,
+					{ status: 200, headers: { "x-paper-boot-id": "111111111111" } },
+				);
+			}
+			if (s.endsWith("/replay/advance-v1")) {
+				seenBodies.push(String(init?.body ?? ""));
+				return new Response(
+					`{"now_ns":${BigInt(BASE_MS + 1) * 1_000_000n},"boot_id":"r","exhausted":true,"instrument_updates":0,"book_resets":0,"tape_gap_count":0,"read_error_count":0}`,
+					{ status: 200, headers: { "x-paper-boot-id": "111111111111" } },
+				);
+			}
+			return new Response("[]", { status: 200 });
 		};
+		const client = createHttpCatalogReplayClient("http://127.0.0.1:9", {
+			startingBalanceUsdc: 1_000,
+			fetchFn: fakeFetch,
+		});
 		await runCatalogReplay(
 			client,
 			mkMeta(),
@@ -467,7 +480,106 @@ describe("catalog replay lib", () => {
 			stubPlannerFor(() => 0.45),
 			{ cycleMs: 5_000, startingBalanceUsdc: 1_000, markoutsMs: [60_000] },
 		);
-		expect(seenTargets[0]).toBe(BASE_MS + 1);
+		expect(seenBodies[0]).toBe(JSON.stringify({ until_ms: BASE_MS + 1 }));
+	});
+
+	it("recovers from 503 feed_gap_unknown on GET /orders without pretending orders are empty or placing during the unknown cycle", async () => {
+		const client = new FakeCatalogClient();
+		let gapRaised = false;
+		const origOrders = client.orders.bind(client);
+		client.orders = async (accountId) => {
+			if (!gapRaised && client.placed.length > 0) {
+				gapRaised = true;
+				throw new CatalogHttpError(503, "feed_gap_unknown");
+			}
+			return origOrders(accountId);
+		};
+		const meta: CatalogReplayMeta = {
+			...mkMeta(),
+			endMs: BASE_MS + 5_000,
+		};
+		const report = await runCatalogReplay(
+			client,
+			meta,
+			[{ spec: "R", config: { ...CFG, sizeShares: 5 }, hash: "h0" }],
+			stubPlannerFor(() => 0.45),
+			{ cycleMs: 5_000, startingBalanceUsdc: 1_000, markoutsMs: [60_000] },
+		);
+		expect(report.health.feedGapUnknownEvents).toBe(1);
+		expect(client.canceled).toHaveLength(1);
+		// Cycle 2 hit feed_gap_unknown so no replacement placement ran on that cycle.
+		expect(client.placed).toHaveLength(1);
+		expect(report.warnings.some((w) => w.includes("feed_gap_unknown"))).toBe(
+			true,
+		);
+	});
+
+	it("skips plan.intents after 410 on cancel and sends tapeOutcome on placeMaker", async () => {
+		const client = new FakeCatalogClient();
+		const origCancel = client.cancel.bind(client);
+		let cancelCount = 0;
+		client.cancel = async (acct, oid) => {
+			cancelCount += 1;
+			if (cancelCount === 1) {
+				throw new CatalogHttpError(410, { code: "simulator_state_lost" });
+			}
+			return origCancel(acct, oid);
+		};
+		const meta = mkMeta({
+			tokens: [
+				{ tokenId: TOK_A, outcome: "Chicago", tapeOutcome: "Bears" },
+				{ tokenId: TOK_B, outcome: "Buffalo", tapeOutcome: "Bills" },
+			],
+		});
+		let step = 0;
+		const report = await runCatalogReplay(
+			client,
+			meta,
+			[{ spec: "R", config: { ...CFG, sizeShares: 5 }, hash: "h0" }],
+			{
+				gameStateKey: marketMakerGameStateKey,
+				plan(input, config) {
+					step += 1;
+					const cancels =
+						step === 2
+							? input.ownOrders.map((o) => ({
+									orderId: o.orderId,
+									tokenId: o.tokenId,
+									level: o.level,
+									reason: "test",
+								}))
+							: [];
+					const intents =
+						step === 1 || step === 2
+							? [
+									{
+										tokenId: TOK_A,
+										outcome: "Chicago",
+										level: 0,
+										limitPrice: 0.45,
+										shares: config.sizeShares,
+										sizeUsdc: config.sizeShares * 0.45,
+									},
+								]
+							: [];
+					return {
+						status: "ready",
+						reason: "quoted",
+						detail: null,
+						quotes: intents,
+						intents,
+						cancels,
+						takes: [],
+						diagnostics: { fairA: 0.46 },
+					} as unknown as MarketMakerPlan;
+				},
+			},
+			{ cycleMs: 5_000, startingBalanceUsdc: 1_000, markoutsMs: [60_000] },
+		);
+		expect(report.health.stateLostEvents).toBe(1);
+		// Step 2's 410 on cancel must skip step 2's intent (only step 1 placed).
+		expect(client.placed).toHaveLength(1);
+		expect(client.placed[0]?.outcome).toBe("Bears");
 	});
 });
 

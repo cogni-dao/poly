@@ -46,6 +46,8 @@ const EPS = 1e-9;
 export interface CatalogReplayTokenMeta {
 	readonly tokenId: string;
 	readonly outcome: string;
+	/** Exact `BinaryOption.outcome` string from the tape (avoids Gamma wording mismatch on `_leg()`). */
+	readonly tapeOutcome?: string;
 }
 
 export interface CatalogReplayTickChange {
@@ -81,6 +83,8 @@ export interface CatalogReplayMeta {
 
 export interface CatalogAdvanceResponse {
 	readonly now_ns: number;
+	/** Exact decimal `now_ns` text extracted before `JSON.parse` (avoids float64 ULP loss above 2^53). */
+	readonly now_ns_str?: string;
 	readonly boot_id: string;
 	readonly exhausted: boolean;
 	readonly instrument_updates: number;
@@ -101,6 +105,8 @@ export interface CatalogBookSnapshot {
 
 export interface CatalogStateResponse {
 	readonly now_ns: number;
+	/** Exact decimal `now_ns` text extracted before `JSON.parse` (avoids float64 ULP loss above 2^53). */
+	readonly now_ns_str?: string;
 	readonly boot_id: string;
 	readonly exhausted: boolean;
 	readonly subscribed: readonly string[];
@@ -155,7 +161,7 @@ export interface PaperHistoryRow {
 	readonly side: string;
 	readonly shares: number;
 	readonly amount_usd: number;
-	readonly avg_price: number;
+	readonly avg_price: number | null;
 	readonly fees_usdc: number;
 	readonly maker_rebate_usdc: number;
 	readonly liquidity: readonly string[];
@@ -210,6 +216,26 @@ function detailFromBody(text: string): unknown {
 	}
 }
 
+const NOW_NS_RE = /"now_ns"\s*:\s*(\d+)/;
+
+function extractNowNsStr(text: string): string | undefined {
+	const match = NOW_NS_RE.exec(text);
+	return match?.[1];
+}
+
+function nowNsToBigInt(nowNs: number, nowNsStr?: string): bigint {
+	if (nowNsStr && /^\d+$/.test(nowNsStr)) return BigInt(nowNsStr);
+	return BigInt(Math.round(nowNs));
+}
+
+function ceilNsToMs(ns: bigint): number {
+	return Number((ns + 999_999n) / 1_000_000n);
+}
+
+function floorNsToMs(ns: bigint): number {
+	return Number(ns / 1_000_000n);
+}
+
 export function createHttpCatalogReplayClient(
 	baseUrl: string,
 	options: HttpCatalogReplayClientOptions,
@@ -221,33 +247,39 @@ export function createHttpCatalogReplayClient(
 	async function requestJson<T>(
 		path: string,
 		init?: RequestInit,
-	): Promise<{ body: T; paperBootId: string | null }> {
+	): Promise<{ body: T; paperBootId: string | null; nowNsStr?: string }> {
 		const res = await fetchImpl(`${root}${path}`, init);
 		const paperBootId = res.headers.get("x-paper-boot-id");
+		const text = await res.text();
 		if (!res.ok) {
-			const text = await res.text();
 			throw new CatalogHttpError(res.status, detailFromBody(text));
 		}
-		const body = (await res.json()) as T;
-		return { body, paperBootId };
+		const body = JSON.parse(text) as T;
+		return { body, paperBootId, nowNsStr: extractNowNsStr(text) };
 	}
 
 	return {
 		async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
-			const { body, paperBootId } = await requestJson<CatalogAdvanceResponse>(
-				"/replay/advance-v1",
-				{
+			const { body, paperBootId, nowNsStr } =
+				await requestJson<CatalogAdvanceResponse>("/replay/advance-v1", {
 					method: "POST",
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify({ until_ms: Math.floor(untilMs) }),
-				},
-			);
-			return { ...body, paperBootId };
+				});
+			return {
+				...body,
+				paperBootId,
+				...(nowNsStr ? { now_ns_str: nowNsStr } : {}),
+			};
 		},
 		async state(): Promise<CatalogStateResponse> {
-			const { body, paperBootId } =
+			const { body, paperBootId, nowNsStr } =
 				await requestJson<CatalogStateResponse>("/replay/state-v1");
-			return { ...body, paperBootId };
+			return {
+				...body,
+				paperBootId,
+				...(nowNsStr ? { now_ns_str: nowNsStr } : {}),
+			};
 		},
 		async placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt> {
 			const { body } = await requestJson<PaperOrderReceipt>(
@@ -339,6 +371,7 @@ export const DEFAULT_CATALOG_REPLAY_OPTIONS: CatalogReplayOptions =
 export interface CatalogHealthStats {
 	readonly bootChanges: number;
 	readonly tapeGaps: number;
+	readonly feedGapUnknownEvents: number;
 	readonly readErrors: number;
 	readonly instrumentUpdates: number;
 	readonly bookResets: number;
@@ -414,6 +447,7 @@ interface ArmState {
 	readonly config: MarketMakerConfig;
 	hasInteracted: boolean;
 	faulted: boolean;
+	gapUnknown: boolean;
 	seq: number;
 	ownOrders: TrackedOrder[];
 	holdings: Map<string, HoldingState>;
@@ -525,14 +559,18 @@ function gameStateAt(
 	};
 }
 
+function cmpStr(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function sortMarkets(
 	markets: readonly CatalogReplayMarketMeta[],
 ): CatalogReplayMarketMeta[] {
 	return [...markets].sort(
 		(a, b) =>
-			a.eventSlug.localeCompare(b.eventSlug) ||
-			a.marketSlug.localeCompare(b.marketSlug) ||
-			a.conditionId.localeCompare(b.conditionId),
+			cmpStr(a.eventSlug, b.eventSlug) ||
+			cmpStr(a.marketSlug, b.marketSlug) ||
+			cmpStr(a.conditionId, b.conditionId),
 	);
 }
 
@@ -547,6 +585,12 @@ function detailCode(err: CatalogHttpError): string {
 	) {
 		return (err.detail as { code: string }).code;
 	}
+	if (Array.isArray(err.detail) && err.detail.length > 0) {
+		const first = err.detail[0] as { msg?: unknown };
+		if (typeof first?.msg === "string" && first.msg.length > 0) {
+			return `http_${err.status}:${first.msg}`;
+		}
+	}
 	return `http_${err.status}`;
 }
 
@@ -560,8 +604,12 @@ export async function runCatalogReplay(
 	if (armsInput.length === 0) {
 		throw new Error("at least one config arm is required");
 	}
-	if (!(options.cycleMs > 0) || !Number.isFinite(options.cycleMs)) {
-		throw new Error("cycleMs must be a positive finite number");
+	if (
+		!Number.isFinite(options.cycleMs) ||
+		!Number.isInteger(options.cycleMs) ||
+		options.cycleMs < 1
+	) {
+		throw new Error("cycleMs must be a positive integer >= 1");
 	}
 	if (
 		!(options.startingBalanceUsdc > 0) ||
@@ -573,7 +621,7 @@ export async function runCatalogReplay(
 	const markets = sortMarkets(meta.markets);
 	const tokenMeta = new Map<
 		string,
-		{ market: CatalogReplayMarketMeta; outcome: string }
+		{ market: CatalogReplayMarketMeta; outcome: string; tapeOutcome?: string }
 	>();
 	const startByCond = new Map<string, number | null>();
 	for (const m of markets) {
@@ -588,15 +636,23 @@ export async function runCatalogReplay(
 			tokenMeta.set(tok.tokenId, {
 				market: m,
 				outcome: tok.outcome,
+				...(tok.tapeOutcome ? { tapeOutcome: tok.tapeOutcome } : {}),
 			});
 		}
 	}
 
 	const initialState = await client.state();
-	// Ceil ns -> ms so `until_ms * 1_000_000` can never step backwards below `feed.now_ns()`.
-	const stateMinMs = Math.ceil(initialState.now_ns / 1_000_000);
+	// Use exact BigInt decimal ns so float64 ULP (~256 ns in 2026) never floors `now_ns` backwards.
+	let lastNowNsBig = nowNsToBigInt(
+		initialState.now_ns,
+		initialState.now_ns_str,
+	);
+	const stateMinMs = ceilNsToMs(lastNowNsBig);
 	const startMs = Math.max(meta.startMs ?? stateMinMs, stateMinMs);
-	const endMs = Math.max(meta.endMs ?? startMs, startMs);
+	const hasExplicitEnd = meta.endMs !== null;
+	const endMs = hasExplicitEnd
+		? Math.max(meta.endMs as number, startMs)
+		: startMs;
 	if (
 		meta.startMs !== null &&
 		meta.endMs !== null &&
@@ -614,6 +670,7 @@ export async function runCatalogReplay(
 		config: a.config,
 		hasInteracted: false,
 		faulted: false,
+		gapUnknown: false,
 		seq: 0,
 		ownOrders: [],
 		holdings: new Map(),
@@ -654,6 +711,7 @@ export async function runCatalogReplay(
 	let bootGen = 0;
 	let bootChanges = 0;
 	let tapeGaps = 0;
+	let feedGapUnknownEvents = 0;
 	let readErrors = 0;
 	let instrumentUpdates = 0;
 	let bookResets = 0;
@@ -662,44 +720,129 @@ export async function runCatalogReplay(
 	let placeRefused = 0;
 	const placeRefusedByReason: Record<string, number> = {};
 	let cycles = 0;
-	let lastNowNs = initialState.now_ns;
 	let lastNowMs = startMs;
 
-	const handleBootTransition = (nextBootKey: string | null): void => {
+	const handleBootTransition = (
+		nextBootKey: string | null,
+		tMs: number,
+	): void => {
 		if (!nextBootKey) return;
 		if (bootKey !== null && nextBootKey !== bootKey) {
 			bootChanges += 1;
 			bootGen += 1;
-			// Previous boot's Venue is gone; drop resting orders without issuing 410 cancels.
+			// Previous boot's Venue is gone; drop resting orders and reset epoch-indexed book histories
+			// (a new _BootState restarts token epochs from 0, so stale frames would otherwise survive).
 			for (const arm of arms) {
 				arm.ownOrders = [];
+				arm.gapUnknown = false;
+			}
+			for (const tokId of tokenMeta.keys()) {
+				const hist = historyByToken.get(tokId);
+				if (hist) hist.length = 0;
+				lastEpochByToken.delete(tokId);
+				const series = midsByToken.get(tokId);
+				if (
+					series &&
+					series.length > 0 &&
+					series[series.length - 1]?.m !== null
+				) {
+					series.push({ t: tMs, m: null });
+				}
 			}
 		}
 		bootKey = nextBootKey;
 	};
 
+	const recordFillDelta = (
+		arm: ArmState,
+		k: string,
+		tokenId: string,
+		totalShares: number,
+		totalAmountUsd: number,
+		totalFeesUsdc: number,
+		totalRebateUsdc: number,
+		fallbackPrice: number,
+		tMs: number,
+	): void => {
+		const prev = arm.seenOrderTotals.get(k) ?? {
+			shares: 0,
+			amountUsd: 0,
+			feesUsdc: 0,
+			rebateUsdc: 0,
+		};
+		const dShares = totalShares - prev.shares;
+		const dAmount = totalAmountUsd - prev.amountUsd;
+		const dFees = totalFeesUsdc - prev.feesUsdc;
+		const dRebate = totalRebateUsdc - prev.rebateUsdc;
+		if (dShares <= EPS && Math.abs(dFees) <= EPS && Math.abs(dRebate) <= EPS) {
+			return;
+		}
+		arm.seenOrderTotals.set(k, {
+			shares: totalShares,
+			amountUsd: totalAmountUsd,
+			feesUsdc: totalFeesUsdc,
+			rebateUsdc: totalRebateUsdc,
+		});
+		const info = tokenMeta.get(tokenId);
+		if (!info) return;
+		const h = arm.holdings.get(tokenId) ?? {
+			shares: 0,
+			costUsdc: 0,
+			feesUsdc: 0,
+			rebateUsdc: 0,
+			lots: [],
+		};
+		const addShares = Math.max(0, dShares);
+		const addCost = Math.max(0, dAmount);
+		h.shares += addShares;
+		h.costUsdc += addCost;
+		h.feesUsdc += dFees;
+		h.rebateUsdc += dRebate;
+		if (addShares > EPS) {
+			h.lots.push({ shares: addShares, costUsdc: addCost });
+			arm.lastFillAt.set(tokenId, tMs);
+			const fillPx = addCost > 0 ? addCost / addShares : fallbackPrice;
+			arm.fills.push({
+				t: tMs,
+				conditionId: info.market.conditionId,
+				tokenId,
+				price: fillPx,
+				shares: addShares,
+				queueAheadAtPlacement: placementQueueByOrder.get(k) ?? Number.NaN,
+			});
+		}
+		arm.feesUsdc += dFees;
+		arm.makerRebateUsdc += dRebate;
+		arm.holdings.set(tokenId, h);
+	};
+
 	const syncArm = async (arm: ArmState, tMs: number): Promise<void> => {
 		if (!arm.hasInteracted) return;
+		let openReceipts: PaperOrderReceipt[] = [];
 		try {
 			const open = await client.orders(arm.accountId);
+			arm.gapUnknown = false;
+			openReceipts = open;
 			const prevById = new Map(arm.ownOrders.map((o) => [o.orderId, o]));
-			arm.ownOrders = open.map((r) => {
-				const prev = prevById.get(r.order_id);
-				const orig = Number(r.attributes.originalSize ?? prev?.shares ?? 0);
-				const matched = Number(r.attributes.sizeMatched ?? 0);
-				const remaining = Math.max(0, orig - matched);
-				return {
-					orderId: r.order_id,
-					conditionId: prev?.conditionId ?? "",
-					tokenId: String(r.attributes.tokenId ?? prev?.tokenId ?? ""),
-					level: prev?.level ?? 0,
-					limitPrice: Number(r.attributes.price ?? prev?.limitPrice ?? 0),
-					shares: remaining,
-					placedAtMs: prev?.placedAtMs ?? tMs,
-					fairAtPlacement: prev?.fairAtPlacement ?? null,
-					gameStateKeyAtPlacement: prev?.gameStateKeyAtPlacement ?? null,
-				};
-			});
+			arm.ownOrders = open
+				.map((r) => {
+					const prev = prevById.get(r.order_id);
+					const orig = Number(r.attributes.originalSize ?? prev?.shares ?? 0);
+					const matched = Number(r.attributes.sizeMatched ?? 0);
+					const remaining = orig - matched;
+					return {
+						orderId: r.order_id,
+						conditionId: prev?.conditionId ?? "",
+						tokenId: String(r.attributes.tokenId ?? prev?.tokenId ?? ""),
+						level: prev?.level ?? 0,
+						limitPrice: Number(r.attributes.price ?? prev?.limitPrice ?? 0),
+						shares: remaining,
+						placedAtMs: prev?.placedAtMs ?? tMs,
+						fairAtPlacement: prev?.fairAtPlacement ?? null,
+						gameStateKeyAtPlacement: prev?.gameStateKeyAtPlacement ?? null,
+					};
+				})
+				.filter((o) => o.shares > EPS);
 		} catch (err) {
 			if (err instanceof CatalogHttpError && err.status === 410) {
 				stateLostEvents += 1;
@@ -718,8 +861,46 @@ export async function runCatalogReplay(
 					arm.ownOrders = [];
 					return;
 				}
+				if (code === "feed_gap_unknown") {
+					// UNKNOWN_NOT_ZERO: never pretend open orders are []. Mark this arm gap-unknown,
+					// attempt best-effort cancel on tracked orders, and skip new placements this cycle.
+					feedGapUnknownEvents += 1;
+					arm.gapUnknown = true;
+					const remainingOrders: TrackedOrder[] = [];
+					for (const o of arm.ownOrders) {
+						try {
+							await client.cancel(arm.accountId, o.orderId);
+						} catch (cancelErr) {
+							if (
+								cancelErr instanceof CatalogHttpError &&
+								cancelErr.status === 410
+							) {
+								stateLostEvents += 1;
+								remainingOrders.length = 0;
+								break;
+							}
+							if (
+								cancelErr instanceof CatalogHttpError &&
+								cancelErr.status === 503 &&
+								detailCode(cancelErr) === "paper_account_faulted"
+							) {
+								arm.faulted = true;
+								accountFaults += 1;
+								remainingOrders.length = 0;
+								break;
+							}
+							remainingOrders.push(o);
+						}
+					}
+					arm.ownOrders = remainingOrders;
+					if (arm.faulted) return;
+					// Proceed to history() so fills recorded before the gap are still captured.
+				} else {
+					throw err;
+				}
+			} else {
+				throw err;
 			}
-			throw err;
 		}
 
 		let rows: PaperHistoryRow[];
@@ -734,84 +915,71 @@ export async function runCatalogReplay(
 		}
 
 		const genPrefix = bootKey ?? `g${bootGen}`;
+		const seenInHistory = new Set<string>();
 		for (const row of rows) {
 			const k = `${genPrefix}:${row.order_id}`;
-			const prev = arm.seenOrderTotals.get(k) ?? {
-				shares: 0,
-				amountUsd: 0,
-				feesUsdc: 0,
-				rebateUsdc: 0,
-			};
-			const dShares = row.shares - prev.shares;
-			const dAmount = row.amount_usd - prev.amountUsd;
-			const dFees = row.fees_usdc - prev.feesUsdc;
-			const dRebate = row.maker_rebate_usdc - prev.rebateUsdc;
-			if (
-				dShares <= EPS &&
-				Math.abs(dFees) <= EPS &&
-				Math.abs(dRebate) <= EPS
-			) {
-				continue;
+			seenInHistory.add(row.order_id);
+			recordFillDelta(
+				arm,
+				k,
+				row.token_id,
+				row.shares,
+				row.amount_usd,
+				row.fees_usdc,
+				row.maker_rebate_usdc,
+				row.avg_price ?? 0,
+				tMs,
+			);
+		}
+		// AccountEngine.history() sorts closed_ns desc (0 for open), so open partial fills
+		// can drop past limit=500 once 500 closed filled orders exist.
+		if (rows.length >= HISTORY_LIMIT_MAX) {
+			for (const r of openReceipts) {
+				if (seenInHistory.has(r.order_id)) continue;
+				const matched = Number(r.attributes.sizeMatched ?? 0);
+				if (matched <= EPS) continue;
+				const tokId = String(r.attributes.tokenId ?? "");
+				const px = Number(r.fill_price ?? r.attributes.price ?? 0);
+				const k = `${genPrefix}:${r.order_id}`;
+				const prev = arm.seenOrderTotals.get(k);
+				if (prev && matched <= prev.shares + EPS) continue;
+				recordFillDelta(
+					arm,
+					k,
+					tokId,
+					matched,
+					matched * px,
+					prev?.feesUsdc ?? 0,
+					prev?.rebateUsdc ?? 0,
+					px,
+					tMs,
+				);
 			}
-			arm.seenOrderTotals.set(k, {
-				shares: row.shares,
-				amountUsd: row.amount_usd,
-				feesUsdc: row.fees_usdc,
-				rebateUsdc: row.maker_rebate_usdc,
-			});
-			const info = tokenMeta.get(row.token_id);
-			if (!info) continue;
-			const h = arm.holdings.get(row.token_id) ?? {
-				shares: 0,
-				costUsdc: 0,
-				feesUsdc: 0,
-				rebateUsdc: 0,
-				lots: [],
-			};
-			const addShares = Math.max(0, dShares);
-			const addCost = Math.max(0, dAmount);
-			h.shares += addShares;
-			h.costUsdc += addCost;
-			h.feesUsdc += dFees;
-			h.rebateUsdc += dRebate;
-			if (addShares > EPS) {
-				h.lots.push({ shares: addShares, costUsdc: addCost });
-				arm.lastFillAt.set(row.token_id, tMs);
-				const fillPx = addCost > 0 ? addCost / addShares : row.avg_price;
-				arm.fills.push({
-					t: tMs,
-					conditionId: info.market.conditionId,
-					tokenId: row.token_id,
-					price: fillPx,
-					shares: addShares,
-					queueAheadAtPlacement: placementQueueByOrder.get(k) ?? Number.NaN,
-				});
-			}
-			arm.feesUsdc += dFees;
-			arm.makerRebateUsdc += dRebate;
-			arm.holdings.set(row.token_id, h);
 		}
 	};
 
 	let exhausted = false;
 	for (let stepMs = startMs; ; stepMs += options.cycleMs) {
-		const targetMs = Math.max(
-			Math.min(stepMs, endMs),
-			Math.ceil(lastNowNs / 1_000_000),
-		);
+		const minNextMs = ceilNsToMs(lastNowNsBig);
+		const targetMs = hasExplicitEnd
+			? Math.max(Math.min(stepMs, endMs), minNextMs)
+			: Math.max(stepMs, minNextMs);
 		const adv = await client.advance(targetMs);
-		handleBootTransition(adv.paperBootId || adv.boot_id || null);
+		lastNowNsBig =
+			nowNsToBigInt(adv.now_ns, adv.now_ns_str) > lastNowNsBig
+				? nowNsToBigInt(adv.now_ns, adv.now_ns_str)
+				: lastNowNsBig;
+		const nowMs = floorNsToMs(lastNowNsBig);
+		lastNowMs = Math.max(lastNowMs, nowMs);
+		handleBootTransition(adv.paperBootId || adv.boot_id || null, nowMs);
 		tapeGaps = adv.tape_gap_count;
 		readErrors = adv.read_error_count;
 		instrumentUpdates = adv.instrument_updates;
 		bookResets = adv.book_resets;
 		exhausted = adv.exhausted;
-		lastNowNs = Math.max(lastNowNs, adv.now_ns);
-		const nowMs = Math.floor(adv.now_ns / 1_000_000);
-		lastNowMs = Math.max(lastNowMs, nowMs);
 
 		const snap = await client.state();
-		handleBootTransition(snap.paperBootId || snap.boot_id || null);
+		handleBootTransition(snap.paperBootId || snap.boot_id || null, nowMs);
 		cycles += 1;
 
 		const booksLower = new Map<string, CatalogBookSnapshot>();
@@ -838,7 +1006,7 @@ export async function runCatalogReplay(
 					lastEpochByToken.delete(tok.tokenId);
 					const prev =
 						series.length > 0 ? series[series.length - 1]?.m : undefined;
-					if (prev !== null) series.push({ t: targetMs, m: null });
+					if (prev !== null) series.push({ t: nowMs, m: null });
 					continue;
 				}
 				const prevEpoch = lastEpochByToken.get(tok.tokenId);
@@ -852,7 +1020,7 @@ export async function runCatalogReplay(
 				const mid = validMid(b);
 				const prev =
 					series.length > 0 ? series[series.length - 1]?.m : undefined;
-				if (prev !== mid) series.push({ t: targetMs, m: mid });
+				if (prev !== mid) series.push({ t: nowMs, m: mid });
 				if (
 					b.bid !== null &&
 					b.ask !== null &&
@@ -863,11 +1031,11 @@ export async function runCatalogReplay(
 					hist.push({
 						bestBid: b.bid,
 						bestAsk: b.ask,
-						observedAtMs: targetMs,
+						observedAtMs: nowMs,
 					});
 					while (
 						hist.length > 0 &&
-						targetMs - (hist[0] as MarketMakerBookFrame).observedAtMs >
+						nowMs - (hist[0] as MarketMakerBookFrame).observedAtMs >
 							BOOK_WINDOW_MS
 					) {
 						hist.shift();
@@ -878,11 +1046,12 @@ export async function runCatalogReplay(
 
 		for (const arm of arms) {
 			if (arm.faulted) continue;
-			await syncArm(arm, targetMs);
-			if (arm.faulted) continue;
+			await syncArm(arm, nowMs);
+			if (arm.faulted || arm.gapUnknown) continue;
 
+			let sawBootLost = false;
 			for (const m of markets) {
-				const tickSize = tickSizeAt(m, targetMs);
+				const tickSize = tickSizeAt(m, nowMs);
 				const feeRateBps = m.feeRateBps ?? 0;
 				const tokens: MarketMakerTokenFacts[] = m.tokens.map((tok) => {
 					const b = lookupBook(
@@ -903,7 +1072,7 @@ export async function runCatalogReplay(
 									bestBidShares: b.bid_size,
 									bestAsk: b.ask,
 									bestAskShares: b.ask_size,
-									observedAtMs: targetMs,
+									observedAtMs: nowMs,
 								}
 							: null,
 						...(hist.length > 0 ? { bookHistory: [...hist] } : {}),
@@ -914,7 +1083,7 @@ export async function runCatalogReplay(
 							feeRateBps,
 							negRisk: m.negRisk ?? false,
 							acceptingOrders: m.acceptingOrders ?? true,
-							observedAtMs: targetMs,
+							observedAtMs: nowMs,
 						},
 					};
 				});
@@ -954,7 +1123,7 @@ export async function runCatalogReplay(
 							};
 						}),
 					foreignExposure: [],
-					observedAtMs: targetMs,
+					observedAtMs: nowMs,
 					lastFillAtByToken: Object.fromEntries(
 						m.tokens
 							.filter((tok) => arm.lastFillAt.has(tok.tokenId))
@@ -968,11 +1137,11 @@ export async function runCatalogReplay(
 				const game = gameStateAt(
 					m,
 					startByCond.get(m.conditionId) ?? null,
-					targetMs,
+					nowMs,
 				);
 				const plan = planner.plan(
 					{
-						nowMs: targetMs,
+						nowMs,
 						conditionId: m.conditionId,
 						tokens,
 						game,
@@ -993,6 +1162,7 @@ export async function runCatalogReplay(
 					} catch (err) {
 						if (err instanceof CatalogHttpError && err.status === 410) {
 							stateLostEvents += 1;
+							sawBootLost = true;
 							arm.ownOrders = [];
 							break;
 						}
@@ -1008,7 +1178,7 @@ export async function runCatalogReplay(
 					}
 					arm.ownOrders = arm.ownOrders.filter((o) => o.orderId !== c.orderId);
 				}
-				if (arm.faulted) break;
+				if (arm.faulted || sawBootLost) break;
 
 				const fairA = plan.diagnostics.fairA;
 				const gameKey = planner.gameStateKey(game);
@@ -1029,6 +1199,8 @@ export async function runCatalogReplay(
 						tokBook.bid_size !== null
 							? tokBook.bid_size
 							: Number.NaN;
+					const outcome =
+						tokenMeta.get(q.tokenId)?.tapeOutcome || q.outcome || "0";
 					let receipt: PaperOrderReceipt;
 					try {
 						receipt = await client.placeMaker({
@@ -1038,7 +1210,7 @@ export async function runCatalogReplay(
 							market_id: `prediction-market:polymarket:${m.conditionId}`,
 							token_id: q.tokenId,
 							maker_post_only: true,
-							outcome: q.outcome,
+							outcome,
 							side: "BUY",
 							size_usdc: q.sizeUsdc,
 							limit_price: q.limitPrice,
@@ -1059,6 +1231,7 @@ export async function runCatalogReplay(
 						}
 						if (err instanceof CatalogHttpError && err.status === 410) {
 							stateLostEvents += 1;
+							sawBootLost = true;
 							arm.ownOrders = [];
 							break;
 						}
@@ -1073,7 +1246,7 @@ export async function runCatalogReplay(
 						throw err;
 					}
 					if (receipt.bootId && receipt.bootId !== bootKey) {
-						handleBootTransition(receipt.bootId);
+						handleBootTransition(receipt.bootId, nowMs);
 					}
 					const genPrefix = bootKey ?? `g${bootGen}`;
 					placementQueueByOrder.set(
@@ -1083,28 +1256,32 @@ export async function runCatalogReplay(
 					if (receipt.status === "open" || receipt.status === "partial") {
 						const orig = Number(receipt.attributes.originalSize ?? q.shares);
 						const matched = Number(receipt.attributes.sizeMatched ?? 0);
-						arm.ownOrders.push({
-							orderId: receipt.order_id,
-							conditionId: m.conditionId,
-							tokenId: q.tokenId,
-							level: q.level,
-							limitPrice: q.limitPrice,
-							shares: Math.max(0, orig - matched),
-							placedAtMs: targetMs,
-							fairAtPlacement:
-								fairA === null
-									? null
-									: q.tokenId === m.tokens[0].tokenId
-										? fairA
-										: Number((1 - fairA).toFixed(8)),
-							gameStateKeyAtPlacement: gameKey,
-						});
+						const remaining = orig - matched;
+						if (remaining > EPS) {
+							arm.ownOrders.push({
+								orderId: receipt.order_id,
+								conditionId: m.conditionId,
+								tokenId: q.tokenId,
+								level: q.level,
+								limitPrice: q.limitPrice,
+								shares: remaining,
+								placedAtMs: nowMs,
+								fairAtPlacement:
+									fairA === null
+										? null
+										: q.tokenId === m.tokens[0].tokenId
+											? fairA
+											: Number((1 - fairA).toFixed(8)),
+								gameStateKeyAtPlacement: gameKey,
+							});
+						}
 					}
 				}
+				if (sawBootLost) break;
 			}
 		}
 
-		if (targetMs >= endMs || exhausted) {
+		if (exhausted || (hasExplicitEnd && targetMs >= endMs)) {
 			break;
 		}
 	}
@@ -1129,18 +1306,23 @@ export async function runCatalogReplay(
 	);
 	if (bootChanges > 0) {
 		warnings.push(
-			`catalog crossed ${bootChanges} boot boundary/boundaries: open orders were dropped on each Venue reset and any fills occurring inside the final sub-cycle before reset cannot be recovered`,
+			`catalog crossed ${bootChanges} boot boundary/boundaries: open orders were dropped on each Venue reset, fills inside the final sub-cycle before reset cannot be recovered, and finalBalance reflects only the final boot's Venue`,
 		);
 	}
 	if (tapeGaps > 0) {
 		warnings.push(`catalog reported ${tapeGaps} recorder tape gap(s)`);
+	}
+	if (feedGapUnknownEvents > 0) {
+		warnings.push(
+			`encountered ${feedGapUnknownEvents} GET /orders 503 feed_gap_unknown response(s); tainted orders were canceled and cleared`,
+		);
 	}
 	if (readErrors > 0) {
 		warnings.push(`catalog reported ${readErrors} read error(s)`);
 	}
 	if (arms.some((a) => a.historyTruncated)) {
 		warnings.push(
-			`at least one arm hit GET /history cap (${HISTORY_LIMIT_MAX}); oldest filled orders may have been truncated`,
+			`at least one arm hit GET /history cap (${HISTORY_LIMIT_MAX}); oldest closed orders may have been truncated and open partial fills were supplemented from GET /orders without per-fill fee/rebate updates until close`,
 		);
 	}
 
@@ -1238,7 +1420,7 @@ export async function runCatalogReplay(
 			byEvent.set(slug, list);
 		}
 		const eventNets: EventNet[] = [...byEvent.entries()]
-			.sort(([a], [b]) => a.localeCompare(b))
+			.sort(([a], [b]) => cmpStr(a, b))
 			.map(([eventSlug, mrs]) =>
 				eventNet(eventSlug, { ...result, markets: mrs }),
 			);
@@ -1273,6 +1455,7 @@ export async function runCatalogReplay(
 		health: {
 			bootChanges,
 			tapeGaps,
+			feedGapUnknownEvents,
 			readErrors,
 			instrumentUpdates,
 			bookResets,

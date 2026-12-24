@@ -162,8 +162,8 @@ def test_extracts_meta_without_reading_deltas_or_trades_and_is_fast(tmp_path: Pa
     assert nfl["winnerTokenId"] is None  # open market: never fabricated
     assert nfl["feeRateBps"] == 0
     assert nfl["tokens"] == [
-        {"tokenId": TOK_1A, "outcome": "Bears"},
-        {"tokenId": TOK_1B, "outcome": "Bills"},
+        {"tokenId": TOK_1A, "outcome": "Bears", "tapeOutcome": "Bears"},
+        {"tokenId": TOK_1B, "outcome": "Bills", "tapeOutcome": "Bills"},
     ]
 
     assert nba["eventSlug"] == "nba-lal-bos-2026-12-20"
@@ -187,7 +187,7 @@ def test_gamma_cache_sets_winner_only_when_closed_and_binary(tmp_path: Path) -> 
                         "slug": "nfl-chi-buf-2026-12-20",
                         "question": "Bears vs. Bills (Gamma)",
                         "clobTokenIds": json.dumps([TOK_1B, TOK_1A]),
-                        "outcomes": json.dumps(["Bills", "Bears"]),
+                        "outcomes": json.dumps(["Buffalo", "Chicago"]),
                         "gameStartTime": "2026-12-20 01:20:00+00",
                         "closed": True,
                         "closedTime": "2026-12-20T04:10:00Z",
@@ -219,14 +219,55 @@ def test_gamma_cache_sets_winner_only_when_closed_and_binary(tmp_path: Path) -> 
     assert nfl["closed"] is True
     assert nfl["winnerTokenId"] == TOK_1B  # Gamma order puts Bills first with price 1
     assert nfl["tokens"] == [
-        {"tokenId": TOK_1B, "outcome": "Bills"},
-        {"tokenId": TOK_1A, "outcome": "Bears"},
+        {"tokenId": TOK_1B, "outcome": "Bills", "tapeOutcome": "Bills"},
+        {"tokenId": TOK_1A, "outcome": "Bears", "tapeOutcome": "Bears"},
     ]
 
     # closed=False with prices ["1","0"] must keep winnerTokenId null.
     nba = by_cond[COND_2]
     assert nba["closed"] is False
     assert nba["winnerTokenId"] is None
+    assert nba["endedAtMs"] is None
+
+
+def test_info_winner_non_binary_gamma_incompatible_tokens_and_tick_ceil(tmp_path: Path) -> None:
+    root = tmp_path / "env" / "boot-b"
+    info_closed = {
+        "market_slug": "nfl-a-b-2026-12-20",
+        "question": "A vs B",
+        "end_date_iso": "2026-12-20T00:00:00Z",
+        "closed": True,
+        "tokens": [
+            {"token_id": TOK_1A, "outcome": "A", "winner": True},
+            {"token_id": TOK_1B, "outcome": "B", "winner": False},
+        ],
+    }
+    _write_binary_option(root, COND_1, TOK_1A, "A", [(BASE_MS * NS + 1, "0.01", "0", info_closed)])
+    _write_binary_option(root, COND_1, TOK_1B, "B", [(BASE_MS * NS + 1, "0.01", "0", info_closed)])
+    # Incompatible Gamma tokens and non-binary prices must fall back cleanly; no feed_markers -> filename timestamps.
+    gamma_path = tmp_path / "gamma.json"
+    gamma_path.write_text(
+        json.dumps(
+            {
+                COND_1: {
+                    "market": {
+                        "conditionId": COND_1,
+                        "clobTokenIds": json.dumps(["999", "888"]),
+                        "outcomes": json.dumps(["X", "Y"]),
+                        "closed": True,
+                        "outcomePrices": json.dumps(["0.5", "0.5"]),
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    meta = meta_mod.extract_meta(str(root), gamma_cache_path=gamma_path)
+    mkt = meta["markets"][0]
+    assert mkt["winnerTokenId"] == TOK_1A
+    assert mkt["endedAtMs"] is None  # end_date_iso must not populate endedAtMs
+    assert mkt["tickChanges"] == [{"atMs": BASE_MS + 1, "tickSize": 0.01}]  # ceiled +1ns -> +1ms
+    assert meta["startMs"] is not None and meta["endMs"] is not None
 
 
 def test_cli_writes_out_file(tmp_path: Path) -> None:

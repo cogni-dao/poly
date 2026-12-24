@@ -155,10 +155,10 @@ class _LocalFs:
             return []
         return [os.path.join(path, name) for name in sorted(os.listdir(path))]
 
-    def glob(self, pattern: str) -> list[str]:
+    def glob(self, root_dir: str, rel_pattern: str) -> list[str]:
         import glob as glob_mod
 
-        return sorted(glob_mod.glob(pattern))
+        return sorted(glob_mod.glob(f"{glob_mod.escape(root_dir)}/{rel_pattern}"))
 
 
 def _fs_for(uri: str, storage_options: Optional[dict[str, Any]] = None) -> tuple[str, Any, str]:
@@ -263,7 +263,13 @@ def _winner_from_info(info: dict[str, Any], token_ids: list[str]) -> Optional[st
         return None
     winners = [str(t.get("token_id")) for t in tape_tokens if isinstance(t, dict) and t.get("winner") is True]
     losers = [str(t.get("token_id")) for t in tape_tokens if isinstance(t, dict) and t.get("winner") is False]
-    if len(winners) == 1 and len(losers) == 1 and winners[0] in token_ids and losers[0] in token_ids:
+    if (
+        len(winners) == 1
+        and len(losers) == 1
+        and winners[0] != losers[0]
+        and winners[0] in token_ids
+        and losers[0] in token_ids
+    ):
         return winners[0]
     return None
 
@@ -288,30 +294,38 @@ def extract_meta(
         marker_ends: list[int] = []
         seen_ns: list[int] = []
 
-        for mpath in fs.glob(f"{root_path}/tables/feed_markers/*.parquet"):
-            for row in _read_parquet_projected(fs, mpath, _MARKER_COLUMNS):
-                ts = row.get("ts_ns")
-                if isinstance(ts, int) and ts > 0:
-                    seen_ns.append(ts)
-                    kind = row.get("kind")
-                    if kind == "boot_start":
-                        marker_starts.append(ts)
-                    elif kind == "boot_end":
-                        marker_ends.append(ts)
-                if row.get("kind") == "subscribe" and row.get("condition_id") and row.get("token_id"):
-                    cond = str(row["condition_id"])
-                    tok = str(row["token_id"])
-                    key = cond.lower()
-                    seen_tokens_by_cond[key].add(tok)
-                    pair = (cond, tok)
-                    if pair not in sub_order_by_cond[key]:
-                        sub_order_by_cond[key].append(pair)
+        def _glob(p: str, rel: str) -> list[str]:
+            if isinstance(fs, _LocalFs):
+                return fs.glob(p, rel)
+            return sorted(fs.glob(f"{p}/{rel}"))
+
+        marker_rows: list[dict[str, Any]] = []
+        for mpath in _glob(root_path, "tables/feed_markers/*.parquet"):
+            marker_rows.extend(_read_parquet_projected(fs, mpath, _MARKER_COLUMNS))
+        marker_rows.sort(key=lambda r: (r.get("ts_ns") or 0, r.get("seq") or 0))
+        for row in marker_rows:
+            ts = row.get("ts_ns")
+            if isinstance(ts, int) and ts > 0:
+                seen_ns.append(ts)
+                kind = row.get("kind")
+                if kind == "boot_start":
+                    marker_starts.append(ts)
+                elif kind == "boot_end":
+                    marker_ends.append(ts)
+            if row.get("kind") == "subscribe" and row.get("condition_id") and row.get("token_id"):
+                cond = str(row["condition_id"])
+                tok = str(row["token_id"])
+                key = cond.lower()
+                seen_tokens_by_cond[key].add(tok)
+                pair = (cond, tok)
+                if pair not in sub_order_by_cond[key]:
+                    sub_order_by_cond[key].append(pair)
 
         # Parse start/end timestamps from filenames only; never open deltas/trade Parquet files.
-        for fpath in fs.glob(f"{root_path}/data/*/*/*.parquet"):
+        for fpath in _glob(root_path, "data/*/*/*.parquet"):
             seen_ns.extend(_name_timestamps_ns(os.path.basename(fpath)))
 
-        for opath in fs.glob(f"{root_path}/data/binary_option/*/*.parquet"):
+        for opath in _glob(root_path, "data/binary_option/*/*.parquet"):
             for row in _read_parquet_projected(fs, opath, _OPT_COLUMNS):
                 iid = row.get("id")
                 if not iid:
@@ -384,7 +398,10 @@ def extract_meta(
             gt = _parse_list(g.get("clobTokenIds"))
             go = _parse_list(g.get("outcomes"))
             if len(gt) == 2 and len(go) == 2 and (not seen_toks or seen_toks <= set(gt)):
-                tokens_list = [{"tokenId": gt[0], "outcome": go[0]}, {"tokenId": gt[1], "outcome": go[1]}]
+                tokens_list = [
+                    {"tokenId": gt[0], "outcome": outcome_by_tok.get(gt[0]) or go[0]},
+                    {"tokenId": gt[1], "outcome": outcome_by_tok.get(gt[1]) or go[1]},
+                ]
                 market_slug = str(g.get("slug") or market_slug)
             else:
                 g = None
@@ -398,6 +415,15 @@ def extract_meta(
                     continue
                 tokens_list = [{"tokenId": t, "outcome": outcome_by_tok.get(t, "")} for t in sorted_toks]
 
+        # Preserve exact tape BinaryOption.outcome so catalog_market_source `_leg()` matches even when Gamma rewords outcomes.
+        tokens_list = [
+            {
+                **tok,
+                **({"tapeOutcome": outcome_by_tok[tok["tokenId"]]} if tok["tokenId"] in outcome_by_tok else {}),
+            }
+            for tok in tokens_list
+        ]
+
         token_ids = [t["tokenId"] for t in tokens_list]
         events = (g or {}).get("events") if isinstance((g or {}).get("events"), list) else []
         event = events[0] if events and isinstance(events[0], dict) else None
@@ -407,7 +433,7 @@ def extract_meta(
             else _fallback_event_slug(market_slug or cond_id)
         )
 
-        # Avoid lookahead: `tickSize` is the earliest observed tick; `tickChanges` records timeline.
+        # Avoid lookahead: `tickSize` is the earliest observed tick; `tickChanges` ceils `ts_ns` -> ms so flips never apply early.
         tick_changes: list[dict[str, Any]] = []
         last_tick: Optional[float] = None
         for o in opts:
@@ -415,7 +441,7 @@ def extract_meta(
             if t_val is None or t_val <= 0:
                 continue
             if last_tick is None or abs(t_val - last_tick) > 1e-12:
-                tick_changes.append({"atMs": o["ts_ns"] // 1_000_000, "tickSize": t_val})
+                tick_changes.append({"atMs": (o["ts_ns"] + 999_999) // 1_000_000, "tickSize": t_val})
                 last_tick = t_val
         initial_tick = tick_changes[0]["tickSize"] if tick_changes else (_to_float(info.get("minimum_tick_size")) or 0.01)
 

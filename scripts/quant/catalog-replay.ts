@@ -43,11 +43,16 @@ import {
 } from "./catalog-replay-lib";
 import {
 	mean,
-	NEUTRAL_FACTS,
 	pairedDifference,
 	pairingLine,
 	parseConfigSpec,
 } from "./planner-replay-lib";
+
+const CATALOG_NEUTRAL_FACTS = Object.freeze([
+	"account.foreignExposure = [] (no other algorithm in the replay)",
+	"game.requiresLivePeriod / openingLive left unset; period = null and no score is known",
+	"metadata.minOrderUsdc comes from tape info (else null, planner floor $1); feeRateBps comes from BinaryOption.maker_fee * 10_000",
+]);
 
 interface Args {
 	sidecarUrl: string | null;
@@ -239,7 +244,7 @@ function printArm(arm: CatalogArmResult): void {
 		);
 	}
 	console.log(
-		`\nsummary ${arm.spec}: fills ${r.fills.length}; markout 60s mean ${mean(m60).toFixed(2)} c/sh (n ${m60.length}); 300s mean ${mean(m300).toFixed(2)} c/sh (n ${m300.length}); markets with fills ${r.markets.filter((m) => m.fills > 0).length}; settled ${settled.length} net ${settledPriced.reduce((a, m) => a + m.netUsdc, 0).toFixed(2)} USDC; unsettled ${r.markets.length - settled.length} (mark, not a result)`,
+		`\nsummary ${arm.spec}: fills ${r.fills.length}; markout 60s mean ${m60.length > 0 ? mean(m60).toFixed(2) : "n/a"} c/sh (n ${m60.length}); 300s mean ${m300.length > 0 ? mean(m300).toFixed(2) : "n/a"} c/sh (n ${m300.length}); markets with fills ${r.markets.filter((m) => m.fills > 0).length}; settled ${settled.length} net ${settledPriced.reduce((a, m) => a + m.netUsdc, 0).toFixed(2)} USDC; unsettled ${r.markets.length - settled.length} (mark, not a result)`,
 	);
 	console.log(pairingLine("", arm.spec, r.markets));
 	console.log(pairingLine("-settled", arm.spec, settled));
@@ -256,8 +261,15 @@ async function main(): Promise<void> {
 	if (args.sidecarUrl !== null && args.meta === null) {
 		throw new Error("--meta <file> is required when using --sidecar-url");
 	}
-	if (!(args.cycleMs > 0) || !Number.isFinite(args.cycleMs)) {
-		throw new Error("--cycle-ms must be a positive number");
+	if (args.meta !== null && args.gammaCache !== null) {
+		throw new Error("--gamma-cache cannot be combined with --meta");
+	}
+	if (
+		!Number.isFinite(args.cycleMs) ||
+		!Number.isInteger(args.cycleMs) ||
+		args.cycleMs < 1
+	) {
+		throw new Error("--cycle-ms must be a positive integer >= 1");
 	}
 	if (
 		!(args.startingBalanceUsdc > 0) ||
@@ -297,15 +309,21 @@ async function main(): Promise<void> {
 	}
 
 	let child: ChildProcess | null = null;
+	let childError: Error | null = null;
 	let sidecarUrl = args.sidecarUrl ?? "";
-	const onSignal = (): void => {
+	let shuttingDown = false;
+	const onSignal = (sig: NodeJS.Signals): void => {
+		if (shuttingDown) return;
+		shuttingDown = true;
+		const code = sig === "SIGINT" ? 130 : 143;
 		if (child) {
-			child.kill("SIGTERM");
+			void stopChild(child).finally(() => process.exit(code));
+		} else {
+			process.exit(code);
 		}
-		process.exit(130);
 	};
-	process.once("SIGINT", onSignal);
-	process.once("SIGTERM", onSignal);
+	process.on("SIGINT", onSignal);
+	process.on("SIGTERM", onSignal);
 
 	try {
 		if (args.roots !== null) {
@@ -331,16 +349,34 @@ async function main(): Promise<void> {
 						...process.env,
 						PAPER_FEED: "catalog",
 						PAPER_CATALOG_ROOTS: args.roots,
+						PAPER_CATALOG_STORAGE_OPTIONS: "",
 						PAPER_RECORD_URI: "",
 					},
 					stdio: ["ignore", "ignore", "pipe"],
 				},
 			);
+			child.once("error", (err) => {
+				childError = err;
+			});
 			child.stderr?.on("data", (buf: Buffer) => {
 				stderrChunks.push(buf.toString("utf8"));
 				if (stderrChunks.length > 40) stderrChunks.shift();
 			});
-			await waitForReady(sidecarUrl, child, () => stderrChunks.join(""));
+			await waitForReady(sidecarUrl, child, () => {
+				if (childError) return childError.message;
+				return stderrChunks.join("");
+			});
+		}
+
+		let queueMode = "unknown";
+		try {
+			const vRes = await fetch(`${sidecarUrl.replace(/\/+$/, "")}/version`);
+			if (vRes.ok) {
+				const v = (await vRes.json()) as { queueMode?: string };
+				if (typeof v.queueMode === "string") queueMode = v.queueMode;
+			}
+		} catch {
+			// Leave queueMode as unknown if /version is unreachable.
 		}
 
 		const client = createHttpCatalogReplayClient(sidecarUrl, {
@@ -364,11 +400,11 @@ async function main(): Promise<void> {
 			`planner digest (committed constant, not recomputed) ${MARKET_MAKER_PLANNER_DIGEST}`,
 		);
 		console.log(
-			`driver: NautilusTrader AccountEngine over PAPER_FEED=catalog; single forward pass (${report.arms.length} arm(s)); cycle ${args.cycleMs} ms; starting balance ${args.startingBalanceUsdc} USDC; fill timestamps attributed to polling cycle`,
+			`driver: NautilusTrader AccountEngine over PAPER_FEED=catalog (queueMode=${queueMode}); single forward pass (${report.arms.length} arm(s)); cycle ${args.cycleMs} ms; starting balance ${args.startingBalanceUsdc} USDC; fill timestamps attributed to polling cycle`,
 		);
-		console.log(`neutral facts: ${NEUTRAL_FACTS.join("; ")}`);
+		console.log(`neutral facts: ${CATALOG_NEUTRAL_FACTS.join("; ")}`);
 		console.log(
-			`catalog health: bootChanges ${report.health.bootChanges}, tapeGaps ${report.health.tapeGaps}, readErrors ${report.health.readErrors}, instrumentUpdates ${report.health.instrumentUpdates}, bookResets ${report.health.bookResets}, stateLostEvents ${report.health.stateLostEvents}, accountFaults ${report.health.accountFaults}, placeRefused ${report.health.placeRefused} ${JSON.stringify(report.health.placeRefusedByReason)}`,
+			`catalog health: bootChanges ${report.health.bootChanges}, tapeGaps ${report.health.tapeGaps}, feedGapUnknownEvents ${report.health.feedGapUnknownEvents}, readErrors ${report.health.readErrors}, instrumentUpdates ${report.health.instrumentUpdates}, bookResets ${report.health.bookResets}, stateLostEvents ${report.health.stateLostEvents}, accountFaults ${report.health.accountFaults}, placeRefused ${report.health.placeRefused} ${JSON.stringify(report.health.placeRefusedByReason)}`,
 		);
 
 		for (const arm of report.arms) printArm(arm);
