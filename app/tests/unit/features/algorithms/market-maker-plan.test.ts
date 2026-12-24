@@ -1893,41 +1893,249 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		]);
 	});
 
-	it("treats Polymarket fill dust at the cap as at the cap: 4.999999 of 5 and 9.999999 of 10 place no extra heavy-leg order (bug.5318)", () => {
+	it("enforces hard inventoryCapShares bound (unmatched + size > cap + CAP_DUST_SHARES) while tolerating fill dust (bug.5318, bug.5325)", () => {
 		const heldA = (shares: number, cap: number) =>
 			plan(
 				input({
 					account: {
-						holdings: [{ tokenId: A, shares, costUsdc: shares * 0.47 }],
+						holdings:
+							shares > 0
+								? [{ tokenId: A, shares, costUsdc: shares * 0.47 }]
+								: [],
 						foreignExposure: [],
 						observedAtMs: NOW - 1_000,
 					},
 				}),
 				{ ...V1, inventoryCapShares: cap },
 			);
+		// Hard bound withholds the heavy leg whenever filling one full 5-sh order exceeds cap + 1e-4.
 		for (const [shares, cap] of [
+			[3.7, 5], // bug.5325: 3.70 sh partial fill + 5.0 sh order -> 8.70 > 5
+			[4.99, 5],
 			[4.999999, 5],
-			[9.999999, 10],
 			[5, 5],
+			[5.01, 10],
+			[9, 10],
+			[9.99, 10],
+			[9.999999, 10],
 			[10, 10],
 		] as const) {
 			const atCap = heldA(shares, cap);
 			expect(atCap.reason, `${shares} of ${cap}`).toBe("inventory_cap");
 			expect(atCap.quotes.map((quote) => quote.tokenId)).toEqual([B]);
 		}
-		// A real gap under the cap still quotes both legs.
+		// Flat market, exact room for one order, and 1e-6 fill dust past (cap - size) still quote both legs.
 		for (const [shares, cap] of [
-			[4.99, 5],
-			[9.99, 10],
+			[0, 5],
+			[0.000001, 5],
+			[4.999999, 10],
+			[5, 10],
+			[5.000001, 10],
 		] as const) {
 			const underCap = heldA(shares, cap);
 			expect(underCap.reason, `${shares} of ${cap}`).toBe("quoted");
 			expect(underCap.quotes.map((quote) => quote.tokenId)).toEqual([A, B]);
 		}
+		// Low-price minOrderUsdc floor raises order size above config.sizeShares (8-9 sh vs 5 sh):
+		// heavy leg uses the raised order size, then the hedge leg quotes at its own floor (5 sh).
+		const lowPriceTokens = [
+			token(A, "Underdog", 0.13, 0.15),
+			token(B, "Favorite", 0.85, 0.87),
+		];
+		const floorWithheld = plan(
+			input({
+				tokens: lowPriceTokens,
+				account: {
+					holdings: [{ tokenId: A, shares: 3, costUsdc: 0.39 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V1, cancelP95Ms: 1_500, inventoryCapShares: 10 },
+		);
+		expect(floorWithheld.reason).toBe("inventory_cap");
+		expect(
+			floorWithheld.quotes.map((quote) => [quote.tokenId, quote.shares]),
+		).toEqual([[B, 5]]);
+		const floorFits = plan(
+			input({
+				tokens: lowPriceTokens,
+				account: {
+					holdings: [{ tokenId: A, shares: 2, costUsdc: 0.26 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V1, cancelP95Ms: 1_500, inventoryCapShares: 10 },
+		);
+		expect(floorFits.reason).toBe("quoted");
+		expect(
+			floorFits.quotes.map((quote) => [quote.tokenId, quote.shares]),
+		).toEqual([
+			[A, 8],
+			[B, 8],
+		]);
+
+		// Hedge cap raising the common order size settles before pair_too_dear and lean_floor.
+		const hedgeCapWithholdsHeavy = plan(
+			input({
+				tokens: [
+					token(A, "Underdog", 0.01, 0.03),
+					token(B, "Favorite", 0.97, 0.99),
+				],
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 4.45 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{
+				...V1,
+				cancelP95Ms: 1_500,
+				pairSum: 0.99,
+				inventoryCapShares: 10,
+				maxHedgePairSum: 1,
+			},
+		);
+		expect(hedgeCapWithholdsHeavy).toMatchObject({
+			status: "ready",
+			reason: "inventory_cap",
+			detail: "unmatched_shares",
+		});
+		expect(
+			hedgeCapWithholdsHeavy.quotes.map((q) => [
+				q.tokenId,
+				q.limitPrice,
+				q.shares,
+			]),
+		).toEqual([[B, 0.11, 10]]);
+
+		const hedgeCapBeatsLeanFloor = plan(
+			input({
+				tokens: [
+					token(A, "Underdog", 0.02, 0.04),
+					token(B, "Favorite", 0.96, 0.98),
+				],
+				account: {
+					holdings: [{ tokenId: A, shares: 2, costUsdc: 1.78 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{
+				...V1,
+				cancelP95Ms: 1_500,
+				pairSum: 0.99,
+				inventoryCapShares: 10,
+				maxHedgePairSum: 1,
+				skewSharesPerTick: 1,
+			},
+		);
+		expect(hedgeCapBeatsLeanFloor).toMatchObject({
+			status: "ready",
+			reason: "inventory_cap",
+			detail: "unmatched_shares",
+		});
+		expect(
+			hedgeCapBeatsLeanFloor.quotes.map((q) => [
+				q.tokenId,
+				q.limitPrice,
+				q.shares,
+			]),
+		).toEqual([[B, 0.11, 10]]);
+
+		// When pairSumTicks - heavyBid inflates the light-leg floor past cap - unmatched,
+		// withholding releases pairSumTicks - heavyBid so the hedge stays monotone.
+		const monotoneTokens = [
+			token(A, "Favorite", 0.89, 0.91),
+			token(B, "Underdog", 0.09, 0.11),
+		];
+		const atSix = plan(
+			input({
+				tokens: monotoneTokens,
+				account: {
+					holdings: [{ tokenId: A, shares: 6, costUsdc: 5.34 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{
+				...V1,
+				cancelP95Ms: 1_500,
+				pairSum: 0.96,
+				inventoryCapShares: 18,
+			},
+		);
+		const atSixOhOne = plan(
+			input({
+				tokens: monotoneTokens,
+				account: {
+					holdings: [{ tokenId: A, shares: 6.01, costUsdc: 5.3489 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{
+				...V1,
+				cancelP95Ms: 1_500,
+				pairSum: 0.96,
+				inventoryCapShares: 18,
+			},
+		);
+		expect(atSix.reason).toBe("inventory_cap");
+		expect(atSix.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares])).toEqual(
+			[[B, 0.09, 12]],
+		);
+		expect(
+			atSixOhOne.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
+		).toEqual([[B, 0.09, 12]]);
+
+		const noFalseBelowFloor = plan(
+			input({
+				tokens: [
+					token(A, "Favorite", 0.87, 0.89),
+					token(B, "Underdog", 0.11, 0.13),
+				],
+				account: {
+					holdings: [{ tokenId: A, shares: 6, costUsdc: 5.22 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{
+				...V1,
+				cancelP95Ms: 1_500,
+				pairSum: 0.9,
+				inventoryCapShares: 24,
+			},
+		);
+		expect(noFalseBelowFloor).toMatchObject({
+			status: "ready",
+			reason: "inventory_cap",
+			detail: "unmatched_shares",
+		});
+		expect(
+			noFalseBelowFloor.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
+		).toEqual([[B, 0.11, 10]]);
 	});
 
-	it("enforces strict v1 inventoryCap (>= cap without 2*size inflation), refuses below_floor above cap, and refuses would_cross instead of clamping to ask-1", () => {
-		// size=5, inventoryCapShares=10 -> effective cap = 10 (no 2*commonSize inflation).
+	it("enforces strict v1 inventoryCap (unmatched + size > cap without 2*size inflation), refuses below_floor above cap, and refuses would_cross instead of clamping to ask-1", () => {
+		// size=5, inventoryCapShares=10 -> effective cap = 10 (no 2*commonSize inflation); 5 + 5 fits.
+		const atFive = plan(
+			input({
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 2.35 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+			}),
+			{ ...V1, inventoryCapShares: 10 },
+		);
+		expect(atFive.reason).toBe("quoted");
+		expect(atFive.diagnostics.inventoryCapShares).toBe(10);
+		expect(atFive.quotes.map((quote) => quote.tokenId)).toEqual([A, B]);
+
+		// Hard bound: at unmatched=9 vs cap=10, stop quoting A so a 5-share fill cannot reach 14.
 		const atNine = plan(
 			input({
 				account: {
@@ -1938,11 +2146,11 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 			}),
 			{ ...V1, inventoryCapShares: 10 },
 		);
-		expect(atNine.reason).toBe("quoted");
+		expect(atNine.reason).toBe("inventory_cap");
 		expect(atNine.diagnostics.inventoryCapShares).toBe(10);
-		expect(atNine.quotes.map((quote) => quote.tokenId)).toEqual([A, B]);
+		expect(atNine.quotes.map((quote) => quote.tokenId)).toEqual([B]);
 
-		// Strict >= cap: at unmatched=10 vs cap=10, stop quoting A so we never add a 3rd 5-share lot -> 15.
+		// At unmatched=10 vs cap=10, stop quoting A so we never add a 3rd 5-share lot -> 15.
 		const atTen = plan(
 			input({
 				account: {
@@ -1974,6 +2182,7 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		});
 
 		// Light leg skew cap keeps B passive at floor(fair - tickSize) when ask sits at fair.
+		// Hold 5 (5 + 5 = 10 fits cap) so both legs stay active and skew = 1 tick.
 		const tightPassiveAsk = plan(
 			input({
 				tokens: [
@@ -1981,7 +2190,7 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 					token(B, "Celtics", 0.58, 0.59), // rawFairB = 0.59, h=1c -> 0.58; skew cap keeps <= 0.58 < ask 0.59
 				],
 				account: {
-					holdings: [{ tokenId: A, shares: 8, costUsdc: 3.2 }],
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 2 }],
 					foreignExposure: [],
 					observedAtMs: NOW - 1_000,
 				},
@@ -1990,7 +2199,7 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 		);
 		expect(tightPassiveAsk.reason).toBe("quoted");
 		expect(prices(tightPassiveAsk)).toEqual([
-			[A, 0.38],
+			[A, 0.39],
 			[B, 0.58],
 		]);
 
