@@ -891,10 +891,11 @@ export function legBidTicks(
  * spread is tight, else complement of B's mid; both legs sit the same
  * `halfSpreadTicks` below their respective exact mid, floored to the tick and
  * clamped to each leg's live best bid (`top.bid`):
- *   halfSpreadTicks = max(1, ((1 - pairSum) / 2) * scale, (minHalfSpreadCents / 100) * scale).
+ *   halfSpreadTicks = max(0.5, ((1 - pairSum) / 2) * scale, (minHalfSpreadCents / 100) * scale).
  * Eliminates the `v0` `legBidTicks` 0.1c / 1.9c asymmetry on `scale=1000` markets
- * while preserving `bidA + bidB <= pairSum * scale` for `pairSum <= 1` and
- * `SAME_RULE_NO_CHURN` (since `staleOwnedBids` calls `v2LegBidTicks` directly).
+ * and unlocks RN1 `at_bb` quoting on `1c` books (`pairSum: 0.99`) while preserving
+ * `bidA + bidB <= pairSum * scale` for `pairSum <= 1` and `SAME_RULE_NO_CHURN`
+ * (since `staleOwnedBids` calls `pricePairBids`, which wraps `v2LegBidTicks`).
  */
 export function v2LegBidTicks(
 	topA: TickTop,
@@ -922,7 +923,7 @@ export function v2LegBidTicks(
 	}
 	const midBTicks = scale - midATicks;
 	const halfSpreadTicks = Math.max(
-		1,
+		0.5,
 		((1 - config.pairSum) / 2) * scale,
 		config.minHalfSpreadCents !== undefined
 			? (config.minHalfSpreadCents / 100) * scale
@@ -1505,10 +1506,12 @@ type PairPricingResult = {
 };
 
 /**
- * Stripped RN1-core pricing (`engineVersion: "v2"`, task.1791071262, bug.5337):
- * symmetric `v2LegBidTicks` floor quote (with optional `minHalfSpreadCents`,
- * zero smoothed fair, latency offset, or skew), hard `sideExceedsInventoryCap`
- * withholding, and optional `maxHedgePairSum` (+ FIFO `hedgeCapBasis: "unmatched"`).
+ * Stripped RN1-core pricing (`engineVersion: "v2"`, task.1791071262, bug.5337,
+ * task.1791071297): symmetric `v2LegBidTicks` floor quote (with optional
+ * `minHalfSpreadCents`, zero smoothed fair, latency offset, or skew),
+ * inventory-aware light-leg hedge step-up up to `top.bid` / `hedgeCapTicks`
+ * (only when `hedgeCapTicks !== null && !hedgeLotsUnknown`), and 2-pass hard
+ * `sideExceedsInventoryCap` withholding (`BOUNDED_LOSS_FIRST`, bug.5325).
  */
 function pricePairBidsV2(
 	tokens: readonly [
@@ -1546,13 +1549,27 @@ function pricePairBidsV2(
 		scale,
 		config,
 	);
-	const bidTicks: [number, number] = [legs.bidTicks[0], legs.bidTicks[1]];
-	const hedgeCapBound = applyHedgeCapToTicks(
-		bidTicks,
-		heavyIdx,
-		hedgeCapTicks,
-		config.hedgeCapBasis,
-	);
+	const priceFor = (
+		withheld: boolean,
+	): { bidTicks: [number, number]; hedgeCapBound: boolean } => {
+		const bidTicks: [number, number] = [legs.bidTicks[0], legs.bidTicks[1]];
+		if (heavyIdx !== null && hedgeCapTicks !== null && !hedgeLotsUnknown) {
+			const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
+			const lightTopBid = lightIdx === 0 ? topA.bid : topB.bid;
+			const pairSumTicks = Math.floor(config.pairSum * scale + TICK_EPS);
+			const desiredLight = withheld
+				? lightTopBid
+				: Math.min(lightTopBid, pairSumTicks - bidTicks[heavyIdx]);
+			bidTicks[lightIdx] = Math.max(bidTicks[lightIdx], desiredLight);
+		}
+		const hedgeCapBound = applyHedgeCapToTicks(
+			bidTicks,
+			heavyIdx,
+			hedgeCapTicks,
+			config.hedgeCapBasis,
+		);
+		return { bidTicks, hedgeCapBound };
+	};
 	let heavyWithheld =
 		heavyIdx !== null &&
 		sideExceedsInventoryCap(
@@ -1560,12 +1577,13 @@ function pricePairBidsV2(
 			Math.ceil(baseSizeShares - EPS),
 			capDenom,
 		);
+	let settled = priceFor(heavyWithheld);
 	if (heavyIdx !== null && !heavyWithheld) {
 		const orderSizeWithBoth = commonOrderSizeFor(
 			baseSizeShares,
 			[
-				{ meta: tokens[0].metadata, bidTicks: bidTicks[0] },
-				{ meta: tokens[1].metadata, bidTicks: bidTicks[1] },
+				{ meta: tokens[0].metadata, bidTicks: settled.bidTicks[0] },
+				{ meta: tokens[1].metadata, bidTicks: settled.bidTicks[1] },
 			],
 			scale,
 		);
@@ -1577,8 +1595,10 @@ function pricePairBidsV2(
 			)
 		) {
 			heavyWithheld = true;
+			settled = priceFor(true);
 		}
 	}
+	const { bidTicks, hedgeCapBound } = settled;
 	const heavyWithheldIdx: 0 | 1 | null = heavyWithheld ? heavyIdx : null;
 	const bothActive = heavyWithheldIdx === null;
 	return {
@@ -1601,7 +1621,7 @@ function pricePairBidsV2(
 }
 
 /**
- * Pure leg bid pricing shared by `planTwoSidedQuotes` and `v0`/`v2` `staleOwnedBids`.
+ * Pure leg bid pricing shared by `planTwoSidedQuotes` and `v2` `staleOwnedBids`.
  * - `"v0"` (default): `legBidTicks` + optional `realizedLegCap`.
  * - `"v1"`: 5 s median fair, latency offset `h` (floored by `minHalfSpreadCents`),
  *   linear skew (`round(2*n/cap)`, or `round(n/skewSharesPerTick)` when set),
