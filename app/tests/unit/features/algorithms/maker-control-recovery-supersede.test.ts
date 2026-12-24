@@ -324,13 +324,17 @@ describe("bug.5307: a pinned account is visible in logs", () => {
 			const first = phasesOf(h.emit, "lane_reenable_blocked");
 			expect(first.length).toBeGreaterThanOrEqual(1);
 			expect(first.length).toBeLessThanOrEqual(2);
-			for (const line of first)
+			for (const line of first) {
 				expect(line).toMatchObject({
 					billing_account_id: "acct",
 					revision: 3,
 					busy: true,
+					busyPhase: "stopping",
 					admitted: false,
 				});
+				expect(typeof line.busyMs).toBe("number");
+				expect(line.busyMs as number).toBeGreaterThanOrEqual(0);
+			}
 			// Unchanged, it repeats at most once a minute.
 			await vi.advanceTimersByTimeAsync(90_000);
 			const later = phasesOf(h.emit, "lane_reenable_blocked");
@@ -375,6 +379,33 @@ describe("bug.5307: a pinned account is visible in logs", () => {
 			expect(h.slateWrites.length).toBeGreaterThan(before);
 			for (const w of h.slateWrites.slice(before))
 				expect(w).not.toHaveProperty("reenableBlocked");
+		} finally {
+			await h.runtime.stop();
+		}
+	});
+
+	it("lane_reenable_blocked reports busyPhase=starting and dedups changing busyMs within 60s", async () => {
+		vi.useFakeTimers();
+		const h = await harness({ row: { desiredEnabled: true, revision: 1 } });
+		try {
+			h.boot.mockImplementation(() => NEVER as Promise<() => Promise<void>>);
+			await vi.advanceTimersByTimeAsync(15_000);
+			expect(h.boot).toHaveBeenCalledTimes(1);
+			const first = phasesOf(h.emit, "lane_reenable_blocked");
+			expect(first).toHaveLength(1);
+			expect(first[0]).toMatchObject({
+				billing_account_id: "acct",
+				revision: 1,
+				busy: true,
+				busyPhase: "starting",
+				inflight: 0,
+				sweeping: false,
+			});
+			expect(typeof first[0]?.busyMs).toBe("number");
+			expect(first[0]?.busyMs as number).toBeGreaterThanOrEqual(0);
+			// Elapsed busyMs changes every poll but must not bust the 60s dedup window.
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(phasesOf(h.emit, "lane_reenable_blocked")).toHaveLength(1);
 		} finally {
 			await h.runtime.stop();
 		}
