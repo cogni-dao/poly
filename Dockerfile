@@ -35,17 +35,21 @@ RUN ARCH=$(node -p "process.arch === 'x64' ? 'x64' : 'arm64'") && \
     cp -rL "node_modules/.pnpm/@openai+codex@0.116.0-linux-${ARCH}/node_modules/@openai/codex" \
            "/tmp/codex-native/@openai/codex-linux-${ARCH}"
 
-# 3. Copy full source (filtered by .dockerignore)
+# 3. Build workspace packages in an exact-input layer ahead of app source so
+#    app-only edits reuse compiled package output (poly-ci-critical-path).
+#    Any change under packages/, graphs/, tsconfig*.json, or manifests invalidates it.
+ENV NEXT_TELEMETRY_DISABLED=1 \
+    NODE_ENV=production
+COPY tsconfig.base.json tsconfig.json ./
+COPY packages ./packages
+COPY graphs ./graphs
+RUN pnpm build:packages
+
+# 4. Copy full source (filtered by .dockerignore)
 COPY . .
 
 ARG APP_ENV=production
-
-ENV NEXT_TELEMETRY_DISABLED=1 \
-    NODE_ENV=production \
-    APP_ENV=${APP_ENV}
-
-# Build workspace packages whose exports point at dist/.
-RUN pnpm build:packages
+ENV APP_ENV=${APP_ENV}
 
 # Build-time placeholder for AUTH_SECRET (required by env validation during Next.js page collection)
 # Not a real secret; runtime containers must provide real AUTH_SECRET via deployment env
@@ -85,6 +89,13 @@ ENV PORT=3200
 ENV HOSTNAME=0.0.0.0
 ENV LOG_FORMAT=json
 
+# Codex CLI for BYO-AI ChatGPT execution.
+# Standalone output tracing can't detect spawned binaries.
+# Install globally ahead of app COPY layers so app-only edits reuse this layer.
+ENV PNPM_HOME="/usr/local/share/pnpm"
+ENV PATH="$PNPM_HOME:$PATH"
+RUN corepack enable && corepack prepare pnpm@9.12.2 --activate && pnpm add -g @openai/codex@0.116.0 @openai/codex-sdk@0.116.0
+
 LABEL org.opencontainers.image.title="cogni-node-template"
 
 # Copy standalone bundle (includes production dependencies)
@@ -117,13 +128,6 @@ COPY --from=builder --chown=nextjs:nodejs /app/node_modules/@cogni-dao/knowledge
 COPY --from=builder --chown=nextjs:nodejs /app/node_modules/@cogni-dao/knowledge-store/package.json /app/node_modules/@cogni-dao/knowledge-store/package.json
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/db/migrate-doltgres.mjs /app/app/migrate-doltgres.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/db/verify-doltgres-schema.mjs /app/app/verify-doltgres-schema.mjs
-
-# Codex CLI for BYO-AI ChatGPT execution.
-# Standalone output tracing can't detect spawned binaries.
-# Install globally so pnpm resolves platform-specific optional deps (@openai/codex-linux-x64).
-ENV PNPM_HOME="/usr/local/share/pnpm"
-ENV PATH="$PNPM_HOME:$PATH"
-RUN corepack enable && corepack prepare pnpm@9.12.2 --activate && pnpm add -g @openai/codex@0.116.0 @openai/codex-sdk@0.116.0
 
 # The global install has broken symlinks (pnpm v10 CAS). This COPY places the real
 # platform binary where the SDK's createRequire chain finds it. See bug.0224.

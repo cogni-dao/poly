@@ -179,13 +179,22 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
       const cleared = await adapter.patch({ id, expectedRevision: foreign.revision, reason: "test change", set: { scores: null } }, { actor: collaborator });
       expect(cleared.scores).toBeUndefined();
     } finally {
-      await Promise.all(pools.map((pool) => pool.end({ timeout: 0 }).catch(() => undefined)));
+      // DoltgresWorkItemAdapter acknowledges merge completion before
+      // cleanupVerifiedBranch() and writerLock.release() (pg_advisory_unlock)
+      // finish on the reserved connection. timeout: 0 destroys the socket
+      // mid-unlock, triggering CONNECTION_DESTROYED and the postgres@3.4.9
+      // Immediate.nextWrite null-socket crash (connection.js:255). Match the
+      // graceful timeout: 5 used elsewhere in this file so reserved sockets drain.
+      await Promise.all(
+        pools.map((pool) => pool.end({ timeout: 5 }).catch(() => undefined)),
+      );
     }
   }, 60_000);
 
 	it("serves reads past an unprovable operation branch and quarantines it so writes recover", async () => {
 		const branch = "work-item-op/component-unreachable";
 		const maintenance = postgres(dbUrl, { max: 1, fetch_types: false });
+		const readPools: Sql[] = [];
 		try {
 			await maintenance.unsafe(
 				`SELECT dolt_checkout('-b', '${branch}', 'main')`,
@@ -199,8 +208,11 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 			await maintenance.unsafe("SELECT dolt_checkout('main')");
 
 			const adapter = new DoltgresWorkItemAdapter(sql, {
-				recreateReadClient: () =>
-					postgres(dbUrl, { max: 2, fetch_types: false }),
+				recreateReadClient: () => {
+					const pool = postgres(dbUrl, { max: 2, fetch_types: false });
+					readPools.push(pool);
+					return pool;
+				},
 				logger: stageLogger,
 				lockWaitMs: 250,
 				lockRetryMs: 25,
@@ -281,13 +293,21 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 					`SELECT dolt_branch('-D', 'work-item-quarantine/${branch.slice("work-item-op/".length)}')`,
 				)
 				.catch(() => undefined);
-			await maintenance.end({ timeout: 0 });
+			await maintenance.end({ timeout: 5 });
+			await Promise.all(
+				readPools.map((pool) => pool.end({ timeout: 5 }).catch(() => undefined)),
+			);
 		}
 	}, 60_000);
 
 	it("commits only work_items while preserving and deterministically cleaning dirty knowledge", async () => {
+		const readPools: Sql[] = [];
 		const adapter = new DoltgresWorkItemAdapter(sql, {
-			recreateReadClient: () => postgres(dbUrl, { max: 2, fetch_types: false }),
+			recreateReadClient: () => {
+				const pool = postgres(dbUrl, { max: 2, fetch_types: false });
+				readPools.push(pool);
+				return pool;
+			},
 			logger: stageLogger,
 			lockWaitMs: 250,
 			lockRetryMs: 25,
@@ -369,7 +389,10 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 					.catch(() => undefined);
 				knowledgeSession.release();
 			}
-			await knowledgeSql.end({ timeout: 0 });
+			await knowledgeSql.end({ timeout: 5 });
+			await Promise.all(
+				readPools.map((pool) => pool.end({ timeout: 5 }).catch(() => undefined)),
+			);
 			await sql.unsafe("SELECT dolt_checkout('main')").catch(() => undefined);
 			if (before) {
 				await sql.unsafe(`SELECT dolt_reset('--hard', '${before}')`);

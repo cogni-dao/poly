@@ -19,10 +19,20 @@
 .idea
 .context
 
-# CI and docs are not needed in app images
+# CI, tests, agent tooling, and docs are not needed in app images
 .github
+.agents
+.claude
+.codex
+.conductor
+.opencode
 docs
 *.md
+app/tests
+sidecars
+services
+k8s
+infra
 
 # Keep runtime DB scripts, but omit non-runtime scripts if a fork adds them.
 scripts/ci
