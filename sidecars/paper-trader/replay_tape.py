@@ -78,7 +78,8 @@ class Replay:
         self.venue: Optional[pe.Venue] = None
         self.orders: dict[tuple[str, str], dict[str, Any]] = {}  # (bootId, live order_id) -> replay record
         self.accounts: dict[tuple[str, str], pe.AccountEngine] = {}
-        self.faults: dict[str, dict[str, Any]] = {}
+        # (venue boot id, account hash) -> the first fault the replay saw on that account's engine.
+        self.faults: dict[tuple[str, str], dict[str, Any]] = {}
         self.skipped: collections.Counter = collections.Counter()
         self.refused: list[dict[str, Any]] = []
         self.cancels: collections.Counter = collections.Counter()
@@ -91,7 +92,21 @@ class Replay:
         self.venue = pe.Venue(self.feed, None, boot_id=f"replay-{self.feed.active_boot}"[:24], queue_position=True)  # type: ignore[arg-type]
         self.feed.attach(self.venue)
 
+    def _note_faults(self, ts: int) -> None:
+        """Name every engine fault the venue holds. A fault is raised wherever an engine runs:
+        while the tape plays (book deltas, instrument updates, trades fan out to the accounts),
+        not only inside a replayed command, so the report must read the venue's accounts, not
+        only the account a command just touched."""
+        venue = self.venue
+        if venue is None:
+            return
+        for acct, account in venue.accounts.items():
+            key = (venue.boot_id, acct)
+            if account.faulted is not None and key not in self.faults:
+                self.faults[key] = {"cause": account.faulted, "at_ns": ts, "orders_after": 0}
+
     def _boot_changed(self, old: int, new: int, ts: int) -> None:
+        self._note_faults(ts)  # the old venue's accounts are dropped just below
         for rec in self.orders.values():
             po = rec.get("po")
             if po is not None and po.is_open and not rec.get("ended_by_boot"):
@@ -124,6 +139,7 @@ class Replay:
             rec["error"] = "starting_balance_unknown"
             return rec
         if venue.accounts.get(acct) is not None and venue.accounts[acct].faulted is not None:
+            self._note_faults(ts)
             rec["error"] = f"account_faulted: {venue.accounts[acct].faulted}"[:200]
             return rec
         try:
@@ -158,9 +174,7 @@ class Replay:
             rec["refusal"] = refusal_class(row["command"], exc)
         except Exception as exc:  # noqa: BLE001 - one account's failure must not stop the replay
             rec["error"] = f"{type(exc).__name__}: {exc}"[:200]
-        acc = venue.accounts.get(acct)
-        if acc is not None and acc.faulted is not None and acct not in self.faults:
-            self.faults[acct] = {"cause": acc.faulted, "at_ns": ts, "orders_after": 0}
+        self._note_faults(ts)
         return rec
 
     def cancel(self, row: dict[str, Any], boot: str) -> None:
@@ -175,14 +189,13 @@ class Replay:
             return
         replay_canceled = account.cancel(rec["po"])
         self.cancels["agree" if replay_canceled == live_canceled else "disagree"] += 1
-        acc = self.venue.accounts.get(rec["account"])  # type: ignore[union-attr]
-        if acc is not None and acc.faulted is not None and rec["account"] not in self.faults:
-            self.faults[rec["account"]] = {"cause": acc.faulted, "at_ns": self.feed.now_ns(), "orders_after": 0}
+        self._note_faults(self.feed.now_ns())
 
     def run(self, commands: list[dict[str, Any]]) -> None:
         for row in commands:
             t = row["applied_ns"] or row["received_ns"]
             self.feed.play_until(t)
+            self._note_faults(t)  # a fault raised while the tape played, before this command
             boot = self.feed.active_boot
             if row["_boot"] != boot:
                 self.skipped["command_outside_active_boot"] += 1
@@ -205,6 +218,7 @@ class Replay:
             elif row["command"] == "cancel" and row["applied_ns"]:
                 self.cancel(row, boot)
         self.feed.drain()
+        self._note_faults(self.feed.now_ns())
 
 
 # ── scoring ─────────────────────────────────────────────────────────────────
@@ -310,9 +324,16 @@ def score(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, A
     }
 
     fault_rows = []
-    for acct, f in sorted(replay.faults.items()):
-        affected = sum(1 for r in rows if r["account"] == acct[:8] and r["cause"] == "account_faulted")
-        fault_rows.append({"account": acct[:8], "cause": f["cause"], "at_ns": f["at_ns"], "orders_refused_after": affected})
+    for (venue_boot, acct), f in sorted(replay.faults.items()):
+        boot = venue_boot.removeprefix("replay-")
+        affected = sum(
+            1
+            for r in rows
+            if r["account"] == acct[:8] and f"replay-{r['boot']}"[:24] == venue_boot and r["cause"] == "account_faulted"
+        )
+        fault_rows.append(
+            {"account": acct[:8], "boot": boot, "cause": f["cause"], "at_ns": f["at_ns"], "orders_refused_after": affected}
+        )
 
     n = len(rows)
     return {
@@ -393,8 +414,11 @@ def markdown(report: dict[str, Any]) -> str:
                 out.append(f"| {a} | {h} | {c['live_fills']} | {c['replay_fills']} |")
         out.append("")
     if report["faults"]:
-        out += ["Faults:", "", "| account | cause | orders refused after |", "| --- | --- | --- |"]
-        out += [f"| {f['account']} | {f['cause']} | {f['orders_refused_after']} |" for f in report["faults"]]
+        out += ["Faults:", "", "| account | boot | cause | orders refused after |", "| --- | --- | --- | --- |"]
+        out += [
+            f"| {f['account']} | {f['boot']} | {str(f['cause']).replace('|', '/')} | {f['orders_refused_after']} |"
+            for f in report["faults"]
+        ]
         out.append("")
     else:
         out += ["Faults: none.", ""]

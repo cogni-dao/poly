@@ -300,8 +300,9 @@ class AccountEngine:
     def _fault(self, cause: str) -> None:
         if self.faulted is None:
             self.faulted = cause
+            # The cause rides in the message too: a plain-text log (the hosted replay's CI log) drops `extra`.
             log.error(
-                "paper account engine faulted",
+                f"paper account engine faulted: {cause}",
                 extra={"event": EVENT_ACCOUNT_FAULTED, "account_key": self.key, "cause": cause},
             )
 
