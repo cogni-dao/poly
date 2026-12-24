@@ -978,8 +978,10 @@ export interface PairingStats {
 	/** Held shares over every leg of every market, and the matched part (min of the two legs, counted on both legs). */
 	readonly heldShares: number;
 	readonly matchedShares: number;
-	/** 100 * matchedShares / heldShares (0 when nothing is held). */
-	readonly pairingPct: number;
+	/** 100 * matchedShares / heldShares (0 when nothing is held): the share-weighted figure. */
+	readonly matchedSharePct: number;
+	/** 100 * marketsPaired / marketsWithFills (0 when no market filled): the both-outcomes share of markets. */
+	readonly bothOutcomesPct: number;
 	/** Median over paired markets of whole-token VWAP leg A + leg B (production's pair-cost read); null when none. */
 	readonly medianPairCost: number | null;
 }
@@ -1006,7 +1008,8 @@ export function pairingStats(markets: readonly MarketResult[]): PairingStats {
 		marketsPaired: costs.length,
 		heldShares: held,
 		matchedShares: matched,
-		pairingPct: held > 0 ? (100 * matched) / held : 0,
+		matchedSharePct: held > 0 ? (100 * matched) / held : 0,
+		bothOutcomesPct: withFills > 0 ? (100 * costs.length) / withFills : 0,
 		medianPairCost:
 			costs.length === 0
 				? null

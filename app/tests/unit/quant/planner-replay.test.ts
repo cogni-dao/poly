@@ -554,13 +554,15 @@ describe("pairingStats", () => {
 		expect(r.marketsPaired).toBe(2);
 		expect(r.heldShares).toBe(28);
 		expect(r.matchedShares).toBe(18);
-		expect(r.pairingPct).toBeCloseTo((100 * 18) / 28, 10);
+		expect(r.matchedSharePct).toBeCloseTo((100 * 18) / 28, 10);
+		expect(r.bothOutcomesPct).toBeCloseTo((100 * 2) / 3, 10);
 		expect(r.medianPairCost).toBeCloseTo((0.96 + 0.99) / 2, 10);
 	});
 
 	it("is zero and null when nothing is held or paired", () => {
 		expect(pairingStats([])).toMatchObject({
-			pairingPct: 0,
+			matchedSharePct: 0,
+			bothOutcomesPct: 0,
 			medianPairCost: null,
 			marketsPaired: 0,
 		});
