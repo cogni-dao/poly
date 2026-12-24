@@ -137,6 +137,10 @@ class TestSandboxTapeSync(unittest.TestCase):
             sync.validate_selectors("preview/", "", 24, 201, 3072)
         with self.assertRaises(sync.TapeSyncError):
             sync.validate_selectors("preview/", "", 24, 200, 0)
+        with self.assertRaises(sync.TapeSyncError):
+            sync.validate_selectors("./", "", 24, 200, 3072)
+        with self.assertRaises(sync.TapeSyncError):
+            sync.validate_selectors("preview/", ".", 24, 200, 3072)
 
     def test_safe_object_relpath_blocks_traversal(self) -> None:
         with self.assertRaises(sync.TapeSyncError) as ctx:
@@ -176,6 +180,88 @@ class TestSandboxTapeSync(unittest.TestCase):
             )
             self.assertEqual(res["downloadedObjects"], 1)
             self.assertEqual(client.downloads, ["preview/b1/data/a.parquet"])
+
+    def test_sync_reuses_matching_etag_redownloads_mismatch_and_cleans_part(self) -> None:
+        now = dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc)
+        objs_v1 = [
+            {"Key": "preview/b1/data/a.parquet", "Size": 4, "ETag": '"etag-v1"', "LastModified": "2026-12-24T03:00:00Z"},
+            {"Key": "preview/b1/data/b.parquet", "Size": 4, "ETag": '"etag-b1"', "LastModified": "2026-12-24T03:00:00Z"},
+        ]
+        sel_v1 = sync.select_roots(objs_v1, env_prefix="preview/", boot_id="b1", since_hours=24, now=now)
+        client = FakeS3Client([], {"preview/b1/data/a.parquet": b"aaa1", "preview/b1/data/b.parquet": b"bbb1"})
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            # First sync downloads both objects and records manifestDigest.
+            r1 = sync.sync_selected_roots(client, "b", sel_v1, cache, max_cache_mb=100, min_free_mb=0, now_fn=lambda: 100.0)
+            self.assertEqual(r1["downloadedObjects"], 2)
+            self.assertEqual(r1["reusedObjects"], 0)
+            digest_v1 = r1["roots"][0]["manifestDigest"]
+            self.assertEqual(r1["roots"][0]["bootId"], "b1")
+            self.assertEqual(Path(r1["roots"][0]["path"]), cache / "preview" / "b1")
+
+            # Drop a stray .part file left by SIGKILL and re-sync same ETags -> full reuse, .part cleaned.
+            part_file = cache / "preview" / "b1" / "data" / ".a.parquet.part"
+            part_file.write_bytes(b"partial")
+            client.downloads.clear()
+            r2 = sync.sync_selected_roots(client, "b", sel_v1, cache, max_cache_mb=100, min_free_mb=0, now_fn=lambda: 200.0)
+            self.assertEqual(r2["downloadedObjects"], 0)
+            self.assertEqual(r2["reusedObjects"], 2)
+            self.assertEqual(r2["reusedBytes"], 8)
+            self.assertEqual(client.downloads, [])
+            self.assertFalse(part_file.exists())
+            self.assertEqual(r2["roots"][0]["manifestDigest"], digest_v1)
+
+            # Change ETag of a.parquet (same size!) -> re-downloads only a.parquet and invalidates manifestDigest.
+            objs_v2 = [
+                {"Key": "preview/b1/data/a.parquet", "Size": 4, "ETag": '"etag-v2"', "LastModified": "2026-12-24T03:00:00Z"},
+                {"Key": "preview/b1/data/b.parquet", "Size": 4, "ETag": '"etag-b1"', "LastModified": "2026-12-24T03:00:00Z"},
+            ]
+            sel_v2 = sync.select_roots(objs_v2, env_prefix="preview/", boot_id="b1", since_hours=24, now=now)
+            client.blobs["preview/b1/data/a.parquet"] = b"aaa2"
+            client.downloads.clear()
+            r3 = sync.sync_selected_roots(client, "b", sel_v2, cache, max_cache_mb=100, min_free_mb=0, now_fn=lambda: 300.0)
+            self.assertEqual(client.downloads, ["preview/b1/data/a.parquet"])
+            self.assertEqual(r3["downloadedObjects"], 1)
+            self.assertEqual(r3["reusedObjects"], 1)
+            self.assertNotEqual(r3["roots"][0]["manifestDigest"], digest_v1)
+            self.assertEqual((cache / "preview" / "b1" / "data" / "a.parquet").read_bytes(), b"aaa2")
+
+    def test_tape_cache_lru_eviction_and_low_disk_reclaim(self) -> None:
+        now = dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc)
+        mib = 1024 * 1024
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            # Seed three 900 KiB cached boots (fits 2 under 2 MiB incl. meta, 3 exceeds 2 MiB) with old (10), mid (20), new (30).
+            for name, ts in (("old", 10.0), ("mid", 20.0), ("new", 30.0)):
+                root_dir = cache / "preview" / name / "data"
+                root_dir.mkdir(parents=True)
+                (root_dir / "x.parquet").write_bytes(b"z" * (900 * 1024))
+                sync._write_cache_meta(cache / "preview" / name, {"lastUsedAt": ts, "etagByRel": {}})
+
+            # Cap at 2 MiB while protecting "old" -> must evict "mid" (next oldest), keep "old" and "new".
+            res = sync.evict_lru_tape_cache(cache, max_cache_mb=2, protected_roots={"preview/old"})
+            self.assertEqual(res["evictedRoots"], 1)
+            self.assertTrue((cache / "preview" / "old").exists())
+            self.assertFalse((cache / "preview" / "mid").exists())
+            self.assertTrue((cache / "preview" / "new").exists())
+
+            # Low-disk emergency reclaim evicts non-protected cached boots before failing.
+            objs = [{"Key": "preview/incoming/data/a.parquet", "Size": mib, "ETag": '"e1"', "LastModified": "2026-12-24T03:00:00Z"}]
+            sel = sync.select_roots(objs, env_prefix="preview/", boot_id="incoming", since_hours=24, now=now)
+            client = FakeS3Client([], {"preview/incoming/data/a.parquet": b"ok"})
+            free_calls = {"n": 0}
+
+            def fake_free(_p: Path) -> int:
+                free_calls["n"] += 1
+                # First check too low -> triggers emergency eviction of old/new; second check recovers!
+                return 500 if free_calls["n"] == 1 else 2000
+
+            r = sync.sync_selected_roots(client, "b", sel, cache, max_cache_mb=10, min_free_mb=1024, free_mb_fn=fake_free)
+            self.assertEqual(r["downloadedObjects"], 1)
+            self.assertGreaterEqual(r["evictedRoots"], 2)
+            self.assertFalse((cache / "preview" / "old").exists())
+            self.assertFalse((cache / "preview" / "new").exists())
+            self.assertTrue((cache / "preview" / "incoming").exists())
 
     def test_cli_returns_2_when_creds_missing(self) -> None:
         rc = sync.run_cli(["list"], env={})

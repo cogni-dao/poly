@@ -5,10 +5,10 @@
  * Module: `@tests/unit/app/api/poly/backtest.route`
  * Purpose: Handler-level authz and contract tests for POST /api/v1/poly/backtest
  *   and GET /api/v1/poly/backtest/[runId].
- * Scope: Real route handlers and real `requireAdminSession`; session, container,
+ * Scope: Real route handlers and real `requireBacktestAccess`; session, container,
  *   env, and capability calls are faked.
- * Invariants: ADMIN_GATED, COOKIE_WRITES_ARE_SAME_ORIGIN, STRICT_RUN_ID, FAIL_CLOSED.
- * Links: app/src/app/api/v1/poly/backtest/route.ts, app/src/app/api/v1/poly/backtest/[runId]/route.ts
+ * Invariants: GRANT_OR_ADMIN_GATED, REVOCATION_IMMEDIATE, COOKIE_WRITES_ARE_SAME_ORIGIN, STRICT_RUN_ID, FAIL_CLOSED.
+ * Links: app/src/app/api/v1/poly/backtest/_auth.ts, app/src/app/api/v1/poly/backtest/route.ts, app/src/app/api/v1/poly/backtest/[runId]/route.ts
  * @internal
  */
 
@@ -17,6 +17,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const io = vi.hoisted(() => ({
 	user: vi.fn(),
 	adminCheck: vi.fn(),
+	authorizeRoute: vi.fn(),
 	startRun: vi.fn(),
 	getRunStatus: vi.fn(),
 	hasCap: true,
@@ -29,7 +30,10 @@ vi.mock("@/app/_lib/auth/session", () => ({
 }));
 vi.mock("@/bootstrap/container", () => ({
 	getContainer: () => ({
-		agentAuthority: { adminCheck: io.adminCheck },
+		agentAuthority: {
+			adminCheck: io.adminCheck,
+			authorizeRoute: io.authorizeRoute,
+		},
 		log: { info: io.info, warn: io.warn },
 	}),
 }));
@@ -84,6 +88,11 @@ describe("POST /api/v1/poly/backtest", () => {
 		io.hasCap = true;
 		io.user.mockResolvedValue({ id: "user-admin" });
 		io.adminCheck.mockResolvedValue("allow");
+		io.authorizeRoute.mockResolvedValue({
+			decision: "deny",
+			code: "policy_denied",
+			reason: "missing_grant",
+		});
 	});
 
 	it("rejects unauthenticated requests with 401, non-admin with 403, and unconfigured sandbox with 503", async () => {
@@ -100,6 +109,74 @@ describe("POST /api/v1/poly/backtest", () => {
 		io.hasCap = true;
 	});
 
+	it("enforces live poly.backtest:run grant lifecycle (deny -> grant -> allow -> revoke -> deny) and 503 on outage", async () => {
+		let hasGrant = false;
+		io.user.mockResolvedValue({ id: "agent-1" });
+		io.adminCheck.mockResolvedValue("denied");
+		io.authorizeRoute.mockImplementation(async () =>
+			hasGrant
+				? { decision: "allow", basis: "node_role" }
+				: { decision: "deny", code: "policy_denied", reason: "missing_grant" },
+		);
+		io.startRun.mockResolvedValue({
+			ok: true,
+			data: {
+				runId: RUN_ID,
+				status: "running",
+				phase: "bootstrapping",
+				startedAt: "2026-12-24T00:00:00Z",
+				envPrefix: "preview/",
+				sinceHours: 24,
+				commitSha: null,
+			},
+		});
+
+		// 1. Deny without grant
+		expect((await POST(makePost("{}"))).status).toBe(403);
+		expect(io.authorizeRoute).toHaveBeenCalledWith({
+			toolId: "poly.backtest_run",
+			routeId: "poly.backtest.start",
+			userId: "agent-1",
+			via: "bearer",
+		});
+		expect(io.startRun).not.toHaveBeenCalled();
+
+		// 2. Grant -> allow
+		hasGrant = true;
+		expect((await POST(makePost("{}"))).status).toBe(202);
+		expect(io.startRun).toHaveBeenCalledTimes(1);
+
+		// 3. Revoke -> immediately deny
+		hasGrant = false;
+		expect((await POST(makePost("{}"))).status).toBe(403);
+		expect(io.startRun).toHaveBeenCalledTimes(1);
+
+		// 4. Outage -> 503 fail closed
+		io.authorizeRoute.mockResolvedValueOnce({
+			decision: "deny",
+			code: "authz_unavailable",
+			reason: "store_down",
+		});
+		expect((await POST(makePost("{}"))).status).toBe(503);
+	});
+
+	it("requires admin check for human browser sessions (even when non-admin signed in)", async () => {
+		io.user.mockResolvedValue({ id: "member-1" });
+		io.adminCheck.mockResolvedValue("denied");
+		const sameOriginCookiePost = new Request(postUrl, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				origin: "https://poly-test.cognidao.org",
+				host: "poly-test.cognidao.org",
+			},
+			body: "{}",
+		});
+		expect((await POST(sameOriginCookiePost)).status).toBe(403);
+		expect(io.authorizeRoute).not.toHaveBeenCalled();
+		expect(io.startRun).not.toHaveBeenCalled();
+	});
+
 	it("enforces same-origin on cookie POST writes", async () => {
 		const cookieReq = new Request(postUrl, {
 			method: "POST",
@@ -114,11 +191,18 @@ describe("POST /api/v1/poly/backtest", () => {
 		expect(io.startRun).not.toHaveBeenCalled();
 	});
 
-	it("rejects invalid JSON and invalid input with 400", async () => {
+	it("rejects invalid JSON, invalid input, and skipParity+forceParity with 400", async () => {
 		expect((await POST(makePost("{bad"))).status).toBe(400);
 		expect(
 			(await POST(makePost(JSON.stringify({ envPrefix: "preview/;whoami" }))))
 				.status,
+		).toBe(400);
+		expect(
+			(
+				await POST(
+					makePost(JSON.stringify({ skipParity: true, forceParity: true })),
+				)
+			).status,
 		).toBe(400);
 		expect(io.startRun).not.toHaveBeenCalled();
 	});
@@ -165,6 +249,61 @@ describe("GET /api/v1/poly/backtest/[runId]", () => {
 		io.hasCap = true;
 		io.user.mockResolvedValue({ id: "user-admin" });
 		io.adminCheck.mockResolvedValue("allow");
+		io.authorizeRoute.mockResolvedValue({
+			decision: "deny",
+			code: "policy_denied",
+			reason: "missing_grant",
+		});
+	});
+
+	it("enforces live poly.backtest:run grant lifecycle on GET status route", async () => {
+		let hasGrant = false;
+		io.user.mockResolvedValue({ id: "agent-1" });
+		io.adminCheck.mockResolvedValue("denied");
+		io.authorizeRoute.mockImplementation(async () =>
+			hasGrant
+				? { decision: "allow", basis: "node_role" }
+				: { decision: "deny", code: "policy_denied", reason: "missing_grant" },
+		);
+		io.getRunStatus.mockResolvedValue({
+			ok: true,
+			data: {
+				runId: RUN_ID,
+				status: "running",
+				phase: "syncing",
+				commitSha: null,
+				envPrefix: "preview/",
+				bootId: "",
+				sinceHours: 24,
+				startedAt: "2026-12-24T00:00:00Z",
+				updatedAt: "2026-12-24T00:00:05Z",
+				errorCode: null,
+				message: null,
+				summary: null,
+				logTail: null,
+				note: "DIRECTION ONLY",
+			},
+		});
+		const req = () =>
+			new Request(`${postUrl}/${RUN_ID}`, {
+				method: "GET",
+				headers: { authorization: "Bearer cogni_ag_sk_v1_agentkey" },
+			});
+		const ctx = { params: Promise.resolve({ runId: RUN_ID }) };
+
+		expect((await GET(req(), ctx)).status).toBe(403);
+		expect(io.authorizeRoute).toHaveBeenCalledWith({
+			toolId: "poly.backtest_run",
+			routeId: "poly.backtest.status",
+			userId: "agent-1",
+			via: "bearer",
+		});
+
+		hasGrant = true;
+		expect((await GET(req(), ctx)).status).toBe(200);
+
+		hasGrant = false;
+		expect((await GET(req(), ctx)).status).toBe(403);
 	});
 
 	it("rejects non-UUID runIds with 400 and returns 404 when absent", async () => {

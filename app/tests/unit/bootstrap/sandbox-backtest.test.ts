@@ -53,6 +53,18 @@ describe("BacktestStartInputSchema", () => {
 		expect(parsed.versus).toContain("maxUnhedgedCostUsd=20");
 		expect(parsed.waveMb).toBe(768);
 		expect(parsed.heapMb).toBe(2048);
+		expect(parsed.skipParity).toBe(false);
+		expect(parsed.forceParity).toBe(false);
+
+		expect(
+			BacktestStartInputSchema.safeParse({
+				skipParity: true,
+				forceParity: true,
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestStartInputSchema.parse({ forceParity: true }).forceParity,
+		).toBe(true);
 
 		expect(BacktestStartInputSchema.safeParse({ maxRoots: 201 }).success).toBe(
 			false,

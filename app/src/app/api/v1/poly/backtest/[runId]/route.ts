@@ -5,9 +5,10 @@
  * Module: `@app/api/v1/poly/backtest/[runId]`
  * Purpose: Poll status, resource peaks, parity summary, and scrubbed log tail for
  *   a hosted sandbox backtest run (`GET`).
- * Scope: Thin HTTP adapter. Admin-gated (`requireAdminSession`).
+ * Scope: Thin HTTP adapter. Authorized via `requireBacktestAccess` (`agentAuthority`: node
+ *   admin session/bearer OR bearer agent holding live `poly.backtest:run` grant).
  * Invariants:
- *   - ADMIN_GATED: unauthorized -> 401, non-admin -> 403, authz outage -> 503.
+ *   - GRANT_OR_ADMIN_GATED: unauthorized -> 401, denied -> 403, authz outage -> 503.
  *   - STRICT_RUN_ID: rejects non-UUID runIds with 400 before touching execd.
  *   - FAIL_CLOSED: missing sandbox config returns 503; unknown run returns 404.
  * Links: app/src/bootstrap/capabilities/sandbox-backtest.ts
@@ -15,7 +16,7 @@
  */
 
 import { NextResponse } from "next/server";
-import { requireAdminSession } from "@/app/(admin)/_lib/admin-session";
+import { requireBacktestAccess } from "@/app/api/v1/poly/backtest/_auth";
 import { createSandboxBacktestCapability } from "@/bootstrap/capabilities/sandbox-backtest";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
@@ -32,8 +33,12 @@ export const GET = wrapRouteHandlerWithLogging<{
 }>(
 	{ routeId: "poly.backtest.status", auth: { mode: "none" } },
 	async (_ctx, request, _sessionUser, routeContext) => {
-		const admin = await requireAdminSession(request, "poly.backtest.read");
-		if (!admin.ok) return admin.response;
+		const access = await requireBacktestAccess(
+			request,
+			"poly.backtest.read",
+			"poly.backtest.status",
+		);
+		if (!access.ok) return access.response;
 
 		const resolvedParams = await routeContext?.params;
 		const runIdParsed = BacktestRunIdSchema.safeParse(resolvedParams?.runId);

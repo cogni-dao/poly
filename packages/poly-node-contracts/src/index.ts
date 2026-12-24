@@ -27,6 +27,7 @@ export * from "./poly.account.portfolio-snapshot.v1.contract";
 export * from "./poly.account.target-positions.v1.contract";
 export * from "./poly.account-algorithms.v1.contract";
 export * from "./poly.account-write.v1.contract";
+export * from "./poly.backtest.v1.contract";
 export * from "./poly.capability-plane.v1.contract";
 export * from "./poly.copy-trade.orders.v1.contract";
 export * from "./poly.copy-trade.targets.v1.contract";
