@@ -271,6 +271,39 @@ describe("createShadowDepthCollapseDetector (task.1791071296)", () => {
 			observed_at_ms: 4_090,
 		});
 	});
+
+	it("resets stale cooldown after post-fire dual step-back, but not on single-leg backward frame", () => {
+		const single = createShadowDepthCollapseDetector([TOKEN_A, TOKEN_B]);
+		single.observe(makeUpdate(TOKEN_A, 9_900, 100));
+		single.observe(makeUpdate(TOKEN_B, 9_900, 100));
+		single.observe(makeUpdate(TOKEN_A, 10_000, 10));
+		expect(single.observe(makeUpdate(TOKEN_B, 10_000, 10))).toMatchObject({
+			observed_at_ms: 10_000,
+		});
+		// Single backward frame on A while B remains >= 10_000 must NOT clear cooldown (until 12_000).
+		expect(single.observe(makeUpdate(TOKEN_A, 9_500, 100))).toBeNull();
+		expect(single.observe(makeUpdate(TOKEN_A, 10_500, 100))).toBeNull();
+		expect(single.observe(makeUpdate(TOKEN_B, 10_500, 100))).toBeNull();
+		expect(single.observe(makeUpdate(TOKEN_A, 10_600, 10))).toBeNull();
+		expect(single.observe(makeUpdate(TOKEN_B, 10_700, 10))).toBeNull();
+
+		const both = createShadowDepthCollapseDetector([TOKEN_A, TOKEN_B]);
+		both.observe(makeUpdate(TOKEN_A, 9_900, 100));
+		both.observe(makeUpdate(TOKEN_B, 9_900, 100));
+		both.observe(makeUpdate(TOKEN_A, 10_000, 10));
+		expect(both.observe(makeUpdate(TOKEN_B, 10_000, 10))).toMatchObject({
+			observed_at_ms: 10_000,
+		});
+		// Both legs step back to 4_000 -> cooldown clears, new causal collapse fires at 4_090.
+		expect(both.observe(makeUpdate(TOKEN_A, 4_000, 100))).toBeNull();
+		expect(both.observe(makeUpdate(TOKEN_B, 4_000, 100))).toBeNull();
+		expect(both.observe(makeUpdate(TOKEN_A, 4_080, 10))).toBeNull();
+		expect(both.observe(makeUpdate(TOKEN_B, 4_090, 10))).toMatchObject({
+			drop_a_pct: 90,
+			drop_b_pct: 90,
+			observed_at_ms: 4_090,
+		});
+	});
 });
 
 describe("createMarketMakerFactsFeed shadow depth collapse integration", () => {

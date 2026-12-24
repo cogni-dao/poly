@@ -104,6 +104,7 @@ export function createShadowDepthCollapseDetector(
 		lastObservedAtMs: null,
 	};
 	let cooldownUntilMs = Number.NEGATIVE_INFINITY;
+	let lastFireAtMs: number | null = null;
 
 	return {
 		observe(update) {
@@ -120,6 +121,16 @@ export function createShadowDepthCollapseDetector(
 			if (state.lastObservedAtMs !== null && nowMs < state.lastObservedAtMs) {
 				state.cur = null;
 				state.deque.length = 0;
+				// Clear cooldown only once both legs are before lastFireAtMs so a single out-of-order frame cannot bypass cooldown.
+				if (
+					lastFireAtMs !== null &&
+					nowMs < lastFireAtMs &&
+					(otherState.lastObservedAtMs === null ||
+						otherState.lastObservedAtMs < lastFireAtMs)
+				) {
+					cooldownUntilMs = Number.NEGATIVE_INFINITY;
+					lastFireAtMs = null;
+				}
 			}
 			state.lastObservedAtMs = nowMs;
 
@@ -192,6 +203,7 @@ export function createShadowDepthCollapseDetector(
 				nowMs >= cooldownUntilMs
 			) {
 				cooldownUntilMs = nowMs + COOLDOWN_MS;
+				lastFireAtMs = nowMs;
 				return {
 					token_a: tokenA,
 					token_b: tokenB,
