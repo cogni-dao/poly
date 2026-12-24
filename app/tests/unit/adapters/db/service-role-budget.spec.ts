@@ -147,4 +147,41 @@ describe("resolveServiceRoleBudget (bug.5064)", () => {
     });
     expect(z).toMatchObject({ serviceMax: 1, readMax: 1 });
   });
+
+  it("carves requestedTrading from the injected service pool while keeping service >= 1 (task.1791071294)", () => {
+    const prod = resolveServiceRoleBudget({
+      requestedService: 4,
+      requestedRead: 2,
+      injected: true,
+      leaderConnections: 1,
+      podBudget: 3,
+      requestedTrading: 2,
+    });
+    expect(prod).toMatchObject({
+      serviceMax: 2,
+      readMax: 2,
+      tradingMax: 2,
+      podTotal: 7,
+      podBudget: 7,
+      tradingClamped: false,
+      clamped: false,
+    });
+
+    const clamped = resolveServiceRoleBudget({
+      requestedService: 2,
+      requestedRead: 2,
+      injected: true,
+      leaderConnections: 1,
+      podBudget: 3,
+      requestedTrading: 2,
+    });
+    expect(clamped).toMatchObject({
+      serviceMax: 1,
+      readMax: 2,
+      tradingMax: 1,
+      podTotal: 5,
+      podBudget: 5,
+      tradingClamped: true,
+    });
+  });
 });

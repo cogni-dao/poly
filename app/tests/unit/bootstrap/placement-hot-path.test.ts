@@ -373,16 +373,19 @@ describe("trading pool is explicit per DEPLOY_ENVIRONMENT and fits service_poly"
     }
   });
 
-  it("production (story.5039): the pool is ON at 1, carved from the injected service pool (still 7 of 8)", () => {
+  it("production (story.5039, task.1791071294): the pool is ON at 2, carved from the injected service pool (still 7 of 8)", () => {
     expect(
       budgetFor({ DEPLOY_ENVIRONMENT: "production" }, { service: 4, read: 2 })
     ).toMatchObject({
-      serviceMax: 3,
+      serviceMax: 2,
       readMax: 2,
-      tradingMax: 1,
+      tradingMax: 2,
       podTotal: 7,
       tradingClamped: false,
     });
+    expect(
+      budgetFor({ DEPLOY_ENVIRONMENT: "production", DB_TRADING_POOL_MAX: 1 }, { service: 4, read: 2 })
+    ).toMatchObject({ serviceMax: 3, readMax: 2, tradingMax: 1, podTotal: 7, tradingClamped: false });
     expect(
       budgetFor({ DEPLOY_ENVIRONMENT: "production", DB_TRADING_POOL_MAX: 0 }, { service: 4, read: 2 })
     ).toMatchObject({ serviceMax: 4, readMax: 2, tradingMax: 0, podTotal: 7 });
