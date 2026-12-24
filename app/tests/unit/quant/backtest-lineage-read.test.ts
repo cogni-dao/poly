@@ -32,6 +32,7 @@ const ID_3 = "33333333-3333-4333-8333-333333333333";
 const ID_LEGACY = "44444444-4444-4444-8444-444444444444";
 const ID_NO_MANIFEST = "55555555-5555-4555-8555-555555555555";
 const ID_MISSING = "99999999-9999-4999-8999-999999999999";
+const ID_HEX = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
 const SHA_1 = "1".repeat(64);
 const SHA_2 = "2".repeat(64);
@@ -677,8 +678,8 @@ describe("backtest-lineage-read fail-closed duplicate & conflict guards", () => 
 			loadFixtureData({
 				history: { runs: [] },
 				statuses: [
-					{ runId: ID_1, status: "done" },
-					{ runId: ID_1.toUpperCase(), status: "failed" },
+					{ runId: ID_HEX, status: "done" },
+					{ runId: ID_HEX.toUpperCase(), status: "failed" },
 				],
 			}),
 		).toThrow(RangeError);
@@ -701,8 +702,8 @@ describe("backtest-lineage-read fail-closed duplicate & conflict guards", () => 
 			loadFixtureData({
 				history: { runs: [] },
 				developmentReadings: {
-					[ID_1]: devReading(),
-					[ID_1.toUpperCase()]: devReading(),
+					[ID_HEX]: devReading(),
+					[ID_HEX.toUpperCase()]: devReading(),
 				},
 			}),
 		).toThrow(RangeError);
