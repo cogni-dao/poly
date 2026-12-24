@@ -3464,7 +3464,8 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 					{ tokenId: A, outcome: "Lakers" },
 					{ tokenId: B, outcome: "Celtics" },
 				],
-				config: { ...V1, inventoryCapShares: 12 },
+				// Hold 10 + next 5-sh order fits cap=15 so pause isolation (not inventory_cap) is tested.
+				config: { ...V1, inventoryCapShares: 15 },
 			},
 			targetId: "t-1",
 			implementationRevision: REVISION,
@@ -3609,7 +3610,8 @@ describe("poly.market-maker.two-sided v1 inventory lean (skewSharesPerTick)", ()
 	});
 
 	it("LEAN_NOT_CAP: below the cap, the cap value never changes a bid", () => {
-		for (let n = 0; n <= 195; n += 5) {
+		// At n = 190, bidA = 0.08 lifts the $1 floor to 13 sh (190 + 13 = 203 > 200).
+		for (let n = 0; n <= 185; n += 5) {
 			const at200 = plan(heldA(n), { ...LEAN, inventoryCapShares: 200 });
 			const at1000 = plan(heldA(n), { ...LEAN, inventoryCapShares: 1_000 });
 			expect(at200.quotes).toEqual(at1000.quotes);
