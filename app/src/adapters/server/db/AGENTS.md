@@ -36,6 +36,7 @@ Database client singletons and tenant-scoping helpers for PostgreSQL access. App
 - **Env/Config keys:** `DATABASE_URL`, `DATABASE_SERVICE_URL`
 - **Files considered API:** `client.ts` (safe barrel), `drizzle.service-client.ts` (restricted)
 - **Storage telemetry (`storage-telemetry.ts`):** catalog-only SQL + pure shaping + `poly_db_*` gauge publication, driven by `bootstrap/jobs/db-storage-telemetry.job.ts` on the service pool. Catalog-only and read-only; reads no user table. **Sample persist (`storage-samples.ts`, bug.5326):** after each successful sample, its own short transaction (`statement_timeout` 2s) inserts one `poly_db_storage_samples` row and deletes rows older than 14 days; the only writer of that table, the source of `poly.db-runway@2`.
+- **Twin replay orders (`twin-replay-orders.ts`, task.1791071199):** service-pool batched idempotent upsert (`final` never reverts to `pending`) and bounded `ctid` retention delete (28 days) for `poly_twin_replay_orders`, the source of `poly.twin-fidelity@1`.
 - **Decision-retention dry run (`decisions-retention-report.ts`, task.1791071201):** one bounded read-only transaction (5 s): the last 24 h of `poly_copy_trade_decisions` by algorithm and outcome with stored bytes, and the maker `skipped` rows older than 14 days a delete would remove (snapshot-exists and newest-budget-row rows kept). Mode is `dry_run` in every environment; it deletes nothing. Driven by `bootstrap/jobs/decisions-retention-report.job.ts`.
 
 ## Responsibilities

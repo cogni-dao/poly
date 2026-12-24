@@ -182,11 +182,11 @@ import {
 	createTwinHostedDeltaCalculator,
 	createTwinVersionSkewCalculator,
 } from "@/bootstrap/capabilities/twin-calculators";
+import { createTwinFidelityCalculator } from "@/bootstrap/capabilities/twin-fidelity-calculator";
 import {
-	absentTwinLiveStateReader,
-	absentTwinReplayReader,
-	createTwinFidelityCalculator,
-} from "@/bootstrap/capabilities/twin-fidelity-calculator";
+	createTwinLiveStateReader,
+	createTwinReplayReader,
+} from "@/bootstrap/capabilities/twin-fidelity-readers";
 import {
 	createGithubReadVcsCapability,
 	stubVcsCapability,
@@ -4074,12 +4074,16 @@ function createContainer(): Container {
 					}),
 				]
 			: [];
-		// task.1791071142 part A: the production maker's replay fidelity rows live on the production
-		// hub, where there is no twin binding, so this calculator registers on its own. Until
-		// task.1791071199 supplies the readers, both report `source_absent` (never 0).
+		// task.1791071142 part A + task.1791071199 part B: the production maker's replay fidelity
+		// rows read `poly_twin_replay_orders` (service-only) plus `poly_order_trades` /
+		// `poly_algorithm_controls` on the service pool. Empty replay windows report `source_absent`
+		// truthfully, never 0.
 		const twinFidelityCalculator = createTwinFidelityCalculator({
-			readReplay: absentTwinReplayReader,
-			readLiveState: absentTwinLiveStateReader,
+			readReplay: createTwinReplayReader({ sql: serviceDb.$client }),
+			readLiveState: createTwinLiveStateReader({
+				sql: serviceDb.$client,
+				environment: env.DEPLOY_ENVIRONMENT ?? "unknown",
+			}),
 		});
 		goalMetrics = createGoalMetrics({
 			knowledgeSql: doltClient,
