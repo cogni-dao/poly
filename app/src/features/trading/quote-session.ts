@@ -703,6 +703,45 @@ function classifyCancelReadFailure(
 	return "retry_owned";
 }
 
+const SLIMMED_INTENT_TOP_LEVEL_KEYS = new Set([
+	"book_quality",
+	"code_version",
+	"trigger_kind",
+	"trigger_reason",
+	"trigger_observed_at_ms",
+]);
+
+/**
+ * Strip verified-unread/duplicated Tier 1 keys when persisting maker
+ * `poly_copy_trade_decisions.intent` (task.1791071279). Pure and non-mutating
+ * so in-memory reads of `decision.record.plan?.diagnostics.fairA` and tests
+ * asserting on `decision.record` stay untouched.
+ */
+export function slimMakerDecisionRecord(
+	record: Record<string, unknown>,
+): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(record)) {
+		if (SLIMMED_INTENT_TOP_LEVEL_KEYS.has(key)) continue;
+		if (
+			key === "plan" &&
+			value !== null &&
+			typeof value === "object" &&
+			!Array.isArray(value)
+		) {
+			const {
+				diagnostics: _diagnostics,
+				reason: _reason,
+				...slimPlan
+			} = value as Record<string, unknown>;
+			out.plan = slimPlan;
+			continue;
+		}
+		out[key] = value;
+	}
+	return out;
+}
+
 export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	const log = deps.logger.child({
 		component: "quote-session",
@@ -3044,7 +3083,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				condition_id: deps.conditionId,
 				session_id: deps.sessionId,
 				status: decision.status,
-				...decision.record,
+				...slimMakerDecisionRecord(decision.record),
 				run_facts: carried.runFacts,
 			},
 			receipt: null,
