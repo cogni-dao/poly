@@ -3839,6 +3839,47 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 			tokens: [token(A, "Lakers", 0.49, 0.51), token(B, "Celtics", 0.49, 0.51)],
 		});
 		expect(plan(midBook, v0Band)).toEqual(plan(midBook, v0Base));
+		// Exact inclusive boundaries (0.20 and 0.80) quote under v0.
+		for (const [bidA, askA, bidB, askB] of [
+			[0.19, 0.21, 0.79, 0.81],
+			[0.79, 0.81, 0.19, 0.21],
+		] as const) {
+			expect(
+				plan(
+					input({
+						tokens: [
+							token(A, "Lakers", bidA, askA),
+							token(B, "Celtics", bidB, askB),
+						],
+					}),
+					v0Band,
+				).reason,
+			).toBe("quoted");
+		}
+		// Single-sided bounds enforce only the supplied edge.
+		expect(plan(lowBook, { ...v0Base, minFairPrice: 0.2 }).reason).toBe(
+			"extreme_odds",
+		);
+		expect(plan(highBook, { ...v0Base, minFairPrice: 0.2 }).reason).toBe(
+			"quoted",
+		);
+		expect(plan(highBook, { ...v0Base, maxFairPrice: 0.8 }).reason).toBe(
+			"extreme_odds",
+		);
+		expect(plan(lowBook, { ...v0Base, maxFairPrice: 0.8 }).reason).toBe(
+			"quoted",
+		);
+		// Inverted/equal bounds block as invalid_input.
+		for (const badBand of [
+			{ minFairPrice: 0.8, maxFairPrice: 0.2 },
+			{ minFairPrice: 0.5, maxFairPrice: 0.5 },
+		]) {
+			expect(plan(midBook, { ...v0Base, ...badBand })).toMatchObject({
+				status: "blocked",
+				reason: "invalid_input",
+				detail: "config",
+			});
+		}
 	});
 
 	it("v2 prices directly from legBidTicks without smoothed fair, latency offset, skew, or filled-leg pause", () => {
@@ -3962,7 +4003,9 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 			detail: "max_unhedged_cost",
 		});
 
-		// Unmatched heavy A at $58 held cost against marketCapUsd=60 still quotes hedging light B under 2x cap.
+		// Heavy A holds 5 sh @ $2.50 with inventoryCapShares=20 (so inventory cap does NOT fire).
+		// Against marketCapUsd=4.5: held + both bids = $7.40 > $4.50 triggers market_cap_hedge_only,
+		// withholding heavy A while light B ($2.50 + $2.45 = $4.95 > $4.50, <= $9.00) still quotes.
 		const hedgeExempt = plan(
 			input({
 				tokens: [
@@ -3975,9 +4018,21 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 					observedAtMs: NOW - 500,
 				},
 			}),
-			{ ...V2, marketCapUsd: 4.5, maxHedgePairSum: undefined, hedgeCapBasis: undefined },
+			{
+				...V2,
+				inventoryCapShares: 20,
+				marketCapUsd: 4.5,
+				maxHedgePairSum: undefined,
+				hedgeCapBasis: undefined,
+			},
 		);
 		expect(hedgeExempt.quotes.map((q) => q.tokenId)).toEqual([B]);
+		expect(hedgeExempt.diagnostics.withheldTokenId).toBe(A);
+		expect(hedgeExempt).toMatchObject({
+			status: "ready",
+			reason: "inventory_cap",
+			detail: "market_cap_hedge_only",
+		});
 	});
 
 	it("v2 rejects every purged v1 bespoke knob in both planner validConfig and Zod schema", async () => {
@@ -3993,6 +4048,7 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 			{ velocityPauseCents: 3 },
 			{ skewSharesPerTick: 5 },
 			{ takerHedgeBandShares: 5 },
+			{ maxHedgePairSum: 0.98, hedgeCapBasis: undefined },
 		];
 		for (const extra of purgedCases) {
 			const bad = { ...V2, ...extra };

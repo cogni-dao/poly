@@ -328,7 +328,7 @@ describe("config.hedgeCapBasis unmatched (bug.5273)", () => {
 		});
 	});
 
-	it("the config schema refuses hedgeCapBasis without engineVersion v1 and maxHedgePairSum", () => {
+	it("the config schema validates hedgeCapBasis across v0, v1, and v2", () => {
 		const base = { ...V1 } as Record<string, unknown>;
 		expect(
 			MarketMakerConfigSchema.safeParse({ ...base, hedgeCapBasis: "unmatched" })
@@ -346,6 +346,22 @@ describe("config.hedgeCapBasis unmatched (bug.5273)", () => {
 				...base,
 				engineVersion: "v0",
 				hedgeCapBasis: "unmatched",
+			}).success,
+		).toBe(false);
+		expect(
+			MarketMakerConfigSchema.safeParse({
+				...base,
+				engineVersion: "v2",
+				cancelP95Ms: undefined,
+				hedgeCapBasis: "unmatched",
+			}).success,
+		).toBe(true);
+		expect(
+			MarketMakerConfigSchema.safeParse({
+				...base,
+				engineVersion: "v2",
+				cancelP95Ms: undefined,
+				hedgeCapBasis: undefined,
 			}).success,
 		).toBe(false);
 		expect(

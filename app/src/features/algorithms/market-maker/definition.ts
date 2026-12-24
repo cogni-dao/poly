@@ -88,6 +88,18 @@ export const MarketMakerConfigSchema = z
 			}
 		}
 		if (
+			cfg.engineVersion === "v2" &&
+			cfg.maxHedgePairSum !== undefined &&
+			cfg.hedgeCapBasis !== "unmatched"
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["hedgeCapBasis"],
+				message:
+					'maxHedgePairSum in engineVersion "v2" requires hedgeCapBasis "unmatched"',
+			});
+		}
+		if (
 			cfg.hedgeCapBasis !== undefined &&
 			((cfg.engineVersion !== "v1" && cfg.engineVersion !== "v2") ||
 				cfg.maxHedgePairSum === undefined)

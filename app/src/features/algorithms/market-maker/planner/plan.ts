@@ -7,7 +7,11 @@
  *   `"v0"` default = RN1's floor rule + optional realized-leg cap;
  *   canonical `"v1"` = 5 s smoothed fair, cancel-latency offset `h`, linear
  *   inventory skew on net shares, zero sunk cost, 30 s filled-leg pause, and
- *   `requoteTicks` quote-hold), emitting post-only BUY quotes or one bounded refusal.
+ *   `requoteTicks` quote-hold;
+ *   `"v2"` = stripped RN1 core: direct `legBidTicks` floor quote, hard
+ *   `inventoryCapShares`, `maxUnhedgedCostUsd`, hedging-exempt `2*marketCapUsd`,
+ *   and optional `maxHedgePairSum` strictly with `hedgeCapBasis: "unmatched"`),
+ *   emitting post-only BUY quotes or one bounded refusal.
  * Scope: Pure. No DB, network, clock, env, logging, wallet, ledger or venue
  *   calls. The runtime supplies `nowMs` and every fact. This directory has no
  *   import outside itself; its git tree hash is the planner digest.
@@ -149,9 +153,7 @@ export type MarketMakerRefusalReason =
 export type MarketMakerBlockReason =
 	(typeof MARKET_MAKER_BLOCK_REASONS)[number];
 export type MarketMakerReason =
-	| MarketMakerQuoteReason
-	| MarketMakerRefusalReason
-	| MarketMakerBlockReason;
+	MarketMakerQuoteReason | MarketMakerRefusalReason | MarketMakerBlockReason;
 
 /** Best bid/ask of one outcome token. A `null` price is an empty side. */
 export interface MarketMakerBookTop {
@@ -817,7 +819,10 @@ function validConfig(config: MarketMakerConfig): boolean {
 		(config.hedgeCapBasis === undefined ||
 			(config.hedgeCapBasis === "unmatched" &&
 				(config.engineVersion === "v1" || config.engineVersion === "v2") &&
-				config.maxHedgePairSum !== undefined))
+				config.maxHedgePairSum !== undefined)) &&
+		(config.engineVersion !== "v2" ||
+			config.maxHedgePairSum === undefined ||
+			config.hedgeCapBasis === "unmatched")
 	);
 }
 
@@ -1146,6 +1151,62 @@ function applyInventorySkewV1(
 	return skewedBids;
 }
 
+function computeHedgeCap(
+	held: PairHeld,
+	unmatchedShares: readonly [number, number],
+	scale: number,
+	config: Partial<Pick<MarketMakerConfig, "maxHedgePairSum" | "hedgeCapBasis">>,
+): {
+	readonly heavyIdx: 0 | 1 | null;
+	readonly hedgeCapTicks: number | null;
+	readonly hedgeLotsUnknown: boolean;
+} {
+	const heavyIdx: 0 | 1 | null =
+		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
+	let hedgeCapTicks: number | null = null;
+	let hedgeLotsUnknown = false;
+	// `hedgeCapBasis: "unmatched"` (bug.5273): unmatched shares at or under the
+	// flat epsilon are float dust, so the market counts as flat and takes no cap.
+	const flatForLotCap =
+		config.hedgeCapBasis === "unmatched" &&
+		heavyIdx !== null &&
+		unmatchedShares[heavyIdx] <= HEDGE_LOT_FLAT_EPS;
+	if (
+		config.maxHedgePairSum !== undefined &&
+		heavyIdx !== null &&
+		held[heavyIdx].shares > EPS &&
+		!flatForLotCap
+	) {
+		const lotBasis =
+			config.hedgeCapBasis === "unmatched"
+				? unmatchedHeavyBasis(held[heavyIdx], unmatchedShares[heavyIdx])
+				: null;
+		if (config.hedgeCapBasis === "unmatched" && lotBasis === null) {
+			hedgeLotsUnknown = true;
+		}
+		const heavyVwap =
+			lotBasis ?? held[heavyIdx].costUsdc / held[heavyIdx].shares;
+		hedgeCapTicks = Math.floor(
+			(config.maxHedgePairSum - heavyVwap) * scale + TICK_EPS,
+		);
+	}
+	return { heavyIdx, hedgeCapTicks, hedgeLotsUnknown };
+}
+
+function applyHedgeCapToTicks(
+	bidTicks: [number, number],
+	heavyIdx: 0 | 1 | null,
+	hedgeCapTicks: number | null,
+	hedgeCapBasis: MarketMakerConfig["hedgeCapBasis"],
+): boolean {
+	if (hedgeCapTicks === null || heavyIdx === null) return false;
+	const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
+	const capBound =
+		hedgeCapBasis === "unmatched" && bidTicks[lightIdx] > hedgeCapTicks;
+	bidTicks[lightIdx] = Math.min(bidTicks[lightIdx], hedgeCapTicks);
+	return capBound;
+}
+
 function pricePairBidsV1(
 	tokens: readonly [
 		Pick<MarketMakerTokenFacts, "tokenId"> &
@@ -1200,35 +1261,12 @@ function pricePairBidsV1(
 		config.inventoryCapShares ?? DEFAULT_MARKET_MAKER_CONFIG.inventoryCapShares;
 	const baseSizeShares =
 		config.sizeShares ?? DEFAULT_MARKET_MAKER_CONFIG.sizeShares;
-	let hedgeCapTicks: number | null = null;
-	let hedgeLotsUnknown = false;
-	const heavyIdx: 0 | 1 | null =
-		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
-	// `hedgeCapBasis: "unmatched"` (bug.5273): unmatched shares at or under the
-	// flat epsilon are float dust, so the market counts as flat and takes no cap.
-	const flatForLotCap =
-		config.hedgeCapBasis === "unmatched" &&
-		heavyIdx !== null &&
-		unmatchedShares[heavyIdx] <= HEDGE_LOT_FLAT_EPS;
-	if (
-		config.maxHedgePairSum !== undefined &&
-		heavyIdx !== null &&
-		held[heavyIdx].shares > EPS &&
-		!flatForLotCap
-	) {
-		const lotBasis =
-			config.hedgeCapBasis === "unmatched"
-				? unmatchedHeavyBasis(held[heavyIdx], unmatchedShares[heavyIdx])
-				: null;
-		if (config.hedgeCapBasis === "unmatched" && lotBasis === null) {
-			hedgeLotsUnknown = true;
-		}
-		const heavyVwap =
-			lotBasis ?? held[heavyIdx].costUsdc / held[heavyIdx].shares;
-		hedgeCapTicks = Math.floor(
-			(config.maxHedgePairSum - heavyVwap) * scale + TICK_EPS,
-		);
-	}
+	const { heavyIdx, hedgeCapTicks, hedgeLotsUnknown } = computeHedgeCap(
+		held,
+		unmatchedShares,
+		scale,
+		config,
+	);
 	// Settle `heavyWithheld`, `pairSumTicks - heavyBid`, and `hedgeCapTicks`
 	// together (at most 2 passes): if a clamped bid lifts the common order size
 	// past `cap - unmatched`, withhold the heavy leg and re-price the light leg
@@ -1244,17 +1282,12 @@ function pricePairBidsV1(
 			withheld,
 			config.skewSharesPerTick,
 		);
-		let capBound = false;
-		if (hedgeCapTicks !== null && heavyIdx !== null) {
-			const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
-			if (
-				config.hedgeCapBasis === "unmatched" &&
-				ticks[lightIdx] > hedgeCapTicks
-			) {
-				capBound = true;
-			}
-			ticks[lightIdx] = Math.min(ticks[lightIdx], hedgeCapTicks);
-		}
+		const capBound = applyHedgeCapToTicks(
+			ticks,
+			heavyIdx,
+			hedgeCapTicks,
+			config.hedgeCapBasis,
+		);
 		return { bidTicks: ticks, hedgeCapBound: capBound };
 	};
 	let heavyWithheld =
@@ -1427,45 +1460,19 @@ function pricePairBidsV2(
 		config.inventoryCapShares ?? DEFAULT_MARKET_MAKER_CONFIG.inventoryCapShares;
 	const baseSizeShares =
 		config.sizeShares ?? DEFAULT_MARKET_MAKER_CONFIG.sizeShares;
-	const heavyIdx: 0 | 1 | null =
-		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
-	let hedgeCapTicks: number | null = null;
-	let hedgeLotsUnknown = false;
-	const flatForLotCap =
-		config.hedgeCapBasis === "unmatched" &&
-		heavyIdx !== null &&
-		unmatchedShares[heavyIdx] <= HEDGE_LOT_FLAT_EPS;
-	if (
-		config.maxHedgePairSum !== undefined &&
-		heavyIdx !== null &&
-		held[heavyIdx].shares > EPS &&
-		!flatForLotCap
-	) {
-		const lotBasis =
-			config.hedgeCapBasis === "unmatched"
-				? unmatchedHeavyBasis(held[heavyIdx], unmatchedShares[heavyIdx])
-				: null;
-		if (config.hedgeCapBasis === "unmatched" && lotBasis === null) {
-			hedgeLotsUnknown = true;
-		}
-		const heavyVwap =
-			lotBasis ?? held[heavyIdx].costUsdc / held[heavyIdx].shares;
-		hedgeCapTicks = Math.floor(
-			(config.maxHedgePairSum - heavyVwap) * scale + TICK_EPS,
-		);
-	}
+	const { heavyIdx, hedgeCapTicks, hedgeLotsUnknown } = computeHedgeCap(
+		held,
+		unmatchedShares,
+		scale,
+		config,
+	);
 	const bidTicks: [number, number] = [legs.bidTicks[0], legs.bidTicks[1]];
-	let hedgeCapBound = false;
-	if (hedgeCapTicks !== null && heavyIdx !== null) {
-		const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
-		if (
-			config.hedgeCapBasis === "unmatched" &&
-			bidTicks[lightIdx] > hedgeCapTicks
-		) {
-			hedgeCapBound = true;
-		}
-		bidTicks[lightIdx] = Math.min(bidTicks[lightIdx], hedgeCapTicks);
-	}
+	const hedgeCapBound = applyHedgeCapToTicks(
+		bidTicks,
+		heavyIdx,
+		hedgeCapTicks,
+		config.hedgeCapBasis,
+	);
 	let heavyWithheld =
 		heavyIdx !== null &&
 		sideExceedsInventoryCap(
@@ -1673,7 +1680,7 @@ function settledViolatesCapsV1(
 	return false;
 }
 
-/** Pure `poly.market-maker.two-sided` planner (`v0` / `v1`). The runtime supplies `nowMs` and every fact. */
+/** Pure `poly.market-maker.two-sided` planner (`v0` / `v1` / `v2`). The runtime supplies `nowMs` and every fact. */
 /**
  * The quote plan plus the light-leg take (`planner/light-leg-take.ts`).
  * With `takerHedgeBandShares` absent, `takes` is empty and the rest of the
