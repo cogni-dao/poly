@@ -20,7 +20,13 @@
  */
 
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import {
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,6 +42,7 @@ import { MARKET_MAKER_PLANNER_DIGEST } from "../../app/src/features/algorithms/m
 import {
 	type CatalogArmResult,
 	type CatalogReplayMeta,
+	type CatalogReplayReport,
 	createHttpCatalogReplayClient,
 	DEFAULT_CATALOG_REPLAY_OPTIONS,
 	REPLAY_CHOOSES_NEVER_JUDGES,
@@ -64,6 +71,7 @@ interface Args {
 	cycleMs: number;
 	startingBalanceUsdc: number;
 	sidecarPython: string | null;
+	jsonOut: string | null;
 }
 
 function parseArgs(argv: readonly string[]): Args {
@@ -77,6 +85,7 @@ function parseArgs(argv: readonly string[]): Args {
 		cycleMs: DEFAULT_CATALOG_REPLAY_OPTIONS.cycleMs,
 		startingBalanceUsdc: DEFAULT_CATALOG_REPLAY_OPTIONS.startingBalanceUsdc,
 		sidecarPython: null,
+		jsonOut: null,
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const k = argv[i];
@@ -95,9 +104,151 @@ function parseArgs(argv: readonly string[]): Args {
 		else if (k === "--starting-balance-usdc")
 			a.startingBalanceUsdc = Number(v());
 		else if (k === "--sidecar-python") a.sidecarPython = v();
+		else if (k === "--json-out") a.jsonOut = v();
 		else throw new Error(`unknown argument ${k}`);
 	}
 	return a;
+}
+
+export interface CatalogReplayJsonArm {
+	readonly spec: string;
+	readonly hash: string;
+	readonly accountId: string;
+	readonly cycles: number;
+	readonly fillsCount: number;
+	readonly postOnlyRejects: number;
+	readonly refusedByReason: Readonly<Record<string, number>>;
+	readonly hedgeCapBound: number;
+	readonly hedgeLotsUnknown: number;
+	readonly feesUsdc: number | null;
+	readonly makerRebateUsdc: number | null;
+	readonly finalBalance: CatalogArmResult["finalBalance"];
+	readonly marketsWithFills: number;
+	readonly settledMarkets: number;
+	readonly totalMarkets: number;
+	readonly settledNetUsdc: number | null;
+	readonly unsettledMarkets: number;
+	readonly markout60sMeanCents: number | null;
+	readonly markout300sMeanCents: number | null;
+	readonly eventNets: readonly Record<string, unknown>[];
+	readonly markets: readonly Record<string, unknown>[];
+}
+
+export interface CatalogReplayJsonOutput {
+	readonly schemaVersion: 1;
+	readonly note: typeof REPLAY_CHOOSES_NEVER_JUDGES;
+	readonly plannerDigest: string;
+	readonly queueMode: string;
+	readonly cycleMs: number;
+	readonly startingBalanceUsdc: number;
+	readonly warnings: readonly string[];
+	readonly health: CatalogReplayReport["health"];
+	readonly arms: readonly CatalogReplayJsonArm[];
+}
+
+export function sanitizeJsonValue(value: unknown): unknown {
+	if (typeof value === "number") {
+		return Number.isFinite(value) ? value : null;
+	}
+	if (Array.isArray(value)) {
+		return value.map((item) => sanitizeJsonValue(item));
+	}
+	if (value !== null && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(value)) {
+			out[k] = sanitizeJsonValue(v);
+		}
+		return out;
+	}
+	return value;
+}
+
+export function buildCatalogReplayJson(
+	report: CatalogReplayReport,
+	context: {
+		queueMode: string;
+		cycleMs: number;
+		startingBalanceUsdc: number;
+		plannerDigest?: string;
+	},
+): CatalogReplayJsonOutput {
+	const raw = {
+		schemaVersion: 1 as const,
+		note: REPLAY_CHOOSES_NEVER_JUDGES,
+		plannerDigest: context.plannerDigest ?? MARKET_MAKER_PLANNER_DIGEST,
+		queueMode: context.queueMode,
+		cycleMs: context.cycleMs,
+		startingBalanceUsdc: context.startingBalanceUsdc,
+		warnings: [...report.warnings],
+		health: report.health,
+		arms: report.arms.map((arm) => {
+			const r = arm.result;
+			const m60 = r.fills
+				.map((f) => f.markoutCents[0])
+				.filter((x): x is number => x !== null && x !== undefined);
+			const m300 = r.fills
+				.map((f) => f.markoutCents[1])
+				.filter((x): x is number => x !== null && x !== undefined);
+			const settled = r.markets.filter((m) => m.settled);
+			const settledPriced = settled.filter((m) => Number.isFinite(m.netUsdc));
+			const settledNet =
+				settled.length > 0 && settledPriced.length < settled.length
+					? null
+					: settledPriced.reduce((a, m) => a + m.netUsdc, 0);
+			return {
+				spec: arm.spec,
+				hash: arm.hash,
+				accountId: arm.accountId,
+				cycles: r.cycles,
+				fillsCount: r.fills.length,
+				postOnlyRejects: r.postOnlyRejects,
+				refusedByReason: r.refusedByReason,
+				hedgeCapBound: r.hedgeCapBound,
+				hedgeLotsUnknown: r.hedgeLotsUnknown,
+				feesUsdc: arm.feesUsdc,
+				makerRebateUsdc: arm.makerRebateUsdc,
+				finalBalance: arm.finalBalance,
+				marketsWithFills: r.markets.filter((m) => m.fills > 0).length,
+				settledMarkets: settled.length,
+				totalMarkets: r.markets.length,
+				settledNetUsdc: settledNet,
+				unsettledMarkets: r.markets.length - settled.length,
+				markout60sMeanCents: m60.length > 0 ? mean(m60) : null,
+				markout300sMeanCents: m300.length > 0 ? mean(m300) : null,
+				eventNets: arm.eventNets,
+				markets: r.markets,
+			};
+		}),
+	};
+	return sanitizeJsonValue(raw) as CatalogReplayJsonOutput;
+}
+
+export function writeCatalogReplayJsonAtomic(
+	filePath: string,
+	payload: CatalogReplayJsonOutput,
+): void {
+	const abs = path.resolve(filePath);
+	const dir = path.dirname(abs);
+	mkdirSync(dir, { recursive: true });
+	const tmp = path.join(
+		dir,
+		`.${path.basename(abs)}.${process.pid}.${Date.now()}.tmp`,
+	);
+	try {
+		writeFileSync(
+			tmp,
+			`${JSON.stringify(sanitizeJsonValue(payload), null, 2)}\n`,
+			"utf8",
+		);
+		renameSync(tmp, abs);
+	} catch (err) {
+		try {
+			rmSync(tmp, { force: true });
+		} catch {
+			// Best-effort temp cleanup.
+		}
+		throw err;
+	}
 }
 
 function resolveConfig(spec: string): {
@@ -449,6 +600,14 @@ async function main(): Promise<void> {
 				);
 			}
 		}
+		if (args.jsonOut !== null) {
+			const jsonPayload = buildCatalogReplayJson(report, {
+				queueMode,
+				cycleMs: args.cycleMs,
+				startingBalanceUsdc: args.startingBalanceUsdc,
+			});
+			writeCatalogReplayJsonAtomic(args.jsonOut, jsonPayload);
+		}
 	} finally {
 		process.off("SIGINT", onSignal);
 		process.off("SIGTERM", onSignal);
@@ -456,7 +615,13 @@ async function main(): Promise<void> {
 	}
 }
 
-main().catch((e: unknown) => {
-	console.error(e instanceof Error ? e.message : e);
-	process.exit(1);
-});
+const isEntrypoint =
+	process.argv[1] !== undefined &&
+	path.resolve(process.argv[1]) ===
+		path.resolve(fileURLToPath(import.meta.url));
+if (isEntrypoint) {
+	main().catch((e: unknown) => {
+		console.error(e instanceof Error ? e.message : e);
+		process.exit(1);
+	});
+}

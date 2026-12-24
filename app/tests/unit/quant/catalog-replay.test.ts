@@ -3,14 +3,21 @@
 // Fixtures are hand-built client responses: they prove orchestration,
 // multi-arm isolation, boot-reset handling, and stats arithmetic only.
 // Links: https://poly.cognidao.org/work/items/task.1791071267
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+	buildCatalogReplayJson,
+	sanitizeJsonValue,
+	writeCatalogReplayJsonAtomic,
+} from "../../../../scripts/quant/catalog-replay";
 import {
 	type CatalogAdvanceResponse,
 	CatalogHttpError,
 	type CatalogReplayClient,
 	type CatalogReplayMeta,
+	type CatalogReplayReport,
 	type CatalogStateResponse,
 	createHttpCatalogReplayClient,
 	type PaperBalanceResponse,
@@ -628,6 +635,162 @@ describe("catalog replay CLI", () => {
 		expect(src).toContain("planTwoSidedQuotes");
 		expect(src).toContain("REPLAY_CHOOSES_NEVER_JUDGES");
 		expect(src).not.toContain("COGNI_NODE_API_KEY");
-		expect(src).not.toContain("writeFileSync");
+		expect(src).not.toMatch(/method:\s*"(POST|PATCH|PUT|DELETE)"/);
+		// writeFileSync is allowed solely inside writeCatalogReplayJsonAtomic for opt-in --json-out (task.1791071271).
+		expect(src.match(/writeFileSync/g)?.length).toBe(2); // import + single atomic temp write
+	});
+
+	it("serializes --json-out schema cleanly and converts non-finite numbers to null", () => {
+		expect(
+			sanitizeJsonValue({
+				ok: 1.5,
+				badNan: Number.NaN,
+				badInf: Number.POSITIVE_INFINITY,
+				badNegInf: Number.NEGATIVE_INFINITY,
+				nested: [{ x: Number.NaN, y: "kept" }],
+			}),
+		).toEqual({
+			ok: 1.5,
+			badNan: null,
+			badInf: null,
+			badNegInf: null,
+			nested: [{ x: null, y: "kept" }],
+		});
+
+		const report: CatalogReplayReport = {
+			banner: REPLAY_CHOOSES_NEVER_JUDGES,
+			startMs: BASE_MS,
+			endMs: BASE_MS + 10_000,
+			cycles: 3,
+			warnings: ["sample warning"],
+			health: {
+				bootChanges: 0,
+				tapeGaps: 0,
+				feedGapUnknownEvents: 0,
+				readErrors: 0,
+				instrumentUpdates: 2,
+				bookResets: 0,
+				stateLostEvents: 0,
+				accountFaults: 0,
+				placeRefused: 0,
+				placeRefusedByReason: {},
+				historyTruncated: false,
+			},
+			arms: [
+				{
+					accountId: "arm-0",
+					spec: "R",
+					hash: "sha256:abc",
+					feesUsdc: 0.01,
+					makerRebateUsdc: 0.02,
+					finalBalance: {
+						cash: 995.5,
+						free: 990.5,
+						locked: 5,
+						starting_balance: 1_000,
+					},
+					unpricedMarkets: [COND],
+					eventNets: [
+						{
+							eventSlug: "ev-a",
+							net: Number.NaN,
+							settledMarkets: 0,
+							markets: 1,
+							fills: 1,
+						},
+					],
+					result: {
+						fills: [
+							{
+								t: BASE_MS,
+								conditionId: COND,
+								tokenId: TOK_A,
+								price: 0.45,
+								shares: 5,
+								queueAheadAtPlacement: Number.NaN,
+								markoutCents: [2.5, null],
+							},
+						],
+						markets: [
+							{
+								conditionId: COND,
+								slug: "mkt-a",
+								fills: 1,
+								costUsdc: 2.25,
+								valueUsdc: Number.NaN,
+								netUsdc: Number.POSITIVE_INFINITY,
+								settled: false,
+								held: [
+									{
+										tokenId: TOK_A,
+										outcome: "Bears",
+										shares: 5,
+										costUsdc: 2.25,
+									},
+								],
+							},
+						],
+						cycles: 3,
+						refusedByReason: { quoted: 2 },
+						postOnlyRejects: 1,
+						endMs: BASE_MS + 10_000,
+						plans: 3,
+						hedgeCapBound: 0,
+						hedgeLotsUnknown: 0,
+					},
+				},
+			],
+		};
+
+		const payload = buildCatalogReplayJson(report, {
+			queueMode: "queue_position",
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+			plannerDigest: "digest-test",
+		});
+
+		expect(payload.schemaVersion).toBe(1);
+		expect(payload.note).toBe(REPLAY_CHOOSES_NEVER_JUDGES);
+		expect(payload.plannerDigest).toBe("digest-test");
+		expect(payload.queueMode).toBe("queue_position");
+		expect(payload.cycleMs).toBe(5_000);
+		expect(payload.startingBalanceUsdc).toBe(1_000);
+		expect(payload.warnings).toEqual(["sample warning"]);
+		expect(payload.health).toEqual(report.health);
+		expect(payload.arms).toHaveLength(1);
+		expect(payload.arms[0]).toMatchObject({
+			spec: "R",
+			hash: "sha256:abc",
+			accountId: "arm-0",
+			cycles: 3,
+			fillsCount: 1,
+			postOnlyRejects: 1,
+			refusedByReason: { quoted: 2 },
+			hedgeCapBound: 0,
+			hedgeLotsUnknown: 0,
+			feesUsdc: 0.01,
+			makerRebateUsdc: 0.02,
+			marketsWithFills: 1,
+			settledMarkets: 0,
+			totalMarkets: 1,
+			settledNetUsdc: 0,
+			unsettledMarkets: 1,
+			markout60sMeanCents: 2.5,
+			markout300sMeanCents: null,
+		});
+		expect(payload.arms[0]?.eventNets[0]?.net).toBeNull();
+		expect(payload.arms[0]?.markets[0]?.valueUsdc).toBeNull();
+		expect(payload.arms[0]?.markets[0]?.netUsdc).toBeNull();
+
+		const dir = mkdtempSync(join(tmpdir(), "catalog-replay-json-"));
+		try {
+			const outFile = join(dir, "nested", "report.json");
+			writeCatalogReplayJsonAtomic(outFile, payload);
+			const parsed = JSON.parse(readFileSync(outFile, "utf8"));
+			expect(parsed).toEqual(payload);
+			expect(readdirSync(join(dir, "nested"))).toEqual(["report.json"]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
