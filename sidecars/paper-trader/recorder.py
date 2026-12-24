@@ -1293,8 +1293,7 @@ class Recorder:
             objs = await _by_ts_init(raw_objs, step)
             del raw_objs
             directory = self._catalog._make_path(data_cls=cls, identifier=ident)
-            for i in range(0, len(objs), step):
-                chunk = objs[i : i + step]
+            for chunk in _precision_chunks(objs, step):
                 table = self._catalog._objects_to_table(chunk, data_cls=cls)
                 start, end = self._interval(directory, chunk[0].ts_init, chunk[-1].ts_init)
                 jobs.append(_Job(f"{directory}/{_filename(start, end)}", table, len(chunk)))
@@ -1390,6 +1389,45 @@ class Recorder:
 
 
 # ─── helpers ────────────────────────────────────────────────────────────────
+
+
+def _object_precision(obj: Any) -> Optional[tuple[int, int]]:
+    """`(price_precision, size_precision)` of a priced catalog item, or None for
+    unpriced items (`CLEAR` deltas, `BinaryOption` instruments)."""
+    order = getattr(obj, "order", None)
+    if order is not None:
+        from nautilus_trader.model.enums import BookAction
+
+        if getattr(obj, "action", None) == BookAction.CLEAR:
+            return None
+        return (order.price.precision, order.size.precision)
+    price = getattr(obj, "price", None)
+    size = getattr(obj, "size", None)
+    if price is not None and size is not None:
+        return (price.precision, size.precision)
+    return None
+
+
+def _precision_chunks(objs: list[Any], step: int) -> list[list[Any]]:
+    """Split `objs` into chunks of at most `step` rows with homogeneous price
+    and size precision. NautilusTrader stamps the first row's precision onto a
+    Parquet file's schema metadata, so mixing 0.01 and 0.001 rows silently
+    corrupts 0.555 -> 0.56 on readback (bug.5333)."""
+    chunks: list[list[Any]] = []
+    chunk: list[Any] = []
+    active_prec: Optional[tuple[int, int]] = None
+    for obj in objs:
+        prec = _object_precision(obj)
+        if chunk and (len(chunk) >= step or (prec is not None and active_prec is not None and prec != active_prec)):
+            chunks.append(chunk)
+            chunk = []
+            active_prec = None
+        chunk.append(obj)
+        if prec is not None:
+            active_prec = prec
+    if chunk:
+        chunks.append(chunk)
+    return chunks
 
 
 async def _by_ts_init(objs: list[Any], step: int) -> list[Any]:

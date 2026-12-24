@@ -56,7 +56,7 @@ from nautilus_trader.common.component import (
 )
 from nautilus_trader.config import CacheConfig, LoggingConfig, StrategyConfig
 from nautilus_trader.model.currencies import pUSD
-from nautilus_trader.model.data import OrderBookDelta, OrderBookDeltas, TradeTick
+from nautilus_trader.model.data import BookOrder, OrderBookDelta, OrderBookDeltas, TradeTick
 from nautilus_trader.model.enums import (
     AccountType,
     AggressorSide,
@@ -70,7 +70,8 @@ from nautilus_trader.model.enums import (
 )
 from nautilus_trader.model.events import OrderDenied, OrderFilled, OrderRejected
 from nautilus_trader.model.identifiers import InstrumentId, TradeId, TraderId, Venue
-from nautilus_trader.model.objects import Money
+from nautilus_trader.model.instruments import BinaryOption
+from nautilus_trader.model.objects import Money, Price
 from nautilus_trader.trading.strategy import Strategy
 
 from recorder import Recorder, process_memory
@@ -95,6 +96,67 @@ RECEIPT_TTL_SECONDS = 24 * 3600
 # Unsubscribe policy: a market with no open order in any engine and no
 # admission for this long leaves the shared stream (both tokens).
 MARKET_IDLE_UNSUBSCRIBE_SECONDS = 600
+# Polymarket tick sizes are 0.1, 0.01, 0.001, or 0.0001. Holding every engine's
+# internal BinaryOption at a fixed floor precision >= 4 lets 0.01 <-> 0.001 <->
+# 0.0001 flips, resting orders across flips, and mixed-precision legacy tapes
+# run with bit-exact `Price.from_raw` widening and zero precision faults, while
+# `place()` still validates tick size against the live feed instrument and
+# `recorder.*` still stores raw un-widened events (bug.5333, RECORD_RAW_ONLY).
+ENGINE_PRICE_PRECISION = 4
+
+
+def _align_price(price: Price, target_prec: int) -> Price:
+    if price.precision == target_prec:
+        return price
+    if price.precision < target_prec:
+        return Price.from_raw(price.raw, target_prec)
+    return Price(price.as_double(), target_prec)
+
+
+def _engine_instrument(instrument: Any, target_prec: int) -> Any:
+    if not isinstance(instrument, BinaryOption) or instrument.price_precision == target_prec:
+        return instrument
+    return BinaryOption(
+        instrument_id=instrument.id,
+        raw_symbol=instrument.raw_symbol,
+        outcome=instrument.outcome,
+        description=instrument.description,
+        asset_class=instrument.asset_class,
+        currency=instrument.quote_currency,
+        price_increment=_align_price(instrument.price_increment, target_prec),
+        price_precision=target_prec,
+        size_increment=instrument.size_increment,
+        size_precision=instrument.size_precision,
+        activation_ns=instrument.activation_ns,
+        expiration_ns=instrument.expiration_ns,
+        max_quantity=instrument.max_quantity,
+        min_quantity=instrument.min_quantity,
+        maker_fee=instrument.maker_fee,
+        taker_fee=instrument.taker_fee,
+        ts_event=instrument.ts_event,
+        ts_init=instrument.ts_init,
+        info=instrument.info,
+    )
+
+
+def _align_delta(delta: OrderBookDelta, target_prec: int) -> OrderBookDelta:
+    if delta.action == BookAction.CLEAR or delta.order is None or delta.order.price.precision == target_prec:
+        return delta
+    order = BookOrder(
+        side=delta.order.side,
+        price=_align_price(delta.order.price, target_prec),
+        size=delta.order.size,
+        order_id=delta.order.order_id,
+    )
+    return OrderBookDelta(
+        instrument_id=delta.instrument_id,
+        action=delta.action,
+        order=order,
+        flags=delta.flags,
+        sequence=delta.sequence,
+        ts_event=delta.ts_event,
+        ts_init=delta.ts_init,
+    )
 
 _OPEN = {
     OrderStatus.INITIALIZED,
@@ -329,13 +391,47 @@ class AccountEngine:
                 set_backtest_force_stop(False)
                 self._fault("force_stop")
 
+    def _align_item(self, item: Any) -> Any:
+        if isinstance(item, BinaryOption):
+            cached = self.engine.cache.instrument(item.id)
+            target = cached.price_precision if cached is not None else max(ENGINE_PRICE_PRECISION, item.price_precision)
+            return _engine_instrument(item, target)
+        if isinstance(item, OrderBookDeltas):
+            cached = self.engine.cache.instrument(item.instrument_id)
+            if cached is None:
+                return item
+            target = cached.price_precision
+            deltas = item.deltas
+            aligned = [_align_delta(d, target) for d in deltas]
+            if all(a is b for a, b in zip(aligned, deltas)):
+                return item
+            return OrderBookDeltas(item.instrument_id, aligned)
+        if isinstance(item, OrderBookDelta):
+            cached = self.engine.cache.instrument(item.instrument_id)
+            return _align_delta(item, cached.price_precision) if cached is not None else item
+        if isinstance(item, TradeTick):
+            cached = self.engine.cache.instrument(item.instrument_id)
+            if cached is None or item.price.precision == cached.price_precision:
+                return item
+            return TradeTick(
+                instrument_id=item.instrument_id,
+                price=_align_price(item.price, cached.price_precision),
+                size=item.size,
+                aggressor_side=item.aggressor_side,
+                trade_id=item.trade_id,
+                ts_event=item.ts_event,
+                ts_init=item.ts_init,
+            )
+        return item
+
     def run(self, data: list[Any]) -> None:
         if self.faulted is not None or not data:
             return
 
         def step() -> None:
+            aligned = [self._align_item(item) for item in data]
             try:
-                self.engine.add_data(data, validate=False)
+                self.engine.add_data(aligned, validate=False)
                 self.engine.run(streaming=True)
             finally:
                 self.engine.clear_data()
@@ -345,15 +441,29 @@ class AccountEngine:
     # ── book start ──────────────────────────────────────────────────────────
 
     def ensure_token(self, feed: MarketFeed, iid: InstrumentId) -> None:
-        """ENGINE_STARTS_FROM_SNAPSHOT: add the instrument once, then load the
-        shared book as one snapshot whenever this engine is behind the feed's
-        epoch for the token (first use, after a gap, after resubscribe)."""
+        """ENGINE_STARTS_FROM_SNAPSHOT: add the instrument once (or update it if
+        the feed changed tick size/fees while this account was detached, e.g.
+        after `drop_book`), then load the shared book as one snapshot whenever
+        this engine is behind the feed's epoch for the token."""
+        instrument = feed.instrument(iid)
+        if instrument is None:
+            raise VenueError(422, "paper_book_unavailable", "instrument_missing")
         if iid not in self.instruments:
-            instrument = feed.instrument(iid)
-            if instrument is None:
-                raise VenueError(422, "paper_book_unavailable", "instrument_missing")
-            self._guard(lambda: self.engine.add_instrument(instrument))
+            eng_inst = _engine_instrument(instrument, max(ENGINE_PRICE_PRECISION, instrument.price_precision))
+            self._guard(lambda: self.engine.add_instrument(eng_inst))
             self.instruments.add(iid)
+        else:
+            cached = self.engine.cache.instrument(iid)
+            if cached is None:
+                eng_inst = _engine_instrument(instrument, max(ENGINE_PRICE_PRECISION, instrument.price_precision))
+                self._guard(lambda: self.engine.add_instrument(eng_inst))
+            elif (
+                instrument.price_increment.raw != cached.price_increment.raw
+                or instrument.size_increment != cached.size_increment
+                or instrument.maker_fee != cached.maker_fee
+                or instrument.taker_fee != cached.taker_fee
+            ):
+                self.run([instrument])
         epoch = feed.epoch(iid)
         if self.epochs.get(iid) == epoch:
             return
@@ -407,11 +517,13 @@ class AccountEngine:
         quantity = instrument.make_qty(shares)
         if quantity.as_double() <= 0:
             raise VenueError(422, "paper_order_refused", "zero_quantity")
+        cached = self.engine.cache.instrument(instrument.id)
+        order_price = _align_price(price, cached.price_precision) if cached is not None else price
         order = self.gateway.order_factory.limit(
             instrument_id=instrument.id,
             order_side=OrderSide.BUY if side == "BUY" else OrderSide.SELL,
             quantity=quantity,
-            price=price,
+            price=order_price,
             time_in_force=TimeInForce.FOK if fill_or_kill else TimeInForce.GTC,
             post_only=post_only,
         )
