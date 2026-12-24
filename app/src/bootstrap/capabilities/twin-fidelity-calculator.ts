@@ -96,7 +96,7 @@ export type TwinLiveStateRead =
 	| { readonly status: "source_absent" }
 	| {
 			readonly status: "ok";
-			/** `poly.account.own-trades.v1` rows with `order_complete` in the window. */
+			/** `poly.account.own-trades.v1` rows with `order_complete` for live orders placed in the window. */
 			readonly live_fill_count: number;
 			/** The maker control's desiredEnabled now; null when no control row exists. */
 			readonly maker_enabled: boolean | null;

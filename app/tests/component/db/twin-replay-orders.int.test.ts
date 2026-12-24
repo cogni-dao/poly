@@ -258,13 +258,18 @@ describe("poly_twin_replay_orders & poly.twin-fidelity@1 readers (task.179107119
 		// Seed 1 live order with 30 complete own-trades rows + 1 incomplete order (1 row != ledger shares).
 		const completeOrderId = `complete-${randomUUID()}`;
 		const incompleteOrderId = `incomplete-${randomUUID()}`;
+		const sha = (ch: string) => `sha256:${ch.repeat(64)}`;
 		await sql.unsafe(
 			`INSERT INTO poly_copy_trade_fills (
 				billing_account_id, created_by_user_id, target_id, fill_id, market_id,
-				observed_at, client_order_id, order_id, status, mode, algorithm_id, shares, attributes
+				observed_at, client_order_id, order_id, status, mode,
+				algorithm_id, algorithm_version_id, config_hash, input_snapshot_id,
+				assignment_id, correlation_id, shares, attributes
 			) VALUES
-			($1, $2, $3, $4, $5, $6::timestamptz, $7, $8, 'filled', 'live', $9, 30, jsonb_build_object('token_id', $10::text)),
-			($1, $2, $3, $11, $5, $6::timestamptz, $12, $13, 'partial', 'live', $9, 5, jsonb_build_object('token_id', $10::text))`,
+			($1, $2, $3, $4, $5, $6::timestamptz, $7, $8, 'filled', 'live',
+			 $9, $10, $11, $12, $13, $14, 30, jsonb_build_object('token_id', $15::text)),
+			($1, $2, $3, $16, $5, $6::timestamptz, $17, $18, 'partial', 'live',
+			 $9, $10, $11, $12, $19, $20, 5, jsonb_build_object('token_id', $15::text))`,
 			[
 				ACCOUNT,
 				OWNER,
@@ -275,10 +280,17 @@ describe("poly_twin_replay_orders & poly.twin-fidelity@1 readers (task.179107119
 				randomUUID(),
 				completeOrderId,
 				ALGO,
+				sha("a"),
+				sha("b"),
+				sha("c"),
+				randomUUID(),
+				randomUUID(),
 				TOKEN,
 				randomUUID(),
 				randomUUID(),
 				incompleteOrderId,
+				randomUUID(),
+				randomUUID(),
 			],
 		);
 		for (let i = 0; i < 30; i += 1) {
@@ -340,23 +352,32 @@ describe("poly_twin_replay_orders & poly.twin-fidelity@1 readers (task.179107119
 		expect(err.complete).toBe(true);
 		expect(err.value).toBeCloseTo(2 / 90, 6);
 
-		// Verify index scan with seqscan off after ANALYZE.
+		// Verify index scan with seqscan off after ANALYZE (first page and continuation cursor).
 		await sql.unsafe("ANALYZE poly_twin_replay_orders");
-		const plan = await sql.begin(async (tx) => {
-			await tx.unsafe("SET LOCAL enable_seqscan = off");
-			return tx.unsafe(`EXPLAIN ${TWIN_REPLAY_PAGE_SQL}`, [
-				ACCOUNT,
-				TWIN_REPLAY_ENGINE_VERSION,
-				new Date(START_MS).toISOString(),
-				new Date(END_MS).toISOString(),
-				null,
-				null,
-				100,
-			]);
-		});
-		const planText = plan
-			.map((r) => String((r as { "QUERY PLAN"?: string })["QUERY PLAN"] ?? ""))
-			.join("\n");
-		expect(planText).toContain("poly_twin_replay_orders_account_src_ver_obs_idx");
+		for (const [cursorTs, cursorOid] of [
+			[null, null],
+			[TIED_ISO, "live-0"],
+		] as const) {
+			const plan = await sql.begin(async (tx) => {
+				await tx.unsafe("SET LOCAL enable_seqscan = off");
+				return tx.unsafe(`EXPLAIN ${TWIN_REPLAY_PAGE_SQL}`, [
+					ACCOUNT,
+					TWIN_REPLAY_ENGINE_VERSION,
+					new Date(START_MS).toISOString(),
+					new Date(END_MS).toISOString(),
+					cursorTs,
+					cursorOid,
+					100,
+				]);
+			});
+			const planText = plan
+				.map((r) =>
+					String((r as { "QUERY PLAN"?: string })["QUERY PLAN"] ?? ""),
+				)
+				.join("\n");
+			expect(planText).toContain(
+				"poly_twin_replay_orders_account_src_ver_obs_idx",
+			);
+		}
 	});
 });

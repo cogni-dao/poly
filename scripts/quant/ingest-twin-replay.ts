@@ -8,7 +8,8 @@
  *
  * Defaults to dry-run (validates every line and prints counts); pass `--apply` with
  * `DATABASE_SERVICE_URL` set to write rows via `upsertTwinReplayOrders`.
- * Never guesses missing version keys, never fabricates zero for null values, and never logs DSNs.
+ * Never guesses missing version keys, never fabricates zero for null values, rejects duplicate
+ * `order_id`s, and never logs DSNs. Dependency-free aside from root `postgres`.
  */
 
 // biome-ignore-all lint/suspicious/noConsole: CLI script
@@ -17,56 +18,94 @@
 import fs from "node:fs";
 import path from "node:path";
 import postgres from "postgres";
-import { z } from "zod";
 import {
 	TWIN_REPLAY_ENGINE_VERSION,
 	TWIN_REPLAY_EXCLUSION_REASONS,
 	TWIN_REPLAY_SOURCES,
+	type TwinReplayExclusionReason,
 	type TwinReplayOrderRowInput,
 	type TwinReplaySource,
 	upsertTwinReplayOrders,
 } from "../../app/src/adapters/server/db/twin-replay-orders";
 
-const ReplayJsonlRecordSchema = z.object({
-	order_id: z.string().min(1),
-	observed_at: z.string().datetime({ offset: true }),
-	condition_id: z.string().min(1),
-	token_id: z.string().min(1),
-	side: z.enum(["BUY", "SELL"]),
-	limit_price: z.number().finite().positive(),
-	size_shares: z.number().finite().positive(),
-	placed_ms: z.number().finite().nullable(),
-	cancel_ms: z.number().finite().nullable(),
-	algorithm_id: z.string().min(1).nullable(),
-	planner_digest: z.string().min(1).nullable(),
-	config_hash: z.string().min(1).nullable(),
-	tape_id: z.string().min(1).nullable(),
-	tape_gap_free: z.boolean(),
-	live_filled_shares: z.number().finite().nullable(),
-	live_fill_count: z.number().int().min(0).nullable(),
-	live_fee_usdc: z.number().finite().nullable(),
-	live_markout_30s: z.number().finite().nullable(),
-	twin_filled_shares_queue_on: z.number().finite().nullable(),
-	twin_filled_shares_queue_off: z.number().finite().nullable(),
-	twin_fill_count_queue_on: z.number().int().min(0).nullable(),
-	twin_fee_queue_on: z.number().finite().nullable(),
-	twin_markout_30s_queue_on: z.number().finite().nullable(),
-	order_class: z.string().min(1),
-	exclusion_reason: z.enum(TWIN_REPLAY_EXCLUSION_REASONS).nullable(),
-});
+const UUID_RE =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_OFFSET_RE =
+	/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const SOURCE_SET = new Set<string>(TWIN_REPLAY_SOURCES);
+const EXCLUSION_SET = new Set<string>(TWIN_REPLAY_EXCLUSION_REASONS);
 
-const ArgsSchema = z.object({
-	input: z.string().min(1),
-	billingAccountId: z.string().uuid(),
-	source: z.enum(TWIN_REPLAY_SOURCES),
-	engineVersion: z.string().min(1),
-	apply: z.boolean(),
-});
+interface CliArgs {
+	input: string;
+	billingAccountId: string;
+	source: TwinReplaySource;
+	engineVersion: string;
+	apply: boolean;
+}
 
-function parseArgs(argv: readonly string[]): z.infer<typeof ArgsSchema> {
+function asObject(raw: unknown): Record<string, unknown> {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		throw new Error("expected JSON object");
+	}
+	return raw as Record<string, unknown>;
+}
+
+function reqNonEmptyString(obj: Record<string, unknown>, key: string): string {
+	const v = obj[key];
+	if (typeof v !== "string" || v.length === 0) {
+		throw new Error(`${key} must be a non-empty string`);
+	}
+	return v;
+}
+
+function optNonEmptyString(
+	obj: Record<string, unknown>,
+	key: string,
+): string | null {
+	const v = obj[key];
+	if (v === null || v === undefined) return null;
+	if (typeof v !== "string" || v.length === 0) {
+		throw new Error(`${key} must be a non-empty string or null`);
+	}
+	return v;
+}
+
+function reqPositiveFinite(obj: Record<string, unknown>, key: string): number {
+	const v = obj[key];
+	if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
+		throw new Error(`${key} must be a positive finite number`);
+	}
+	return v;
+}
+
+function optFinite(obj: Record<string, unknown>, key: string): number | null {
+	const v = obj[key];
+	if (v === null || v === undefined) return null;
+	if (typeof v !== "number" || !Number.isFinite(v)) {
+		throw new Error(`${key} must be a finite number or null`);
+	}
+	return v;
+}
+
+function optInt(
+	obj: Record<string, unknown>,
+	key: string,
+	min?: number,
+): number | null {
+	const v = optFinite(obj, key);
+	if (v === null) return null;
+	if (!Number.isInteger(v) || (min !== undefined && v < min)) {
+		throw new Error(
+			`${key} must be an integer${min !== undefined ? ` >= ${min}` : ""} or null`,
+		);
+	}
+	return v;
+}
+
+function parseArgs(argv: readonly string[]): CliArgs {
 	let input = "";
 	let billingAccountId = "";
-	let source: TwinReplaySource | "" = "";
+	let source = "";
 	let engineVersion = TWIN_REPLAY_ENGINE_VERSION;
 	let apply = false;
 	for (let i = 0; i < argv.length; i += 1) {
@@ -74,63 +113,87 @@ function parseArgs(argv: readonly string[]): z.infer<typeof ArgsSchema> {
 		if (flag === "--input") input = argv[++i] ?? "";
 		else if (flag === "--billing-account-id")
 			billingAccountId = argv[++i] ?? "";
-		else if (flag === "--source")
-			source = (argv[++i] ?? "") as TwinReplaySource;
+		else if (flag === "--source") source = argv[++i] ?? "";
 		else if (flag === "--engine-version") engineVersion = argv[++i] ?? "";
 		else if (flag === "--apply") apply = true;
 		else throw new Error(`unknown flag: ${flag}`);
 	}
-	return ArgsSchema.parse({
+	if (!input) throw new Error("--input is required");
+	if (!UUID_RE.test(billingAccountId)) {
+		throw new Error("--billing-account-id must be a UUID");
+	}
+	if (!SOURCE_SET.has(source)) {
+		throw new Error("--source must be 'live' or 'paper'");
+	}
+	if (!engineVersion) throw new Error("--engine-version must be non-empty");
+	return {
 		input,
 		billingAccountId,
-		source,
+		source: source as TwinReplaySource,
 		engineVersion,
 		apply,
-	});
+	};
 }
 
-function toRow(
-	raw: unknown,
-	args: z.infer<typeof ArgsSchema>,
-): TwinReplayOrderRowInput {
-	const rec = ReplayJsonlRecordSchema.parse(raw);
+function toRow(raw: unknown, args: CliArgs): TwinReplayOrderRowInput {
+	const obj = asObject(raw);
+	const observedAt = reqNonEmptyString(obj, "observed_at");
+	if (!ISO_OFFSET_RE.test(observedAt) || !Number.isFinite(Date.parse(observedAt))) {
+		throw new Error("observed_at must be an ISO-8601 timestamp with offset");
+	}
+	const side = reqNonEmptyString(obj, "side");
+	if (side !== "BUY" && side !== "SELL") {
+		throw new Error("side must be 'BUY' or 'SELL'");
+	}
+	const tapeGapFree = obj.tape_gap_free;
+	if (typeof tapeGapFree !== "boolean") {
+		throw new Error("tape_gap_free must be a boolean");
+	}
+	const rawExclusion = optNonEmptyString(obj, "exclusion_reason");
+	if (rawExclusion !== null && !EXCLUSION_SET.has(rawExclusion)) {
+		throw new Error(`invalid exclusion_reason: ${rawExclusion}`);
+	}
+	const algorithmId = optNonEmptyString(obj, "algorithm_id");
+	const plannerDigest = optNonEmptyString(obj, "planner_digest");
+	const configHash = optNonEmptyString(obj, "config_hash");
 	const versionComplete =
-		rec.algorithm_id !== null &&
-		rec.planner_digest !== null &&
-		rec.config_hash !== null;
+		algorithmId !== null && plannerDigest !== null && configHash !== null;
 	// Never allow an unjournaled row to bypass `version_unjournaled` and trigger `config_changed`.
-	const exclusionReason = versionComplete
-		? rec.exclusion_reason
+	const exclusionReason: TwinReplayExclusionReason | null = versionComplete
+		? (rawExclusion as TwinReplayExclusionReason | null)
 		: "version_unjournaled";
 	return {
 		billing_account_id: args.billingAccountId,
-		order_id: rec.order_id,
+		order_id: reqNonEmptyString(obj, "order_id"),
 		engine_version: args.engineVersion,
 		source: args.source,
 		state: "final",
-		observed_at: rec.observed_at,
-		condition_id: rec.condition_id,
-		token_id: rec.token_id,
-		side: rec.side,
-		limit_price: rec.limit_price,
-		size_shares: rec.size_shares,
-		placed_ms: rec.placed_ms,
-		cancel_ms: rec.cancel_ms,
-		algorithm_id: rec.algorithm_id,
-		planner_digest: rec.planner_digest,
-		config_hash: rec.config_hash,
-		tape_id: rec.tape_id,
-		tape_gap_free: rec.tape_gap_free,
-		live_filled_shares: rec.live_filled_shares,
-		live_fill_count: rec.live_fill_count,
-		live_fee_usdc: rec.live_fee_usdc,
-		live_markout_30s: rec.live_markout_30s,
-		twin_filled_shares_queue_on: rec.twin_filled_shares_queue_on,
-		twin_filled_shares_queue_off: rec.twin_filled_shares_queue_off,
-		twin_fill_count_queue_on: rec.twin_fill_count_queue_on,
-		twin_fee_queue_on: rec.twin_fee_queue_on,
-		twin_markout_30s_queue_on: rec.twin_markout_30s_queue_on,
-		order_class: rec.order_class,
+		observed_at: observedAt,
+		condition_id: reqNonEmptyString(obj, "condition_id"),
+		token_id: reqNonEmptyString(obj, "token_id"),
+		side,
+		limit_price: reqPositiveFinite(obj, "limit_price"),
+		size_shares: reqPositiveFinite(obj, "size_shares"),
+		placed_ms: optInt(obj, "placed_ms"),
+		cancel_ms: optInt(obj, "cancel_ms"),
+		algorithm_id: algorithmId,
+		planner_digest: plannerDigest,
+		config_hash: configHash,
+		tape_id: optNonEmptyString(obj, "tape_id"),
+		tape_gap_free: tapeGapFree,
+		live_filled_shares: optFinite(obj, "live_filled_shares"),
+		live_fill_count: optInt(obj, "live_fill_count", 0),
+		live_fee_usdc: optFinite(obj, "live_fee_usdc"),
+		live_markout_30s: optFinite(obj, "live_markout_30s"),
+		twin_filled_shares_queue_on: optFinite(obj, "twin_filled_shares_queue_on"),
+		twin_filled_shares_queue_off: optFinite(
+			obj,
+			"twin_filled_shares_queue_off",
+		),
+		twin_fill_count_queue_on: optInt(obj, "twin_fill_count_queue_on", 0),
+		twin_fee_queue_on: optFinite(obj, "twin_fee_queue_on"),
+		twin_markout_30s_queue_on: optFinite(obj, "twin_markout_30s_queue_on"),
+		order_class: reqNonEmptyString(obj, "order_class"),
 		exclusion_reason: exclusionReason,
 	};
 }
@@ -142,9 +205,15 @@ async function main(): Promise<void> {
 		.readFileSync(filePath, "utf8")
 		.split(/\r?\n/)
 		.filter((line) => line.trim().length > 0);
+	const seenOrderIds = new Set<string>();
 	const rows = lines.map((line, index) => {
 		try {
-			return toRow(JSON.parse(line), args);
+			const row = toRow(JSON.parse(line), args);
+			if (seenOrderIds.has(row.order_id)) {
+				throw new Error(`duplicate order_id: ${row.order_id}`);
+			}
+			seenOrderIds.add(row.order_id);
+			return row;
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
 			throw new Error(`invalid record at line ${index + 1}: ${msg}`);

@@ -293,10 +293,12 @@ export async function deleteExpiredTwinReplayOrders(
 	cutoffIso: string,
 	limit: number = TWIN_REPLAY_RETENTION_BATCH_SIZE,
 ): Promise<number> {
-	const safeLimit = Math.max(
-		1,
-		Math.min(Math.trunc(limit), TWIN_REPLAY_RETENTION_BATCH_SIZE),
-	);
+	const safeLimit = Number.isFinite(limit)
+		? Math.max(
+				1,
+				Math.min(Math.trunc(limit), TWIN_REPLAY_RETENTION_BATCH_SIZE),
+			)
+		: TWIN_REPLAY_RETENTION_BATCH_SIZE;
 	return sql.begin(async (tx) => {
 		await tx.unsafe("SET LOCAL statement_timeout = '2s'");
 		const res = await tx.unsafe(

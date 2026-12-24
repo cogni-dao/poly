@@ -222,6 +222,9 @@ export function mapTwinReplayRow(row: TwinReplayDbRow): TwinReplayRecord {
 	if (!Number.isFinite(placedMs)) {
 		throw readError("twin_replay_invalid_placed_ms");
 	}
+	if (row.state !== "pending" && row.state !== "final") {
+		throw readError("twin_replay_invalid_state");
+	}
 	if (row.state === "pending") {
 		// Pending orders stay in the denominator as unreplayed (never dropped, never zero-filled).
 		return {
@@ -371,10 +374,13 @@ export function createTwinReplayReader(deps: {
 	timeoutMs?: number;
 }): TwinReplayReader {
 	const engineVersion = deps.engineVersion ?? TWIN_REPLAY_ENGINE_VERSION;
-	const pageSize = Math.max(
-		1,
-		Math.min(deps.pageSize ?? TWIN_REPLAY_PAGE_SIZE, TWIN_REPLAY_PAGE_SIZE),
-	);
+	const requestedPageSize = deps.pageSize ?? TWIN_REPLAY_PAGE_SIZE;
+	const pageSize = Number.isFinite(requestedPageSize)
+		? Math.max(
+				1,
+				Math.min(Math.trunc(requestedPageSize), TWIN_REPLAY_PAGE_SIZE),
+			)
+		: TWIN_REPLAY_PAGE_SIZE;
 	const timeoutMs = deps.timeoutMs ?? TWIN_REPLAY_READ_TIMEOUT_MS;
 	return async (
 		window: TwinFidelityWindow,
@@ -436,13 +442,14 @@ export function createTwinReplayReader(deps: {
 				if (records.length === 0) {
 					return { status: "source_absent" };
 				}
+				if (latestUpdatedAtMs === 0) {
+					throw readError("twin_replay_invalid_updated_at");
+				}
 				return {
 					status: "ok",
 					records,
 					complete: !truncated,
-					read_at: new Date(
-						latestUpdatedAtMs || window.endMs,
-					).toISOString(),
+					read_at: new Date(latestUpdatedAtMs).toISOString(),
 				};
 			},
 		);

@@ -411,7 +411,7 @@ def test_records_jsonl_emits_one_unjournaled_record_per_order_with_cancel_ms(tmp
         assert r1.status_code == 200
         oid = r1.json()["order_id"]
         s.play(s.at(92))
-        assert s.cancel(oid) == 200
+        assert s.cancel(oid) == 204
         s.play(s.at(95))
     out_jsonl = tmp_path / "records.jsonl"
     report = rt.run([str(s.root)], records_out=out_jsonl)

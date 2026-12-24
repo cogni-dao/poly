@@ -180,6 +180,8 @@ class Replay:
     def cancel(self, row: dict[str, Any], boot: str) -> None:
         rec = self.orders.get((boot, row["order_id"] or ""))
         live_canceled = row["result"] == "canceled"
+        if rec is not None and live_canceled and rec.get("cancel_ns") is None and row.get("applied_ns"):
+            rec["cancel_ns"] = int(row["applied_ns"])
         if rec is None or rec.get("po") is None:
             self.cancels["no_replay_order"] += 1
             return
@@ -188,8 +190,6 @@ class Replay:
             self.cancels["account_gone"] += 1
             return
         replay_canceled = account.cancel(rec["po"])
-        if rec.get("cancel_ns") is None and row.get("applied_ns"):
-            rec["cancel_ns"] = int(row["applied_ns"])
         self.cancels["agree" if replay_canceled == live_canceled else "disagree"] += 1
         self._note_faults(self.feed.now_ns())
 
@@ -365,7 +365,7 @@ def per_order_records(replay: Replay, fills_by_order: dict[tuple[str, str], list
     `paper_commands` carries no `(algorithm_id, planner_digest, config_hash)` triple, so those
     stay None and `exclusion_reason` stays `"version_unjournaled"` — never guessed.
     """
-    tape_gap_free = len(replay.feed.tape_gaps) == 0
+    tape_gap_free = len(replay.feed.tape_gaps) == 0 and len(replay.feed.read_errors) == 0
     out: list[dict[str, Any]] = []
     for (boot_id, oid), rec in replay.orders.items():
         cmd = rec["live"]
@@ -453,6 +453,7 @@ def run(
     replay.run(commands)
     if records_out is not None:
         lines = [json.dumps(item, separators=(",", ":"), default=str) for item in per_order_records(replay, fills_by_order)]
+        records_out.parent.mkdir(parents=True, exist_ok=True)
         records_out.write_text("\n".join(lines) + ("\n" if lines else ""))
     report = score(replay, fills_by_order)
     report["tape"] = {
