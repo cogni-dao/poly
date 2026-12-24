@@ -54,6 +54,7 @@ import {
 	mean,
 	NEUTRAL_FACTS,
 	pairedDifference,
+	pairingStats,
 	parseCaptureLine,
 	parseConfigSpec,
 	type RealFill,
@@ -198,6 +199,10 @@ function printRun(
 		);
 	console.log(
 		`\nsummary ${name}: fills ${all.length}; markout 60s mean ${mean(m60).toFixed(2)} c/sh (n ${m60.length}); 300s mean ${mean(m300).toFixed(2)} c/sh (n ${m300.length}); markets with fills ${markets.filter((m) => m.fills > 0).length}; settled ${settled.length} net ${settled.reduce((a, m) => a + m.netUsdc, 0).toFixed(2)} USDC; unsettled ${markets.length - settled.length} (mark, not a result)`,
+	);
+	const pair = pairingStats(markets);
+	console.log(
+		`summary-pairing ${name}: pairing ${pair.pairingPct.toFixed(1)}% (${pair.matchedShares.toFixed(1)} of ${pair.heldShares.toFixed(1)} held shares matched); markets paired ${pair.marketsPaired} of ${pair.marketsWithFills} with fills; median pair cost ${pair.medianPairCost === null ? "n/a" : pair.medianPairCost.toFixed(4)} (whole-token VWAP, simulated lots, unsettled and settled markets together)`,
 	);
 }
 

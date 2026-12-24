@@ -970,6 +970,52 @@ export function eventNet(eventSlug: string, r: ReplayResult): EventNet {
 	};
 }
 
+export interface PairingStats {
+	/** Markets with at least one fill. */
+	readonly marketsWithFills: number;
+	/** Markets whose two legs both hold shares. */
+	readonly marketsPaired: number;
+	/** Held shares over every leg of every market, and the matched part (min of the two legs, counted on both legs). */
+	readonly heldShares: number;
+	readonly matchedShares: number;
+	/** 100 * matchedShares / heldShares (0 when nothing is held). */
+	readonly pairingPct: number;
+	/** Median over paired markets of whole-token VWAP leg A + leg B (production's pair-cost read); null when none. */
+	readonly medianPairCost: number | null;
+}
+
+/** How much of what a replay bought ended as matched pairs, and what a pair cost; held lots are the replay's own fills. */
+export function pairingStats(markets: readonly MarketResult[]): PairingStats {
+	let held = 0;
+	let matched = 0;
+	let withFills = 0;
+	const costs: number[] = [];
+	for (const m of markets) {
+		if (m.fills > 0) withFills += 1;
+		const legs = m.held.filter((h) => h.shares > 0);
+		held += legs.reduce((a, h) => a + h.shares, 0);
+		if (legs.length < 2) continue;
+		const [a, b] = legs as [(typeof legs)[number], (typeof legs)[number]];
+		matched += 2 * Math.min(a.shares, b.shares);
+		costs.push(a.costUsdc / a.shares + b.costUsdc / b.shares);
+	}
+	costs.sort((x, y) => x - y);
+	const mid = costs.length >> 1;
+	return {
+		marketsWithFills: withFills,
+		marketsPaired: costs.length,
+		heldShares: held,
+		matchedShares: matched,
+		pairingPct: held > 0 ? (100 * matched) / held : 0,
+		medianPairCost:
+			costs.length === 0
+				? null
+				: costs.length % 2
+					? (costs[mid] as number)
+					: ((costs[mid - 1] as number) + (costs[mid] as number)) / 2,
+	};
+}
+
 export function pairedDifference(
 	reference: readonly EventNet[],
 	versus: readonly EventNet[],

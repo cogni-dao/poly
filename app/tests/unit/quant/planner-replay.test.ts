@@ -10,6 +10,7 @@ import {
 	calibrate,
 	type PlanFn,
 	pairedDifference,
+	pairingStats,
 	parseCaptureText,
 	parseConfigSpec,
 	type ReplayOptions,
@@ -514,5 +515,57 @@ describe("planner replay CLI", () => {
 		expect(src).toContain("NEVER JUDGES A PRESET");
 		expect(src).toContain("git");
 		expect(src).toContain("MISMATCH");
+	});
+});
+
+describe("pairingStats", () => {
+	const mk = (
+		fills: number,
+		held: { shares: number; costUsdc: number }[],
+	): Parameters<typeof pairingStats>[0][number] => ({
+		conditionId: "c",
+		slug: "m",
+		fills,
+		costUsdc: 0,
+		valueUsdc: 0,
+		netUsdc: 0,
+		settled: true,
+		held: held.map((h, i) => ({ tokenId: `t${i}`, outcome: `o${i}`, ...h })),
+	});
+
+	it("counts matched shares on both legs and takes the median whole-token pair cost", () => {
+		const r = pairingStats([
+			// 10 @ 0.46 and 5 @ 0.50: matched 5 pairs (10 shares), pair cost 0.96
+			mk(3, [
+				{ shares: 10, costUsdc: 4.6 },
+				{ shares: 5, costUsdc: 2.5 },
+			]),
+			// 4 @ 0.49 and 4 @ 0.50: matched 4 pairs (8 shares), pair cost 0.99
+			mk(2, [
+				{ shares: 4, costUsdc: 1.96 },
+				{ shares: 4, costUsdc: 2.0 },
+			]),
+			// one leg only: held, never matched
+			mk(1, [{ shares: 5, costUsdc: 2.4 }]),
+			// no fills
+			mk(0, []),
+		]);
+		expect(r.marketsWithFills).toBe(3);
+		expect(r.marketsPaired).toBe(2);
+		expect(r.heldShares).toBe(28);
+		expect(r.matchedShares).toBe(18);
+		expect(r.pairingPct).toBeCloseTo((100 * 18) / 28, 10);
+		expect(r.medianPairCost).toBeCloseTo((0.96 + 0.99) / 2, 10);
+	});
+
+	it("is zero and null when nothing is held or paired", () => {
+		expect(pairingStats([])).toMatchObject({
+			pairingPct: 0,
+			medianPairCost: null,
+			marketsPaired: 0,
+		});
+		expect(
+			pairingStats([mk(1, [{ shares: 5, costUsdc: 2 }])]).medianPairCost,
+		).toBeNull();
 	});
 });
