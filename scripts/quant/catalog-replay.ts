@@ -33,14 +33,11 @@ import {
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { hashCanonical } from "../../app/src/features/algorithms/contract";
-import { MarketMakerConfigSchema } from "../../app/src/features/algorithms/market-maker/definition";
 import {
 	type MarketMakerConfig,
 	marketMakerGameStateKey,
 	planTwoSidedQuotes,
 } from "../../app/src/features/algorithms/market-maker/planner/plan";
-import { getMarketMakerPreset } from "../../app/src/features/algorithms/market-maker/presets";
 import { MARKET_MAKER_PLANNER_DIGEST } from "../../app/src/features/algorithms/market-maker/runtime/planner-digest";
 import {
 	type CatalogArmResult,
@@ -51,12 +48,8 @@ import {
 	REPLAY_CHOOSES_NEVER_JUDGES,
 	runCatalogReplay,
 } from "./catalog-replay-lib";
-import {
-	mean,
-	pairedDifference,
-	pairingLine,
-	parseConfigSpec,
-} from "./planner-replay-lib";
+import { mean, pairedDifference, pairingLine } from "./planner-replay-lib";
+import { resolveReplayConfig } from "./replay-config";
 
 const CATALOG_NEUTRAL_FACTS = Object.freeze([
 	"account.foreignExposure = [] (no other algorithm in the replay)",
@@ -257,27 +250,6 @@ export function writeCatalogReplayJsonAtomic(
 	}
 }
 
-function resolveConfig(spec: string): {
-	config: MarketMakerConfig;
-	hash: string;
-	overrides: Record<string, unknown>;
-} {
-	const { presetId, overrides } = parseConfigSpec(spec);
-	const preset = getMarketMakerPreset(presetId);
-	if (!preset) {
-		throw new Error(`no preset "${presetId}" in market-maker/presets.ts`);
-	}
-	const parsed = MarketMakerConfigSchema.parse({
-		...preset.config,
-		...overrides,
-	});
-	return {
-		config: parsed as MarketMakerConfig,
-		hash: hashCanonical(parsed),
-		overrides,
-	};
-}
-
 function resolvePythonBin(explicit: string | null): string {
 	const candidate = explicit || process.env.PAPER_SIDECAR_PYTHON || "python3";
 	try {
@@ -364,7 +336,7 @@ function f2(x: number | null): string {
 	return x === null ? "  None" : x.toFixed(2).padStart(6);
 }
 
-function printArm(arm: CatalogArmResult): void {
+function printArm(arm: CatalogArmResult, config: MarketMakerConfig): void {
 	const r = arm.result;
 	console.log(`\n=== config ${arm.spec}  ${arm.hash}  (${arm.accountId})`);
 	console.log(
@@ -400,7 +372,10 @@ function printArm(arm: CatalogArmResult): void {
 		.filter((x): x is number => x !== null && x !== undefined);
 	const settled = r.markets.filter((m) => m.settled);
 	const settledPriced = settled.filter((m) => Number.isFinite(m.netUsdc));
-	if (arm.spec.includes("hedgeCapBasis")) {
+	if (
+		arm.spec.includes("hedgeCapBasis") ||
+		config.hedgeCapBasis !== undefined
+	) {
 		console.log(
 			`\nhedge-cap ${arm.spec}: hedgeCapBound ${r.hedgeCapBound} of ${r.plans} plans (${r.plans > 0 ? ((100 * r.hedgeCapBound) / r.plans).toFixed(1) : "0.0"}%), hedgeLotsUnknown ${r.hedgeLotsUnknown}; SIMULATED LOTS (Nautilus fills), not production's`,
 		);
@@ -445,7 +420,7 @@ async function main(): Promise<void> {
 		.map((x) => x.trim())
 		.filter((x) => x !== "");
 	const specs = [args.config, ...versusArms];
-	const arms = specs.map((spec) => ({ spec, ...resolveConfig(spec) }));
+	const arms = specs.map((spec) => ({ spec, ...resolveReplayConfig(spec) }));
 
 	const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 	const repoDir = path.resolve(scriptDir, "../..");
@@ -574,7 +549,10 @@ async function main(): Promise<void> {
 			`catalog health: bootChanges ${report.health.bootChanges}, tapeGaps ${report.health.tapeGaps}, feedGapUnknownEvents ${report.health.feedGapUnknownEvents}, readErrors ${report.health.readErrors}, instrumentUpdates ${report.health.instrumentUpdates}, bookResets ${report.health.bookResets}, stateLostEvents ${report.health.stateLostEvents}, accountFaults ${report.health.accountFaults}, placeRefused ${report.health.placeRefused} ${JSON.stringify(report.health.placeRefusedByReason)}`,
 		);
 
-		for (const arm of report.arms) printArm(arm);
+		for (const [i, arm] of report.arms.entries()) {
+			const cfg = arms[i]?.config;
+			if (cfg) printArm(arm, cfg);
+		}
 
 		if (report.arms.length >= 2) {
 			const base = report.arms[0] as CatalogArmResult;

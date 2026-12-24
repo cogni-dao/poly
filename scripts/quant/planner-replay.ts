@@ -33,14 +33,11 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { hashCanonical } from "../../app/src/features/algorithms/contract";
-import { MarketMakerConfigSchema } from "../../app/src/features/algorithms/market-maker/definition";
 import {
 	type MarketMakerConfig,
 	marketMakerGameStateKey,
 	planTwoSidedQuotes,
 } from "../../app/src/features/algorithms/market-maker/planner/plan";
-import { getMarketMakerPreset } from "../../app/src/features/algorithms/market-maker/presets";
 import { MARKET_MAKER_PLANNER_DIGEST } from "../../app/src/features/algorithms/market-maker/runtime/planner-digest";
 import {
 	CALIBRATION_MIN_REAL_FILLS,
@@ -56,7 +53,6 @@ import {
 	pairedDifference,
 	pairingLine,
 	parseCaptureLine,
-	parseConfigSpec,
 	type RealFill,
 	type ReplayEvent,
 	type ReplayResult,
@@ -66,6 +62,7 @@ import {
 	runReplay,
 } from "./planner-replay-lib";
 import { loadRuns, runsKey, saveRuns } from "./planner-replay-runs";
+import { resolveReplayConfig } from "./replay-config";
 
 const LABEL = "REPLAY: CHOOSES AN EXPERIMENT, NEVER JUDGES A PRESET";
 
@@ -118,15 +115,8 @@ export function resolveConfig(spec: string): {
 	config: MarketMakerConfig;
 	hash: string;
 } {
-	const { presetId, overrides } = parseConfigSpec(spec);
-	const preset = getMarketMakerPreset(presetId);
-	if (!preset)
-		throw new Error(`no preset "${presetId}" in market-maker/presets.ts`);
-	const parsed = MarketMakerConfigSchema.parse({
-		...preset.config,
-		...overrides,
-	});
-	return { config: parsed as MarketMakerConfig, hash: hashCanonical(parsed) };
+	const { config, hash } = resolveReplayConfig(spec);
+	return { config, hash };
 }
 
 async function readCapture(file: string): Promise<Capture> {
@@ -165,6 +155,7 @@ const f2 = (x: number | null): string =>
 function printRun(
 	name: string,
 	hash: string,
+	config: MarketMakerConfig,
 	results: { slug: string; r: ReplayResult }[],
 ): void {
 	console.log(`\n=== config ${name}  ${hash}`);
@@ -193,7 +184,7 @@ function printRun(
 	const plans = results.reduce((a, x) => a + x.r.plans, 0);
 	const bound = results.reduce((a, x) => a + x.r.hedgeCapBound, 0);
 	const lotsUnknown = results.reduce((a, x) => a + x.r.hedgeLotsUnknown, 0);
-	if (name.includes("hedgeCapBasis"))
+	if (name.includes("hedgeCapBasis") || config.hedgeCapBasis !== undefined)
 		console.log(
 			`\nhedge-cap ${name}: hedgeCapBound ${bound} of ${plans} plans (${plans > 0 ? ((100 * bound) / plans).toFixed(1) : "0.0"}%), hedgeLotsUnknown ${lotsUnknown}; SIMULATED LOTS (the replay's own fills), not production's`,
 		);
@@ -256,9 +247,9 @@ async function main(): Promise<void> {
 		.map((x) => x.trim())
 		.filter((x) => x !== "");
 	const specs = [args.config, ...versusArms];
-	const resolved = specs.map((s) => ({ spec: s, ...resolveConfig(s) }));
+	const resolved = specs.map((s) => ({ spec: s, ...resolveReplayConfig(s) }));
 	const warnings = resolved.flatMap((c) =>
-		replayWarnings(c.spec, c.config, parseConfigSpec(c.spec).overrides),
+		replayWarnings(c.spec, c.config, c.overrides),
 	);
 	// A later wave (--load-runs) continues one report; the first wave printed the preamble.
 	if (!args.loadRuns) {
@@ -317,7 +308,12 @@ async function main(): Promise<void> {
 		return;
 	}
 	for (const [i, c] of resolved.entries())
-		printRun(c.spec, c.hash, runs[i] as { slug: string; r: ReplayResult }[]);
+		printRun(
+			c.spec,
+			c.hash,
+			c.config,
+			runs[i] as { slug: string; r: ReplayResult }[],
+		);
 
 	if (resolved.length >= 2) {
 		// Segments of one event (a -b continuation shares the event slug) sum into one event; a no-fill event counts 0.

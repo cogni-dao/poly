@@ -21,6 +21,10 @@ import {
 	tstat,
 	wilson,
 } from "../../../../scripts/quant/planner-replay-lib";
+import {
+	RN1_V2_REFERENCE_CONFIG,
+	resolveReplayConfig,
+} from "../../../../scripts/quant/replay-config";
 import { hashCanonical } from "../../../src/features/algorithms/contract";
 import { MarketMakerConfigSchema } from "../../../src/features/algorithms/market-maker/definition";
 import {
@@ -593,5 +597,70 @@ describe("pairingStats", () => {
 		expect(
 			pairingStats([mk(1, [{ shares: 5, costUsdc: 2 }])]).medianPairCost,
 		).toBeNull();
+	});
+});
+
+describe("RN1_V2 planner replay (task.1791071299)", () => {
+	it("runs runReplay cleanly under RN1_V2 and forwards lots for hedgeCapBasis=unmatched", () => {
+		const { config } = resolveReplayConfig("RN1_V2");
+		expect(config).toEqual(RN1_V2_REFERENCE_CONFIG);
+		const t0 = 1_766_200_000_000;
+		const capture = parseCaptureText(
+			[
+				line({
+					kind: "header",
+					eventSlug: "nba-test-rn1-v2",
+					startedAtMs: t0,
+					markets: [
+						{
+							conditionId: `0x${"aa".repeat(32)}`,
+							slug: "nba-test-rn1-v2",
+							tokenIds: [A, B],
+							outcomes: ["Yes", "No"],
+						},
+					],
+				}),
+				line({
+					kind: "metadata",
+					recvMs: t0,
+					key: `0x${"aa".repeat(32)}`,
+					body: {
+						minimum_tick_size: 0.01,
+						minimum_order_size: 5,
+						neg_risk: false,
+						accepting_orders: true,
+						maker_base_fee: 0,
+					},
+				}),
+				line({
+					kind: "game",
+					recvMs: t0,
+					key: `0x${"aa".repeat(32)}`,
+					body: [
+						{
+							events: {
+								live: true,
+								ended: false,
+								startTime: new Date(t0 - 60_000).toISOString(),
+							},
+							closed: false,
+						},
+					],
+				}),
+				book(t0, A, "0.49", "0.51", "20"),
+				book(t0, B, "0.49", "0.51", "20"),
+				trade(t0 + 2_000, A, "0.48", "10", "SELL"),
+				book(t0 + 5_000, A, "0.49", "0.51", "20"),
+				book(t0 + 5_000, B, "0.49", "0.51", "20"),
+			].join("\n"),
+		);
+		const res = runReplay(
+			capture,
+			config,
+			{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+			OPTS,
+		);
+		expect(res.plans).toBeGreaterThan(0);
+		expect(res.hedgeLotsUnknown).toBe(0);
 	});
 });
