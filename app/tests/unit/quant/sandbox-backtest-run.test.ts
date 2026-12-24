@@ -18,6 +18,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	normalizeOrigin,
 	parseCliArgs,
+	readResponseTextBounded,
 	redactSecret,
 	runCli,
 } from "../../../../scripts/quant/sandbox-backtest-run";
@@ -77,6 +78,12 @@ describe("parseCliArgs & normalizeOrigin", () => {
 			"http://127.0.0.1:4100",
 		);
 		expect(normalizeOrigin("http://[::1]:4100")).toBe("http://[::1]:4100");
+	});
+
+	it("allows empty string --versus '' while still rejecting missing or flag-valued --versus", () => {
+		expect(parseCliArgs(["--versus", ""]).versus).toBe("");
+		expect(() => parseCliArgs(["--versus"])).toThrow();
+		expect(() => parseCliArgs(["--versus", "--json"])).toThrow();
 	});
 
 	it("rejects conflicting flags, remote http, query/fragment, creds, empty values, and invalid UUIDs", () => {
@@ -359,8 +366,14 @@ describe("runCli", () => {
 		expect(output).toContain("catalogHealth:");
 		expect(output).toContain("spec=R,requoteTicks=4");
 		expect(output).toContain("verdict=advance_to_paper");
+		expect(output).toContain("absRefNet=-2 absChalNet=-0.5");
+		expect(output).toContain("bindingCount=4 coverage=1");
+		expect(output).toContain(
+			"countermetrics=pairCost=null,unmatchedExposure=null,settledNet=-0.5",
+		);
 		expect(output).toContain("challengerStillNegative=true");
 		expect(output).toContain("REPLAY_CHOOSES_NEVER_JUDGES");
+		expect(output).not.toContain("error: unknown_error");
 		expect(output).not.toContain(API_KEY);
 	});
 
@@ -524,5 +537,61 @@ describe("runCli", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+
+	it("caps oversized HTTP response bodies and sanitizes non-allowlisted data.errorCode", async () => {
+		const oversizedStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new Uint8Array(64));
+				controller.enqueue(new Uint8Array(64));
+				controller.close();
+			},
+		});
+		await expect(
+			readResponseTextBounded(new Response(oversizedStream), 100),
+		).rejects.toThrow(/exceeds maximum allowed size of 100 bytes/);
+
+		const declaredTooBig = new Response("small", {
+			headers: { "content-length": "500" },
+		});
+		await expect(readResponseTextBounded(declaredTooBig, 100)).rejects.toThrow(
+			/exceeds maximum allowed size of 100 bytes/,
+		);
+
+		const smallOk = await readResponseTextBounded(
+			new Response('{"ok":true}'),
+			100,
+		);
+		expect(smallOk).toBe('{"ok":true}');
+
+		// A status payload whose errorCode carries an unlisted value/secret must never leak it.
+		const badCodeFetch = vi.fn().mockResolvedValueOnce(
+			jsonResponse({
+				runId: RUN_ID,
+				status: "failed",
+				phase: "failed",
+				commitSha: null,
+				envPrefix: "preview/",
+				bootId: "",
+				sinceHours: 24,
+				startedAt: "2026-12-24T00:00:00Z",
+				updatedAt: "2026-12-24T00:00:02Z",
+				errorCode: API_KEY,
+				message: `leaked ${API_KEY}`,
+				summary: null,
+				logTail: "",
+				note: "direction only",
+			}),
+		);
+		const rec = makeRecorder();
+		const res = await runCli(["--status", RUN_ID, "--json"], {
+			env: { COGNI_NODE_API_KEY: API_KEY },
+			fetchImpl: badCodeFetch as unknown as typeof fetch,
+			...rec,
+		});
+		expect(res.exitCode).toBe(1);
+		const combined = `${rec.out.join("\n")}\n${rec.err.join("\n")}`;
+		expect(combined).not.toContain(API_KEY);
+		expect(JSON.parse(rec.out.join("\n")).errorCode).toBe("unknown_error");
 	});
 });

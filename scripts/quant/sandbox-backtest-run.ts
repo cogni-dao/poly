@@ -53,6 +53,7 @@ const DEFAULT_ORIGIN = "https://poly.cognidao.org";
 const DEFAULT_POLL_MS = 5_000;
 const DEFAULT_TIMEOUT_S = 1_800;
 const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
 const USER_AGENT = "curl/8.7.1";
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const POSITIVE_INT_RE = /^[1-9][0-9]*$/;
@@ -152,11 +153,7 @@ class BacktestHttpError extends Error {
 	}
 }
 
-function parseStrictInt(
-	raw: string,
-	flag: string,
-	allowZero: boolean,
-): number {
+function parseStrictInt(raw: string, flag: string, allowZero: boolean): number {
 	const re = allowZero ? NON_NEG_INT_RE : POSITIVE_INT_RE;
 	if (!re.test(raw)) {
 		throw new BacktestCliError(
@@ -174,10 +171,13 @@ function requireValue(
 	argv: readonly string[],
 	index: number,
 	flag: string,
+	allowEmpty = false,
 ): string {
 	const value = argv[index];
-	if (value === undefined || value.trim().length === 0) {
-		throw new BacktestCliError(`${flag} requires a non-empty value`);
+	if (value === undefined || (!allowEmpty && value.trim().length === 0)) {
+		throw new BacktestCliError(
+			`${flag} requires a ${allowEmpty ? "value" : "non-empty value"}`,
+		);
 	}
 	if (value.startsWith("--")) {
 		throw new BacktestCliError(`${flag} requires a value`);
@@ -249,9 +249,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 	for (let i = 0; i < argv.length; i++) {
 		const flag = argv[i];
 		if (flag === undefined) continue;
-		const next = (): string => {
+		const next = (allowEmpty = false): string => {
 			i += 1;
-			return requireValue(argv, i, flag);
+			return requireValue(argv, i, flag, allowEmpty);
 		};
 		switch (flag) {
 			case "--help":
@@ -307,7 +307,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 				config = next();
 				break;
 			case "--versus":
-				versus = next();
+				versus = next(true);
 				break;
 			case "--heap-mb":
 				heapMb = parseStrictInt(next(), flag, false);
@@ -629,6 +629,66 @@ function buildValidatedStartInput(
 	return { input: parsed.data, patchMeta };
 }
 
+function sanitizeErrorCode(
+	code: string | null | undefined,
+	apiKey: string | null,
+	fallback: string | null = null,
+): string | null {
+	if (code === null || code === undefined || code === "") return null;
+	return ALLOWED_HTTP_ERROR_CODES.has(code)
+		? redactSecret(code, apiKey)
+		: fallback;
+}
+
+/** Read an HTTP response body up to `maxBytes`, aborting oversized streams before JSON.parse. */
+export async function readResponseTextBounded(
+	res: Response,
+	maxBytes: number = MAX_HTTP_RESPONSE_BYTES,
+): Promise<string> {
+	const contentLength = res.headers.get("content-length");
+	if (contentLength !== null && POSITIVE_INT_RE.test(contentLength.trim())) {
+		const declared = Number(contentLength.trim());
+		if (Number.isFinite(declared) && declared > maxBytes) {
+			if (res.body) {
+				await res.body.cancel().catch(() => undefined);
+			}
+			throw new BacktestCliError(
+				`server response exceeds maximum allowed size of ${maxBytes} bytes`,
+			);
+		}
+	}
+	if (!res.body) {
+		const buf = await res.arrayBuffer();
+		if (buf.byteLength > maxBytes) {
+			throw new BacktestCliError(
+				`server response exceeds maximum allowed size of ${maxBytes} bytes`,
+			);
+		}
+		return Buffer.from(buf).toString("utf8");
+	}
+	const reader = res.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			total += value.byteLength;
+			if (total > maxBytes) {
+				await reader.cancel().catch(() => undefined);
+				throw new BacktestCliError(
+					`server response exceeds maximum allowed size of ${maxBytes} bytes`,
+				);
+			}
+			chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	return Buffer.concat(chunks, total).toString("utf8");
+}
+
 async function requestJson(
 	fetchImpl: typeof fetch,
 	url: string,
@@ -651,16 +711,13 @@ async function requestJson(
 		reqInit.body = JSON.stringify(init.body);
 	}
 	const res = await fetchImpl(url, reqInit);
-	const rawText = await res.text();
+	const rawText = await readResponseTextBounded(res, MAX_HTTP_RESPONSE_BYTES);
 	if (!res.ok) {
 		let safeCode: string | null = null;
 		try {
 			const parsedErr = JSON.parse(rawText) as { error?: unknown };
-			if (
-				typeof parsedErr.error === "string" &&
-				ALLOWED_HTTP_ERROR_CODES.has(parsedErr.error)
-			) {
-				safeCode = parsedErr.error;
+			if (typeof parsedErr.error === "string") {
+				safeCode = sanitizeErrorCode(parsedErr.error, apiKey, null);
 			}
 		} catch {
 			// Ignore non-JSON error body; never echo raw upstream content.
@@ -703,10 +760,15 @@ function buildStatusSummaryPayload(
 			hash: entry.hash,
 			verdict: entry.reading.verdict,
 			relativeDelta: entry.reading.relativeDelta,
+			absoluteReferenceNet: entry.reading.absoluteReferenceNet,
+			absoluteChallengerNet: entry.reading.absoluteChallengerNet,
 			challengerStillNegative: entry.reading.challengerStillNegative,
+			bindingCount: entry.reading.bindingCount,
+			coverage: entry.reading.coverage,
+			countermetrics: entry.reading.countermetrics,
 			refusalReasons: entry.reading.refusalReasons,
 		})),
-		errorCode: data.errorCode,
+		errorCode: sanitizeErrorCode(data.errorCode, apiKey, "unknown_error"),
 		message: data.message ? redactSecret(data.message, apiKey) : null,
 		note: BACKTEST_NOTE,
 	};
@@ -741,8 +803,11 @@ function formatStatusHuman(
 		for (const r of summary.developmentReadings) {
 			const reasons =
 				r.refusalReasons.length > 0 ? r.refusalReasons.join(",") : "none";
+			const cm = r.countermetrics
+				? `pairCost=${r.countermetrics.pairCost ?? "null"},unmatchedExposure=${r.countermetrics.unmatchedExposure ?? "null"},settledNet=${r.countermetrics.settledNet ?? "null"}`
+				: "null";
 			lines.push(
-				`  - spec=${r.spec} hash=${r.hash} verdict=${r.verdict} relativeDelta=${r.relativeDelta ?? "null"} challengerStillNegative=${r.challengerStillNegative ?? "null"} refusalReasons=${reasons}`,
+				`  - spec=${r.spec} hash=${r.hash} verdict=${r.verdict} relativeDelta=${r.relativeDelta ?? "null"} absRefNet=${r.absoluteReferenceNet ?? "null"} absChalNet=${r.absoluteChallengerNet ?? "null"} challengerStillNegative=${r.challengerStillNegative ?? "null"} bindingCount=${r.bindingCount} coverage=${r.coverage} countermetrics=${cm} refusalReasons=${reasons}`,
 			);
 		}
 	}
@@ -964,9 +1029,8 @@ export async function runCli(
 		if (jsonMode) {
 			const safeErrCode =
 				err instanceof BacktestHttpError
-					? err.errorCode && ALLOWED_HTTP_ERROR_CODES.has(err.errorCode)
-						? redactSecret(err.errorCode, apiKey)
-						: `http_${err.status}`
+					? (sanitizeErrorCode(err.errorCode, apiKey, `http_${err.status}`) ??
+						`http_${err.status}`)
 					: "cli_error";
 			stdout(
 				JSON.stringify(
