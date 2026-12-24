@@ -41,7 +41,7 @@ Hosted paper venue for Poly. Each paper account owns one streaming NautilusTrade
 
 - `server.py` — FastAPI routes, request mapping, receipts, deadlines, bootId.
 - `paper_engine.py` — `Venue` (accounts, market admission, event fan-out, housekeeping) and `AccountEngine` (one `BacktestEngine` per account: `L2_MBP`, `trade_execution=True`, `queue_position` per `PAPER_QUEUE_POSITION`, `PolymarketFeeModel`, `use_message_queue=False`).
-- `live_feed.py` — one NT `TradingNode` with NT's `PolymarketDataClient` (public market WS, random placeholder credentials, no authenticated calls, no execution client) and a fan-out actor that hands every book delta, trade print and instrument update to the `Venue`.
+- `live_feed.py` — one NT `TradingNode` with NT's `PolymarketDataClient` (public market WS, random placeholder credentials, no authenticated calls, no execution client) and a fan-out actor that hands every book delta, trade print and instrument update to the `Venue`. Its instrument provider (`PrefetchingInstrumentProvider`) fetches each market's CLOB record once, 4 at a time: NT's own auto-load fetched them one instrument at a time and woke every subscribe only after the whole batch, which left a cold boot's first books 10-20 s away.
 - `recorder.py` — market-tape recorder (task.1791071223, hub `hosted-market-tape`); see Recorder below.
 - `catalog_feed.py` — `CatalogFeed`, a `MarketFeed` over recorded tape roots (local or fsspec/s3) with a simulated clock; see Replay below.
 - `replay_tape.py` — CLI: replays recorded `paper_commands` through `Venue` and scores them against `paper_fills`.

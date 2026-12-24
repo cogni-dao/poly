@@ -30,15 +30,20 @@ import signal
 import time
 from typing import Any, Optional
 
-from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_token_id
+from nautilus_trader.adapters.polymarket.common.symbol import (
+    get_polymarket_condition_id,
+    get_polymarket_token_id,
+)
 from nautilus_trader.adapters.polymarket.config import PolymarketDataClientConfig
 from nautilus_trader.adapters.polymarket.data import PolymarketDataClient
 from nautilus_trader.adapters.polymarket.factories import (
     PolymarketLiveDataClientFactory,
     get_polymarket_http_client,
-    get_polymarket_instrument_provider,
 )
-from nautilus_trader.adapters.polymarket.providers import PolymarketInstrumentProviderConfig
+from nautilus_trader.adapters.polymarket.providers import (
+    PolymarketInstrumentProvider,
+    PolymarketInstrumentProviderConfig,
+)
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.config import ActorConfig, LoggingConfig, TradingNodeConfig
 from nautilus_trader.live.node import TradingNode
@@ -54,6 +59,7 @@ EVENT_FEED_UP = "adapter.paper_sidecar.feed_up"
 
 CLIENT_NAME = "POLYMARKET"
 MONITOR_INTERVAL_SECONDS = 1.0
+INSTRUMENT_LOAD_CONCURRENCY = 4
 
 
 class PaperPolymarketDataClient(PolymarketDataClient):
@@ -100,6 +106,54 @@ class PaperPolymarketDataClient(PolymarketDataClient):
         return None
 
 
+class PrefetchingInstrumentProvider(PolymarketInstrumentProvider):
+    """NautilusTrader's instrument provider, loading each market once and
+    several markets at a time.
+
+    The client auto-loads every instrument it has not seen in one batch: it
+    fetches `GET /markets/{condition}` for each instrument id in turn (both
+    tokens of a market fetch the same record) and wakes every waiting
+    subscribe only after the whole batch is in. A cold sidecar that subscribes
+    its slate (120 tokens) therefore sends no WebSocket subscribe until about
+    120 sequential fetches finish. Here each market is fetched once, with up to
+    `INSTRUMENT_LOAD_CONCURRENCY` fetches in flight; the parent still parses
+    both tokens of every record, so the loaded instruments are the same.
+    """
+
+    _prefetch: dict[Any, "asyncio.Future[Any]"] = {}
+
+    async def _load_markets_seq(self, instrument_ids, filters=None, *, transient_condition_ids=None):  # type: ignore[no-untyped-def]
+        by_market: dict[str, Any] = {}
+        for iid in instrument_ids:
+            by_market.setdefault(get_polymarket_condition_id(iid), iid)
+        firsts = list(by_market.values())
+        gate = asyncio.Semaphore(INSTRUMENT_LOAD_CONCURRENCY)
+
+        async def fetch(iid: Any) -> Any:
+            async with gate:
+                return await super(PrefetchingInstrumentProvider, self)._fetch_market_for_load(
+                    iid, transient_condition_ids=transient_condition_ids
+                )
+
+        self._prefetch = {iid: asyncio.ensure_future(fetch(iid)) for iid in firsts}
+        try:
+            await super()._load_markets_seq(firsts, filters, transient_condition_ids=transient_condition_ids)
+        finally:
+            pending = list(self._prefetch.values())
+            self._prefetch = {}
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _fetch_market_for_load(self, instrument_id, *, transient_condition_ids):  # type: ignore[no-untyped-def]
+        task = self._prefetch.get(instrument_id)
+        if task is None:
+            return await super()._fetch_market_for_load(
+                instrument_id, transient_condition_ids=transient_condition_ids
+            )
+        return await task
+
+
 class PaperPolymarketDataClientFactory(PolymarketLiveDataClientFactory):
     created: Optional[PaperPolymarketDataClient] = None
 
@@ -116,7 +170,7 @@ class PaperPolymarketDataClientFactory(PolymarketLiveDataClientFactory):
             passphrase=config.passphrase,
             base_url=config.base_url_http,
         )
-        provider = get_polymarket_instrument_provider(
+        provider = PrefetchingInstrumentProvider(
             client=http_client,
             clock=clock,
             config=config.instrument_config,
