@@ -82,7 +82,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             # Pre-seed venv & node sentinels so the runner stops right at the fake python sync step.
             venv_bin = cache / "venv" / "bin"
             venv_bin.mkdir(parents=True)
-            (cache / "venv" / ".deps-nautilus-1.231.0-v1").write_text("")
+            (cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
             node_cache = cache / "node"
             (node_cache / "node_modules" / ".bin").mkdir(parents=True)
             (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
@@ -190,7 +190,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
 
             venv_bin = cache / "venv" / "bin"
             venv_bin.mkdir(parents=True, exist_ok=True)
-            (cache / "venv" / ".deps-nautilus-1.231.0-v1").write_text("")
+            (cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
             node_cache = cache / "node"
             (node_cache / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
             (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
@@ -492,7 +492,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
 
             venv_bin = cache / "venv" / "bin"
             venv_bin.mkdir(parents=True, exist_ok=True)
-            (cache / "venv" / ".deps-nautilus-1.231.0-v1").write_text("")
+            (cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
             node_cache = cache / "node"
             (node_cache / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
             (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
@@ -792,7 +792,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             req_file.write_text(json.dumps({"runId": run_id, "skipParity": True}))
             venv_bin = cache / "venv" / "bin"
             venv_bin.mkdir(parents=True)
-            (cache / "venv" / ".deps-nautilus-1.231.0-v1").write_text("")
+            (cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
             node_cache = cache / "node"
             (node_cache / "node_modules" / ".bin").mkdir(parents=True)
             (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
@@ -839,6 +839,85 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertIsNone(summary["catalogArms"])
             self.assertEqual(summary["waves"], 1)
             self.assertEqual(summary["maxWaveBytes"], 10)
+
+    def test_venv_installer_pins_catalog_server_deps_under_v2_sentinel(self) -> None:
+        bash_bin = _find_bash()
+        if not _bash_has_mapfile(bash_bin):
+            self.skipTest(f"{bash_bin} lacks mapfile (bash >= 4 required)")
+
+        run_id = "99999999-1111-4111-8111-111111111111"
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            fake_repo = tmp / "repo"
+            (fake_repo / "scripts" / "quant").mkdir(parents=True)
+            (fake_repo / "app").mkdir(parents=True)
+            shutil.copy2(RUNNER, fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh")
+            (fake_repo / "app" / "package.json").write_text('{"dependencies":{"zod":"^4.1.12"}}')
+            (fake_repo / "package.json").write_text('{"devDependencies":{"tsx":"^4.20.6"}}')
+
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            pip_log = tmp / "pip-args.txt"
+            fake_py3 = fake_bin / "python3"
+            fake_py3.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [ \"${1:-}\" = \"-m\" ] && [ \"${2:-}\" = \"venv\" ]; then\n"
+                "  venv=\"$3\"\n"
+                "  mkdir -p \"$venv/bin\"\n"
+                "  cat > \"$venv/bin/pip\" <<'PIP'\n"
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$@\" > '{pip_log}'\n"
+                "PIP\n"
+                "  chmod +x \"$venv/bin/pip\"\n"
+                "  cat > \"$venv/bin/python\" <<'PY'\n"
+                "#!/usr/bin/env bash\n"
+                "exit 1\n"
+                "PY\n"
+                "  chmod +x \"$venv/bin/python\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n"
+            )
+            fake_py3.chmod(0o755)
+
+            root = tmp / "backtest"
+            cache = tmp / "cache"
+            node_cache = cache / "node"
+            (node_cache / "node_modules" / ".bin").mkdir(parents=True)
+            (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
+            cur_run = root / "runs" / run_id
+            cur_run.mkdir(parents=True)
+            req_file = cur_run / "request.json"
+            req_file.write_text(json.dumps({"runId": run_id, "skipParity": True}))
+
+            env = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "BACKTEST_ROOT": str(root),
+                "BACKTEST_CACHE_DIR": str(cache),
+                "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                "POLY_TAPE_S3_BUCKET": "bucket",
+                "POLY_TAPE_S3_READ_KEY_ID": "k",
+                "POLY_TAPE_S3_READ_SECRET": "s",
+            }
+            subprocess.run(
+                [bash_bin, str(fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(req_file)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertTrue((cache / "venv" / ".deps-nautilus-1.231.0-v2").is_file())
+            pip_args = pip_log.read_text().splitlines()
+            for spec in (
+                "nautilus_trader[polymarket]==1.231.0",
+                "fastapi>=0.115,<0.116",
+                "uvicorn[standard]>=0.32,<0.33",
+                "pydantic>=2.9,<3",
+                "httpx>=0.27,<1",
+                "s3fs>=2024.6,<2027",
+                "boto3>=1.34,<2",
+            ):
+                self.assertIn(spec, pip_args)
 
 
 if __name__ == "__main__":

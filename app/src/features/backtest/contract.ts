@@ -10,7 +10,7 @@
  *   - REPLAY_CHOOSES_NEVER_JUDGES: outputs label planner replay as direction-only.
  *   - NO_SECRETS_IN_OUTPUT: scrubBacktestOutput redacts token/key shapes and caps length.
  *   - STRICT_INPUTS: every field entering the sandbox launcher is regex- and range-bounded.
- * Links: scripts/quant/run-sandbox-backtest.sh, .github/workflows/poly-backtest.yml
+ * Links: scripts/quant/run-sandbox-backtest.sh, app/src/bootstrap/capabilities/sandbox-backtest.ts
  * @public
  */
 

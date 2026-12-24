@@ -9,9 +9,10 @@
 #   2. Unsets all credential env vars immediately after copying read-only S3 vars to unexported
 #      locals, so pip, pnpm, replay_tape.py, planner-replay-tape.py (outbound Gamma HTTP), and
 #      planner-replay.ts never inherit any secret.
-#   3. Lazily installs and caches Python (nautilus_trader[polymarket]==1.231.0, pyarrow, s3fs,
-#      boto3) and minimal Node deps (tsx + zod pinned from package.json) inside
-#      $BACKTEST_CACHE_DIR — keeping the standard node-template-sandbox image unchanged.
+#   3. Lazily installs and caches Python (nautilus_trader[polymarket]==1.231.0, fastapi,
+#      uvicorn[standard], pydantic, httpx, s3fs, boto3) and minimal Node deps (tsx + zod
+#      pinned from package.json) inside $BACKTEST_CACHE_DIR — keeping the standard
+#      node-template-sandbox image unchanged.
 #   4. Syncs boot roots into the persistent LRU tape cache ($BACKTEST_CACHE_DIR/tape,
 #      capped at 4 GiB) via scripts/quant/sandbox_tape_sync.py, reusing objects by size/ETag.
 #   5. Runs sidecars/paper-trader/replay_tape.py only on boots lacking a matching parity
@@ -414,9 +415,9 @@ if [ -d "${BACKTEST_ROOT}/runs" ]; then
   fi
 fi
 
-# Cached Python venv (same pinned NautilusTrader version as sidecars/paper-trader/Dockerfile).
+# Cached Python venv (same pinned runtime deps as sidecars/paper-trader/Dockerfile, incl. catalog server).
 VENV_DIR="${CACHE_DIR}/venv"
-PY_SENTINEL="${VENV_DIR}/.deps-nautilus-1.231.0-v1"
+PY_SENTINEL="${VENV_DIR}/.deps-nautilus-1.231.0-v2"
 if [ ! -f "$PY_SENTINEL" ]; then
   check_disk "$CACHE_DIR" 2048 "python venv install"
   echo "[backtest] installing python deps into $VENV_DIR"
@@ -424,6 +425,10 @@ if [ ! -f "$PY_SENTINEL" ]; then
   python3 -m venv "$VENV_DIR"
   "$VENV_DIR/bin/pip" install --quiet --no-cache-dir \
     "nautilus_trader[polymarket]==1.231.0" \
+    "fastapi>=0.115,<0.116" \
+    "uvicorn[standard]>=0.32,<0.33" \
+    "pydantic>=2.9,<3" \
+    "httpx>=0.27,<1" \
     "s3fs>=2024.6,<2027" \
     "boto3>=1.34,<2"
   touch "$PY_SENTINEL"

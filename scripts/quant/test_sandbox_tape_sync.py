@@ -61,6 +61,38 @@ class TestSandboxTapeSync(unittest.TestCase):
         self.assertEqual(len(objs), 2)
         self.assertEqual(len(client.calls), 2)
 
+    def test_cli_list_scopes_prefix_to_boot_id(self) -> None:
+        env = {
+            "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+            "POLY_TAPE_S3_BUCKET": "tape-bucket",
+            "POLY_TAPE_S3_READ_KEY_ID": "key",
+            "POLY_TAPE_S3_READ_SECRET": "secret",
+        }
+        client_boot = FakeS3Client(
+            [
+                {
+                    "Contents": [{"Key": "preview/b1/data/a.parquet", "Size": 10, "LastModified": "2026-12-23T01:00:00Z"}],
+                    "IsTruncated": False,
+                }
+            ]
+        )
+        rc_boot = sync.run_cli(
+            ["list", "--env-prefix", "preview/", "--boot-id", "b1", "--since-hours", "0"],
+            env=env,
+            client_factory=lambda _cfg: client_boot,
+        )
+        self.assertEqual(rc_boot, 0)
+        self.assertEqual(client_boot.calls[0]["Prefix"], "preview/b1/")
+
+        client_all = FakeS3Client([{"Contents": [], "IsTruncated": False}])
+        rc_all = sync.run_cli(
+            ["list", "--env-prefix", "preview/", "--since-hours", "0"],
+            env=env,
+            client_factory=lambda _cfg: client_all,
+        )
+        self.assertEqual(rc_all, 0)
+        self.assertEqual(client_all.calls[0]["Prefix"], "preview/")
+
     def test_select_roots_filters_window_and_boot(self) -> None:
         now = dt.datetime(2026, 12, 23, 12, 0, 0, tzinfo=dt.timezone.utc)
         objs = [

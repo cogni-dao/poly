@@ -360,7 +360,7 @@ def score(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, A
 
 def per_order_records(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, Any]]]) -> list[dict[str, Any]]:
     """Emit one privacy-scoped JSONL record per accepted order for `ingest-twin-replay.ts`
-    (opt-in `--records-jsonl`; never written to the public `poly-backtest.yml` artifact).
+    (opt-in `--records-jsonl`; never written to public artifacts).
 
     `paper_commands` carries no `(algorithm_id, planner_digest, config_hash)` triple, so those
     stay None and `exclusion_reason` stays `"version_unjournaled"` — never guessed.
