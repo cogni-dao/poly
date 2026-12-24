@@ -69,6 +69,15 @@ def _run_deterministic_fill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, roo
         adv = client.post("/replay/advance-v1", json={"until_ns": t0 + 90 * 1_000_000_000})
         assert adv.status_code == 200, adv.text
         adv_body = adv.json()
+        assert set(adv_body) == {
+            "now_ns",
+            "boot_id",
+            "exhausted",
+            "instrument_updates",
+            "book_resets",
+            "tape_gap_count",
+            "read_error_count",
+        }
         assert adv_body["now_ns"] == t0 + 90 * 1_000_000_000
         assert adv_body["boot_id"] == "aaaaaaaaaaaa"
         assert adv_body["read_error_count"] == 0
@@ -76,8 +85,10 @@ def _run_deterministic_fill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, roo
         assert adv_body["exhausted"] is False
 
         state = client.get("/replay/state-v1").json()
+        assert set(state) == {"now_ns", "boot_id", "exhausted", "subscribed", "books"}
         assert state["now_ns"] == t0 + 90 * 1_000_000_000
         assert state["boot_id"] == "aaaaaaaaaaaa"
+        assert state["exhausted"] is False
         assert len(state["subscribed"]) == 2
         assert len(state["books"]) == 2
         for snap in state["books"].values():
@@ -86,7 +97,11 @@ def _run_deterministic_fill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, roo
 
         placed = client.post("/place-maker-order-v1", json=_maker_body(cond, tokens[1], "Bills", 0.43, "det-1"))
         assert placed.status_code == 200, placed.text
-        order_id = placed.json()["order_id"]
+        placed_body = placed.json()
+        order_id = placed_body["order_id"]
+        assert placed.headers["x-paper-boot-id"] == placed_body["bootId"]
+        assert placed_body["bootId"] == order_id.split("-")[1]
+        assert not (tmp_path / "should-not-record").exists()
 
         target_ms = (t0 + 105 * 1_000_000_000) // 1_000_000 + 1
         adv2 = client.post("/replay/advance-v1", json={"until_ms": target_ms})
@@ -100,6 +115,8 @@ def _run_deterministic_fill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, roo
         assert receipt["filled_size_usdc"] == pytest.approx(4.3)
         assert receipt["attributes"]["liquidity"][0] == "MAKER"
         return {
+            "order_id": order_id,
+            "bootId": receipt["bootId"],
             "status": receipt["status"],
             "total_shares": receipt["total_shares"],
             "fill_price": receipt["fill_price"],
@@ -120,6 +137,7 @@ def test_live_mode_returns_404_for_replay_endpoints(monkeypatch: pytest.MonkeyPa
         with TestClient(app) as client:
             assert client.post("/replay/advance-v1", json={"until_ns": 1}).status_code == 404
             assert client.post("/replay/advance-v1", json={}).status_code == 404
+            assert client.post("/replay/advance-v1", content=b"{bad", headers={"content-type": "application/json"}).status_code == 404
             assert client.get("/replay/state-v1").status_code == 404
 
 
@@ -135,7 +153,19 @@ def test_invalid_feed_and_catalog_env_fail_closed(tmp_path: Path, monkeypatch: p
         with TestClient(server.create_app()):
             pass
 
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", " , ")
+    with pytest.raises(ValueError, match="PAPER_CATALOG_ROOTS"):
+        with TestClient(server.create_app()):
+            pass
+
     monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(tmp_path))
+    monkeypatch.setenv("PAPER_CATALOG_STORAGE_OPTIONS", '{"secret":"super-secret-value"')
+    with pytest.raises(ValueError, match="must be valid JSON") as exc_info:
+        with TestClient(server.create_app()):
+            pass
+    assert "super-secret-value" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+
     monkeypatch.setenv("PAPER_CATALOG_STORAGE_OPTIONS", "[]")
     with pytest.raises(ValueError, match="JSON object"):
         with TestClient(server.create_app()):
@@ -161,14 +191,30 @@ def test_catalog_mode_validation_backwards_clock_and_deterministic_fills(tmp_pat
     monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
     app = server.create_app()
     with TestClient(app) as client:
-        # Both/neither/negative/bool rejected with 422.
-        for bad in ({}, {"until_ns": 10, "until_ms": 1}, {"until_ns": -1}, {"until_ms": -5}, {"until_ns": True}):
+        # Both/neither/negative/bool/extra/invalid_json rejected with 422.
+        for bad in (
+            {},
+            {"until_ns": 10, "until_ms": 1},
+            {"until_ns": -1},
+            {"until_ms": -5},
+            {"until_ns": True},
+            {"until_ms": False},
+            {"until_ns": 1.5},
+            {"until_ns": 10, "typo": 1},
+        ):
             assert client.post("/replay/advance-v1", json=bad).status_code == 422, bad
+        assert client.post("/replay/advance-v1", content=b"{bad", headers={"content-type": "application/json"}).status_code == 422
+
+        # Before any events replay, GET /replay/state-v1 shows empty books cleanly.
+        empty_state = client.get("/replay/state-v1")
+        assert empty_state.status_code == 200
+        assert empty_state.json()["books"] == {}
 
         # Order before raw_book fails fast (no 10s hang) with 422.
         early = client.post("/place-maker-order-v1", json=_maker_body(cond, tokens[0], "0", 0.50, "early"))
         assert early.status_code == 422
         assert early.json()["detail"] == "paper_maker_admission_refused"
+        assert cond not in app.state.venue.subscribed
 
         # Backwards clock rejected with 400.
         assert client.post("/replay/advance-v1", json={"until_ns": t0 + 10_000}).status_code == 200
@@ -197,15 +243,35 @@ def test_catalog_mode_resets_venue_on_simulated_boot_start_boundary(tmp_path: Pa
         placed = client.post("/place-maker-order-v1", json=_maker_body(cond, tokens[1], "1", 0.43, "before-boot"))
         assert placed.status_code == 200, placed.text
         oid = placed.json()["order_id"]
+        boot0 = placed.headers["x-paper-boot-id"]
+        assert placed.json()["bootId"] == boot0
         assert client.get("/orders", params=ACCOUNT).json()[0]["order_id"] == oid
 
-        # Cross the injected same-root boot_start marker: Venue resets cleanly.
+        # Cross the injected same-root boot_start marker: Venue resets cleanly
+        # with a distinct deterministic bootId (no order_id collision, 410 lost).
         after_restart = client.post("/replay/advance-v1", json={"until_ns": restart_ts})
         assert after_restart.status_code == 200
+        boot1 = after_restart.headers["x-paper-boot-id"]
+        assert boot1 != boot0
         assert client.get("/orders", params=ACCOUNT).json() == []
-        assert client.get(f"/orders/{oid}", params=ACCOUNT).status_code == 404
+        lost = client.get(f"/orders/{oid}", params=ACCOUNT)
+        assert lost.status_code == 410
+        assert lost.json()["detail"] == {"code": "simulator_state_lost", "issuedBoot": boot0, "currentBoot": boot1}
+        assert client.post(f"/orders/{oid}/cancel", params=ACCOUNT).status_code == 410
 
-        # Cross into root_b: active boot_id transitions cleanly and exhausts at end.
+        # A new order after crossing into root_b mints a distinct order_id
+        # (no silent collision) and prior order still answers 410.
+        to_b_ready = client.post("/replay/advance-v1", json={"until_ns": t0_b + 90 * 1_000_000_000})
+        assert to_b_ready.status_code == 200
+        boot2 = to_b_ready.headers["x-paper-boot-id"]
+        assert boot2 not in (boot0, boot1)
+        assert client.get(f"/orders/{oid}", params=ACCOUNT).status_code == 410
+        placed_b = client.post("/place-maker-order-v1", json=_maker_body(cond, tokens[1], "1", 0.43, "in-boot-b"))
+        assert placed_b.status_code == 200, placed_b.text
+        assert placed_b.json()["order_id"] != oid
+        assert placed_b.json()["bootId"] == boot2
+
+        # Exhaust root_b cleanly.
         to_b = client.post("/replay/advance-v1", json={"until_ns": t_end_b + 1})
         assert to_b.status_code == 200
         body = to_b.json()

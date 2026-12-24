@@ -36,6 +36,7 @@ queue or fee logic: those come from NautilusTrader.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -50,7 +51,7 @@ from typing import Any, AsyncIterator, Optional
 import httpx
 import nautilus_trader
 from fastapi import FastAPI, HTTPException, Request, Response
-from pydantic import BaseModel, Field, StrictBool, StrictInt, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 
 from paper_engine import (
     ENGINE_NAME,
@@ -170,8 +171,17 @@ class PlaceOrderRequest(BaseModel):
 
 
 class ReplayAdvanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     until_ns: Optional[StrictInt] = Field(None, ge=0)
     until_ms: Optional[StrictInt] = Field(None, ge=0)
+
+
+def _catalog_boot_id(active_boot: str, generation: int) -> str:
+    """Deterministic 12-hex boot id unique per simulated boot generation, so
+    same-root `boot_start` restarts never collide on `order_id` and cross-boot
+    lookups return `410 simulator_state_lost` consistently with live mode."""
+    return hashlib.sha256(f"catalog:{active_boot}:{generation}".encode("utf-8")).hexdigest()[:12]
 
 
 def _feed_config_from_environ(environ: Any) -> tuple[str, list[str], dict[str, Any]]:
@@ -188,7 +198,10 @@ def _feed_config_from_environ(environ: Any) -> tuple[str, list[str], dict[str, A
         raise ValueError("PAPER_CATALOG_ROOTS must be non-empty when PAPER_FEED=catalog")
     raw_opts = (environ.get("PAPER_CATALOG_STORAGE_OPTIONS") or "").strip()
     if raw_opts:
-        opts = json.loads(raw_opts)
+        try:
+            opts = json.loads(raw_opts)
+        except json.JSONDecodeError:
+            raise ValueError("PAPER_CATALOG_STORAGE_OPTIONS must be valid JSON") from None
         if not isinstance(opts, dict):
             raise ValueError("PAPER_CATALOG_STORAGE_OPTIONS must be a JSON object")
     else:
@@ -311,7 +324,7 @@ def _leg(req: PlaceOrderRequest, market: Market, condition: str, mode: str) -> t
     raise VenueError(422, "paper_outcome_unmapped", "outcome_unknown")
 
 
-def _prior_boot(order_id: str, key: str) -> Optional[str]:
+def _prior_boot(order_id: str, key: str, current_boot: str = BOOT_ID) -> Optional[str]:
     """The issuing boot of this account's well-formed order id when another
     process issued it (bug.5201). None for this boot's ids, other accounts'
     ids and malformed ids."""
@@ -322,16 +335,16 @@ def _prior_boot(order_id: str, key: str) -> Optional[str]:
     if len(parts) != 2:
         return None
     boot, raw = parts
-    if boot == BOOT_ID or not _BOOT_ID_SHAPE.fullmatch(boot) or not _UPSTREAM_ID_SHAPE.fullmatch(raw):
+    if boot == current_boot or not _BOOT_ID_SHAPE.fullmatch(boot) or not _UPSTREAM_ID_SHAPE.fullmatch(raw):
         return None
     return boot
 
 
-def _missing_order(order_id: str, account: AccountEngine) -> HTTPException:
+def _missing_order(order_id: str, account: AccountEngine, current_boot: str = BOOT_ID) -> HTTPException:
     """410 `simulator_state_lost` for a prior boot's id of this account: no
     paper state survives a restart, so that order's simulator is gone. 404
     otherwise."""
-    boot = _prior_boot(order_id, account.key)
+    boot = _prior_boot(order_id, account.key, current_boot)
     if boot is None:
         return HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
     log.info(
@@ -345,11 +358,11 @@ def _missing_order(order_id: str, account: AccountEngine) -> HTTPException:
     )
     return HTTPException(
         status_code=410,
-        detail={"code": ERROR_SIMULATOR_STATE_LOST, "issuedBoot": boot, "currentBoot": BOOT_ID},
+        detail={"code": ERROR_SIMULATOR_STATE_LOST, "issuedBoot": boot, "currentBoot": current_boot},
     )
 
 
-def _receipt(po: PaperOrder, outcome: Optional[str] = None) -> dict[str, Any]:
+def _receipt(po: PaperOrder, outcome: Optional[str] = None, boot_id: str = BOOT_ID) -> dict[str, Any]:
     """`OrderReceiptSchema` shape. Realized fields appear only once shares
     filled (bug.5018); they are NautilusTrader's fills, never the intent."""
     filled = po.filled_shares > 0
@@ -364,7 +377,7 @@ def _receipt(po: PaperOrder, outcome: Optional[str] = None) -> dict[str, Any]:
         "price": po.price,
         "originalSize": po.original_size,
         "sizeMatched": po.filled_shares,
-        "bootId": BOOT_ID,
+        "bootId": boot_id,
     }
     if po.fill_or_kill:
         attributes["placement"] = "market_fok"
@@ -382,7 +395,7 @@ def _receipt(po: PaperOrder, outcome: Optional[str] = None) -> dict[str, Any]:
         "filled_size_usdc": round(po.filled_notional, 6) if filled else 0.0,
         "submitted_at": po.submitted_at,
         "attributes": attributes,
-        "bootId": BOOT_ID,
+        "bootId": boot_id,
     }
     if filled:
         out["fill_price"] = po.avg_px if po.avg_px else po.filled_notional / po.filled_shares
@@ -441,14 +454,19 @@ def create_app(
                 if not discovered:
                     raise ValueError("PAPER_CATALOG_ROOTS matched no catalog tape roots")
 
+                boot_gen = {"n": 0}
+
                 def on_boot_change(_old: int, _new: int, _ts: int) -> None:
                     prev = app.state.venue
                     if prev is not None:
                         prev.stop()
+                        for old_acct in prev.accounts.values():
+                            old_acct.engine.dispose()
+                    boot_gen["n"] += 1
                     fresh = Venue(
                         the_feed,
                         the_source,
-                        boot_id=f"replay-{the_feed.active_boot}"[:24],
+                        boot_id=_catalog_boot_id(the_feed.active_boot, boot_gen["n"]),
                         queue_position=QUEUE_POSITION,
                         recorder=the_recorder,
                     )
@@ -460,7 +478,9 @@ def create_app(
                 the_feed = feed
             the_recorder = Recorder.disabled("catalog_mode")
             the_source = market_source or _make_catalog_market_source(the_feed)
-            venue_boot_id = f"replay-{the_feed.active_boot}"[:24] if hasattr(the_feed, "active_boot") else BOOT_ID
+            venue_boot_id = (
+                _catalog_boot_id(the_feed.active_boot, 0) if hasattr(the_feed, "active_boot") else BOOT_ID
+            )
         else:
             if feed is None:
                 from live_feed import LiveFeed
@@ -545,10 +565,16 @@ def create_app(
         lock = app.state.replay_lock
         return lock if lock is not None else nullcontext()
 
+    def _active_boot_id() -> str:
+        current = app.state.venue
+        if app.state.feed_mode == "catalog" and current is not None:
+            return current.boot_id
+        return BOOT_ID
+
     @app.middleware("http")
     async def boot_header(request: Request, call_next: Any) -> Response:
         response = await call_next(request)
-        response.headers["X-Paper-Boot-Id"] = BOOT_ID
+        response.headers["X-Paper-Boot-Id"] = _active_boot_id()
         return response
 
     def venue_of() -> Venue:
@@ -591,7 +617,7 @@ def create_app(
     async def version() -> dict[str, str]:
         return {
             "buildSha": BUILD_SHA,
-            "bootId": BOOT_ID,
+            "bootId": _active_boot_id(),
             "makerAdmission": MAKER_ADMISSION,
             "takerFok": TAKER_FOK,
             "engine": ENGINE_NAME,
@@ -674,46 +700,47 @@ def create_app(
         return exc.detail
 
     async def place(req: PlaceOrderRequest, mode: str) -> dict[str, Any]:
-        venue = venue_of()
         maker, taker = mode == MAKER, mode == TAKER
         deadline = _deadline(
             req.action_deadline_at_ms, MAKER_ACTION_SECONDS if mode != ORDINARY else DEFAULT_ACTION_SECONDS
         )
-        rec = venue.recorder
-        received_ns = venue.feed.now_ns()
         stamp: Optional[tuple[int, int]] = None
         token_seen: Optional[str] = None
 
-        def record(result: str, status: int, code: Optional[str] = None, po: Optional[PaperOrder] = None) -> None:
-            if not rec.enabled:
-                return
-            rec.command(
-                command=_COMMAND_NAME[mode],
-                account_hash=account_key(req.account_id),
-                received_ns=received_ns,
-                result=result,
-                http_status=status,
-                code=code,
-                stamp=stamp,
-                client_order_id=req.client_order_id,
-                order_id=po.order_id if po is not None else None,
-                market_id=req.market_id,
-                token_id=token_seen or req.token_id,
-                outcome=req.outcome,
-                side=req.side,
-                size_usdc=req.size_usdc,
-                limit_price=req.limit_price,
-                post_only=maker,
-                fill_or_kill=taker,
-                request={
-                    "action_deadline_at_ms": req.action_deadline_at_ms,
-                    "starting_balance_usdc": req.starting_balance_usdc,
-                    "attributes": req.attributes,
-                },
-                receipt=_receipt(po) if po is not None else None,
-            )
-
         async with _replay_guard():
+            venue = venue_of()
+            rec = venue.recorder
+            received_ns = venue.feed.now_ns()
+
+            def record(result: str, status: int, code: Optional[str] = None, po: Optional[PaperOrder] = None) -> None:
+                if not rec.enabled:
+                    return
+                rec.command(
+                    command=_COMMAND_NAME[mode],
+                    account_hash=account_key(req.account_id),
+                    received_ns=received_ns,
+                    result=result,
+                    http_status=status,
+                    code=code,
+                    stamp=stamp,
+                    client_order_id=req.client_order_id,
+                    order_id=po.order_id if po is not None else None,
+                    market_id=req.market_id,
+                    token_id=token_seen or req.token_id,
+                    outcome=req.outcome,
+                    side=req.side,
+                    size_usdc=req.size_usdc,
+                    limit_price=req.limit_price,
+                    post_only=maker,
+                    fill_or_kill=taker,
+                    request={
+                        "action_deadline_at_ms": req.action_deadline_at_ms,
+                        "starting_balance_usdc": req.starting_balance_usdc,
+                        "attributes": req.attributes,
+                    },
+                    receipt=_receipt(po, boot_id=venue.boot_id if app.state.feed_mode == "catalog" else BOOT_ID) if po is not None else None,
+                )
+
             try:
                 account = account_of(venue, req.account_id, req.starting_balance_usdc)
                 condition = _condition_of(req)
@@ -721,10 +748,10 @@ def create_app(
                 iid, token = _leg(req, market, condition, mode)
                 token_seen = token
                 if app.state.feed_mode == "catalog":
-                    market.last_used_ns = venue.feed.now_ns()
-                    venue.subscribed.add(market.condition_id)
                     if not all(venue.feed.book_ready(i) for i in market.iids):
                         raise VenueError(422, "paper_book_unavailable", "book_not_ready")
+                    market.last_used_ns = venue.feed.now_ns()
+                    venue.subscribed.add(market.condition_id)
                 elif not await venue.wait_ready(market, deadline):
                     raise VenueError(422, "paper_book_unavailable", "book_not_ready")
                 # Synchronous from here: no later event can interleave
@@ -772,24 +799,24 @@ def create_app(
                     },
                 )
                 raise HTTPException(status_code=exc.status, detail=detail)
-        log.info(
-            "order placed",
-            extra={
-                "event": EVENT_PLACE_COMPLETE,
-                "order_id": po.order_id,
-                "client_order_id": req.client_order_id,
-                "status": po.cogni_status,
-                "side": req.side,
-                "size_usdc": req.size_usdc,
-                "limit_price": req.limit_price,
-                "token_id": token,
-                "mode": mode,
-                "fill_price": po.avg_px,
-                "fees_usdc": po.fees_paid,
-            },
-        )
-        record("accepted", 200, po=po)
-        return _receipt(po)
+            log.info(
+                "order placed",
+                extra={
+                    "event": EVENT_PLACE_COMPLETE,
+                    "order_id": po.order_id,
+                    "client_order_id": req.client_order_id,
+                    "status": po.cogni_status,
+                    "side": req.side,
+                    "size_usdc": req.size_usdc,
+                    "limit_price": req.limit_price,
+                    "token_id": token,
+                    "mode": mode,
+                    "fill_price": po.avg_px,
+                    "fees_usdc": po.fees_paid,
+                },
+            )
+            record("accepted", 200, po=po)
+            return _receipt(po, boot_id=venue.boot_id if app.state.feed_mode == "catalog" else BOOT_ID)
 
     @app.post("/place-order")
     async def place_order(req: PlaceOrderRequest) -> dict[str, Any]:
@@ -854,7 +881,7 @@ def create_app(
                 )
 
             if po is None:
-                exc = _missing_order(order_id, account)
+                exc = _missing_order(order_id, account, current_boot=_active_boot_id())
                 record("refused", exc.status_code, ERROR_SIMULATOR_STATE_LOST if exc.status_code == 410 else ERROR_NOT_FOUND)
                 raise exc
             try:
@@ -891,7 +918,7 @@ def create_app(
             open_orders = account.open_orders()
             if any(po.gap_unknown for po in open_orders):
                 raise HTTPException(status_code=503, detail=ERROR_FEED_GAP_UNKNOWN)
-            return [_receipt(po) for po in open_orders]
+            return [_receipt(po, boot_id=_active_boot_id()) for po in open_orders]
 
     @app.get("/orders/{order_id}")
     async def get_order(
@@ -905,11 +932,11 @@ def create_app(
             account = account_of(venue, account_id, starting_balance_usdc)
             po = account.orders.get(order_id)
             if po is None:
-                raise _missing_order(order_id, account)
+                raise _missing_order(order_id, account, current_boot=_active_boot_id())
             await settled(venue, action_deadline_at_ms)
             if po.gap_unknown:
                 raise HTTPException(status_code=503, detail=ERROR_FEED_GAP_UNKNOWN)
-            return _receipt(po)
+            return _receipt(po, boot_id=_active_boot_id())
 
     def known_account(account_id: str) -> AccountEngine:
         try:
