@@ -2908,6 +2908,8 @@ function createContainer(): Container {
 										readGammaMarket(conditionId, onJoin),
 									wallNow: Date.now,
 									logger: providerLog,
+									lane: resolvedLane.lane,
+									mode: laneVenue,
 									// bug.5253: one recorder per process, one summary line per lane per minute.
 									gameReadStats: processSingleton(GAME_READ_STATS_KEY, () => {
 										const stats = feedModule.createGameReadStats({

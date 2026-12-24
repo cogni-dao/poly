@@ -214,6 +214,7 @@ describe("market-maker slice-1a sources on the recorded NBA capture", () => {
 			book: null,
 			unavailableReason: "disconnected",
 			tickSize: null,
+			bidDepthWithin2c: null,
 			observedAtMs: LAST_MS + 10,
 			sourceTsMs: null,
 		});

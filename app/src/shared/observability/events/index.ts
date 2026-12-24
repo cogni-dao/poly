@@ -304,6 +304,10 @@ export const EVENT_NAMES = {
 	// One line per minute per lane: venue frame time minus local receipt time (p50/max/min, n) of
 	// the maker's book frames, so a provider clock drift is visible. Ages never use the venue clock.
 	POLY_MARKET_MAKER_CLOCK_SKEW: "poly.market_maker.clock_skew",
+	// task.1791071296 (story.5062 Wave 3): shadow-only dc2_both (70%/2s) dual-side bid-depth collapse
+	// telemetry on maker WS books; never cancels or alters quotes/plans.
+	POLY_MARKET_MAKER_SHADOW_DEPTH_COLLAPSE:
+		"poly.market_maker.shadow_depth_collapse",
 	// Market-data facts (task.1791071064, `@cogni/poly-market-provider` POLYMARKET_BOOK_EVENTS and
 	// POLYMARKET_TOKEN_METADATA_EVENTS): the names repeat the package's values. One book `summary` per
 	// subscribed token per minute, `refused` the first time per interval a token enters a refusal

@@ -62,6 +62,7 @@ import {
 	type GameReadKind,
 	type GameReadStats,
 } from "./game-read-stats";
+import { createShadowDepthCollapseDetector } from "./shadow-depth-collapse";
 
 /** One book update for one token, already in planner types. */
 export interface MarketMakerBookUpdate {
@@ -71,6 +72,8 @@ export interface MarketMakerBookUpdate {
 	readonly unavailableReason: string | null;
 	/** Venue tick from the stream, when it stated one. */
 	readonly tickSize: number | null;
+	/** Sum of resting bid sizes within 2c of bestBid (shadow telemetry only; excluded from planner MarketMakerBookTop). */
+	readonly bidDepthWithin2c?: number | null;
 	/** Local receipt time (pod wall clock): the only clock any age is read on. */
 	readonly observedAtMs: number;
 	/** The venue frame's own timestamp; clock-skew reads only, never an age. */
@@ -594,6 +597,9 @@ export interface MarketMakerFactsFeedDeps {
 	readonly clearTimeout?: typeof globalThis.clearTimeout;
 	/** bug.5253 — receives one record per per-game read; absent records nothing. Never changes a read. */
 	readonly gameReadStats?: Pick<GameReadStats, "record">;
+	/** Optional telemetry tags for shadow-only observations (task.1791071296). */
+	readonly lane?: string;
+	readonly mode?: "paper" | "live";
 }
 
 export const MARKET_MAKER_FEED_DEFAULTS = Object.freeze({
@@ -663,6 +669,7 @@ export function createMarketMakerFactsFeed(
 	const bookHistories = new Map<string, MarketMakerBookFrame[]>();
 	const MAX_BOOK_HISTORY_FRAMES = 512;
 	const streamTicks = new Map<string, number>();
+	const shadowDepthCollapse = createShadowDepthCollapseDetector(tokenIds);
 	const metadata = new Map<string, MarketMakerTokenMetadata | null>();
 	let game: MarketMakerGameState | null = null;
 	let gameSignature: string | null = null;
@@ -723,6 +730,25 @@ export function createMarketMakerFactsFeed(
 		}
 		if (update.tickSize !== null)
 			streamTicks.set(update.tokenId, update.tickSize);
+		try {
+			const hit = shadowDepthCollapse.observe(update);
+			if (hit !== null) {
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_MARKET_MAKER_SHADOW_DEPTH_COLLAPSE,
+						billing_account_id: assignment.billingAccountId,
+						...(deps.lane ? { lane: deps.lane } : {}),
+						...(deps.mode ? { mode: deps.mode } : {}),
+						...hit,
+						tick_size_a: streamTicks.get(hit.token_a) ?? null,
+						tick_size_b: streamTicks.get(hit.token_b) ?? null,
+					},
+					"shadow dual-side 2c bid depth collapse detected",
+				);
+			}
+		} catch {
+			// Pure shadow observability: never throws or mutates feed state/notify.
+		}
 		notify(update.observedAtMs);
 	});
 
