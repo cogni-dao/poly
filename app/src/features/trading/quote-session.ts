@@ -823,11 +823,36 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	/** Side key -> earliest retry time after a failed placement. */
 	const placeCooldown = new Map<string, number>();
 	/**
-	 * CANCEL_RETRY_COOLDOWN — order id -> earliest frame retry after a cancel
+	 * CANCEL_RETRY_COOLDOWN — order id -> earliest retry time after a cancel
 	 * that failed or was refused while the order may still rest. Bounds venue
 	 * retries and frame rows during a venue outage or refusal loop.
 	 */
+	const MAX_CANCEL_RETRY_MS = 30_000;
 	const cancelCooldown = new Map<string, number>();
+	/** Consecutive unresolved cancel attempts per order id (for backoff). */
+	const cancelAttempts = new Map<string, number>();
+	/**
+	 * Paper order ids whose sidecar read returned permanent `503 feed_gap_unknown`.
+	 * They remain owned and reserved ("Unknown is not zero") while the tainted
+	 * session stops cleanly without re-querying them.
+	 */
+	const gapUnknownOrders = new Set<string>();
+	const isCancelCoolingDown = (orderId: string, nowMs: number): boolean =>
+		(cancelCooldown.get(orderId) ?? 0) > nowMs;
+	const recordCancelFailure = (orderId: string): void => {
+		const attempts = (cancelAttempts.get(orderId) ?? 0) + 1;
+		cancelAttempts.set(orderId, attempts);
+		const capMs = Math.max(cancelRetryMs, MAX_CANCEL_RETRY_MS);
+		const delayMs = Math.min(
+			capMs,
+			cancelRetryMs * 2 ** Math.min(attempts - 1, 30),
+		);
+		cancelCooldown.set(orderId, deps.now() + delayMs);
+	};
+	const clearCancelBackoff = (orderId: string): void => {
+		cancelCooldown.delete(orderId);
+		cancelAttempts.delete(orderId);
+	};
 	/** Pending terminal fill/trade-history reconciliations for matched, `not_found` or confirmed live cancels. */
 	const pendingSettlements = new Map<
 		string,
@@ -1419,6 +1444,38 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				void requestResync();
 				return;
 			}
+			if (
+				deps.executionMode === "paper" &&
+				outcome.status === "not_found" &&
+				errorCode(error) === "paper_feed_gap_unknown"
+			) {
+				if (!gapUnknownOrders.has(target.orderId)) {
+					gapUnknownOrders.add(target.orderId);
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+							phase: "cancel_gap_unknown_terminal",
+							order_id: target.orderId,
+							token_id: target.tokenId,
+							venue_outcome: outcome.status,
+							not_canceled_reason: venueReason,
+							errorCode: errorCode(error),
+						},
+						"paper order read returned permanent feed_gap_unknown; keeping order owned and stopping session",
+					);
+				}
+				if (!stopping) {
+					stopping = true;
+					cancelInterval(resyncTimer);
+					pending = null;
+					// Defer stopSession() past drain()'s finally so `while (draining)` cannot deadlock.
+					void Promise.resolve().then(() => {
+						stopPromise ??= stopSession();
+						return stopPromise;
+					});
+				}
+				throw new CancelFailedError(target.orderId);
+			}
 			log.warn(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1866,16 +1923,19 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		reason: LedgerCancelReason,
 		context: CancelContext,
 	): Promise<void> {
+		if (gapUnknownOrders.has(order.orderId)) {
+			return Promise.reject(new CancelFailedError(order.orderId));
+		}
 		const running = inflightCancels.get(order.orderId);
 		if (running) return running;
 		const work = cancelAndSettle(order, reason, context)
 			.then(
 				() => {
-					cancelCooldown.delete(order.orderId);
+					clearCancelBackoff(order.orderId);
 				},
 				(error: unknown) => {
 					if (error instanceof CancelFailedError) {
-						cancelCooldown.set(order.orderId, deps.now() + cancelRetryMs);
+						recordCancelFailure(order.orderId);
 					}
 					throw error;
 				},
@@ -1905,7 +1965,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		const candidates = owned.filter(
 			(order) =>
 				!inflightCancels.has(order.orderId) &&
-				!((cancelCooldown.get(order.orderId) ?? 0) > startMs),
+				!gapUnknownOrders.has(order.orderId) &&
+				!isCancelCoolingDown(order.orderId, startMs),
 		);
 		if (candidates.length === 0) return;
 		frameSeq += 1;
@@ -2073,11 +2134,28 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	async function cancelAll(
 		reason: LedgerCancelReason,
 		context: CancelContext,
+		options?: { readonly respectCooldown?: boolean },
 	): Promise<number> {
+		const nowMs = deps.now();
+		const respectCooldown = options?.respectCooldown ?? false;
+		let skipped = 0;
+		const targets: QuoteSessionOrder[] = [];
+		for (const order of owned) {
+			if (
+				gapUnknownOrders.has(order.orderId) ||
+				(respectCooldown && isCancelCoolingDown(order.orderId, nowMs))
+			) {
+				skipped += 1;
+				continue;
+			}
+			targets.push(order);
+		}
 		const results = await Promise.allSettled(
-			[...owned].map((order) => cancelOne(order, reason, context)),
+			targets.map((order) => cancelOne(order, reason, context)),
 		);
-		return results.filter((result) => result.status === "rejected").length;
+		return (
+			skipped + results.filter((result) => result.status === "rejected").length
+		);
 	}
 
 	/**
@@ -3391,6 +3469,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	): Promise<void> {
 		// Re-place aged orders so a live session never reaches the sweep's age.
 		for (const order of [...owned]) {
+			if (
+				gapUnknownOrders.has(order.orderId) ||
+				isCancelCoolingDown(order.orderId, nowMs)
+			) {
+				continue;
+			}
 			if (nowMs - order.placedAtMs >= refreshMs) {
 				setState("cancel_pending");
 				await cancelOne(order, "quote_replaced", {
@@ -3403,6 +3487,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				});
 			}
 		}
+		if (stopping) return;
 		for (const [key, fill] of fills) {
 			// bug.5167: a fill whose order still awaits trade accounting stays.
 			if ((pendingSettlements.get(key)?.matchedShares ?? 0) > 0) continue;
@@ -3489,9 +3574,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						timing,
 						decision.correlation_id,
 					),
+					{ respectCooldown: true },
 				),
 				settledError(recordChanged()),
 			]);
+			if (stopping) return;
 			if (written !== null) throw written.error;
 			setState(failed > 0 ? "cancel_pending" : "blocked", {
 				reason: decision.reason,
@@ -3503,10 +3590,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		// concurrent placements cannot jointly pass a spending cap: each pending
 		// row commits before its own authorizeIntent, and the cap windows count
 		// pending rows, so whichever side authorizes second sees both.
-		const cancels = decision.cancellations.flatMap((directive) => {
+		const cancels: QuoteSessionOrder[] = [];
+		let heldCancels = 0;
+		for (const directive of decision.cancellations) {
 			const order = owned.find((row) => row.orderId === directive.orderId);
-			return order ? [order] : [];
-		});
+			if (!order) continue;
+			if (
+				gapUnknownOrders.has(order.orderId) ||
+				isCancelCoolingDown(order.orderId, nowMs)
+			) {
+				heldCancels += 1;
+				continue;
+			}
+			cancels.push(order);
+		}
 		if (cancels.length > 0) {
 			setState("cancel_pending");
 			const cancelStartMs = deps.now();
@@ -3528,11 +3625,21 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				settledError(recordChanged()),
 			]);
 			timing.cancelMs = deps.now() - cancelStartMs;
+			if (stopping) return;
 			// A failed decision write is not a failed cancel: the drain withdraws
 			// every owned order (FAIL_SAFE) and the next evaluation re-writes it.
 			if (written !== null) throw written.error;
 			const failed = settled.find((result) => result.status === "rejected");
 			if (failed && failed.status === "rejected") throw failed.reason;
+			if (heldCancels > 0) {
+				setState("cancel_pending");
+				return;
+			}
+		} else if (heldCancels > 0) {
+			await recordChanged();
+			if (stopping) return;
+			setState("cancel_pending");
+			return;
 		} else {
 			// DECISION_BEFORE_PLACE: awaits the flush that holds the row.
 			await recordChanged();
@@ -3719,6 +3826,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					if (!admittedBefore && pending !== null) continue;
 					await evaluate(trigger, mergedWakes);
 				} catch (error) {
+					if (stopping) break;
 					if (needsSync && deps.adoptRestingOrders)
 						retrySyncAt = deps.now() + 1000;
 					const cancelFailed = error instanceof CancelFailedError;
@@ -3731,10 +3839,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						"quote session evaluation failed; withdrawing owned orders",
 					);
 					if (!cancelFailed || (needsSync && deps.adoptRestingOrders)) {
-						await cancelAll("quote_facts_blocked", {
-							...outsideEvaluation("failure"),
-							trigger,
-						});
+						await cancelAll(
+							"quote_facts_blocked",
+							{
+								...outsideEvaluation("failure"),
+								trigger,
+							},
+							{ respectCooldown: true },
+						);
 					}
 					void requestResync();
 					setState(owned.length > 0 ? "cancel_pending" : "blocked");
@@ -3830,6 +3942,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				// Only this session's rows: an old leader stopping late must never
 				// cancel the orders of the session that replaced it.
 				if (row.order_id === null) continue;
+				if (gapUnknownOrders.has(row.order_id)) continue;
 				if (
 					!deps.adoptRestingOrders?.has(row.order_id) &&
 					!row.fill_id?.startsWith(`${deps.sessionId}:`)
@@ -3872,6 +3985,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		setState("stopped", {
 			cancel_failures: failed,
 			orphans_cancelled: orphans,
+			...(gapUnknownOrders.size > 0
+				? { gap_unknown_orders: gapUnknownOrders.size }
+				: {}),
 		});
 	}
 }

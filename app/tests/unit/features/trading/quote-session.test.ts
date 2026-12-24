@@ -182,6 +182,10 @@ function harness(options: {
 	frameCancels?: (input: QuoteFrameInput) => QuoteDecision | null;
 	/** The session's account read (READS_OFF_THE_DRAIN); absent = admitted at start. */
 	refreshAccount?: () => Promise<void>;
+	/** Optional cancel retry base backoff override (ms). */
+	cancelRetryMs?: number;
+	/** Optional order refresh interval override (ms). */
+	orderRefreshMs?: number;
 	/** Replaces the ledger's open-row read (e.g. to hold a resync read open). */
 	findOpen?: (tokenId: string) => Promise<OpenOrderRow[]>;
 	/**
@@ -487,6 +491,12 @@ function harness(options: {
 		...(options.refreshAccount === undefined
 			? {}
 			: { refreshAccount: options.refreshAccount }),
+		...(options.cancelRetryMs === undefined
+			? {}
+			: { cancelRetryMs: options.cancelRetryMs }),
+		...(options.orderRefreshMs === undefined
+			? {}
+			: { orderRefreshMs: options.orderRefreshMs }),
 		setInterval: ((fn: () => void) => {
 			timers.push(fn);
 			return 0;
@@ -4901,4 +4911,334 @@ describe("placement failure ledger proof", () => {
 		await h.session.idle();
 		expect(h.markErrorCalls[0]?.non_execution_proof).toBeUndefined();
 	});
+});
+
+describe("cancel backoff and paper feed_gap_unknown (bug.5300)", () => {
+	const paperFeedGapError = () =>
+		Object.assign(new Error("paper sidecar get-order failed: 503"), {
+			name: "PaperAdapterError",
+			details: {
+				error_code: "paper_feed_gap_unknown",
+				http_status: 503,
+				operation: "getOrder",
+			},
+		});
+
+	const paperHttp503Error = () =>
+		Object.assign(new Error("paper sidecar get-order failed: 503"), {
+			name: "PaperAdapterError",
+			details: {
+				error_code: "paper_sidecar_http_error",
+				http_status: 503,
+				operation: "getOrder",
+			},
+		});
+
+	it("backs off exponentially up to 30_000 ms across evaluation retries and resets on success", async () => {
+		let phase: "place" | "cancel" = "place";
+		let readSucceeds = false;
+		let sig = 0;
+		const h = harness({
+			executionMode: "paper",
+			cancelRetryMs: 1_000,
+			ledgerShowsOwnedOpen: true,
+			placeReceiptOrderId: "ord-1",
+			cancelOutcomes: { "ord-1": { status: "not_found" } },
+			getOrder: async () => {
+				if (readSucceeds) return { status: "not_found" };
+				throw paperHttp503Error();
+			},
+			decide: () => {
+				sig += 1;
+				if (phase === "place") {
+					return decision({
+						signature: `place-${sig}`,
+						orders: [quote(A, 0.47)],
+					});
+				}
+				return decision({
+					signature: "cancel-loop",
+					cancellations: [{ orderId: "ord-1", tokenId: A, reason: "stale" }],
+				});
+			},
+		});
+		const wakeAndIdle = async () => {
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+		};
+		const cancelCalls = () =>
+			h.log.filter((line) => line === "cancel:ord-1").length;
+
+		await h.session.idle();
+		expect(h.session.ownOrders().map((order) => order.orderId)).toEqual([
+			"ord-1",
+		]);
+		phase = "cancel";
+		h.log.length = 0;
+
+		// Attempt 1 fails -> 1_000 ms cooldown.
+		await wakeAndIdle();
+		expect(cancelCalls()).toBe(1);
+		expect(h.session.state()).toBe("cancel_pending");
+
+		// Repeated wakes inside cooldown do not spin the venue or emit evaluation_failed.
+		for (let i = 0; i < 5; i += 1) {
+			h.tick(100);
+			await wakeAndIdle();
+		}
+		expect(cancelCalls()).toBe(1);
+		expect(
+			h.lines.filter((line) => line.phase === "evaluation_failed"),
+		).toHaveLength(1);
+
+		// Exponential delays: 1s -> 2s -> 4s -> 8s -> 16s -> 30s (capped from 32s).
+		const expectedDelays = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000];
+		let expectedCalls = 1;
+		let elapsedSinceLastFail = 500;
+		for (const delay of expectedDelays) {
+			h.tick(delay - elapsedSinceLastFail - 1);
+			await wakeAndIdle();
+			expect(cancelCalls()).toBe(expectedCalls);
+			h.tick(1);
+			await wakeAndIdle();
+			expectedCalls += 1;
+			expect(cancelCalls()).toBe(expectedCalls);
+			elapsedSinceLastFail = 0;
+		}
+		// At 30_000 ms cap: still held at +29_999 ms, allowed (and succeeds) at +30_000 ms.
+		h.tick(29_999);
+		await wakeAndIdle();
+		expect(cancelCalls()).toBe(expectedCalls);
+		readSucceeds = true;
+		h.tick(1);
+		await wakeAndIdle();
+		expectedCalls += 1;
+		expect(cancelCalls()).toBe(expectedCalls);
+		expect(h.session.ownOrders()).toEqual([]);
+
+		// Re-place ord-1 and fail again: backoff must have reset to base 1_000 ms.
+		phase = "place";
+		await wakeAndIdle();
+		expect(h.session.ownOrders().map((order) => order.orderId)).toEqual([
+			"ord-1",
+		]);
+		phase = "cancel";
+		readSucceeds = false;
+		await wakeAndIdle();
+		expectedCalls += 1;
+		expect(cancelCalls()).toBe(expectedCalls);
+		h.tick(999);
+		await wakeAndIdle();
+		expect(cancelCalls()).toBe(expectedCalls);
+		h.tick(1);
+		await wakeAndIdle();
+		expectedCalls += 1;
+		expect(cancelCalls()).toBe(expectedCalls);
+		expect(
+			h.lines.filter((line) => line.phase === "cancel_gap_unknown_terminal"),
+		).toHaveLength(0);
+	});
+
+	it("respects cancel cooldown in the refresh loop and blocked cancelAll path", async () => {
+		let blocked = false;
+		const h = harness({
+			executionMode: "paper",
+			cancelRetryMs: 5_000,
+			orderRefreshMs: 5_000,
+			ledgerShowsOwnedOpen: true,
+			failCancel: new Set(["ord-1"]),
+			decide: () =>
+				blocked
+					? decision({
+							signature: "blocked",
+							status: "blocked",
+							quoting: false,
+							reason: "stale_book",
+						})
+					: decision({ signature: "quote", orders: [quote(A, 0.47)] }),
+		});
+		const attempts = () =>
+			h.log.filter((line) => line === "cancel_failed:ord-1").length;
+
+		await h.session.idle();
+		h.log.length = 0;
+
+		// Refresh attempt fails -> 5_000 ms cooldown.
+		h.tick(5_000);
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(attempts()).toBe(1);
+
+		// Subsequent refresh and blocked wakes stay suppressed and never report blocked.
+		for (let i = 0; i < 3; i += 1) {
+			h.tick(100);
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+		}
+		blocked = true;
+		for (let i = 0; i < 3; i += 1) {
+			h.tick(100);
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+		}
+		expect(attempts()).toBe(1);
+		expect(h.session.state()).toBe("cancel_pending");
+	});
+
+	it("stops a tainted paper session on feed_gap_unknown without calling markCanceled or deadlocking", async () => {
+		let cancelPhase = false;
+		let taintedClientOrderId: string | null = null;
+		const h = harness({
+			executionMode: "paper",
+			cancelOutcomes: {
+				"ord-1": { status: "not_found" },
+				"ord-2": { status: "canceled" },
+			},
+			findOpen: async () => {
+				if (!taintedClientOrderId) return [];
+				return [
+					{
+						token_id: A,
+						client_order_id: taintedClientOrderId,
+						order_id: "ord-1",
+						status: "open",
+						billing_account_id: "billing-1",
+						target_id: TARGET,
+						market_id: MARKET,
+						created_at: new Date(1_000_000),
+						mode: "paper",
+						limit_price: 0.47,
+						fill_id: "session-1:1",
+					},
+				];
+			},
+			getOrder: async (orderId) => {
+				if (orderId === "ord-1") throw paperFeedGapError();
+				return { status: "not_found" };
+			},
+			decide: () =>
+				cancelPhase
+					? decision({
+							signature: "cancel-tainted",
+							cancellations: [
+								{ orderId: "ord-1", tokenId: A, reason: "stale" },
+							],
+						})
+					: decision({
+							signature: "place-both",
+							orders: [quote(A, 0.47), quote(B, 0.48)],
+						}),
+		});
+
+		await h.session.idle();
+		taintedClientOrderId =
+			h.session.ownOrders().find((order) => order.orderId === "ord-1")
+				?.clientOrderId ?? null;
+		const siblingClientOrderId =
+			h.session.ownOrders().find((order) => order.orderId === "ord-2")
+				?.clientOrderId ?? null;
+		expect(taintedClientOrderId).not.toBeNull();
+		expect(siblingClientOrderId).not.toBeNull();
+
+		cancelPhase = true;
+		h.log.length = 0;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		// Allow the deferred stopSession() microtask to finish.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(h.session.state()).toBe("stopped");
+		expect(h.session.ownOrders().map((order) => order.orderId)).toEqual([
+			"ord-1",
+		]);
+		expect(
+			h.markCanceledCalls.some(
+				(call) => call.client_order_id === taintedClientOrderId,
+			),
+		).toBe(false);
+		expect(
+			h.markCanceledCalls.some(
+				(call) => call.client_order_id === siblingClientOrderId,
+			),
+		).toBe(true);
+		expect(
+			h.lines.filter((line) => line.phase === "cancel_gap_unknown_terminal"),
+		).toHaveLength(1);
+		expect(h.log.filter((line) => line === "get_order:ord-1")).toHaveLength(1);
+		expect(h.log.filter((line) => line === "cancel:ord-2")).toHaveLength(1);
+		expect(
+			h.lines.find(
+				(line) => line.phase === "transition" && line.to === "stopped",
+			),
+		).toMatchObject({
+			cancel_failures: 1,
+			gap_unknown_orders: 1,
+		});
+		expect(
+			h.lines.filter((line) => line.phase === "evaluation_failed"),
+		).toHaveLength(0);
+	});
+
+	it.each([
+		{
+			label: "live mode with paper_feed_gap_unknown",
+			executionMode: "live" as const,
+			makeError: paperFeedGapError,
+		},
+		{
+			label: "paper mode with non-gap_unknown 503",
+			executionMode: "paper" as const,
+			makeError: paperHttp503Error,
+		},
+	])(
+		"keeps $label on the unresolved backoff path without stopping",
+		async ({ executionMode, makeError }) => {
+			let cancelPhase = false;
+			const h = harness({
+				executionMode,
+				cancelRetryMs: 5_000,
+				ledgerShowsOwnedOpen: true,
+				cancelOutcomes: { "ord-1": { status: "not_found" } },
+				getOrder: async () => {
+					throw makeError();
+				},
+				decide: () =>
+					cancelPhase
+						? decision({
+								signature: "cancel-1",
+								cancellations: [
+									{ orderId: "ord-1", tokenId: A, reason: "stale" },
+								],
+							})
+						: decision({ signature: "place-1", orders: [quote(A, 0.47)] }),
+			});
+
+			await h.session.idle();
+			cancelPhase = true;
+			h.log.length = 0;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			expect(h.session.state()).toBe("cancel_pending");
+			expect(h.session.ownOrders().map((order) => order.orderId)).toEqual([
+				"ord-1",
+			]);
+			expect(h.markCanceledCalls).toHaveLength(0);
+			expect(
+				h.lines.filter((line) => line.phase === "cancel_gap_unknown_terminal"),
+			).toHaveLength(0);
+			expect(
+				h.lines.filter((line) => line.phase === "cancel_unresolved"),
+			).toHaveLength(1);
+
+			// Backoff suppresses follow-up wakes until cooldown expires.
+			h.tick(1_000);
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await h.session.idle();
+			expect(h.log.filter((line) => line === "get_order:ord-1")).toHaveLength(
+				1,
+			);
+		},
+	);
 });
