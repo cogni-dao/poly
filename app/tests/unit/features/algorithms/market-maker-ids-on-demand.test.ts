@@ -105,6 +105,8 @@ const FULL = {
 		requiresLivePeriod: true,
 		openingLive: false,
 		period: "Q2",
+		score: "52-49",
+		scoreChangedAtMs: NOW - 15_000,
 		observedAtMs: NOW - 5_000,
 	},
 	account: {
@@ -375,6 +377,23 @@ const VARIANTS: readonly (readonly [string, MarketMakerInput])[] = [
 		}),
 	],
 	[
+		"score fields absent",
+		fixture((input) => {
+			if (input.game) {
+				delete input.game.score;
+				delete input.game.scoreChangedAtMs;
+			}
+		}),
+	],
+	[
+		"scoreChangedAtMs null",
+		fixture((input) => {
+			if (input.game) {
+				input.game.scoreChangedAtMs = null;
+			}
+		}),
+	],
+	[
 		"no own orders",
 		fixture((input) => {
 			input.ownOrders = [];
@@ -506,6 +525,25 @@ describe("bug.5283: the maker can decide on its validated input", () => {
 		});
 	}
 
+	it("keeps legacy input_snapshot_id byte-identical when score and scoreChangedAtMs are absent", () => {
+		const legacy = clone(FULL);
+		if (legacy.game) {
+			delete legacy.game.score;
+			delete legacy.game.scoreChangedAtMs;
+		}
+		const evaluation = evaluateAlgorithm({
+			definition: DEFINITION,
+			input: legacy,
+			config: DEFAULT_MARKET_MAKER_CONFIG,
+			implementationRevision: REVISION,
+			assignmentId: "assignment-1",
+			correlationId: "session-1:1",
+		});
+		expect(evaluation.lineage.input_snapshot_id).toBe(
+			"sha256:28f365d52d2ff1d5ce5cf48603ea2c4fb18695fdfd0bb786658b6d7db85197b0",
+		);
+	});
+
 	it("keeps the stored ids of the full fixture byte-identical (frozen canonical bytes)", () => {
 		const evaluation = evaluateAlgorithm({
 			definition: DEFINITION,
@@ -529,5 +567,5 @@ const GOLDEN_IDS = {
 	algorithm_version_id:
 		"sha256:fc9e48a4d72fe8bf900c0adc9a82ce879582810d550fe8cb117fd428643baf8a",
 	input_snapshot_id:
-		"sha256:28f365d52d2ff1d5ce5cf48603ea2c4fb18695fdfd0bb786658b6d7db85197b0",
+		"sha256:bfa97bcc123bdd1bcd49d713c9f6d35b7e8c9da8108b232a9252dc13d64252f9",
 };

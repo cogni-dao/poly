@@ -634,10 +634,12 @@ describe("market-maker lane", () => {
 			{ ...valid, engineVersion: "v2", cancelP95Ms: 1000 },
 			{ ...valid, engineVersion: "v2", filledLegPauseMs: 0 },
 			{ ...valid, engineVersion: "v2", requoteTicks: 0 },
-			{ ...valid, engineVersion: "v2", minHalfSpreadCents: 1 },
 			{ ...valid, engineVersion: "v2", velocityPauseCents: 3 },
 			{ ...valid, engineVersion: "v2", skewSharesPerTick: 10 },
 			{ ...valid, engineVersion: "v2", takerHedgeBandShares: 0 },
+			{ ...valid, postScorePauseMs: -1 },
+			{ ...valid, postScorePauseMs: 60_001 },
+			{ ...valid, postScorePauseMs: 100.5 },
 			{ ...valid, minHalfSpreadCents: 0 },
 			{ ...valid, minHalfSpreadCents: 21 },
 			{ ...valid, minHalfSpreadCents: 1.5 },
@@ -670,12 +672,16 @@ describe("market-maker lane", () => {
 			},
 			{
 				engineVersion: "v2",
+				minHalfSpreadCents: 2,
+				postScorePauseMs: 10_000,
 				minFairPrice: 0.2,
 				maxFairPrice: 0.8,
 				maxUnhedgedCostUsd: 20,
 				maxHedgePairSum: 0.98,
 				hedgeCapBasis: "unmatched",
 			},
+			{ postScorePauseMs: 0 },
+			{ postScorePauseMs: 60_000 },
 		]) {
 			expect(
 				MarketMakerPlannerConfigSchema.safeParse({ ...valid, ...opt }),
@@ -6365,6 +6371,110 @@ describe("all-sports pre-aware event-start entry and sports allowlist (bug.5142)
 			ended_confirmed: true,
 			period: "Live",
 		});
+		unsub();
+		feed.stop();
+	});
+
+	it("forwards normalized score and sets scoreChangedAtMs only on non-null transitions across polls (task.1791071265)", async () => {
+		const startMs = NOW - 60_000;
+		let nowMs = startMs + 10_000;
+		let score: string | null = " 10-7 ";
+		const books = bookSource();
+		const infos: Array<Record<string, unknown>> = [];
+		const logger = {
+			...silent,
+			info(fields: unknown) {
+				if (fields && typeof fields === "object") {
+					infos.push(fields as Record<string, unknown>);
+				}
+			},
+			child() {
+				return logger;
+			},
+		};
+		const feed = createMarketMakerFactsFeed({
+			assignment: marketMakerAssignment(
+				{
+					...LANE,
+					market: { kind: "ranked_universe", liveSlots: 1, paperSlots: 0 },
+				},
+				"0xscore-transition",
+				[
+					{ tokenId: TOKEN_A, outcome: "TeamA" },
+					{ tokenId: TOKEN_B, outcome: "TeamB" },
+				],
+			),
+			books,
+			readMetadata: async () => RULES,
+			readGame: async () => ({
+				teams: [],
+				period: "Q2",
+				ended: false,
+				score,
+				startedAt: new Date(startMs).toISOString(),
+				finishedAt: null,
+				sport: "nfl",
+			}),
+			wallNow: () => nowMs,
+			logger,
+			...noTimers,
+		});
+		const wakes: number[] = [];
+		const unsub = feed.subscribe((at) => wakes.push(at));
+		books.emit(top(TOKEN_A, 0.45, 0.46));
+		books.emit(top(TOKEN_B, 0.54, 0.55));
+
+		// Initial attach (null -> "10-7") must NOT set scoreChangedAtMs.
+		await feed.refresh();
+		expect(feed.current()?.game?.score).toBe("10-7");
+		expect(feed.current()?.game?.scoreChangedAtMs).toBeUndefined();
+		const wakesAfterInit = wakes.length;
+
+		// Same score after trimming whitespace must NOT wake or set scoreChangedAtMs.
+		score = "10-7";
+		nowMs += 10_000;
+		await feed.refresh();
+		expect(wakes.slice(wakesAfterInit)).toEqual([]);
+		expect(feed.current()?.game?.scoreChangedAtMs).toBeUndefined();
+
+		// Real transition ("10-7" -> "13-7") sets scoreChangedAtMs, wakes immediately, and logs.
+		score = "13-7";
+		nowMs += 10_000;
+		const firstChangeAt = nowMs;
+		await feed.refresh();
+		expect(wakes.slice(wakesAfterInit)).toEqual([firstChangeAt]);
+		expect(feed.current()?.game?.score).toBe("13-7");
+		expect(feed.current()?.game?.scoreChangedAtMs).toBe(firstChangeAt);
+		expect(
+			infos.filter((entry) => entry.phase === "game_state").at(-1),
+		).toMatchObject({
+			phase: "game_state",
+			score: "13-7",
+			score_changed_at_ms: firstChangeAt,
+		});
+
+		// Transient null/blank retains lastScore and lastScoreChangedAtMs; restore avoids false transition.
+		const wakesAfterFirst = wakes.length;
+		score = "   ";
+		nowMs += 2_000;
+		await feed.refresh();
+		expect(feed.current()?.game?.score).toBeUndefined();
+		expect(feed.current()?.game?.scoreChangedAtMs).toBe(firstChangeAt);
+		const wakesAfterNull = wakes.length;
+		expect(wakesAfterNull).toBe(wakesAfterFirst + 1);
+		score = "13-7";
+		nowMs += 2_000;
+		await feed.refresh();
+		expect(feed.current()?.game?.score).toBe("13-7");
+		expect(feed.current()?.game?.scoreChangedAtMs).toBe(firstChangeAt);
+
+		// Transition after transient null ("13-7" -> "16-7") still detects the change.
+		score = "16-7";
+		nowMs += 10_000;
+		const secondChangeAt = nowMs;
+		await feed.refresh();
+		expect(feed.current()?.game?.score).toBe("16-7");
+		expect(feed.current()?.game?.scoreChangedAtMs).toBe(secondChangeAt);
 		unsub();
 		feed.stop();
 	});

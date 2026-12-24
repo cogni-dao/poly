@@ -207,7 +207,9 @@ describe("maker light-leg take", () => {
 		expect(result.quotes).toEqual([]);
 		expect(result.intents).toEqual([]);
 		expect(result.cancels.map((c) => c.orderId).sort()).toEqual(["o-a", "o-b"]);
-		expect(result.cancels.every((c) => c.reason === "light_leg_take")).toBe(true);
+		expect(result.cancels.every((c) => c.reason === "light_leg_take")).toBe(
+			true,
+		);
 		expect(result.takes).toHaveLength(1);
 	});
 
@@ -219,6 +221,21 @@ describe("maker light-leg take", () => {
 		expect(
 			planTwoSidedQuotes(input(40, 5), { ...BAND, marketCapUsd: 18 }).takes,
 		).toHaveLength(1);
+	});
+
+	it("no take during post_score_pause (task.1791071265)", () => {
+		const base = input(40, 5);
+		const game = base.game;
+		if (game === null) throw new Error("fixture");
+		const result = planTwoSidedQuotes(
+			{
+				...base,
+				game: { ...game, score: "10-7", scoreChangedAtMs: NOW - 2_000 },
+			},
+			{ ...BAND, postScorePauseMs: 10_000 },
+		);
+		expect(result.reason).toBe("post_score_pause");
+		expect(result.takes).toEqual([]);
 	});
 
 	it("no take at extreme odds", () => {

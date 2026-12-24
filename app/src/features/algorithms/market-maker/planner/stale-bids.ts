@@ -10,13 +10,14 @@
  *   planner, so the planner digest covers it.
  * Invariants:
  *   - STALE_IS_FAIR_WITHIN_OFFSET — under `v1`, a bid is stale when
- *     `effectiveFair - o.limitPrice < tickSize - EPS || bestAsk <= o.limitPrice`,
+ *     `effectiveFair - o.limitPrice < minV1FairOffsetTicks(scale) / scale - EPS || bestAsk <= o.limitPrice`,
  *     where `effectiveFair = min(smoothedFair, latestMid)` per leg
- *     (`asymmetricCancelFairTicks`). Under `v0` and `v2`, a bid is stale when
- *     `legBidTicks` on the current book is below `o.limitPrice` or
- *     `bestAsk <= o.limitPrice`.
+ *     (`asymmetricCancelFairTicks`) and `minV1FairOffsetTicks` enforces at
+ *     least a `1c` offset on `scale=100` and `scale=1000`. Under `v0`, a bid is
+ *     stale when `legBidTicks` on the current book is below `o.limitPrice` or
+ *     `bestAsk <= o.limitPrice`; under `v2`, `v2LegBidTicks` applies.
  *   - SAME_RULE_NO_CHURN — a bid placed by `planTwoSidedQuotes` on this book is
- *     never flagged stale on placement (`effectiveFair - bid >= tickSize`).
+ *     never flagged stale on placement.
  *   - UNKNOWN_IS_NOT_STALE — a missing, stale (over 5 s), one-sided, crossed
  *     or off-grid book, unknown tick, or both spreads too wide names nothing;
  *     the queued evaluation then blocks or refuses and withdraws every owned
@@ -41,6 +42,7 @@ import {
 	type TickTop,
 	tickScale,
 	toTicks,
+	v2LegBidTicks,
 } from "./plan";
 
 /** Version of this check; stamped on the eager decision row. */
@@ -55,7 +57,7 @@ export function staleOwnedBids(
 	input: Pick<MarketMakerInput, "nowMs" | "tokens" | "ownOrders"> &
 		Partial<Pick<MarketMakerInput, "account">>,
 	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents"> &
-		Partial<Pick<MarketMakerConfig, "engineVersion">>,
+		Partial<Pick<MarketMakerConfig, "engineVersion" | "minHalfSpreadCents">>,
 ): MarketMakerCancel[] {
 	if (input.ownOrders.length === 0 || input.tokens.length !== 2) return [];
 	const [tokenA, tokenB] = input.tokens;
@@ -129,7 +131,10 @@ export function staleOwnedBids(
 			}
 		}
 	} else {
-		const legs = legBidTicks(topA, topB, scale, config);
+		const legs =
+			config.engineVersion === "v2"
+				? v2LegBidTicks(topA, topB, scale, config)
+				: legBidTicks(topA, topB, scale, config);
 		if (legs === null) return [];
 		for (const order of input.ownOrders) {
 			const isA = order.tokenId === tokenA.tokenId;

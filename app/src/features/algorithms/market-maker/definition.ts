@@ -54,6 +54,8 @@ export const MarketMakerConfigSchema = z
 		filledLegPauseMs: z.number().int().min(0).max(300_000).optional(),
 		requoteTicks: z.number().int().min(0).max(10).optional(),
 		minHalfSpreadCents: z.number().int().min(1).max(20).optional(),
+		// Post-score pause shield (task.1791071265); absent or 0 = disabled.
+		postScorePauseMs: z.number().int().min(0).max(60_000).optional(),
 		velocityPauseCents: z.number().int().min(1).max(20).optional(),
 		minFairPrice: z.number().gt(0).lt(1).optional(),
 		maxFairPrice: z.number().gt(0).lt(1).optional(),
@@ -72,7 +74,6 @@ export const MarketMakerConfigSchema = z
 				"cancelP95Ms",
 				"filledLegPauseMs",
 				"requoteTicks",
-				"minHalfSpreadCents",
 				"velocityPauseCents",
 				"skewSharesPerTick",
 				"takerHedgeBandShares",

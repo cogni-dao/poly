@@ -36,6 +36,7 @@ export const MARKET_MAKER_REASON_CLASSES = Object.freeze({
 	other_algorithm_position: "expected_hold",
 	price_velocity_pause: "expected_hold",
 	extreme_odds: "expected_hold",
+	post_score_pause: "expected_hold",
 	// A book with one empty side is a market state, not a Poly defect.
 	one_sided_book: "expected_hold",
 	// Poly is too slow to quote safely: an infrastructure failure.
