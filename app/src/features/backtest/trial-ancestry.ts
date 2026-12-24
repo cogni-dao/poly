@@ -78,26 +78,45 @@ export const TrialStatusSchema = z.enum([
 export type TrialStatus = z.infer<typeof TrialStatusSchema>;
 
 /** Strict Zod schema matching `DevelopmentReadingResult` from `./evaluator`. */
-export const DevelopmentReadingResultSchema = z.strictObject({
-	reading: z.literal("development"),
-	verdict: DevelopmentVerdictSchema,
-	refusalReasons: z.array(EvaluatorRefusalReasonSchema),
-	relativeDelta: z.number().finite().nullable(),
-	absoluteReferenceNet: z.number().finite().nullable(),
-	absoluteChallengerNet: z.number().finite().nullable(),
-	challengerStillNegative: z.boolean().nullable(),
-	bindingCount: z.number().int().min(0).finite(),
-	coverage: z.number().min(0).max(1).finite(),
-	countermetrics: DevelopmentCountermetricsSchema.nullable(),
-	note: z.string(),
-});
+export const DevelopmentReadingResultSchema = z
+	.strictObject({
+		reading: z.literal("development"),
+		verdict: DevelopmentVerdictSchema,
+		refusalReasons: z.array(EvaluatorRefusalReasonSchema),
+		relativeDelta: z.number().finite().nullable(),
+		absoluteReferenceNet: z.number().finite().nullable(),
+		absoluteChallengerNet: z.number().finite().nullable(),
+		challengerStillNegative: z.boolean().nullable(),
+		bindingCount: z.number().int().min(0).finite(),
+		coverage: z.number().min(0).max(1).finite(),
+		countermetrics: DevelopmentCountermetricsSchema.nullable(),
+		note: z.string(),
+	})
+	.superRefine((reading, ctx) => {
+		if (
+			reading.verdict !== "unavailable" &&
+			reading.refusalReasons.length > 0
+		) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["refusalReasons"],
+				message:
+					"Non-unavailable development readings must not carry refusalReasons.",
+			});
+		}
+	});
 
-// Compile-time check that `DevelopmentReadingResultSchema` matches `./evaluator`.
-const _assertDevelopmentReadingMatches: z.infer<
-	typeof DevelopmentReadingResultSchema
-> extends DevelopmentReadingResult
-	? true
-	: never = true;
+// Bidirectional compile-time check that `DevelopmentReadingResultSchema` matches `./evaluator`.
+type MutableArrays<T> = {
+	[K in keyof T]: T[K] extends readonly (infer U)[] ? U[] : T[K];
+};
+type ParsedDevelopmentReading = z.infer<typeof DevelopmentReadingResultSchema>;
+const _assertDevelopmentReadingMatches: readonly [
+	ParsedDevelopmentReading extends DevelopmentReadingResult ? true : false,
+	MutableArrays<DevelopmentReadingResult> extends ParsedDevelopmentReading
+		? true
+		: false,
+] = [true, true];
 void _assertDevelopmentReadingMatches;
 
 export const TrialRecordSchema = z.strictObject({
@@ -382,6 +401,7 @@ export function summarizeTrialHistory(
 			record.status === "done" &&
 			reading !== null &&
 			reading.verdict === "advance_to_paper" &&
+			reading.refusalReasons.length === 0 &&
 			reading.relativeDelta !== null &&
 			Number.isFinite(reading.relativeDelta)
 		) {
@@ -412,6 +432,21 @@ export function summarizeTrialHistory(
 
 	const winner = eligible[0];
 	const winnerReading = winner?.developmentReading ?? null;
+	const winnerAbsChalNet =
+		winnerReading && winnerReading.absoluteChallengerNet !== null
+			? round6(winnerReading.absoluteChallengerNet)
+			: null;
+	const winnerStillNegative = winnerReading
+		? winnerAbsChalNet !== null
+			? winnerAbsChalNet < 0
+			: winnerReading.challengerStillNegative
+		: null;
+	const winnerNegNote =
+		winnerStillNegative === true
+			? " Challenger absolute net remains negative; relative improvement is not profitability."
+			: winnerStillNegative === null
+				? " Challenger absolute net is unconfirmed; relative improvement is not profitability."
+				: "";
 	const bestCandidate: TrialBestCandidate | null =
 		winner && winnerReading
 			? {
@@ -424,17 +459,20 @@ export function summarizeTrialHistory(
 						winnerReading.absoluteReferenceNet === null
 							? null
 							: round6(winnerReading.absoluteReferenceNet),
-					absoluteChallengerNet:
-						winnerReading.absoluteChallengerNet === null
-							? null
-							: round6(winnerReading.absoluteChallengerNet),
-					challengerStillNegative: winnerReading.challengerStillNegative,
+					absoluteChallengerNet: winnerAbsChalNet,
+					challengerStillNegative: winnerStillNegative,
 					coverage: round6(winnerReading.coverage),
-					bindingCount: winnerReading.bindingCount,
-					note: `${REPLAY_DIRECTION_NOTE}${winnerReading.challengerStillNegative ? " Challenger absolute net remains negative; relative improvement is not profitability." : ""}`,
+					bindingCount: Object.is(winnerReading.bindingCount, -0)
+						? 0
+						: winnerReading.bindingCount,
+					note: `${REPLAY_DIRECTION_NOTE}${winnerNegNote}`,
 				}
 			: null;
 
+	const missingDurationNote =
+		missingDurationCount > 0
+			? ` (${missingDurationCount} trial(s) missing durationSeconds; wall time is a lower bound.)`
+			: "";
 	return {
 		total,
 		running,
@@ -448,14 +486,15 @@ export function summarizeTrialHistory(
 		budgetReasons,
 		orderedRunIds: ordered.map((r) => r.runId),
 		bestCandidate,
-		note: `${REPLAY_DIRECTION_NOTE} Budget exhausted: ${budgetReasons.length > 0 ? budgetReasons.join(", ") : "no"}.`,
+		note: `${REPLAY_DIRECTION_NOTE} Budget exhausted: ${budgetReasons.length > 0 ? budgetReasons.join(", ") : "no"}.${missingDurationNote}`,
 	};
 }
 
 /**
  * Pure fail-closed parent-to-child comparison producing structured feedback for the next trial.
  * Returns `null` deltas (never `0`) whenever either trial is incomplete, refused, or lacks
- * the corresponding numeric field.
+ * the corresponding numeric field. Callers requiring verified ancestry linkage should check
+ * `buildTrialLineageChain` first (`child.parentTrialId` is not asserted here).
  */
 export function composeNextTrialFeedback(
 	rawParentRecord: TrialRecordInput,
@@ -494,7 +533,9 @@ export function composeNextTrialFeedback(
 
 	if (
 		parentReading.verdict === "unavailable" ||
-		childReading.verdict === "unavailable"
+		childReading.verdict === "unavailable" ||
+		parentReading.refusalReasons.length > 0 ||
+		childReading.refusalReasons.length > 0
 	) {
 		const refusalReasons = uniqueSortedRefusals([
 			...parentReading.refusalReasons,

@@ -123,6 +123,17 @@ describe("trial-ancestry schemas", () => {
 				.success,
 		).toBe(false);
 		expect(
+			TrialRecordSchema.safeParse(
+				makeTrial({ createdAt: "2026-12-24T08:00:00" }),
+			).success,
+		).toBe(false);
+		expect(
+			TrialRecordSchema.safeParse(makeTrial({ hypothesis: "   " })).success,
+		).toBe(false);
+		expect(TrialRecordSchema.safeParse(makeTrial({ faults: -1 })).success).toBe(
+			false,
+		);
+		expect(
 			TrialRecordSchema.safeParse(makeTrial({ durationSeconds: -1 })).success,
 		).toBe(false);
 		expect(
@@ -138,6 +149,26 @@ describe("trial-ancestry schemas", () => {
 		expect(
 			TrialRecordSchema.safeParse(
 				makeTrial({
+					developmentReading: devReading({
+						verdict: "advance_to_paper",
+						refusalReasons: ["manifest_mismatch"],
+					}),
+				}),
+			).success,
+		).toBe(false);
+		expect(
+			TrialRecordSchema.safeParse(
+				makeTrial({
+					developmentReading: devReading({
+						verdict: "reject",
+						refusalReasons: ["replay_faults_present"],
+					}),
+				}),
+			).success,
+		).toBe(false);
+		expect(
+			TrialRecordSchema.safeParse(
+				makeTrial({
 					developmentReading: {
 						...devReading(),
 						reading: "paper" as "development",
@@ -147,6 +178,9 @@ describe("trial-ancestry schemas", () => {
 		).toBe(false);
 		expect(
 			TrialBudgetSchema.safeParse({ maxTrials: 0, maxWallSeconds: 10 }).success,
+		).toBe(false);
+		expect(
+			TrialBudgetSchema.safeParse({ maxTrials: 1, maxWallSeconds: 0 }).success,
 		).toBe(false);
 		expect(
 			TrialBudgetSchema.safeParse({
@@ -171,12 +205,17 @@ describe("buildTrialLineageChain", () => {
 			parentTrialId: ID_2,
 			createdAt: "2026-12-24T08:10:00Z",
 		});
-		const res = buildTrialLineageChain([leaf, root, mid], ID_3.toUpperCase());
+		const res = buildTrialLineageChain(
+			[leaf, root, mid],
+			`  ${ID_3.toUpperCase()}  `,
+		);
 		expect(res.status).toBe("ok");
 		expect(res.chain.map((r) => r.runId)).toEqual([ID_1, ID_2, ID_3]);
 		expect(res.missingParentId).toBeNull();
 		expect(res.cycleRunIds).toEqual([]);
 		expect(res.duplicateRunIds).toEqual([]);
+
+		expect(buildTrialLineageChain([], ID_1).status).toBe("not_found");
 	});
 
 	it("fails closed on not_found, missing_parent, and duplicate_run_id", () => {
@@ -192,11 +231,15 @@ describe("buildTrialLineageChain", () => {
 		expect(missing.chain.map((r) => r.runId)).toEqual([ID_2, ID_3]);
 
 		const dup = buildTrialLineageChain(
-			[makeTrial({ runId: ID_1 }), makeTrial({ runId: ID_1.toUpperCase() })],
+			[
+				makeTrial({ runId: ID_1 }),
+				makeTrial({ runId: ID_2 }),
+				makeTrial({ runId: ID_2.toUpperCase() }),
+			],
 			ID_1,
 		);
 		expect(dup.status).toBe("duplicate_run_id");
-		expect(dup.duplicateRunIds).toEqual([ID_1]);
+		expect(dup.duplicateRunIds).toEqual([ID_2]);
 		expect(dup.chain).toEqual([]);
 	});
 
@@ -286,6 +329,28 @@ describe("summarizeTrialHistory", () => {
 		expect(s1.uniquePatchCount).toBe(2);
 		expect(s1.budgetExhausted).toBe(false);
 		expect(s1.budgetReasons).toEqual([]);
+		expect(s1.note).toContain("lower bound");
+
+		// Same UTC instant with different ISO offsets resolves deterministically via ASCII ISO tie-break.
+		const sameInstantZ = makeTrial({
+			runId: ID_2,
+			createdAt: "2026-12-24T08:00:00Z",
+		});
+		const sameInstantOffset = makeTrial({
+			runId: ID_1,
+			createdAt: "2026-12-24T10:00:00+02:00",
+		});
+		const tied = summarizeTrialHistory(
+			[sameInstantZ, sameInstantOffset],
+			budget,
+		);
+		expect(tied.orderedRunIds).toEqual([ID_2, ID_1]);
+
+		const empty = summarizeTrialHistory([], budget);
+		expect(empty.total).toBe(0);
+		expect(empty.bestCandidate).toBeNull();
+		expect(empty.budgetExhausted).toBe(false);
+		expect(empty.missingDurationCount).toBe(0);
 	});
 
 	it("reports budget exhaustion for each dimension independently and combined, and rejects duplicates", () => {
@@ -335,7 +400,7 @@ describe("summarizeTrialHistory", () => {
 		).toThrow(RangeError);
 	});
 
-	it("excludes unavailable, reject, failed, running, and stopped runs from bestCandidate and tie-breaks by ASCII runId", () => {
+	it("excludes unavailable, reject, null-delta, failed, running, and stopped runs from bestCandidate and tie-breaks by ASCII runId", () => {
 		const ineligible = [
 			makeTrial({
 				runId: ID_1,
@@ -363,6 +428,16 @@ describe("summarizeTrialHistory", () => {
 				runId: ID_4,
 				status: "running",
 				developmentReading: devReading({ relativeDelta: 300 }),
+			}),
+			makeTrial({
+				runId: "55555555-5555-4555-8555-555555555555",
+				status: "stopped",
+				developmentReading: devReading({ relativeDelta: 250 }),
+			}),
+			makeTrial({
+				runId: "66666666-6666-4666-8666-666666666666",
+				status: "done",
+				developmentReading: devReading({ relativeDelta: null }),
 			}),
 		];
 		const none = summarizeTrialHistory(ineligible, {
@@ -398,6 +473,40 @@ describe("summarizeTrialHistory", () => {
 		expect(picked.bestCandidate?.challengerStillNegative).toBe(true);
 		expect(picked.bestCandidate?.note).toContain("REPLAY_CHOOSES_NEVER_JUDGES");
 		expect(picked.bestCandidate?.note).toMatch(/negative/i);
+
+		const positive = summarizeTrialHistory(
+			[
+				makeTrial({
+					runId: ID_1,
+					developmentReading: devReading({
+						relativeDelta: 12,
+						absoluteChallengerNet: 2,
+						challengerStillNegative: false,
+						bindingCount: -0,
+					}),
+				}),
+			],
+			{ maxTrials: 10, maxWallSeconds: 1000 },
+		);
+		expect(positive.bestCandidate?.challengerStillNegative).toBe(false);
+		expect(Object.is(positive.bestCandidate?.bindingCount, 0)).toBe(true);
+		expect(positive.bestCandidate?.note).not.toMatch(/negative/i);
+
+		const unconfirmed = summarizeTrialHistory(
+			[
+				makeTrial({
+					runId: ID_1,
+					developmentReading: devReading({
+						relativeDelta: 4,
+						absoluteChallengerNet: null,
+						challengerStillNegative: null,
+					}),
+				}),
+			],
+			{ maxTrials: 10, maxWallSeconds: 1000 },
+		);
+		expect(unconfirmed.bestCandidate?.challengerStillNegative).toBeNull();
+		expect(unconfirmed.bestCandidate?.note).toMatch(/unconfirmed/i);
 	});
 });
 
@@ -494,20 +603,18 @@ describe("composeNextTrialFeedback", () => {
 			makeTrial({
 				runId: ID_2,
 				developmentReading: devReading({
-					relativeDelta: 2,
+					relativeDelta: 2 - 1e-9, // rounds to -0 before normalization
 					absoluteChallengerNet: -8,
 					coverage: 0.9,
-					countermetrics: {
-						pairCost: 0.99,
-						unmatchedExposure: 15,
-						settledNet: -8,
-					},
+					countermetrics: null,
 				}),
 			}),
 		);
 		expect(flat.outcome).toBe("flat");
 		expect(Object.is(flat.relativeDeltaVsParent, 0)).toBe(true);
-		expect(Object.is(flat.settledNetDelta, 0)).toBe(true);
+		expect(flat.settledNetDelta).toBeNull();
+		expect(flat.pairCostDelta).toBeNull();
+		expect(flat.unmatchedExposureDelta).toBeNull();
 	});
 
 	it("returns refused and incomplete with strictly null deltas (never 0)", () => {
@@ -550,13 +657,41 @@ describe("composeNextTrialFeedback", () => {
 		expect(refused.faultsDelta).toBeNull();
 		expect(refused.coverageDelta).toBeNull();
 
-		const notDone = composeNextTrialFeedback(
+		const oneSidedEmptyRefusal = composeNextTrialFeedback(
+			makeTrial({ runId: ID_1 }),
+			makeTrial({
+				runId: ID_2,
+				developmentReading: devReading({
+					verdict: "unavailable",
+					refusalReasons: [],
+					relativeDelta: null,
+				}),
+			}),
+		);
+		expect(oneSidedEmptyRefusal.outcome).toBe("refused");
+		expect(oneSidedEmptyRefusal.refusalReasons).toEqual([]);
+		expect(oneSidedEmptyRefusal.summary).toContain("unavailable");
+		expect(oneSidedEmptyRefusal.relativeDeltaVsParent).toBeNull();
+
+		const notDoneParent = composeNextTrialFeedback(
 			makeTrial({ runId: ID_1, status: "running" }),
 			makeTrial({ runId: ID_2 }),
 		);
-		expect(notDone.outcome).toBe("incomplete");
-		expect(notDone.relativeDeltaVsParent).toBeNull();
-		expect(notDone.coverageDelta).toBeNull();
+		expect(notDoneParent.outcome).toBe("incomplete");
+		expect(notDoneParent.relativeDeltaVsParent).toBeNull();
+		expect(notDoneParent.coverageDelta).toBeNull();
+
+		const notDoneChild = composeNextTrialFeedback(
+			makeTrial({ runId: ID_1 }),
+			makeTrial({ runId: ID_2, status: "failed" }),
+		);
+		expect(notDoneChild.outcome).toBe("incomplete");
+
+		const missingParentReading = composeNextTrialFeedback(
+			makeTrial({ runId: ID_1, developmentReading: null }),
+			makeTrial({ runId: ID_2 }),
+		);
+		expect(missingParentReading.outcome).toBe("incomplete");
 
 		const missingReading = composeNextTrialFeedback(
 			makeTrial({ runId: ID_1 }),
@@ -566,5 +701,16 @@ describe("composeNextTrialFeedback", () => {
 		expect(missingReading.relativeDeltaVsParent).toBeNull();
 		expect(missingReading.settledNetDelta).toBeNull();
 		expect(missingReading.faultsDelta).toBeNull();
+
+		const nullNumeric = composeNextTrialFeedback(
+			makeTrial({ runId: ID_1 }),
+			makeTrial({
+				runId: ID_2,
+				developmentReading: devReading({ relativeDelta: null }),
+			}),
+		);
+		expect(nullNumeric.outcome).toBe("incomplete");
+		expect(nullNumeric.relativeDeltaVsParent).toBeNull();
+		expect(nullNumeric.coverageDelta).toBeNull();
 	});
 });
