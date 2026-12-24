@@ -228,6 +228,78 @@ def test_no_book_no_admission():
     assert refused.value.status == 422
 
 
+def book_wait_events(caplog):
+    return [r for r in caplog.records if getattr(r, "event", None) == pe.EVENT_BOOK_WAIT]
+
+
+def test_book_wait_logs_subscribe_to_first_book_latency(caplog):
+    """bug.5320: an admission that subscribes a market and waits for its first
+    book logs how long the wait took; a book that arrives mid-wait is ready."""
+    feed = TapeFeed()
+
+    async def source(condition_id, deadline):
+        return feed.market_record
+
+    venue = pe.Venue(feed, source, boot_id=BOOT, queue_position=True)
+    feed.attach(venue)
+
+    async def attempt():
+        market = await venue.market(feed.market_record["condition_id"], Budget())
+        arrive = asyncio.get_running_loop().call_later(0.2, feed.play_until, feed.first_ns("book") + 1)
+        try:
+            return market, await venue.wait_ready(market, Budget(5))
+        finally:
+            arrive.cancel()
+
+    with caplog.at_level("INFO", logger="poly-paper-sidecar"):
+        market, ready = asyncio.run(attempt())
+    assert ready is True
+    (line,) = book_wait_events(caplog)
+    assert line.levelname == "INFO"
+    assert line.condition_id == market.condition_id
+    assert line.fresh_subscribe is True and line.ready is True
+    assert 150 <= line.waited_ms < 4000
+    assert line.tokens_ready == 2
+    assert line.feed_pending == 0 and line.feed_subscribed == 2
+
+
+def test_book_wait_logs_how_far_a_missed_deadline_got(caplog):
+    """bug.5320: a wait that ends at its deadline logs a warning with the
+    elapsed time and how many of the two tokens had a book."""
+    feed = TapeFeed()
+
+    async def source(condition_id, deadline):
+        return feed.market_record
+
+    venue = pe.Venue(feed, source, boot_id=BOOT, queue_position=True)
+    feed.attach(venue)
+
+    async def attempt():
+        market = await venue.market(feed.market_record["condition_id"], Budget())
+        return market, await venue.wait_ready(market, Budget(0.3))
+
+    with caplog.at_level("INFO", logger="poly-paper-sidecar"):
+        market, ready = asyncio.run(attempt())
+    assert ready is False
+    (line,) = book_wait_events(caplog)
+    assert line.levelname == "WARNING"
+    assert line.fresh_subscribe is True and line.ready is False
+    assert 200 <= line.waited_ms < 1500
+    assert line.tokens_ready == 0
+
+
+def test_book_already_there_logs_no_wait(tape, caplog):
+    """A held market whose books already arrived admits without a log line."""
+    feed, venue, market = tape
+
+    async def attempt():
+        return await venue.wait_ready(market, Budget())
+
+    with caplog.at_level("INFO", logger="poly-paper-sidecar"):
+        assert asyncio.run(attempt()) is True
+    assert book_wait_events(caplog) == []
+
+
 def test_feed_gap_reads_unknown_and_reseeds(tape):
     """UNKNOWN_NOT_ZERO: an order resting across a gap reads unknown; the
     token refuses admission until a fresh raw book, then engines reseed."""

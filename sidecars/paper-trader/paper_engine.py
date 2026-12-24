@@ -85,6 +85,7 @@ EVENT_ACCOUNT_FAULTED = "adapter.paper_sidecar.account_faulted"
 EVENT_FEED_GAP = "adapter.paper_sidecar.feed_gap"
 EVENT_MARKET_UNSUBSCRIBED = "adapter.paper_sidecar.market_unsubscribed"
 EVENT_HOUSEKEEPING = "adapter.paper_sidecar.housekeeping"
+EVENT_BOOK_WAIT = "adapter.paper_sidecar.book_wait"
 
 # Bounded memory (design review seq 5): closed orders leave the NautilusTrader
 # caches after a short buffer; terminal receipts stay readable for a day so the
@@ -660,24 +661,55 @@ class Venue:
         market.last_used_ns = time.time_ns()
         cid = market.condition_id
         fresh = not self._feed_held(cid)
+        started = time.monotonic()
+        waited = False
+        ready = False
         self.recorder.touch(market, feed_live=not fresh)
-        if cid not in self.subscribed:
-            if fresh:
-                self.feed.subscribe(list(market.iids))
-                self._mark_tokens("subscribe", market)
-            self.subscribed.add(cid)
-        while True:
-            await self.settle(deadline)
-            if all(self.feed.book_ready(i) for i in market.iids):
-                self.recorder.record_instruments(market, self.feed)
-                return True
-            try:
-                left = deadline.remaining()
-            except TimeoutError:
-                return False
-            if left <= 0.05:
-                return False
-            await asyncio.sleep(0.05)
+        try:
+            if cid not in self.subscribed:
+                if fresh:
+                    self.feed.subscribe(list(market.iids))
+                    self._mark_tokens("subscribe", market)
+                self.subscribed.add(cid)
+            while True:
+                await self.settle(deadline)
+                if all(self.feed.book_ready(i) for i in market.iids):
+                    self.recorder.record_instruments(market, self.feed)
+                    ready = True
+                    return True
+                waited = True
+                try:
+                    left = deadline.remaining()
+                except TimeoutError:
+                    return False
+                if left <= 0.05:
+                    return False
+                await asyncio.sleep(0.05)
+        finally:
+            if fresh or waited:
+                try:
+                    self._log_book_wait(market, fresh=fresh, ready=ready, started=started)
+                except Exception:  # noqa: BLE001 - a log line never replaces the admission's own outcome
+                    log.debug("paper book wait log failed", exc_info=True)
+
+    def _log_book_wait(self, market: Market, *, fresh: bool, ready: bool, started: float) -> None:
+        """One line per admission that had to wait for a book (bug.5320): how
+        long subscribe-to-first-book took, or how far it got before the
+        deadline. Admissions whose books were already there log nothing."""
+        log.log(
+            logging.INFO if ready else logging.WARNING,
+            "paper book wait",
+            extra={
+                "event": EVENT_BOOK_WAIT,
+                "condition_id": market.condition_id,
+                "fresh_subscribe": fresh,
+                "ready": ready,
+                "waited_ms": round((time.monotonic() - started) * 1000),
+                "tokens_ready": sum(1 for i in market.iids if self.feed.book_ready(i)),
+                "feed_pending": self.feed.pending(),
+                "feed_subscribed": self.feed.health().get("subscribed"),
+            },
+        )
 
     def prepare(self, account: AccountEngine, market: Market) -> None:
         """Book start for both tokens of the market on this account's engine.
