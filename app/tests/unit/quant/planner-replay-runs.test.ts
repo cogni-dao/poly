@@ -230,7 +230,7 @@ describe("planner-replay waves", () => {
 		return lines.slice(last + 1);
 	};
 
-	it("two waves print the report one pass over both captures prints, and delete what they replayed", () => {
+	it("three waves, the middle one loading and saving, print the report one pass over all captures prints, and delete what they replayed", () => {
 		const dir = mkdtempSync(join(tmpdir(), "waves-"));
 		const slugs = ["ev1", "ev2", "ev3"];
 		const text = (s: string) =>
@@ -239,30 +239,41 @@ describe("planner-replay waves", () => {
 				book(400_000, A, "0.40", "0.60"),
 			]);
 		const one = join(dir, "one");
-		const w1 = join(dir, "w1");
-		const w2 = join(dir, "w2");
-		for (const d of [one, w1, w2]) execFileSync("mkdir", ["-p", d]);
-		for (const s of slugs) writeFileSync(join(one, `${s}.jsonl`), text(s));
-		writeFileSync(join(w1, "ev1.jsonl"), text("ev1"));
-		writeFileSync(join(w1, "ev2.jsonl"), text("ev2"));
-		writeFileSync(join(w2, "ev3.jsonl"), text("ev3"));
+		for (const d of [one, ...slugs.map((s) => join(dir, s))])
+			execFileSync("mkdir", ["-p", d]);
+		for (const s of slugs) {
+			writeFileSync(join(one, `${s}.jsonl`), text(s));
+			writeFileSync(join(dir, s, `${s}.jsonl`), text(s));
+		}
 		const arms = ["--config", "R", "--versus", "R,velocityPauseCents=20"];
 		const whole = cli(["--capture", one, ...arms]);
 		const runs = join(dir, "runs.json");
 		const first = cli([
 			"--capture",
-			w1,
+			join(dir, "ev1"),
 			...arms,
 			"--delete-captures",
 			"--save-runs",
 			runs,
 		]);
-		expect(first).toContain("saved 2 capture results");
+		expect(first).toContain("saved 1 capture results");
 		expect(first).not.toContain("summary R:"); // not the last wave: no report
-		expect(readFileSync(runs, "utf8")).toContain("ev2");
+		const middle = cli([
+			"--capture",
+			join(dir, "ev2"),
+			...arms,
+			"--delete-captures",
+			"--load-runs",
+			runs,
+			"--save-runs",
+			runs,
+		]);
+		expect(middle).toContain("saved 2 capture results");
+		expect(middle).not.toContain("summary R:");
+		expect(middle).not.toContain("planner digest"); // the preamble printed once, by wave 1
 		const last = cli([
 			"--capture",
-			w2,
+			join(dir, "ev3"),
 			...arms,
 			"--delete-captures",
 			"--load-runs",
@@ -270,12 +281,12 @@ describe("planner-replay waves", () => {
 		]);
 		expect(report(last)).toEqual(report(whole));
 		expect(report(last).join("\n")).toContain(
-			"paired R,velocityPauseCents=20 minus R",
+			"paired R,velocityPauseCents=20 minus R: net per event n 3",
 		);
-		expect(execFileSync("ls", [w1], { encoding: "utf8" })).toBe("");
-		expect(execFileSync("ls", [w2], { encoding: "utf8" })).toBe("");
+		for (const s of slugs)
+			expect(execFileSync("ls", [join(dir, s)], { encoding: "utf8" })).toBe("");
 		rmSync(dir, { recursive: true });
-	}, 120_000);
+	}, 180_000);
 
 	it("a wave refuses saved results made with other arms", () => {
 		const dir = mkdtempSync(join(tmpdir(), "waves-"));

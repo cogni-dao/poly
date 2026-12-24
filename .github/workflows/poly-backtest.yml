@@ -270,6 +270,7 @@ jobs:
           { echo "### Planner replay on ${SOURCE} (${what}): $CONFIG versus each arm, heap cap ${HEAP_MB} MiB"; echo; echo "DIRECTION ONLY: game facts approximated from Gamma start and close times; planner-replay fill model; mid-based markout."; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           # One pass over the arms, the base replayed once, each capture deleted after every arm has replayed it.
           # A failed replay fails the step (an out-of-memory kill at the heap cap shows here), after the output is kept.
+          elapsed() { grep 'Elapsed' "$1" | sed 's/.*): //'; }
           replay=(pnpm exec tsx scripts/quant/planner-replay.ts --capture captures --config "$CONFIG" --versus "$VERSUS" --delete-captures)
           status=0
           waves=0
@@ -285,12 +286,13 @@ jobs:
               if [ -n "$from" ]; then convert+=(--from "$from"); fi
               # No secrets here: the read key was only in the sync step.
               /usr/bin/time -v -o "convert-rss-$waves.txt" "${convert[@]}" > "convert-$waves.json" || { status=$?; break; }
-              next="$(jq -r '.next // empty' "convert-$waves.json")"
+              next="$(jq -r '.next // empty' "convert-$waves.json")" || { status=$?; break; }
               if [ -n "$next" ] && [ "$next" = "$from" ]; then echo "wave $waves made no progress at $next"; status=1; break; fi
               wave_replay=("${replay[@]}")
               if [ "$waves" -gt 1 ]; then wave_replay+=(--load-runs runs.json); fi
               if [ -n "$next" ]; then wave_replay+=(--save-runs runs.json); fi
               /usr/bin/time -v -o "replay-rss-$waves.txt" "${wave_replay[@]}" >> planner-replay.txt || { status=$?; break; }
+              echo "wave $waves: convert $(elapsed "convert-rss-$waves.txt"), replay $(elapsed "replay-rss-$waves.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
               if [ -z "$next" ]; then break; fi
               from="$next"
             done

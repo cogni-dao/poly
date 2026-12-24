@@ -49,9 +49,12 @@ Disk (task.1791071242): the whole window converts to captures many times the siz
 against a 1.9 GB tape), so a small runner converts in WAVES. `--wave-mb N` stops after the captures
 written in this run reach N MiB (the first capture of a wave always goes through, so one bigger than N
 runs alone) and reports the slug to resume at as `next`; `--from SLUG` starts there. Events are
-visited in sorted slug order, so the waves written in turn are the captures a single run would write,
-in the same order. The caller replays and deletes each wave before it starts the next, so one process
-at a time holds memory. Unset, one run writes every capture.
+visited in sorted slug order, so the waves written in turn are the captures a single run would write
+(the files are byte-identical; a single replay reads them in file-name order, the waves in slug order,
+which differ only for a slug that is the prefix of another). The caller replays and deletes each wave
+before it starts the next, so one process at a time holds memory. A resumed wave (`--from`) reads no
+Gamma, only the answers the first wave cached: a failed read is not cached, and a later success could
+move a market to another event and so write it twice or skip it. Unset, one run writes every capture.
 """
 
 from __future__ import annotations
@@ -905,6 +908,9 @@ def convert(
     wave_bytes: int = 0,
     start: Optional[str] = None,
 ) -> dict[str, Any]:
+    # A resumed wave must group events as the first wave did; a failed Gamma read is not cached, so a
+    # re-read could answer now and move a market to another event.
+    offline = offline or start is not None
     roots = [Root(fs, p) for fs, p in find_roots(tape)]
     for r in roots:
         r.load()

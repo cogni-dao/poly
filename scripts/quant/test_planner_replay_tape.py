@@ -427,3 +427,28 @@ def test_main_prints_the_resume_slug_and_the_bytes_written(tmp_path: Path, capsy
     one = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert one["next"] is None and one["events"] == 3  # 1 MiB holds all three
     assert one["waveBytes"] == sum(f.stat().st_size for f in out.glob("*.jsonl"))
+
+
+def test_a_resumed_wave_reads_no_gamma_so_a_late_answer_cannot_regroup_a_market(tmp_path: Path, monkeypatch) -> None:
+    tape_dir = three_events(tmp_path)
+    cache = tmp_path / "g.json"
+    reads: list[str] = []
+
+    def failing(cond: str):
+        reads.append(cond)
+        raise RuntimeError("Gamma is down")
+
+    monkeypatch.setattr(tape, "_fetch_gamma", failing)
+    first = tape.convert(str(tape_dir), tmp_path / "w", offline=False, refresh=False, gamma_cache=cache, wave_bytes=1)
+    assert first["next"] is not None and len(reads) == 3  # wave 1 tried every market and none was cached
+
+    def answers(cond: str):  # Gamma comes back and would put the market under another event
+        reads.append(cond)
+        return {"slug": "moved", "events": [{"slug": "moved-event"}]}
+
+    monkeypatch.setattr(tape, "_fetch_gamma", answers)
+    for f in (tmp_path / "w").glob("*.jsonl"):
+        f.unlink()
+    second = tape.convert(str(tape_dir), tmp_path / "w", offline=False, refresh=False, gamma_cache=cache, wave_bytes=1, start=first["next"])
+    assert len(reads) == 3  # the resumed wave asked Gamma nothing
+    assert all(not name.startswith("moved") for name in (e["file"] for e in second["events"].values()))
