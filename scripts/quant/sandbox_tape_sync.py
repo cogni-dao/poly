@@ -101,8 +101,19 @@ def make_s3_client(cfg: Mapping[str, str]) -> Any:
         aws_access_key_id=cfg["POLY_TAPE_S3_READ_KEY_ID"],
         aws_secret_access_key=cfg["POLY_TAPE_S3_READ_SECRET"],
         region_name="auto",
-        config=Config(retries={"max_attempts": 6, "mode": "adaptive"}, connect_timeout=15, read_timeout=60),
+        config=Config(retries={"max_attempts": 2, "mode": "standard"}, connect_timeout=15, read_timeout=60),
     )
+
+
+_UNSET: Any = object()
+
+
+def _default_transfer_config() -> Any | None:
+    try:
+        from boto3.s3.transfer import TransferConfig
+    except ImportError:
+        return None
+    return TransferConfig(max_concurrency=1)
 
 
 RETRYABLE_S3_CODES = frozenset({
@@ -149,13 +160,18 @@ def download_object_with_retry(
     max_delay_s: float = 15.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     jitter_fn: Callable[[], float] = random.random,
+    transfer_config: Any = _UNSET,
 ) -> None:
-    """Download one object with bounded jittered exponential backoff on R2 throttling/5xx."""
+    """Download one object sequentially (max_concurrency=1) with bounded jittered exponential backoff."""
+    cfg = _default_transfer_config() if transfer_config is _UNSET else transfer_config
     for attempt in range(1, max_attempts + 1):
         if tmp.exists():
             tmp.unlink(missing_ok=True)
         try:
-            client.download_file(bucket, key, str(tmp))
+            if cfg is not None:
+                client.download_file(bucket, key, str(tmp), Config=cfg)
+            else:
+                client.download_file(bucket, key, str(tmp))
             return
         except Exception as exc:  # noqa: BLE001
             if tmp.exists():

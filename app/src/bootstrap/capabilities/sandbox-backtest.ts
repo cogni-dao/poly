@@ -96,7 +96,7 @@ chmod 700 "$ROOT/idempotency" 2>/dev/null || true
 check_idempotency() {
   [ -n "\${BT_IDEM_HASH:-}" ] || return 0
   local idem_file="$ROOT/idempotency/\${BT_IDEM_HASH}.json"
-  [ -f "$idem_file" ] && jq -e . "$idem_file" >/dev/null 2>&1 || return 0
+  [ -f "$idem_file" ] && jq -e 'type == "object"' "$idem_file" >/dev/null 2>&1 || return 0
   local existing_digest existing_run live_status live_phase live_started live_env live_hours live_sha live_patch live_manifest
   existing_digest="$(jq -r '.requestDigest // empty' "$idem_file")"
   existing_run="$(jq -r '.runId // empty' "$idem_file")"
@@ -112,9 +112,12 @@ check_idempotency() {
   live_sha="$(jq -r '.commitSha // ""' "$idem_file")"
   live_patch="$(jq -r '.patchSha256 // ""' "$idem_file")"
   live_manifest="$(jq -r '.manifestSha256 // ""' "$idem_file")"
-  if [ -n "$existing_run" ] && [ -f "$ROOT/runs/$existing_run/status.json" ] && jq -e . "$ROOT/runs/$existing_run/status.json" >/dev/null 2>&1; then
+  if [ -n "$existing_run" ] && [ -d "$ROOT/runs/$existing_run" ] && [ -f "$ROOT/runs/$existing_run/status.json" ] && jq -e 'type == "object"' "$ROOT/runs/$existing_run/status.json" >/dev/null 2>&1; then
     live_status="$(jq -r --arg d "$live_status" '.status // $d' "$ROOT/runs/$existing_run/status.json")"
     live_phase="$(jq -r --arg d "$live_phase" '.phase // $d' "$ROOT/runs/$existing_run/status.json")"
+  elif [ -n "$existing_run" ] && [ ! -d "$ROOT/runs/$existing_run" ]; then
+    live_status="failed"
+    live_phase="evicted"
   fi
   jq -nc \
     --arg runId "$existing_run" \
@@ -159,7 +162,7 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 
 # Re-check idempotency while holding active.lock to close any race with a run that just released it.
-if [ -n "\${BT_IDEM_HASH:-}" ] && [ -f "$ROOT/idempotency/\${BT_IDEM_HASH}.json" ] && jq -e . "$ROOT/idempotency/\${BT_IDEM_HASH}.json" >/dev/null 2>&1; then
+if [ -n "\${BT_IDEM_HASH:-}" ] && [ -f "$ROOT/idempotency/\${BT_IDEM_HASH}.json" ] && jq -e 'type == "object"' "$ROOT/idempotency/\${BT_IDEM_HASH}.json" >/dev/null 2>&1; then
   rm -rf "$LOCK"
   check_idempotency
 fi
@@ -239,6 +242,11 @@ printf '%s\n' "$pid" > "$RUN_DIR/pid"
 sleep 0.1
 if ! pid_alive "$pid"; then
   if [ ! -f "$RUN_DIR/status.json" ] || [ "$(jq -r '.status // "running"' "$RUN_DIR/status.json" 2>/dev/null || echo running)" = "running" ]; then
+    now_fail="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    tmp_fail="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
+    jq -nc --arg runId "$BT_RUN_ID" --arg startedAt "$started_at" --arg now "$now_fail" --arg envPrefix "$BT_ENV_PREFIX" --argjson sinceHours "$BT_SINCE_HOURS" --arg commitSha "$BT_COMMIT_SHA" --argjson pid "$pid" \
+      '{runId:$runId,status:"failed",phase:"failed",pid:$pid,commitSha:(if $commitSha=="" then null else $commitSha end),envPrefix:$envPrefix,bootId:"",sinceHours:$sinceHours,startedAt:$startedAt,updatedAt:$now,errorCode:"launch_failed",message:"detached backtest process exited immediately"}' \
+      > "$tmp_fail" && mv "$tmp_fail" "$RUN_DIR/status.json"
     rm -rf "$LOCK"
     jq -nc '{outcome:"launch_failed",message:"detached backtest process exited immediately"}' | sed "s/^/$SENTINEL/"
     exit 0
@@ -373,7 +381,7 @@ umask 077
 now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 tmp="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
 jq -nc --arg runId "$BT_RUN_ID" --arg now "$now" --slurpfile prev "$sf" '
-  ($prev[0] // {}) as $p |
+  (if ($prev[0] | type) == "object" then $prev[0] else {} end) as $p |
   {
     runId: $runId,
     status: "stopped",
@@ -390,13 +398,19 @@ jq -nc --arg runId "$BT_RUN_ID" --arg now "$now" --slurpfile prev "$sf" '
   }' > "$tmp"
 mv "$tmp" "$RUN_DIR/status.json"
 
-if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+owns_lock=0
+if [ -d "$LOCK" ] && [ "$(cat "$LOCK/runId" 2>/dev/null || true)" = "$BT_RUN_ID" ]; then
+  owns_lock=1
+fi
+if [ "$owns_lock" -eq 1 ] && [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" -gt 1 ]; then
   kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
   for _i in 1 2 3 4 5 6 7 8 9 10; do
     if ! kill -0 "$pid" 2>/dev/null; then break; fi
     sleep 0.1
   done
-  kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  if [ -d "$LOCK" ] && [ "$(cat "$LOCK/runId" 2>/dev/null || true)" = "$BT_RUN_ID" ]; then
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  fi
 fi
 
 # Re-read candidate-drop.uid in case the runner wrote it during the TERM/KILL wait window.
@@ -404,7 +418,7 @@ if [ -z "$drop_uid" ] && [ -f "$RUN_DIR/candidate-drop.uid" ]; then
   drop_uid="$(cat "$RUN_DIR/candidate-drop.uid" 2>/dev/null || true)"
 fi
 
-if [[ "$drop_uid" =~ ^[1-9][0-9]*$ ]]; then
+if [ -d "$LOCK" ] && [ "$(cat "$LOCK/runId" 2>/dev/null || true)" = "$BT_RUN_ID" ] && [[ "$drop_uid" =~ ^[1-9][0-9]*$ ]]; then
   if command -v pkill >/dev/null 2>&1; then
     pkill -KILL -u "$drop_uid" 2>/dev/null || true
   else
@@ -641,7 +655,6 @@ export function createSandboxBacktestCapability(
 						ok: false,
 						status: 409,
 						error: "idempotency_conflict",
-						activeRunId: frame.existingRunId,
 						existingRunId: frame.existingRunId,
 						message: "idempotencyKey already used with different request inputs",
 					};

@@ -421,6 +421,7 @@ describe("createSandboxBacktestCapability", () => {
 			expect(conflict.status).toBe(409);
 			expect(conflict.error).toBe("idempotency_conflict");
 			expect(conflict.existingRunId).toBe(RUN_ID);
+			expect(conflict.activeRunId).toBeUndefined();
 		}
 
 		const listed = await cap.listRuns(10);

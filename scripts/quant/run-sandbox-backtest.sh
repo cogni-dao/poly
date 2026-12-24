@@ -84,6 +84,13 @@ CANDIDATE_DROP_UID=""
 CANDIDATE_DROP_GID=""
 CANDIDATE_WAVE_TIMEOUT_S="${BACKTEST_CANDIDATE_WAVE_TIMEOUT_S:-600}"
 
+exit_if_stopped() {
+  if [ -f "$STATUS_FILE" ] && [ "$(jq -r '.status // empty' "$STATUS_FILE" 2>/dev/null || true)" = "stopped" ]; then
+    TERMINAL_WRITTEN=1
+    exit 0
+  fi
+}
+
 write_status() {
   local status="$1" phase="$2" error_code="${3:-}" message="${4:-}"
   local now tmp hours_json existing_status
@@ -92,6 +99,9 @@ write_status() {
     existing_status="$(jq -r '.status // empty' "$STATUS_FILE" 2>/dev/null || true)"
     if [ "$existing_status" = "stopped" ]; then
       TERMINAL_WRITTEN=1
+      if [ "${IN_CLEANUP:-0}" -eq 0 ]; then
+        exit 0
+      fi
       return 0
     fi
   fi
@@ -171,6 +181,7 @@ for entry in proc.iterdir():
 
 cleanup() {
   local rc=$?
+  IN_CLEANUP=1
   reap_candidate_uid
   rm -f "${RUN_DIR}/candidate-drop.uid"
   rm -rf "$WORK_DIR"
@@ -306,6 +317,9 @@ if [ -d "$LOCK_DIR" ]; then
 else
   acquire_lock
 fi
+
+# Close pre-PID-write stop race: if stopped before runner acquired the lock, exit cleanly without running.
+exit_if_stopped
 
 # Reclaim temp tape/captures stranded by SIGKILL/OOM runs (trap cleanup EXIT does not run on SIGKILL).
 # Safe here because active.lock guarantees no other run is active.
