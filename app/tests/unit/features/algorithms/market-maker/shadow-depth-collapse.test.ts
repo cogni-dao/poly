@@ -73,7 +73,7 @@ describe("createShadowDepthCollapseDetector (task.1791071296)", () => {
 		expect(COOLDOWN_MS).toBe(2_000);
 		expect(MAX_DEQUE_ENTRIES).toBe(256);
 		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
-			"6024847dbc81304158a90f0a46bf04c52a460c71",
+			"309d70e522669c92703c3f1f039a64bf93ed3299",
 		);
 	});
 
