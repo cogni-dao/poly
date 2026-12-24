@@ -159,7 +159,7 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 
 # Re-check idempotency while holding active.lock to close any race with a run that just released it.
-if [ -n "\${BT_IDEM_HASH:-}" ] && [ -f "$ROOT/idempotency/\${BT_IDEM_HASH}.json" ]; then
+if [ -n "\${BT_IDEM_HASH:-}" ] && [ -f "$ROOT/idempotency/\${BT_IDEM_HASH}.json" ] && jq -e . "$ROOT/idempotency/\${BT_IDEM_HASH}.json" >/dev/null 2>&1; then
   rm -rf "$LOCK"
   check_idempotency
 fi
@@ -211,11 +211,13 @@ nohup setsid bash -c '
   umask 077
   RUN_DIR="$1"; LOCK="$2"; REPO="$3"; RUN_ID="$4"; COMMIT_SHA="$5"; REPO_URL="$6"; STARTED_AT="$7"
   fail_boot() {
-    now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    tmp="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
-    jq -nc --arg runId "$RUN_ID" --arg startedAt "$STARTED_AT" --arg now "$now" --arg msg "$1" --arg commitSha "$COMMIT_SHA" --argjson pid "$$" \
-      '\\''{runId:$runId,status:"failed",phase:"bootstrapping",pid:$pid,commitSha:(if $commitSha=="" then null else $commitSha end),envPrefix:null,bootId:null,sinceHours:null,startedAt:$startedAt,updatedAt:$now,errorCode:"bootstrap_failed",message:$msg}'\\'' \
-      > "$tmp" && mv "$tmp" "$RUN_DIR/status.json"
+    if [ "$(jq -r '\\''.status // empty'\\'' "$RUN_DIR/status.json" 2>/dev/null || true)" != "stopped" ]; then
+      now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      tmp="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
+      jq -nc --arg runId "$RUN_ID" --arg startedAt "$STARTED_AT" --arg now "$now" --arg msg "$1" --arg commitSha "$COMMIT_SHA" --argjson pid "$$" \
+        '\\''{runId:$runId,status:"failed",phase:"bootstrapping",pid:$pid,commitSha:(if $commitSha=="" then null else $commitSha end),envPrefix:null,bootId:null,sinceHours:null,startedAt:$startedAt,updatedAt:$now,errorCode:"bootstrap_failed",message:$msg}'\\'' \
+        > "$tmp" && mv "$tmp" "$RUN_DIR/status.json"
+    fi
     if [ "$(cat "$LOCK/runId" 2>/dev/null || true)" = "$RUN_ID" ]; then rm -rf "$LOCK"; fi
     exit 1
   }
@@ -289,7 +291,7 @@ jq -nc \
   --arg logTail "$log_tail" \
   '{outcome:"found",alive:$alive,status:($status[0] // null),summary:($summary[0] // null),manifest:($manifest[0] // null),logTail:$logTail}' | sed "s/^/$SENTINEL/"`;
 
-/** Fixed shell template for bounded newest-first run history listing. */
+/** Fixed shell template for bounded newest-first run history listing (streams NDJSON to avoid argv overflow). */
 export const LIST_COMMAND = `set -euo pipefail
 ROOT="/workspace/.backtest/runs"
 SENTINEL="${BACKTEST_LIST_SENTINEL}"
@@ -297,40 +299,40 @@ if [ ! -d "$ROOT" ]; then
   jq -nc '{outcome:"ok",runs:[]}' | sed "s/^/$SENTINEL/"
   exit 0
 fi
-items="[]"
 count=0
-while IFS= read -r name; do
-  [ -n "$name" ] || continue
-  [[ "$name" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || continue
-  d="$ROOT/$name"
-  [ -d "$d" ] || continue
-  sf="/dev/null"
-  [ -f "$d/status.json" ] && jq -e . "$d/status.json" >/dev/null 2>&1 && sf="$d/status.json"
-  mf="/dev/null"
-  [ -f "$d/manifest.json" ] && jq -e . "$d/manifest.json" >/dev/null 2>&1 && mf="$d/manifest.json"
-  item="$(jq -nc --arg runId "$name" --slurpfile s "$sf" --slurpfile m "$mf" '
-    ($s[0] // {}) as $st |
-    ($m[0] // {}) as $mn |
-    ($mn.trial // {}) as $tr |
-    {
-      runId: $runId,
-      status: (if ($st.status == "done" or $st.status == "failed" or $st.status == "stopped" or $st.status == "running") then $st.status else "failed" end),
-      phase: ($st.phase // $st.status // "unknown"),
-      startedAt: ($st.startedAt // $mn.createdAt // null),
-      updatedAt: ($st.updatedAt // null),
-      commitSha: ($st.commitSha // $mn.commitSha // null),
-      patchSha256: ($mn.patchSha256 // null),
-      manifestSha256: ($mn.manifestSha256 // null),
-      parentTrialId: ($tr.parentTrialId // null),
-      hypothesis: ($tr.hypothesis // null),
-      lossTerm: ($tr.lossTerm // null),
-      changedComponent: ($tr.changedComponent // null)
-    }')"
-  items="$(jq -nc --argjson a "$items" --argjson x "$item" '$a + [$x]')"
-  count=$((count + 1))
-  if [ "$count" -ge "$BT_LIMIT" ]; then break; fi
-done < <(ls -1t "$ROOT" 2>/dev/null || true)
-jq -nc --argjson runs "$items" '{outcome:"ok",runs:($runs | sort_by(.startedAt // "") | reverse)}' | sed "s/^/$SENTINEL/"`;
+runs_json="$(
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    [[ "$name" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || continue
+    d="$ROOT/$name"
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    sf="/dev/null"
+    [ -f "$d/status.json" ] && jq -e . "$d/status.json" >/dev/null 2>&1 && sf="$d/status.json"
+    mf="/dev/null"
+    [ -f "$d/manifest.json" ] && jq -e . "$d/manifest.json" >/dev/null 2>&1 && mf="$d/manifest.json"
+    jq -nc --arg runId "$name" --slurpfile s "$sf" --slurpfile m "$mf" '
+      (if ($s[0] | type) == "object" then $s[0] else {} end) as $st |
+      (if ($m[0] | type) == "object" then $m[0] else {} end) as $mn |
+      (if ($mn.trial | type) == "object" then $mn.trial else {} end) as $tr |
+      {
+        runId: $runId,
+        status: (if ($st.status == "done" or $st.status == "failed" or $st.status == "stopped" or $st.status == "running") then $st.status else "failed" end),
+        phase: ($st.phase // $st.status // "unknown"),
+        startedAt: ($st.startedAt // $mn.createdAt // null),
+        updatedAt: ($st.updatedAt // null),
+        commitSha: ($st.commitSha // $mn.commitSha // null),
+        patchSha256: ($mn.patchSha256 // null),
+        manifestSha256: ($mn.manifestSha256 // null),
+        parentTrialId: ($tr.parentTrialId // null),
+        hypothesis: ($tr.hypothesis // null),
+        lossTerm: ($tr.lossTerm // null),
+        changedComponent: ($tr.changedComponent // null)
+      }'
+    count=$((count + 1))
+    if [ "$count" -ge "$BT_LIMIT" ]; then break; fi
+  done < <(ls -1t "$ROOT" 2>/dev/null || true) | jq -sc 'sort_by(.startedAt // "") | reverse'
+)"
+jq -nc --argjson runs "\${runs_json:-[]}" '{outcome:"ok",runs:$runs}' | sed "s/^/$SENTINEL/"`;
 
 /** Fixed shell template for idempotent run stop: writes terminal stopped state BEFORE signaling TERM/KILL. */
 export const STOP_COMMAND = `set -euo pipefail
@@ -395,6 +397,11 @@ if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
     sleep 0.1
   done
   kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+fi
+
+# Re-read candidate-drop.uid in case the runner wrote it during the TERM/KILL wait window.
+if [ -z "$drop_uid" ] && [ -f "$RUN_DIR/candidate-drop.uid" ]; then
+  drop_uid="$(cat "$RUN_DIR/candidate-drop.uid" 2>/dev/null || true)"
 fi
 
 if [[ "$drop_uid" =~ ^[1-9][0-9]*$ ]]; then

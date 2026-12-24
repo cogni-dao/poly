@@ -607,7 +607,7 @@ if [ -f "$PATCH_FILE" ]; then
   if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
     # Traverse-only ancestors + explicit private modes keep run files, pinned repo, and caches unreadable by candidate UID.
     chmod 0711 "$BACKTEST_ROOT" "${BACKTEST_ROOT}/runs" "$RUN_DIR" "$WORK_DIR" "$CACHE_DIR"
-    chmod 0600 "$RUN_DIR/request.json" "$RUN_DIR/stdout.log" "$RUN_DIR/pid" "$PATCH_FILE" "$GAMMA_CACHE" 2>/dev/null || true
+    chmod 0600 "$RUN_DIR/request.json" "$RUN_DIR/manifest.json" "$RUN_DIR/status.json" "$RUN_DIR/stdout.log" "$RUN_DIR/pid" "$PATCH_FILE" "$GAMMA_CACHE" 2>/dev/null || true
     chmod 0700 "$REPO_DIR" "$TAPE_CACHE_DIR" "$CAPTURE_CACHE_DIR" "$PARITY_CACHE_DIR" "$VENV_DIR" 2>/dev/null || true
     chmod -R a+rX "$CANDIDATE_REPO" "$NODE_CACHE"
     chown -R "${CANDIDATE_DROP_UID}:${CANDIDATE_DROP_GID}" "$CANDIDATE_OUT"
