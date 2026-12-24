@@ -13,8 +13,7 @@
 # instead of converting a tape.
 # This repo is public: job summaries and artifacts are world-readable. They hold aggregates
 # and 8-character account prefixes only, never an order id, a key or a secret.
-# Default config is production's pinned config (hash dfd8b217 on 2026-12-21; preset R is revision 16
-# and differs); each versus arm is that base plus one change.
+# Default config matches prod rev 61 (maxUnhedgedCostUsd=20); each versus arm is that base plus one change.
 # When production's config hash changes, update the base in both defaults.
 # Memory (task.1791071242): the converter reads each event's book and trade series on demand, the
 # replay runs every arm in one pass and deletes each capture after it, and the replay heap is capped
@@ -50,7 +49,7 @@ on:
         default: ""
       config:
         description: "planner-replay --config (job 3): the base, production's pinned config"
-        default: "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96"
+        default: "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96"
       heap_mb:
         description: "Node heap cap for the replay (job 3), in MiB"
         default: "2048"
@@ -59,7 +58,7 @@ on:
         default: "768"
       versus:
         description: "planner-replay --versus arms (job 3), ';'-separated, each the base plus one change"
-        default: "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched"
+        default: "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched"
 
 permissions:
   contents: read
@@ -154,11 +153,37 @@ jobs:
                   continue
               r = roots.setdefault("/".join(parts[:2]), [0, 0, ""])
               r[0] += 1; r[1] += o["Size"]; r[2] = max(r[2], o["LastModified"])
-          keep = {k: v for k, v in roots.items()
-                  if cutoff is None or dt.datetime.fromisoformat(v[2].replace("Z", "+00:00")) >= cutoff}
-          newest = sorted(keep.items(), key=lambda kv: kv[1][2], reverse=True)[:10]
+          MAX_TAPE_BYTES = 3 * 1024 * 1024 * 1024
+          MAX_ROOTS = 200
+          in_window = [
+              (k, v, dt.datetime.fromisoformat(v[2].replace("Z", "+00:00")))
+              for k, v in roots.items()
+              if cutoff is None or dt.datetime.fromisoformat(v[2].replace("Z", "+00:00")) >= cutoff
+          ]
+          in_window.sort(key=lambda item: (item[2], item[0]), reverse=True)
+          skipped_over_budget = 0
+          if boot:
+              newest = [(k, v) for k, v, _ in in_window[:MAX_ROOTS]]
+              selected_bytes = sum(v[1] for _, v in newest)
+              if selected_bytes > MAX_TAPE_BYTES:
+                  print(f"\nSelected boot root exceeds 3 GiB budget ({selected_bytes:,} bytes).")
+                  sys.exit(1)
+          else:
+              newest = []
+              selected_bytes = 0
+              for k, v, _ in in_window:
+                  if len(newest) >= MAX_ROOTS:
+                      break
+                  if selected_bytes + v[1] > MAX_TAPE_BYTES:
+                      skipped_over_budget += 1
+                      continue
+                  newest.append((k, v))
+                  selected_bytes += v[1]
+              if in_window and not newest:
+                  print(f"\nEvery boot root in window exceeds 3 GiB budget ({MAX_TAPE_BYTES:,} bytes).")
+                  sys.exit(1)
           print(f"### Replay input: {os.environ['ENV_PREFIX']} boot={boot or 'any'} since={f'{hours}h' if hours else 'all'}\n")
-          print(f"{len(roots)} roots under the prefix, {len(keep)} in the window, replaying {len(newest)} (newest 10 at most).\n")
+          print(f"{len(roots)} roots under the prefix, {len(in_window)} in the window, replaying {len(newest)} ({selected_bytes:,} bytes, 3 GiB budget, cap {MAX_ROOTS} roots, skipped {skipped_over_budget} over budget).\n")
           for k, v in newest:
               print(f"- {k}: {v[0]} objects, {v[1]:,} bytes, newest {v[2]}")
           open("roots.txt", "w").write("".join(k + "\n" for k, _ in newest))
@@ -253,8 +278,8 @@ jobs:
           du -sh captures; ls captures | wc -l
       - name: Replay the planner, config versus each change
         env:
-          CONFIG: ${{ inputs.config || 'R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96' }}
-          VERSUS: ${{ inputs.versus || 'R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched' }}
+          CONFIG: ${{ inputs.config || 'R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96' }}
+          VERSUS: ${{ inputs.versus || 'R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched' }}
           SOURCE: ${{ env.CAPTURE_PREFIX || inputs.env_prefix || 'preview/' }}
           HEAP_MB: ${{ inputs.heap_mb || '2048' }}
           WAVE_MB: ${{ inputs.wave_mb || '768' }}

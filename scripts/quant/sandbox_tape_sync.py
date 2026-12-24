@@ -56,15 +56,23 @@ def validate_tape_env(env: Mapping[str, str]) -> dict[str, str]:
     return {name: env[name].strip() for name in REQUIRED_ENV}
 
 
-def validate_selectors(env_prefix: str, boot_id: str, since_hours: int, max_roots: int) -> None:
+def validate_selectors(
+    env_prefix: str,
+    boot_id: str,
+    since_hours: int,
+    max_roots: int,
+    max_tape_mb: int = 3072,
+) -> None:
     if not ENV_PREFIX_RE.fullmatch(env_prefix) or ".." in env_prefix:
         raise TapeSyncError("invalid_request", "env_prefix must match ^[A-Za-z0-9._-]+/$ without '..'")
     if not BOOT_ID_RE.fullmatch(boot_id) or ".." in boot_id:
         raise TapeSyncError("invalid_request", "boot_id contains invalid characters")
     if since_hours < 0 or since_hours > 720:
         raise TapeSyncError("invalid_request", "since_hours must be between 0 and 720")
-    if max_roots < 1 or max_roots > 10:
-        raise TapeSyncError("invalid_request", "max_roots must be between 1 and 10")
+    if max_roots < 1 or max_roots > 200:
+        raise TapeSyncError("invalid_request", "max_roots must be between 1 and 200")
+    if max_tape_mb < 1:
+        raise TapeSyncError("invalid_request", "max_tape_mb must be at least 1")
 
 
 def safe_object_relpath(key: str, root: str) -> Path:
@@ -131,12 +139,14 @@ def select_roots(
     env_prefix: str,
     boot_id: str,
     since_hours: int,
-    max_roots: int,
+    max_roots: int = 200,
+    max_tape_mb: int = 3072,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    validate_selectors(env_prefix, boot_id, since_hours, max_roots)
+    validate_selectors(env_prefix, boot_id, since_hours, max_roots, max_tape_mb)
     ref_now = now or dt.datetime.now(dt.timezone.utc)
     cutoff = ref_now - dt.timedelta(hours=since_hours) if since_hours > 0 else None
+    max_tape_bytes = max_tape_mb * 1024 * 1024
 
     grouped: dict[str, dict[str, Any]] = {}
     for obj in objects:
@@ -173,15 +183,35 @@ def select_roots(
         if cutoff is None or entry["newestDt"] >= cutoff
     ]
     in_window.sort(key=lambda item: (item["newestDt"], item["root"]), reverse=True)
-    chosen = in_window[:max_roots]
+    skipped_over_budget = 0
+    if boot_id:
+        chosen = in_window[:max_roots]
+    else:
+        chosen = []
+        selected_bytes = 0
+        for entry in in_window:
+            if len(chosen) >= max_roots:
+                break
+            if selected_bytes + entry["bytes"] > max_tape_bytes:
+                skipped_over_budget += 1
+                continue
+            chosen.append(entry)
+            selected_bytes += entry["bytes"]
+        if in_window and not chosen:
+            raise TapeSyncError(
+                "tape_budget_exceeded",
+                f"every boot root in window exceeds max_tape_mb ({max_tape_mb} MiB)",
+            )
 
     return {
         "envPrefix": env_prefix,
         "bootId": boot_id,
         "sinceHours": since_hours,
         "maxRoots": max_roots,
+        "maxTapeMb": max_tape_mb,
         "totalRoots": len(grouped),
         "inWindowRoots": len(in_window),
+        "skippedOverBudgetRoots": skipped_over_budget,
         "selectedRoots": [
             {k: entry[k] for k in ("root", "objects", "bytes", "newest")} for entry in chosen
         ],
@@ -282,16 +312,16 @@ def run_cli(
         p.add_argument("--env-prefix", default="preview/")
         p.add_argument("--boot-id", default="")
         p.add_argument("--since-hours", type=int, default=24)
-        p.add_argument("--max-roots", type=int, default=10)
+        p.add_argument("--max-roots", type=int, default=200)
+        p.add_argument("--max-tape-mb", type=int, default=3072)
         if name == "sync":
             p.add_argument("--out", required=True)
-            p.add_argument("--max-tape-mb", type=int, default=3072)
             p.add_argument("--min-free-mb", type=int, default=1024)
 
     args = ap.parse_args(argv)
     try:
         cfg = validate_tape_env(env if env is not None else os.environ)
-        validate_selectors(args.env_prefix, args.boot_id, args.since_hours, args.max_roots)
+        validate_selectors(args.env_prefix, args.boot_id, args.since_hours, args.max_roots, args.max_tape_mb)
         client = client_factory(cfg)
         objs = list_all_objects(client, cfg["POLY_TAPE_S3_BUCKET"], args.env_prefix)
         selection = select_roots(
@@ -300,6 +330,7 @@ def run_cli(
             boot_id=args.boot_id,
             since_hours=args.since_hours,
             max_roots=args.max_roots,
+            max_tape_mb=args.max_tape_mb,
         )
         if args.cmd == "list":
             out = {k: v for k, v in selection.items() if k != "_items"}

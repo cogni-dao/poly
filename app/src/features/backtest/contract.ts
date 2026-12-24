@@ -17,7 +17,7 @@
 import { z } from "zod";
 
 export const DEFAULT_BACKTEST_CONFIG =
-	"R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96";
+	"R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96";
 
 export const DEFAULT_BACKTEST_VERSUS = [
 	`${DEFAULT_BACKTEST_CONFIG},maxFairPrice=0.40`,
@@ -56,7 +56,7 @@ export const BacktestStartInputSchema = z
 			.refine((v) => !v.includes(".."), "bootId must not contain '..'")
 			.default(""),
 		sinceHours: z.number().int().min(0).max(720).default(24),
-		maxRoots: z.number().int().min(1).max(10).default(10),
+		maxRoots: z.number().int().min(1).max(200).default(200),
 		config: z
 			.string()
 			.min(1)
