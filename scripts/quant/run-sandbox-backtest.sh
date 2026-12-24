@@ -240,6 +240,19 @@ else
   acquire_lock
 fi
 
+# Reclaim temp tape/captures stranded by SIGKILL/OOM runs (trap cleanup EXIT does not run on SIGKILL).
+# Safe here because active.lock guarantees no other run is active.
+if [ -d "${BACKTEST_ROOT}/runs" ]; then
+  for stale_work in "${BACKTEST_ROOT}/runs"/*/work; do
+    [ -e "$stale_work" ] || [ -L "$stale_work" ] || continue
+    stale_run="$(basename "$(dirname "$stale_work")")"
+    if [ "$stale_run" = "$RUN_ID" ] || [ "$stale_work" = "$WORK_DIR" ]; then
+      continue
+    fi
+    rm -rf -- "$stale_work"
+  done
+fi
+
 RESOLVED_SHA="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || echo "")"
 write_status "running" "installing"
 
