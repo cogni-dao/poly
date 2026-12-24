@@ -27,7 +27,7 @@ import {
 	newDryRunWalk,
 	startDryRunWalk,
 	summarizeDryRunWalk,
-} from "@/features/algorithms/copy-trade/runtime";
+} from "@/features/lineage-retention";
 
 const CUTOFF = "2026-12-06 00:00:00+00";
 
@@ -85,7 +85,8 @@ function store(options: {
 	};
 }
 
-const timeout = () => Object.assign(new Error("canceling statement"), { code: "57014" });
+const timeout = () =>
+	Object.assign(new Error("canceling statement"), { code: "57014" });
 
 describe("dry-run walk", () => {
 	it("adds exact rows, bytes and hour buckets across windows and finishes complete", async () => {
@@ -120,11 +121,23 @@ describe("dry-run walk", () => {
 	it("resumes where a tick stopped and ends with the same totals as one pass", async () => {
 		const edges = { "-infinity": "a", a: "b" };
 		const oneShot = newDryRunWalk();
-		startDryRunWalk(oneShot, [{ billingAccountId: "acct", targetId: "t" }], ["acct"], 0, CUTOFF);
+		startDryRunWalk(
+			oneShot,
+			[{ billingAccountId: "acct", targetId: "t" }],
+			["acct"],
+			0,
+			CUTOFF,
+		);
 		await advanceDryRunWalk(store({ edges }).store, oneShot, () => false);
 
 		const stepped = newDryRunWalk();
-		startDryRunWalk(stepped, [{ billingAccountId: "acct", targetId: "t" }], ["acct"], 0, CUTOFF);
+		startDryRunWalk(
+			stepped,
+			[{ billingAccountId: "acct", targetId: "t" }],
+			["acct"],
+			0,
+			CUTOFF,
+		);
 		const s = store({ edges }).store;
 		let budget = 2;
 		let ticks = 0;
@@ -181,7 +194,11 @@ describe("dry-run walk", () => {
 		// The next tick retries the failed unit from its position and completes the walk.
 		await advanceDryRunWalk(s, walk, () => false);
 		const second = summarizeDryRunWalk(walk);
-		expect(second).toMatchObject({ complete: true, failedUnits: 0, unitsDone: 3 });
+		expect(second).toMatchObject({
+			complete: true,
+			failedUnits: 0,
+			unitsDone: 3,
+		});
 		expect(second.eligibleSnapshotsBeforeSample).toBe(18);
 	});
 
@@ -229,6 +246,10 @@ describe("dry-run walk", () => {
 		const walk = newDryRunWalk();
 		expect(summarizeDryRunWalk(walk).complete).toBe(false);
 		startDryRunWalk(walk, [], ["acct"], 0, CUTOFF);
-		expect(summarizeDryRunWalk(walk)).toMatchObject({ complete: false, unitsDone: 0, unitsTotal: 1 });
+		expect(summarizeDryRunWalk(walk)).toMatchObject({
+			complete: false,
+			unitsDone: 0,
+			unitsTotal: 1,
+		});
 	});
 });

@@ -92,10 +92,7 @@ it("isolates enrollment, blocks live linking, and refuses retry after grant revo
 	expect(
 		await scoped(foreign, (tx) => readPaperExperiment(tx, owner)),
 	).toBeNull();
-	const inventory = algorithmInventoryHandler(
-		{ implementationRevision: null, resolveEffectiveKind: () => "min_bet" },
-		"local",
-	);
+	const inventory = algorithmInventoryHandler("local");
 	expect(
 		(await scoped(owner, (tx) => inventory(tx, {}, account)))?.experiment,
 	).toMatchObject({

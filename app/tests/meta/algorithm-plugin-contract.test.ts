@@ -177,7 +177,6 @@ const PURE_FORBIDDEN_PREFIXES = [
 	"@/bootstrap",
 	"@/app",
 	"@/features/trading",
-	"@/features/wallet-watch",
 	"@/features/capability-plane",
 	"@/shared/observability",
 	"@cogni/db-client",
@@ -324,8 +323,7 @@ function findLayerViolations(
 		} else if (layer === "trading") {
 			if (
 				specifier.startsWith("@/features/algorithms") ||
-				specifier.startsWith("@/features/copy-trade") ||
-				specifier.startsWith("@/features/wallet-watch")
+				specifier.startsWith("@/features/copy-trade")
 			) {
 				violations.push(`TRADING_IS_GENERIC violation: ${specifier}`);
 			}
@@ -448,11 +446,11 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		expect(
 			findLayerViolations(
 				"bootstrap",
-				"copy-trade-mirror.job.ts",
-				'import { planMirrorFromFill } from "@/features/algorithms/copy-trade/planner/plan-mirror";',
+				"market-maker-quote.job.ts",
+				'import { planTwoSidedQuotes } from "@/features/algorithms/market-maker/planner/plan";',
 			),
 		).toEqual([
-			"bootstrap planner internal import: @/features/algorithms/copy-trade/planner/plan-mirror",
+			"bootstrap planner internal import: @/features/algorithms/market-maker/planner/plan",
 		]);
 
 		expect(
@@ -464,6 +462,29 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		).toEqual([
 			"capability-plane algorithm internal import: @/features/algorithms/market-maker/runtime",
 		]);
+	});
+
+	it("pins the algorithm families to market-maker and late-settle; copy trading cannot return as a family (task.1791071283)", () => {
+		expect([...ALGORITHM_FAMILY_IDS].sort()).toEqual([
+			"late-settle",
+			"market-maker",
+		]);
+		expect([...POLY_ALGORITHM_IDS].sort()).toEqual([
+			"poly.late-settle",
+			"poly.market-maker.two-sided",
+		]);
+		expect(
+			readdirSync(ALGORITHMS_DIR)
+				.filter((name) =>
+					statSync(path.join(ALGORITHMS_DIR, name)).isDirectory(),
+				)
+				.filter((name) => !name.startsWith("__") && name !== SELECTORS_DIR_NAME)
+				.sort(),
+		).toEqual(["late-settle", "market-maker"]);
+		expect(existsSync(path.join(ALGORITHMS_DIR, "copy-trade"))).toBe(false);
+		expect(existsSync(path.join(APP_ROOT, "src/features/wallet-watch"))).toBe(
+			false,
+		);
 	});
 
 	it("registers all family plugins and control descriptors, failing closed on unknowns", () => {
@@ -661,10 +682,10 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		}
 	});
 
-	it("retires features/copy-trade/ and leaves zero stale imports across src, tests, and app/scripts", () => {
+	it("retires features/copy-trade/, the copy-trade family and wallet-watch, and leaves zero stale imports across src, tests, and app/scripts", () => {
 		expect(existsSync(LEGACY_COPY_TRADE_DIR)).toBe(false);
 		const stalePattern =
-			/(?:@\/features\/copy-trade|src\/features\/copy-trade|@\/features\/trading\/maker-|@\/features\/capability-plane\/maker-control-store)/;
+			/(?:@\/features\/copy-trade|src\/features\/copy-trade|@\/features\/algorithms\/copy-trade|@\/features\/wallet-watch|@\/features\/trading\/maker-|@\/features\/capability-plane\/maker-control-store)/;
 		const scanDirs = [
 			path.resolve(APP_ROOT, "src"),
 			path.resolve(APP_ROOT, "tests"),

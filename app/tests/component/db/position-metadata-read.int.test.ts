@@ -4,7 +4,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { toUserId, userActor } from "@cogni/ids";
-import type { TargetBookSnapshotV1 } from "@cogni/poly-market-provider";
+import type {
+	OrderIntent,
+	TargetBookSnapshotV1,
+} from "@cogni/poly-market-provider";
 import type { WalletExecutionPosition } from "@cogni/poly-node-contracts";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { type SQL, sql } from "drizzle-orm";
@@ -13,7 +16,6 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import pino from "pino";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getAppDb, withTenantScope } from "@/adapters/server/db/client";
-import { buildPositionGapBuyIntent } from "@/features/algorithms/copy-trade/runtime";
 import { derivePaperAccountAddress } from "@/features/paper-accounts";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import { persistPositionGapTargetSnapshot } from "@/features/wallet-analysis/server/copy-target-position-hydration-service";
@@ -865,12 +867,10 @@ describe("saved metadata publication and indexed exact identity reads", () => {
 			getAppDb(),
 			userActor(toUserId(userId)),
 			(tx) =>
-				getTargetPositionsForAccount(
-					tx,
-					accountId,
-					{ sort: "portfolio_weight", limit: 200 },
-					{ resolveEffectiveKind: () => "mirror_fill_exact" },
-				),
+				getTargetPositionsForAccount(tx, accountId, {
+					sort: "portfolio_weight",
+					limit: 200,
+				}),
 		);
 		expect(
 			targetPositions.positions.find(
@@ -1574,18 +1574,27 @@ describe("bounded PAPER saved-origin metadata authorization", () => {
 			};
 			// Old index and future literal named '1' serialize identically: extra DTO hints are discarded by the real ledger.
 			for (const [index, token] of f.tokens.entries()) {
-				const intent = buildPositionGapBuyIntent({
-					marketId: `prediction-market:polymarket:${f.condition}`,
+				// The deleted copy-trade runtime's old position-gap BUY intent shape (task.1791071283), kept as a fixture for old-row readers.
+				const clientOrderId = randomUUID();
+				const intent: OrderIntent = {
+					provider: "polymarket",
+					market_id: `prediction-market:polymarket:${f.condition}`,
 					outcome: "1",
-					notionalUsdc: 4,
-					limitPrice: 0.4,
-					clientOrderId: randomUUID(),
-					tokenId: token,
-					conditionId: f.condition,
-					cohortKey: randomUUID(),
-					targetWallet: f.target,
-					lineage,
-				});
+					side: "BUY",
+					size_usdc: 4,
+					limit_price: 0.4,
+					client_order_id: clientOrderId,
+					attributes: {
+						token_id: token,
+						condition_id: f.condition,
+						target_wallet: f.target.toLowerCase(),
+						orderType: "GTC",
+						placement: "limit",
+						position_gap_version: "3",
+						position_gap_cohort_key: randomUUID(),
+						...lineage,
+					},
+				};
 				if (index === 1)
 					intent.attributes = {
 						...intent.attributes,

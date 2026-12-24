@@ -138,7 +138,7 @@ describe("algorithm control command", () => {
 		expect(JSON.stringify(schema)).toContain("sports");
 		const actions = accountWriteDiscoveryActions("https://poly.example.com");
 		expect(actions.applyAlgorithm?.inputSchema).toBeDefined();
-		expect(actions.applyCopySetup?.summary).toContain("DEPRECATED");
+		expect(actions.applyCopySetup).toBeUndefined();
 	});
 	it("accepts ranked_universe with optional sports allowlist and preserves omitted compatibility", async () => {
 		const { MarketMakerControlPolicySchema } = await import(
@@ -3576,43 +3576,23 @@ describe("maker non-execution proof", () => {
 });
 
 describe("maker observation availability", () => {
-	it("reads copy targets directly without getCopySetupForAccount while preserving enablement", async () => {
+	it("lists only the algorithm controls and never reads stored copy targets (task.1791071283)", async () => {
 		const { algorithmInventoryHandler } = await import(
 			"@/features/capability-plane/algorithm-control-handler"
 		);
-		const execute = vi
-			.fn()
-			.mockResolvedValueOnce([])
-			.mockResolvedValueOnce([
-				{
-					id: "target",
-					target_wallet: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
-					mirror_filter_percentile: 75,
-					mirror_max_usdc_per_trade: "5.00",
-					sizing_policy_kind: "auto",
-					min_entry_price: null,
-					mirror_capital_budget_usdc: null,
-					mirror_activated_at: new Date("2026-12-14T00:00:00Z"),
-					disabled_at: null,
-				},
-			]);
-		const result = await algorithmInventoryHandler(
-			{
-				implementationRevision: "rev-1",
-				resolveEffectiveKind: () => "min_bet",
-			},
-			"candidate-a",
-		)({ execute } as never, {}, "acct");
-		expect(result.algorithms).toEqual([
-			expect.objectContaining({
-				assignmentId: "copy:target",
-				algorithmId: "poly.copy-mirror.min-bet",
-				desiredEnabled: true,
-				observation: null,
-				stopStatus: null,
-			}),
-		]);
-		expect(execute).toHaveBeenCalledTimes(2);
+		const execute = vi.fn().mockResolvedValueOnce([]);
+		const result = await algorithmInventoryHandler("candidate-a")(
+			{ execute } as never,
+			{},
+			"acct",
+		);
+		expect(result.algorithms).toEqual([]);
+		expect(result.complete).toBe(true);
+		expect(execute).toHaveBeenCalledTimes(1);
+		expect(execute.mock.calls[0]?.[0]).toBeDefined();
+		expect(JSON.stringify(execute.mock.calls[0]?.[0])).not.toContain(
+			"poly_copy_trade_targets",
+		);
 	});
 	it.each([
 		[1, "ENABLED", null],
@@ -3637,10 +3617,7 @@ describe("maker observation availability", () => {
 				stop_status: status,
 				observed_at: new Date(),
 			};
-			const result = await algorithmInventoryHandler(
-				{ implementationRevision: null, resolveEffectiveKind: () => "min_bet" },
-				"candidate-a",
-			)(
+			const result = await algorithmInventoryHandler("candidate-a")(
 				{
 					execute: vi
 						.fn()
@@ -3699,10 +3676,7 @@ describe("maker observation availability", () => {
 				stop_status: stopStatus,
 				observed_at: observedAt,
 			};
-			const result = await algorithmInventoryHandler(
-				{ implementationRevision: null, resolveEffectiveKind: () => "min_bet" },
-				"candidate-a",
-			)(
+			const result = await algorithmInventoryHandler("candidate-a")(
 				{
 					execute: vi
 						.fn()
@@ -3756,10 +3730,7 @@ describe("maker observation availability", () => {
 			stop_status: "STOPPED",
 			observed_at: observedAt,
 		};
-		const result = await algorithmInventoryHandler(
-			{ implementationRevision: null, resolveEffectiveKind: () => "min_bet" },
-			"candidate-a",
-		)(
+		const result = await algorithmInventoryHandler("candidate-a")(
 			{
 				execute: vi.fn().mockResolvedValueOnce([row]).mockResolvedValueOnce([]),
 			} as never,
@@ -3806,10 +3777,7 @@ describe("maker observation availability", () => {
 		};
 		const observedAt = new Date();
 		const runWithRow = async (overrides: Record<string, unknown>) =>
-			algorithmInventoryHandler(
-				{ implementationRevision: null, resolveEffectiveKind: () => "min_bet" },
-				"candidate-a",
-			)(
+			algorithmInventoryHandler("candidate-a")(
 				{
 					execute: vi
 						.fn()

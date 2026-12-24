@@ -22,7 +22,6 @@ import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { and, eq, type SQL, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getAppDb } from "@/adapters/server/db/client";
-import { dbTargetSource } from "@/features/algorithms/copy-trade/runtime";
 import {
 	hydrateCopyTargetPositions,
 	persistPositionGapTargetSnapshot,
@@ -1627,15 +1626,6 @@ describe("lineage-scoped copy-target V2 hydration", () => {
 				disabledAt,
 			});
 
-			const executionTargets = await dbTargetSource({
-				appDb: db as never,
-				serviceDb: db as never,
-			}).listAllActive();
-			expect(
-				executionTargets.some(
-					(target) => target.billingAccountId === BILLING_ID,
-				),
-			).toBe(false);
 			expect(await readCopyTargetPositionCohorts(db)).toEqual(cohorts);
 
 			const disabledCoverage = await readFullComparisonCoverageCounts({
