@@ -13,8 +13,11 @@
  *       `data` array of the public Data API /v2/activity for the production maker wallet, saved with curl)
  *   ... --versus "R,a=1;R,b=2" --delete-captures   (several arms in one pass, base replayed once; each capture file
  *       is deleted after every arm has replayed it, so a runner with little disk holds one capture at a time)
- *   ... --capture captures --delete-captures --follow   (the converter is still writing captures into the
- *       directory: replay each as it lands and stop at the converter's `.done`; see planner-replay-follow.ts)
+ *
+ *   ... --delete-captures --save-runs runs.json      (a wave: replay these captures, keep their results, print no report)
+ *   ... --delete-captures --load-runs runs.json      (the last wave: add the saved results, print the one report)
+ *       A small runner converts a batch of captures at a time (planner-replay-tape.py --wave-mb) and carries
+ *       only results between waves; see planner-replay-runs.ts.
  *
  * Output is stdout only. It writes no hub item, touches no config, places no order.
  * A replay may CHOOSE an experiment; it NEVER JUDGES a preset (poly-algo-experiments).
@@ -39,7 +42,6 @@ import {
 } from "../../app/src/features/algorithms/market-maker/planner/plan";
 import { getMarketMakerPreset } from "../../app/src/features/algorithms/market-maker/presets";
 import { MARKET_MAKER_PLANNER_DIGEST } from "../../app/src/features/algorithms/market-maker/runtime/planner-digest";
-import { followCaptures } from "./planner-replay-follow";
 import {
 	CALIBRATION_MIN_REAL_FILLS,
 	type Capture,
@@ -62,6 +64,7 @@ import {
 	replayWarnings,
 	runReplay,
 } from "./planner-replay-lib";
+import { loadRuns, runsKey, saveRuns } from "./planner-replay-runs";
 
 const LABEL = "REPLAY: CHOOSES AN EXPERIMENT, NEVER JUDGES A PRESET";
 
@@ -73,7 +76,8 @@ interface Args {
 	placeLatencyMs: number;
 	fills: string | null;
 	deleteCaptures: boolean;
-	follow: boolean;
+	saveRuns: string | null;
+	loadRuns: string | null;
 }
 
 function parseArgs(argv: readonly string[]): Args {
@@ -85,7 +89,8 @@ function parseArgs(argv: readonly string[]): Args {
 		placeLatencyMs: DEFAULT_REPLAY_OPTIONS.placeLatencyMs,
 		fills: null,
 		deleteCaptures: false,
-		follow: false,
+		saveRuns: null,
+		loadRuns: null,
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const k = argv[i];
@@ -101,7 +106,8 @@ function parseArgs(argv: readonly string[]): Args {
 		else if (k === "--place-latency-ms") a.placeLatencyMs = Number(v());
 		else if (k === "--fills") a.fills = v();
 		else if (k === "--delete-captures") a.deleteCaptures = true;
-		else if (k === "--follow") a.follow = true;
+		else if (k === "--save-runs") a.saveRuns = v();
+		else if (k === "--load-runs") a.loadRuns = v();
 		else throw new Error(`unknown argument ${k}`);
 	}
 	return a;
@@ -226,20 +232,10 @@ function plannerTreeState(): string {
 
 async function main(): Promise<void> {
 	const args = parseArgs(process.argv.slice(2));
-	if (args.follow) {
-		// Without deletion the converter would wait for room that never comes.
-		if (!args.deleteCaptures)
-			throw new Error("--follow needs --delete-captures");
-		if (
-			args.capture.length !== 1 ||
-			!statSync(args.capture[0] as string).isDirectory()
-		)
-			throw new Error("--follow needs exactly one --capture <dir>");
-	}
-	const files = args.follow ? [] : expandCaptures(args.capture);
+	const files = expandCaptures(args.capture);
 	if (!args.config)
 		throw new Error("--config <presetId>[,key=value...] is required");
-	if (!args.follow && files.length === 0)
+	if (files.length === 0 && !args.loadRuns)
 		throw new Error("--capture <file|dir> is required");
 	if (!(args.placeLatencyMs >= 0))
 		throw new Error("--place-latency-ms must be zero or positive");
@@ -260,30 +256,36 @@ async function main(): Promise<void> {
 	const warnings = resolved.flatMap((c) =>
 		replayWarnings(c.spec, c.config, parseConfigSpec(c.spec).overrides),
 	);
-	console.log(LABEL);
-	for (const w of warnings) console.log(`WARNING: ${w}`);
-	console.log(
-		`planner digest (committed constant, not recomputed) ${MARKET_MAKER_PLANNER_DIGEST}; ${plannerTreeState()}`,
-	);
-	console.log(
-		`fill model: queue-behind (queuesim arm B) plus partial fills; replay clock = capture recvMs; cycle ${options.cycleMs} ms, place latency ${options.placeLatencyMs} ms, cancel latency 0, order refresh ${options.orderRefreshMs} ms (queuesim used 60 s), quiet books re-stamped each cycle (production heartbeat 2.5 s), takes not simulated, maker fee 0`,
-	);
-	console.log(`neutral facts: ${NEUTRAL_FACTS.join("; ")}`);
-	console.log(
-		"unmodelled: market ranker, maxMarkets, assignment guards, lane session lifecycle (not_live_at_start), stale-bids eager cancel timing",
-	);
-	console.log(
-		"biases: queue never improves from cancels ahead (pessimistic); a BUY print on a token also presses its complement at 1-q as in queuesim, which counts an ask-lift as a mint-match (optimistic); our orders never move the book (optimistic); cancel latency 0 against production's measured 93 ms p95 (optimistic); fixed cycle vs production's event-driven planning (either way); captures are 15-60 min windows so most markets are UNSETTLED marks",
-	);
+	// A later wave (--load-runs) continues one report; the first wave printed the preamble.
+	if (!args.loadRuns) {
+		console.log(LABEL);
+		for (const w of warnings) console.log(`WARNING: ${w}`);
+		console.log(
+			`planner digest (committed constant, not recomputed) ${MARKET_MAKER_PLANNER_DIGEST}; ${plannerTreeState()}`,
+		);
+		console.log(
+			`fill model: queue-behind (queuesim arm B) plus partial fills; replay clock = capture recvMs; cycle ${options.cycleMs} ms, place latency ${options.placeLatencyMs} ms, cancel latency 0, order refresh ${options.orderRefreshMs} ms (queuesim used 60 s), quiet books re-stamped each cycle (production heartbeat 2.5 s), takes not simulated, maker fee 0`,
+		);
+		console.log(`neutral facts: ${NEUTRAL_FACTS.join("; ")}`);
+		console.log(
+			"unmodelled: market ranker, maxMarkets, assignment guards, lane session lifecycle (not_live_at_start), stale-bids eager cancel timing",
+		);
+		console.log(
+			"biases: queue never improves from cancels ahead (pessimistic); a BUY print on a token also presses its complement at 1-q as in queuesim, which counts an ask-lift as a mint-match (optimistic); our orders never move the book (optimistic); cancel latency 0 against production's measured 93 ms p95 (optimistic); fixed cycle vs production's event-driven planning (either way); captures are 15-60 min windows so most markets are UNSETTLED marks",
+		);
+	}
 
-	const runs = resolved.map(
-		() => [] as { slug: string; r: ReplayResult; header: CaptureHeader }[],
+	const key = runsKey(
+		resolved.map((c) => c.spec),
+		options,
 	);
-	let replayed = 0;
-	for await (const file of args.follow
-		? followCaptures(args.capture[0] as string)
-		: files) {
-		replayed++;
+	const runs: { slug: string; r: ReplayResult; header: CaptureHeader }[][] =
+		args.loadRuns ? loadRuns(args.loadRuns, key) : resolved.map(() => []);
+	if (runs.length !== resolved.length)
+		throw new Error(
+			`${args.loadRuns}: results for ${runs.length} arms, expected ${resolved.length}`,
+		);
+	for (const file of files) {
 		const cap = await readCapture(file);
 		for (const [i, c] of resolved.entries())
 			runs[i]?.push({
@@ -302,7 +304,14 @@ async function main(): Promise<void> {
 		// Every arm has replayed this capture; nothing reads it again.
 		if (args.deleteCaptures) rmSync(file);
 	}
-	if (replayed === 0) throw new Error("the converter wrote no capture");
+	if (args.saveRuns) {
+		// Not the last wave: keep the results, print no report.
+		saveRuns(args.saveRuns, key, runs);
+		console.log(
+			`saved ${runs[0]?.length ?? 0} capture results to ${path.basename(args.saveRuns)}`,
+		);
+		return;
+	}
 	for (const [i, c] of resolved.entries())
 		printRun(c.spec, c.hash, runs[i] as { slug: string; r: ReplayResult }[]);
 
