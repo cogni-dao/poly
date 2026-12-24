@@ -115,11 +115,14 @@ def list_all_objects(client: Any, bucket: str, prefix: str) -> list[dict[str, An
     return objects
 
 
-def _iso_utc(value: Any) -> str:
+def _parse_dt(value: Any) -> dt.datetime:
     if isinstance(value, dt.datetime):
-        aware = value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
-        return aware.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
-    return str(value)
+        return value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+    return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+
+
+def _iso_utc(value: Any) -> str:
+    return _parse_dt(value).isoformat().replace("+00:00", "Z")
 
 
 def select_roots(
@@ -138,6 +141,8 @@ def select_roots(
     grouped: dict[str, dict[str, Any]] = {}
     for obj in objects:
         key = str(obj.get("Key") or "")
+        if key.endswith("/"):
+            continue
         parts = key.split("/")
         if len(parts) < 4:
             continue
@@ -148,24 +153,26 @@ def select_roots(
         if f"{parts[0]}/" != env_prefix:
             continue
         root = f"{parts[0]}/{parts[1]}"
-        newest = _iso_utc(obj["LastModified"])
+        newest_dt = _parse_dt(obj["LastModified"])
+        newest = _iso_utc(newest_dt)
         size = int(obj.get("Size") or 0)
         entry = grouped.setdefault(
             root,
-            {"root": root, "objects": 0, "bytes": 0, "newest": newest, "items": []},
+            {"root": root, "objects": 0, "bytes": 0, "newestDt": newest_dt, "newest": newest, "items": []},
         )
         entry["objects"] += 1
         entry["bytes"] += size
-        if newest > entry["newest"]:
+        if newest_dt > entry["newestDt"]:
+            entry["newestDt"] = newest_dt
             entry["newest"] = newest
         entry["items"].append({"key": key, "size": size, "lastModified": newest})
 
     in_window = [
         entry
         for entry in grouped.values()
-        if cutoff is None or dt.datetime.fromisoformat(entry["newest"].replace("Z", "+00:00")) >= cutoff
+        if cutoff is None or entry["newestDt"] >= cutoff
     ]
-    in_window.sort(key=lambda item: (item["newest"], item["root"]), reverse=True)
+    in_window.sort(key=lambda item: (item["newestDt"], item["root"]), reverse=True)
     chosen = in_window[:max_roots]
 
     return {
@@ -229,7 +236,8 @@ def sync_selected_roots(
                 reused_objects += 1
                 continue
             free_mb = free_mb_fn(out_dir)
-            if free_mb - (size // (1024 * 1024)) < min_free_mb:
+            size_mb = (size + (1024 * 1024) - 1) // (1024 * 1024)
+            if free_mb - size_mb < min_free_mb:
                 raise TapeSyncError(
                     "disk_headroom_low",
                     f"free disk ({free_mb} MiB) would drop below min_free_mb ({min_free_mb} MiB)",
@@ -310,6 +318,9 @@ def run_cli(
     except TapeSyncError as exc:
         print(json.dumps({"errorCode": exc.code, "message": str(exc)}), file=sys.stderr)
         return 2 if exc.code == "tape_credentials_missing" else 1
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"errorCode": "tape_sync_failed", "message": type(exc).__name__}), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

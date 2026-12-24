@@ -65,12 +65,14 @@ class TestSandboxTapeSync(unittest.TestCase):
             {"Key": "preview/old/data/a.parquet", "Size": 100, "LastModified": "2026-12-21T00:00:00Z"},
             {"Key": "preview/new1/data/a.parquet", "Size": 200, "LastModified": "2026-12-23T10:00:00Z"},
             {"Key": "preview/new2/data/b.parquet", "Size": 300, "LastModified": "2026-12-23T11:00:00Z"},
+            {"Key": "preview/new2/data/folder/", "Size": 0, "LastModified": "2026-12-23T11:05:00Z"},
+            {"Key": "preview/new3/data/e.parquet", "Size": 300, "LastModified": "2026-12-23T11:00:00.500Z"},
             {"Key": "candidate-a/other/data/c.parquet", "Size": 400, "LastModified": "2026-12-23T11:30:00Z"},
             {"Key": "preview/bad..root/data/d.parquet", "Size": 50, "LastModified": "2026-12-23T11:30:00Z"},
         ]
         sel = sync.select_roots(objs, env_prefix="preview/", boot_id="", since_hours=24, max_roots=1, now=now)
-        self.assertEqual([r["root"] for r in sel["selectedRoots"]], ["preview/new2"])
-        self.assertEqual(sel["inWindowRoots"], 2)
+        self.assertEqual([r["root"] for r in sel["selectedRoots"]], ["preview/new3"])
+        self.assertEqual(sel["inWindowRoots"], 3)
 
         sel_boot = sync.select_roots(objs, env_prefix="preview/", boot_id="new1", since_hours=24, max_roots=10, now=now)
         self.assertEqual([r["root"] for r in sel_boot["selectedRoots"]], ["preview/new1"])

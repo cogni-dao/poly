@@ -30,10 +30,13 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 // Module-scoped instance preserves the in-process launch mutex across concurrent POSTs.
-let cachedCapability: ReturnType<typeof createSandboxBacktestCapability> | undefined;
+let cachedCapability: Exclude<
+	ReturnType<typeof createSandboxBacktestCapability>,
+	null
+> | null = null;
 
 function getBacktestCapability() {
-	if (cachedCapability === undefined) {
+	if (!cachedCapability) {
 		cachedCapability = createSandboxBacktestCapability(serverEnv());
 	}
 	return cachedCapability;

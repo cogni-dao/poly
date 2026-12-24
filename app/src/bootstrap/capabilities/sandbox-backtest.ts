@@ -44,8 +44,11 @@ const DEFAULT_REPO_URL = "https://github.com/cogni-dao/poly.git";
 const LAUNCH_TIMEOUT_MS = 30_000;
 const STATUS_TIMEOUT_MS = 15_000;
 
-/** Fixed shell template: user-validated parameters arrive strictly in `envs`. */
-const LAUNCH_COMMAND = `set -euo pipefail
+/**
+ * Fixed shell template: user-validated parameters arrive strictly in `envs`.
+ * Never rewrites `status.json` after spawn (the child owns it; launcher writes `$RUN_DIR/pid`).
+ */
+export const LAUNCH_COMMAND = `set -euo pipefail
 ROOT="/workspace/.backtest"
 LOCK="$ROOT/active.lock"
 CACHE="/workspace/.backtest-cache"
@@ -53,12 +56,23 @@ REPO="$CACHE/repo"
 RUN_DIR="$ROOT/runs/$BT_RUN_ID"
 SENTINEL="${BACKTEST_LAUNCH_SENTINEL}"
 
+pid_alive() {
+  local p="$1"
+  [[ "$p" =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -0 "$p" 2>/dev/null || return 1
+  local st=""
+  if [ -r "/proc/$p/stat" ]; then
+    st="$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  [ "$st" != "Z" ]
+}
+
 missing=()
 for var in POLY_TAPE_S3_ENDPOINT POLY_TAPE_S3_BUCKET POLY_TAPE_S3_READ_KEY_ID POLY_TAPE_S3_READ_SECRET; do
   if [ -z "\${!var:-}" ]; then missing+=("$var"); fi
 done
-if [ "${#missing[@]}" -gt 0 ]; then
-  jq -nc --argjson m "$(printf '%s\n' "${missing[@]}" | jq -Rc . | jq -sc .)" '{outcome:"tape_credentials_missing",missing:$m}' | sed "s/^/$SENTINEL/"
+if [ "\${#missing[@]}" -gt 0 ]; then
+  jq -nc --argjson m "$(printf '%s\n' "\${missing[@]}" | jq -Rc . | jq -sc .)" '{outcome:"tape_credentials_missing",missing:$m}' | sed "s/^/$SENTINEL/"
   exit 0
 fi
 
@@ -66,14 +80,22 @@ mkdir -p "$ROOT/runs" "$CACHE"
 if [ -d "$LOCK" ]; then
   holder_pid="$(cat "$LOCK/pid" 2>/dev/null || true)"
   holder_run="$(cat "$LOCK/runId" 2>/dev/null || true)"
-  if [ -n "$holder_pid" ] && kill -0 "$holder_pid" 2>/dev/null; then
-    stat_state="$(awk '{print $3}' "/proc/$holder_pid/stat" 2>/dev/null || echo "")"
-    if [ "$stat_state" != "Z" ]; then
+  if [ -n "$holder_pid" ]; then
+    if pid_alive "$holder_pid"; then
       jq -nc --arg r "$holder_run" '{outcome:"already_running",activeRunId:(if $r=="" then null else $r end)}' | sed "s/^/$SENTINEL/"
       exit 0
     fi
+    rm -rf "$LOCK"
+  else
+    # Grace window so a concurrent launcher creating the lockdir before writing pid is never stolen.
+    now_epoch="$(date +%s)"
+    lock_mtime="$(stat -c %Y "$LOCK" 2>/dev/null || echo "$now_epoch")"
+    if [ $((now_epoch - lock_mtime)) -lt 30 ]; then
+      jq -nc --arg r "$holder_run" '{outcome:"already_running",activeRunId:(if $r=="" then null else $r end)}' | sed "s/^/$SENTINEL/"
+      exit 0
+    fi
+    rm -rf "$LOCK"
   fi
-  rm -rf "$LOCK"
 fi
 
 if ! mkdir "$LOCK" 2>/dev/null; then
@@ -87,28 +109,31 @@ mkdir -p "$RUN_DIR"
 printf '%s' "$BT_REQUEST_B64" | base64 -d > "$RUN_DIR/request.json"
 printf '%s\n' "$BT_RUN_ID" > "$LOCK/runId"
 printf '%s\n' "$started_at" > "$LOCK/startedAt"
+tmp_status="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
 jq -nc --arg runId "$BT_RUN_ID" --arg startedAt "$started_at" --arg envPrefix "$BT_ENV_PREFIX" --argjson sinceHours "$BT_SINCE_HOURS" --arg commitSha "$BT_COMMIT_SHA" \
   '{runId:$runId,status:"running",phase:"bootstrapping",pid:null,commitSha:(if $commitSha=="" then null else $commitSha end),envPrefix:$envPrefix,bootId:"",sinceHours:$sinceHours,startedAt:$startedAt,updatedAt:$startedAt,errorCode:null,message:null}' \
-  > "$RUN_DIR/status.json"
+  > "$tmp_status"
+mv "$tmp_status" "$RUN_DIR/status.json"
 
 unset SANDBOX_EXECD_TOKEN GH_TOKEN || true
 export BT_REPO_URL="${DEFAULT_REPO_URL}"
 nohup setsid bash -c '
   set -euo pipefail
   umask 077
-  RUN_DIR="$1"; LOCK="$2"; REPO="$3"; RUN_ID="$4"; COMMIT_SHA="$5"; REPO_URL="$6"
+  RUN_DIR="$1"; LOCK="$2"; REPO="$3"; RUN_ID="$4"; COMMIT_SHA="$5"; REPO_URL="$6"; STARTED_AT="$7"
   fail_boot() {
     now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    jq -nc --arg runId "$RUN_ID" --arg now "$now" --arg msg "$1" --arg commitSha "$COMMIT_SHA" --argjson pid "$$" \
-      "{runId:\$runId,status:\"failed\",phase:\"bootstrapping\",pid:\$pid,commitSha:(if \$commitSha==\"\" then null else \$commitSha end),envPrefix:null,bootId:null,sinceHours:null,startedAt:\$now,updatedAt:\$now,errorCode:\"bootstrap_failed\",message:\$msg}" \
-      > "$RUN_DIR/status.json.tmp" && mv "$RUN_DIR/status.json.tmp" "$RUN_DIR/status.json"
+    tmp="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
+    jq -nc --arg runId "$RUN_ID" --arg startedAt "$STARTED_AT" --arg now "$now" --arg msg "$1" --arg commitSha "$COMMIT_SHA" --argjson pid "$$" \
+      '\\''{runId:$runId,status:"failed",phase:"bootstrapping",pid:$pid,commitSha:(if $commitSha=="" then null else $commitSha end),envPrefix:null,bootId:null,sinceHours:null,startedAt:$startedAt,updatedAt:$now,errorCode:"bootstrap_failed",message:$msg}'\\'' \
+      > "$tmp" && mv "$tmp" "$RUN_DIR/status.json"
     if [ "$(cat "$LOCK/runId" 2>/dev/null || true)" = "$RUN_ID" ]; then rm -rf "$LOCK"; fi
     exit 1
   }
   echo "[bootstrap] started runId=$RUN_ID at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  target="${COMMIT_SHA:-main}"
+  target="\${COMMIT_SHA:-main}"
   if [ ! -d "$REPO/.git" ]; then
-    rm -rf "$REPO.tmp"
+    rm -rf "$REPO" "$REPO.tmp"
     git clone --quiet --depth 1 --no-tags "$REPO_URL" "$REPO.tmp" || fail_boot "git clone failed"
     mv "$REPO.tmp" "$REPO"
   fi
@@ -116,48 +141,59 @@ nohup setsid bash -c '
   git -C "$REPO" checkout --quiet --force --detach FETCH_HEAD || fail_boot "git checkout failed for $target"
   echo "[bootstrap] checked out $(git -C "$REPO" rev-parse HEAD)"
   exec bash "$REPO/scripts/quant/run-sandbox-backtest.sh" "$RUN_DIR/request.json"
-' _ "$RUN_DIR" "$LOCK" "$REPO" "$BT_RUN_ID" "$BT_COMMIT_SHA" "$BT_REPO_URL" </dev/null >> "$RUN_DIR/stdout.log" 2>&1 &
+' _ "$RUN_DIR" "$LOCK" "$REPO" "$BT_RUN_ID" "$BT_COMMIT_SHA" "$BT_REPO_URL" "$started_at" </dev/null >> "$RUN_DIR/stdout.log" 2>&1 &
 pid=$!
 printf '%s\n' "$pid" > "$LOCK/pid"
+printf '%s\n' "$pid" > "$RUN_DIR/pid"
 sleep 0.1
-if ! kill -0 "$pid" 2>/dev/null; then
-  rm -rf "$LOCK"
-  jq -nc '{outcome:"launch_failed",message:"detached backtest process exited immediately"}' | sed "s/^/$SENTINEL/"
-  exit 0
+if ! pid_alive "$pid"; then
+  if [ ! -f "$RUN_DIR/status.json" ] || [ "$(jq -r '.status // "running"' "$RUN_DIR/status.json" 2>/dev/null || echo running)" = "running" ]; then
+    rm -rf "$LOCK"
+    jq -nc '{outcome:"launch_failed",message:"detached backtest process exited immediately"}' | sed "s/^/$SENTINEL/"
+    exit 0
+  fi
 fi
-jq -c --argjson pid "$pid" '.pid = $pid' "$RUN_DIR/status.json" > "$RUN_DIR/status.json.tmp" && mv "$RUN_DIR/status.json.tmp" "$RUN_DIR/status.json"
 jq -nc --arg runId "$BT_RUN_ID" --argjson pid "$pid" --arg startedAt "$started_at" '{outcome:"started",runId:$runId,pid:$pid,startedAt:$startedAt}' | sed "s/^/$SENTINEL/"`;
 
-/** Fixed shell template for status polling: reads status.json, summary.json, PID state, bounded log tail. */
-const STATUS_COMMAND = `set -euo pipefail
+/** Fixed shell template for status polling: reads status.json, summary.json via slurpfile, PID state, bounded log tail. */
+export const STATUS_COMMAND = `set -euo pipefail
 RUN_DIR="/workspace/.backtest/runs/$BT_RUN_ID"
 SENTINEL="${BACKTEST_STATUS_SENTINEL}"
 if [ ! -d "$RUN_DIR" ]; then
   jq -nc '{outcome:"not_found"}' | sed "s/^/$SENTINEL/"
   exit 0
 fi
-status_json="null"
+status_file="/dev/null"
 if [ -f "$RUN_DIR/status.json" ] && jq -e . "$RUN_DIR/status.json" >/dev/null 2>&1; then
-  status_json="$(cat "$RUN_DIR/status.json")"
+  status_file="$RUN_DIR/status.json"
 fi
-summary_json="null"
+summary_file="/dev/null"
 if [ -f "$RUN_DIR/summary.json" ] && jq -e . "$RUN_DIR/summary.json" >/dev/null 2>&1; then
-  summary_json="$(cat "$RUN_DIR/summary.json")"
+  summary_file="$RUN_DIR/summary.json"
 fi
 alive=false
-pid="$(printf '%s' "$status_json" | jq -r '.pid // empty' 2>/dev/null || true)"
-if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-  stat_state="$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || echo "")"
-  if [ "$stat_state" != "Z" ]; then alive=true; fi
+pid=""
+if [ "$status_file" != "/dev/null" ]; then
+  pid="$(jq -r '.pid // empty' "$status_file" 2>/dev/null || true)"
+fi
+if [ -z "$pid" ] && [ -f "$RUN_DIR/pid" ]; then
+  pid="$(cat "$RUN_DIR/pid" 2>/dev/null || true)"
+fi
+if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
+  st=""
+  if [ -r "/proc/$pid/stat" ]; then
+    st="$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  if [ "$st" != "Z" ]; then alive=true; fi
 fi
 log_tail=""
 [ -f "$RUN_DIR/stdout.log" ] && log_tail="$(tail -c 8192 "$RUN_DIR/stdout.log" | LC_ALL=C tr -cd '\\011\\012\\015\\040-\\176' || true)"
 jq -nc \
   --argjson alive "$alive" \
-  --argjson status "$status_json" \
-  --argjson summary "$summary_json" \
+  --slurpfile status "$status_file" \
+  --slurpfile summary "$summary_file" \
   --arg logTail "$log_tail" \
-  '{outcome:"found",alive:$alive,status:$status,summary:$summary,logTail:$logTail}' | sed "s/^/$SENTINEL/"`;
+  '{outcome:"found",alive:$alive,status:($status[0] // null),summary:($summary[0] // null),logTail:$logTail}' | sed "s/^/$SENTINEL/"`;
 
 export type BacktestStartResult =
 	| { readonly ok: true; readonly data: BacktestStartResponse }
@@ -208,7 +244,10 @@ function asNullableInt(v: unknown): number | null {
 
 /** Compose the hosted backtest capability, or null when the sandbox token/origin is absent. */
 export function createSandboxBacktestCapability(
-	env: Pick<ServerEnv, "SANDBOX_EXECD_TOKEN" | "SANDBOX_BASE_URL" | "APP_BASE_URL">,
+	env: Pick<
+		ServerEnv,
+		"SANDBOX_EXECD_TOKEN" | "SANDBOX_BASE_URL" | "APP_BASE_URL"
+	>,
 	deps: SandboxBacktestDeps = {},
 ): SandboxBacktestCapability | null {
 	const accessToken = env.SANDBOX_EXECD_TOKEN;
@@ -353,8 +392,7 @@ export function createSandboxBacktestCapability(
 					},
 				};
 			} catch (err) {
-				const code =
-					err instanceof SandboxRequestError ? err.status : null;
+				const code = err instanceof SandboxRequestError ? err.status : null;
 				logger.warn(
 					{
 						event: EVENT_NAMES.POLY_BACKTEST_FAILED,
@@ -370,7 +408,7 @@ export function createSandboxBacktestCapability(
 					error: "sandbox_request_failed",
 					message:
 						err instanceof SandboxRequestError
-							? err.message
+							? scrubBacktestOutput(err.message, 256)
 							: "failed to reach sandbox executor",
 				};
 			} finally {
@@ -469,7 +507,7 @@ export function createSandboxBacktestCapability(
 					error: "sandbox_request_failed",
 					message:
 						err instanceof SandboxRequestError
-							? err.message
+							? scrubBacktestOutput(err.message, 256)
 							: "failed to poll sandbox executor",
 				};
 			}

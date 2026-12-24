@@ -6,15 +6,18 @@
 #
 # Runs sequentially inside the 2 CPU / 4 GiB RAM / 10 GiB disk sandbox lease:
 #   1. Fails closed immediately if any POLY_TAPE_S3_* read var is absent (never logs values).
-#   2. Lazily installs and caches Python (nautilus_trader[polymarket]==1.231.0, pyarrow, s3fs,
+#   2. Unsets all credential env vars immediately after copying read-only S3 vars to unexported
+#      locals, so pip, pnpm, replay_tape.py, planner-replay-tape.py (outbound Gamma HTTP), and
+#      planner-replay.ts never inherit any secret.
+#   3. Lazily installs and caches Python (nautilus_trader[polymarket]==1.231.0, pyarrow, s3fs,
 #      boto3) and minimal Node deps (tsx + zod pinned from package.json) inside
 #      $BACKTEST_CACHE_DIR — keeping the standard node-template-sandbox image unchanged.
-#   3. Lists and syncs boot roots using paginated boto3 (scripts/quant/sandbox_tape_sync.py)
-#      with disk-headroom checks.
-#   4. Runs sidecars/paper-trader/replay_tape.py (unless skipParity=true).
-#   5. Converts and replays in sequential waves (planner-replay-tape.py --wave-mb +
+#   4. Syncs boot roots using paginated boto3 (scripts/quant/sandbox_tape_sync.py) with
+#      disk-headroom checks (single listing pass).
+#   5. Runs sidecars/paper-trader/replay_tape.py (unless skipParity=true).
+#   6. Converts and replays in sequential waves (planner-replay-tape.py --wave-mb +
 #      planner-replay.ts --delete-captures --save-runs/--load-runs) at nice 19.
-#   6. Writes structured summary.json and status.json, removes temp tape/captures, frees lock.
+#   7. Writes structured summary.json and status.json, removes temp tape/captures, frees lock.
 #
 # Usage: bash scripts/quant/run-sandbox-backtest.sh <request.json>
 
@@ -45,27 +48,34 @@ unset SANDBOX_EXECD_TOKEN GH_TOKEN || true
 
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 STARTED_EPOCH="$(date +%s)"
-RUN_ID="$(jq -r '.runId // empty' "$REQUEST_FILE")"
-COMMIT_SHA="$(jq -r '.commitSha // empty' "$REQUEST_FILE")"
-ENV_PREFIX="$(jq -r '.envPrefix // "preview/"' "$REQUEST_FILE")"
-BOOT_ID="$(jq -r '.bootId // ""' "$REQUEST_FILE")"
-SINCE_HOURS="$(jq -r '.sinceHours // 24' "$REQUEST_FILE")"
-MAX_ROOTS="$(jq -r '.maxRoots // 10' "$REQUEST_FILE")"
-CONFIG="$(jq -r '.config // "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96"' "$REQUEST_FILE")"
-VERSUS="$(jq -r '.versus // "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched"' "$REQUEST_FILE")"
-HEAP_MB="$(jq -r '.heapMb // 2048' "$REQUEST_FILE")"
-WAVE_MB="$(jq -r '.waveMb // 768' "$REQUEST_FILE")"
-SKIP_PARITY="$(jq -r '.skipParity // false' "$REQUEST_FILE")"
 MAX_TAPE_MB="${BACKTEST_MAX_TAPE_MB:-3072}"
 MIN_FREE_MB="${BACKTEST_MIN_FREE_MB:-1024}"
 OWNS_LOCK=0
+TERMINAL_WRITTEN=0
+
+RUN_ID=""
+COMMIT_SHA=""
+RESOLVED_SHA=""
+ENV_PREFIX="preview/"
+BOOT_ID=""
+SINCE_HOURS=""
+MAX_ROOTS=""
+CONFIG=""
+VERSUS=""
+HEAP_MB=""
+WAVE_MB=""
+SKIP_PARITY=""
 
 write_status() {
   local status="$1" phase="$2" error_code="${3:-}" message="${4:-}"
-  local now
+  local now tmp hours_json
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  local tmp="${STATUS_FILE}.tmp"
-  jq -n \
+  hours_json="null"
+  if [[ "$SINCE_HOURS" =~ ^[0-9]+$ ]]; then
+    hours_json="$SINCE_HOURS"
+  fi
+  tmp="$(mktemp "${STATUS_FILE}.XXXXXX.tmp")"
+  jq -nc \
     --arg runId "$RUN_ID" \
     --arg status "$status" \
     --arg phase "$phase" \
@@ -73,7 +83,7 @@ write_status() {
     --arg commitSha "${RESOLVED_SHA:-$COMMIT_SHA}" \
     --arg envPrefix "$ENV_PREFIX" \
     --arg bootId "$BOOT_ID" \
-    --argjson sinceHours "$SINCE_HOURS" \
+    --argjson sinceHours "$hours_json" \
     --arg startedAt "$STARTED_AT" \
     --arg updatedAt "$now" \
     --arg errorCode "$error_code" \
@@ -93,6 +103,9 @@ write_status() {
       message: (if $message == "" then null else $message end)
     }' > "$tmp"
   mv "$tmp" "$STATUS_FILE"
+  if [ "$status" = "done" ] || [ "$status" = "failed" ]; then
+    TERMINAL_WRITTEN=1
+  fi
 }
 
 fail_with() {
@@ -100,21 +113,6 @@ fail_with() {
   echo "[backtest] ERROR ($code): $msg" >&2
   write_status "failed" "failed" "$code" "$msg"
   exit "$exit_code"
-}
-
-free_mb() {
-  local target="$1"
-  mkdir -p "$target"
-  df -Pm "$target" | awk 'NR==2 {print $4}'
-}
-
-check_disk() {
-  local target="$1" needed_mb="$2" label="$3"
-  local avail
-  avail="$(free_mb "$target")"
-  if [ "$avail" -lt "$needed_mb" ]; then
-    fail_with "disk_headroom_low" "${label}: ${avail} MiB free, need at least ${needed_mb} MiB" 1
-  fi
 }
 
 cleanup() {
@@ -127,15 +125,29 @@ cleanup() {
       rm -rf "$LOCK_DIR"
     fi
   fi
-  if [ "$rc" -ne 0 ] && [ ! -f "$STATUS_FILE" ]; then
-    write_status "failed" "failed" "unexpected_exit" "runner exited with code $rc"
+  if [ "$rc" -ne 0 ] && [ "$TERMINAL_WRITTEN" -eq 0 ]; then
+    write_status "failed" "failed" "unexpected_exit" "runner exited with code ${rc}" || true
   fi
   return "$rc"
 }
 trap cleanup EXIT
 
+jq -e . "$REQUEST_FILE" >/dev/null 2>&1 || fail_with "invalid_request" "request.json is not valid JSON" 1
+
+RUN_ID="$(jq -r '.runId // empty' "$REQUEST_FILE")"
+COMMIT_SHA="$(jq -r '.commitSha // empty' "$REQUEST_FILE")"
+ENV_PREFIX="$(jq -r '.envPrefix // "preview/"' "$REQUEST_FILE")"
+BOOT_ID="$(jq -r '.bootId // ""' "$REQUEST_FILE")"
+SINCE_HOURS="$(jq -r '.sinceHours // 24' "$REQUEST_FILE")"
+MAX_ROOTS="$(jq -r '.maxRoots // 10' "$REQUEST_FILE")"
+CONFIG="$(jq -r '.config // "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96"' "$REQUEST_FILE")"
+VERSUS="$(jq -r 'if has("versus") then (.versus // "") else "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched" end' "$REQUEST_FILE")"
+HEAP_MB="$(jq -r '.heapMb // 2048' "$REQUEST_FILE")"
+WAVE_MB="$(jq -r '.waveMb // 768' "$REQUEST_FILE")"
+SKIP_PARITY="$(jq -r '.skipParity // false' "$REQUEST_FILE")"
+
 # Strict parameter validation before touching disk or lock.
-[[ "$RUN_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || fail_with "invalid_request" "runId must be a UUID" 1
+[[ "$RUN_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || fail_with "invalid_request" "runId must be a lowercase UUID" 1
 [ -z "$COMMIT_SHA" ] || [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || fail_with "invalid_request" "commitSha must be a 40-char hex SHA" 1
 [[ "$ENV_PREFIX" =~ ^[A-Za-z0-9._-]+/$ ]] && [[ "$ENV_PREFIX" != *..* ]] || fail_with "invalid_request" "envPrefix must match ^[A-Za-z0-9._-]+/$ without '..'" 1
 [[ "$BOOT_ID" =~ ^[A-Za-z0-9._-]*$ ]] && [[ "$BOOT_ID" != *..* ]] || fail_with "invalid_request" "bootId has invalid characters" 1
@@ -146,7 +158,7 @@ trap cleanup EXIT
 [[ "$WAVE_MB" =~ ^[0-9]+$ ]] && [ "$WAVE_MB" -ge 64 ] && [ "$WAVE_MB" -le 1024 ] || fail_with "invalid_request" "waveMb must be 64..1024" 1
 [ "$SKIP_PARITY" = "true" ] || [ "$SKIP_PARITY" = "false" ] || fail_with "invalid_request" "skipParity must be boolean" 1
 
-# Fail closed before cloning/installing if any read-only tape credential is absent.
+# Fail closed before installing if any read-only tape credential is absent.
 missing_vars=()
 for var in POLY_TAPE_S3_ENDPOINT POLY_TAPE_S3_BUCKET POLY_TAPE_S3_READ_KEY_ID POLY_TAPE_S3_READ_SECRET; do
   if [ -z "${!var:-}" ]; then
@@ -157,43 +169,85 @@ if [ "${#missing_vars[@]}" -gt 0 ]; then
   fail_with "tape_credentials_missing" "missing required tape env vars: ${missing_vars[*]}" 2
 fi
 
+# Keep read-only S3 credentials unexported so only sandbox_tape_sync.py ever receives them.
+S3_ENDPOINT="$POLY_TAPE_S3_ENDPOINT"
+S3_BUCKET="$POLY_TAPE_S3_BUCKET"
+S3_READ_KEY_ID="$POLY_TAPE_S3_READ_KEY_ID"
+S3_READ_SECRET="$POLY_TAPE_S3_READ_SECRET"
+unset POLY_TAPE_S3_ENDPOINT POLY_TAPE_S3_BUCKET POLY_TAPE_S3_READ_KEY_ID POLY_TAPE_S3_READ_SECRET
+
+pid_alive() {
+  local p="$1"
+  [[ "$p" =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -0 "$p" 2>/dev/null || return 1
+  local st=""
+  if [ -r "/proc/$p/stat" ]; then
+    st="$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  [ "$st" != "Z" ]
+}
+
+free_mb() {
+  local target="$1"
+  mkdir -p "$target"
+  df -Pm "$target" | awk 'NR==2 {print $4}'
+}
+
+check_disk() {
+  local target="$1" needed_mb="$2" label="$3"
+  local avail
+  avail="$(free_mb "$target")"
+  if [[ ! "$avail" =~ ^[0-9]+$ ]]; then
+    fail_with "disk_headroom_low" "${label}: unable to determine free disk space" 1
+  fi
+  if [ "$avail" -lt "$needed_mb" ]; then
+    fail_with "disk_headroom_low" "${label}: ${avail} MiB free, need at least ${needed_mb} MiB" 1
+  fi
+}
+
 # Respect an existing lock held by the launcher for this exact runId, or acquire one for CLI runs.
 mkdir -p "$BACKTEST_ROOT" "$CACHE_DIR" "$WORK_DIR"
+acquire_lock() {
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    fail_with "backtest_already_running" "another backtest run acquired the lock" 3
+  fi
+  echo "$$" > "$LOCK_DIR/pid"
+  echo "$RUN_ID" > "$LOCK_DIR/runId"
+  echo "$STARTED_AT" > "$LOCK_DIR/startedAt"
+  OWNS_LOCK=1
+}
 if [ -d "$LOCK_DIR" ]; then
   holder_run="$(cat "$LOCK_DIR/runId" 2>/dev/null || true)"
   holder_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
   if [ "$holder_run" = "$RUN_ID" ]; then
     echo "$$" > "$LOCK_DIR/pid"
     OWNS_LOCK=1
-  elif [ -n "$holder_pid" ] && kill -0 "$holder_pid" 2>/dev/null; then
+  elif [ -n "$holder_pid" ] && pid_alive "$holder_pid"; then
     fail_with "backtest_already_running" "another backtest run is active (${holder_run:-unknown})" 3
+  elif [ -z "$holder_pid" ]; then
+    now_epoch="$(date +%s)"
+    lock_mtime="$(stat -c %Y "$LOCK_DIR" 2>/dev/null || stat -f %m "$LOCK_DIR" 2>/dev/null || echo "$now_epoch")"
+    if [ $((now_epoch - lock_mtime)) -lt 30 ]; then
+      fail_with "backtest_already_running" "another backtest run is initializing (${holder_run:-unknown})" 3
+    fi
+    rm -rf "$LOCK_DIR"
+    acquire_lock
   else
     rm -rf "$LOCK_DIR"
-    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-      fail_with "backtest_already_running" "another backtest run acquired the lock" 3
-    fi
-    echo "$RUN_ID" > "$LOCK_DIR/runId"
-    echo "$$" > "$LOCK_DIR/pid"
-    echo "$STARTED_AT" > "$LOCK_DIR/startedAt"
-    OWNS_LOCK=1
+    acquire_lock
   fi
 else
-  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    fail_with "backtest_already_running" "another backtest run acquired the lock" 3
-  fi
-  echo "$RUN_ID" > "$LOCK_DIR/runId"
-  echo "$$" > "$LOCK_DIR/pid"
-  echo "$STARTED_AT" > "$LOCK_DIR/startedAt"
-  OWNS_LOCK=1
+  acquire_lock
 fi
 
 RESOLVED_SHA="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || echo "")"
 write_status "running" "installing"
 
-# Prune completed run artifacts older than 24 h (keep newest 10 run directories).
+# Retain only the newest 10 run directories to bound ephemeral disk usage.
 if [ -d "${BACKTEST_ROOT}/runs" ]; then
   mapfile -t old_runs < <(ls -1t "${BACKTEST_ROOT}/runs" 2>/dev/null | tail -n +11)
   for old in "${old_runs[@]}"; do
+    [ -n "$old" ] || continue
     [ "$old" = "$RUN_ID" ] && continue
     rm -rf "${BACKTEST_ROOT}/runs/${old}"
   done
@@ -209,7 +263,6 @@ if [ ! -f "$PY_SENTINEL" ]; then
   python3 -m venv "$VENV_DIR"
   "$VENV_DIR/bin/pip" install --quiet --no-cache-dir \
     "nautilus_trader[polymarket]==1.231.0" \
-    "pyarrow>=25" \
     "s3fs>=2024.6,<2027" \
     "boto3>=1.34,<2"
   touch "$PY_SENTINEL"
@@ -236,7 +289,6 @@ if [ ! -d "$REPO_DIR/node_modules" ] || [ -L "$REPO_DIR/node_modules" ]; then
   ln -sfn "${NODE_CACHE}/node_modules" "$REPO_DIR/node_modules"
 fi
 
-# Time wrapper if GNU time is present.
 run_timed() {
   local rss_file="$1"
   shift
@@ -254,35 +306,27 @@ peak_kb() {
   if [[ "$val" =~ ^[0-9]+$ ]]; then echo "$val"; else echo "null"; fi
 }
 
-write_status "running" "listing"
-LIST_JSON="${WORK_DIR}/list.json"
-LIST_ERR="${WORK_DIR}/list.err"
-if ! nice -n 19 "$PY_BIN" -I "$SCRIPT_DIR/sandbox_tape_sync.py" list \
-  --env-prefix "$ENV_PREFIX" \
-  --boot-id "$BOOT_ID" \
-  --since-hours "$SINCE_HOURS" \
-  --max-roots "$MAX_ROOTS" > "$LIST_JSON" 2> "$LIST_ERR"; then
-  code="$(jq -r '.errorCode // "tape_list_failed"' "$LIST_ERR" 2>/dev/null || echo "tape_list_failed")"
-  msg="$(jq -r '.message // "failed to list tape objects"' "$LIST_ERR" 2>/dev/null || echo "failed to list tape objects")"
-  fail_with "$code" "$msg" 1
-fi
-
 write_status "running" "syncing"
 SYNC_JSON="${WORK_DIR}/sync.json"
 SYNC_ERR="${WORK_DIR}/sync.err"
 TAPE_DIR="${WORK_DIR}/tape"
-if ! nice -n 19 "$PY_BIN" -I "$SCRIPT_DIR/sandbox_tape_sync.py" sync \
-  --env-prefix "$ENV_PREFIX" \
-  --boot-id "$BOOT_ID" \
-  --since-hours "$SINCE_HOURS" \
-  --max-roots "$MAX_ROOTS" \
-  --out "$TAPE_DIR" \
-  --max-tape-mb "$MAX_TAPE_MB" \
-  --min-free-mb "$MIN_FREE_MB" > "$SYNC_JSON" 2> "$SYNC_ERR"; then
+if ! POLY_TAPE_S3_ENDPOINT="$S3_ENDPOINT" \
+     POLY_TAPE_S3_BUCKET="$S3_BUCKET" \
+     POLY_TAPE_S3_READ_KEY_ID="$S3_READ_KEY_ID" \
+     POLY_TAPE_S3_READ_SECRET="$S3_READ_SECRET" \
+     nice -n 19 "$PY_BIN" -I "$SCRIPT_DIR/sandbox_tape_sync.py" sync \
+       --env-prefix "$ENV_PREFIX" \
+       --boot-id "$BOOT_ID" \
+       --since-hours "$SINCE_HOURS" \
+       --max-roots "$MAX_ROOTS" \
+       --out "$TAPE_DIR" \
+       --max-tape-mb "$MAX_TAPE_MB" \
+       --min-free-mb "$MIN_FREE_MB" > "$SYNC_JSON" 2> "$SYNC_ERR"; then
   code="$(jq -r '.errorCode // "tape_sync_failed"' "$SYNC_ERR" 2>/dev/null || echo "tape_sync_failed")"
   msg="$(jq -r '.message // "failed to sync tape objects"' "$SYNC_ERR" 2>/dev/null || echo "failed to sync tape objects")"
   fail_with "$code" "$msg" 1
 fi
+unset S3_ENDPOINT S3_BUCKET S3_READ_KEY_ID S3_READ_SECRET
 
 PARITY_EXIT=0
 if [ "$SKIP_PARITY" = "false" ]; then
@@ -307,7 +351,7 @@ max_wave_bytes=0
 while :; do
   waves=$((waves + 1))
   write_status "running" "planner_wave_${waves}"
-  check_disk "$WORK_DIR" "$MIN_FREE_MB" "wave ${waves} convert"
+  check_disk "$WORK_DIR" "$((MIN_FREE_MB + WAVE_MB))" "wave ${waves} convert"
 
   convert_cmd=("$PY_BIN" -I "$SCRIPT_DIR/planner-replay-tape.py" --tape "${TAPE_DIR}/${ENV_PREFIX%/}" --out "$CAPTURES_DIR" --wave-mb "$WAVE_MB")
   if [ -n "$from" ]; then
@@ -347,6 +391,7 @@ CONVERT_PEAK_KB="$(peak_kb "${WORK_DIR}"/convert-rss-*.txt)"
 REPLAY_PEAK_KB="$(peak_kb "${WORK_DIR}"/replay-rss-*.txt)"
 PARITY_PEAK_KB="$(peak_kb "${WORK_DIR}"/parity-rss.txt)"
 DURATION_SECONDS="$(( $(date +%s) - STARTED_EPOCH ))"
+if [ "$DURATION_SECONDS" -lt 0 ]; then DURATION_SECONDS=0; fi
 FINISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 PLANNER_LINES_JSON="$(grep -E '^(summary|paired|hedge-cap)' "$PLANNER_OUT" | jq -R -s 'split("\n") | map(select(length > 0))' || echo '[]')"
 PARITY_JSON="null"
@@ -354,7 +399,8 @@ if [ -f "$REPLAY_JSON" ]; then
   PARITY_JSON="$(jq '{orders: (.orders // null), agree: (.agree // null), filledLive: (.filled_live // null), filledLiveAgree: (.filled_live_agree // null), replayOnlyFills: (.replay_only_fills // null), refusedLive: (.refused_live // null), refusedAgree: (.refused_agree // null), tapeGapCount: (.tape.tape_gap_count // null), readErrorCount: (.tape.read_error_count // null), faults: (.faults // [])}' "$REPLAY_JSON" 2>/dev/null || echo 'null')"
 fi
 
-jq -n \
+tmp_summary="$(mktemp "${SUMMARY_FILE}.XXXXXX.tmp")"
+jq -nc \
   --arg runId "$RUN_ID" \
   --arg status "done" \
   --arg commitSha "$RESOLVED_SHA" \
@@ -402,8 +448,8 @@ jq -n \
     durationSeconds: $durationSeconds,
     startedAt: $startedAt,
     finishedAt: $finishedAt
-  }' > "${SUMMARY_FILE}.tmp"
-mv "${SUMMARY_FILE}.tmp" "$SUMMARY_FILE"
+  }' > "$tmp_summary"
+mv "$tmp_summary" "$SUMMARY_FILE"
 
 write_status "done" "done"
 echo "[backtest] DONE runId=${RUN_ID} waves=${waves} duration=${DURATION_SECONDS}s"

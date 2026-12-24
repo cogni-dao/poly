@@ -56,19 +56,25 @@ describe("BacktestStartInputSchema", () => {
 		expect(
 			BacktestStartInputSchema.safeParse({ extraField: true }).success,
 		).toBe(false);
+		expect(BacktestStartInputSchema.parse({ versus: "" }).versus).toBe("");
 	});
 });
 
 describe("scrubBacktestOutput", () => {
 	it("redacts token and key shapes and enforces tail budget", () => {
+		const ghToken = `ghp_${"x".repeat(36)}`;
 		const raw = [
 			"POLY_TAPE_S3_READ_SECRET=supersecretvalue",
+			'{"POLY_TAPE_S3_READ_KEY_ID": "AKIA_JSON_SECRET"}',
+			"X-EXECD-ACCESS-TOKEN: execd-secret-val",
 			"Authorization: Bearer abcdefghijklmnopqrstuv",
-			"ghp_" + "x".repeat(36),
+			ghToken,
 			"tail-marker",
 		].join("\n");
 		const scrubbed = scrubBacktestOutput(raw, 500);
 		expect(scrubbed).not.toContain("supersecretvalue");
+		expect(scrubbed).not.toContain("AKIA_JSON_SECRET");
+		expect(scrubbed).not.toContain("execd-secret-val");
 		expect(scrubbed).not.toContain("abcdefghijklmnopqrstuv");
 		expect(scrubbed).not.toContain("ghp_");
 		expect(scrubbed).toContain("tail-marker");
@@ -122,8 +128,8 @@ describe("createSandboxBacktestCapability", () => {
 			newRunId: () => RUN_ID,
 			logger: { info: vi.fn(), warn: vi.fn() } as never,
 		});
-		expect(cap).not.toBeNull();
-		const res = await cap!.startRun(BacktestStartInputSchema.parse({}));
+		if (!cap) throw new Error("expected capability");
+		const res = await cap.startRun(BacktestStartInputSchema.parse({}));
 		expect(res.ok).toBe(true);
 		if (res.ok) {
 			expect(res.data.runId).toBe(RUN_ID);
@@ -146,7 +152,8 @@ describe("createSandboxBacktestCapability", () => {
 			newRunId: () => RUN_ID,
 			logger: { info: vi.fn(), warn: vi.fn() } as never,
 		});
-		const res = await cap!.startRun(BacktestStartInputSchema.parse({}));
+		if (!cap) throw new Error("expected capability");
+		const res = await cap.startRun(BacktestStartInputSchema.parse({}));
 		expect(res.ok).toBe(false);
 		if (!res.ok) {
 			expect(res.status).toBe(503);
@@ -168,7 +175,8 @@ describe("createSandboxBacktestCapability", () => {
 			newRunId: () => RUN_ID,
 			logger: { info: vi.fn(), warn: vi.fn() } as never,
 		});
-		const res = await cap!.startRun(BacktestStartInputSchema.parse({}));
+		if (!cap) throw new Error("expected capability");
+		const res = await cap.startRun(BacktestStartInputSchema.parse({}));
 		expect(res.ok).toBe(false);
 		if (!res.ok) {
 			expect(res.status).toBe(409);
@@ -203,7 +211,8 @@ describe("createSandboxBacktestCapability", () => {
 			fetchImpl: fetchImpl as unknown as typeof fetch,
 			logger: { info: vi.fn(), warn: vi.fn() } as never,
 		});
-		const res = await cap!.getRunStatus(RUN_ID);
+		if (!cap) throw new Error("expected capability");
+		const res = await cap.getRunStatus(RUN_ID);
 		expect(res.ok).toBe(true);
 		if (res.ok) {
 			expect(res.data.status).toBe("failed");

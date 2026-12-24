@@ -86,14 +86,18 @@ describe("POST /api/v1/poly/backtest", () => {
 		io.adminCheck.mockResolvedValue("allow");
 	});
 
-	it("rejects unauthenticated requests with 401 and non-admin with 403", async () => {
+	it("rejects unauthenticated requests with 401, non-admin with 403, and unconfigured sandbox with 503", async () => {
 		io.user.mockResolvedValueOnce(null);
 		expect((await POST(makePost("{}"))).status).toBe(401);
 		expect(io.startRun).not.toHaveBeenCalled();
 
-		io.adminCheck.mockResolvedValueOnce("deny");
+		io.adminCheck.mockResolvedValueOnce("denied");
 		expect((await POST(makePost("{}"))).status).toBe(403);
 		expect(io.startRun).not.toHaveBeenCalled();
+
+		io.hasCap = false;
+		expect((await POST(makePost("{}"))).status).toBe(503);
+		io.hasCap = true;
 	});
 
 	it("enforces same-origin on cookie POST writes", async () => {
@@ -189,7 +193,18 @@ describe("GET /api/v1/poly/backtest/[runId]", () => {
 		).toBe(404);
 	});
 
-	it("returns 200 with validated status response", async () => {
+	it("returns 200 with validated status response and 503 when sandbox unconfigured", async () => {
+		io.hasCap = false;
+		const unconfReq = new Request(`${postUrl}/${RUN_ID}`, {
+			method: "GET",
+			headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+		});
+		expect(
+			(await GET(unconfReq, { params: Promise.resolve({ runId: RUN_ID }) }))
+				.status,
+		).toBe(503);
+		io.hasCap = true;
+
 		io.getRunStatus.mockResolvedValueOnce({
 			ok: true,
 			data: {

@@ -32,12 +32,16 @@ export const MAX_OUTPUT_TAIL_CHARS = 4096;
 
 const ENV_PREFIX_RE = /^[A-Za-z0-9._-]+\/$/;
 const BOOT_ID_RE = /^[A-Za-z0-9._-]*$/;
-const CONFIG_SPEC_RE = /^[A-Za-z0-9.,=_;-]+$/;
+const CONFIG_SPEC_RE = /^[A-Za-z0-9.,=_;-]*$/;
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 const UUID_RE =
-	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-export const BacktestRunIdSchema = z.string().regex(UUID_RE, "runId must be a UUID");
+export const BacktestRunIdSchema = z
+	.string()
+	.trim()
+	.toLowerCase()
+	.regex(UUID_RE, "runId must be a UUID");
 
 export const BacktestStartInputSchema = z
 	.object({
@@ -187,7 +191,7 @@ const SECRET_PATTERNS: readonly RegExp[] = [
 	/\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{30,})\b/g,
 	/\bcogni_ag_sk_v1_[A-Za-z0-9_-]{12,}\b/g,
 	/\bAKIA[0-9A-Z]{16}\b/g,
-	/(?:POLY_TAPE_S3_(?:READ|WRITE)_(?:KEY_ID|SECRET)|SANDBOX_EXECD_TOKEN|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID)\s*[:=]\s*["']?[^\s"']+["']?/gi,
+	/["']?(?:POLY_TAPE_S3_(?:READ|WRITE)_(?:KEY_ID|SECRET)|SANDBOX_EXECD_TOKEN|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|X-EXECD-ACCESS-TOKEN)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi,
 	/Bearer\s+[A-Za-z0-9._-]{16,}/gi,
 ];
 
@@ -208,7 +212,7 @@ export function scrubBacktestOutput(
 export function extractSentinelJson(
 	output: string,
 	sentinel: string,
-): unknown | null {
+): unknown {
 	const lines = output.split(/\r?\n/);
 	for (let i = lines.length - 1; i >= 0; i--) {
 		const line = lines[i]?.trim() ?? "";
