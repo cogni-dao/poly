@@ -1212,1844 +1212,1844 @@ function createContainer(): Container {
 		// task.1791071195: every timer and worker below inherits this label; a job
 		// that needs its own name wraps its start in asCaller.
 		runAsCaller("background-jobs", () => {
-			const epoch = _jobsEpoch;
+		const epoch = _jobsEpoch;
 			// Process-wide order reconciler, resting-order TTL sweep and auto-wrap
 			// consent loop. The copy-trade mirror (target polls, position-gap actors,
 			// chain source) was deleted in task.1791071283; nothing here reads a
 			// target wallet or starts a copy assignment.
-			//
+		//
 			// The executor factory is always constructed (a paper-only deployment
-			// needs no Privy / AEAD credentials, and per-account venue dispatch decides
+		// needs no Privy / AEAD credentials, and per-account venue dispatch decides
 			// what each tenant can actually do). Daily/hourly USDC caps live in each
 			// tenant's `poly_wallet_grants` and are enforced on the hot path inside
 			// `PolyTradeExecutor.placeIntent`.
-			// bug.0438: copy-trade has no per-tenant kill-switch. The `!== undefined`
-			// guard below is vestigial (the factory is now always defined) and kept only
-			// to avoid re-indenting the whole job-start block in this change.
-			if (polyTradeExecutorFactory !== undefined) {
-				const executorFactory = polyTradeExecutorFactory;
-				// Lazy-load the poll wiring so its transitive imports (Data-API HTTP
-				// client, Drizzle queries) don't run on pods without Polymarket creds.
-				void (async () => {
-					try {
-						const { noopMetrics } = await import("@cogni/poly-market-provider");
-						const {
-							PolymarketClobPublicClient: ReconcilerClobPublicClient,
-							setPolyDataApiRowRejectionSink,
-						} = await import("@cogni/poly-market-provider/adapters/polymarket");
-						const mirrorLogger =
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-						// bug.5049: a malformed non-identity Data API row is dropped, not
-						// fatal; surface the running count so it is visible in Loki.
-						setPolyDataApiRowRejectionSink((rejection) =>
-							log.warn(
-								{
-									event: "poly.data_api.row_rejected",
-									endpoint: rejection.endpoint,
-									rejected_count: rejection.rejectedCount,
-									sample_reason: rejection.sampleReason,
-									total_rejected: rejection.totalRejected,
-								},
-								"Data API rows rejected by per-row validation",
-							),
-						);
+		// bug.0438: copy-trade has no per-tenant kill-switch. The `!== undefined`
+		// guard below is vestigial (the factory is now always defined) and kept only
+		// to avoid re-indenting the whole job-start block in this change.
+		if (polyTradeExecutorFactory !== undefined) {
+			const executorFactory = polyTradeExecutorFactory;
+			// Lazy-load the poll wiring so its transitive imports (Data-API HTTP
+			// client, Drizzle queries) don't run on pods without Polymarket creds.
+			void (async () => {
+				try {
+					const { noopMetrics } = await import("@cogni/poly-market-provider");
+					const {
+						PolymarketClobPublicClient: ReconcilerClobPublicClient,
+						setPolyDataApiRowRejectionSink,
+					} = await import("@cogni/poly-market-provider/adapters/polymarket");
+					const mirrorLogger =
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+					// bug.5049: a malformed non-identity Data API row is dropped, not
+					// fatal; surface the running count so it is visible in Loki.
+					setPolyDataApiRowRejectionSink((rejection) =>
+						log.warn(
+							{
+								event: "poly.data_api.row_rejected",
+								endpoint: rejection.endpoint,
+								rejected_count: rejection.rejectedCount,
+								sample_reason: rejection.sampleReason,
+								total_rejected: rejection.totalRejected,
+							},
+							"Data API rows rejected by per-row validation",
+						),
+					);
 
-						// Ledger reconciler — syncs open/pending rows from CLOB getOrder,
-						// dispatched per tenant independent of Polygon WSS URL.
-						const reconcilerClobPublic = new ReconcilerClobPublicClient();
+					// Ledger reconciler — syncs open/pending rows from CLOB getOrder,
+					// dispatched per tenant independent of Polygon WSS URL.
+					const reconcilerClobPublic = new ReconcilerClobPublicClient();
 						const reconcilerHandle = asCaller(
 							"order-reconciler",
 							startOrderReconciler,
 						)({
-							ledger: orderLedger,
-							getOrderForTenant: async (billingAccountId, orderId, mode) => {
-								const executor =
-									await executorFactory.getPolyTradeExecutorForVenue(
-										billingAccountId,
-										mode,
-									);
-								return executor.getOrder(orderId);
-							},
-							// bug.5135: a not_found order on a closed market is resolved from
-							// the CLOB's market state plus the order's authenticated trades.
-							readMarketClosed: async (conditionId) => {
-								const read =
-									await reconcilerClobPublic.getConditionMetadata(conditionId);
-								return read.ok
-									? read.value.closed || !read.value.acceptingOrders
-									: null;
-							},
-							getOrderTradesForTenant: async (
-								billingAccountId,
-								orderId,
-								query,
-							) => {
-								const executor =
-									await executorFactory.getPolyTradeExecutorForVenue(
-										billingAccountId,
-										"live",
-									);
-								if (!executor.getOrderFillsFromTrades)
-									throw new Error("order_trades_unavailable");
-								return executor.getOrderFillsFromTrades(orderId, query);
-							},
-							getOrdersTradesForTenant: async (
-								billingAccountId,
-								orderIds,
-								query,
-							) => {
-								const executor =
-									await executorFactory.getPolyTradeExecutorForVenue(
-										billingAccountId,
-										"live",
-									);
-								if (!executor.getOrdersFillsFromTrades)
-									throw new Error("order_trades_unavailable");
-								return executor.getOrdersFillsFromTrades(orderIds, query);
-							},
-							logger: mirrorLogger,
-							metrics: noopMetrics,
-							notFoundGraceMs: env.POLY_CLOB_NOT_FOUND_GRACE_MS,
-						});
-						// task.5016 — leadership was lost while this boot was in flight.
-						if (epoch !== _jobsEpoch) {
-							reconcilerHandle.stop();
-							return;
-						}
-						_reconcilerHandle = reconcilerHandle;
-
-						// task.5001 — TTL sweep for resting orders (bug.5138 / task.1791071095).
-						try {
-							const { startRestingSweep } = await import(
-								"@/bootstrap/jobs/poly-mirror-resting-sweep.job"
-							);
-							const restingSweepStop = asCaller(
-								"resting-sweep",
-								startRestingSweep,
-							)({
-								ledger: orderLedger,
-								cancelOrderFor: async (billing_account_id, mode) => {
-									const exec =
-										await executorFactory.getPolyTradeExecutorForVenue(
-											billing_account_id,
-											mode,
-										);
-									return exec.cancelOrder.bind(exec);
-								},
-								getOrderFor: async (billing_account_id, mode) => {
-									const exec =
-										await executorFactory.getPolyTradeExecutorForVenue(
-											billing_account_id,
-											mode,
-										);
-									return exec.getOrder.bind(exec);
-								},
-								logger: mirrorLogger,
-								metrics: noopMetrics,
-							});
-							if (epoch !== _jobsEpoch) {
-								restingSweepStop();
-								return;
-							}
-							try {
-								_restingSweepStop?.();
-							} catch {
-								// Best-effort.
-							}
-							_restingSweepStop = restingSweepStop;
-						} catch (err: unknown) {
-							log.error(
-								{
-									event: EVENT_NAMES.POLY_MIRROR_POLL_BOOT_FAILED,
-									errorCode: "resting_sweep_boot_failed",
-									err: err instanceof Error ? err.message : String(err),
-								},
-								"mirror resting-sweep boot failed — continuing without TTL cleanup",
-							);
-						}
-
-						// task.0429 — auto-wrap consent loop (POLYGON_RPC_URL gated).
-						if (!env.POLYGON_RPC_URL) {
-							log.info(
-								{ reason: "polygon_rpc_unconfigured" },
-								"auto-wrap job not started (POLYGON_RPC_URL missing)",
-							);
-						} else {
-							try {
-								const { polyWalletConnections } = await import(
-									"@cogni/poly-db-schema"
-								);
-								const { and, eq, isNotNull, isNull } = await import(
-									"drizzle-orm"
-								);
-								const autoWrapHandle = asCaller(
-									"auto-wrap",
-									startAutoWrap,
-								)({
-									walletPort: getPolyTraderWalletAdapter(log),
-									listEligible: async (limit) => {
-										const rows = await serviceDb
-											.select({
-												billingAccountId:
-													polyWalletConnections.billingAccountId,
-											})
-											.from(polyWalletConnections)
-											.where(
-												and(
-													eq(polyWalletConnections.kind, "privy_live"),
-													isNull(polyWalletConnections.revokedAt),
-													isNull(polyWalletConnections.autoWrapRevokedAt),
-													isNotNull(polyWalletConnections.autoWrapConsentAt),
-												),
-											)
-											.limit(limit);
-										return rows.map((r) => ({
-											billingAccountId: r.billingAccountId,
-										}));
-									},
-									logger: mirrorLogger,
-									metrics: noopMetrics,
-								});
-								if (epoch !== _jobsEpoch) {
-									autoWrapHandle.stop();
-									return;
-								}
-								_autoWrapHandle = autoWrapHandle;
-							} catch (err: unknown) {
-								log.error(
-									{
-										errorCode: "auto_wrap_boot_failed",
-										err: err instanceof Error ? err.message : String(err),
-									},
-									"auto-wrap job boot failed — continuing without auto-wrap",
-								);
-							}
-						}
-					} catch (err: unknown) {
-						log.error(
-							{
-								event: EVENT_NAMES.POLY_MIRROR_POLL_BOOT_FAILED,
-								errorCode: "boot_init_failed",
-								err: err instanceof Error ? err.message : String(err),
-							},
-							"order reconciler boot failed — continuing without the reconciler jobs",
-						);
-					}
-				})();
-			} else {
-				log.info(
-					{
-						event: EVENT_NAMES.POLY_MIRROR_POLL_SKIPPED,
-						has_executor_factory: false,
-					},
-					"order reconciler not started (PRIVY_USER_WALLETS_* or POLY_WALLET_AEAD_* missing)",
-				);
-			}
-
-			// task.5005 — live-forward trader observation. Independent of copy-trade
-			// execution credentials: it observes public wallet activity for RN1,
-			// swisstony, and Cogni wallets so research query windows have stored facts.
-			void (async () => {
-				try {
-					// bug.5297 — non-prod lanes' DBs live on the PROD VM by custody
-					// (bug.5206), so their observation writes consume production IO for
-					// zero user value. This lever lets the operator stop that per lane
-					// without a code change; prod keeps its default of ON.
-					// ACCOUNT_FACTS_NEVER_GATED (bug.5083): the switch cuts RESEARCH observation only. With it off, the
-					// same job still observes this node's own tenant wallets, so their wallet card renders on every lane.
-					const observationScope = env.POLY_TRADER_OBSERVATION_WRITER_ENABLED
-						? ("all" as const)
-						: ("tenant_only" as const);
-					if (observationScope === "tenant_only") {
-						log.info(
-							{
-								event: "poly.trader.observe",
-								phase: "tenant_only",
-								reason: "POLY_TRADER_OBSERVATION_WRITER_ENABLED=false",
-							},
-							"trader observation in tenant-only scope: research wallets skipped on this lane",
-						);
-					}
-					const { startTraderObservationJob } = await import(
-						"@/bootstrap/jobs/trader-observation.job"
-					);
-					const { PolymarketDataApiClient, PolymarketUserPnlClient } =
-						await import("@cogni/poly-market-provider/adapters/polymarket");
-					const { noopMetrics: noopMetricsForObservation } = await import(
-						"@cogni/poly-market-provider"
-					);
-					const observerLogger =
-						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-					// OBSERVE_WHAT_THE_EXECUTOR_SIGNS_FROM — the wallet port is the single
-					// resolver of a tenant's trading address, so the observer enrolls
-					// exactly the wallets the executor signs from.
-					const observationWalletPort = getPolyTraderWalletAdapter(log);
-					const { persistWalletBalanceFact, refreshWalletBalanceFacts } =
-						await import(
-							"@/features/wallet-analysis/server/wallet-balance-snapshot-service"
-						);
-					const traderObservationStop = asCaller(
-						"trader-observation-job",
-						startTraderObservationJob,
-					)({
-						withSelectorConnection: createSelectorConnectionScope(
-							serviceDb.$client,
-						),
-						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
-							Record<string, unknown>
-						>,
-						client: new PolymarketDataApiClient(),
-						userPnlClient: new PolymarketUserPnlClient(),
-						listActiveTradingAddresses: () =>
-							observationWalletPort.listActiveTradingAddresses(),
-						refreshBalanceFacts: async () => {
-							const wallets =
-								await observationWalletPort.listActiveTradingWallets();
-							await refreshWalletBalanceFacts({
-								wallets,
-								read: (billingAccountId) =>
-									observationWalletPort.getBalances(billingAccountId),
-								persist: (fact) => persistWalletBalanceFact(serviceDb, fact),
-								concurrency: 3,
-							});
-						},
-						scope: observationScope,
-						logger: observerLogger,
-						metrics: noopMetricsForObservation,
-					});
-					// task.5016 — leadership was lost while this boot was in flight.
-					if (epoch !== _jobsEpoch) {
-						traderObservationStop();
-						return;
-					}
-					_traderObservationStop = traderObservationStop;
-				} catch (err: unknown) {
-					log.error(
-						{
-							event: "poly.trader.observe",
-							phase: "boot_failed",
-							err: err instanceof Error ? err.message : String(err),
-						},
-						"trader observation job boot failed — continuing without observed trader read model",
-					);
-				}
-			})();
-
-			// migration 0083 — paper-account fact projection. Deliberately NOT inside the
-			// trader-observation IIFE above, and deliberately NOT gated on
-			// POLY_TRADER_OBSERVATION_WRITER_ENABLED. That lever throttles DATA-API
-			// observation (paginated /activity + /positions for every target and tenant
-			// wallet, plus per-token snapshot rows, every 30s) on non-prod lanes whose DBs
-			// live on the prod VM by custody (bug.5297/bug.5206). This job shares none of
-			// that shape: a local SQL projection over this node's OWN
-			// poly_copy_trade_fills, scoped to the paper accounts that exist, plus one CLOB
-			// midpoint per open position. Its gate is the DATA — no active paper account
-			// means one indexed SELECT and an `idle_no_paper_accounts` log. Gating it on
-			// the observation flag left a paper tenant's dashboard structurally
-			// unrenderable on exactly the lanes paper trading runs on.
-			if (!env.POLY_PAPER_PROJECTION_ENABLED) {
-				log.info(
-					{
-						event: "poly.paper.project",
-						phase: "writer_disabled",
-						reason: "POLY_PAPER_PROJECTION_ENABLED=false",
-					},
-					"paper projection job disabled (POLY_PAPER_PROJECTION_ENABLED=false)",
-				);
-			} else {
-				void (async () => {
-					try {
-						const { startPaperProjectionJob } = await import(
-							"@/bootstrap/jobs/paper-projection.job"
-						);
-						const { PolymarketClobPublicClient: PaperClobPublicClient } =
-							await import("@cogni/poly-market-provider/adapters/polymarket");
-						const paperLogger =
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-						const paperClobClient = new PaperClobPublicClient();
-						const paperProjectionStop = asCaller(
-							"paper-projection-job",
-							startPaperProjectionJob,
-						)({
-							db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
-								Record<string, unknown>
-							>,
-							// Open positions mark at the live midpoint, then a real last trade if
-							// the book is temporarily absent. Settled positions use the CLOB's
-							// unique winner fact (1/0). Unknown remains null — the client's
-							// documented synthetic no-trades default is rejected.
-							readPaperMidPrice: (tokenId, signal, conditionId) =>
-								conditionId === undefined
-									? paperClobClient.getMidpoint(tokenId, signal)
-									: paperClobClient.getMarkPrice(conditionId, tokenId, signal),
-							logger: paperLogger,
-						});
-						// task.5016 — leadership was lost while this boot was in flight.
-						if (epoch !== _jobsEpoch) {
-							paperProjectionStop();
-							return;
-						}
-						_paperProjectionStop = paperProjectionStop;
-					} catch (err: unknown) {
-						log.error(
-							{
-								event: "poly.paper.project",
-								phase: "boot_failed",
-								err: err instanceof Error ? err.message : String(err),
-							},
-							"paper projection job boot failed — continuing without paper facts",
-						);
-					}
-				})();
-			}
-
-			// task.5016 — sibling condition-iterating writer. Polls Polymarket CLOB
-			// `/markets/{conditionId}` for resolution outcomes and upserts into
-			// `poly_market_outcomes` so CP4 (snapshot/distributions) and CP6
-			// (trader-comparison resolution swap) can read from the DB.
-			void (async () => {
-				try {
-					const { startMarketOutcomeJob } = await import(
-						"@/bootstrap/jobs/market-outcome.job"
-					);
-					const { PolymarketClobPublicClient } = await import(
-						"@cogni/poly-market-provider/adapters/polymarket"
-					);
-					const { noopMetrics: noopMetricsForOutcomes } = await import(
-						"@cogni/poly-market-provider"
-					);
-					const outcomeLogger =
-						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-					// bug.5086 — reset 50-50 rows an earlier CLOB writer froze as `loser`:
-					// one pass now (awaited, <=60s, before the corrected writer's first
-					// tick) and a follow-up ~11 min after takeover, once the old leader's
-					// in-flight writer is gone. Never throws; the job always starts.
-					const { startMarketOutcomeRepairJob } = await import(
-						"@/bootstrap/jobs/market-outcome-repair.job"
-					);
-					const repairStop = await asCaller(
-						"market-outcome-repair-job",
-						startMarketOutcomeRepairJob,
-					)({
-						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
-							Record<string, unknown>
-						>,
-						logger: outcomeLogger,
-						isCurrent: () => epoch === _jobsEpoch,
-					});
-					// task.5016 — leadership was lost during the repair.
-					if (epoch !== _jobsEpoch) {
-						repairStop();
-						return;
-					}
-					const marketOutcomeStop = asCaller(
-						"market-outcome-job",
-						startMarketOutcomeJob,
-					)({
-						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
-							Record<string, unknown>
-						>,
-						clobClient: new PolymarketClobPublicClient(),
-						logger: outcomeLogger,
-						metrics: noopMetricsForOutcomes,
-					});
-					// task.5016 — leadership was lost while this boot was in flight.
-					if (epoch !== _jobsEpoch) {
-						repairStop();
-						marketOutcomeStop();
-						return;
-					}
-					_marketOutcomeStop = () => {
-						repairStop();
-						marketOutcomeStop();
-					};
-				} catch (err: unknown) {
-					log.error(
-						{
-							event: "poly.market-outcome.boot_failed",
-							phase: "boot_failed",
-							err: err instanceof Error ? err.message : String(err),
-						},
-						"market outcome job boot failed — continuing without condition-iterating writer",
-					);
-				}
-			})();
-
-			// task.5018 (CP7) — per-asset price-history mirror. Sibling of the
-			// trader-observation tick. Polls CLOB `/prices-history` for every asset that
-			// appears in `poly_trader_current_positions WHERE active=true` UNION recent
-			// fills, two fidelities per asset, every 5 minutes. Closes the
-			// PAGE_LOAD_DB_ONLY_EXCEPT_PRICE_HISTORY carve-out from CP5.
-			// bug.5172 — price-history writer is gated OFF by default. It ran ungated on
-			// every env and OOM-crashlooped prod + preview (full `interval=max` refetch
-			// per asset every 5 min). Only boot it where explicitly enabled.
-			if (!env.POLY_PRICE_HISTORY_WRITER_ENABLED) {
-				log.info(
-					{ event: "poly.market-price-history.disabled" },
-					"price-history writer disabled (POLY_PRICE_HISTORY_WRITER_ENABLED!=true) — page-load reads serve existing rows",
-				);
-			} else
-				void (async () => {
-					try {
-						const { startPriceHistoryJob } = await import(
-							"@/bootstrap/jobs/price-history.job"
-						);
-						const { PolymarketClobPublicClient } = await import(
-							"@cogni/poly-market-provider/adapters/polymarket"
-						);
-						const { noopMetrics: noopMetricsForPriceHistory } = await import(
-							"@cogni/poly-market-provider"
-						);
-						const priceHistoryLogger =
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-						const priceHistoryStop = asCaller(
-							"price-history-job",
-							startPriceHistoryJob,
-						)({
-							db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
-								Record<string, unknown>
-							>,
-							clobClient: new PolymarketClobPublicClient(),
-							logger: priceHistoryLogger,
-							metrics: noopMetricsForPriceHistory,
-						});
-						// task.5016 — leadership was lost while this boot was in flight.
-						if (epoch !== _jobsEpoch) {
-							priceHistoryStop();
-							return;
-						}
-						_priceHistoryStop = priceHistoryStop;
-					} catch (err: unknown) {
-						log.error(
-							{
-								event: "poly.market-price-history.error",
-								phase: "boot_failed",
-								err: err instanceof Error ? err.message : String(err),
-							},
-							"price-history job boot failed — continuing without price-history read model",
-						);
-					}
-				})();
-
-			// bug.5017 — top-wallets leaderboard mirror. The Top Wallets card
-			// (`GET /api/v1/poly/top-wallets`) reads only `poly_top_wallet_stats`
-			// (PAGE_LOAD_DB_ONLY); this every-15-min tick is the sole Polymarket
-			// caller for that data. Default ON; the gate exists as an emergency brake.
-			// task.1791071253 — preview and candidate-a skip it: their databases share the production
-			// VM (bug.5206) and the tick only re-fetches production's leaderboard (~1,600 upserts and
-			// ~2-4k Data API calls an hour per lane). Their card serves the rows already stored.
-			if (
-				!env.POLY_TOP_WALLET_STATS_WRITER_ENABLED ||
-				isNonProdLane(env.DEPLOY_ENVIRONMENT)
-			) {
-				log.info(
-					{
-						event: "poly.top-wallet-stats.disabled",
-						reason: env.POLY_TOP_WALLET_STATS_WRITER_ENABLED
-							? "non_prod_lane"
-							: "POLY_TOP_WALLET_STATS_WRITER_ENABLED=false",
-						lane: env.DEPLOY_ENVIRONMENT ?? "local",
-					},
-					"top-wallet-stats writer disabled — page-load reads serve existing rows",
-				);
-			} else
-				void (async () => {
-					try {
-						const { startTopWalletStatsJob } = await import(
-							"@/bootstrap/jobs/top-wallet-stats.job"
-						);
-						const { PolymarketDataApiClient: TopWalletsDataApiClient } =
-							await import("@cogni/poly-market-provider/adapters/polymarket");
-						const { noopMetrics: noopMetricsForTopWallets } = await import(
-							"@cogni/poly-market-provider"
-						);
-						const topWalletsLogger =
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-						const topWalletStatsStop = asCaller(
-							"top-wallet-stats-job",
-							startTopWalletStatsJob,
-						)({
-							db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
-								Record<string, unknown>
-							>,
-							dataApiClient: new TopWalletsDataApiClient(),
-							logger: topWalletsLogger,
-							metrics: noopMetricsForTopWallets,
-						});
-						// task.5016 — leadership was lost while this boot was in flight.
-						if (epoch !== _jobsEpoch) {
-							topWalletStatsStop();
-							return;
-						}
-						_topWalletStatsStop = topWalletStatsStop;
-					} catch (err: unknown) {
-						log.error(
-							{
-								event: "poly.top-wallet-stats.boot_failed",
-								phase: "boot_failed",
-								err: err instanceof Error ? err.message : String(err),
-							},
-							"top-wallet-stats job boot failed — continuing without leaderboard read model",
-						);
-					}
-				})();
-
-			// story.5031 (S2) — hourly market-delta writer. Walks both wallets' whole public Data API
-			// v2 books of every active live copy pair and saves one row per finished market. Runs only
-			// on the lanes in MARKET_DELTA_WRITER_LANES (plain config in code, not a secret);
-			// independent of the observation switch. Leader only (this seam), service pool only, no
-			// HTTP call under a connection.
-			if (!isMarketDeltaWriterLane(env.DEPLOY_ENVIRONMENT)) {
-				log.info(
-					{
-						event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
-						phase: "skipped",
-						reason: "lane_disabled",
-						lane: env.DEPLOY_ENVIRONMENT ?? "local",
-					},
-					"market-delta writer skipped — lane_disabled",
-				);
-			} else
-				void (async () => {
-					try {
-						const { startMarketDeltaRefreshJob } = await import(
-							"@/bootstrap/jobs/market-delta-refresh.job"
-						);
-						const { PolymarketDataApiClient: MarketDeltaDataApiClient } =
-							await import("@cogni/poly-market-provider/adapters/polymarket");
-						const marketDeltaStop = asCaller(
-							"market-delta-refresh-job",
-							startMarketDeltaRefreshJob,
-						)({
-							db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
-								Record<string, unknown>
-							>,
-							dataApiClient: new MarketDeltaDataApiClient(),
-							logger:
-								log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-							// bug.5137: refresh the pairs the registered market-delta KPIs read, whether
-							// or not they copy now. One definitions-only Doltgres read per hourly tick
-							// (no metric view, observation or history read); assigned later, read at tick time.
-							declaredPairs: async () => {
-								const { createMarketDeltaDeclaredPairsReader } = await import(
-									"@/bootstrap/capabilities/market-delta-calculator"
-								);
-								return createMarketDeltaDeclaredPairsReader(metricSpecSql)();
-							},
-						});
-						// task.5016 — leadership was lost while this boot was in flight.
-						if (epoch !== _jobsEpoch) {
-							marketDeltaStop();
-							return;
-						}
-						_marketDeltaRefreshStop = marketDeltaStop;
-					} catch (err: unknown) {
-						log.error(
-							{
-								event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
-								phase: "boot_failed",
-								err: err instanceof Error ? err.message : String(err),
-							},
-							"market-delta job boot failed — continuing without refreshed market-delta rows",
-						);
-					}
-				})();
-
-			// task.1791071063 — late-settle trading runtime. Leader only. Runs ONLY on a
-			// lane with an in-code assignment (LATE_SETTLE_LANE_ASSIGNMENTS); every other
-			// lane logs 0 assignments and reads nothing. Places post-only maker bids
-			// through the tenant executor (authorizeIntent → venue), ledger first.
-			void (async () => {
-				const current = () => epoch === _jobsEpoch;
-				const skip = (reason: string) =>
-					log.info(
-						{
-							event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
-							phase: "skipped",
-							reason,
-							assignments: 0,
-							lane: env.DEPLOY_ENVIRONMENT ?? "local",
-						},
-						`late-settle not started — ${reason}`,
-					);
-				try {
-					const job = await import("@/bootstrap/jobs/late-settle.job");
-					if (!current()) return;
-					const resolved = job.resolveLateSettleLane(env.DEPLOY_ENVIRONMENT);
-					if (!resolved.ok) return skip(resolved.reason);
-					const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
-					if (!revision) return skip("implementation_revision_missing");
-					const { billingAccounts } = await import("@cogni/db-schema");
-					const { eq } = await import("drizzle-orm");
-					const [owner] = await serviceDb
-						.select({ ownerUserId: billingAccounts.ownerUserId })
-						.from(billingAccounts)
-						.where(eq(billingAccounts.id, resolved.billingAccountId))
-						.limit(1);
-					if (!current()) return;
-					if (!owner?.ownerUserId) return skip("assignment_account_missing");
-					const { PolymarketSportsResultsClient, PolymarketDataApiClient } =
-						await import("@cogni/poly-market-provider/adapters/polymarket");
-					const lateSettleDataApi = new PolymarketDataApiClient();
-					const tenant = {
-						billing_account_id: resolved.billingAccountId,
-						created_by_user_id: owner.ownerUserId,
-					};
-					const tenantLedger = orderLedger.forTenant(tenant);
-					const stopLateSettle = asCaller(
-						"late-settle-job",
-						job.startLateSettleJob,
-					)({
-						assignment: {
-							assignmentId: `late-settle:${resolved.lane}:${resolved.billingAccountId}:v0`,
-							billingAccountId: resolved.billingAccountId,
-							createdByUserId: owner.ownerUserId,
-							config: resolved.config,
-						},
-						client: new PolymarketSportsResultsClient(),
-						ledger: {
-							listRows: (targetId, limit) =>
-								orderLedger.listRecent({
-									billing_account_id: resolved.billingAccountId,
-									target_id: targetId,
-									limit,
-								}),
-							claimPending: (input) => tenantLedger.claimPending(input),
-							markOrderId: (params) => orderLedger.markOrderId(params),
-							markError: (params) => orderLedger.markError(params),
-							markCanceled: ({ client_order_id, reason }) =>
-								orderLedger.markCanceled({
-									client_order_id,
-									reason:
-										reason === "venue_closed"
-											? "late_settle_venue_closed"
-											: "late_settle_ineligible",
-								}),
-							recordDecision: (input) => tenantLedger.recordDecision(input),
-						},
-						venueFor: async (mode) => {
-							const executor =
-								await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
-									resolved.billingAccountId,
-									mode,
-								);
-							return {
-								placeBuy: (intent) => executor.placeIntent(intent),
-								cancelOrder: (orderId) => executor.cancelOrder(orderId),
-								getOrder: (orderId) => executor.getOrder(orderId),
-								listOpenOrders: () => executor.listOpenOrders(),
-							};
-						},
-						// bug.5129: pre-warm a live game's token metadata on the account's venue.
-						warmMarket: async (tokenId) => {
-							const venue = await executionVenueResolver(
-								resolved.billingAccountId,
-							);
-							const executor =
-								await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
-									resolved.billingAccountId,
-									venue,
-								);
-							await executor.warmMarket?.(tokenId);
-						},
-						// Our fills on a token at a price since the post: Data API v2
-						// /v2/trades for the account's funder (maker fills included).
-						fills: async ({ mode, tokenId, price, sinceMs }) => {
-							const executor =
-								await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
-									resolved.billingAccountId,
-									mode,
-								);
-							const trades = await lateSettleDataApi.listUserTrades(
-								executor.funderAddress,
-								{
-									takerOnly: false,
-									sinceTs: Math.floor(sinceMs / 1000),
-									limit: 200,
-									maxPages: 3,
-								},
-							);
-							// 3 pages x 200 rows: a full read may have missed older trades.
-							const capped = trades.length >= 600;
-							let shares = 0;
-							let usdc = 0;
-							for (const t of trades) {
-								if (
-									t.asset === tokenId &&
-									t.side === "BUY" &&
-									Math.abs(t.price - price) < 1e-9
-								) {
-									shares += t.size;
-									usdc += t.size * t.price;
-								}
-							}
-							return { shares, usdc, capped };
-						},
-						logger:
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-						implementationRevision: revision,
-					});
-					// task.5016 — leadership was lost while this boot was in flight.
-					if (!current()) {
-						await stopLateSettle();
-						return;
-					}
-					_lateSettleStop = stopLateSettle;
-					// bug.5129: build the account's executor (Privy resolve, SDK client)
-					// at boot so the first post after a final does not pay for it.
-					void executionVenueResolver(resolved.billingAccountId)
-						.then((venue) =>
-							polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
-								resolved.billingAccountId,
-								venue,
-							),
-						)
-						.catch(() => undefined);
-				} catch (err: unknown) {
-					log.error(
-						{
-							event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
-							phase: "boot_failed",
-							err: err instanceof Error ? err.message : String(err),
-						},
-						"late-settle boot failed — continuing without it",
-					);
-				}
-			})();
-
-			// task.1791071028 — expire unreferenced Position-gap lineage after 48 hours
-			// (bug.5540: the input-snapshot table was 89.5 GB of a 105 GB database). DB
-			// only, service pool. Mode is code, not an env switch: candidate-a/preview
-			// delete; production runs dry_run until a human approves the logged numbers.
-			void (async () => {
-				try {
-					const { startPositionGapLineageRetentionJob } = await import(
-						"@/bootstrap/jobs/position-gap-lineage-retention.job"
-					);
-					const { retentionModeFor } = await import(
-						"@/features/lineage-retention"
-					);
-					const lineageRetentionStop = asCaller(
-						"position-gap-lineage-retention-job",
-						startPositionGapLineageRetentionJob,
-					)({
-						db: serviceDb,
-						logger:
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-						mode: retentionModeFor(env.DEPLOY_ENVIRONMENT),
-					});
-					// task.5016 — leadership was lost while this boot was in flight.
-					if (epoch !== _jobsEpoch) {
-						lineageRetentionStop();
-						return;
-					}
-					_positionGapLineageRetentionStop = lineageRetentionStop;
-				} catch (err: unknown) {
-					log.error(
-						{
-							event: EVENT_NAMES.POLY_DB_RETENTION_BOOT_FAILED,
-							phase: "boot_failed",
-							err: err instanceof Error ? err.message : String(err),
-						},
-						"position-gap lineage retention boot failed — unreferenced lineage is not expiring",
-					);
-				}
-			})();
-
-			// fix/research-route-caching — one-shot boot prewarm of the SWR-cached
-			// research aggregates (snapshot/benchmark for the two primary research
-			// wallets, target-overlap, trader-comparison). Serialized pLimit(1); no
-			// recurring loop. Runs through this jobs seam so only the task.5016 job
-			// leader prewarms (the coalesce cache is per-replica — prod is
-			// single-replica today, so leader == the serving pod).
-			if (!env.POLY_RESEARCH_PREWARM_ENABLED) {
-				const reason =
-					env.POLY_RESEARCH_PREWARM_DISABLED_REASON ?? "non_prod_default";
-				const msg =
-					reason === "env_disabled"
-						? "research prewarm disabled (POLY_RESEARCH_PREWARM_ENABLED=false) — first research views pay the cold aggregate"
-						: "research prewarm disabled by default outside production (set POLY_RESEARCH_PREWARM_ENABLED=true to enable) — first research views pay the cold aggregate";
-				log.info({ event: "poly.research-prewarm.disabled", reason }, msg);
-			} else
-				void (async () => {
-					try {
-						const { startResearchPrewarm } = await import(
-							"@/bootstrap/jobs/research-prewarm.job"
-						);
-						const prewarmLogger =
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-						const researchPrewarmStop = asCaller(
-							"research-prewarm",
-							startResearchPrewarm,
-						)({
-							db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
-								Record<string, unknown>
-							>,
-							logger: prewarmLogger,
-						});
-						// task.5016 — leadership was lost while this boot was in flight.
-						if (epoch !== _jobsEpoch) {
-							researchPrewarmStop();
-							return;
-						}
-						_researchPrewarmStop = researchPrewarmStop;
-					} catch (err: unknown) {
-						log.error(
-							{
-								event: "poly.research-prewarm.boot_failed",
-								phase: "boot_failed",
-								err: err instanceof Error ? err.message : String(err),
-							},
-							"research prewarm boot failed — first research views pay the cold aggregate",
-						);
-					}
-				})();
-
-			// task.research-rollup-read-models — boot walker draining historical
-			// `poly_trader_fills` into `poly_trader_fill_rollups_daily`, with a
-			// bounded exponential-backoff retry on a failed run (boot-window failures
-			// like bug.5293/bug.5314 no longer forfeit the backfill until next deploy).
-			// Resumable at the per-wallet watermark; a caught-up run is one bounded
-			// probe per wallet. Steady-state freshness is owned by the observation
-			// tick's per-wallet accumulate (ROLLUPS_FOLLOW_FILLS), so this job only
-			// matters for the initial drain and after long tick outages. DB-only.
-			if (!env.POLY_FILL_ROLLUP_BACKFILL_ENABLED) {
-				log.info(
-					{ event: "poly.fill_rollup.backfill_disabled" },
-					"fill-rollup backfill disabled (POLY_FILL_ROLLUP_BACKFILL_ENABLED=false) — rollup readers serve the live tail for unrolled history",
-				);
-			} else
-				void (async () => {
-					try {
-						const { startFillRollupBackfill } = await import(
-							"@/bootstrap/jobs/fill-rollup-backfill.job"
-						);
-						const backfillLogger =
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-						const fillRollupBackfillStop = asCaller(
-							"fill-rollup-backfill",
-							startFillRollupBackfill,
-						)({
-							db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
-								Record<string, unknown>
-							>,
-							logger: backfillLogger,
-							// fix/backfill-retry-backoff — re-checked before every retry
-							// attempt: env gate still on AND this pod still holds the
-							// task.5016 jobs epoch (the elector may have demoted us during
-							// the backoff window; stopJobs() also aborts the loop directly).
-							shouldRetry: () =>
-								env.POLY_FILL_ROLLUP_BACKFILL_ENABLED && epoch === _jobsEpoch,
-						});
-						// task.5016 — leadership was lost while this boot was in flight.
-						if (epoch !== _jobsEpoch) {
-							fillRollupBackfillStop();
-							return;
-						}
-						_fillRollupBackfillStop = fillRollupBackfillStop;
-					} catch (err: unknown) {
-						log.error(
-							{
-								event: "poly.fill_rollup.backfill_boot_failed",
-								err: err instanceof Error ? err.message : String(err),
-							},
-							"fill-rollup backfill boot failed — resumable on next boot; readers serve the live tail",
-						);
-					}
-				})();
-
-			// task.1791071044 — Stage A service-role backfill for pnl_condition_digest.
-			void (async () => {
-				try {
-					const { startPnlDigestBackfill } = await import(
-						"@/bootstrap/jobs/pnl-condition-digest-backfill.job"
-					);
-					const pnlDigestStop = asCaller(
-						"pnl-digest-backfill",
-						startPnlDigestBackfill,
-					)({
-						db: serviceDb as unknown as import("@/features/wallet-analysis/server/pnl-condition-digest-backfill").PnlDigestBackfillDb,
-						logger:
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-						shouldRetry: () => epoch === _jobsEpoch,
-					});
-					if (epoch !== _jobsEpoch) {
-						pnlDigestStop();
-						return;
-					}
-					_pnlDigestBackfillStop = pnlDigestStop;
-				} catch (err: unknown) {
-					log.error(
-						{
-							event: "poly.pnl_digest.backfill_failed",
-							err: err instanceof Error ? err.message : String(err),
-						},
-						"pnl_condition_digest backfill boot failed — resumable on next leader boot",
-					);
-				}
-			})();
-
-			// bug.5162 — leader-only self-healing live fill fee provenance reconciler.
-			void (async () => {
-				try {
-					const { startFillFeeProvenanceReconciler } = await import(
-						"@/bootstrap/jobs/fill-fee-provenance-reconciler.job"
-					);
-					const provenanceStop = asCaller(
-						"fill-fee-provenance-reconciler",
-						startFillFeeProvenanceReconciler,
-					)({
 						ledger: orderLedger,
+						getOrderForTenant: async (billingAccountId, orderId, mode) => {
+							const executor =
+								await executorFactory.getPolyTradeExecutorForVenue(
+									billingAccountId,
+									mode,
+								);
+							return executor.getOrder(orderId);
+						},
+						// bug.5135: a not_found order on a closed market is resolved from
+						// the CLOB's market state plus the order's authenticated trades.
+						readMarketClosed: async (conditionId) => {
+							const read =
+								await reconcilerClobPublic.getConditionMetadata(conditionId);
+							return read.ok
+								? read.value.closed || !read.value.acceptingOrders
+								: null;
+						},
+						getOrderTradesForTenant: async (
+							billingAccountId,
+							orderId,
+							query,
+						) => {
+							const executor =
+								await executorFactory.getPolyTradeExecutorForVenue(
+									billingAccountId,
+									"live",
+								);
+							if (!executor.getOrderFillsFromTrades)
+								throw new Error("order_trades_unavailable");
+							return executor.getOrderFillsFromTrades(orderId, query);
+						},
 						getOrdersTradesForTenant: async (
 							billingAccountId,
 							orderIds,
 							query,
 						) => {
 							const executor =
-								await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								await executorFactory.getPolyTradeExecutorForVenue(
 									billingAccountId,
 									"live",
 								);
-							if (!executor.getOrdersFillsFromTrades) {
+							if (!executor.getOrdersFillsFromTrades)
 								throw new Error("order_trades_unavailable");
-							}
 							return executor.getOrdersFillsFromTrades(orderIds, query);
 						},
-						getOrderFillsFromTradesForTenant: async (
-							billingAccountId,
-							orderId,
-							query,
-						) => {
-							const executor =
-								await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
-									billingAccountId,
-									"live",
-								);
-							if (!executor.getOrderFillsFromTrades) {
-								throw new Error("order_trades_unavailable");
-							}
-							return executor.getOrderFillsFromTrades(orderId, query);
-						},
-						getOrderForTenant: async (billingAccountId, orderId) => {
-							const executor =
-								await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
-									billingAccountId,
-									"live",
-								);
-							return executor.getOrder(orderId);
-						},
-						logger:
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-						shouldContinue: () => epoch === _jobsEpoch,
+						logger: mirrorLogger,
+						metrics: noopMetrics,
+						notFoundGraceMs: env.POLY_CLOB_NOT_FOUND_GRACE_MS,
 					});
+					// task.5016 — leadership was lost while this boot was in flight.
 					if (epoch !== _jobsEpoch) {
-						provenanceStop();
+						reconcilerHandle.stop();
 						return;
 					}
-					_feeProvenanceReconcilerStop = provenanceStop;
+					_reconcilerHandle = reconcilerHandle;
+
+					// task.5001 — TTL sweep for resting orders (bug.5138 / task.1791071095).
+					try {
+						const { startRestingSweep } = await import(
+							"@/bootstrap/jobs/poly-mirror-resting-sweep.job"
+						);
+							const restingSweepStop = asCaller(
+								"resting-sweep",
+								startRestingSweep,
+							)({
+							ledger: orderLedger,
+							cancelOrderFor: async (billing_account_id, mode) => {
+									const exec =
+										await executorFactory.getPolyTradeExecutorForVenue(
+									billing_account_id,
+									mode,
+								);
+								return exec.cancelOrder.bind(exec);
+							},
+							getOrderFor: async (billing_account_id, mode) => {
+									const exec =
+										await executorFactory.getPolyTradeExecutorForVenue(
+									billing_account_id,
+									mode,
+								);
+								return exec.getOrder.bind(exec);
+							},
+							logger: mirrorLogger,
+							metrics: noopMetrics,
+						});
+						if (epoch !== _jobsEpoch) {
+							restingSweepStop();
+							return;
+						}
+						try {
+							_restingSweepStop?.();
+						} catch {
+							// Best-effort.
+						}
+						_restingSweepStop = restingSweepStop;
+					} catch (err: unknown) {
+						log.error(
+							{
+								event: EVENT_NAMES.POLY_MIRROR_POLL_BOOT_FAILED,
+								errorCode: "resting_sweep_boot_failed",
+								err: err instanceof Error ? err.message : String(err),
+							},
+							"mirror resting-sweep boot failed — continuing without TTL cleanup",
+						);
+					}
+
+					// task.0429 — auto-wrap consent loop (POLYGON_RPC_URL gated).
+					if (!env.POLYGON_RPC_URL) {
+						log.info(
+							{ reason: "polygon_rpc_unconfigured" },
+							"auto-wrap job not started (POLYGON_RPC_URL missing)",
+						);
+					} else {
+						try {
+							const { polyWalletConnections } = await import(
+								"@cogni/poly-db-schema"
+							);
+							const { and, eq, isNotNull, isNull } = await import(
+								"drizzle-orm"
+							);
+								const autoWrapHandle = asCaller(
+									"auto-wrap",
+									startAutoWrap,
+								)({
+								walletPort: getPolyTraderWalletAdapter(log),
+								listEligible: async (limit) => {
+									const rows = await serviceDb
+										.select({
+												billingAccountId:
+													polyWalletConnections.billingAccountId,
+										})
+										.from(polyWalletConnections)
+										.where(
+											and(
+												eq(polyWalletConnections.kind, "privy_live"),
+												isNull(polyWalletConnections.revokedAt),
+												isNull(polyWalletConnections.autoWrapRevokedAt),
+												isNotNull(polyWalletConnections.autoWrapConsentAt),
+											),
+										)
+										.limit(limit);
+									return rows.map((r) => ({
+										billingAccountId: r.billingAccountId,
+									}));
+								},
+								logger: mirrorLogger,
+								metrics: noopMetrics,
+							});
+							if (epoch !== _jobsEpoch) {
+								autoWrapHandle.stop();
+								return;
+							}
+							_autoWrapHandle = autoWrapHandle;
+						} catch (err: unknown) {
+							log.error(
+								{
+									errorCode: "auto_wrap_boot_failed",
+									err: err instanceof Error ? err.message : String(err),
+								},
+								"auto-wrap job boot failed — continuing without auto-wrap",
+							);
+						}
+					}
 				} catch (err: unknown) {
-					const { err_class, err_code } = safeErrorDimensions(err);
 					log.error(
 						{
-							event: EVENT_NAMES.POLY_FEE_PROVENANCE_RECONCILE_ERROR,
-							errorCode: "fee_provenance_reconciler_boot_failed",
-							err_class,
-							err_code,
+							event: EVENT_NAMES.POLY_MIRROR_POLL_BOOT_FAILED,
+							errorCode: "boot_init_failed",
+							err: err instanceof Error ? err.message : String(err),
 						},
-						"fee provenance reconciler boot failed",
+							"order reconciler boot failed — continuing without the reconciler jobs",
+					);
+				}
+			})();
+		} else {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_MIRROR_POLL_SKIPPED,
+					has_executor_factory: false,
+				},
+					"order reconciler not started (PRIVY_USER_WALLETS_* or POLY_WALLET_AEAD_* missing)",
+			);
+		}
+
+		// task.5005 — live-forward trader observation. Independent of copy-trade
+		// execution credentials: it observes public wallet activity for RN1,
+		// swisstony, and Cogni wallets so research query windows have stored facts.
+		void (async () => {
+			try {
+				// bug.5297 — non-prod lanes' DBs live on the PROD VM by custody
+				// (bug.5206), so their observation writes consume production IO for
+				// zero user value. This lever lets the operator stop that per lane
+				// without a code change; prod keeps its default of ON.
+				// ACCOUNT_FACTS_NEVER_GATED (bug.5083): the switch cuts RESEARCH observation only. With it off, the
+				// same job still observes this node's own tenant wallets, so their wallet card renders on every lane.
+				const observationScope = env.POLY_TRADER_OBSERVATION_WRITER_ENABLED
+					? ("all" as const)
+					: ("tenant_only" as const);
+				if (observationScope === "tenant_only") {
+					log.info(
+						{
+							event: "poly.trader.observe",
+							phase: "tenant_only",
+							reason: "POLY_TRADER_OBSERVATION_WRITER_ENABLED=false",
+						},
+						"trader observation in tenant-only scope: research wallets skipped on this lane",
+					);
+				}
+				const { startTraderObservationJob } = await import(
+					"@/bootstrap/jobs/trader-observation.job"
+				);
+				const { PolymarketDataApiClient, PolymarketUserPnlClient } =
+					await import("@cogni/poly-market-provider/adapters/polymarket");
+				const { noopMetrics: noopMetricsForObservation } = await import(
+					"@cogni/poly-market-provider"
+				);
+				const observerLogger =
+					log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+				// OBSERVE_WHAT_THE_EXECUTOR_SIGNS_FROM — the wallet port is the single
+				// resolver of a tenant's trading address, so the observer enrolls
+				// exactly the wallets the executor signs from.
+				const observationWalletPort = getPolyTraderWalletAdapter(log);
+				const { persistWalletBalanceFact, refreshWalletBalanceFacts } =
+					await import(
+						"@/features/wallet-analysis/server/wallet-balance-snapshot-service"
+					);
+					const traderObservationStop = asCaller(
+						"trader-observation-job",
+						startTraderObservationJob,
+					)({
+					withSelectorConnection: createSelectorConnectionScope(
+						serviceDb.$client,
+					),
+					db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+						Record<string, unknown>
+					>,
+					client: new PolymarketDataApiClient(),
+					userPnlClient: new PolymarketUserPnlClient(),
+					listActiveTradingAddresses: () =>
+						observationWalletPort.listActiveTradingAddresses(),
+					refreshBalanceFacts: async () => {
+						const wallets =
+							await observationWalletPort.listActiveTradingWallets();
+						await refreshWalletBalanceFacts({
+							wallets,
+							read: (billingAccountId) =>
+								observationWalletPort.getBalances(billingAccountId),
+							persist: (fact) => persistWalletBalanceFact(serviceDb, fact),
+							concurrency: 3,
+						});
+					},
+					scope: observationScope,
+					logger: observerLogger,
+					metrics: noopMetricsForObservation,
+				});
+				// task.5016 — leadership was lost while this boot was in flight.
+				if (epoch !== _jobsEpoch) {
+					traderObservationStop();
+					return;
+				}
+				_traderObservationStop = traderObservationStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: "poly.trader.observe",
+						phase: "boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"trader observation job boot failed — continuing without observed trader read model",
+				);
+			}
+		})();
+
+		// migration 0083 — paper-account fact projection. Deliberately NOT inside the
+		// trader-observation IIFE above, and deliberately NOT gated on
+		// POLY_TRADER_OBSERVATION_WRITER_ENABLED. That lever throttles DATA-API
+		// observation (paginated /activity + /positions for every target and tenant
+		// wallet, plus per-token snapshot rows, every 30s) on non-prod lanes whose DBs
+		// live on the prod VM by custody (bug.5297/bug.5206). This job shares none of
+		// that shape: a local SQL projection over this node's OWN
+		// poly_copy_trade_fills, scoped to the paper accounts that exist, plus one CLOB
+		// midpoint per open position. Its gate is the DATA — no active paper account
+		// means one indexed SELECT and an `idle_no_paper_accounts` log. Gating it on
+		// the observation flag left a paper tenant's dashboard structurally
+		// unrenderable on exactly the lanes paper trading runs on.
+		if (!env.POLY_PAPER_PROJECTION_ENABLED) {
+			log.info(
+				{
+					event: "poly.paper.project",
+					phase: "writer_disabled",
+					reason: "POLY_PAPER_PROJECTION_ENABLED=false",
+				},
+				"paper projection job disabled (POLY_PAPER_PROJECTION_ENABLED=false)",
+			);
+		} else {
+			void (async () => {
+				try {
+					const { startPaperProjectionJob } = await import(
+						"@/bootstrap/jobs/paper-projection.job"
+					);
+					const { PolymarketClobPublicClient: PaperClobPublicClient } =
+						await import("@cogni/poly-market-provider/adapters/polymarket");
+					const paperLogger =
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+					const paperClobClient = new PaperClobPublicClient();
+						const paperProjectionStop = asCaller(
+							"paper-projection-job",
+							startPaperProjectionJob,
+						)({
+						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+							Record<string, unknown>
+						>,
+						// Open positions mark at the live midpoint, then a real last trade if
+						// the book is temporarily absent. Settled positions use the CLOB's
+						// unique winner fact (1/0). Unknown remains null — the client's
+						// documented synthetic no-trades default is rejected.
+						readPaperMidPrice: (tokenId, signal, conditionId) =>
+							conditionId === undefined
+								? paperClobClient.getMidpoint(tokenId, signal)
+								: paperClobClient.getMarkPrice(conditionId, tokenId, signal),
+						logger: paperLogger,
+					});
+					// task.5016 — leadership was lost while this boot was in flight.
+					if (epoch !== _jobsEpoch) {
+						paperProjectionStop();
+						return;
+					}
+					_paperProjectionStop = paperProjectionStop;
+				} catch (err: unknown) {
+					log.error(
+						{
+							event: "poly.paper.project",
+							phase: "boot_failed",
+							err: err instanceof Error ? err.message : String(err),
+						},
+						"paper projection job boot failed — continuing without paper facts",
+					);
+				}
+			})();
+		}
+
+		// task.5016 — sibling condition-iterating writer. Polls Polymarket CLOB
+		// `/markets/{conditionId}` for resolution outcomes and upserts into
+		// `poly_market_outcomes` so CP4 (snapshot/distributions) and CP6
+		// (trader-comparison resolution swap) can read from the DB.
+		void (async () => {
+			try {
+				const { startMarketOutcomeJob } = await import(
+					"@/bootstrap/jobs/market-outcome.job"
+				);
+				const { PolymarketClobPublicClient } = await import(
+					"@cogni/poly-market-provider/adapters/polymarket"
+				);
+				const { noopMetrics: noopMetricsForOutcomes } = await import(
+					"@cogni/poly-market-provider"
+				);
+				const outcomeLogger =
+					log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+				// bug.5086 — reset 50-50 rows an earlier CLOB writer froze as `loser`:
+				// one pass now (awaited, <=60s, before the corrected writer's first
+				// tick) and a follow-up ~11 min after takeover, once the old leader's
+				// in-flight writer is gone. Never throws; the job always starts.
+				const { startMarketOutcomeRepairJob } = await import(
+					"@/bootstrap/jobs/market-outcome-repair.job"
+				);
+					const repairStop = await asCaller(
+						"market-outcome-repair-job",
+						startMarketOutcomeRepairJob,
+					)({
+					db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+						Record<string, unknown>
+					>,
+					logger: outcomeLogger,
+					isCurrent: () => epoch === _jobsEpoch,
+				});
+				// task.5016 — leadership was lost during the repair.
+				if (epoch !== _jobsEpoch) {
+					repairStop();
+					return;
+				}
+					const marketOutcomeStop = asCaller(
+						"market-outcome-job",
+						startMarketOutcomeJob,
+					)({
+					db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+						Record<string, unknown>
+					>,
+					clobClient: new PolymarketClobPublicClient(),
+					logger: outcomeLogger,
+					metrics: noopMetricsForOutcomes,
+				});
+				// task.5016 — leadership was lost while this boot was in flight.
+				if (epoch !== _jobsEpoch) {
+					repairStop();
+					marketOutcomeStop();
+					return;
+				}
+				_marketOutcomeStop = () => {
+					repairStop();
+					marketOutcomeStop();
+				};
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: "poly.market-outcome.boot_failed",
+						phase: "boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"market outcome job boot failed — continuing without condition-iterating writer",
+				);
+			}
+		})();
+
+		// task.5018 (CP7) — per-asset price-history mirror. Sibling of the
+		// trader-observation tick. Polls CLOB `/prices-history` for every asset that
+		// appears in `poly_trader_current_positions WHERE active=true` UNION recent
+		// fills, two fidelities per asset, every 5 minutes. Closes the
+		// PAGE_LOAD_DB_ONLY_EXCEPT_PRICE_HISTORY carve-out from CP5.
+		// bug.5172 — price-history writer is gated OFF by default. It ran ungated on
+		// every env and OOM-crashlooped prod + preview (full `interval=max` refetch
+		// per asset every 5 min). Only boot it where explicitly enabled.
+		if (!env.POLY_PRICE_HISTORY_WRITER_ENABLED) {
+			log.info(
+				{ event: "poly.market-price-history.disabled" },
+				"price-history writer disabled (POLY_PRICE_HISTORY_WRITER_ENABLED!=true) — page-load reads serve existing rows",
+			);
+		} else
+			void (async () => {
+				try {
+					const { startPriceHistoryJob } = await import(
+						"@/bootstrap/jobs/price-history.job"
+					);
+					const { PolymarketClobPublicClient } = await import(
+						"@cogni/poly-market-provider/adapters/polymarket"
+					);
+					const { noopMetrics: noopMetricsForPriceHistory } = await import(
+						"@cogni/poly-market-provider"
+					);
+					const priceHistoryLogger =
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+						const priceHistoryStop = asCaller(
+							"price-history-job",
+							startPriceHistoryJob,
+						)({
+						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+							Record<string, unknown>
+						>,
+						clobClient: new PolymarketClobPublicClient(),
+						logger: priceHistoryLogger,
+						metrics: noopMetricsForPriceHistory,
+					});
+					// task.5016 — leadership was lost while this boot was in flight.
+					if (epoch !== _jobsEpoch) {
+						priceHistoryStop();
+						return;
+					}
+					_priceHistoryStop = priceHistoryStop;
+				} catch (err: unknown) {
+					log.error(
+						{
+							event: "poly.market-price-history.error",
+							phase: "boot_failed",
+							err: err instanceof Error ? err.message : String(err),
+						},
+						"price-history job boot failed — continuing without price-history read model",
 					);
 				}
 			})();
 
-			// task.1791071195 — hourly read-only report of the order reconciler's
-			// unresolved-orders read: status mix, plan of the exact statement, predicate
-			// count, one code per step. Service pool, three short transactions.
+		// bug.5017 — top-wallets leaderboard mirror. The Top Wallets card
+		// (`GET /api/v1/poly/top-wallets`) reads only `poly_top_wallet_stats`
+		// (PAGE_LOAD_DB_ONLY); this every-15-min tick is the sole Polymarket
+		// caller for that data. Default ON; the gate exists as an emergency brake.
+		// task.1791071253 — preview and candidate-a skip it: their databases share the production
+		// VM (bug.5206) and the tick only re-fetches production's leaderboard (~1,600 upserts and
+		// ~2-4k Data API calls an hour per lane). Their card serves the rows already stored.
+			if (
+				!env.POLY_TOP_WALLET_STATS_WRITER_ENABLED ||
+				isNonProdLane(env.DEPLOY_ENVIRONMENT)
+			) {
+			log.info(
+				{
+					event: "poly.top-wallet-stats.disabled",
+					reason: env.POLY_TOP_WALLET_STATS_WRITER_ENABLED
+						? "non_prod_lane"
+						: "POLY_TOP_WALLET_STATS_WRITER_ENABLED=false",
+					lane: env.DEPLOY_ENVIRONMENT ?? "local",
+				},
+				"top-wallet-stats writer disabled — page-load reads serve existing rows",
+			);
+		} else
 			void (async () => {
 				try {
-					const { startFillsUnresolvedReportJob } = await import(
-						"@/bootstrap/jobs/fills-unresolved-report.job"
+					const { startTopWalletStatsJob } = await import(
+						"@/bootstrap/jobs/top-wallet-stats.job"
 					);
+					const { PolymarketDataApiClient: TopWalletsDataApiClient } =
+						await import("@cogni/poly-market-provider/adapters/polymarket");
+					const { noopMetrics: noopMetricsForTopWallets } = await import(
+						"@cogni/poly-market-provider"
+					);
+					const topWalletsLogger =
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+						const topWalletStatsStop = asCaller(
+							"top-wallet-stats-job",
+							startTopWalletStatsJob,
+						)({
+						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+							Record<string, unknown>
+						>,
+						dataApiClient: new TopWalletsDataApiClient(),
+						logger: topWalletsLogger,
+						metrics: noopMetricsForTopWallets,
+					});
+					// task.5016 — leadership was lost while this boot was in flight.
+					if (epoch !== _jobsEpoch) {
+						topWalletStatsStop();
+						return;
+					}
+					_topWalletStatsStop = topWalletStatsStop;
+				} catch (err: unknown) {
+					log.error(
+						{
+							event: "poly.top-wallet-stats.boot_failed",
+							phase: "boot_failed",
+							err: err instanceof Error ? err.message : String(err),
+						},
+						"top-wallet-stats job boot failed — continuing without leaderboard read model",
+					);
+				}
+			})();
+
+		// story.5031 (S2) — hourly market-delta writer. Walks both wallets' whole public Data API
+		// v2 books of every active live copy pair and saves one row per finished market. Runs only
+		// on the lanes in MARKET_DELTA_WRITER_LANES (plain config in code, not a secret);
+		// independent of the observation switch. Leader only (this seam), service pool only, no
+		// HTTP call under a connection.
+		if (!isMarketDeltaWriterLane(env.DEPLOY_ENVIRONMENT)) {
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+					phase: "skipped",
+					reason: "lane_disabled",
+					lane: env.DEPLOY_ENVIRONMENT ?? "local",
+				},
+				"market-delta writer skipped — lane_disabled",
+			);
+		} else
+			void (async () => {
+				try {
+					const { startMarketDeltaRefreshJob } = await import(
+						"@/bootstrap/jobs/market-delta-refresh.job"
+					);
+					const { PolymarketDataApiClient: MarketDeltaDataApiClient } =
+						await import("@cogni/poly-market-provider/adapters/polymarket");
+						const marketDeltaStop = asCaller(
+							"market-delta-refresh-job",
+							startMarketDeltaRefreshJob,
+						)({
+						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+							Record<string, unknown>
+						>,
+						dataApiClient: new MarketDeltaDataApiClient(),
+						logger:
+							log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+						// bug.5137: refresh the pairs the registered market-delta KPIs read, whether
+						// or not they copy now. One definitions-only Doltgres read per hourly tick
+						// (no metric view, observation or history read); assigned later, read at tick time.
+						declaredPairs: async () => {
+							const { createMarketDeltaDeclaredPairsReader } = await import(
+								"@/bootstrap/capabilities/market-delta-calculator"
+							);
+							return createMarketDeltaDeclaredPairsReader(metricSpecSql)();
+						},
+					});
+					// task.5016 — leadership was lost while this boot was in flight.
+					if (epoch !== _jobsEpoch) {
+						marketDeltaStop();
+						return;
+					}
+					_marketDeltaRefreshStop = marketDeltaStop;
+				} catch (err: unknown) {
+					log.error(
+						{
+							event: EVENT_NAMES.POLY_MARKET_DELTA_REFRESH,
+							phase: "boot_failed",
+							err: err instanceof Error ? err.message : String(err),
+						},
+						"market-delta job boot failed — continuing without refreshed market-delta rows",
+					);
+				}
+			})();
+
+		// task.1791071063 — late-settle trading runtime. Leader only. Runs ONLY on a
+		// lane with an in-code assignment (LATE_SETTLE_LANE_ASSIGNMENTS); every other
+		// lane logs 0 assignments and reads nothing. Places post-only maker bids
+		// through the tenant executor (authorizeIntent → venue), ledger first.
+		void (async () => {
+			const current = () => epoch === _jobsEpoch;
+			const skip = (reason: string) =>
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
+						phase: "skipped",
+						reason,
+						assignments: 0,
+						lane: env.DEPLOY_ENVIRONMENT ?? "local",
+					},
+					`late-settle not started — ${reason}`,
+				);
+			try {
+				const job = await import("@/bootstrap/jobs/late-settle.job");
+				if (!current()) return;
+				const resolved = job.resolveLateSettleLane(env.DEPLOY_ENVIRONMENT);
+				if (!resolved.ok) return skip(resolved.reason);
+				const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+				if (!revision) return skip("implementation_revision_missing");
+				const { billingAccounts } = await import("@cogni/db-schema");
+				const { eq } = await import("drizzle-orm");
+				const [owner] = await serviceDb
+					.select({ ownerUserId: billingAccounts.ownerUserId })
+					.from(billingAccounts)
+					.where(eq(billingAccounts.id, resolved.billingAccountId))
+					.limit(1);
+				if (!current()) return;
+				if (!owner?.ownerUserId) return skip("assignment_account_missing");
+				const { PolymarketSportsResultsClient, PolymarketDataApiClient } =
+					await import("@cogni/poly-market-provider/adapters/polymarket");
+				const lateSettleDataApi = new PolymarketDataApiClient();
+				const tenant = {
+					billing_account_id: resolved.billingAccountId,
+					created_by_user_id: owner.ownerUserId,
+				};
+				const tenantLedger = orderLedger.forTenant(tenant);
+					const stopLateSettle = asCaller(
+						"late-settle-job",
+						job.startLateSettleJob,
+					)({
+					assignment: {
+						assignmentId: `late-settle:${resolved.lane}:${resolved.billingAccountId}:v0`,
+						billingAccountId: resolved.billingAccountId,
+						createdByUserId: owner.ownerUserId,
+						config: resolved.config,
+					},
+					client: new PolymarketSportsResultsClient(),
+					ledger: {
+						listRows: (targetId, limit) =>
+							orderLedger.listRecent({
+								billing_account_id: resolved.billingAccountId,
+								target_id: targetId,
+								limit,
+							}),
+						claimPending: (input) => tenantLedger.claimPending(input),
+						markOrderId: (params) => orderLedger.markOrderId(params),
+						markError: (params) => orderLedger.markError(params),
+						markCanceled: ({ client_order_id, reason }) =>
+							orderLedger.markCanceled({
+								client_order_id,
+								reason:
+									reason === "venue_closed"
+										? "late_settle_venue_closed"
+										: "late_settle_ineligible",
+							}),
+						recordDecision: (input) => tenantLedger.recordDecision(input),
+					},
+					venueFor: async (mode) => {
+						const executor =
+							await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								resolved.billingAccountId,
+								mode,
+							);
+						return {
+							placeBuy: (intent) => executor.placeIntent(intent),
+							cancelOrder: (orderId) => executor.cancelOrder(orderId),
+							getOrder: (orderId) => executor.getOrder(orderId),
+							listOpenOrders: () => executor.listOpenOrders(),
+						};
+					},
+					// bug.5129: pre-warm a live game's token metadata on the account's venue.
+					warmMarket: async (tokenId) => {
+						const venue = await executionVenueResolver(
+							resolved.billingAccountId,
+						);
+						const executor =
+							await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								resolved.billingAccountId,
+								venue,
+							);
+						await executor.warmMarket?.(tokenId);
+					},
+					// Our fills on a token at a price since the post: Data API v2
+					// /v2/trades for the account's funder (maker fills included).
+					fills: async ({ mode, tokenId, price, sinceMs }) => {
+						const executor =
+							await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								resolved.billingAccountId,
+								mode,
+							);
+						const trades = await lateSettleDataApi.listUserTrades(
+							executor.funderAddress,
+							{
+								takerOnly: false,
+								sinceTs: Math.floor(sinceMs / 1000),
+								limit: 200,
+								maxPages: 3,
+							},
+						);
+						// 3 pages x 200 rows: a full read may have missed older trades.
+						const capped = trades.length >= 600;
+						let shares = 0;
+						let usdc = 0;
+						for (const t of trades) {
+							if (
+								t.asset === tokenId &&
+								t.side === "BUY" &&
+								Math.abs(t.price - price) < 1e-9
+							) {
+								shares += t.size;
+								usdc += t.size * t.price;
+							}
+						}
+						return { shares, usdc, capped };
+					},
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					implementationRevision: revision,
+				});
+				// task.5016 — leadership was lost while this boot was in flight.
+				if (!current()) {
+					await stopLateSettle();
+					return;
+				}
+				_lateSettleStop = stopLateSettle;
+				// bug.5129: build the account's executor (Privy resolve, SDK client)
+				// at boot so the first post after a final does not pay for it.
+				void executionVenueResolver(resolved.billingAccountId)
+					.then((venue) =>
+						polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+							resolved.billingAccountId,
+							venue,
+						),
+					)
+					.catch(() => undefined);
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
+						phase: "boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"late-settle boot failed — continuing without it",
+				);
+			}
+		})();
+
+		// task.1791071028 — expire unreferenced Position-gap lineage after 48 hours
+		// (bug.5540: the input-snapshot table was 89.5 GB of a 105 GB database). DB
+		// only, service pool. Mode is code, not an env switch: candidate-a/preview
+		// delete; production runs dry_run until a human approves the logged numbers.
+		void (async () => {
+			try {
+				const { startPositionGapLineageRetentionJob } = await import(
+					"@/bootstrap/jobs/position-gap-lineage-retention.job"
+				);
+				const { retentionModeFor } = await import(
+						"@/features/lineage-retention"
+				);
+					const lineageRetentionStop = asCaller(
+						"position-gap-lineage-retention-job",
+						startPositionGapLineageRetentionJob,
+					)({
+					db: serviceDb,
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					mode: retentionModeFor(env.DEPLOY_ENVIRONMENT),
+				});
+				// task.5016 — leadership was lost while this boot was in flight.
+				if (epoch !== _jobsEpoch) {
+					lineageRetentionStop();
+					return;
+				}
+				_positionGapLineageRetentionStop = lineageRetentionStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_DB_RETENTION_BOOT_FAILED,
+						phase: "boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"position-gap lineage retention boot failed — unreferenced lineage is not expiring",
+				);
+			}
+		})();
+
+		// fix/research-route-caching — one-shot boot prewarm of the SWR-cached
+		// research aggregates (snapshot/benchmark for the two primary research
+		// wallets, target-overlap, trader-comparison). Serialized pLimit(1); no
+		// recurring loop. Runs through this jobs seam so only the task.5016 job
+		// leader prewarms (the coalesce cache is per-replica — prod is
+		// single-replica today, so leader == the serving pod).
+		if (!env.POLY_RESEARCH_PREWARM_ENABLED) {
+			const reason =
+				env.POLY_RESEARCH_PREWARM_DISABLED_REASON ?? "non_prod_default";
+			const msg =
+				reason === "env_disabled"
+					? "research prewarm disabled (POLY_RESEARCH_PREWARM_ENABLED=false) — first research views pay the cold aggregate"
+					: "research prewarm disabled by default outside production (set POLY_RESEARCH_PREWARM_ENABLED=true to enable) — first research views pay the cold aggregate";
+			log.info({ event: "poly.research-prewarm.disabled", reason }, msg);
+		} else
+			void (async () => {
+				try {
+					const { startResearchPrewarm } = await import(
+						"@/bootstrap/jobs/research-prewarm.job"
+					);
+					const prewarmLogger =
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+						const researchPrewarmStop = asCaller(
+							"research-prewarm",
+							startResearchPrewarm,
+						)({
+						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+							Record<string, unknown>
+						>,
+						logger: prewarmLogger,
+					});
+					// task.5016 — leadership was lost while this boot was in flight.
+					if (epoch !== _jobsEpoch) {
+						researchPrewarmStop();
+						return;
+					}
+					_researchPrewarmStop = researchPrewarmStop;
+				} catch (err: unknown) {
+					log.error(
+						{
+							event: "poly.research-prewarm.boot_failed",
+							phase: "boot_failed",
+							err: err instanceof Error ? err.message : String(err),
+						},
+						"research prewarm boot failed — first research views pay the cold aggregate",
+					);
+				}
+			})();
+
+		// task.research-rollup-read-models — boot walker draining historical
+		// `poly_trader_fills` into `poly_trader_fill_rollups_daily`, with a
+		// bounded exponential-backoff retry on a failed run (boot-window failures
+		// like bug.5293/bug.5314 no longer forfeit the backfill until next deploy).
+		// Resumable at the per-wallet watermark; a caught-up run is one bounded
+		// probe per wallet. Steady-state freshness is owned by the observation
+		// tick's per-wallet accumulate (ROLLUPS_FOLLOW_FILLS), so this job only
+		// matters for the initial drain and after long tick outages. DB-only.
+		if (!env.POLY_FILL_ROLLUP_BACKFILL_ENABLED) {
+			log.info(
+				{ event: "poly.fill_rollup.backfill_disabled" },
+				"fill-rollup backfill disabled (POLY_FILL_ROLLUP_BACKFILL_ENABLED=false) — rollup readers serve the live tail for unrolled history",
+			);
+		} else
+			void (async () => {
+				try {
+					const { startFillRollupBackfill } = await import(
+						"@/bootstrap/jobs/fill-rollup-backfill.job"
+					);
+					const backfillLogger =
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+						const fillRollupBackfillStop = asCaller(
+							"fill-rollup-backfill",
+							startFillRollupBackfill,
+						)({
+						db: serviceDb as unknown as import("drizzle-orm/node-postgres").NodePgDatabase<
+							Record<string, unknown>
+						>,
+						logger: backfillLogger,
+						// fix/backfill-retry-backoff — re-checked before every retry
+						// attempt: env gate still on AND this pod still holds the
+						// task.5016 jobs epoch (the elector may have demoted us during
+						// the backoff window; stopJobs() also aborts the loop directly).
+						shouldRetry: () =>
+							env.POLY_FILL_ROLLUP_BACKFILL_ENABLED && epoch === _jobsEpoch,
+					});
+					// task.5016 — leadership was lost while this boot was in flight.
+					if (epoch !== _jobsEpoch) {
+						fillRollupBackfillStop();
+						return;
+					}
+					_fillRollupBackfillStop = fillRollupBackfillStop;
+				} catch (err: unknown) {
+					log.error(
+						{
+							event: "poly.fill_rollup.backfill_boot_failed",
+							err: err instanceof Error ? err.message : String(err),
+						},
+						"fill-rollup backfill boot failed — resumable on next boot; readers serve the live tail",
+					);
+				}
+			})();
+
+		// task.1791071044 — Stage A service-role backfill for pnl_condition_digest.
+		void (async () => {
+			try {
+				const { startPnlDigestBackfill } = await import(
+					"@/bootstrap/jobs/pnl-condition-digest-backfill.job"
+				);
+					const pnlDigestStop = asCaller(
+						"pnl-digest-backfill",
+						startPnlDigestBackfill,
+					)({
+					db: serviceDb as unknown as import("@/features/wallet-analysis/server/pnl-condition-digest-backfill").PnlDigestBackfillDb,
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					shouldRetry: () => epoch === _jobsEpoch,
+				});
+				if (epoch !== _jobsEpoch) {
+					pnlDigestStop();
+					return;
+				}
+				_pnlDigestBackfillStop = pnlDigestStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: "poly.pnl_digest.backfill_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"pnl_condition_digest backfill boot failed — resumable on next leader boot",
+				);
+			}
+		})();
+
+		// bug.5162 — leader-only self-healing live fill fee provenance reconciler.
+		void (async () => {
+			try {
+				const { startFillFeeProvenanceReconciler } = await import(
+					"@/bootstrap/jobs/fill-fee-provenance-reconciler.job"
+				);
+					const provenanceStop = asCaller(
+						"fill-fee-provenance-reconciler",
+						startFillFeeProvenanceReconciler,
+					)({
+					ledger: orderLedger,
+					getOrdersTradesForTenant: async (
+						billingAccountId,
+						orderIds,
+						query,
+					) => {
+						const executor =
+							await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								billingAccountId,
+								"live",
+							);
+						if (!executor.getOrdersFillsFromTrades) {
+							throw new Error("order_trades_unavailable");
+						}
+						return executor.getOrdersFillsFromTrades(orderIds, query);
+					},
+					getOrderFillsFromTradesForTenant: async (
+						billingAccountId,
+						orderId,
+						query,
+					) => {
+						const executor =
+							await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								billingAccountId,
+								"live",
+							);
+						if (!executor.getOrderFillsFromTrades) {
+							throw new Error("order_trades_unavailable");
+						}
+						return executor.getOrderFillsFromTrades(orderId, query);
+					},
+					getOrderForTenant: async (billingAccountId, orderId) => {
+						const executor =
+							await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								billingAccountId,
+								"live",
+							);
+						return executor.getOrder(orderId);
+					},
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					shouldContinue: () => epoch === _jobsEpoch,
+				});
+				if (epoch !== _jobsEpoch) {
+					provenanceStop();
+					return;
+				}
+				_feeProvenanceReconcilerStop = provenanceStop;
+			} catch (err: unknown) {
+				const { err_class, err_code } = safeErrorDimensions(err);
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_FEE_PROVENANCE_RECONCILE_ERROR,
+						errorCode: "fee_provenance_reconciler_boot_failed",
+						err_class,
+						err_code,
+					},
+					"fee provenance reconciler boot failed",
+				);
+			}
+		})();
+
+		// task.1791071195 — hourly read-only report of the order reconciler's
+		// unresolved-orders read: status mix, plan of the exact statement, predicate
+		// count, one code per step. Service pool, three short transactions.
+		void (async () => {
+			try {
+				const { startFillsUnresolvedReportJob } = await import(
+					"@/bootstrap/jobs/fills-unresolved-report.job"
+				);
 					const fillsReportStop = asCaller(
 						"fills-unresolved-report-job",
 						startFillsUnresolvedReportJob,
 					)({
-						db: {
-							builder: serviceDb,
-							transaction: (
-								fn: (
-									tx: import("@/adapters/server/db/fills-unresolved-report").FillsReportTx,
-								) => Promise<unknown>,
-							) =>
-								serviceDb.transaction((tx) =>
+					db: {
+						builder: serviceDb,
+						transaction: (
+							fn: (
+								tx: import("@/adapters/server/db/fills-unresolved-report").FillsReportTx,
+							) => Promise<unknown>,
+						) =>
+							serviceDb.transaction((tx) =>
 									fn(
 										tx as unknown as import("@/adapters/server/db/fills-unresolved-report").FillsReportTx,
 									),
-								),
-						} as unknown as import("@/adapters/server/db/fills-unresolved-report").FillsReportDb,
-						logger:
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-						deployEnvironment: env.DEPLOY_ENVIRONMENT,
-					});
-					// task.5016 — leadership was lost while this boot was in flight.
-					if (epoch !== _jobsEpoch) {
-						fillsReportStop();
-						return;
-					}
-					_fillsUnresolvedReportStop = fillsReportStop;
-				} catch (err: unknown) {
-					log.error(
-						{
-							event: "poly.fills_unresolved.boot_failed",
-							err: err instanceof Error ? err.message : String(err),
-						},
-						"fills unresolved report boot failed",
-					);
+							),
+					} as unknown as import("@/adapters/server/db/fills-unresolved-report").FillsReportDb,
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					deployEnvironment: env.DEPLOY_ENVIRONMENT,
+				});
+				// task.5016 — leadership was lost while this boot was in flight.
+				if (epoch !== _jobsEpoch) {
+					fillsReportStop();
+					return;
 				}
-			})();
+				_fillsUnresolvedReportStop = fillsReportStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: "poly.fills_unresolved.boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"fills unresolved report boot failed",
+				);
+			}
+		})();
 
-			// task.1791071027 — Poly publishes its own database storage telemetry. The
-			// operator cannot read node databases, so the job leader samples the Postgres
-			// catalog every 10 minutes (service pool, one brief read-only transaction,
-			// statement_timeout 5s) and sets poly_db_* gauges. No env gate: it is cheap,
-			// catalog-only, and the first storage alert must not depend on a switch.
-			void (async () => {
-				try {
-					const { startDbStorageTelemetryJob } = await import(
-						"@/bootstrap/jobs/db-storage-telemetry.job"
-					);
+		// task.1791071027 — Poly publishes its own database storage telemetry. The
+		// operator cannot read node databases, so the job leader samples the Postgres
+		// catalog every 10 minutes (service pool, one brief read-only transaction,
+		// statement_timeout 5s) and sets poly_db_* gauges. No env gate: it is cheap,
+		// catalog-only, and the first storage alert must not depend on a switch.
+		void (async () => {
+			try {
+				const { startDbStorageTelemetryJob } = await import(
+					"@/bootstrap/jobs/db-storage-telemetry.job"
+				);
 					const dbStorageStop = asCaller(
 						"db-storage-telemetry-job",
 						startDbStorageTelemetryJob,
 					)({
-						// Service pool, not the service-read pool: that one is reserved for
-						// research reads (poly-db-storage-telemetry).
-						db: serviceDb as unknown as import("@/adapters/server/db/storage-telemetry").StorageDb,
-						logger:
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-					});
-					// task.5016 — leadership was lost while this boot was in flight.
-					if (epoch !== _jobsEpoch) {
-						dbStorageStop();
-						return;
-					}
-					_dbStorageTelemetryStop = dbStorageStop;
-				} catch (err: unknown) {
-					log.error(
-						{
-							event: "poly.db_storage.boot_failed",
-							err: err instanceof Error ? err.message : String(err),
-						},
-						"db storage telemetry boot failed — continuing without storage gauges",
-					);
+					// Service pool, not the service-read pool: that one is reserved for
+					// research reads (poly-db-storage-telemetry).
+					db: serviceDb as unknown as import("@/adapters/server/db/storage-telemetry").StorageDb,
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+				});
+				// task.5016 — leadership was lost while this boot was in flight.
+				if (epoch !== _jobsEpoch) {
+					dbStorageStop();
+					return;
 				}
-			})();
+				_dbStorageTelemetryStop = dbStorageStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: "poly.db_storage.boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"db storage telemetry boot failed — continuing without storage gauges",
+				);
+			}
+		})();
 
-			// task.1791071201 — decision-retention dry run: once an hour the leader logs the
-			// last 24 h of poly_copy_trade_decisions by algorithm and outcome (stored bytes) and
-			// the maker skipped rows a delete would remove. Read-only, service pool, 5 s timeout;
-			// it deletes nothing, in every environment (poly-storage-retention).
-			void (async () => {
-				try {
-					const { startDecisionsRetentionReportJob } = await import(
-						"@/bootstrap/jobs/decisions-retention-report.job"
-					);
+		// task.1791071201 — decision-retention dry run: once an hour the leader logs the
+		// last 24 h of poly_copy_trade_decisions by algorithm and outcome (stored bytes) and
+		// the maker skipped rows a delete would remove. Read-only, service pool, 5 s timeout;
+		// it deletes nothing, in every environment (poly-storage-retention).
+		void (async () => {
+			try {
+				const { startDecisionsRetentionReportJob } = await import(
+					"@/bootstrap/jobs/decisions-retention-report.job"
+				);
 					const decisionsReportStop = asCaller(
 						"decisions-retention-report-job",
 						startDecisionsRetentionReportJob,
 					)({
-						db: serviceDb as unknown as import("@/adapters/server/db/decisions-retention-report").DecisionsReportDb,
-						logger:
-							log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-						deployEnvironment: env.DEPLOY_ENVIRONMENT,
-					});
-					// task.5016 — leadership was lost while this boot was in flight.
-					if (epoch !== _jobsEpoch) {
-						decisionsReportStop();
-						return;
-					}
-					_decisionsRetentionReportStop = decisionsReportStop;
-				} catch (err: unknown) {
-					log.error(
-						{
-							event: EVENT_NAMES.POLY_DB_RETENTION_BOOT_FAILED,
-							phase: "decisions_report_boot_failed",
-							err: err instanceof Error ? err.message : String(err),
-						},
-						"decisions retention report boot failed — continuing without the dry-run report",
-					);
+					db: serviceDb as unknown as import("@/adapters/server/db/decisions-retention-report").DecisionsReportDb,
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					deployEnvironment: env.DEPLOY_ENVIRONMENT,
+				});
+				// task.5016 — leadership was lost while this boot was in flight.
+				if (epoch !== _jobsEpoch) {
+					decisionsReportStop();
+					return;
 				}
-			})();
+				_decisionsRetentionReportStop = decisionsReportStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_DB_RETENTION_BOOT_FAILED,
+						phase: "decisions_report_boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"decisions retention report boot failed — continuing without the dry-run report",
+				);
+			}
+		})();
 
-			// task.1791071152 — the production twin follower: every 60 s the leader reads the named
-			// source's public stamp, keeps the named paper twin on its policy as node-ai, and
-			// journals match/skew. Only environments with a named twin start it (never production).
-			const twinFollowBinding = twinFollowBindingFor(env.DEPLOY_ENVIRONMENT);
-			if (twinFollowBinding && env.DEPLOY_ENVIRONMENT) {
-				const twinEnvironment = env.DEPLOY_ENVIRONMENT;
-				void (async () => {
-					try {
-						const { startMakerTwinFollowJob } = await import(
-							"@/bootstrap/jobs/maker-twin-follow.job"
-						);
-						const reads = createNodeAiMakerReads({
-							db: getAppDb,
-							log,
-							environment: twinEnvironment,
-							buildSha: env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA,
-							resolveVenue: (id) => executionVenueResolver(id),
-						});
+		// task.1791071152 — the production twin follower: every 60 s the leader reads the named
+		// source's public stamp, keeps the named paper twin on its policy as node-ai, and
+		// journals match/skew. Only environments with a named twin start it (never production).
+		const twinFollowBinding = twinFollowBindingFor(env.DEPLOY_ENVIRONMENT);
+		if (twinFollowBinding && env.DEPLOY_ENVIRONMENT) {
+			const twinEnvironment = env.DEPLOY_ENVIRONMENT;
+			void (async () => {
+				try {
+					const { startMakerTwinFollowJob } = await import(
+						"@/bootstrap/jobs/maker-twin-follow.job"
+					);
+					const reads = createNodeAiMakerReads({
+						db: getAppDb,
+						log,
+						environment: twinEnvironment,
+						buildSha: env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA,
+						resolveVenue: (id) => executionVenueResolver(id),
+					});
 						const twinApplyHandler =
 							createAlgorithmApplyHandler(twinEnvironment);
 						const twinFollowStop = asCaller(
 							"maker-twin-follow-job",
 							startMakerTwinFollowJob,
 						)({
-							binding: twinFollowBinding,
-							environment: twinEnvironment,
-							fetchStamp: () => fetchTwinStamp(twinFollowBinding.sourceUrl),
-							readTwin: (id) => reads.readSide(id, "poly.maker_twin.follow"),
-							readLastCommand: reads.readLastCommand,
-							apply: async ({ step, policy }) => {
-								const base = {
-									billing_account_id: twinFollowBinding.twinBillingAccountId,
-									algorithm_id: twinFollowBinding.algorithmId,
-									expected_revision: step.expectedRevision,
-									idempotency_key: step.idempotencyKey,
-								};
-								const outcome = await executeAccountWrite({
-									db: getAppDb(),
-									ctx: {
-										log,
-										reqId: crypto.randomUUID(),
-										traceId: crypto.randomUUID(),
-										routeId: "poly.maker_twin.follow",
-										clock: { now: () => new Date().toISOString() },
-									},
-									operation: polyAccountWriteAlgorithmsOperation,
-									principalId: NODE_AI_PRINCIPAL_ID,
-									rawInput:
-										step.action === "configure"
-											? { ...base, action: "configure", config: policy }
-											: { ...base, action: step.action },
-									eventName: EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE,
-									handler: twinApplyHandler,
-								});
-								if (outcome.status === "ok")
-									return { status: "ok", revision: outcome.data.revision };
-								return {
-									status: "refused",
-									code:
-										outcome.status === "conflict" ||
-										outcome.status === "invalid_input"
-											? outcome.code
-											: outcome.status,
-								};
-							},
-							journal: createTwinJournalWriter({ db: () => serviceDb }),
-							logger:
-								log as unknown as import("@cogni/poly-market-provider").LoggerPort,
-						});
-						// task.5016 — leadership was lost while this boot was in flight.
-						if (epoch !== _jobsEpoch) {
-							twinFollowStop();
-							return;
-						}
-						_makerTwinFollowStop = twinFollowStop;
-					} catch (err: unknown) {
-						log.error(
-							{
-								event: "poly.maker_twin.follow_boot_failed",
-								err: err instanceof Error ? err.message : String(err),
-							},
-							"twin follow boot failed — continuing without the twin follower",
-						);
+						binding: twinFollowBinding,
+						environment: twinEnvironment,
+						fetchStamp: () => fetchTwinStamp(twinFollowBinding.sourceUrl),
+						readTwin: (id) => reads.readSide(id, "poly.maker_twin.follow"),
+						readLastCommand: reads.readLastCommand,
+						apply: async ({ step, policy }) => {
+							const base = {
+								billing_account_id: twinFollowBinding.twinBillingAccountId,
+								algorithm_id: twinFollowBinding.algorithmId,
+								expected_revision: step.expectedRevision,
+								idempotency_key: step.idempotencyKey,
+							};
+							const outcome = await executeAccountWrite({
+								db: getAppDb(),
+								ctx: {
+									log,
+									reqId: crypto.randomUUID(),
+									traceId: crypto.randomUUID(),
+									routeId: "poly.maker_twin.follow",
+									clock: { now: () => new Date().toISOString() },
+								},
+								operation: polyAccountWriteAlgorithmsOperation,
+								principalId: NODE_AI_PRINCIPAL_ID,
+								rawInput:
+									step.action === "configure"
+										? { ...base, action: "configure", config: policy }
+										: { ...base, action: step.action },
+								eventName: EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE,
+								handler: twinApplyHandler,
+							});
+							if (outcome.status === "ok")
+								return { status: "ok", revision: outcome.data.revision };
+							return {
+								status: "refused",
+								code:
+									outcome.status === "conflict" ||
+									outcome.status === "invalid_input"
+										? outcome.code
+										: outcome.status,
+							};
+						},
+						journal: createTwinJournalWriter({ db: () => serviceDb }),
+						logger:
+							log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+					});
+					// task.5016 — leadership was lost while this boot was in flight.
+					if (epoch !== _jobsEpoch) {
+						twinFollowStop();
+						return;
 					}
-				})();
-			}
+					_makerTwinFollowStop = twinFollowStop;
+				} catch (err: unknown) {
+					log.error(
+						{
+							event: "poly.maker_twin.follow_boot_failed",
+							err: err instanceof Error ? err.message : String(err),
+						},
+						"twin follow boot failed — continuing without the twin follower",
+					);
+				}
+			})();
+		}
 
-			// task.0388 + task.0412 — event-driven redeem pipeline. Replaces the
-			// deleted `runRedeemSweep` polling loop. One pipeline per active
-			// `poly_wallet_connections` row at boot (multi-tenant fan-out); skipped
-			// when the trader-wallet adapter is unconfigured. Fire-and-forget like
-			// the mirror loop above; the per-tenant map is read via a getter on the
-			// container so routes pick up entries once boot completes.
-			if (env.POLYGON_RPC_URL) {
-				const polygonRpcUrl = env.POLYGON_RPC_URL;
-				void (async () => {
-					try {
-						const walletPort = getPolyTraderWalletAdapter(log);
-						const { startRedeemPipelines } = await import("./redeem-pipeline");
+		// task.0388 + task.0412 — event-driven redeem pipeline. Replaces the
+		// deleted `runRedeemSweep` polling loop. One pipeline per active
+		// `poly_wallet_connections` row at boot (multi-tenant fan-out); skipped
+		// when the trader-wallet adapter is unconfigured. Fire-and-forget like
+		// the mirror loop above; the per-tenant map is read via a getter on the
+		// container so routes pick up entries once boot completes.
+		if (env.POLYGON_RPC_URL) {
+			const polygonRpcUrl = env.POLYGON_RPC_URL;
+			void (async () => {
+				try {
+					const walletPort = getPolyTraderWalletAdapter(log);
+					const { startRedeemPipelines } = await import("./redeem-pipeline");
 						const map = await asCaller(
 							"redeem-pipelines",
 							startRedeemPipelines,
 						)({
-							serviceDb,
-							orderLedger,
-							walletPort,
-							polygonRpcUrl,
-							log,
-						});
-						// task.5016 — leadership was lost while this boot was in flight.
-						if (epoch !== _jobsEpoch) {
-							for (const handles of map.values()) {
-								try {
-									handles.stop();
-								} catch {
-									// Best-effort.
-								}
-							}
-							return;
-						}
-						for (const [accountId, handles] of map) {
-							redeemPipelines.set(accountId, handles);
-						}
-					} catch (err) {
-						if (err instanceof WalletAdapterUnconfiguredError) {
-							log.info(
-								{ missing: err.message },
-								"redeem pipeline not started (PRIVY_USER_WALLETS_* or POLY_WALLET_AEAD_* missing)",
-							);
-						} else {
-							log.error(
-								{ err: err instanceof Error ? err.message : String(err) },
-								"redeem pipeline boot failed — continuing without autonomous redeems",
-							);
-						}
-					}
-				})();
-			}
-			// task.1791071054 / task.1791071091 — DB-driven, default-disabled
-			// market-maker control runtime. Leader only. Starts unconditionally so
-			// disabled accounts and legacy orders can always confirm STOPPED; quoting
-			// requires an enabled, schema-valid poly_algorithm_controls row, an active
-			// account wallet connection, Polygon WSS, and a build SHA.
-			void (async () => {
-				const current = () => epoch === _jobsEpoch;
-				const skip = (lane: string, reason: string) =>
-					log.info(
-						{
-							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-							phase: "skipped",
-							reason,
-							lane,
-						},
-						`market-maker quote session not started — ${reason}`,
-					);
-				try {
-					if (!current() || !env.DEPLOY_ENVIRONMENT) return;
-					const deployEnvironment = env.DEPLOY_ENVIRONMENT;
-					const [
-						{ startMakerControlRuntime },
-						{ createMakerControlStore },
-						{ pruneExpiredMakerState },
-						{ makerEntryWriter, readMakerEntries },
-						{ MarketMakerControlPolicySchema },
-					] = await Promise.all([
-						import("@/features/algorithms/market-maker/runtime"),
-						import("@/features/algorithms/market-maker/runtime"),
-						import("@/adapters/server/maker-runtime-retention"),
-						import("@/adapters/server/maker-entry"),
-						import("@cogni/poly-node-contracts"),
-					]);
-					if (!current()) return;
-					const controlStore = createMakerControlStore(
 						serviceDb,
-						getServiceReadDb(),
-						{
-							// bug.5293: the 1 s control poll runs on the leader session,
-							// never queued behind maker session reads on service_read.
-							leaderSession: () => _jobLeaderSession?.() ?? null,
-							emit: (fields, message) => log.info(fields, message),
-						},
-					);
-					const experimentExecution = getPaperVenue().experiments;
+						orderLedger,
+						walletPort,
+						polygonRpcUrl,
+						log,
+					});
+					// task.5016 — leadership was lost while this boot was in flight.
+					if (epoch !== _jobsEpoch) {
+						for (const handles of map.values()) {
+							try {
+								handles.stop();
+							} catch {
+								// Best-effort.
+							}
+						}
+						return;
+					}
+					for (const [accountId, handles] of map) {
+						redeemPipelines.set(accountId, handles);
+					}
+				} catch (err) {
+					if (err instanceof WalletAdapterUnconfiguredError) {
+						log.info(
+							{ missing: err.message },
+							"redeem pipeline not started (PRIVY_USER_WALLETS_* or POLY_WALLET_AEAD_* missing)",
+						);
+					} else {
+						log.error(
+							{ err: err instanceof Error ? err.message : String(err) },
+							"redeem pipeline boot failed — continuing without autonomous redeems",
+						);
+					}
+				}
+			})();
+		}
+		// task.1791071054 / task.1791071091 — DB-driven, default-disabled
+		// market-maker control runtime. Leader only. Starts unconditionally so
+		// disabled accounts and legacy orders can always confirm STOPPED; quoting
+		// requires an enabled, schema-valid poly_algorithm_controls row, an active
+		// account wallet connection, Polygon WSS, and a build SHA.
+		void (async () => {
+			const current = () => epoch === _jobsEpoch;
+			const skip = (lane: string, reason: string) =>
+				log.info(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "skipped",
+						reason,
+						lane,
+					},
+					`market-maker quote session not started — ${reason}`,
+				);
+			try {
+				if (!current() || !env.DEPLOY_ENVIRONMENT) return;
+				const deployEnvironment = env.DEPLOY_ENVIRONMENT;
+				const [
+					{ startMakerControlRuntime },
+					{ createMakerControlStore },
+					{ pruneExpiredMakerState },
+					{ makerEntryWriter, readMakerEntries },
+					{ MarketMakerControlPolicySchema },
+				] = await Promise.all([
+					import("@/features/algorithms/market-maker/runtime"),
+					import("@/features/algorithms/market-maker/runtime"),
+					import("@/adapters/server/maker-runtime-retention"),
+					import("@/adapters/server/maker-entry"),
+					import("@cogni/poly-node-contracts"),
+				]);
+				if (!current()) return;
+				const controlStore = createMakerControlStore(
+					serviceDb,
+					getServiceReadDb(),
+					{
+						// bug.5293: the 1 s control poll runs on the leader session,
+						// never queued behind maker session reads on service_read.
+						leaderSession: () => _jobLeaderSession?.() ?? null,
+						emit: (fields, message) => log.info(fields, message),
+					},
+				);
+				const experimentExecution = getPaperVenue().experiments;
 					const controlRuntime = asCaller(
 						"maker-control-runtime",
 						startMakerControlRuntime,
 					)({
-						environment: deployEnvironment,
-						leaderEpoch: epoch,
-						buildSha: env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA,
-						current,
-						emit: (fields, message) => log.info(fields, message),
-						store: controlStore,
-						pruneExpired: (active) =>
-							pruneExpiredMakerState(serviceDb, deployEnvironment, active),
-						...(experimentExecution
-							? {
-									checkControls: (
-										controls: import("@/features/algorithms/market-maker/runtime").MakerRuntimeControl[],
-									) => experimentExecution.checkControls(controls),
-								}
-							: {}),
-						ledger: orderLedger,
-						readVenue: async (account) =>
-							(
-								await import("@/bootstrap/poly-venue-open-orders")
-							).readVenueOpenOrders(account),
-						resolveVenue: (account) =>
-							executionVenueResolver(account).catch(() => null),
-						executor: (account, venue) =>
-							polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
-								account,
-								venue,
-							),
-					});
-					_marketMakerQuoteStops.push(() => controlRuntime.stop("handover"));
-					const polygonWssUrl =
-						env.POLYGON_RPC_WSS_URL ??
-						env.POLYGON_RPC_URL?.replace(/^http(s?):\/\//, "ws$1://");
-					if (!polygonWssUrl) {
-						skip(deployEnvironment, "chain_source_disabled");
-						return;
-					}
-					const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
-					if (!revision) {
-						skip(deployEnvironment, "implementation_revision_missing");
-						return;
-					}
-					const [
-						quoteJob,
-						digest,
-						feedModule,
-						laneModule,
-						gammaModule,
-						universeModule,
-						sourcesModule,
-						paperModule,
-						guardModule,
-						cancelTelemetryModule,
-						metadataModule,
-					] = await Promise.all([
-						import("@/bootstrap/jobs/market-maker-quote.job"),
-						import("@/features/algorithms/market-maker/runtime"),
-						import("@/features/algorithms/market-maker/runtime"),
-						import("@/features/algorithms/market-maker/runtime"),
-						import("@/adapters/server/market-data/gamma-live-game"),
-						import("@/adapters/server/market-data/sports-universe-source"),
-						import("@/bootstrap/jobs/market-maker-sources"),
-						import("@/features/paper-accounts"),
-						import("@/features/assignment-guards"),
-						import("@/features/algorithms/market-maker/runtime"),
-						import(
-							"@/features/wallet-analysis/server/poly-market-metadata-service"
+					environment: deployEnvironment,
+					leaderEpoch: epoch,
+					buildSha: env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA,
+					current,
+					emit: (fields, message) => log.info(fields, message),
+					store: controlStore,
+					pruneExpired: (active) =>
+						pruneExpiredMakerState(serviceDb, deployEnvironment, active),
+					...(experimentExecution
+						? {
+								checkControls: (
+									controls: import("@/features/algorithms/market-maker/runtime").MakerRuntimeControl[],
+								) => experimentExecution.checkControls(controls),
+							}
+						: {}),
+					ledger: orderLedger,
+					readVenue: async (account) =>
+						(
+							await import("@/bootstrap/poly-venue-open-orders")
+						).readVenueOpenOrders(account),
+					resolveVenue: (account) =>
+						executionVenueResolver(account).catch(() => null),
+					executor: (account, venue) =>
+						polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+							account,
+							venue,
 						),
-					]);
-					if (!current()) return;
-					// task.1791071173 — ONE Gamma client and ONE sports-universe source
-					// per process: every lane's universe read shares one covering keyset
-					// read per 30 s instead of rereading ~70 pages each per minute.
-					const gamma = processSingleton(
-						GAMMA_LIVE_GAME_CLIENT_KEY,
-						() => new gammaModule.GammaLiveGameClient(),
-					);
-					const sportsUniverse = processSingleton(
-						SPORTS_UNIVERSE_SOURCE_KEY,
-						() =>
-							universeModule.createSportsUniverseSource({
-								client: gamma,
-								logger:
-									log as unknown as import("@/adapters/server/market-data/sports-universe-source").SportsUniverseSourceLogger,
-							}),
-					);
-					// bug.5289 — ONE marks store per process: every lane's per-game poll
-					// leaves its row here, so the guard asks Gamma only for the rest.
-					const riskMarks = processSingleton(MAKER_RISK_MARKS_KEY, () =>
-						createMakerRiskMarks({
-							freshForMs: laneModule.marketMakerGameGapLimitMs({
-								missedPollsHeld: 0,
-							}),
-							isFinal: guardModule.isFinalMark,
+				});
+				_marketMakerQuoteStops.push(() => controlRuntime.stop("handover"));
+				const polygonWssUrl =
+					env.POLYGON_RPC_WSS_URL ??
+					env.POLYGON_RPC_URL?.replace(/^http(s?):\/\//, "ws$1://");
+				if (!polygonWssUrl) {
+					skip(deployEnvironment, "chain_source_disabled");
+					return;
+				}
+				const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+				if (!revision) {
+					skip(deployEnvironment, "implementation_revision_missing");
+					return;
+				}
+				const [
+					quoteJob,
+					digest,
+					feedModule,
+					laneModule,
+					gammaModule,
+					universeModule,
+					sourcesModule,
+					paperModule,
+					guardModule,
+					cancelTelemetryModule,
+					metadataModule,
+				] = await Promise.all([
+					import("@/bootstrap/jobs/market-maker-quote.job"),
+					import("@/features/algorithms/market-maker/runtime"),
+					import("@/features/algorithms/market-maker/runtime"),
+					import("@/features/algorithms/market-maker/runtime"),
+					import("@/adapters/server/market-data/gamma-live-game"),
+					import("@/adapters/server/market-data/sports-universe-source"),
+					import("@/bootstrap/jobs/market-maker-sources"),
+					import("@/features/paper-accounts"),
+					import("@/features/assignment-guards"),
+					import("@/features/algorithms/market-maker/runtime"),
+					import(
+						"@/features/wallet-analysis/server/poly-market-metadata-service"
+					),
+				]);
+				if (!current()) return;
+				// task.1791071173 — ONE Gamma client and ONE sports-universe source
+				// per process: every lane's universe read shares one covering keyset
+				// read per 30 s instead of rereading ~70 pages each per minute.
+				const gamma = processSingleton(
+					GAMMA_LIVE_GAME_CLIENT_KEY,
+					() => new gammaModule.GammaLiveGameClient(),
+				);
+				const sportsUniverse = processSingleton(
+					SPORTS_UNIVERSE_SOURCE_KEY,
+					() =>
+						universeModule.createSportsUniverseSource({
+							client: gamma,
+							logger:
+								log as unknown as import("@/adapters/server/market-data/sports-universe-source").SportsUniverseSourceLogger,
 						}),
-					);
-					const gammaMetadata = metadataModule.createGammaMetadataRecorder({
-						db: serviceDb as unknown as Parameters<
-							typeof metadataModule.createGammaMetadataRecorder
-						>[0]["db"],
-						logger: log as unknown as Parameters<
-							typeof metadataModule.createGammaMetadataRecorder
-						>[0]["logger"],
+				);
+				// bug.5289 — ONE marks store per process: every lane's per-game poll
+				// leaves its row here, so the guard asks Gamma only for the rest.
+				const riskMarks = processSingleton(MAKER_RISK_MARKS_KEY, () =>
+					createMakerRiskMarks({
+						freshForMs: laneModule.marketMakerGameGapLimitMs({
+							missedPollsHeld: 0,
+						}),
+						isFinal: guardModule.isFinalMark,
+					}),
+				);
+				const gammaMetadata = metadataModule.createGammaMetadataRecorder({
+					db: serviceDb as unknown as Parameters<
+						typeof metadataModule.createGammaMetadataRecorder
+					>[0]["db"],
+					logger: log as unknown as Parameters<
+						typeof metadataModule.createGammaMetadataRecorder
+					>[0]["logger"],
+				});
+				const cancelAggregator =
+					cancelTelemetryModule.createMakerCancelTelemetryAggregator({
+						environment: deployEnvironment,
+						buildSha: revision,
+						store:
+							cancelTelemetryModule.createMakerQuantTelemetryStore(serviceDb),
+						onError: (err) => {
+							log.warn(
+								{
+									err: err instanceof Error ? err.message : String(err),
+									event: EVENT_NAMES.POLY_MAKER_QUANT_TELEMETRY_FLUSH_FAILED,
+								},
+								"maker cancel telemetry flush failed",
+							);
+						},
 					});
-					const cancelAggregator =
-						cancelTelemetryModule.createMakerCancelTelemetryAggregator({
-							environment: deployEnvironment,
-							buildSha: revision,
-							store:
-								cancelTelemetryModule.createMakerQuantTelemetryStore(serviceDb),
-							onError: (err) => {
-								log.warn(
-									{
-										err: err instanceof Error ? err.message : String(err),
-										event: EVENT_NAMES.POLY_MAKER_QUANT_TELEMETRY_FLUSH_FAILED,
-									},
-									"maker cancel telemetry flush failed",
-								);
-							},
-						});
-					_marketMakerQuoteStops.push(() => cancelAggregator.stop());
-					const bootLane = async (
-						control: import("@/features/algorithms/market-maker/runtime").MakerRuntimeControl,
-					): Promise<
-						| import("@/features/algorithms/market-maker/runtime").MakerObserverHandle
-						| undefined
-					> => {
-						const laneLabel = `${deployEnvironment}:r${control.revision}`;
-						let sources: { close(): Promise<void> } | null = null;
-						try {
-							const parsedPolicy = MarketMakerControlPolicySchema.safeParse(
-								control.config,
-							);
-							if (!parsedPolicy.success) {
-								skip(laneLabel, "config_invalid");
-								return;
-							}
-							const policy = parsedPolicy.data;
-							// task.1791071176: a version this build does not ship is refused.
-							if (
-								policy.market.kind === "ranked_universe" &&
-								!resolveMarketRankerVersion(policy.market.version)
-							) {
-								skip(laneLabel, "config_invalid");
-								return;
-							}
-							const { billingAccountId } = control;
-							const laneVenue = await executionVenueResolver(
+				_marketMakerQuoteStops.push(() => cancelAggregator.stop());
+				const bootLane = async (
+					control: import("@/features/algorithms/market-maker/runtime").MakerRuntimeControl,
+				): Promise<
+					| import("@/features/algorithms/market-maker/runtime").MakerObserverHandle
+					| undefined
+				> => {
+					const laneLabel = `${deployEnvironment}:r${control.revision}`;
+					let sources: { close(): Promise<void> } | null = null;
+					try {
+						const parsedPolicy = MarketMakerControlPolicySchema.safeParse(
+							control.config,
+						);
+						if (!parsedPolicy.success) {
+							skip(laneLabel, "config_invalid");
+							return;
+						}
+						const policy = parsedPolicy.data;
+						// task.1791071176: a version this build does not ship is refused.
+						if (
+							policy.market.kind === "ranked_universe" &&
+							!resolveMarketRankerVersion(policy.market.version)
+						) {
+							skip(laneLabel, "config_invalid");
+							return;
+						}
+						const { billingAccountId } = control;
+						const laneVenue = await executionVenueResolver(
+							billingAccountId,
+						).catch(() => null);
+						if (!current()) return;
+						if (!laneVenue) {
+							skip(laneLabel, "assignment_connection_missing");
+							return;
+						}
+						const entryConfig = quoteJob.resolveMarketMakerEntryConfig(
+							policy.config,
+							policy.market,
+							policy.maxMarkets,
+							laneVenue,
+						);
+						if (!entryConfig) {
+							skip(laneLabel, "invalid_entry_config");
+							return;
+						}
+						const resolvedLane: import("@/features/algorithms/market-maker/runtime").ResolvedMarketMakerLane =
+							{
+								lane: laneLabel,
 								billingAccountId,
-							).catch(() => null);
-							if (!current()) return;
-							if (!laneVenue) {
-								skip(laneLabel, "assignment_connection_missing");
-								return;
-							}
-							const entryConfig = quoteJob.resolveMarketMakerEntryConfig(
-								policy.config,
-								policy.market,
-								policy.maxMarkets,
-								laneVenue,
-							);
-							if (!entryConfig) {
-								skip(laneLabel, "invalid_entry_config");
-								return;
-							}
-							const resolvedLane: import("@/features/algorithms/market-maker/runtime").ResolvedMarketMakerLane =
-								{
-									lane: laneLabel,
-									billingAccountId,
-									venue: laneVenue,
-									market: policy.market,
-									config: entryConfig,
-									maxMarkets: policy.maxMarkets,
-								};
-							// story.5046 — the assignment's loss and open-cost limits, owned
-							// outside the algorithm: the policy's `risk` plus its risk start.
-							const guardLimits: import("@/features/assignment-guards").AssignmentGuardLimits =
-								{
-									...policy.risk,
-									startMs: control.riskStart.getTime(),
-								};
-							const createdByUserId =
-								await paperModule.createPaperTenantUserResolver({
-									db: serviceDb as unknown as Parameters<
-										typeof paperModule.createPaperTenantUserResolver
-									>[0]["db"],
-									kind:
-										laneVenue === "live"
-											? paperModule.LIVE_CONNECTION_KIND
-											: "paper",
-								})(billingAccountId);
-							if (!current()) return;
-							if (!createdByUserId) {
-								skip(resolvedLane.lane, "assignment_connection_missing");
-								return;
-							}
-							const providerLog =
-								log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-							const marketSources = sourcesModule.createMarketMakerSources(
-								providerLog,
-								laneVenue,
-								resolvedLane.lane,
-							);
-							if (!marketSources) {
-								skip(resolvedLane.lane, "facts_feed_unavailable");
-								return;
-							}
-							sources = marketSources;
-							const executor =
-								await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
-									billingAccountId,
-									laneVenue,
-								);
-							if (!current()) {
-								await marketSources.close();
-								return;
-							}
-							const readGammaMarket = async (
-								conditionId: string,
-								onJoin?: () => void,
-							) => {
-								const requestedAtMs = Date.now();
-								const market = await gamma.readMarket(conditionId, onJoin);
-								riskMarks.recordFed(conditionId, market, requestedAtMs);
-								if (market) await gammaMetadata.record([market]);
-								return market;
+								venue: laneVenue,
+								market: policy.market,
+								config: entryConfig,
+								maxMarkets: policy.maxMarkets,
 							};
-							const scope = laneModule.makerEntryScope(control, laneVenue);
-							// bug.5306: every On boot restores the games admitted since the last
-							// enable; a fresh enable has no row at or above its own revision.
-							const restoreEntries = control.desiredEnabled
-								? await readMakerEntries(
-										getServiceReadDb(),
-										scope,
-										control.revision,
-										control.enabledRevision ?? null,
-									)
-								: [];
-							if (!current()) {
-								await marketSources.close();
-								return;
-							}
+						// story.5046 — the assignment's loss and open-cost limits, owned
+						// outside the algorithm: the policy's `risk` plus its risk start.
+						const guardLimits: import("@/features/assignment-guards").AssignmentGuardLimits =
+							{
+								...policy.risk,
+								startMs: control.riskStart.getTime(),
+							};
+						const createdByUserId =
+							await paperModule.createPaperTenantUserResolver({
+								db: serviceDb as unknown as Parameters<
+									typeof paperModule.createPaperTenantUserResolver
+								>[0]["db"],
+								kind:
+									laneVenue === "live"
+										? paperModule.LIVE_CONNECTION_KIND
+										: "paper",
+							})(billingAccountId);
+						if (!current()) return;
+						if (!createdByUserId) {
+							skip(resolvedLane.lane, "assignment_connection_missing");
+							return;
+						}
+						const providerLog =
+							log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+						const marketSources = sourcesModule.createMarketMakerSources(
+							providerLog,
+							laneVenue,
+							resolvedLane.lane,
+						);
+						if (!marketSources) {
+							skip(resolvedLane.lane, "facts_feed_unavailable");
+							return;
+						}
+						sources = marketSources;
+						const executor =
+							await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								billingAccountId,
+								laneVenue,
+							);
+						if (!current()) {
+							await marketSources.close();
+							return;
+						}
+						const readGammaMarket = async (
+							conditionId: string,
+							onJoin?: () => void,
+						) => {
+							const requestedAtMs = Date.now();
+							const market = await gamma.readMarket(conditionId, onJoin);
+							riskMarks.recordFed(conditionId, market, requestedAtMs);
+							if (market) await gammaMetadata.record([market]);
+							return market;
+						};
+						const scope = laneModule.makerEntryScope(control, laneVenue);
+						// bug.5306: every On boot restores the games admitted since the last
+						// enable; a fresh enable has no row at or above its own revision.
+						const restoreEntries = control.desiredEnabled
+							? await readMakerEntries(
+									getServiceReadDb(),
+									scope,
+									control.revision,
+									control.enabledRevision ?? null,
+								)
+							: [];
+						if (!current()) {
+							await marketSources.close();
+							return;
+						}
 							const laneHandle = asCaller(
 								"market-maker-lane",
 								laneModule.startMarketMakerLane,
 							)({
-								restoreEntries,
-								entryJournal: {
-									scope,
-									buildSha: revision,
-									revision: () => controlRuntime.revision(billingAccountId),
-									disabled: (revision) =>
-										controlRuntime.isOffAtRevision(billingAccountId, revision),
-									write: makerEntryWriter(serviceDb, scope),
-								},
-								lane: { ...resolvedLane, createdByUserId },
-								isCurrent: current,
+							restoreEntries,
+							entryJournal: {
+								scope,
+								buildSha: revision,
+								revision: () => controlRuntime.revision(billingAccountId),
+								disabled: (revision) =>
+									controlRuntime.isOffAtRevision(billingAccountId, revision),
+								write: makerEntryWriter(serviceDb, scope),
+							},
+							lane: { ...resolvedLane, createdByUserId },
+							isCurrent: current,
 								captureExecution: () =>
 									controlRuntime.capture(billingAccountId),
-								controlStale: (revision) =>
-									controlRuntime.controlStale(billingAccountId, revision),
-								// task.1791071081 — the ranked universe, with truncation reported.
-								// task.1791071173 — through the process-wide shared source.
-								listUniverse: (window) =>
-									resolvedLane.market.kind === "ranked_universe" ||
-									resolvedLane.market.kind === "condition"
-										? sportsUniverse.read(window)
-										: gamma.readSelectedUniverse(
-												window,
-												resolvedLane.market.kind,
-											),
-								listGameMarkets: (window) =>
-									resolvedLane.market.kind === "ranked_universe"
-										? sportsUniverse.read(window).then((read) => read.markets)
-										: resolvedLane.market.kind === "live_soccer_then_nba"
-											? gamma.listCanaryMarkets(window)
-											: resolvedLane.market.kind ===
-													"live_nba_moneyline_and_total"
-												? gamma.listMoneylinesAndNbaTotals(window)
-												: gamma.listMoneylines(window),
-								// story.5046 — the assignment guard: the maker's own fills in the
-								// ledger, marked at Gamma prices, against the policy's limits.
-								guard: guardModule.createAssignmentRiskGuard({
+							controlStale: (revision) =>
+								controlRuntime.controlStale(billingAccountId, revision),
+							// task.1791071081 — the ranked universe, with truncation reported.
+							// task.1791071173 — through the process-wide shared source.
+							listUniverse: (window) =>
+								resolvedLane.market.kind === "ranked_universe" ||
+								resolvedLane.market.kind === "condition"
+									? sportsUniverse.read(window)
+									: gamma.readSelectedUniverse(
+											window,
+											resolvedLane.market.kind,
+										),
+							listGameMarkets: (window) =>
+								resolvedLane.market.kind === "ranked_universe"
+									? sportsUniverse.read(window).then((read) => read.markets)
+									: resolvedLane.market.kind === "live_soccer_then_nba"
+										? gamma.listCanaryMarkets(window)
+										: resolvedLane.market.kind ===
+												"live_nba_moneyline_and_total"
+											? gamma.listMoneylinesAndNbaTotals(window)
+											: gamma.listMoneylines(window),
+							// story.5046 — the assignment guard: the maker's own fills in the
+							// ledger, marked at Gamma prices, against the policy's limits.
+							guard: guardModule.createAssignmentRiskGuard({
+								limits: guardLimits,
+								read: guardModule.createAssignmentRiskReader({
 									limits: guardLimits,
-									read: guardModule.createAssignmentRiskReader({
-										limits: guardLimits,
-										algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
-										exposureWindows: timedMarketMakerRiskExposure(
-											(args) =>
-												orderLedger.readMakerAlgorithmExposureWindows
-													? orderLedger.readMakerAlgorithmExposureWindows({
+									algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+									exposureWindows: timedMarketMakerRiskExposure(
+										(args) =>
+											orderLedger.readMakerAlgorithmExposureWindows
+												? orderLedger.readMakerAlgorithmExposureWindows({
+														billing_account_id: billingAccountId,
+														created_by_user_id: createdByUserId,
+														...args,
+													})
+												: orderLedger
+														.forTenant({
 															billing_account_id: billingAccountId,
 															created_by_user_id: createdByUserId,
-															...args,
 														})
-													: orderLedger
-															.forTenant({
-																billing_account_id: billingAccountId,
-																created_by_user_id: createdByUserId,
-															})
-															.algorithmExposureWindows(args),
-											{
-												lane: resolvedLane.lane,
-												billingAccountId,
-												implementationRevision: revision,
-												emit: (fields) =>
+														.algorithmExposureWindows(args),
+										{
+											lane: resolvedLane.lane,
+											billingAccountId,
+											implementationRevision: revision,
+											emit: (fields) =>
 													providerLog.info(
 														fields,
 														"maker risk ledger op timing",
 													),
+										},
+									),
+									readMarks: (conditionIds) =>
+										riskMarks.read(conditionIds, {
+											readRest: async (ids, requests) => {
+												const rows = await gamma.readMarkets(ids, requests);
+												await gammaMetadata.record(rows);
+												return rows;
 											},
-										),
-										readMarks: (conditionIds) =>
-											riskMarks.read(conditionIds, {
-												readRest: async (ids, requests) => {
-													const rows = await gamma.readMarkets(ids, requests);
-													await gammaMetadata.record(rows);
-													return rows;
-												},
-												emit: (fields) =>
-													providerLog.info(
-														{
-															...fields,
-															lane: resolvedLane.lane,
-															billing_account_id: billingAccountId,
-														},
-														"maker risk marks read",
-													),
-											}),
-									}),
+											emit: (fields) =>
+												providerLog.info(
+													{
+														...fields,
+														lane: resolvedLane.lane,
+														billing_account_id: billingAccountId,
+													},
+													"maker risk marks read",
+												),
+										}),
 								}),
-								readConditionTokens: async (conditionId) =>
-									(await readGammaMarket(conditionId))?.tokens ?? null,
-								createFeed: (assignment) =>
-									feedModule.createMarketMakerFactsFeed({
-										assignment,
-										books: marketSources.books,
-										readMetadata: marketSources.readMetadata,
-										readGame: (conditionId, onJoin) =>
-											readGammaMarket(conditionId, onJoin),
-										wallNow: Date.now,
-										logger: providerLog,
-										// bug.5253: one recorder per process, one summary line per lane per minute.
-										gameReadStats: processSingleton(GAME_READ_STATS_KEY, () => {
-											const stats = feedModule.createGameReadStats({
+							}),
+							readConditionTokens: async (conditionId) =>
+								(await readGammaMarket(conditionId))?.tokens ?? null,
+							createFeed: (assignment) =>
+								feedModule.createMarketMakerFactsFeed({
+									assignment,
+									books: marketSources.books,
+									readMetadata: marketSources.readMetadata,
+									readGame: (conditionId, onJoin) =>
+										readGammaMarket(conditionId, onJoin),
+									wallNow: Date.now,
+									logger: providerLog,
+									// bug.5253: one recorder per process, one summary line per lane per minute.
+									gameReadStats: processSingleton(GAME_READ_STATS_KEY, () => {
+										const stats = feedModule.createGameReadStats({
 												periodMs:
 													feedModule.MARKET_MAKER_FEED_DEFAULTS.gameRefreshMs,
-												windowStartedAtMs: Date.now(),
-											});
-											const timer = setInterval(() => {
-												for (const summary of stats.flush(Date.now())) {
-													log.info(
-														{
+											windowStartedAtMs: Date.now(),
+										});
+										const timer = setInterval(() => {
+											for (const summary of stats.flush(Date.now())) {
+												log.info(
+													{
 															event:
 																EVENT_NAMES.POLY_MARKET_MAKER_GAME_READ_SUMMARY,
-															...summary,
-														},
-														"market-maker game read summary",
-													);
-												}
-											}, GAME_READ_SUMMARY_MS);
-											(timer as { unref?: () => void }).unref?.();
-											return { timer, ...stats };
-										}),
+														...summary,
+													},
+													"market-maker game read summary",
+												);
+											}
+										}, GAME_READ_SUMMARY_MS);
+										(timer as { unref?: () => void }).unref?.();
+										return { timer, ...stats };
 									}),
-								// story.5041 — active quote sessions leave appDb completely untouched.
-								startJob: (
-									assignment,
-									facts,
-									initialBatch,
-									adoptRestingOrders,
-								) => {
-									const readTrades = executor.getOrderFillsFromTrades;
+								}),
+							// story.5041 — active quote sessions leave appDb completely untouched.
+							startJob: (
+								assignment,
+								facts,
+								initialBatch,
+								adoptRestingOrders,
+							) => {
+								const readTrades = executor.getOrderFillsFromTrades;
 									return asCaller(
 										"market-maker-quote-job",
 										quoteJob.startMarketMakerQuoteJob,
 									)({
-										assignment,
-										facts,
-										...(initialBatch ? { initialBatch } : {}),
-										...(adoptRestingOrders ? { adoptRestingOrders } : {}),
-										ledger: orderLedger,
-										// task.1791071088 — ONE batched decision-row writer per
-										// process, on the trading pool, shared by every session.
-										decisionWriter: (() => {
-											const writer = processSingleton(
-												DECISION_BATCH_WRITER_KEY,
-												() =>
-													createDecisionBatchWriter({
+									assignment,
+									facts,
+									...(initialBatch ? { initialBatch } : {}),
+									...(adoptRestingOrders ? { adoptRestingOrders } : {}),
+									ledger: orderLedger,
+									// task.1791071088 — ONE batched decision-row writer per
+									// process, on the trading pool, shared by every session.
+									decisionWriter: (() => {
+										const writer = processSingleton(
+											DECISION_BATCH_WRITER_KEY,
+											() =>
+												createDecisionBatchWriter({
 														flush: (rows) =>
 															orderLedger.writeDecisionBatch(rows),
-														logger: providerLog,
-													}),
+													logger: providerLog,
+												}),
+										);
+										_decisionWriter = writer;
+										return writer;
+									})(),
+									venue: {
+										placeOrder: (intent, dispatchFence) => {
+											return controlRuntime.place(
+												billingAccountId,
+												executor,
+												intent,
+												dispatchFence,
 											);
-											_decisionWriter = writer;
-											return writer;
-										})(),
-										venue: {
-											placeOrder: (intent, dispatchFence) => {
-												return controlRuntime.place(
-													billingAccountId,
-													executor,
-													intent,
-													dispatchFence,
-												);
-											},
-											cancelOrder: (orderId) =>
-												executor.cancelOrderWithOutcome(orderId),
-											getOrder: (orderId) => executor.getOrder(orderId),
-											...(readTrades
-												? {
-														getOrderFillsFromTrades: (orderId, query) =>
-															readTrades(orderId, query),
-													}
-												: {}),
 										},
-										// task.1791071082 — the executor above is bound to laneVenue.
-										executionMode: laneVenue,
-										implementationRevision: revision,
-										plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
-										logger: providerLog,
-										cancelAggregator,
-									});
-								},
-								logger: providerLog,
-								plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
-								onSlate: (snapshot) =>
-									controlRuntime.reportSlate(
-										billingAccountId,
-										control.algorithmId,
-										snapshot,
-									),
-							});
-							const stopLane = async (mode?: "handover") => {
-								await laneHandle.stop(mode);
-								await marketSources.close();
-							};
-							try {
-								await laneHandle.recoveryReady;
-							} catch (error) {
-								await laneHandle.stop();
-								throw error;
-							}
-							if (!current()) {
-								await stopLane();
-								return;
-							}
-							return {
-								recovery: {
-									revision: control.revision,
-									venue: laneVenue,
-									markets: laneHandle.recoveryMarkets,
-								},
-								enable: () => laneHandle.setExecution(true),
-								disable: () => laneHandle.setExecution(false),
-								abortEnable: () => laneHandle.abortEnable(),
-								suspend: () => laneHandle.suspend(),
-								stop: stopLane,
-							};
-						} catch (err: unknown) {
-							await sources?.close().catch(() => {});
-							log.error(
-								{
-									event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-									phase: "boot_failed",
-									lane: laneLabel,
-									errorCode: err instanceof Error ? err.name : "unknown",
-								},
-								"market-maker quote session boot failed — continuing without it",
-							);
+										cancelOrder: (orderId) =>
+											executor.cancelOrderWithOutcome(orderId),
+										getOrder: (orderId) => executor.getOrder(orderId),
+										...(readTrades
+											? {
+													getOrderFillsFromTrades: (orderId, query) =>
+														readTrades(orderId, query),
+												}
+											: {}),
+									},
+									// task.1791071082 — the executor above is bound to laneVenue.
+									executionMode: laneVenue,
+									implementationRevision: revision,
+									plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
+									logger: providerLog,
+									cancelAggregator,
+								});
+							},
+							logger: providerLog,
+							plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
+							onSlate: (snapshot) =>
+								controlRuntime.reportSlate(
+									billingAccountId,
+									control.algorithmId,
+									snapshot,
+								),
+						});
+						const stopLane = async (mode?: "handover") => {
+							await laneHandle.stop(mode);
+							await marketSources.close();
+						};
+						try {
+							await laneHandle.recoveryReady;
+						} catch (error) {
+							await laneHandle.stop();
+							throw error;
 						}
-					};
-					controlRuntime.setObserver(bootLane);
-				} catch (err: unknown) {
-					log.error(
-						{
-							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-							phase: "boot_failed",
-							errorCode: err instanceof Error ? err.name : "unknown",
-						},
-						"market-maker quote session boot failed — continuing without it",
-					);
-				}
-			})();
+						if (!current()) {
+							await stopLane();
+							return;
+						}
+						return {
+							recovery: {
+								revision: control.revision,
+								venue: laneVenue,
+								markets: laneHandle.recoveryMarkets,
+							},
+							enable: () => laneHandle.setExecution(true),
+							disable: () => laneHandle.setExecution(false),
+							abortEnable: () => laneHandle.abortEnable(),
+							suspend: () => laneHandle.suspend(),
+							stop: stopLane,
+						};
+					} catch (err: unknown) {
+						await sources?.close().catch(() => {});
+						log.error(
+							{
+								event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+								phase: "boot_failed",
+								lane: laneLabel,
+								errorCode: err instanceof Error ? err.name : "unknown",
+							},
+							"market-maker quote session boot failed — continuing without it",
+						);
+					}
+				};
+				controlRuntime.setObserver(bootLane);
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "boot_failed",
+						errorCode: err instanceof Error ? err.name : "unknown",
+					},
+					"market-maker quote session boot failed — continuing without it",
+				);
+			}
+		})();
 		}); // ─── end startBackgroundJobs ─────────────────────────────────────────
 
 	// Stop everything startBackgroundJobs started, including the per-tenant

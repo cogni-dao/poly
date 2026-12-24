@@ -29,23 +29,23 @@
  */
 
 import type {
-	PolyAccountRecentAttemptsOwnerQuery,
-	PolyAccountRecentAttemptsQuery,
-	PolyAccountRecentAttemptsResponse,
-	PolyCopyTradeOrdersInput,
-	PolyCopyTradeOrdersOutput,
+  PolyAccountRecentAttemptsOwnerQuery,
+  PolyAccountRecentAttemptsQuery,
+  PolyAccountRecentAttemptsResponse,
+  PolyCopyTradeOrdersInput,
+  PolyCopyTradeOrdersOutput,
 } from "@cogni/poly-node-contracts";
 
 import {
-	getRecentAttemptsForAccount,
-	InvalidAttemptCapturedAtError,
-	InvalidAttemptCursorError,
+  getRecentAttemptsForAccount,
+  InvalidAttemptCapturedAtError,
+  InvalidAttemptCursorError,
 } from "@/features/wallet-analysis/server/copy-trade-attempts-read";
 import { listCopyTradeOrdersForAccount } from "@/features/wallet-analysis/server/copy-trade-orders-read";
 
 import type {
-	AccountReadHandler,
-	AccountReadStatus,
+  AccountReadHandler,
+  AccountReadStatus,
 } from "./execute-account-read";
 
 // ---------------------------------------------------------------------------
@@ -53,67 +53,67 @@ import type {
 // ---------------------------------------------------------------------------
 
 export const recentAttemptsAccountReadHandler: AccountReadHandler<
-	PolyAccountRecentAttemptsQuery,
-	PolyAccountRecentAttemptsResponse
+  PolyAccountRecentAttemptsQuery,
+  PolyAccountRecentAttemptsResponse
 > = (tx, input, accountId) => getRecentAttemptsForAccount(tx, input, accountId);
 
 /** Owner transport supplies the authorized account instead of accepting it on wire. */
 export const recentAttemptsOwnerAccountReadHandler: AccountReadHandler<
-	PolyAccountRecentAttemptsOwnerQuery,
-	PolyAccountRecentAttemptsResponse
+  PolyAccountRecentAttemptsOwnerQuery,
+  PolyAccountRecentAttemptsResponse
 > = (tx, input, accountId) =>
-	getRecentAttemptsForAccount(
-		tx,
-		{ ...input, billing_account_id: accountId },
-		accountId,
-	);
+  getRecentAttemptsForAccount(
+    tx,
+    { ...input, billing_account_id: accountId },
+    accountId,
+  );
 
 /**
  * An unparseable cursor or a future `captured_at` is a caller problem. The
  * executor renders both as the 400 a hand-written route would have raised.
  */
 export function classifyRecentAttemptsError(
-	error: unknown,
+  error: unknown,
 ): "invalid_input" | undefined {
-	return error instanceof InvalidAttemptCursorError ||
-		error instanceof InvalidAttemptCapturedAtError
-		? "invalid_input"
-		: undefined;
+  return error instanceof InvalidAttemptCursorError ||
+    error instanceof InvalidAttemptCapturedAtError
+    ? "invalid_input"
+    : undefined;
 }
 
 /** Tape counts, including the skip-rate signal this capability exists to expose. */
 export function recentAttemptsExtra(context: {
-	status: AccountReadStatus;
-	input:
-		| PolyAccountRecentAttemptsQuery
-		| PolyAccountRecentAttemptsOwnerQuery
-		| null;
-	data: PolyAccountRecentAttemptsResponse | null;
+  status: AccountReadStatus;
+  input:
+    | PolyAccountRecentAttemptsQuery
+    | PolyAccountRecentAttemptsOwnerQuery
+    | null;
+  data: PolyAccountRecentAttemptsResponse | null;
 }): Record<string, unknown> {
-	const data = context.data;
-	const base = context.input
-		? { modeFilter: context.input.mode, outcomeFilter: context.input.outcome }
-		: {};
-	if (context.status !== "ok" || !data) return base;
-	const skipped = data.attempts.filter(
-		(attempt) => attempt.decision.outcome === "skipped",
-	).length;
-	return {
-		...base,
-		attemptCount: data.attempts.length,
-		skippedCount: skipped,
-		placedCount: data.attempts.filter(
-			(attempt) => attempt.decision.outcome === "placed",
-		).length,
-		errorCount: data.attempts.filter(
-			(attempt) => attempt.decision.outcome === "error",
-		).length,
-		truncated: data.truncated,
-		hasNextPage: data.next_cursor !== null,
-		freshness: data.freshness.status,
-		attemptsMissingLedgerRow: data.completeness.attempts_missing_ledger_row,
-		complete: data.completeness.complete,
-	};
+  const data = context.data;
+  const base = context.input
+    ? { modeFilter: context.input.mode, outcomeFilter: context.input.outcome }
+    : {};
+  if (context.status !== "ok" || !data) return base;
+  const skipped = data.attempts.filter(
+    (attempt) => attempt.decision.outcome === "skipped",
+  ).length;
+  return {
+    ...base,
+    attemptCount: data.attempts.length,
+    skippedCount: skipped,
+    placedCount: data.attempts.filter(
+      (attempt) => attempt.decision.outcome === "placed",
+    ).length,
+    errorCount: data.attempts.filter(
+      (attempt) => attempt.decision.outcome === "error",
+    ).length,
+    truncated: data.truncated,
+    hasNextPage: data.next_cursor !== null,
+    freshness: data.freshness.status,
+    attemptsMissingLedgerRow: data.completeness.attempts_missing_ledger_row,
+    complete: data.completeness.complete,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -121,21 +121,21 @@ export function recentAttemptsExtra(context: {
 // ---------------------------------------------------------------------------
 
 export const copyTradeOrdersAccountReadHandler: AccountReadHandler<
-	PolyCopyTradeOrdersInput,
-	PolyCopyTradeOrdersOutput
+  PolyCopyTradeOrdersInput,
+  PolyCopyTradeOrdersOutput
 > = (tx, input, accountId) =>
-	listCopyTradeOrdersForAccount(tx, input, accountId);
+  listCopyTradeOrdersForAccount(tx, input, accountId);
 
 export function copyTradeOrdersExtra(context: {
-	status: AccountReadStatus;
-	input: PolyCopyTradeOrdersInput | null;
-	data: PolyCopyTradeOrdersOutput | null;
+  status: AccountReadStatus;
+  input: PolyCopyTradeOrdersInput | null;
+  data: PolyCopyTradeOrdersOutput | null;
 }): Record<string, unknown> {
-	return {
-		...(context.input?.status !== undefined
-			? { statusFilter: context.input.status }
-			: {}),
-		ordersCount:
-			context.status === "ok" && context.data ? context.data.orders.length : 0,
-	};
+  return {
+    ...(context.input?.status !== undefined
+      ? { statusFilter: context.input.status }
+      : {}),
+    ordersCount:
+      context.status === "ok" && context.data ? context.data.orders.length : 0,
+  };
 }

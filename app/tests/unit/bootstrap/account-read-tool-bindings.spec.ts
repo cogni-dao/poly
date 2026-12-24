@@ -16,53 +16,53 @@ import { POLY_ACCOUNT_READ_OPERATIONS } from "@cogni/poly-node-contracts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { env } = vi.hoisted(() => ({
-	env: { current: {} as Record<string, string | undefined> },
+  env: { current: {} as Record<string, string | undefined> },
 }));
 
 vi.mock("@/shared/env/server-env", () => ({ serverEnv: () => env.current }));
 vi.mock("@/bootstrap/poly-trader-wallet", () => ({
-	isPolyTraderWalletConfigured: () => true,
+  isPolyTraderWalletConfigured: () => true,
 }));
 vi.mock("@/bootstrap/poly-venue-open-orders", () => ({
-	readVenueOpenOrders: vi.fn(),
+  readVenueOpenOrders: vi.fn(),
 }));
 
 import { ACCOUNT_READ_TOOL_BINDINGS } from "@/bootstrap/capabilities/account-read-tool-bindings";
 import { ACCOUNT_READ_TERMINAL_EVENTS } from "@/features/capability-plane";
 
 beforeEach(() => {
-	env.current = { DEPLOY_ENVIRONMENT: "candidate-a", APP_BUILD_SHA: "abc123" };
+  env.current = { DEPLOY_ENVIRONMENT: "candidate-a", APP_BUILD_SHA: "abc123" };
 });
 
 describe("account read tool bindings", () => {
-	it("binds exactly the published catalog", () => {
-		expect(Object.keys(ACCOUNT_READ_TOOL_BINDINGS).sort()).toEqual(
-			POLY_ACCOUNT_READ_OPERATIONS.map((operation) => operation.id).sort(),
-		);
-	});
+  it("binds exactly the published catalog", () => {
+    expect(Object.keys(ACCOUNT_READ_TOOL_BINDINGS).sort()).toEqual(
+      POLY_ACCOUNT_READ_OPERATIONS.map((operation) => operation.id).sort(),
+    );
+  });
 
-	it.each(POLY_ACCOUNT_READ_OPERATIONS.map((operation) => operation.id))(
-		"%s builds a handler and reports on its own terminal event",
-		(id) => {
-			const binding = ACCOUNT_READ_TOOL_BINDINGS[id]();
+  it.each(POLY_ACCOUNT_READ_OPERATIONS.map((operation) => operation.id))(
+    "%s builds a handler and reports on its own terminal event",
+    (id) => {
+    const binding = ACCOUNT_READ_TOOL_BINDINGS[id]();
 
-			expect(binding.handler).toBeTypeOf("function");
-			expect(binding.eventName).toBe(ACCOUNT_READ_TERMINAL_EVENTS[id]);
-		},
-	);
+    expect(binding.handler).toBeTypeOf("function");
+    expect(binding.eventName).toBe(ACCOUNT_READ_TERMINAL_EVENTS[id]);
+    },
+  );
 
-	it("builds a fresh binding on every call", () => {
-		const id = "poly.account.portfolio-snapshot.v1";
-		expect(ACCOUNT_READ_TOOL_BINDINGS[id]()).not.toBe(
-			ACCOUNT_READ_TOOL_BINDINGS[id](),
-		);
-	});
+  it("builds a fresh binding on every call", () => {
+    const id = "poly.account.portfolio-snapshot.v1";
+    expect(ACCOUNT_READ_TOOL_BINDINGS[id]()).not.toBe(
+      ACCOUNT_READ_TOOL_BINDINGS[id](),
+    );
+  });
 
-	it("refuses to build the algorithm inventory without a deploy environment", () => {
-		env.current = { APP_BUILD_SHA: "abc123" };
-		// The runner turns this throw into a typed `read_failed`.
-		expect(() =>
-			ACCOUNT_READ_TOOL_BINDINGS["poly.account.algorithms.v1"](),
-		).toThrow("deploy_environment_missing");
-	});
+  it("refuses to build the algorithm inventory without a deploy environment", () => {
+    env.current = { APP_BUILD_SHA: "abc123" };
+    // The runner turns this throw into a typed `read_failed`.
+    expect(() =>
+      ACCOUNT_READ_TOOL_BINDINGS["poly.account.algorithms.v1"](),
+    ).toThrow("deploy_environment_missing");
+  });
 });

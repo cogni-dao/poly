@@ -48,12 +48,12 @@
  */
 
 import {
-	POLY_COPY_ATTEMPTS_MAX_LIMIT,
-	type PolyAccountRecentAttemptsQuery,
-	type PolyAccountRecentAttemptsResponse,
-	PolyAlgorithmIdSchema,
-	type PolyAttemptQuoteLeg,
-	type PolyCopyTradeAttempt,
+  POLY_COPY_ATTEMPTS_MAX_LIMIT,
+  type PolyAccountRecentAttemptsQuery,
+  type PolyAccountRecentAttemptsResponse,
+  PolyAlgorithmIdSchema,
+  type PolyAttemptQuoteLeg,
+  type PolyCopyTradeAttempt,
 } from "@cogni/poly-node-contracts";
 import { type SQL, sql } from "drizzle-orm";
 import type { AgentGrantTransaction } from "@/features/agent-grants/authorization";
@@ -81,134 +81,134 @@ const FRESHNESS_STALE_AFTER_SECONDS = 900;
 
 /** Opaque to clients; `(decided_at, id)` is the keyset tuple. */
 export type AttemptCursor = {
-	decidedAt: string;
-	attemptId: string;
+  decidedAt: string;
+  attemptId: string;
 };
 
 export class InvalidAttemptCursorError extends Error {
-	constructor() {
-		super("invalid_cursor");
-		this.name = "InvalidAttemptCursorError";
-	}
+  constructor() {
+    super("invalid_cursor");
+    this.name = "InvalidAttemptCursorError";
+  }
 }
 
 export class InvalidAttemptCapturedAtError extends Error {
-	constructor() {
-		super("captured_at_must_not_be_in_the_future");
-		this.name = "InvalidAttemptCapturedAtError";
-	}
+  constructor() {
+    super("captured_at_must_not_be_in_the_future");
+    this.name = "InvalidAttemptCapturedAtError";
+  }
 }
 
 export function encodeAttemptCursor(cursor: AttemptCursor): string {
-	return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
 }
 
 export function decodeAttemptCursor(value: string): AttemptCursor {
-	try {
-		const parsed: unknown = JSON.parse(
-			Buffer.from(value, "base64url").toString("utf8"),
-		);
-		if (!parsed || typeof parsed !== "object") throw new Error("invalid");
-		const record = parsed as Record<string, unknown>;
-		if (
-			typeof record.decidedAt !== "string" ||
-			!Number.isFinite(Date.parse(record.decidedAt)) ||
-			typeof record.attemptId !== "string" ||
-			record.attemptId.length === 0
-		) {
-			throw new Error("invalid");
-		}
-		return { decidedAt: record.decidedAt, attemptId: record.attemptId };
-	} catch {
-		throw new InvalidAttemptCursorError();
-	}
+  try {
+    const parsed: unknown = JSON.parse(
+      Buffer.from(value, "base64url").toString("utf8"),
+    );
+    if (!parsed || typeof parsed !== "object") throw new Error("invalid");
+    const record = parsed as Record<string, unknown>;
+    if (
+      typeof record.decidedAt !== "string" ||
+      !Number.isFinite(Date.parse(record.decidedAt)) ||
+      typeof record.attemptId !== "string" ||
+      record.attemptId.length === 0
+    ) {
+      throw new Error("invalid");
+    }
+    return { decidedAt: record.decidedAt, attemptId: record.attemptId };
+  } catch {
+    throw new InvalidAttemptCursorError();
+  }
 }
 
 type AttemptRow = {
-	attempt_id: string;
-	decided_at: Date | string;
-	target_id: string;
-	target_wallet: string | null;
-	fill_id: string;
-	market_id: string | null;
-	market_title: string | null;
-	outcome_label: string | null;
-	mode: string;
-	algorithm_id: string | null;
-	algorithm_version_id: string | null;
-	config_hash: string | null;
-	input_snapshot_id: string | null;
-	/** False when retention deleted the snapshot the decision still names. */
-	input_snapshot_present: boolean | null;
-	assignment_id: string | null;
-	correlation_id: string | null;
-	outcome: "placed" | "skipped" | "error";
-	reason: string | null;
-	intended_side: string | null;
-	intended_token_id: string | null;
-	intended_limit_price: string | number | null;
-	intended_size_usdc: string | number | null;
-	intended_detail?: string | null;
-	intended_quotes?: unknown;
-	intended_cancels?: unknown;
-	position_branch: string | null;
-	target_position_usdc: string | number | null;
-	exec_status: string | null;
-	exec_fill_count?: number | null;
-	exec_order_id: string | null;
-	exec_observed_at: Date | string | null;
-	exec_position_lifecycle: string | null;
-	exec_price: string | number | null;
-	exec_shares: string | number | null;
-	exec_fees_usdc: string | number | null;
-	exec_filled_size_usdc: string | number | null;
-	exec_position_gap_version: string | null;
-	exec_realized_fill_source: string | null;
-	exec_synced_at: Date | string | null;
-	exec_terminal_reason: string | null;
-	mark_price: string | number | null;
-	mark_observed_at: Date | string | null;
-	resolution: string | null;
-	resolution_payout: string | number | null;
-	resolution_resolved_at: Date | string | null;
+  attempt_id: string;
+  decided_at: Date | string;
+  target_id: string;
+  target_wallet: string | null;
+  fill_id: string;
+  market_id: string | null;
+  market_title: string | null;
+  outcome_label: string | null;
+  mode: string;
+  algorithm_id: string | null;
+  algorithm_version_id: string | null;
+  config_hash: string | null;
+  input_snapshot_id: string | null;
+  /** False when retention deleted the snapshot the decision still names. */
+  input_snapshot_present: boolean | null;
+  assignment_id: string | null;
+  correlation_id: string | null;
+  outcome: "placed" | "skipped" | "error";
+  reason: string | null;
+  intended_side: string | null;
+  intended_token_id: string | null;
+  intended_limit_price: string | number | null;
+  intended_size_usdc: string | number | null;
+  intended_detail?: string | null;
+  intended_quotes?: unknown;
+  intended_cancels?: unknown;
+  position_branch: string | null;
+  target_position_usdc: string | number | null;
+  exec_status: string | null;
+  exec_fill_count?: number | null;
+  exec_order_id: string | null;
+  exec_observed_at: Date | string | null;
+  exec_position_lifecycle: string | null;
+  exec_price: string | number | null;
+  exec_shares: string | number | null;
+  exec_fees_usdc: string | number | null;
+  exec_filled_size_usdc: string | number | null;
+  exec_position_gap_version: string | null;
+  exec_realized_fill_source: string | null;
+  exec_synced_at: Date | string | null;
+  exec_terminal_reason: string | null;
+  mark_price: string | number | null;
+  mark_observed_at: Date | string | null;
+  resolution: string | null;
+  resolution_payout: string | number | null;
+  resolution_resolved_at: Date | string | null;
 };
 
 const rowsOf = <T>(result: unknown): T[] =>
-	Array.isArray(result)
-		? (result as T[])
-		: (((result as { rows?: T[] }).rows ?? []) as T[]);
+  Array.isArray(result)
+    ? (result as T[])
+    : (((result as { rows?: T[] }).rows ?? []) as T[]);
 
 const nullableNumber = (value: string | number | null): number | null =>
-	value === null || value === undefined ? null : Number(value);
+  value === null || value === undefined ? null : Number(value);
 
 const toIso = (value: Date | string | null): string | null => {
-	if (value === null || value === undefined) return null;
-	const date = value instanceof Date ? value : new Date(value);
-	return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  if (value === null || value === undefined) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
 };
 
 const side = (value: string | null): "BUY" | "SELL" | null =>
-	value === "BUY" || value === "SELL" ? value : null;
+  value === "BUY" || value === "SELL" ? value : null;
 
 const mode = (value: string): "live" | "paper" =>
-	value === "paper" ? "paper" : "live";
+  value === "paper" ? "paper" : "live";
 
 function modeFilter(value: PolyAccountRecentAttemptsQuery["mode"]): SQL {
-	return value === "all" ? sql`TRUE` : sql`d.mode = ${value}`;
+  return value === "all" ? sql`TRUE` : sql`d.mode = ${value}`;
 }
 
 function outcomeFilter(value: PolyAccountRecentAttemptsQuery["outcome"]): SQL {
-	return value === "all" ? sql`TRUE` : sql`d.outcome = ${value}`;
+  return value === "all" ? sql`TRUE` : sql`d.outcome = ${value}`;
 }
 
 function windowFilter(query: PolyAccountRecentAttemptsQuery): SQL {
-	const lower = query.since
-		? sql`d.decided_at >= ${query.since}::timestamptz`
-		: sql`TRUE`;
-	const upper = query.until
-		? sql`d.decided_at < ${query.until}::timestamptz`
-		: sql`TRUE`;
-	return sql`${lower} AND ${upper}`;
+  const lower = query.since
+    ? sql`d.decided_at >= ${query.since}::timestamptz`
+    : sql`TRUE`;
+  const upper = query.until
+    ? sql`d.decided_at < ${query.until}::timestamptz`
+    : sql`TRUE`;
+  return sql`${lower} AND ${upper}`;
 }
 
 /**
@@ -217,22 +217,22 @@ function windowFilter(query: PolyAccountRecentAttemptsQuery): SQL {
  * added in migration 0076 instead of filtering after a sort.
  */
 function cursorFilter(cursor: AttemptCursor | null): SQL {
-	if (!cursor) return sql`TRUE`;
-	return sql`(d.decided_at, d.id) < (${cursor.decidedAt}::timestamptz, ${cursor.attemptId}::uuid)`;
+  if (!cursor) return sql`TRUE`;
+  return sql`(d.decided_at, d.id) < (${cursor.decidedAt}::timestamptz, ${cursor.attemptId}::uuid)`;
 }
 
 function targetFilter(targetId: string | undefined): SQL {
-	return targetId === undefined
-		? sql`TRUE`
-		: sql`d.target_id = ${targetId}::uuid`;
+  return targetId === undefined
+    ? sql`TRUE`
+    : sql`d.target_id = ${targetId}::uuid`;
 }
 
 function algorithmFilter(
-	algorithmId: PolyAccountRecentAttemptsQuery["algorithm_id"],
+  algorithmId: PolyAccountRecentAttemptsQuery["algorithm_id"],
 ): SQL {
-	return algorithmId === undefined
-		? sql`TRUE`
-		: sql`d.algorithm_id = ${algorithmId}`;
+  return algorithmId === undefined
+    ? sql`TRUE`
+    : sql`d.algorithm_id = ${algorithmId}`;
 }
 
 /**
@@ -240,12 +240,12 @@ function algorithmFilter(
  * and assert the keyset index is used rather than a sort over the account.
  */
 export function copyTradeAttemptsSelect(
-	query: PolyAccountRecentAttemptsQuery,
-	capturedAt: string,
-	cursor: AttemptCursor | null,
-	limit: number,
+  query: PolyAccountRecentAttemptsQuery,
+  capturedAt: string,
+  cursor: AttemptCursor | null,
+  limit: number,
 ): SQL {
-	const resolvedIntendedToken = sql`COALESCE(
+  const resolvedIntendedToken = sql`COALESCE(
     NULLIF(d.intent->>'token_id', ''),
     CASE
       WHEN jsonb_typeof(d.intent->'plan'->'quotes') = 'array'
@@ -253,7 +253,7 @@ export function copyTradeAttemptsSelect(
       THEN NULLIF(d.intent->'plan'->'quotes'->0->>'tokenId', '')
     END
   )`;
-	return sql`
+  return sql`
     SELECT
       d.id::text                                        AS attempt_id,
       d.decided_at,
@@ -391,334 +391,334 @@ export function copyTradeAttemptsSelect(
 
 /** @internal Exported for the public truth-gating contract test. */
 export function toExecuted(row: AttemptRow): PolyCopyTradeAttempt["executed"] {
-	const observedAt = toIso(row.exec_observed_at);
-	if (row.exec_status !== null && observedAt !== null) {
-		const positionGapV3 = row.exec_position_gap_version === "3";
-		const sourceVerified =
-			row.exec_realized_fill_source === "clob_associated_trades" ||
-			row.exec_realized_fill_source === "data_api_activity_position";
-		const rawPrice = nullableNumber(row.exec_price);
-		const rawShares = nullableNumber(row.exec_shares);
-		const rawNotional = nullableNumber(row.exec_filled_size_usdc);
-		const verifiedPositionGapFill =
-			positionGapV3 &&
-			sourceVerified &&
-			rawPrice !== null &&
-			rawPrice >= 0 &&
-			rawShares !== null &&
-			rawShares > 0 &&
-			rawNotional !== null &&
-			rawNotional > 0;
-		const price = positionGapV3 && !verifiedPositionGapFill ? null : rawPrice;
-		const shares = positionGapV3 && !verifiedPositionGapFill ? null : rawShares;
-		const fillAccounting = positionGapV3
-			? verifiedPositionGapFill
-				? {
-						status: "verified" as const,
-						source: row.exec_realized_fill_source as
-							| "clob_associated_trades"
-							| "data_api_activity_position",
-						matched_order_count: 1,
-						realized_shares: rawShares,
-						realized_entry_notional_usdc: rawNotional,
-					}
-				: {
-						status: "pending" as const,
-						source: "clob_order_receipt" as const,
-					}
-			: null;
-		return {
-			availability: "observed",
-			status: row.exec_status,
-			...(typeof row.exec_fill_count === "number" && row.exec_fill_count >= 1
-				? { fill_count: row.exec_fill_count }
-				: {}),
-			order_id: row.exec_order_id,
-			observed_at: observedAt,
-			position_lifecycle: row.exec_position_lifecycle,
-			price,
-			shares,
-			fees_usdc:
-				positionGapV3 && !verifiedPositionGapFill
-					? null
-					: nullableNumber(row.exec_fees_usdc),
-			// Executed notional is only knowable once realized fills land. For mixed-token
-			// multi-fill maker rows, price is null while summed notional remains exact.
-			filled_size_usdc: positionGapV3
-				? verifiedPositionGapFill
-					? rawNotional
-					: null
-				: (rawNotional ??
-					(price !== null && shares !== null ? price * shares : null)),
-			fill_accounting: fillAccounting,
-			terminal_reason: row.exec_terminal_reason,
-			synced_at: toIso(row.exec_synced_at),
-		};
-	}
-	if (row.outcome === "placed") {
-		// Decision says placed, ledger has nothing. A real inconsistency.
-		return {
-			availability: "ledger_row_missing",
-			reason: "placed_decision_without_ledger_row",
-		};
-	}
-	return {
-		availability: "no_order_placed",
-		reason: row.outcome === "error" ? "decision_errored" : "decision_skipped",
-	};
+  const observedAt = toIso(row.exec_observed_at);
+  if (row.exec_status !== null && observedAt !== null) {
+    const positionGapV3 = row.exec_position_gap_version === "3";
+    const sourceVerified =
+      row.exec_realized_fill_source === "clob_associated_trades" ||
+      row.exec_realized_fill_source === "data_api_activity_position";
+    const rawPrice = nullableNumber(row.exec_price);
+    const rawShares = nullableNumber(row.exec_shares);
+    const rawNotional = nullableNumber(row.exec_filled_size_usdc);
+    const verifiedPositionGapFill =
+      positionGapV3 &&
+      sourceVerified &&
+      rawPrice !== null &&
+      rawPrice >= 0 &&
+      rawShares !== null &&
+      rawShares > 0 &&
+      rawNotional !== null &&
+      rawNotional > 0;
+    const price = positionGapV3 && !verifiedPositionGapFill ? null : rawPrice;
+    const shares = positionGapV3 && !verifiedPositionGapFill ? null : rawShares;
+    const fillAccounting = positionGapV3
+      ? verifiedPositionGapFill
+        ? {
+            status: "verified" as const,
+            source: row.exec_realized_fill_source as
+              | "clob_associated_trades"
+              | "data_api_activity_position",
+            matched_order_count: 1,
+            realized_shares: rawShares,
+            realized_entry_notional_usdc: rawNotional,
+          }
+        : {
+            status: "pending" as const,
+            source: "clob_order_receipt" as const,
+          }
+      : null;
+    return {
+      availability: "observed",
+      status: row.exec_status,
+      ...(typeof row.exec_fill_count === "number" && row.exec_fill_count >= 1
+        ? { fill_count: row.exec_fill_count }
+        : {}),
+      order_id: row.exec_order_id,
+      observed_at: observedAt,
+      position_lifecycle: row.exec_position_lifecycle,
+      price,
+      shares,
+      fees_usdc:
+        positionGapV3 && !verifiedPositionGapFill
+          ? null
+          : nullableNumber(row.exec_fees_usdc),
+      // Executed notional is only knowable once realized fills land. For mixed-token
+      // multi-fill maker rows, price is null while summed notional remains exact.
+      filled_size_usdc: positionGapV3
+        ? verifiedPositionGapFill
+          ? rawNotional
+          : null
+        : (rawNotional ??
+          (price !== null && shares !== null ? price * shares : null)),
+      fill_accounting: fillAccounting,
+      terminal_reason: row.exec_terminal_reason,
+      synced_at: toIso(row.exec_synced_at),
+    };
+  }
+  if (row.outcome === "placed") {
+    // Decision says placed, ledger has nothing. A real inconsistency.
+    return {
+      availability: "ledger_row_missing",
+      reason: "placed_decision_without_ledger_row",
+    };
+  }
+  return {
+    availability: "no_order_placed",
+    reason: row.outcome === "error" ? "decision_errored" : "decision_skipped",
+  };
 }
 
 function toMark(row: AttemptRow): PolyCopyTradeAttempt["mark"] {
-	if (row.intended_token_id === null) {
-		return { availability: "unavailable", reason: "no_token_id_on_attempt" };
-	}
-	const price = nullableNumber(row.mark_price);
-	const observedAt = toIso(row.mark_observed_at);
-	if (price === null || observedAt === null) {
-		return { availability: "unavailable", reason: "no_mark_on_file" };
-	}
-	return { availability: "available", price, observed_at: observedAt };
+  if (row.intended_token_id === null) {
+    return { availability: "unavailable", reason: "no_token_id_on_attempt" };
+  }
+  const price = nullableNumber(row.mark_price);
+  const observedAt = toIso(row.mark_observed_at);
+  if (price === null || observedAt === null) {
+    return { availability: "unavailable", reason: "no_mark_on_file" };
+  }
+  return { availability: "available", price, observed_at: observedAt };
 }
 
 function toResolution(
-	row: AttemptRow,
+  row: AttemptRow,
 ): PolyCopyTradeAttempt["outcome_resolution"] {
-	if (row.intended_token_id === null) {
-		return { availability: "unavailable", reason: "no_token_id_on_attempt" };
-	}
-	if (row.resolution === null) {
-		return { availability: "unavailable", reason: "market_unresolved" };
-	}
-	const resolution =
-		row.resolution === "winner" || row.resolution === "loser"
-			? row.resolution
-			: "unknown";
-	return {
-		availability: "resolved",
-		resolution,
-		payout: nullableNumber(row.resolution_payout),
-		resolved_at: toIso(row.resolution_resolved_at),
-	};
+  if (row.intended_token_id === null) {
+    return { availability: "unavailable", reason: "no_token_id_on_attempt" };
+  }
+  if (row.resolution === null) {
+    return { availability: "unavailable", reason: "market_unresolved" };
+  }
+  const resolution =
+    row.resolution === "winner" || row.resolution === "loser"
+      ? row.resolution
+      : "unknown";
+  return {
+    availability: "resolved",
+    resolution,
+    payout: nullableNumber(row.resolution_payout),
+    resolved_at: toIso(row.resolution_resolved_at),
+  };
 }
 
 function normalizeMakerQuotes(raw: unknown): PolyAttemptQuoteLeg[] {
-	const parsed =
-		typeof raw === "string"
-			? (() => {
-					try {
-						return JSON.parse(raw) as unknown;
-					} catch {
-						return null;
-					}
-				})()
-			: raw;
-	if (!Array.isArray(parsed)) return [];
-	const legs: PolyAttemptQuoteLeg[] = [];
-	for (const item of parsed) {
-		if (!item || typeof item !== "object") continue;
-		const record = item as Record<string, unknown>;
-		const tokenId =
-			typeof record.tokenId === "string" ? record.tokenId.trim() : "";
-		const limitPrice = Number(record.limitPrice);
-		const shares = Number(record.shares);
-		if (
-			tokenId.length === 0 ||
-			!Number.isFinite(limitPrice) ||
-			limitPrice < 0 ||
-			!Number.isFinite(shares) ||
-			shares < 0
-		) {
-			continue;
-		}
-		const rawNotional = Number(record.sizeUsdc);
-		const sizeUsdc =
-			Number.isFinite(rawNotional) && rawNotional >= 0
-				? rawNotional
-				: Math.round(limitPrice * shares * 1_000_000) / 1_000_000;
-		const quoteSide = record.side === "SELL" ? "SELL" : "BUY";
-		const outcome =
-			typeof record.outcome === "string" && record.outcome.trim().length > 0
-				? record.outcome.trim()
-				: null;
-		legs.push({
-			token_id: tokenId,
-			outcome,
-			side: quoteSide,
-			limit_price: limitPrice,
-			shares,
-			size_usdc: sizeUsdc,
-		});
-	}
-	return legs;
+  const parsed =
+    typeof raw === "string"
+      ? (() => {
+          try {
+            return JSON.parse(raw) as unknown;
+          } catch {
+            return null;
+          }
+        })()
+      : raw;
+  if (!Array.isArray(parsed)) return [];
+  const legs: PolyAttemptQuoteLeg[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const tokenId =
+      typeof record.tokenId === "string" ? record.tokenId.trim() : "";
+    const limitPrice = Number(record.limitPrice);
+    const shares = Number(record.shares);
+    if (
+      tokenId.length === 0 ||
+      !Number.isFinite(limitPrice) ||
+      limitPrice < 0 ||
+      !Number.isFinite(shares) ||
+      shares < 0
+    ) {
+      continue;
+    }
+    const rawNotional = Number(record.sizeUsdc);
+    const sizeUsdc =
+      Number.isFinite(rawNotional) && rawNotional >= 0
+        ? rawNotional
+        : Math.round(limitPrice * shares * 1_000_000) / 1_000_000;
+    const quoteSide = record.side === "SELL" ? "SELL" : "BUY";
+    const outcome =
+      typeof record.outcome === "string" && record.outcome.trim().length > 0
+        ? record.outcome.trim()
+        : null;
+    legs.push({
+      token_id: tokenId,
+      outcome,
+      side: quoteSide,
+      limit_price: limitPrice,
+      shares,
+      size_usdc: sizeUsdc,
+    });
+  }
+  return legs;
 }
 
 function foldIntended(row: AttemptRow): PolyCopyTradeAttempt["intended"] {
-	const quotes = normalizeMakerQuotes(row.intended_quotes);
-	const cancelsParsed =
-		typeof row.intended_cancels === "string"
-			? (() => {
-					try {
-						return JSON.parse(row.intended_cancels) as unknown;
-					} catch {
-						return null;
-					}
-				})()
-			: row.intended_cancels;
-	const cancelCount = Array.isArray(cancelsParsed)
-		? cancelsParsed.length
-		: undefined;
-	const detail =
-		typeof row.intended_detail === "string" &&
-		row.intended_detail.trim().length > 0
-			? row.intended_detail.trim().slice(0, 160)
-			: undefined;
+  const quotes = normalizeMakerQuotes(row.intended_quotes);
+  const cancelsParsed =
+    typeof row.intended_cancels === "string"
+      ? (() => {
+          try {
+            return JSON.parse(row.intended_cancels) as unknown;
+          } catch {
+            return null;
+          }
+        })()
+      : row.intended_cancels;
+  const cancelCount = Array.isArray(cancelsParsed)
+    ? cancelsParsed.length
+    : undefined;
+  const detail =
+    typeof row.intended_detail === "string" &&
+    row.intended_detail.trim().length > 0
+      ? row.intended_detail.trim().slice(0, 160)
+      : undefined;
 
-	let foldedSide = side(row.intended_side);
-	let tokenId = row.intended_token_id;
-	let limitPrice = nullableNumber(row.intended_limit_price);
-	let sizeUsdc = nullableNumber(row.intended_size_usdc);
+  let foldedSide = side(row.intended_side);
+  let tokenId = row.intended_token_id;
+  let limitPrice = nullableNumber(row.intended_limit_price);
+  let sizeUsdc = nullableNumber(row.intended_size_usdc);
 
-	const firstQuote = quotes[0];
-	if (quotes.length === 1 && firstQuote) {
-		foldedSide = foldedSide ?? firstQuote.side;
-		tokenId = tokenId ?? firstQuote.token_id;
-		limitPrice = limitPrice ?? firstQuote.limit_price;
-		sizeUsdc = sizeUsdc ?? firstQuote.size_usdc;
-	} else if (quotes.length >= 2) {
-		const uniqueSides = new Set(quotes.map((q) => q.side));
-		foldedSide =
-			foldedSide ??
-			(uniqueSides.size === 1 ? (firstQuote?.side ?? null) : null);
-		sizeUsdc =
-			sizeUsdc ??
-			Math.round(quotes.reduce((sum, q) => sum + q.size_usdc, 0) * 1_000_000) /
-				1_000_000;
-	}
+  const firstQuote = quotes[0];
+  if (quotes.length === 1 && firstQuote) {
+    foldedSide = foldedSide ?? firstQuote.side;
+    tokenId = tokenId ?? firstQuote.token_id;
+    limitPrice = limitPrice ?? firstQuote.limit_price;
+    sizeUsdc = sizeUsdc ?? firstQuote.size_usdc;
+  } else if (quotes.length >= 2) {
+    const uniqueSides = new Set(quotes.map((q) => q.side));
+    foldedSide =
+      foldedSide ??
+      (uniqueSides.size === 1 ? (firstQuote?.side ?? null) : null);
+    sizeUsdc =
+      sizeUsdc ??
+      Math.round(quotes.reduce((sum, q) => sum + q.size_usdc, 0) * 1_000_000) /
+        1_000_000;
+  }
 
-	return {
-		side: foldedSide,
-		token_id: tokenId,
-		limit_price: limitPrice,
-		size_usdc: sizeUsdc,
-		position_branch: row.position_branch,
-		target_position_usdc: nullableNumber(row.target_position_usdc),
-		...(detail !== undefined ? { detail } : {}),
-		...(cancelCount !== undefined ? { cancel_count: cancelCount } : {}),
-		...(quotes.length > 0 ? { quotes } : {}),
-	};
+  return {
+    side: foldedSide,
+    token_id: tokenId,
+    limit_price: limitPrice,
+    size_usdc: sizeUsdc,
+    position_branch: row.position_branch,
+    target_position_usdc: nullableNumber(row.target_position_usdc),
+    ...(detail !== undefined ? { detail } : {}),
+    ...(cancelCount !== undefined ? { cancel_count: cancelCount } : {}),
+    ...(quotes.length > 0 ? { quotes } : {}),
+  };
 }
 
 const CONDITION_HEX_RE = /^0x[0-9a-f]{64}$/;
 const PLACEHOLDER_TITLE_RE =
-	/^(UNKNOWN|Polymarket|Market 0x[0-9a-f]+([.][.][.])?)$/i;
+  /^(UNKNOWN|Polymarket|Market 0x[0-9a-f]+([.][.][.])?)$/i;
 
 function isMissingOrPlaceholderTitle(
 	title: string | null | undefined,
 ): boolean {
-	const trimmed = title?.trim() ?? "";
-	return trimmed.length === 0 || PLACEHOLDER_TITLE_RE.test(trimmed);
+  const trimmed = title?.trim() ?? "";
+  return trimmed.length === 0 || PLACEHOLDER_TITLE_RE.test(trimmed);
 }
 
 export function foldCorrelatedFillStatus(
-	statuses: readonly string[],
-	hasFilledShares: boolean,
+  statuses: readonly string[],
+  hasFilledShares: boolean,
 ): string {
-	if (statuses.length > 0 && statuses.every((s) => s === "filled")) {
-		return "filled";
-	}
-	if (
-		statuses.includes("partial") ||
-		hasFilledShares ||
-		(statuses.includes("filled") && !statuses.includes("error"))
-	) {
-		return "partial";
-	}
-	return (
-		["error", "open", "pending", "canceled"].find((candidate) =>
-			statuses.includes(candidate),
-		) ??
-		statuses[0] ??
-		"error"
-	);
+  if (statuses.length > 0 && statuses.every((s) => s === "filled")) {
+    return "filled";
+  }
+  if (
+    statuses.includes("partial") ||
+    hasFilledShares ||
+    (statuses.includes("filled") && !statuses.includes("error"))
+  ) {
+    return "partial";
+  }
+  return (
+    ["error", "open", "pending", "canceled"].find((candidate) =>
+      statuses.includes(candidate),
+    ) ??
+    statuses[0] ??
+    "error"
+  );
 }
 
 type CorrelatedFillAggregateRow = {
-	correlation_id: string;
-	mode: string;
-	fill_count: number | string;
-	statuses: unknown;
-	any_positive_filled_shares: boolean | null;
-	order_id: string | null;
-	observed_at: Date | string;
-	synced_at: Date | string | null;
-	position_lifecycle: string | null;
-	shares: string | number | null;
-	filled_size_usdc: string | number | null;
-	fees_usdc: string | number | null;
-	single_token_id: string | null;
-	token_count: number | string;
-	null_token_count: number | string;
-	single_price: string | number | null;
-	terminal_reason: string | null;
+  correlation_id: string;
+  mode: string;
+  fill_count: number | string;
+  statuses: unknown;
+  any_positive_filled_shares: boolean | null;
+  order_id: string | null;
+  observed_at: Date | string;
+  synced_at: Date | string | null;
+  position_lifecycle: string | null;
+  shares: string | number | null;
+  filled_size_usdc: string | number | null;
+  fees_usdc: string | number | null;
+  single_token_id: string | null;
+  token_count: number | string;
+  null_token_count: number | string;
+  single_price: string | number | null;
+  terminal_reason: string | null;
 };
 
 function parseStatuses(raw: unknown): string[] {
-	if (Array.isArray(raw)) {
-		return raw.filter(
-			(v): v is string => typeof v === "string" && v.length > 0,
-		);
-	}
-	if (typeof raw === "string") {
-		const trimmed = raw.trim();
-		if (trimmed.startsWith("[")) {
-			try {
-				const parsed: unknown = JSON.parse(trimmed);
-				return Array.isArray(parsed)
-					? parsed.filter(
-							(v): v is string => typeof v === "string" && v.length > 0,
-						)
-					: [];
-			} catch {
-				return [];
-			}
-		}
-		return trimmed
-			.replace(/^\{|\}$/g, "")
-			.split(",")
-			.filter(Boolean);
-	}
-	return [];
+  if (Array.isArray(raw)) {
+    return raw.filter(
+      (v): v is string => typeof v === "string" && v.length > 0,
+    );
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        return Array.isArray(parsed)
+          ? parsed.filter(
+              (v): v is string => typeof v === "string" && v.length > 0,
+            )
+          : [];
+      } catch {
+        return [];
+      }
+    }
+    return trimmed
+      .replace(/^\{|\}$/g, "")
+      .split(",")
+      .filter(Boolean);
+  }
+  return [];
 }
 
 async function hydrateMissingConditionTitles(
-	tx: AgentGrantTransaction,
-	page: AttemptRow[],
-	capturedAt: string,
+  tx: AgentGrantTransaction,
+  page: AttemptRow[],
+  capturedAt: string,
 ): Promise<void> {
-	const missingCids = [
-		...new Set(
-			page
-				.filter((row) => isMissingOrPlaceholderTitle(row.market_title))
-				.map((row) =>
-					(row.market_id ?? "")
-						.replace(/^prediction-market:polymarket:/, "")
-						.trim()
-						.toLowerCase(),
-				)
-				.filter((cid) => CONDITION_HEX_RE.test(cid)),
-		),
-	];
-	if (missingCids.length === 0) return;
+  const missingCids = [
+    ...new Set(
+      page
+        .filter((row) => isMissingOrPlaceholderTitle(row.market_title))
+        .map((row) =>
+          (row.market_id ?? "")
+            .replace(/^prediction-market:polymarket:/, "")
+            .trim()
+            .toLowerCase(),
+        )
+        .filter((cid) => CONDITION_HEX_RE.test(cid)),
+    ),
+  ];
+  if (missingCids.length === 0) return;
 
-	const cidValues = sql.join(
-		missingCids.map((cid) => sql`(${cid}::text)`),
-		sql`, `,
-	);
-	const titleRows = rowsOf<{
-		condition_id_lower: string;
-		market_title: string | null;
-	}>(
-		await tx.execute(sql`
+  const cidValues = sql.join(
+    missingCids.map((cid) => sql`(${cid}::text)`),
+    sql`, `,
+  );
+  const titleRows = rowsOf<{
+    condition_id_lower: string;
+    market_title: string | null;
+  }>(
+    await tx.execute(sql`
       SELECT k.cid AS condition_id_lower, meta.market_title
       FROM (VALUES ${cidValues}) AS k(cid)
       CROSS JOIN LATERAL (
@@ -732,54 +732,54 @@ async function hydrateMissingConditionTitles(
         LIMIT 1
       ) meta
     `),
-	);
-	const titleByCid = new Map<string, string>();
-	for (const r of titleRows) {
-		if (r.market_title && !isMissingOrPlaceholderTitle(r.market_title)) {
-			titleByCid.set(r.condition_id_lower.toLowerCase(), r.market_title.trim());
-		}
-	}
-	for (const row of page) {
-		if (!isMissingOrPlaceholderTitle(row.market_title)) continue;
-		const cid = (row.market_id ?? "")
-			.replace(/^prediction-market:polymarket:/, "")
-			.trim()
-			.toLowerCase();
-		const resolved = titleByCid.get(cid);
-		if (resolved) row.market_title = resolved;
-	}
+  );
+  const titleByCid = new Map<string, string>();
+  for (const r of titleRows) {
+    if (r.market_title && !isMissingOrPlaceholderTitle(r.market_title)) {
+      titleByCid.set(r.condition_id_lower.toLowerCase(), r.market_title.trim());
+    }
+  }
+  for (const row of page) {
+    if (!isMissingOrPlaceholderTitle(row.market_title)) continue;
+    const cid = (row.market_id ?? "")
+      .replace(/^prediction-market:polymarket:/, "")
+      .trim()
+      .toLowerCase();
+    const resolved = titleByCid.get(cid);
+    if (resolved) row.market_title = resolved;
+  }
 }
 
 async function hydrateCorrelatedMakerFills(
-	tx: AgentGrantTransaction,
-	accountId: string,
-	page: AttemptRow[],
-	capturedAt: string,
+  tx: AgentGrantTransaction,
+  accountId: string,
+  page: AttemptRow[],
+  capturedAt: string,
 ): Promise<void> {
-	const unmatched = page.filter(
-		(row) =>
-			row.outcome === "placed" &&
-			row.exec_status === null &&
-			Boolean(row.correlation_id),
-	);
-	const uniquePairs = new Map<string, { cid: string; mode: string }>();
-	for (const r of unmatched) {
-		if (!r.correlation_id) continue;
-		const key = `${r.correlation_id}\u0000${r.mode}`;
-		if (!uniquePairs.has(key)) {
-			uniquePairs.set(key, { cid: r.correlation_id, mode: r.mode });
-		}
-	}
-	if (uniquePairs.size === 0) return;
+  const unmatched = page.filter(
+    (row) =>
+      row.outcome === "placed" &&
+      row.exec_status === null &&
+      Boolean(row.correlation_id),
+  );
+  const uniquePairs = new Map<string, { cid: string; mode: string }>();
+  for (const r of unmatched) {
+    if (!r.correlation_id) continue;
+    const key = `${r.correlation_id}\u0000${r.mode}`;
+    if (!uniquePairs.has(key)) {
+      uniquePairs.set(key, { cid: r.correlation_id, mode: r.mode });
+    }
+  }
+  if (uniquePairs.size === 0) return;
 
-	const pairValues = sql.join(
-		[...uniquePairs.values()].map(
-			(p) => sql`(${p.cid}::text, ${p.mode}::text)`,
-		),
-		sql`, `,
-	);
-	const aggRows = rowsOf<CorrelatedFillAggregateRow>(
-		await tx.execute(sql`
+  const pairValues = sql.join(
+    [...uniquePairs.values()].map(
+      (p) => sql`(${p.cid}::text, ${p.mode}::text)`,
+    ),
+    sql`, `,
+  );
+  const aggRows = rowsOf<CorrelatedFillAggregateRow>(
+    await tx.execute(sql`
       SELECT
         k.cid AS correlation_id,
         k.mode AS mode,
@@ -846,101 +846,101 @@ async function hydrateCorrelatedMakerFills(
       ) agg
       WHERE agg.fill_count > 0
     `),
-	);
+  );
 
-	const byKey = new Map<string, CorrelatedFillAggregateRow>();
-	for (const agg of aggRows) {
-		byKey.set(`${agg.correlation_id}\u0000${agg.mode}`, agg);
-	}
+  const byKey = new Map<string, CorrelatedFillAggregateRow>();
+  for (const agg of aggRows) {
+    byKey.set(`${agg.correlation_id}\u0000${agg.mode}`, agg);
+  }
 
-	for (const row of unmatched) {
-		const agg = byKey.get(`${row.correlation_id}\u0000${row.mode}`);
-		if (!agg) continue;
+  for (const row of unmatched) {
+    const agg = byKey.get(`${row.correlation_id}\u0000${row.mode}`);
+    if (!agg) continue;
 
-		const fillCount = Number(agg.fill_count);
-		const statuses = parseStatuses(agg.statuses);
-		const shares = nullableNumber(agg.shares);
-		const notional = nullableNumber(agg.filled_size_usdc);
-		const fees = nullableNumber(agg.fees_usdc);
-		const tokenCount = Number(agg.token_count);
-		const nullTokenCount = Number(agg.null_token_count);
-		const hasFilledShares =
-			agg.any_positive_filled_shares === true ||
-			(shares !== null && shares > 0);
+    const fillCount = Number(agg.fill_count);
+    const statuses = parseStatuses(agg.statuses);
+    const shares = nullableNumber(agg.shares);
+    const notional = nullableNumber(agg.filled_size_usdc);
+    const fees = nullableNumber(agg.fees_usdc);
+    const tokenCount = Number(agg.token_count);
+    const nullTokenCount = Number(agg.null_token_count);
+    const hasFilledShares =
+      agg.any_positive_filled_shares === true ||
+      (shares !== null && shares > 0);
 
-		row.exec_status = foldCorrelatedFillStatus(statuses, hasFilledShares);
-		row.exec_fill_count = fillCount;
-		row.exec_order_id = fillCount === 1 ? agg.order_id : null;
-		row.exec_observed_at = agg.observed_at;
-		row.exec_synced_at = agg.synced_at;
-		row.exec_position_lifecycle = agg.position_lifecycle;
-		row.exec_shares = shares;
-		row.exec_filled_size_usdc =
-			notional !== null ? Math.round(notional * 1_000_000) / 1_000_000 : null;
-		row.exec_fees_usdc =
-			fees !== null ? Math.round(fees * 1_000_000) / 1_000_000 : null;
-		row.exec_price =
-			tokenCount === 1 &&
-			nullTokenCount === 0 &&
-			shares !== null &&
-			shares > 0 &&
-			notional !== null
-				? Math.round((notional / shares) * 1_000_000) / 1_000_000
-				: fillCount === 1
-					? agg.single_price
-					: null;
-		row.exec_terminal_reason = agg.terminal_reason;
-	}
+    row.exec_status = foldCorrelatedFillStatus(statuses, hasFilledShares);
+    row.exec_fill_count = fillCount;
+    row.exec_order_id = fillCount === 1 ? agg.order_id : null;
+    row.exec_observed_at = agg.observed_at;
+    row.exec_synced_at = agg.synced_at;
+    row.exec_position_lifecycle = agg.position_lifecycle;
+    row.exec_shares = shares;
+    row.exec_filled_size_usdc =
+      notional !== null ? Math.round(notional * 1_000_000) / 1_000_000 : null;
+    row.exec_fees_usdc =
+      fees !== null ? Math.round(fees * 1_000_000) / 1_000_000 : null;
+    row.exec_price =
+      tokenCount === 1 &&
+      nullTokenCount === 0 &&
+      shares !== null &&
+      shares > 0 &&
+      notional !== null
+        ? Math.round((notional / shares) * 1_000_000) / 1_000_000
+        : fillCount === 1
+          ? agg.single_price
+          : null;
+    row.exec_terminal_reason = agg.terminal_reason;
+  }
 }
 
 function toAttempt(row: AttemptRow, fallbackIso: string): PolyCopyTradeAttempt {
-	const parsedAlgorithmId = PolyAlgorithmIdSchema.safeParse(row.algorithm_id);
-	const algorithm =
-		parsedAlgorithmId.success &&
-		row.algorithm_version_id &&
-		row.config_hash &&
-		row.input_snapshot_id &&
-		row.assignment_id &&
-		row.correlation_id
-			? ({
-					availability: "observed" as const,
-					algorithm_id: parsedAlgorithmId.data,
-					algorithm_version_id: row.algorithm_version_id,
-					config_hash: row.config_hash,
-					input_snapshot_id: row.input_snapshot_id,
-					assignment_id: row.assignment_id,
-					correlation_id: row.correlation_id,
-				} as const)
-			: ({
-					availability: "unavailable" as const,
-					reason: "legacy_attempt_without_lineage" as const,
-				} as const);
-	// Retention deletes unreferenced snapshots after 48h; a skipped decision can still name one.
-	const expired =
-		algorithm.availability === "observed" &&
-		row.input_snapshot_present === false;
-	return {
-		attempt_id: row.attempt_id,
-		decided_at: toIso(row.decided_at) ?? fallbackIso,
-		target_id: row.target_id,
-		target_wallet: row.target_wallet,
-		fill_id: row.fill_id,
-		market_id: row.market_id,
-		market_title: row.market_title,
-		outcome_label: row.outcome_label,
-		mode: mode(row.mode),
-		algorithm: expired
-			? ({
-					availability: "unavailable" as const,
-					reason: "input_snapshot_expired" as const,
-				} as const)
-			: algorithm,
-		decision: { outcome: row.outcome, reason: row.reason },
-		intended: foldIntended(row),
-		executed: toExecuted(row),
-		mark: toMark(row),
-		outcome_resolution: toResolution(row),
-	};
+  const parsedAlgorithmId = PolyAlgorithmIdSchema.safeParse(row.algorithm_id);
+  const algorithm =
+    parsedAlgorithmId.success &&
+    row.algorithm_version_id &&
+    row.config_hash &&
+    row.input_snapshot_id &&
+    row.assignment_id &&
+    row.correlation_id
+      ? ({
+          availability: "observed" as const,
+          algorithm_id: parsedAlgorithmId.data,
+          algorithm_version_id: row.algorithm_version_id,
+          config_hash: row.config_hash,
+          input_snapshot_id: row.input_snapshot_id,
+          assignment_id: row.assignment_id,
+          correlation_id: row.correlation_id,
+        } as const)
+      : ({
+          availability: "unavailable" as const,
+          reason: "legacy_attempt_without_lineage" as const,
+        } as const);
+  // Retention deletes unreferenced snapshots after 48h; a skipped decision can still name one.
+  const expired =
+    algorithm.availability === "observed" &&
+    row.input_snapshot_present === false;
+  return {
+    attempt_id: row.attempt_id,
+    decided_at: toIso(row.decided_at) ?? fallbackIso,
+    target_id: row.target_id,
+    target_wallet: row.target_wallet,
+    fill_id: row.fill_id,
+    market_id: row.market_id,
+    market_title: row.market_title,
+    outcome_label: row.outcome_label,
+    mode: mode(row.mode),
+    algorithm: expired
+      ? ({
+          availability: "unavailable" as const,
+          reason: "input_snapshot_expired" as const,
+        } as const)
+      : algorithm,
+    decision: { outcome: row.outcome, reason: row.reason },
+    intended: foldIntended(row),
+    executed: toExecuted(row),
+    mark: toMark(row),
+    outcome_resolution: toResolution(row),
+  };
 }
 
 /**
@@ -951,46 +951,46 @@ function toAttempt(row: AttemptRow, fallbackIso: string): PolyCopyTradeAttempt {
  * renders as a non-disclosing 404. An empty later page returns normally.
  */
 export async function getRecentAttemptsForAccount(
-	tx: AgentGrantTransaction,
-	rawQuery: PolyAccountRecentAttemptsQuery,
-	accountId: string,
+  tx: AgentGrantTransaction,
+  rawQuery: PolyAccountRecentAttemptsQuery,
+  accountId: string,
 ): Promise<PolyAccountRecentAttemptsResponse | null> {
-	// ACCOUNT_IS_EXPLICIT — the executor passes the authorized account explicitly. Overriding the
-	// field here rather than threading a second parameter keeps the exported
-	// `copyTradeAttemptsSelect` signature (and its EXPLAIN test) unchanged while
-	// guaranteeing every predicate below is bound to the AUTHORIZED account.
-	const query: PolyAccountRecentAttemptsQuery = {
-		...rawQuery,
-		billing_account_id: accountId,
-	};
-	await tx.execute(
-		sql.raw(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`),
-	);
+  // ACCOUNT_IS_EXPLICIT — the executor passes the authorized account explicitly. Overriding the
+  // field here rather than threading a second parameter keeps the exported
+  // `copyTradeAttemptsSelect` signature (and its EXPLAIN test) unchanged while
+  // guaranteeing every predicate below is bound to the AUTHORIZED account.
+  const query: PolyAccountRecentAttemptsQuery = {
+    ...rawQuery,
+    billing_account_id: accountId,
+  };
+  await tx.execute(
+    sql.raw(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`),
+  );
 
-	// Freeze the cutoff. Page 1 omits it; later pages MUST echo it back so tape
-	// membership cannot shift underneath pagination.
-	const clockRows = rowsOf<{ now: Date | string }>(
-		await tx.execute(sql`SELECT clock_timestamp() AS now`),
-	);
-	const serverNowIso =
-		toIso(clockRows[0]?.now ?? null) ?? new Date().toISOString();
+  // Freeze the cutoff. Page 1 omits it; later pages MUST echo it back so tape
+  // membership cannot shift underneath pagination.
+  const clockRows = rowsOf<{ now: Date | string }>(
+    await tx.execute(sql`SELECT clock_timestamp() AS now`),
+  );
+  const serverNowIso =
+    toIso(clockRows[0]?.now ?? null) ?? new Date().toISOString();
 
-	if (query.captured_at !== undefined) {
-		// Reject rather than clamp: a future cutoff would page over rows that do
-		// not exist yet, producing a tape that changes shape as time passes.
-		if (Date.parse(query.captured_at) > Date.parse(serverNowIso)) {
-			throw new InvalidAttemptCapturedAtError();
-		}
-	}
-	const capturedAt = query.captured_at ?? serverNowIso;
+  if (query.captured_at !== undefined) {
+    // Reject rather than clamp: a future cutoff would page over rows that do
+    // not exist yet, producing a tape that changes shape as time passes.
+    if (Date.parse(query.captured_at) > Date.parse(serverNowIso)) {
+      throw new InvalidAttemptCapturedAtError();
+    }
+  }
+  const capturedAt = query.captured_at ?? serverNowIso;
 
-	const cursor = query.cursor ? decodeAttemptCursor(query.cursor) : null;
-	const limit = Math.min(query.limit, POLY_COPY_ATTEMPTS_MAX_LIMIT);
+  const cursor = query.cursor ? decodeAttemptCursor(query.cursor) : null;
+  const limit = Math.min(query.limit, POLY_COPY_ATTEMPTS_MAX_LIMIT);
 
-	// Freshness probe: single-row index seek on `poly_copy_trade_decisions_account_tape_idx`
-	// (or `poly_copy_trade_decisions_account_algorithm_tape_idx` when `algorithm_id` is set).
-	const freshnessRows = rowsOf<{ most_recent: Date | string | null }>(
-		await tx.execute(sql`
+  // Freshness probe: single-row index seek on `poly_copy_trade_decisions_account_tape_idx`
+  // (or `poly_copy_trade_decisions_account_algorithm_tape_idx` when `algorithm_id` is set).
+  const freshnessRows = rowsOf<{ most_recent: Date | string | null }>(
+    await tx.execute(sql`
       SELECT d.decided_at AS most_recent
       FROM poly_copy_trade_decisions d
       WHERE d.billing_account_id = ${query.billing_account_id}
@@ -999,118 +999,118 @@ export async function getRecentAttemptsForAccount(
       ORDER BY d.decided_at DESC, d.id DESC
       LIMIT 1
     `),
-	);
-	const mostRecentAttemptAt = toIso(freshnessRows[0]?.most_recent ?? null);
+  );
+  const mostRecentAttemptAt = toIso(freshnessRows[0]?.most_recent ?? null);
 
-	// No tape at all and no cursor -> indistinguishable not-found (unless scoped
-	// to an algorithm filter, which legitimately reports never_attempted).
-	if (mostRecentAttemptAt === null && cursor === null && !query.algorithm_id) {
-		return null;
-	}
+  // No tape at all and no cursor -> indistinguishable not-found (unless scoped
+  // to an algorithm filter, which legitimately reports never_attempted).
+  if (mostRecentAttemptAt === null && cursor === null && !query.algorithm_id) {
+    return null;
+  }
 
-	const rawRows =
-		mostRecentAttemptAt === null && cursor === null
-			? []
-			: rowsOf<AttemptRow>(
-					await tx.execute(
-						copyTradeAttemptsSelect(query, capturedAt, cursor, limit),
-					),
-				);
+  const rawRows =
+    mostRecentAttemptAt === null && cursor === null
+      ? []
+      : rowsOf<AttemptRow>(
+          await tx.execute(
+            copyTradeAttemptsSelect(query, capturedAt, cursor, limit),
+          ),
+        );
 
-	// limit+1 was fetched, so truncation is OBSERVED rather than inferred.
-	const truncated = rawRows.length > limit;
-	const page = rawRows.slice(0, limit);
-	const metadata = await readPositionMetadata({
-		db: tx,
-		keys: page.map((row) => ({
-			conditionId: (row.market_id ?? "").replace(
-				/^prediction-market:polymarket:/,
-				"",
-			),
-			tokenId: row.intended_token_id,
-			walletAddress: row.target_wallet,
-		})),
-		capturedAt,
-	});
-	for (const row of page) {
-		const saved = metadata.get(
-			positionMetadataRequestKey({
-				conditionId: (row.market_id ?? "").replace(
-					/^prediction-market:polymarket:/,
-					"",
-				),
-				tokenId: row.intended_token_id,
-				walletAddress: row.target_wallet,
-			}) ?? "",
-		);
-		if (saved) {
-			row.market_title = saved.marketTitle ?? row.market_title;
-			row.outcome_label =
-				saved.availability === "conflict"
-					? null
-					: (saved.outcome ?? row.outcome_label);
-		}
-	}
-	await Promise.all([
-		hydrateMissingConditionTitles(tx, page, capturedAt),
-		hydrateCorrelatedMakerFills(tx, query.billing_account_id, page, capturedAt),
-	]);
-	const attempts = page.map((row) => toAttempt(row, capturedAt));
-	const last = page.at(-1);
+  // limit+1 was fetched, so truncation is OBSERVED rather than inferred.
+  const truncated = rawRows.length > limit;
+  const page = rawRows.slice(0, limit);
+  const metadata = await readPositionMetadata({
+    db: tx,
+    keys: page.map((row) => ({
+      conditionId: (row.market_id ?? "").replace(
+        /^prediction-market:polymarket:/,
+        "",
+      ),
+      tokenId: row.intended_token_id,
+      walletAddress: row.target_wallet,
+    })),
+    capturedAt,
+  });
+  for (const row of page) {
+    const saved = metadata.get(
+      positionMetadataRequestKey({
+        conditionId: (row.market_id ?? "").replace(
+          /^prediction-market:polymarket:/,
+          "",
+        ),
+        tokenId: row.intended_token_id,
+        walletAddress: row.target_wallet,
+      }) ?? "",
+    );
+    if (saved) {
+      row.market_title = saved.marketTitle ?? row.market_title;
+      row.outcome_label =
+        saved.availability === "conflict"
+          ? null
+          : (saved.outcome ?? row.outcome_label);
+    }
+  }
+  await Promise.all([
+    hydrateMissingConditionTitles(tx, page, capturedAt),
+    hydrateCorrelatedMakerFills(tx, query.billing_account_id, page, capturedAt),
+  ]);
+  const attempts = page.map((row) => toAttempt(row, capturedAt));
+  const last = page.at(-1);
 
-	const stalenessSeconds =
-		mostRecentAttemptAt === null
-			? null
-			: Math.max(
-					0,
-					Math.round(
-						(Date.parse(capturedAt) - Date.parse(mostRecentAttemptAt)) / 1000,
-					),
-				);
+  const stalenessSeconds =
+    mostRecentAttemptAt === null
+      ? null
+      : Math.max(
+          0,
+          Math.round(
+            (Date.parse(capturedAt) - Date.parse(mostRecentAttemptAt)) / 1000,
+          ),
+        );
 
-	const freshnessStatus =
-		stalenessSeconds === null
-			? ("never_attempted" as const)
-			: stalenessSeconds > FRESHNESS_STALE_AFTER_SECONDS
-				? ("stale" as const)
-				: ("fresh" as const);
+  const freshnessStatus =
+    stalenessSeconds === null
+      ? ("never_attempted" as const)
+      : stalenessSeconds > FRESHNESS_STALE_AFTER_SECONDS
+        ? ("stale" as const)
+        : ("fresh" as const);
 
-	const missingLedgerRow = attempts.filter(
-		(attempt) => attempt.executed.availability === "ledger_row_missing",
-	).length;
-	const missingMark = attempts.filter(
-		(attempt) => attempt.mark.availability === "unavailable",
-	).length;
+  const missingLedgerRow = attempts.filter(
+    (attempt) => attempt.executed.availability === "ledger_row_missing",
+  ).length;
+  const missingMark = attempts.filter(
+    (attempt) => attempt.mark.availability === "unavailable",
+  ).length;
 
-	return {
-		billing_account_id: query.billing_account_id,
-		mode: query.mode,
-		outcome: query.outcome,
-		target_id: query.target_id ?? null,
-		since: query.since ?? null,
-		until: query.until ?? null,
-		captured_at: capturedAt,
-		limit,
-		attempts,
-		next_cursor:
-			truncated && last
-				? encodeAttemptCursor({
-						decidedAt: toIso(last.decided_at) ?? capturedAt,
-						attemptId: last.attempt_id,
-					})
-				: null,
-		truncated,
-		freshness: {
-			most_recent_attempt_at: mostRecentAttemptAt,
-			staleness_seconds: stalenessSeconds,
-			status: freshnessStatus,
-		},
-		completeness: {
-			complete: !truncated && missingLedgerRow === 0,
-			truncated,
-			attempts_missing_ledger_row: missingLedgerRow,
-			attempts_missing_mark: missingMark,
-			spine: "poly_copy_trade_decisions",
-		},
-	};
+  return {
+    billing_account_id: query.billing_account_id,
+    mode: query.mode,
+    outcome: query.outcome,
+    target_id: query.target_id ?? null,
+    since: query.since ?? null,
+    until: query.until ?? null,
+    captured_at: capturedAt,
+    limit,
+    attempts,
+    next_cursor:
+      truncated && last
+        ? encodeAttemptCursor({
+            decidedAt: toIso(last.decided_at) ?? capturedAt,
+            attemptId: last.attempt_id,
+          })
+        : null,
+    truncated,
+    freshness: {
+      most_recent_attempt_at: mostRecentAttemptAt,
+      staleness_seconds: stalenessSeconds,
+      status: freshnessStatus,
+    },
+    completeness: {
+      complete: !truncated && missingLedgerRow === 0,
+      truncated,
+      attempts_missing_ledger_row: missingLedgerRow,
+      attempts_missing_mark: missingMark,
+      spine: "poly_copy_trade_decisions",
+    },
+  };
 }

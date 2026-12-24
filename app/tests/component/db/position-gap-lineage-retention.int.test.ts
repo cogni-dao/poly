@@ -672,20 +672,20 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 		await db
 			.insert(polyAlgorithmInputSnapshots)
 			.values([
-				rowFor(ids.x1a, "algo-x", at(10)),
-				rowFor(ids.x1b, "algo-x", at(20)),
-				rowFor(ids.x2, "algo-x", at(15)),
-				rowFor(ids.xNoneOld, "algo-x", at(12)),
-				rowFor(ids.xNoneNew, "algo-x", at(25)),
-				rowFor(ids.xPinned, "algo-x", at(40)),
-				rowFor(ids.y1, "algo-y", at(11)),
-				rowFor(ids.y1b, "algo-y", at(21)),
+			rowFor(ids.x1a, "algo-x", at(10)),
+			rowFor(ids.x1b, "algo-x", at(20)),
+			rowFor(ids.x2, "algo-x", at(15)),
+			rowFor(ids.xNoneOld, "algo-x", at(12)),
+			rowFor(ids.xNoneNew, "algo-x", at(25)),
+			rowFor(ids.xPinned, "algo-x", at(40)),
+			rowFor(ids.y1, "algo-y", at(11)),
+			rowFor(ids.y1b, "algo-y", at(21)),
 				rowFor(
 					ids.ancient,
 					"algo-x",
 					new Date(Date.now() - 100 * 24 * HOUR_MS),
 				),
-			]);
+		]);
 		const run = (
 			id: string,
 			targetId: string,
@@ -836,14 +836,14 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 		await db
 			.insert(polyAlgorithmInputSnapshots)
 			.values([
-				base(ids.sample, at(10)),
-				base(ids.sampleT, at(5)),
-				base(ids.pinned, at(20)),
-				base(ids.b1, at(30)),
-				base(ids.b2, at(31)),
-				base(ids.b3, at(32)),
-				base(ids.cut, new Date(cutoffMs - 60_000)),
-			]);
+			base(ids.sample, at(10)),
+			base(ids.sampleT, at(5)),
+			base(ids.pinned, at(20)),
+			base(ids.b1, at(30)),
+			base(ids.b2, at(31)),
+			base(ids.b3, at(32)),
+			base(ids.cut, new Date(cutoffMs - 60_000)),
+		]);
 		const pinnedRun = randomUUID();
 		const sampleTRun = randomUUID();
 		const newest = randomUUID();
@@ -855,10 +855,10 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 		await db
 			.insert(polyPositionGapRuns)
 			.values([
-				mk(sampleTRun, at(5), ids.sampleT),
-				mk(pinnedRun, at(20), ids.pinned),
-				mk(newest, hoursAgo(1), null),
-			]);
+			mk(sampleTRun, at(5), ids.sampleT),
+			mk(pinnedRun, at(20), ids.pinned),
+			mk(newest, hoursAgo(1), null),
+		]);
 		await db.insert(polyCopyTradeFills).values({
 			billingAccountId: pAccount,
 			createdByUserId: pOwner,
@@ -1179,11 +1179,11 @@ describe("position-gap lineage retention (task.1791071028)", () => {
 		await db
 			.insert(polyPositionGapRuns)
 			.values([
-				...ids.map((id, i) =>
-					runRow(id, batchTarget, hoursAgo(60 + i), null, "skipped"),
-				),
-				runRow(randomUUID(), batchTarget, hoursAgo(1), null),
-			]);
+			...ids.map((id, i) =>
+				runRow(id, batchTarget, hoursAgo(60 + i), null, "skipped"),
+			),
+			runRow(randomUUID(), batchTarget, hoursAgo(1), null),
+		]);
 		const deleted = await store.pruneRuns(
 			{ billingAccountId: account, targetId: batchTarget },
 			2,

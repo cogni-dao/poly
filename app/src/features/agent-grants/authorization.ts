@@ -35,26 +35,26 @@
 import type { Database } from "@cogni/db-client";
 import { billingAccounts } from "@cogni/db-schema";
 import {
-	ACCOUNT_READ_SCOPE,
-	type AccountWriteScope,
+  ACCOUNT_READ_SCOPE,
+  type AccountWriteScope,
 } from "@cogni/poly-node-contracts";
 import { and, eq, sql } from "drizzle-orm";
 
 export type AgentGrantTransaction = Parameters<
-	Parameters<Database["transaction"]>[0]
+  Parameters<Database["transaction"]>[0]
 >[0];
 
 export type AccountReadAccess = {
-	accessKind: "owner" | "delegated";
-	/** The `agent_roles` row that opened a delegated read; null for the owner. */
-	grantId: string | null;
+  accessKind: "owner" | "delegated";
+  /** The `agent_roles` row that opened a delegated read; null for the owner. */
+  grantId: string | null;
 };
 
 /** `tx.execute()` returns a bare array on postgres-js and `{ rows }` on node-postgres. */
 const rowsOf = <T>(result: unknown): T[] =>
-	Array.isArray(result)
-		? (result as T[])
-		: (((result as { rows?: T[] }).rows ?? []) as T[]);
+  Array.isArray(result)
+    ? (result as T[])
+    : (((result as { rows?: T[] }).rows ?? []) as T[]);
 
 /**
  * The single account-read authorization decision.
@@ -65,32 +65,32 @@ const rowsOf = <T>(result: unknown): T[] =>
  * wrong-scope are indistinguishable by design.
  */
 export async function authorize(
-	tx: AgentGrantTransaction,
-	input: {
-		principalId: string;
-		accountId: string;
-		requiredScope: typeof ACCOUNT_READ_SCOPE | AccountWriteScope;
-	},
+  tx: AgentGrantTransaction,
+  input: {
+    principalId: string;
+    accountId: string;
+    requiredScope: typeof ACCOUNT_READ_SCOPE | AccountWriteScope;
+  },
 ): Promise<AccountReadAccess | null> {
-	const [ownedAccount] = await tx
-		.select({ id: billingAccounts.id })
-		.from(billingAccounts)
-		.where(
-			and(
-				eq(billingAccounts.id, input.accountId),
-				eq(billingAccounts.ownerUserId, input.principalId),
-			),
-		)
-		.limit(1);
+  const [ownedAccount] = await tx
+    .select({ id: billingAccounts.id })
+    .from(billingAccounts)
+    .where(
+      and(
+        eq(billingAccounts.id, input.accountId),
+        eq(billingAccounts.ownerUserId, input.principalId),
+      ),
+    )
+    .limit(1);
 
-	if (ownedAccount) {
-		return { accessKind: "owner", grantId: null };
-	}
+  if (ownedAccount) {
+    return { accessKind: "owner", grantId: null };
+  }
 
-	// The row-level policy `agent_roles_account_self_read` shows this connection
-	// only its own account rows; `agent_has_scope()` is the live test.
-	const rows = rowsOf<{ id: string }>(
-		await tx.execute(sql`
+  // The row-level policy `agent_roles_account_self_read` shows this connection
+  // only its own account rows; `agent_has_scope()` is the live test.
+  const rows = rowsOf<{ id: string }>(
+    await tx.execute(sql`
       SELECT r.id
       FROM agent_roles r
       WHERE r.resource = 'account'
@@ -100,9 +100,9 @@ export async function authorize(
       ORDER BY (r.revoked_at IS NULL) DESC, r.created_at DESC
       LIMIT 1
     `),
-	);
-	const row = rows[0];
-	return row ? { accessKind: "delegated", grantId: row.id } : null;
+  );
+  const row = rows[0];
+  return row ? { accessKind: "delegated", grantId: row.id } : null;
 }
 
 /**
@@ -114,21 +114,21 @@ export async function authorize(
  * a delegate changes the account the way the owner can. Every denial is null, indistinguishable from an absent account.
  */
 export async function authorizeAccountWrite(
-	tx: AgentGrantTransaction,
-	input: {
-		principalId: string;
-		accountId: string;
-		requiredScope: AccountWriteScope;
-	},
+  tx: AgentGrantTransaction,
+  input: {
+    principalId: string;
+    accountId: string;
+    requiredScope: AccountWriteScope;
+  },
 ): Promise<AccountReadAccess | null> {
-	const write = await authorize(tx, input);
-	if (!write || write.accessKind === "owner") return write;
-	const read = await authorize(tx, {
-		principalId: input.principalId,
-		accountId: input.accountId,
-		requiredScope: ACCOUNT_READ_SCOPE,
-	});
-	return read ? write : null;
+  const write = await authorize(tx, input);
+  if (!write || write.accessKind === "owner") return write;
+  const read = await authorize(tx, {
+    principalId: input.principalId,
+    accountId: input.accountId,
+    requiredScope: ACCOUNT_READ_SCOPE,
+  });
+  return read ? write : null;
 }
 
 /**
@@ -160,19 +160,19 @@ export async function authorizeAccountWrite(
  * ask about.
  */
 export type SubjectAccountResolution =
-	| { kind: "resolved"; accountId: string }
-	| { kind: "ambiguous"; accountIds: readonly string[] }
-	| { kind: "none" };
+  | { kind: "resolved"; accountId: string }
+  | { kind: "ambiguous"; accountIds: readonly string[] }
+  | { kind: "none" };
 
 export async function resolveSubjectAccountId(
-	tx: AgentGrantTransaction,
-	input: {
-		principalId: string;
-		requiredScope: typeof ACCOUNT_READ_SCOPE | AccountWriteScope;
-	},
+  tx: AgentGrantTransaction,
+  input: {
+    principalId: string;
+    requiredScope: typeof ACCOUNT_READ_SCOPE | AccountWriteScope;
+  },
 ): Promise<SubjectAccountResolution> {
-	const granted = rowsOf<{ account_id: string }>(
-		await tx.execute(sql`
+  const granted = rowsOf<{ account_id: string }>(
+    await tx.execute(sql`
       SELECT DISTINCT r.account_id
       FROM agent_roles r
       WHERE r.resource = 'account'
@@ -180,23 +180,23 @@ export async function resolveSubjectAccountId(
         AND r.account_id IS NOT NULL
         AND agent_has_scope(r.account_id, ${input.requiredScope})
     `),
-	);
+  );
 
-	const owned = await resolvePrincipalAccountId(tx, input.principalId);
-	const candidates = [
-		...new Set([
-			...granted.map((row) => row.account_id),
-			...(owned ? [owned] : []),
-		]),
-	];
+  const owned = await resolvePrincipalAccountId(tx, input.principalId);
+  const candidates = [
+    ...new Set([
+      ...granted.map((row) => row.account_id),
+      ...(owned ? [owned] : []),
+    ]),
+  ];
 
-	if (candidates.length === 1) {
-		return { kind: "resolved", accountId: candidates[0] as string };
-	}
-	if (candidates.length > 1) {
-		return { kind: "ambiguous", accountIds: candidates };
-	}
-	return { kind: "none" };
+  if (candidates.length === 1) {
+    return { kind: "resolved", accountId: candidates[0] as string };
+  }
+  if (candidates.length > 1) {
+    return { kind: "ambiguous", accountIds: candidates };
+  }
+  return { kind: "none" };
 }
 
 /**
@@ -204,13 +204,13 @@ export async function resolveSubjectAccountId(
  * capability dispatch — see SUBJECT_IS_NOT_CALLER above.
  */
 export async function resolvePrincipalAccountId(
-	tx: AgentGrantTransaction,
-	principalId: string,
+  tx: AgentGrantTransaction,
+  principalId: string,
 ): Promise<string | null> {
-	const [owned] = await tx
-		.select({ id: billingAccounts.id })
-		.from(billingAccounts)
-		.where(eq(billingAccounts.ownerUserId, principalId))
-		.limit(1);
-	return owned?.id ?? null;
+  const [owned] = await tx
+    .select({ id: billingAccounts.id })
+    .from(billingAccounts)
+    .where(eq(billingAccounts.ownerUserId, principalId))
+    .limit(1);
+  return owned?.id ?? null;
 }
