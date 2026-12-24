@@ -7,7 +7,11 @@
  *   `"v0"` default = RN1's floor rule + optional realized-leg cap;
  *   canonical `"v1"` = 5 s smoothed fair, cancel-latency offset `h`, linear
  *   inventory skew on net shares, zero sunk cost, 30 s filled-leg pause, and
- *   `requoteTicks` quote-hold), emitting post-only BUY quotes or one bounded refusal.
+ *   `requoteTicks` quote-hold;
+ *   `"v2"` = stripped RN1 core: direct `legBidTicks` floor quote, hard
+ *   `inventoryCapShares`, `maxUnhedgedCostUsd`, hedging-exempt `2*marketCapUsd`,
+ *   and optional `maxHedgePairSum` strictly with `hedgeCapBasis: "unmatched"`),
+ *   emitting post-only BUY quotes or one bounded refusal.
  * Scope: Pure. No DB, network, clock, env, logging, wallet, ledger or venue
  *   calls. The runtime supplies `nowMs` and every fact. This directory has no
  *   import outside itself; its git tree hash is the planner digest.
@@ -149,9 +153,7 @@ export type MarketMakerRefusalReason =
 export type MarketMakerBlockReason =
 	(typeof MARKET_MAKER_BLOCK_REASONS)[number];
 export type MarketMakerReason =
-	| MarketMakerQuoteReason
-	| MarketMakerRefusalReason
-	| MarketMakerBlockReason;
+	MarketMakerQuoteReason | MarketMakerRefusalReason | MarketMakerBlockReason;
 
 /** Best bid/ask of one outcome token. A `null` price is an empty side. */
 export interface MarketMakerBookTop {
@@ -299,7 +301,7 @@ export interface MarketMakerInput {
 	readonly ownOrders: readonly MarketMakerOwnOrder[];
 }
 
-export type MarketMakerEngineVersion = "v0" | "v1";
+export type MarketMakerEngineVersion = "v0" | "v1" | "v2";
 
 export interface MarketMakerConfig {
 	readonly observationSlots: number;
@@ -317,7 +319,7 @@ export interface MarketMakerConfig {
 	 */
 	readonly maxSpreadCents: number;
 	/**
-	 * Hard cap on unmatched held shares: in `v1`, a side is withheld when
+	 * Hard cap on unmatched held shares: in `v1` and `v2`, a side is withheld when
 	 * `unmatched + orderSize > inventoryCapShares + CAP_DUST_SHARES` (bug.5325).
 	 */
 	readonly inventoryCapShares: number;
@@ -325,10 +327,10 @@ export interface MarketMakerConfig {
 	readonly marketCapUsd: number;
 	/**
 	 * Version 0 realized-leg cap: a leg bids at most `pairSum` minus the
-	 * realized VWAP of the opposite leg's unmatched held shares. Ignored in `v1`.
+	 * realized VWAP of the opposite leg's unmatched held shares. Ignored in `v1` and `v2`.
 	 */
 	readonly realizedLegCap: boolean;
-	/** Engine pricing version: `"v0"` (default) or canonical `"v1"`. */
+	/** Engine pricing version: `"v0"` (default), `"v1"` (smoothed-fair), or `"v2"` (stripped RN1 core). */
 	readonly engineVersion?: MarketMakerEngineVersion | undefined;
 	/** Account p95 cancel-ack latency in ms (`v1` requires `<= 30_000`). */
 	readonly cancelP95Ms?: number | null | undefined;
@@ -344,9 +346,9 @@ export interface MarketMakerConfig {
 	readonly minFairPrice?: number | undefined;
 	/** Optional maximum fair price (`0 < maxFairPrice < 1`; `min < max` when both set) above which resting bids cancel (`extreme_odds`). */
 	readonly maxFairPrice?: number | undefined;
-	/** Optional v1 max projected unhedged USDC cost (`> 0`) for risk-increasing quotes. */
+	/** Optional `v1`/`v2` max projected unhedged USDC cost (`> 0`) for risk-increasing quotes. */
 	readonly maxUnhedgedCostUsd?: number | undefined;
-	/** Optional v1 pair-sum cap (`0 < x < 2`) on light-leg hedging bids vs held heavy VWAP. */
+	/** Optional `v1`/`v2` pair-sum cap (`0 < x < 2`) on light-leg hedging bids vs held heavy VWAP. */
 	readonly maxHedgePairSum?: number | undefined;
 	/**
 	 * Optional v1 inventory lean (`> 0`): unmatched heavy-leg shares per tick of
@@ -363,11 +365,11 @@ export interface MarketMakerConfig {
 	 */
 	readonly takerHedgeBandShares?: number | undefined;
 	/**
-	 * Optional v1 hedge-cap basis (bug.5273). Absent: the `maxHedgePairSum` cap
-	 * prices against the heavy token's whole-position VWAP (v1.5.0). `"unmatched"`:
+	 * Optional `v1`/`v2` hedge-cap basis (bug.5273). Absent: the `maxHedgePairSum` cap
+	 * prices against the heavy token's whole-position VWAP. `"unmatched"`:
 	 * against the highest lot price among the newest unmatched heavy shares (FIFO
 	 * pairing), so every hedge fill locks a FIFO pair at or under the sum. Needs
-	 * `engineVersion` "v1" and `maxHedgePairSum`.
+	 * `engineVersion` "v1" or "v2" and `maxHedgePairSum`.
 	 */
 	readonly hedgeCapBasis?: "unmatched" | undefined;
 }
@@ -745,6 +747,18 @@ function validOwnOrders(orders: readonly MarketMakerOwnOrder[]): boolean {
 	);
 }
 
+function hasPurgedV1Knob(config: MarketMakerConfig): boolean {
+	return (
+		config.cancelP95Ms !== undefined ||
+		config.filledLegPauseMs !== undefined ||
+		config.requoteTicks !== undefined ||
+		config.minHalfSpreadCents !== undefined ||
+		config.velocityPauseCents !== undefined ||
+		config.skewSharesPerTick !== undefined ||
+		config.takerHedgeBandShares !== undefined
+	);
+}
+
 function validConfig(config: MarketMakerConfig): boolean {
 	return (
 		finitePositive(config.pairSum) &&
@@ -757,7 +771,9 @@ function validConfig(config: MarketMakerConfig): boolean {
 		typeof config.realizedLegCap === "boolean" &&
 		(config.engineVersion === undefined ||
 			config.engineVersion === "v0" ||
-			config.engineVersion === "v1") &&
+			config.engineVersion === "v1" ||
+			config.engineVersion === "v2") &&
+		(config.engineVersion !== "v2" || !hasPurgedV1Knob(config)) &&
 		(config.cancelP95Ms === undefined ||
 			config.cancelP95Ms === null ||
 			(typeof config.cancelP95Ms === "number" &&
@@ -802,8 +818,11 @@ function validConfig(config: MarketMakerConfig): boolean {
 				config.engineVersion === "v1")) &&
 		(config.hedgeCapBasis === undefined ||
 			(config.hedgeCapBasis === "unmatched" &&
-				config.engineVersion === "v1" &&
-				config.maxHedgePairSum !== undefined))
+				(config.engineVersion === "v1" || config.engineVersion === "v2") &&
+				config.maxHedgePairSum !== undefined)) &&
+		(config.engineVersion !== "v2" ||
+			config.maxHedgePairSum === undefined ||
+			config.hedgeCapBasis === "unmatched")
 	);
 }
 
@@ -1132,6 +1151,62 @@ function applyInventorySkewV1(
 	return skewedBids;
 }
 
+function computeHedgeCap(
+	held: PairHeld,
+	unmatchedShares: readonly [number, number],
+	scale: number,
+	config: Partial<Pick<MarketMakerConfig, "maxHedgePairSum" | "hedgeCapBasis">>,
+): {
+	readonly heavyIdx: 0 | 1 | null;
+	readonly hedgeCapTicks: number | null;
+	readonly hedgeLotsUnknown: boolean;
+} {
+	const heavyIdx: 0 | 1 | null =
+		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
+	let hedgeCapTicks: number | null = null;
+	let hedgeLotsUnknown = false;
+	// `hedgeCapBasis: "unmatched"` (bug.5273): unmatched shares at or under the
+	// flat epsilon are float dust, so the market counts as flat and takes no cap.
+	const flatForLotCap =
+		config.hedgeCapBasis === "unmatched" &&
+		heavyIdx !== null &&
+		unmatchedShares[heavyIdx] <= HEDGE_LOT_FLAT_EPS;
+	if (
+		config.maxHedgePairSum !== undefined &&
+		heavyIdx !== null &&
+		held[heavyIdx].shares > EPS &&
+		!flatForLotCap
+	) {
+		const lotBasis =
+			config.hedgeCapBasis === "unmatched"
+				? unmatchedHeavyBasis(held[heavyIdx], unmatchedShares[heavyIdx])
+				: null;
+		if (config.hedgeCapBasis === "unmatched" && lotBasis === null) {
+			hedgeLotsUnknown = true;
+		}
+		const heavyVwap =
+			lotBasis ?? held[heavyIdx].costUsdc / held[heavyIdx].shares;
+		hedgeCapTicks = Math.floor(
+			(config.maxHedgePairSum - heavyVwap) * scale + TICK_EPS,
+		);
+	}
+	return { heavyIdx, hedgeCapTicks, hedgeLotsUnknown };
+}
+
+function applyHedgeCapToTicks(
+	bidTicks: [number, number],
+	heavyIdx: 0 | 1 | null,
+	hedgeCapTicks: number | null,
+	hedgeCapBasis: MarketMakerConfig["hedgeCapBasis"],
+): boolean {
+	if (hedgeCapTicks === null || heavyIdx === null) return false;
+	const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
+	const capBound =
+		hedgeCapBasis === "unmatched" && bidTicks[lightIdx] > hedgeCapTicks;
+	bidTicks[lightIdx] = Math.min(bidTicks[lightIdx], hedgeCapTicks);
+	return capBound;
+}
+
 function pricePairBidsV1(
 	tokens: readonly [
 		Pick<MarketMakerTokenFacts, "tokenId"> &
@@ -1186,35 +1261,12 @@ function pricePairBidsV1(
 		config.inventoryCapShares ?? DEFAULT_MARKET_MAKER_CONFIG.inventoryCapShares;
 	const baseSizeShares =
 		config.sizeShares ?? DEFAULT_MARKET_MAKER_CONFIG.sizeShares;
-	let hedgeCapTicks: number | null = null;
-	let hedgeLotsUnknown = false;
-	const heavyIdx: 0 | 1 | null =
-		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
-	// `hedgeCapBasis: "unmatched"` (bug.5273): unmatched shares at or under the
-	// flat epsilon are float dust, so the market counts as flat and takes no cap.
-	const flatForLotCap =
-		config.hedgeCapBasis === "unmatched" &&
-		heavyIdx !== null &&
-		unmatchedShares[heavyIdx] <= HEDGE_LOT_FLAT_EPS;
-	if (
-		config.maxHedgePairSum !== undefined &&
-		heavyIdx !== null &&
-		held[heavyIdx].shares > EPS &&
-		!flatForLotCap
-	) {
-		const lotBasis =
-			config.hedgeCapBasis === "unmatched"
-				? unmatchedHeavyBasis(held[heavyIdx], unmatchedShares[heavyIdx])
-				: null;
-		if (config.hedgeCapBasis === "unmatched" && lotBasis === null) {
-			hedgeLotsUnknown = true;
-		}
-		const heavyVwap =
-			lotBasis ?? held[heavyIdx].costUsdc / held[heavyIdx].shares;
-		hedgeCapTicks = Math.floor(
-			(config.maxHedgePairSum - heavyVwap) * scale + TICK_EPS,
-		);
-	}
+	const { heavyIdx, hedgeCapTicks, hedgeLotsUnknown } = computeHedgeCap(
+		held,
+		unmatchedShares,
+		scale,
+		config,
+	);
 	// Settle `heavyWithheld`, `pairSumTicks - heavyBid`, and `hedgeCapTicks`
 	// together (at most 2 passes): if a clamped bid lifts the common order size
 	// past `cap - unmatched`, withhold the heavy leg and re-price the light leg
@@ -1230,17 +1282,12 @@ function pricePairBidsV1(
 			withheld,
 			config.skewSharesPerTick,
 		);
-		let capBound = false;
-		if (hedgeCapTicks !== null && heavyIdx !== null) {
-			const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
-			if (
-				config.hedgeCapBasis === "unmatched" &&
-				ticks[lightIdx] > hedgeCapTicks
-			) {
-				capBound = true;
-			}
-			ticks[lightIdx] = Math.min(ticks[lightIdx], hedgeCapTicks);
-		}
+		const capBound = applyHedgeCapToTicks(
+			ticks,
+			heavyIdx,
+			hedgeCapTicks,
+			config.hedgeCapBasis,
+		);
 		return { bidTicks: ticks, hedgeCapBound: capBound };
 	};
 	let heavyWithheld =
@@ -1379,11 +1426,108 @@ type PairPricingResult = {
 };
 
 /**
- * Pure leg bid pricing shared by `planTwoSidedQuotes` and `v0` `staleOwnedBids`.
+ * Stripped RN1-core pricing (`engineVersion: "v2"`, task.1791071262):
+ * direct `legBidTicks` floor quote (zero smoothed fair, latency offset, or
+ * skew), hard `sideExceedsInventoryCap` withholding, and optional
+ * `maxHedgePairSum` (+ FIFO `hedgeCapBasis: "unmatched"`).
+ */
+function pricePairBidsV2(
+	tokens: readonly [
+		Pick<MarketMakerTokenFacts, "tokenId"> &
+			Partial<Pick<MarketMakerTokenFacts, "metadata">>,
+		Pick<MarketMakerTokenFacts, "tokenId"> &
+			Partial<Pick<MarketMakerTokenFacts, "metadata">>,
+	],
+	topA: TickTop,
+	topB: TickTop,
+	scale: number,
+	held: PairHeld,
+	unmatchedShares: readonly [number, number],
+	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents"> &
+		Partial<
+			Pick<
+				MarketMakerConfig,
+				| "sizeShares"
+				| "inventoryCapShares"
+				| "maxHedgePairSum"
+				| "hedgeCapBasis"
+			>
+		>,
+): PairPricingResult | null {
+	const legs = legBidTicks(topA, topB, scale, config);
+	if (legs === null) return null;
+	const capDenom =
+		config.inventoryCapShares ?? DEFAULT_MARKET_MAKER_CONFIG.inventoryCapShares;
+	const baseSizeShares =
+		config.sizeShares ?? DEFAULT_MARKET_MAKER_CONFIG.sizeShares;
+	const { heavyIdx, hedgeCapTicks, hedgeLotsUnknown } = computeHedgeCap(
+		held,
+		unmatchedShares,
+		scale,
+		config,
+	);
+	const bidTicks: [number, number] = [legs.bidTicks[0], legs.bidTicks[1]];
+	const hedgeCapBound = applyHedgeCapToTicks(
+		bidTicks,
+		heavyIdx,
+		hedgeCapTicks,
+		config.hedgeCapBasis,
+	);
+	let heavyWithheld =
+		heavyIdx !== null &&
+		sideExceedsInventoryCap(
+			unmatchedShares[heavyIdx],
+			Math.ceil(baseSizeShares - EPS),
+			capDenom,
+		);
+	if (heavyIdx !== null && !heavyWithheld) {
+		const orderSizeWithBoth = commonOrderSizeFor(
+			baseSizeShares,
+			[
+				{ meta: tokens[0].metadata, bidTicks: bidTicks[0] },
+				{ meta: tokens[1].metadata, bidTicks: bidTicks[1] },
+			],
+			scale,
+		);
+		if (
+			sideExceedsInventoryCap(
+				unmatchedShares[heavyIdx],
+				orderSizeWithBoth,
+				capDenom,
+			)
+		) {
+			heavyWithheld = true;
+		}
+	}
+	const heavyWithheldIdx: 0 | 1 | null = heavyWithheld ? heavyIdx : null;
+	const bothActive = heavyWithheldIdx === null;
+	return {
+		fairATicks: legs.fairATicks,
+		effectiveFairTicks: [legs.fairATicks, scale - legs.fairATicks],
+		fairSource: legs.fairSource,
+		midRangeTicks: null,
+		held,
+		unmatchedShares,
+		capDenom,
+		heavyWithheldIdx,
+		capTicks: [null, null],
+		hedgeCapTicks,
+		...(hedgeLotsUnknown ? { hedgeLotsUnknown: true as const } : {}),
+		...(hedgeCapBound ? { hedgeCapBound: true as const } : {}),
+		cappedExceedsPairSum:
+			bothActive && (bidTicks[0] + bidTicks[1]) / scale > config.pairSum + EPS,
+		bidTicks,
+	};
+}
+
+/**
+ * Pure leg bid pricing shared by `planTwoSidedQuotes` and `v0`/`v2` `staleOwnedBids`.
  * - `"v0"` (default): `legBidTicks` + optional `realizedLegCap`.
  * - `"v1"`: 5 s median fair, latency offset `h` (floored by `minHalfSpreadCents`),
  *   linear skew (`round(2*n/cap)`, or `round(n/skewSharesPerTick)` when set),
  *   optional `maxHedgePairSum` cap, and `capTicks = [null, null]`.
+ * - `"v2"`: stripped RN1 core — `legBidTicks` + hard inventory cap + optional
+ *   `maxHedgePairSum` (`hedgeCapBasis: "unmatched"`).
  */
 export function pricePairBids(
 	tokens: readonly [
@@ -1448,6 +1592,17 @@ export function pricePairBids(
 			unmatchedShares,
 			config,
 			nowMs,
+		);
+	}
+	if (config.engineVersion === "v2") {
+		return pricePairBidsV2(
+			tokens,
+			topA,
+			topB,
+			scale,
+			held,
+			unmatchedShares,
+			config,
 		);
 	}
 	return pricePairBidsV0(topA, topB, scale, held, unmatchedShares, config);
@@ -1525,7 +1680,7 @@ function settledViolatesCapsV1(
 	return false;
 }
 
-/** Pure `poly.market-maker.two-sided` planner (`v0` / `v1`). The runtime supplies `nowMs` and every fact. */
+/** Pure `poly.market-maker.two-sided` planner (`v0` / `v1` / `v2`). The runtime supplies `nowMs` and every fact. */
 /**
  * The quote plan plus the light-leg take (`planner/light-leg-take.ts`).
  * With `takerHedgeBandShares` absent, `takes` is empty and the rest of the
@@ -1708,6 +1863,8 @@ function planQuotes(
 	}
 
 	const isV1 = config.engineVersion === "v1";
+	const isV2 = config.engineVersion === "v2";
+	const usesHardCaps = isV1 || isV2;
 	if (isV1 && cancelOffsetCentsV1(config.cancelP95Ms) === null) {
 		return refuse(
 			input,
@@ -1789,7 +1946,7 @@ function planQuotes(
 	let size: number;
 	let inventoryCap: number;
 
-	if (isV1) {
+	if (usesHardCaps) {
 		inventoryCap = capDenom ?? config.inventoryCapShares;
 		const heavyWithheldIdx = pricedLegs.heavyWithheldIdx ?? null;
 		const leanFloorIdx = pricedLegs.leanFloorIdx ?? null;
@@ -1924,7 +2081,7 @@ function planQuotes(
 							pricedLegs.held[heavyIdx].shares),
 				)
 			: 0;
-	const riskCtxV1: RiskContextV1 | null = isV1
+	const riskCtxV1: RiskContextV1 | null = usesHardCaps
 		? {
 				heavyTokenId,
 				lightTokenId,
@@ -1935,7 +2092,11 @@ function planQuotes(
 		: null;
 	let riskWithheldTokenId: string | null = null;
 	let riskDetail: string | null = null;
-	if (isV1 && config.maxUnhedgedCostUsd !== undefined && quotes.length > 0) {
+	if (
+		usesHardCaps &&
+		config.maxUnhedgedCostUsd !== undefined &&
+		quotes.length > 0
+	) {
 		const filtered = quotes.filter((quote) => {
 			if (lightTokenId !== null && quote.tokenId === lightTokenId) {
 				return true;
@@ -1975,8 +2136,8 @@ function planQuotes(
 		inventoryCapShares: inventoryCap,
 	};
 
-	// Rule 4/5 (cap) — v1 exempts hedging-only light-leg quotes up to 2*marketCapUsd; v0 enforces 1*marketCapUsd strictly.
-	if (!isV1) {
+	// Rule 4/5 (cap) — v1/v2 exempt hedging-only light-leg quotes up to 2*marketCapUsd; v0 enforces 1*marketCapUsd strictly.
+	if (!usesHardCaps) {
 		if (plannedCostUsdc + heldCostUsdc > config.marketCapUsd + EPS) {
 			return refuse(input, "market_cap", "planned_plus_held", diagnostics);
 		}

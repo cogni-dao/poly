@@ -12,7 +12,7 @@
  *   - STALE_IS_FAIR_WITHIN_OFFSET — under `v1`, a bid is stale when
  *     `effectiveFair - o.limitPrice < tickSize - EPS || bestAsk <= o.limitPrice`,
  *     where `effectiveFair = min(smoothedFair, latestMid)` per leg
- *     (`asymmetricCancelFairTicks`). Under `v0`, a bid is stale when
+ *     (`asymmetricCancelFairTicks`). Under `v0` and `v2`, a bid is stale when
  *     `legBidTicks` on the current book is below `o.limitPrice` or
  *     `bestAsk <= o.limitPrice`.
  *   - SAME_RULE_NO_CHURN — a bid placed by `planTwoSidedQuotes` on this book is

@@ -40,7 +40,7 @@ export const MarketMakerPlannerConfigSchema = z
 		inventoryCapShares: z.number().positive(),
 		marketCapUsd: z.number().positive(),
 		realizedLegCap: z.boolean(),
-		engineVersion: z.enum(["v0", "v1"]).optional(),
+		engineVersion: z.enum(["v0", "v1", "v2"]).optional(),
 		cancelP95Ms: z.number().finite().nullable().optional(),
 		filledLegPauseMs: z.number().int().min(0).max(300_000).optional(),
 		requoteTicks: z.number().int().min(0).max(10).optional(),
@@ -58,15 +58,48 @@ export const MarketMakerPlannerConfigSchema = z
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
+		if (cfg.engineVersion === "v2") {
+			const purged = [
+				"cancelP95Ms",
+				"filledLegPauseMs",
+				"requoteTicks",
+				"minHalfSpreadCents",
+				"velocityPauseCents",
+				"skewSharesPerTick",
+				"takerHedgeBandShares",
+			] as const;
+			for (const key of purged) {
+				if (cfg[key] !== undefined) {
+					ctx.addIssue({
+						code: z.ZodIssueCode.custom,
+						path: [key],
+						message: `${key} is purged in engineVersion "v2" (RN1 core)`,
+					});
+				}
+			}
+		}
 		if (
-			cfg.hedgeCapBasis !== undefined &&
-			(cfg.engineVersion !== "v1" || cfg.maxHedgePairSum === undefined)
+			cfg.engineVersion === "v2" &&
+			cfg.maxHedgePairSum !== undefined &&
+			cfg.hedgeCapBasis !== "unmatched"
 		) {
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,
 				path: ["hedgeCapBasis"],
 				message:
-					'hedgeCapBasis requires engineVersion "v1" and maxHedgePairSum',
+					'maxHedgePairSum in engineVersion "v2" requires hedgeCapBasis "unmatched"',
+			});
+		}
+		if (
+			cfg.hedgeCapBasis !== undefined &&
+			((cfg.engineVersion !== "v1" && cfg.engineVersion !== "v2") ||
+				cfg.maxHedgePairSum === undefined)
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["hedgeCapBasis"],
+				message:
+					'hedgeCapBasis requires engineVersion "v1" or "v2" and maxHedgePairSum',
 			});
 		}
 		if (cfg.takerHedgeBandShares !== undefined && cfg.engineVersion !== "v1") {
