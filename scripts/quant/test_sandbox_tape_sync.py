@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -373,6 +375,176 @@ class TestSandboxTapeSync(unittest.TestCase):
         rc = sync.run_cli(["list"], env={})
         self.assertEqual(rc, 2)
 
+    def test_sync_downloads_concurrently_and_preserves_determinism(self) -> None:
+        now = dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc)
+        names = ("d.parquet", "b.parquet", "a.parquet", "c.parquet")
+        objs = [
+            {
+                "Key": f"preview/b1/data/{name}",
+                "Size": 4,
+                "ETag": f'"etag-{name}"',
+                "LastModified": "2026-12-24T03:00:00Z",
+            }
+            for name in names
+        ]
+        blobs = {f"preview/b1/data/{name}": name[:4].encode("ascii") for name in names}
+        sel = sync.select_roots(objs, env_prefix="preview/", boot_id="b1", since_hours=24, now=now)
+
+        barrier = threading.Barrier(len(names), timeout=5.0)
+        lock = threading.Lock()
+        active = {"cur": 0, "peak": 0}
+        seen_configs: list[object] = []
+
+        class ConcurrentClient:
+            def download_file(self, _bucket: str, key: str, dest: str, Config=None) -> None:
+                if Config is not None and getattr(Config, "max_concurrency", 1) != 1:
+                    raise AssertionError(f"expected max_concurrency=1, got {Config.max_concurrency}")
+                with lock:
+                    seen_configs.append(Config)
+                    active["cur"] += 1
+                    active["peak"] = max(active["peak"], active["cur"])
+                try:
+                    # Deadlocks if downloads do not overlap across 4 worker threads.
+                    barrier.wait()
+                    Path(dest).write_bytes(blobs[key])
+                finally:
+                    with lock:
+                        active["cur"] -= 1
+
+        seq_client = FakeS3Client([], blobs)
+        with tempfile.TemporaryDirectory() as tmp_par, tempfile.TemporaryDirectory() as tmp_seq:
+            par_res = sync.sync_selected_roots(
+                ConcurrentClient(), "b", sel, Path(tmp_par), max_workers=4, min_free_mb=0, now_fn=lambda: 500.0
+            )
+            seq_res = sync.sync_selected_roots(
+                seq_client, "b", sel, Path(tmp_seq), max_workers=1, min_free_mb=0, now_fn=lambda: 500.0
+            )
+
+            self.assertEqual(active["peak"], len(names))
+            self.assertEqual(len(seen_configs), len(names))
+            for field in ("downloadedObjects", "downloadedBytes", "reusedObjects", "reusedBytes", "selectedBytes", "selectedObjects"):
+                self.assertEqual(par_res[field], seq_res[field])
+            par_meta_raw = (Path(tmp_par) / "preview" / "b1" / sync.CACHE_META_FILE).read_text()
+            seq_meta_raw = (Path(tmp_seq) / "preview" / "b1" / sync.CACHE_META_FILE).read_text()
+            self.assertEqual(par_meta_raw, seq_meta_raw)
+            par_meta = json.loads(par_meta_raw)
+            self.assertEqual(list(par_meta["etagByRel"].keys()), sorted(par_meta["etagByRel"].keys()))
+            for name in names:
+                self.assertEqual((Path(tmp_par) / "preview" / "b1" / "data" / name).read_bytes(), blobs[f"preview/b1/data/{name}"])
+
+    def test_sync_dedupes_identical_keys_and_rejects_conflicting_duplicates(self) -> None:
+        now = dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc)
+        objs_dup = [
+            {"Key": "preview/b1/data/a.parquet", "Size": 4, "ETag": '"e1"', "LastModified": "2026-12-24T03:00:00Z"},
+            {"Key": "preview/b1/data/a.parquet", "Size": 4, "ETag": '"e1"', "LastModified": "2026-12-24T03:00:00Z"},
+        ]
+        sel_dup = sync.select_roots(objs_dup, env_prefix="preview/", boot_id="b1", since_hours=24, now=now)
+        client = FakeS3Client([], {"preview/b1/data/a.parquet": b"same"})
+        with tempfile.TemporaryDirectory() as tmp:
+            res = sync.sync_selected_roots(client, "b", sel_dup, Path(tmp), max_workers=4, min_free_mb=0)
+            self.assertEqual(client.downloads, ["preview/b1/data/a.parquet"])
+            self.assertEqual(res["downloadedObjects"], 1)
+            self.assertEqual(res["downloadedBytes"], 4)
+
+        objs_conflict = [
+            {"Key": "preview/b1/data/a.parquet", "Size": 4, "ETag": '"e1"', "LastModified": "2026-12-24T03:00:00Z"},
+            {"Key": "preview/b1/data/a.parquet", "Size": 4, "ETag": '"e2"', "LastModified": "2026-12-24T03:00:00Z"},
+        ]
+        sel_conflict = sync.select_roots(objs_conflict, env_prefix="preview/", boot_id="b1", since_hours=24, now=now)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(sync.TapeSyncError) as ctx:
+                sync.sync_selected_roots(FakeS3Client([]), "b", sel_conflict, Path(tmp), max_workers=4, min_free_mb=0)
+            self.assertEqual(ctx.exception.code, "invalid_object_key")
+
+    def test_sync_failure_cleans_parts_and_does_not_write_partial_cache_meta(self) -> None:
+        now = dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc)
+        objs = [
+            {"Key": f"preview/b1/data/f{i}.parquet", "Size": 4, "ETag": f'"e{i}"', "LastModified": "2026-12-24T03:00:00Z"}
+            for i in range(6)
+        ]
+        sel = sync.select_roots(objs, env_prefix="preview/", boot_id="b1", since_hours=24, now=now)
+
+        class NotFoundError(Exception):
+            def __init__(self) -> None:
+                super().__init__("NoSuchKey")
+                self.response = {"Error": {"Code": "NoSuchKey"}, "ResponseMetadata": {"HTTPStatusCode": 404}}
+
+        started_gate = threading.Barrier(2, timeout=5.0)
+
+        class FailingClient:
+            def download_file(self, _bucket: str, key: str, dest: str, Config=None) -> None:
+                if key.endswith("f0.parquet"):
+                    started_gate.wait()
+                    Path(dest).write_bytes(b"pa")
+                    raise NotFoundError()
+                if key.endswith("f1.parquet"):
+                    Path(dest).write_bytes(b"part-in-flight")
+                    started_gate.wait()
+                    Path(dest).write_bytes(b"ok11")
+                    return
+                Path(dest).write_bytes(b"okxx")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            root_dir = cache / "preview" / "b1"
+            with self.assertRaises(NotFoundError):
+                sync.sync_selected_roots(FailingClient(), "b", sel, cache, max_workers=2, min_free_mb=0)
+            self.assertEqual(list(root_dir.rglob("*.part")), [])
+            self.assertFalse((root_dir / sync.CACHE_META_FILE).exists())
+
+            # Existing valid metadata must remain untouched when a later sync fails.
+            sentinel_meta = '{"etagByRel":{"data/f0.parquet":"old"},"lastUsedAt":1,"version":1}'
+            (root_dir / sync.CACHE_META_FILE).write_text(sentinel_meta)
+            with self.assertRaises(NotFoundError):
+                sync.sync_selected_roots(FailingClient(), "b", sel, cache, max_workers=2, min_free_mb=0)
+            self.assertEqual(list(root_dir.rglob("*.part")), [])
+            self.assertEqual((root_dir / sync.CACHE_META_FILE).read_text(), sentinel_meta)
+
+    def test_sync_disk_headroom_checks_total_missing_bytes_before_downloading(self) -> None:
+        now = dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc)
+        # Four 600 KiB objects = 2.34 MiB -> rounds up to 3 MiB total, while each object alone rounds to 1 MiB.
+        objs = [
+            {"Key": f"preview/b1/data/f{i}.parquet", "Size": 600 * 1024, "ETag": f'"e{i}"', "LastModified": "2026-12-24T03:00:00Z"}
+            for i in range(4)
+        ]
+        sel = sync.select_roots(objs, env_prefix="preview/", boot_id="b1", since_hours=24, now=now)
+        client = FakeS3Client([], {obj["Key"]: b"x" * (600 * 1024) for obj in objs})
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(sync.TapeSyncError) as ctx:
+                sync.sync_selected_roots(
+                    client,
+                    "b",
+                    sel,
+                    Path(tmp),
+                    max_workers=4,
+                    min_free_mb=100,
+                    free_mb_fn=lambda _p: 102,
+                )
+            self.assertEqual(ctx.exception.code, "disk_headroom_low")
+            self.assertEqual(client.downloads, [])
+            self.assertFalse((Path(tmp) / "preview" / "b1").exists())
+
+    def test_invalid_max_workers_fails_closed(self) -> None:
+        now = dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc)
+        objs = [{"Key": "preview/b1/data/a.parquet", "Size": 4, "ETag": '"e1"', "LastModified": "2026-12-24T03:00:00Z"}]
+        sel = sync.select_roots(objs, env_prefix="preview/", boot_id="b1", since_hours=24, now=now)
+        cfg = {
+            "POLY_TAPE_S3_ENDPOINT": "https://r2.invalid",
+            "POLY_TAPE_S3_READ_KEY_ID": "k",
+            "POLY_TAPE_S3_READ_SECRET": "s",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in (0, -1, 17, True, False):
+                with self.assertRaises(sync.TapeSyncError) as v_err:
+                    sync.validate_max_workers(bad)  # type: ignore[arg-type]
+                self.assertEqual(v_err.exception.code, "invalid_request")
+                with self.assertRaises(sync.TapeSyncError) as s_err:
+                    sync.sync_selected_roots(FakeS3Client([]), "b", sel, Path(tmp), max_workers=bad, min_free_mb=0)  # type: ignore[arg-type]
+                self.assertEqual(s_err.exception.code, "invalid_request")
+                with self.assertRaises(sync.TapeSyncError) as c_err:
+                    sync.make_s3_client(cfg, max_workers=bad)  # type: ignore[arg-type]
+                self.assertEqual(c_err.exception.code, "invalid_request")
+
     def test_make_s3_client_uses_bounded_standard_retries(self) -> None:
         import sys
         import types
@@ -398,11 +570,15 @@ class TestSandboxTapeSync(unittest.TestCase):
             sys.modules["boto3"] = fake_boto3
             sys.modules["botocore"] = fake_botocore
             sys.modules["botocore.config"] = fake_botocore_config
-            sync.make_s3_client({
+            cfg = {
                 "POLY_TAPE_S3_ENDPOINT": "https://r2.invalid",
                 "POLY_TAPE_S3_READ_KEY_ID": "k",
                 "POLY_TAPE_S3_READ_SECRET": "s",
-            })
+            }
+            sync.make_s3_client(cfg)
+            default_cfg = dict(captured["config"])  # type: ignore[arg-type]
+            sync.make_s3_client(cfg, max_workers=16)
+            max_cfg = dict(captured["config"])  # type: ignore[arg-type]
         finally:
             for k, v in orig.items():
                 if v is None:
@@ -411,7 +587,9 @@ class TestSandboxTapeSync(unittest.TestCase):
                     sys.modules[k] = v
 
         self.assertEqual(captured["service"], "s3")
-        self.assertEqual(captured["config"]["retries"], {"max_attempts": 2, "mode": "standard"})
+        self.assertEqual(default_cfg["retries"], {"max_attempts": 2, "mode": "standard"})
+        self.assertEqual(default_cfg["max_pool_connections"], max(16, sync.DEFAULT_MAX_WORKERS + 4))
+        self.assertEqual(max_cfg["max_pool_connections"], 20)
 
 
 if __name__ == "__main__":

@@ -69,6 +69,9 @@ jobs:
           "$RUNNER_TEMP/tape-venv/bin/pip" install --quiet numpy pyarrow fsspec pytest
           "$RUNNER_TEMP/tape-venv/bin/python" -I -m pytest -q scripts/quant/test_planner_replay_tape.py
 
+      - name: Sandbox tape sync tests
+        run: python3 -I scripts/quant/test_sandbox_tape_sync.py -v
+
   component:
     runs-on: ubuntu-latest
     env:
