@@ -14,10 +14,12 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
+	BacktestCatalogArmSummarySchema,
 	BacktestCatalogHealthSchema,
 	BacktestManifestSchema,
 	BacktestReplayEngineSchema,
 	BacktestStartInputSchema,
+	BacktestStatusResponseSchema,
 	BacktestSummarySchema,
 	buildBacktestManifest,
 	computeIdempotencyKeyHash,
@@ -366,5 +368,64 @@ describe("replayEngine and catalogHealth contract (task.1791071270)", () => {
 		});
 		expect(catSummary.replayEngine).toBe("catalog");
 		expect(catSummary.catalogHealth).toEqual(health);
+		expect(catSummary.sidecarPeakKb).toBeUndefined();
+		expect(catSummary.catalogArms).toBeUndefined();
+
+		const arm = {
+			spec: "R",
+			hash: "a".repeat(64),
+			fillsCount: 3,
+			marketsWithFills: 2,
+			settledMarkets: 2,
+			totalMarkets: 3,
+			settledNetUsdc: 1.25,
+			unsettledMarkets: 1,
+			markout60sMeanCents: 0.5,
+			markout300sMeanCents: null,
+			feesUsdc: 0.1,
+			makerRebateUsdc: 0.02,
+		};
+		expect(BacktestCatalogArmSummarySchema.parse(arm)).toEqual(arm);
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...arm,
+				settledNetUsdc: Number.POSITIVE_INFINITY,
+			}).success,
+		).toBe(false);
+
+		const richSummary = BacktestSummarySchema.parse({
+			...baseSummary,
+			replayEngine: "catalog",
+			catalogHealth: health,
+			sidecarPeakKb: 512000,
+			catalogArms: [arm],
+		});
+		expect(richSummary.sidecarPeakKb).toBe(512000);
+		expect(richSummary.catalogArms).toEqual([arm]);
+
+		expect(
+			BacktestSummarySchema.safeParse({
+				...baseSummary,
+				catalogArms: Array.from({ length: 21 }, () => arm),
+			}).success,
+		).toBe(false);
+
+		const statusParsed = BacktestStatusResponseSchema.parse({
+			runId: "11111111-2222-4333-8444-555555555555",
+			status: "done",
+			phase: "done",
+			commitSha: null,
+			envPrefix: "preview/",
+			bootId: "",
+			sinceHours: 24,
+			startedAt: "2026-12-24T00:00:00Z",
+			updatedAt: "2026-12-24T00:00:01Z",
+			errorCode: null,
+			message: null,
+			summary: richSummary,
+			logTail: null,
+			note: "direction only",
+		});
+		expect(statusParsed.developmentReadings).toBeUndefined();
 	});
 });

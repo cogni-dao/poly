@@ -489,4 +489,255 @@ describe("createSandboxBacktestCapability", () => {
 			expect.any(String),
 		);
 	});
+
+	it("evaluates fail-closed developmentReadings on catalog status responses (task.1791071273)", async () => {
+		const manifestSha = "c".repeat(64);
+		const manifest = {
+			schemaVersion: 1 as const,
+			manifestSha256: manifestSha,
+			requestDigest: "d".repeat(64),
+			runId: RUN_ID,
+			createdAt: "2026-12-24T00:00:00Z",
+			commitSha: null,
+			patchSha256: null,
+			patchedFiles: [],
+			config: "R",
+			versus: "R,requoteTicks=4;R,velocityPauseCents=20",
+			envPrefix: "preview/",
+			bootId: "",
+			sinceHours: 24,
+			maxRoots: 200,
+			heapMb: 2048,
+			waveMb: 768,
+			replayEngine: "catalog" as const,
+			skipParity: true,
+			forceParity: false,
+			trial: null,
+		};
+		const cleanHealth = {
+			bootChanges: 0,
+			tapeGaps: 0,
+			feedGapUnknownEvents: 0,
+			readErrors: 0,
+			instrumentUpdates: 4,
+			bookResets: 0,
+			stateLostEvents: 0,
+			accountFaults: 0,
+			placeRefused: 0,
+		};
+		const baseSummary = {
+			runId: RUN_ID,
+			status: "done" as const,
+			commitSha: null,
+			envPrefix: "preview/",
+			bootId: "",
+			sinceHours: 24,
+			config: "R",
+			versus: "R,requoteTicks=4;R,velocityPauseCents=20",
+			heapMb: 2048,
+			waveMb: 768,
+			replayEngine: "catalog" as const,
+			sidecarPeakKb: 256000,
+			waves: 1,
+			maxWaveBytes: 0,
+			convertPeakKb: null,
+			replayPeakKb: 256000,
+			parityPeakKb: null,
+			parityExit: 0,
+			parity: null,
+			tapeBytes: 10,
+			tapeObjects: 1,
+			roots: [],
+			plannerSummary: [],
+			durationSeconds: 1,
+			startedAt: "2026-12-24T00:00:00Z",
+			finishedAt: "2026-12-24T00:00:01Z",
+		};
+		const refArm = {
+			spec: "R",
+			hash: "1".repeat(64),
+			fillsCount: 10,
+			marketsWithFills: 4,
+			settledMarkets: 4,
+			totalMarkets: 4,
+			settledNetUsdc: -2,
+			unsettledMarkets: 0,
+			markout60sMeanCents: -1,
+			markout300sMeanCents: null,
+			feesUsdc: 0.2,
+			makerRebateUsdc: 0.05,
+		};
+		const makeStatusResp = (summary: Record<string, unknown>) =>
+			sseResponse(
+				`${BACKTEST_STATUS_SENTINEL}${JSON.stringify({
+					outcome: "found",
+					alive: false,
+					status: { runId: RUN_ID, status: "done", phase: "done" },
+					summary,
+					manifest,
+					logTail: "",
+				})}`,
+			);
+
+		const fetchImpl = vi
+			.fn()
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: cleanHealth,
+					catalogArms: [
+						refArm,
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 1.5 },
+						{ ...refArm, spec: "R,velocityPauseCents=20", settledNetUsdc: -3 },
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: { ...cleanHealth, tapeGaps: 1 },
+					catalogArms: [
+						refArm,
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 5 },
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: null,
+					catalogArms: [
+						refArm,
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 5 },
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: cleanHealth,
+					catalogArms: [
+						refArm,
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: null },
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: { ...cleanHealth, stateLostEvents: 1 },
+					catalogArms: [
+						refArm,
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 5 },
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: { ...cleanHealth, feedGapUnknownEvents: 2 },
+					catalogArms: [
+						refArm,
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 5 },
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: cleanHealth,
+					catalogArms: [
+						{ ...refArm, settledMarkets: 0, settledNetUsdc: 0 },
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 5 },
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: cleanHealth,
+					catalogArms: [
+						refArm,
+						{
+							...refArm,
+							spec: "R,requoteTicks=4",
+							totalMarkets: 5,
+							settledNetUsdc: 5,
+						},
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: {
+						...cleanHealth,
+						accountFaults: Number.MAX_SAFE_INTEGER,
+						readErrors: Number.MAX_SAFE_INTEGER,
+					},
+					catalogArms: [
+						refArm,
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 5 },
+					],
+				}),
+			);
+
+		const cap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+		});
+		if (!cap) throw new Error("expected capability");
+
+		const cleanRes = await cap.getRunStatus(RUN_ID);
+		expect(cleanRes.ok).toBe(true);
+		if (cleanRes.ok) {
+			expect(cleanRes.data.developmentReadings).toHaveLength(2);
+			expect(cleanRes.data.developmentReadings?.[0]?.reading.verdict).toBe(
+				"advance_to_paper",
+			);
+			expect(cleanRes.data.developmentReadings?.[1]?.reading.verdict).toBe(
+				"reject",
+			);
+		}
+
+		const faultRes = await cap.getRunStatus(RUN_ID);
+		expect(faultRes.ok).toBe(true);
+		if (faultRes.ok) {
+			const r = faultRes.data.developmentReadings?.[0]?.reading;
+			expect(r?.verdict).toBe("unavailable");
+			expect(r?.refusalReasons).toContain("replay_faults_present");
+		}
+
+		const noHealthRes = await cap.getRunStatus(RUN_ID);
+		expect(noHealthRes.ok).toBe(true);
+		if (noHealthRes.ok) {
+			const r = noHealthRes.data.developmentReadings?.[0]?.reading;
+			expect(r?.verdict).toBe("unavailable");
+			expect(r?.refusalReasons).toContain("missing_lineage");
+		}
+
+		const nullNetRes = await cap.getRunStatus(RUN_ID);
+		expect(nullNetRes.ok).toBe(true);
+		if (nullNetRes.ok) {
+			const r = nullNetRes.data.developmentReadings?.[0]?.reading;
+			expect(r?.verdict).toBe("unavailable");
+			expect(r?.refusalReasons).toContain("insufficient_settled_markets");
+		}
+
+		for (const expectedReason of [
+			"replay_faults_present",
+			"replay_faults_present",
+			"insufficient_settled_markets",
+			"missing_lineage",
+			"missing_lineage",
+		]) {
+			const res = await cap.getRunStatus(RUN_ID);
+			expect(res.ok).toBe(true);
+			if (res.ok) {
+				const r = res.data.developmentReadings?.[0]?.reading;
+				expect(r?.verdict).toBe("unavailable");
+				expect(r?.refusalReasons).toContain(expectedReason);
+			}
+		}
+	});
 });

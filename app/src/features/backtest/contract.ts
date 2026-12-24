@@ -16,6 +16,11 @@
 
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import {
+	DevelopmentCountermetricsSchema,
+	DevelopmentVerdictSchema,
+	EvaluatorRefusalReasonSchema,
+} from "./evaluator";
 
 export const MAX_CANDIDATE_PATCH_BYTES = 65_536;
 export const CANDIDATE_PATCH_PREFIX = "app/src/features/algorithms/market-maker/";
@@ -256,6 +261,49 @@ export const BacktestRootSummarySchema = z.object({
 	newest: z.string(),
 });
 
+export const BacktestCatalogArmSummarySchema = z.object({
+	spec: z.string(),
+	hash: z.string(),
+	fillsCount: z.number().int().nonnegative(),
+	marketsWithFills: z.number().int().nonnegative(),
+	settledMarkets: z.number().int().nonnegative(),
+	totalMarkets: z.number().int().nonnegative(),
+	settledNetUsdc: z.number().finite().nullable(),
+	unsettledMarkets: z.number().int().nonnegative(),
+	markout60sMeanCents: z.number().finite().nullable(),
+	markout300sMeanCents: z.number().finite().nullable(),
+	feesUsdc: z.number().finite().nullable(),
+	makerRebateUsdc: z.number().finite().nullable(),
+});
+
+export type BacktestCatalogArmSummary = z.infer<
+	typeof BacktestCatalogArmSummarySchema
+>;
+
+export const BacktestDevelopmentReadingResultSchema = z.object({
+	reading: z.literal("development"),
+	verdict: DevelopmentVerdictSchema,
+	refusalReasons: z.array(EvaluatorRefusalReasonSchema),
+	relativeDelta: z.number().finite().nullable(),
+	absoluteReferenceNet: z.number().finite().nullable(),
+	absoluteChallengerNet: z.number().finite().nullable(),
+	challengerStillNegative: z.boolean().nullable(),
+	bindingCount: z.number().int().nonnegative(),
+	coverage: z.number().min(0).max(1).finite(),
+	countermetrics: DevelopmentCountermetricsSchema.nullable(),
+	note: z.string(),
+});
+
+export const BacktestDevelopmentReadingEntrySchema = z.object({
+	spec: z.string(),
+	hash: z.string(),
+	reading: BacktestDevelopmentReadingResultSchema,
+});
+
+export type BacktestDevelopmentReadingEntry = z.infer<
+	typeof BacktestDevelopmentReadingEntrySchema
+>;
+
 export const BacktestSummarySchema = z.object({
 	runId: BacktestRunIdSchema,
 	status: z.literal("done"),
@@ -269,6 +317,12 @@ export const BacktestSummarySchema = z.object({
 	waveMb: z.number().int(),
 	replayEngine: BacktestReplayEngineSchema.optional(),
 	catalogHealth: BacktestCatalogHealthSchema.nullable().optional(),
+	sidecarPeakKb: z.number().int().nonnegative().nullable().optional(),
+	catalogArms: z
+		.array(BacktestCatalogArmSummarySchema)
+		.max(20)
+		.nullable()
+		.optional(),
 	waves: z.number().int().nonnegative(),
 	maxWaveBytes: z.number().int().nonnegative(),
 	convertPeakKb: z.number().int().nonnegative().nullable(),
@@ -334,6 +388,7 @@ export const BacktestStatusResponseSchema = z.object({
 	message: z.string().nullable(),
 	summary: BacktestSummarySchema.nullable(),
 	manifest: BacktestManifestSchema.nullable().optional(),
+	developmentReadings: z.array(BacktestDevelopmentReadingEntrySchema).optional(),
 	logTail: z.string().nullable(),
 	note: z.string(),
 });

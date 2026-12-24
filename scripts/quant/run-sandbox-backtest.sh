@@ -76,6 +76,8 @@ SKIP_PARITY=""
 FORCE_PARITY=""
 CATALOG_SIDECAR_PID=""
 CATALOG_HEALTH_JSON="null"
+SIDECAR_PEAK_KB="null"
+CATALOG_ARMS_FILE="${WORK_DIR}/catalog-arms.json"
 PATCH_SHA256=""
 PATCHED_FILES_JSON="[]"
 PATCH_FILE="${RUN_DIR}/candidate.patch"
@@ -180,6 +182,27 @@ for entry in proc.iterdir():
     except OSError:
         continue
 ' "$CANDIDATE_DROP_UID" 2>/dev/null || true
+}
+
+sample_sidecar_hwm_kb() {
+  local spid="${1:-}"
+  local proc_root="${BACKTEST_PROC_ROOT:-/proc}"
+  if [[ ! "$spid" =~ ^[1-9][0-9]*$ ]]; then
+    echo "null"
+    return 0
+  fi
+  local status_file="${proc_root}/${spid}/status"
+  if [ ! -r "$status_file" ]; then
+    echo "null"
+    return 0
+  fi
+  local val
+  val="$(awk '/^VmHWM:/ {print $2; exit}' "$status_file" 2>/dev/null || true)"
+  if [[ "$val" =~ ^[0-9]+$ ]]; then
+    echo "$val"
+  else
+    echo "null"
+  fi
 }
 
 stop_catalog_sidecar() {
@@ -622,10 +645,13 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
   fi
 
   write_status "running" "catalog_replay"
+  SIDECAR_TMP="${WORK_DIR}/sidecar-tmp"
+  mkdir -p "$SIDECAR_TMP"
+  chmod 0700 "$SIDECAR_TMP"
   CATALOG_SIDECAR_LOG="${WORK_DIR}/catalog-sidecar.log"
   install -m 600 /dev/null "$CATALOG_SIDECAR_LOG"
   CATALOG_PORT="$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
-  (cd "$REPO_DIR/sidecars/paper-trader" && exec env -i PATH="$SAFE_REPLAY_PATH" PAPER_FEED=catalog PAPER_CATALOG_ROOTS="$ROOTS_CSV" PAPER_CATALOG_STORAGE_OPTIONS="" PAPER_RECORD_URI="" "$PY_BIN" -m uvicorn server:app --host 127.0.0.1 --port "$CATALOG_PORT" --log-level warning) > "$CATALOG_SIDECAR_LOG" 2>&1 &
+  (cd "$REPO_DIR/sidecars/paper-trader" && exec env -i PATH="$SAFE_REPLAY_PATH" HOME="$SIDECAR_TMP" TMPDIR="$SIDECAR_TMP" PAPER_FEED=catalog PAPER_CATALOG_ROOTS="$ROOTS_CSV" PAPER_CATALOG_STORAGE_OPTIONS="" PAPER_RECORD_URI="" "$PY_BIN" -m uvicorn server:app --host 127.0.0.1 --port "$CATALOG_PORT" --log-level warning) > "$CATALOG_SIDECAR_LOG" 2>&1 &
   CATALOG_SIDECAR_PID=$!
 
   ready=0
@@ -659,7 +685,13 @@ except Exception:
   : > "$PLANNER_OUT"
   rss_file="${WORK_DIR}/replay-rss-catalog.txt"
   REPLAY_RSS_FILES+=("$rss_file")
-  catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "http://127.0.0.1:${CATALOG_PORT}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS")
+  if [ "$CANDIDATE_ACTIVE" -eq 1 ] && [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
+    CATALOG_JSON_OUT="${CANDIDATE_OUT}/catalog-report.json"
+  else
+    CATALOG_JSON_OUT="${WORK_DIR}/catalog-report.json"
+  fi
+  rm -f -- "$CATALOG_JSON_OUT"
+  catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "http://127.0.0.1:${CATALOG_PORT}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --json-out "$CATALOG_JSON_OUT")
   cat_rc=0
   if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
     CATALOG_OUT="${WORK_DIR}/catalog.out"
@@ -674,6 +706,7 @@ except Exception:
     else
       (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${catalog_cmd[@]}") > "$CATALOG_OUT" || cat_rc=$?
     fi
+    SIDECAR_PEAK_KB="$(sample_sidecar_hwm_kb "$CATALOG_SIDECAR_PID")"
     stop_catalog_sidecar
     if [ "$cat_rc" -ne 0 ]; then
       fail_with "replay_failed" "catalog-replay.ts failed on candidate (rc=${cat_rc})" 1
@@ -681,10 +714,98 @@ except Exception:
     cat "$CATALOG_OUT" > "$PLANNER_OUT"
   else
     (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${catalog_cmd[@]}") > "$PLANNER_OUT" || cat_rc=$?
+    SIDECAR_PEAK_KB="$(sample_sidecar_hwm_kb "$CATALOG_SIDECAR_PID")"
     stop_catalog_sidecar
     if [ "$cat_rc" -ne 0 ]; then
       fail_with "replay_failed" "catalog-replay.ts failed (rc=${cat_rc})" 1
     fi
+  fi
+
+  # Refuse symlinks, special files, FIFOs, and oversized JSON reports before parsing bounded per-arm metrics.
+  if [ -f "$CATALOG_JSON_OUT" ] && [ ! -L "$CATALOG_JSON_OUT" ]; then
+    python3 -I -c '
+import json, math, os, stat, sys
+MAX_BYTES = 5 * 1024 * 1024
+MAX_SAFE_INT = (1 << 53) - 1
+MAX_SPEC_LEN = 2048
+MAX_HASH_LEN = 128
+path = sys.argv[1]
+def fin(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
+def nn_int(v):
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > MAX_SAFE_INT:
+        return None
+    return v
+try:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
+            print("null")
+            sys.exit(0)
+        chunks = []
+        remaining = MAX_BYTES + 1
+        while remaining > 0:
+            buf = os.read(fd, min(65536, remaining))
+            if not buf:
+                break
+            chunks.append(buf)
+            remaining -= len(buf)
+        raw = b"".join(chunks)
+        if len(raw) > MAX_BYTES:
+            print("null")
+            sys.exit(0)
+    finally:
+        os.close(fd)
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("arms"), list):
+        print("null")
+        sys.exit(0)
+    out = []
+    for arm in data["arms"][:20]:
+        if not isinstance(arm, dict):
+            print("null")
+            sys.exit(0)
+        spec = arm.get("spec")
+        arm_hash = arm.get("hash")
+        if (
+            not isinstance(spec, str)
+            or not isinstance(arm_hash, str)
+            or len(spec) > MAX_SPEC_LEN
+            or len(arm_hash) > MAX_HASH_LEN
+        ):
+            print("null")
+            sys.exit(0)
+        counts = {
+            k: nn_int(arm.get(k))
+            for k in ("fillsCount", "marketsWithFills", "settledMarkets", "totalMarkets", "unsettledMarkets")
+        }
+        if any(v is None for v in counts.values()):
+            print("null")
+            sys.exit(0)
+        out.append({
+            "spec": spec,
+            "hash": arm_hash,
+            **counts,
+            "settledNetUsdc": fin(arm.get("settledNetUsdc")),
+            "markout60sMeanCents": fin(arm.get("markout60sMeanCents")),
+            "markout300sMeanCents": fin(arm.get("markout300sMeanCents")),
+            "feesUsdc": fin(arm.get("feesUsdc")),
+            "makerRebateUsdc": fin(arm.get("makerRebateUsdc")),
+        })
+    print(json.dumps(out))
+except Exception:
+    print("null")
+' "$CATALOG_JSON_OUT" > "$CATALOG_ARMS_FILE"
+  else
+    printf 'null\n' > "$CATALOG_ARMS_FILE"
   fi
 
   CATALOG_HEALTH_JSON="$(python3 -I -c '
@@ -908,7 +1029,20 @@ else
   CONVERT_PEAK_KB="null"
 fi
 if [ "${#REPLAY_RSS_FILES[@]}" -gt 0 ]; then
-  REPLAY_PEAK_KB="$(peak_kb "${REPLAY_RSS_FILES[@]}")"
+  CLIENT_PEAK_KB="$(peak_kb "${REPLAY_RSS_FILES[@]}")"
+else
+  CLIENT_PEAK_KB="null"
+fi
+if [[ "$CLIENT_PEAK_KB" =~ ^[0-9]+$ ]] && [[ "$SIDECAR_PEAK_KB" =~ ^[0-9]+$ ]]; then
+  if [ "$SIDECAR_PEAK_KB" -gt "$CLIENT_PEAK_KB" ]; then
+    REPLAY_PEAK_KB="$SIDECAR_PEAK_KB"
+  else
+    REPLAY_PEAK_KB="$CLIENT_PEAK_KB"
+  fi
+elif [[ "$SIDECAR_PEAK_KB" =~ ^[0-9]+$ ]]; then
+  REPLAY_PEAK_KB="$SIDECAR_PEAK_KB"
+elif [[ "$CLIENT_PEAK_KB" =~ ^[0-9]+$ ]]; then
+  REPLAY_PEAK_KB="$CLIENT_PEAK_KB"
 else
   REPLAY_PEAK_KB="null"
 fi
@@ -922,6 +1056,9 @@ if [ -f "$REPLAY_JSON" ]; then
   PARITY_JSON="$(jq '{orders: (.orders // null), agree: (.agree // null), filledLive: (.filled_live // null), filledLiveAgree: (.filled_live_agree // null), replayOnlyFills: (.replay_only_fills // null), refusedLive: (.refused_live // null), refusedAgree: (.refused_agree // null), tapeGapCount: (.tape.tape_gap_count // null), readErrorCount: (.tape.read_error_count // null), faults: (.faults // [])}' "$REPLAY_JSON" 2>/dev/null || echo 'null')"
 fi
 
+if [ ! -f "$CATALOG_ARMS_FILE" ]; then
+  printf 'null\n' > "$CATALOG_ARMS_FILE"
+fi
 tmp_summary="$(mktemp "${SUMMARY_FILE}.XXXXXX.tmp")"
 jq -nc \
   --arg runId "$RUN_ID" \
@@ -936,6 +1073,8 @@ jq -nc \
   --argjson waveMb "$WAVE_MB" \
   --arg replayEngine "$REPLAY_ENGINE" \
   --argjson catalogHealth "$CATALOG_HEALTH_JSON" \
+  --argjson sidecarPeakKb "$SIDECAR_PEAK_KB" \
+  --slurpfile catalogArms "$CATALOG_ARMS_FILE" \
   --argjson waves "$waves" \
   --argjson maxWaveBytes "$max_wave_bytes" \
   --argjson convertPeakKb "$CONVERT_PEAK_KB" \
@@ -969,6 +1108,8 @@ jq -nc \
     waveMb: $waveMb,
     replayEngine: $replayEngine,
     catalogHealth: $catalogHealth,
+    sidecarPeakKb: $sidecarPeakKb,
+    catalogArms: ($catalogArms[0] // null),
     waves: $waves,
     maxWaveBytes: $maxWaveBytes,
     convertPeakKb: $convertPeakKb,
