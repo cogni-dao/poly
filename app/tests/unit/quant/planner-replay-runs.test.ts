@@ -3,7 +3,7 @@
 // task.1791071242: waves carry replay RESULTS between processes, never captures. Hand-built frames
 // prove arithmetic and code paths only, never venue behaviour. No result uses them.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
