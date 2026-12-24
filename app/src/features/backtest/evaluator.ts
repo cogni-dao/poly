@@ -12,13 +12,18 @@
  *   - REPLAY_CHOOSES_NEVER_JUDGES: `evaluateDevelopmentReading` can only emit
  *     `"advance_to_paper" | "reject" | "unavailable"`, never `"keep"` or `"promote"`.
  *   - UNKNOWN_REFUSES: every missing, truncated, faulted, mismatched, unproven, or
- *     under-sampled input returns `"unavailable"` with typed `refusalReasons`, never `0`.
- *     Aggregate P&L is never substituted for missing per-condition rows.
+ *     under-sampled input returns `"unavailable"` with typed `refusalReasons`, never `0`
+ *     and never leaks untrusted P&L or countermetrics. Aggregate P&L is never substituted
+ *     for missing per-condition rows.
  *   - MODE_ISOLATED: each reading refuses inputs from any other mode via `"mode_mismatch"`,
  *     and live evaluation refuses `mixedModes === true` so simulated P&L never enters DAO KPIs.
+ *   - EVENT_GROUPED_AND_MULTI_TESTED: paired paper aggregates correlated conditions per
+ *     `eventKey` (`poly-algo-experiments`), requires `>= 50` paired events for `"keep"`,
+ *     requires explicit `rMin`, checks both time halves (`odd middle -> first half`), and
+ *     applies Bonferroni multiple-testing `Φ⁻¹(1 - 0.05 / N)` on both paired paper and live.
  *   - RELATIVE_VS_ABSOLUTE_SEPARATE: development and paired paper readings always report
  *     `relativeDelta`, `absoluteReferenceNet`, `absoluteChallengerNet`, and
- *     `challengerStillNegative` (`absoluteChallengerNet < 0`) separately.
+ *     `challengerStillNegative` (evaluated against the rounded value `< 0`) separately.
  *   - ZERO_IO_DETERMINISTIC: identical inputs always produce byte-identical outputs.
  * Links: https://poly.cognidao.org/knowledge/poly-rsi-mvp,
  *   https://poly.cognidao.org/knowledge/poly-algo-experiments,
@@ -29,14 +34,22 @@
 
 import { z } from "zod";
 
-/** Default paired-paper minimum settled markets (first-look floor in `quant-proof-checklist`). */
-export const DEFAULT_PAPER_MIN_SETTLED_MARKETS = 30;
-/** Default live out-of-sample minimum resolved markets (`quant-proof-checklist` sample row). */
+/** Paired-paper `KEEP` floor (`poly-algo-experiments` & `quant-proof-checklist` hosted paper arm). */
+export const DEFAULT_PAPER_MIN_SETTLED_EVENTS = 50;
+/** Paired-paper Gate 3 arm fill floor (`poly-algo-experiments`). */
+export const DEFAULT_PAPER_MIN_FILLS = 150;
+/** Default live out-of-sample minimum resolved independent events/markets (`quant-proof-checklist`). */
 export const DEFAULT_LIVE_MIN_SETTLED_MARKETS = 100;
 /** Default `z` threshold for one-sided N=1 significance (`quant-proof-checklist`: 1.64). */
 export const DEFAULT_PAPER_Z_THRESHOLD = 1.64;
+/** `quant-proof-checklist` level-2 canary `z` floor. */
+export const DEFAULT_LIVE_CANARY_Z = 2;
+/** `quant-proof-checklist` level-3 `z` floor. */
+export const DEFAULT_LIVE_LEVEL3_Z = 3;
 /** `poly-algo-experiments` DROP factor for 80% power (`Δ + 0.84 × SE < r_min`). */
 export const PAPER_DROP_SE_MULTIPLIER = 0.84;
+/** Family-wise one-sided significance level for Bonferroni `0.05 / N`. */
+export const BONFERRONI_ALPHA = 0.05;
 
 export const EvaluatorRefusalReasonSchema = z.enum([
 	"mode_mismatch",
@@ -57,7 +70,12 @@ export type EvaluatorRefusalReason = z.infer<
 export const TradingModeSchema = z.enum(["development", "paper", "live"]);
 export type TradingMode = z.infer<typeof TradingModeSchema>;
 
+export const LiveProofLevelSchema = z.enum(["canary", "level3"]);
+export type LiveProofLevel = z.infer<typeof LiveProofLevelSchema>;
+
 const NonEmptyTextSchema = z.string().trim().min(1);
+const NormalizedIdSchema = NonEmptyTextSchema.transform((s) => s.toLowerCase());
+const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
 
 export const DevelopmentCountermetricsSchema = z.strictObject({
 	pairCost: z.number().finite().nullable(),
@@ -70,8 +88,8 @@ export type DevelopmentCountermetrics = z.infer<
 
 export const DevelopmentReadingInputSchema = z.strictObject({
 	mode: TradingModeSchema,
-	referenceManifestSha256: NonEmptyTextSchema,
-	challengerManifestSha256: NonEmptyTextSchema,
+	referenceManifestSha256: Sha256HexSchema,
+	challengerManifestSha256: Sha256HexSchema,
 	faults: z.number().int().min(0).finite(),
 	coverage: z.number().min(0).max(1).finite(),
 	bindingCount: z.number().int().min(0).finite(),
@@ -98,12 +116,12 @@ export interface DevelopmentReadingResult {
 	readonly verdict: DevelopmentVerdict;
 	readonly refusalReasons: readonly EvaluatorRefusalReason[];
 	readonly relativeDelta: number | null;
-	readonly absoluteReferenceNet: number;
-	readonly absoluteChallengerNet: number;
-	readonly challengerStillNegative: boolean;
+	readonly absoluteReferenceNet: number | null;
+	readonly absoluteChallengerNet: number | null;
+	readonly challengerStillNegative: boolean | null;
 	readonly bindingCount: number;
 	readonly coverage: number;
-	readonly countermetrics: DevelopmentCountermetrics;
+	readonly countermetrics: DevelopmentCountermetrics | null;
 	readonly note: string;
 }
 
@@ -115,14 +133,16 @@ export const ArmLineageSchema = z.strictObject({
 export type ArmLineage = z.infer<typeof ArmLineageSchema>;
 
 export const ConditionNetRowSchema = z.strictObject({
-	conditionId: NonEmptyTextSchema,
+	conditionId: NormalizedIdSchema,
+	eventKey: NormalizedIdSchema,
 	netUsd: z.number().finite(),
 	settled: z.boolean(),
-	eventKey: NonEmptyTextSchema.optional(),
+	settledAtMs: z.number().int().min(0).finite().optional(),
 	fills: z.number().int().min(0).finite().optional(),
 	placedOrders: z.number().int().min(0).finite().optional(),
 });
-export type ConditionNetRow = z.infer<typeof ConditionNetRowSchema>;
+export type ConditionNetRow = z.input<typeof ConditionNetRowSchema>;
+type NormalizedConditionNetRow = z.infer<typeof ConditionNetRowSchema>;
 
 export const PairedPaperReadingInputSchema = z.strictObject({
 	mode: TradingModeSchema,
@@ -136,14 +156,19 @@ export const PairedPaperReadingInputSchema = z.strictObject({
 	/** Accepted only to verify aggregate P&L is never substituted for missing condition rows. */
 	aggregateReferenceNetUsd: z.number().finite().optional(),
 	aggregateChallengerNetUsd: z.number().finite().optional(),
-	minSettledMarkets: z
+	minSettledEvents: z
 		.number()
 		.int()
 		.positive()
 		.finite()
-		.default(DEFAULT_PAPER_MIN_SETTLED_MARKETS),
-	rMin: z.number().min(0).finite().default(0),
+		.default(DEFAULT_PAPER_MIN_SETTLED_EVENTS),
+	/** Optional override for Gate 3 arm fill floor (defaults to 150 when fills are provided). */
+	minFills: z.number().int().positive().finite().optional(),
+	/** Pre-registered minimum economically meaningful delta (`quant-proof-checklist`: never defaulted). */
+	rMin: z.number().min(0).finite(),
 	zThreshold: z.number().positive().finite().default(DEFAULT_PAPER_Z_THRESHOLD),
+	/** Number of hypotheses/trials `N` tested (`bonferroniZ(N) = Φ⁻¹(1 - 0.05 / N)`). */
+	trialCount: z.number().int().positive().finite().default(1),
 });
 export type PairedPaperReadingInput = z.input<
 	typeof PairedPaperReadingInputSchema
@@ -157,6 +182,8 @@ export const PairedPaperVerdictSchema = z.enum([
 ]);
 export type PairedPaperVerdict = z.infer<typeof PairedPaperVerdictSchema>;
 
+export type TimeHalfOrder = "settled_at_ms" | "event_key";
+
 export interface PairedPaperReadingResult {
 	readonly reading: "paper";
 	readonly verdict: PairedPaperVerdict;
@@ -165,29 +192,54 @@ export interface PairedPaperReadingResult {
 	readonly absoluteReferenceNet: number | null;
 	readonly absoluteChallengerNet: number | null;
 	readonly challengerStillNegative: boolean | null;
+	readonly pairedEvents: number;
 	readonly settledMarkets: number;
 	readonly pairedConditions: number;
-	readonly meanDeltaPerCondition: number | null;
-	readonly seDeltaPerCondition: number | null;
+	readonly referenceFills: number | null;
+	readonly challengerFills: number | null;
+	readonly meanDeltaPerEvent: number | null;
+	readonly seDeltaPerEvent: number | null;
+	readonly tStat: number | null;
+	readonly effectiveZThreshold: number;
 	readonly meanDeltaWithoutTop3: number | null;
+	readonly firstHalfMeanDelta: number | null;
+	readonly secondHalfMeanDelta: number | null;
+	readonly timeHalfOrder: TimeHalfOrder | null;
 	readonly note: string;
 }
 
-export const LiveReadingInputSchema = z.strictObject({
-	mode: TradingModeSchema,
-	mixedModes: z.boolean(),
-	lineageComplete: z.boolean(),
-	lookbackTruncated: z.boolean(),
-	settledMarkets: z.number().int().min(0).finite(),
-	absoluteNet: z.number().finite(),
-	minSettledMarkets: z
-		.number()
-		.int()
-		.positive()
-		.finite()
-		.default(DEFAULT_LIVE_MIN_SETTLED_MARKETS),
-	rMin: z.number().min(0).finite().default(0),
+export const LiveEventSummarySchema = z.strictObject({
+	meanEventDelta: z.number().finite(),
+	seEventDelta: z.number().min(0).finite(),
+	eventCount: z.number().int().min(0).finite(),
 });
+export type LiveEventSummary = z.infer<typeof LiveEventSummarySchema>;
+
+export const LiveReadingInputSchema = z
+	.strictObject({
+		mode: TradingModeSchema,
+		mixedModes: z.boolean(),
+		lineageComplete: z.boolean(),
+		lookbackTruncated: z.boolean(),
+		settledMarkets: z.number().int().min(0).finite(),
+		absoluteNet: z.number().finite(),
+		minSettledMarkets: z
+			.number()
+			.int()
+			.positive()
+			.finite()
+			.default(DEFAULT_LIVE_MIN_SETTLED_MARKETS),
+		/** Pre-registered minimum economically meaningful net per market (`quant-proof-checklist`). */
+		rMin: z.number().min(0).finite(),
+		level: LiveProofLevelSchema.default("canary"),
+		zThreshold: z.number().positive().finite().optional(),
+		trialCount: z.number().int().positive().finite().default(1),
+		eventNets: z.array(z.number().finite()).optional(),
+		eventSummary: LiveEventSummarySchema.optional(),
+	})
+	.refine((v) => !(v.eventNets !== undefined && v.eventSummary !== undefined), {
+		message: "Provide either eventNets or eventSummary, not both.",
+	});
 export type LiveReadingInput = z.input<typeof LiveReadingInputSchema>;
 
 export const LiveVerdictSchema = z.enum([
@@ -201,9 +253,15 @@ export interface LiveReadingResult {
 	readonly reading: "live";
 	readonly verdict: LiveVerdict;
 	readonly refusalReasons: readonly EvaluatorRefusalReason[];
+	readonly level: LiveProofLevel;
 	readonly absoluteNet: number | null;
 	readonly settledMarkets: number;
+	readonly eventCount: number | null;
 	readonly netPerMarket: number | null;
+	readonly meanEventDelta: number | null;
+	readonly seEventDelta: number | null;
+	readonly tStat: number | null;
+	readonly effectiveZThreshold: number;
 	readonly note: string;
 }
 
@@ -211,6 +269,67 @@ const round6 = (n: number): number => {
 	const rounded = Math.round(n * 1e6) / 1e6;
 	return Object.is(rounded, -0) ? 0 : rounded;
 };
+
+function compareAscii(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Peter John Acklam's rational approximation for the upper-tail inverse standard normal CDF,
+ * parameterized by `tail = 0.05 / N` so `1 - (1 - tail)` never loses precision for large `N`.
+ * Accurate to `< 6e-9` across `N = 1 .. 1e5` (`N=1: 1.644854`, `N=10: 2.575829`, `N=20: 2.807034`).
+ */
+export function bonferroniZ(trialCount: number): number {
+	if (!Number.isInteger(trialCount) || trialCount < 1) {
+		throw new RangeError(
+			`trialCount must be a positive integer, got ${trialCount}`,
+		);
+	}
+	const tail = BONFERRONI_ALPHA / trialCount;
+	const pLow = 0.02425;
+	if (tail < pLow) {
+		const q = Math.sqrt(-2 * Math.log(tail));
+		const num =
+			((((-7.784894002430293e-3 * q - 3.223964580411365e-1) * q -
+				2.400758277161838) *
+				q -
+				2.549732539343734) *
+				q +
+				4.374664141464968) *
+				q +
+			2.938163982698783;
+		const den =
+			(((7.784695709041462e-3 * q + 3.224671290700398e-1) * q +
+				2.445134137142996) *
+				q +
+				3.754408661907416) *
+				q +
+			1;
+		return -(num / den);
+	}
+	const q = 0.5 - tail;
+	const r = q * q;
+	const num =
+		(((((-3.969683028665376e1 * r + 2.209460984245205e2) * r -
+			2.759285104469687e2) *
+			r +
+			1.38357751867269e2) *
+			r -
+			3.066479806614716e1) *
+			r +
+			2.506628277459239) *
+		q;
+	const den =
+		((((-5.447609879822406e1 * r + 1.615858368580409e2) * r -
+			1.556989798598866e2) *
+			r +
+			6.680131188771972e1) *
+			r -
+			1.328068155288572e1) *
+			r +
+		1;
+	return num / den;
+}
 
 function hasCompleteLineage(lineage: ArmLineage): boolean {
 	return Boolean(
@@ -221,7 +340,7 @@ function hasCompleteLineage(lineage: ArmLineage): boolean {
 function uniqueSortedRefusals(
 	reasons: readonly EvaluatorRefusalReason[],
 ): EvaluatorRefusalReason[] {
-	return [...new Set(reasons)].sort();
+	return [...new Set(reasons)].sort(compareAscii);
 }
 
 function mean(values: readonly number[]): number {
@@ -248,9 +367,9 @@ function meanWithoutTop3(values: readonly number[]): number | null {
 }
 
 function buildConditionMap(
-	rows: readonly ConditionNetRow[],
-): Map<string, ConditionNetRow> | null {
-	const map = new Map<string, ConditionNetRow>();
+	rows: readonly NormalizedConditionNetRow[],
+): Map<string, NormalizedConditionNetRow> | null {
+	const map = new Map<string, NormalizedConditionNetRow>();
 	for (const row of rows) {
 		if (map.has(row.conditionId)) return null;
 		map.set(row.conditionId, row);
@@ -258,9 +377,64 @@ function buildConditionMap(
 	return map;
 }
 
+function maxTimestamp(
+	a: number | undefined,
+	b: number | undefined,
+): number | null {
+	if (a !== undefined && b !== undefined) return Math.max(a, b);
+	if (a !== undefined) return a;
+	if (b !== undefined) return b;
+	return null;
+}
+
+interface PairedSettledCondition {
+	readonly conditionId: string;
+	readonly eventKey: string;
+	readonly refNet: number;
+	readonly chalNet: number;
+	readonly settledAtMs: number | null;
+	readonly refFills: number | undefined;
+	readonly chalFills: number | undefined;
+}
+
+interface GroupedEvent {
+	readonly eventKey: string;
+	readonly eventDelta: number;
+	readonly lastSettledAtMs: number | null;
+}
+
+function summarizeFills(values: readonly (number | undefined)[]): {
+	total: number | null;
+	anyProvided: boolean;
+} {
+	let total = 0;
+	let anyProvided = false;
+	let allProvided = values.length > 0;
+	for (const v of values) {
+		if (v === undefined) {
+			allProvided = false;
+		} else {
+			anyProvided = true;
+			total += v;
+		}
+	}
+	return { total: allProvided ? total : null, anyProvided };
+}
+
+function normalizeCountermetrics(
+	c: DevelopmentCountermetrics,
+): DevelopmentCountermetrics {
+	return {
+		pairCost: c.pairCost === null ? null : round6(c.pairCost),
+		unmatchedExposure:
+			c.unmatchedExposure === null ? null : round6(c.unmatchedExposure),
+		settledNet: c.settledNet === null ? null : round6(c.settledNet),
+	};
+}
+
 /**
  * Evaluate a direction-only development replay reading (`poly-rsi-mvp` §Three distinct readings).
- * Never emits `"keep"` or `"promote"`.
+ * Never emits `"keep"` or `"promote"`, and nulls all P&L and countermetrics on any refusal.
  */
 export function evaluateDevelopmentReading(
 	rawInput: DevelopmentReadingInput,
@@ -281,24 +455,26 @@ export function evaluateDevelopmentReading(
 	}
 
 	const refusalReasons = uniqueSortedRefusals(refusals);
-	const challengerStillNegative = input.challengerNet < 0;
 	if (refusalReasons.length > 0) {
 		return {
 			reading: "development",
 			verdict: "unavailable",
 			refusalReasons,
 			relativeDelta: null,
-			absoluteReferenceNet: round6(input.referenceNet),
-			absoluteChallengerNet: round6(input.challengerNet),
-			challengerStillNegative,
+			absoluteReferenceNet: null,
+			absoluteChallengerNet: null,
+			challengerStillNegative: null,
 			bindingCount: input.bindingCount,
 			coverage: round6(input.coverage),
-			countermetrics: input.countermetrics,
+			countermetrics: null,
 			note: `Development replay unavailable (${refusalReasons.join(", ")}); replay selects candidates for paper only and never judges or promotes.`,
 		};
 	}
 
+	const absoluteReferenceNet = round6(input.referenceNet);
+	const absoluteChallengerNet = round6(input.challengerNet);
 	const relativeDelta = round6(input.challengerNet - input.referenceNet);
+	const challengerStillNegative = absoluteChallengerNet < 0;
 	const advances =
 		relativeDelta > input.minDelta &&
 		input.bindingCount >= input.minBindingCount;
@@ -310,25 +486,28 @@ export function evaluateDevelopmentReading(
 		verdict: advances ? "advance_to_paper" : "reject",
 		refusalReasons: [],
 		relativeDelta,
-		absoluteReferenceNet: round6(input.referenceNet),
-		absoluteChallengerNet: round6(input.challengerNet),
+		absoluteReferenceNet,
+		absoluteChallengerNet,
 		challengerStillNegative,
 		bindingCount: input.bindingCount,
 		coverage: round6(input.coverage),
-		countermetrics: input.countermetrics,
+		countermetrics: normalizeCountermetrics(input.countermetrics),
 		note: `Development replay is direction-only (never keep/promote): ${advances ? "advance_to_paper" : "reject"}.${negativityNote}`,
 	};
 }
 
 /**
  * Evaluate a canonical paired-paper reading (`poly-rsi-mvp`, `poly-algo-experiments`).
- * Never substitutes aggregate P&L for missing per-condition rows.
+ * Groups correlated conditions by normalized `eventKey`, enforces `>= 50` paired events for
+ * `"keep"`, applies Bonferroni `0.05 / N` and time-half sign checks, and never substitutes
+ * aggregate P&L for missing per-condition rows.
  */
 export function evaluatePairedPaperReading(
 	rawInput: PairedPaperReadingInput,
 ): PairedPaperReadingResult {
 	const input = PairedPaperReadingInputSchema.parse(rawInput);
 	const refusals: EvaluatorRefusalReason[] = [];
+	const effectiveZ = Math.max(input.zThreshold, bonferroniZ(input.trialCount));
 
 	if (input.mode !== "paper") refusals.push("mode_mismatch");
 	if (
@@ -341,11 +520,7 @@ export function evaluatePairedPaperReading(
 	if (input.lookbackTruncated) refusals.push("lookback_truncated");
 	if (!input.twinFidelityPassed) refusals.push("fidelity_unproven");
 
-	let pairedSettled: Array<{
-		conditionId: string;
-		refNet: number;
-		chalNet: number;
-	}> = [];
+	let pairedSettled: PairedSettledCondition[] = [];
 	let pairedConditions = 0;
 
 	if (
@@ -359,20 +534,29 @@ export function evaluatePairedPaperReading(
 		if (!refMap || !chalMap || refMap.size !== chalMap.size) {
 			refusals.push("unmatched_opportunity_set");
 		} else {
-			const sortedIds = [...refMap.keys()].sort();
+			const sortedIds = [...refMap.keys()].sort(compareAscii);
 			let matched = true;
 			for (const cid of sortedIds) {
 				const refRow = refMap.get(cid);
 				const chalRow = chalMap.get(cid);
-				if (!refRow || !chalRow || refRow.settled !== chalRow.settled) {
+				if (
+					!refRow ||
+					!chalRow ||
+					refRow.settled !== chalRow.settled ||
+					refRow.eventKey !== chalRow.eventKey
+				) {
 					matched = false;
 					break;
 				}
 				if (refRow.settled) {
 					pairedSettled.push({
 						conditionId: cid,
+						eventKey: refRow.eventKey,
 						refNet: refRow.netUsd,
 						chalNet: chalRow.netUsd,
+						settledAtMs: maxTimestamp(refRow.settledAtMs, chalRow.settledAtMs),
+						refFills: refRow.fills,
+						chalFills: chalRow.fills,
 					});
 				}
 			}
@@ -385,16 +569,87 @@ export function evaluatePairedPaperReading(
 		}
 	}
 
+	const eventBuckets = new Map<
+		string,
+		{
+			deltas: number[];
+			lastSettledAtMs: number | null;
+			allTimestamped: boolean;
+		}
+	>();
+	for (const pair of pairedSettled) {
+		const existing = eventBuckets.get(pair.eventKey);
+		const delta = pair.chalNet - pair.refNet;
+		if (!existing) {
+			eventBuckets.set(pair.eventKey, {
+				deltas: [delta],
+				lastSettledAtMs: pair.settledAtMs,
+				allTimestamped: pair.settledAtMs !== null,
+			});
+		} else {
+			existing.deltas.push(delta);
+			if (pair.settledAtMs === null) {
+				existing.allTimestamped = false;
+				existing.lastSettledAtMs = null;
+			} else if (existing.allTimestamped && existing.lastSettledAtMs !== null) {
+				existing.lastSettledAtMs = Math.max(
+					existing.lastSettledAtMs,
+					pair.settledAtMs,
+				);
+			}
+		}
+	}
+
+	const allEventsTimestamped =
+		eventBuckets.size > 0 &&
+		[...eventBuckets.values()].every(
+			(bucket) => bucket.allTimestamped && bucket.lastSettledAtMs !== null,
+		);
+	const timeHalfOrder: TimeHalfOrder = allEventsTimestamped
+		? "settled_at_ms"
+		: "event_key";
+
+	const groupedEvents: GroupedEvent[] = [...eventBuckets.entries()]
+		.map(([eventKey, bucket]) => ({
+			eventKey,
+			eventDelta: mean(bucket.deltas),
+			lastSettledAtMs: bucket.lastSettledAtMs,
+		}))
+		.sort((a, b) => {
+			if (
+				timeHalfOrder === "settled_at_ms" &&
+				a.lastSettledAtMs !== null &&
+				b.lastSettledAtMs !== null &&
+				a.lastSettledAtMs !== b.lastSettledAtMs
+			) {
+				return a.lastSettledAtMs - b.lastSettledAtMs;
+			}
+			return compareAscii(a.eventKey, b.eventKey);
+		});
+
+	const refFillSummary = summarizeFills(pairedSettled.map((p) => p.refFills));
+	const chalFillSummary = summarizeFills(pairedSettled.map((p) => p.chalFills));
+	const requiredEventFloor = Math.max(2, input.minSettledEvents);
+	const fillFloor = input.minFills ?? DEFAULT_PAPER_MIN_FILLS;
+	const fillCheckTriggered =
+		input.minFills !== undefined || chalFillSummary.anyProvided;
+	const fillFloorFailed =
+		fillCheckTriggered &&
+		(chalFillSummary.total === null || chalFillSummary.total < fillFloor);
+
 	if (
-		pairedSettled.length < input.minSettledMarkets &&
 		!refusals.includes("missing_per_condition_rows") &&
-		!refusals.includes("unmatched_opportunity_set")
+		!refusals.includes("unmatched_opportunity_set") &&
+		(groupedEvents.length < requiredEventFloor || fillFloorFailed)
 	) {
 		refusals.push("insufficient_settled_markets");
 	}
 
 	const refusalReasons = uniqueSortedRefusals(refusals);
 	if (refusalReasons.length > 0) {
+		const fillDetail = fillFloorFailed
+			? ` (challengerFills=${chalFillSummary.total ?? "missing"} < minFills=${fillFloor})`
+			: "";
 		return {
 			reading: "paper",
 			verdict: "unavailable",
@@ -403,46 +658,63 @@ export function evaluatePairedPaperReading(
 			absoluteReferenceNet: null,
 			absoluteChallengerNet: null,
 			challengerStillNegative: null,
+			pairedEvents: groupedEvents.length,
 			settledMarkets: pairedSettled.length,
 			pairedConditions,
-			meanDeltaPerCondition: null,
-			seDeltaPerCondition: null,
+			referenceFills: refFillSummary.total,
+			challengerFills: chalFillSummary.total,
+			meanDeltaPerEvent: null,
+			seDeltaPerEvent: null,
+			tStat: null,
+			effectiveZThreshold: round6(effectiveZ),
 			meanDeltaWithoutTop3: null,
-			note: `Paired paper reading unavailable (${refusalReasons.join(", ")}); aggregate P&L is never substituted for missing per-condition rows.`,
+			firstHalfMeanDelta: null,
+			secondHalfMeanDelta: null,
+			timeHalfOrder: null,
+			note: `Paired paper reading unavailable (${refusalReasons.join(", ")})${fillDetail}; aggregate P&L is never substituted for missing per-condition rows.`,
 		};
 	}
 
 	let refTotal = 0;
 	let chalTotal = 0;
-	const deltas: number[] = [];
 	for (const pair of pairedSettled) {
 		refTotal += pair.refNet;
 		chalTotal += pair.chalNet;
-		deltas.push(pair.chalNet - pair.refNet);
 	}
 	const absoluteReferenceNet = round6(refTotal);
 	const absoluteChallengerNet = round6(chalTotal);
 	const relativeDelta = round6(chalTotal - refTotal);
 	const challengerStillNegative = absoluteChallengerNet < 0;
-	const meanDelta = mean(deltas);
-	const seDelta = sampleStandardError(deltas);
-	const withoutTop3 = meanWithoutTop3(deltas);
+
+	const eventDeltas = groupedEvents.map((e) => e.eventDelta);
+	const meanDelta = mean(eventDeltas);
+	const seDelta = sampleStandardError(eventDeltas);
+	const tStat = seDelta === null || seDelta === 0 ? null : meanDelta / seDelta;
+	const withoutTop3 = meanWithoutTop3(eventDeltas);
+
+	// Odd middle event belongs to the first half (`poly-algo-experiments` §Verdict rule).
+	const splitIndex = Math.ceil(eventDeltas.length / 2);
+	const firstHalfMeanDelta = mean(eventDeltas.slice(0, splitIndex));
+	const secondHalfMeanDelta = mean(eventDeltas.slice(splitIndex));
 
 	const dropPasses =
 		meanDelta <= 0 &&
-		(seDelta === null ||
-			meanDelta + PAPER_DROP_SE_MULTIPLIER * seDelta < input.rMin);
+		seDelta !== null &&
+		meanDelta + PAPER_DROP_SE_MULTIPLIER * seDelta < input.rMin;
 	const sigPasses =
 		seDelta === null
-			? meanDelta > 0
+			? false
 			: seDelta === 0
-				? meanDelta > 0
-				: meanDelta / seDelta >= input.zThreshold;
+				? meanDelta > 0 && meanDelta >= input.rMin
+				: meanDelta / seDelta >= effectiveZ;
 	const keepPasses =
+		groupedEvents.length >= DEFAULT_PAPER_MIN_SETTLED_EVENTS &&
 		meanDelta >= input.rMin &&
 		sigPasses &&
 		withoutTop3 !== null &&
-		withoutTop3 > 0;
+		withoutTop3 > 0 &&
+		firstHalfMeanDelta > 0 &&
+		secondHalfMeanDelta > 0;
 
 	const verdict: PairedPaperVerdict = dropPasses
 		? "drop"
@@ -452,6 +724,11 @@ export function evaluatePairedPaperReading(
 	const negativityNote = challengerStillNegative
 		? " Challenger absolute net remains negative; a relative win over a losing reference is not profitability."
 		: "";
+	const keepFloorNote =
+		verdict === "inconclusive" &&
+		groupedEvents.length < DEFAULT_PAPER_MIN_SETTLED_EVENTS
+			? ` KEEP requires >= ${DEFAULT_PAPER_MIN_SETTLED_EVENTS} paired events.`
+			: "";
 	return {
 		reading: "paper",
 		verdict,
@@ -460,57 +737,117 @@ export function evaluatePairedPaperReading(
 		absoluteReferenceNet,
 		absoluteChallengerNet,
 		challengerStillNegative,
+		pairedEvents: groupedEvents.length,
 		settledMarkets: pairedSettled.length,
 		pairedConditions,
-		meanDeltaPerCondition: round6(meanDelta),
-		seDeltaPerCondition: seDelta === null ? null : round6(seDelta),
+		referenceFills: refFillSummary.total,
+		challengerFills: chalFillSummary.total,
+		meanDeltaPerEvent: round6(meanDelta),
+		seDeltaPerEvent: seDelta === null ? null : round6(seDelta),
+		tStat: tStat === null ? null : round6(tStat),
+		effectiveZThreshold: round6(effectiveZ),
 		meanDeltaWithoutTop3: withoutTop3 === null ? null : round6(withoutTop3),
-		note: `Paired paper verdict: ${verdict} (n=${pairedSettled.length}, min=${input.minSettledMarkets}, rMin=${input.rMin}).${negativityNote}`,
+		firstHalfMeanDelta: round6(firstHalfMeanDelta),
+		secondHalfMeanDelta: round6(secondHalfMeanDelta),
+		timeHalfOrder,
+		note: `Paired paper verdict: ${verdict} (events=${groupedEvents.length}, markets=${pairedSettled.length}, minEvents=${input.minSettledEvents}, rMin=${input.rMin}, N=${input.trialCount}, zEff=${round6(effectiveZ)}, halfOrder=${timeHalfOrder}).${keepFloorNote}${negativityNote}`,
 	};
 }
 
 /**
  * Evaluate a live economic qualification reading (`quant-proof-checklist`).
- * Refuses `paper`, `development`, and `mixedModes === true` so simulated P&L never enters DAO KPIs.
+ * Refuses `paper`, `development`, `mixedModes === true`, missing event-level significance
+ * inputs, and samples below `minSettledMarkets` (counting correlated markets once per event).
  */
 export function evaluateLiveReading(
 	rawInput: LiveReadingInput,
 ): LiveReadingResult {
 	const input = LiveReadingInputSchema.parse(rawInput);
 	const refusals: EvaluatorRefusalReason[] = [];
+	const levelFloorZ =
+		input.level === "level3" ? DEFAULT_LIVE_LEVEL3_Z : DEFAULT_LIVE_CANARY_Z;
+	const baseZ = Math.max(levelFloorZ, input.zThreshold ?? levelFloorZ);
+	const effectiveZ = Math.max(baseZ, bonferroniZ(input.trialCount));
 
 	if (input.mode !== "live" || input.mixedModes) {
 		refusals.push("mode_mismatch");
 	}
 	if (!input.lineageComplete) refusals.push("missing_lineage");
 	if (input.lookbackTruncated) refusals.push("lookback_truncated");
-	if (input.settledMarkets < input.minSettledMarkets) {
+
+	let eventCount: number | null = null;
+	let meanEventDelta: number | null = null;
+	let seEventDelta: number | null = null;
+	if (input.eventNets !== undefined) {
+		eventCount = input.eventNets.length;
+		if (eventCount >= 2) {
+			meanEventDelta = mean(input.eventNets);
+			seEventDelta = sampleStandardError(input.eventNets);
+		}
+	} else if (input.eventSummary !== undefined) {
+		eventCount = input.eventSummary.eventCount;
+		if (eventCount >= 2) {
+			meanEventDelta = input.eventSummary.meanEventDelta;
+			seEventDelta = input.eventSummary.seEventDelta;
+		}
+	}
+
+	const requiredEventFloor = Math.max(2, input.minSettledMarkets);
+	if (
+		input.settledMarkets < input.minSettledMarkets ||
+		eventCount === null ||
+		eventCount < requiredEventFloor ||
+		meanEventDelta === null ||
+		seEventDelta === null
+	) {
 		refusals.push("insufficient_settled_markets");
 	}
 
 	const refusalReasons = uniqueSortedRefusals(refusals);
-	if (refusalReasons.length > 0) {
+	if (
+		refusalReasons.length > 0 ||
+		meanEventDelta === null ||
+		seEventDelta === null ||
+		eventCount === null
+	) {
 		return {
 			reading: "live",
 			verdict: "unavailable",
 			refusalReasons,
+			level: input.level,
 			absoluteNet: null,
 			settledMarkets: input.settledMarkets,
+			eventCount,
 			netPerMarket: null,
-			note: `Live reading unavailable (${refusalReasons.join(", ")}); simulated paper/development P&L never enters live DAO profit.`,
+			meanEventDelta: null,
+			seEventDelta: null,
+			tStat: null,
+			effectiveZThreshold: round6(effectiveZ),
+			note: `Live reading unavailable (${refusalReasons.join(", ")}); simulated paper/development P&L and unproven scalar totals never qualify live DAO profit.`,
 		};
 	}
 
 	const absoluteNet = round6(input.absoluteNet);
 	const netPerMarket = round6(absoluteNet / input.settledMarkets);
-	const qualified = absoluteNet > 0 && netPerMarket >= input.rMin;
+	const tStat = seEventDelta === 0 ? null : meanEventDelta / seEventDelta;
+	const sigPasses =
+		seEventDelta === 0
+			? meanEventDelta > 0 && meanEventDelta >= input.rMin
+			: meanEventDelta / seEventDelta >= effectiveZ;
+	const qualified = absoluteNet > 0 && netPerMarket >= input.rMin && sigPasses;
 	return {
 		reading: "live",
 		verdict: qualified ? "qualified" : "negative",
 		refusalReasons: [],
+		level: input.level,
 		absoluteNet,
 		settledMarkets: input.settledMarkets,
+		eventCount,
 		netPerMarket,
-		note: `Live reading ${qualified ? "qualified" : "negative"} across ${input.settledMarkets} settled markets (min=${input.minSettledMarkets}, quant-proof-checklist).`,
+		meanEventDelta: round6(meanEventDelta),
+		seEventDelta: round6(seEventDelta),
+		tStat: tStat === null ? null : round6(tStat),
+		effectiveZThreshold: round6(effectiveZ),
+		note: `Live reading ${qualified ? "qualified" : "negative"} across ${input.settledMarkets} settled markets / ${eventCount} events (level=${input.level}, min=${input.minSettledMarkets}, rMin=${input.rMin}, N=${input.trialCount}, zEff=${round6(effectiveZ)}, quant-proof-checklist).`,
 	};
 }
