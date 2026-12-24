@@ -29,7 +29,9 @@ class FakeS3Client:
         idx = int(token) if token is not None else 0
         return self.pages[idx]
 
-    def download_file(self, bucket: str, key: str, dest: str) -> None:
+    def download_file(self, bucket: str, key: str, dest: str, Config=None) -> None:
+        if Config is not None and getattr(Config, "max_concurrency", 1) != 1:
+            raise AssertionError(f"expected max_concurrency=1, got {Config.max_concurrency}")
         self.downloads.append(key)
         Path(dest).write_bytes(self.blobs.get(key, b"x"))
 
@@ -263,9 +265,121 @@ class TestSandboxTapeSync(unittest.TestCase):
             self.assertFalse((cache / "preview" / "new").exists())
             self.assertTrue((cache / "preview" / "incoming").exists())
 
+    def test_download_object_with_retry_handles_r2_throttling_and_cleans_tmp(self) -> None:
+        class ThrottledError(Exception):
+            def __init__(self, code: str, status: int, msg: str = "") -> None:
+                super().__init__(msg or code)
+                self.response = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
+
+        class FlakyClient:
+            def __init__(self, outcomes: list[Exception | bytes]) -> None:
+                self.outcomes = outcomes
+                self.calls = 0
+                self.dest_existed_on_entry: list[bool] = []
+                self.seen_configs: list[object] = []
+
+            def download_file(self, _bucket: str, _key: str, dest: str, Config=None) -> None:
+                idx = self.calls
+                self.calls += 1
+                self.dest_existed_on_entry.append(Path(dest).exists())
+                self.seen_configs.append(Config)
+                outcome = self.outcomes[idx]
+                if isinstance(outcome, Exception):
+                    # Leave behind partial bytes to verify cleanup between attempts.
+                    Path(dest).write_bytes(b"partial")
+                    raise outcome
+                Path(dest).write_bytes(outcome)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp) / ".a.parquet.part"
+            sleeps: list[float] = []
+            sentinel_cfg = object()
+            client = FlakyClient([
+                ThrottledError("ServiceUnavailable", 503, "Reduce your rate of simultaneous reads on the same object"),
+                ThrottledError("SlowDown", 503),
+                b"ok-bytes",
+            ])
+            sync.download_object_with_retry(
+                client,
+                "b",
+                "k",
+                tmp_path,
+                max_attempts=5,
+                base_delay_s=0.5,
+                sleep_fn=sleeps.append,
+                jitter_fn=lambda: 1.0,
+                transfer_config=sentinel_cfg,
+            )
+            self.assertEqual(client.calls, 3)
+            self.assertEqual(client.dest_existed_on_entry, [False, False, False])
+            self.assertEqual(client.seen_configs, [sentinel_cfg, sentinel_cfg, sentinel_cfg])
+            self.assertEqual(tmp_path.read_bytes(), b"ok-bytes")
+            self.assertEqual(sleeps, [0.5, 1.0])
+
+            # Exhaustion raises and leaves no partial tmp file.
+            tmp_fail = Path(tmp) / ".b.parquet.part"
+            always_fail = FlakyClient([ThrottledError("ServiceUnavailable", 503)] * 4)
+            with self.assertRaises(ThrottledError):
+                sync.download_object_with_retry(
+                    always_fail, "b", "k", tmp_fail, max_attempts=3, sleep_fn=lambda _s: None, jitter_fn=lambda: 0.0
+                )
+            self.assertEqual(always_fail.calls, 3)
+            self.assertFalse(tmp_fail.exists())
+
+            # Non-retryable 404 fails immediately without sleeping.
+            no_retry_sleeps: list[float] = []
+            not_found = FlakyClient([ThrottledError("NoSuchKey", 404)])
+            with self.assertRaises(ThrottledError):
+                sync.download_object_with_retry(
+                    not_found, "b", "k", tmp_fail, max_attempts=5, sleep_fn=no_retry_sleeps.append
+                )
+            self.assertEqual(not_found.calls, 1)
+            self.assertEqual(no_retry_sleeps, [])
+            self.assertFalse(tmp_fail.exists())
+
     def test_cli_returns_2_when_creds_missing(self) -> None:
         rc = sync.run_cli(["list"], env={})
         self.assertEqual(rc, 2)
+
+    def test_make_s3_client_uses_bounded_standard_retries(self) -> None:
+        import sys
+        import types
+
+        captured: dict[str, object] = {}
+        fake_boto3 = types.ModuleType("boto3")
+        fake_botocore = types.ModuleType("botocore")
+        fake_botocore_config = types.ModuleType("botocore.config")
+
+        def fake_config(**kwargs):
+            captured["config"] = kwargs
+            return kwargs
+
+        def fake_client(service, **kwargs):
+            captured["service"] = service
+            captured["client"] = kwargs
+            return object()
+
+        fake_boto3.client = fake_client  # type: ignore[attr-defined]
+        fake_botocore_config.Config = fake_config  # type: ignore[attr-defined]
+        orig = {k: sys.modules.get(k) for k in ("boto3", "botocore", "botocore.config")}
+        try:
+            sys.modules["boto3"] = fake_boto3
+            sys.modules["botocore"] = fake_botocore
+            sys.modules["botocore.config"] = fake_botocore_config
+            sync.make_s3_client({
+                "POLY_TAPE_S3_ENDPOINT": "https://r2.invalid",
+                "POLY_TAPE_S3_READ_KEY_ID": "k",
+                "POLY_TAPE_S3_READ_SECRET": "s",
+            })
+        finally:
+            for k, v in orig.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+        self.assertEqual(captured["service"], "s3")
+        self.assertEqual(captured["config"]["retries"], {"max_attempts": 2, "mode": "standard"})
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import sys
@@ -100,8 +101,85 @@ def make_s3_client(cfg: Mapping[str, str]) -> Any:
         aws_access_key_id=cfg["POLY_TAPE_S3_READ_KEY_ID"],
         aws_secret_access_key=cfg["POLY_TAPE_S3_READ_SECRET"],
         region_name="auto",
-        config=Config(retries={"max_attempts": 3, "mode": "standard"}, connect_timeout=15, read_timeout=60),
+        config=Config(retries={"max_attempts": 2, "mode": "standard"}, connect_timeout=15, read_timeout=60),
     )
+
+
+_UNSET: Any = object()
+
+
+def _default_transfer_config() -> Any | None:
+    try:
+        from boto3.s3.transfer import TransferConfig
+    except ImportError:
+        return None
+    return TransferConfig(max_concurrency=1)
+
+
+RETRYABLE_S3_CODES = frozenset({
+    "ServiceUnavailable",
+    "SlowDown",
+    "RequestTimeout",
+    "RequestTimeoutException",
+    "InternalError",
+    "Throttling",
+    "ThrottlingException",
+})
+RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _is_retryable_download_error(exc: BaseException) -> bool:
+    response = getattr(exc, "response", None)
+    if isinstance(response, Mapping):
+        err = response.get("Error") or {}
+        if isinstance(err, Mapping) and str(err.get("Code") or "") in RETRYABLE_S3_CODES:
+            return True
+        meta = response.get("ResponseMetadata") or {}
+        if isinstance(meta, Mapping) and meta.get("HTTPStatusCode") in RETRYABLE_HTTP_STATUSES:
+            return True
+    msg = str(exc)
+    return any(
+        token in msg
+        for token in (
+            "ServiceUnavailable",
+            "SlowDown",
+            "Reduce your rate",
+            "RequestTimeout",
+        )
+    )
+
+
+def download_object_with_retry(
+    client: Any,
+    bucket: str,
+    key: str,
+    tmp: Path,
+    *,
+    max_attempts: int = 5,
+    base_delay_s: float = 0.5,
+    max_delay_s: float = 15.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    jitter_fn: Callable[[], float] = random.random,
+    transfer_config: Any = _UNSET,
+) -> None:
+    """Download one object sequentially (max_concurrency=1) with bounded jittered exponential backoff."""
+    cfg = _default_transfer_config() if transfer_config is _UNSET else transfer_config
+    for attempt in range(1, max_attempts + 1):
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        try:
+            if cfg is not None:
+                client.download_file(bucket, key, str(tmp), Config=cfg)
+            else:
+                client.download_file(bucket, key, str(tmp))
+            return
+        except Exception as exc:  # noqa: BLE001
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+            if attempt >= max_attempts or not _is_retryable_download_error(exc):
+                raise
+            delay = min(max_delay_s, base_delay_s * (2 ** (attempt - 1)))
+            sleep_fn(delay * (0.5 + 0.5 * jitter_fn()))
 
 
 def list_all_objects(client: Any, bucket: str, prefix: str) -> list[dict[str, Any]]:
@@ -363,6 +441,8 @@ def sync_selected_roots(
     min_free_mb: int = 1024,
     free_mb_fn: Callable[[Path], int] = _default_free_mb,
     now_fn: Callable[[], float] = time.time,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    jitter_fn: Callable[[], float] = random.random,
 ) -> dict[str, Any]:
     if not selection["selectedRoots"]:
         raise TapeSyncError("no_tape_roots", "no boot roots matched the requested window")
@@ -436,7 +516,14 @@ def sync_selected_roots(
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest.with_name(f".{dest.name}.part")
             try:
-                client.download_file(bucket, key, str(tmp))
+                download_object_with_retry(
+                    client,
+                    bucket,
+                    key,
+                    tmp,
+                    sleep_fn=sleep_fn,
+                    jitter_fn=jitter_fn,
+                )
                 tmp.replace(dest)
             finally:
                 if tmp.exists():

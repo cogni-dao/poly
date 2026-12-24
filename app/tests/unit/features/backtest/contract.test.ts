@@ -15,6 +15,9 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
 	BacktestStartInputSchema,
+	buildBacktestManifest,
+	computeIdempotencyKeyHash,
+	computeRequestDigest,
 	MAX_CANDIDATE_PATCH_BYTES,
 	validateCandidatePatch,
 } from "@/features/backtest/contract";
@@ -179,5 +182,91 @@ describe("validateCandidatePatch", () => {
 		const qRes = validateCandidatePatch(quoted);
 		expect(qRes.ok).toBe(false);
 		if (!qRes.ok) expect(qRes.error).toBe("patch_outside_allowlist");
+	});
+});
+
+describe("trial metadata, requestDigest, and immutable manifest (task.1791071268)", () => {
+	it("validates optional trial fields and rejects invalid idempotencyKey or parentTrialId", () => {
+		const valid = BacktestStartInputSchema.safeParse({
+			trial: {
+				idempotencyKey: "trial_key-2026:01.a",
+				parentTrialId: "11111111-2222-4333-8444-555555555555",
+				hypothesis: "Raise minHalfSpreadCents on high-volatility NBA slates",
+				lossTerm: "adverse_markout",
+				changedComponent: "algorithm",
+			},
+		});
+		expect(valid.success).toBe(true);
+
+		expect(
+			BacktestStartInputSchema.safeParse({
+				trial: { idempotencyKey: "../bad" },
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestStartInputSchema.safeParse({
+				trial: { parentTrialId: "not-a-uuid" },
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestStartInputSchema.safeParse({
+				trial: { lossTerm: "unknown_term" },
+			}).success,
+		).toBe(false);
+	});
+
+	it("computes deterministic requestDigest, hashed idempotency key, and sealed manifestSha256", () => {
+		const a = BacktestStartInputSchema.parse({
+			trial: {
+				idempotencyKey: "retry-key-1111",
+				hypothesis: "test hypothesis",
+				lossTerm: "half_spread",
+				changedComponent: "config_only",
+			},
+		});
+		const b = BacktestStartInputSchema.parse({
+			trial: {
+				idempotencyKey: "retry-key-2222",
+				hypothesis: "test hypothesis",
+				lossTerm: "half_spread",
+				changedComponent: "config_only",
+			},
+		});
+		const c = BacktestStartInputSchema.parse({
+			sinceHours: 48,
+			trial: {
+				idempotencyKey: "retry-key-1111",
+				hypothesis: "test hypothesis",
+				lossTerm: "half_spread",
+				changedComponent: "config_only",
+			},
+		});
+		const dA = computeRequestDigest(a, null);
+		const dB = computeRequestDigest(b, null);
+		const dC = computeRequestDigest(c, null);
+		expect(dA).toMatch(/^[0-9a-f]{64}$/);
+		expect(dA).toBe(dB);
+		expect(dA).not.toBe(dC);
+		expect(computeRequestDigest(a, "a".repeat(64))).not.toBe(dA);
+		expect(computeIdempotencyKeyHash("../secret")).toMatch(/^[0-9a-f]{64}$/);
+
+		const m1 = buildBacktestManifest({
+			runId: "11111111-2222-4333-8444-555555555555",
+			createdAt: "2026-12-24T00:00:00Z",
+			input: a,
+			patchSha256: null,
+			patchedFiles: ["b.ts", "a.ts"],
+			requestDigest: dA,
+		});
+		const m2 = buildBacktestManifest({
+			runId: "11111111-2222-4333-8444-555555555555",
+			createdAt: "2026-12-24T00:00:00Z",
+			input: a,
+			patchSha256: null,
+			patchedFiles: ["a.ts", "b.ts"],
+			requestDigest: dA,
+		});
+		expect(m1.manifestSha256).toBe(m2.manifestSha256);
+		expect(m1.patchedFiles).toEqual(["a.ts", "b.ts"]);
 	});
 });

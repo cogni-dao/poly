@@ -19,7 +19,9 @@ vi.mock("@/shared/config", () => ({
 import { createSandboxBacktestCapability } from "@/bootstrap/capabilities/sandbox-backtest";
 import {
 	BACKTEST_LAUNCH_SENTINEL,
+	BACKTEST_LIST_SENTINEL,
 	BACKTEST_STATUS_SENTINEL,
+	BACKTEST_STOP_SENTINEL,
 	BacktestStartInputSchema,
 	scrubBacktestOutput,
 } from "@/features/backtest/contract";
@@ -314,5 +316,134 @@ describe("createSandboxBacktestCapability", () => {
 			expect(res.data.logTail).not.toContain("leaked");
 			expect(res.data.logTail).toContain("OOM killed");
 		}
+	});
+
+	it("handles idempotency replay (deduplicated: true), idempotency conflict (409), listRuns, and stopRun (task.1791071268)", async () => {
+		const fetchImpl = vi
+			.fn()
+			.mockResolvedValueOnce(
+				sseResponse(
+					`${BACKTEST_LAUNCH_SENTINEL}${JSON.stringify({
+						outcome: "deduplicated",
+						runId: RUN_ID,
+						status: "done",
+						phase: "done",
+						startedAt: "2026-12-24T00:00:00Z",
+						envPrefix: "preview/",
+						sinceHours: 24,
+						commitSha: null,
+						patchSha256: null,
+						manifestSha256: "b".repeat(64),
+					})}`,
+				),
+			)
+			.mockResolvedValueOnce(
+				sseResponse(
+					`${BACKTEST_LAUNCH_SENTINEL}${JSON.stringify({
+						outcome: "idempotency_conflict",
+						existingRunId: RUN_ID,
+					})}`,
+				),
+			)
+			.mockResolvedValueOnce(
+				sseResponse(
+					`${BACKTEST_LIST_SENTINEL}${JSON.stringify({
+						outcome: "ok",
+						runs: [
+							{
+								runId: RUN_ID,
+								status: "done",
+								phase: "done",
+								startedAt: "2026-12-24T00:00:00Z",
+								updatedAt: "2026-12-24T00:05:00Z",
+								commitSha: null,
+								patchSha256: null,
+								manifestSha256: "b".repeat(64),
+								parentTrialId: null,
+								hypothesis: "h1",
+								lossTerm: "half_spread",
+								changedComponent: "config_only",
+							},
+						],
+					})}`,
+				),
+			)
+			.mockResolvedValueOnce(
+				sseResponse(
+					`${BACKTEST_STOP_SENTINEL}${JSON.stringify({
+						outcome: "stopped",
+						runId: RUN_ID,
+						status: "stopped",
+					})}`,
+				),
+			)
+			.mockResolvedValueOnce(
+				sseResponse(
+					`${BACKTEST_STOP_SENTINEL}${JSON.stringify({
+						outcome: "terminal",
+						runId: RUN_ID,
+						status: "done",
+					})}`,
+				),
+			)
+			.mockResolvedValueOnce(
+				sseResponse(
+					`${BACKTEST_STOP_SENTINEL}${JSON.stringify({ outcome: "not_found" })}`,
+				),
+			);
+
+		const cap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+			newRunId: () => "22222222-3333-4444-8555-666666666666",
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+		});
+		if (!cap) throw new Error("expected capability");
+
+		const dedup = await cap.startRun(
+			BacktestStartInputSchema.parse({
+				trial: { idempotencyKey: "trial-key-0001" },
+			}),
+		);
+		expect(dedup.ok).toBe(true);
+		if (dedup.ok) {
+			expect(dedup.data.runId).toBe(RUN_ID);
+			expect(dedup.data.deduplicated).toBe(true);
+		}
+
+		const conflict = await cap.startRun(
+			BacktestStartInputSchema.parse({
+				sinceHours: 12,
+				trial: { idempotencyKey: "trial-key-0001" },
+			}),
+		);
+		expect(conflict.ok).toBe(false);
+		if (!conflict.ok) {
+			expect(conflict.status).toBe(409);
+			expect(conflict.error).toBe("idempotency_conflict");
+			expect(conflict.existingRunId).toBe(RUN_ID);
+			expect(conflict.activeRunId).toBeUndefined();
+		}
+
+		const listed = await cap.listRuns(10);
+		expect(listed.ok).toBe(true);
+		if (listed.ok) {
+			expect(listed.data.runs).toHaveLength(1);
+			expect(listed.data.runs[0]?.hypothesis).toBe("h1");
+		}
+		expect((await cap.listRuns(51)).ok).toBe(false);
+
+		const stopped = await cap.stopRun(RUN_ID);
+		expect(stopped).toEqual({
+			ok: true,
+			data: { runId: RUN_ID, status: "stopped", stopped: true },
+		});
+		const terminal = await cap.stopRun(RUN_ID);
+		expect(terminal).toEqual({
+			ok: true,
+			data: { runId: RUN_ID, status: "done", stopped: false },
+		});
+		const missing = await cap.stopRun(RUN_ID);
+		expect(missing.ok).toBe(false);
+		if (!missing.ok) expect(missing.status).toBe(404);
 	});
 });

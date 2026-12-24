@@ -22,6 +22,7 @@ import { requireBacktestAccess } from "@/app/api/v1/poly/backtest/_auth";
 import { createSandboxBacktestCapability } from "@/bootstrap/capabilities/sandbox-backtest";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
+	BacktestHistoryResponseSchema,
 	BacktestStartInputSchema,
 	BacktestStartResponseSchema,
 	validateCandidatePatch,
@@ -43,6 +44,60 @@ function getBacktestCapability() {
 	}
 	return cachedCapability;
 }
+
+export const GET = wrapRouteHandlerWithLogging(
+	{ routeId: "poly.backtest.list", auth: { mode: "none" } },
+	async (_ctx, request) => {
+		const access = await requireBacktestAccess(
+			request,
+			"poly.backtest.list",
+			"poly.backtest.list",
+		);
+		if (!access.ok) return access.response;
+
+		const rawLimit = new URL(request.url).searchParams.get("limit");
+		let limit = 20;
+		if (rawLimit !== null && rawLimit !== "") {
+			if (!/^[0-9]+$/.test(rawLimit)) {
+				return NextResponse.json(
+					{ error: "invalid_limit", message: "limit must be an integer 1..50" },
+					{ status: 400, headers: { "cache-control": "no-store" } },
+				);
+			}
+			limit = Number(rawLimit);
+			if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+				return NextResponse.json(
+					{ error: "invalid_limit", message: "limit must be an integer 1..50" },
+					{ status: 400, headers: { "cache-control": "no-store" } },
+				);
+			}
+		}
+
+		const capability = getBacktestCapability();
+		if (!capability) {
+			return NextResponse.json(
+				{
+					error: "sandbox_unavailable",
+					message: "SANDBOX_EXECD_TOKEN or sandbox origin is not configured",
+				},
+				{ status: 503, headers: { "cache-control": "no-store" } },
+			);
+		}
+
+		const listed = await capability.listRuns(limit);
+		if (!listed.ok) {
+			return NextResponse.json(
+				{ error: listed.error, message: listed.message },
+				{ status: listed.status, headers: { "cache-control": "no-store" } },
+			);
+		}
+
+		return NextResponse.json(BacktestHistoryResponseSchema.parse(listed.data), {
+			status: 200,
+			headers: { "cache-control": "no-store" },
+		});
+	},
+);
 
 export const POST = wrapRouteHandlerWithLogging(
 	{ routeId: "poly.backtest.start", auth: { mode: "none" } },
@@ -105,13 +160,16 @@ export const POST = wrapRouteHandlerWithLogging(
 					...(started.activeRunId !== undefined
 						? { activeRunId: started.activeRunId }
 						: {}),
+					...(started.existingRunId !== undefined
+						? { existingRunId: started.existingRunId }
+						: {}),
 				},
 				{ status: started.status, headers: { "cache-control": "no-store" } },
 			);
 		}
 
 		return NextResponse.json(BacktestStartResponseSchema.parse(started.data), {
-			status: 202,
+			status: started.data.deduplicated ? 200 : 202,
 			headers: { "cache-control": "no-store" },
 		});
 	},

@@ -50,7 +50,11 @@ export const DEFAULT_BACKTEST_VERSUS = [
 
 export const BACKTEST_LAUNCH_SENTINEL = "__POLY_BACKTEST_LAUNCH__";
 export const BACKTEST_STATUS_SENTINEL = "__POLY_BACKTEST_STATUS__";
+export const BACKTEST_LIST_SENTINEL = "__POLY_BACKTEST_LIST__";
+export const BACKTEST_STOP_SENTINEL = "__POLY_BACKTEST_STOP__";
 export const MAX_OUTPUT_TAIL_CHARS = 4096;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{8,128}$/;
 
 const ENV_PREFIX_RE = /^[A-Za-z0-9._-]+\/$/;
 const BOOT_ID_RE = /^[A-Za-z0-9._-]*$/;
@@ -64,6 +68,36 @@ export const BacktestRunIdSchema = z
 	.trim()
 	.toLowerCase()
 	.regex(UUID_RE, "runId must be a UUID");
+
+export const BacktestLossTermSchema = z.enum([
+	"half_spread",
+	"incentives",
+	"adverse_markout",
+	"unmatched_variance",
+	"execution_fidelity",
+]);
+
+export const BacktestChangedComponentSchema = z.enum([
+	"algorithm",
+	"selector",
+	"guard",
+	"config_only",
+]);
+
+export const BacktestTrialInputSchema = z
+	.object({
+		idempotencyKey: z
+			.string()
+			.regex(IDEMPOTENCY_KEY_RE, "idempotencyKey has invalid characters")
+			.optional(),
+		parentTrialId: BacktestRunIdSchema.optional(),
+		hypothesis: z.string().trim().min(1).max(512).optional(),
+		lossTerm: BacktestLossTermSchema.optional(),
+		changedComponent: BacktestChangedComponentSchema.optional(),
+	})
+	.strict();
+
+export type BacktestTrialInput = z.infer<typeof BacktestTrialInputSchema>;
 
 export const BacktestStartInputSchema = z
 	.object({
@@ -105,6 +139,7 @@ export const BacktestStartInputSchema = z
 			.string()
 			.regex(COMMIT_SHA_RE, "commitSha must be a 40-char lowercase hex SHA")
 			.optional(),
+		trial: BacktestTrialInputSchema.optional(),
 	})
 	.strict()
 	.refine((v) => !(v.skipParity && v.forceParity), {
@@ -118,6 +153,7 @@ export const BacktestErrorCodeSchema = z.enum([
 	"sandbox_unavailable",
 	"tape_credentials_missing",
 	"backtest_already_running",
+	"idempotency_conflict",
 	"sandbox_request_failed",
 	"not_found",
 	"process_lost",
@@ -139,15 +175,53 @@ export const BacktestErrorCodeSchema = z.enum([
 
 export type BacktestErrorCode = z.infer<typeof BacktestErrorCodeSchema>;
 
+export const BacktestRunStateSchema = z.enum([
+	"running",
+	"done",
+	"failed",
+	"stopped",
+]);
+
+export type BacktestRunState = z.infer<typeof BacktestRunStateSchema>;
+
+export const BacktestManifestBodySchema = z.object({
+	schemaVersion: z.literal(1),
+	requestDigest: z.string().regex(SHA256_RE),
+	runId: BacktestRunIdSchema,
+	createdAt: z.string(),
+	commitSha: z.string().nullable(),
+	patchSha256: z.string().nullable(),
+	patchedFiles: z.array(z.string()),
+	config: z.string(),
+	versus: z.string(),
+	envPrefix: z.string(),
+	bootId: z.string(),
+	sinceHours: z.number().int(),
+	maxRoots: z.number().int(),
+	heapMb: z.number().int(),
+	waveMb: z.number().int(),
+	skipParity: z.boolean(),
+	forceParity: z.boolean(),
+	trial: BacktestTrialInputSchema.nullable(),
+});
+
+export const BacktestManifestSchema = BacktestManifestBodySchema.extend({
+	manifestSha256: z.string().regex(SHA256_RE),
+});
+
+export type BacktestManifest = z.infer<typeof BacktestManifestSchema>;
+
 export const BacktestStartResponseSchema = z.object({
 	runId: BacktestRunIdSchema,
-	status: z.literal("running"),
+	status: BacktestRunStateSchema,
 	phase: z.string(),
 	startedAt: z.string(),
 	envPrefix: z.string(),
 	sinceHours: z.number().int(),
 	commitSha: z.string().nullable(),
 	patchSha256: z.string().nullable().optional(),
+	manifestSha256: z.string().nullable().optional(),
+	deduplicated: z.boolean().optional(),
 });
 
 export type BacktestStartResponse = z.infer<typeof BacktestStartResponseSchema>;
@@ -223,7 +297,7 @@ export type BacktestSummary = z.infer<typeof BacktestSummarySchema>;
 
 export const BacktestStatusResponseSchema = z.object({
 	runId: BacktestRunIdSchema,
-	status: z.enum(["running", "done", "failed"]),
+	status: BacktestRunStateSchema,
 	phase: z.string(),
 	commitSha: z.string().nullable(),
 	envPrefix: z.string().nullable(),
@@ -234,6 +308,7 @@ export const BacktestStatusResponseSchema = z.object({
 	errorCode: z.string().nullable(),
 	message: z.string().nullable(),
 	summary: BacktestSummarySchema.nullable(),
+	manifest: BacktestManifestSchema.nullable().optional(),
 	logTail: z.string().nullable(),
 	note: z.string(),
 });
@@ -241,6 +316,135 @@ export const BacktestStatusResponseSchema = z.object({
 export type BacktestStatusResponse = z.infer<
 	typeof BacktestStatusResponseSchema
 >;
+
+export const BacktestHistoryItemSchema = z.object({
+	runId: BacktestRunIdSchema,
+	status: BacktestRunStateSchema,
+	phase: z.string(),
+	startedAt: z.string().nullable(),
+	updatedAt: z.string().nullable(),
+	commitSha: z.string().nullable(),
+	patchSha256: z.string().nullable(),
+	manifestSha256: z.string().nullable(),
+	parentTrialId: z.string().nullable(),
+	hypothesis: z.string().nullable(),
+	lossTerm: BacktestLossTermSchema.nullable(),
+	changedComponent: BacktestChangedComponentSchema.nullable(),
+});
+
+export type BacktestHistoryItem = z.infer<typeof BacktestHistoryItemSchema>;
+
+export const BacktestHistoryResponseSchema = z.object({
+	runs: z.array(BacktestHistoryItemSchema),
+});
+
+export type BacktestHistoryResponse = z.infer<
+	typeof BacktestHistoryResponseSchema
+>;
+
+export const BacktestStopResponseSchema = z.object({
+	runId: BacktestRunIdSchema,
+	status: z.enum(["done", "failed", "stopped"]),
+	stopped: z.boolean(),
+});
+
+export type BacktestStopResponse = z.infer<typeof BacktestStopResponseSchema>;
+
+function canonicalizeValue(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		return value.map((item) => canonicalizeValue(item));
+	}
+	if (value !== null && typeof value === "object") {
+		const sorted: Record<string, unknown> = {};
+		for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+			const v = (value as Record<string, unknown>)[key];
+			if (v !== undefined) sorted[key] = canonicalizeValue(v);
+		}
+		return sorted;
+	}
+	return value;
+}
+
+/** Deterministic key-sorted JSON serialization for request/manifest digests. */
+export function canonicalJson(value: unknown): string {
+	return JSON.stringify(canonicalizeValue(value));
+}
+
+export function sha256Hex(value: string): string {
+	return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+/** SHA-256 hash of an idempotency key (never uses raw caller key in filesystem paths). */
+export function computeIdempotencyKeyHash(idempotencyKey: string): string {
+	return sha256Hex(idempotencyKey);
+}
+
+/** Deterministic SHA-256 over canonicalized start inputs (excluding ephemeral `runId` and `idempotencyKey`). */
+export function computeRequestDigest(
+	input: BacktestStartInput,
+	patchSha256: string | null,
+): string {
+	const trialNorm = input.trial
+		? {
+				parentTrialId: input.trial.parentTrialId ?? null,
+				hypothesis: input.trial.hypothesis ?? null,
+				lossTerm: input.trial.lossTerm ?? null,
+				changedComponent: input.trial.changedComponent ?? null,
+			}
+		: null;
+	return sha256Hex(
+		canonicalJson({
+			envPrefix: input.envPrefix,
+			bootId: input.bootId,
+			sinceHours: input.sinceHours,
+			maxRoots: input.maxRoots,
+			config: input.config,
+			versus: input.versus,
+			heapMb: input.heapMb,
+			waveMb: input.waveMb,
+			skipParity: input.skipParity,
+			forceParity: input.forceParity,
+			commitSha: input.commitSha ?? null,
+			patchSha256,
+			trial: trialNorm,
+		}),
+	);
+}
+
+/** Build an immutable trial manifest with `manifestSha256` sealing all body fields. */
+export function buildBacktestManifest(params: {
+	readonly runId: string;
+	readonly createdAt: string;
+	readonly input: BacktestStartInput;
+	readonly patchSha256: string | null;
+	readonly patchedFiles: readonly string[];
+	readonly requestDigest: string;
+}): BacktestManifest {
+	const body = {
+		schemaVersion: 1 as const,
+		requestDigest: params.requestDigest,
+		runId: params.runId,
+		createdAt: params.createdAt,
+		commitSha: params.input.commitSha ?? null,
+		patchSha256: params.patchSha256,
+		patchedFiles: [...params.patchedFiles].sort(),
+		config: params.input.config,
+		versus: params.input.versus,
+		envPrefix: params.input.envPrefix,
+		bootId: params.input.bootId,
+		sinceHours: params.input.sinceHours,
+		maxRoots: params.input.maxRoots,
+		heapMb: params.input.heapMb,
+		waveMb: params.input.waveMb,
+		skipParity: params.input.skipParity,
+		forceParity: params.input.forceParity,
+		trial: params.input.trial ?? null,
+	};
+	return {
+		...body,
+		manifestSha256: sha256Hex(canonicalJson(body)),
+	};
+}
 
 export const BACKTEST_NOTE =
 	"DIRECTION ONLY: planner replay chooses an experiment and never judges a preset (REPLAY_CHOOSES_NEVER_JUDGES).";
@@ -294,6 +498,22 @@ export const LaunchFrameSchema = z.discriminatedUnion("outcome", [
 		startedAt: z.string(),
 	}),
 	z.object({
+		outcome: z.literal("deduplicated"),
+		runId: BacktestRunIdSchema,
+		status: BacktestRunStateSchema,
+		phase: z.string(),
+		startedAt: z.string(),
+		envPrefix: z.string(),
+		sinceHours: z.number().int(),
+		commitSha: z.string().nullable(),
+		patchSha256: z.string().nullable(),
+		manifestSha256: z.string().nullable(),
+	}),
+	z.object({
+		outcome: z.literal("idempotency_conflict"),
+		existingRunId: z.string().nullable(),
+	}),
+	z.object({
 		outcome: z.literal("tape_credentials_missing"),
 		missing: z.array(z.string()),
 	}),
@@ -318,9 +538,35 @@ export const StatusFrameSchema = z.discriminatedUnion("outcome", [
 		alive: z.boolean(),
 		status: z.record(z.string(), z.unknown()).nullable(),
 		summary: z.unknown().nullable(),
+		manifest: z.unknown().nullable().optional(),
 		logTail: z.string(),
 	}),
 ]);
+
+export const ListFrameSchema = z.object({
+	outcome: z.literal("ok"),
+	runs: z.array(z.record(z.string(), z.unknown())),
+});
+
+export type ListFrame = z.infer<typeof ListFrameSchema>;
+
+export const StopFrameSchema = z.discriminatedUnion("outcome", [
+	z.object({
+		outcome: z.literal("not_found"),
+	}),
+	z.object({
+		outcome: z.literal("terminal"),
+		runId: BacktestRunIdSchema,
+		status: z.enum(["done", "failed", "stopped"]),
+	}),
+	z.object({
+		outcome: z.literal("stopped"),
+		runId: BacktestRunIdSchema,
+		status: z.literal("stopped"),
+	}),
+]);
+
+export type StopFrame = z.infer<typeof StopFrameSchema>;
 
 export type CandidatePatchValidationResult =
 	| {

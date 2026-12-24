@@ -84,9 +84,27 @@ CANDIDATE_DROP_UID=""
 CANDIDATE_DROP_GID=""
 CANDIDATE_WAVE_TIMEOUT_S="${BACKTEST_CANDIDATE_WAVE_TIMEOUT_S:-600}"
 
+exit_if_stopped() {
+  if [ -f "$STATUS_FILE" ] && [ "$(jq -r '.status // empty' "$STATUS_FILE" 2>/dev/null || true)" = "stopped" ]; then
+    TERMINAL_WRITTEN=1
+    exit 0
+  fi
+}
+
 write_status() {
   local status="$1" phase="$2" error_code="${3:-}" message="${4:-}"
-  local now tmp hours_json
+  local now tmp hours_json existing_status
+  # Preserve terminal "stopped" written by POST /api/v1/poly/backtest/[runId]/stop.
+  if [ "$status" != "stopped" ] && [ -f "$STATUS_FILE" ]; then
+    existing_status="$(jq -r '.status // empty' "$STATUS_FILE" 2>/dev/null || true)"
+    if [ "$existing_status" = "stopped" ]; then
+      TERMINAL_WRITTEN=1
+      if [ "${IN_CLEANUP:-0}" -eq 0 ]; then
+        exit 0
+      fi
+      return 0
+    fi
+  fi
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   hours_json="null"
   if [[ "$SINCE_HOURS" =~ ^[0-9]+$ ]]; then
@@ -163,7 +181,9 @@ for entry in proc.iterdir():
 
 cleanup() {
   local rc=$?
+  IN_CLEANUP=1
   reap_candidate_uid
+  rm -f "${RUN_DIR}/candidate-drop.uid"
   rm -rf "$WORK_DIR"
   if [ "$OWNS_LOCK" -eq 1 ] && [ -d "$LOCK_DIR" ]; then
     local lock_run
@@ -171,6 +191,9 @@ cleanup() {
     if [ "$lock_run" = "$RUN_ID" ]; then
       rm -rf "$LOCK_DIR"
     fi
+  fi
+  if [ -f "$STATUS_FILE" ] && [ "$(jq -r '.status // empty' "$STATUS_FILE" 2>/dev/null || true)" = "stopped" ]; then
+    TERMINAL_WRITTEN=1
   fi
   if [ "$rc" -ne 0 ] && [ "$TERMINAL_WRITTEN" -eq 0 ]; then
     write_status "failed" "failed" "unexpected_exit" "runner exited with code ${rc}" || true
@@ -294,6 +317,9 @@ if [ -d "$LOCK_DIR" ]; then
 else
   acquire_lock
 fi
+
+# Close pre-PID-write stop race: if stopped before runner acquired the lock, exit cleanly without running.
+exit_if_stopped
 
 # Reclaim temp tape/captures stranded by SIGKILL/OOM runs (trap cleanup EXIT does not run on SIGKILL).
 # Safe here because active.lock guarantees no other run is active.
@@ -595,11 +621,13 @@ if [ -f "$PATCH_FILE" ]; then
   if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
     # Traverse-only ancestors + explicit private modes keep run files, pinned repo, and caches unreadable by candidate UID.
     chmod 0711 "$BACKTEST_ROOT" "${BACKTEST_ROOT}/runs" "$RUN_DIR" "$WORK_DIR" "$CACHE_DIR"
-    chmod 0600 "$RUN_DIR/request.json" "$RUN_DIR/stdout.log" "$RUN_DIR/pid" "$PATCH_FILE" "$GAMMA_CACHE" 2>/dev/null || true
+    chmod 0600 "$RUN_DIR/request.json" "$RUN_DIR/manifest.json" "$RUN_DIR/status.json" "$RUN_DIR/stdout.log" "$RUN_DIR/pid" "$PATCH_FILE" "$GAMMA_CACHE" 2>/dev/null || true
     chmod 0700 "$REPO_DIR" "$TAPE_CACHE_DIR" "$CAPTURE_CACHE_DIR" "$PARITY_CACHE_DIR" "$VENV_DIR" 2>/dev/null || true
     chmod -R a+rX "$CANDIDATE_REPO" "$NODE_CACHE"
     chown -R "${CANDIDATE_DROP_UID}:${CANDIDATE_DROP_GID}" "$CANDIDATE_OUT"
     chmod 0700 "$CANDIDATE_OUT"
+    printf '%s\n' "$CANDIDATE_DROP_UID" > "${RUN_DIR}/candidate-drop.uid"
+    chmod 600 "${RUN_DIR}/candidate-drop.uid"
   fi
   REPLAY_REPO_DIR="$CANDIDATE_REPO"
 fi

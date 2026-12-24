@@ -25,15 +25,26 @@ import { ExecdSandboxClient, SandboxRequestError } from "@cogni/sandbox";
 import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-workspace";
 import {
 	BACKTEST_LAUNCH_SENTINEL,
+	BACKTEST_LIST_SENTINEL,
 	BACKTEST_NOTE,
 	BACKTEST_STATUS_SENTINEL,
+	BACKTEST_STOP_SENTINEL,
+	BacktestHistoryItemSchema,
+	type BacktestHistoryResponse,
+	BacktestManifestSchema,
 	type BacktestStartInput,
 	type BacktestStartResponse,
 	type BacktestStatusResponse,
+	type BacktestStopResponse,
 	BacktestSummarySchema,
+	buildBacktestManifest,
+	computeIdempotencyKeyHash,
+	computeRequestDigest,
 	extractSentinelJson,
 	LaunchFrameSchema,
+	ListFrameSchema,
 	StatusFrameSchema,
+	StopFrameSchema,
 	scrubBacktestOutput,
 	validateCandidatePatch,
 } from "@/features/backtest/contract";
@@ -44,6 +55,8 @@ import { EVENT_NAMES, makeLogger } from "@/shared/observability";
 const DEFAULT_REPO_URL = "https://github.com/cogni-dao/poly.git";
 const LAUNCH_TIMEOUT_MS = 30_000;
 const STATUS_TIMEOUT_MS = 15_000;
+const LIST_TIMEOUT_MS = 15_000;
+const STOP_TIMEOUT_MS = 20_000;
 
 /**
  * Fixed shell template: user-validated parameters arrive strictly in `envs`.
@@ -77,7 +90,50 @@ if [ "\${#missing[@]}" -gt 0 ]; then
   exit 0
 fi
 
-mkdir -p "$ROOT/runs" "$CACHE"
+mkdir -p "$ROOT/runs" "$ROOT/idempotency" "$CACHE"
+chmod 700 "$ROOT/idempotency" 2>/dev/null || true
+
+check_idempotency() {
+  [ -n "\${BT_IDEM_HASH:-}" ] || return 0
+  local idem_file="$ROOT/idempotency/\${BT_IDEM_HASH}.json"
+  [ -f "$idem_file" ] && jq -e 'type == "object"' "$idem_file" >/dev/null 2>&1 || return 0
+  local existing_digest existing_run live_status live_phase live_started live_env live_hours live_sha live_patch live_manifest
+  existing_digest="$(jq -r '.requestDigest // empty' "$idem_file")"
+  existing_run="$(jq -r '.runId // empty' "$idem_file")"
+  if [ "$existing_digest" != "$BT_REQ_DIGEST" ]; then
+    jq -nc --arg r "$existing_run" '{outcome:"idempotency_conflict",existingRunId:(if $r=="" then null else $r end)}' | sed "s/^/$SENTINEL/"
+    exit 0
+  fi
+  live_status="$(jq -r '.status // "running"' "$idem_file")"
+  live_phase="$(jq -r '.phase // "bootstrapping"' "$idem_file")"
+  live_started="$(jq -r '.startedAt // ""' "$idem_file")"
+  live_env="$(jq -r '.envPrefix // "preview/"' "$idem_file")"
+  live_hours="$(jq -r '.sinceHours // 24' "$idem_file")"
+  live_sha="$(jq -r '.commitSha // ""' "$idem_file")"
+  live_patch="$(jq -r '.patchSha256 // ""' "$idem_file")"
+  live_manifest="$(jq -r '.manifestSha256 // ""' "$idem_file")"
+  if [ -n "$existing_run" ] && [ -d "$ROOT/runs/$existing_run" ] && [ -f "$ROOT/runs/$existing_run/status.json" ] && jq -e 'type == "object"' "$ROOT/runs/$existing_run/status.json" >/dev/null 2>&1; then
+    live_status="$(jq -r --arg d "$live_status" '.status // $d' "$ROOT/runs/$existing_run/status.json")"
+    live_phase="$(jq -r --arg d "$live_phase" '.phase // $d' "$ROOT/runs/$existing_run/status.json")"
+  elif [ -n "$existing_run" ] && [ ! -d "$ROOT/runs/$existing_run" ]; then
+    live_status="failed"
+    live_phase="evicted"
+  fi
+  jq -nc \
+    --arg runId "$existing_run" \
+    --arg status "$live_status" \
+    --arg phase "$live_phase" \
+    --arg startedAt "$live_started" \
+    --arg envPrefix "$live_env" \
+    --argjson sinceHours "$live_hours" \
+    --arg commitSha "$live_sha" \
+    --arg patchSha256 "$live_patch" \
+    --arg manifestSha256 "$live_manifest" \
+    '{outcome:"deduplicated",runId:$runId,status:$status,phase:$phase,startedAt:$startedAt,envPrefix:$envPrefix,sinceHours:$sinceHours,commitSha:(if $commitSha=="" then null else $commitSha end),patchSha256:(if $patchSha256=="" then null else $patchSha256 end),manifestSha256:(if $manifestSha256=="" then null else $manifestSha256 end)}' | sed "s/^/$SENTINEL/"
+  exit 0
+}
+check_idempotency
+
 if [ -d "$LOCK" ]; then
   holder_pid="$(cat "$LOCK/pid" 2>/dev/null || true)"
   holder_run="$(cat "$LOCK/runId" 2>/dev/null || true)"
@@ -105,16 +161,44 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   exit 0
 fi
 
+# Re-check idempotency while holding active.lock to close any race with a run that just released it.
+if [ -n "\${BT_IDEM_HASH:-}" ] && [ -f "$ROOT/idempotency/\${BT_IDEM_HASH}.json" ] && jq -e 'type == "object"' "$ROOT/idempotency/\${BT_IDEM_HASH}.json" >/dev/null 2>&1; then
+  rm -rf "$LOCK"
+  check_idempotency
+fi
+
 umask 077
 started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 mkdir -p "$RUN_DIR"
 printf '%s' "$BT_REQUEST_B64" | base64 -d > "$RUN_DIR/request.json"
 chmod 600 "$RUN_DIR/request.json"
+if [ -n "\${BT_MANIFEST_B64:-}" ]; then
+  tmp_manifest="$(mktemp "$RUN_DIR/manifest.XXXXXX.tmp")"
+  chmod 600 "$tmp_manifest"
+  printf '%s' "$BT_MANIFEST_B64" | base64 -d > "$tmp_manifest"
+  mv "$tmp_manifest" "$RUN_DIR/manifest.json"
+fi
 if [ -n "\${BT_PATCH_B64:-}" ]; then
   install -m 600 /dev/null "$RUN_DIR/candidate.patch"
   printf '%s' "$BT_PATCH_B64" | base64 -d > "$RUN_DIR/candidate.patch"
 fi
-unset BT_PATCH_B64
+if [ -n "\${BT_IDEM_HASH:-}" ]; then
+  tmp_idem="$(mktemp "$ROOT/idempotency/.XXXXXX.tmp")"
+  chmod 600 "$tmp_idem"
+  jq -nc \
+    --arg runId "$BT_RUN_ID" \
+    --arg requestDigest "$BT_REQ_DIGEST" \
+    --arg startedAt "$started_at" \
+    --arg envPrefix "$BT_ENV_PREFIX" \
+    --argjson sinceHours "$BT_SINCE_HOURS" \
+    --arg commitSha "$BT_COMMIT_SHA" \
+    --arg patchSha256 "\${BT_PATCH_SHA256:-}" \
+    --arg manifestSha256 "\${BT_MANIFEST_SHA256:-}" \
+    '{runId:$runId,requestDigest:$requestDigest,status:"running",phase:"bootstrapping",startedAt:$startedAt,envPrefix:$envPrefix,sinceHours:$sinceHours,commitSha:(if $commitSha=="" then null else $commitSha end),patchSha256:(if $patchSha256=="" then null else $patchSha256 end),manifestSha256:(if $manifestSha256=="" then null else $manifestSha256 end)}' \
+    > "$tmp_idem"
+  mv "$tmp_idem" "$ROOT/idempotency/\${BT_IDEM_HASH}.json"
+fi
+unset BT_PATCH_B64 BT_MANIFEST_B64 BT_REQUEST_B64 BT_IDEM_HASH BT_REQ_DIGEST
 printf '%s\n' "$BT_RUN_ID" > "$LOCK/runId"
 printf '%s\n' "$started_at" > "$LOCK/startedAt"
 tmp_status="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
@@ -130,11 +214,13 @@ nohup setsid bash -c '
   umask 077
   RUN_DIR="$1"; LOCK="$2"; REPO="$3"; RUN_ID="$4"; COMMIT_SHA="$5"; REPO_URL="$6"; STARTED_AT="$7"
   fail_boot() {
-    now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    tmp="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
-    jq -nc --arg runId "$RUN_ID" --arg startedAt "$STARTED_AT" --arg now "$now" --arg msg "$1" --arg commitSha "$COMMIT_SHA" --argjson pid "$$" \
-      '\\''{runId:$runId,status:"failed",phase:"bootstrapping",pid:$pid,commitSha:(if $commitSha=="" then null else $commitSha end),envPrefix:null,bootId:null,sinceHours:null,startedAt:$startedAt,updatedAt:$now,errorCode:"bootstrap_failed",message:$msg}'\\'' \
-      > "$tmp" && mv "$tmp" "$RUN_DIR/status.json"
+    if [ "$(jq -r '\\''.status // empty'\\'' "$RUN_DIR/status.json" 2>/dev/null || true)" != "stopped" ]; then
+      now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      tmp="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
+      jq -nc --arg runId "$RUN_ID" --arg startedAt "$STARTED_AT" --arg now "$now" --arg msg "$1" --arg commitSha "$COMMIT_SHA" --argjson pid "$$" \
+        '\\''{runId:$runId,status:"failed",phase:"bootstrapping",pid:$pid,commitSha:(if $commitSha=="" then null else $commitSha end),envPrefix:null,bootId:null,sinceHours:null,startedAt:$startedAt,updatedAt:$now,errorCode:"bootstrap_failed",message:$msg}'\\'' \
+        > "$tmp" && mv "$tmp" "$RUN_DIR/status.json"
+    fi
     if [ "$(cat "$LOCK/runId" 2>/dev/null || true)" = "$RUN_ID" ]; then rm -rf "$LOCK"; fi
     exit 1
   }
@@ -156,6 +242,11 @@ printf '%s\n' "$pid" > "$RUN_DIR/pid"
 sleep 0.1
 if ! pid_alive "$pid"; then
   if [ ! -f "$RUN_DIR/status.json" ] || [ "$(jq -r '.status // "running"' "$RUN_DIR/status.json" 2>/dev/null || echo running)" = "running" ]; then
+    now_fail="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    tmp_fail="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
+    jq -nc --arg runId "$BT_RUN_ID" --arg startedAt "$started_at" --arg now "$now_fail" --arg envPrefix "$BT_ENV_PREFIX" --argjson sinceHours "$BT_SINCE_HOURS" --arg commitSha "$BT_COMMIT_SHA" --argjson pid "$pid" \
+      '{runId:$runId,status:"failed",phase:"failed",pid:$pid,commitSha:(if $commitSha=="" then null else $commitSha end),envPrefix:$envPrefix,bootId:"",sinceHours:$sinceHours,startedAt:$startedAt,updatedAt:$now,errorCode:"launch_failed",message:"detached backtest process exited immediately"}' \
+      > "$tmp_fail" && mv "$tmp_fail" "$RUN_DIR/status.json"
     rm -rf "$LOCK"
     jq -nc '{outcome:"launch_failed",message:"detached backtest process exited immediately"}' | sed "s/^/$SENTINEL/"
     exit 0
@@ -179,6 +270,10 @@ summary_file="/dev/null"
 if [ -f "$RUN_DIR/summary.json" ] && jq -e . "$RUN_DIR/summary.json" >/dev/null 2>&1; then
   summary_file="$RUN_DIR/summary.json"
 fi
+manifest_file="/dev/null"
+if [ -f "$RUN_DIR/manifest.json" ] && jq -e . "$RUN_DIR/manifest.json" >/dev/null 2>&1; then
+  manifest_file="$RUN_DIR/manifest.json"
+fi
 alive=false
 pid=""
 if [ "$status_file" != "/dev/null" ]; then
@@ -200,8 +295,159 @@ jq -nc \
   --argjson alive "$alive" \
   --slurpfile status "$status_file" \
   --slurpfile summary "$summary_file" \
+  --slurpfile manifest "$manifest_file" \
   --arg logTail "$log_tail" \
-  '{outcome:"found",alive:$alive,status:($status[0] // null),summary:($summary[0] // null),logTail:$logTail}' | sed "s/^/$SENTINEL/"`;
+  '{outcome:"found",alive:$alive,status:($status[0] // null),summary:($summary[0] // null),manifest:($manifest[0] // null),logTail:$logTail}' | sed "s/^/$SENTINEL/"`;
+
+/** Fixed shell template for bounded newest-first run history listing (streams NDJSON to avoid argv overflow). */
+export const LIST_COMMAND = `set -euo pipefail
+ROOT="/workspace/.backtest/runs"
+SENTINEL="${BACKTEST_LIST_SENTINEL}"
+if [ ! -d "$ROOT" ]; then
+  jq -nc '{outcome:"ok",runs:[]}' | sed "s/^/$SENTINEL/"
+  exit 0
+fi
+count=0
+runs_json="$(
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    [[ "$name" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || continue
+    d="$ROOT/$name"
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    sf="/dev/null"
+    [ -f "$d/status.json" ] && jq -e . "$d/status.json" >/dev/null 2>&1 && sf="$d/status.json"
+    mf="/dev/null"
+    [ -f "$d/manifest.json" ] && jq -e . "$d/manifest.json" >/dev/null 2>&1 && mf="$d/manifest.json"
+    jq -nc --arg runId "$name" --slurpfile s "$sf" --slurpfile m "$mf" '
+      (if ($s[0] | type) == "object" then $s[0] else {} end) as $st |
+      (if ($m[0] | type) == "object" then $m[0] else {} end) as $mn |
+      (if ($mn.trial | type) == "object" then $mn.trial else {} end) as $tr |
+      {
+        runId: $runId,
+        status: (if ($st.status == "done" or $st.status == "failed" or $st.status == "stopped" or $st.status == "running") then $st.status else "failed" end),
+        phase: ($st.phase // $st.status // "unknown"),
+        startedAt: ($st.startedAt // $mn.createdAt // null),
+        updatedAt: ($st.updatedAt // null),
+        commitSha: ($st.commitSha // $mn.commitSha // null),
+        patchSha256: ($mn.patchSha256 // null),
+        manifestSha256: ($mn.manifestSha256 // null),
+        parentTrialId: ($tr.parentTrialId // null),
+        hypothesis: ($tr.hypothesis // null),
+        lossTerm: ($tr.lossTerm // null),
+        changedComponent: ($tr.changedComponent // null)
+      }'
+    count=$((count + 1))
+    if [ "$count" -ge "$BT_LIMIT" ]; then break; fi
+  done < <(ls -1t "$ROOT" 2>/dev/null || true) | jq -sc 'sort_by(.startedAt // "") | reverse'
+)"
+jq -nc --argjson runs "\${runs_json:-[]}" '{outcome:"ok",runs:$runs}' | sed "s/^/$SENTINEL/"`;
+
+/** Fixed shell template for idempotent run stop: writes terminal stopped state BEFORE signaling TERM/KILL. */
+export const STOP_COMMAND = `set -euo pipefail
+ROOT="/workspace/.backtest"
+LOCK="$ROOT/active.lock"
+RUN_DIR="$ROOT/runs/$BT_RUN_ID"
+SENTINEL="${BACKTEST_STOP_SENTINEL}"
+if [ ! -d "$RUN_DIR" ]; then
+  jq -nc '{outcome:"not_found"}' | sed "s/^/$SENTINEL/"
+  exit 0
+fi
+sf="/dev/null"
+if [ -f "$RUN_DIR/status.json" ] && jq -e . "$RUN_DIR/status.json" >/dev/null 2>&1; then
+  sf="$RUN_DIR/status.json"
+fi
+cur_status="running"
+if [ "$sf" != "/dev/null" ]; then
+  cur_status="$(jq -r '.status // "running"' "$sf" 2>/dev/null || echo running)"
+fi
+if [ "$cur_status" = "done" ] || [ "$cur_status" = "failed" ] || [ "$cur_status" = "stopped" ]; then
+  jq -nc --arg runId "$BT_RUN_ID" --arg status "$cur_status" '{outcome:"terminal",runId:$runId,status:$status}' | sed "s/^/$SENTINEL/"
+  exit 0
+fi
+
+pid=""
+if [ "$sf" != "/dev/null" ]; then
+  pid="$(jq -r '.pid // empty' "$sf" 2>/dev/null || true)"
+fi
+if [ -z "$pid" ] && [ -f "$RUN_DIR/pid" ]; then
+  pid="$(cat "$RUN_DIR/pid" 2>/dev/null || true)"
+fi
+drop_uid=""
+if [ -f "$RUN_DIR/candidate-drop.uid" ]; then
+  drop_uid="$(cat "$RUN_DIR/candidate-drop.uid" 2>/dev/null || true)"
+fi
+
+umask 077
+now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+tmp="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
+jq -nc --arg runId "$BT_RUN_ID" --arg now "$now" --slurpfile prev "$sf" '
+  (if ($prev[0] | type) == "object" then $prev[0] else {} end) as $p |
+  {
+    runId: $runId,
+    status: "stopped",
+    phase: "stopped",
+    pid: ($p.pid // null),
+    commitSha: ($p.commitSha // null),
+    envPrefix: ($p.envPrefix // null),
+    bootId: ($p.bootId // null),
+    sinceHours: ($p.sinceHours // null),
+    startedAt: ($p.startedAt // null),
+    updatedAt: $now,
+    errorCode: null,
+    message: "stopped by operator request"
+  }' > "$tmp"
+mv "$tmp" "$RUN_DIR/status.json"
+
+owns_lock=0
+if [ -d "$LOCK" ] && [ "$(cat "$LOCK/runId" 2>/dev/null || true)" = "$BT_RUN_ID" ]; then
+  owns_lock=1
+fi
+if [ "$owns_lock" -eq 1 ] && [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" -gt 1 ]; then
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  for _i in 1 2 3 4 5 6 7 8 9 10; do
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    sleep 0.1
+  done
+  if [ -d "$LOCK" ] && [ "$(cat "$LOCK/runId" 2>/dev/null || true)" = "$BT_RUN_ID" ]; then
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  fi
+fi
+
+# Re-read candidate-drop.uid in case the runner wrote it during the TERM/KILL wait window.
+if [ -z "$drop_uid" ] && [ -f "$RUN_DIR/candidate-drop.uid" ]; then
+  drop_uid="$(cat "$RUN_DIR/candidate-drop.uid" 2>/dev/null || true)"
+fi
+
+if [ -d "$LOCK" ] && [ "$(cat "$LOCK/runId" 2>/dev/null || true)" = "$BT_RUN_ID" ] && [[ "$drop_uid" =~ ^[1-9][0-9]*$ ]]; then
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -KILL -u "$drop_uid" 2>/dev/null || true
+  else
+    python3 -I -c '
+import os, signal, sys
+from pathlib import Path
+target = sys.argv[1]
+proc = Path("/proc")
+if not proc.is_dir(): sys.exit(0)
+for entry in proc.iterdir():
+    if not entry.name.isdigit(): continue
+    try:
+        for line in (entry / "status").read_text().splitlines():
+            if line.startswith("Uid:"):
+                if target in line.split()[1:]:
+                    os.kill(int(entry.name), signal.SIGKILL)
+                break
+    except OSError:
+        continue
+' "$drop_uid" 2>/dev/null || true
+  fi
+fi
+
+rm -f "$RUN_DIR/candidate-drop.uid"
+rm -rf "$RUN_DIR/work"
+if [ -d "$LOCK" ] && [ "$(cat "$LOCK/runId" 2>/dev/null || true)" = "$BT_RUN_ID" ]; then
+  rm -rf "$LOCK"
+fi
+jq -nc --arg runId "$BT_RUN_ID" '{outcome:"stopped",runId:$runId,status:"stopped"}' | sed "s/^/$SENTINEL/"`;
 
 export type BacktestStartResult =
 	| { readonly ok: true; readonly data: BacktestStartResponse }
@@ -214,9 +460,11 @@ export type BacktestStartResult =
 				| "sandbox_unavailable"
 				| "tape_credentials_missing"
 				| "backtest_already_running"
+				| "idempotency_conflict"
 				| "sandbox_request_failed";
 			readonly message: string;
 			readonly activeRunId?: string | null;
+			readonly existingRunId?: string | null;
 	  };
 
 export type BacktestStatusResult =
@@ -231,9 +479,35 @@ export type BacktestStatusResult =
 			readonly message: string;
 	  };
 
+export type BacktestListResult =
+	| { readonly ok: true; readonly data: BacktestHistoryResponse }
+	| {
+			readonly ok: false;
+			readonly status: 400 | 502 | 503;
+			readonly error:
+				| "invalid_request"
+				| "sandbox_unavailable"
+				| "sandbox_request_failed";
+			readonly message: string;
+	  };
+
+export type BacktestStopResult =
+	| { readonly ok: true; readonly data: BacktestStopResponse }
+	| {
+			readonly ok: false;
+			readonly status: 404 | 502 | 503;
+			readonly error:
+				| "not_found"
+				| "sandbox_unavailable"
+				| "sandbox_request_failed";
+			readonly message: string;
+	  };
+
 export interface SandboxBacktestCapability {
 	startRun(input: BacktestStartInput): Promise<BacktestStartResult>;
 	getRunStatus(runId: string): Promise<BacktestStatusResult>;
+	listRuns(limit?: number): Promise<BacktestListResult>;
+	stopRun(runId: string): Promise<BacktestStopResult>;
 }
 
 export interface SandboxBacktestDeps {
@@ -307,14 +581,33 @@ export function createSandboxBacktestCapability(
 					patchedFiles = patchCheck.files;
 					patchB64 = Buffer.from(candidatePatch, "utf8").toString("base64");
 				}
+				const requestDigest = computeRequestDigest(input, patchSha256);
+				const createdAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+				const manifest = buildBacktestManifest({
+					runId,
+					createdAt,
+					input,
+					patchSha256,
+					patchedFiles,
+					requestDigest,
+				});
+				const idempotencyKeyHash = input.trial?.idempotencyKey
+					? computeIdempotencyKeyHash(input.trial.idempotencyKey)
+					: "";
 				const requestPayload = {
 					runId,
 					...requestFields,
 					patchSha256,
 					patchedFiles,
+					requestDigest,
+					manifestSha256: manifest.manifestSha256,
 				};
 				const requestB64 = Buffer.from(
 					JSON.stringify(requestPayload),
+					"utf8",
+				).toString("base64");
+				const manifestB64 = Buffer.from(
+					JSON.stringify(manifest),
 					"utf8",
 				).toString("base64");
 				const result = await client.runCommand({
@@ -323,7 +616,12 @@ export function createSandboxBacktestCapability(
 					envs: {
 						BT_RUN_ID: runId,
 						BT_REQUEST_B64: requestB64,
+						BT_MANIFEST_B64: manifestB64,
 						BT_PATCH_B64: patchB64,
+						BT_IDEM_HASH: idempotencyKeyHash,
+						BT_REQ_DIGEST: requestDigest,
+						BT_PATCH_SHA256: patchSha256 ?? "",
+						BT_MANIFEST_SHA256: manifest.manifestSha256,
 						BT_COMMIT_SHA: input.commitSha ?? "",
 						BT_ENV_PREFIX: input.envPrefix,
 						BT_SINCE_HOURS: String(input.sinceHours),
@@ -352,6 +650,32 @@ export function createSandboxBacktestCapability(
 					};
 				}
 				const frame = parsed.data;
+				if (frame.outcome === "idempotency_conflict") {
+					return {
+						ok: false,
+						status: 409,
+						error: "idempotency_conflict",
+						existingRunId: frame.existingRunId,
+						message: "idempotencyKey already used with different request inputs",
+					};
+				}
+				if (frame.outcome === "deduplicated") {
+					return {
+						ok: true,
+						data: {
+							runId: frame.runId,
+							status: frame.status,
+							phase: frame.phase,
+							startedAt: frame.startedAt,
+							envPrefix: frame.envPrefix,
+							sinceHours: frame.sinceHours,
+							commitSha: frame.commitSha,
+							patchSha256: frame.patchSha256,
+							manifestSha256: frame.manifestSha256,
+							deduplicated: true,
+						},
+					};
+				}
 				if (frame.outcome === "tape_credentials_missing") {
 					logger.warn(
 						{
@@ -409,6 +733,7 @@ export function createSandboxBacktestCapability(
 						forceParity: input.forceParity,
 						commitSha: input.commitSha ?? null,
 						patchSha256,
+						manifestSha256: manifest.manifestSha256,
 						patchedFilesCount: patchedFiles.length,
 					},
 					EVENT_NAMES.POLY_BACKTEST_STARTED,
@@ -424,6 +749,8 @@ export function createSandboxBacktestCapability(
 						sinceHours: input.sinceHours,
 						commitSha: input.commitSha ?? null,
 						patchSha256,
+						manifestSha256: manifest.manifestSha256,
+						deduplicated: false,
 					},
 				};
 			} catch (err) {
@@ -485,13 +812,19 @@ export function createSandboxBacktestCapability(
 					? BacktestSummarySchema.safeParse(parsed.data.summary)
 					: null;
 				const summary = summaryParsed?.success ? summaryParsed.data : null;
+				const manifestParsed = parsed.data.manifest
+					? BacktestManifestSchema.safeParse(parsed.data.manifest)
+					: null;
+				const manifest = manifestParsed?.success ? manifestParsed.data : null;
 
-				let status: "running" | "done" | "failed" =
+				let status: "running" | "done" | "failed" | "stopped" =
 					rawStatus.status === "done"
 						? "done"
 						: rawStatus.status === "failed"
 							? "failed"
-							: "running";
+							: rawStatus.status === "stopped"
+								? "stopped"
+								: "running";
 				let errorCode = asNullableString(rawStatus.errorCode);
 				let message = asNullableString(rawStatus.message);
 
@@ -513,22 +846,33 @@ export function createSandboxBacktestCapability(
 						commitSha:
 							asNullableString(rawStatus.commitSha) ??
 							summary?.commitSha ??
+							manifest?.commitSha ??
 							null,
 						envPrefix:
 							asNullableString(rawStatus.envPrefix) ??
 							summary?.envPrefix ??
+							manifest?.envPrefix ??
 							null,
-						bootId: asNullableString(rawStatus.bootId) ?? summary?.bootId ?? null,
+						bootId:
+							asNullableString(rawStatus.bootId) ??
+							summary?.bootId ??
+							manifest?.bootId ??
+							null,
 						sinceHours:
-							asNullableInt(rawStatus.sinceHours) ?? summary?.sinceHours ?? null,
+							asNullableInt(rawStatus.sinceHours) ??
+							summary?.sinceHours ??
+							manifest?.sinceHours ??
+							null,
 						startedAt:
 							asNullableString(rawStatus.startedAt) ??
 							summary?.startedAt ??
+							manifest?.createdAt ??
 							null,
 						updatedAt: asNullableString(rawStatus.updatedAt),
 						errorCode,
 						message: message ? scrubBacktestOutput(message, 512) : null,
 						summary,
+						manifest,
 						logTail: parsed.data.logTail
 							? scrubBacktestOutput(parsed.data.logTail)
 							: null,
@@ -544,6 +888,111 @@ export function createSandboxBacktestCapability(
 						err instanceof SandboxRequestError
 							? scrubBacktestOutput(err.message, 256)
 							: "failed to poll sandbox executor",
+				};
+			}
+		},
+
+		async listRuns(limit = 20): Promise<BacktestListResult> {
+			if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+				return {
+					ok: false,
+					status: 400,
+					error: "invalid_request",
+					message: "limit must be an integer between 1 and 50",
+				};
+			}
+			try {
+				const result = await client.runCommand({
+					command: LIST_COMMAND,
+					timeoutMs: LIST_TIMEOUT_MS,
+					envs: { BT_LIMIT: String(limit) },
+				});
+				const frameRaw = extractSentinelJson(
+					result.output,
+					BACKTEST_LIST_SENTINEL,
+				);
+				const parsed = ListFrameSchema.safeParse(frameRaw);
+				if (!parsed.success) {
+					return {
+						ok: false,
+						status: 502,
+						error: "sandbox_request_failed",
+						message: `unreadable list response (exit ${result.exitCode})`,
+					};
+				}
+				const runs = parsed.data.runs
+					.map((entry) => BacktestHistoryItemSchema.safeParse(entry))
+					.filter((item) => item.success)
+					.map((item) => item.data);
+				return { ok: true, data: { runs } };
+			} catch (err) {
+				return {
+					ok: false,
+					status: 502,
+					error: "sandbox_request_failed",
+					message:
+						err instanceof SandboxRequestError
+							? scrubBacktestOutput(err.message, 256)
+							: "failed to list sandbox backtest runs",
+				};
+			}
+		},
+
+		async stopRun(runId: string): Promise<BacktestStopResult> {
+			try {
+				const result = await client.runCommand({
+					command: STOP_COMMAND,
+					timeoutMs: STOP_TIMEOUT_MS,
+					envs: { BT_RUN_ID: runId },
+				});
+				const frameRaw = extractSentinelJson(
+					result.output,
+					BACKTEST_STOP_SENTINEL,
+				);
+				const parsed = StopFrameSchema.safeParse(frameRaw);
+				if (!parsed.success) {
+					return {
+						ok: false,
+						status: 502,
+						error: "sandbox_request_failed",
+						message: `unreadable stop response (exit ${result.exitCode})`,
+					};
+				}
+				if (parsed.data.outcome === "not_found") {
+					return {
+						ok: false,
+						status: 404,
+						error: "not_found",
+						message: "backtest run not found",
+					};
+				}
+				if (parsed.data.outcome === "terminal") {
+					return {
+						ok: true,
+						data: {
+							runId: parsed.data.runId,
+							status: parsed.data.status,
+							stopped: false,
+						},
+					};
+				}
+				return {
+					ok: true,
+					data: {
+						runId: parsed.data.runId,
+						status: "stopped",
+						stopped: true,
+					},
+				};
+			} catch (err) {
+				return {
+					ok: false,
+					status: 502,
+					error: "sandbox_request_failed",
+					message:
+						err instanceof SandboxRequestError
+							? scrubBacktestOutput(err.message, 256)
+							: "failed to stop sandbox backtest run",
 				};
 			}
 		},

@@ -94,11 +94,13 @@ export const POLY_ACCOUNT_WRITE_REQUIRES = {
 } as const;
 
 /**
- * task.1791071242: route ids for starting and polling hosted market-tape backtests on `poly-sandbox`.
+ * task.1791071242 / task.1791071268: route ids for starting, listing, polling, and stopping hosted market-tape backtests on `poly-sandbox`.
  */
 export const POLY_BACKTEST_RUN_ROUTE_IDS = [
 	"poly.backtest.start",
+	"poly.backtest.list",
 	"poly.backtest.status",
+	"poly.backtest.stop",
 ] as const;
 
 /** The capability id of Poly's hosted sandbox backtest runner (task.1791071242). */

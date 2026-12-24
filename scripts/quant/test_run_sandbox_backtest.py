@@ -298,6 +298,136 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertEqual(sum1["patchSha256"], sum2["patchSha256"])
             self.assertEqual(sum1["patchedFiles"], [plan_rel])
 
+    def test_exits_cleanly_without_running_when_stopped_before_lock_acquired(self) -> None:
+        bash_bin = _find_bash()
+        if not _bash_has_mapfile(bash_bin):
+            self.skipTest(f"{bash_bin} lacks mapfile (bash >= 4 required)")
+
+        run_id = "66666666-7777-4888-9999-000000000000"
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp) / "repo"
+            (fake_repo / "scripts" / "quant").mkdir(parents=True)
+            (fake_repo / "app").mkdir(parents=True)
+            runner_copy = fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"
+            shutil.copy2(RUNNER, runner_copy)
+            (fake_repo / "app" / "package.json").write_text('{"dependencies":{"zod":"^4.1.12"}}')
+            (fake_repo / "package.json").write_text('{"devDependencies":{"tsx":"^4.20.6"}}')
+
+            root = Path(tmp) / "backtest"
+            cache = Path(tmp) / "cache"
+            lock = root / "active.lock"
+            lock.mkdir(parents=True)
+            (lock / "runId").write_text(f"{run_id}\n")
+            cur_run = root / "runs" / run_id
+            cur_run.mkdir(parents=True)
+            req_file = cur_run / "request.json"
+            req_file.write_text(json.dumps({"runId": run_id}))
+            (cur_run / "status.json").write_text(json.dumps({"runId": run_id, "status": "stopped", "phase": "stopped"}))
+
+            # If runner fails to exit early, it would hit the venv/python sentinel and fail.
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "BACKTEST_ROOT": str(root),
+                "BACKTEST_CACHE_DIR": str(cache),
+                "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                "POLY_TAPE_S3_BUCKET": "bucket",
+                "POLY_TAPE_S3_READ_KEY_ID": "key",
+                "POLY_TAPE_S3_READ_SECRET": "secret",
+            }
+            res = subprocess.run([bash_bin, str(runner_copy), str(req_file)], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertEqual(json.loads((cur_run / "status.json").read_text())["status"], "stopped")
+            self.assertFalse(lock.exists())
+
+    def test_sandbox_shell_templates_evicted_idem_and_stop_guards(self) -> None:
+        bash_bin = _find_bash()
+        node_bin = shutil.which("node")
+        if not _bash_has_mapfile(bash_bin) or not node_bin:
+            self.skipTest("bash >= 4 and node required")
+
+        import re
+
+        ts_path = Path(__file__).resolve().parents[2] / "app" / "src" / "bootstrap" / "capabilities" / "sandbox-backtest.ts"
+        text = ts_path.read_text()
+
+        def render(name: str) -> str:
+            m = re.search(rf"export const {name} = `([\s\S]*?)`;", text)
+            assert m is not None, f"missing {name}"
+            js = (
+                'const BACKTEST_LAUNCH_SENTINEL="__L__";'
+                'const BACKTEST_STATUS_SENTINEL="__S__";'
+                'const BACKTEST_LIST_SENTINEL="__H__";'
+                'const BACKTEST_STOP_SENTINEL="__X__";'
+                'const DEFAULT_REPO_URL="https://example.invalid/poly.git";'
+                f"process.stdout.write(`{m.group(1)}`);"
+            )
+            return subprocess.run([node_bin, "-e", js], text=True, capture_output=True, check=True).stdout
+
+        launch = render("LAUNCH_COMMAND")
+        stop_cmd = render("STOP_COMMAND")
+        for label, script in (("LAUNCH_COMMAND", launch), ("STOP_COMMAND", stop_cmd), ("LIST_COMMAND", render("LIST_COMMAND")), ("STATUS_COMMAND", render("STATUS_COMMAND"))):
+            res = subprocess.run([bash_bin, "-n"], input=script, text=True, capture_output=True)
+            self.assertEqual(res.returncode, 0, msg=f"{label}: {res.stderr}")
+
+        start = launch.index("nohup setsid bash -c ") + len("nohup setsid bash -c ")
+        inner_expr = launch[start:launch.index(' _ "$RUN_DIR"')]
+        inner = subprocess.run([bash_bin, "-c", f'printf "%s" {inner_expr}'], text=True, capture_output=True, check=True).stdout
+        self.assertEqual(subprocess.run([bash_bin, "-n"], input=inner, text=True, capture_output=True).returncode, 0)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            # 1. Evicted run dir reports status=failed, phase=evicted on matching digest.
+            idem_hash = "a" * 64
+            (tmp / "runs").mkdir()
+            (tmp / "idempotency").mkdir()
+            (tmp / "idempotency" / f"{idem_hash}.json").write_text(json.dumps({
+                "runId": "11111111-1111-4111-8111-111111111111",
+                "requestDigest": "d" * 64,
+                "status": "running",
+                "phase": "bootstrapping",
+                "startedAt": "2026-12-24T00:00:00Z",
+                "envPrefix": "preview/",
+                "sinceHours": 24,
+            }))
+            fn_src = launch[launch.index("check_idempotency()"):launch.index("check_idempotency\n")]
+            s_idem = f'set -euo pipefail\nROOT="{tmp}"\nSENTINEL="__L__"\nBT_IDEM_HASH="{idem_hash}"\nBT_REQ_DIGEST="{"d" * 64}"\n{fn_src}\ncheck_idempotency\n'
+            r_idem = subprocess.run([bash_bin, "-c", s_idem], text=True, capture_output=True, check=True)
+            frame = json.loads(r_idem.stdout.strip().removeprefix("__L__"))
+            self.assertEqual(frame["outcome"], "deduplicated")
+            self.assertEqual(frame["status"], "failed")
+            self.assertEqual(frame["phase"], "evicted")
+
+            # 2. STOP_COMMAND handles array status.json, refuses to signal pid=1, and skips kill when lock unowned.
+            run_id = "22222222-2222-4222-8222-222222222222"
+            run_dir = tmp / "runs" / run_id
+            run_dir.mkdir(parents=True)
+            (run_dir / "status.json").write_text("[]")
+            (run_dir / "pid").write_text("1\n")
+            lock_dir = tmp / "active.lock"
+            lock_dir.mkdir()
+            (lock_dir / "runId").write_text(f"{run_id}\n")
+            kill_log = tmp / "kill.log"
+            stub_stop = stop_cmd.replace('ROOT="/workspace/.backtest"', f'ROOT="{tmp}"')
+            stub_stop = 'kill() { echo "$*" >> "' + str(kill_log) + '"; return 0; }\n' + stub_stop
+            r_stop = subprocess.run([bash_bin, "-c", stub_stop], env={**os.environ, "BT_RUN_ID": run_id}, text=True, capture_output=True, check=True)
+            stop_frame = json.loads(r_stop.stdout.strip().removeprefix("__X__"))
+            self.assertEqual(stop_frame, {"outcome": "stopped", "runId": run_id, "status": "stopped"})
+            self.assertEqual(json.loads((run_dir / "status.json").read_text())["status"], "stopped")
+            self.assertFalse(kill_log.exists(), msg="pid=1 must never be signaled")
+            self.assertFalse(lock_dir.exists())
+
+            # 3. STOP_COMMAND refuses to signal live-looking PID when lock belongs to another run.
+            run_id2 = "33333333-3333-4333-8333-333333333333"
+            run_dir2 = tmp / "runs" / run_id2
+            run_dir2.mkdir(parents=True)
+            (run_dir2 / "status.json").write_text(json.dumps({"status": "running", "pid": 99999}))
+            lock_dir.mkdir()
+            (lock_dir / "runId").write_text("other-run\n")
+            r_stop2 = subprocess.run([bash_bin, "-c", stub_stop], env={**os.environ, "BT_RUN_ID": run_id2}, text=True, capture_output=True, check=True)
+            self.assertEqual(json.loads(r_stop2.stdout.strip().removeprefix("__X__"))["outcome"], "stopped")
+            self.assertFalse(kill_log.exists(), msg="unowned lock must not signal PID")
+            self.assertTrue(lock_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

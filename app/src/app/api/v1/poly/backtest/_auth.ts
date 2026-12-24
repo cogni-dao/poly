@@ -50,7 +50,11 @@ function isPublicOrigin(request: Request): boolean {
 export async function requireBacktestAccess(
 	request: Request,
 	action: string,
-	routeId: "poly.backtest.start" | "poly.backtest.status",
+	routeId:
+		| "poly.backtest.start"
+		| "poly.backtest.list"
+		| "poly.backtest.status"
+		| "poly.backtest.stop",
 ): Promise<BacktestAccessResult> {
 	const container = getContainer();
 	const user = await getSessionUser().catch(() => "unavailable" as const);
