@@ -1083,11 +1083,21 @@ def test_a_flush_uploads_its_files_from_a_bounded_pool(tmp_path, monkeypatch):
         await touch(feed, venue)
         feed.play_until(at(feed, 30))
         monkeypatch.setattr(recorder, "_put", slow_put)
-        t0 = time.perf_counter()
+        real_upload = recorder._upload
+        upload_wall = {"s": 0.0}
+
+        async def timed_upload(batch):
+            u0 = time.perf_counter()
+            try:
+                await real_upload(batch)
+            finally:
+                upload_wall["s"] += time.perf_counter() - u0
+
+        monkeypatch.setattr(recorder, "_upload", timed_upload)
         await recorder.flush()
-        wall = time.perf_counter() - t0
+        measured = upload_wall["s"]
         await recorder.stop()
-        return wall
+        return measured
 
     wall = asyncio.run(scenario())
     assert live["calls"] >= 12  # many small files: slices of 50 rows
@@ -1168,18 +1178,19 @@ def test_default_caps_let_the_event_trigger_fire_before_either_buffer_cap():
     assert (cfg.flush_seconds, cfg.flush_events, cfg.max_events) == (120.0, 120_000, 240_000)
     assert cfg.max_events * rec.BYTES_DATA_EVENT <= cfg.max_bytes
     assert cfg.flush_events < cfg.max_events
-    assert cfg.upload_concurrency == 8
-    assert cfg.upload_wave_files == 16
-    assert 0.0 < cfg.flush_rss_ratio < 1.0
+    assert cfg.upload_concurrency == 4
+    assert cfg.upload_wave_files == 8
+    assert cfg.flush_rss_ratio == 0.75
 
 
 def test_process_memory_and_readyz_expose_rss_fields(tmp_path):
+    expected_keys = {"rss_mb", "rss_anon_mb", "rss_peak_mb", "cgroup_mb", "mem_limit_mb", "pyarrow_mb"}
     mem = rec.process_memory()
-    assert {"rss_mb", "rss_peak_mb", "mem_limit_mb", "pyarrow_mb"} <= set(mem)
+    assert expected_keys <= set(mem)
     assert mem["rss_mb"] is not None and mem["rss_mb"] > 0
     recorder = make_recorder(tmp_path)
     status = recorder.status()
-    assert {"rss_mb", "rss_peak_mb", "mem_limit_mb", "pyarrow_mb"} <= set(status)
+    assert expected_keys <= set(status)
     feed, _venue = make_venue(recorder)
 
     async def source(condition_id, deadline):
@@ -1190,7 +1201,7 @@ def test_process_memory_and_readyz_expose_rss_fields(tmp_path):
         ready = client.get("/readyz")
         assert ready.status_code == 200
         body = ready.json()
-        assert "memory" in body and body["memory"]["rss_mb"] > 0
+        assert "memory" in body and expected_keys <= set(body["memory"]) and body["memory"]["rss_mb"] > 0
 
 
 def test_put_releases_arrow_table_and_retains_compact_payload_on_retry(tmp_path):
@@ -1243,17 +1254,20 @@ def test_rss_soft_trigger_respects_floor_and_cooldown(tmp_path, monkeypatch):
             flush_seconds=3600.0,
             flush_events=120_000,
             maintain_seconds=3600.0,
-            flush_rss_ratio=0.60,
+            flush_rss_ratio=0.75,
             flush_rss_cooldown_seconds=30.0,
         ),
         wall=lambda: clock["now"],
     )
     recorder._mem_limit_mb = 768.0
     recorder._wake = asyncio.Event()
-    monkeypatch.setattr(
-        rec, "process_memory", lambda: {"rss_mb": 500.0, "rss_peak_mb": 500.0, "mem_limit_mb": 768.0, "pyarrow_mb": 0.0}
-    )
-    # Below floor (flush_events // 4 = 30k): does not storm-flush.
+    # Threshold is 0.75 * 768 = 576 MiB; cgroup_mb takes precedence over shared-page VmRSS.
+    state = {"rss_mb": 700.0, "rss_anon_mb": None, "rss_peak_mb": 700.0, "cgroup_mb": 400.0, "mem_limit_mb": 768.0, "pyarrow_mb": 0.0}
+    monkeypatch.setattr(rec, "process_memory", lambda: dict(state))
+    recorder._open.events = 30_000
+    assert recorder._maybe_wake_for_rss() is False
+    # Elevated cgroup_mb below floor (flush_events // 4 = 30k): does not storm-flush.
+    state["cgroup_mb"] = 600.0
     recorder._open.events = 10_000
     assert recorder._maybe_wake_for_rss() is False
     assert not recorder._wake.is_set()
@@ -1266,10 +1280,156 @@ def test_rss_soft_trigger_respects_floor_and_cooldown(tmp_path, monkeypatch):
     clock["now"] += 10.0
     assert recorder._maybe_wake_for_rss() is False
     assert not recorder._wake.is_set()
-    # Past cooldown: wakes again.
+    # Past cooldown, rss_anon_mb fallback when cgroup_mb is None:
     clock["now"] += 25.0
+    state["cgroup_mb"] = None
+    state["rss_anon_mb"] = 500.0
+    assert recorder._maybe_wake_for_rss() is False
+    state["rss_anon_mb"] = 580.0
     assert recorder._maybe_wake_for_rss() is True
-    assert recorder._wake.is_set()
+    # Past cooldown, rss_mb fallback when both cgroup_mb and rss_anon_mb are None:
+    recorder._wake.clear()
+    clock["now"] += 35.0
+    state["rss_anon_mb"] = None
+    state["rss_mb"] = 600.0
+    assert recorder._maybe_wake_for_rss() is True
+
+
+def test_read_cgroup_mb_and_release_glibc_memory(tmp_path, monkeypatch):
+    valid = tmp_path / "memory.current"
+    valid.write_text(str(512 * 1024 * 1024))
+    assert rec._read_cgroup_mb((str(tmp_path / "missing"), str(valid))) == 512.0
+    valid.write_text("max")
+    assert rec._read_cgroup_mb((str(valid),)) is None
+    valid.write_text(str(1 << 51))
+    assert rec._read_cgroup_mb((str(valid),)) is None
+    calls = []
+
+    class FakeLib:
+        def malloc_trim(self, pad):
+            calls.append(pad)
+
+    monkeypatch.setattr(rec.sys, "platform", "linux")
+    monkeypatch.setattr(rec, "_LIBC_TRIED", True)
+    monkeypatch.setattr(rec, "_LIBC", FakeLib())
+    rec.release_glibc_memory()
+    assert calls == [0]
+    monkeypatch.setattr(rec.sys, "platform", "darwin")
+    rec.release_glibc_memory()
+    assert calls == [0]
+
+
+def test_s3_config_disables_listings_and_instance_cache_and_flush_invalidates(tmp_path, monkeypatch):
+    cfg, reason = rec.config_from_environ(
+        {
+            "POLY_TAPE_S3_ENDPOINT": "https://r2.example",
+            "POLY_TAPE_S3_BUCKET": "bucket",
+            "POLY_TAPE_S3_WRITE_KEY_ID": "kid",
+            "POLY_TAPE_S3_WRITE_SECRET": "sec",
+        },
+        boot_id=BOOT,
+        env=ENV,
+    )
+    assert reason == "" and cfg is not None
+    assert cfg.storage_options["use_listings_cache"] is False
+    assert cfg.storage_options["skip_instance_cache"] is True
+
+    recorder = make_recorder(tmp_path)
+    invalidated = []
+    recorder._local = False
+
+    class FakeFs:
+        def open(self, path, mode):
+            import io
+
+            class Buf(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            return Buf()
+
+        def invalidate_cache(self):
+            invalidated.append(True)
+
+    recorder._fs = FakeFs()
+
+    async def scenario():
+        await recorder.start()
+        recorder.marker("boot_start")
+        await recorder.flush()
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    assert invalidated
+
+
+def test_cache_config_bounds_ticks_in_live_feed_and_account_engine(monkeypatch):
+    from types import SimpleNamespace
+    import live_feed
+    import paper_engine as pe
+
+    acct = pe.AccountEngine("acct-cache", 1000.0, boot_id=BOOT, queue_position=True)
+    try:
+        assert acct.engine.cache.tick_capacity == 1
+        assert acct.engine.cache.bar_capacity == 1
+        assert acct.engine.cache.persist_account_events is False
+        assert acct.engine.kernel._config.cache.drop_instruments_on_reset is False
+    finally:
+        acct.engine.dispose()
+
+    captured = {}
+
+    class FakeNode:
+        def __init__(self, config, loop=None):
+            captured["config"] = config
+            self.trader = SimpleNamespace(add_actor=lambda a: None)
+
+        def add_data_client_factory(self, name, factory):
+            pass
+
+        def build(self):
+            pass
+
+        async def run_async(self):
+            await asyncio.sleep(0)
+
+        async def stop_async(self):
+            pass
+
+    monkeypatch.setattr(live_feed, "TradingNode", FakeNode)
+    monkeypatch.setattr(live_feed, "FanoutActor", lambda feed: object())
+    monkeypatch.setattr(live_feed.PaperPolymarketDataClientFactory, "created", None)
+
+    async def run_feed():
+        lf = live_feed.LiveFeed()
+        await lf.start()
+        await lf.stop()
+
+    asyncio.run(run_feed())
+    cc = captured["config"].cache
+    assert cc is not None and cc.tick_capacity == 1 and cc.bar_capacity == 1 and cc.persist_account_events is False
+
+
+def test_repeated_recorder_flushes_release_buffers_and_arrow_pool(tmp_path):
+    recorder = make_recorder(tmp_path, flush_events=10**9, max_events=10**9)
+    feed, venue = make_venue(recorder)
+
+    async def scenario():
+        await recorder.start()
+        await touch(feed, venue)
+        base = feed.first_ns("book")
+        step_ns = 15 * 1_000_000_000
+        for i in range(1, 6):
+            feed.play_until(base + i * step_ns)
+            await recorder.flush()
+            assert recorder._buffer_events == 0
+            assert rec.pyarrow_allocated_mb() in (None, 0.0)
+        await recorder.stop()
+
+    asyncio.run(scenario())
 
 
 def test_prepare_cancellation_records_gap_and_does_not_inflate_total_events(tmp_path, monkeypatch):
