@@ -68,7 +68,7 @@ pnpm tsx scripts/tenant-matrix-evaluator.ts \
 
 1. **Run the tool.** It auto-discovers tenants from operator-provided `POLY_<ENV>_TENANT_<ROLE>_*` env vars; fails fast on half-blocks. Charter-active tenants without env blocks emit `::warning::matrix gap` lines — they're listed in `env_gap_warnings[]`. File a follow-up to wire the env block through the operator flow; do not paper over with a synthesized role.
 2. **Read the Δ summary block first.** Three lines above the takeaway: closest-to-target, prod-twin fidelity, sample-size floor. The leaderboard chart sorts paper policies by aggregate distance to swisstony ascending — first row is the promotion candidate. If prod-twin fidelity is 🔴, the leaderboard is GATED — do not promote anything.
-3. **Cross-reference code BEFORE claiming.** Skip-reason or sizing claim → cite the maker plan code under `app/src/features/algorithms/market-maker/` (the mirror planner is deleted). Volume / mode mismatch claim → cite `app/src/bootstrap/jobs/copy-trade-mirror.job.ts` or `target-source.ts`. No file:line = not done.
+3. **Cross-reference code BEFORE claiming.** Skip-reason or sizing claim → cite the maker plan code under `app/src/features/algorithms/market-maker/` (the mirror planner is deleted). Volume / mode mismatch claim → cite the maker runtime under `app/src/features/algorithms/market-maker/runtime/` or the order ledger in `app/src/features/trading/`. No file:line = not done.
 4. **Author the TAKEAWAY + appendix + findings.json.** One bold ≤20-word sentence in the TAKEAWAY block. Full reasoning in a `<details><summary>🔎 Finding detail</summary>…</details>` appendix above the existing chart appendices. `findings.json` mirrors with `primary_one_liner` (≤20 words), `primary_confidence`, `primary_class` (D1–D8 or `null`+reason), `pareto_next_fix` (≤20 words), `evidence.code_path`.
 5. **Reframe instruments, don't rename them.** If a matrix row falsifies its own assumption (e.g. a "trust twin" reveals paper isn't trustworthy), that's the instrument working — the right call is to heed it, not to rename it. Take care to distinguish "the experiment failed" from "the question was wrong."
 6. **Commit the timestamped dir.** History matters.
@@ -101,7 +101,7 @@ pnpm tsx scripts/tenant-matrix-evaluator.ts \
 Each invocation is also an opportunity to ask "is the matrix or the tool the bottleneck?" Capture these in the finding's secondary slot or as a follow-up `bug.*` / `task.*` via the poly work-items API:
 
 - **Data-analysis efficiency:** decisions query slow / OOM-risk over wide windows → file a `data-research`-skill task to migrate to SQL-only aggregation per the bug.5012 pattern. Don't band-aid with `LIMIT`.
-- **Algorithm tuning:** if the matrix surfaces a stable signal (e.g. swiss-gap consistently under-fills minority side by X%), the next move is a planner change in `plan-mirror.ts` or `copy-trade-mirror.job.ts` — propose the smallest concrete edit, link the report.
+- **Algorithm tuning:** if the matrix surfaces a stable signal (e.g. swiss-gap consistently under-fills minority side by X%), the next move is a maker planner change under `app/src/features/algorithms/market-maker/planner/` — propose the smallest concrete edit, link the report.
 - **Matrix gaps:** charter lists a row but the env has no key, or the env has a key but the charter has no row → file a charter follow-up. Do not paper over with hard-coded fallbacks.
 
 ## Pointers

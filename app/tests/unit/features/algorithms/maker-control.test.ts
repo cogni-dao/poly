@@ -268,6 +268,43 @@ describe("algorithm control command", () => {
 	});
 });
 
+describe("account algorithm writes refuse copy ids (task.1791071283)", () => {
+	it("rejects every legacy poly.copy-mirror.* id on configure, enable and disable", async () => {
+		const { PolyAccountAlgorithmsApplyInputSchema } = await import(
+			"@cogni/poly-node-contracts"
+		);
+		const { LEGACY_COPY_MIRROR_ALGORITHM_IDS } = await import(
+			"@/features/algorithms/contract"
+		);
+		const base = {
+			billing_account_id: "acct",
+			expected_revision: 1,
+			idempotency_key: "k",
+		};
+		const payloads = [
+			{ ...base, action: "configure", config: VALID_POLICY },
+			{ ...base, action: "enable" },
+			{ ...base, action: "disable" },
+		];
+		for (const payload of payloads) {
+			expect(
+				PolyAccountAlgorithmsApplyInputSchema.safeParse({
+					...payload,
+					algorithm_id: "poly.market-maker.two-sided",
+				}).success,
+			).toBe(true);
+			for (const algorithmId of LEGACY_COPY_MIRROR_ALGORITHM_IDS) {
+				expect(
+					PolyAccountAlgorithmsApplyInputSchema.safeParse({
+						...payload,
+						algorithm_id: algorithmId,
+					}).success,
+				).toBe(false);
+			}
+		}
+	});
+});
+
 describe("maker configure, enable, disable and idempotency", () => {
 	const context = {
 		accountId: "account",

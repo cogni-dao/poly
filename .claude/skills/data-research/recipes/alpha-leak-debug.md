@@ -179,7 +179,7 @@ select
 from positions;
 ```
 
-`PERCENTILE_DISC` is chosen to match the JS percentile semantics in the deleted mirror planner (returns an actual element from the set). Compare to the hardcoded snapshot values in `copy-trade-mirror.job.ts`. Drift >25% on any percentile → mirror filter is mis-tuned.
+`PERCENTILE_DISC` is chosen to match the JS percentile semantics in the deleted mirror planner (returns an actual element from the set). The hardcoded snapshot values it was compared against lived in the deleted mirror job (see hub atom `copy-trading-resurrection-map`).
 
 ### Recipe 6 — Coverage gap by reason (taxonomy mode 2)
 

@@ -59,7 +59,7 @@ Findings claim something about behavior. That claim must be grounded in code. Ci
 - **Twin under-fills vs live (paper-fidelity)** → `sidecars/paper-trader/paper_engine.py` (NautilusTrader engine configuration, queue mode, feed fan-out), `sidecars/paper-trader/server.py` (filled_size_usdc convention, receipts).
 - **Twin over-fills vs live (structural ceiling)** → engine.py queue model; the OSS engine inherently overstates when our limit price is at the target's queue-leader level.
 - **Same algo, different decisions (algorithm divergence)** → the maker plan code under `app/src/features/algorithms/market-maker/` (the mirror planner is deleted) . This is the bug class the diff exists to surface.
-- **Twin missing a market live had (state mismatch)** → expected when live had a position pre-T0; follow-up branches (`layer`, `hedge`, `sell_close`) in `plan-mirror.ts` only fire when local position exists.
+- **Twin missing a market live had (state mismatch)** → expected when live had a position pre-T0; the deleted mirror planner's follow-up branches only fired when a local position existed; on the maker, inventory-dependent quoting likewise needs the pre-T0 position.
 - **Realized $ inflated equally on both sides (v0 hardcode)** → `sidecars/paper-trader/server.py` `filled_size_usdc = intent.size_usdc` v0 convention; not a bug per se, but inflates the diff number predictably.
 
 If you say "twin underfilling" without naming a file:line in the sidecar OR the planner, you haven't done the work.
