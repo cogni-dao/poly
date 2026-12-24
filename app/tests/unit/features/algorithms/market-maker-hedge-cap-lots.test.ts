@@ -348,19 +348,18 @@ describe("config.hedgeCapBasis unmatched (bug.5273)", () => {
 				hedgeCapBasis: "unmatched",
 			}).success,
 		).toBe(false);
+		const { cancelP95Ms: _c, minHalfSpreadCents: _m, ...v2Base } = base;
 		expect(
 			MarketMakerConfigSchema.safeParse({
-				...base,
+				...v2Base,
 				engineVersion: "v2",
-				cancelP95Ms: undefined,
 				hedgeCapBasis: "unmatched",
 			}).success,
 		).toBe(true);
 		expect(
 			MarketMakerConfigSchema.safeParse({
-				...base,
+				...v2Base,
 				engineVersion: "v2",
-				cancelP95Ms: undefined,
 				hedgeCapBasis: undefined,
 			}).success,
 		).toBe(false);
