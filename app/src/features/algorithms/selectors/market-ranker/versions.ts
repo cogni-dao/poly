@@ -46,6 +46,8 @@ import {
 
 /** task.1791071235: v1.2 ranking over moneylines and totals only (no spreads). */
 export const MARKET_RANKER_V1_3 = "market-ranker/v1.3";
+/** task.1791071266: Pass #2/#5 pairing-rate priors, non-penalizing tight-spread curve, 120m elapsed cutoff, and moneyline/spreads/totals market types. */
+export const MARKET_RANKER_V1_4 = "market-ranker/v1.4";
 
 export const MARKET_RANKER_VERSIONS: Readonly<
 	Record<string, MarketRankerConfig>
@@ -66,6 +68,29 @@ export const MARKET_RANKER_VERSIONS: Readonly<
 	"market-ranker/v1.2": MARKET_RANKER_CONFIG,
 	/** task.1791071235: the v1.2 ranking; its market types exclude spreads (`MARKET_RANKER_MARKET_TYPES`). */
 	[MARKET_RANKER_V1_3]: MARKET_RANKER_CONFIG,
+	/** task.1791071266: Pass #2/#5 pairing-rate priors, non-penalizing tight-spread curve, 120m elapsed cutoff, and moneyline/spreads/totals market types. */
+	[MARKET_RANKER_V1_4]: Object.freeze({
+		...MARKET_RANKER_CONFIG,
+		leaguePriorCents: Object.freeze({
+			"nba:moneyline": 5.0,
+			"nba:spreads": 2.8,
+			"nba:totals": 0.4,
+			"soccer:moneyline": -0.25,
+			"soccer:totals": -3.2,
+			"soccer:spreads": -5.0,
+		}),
+		spreadCurveKnots: Object.freeze([
+			Object.freeze([1, 1.5] as const),
+			Object.freeze([2, 1.5] as const),
+			Object.freeze([3, 1.25] as const),
+			Object.freeze([4, 1.0] as const),
+			Object.freeze([5, 0.75] as const),
+			Object.freeze([6, 0.5] as const),
+			Object.freeze([7, 0.25] as const),
+			Object.freeze([8, 0] as const),
+		]),
+		maxElapsedMinutesForAdmission: 120,
+	}),
 });
 
 /**
@@ -77,6 +102,7 @@ export const MARKET_RANKER_MARKET_TYPES: Readonly<
 	Record<string, readonly string[]>
 > = Object.freeze({
 	[MARKET_RANKER_V1_3]: Object.freeze(["moneyline", "totals"]),
+	[MARKET_RANKER_V1_4]: Object.freeze(["moneyline", "spreads", "totals"]),
 });
 
 /** The version an account without `market.version` runs. Frozen; a test pins it. */

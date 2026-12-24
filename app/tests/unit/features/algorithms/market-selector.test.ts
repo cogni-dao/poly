@@ -18,8 +18,10 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { hashCanonical } from "@/features/algorithms/contract";
 import {
+	type MarketRankInput,
 	type MarketRankRequest,
 	rankMarkets,
+	scoreMarket,
 } from "@/features/algorithms/market-maker";
 import { MARKET_MAKER_PLANNER_DIGEST } from "@/features/algorithms/market-maker/runtime/planner-digest";
 import {
@@ -196,6 +198,20 @@ const VERSION_PINS: Readonly<
 			"b2c47885579f4ebdf667b9b076ffe02303a59c55ed50d3f4ab75b90e92c4f891",
 		],
 	},
+	// task.1791071266: v1.4 updates leaguePriorCents, spreadCurveKnots,
+	// maxElapsedMinutesForAdmission (120m), and marketTypes (moneyline, spreads, totals).
+	"market-ranker/v1.4": {
+		config:
+			"sha256:ca3838d5770f509542d579b487ddf945338312ce54006177084ee78b7aa76c36",
+		selection: [
+			"43085037da23788b3985a22c6fd8518f35ef2b6478240a0d1b805c09e0000f6f",
+			"6fb52d593a96879e55e4b019a1b3765a3ba2fa9a71a96f47a5f9f514f3f220ab",
+			"739586c30e43247ad305aba33b6f9db094a00b00abee87bdf24a55cce9913888",
+			"53978914cf61f3d34a34b69b429a0866470de68d38d41712109c6babd0e4247a",
+			"2d6752ee2e8db8fb0b33451e9f88629ad95831612994085de5f1ca9f30b447c7",
+			"86947d3dbac30912209e88520e3e56f94244883755c59de85fa51679f99f7e72",
+		],
+	},
 };
 
 /**
@@ -209,6 +225,7 @@ const MARKET_TYPE_PINS: Readonly<
 	"market-ranker/v1.1": undefined,
 	"market-ranker/v1.2": undefined,
 	"market-ranker/v1.3": ["moneyline", "totals"],
+	"market-ranker/v1.4": ["moneyline", "spreads", "totals"],
 };
 
 const snapshotRequests = snapshots.flatMap(([, snapshot]) =>
@@ -331,5 +348,176 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 			);
 		});
 		expect(moved).toBe(true);
+	});
+
+	it("v1.4 keeps moneyline, spreads, and totals and drops exact-score and sub-period totals (task.1791071266)", () => {
+		const v14 = resolveMarketRankerVersion("market-ranker/v1.4");
+		if (!v14) throw new Error("v1.4 must resolve");
+		expect(MARKET_RANKER_MARKET_TYPES["market-ranker/v1.4"]).toEqual([
+			"moneyline",
+			"spreads",
+			"totals",
+		]);
+		const rows = [
+			{ sportsMarketType: "moneyline" },
+			{ sportsMarketType: "Spreads" },
+			{ sportsMarketType: "TOTALS" },
+			{ sportsMarketType: "soccer_exact_score" },
+			{ sportsMarketType: "first_half_totals" },
+			{ sportsMarketType: "q3_totals" },
+			{ sportsMarketType: null },
+		];
+		expect(filterMarketTypes(v14, rows).map((r) => r.sportsMarketType)).toEqual(
+			["moneyline", "Spreads", "TOTALS"],
+		);
+	});
+
+	it("v1.4 does not penalize tight 1c (scale=100) or 0.1c (scale=1000) spreads vs 4c (task.1791071266)", () => {
+		const v12 = resolveMarketRankerVersion("market-ranker/v1.2");
+		const v14 = resolveMarketRankerVersion("market-ranker/v1.4");
+		if (!v12 || !v14) throw new Error("versions must resolve");
+		const nowMs = Date.parse("2026-12-24T20:00:00Z");
+		const base: MarketRankInput = {
+			conditionId: `0x${"1".padStart(64, "0")}`,
+			eventSlug: "nba-bos-lal-2026-12-24",
+			sport: "nba",
+			marketType: "moneyline",
+			negRisk: false,
+			volumeUsd: 50_000,
+			liquidityUsd: 25_000,
+			bestBid: 0.495,
+			bestAsk: 0.505, // 1c spread, mid 0.50 (scale=100)
+			startedAtMs: nowMs,
+		};
+		const subCent: MarketRankInput = {
+			...base,
+			conditionId: `0x${"2".padStart(64, "0")}`,
+			bestBid: 0.499,
+			bestAsk: 0.5, // 0.1c spread (scale=1000)
+		};
+		const fourCent: MarketRankInput = {
+			...base,
+			conditionId: `0x${"3".padStart(64, "0")}`,
+			bestBid: 0.48,
+			bestAsk: 0.52, // 4c spread, mid 0.50
+		};
+		const v14One = scoreMarket(base, nowMs, v14.config);
+		const v14Sub = scoreMarket(subCent, nowMs, v14.config);
+		const v14Four = scoreMarket(fourCent, nowMs, v14.config);
+		expect(v14One.spreadCents).toBe(1);
+		expect(v14Sub.spreadCents).toBe(0.1);
+		expect(v14Four.spreadCents).toBe(4);
+		expect(v14One.score).toBeGreaterThanOrEqual(v14Four.score);
+		expect(v14One.score - v14Four.score).toBeCloseTo(0.5, 6);
+		expect(v14Sub.score).toBeGreaterThanOrEqual(v14Four.score);
+		expect(v14Sub.score - v14Four.score).toBeCloseTo(0.5, 5);
+
+		const v12One = scoreMarket(base, nowMs, v12.config);
+		const v12Four = scoreMarket(fourCent, nowMs, v12.config);
+		expect(v12One.score - v12Four.score).toBeCloseTo(-4.75, 6);
+	});
+
+	it("v1.4 admits 90m elapsed games refused by v1.2 (task.1791071266)", () => {
+		const v12 = resolveMarketRankerVersion("market-ranker/v1.2");
+		const v14 = resolveMarketRankerVersion("market-ranker/v1.4");
+		if (!v12 || !v14) throw new Error("versions must resolve");
+		const nowMs = Date.parse("2026-12-24T20:00:00Z");
+		const elapsed90m: MarketRankInput = {
+			conditionId: `0x${"a".padStart(64, "0")}`,
+			eventSlug: "nba-bos-lal-2026-12-24",
+			sport: "nba",
+			marketType: "moneyline",
+			negRisk: false,
+			volumeUsd: 50_000,
+			liquidityUsd: 25_000,
+			bestBid: 0.48,
+			bestAsk: 0.52,
+			startedAtMs: nowMs - 90 * 60_000,
+		};
+		const req: MarketRankRequest = {
+			markets: [
+				elapsed90m,
+				{
+					...elapsed90m,
+					conditionId: `0x${"b".padStart(64, "0")}`,
+					startedAtMs: nowMs - 121 * 60_000,
+				},
+			],
+			nowMs,
+			liveSlots: 5,
+			paperSlots: 0,
+			held: [],
+		};
+		expect(rankMarketsAtVersion(v12, req).admit).toEqual([]);
+		expect(rankMarketsAtVersion(v14, req).admit).toEqual([
+			elapsed90m.conditionId,
+		]);
+	});
+
+	it("v1.4 orders leaguePriorCents monotonically within maxPriorScoreAbs and leaves absent pin and planner digest unchanged (task.1791071266)", () => {
+		const v14 = resolveMarketRankerVersion("market-ranker/v1.4");
+		if (!v14) throw new Error("v1.4 must resolve");
+		const orderedKeys = [
+			"nba:moneyline",
+			"nba:spreads",
+			"nba:totals",
+			"soccer:moneyline",
+			"soccer:totals",
+			"soccer:spreads",
+		] as const;
+		const priors = orderedKeys.map((key) => {
+			const value = v14.config.leaguePriorCents[key];
+			if (value === undefined) throw new Error(`missing prior ${key}`);
+			expect(Math.abs(value * v14.config.priorWeight)).toBeLessThanOrEqual(
+				v14.config.maxPriorScoreAbs,
+			);
+			return value;
+		});
+		for (let i = 1; i < priors.length; i++) {
+			expect(priors[i - 1]).toBeGreaterThan(priors[i] as number);
+		}
+
+		const nowMs = Date.parse("2026-12-24T20:00:00Z");
+		const shared = {
+			negRisk: false,
+			volumeUsd: 50_000,
+			liquidityUsd: 25_000,
+			bestBid: 0.48,
+			bestAsk: 0.52,
+			startedAtMs: nowMs,
+		};
+		const nbaMl: MarketRankInput = {
+			...shared,
+			conditionId: `0x${"c".padStart(64, "0")}`,
+			eventSlug: "nba-bos-lal-2026-12-24",
+			sport: "nba",
+			marketType: "moneyline",
+		};
+		const soccerSpreads: MarketRankInput = {
+			...shared,
+			conditionId: `0x${"d".padStart(64, "0")}`,
+			eventSlug: "epl-ars-che-2026-12-24",
+			sport: "soccer",
+			marketType: "spreads",
+		};
+		const ranked = rankMarketsAtVersion(v14, {
+			markets: [soccerSpreads, nbaMl],
+			nowMs,
+			liveSlots: 2,
+			paperSlots: 0,
+			held: [],
+		}).ranked;
+		expect(ranked.map((m) => m.conditionId)).toEqual([
+			nbaMl.conditionId,
+			soccerSpreads.conditionId,
+		]);
+		expect((ranked[0]?.score ?? 0) - (ranked[1]?.score ?? 0)).toBeCloseTo(
+			1.5,
+			6,
+		);
+		expect(MARKET_RANKER_ABSENT_VERSION).toBe("market-ranker/v1.2");
+		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
+			logicalTreeHash([PLANNER_DIR, RANKER_RULES_DIR]),
+		);
 	});
 });
