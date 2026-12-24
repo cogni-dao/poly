@@ -38,6 +38,21 @@ export interface EnvValidationMeta {
   invalid: string[];
 }
 
+/**
+ * Resolve `POLY_RESEARCH_PREWARM_ENABLED` from the raw optional env value and
+ * `DEPLOY_ENVIRONMENT`. Explicit `"true"` / `"false"` overrides win on every
+ * lane; when unset, prewarm defaults ON only on `production` so non-production
+ * lanes (`preview`, `candidate-a`, unspecified) do not burn shared-VM DB headroom.
+ */
+export function resolveResearchPrewarmEnabled(
+  rawFlag: "true" | "false" | undefined,
+  deployEnvironment: string | undefined,
+): boolean {
+  if (rawFlag === "true") return true;
+  if (rawFlag === "false") return false;
+  return deployEnvironment === "production";
+}
+
 export class EnvValidationError extends Error {
   readonly meta: EnvValidationMeta;
 
@@ -420,15 +435,21 @@ export const serverSchema = z.object({
     .transform((v) => v === "true"),
 
   // Research prewarm (fix/research-route-caching; extended by
-  // fix/comparison-per-wallet-cache): one-shot boot warm of the SWR-cached
-  // snapshot/benchmark/target-overlap aggregates PLUS a recurring 4min tick
-  // that keeps the two fixed comparison targets (RN1, swisstony) warm at the
-  // board-default 1W interval, so no page load pays the 5-8s cold per-wallet
-  // aggregate. Default ON; runs on the job leader only (jobs seam, task.5016).
-  POLY_RESEARCH_PREWARM_ENABLED: z
-    .enum(["true", "false"])
-    .default("true")
-    .transform((v) => v === "true"),
+  // fix/comparison-per-wallet-cache; task.1791071276): one-shot boot warm of
+  // the SWR-cached snapshot/benchmark/target-overlap aggregates PLUS a
+  // recurring 4min tick that keeps the two fixed comparison targets (RN1,
+  // swisstony) warm at the board-default 1W interval, so no page load pays the
+  // 5-8s cold per-wallet aggregate.
+  // Default: ON only when `DEPLOY_ENVIRONMENT === "production"`; OFF on
+  // `preview`, `candidate-a`, and unspecified non-prod lanes to avoid burning
+  // shared-VM DB headroom. Set `"true"` / `"false"` explicitly to override on
+  // any lane (empty string treated as unset). Resolved in `serverEnv()` via
+  // `resolveResearchPrewarmEnabled` so `serverSchema` stays a `ZodObject`
+  // (preserving `.shape` and `.pick`). Runs on the job leader only (task.5016).
+  POLY_RESEARCH_PREWARM_ENABLED: z.preprocess(
+    emptyToUndefined,
+    z.enum(["true", "false"]).optional(),
+  ),
   // task.research-rollup-read-models — one-shot boot walker that drains
   // historical fills into `poly_trader_fill_rollups_daily`. Cheap no-op once
   // caught up (the observation tick keeps rollups fresh); the gate is an
@@ -500,7 +521,11 @@ export const serverSchema = z.object({
   POSTHOG_PROJECT_ID: optionalString,
 });
 
-type ServerEnv = z.infer<typeof serverSchema> & {
+type ServerEnv = Omit<
+  z.infer<typeof serverSchema>,
+  "POLY_RESEARCH_PREWARM_ENABLED"
+> & {
+  POLY_RESEARCH_PREWARM_ENABLED: boolean;
   /** Validated repo root path (resolved from COGNI_REPO_PATH) */
   COGNI_REPO_ROOT: string | undefined;
   isDev: boolean;
@@ -579,8 +604,14 @@ export function serverEnv(): ServerEnv {
         }
       }
 
+      const POLY_RESEARCH_PREWARM_ENABLED = resolveResearchPrewarmEnabled(
+        parsed.POLY_RESEARCH_PREWARM_ENABLED,
+        parsed.DEPLOY_ENVIRONMENT,
+      );
+
       ENV = {
         ...parsed,
+        POLY_RESEARCH_PREWARM_ENABLED,
         COGNI_REPO_ROOT,
         isDev,
         isTest,
