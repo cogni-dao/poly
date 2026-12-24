@@ -153,6 +153,24 @@ describe("parseCliArgs", () => {
 		expect(() =>
 			parseCliArgs(["--origin", "https://user:pass@poly.test"], {}),
 		).toThrow(/credentials/);
+		expect(() =>
+			parseCliArgs(["--origin", "http://poly.cognidao.org"], {}),
+		).toThrow(/non-loopback/);
+		expect(() =>
+			parseCliArgs(["--origin", "https://poly.cognidao.org?token=x"], {}),
+		).toThrow(/query or fragment/);
+		expect(() =>
+			parseCliArgs(["--origin", "https://poly.cognidao.org#frag"], {}),
+		).toThrow(/query or fragment/);
+		expect(parseCliArgs(["--origin", "http://localhost:3000"], {}).origin).toBe(
+			"http://localhost:3000",
+		);
+		expect(parseCliArgs(["--origin", "http://127.0.0.1:3000"], {}).origin).toBe(
+			"http://127.0.0.1:3000",
+		);
+		expect(parseCliArgs(["--origin", "http://[::1]:3000"], {}).origin).toBe(
+			"http://[::1]:3000",
+		);
 	});
 });
 
@@ -768,5 +786,127 @@ describe("backtest-lineage-read fail-closed duplicate & conflict guards", () => 
 			`invalid_manifest_sha256:${ID_1}`,
 			`invalid_parent_trial_id:${ID_2}`,
 		]);
+	});
+
+	it("handles PR #817 status.developmentReadings array (single, multi, malformed, absent) and always prints feedback summary", () => {
+		const mapped = mapApiRunsToTrialRecords({
+			history: [
+				{
+					runId: ID_1,
+					status: "done",
+					startedAt: "2026-12-24T08:00:00Z",
+					manifestSha256: SHA_1,
+				},
+				{
+					runId: ID_2,
+					status: "done",
+					startedAt: "2026-12-24T08:05:00Z",
+					manifestSha256: SHA_2,
+				},
+				{
+					runId: ID_3,
+					status: "done",
+					startedAt: "2026-12-24T08:10:00Z",
+					manifestSha256: SHA_3,
+				},
+				{
+					runId: ID_LEGACY,
+					status: "done",
+					startedAt: "2026-12-24T08:15:00Z",
+					manifestSha256: SHA_1,
+				},
+			],
+			statusesByRunId: new Map([
+				[
+					ID_1,
+					{
+						runId: ID_1,
+						status: "done",
+						developmentReadings: [
+							{
+								spec: "R,pairSum=0.98",
+								hash: "h1",
+								reading: devReading({ relativeDelta: 3 }),
+							},
+						],
+					},
+				],
+				[
+					ID_2,
+					{
+						runId: ID_2,
+						status: "done",
+						developmentReadings: [
+							{ spec: "arm-a", hash: "h1", reading: devReading() },
+							{ spec: "arm-b", hash: "h2", reading: devReading() },
+						],
+					},
+				],
+				[
+					ID_3,
+					{
+						runId: ID_3,
+						status: "done",
+						developmentReadings: [{ spec: "", hash: "h1", reading: {} }],
+					},
+				],
+				[
+					ID_LEGACY,
+					{
+						runId: ID_LEGACY,
+						status: "done",
+					},
+				],
+			]),
+		});
+
+		const byId = new Map(mapped.records.map((r) => [r.runId, r]));
+		expect(byId.get(ID_1)?.developmentReading?.relativeDelta).toBe(3);
+		expect(byId.get(ID_2)?.developmentReading).toBeNull();
+		expect(byId.get(ID_3)?.developmentReading).toBeNull();
+		expect(byId.get(ID_LEGACY)?.developmentReading).toBeNull();
+		expect(mapped.warnings).toEqual([
+			`invalid_development_readings:${ID_3}`,
+			`multiple_development_readings:${ID_2}`,
+		]);
+
+		// Malformed non-array status.developmentReadings also fails closed with warning
+		const nonArray = mapApiRunsToTrialRecords({
+			history: [
+				{
+					runId: ID_1,
+					status: "done",
+					startedAt: "2026-12-24T08:00:00Z",
+					manifestSha256: SHA_1,
+				},
+			],
+			statusesByRunId: new Map([
+				[
+					ID_1,
+					{
+						runId: ID_1,
+						status: "done",
+						developmentReadings: "not-an-array",
+					},
+				],
+			]),
+		});
+		expect(nonArray.records[0]?.developmentReading).toBeNull();
+		expect(nonArray.warnings).toEqual([`invalid_development_readings:${ID_1}`]);
+
+		// formatHumanReport always prints feedback.result.summary even when referenceBaselineMismatch=false
+		const human = formatHumanReport(
+			buildBacktestLineageReport({
+				source: "fixture",
+				origin: null,
+				mapped,
+				opts: parseCliArgs(
+					["--input", "mem.json", "--parent", ID_1, "--child", ID_2],
+					{},
+				),
+			}),
+		);
+		expect(human).toContain("referenceBaselineMismatch=false");
+		expect(human).toContain("Incomplete comparison");
 	});
 });

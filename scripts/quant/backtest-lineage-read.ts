@@ -97,6 +97,7 @@ interface ApiStatusResponse {
 	readonly summary?: ApiSummary | null;
 	readonly manifest?: ApiManifest | null;
 	readonly developmentReading?: unknown;
+	readonly developmentReadings?: unknown;
 }
 
 export interface CliOptions {
@@ -365,6 +366,9 @@ function parseApiHistoryItem(raw: unknown, index: number): ApiHistoryItem {
 		...("developmentReading" in raw
 			? { developmentReading: raw.developmentReading }
 			: {}),
+		...("developmentReadings" in raw
+			? { developmentReadings: raw.developmentReadings }
+			: {}),
 	};
 }
 
@@ -402,6 +406,9 @@ function parseApiStatusResponse(raw: unknown): ApiStatusResponse {
 		...(manifest !== undefined ? { manifest } : {}),
 		...("developmentReading" in raw
 			? { developmentReading: raw.developmentReading }
+			: {}),
+		...("developmentReadings" in raw
+			? { developmentReadings: raw.developmentReadings }
 			: {}),
 	};
 }
@@ -442,6 +449,8 @@ function parsePositiveIntFlag(raw: string, flag: string): number {
 	return value;
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
 function normalizeOrigin(raw: string): string {
 	let parsed: URL;
 	try {
@@ -452,8 +461,16 @@ function normalizeOrigin(raw: string): string {
 	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
 		throw new Error(`Origin must use http or https, got "${parsed.protocol}"`);
 	}
+	if (parsed.protocol === "http:" && !LOOPBACK_HOSTS.has(parsed.hostname)) {
+		throw new Error(
+			`Refusing plaintext http:// origin for non-loopback host "${parsed.hostname}"; use https://`,
+		);
+	}
 	if (parsed.username || parsed.password) {
 		throw new Error("Origin URL must not contain embedded credentials");
+	}
+	if (parsed.search || parsed.hash) {
+		throw new Error("Origin URL must not contain query or fragment components");
 	}
 	return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, "")}`;
 }
@@ -666,6 +683,45 @@ function parseOptionalDevelopmentReading(
 	return parsed.data;
 }
 
+/**
+ * Resolve PR #817 `status.developmentReadings?: Array<{ spec, hash, reading }>`.
+ * Accepts a single valid entry; fails closed to `null` with an explicit warning when
+ * multiple entries exist (`multiple_development_readings`) or the shape is malformed
+ * (`invalid_development_readings`).
+ */
+function resolveStatusDevelopmentReadings(
+	raw: unknown,
+	warnings: string[],
+	runId: string,
+): TrialRecord["developmentReading"] {
+	if (!Array.isArray(raw)) {
+		warnings.push(`invalid_development_readings:${runId}`);
+		return null;
+	}
+	if (raw.length === 0) return null;
+	if (raw.length > 1) {
+		warnings.push(`multiple_development_readings:${runId}`);
+		return null;
+	}
+	const entry = raw[0];
+	if (
+		!isPlainObject(entry) ||
+		typeof entry.spec !== "string" ||
+		entry.spec.trim().length === 0 ||
+		typeof entry.hash !== "string" ||
+		entry.hash.trim().length === 0
+	) {
+		warnings.push(`invalid_development_readings:${runId}`);
+		return null;
+	}
+	const parsed = DevelopmentReadingResultSchema.safeParse(entry.reading);
+	if (!parsed.success) {
+		warnings.push(`invalid_development_readings:${runId}`);
+		return null;
+	}
+	return parsed.data;
+}
+
 export interface MapApiRunsInput {
 	readonly history: readonly ApiHistoryItem[];
 	readonly statusesByRunId: ReadonlyMap<string, ApiStatusResponse>;
@@ -796,16 +852,35 @@ export function mapApiRunsToTrialRecords(
 		const faults = Array.isArray(summary?.parity?.faults)
 			? summary.parity.faults.length
 			: null;
-		const rawReading = input.readingsByRunId?.has(runId)
-			? input.readingsByRunId.get(runId)
-			: status && "developmentReading" in status
-				? status.developmentReading
-				: history?.developmentReading;
-		const developmentReading = parseOptionalDevelopmentReading(
-			rawReading,
-			warnings,
-			runId,
-		);
+		let developmentReading: TrialRecord["developmentReading"];
+		if (input.readingsByRunId?.has(runId)) {
+			developmentReading = parseOptionalDevelopmentReading(
+				input.readingsByRunId.get(runId),
+				warnings,
+				runId,
+			);
+		} else if (
+			status &&
+			"developmentReadings" in status &&
+			status.developmentReadings !== undefined &&
+			status.developmentReadings !== null
+		) {
+			developmentReading = resolveStatusDevelopmentReadings(
+				status.developmentReadings,
+				warnings,
+				runId,
+			);
+		} else {
+			const rawReading =
+				status && "developmentReading" in status
+					? status.developmentReading
+					: history?.developmentReading;
+			developmentReading = parseOptionalDevelopmentReading(
+				rawReading,
+				warnings,
+				runId,
+			);
+		}
 
 		const parsedRecord = TrialRecordSchema.safeParse({
 			runId,
@@ -1125,9 +1200,7 @@ export function formatHumanReport(report: BacktestLineageReport): string {
 			lines.push(
 				`Feedback(${f.parentRunId} -> ${f.childRunId}): outcome=${f.outcome} relativeDeltaVsParent=${String(f.relativeDeltaVsParent)} childAbsoluteNet=${String(f.childAbsoluteNet)} referenceBaselineMismatch=${String(f.referenceBaselineMismatch)}`,
 			);
-			if (f.referenceBaselineMismatch) {
-				lines.push(`  ${f.summary}`);
-			}
+			lines.push(`  ${f.summary}`);
 		}
 	}
 	if (report.skippedRuns.length > 0) {
