@@ -73,6 +73,8 @@ export interface BookTop {
   readonly conditionId: string;
   readonly bestBid: number;
   readonly bestBidSize: number;
+  /** Sum of resting bid sizes where `price >= bestBid - 0.02 - 1e-9` (shadow telemetry). */
+  readonly bidDepthWithin2c?: number;
   readonly bestAsk: number;
   readonly bestAskSize: number;
   /** Venue tick from the snapshot or a later `tick_size_change`; `null` when the stream never stated it (read token metadata instead). */

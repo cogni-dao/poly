@@ -73,6 +73,7 @@ export function bookUpdateFromRead(read: BookTopRead): MarketMakerBookUpdate {
 			},
 			unavailableReason: null,
 			tickSize: top.tickSize,
+			bidDepthWithin2c: top.bidDepthWithin2c ?? null,
 			observedAtMs: top.receivedAtWallMs,
 			sourceTsMs: top.sourceTimestampMs,
 		};
@@ -82,6 +83,7 @@ export function bookUpdateFromRead(read: BookTopRead): MarketMakerBookUpdate {
 		book: null,
 		unavailableReason: read.reason,
 		tickSize: null,
+		bidDepthWithin2c: null,
 		observedAtMs: read.receivedAtWallMs,
 		sourceTsMs: read.sourceTimestampMs,
 	};
