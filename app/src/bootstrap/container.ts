@@ -2939,6 +2939,7 @@ function createContainer(): Container {
 								adoptRestingOrders,
 							) => {
 								const readTrades = executor.getOrderFillsFromTrades;
+								const cancelOrders = executor.cancelOrdersWithOutcome;
 									return asCaller(
 										"market-maker-quote-job",
 										quoteJob.startMarketMakerQuoteJob,
@@ -2974,6 +2975,9 @@ function createContainer(): Container {
 										},
 										cancelOrder: (orderId) =>
 											executor.cancelOrderWithOutcome(orderId),
+										...(cancelOrders
+											? { cancelOrders: (orderIds) => cancelOrders(orderIds) }
+											: {}),
 										getOrder: (orderId) => executor.getOrder(orderId),
 										...(readTrades
 											? {

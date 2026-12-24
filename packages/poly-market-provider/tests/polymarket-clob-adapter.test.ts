@@ -653,6 +653,7 @@ describe("PolymarketClobAdapter", () => {
 			createAndPostOrder?: ReturnType<typeof vi.fn>;
 			createAndPostMarketOrder?: ReturnType<typeof vi.fn>;
 			cancelOrder?: ReturnType<typeof vi.fn>;
+			cancelOrders?: ReturnType<typeof vi.fn>;
 			getOrder?: ReturnType<typeof vi.fn>;
 			getTrades?: ReturnType<typeof vi.fn>;
 			getTradesPaginated?: ReturnType<typeof vi.fn>;
@@ -2293,6 +2294,7 @@ describe("PolymarketClobAdapter — observability", () => {
 			createAndPostOrder?: ReturnType<typeof vi.fn>;
 			createAndPostMarketOrder?: ReturnType<typeof vi.fn>;
 			cancelOrder?: ReturnType<typeof vi.fn>;
+			cancelOrders?: ReturnType<typeof vi.fn>;
 			getOrder?: ReturnType<typeof vi.fn>;
 			getTickSize?: ReturnType<typeof vi.fn>;
 			getNegRisk?: ReturnType<typeof vi.fn>;
@@ -2301,6 +2303,7 @@ describe("PolymarketClobAdapter — observability", () => {
 			getOpenOrders?: ReturnType<typeof vi.fn>;
 		},
 		observability: { logger?: LoggerPort; metrics?: MetricsPort } = {},
+		v2OrderClient?: PolymarketV2OrderClient,
 	) {
 		stub.getTickSize ??= vi.fn().mockResolvedValue("0.01");
 		stub.getNegRisk ??= vi.fn().mockResolvedValue(false);
@@ -2330,6 +2333,8 @@ describe("PolymarketClobAdapter — observability", () => {
 		});
 		// @ts-expect-error — test injection
 		adapter.metrics = observability.metrics ?? noopMetrics;
+		// @ts-expect-error — test injection
+		adapter.v2OrderClient = v2OrderClient;
 		return adapter;
 	}
 
@@ -2607,6 +2612,241 @@ describe("PolymarketClobAdapter — observability", () => {
 				e.labels.result === "error",
 		);
 		expect(errCounter).toBeDefined();
+	});
+
+	it("cancelOrdersWithOutcome returns empty map for 0 ids without HTTP calls", async () => {
+		const legacyCancel = vi.fn();
+		const legacyCancelOrders = vi.fn();
+		const v2Cancel = vi.fn();
+		const v2CancelOrders = vi.fn();
+		const adapter = makeAdapter(
+			{ cancelOrder: legacyCancel, cancelOrders: legacyCancelOrders },
+			{},
+			{
+				cancelOrder: v2Cancel,
+				cancelOrders: v2CancelOrders,
+				placeLimitOrder: vi.fn(),
+				placeMarketOrder: vi.fn(),
+			},
+		);
+
+		const res = await adapter.cancelOrdersWithOutcome([]);
+		expect(res.size).toBe(0);
+		expect(v2Cancel).not.toHaveBeenCalled();
+		expect(v2CancelOrders).not.toHaveBeenCalled();
+		expect(legacyCancel).not.toHaveBeenCalled();
+		expect(legacyCancelOrders).not.toHaveBeenCalled();
+	});
+
+	it("cancelOrdersWithOutcome delegates 1 id (including deduped) to cancelOrderWithOutcome and preserves 404 not_found", async () => {
+		const v2Cancel = vi.fn().mockRejectedValue(
+			Object.assign(new Error("not found"), {
+				name: "RequestRejectedError",
+				status: 404,
+			}),
+		);
+		const v2CancelOrders = vi.fn();
+		const adapter = makeAdapter(
+			{ cancelOrder: vi.fn(), cancelOrders: vi.fn() },
+			{},
+			{
+				cancelOrder: v2Cancel,
+				cancelOrders: v2CancelOrders,
+				placeLimitOrder: vi.fn(),
+				placeMarketOrder: vi.fn(),
+			},
+		);
+
+		const res = await adapter.cancelOrdersWithOutcome(["0xSolo", "0xSolo"]);
+		expect([...res.entries()]).toEqual([["0xSolo", { status: "not_found" }]]);
+		expect(v2Cancel).toHaveBeenCalledTimes(1);
+		expect(v2Cancel).toHaveBeenCalledWith({ orderId: "0xSolo" });
+		expect(v2CancelOrders).not.toHaveBeenCalled();
+	});
+
+	it("cancelOrdersWithOutcome batches >=2 ids via v2OrderClient.cancelOrders, deduplicates preserving order/casing, and avoids batch_size metric label", async () => {
+		const { logger, calls } = makeRecordingLogger();
+		const metrics = createRecordingMetrics();
+		const v2CancelOrders = vi.fn().mockResolvedValue({
+			canceled: ["0xaa"],
+			notCanceled: { "0xbb": "already matched" },
+		});
+		const adapter = makeAdapter(
+			{ cancelOrders: vi.fn() },
+			{ logger, metrics },
+			{
+				cancelOrders: v2CancelOrders,
+				placeLimitOrder: vi.fn(),
+				placeMarketOrder: vi.fn(),
+			},
+		);
+
+		const res = await adapter.cancelOrdersWithOutcome([
+			"0xAa",
+			"0xBb",
+			"0xAa",
+			"0xCc",
+		]);
+		expect(v2CancelOrders).toHaveBeenCalledTimes(1);
+		expect(v2CancelOrders).toHaveBeenCalledWith({
+			orderIds: ["0xAa", "0xBb", "0xCc"],
+		});
+		expect([...res.entries()]).toEqual([
+			["0xAa", { status: "canceled" }],
+			["0xBb", { status: "not_canceled", reason: "already matched" }],
+			["0xCc", { status: "unconfirmed" }],
+		]);
+
+		const cancelLogs = calls.filter((c) => c.obj.event === "poly.clob.cancel");
+		expect(cancelLogs.filter((c) => c.obj.phase === "start")).toHaveLength(3);
+		expect(cancelLogs.filter((c) => c.obj.phase === "ok")).toHaveLength(2);
+		expect(
+			cancelLogs.filter((c) => c.obj.phase === "not_canceled"),
+		).toHaveLength(1);
+		expect(cancelLogs.every((c) => c.obj.batch_size === 3)).toBe(true);
+		const cancelMetrics = metrics.emissions.filter(
+			(e) =>
+				e.name === POLY_CLOB_METRICS.cancelTotal ||
+				e.name === POLY_CLOB_METRICS.cancelDurationMs,
+		);
+		expect(cancelMetrics.length).toBeGreaterThan(0);
+		expect(cancelMetrics.every((e) => !("batch_size" in e.labels))).toBe(true);
+	});
+
+	it("cancelOrdersWithOutcome uses legacy client.cancelOrders when v2OrderClient is absent", async () => {
+		const legacyCancelOrders = vi.fn().mockResolvedValue({
+			canceled: ["0x1", "0x2"],
+			not_canceled: {},
+		});
+		const adapter = makeAdapter({ cancelOrders: legacyCancelOrders });
+
+		const res = await adapter.cancelOrdersWithOutcome(["0x1", "0x2"]);
+		expect(legacyCancelOrders).toHaveBeenCalledTimes(1);
+		expect(legacyCancelOrders).toHaveBeenCalledWith(["0x1", "0x2"]);
+		expect([...res.entries()]).toEqual([
+			["0x1", { status: "canceled" }],
+			["0x2", { status: "canceled" }],
+		]);
+	});
+
+	it("cancelOrdersWithOutcome falls back to single cancelOrder when v2OrderClient lacks cancelOrders, avoids double logging, and fails closed", async () => {
+		const { logger, calls } = makeRecordingLogger();
+		const v2CancelOk = vi.fn().mockResolvedValue({ canceled: ["0x1", "0x2"] });
+		const okAdapter = makeAdapter(
+			{ cancelOrders: vi.fn() },
+			{ logger },
+			{
+				cancelOrder: v2CancelOk,
+				placeLimitOrder: vi.fn(),
+				placeMarketOrder: vi.fn(),
+			},
+		);
+
+		const res = await okAdapter.cancelOrdersWithOutcome(["0x1", "0x2"]);
+		expect(v2CancelOk).toHaveBeenCalledTimes(2);
+		expect(res.get("0x1")).toEqual({ status: "canceled" });
+		expect(res.get("0x2")).toEqual({ status: "canceled" });
+		expect(
+			calls.filter(
+				(c) => c.obj.event === "poly.clob.cancel" && c.obj.phase === "start",
+			),
+		).toHaveLength(2);
+
+		const v2CancelFail = vi
+			.fn()
+			.mockResolvedValueOnce({ canceled: ["0x1"] })
+			.mockRejectedValueOnce(new Error("rate limited 429"));
+		const failAdapter = makeAdapter(
+			{},
+			{},
+			{
+				cancelOrder: v2CancelFail,
+				placeLimitOrder: vi.fn(),
+				placeMarketOrder: vi.fn(),
+			},
+		);
+		await expect(
+			failAdapter.cancelOrdersWithOutcome(["0x1", "0x2"]),
+		).rejects.toThrow(/rate limited 429/);
+	});
+
+	it("cancelOrdersWithOutcome fails closed on batch-level 404 (thrown and error object) and emits paired error logs", async () => {
+		const { logger, calls } = makeRecordingLogger();
+		const metrics = createRecordingMetrics();
+		const thrown404 = Object.assign(new Error("not found"), {
+			name: "RequestRejectedError",
+			status: 404,
+		});
+		const v2CancelOrders = vi.fn().mockRejectedValueOnce(thrown404);
+		const v2Adapter = makeAdapter(
+			{},
+			{ logger, metrics },
+			{
+				cancelOrders: v2CancelOrders,
+				placeLimitOrder: vi.fn(),
+				placeMarketOrder: vi.fn(),
+			},
+		);
+		await expect(
+			v2Adapter.cancelOrdersWithOutcome(["0x1", "0x2"]),
+		).rejects.toThrow(/not found/);
+		expect(
+			calls.filter(
+				(c) => c.obj.event === "poly.clob.cancel" && c.obj.phase === "error",
+			),
+		).toHaveLength(2);
+		expect(
+			metrics.emissions.filter(
+				(e) =>
+					e.kind === "counter" &&
+					e.name === POLY_CLOB_METRICS.cancelTotal &&
+					e.labels.result === "error" &&
+					!("batch_size" in e.labels),
+			),
+		).toHaveLength(2);
+
+		const { logger: logger2, calls: calls2 } = makeRecordingLogger();
+		const legacyCancelOrders = vi
+			.fn()
+			.mockResolvedValueOnce({ status: 404, error: "not found" });
+		const legacyAdapter = makeAdapter(
+			{ cancelOrders: legacyCancelOrders },
+			{ logger: logger2 },
+		);
+		await expect(
+			legacyAdapter.cancelOrdersWithOutcome(["0x1", "0x2"]),
+		).rejects.toThrow(/http_status=404.*not found/);
+		expect(
+			calls2.filter(
+				(c) => c.obj.event === "poly.clob.cancel" && c.obj.phase === "error",
+			),
+		).toHaveLength(2);
+	});
+
+	it("cancelOrdersWithOutcome chunks requests above 3000 IDs", async () => {
+		const ids = Array.from({ length: 3001 }, (_, idx) => `0x${idx}`);
+		const v2CancelOrders = vi
+			.fn()
+			.mockImplementation(async ({ orderIds }: { orderIds: string[] }) => ({
+				canceled: orderIds,
+			}));
+		const adapter = makeAdapter(
+			{},
+			{},
+			{
+				cancelOrders: v2CancelOrders,
+				placeLimitOrder: vi.fn(),
+				placeMarketOrder: vi.fn(),
+			},
+		);
+
+		const res = await adapter.cancelOrdersWithOutcome(ids);
+		expect(v2CancelOrders).toHaveBeenCalledTimes(2);
+		expect(v2CancelOrders.mock.calls[0]?.[0].orderIds).toHaveLength(3000);
+		expect(v2CancelOrders.mock.calls[1]?.[0].orderIds).toHaveLength(1);
+		expect(res.size).toBe(3001);
+		expect(res.get("0x0")).toEqual({ status: "canceled" });
+		expect(res.get("0x3000")).toEqual({ status: "canceled" });
 	});
 
 	it("getOrder emits get_order metrics with result=ok", async () => {

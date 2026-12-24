@@ -462,6 +462,7 @@ export interface PolymarketV2OrderClient {
 		request: Parameters<PolymarketV2OrderClient["placeMarketOrder"]>[0],
 	): Promise<PolymarketSignedOrder>;
 	cancelOrder?(request: { orderId: string }): Promise<unknown>;
+	cancelOrders?(request: { orderIds: string[] }): Promise<unknown>;
 	placeLimitOrder(request: {
 		assetId: string;
 		postOnly?: boolean;
@@ -1669,6 +1670,168 @@ export class PolymarketClobAdapter implements MarketProviderPort {
 			);
 			throw err;
 		}
+	}
+
+	/**
+	 * Cancel multiple orders via `DELETE /orders` (task.1791071295).
+	 * Deduplicates preserving input order; length 0 returns an empty map and
+	 * length 1 delegates to `cancelOrderWithOutcome` (preserving single-order
+	 * 404 -> `not_found`). Batch calls chunk at 3000 IDs (`@polymarket/client`
+	 * `CancelOrdersRequestSchema`) and fail closed on batch-level error objects
+	 * including HTTP 404.
+	 */
+	async cancelOrdersWithOutcome(
+		orderIds: readonly string[],
+	): Promise<ReadonlyMap<string, CancelOrderOutcome>> {
+		const MAX_CANCEL_ORDERS_BATCH = 3000;
+		const unique: string[] = [];
+		const seen = new Set<string>();
+		for (const id of orderIds) {
+			if (seen.has(id)) continue;
+			seen.add(id);
+			unique.push(id);
+		}
+		if (unique.length === 0) return new Map();
+		if (unique.length === 1) {
+			const id = unique[0] as string;
+			const outcome = await this.cancelOrderWithOutcome(id);
+			return new Map([[id, outcome]]);
+		}
+		if (
+			this.v2OrderClient &&
+			typeof this.v2OrderClient.cancelOrders !== "function"
+		) {
+			const settled = await Promise.allSettled(
+				unique.map((id) => this.cancelOrderWithOutcome(id)),
+			);
+			const firstRejected = settled.find(
+				(entry): entry is PromiseRejectedResult => entry.status === "rejected",
+			);
+			if (firstRejected) throw firstRejected.reason;
+			const outcomes = new Map<string, CancelOrderOutcome>();
+			for (let i = 0; i < unique.length; i += 1) {
+				const id = unique[i] as string;
+				const entry = settled[i] as PromiseFulfilledResult<CancelOrderOutcome>;
+				outcomes.set(id, entry.value);
+			}
+			return outcomes;
+		}
+
+		const outcomes = new Map<string, CancelOrderOutcome>();
+		for (
+			let offset = 0;
+			offset < unique.length;
+			offset += MAX_CANCEL_ORDERS_BATCH
+		) {
+			const chunk = unique.slice(offset, offset + MAX_CANCEL_ORDERS_BATCH);
+			const start = Date.now();
+			for (const id of chunk) {
+				this.log.info(
+					{
+						event: "poly.clob.cancel",
+						phase: "start",
+						order_id: id,
+						batch_size: chunk.length,
+					},
+					"cancelOrders: start",
+				);
+			}
+			try {
+				const response: unknown = this.v2OrderClient?.cancelOrders
+					? await this.v2OrderClient.cancelOrders({ orderIds: chunk })
+					: await withSuppressedClobSdkDiagnostics(() =>
+							this.client.cancelOrders(chunk),
+						);
+				if (
+					response &&
+					typeof response === "object" &&
+					!Array.isArray(response)
+				) {
+					const resObj = response as {
+						canceled?: unknown;
+						not_canceled?: unknown;
+						notCanceled?: unknown;
+						error?: unknown;
+						status?: unknown;
+					};
+					if (
+						!Array.isArray(resObj.canceled) &&
+						resObj.not_canceled === undefined &&
+						resObj.notCanceled === undefined &&
+						(resObj.error !== undefined || typeof resObj.status === "number")
+					) {
+						const text =
+							typeof resObj.error === "string"
+								? resObj.error
+								: resObj.error instanceof Error
+									? resObj.error.message
+									: resObj.error && typeof resObj.error === "object"
+										? JSON.stringify(resObj.error)
+										: String(resObj.error ?? "");
+						const httpStatus =
+							typeof resObj.status === "number" ? resObj.status : undefined;
+						// Fail closed on batch-level 404 and all other error objects.
+						throw Object.assign(
+							new Error(
+								`PolymarketClobAdapter.cancelOrders: CLOB batch cancel failed (http_status=${httpStatus ?? "unknown"})${text ? `: ${text}` : ""}`,
+							),
+							httpStatus !== undefined ? { status: httpStatus } : {},
+						);
+					}
+				}
+				const duration_ms = Date.now() - start;
+				for (const id of chunk) {
+					const outcome = cancelOutcomeFromResponse(response, id);
+					const result =
+						outcome.status === "not_canceled" ? "not_canceled" : "ok";
+					outcomes.set(id, outcome);
+					this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result });
+					this.metrics.observeDurationMs(
+						POLY_CLOB_METRICS.cancelDurationMs,
+						duration_ms,
+						{ result },
+					);
+					this.log.info(
+						{
+							event: "poly.clob.cancel",
+							phase: result,
+							duration_ms,
+							order_id: id,
+							batch_size: chunk.length,
+							venue_outcome: outcome.status,
+							...(outcome.status === "not_canceled"
+								? { not_canceled_reason: outcome.reason }
+								: {}),
+						},
+						`cancelOrders: ${outcome.status}`,
+					);
+				}
+			} catch (err) {
+				const duration_ms = Date.now() - start;
+				const error_code = classifyClientError(err).error_code;
+				for (const id of chunk) {
+					this.metrics.incr(POLY_CLOB_METRICS.cancelTotal, { result: "error" });
+					this.metrics.observeDurationMs(
+						POLY_CLOB_METRICS.cancelDurationMs,
+						duration_ms,
+						{ result: "error" },
+					);
+					this.log.error(
+						{
+							event: "poly.clob.cancel",
+							phase: "error",
+							duration_ms,
+							order_id: id,
+							batch_size: chunk.length,
+							error_code,
+						},
+						"cancelOrders: error",
+					);
+				}
+				throw err;
+			}
+		}
+		return outcomes;
 	}
 
 	async getOrder(orderId: string): Promise<GetOrderResult> {
