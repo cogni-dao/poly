@@ -3783,3 +3783,226 @@ describe("LEAN_NEUTRAL_AT_R: R + skewSharesPerTick 5 plans exactly as R", () => 
 		}
 	});
 });
+
+describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVersion v2 (task.1791071262)", () => {
+	const V2: MarketMakerConfig = {
+		observationSlots: 20,
+		lookaheadMs: 3_600_000,
+		firstEntryWindowMs: 30_000,
+		pairSum: 0.98,
+		levels: 1,
+		sizeShares: 5,
+		maxSpreadCents: 10,
+		inventoryCapShares: 5,
+		marketCapUsd: 60,
+		realizedLegCap: false,
+		engineVersion: "v2",
+		minFairPrice: 0.2,
+		maxFairPrice: 0.8,
+		maxUnhedgedCostUsd: 20,
+		maxHedgePairSum: 0.98,
+		hedgeCapBasis: "unmatched",
+	};
+
+	it("v0 honors explicit minFairPrice/maxFairPrice (extreme_odds) while absent leaves v0 unchanged", () => {
+		const lowBook = input({
+			tokens: [token(A, "Lakers", 0.14, 0.16), token(B, "Celtics", 0.84, 0.86)],
+		});
+		const highBook = input({
+			tokens: [token(A, "Lakers", 0.84, 0.86), token(B, "Celtics", 0.14, 0.16)],
+		});
+		const v0Base: MarketMakerConfig = {
+			...DEFAULT_MARKET_MAKER_CONFIG,
+			engineVersion: "v0",
+			realizedLegCap: true,
+		};
+		const v0Band: MarketMakerConfig = {
+			...v0Base,
+			minFairPrice: 0.2,
+			maxFairPrice: 0.8,
+		};
+		expect(plan(lowBook, v0Base).reason).toBe("quoted");
+		expect(plan(highBook, v0Base).reason).toBe("quoted");
+		expect(plan(lowBook, v0Band)).toMatchObject({
+			status: "no_action",
+			reason: "extreme_odds",
+			detail: "fair_outside_band",
+			quotes: [],
+		});
+		expect(plan(highBook, v0Band)).toMatchObject({
+			status: "no_action",
+			reason: "extreme_odds",
+			detail: "fair_outside_band",
+			quotes: [],
+		});
+		const midBook = input({
+			tokens: [token(A, "Lakers", 0.49, 0.51), token(B, "Celtics", 0.49, 0.51)],
+		});
+		expect(plan(midBook, v0Band)).toEqual(plan(midBook, v0Base));
+	});
+
+	it("v2 prices directly from legBidTicks without smoothed fair, latency offset, skew, or filled-leg pause", () => {
+		const snap = input({
+			tokens: [
+				{
+					...token(A, "Lakers", 0.49, 0.51),
+					bookHistory: [
+						{ bestBid: 0.4, bestAsk: 0.42, observedAtMs: NOW - 3_000 },
+						{ bestBid: 0.4, bestAsk: 0.42, observedAtMs: NOW - 2_000 },
+						{ bestBid: 0.6, bestAsk: 0.62, observedAtMs: NOW - 1_000 },
+					],
+				},
+				token(B, "Celtics", 0.49, 0.51),
+			],
+			account: {
+				holdings: [],
+				foreignExposure: [],
+				observedAtMs: NOW - 500,
+				lastFillAtByToken: { [A]: NOW - 1_000 },
+			},
+		});
+		const out = plan(snap, V2);
+		expect(out.status).toBe("ready");
+		expect(out.reason).toBe("quoted");
+		expect(out.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares])).toEqual([
+			[A, 0.49, 5],
+			[B, 0.49, 5],
+		]);
+		expect(out.takes).toEqual([]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: snap.tokens,
+					ownOrders: out.quotes.map((q, i) =>
+						order(`v2-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				V2,
+			),
+		).toEqual([]);
+	});
+
+	it("v2 enforces [0.20, 0.80] odds band, hard inventoryCapShares (no 2x inflation), and FIFO unmatched hedge cap", () => {
+		const outBand = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.14, 0.16),
+					token(B, "Celtics", 0.84, 0.86),
+				],
+			}),
+			V2,
+		);
+		expect(outBand).toMatchObject({
+			reason: "extreme_odds",
+			detail: "fair_outside_band",
+			quotes: [],
+		});
+
+		// Heavy A holds 5 matched @ 0.45 + 5 unmatched @ 0.55 (whole VWAP 0.50, newest unmatched lot 0.55).
+		// With maxHedgePairSum 0.98 and hedgeCapBasis "unmatched", light B caps at 0.98 - 0.55 = 0.43 (not 0.48),
+		// and heavy A is strictly withheld because unmatched (5) + size (5) > cap (5).
+		const capSnap = input({
+			tokens: [token(A, "Lakers", 0.49, 0.51), token(B, "Celtics", 0.49, 0.51)],
+			account: {
+				holdings: [
+					{
+						tokenId: A,
+						shares: 10,
+						costUsdc: 5,
+						lots: [
+							{ shares: 5, costUsdc: 2.25 },
+							{ shares: 5, costUsdc: 2.75 },
+						],
+					},
+					{ tokenId: B, shares: 5, costUsdc: 2.25 },
+				],
+				foreignExposure: [],
+				observedAtMs: NOW - 500,
+			},
+		});
+		const out = plan(capSnap, V2);
+		expect(out).toMatchObject({
+			status: "ready",
+			reason: "inventory_cap",
+			detail: "unmatched_shares",
+		});
+		expect(out.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares])).toEqual([
+			[B, 0.43, 5],
+		]);
+		expect(out.diagnostics.hedgeCapBound).toBe(true);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: capSnap.tokens,
+					ownOrders: out.quotes.map((q, i) =>
+						order(`v2-hedge-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				V2,
+			),
+		).toEqual([]);
+	});
+
+	it("v2 enforces maxUnhedgedCostUsd and hedging-exempt 2x marketCapUsd ceiling", () => {
+		// Flat market with maxUnhedgedCostUsd = 2: 5 shares @ 0.49 = $2.45 > $2.00 refuses max_unhedged_cost.
+		const unhedgedRefusal = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.49, 0.51),
+				],
+			}),
+			{ ...V2, maxUnhedgedCostUsd: 2 },
+		);
+		expect(unhedgedRefusal).toMatchObject({
+			status: "no_action",
+			reason: "market_cap",
+			detail: "max_unhedged_cost",
+		});
+
+		// Unmatched heavy A at $58 held cost against marketCapUsd=60 still quotes hedging light B under 2x cap.
+		const hedgeExempt = plan(
+			input({
+				tokens: [
+					token(A, "Lakers", 0.49, 0.51),
+					token(B, "Celtics", 0.49, 0.51),
+				],
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 2.5 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 500,
+				},
+			}),
+			{ ...V2, marketCapUsd: 4.5, maxHedgePairSum: undefined, hedgeCapBasis: undefined },
+		);
+		expect(hedgeExempt.quotes.map((q) => q.tokenId)).toEqual([B]);
+	});
+
+	it("v2 rejects every purged v1 bespoke knob in both planner validConfig and Zod schema", async () => {
+		const { MarketMakerConfigSchema } = await import(
+			"@/features/algorithms/market-maker/definition"
+		);
+		expect(MarketMakerConfigSchema.safeParse(V2).success).toBe(true);
+		const purgedCases: readonly Partial<MarketMakerConfig>[] = [
+			{ cancelP95Ms: 93 },
+			{ filledLegPauseMs: 30_000 },
+			{ requoteTicks: 2 },
+			{ minHalfSpreadCents: 1 },
+			{ velocityPauseCents: 3 },
+			{ skewSharesPerTick: 5 },
+			{ takerHedgeBandShares: 5 },
+		];
+		for (const extra of purgedCases) {
+			const bad = { ...V2, ...extra };
+			expect(MarketMakerConfigSchema.safeParse(bad).success).toBe(false);
+			expect(plan(input(), bad)).toMatchObject({
+				status: "blocked",
+				reason: "invalid_input",
+				detail: "config",
+			});
+		}
+		expect(plan(input(), V2)).toEqual(plan(input(), V2));
+	});
+});
