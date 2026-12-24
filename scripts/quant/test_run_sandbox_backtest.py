@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -151,6 +152,143 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
             status = json.loads((cur_run / "status.json").read_text())
             self.assertEqual(status["errorCode"], "invalid_request")
+
+    def test_candidate_patch_isolation_determinism_and_allowlist_refusal(self) -> None:
+        bash_bin = _find_bash()
+        if not _bash_has_mapfile(bash_bin):
+            self.skipTest(f"{bash_bin} lacks mapfile (bash >= 4 required)")
+
+        real_guard = Path(__file__).resolve().parent / "sandbox_patch_guard.py"
+        plan_rel = "app/src/features/algorithms/market-maker/planner/plan.ts"
+
+        def run_once(tmp: Path, run_id: str, patch_text: str) -> tuple[int, dict, dict | None, str]:
+            fake_repo = tmp / "repo"
+            if not (fake_repo / ".git").exists():
+                (fake_repo / "scripts" / "quant").mkdir(parents=True)
+                (fake_repo / "app" / "src" / "features" / "algorithms" / "market-maker" / "planner").mkdir(parents=True)
+                (fake_repo / "sidecars" / "paper-trader").mkdir(parents=True)
+                shutil.copy2(RUNNER, fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh")
+                shutil.copy2(real_guard, fake_repo / "scripts" / "quant" / "sandbox_patch_guard.py")
+                (fake_repo / "app" / "package.json").write_text('{"dependencies":{"zod":"^4.1.12"}}')
+                (fake_repo / "package.json").write_text('{"devDependencies":{"tsx":"^4.20.6"}}')
+                (fake_repo / plan_rel).write_text("export const VAL = 1;\n")
+                (fake_repo / "sidecars" / "paper-trader" / "replay_tape.py").write_text("# stub\n")
+                (fake_repo / "scripts" / "quant" / "planner-replay.ts").write_text("// stub\n")
+                subprocess.run(["git", "-C", str(fake_repo), "init", "-q"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "config", "user.email", "t@example.invalid"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "config", "user.name", "Test"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "commit", "-q", "-m", "init"], check=True)
+
+            root = tmp / "backtest"
+            cache = tmp / "cache"
+            cur_run = root / "runs" / run_id
+            cur_run.mkdir(parents=True)
+            req_file = cur_run / "request.json"
+            req_file.write_text(json.dumps({"runId": run_id, "skipParity": True}))
+            (cur_run / "candidate.patch").write_text(patch_text)
+
+            venv_bin = cache / "venv" / "bin"
+            venv_bin.mkdir(parents=True, exist_ok=True)
+            (cache / "venv" / ".deps-nautilus-1.231.0-v1").write_text("")
+            node_cache = cache / "node"
+            (node_cache / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+            (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
+
+            fake_py = venv_bin / "python"
+            fake_py.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"set -euo pipefail\n"
+                f"if [ \"${{1:-}}\" = \"-c\" ]; then echo 1.231.0; exit 0; fi\n"
+                f"if [ \"${{1:-}}\" = \"-I\" ]; then shift; fi\n"
+                f"script=\"$1\"; shift\n"
+                f"case \"$script\" in\n"
+                f"  *sandbox_patch_guard.py) exec '{sys.executable}' -I \"$script\" \"$@\" ;;\n"
+                f"  *sandbox_tape_sync.py) echo '{{\"roots\":[{{\"root\":\"preview/b1\",\"bootId\":\"b1\",\"path\":\"/t/b1\",\"manifestDigest\":\"d1\",\"objects\":1,\"bytes\":10,\"newest\":\"2026-12-24T00:00:00Z\"}}],\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10}}' ;;\n"
+                f"  *sandbox_backtest_cache.py)\n"
+                f"    cmd=\"$1\"\n"
+                f"    case \"$cmd\" in\n"
+                f"      parity-plan) echo '{{\"status\":\"skipped_requested\",\"bootsToRun\":[],\"cacheHits\":0,\"bootsChecked\":1}}' ;;\n"
+                f"      capture-evict) echo '{{\"cacheBytes\":10}}' ;;\n"
+                f"      capture-lookup) echo '{{\"hit\":true,\"bootId\":\"b1\",\"dir\":\"/c\",\"files\":[{{\"name\":\"e.jsonl.gz\",\"rawBytes\":10,\"gzBytes\":5}}]}}' ;;\n"
+                f"      replay-plan) echo '{{\"waves\":[[{{\"bootId\":\"b1\",\"src\":\"/c/e.jsonl.gz\",\"outName\":\"b1__e.jsonl\",\"rawBytes\":10}}]]}}' ;;\n"
+                f"      materialize-wave) echo '{{\"rawBytes\":10,\"files\":1}}' ;;\n"
+                f"      *) echo '{{}}' ;;\n"
+                f"    esac ;;\n"
+                f"  *) exit 0 ;;\n"
+                f"esac\n"
+            )
+            fake_py.chmod(0o755)
+
+            fake_tsx = node_cache / "node_modules" / ".bin" / "tsx"
+            fake_tsx.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "val=\"$(cat app/src/features/algorithms/market-maker/planner/plan.ts)\"\n"
+                "leaked=\"\"\n"
+                "for k in POLY_TAPE_S3_READ_SECRET POLY_TAPE_S3_READ_KEY_ID SANDBOX_EXECD_TOKEN GH_TOKEN AWS_SECRET_ACCESS_KEY; do\n"
+                "  if [ -n \"${!k:-}\" ]; then leaked=\"${leaked}${k},\"; fi\n"
+                "done\n"
+                "echo \"summary R: val=[${val}] leaked=[${leaked}]\"\n"
+            )
+            fake_tsx.chmod(0o755)
+
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "BACKTEST_ROOT": str(root),
+                "BACKTEST_CACHE_DIR": str(cache),
+                "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                "POLY_TAPE_S3_BUCKET": "bucket",
+                "POLY_TAPE_S3_READ_KEY_ID": "secret-key",
+                "POLY_TAPE_S3_READ_SECRET": "secret-val",
+                "SANDBOX_EXECD_TOKEN": "execd-tok",
+                "GH_TOKEN": "gh-tok",
+                "AWS_SECRET_ACCESS_KEY": "aws-tok",
+            }
+            res = subprocess.run([bash_bin, str(fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(req_file)], env=env, capture_output=True, text=True)
+            status = json.loads((cur_run / "status.json").read_text())
+            summary = json.loads((cur_run / "summary.json").read_text()) if (cur_run / "summary.json").exists() else None
+            planner_out = (cur_run / "planner-replay.txt").read_text() if (cur_run / "planner-replay.txt").exists() else ""
+            # Source repo stays completely clean and ephemeral work/ is removed.
+            self.assertEqual((fake_repo / plan_rel).read_text(), "export const VAL = 1;\n")
+            self.assertFalse((cur_run / "work").exists())
+            return res.returncode, status, summary, planner_out
+
+        valid_patch = (
+            f"diff --git a/{plan_rel} b/{plan_rel}\n"
+            f"--- a/{plan_rel}\n"
+            f"+++ b/{plan_rel}\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-export const VAL = 1;\n"
+            "+export const VAL = 2;\n"
+        )
+        bad_patch = (
+            "diff --git a/scripts/quant/planner-replay.ts b/scripts/quant/planner-replay.ts\n"
+            "--- a/scripts/quant/planner-replay.ts\n"
+            "+++ b/scripts/quant/planner-replay.ts\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-1\n"
+            "+2\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            # 1. Disallowed path fails pre-run with patch_outside_allowlist.
+            rc_bad, st_bad, sum_bad, _ = run_once(tmp, "33333333-4444-4555-8666-777777777777", bad_patch)
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(st_bad["errorCode"], "patch_outside_allowlist")
+            self.assertIsNone(sum_bad)
+
+            # 2. Two identical runs with valid patch emit byte-identical output and zero leaked secrets.
+            rc1, st1, sum1, out1 = run_once(tmp, "44444444-5555-4666-8777-888888888888", valid_patch)
+            rc2, st2, sum2, out2 = run_once(tmp, "55555555-6666-4777-8888-999999999999", valid_patch)
+            self.assertEqual(rc1, 0, msg=st1)
+            self.assertEqual(rc2, 0, msg=st2)
+            assert sum1 is not None and sum2 is not None
+            self.assertEqual(out1, out2)
+            self.assertIn("VAL = 2;", out1)
+            self.assertIn("leaked=[]", out1)
+            self.assertEqual(sum1["patchSha256"], sum2["patchSha256"])
+            self.assertEqual(sum1["patchedFiles"], [plan_rel])
 
 
 if __name__ == "__main__":

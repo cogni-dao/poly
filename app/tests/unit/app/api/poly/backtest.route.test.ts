@@ -204,6 +204,16 @@ describe("POST /api/v1/poly/backtest", () => {
 				)
 			).status,
 		).toBe(400);
+		const badPatchRes = await POST(
+			makePost(
+				JSON.stringify({
+					candidatePatch:
+						"diff --git a/scripts/quant/planner-replay.ts b/scripts/quant/planner-replay.ts\n--- a/scripts/quant/planner-replay.ts\n+++ b/scripts/quant/planner-replay.ts\n@@ -1,1 +1,1 @@\n-1\n+2\n",
+				}),
+			),
+		);
+		expect(badPatchRes.status).toBe(400);
+		expect((await badPatchRes.json()).error).toBe("patch_outside_allowlist");
 		expect(io.startRun).not.toHaveBeenCalled();
 	});
 

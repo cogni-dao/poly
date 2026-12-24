@@ -73,6 +73,13 @@ HEAP_MB=""
 WAVE_MB=""
 SKIP_PARITY=""
 FORCE_PARITY=""
+PATCH_SHA256=""
+PATCHED_FILES_JSON="[]"
+PATCH_FILE="${RUN_DIR}/candidate.patch"
+CANDIDATE_ACTIVE=0
+CANDIDATE_REPO=""
+CANDIDATE_OUT=""
+CANDIDATE_DROP_PREFIX=()
 
 write_status() {
   local status="$1" phase="$2" error_code="${3:-}" message="${4:-}"
@@ -154,10 +161,13 @@ HEAP_MB="$(jq -r '.heapMb // 2048' "$REQUEST_FILE")"
 WAVE_MB="$(jq -r '.waveMb // 768' "$REQUEST_FILE")"
 SKIP_PARITY="$(jq -r '.skipParity // false' "$REQUEST_FILE")"
 FORCE_PARITY="$(jq -r '.forceParity // false' "$REQUEST_FILE")"
+PATCH_SHA256="$(jq -r '.patchSha256 // ""' "$REQUEST_FILE")"
+PATCHED_FILES_JSON="$(jq -c '.patchedFiles // []' "$REQUEST_FILE")"
 
 # Strict parameter validation before touching disk or lock.
 [[ "$RUN_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || fail_with "invalid_request" "runId must be a lowercase UUID" 1
 [ -z "$COMMIT_SHA" ] || [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || fail_with "invalid_request" "commitSha must be a 40-char hex SHA" 1
+[ -z "$PATCH_SHA256" ] || [[ "$PATCH_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail_with "invalid_request" "patchSha256 must be a 64-char hex SHA" 1
 [[ "$ENV_PREFIX" =~ ^[A-Za-z0-9._-]+/$ ]] && [ "$ENV_PREFIX" != "./" ] && [[ "$ENV_PREFIX" != *..* ]] || fail_with "invalid_request" "envPrefix must match ^[A-Za-z0-9._-]+/$ without '.' or '..'" 1
 [[ "$BOOT_ID" =~ ^[A-Za-z0-9._-]*$ ]] && [ "$BOOT_ID" != "." ] && [[ "$BOOT_ID" != *..* ]] || fail_with "invalid_request" "bootId has invalid characters" 1
 [[ "$SINCE_HOURS" =~ ^[0-9]+$ ]] && [ "$SINCE_HOURS" -ge 0 ] && [ "$SINCE_HOURS" -le 720 ] || fail_with "invalid_request" "sinceHours must be 0..720" 1
@@ -492,7 +502,66 @@ if [ "$capture_cache_bytes" -eq 0 ]; then
   capture_cache_bytes="$("$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-evict --capture-dir "$CAPTURE_CACHE_DIR" --max-cache-mb "$CAPTURE_CACHE_MB" | jq -r '.cacheBytes // 0')"
 fi
 
+# Fail closed early if candidatePatch metadata exists without candidate.patch file.
+if [ -n "$PATCH_SHA256" ] && [ ! -f "$PATCH_FILE" ]; then
+  fail_with "patch_apply_failed" "request references patchSha256 but candidate.patch is missing" 1
+fi
+
+# Never allow candidate/child processes to see write or AWS credentials either.
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN POLY_TAPE_S3_WRITE_KEY_ID POLY_TAPE_S3_WRITE_SECRET || true
+
 # Sequential replay wave loop: materialize one wave of uncompressed `.jsonl`, replay, delete.
+REPLAY_REPO_DIR="$REPO_DIR"
+if [ -f "$PATCH_FILE" ]; then
+  CANDIDATE_ACTIVE=1
+  CANDIDATE_REPO="${WORK_DIR}/candidate-repo"
+  CANDIDATE_OUT="${WORK_DIR}/candidate-out"
+  mkdir -p "$CANDIDATE_OUT"
+  PATCH_JSON="${WORK_DIR}/patch-prepare.json"
+  PATCH_ERR="${WORK_DIR}/patch-prepare.err"
+  prc=0
+  "$PY_BIN" -I "$SCRIPT_DIR/sandbox_patch_guard.py" prepare \
+    --repo "$REPO_DIR" \
+    --patch "$PATCH_FILE" \
+    --out "$CANDIDATE_REPO" > "$PATCH_JSON" 2> "$PATCH_ERR" || prc=$?
+  if [ "$prc" -ne 0 ]; then
+    pcode="$(jq -r '.errorCode // empty' "$PATCH_ERR" 2>/dev/null || true)"
+    if [ -z "$pcode" ]; then
+      case "$prc" in
+        10) pcode="patch_outside_allowlist" ;;
+        12) pcode="unsupported_candidate" ;;
+        *) pcode="patch_apply_failed" ;;
+      esac
+    fi
+    pmsg="$(jq -r '.message // "candidate patch validation or apply failed"' "$PATCH_ERR" 2>/dev/null || echo "candidate patch validation or apply failed")"
+    fail_with "$pcode" "$pmsg" 1
+  fi
+  ACTUAL_PATCH_SHA="$(jq -r '.sha256 // ""' "$PATCH_JSON")"
+  if [ -n "$PATCH_SHA256" ] && [ "$ACTUAL_PATCH_SHA" != "$PATCH_SHA256" ]; then
+    fail_with "patch_apply_failed" "candidate.patch sha256 mismatch" 1
+  fi
+  PATCH_SHA256="$ACTUAL_PATCH_SHA"
+  PATCHED_FILES_JSON="$(jq -c '.files // []' "$PATCH_JSON")"
+
+  ISOLATION_JSON="${WORK_DIR}/patch-isolation.json"
+  ISOLATION_ERR="${WORK_DIR}/patch-isolation.err"
+  if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_patch_guard.py" check-isolation > "$ISOLATION_JSON" 2> "$ISOLATION_ERR"; then
+    icode="$(jq -r '.errorCode // "unsupported_candidate"' "$ISOLATION_ERR" 2>/dev/null || echo "unsupported_candidate")"
+    imsg="$(jq -r '.message // "candidate secret isolation could not be verified"' "$ISOLATION_ERR" 2>/dev/null || echo "candidate secret isolation could not be verified")"
+    fail_with "$icode" "$imsg" 1
+  fi
+  mapfile -t CANDIDATE_DROP_PREFIX < <(jq -r '.dropPrefix[]' "$ISOLATION_JSON")
+  ln -sfn "${NODE_CACHE}/node_modules" "${CANDIDATE_REPO}/node_modules"
+  if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
+    # Traverse-only ancestors keep request.json, candidate.patch, and tape/ unreadable (0600/0700).
+    chmod 0711 "$BACKTEST_ROOT" "${BACKTEST_ROOT}/runs" "$RUN_DIR" "$WORK_DIR" "$CACHE_DIR"
+    chmod -R a+rX "$CANDIDATE_REPO" "$NODE_CACHE"
+    chown -R 65534:65534 "$CANDIDATE_OUT"
+    chmod 0700 "$CANDIDATE_OUT"
+  fi
+  REPLAY_REPO_DIR="$CANDIDATE_REPO"
+fi
+
 REPLAY_PLAN_JSON="${WORK_DIR}/replay-plan.json"
 if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" replay-plan \
   --entries-json "$CAP_ENTRIES_JSON" \
@@ -506,7 +575,12 @@ fi
 
 CAPTURES_DIR="${WORK_DIR}/captures"
 RUNS_JSON="${WORK_DIR}/runs.json"
+if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
+  RUNS_JSON="${CANDIDATE_OUT}/runs.json"
+fi
 : > "$PLANNER_OUT"
+NODE_BIN_DIR="$(dirname "$(command -v node 2>/dev/null || echo /usr/local/bin/node)")"
+SAFE_REPLAY_PATH="${NODE_BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export NODE_OPTIONS="--max-old-space-size=${HEAP_MB}"
 max_wave_bytes=0
 REPLAY_RSS_FILES=()
@@ -531,15 +605,32 @@ for ((wi=0; wi<TOTAL_WAVES; wi++)); do
 
   rss_file="${WORK_DIR}/replay-rss-${wave_num}.txt"
   REPLAY_RSS_FILES+=("$rss_file")
-  replay_cmd=("$TSX_BIN" "$SCRIPT_DIR/planner-replay.ts" --capture "$CAPTURES_DIR" --config "$CONFIG" --versus "$VERSUS" --delete-captures)
+  replay_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/planner-replay.ts" --capture "$CAPTURES_DIR" --config "$CONFIG" --versus "$VERSUS" --delete-captures)
   if [ "$wave_num" -gt 1 ]; then
     replay_cmd+=(--load-runs "$RUNS_JSON")
   fi
   if [ "$wave_num" -lt "$TOTAL_WAVES" ]; then
     replay_cmd+=(--save-runs "$RUNS_JSON")
   fi
-  if ! (cd "$REPO_DIR" && run_timed "$rss_file" "${replay_cmd[@]}") >> "$PLANNER_OUT"; then
-    fail_with "replay_failed" "planner-replay.ts failed on wave ${wave_num}" 1
+  if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
+    wave_out="${CANDIDATE_OUT}/wave-${wave_num}.out"
+    rm -f "$wave_out"
+    if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
+      chown -R 65534:65534 "$CAPTURES_DIR"
+      chmod 0700 "$CAPTURES_DIR"
+      if ! (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${replay_cmd[@]}") > "$wave_out"; then
+        fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num}" 1
+      fi
+    else
+      if ! (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${replay_cmd[@]}") > "$wave_out"; then
+        fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num}" 1
+      fi
+    fi
+    cat "$wave_out" >> "$PLANNER_OUT"
+  else
+    if ! (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${replay_cmd[@]}") >> "$PLANNER_OUT"; then
+      fail_with "replay_failed" "planner-replay.ts failed on wave ${wave_num}" 1
+    fi
   fi
 done
 waves="$TOTAL_WAVES"
@@ -588,6 +679,8 @@ jq -nc \
   --argjson captureCacheHits "$capture_hits" \
   --argjson captureCacheMisses "$capture_misses" \
   --argjson captureCacheBytes "$capture_cache_bytes" \
+  --arg patchSha256 "$PATCH_SHA256" \
+  --argjson patchedFiles "$PATCHED_FILES_JSON" \
   --argjson parity "$PARITY_JSON" \
   --argjson plannerSummary "$PLANNER_LINES_JSON" \
   --slurpfile sync "$SYNC_JSON" \
@@ -621,6 +714,8 @@ jq -nc \
     captureCacheHits: $captureCacheHits,
     captureCacheMisses: $captureCacheMisses,
     captureCacheBytes: $captureCacheBytes,
+    patchSha256: (if $patchSha256 == "" then null else $patchSha256 end),
+    patchedFiles: $patchedFiles,
     parity: $parity,
     tapeBytes: ($sync[0].selectedBytes // 0),
     tapeObjects: ($sync[0].selectedObjects // 0),

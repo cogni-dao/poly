@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+# SPDX-FileCopyrightText: 2026 Cogni-DAO
+"""
+Sandbox-side allowlist validator, ephemeral candidate-repo builder, and UID
+secret-isolation verifier for hosted backtest `candidatePatch` runs (task.1791071263).
+
+Pure stdlib, zero network, never prints secret values.
+Exit codes:
+  0  - ok (JSON emitted to stdout)
+  10 - patch_outside_allowlist
+  11 - patch_apply_failed
+  12 - unsupported_candidate
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+MAX_CANDIDATE_PATCH_BYTES = 65_536
+CANDIDATE_PATCH_PREFIX = "app/src/features/algorithms/market-maker/"
+CANDIDATE_PATCH_PATH_RE = re.compile(
+    r"^app/src/features/algorithms/market-maker/[A-Za-z0-9._/-]+$"
+)
+DIFF_GIT_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
+HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+MODE_LINE_RE = re.compile(
+    r"^(?:old mode|new mode|new file mode|deleted file mode)\s+([0-9]+)$"
+)
+INDEX_MODE_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+\s+([0-9]+)$")
+ALLOWED_MODES = frozenset({"100644", "100755"})
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+EXIT_ALLOWLIST = 10
+EXIT_APPLY = 11
+EXIT_UNSUPPORTED = 12
+
+SECRET_ENV_MARKERS = (
+    b"POLY_TAPE_S3_READ_",
+    b"POLY_TAPE_S3_WRITE_",
+    b"SANDBOX_EXECD_TOKEN",
+    b"GH_TOKEN",
+    b"AWS_SECRET_ACCESS_KEY",
+    b"AWS_ACCESS_KEY_ID",
+    b"AWS_SESSION_TOKEN",
+)
+
+
+class GuardError(RuntimeError):
+    def __init__(self, exit_code: int, error_code: str, message: str) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.error_code = error_code
+
+
+def is_allowed_path(path: str) -> bool:
+    if (
+        not path
+        or path.startswith("/")
+        or "~" in path
+        or "\\" in path
+        or ".." in path
+        or "//" in path
+        or CONTROL_CHAR_RE.search(path)
+    ):
+        return False
+    segments = path.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return False
+    return bool(CANDIDATE_PATCH_PATH_RE.fullmatch(path))
+
+
+def validate_patch_bytes(raw: bytes) -> dict[str, Any]:
+    """Validate raw patch bytes against the exact market-maker allowlist contract."""
+    if len(raw) == 0:
+        raise GuardError(EXIT_ALLOWLIST, "patch_outside_allowlist", "candidatePatch is empty")
+    if len(raw) > MAX_CANDIDATE_PATCH_BYTES:
+        raise GuardError(
+            EXIT_ALLOWLIST,
+            "patch_outside_allowlist",
+            f"candidatePatch exceeds {MAX_CANDIDATE_PATCH_BYTES} bytes",
+        )
+    if b"\x00" in raw:
+        raise GuardError(
+            EXIT_ALLOWLIST,
+            "patch_outside_allowlist",
+            "candidatePatch must not contain NUL bytes",
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GuardError(
+            EXIT_ALLOWLIST,
+            "patch_outside_allowlist",
+            "candidatePatch must be valid UTF-8",
+        ) from exc
+    if not text.strip():
+        raise GuardError(EXIT_ALLOWLIST, "patch_outside_allowlist", "candidatePatch is empty")
+
+    normalized = text.replace("\r\n", "\n")
+    lines = normalized.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+
+    touched: set[str] = set()
+    block_count = 0
+    in_block = False
+    block_a = ""
+    block_b = ""
+    block_has_change = False
+    block_old_path: str | None = None
+    block_new_path: str | None = None
+    old_rem = 0
+    new_rem = 0
+
+    def finalize_block() -> None:
+        if not in_block:
+            return
+        if old_rem != 0 or new_rem != 0:
+            raise GuardError(EXIT_APPLY, "patch_apply_failed", "candidatePatch has an incomplete hunk")
+        if block_old_path == "/dev/null" and block_new_path == "/dev/null":
+            raise GuardError(
+                EXIT_ALLOWLIST,
+                "patch_outside_allowlist",
+                "candidatePatch header maps /dev/null to /dev/null",
+            )
+        if not block_has_change:
+            raise GuardError(
+                EXIT_APPLY,
+                "patch_apply_failed",
+                "candidatePatch block contains no hunks or file operations",
+            )
+
+    def parse_header_path(val: str, prefix: str, label: str) -> str:
+        if val == "/dev/null":
+            return "/dev/null"
+        if not val.startswith(prefix):
+            raise GuardError(
+                EXIT_ALLOWLIST,
+                "patch_outside_allowlist",
+                f"{label} path must start with {prefix} or be /dev/null",
+            )
+        rel = val[len(prefix) :]
+        if not is_allowed_path(rel):
+            raise GuardError(
+                EXIT_ALLOWLIST,
+                "patch_outside_allowlist",
+                f"{label} path is outside {CANDIDATE_PATCH_PREFIX}: {rel}",
+            )
+        return rel
+
+    for line in lines:
+        if old_rem > 0 or new_rem > 0:
+            if line.startswith(" "):
+                old_rem -= 1
+                new_rem -= 1
+            elif line.startswith("-"):
+                old_rem -= 1
+            elif line.startswith("+"):
+                new_rem -= 1
+            elif line.startswith("\\"):
+                pass
+            else:
+                raise GuardError(
+                    EXIT_APPLY,
+                    "patch_apply_failed",
+                    "candidatePatch has malformed hunk body line",
+                )
+            if old_rem < 0 or new_rem < 0:
+                raise GuardError(
+                    EXIT_APPLY,
+                    "patch_apply_failed",
+                    "candidatePatch hunk exceeds declared line count",
+                )
+            continue
+
+        if line.startswith("GIT binary patch") or line.startswith("Binary files "):
+            raise GuardError(
+                EXIT_ALLOWLIST,
+                "patch_outside_allowlist",
+                "binary patches are not allowed",
+            )
+
+        if line.startswith("diff "):
+            finalize_block()
+            match = DIFF_GIT_RE.fullmatch(line)
+            if not match:
+                raise GuardError(
+                    EXIT_ALLOWLIST,
+                    "patch_outside_allowlist",
+                    "unsupported or quoted diff header",
+                )
+            a_path, b_path = match.group(1), match.group(2)
+            if not is_allowed_path(a_path) or not is_allowed_path(b_path):
+                raise GuardError(
+                    EXIT_ALLOWLIST,
+                    "patch_outside_allowlist",
+                    f"path outside {CANDIDATE_PATCH_PREFIX}",
+                )
+            block_count += 1
+            in_block = True
+            block_a = a_path
+            block_b = b_path
+            block_has_change = False
+            block_old_path = None
+            block_new_path = None
+            touched.add(a_path)
+            touched.add(b_path)
+            continue
+
+        if not in_block:
+            raise GuardError(
+                EXIT_ALLOWLIST,
+                "patch_outside_allowlist",
+                "candidatePatch must start with a valid diff --git header",
+            )
+
+        mode_match = MODE_LINE_RE.fullmatch(line)
+        if mode_match:
+            mode = mode_match.group(1)
+            if mode not in ALLOWED_MODES:
+                raise GuardError(
+                    EXIT_ALLOWLIST,
+                    "patch_outside_allowlist",
+                    f"disallowed file mode {mode}",
+                )
+            block_has_change = True
+            continue
+
+        if line.startswith("rename from ") or line.startswith("copy from "):
+            rel = line.split("from ", 1)[1]
+            if not is_allowed_path(rel) or rel != block_a:
+                raise GuardError(
+                    EXIT_ALLOWLIST,
+                    "patch_outside_allowlist",
+                    "rename/copy source path outside allowlist or mismatched",
+                )
+            touched.add(rel)
+            block_has_change = True
+            continue
+
+        if line.startswith("rename to ") or line.startswith("copy to "):
+            rel = line.split("to ", 1)[1]
+            if not is_allowed_path(rel) or rel != block_b:
+                raise GuardError(
+                    EXIT_ALLOWLIST,
+                    "patch_outside_allowlist",
+                    "rename/copy destination path outside allowlist or mismatched",
+                )
+            touched.add(rel)
+            block_has_change = True
+            continue
+
+        if line.startswith("--- "):
+            p = parse_header_path(line[4:], "a/", "---")
+            if p != "/dev/null" and p != block_a:
+                raise GuardError(
+                    EXIT_ALLOWLIST,
+                    "patch_outside_allowlist",
+                    "--- path does not match diff --git header",
+                )
+            block_old_path = p
+            continue
+
+        if line.startswith("+++ "):
+            p = parse_header_path(line[4:], "b/", "+++")
+            if p != "/dev/null" and p != block_b:
+                raise GuardError(
+                    EXIT_ALLOWLIST,
+                    "patch_outside_allowlist",
+                    "+++ path does not match diff --git header",
+                )
+            block_new_path = p
+            continue
+
+        if line.startswith("@@ "):
+            hunk = HUNK_HEADER_RE.match(line)
+            if not hunk:
+                raise GuardError(
+                    EXIT_APPLY,
+                    "patch_apply_failed",
+                    "malformed unified diff hunk header",
+                )
+            if block_old_path is None or block_new_path is None:
+                raise GuardError(
+                    EXIT_APPLY,
+                    "patch_apply_failed",
+                    "hunk header appeared before ---/+++ headers",
+                )
+            old_rem = int(hunk.group(2)) if hunk.group(2) is not None else 1
+            new_rem = int(hunk.group(4)) if hunk.group(4) is not None else 1
+            block_has_change = True
+            continue
+
+        if line.startswith("index "):
+            idx_mode = INDEX_MODE_RE.fullmatch(line)
+            if idx_mode and idx_mode.group(1) not in ALLOWED_MODES:
+                raise GuardError(
+                    EXIT_ALLOWLIST,
+                    "patch_outside_allowlist",
+                    f"disallowed index file mode {idx_mode.group(1)}",
+                )
+            continue
+
+        if line.startswith(
+            (
+                "similarity index ",
+                "dissimilarity index ",
+                "new file ",
+                "deleted file ",
+                "\\",
+            )
+        ):
+            continue
+
+        raise GuardError(
+            EXIT_ALLOWLIST,
+            "patch_outside_allowlist",
+            "unexpected line outside unified diff hunk",
+        )
+
+    if block_count == 0:
+        raise GuardError(
+            EXIT_APPLY,
+            "patch_apply_failed",
+            "candidatePatch contains no diff --git file blocks",
+        )
+    finalize_block()
+
+    return {
+        "ok": True,
+        "files": sorted(touched),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def _snapshot_tree(root: Path) -> tuple[set[str], dict[str, tuple[int, str]]]:
+    symlinks: set[str] = set()
+    files: dict[str, tuple[int, str]] = {}
+    for walk_root, dirnames, filenames in os.walk(root, followlinks=False):
+        walk_path = Path(walk_root)
+        # Keep track of symlinked directories without descending into them.
+        kept_dirs: list[str] = []
+        for d in dirnames:
+            full = walk_path / d
+            rel = full.relative_to(root).as_posix()
+            if full.is_symlink():
+                symlinks.add(rel)
+            else:
+                kept_dirs.append(d)
+        dirnames[:] = sorted(kept_dirs)
+        for name in filenames:
+            full = walk_path / name
+            rel = full.relative_to(root).as_posix()
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                symlinks.add(rel)
+            elif stat.S_ISREG(st.st_mode):
+                h = hashlib.sha256()
+                with full.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                        h.update(chunk)
+                files[rel] = (stat.S_IMODE(st.st_mode), h.hexdigest())
+            else:
+                symlinks.add(rel)
+    return symlinks, files
+
+
+def prepare_candidate_repo(repo_dir: Path, patch_path: Path, out_dir: Path) -> dict[str, Any]:
+    if not patch_path.is_file():
+        raise GuardError(EXIT_APPLY, "patch_apply_failed", "candidate.patch file missing")
+    raw = patch_path.read_bytes()
+    validated = validate_patch_bytes(raw)
+    allowed_set = set(validated["files"])
+
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Materialize clean HEAD snapshot from pinned repo (no .git dir, leaves $CACHE/repo pristine).
+    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    try:
+        archive = subprocess.Popen(
+            ["git", "-C", str(repo_dir), "archive", "HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=clean_env,
+        )
+        assert archive.stdout is not None
+        extract = subprocess.run(
+            ["tar", "-x", "-C", str(out_dir)],
+            stdin=archive.stdout,
+            capture_output=True,
+            env=clean_env,
+        )
+        archive.stdout.close()
+        archive_err = archive.stderr.read() if archive.stderr else b""
+        if archive.stderr:
+            archive.stderr.close()
+        archive_rc = archive.wait()
+        if archive_rc != 0 or extract.returncode != 0:
+            detail = (archive_err or extract.stderr).decode("utf-8", errors="replace").strip()[:200]
+            raise GuardError(
+                EXIT_APPLY,
+                "patch_apply_failed",
+                f"failed to materialize candidate repo: {detail}",
+            )
+    except GuardError:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
+    except OSError as exc:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise GuardError(EXIT_APPLY, "patch_apply_failed", f"archive failed: {type(exc).__name__}") from exc
+
+    pre_symlinks, pre_files = _snapshot_tree(out_dir)
+
+    apply_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(out_dir),
+        "GIT_CEILING_DIRECTORIES": str(out_dir.resolve().parent),
+    }
+    patch_abs = str(patch_path.resolve())
+    for extra_args in (["--check"], []):
+        res = subprocess.run(
+            ["git", "apply", *extra_args, "--whitespace=nowarn", patch_abs],
+            cwd=str(out_dir),
+            capture_output=True,
+            text=True,
+            env=apply_env,
+        )
+        if res.returncode != 0:
+            shutil.rmtree(out_dir, ignore_errors=True)
+            msg = (res.stderr or res.stdout or "git apply failed").strip()[:240]
+            raise GuardError(EXIT_APPLY, "patch_apply_failed", f"patch failed to apply: {msg}")
+
+    post_symlinks, post_files = _snapshot_tree(out_dir)
+    new_symlinks = sorted(post_symlinks - pre_symlinks)
+    if new_symlinks:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise GuardError(
+            EXIT_ALLOWLIST,
+            "patch_outside_allowlist",
+            f"patch introduced disallowed symlink or special file: {new_symlinks[0]}",
+        )
+
+    all_paths = set(pre_files) | set(post_files)
+    for rel in sorted(all_paths):
+        if pre_files.get(rel) == post_files.get(rel):
+            continue
+        if not is_allowed_path(rel) or rel not in allowed_set:
+            shutil.rmtree(out_dir, ignore_errors=True)
+            raise GuardError(
+                EXIT_ALLOWLIST,
+                "patch_outside_allowlist",
+                f"patch modified unexpected path: {rel}",
+            )
+
+    return {
+        "ok": True,
+        "files": validated["files"],
+        "sha256": validated["sha256"],
+        "outDir": str(out_dir),
+    }
+
+
+def _find_secret_marker(blob: bytes) -> str | None:
+    for marker in SECRET_ENV_MARKERS:
+        if marker in blob:
+            return marker.decode("ascii", errors="replace")
+    return None
+
+
+def check_isolation(proc_environ_path: Path = Path("/proc/1/environ")) -> dict[str, Any]:
+    """Prove candidate code cannot observe secret-bearing `/proc/1/environ`."""
+    path_env = os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    euid = os.geteuid()
+    if euid == 0:
+        drop_prefix: list[str] | None = None
+        if shutil.which("setpriv"):
+            drop_prefix = [
+                "setpriv",
+                "--reuid=65534",
+                "--regid=65534",
+                "--clear-groups",
+                "--no-new-privs",
+                "--",
+            ]
+        elif shutil.which("runuser"):
+            drop_prefix = ["runuser", "-u", "nobody", "--"]
+        if not drop_prefix:
+            raise GuardError(
+                EXIT_UNSUPPORTED,
+                "unsupported_candidate",
+                "sandbox runs as root without setpriv or runuser to drop privileges",
+            )
+        probe_code = (
+            "import os, sys\n"
+            "if os.geteuid() == 0: sys.exit(20)\n"
+            "p = sys.argv[1]\n"
+            "try:\n"
+            "    data = open(p, 'rb').read()\n"
+            "except OSError:\n"
+            "    sys.exit(0)\n"
+            "sys.exit(21 if data else 0)\n"
+        )
+        res = subprocess.run(
+            ["env", "-i", f"PATH={path_env}", *drop_prefix, sys.executable, "-I", "-c", probe_code, str(proc_environ_path)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise GuardError(
+                EXIT_UNSUPPORTED,
+                "unsupported_candidate",
+                f"privilege-drop isolation probe failed (rc={res.returncode})",
+            )
+        return {
+            "ok": True,
+            "mode": "drop_uid",
+            "dropUid": 65534,
+            "dropGid": 65534,
+            "dropPrefix": drop_prefix,
+        }
+
+    try:
+        blob = proc_environ_path.read_bytes()
+    except OSError:
+        blob = b""
+    marker = _find_secret_marker(blob)
+    if marker is not None:
+        raise GuardError(
+            EXIT_UNSUPPORTED,
+            "unsupported_candidate",
+            f"candidate process can read secret ({marker}*) via {proc_environ_path}",
+        )
+    return {
+        "ok": True,
+        "mode": "non_root",
+        "dropUid": None,
+        "dropGid": None,
+        "dropPrefix": [],
+    }
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Validate and isolate candidate backtest patches.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    pv = sub.add_parser("validate")
+    pv.add_argument("--patch", required=True)
+
+    pp = sub.add_parser("prepare")
+    pp.add_argument("--repo", required=True)
+    pp.add_argument("--patch", required=True)
+    pp.add_argument("--out", required=True)
+
+    ci = sub.add_parser("check-isolation")
+    ci.add_argument("--proc-environ", default="/proc/1/environ")
+
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd == "validate":
+            out = validate_patch_bytes(Path(args.patch).read_bytes())
+        elif args.cmd == "prepare":
+            out = prepare_candidate_repo(Path(args.repo), Path(args.patch), Path(args.out))
+        else:
+            out = check_isolation(Path(args.proc_environ))
+        print(json.dumps(out))
+        return 0
+    except GuardError as exc:
+        print(json.dumps({"errorCode": exc.error_code, "message": str(exc)}), file=sys.stderr)
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli())
