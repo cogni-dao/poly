@@ -183,6 +183,14 @@ function harness(options: {
 	frameCancels?: (input: QuoteFrameInput) => QuoteDecision | null;
 	/** The session's account read (READS_OFF_THE_DRAIN); absent = admitted at start. */
 	refreshAccount?: () => Promise<void>;
+	/** Optional hook awaited at the start of `venue.cancelOrder`. */
+	beforeCancelOrder?: (orderId: string) => Promise<void>;
+	/** Optional hook run inside `ledger.markCanceled` (can inspect state or throw). */
+	onMarkCanceled?: (params: {
+		client_order_id: string;
+		reason: string;
+		confirmed_cancel?: { order_id: string; observed_at: string };
+	}) => Promise<void>;
 	/** Optional cancel retry base backoff override (ms). */
 	cancelRetryMs?: number;
 	/** Optional order refresh interval override (ms). */
@@ -361,6 +369,9 @@ function harness(options: {
 			cancel_pending_fill_accounting?: boolean;
 		}) => {
 			clock += delays.cancelMark;
+			if (options.onMarkCanceled) {
+				await options.onMarkCanceled(params);
+			}
 			markCanceledCalls.push(params);
 			log.push(`marked_canceled:${params.reason}`);
 			const index = openRows.findIndex(
@@ -427,6 +438,9 @@ function harness(options: {
 		},
 		cancelOrder: async (orderId: string): Promise<CancelOrderOutcome> => {
 			options.hooks?.cancel?.();
+			if (options.beforeCancelOrder) {
+				await options.beforeCancelOrder(orderId);
+			}
 			clock += delays.cancel;
 			if (options.failCancel?.has(orderId)) {
 				log.push(`cancel_failed:${orderId}`);
@@ -5428,3 +5442,348 @@ describe("slimMakerDecisionRecord (task.1791071279)", () => {
 		}
 	});
 });
+
+describe("refresh dedup and cancel lag probe (bug.5342)", () => {
+		function deferred<T = void>() {
+			let resolve!: (value: T | PromiseLike<T>) => void;
+			let reject!: (reason?: unknown) => void;
+			const promise = new Promise<T>((res, rej) => {
+				resolve = res;
+				reject = rej;
+			});
+			return { promise, resolve, reject };
+		}
+
+		const cancelTiming = (lines: Record<string, unknown>[]) =>
+			lines.filter((line) => line.event === "poly.quote_session.cancel_timing");
+
+		it("dispatches aged-order refreshes concurrently and prevents mid-refresh double-cancel", async () => {
+			const cancelStarts: string[] = [];
+			const gate1 = deferred();
+			const gate2 = deferred();
+			const gates: Record<string, ReturnType<typeof deferred>> = {
+				"ord-1": gate1,
+				"ord-2": gate2,
+			};
+			let frameCandidatesDuringRefresh: string[] = [];
+			let armFrameCancel = false;
+
+			const h = harness({
+				orderRefreshMs: 5_000,
+				decide: () =>
+					decision({
+						signature: "two-sides",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					}),
+				beforeCancelOrder: async (orderId) => {
+					cancelStarts.push(orderId);
+					const gate = gates[orderId];
+					if (gate) await gate.promise;
+				},
+				frameCancels: (input) => {
+					if (!armFrameCancel) return null;
+					frameCandidatesDuringRefresh = input.ownOrders.map(
+						(order) => order.orderId,
+					);
+					return decision({
+						signature: "mid-refresh-frame",
+						cancellations: input.ownOrders.map((order) => ({
+							orderId: order.orderId,
+							tokenId: order.tokenId,
+							reason: "replaced",
+						})),
+						correlation_id: input.correlationId,
+					});
+				},
+			});
+
+			await h.session.idle();
+			h.log.length = 0;
+
+			// Advance past refreshMs and wake: both cancelOrder calls start before either resolves.
+			h.tick(5_000);
+			h.session.wake({ reason: "timer", observedAtMs: h.now() });
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(cancelStarts).toEqual(["ord-1", "ord-2"]);
+			expect(h.session.state()).toBe("cancel_pending");
+
+			// A book frame arriving mid-refresh sees neither order as eligible (both are in-flight).
+			armFrameCancel = true;
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			expect(frameCandidatesDuringRefresh).toEqual([]);
+			expect(cancelStarts).toEqual(["ord-1", "ord-2"]);
+
+			gate1.resolve();
+			gate2.resolve();
+			await h.session.idle();
+
+			expect(cancelStarts.filter((id) => id === "ord-1")).toHaveLength(1);
+			expect(cancelStarts.filter((id) => id === "ord-2")).toHaveLength(1);
+		});
+
+		it("joins an in-flight frame cancel instead of calling cancelOrder twice during refresh", async () => {
+			const cancelStarts: string[] = [];
+			const gate1 = deferred();
+			const gate2 = deferred();
+			const gates: Record<string, ReturnType<typeof deferred>> = {
+				"ord-1": gate1,
+				"ord-2": gate2,
+			};
+			let armFrameCancel = false;
+			let decidesAfterRefresh = 0;
+			let refreshPhase = false;
+
+			const h = harness({
+				orderRefreshMs: 5_000,
+				decide: () => {
+					if (refreshPhase) decidesAfterRefresh += 1;
+					return decision({
+						signature: "two-sides",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					});
+				},
+				beforeCancelOrder: async (orderId) => {
+					cancelStarts.push(orderId);
+					const gate = gates[orderId];
+					if (gate) await gate.promise;
+				},
+				frameCancels: (input) => {
+					if (!armFrameCancel) return null;
+					const first = input.ownOrders.find(
+						(order) => order.orderId === "ord-1",
+					);
+					if (!first) return null;
+					return decision({
+						signature: "frame-ord-1",
+						cancellations: [
+							{ orderId: first.orderId, tokenId: first.tokenId, reason: "stale" },
+						],
+						correlation_id: input.correlationId,
+					});
+				},
+			});
+
+			await h.session.idle();
+			h.log.length = 0;
+
+			// runFrameCancels starts ord-1 synchronously inside wake; evaluateBody then
+			// joins ord-1's in-flight cancel and starts ord-2 concurrently.
+			refreshPhase = true;
+			armFrameCancel = true;
+			h.tick(5_000);
+			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(cancelStarts).toEqual(["ord-1", "ord-2"]);
+
+			// Even after ord-2 settles, evaluateBody still awaits the joined ord-1 cancel.
+			gate2.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(decidesAfterRefresh).toBe(0);
+
+			gate1.resolve();
+			await h.session.idle();
+
+			expect(decidesAfterRefresh).toBeGreaterThanOrEqual(1);
+			expect(cancelStarts.filter((id) => id === "ord-1")).toHaveLength(1);
+			expect(cancelStarts.filter((id) => id === "ord-2")).toHaveLength(1);
+		});
+
+		it("keeps CancelFailedError on cancel_pending with cooldown and prefers non-CancelFailedError", async () => {
+			// Case 1: CancelFailedError only -> stays cancel_pending, logs cancel_failed, respects cooldown.
+			const onlyCancelFailed = harness({
+				executionMode: "paper",
+				cancelRetryMs: 5_000,
+				orderRefreshMs: 5_000,
+				ledgerShowsOwnedOpen: true,
+				failCancel: new Set(["ord-1"]),
+				decide: () => decision({ signature: "one", orders: [quote(A, 0.47)] }),
+			});
+			await onlyCancelFailed.session.idle();
+			onlyCancelFailed.log.length = 0;
+
+			onlyCancelFailed.tick(5_000);
+			onlyCancelFailed.session.wake({
+				reason: "timer",
+				observedAtMs: onlyCancelFailed.now(),
+			});
+			await onlyCancelFailed.session.idle();
+
+			expect(onlyCancelFailed.session.state()).toBe("cancel_pending");
+			expect(
+				onlyCancelFailed.lines.find(
+					(line) => line.phase === "evaluation_failed",
+				),
+			).toMatchObject({ errorCode: "cancel_failed" });
+			expect(
+				cancelTiming(onlyCancelFailed.lines).filter(
+					(line) => line.cancel_reason === "quote_facts_blocked",
+				),
+			).toHaveLength(0);
+
+			onlyCancelFailed.tick(100);
+			onlyCancelFailed.session.wake({
+				reason: "timer",
+				observedAtMs: onlyCancelFailed.now(),
+			});
+			await onlyCancelFailed.session.idle();
+			expect(
+				onlyCancelFailed.log.filter((line) => line === "cancel_failed:ord-1"),
+			).toHaveLength(1);
+
+			// Case 2: ord-1 rejects with CancelFailedError, ord-2 rejects with a non-CancelFailedError
+			// ledger error -> non-CancelFailedError wins and triggers cancelAll("quote_facts_blocked")
+			// on the remaining non-aged order (ord-3).
+			let step = 0;
+			const ledgerError = Object.assign(new Error("ledger boom"), {
+				details: { error_code: "ledger_write_failed" },
+			});
+			const mixed = harness({
+				executionMode: "paper",
+				cancelRetryMs: 5_000,
+				orderRefreshMs: 5_000,
+				ledgerShowsOwnedOpen: true,
+				failCancel: new Set(["ord-1"]),
+				onMarkCanceled: async (params) => {
+					if (params.confirmed_cancel?.order_id === "ord-2") {
+						throw ledgerError;
+					}
+				},
+				decide: () => {
+					step += 1;
+					if (step === 1) {
+						return decision({
+							signature: "s1",
+							orders: [quote(A, 0.47), quote(B, 0.52)],
+						});
+					}
+					return decision({
+						signature: "s2",
+						orders: [
+							quote(A, 0.47),
+							quote(B, 0.52),
+							{ ...quote(A, 0.45), level: 1 },
+						],
+					});
+				},
+			});
+			await mixed.session.idle();
+			// Place ord-3 after 3s so at t+5s ord-1 and ord-2 are aged while ord-3 is not.
+			mixed.tick(3_000);
+			mixed.session.wake({ reason: "book_change", observedAtMs: mixed.now() });
+			await mixed.session.idle();
+			mixed.log.length = 0;
+
+			mixed.tick(2_000);
+			mixed.session.wake({ reason: "timer", observedAtMs: mixed.now() });
+			await mixed.session.idle();
+
+			expect(
+				mixed.lines.find((line) => line.phase === "evaluation_failed"),
+			).toMatchObject({ errorCode: "ledger_write_failed" });
+			expect(
+				cancelTiming(mixed.lines).find((line) => line.order_id === "ord-3"),
+			).toMatchObject({ cancel_reason: "quote_facts_blocked" });
+		});
+
+		it("emits event_loop_lag_max_ms on venue cancel success and failure, stops probe before settle, and emits null on withdraw", async () => {
+			vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+			try {
+				const baselineTimers = vi.getTimerCount();
+				let timersDuringMarkCanceled = -1;
+				let step = 0;
+				const successAndFail = harness({
+					decide: () => {
+						step += 1;
+						if (step === 1) {
+							return decision({
+								signature: "s1",
+								orders: [quote(A, 0.47), quote(B, 0.52)],
+							});
+						}
+						if (step === 2) {
+							return decision({
+								signature: "s2",
+								cancellations: [
+									{ orderId: "ord-1", tokenId: A, reason: "stale" },
+								],
+							});
+						}
+						return decision({
+							signature: "s3",
+							cancellations: [
+								{ orderId: "ord-2", tokenId: B, reason: "stale" },
+							],
+						});
+					},
+					failCancel: new Set(["ord-2"]),
+					onMarkCanceled: async (params) => {
+						if (params.confirmed_cancel?.order_id === "ord-1") {
+							timersDuringMarkCanceled = vi.getTimerCount();
+						}
+					},
+				});
+
+				await successAndFail.session.idle();
+				successAndFail.session.wake({
+					reason: "book_change",
+					observedAtMs: successAndFail.now(),
+				});
+				await successAndFail.session.idle();
+
+				// Probe interval stopped inside inner try/finally before ledger markCanceled ran.
+				expect(timersDuringMarkCanceled).toBe(baselineTimers);
+				expect(vi.getTimerCount()).toBe(baselineTimers);
+
+				successAndFail.session.wake({
+					reason: "book_change",
+					observedAtMs: successAndFail.now(),
+				});
+				await successAndFail.session.idle();
+
+				const lines = cancelTiming(successAndFail.lines);
+				const okLine = lines.find((line) => line.order_id === "ord-1");
+				const failLine = lines.find((line) => line.order_id === "ord-2");
+				expect(okLine?.confirmed).toBe(true);
+				expect(Number.isInteger(okLine?.event_loop_lag_max_ms)).toBe(true);
+				expect(okLine?.event_loop_lag_max_ms as number).toBeGreaterThanOrEqual(
+					0,
+				);
+				expect(failLine?.still_owned).toBe(true);
+				expect(Number.isInteger(failLine?.event_loop_lag_max_ms)).toBe(true);
+				expect(failLine?.event_loop_lag_max_ms as number).toBeGreaterThanOrEqual(
+					0,
+				);
+				expect(vi.getTimerCount()).toBe(baselineTimers);
+
+				const withdrawOk = harness({
+					decide: () =>
+						decision({ signature: "w-ok", orders: [quote(A, 0.47)] }),
+					markOrderIdFailures: 1,
+				});
+				await withdrawOk.session.idle();
+				expect(cancelTiming(withdrawOk.lines)[0]).toMatchObject({
+					path: "withdraw",
+					event_loop_lag_max_ms: null,
+				});
+
+				const withdrawFail = harness({
+					decide: () =>
+						decision({ signature: "w-fail", orders: [quote(A, 0.47)] }),
+					markOrderIdFailures: 1,
+					failCancel: new Set(["ord-1"]),
+				});
+				await withdrawFail.session.idle();
+				expect(cancelTiming(withdrawFail.lines)[0]).toMatchObject({
+					path: "withdraw",
+					still_owned: true,
+					event_loop_lag_max_ms: null,
+				});
+				expect(vi.getTimerCount()).toBe(baselineTimers);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+	});

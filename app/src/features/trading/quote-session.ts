@@ -139,7 +139,7 @@ import {
 	type OrderLedgerAlgorithmLineage,
 	type TenantContext,
 } from "./order-ledger.types";
-import { noteLedgerReadAgeMs } from "./place-timing";
+import { noteLedgerReadAgeMs, startEventLoopLagProbe } from "./place-timing";
 
 function formatCancelTimingOutcome(outcome: CancelOrderOutcome | null): string {
 	if (!outcome) return "error";
@@ -1273,6 +1273,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		 * the caller cannot tell yet.
 		 */
 		readonly mayRest: boolean | null;
+		readonly eventLoopLagMaxMs?: number | null;
 	}): void {
 		const { context, outcome, span, ackMs } = input;
 		// A log failure must never mask the cancel's own result or error.
@@ -1300,6 +1301,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					decide_ms: context.decideMs,
 					decision_write_ms: context.decisionWriteMs,
 					venue_ms: Math.max(0, input.venueEndMs - input.startMs),
+					event_loop_lag_max_ms: input.eventLoopLagMaxMs ?? null,
 					order_read_ms: span.readMs,
 					ledger_ms: span.ledgerMs,
 					total_ms: Math.max(0, input.endMs - input.startMs),
@@ -1335,9 +1337,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		let venueEndMs = startMs;
 		let ackMs: number | null = null;
 		let outcome: CancelOrderOutcome | null = null;
+		let eventLoopLagMaxMs: number | null = null;
 		let settled = false;
 		let mayRest = false;
 		try {
+			const lagProbe = startEventLoopLagProbe();
 			try {
 				outcome = await deps.venue.cancelOrder(target.orderId);
 				ackMs = deps.now();
@@ -1355,6 +1359,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					"quote cancel failed; order stays owned",
 				);
 				throw new CancelFailedError(target.orderId);
+			} finally {
+				eventLoopLagMaxMs = lagProbe.stop();
 			}
 			await settleCancel(target, reason, outcome, span);
 			settled = true;
@@ -1376,6 +1382,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				span,
 				settled,
 				mayRest,
+				eventLoopLagMaxMs,
 			});
 		}
 	}
@@ -3513,24 +3520,36 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		tracking: { decided: boolean; outcome: EvaluationOutcome },
 	): Promise<void> {
 		// Re-place aged orders so a live session never reaches the sweep's age.
-		for (const order of [...owned]) {
-			if (
-				gapUnknownOrders.has(order.orderId) ||
-				isCancelCoolingDown(order.orderId, nowMs)
-			) {
-				continue;
-			}
-			if (nowMs - order.placedAtMs >= refreshMs) {
-				setState("cancel_pending");
-				await cancelOne(order, "quote_replaced", {
-					path: "refresh",
-					trigger,
-					queueMs: timing.queueMs,
-					decideMs: null,
-					decisionWriteMs: null,
-					correlationId: null,
-				});
-			}
+		// Collect due orders synchronously and dispatch concurrently so a mid-loop
+		// frame cancel cannot double-cancel or wait behind another order's settle.
+		const refreshes = owned.filter(
+			(order) =>
+				!gapUnknownOrders.has(order.orderId) &&
+				!isCancelCoolingDown(order.orderId, nowMs) &&
+				nowMs - order.placedAtMs >= refreshMs,
+		);
+		if (refreshes.length > 0) {
+			setState("cancel_pending");
+			const settled = await Promise.allSettled(
+				refreshes.map((order) =>
+					cancelOne(order, "quote_replaced", {
+						path: "refresh",
+						trigger,
+						queueMs: timing.queueMs,
+						decideMs: null,
+						decisionWriteMs: null,
+						correlationId: null,
+					}),
+				),
+			);
+			if (stopping) return;
+			const failure =
+				settled.find(
+					(r): r is PromiseRejectedResult =>
+						r.status === "rejected" && !(r.reason instanceof CancelFailedError),
+				) ??
+				settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+			if (failure) throw failure.reason;
 		}
 		if (stopping) return;
 		for (const [key, fill] of fills) {
