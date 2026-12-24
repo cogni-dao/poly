@@ -1163,6 +1163,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		startedAgoMs?: number | ((index: number) => number);
 		/** Period of a game in play (default 1H). */
 		livePeriod?: string;
+		omitStopReason?: boolean;
 		market?:
 			| typeof LANE.market
 			| { kind: "live_soccer_then_nba" }
@@ -1432,9 +1433,9 @@ describe("market-maker slate (task.1791071066)", () => {
 				return {
 					state: () => (scenario.jobStopped ? "stopped" : "resting"),
 					firstBatchPending: () => scenario.firstBatchPending,
-					...(scenario.stopReason !== undefined
-						? { stopReason: () => scenario.stopReason ?? null }
-						: {}),
+					...(opts.omitStopReason
+						? {}
+						: { stopReason: () => scenario.stopReason ?? null }),
 					...(readHoldings
 						? { holdings: () => readHoldings(assignment.conditionId) }
 						: {}),
@@ -3436,13 +3437,17 @@ describe("market-maker slate (task.1791071066)", () => {
 		});
 
 		it("emits stop_reason on session_stopped entry_revoked (and unknown when absent, null, or empty) (bug.5294)", async () => {
-			const runWith = async (stopReason?: string | null) => {
+			const runWith = async (
+				stopReason?: string | null,
+				omitStopReason = false,
+			) => {
 				const fresh = { value: true };
 				const h = slateLane({
 					maxMarkets: 1,
 					live: games.slice(0, 1),
 					firstEntryWindowMs: 5_000,
 					journal: journalOpts(fresh),
+					...(omitStopReason ? { omitStopReason } : {}),
 				});
 				await h.begin();
 				h.scenario.jobStopped = true;
@@ -3458,7 +3463,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			expect(await runWith("paper_feed_gap_unknown")).toEqual([
 				["spent", "session_stopped", "paper_feed_gap_unknown"],
 			]);
-			expect(await runWith(undefined)).toEqual([
+			expect(await runWith(undefined, true)).toEqual([
 				["spent", "session_stopped", "unknown"],
 			]);
 			expect(await runWith(null)).toEqual([
