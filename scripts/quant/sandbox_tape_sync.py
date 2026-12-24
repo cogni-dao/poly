@@ -19,13 +19,17 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
+
+CACHE_META_FILE = ".cache-meta.json"
 
 ENV_PREFIX_RE = re.compile(r"^[A-Za-z0-9._-]+/$")
 BOOT_ID_RE = re.compile(r"^[A-Za-z0-9._-]*$")
@@ -175,7 +179,12 @@ def select_roots(
         if newest_dt > entry["newestDt"]:
             entry["newestDt"] = newest_dt
             entry["newest"] = newest
-        entry["items"].append({"key": key, "size": size, "lastModified": newest})
+        entry["items"].append({
+            "key": key,
+            "size": size,
+            "etag": _norm_etag(obj.get("ETag")),
+            "lastModified": newest,
+        })
 
     in_window = [
         entry
@@ -221,6 +230,114 @@ def select_roots(
     }
 
 
+def _norm_etag(value: Any) -> str:
+    return str(value or "").strip().strip('"')
+
+
+def compute_manifest_digest(items: Iterable[Mapping[str, Any]], root: str) -> str:
+    rows = sorted(
+        [
+            [
+                str(safe_object_relpath(str(item["key"]), root)),
+                int(item["size"]),
+                _norm_etag(item.get("etag")),
+            ]
+            for item in items
+        ]
+    )
+    payload = json.dumps({"v": 1, "root": root, "items": rows}, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for walk_root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += (Path(walk_root) / name).stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _write_cache_meta(root_dir: Path, payload: Mapping[str, Any]) -> None:
+    root_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = root_dir / CACHE_META_FILE
+    tmp = root_dir / f".{CACHE_META_FILE}.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+        os.replace(tmp, meta_path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def _read_cache_meta(root_dir: Path) -> dict[str, Any]:
+    meta_path = root_dir / CACHE_META_FILE
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def evict_lru_tape_cache(
+    cache_dir: Path,
+    *,
+    max_cache_mb: int = 4096,
+    protected_roots: set[str] | None = None,
+) -> dict[str, Any]:
+    """LRU-evict cached `<env>/<bootId>` directories down to `max_cache_mb`."""
+    if not cache_dir.exists():
+        return {"evictedRoots": 0, "evictedBytes": 0, "cacheBytes": 0}
+    max_bytes = max(max_cache_mb, 0) * 1024 * 1024
+    protected = set(protected_roots or set())
+    entries: list[tuple[float, str, Path, int]] = []
+    total_bytes = 0
+
+    for env_dir in sorted(cache_dir.iterdir()):
+        if not env_dir.is_dir() or env_dir.is_symlink():
+            continue
+        for boot_dir in sorted(env_dir.iterdir()):
+            if not boot_dir.is_dir() or boot_dir.is_symlink():
+                continue
+            root_key = f"{env_dir.name}/{boot_dir.name}"
+            meta = _read_cache_meta(boot_dir)
+            try:
+                last_used = float(meta.get("lastUsedAt") or boot_dir.stat().st_mtime)
+            except (OSError, ValueError):
+                last_used = 0.0
+            size = _dir_size(boot_dir)
+            total_bytes += size
+            entries.append((last_used, root_key, boot_dir, size))
+
+    entries.sort(key=lambda item: (item[0], item[1]))
+    evicted_roots = 0
+    evicted_bytes = 0
+    for _last_used, root_key, boot_dir, size in entries:
+        if total_bytes <= max_bytes:
+            break
+        if root_key in protected:
+            continue
+        shutil.rmtree(boot_dir, ignore_errors=True)
+        total_bytes -= size
+        evicted_roots += 1
+        evicted_bytes += size
+        try:
+            if boot_dir.parent.exists() and not any(boot_dir.parent.iterdir()):
+                boot_dir.parent.rmdir()
+        except OSError:
+            pass
+
+    return {
+        "evictedRoots": evicted_roots,
+        "evictedBytes": evicted_bytes,
+        "cacheBytes": max(total_bytes, 0),
+    }
+
+
 def _default_free_mb(path: Path) -> int:
     probe = path if path.exists() else path.parent
     probe.mkdir(parents=True, exist_ok=True)
@@ -235,8 +352,10 @@ def sync_selected_roots(
     out_dir: Path,
     *,
     max_tape_mb: int = 3072,
+    max_cache_mb: int = 4096,
     min_free_mb: int = 1024,
     free_mb_fn: Callable[[Path], int] = _default_free_mb,
+    now_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     if not selection["selectedRoots"]:
         raise TapeSyncError("no_tape_roots", "no boot roots matched the requested window")
@@ -250,23 +369,58 @@ def sync_selected_roots(
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    protected = {str(r["root"]) for r in selection["selectedRoots"]}
+    # Pre-evict stale cache entries if already over budget before downloading new objects.
+    evict_stats = evict_lru_tape_cache(out_dir, max_cache_mb=max_cache_mb, protected_roots=protected)
+    evicted_roots = evict_stats["evictedRoots"]
+    evicted_bytes = evict_stats["evictedBytes"]
+
     downloaded_objects = 0
     downloaded_bytes = 0
     reused_objects = 0
+    reused_bytes = 0
+    roots_out: list[dict[str, Any]] = []
 
     for root_info in selection["selectedRoots"]:
-        root = root_info["root"]
+        root = str(root_info["root"])
+        boot_id = root.split("/", 1)[1]
         root_dir = out_dir / root
-        for item in selection["_items"][root]:
-            key = item["key"]
+        items = selection["_items"][root]
+        manifest_digest = compute_manifest_digest(items, root)
+        prev_meta = _read_cache_meta(root_dir)
+        prev_etags = prev_meta.get("etagByRel") if isinstance(prev_meta.get("etagByRel"), dict) else {}
+        next_etags: dict[str, str] = {}
+
+        # Remove stray `.part` files left by a SIGKILL/OOM inside this cached root.
+        if root_dir.exists():
+            for part_file in root_dir.rglob("*.part"):
+                part_file.unlink(missing_ok=True)
+
+        for item in items:
+            key = str(item["key"])
             size = int(item["size"])
+            etag = _norm_etag(item.get("etag"))
             rel = safe_object_relpath(key, root)
+            rel_str = str(rel)
             dest = root_dir / rel
-            if dest.exists() and dest.stat().st_size == size:
+            cached_etag = _norm_etag(prev_etags.get(rel_str))
+            etag_ok = (not etag) or (cached_etag == etag)
+            if dest.exists() and dest.stat().st_size == size and etag_ok:
                 reused_objects += 1
+                reused_bytes += size
+                if etag:
+                    next_etags[rel_str] = etag
+                elif cached_etag:
+                    next_etags[rel_str] = cached_etag
                 continue
-            free_mb = free_mb_fn(out_dir)
+
             size_mb = (size + (1024 * 1024) - 1) // (1024 * 1024)
+            free_mb = free_mb_fn(out_dir)
+            if free_mb - size_mb < min_free_mb:
+                reclaimed = evict_lru_tape_cache(out_dir, max_cache_mb=0, protected_roots=protected)
+                evicted_roots += reclaimed["evictedRoots"]
+                evicted_bytes += reclaimed["evictedBytes"]
+                free_mb = free_mb_fn(out_dir)
             if free_mb - size_mb < min_free_mb:
                 raise TapeSyncError(
                     "disk_headroom_low",
@@ -282,10 +436,43 @@ def sync_selected_roots(
                     tmp.unlink(missing_ok=True)
             downloaded_objects += 1
             downloaded_bytes += size
+            if etag:
+                next_etags[rel_str] = etag
+
+        ts = now_fn()
+        _write_cache_meta(
+            root_dir,
+            {
+                "version": 1,
+                "root": root,
+                "bootId": boot_id,
+                "manifestDigest": manifest_digest,
+                "etagByRel": next_etags,
+                "bytes": int(root_info["bytes"]),
+                "objects": int(root_info["objects"]),
+                "lastUsedAt": ts,
+            },
+        )
+        try:
+            os.utime(root_dir, (ts, ts))
+        except OSError:
+            pass
+        roots_out.append(
+            {
+                **root_info,
+                "bootId": boot_id,
+                "path": str(root_dir),
+                "manifestDigest": manifest_digest,
+            }
+        )
+
+    final_evict = evict_lru_tape_cache(out_dir, max_cache_mb=max_cache_mb, protected_roots=protected)
+    evicted_roots += final_evict["evictedRoots"]
+    evicted_bytes += final_evict["evictedBytes"]
 
     return {
         "envPrefix": selection["envPrefix"],
-        "roots": selection["selectedRoots"],
+        "roots": roots_out,
         "totalRoots": selection["totalRoots"],
         "inWindowRoots": selection["inWindowRoots"],
         "selectedBytes": selection["selectedBytes"],
@@ -293,6 +480,11 @@ def sync_selected_roots(
         "downloadedObjects": downloaded_objects,
         "downloadedBytes": downloaded_bytes,
         "reusedObjects": reused_objects,
+        "reusedBytes": reused_bytes,
+        "evictedRoots": evicted_roots,
+        "evictedBytes": evicted_bytes,
+        "cacheBytes": final_evict["cacheBytes"],
+        "maxCacheMb": max_cache_mb,
         "outDir": str(out_dir),
     }
 
@@ -316,6 +508,7 @@ def run_cli(
         p.add_argument("--max-tape-mb", type=int, default=3072)
         if name == "sync":
             p.add_argument("--out", required=True)
+            p.add_argument("--max-cache-mb", type=int, default=4096)
             p.add_argument("--min-free-mb", type=int, default=1024)
 
     args = ap.parse_args(argv)
@@ -341,6 +534,7 @@ def run_cli(
                 selection,
                 Path(args.out),
                 max_tape_mb=args.max_tape_mb,
+                max_cache_mb=args.max_cache_mb,
                 min_free_mb=args.min_free_mb,
                 free_mb_fn=free_mb_fn,
             )

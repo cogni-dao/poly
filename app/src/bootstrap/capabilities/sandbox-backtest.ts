@@ -375,6 +375,7 @@ export function createSandboxBacktestCapability(
 						waveMb: input.waveMb,
 						heapMb: input.heapMb,
 						skipParity: input.skipParity,
+						forceParity: input.forceParity,
 						commitSha: input.commitSha ?? null,
 					},
 					EVENT_NAMES.POLY_BACKTEST_STARTED,

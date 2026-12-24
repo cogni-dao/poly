@@ -71,12 +71,17 @@ export const BacktestStartInputSchema = z
 		heapMb: z.number().int().min(512).max(2560).default(2048),
 		waveMb: z.number().int().min(64).max(1024).default(768),
 		skipParity: z.boolean().default(false),
+		forceParity: z.boolean().default(false),
 		commitSha: z
 			.string()
 			.regex(COMMIT_SHA_RE, "commitSha must be a 40-char lowercase hex SHA")
 			.optional(),
 	})
-	.strict();
+	.strict()
+	.refine((v) => !(v.skipParity && v.forceParity), {
+		message: "skipParity and forceParity cannot both be true",
+		path: ["forceParity"],
+	});
 
 export type BacktestStartInput = z.infer<typeof BacktestStartInputSchema>;
 
@@ -138,6 +143,24 @@ export const BacktestSummarySchema = z.object({
 	replayPeakKb: z.number().int().nonnegative().nullable(),
 	parityPeakKb: z.number().int().nonnegative().nullable(),
 	parityExit: z.number().int(),
+	parityStatus: z
+		.enum([
+			"skipped_requested",
+			"skipped_cached",
+			"ran_forced",
+			"ran_miss",
+			"ran_partial",
+		])
+		.optional(),
+	parityCacheHits: z.number().int().nonnegative().optional(),
+	parityBootsChecked: z.number().int().nonnegative().optional(),
+	tapeReusedObjects: z.number().int().nonnegative().optional(),
+	tapeDownloadedObjects: z.number().int().nonnegative().optional(),
+	tapeEvictedRoots: z.number().int().nonnegative().optional(),
+	tapeCacheBytes: z.number().int().nonnegative().optional(),
+	captureCacheHits: z.number().int().nonnegative().optional(),
+	captureCacheMisses: z.number().int().nonnegative().optional(),
+	captureCacheBytes: z.number().int().nonnegative().optional(),
 	parity: z
 		.object({
 			orders: z.number().nullable(),

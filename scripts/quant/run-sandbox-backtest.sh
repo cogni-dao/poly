@@ -12,12 +12,14 @@
 #   3. Lazily installs and caches Python (nautilus_trader[polymarket]==1.231.0, pyarrow, s3fs,
 #      boto3) and minimal Node deps (tsx + zod pinned from package.json) inside
 #      $BACKTEST_CACHE_DIR — keeping the standard node-template-sandbox image unchanged.
-#   4. Syncs boot roots using paginated boto3 (scripts/quant/sandbox_tape_sync.py) with
-#      disk-headroom checks (single listing pass).
-#   5. Runs sidecars/paper-trader/replay_tape.py (unless skipParity=true).
-#   6. Converts and replays in sequential waves (planner-replay-tape.py --wave-mb +
-#      planner-replay.ts --delete-captures --save-runs/--load-runs) at nice 19.
-#   7. Writes structured summary.json and status.json, removes temp tape/captures, frees lock.
+#   4. Syncs boot roots into the persistent LRU tape cache ($BACKTEST_CACHE_DIR/tape,
+#      capped at 4 GiB) via scripts/quant/sandbox_tape_sync.py, reusing objects by size/ETag.
+#   5. Runs sidecars/paper-trader/replay_tape.py only on boots lacking a matching parity
+#      marker in $BACKTEST_CACHE_DIR/parity (unless skipParity=true or forceParity=true).
+#   6. Reuses per-boot gzipped captures from $BACKTEST_CACHE_DIR/captures (capped at 2 GiB
+#      LRU), converting cache misses in sequential waves and replaying in waves at nice 19.
+#   7. Writes structured summary.json and status.json, removes run-local $WORK_DIR (preserving
+#      persistent caches), and frees lock.
 #
 # Usage: bash scripts/quant/run-sandbox-backtest.sh <request.json>
 
@@ -49,7 +51,12 @@ unset SANDBOX_EXECD_TOKEN GH_TOKEN || true
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 STARTED_EPOCH="$(date +%s)"
 MAX_TAPE_MB="${BACKTEST_MAX_TAPE_MB:-3072}"
+TAPE_CACHE_MB="${BACKTEST_TAPE_CACHE_MB:-4096}"
+CAPTURE_CACHE_MB="${BACKTEST_CAPTURE_CACHE_MB:-2048}"
 MIN_FREE_MB="${BACKTEST_MIN_FREE_MB:-1024}"
+TAPE_CACHE_DIR="${CACHE_DIR}/tape"
+CAPTURE_CACHE_DIR="${CACHE_DIR}/captures"
+PARITY_CACHE_DIR="${CACHE_DIR}/parity"
 OWNS_LOCK=0
 TERMINAL_WRITTEN=0
 
@@ -65,6 +72,7 @@ VERSUS=""
 HEAP_MB=""
 WAVE_MB=""
 SKIP_PARITY=""
+FORCE_PARITY=""
 
 write_status() {
   local status="$1" phase="$2" error_code="${3:-}" message="${4:-}"
@@ -145,6 +153,7 @@ VERSUS="$(jq -r 'if has("versus") then (.versus // "") else "R,pairSum=0.98,inve
 HEAP_MB="$(jq -r '.heapMb // 2048' "$REQUEST_FILE")"
 WAVE_MB="$(jq -r '.waveMb // 768' "$REQUEST_FILE")"
 SKIP_PARITY="$(jq -r '.skipParity // false' "$REQUEST_FILE")"
+FORCE_PARITY="$(jq -r '.forceParity // false' "$REQUEST_FILE")"
 
 # Strict parameter validation before touching disk or lock.
 [[ "$RUN_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || fail_with "invalid_request" "runId must be a lowercase UUID" 1
@@ -157,6 +166,10 @@ SKIP_PARITY="$(jq -r '.skipParity // false' "$REQUEST_FILE")"
 [[ "$HEAP_MB" =~ ^[0-9]+$ ]] && [ "$HEAP_MB" -ge 512 ] && [ "$HEAP_MB" -le 2560 ] || fail_with "invalid_request" "heapMb must be 512..2560" 1
 [[ "$WAVE_MB" =~ ^[0-9]+$ ]] && [ "$WAVE_MB" -ge 64 ] && [ "$WAVE_MB" -le 1024 ] || fail_with "invalid_request" "waveMb must be 64..1024" 1
 [ "$SKIP_PARITY" = "true" ] || [ "$SKIP_PARITY" = "false" ] || fail_with "invalid_request" "skipParity must be boolean" 1
+[ "$FORCE_PARITY" = "true" ] || [ "$FORCE_PARITY" = "false" ] || fail_with "invalid_request" "forceParity must be boolean" 1
+if [ "$SKIP_PARITY" = "true" ] && [ "$FORCE_PARITY" = "true" ]; then
+  fail_with "invalid_request" "skipParity and forceParity cannot both be true" 1
+fi
 
 # Fail closed before installing if any read-only tape credential is absent.
 missing_vars=()
@@ -320,9 +333,9 @@ peak_kb() {
 }
 
 write_status "running" "syncing"
+mkdir -p "$TAPE_CACHE_DIR" "$CAPTURE_CACHE_DIR" "$PARITY_CACHE_DIR"
 SYNC_JSON="${WORK_DIR}/sync.json"
 SYNC_ERR="${WORK_DIR}/sync.err"
-TAPE_DIR="${WORK_DIR}/tape"
 if ! POLY_TAPE_S3_ENDPOINT="$S3_ENDPOINT" \
      POLY_TAPE_S3_BUCKET="$S3_BUCKET" \
      POLY_TAPE_S3_READ_KEY_ID="$S3_READ_KEY_ID" \
@@ -332,8 +345,9 @@ if ! POLY_TAPE_S3_ENDPOINT="$S3_ENDPOINT" \
        --boot-id "$BOOT_ID" \
        --since-hours "$SINCE_HOURS" \
        --max-roots "$MAX_ROOTS" \
-       --out "$TAPE_DIR" \
+       --out "$TAPE_CACHE_DIR" \
        --max-tape-mb "$MAX_TAPE_MB" \
+       --max-cache-mb "$TAPE_CACHE_MB" \
        --min-free-mb "$MIN_FREE_MB" > "$SYNC_JSON" 2> "$SYNC_ERR"; then
   code="$(jq -r '.errorCode // "tape_sync_failed"' "$SYNC_ERR" 2>/dev/null || echo "tape_sync_failed")"
   msg="$(jq -r '.message // "failed to sync tape objects"' "$SYNC_ERR" 2>/dev/null || echo "failed to sync tape objects")"
@@ -341,67 +355,203 @@ if ! POLY_TAPE_S3_ENDPOINT="$S3_ENDPOINT" \
 fi
 unset S3_ENDPOINT S3_BUCKET S3_READ_KEY_ID S3_READ_SECRET
 
+# Per-boot parity marker check (keyed by bootId + nautilus_trader version + replay_tape.py sha256 + manifestDigest).
+NAUTILUS_VER="$("$PY_BIN" -c 'import importlib.metadata; print(importlib.metadata.version("nautilus_trader"))' 2>/dev/null || echo "unknown")"
+PARITY_PLAN_JSON="${WORK_DIR}/parity-plan.json"
+PARITY_ERR="${WORK_DIR}/parity-plan.err"
+if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" parity-plan \
+  --sync-json "$SYNC_JSON" \
+  --parity-dir "$PARITY_CACHE_DIR" \
+  --replay-tape "$REPO_DIR/sidecars/paper-trader/replay_tape.py" \
+  --nautilus-version "$NAUTILUS_VER" \
+  --skip-parity "$SKIP_PARITY" \
+  --force-parity "$FORCE_PARITY" > "$PARITY_PLAN_JSON" 2> "$PARITY_ERR"; then
+  code="$(jq -r '.errorCode // "invalid_request"' "$PARITY_ERR" 2>/dev/null || echo "invalid_request")"
+  msg="$(jq -r '.message // "failed to plan parity"' "$PARITY_ERR" 2>/dev/null || echo "failed to plan parity")"
+  fail_with "$code" "$msg" 1
+fi
+PARITY_STATUS="$(jq -r '.status' "$PARITY_PLAN_JSON")"
+PARITY_CACHE_HITS="$(jq -r '.cacheHits // 0' "$PARITY_PLAN_JSON")"
+PARITY_BOOTS_CHECKED="$(jq -r '.bootsChecked // 0' "$PARITY_PLAN_JSON")"
+mapfile -t PARITY_ROOTS < <(jq -r '.bootsToRun[].path' "$PARITY_PLAN_JSON")
+
 PARITY_EXIT=0
-if [ "$SKIP_PARITY" = "false" ]; then
+if [ "${#PARITY_ROOTS[@]}" -gt 0 ]; then
   write_status "running" "replay_tape"
   if ! run_timed "${WORK_DIR}/parity-rss.txt" "$PY_BIN" "$REPO_DIR/sidecars/paper-trader/replay_tape.py" \
-    "${TAPE_DIR}/${ENV_PREFIX%/}" --json "$REPLAY_JSON" --md "$REPLAY_MD" > /dev/null; then
+    "${PARITY_ROOTS[@]}" --json "$REPLAY_JSON" --md "$REPLAY_MD" > /dev/null; then
     PARITY_EXIT=1
     echo "[backtest] WARNING: replay_tape.py exited non-zero; continuing to planner replay" >&2
   fi
+  if [ "$NAUTILUS_VER" != "unknown" ]; then
+    "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" parity-record \
+      --plan-json "$PARITY_PLAN_JSON" \
+      --parity-dir "$PARITY_CACHE_DIR" \
+      --replay-tape "$REPO_DIR/sidecars/paper-trader/replay_tape.py" \
+      --nautilus-version "$NAUTILUS_VER" \
+      --report-json "$REPLAY_JSON" \
+      --parity-exit "$PARITY_EXIT" > /dev/null || echo "[backtest] WARNING: failed to record parity marker" >&2
+  fi
 fi
 
-# Sequential wave loop: peak RAM is max(convert, replay); peak disk is tape + one wave.
+# Purge incomplete capture cache dirs stranded by SIGKILL and enforce LRU ceiling.
+"$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-evict \
+  --capture-dir "$CAPTURE_CACHE_DIR" \
+  --max-cache-mb "$CAPTURE_CACHE_MB" > /dev/null
+
+# Per-boot persistent `.jsonl.gz` capture cache; convert only misses in sequential waves.
+GAMMA_CACHE="${CACHE_DIR}/gamma-cache.json"
+CAP_ENTRIES_JSON="${WORK_DIR}/capture-entries.json"
+printf '[]' > "$CAP_ENTRIES_JSON"
+capture_hits=0
+capture_misses=0
+capture_cache_bytes=0
+convert_idx=0
+CONVERT_RSS_FILES=()
+ROOT_COUNT="$(jq -r '.roots | length' "$SYNC_JSON")"
+for ((ri=0; ri<ROOT_COUNT; ri++)); do
+  r_boot="$(jq -r ".roots[$ri].bootId" "$SYNC_JSON")"
+  r_path="$(jq -r ".roots[$ri].path" "$SYNC_JSON")"
+  r_digest="$(jq -r ".roots[$ri].manifestDigest" "$SYNC_JSON")"
+
+  lookup_json="${WORK_DIR}/cap-lookup-${ri}.json"
+  if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-lookup \
+    --capture-dir "$CAPTURE_CACHE_DIR" \
+    --boot-id "$r_boot" \
+    --converter "$SCRIPT_DIR/planner-replay-tape.py" \
+    --manifest-digest "$r_digest" > "$lookup_json"; then
+    fail_with "convert_failed" "capture cache lookup failed for ${r_boot}" 1
+  fi
+
+  if [ "$(jq -r '.hit' "$lookup_json")" = "true" ]; then
+    capture_hits=$((capture_hits + 1))
+    jq -sc '.[0] + [.[1]]' "$CAP_ENTRIES_JSON" "$lookup_json" > "${CAP_ENTRIES_JSON}.tmp"
+    mv "${CAP_ENTRIES_JSON}.tmp" "$CAP_ENTRIES_JSON"
+    continue
+  fi
+
+  capture_misses=$((capture_misses + 1))
+  boot_raw_dir="${WORK_DIR}/raw-${ri}"
+  boot_stage_dir="${WORK_DIR}/stage-${ri}"
+  boot_manifest="${WORK_DIR}/manifest-${ri}.json"
+  mkdir -p "$boot_raw_dir" "$boot_stage_dir"
+  from=""
+  cwave=0
+  while :; do
+    cwave=$((cwave + 1))
+    convert_idx=$((convert_idx + 1))
+    write_status "running" "convert_${r_boot}_${cwave}"
+    check_disk "$WORK_DIR" "$((MIN_FREE_MB + WAVE_MB))" "convert ${r_boot} wave ${cwave}"
+    rm -rf "$boot_raw_dir"
+    mkdir -p "$boot_raw_dir"
+    rss_file="${WORK_DIR}/convert-rss-${convert_idx}.txt"
+    CONVERT_RSS_FILES+=("$rss_file")
+    convert_cmd=("$PY_BIN" -I "$SCRIPT_DIR/planner-replay-tape.py" --tape "$r_path" --out "$boot_raw_dir" --gamma-cache "$GAMMA_CACHE" --wave-mb "$WAVE_MB")
+    if [ -n "$from" ]; then
+      convert_cmd+=(--from "$from")
+    fi
+    if ! run_timed "$rss_file" "${convert_cmd[@]}" > "${WORK_DIR}/convert-${convert_idx}.json"; then
+      fail_with "convert_failed" "planner-replay-tape.py failed for ${r_boot} wave ${cwave}" 1
+    fi
+    if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-stage-wave \
+      --raw-dir "$boot_raw_dir" \
+      --staging-dir "$boot_stage_dir" \
+      --manifest "$boot_manifest" > /dev/null; then
+      fail_with "convert_failed" "failed to compress capture wave for ${r_boot}" 1
+    fi
+    next="$(jq -r '.next // empty' "${WORK_DIR}/convert-${convert_idx}.json")"
+    if [ -n "$next" ] && [ "$next" = "$from" ]; then
+      fail_with "wave_stalled" "convert wave ${cwave} made no progress at slug ${next}" 1
+    fi
+    if [ -z "$next" ]; then
+      break
+    fi
+    from="$next"
+  done
+  rm -rf "$boot_raw_dir"
+
+  commit_json="${WORK_DIR}/cap-commit-${ri}.json"
+  if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-commit \
+    --capture-dir "$CAPTURE_CACHE_DIR" \
+    --staging-dir "$boot_stage_dir" \
+    --boot-id "$r_boot" \
+    --converter "$SCRIPT_DIR/planner-replay-tape.py" \
+    --manifest-digest "$r_digest" \
+    --manifest "$boot_manifest" \
+    --max-cache-mb "$CAPTURE_CACHE_MB" \
+    --protected-json "$CAP_ENTRIES_JSON" > "$commit_json"; then
+    fail_with "convert_failed" "failed to commit capture cache for ${r_boot}" 1
+  fi
+  capture_cache_bytes="$(jq -r '.cacheBytes // 0' "$commit_json")"
+  jq -sc '.[0] + [.[1]]' "$CAP_ENTRIES_JSON" "$commit_json" > "${CAP_ENTRIES_JSON}.tmp"
+  mv "${CAP_ENTRIES_JSON}.tmp" "$CAP_ENTRIES_JSON"
+done
+if [ "$capture_cache_bytes" -eq 0 ]; then
+  capture_cache_bytes="$("$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-evict --capture-dir "$CAPTURE_CACHE_DIR" --max-cache-mb "$CAPTURE_CACHE_MB" | jq -r '.cacheBytes // 0')"
+fi
+
+# Sequential replay wave loop: materialize one wave of uncompressed `.jsonl`, replay, delete.
+REPLAY_PLAN_JSON="${WORK_DIR}/replay-plan.json"
+if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" replay-plan \
+  --entries-json "$CAP_ENTRIES_JSON" \
+  --wave-mb "$WAVE_MB" > "$REPLAY_PLAN_JSON"; then
+  fail_with "replay_failed" "failed to plan replay waves" 1
+fi
+TOTAL_WAVES="$(jq -r '.waves | length' "$REPLAY_PLAN_JSON")"
+if [ "$TOTAL_WAVES" -eq 0 ]; then
+  fail_with "convert_failed" "no capture files generated across selected boots" 1
+fi
+
 CAPTURES_DIR="${WORK_DIR}/captures"
 RUNS_JSON="${WORK_DIR}/runs.json"
-mkdir -p "$CAPTURES_DIR"
 : > "$PLANNER_OUT"
 export NODE_OPTIONS="--max-old-space-size=${HEAP_MB}"
-
-waves=0
-from=""
 max_wave_bytes=0
-while :; do
-  waves=$((waves + 1))
-  write_status "running" "planner_wave_${waves}"
-  check_disk "$WORK_DIR" "$((MIN_FREE_MB + WAVE_MB))" "wave ${waves} convert"
-
-  convert_cmd=("$PY_BIN" -I "$SCRIPT_DIR/planner-replay-tape.py" --tape "${TAPE_DIR}/${ENV_PREFIX%/}" --out "$CAPTURES_DIR" --wave-mb "$WAVE_MB")
-  if [ -n "$from" ]; then
-    convert_cmd+=(--from "$from")
+REPLAY_RSS_FILES=()
+for ((wi=0; wi<TOTAL_WAVES; wi++)); do
+  wave_num=$((wi + 1))
+  write_status "running" "planner_wave_${wave_num}"
+  check_disk "$WORK_DIR" "$((MIN_FREE_MB + WAVE_MB))" "replay wave ${wave_num}"
+  rm -rf "$CAPTURES_DIR"
+  mkdir -p "$CAPTURES_DIR"
+  wave_json="${WORK_DIR}/wave-${wave_num}.json"
+  jq -c ".waves[$wi]" "$REPLAY_PLAN_JSON" > "$wave_json"
+  mat_json="${WORK_DIR}/materialize-${wave_num}.json"
+  if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" materialize-wave \
+    --wave-json "$wave_json" \
+    --out-dir "$CAPTURES_DIR" > "$mat_json"; then
+    fail_with "replay_failed" "failed to materialize replay wave ${wave_num}" 1
   fi
-  if ! run_timed "${WORK_DIR}/convert-rss-${waves}.txt" "${convert_cmd[@]}" > "${WORK_DIR}/convert-${waves}.json"; then
-    fail_with "convert_failed" "planner-replay-tape.py failed on wave ${waves}" 1
-  fi
-
-  next="$(jq -r '.next // empty' "${WORK_DIR}/convert-${waves}.json")"
-  wave_bytes="$(jq -r '.waveBytes // 0' "${WORK_DIR}/convert-${waves}.json")"
+  wave_bytes="$(jq -r '.rawBytes // 0' "$mat_json")"
   if [ "$wave_bytes" -gt "$max_wave_bytes" ]; then
     max_wave_bytes="$wave_bytes"
   fi
-  if [ -n "$next" ] && [ "$next" = "$from" ]; then
-    fail_with "wave_stalled" "wave ${waves} made no progress at slug ${next}" 1
-  fi
 
+  rss_file="${WORK_DIR}/replay-rss-${wave_num}.txt"
+  REPLAY_RSS_FILES+=("$rss_file")
   replay_cmd=("$TSX_BIN" "$SCRIPT_DIR/planner-replay.ts" --capture "$CAPTURES_DIR" --config "$CONFIG" --versus "$VERSUS" --delete-captures)
-  if [ "$waves" -gt 1 ]; then
+  if [ "$wave_num" -gt 1 ]; then
     replay_cmd+=(--load-runs "$RUNS_JSON")
   fi
-  if [ -n "$next" ]; then
+  if [ "$wave_num" -lt "$TOTAL_WAVES" ]; then
     replay_cmd+=(--save-runs "$RUNS_JSON")
   fi
-  if ! (cd "$REPO_DIR" && run_timed "${WORK_DIR}/replay-rss-${waves}.txt" "${replay_cmd[@]}") >> "$PLANNER_OUT"; then
-    fail_with "replay_failed" "planner-replay.ts failed on wave ${waves}" 1
+  if ! (cd "$REPO_DIR" && run_timed "$rss_file" "${replay_cmd[@]}") >> "$PLANNER_OUT"; then
+    fail_with "replay_failed" "planner-replay.ts failed on wave ${wave_num}" 1
   fi
-
-  if [ -z "$next" ]; then
-    break
-  fi
-  from="$next"
 done
+waves="$TOTAL_WAVES"
 
-CONVERT_PEAK_KB="$(peak_kb "${WORK_DIR}"/convert-rss-*.txt)"
-REPLAY_PEAK_KB="$(peak_kb "${WORK_DIR}"/replay-rss-*.txt)"
+if [ "${#CONVERT_RSS_FILES[@]}" -gt 0 ]; then
+  CONVERT_PEAK_KB="$(peak_kb "${CONVERT_RSS_FILES[@]}")"
+else
+  CONVERT_PEAK_KB="null"
+fi
+if [ "${#REPLAY_RSS_FILES[@]}" -gt 0 ]; then
+  REPLAY_PEAK_KB="$(peak_kb "${REPLAY_RSS_FILES[@]}")"
+else
+  REPLAY_PEAK_KB="null"
+fi
 PARITY_PEAK_KB="$(peak_kb "${WORK_DIR}"/parity-rss.txt)"
 DURATION_SECONDS="$(( $(date +%s) - STARTED_EPOCH ))"
 if [ "$DURATION_SECONDS" -lt 0 ]; then DURATION_SECONDS=0; fi
@@ -430,6 +580,12 @@ jq -nc \
   --argjson replayPeakKb "$REPLAY_PEAK_KB" \
   --argjson parityPeakKb "$PARITY_PEAK_KB" \
   --argjson parityExit "$PARITY_EXIT" \
+  --arg parityStatus "$PARITY_STATUS" \
+  --argjson parityCacheHits "$PARITY_CACHE_HITS" \
+  --argjson parityBootsChecked "$PARITY_BOOTS_CHECKED" \
+  --argjson captureCacheHits "$capture_hits" \
+  --argjson captureCacheMisses "$capture_misses" \
+  --argjson captureCacheBytes "$capture_cache_bytes" \
   --argjson parity "$PARITY_JSON" \
   --argjson plannerSummary "$PLANNER_LINES_JSON" \
   --slurpfile sync "$SYNC_JSON" \
@@ -453,10 +609,20 @@ jq -nc \
     replayPeakKb: $replayPeakKb,
     parityPeakKb: $parityPeakKb,
     parityExit: $parityExit,
+    parityStatus: $parityStatus,
+    parityCacheHits: $parityCacheHits,
+    parityBootsChecked: $parityBootsChecked,
+    tapeReusedObjects: ($sync[0].reusedObjects // 0),
+    tapeDownloadedObjects: ($sync[0].downloadedObjects // 0),
+    tapeEvictedRoots: ($sync[0].evictedRoots // 0),
+    tapeCacheBytes: ($sync[0].cacheBytes // 0),
+    captureCacheHits: $captureCacheHits,
+    captureCacheMisses: $captureCacheMisses,
+    captureCacheBytes: $captureCacheBytes,
     parity: $parity,
     tapeBytes: ($sync[0].selectedBytes // 0),
     tapeObjects: ($sync[0].selectedObjects // 0),
-    roots: ($sync[0].roots // []),
+    roots: (($sync[0].roots // []) | map({root, objects, bytes, newest})),
     plannerSummary: $plannerSummary,
     durationSeconds: $durationSeconds,
     startedAt: $startedAt,

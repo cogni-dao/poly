@@ -5,10 +5,11 @@
  * Module: `@app/api/v1/poly/backtest`
  * Purpose: Launch a hosted market-tape backtest inside the isolated `poly-sandbox`
  *   worker (`POST`), replacing GitHub Actions dispatch once sandbox read keys are granted.
- * Scope: Thin HTTP adapter. Admin-gated (`requireAdminSession`, accepting SIWE same-origin
- *   sessions or admin-bound agent bearer keys — never unprivileged self-registered agents).
+ * Scope: Thin HTTP adapter. Authorized via `requireBacktestAccess` (`agentAuthority`: node
+ *   admin session/bearer OR bearer agent holding live `poly.backtest:run` grant; never
+ *   unprivileged self-registered agents).
  * Invariants:
- *   - ADMIN_GATED: unauthorized -> 401, non-admin -> 403, authz outage -> 503, cookie CSRF checked.
+ *   - GRANT_OR_ADMIN_GATED: unauthorized -> 401, denied -> 403, authz outage -> 503, cookie CSRF checked.
  *   - NO_SECRETS_IN_REQUEST: credentials live only on the sandbox lease.
  *   - MAX_ONE_ACTIVE_RUN: concurrent launch returns 409 `backtest_already_running`.
  *   - FAIL_CLOSED: missing sandbox config or tape secrets return 503.
@@ -17,7 +18,7 @@
  */
 
 import { NextResponse } from "next/server";
-import { requireAdminSession } from "@/app/(admin)/_lib/admin-session";
+import { requireBacktestAccess } from "@/app/api/v1/poly/backtest/_auth";
 import { createSandboxBacktestCapability } from "@/bootstrap/capabilities/sandbox-backtest";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
@@ -45,8 +46,12 @@ function getBacktestCapability() {
 export const POST = wrapRouteHandlerWithLogging(
 	{ routeId: "poly.backtest.start", auth: { mode: "none" } },
 	async (_ctx, request) => {
-		const admin = await requireAdminSession(request, "poly.backtest.start");
-		if (!admin.ok) return admin.response;
+		const access = await requireBacktestAccess(
+			request,
+			"poly.backtest.start",
+			"poly.backtest.start",
+		);
+		if (!access.ok) return access.response;
 
 		let body: unknown = {};
 		const raw = await request.text();

@@ -86,9 +86,11 @@ class TestRunSandboxBacktest(unittest.TestCase):
             (node_cache / "node_modules" / ".bin").mkdir(parents=True)
             (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
             seen_marker = cur_run / "seen-keep.txt"
+            seen_args = cur_run / "seen-args.txt"
             fake_py = venv_bin / "python"
             fake_py.write_text(
                 f"#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$@\" > '{seen_args}'\n"
                 f"[ -f '{keep_file}' ] && echo present > '{seen_marker}' || echo missing > '{seen_marker}'\n"
                 f"echo '{{\"errorCode\":\"stop_after_cleanup\",\"message\":\"test\"}}' >&2\n"
                 f"exit 1\n"
@@ -115,9 +117,40 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertFalse((sym_run / "work").exists() or (sym_run / "work").is_symlink())
             self.assertTrue(outside_sentinel.exists())
 
+            # Persistent tape cache dir passed to sync with 4096 MiB LRU ceiling.
+            sync_args = seen_args.read_text().splitlines()
+            self.assertIn(str(cache / "tape"), sync_args)
+            self.assertIn("--max-cache-mb", sync_args)
+            self.assertIn("4096", sync_args)
+
             # Current run's work/ survived the stale-work sweep (and cleanup EXIT removed it after exit).
             self.assertEqual(seen_marker.read_text().strip(), "present")
             self.assertEqual(json.loads((cur_run / "status.json").read_text())["errorCode"], "stop_after_cleanup")
+
+    def test_rejects_skip_parity_and_force_parity_together(self) -> None:
+        bash_bin = _find_bash()
+        if not _bash_has_mapfile(bash_bin):
+            self.skipTest(f"{bash_bin} lacks mapfile (bash >= 4 required)")
+
+        run_id = "22222222-3333-4444-8555-666666666666"
+        with tempfile.TemporaryDirectory() as tmp:
+            cur_run = Path(tmp) / "backtest" / "runs" / run_id
+            cur_run.mkdir(parents=True)
+            req_file = cur_run / "request.json"
+            req_file.write_text(json.dumps({"runId": run_id, "skipParity": True, "forceParity": True}))
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "BACKTEST_ROOT": str(Path(tmp) / "backtest"),
+                "BACKTEST_CACHE_DIR": str(Path(tmp) / "cache"),
+                "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                "POLY_TAPE_S3_BUCKET": "bucket",
+                "POLY_TAPE_S3_READ_KEY_ID": "key",
+                "POLY_TAPE_S3_READ_SECRET": "secret",
+            }
+            res = subprocess.run([bash_bin, str(RUNNER), str(req_file)], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1)
+            status = json.loads((cur_run / "status.json").read_text())
+            self.assertEqual(status["errorCode"], "invalid_request")
 
 
 if __name__ == "__main__":

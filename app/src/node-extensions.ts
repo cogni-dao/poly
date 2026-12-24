@@ -5,11 +5,13 @@
  * Module: `@/node-extensions`
  * Purpose: Poly's ONE node composition root for the shared identity plane (https://node-template.cognidao.org/knowledge/node-plugin-architecture): what Poly adds to
  *   the baseline of `@cogni/agent-grants`, declared through `@cogni/extension-kit` and read by `bootstrap/agent-authority.ts`.
- * Scope: Declarations only (data, no code at run time). Two route-only capabilities. (1) Poly's agent-reachable quant and copy-trade reads carry the
+ * Scope: Declarations only (data, no code at run time). Three route-only capabilities. (1) Poly's agent-reachable quant and copy-trade reads carry the
  *   shared `account:read` grant ("Read your account data", kind `account`): the account owner approves it on `/profile`, and the delegated SELECT policies
  *   (migration 0093) call the same `agent_has_scope()` the package uses. (2) story.5037: the copy-setup write routes carry Poly's own `poly.account:write`
  *   ("Change your account settings", kind `account`, until Off): the agent may change the account's settings the same as the owner can. The delegated
- *   INSERT/UPDATE policies (migration 0109) test it with `agent_has_scope()` too.
+ *   INSERT/UPDATE policies (migration 0109) test it with `agent_has_scope()` too. (3) task.1791071242: the hosted sandbox backtest routes carry
+ *   `poly.backtest:run` ("Run market-tape backtests", kind `node`, `subject: "member"`): bearer agents need a live node role while browser sessions
+ *   still require node-admin check in `_auth.ts`.
  * Invariants:
  *   - DECLARE_NEVER_BUILD: Poly builds no grant table. `account:read` is the baseline scope; its `requires` is imported from the
  *     released `core__account_credits_read` contract, never retyped (SCOPE_DECLARED_ONCE: a retyped copy would drift from the shared label). Poly's one
@@ -23,7 +25,10 @@
  */
 
 import { defineNodeExtensions } from "@cogni/extension-kit";
-import { POLY_ACCOUNT_WRITE_SCOPE } from "@cogni/poly-node-contracts";
+import {
+	POLY_ACCOUNT_WRITE_SCOPE,
+	POLY_BACKTEST_RUN_SCOPE,
+} from "@cogni/poly-node-contracts";
 import { accountCreditsReadContract } from "@cogni-dao/ai-tools";
 
 /** The `routeId` of every Poly route that serves an account's data under `account:read` (the published account-read operations). */
@@ -88,6 +93,30 @@ export const POLY_ACCOUNT_WRITE_REQUIRES = {
 		"Change copy targets and trading settings on this account, like you can.",
 } as const;
 
+/**
+ * task.1791071242: route ids for starting and polling hosted market-tape backtests on `poly-sandbox`.
+ */
+export const POLY_BACKTEST_RUN_ROUTE_IDS = [
+	"poly.backtest.start",
+	"poly.backtest.status",
+] as const;
+
+/** The capability id of Poly's hosted sandbox backtest runner (task.1791071242). */
+export const POLY_BACKTEST_RUN_CAPABILITY = "poly.backtest_run" as const;
+
+/**
+ * "Run market-tape backtests": node-kind, route-only scope. Approved via `/admin/ai-access` for
+ * bearer agents; human browser sessions still require node-admin check in `_auth.ts`.
+ */
+export const POLY_BACKTEST_RUN_REQUIRES = {
+	scope: POLY_BACKTEST_RUN_SCOPE,
+	kind: "node",
+	subject: "member",
+	label: "Run market-tape backtests",
+	description:
+		"Start and read hosted market-tape backtests on the node sandbox.",
+} as const;
+
 export const nodeExtensions = defineNodeExtensions({
 	routes: {
 		routeOnlyCapabilities: {
@@ -98,6 +127,10 @@ export const nodeExtensions = defineNodeExtensions({
 			[POLY_ACCOUNT_WRITE_CAPABILITY]: {
 				requires: POLY_ACCOUNT_WRITE_REQUIRES,
 				routes: POLY_ACCOUNT_WRITE_ROUTE_IDS,
+			},
+			[POLY_BACKTEST_RUN_CAPABILITY]: {
+				requires: POLY_BACKTEST_RUN_REQUIRES,
+				routes: POLY_BACKTEST_RUN_ROUTE_IDS,
 			},
 		},
 	},

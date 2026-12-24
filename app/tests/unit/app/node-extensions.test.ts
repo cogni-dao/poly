@@ -36,6 +36,8 @@ import {
   POLY_ACCOUNT_READ_ROUTE_IDS,
   POLY_ACCOUNT_WRITE_CAPABILITY,
   POLY_ACCOUNT_WRITE_ROUTE_IDS,
+  POLY_BACKTEST_RUN_CAPABILITY,
+  POLY_BACKTEST_RUN_ROUTE_IDS,
 } from "@/node-extensions";
 
 const apiRoot = path.resolve(import.meta.dirname, "../../../src/app");
@@ -78,13 +80,19 @@ function getRouteId(source: string, readFacade: (specifier: string) => string | 
 }
 
 describe("poly node extensions: the quant read is the shared account:read grant", () => {
-  it("declares the read and write route-only capabilities, prefixed poly.; the only own scope is poly.account:write", () => {
+  it("declares the read, write, and backtest route-only capabilities, prefixed poly.; own scopes are poly.account:write and poly.backtest:run", () => {
     const capabilities = nodeExtensions.routes?.routeOnlyCapabilities ?? {};
-    expect(Object.keys(capabilities)).toEqual([POLY_ACCOUNT_READ_CAPABILITY, POLY_ACCOUNT_WRITE_CAPABILITY]);
+    expect(Object.keys(capabilities)).toEqual([
+      POLY_ACCOUNT_READ_CAPABILITY,
+      POLY_ACCOUNT_WRITE_CAPABILITY,
+      POLY_BACKTEST_RUN_CAPABILITY,
+    ]);
     expect(POLY_ACCOUNT_READ_CAPABILITY.startsWith("poly.")).toBe(true);
     expect(POLY_ACCOUNT_WRITE_CAPABILITY.startsWith("poly.")).toBe(true);
+    expect(POLY_BACKTEST_RUN_CAPABILITY.startsWith("poly.")).toBe(true);
     expect(capabilities[POLY_ACCOUNT_READ_CAPABILITY]?.requires.scope).toBe("account:read");
     expect(capabilities[POLY_ACCOUNT_WRITE_CAPABILITY]?.requires.scope).toBe("poly.account:write");
+    expect(capabilities[POLY_BACKTEST_RUN_CAPABILITY]?.requires.scope).toBe("poly.backtest:run");
     expect(nodeExtensions.tools).toBeUndefined();
     expect(nodeExtensions.routes?.sameDoorRoutes).toBeUndefined();
   });
@@ -126,12 +134,38 @@ describe("poly node extensions: the quant read is the shared account:read grant"
     for (const routeId of POLY_ACCOUNT_WRITE_ROUTE_IDS) expect(ids, routeId).toContain(routeId);
   });
 
+  it("makes poly.backtest:run declared, node-kind and askable, and lists real backtest routeIds (task.1791071242)", () => {
+    const catalog = buildPermissionCatalog(
+      buildRequiresById(contracts.map((contract) => ({ id: contract.name, requires: contract.requires }))),
+      nodeExtensions.routes
+    );
+    expect(catalog.declaredScopes).toContain("poly.backtest:run");
+    expect(catalog.scopeKinds["poly.backtest:run"]).toBe("node");
+    expect(catalog.askableScopes).toContain("poly.backtest:run");
+    const permission = catalog.permissions.find((entry) => entry.scope === "poly.backtest:run");
+    expect(permission?.label).toBe("Run market-tape backtests");
+
+    const files = [
+      "api/v1/poly/backtest/route.ts",
+      "api/v1/poly/backtest/[runId]/route.ts",
+    ];
+    const ids = files.flatMap((file) =>
+      [...readFileSync(path.join(apiRoot, file), "utf8").matchAll(/routeId:\s*"([^"]+)"/g)].map((match) => match[1])
+    );
+    for (const routeId of POLY_BACKTEST_RUN_ROUTE_IDS) expect(ids, routeId).toContain(routeId);
+  });
+
   it("keeps every baseline entry and adds only Poly's capability (an empty module changes nothing)", () => {
     const baseline = composeAgentRoutes(undefined);
     expect(Object.keys(routes.sameDoorRoutes)).toEqual(Object.keys(baseline.sameDoorRoutes));
     expect(routes.noRouteTwin).toEqual(baseline.noRouteTwin);
     expect(Object.keys(routes.routeOnlyCapabilities).sort()).toEqual(
-      [...Object.keys(baseline.routeOnlyCapabilities), POLY_ACCOUNT_READ_CAPABILITY, POLY_ACCOUNT_WRITE_CAPABILITY].sort()
+      [
+        ...Object.keys(baseline.routeOnlyCapabilities),
+        POLY_ACCOUNT_READ_CAPABILITY,
+        POLY_ACCOUNT_WRITE_CAPABILITY,
+        POLY_BACKTEST_RUN_CAPABILITY,
+      ].sort()
     );
     for (const [key, value] of Object.entries(baseline.routeOnlyCapabilities))
       expect(routes.routeOnlyCapabilities[key]).toEqual(value);
