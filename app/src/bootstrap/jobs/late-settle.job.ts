@@ -34,6 +34,7 @@ import {
 	withDeadline,
 } from "@/features/algorithms/late-settle/runtime";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 
 export const LATE_SETTLE_POLL_MS = 5_000;
 /** Wall-clock bound for one tick; in-flight reads are aborted after it. */
@@ -143,7 +144,7 @@ export function startLateSettleJob(
 				{
 					event: EVENT_NAMES.POLY_LATE_SETTLE_JOB,
 					phase: "tick_error",
-					err: err instanceof Error ? err.message : String(err),
+					...safeErrorDimensions(err),
 				},
 				"late-settle tick escaped",
 			);

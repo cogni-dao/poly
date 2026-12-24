@@ -33,6 +33,7 @@ import {
 	versionKeyText,
 } from "@/features/algorithms/market-maker/twin";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 import type { TwinFollowBinding } from "../twin/bindings";
 import type { TwinJournalWriter } from "../twin/journal";
 import type { MakerSideResult } from "../twin/node-ai-maker-reads";
@@ -253,7 +254,7 @@ export function startMakerTwinFollowJob(
 				{
 					event: EVENT_NAMES.POLY_MAKER_TWIN_FOLLOW_TICK,
 					outcome: "error",
-					err: err instanceof Error ? err.message : String(err),
+					...safeErrorDimensions(err),
 				},
 				"twin follow tick failed",
 			);
