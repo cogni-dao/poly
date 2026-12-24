@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -33,11 +34,12 @@ CANDIDATE_PATCH_PATH_RE = re.compile(
     r"^app/src/features/algorithms/market-maker/[A-Za-z0-9._/-]+$"
 )
 DIFF_GIT_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
-HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+HUNK_HEADER_RE = re.compile(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
 MODE_LINE_RE = re.compile(
     r"^(?:old mode|new mode|new file mode|deleted file mode)\s+([0-9]+)$"
 )
-INDEX_MODE_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+\s+([0-9]+)$")
+INDEX_LINE_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+(?: (100644|100755))?$")
+SIMILARITY_LINE_RE = re.compile(r"^(?:similarity|dissimilarity) index [0-9]+%$")
 ALLOWED_MODES = frozenset({"100644", "100755"})
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -50,6 +52,9 @@ SECRET_ENV_MARKERS = (
     b"POLY_TAPE_S3_WRITE_",
     b"SANDBOX_EXECD_TOKEN",
     b"GH_TOKEN",
+    b"GITHUB_TOKEN",
+    b"COGNI_NODE_API_KEY",
+    b"DATABASE_URL",
     b"AWS_SECRET_ACCESS_KEY",
     b"AWS_ACCESS_KEY_ID",
     b"AWS_SESSION_TOKEN",
@@ -108,6 +113,12 @@ def validate_patch_bytes(raw: bytes) -> dict[str, Any]:
         raise GuardError(EXIT_ALLOWLIST, "patch_outside_allowlist", "candidatePatch is empty")
 
     normalized = text.replace("\r\n", "\n")
+    if "\r" in normalized:
+        raise GuardError(
+            EXIT_ALLOWLIST,
+            "patch_outside_allowlist",
+            "candidatePatch must not contain bare carriage returns",
+        )
     lines = normalized.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
@@ -303,24 +314,15 @@ def validate_patch_bytes(raw: bytes) -> dict[str, Any]:
             continue
 
         if line.startswith("index "):
-            idx_mode = INDEX_MODE_RE.fullmatch(line)
-            if idx_mode and idx_mode.group(1) not in ALLOWED_MODES:
+            if not INDEX_LINE_RE.fullmatch(line):
                 raise GuardError(
                     EXIT_ALLOWLIST,
                     "patch_outside_allowlist",
-                    f"disallowed index file mode {idx_mode.group(1)}",
+                    "invalid or disallowed index header line",
                 )
             continue
 
-        if line.startswith(
-            (
-                "similarity index ",
-                "dissimilarity index ",
-                "new file ",
-                "deleted file ",
-                "\\",
-            )
-        ):
+        if SIMILARITY_LINE_RE.fullmatch(line) or line == "\\ No newline at end of file":
             continue
 
         raise GuardError(
@@ -377,8 +379,8 @@ def _snapshot_tree(root: Path) -> tuple[set[str], dict[str, tuple[int, str]]]:
 
 
 def prepare_candidate_repo(repo_dir: Path, patch_path: Path, out_dir: Path) -> dict[str, Any]:
-    if not patch_path.is_file():
-        raise GuardError(EXIT_APPLY, "patch_apply_failed", "candidate.patch file missing")
+    if patch_path.is_symlink() or not patch_path.is_file():
+        raise GuardError(EXIT_APPLY, "patch_apply_failed", "candidate.patch file missing or symlink")
     raw = patch_path.read_bytes()
     validated = validate_patch_bytes(raw)
     allowed_set = set(validated["files"])
@@ -428,6 +430,8 @@ def prepare_candidate_repo(repo_dir: Path, patch_path: Path, out_dir: Path) -> d
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(out_dir),
         "GIT_CEILING_DIRECTORIES": str(out_dir.resolve().parent),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "XDG_CONFIG_HOME": "/dev/null",
     }
     patch_abs = str(patch_path.resolve())
     for extra_args in (["--check"], []):
@@ -480,41 +484,65 @@ def _find_secret_marker(blob: bytes) -> str | None:
     return None
 
 
-def check_isolation(proc_environ_path: Path = Path("/proc/1/environ")) -> dict[str, Any]:
-    """Prove candidate code cannot observe secret-bearing `/proc/1/environ`."""
+def check_isolation(proc_root: Path = Path("/proc")) -> dict[str, Any]:
+    """Prove candidate code cannot observe secret-bearing `/proc/*/environ`."""
     path_env = os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     euid = os.geteuid()
     if euid == 0:
-        drop_prefix: list[str] | None = None
-        if shutil.which("setpriv"):
-            drop_prefix = [
-                "setpriv",
-                "--reuid=65534",
-                "--regid=65534",
-                "--clear-groups",
-                "--no-new-privs",
-                "--",
-            ]
-        elif shutil.which("runuser"):
-            drop_prefix = ["runuser", "-u", "nobody", "--"]
-        if not drop_prefix:
+        if not shutil.which("setpriv"):
             raise GuardError(
                 EXIT_UNSUPPORTED,
                 "unsupported_candidate",
-                "sandbox runs as root without setpriv or runuser to drop privileges",
+                "sandbox runs as root without setpriv to drop privileges with --no-new-privs",
             )
+        try:
+            nobody = pwd.getpwnam("nobody")
+        except KeyError as exc:
+            raise GuardError(
+                EXIT_UNSUPPORTED,
+                "unsupported_candidate",
+                "sandbox lacks nobody account for privilege drop",
+            ) from exc
+        drop_uid = nobody.pw_uid
+        drop_gid = nobody.pw_gid
+        drop_prefix = [
+            "setpriv",
+            f"--reuid={drop_uid}",
+            f"--regid={drop_gid}",
+            "--clear-groups",
+            "--no-new-privs",
+            "--",
+        ]
+        markers_arg = ",".join(m.decode("ascii") for m in SECRET_ENV_MARKERS)
         probe_code = (
             "import os, sys\n"
+            "from pathlib import Path\n"
             "if os.geteuid() == 0: sys.exit(20)\n"
-            "p = sys.argv[1]\n"
+            "markers = [m.encode('ascii') for m in sys.argv[2].split(',') if m]\n"
+            "env_blob = '\\x00'.join(f'{k}={v}' for k, v in os.environ.items()).encode('utf-8', 'replace')\n"
+            "if any(m in env_blob for m in markers): sys.exit(22)\n"
+            "proc_root = Path(sys.argv[1])\n"
+            "p1 = proc_root / '1' / 'environ'\n"
             "try:\n"
-            "    data = open(p, 'rb').read()\n"
+            "    data = p1.read_bytes()\n"
             "except OSError:\n"
-            "    sys.exit(0)\n"
-            "sys.exit(21 if data else 0)\n"
+            "    data = b''\n"
+            "if data: sys.exit(21)\n"
+            "sys.exit(0)\n"
         )
         res = subprocess.run(
-            ["env", "-i", f"PATH={path_env}", *drop_prefix, sys.executable, "-I", "-c", probe_code, str(proc_environ_path)],
+            [
+                "env",
+                "-i",
+                f"PATH={path_env}",
+                *drop_prefix,
+                sys.executable,
+                "-I",
+                "-c",
+                probe_code,
+                str(proc_root),
+                markers_arg,
+            ],
             capture_output=True,
             text=True,
         )
@@ -527,22 +555,37 @@ def check_isolation(proc_environ_path: Path = Path("/proc/1/environ")) -> dict[s
         return {
             "ok": True,
             "mode": "drop_uid",
-            "dropUid": 65534,
-            "dropGid": 65534,
+            "dropUid": drop_uid,
+            "dropGid": drop_gid,
             "dropPrefix": drop_prefix,
         }
 
-    try:
-        blob = proc_environ_path.read_bytes()
-    except OSError:
-        blob = b""
-    marker = _find_secret_marker(blob)
-    if marker is not None:
-        raise GuardError(
-            EXIT_UNSUPPORTED,
-            "unsupported_candidate",
-            f"candidate process can read secret ({marker}*) via {proc_environ_path}",
-        )
+    # Non-root mode: bash `unset` does NOT scrub kernel `/proc/<pid>/environ` (frozen at execve).
+    # Scan PID 1, parent, and every readable numeric `/proc/<pid>/environ`.
+    candidates: list[Path] = [proc_root / "1" / "environ", proc_root / str(os.getppid()) / "environ"]
+    if proc_root.is_dir():
+        try:
+            for entry in proc_root.iterdir():
+                if entry.name.isdigit():
+                    candidates.append(entry / "environ")
+        except OSError:
+            pass
+    seen: set[Path] = set()
+    for env_path in candidates:
+        if env_path in seen:
+            continue
+        seen.add(env_path)
+        try:
+            blob = env_path.read_bytes()
+        except OSError:
+            continue
+        marker = _find_secret_marker(blob)
+        if marker is not None:
+            raise GuardError(
+                EXIT_UNSUPPORTED,
+                "unsupported_candidate",
+                f"candidate process can read secret ({marker}*) via {env_path}",
+            )
     return {
         "ok": True,
         "mode": "non_root",
@@ -565,7 +608,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     pp.add_argument("--out", required=True)
 
     ci = sub.add_parser("check-isolation")
-    ci.add_argument("--proc-environ", default="/proc/1/environ")
+    ci.add_argument("--proc-root", default="/proc")
 
     args = ap.parse_args(argv)
     try:
@@ -574,7 +617,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         elif args.cmd == "prepare":
             out = prepare_candidate_repo(Path(args.repo), Path(args.patch), Path(args.out))
         else:
-            out = check_isolation(Path(args.proc_environ))
+            out = check_isolation(Path(args.proc_root))
         print(json.dumps(out))
         return 0
     except GuardError as exc:

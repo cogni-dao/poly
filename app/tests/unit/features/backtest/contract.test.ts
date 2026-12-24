@@ -107,6 +107,22 @@ describe("validateCandidatePatch", () => {
 		if (!idxSymlinkRes.ok)
 			expect(idxSymlinkRes.error).toBe("patch_outside_allowlist");
 
+		for (const bypass of [
+			makePatch(VALID_PLAN_PATH, "new file mode 120000 "),
+			makePatch(VALID_PLAN_PATH, "deleted file mode 120000 "),
+			makePatch(VALID_PLAN_PATH).replace("100644\n", "120000 \n"),
+			makePatch(VALID_PLAN_PATH).replace("100644\n", "160000 extra\n"),
+			makePatch(VALID_PLAN_PATH, "\\ arbitrary garbage"),
+			makePatch(VALID_PLAN_PATH).replace(
+				"100644\n",
+				"100644\r\nnew file mode 120000\r\r\n",
+			),
+		]) {
+			const res = validateCandidatePatch(bypass);
+			expect(res.ok, bypass).toBe(false);
+			if (!res.ok) expect(res.error, bypass).toBe("patch_outside_allowlist");
+		}
+
 		const binaryPatch = [
 			`diff --git a/${VALID_PLAN_PATH} b/${VALID_PLAN_PATH}`,
 			`Binary files a/${VALID_PLAN_PATH} and b/${VALID_PLAN_PATH} differ`,

@@ -105,9 +105,11 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   exit 0
 fi
 
+umask 077
 started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 mkdir -p "$RUN_DIR"
 printf '%s' "$BT_REQUEST_B64" | base64 -d > "$RUN_DIR/request.json"
+chmod 600 "$RUN_DIR/request.json"
 if [ -n "\${BT_PATCH_B64:-}" ]; then
   install -m 600 /dev/null "$RUN_DIR/candidate.patch"
   printf '%s' "$BT_PATCH_B64" | base64 -d > "$RUN_DIR/candidate.patch"

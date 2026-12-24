@@ -22,12 +22,21 @@ export const CANDIDATE_PATCH_PREFIX = "app/src/features/algorithms/market-maker/
 const CANDIDATE_PATCH_PATH_RE =
 	/^app\/src\/features\/algorithms\/market-maker\/[A-Za-z0-9._/-]+$/;
 const DIFF_GIT_RE = /^diff --git a\/(\S+) b\/(\S+)$/;
-const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const HUNK_HEADER_RE = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/;
 const MODE_LINE_RE =
 	/^(?:old mode|new mode|new file mode|deleted file mode)\s+([0-9]+)$/;
-const INDEX_MODE_RE = /^index [0-9a-f]+\.\.[0-9a-f]+\s+([0-9]+)$/;
+const INDEX_LINE_RE =
+	/^index [0-9a-f]+\.\.[0-9a-f]+(?: (100644|100755))?$/;
+const SIMILARITY_LINE_RE = /^(?:similarity|dissimilarity) index [0-9]+%$/;
 const ALLOWED_MODES = new Set(["100644", "100755"]);
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function hasControlChar(value: string): boolean {
+	for (let i = 0; i < value.length; i++) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) return true;
+	}
+	return false;
+}
 
 export const DEFAULT_BACKTEST_CONFIG =
 	"R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96";
@@ -333,7 +342,7 @@ function isAllowedCandidatePath(filePath: string): boolean {
 		filePath.includes("\\") ||
 		filePath.includes("..") ||
 		filePath.includes("//") ||
-		CONTROL_CHAR_RE.test(filePath)
+		hasControlChar(filePath)
 	) {
 		return false;
 	}
@@ -375,6 +384,13 @@ export function validateCandidatePatch(
 	}
 
 	const normalized = patch.replace(/\r\n/g, "\n");
+	if (normalized.includes("\r")) {
+		return {
+			ok: false,
+			error: "patch_outside_allowlist",
+			message: "candidatePatch must not contain bare carriage returns",
+		};
+	}
 	const lines = normalized.split("\n");
 	if (lines.length > 0 && lines[lines.length - 1] === "") {
 		lines.pop();
@@ -623,23 +639,19 @@ export function validateCandidatePatch(
 		}
 
 		if (line.startsWith("index ")) {
-			const idxMode = INDEX_MODE_RE.exec(line);
-			if (idxMode && !ALLOWED_MODES.has(idxMode[1] ?? "")) {
+			if (!INDEX_LINE_RE.test(line)) {
 				return {
 					ok: false,
 					error: "patch_outside_allowlist",
-					message: `disallowed index file mode ${idxMode[1]}`,
+					message: "invalid or disallowed index header line",
 				};
 			}
 			continue;
 		}
 
 		if (
-			line.startsWith("similarity index ") ||
-			line.startsWith("dissimilarity index ") ||
-			line.startsWith("new file ") ||
-			line.startsWith("deleted file ") ||
-			line.startsWith("\\")
+			SIMILARITY_LINE_RE.test(line) ||
+			line === "\\ No newline at end of file"
 		) {
 			continue;
 		}

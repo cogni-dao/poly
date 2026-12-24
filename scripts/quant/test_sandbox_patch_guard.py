@@ -62,10 +62,16 @@ class TestSandboxPatchGuard(unittest.TestCase):
             self.assertEqual(ctx.exception.exit_code, guard.EXIT_ALLOWLIST)
             self.assertEqual(ctx.exception.error_code, "patch_outside_allowlist")
 
-        # Symlink / index mode 120000 / submodule / binary / oversized / NUL
+        # Symlink / index mode 120000 / trailing-space bypasses / bare CR / submodule / binary / oversized / NUL
         for label, payload in (
             ("symlink_new", _valid_patch().replace(b"100644\n", b"100644\nnew file mode 120000\n")),
+            ("symlink_new_trailing_space", _valid_patch().replace(b"100644\n", b"100644\nnew file mode 120000 \n")),
+            ("symlink_del_trailing_space", _valid_patch().replace(b"100644\n", b"100644\ndeleted file mode 120000 \n")),
             ("symlink_index", _valid_patch().replace(b"100644", b"120000")),
+            ("symlink_index_trailing_space", _valid_patch().replace(b"100644\n", b"120000 \n")),
+            ("index_extra_garbage", _valid_patch().replace(b"100644\n", b"160000 extra\n")),
+            ("backslash_garbage", _valid_patch().replace(b"100644\n", b"100644\n\\ arbitrary\n")),
+            ("bare_cr", _valid_patch().replace(b"100644\n", b"100644\r\nnew file mode 120000\r\r\n")),
             ("submodule", _valid_patch().replace(b"100644\n", b"100644\nnew mode 160000\n")),
             ("binary", f"diff --git a/{PLAN_REL} b/{PLAN_REL}\nGIT binary patch\n".encode("utf-8")),
             ("nul", _valid_patch() + b"\x00"),
@@ -110,17 +116,22 @@ class TestSandboxPatchGuard(unittest.TestCase):
 
     def test_check_isolation_fails_closed_when_non_root_reads_secret_environ(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            fake_proc = Path(tmp) / "environ"
-            fake_proc.write_bytes(b"PATH=/usr/bin\x00POLY_TAPE_S3_READ_SECRET=s3cr3t\x00")
+            proc_root = Path(tmp) / "proc"
+            # PID 1 is unreadable/missing, while another PID (42) exposes a secret (like runner/execd).
+            (proc_root / "1").mkdir(parents=True)
+            (proc_root / "42").mkdir(parents=True)
+            (proc_root / "42" / "environ").write_bytes(b"PATH=/usr/bin\x00POLY_TAPE_S3_READ_SECRET=s3cr3t\x00")
             with mock.patch.object(os, "geteuid", return_value=1000):
                 with self.assertRaises(guard.GuardError) as ctx:
-                    guard.check_isolation(fake_proc)
+                    guard.check_isolation(proc_root)
             self.assertEqual(ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
             self.assertEqual(ctx.exception.error_code, "unsupported_candidate")
 
-            # Clean unreadable proc environ succeeds in non_root mode.
+            # Clean proc root succeeds in non_root mode.
+            clean_proc = Path(tmp) / "clean_proc"
+            clean_proc.mkdir()
             with mock.patch.object(os, "geteuid", return_value=1000):
-                ok = guard.check_isolation(Path(tmp) / "missing")
+                ok = guard.check_isolation(clean_proc)
             self.assertEqual(ok["mode"], "non_root")
             self.assertEqual(ok["dropPrefix"], [])
 

@@ -80,6 +80,8 @@ CANDIDATE_ACTIVE=0
 CANDIDATE_REPO=""
 CANDIDATE_OUT=""
 CANDIDATE_DROP_PREFIX=()
+CANDIDATE_DROP_UID=""
+CANDIDATE_DROP_GID=""
 
 write_status() {
   local status="$1" phase="$2" error_code="${3:-}" message="${4:-}"
@@ -502,8 +504,8 @@ if [ "$capture_cache_bytes" -eq 0 ]; then
   capture_cache_bytes="$("$PY_BIN" -I "$SCRIPT_DIR/sandbox_backtest_cache.py" capture-evict --capture-dir "$CAPTURE_CACHE_DIR" --max-cache-mb "$CAPTURE_CACHE_MB" | jq -r '.cacheBytes // 0')"
 fi
 
-# Fail closed early if candidatePatch metadata exists without candidate.patch file.
-if [ -n "$PATCH_SHA256" ] && [ ! -f "$PATCH_FILE" ]; then
+# Fail closed early if candidatePatch metadata exists without a regular candidate.patch file.
+if [ -n "$PATCH_SHA256" ] && { [ ! -f "$PATCH_FILE" ] || [ -L "$PATCH_FILE" ]; }; then
   fail_with "patch_apply_failed" "request references patchSha256 but candidate.patch is missing" 1
 fi
 
@@ -512,6 +514,9 @@ unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN POLY_TAPE_S3_WRI
 
 # Sequential replay wave loop: materialize one wave of uncompressed `.jsonl`, replay, delete.
 REPLAY_REPO_DIR="$REPO_DIR"
+if [ -L "$PATCH_FILE" ]; then
+  fail_with "patch_apply_failed" "candidate.patch must not be a symlink" 1
+fi
 if [ -f "$PATCH_FILE" ]; then
   CANDIDATE_ACTIVE=1
   CANDIDATE_REPO="${WORK_DIR}/candidate-repo"
@@ -533,7 +538,8 @@ if [ -f "$PATCH_FILE" ]; then
         *) pcode="patch_apply_failed" ;;
       esac
     fi
-    pmsg="$(jq -r '.message // "candidate patch validation or apply failed"' "$PATCH_ERR" 2>/dev/null || echo "candidate patch validation or apply failed")"
+    pmsg="$(jq -r '.message // empty' "$PATCH_ERR" 2>/dev/null || true)"
+    [ -n "$pmsg" ] || pmsg="candidate patch validation or apply failed"
     fail_with "$pcode" "$pmsg" 1
   fi
   ACTUAL_PATCH_SHA="$(jq -r '.sha256 // ""' "$PATCH_JSON")"
@@ -546,17 +552,23 @@ if [ -f "$PATCH_FILE" ]; then
   ISOLATION_JSON="${WORK_DIR}/patch-isolation.json"
   ISOLATION_ERR="${WORK_DIR}/patch-isolation.err"
   if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_patch_guard.py" check-isolation > "$ISOLATION_JSON" 2> "$ISOLATION_ERR"; then
-    icode="$(jq -r '.errorCode // "unsupported_candidate"' "$ISOLATION_ERR" 2>/dev/null || echo "unsupported_candidate")"
-    imsg="$(jq -r '.message // "candidate secret isolation could not be verified"' "$ISOLATION_ERR" 2>/dev/null || echo "candidate secret isolation could not be verified")"
+    icode="$(jq -r '.errorCode // empty' "$ISOLATION_ERR" 2>/dev/null || true)"
+    [ -n "$icode" ] || icode="unsupported_candidate"
+    imsg="$(jq -r '.message // empty' "$ISOLATION_ERR" 2>/dev/null || true)"
+    [ -n "$imsg" ] || imsg="candidate secret isolation could not be verified"
     fail_with "$icode" "$imsg" 1
   fi
   mapfile -t CANDIDATE_DROP_PREFIX < <(jq -r '.dropPrefix[]' "$ISOLATION_JSON")
+  CANDIDATE_DROP_UID="$(jq -r '.dropUid // ""' "$ISOLATION_JSON")"
+  CANDIDATE_DROP_GID="$(jq -r '.dropGid // ""' "$ISOLATION_JSON")"
   ln -sfn "${NODE_CACHE}/node_modules" "${CANDIDATE_REPO}/node_modules"
   if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
-    # Traverse-only ancestors keep request.json, candidate.patch, and tape/ unreadable (0600/0700).
+    # Traverse-only ancestors + explicit private modes keep run files and caches unreadable by candidate UID.
     chmod 0711 "$BACKTEST_ROOT" "${BACKTEST_ROOT}/runs" "$RUN_DIR" "$WORK_DIR" "$CACHE_DIR"
+    chmod 0600 "$RUN_DIR/request.json" "$RUN_DIR/stdout.log" "$RUN_DIR/pid" "$PATCH_FILE" "$GAMMA_CACHE" 2>/dev/null || true
+    chmod 0700 "$TAPE_CACHE_DIR" "$CAPTURE_CACHE_DIR" "$PARITY_CACHE_DIR" "$VENV_DIR" 2>/dev/null || true
     chmod -R a+rX "$CANDIDATE_REPO" "$NODE_CACHE"
-    chown -R 65534:65534 "$CANDIDATE_OUT"
+    chown -R "${CANDIDATE_DROP_UID}:${CANDIDATE_DROP_GID}" "$CANDIDATE_OUT"
     chmod 0700 "$CANDIDATE_OUT"
   fi
   REPLAY_REPO_DIR="$CANDIDATE_REPO"
@@ -613,10 +625,11 @@ for ((wi=0; wi<TOTAL_WAVES; wi++)); do
     replay_cmd+=(--save-runs "$RUNS_JSON")
   fi
   if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
-    wave_out="${CANDIDATE_OUT}/wave-${wave_num}.out"
+    # Keep wave_out in root-owned $WORK_DIR so candidate code cannot replace it with a symlink/FIFO.
+    wave_out="${WORK_DIR}/wave-${wave_num}.out"
     rm -f "$wave_out"
     if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
-      chown -R 65534:65534 "$CAPTURES_DIR"
+      chown -R "${CANDIDATE_DROP_UID}:${CANDIDATE_DROP_GID}" "$CAPTURES_DIR"
       chmod 0700 "$CAPTURES_DIR"
       if ! (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${replay_cmd[@]}") > "$wave_out"; then
         fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num}" 1
