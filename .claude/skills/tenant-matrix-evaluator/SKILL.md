@@ -5,6 +5,8 @@ description: "Cross-policy A/B evaluator across every per-(env, tenant) paper-tr
 
 # Tenant Matrix Evaluator
 
+> **Copy-trading is retired (task.1791071283).** Poly runs no copy-trade mirror, planner or `poly_copy_trade_targets` writer. The ledger tables (`poly_copy_trade_fills`, `poly_copy_trade_decisions`) keep their history and now also hold maker orders. Read sections below that mention the mirror planner, sizing policies or copy targets as historical method only. Compare paper against live on the maker algorithm (`poly.market-maker.two-sided`) instead; the mirror planner code no longer exists (see hub atom `copy-trading-resurrection-map`).
+
 > Zoom level: cross-policy A/B across every charter-listed tenant on ONE target wallet. **Tool emits graphs; agent emits ONE finding.**
 
 > Operator-node note: tenant-matrix source/report artifacts can live here, but tenant env blocks, API keys, DB data sources, and candidate/preview/prod deployment state are operator-owned. Use explicit operator-provided env/config; never synthesize tenant credentials locally.
@@ -66,7 +68,7 @@ pnpm tsx scripts/tenant-matrix-evaluator.ts \
 
 1. **Run the tool.** It auto-discovers tenants from operator-provided `POLY_<ENV>_TENANT_<ROLE>_*` env vars; fails fast on half-blocks. Charter-active tenants without env blocks emit `::warning::matrix gap` lines — they're listed in `env_gap_warnings[]`. File a follow-up to wire the env block through the operator flow; do not paper over with a synthesized role.
 2. **Read the Δ summary block first.** Three lines above the takeaway: closest-to-target, prod-twin fidelity, sample-size floor. The leaderboard chart sorts paper policies by aggregate distance to swisstony ascending — first row is the promotion candidate. If prod-twin fidelity is 🔴, the leaderboard is GATED — do not promote anything.
-3. **Cross-reference code BEFORE claiming.** Skip-reason or sizing claim → cite `app/src/features/copy-trade/plan-mirror.ts:<line>`. Volume / mode mismatch claim → cite `app/src/bootstrap/jobs/copy-trade-mirror.job.ts` or `target-source.ts`. No file:line = not done.
+3. **Cross-reference code BEFORE claiming.** Skip-reason or sizing claim → cite the maker plan code under `app/src/features/algorithms/market-maker/` (the mirror planner is deleted). Volume / mode mismatch claim → cite `app/src/bootstrap/jobs/copy-trade-mirror.job.ts` or `target-source.ts`. No file:line = not done.
 4. **Author the TAKEAWAY + appendix + findings.json.** One bold ≤20-word sentence in the TAKEAWAY block. Full reasoning in a `<details><summary>🔎 Finding detail</summary>…</details>` appendix above the existing chart appendices. `findings.json` mirrors with `primary_one_liner` (≤20 words), `primary_confidence`, `primary_class` (D1–D8 or `null`+reason), `pareto_next_fix` (≤20 words), `evidence.code_path`.
 5. **Reframe instruments, don't rename them.** If a matrix row falsifies its own assumption (e.g. a "trust twin" reveals paper isn't trustworthy), that's the instrument working — the right call is to heed it, not to rename it. Take care to distinguish "the experiment failed" from "the question was wrong."
 6. **Commit the timestamped dir.** History matters.
@@ -109,5 +111,5 @@ Each invocation is also an opportunity to ask "is the matrix or the tool the bot
 - Charter: `POLY_ALGO_TENANT_MATRIX`
 - Output dir: `research/tenant-matrix/<iso>/`
 - Sibling skills: `/delta-minimizer`, [`/paper-trade-diff-analysis`](../paper-trade-diff-analysis/SKILL.md)
-- Planner cheat-sheet: `app/src/features/copy-trade/plan-mirror.ts`
+- Planner cheat-sheet: the maker plan code under `app/src/features/algorithms/market-maker/` (the mirror planner is deleted)
 - Postgres helper: `scripts/grafana-postgres-query.sh` (matches the tool's per-env datasource UID convention `cogni-<env>-poly-postgres`)

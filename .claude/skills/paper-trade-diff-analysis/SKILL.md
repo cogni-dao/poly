@@ -5,6 +5,8 @@ description: "Compare a flighted paper-trading twin tenant against live trading 
 
 # Paper-Trade Diff Analysis
 
+> **Copy-trading is retired (task.1791071283).** Poly runs no copy-trade mirror, planner or `poly_copy_trade_targets` writer. The ledger tables (`poly_copy_trade_fills`, `poly_copy_trade_decisions`) keep their history and now also hold maker orders. Read sections below that mention the mirror planner, sizing policies or copy targets as historical method only. Compare paper against live on the maker algorithm (`poly.market-maker.two-sided`) instead; the mirror planner code no longer exists (see hub atom `copy-trading-resurrection-map`).
+
 > Operator-node note: the paper sidecar source/build/base manifest live in this repo; deployed sidecar wiring, env values, and candidate/preview/prod exposure are operator-owned. Paper validation must prove the flighted deployment, not just a local sidecar.
 
 ## Goal
@@ -56,7 +58,7 @@ Findings claim something about behavior. That claim must be grounded in code. Ci
 
 - **Twin under-fills vs live (paper-fidelity)** → `sidecars/paper-trader/paper_engine.py` (NautilusTrader engine configuration, queue mode, feed fan-out), `sidecars/paper-trader/server.py` (filled_size_usdc convention, receipts).
 - **Twin over-fills vs live (structural ceiling)** → engine.py queue model; the OSS engine inherently overstates when our limit price is at the target's queue-leader level.
-- **Same algo, different decisions (algorithm divergence)** → `app/src/features/copy-trade/plan-mirror.ts` (the pure planner). This is the bug class the diff exists to surface.
+- **Same algo, different decisions (algorithm divergence)** → the maker plan code under `app/src/features/algorithms/market-maker/` (the mirror planner is deleted) . This is the bug class the diff exists to surface.
 - **Twin missing a market live had (state mismatch)** → expected when live had a position pre-T0; follow-up branches (`layer`, `hedge`, `sell_close`) in `plan-mirror.ts` only fire when local position exists.
 - **Realized $ inflated equally on both sides (v0 hardcode)** → `sidecars/paper-trader/server.py` `filled_size_usdc = intent.size_usdc` v0 convention; not a bug per se, but inflates the diff number predictably.
 
@@ -95,5 +97,4 @@ If a finding warrants a knowledge entry (e.g., a confirmed paper-fidelity bug cl
 ## Sibling skills
 
 - `/delta-minimizer` — once this skill finds a single market with a material algorithm-divergence Δ, that's the per-market root-cause loop.
-- [`/poly-copy-trading`](../poly-copy-trading/SKILL.md) — for changes to the mirror algorithm itself (planner, coordinator, ledger).
 - [`/data-research`](../data-research/SKILL.md) — for new aggregation views over `poly_copy_trade_fills` / `poly_trader_*` tables (SQL-aggregation invariant, scorecard persistence).

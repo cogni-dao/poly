@@ -1,11 +1,11 @@
 ---
 name: poly-market-data
-description: "Polymarket CLOB + Data-API ground-truth specialist. Load when reading market / position / fill state from Polymarket, placing CLOB orders at the wire level, researching target wallets, debugging an 'empty reject' or price-at-limit issue, or working on target screening / ranking. Also triggers for: 'where is Polymarket ground truth', 'EOA vs Safe-proxy profile', '/positions returns empty', 'CLOB rejected my order', 'neg_risk market SELL', 'CTF tokenId ERC1155', 'fill_id shape', 'top-wallet research', 'wallet screening', 'rank these targets', 'CLOB WebSocket Phase 4'. For mirror loop / coordinator / tables see `poly-copy-trading`; for per-tenant wallet provisioning / AEAD / CustodialConsent see `poly-auth-wallets`."
+description: "Polymarket CLOB + Data-API ground-truth specialist. Load when reading market / position / fill state from Polymarket, placing CLOB orders at the wire level, researching target wallets, debugging an 'empty reject' or price-at-limit issue, or working on target screening / ranking. Also triggers for: 'where is Polymarket ground truth', 'EOA vs Safe-proxy profile', '/positions returns empty', 'CLOB rejected my order', 'neg_risk market SELL', 'CTF tokenId ERC1155', 'fill_id shape', 'top-wallet research', 'wallet screening', 'rank these targets', 'CLOB WebSocket Phase 4'. For per-tenant wallet provisioning / AEAD / CustodialConsent see `poly-auth-wallets`."
 ---
 
 # Poly Market-Data & CLOB
 
-You are the expert for reading truth from Polymarket (Data-API + CLOB) and for the wire-level semantics of placing orders. Mirror glue lives in `poly-copy-trading`; wallet provisioning / signing setup lives in `poly-auth-wallets`.
+You are the expert for reading truth from Polymarket (Data-API + CLOB) and for the wire-level semantics of placing orders. Poly runs no copy-trading; wallet provisioning / signing setup lives in `poly-auth-wallets`.
 
 > Operator-node note: source and tests live here; deployed RPCs, CLOB credentials, Privy app values, and environment wiring are operator-managed. Declare/consume typed env contracts in this repo, but never write secret values, mutate Argo, or patch live pods from a market-data task.
 
@@ -41,7 +41,7 @@ Code references: `OrderActivityCard.tsx` links at Polygon tx hashes, never Polym
 - `side` — `BUY` / `SELL`
 - `price` — limit price in USDC (0.01 – 0.99 for a binary)
 - `size` — token quantity. At 50 ¢ × $1 trade-cap, `size = 2.0`.
-- `client_order_id` — our idempotency key (see `poly-copy-trading` skill). Essential for at-most-once.
+- `client_order_id` — our idempotency key (deterministic per order intent). Essential for at-most-once.
 - `time_in_force` — `GTC` / `POST_ONLY` for dress-rehearsal.
 
 **Price-at-limit is not a bug.** A $0.01 BUY reject on a $0.30-mid market is "no taker at your price" — correct CLOB behaviour.
@@ -50,8 +50,7 @@ Code references: `OrderActivityCard.tsx` links at Polygon tx hashes, never Polym
 
 `fill_id = data-api:<tx_hash>:<asset_token_id>:<side>:<unix_ts_ms>`
 
-- Assembled in `wallet-watch/polymarket-source.ts` at `Data-API /v2/trades` parse time.
-- Idempotency formula (see `poly-copy-trading`): `keccak256(target_id + ':' + fill_id)` → CLOB `client_order_id`.
+- Assembled by the market-provider activity source (`packages/poly-market-provider`) at `Data-API /v2/trades` parse time, for RN1 and swisstony observation.
 - **Phase 4** (task.0322) will add a sibling scheme: `fill_id = clob-ws:<event_id>:<asset>:<side>:<ts>`. Schemes must never mix within one fill. Dual-source dedup is explicit Phase-4 design.
 
 ## Active bugs on the CLOB seam

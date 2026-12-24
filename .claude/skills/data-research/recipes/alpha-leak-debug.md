@@ -17,7 +17,7 @@ For any one alpha-leak market, walk this list in order. The first hit is usually
 | 7   | **Exit asymmetry**       | They SELL to close; we hold (or vice versa)                                                            | Recipe 2 (filter side='SELL')                                        |
 | 8   | **Hedge mismatch**       | They hold offsetting legs across tokens; we mirrored only one                                          | Recipe 3 (compare net positions across both tokens of the condition) |
 
-**Hardcoded pXX baseline** (from `app/src/bootstrap/jobs/copy-trade-mirror.job.ts`, captured 2026-05-03):
+**Hardcoded pXX baseline** (from the deleted copy-trade mirror job, captured 2026-05-03):
 
 - RN1: p95 ≈ $51,811, p99 ≈ $300,659
 - swisstony: p95 ≈ $7,394, p99 ≈ $9,809
@@ -179,7 +179,7 @@ select
 from positions;
 ```
 
-`PERCENTILE_DISC` is chosen to match the JS percentile semantics in `plan-mirror.ts` (returns an actual element from the set). Compare to the hardcoded snapshot values in `copy-trade-mirror.job.ts`. Drift >25% on any percentile → mirror filter is mis-tuned.
+`PERCENTILE_DISC` is chosen to match the JS percentile semantics in the deleted mirror planner (returns an actual element from the set). Compare to the hardcoded snapshot values in `copy-trade-mirror.job.ts`. Drift >25% on any percentile → mirror filter is mis-tuned.
 
 ### Recipe 6 — Coverage gap by reason (taxonomy mode 2)
 
