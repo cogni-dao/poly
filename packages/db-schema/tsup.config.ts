@@ -31,6 +31,7 @@ export const tsupConfig = defineConfig({
     "src/poly-redeem-jobs.ts",
     "src/profile.ts",
     "src/trader-activity.ts",
+    "src/twin-replay-orders.ts",
     "src/wallet-connections.ts",
     "src/wallet-grants.ts",
     "src/work-item-leases.ts",

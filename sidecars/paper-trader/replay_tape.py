@@ -180,6 +180,8 @@ class Replay:
     def cancel(self, row: dict[str, Any], boot: str) -> None:
         rec = self.orders.get((boot, row["order_id"] or ""))
         live_canceled = row["result"] == "canceled"
+        if rec is not None and live_canceled and rec.get("cancel_ns") is None and row.get("applied_ns"):
+            rec["cancel_ns"] = int(row["applied_ns"])
         if rec is None or rec.get("po") is None:
             self.cancels["no_replay_order"] += 1
             return
@@ -356,7 +358,86 @@ def score(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, A
     }
 
 
-def run(roots: list[str], storage_options: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+def per_order_records(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Emit one privacy-scoped JSONL record per accepted order for `ingest-twin-replay.ts`
+    (opt-in `--records-jsonl`; never written to the public `poly-backtest.yml` artifact).
+
+    `paper_commands` carries no `(algorithm_id, planner_digest, config_hash)` triple, so those
+    stay None and `exclusion_reason` stays `"version_unjournaled"` — never guessed.
+    """
+    tape_gap_free = len(replay.feed.tape_gaps) == 0 and len(replay.feed.read_errors) == 0
+    out: list[dict[str, Any]] = []
+    for (boot_id, oid), rec in replay.orders.items():
+        cmd = rec["live"]
+        fills = fills_by_order.get((boot_id, oid), [])
+        live = _live_totals(fills)
+        po = rec["po"]
+        r = _replay_totals(po) if po is not None else None
+        limit_price = float(cmd["limit_price"]) if cmd.get("limit_price") is not None else None
+        size_usdc = float(cmd["size_usdc"]) if cmd.get("size_usdc") is not None else None
+        size_shares = round(size_usdc / limit_price, 8) if size_usdc is not None and limit_price and limit_price > 0 else None
+        placed_ms = int(rec["t"] // 1_000_000)
+        observed_at = datetime.fromtimestamp(rec["t"] / 1e9, timezone.utc).isoformat().replace("+00:00", "Z")
+        cancel_ms = int(rec["cancel_ns"] // 1_000_000) if rec.get("cancel_ns") is not None else None
+        cause: Optional[str] = None
+        agree = False
+        if po is None:
+            cause = "account_faulted" if (rec["error"] or "").startswith("account_faulted") else f"replay_refused:{rec['error']}"
+        elif r is not None:
+            if not _close(live["qty"], r["qty"]):
+                cause = "qty_mismatch"
+            elif live["qty"] > 0 and not _close(live["avg_px"], r["avg_px"]):
+                cause = "price_mismatch"
+            elif live["qty"] > 0 and not _close(live["fee"], r["fee"]):
+                cause = "fee_mismatch"
+            elif live["qty"] > 0 and not _close(live["rebate"], r["rebate"]):
+                cause = "rebate_mismatch"
+            else:
+                agree = True
+        out.append(
+            {
+                "order_id": oid,
+                "account_hash": rec["account"],
+                "boot": rec["boot"],
+                "t_ns": rec["t"],
+                "observed_at": observed_at,
+                "condition_id": _cid(cmd.get("market_id")),
+                "token_id": cmd.get("token_id") or "",
+                "side": cmd.get("side"),
+                "limit_price": limit_price,
+                "size_shares": size_shares,
+                "placed_ms": placed_ms,
+                "cancel_ms": cancel_ms,
+                "algorithm_id": None,
+                "planner_digest": None,
+                "config_hash": None,
+                "tape_id": rec["boot"],
+                "tape_gap_free": tape_gap_free,
+                "live_filled_shares": live["qty"],
+                "live_fill_count": len(fills),
+                "live_fee_usdc": live["fee"],
+                "live_markout_30s": None,
+                "twin_filled_shares_queue_on": r["qty"] if r is not None else None,
+                "twin_filled_shares_queue_off": None,
+                "twin_fill_count_queue_on": len(po.fill_ts) if po is not None else None,
+                "twin_fee_queue_on": r["fee"] if r is not None else None,
+                "twin_markout_30s_queue_on": None,
+                "order_class": "take" if cmd.get("fill_or_kill") else "rest",
+                "exclusion_reason": "version_unjournaled",
+                "ended_by_boot": bool(rec.get("ended_by_boot")),
+                "agree": agree,
+                "cause": cause,
+            }
+        )
+    out.sort(key=lambda item: (item["t_ns"], item["order_id"]))
+    return out
+
+
+def run(
+    roots: list[str],
+    storage_options: Optional[dict[str, Any]] = None,
+    records_out: Optional[Path] = None,
+) -> dict[str, Any]:
     replay = Replay(roots, storage_options)
     feed = replay.feed
     commands: list[dict[str, Any]] = []
@@ -370,6 +451,10 @@ def run(roots: list[str], storage_options: Optional[dict[str, Any]] = None) -> d
             fills_by_order[(root.boot_id, row["order_id"])].append(row)
     commands.sort(key=lambda r: (r["_t"], r["seq"]))
     replay.run(commands)
+    if records_out is not None:
+        lines = [json.dumps(item, separators=(",", ":"), default=str) for item in per_order_records(replay, fills_by_order)]
+        records_out.parent.mkdir(parents=True, exist_ok=True)
+        records_out.write_text("\n".join(lines) + ("\n" if lines else ""))
     report = score(replay, fills_by_order)
     report["tape"] = {
         "roots": [
@@ -433,6 +518,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("roots", nargs="+", help="tape roots or parents of roots (path, file:// or s3://)")
     ap.add_argument("--json", dest="json_out", default="replay-report.json")
     ap.add_argument("--md", dest="md_out", default="replay-summary.md")
+    ap.add_argument("--records-jsonl", dest="records_out", default="", help="optional opt-in per-order JSONL for poly_twin_replay_orders ingestion")
     ap.add_argument("--storage-options-env", default="", help="env var holding fsspec storage options as JSON")
     args = ap.parse_args(argv)
     logging.getLogger("poly-paper-sidecar").setLevel(logging.ERROR)  # engine fill and gap logs are noise here
@@ -443,7 +529,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not roots:
         print("no tape roots found", file=sys.stderr)
         return 2
-    report = run(roots, opts)
+    records_out = Path(args.records_out) if args.records_out else None
+    report = run(roots, opts, records_out=records_out)
     Path(args.json_out).write_text(json.dumps(report, indent=1, default=str))
     md = markdown(report)
     Path(args.md_out).write_text(md)

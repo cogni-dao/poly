@@ -8,8 +8,9 @@
  *   one calculator: `twin-fill-error-7d` (`output: fill_error`) and `twin-coverage-7d`
  *   (`output: coverage`), hub atom `paper-metric-set` (c).
  * Scope: Folds only. The per-order replay records and the live-state read are injected readers
- *   (task.1791071199 part B supplies the real ones). Until then the default reader reports
- *   `source_absent`, so the reading is a truthful `unavailable`, never 0.
+ *   (wired to Postgres by `twin-fidelity-readers.ts` in `container.ts`, task.1791071199). When no
+ *   live replay rows exist for the window, `createTwinReplayReader` reports `source_absent`, so the
+ *   reading is a truthful `unavailable`, never 0.
  * Invariants:
  *   - UNKNOWN_IS_NEVER_ZERO: an absent or incomplete source, too few live fills, low coverage, a
  *     changed version key, a stopped maker or an unjournaled version each refuse with a stable
@@ -95,7 +96,7 @@ export type TwinLiveStateRead =
 	| { readonly status: "source_absent" }
 	| {
 			readonly status: "ok";
-			/** `poly.account.own-trades.v1` rows with `order_complete` in the window. */
+			/** `poly.account.own-trades.v1` rows with `order_complete` for live orders placed in the window. */
 			readonly live_fill_count: number;
 			/** The maker control's desiredEnabled now; null when no control row exists. */
 			readonly maker_enabled: boolean | null;
@@ -106,13 +107,17 @@ export interface TwinFidelityWindow {
 	readonly billingAccountId: string;
 	readonly startMs: number;
 	readonly endMs: number;
+	/** Optional algorithm filter for `live_fill_count` and `maker_enabled`. */
+	readonly algorithmId?: string;
 }
 
 export type TwinReplayReader = (
 	window: TwinFidelityWindow,
+	signal?: AbortSignal,
 ) => Promise<TwinReplayRead>;
 export type TwinLiveStateReader = (
 	window: TwinFidelityWindow,
+	signal?: AbortSignal,
 ) => Promise<TwinLiveStateRead>;
 
 /** The reader both rows use until part B ships. */
@@ -286,6 +291,7 @@ export function createTwinFidelityCalculator(deps: {
 				billingAccountId: p.maker_billing_account_id,
 				startMs,
 				endMs,
+				algorithmId: p.algorithm_id,
 			};
 			const windowRef = `window=${ctx.window.start}..${ctx.window.end},output=${p.output}`;
 			const versionRef = `version_key=${p.algorithm_id}|${p.planner_digest}|${p.config_hash}`;
@@ -294,8 +300,8 @@ export function createTwinFidelityCalculator(deps: {
 			let replay: TwinReplayRead;
 			let live: TwinLiveStateRead;
 			try {
-				replay = await ctx.read(() => deps.readReplay(window));
-				live = await ctx.read(() => deps.readLiveState(window));
+				replay = await ctx.read((signal) => deps.readReplay(window, signal));
+				live = await ctx.read((signal) => deps.readLiveState(window, signal));
 			} catch (err) {
 				// A timeout or an aborted budget keeps its own engine reason.
 				if (ctx.signal.aborted) throw err;

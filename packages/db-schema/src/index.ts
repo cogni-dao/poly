@@ -27,6 +27,7 @@ export * from "./profile";
 export * from "./refs";
 export * from "./scheduling";
 export * from "./trader-activity";
+export * from "./twin-replay-orders";
 export * from "./wallet-connections";
 export * from "./wallet-grants";
 export * from "./work-item-leases";

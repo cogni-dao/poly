@@ -402,3 +402,33 @@ def test_a_second_boot_start_in_a_shadow_root_does_not_make_it_active(tmp_path):
     assert feed.active_boot == "aaaaaaaaaaaa" and feed.boot_changes == []
     feed.drain()
     assert [c["to"] for c in feed.boot_changes] == ["bbbbbbbbbbbb"]
+
+
+def test_records_jsonl_emits_one_unjournaled_record_per_order_with_cancel_ms(tmp_path):
+    with Session(tmp_path, "aaaaaaaaaaaa") as s:
+        s.play(s.at(90))
+        r1 = s.maker(1, 0.43, "j-1")
+        assert r1.status_code == 200
+        oid = r1.json()["order_id"]
+        s.play(s.at(92))
+        assert s.cancel(oid) == 204
+        s.play(s.at(95))
+    out_jsonl = tmp_path / "records.jsonl"
+    report = rt.run([str(s.root)], records_out=out_jsonl)
+    assert report["orders"] == 1
+    lines = [json.loads(line) for line in out_jsonl.read_text().splitlines()]
+    assert len(lines) == 1
+    rec_row = lines[0]
+    assert rec_row["order_id"] == oid
+    assert rec_row["side"] == "BUY"
+    assert rec_row["cancel_ms"] is not None
+    assert rec_row["cancel_ms"] >= rec_row["placed_ms"]
+    assert rec_row["algorithm_id"] is None
+    assert rec_row["planner_digest"] is None
+    assert rec_row["config_hash"] is None
+    assert rec_row["exclusion_reason"] == "version_unjournaled"
+    assert rec_row["order_class"] == "rest"
+    assert rec_row["tape_gap_free"] is True
+    assert rec_row["agree"] is True
+    assert "records" not in report  # default report stays free of raw order ids
+

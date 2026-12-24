@@ -145,6 +145,32 @@ describe("poly.twin-fidelity@1 params", () => {
 		expect(calc.unitFor?.(params())).toBe("ratio");
 		expect(calc.windowSeconds?.(params())).toBe(7 * 86_400);
 	});
+
+	it("forwards algorithmId and abort signal to both readers", async () => {
+		const seen: Array<{ algorithmId?: string; hasSignal: boolean }> = [];
+		const abort = new AbortController();
+		const calc = createTwinFidelityCalculator({
+			readReplay: async (w, signal) => {
+				seen.push({
+					algorithmId: w.algorithmId,
+					hasSignal: signal instanceof AbortSignal,
+				});
+				return { status: "source_absent" };
+			},
+			readLiveState: async (w, signal) => {
+				seen.push({
+					algorithmId: w.algorithmId,
+					hasSignal: signal instanceof AbortSignal,
+				});
+				return { status: "source_absent" };
+			},
+		});
+		await calc.compute(params(), ctx(abort.signal));
+		expect(seen).toEqual([
+			{ algorithmId: ALGO, hasSignal: true },
+			{ algorithmId: ALGO, hasSignal: true },
+		]);
+	});
 });
 
 describe("poly.twin-fidelity@1 refusals", () => {
