@@ -27,7 +27,12 @@ import {
 	splitMarketMakerInput,
 	staleOwnedBids,
 } from "@/features/algorithms/market-maker";
-import { planTwoSidedQuotes } from "@/features/algorithms/market-maker/planner/plan";
+import {
+	isV1BidStale,
+	minV1FairOffsetTicks,
+	planTwoSidedQuotes,
+	v2LegBidTicks,
+} from "@/features/algorithms/market-maker/planner/plan";
 import { createMarketMakerRuntime } from "@/features/algorithms/market-maker/runtime";
 import { createMarketMakerFactsFeed } from "@/features/algorithms/market-maker/runtime/lane/facts-feed";
 
@@ -3882,7 +3887,7 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 		}
 	});
 
-	it("v2 prices directly from legBidTicks without smoothed fair, latency offset, skew, or filled-leg pause", () => {
+	it("v2 prices directly from v2LegBidTicks without smoothed fair, latency offset, skew, or filled-leg pause", () => {
 		const snap = input({
 			tokens: [
 				{
@@ -4035,20 +4040,30 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 		});
 	});
 
-	it("v2 rejects every purged v1 bespoke knob in both planner validConfig and Zod schema", async () => {
+	it("v2 rejects the 6 remaining purged v1 knobs and accepts minHalfSpreadCents and postScorePauseMs", async () => {
 		const { MarketMakerConfigSchema } = await import(
 			"@/features/algorithms/market-maker/definition"
 		);
 		expect(MarketMakerConfigSchema.safeParse(V2).success).toBe(true);
+		expect(
+			MarketMakerConfigSchema.safeParse({ ...V2, minHalfSpreadCents: 2 })
+				.success,
+		).toBe(true);
+		expect(
+			MarketMakerConfigSchema.safeParse({ ...V2, postScorePauseMs: 10_000 })
+				.success,
+		).toBe(true);
 		const purgedCases: readonly Partial<MarketMakerConfig>[] = [
 			{ cancelP95Ms: 93 },
 			{ filledLegPauseMs: 30_000 },
 			{ requoteTicks: 2 },
-			{ minHalfSpreadCents: 1 },
 			{ velocityPauseCents: 3 },
 			{ skewSharesPerTick: 5 },
 			{ takerHedgeBandShares: 5 },
 			{ maxHedgePairSum: 0.98, hedgeCapBasis: undefined },
+			{ postScorePauseMs: -1 },
+			{ postScorePauseMs: 60_001 },
+			{ postScorePauseMs: 1_500.5 },
 		];
 		for (const extra of purgedCases) {
 			const bad = { ...V2, ...extra };
@@ -4060,5 +4075,368 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 			});
 		}
 		expect(plan(input(), V2)).toEqual(plan(input(), V2));
+	});
+
+	it("v2LegBidTicks prices both legs symmetrically at scale=100 and scale=1000 with optional minHalfSpreadCents (bug.5337)", () => {
+		// scale=100, pairSum=0.96 -> 2c symmetric buffer (0.48/0.48)
+		expect(
+			v2LegBidTicks({ bid: 49, ask: 51 }, { bid: 49, ask: 51 }, 100, {
+				pairSum: 0.96,
+				maxSpreadCents: 10,
+			}),
+		).toEqual({
+			fairATicks: 50,
+			fairSource: "mid_a",
+			bidTicks: [48, 48],
+		});
+		// scale=1000, pairSum=0.96 -> 20 ticks = 2c symmetric buffer (0.480/0.480)
+		expect(
+			v2LegBidTicks({ bid: 499, ask: 501 }, { bid: 499, ask: 501 }, 1000, {
+				pairSum: 0.96,
+				maxSpreadCents: 10,
+			}),
+		).toEqual({
+			fairATicks: 500,
+			fairSource: "mid_a",
+			bidTicks: [480, 480],
+		});
+		// scale=1000, pairSum=0.98 -> 10 ticks = 1c symmetric (0.490/0.490, eliminating 0.499/0.481 asymmetry!)
+		expect(
+			v2LegBidTicks({ bid: 499, ask: 501 }, { bid: 499, ask: 501 }, 1000, {
+				pairSum: 0.98,
+				maxSpreadCents: 10,
+			}),
+		).toEqual({
+			fairATicks: 500,
+			fairSource: "mid_a",
+			bidTicks: [490, 490],
+		});
+		// scale=1000, pairSum=0.98 + minHalfSpreadCents=2 -> 0.480/0.480 (sum=0.960 <= 0.980)
+		expect(
+			v2LegBidTicks({ bid: 499, ask: 501 }, { bid: 499, ask: 501 }, 1000, {
+				pairSum: 0.98,
+				maxSpreadCents: 10,
+				minHalfSpreadCents: 2,
+			}),
+		).toEqual({
+			fairATicks: 500,
+			fairSource: "mid_a",
+			bidTicks: [480, 480],
+		});
+		// Half-tick mid on complement_b at scale=1000 stays symmetric and <= pairSum.
+		const compHalf = v2LegBidTicks(
+			{ bid: 300, ask: 500 }, // 20c wide -> falls back to complement_b
+			{ bid: 499, ask: 500 }, // midB = 499.5 -> midA = 500.5
+			1000,
+			{ pairSum: 0.98, maxSpreadCents: 10 },
+		);
+		expect(compHalf).toEqual({
+			fairATicks: 500.5,
+			fairSource: "complement_b",
+			bidTicks: [490, 489],
+		});
+		// scale=1000 pairSum=0.99 without vs with minHalfSpreadCents=1
+		expect(
+			v2LegBidTicks({ bid: 499, ask: 501 }, { bid: 499, ask: 501 }, 1000, {
+				pairSum: 0.99,
+				maxSpreadCents: 10,
+			})?.bidTicks,
+		).toEqual([495, 495]);
+		expect(
+			v2LegBidTicks({ bid: 499, ask: 501 }, { bid: 499, ask: 501 }, 1000, {
+				pairSum: 0.99,
+				maxSpreadCents: 10,
+				minHalfSpreadCents: 1,
+			})?.bidTicks,
+		).toEqual([490, 490]);
+
+		// End-to-end SAME_RULE_NO_CHURN at scale=1000 with minHalfSpreadCents=2 and stale-bid detection.
+		const subCentTokens = complementary(499, 501, 1000);
+		const v2Wide: MarketMakerConfig = {
+			...V2,
+			pairSum: 0.98,
+			minHalfSpreadCents: 2,
+		};
+		const widePlan = plan(input({ tokens: subCentTokens }), v2Wide);
+		expect(widePlan.quotes.map((q) => [q.tokenId, q.limitPrice])).toEqual([
+			[A, 0.48],
+			[B, 0.48],
+		]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: subCentTokens,
+					ownOrders: widePlan.quotes.map((q, i) =>
+						order(`v2w-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				v2Wide,
+			),
+		).toEqual([]);
+		// A resting bid at 0.481 (1 tick above v2LegBidTicks' 0.480) fires stale_bid immediately.
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: subCentTokens,
+					ownOrders: [order("v2w-stale", A, 0.481)],
+				},
+				v2Wide,
+			),
+		).toEqual([
+			{ orderId: "v2w-stale", tokenId: A, level: 0, reason: "stale_bid" },
+		]);
+		// v0 legBidTicks parity remains unchanged on scale=1000.
+		const v0SubCent = plan(input({ tokens: subCentTokens }), {
+			...DEFAULT_MARKET_MAKER_CONFIG,
+			engineVersion: "v0",
+			pairSum: 0.98,
+		});
+		expect(v0SubCent.quotes.map((q) => [q.tokenId, q.limitPrice])).toEqual([
+			[A, 0.499],
+			[B, 0.481],
+		]);
+	});
+
+	it("v1 closes the 0.9c scale=1000 staleness drift gap and preserves SAME_RULE_NO_CHURN for flat and skewed orders (bug.5337)", () => {
+		expect(minV1FairOffsetTicks(10)).toBe(1);
+		expect(minV1FairOffsetTicks(100)).toBe(1);
+		expect(minV1FairOffsetTicks(250)).toBe(2);
+		expect(minV1FairOffsetTicks(1000)).toBe(10);
+
+		// At scale=1000, fair=0.500: bid 0.491 (0.9c below) is stale; bid 0.490 (1.0c below) holds.
+		expect(isV1BidStale(0.5, 0.491, 491, 505, 1000)).toBe(true);
+		expect(isV1BidStale(0.5, 0.49, 490, 505, 1000)).toBe(false);
+
+		const subCentTokens = complementary(499, 501, 1000);
+		const v1Sub: MarketMakerConfig = {
+			...DEFAULT_MARKET_MAKER_CONFIG,
+			engineVersion: "v1",
+			realizedLegCap: false,
+			cancelP95Ms: 93, // h=1c = 10 ticks at scale=1000
+			inventoryCapShares: 10,
+		};
+		// Flat SAME_RULE_NO_CHURN
+		const flatPlan = plan(input({ tokens: subCentTokens }), v1Sub);
+		expect(flatPlan.quotes.map((q) => [q.tokenId, q.limitPrice])).toEqual([
+			[A, 0.49],
+			[B, 0.49],
+		]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: subCentTokens,
+					ownOrders: flatPlan.quotes.map((q, i) =>
+						order(`v1f-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				v1Sub,
+			),
+		).toEqual([]);
+		// Resting bid at 0.491 (0.9c below fair 0.500) fires stale_bid on scale=1000.
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: subCentTokens,
+					ownOrders: [order("v1f-drift", A, 0.491)],
+				},
+				v1Sub,
+			),
+		).toEqual([
+			{ orderId: "v1f-drift", tokenId: A, level: 0, reason: "stale_bid" },
+		]);
+
+		// Skewed light leg at scale=1000 (n=5, cap=10 -> skew=1 tick, and extreme skewSharesPerTick -> lean=10 ticks)
+		// must clamp light bid to <= fair - 1c (0.490) so staleOwnedBids returns [].
+		const heavyAccount = {
+			holdings: [{ tokenId: A, shares: 5, costUsdc: 2.45 }],
+			foreignExposure: [],
+			observedAtMs: NOW - 500,
+		};
+		for (const skewCfg of [v1Sub, { ...v1Sub, skewSharesPerTick: 0.5 }]) {
+			const skewPlan = plan(
+				input({ tokens: subCentTokens, account: heavyAccount }),
+				skewCfg,
+			);
+			const lightQuote = skewPlan.quotes.find((q) => q.tokenId === B);
+			expect(lightQuote?.limitPrice).toBeLessThanOrEqual(0.49);
+			expect(
+				staleOwnedBids(
+					{
+						nowMs: NOW,
+						tokens: subCentTokens,
+						account: heavyAccount,
+						ownOrders: skewPlan.quotes.map((q, i) =>
+							order(`v1s-${i}`, q.tokenId, q.limitPrice),
+						),
+					},
+					skewCfg,
+				),
+			).toEqual([]);
+		}
+		// scale=100 skewed SAME_RULE_NO_CHURN with h=2c stays byte-identical (light 0.39 vs mid 0.40).
+		const centSkewTokens = [
+			token(A, "Spurs", 0.58, 0.62),
+			token(B, "Celtics", 0.38, 0.42),
+		];
+		const centSkewPlan = plan(
+			input({
+				tokens: centSkewTokens,
+				account: {
+					holdings: [{ tokenId: A, shares: 5, costUsdc: 2.9 }],
+					foreignExposure: [],
+					observedAtMs: NOW - 500,
+				},
+			}),
+			{ ...v1Sub, cancelP95Ms: 5_000 },
+		);
+		expect(centSkewPlan.quotes.map((q) => [q.tokenId, q.limitPrice])).toEqual([
+			[A, 0.57],
+			[B, 0.39],
+		]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: centSkewTokens,
+					ownOrders: centSkewPlan.quotes.map((q, i) =>
+						order(`v1c-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				{ ...v1Sub, cancelP95Ms: 5_000 },
+			),
+		).toEqual([]);
+	});
+
+	it("postScorePauseMs cancels resting bids inside window, expires cleanly, and honors precedence (task.1791071265)", () => {
+		const baseGame = input().game as NonNullable<MarketMakerInput["game"]>;
+		const resting = [order("o-a", A, 0.47), order("o-b", B, 0.51)];
+		const shieldV2: MarketMakerConfig = { ...V2, postScorePauseMs: 10_000 };
+
+		// Absent or 0 disables pause even with fresh scoreChangedAtMs.
+		const recentScoreGame = {
+			...baseGame,
+			score: "10-7",
+			scoreChangedAtMs: NOW - 2_000,
+		};
+		expect(plan(input({ game: recentScoreGame }), V2).reason).toBe("quoted");
+		expect(
+			plan(input({ game: recentScoreGame }), { ...V2, postScorePauseMs: 0 })
+				.reason,
+		).toBe("quoted");
+
+		// Initial score without scoreChangedAtMs does not pause.
+		expect(
+			plan(input({ game: { ...baseGame, score: "10-7" } }), shieldV2).reason,
+		).toBe("quoted");
+
+		// Active window cancels every resting order with post_score_pause / score_changed.
+		const paused = plan(
+			input({ game: recentScoreGame, ownOrders: resting }),
+			shieldV2,
+		);
+		expect(paused).toMatchObject({
+			status: "ready",
+			reason: "post_score_pause",
+			detail: "score_changed",
+			quotes: [],
+			intents: [],
+			takes: [],
+		});
+		expect(paused.cancels.map((c) => [c.orderId, c.reason])).toEqual([
+			["o-a", "post_score_pause"],
+			["o-b", "post_score_pause"],
+		]);
+
+		// Exact boundary: elapsed === postScorePauseMs resumes quoting.
+		expect(
+			plan(
+				input({
+					game: {
+						...baseGame,
+						score: "10-7",
+						scoreChangedAtMs: NOW - 10_000,
+					},
+				}),
+				shieldV2,
+			).reason,
+		).toBe("quoted");
+
+		// null / NaN / future scoreChangedAtMs do not trigger pause.
+		for (const badTs of [null, Number.NaN, NOW + 500]) {
+			expect(
+				plan(
+					input({
+						game: { ...baseGame, score: "10-7", scoreChangedAtMs: badTs },
+					}),
+					shieldV2,
+				).reason,
+			).toBe("quoted");
+		}
+
+		// Precedence: game_over, pre_game, missing_facts, foreign_exposure, and v1 latency_too_slow win.
+		expect(
+			plan(input({ game: { ...recentScoreGame, ended: true } }), shieldV2)
+				.reason,
+		).toBe("game_over");
+		expect(
+			plan(
+				input({ game: { ...recentScoreGame, startedAtMs: NOW + 60_000 } }),
+				shieldV2,
+			).reason,
+		).toBe("pre_game");
+		expect(
+			plan(input({ game: recentScoreGame, account: null }), shieldV2).reason,
+		).toBe("missing_facts");
+		expect(
+			plan(
+				input({
+					game: recentScoreGame,
+					account: {
+						holdings: [],
+						foreignExposure: [
+							{ tokenId: A, algorithmId: "other", kind: "position" },
+						],
+						observedAtMs: NOW - 1_000,
+					},
+				}),
+				shieldV2,
+			).reason,
+		).toBe("other_algorithm_position");
+		expect(
+			plan(input({ game: recentScoreGame }), {
+				...DEFAULT_MARKET_MAKER_CONFIG,
+				engineVersion: "v1",
+				realizedLegCap: false,
+				cancelP95Ms: null,
+				postScorePauseMs: 10_000,
+			}).reason,
+		).toBe("latency_too_slow");
+
+		// input-split round-trip keeps score in facts.game and scoreChangedAtMs in runFacts.
+		const withScore = input({ game: recentScoreGame });
+		const splitA = splitMarketMakerInput(withScore);
+		expect(splitA.facts.game?.score).toBe("10-7");
+		expect("scoreChangedAtMs" in (splitA.facts.game ?? {})).toBe(false);
+		expect(splitA.runFacts.gameScoreChangedAtMs).toBe(NOW - 2_000);
+		expect(joinMarketMakerInput(splitA.facts, splitA.runFacts)).toStrictEqual(
+			withScore,
+		);
+		const withOtherTs = input({
+			game: { ...baseGame, score: "10-7", scoreChangedAtMs: NOW - 5_000 },
+		});
+		const splitB = splitMarketMakerInput(withOtherTs);
+		expect(splitB.facts).toStrictEqual(splitA.facts);
+		const withNullTs = input({
+			game: { ...baseGame, score: "10-7", scoreChangedAtMs: null },
+		});
+		const splitNull = splitMarketMakerInput(withNullTs);
+		expect(splitNull.runFacts.gameScoreChangedAtMs).toBeNull();
+		expect(
+			joinMarketMakerInput(splitNull.facts, splitNull.runFacts),
+		).toStrictEqual(withNullTs);
 	});
 });

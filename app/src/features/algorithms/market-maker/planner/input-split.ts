@@ -12,8 +12,9 @@
  *     prices (`bookHistory`), token metadata, game state, holdings, foreign
  *     exposure, and owned order decision fields (`limitPrice`, `shares`,
  *     `fairAtPlacement`, `gameStateKeyAtPlacement`) are hashed facts. The clock
- *     (`nowMs`), every `observedAtMs` / `placedAtMs` / `lastFillAtMs` stamp,
- *     book sizes, and sub-tick price residue are run facts.
+ *     (`nowMs`), every `observedAtMs` / `placedAtMs` / `lastFillAtMs` /
+ *     `scoreChangedAtMs` stamp, book sizes, and sub-tick price residue are run
+ *     facts.
  *   - INDEX_ALIGNED — runFacts.tokens[i] belongs to facts.tokens[i].
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/market-maker-pricing-engine,
@@ -58,7 +59,7 @@ export type MarketMakerFactOwnOrderV2 = Omit<MarketMakerOwnOrder, "placedAtMs">;
 export type MarketMakerFactsV2 = Readonly<{
 	conditionId: string;
 	tokens: readonly FactToken[];
-	game: Omit<MarketMakerGameState, "observedAtMs"> | null;
+	game: Omit<MarketMakerGameState, "observedAtMs" | "scoreChangedAtMs"> | null;
 	account: Omit<
 		MarketMakerAccountFacts,
 		"observedAtMs" | "lastFillAtByToken"
@@ -81,6 +82,7 @@ export type MarketMakerRunFactsV2 = Readonly<{
 	nowMs: number;
 	tokens: readonly MarketMakerTokenRunFactV2[];
 	gameObservedAtMs: number | null;
+	gameScoreChangedAtMs?: number | null;
 	accountObservedAtMs: number | null;
 	lastFillAtByToken?: Readonly<Record<string, number>>;
 	ownOrderPlacedAtMs?: readonly (number | null)[];
@@ -178,9 +180,22 @@ export function splitMarketMakerInput(input: MarketMakerInput): {
 } {
 	const tokens = input.tokens.map(splitToken);
 	let game: MarketMakerFactsV2["game"] = null;
+	let gameScoreChangedAtMs: number | null | undefined;
+	let hasGameScoreChangedAt = false;
 	if (input.game !== null) {
-		const { observedAtMs: _observedAtMs, ...rest } = input.game;
+		const {
+			observedAtMs: _observedAtMs,
+			scoreChangedAtMs,
+			...rest
+		} = input.game;
 		game = rest;
+		if (
+			Object.hasOwn(input.game, "scoreChangedAtMs") &&
+			scoreChangedAtMs !== undefined
+		) {
+			hasGameScoreChangedAt = true;
+			gameScoreChangedAtMs = scoreChangedAtMs;
+		}
 	}
 	let account: MarketMakerFactsV2["account"] = null;
 	let lastFillAtByToken: Readonly<Record<string, number>> | undefined;
@@ -219,6 +234,9 @@ export function splitMarketMakerInput(input: MarketMakerInput): {
 			nowMs: input.nowMs,
 			tokens: tokens.map((token) => token.run),
 			gameObservedAtMs: input.game?.observedAtMs ?? null,
+			...(hasGameScoreChangedAt && gameScoreChangedAtMs !== undefined
+				? { gameScoreChangedAtMs }
+				: {}),
 			accountObservedAtMs: input.account?.observedAtMs ?? null,
 			...(lastFillAtByToken !== undefined ? { lastFillAtByToken } : {}),
 			...(hasAnyPlacedAt ? { ownOrderPlacedAtMs: placedAtStamps } : {}),
@@ -302,6 +320,9 @@ export function joinMarketMakerInput(
 				? null
 				: {
 						...facts.game,
+						...(runFacts.gameScoreChangedAtMs !== undefined
+							? { scoreChangedAtMs: runFacts.gameScoreChangedAtMs }
+							: {}),
 						observedAtMs: runFacts.gameObservedAtMs ?? Number.NaN,
 					},
 		account:

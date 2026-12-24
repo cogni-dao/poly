@@ -133,6 +133,12 @@ export interface MarketMakerGameMarket {
 	readonly openingLive?: boolean;
 }
 
+function normalizeScore(score: string | null | undefined): string | null {
+	if (typeof score !== "string") return null;
+	const trimmed = score.trim();
+	return trimmed.length > 0 ? trimmed : null;
+}
+
 /** Planner game state; `ended` is true only when the source says so. */
 export function gameFromState(
 	state: SportsEventState | null,
@@ -142,10 +148,16 @@ export function gameFromState(
 		readonly requiresLivePeriod?: boolean;
 		readonly openingLive?: boolean;
 	},
+	scoreChangedAtMs?: number | null,
 ): MarketMakerGameState | null {
 	if (state === null) return null;
 	const startedAtMs =
 		state.startedAt === null ? Number.NaN : Date.parse(state.startedAt);
+	const score = normalizeScore(state.score);
+	const validScoreChangedAtMs =
+		typeof scoreChangedAtMs === "number" && Number.isFinite(scoreChangedAtMs)
+			? scoreChangedAtMs
+			: null;
 	return {
 		startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : null,
 		ended: state.ended === true,
@@ -160,6 +172,10 @@ export function gameFromState(
 			? { openingLive: lifecycle.openingLive }
 			: {}),
 		period: state.period,
+		...(score !== null ? { score } : {}),
+		...(validScoreChangedAtMs !== null
+			? { scoreChangedAtMs: validScoreChangedAtMs }
+			: {}),
 		observedAtMs,
 	};
 }
@@ -650,6 +666,8 @@ export function createMarketMakerFactsFeed(
 	const metadata = new Map<string, MarketMakerTokenMetadata | null>();
 	let game: MarketMakerGameState | null = null;
 	let gameSignature: string | null = null;
+	let lastScore: string | null = null;
+	let lastScoreChangedAtMs: number | null = null;
 	let observation: {
 		market: MarketMakerGameMarket | null;
 		observedAtMs: number;
@@ -810,7 +828,19 @@ export function createMarketMakerFactsFeed(
 						}
 					: undefined;
 			observation = { market, observedAtMs, sequence };
-			game = gameFromState(state, observedAtMs, lifecycle);
+			const nextScore = normalizeScore(state?.score);
+			if (nextScore !== null) {
+				if (lastScore !== null && nextScore !== lastScore) {
+					lastScoreChangedAtMs = observedAtMs;
+				}
+				lastScore = nextScore;
+			}
+			game = gameFromState(
+				state,
+				observedAtMs,
+				lifecycle,
+				lastScoreChangedAtMs,
+			);
 			const signature = JSON.stringify(
 				game && {
 					s: game.startedAtMs,
@@ -820,6 +850,7 @@ export function createMarketMakerFactsFeed(
 					lp: game.lifecyclePhase ?? null,
 					rlp: game.requiresLivePeriod ?? null,
 					ol: game.openingLive ?? null,
+					sc: game.score ?? null,
 				},
 			);
 			if (signature !== gameSignature) {
@@ -832,6 +863,8 @@ export function createMarketMakerFactsFeed(
 						ended: game?.ended ?? null,
 						ended_confirmed: game?.endedConfirmed ?? null,
 						period: game?.period ?? null,
+						score: game?.score ?? null,
+						score_changed_at_ms: game?.scoreChangedAtMs ?? null,
 					},
 					"market-maker game state changed",
 				);

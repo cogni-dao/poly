@@ -37,9 +37,9 @@ export const TAKE_RETRY_PAUSE_MS = 30_000;
 
 /**
  * Plan reasons after which no take may be planned. The first three are the
- * facts gate. A velocity pause means the ask may be stale mid-jump; extreme
- * odds mean little variance is left to hedge; a slow cancel path means the
- * venue path is unhealthy.
+ * facts gate. A velocity or post-score pause means the ask may be stale
+ * mid-jump; extreme odds mean little variance is left to hedge; a slow cancel
+ * path means the venue path is unhealthy.
  */
 const NO_TAKE_REASONS: ReadonlySet<MarketMakerReason> = new Set([
 	"game_over",
@@ -48,6 +48,7 @@ const NO_TAKE_REASONS: ReadonlySet<MarketMakerReason> = new Set([
 	"price_velocity_pause",
 	"extreme_odds",
 	"latency_too_slow",
+	"post_score_pause",
 ]);
 
 function finiteNonNegative(value: unknown): value is number {

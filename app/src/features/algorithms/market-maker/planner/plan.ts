@@ -8,9 +8,10 @@
  *   canonical `"v1"` = 5 s smoothed fair, cancel-latency offset `h`, linear
  *   inventory skew on net shares, zero sunk cost, 30 s filled-leg pause, and
  *   `requoteTicks` quote-hold;
- *   `"v2"` = stripped RN1 core: direct `legBidTicks` floor quote, hard
- *   `inventoryCapShares`, `maxUnhedgedCostUsd`, hedging-exempt `2*marketCapUsd`,
- *   and optional `maxHedgePairSum` strictly with `hedgeCapBasis: "unmatched"`),
+ *   `"v2"` = stripped RN1 core: direct symmetric `v2LegBidTicks` floor quote
+ *   (with optional `minHalfSpreadCents`), hard `inventoryCapShares`,
+ *   `maxUnhedgedCostUsd`, hedging-exempt `2*marketCapUsd`, and optional
+ *   `maxHedgePairSum` strictly with `hedgeCapBasis: "unmatched"`),
  *   emitting post-only BUY quotes or one bounded refusal.
  * Scope: Pure. No DB, network, clock, env, logging, wallet, ledger or venue
  *   calls. The runtime supplies `nowMs` and every fact. This directory has no
@@ -137,6 +138,7 @@ export const MARKET_MAKER_REFUSAL_REASONS = [
 	"latency_too_slow",
 	"price_velocity_pause",
 	"extreme_odds",
+	"post_score_pause",
 ] as const;
 export const MARKET_MAKER_BLOCK_REASONS = [
 	"invalid_input",
@@ -153,7 +155,9 @@ export type MarketMakerRefusalReason =
 export type MarketMakerBlockReason =
 	(typeof MARKET_MAKER_BLOCK_REASONS)[number];
 export type MarketMakerReason =
-	MarketMakerQuoteReason | MarketMakerRefusalReason | MarketMakerBlockReason;
+	| MarketMakerQuoteReason
+	| MarketMakerRefusalReason
+	| MarketMakerBlockReason;
 
 /** Best bid/ask of one outcome token. A `null` price is an empty side. */
 export interface MarketMakerBookTop {
@@ -213,6 +217,10 @@ export interface MarketMakerGameState {
 	/** True only on opening-live phases eligible for initial session entry. */
 	readonly openingLive?: boolean;
 	readonly period: string | null;
+	/** Optional normalized live score string (e.g. `"10-7"`); absent on legacy snapshots. */
+	readonly score?: string | null | undefined;
+	/** Optional wall-clock ms when the live score last transitioned (initial null -> score never sets it). */
+	readonly scoreChangedAtMs?: number | null | undefined;
 	readonly observedAtMs: number;
 }
 
@@ -338,8 +346,10 @@ export interface MarketMakerConfig {
 	readonly filledLegPauseMs?: number | undefined;
 	/** Passive quote-hold band in ticks (`v1` default `2`): hold bids with |fair - fairAtPlacement| < requoteTicks * tickSize. */
 	readonly requoteTicks?: number | undefined;
-	/** Minimum v1 half-spread in whole cents (`1..20`, default `1`). */
+	/** Minimum `v1`/`v2` half-spread in whole cents (`1..20`, default `1` on `v1`, absent = `pairSum`-derived on `v2`). */
 	readonly minHalfSpreadCents?: number | undefined;
+	/** Optional post-score quote pause duration in ms (`0..60_000`, integer); absent or 0 = disabled. */
+	readonly postScorePauseMs?: number | undefined;
 	/** Optional v1 5 s book-mid velocity pause threshold in whole cents (`1..20`). */
 	readonly velocityPauseCents?: number | undefined;
 	/** Optional minimum fair price (`0 < minFairPrice < 1`) below which resting bids cancel (`extreme_odds`). */
@@ -752,7 +762,6 @@ function hasPurgedV1Knob(config: MarketMakerConfig): boolean {
 		config.cancelP95Ms !== undefined ||
 		config.filledLegPauseMs !== undefined ||
 		config.requoteTicks !== undefined ||
-		config.minHalfSpreadCents !== undefined ||
 		config.velocityPauseCents !== undefined ||
 		config.skewSharesPerTick !== undefined ||
 		config.takerHedgeBandShares !== undefined
@@ -790,6 +799,10 @@ function validConfig(config: MarketMakerConfig): boolean {
 			(Number.isInteger(config.minHalfSpreadCents) &&
 				config.minHalfSpreadCents >= 1 &&
 				config.minHalfSpreadCents <= 20)) &&
+		(config.postScorePauseMs === undefined ||
+			(Number.isInteger(config.postScorePauseMs) &&
+				config.postScorePauseMs >= 0 &&
+				config.postScorePauseMs <= 60_000)) &&
 		(config.velocityPauseCents === undefined ||
 			(Number.isInteger(config.velocityPauseCents) &&
 				config.velocityPauseCents >= 1 &&
@@ -869,6 +882,56 @@ export function legBidTicks(
 		bidTicks: [
 			fairATicks - 1,
 			Math.round(config.pairSum * scale - (fairATicks - 1)),
+		],
+	};
+}
+
+/**
+ * Symmetric `v2` pricing (bug.5337): exact float mid from A when A's spread is
+ * tight, else complement of B's mid; both legs sit the same `halfSpreadTicks`
+ * below their respective exact mid, floored to the tick:
+ *   halfSpreadTicks = max(1, ((1 - pairSum) / 2) * scale, (minHalfSpreadCents / 100) * scale).
+ * Eliminates the `v0` `legBidTicks` 0.1c / 1.9c asymmetry on `scale=1000` markets
+ * while guaranteeing `bidA + bidB <= pairSum * scale` for `pairSum <= 1`.
+ */
+export function v2LegBidTicks(
+	topA: TickTop,
+	topB: TickTop,
+	scale: number,
+	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents"> &
+		Partial<Pick<MarketMakerConfig, "minHalfSpreadCents">>,
+): {
+	readonly fairATicks: number;
+	readonly fairSource: "mid_a" | "complement_b";
+	readonly bidTicks: readonly [number, number];
+} | null {
+	const withinSpread = (ticks: number) =>
+		(ticks * 100) / scale <= config.maxSpreadCents + EPS;
+	let midATicks: number;
+	let fairSource: "mid_a" | "complement_b";
+	if (withinSpread(topA.ask - topA.bid)) {
+		midATicks = (topA.bid + topA.ask) / 2;
+		fairSource = "mid_a";
+	} else if (withinSpread(topB.ask - topB.bid)) {
+		midATicks = (2 * scale - topB.bid - topB.ask) / 2;
+		fairSource = "complement_b";
+	} else {
+		return null;
+	}
+	const midBTicks = scale - midATicks;
+	const halfSpreadTicks = Math.max(
+		1,
+		((1 - config.pairSum) / 2) * scale,
+		config.minHalfSpreadCents !== undefined
+			? (config.minHalfSpreadCents / 100) * scale
+			: 0,
+	);
+	return {
+		fairATicks: midATicks,
+		fairSource,
+		bidTicks: [
+			Math.floor(midATicks - halfSpreadTicks + TICK_EPS),
+			Math.floor(midBTicks - halfSpreadTicks + TICK_EPS),
 		],
 	};
 }
@@ -1069,6 +1132,17 @@ export function asymmetricCancelFairTicks(
 	];
 }
 
+/**
+ * Cent-consistent minimum `v1` fair offset in ticks: `1c` on `scale=100` (`1` tick)
+ * and `scale=1000` (`10` ticks), floored to `<= (1/100)*scale` on non-decimal scales
+ * and `>= 1` tick on coarse scales (e.g. `scale=10`). Fixes the `0.9c` sub-cent
+ * drift gap in `isV1BidStale` while keeping `scale=100` skewed-order parity intact
+ * (enforcing `hCents/100` for `hCents >= 2` would break skewed light-leg holds).
+ */
+export function minV1FairOffsetTicks(scale: number): number {
+	return Math.max(1, Math.floor(scale / 100 + TICK_EPS));
+}
+
 /** Shared `v1` Rule 6/7 staleness check used by both `planTwoSidedQuotes` and `staleOwnedBids`. */
 export function isV1BidStale(
 	effectiveFair: number,
@@ -1078,7 +1152,8 @@ export function isV1BidStale(
 	scale: number,
 ): boolean {
 	return (
-		effectiveFair - limitPrice < 1 / scale - EPS || bestAskTicks <= orderTicks
+		effectiveFair - limitPrice < minV1FairOffsetTicks(scale) / scale - EPS ||
+		bestAskTicks <= orderTicks
 	);
 }
 
@@ -1140,7 +1215,9 @@ function applyInventorySkewV1(
 		: Math.round((2 * unmatchedShares[heavyIdx]) / capDenom);
 	if (skewTicks <= 0) return skewedBids;
 	const heavyBid = baseBids[heavyIdx] - skewTicks;
-	const maxLightTicks = Math.floor(rawFairTicks[lightIdx] - 1 + TICK_EPS);
+	const maxLightTicks = Math.floor(
+		rawFairTicks[lightIdx] - minV1FairOffsetTicks(scale) + TICK_EPS,
+	);
 	const pairSumTicks = Math.floor(pairSum * scale + TICK_EPS);
 	const lightBounds = [baseBids[lightIdx] + skewTicks, maxLightTicks];
 	if (!heavyWithheld) {
@@ -1426,10 +1503,10 @@ type PairPricingResult = {
 };
 
 /**
- * Stripped RN1-core pricing (`engineVersion: "v2"`, task.1791071262):
- * direct `legBidTicks` floor quote (zero smoothed fair, latency offset, or
- * skew), hard `sideExceedsInventoryCap` withholding, and optional
- * `maxHedgePairSum` (+ FIFO `hedgeCapBasis: "unmatched"`).
+ * Stripped RN1-core pricing (`engineVersion: "v2"`, task.1791071262, bug.5337):
+ * symmetric `v2LegBidTicks` floor quote (with optional `minHalfSpreadCents`,
+ * zero smoothed fair, latency offset, or skew), hard `sideExceedsInventoryCap`
+ * withholding, and optional `maxHedgePairSum` (+ FIFO `hedgeCapBasis: "unmatched"`).
  */
 function pricePairBidsV2(
 	tokens: readonly [
@@ -1449,12 +1526,13 @@ function pricePairBidsV2(
 				MarketMakerConfig,
 				| "sizeShares"
 				| "inventoryCapShares"
+				| "minHalfSpreadCents"
 				| "maxHedgePairSum"
 				| "hedgeCapBasis"
 			>
 		>,
 ): PairPricingResult | null {
-	const legs = legBidTicks(topA, topB, scale, config);
+	const legs = v2LegBidTicks(topA, topB, scale, config);
 	if (legs === null) return null;
 	const capDenom =
 		config.inventoryCapShares ?? DEFAULT_MARKET_MAKER_CONFIG.inventoryCapShares;
@@ -1526,8 +1604,9 @@ function pricePairBidsV2(
  * - `"v1"`: 5 s median fair, latency offset `h` (floored by `minHalfSpreadCents`),
  *   linear skew (`round(2*n/cap)`, or `round(n/skewSharesPerTick)` when set),
  *   optional `maxHedgePairSum` cap, and `capTicks = [null, null]`.
- * - `"v2"`: stripped RN1 core — `legBidTicks` + hard inventory cap + optional
- *   `maxHedgePairSum` (`hedgeCapBasis: "unmatched"`).
+ * - `"v2"`: stripped RN1 core — symmetric `v2LegBidTicks` (optional
+ *   `minHalfSpreadCents`) + hard inventory cap + optional `maxHedgePairSum`
+ *   (`hedgeCapBasis: "unmatched"`).
  */
 export function pricePairBids(
 	tokens: readonly [
@@ -1873,6 +1952,17 @@ function planQuotes(
 				? "missing_cancel_p95"
 				: "cancel_p95_above_30s",
 		);
+	}
+	const scoreChangedAtMs = input.game.scoreChangedAtMs;
+	if (
+		config.postScorePauseMs !== undefined &&
+		config.postScorePauseMs > 0 &&
+		typeof scoreChangedAtMs === "number" &&
+		Number.isFinite(scoreChangedAtMs) &&
+		nowMs >= scoreChangedAtMs &&
+		nowMs - scoreChangedAtMs < config.postScorePauseMs
+	) {
+		return refuse(input, "post_score_pause", "score_changed");
 	}
 
 	const spreadTicks = [topA.ask - topA.bid, topB.ask - topB.bid];
