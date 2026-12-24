@@ -51,6 +51,7 @@ from typing import Any, AsyncIterator, Optional
 import httpx
 import nautilus_trader
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 
 from paper_engine import (
@@ -182,6 +183,27 @@ def _catalog_boot_id(active_boot: str, generation: int) -> str:
     same-root `boot_start` restarts never collide on `order_id` and cross-boot
     lookups return `410 simulator_state_lost` consistently with live mode."""
     return hashlib.sha256(f"catalog:{active_boot}:{generation}".encode("utf-8")).hexdigest()[:12]
+
+
+DEFAULT_CATALOG_MAX_ACCOUNTS = 32
+_CATALOG_DISABLED_PATHS = frozenset({
+    "/recorder-v1",
+    "/place-order",
+    "/place-taker-fok-v1",
+    "/portfolio",
+})
+
+
+def _catalog_max_accounts_from_environ(environ: Any) -> int:
+    raw = (environ.get("PAPER_CATALOG_MAX_ACCOUNTS") or "").strip()
+    if not raw:
+        return DEFAULT_CATALOG_MAX_ACCOUNTS
+    if not raw.isdigit():
+        raise ValueError("PAPER_CATALOG_MAX_ACCOUNTS must be a positive integer >= 1")
+    value = int(raw)
+    if value < 1:
+        raise ValueError("PAPER_CATALOG_MAX_ACCOUNTS must be a positive integer >= 1")
+    return value
 
 
 def _feed_config_from_environ(environ: Any) -> tuple[str, list[str], dict[str, Any]]:
@@ -442,6 +464,7 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         feed_mode, catalog_roots, catalog_opts = _feed_config_from_environ(os.environ)
         is_catalog = feed_mode == "catalog"
+        catalog_max_accounts = _catalog_max_accounts_from_environ(os.environ) if is_catalog else None
         replay_lock: Optional[asyncio.Lock] = asyncio.Lock() if is_catalog else None
         the_slate = None
         if is_catalog:
@@ -469,6 +492,7 @@ def create_app(
                         boot_id=_catalog_boot_id(the_feed.active_boot, boot_gen["n"]),
                         queue_position=QUEUE_POSITION,
                         recorder=the_recorder,
+                        max_accounts=catalog_max_accounts,
                     )
                     the_feed.attach(fresh)
                     app.state.venue = fresh
@@ -507,6 +531,7 @@ def create_app(
             boot_id=venue_boot_id,
             queue_position=QUEUE_POSITION,
             recorder=the_recorder,
+            max_accounts=catalog_max_accounts,
         )
         the_feed.attach(venue)
         if hasattr(the_feed, "start"):
@@ -573,6 +598,12 @@ def create_app(
 
     @app.middleware("http")
     async def boot_header(request: Request, call_next: Any) -> Response:
+        if app.state.feed_mode == "catalog" and request.url.path.rstrip("/") in _CATALOG_DISABLED_PATHS:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "catalog_mode_disabled"},
+                headers={"X-Paper-Boot-Id": _active_boot_id()},
+            )
         response = await call_next(request)
         response.headers["X-Paper-Boot-Id"] = _active_boot_id()
         return response

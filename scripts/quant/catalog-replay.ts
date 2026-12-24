@@ -14,15 +14,18 @@
  *     --sidecar-url http://127.0.0.1:8080 --meta /path/to/meta.json \
  *     --config R
  *
- * Output is stdout only. It writes no hub item, touches no config, and makes
+ * Output is stdout by default (optional `--json-out <file>` writes structured
+ * JSON atomically). It writes no hub item, touches no config, and makes
  * zero live venue/network calls when running against local `--roots`.
  * A replay may CHOOSE an experiment; it NEVER JUDGES a preset.
  */
 
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
 	mkdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	writeFileSync,
@@ -74,7 +77,7 @@ interface Args {
 	jsonOut: string | null;
 }
 
-function parseArgs(argv: readonly string[]): Args {
+export function parseArgs(argv: readonly string[]): Args {
 	const a: Args = {
 		sidecarUrl: null,
 		roots: null,
@@ -106,6 +109,9 @@ function parseArgs(argv: readonly string[]): Args {
 		else if (k === "--sidecar-python") a.sidecarPython = v();
 		else if (k === "--json-out") a.jsonOut = v();
 		else throw new Error(`unknown argument ${k}`);
+	}
+	if (a.jsonOut !== null && a.jsonOut.trim() === "") {
+		throw new Error("--json-out must be a non-empty file path");
 	}
 	return a;
 }
@@ -232,13 +238,13 @@ export function writeCatalogReplayJsonAtomic(
 	mkdirSync(dir, { recursive: true });
 	const tmp = path.join(
 		dir,
-		`.${path.basename(abs)}.${process.pid}.${Date.now()}.tmp`,
+		`.${path.basename(abs)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
 	);
 	try {
 		writeFileSync(
 			tmp,
 			`${JSON.stringify(sanitizeJsonValue(payload), null, 2)}\n`,
-			"utf8",
+			{ encoding: "utf8", flag: "wx" },
 		);
 		renameSync(tmp, abs);
 	} catch (err) {
@@ -615,10 +621,18 @@ async function main(): Promise<void> {
 	}
 }
 
+function resolveEntryPath(p: string): string {
+	try {
+		return realpathSync(p);
+	} catch {
+		return path.resolve(p);
+	}
+}
+
 const isEntrypoint =
 	process.argv[1] !== undefined &&
-	path.resolve(process.argv[1]) ===
-		path.resolve(fileURLToPath(import.meta.url));
+	resolveEntryPath(process.argv[1]) ===
+		resolveEntryPath(fileURLToPath(import.meta.url));
 if (isEntrypoint) {
 	main().catch((e: unknown) => {
 		console.error(e instanceof Error ? e.message : e);
