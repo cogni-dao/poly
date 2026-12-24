@@ -1161,11 +1161,145 @@ def test_nautilus_catalog_cannot_hold_two_instruments_in_one_file(tmp_path):
 
 
 def test_default_caps_let_the_event_trigger_fire_before_either_buffer_cap():
-    """Slate runs flush on time (300 s) or at 900k events. The byte estimate of
-    a full buffer must not bind first, or a burst drops data a flush would keep
-    (measured with 200k-event flushes under a 40 MB cap: 197,667 events dropped
-    in the first 3 minutes)."""
+    """bug.5331: sized for the 768 MiB Akash container. At 1,600-2,400 ev/s on
+    preview, 120k events flushes every ~50-75 s (~24 MB raw est), and 240k
+    max_events gives a full batch of upload headroom without OOMing."""
     cfg = rec.RecorderConfig(uri="file:///x", env="e", boot_id="b")
-    assert (cfg.flush_seconds, cfg.flush_events, cfg.max_events) == (300.0, 900_000, 1_200_000)
+    assert (cfg.flush_seconds, cfg.flush_events, cfg.max_events) == (120.0, 120_000, 240_000)
     assert cfg.max_events * rec.BYTES_DATA_EVENT <= cfg.max_bytes
     assert cfg.flush_events < cfg.max_events
+    assert cfg.upload_concurrency == 8
+    assert cfg.upload_wave_files == 16
+    assert 0.0 < cfg.flush_rss_ratio < 1.0
+
+
+def test_process_memory_and_readyz_expose_rss_fields(tmp_path):
+    mem = rec.process_memory()
+    assert {"rss_mb", "rss_peak_mb", "mem_limit_mb", "pyarrow_mb"} <= set(mem)
+    assert mem["rss_mb"] is not None and mem["rss_mb"] > 0
+    recorder = make_recorder(tmp_path)
+    status = recorder.status()
+    assert {"rss_mb", "rss_peak_mb", "mem_limit_mb", "pyarrow_mb"} <= set(status)
+    feed, _venue = make_venue(recorder)
+
+    async def source(condition_id, deadline):
+        return feed.market_record
+
+    app = server.create_app(feed=feed, market_source=source, recorder=recorder)
+    with TestClient(app) as client:
+        ready = client.get("/readyz")
+        assert ready.status_code == 200
+        body = ready.json()
+        assert "memory" in body and body["memory"]["rss_mb"] > 0
+
+
+def test_put_releases_arrow_table_and_retains_compact_payload_on_retry(tmp_path):
+    import pyarrow as pa
+
+    recorder = make_recorder(tmp_path)
+
+    class FailingS3:
+        def __init__(self):
+            self.fail = True
+            self.writes = 0
+
+        def open(self, path, mode):
+            self.writes += 1
+            if self.fail:
+                raise OSError("transient 503")
+            import io
+
+            class Buf(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            return Buf()
+
+    fake = FailingS3()
+    recorder._fs = fake
+    recorder._local = False
+    job = rec._Job("bucket/env/boot/data/x/1_2.parquet", pa.table({"a": [1, 2, 3, 4]}), 4)
+    with pytest.raises(OSError, match="transient 503"):
+        recorder._put(job)
+    # Arrow table released before PUT; retry reuses compressed bytes.
+    assert job.table is None
+    assert job.payload is not None and len(job.payload) > 0
+    assert job.done is False
+    fake.fail = False
+    recorder._put(job)
+    assert job.done is True and job.payload is None and job.size > 0 and fake.writes == 2
+
+
+def test_rss_soft_trigger_respects_floor_and_cooldown(tmp_path, monkeypatch):
+    clock = {"now": 1_000.0}
+    recorder = rec.Recorder(
+        rec.RecorderConfig(
+            uri=f"file://{tmp_path}",
+            env=ENV,
+            boot_id=BOOT,
+            flush_seconds=3600.0,
+            flush_events=120_000,
+            maintain_seconds=3600.0,
+            flush_rss_ratio=0.60,
+            flush_rss_cooldown_seconds=30.0,
+        ),
+        wall=lambda: clock["now"],
+    )
+    recorder._mem_limit_mb = 768.0
+    recorder._wake = asyncio.Event()
+    monkeypatch.setattr(
+        rec, "process_memory", lambda: {"rss_mb": 500.0, "rss_peak_mb": 500.0, "mem_limit_mb": 768.0, "pyarrow_mb": 0.0}
+    )
+    # Below floor (flush_events // 4 = 30k): does not storm-flush.
+    recorder._open.events = 10_000
+    assert recorder._maybe_wake_for_rss() is False
+    assert not recorder._wake.is_set()
+    # Above floor: wakes once.
+    recorder._open.events = 30_000
+    assert recorder._maybe_wake_for_rss() is True
+    assert recorder._wake.is_set()
+    # Inside cooldown: suppressed.
+    recorder._wake.clear()
+    clock["now"] += 10.0
+    assert recorder._maybe_wake_for_rss() is False
+    assert not recorder._wake.is_set()
+    # Past cooldown: wakes again.
+    clock["now"] += 25.0
+    assert recorder._maybe_wake_for_rss() is True
+    assert recorder._wake.is_set()
+
+
+def test_prepare_cancellation_records_gap_and_does_not_inflate_total_events(tmp_path, monkeypatch):
+    recorder = make_recorder(tmp_path)
+    feed, venue = make_venue(recorder)
+
+    async def cancelled_prepare(batch):
+        batch.data["deltas"] = []  # simulate partial drain before cancellation
+        raise asyncio.CancelledError()
+
+    async def scenario():
+        await recorder.start()
+        await touch(feed, venue)
+        feed.play_until(at(feed, 30))
+        monkeypatch.setattr(recorder, "_prepare", cancelled_prepare)
+        with pytest.raises(asyncio.CancelledError):
+            await recorder.flush()
+        monkeypatch.undo()
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    status = recorder.status()
+    assert status["dropped_events"] > 0
+    assert status["prepare_failures"] == 1
+    assert status["total_events"] < status["dropped_events"]  # only markers/boot rows flushed
+    markers = table_rows(recorder._root, rec.TABLE_MARKERS)
+    causes = [json.loads(m["detail"])["cause"] for m in markers if m["kind"] == "gap"]
+    assert "recorder_prepare_cancelled" in causes
+
+
+def test_cgroup_memory_limit_sanity():
+    limit = rec.cgroup_memory_limit_mb()
+    assert limit is None or limit > 0

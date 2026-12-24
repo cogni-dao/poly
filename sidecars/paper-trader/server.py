@@ -61,7 +61,7 @@ from paper_engine import (
     VenueError,
 )
 import slate as slate_mod
-from recorder import EVENT_RECORDER_DISABLED, Recorder
+from recorder import EVENT_RECORDER_DISABLED, Recorder, process_memory
 
 # ─── Config ─────────────────────────────────────────────────────────────────
 
@@ -474,7 +474,7 @@ def create_app(
         # not make a down feed unready.
         if venue.account_token_count(health.get("subscribed", 0)) > 0 and health.get("down_seconds", 0) > FEED_DOWN_READY_SECONDS:
             raise HTTPException(status_code=503, detail="feed_down")
-        return {"status": "ok", "feed": health}
+        return {"status": "ok", "feed": health, "memory": process_memory()}
 
     @app.get("/recorder-v1")
     async def recorder_status() -> dict[str, Any]:

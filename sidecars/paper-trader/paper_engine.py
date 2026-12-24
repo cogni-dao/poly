@@ -73,7 +73,7 @@ from nautilus_trader.model.identifiers import InstrumentId, TradeId, TraderId, V
 from nautilus_trader.model.objects import Money
 from nautilus_trader.trading.strategy import Strategy
 
-from recorder import Recorder
+from recorder import Recorder, process_memory
 
 log = logging.getLogger("poly-paper-sidecar")
 
@@ -810,6 +810,19 @@ class Venue:
                 for account in list(self.token_engines.pop(iid, ())):
                     account.drop_book(iid, now)
             log.info("market left the shared stream", extra={"event": EVENT_MARKET_UNSUBSCRIBED})
+        rec_status = self.recorder.status() if self.recorder.enabled else {}
+        log.info(
+            "paper venue housekeeping",
+            extra={
+                "event": EVENT_HOUSEKEEPING,
+                "accounts": len(self.accounts),
+                "subscribed": len(self.subscribed),
+                "markets_cached": len(self.markets),
+                "feed_pending": self.feed.pending(),
+                "recorder_buffer_depth": rec_status.get("buffer_depth", 0),
+                **process_memory(),
+            },
+        )
 
     def _feed_held(self, condition_id: str) -> bool:
         return condition_id in self.subscribed or self.recorder.holds(condition_id)
