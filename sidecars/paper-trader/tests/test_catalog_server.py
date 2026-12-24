@@ -299,6 +299,14 @@ def test_catalog_mode_gates_non_replay_routes_and_leaves_live_mode_untouched(tmp
             ("POST", "/place-order"),
             ("POST", "/place-taker-fok-v1"),
             ("GET", "/portfolio"),
+            ("GET", "/docs"),
+            ("GET", "/openapi.json"),
+            ("GET", "/redoc"),
+            ("GET", "/docs/oauth2-redirect"),
+            ("GET", "/unknown-route"),
+            ("GET", "/replay/advance-v1"),
+            ("POST", "/healthz"),
+            ("GET", "/orders/a/b"),
         ):
             resp = client.request(method, path)
             assert resp.status_code == 404, (method, path, resp.text)
@@ -317,6 +325,7 @@ def test_catalog_mode_gates_non_replay_routes_and_leaves_live_mode_untouched(tmp
     live_app = server.create_app(feed=TapeFeed(), market_source=lambda c, d: None)
     with TestClient(live_app) as client:
         assert client.get("/recorder-v1").status_code == 200
+        assert client.get("/openapi.json").status_code == 200
         assert client.get("/portfolio", params={"account_id": "missing"}).json() == {"detail": "account_not_found"}
 
 
@@ -326,7 +335,7 @@ def test_catalog_mode_enforces_max_accounts_and_rejects_invalid_env(tmp_path: Pa
     monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
     monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
 
-    for bad in ("0", "-1", "2.5", "abc"):
+    for bad in ("0", "-1", "2.5", "abc", "²", "٢", "０"):
         monkeypatch.setenv("PAPER_CATALOG_MAX_ACCOUNTS", bad)
         with pytest.raises(ValueError, match="PAPER_CATALOG_MAX_ACCOUNTS"):
             with TestClient(server.create_app()):

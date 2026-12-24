@@ -18,6 +18,7 @@ import { BASE_VALID_ENV } from "@tests/_fixtures/env/base-env";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	resolveResearchPrewarmEnabled,
+	resolveResearchPrewarmState,
 	serverSchema,
 } from "@/shared/env/server-env";
 
@@ -25,24 +26,28 @@ const ORIGINAL_ENV = process.env;
 
 describe("resolveResearchPrewarmEnabled (task.1791071276)", () => {
 	it.each([
-		[undefined, "production", true],
-		[undefined, "preview", false],
-		[undefined, "candidate-a", false],
-		[undefined, undefined, false],
-		["true", "production", true],
-		["true", "preview", true],
-		["true", "candidate-a", true],
-		["true", undefined, true],
-		["false", "production", false],
-		["false", "preview", false],
-		["false", "candidate-a", false],
-		["false", undefined, false],
+		[undefined, "production", true, null],
+		[undefined, "preview", false, "non_prod_default"],
+		[undefined, "candidate-a", false, "non_prod_default"],
+		[undefined, undefined, false, "non_prod_default"],
+		["true", "production", true, null],
+		["true", "preview", true, null],
+		["true", "candidate-a", true, null],
+		["true", undefined, true, null],
+		["false", "production", false, "env_disabled"],
+		["false", "preview", false, "env_disabled"],
+		["false", "candidate-a", false, "env_disabled"],
+		["false", undefined, false, "env_disabled"],
 	] as const)(
-		"rawFlag=%s deployEnvironment=%s -> %s",
-		(rawFlag, deployEnvironment, expected) => {
+		"rawFlag=%s deployEnvironment=%s -> %s (%s)",
+		(rawFlag, deployEnvironment, expected, expectedReason) => {
 			expect(resolveResearchPrewarmEnabled(rawFlag, deployEnvironment)).toBe(
 				expected,
 			);
+			expect(resolveResearchPrewarmState(rawFlag, deployEnvironment)).toEqual({
+				enabled: expected,
+				reason: expectedReason,
+			});
 		},
 	);
 });
@@ -60,18 +65,18 @@ describe("serverEnv POLY_RESEARCH_PREWARM_ENABLED resolution (task.1791071276)",
 	});
 
 	it.each([
-		["production", undefined, true],
-		["production", "", true],
-		["preview", undefined, false],
-		["preview", "", false],
-		["candidate-a", undefined, false],
-		[undefined, undefined, false],
-		["preview", "true", true],
-		["candidate-a", "true", true],
-		["production", "false", false],
+		["production", undefined, true, null],
+		["production", "", true, null],
+		["preview", undefined, false, "non_prod_default"],
+		["preview", "", false, "non_prod_default"],
+		["candidate-a", undefined, false, "non_prod_default"],
+		[undefined, undefined, false, "non_prod_default"],
+		["preview", "true", true, null],
+		["candidate-a", "true", true, null],
+		["production", "false", false, "env_disabled"],
 	] as const)(
-		"DEPLOY_ENVIRONMENT=%s POLY_RESEARCH_PREWARM_ENABLED=%s -> %s",
-		async (deployEnv, rawFlag, expected) => {
+		"DEPLOY_ENVIRONMENT=%s POLY_RESEARCH_PREWARM_ENABLED=%s -> %s (%s)",
+		async (deployEnv, rawFlag, expected, expectedReason) => {
 			if (deployEnv !== undefined) {
 				process.env.DEPLOY_ENVIRONMENT = deployEnv;
 			}
@@ -79,7 +84,9 @@ describe("serverEnv POLY_RESEARCH_PREWARM_ENABLED resolution (task.1791071276)",
 				process.env.POLY_RESEARCH_PREWARM_ENABLED = rawFlag;
 			}
 			const { serverEnv } = await import("@/shared/env/server-env");
-			expect(serverEnv().POLY_RESEARCH_PREWARM_ENABLED).toBe(expected);
+			const env = serverEnv();
+			expect(env.POLY_RESEARCH_PREWARM_ENABLED).toBe(expected);
+			expect(env.POLY_RESEARCH_PREWARM_DISABLED_REASON).toBe(expectedReason);
 		},
 	);
 

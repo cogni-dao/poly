@@ -186,19 +186,38 @@ def _catalog_boot_id(active_boot: str, generation: int) -> str:
 
 
 DEFAULT_CATALOG_MAX_ACCOUNTS = 32
-_CATALOG_DISABLED_PATHS = frozenset({
-    "/recorder-v1",
-    "/place-order",
-    "/place-taker-fok-v1",
-    "/portfolio",
+_CATALOG_ALLOWED_ROUTES = frozenset({
+    ("GET", "/healthz"),
+    ("GET", "/readyz"),
+    ("GET", "/version"),
+    ("POST", "/replay/advance-v1"),
+    ("GET", "/replay/state-v1"),
+    ("POST", "/place-maker-order-v1"),
+    ("GET", "/orders"),
+    ("GET", "/history"),
+    ("GET", "/balance"),
 })
+_CATALOG_ORDER_READ_RE = re.compile(r"^/orders/[^/]+$")
+_CATALOG_ORDER_CANCEL_RE = re.compile(r"^/orders/[^/]+/cancel$")
+
+
+def _is_catalog_route_allowed(method: str, path: str) -> bool:
+    norm = path.rstrip("/") or "/"
+    upper = method.upper()
+    if (upper, norm) in _CATALOG_ALLOWED_ROUTES:
+        return True
+    if upper == "GET" and _CATALOG_ORDER_READ_RE.fullmatch(norm):
+        return True
+    if upper == "POST" and _CATALOG_ORDER_CANCEL_RE.fullmatch(norm):
+        return True
+    return False
 
 
 def _catalog_max_accounts_from_environ(environ: Any) -> int:
     raw = (environ.get("PAPER_CATALOG_MAX_ACCOUNTS") or "").strip()
     if not raw:
         return DEFAULT_CATALOG_MAX_ACCOUNTS
-    if not raw.isdigit():
+    if not (raw.isascii() and raw.isdigit()):
         raise ValueError("PAPER_CATALOG_MAX_ACCOUNTS must be a positive integer >= 1")
     value = int(raw)
     if value < 1:
@@ -581,7 +600,15 @@ def create_app(
                 app.state.feed_mode = None
                 app.state.replay_lock = None
 
-    app = FastAPI(title="poly-paper-sidecar", version="2.0.0", lifespan=lifespan)
+    catalog_docs_disabled = (os.environ.get("PAPER_FEED") or "live").strip().lower() == "catalog"
+    app = FastAPI(
+        title="poly-paper-sidecar",
+        version="2.0.0",
+        lifespan=lifespan,
+        docs_url=None if catalog_docs_disabled else "/docs",
+        openapi_url=None if catalog_docs_disabled else "/openapi.json",
+        redoc_url=None if catalog_docs_disabled else "/redoc",
+    )
     app.state.venue = None
     app.state.feed_mode = None
     app.state.replay_lock = None
@@ -598,7 +625,7 @@ def create_app(
 
     @app.middleware("http")
     async def boot_header(request: Request, call_next: Any) -> Response:
-        if app.state.feed_mode == "catalog" and request.url.path.rstrip("/") in _CATALOG_DISABLED_PATHS:
+        if app.state.feed_mode == "catalog" and not _is_catalog_route_allowed(request.method, request.url.path):
             return JSONResponse(
                 status_code=404,
                 content={"detail": "catalog_mode_disabled"},

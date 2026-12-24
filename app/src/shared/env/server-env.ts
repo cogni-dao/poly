@@ -38,19 +38,38 @@ export interface EnvValidationMeta {
   invalid: string[];
 }
 
+export type ResearchPrewarmDisabledReason =
+  | "non_prod_default"
+  | "env_disabled";
+
+export interface ResearchPrewarmState {
+  enabled: boolean;
+  reason: ResearchPrewarmDisabledReason | null;
+}
+
 /**
- * Resolve `POLY_RESEARCH_PREWARM_ENABLED` from the raw optional env value and
- * `DEPLOY_ENVIRONMENT`. Explicit `"true"` / `"false"` overrides win on every
- * lane; when unset, prewarm defaults ON only on `production` so non-production
- * lanes (`preview`, `candidate-a`, unspecified) do not burn shared-VM DB headroom.
+ * Resolve `POLY_RESEARCH_PREWARM_ENABLED` and its disable reason from the raw
+ * optional env value and `DEPLOY_ENVIRONMENT`. Explicit `"true"` / `"false"`
+ * overrides win on every lane; when unset, prewarm defaults ON only on
+ * `production` so non-production lanes (`preview`, `candidate-a`, unspecified)
+ * do not burn shared-VM DB headroom.
  */
+export function resolveResearchPrewarmState(
+  rawFlag: "true" | "false" | undefined,
+  deployEnvironment: string | undefined,
+): ResearchPrewarmState {
+  if (rawFlag === "true") return { enabled: true, reason: null };
+  if (rawFlag === "false") return { enabled: false, reason: "env_disabled" };
+  return deployEnvironment === "production"
+    ? { enabled: true, reason: null }
+    : { enabled: false, reason: "non_prod_default" };
+}
+
 export function resolveResearchPrewarmEnabled(
   rawFlag: "true" | "false" | undefined,
   deployEnvironment: string | undefined,
 ): boolean {
-  if (rawFlag === "true") return true;
-  if (rawFlag === "false") return false;
-  return deployEnvironment === "production";
+  return resolveResearchPrewarmState(rawFlag, deployEnvironment).enabled;
 }
 
 export class EnvValidationError extends Error {
@@ -526,6 +545,7 @@ type ServerEnv = Omit<
   "POLY_RESEARCH_PREWARM_ENABLED"
 > & {
   POLY_RESEARCH_PREWARM_ENABLED: boolean;
+  POLY_RESEARCH_PREWARM_DISABLED_REASON: ResearchPrewarmDisabledReason | null;
   /** Validated repo root path (resolved from COGNI_REPO_PATH) */
   COGNI_REPO_ROOT: string | undefined;
   isDev: boolean;
@@ -604,14 +624,15 @@ export function serverEnv(): ServerEnv {
         }
       }
 
-      const POLY_RESEARCH_PREWARM_ENABLED = resolveResearchPrewarmEnabled(
+      const researchPrewarm = resolveResearchPrewarmState(
         parsed.POLY_RESEARCH_PREWARM_ENABLED,
         parsed.DEPLOY_ENVIRONMENT,
       );
 
       ENV = {
         ...parsed,
-        POLY_RESEARCH_PREWARM_ENABLED,
+        POLY_RESEARCH_PREWARM_ENABLED: researchPrewarm.enabled,
+        POLY_RESEARCH_PREWARM_DISABLED_REASON: researchPrewarm.reason,
         COGNI_REPO_ROOT,
         isDev,
         isTest,

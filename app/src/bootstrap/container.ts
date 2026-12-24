@@ -2873,10 +2873,13 @@ function createContainer(): Container {
 		// leader prewarms (the coalesce cache is per-replica — prod is
 		// single-replica today, so leader == the serving pod).
 		if (!env.POLY_RESEARCH_PREWARM_ENABLED) {
-			log.info(
-				{ event: "poly.research-prewarm.disabled" },
-				"research prewarm disabled (POLY_RESEARCH_PREWARM_ENABLED=false) — first research views pay the cold aggregate",
-			);
+			const reason =
+				env.POLY_RESEARCH_PREWARM_DISABLED_REASON ?? "non_prod_default";
+			const msg =
+				reason === "env_disabled"
+					? "research prewarm disabled (POLY_RESEARCH_PREWARM_ENABLED=false) — first research views pay the cold aggregate"
+					: "research prewarm disabled by default outside production (set POLY_RESEARCH_PREWARM_ENABLED=true to enable) — first research views pay the cold aggregate";
+			log.info({ event: "poly.research-prewarm.disabled", reason }, msg);
 		} else
 			void (async () => {
 				try {
