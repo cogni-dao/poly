@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@tests/unit/bootstrap/sandbox-backtest`
+ * Purpose: Unit tests for hosted sandbox backtest capability & contract validation.
+ * Scope: Uses a fake fetch implementing execd SSE responses; zero network, zero disk state.
+ * Invariants: NO_PUSH_TOKEN, FAIL_CLOSED, MAX_ONE_ACTIVE_RUN, NO_SECRETS_IN_OUTPUT.
+ * Links: app/src/bootstrap/capabilities/sandbox-backtest.ts, app/src/features/backtest/contract.ts
+ * @internal
+ */
+
+import { describe, expect, it, vi } from "vitest";
+import { createSandboxBacktestCapability } from "@/bootstrap/capabilities/sandbox-backtest";
+import {
+	BACKTEST_LAUNCH_SENTINEL,
+	BACKTEST_STATUS_SENTINEL,
+	BacktestStartInputSchema,
+	scrubBacktestOutput,
+} from "@/features/backtest/contract";
+
+const RUN_ID = "11111111-2222-4333-8444-555555555555";
+const TOKEN = "a".repeat(64);
+const ENV = {
+	SANDBOX_EXECD_TOKEN: TOKEN,
+	SANDBOX_BASE_URL: "https://poly-sandbox-test.cognidao.org",
+	APP_BASE_URL: "https://poly-test.cognidao.org",
+};
+
+function sseResponse(stdoutText: string): Response {
+	const payload = [
+		`data: ${JSON.stringify({ type: "stdout", text: stdoutText })}`,
+		`data: ${JSON.stringify({ type: "execution_complete" })}`,
+		"",
+	].join("\n\n");
+	return new Response(payload, {
+		status: 200,
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
+describe("BacktestStartInputSchema", () => {
+	it("accepts defaults and rejects shell injection / unknown keys", () => {
+		const parsed = BacktestStartInputSchema.parse({});
+		expect(parsed.envPrefix).toBe("preview/");
+		expect(parsed.waveMb).toBe(768);
+		expect(parsed.heapMb).toBe(2048);
+
+		expect(
+			BacktestStartInputSchema.safeParse({ envPrefix: "preview/;rm -rf /" })
+				.success,
+		).toBe(false);
+		expect(
+			BacktestStartInputSchema.safeParse({ commitSha: "main" }).success,
+		).toBe(false);
+		expect(
+			BacktestStartInputSchema.safeParse({ extraField: true }).success,
+		).toBe(false);
+	});
+});
+
+describe("scrubBacktestOutput", () => {
+	it("redacts token and key shapes and enforces tail budget", () => {
+		const raw = [
+			"POLY_TAPE_S3_READ_SECRET=supersecretvalue",
+			"Authorization: Bearer abcdefghijklmnopqrstuv",
+			"ghp_" + "x".repeat(36),
+			"tail-marker",
+		].join("\n");
+		const scrubbed = scrubBacktestOutput(raw, 500);
+		expect(scrubbed).not.toContain("supersecretvalue");
+		expect(scrubbed).not.toContain("abcdefghijklmnopqrstuv");
+		expect(scrubbed).not.toContain("ghp_");
+		expect(scrubbed).toContain("tail-marker");
+		expect(scrubBacktestOutput("a".repeat(100), 10)).toBe("a".repeat(10));
+	});
+});
+
+describe("createSandboxBacktestCapability", () => {
+	it("returns null when SANDBOX_EXECD_TOKEN or origin is missing", () => {
+		expect(
+			createSandboxBacktestCapability({
+				SANDBOX_EXECD_TOKEN: undefined,
+				SANDBOX_BASE_URL: undefined,
+				APP_BASE_URL: "https://poly-test.cognidao.org",
+			}),
+		).toBeNull();
+		expect(
+			createSandboxBacktestCapability({
+				SANDBOX_EXECD_TOKEN: TOKEN,
+				SANDBOX_BASE_URL: undefined,
+				APP_BASE_URL: undefined,
+			}),
+		).toBeNull();
+	});
+
+	it("launches detached without passing GH_TOKEN or tape secrets in request envs", async () => {
+		const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body)) as {
+				envs: Record<string, string>;
+				command: string;
+			};
+			const headers = init?.headers as Record<string, string>;
+			expect(headers["X-EXECD-ACCESS-TOKEN"]).toBe(TOKEN);
+			expect(body.envs.GH_TOKEN).toBeUndefined();
+			expect(body.envs.POLY_TAPE_S3_READ_SECRET).toBeUndefined();
+			expect(body.envs.SANDBOX_EXECD_TOKEN).toBeUndefined();
+			expect(body.envs.BT_RUN_ID).toBe(RUN_ID);
+			expect(body.command).toContain("unset SANDBOX_EXECD_TOKEN GH_TOKEN");
+			return sseResponse(
+				`${BACKTEST_LAUNCH_SENTINEL}${JSON.stringify({
+					outcome: "started",
+					runId: RUN_ID,
+					pid: 4242,
+					startedAt: "2026-12-24T00:00:00Z",
+				})}`,
+			);
+		});
+
+		const cap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+			newRunId: () => RUN_ID,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+		});
+		expect(cap).not.toBeNull();
+		const res = await cap!.startRun(BacktestStartInputSchema.parse({}));
+		expect(res.ok).toBe(true);
+		if (res.ok) {
+			expect(res.data.runId).toBe(RUN_ID);
+			expect(res.data.status).toBe("running");
+		}
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+	});
+
+	it("fails closed with 503 when sandbox lacks tape credentials", async () => {
+		const fetchImpl = vi.fn(async () =>
+			sseResponse(
+				`${BACKTEST_LAUNCH_SENTINEL}${JSON.stringify({
+					outcome: "tape_credentials_missing",
+					missing: ["POLY_TAPE_S3_READ_KEY_ID", "POLY_TAPE_S3_READ_SECRET"],
+				})}`,
+			),
+		);
+		const cap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+			newRunId: () => RUN_ID,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+		});
+		const res = await cap!.startRun(BacktestStartInputSchema.parse({}));
+		expect(res.ok).toBe(false);
+		if (!res.ok) {
+			expect(res.status).toBe(503);
+			expect(res.error).toBe("tape_credentials_missing");
+		}
+	});
+
+	it("returns 409 when sandbox reports an active run", async () => {
+		const fetchImpl = vi.fn(async () =>
+			sseResponse(
+				`${BACKTEST_LAUNCH_SENTINEL}${JSON.stringify({
+					outcome: "already_running",
+					activeRunId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+				})}`,
+			),
+		);
+		const cap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+			newRunId: () => RUN_ID,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+		});
+		const res = await cap!.startRun(BacktestStartInputSchema.parse({}));
+		expect(res.ok).toBe(false);
+		if (!res.ok) {
+			expect(res.status).toBe(409);
+			expect(res.error).toBe("backtest_already_running");
+			expect(res.activeRunId).toBe("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+		}
+	});
+
+	it("reports process_lost truthfully when running status has dead PID and scrubs logs", async () => {
+		const fetchImpl = vi.fn(async () =>
+			sseResponse(
+				`${BACKTEST_STATUS_SENTINEL}${JSON.stringify({
+					outcome: "found",
+					alive: false,
+					status: {
+						runId: RUN_ID,
+						status: "running",
+						phase: "planner_wave_2",
+						commitSha: "a".repeat(40),
+						envPrefix: "preview/",
+						bootId: "",
+						sinceHours: 24,
+						startedAt: "2026-12-24T00:00:00Z",
+						updatedAt: "2026-12-24T00:05:00Z",
+					},
+					summary: null,
+					logTail: "POLY_TAPE_S3_READ_SECRET=leaked\nOOM killed",
+				})}`,
+			),
+		);
+		const cap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+		});
+		const res = await cap!.getRunStatus(RUN_ID);
+		expect(res.ok).toBe(true);
+		if (res.ok) {
+			expect(res.data.status).toBe("failed");
+			expect(res.data.errorCode).toBe("process_lost");
+			expect(res.data.logTail).not.toContain("leaked");
+			expect(res.data.logTail).toContain("OOM killed");
+		}
+	});
+});

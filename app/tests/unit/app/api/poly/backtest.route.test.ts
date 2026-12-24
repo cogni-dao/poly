@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@tests/unit/app/api/poly/backtest.route`
+ * Purpose: Handler-level authz and contract tests for POST /api/v1/poly/backtest
+ *   and GET /api/v1/poly/backtest/[runId].
+ * Scope: Real route handlers and real `requireAdminSession`; session, container,
+ *   env, and capability calls are faked.
+ * Invariants: ADMIN_GATED, COOKIE_WRITES_ARE_SAME_ORIGIN, STRICT_RUN_ID, FAIL_CLOSED.
+ * Links: app/src/app/api/v1/poly/backtest/route.ts, app/src/app/api/v1/poly/backtest/[runId]/route.ts
+ * @internal
+ */
+
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const io = vi.hoisted(() => ({
+	user: vi.fn(),
+	adminCheck: vi.fn(),
+	startRun: vi.fn(),
+	getRunStatus: vi.fn(),
+	hasCap: true,
+	info: vi.fn(),
+	warn: vi.fn(),
+}));
+
+vi.mock("@/app/_lib/auth/session", () => ({
+	getSessionUser: () => io.user(),
+}));
+vi.mock("@/bootstrap/container", () => ({
+	getContainer: () => ({
+		agentAuthority: { adminCheck: io.adminCheck },
+		log: { info: io.info, warn: io.warn },
+	}),
+}));
+vi.mock("@/bootstrap/http", () => ({
+	wrapRouteHandlerWithLogging:
+		(
+			_cfg: unknown,
+			handler: (
+				ctx: unknown,
+				req: Request,
+				user?: unknown,
+				routeContext?: unknown,
+			) => Promise<Response>,
+		) =>
+		(req: Request, routeContext?: unknown) =>
+			handler({ log: { error: vi.fn(), info: vi.fn() } }, req, undefined, routeContext),
+}));
+vi.mock("@/bootstrap/capabilities/sandbox-backtest", () => ({
+	createSandboxBacktestCapability: () =>
+		io.hasCap
+			? { startRun: io.startRun, getRunStatus: io.getRunStatus }
+			: null,
+}));
+vi.mock("@/shared/env/server-env", () => ({
+	serverEnv: () => ({
+		SANDBOX_EXECD_TOKEN: "a".repeat(64),
+		APP_BASE_URL: "https://poly-test.cognidao.org",
+	}),
+}));
+
+import { GET } from "@/app/api/v1/poly/backtest/[runId]/route";
+import { POST } from "@/app/api/v1/poly/backtest/route";
+
+const RUN_ID = "11111111-2222-4333-8444-555555555555";
+const postUrl = "http://0.0.0.0:3000/api/v1/poly/backtest";
+
+function makePost(body: string, headers: Record<string, string> = {}) {
+	return new Request(postUrl, {
+		method: "POST",
+		headers: {
+			"content-type": "application/json",
+			authorization: "Bearer cogni_ag_sk_v1_adminkey",
+			...headers,
+		},
+		body,
+	});
+}
+
+describe("POST /api/v1/poly/backtest", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		io.hasCap = true;
+		io.user.mockResolvedValue({ id: "user-admin" });
+		io.adminCheck.mockResolvedValue("allow");
+	});
+
+	it("rejects unauthenticated requests with 401 and non-admin with 403", async () => {
+		io.user.mockResolvedValueOnce(null);
+		expect((await POST(makePost("{}"))).status).toBe(401);
+		expect(io.startRun).not.toHaveBeenCalled();
+
+		io.adminCheck.mockResolvedValueOnce("deny");
+		expect((await POST(makePost("{}"))).status).toBe(403);
+		expect(io.startRun).not.toHaveBeenCalled();
+	});
+
+	it("enforces same-origin on cookie POST writes", async () => {
+		const cookieReq = new Request(postUrl, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				origin: "https://evil.example",
+				host: "poly-test.cognidao.org",
+			},
+			body: "{}",
+		});
+		expect((await POST(cookieReq)).status).toBe(403);
+		expect(io.startRun).not.toHaveBeenCalled();
+	});
+
+	it("rejects invalid JSON and invalid input with 400", async () => {
+		expect((await POST(makePost("{bad"))).status).toBe(400);
+		expect(
+			(await POST(makePost(JSON.stringify({ envPrefix: "preview/;whoami" }))))
+				.status,
+		).toBe(400);
+		expect(io.startRun).not.toHaveBeenCalled();
+	});
+
+	it("returns 202 on launch, 409 on conflict, and 503 on missing tape secrets", async () => {
+		io.startRun.mockResolvedValueOnce({
+			ok: true,
+			data: {
+				runId: RUN_ID,
+				status: "running",
+				phase: "bootstrapping",
+				startedAt: "2026-12-24T00:00:00Z",
+				envPrefix: "preview/",
+				sinceHours: 24,
+				commitSha: null,
+			},
+		});
+		const started = await POST(makePost("{}"));
+		expect(started.status).toBe(202);
+		expect((await started.json()).runId).toBe(RUN_ID);
+
+		io.startRun.mockResolvedValueOnce({
+			ok: false,
+			status: 409,
+			error: "backtest_already_running",
+			activeRunId: RUN_ID,
+			message: "busy",
+		});
+		expect((await POST(makePost("{}"))).status).toBe(409);
+
+		io.startRun.mockResolvedValueOnce({
+			ok: false,
+			status: 503,
+			error: "tape_credentials_missing",
+			message: "missing keys",
+		});
+		expect((await POST(makePost("{}"))).status).toBe(503);
+	});
+});
+
+describe("GET /api/v1/poly/backtest/[runId]", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		io.hasCap = true;
+		io.user.mockResolvedValue({ id: "user-admin" });
+		io.adminCheck.mockResolvedValue("allow");
+	});
+
+	it("rejects non-UUID runIds with 400 and returns 404 when absent", async () => {
+		const req = new Request(`${postUrl}/not-a-uuid`, {
+			method: "GET",
+			headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+		});
+		expect(
+			(await GET(req, { params: Promise.resolve({ runId: "not-a-uuid" }) }))
+				.status,
+		).toBe(400);
+		expect(io.getRunStatus).not.toHaveBeenCalled();
+
+		io.getRunStatus.mockResolvedValueOnce({
+			ok: false,
+			status: 404,
+			error: "not_found",
+			message: "backtest run not found",
+		});
+		const okReq = new Request(`${postUrl}/${RUN_ID}`, {
+			method: "GET",
+			headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+		});
+		expect(
+			(await GET(okReq, { params: Promise.resolve({ runId: RUN_ID }) })).status,
+		).toBe(404);
+	});
+
+	it("returns 200 with validated status response", async () => {
+		io.getRunStatus.mockResolvedValueOnce({
+			ok: true,
+			data: {
+				runId: RUN_ID,
+				status: "running",
+				phase: "planner_wave_1",
+				commitSha: null,
+				envPrefix: "preview/",
+				bootId: "",
+				sinceHours: 24,
+				startedAt: "2026-12-24T00:00:00Z",
+				updatedAt: "2026-12-24T00:01:00Z",
+				errorCode: null,
+				message: null,
+				summary: null,
+				logTail: "wave 1 running",
+				note: "DIRECTION ONLY",
+			},
+		});
+		const req = new Request(`${postUrl}/${RUN_ID}`, {
+			method: "GET",
+			headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+		});
+		const res = await GET(req, { params: Promise.resolve({ runId: RUN_ID }) });
+		expect(res.status).toBe(200);
+		expect((await res.json()).phase).toBe("planner_wave_1");
+	});
+});
