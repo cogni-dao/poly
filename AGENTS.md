@@ -11,5 +11,7 @@ Local red lines, each from an incident:
 - Biome on touched paths, `pnpm typecheck` and up to two test files run freely.
 - The git stash is shared across worktrees: never bare `git stash` or `pop`; use a WIP commit.
 - Write only to Poly's hub and repo. Node-template and operator changes need the human's yes this session.
+- Hard stage-action lock (task.1791071289): read live work-item status before acting. Run only actions allowed for that stage. Never skip stages or dispatch subagents ahead of status.
+- Distill, never quote chat (task.1791071283): treat chat as pointers grounded in mission, goals, and KPIs. Never paste quotes or authority stamps into items or hub knowledge.
 
 Subdirectory AGENTS.md files extend this floor; the closest file wins.

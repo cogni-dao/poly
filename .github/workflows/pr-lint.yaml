@@ -39,3 +39,133 @@ jobs:
             The subject "{subject}" in PR title "{title}" includes prohibited words:
             complete, comprehensive, final, or "production ready".
             These terms reflect improper understanding of the project and code.
+
+      - name: Require work-item ID and forbid chat-quote attributions
+        shell: bash
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+          const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+          const pr = event.pull_request ?? {};
+          const title = String(pr.title ?? "");
+          const body = String(pr.body ?? "");
+          const author = String(pr.user?.login ?? "");
+
+          const isRelease = /^release(?:\([^)]*\))?!?:/i.test(title);
+          const isBot = /\[bot\]$/i.test(author);
+          const hasItemId = /\b(?:task|bug|story|spike|subtask)\.\d+\b/.test(title);
+
+          const errors = [];
+          if (!isRelease && !isBot && !hasItemId) {
+            errors.push("Non-release PR titles must cite a work-item ID (task|bug|story|spike|subtask.<n>). See work-status-ladder.");
+          }
+
+          function stripInlineCode(line) {
+            let out = "";
+            for (let i = 0; i < line.length; ) {
+              if (line[i] !== "`") {
+                out += line[i++];
+                continue;
+              }
+              let openEnd = i;
+              while (openEnd < line.length && line[openEnd] === "`") openEnd++;
+              const tickLen = openEnd - i;
+              let j = openEnd;
+              let closeStart = -1;
+              while (j < line.length) {
+                if (line[j] !== "`") {
+                  j++;
+                  continue;
+                }
+                let runEnd = j;
+                while (runEnd < line.length && line[runEnd] === "`") runEnd++;
+                if (runEnd - j === tickLen) {
+                  closeStart = j;
+                  j = runEnd;
+                  break;
+                }
+                j = runEnd;
+              }
+              if (closeStart >= 0) {
+                i = j;
+              } else {
+                out += line.slice(i, openEnd);
+                i = openEnd;
+              }
+            }
+            return out;
+          }
+
+          function nonFencedLines(text) {
+            const raw = text.split(/\r?\n/);
+            const keep = [];
+            for (let i = 0; i < raw.length; i++) {
+              const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw[i]);
+              if (open) {
+                const marks = open[1];
+                const info = open[2];
+                if (!(marks[0] === "`" && info.includes("`"))) {
+                  const closer = new RegExp(`^ {0,3}${marks[0]}{${marks.length},}[ \\t]*$`);
+                  let close = -1;
+                  for (let j = i + 1; j < raw.length; j++) {
+                    if (closer.test(raw[j])) {
+                      close = j;
+                      break;
+                    }
+                  }
+                  if (close >= 0) {
+                    i = close;
+                    continue;
+                  }
+                }
+              }
+              keep.push(stripInlineCode(raw[i]));
+            }
+            return keep;
+          }
+
+          function normalizeLineStart(line) {
+            let s = line.trimStart();
+            for (let pass = 0; pass < 6; pass++) {
+              const next = s
+                .replace(/^(?:>\s?|#{1,6}\s+)/, "")
+                .replace(/^(?:[-*+]|\d{1,9}[.)])\s+/, "")
+                .trimStart();
+              if (next === s) break;
+              s = next;
+            }
+            return s
+              .replace(/\*\*([^*]+)\*\*/g, "$1")
+              .replace(/(?<!\w)__([^_]+)__(?!\w)/g, "$1")
+              .trimStart();
+          }
+
+          const lineStartPatterns = [
+            /^(?:Derek|CEO|human|user)[ \t]*(?:\([ \t]*\d{4}-\d{2}-\d{2}[^)]*\)|\d{4}-\d{2}-\d{2})[ \t]*:?/i,
+            /^(?:Derek|CEO):[ \t]/i,
+            /^User[ \t]+scope[ \t]*=/i,
+            /^Goal[ \t]*\([ \t]*(?:Derek|CEO|human|user)\b[^)]*(?:\d{4}-\d{2}-\d{2}|:)/i,
+          ];
+          const anywherePatterns = [
+            /\b(?:his|her|their|your)[ \t]+latest[ \t]+words\b/i,
+            /\bwith[ \t]+your[ \t]+words[ \t]+written\b/i,
+          ];
+
+          const lines = [...nonFencedLines(title), ...nonFencedLines(body)];
+          let foundQuoteStamp = false;
+          for (const rawLine of lines) {
+            const norm = normalizeLineStart(rawLine);
+            if (lineStartPatterns.some((re) => re.test(norm)) || anywherePatterns.some((re) => re.test(rawLine))) {
+              foundQuoteStamp = true;
+              break;
+            }
+          }
+          if (foundQuoteStamp) {
+            errors.push("Chat-quote or authority-stamp attribution detected in PR title/body. Distill mechanism and KPI truth; keep provenance in history.");
+          }
+
+          if (errors.length > 0) {
+            for (const msg of errors) console.error(msg);
+            process.exit(1);
+          }
+          EOF
