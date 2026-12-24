@@ -702,6 +702,7 @@ class Venue:
         boot_id: str,
         queue_position: bool,
         recorder: Optional[Recorder] = None,
+        max_accounts: Optional[int] = None,
     ) -> None:
         self.feed = feed
         self.recorder = recorder or Recorder.disabled()
@@ -713,6 +714,7 @@ class Venue:
         self.market_source = market_source
         self.boot_id = boot_id
         self.queue_position = queue_position
+        self.max_accounts = max_accounts
         self.accounts: dict[str, AccountEngine] = {}
         self.token_engines: dict[InstrumentId, set[AccountEngine]] = {}
         self.markets: dict[str, Market] = {}
@@ -732,6 +734,8 @@ class Venue:
             raise VenueError(422, "paper_account_invalid")
         account = self.accounts.get(account_id)
         if account is None:
+            if self.max_accounts is not None and len(self.accounts) >= self.max_accounts:
+                raise VenueError(429, "account_limit_exceeded")
             account = AccountEngine(
                 account_id,
                 starting_balance,

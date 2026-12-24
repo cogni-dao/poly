@@ -63,7 +63,14 @@ def _run_deterministic_fill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, roo
     app = server.create_app()
     with TestClient(app) as client:
         assert client.get("/readyz").status_code == 200
-        assert client.get("/recorder-v1").json() == {"enabled": False, "reason": "catalog_mode"}
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/version").status_code == 200
+        # Non-replay routes are gated with 404 catalog_mode_disabled in catalog mode.
+        assert app.state.venue.recorder.enabled is False
+        assert app.state.venue.recorder.reason == "catalog_mode"
+        rec_resp = client.get("/recorder-v1")
+        assert rec_resp.status_code == 404
+        assert rec_resp.json() == {"detail": "catalog_mode_disabled"}
         assert app.state.venue.slate is None
 
         adv = client.post("/replay/advance-v1", json={"until_ns": t0 + 90 * 1_000_000_000})
@@ -278,3 +285,69 @@ def test_catalog_mode_resets_venue_on_simulated_boot_start_boundary(tmp_path: Pa
         assert body["boot_id"] == "bbbbbbbbbbbb"
         assert body["exhausted"] is True
         assert t0_b > t_end_a
+
+
+def test_catalog_mode_gates_non_replay_routes_and_leaves_live_mode_untouched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root, _cond, _tokens, _t0, _t_end = _record_tape(tmp_path / "tape")
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    monkeypatch.delenv("PAPER_CATALOG_MAX_ACCOUNTS", raising=False)
+    with TestClient(server.create_app()) as client:
+        for method, path in (
+            ("GET", "/recorder-v1"),
+            ("POST", "/place-order"),
+            ("POST", "/place-taker-fok-v1"),
+            ("GET", "/portfolio"),
+        ):
+            resp = client.request(method, path)
+            assert resp.status_code == 404, (method, path, resp.text)
+            assert resp.json() == {"detail": "catalog_mode_disabled"}
+            assert "x-paper-boot-id" in resp.headers
+        # Trailing slash is also gated.
+        assert client.post("/place-taker-fok-v1/").status_code == 404
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/readyz").status_code == 200
+        assert client.get("/version").status_code == 200
+        assert client.get("/replay/state-v1").status_code == 200
+
+    # Live mode routes stay untouched.
+    monkeypatch.setenv("PAPER_FEED", "live")
+    monkeypatch.setenv("PAPER_CATALOG_MAX_ACCOUNTS", "not-a-number")
+    live_app = server.create_app(feed=TapeFeed(), market_source=lambda c, d: None)
+    with TestClient(live_app) as client:
+        assert client.get("/recorder-v1").status_code == 200
+        assert client.get("/portfolio", params={"account_id": "missing"}).json() == {"detail": "account_not_found"}
+
+
+def test_catalog_mode_enforces_max_accounts_and_rejects_invalid_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root, cond, tokens, t0, _t_end = _record_tape(tmp_path / "tape")
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+
+    for bad in ("0", "-1", "2.5", "abc"):
+        monkeypatch.setenv("PAPER_CATALOG_MAX_ACCOUNTS", bad)
+        with pytest.raises(ValueError, match="PAPER_CATALOG_MAX_ACCOUNTS"):
+            with TestClient(server.create_app()):
+                pass
+
+    monkeypatch.setenv("PAPER_CATALOG_MAX_ACCOUNTS", "2")
+    with TestClient(server.create_app()) as client:
+        assert client.post("/replay/advance-v1", json={"until_ns": t0 + 90 * 1_000_000_000}).status_code == 200
+
+        def place_for(acct: str, cid: str) -> Any:
+            body = _maker_body(cond, tokens[1], "Bills", 0.43, cid)
+            body["account_id"] = acct
+            return client.post("/place-maker-order-v1", json=body)
+
+        assert place_for("acct-1", "c1").status_code == 200
+        assert place_for("acct-2", "c2").status_code == 200
+        # Third distinct account hits 429 account_limit_exceeded.
+        third = place_for("acct-3", "c3")
+        assert third.status_code == 429, third.text
+        assert third.json() == {"detail": "account_limit_exceeded"}
+        # Existing account remains accessible.
+        assert place_for("acct-1", "c1b").status_code == 200
+        assert client.get("/orders", params={"account_id": "acct-1", "starting_balance_usdc": 100.0}).status_code == 200
+        assert client.get("/orders", params={"account_id": "acct-3", "starting_balance_usdc": 100.0}).status_code == 429

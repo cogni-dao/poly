@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	buildCatalogReplayJson,
+	parseArgs,
 	sanitizeJsonValue,
 	writeCatalogReplayJsonAtomic,
 } from "../../../../scripts/quant/catalog-replay";
@@ -638,6 +639,95 @@ describe("catalog replay CLI", () => {
 		expect(src).not.toMatch(/method:\s*"(POST|PATCH|PUT|DELETE)"/);
 		// writeFileSync is allowed solely inside writeCatalogReplayJsonAtomic for opt-in --json-out (task.1791071271).
 		expect(src.match(/writeFileSync/g)?.length).toBe(2); // import + single atomic temp write
+		expect(src).toContain('flag: "wx"');
+		expect(src).toContain("randomBytes");
+	});
+
+	it("rejects empty or whitespace-only --json-out values up front", () => {
+		expect(() => parseArgs(["--config", "R", "--json-out", ""])).toThrow(
+			/--json-out must be a non-empty/,
+		);
+		expect(() => parseArgs(["--config", "R", "--json-out", "   "])).toThrow(
+			/--json-out must be a non-empty/,
+		);
+		expect(parseArgs(["--config", "R", "--json-out", "out.json"]).jsonOut).toBe(
+			"out.json",
+		);
+	});
+
+	it("reports settledNetUsdc as null when any settled market has non-finite netUsdc", () => {
+		const report: CatalogReplayReport = {
+			banner: REPLAY_CHOOSES_NEVER_JUDGES,
+			startMs: BASE_MS,
+			endMs: BASE_MS + 10_000,
+			cycles: 1,
+			warnings: [],
+			health: {
+				bootChanges: 0,
+				tapeGaps: 0,
+				feedGapUnknownEvents: 0,
+				readErrors: 0,
+				instrumentUpdates: 0,
+				bookResets: 0,
+				stateLostEvents: 0,
+				accountFaults: 0,
+				placeRefused: 0,
+				placeRefusedByReason: {},
+				historyTruncated: false,
+			},
+			arms: [
+				{
+					accountId: "arm-0",
+					spec: "R",
+					hash: "h",
+					feesUsdc: 0,
+					makerRebateUsdc: 0,
+					finalBalance: null,
+					unpricedMarkets: [],
+					eventNets: [],
+					result: {
+						fills: [],
+						markets: [
+							{
+								conditionId: COND,
+								slug: "settled-ok",
+								fills: 0,
+								costUsdc: 1,
+								valueUsdc: 2,
+								netUsdc: 1,
+								settled: true,
+								held: [],
+							},
+							{
+								conditionId: `0x${"cd".repeat(32)}`,
+								slug: "settled-nan",
+								fills: 0,
+								costUsdc: 1,
+								valueUsdc: Number.NaN,
+								netUsdc: Number.NaN,
+								settled: true,
+								held: [],
+							},
+						],
+						cycles: 1,
+						refusedByReason: {},
+						postOnlyRejects: 0,
+						endMs: BASE_MS + 10_000,
+						plans: 1,
+						hedgeCapBound: 0,
+						hedgeLotsUnknown: 0,
+					},
+				},
+			],
+		};
+		const payload = buildCatalogReplayJson(report, {
+			queueMode: "queue_position",
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+			plannerDigest: "digest-test",
+		});
+		expect(payload.arms[0]?.settledMarkets).toBe(2);
+		expect(payload.arms[0]?.settledNetUsdc).toBeNull();
 	});
 
 	it("serializes --json-out schema cleanly and converts non-finite numbers to null", () => {
