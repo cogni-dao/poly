@@ -18,6 +18,7 @@ breach the configured tape-size or free-disk budgets.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
 import hashlib
 import json
@@ -26,11 +27,14 @@ import random
 import re
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 CACHE_META_FILE = ".cache-meta.json"
+DEFAULT_MAX_WORKERS = 8
+MAX_ALLOWED_WORKERS = 16
 
 ENV_PREFIX_RE = re.compile(r"^[A-Za-z0-9._-]+/$")
 BOOT_ID_RE = re.compile(r"^[A-Za-z0-9._-]*$")
@@ -80,6 +84,15 @@ def validate_selectors(
         raise TapeSyncError("invalid_request", "max_tape_mb must be at least 1")
 
 
+def validate_max_workers(max_workers: int) -> int:
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1 or max_workers > MAX_ALLOWED_WORKERS:
+        raise TapeSyncError(
+            "invalid_request",
+            f"max_workers must be between 1 and {MAX_ALLOWED_WORKERS}",
+        )
+    return max_workers
+
+
 def safe_object_relpath(key: str, root: str) -> Path:
     prefix = f"{root}/"
     if not key.startswith(prefix):
@@ -91,7 +104,8 @@ def safe_object_relpath(key: str, root: str) -> Path:
     return Path(*parts)
 
 
-def make_s3_client(cfg: Mapping[str, str]) -> Any:
+def make_s3_client(cfg: Mapping[str, str], *, max_workers: int = DEFAULT_MAX_WORKERS) -> Any:
+    workers = validate_max_workers(max_workers)
     import boto3
     from botocore.config import Config
 
@@ -101,7 +115,12 @@ def make_s3_client(cfg: Mapping[str, str]) -> Any:
         aws_access_key_id=cfg["POLY_TAPE_S3_READ_KEY_ID"],
         aws_secret_access_key=cfg["POLY_TAPE_S3_READ_SECRET"],
         region_name="auto",
-        config=Config(retries={"max_attempts": 2, "mode": "standard"}, connect_timeout=15, read_timeout=60),
+        config=Config(
+            retries={"max_attempts": 2, "mode": "standard"},
+            connect_timeout=15,
+            read_timeout=60,
+            max_pool_connections=max(16, workers + 4),
+        ),
     )
 
 
@@ -430,6 +449,23 @@ def _default_free_mb(path: Path) -> int:
     return usage.free // (1024 * 1024)
 
 
+def _dedupe_root_items(items: Iterable[Mapping[str, Any]], root: str) -> list[tuple[str, str, int, str]]:
+    """Validate and deduplicate root items by relative path so workers never race on the same file."""
+    deduped: dict[str, tuple[str, str, int, str]] = {}
+    for item in items:
+        key = str(item["key"])
+        size = int(item["size"])
+        etag = _norm_etag(item.get("etag"))
+        rel_str = str(safe_object_relpath(key, root))
+        existing = deduped.get(rel_str)
+        if existing is not None:
+            if existing[2] != size or existing[3] != etag:
+                raise TapeSyncError("invalid_object_key", f"conflicting duplicate object key: {rel_str}")
+            continue
+        deduped[rel_str] = (key, rel_str, size, etag)
+    return list(deduped.values())
+
+
 def sync_selected_roots(
     client: Any,
     bucket: str,
@@ -439,11 +475,13 @@ def sync_selected_roots(
     max_tape_mb: int = 3072,
     max_cache_mb: int = 4096,
     min_free_mb: int = 1024,
+    max_workers: int = DEFAULT_MAX_WORKERS,
     free_mb_fn: Callable[[Path], int] = _default_free_mb,
     now_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
     jitter_fn: Callable[[], float] = random.random,
 ) -> dict[str, Any]:
+    workers = validate_max_workers(max_workers)
     if not selection["selectedRoots"]:
         raise TapeSyncError("no_tape_roots", "no boot roots matched the requested window")
 
@@ -462,6 +500,7 @@ def sync_selected_roots(
     evicted_roots = evict_stats["evictedRoots"]
     evicted_bytes = evict_stats["evictedBytes"]
 
+    transfer_cfg = _default_transfer_config()
     downloaded_objects = 0
     downloaded_bytes = 0
     reused_objects = 0
@@ -472,8 +511,11 @@ def sync_selected_roots(
         root = str(root_info["root"])
         boot_id = root.split("/", 1)[1]
         root_dir = out_dir / root
-        items = selection["_items"][root]
-        manifest_digest = compute_manifest_digest(items, root)
+        unique_items = _dedupe_root_items(selection["_items"][root], root)
+        manifest_digest = compute_manifest_digest(
+            ({"key": k, "size": s, "etag": e} for k, _rel, s, e in unique_items),
+            root,
+        )
         prev_meta = _read_cache_meta(root_dir)
         prev_etags = prev_meta.get("etagByRel") if isinstance(prev_meta.get("etagByRel"), dict) else {}
         next_etags: dict[str, str] = {}
@@ -483,13 +525,9 @@ def sync_selected_roots(
             for part_file in root_dir.rglob("*.part"):
                 part_file.unlink(missing_ok=True)
 
-        for item in items:
-            key = str(item["key"])
-            size = int(item["size"])
-            etag = _norm_etag(item.get("etag"))
-            rel = safe_object_relpath(key, root)
-            rel_str = str(rel)
-            dest = root_dir / rel
+        missing: list[tuple[str, str, int, str, Path]] = []
+        for key, rel_str, size, etag in unique_items:
+            dest = root_dir / rel_str
             cached_etag = _norm_etag(prev_etags.get(rel_str))
             etag_ok = (not etag) or (cached_etag == etag)
             if dest.exists() and dest.stat().st_size == size and etag_ok:
@@ -500,38 +538,87 @@ def sync_selected_roots(
                 elif cached_etag:
                     next_etags[rel_str] = cached_etag
                 continue
+            missing.append((key, rel_str, size, etag, dest))
 
-            size_mb = (size + (1024 * 1024) - 1) // (1024 * 1024)
+        if missing:
+            missing_bytes = sum(entry[2] for entry in missing)
+            needed_mb = (missing_bytes + (1024 * 1024) - 1) // (1024 * 1024)
             free_mb = free_mb_fn(out_dir)
-            if free_mb - size_mb < min_free_mb:
+            if free_mb - needed_mb < min_free_mb:
                 reclaimed = evict_lru_tape_cache(out_dir, max_cache_mb=0, protected_roots=protected)
                 evicted_roots += reclaimed["evictedRoots"]
                 evicted_bytes += reclaimed["evictedBytes"]
                 free_mb = free_mb_fn(out_dir)
-            if free_mb - size_mb < min_free_mb:
+            if free_mb - needed_mb < min_free_mb:
                 raise TapeSyncError(
                     "disk_headroom_low",
                     f"free disk ({free_mb} MiB) would drop below min_free_mb ({min_free_mb} MiB)",
                 )
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_name(f".{dest.name}.part")
-            try:
-                download_object_with_retry(
-                    client,
-                    bucket,
-                    key,
-                    tmp,
-                    sleep_fn=sleep_fn,
-                    jitter_fn=jitter_fn,
-                )
-                tmp.replace(dest)
-            finally:
-                if tmp.exists():
-                    tmp.unlink(missing_ok=True)
-            downloaded_objects += 1
-            downloaded_bytes += size
-            if etag:
-                next_etags[rel_str] = etag
+
+            abort = threading.Event()
+
+            def _download_one(entry: tuple[str, str, int, str, Path]) -> tuple[str, int, str] | None:
+                if abort.is_set():
+                    return None
+                key, rel_str, size, etag, dest = entry
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dest.with_name(f".{dest.name}.part")
+                try:
+                    download_object_with_retry(
+                        client,
+                        bucket,
+                        key,
+                        tmp,
+                        sleep_fn=sleep_fn,
+                        jitter_fn=jitter_fn,
+                        transfer_config=transfer_cfg,
+                    )
+                    tmp.replace(dest)
+                finally:
+                    if tmp.exists():
+                        tmp.unlink(missing_ok=True)
+                return rel_str, size, etag
+
+            results: list[tuple[str, int, str]] = []
+            if workers == 1 or len(missing) == 1:
+                for entry in missing:
+                    item_res = _download_one(entry)
+                    if item_res is not None:
+                        results.append(item_res)
+            else:
+                first_error: BaseException | None = None
+                failed = False
+                with ThreadPoolExecutor(max_workers=min(workers, len(missing))) as executor:
+                    futures = [executor.submit(_download_one, entry) for entry in missing]
+                    try:
+                        for fut in as_completed(futures):
+                            try:
+                                item_res = fut.result()
+                                if item_res is not None:
+                                    results.append(item_res)
+                            except BaseException as exc:
+                                first_error = exc
+                                failed = True
+                                abort.set()
+                                break
+                    except BaseException:
+                        failed = True
+                        abort.set()
+                        raise
+                    finally:
+                        if failed:
+                            for pending_fut in futures:
+                                pending_fut.cancel()
+                # Exiting the ThreadPoolExecutor context waits for all in-flight downloads
+                # to finish and run their `.part` cleanup before propagating the error.
+                if first_error is not None:
+                    raise first_error
+
+            for rel_str, size, etag in results:
+                downloaded_objects += 1
+                downloaded_bytes += size
+                if etag:
+                    next_etags[rel_str] = etag
 
         ts = now_fn()
         _write_cache_meta(
@@ -541,7 +628,7 @@ def sync_selected_roots(
                 "root": root,
                 "bootId": boot_id,
                 "manifestDigest": manifest_digest,
-                "etagByRel": next_etags,
+                "etagByRel": dict(sorted(next_etags.items())),
                 "bytes": int(root_info["bytes"]),
                 "objects": int(root_info["objects"]),
                 "lastUsedAt": ts,
