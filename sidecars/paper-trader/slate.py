@@ -34,6 +34,7 @@ pass, `Recorder.sweep` releases the hold, `Venue.recorder_released` unsubscribes
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import re
@@ -41,6 +42,8 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Mapping, Optional
+
+from recorder import release_glibc_memory
 
 log = logging.getLogger("poly-paper-sidecar")
 
@@ -51,9 +54,23 @@ EVENT_SLATE_BACKOFF = "adapter.paper_sidecar.slate_backoff"
 EVENT_SLATE_FAILED = "adapter.paper_sidecar.slate_refresh_failed"
 
 SLATE_TYPES = ("moneyline", "totals", "spreads")
-PAGE_SIZE = 50  # Gamma answers 406 above 50
+PAGE_SIZE = 50  # Gamma /events answers 406 above 50
+MARKETS_PAGE_SIZE = 100  # Gamma /markets supports 100 and omits nested prop markets (bug.5331)
 _CONDITION = re.compile(r"^0x[0-9a-fA-F]{64}$")
 _TOKEN = re.compile(r"^[0-9]{1,100}$")
+_SLIM_MARKET_KEYS = (
+    "conditionId",
+    "clobTokenIds",
+    "outcomes",
+    "gameStartTime",
+    "sportsMarketType",
+    "closed",
+    "active",
+    "enableOrderBook",
+    "volumeNum",
+    "volume",
+    "slug",
+)
 
 # First default: half of the 120 markets measured locally. Preview's paper-trader
 # lease is 500m CPU / 768Mi (bug.5267) and rung 2 paper arms share the process,
@@ -74,7 +91,7 @@ class SlateConfig:
     lead_seconds: float = 15 * 60.0
     window_seconds: float = 4 * 3600.0
     gamma_url: str = "https://gamma-api.polymarket.com"
-    max_pages: int = 6
+    max_pages: int = 2
     # A released market stays out this long: Gamma's `closed` can lag the CLOB.
     released_ttl_seconds: float = 8 * 3600.0
     instruments_wait_seconds: float = 120.0
@@ -207,7 +224,31 @@ def choose(
 Fetch = Callable[[float], Awaitable[tuple[list[Any], dict[str, Any]]]]
 
 
+def _slim_markets_page(raw: bytes, now_s: float, cfg: SlateConfig) -> tuple[list[dict[str, Any]], int]:
+    """Decode one `/markets` page and keep only in-window candidate fields so
+    neither raw JSON nor unrelated props accumulate across pages (bug.5331)."""
+    body = json.loads(raw)
+    if not isinstance(body, list):
+        raise ValueError("gamma_markets_not_list")
+    slim: list[dict[str, Any]] = []
+    for market in body:
+        if not isinstance(market, dict) or market.get("closed") or market.get("active") is False:
+            continue
+        if market.get("sportsMarketType") not in SLATE_TYPES or market.get("enableOrderBook") is False:
+            continue
+        start = parse_ts(market.get("gameStartTime"))
+        if start is None or not (start - cfg.lead_seconds <= now_s <= start + cfg.window_seconds):
+            continue
+        slim.append({k: market[k] for k in _SLIM_MARKET_KEYS if k in market})
+    return slim, len(body)
+
+
 def gamma_fetcher(cfg: SlateConfig) -> Fetch:
+    """Fetch top-volume moneyline/totals/spreads from Gamma `/markets` (~0.67 MB
+    per 100-market page vs 18.6 MB for `/events` with inline props; 59/60 top-60
+    overlap measured live 2026-12-24, bug.5331). Returns `[{'markets': slim}]`
+    so `candidates_from_events` consumes both `/markets` and `/events` fixtures."""
+
     async def fetch(now_s: float) -> tuple[list[Any], dict[str, Any]]:
         import httpx
 
@@ -218,36 +259,38 @@ def gamma_fetcher(cfg: SlateConfig) -> Fetch:
         # endDate, so the upper bound reaches past the lead.
         start = iso(now_s - cfg.window_seconds)
         end = iso(now_s + cfg.lead_seconds + 6 * 3600)
-        queries = (
-            f"closed=false&tag_slug=sports&end_date_min={start}&end_date_max={end}",
-            "closed=false&live=true",
+        types_q = "&".join(f"sports_market_types={t}" for t in SLATE_TYPES)
+        query = (
+            f"closed=false&active=true&{types_q}"
+            f"&end_date_min={start}&end_date_max={end}&order=volumeNum&ascending=false"
         )
-        events: dict[str, Any] = {}
+        slim_markets: dict[str, dict[str, Any]] = {}
         meta = {"pages": 0, "errors": 0, "bytes": 0}
         async with httpx.AsyncClient(timeout=15.0, headers={"Accept": "application/json"}) as client:
-            for query in queries:
-                for page in range(cfg.max_pages):
-                    url = f"{cfg.gamma_url}/events?{query}&limit={PAGE_SIZE}&offset={page * PAGE_SIZE}"
-                    try:
-                        response = await client.get(url)
-                        response.raise_for_status()
-                        body = await asyncio.to_thread(json.loads, response.content)
-                    except Exception:  # noqa: BLE001 - a bad page is skipped, counted, retried next minute
-                        meta["errors"] += 1
-                        break
-                    meta["pages"] += 1
-                    meta["bytes"] += len(response.content)
-                    if not isinstance(body, list):
-                        meta["errors"] += 1
-                        break
-                    for event in body:
-                        if isinstance(event, dict):
-                            events[str(event.get("id"))] = event
-                    if len(body) < PAGE_SIZE:
-                        break
+            for page in range(cfg.max_pages):
+                url = f"{cfg.gamma_url}/markets?{query}&limit={MARKETS_PAGE_SIZE}&offset={page * MARKETS_PAGE_SIZE}"
+                try:
+                    response = await client.get(url)
+                    response.raise_for_status()
+                    raw = response.content
+                    raw_len = len(raw)
+                    del response
+                    kept, page_len = await asyncio.to_thread(_slim_markets_page, raw, now_s, cfg)
+                    del raw
+                except Exception:  # noqa: BLE001 - a bad page is skipped, counted, retried next minute
+                    meta["errors"] += 1
+                    break
+                meta["pages"] += 1
+                meta["bytes"] += raw_len
+                for market in kept:
+                    cid = market.get("conditionId")
+                    if isinstance(cid, str):
+                        slim_markets[cid.lower()] = market
+                if page_len < MARKETS_PAGE_SIZE:
+                    break
         if meta["pages"] == 0:
             raise RuntimeError("gamma_unreachable")
-        return list(events.values()), meta
+        return [{"markets": list(slim_markets.values())}], meta
 
     return fetch
 
@@ -328,12 +371,25 @@ class Slate:
         cfg = self.config
         t0 = time.monotonic()
         now = self._wall()
-        events, meta = await self._fetch(now)
-        fetch_ms = (time.monotonic() - t0) * 1000
-        candidates = await asyncio.to_thread(candidates_from_events, events, now, cfg)
         self.released = {c: t for c, t in self.released.items() if now - t < cfg.released_ttl_seconds}
         held = {c for c in self.markets if self.venue.recorder.holds(c)}
-        to_add, capped = choose(candidates, held, self.released, cfg.max_markets)
+        skipped_full = len(held) >= cfg.max_markets
+        if skipped_full:
+            events: list[Any] = []
+            meta: dict[str, Any] = {"pages": 0, "errors": 0, "bytes": 0}
+            fetch_ms = 0.0
+            candidates: list[Candidate] = []
+            to_add: list[Candidate] = []
+            capped = 0
+        else:
+            events, meta = await self._fetch(now)
+            fetch_ms = (time.monotonic() - t0) * 1000
+            candidates = await asyncio.to_thread(candidates_from_events, events, now, cfg)
+            del events
+            to_add, capped = choose(candidates, held, self.released, cfg.max_markets)
+            if meta.get("pages", 0) > 0:
+                gc.collect()
+                release_glibc_memory()
         added = refused = skipped = 0
         pending = self.venue.feed.pending()
         if to_add and pending > BACKOFF_PENDING:
@@ -353,7 +409,6 @@ class Slate:
         self.refreshes += 1
         self.last = {
             "candidates": len(candidates),
-            "events": len(events),
             "held": len([c for c in self.markets if self.venue.recorder.holds(c)]),
             "tokens": 2 * len(self.markets),
             "added": added,
@@ -361,6 +416,7 @@ class Slate:
             "capped_out": capped,
             "refused": refused,
             "backoff_skipped": skipped,
+            "skipped_full": skipped_full,
             "max_markets": cfg.max_markets,
             "fetch_ms": round(fetch_ms),
             "pages": meta.get("pages", 0),

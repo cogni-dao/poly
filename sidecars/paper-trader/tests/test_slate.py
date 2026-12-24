@@ -327,3 +327,79 @@ def test_health_survives_a_websocket_client_without_the_subscription_map():
     feed.venue = SimpleNamespace(account_holds_iid=lambda iid: False)
     feed._down_since = {1: time.monotonic() - 50}
     assert feed.health()["down_seconds"] >= 50  # counted as an account client, no AttributeError
+
+
+def test_refresh_skips_gamma_fetch_when_slate_is_full_and_resumes_after_release(tmp_path):
+    recorder = make_recorder(tmp_path)
+    feed, venue = make_venue(recorder)
+    calls = []
+
+    async def fetch(_now: float):
+        calls.append(_now)
+        return EVENTS, {"pages": 1, "errors": 0, "bytes": 100}
+
+    slate = sl.Slate(venue, sl.SlateConfig(max_markets=2), fetch=fetch, wall=lambda: START + 3600)
+    venue.slate = slate
+
+    async def scenario():
+        await recorder.start()
+        first = await slate.refresh()
+        calls_after_first = len(calls)
+        second = await slate.refresh()
+        calls_after_second = len(calls)
+        dropped = next(iter(slate.markets))
+        recorder.release(dropped, "market_closed")
+        third = await slate.refresh()
+        calls_after_third = len(calls)
+        await recorder.stop()
+        return first, second, third, calls_after_first, calls_after_second, calls_after_third
+
+    first, second, third, c1, c2, c3 = asyncio.run(scenario())
+    assert first["skipped_full"] is False and first["added"] == 2 and c1 == 1
+    assert second["skipped_full"] is True and second["pages"] == 0 and second["added"] == 0 and c2 == 1
+    assert third["skipped_full"] is False and third["added"] == 1 and c3 == 2
+
+
+def test_gamma_fetcher_uses_slim_markets_pages_and_drops_bloat_fields(monkeypatch):
+    import httpx
+
+    base = dict(EVENTS[0]["markets"][0], description="x" * 5000, extraNested={"huge": [1, 2, 3]})
+    closed = dict(base, conditionId="0x" + "1" * 64, closed=True)
+    prop = dict(base, conditionId="0x" + "2" * 64, sportsMarketType="first_half_totals")
+    seen_urls: list[str] = []
+
+    class FakeResponse:
+        def __init__(self, payload: bytes):
+            self.content = payload
+
+        def raise_for_status(self) -> None:
+            pass
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url: str):
+            seen_urls.append(url)
+            return FakeResponse(json.dumps([base, closed, prop]).encode())
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    cfg = sl.SlateConfig(max_markets=10)
+    events, meta = asyncio.run(sl.gamma_fetcher(cfg)(START + 60))
+    assert len(seen_urls) == 1
+    assert "/markets?" in seen_urls[0]
+    assert "sports_market_types=moneyline" in seen_urls[0]
+    assert "order=volumeNum&ascending=false" in seen_urls[0]
+    assert f"limit={sl.MARKETS_PAGE_SIZE}" in seen_urls[0]
+    assert meta["pages"] == 1 and meta["errors"] == 0
+    assert len(events) == 1 and len(events[0]["markets"]) == 1
+    kept = events[0]["markets"][0]
+    assert "description" not in kept and "extraNested" not in kept
+    cands = sl.candidates_from_events(events, START + 60, cfg)
+    assert len(cands) == 1 and cands[0].condition_id == base["conditionId"].lower()

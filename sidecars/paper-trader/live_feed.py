@@ -54,7 +54,7 @@ from nautilus_trader.adapters.polymarket.providers import (
 )
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.common.enums import LogColor
-from nautilus_trader.config import ActorConfig, LoggingConfig, TradingNodeConfig
+from nautilus_trader.config import ActorConfig, CacheConfig, LoggingConfig, TradingNodeConfig
 from nautilus_trader.live.node import TradingNode
 from nautilus_trader.model.enums import BookType
 from nautilus_trader.model.identifiers import InstrumentId
@@ -502,6 +502,9 @@ class LiveFeed:
         config = TradingNodeConfig(
             trader_id="PAPERFEED-001",
             logging=LoggingConfig(log_level="ERROR"),
+            # bug.5331: default tick_capacity=10_000 retains ~295 B/tick across
+            # 120 slate tokens (~350 MiB); sidecar reads only instrument & book.
+            cache=CacheConfig(tick_capacity=1, bar_capacity=1, persist_account_events=False),
             data_clients={
                 CLIENT_NAME: PolymarketDataClientConfig(
                     **_placeholder_credentials(),

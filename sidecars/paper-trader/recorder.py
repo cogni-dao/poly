@@ -44,6 +44,7 @@ conversion: 22 ms for the 11,365-event NFL tape (about 2 ms per 1,000 rows).
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import functools
 import gc
 import json
@@ -95,9 +96,13 @@ MARKER_KINDS = (
 )
 
 
-def cgroup_memory_limit_mb() -> Optional[float]:
-    """Container memory limit in MiB from cgroup v2 or v1, or None if unbounded."""
-    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+_LIBC: Optional[Any] = None
+_LIBC_TRIED = False
+
+
+def _read_cgroup_mb(paths: tuple[str, ...]) -> Optional[float]:
+    """Read a cgroup v2/v1 byte counter in MiB, ignoring unlimited sentinels."""
+    for path in paths:
         try:
             raw = Path(path).read_text(encoding="utf-8").strip()
         except OSError:
@@ -105,14 +110,45 @@ def cgroup_memory_limit_mb() -> Optional[float]:
         if not raw or raw == "max":
             return None
         try:
-            limit_bytes = int(raw)
+            value = int(raw)
         except ValueError:
             continue
-        # Ignore kernel "unlimited" sentinels (e.g. 2^63-1 rounded to page size).
-        if limit_bytes <= 0 or limit_bytes >= (1 << 50):
+        if value < 0 or value >= (1 << 50):
             return None
-        return round(limit_bytes / (1024 * 1024), 1)
+        return round(value / (1024 * 1024), 1)
     return None
+
+
+def cgroup_memory_limit_mb() -> Optional[float]:
+    """Container memory limit in MiB from cgroup v2 or v1, or None if unbounded."""
+    return _read_cgroup_mb(("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+
+
+def cgroup_memory_usage_mb() -> Optional[float]:
+    """Current cgroup memory usage in MiB (the counter the OOM killer enforces)."""
+    return _read_cgroup_mb(("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"))
+
+
+def release_glibc_memory() -> None:
+    """Ask glibc to return free heap pages to the OS (`malloc_trim(0)`).
+    No-op on non-Linux hosts or if libc does not expose `malloc_trim`."""
+    global _LIBC, _LIBC_TRIED
+    if not sys.platform.startswith("linux"):
+        return
+    if not _LIBC_TRIED:
+        _LIBC_TRIED = True
+        try:
+            _LIBC = ctypes.CDLL("libc.so.6")
+        except Exception:  # noqa: BLE001
+            _LIBC = None
+    if _LIBC is None:
+        return
+    try:
+        trim = getattr(_LIBC, "malloc_trim", None)
+        if trim is not None:
+            trim(0)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def pyarrow_allocated_mb() -> Optional[float]:
@@ -138,14 +174,17 @@ def release_pyarrow_memory() -> None:
 
 
 def process_memory() -> dict[str, Optional[float]]:
-    """Current and peak resident set size in MiB plus container limit if any."""
+    """Current/peak RSS, anonymous RSS, cgroup usage & limit, and PyArrow pool (MiB)."""
     rss_mb: Optional[float] = None
+    rss_anon_mb: Optional[float] = None
     peak_mb: Optional[float] = None
     try:
         status = Path("/proc/self/status").read_text(encoding="utf-8")
         for line in status.splitlines():
             if line.startswith("VmRSS:"):
                 rss_mb = round(int(line.split()[1]) / 1024.0, 1)
+            elif line.startswith("RssAnon:"):
+                rss_anon_mb = round(int(line.split()[1]) / 1024.0, 1)
             elif line.startswith("VmHWM:"):
                 peak_mb = round(int(line.split()[1]) / 1024.0, 1)
     except (OSError, ValueError, IndexError):
@@ -160,7 +199,9 @@ def process_memory() -> dict[str, Optional[float]]:
             pass
     return {
         "rss_mb": rss_mb if rss_mb is not None else peak_mb,
+        "rss_anon_mb": rss_anon_mb,
         "rss_peak_mb": peak_mb,
+        "cgroup_mb": cgroup_memory_usage_mb(),
         "mem_limit_mb": cgroup_memory_limit_mb(),
         "pyarrow_mb": pyarrow_allocated_mb(),
     }
@@ -196,17 +237,16 @@ class RecorderConfig:
     # instrument only in each file's metadata, so a flush is one Parquet per
     # instrument and type. With PyArrow C++ thread pools pinned to 1,
     # encoding ~1k rows takes ~1 ms CPU while R2 PUTs are
-    # RTT-bound (~1.1-1.7 s), so 8 I/O workers finish ~150 files in ~21-32 s.
-    upload_concurrency: int = 8
+    # RTT-bound (~1.1-1.5 s), so 4 I/O workers finish ~120 files in ~33-45 s
+    # (well inside flush_seconds=120) while halving concurrent worker arenas and
+    # encoded Parquet buffers compared with 8 workers (bug.5331).
+    upload_concurrency: int = 4
     # Bounded number of Parquet files encoded/uploaded concurrently per wave.
-    # (`_prepare` still materializes Arrow tables for one 120k-event batch;
-    # waves bound concurrent Parquet encode + upload working buffers.)
-    upload_wave_files: int = 16
-    # Early flush trigger when cgroup memory limit is known (e.g. 0.60 * 768 =
-    # 460.8 MiB), checked on the maintenance loop (never on the feed hot path)
-    # with both an open-event floor and cooldown to prevent flush storms if
-    # baseline RSS stays elevated.
-    flush_rss_ratio: float = 0.60
+    upload_wave_files: int = 8
+    # Early flush trigger when cgroup memory limit is known (e.g. 0.75 * 768 =
+    # 576 MiB), preferring `cgroup_mb` (falling back to `rss_anon_mb`, then
+    # `rss_mb`) so shared mapped pages in VmRSS do not trigger 30 s flush storms.
+    flush_rss_ratio: float = 0.75
     flush_rss_cooldown_seconds: float = 30.0
 
     def protocol_and_root(self) -> tuple[str, str]:
@@ -249,6 +289,8 @@ def config_from_environ(
             "key": environ["POLY_TAPE_S3_WRITE_KEY_ID"].strip(),
             "secret": environ["POLY_TAPE_S3_WRITE_SECRET"].strip(),
             "client_kwargs": {"endpoint_url": environ["POLY_TAPE_S3_ENDPOINT"].strip()},
+            "use_listings_cache": False,
+            "skip_instance_cache": True,
         },
     )
     return config, ""
@@ -810,8 +852,13 @@ class Recorder:
         now = self._wall()
         if now - self._last_rss_wake < cfg.flush_rss_cooldown_seconds:
             return False
-        rss = process_memory().get("rss_mb")
-        if rss is not None and rss >= self._mem_limit_mb * cfg.flush_rss_ratio:
+        mem = process_memory()
+        used = mem.get("cgroup_mb")
+        if used is None:
+            used = mem.get("rss_anon_mb")
+        if used is None:
+            used = mem.get("rss_mb")
+        if used is not None and used >= self._mem_limit_mb * cfg.flush_rss_ratio:
             self._last_rss_wake = now
             self._wake.set()
             return True
@@ -1132,8 +1179,14 @@ class Recorder:
             # missed nor counted twice.
             flushed_bytes = self._drain_uploaded()
             if flushed_events or flushed_bytes:
+                if not self._local and hasattr(self._fs, "invalidate_cache"):
+                    try:
+                        self._fs.invalidate_cache()
+                    except Exception:  # noqa: BLE001
+                        pass
                 gc.collect()
                 release_pyarrow_memory()
+                release_glibc_memory()
                 self._record_flush(flushed_events, flushed_bytes)
 
     def _drain_uploaded(self) -> int:

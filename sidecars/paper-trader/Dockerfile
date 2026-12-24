@@ -31,6 +31,9 @@ COPY server.py paper_engine.py live_feed.py instrument_loader.py recorder.py sla
 
 ENV PAPER_QUEUE_POSITION=true
 ENV PINO_LOG_LEVEL=info
+# Cap glibc per-thread malloc arenas inside the 768 MiB container (bug.5331):
+# default 8 * host_cores retains freed pages across worker/executor/IO threads.
+ENV MALLOC_ARENA_MAX=2
 
 EXPOSE 9100
 

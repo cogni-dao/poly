@@ -54,7 +54,7 @@ from nautilus_trader.common.component import (
     is_backtest_force_stop,
     set_backtest_force_stop,
 )
-from nautilus_trader.config import LoggingConfig, StrategyConfig
+from nautilus_trader.config import CacheConfig, LoggingConfig, StrategyConfig
 from nautilus_trader.model.currencies import pUSD
 from nautilus_trader.model.data import OrderBookDelta, OrderBookDeltas, TradeTick
 from nautilus_trader.model.enums import (
@@ -279,6 +279,14 @@ class AccountEngine:
             BacktestEngineConfig(
                 trader_id=TraderId("PAPER-001"),
                 logging=LoggingConfig(bypass_logging=True),
+                # bug.5331: bound internal tick/bar deques (default 10_000 each)
+                # while keeping BacktestEngine's drop_instruments_on_reset=False.
+                cache=CacheConfig(
+                    drop_instruments_on_reset=False,
+                    tick_capacity=1,
+                    bar_capacity=1,
+                    persist_account_events=False,
+                ),
             )
         )
         self.engine.add_venue(
