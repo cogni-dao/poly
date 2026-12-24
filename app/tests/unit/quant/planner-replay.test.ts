@@ -10,6 +10,8 @@ import {
 	calibrate,
 	type PlanFn,
 	pairedDifference,
+	pairingLine,
+	pairingStats,
 	parseCaptureText,
 	parseConfigSpec,
 	type ReplayOptions,
@@ -514,5 +516,82 @@ describe("planner replay CLI", () => {
 		expect(src).toContain("NEVER JUDGES A PRESET");
 		expect(src).toContain("git");
 		expect(src).toContain("MISMATCH");
+	});
+});
+
+describe("pairingStats", () => {
+	const mk = (
+		fills: number,
+		held: { shares: number; costUsdc: number }[],
+	): Parameters<typeof pairingStats>[0][number] => ({
+		conditionId: "c",
+		slug: "m",
+		fills,
+		costUsdc: 0,
+		valueUsdc: 0,
+		netUsdc: 0,
+		settled: true,
+		held: held.map((h, i) => ({ tokenId: `t${i}`, outcome: `o${i}`, ...h })),
+	});
+
+	it("counts matched shares on both legs and takes the median whole-token pair cost", () => {
+		const r = pairingStats([
+			// 10 @ 0.46 and 5 @ 0.50: matched 5 pairs (10 shares), pair cost 0.96
+			mk(3, [
+				{ shares: 10, costUsdc: 4.6 },
+				{ shares: 5, costUsdc: 2.5 },
+			]),
+			// 4 @ 0.49 and 4 @ 0.50: matched 4 pairs (8 shares), pair cost 0.99
+			mk(2, [
+				{ shares: 4, costUsdc: 1.96 },
+				{ shares: 4, costUsdc: 2.0 },
+			]),
+			// one leg only: held, never matched
+			mk(1, [{ shares: 5, costUsdc: 2.4 }]),
+			// no fills
+			mk(0, []),
+		]);
+		expect(r.marketsWithFills).toBe(3);
+		expect(r.marketsPaired).toBe(2);
+		expect(r.heldShares).toBe(28);
+		expect(r.matchedShares).toBe(18);
+		expect(r.matchedSharePct).toBeCloseTo((100 * 18) / 28, 10);
+		expect(r.bothOutcomesPct).toBeCloseTo((100 * 2) / 3, 10);
+		expect(r.medianPairCost).toBeCloseTo((0.96 + 0.99) / 2, 10);
+	});
+
+	it("counts markets with fills, not fills, for the readable floor input", () => {
+		// 14 fills in 8 markets: marketsWithFills is 8, which the printed line marks UNREADABLE (under 10).
+		const r = pairingStats(
+			Array.from({ length: 8 }, (_, i) =>
+				mk(i < 6 ? 2 : 1, [{ shares: 5, costUsdc: 2.4 }]),
+			),
+		);
+		expect(r.marketsWithFills).toBe(8);
+		expect(r.marketsPaired).toBe(0);
+	});
+
+	it("marks an arm UNREADABLE under 10 markets with fills, whatever the fill count", () => {
+		const some = (n: number) =>
+			Array.from({ length: n }, () => mk(5, [{ shares: 5, costUsdc: 2.4 }]));
+		expect(pairingLine("", "arm", some(9))).toContain(
+			"UNREADABLE (under 10 markets with fills)",
+		);
+		expect(pairingLine("", "arm", some(10))).not.toContain("UNREADABLE");
+		expect(pairingLine("-settled", "arm", some(10))).toMatch(
+			/^summary-pairing-settled arm: both-outcomes markets 0 of 10 with fills \(0\.0%\), n 10 markets, 50 fills;.*median pair cost n\/a/,
+		);
+	});
+
+	it("is zero and null when nothing is held or paired", () => {
+		expect(pairingStats([])).toMatchObject({
+			matchedSharePct: 0,
+			bothOutcomesPct: 0,
+			medianPairCost: null,
+			marketsPaired: 0,
+		});
+		expect(
+			pairingStats([mk(1, [{ shares: 5, costUsdc: 2 }])]).medianPairCost,
+		).toBeNull();
 	});
 });

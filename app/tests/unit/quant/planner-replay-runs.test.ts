@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	type PlanFn,
+	pairingLine,
+	pairingStats,
 	parseCaptureText,
 	type ReplayOptions,
 	runReplay,
@@ -159,6 +161,25 @@ function armRun(slug: string): ArmRun {
 
 describe("saved wave results", () => {
 	const key = runsKey(["R", "R,a=1"], OPTS);
+
+	it("keeps what held means: the pairing read of a loaded wave equals the read before saving", () => {
+		const dir = mkdtempSync(join(tmpdir(), "runs-"));
+		const file = join(dir, "runs.json");
+		const before = armRun("ev1").r;
+		expect(pairingStats(before.markets).heldShares).toBeGreaterThan(0);
+		saveRuns(file, key, [
+			[{ slug: "ev1", r: before, header: armRun("ev1").header }],
+		]);
+		const after = loadRuns(file, key)[0]?.[0]?.r;
+		expect(after).toBeDefined();
+		expect(pairingStats(after?.markets ?? [])).toEqual(
+			pairingStats(before.markets),
+		);
+		expect(pairingLine("", "arm", after?.markets ?? [])).toBe(
+			pairingLine("", "arm", before.markets),
+		);
+		rmSync(dir, { recursive: true });
+	});
 
 	it("round-trips a replay result exactly, fills and markouts included", () => {
 		const dir = mkdtempSync(join(tmpdir(), "runs-"));

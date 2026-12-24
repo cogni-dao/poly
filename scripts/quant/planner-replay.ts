@@ -54,6 +54,7 @@ import {
 	mean,
 	NEUTRAL_FACTS,
 	pairedDifference,
+	pairingLine,
 	parseCaptureLine,
 	parseConfigSpec,
 	type RealFill,
@@ -199,6 +200,9 @@ function printRun(
 	console.log(
 		`\nsummary ${name}: fills ${all.length}; markout 60s mean ${mean(m60).toFixed(2)} c/sh (n ${m60.length}); 300s mean ${mean(m300).toFixed(2)} c/sh (n ${m300.length}); markets with fills ${markets.filter((m) => m.fills > 0).length}; settled ${settled.length} net ${settled.reduce((a, m) => a + m.netUsdc, 0).toFixed(2)} USDC; unsettled ${markets.length - settled.length} (mark, not a result)`,
 	);
+	// Reads, never judges: stdout only (REPLAY_CHOOSES_NEVER_JUDGES).
+	console.log(pairingLine("", name, markets));
+	console.log(pairingLine("-settled", name, settled));
 }
 
 function plannerTreeState(): string {
