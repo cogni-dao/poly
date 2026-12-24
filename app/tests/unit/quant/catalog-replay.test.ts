@@ -581,6 +581,42 @@ describe("catalog replay lib", () => {
 		expect(client.placed).toHaveLength(1);
 		expect(client.placed[0]?.outcome).toBe("Bears");
 	});
+
+	it("halts a faulted arm immediately on 503 paper_account_faulted without touching remaining markets", async () => {
+		const cond2 = `0x${"cd".repeat(32)}`;
+		const meta: CatalogReplayMeta = {
+			startMs: BASE_MS,
+			endMs: BASE_MS,
+			markets: [
+				mkMeta().markets[0] as CatalogReplayMeta["markets"][0],
+				{
+					...(mkMeta().markets[0] as CatalogReplayMeta["markets"][0]),
+					conditionId: cond2,
+					marketSlug: "mkt-2",
+					tokens: [
+						{ tokenId: "2001", outcome: "X" },
+						{ tokenId: "2002", outcome: "Y" },
+					],
+				},
+			],
+		};
+		const client = new FakeCatalogClient();
+		let placeCalls = 0;
+		client.placeMaker = async () => {
+			placeCalls += 1;
+			throw new CatalogHttpError(503, "paper_account_faulted");
+		};
+		const report = await runCatalogReplay(
+			client,
+			meta,
+			[{ spec: "R", config: { ...CFG, sizeShares: 5 }, hash: "h0" }],
+			stubPlannerFor(() => 0.45),
+			{ cycleMs: 5_000, startingBalanceUsdc: 1_000, markoutsMs: [60_000] },
+		);
+		expect(report.health.accountFaults).toBe(1);
+		expect(placeCalls).toBe(1);
+		expect(report.arms[0]?.result.plans).toBe(1);
+	});
 });
 
 describe("catalog replay CLI", () => {

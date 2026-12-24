@@ -388,7 +388,10 @@ def extract_meta(
         # Build canonical 2-token order: Gamma (if compatible) -> info.tokens -> subscribe order -> sorted seen.
         tape_tokens = info.get("tokens") if isinstance(info.get("tokens"), list) else []
         tokens_list: list[dict[str, str]] = [
-            {"tokenId": str(t["token_id"]), "outcome": str(t.get("outcome", outcome_by_tok.get(str(t["token_id"]), "")))}
+            {
+                "tokenId": str(t["token_id"]),
+                "outcome": outcome_by_tok.get(str(t["token_id"])) or str(t.get("outcome") or ""),
+            }
             for t in tape_tokens
             if isinstance(t, dict) and t.get("token_id")
         ]

@@ -159,13 +159,18 @@ async function waitForReady(
 	url: string,
 	child: ChildProcess,
 	stderrTail: () => string,
+	hasSpawnError: () => boolean,
 	timeoutMs = 30_000,
 ): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
-		if (child.exitCode !== null) {
+		if (
+			hasSpawnError() ||
+			child.exitCode !== null ||
+			child.signalCode !== null
+		) {
 			throw new Error(
-				`catalog sidecar exited early (code=${child.exitCode}): ${stderrTail()}`,
+				`catalog sidecar failed to start (code=${child.exitCode}, signal=${child.signalCode}): ${stderrTail()}`,
 			);
 		}
 		try {
@@ -362,10 +367,15 @@ async function main(): Promise<void> {
 				stderrChunks.push(buf.toString("utf8"));
 				if (stderrChunks.length > 40) stderrChunks.shift();
 			});
-			await waitForReady(sidecarUrl, child, () => {
-				if (childError) return childError.message;
-				return stderrChunks.join("");
-			});
+			await waitForReady(
+				sidecarUrl,
+				child,
+				() => {
+					if (childError) return childError.message;
+					return stderrChunks.join("");
+				},
+				() => childError !== null,
+			);
 		}
 
 		let queueMode = "unknown";

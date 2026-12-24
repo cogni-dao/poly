@@ -847,10 +847,12 @@ export async function runCatalogReplay(
 			if (err instanceof CatalogHttpError && err.status === 410) {
 				stateLostEvents += 1;
 				arm.ownOrders = [];
+				arm.gapUnknown = false;
 				return;
 			}
 			if (err instanceof CatalogHttpError && err.status === 404) {
 				arm.ownOrders = [];
+				arm.gapUnknown = false;
 				return;
 			}
 			if (err instanceof CatalogHttpError && err.status === 503) {
@@ -866,6 +868,7 @@ export async function runCatalogReplay(
 					// attempt best-effort cancel on tracked orders, and skip new placements this cycle.
 					feedGapUnknownEvents += 1;
 					arm.gapUnknown = true;
+					let sawStateLost = false;
 					const remainingOrders: TrackedOrder[] = [];
 					for (const o of arm.ownOrders) {
 						try {
@@ -876,6 +879,7 @@ export async function runCatalogReplay(
 								cancelErr.status === 410
 							) {
 								stateLostEvents += 1;
+								sawStateLost = true;
 								remainingOrders.length = 0;
 								break;
 							}
@@ -893,7 +897,10 @@ export async function runCatalogReplay(
 						}
 					}
 					arm.ownOrders = remainingOrders;
-					if (arm.faulted) return;
+					if (arm.faulted || sawStateLost) {
+						if (sawStateLost) arm.gapUnknown = false;
+						return;
+					}
 					// Proceed to history() so fills recorded before the gap are still captured.
 				} else {
 					throw err;
@@ -1247,6 +1254,8 @@ export async function runCatalogReplay(
 					}
 					if (receipt.bootId && receipt.bootId !== bootKey) {
 						handleBootTransition(receipt.bootId, nowMs);
+						sawBootLost = true;
+						break;
 					}
 					const genPrefix = bootKey ?? `g${bootGen}`;
 					placementQueueByOrder.set(
@@ -1277,7 +1286,7 @@ export async function runCatalogReplay(
 						}
 					}
 				}
-				if (sawBootLost) break;
+				if (arm.faulted || sawBootLost) break;
 			}
 		}
 
@@ -1289,7 +1298,9 @@ export async function runCatalogReplay(
 	// Final sync of fills and Nautilus balances for every arm that interacted.
 	for (const arm of arms) {
 		if (!arm.hasInteracted) continue;
-		await syncArm(arm, lastNowMs);
+		if (!arm.faulted) {
+			await syncArm(arm, lastNowMs);
+		}
 		try {
 			arm.finalBalance = await client.balance(arm.accountId);
 		} catch (err) {
@@ -1314,7 +1325,7 @@ export async function runCatalogReplay(
 	}
 	if (feedGapUnknownEvents > 0) {
 		warnings.push(
-			`encountered ${feedGapUnknownEvents} GET /orders 503 feed_gap_unknown response(s); tainted orders were canceled and cleared`,
+			`encountered ${feedGapUnknownEvents} GET /orders 503 feed_gap_unknown response(s); best-effort cancels were attempted and placements skipped while gap-unknown`,
 		);
 	}
 	if (readErrors > 0) {
