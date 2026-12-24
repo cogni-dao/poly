@@ -28,11 +28,11 @@ def raw(x: float) -> bytes:
     return int(round(x * 1e16)).to_bytes(16, "little", signed=True)
 
 
-def iid(tok: str) -> str:
-    return f"{COND}-{tok}.POLYMARKET"
+def iid(tok: str, cond: str = COND) -> str:
+    return f"{cond}-{tok}.POLYMARKET"
 
 
-def write_deltas(root: Path, tok: str, rows: list[tuple]) -> None:
+def write_deltas(root: Path, tok: str, rows: list[tuple], cond: str = COND) -> None:
     """rows: (t_ms, action, side, price, size, flags)"""
     t = pa.table(
         {
@@ -47,7 +47,7 @@ def write_deltas(root: Path, tok: str, rows: list[tuple]) -> None:
             "ts_init": pa.array([(BASE + r[0]) * NS for r in rows], pa.uint64()),
         }
     )
-    d = root / "data" / "order_book_deltas" / iid(tok)
+    d = root / "data" / "order_book_deltas" / iid(tok, cond)
     d.mkdir(parents=True)
     pq.write_table(t, d / "a_b.parquet")
 
@@ -306,3 +306,149 @@ def test_a_clipped_root_gives_the_arrays_an_up_front_cut_gave(tmp_path: Path) ->
     # wholly outside
     none = tape.clip(root, (BASE + 20000) * NS, (BASE + 30000) * NS)
     assert set(none.deltas) == set() and set(none.trades) == set() and len(none.deltas) == 0
+
+
+# --- waves (task.1791071242): a small runner converts a batch, replays it, deletes it, then the next ---
+
+
+def add_event(root: Path, n: int) -> None:
+    """A second and third event with books on `boot1`: slug nba-eNN-..., its own condition and tokens."""
+    cond = "0x" + f"{n:02x}" * 32
+    toks = (f"{n}11", f"{n}22")
+    for tok in toks:
+        write_deltas(
+            root,
+            tok,
+            [(0, 4, 0, 0.0, 0.0, 32), (0, 1, 1, 0.40, 100.0, 32), (0, 1, 2, 0.44, 80.0, 32 | 128), (1000, 2, 1, 0.40, 90.0, 128)],
+            cond,
+        )
+    info = {
+        "market_slug": f"nba-e{n:02d}-zzz-2026-12-21-total-200pt5",
+        "game_start_time": "2026-12-21T00:00:00Z",
+        "minimum_order_size": 5,
+        "neg_risk": False,
+        "accepting_orders": True,
+        "tokens": [{"token_id": toks[0], "outcome": "Yes"}, {"token_id": toks[1], "outcome": "No"}],
+    }
+    for tok, outcome in zip(toks, ("Yes", "No")):
+        t = pa.table(
+            {
+                "id": [iid(tok, cond)],
+                "price_increment": ["0.01"],
+                "maker_fee": ["0"],
+                "outcome": [outcome],
+                "info": [json.dumps(info).encode()],
+                "ts_init": pa.array([BASE * NS], pa.uint64()),
+            }
+        )
+        d = root / "data" / "binary_option" / iid(tok, cond)
+        d.mkdir(parents=True)
+        pq.write_table(t, d / "a_b.parquet")
+
+
+def three_events(tmp_path: Path) -> Path:
+    root = build(tmp_path)
+    add_event(root, 2)
+    add_event(root, 3)
+    return tmp_path / "dev"
+
+
+def run_waves(tape_dir: Path, out: Path, wave_bytes: int) -> list[dict]:
+    """What the workflow does: convert a wave, take its captures away, resume at `next`."""
+    waves, start = [], None
+    while True:
+        rep = tape.convert(str(tape_dir), out, offline=True, refresh=False, gamma_cache=out.parent / "g.json", wave_bytes=wave_bytes, start=start)
+        waves.append({"files": sorted(f.name for f in out.glob("*.jsonl")), "bytes": rep["waveBytes"], "next": rep["next"]})
+        for f in out.glob("*.jsonl"):
+            f.unlink()
+        if rep["next"] is None:
+            return waves
+        assert rep["next"] != start, "a wave must make progress"
+        start = rep["next"]
+
+
+def test_waves_write_the_captures_of_one_run_in_order_and_leave_only_a_wave_on_disk(tmp_path: Path) -> None:
+    tape_dir = three_events(tmp_path)
+    whole = tmp_path / "whole"
+    tape.convert(str(tape_dir), whole, offline=True, refresh=False, gamma_cache=tmp_path / "g0.json")
+    names = sorted(f.name for f in whole.glob("*.jsonl"))
+    sizes = {f.name: f.stat().st_size for f in whole.glob("*.jsonl")}
+    assert len(names) == 3
+    # a limit that fits one capture but not two: every wave holds exactly one
+    limit = max(sizes.values()) + 1
+    waves = run_waves(tape_dir, tmp_path / "w", limit)
+    assert [w["files"] for w in waves] == [[n] for n in names]
+    assert [w["next"] for w in waves][-1] is None  # the last wave says the run is over
+    assert all(w["next"] is not None for w in waves[:-1])
+    assert all(w["bytes"] <= limit for w in waves)
+
+
+def test_a_wave_takes_as_many_captures_as_fit_and_the_union_is_the_whole_run(tmp_path: Path) -> None:
+    tape_dir = three_events(tmp_path)
+    whole = tmp_path / "whole"
+    tape.convert(str(tape_dir), whole, offline=True, refresh=False, gamma_cache=tmp_path / "g0.json")
+    by_name = [f.stat().st_size for f in sorted(whole.glob("*.jsonl"))]
+    waves = run_waves(tape_dir, tmp_path / "w", by_name[0] + by_name[1] + 1)  # the first two fit, the third waits
+    assert len(waves) == 2
+    assert [len(w["files"]) for w in waves] == [2, 1]
+    assert sorted(n for w in waves for n in w["files"]) == sorted(f.name for f in whole.glob("*.jsonl"))
+
+
+def test_a_capture_bigger_than_the_wave_limit_runs_alone_and_the_run_still_ends(tmp_path: Path) -> None:
+    tape_dir = three_events(tmp_path)
+    waves = run_waves(tape_dir, tmp_path / "w", 1)  # nothing fits: one capture a wave
+    assert [len(w["files"]) for w in waves] == [1, 1, 1]
+    assert waves[-1]["next"] is None
+
+
+def test_a_wave_file_is_byte_identical_to_the_same_capture_of_a_single_run(tmp_path: Path) -> None:
+    tape_dir = three_events(tmp_path)
+    whole = tmp_path / "whole"
+    tape.convert(str(tape_dir), whole, offline=True, refresh=False, gamma_cache=tmp_path / "g0.json")
+    want = {f.name: f.read_bytes() for f in whole.glob("*.jsonl")}
+    out = tmp_path / "w"
+    got: dict[str, bytes] = {}
+    start = None
+    while True:
+        rep = tape.convert(str(tape_dir), out, offline=True, refresh=False, gamma_cache=tmp_path / "g.json", wave_bytes=1, start=start)
+        for f in out.glob("*.jsonl"):
+            got[f.name] = f.read_bytes()
+            f.unlink()
+        if rep["next"] is None:
+            break
+        start = rep["next"]
+    assert got == want
+
+
+def test_main_prints_the_resume_slug_and_the_bytes_written(tmp_path: Path, capsys) -> None:
+    tape_dir = three_events(tmp_path)
+    out = tmp_path / "caps"
+    assert tape.main(["--tape", str(tape_dir), "--out", str(out), "--offline", "--wave-mb", "1"]) == 0
+    one = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert one["next"] is None and one["events"] == 3  # 1 MiB holds all three
+    assert one["waveBytes"] == sum(f.stat().st_size for f in out.glob("*.jsonl"))
+
+
+def test_a_resumed_wave_reads_no_gamma_so_a_late_answer_cannot_regroup_a_market(tmp_path: Path, monkeypatch) -> None:
+    tape_dir = three_events(tmp_path)
+    cache = tmp_path / "g.json"
+    reads: list[str] = []
+
+    def failing(cond: str):
+        reads.append(cond)
+        raise RuntimeError("Gamma is down")
+
+    monkeypatch.setattr(tape, "_fetch_gamma", failing)
+    first = tape.convert(str(tape_dir), tmp_path / "w", offline=False, refresh=False, gamma_cache=cache, wave_bytes=1)
+    assert first["next"] is not None and len(reads) == 3  # wave 1 tried every market and none was cached
+
+    def answers(cond: str):  # Gamma comes back and would put the market under another event
+        reads.append(cond)
+        return {"slug": "moved", "events": [{"slug": "moved-event"}]}
+
+    monkeypatch.setattr(tape, "_fetch_gamma", answers)
+    for f in (tmp_path / "w").glob("*.jsonl"):
+        f.unlink()
+    second = tape.convert(str(tape_dir), tmp_path / "w", offline=False, refresh=False, gamma_cache=cache, wave_bytes=1, start=first["next"])
+    assert len(reads) == 3  # the resumed wave asked Gamma nothing
+    assert all(not name.startswith("moved") for name in (e["file"] for e in second["events"].values()))

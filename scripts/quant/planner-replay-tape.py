@@ -44,6 +44,17 @@ Memory (task.1791071242): a root's book and trade series are read from the parqu
 event is converted and dropped after it, so the peak is the largest event, not the whole window.
 Loading a root reads only the ts_init column of each file (LazySeries). The output rows of one
 event are still held until its file is written.
+
+Disk (task.1791071242): the whole window converts to captures many times the size of the tape (22 GB
+against a 1.9 GB tape), so a small runner converts in WAVES. `--wave-mb N` stops after the captures
+written in this run reach N MiB (the first capture of a wave always goes through, so one bigger than N
+runs alone) and reports the slug to resume at as `next`; `--from SLUG` starts there. Events are
+visited in sorted slug order, so the waves written in turn are the captures a single run would write
+(the files are byte-identical; a single replay reads them in file-name order, the waves in slug order,
+which differ only for a slug that is the prefix of another). The caller replays and deletes each wave
+before it starts the next, so one process at a time holds memory. A resumed wave (`--from`) reads no
+Gamma, only the answers the first wave cached: a failed read is not cached, and a later success could
+move a market to another event and so write it twice or skip it. Unset, one run writes every capture.
 """
 
 from __future__ import annotations
@@ -887,7 +898,19 @@ def safe_name(slug: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", slug)[:150] or "event"
 
 
-def convert(tape: str, out_dir: Path, *, offline: bool, refresh: bool, gamma_cache: Optional[Path]) -> dict[str, Any]:
+def convert(
+    tape: str,
+    out_dir: Path,
+    *,
+    offline: bool,
+    refresh: bool,
+    gamma_cache: Optional[Path],
+    wave_bytes: int = 0,
+    start: Optional[str] = None,
+) -> dict[str, Any]:
+    # A resumed wave must group events as the first wave did; a failed Gamma read is not cached, so a
+    # re-read could answer now and move a market to another event.
+    offline = offline or start is not None
     roots = [Root(fs, p) for fs, p in find_roots(tape)]
     for r in roots:
         r.load()
@@ -924,8 +947,15 @@ def convert(tape: str, out_dir: Path, *, offline: bool, refresh: bool, gamma_cac
         "a market Gamma does not know uses the tape's game_start_time and never ends",
     ]
     warn("; ".join(approx[:2]))
-    report: dict[str, Any] = {"events": {}, "gammaMissing": sorted(c for c, m in markets.items() if m["source"] != "gamma")}
+    report: dict[str, Any] = {
+        "events": {},
+        "gammaMissing": sorted(c for c, m in markets.items() if m["source"] != "gamma"),
+        "next": None,
+        "waveBytes": 0,
+    }
     for slug, ms in sorted(by_event.items()):
+        if start is not None and slug < start:  # an earlier wave wrote it
+            continue
         out = Out()
         stats: dict[str, int] = defaultdict(int)
         tokens = {t for m in ms for t in m["tokenIds"]}
@@ -966,10 +996,16 @@ def convert(tape: str, out_dir: Path, *, offline: bool, refresh: bool, gamma_cac
             "marketSources": {m["conditionId"]: {"facts": m["source"], "startSource": m["game"]["startSource"]} for m in used},
         }
         path = out_dir / f"{safe_name(slug)}.jsonl"
+        head_line = json.dumps(header, separators=(",", ":")) + "\n"
+        size = len(head_line) + sum(len(row[3]) + 1 for row in out.rows)  # ASCII JSON: one byte a character
+        if wave_bytes > 0 and report["events"] and report["waveBytes"] + size > wave_bytes:
+            report["next"] = slug  # this one starts the next wave; it is converted again there
+            break
         with path.open("w") as fh:
-            fh.write(json.dumps(header, separators=(",", ":")) + "\n")
+            fh.write(head_line)
             for row in out.rows:
                 fh.write(row[3] + "\n")
+        report["waveBytes"] += size
         report["events"][slug] = {"file": str(path), "markets": len(used), "lines": len(out.rows), **stats}
         warn(f"{slug}: {len(used)} markets, {len(out.rows)} lines, {dict(stats)}")
     return report
@@ -982,10 +1018,35 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--gamma-cache", help="Gamma answer cache (default: <out>.gamma-cache.json, next to --out)")
     ap.add_argument("--refresh-gamma", action="store_true", help="ignore cached Gamma answers")
     ap.add_argument("--offline", action="store_true", help="read no Gamma; use tape facts only (cached answers still apply)")
+    ap.add_argument(
+        "--wave-mb",
+        type=float,
+        default=0,
+        help="stop once the captures written reach about this many MiB and print the slug to resume at as `next` (0: write all)",
+    )
+    ap.add_argument("--from", dest="start", help="skip events sorted before this slug (the previous wave's `next`)")
     a = ap.parse_args(argv)
     out_dir = Path(a.out)
-    report = convert(a.tape, out_dir, offline=a.offline, refresh=a.refresh_gamma, gamma_cache=Path(a.gamma_cache) if a.gamma_cache else None)
-    print(json.dumps({"events": len(report["events"]), "gammaMissing": len(report["gammaMissing"]), "out": str(out_dir)}))
+    report = convert(
+        a.tape,
+        out_dir,
+        offline=a.offline,
+        refresh=a.refresh_gamma,
+        gamma_cache=Path(a.gamma_cache) if a.gamma_cache else None,
+        wave_bytes=int(a.wave_mb * 1024 * 1024),
+        start=a.start,
+    )
+    print(
+        json.dumps(
+            {
+                "events": len(report["events"]),
+                "gammaMissing": len(report["gammaMissing"]),
+                "out": str(out_dir),
+                "next": report["next"],
+                "waveBytes": report["waveBytes"],
+            }
+        )
+    )
     return 0
 
 

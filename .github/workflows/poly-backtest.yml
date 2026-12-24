@@ -20,6 +20,12 @@
 # replay runs every arm in one pass and deletes each capture after it, and the replay heap is capped
 # at heap_mb (2048; the largest capture of 1.77 M events needs 1.0 to 1.5 GB). The step summary prints
 # the peak resident set of the convert and of the replay (GNU time), the first measured Python peak.
+# Disk (task.1791071242): the tape converts to about 22 GB of captures, next to a 1.9 GB tape, in a 10 GiB sandbox.
+# So job 3 works in WAVES, one process at a time: convert a batch of captures up to wave_mb (planner-replay-tape.py
+# --wave-mb), replay and delete it keeping only the results (planner-replay.ts --save-runs), then convert the next batch
+# (--from), until the last wave loads every saved result and prints the one report (--load-runs). Peak disk is the tape
+# plus one wave, peak memory the larger of the two steps (never both), and the report equals a single pass. The step
+# summary prints the measured peaks.
 # The hedgeCapBasis=unmatched arm (bug.5273) runs on SIMULATED lots (the replay's own fills); its
 # hedge-cap line counts plans where the cap bound (binding), never production's ledger lots.
 name: poly-backtest
@@ -48,6 +54,9 @@ on:
       heap_mb:
         description: "Node heap cap for the replay (job 3), in MiB"
         default: "2048"
+      wave_mb:
+        description: "Captures converted per wave (job 3), in MiB; a capture bigger than this runs alone"
+        default: "768"
       versus:
         description: "planner-replay --versus arms (job 3), ';'-separated, each the base plus one change"
         default: "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched"
@@ -237,17 +246,8 @@ jobs:
               aws s3 sync "s3://$TAPE_BUCKET/$root/" "tape/$root/" --endpoint-url "$TAPE_ENDPOINT" --only-show-errors
             done
           fi
-      - name: Convert the tape to captures (no secrets)
-        if: env.CAPTURE_PREFIX == ''
-        env:
-          ENV_PREFIX: ${{ inputs.env_prefix || 'preview/' }}
-        run: |
-          set -euo pipefail
-          command -v /usr/bin/time >/dev/null || sudo apt-get install -y -qq time
-          /usr/bin/time -v -o convert-rss.txt \
-            .venv/bin/python -I scripts/quant/planner-replay-tape.py --tape "tape/${ENV_PREFIX%/}" --out captures
-          echo "convert: $(grep -E 'Maximum resident set size|Elapsed' convert-rss.txt | sed 's/^[[:space:]]*//' | paste -sd';' -)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check the captures
+        if: env.CAPTURE_PREFIX != ''
         run: |
           test -n "$(ls captures)" || { echo "no captures"; exit 1; }
           du -sh captures; ls captures | wc -l
@@ -257,22 +257,54 @@ jobs:
           VERSUS: ${{ inputs.versus || 'R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched' }}
           SOURCE: ${{ env.CAPTURE_PREFIX || inputs.env_prefix || 'preview/' }}
           HEAP_MB: ${{ inputs.heap_mb || '2048' }}
+          WAVE_MB: ${{ inputs.wave_mb || '768' }}
+          ENV_PREFIX: ${{ inputs.env_prefix || 'preview/' }}
         run: |
           set -euo pipefail
           [[ "$CONFIG;$VERSUS" =~ ^[A-Za-z0-9.,=_\;-]+$ ]] || { echo "config and versus take letters, digits and . , = _ - ;"; exit 1; }
           [[ "$HEAP_MB" =~ ^[0-9]+$ ]] || { echo "heap_mb must be a whole number"; exit 1; }
+          [[ "$WAVE_MB" =~ ^[1-9][0-9]*$ ]] || { echo "wave_mb must be a whole number above zero"; exit 1; }
           command -v /usr/bin/time >/dev/null || sudo apt-get install -y -qq time
           export NODE_OPTIONS="--max-old-space-size=$HEAP_MB"
-          { echo "### Planner replay on ${SOURCE} ($(ls captures | wc -l) captures): $CONFIG versus each arm, heap cap ${HEAP_MB} MiB"; echo; echo "DIRECTION ONLY: game facts approximated from Gamma start and close times; planner-replay fill model; mid-based markout."; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$CAPTURE_PREFIX" ]; then what="$(ls captures | wc -l) captures"; else what="converted in waves of $WAVE_MB MiB"; fi
+          { echo "### Planner replay on ${SOURCE} (${what}): $CONFIG versus each arm, heap cap ${HEAP_MB} MiB"; echo; echo "DIRECTION ONLY: game facts approximated from Gamma start and close times; planner-replay fill model; mid-based markout."; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           # One pass over the arms, the base replayed once, each capture deleted after every arm has replayed it.
           # A failed replay fails the step (an out-of-memory kill at the heap cap shows here), after the output is kept.
+          elapsed() { grep 'Elapsed' "$1" | sed 's/.*): //'; }
+          replay=(pnpm exec tsx scripts/quant/planner-replay.ts --capture captures --config "$CONFIG" --versus "$VERSUS" --delete-captures)
           status=0
-          /usr/bin/time -v -o replay-rss.txt \
-            pnpm exec tsx scripts/quant/planner-replay.ts --capture captures --config "$CONFIG" --versus "$VERSUS" --delete-captures \
-            > planner-replay.txt || status=$?
+          waves=0
+          : > planner-replay.txt
+          if [ -n "$CAPTURE_PREFIX" ]; then
+            /usr/bin/time -v -o replay-rss-1.txt "${replay[@]}" > planner-replay.txt || status=$?
+          else
+            mkdir -p captures
+            from=""
+            while :; do
+              waves=$((waves + 1))
+              convert=(.venv/bin/python -I scripts/quant/planner-replay-tape.py --tape "tape/${ENV_PREFIX%/}" --out captures --wave-mb "$WAVE_MB")
+              if [ -n "$from" ]; then convert+=(--from "$from"); fi
+              # No secrets here: the read key was only in the sync step.
+              /usr/bin/time -v -o "convert-rss-$waves.txt" "${convert[@]}" > "convert-$waves.json" || { status=$?; break; }
+              next="$(jq -r '.next // empty' "convert-$waves.json")" || { status=$?; break; }
+              if [ -n "$next" ] && [ "$next" = "$from" ]; then echo "wave $waves made no progress at $next"; status=1; break; fi
+              wave_replay=("${replay[@]}")
+              if [ "$waves" -gt 1 ]; then wave_replay+=(--load-runs runs.json); fi
+              if [ -n "$next" ]; then wave_replay+=(--save-runs runs.json); fi
+              /usr/bin/time -v -o "replay-rss-$waves.txt" "${wave_replay[@]}" >> planner-replay.txt || { status=$?; break; }
+              echo "wave $waves: convert $(elapsed "convert-rss-$waves.txt"), replay $(elapsed "replay-rss-$waves.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
+              if [ -z "$next" ]; then break; fi
+              from="$next"
+            done
+          fi
           grep -E '^(summary|paired|hedge-cap)' planner-replay.txt >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "replay: exit $status; $(grep -E 'Maximum resident set size|Elapsed' replay-rss.txt | sed 's/^[[:space:]]*//' | paste -sd';' -)" | tee -a "$GITHUB_STEP_SUMMARY"
+          peak_kb() { cat "$@" 2>/dev/null | grep 'Maximum resident set size' | awk '{print $NF}' | sort -n | tail -1; }
+          echo "replay: exit $status; waves ${waves:-0}; peak resident $(peak_kb replay-rss-*.txt) kB" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -z "$CAPTURE_PREFIX" ]; then
+            echo "convert: peak resident $(peak_kb convert-rss-*.txt) kB" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "disk: tape $(du -sk tape | cut -f1) KiB; the largest wave held $(jq -s 'map(.waveBytes) | max' convert-*.json) bytes of captures (wave_mb ${WAVE_MB})" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           exit "$status"
       - name: Upload the replay output
         if: always()
