@@ -107,9 +107,9 @@ export function isMarketMakerEarlyLive(
 const FUTURE_SKEW_MS = 1_000;
 const EPS = 1e-9;
 /**
- * Polymarket settles fills to 1e-6 shares, so a full order can fill as 4.999999.
- * Unmatched shares within this of the inventory cap count as at the cap
- * (bug.5318); the same tolerance as `HEDGE_LOT_FLAT_EPS`, in the other direction.
+ * Polymarket settles fills to 1e-6 shares, so a full order can fill as 4.999999
+ * or 5.000001. Tolerance around `inventoryCapShares` for that fill-rounding dust
+ * (bug.5318, bug.5325); the same scale as `HEDGE_LOT_FLAT_EPS`.
  */
 const CAP_DUST_SHARES = 1e-4;
 /** Tolerance in ticks when flooring a cap: 0.99 - 0.62 is 37 ticks, not 36. */
@@ -316,7 +316,10 @@ export interface MarketMakerConfig {
 	 * not held to a 0.4-cent spread.
 	 */
 	readonly maxSpreadCents: number;
-	/** Unmatched held shares on one side above this stop that side's bid. */
+	/**
+	 * Hard cap on unmatched held shares: in `v1`, a side is withheld when
+	 * `unmatched + orderSize > inventoryCapShares + CAP_DUST_SHARES` (bug.5325).
+	 */
 	readonly inventoryCapShares: number;
 	/** Planned cost plus held cost may not exceed this. */
 	readonly marketCapUsd: number;
@@ -1060,6 +1063,41 @@ export function isV1BidStale(
 	);
 }
 
+/**
+ * Hard bound on unmatched inventory (`v1`, bug.5325): withhold a side when
+ * filling one full order of `orderSize` shares would push unmatched shares past
+ * `cap` beyond `CAP_DUST_SHARES` fill-rounding dust. Flat sides
+ * (`unmatched <= EPS`) stay eligible so `size > inventoryCap` still refuses
+ * `below_floor` (`inventory_cap_floor`) instead of quoting one leg.
+ */
+function sideExceedsInventoryCap(
+	unmatched: number,
+	orderSize: number,
+	cap: number,
+): boolean {
+	return unmatched > EPS && unmatched + orderSize > cap + CAP_DUST_SHARES;
+}
+
+function commonOrderSizeFor(
+	baseSizeShares: number,
+	sides: readonly {
+		readonly meta?: MarketMakerTokenMetadata | null | undefined;
+		readonly bidTicks: number;
+	}[],
+	scale: number,
+): number {
+	let maxShares = baseSizeShares;
+	for (const side of sides) {
+		if (side.meta && side.bidTicks >= 1) {
+			maxShares = Math.max(
+				maxShares,
+				floorSharesForPrice(side.meta, fromTicks(side.bidTicks, scale)),
+			);
+		}
+	}
+	return Math.ceil(maxShares - EPS);
+}
+
 function applyInventorySkewV1(
 	baseBids: readonly [number, number],
 	unmatchedShares: readonly [number, number],
@@ -1067,6 +1105,7 @@ function applyInventorySkewV1(
 	rawFairTicks: readonly [number, number],
 	pairSum: number,
 	scale: number,
+	heavyWithheld: boolean,
 	skewSharesPerTick?: number,
 ): [number, number] {
 	const skewedBids: [number, number] = [baseBids[0], baseBids[1]];
@@ -1084,7 +1123,6 @@ function applyInventorySkewV1(
 	const heavyBid = baseBids[heavyIdx] - skewTicks;
 	const maxLightTicks = Math.floor(rawFairTicks[lightIdx] - 1 + TICK_EPS);
 	const pairSumTicks = Math.floor(pairSum * scale + TICK_EPS);
-	const heavyWithheld = unmatchedShares[heavyIdx] >= capDenom - CAP_DUST_SHARES;
 	const lightBounds = [baseBids[lightIdx] + skewTicks, maxLightTicks];
 	if (!heavyWithheld) {
 		lightBounds.push(pairSumTicks - heavyBid);
@@ -1146,18 +1184,10 @@ function pricePairBidsV1(
 	];
 	const capDenom =
 		config.inventoryCapShares ?? DEFAULT_MARKET_MAKER_CONFIG.inventoryCapShares;
-	const bidTicks = applyInventorySkewV1(
-		baseBids,
-		unmatchedShares,
-		capDenom,
-		effectiveFairTicks,
-		config.pairSum,
-		scale,
-		config.skewSharesPerTick,
-	);
+	const baseSizeShares =
+		config.sizeShares ?? DEFAULT_MARKET_MAKER_CONFIG.sizeShares;
 	let hedgeCapTicks: number | null = null;
 	let hedgeLotsUnknown = false;
-	let hedgeCapBound = false;
 	const heavyIdx: 0 | 1 | null =
 		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
 	// `hedgeCapBasis: "unmatched"` (bug.5273): unmatched shares at or under the
@@ -1172,7 +1202,6 @@ function pricePairBidsV1(
 		held[heavyIdx].shares > EPS &&
 		!flatForLotCap
 	) {
-		const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
 		const lotBasis =
 			config.hedgeCapBasis === "unmatched"
 				? unmatchedHeavyBasis(held[heavyIdx], unmatchedShares[heavyIdx])
@@ -1185,14 +1214,65 @@ function pricePairBidsV1(
 		hedgeCapTicks = Math.floor(
 			(config.maxHedgePairSum - heavyVwap) * scale + TICK_EPS,
 		);
-		if (
-			config.hedgeCapBasis === "unmatched" &&
-			bidTicks[lightIdx] > hedgeCapTicks
-		) {
-			hedgeCapBound = true;
-		}
-		bidTicks[lightIdx] = Math.min(bidTicks[lightIdx], hedgeCapTicks);
 	}
+	// Settle `heavyWithheld`, `pairSumTicks - heavyBid`, and `hedgeCapTicks`
+	// together (at most 2 passes): if a clamped bid lifts the common order size
+	// past `cap - unmatched`, withhold the heavy leg and re-price the light leg
+	// without `pairSumTicks - heavyBid` (bug.5325).
+	const priceFor = (withheld: boolean) => {
+		const ticks = applyInventorySkewV1(
+			baseBids,
+			unmatchedShares,
+			capDenom,
+			effectiveFairTicks,
+			config.pairSum,
+			scale,
+			withheld,
+			config.skewSharesPerTick,
+		);
+		let capBound = false;
+		if (hedgeCapTicks !== null && heavyIdx !== null) {
+			const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
+			if (
+				config.hedgeCapBasis === "unmatched" &&
+				ticks[lightIdx] > hedgeCapTicks
+			) {
+				capBound = true;
+			}
+			ticks[lightIdx] = Math.min(ticks[lightIdx], hedgeCapTicks);
+		}
+		return { bidTicks: ticks, hedgeCapBound: capBound };
+	};
+	let heavyWithheld =
+		heavyIdx !== null &&
+		sideExceedsInventoryCap(
+			unmatchedShares[heavyIdx],
+			Math.ceil(baseSizeShares - EPS),
+			capDenom,
+		);
+	let settled = priceFor(heavyWithheld);
+	if (heavyIdx !== null && !heavyWithheld) {
+		const orderSizeWithBoth = commonOrderSizeFor(
+			baseSizeShares,
+			[
+				{ meta: tokens[0].metadata, bidTicks: settled.bidTicks[0] },
+				{ meta: tokens[1].metadata, bidTicks: settled.bidTicks[1] },
+			],
+			scale,
+		);
+		if (
+			sideExceedsInventoryCap(
+				unmatchedShares[heavyIdx],
+				orderSizeWithBoth,
+				capDenom,
+			)
+		) {
+			heavyWithheld = true;
+			settled = priceFor(true);
+		}
+	}
+	const { bidTicks, hedgeCapBound } = settled;
+	const heavyWithheldIdx: 0 | 1 | null = heavyWithheld ? heavyIdx : null;
 	// A set lean that pushes the heavy bid below one tick withholds that leg
 	// (`lean_floor`) so the hedging leg keeps quoting; unset keeps v1.0.0.
 	// Only the lean itself counts: a base bid already below one tick, or a
@@ -1201,15 +1281,12 @@ function pricePairBidsV1(
 		config.skewSharesPerTick !== undefined &&
 		config.skewSharesPerTick > EPS &&
 		heavyIdx !== null &&
-		unmatchedShares[heavyIdx] < capDenom - CAP_DUST_SHARES &&
+		!heavyWithheld &&
 		baseBids[heavyIdx] >= 1 &&
 		bidTicks[heavyIdx] < 1
 			? heavyIdx
 			: null;
-	const bothActive =
-		unmatchedShares[0] < capDenom - CAP_DUST_SHARES &&
-		unmatchedShares[1] < capDenom - CAP_DUST_SHARES &&
-		leanFloorIdx === null;
+	const bothActive = heavyWithheldIdx === null && leanFloorIdx === null;
 	return {
 		fairATicks: smoothed.rawFairATicks,
 		effectiveFairTicks,
@@ -1218,6 +1295,7 @@ function pricePairBidsV1(
 		held,
 		unmatchedShares,
 		capDenom,
+		heavyWithheldIdx,
 		capTicks: [null, null],
 		hedgeCapTicks,
 		...(hedgeLotsUnknown ? { hedgeLotsUnknown: true as const } : {}),
@@ -1287,6 +1365,7 @@ type PairPricingResult = {
 	readonly held: PairHeld;
 	readonly unmatchedShares: readonly [number, number];
 	readonly capDenom: number | null;
+	readonly heavyWithheldIdx?: 0 | 1 | null;
 	readonly capTicks: readonly (number | null)[];
 	readonly hedgeCapTicks: number | null;
 	/** `hedgeCapBasis` "unmatched" fell back to the whole-token cap: lots missing or inconsistent. */
@@ -1713,11 +1792,10 @@ function planQuotes(
 
 	if (isV1) {
 		inventoryCap = capDenom ?? config.inventoryCapShares;
+		const heavyWithheldIdx = pricedLegs.heavyWithheldIdx ?? null;
 		const leanFloorIdx = pricedLegs.leanFloorIdx ?? null;
 		activeSides = allSides.filter((side, index) => {
-			const over =
-				(unmatchedShares[index] ?? 0) >= inventoryCap - CAP_DUST_SHARES ||
-				index === leanFloorIdx;
+			const over = index === heavyWithheldIdx || index === leanFloorIdx;
 			if (over) withheldTokenId = side.token.tokenId;
 			return !over;
 		});
@@ -1730,14 +1808,7 @@ function planQuotes(
 		if (activeSides.some((side) => side.bidTicks >= side.top.ask)) {
 			return refuse(input, "would_cross", "bid_at_or_above_ask", priced);
 		}
-		size = Math.ceil(
-			Math.max(
-				config.sizeShares,
-				...activeSides.map((side) =>
-					floorSharesForPrice(side.meta, fromTicks(side.bidTicks, scale)),
-				),
-			) - EPS,
-		);
+		size = commonOrderSizeFor(config.sizeShares, activeSides, scale);
 		for (const side of activeSides) {
 			const price = fromTicks(side.bidTicks, scale);
 			if (size < side.meta.minOrderShares - EPS) {
