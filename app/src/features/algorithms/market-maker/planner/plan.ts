@@ -340,9 +340,9 @@ export interface MarketMakerConfig {
 	readonly minHalfSpreadCents?: number | undefined;
 	/** Optional v1 5 s book-mid velocity pause threshold in whole cents (`1..20`). */
 	readonly velocityPauseCents?: number | undefined;
-	/** Optional v1 minimum fair price (`0 < minFairPrice < 1`) below which resting bids cancel (`extreme_odds`). */
+	/** Optional minimum fair price (`0 < minFairPrice < 1`) below which resting bids cancel (`extreme_odds`). */
 	readonly minFairPrice?: number | undefined;
-	/** Optional v1 maximum fair price (`0 < maxFairPrice < 1`; `min < max` when both set) above which resting bids cancel (`extreme_odds`). */
+	/** Optional maximum fair price (`0 < maxFairPrice < 1`; `min < max` when both set) above which resting bids cancel (`extreme_odds`). */
 	readonly maxFairPrice?: number | undefined;
 	/** Optional v1 max projected unhedged USDC cost (`> 0`) for risk-increasing quotes. */
 	readonly maxUnhedgedCostUsd?: number | undefined;
@@ -1769,9 +1769,8 @@ function planQuotes(
 	}
 	const fairA = fromTicksFlexible(fairATicks, scale);
 	if (
-		isV1 &&
-		((config.minFairPrice !== undefined && fairA < config.minFairPrice - EPS) ||
-			(config.maxFairPrice !== undefined && fairA > config.maxFairPrice + EPS))
+		(config.minFairPrice !== undefined && fairA < config.minFairPrice - EPS) ||
+		(config.maxFairPrice !== undefined && fairA > config.maxFairPrice + EPS)
 	) {
 		return refuse(input, "extreme_odds", "fair_outside_band", priced);
 	}

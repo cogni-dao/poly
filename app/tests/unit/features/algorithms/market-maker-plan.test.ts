@@ -459,6 +459,100 @@ describe("poly.market-maker.two-sided version 0 (engine falsifiers)", () => {
 		expect(pastCap.quotes.map((quote) => quote.tokenId)).toEqual([B]);
 	});
 
+	it("honors optional minFairPrice/maxFairPrice under engineVersion=v0 while keeping absent fields unchanged (task.1791071261)", () => {
+		const v0: MarketMakerConfig = {
+			...DEFAULT_MARKET_MAKER_CONFIG,
+			engineVersion: "v0",
+		};
+		const at = (
+			bidTicks: number,
+			askTicks: number,
+			ownOrders = [] as MarketMakerOwnOrder[],
+		) =>
+			input({
+				tokens: complementary(bidTicks, askTicks),
+				ownOrders,
+			});
+
+		// ABSENT_IS_OLD: without bounds, v0 still quotes at fairA = 0.15 and 0.85.
+		for (const [bidTicks, askTicks] of [
+			[14, 16],
+			[84, 86],
+		] as const) {
+			const unbanded = plan(at(bidTicks, askTicks), v0);
+			expect(unbanded.reason).toBe("quoted");
+			expect(unbanded.quotes.map((quote) => quote.tokenId)).toEqual([A, B]);
+		}
+
+		// With [0.20, 0.80], outside quotes refuse extreme_odds and cancel resting orders.
+		const banded: MarketMakerConfig = {
+			...v0,
+			minFairPrice: 0.2,
+			maxFairPrice: 0.8,
+		};
+		for (const [bidTicks, askTicks] of [
+			[14, 16],
+			[84, 86],
+		] as const) {
+			const refused = plan(
+				at(bidTicks, askTicks, [order("o-a", A, 0.14), order("o-b", B, 0.84)]),
+				banded,
+			);
+			expect(refused).toMatchObject({
+				status: "ready",
+				reason: "extreme_odds",
+				detail: "fair_outside_band",
+				intents: [],
+				quotes: [],
+			});
+			expect(refused.cancels).toEqual([
+				{ orderId: "o-a", tokenId: A, level: 0, reason: "extreme_odds" },
+				{ orderId: "o-b", tokenId: B, level: 0, reason: "extreme_odds" },
+			]);
+		}
+
+		// Exact inclusive boundaries fairA = 0.20 and 0.80 quote normally.
+		for (const [bidTicks, askTicks] of [
+			[19, 21],
+			[79, 81],
+		] as const) {
+			const onEdge = plan(at(bidTicks, askTicks), banded);
+			expect(onEdge.reason).toBe("quoted");
+			expect(onEdge.quotes.map((quote) => quote.tokenId)).toEqual([A, B]);
+		}
+
+		// Single bounds work independently.
+		expect(plan(at(14, 16), { ...v0, minFairPrice: 0.2 })).toMatchObject({
+			reason: "extreme_odds",
+			detail: "fair_outside_band",
+		});
+		expect(plan(at(84, 86), { ...v0, minFairPrice: 0.2 }).reason).toBe(
+			"quoted",
+		);
+		expect(plan(at(84, 86), { ...v0, maxFairPrice: 0.8 })).toMatchObject({
+			reason: "extreme_odds",
+			detail: "fair_outside_band",
+		});
+		expect(plan(at(14, 16), { ...v0, maxFairPrice: 0.8 }).reason).toBe(
+			"quoted",
+		);
+
+		// Invalid band (minFairPrice >= maxFairPrice) blocks as invalid_input / config.
+		for (const [minFairPrice, maxFairPrice] of [
+			[0.5, 0.5],
+			[0.6, 0.4],
+		] as const) {
+			expect(
+				plan(at(49, 51), { ...v0, minFairPrice, maxFairPrice }),
+			).toMatchObject({
+				status: "blocked",
+				reason: "invalid_input",
+				detail: "config",
+				intents: [],
+			});
+		}
+	});
+
 	it("refuses other_algorithm_position and withdraws its own quotes", () => {
 		const result = plan(
 			input({
@@ -2083,9 +2177,9 @@ describe("poly.market-maker.two-sided version 1 (canonical market-maker-pricing-
 			},
 		);
 		expect(atSix.reason).toBe("inventory_cap");
-		expect(atSix.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares])).toEqual(
-			[[B, 0.09, 12]],
-		);
+		expect(
+			atSix.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
+		).toEqual([[B, 0.09, 12]]);
 		expect(
 			atSixOhOne.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
 		).toEqual([[B, 0.09, 12]]);
