@@ -464,7 +464,7 @@ export function validateCandidatePatch(
 				oldRem--;
 			} else if (line.startsWith("+")) {
 				newRem--;
-			} else if (line.startsWith("\\")) {
+			} else if (line === "\\ No newline at end of file") {
 				// "\ No newline at end of file" does not consume hunk counts.
 			} else {
 				return {

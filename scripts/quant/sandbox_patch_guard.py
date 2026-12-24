@@ -179,7 +179,7 @@ def validate_patch_bytes(raw: bytes) -> dict[str, Any]:
                 old_rem -= 1
             elif line.startswith("+"):
                 new_rem -= 1
-            elif line.startswith("\\"):
+            elif line == "\\ No newline at end of file":
                 pass
             else:
                 raise GuardError(
@@ -484,7 +484,22 @@ def _find_secret_marker(blob: bytes) -> str | None:
     return None
 
 
-def check_isolation(proc_root: Path = Path("/proc")) -> dict[str, Any]:
+def _resolve_probe_python(exclude_dir: Path | None = None) -> str:
+    """Resolve a Python interpreter outside any private `0700` venv directory."""
+    candidates: list[str] = []
+    real_self = os.path.realpath(sys.executable)
+    excluded = exclude_dir.resolve() if exclude_dir is not None else None
+    if excluded is None or not Path(real_self).resolve().is_relative_to(excluded):
+        candidates.append(real_self)
+    for fallback in ("/usr/bin/python3", "/usr/local/bin/python3"):
+        if fallback not in candidates and os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+            candidates.append(fallback)
+    if candidates:
+        return candidates[0]
+    return real_self
+
+
+def check_isolation(proc_root: Path = Path("/proc"), *, exclude_dir: Path | None = None) -> dict[str, Any]:
     """Prove candidate code cannot observe secret-bearing `/proc/*/environ`."""
     path_env = os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     euid = os.geteuid()
@@ -513,7 +528,9 @@ def check_isolation(proc_root: Path = Path("/proc")) -> dict[str, Any]:
             "--no-new-privs",
             "--",
         ]
+        probe_python = _resolve_probe_python(exclude_dir)
         markers_arg = ",".join(m.decode("ascii") for m in SECRET_ENV_MARKERS)
+        parent_pid = str(os.getppid())
         probe_code = (
             "import os, sys\n"
             "from pathlib import Path\n"
@@ -522,12 +539,13 @@ def check_isolation(proc_root: Path = Path("/proc")) -> dict[str, Any]:
             "env_blob = '\\x00'.join(f'{k}={v}' for k, v in os.environ.items()).encode('utf-8', 'replace')\n"
             "if any(m in env_blob for m in markers): sys.exit(22)\n"
             "proc_root = Path(sys.argv[1])\n"
-            "p1 = proc_root / '1' / 'environ'\n"
-            "try:\n"
-            "    data = p1.read_bytes()\n"
-            "except OSError:\n"
-            "    data = b''\n"
-            "if data: sys.exit(21)\n"
+            "for pid in ('1', sys.argv[3], str(os.getppid())):\n"
+            "    p = proc_root / pid / 'environ'\n"
+            "    try:\n"
+            "        data = p.read_bytes()\n"
+            "    except OSError:\n"
+            "        continue\n"
+            "    if data: sys.exit(21)\n"
             "sys.exit(0)\n"
         )
         res = subprocess.run(
@@ -536,12 +554,13 @@ def check_isolation(proc_root: Path = Path("/proc")) -> dict[str, Any]:
                 "-i",
                 f"PATH={path_env}",
                 *drop_prefix,
-                sys.executable,
+                probe_python,
                 "-I",
                 "-c",
                 probe_code,
                 str(proc_root),
                 markers_arg,
+                parent_pid,
             ],
             capture_output=True,
             text=True,
@@ -550,7 +569,7 @@ def check_isolation(proc_root: Path = Path("/proc")) -> dict[str, Any]:
             raise GuardError(
                 EXIT_UNSUPPORTED,
                 "unsupported_candidate",
-                f"privilege-drop isolation probe failed (rc={res.returncode})",
+                f"privilege-drop isolation probe failed (rc={res.returncode}, py={probe_python})",
             )
         return {
             "ok": True,
@@ -558,18 +577,52 @@ def check_isolation(proc_root: Path = Path("/proc")) -> dict[str, Any]:
             "dropUid": drop_uid,
             "dropGid": drop_gid,
             "dropPrefix": drop_prefix,
+            "probePython": probe_python,
         }
 
-    # Non-root mode: bash `unset` does NOT scrub kernel `/proc/<pid>/environ` (frozen at execve).
+    # Non-root mode: fail closed if /proc or /proc/self/environ cannot be inspected.
+    if not proc_root.is_dir():
+        raise GuardError(
+            EXIT_UNSUPPORTED,
+            "unsupported_candidate",
+            f"cannot inspect proc filesystem at {proc_root} to prove secret isolation",
+        )
+    self_env_candidates = (proc_root / "self" / "environ", proc_root / str(os.getpid()) / "environ")
+    self_checked = False
+    for self_env in self_env_candidates:
+        try:
+            blob = self_env.read_bytes()
+        except OSError:
+            continue
+        self_checked = True
+        marker = _find_secret_marker(blob)
+        if marker is not None:
+            raise GuardError(
+                EXIT_UNSUPPORTED,
+                "unsupported_candidate",
+                f"candidate process can read secret ({marker}*) via {self_env}",
+            )
+        break
+    if not self_checked:
+        raise GuardError(
+            EXIT_UNSUPPORTED,
+            "unsupported_candidate",
+            f"cannot read {proc_root}/self/environ to prove secret isolation",
+        )
+
+    # Bash `unset` does NOT scrub kernel `/proc/<pid>/environ` (frozen at execve).
     # Scan PID 1, parent, and every readable numeric `/proc/<pid>/environ`.
     candidates: list[Path] = [proc_root / "1" / "environ", proc_root / str(os.getppid()) / "environ"]
-    if proc_root.is_dir():
-        try:
-            for entry in proc_root.iterdir():
-                if entry.name.isdigit():
-                    candidates.append(entry / "environ")
-        except OSError:
-            pass
+    try:
+        for entry in proc_root.iterdir():
+            if entry.name.isdigit():
+                candidates.append(entry / "environ")
+    except OSError as exc:
+        raise GuardError(
+            EXIT_UNSUPPORTED,
+            "unsupported_candidate",
+            f"cannot enumerate {proc_root} to prove secret isolation",
+        ) from exc
     seen: set[Path] = set()
     for env_path in candidates:
         if env_path in seen:
@@ -609,6 +662,7 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     ci = sub.add_parser("check-isolation")
     ci.add_argument("--proc-root", default="/proc")
+    ci.add_argument("--exclude-dir", default="")
 
     args = ap.parse_args(argv)
     try:
@@ -617,7 +671,8 @@ def run_cli(argv: list[str] | None = None) -> int:
         elif args.cmd == "prepare":
             out = prepare_candidate_repo(Path(args.repo), Path(args.patch), Path(args.out))
         else:
-            out = check_isolation(Path(args.proc_root))
+            exclude = Path(args.exclude_dir) if args.exclude_dir else None
+            out = check_isolation(Path(args.proc_root), exclude_dir=exclude)
         print(json.dumps(out))
         return 0
     except GuardError as exc:

@@ -195,6 +195,10 @@ class TestRunSandboxBacktest(unittest.TestCase):
             (node_cache / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
             (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
 
+            clean_proc = tmp / "clean_proc"
+            (clean_proc / "self").mkdir(parents=True, exist_ok=True)
+            (clean_proc / "self" / "environ").write_bytes(b"PATH=/usr/bin\x00")
+
             fake_py = venv_bin / "python"
             fake_py.write_text(
                 f"#!/usr/bin/env bash\n"
@@ -203,7 +207,11 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 f"if [ \"${{1:-}}\" = \"-I\" ]; then shift; fi\n"
                 f"script=\"$1\"; shift\n"
                 f"case \"$script\" in\n"
-                f"  *sandbox_patch_guard.py) exec '{sys.executable}' -I \"$script\" \"$@\" ;;\n"
+                f"  *sandbox_patch_guard.py)\n"
+                f"    if [ \"${{1:-}}\" = \"check-isolation\" ]; then\n"
+                f"      exec '{sys.executable}' -I \"$script\" check-isolation --proc-root '{clean_proc}' \"${{@:2}}\"\n"
+                f"    fi\n"
+                f"    exec '{sys.executable}' -I \"$script\" \"$@\" ;;\n"
                 f"  *sandbox_tape_sync.py) echo '{{\"roots\":[{{\"root\":\"preview/b1\",\"bootId\":\"b1\",\"path\":\"/t/b1\",\"manifestDigest\":\"d1\",\"objects\":1,\"bytes\":10,\"newest\":\"2026-12-24T00:00:00Z\"}}],\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10}}' ;;\n"
                 f"  *sandbox_backtest_cache.py)\n"
                 f"    cmd=\"$1\"\n"

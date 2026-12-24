@@ -82,6 +82,7 @@ CANDIDATE_OUT=""
 CANDIDATE_DROP_PREFIX=()
 CANDIDATE_DROP_UID=""
 CANDIDATE_DROP_GID=""
+CANDIDATE_WAVE_TIMEOUT_S="${BACKTEST_CANDIDATE_WAVE_TIMEOUT_S:-600}"
 
 write_status() {
   local status="$1" phase="$2" error_code="${3:-}" message="${4:-}"
@@ -132,8 +133,37 @@ fail_with() {
   exit "$exit_code"
 }
 
+reap_candidate_uid() {
+  if [ "$CANDIDATE_ACTIVE" -ne 1 ] || [[ ! "$CANDIDATE_DROP_UID" =~ ^[1-9][0-9]*$ ]]; then
+    return 0
+  fi
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -KILL -u "$CANDIDATE_DROP_UID" 2>/dev/null || true
+    return 0
+  fi
+  python3 -I -c '
+import os, signal, sys
+from pathlib import Path
+target = sys.argv[1]
+proc = Path("/proc")
+if not proc.is_dir(): sys.exit(0)
+for entry in proc.iterdir():
+    if not entry.name.isdigit(): continue
+    try:
+        for line in (entry / "status").read_text().splitlines():
+            if line.startswith("Uid:"):
+                uids = line.split()[1:]
+                if target in uids:
+                    os.kill(int(entry.name), signal.SIGKILL)
+                break
+    except OSError:
+        continue
+' "$CANDIDATE_DROP_UID" 2>/dev/null || true
+}
+
 cleanup() {
   local rc=$?
+  reap_candidate_uid
   rm -rf "$WORK_DIR"
   if [ "$OWNS_LOCK" -eq 1 ] && [ -d "$LOCK_DIR" ]; then
     local lock_run
@@ -551,7 +581,7 @@ if [ -f "$PATCH_FILE" ]; then
 
   ISOLATION_JSON="${WORK_DIR}/patch-isolation.json"
   ISOLATION_ERR="${WORK_DIR}/patch-isolation.err"
-  if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_patch_guard.py" check-isolation > "$ISOLATION_JSON" 2> "$ISOLATION_ERR"; then
+  if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_patch_guard.py" check-isolation --exclude-dir "$CACHE_DIR" > "$ISOLATION_JSON" 2> "$ISOLATION_ERR"; then
     icode="$(jq -r '.errorCode // empty' "$ISOLATION_ERR" 2>/dev/null || true)"
     [ -n "$icode" ] || icode="unsupported_candidate"
     imsg="$(jq -r '.message // empty' "$ISOLATION_ERR" 2>/dev/null || true)"
@@ -563,10 +593,10 @@ if [ -f "$PATCH_FILE" ]; then
   CANDIDATE_DROP_GID="$(jq -r '.dropGid // ""' "$ISOLATION_JSON")"
   ln -sfn "${NODE_CACHE}/node_modules" "${CANDIDATE_REPO}/node_modules"
   if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
-    # Traverse-only ancestors + explicit private modes keep run files and caches unreadable by candidate UID.
+    # Traverse-only ancestors + explicit private modes keep run files, pinned repo, and caches unreadable by candidate UID.
     chmod 0711 "$BACKTEST_ROOT" "${BACKTEST_ROOT}/runs" "$RUN_DIR" "$WORK_DIR" "$CACHE_DIR"
     chmod 0600 "$RUN_DIR/request.json" "$RUN_DIR/stdout.log" "$RUN_DIR/pid" "$PATCH_FILE" "$GAMMA_CACHE" 2>/dev/null || true
-    chmod 0700 "$TAPE_CACHE_DIR" "$CAPTURE_CACHE_DIR" "$PARITY_CACHE_DIR" "$VENV_DIR" 2>/dev/null || true
+    chmod 0700 "$REPO_DIR" "$TAPE_CACHE_DIR" "$CAPTURE_CACHE_DIR" "$PARITY_CACHE_DIR" "$VENV_DIR" 2>/dev/null || true
     chmod -R a+rX "$CANDIDATE_REPO" "$NODE_CACHE"
     chown -R "${CANDIDATE_DROP_UID}:${CANDIDATE_DROP_GID}" "$CANDIDATE_OUT"
     chmod 0700 "$CANDIDATE_OUT"
@@ -628,15 +658,24 @@ for ((wi=0; wi<TOTAL_WAVES; wi++)); do
     # Keep wave_out in root-owned $WORK_DIR so candidate code cannot replace it with a symlink/FIFO.
     wave_out="${WORK_DIR}/wave-${wave_num}.out"
     rm -f "$wave_out"
+    timeout_prefix=()
+    if command -v timeout >/dev/null 2>&1; then
+      timeout_prefix=(timeout --signal=TERM --kill-after=10 "$CANDIDATE_WAVE_TIMEOUT_S")
+    fi
     if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
       chown -R "${CANDIDATE_DROP_UID}:${CANDIDATE_DROP_GID}" "$CAPTURES_DIR"
       chmod 0700 "$CAPTURES_DIR"
-      if ! (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${replay_cmd[@]}") > "$wave_out"; then
-        fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num}" 1
+      wave_rc=0
+      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${replay_cmd[@]}") > "$wave_out" || wave_rc=$?
+      reap_candidate_uid
+      if [ "$wave_rc" -ne 0 ]; then
+        fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num} (rc=${wave_rc})" 1
       fi
     else
-      if ! (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${replay_cmd[@]}") > "$wave_out"; then
-        fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num}" 1
+      wave_rc=0
+      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${replay_cmd[@]}") > "$wave_out" || wave_rc=$?
+      if [ "$wave_rc" -ne 0 ]; then
+        fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num} (rc=${wave_rc})" 1
       fi
     fi
     cat "$wave_out" >> "$PLANNER_OUT"

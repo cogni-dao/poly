@@ -81,6 +81,12 @@ class TestSandboxPatchGuard(unittest.TestCase):
                 guard.validate_patch_bytes(payload)
             self.assertEqual(ctx.exception.exit_code, guard.EXIT_ALLOWLIST)
 
+        with self.assertRaises(guard.GuardError) as hunk_ctx:
+            guard.validate_patch_bytes(
+                _valid_patch().replace(b"+export const DELTA = 2;\n", b"\\ arbitrary\n+export const DELTA = 2;\n")
+            )
+        self.assertEqual(hunk_ctx.exception.exit_code, guard.EXIT_APPLY)
+
     def test_prepare_materializes_ephemeral_repo_and_keeps_source_clean(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -117,8 +123,10 @@ class TestSandboxPatchGuard(unittest.TestCase):
     def test_check_isolation_fails_closed_when_non_root_reads_secret_environ(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             proc_root = Path(tmp) / "proc"
-            # PID 1 is unreadable/missing, while another PID (42) exposes a secret (like runner/execd).
+            # PID 1 is unreadable/missing, self is clean, while PID 42 exposes a secret (like runner/execd).
             (proc_root / "1").mkdir(parents=True)
+            (proc_root / "self").mkdir(parents=True)
+            (proc_root / "self" / "environ").write_bytes(b"PATH=/usr/bin\x00")
             (proc_root / "42").mkdir(parents=True)
             (proc_root / "42" / "environ").write_bytes(b"PATH=/usr/bin\x00POLY_TAPE_S3_READ_SECRET=s3cr3t\x00")
             with mock.patch.object(os, "geteuid", return_value=1000):
@@ -127,13 +135,59 @@ class TestSandboxPatchGuard(unittest.TestCase):
             self.assertEqual(ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
             self.assertEqual(ctx.exception.error_code, "unsupported_candidate")
 
-            # Clean proc root succeeds in non_root mode.
+            # Clean proc root with readable self/environ succeeds in non_root mode.
             clean_proc = Path(tmp) / "clean_proc"
-            clean_proc.mkdir()
+            (clean_proc / "self").mkdir(parents=True)
+            (clean_proc / "self" / "environ").write_bytes(b"PATH=/usr/bin\x00")
             with mock.patch.object(os, "geteuid", return_value=1000):
                 ok = guard.check_isolation(clean_proc)
             self.assertEqual(ok["mode"], "non_root")
             self.assertEqual(ok["dropPrefix"], [])
+
+            # Missing /proc or unreadable self/environ MUST fail closed with exit 12.
+            with mock.patch.object(os, "geteuid", return_value=1000):
+                with self.assertRaises(guard.GuardError) as miss_ctx:
+                    guard.check_isolation(Path(tmp) / "does-not-exist")
+            self.assertEqual(miss_ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
+            empty_proc = Path(tmp) / "empty_proc"
+            empty_proc.mkdir()
+            with mock.patch.object(os, "geteuid", return_value=1000):
+                with self.assertRaises(guard.GuardError) as self_ctx:
+                    guard.check_isolation(empty_proc)
+            self.assertEqual(self_ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
+
+    def test_check_isolation_root_uses_python_outside_venv_and_probes_pid1_and_ppid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            fake_venv_py = cache_dir / "venv" / "bin" / "python"
+            fake_venv_py.parent.mkdir(parents=True)
+            fake_venv_py.write_text("#!/bin/sh\n")
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                seen_cmds.append(cmd)
+                class _R:
+                    returncode = 0
+                return _R()
+
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(guard.shutil, "which", return_value="/usr/bin/setpriv"),
+                mock.patch.object(guard.sys, "executable", str(fake_venv_py)),
+                mock.patch.object(guard.subprocess, "run", side_effect=fake_run),
+            ):
+                res = guard.check_isolation(Path("/proc"), exclude_dir=cache_dir)
+            self.assertEqual(res["mode"], "drop_uid")
+            self.assertFalse(Path(res["probePython"]).resolve().is_relative_to(cache_dir.resolve()))
+            self.assertEqual(len(seen_cmds), 1)
+            cmd = seen_cmds[0]
+            self.assertIn("setpriv", cmd)
+            self.assertIn("--no-new-privs", cmd)
+            self.assertIn(res["probePython"], cmd)
+            self.assertIn(str(os.getppid()), cmd)
+            # Probe script explicitly inspects PID 1, parent pid, and its own ppid.
+            probe_src = cmd[cmd.index("-c") + 1]
+            self.assertIn("('1', sys.argv[3], str(os.getppid()))", probe_src)
 
 
 if __name__ == "__main__":

@@ -146,6 +146,15 @@ describe("validateCandidatePatch", () => {
 		expect(nulRes.ok).toBe(false);
 		if (!nulRes.ok) expect(nulRes.error).toBe("patch_outside_allowlist");
 
+		const hunkGarbage = validateCandidatePatch(
+			makePatch(VALID_PLAN_PATH).replace(
+				"+export const x = 2;\n",
+				"\\ arbitrary garbage\n+export const x = 2;\n",
+			),
+		);
+		expect(hunkGarbage.ok).toBe(false);
+		if (!hunkGarbage.ok) expect(hunkGarbage.error).toBe("invalid_request");
+
 		const oversized = `${makePatch(VALID_PLAN_PATH)}${" ".repeat(MAX_CANDIDATE_PATCH_BYTES)}`;
 		const sizeRes = validateCandidatePatch(oversized);
 		expect(sizeRes.ok).toBe(false);
