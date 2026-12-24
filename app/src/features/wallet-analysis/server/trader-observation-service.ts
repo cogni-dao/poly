@@ -65,6 +65,7 @@ import type {
 } from "@cogni/poly-market-provider";
 import {
   createPolymarketActivitySource,
+  PolyDataApiRateLimitedError,
   type PolymarketDataApiClient,
   type PolymarketUserPnlClient,
   type PolymarketUserPosition,
@@ -1235,25 +1236,49 @@ async function observeWallet(
     };
   } catch (err) {
     if (deps.signal?.aborted) throw err;
-    deps.logger.error(
-      {
-        event: "poly.trader.observe",
-        phase: "activity_error",
-        trader_wallet_id: deps.wallet.id,
-        wallet: deps.wallet.walletAddress,
-        err: err instanceof Error ? err.message : String(err),
-      },
-      "activity failed after independent inventory observation"
-    );
+    // bug.5330: never log the raw message. A database error carries `Failed query: <sql>` plus its
+    // bound params (wallet id, source), so the fields go through the scrubber: class, SQLSTATE of the
+    // error and of its cause, and a bounded message with the params cut.
+    const dims = safeErrorDimensions(err);
+    if (err instanceof PolyDataApiRateLimitedError) {
+      // The shared Data API cooldown (bug.5284) skipped the call because another caller's 429 is
+      // still cooling down: a deferral that retries next tick, not a failure of this wallet.
+      deps.logger.warn(
+        {
+          event: "poly.trader.observe",
+          phase: "activity_rate_limited",
+          trader_wallet_id: deps.wallet.id,
+          wallet: deps.wallet.walletAddress,
+          retry_after_ms: err.retryAfterMs,
+          ...dims,
+        },
+        "activity skipped: Data API cooldown active; retried next tick"
+      );
+    } else {
+      deps.logger.error(
+        {
+          event: "poly.trader.observe",
+          phase: "activity_error",
+          trader_wallet_id: deps.wallet.id,
+          wallet: deps.wallet.walletAddress,
+          ...dims,
+        },
+        "activity failed after independent inventory observation"
+      );
+    }
     try {
-      await markCursorError(deps.db, deps.wallet.id, err);
+      // The cursor stores the scrubbed text too: the same params would otherwise sit in the row.
+      await markCursorError(
+        deps.db,
+        deps.wallet.id,
+        new Error(dims.err ?? dims.err_class ?? "activity_error")
+      );
     } catch (cursorErr) {
       deps.logger.error(
         {
           event: "poly.trader.observe",
           phase: "activity_cursor_error",
-          err:
-            cursorErr instanceof Error ? cursorErr.message : String(cursorErr),
+          ...safeErrorDimensions(cursorErr),
         },
         "activity error cursor unavailable"
       );

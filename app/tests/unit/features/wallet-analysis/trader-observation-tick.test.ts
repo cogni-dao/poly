@@ -29,7 +29,10 @@ import {
   polyTraderIngestionCursors,
   polyTraderWallets,
 } from "@cogni/poly-db-schema/trader-activity";
-import type { PolymarketDataApiClient } from "@cogni/poly-market-provider/adapters/polymarket";
+import {
+  PolyDataApiRateLimitedError,
+  type PolymarketDataApiClient,
+} from "@cogni/poly-market-provider/adapters/polymarket";
 import { describe, expect, it, vi } from "vitest";
 import {
   OBSERVATION_STATEMENT_TIMEOUT_MS,
@@ -400,6 +403,68 @@ describe("runTraderObservationTick wiring (task.5015)", () => {
       (call) => (call[0] as { phase?: string }).phase === "activity_error"
     );
     expect(walletError?.[0]).toMatchObject({ wallet: WALLET_B });
+  });
+
+  it("scrubs a database error out of the activity_error log: no SQL params, cause code kept (bug.5330)", async () => {
+    const { db } = createFakeDb([walletRow("wallet-b", WALLET_B)]);
+    const logger = makeLogger();
+    const dbError = Object.assign(
+      new Error(
+        'Failed query: select "trader_wallet_id" from "poly_trader_ingestion_cursors" where ("trader_wallet_id" = $1 and "source" = $2)\nparams: SECRET-WALLET-ID,data-api-trades,1'
+      ),
+      { cause: Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" }) }
+    );
+    const client = {
+      listUserTrades: vi.fn(async () => {
+        throw dbError;
+      }),
+      listUserPositions: vi.fn(async () => ({ rows: [], nextCursor: null })),
+    } as unknown as PolymarketDataApiClient;
+
+    await runTraderObservationTick({
+      db,
+      client,
+      listActiveTradingAddresses: async () => [],
+      logger: logger as never,
+      metrics,
+    });
+
+    const line = logger.error.mock.calls.find(
+      (call) => (call[0] as { phase?: string }).phase === "activity_error"
+    )?.[0] as Record<string, unknown>;
+    expect(line).toMatchObject({
+      wallet: WALLET_B,
+      cause_code: "57014",
+      err_class: "Error",
+    });
+    expect(JSON.stringify(logger.error.mock.calls)).not.toContain("SECRET-WALLET-ID");
+    expect(String(line.err)).toContain("Failed query");
+  });
+
+  it("logs a skipped call under the shared Data API cooldown as a warn deferral, not an error (bug.5330)", async () => {
+    const { db } = createFakeDb([walletRow("wallet-b", WALLET_B)]);
+    const logger = makeLogger();
+    const client = {
+      listUserTrades: vi.fn(async () => {
+        throw new PolyDataApiRateLimitedError("/v2/trades", 107);
+      }),
+      listUserPositions: vi.fn(async () => ({ rows: [], nextCursor: null })),
+    } as unknown as PolymarketDataApiClient;
+
+    const result = await runTraderObservationTick({
+      db,
+      client,
+      listActiveTradingAddresses: async () => [],
+      logger: logger as never,
+      metrics,
+    });
+
+    expect(logger.error.mock.calls.filter((call) => (call[0] as { event?: string }).event === "poly.trader.observe")).toEqual([]);
+    const warn = logger.warn.mock.calls.find(
+      (call) => (call[0] as { phase?: string }).phase === "activity_rate_limited"
+    )?.[0];
+    expect(warn).toMatchObject({ wallet: WALLET_B, retry_after_ms: 107 });
+    expect(result.errors).toBe(1); // the wallet's activity still counts as not observed this tick
   });
 
   it("bounds the pre-loop DB stages with a statement_timeout, since no signal can interrupt them (bug.5297)", async () => {
