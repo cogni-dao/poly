@@ -21,9 +21,11 @@ import { createTwinSourceService } from "@/bootstrap/twin/twin-source-service";
 import { MARKET_MAKER_REFERENCE_CONFIG } from "@/features/algorithms/market-maker/presets";
 import {
 	foldTwinSkew,
+	makerFollowedPolicyHash,
 	makerPolicyHash,
 	planTwinFollow,
 	resolveMakerVersion,
+	sourceSideOf,
 	TWIN_ROW_REFRESH_MS,
 	type TwinStateRow,
 	twinStateOf,
@@ -127,20 +129,55 @@ describe("twinStateOf", () => {
 		const v = running(MARKET_MAKER_REFERENCE_CONFIG);
 		expect(v.state).toBe("known");
 		const state = twinStateOf({
-			source: { version: v, policyHash: makerPolicyHash(REV22) },
-			twin: { version: v, policyHash: makerPolicyHash(REV19) },
+			source: {
+				version: v,
+				followedPolicyHash: makerFollowedPolicyHash(REV22),
+			},
+			twin: {
+				version: v,
+				followedPolicyHash: makerFollowedPolicyHash(REV19),
+			},
 		});
 		expect(state).toEqual({ state: "skew", reason: "policy" });
 	});
 
-	it("reads match only when key and policy hash are equal", () => {
+	it("reads match only when key and followed policy hash are equal", () => {
 		const v = running(MARKET_MAKER_REFERENCE_CONFIG);
 		expect(
 			twinStateOf({
-				source: { version: v, policyHash: makerPolicyHash(REV22) },
-				twin: { version: v, policyHash: makerPolicyHash(REV22) },
+				source: {
+					version: v,
+					followedPolicyHash: makerFollowedPolicyHash(REV22),
+				},
+				twin: {
+					version: v,
+					followedPolicyHash: makerFollowedPolicyHash(REV22),
+				},
 			}),
 		).toEqual({ state: "match", reason: null });
+	});
+
+	it("fails closed as unknown when either side lacks a followed policy hash", () => {
+		const v = running(MARKET_MAKER_REFERENCE_CONFIG);
+		const hash = makerFollowedPolicyHash(REV22);
+		expect(
+			twinStateOf({
+				source: { version: v, followedPolicyHash: null },
+				twin: { version: v, followedPolicyHash: hash },
+			}),
+		).toEqual({ state: "unknown", reason: "source_unknown" });
+		expect(
+			twinStateOf({
+				source: { version: v, followedPolicyHash: hash },
+				twin: { version: v, followedPolicyHash: null },
+			}),
+		).toEqual({ state: "unknown", reason: "twin_unknown" });
+		expect(
+			twinStateOf({
+				source: { version: v, followedPolicyHash: null },
+				twin: { version: v, followedPolicyHash: null },
+			}),
+		).toEqual({ state: "unknown", reason: "source_unknown" });
 	});
 
 	it("names a planner difference first", () => {
@@ -148,10 +185,78 @@ describe("twinStateOf", () => {
 		const t = running(MARKET_MAKER_REFERENCE_CONFIG, "f".repeat(40));
 		expect(
 			twinStateOf({
-				source: { version: s, policyHash: makerPolicyHash(REV22) },
-				twin: { version: t, policyHash: makerPolicyHash(REV22) },
+				source: {
+					version: s,
+					followedPolicyHash: makerFollowedPolicyHash(REV22),
+				},
+				twin: {
+					version: t,
+					followedPolicyHash: makerFollowedPolicyHash(REV22),
+				},
 			}),
 		).toEqual({ state: "skew", reason: "planner" });
+	});
+
+	it("reads a risk-only difference via sourceSideOf as match while keeping full policy_hash distinct (bug.5339)", () => {
+		const v = running(MARKET_MAKER_REFERENCE_CONFIG);
+		expect(v.state).toBe("known");
+		if (v.state !== "known") return;
+		const twinRiskPolicy = policy(4, {
+			nightLossStopUsd: 40,
+			lossBudgetUsd: 50,
+			maxOpenCostUsd: 1200,
+		});
+		const stamp = {
+			control: { revision: 22, desired_enabled: true, policy: REV22 },
+			policy_hash: makerPolicyHash(REV22),
+			version: { key: v.key, state: "known" as const, reason: null },
+			settled: null,
+			settled_reason: "not_requested",
+		};
+		expect(makerPolicyHash(REV22)).not.toBe(makerPolicyHash(twinRiskPolicy));
+		expect(
+			twinStateOf({
+				source: sourceSideOf(stamp),
+				twin: {
+					version: v,
+					followedPolicyHash: makerFollowedPolicyHash(twinRiskPolicy),
+				},
+			}),
+		).toEqual({ state: "match", reason: null });
+	});
+
+	it("treats a stamp missing followed policy fields as unknown, never match", () => {
+		const v = running(MARKET_MAKER_REFERENCE_CONFIG);
+		expect(v.state).toBe("known");
+		if (v.state !== "known") return;
+		const partialStamp = {
+			control: {
+				revision: 22,
+				desired_enabled: true,
+				policy: { risk: { maxOpenCostUsd: 800 } },
+			},
+			policy_hash: makerPolicyHash({ risk: { maxOpenCostUsd: 800 } }),
+			version: { key: v.key, state: "known" as const, reason: null },
+			settled: null,
+			settled_reason: "not_requested",
+		};
+		const side = sourceSideOf(partialStamp);
+		expect(side.followedPolicyHash).toBeNull();
+		expect(
+			twinStateOf({
+				source: side,
+				twin: {
+					version: v,
+					followedPolicyHash: makerFollowedPolicyHash(REV22),
+				},
+			}),
+		).toEqual({ state: "unknown", reason: "source_unknown" });
+		expect(
+			twinStateOf({
+				source: side,
+				twin: { version: v, followedPolicyHash: null },
+			}),
+		).toEqual({ state: "unknown", reason: "source_unknown" });
 	});
 
 	it("keeps an unconfirmed runtime unknown, never a match", () => {
@@ -359,19 +464,34 @@ describe("planTwinFollow", () => {
 			expect(plan.kind === "apply" && plan.policy).toEqual(REV22);
 		});
 
-		it("still reads a risk-only difference as skew (policy) in the journal", () => {
+		it("reads a risk-only difference as match in the journal (bug.5339)", () => {
 			expect(
 				twinStateOf({
 					source: {
 						version: running(MARKET_MAKER_REFERENCE_CONFIG),
-						policyHash: makerPolicyHash(REV22),
+						followedPolicyHash: makerFollowedPolicyHash(REV22),
 					},
 					twin: {
 						version: running(MARKET_MAKER_REFERENCE_CONFIG),
-						policyHash: makerPolicyHash(REV22_TWIN_RISK),
+						followedPolicyHash: makerFollowedPolicyHash(REV22_TWIN_RISK),
 					},
 				}),
-			).toEqual({ state: "skew", reason: "policy" });
+			).toEqual({ state: "match", reason: null });
+		});
+
+		it("refuses a partial source policy missing followed fields as source_policy_unavailable", () => {
+			expect(
+				planTwinFollow({
+					source: { revision: 22, effectiveConfig: { risk: TWIN_RISK } },
+					twin: {
+						revision: 9,
+						desiredEnabled: true,
+						effectiveConfig: REV22_TWIN_RISK,
+					},
+					lastTwinCommand: null,
+					lastSourceRevision: 22,
+				}),
+			).toEqual({ kind: "none", reason: "source_policy_unavailable" });
 		});
 	});
 

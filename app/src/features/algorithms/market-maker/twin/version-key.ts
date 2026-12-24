@@ -14,9 +14,10 @@
  *     rewrites `marketCapUsd` from live open cost before the quote job hashes it (bug.5187).
  *   - POLICY_HASH_IS_THE_WHOLE_POLICY: `policy_hash` hashes `market`, `config`, `maxMarkets` and
  *     `risk`, so two revisions with one `config_hash` but different slots or risk differ.
- *   - FOLLOWED_POLICY: the follower compares `market`, `config` and `maxMarkets` only
- *     (`makerFollowedPolicyHash`); `risk` is the assignment guard's and stays its owner's, so the
- *     twin keeps its own. The journal and the public stamp still hash the whole policy.
+ *   - FOLLOWED_POLICY: the follower and `twinStateOf` compare `market`, `config` and `maxMarkets`
+ *     only (`makerFollowedPolicyHash`); `risk` is the assignment guard's and stays its owner's, so
+ *     the twin keeps its own without skew (bug.5244, bug.5339). The journal columns and the public
+ *     stamp still store the whole `policy_hash` for audit.
  *   - DIGEST_FROM_THE_RUNTIME: `planner_digest` is what the leader that runs the account wrote on
  *     its observation row. It is never inferred from a build SHA.
  *   - UNKNOWN_IS_NOT_A_MATCH: a key is `known` only while the runtime confirms the control
@@ -89,11 +90,25 @@ export function followedPolicyOf(
 	};
 }
 
-/** Canonical hash of the followed part of a control policy; null when there is none. */
+/**
+ * Canonical hash of the followed part of a control policy (`market`, `config`, `maxMarkets`);
+ * null when the policy or any followed field is missing.
+ */
 export function makerFollowedPolicyHash(
 	policy: Readonly<Record<string, unknown>> | null,
 ): Sha256Text | null {
-	return policy ? hashCanonical(followedPolicyOf(policy)) : null;
+	if (!policy) return null;
+	if (
+		policy.market === undefined ||
+		policy.market === null ||
+		policy.config === undefined ||
+		policy.config === null ||
+		policy.maxMarkets === undefined ||
+		policy.maxMarkets === null
+	) {
+		return null;
+	}
+	return hashCanonical(followedPolicyOf(policy));
 }
 
 /** One stable text form, so two keys compare by string equality. */

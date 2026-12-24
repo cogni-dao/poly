@@ -118,12 +118,17 @@ export function planTwinFollow(input: {
 		return { kind: "none", reason: "source_revision_backwards" };
 	if (!twin) return { kind: "none", reason: "twin_control_missing" };
 
-	const policy = configurePolicyOf(source.effectiveConfig, twin.effectiveConfig);
+	const sourceFollowedHash = makerFollowedPolicyHash(source.effectiveConfig);
+	if (!sourceFollowedHash)
+		return { kind: "none", reason: "source_policy_unavailable" };
+	const policy = configurePolicyOf(
+		source.effectiveConfig,
+		twin.effectiveConfig,
+	);
 	const resume = startedByFollower(input.lastTwinCommand);
 	const r = twin.revision;
 	const same =
-		makerFollowedPolicyHash(twin.effectiveConfig) ===
-		makerFollowedPolicyHash(source.effectiveConfig);
+		makerFollowedPolicyHash(twin.effectiveConfig) === sourceFollowedHash;
 
 	if (same) {
 		if (twin.desiredEnabled === false && !resume)
@@ -193,12 +198,14 @@ export function planTwinFollow(input: {
 
 export interface TwinSideVersion {
 	readonly version: MakerVersionState;
-	readonly policyHash: Sha256Text | null;
+	/** Hash of the followed policy (`market`, `config`, `maxMarkets`); null when unavailable. */
+	readonly followedPolicyHash: Sha256Text | null;
 }
 
 /**
- * The journal state of one tick. Match needs the same version key and the same policy hash;
- * every other reading names the first part that differs.
+ * The journal state of one tick. Match needs the same version key and the same followed policy
+ * hash (`market`, `config`, `maxMarkets` — never assignment-guard `risk`); missing followed
+ * hashes fail closed as `unknown`. Every other reading names the first part that differs.
  */
 export function twinStateOf(input: {
 	readonly source: TwinSideVersion | null;
@@ -219,7 +226,11 @@ export function twinStateOf(input: {
 		return { state: "skew", reason: "planner" };
 	if (s.algorithm_id !== t.algorithm_id || s.config_hash !== t.config_hash)
 		return { state: "skew", reason: "config" };
-	if (!source.policyHash || source.policyHash !== twin.policyHash)
+	if (!source.followedPolicyHash)
+		return { state: "unknown", reason: "source_unknown" };
+	if (!twin.followedPolicyHash)
+		return { state: "unknown", reason: "twin_unknown" };
+	if (source.followedPolicyHash !== twin.followedPolicyHash)
 		return { state: "skew", reason: "policy" };
 	return { state: "match", reason: null };
 }

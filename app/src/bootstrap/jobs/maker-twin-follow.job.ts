@@ -85,14 +85,12 @@ export async function runTwinFollowTick(deps: TwinFollowDeps): Promise<void> {
 
 	const [stamp, twinRead, lastSourceRevision] = await Promise.all([
 		deps.fetchStamp(),
-		deps
-			.readTwin(twinId)
-			.catch(
-				(): MakerSideResult => ({
-					status: "failed",
-					reason: "twin_read_threw",
-				}),
-			),
+		deps.readTwin(twinId).catch(
+			(): MakerSideResult => ({
+				status: "failed",
+				reason: "twin_read_threw",
+			}),
+		),
 		deps.journal.lastSourceRevision(key).catch(() => null),
 	]);
 	let lastCommand: TwinLastCommand | null = null;
@@ -110,13 +108,14 @@ export async function runTwinFollowTick(deps: TwinFollowDeps): Promise<void> {
 	const source = stamp.status === "ok" && !backwards ? stamp.stamp : null;
 	const twin = twinRead.status === "ok" ? twinRead.side : null;
 
-	// The journal records the state read at tick start; the next tick sees any write.
+	// The journal state compares the followed policy hash (`market`, `config`, `maxMarkets`),
+	// while the journal columns retain the full `policy_hash` for audit (bug.5339).
 	const state = twinStateOf({
 		source: source ? sourceSideOf(source) : null,
 		twin: twin
 			? {
 					version: resolveMakerVersion(twin.facts),
-					policyHash: twin.policyHash,
+					followedPolicyHash: twin.followedPolicyHash,
 				}
 			: null,
 	});
