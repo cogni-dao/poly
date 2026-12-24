@@ -69,8 +69,8 @@
 		"yaml": "^2.8.3"
 	},
 	"dependencies": {
-		"@cogni-dao/knowledge-store": "https://github.com/cogni-dao/node-template/releases/download/knowledge-store-v0.34.0/cogni-dao-knowledge-store-0.34.0.tgz",
+		"@cogni-dao/knowledge-store": "https://github.com/cogni-dao/node-template/releases/download/knowledge-store-v0.36.0/cogni-dao-knowledge-store-0.36.0.tgz",
 		"@cogni/ai-tools": "workspace:*",
-		"@cogni-dao/work-items": "https://github.com/cogni-dao/node-template/releases/download/work-items-v0.34.0/cogni-dao-work-items-0.34.0.tgz"
+		"@cogni-dao/work-items": "https://github.com/cogni-dao/node-template/releases/download/work-items-v0.36.0/cogni-dao-work-items-0.36.0.tgz"
 	}
 }
