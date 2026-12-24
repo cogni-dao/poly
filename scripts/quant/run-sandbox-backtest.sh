@@ -139,9 +139,9 @@ COMMIT_SHA="$(jq -r '.commitSha // empty' "$REQUEST_FILE")"
 ENV_PREFIX="$(jq -r '.envPrefix // "preview/"' "$REQUEST_FILE")"
 BOOT_ID="$(jq -r '.bootId // ""' "$REQUEST_FILE")"
 SINCE_HOURS="$(jq -r '.sinceHours // 24' "$REQUEST_FILE")"
-MAX_ROOTS="$(jq -r '.maxRoots // 10' "$REQUEST_FILE")"
-CONFIG="$(jq -r '.config // "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96"' "$REQUEST_FILE")"
-VERSUS="$(jq -r 'if has("versus") then (.versus // "") else "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=2,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched" end' "$REQUEST_FILE")"
+MAX_ROOTS="$(jq -r '.maxRoots // 200' "$REQUEST_FILE")"
+CONFIG="$(jq -r '.config // "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96"' "$REQUEST_FILE")"
+VERSUS="$(jq -r 'if has("versus") then (.versus // "") else "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched" end' "$REQUEST_FILE")"
 HEAP_MB="$(jq -r '.heapMb // 2048' "$REQUEST_FILE")"
 WAVE_MB="$(jq -r '.waveMb // 768' "$REQUEST_FILE")"
 SKIP_PARITY="$(jq -r '.skipParity // false' "$REQUEST_FILE")"
@@ -152,7 +152,7 @@ SKIP_PARITY="$(jq -r '.skipParity // false' "$REQUEST_FILE")"
 [[ "$ENV_PREFIX" =~ ^[A-Za-z0-9._-]+/$ ]] && [[ "$ENV_PREFIX" != *..* ]] || fail_with "invalid_request" "envPrefix must match ^[A-Za-z0-9._-]+/$ without '..'" 1
 [[ "$BOOT_ID" =~ ^[A-Za-z0-9._-]*$ ]] && [[ "$BOOT_ID" != *..* ]] || fail_with "invalid_request" "bootId has invalid characters" 1
 [[ "$SINCE_HOURS" =~ ^[0-9]+$ ]] && [ "$SINCE_HOURS" -ge 0 ] && [ "$SINCE_HOURS" -le 720 ] || fail_with "invalid_request" "sinceHours must be 0..720" 1
-[[ "$MAX_ROOTS" =~ ^[0-9]+$ ]] && [ "$MAX_ROOTS" -ge 1 ] && [ "$MAX_ROOTS" -le 10 ] || fail_with "invalid_request" "maxRoots must be 1..10" 1
+[[ "$MAX_ROOTS" =~ ^[0-9]+$ ]] && [ "$MAX_ROOTS" -ge 1 ] && [ "$MAX_ROOTS" -le 200 ] || fail_with "invalid_request" "maxRoots must be 1..200" 1
 [[ "$CONFIG;$VERSUS" =~ ^[A-Za-z0-9.,=_\;-]+$ ]] || fail_with "invalid_request" "config/versus contain disallowed characters" 1
 [[ "$HEAP_MB" =~ ^[0-9]+$ ]] && [ "$HEAP_MB" -ge 512 ] && [ "$HEAP_MB" -le 2560 ] || fail_with "invalid_request" "heapMb must be 512..2560" 1
 [[ "$WAVE_MB" =~ ^[0-9]+$ ]] && [ "$WAVE_MB" -ge 64 ] && [ "$WAVE_MB" -le 1024 ] || fail_with "invalid_request" "waveMb must be 64..1024" 1

@@ -77,6 +77,67 @@ class TestSandboxTapeSync(unittest.TestCase):
         sel_boot = sync.select_roots(objs, env_prefix="preview/", boot_id="new1", since_hours=24, max_roots=10, now=now)
         self.assertEqual([r["root"] for r in sel_boot["selectedRoots"]], ["preview/new1"])
 
+    def test_select_roots_byte_budget_prevents_count_starvation(self) -> None:
+        now = dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc)
+        mib = 1024 * 1024
+        objs = []
+        # 15 newest tiny 1 MiB deploy roots
+        for i in range(15):
+            ts = (now - dt.timedelta(minutes=i)).isoformat().replace("+00:00", "Z")
+            objs.append({"Key": f"preview/tiny-{i:02d}/data/a.parquet", "Size": 1 * mib, "LastModified": ts})
+        # 2 large older-in-window roots (1 GiB and 600 MiB) — previously starved by [:10]
+        objs.append({
+            "Key": "preview/719b0c7712ee/data/big.parquet",
+            "Size": 1024 * mib,
+            "LastModified": (now - dt.timedelta(hours=3)).isoformat().replace("+00:00", "Z"),
+        })
+        objs.append({
+            "Key": "preview/cd7425ab858c/data/med.parquet",
+            "Size": 600 * mib,
+            "LastModified": (now - dt.timedelta(hours=5)).isoformat().replace("+00:00", "Z"),
+        })
+        # One oversized 2 GiB root that overflows remaining budget (skipped), plus a small 10 MiB root that still fits
+        objs.append({
+            "Key": "preview/too-big/data/huge.parquet",
+            "Size": 2048 * mib,
+            "LastModified": (now - dt.timedelta(hours=6)).isoformat().replace("+00:00", "Z"),
+        })
+        objs.append({
+            "Key": "preview/small-fits/data/s.parquet",
+            "Size": 10 * mib,
+            "LastModified": (now - dt.timedelta(hours=7)).isoformat().replace("+00:00", "Z"),
+        })
+        sel = sync.select_roots(objs, env_prefix="preview/", boot_id="", since_hours=24, max_roots=200, max_tape_mb=3072, now=now)
+        selected_names = [r["root"] for r in sel["selectedRoots"]]
+        self.assertEqual(len(selected_names), 18)
+        self.assertIn("preview/719b0c7712ee", selected_names)
+        self.assertIn("preview/cd7425ab858c", selected_names)
+        self.assertIn("preview/small-fits", selected_names)
+        self.assertNotIn("preview/too-big", selected_names)
+        self.assertEqual(sel["skippedOverBudgetRoots"], 1)
+        self.assertEqual(sel["selectedBytes"], (15 + 1024 + 600 + 10) * mib)
+
+    def test_select_roots_oversized_single_root_fails_closed(self) -> None:
+        now = dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc)
+        mib = 1024 * 1024
+        objs = [{"Key": "preview/giant/data/a.parquet", "Size": 4096 * mib, "LastModified": now.isoformat().replace("+00:00", "Z")}]
+        with self.assertRaises(sync.TapeSyncError) as ctx:
+            sync.select_roots(objs, env_prefix="preview/", boot_id="", since_hours=24, max_roots=200, max_tape_mb=3072, now=now)
+        self.assertEqual(ctx.exception.code, "tape_budget_exceeded")
+
+        # Explicit boot_id still returns the root from select_roots so sync_selected_roots fails closed with tape_budget_exceeded
+        sel = sync.select_roots(objs, env_prefix="preview/", boot_id="giant", since_hours=24, max_roots=200, max_tape_mb=3072, now=now)
+        self.assertEqual([r["root"] for r in sel["selectedRoots"]], ["preview/giant"])
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(sync.TapeSyncError) as sync_err:
+                sync.sync_selected_roots(FakeS3Client([]), "b", sel, Path(tmp), max_tape_mb=3072, min_free_mb=0)
+            self.assertEqual(sync_err.exception.code, "tape_budget_exceeded")
+
+        with self.assertRaises(sync.TapeSyncError):
+            sync.validate_selectors("preview/", "", 24, 201, 3072)
+        with self.assertRaises(sync.TapeSyncError):
+            sync.validate_selectors("preview/", "", 24, 200, 0)
+
     def test_safe_object_relpath_blocks_traversal(self) -> None:
         with self.assertRaises(sync.TapeSyncError) as ctx:
             sync.safe_object_relpath("preview/b1/../escape.parquet", "preview/b1")

@@ -48,8 +48,15 @@ describe("BacktestStartInputSchema", () => {
 	it("accepts defaults and rejects shell injection / unknown keys", () => {
 		const parsed = BacktestStartInputSchema.parse({});
 		expect(parsed.envPrefix).toBe("preview/");
+		expect(parsed.maxRoots).toBe(200);
+		expect(parsed.config).toContain("maxUnhedgedCostUsd=20");
+		expect(parsed.versus).toContain("maxUnhedgedCostUsd=20");
 		expect(parsed.waveMb).toBe(768);
 		expect(parsed.heapMb).toBe(2048);
+
+		expect(BacktestStartInputSchema.safeParse({ maxRoots: 201 }).success).toBe(
+			false,
+		);
 
 		expect(
 			BacktestStartInputSchema.safeParse({ envPrefix: "preview/;rm -rf /" })
