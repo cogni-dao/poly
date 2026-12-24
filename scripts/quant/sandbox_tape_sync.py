@@ -610,7 +610,8 @@ def run_cli(
         cfg = validate_tape_env(env if env is not None else os.environ)
         validate_selectors(args.env_prefix, args.boot_id, args.since_hours, args.max_roots, args.max_tape_mb)
         client = client_factory(cfg)
-        objs = list_all_objects(client, cfg["POLY_TAPE_S3_BUCKET"], args.env_prefix)
+        list_prefix = f"{args.env_prefix}{args.boot_id}/" if args.boot_id else args.env_prefix
+        objs = list_all_objects(client, cfg["POLY_TAPE_S3_BUCKET"], list_prefix)
         selection = select_roots(
             objs,
             env_prefix=args.env_prefix,

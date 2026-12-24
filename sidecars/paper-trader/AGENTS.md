@@ -94,7 +94,7 @@ Market identity: `market_id` `prediction-market:polymarket:<conditionId>` (or `a
 - **Never breaks serving:** every recorder hook is exception-safe (first error logged, all counted as `hook_errors` in `/recorder-v1`); a store or s3fs init error turns the recorder off with a reason instead of aborting boot; the final flush runs even if the feed stop raises.
 - **No NautilusTrader call off the loop thread.** `write_data` in a worker hung forever beside a live `TradingNode`. The loop thread builds each Arrow table (slices of 10,000 rows, yielding between slices: 22 ms for the 11,365-event NFL tape); the upload pool (4 threads) does only pyarrow encode and fsspec upload.
 
-## Replay (task.1791071223 slice 2; CI job `replay-tape` in `.github/workflows/poly-backtest.yml`)
+## Replay (task.1791071223 slice 2; hosted runner `scripts/quant/run-sandbox-backtest.sh` via `/api/v1/poly/backtest`)
 
 - `python replay_tape.py <root-or-parent>... --json r.json --md r.md` (roots: path, `file://`, `s3://` with JSON options in the env var named by `--storage-options-env`, never argv). Each applied command runs through the same `Venue` with `queue_position=True` at its recorded `applied_ns` (else `received_ns`), ordered by `seq`; each order is compared with `paper_fills` on qty, average price, fee and rebate.
 - `CatalogFeed` queries one catalog file at a time (NT will not merge files of different `price_precision`), plays instrument updates, deltas, trades and markers in time order, makes `book_ready` true only after a `raw_book` marker, and ends every open order at a boot change (fresh `Venue`). Boots overlap by shadow state: only the active boot reaches the `Venue`.
