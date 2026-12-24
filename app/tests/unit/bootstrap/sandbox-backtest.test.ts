@@ -158,6 +158,76 @@ describe("createSandboxBacktestCapability", () => {
 		if (res.ok) {
 			expect(res.data.runId).toBe(RUN_ID);
 			expect(res.data.status).toBe("running");
+			expect(res.data.patchSha256).toBeNull();
+		}
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+	});
+
+	it("transports valid candidatePatch only in BT_PATCH_B64, never in request.json or logs, and rejects disallowed paths", async () => {
+		const validPatch = [
+			"diff --git a/app/src/features/algorithms/market-maker/planner/plan.ts b/app/src/features/algorithms/market-maker/planner/plan.ts",
+			"--- a/app/src/features/algorithms/market-maker/planner/plan.ts",
+			"+++ b/app/src/features/algorithms/market-maker/planner/plan.ts",
+			"@@ -1,1 +1,1 @@",
+			"-export const a = 1;",
+			"+export const a = 2;",
+			"",
+		].join("\n");
+		const logger = { info: vi.fn(), warn: vi.fn() };
+		const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body)) as {
+				envs: Record<string, string>;
+				command: string;
+			};
+			const reqJson = JSON.parse(
+				Buffer.from(body.envs.BT_REQUEST_B64 ?? "", "base64").toString("utf8"),
+			) as Record<string, unknown>;
+			expect(reqJson.candidatePatch).toBeUndefined();
+			expect(typeof reqJson.patchSha256).toBe("string");
+			expect(reqJson.patchedFiles).toEqual([
+				"app/src/features/algorithms/market-maker/planner/plan.ts",
+			]);
+			expect(
+				Buffer.from(body.envs.BT_PATCH_B64 ?? "", "base64").toString("utf8"),
+			).toBe(validPatch);
+			expect(body.command).toContain("unset BT_PATCH_B64");
+			return sseResponse(
+				`${BACKTEST_LAUNCH_SENTINEL}${JSON.stringify({
+					outcome: "started",
+					runId: RUN_ID,
+					pid: 4242,
+					startedAt: "2026-12-24T00:00:00Z",
+				})}`,
+			);
+		});
+
+		const cap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+			newRunId: () => RUN_ID,
+			logger: logger as never,
+		});
+		if (!cap) throw new Error("expected capability");
+		const res = await cap.startRun(
+			BacktestStartInputSchema.parse({ candidatePatch: validPatch }),
+		);
+		expect(res.ok).toBe(true);
+		if (res.ok) {
+			expect(res.data.patchSha256).toMatch(/^[0-9a-f]{64}$/);
+		}
+		expect(JSON.stringify(logger.info.mock.calls)).not.toContain(
+			"export const a = 2",
+		);
+
+		const badRes = await cap.startRun(
+			BacktestStartInputSchema.parse({
+				candidatePatch:
+					"diff --git a/scripts/quant/planner-replay.ts b/scripts/quant/planner-replay.ts\n--- a/scripts/quant/planner-replay.ts\n+++ b/scripts/quant/planner-replay.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+			}),
+		);
+		expect(badRes.ok).toBe(false);
+		if (!badRes.ok) {
+			expect(badRes.status).toBe(400);
+			expect(badRes.error).toBe("patch_outside_allowlist");
 		}
 		expect(fetchImpl).toHaveBeenCalledTimes(1);
 	});

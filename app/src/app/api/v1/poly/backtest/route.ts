@@ -24,6 +24,7 @@ import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
 	BacktestStartInputSchema,
 	BacktestStartResponseSchema,
+	validateCandidatePatch,
 } from "@/features/backtest/contract";
 import { serverEnv } from "@/shared/env/server-env";
 
@@ -72,6 +73,16 @@ export const POST = wrapRouteHandlerWithLogging(
 				{ error: "invalid_input", issues: parsed.error.issues },
 				{ status: 400, headers: { "cache-control": "no-store" } },
 			);
+		}
+
+		if (parsed.data.candidatePatch !== undefined) {
+			const patchCheck = validateCandidatePatch(parsed.data.candidatePatch);
+			if (!patchCheck.ok) {
+				return NextResponse.json(
+					{ error: patchCheck.error, message: patchCheck.message },
+					{ status: 400, headers: { "cache-control": "no-store" } },
+				);
+			}
 		}
 
 		const capability = getBacktestCapability();

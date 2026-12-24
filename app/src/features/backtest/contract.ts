@@ -14,7 +14,29 @@
  * @public
  */
 
+import { createHash } from "node:crypto";
 import { z } from "zod";
+
+export const MAX_CANDIDATE_PATCH_BYTES = 65_536;
+export const CANDIDATE_PATCH_PREFIX = "app/src/features/algorithms/market-maker/";
+const CANDIDATE_PATCH_PATH_RE =
+	/^app\/src\/features\/algorithms\/market-maker\/[A-Za-z0-9._/-]+$/;
+const DIFF_GIT_RE = /^diff --git a\/(\S+) b\/(\S+)$/;
+const HUNK_HEADER_RE = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/;
+const MODE_LINE_RE =
+	/^(?:old mode|new mode|new file mode|deleted file mode)\s+([0-9]+)$/;
+const INDEX_LINE_RE =
+	/^index [0-9a-f]+\.\.[0-9a-f]+(?: (100644|100755))?$/;
+const SIMILARITY_LINE_RE = /^(?:similarity|dissimilarity) index [0-9]+%$/;
+const ALLOWED_MODES = new Set(["100644", "100755"]);
+
+function hasControlChar(value: string): boolean {
+	for (let i = 0; i < value.length; i++) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) return true;
+	}
+	return false;
+}
 
 export const DEFAULT_BACKTEST_CONFIG =
 	"R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96";
@@ -78,6 +100,7 @@ export const BacktestStartInputSchema = z
 		waveMb: z.number().int().min(64).max(1024).default(768),
 		skipParity: z.boolean().default(false),
 		forceParity: z.boolean().default(false),
+		candidatePatch: z.string().min(1).max(MAX_CANDIDATE_PATCH_BYTES).optional(),
 		commitSha: z
 			.string()
 			.regex(COMMIT_SHA_RE, "commitSha must be a 40-char lowercase hex SHA")
@@ -108,6 +131,9 @@ export const BacktestErrorCodeSchema = z.enum([
 	"convert_failed",
 	"wave_stalled",
 	"replay_failed",
+	"patch_outside_allowlist",
+	"patch_apply_failed",
+	"unsupported_candidate",
 	"unexpected_exit",
 ]);
 
@@ -121,6 +147,7 @@ export const BacktestStartResponseSchema = z.object({
 	envPrefix: z.string(),
 	sinceHours: z.number().int(),
 	commitSha: z.string().nullable(),
+	patchSha256: z.string().nullable().optional(),
 });
 
 export type BacktestStartResponse = z.infer<typeof BacktestStartResponseSchema>;
@@ -167,6 +194,8 @@ export const BacktestSummarySchema = z.object({
 	captureCacheHits: z.number().int().nonnegative().optional(),
 	captureCacheMisses: z.number().int().nonnegative().optional(),
 	captureCacheBytes: z.number().int().nonnegative().optional(),
+	patchSha256: z.string().nullable().optional(),
+	patchedFiles: z.array(z.string()).optional(),
 	parity: z
 		.object({
 			orders: z.number().nullable(),
@@ -292,5 +321,363 @@ export const StatusFrameSchema = z.discriminatedUnion("outcome", [
 		logTail: z.string(),
 	}),
 ]);
+
+export type CandidatePatchValidationResult =
+	| {
+			readonly ok: true;
+			readonly files: string[];
+			readonly sha256: string;
+	  }
+	| {
+			readonly ok: false;
+			readonly error: "patch_outside_allowlist" | "invalid_request";
+			readonly message: string;
+	  };
+
+function isAllowedCandidatePath(filePath: string): boolean {
+	if (
+		!filePath ||
+		filePath.startsWith("/") ||
+		filePath.includes("~") ||
+		filePath.includes("\\") ||
+		filePath.includes("..") ||
+		filePath.includes("//") ||
+		hasControlChar(filePath)
+	) {
+		return false;
+	}
+	const segments = filePath.split("/");
+	if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
+		return false;
+	}
+	return CANDIDATE_PATCH_PATH_RE.test(filePath);
+}
+
+/**
+ * Pure allowlist validator for candidate unified diffs (`poly-rsi-mvp` M2a).
+ * Mirrors `scripts/quant/sandbox_patch_guard.py` identically.
+ */
+export function validateCandidatePatch(
+	patch: string,
+): CandidatePatchValidationResult {
+	const byteLength = Buffer.byteLength(patch, "utf8");
+	if (byteLength === 0 || patch.trim().length === 0) {
+		return {
+			ok: false,
+			error: "invalid_request",
+			message: "candidatePatch must not be empty",
+		};
+	}
+	if (byteLength > MAX_CANDIDATE_PATCH_BYTES) {
+		return {
+			ok: false,
+			error: "patch_outside_allowlist",
+			message: `candidatePatch exceeds ${MAX_CANDIDATE_PATCH_BYTES} bytes`,
+		};
+	}
+	if (patch.includes("\0")) {
+		return {
+			ok: false,
+			error: "patch_outside_allowlist",
+			message: "candidatePatch must not contain NUL bytes",
+		};
+	}
+
+	const normalized = patch.replace(/\r\n/g, "\n");
+	if (normalized.includes("\r")) {
+		return {
+			ok: false,
+			error: "patch_outside_allowlist",
+			message: "candidatePatch must not contain bare carriage returns",
+		};
+	}
+	const lines = normalized.split("\n");
+	if (lines.length > 0 && lines[lines.length - 1] === "") {
+		lines.pop();
+	}
+
+	const touched = new Set<string>();
+	let blockCount = 0;
+	let inBlock = false;
+	let blockA = "";
+	let blockB = "";
+	let blockHasChange = false;
+	let blockOldPath: string | null = null;
+	let blockNewPath: string | null = null;
+	let oldRem = 0;
+	let newRem = 0;
+
+	const finalizeBlock = (): CandidatePatchValidationResult | null => {
+		if (!inBlock) return null;
+		if (oldRem !== 0 || newRem !== 0) {
+			return {
+				ok: false,
+				error: "invalid_request",
+				message: "candidatePatch has an incomplete hunk",
+			};
+		}
+		if (blockOldPath === "/dev/null" && blockNewPath === "/dev/null") {
+			return {
+				ok: false,
+				error: "patch_outside_allowlist",
+				message: "candidatePatch header maps /dev/null to /dev/null",
+			};
+		}
+		if (!blockHasChange) {
+			return {
+				ok: false,
+				error: "invalid_request",
+				message: "candidatePatch block contains no hunks or file operations",
+			};
+		}
+		return null;
+	};
+
+	const parseHeaderPath = (
+		raw: string,
+		prefix: "a/" | "b/",
+		label: string,
+	): { ok: true; path: string } | { ok: false; message: string } => {
+		if (raw === "/dev/null") return { ok: true, path: "/dev/null" };
+		if (!raw.startsWith(prefix)) {
+			return {
+				ok: false,
+				message: `${label} path must start with ${prefix} or be /dev/null`,
+			};
+		}
+		const rel = raw.slice(prefix.length);
+		if (!isAllowedCandidatePath(rel)) {
+			return {
+				ok: false,
+				message: `${label} path is outside ${CANDIDATE_PATCH_PREFIX}: ${rel}`,
+			};
+		}
+		return { ok: true, path: rel };
+	};
+
+	for (const line of lines) {
+		if (oldRem > 0 || newRem > 0) {
+			if (line.startsWith(" ")) {
+				oldRem--;
+				newRem--;
+			} else if (line.startsWith("-")) {
+				oldRem--;
+			} else if (line.startsWith("+")) {
+				newRem--;
+			} else if (line === "\\ No newline at end of file") {
+				// "\ No newline at end of file" does not consume hunk counts.
+			} else {
+				return {
+					ok: false,
+					error: "invalid_request",
+					message: "candidatePatch has malformed hunk body line",
+				};
+			}
+			if (oldRem < 0 || newRem < 0) {
+				return {
+					ok: false,
+					error: "invalid_request",
+					message: "candidatePatch hunk exceeds declared line count",
+				};
+			}
+			continue;
+		}
+
+		if (
+			line.startsWith("GIT binary patch") ||
+			line.startsWith("Binary files ")
+		) {
+			return {
+				ok: false,
+				error: "patch_outside_allowlist",
+				message: "binary patches are not allowed",
+			};
+		}
+
+		if (line.startsWith("diff ")) {
+			const endErr = finalizeBlock();
+			if (endErr) return endErr;
+			const match = DIFF_GIT_RE.exec(line);
+			if (!match) {
+				return {
+					ok: false,
+					error: "patch_outside_allowlist",
+					message: "unsupported or quoted diff header",
+				};
+			}
+			const aPath = match[1] ?? "";
+			const bPath = match[2] ?? "";
+			if (!isAllowedCandidatePath(aPath) || !isAllowedCandidatePath(bPath)) {
+				return {
+					ok: false,
+					error: "patch_outside_allowlist",
+					message: `path outside ${CANDIDATE_PATCH_PREFIX}`,
+				};
+			}
+			blockCount++;
+			inBlock = true;
+			blockA = aPath;
+			blockB = bPath;
+			blockHasChange = false;
+			blockOldPath = null;
+			blockNewPath = null;
+			touched.add(aPath);
+			touched.add(bPath);
+			continue;
+		}
+
+		if (!inBlock) {
+			return {
+				ok: false,
+				error: "patch_outside_allowlist",
+				message: "candidatePatch must start with a valid diff --git header",
+			};
+		}
+
+		const modeMatch = MODE_LINE_RE.exec(line);
+		if (modeMatch) {
+			const mode = modeMatch[1] ?? "";
+			if (!ALLOWED_MODES.has(mode)) {
+				return {
+					ok: false,
+					error: "patch_outside_allowlist",
+					message: `disallowed file mode ${mode}`,
+				};
+			}
+			blockHasChange = true;
+			continue;
+		}
+
+		if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
+			const rel = line.slice(line.indexOf("from ") + 5);
+			if (!isAllowedCandidatePath(rel) || rel !== blockA) {
+				return {
+					ok: false,
+					error: "patch_outside_allowlist",
+					message: "rename/copy source path outside allowlist or mismatched",
+				};
+			}
+			touched.add(rel);
+			blockHasChange = true;
+			continue;
+		}
+
+		if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
+			const rel = line.slice(line.indexOf("to ") + 3);
+			if (!isAllowedCandidatePath(rel) || rel !== blockB) {
+				return {
+					ok: false,
+					error: "patch_outside_allowlist",
+					message: "rename/copy destination path outside allowlist or mismatched",
+				};
+			}
+			touched.add(rel);
+			blockHasChange = true;
+			continue;
+		}
+
+		if (line.startsWith("--- ")) {
+			const parsed = parseHeaderPath(line.slice(4), "a/", "---");
+			if (!parsed.ok) {
+				return {
+					ok: false,
+					error: "patch_outside_allowlist",
+					message: parsed.message,
+				};
+			}
+			if (parsed.path !== "/dev/null" && parsed.path !== blockA) {
+				return {
+					ok: false,
+					error: "patch_outside_allowlist",
+					message: "--- path does not match diff --git header",
+				};
+			}
+			blockOldPath = parsed.path;
+			continue;
+		}
+
+		if (line.startsWith("+++ ")) {
+			const parsed = parseHeaderPath(line.slice(4), "b/", "+++");
+			if (!parsed.ok) {
+				return {
+					ok: false,
+					error: "patch_outside_allowlist",
+					message: parsed.message,
+				};
+			}
+			if (parsed.path !== "/dev/null" && parsed.path !== blockB) {
+				return {
+					ok: false,
+					error: "patch_outside_allowlist",
+					message: "+++ path does not match diff --git header",
+				};
+			}
+			blockNewPath = parsed.path;
+			continue;
+		}
+
+		if (line.startsWith("@@ ")) {
+			const hunk = HUNK_HEADER_RE.exec(line);
+			if (!hunk) {
+				return {
+					ok: false,
+					error: "invalid_request",
+					message: "malformed unified diff hunk header",
+				};
+			}
+			if (blockOldPath === null || blockNewPath === null) {
+				return {
+					ok: false,
+					error: "invalid_request",
+					message: "hunk header appeared before ---/+++ headers",
+				};
+			}
+			oldRem = hunk[2] !== undefined ? Number(hunk[2]) : 1;
+			newRem = hunk[4] !== undefined ? Number(hunk[4]) : 1;
+			blockHasChange = true;
+			continue;
+		}
+
+		if (line.startsWith("index ")) {
+			if (!INDEX_LINE_RE.test(line)) {
+				return {
+					ok: false,
+					error: "patch_outside_allowlist",
+					message: "invalid or disallowed index header line",
+				};
+			}
+			continue;
+		}
+
+		if (
+			SIMILARITY_LINE_RE.test(line) ||
+			line === "\\ No newline at end of file"
+		) {
+			continue;
+		}
+
+		return {
+			ok: false,
+			error: "patch_outside_allowlist",
+			message: "unexpected line outside unified diff hunk",
+		};
+	}
+
+	if (blockCount === 0) {
+		return {
+			ok: false,
+			error: "invalid_request",
+			message: "candidatePatch contains no diff --git file blocks",
+		};
+	}
+	const endErr = finalizeBlock();
+	if (endErr) return endErr;
+
+	return {
+		ok: true,
+		files: [...touched].sort(),
+		sha256: createHash("sha256").update(patch, "utf8").digest("hex"),
+	};
+}
 
 export type StatusFrame = z.infer<typeof StatusFrameSchema>;

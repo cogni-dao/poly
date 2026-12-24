@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@tests/unit/features/backtest/contract`
+ * Purpose: Unit tests for `validateCandidatePatch` and `BacktestStartInputSchema`
+ *   patch allowlisting (`poly-rsi-mvp` M2a, `task.1791071263`).
+ * Scope: Pure validation; zero I/O.
+ * Invariants: ALLOWLIST_ONLY, NO_SYMLINKS, NO_BINARY, NO_TRAVERSAL, SIZE_BOUNDED.
+ * Links: app/src/features/backtest/contract.ts, scripts/quant/sandbox_patch_guard.py
+ * @internal
+ */
+
+import { createHash } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import {
+	BacktestStartInputSchema,
+	MAX_CANDIDATE_PATCH_BYTES,
+	validateCandidatePatch,
+} from "@/features/backtest/contract";
+
+const VALID_PLAN_PATH =
+	"app/src/features/algorithms/market-maker/planner/plan.ts";
+
+function makePatch(filePath: string, extra = ""): string {
+	return [
+		`diff --git a/${filePath} b/${filePath}`,
+		"index 1111111..2222222 100644",
+		extra,
+		`--- a/${filePath}`,
+		`+++ b/${filePath}`,
+		"@@ -1,1 +1,1 @@",
+		"-export const x = 1;",
+		"+export const x = 2;",
+		"",
+	]
+		.filter((line, i) => !(i === 2 && line === ""))
+		.join("\n");
+}
+
+describe("validateCandidatePatch", () => {
+	it("accepts a valid unified diff inside market-maker/ and computes sha256", () => {
+		const patch = makePatch(VALID_PLAN_PATH);
+		const res = validateCandidatePatch(patch);
+		expect(res.ok).toBe(true);
+		if (res.ok) {
+			expect(res.files).toEqual([VALID_PLAN_PATH]);
+			expect(res.sha256).toBe(
+				createHash("sha256").update(patch, "utf8").digest("hex"),
+			);
+		}
+		expect(
+			BacktestStartInputSchema.safeParse({ candidatePatch: patch }).success,
+		).toBe(true);
+	});
+
+	it("handles removed code lines starting with -- inside hunks without misreading as file headers", () => {
+		const patch = [
+			`diff --git a/${VALID_PLAN_PATH} b/${VALID_PLAN_PATH}`,
+			`--- a/${VALID_PLAN_PATH}`,
+			`+++ b/${VALID_PLAN_PATH}`,
+			"@@ -1,1 +1,1 @@",
+			"--- sql style comment line",
+			"+// ts comment line",
+			"",
+		].join("\n");
+		const res = validateCandidatePatch(patch);
+		expect(res.ok).toBe(true);
+	});
+
+	it("rejects every disallowed path outside market-maker/ with patch_outside_allowlist", () => {
+		const forbidden = [
+			"app/src/features/algorithms/market-maker/../../algorithm-net-pnl-read.ts",
+			"app/src/features/algorithms/algorithm-net-pnl-read.ts",
+			"scripts/quant/planner-replay.ts",
+			"app/src/features/assignment-guards/guard.ts",
+			"app/src/features/algorithms/selectors/market-ranker/rules.ts",
+			"app/src/features/algorithms/contract.ts",
+			"app/src/features/algorithms/market-maker/../contract.ts",
+			"/app/src/features/algorithms/market-maker/planner/plan.ts",
+			"~/app/src/features/algorithms/market-maker/planner/plan.ts",
+		];
+		for (const bad of forbidden) {
+			const res = validateCandidatePatch(makePatch(bad));
+			expect(res.ok, bad).toBe(false);
+			if (!res.ok) expect(res.error, bad).toBe("patch_outside_allowlist");
+		}
+	});
+
+	it("rejects symlinks (120000), submodules (160000), index mode 120000, binary patches, NUL, and >64 KB", () => {
+		const symlinkPatch = makePatch(VALID_PLAN_PATH, "new file mode 120000");
+		const symlinkRes = validateCandidatePatch(symlinkPatch);
+		expect(symlinkRes.ok).toBe(false);
+		if (!symlinkRes.ok) expect(symlinkRes.error).toBe("patch_outside_allowlist");
+
+		const submoduleRes = validateCandidatePatch(
+			makePatch(VALID_PLAN_PATH, "new mode 160000"),
+		);
+		expect(submoduleRes.ok).toBe(false);
+		if (!submoduleRes.ok)
+			expect(submoduleRes.error).toBe("patch_outside_allowlist");
+
+		const idxSymlinkRes = validateCandidatePatch(
+			makePatch(VALID_PLAN_PATH).replace("100644", "120000"),
+		);
+		expect(idxSymlinkRes.ok).toBe(false);
+		if (!idxSymlinkRes.ok)
+			expect(idxSymlinkRes.error).toBe("patch_outside_allowlist");
+
+		for (const bypass of [
+			makePatch(VALID_PLAN_PATH, "new file mode 120000 "),
+			makePatch(VALID_PLAN_PATH, "deleted file mode 120000 "),
+			makePatch(VALID_PLAN_PATH).replace("100644\n", "120000 \n"),
+			makePatch(VALID_PLAN_PATH).replace("100644\n", "160000 extra\n"),
+			makePatch(VALID_PLAN_PATH, "\\ arbitrary garbage"),
+			makePatch(VALID_PLAN_PATH).replace(
+				"100644\n",
+				"100644\r\nnew file mode 120000\r\r\n",
+			),
+		]) {
+			const res = validateCandidatePatch(bypass);
+			expect(res.ok, bypass).toBe(false);
+			if (!res.ok) expect(res.error, bypass).toBe("patch_outside_allowlist");
+		}
+
+		const binaryPatch = [
+			`diff --git a/${VALID_PLAN_PATH} b/${VALID_PLAN_PATH}`,
+			`Binary files a/${VALID_PLAN_PATH} and b/${VALID_PLAN_PATH} differ`,
+			"",
+		].join("\n");
+		const binaryRes = validateCandidatePatch(binaryPatch);
+		expect(binaryRes.ok).toBe(false);
+		if (!binaryRes.ok) expect(binaryRes.error).toBe("patch_outside_allowlist");
+
+		const gitBinaryPatch = [
+			`diff --git a/${VALID_PLAN_PATH} b/${VALID_PLAN_PATH}`,
+			"GIT binary patch",
+			"literal 4",
+			"",
+		].join("\n");
+		const gitBinRes = validateCandidatePatch(gitBinaryPatch);
+		expect(gitBinRes.ok).toBe(false);
+		if (!gitBinRes.ok) expect(gitBinRes.error).toBe("patch_outside_allowlist");
+
+		const nulRes = validateCandidatePatch(`${makePatch(VALID_PLAN_PATH)}\0`);
+		expect(nulRes.ok).toBe(false);
+		if (!nulRes.ok) expect(nulRes.error).toBe("patch_outside_allowlist");
+
+		const hunkGarbage = validateCandidatePatch(
+			makePatch(VALID_PLAN_PATH).replace(
+				"+export const x = 2;\n",
+				"\\ arbitrary garbage\n+export const x = 2;\n",
+			),
+		);
+		expect(hunkGarbage.ok).toBe(false);
+		if (!hunkGarbage.ok) expect(hunkGarbage.error).toBe("invalid_request");
+
+		const oversized = `${makePatch(VALID_PLAN_PATH)}${" ".repeat(MAX_CANDIDATE_PATCH_BYTES)}`;
+		const sizeRes = validateCandidatePatch(oversized);
+		expect(sizeRes.ok).toBe(false);
+		if (!sizeRes.ok) expect(sizeRes.error).toBe("patch_outside_allowlist");
+	});
+
+	it("rejects mismatched ---/+++ headers and quoted paths", () => {
+		const mismatch = [
+			`diff --git a/${VALID_PLAN_PATH} b/${VALID_PLAN_PATH}`,
+			`--- a/${VALID_PLAN_PATH}`,
+			"+++ b/app/src/features/algorithms/contract.ts",
+			"@@ -1,1 +1,1 @@",
+			"-1",
+			"+2",
+			"",
+		].join("\n");
+		const res = validateCandidatePatch(mismatch);
+		expect(res.ok).toBe(false);
+		if (!res.ok) expect(res.error).toBe("patch_outside_allowlist");
+
+		const quoted = `diff --git "a/${VALID_PLAN_PATH}" "b/${VALID_PLAN_PATH}"\n`;
+		const qRes = validateCandidatePatch(quoted);
+		expect(qRes.ok).toBe(false);
+		if (!qRes.ok) expect(qRes.error).toBe("patch_outside_allowlist");
+	});
+});

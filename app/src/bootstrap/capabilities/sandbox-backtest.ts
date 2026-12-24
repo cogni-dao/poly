@@ -35,6 +35,7 @@ import {
 	LaunchFrameSchema,
 	StatusFrameSchema,
 	scrubBacktestOutput,
+	validateCandidatePatch,
 } from "@/features/backtest/contract";
 import { getNodeName } from "@/shared/config";
 import type { ServerEnv } from "@/shared/env";
@@ -104,9 +105,16 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   exit 0
 fi
 
+umask 077
 started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 mkdir -p "$RUN_DIR"
 printf '%s' "$BT_REQUEST_B64" | base64 -d > "$RUN_DIR/request.json"
+chmod 600 "$RUN_DIR/request.json"
+if [ -n "\${BT_PATCH_B64:-}" ]; then
+  install -m 600 /dev/null "$RUN_DIR/candidate.patch"
+  printf '%s' "$BT_PATCH_B64" | base64 -d > "$RUN_DIR/candidate.patch"
+fi
+unset BT_PATCH_B64
 printf '%s\n' "$BT_RUN_ID" > "$LOCK/runId"
 printf '%s\n' "$started_at" > "$LOCK/startedAt"
 tmp_status="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
@@ -199,8 +207,10 @@ export type BacktestStartResult =
 	| { readonly ok: true; readonly data: BacktestStartResponse }
 	| {
 			readonly ok: false;
-			readonly status: 409 | 502 | 503;
+			readonly status: 400 | 409 | 502 | 503;
 			readonly error:
+				| "invalid_request"
+				| "patch_outside_allowlist"
 				| "sandbox_unavailable"
 				| "tape_credentials_missing"
 				| "backtest_already_running"
@@ -279,9 +289,29 @@ export function createSandboxBacktestCapability(
 			launchInFlight = true;
 			const runId = newRunId();
 			try {
+				const { candidatePatch, ...requestFields } = input;
+				let patchSha256: string | null = null;
+				let patchedFiles: string[] = [];
+				let patchB64 = "";
+				if (candidatePatch !== undefined) {
+					const patchCheck = validateCandidatePatch(candidatePatch);
+					if (!patchCheck.ok) {
+						return {
+							ok: false,
+							status: 400,
+							error: patchCheck.error,
+							message: patchCheck.message,
+						};
+					}
+					patchSha256 = patchCheck.sha256;
+					patchedFiles = patchCheck.files;
+					patchB64 = Buffer.from(candidatePatch, "utf8").toString("base64");
+				}
 				const requestPayload = {
 					runId,
-					...input,
+					...requestFields,
+					patchSha256,
+					patchedFiles,
 				};
 				const requestB64 = Buffer.from(
 					JSON.stringify(requestPayload),
@@ -293,6 +323,7 @@ export function createSandboxBacktestCapability(
 					envs: {
 						BT_RUN_ID: runId,
 						BT_REQUEST_B64: requestB64,
+						BT_PATCH_B64: patchB64,
 						BT_COMMIT_SHA: input.commitSha ?? "",
 						BT_ENV_PREFIX: input.envPrefix,
 						BT_SINCE_HOURS: String(input.sinceHours),
@@ -377,6 +408,8 @@ export function createSandboxBacktestCapability(
 						skipParity: input.skipParity,
 						forceParity: input.forceParity,
 						commitSha: input.commitSha ?? null,
+						patchSha256,
+						patchedFilesCount: patchedFiles.length,
 					},
 					EVENT_NAMES.POLY_BACKTEST_STARTED,
 				);
@@ -390,6 +423,7 @@ export function createSandboxBacktestCapability(
 						envPrefix: input.envPrefix,
 						sinceHours: input.sinceHours,
 						commitSha: input.commitSha ?? null,
+						patchSha256,
 					},
 				};
 			} catch (err) {
