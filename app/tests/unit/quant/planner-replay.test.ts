@@ -10,6 +10,7 @@ import {
 	calibrate,
 	type PlanFn,
 	pairedDifference,
+	pairingLine,
 	pairingStats,
 	parseCaptureText,
 	parseConfigSpec,
@@ -568,6 +569,18 @@ describe("pairingStats", () => {
 		);
 		expect(r.marketsWithFills).toBe(8);
 		expect(r.marketsPaired).toBe(0);
+	});
+
+	it("marks an arm UNREADABLE under 10 markets with fills, whatever the fill count", () => {
+		const some = (n: number) =>
+			Array.from({ length: n }, () => mk(5, [{ shares: 5, costUsdc: 2.4 }]));
+		expect(pairingLine("", "arm", some(9))).toContain(
+			"UNREADABLE (under 10 markets with fills)",
+		);
+		expect(pairingLine("", "arm", some(10))).not.toContain("UNREADABLE");
+		expect(pairingLine("-settled", "arm", some(10))).toMatch(
+			/^summary-pairing-settled arm: both-outcomes markets 0 of 10 with fills \(0\.0%\), n 10 markets, 50 fills;.*median pair cost n\/a/,
+		);
 	});
 
 	it("is zero and null when nothing is held or paired", () => {

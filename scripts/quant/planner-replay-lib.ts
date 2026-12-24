@@ -1019,6 +1019,23 @@ export function pairingStats(markets: readonly MarketResult[]): PairingStats {
 	};
 }
 
+/** One `summary-pairing<label>` line; under 10 markets with fills is UNREADABLE (the experiment board's Row 3 floor, counted in markets). */
+export function pairingLine(
+	label: string,
+	name: string,
+	markets: readonly MarketResult[],
+): string {
+	const p = pairingStats(markets);
+	const fills = markets.reduce((a, m) => a + m.fills, 0);
+	const unreadable =
+		p.marketsWithFills < 10 ? " UNREADABLE (under 10 markets with fills)" : "";
+	const median =
+		p.medianPairCost === null
+			? "n/a (no market paired)"
+			: p.medianPairCost.toFixed(4);
+	return `summary-pairing${label} ${name}: both-outcomes markets ${p.marketsPaired} of ${p.marketsWithFills} with fills (${p.bothOutcomesPct.toFixed(1)}%), n ${p.marketsWithFills} markets, ${fills} fills${unreadable}; matched-share ${p.matchedSharePct.toFixed(1)}% (${p.matchedShares.toFixed(1)} of ${p.heldShares.toFixed(1)} held shares); median pair cost ${median} (whole-token VWAP, simulated lots, includes unmatched lots)`;
+}
+
 export function pairedDifference(
 	reference: readonly EventNet[],
 	versus: readonly EventNet[],
