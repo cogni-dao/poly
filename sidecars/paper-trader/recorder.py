@@ -1235,8 +1235,7 @@ class Recorder:
                 await asyncio.sleep(0)
             del items
         for key in list(groups.keys()):
-            cls, _ident = key
-            ident = key[1]
+            cls, ident = key
             raw_objs = groups.pop(key)
             objs = await _by_ts_init(raw_objs, step)
             del raw_objs
@@ -1314,6 +1313,7 @@ class Recorder:
                 sink = pa.BufferOutputStream()
                 pq.write_table(job.table, sink, row_group_size=5_000)
                 job.payload = sink.getvalue().to_pybytes()
+                del sink
                 job.table = None
             data = job.payload
             if self._local:

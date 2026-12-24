@@ -31,7 +31,7 @@ resolves so WebSocket subscribes stream immediately without head-of-line
 blocking behind slower peers.
 
 Pure module: imports no `nautilus_trader` symbols so it can be unit-tested in
-any Python 3.10+ environment.
+any Python 3.11+ environment.
 """
 
 from __future__ import annotations
@@ -134,12 +134,12 @@ def status_code_of(exc: BaseException) -> Optional[int]:
 
 
 def is_congestion_error(exc: BaseException) -> bool:
-    """True for 429, 5xx, transport errors, or `PolyApiException(status_code=None)`
-    (py_clob_client_v2 wraps httpx.RequestError with status_code=None)."""
+    """True for 429, 5xx, transport errors, `PolyApiException(status_code=None)`,
+    or `nautilus_pyo3` `HttpError` / `HttpTimeoutError` (none inherit OSError)."""
     code = status_code_of(exc)
     if code is not None:
         return code == 429 or 500 <= code < 600
-    if type(exc).__name__ == "PolyApiException":
+    if type(exc).__name__ in ("PolyApiException", "HttpError", "HttpTimeoutError"):
         return True
     return isinstance(exc, (TimeoutError, ConnectionError, OSError))
 
@@ -238,7 +238,7 @@ class AimdConcurrencyLimiter:
         jittered exponential backoff. Returns applied pause seconds."""
         self._throttles += 1
         self._clean_streak = 0
-        self._backoff_strikes += 1
+        self._backoff_strikes = min(6, self._backoff_strikes + 1)
         self._cwnd = max(float(self.min_window), self._cwnd * 0.5)
         if retry_after is not None:
             delay = max(0.0, min(self.max_pause_seconds, retry_after))
@@ -398,11 +398,13 @@ class InstrumentDiskCache:
         try:
             raw = path.read_bytes()
         except FileNotFoundError:
-            self.misses += 1
+            with self._lock:
+                self.misses += 1
             return None
         except OSError:
-            self.errors += 1
-            self.misses += 1
+            with self._lock:
+                self.errors += 1
+                self.misses += 1
             return None
         try:
             entry = json.loads(raw.decode("utf-8"))
@@ -469,15 +471,16 @@ class InstrumentDiskCache:
             try:
                 items: list[tuple[float, int, Path]] = []
                 total = 0
-                for entry in os.scandir(self.directory):
-                    if not entry.is_file() or not entry.name.endswith(".json"):
-                        continue
-                    try:
-                        st = entry.stat()
-                    except OSError:
-                        continue
-                    items.append((st.st_mtime, st.st_size, Path(entry.path)))
-                    total += st.st_size
+                with os.scandir(self.directory) as entries:
+                    for entry in entries:
+                        if not entry.is_file() or not entry.name.endswith(".json"):
+                            continue
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        items.append((st.st_mtime, st.st_size, Path(entry.path)))
+                        total += st.st_size
                 if len(items) <= self.max_entries and total <= self.max_bytes:
                     return
                 items.sort(key=lambda item: item[0])  # oldest first
@@ -490,6 +493,10 @@ class InstrumentDiskCache:
                         total -= size
             except OSError:
                 self.errors += 1
+
+    def invalidate(self, condition_id: str) -> None:
+        if self.enabled:
+            self._unlink_quiet(self._path_for(condition_id))
 
     @staticmethod
     def _unlink_quiet(path: Path) -> bool:
@@ -641,7 +648,12 @@ class MarketMetadataLoader:
                     if isinstance(res, Exception):
                         raise res
             if wait_tasks:
-                await asyncio.gather(*wait_tasks, return_exceptions=True)
+                wait_results = await asyncio.gather(*wait_tasks, return_exceptions=True)
+                for res in wait_results:
+                    if isinstance(res, asyncio.CancelledError):
+                        raise res
+                    if isinstance(res, Exception):
+                        raise res
         finally:
             for task in wait_tasks:
                 if not task.done():
@@ -671,23 +683,28 @@ class MarketMetadataLoader:
                     extra={"count": len(chunk_keys), "error": f"{type(exc).__name__}: {exc}"[:200]},
                 )
                 continue
-            cache_writes: list[Awaitable[bool]] = []
-            for raw in raw_markets or []:
-                normalized = normalize_and_validate_gamma_market(raw, self._gamma_normalizer)
-                if normalized is None:
-                    continue
-                key = str(normalized["condition_id"]).lower()
-                if key not in remaining:
-                    continue
-                remaining.pop(key)
-                self.stats.gamma_hits += 1
-                # Stream subscribe immediately before persisting to disk.
-                finish(key, normalized, None)
-                if self.cache.enabled:
-                    cache_writes.append(asyncio.to_thread(self.cache.put, key, normalized, prune=False))
-            if cache_writes:
-                await asyncio.gather(*cache_writes, return_exceptions=True)
-                await asyncio.to_thread(self.cache.prune)
+            to_cache: list[tuple[str, dict[str, Any]]] = []
+            try:
+                for raw in raw_markets or []:
+                    normalized = normalize_and_validate_gamma_market(raw, self._gamma_normalizer)
+                    if normalized is None:
+                        continue
+                    key = str(normalized["condition_id"]).lower()
+                    if key not in remaining:
+                        continue
+                    remaining.pop(key)
+                    self.stats.gamma_hits += 1
+                    if self.cache.enabled:
+                        to_cache.append((key, normalized))
+                    # Stream subscribe immediately before persisting to disk.
+                    finish(key, normalized, None)
+            finally:
+                if to_cache:
+                    await asyncio.gather(
+                        *(asyncio.to_thread(self.cache.put, k, rec, prune=False) for k, rec in to_cache),
+                        return_exceptions=True,
+                    )
+                    await asyncio.to_thread(self.cache.prune)
         return remaining
 
     async def _fetch_one_clob(

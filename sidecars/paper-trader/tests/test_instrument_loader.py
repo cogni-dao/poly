@@ -322,7 +322,15 @@ def test_poly_api_exception_without_status_code_and_invalid_gamma_tick():
     class PolyApiException(Exception):
         status_code = None
 
+    class HttpError(Exception):
+        pass
+
+    class HttpTimeoutError(Exception):
+        pass
+
     assert il.is_congestion_error(PolyApiException("Request exception!")) is True
+    assert il.is_congestion_error(HttpError("connect failed")) is True
+    assert il.is_congestion_error(HttpTimeoutError("timed out")) is True
     for bad_tick in (None, False, "", 0, -0.01, float("nan")):
         gm = {
             "conditionId": "0x" + "1" * 64,
@@ -332,6 +340,59 @@ def test_poly_api_exception_without_status_code_and_invalid_gamma_tick():
             "outcomes": '["A","B"]',
         }
         assert il.normalize_and_validate_gamma_market(gm, lambda m: m) is None
+
+
+def test_http_client_clob_path_honors_lowercase_retry_after_and_retries_http_error(record):
+    class HttpError(Exception):
+        pass
+
+    class FakeResp:
+        def __init__(self, status: int, body: bytes, headers: dict[str, str] | None = None):
+            self.status = status
+            self.body = body
+            self.headers = headers or {}
+
+    clob = FakeClob(record, markets=2)
+    c0, c1 = clob.cids[0], clob.cids[1]
+    attempts: dict[str, int] = {c0: 0, c1: 0}
+
+    class FakeHttpClient:
+        async def get(self, url: str, timeout_secs: int = 5):
+            cid = url.rsplit("/", 1)[-1]
+            attempts[cid] += 1
+            if cid == c0 and attempts[cid] == 1:
+                raise HttpError("transient connect reset")
+            if cid == c1 and attempts[cid] == 1:
+                return FakeResp(429, b"{}", {"retry-after": "0.15"})
+            return FakeResp(200, json.dumps(clob.make_clob_record(cid)).encode("utf-8"))
+
+    async def no_gamma(cids):
+        return []
+
+    lim = il.AimdConcurrencyLimiter(initial=4, max_window=6)
+    p = live_feed.AdaptiveInstrumentProvider(
+        client=clob,
+        clock=LiveClock(),
+        config=PolymarketInstrumentProviderConfig(),
+        cache=il.InstrumentDiskCache(None),
+        limiter=lim,
+        gamma_batch_fetch=no_gamma,
+        clob_base_url="https://clob.example",
+        use_http_client_for_clob=True,
+    )
+    p._http_client = FakeHttpClient()  # type: ignore[assignment]
+
+    async def no_fee(market_infos):
+        return None
+
+    p._enrich_with_gamma_fee_schedules = no_fee  # type: ignore[method-assign]
+    t0 = time.monotonic()
+    asyncio.run(p.load_ids_streaming(clob.ids()))
+    elapsed = time.monotonic() - t0
+    assert attempts == {c0: 2, c1: 2}
+    assert lim._throttles == 2
+    assert elapsed >= 0.12
+    assert all(p.find(i) is not None for i in clob.ids())
 
 
 def test_load_many_cleans_inflight_on_cancel_and_callback_error():

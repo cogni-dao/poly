@@ -245,7 +245,7 @@ class AdaptiveInstrumentProvider(PolymarketInstrumentProvider):
         self._cache_store = cache if cache is not None else InstrumentDiskCache.from_environ(os.environ)
         self._limiter = limiter if limiter is not None else AimdConcurrencyLimiter()
         self._custom_gamma_fetch = gamma_batch_fetch
-        self._clob_base_url = (clob_base_url or os.environ.get("POLYMARKET_CLOB_URL", "https://clob.polymarket.com")).rstrip("/")
+        self._clob_base_url = (clob_base_url or os.environ.get("POLYMARKET_CLOB_URL") or "https://clob.polymarket.com").rstrip("/")
         self._use_http_client_for_clob = use_http_client_for_clob
         self._gamma_cooldown_until = 0.0
         self._loader = MarketMetadataLoader(
@@ -258,8 +258,7 @@ class AdaptiveInstrumentProvider(PolymarketInstrumentProvider):
         )
 
     def invalidate_cache(self, condition_id: str) -> None:
-        if self._cache_store.enabled:
-            self._cache_store._unlink_quiet(self._cache_store._path_for(condition_id))
+        self._cache_store.invalidate(condition_id)
 
     async def _fetch_gamma_batch(self, condition_ids: list[str]) -> list[dict[str, Any]]:
         if self._custom_gamma_fetch is not None:
