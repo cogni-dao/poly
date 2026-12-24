@@ -1233,10 +1233,73 @@ def test_put_releases_arrow_table_and_retains_compact_payload_on_retry(tmp_path)
     assert job.done is True and job.payload is None and job.size > 0 and fake.writes == 2
 
 
-def test_rss_soft_trigger_wakes_flush_loop(tmp_path, monkeypatch):
-    recorder = make_recorder(tmp_path, flush_rss_ratio=0.60)
+def test_rss_soft_trigger_respects_floor_and_cooldown(tmp_path, monkeypatch):
+    clock = {"now": 1_000.0}
+    recorder = rec.Recorder(
+        rec.RecorderConfig(
+            uri=f"file://{tmp_path}",
+            env=ENV,
+            boot_id=BOOT,
+            flush_seconds=3600.0,
+            flush_events=120_000,
+            maintain_seconds=3600.0,
+            flush_rss_ratio=0.60,
+            flush_rss_cooldown_seconds=30.0,
+        ),
+        wall=lambda: clock["now"],
+    )
     recorder._mem_limit_mb = 768.0
     recorder._wake = asyncio.Event()
-    monkeypatch.setattr(rec, "process_memory", lambda: {"rss_mb": 500.0, "rss_peak_mb": 500.0, "mem_limit_mb": 768.0, "pyarrow_mb": 0.0})
-    recorder._after_add(10_000, 10_000 * rec.BYTES_DATA_EVENT)
+    monkeypatch.setattr(
+        rec, "process_memory", lambda: {"rss_mb": 500.0, "rss_peak_mb": 500.0, "mem_limit_mb": 768.0, "pyarrow_mb": 0.0}
+    )
+    # Below floor (flush_events // 4 = 30k): does not storm-flush.
+    recorder._open.events = 10_000
+    assert recorder._maybe_wake_for_rss() is False
+    assert not recorder._wake.is_set()
+    # Above floor: wakes once.
+    recorder._open.events = 30_000
+    assert recorder._maybe_wake_for_rss() is True
     assert recorder._wake.is_set()
+    # Inside cooldown: suppressed.
+    recorder._wake.clear()
+    clock["now"] += 10.0
+    assert recorder._maybe_wake_for_rss() is False
+    assert not recorder._wake.is_set()
+    # Past cooldown: wakes again.
+    clock["now"] += 25.0
+    assert recorder._maybe_wake_for_rss() is True
+    assert recorder._wake.is_set()
+
+
+def test_prepare_cancellation_records_gap_and_does_not_inflate_total_events(tmp_path, monkeypatch):
+    recorder = make_recorder(tmp_path)
+    feed, venue = make_venue(recorder)
+
+    async def cancelled_prepare(batch):
+        batch.data["deltas"] = []  # simulate partial drain before cancellation
+        raise asyncio.CancelledError()
+
+    async def scenario():
+        await recorder.start()
+        await touch(feed, venue)
+        feed.play_until(at(feed, 30))
+        monkeypatch.setattr(recorder, "_prepare", cancelled_prepare)
+        with pytest.raises(asyncio.CancelledError):
+            await recorder.flush()
+        monkeypatch.undo()
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    status = recorder.status()
+    assert status["dropped_events"] > 0
+    assert status["prepare_failures"] == 1
+    assert status["total_events"] < status["dropped_events"]  # only markers/boot rows flushed
+    markers = table_rows(recorder._root, rec.TABLE_MARKERS)
+    causes = [json.loads(m["detail"])["cause"] for m in markers if m["kind"] == "gap"]
+    assert "recorder_prepare_cancelled" in causes
+
+
+def test_cgroup_memory_limit_sanity():
+    limit = rec.cgroup_memory_limit_mb()
+    assert limit is None or limit > 0

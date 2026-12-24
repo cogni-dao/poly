@@ -41,9 +41,11 @@ import email.utils
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import resource
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -90,13 +92,13 @@ def parse_retry_after(value: Any, *, now_wall: Optional[float] = None, max_secon
     except ValueError:
         try:
             target = email.utils.parsedate_to_datetime(text)
-        except (TypeError, ValueError, IndexError):
+            if target.tzinfo is None:
+                return None
+            now = time.time() if now_wall is None else now_wall
+            seconds = target.timestamp() - now
+        except (TypeError, ValueError, IndexError, OverflowError, OSError):
             return None
-        if target.tzinfo is None:
-            return None
-        now = time.time() if now_wall is None else now_wall
-        seconds = target.timestamp() - now
-    if seconds != seconds:  # NaN
+    if not math.isfinite(seconds):
         return None
     return max(0.0, min(max_seconds, seconds))
 
@@ -132,10 +134,13 @@ def status_code_of(exc: BaseException) -> Optional[int]:
 
 
 def is_congestion_error(exc: BaseException) -> bool:
-    """True for 429, 5xx, or transient transport failures (not 404 or 4xx)."""
+    """True for 429, 5xx, transport errors, or `PolyApiException(status_code=None)`
+    (py_clob_client_v2 wraps httpx.RequestError with status_code=None)."""
     code = status_code_of(exc)
     if code is not None:
         return code == 429 or 500 <= code < 600
+    if type(exc).__name__ == "PolyApiException":
+        return True
     return isinstance(exc, (TimeoutError, ConnectionError, OSError))
 
 
@@ -214,13 +219,13 @@ class AimdConcurrencyLimiter:
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        await self.release()
+        await asyncio.shield(self.release())
 
     def record_success(self) -> None:
         """Clean venue response (200 or pre-hydration 404). Additive increase
         of +1 once one full window of clean responses completes."""
         self._successes += 1
-        self._backoff_strikes = 0
+        self._backoff_strikes = max(0, self._backoff_strikes - 1)
         self._clean_streak += 1
         if self._clean_streak >= self.window:
             self._clean_streak = 0
@@ -294,6 +299,13 @@ def normalize_and_validate_gamma_market(
     cid = gamma_market.get("conditionId")
     question = gamma_market.get("question")
     tick_size = gamma_market.get("orderPriceMinTickSize")
+    tick_valid = False
+    if tick_size is not None and not isinstance(tick_size, bool):
+        try:
+            tick_num = float(tick_size)
+            tick_valid = math.isfinite(tick_num) and tick_num > 0
+        except (TypeError, ValueError):
+            tick_valid = False
     token_ids = _decode_json_list(gamma_market.get("clobTokenIds"))
     outcomes = _decode_json_list(gamma_market.get("outcomes"))
     if (
@@ -301,7 +313,7 @@ def normalize_and_validate_gamma_market(
         or not cid
         or not isinstance(question, str)
         or not question
-        or tick_size is None
+        or not tick_valid
         or not token_ids
         or not outcomes
         or len(token_ids) != len(outcomes)
@@ -341,6 +353,7 @@ class InstrumentDiskCache:
         self.max_entries = max(1, int(max_entries))
         self.max_bytes = max(1024, int(max_bytes))
         self._wall = wall
+        self._lock = threading.Lock()
         self.hits = 0
         self.misses = 0
         self.writes = 0
@@ -398,24 +411,28 @@ class InstrumentDiskCache:
             stored_cid = str(entry["condition_id"]).lower()
         except (ValueError, KeyError, TypeError):
             self._unlink_quiet(path)
-            self.misses += 1
+            with self._lock:
+                self.misses += 1
             return None
-        if stored_cid != condition_id.lower() or not isinstance(payload, dict):
+        if not math.isfinite(saved_at) or stored_cid != condition_id.lower() or not isinstance(payload, dict):
             self._unlink_quiet(path)
-            self.misses += 1
+            with self._lock:
+                self.misses += 1
             return None
         if self._wall() - saved_at > self.ttl_seconds:
             self._unlink_quiet(path)
-            self.misses += 1
+            with self._lock:
+                self.misses += 1
             return None
         try:
             os.utime(path, None)
         except OSError:
             pass
-        self.hits += 1
+        with self._lock:
+            self.hits += 1
         return payload
 
-    def put(self, condition_id: str, record: dict[str, Any]) -> bool:
+    def put(self, condition_id: str, record: dict[str, Any], *, prune: bool = True) -> bool:
         if not self.enabled or self.directory is None:
             return False
         cid = condition_id.lower()
@@ -434,41 +451,45 @@ class InstrumentDiskCache:
                 f.write(body)
                 f.flush()
             os.replace(tmp, path)
-            self.writes += 1
-            self._prune()
+            with self._lock:
+                self.writes += 1
+            if prune:
+                self.prune()
             return True
         except OSError:
-            self.errors += 1
+            with self._lock:
+                self.errors += 1
             self._unlink_quiet(tmp)
             return False
 
-    def _prune(self) -> None:
+    def prune(self) -> None:
         if self.directory is None:
             return
-        try:
-            items: list[tuple[float, int, Path]] = []
-            total = 0
-            for entry in os.scandir(self.directory):
-                if not entry.is_file() or not entry.name.endswith(".json"):
-                    continue
-                try:
-                    st = entry.stat()
-                except OSError:
-                    continue
-                items.append((st.st_mtime, st.st_size, Path(entry.path)))
-                total += st.st_size
-            if len(items) <= self.max_entries and total <= self.max_bytes:
-                return
-            items.sort(key=lambda item: item[0])  # oldest first
-            count = len(items)
-            for _mtime, size, path in items:
-                if count <= self.max_entries and total <= self.max_bytes:
-                    break
-                if self._unlink_quiet(path):
-                    count -= 1
-                    total -= size
-        except OSError:
-            self.errors += 1
+        with self._lock:
+            try:
+                items: list[tuple[float, int, Path]] = []
+                total = 0
+                for entry in os.scandir(self.directory):
+                    if not entry.is_file() or not entry.name.endswith(".json"):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    items.append((st.st_mtime, st.st_size, Path(entry.path)))
+                    total += st.st_size
+                if len(items) <= self.max_entries and total <= self.max_bytes:
+                    return
+                items.sort(key=lambda item: item[0])  # oldest first
+                count = len(items)
+                for _mtime, size, path in items:
+                    if count <= self.max_entries and total <= self.max_bytes:
+                        break
+                    if self._unlink_quiet(path):
+                        count -= 1
+                        total -= size
+            except OSError:
+                self.errors += 1
 
     @staticmethod
     def _unlink_quiet(path: Path) -> bool:
@@ -557,26 +578,15 @@ class MarketMetadataLoader:
         async def _wait_existing(key: str, orig: str, fut: "asyncio.Future[Optional[dict[str, Any]]]") -> None:
             try:
                 rec = await asyncio.shield(fut)
-            except BaseException as exc:  # noqa: BLE001
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    raise
+                on_market(orig, None, RuntimeError("instrument_load_cancelled"))
+            except Exception as exc:  # noqa: BLE001
                 on_market(orig, None, exc)
             else:
                 on_market(orig, rec, None)
-
-        for key, orig in ordered.items():
-            existing = self._inflight.get(key)
-            if existing is not None:
-                self.stats.coalesced += 1
-                wait_tasks.append(asyncio.create_task(_wait_existing(key, orig, existing)))
-                continue
-            cached = await asyncio.to_thread(self.cache.get, key) if self.cache.enabled else None
-            if cached is not None:
-                self.stats.cache_hits += 1
-                on_market(orig, cached, None)
-                continue
-            fut: asyncio.Future[Optional[dict[str, Any]]] = loop.create_future()
-            self._inflight[key] = fut
-            owned_futures[key] = fut
-            to_fetch[key] = orig
 
         def _finish(key: str, rec: Optional[dict[str, Any]], exc: Optional[BaseException] = None) -> None:
             fut = owned_futures.pop(key, None)
@@ -588,11 +598,34 @@ class MarketMetadataLoader:
                     fut.exception()
                 else:
                     fut.set_result(rec)
-            if self._inflight.get(key) is fut:
+            if fut is not None and self._inflight.get(key) is fut:
                 self._inflight.pop(key, None)
             on_market(to_fetch[key], rec, exc)
 
         try:
+            for key, orig in ordered.items():
+                existing = self._inflight.get(key)
+                if existing is not None:
+                    self.stats.coalesced += 1
+                    wait_tasks.append(asyncio.create_task(_wait_existing(key, orig, existing)))
+                    continue
+                cached = await asyncio.to_thread(self.cache.get, key) if self.cache.enabled else None
+                if cached is not None:
+                    self.stats.cache_hits += 1
+                    on_market(orig, cached, None)
+                    continue
+                # Re-check after awaiting disk I/O so concurrent cold misses coalesce
+                # instead of overwriting `_inflight[key]` and double-fetching.
+                existing = self._inflight.get(key)
+                if existing is not None:
+                    self.stats.coalesced += 1
+                    wait_tasks.append(asyncio.create_task(_wait_existing(key, orig, existing)))
+                    continue
+                fut: asyncio.Future[Optional[dict[str, Any]]] = loop.create_future()
+                self._inflight[key] = fut
+                owned_futures[key] = fut
+                to_fetch[key] = orig
+
             remaining = dict(to_fetch)
             if remaining and self._gamma_batch_fetch is not None:
                 remaining = await self._run_gamma_batches(remaining, _finish)
@@ -601,18 +634,23 @@ class MarketMetadataLoader:
                     asyncio.create_task(self._fetch_one_clob(key, orig, _finish))
                     for key, orig in remaining.items()
                 ]
-                await asyncio.gather(*clob_tasks, return_exceptions=True)
+                results = await asyncio.gather(*clob_tasks, return_exceptions=True)
+                for res in results:
+                    if isinstance(res, asyncio.CancelledError):
+                        raise res
+                    if isinstance(res, Exception):
+                        raise res
             if wait_tasks:
                 await asyncio.gather(*wait_tasks, return_exceptions=True)
-        except asyncio.CancelledError:
+        finally:
             for task in wait_tasks:
-                task.cancel()
+                if not task.done():
+                    task.cancel()
             for key, fut in list(owned_futures.items()):
                 if not fut.done():
                     fut.cancel()
                 if self._inflight.get(key) is fut:
                     self._inflight.pop(key, None)
-            raise
 
     async def _run_gamma_batches(
         self,
@@ -646,9 +684,10 @@ class MarketMetadataLoader:
                 # Stream subscribe immediately before persisting to disk.
                 finish(key, normalized, None)
                 if self.cache.enabled:
-                    cache_writes.append(asyncio.to_thread(self.cache.put, key, normalized))
+                    cache_writes.append(asyncio.to_thread(self.cache.put, key, normalized, prune=False))
             if cache_writes:
                 await asyncio.gather(*cache_writes, return_exceptions=True)
+                await asyncio.to_thread(self.cache.prune)
         return remaining
 
     async def _fetch_one_clob(
@@ -659,38 +698,51 @@ class MarketMetadataLoader:
     ) -> None:
         attempt = 0
         while True:
+            should_retry = False
             try:
                 async with self.limiter:
-                    record = await self._clob_fetch(orig)
+                    try:
+                        record = await self._clob_fetch(orig)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        code = status_code_of(exc)
+                        if code == 404:
+                            self.limiter.record_success()
+                            self.stats.transient_404 += 1
+                            finish(key, None, None)
+                            return
+                        if is_congestion_error(exc):
+                            # Update AIMD window & pause_until BEFORE releasing the slot.
+                            retry_after = extract_retry_after(exc)
+                            delay = self.limiter.record_throttle(retry_after=retry_after)
+                            log.warning(
+                                "CLOB instrument fetch throttled; AIMD backed off",
+                                extra={
+                                    "condition_id": orig,
+                                    "status_code": code,
+                                    "retry_after_s": round(delay, 3),
+                                    "cwnd": self.limiter.window,
+                                    "attempt": attempt + 1,
+                                },
+                            )
+                            if attempt < self.clob_retries:
+                                should_retry = True
+                            else:
+                                self.stats.errors += 1
+                                finish(key, None, exc)
+                                return
+                        else:
+                            self.stats.errors += 1
+                            finish(key, None, exc)
+                            return
+                    else:
+                        self.limiter.record_success()
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001
-                code = status_code_of(exc)
-                if code == 404:
-                    self.limiter.record_success()
-                    self.stats.transient_404 += 1
-                    finish(key, None, None)
-                    return
-                if is_congestion_error(exc):
-                    retry_after = extract_retry_after(exc)
-                    delay = self.limiter.record_throttle(retry_after=retry_after)
-                    log.warning(
-                        "CLOB instrument fetch throttled; AIMD backed off",
-                        extra={
-                            "condition_id": orig,
-                            "status_code": code,
-                            "retry_after_s": round(delay, 3),
-                            "cwnd": self.limiter.window,
-                            "attempt": attempt + 1,
-                        },
-                    )
-                    if attempt < self.clob_retries:
-                        attempt += 1
-                        continue
-                self.stats.errors += 1
-                finish(key, None, exc)
-                return
-            self.limiter.record_success()
+            if should_retry:
+                attempt += 1
+                continue
             if record is None:
                 self.stats.transient_404 += 1
                 finish(key, None, None)

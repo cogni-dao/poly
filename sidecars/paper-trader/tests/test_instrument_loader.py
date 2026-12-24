@@ -296,13 +296,14 @@ def test_streaming_dispatches_fast_market_before_slow_market_finishes(record):
     assert events[1][1] - events[0][1] >= 0.15
 
 
-def test_single_flight_coalesces_overlapping_loads(record):
+def test_single_flight_coalesces_overlapping_loads_with_disk_cache_enabled(record, tmp_path):
     clob = FakeClob(record, markets=8, delay=0.04)
 
     async def no_gamma(cids):
         return []
 
-    p = make_provider(clob, gamma_batch_fetch=no_gamma)
+    cache = il.InstrumentDiskCache(str(tmp_path / "sf"), ttl_seconds=600.0)
+    p = make_provider(clob, cache=cache, gamma_batch_fetch=no_gamma)
     ids = clob.ids()
 
     async def run():
@@ -315,6 +316,102 @@ def test_single_flight_coalesces_overlapping_loads(record):
     assert sorted(clob.calls) == sorted(clob.cids)  # each condition fetched once
     assert p._loader.stats.coalesced >= 1
     assert all(p.find(i) is not None for i in ids)
+
+
+def test_poly_api_exception_without_status_code_and_invalid_gamma_tick():
+    class PolyApiException(Exception):
+        status_code = None
+
+    assert il.is_congestion_error(PolyApiException("Request exception!")) is True
+    for bad_tick in (None, False, "", 0, -0.01, float("nan")):
+        gm = {
+            "conditionId": "0x" + "1" * 64,
+            "question": "Q",
+            "orderPriceMinTickSize": bad_tick,
+            "clobTokenIds": '["1","2"]',
+            "outcomes": '["A","B"]',
+        }
+        assert il.normalize_and_validate_gamma_market(gm, lambda m: m) is None
+
+
+def test_load_many_cleans_inflight_on_cancel_and_callback_error():
+    cids = [f"0x{i:064x}" for i in range(1, 3)]
+
+    async def test_cancel_and_err() -> None:
+        gate = asyncio.Event()
+
+        async def blocking_clob(cid: str):
+            gate.set()
+            await asyncio.sleep(5.0)
+            return {"condition_id": cid, "tokens": []}
+
+        loader = il.MarketMetadataLoader(clob_fetch=blocking_clob)
+        task = asyncio.create_task(loader.load_many(cids, on_market=lambda c, r, e: None))
+        await asyncio.wait_for(gate.wait(), timeout=1.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert loader._inflight == {}
+
+        # Callback raising in Gamma batch must still clear remaining `_inflight` futures.
+        async def gamma_two(batch: list[str]):
+            return [
+                {
+                    "conditionId": batch[0],
+                    "question": "Q",
+                    "orderPriceMinTickSize": 0.01,
+                    "clobTokenIds": '["1","2"]',
+                    "outcomes": '["A","B"]',
+                }
+            ]
+
+        def boom(cid: str, rec: Any, exc: Any) -> None:
+            raise RuntimeError("callback boom")
+
+        loader2 = il.MarketMetadataLoader(
+            clob_fetch=blocking_clob,
+            gamma_batch_fetch=gamma_two,
+            gamma_normalizer=lambda gm: {
+                "condition_id": gm["conditionId"],
+                "minimum_tick_size": gm["orderPriceMinTickSize"],
+                "tokens": [{"token_id": "1", "outcome": "A"}, {"token_id": "2", "outcome": "B"}],
+            },
+        )
+        with pytest.raises(RuntimeError, match="callback boom"):
+            await loader2.load_many(cids, on_market=boom)
+        assert loader2._inflight == {}
+
+    asyncio.run(test_cancel_and_err())
+
+
+def test_clob_404_is_transient_and_429_honors_retry_after_header(record):
+    class HeaderError(Exception):
+        def __init__(self, code: int, headers: dict[str, str]):
+            self.status_code = code
+            self.headers = headers
+
+    cids = [f"0x{n:064x}" for n in range(1, 4)]
+    failed_once = {cids[2]}
+
+    async def clob_fetch(cid: str):
+        if cid == cids[1]:
+            raise HeaderError(404, {})
+        if cid in failed_once:
+            failed_once.remove(cid)
+            raise HeaderError(429, {"Retry-After": "0.15"})
+        return {"condition_id": cid, "question": "Q", "minimum_tick_size": 0.01, "tokens": []}
+
+    lim = il.AimdConcurrencyLimiter(initial=4, max_window=6)
+    loader = il.MarketMetadataLoader(clob_fetch=clob_fetch, limiter=lim)
+    got: dict[str, bool] = {}
+    t0 = time.monotonic()
+    asyncio.run(loader.load_many(cids, on_market=lambda c, r, e: got.__setitem__(c, r is not None)))
+    elapsed = time.monotonic() - t0
+    assert got == {cids[0]: True, cids[1]: False, cids[2]: True}
+    assert loader.stats.transient_404 == 1
+    assert lim._throttles == 1
+    assert lim.window <= 3
+    assert elapsed >= 0.12  # actually waited out Retry-After: 0.15
 
 
 def test_clob_404_is_transient_and_429_retries_with_aimd_backoff(record):

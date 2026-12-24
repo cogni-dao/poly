@@ -24,6 +24,7 @@ engines reseed and resting orders read unknown (UNKNOWN_NOT_ZERO).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import secrets
@@ -105,10 +106,13 @@ class PaperPolymarketDataClient(PolymarketDataClient):
     def _handle_instrument_update(self, instrument: Any, ws_message: Any) -> None:
         changed = Price.from_str(ws_message.new_tick_size) != instrument.price_increment
         super()._handle_instrument_update(instrument, ws_message)
-        if changed and self.feed is not None:
-            # NautilusTrader drops its local book and waits for a fresh
-            # snapshot; admission waits for it too.
-            self.feed.on_book_reset(instrument.id)
+        if changed:
+            if isinstance(self._instrument_provider, AdaptiveInstrumentProvider):
+                self._instrument_provider.invalidate_cache(get_polymarket_condition_id(instrument.id))
+            if self.feed is not None:
+                # NautilusTrader drops its local book and waits for a fresh
+                # snapshot; admission waits for it too.
+                self.feed.on_book_reset(instrument.id)
 
     # Polymarket publishes instrument updates (tick-size changes) without a
     # subscription; the actor's msgbus subscription is enough to receive them.
@@ -168,6 +172,8 @@ class PaperPolymarketDataClient(PolymarketDataClient):
                             dispatched.add(iid)
 
                 def on_market_error(cid: str, exc: BaseException) -> None:
+                    if self._disconnecting:
+                        return
                     for iid in by_cid.get(cid.lower(), ()):
                         fut = pending.get(iid)
                         if fut is not None and not fut.done():
@@ -211,6 +217,15 @@ class PaperPolymarketDataClient(PolymarketDataClient):
             raise
 
 
+class _ClobHttpError(Exception):
+    """Preserves HTTP status + `Retry-After` headers (py_clob_client_v2 discards them)."""
+
+    def __init__(self, status_code: int, headers: Any = None, message: str = "") -> None:
+        super().__init__(message or f"CLOB HTTP {status_code}")
+        self.status_code = status_code
+        self.headers = headers or {}
+
+
 class AdaptiveInstrumentProvider(PolymarketInstrumentProvider):
     """NautilusTrader instrument provider backed by `MarketMetadataLoader`:
     L1 single-flight, L2 bounded disk cache, L3 Gamma keyset batch (100/call
@@ -222,12 +237,17 @@ class AdaptiveInstrumentProvider(PolymarketInstrumentProvider):
         cache: Optional[InstrumentDiskCache] = None,
         limiter: Optional[AimdConcurrencyLimiter] = None,
         gamma_batch_fetch: Optional[Any] = None,
+        clob_base_url: Optional[str] = None,
+        use_http_client_for_clob: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._cache_store = cache if cache is not None else InstrumentDiskCache.from_environ(os.environ)
         self._limiter = limiter if limiter is not None else AimdConcurrencyLimiter()
         self._custom_gamma_fetch = gamma_batch_fetch
+        self._clob_base_url = (clob_base_url or os.environ.get("POLYMARKET_CLOB_URL", "https://clob.polymarket.com")).rstrip("/")
+        self._use_http_client_for_clob = use_http_client_for_clob
+        self._gamma_cooldown_until = 0.0
         self._loader = MarketMetadataLoader(
             clob_fetch=self._fetch_clob_one,
             gamma_batch_fetch=self._fetch_gamma_batch,
@@ -237,20 +257,46 @@ class AdaptiveInstrumentProvider(PolymarketInstrumentProvider):
             limiter=self._limiter,
         )
 
+    def invalidate_cache(self, condition_id: str) -> None:
+        if self._cache_store.enabled:
+            self._cache_store._unlink_quiet(self._cache_store._path_for(condition_id))
+
     async def _fetch_gamma_batch(self, condition_ids: list[str]) -> list[dict[str, Any]]:
         if self._custom_gamma_fetch is not None:
             return await self._custom_gamma_fetch(condition_ids)
-        return await gamma_list_markets(
-            http_client=self._http_client,
-            filters={"condition_ids": condition_ids},
-        )
+        if time.monotonic() < self._gamma_cooldown_until:
+            return []
+        try:
+            return await gamma_list_markets(
+                http_client=self._http_client,
+                filters={"condition_ids": condition_ids},
+            )
+        except Exception:
+            self._gamma_cooldown_until = time.monotonic() + 30.0
+            raise
 
     async def _fetch_clob_one(self, condition_id: str) -> Optional[dict[str, Any]]:
+        if self._use_http_client_for_clob and self._http_client is not None:
+            # NT's Rust HttpClient preserves `resp.headers` (including Retry-After),
+            # whereas py_clob_client_v2's PolyApiException discards the response.
+            resp = await self._http_client.get(
+                f"{self._clob_base_url}/markets/{condition_id}",
+                timeout_secs=5,
+            )
+            if resp.status == 404:
+                return None
+            if resp.status != 200:
+                raise _ClobHttpError(resp.status, headers=resp.headers)
+            data = json.loads(resp.body)
+            checked = check_clob_response(data)
+            return checked if isinstance(checked, dict) else None
         response = await asyncio.to_thread(self._client.get_market, condition_id=condition_id)
         checked = check_clob_response(response)
         return checked if isinstance(checked, dict) else None
 
     async def _enrich_one_fee_schedule(self, record: dict[str, Any]) -> None:
+        if self._custom_gamma_fetch is None and time.monotonic() < self._gamma_cooldown_until:
+            return
         await self._enrich_with_gamma_fee_schedules([record])
 
     def _register_market(
@@ -327,7 +373,8 @@ class AdaptiveInstrumentProvider(PolymarketInstrumentProvider):
                 return
             if record is None:
                 if transient_condition_ids is not None:
-                    transient_condition_ids.add(cid)
+                    for iid in by_cid.get(cid.lower(), ()):
+                        transient_condition_ids.add(get_polymarket_condition_id(iid))
                 return
             if self._register_market(
                 record,
@@ -379,6 +426,8 @@ class PaperPolymarketDataClientFactory(PolymarketLiveDataClientFactory):
             client=http_client,
             clock=clock,
             config=config.instrument_config,
+            clob_base_url=config.base_url_http,
+            use_http_client_for_clob=True,
         )
         client = PaperPolymarketDataClient(
             loop=loop,

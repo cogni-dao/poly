@@ -194,16 +194,20 @@ class RecorderConfig:
     write_timeout_seconds: float = 120.0
     # NautilusTrader's catalog keeps one directory per instrument and records the
     # instrument only in each file's metadata, so a flush is one Parquet per
-    # instrument and type. With PyArrow C++ thread pools pinned to 1 and
-    # `use_threads=False`, encoding ~1k rows takes ~1 ms CPU while R2 PUTs are
+    # instrument and type. With PyArrow C++ thread pools pinned to 1,
+    # encoding ~1k rows takes ~1 ms CPU while R2 PUTs are
     # RTT-bound (~1.1-1.7 s), so 8 I/O workers finish ~150 files in ~21-32 s.
     upload_concurrency: int = 8
-    # Bounded number of Parquet files encoded/uploaded concurrently per wave so
-    # peak Arrow/Parquet working memory stays a small slice of one flush.
+    # Bounded number of Parquet files encoded/uploaded concurrently per wave.
+    # (`_prepare` still materializes Arrow tables for one 120k-event batch;
+    # waves bound concurrent Parquet encode + upload working buffers.)
     upload_wave_files: int = 16
     # Early flush trigger when cgroup memory limit is known (e.g. 0.60 * 768 =
-    # 460.8 MiB), checked every 10k events to avoid hot-path syscalls.
+    # 460.8 MiB), checked on the maintenance loop (never on the feed hot path)
+    # with both an open-event floor and cooldown to prevent flush storms if
+    # baseline RSS stays elevated.
     flush_rss_ratio: float = 0.60
+    flush_rss_cooldown_seconds: float = 30.0
 
     def protocol_and_root(self) -> tuple[str, str]:
         """fsspec protocol and the `<env>/<bootId>` root in that filesystem."""
@@ -448,7 +452,7 @@ class Recorder:
         self._uploaded = 0  # bytes of every upload that completed, drained at each flush
         self._uploaded_lock = threading.Lock()
         self._mem_limit_mb = cgroup_memory_limit_mb()
-        self._mem_check_counter = 0
+        self._last_rss_wake = 0.0
         self._account_held: Callable[[str], bool] = lambda _cid: False
         self._schemas: dict[str, Any] = {}
         self._catalog: Any = None
@@ -792,13 +796,26 @@ class Recorder:
             self._enforce_cap()
         if self._open.events >= cfg.flush_events and self._wake is not None:
             self._wake.set()
-            return
-        self._mem_check_counter += events
-        if self._mem_limit_mb is not None and self._wake is not None and self._mem_check_counter >= 10_000:
-            self._mem_check_counter = 0
-            rss = process_memory().get("rss_mb")
-            if rss is not None and rss >= self._mem_limit_mb * cfg.flush_rss_ratio:
-                self._wake.set()
+
+    def _maybe_wake_for_rss(self) -> bool:
+        """Early flush wake when RSS nears the cgroup limit, guarded by a
+        minimum event floor and cooldown so elevated baseline RSS cannot cause
+        back-to-back tiny-batch flush storms."""
+        cfg = self.config
+        if cfg is None or self._wake is None or self._mem_limit_mb is None:
+            return False
+        floor = max(10_000, cfg.flush_events // 4)
+        if self._open.events < floor:
+            return False
+        now = self._wall()
+        if now - self._last_rss_wake < cfg.flush_rss_cooldown_seconds:
+            return False
+        rss = process_memory().get("rss_mb")
+        if rss is not None and rss >= self._mem_limit_mb * cfg.flush_rss_ratio:
+            self._last_rss_wake = now
+            self._wake.set()
+            return True
+        return False
 
     def _discard(self, victim: _Batch) -> tuple[int, int]:
         """Drop one batch's market data; carry its rows forward. Markers,
@@ -1038,6 +1055,7 @@ class Recorder:
         while True:
             await asyncio.sleep(cfg.maintain_seconds)
             try:
+                self._maybe_wake_for_rss()
                 await self.sweep()
             except asyncio.CancelledError:
                 raise
@@ -1062,6 +1080,18 @@ class Recorder:
                     if batch.jobs is None:
                         try:
                             batch.jobs = await self._prepare(batch)
+                        except asyncio.CancelledError:
+                            # `_prepare` drains `batch.data[key]` as it groups; record
+                            # the cancellation as a gap so shutdown's final flush never
+                            # treats lost data as flushed with zero gap marker.
+                            if batch in self._pending:
+                                self._pending.remove(batch)
+                            self._prepare_failures += 1
+                            events, nbytes = self._discard(batch)
+                            self._sort_open_rows()
+                            self._enforce_rows()
+                            self._lose("recorder_prepare_cancelled", events, nbytes, [batch], force=True)
+                            raise
                         except Exception as exc:  # noqa: BLE001 - a batch that cannot be built is lost, not retried
                             self._pending.popleft()
                             self._prepare_failures += 1
@@ -1102,8 +1132,8 @@ class Recorder:
             # missed nor counted twice.
             flushed_bytes = self._drain_uploaded()
             if flushed_events or flushed_bytes:
-                release_pyarrow_memory()
                 gc.collect()
+                release_pyarrow_memory()
                 self._record_flush(flushed_events, flushed_bytes)
 
     def _drain_uploaded(self) -> int:
@@ -1187,9 +1217,9 @@ class Recorder:
     async def _prepare(self, batch: _Batch) -> list[_Job]:
         """Every NautilusTrader call lives here, on the loop thread, in slices
         that yield between them (grouping, the ordering check and the Arrow
-        conversion alike). The jobs hold plain Arrow tables. The batch keeps
-        its data and rows until the caller has the jobs, so a failure here
-        loses nothing silently."""
+        conversion alike). Source lists are drained incrementally to avoid
+        triple-copying data; `batch.iids`/`events`/`bytes`/`rows` remain intact
+        so `flush()` records a gap on error or cancellation."""
         cfg = self.config
         assert cfg is not None
         step = cfg.slice_rows
@@ -1252,6 +1282,8 @@ class Recorder:
             done, pending = await asyncio.wait(futures, timeout=cfg.write_timeout_seconds)
             for future in pending:
                 future.cancel()
+                # Retrieve any late worker exception so asyncio logs no warning.
+                future.add_done_callback(lambda f: None if f.cancelled() else f.exception())
             errors = [e for e in (f.exception() for f in done) if e is not None]
             release_pyarrow_memory()
             if pending:
@@ -1280,7 +1312,7 @@ class Recorder:
                 import pyarrow.parquet as pq
 
                 sink = pa.BufferOutputStream()
-                pq.write_table(job.table, sink, row_group_size=5_000, use_threads=False)
+                pq.write_table(job.table, sink, row_group_size=5_000)
                 job.payload = sink.getvalue().to_pybytes()
                 job.table = None
             data = job.payload
