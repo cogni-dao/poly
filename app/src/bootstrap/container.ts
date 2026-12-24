@@ -180,6 +180,7 @@ import { createSandboxShellCapability } from "@/bootstrap/capabilities/sandbox-w
 import { createScheduleCapability } from "@/bootstrap/capabilities/schedule";
 import {
 	createTwinHostedDeltaCalculator,
+	createTwinHostedDeltaV2Calculator,
 	createTwinVersionSkewCalculator,
 } from "@/bootstrap/capabilities/twin-calculators";
 import { createTwinFidelityCalculator } from "@/bootstrap/capabilities/twin-fidelity-calculator";
@@ -4069,6 +4070,16 @@ function createContainer(): Container {
 						sourceEnvironment: twinBinding.sourceEnvironment,
 						fetchStamp: () =>
 							fetchTwinStamp(`${twinBinding.sourceUrl}?settled=1`),
+						readTwin: algorithmNetPnlReader,
+						readJournal: twinJournalReader,
+					}),
+					createTwinHostedDeltaV2Calculator({
+						environment: env.DEPLOY_ENVIRONMENT ?? "unknown",
+						sourceEnvironment: twinBinding.sourceEnvironment,
+						fetchStamp: (window) =>
+							fetchTwinStamp(
+								`${twinBinding.sourceUrl}?settled=1&window=${window}`,
+							),
 						readTwin: algorithmNetPnlReader,
 						readJournal: twinJournalReader,
 					}),
