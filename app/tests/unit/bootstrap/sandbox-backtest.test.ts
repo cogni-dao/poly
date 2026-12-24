@@ -11,6 +11,11 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
+
+vi.mock("@/shared/config", () => ({
+	getNodeName: () => "poly",
+}));
+
 import { createSandboxBacktestCapability } from "@/bootstrap/capabilities/sandbox-backtest";
 import {
 	BACKTEST_LAUNCH_SENTINEL,
