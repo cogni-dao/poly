@@ -25,7 +25,7 @@ import {
 	constants,
 	fstatSync,
 	openSync,
-	readFileSync,
+	readSync,
 	realpathSync,
 } from "node:fs";
 import path from "node:path";
@@ -33,6 +33,7 @@ import { fileURLToPath } from "node:url";
 import {
 	BACKTEST_NOTE,
 	BacktestChangedComponentSchema,
+	BacktestErrorCodeSchema,
 	BacktestLossTermSchema,
 	BacktestReplayEngineSchema,
 	BacktestRunIdSchema,
@@ -56,7 +57,32 @@ const USER_AGENT = "curl/8.7.1";
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const POSITIVE_INT_RE = /^[1-9][0-9]*$/;
 const NON_NEG_INT_RE = /^[0-9]+$/;
-const SAFE_ERROR_CODE_RE = /^[a-z0-9_.-]{1,64}$/i;
+const ALLOWED_HTTP_ERROR_CODES = new Set<string>([
+	...BacktestErrorCodeSchema.options,
+	"unauthorized",
+	"authz_denied",
+	"authz_unavailable",
+	"invalid_json",
+	"invalid_input",
+	"invalid_run_id",
+	"invalid_limit",
+	"patch_outside_allowlist",
+	"backtest_already_running",
+	"idempotency_conflict",
+	"sandbox_unavailable",
+	"tape_credentials_missing",
+	"sandbox_request_failed",
+	"not_found",
+	"invalid_request",
+]);
+
+function hasWhitespaceOrControl(value: string): boolean {
+	for (let i = 0; i < value.length; i++) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x20 || code === 0x7f) return true;
+	}
+	return false;
+}
 
 export interface ParsedCliArgs {
 	readonly help: boolean;
@@ -394,7 +420,10 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 }
 
 function readRegularFileNoFollow(filePath: string, maxBytes: number): Buffer {
-	const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+	const flags =
+		constants.O_RDONLY |
+		(constants.O_NOFOLLOW ?? 0) |
+		(constants.O_NONBLOCK ?? 0);
 	let fd: number;
 	try {
 		fd = openSync(filePath, flags);
@@ -415,13 +444,28 @@ function readRegularFileNoFollow(filePath: string, maxBytes: number): Buffer {
 				`file exceeds maximum allowed size of ${maxBytes} bytes`,
 			);
 		}
-		const content = readFileSync(fd);
-		if (content.byteLength > maxBytes) {
+		const chunks: Buffer[] = [];
+		let total = 0;
+		const chunkSize = Math.min(16_384, maxBytes + 1);
+		const buf = Buffer.allocUnsafe(chunkSize);
+		while (total <= maxBytes) {
+			const bytesRead = readSync(
+				fd,
+				buf,
+				0,
+				Math.min(chunkSize, maxBytes + 1 - total),
+				null,
+			);
+			if (bytesRead === 0) break;
+			chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+			total += bytesRead;
+		}
+		if (total > maxBytes) {
 			throw new BacktestCliError(
 				`file exceeds maximum allowed size of ${maxBytes} bytes`,
 			);
 		}
-		return content;
+		return Buffer.concat(chunks, total);
 	} finally {
 		closeSync(fd);
 	}
@@ -461,11 +505,15 @@ function readCandidatePatch(
 }
 
 function defaultGitDiff(cwd: string): string {
-	return execFileSync("git", ["diff", "--", CANDIDATE_PATCH_PREFIX], {
-		cwd,
-		encoding: "utf8",
-		maxBuffer: MAX_CANDIDATE_PATCH_BYTES + 1_024,
-	});
+	return execFileSync(
+		"git",
+		["diff", "--no-ext-diff", "--no-color", "--", CANDIDATE_PATCH_PREFIX],
+		{
+			cwd,
+			encoding: "utf8",
+			maxBuffer: MAX_CANDIDATE_PATCH_BYTES + 1_024,
+		},
+	);
 }
 
 function loadApiKey(
@@ -473,10 +521,18 @@ function loadApiKey(
 	cwd: string,
 ): string {
 	const direct = env.COGNI_NODE_API_KEY?.trim();
-	if (direct) return direct;
+	if (direct) {
+		if (hasWhitespaceOrControl(direct)) {
+			throw new BacktestCliError(
+				"COGNI_NODE_API_KEY contains whitespace or control characters",
+			);
+		}
+		return direct;
+	}
 	const envFile = path.join(cwd, ".env.cogni");
 	try {
 		const text = readRegularFileNoFollow(envFile, 64 * 1024).toString("utf8");
+		let lastVal: string | null = null;
 		for (const rawLine of text.split(/\r?\n/)) {
 			const line = rawLine.trim();
 			if (!line || line.startsWith("#")) continue;
@@ -489,8 +545,11 @@ function loadApiKey(
 			) {
 				val = val.slice(1, -1).trim();
 			}
-			if (val.length > 0) return val;
+			if (val.length > 0 && !hasWhitespaceOrControl(val)) {
+				lastVal = val;
+			}
 		}
+		if (lastVal !== null) return lastVal;
 	} catch {
 		// Fall through to missing-key error without exposing filesystem details.
 	}
@@ -599,7 +658,7 @@ async function requestJson(
 			const parsedErr = JSON.parse(rawText) as { error?: unknown };
 			if (
 				typeof parsedErr.error === "string" &&
-				SAFE_ERROR_CODE_RE.test(parsedErr.error)
+				ALLOWED_HTTP_ERROR_CODES.has(parsedErr.error)
 			) {
 				safeCode = parsedErr.error;
 			}
@@ -615,15 +674,19 @@ async function requestJson(
 	}
 }
 
-function redactSecret(text: string, apiKey: string | null): string {
-	let cleaned = scrubBacktestOutput(text, 512);
+/** Redact literal API key BEFORE truncating/scrubbing so boundary-straddling tails never leak. */
+export function redactSecret(text: string, apiKey: string | null): string {
+	let cleaned = text;
 	if (apiKey && apiKey.length >= 4) {
 		cleaned = cleaned.split(apiKey).join("[REDACTED]");
 	}
-	return cleaned;
+	return scrubBacktestOutput(cleaned, 512);
 }
 
-function buildStatusSummaryPayload(data: BacktestStatusResponse) {
+function buildStatusSummaryPayload(
+	data: BacktestStatusResponse,
+	apiKey: string | null,
+) {
 	return {
 		runId: data.runId,
 		status: data.status,
@@ -644,13 +707,16 @@ function buildStatusSummaryPayload(data: BacktestStatusResponse) {
 			refusalReasons: entry.reading.refusalReasons,
 		})),
 		errorCode: data.errorCode,
-		message: data.message ? scrubBacktestOutput(data.message, 512) : null,
+		message: data.message ? redactSecret(data.message, apiKey) : null,
 		note: BACKTEST_NOTE,
 	};
 }
 
-function formatStatusHuman(data: BacktestStatusResponse): string {
-	const summary = buildStatusSummaryPayload(data);
+function formatStatusHuman(
+	data: BacktestStatusResponse,
+	apiKey: string | null,
+): string {
+	const summary = buildStatusSummaryPayload(data, apiKey);
 	const lines: string[] = [
 		`runId: ${summary.runId}`,
 		`status: ${summary.status} (phase: ${summary.phase})`,
@@ -798,8 +864,8 @@ export async function runCli(
 			const data = BacktestStatusResponseSchema.parse(raw);
 			stdout(
 				args.json
-					? JSON.stringify(buildStatusSummaryPayload(data), null, 2)
-					: formatStatusHuman(data),
+					? JSON.stringify(buildStatusSummaryPayload(data, apiKey), null, 2)
+					: formatStatusHuman(data, apiKey),
 			);
 			return { exitCode: data.status === "failed" ? 1 : 0 };
 		}
@@ -861,8 +927,8 @@ export async function runCli(
 			) {
 				stdout(
 					args.json
-						? JSON.stringify(buildStatusSummaryPayload(status), null, 2)
-						: formatStatusHuman(status),
+						? JSON.stringify(buildStatusSummaryPayload(status, apiKey), null, 2)
+						: formatStatusHuman(status, apiKey),
 				);
 				return { exitCode: status.status === "failed" ? 1 : 0 };
 			}
@@ -896,13 +962,16 @@ export async function runCli(
 			err instanceof Error ? err.message : "unexpected CLI error";
 		const safeMessage = redactSecret(rawMessage, apiKey);
 		if (jsonMode) {
+			const safeErrCode =
+				err instanceof BacktestHttpError
+					? err.errorCode && ALLOWED_HTTP_ERROR_CODES.has(err.errorCode)
+						? redactSecret(err.errorCode, apiKey)
+						: `http_${err.status}`
+					: "cli_error";
 			stdout(
 				JSON.stringify(
 					{
-						error:
-							err instanceof BacktestHttpError
-								? (err.errorCode ?? `http_${err.status}`)
-								: "cli_error",
+						error: safeErrCode,
 						message: safeMessage,
 						note: BACKTEST_NOTE,
 					},

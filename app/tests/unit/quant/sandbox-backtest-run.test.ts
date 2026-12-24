@@ -10,6 +10,7 @@
  * @internal
  */
 
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +18,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	normalizeOrigin,
 	parseCliArgs,
+	redactSecret,
 	runCli,
 } from "../../../../scripts/quant/sandbox-backtest-run";
 
@@ -451,5 +453,76 @@ describe("runCli", () => {
 		expect(r500.err.join("\n")).toContain("HTTP 500");
 		expect(r500.err.join("\n")).not.toContain(API_KEY);
 		expect(r500.err.join("\n")).not.toContain("internal failure");
+	});
+
+	it("never echoes API key via --json error code, redacts boundary-straddling keys, picks last .env.cogni key, and rejects FIFOs", async () => {
+		const fetchImpl = vi.fn().mockResolvedValueOnce(
+			new Response(JSON.stringify({ error: API_KEY }), {
+				status: 401,
+			}),
+		);
+		const jRec = makeRecorder();
+		const jRes = await runCli(["--status", RUN_ID, "--json"], {
+			env: { COGNI_NODE_API_KEY: API_KEY },
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+			...jRec,
+		});
+		expect(jRes.exitCode).toBe(1);
+		const combined = `${jRec.out.join("\n")}\n${jRec.err.join("\n")}`;
+		expect(combined).not.toContain(API_KEY);
+		expect(JSON.parse(jRec.out.join("\n")).error).toBe("http_401");
+
+		// Key straddling the 512-char truncation tail must be redacted before slicing.
+		const straddled = redactSecret(`${API_KEY}${"z".repeat(490)}`, API_KEY);
+		expect(straddled).not.toContain(API_KEY.slice(-10));
+		expect(straddled).toContain("[REDACTED]");
+
+		const dir = mkdtempSync(join(tmpdir(), "bt-cli-env-"));
+		try {
+			const older = "cogni_ag_sk_v1_olderkeyvalue000000";
+			const newest = "cogni_ag_sk_v1_newestkeyvalue111111";
+			writeFileSync(
+				join(dir, ".env.cogni"),
+				[
+					`COGNI_NODE_API_KEY=${older}`,
+					`export COGNI_NODE_API_KEY="${newest}"`,
+					'COGNI_NODE_API_KEY="bad key with spaces"',
+					"",
+				].join("\n"),
+				"utf8",
+			);
+			const envFetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+				const headers = init?.headers as Record<string, string>;
+				expect(headers.Authorization).toBe(`Bearer ${newest}`);
+				return jsonResponse({
+					runId: RUN_ID,
+					status: "stopped",
+					stopped: false,
+				});
+			});
+			const envRec = makeRecorder();
+			const envRes = await runCli(["--stop", RUN_ID], {
+				env: {},
+				cwd: dir,
+				fetchImpl: envFetch as unknown as typeof fetch,
+				...envRec,
+			});
+			expect(envRes.exitCode).toBe(0);
+			expect(envFetch).toHaveBeenCalledTimes(1);
+
+			// Non-regular FIFO must fail immediately without hanging.
+			const fifoPath = join(dir, "patch.fifo");
+			execFileSync("mkfifo", [fifoPath]);
+			const fifoRec = makeRecorder();
+			const fifoRes = await runCli(["--dry-run", "--patch-file", fifoPath], {
+				env: {},
+				cwd: dir,
+				...fifoRec,
+			});
+			expect(fifoRes.exitCode).toBe(1);
+			expect(fifoRec.err.join("\n")).toContain("not a regular file");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
