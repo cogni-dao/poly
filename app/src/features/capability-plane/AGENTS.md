@@ -65,16 +65,12 @@ modules only name a descriptor, its binding, and `resolveDb: resolveAppDb`.
 - `POLY_ACCOUNT_WRITE_OPERATIONS` (in `@cogni/poly-node-contracts`) is the write
   catalog; `ACCOUNT_WRITE_TERMINAL_EVENTS` (`write-handlers.ts`) and the write
   `DISCOVERY_NAMES` (`discovery.ts`) are keyed by its id union.
-- `copySetupApplyHandler(binding)` — the ONE handler of
-  `poly.account.copy-setup-apply.v1`. `POST /api/v1/poly/account/copy-setup` and
-  the owner's `POST /copy-trade/targets`, `PATCH`/`DELETE /copy-trade/targets/:id`
-  all call it. `poly.account:write` means "change the account's settings the
-  same as the owner can": a delegate runs the owner's code path (same fields,
-  sizing kinds, amounts and rows; revision and idempotency 409s apply to both)
-  and its change also writes one `poly_copy_setup_audit` row, a record of who
-  changed what, not a gate. There is no agent-only ceiling, lease, own-rows
-  rule, target cap or environment allowlist; money stays bounded by the wallet
-  grant caps `authorizeIntent` enforces on every order.
+- The only write today is `poly.account.algorithms-apply.v1` (`POST /api/v1/poly/account/algorithms`):
+  `poly.account:write` means "change the account's settings the same as the owner
+  can". There is no agent-only ceiling or lease; money stays bounded by the wallet
+  grant caps `authorizeIntent` enforces on every order. The copy-setup write and the
+  copy-target routes were deleted with the copy-trade runtime (task.1791071283);
+  existing grants keep their scope strings and nothing honors them for copy trading.
 - REST transport: `@app/_lib/capability-plane/account-write-route`.
 
 To add a write: add a descriptor to `poly.account-write.v1.contract.ts`, its

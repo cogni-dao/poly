@@ -20,7 +20,7 @@
  *     after a partial write leaves nothing behind.
  *   - NO_PRIVILEGED_TRANSPORT: always `withTenantScope` over the injected app-role handle; RLS stays the backstop under every write.
  * Side-effects: IO (one Postgres transaction), logging.
- * Links: story.5037, task.1791071047, https://poly.cognidao.org/knowledge/copy-setup-write-capability, @features/agent-grants/authorization
+ * Links: story.5037, task.1791071047, @features/agent-grants/authorization
  * @public
  */
 
@@ -58,7 +58,7 @@ export type AccountWriteHandlerResult<TOutput> =
 export type AccountWriteHandler<TInput, TOutput> = (
   tx: AgentGrantTransaction,
   input: TInput,
-  context: AccountWriteContext
+  context: AccountWriteContext,
 ) => Promise<AccountWriteHandlerResult<TOutput>>;
 
 export type AccountWriteStatus =
@@ -123,7 +123,7 @@ class HandlerRefusal extends Error {
     readonly result: Exclude<
       AccountWriteHandlerResult<unknown>,
       { status: "ok" }
-    >
+    >,
   ) {
     super(`handler refused: ${result.status}`);
   }
@@ -135,7 +135,7 @@ class InvalidOutput extends Error {}
 export async function executeAccountWrite<
   TOperation extends AccountWriteOperation,
 >(
-  args: ExecuteAccountWriteArgs<TOperation>
+  args: ExecuteAccountWriteArgs<TOperation>,
 ): Promise<AccountWriteOutcome<OutputOf<TOperation>>> {
   type TInput = InputOf<TOperation>;
   type TOutput = OutputOf<TOperation>;
@@ -237,7 +237,7 @@ export async function executeAccountWrite<
         const parsedOutput = args.operation.output.safeParse(result.data);
         if (!parsedOutput.success) throw new InvalidOutput();
         return { data: parsedOutput.data as TOutput };
-      }
+      },
     );
   } catch (error) {
     if (error instanceof InvalidOutput) {

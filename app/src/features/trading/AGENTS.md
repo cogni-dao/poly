@@ -15,7 +15,7 @@ Generic Polymarket placement + order-ledger substrate. Every path that places an
 
 - [Phase 1 spec](https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/poly-copy-trade-execution.md)
 - [Root poly node AGENTS.md](../AGENTS.md)
-- Sibling layers: [../algorithms/AGENTS.md](../algorithms/AGENTS.md), [../wallet-watch/AGENTS.md](../wallet-watch/AGENTS.md)
+- Sibling layers: [../algorithms/AGENTS.md](../algorithms/AGENTS.md)
 
 ## Boundaries
 
@@ -33,7 +33,7 @@ Generic Polymarket placement + order-ledger substrate. Every path that places an
 }
 ```
 
-`trading/` is intentionally siloed from `algorithms/` and `wallet-watch/` — it does not know what calls it. Algorithm runtimes under `features/algorithms/` import `trading/`, never the reverse. The `features/algorithms` + `features/wallet-watch` no-import rule is enforced by `app/tests/meta/algorithm-plugin-contract.test.ts` and the `TRADING_IS_GENERIC` invariant below.
+`trading/` is intentionally siloed from `algorithms/` — it does not know what calls it. Algorithm runtimes under `features/algorithms/` import `trading/`, never the reverse. The `features/algorithms` no-import rule is enforced by `app/tests/meta/algorithm-plugin-contract.test.ts` and the `TRADING_IS_GENERIC` invariant below.
 
 ## Public Surface
 
@@ -47,7 +47,7 @@ Generic Polymarket placement + order-ledger substrate. Every path that places an
 - **Quote family on the trading pool (task.1791071088):** root `insertQuotePending` (one INSERT, explicit tenant and mode, `SELF_MANAGED_QUOTE_ALGORITHM_ID` only) and `writeDecisionBatch` (one account's snapshots and decision rows in one statement); `decision-batch-writer.ts` is the one-per-process writer (flush every 100 ms or 50 rows, `maxPendingRows` 500 bound across queued + in-flight rows, `stop()` drains and rejects post-stop writes, one statement per billing account, a failed statement rejects only its rows). The quote session awaits the flush holding its row or snapshot before its pending insert (replaces DECISION_IN_FIRST_INSERT).
 - **Cancel latency (task.1791071079):** every venue cancel of a quote session logs one `poly.quote_session.cancel_timing` line (book frame to cancel ack, with queue, decision, venue, order-read and ledger split, and `still_owned`). `cancel-latency.ts` is pure and import-free: `selectCancelLatencySamples` keeps stale-quote cancels of ONE build (`implementation_revision`, stamped by the maker job's logger), and `summarizeCancelLatency` gives n, p50, p95 (newest 50, null under 20, a failed cancel counts as censored). It is a measure only; the offset h is the planner's. `scripts/quant/cancel-latency-read.ts --build-sha <sha> --since <flight ready time>` prints the read.
 - **Token-scoped resting reads:** both root and tenant `hasOpenForMarket` / `findOpenForMarket` require exact `token_id`; `OpenOrderRow.token_id` projects durable asset identity. Only tenant `findOpenForMarketSafetyCancellation` permits explicit market-wide unsupported-configuration cleanup.
-- **Exports (types):** `TenantContext` (`{billing_account_id, created_by_user_id}` — the envelope every tenant-scoped op closes over), `TenantScopedInsertPendingInput`, `TenantScopedRecordDecisionInput`, `QuotePendingInput`, `DecisionBatchRow`, `DecisionRowWriter`, `DecisionBatchWriter`, `DecisionBatchWriterDeps`, `LedgerRow` (includes `synced_at` + `position_lifecycle`), `LedgerStatus`, `LedgerPositionLifecycle`, `LedgerMode`, `StateSnapshot` (carries `position_aggregates: PositionIntentAggregate[]`), `PositionIntentAggregate` (generic per-(market_id, token_id) intent aggregate — vocabulary stays inside trading, mirror semantics overlay lives in `@/features/algorithms/copy-trade`), `UpdateStatusInput`, `ListOpenOrPendingOptions`, `SyncHealthSummary`, `OpenOrderRow`, `MarketExposureRow`, `AlgorithmExposureRow`, `LedgerCancelReason`, `AlreadyRestingError`, `TenantBinding` (still used internally by the legacy root input types).
+- **Exports (types):** `TenantContext` (`{billing_account_id, created_by_user_id}` — the envelope every tenant-scoped op closes over), `TenantScopedInsertPendingInput`, `TenantScopedRecordDecisionInput`, `QuotePendingInput`, `DecisionBatchRow`, `DecisionRowWriter`, `DecisionBatchWriter`, `DecisionBatchWriterDeps`, `LedgerRow` (includes `synced_at` + `position_lifecycle`), `LedgerStatus`, `LedgerPositionLifecycle`, `LedgerMode`, `StateSnapshot` (carries `position_aggregates: PositionIntentAggregate[]`), `PositionIntentAggregate` (generic per-(market_id, token_id) intent aggregate — vocabulary stays inside trading), `UpdateStatusInput`, `ListOpenOrPendingOptions`, `SyncHealthSummary`, `OpenOrderRow`, `MarketExposureRow`, `AlgorithmExposureRow`, `LedgerCancelReason`, `AlreadyRestingError`, `TenantBinding` (still used internally by the legacy root input types).
 
 - **Reservation readers:** `isLedgerRestingOrder`, shared recovery, resting lookups and atomic capacity queries use order evidence independently of holding lifecycle. `NonExecutionProof` permits explicit venue rejection alongside grant denial and pre-dispatch retirement; absent order IDs never prove nonexecution.
 
@@ -55,7 +55,7 @@ Generic Polymarket placement + order-ledger substrate. Every path that places an
 
 ## Invariants
 
-- **TRADING_IS_GENERIC** — files in this slice MUST NOT import `features/algorithms/` or `features/wallet-watch/`. Vocabulary is "order," "intent," "receipt," "ledger." Never "target," "mirror," "fill-observation."
+- **TRADING_IS_GENERIC** — files in this slice MUST NOT import `features/algorithms/`. Vocabulary is "order," "intent," "receipt," "ledger." Never "target," "mirror," "fill-observation."
 - **EXECUTOR_SEAM_IS_PLACE_ORDER_FN** — the executor takes a `placeOrder(intent) => receipt` function, not an adapter instance. Mock seam for tests + future WS consumer.
 - **NO_STATIC_CLOB_IMPORT** — no static import of `@polymarket/clob-client` or `@privy-io/node`. Only `bootstrap/capabilities/poly-trade.ts::buildRealAdapterMethods` dynamically imports those.
 - **INSERT_BEFORE_PLACE** _(order-ledger consumers)_ — callers that use the ledger with the mirror-coordinator MUST call `insertPending` before `placeIntent` and `markOrderId` after. The ledger itself is ordering-agnostic; the invariant is the coordinator's responsibility.

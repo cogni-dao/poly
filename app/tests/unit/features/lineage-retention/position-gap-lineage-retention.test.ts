@@ -40,47 +40,45 @@ import {
 	startPositionGapLineageRetentionJob,
 } from "@/bootstrap/jobs/position-gap-lineage-retention.job";
 import {
+	createLineageRetentionStore,
+	DRY_RUN_REFRESH_MS,
 	DRY_RUN_STALLED_TICK_DEADLINE_MS,
 	DRY_RUN_TICK_DEADLINE_MS,
-	HOUR_RUNS_LIMIT,
-	createLineageRetentionStore,
+	DRY_RUN_WINDOW_ROWS,
+	type DryRunRuns,
+	type DryRunSnapshots,
 	dryRunRunsStatement,
 	dryRunSnapshotsStatement,
+	HOUR_RUNS_LIMIT,
 	LINEAGE_RETENTION_HOURS,
 	type LineageRetentionStore,
+	newDryRunWalk,
+	newSampleCursors,
 	pruneRunsStatement,
-	sampleHourPlanStatement,
-	sampleHourRunsStatement,
-	sampleHourSnapshotsStatement,
 	pruneUnreferencedPositionGapLineage,
+	REQUIRED_RETENTION_INDEXES,
 	RETENTION_STATEMENT_TIMEOUT_MS,
 	RETENTION_TICK_DEADLINE_MS,
 	RUN_BATCH_LIMIT,
 	RUNS_PER_TICK,
-	REQUIRED_RETENTION_INDEXES,
 	retentionErrorCode,
 	retentionModeFor,
-	newSampleCursors,
 	runPositionGapLineageRetentionTick,
 	SAMPLE_CURSOR_RESET_MS,
+	type SampleHourStep,
 	SNAPSHOT_BATCH_LIMIT,
 	SNAPSHOTS_PER_TICK,
-	type SampleHourStep,
 	type StoredSampleCursor,
+	sampleHourPlanStatement,
+	sampleHourRunsStatement,
+	sampleHourSnapshotsStatement,
 	WINDOW_WALK_REFRESH_MS,
-} from "@/features/algorithms/copy-trade/runtime";
+} from "@/features/lineage-retention";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	polyDbRetentionEligibleOver7d,
 	polyDbRetentionWalkCompletedSeconds,
 } from "@/shared/observability/server/metrics";
-import {
-	DRY_RUN_REFRESH_MS,
-	DRY_RUN_WINDOW_ROWS,
-	type DryRunRuns,
-	type DryRunSnapshots,
-	newDryRunWalk,
-} from "@/features/algorithms/copy-trade/runtime";
 
 const dialect = new PgDialect();
 const render = (statement: Parameters<PgDialect["sqlToQuery"]>[0]) => {
@@ -150,7 +148,9 @@ function fakeStore(options: FakeStoreOptions = {}) {
 			return [...stored.values()].map((c) => ({ ...c }));
 		},
 		async pruneSampleHour(account, after, limit, skipHour = false, resetAt) {
-			calls.push(`pruneSampleHour:${account}:${limit}${skipHour ? ":skip" : ""}`);
+			calls.push(
+				`pruneSampleHour:${account}:${limit}${skipHour ? ":skip" : ""}`,
+			);
 			afters.push(after);
 			// Like the real store: the cursor commits with the batch, and a failed batch stores nothing.
 			const persist = (step: SampleHourStep): SampleHourStep => {
@@ -292,14 +292,18 @@ describe("retention statements", () => {
 	});
 
 	it("hour batch: ranks one UTC hour by algorithm and target, resolves the key before deleting, never deletes a pinned snapshot", () => {
-		const plan = render(sampleHourPlanStatement("acct", "2026-12-06 10:00:00+00", 9));
+		const plan = render(
+			sampleHourPlanStatement("acct", "2026-12-06 10:00:00+00", 9),
+		);
 		expect(plan.params).toContain("acct");
 		expect(plan.params).toContain(9);
 		// Key: lowest decision target, else lowest run target, else none; ranked per algorithm.
 		expect(plan.sql).toContain("FROM poly_copy_trade_decisions dc");
 		expect(plan.sql).toContain("ORDER BY dc.target_id LIMIT 1");
 		expect(plan.sql).toContain("FROM poly_position_gap_runs k");
-		expect(plan.sql).toContain("PARTITION BY algorithm_id, target_key ORDER BY created_at, id");
+		expect(plan.sql).toContain(
+			"PARTITION BY algorithm_id, target_key ORDER BY created_at, id",
+		);
 		expect(plan.sql).toContain("interval '1 hour'");
 		// Pins: a fill, a placed/error decision, or a run something else keeps.
 		expect(plan.sql).toContain("FROM poly_copy_trade_fills f");
@@ -489,7 +493,9 @@ describe("sample hour cursors", () => {
 
 describe("failing hours", () => {
 	it("skips an hour that failed three ticks in a row so it cannot starve the account", async () => {
-		const boom = Object.assign(new Error("canceling statement"), { code: "57014" });
+		const boom = Object.assign(new Error("canceling statement"), {
+			code: "57014",
+		});
 		const { store, calls } = fakeStore({
 			accounts: ["acct-a"],
 			targets: [],
@@ -547,9 +553,9 @@ describe("store statement timeout", () => {
 		expect(executed[0]).toBe("SET LOCAL statement_timeout = 5000");
 		// One transaction holds the whole hour batch, so it opens with one SET LOCAL.
 		expect(executed.filter((e) => e.startsWith("SET LOCAL")).length).toBe(2);
-		expect(executed.some((e) => e.includes("poly_retention_hour_cursors"))).toBe(
-			false,
-		);
+		expect(
+			executed.some((e) => e.includes("poly_retention_hour_cursors")),
+		).toBe(false);
 		// With a reset time the cursor upsert runs inside the same hour-batch transaction.
 		executed.length = 0;
 		await store.pruneSampleHour(
@@ -645,7 +651,9 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 			mode: "delete",
 			yieldToEventLoop: noYield,
 		});
-		const order = calls.filter((c) => c.startsWith("pruneRuns")).map((c) => c.split(":")[1]);
+		const order = calls
+			.filter((c) => c.startsWith("pruneRuns"))
+			.map((c) => c.split(":")[1]);
 		expect(order).toEqual(["t1", "t2", "t1", "t2"]);
 	});
 
@@ -687,7 +695,8 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 			snapshotBacklog: { "acct-a": 50_000 },
 		});
 		let clock = 0;
-		const slow = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) =>
+		const slow =
+			<A extends unknown[], R>(fn: (...a: A) => Promise<R>) =>
 			async (...a: A) => {
 				clock += 3_000;
 				return fn(...a);
@@ -766,7 +775,12 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 		const { store, calls } = fakeStore({
 			targets: [T1, T2],
 			accounts: ["acct-a", "acct-b"],
-			dryRuns: { eligible: 100, keptStatus: 2, keptReferenced: 3, keptNewest: 1 },
+			dryRuns: {
+				eligible: 100,
+				keptStatus: 2,
+				keptReferenced: 3,
+				keptNewest: 1,
+			},
 			dryRunSnapshots: GROUP,
 		});
 		const result = await pruneUnreferencedPositionGapLineage({
@@ -797,8 +811,16 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 			snapshotsDeleted: 0,
 		});
 		expect(result.dryRun?.perAccount).toEqual([
-			{ billingAccountId: "acct-a", eligibleSnapshots: 40, eligibleBytes: 80_000_000 },
-			{ billingAccountId: "acct-b", eligibleSnapshots: 40, eligibleBytes: 80_000_000 },
+			{
+				billingAccountId: "acct-a",
+				eligibleSnapshots: 40,
+				eligibleBytes: 80_000_000,
+			},
+			{
+				billingAccountId: "acct-b",
+				eligibleSnapshots: 40,
+				eligibleBytes: 80_000_000,
+			},
 		]);
 		expect(calls.some((c) => c.startsWith("prune"))).toBe(false);
 	});
@@ -813,7 +835,8 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 		const walk = newDryRunWalk();
 		let clock = 0;
 		// Every window statement costs 100ms of fake time; a 150ms deadline allows one window per tick.
-		const slow = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) =>
+		const slow =
+			<A extends unknown[], R>(fn: (...a: A) => Promise<R>) =>
 			async (...a: A) => {
 				clock += 100;
 				return fn(...a);
@@ -967,7 +990,9 @@ describe("runPositionGapLineageRetentionTick events", () => {
 	});
 
 	it("a missing index logs poly.db_retention.skipped at warn", async () => {
-		const { store } = fakeStore({ missing: ["poly_position_gap_runs_input_snapshot_idx"] });
+		const { store } = fakeStore({
+			missing: ["poly_position_gap_runs_input_snapshot_idx"],
+		});
 		const { logger, records } = fakeLogger();
 		await runPositionGapLineageRetentionTick({ store, mode: "delete", logger });
 		expect(records).toHaveLength(1);
@@ -1002,7 +1027,8 @@ describe("runPositionGapLineageRetentionTick events", () => {
 
 describe("window check (task.1791071055)", () => {
 	const T0 = Date.UTC(2026, 11, 10, 12);
-	const timeout = () => Object.assign(new Error("canceling statement"), { code: "57014" });
+	const timeout = () =>
+		Object.assign(new Error("canceling statement"), { code: "57014" });
 
 	beforeEach(() => {
 		polyDbRetentionEligibleOver7d.reset();
@@ -1039,17 +1065,30 @@ describe("window check (task.1791071055)", () => {
 			snapshotBacklog: { "acct-a": 120 },
 			over7d: { "acct-a": 3 },
 		});
-		const { result, records, published } = await tick(store, newDryRunWalk(), T0);
+		const { result, records, published } = await tick(
+			store,
+			newDryRunWalk(),
+			T0,
+		);
 		expect(result.snapshotsDeleted).toBe(120);
-		expect(result.windowWalk).toMatchObject({ complete: true, eligibleOver7d: 3 });
+		expect(result.windowWalk).toMatchObject({
+			complete: true,
+			eligibleOver7d: 3,
+		});
 		expect(result.windowWalkCompletedAtMs).toBe(T0);
 		// Deletes first, then the walk.
 		expect(calls.lastIndexOf("pruneSampleHour:acct-a:50")).toBeLessThan(
 			calls.findIndex((c) => c.startsWith("snapshotWindowBoundary")),
 		);
 		expect(published).toBe(true);
-		expect(await gauges()).toEqual({ over: 3, done: T0 / 1000, labels: { database: "poly" } });
-		const pruned = records.find((r) => r.obj.event === "poly.db_retention.pruned");
+		expect(await gauges()).toEqual({
+			over: 3,
+			done: T0 / 1000,
+			labels: { database: "poly" },
+		});
+		const pruned = records.find(
+			(r) => r.obj.event === "poly.db_retention.pruned",
+		);
 		expect(pruned?.obj.window_walk).toMatchObject({
 			complete: true,
 			completed_this_tick: true,
@@ -1062,14 +1101,27 @@ describe("window check (task.1791071055)", () => {
 			snapshotBacklog: { "acct-a": 120 },
 			over7d: { "acct-a": timeout() },
 		});
-		const { result, records, published } = await tick(store, newDryRunWalk(), T0);
+		const { result, records, published } = await tick(
+			store,
+			newDryRunWalk(),
+			T0,
+		);
 		expect(result.snapshotsDeleted).toBe(120);
 		expect(result.windowWalk?.complete).toBe(false);
 		expect(result.windowWalkCompletedAtMs).toBeNull();
 		expect(published).toBe(false);
-		expect(await gauges()).toEqual({ over: undefined, done: undefined, labels: undefined });
-		const pruned = records.find((r) => r.obj.event === "poly.db_retention.pruned");
-		expect(pruned?.obj.window_walk).toMatchObject({ complete: false, eligible_over_7d: null });
+		expect(await gauges()).toEqual({
+			over: undefined,
+			done: undefined,
+			labels: undefined,
+		});
+		const pruned = records.find(
+			(r) => r.obj.event === "poly.db_retention.pruned",
+		);
+		expect(pruned?.obj.window_walk).toMatchObject({
+			complete: false,
+			eligible_over_7d: null,
+		});
 	});
 
 	it("old eligible rows in another account are counted", async () => {
@@ -1122,9 +1174,16 @@ describe("window check (task.1791071055)", () => {
 		const { store } = fakeStore();
 		const { result, published } = await tick(store, newDryRunWalk(), T0);
 		expect(result.snapshotsDeleted).toBe(0);
-		expect(result.windowWalk).toMatchObject({ complete: true, eligibleOver7d: 0 });
+		expect(result.windowWalk).toMatchObject({
+			complete: true,
+			eligibleOver7d: 0,
+		});
 		expect(published).toBe(true);
-		expect(await gauges()).toEqual({ over: 0, done: T0 / 1000, labels: { database: "poly" } });
+		expect(await gauges()).toEqual({
+			over: 0,
+			done: T0 / 1000,
+			labels: { database: "poly" },
+		});
 	});
 
 	it("normal draining control: the tick deletes to its cap and the walk reads no backlog", async () => {
@@ -1136,7 +1195,10 @@ describe("window check (task.1791071055)", () => {
 		expect(result.snapshotsDeleted).toBe(SNAPSHOTS_PER_TICK);
 		expect(result.runsDeleted).toBe(700);
 		expect(result.hitDeadline).toBe(false);
-		expect(result.windowWalk).toMatchObject({ complete: true, eligibleOver7d: 0 });
+		expect(result.windowWalk).toMatchObject({
+			complete: true,
+			eligibleOver7d: 0,
+		});
 		expect(await gauges()).toMatchObject({ over: 0, done: T0 / 1000 });
 	});
 
@@ -1175,9 +1237,9 @@ describe("window check (task.1791071055)", () => {
 
 		const first = await run();
 		expect(clock - T0).toBeGreaterThan(RETENTION_TICK_DEADLINE_MS);
-		expect(calls.filter((c) => c.startsWith("snapshotWindowBoundary"))).toEqual([
-			"snapshotWindowBoundary:-infinity",
-		]);
+		expect(calls.filter((c) => c.startsWith("snapshotWindowBoundary"))).toEqual(
+			["snapshotWindowBoundary:-infinity"],
+		);
 		// No count started after the deadline, and nothing moved.
 		expect(calls.some((c) => c.startsWith("dryRunSnapshots"))).toBe(false);
 		expect(first.result.hitDeadline).toBe(false);
@@ -1188,7 +1250,11 @@ describe("window check (task.1791071055)", () => {
 		});
 		expect(walk.units?.[0]).toMatchObject({ after: "-infinity", done: false });
 		expect(first.published).toBe(false);
-		expect(await gauges()).toEqual({ over: undefined, done: undefined, labels: undefined });
+		expect(await gauges()).toEqual({
+			over: undefined,
+			done: undefined,
+			labels: undefined,
+		});
 
 		// Next tick: the same window again, then the last one; each counted exactly once.
 		clock = T0 + LINEAGE_RETENTION_POLL_MS;
@@ -1203,7 +1269,10 @@ describe("window check (task.1791071055)", () => {
 			eligibleOver7d: 4,
 		});
 		expect(second.published).toBe(true);
-		expect(await gauges()).toMatchObject({ over: 4, done: (T0 + LINEAGE_RETENTION_POLL_MS) / 1000 });
+		expect(await gauges()).toMatchObject({
+			over: 4,
+			done: (T0 + LINEAGE_RETENTION_POLL_MS) / 1000,
+		});
 	});
 
 	it("dry_run keeps its behaviour: no window-check walk and no gauges", async () => {
@@ -1222,7 +1291,11 @@ describe("window check (task.1791071055)", () => {
 		expect(result.windowWalkCompletedAtMs).toBeNull();
 		expect(walk.units).toBeNull();
 		expect(publishRetentionWindowCheck(result, "poly")).toBe(false);
-		expect(await gauges()).toEqual({ over: undefined, done: undefined, labels: undefined });
+		expect(await gauges()).toEqual({
+			over: undefined,
+			done: undefined,
+			labels: undefined,
+		});
 	});
 });
 
@@ -1239,7 +1312,9 @@ describe("startPositionGapLineageRetentionJob", () => {
 		let transactions = 0;
 		const db = {
 			transaction: async (
-				cb: (tx: { execute: (s: unknown) => Promise<unknown> }) => Promise<unknown>,
+				cb: (tx: {
+					execute: (s: unknown) => Promise<unknown>;
+				}) => Promise<unknown>,
 			) => {
 				transactions += 1;
 				return cb({ execute: async () => [] });

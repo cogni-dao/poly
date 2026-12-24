@@ -28,7 +28,6 @@ import {
 	polyAccountReadAlgorithmFailuresOperation,
 	polyAccountReadAlgorithmNetPnlOperation,
 	polyAccountReadAlgorithmsOperation,
-	polyAccountReadCopySetupOperation,
 	polyAccountReadCopyTradeInvestigationEvidenceOperation,
 	polyAccountReadCopyTradeInvestigationOperation,
 	polyAccountReadCopyTradeOrdersOperation,
@@ -38,13 +37,11 @@ import {
 	polyAccountReadMakerStatusOperation,
 	polyAccountReadMarketDeltasOperation,
 	polyAccountReadOwnTradesOperation,
-	polyAccountReadPortfolioSnapshotOperation,
 	polyAccountReadRecentAttemptsOperation,
 	polyAccountReadTargetPositionsOperation,
 	polyAccountReadVenueOpenOrdersOperation,
 } from "@cogni/poly-node-contracts";
 import { makerStatusDeps } from "@/bootstrap/capabilities/maker-status-binding";
-import { sizingPolicyKindForTargetWallet } from "@/bootstrap/jobs/copy-trade-mirror.job";
 import { isPolyTraderWalletConfigured } from "@/bootstrap/poly-trader-wallet";
 import { readVenueOpenOrders } from "@/bootstrap/poly-venue-open-orders";
 import type { AccountReadToolBindings } from "@/features/agent-tools";
@@ -52,7 +49,6 @@ import {
 	ACCOUNT_READ_TERMINAL_EVENTS,
 	algorithmFailuresAccountReadHandler,
 	algorithmFailuresExtra,
-	algorithmImplementationRevision,
 	algorithmNetPnlAccountReadHandler,
 	algorithmNetPnlExtra,
 	classifyInvestigationEvidenceError,
@@ -61,8 +57,6 @@ import {
 	classifyOwnTradesError,
 	classifyRecentAttemptsError,
 	classifyTargetPositionsError,
-	copySetupAccountReadHandler,
-	copySetupExtra,
 	copyTradeInvestigationAccountReadHandler,
 	copyTradeInvestigationEvidenceAccountReadHandler,
 	copyTradeInvestigationEvidenceExtra,
@@ -126,17 +120,6 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 		classifyError: classifyInvestigationEvidenceError,
 		extra: copyTradeInvestigationEvidenceExtra,
 	}),
-	"poly.account.copy-setup.v1": () => ({
-		eventName:
-			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadCopySetupOperation.id],
-		handler: copySetupAccountReadHandler({
-			resolveEffectiveKind: sizingPolicyKindForTargetWallet,
-			implementationRevision: algorithmImplementationRevision(
-				serverEnv().APP_BUILD_SHA,
-			),
-		}),
-		extra: copySetupExtra,
-	}),
 	"poly.account.recent-attempts.v1": () => ({
 		eventName:
 			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadRecentAttemptsOperation.id],
@@ -172,9 +155,7 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 	"poly.account.target-positions.v1": () => ({
 		eventName:
 			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadTargetPositionsOperation.id],
-		handler: targetPositionsAccountReadHandler({
-			resolveEffectiveKind: sizingPolicyKindForTargetWallet,
-		}),
+		handler: targetPositionsAccountReadHandler(),
 		extra: targetPositionsExtra,
 		classifyError: classifyTargetPositionsError,
 	}),
@@ -188,15 +169,7 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 	"poly.account.algorithms.v1": () => ({
 		eventName:
 			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadAlgorithmsOperation.id],
-		handler: algorithmInventoryHandler(
-			{
-				resolveEffectiveKind: sizingPolicyKindForTargetWallet,
-				implementationRevision: algorithmImplementationRevision(
-					serverEnv().APP_BUILD_SHA ?? serverEnv().COGNI_REPO_SHA,
-				),
-			},
-			requireEnvironment(),
-		),
+		handler: algorithmInventoryHandler(requireEnvironment()),
 	}),
 	"poly.account.maker-ledger-snapshot.v1": () => ({
 		eventName:

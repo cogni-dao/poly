@@ -17,7 +17,6 @@
 export * from "./poly.account.algorithm-failures.v1.contract";
 export * from "./poly.account.algorithm-net-pnl.v1.contract";
 export * from "./poly.account.copy-operations.v1.contract";
-export * from "./poly.account.copy-setup-apply.v1.contract";
 export * from "./poly.account.maker-ledger-snapshot.v1.contract";
 export * from "./poly.account.maker-order-lifecycle.v1.contract";
 export * from "./poly.account.maker-status.v1.contract";
@@ -30,7 +29,6 @@ export * from "./poly.account-write.v1.contract";
 export * from "./poly.backtest.v1.contract";
 export * from "./poly.capability-plane.v1.contract";
 export * from "./poly.copy-trade.orders.v1.contract";
-export * from "./poly.copy-trade.targets.v1.contract";
 export * from "./poly.maker.twin-source.v1.contract";
 export * from "./poly.paper-account.v1.contract";
 export * from "./poly.research-copy-trade-investigation.v1.contract";

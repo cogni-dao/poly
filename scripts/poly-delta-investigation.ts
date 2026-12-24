@@ -146,7 +146,7 @@ function deriveFinding(
       confidencePct: 88,
       charterClass: "decision_policy",
       explanation: `${decisionSummary.skipped_count + decisionSummary.error_count} rejected decisions exceed ${decisionSummary.placed_count} placed decisions.`,
-      codeCitation: "app/src/features/copy-trade/plan-mirror.ts:394",
+      codeCitation: "deleted mirror planner (copy-trading-resurrection-map)",
     };
   }
 
@@ -169,7 +169,7 @@ function deriveFinding(
         confidencePct: 90,
         charterClass: "position_sizing",
         explanation: `Target ${targetLeg.shares.toFixed(4)} shares vs mirror ${mirrorLeg.net_shares.toFixed(4)}; VWAP delta ${vwapGap === null ? "unavailable" : vwapGap.toFixed(4)}.`,
-        codeCitation: "app/src/features/copy-trade/plan-mirror.ts:255",
+        codeCitation: "deleted mirror planner (copy-trading-resurrection-map)",
       };
     }
     return {
@@ -177,7 +177,7 @@ function deriveFinding(
       confidencePct: 82,
       charterClass: "execution_quality",
       explanation: `Primary-leg share gap is ${shareGapPct.toFixed(1)}%; VWAP delta is ${vwapGap === null ? "unavailable" : vwapGap.toFixed(4)}.`,
-      codeCitation: "app/src/features/copy-trade/plan-mirror.ts:394",
+      codeCitation: "deleted mirror planner (copy-trading-resurrection-map)",
     };
   }
 

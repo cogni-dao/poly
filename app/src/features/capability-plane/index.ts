@@ -23,22 +23,13 @@ export {
 	algorithmNetPnlExtra,
 } from "./algorithm-net-pnl-handler";
 export {
-	algorithmImplementationRevision,
 	classifyRecentAttemptsError,
-	copySetupAccountReadHandler,
-	copySetupExtra,
 	copyTradeOrdersAccountReadHandler,
 	copyTradeOrdersExtra,
 	recentAttemptsAccountReadHandler,
 	recentAttemptsExtra,
 	recentAttemptsOwnerAccountReadHandler,
 } from "./copy-operations-handlers";
-export {
-	type CopySetupApplyBinding,
-	copySetupApplyHandler,
-	resolveCopyTargetCreateAccount,
-	resolveCopyTargetForPrincipal,
-} from "./copy-setup-apply-handler";
 export {
 	type AccountReadDiscoveryAction,
 	type AccountWriteDiscoveryAction,

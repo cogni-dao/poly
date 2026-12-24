@@ -11,7 +11,6 @@ import type {
 import {
 	getTargetPositionsForAccount,
 	InvalidTargetPositionCursorError,
-	type TargetPositionsReadBinding,
 } from "@/features/wallet-analysis/server/target-positions-read";
 
 import type {
@@ -24,15 +23,13 @@ type TargetPositionsInput = Omit<
 	"billing_account_id"
 > & { billing_account_id?: string };
 
-/** One factory serves owner and delegate transports with identical policy truth. */
-export function targetPositionsAccountReadHandler(
-	binding: TargetPositionsReadBinding,
-): AccountReadHandler<
+/** One factory serves owner and delegate transports with identical facts. */
+export function targetPositionsAccountReadHandler(): AccountReadHandler<
 	TargetPositionsInput,
 	PolyAccountTargetPositionsResponse
 > {
 	return (tx, input, accountId) =>
-		getTargetPositionsForAccount(tx, accountId, input, binding);
+		getTargetPositionsForAccount(tx, accountId, input);
 }
 
 export function classifyTargetPositionsError(

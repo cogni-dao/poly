@@ -31,9 +31,7 @@ import { z } from "zod";
 import { polyAccountAlgorithmFailuresOperation } from "./poly.account.algorithm-failures.v1.contract";
 import { polyAccountAlgorithmNetPnlOperation } from "./poly.account.algorithm-net-pnl.v1.contract";
 import {
-	PolyAccountCopySetupOwnerQuerySchema,
 	PolyAccountRecentAttemptsOwnerQuerySchema,
-	polyAccountCopySetupOperation,
 	polyAccountRecentAttemptsOperation,
 } from "./poly.account.copy-operations.v1.contract";
 import { polyAccountMakerLedgerSnapshotOperation } from "./poly.account.maker-ledger-snapshot.v1.contract";
@@ -148,39 +146,6 @@ export const polyAccountReadCopyTradeInvestigationEvidenceOperation =
 		path: "/api/v1/poly/research/copy-trade-investigation/evidence",
 		readOnly: true,
 		accountFrom: "input",
-	});
-
-/**
- * Copy-trade setup for the calling principal's own account (task.1791070959).
- *
- * `accountFrom: "input"` — the caller NAMES the account and `authorize()` then
- * checks a grant against it. This is deliberate and security-relevant: the
- * legacy dashboard/orders routes resolved the tenant from the caller's OWN id
- * with no grant check, and `resolveBillingAccountId` lazily CREATES an account
- * on miss, so a delegated agent silently received its own empty tenant instead
- * of a denial. Sourcing the account from validated input makes that
- * failure mode unreachable, and no GET on this plane can create an account.
- */
-export const polyAccountReadCopySetupOperation = defineAccountReadOperation({
-	...polyAccountCopySetupOperation,
-	requiredScope: ACCOUNT_READ_SCOPE,
-	method: "GET",
-	path: "/api/v1/poly/account/copy-setup",
-	readOnly: true,
-	accountFrom: "input",
-});
-
-/**
- * Owner-session transport for the SAME copy-setup capability. It intentionally
- * shares the operation id and output with the discoverable agent transport;
- * only its empty input, path, and principal-derived account differ.
- */
-export const polyAccountReadCopySetupOwnerOperation =
-	defineAccountReadOperation({
-		...polyAccountReadCopySetupOperation,
-		input: PolyAccountCopySetupOwnerQuerySchema,
-		path: "/api/v1/poly/copy-trade/targets",
-		accountFrom: "principal",
 	});
 
 /**
@@ -650,7 +615,6 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
 	polyAccountReadCopyTradePnlOperation,
 	polyAccountReadCopyTradeInvestigationOperation,
 	polyAccountReadCopyTradeInvestigationEvidenceOperation,
-	polyAccountReadCopySetupOperation,
 	polyAccountReadRecentAttemptsOperation,
 	polyAccountReadCopyTradeOrdersOperation,
 	polyAccountReadPortfolioSnapshotOperation,

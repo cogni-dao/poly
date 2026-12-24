@@ -113,12 +113,6 @@ vi.mock("@/features/wallet-analysis", () => ({
   WalletQuickJump: () => <div>quick jump</div>,
 }));
 
-vi.mock("@/app/(app)/dashboard/_api/fetchCopyTargets", () => ({
-  createCopyTarget: vi.fn(),
-  deleteCopyTarget: vi.fn(),
-  fetchCopyTargets: vi.fn(),
-}));
-
 vi.mock("@/app/(app)/dashboard/_api/fetchTopWallets", () => ({
   fetchTopWallets: vi.fn(),
 }));
@@ -177,20 +171,20 @@ describe("research 'You' wallet wiring (SELF_IS_TRADING_WALLET)", () => {
 
     // "You" leads the trader-comparison headline (slice of 3).
     const comparisonKey = state.capturedQueryKeys.find(
-      (key) => key[0] === "research-trader-comparison"
+      (key) => key[0] === "research-trader-comparison",
     );
     expect(comparisonKey).toBeDefined();
     expect(
-      String(comparisonKey?.[2]).startsWith(TRADING_WALLET.toLowerCase())
+      String(comparisonKey?.[2]).startsWith(TRADING_WALLET.toLowerCase()),
     ).toBe(true);
 
     // The P/L overlay reads its own series endpoint (bug.5065), same "You"-first roster.
     const pnlKey = state.capturedQueryKeys.find(
-      (key) => key[0] === "research-trader-pnl"
+      (key) => key[0] === "research-trader-pnl",
     );
     expect(pnlKey).toBeDefined();
     expect(String(pnlKey?.[2]).startsWith(TRADING_WALLET.toLowerCase())).toBe(
-      true
+      true,
     );
 
     // Distribution comparison probes the trading wallet too.
@@ -198,8 +192,8 @@ describe("research 'You' wallet wiring (SELF_IS_TRADING_WALLET)", () => {
       state.capturedQueryKeys.some(
         (key) =>
           key[0] === "research-distribution-comparison" &&
-          key[1] === TRADING_WALLET.toLowerCase()
-      )
+          key[1] === TRADING_WALLET.toLowerCase(),
+      ),
     ).toBe(true);
 
     expect(state.seriesLabels).toContain("You");
@@ -215,7 +209,7 @@ describe("research 'You' wallet wiring (SELF_IS_TRADING_WALLET)", () => {
     expect(captured).not.toContain(TRADING_WALLET.toLowerCase());
 
     const comparisonKey = state.capturedQueryKeys.find(
-      (key) => key[0] === "research-trader-comparison"
+      (key) => key[0] === "research-trader-comparison",
     );
     // Benchmarks still render for the primary research wallets…
     expect(String(comparisonKey?.[2])).toContain(RN1);
@@ -257,7 +251,7 @@ describe("research 'You' wallet wiring (SELF_IS_TRADING_WALLET)", () => {
         { target_wallet: TRADING_WALLET.toLowerCase() },
       ]);
       const self = wallets.filter(
-        (wallet) => wallet.address === TRADING_WALLET.toLowerCase()
+        (wallet) => wallet.address === TRADING_WALLET.toLowerCase(),
       );
       expect(self).toHaveLength(1);
       expect(self[0]?.label).toBe("You");

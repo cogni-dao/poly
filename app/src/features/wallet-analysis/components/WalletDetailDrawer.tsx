@@ -18,7 +18,6 @@ import Link from "next/link";
 import type { ReactElement } from "react";
 
 import { Sheet, SheetContent, SheetTitle } from "@/components";
-import { CopyWalletButton } from "./CopyWalletButton";
 import { WalletAnalysisSurface } from "./WalletAnalysisSurface";
 
 export type WalletDetailDrawerProps = {
@@ -50,8 +49,6 @@ export function WalletDetailDrawer({
               variant="page"
               size="default"
               headerActions={
-                <>
-                  <CopyWalletButton addr={addr} />
                   <Link
                     href={`/research/w/${addr.toLowerCase()}`}
                     className="inline-flex items-center gap-1 text-primary text-xs underline-offset-2 hover:underline"
@@ -60,7 +57,6 @@ export function WalletDetailDrawer({
                     Open in page
                     <ExternalLink className="size-3" aria-hidden />
                   </Link>
-                </>
               }
             />
           ) : null}

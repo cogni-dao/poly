@@ -70,7 +70,7 @@ export async function authorize(
     principalId: string;
     accountId: string;
     requiredScope: typeof ACCOUNT_READ_SCOPE | AccountWriteScope;
-  }
+  },
 ): Promise<AccountReadAccess | null> {
   const [ownedAccount] = await tx
     .select({ id: billingAccounts.id })
@@ -78,8 +78,8 @@ export async function authorize(
     .where(
       and(
         eq(billingAccounts.id, input.accountId),
-        eq(billingAccounts.ownerUserId, input.principalId)
-      )
+        eq(billingAccounts.ownerUserId, input.principalId),
+      ),
     )
     .limit(1);
 
@@ -99,7 +99,7 @@ export async function authorize(
         AND agent_has_scope(${input.accountId}, ${input.requiredScope})
       ORDER BY (r.revoked_at IS NULL) DESC, r.created_at DESC
       LIMIT 1
-    `)
+    `),
   );
   const row = rows[0];
   return row ? { accessKind: "delegated", grantId: row.id } : null;
@@ -110,7 +110,7 @@ export async function authorize(
  *
  * The owner may write its own account. A delegate needs a live row for the write scope AND a live `account:read` row for exactly this
  * account: Postgres UPDATE needs the row visible, and the delegated write policies (migration 0109) test both scopes with the same
- * `agent_has_scope()`. The returned `grantId` is the WRITE grant, which the copy-setup audit records. This is the whole check: past it,
+ * `agent_has_scope()`. The returned `grantId` is the WRITE grant, which the account-write audit records. This is the whole check: past it,
  * a delegate changes the account the way the owner can. Every denial is null, indistinguishable from an absent account.
  */
 export async function authorizeAccountWrite(
@@ -119,7 +119,7 @@ export async function authorizeAccountWrite(
     principalId: string;
     accountId: string;
     requiredScope: AccountWriteScope;
-  }
+  },
 ): Promise<AccountReadAccess | null> {
   const write = await authorize(tx, input);
   if (!write || write.accessKind === "owner") return write;
@@ -169,7 +169,7 @@ export async function resolveSubjectAccountId(
   input: {
     principalId: string;
     requiredScope: typeof ACCOUNT_READ_SCOPE | AccountWriteScope;
-  }
+  },
 ): Promise<SubjectAccountResolution> {
   const granted = rowsOf<{ account_id: string }>(
     await tx.execute(sql`
@@ -179,12 +179,15 @@ export async function resolveSubjectAccountId(
         AND r.scope = ${input.requiredScope}
         AND r.account_id IS NOT NULL
         AND agent_has_scope(r.account_id, ${input.requiredScope})
-    `)
+    `),
   );
 
   const owned = await resolvePrincipalAccountId(tx, input.principalId);
   const candidates = [
-    ...new Set([...granted.map((row) => row.account_id), ...(owned ? [owned] : [])]),
+    ...new Set([
+      ...granted.map((row) => row.account_id),
+      ...(owned ? [owned] : []),
+    ]),
   ];
 
   if (candidates.length === 1) {
@@ -202,7 +205,7 @@ export async function resolveSubjectAccountId(
  */
 export async function resolvePrincipalAccountId(
   tx: AgentGrantTransaction,
-  principalId: string
+  principalId: string,
 ): Promise<string | null> {
   const [owned] = await tx
     .select({ id: billingAccounts.id })

@@ -22,12 +22,10 @@ import {
   defineAccountReadOperation,
   POLY_ACCOUNT_READ_OPERATIONS,
   POLY_ACCOUNT_WRITE_OPERATIONS,
-  polyAccountReadCopySetupOperation,
-  polyAccountReadCopySetupOwnerOperation,
+  polyAccountReadAlgorithmNetPnlOperation,
   polyAccountReadCopyTradeInvestigationEvidenceOperation,
   polyAccountReadCopyTradeInvestigationOperation,
   polyAccountReadCopyTradePnlOperation,
-  polyAccountReadAlgorithmNetPnlOperation,
   polyAccountReadMarketDeltasOperation,
   polyAccountReadMarketDeltasOwnerOperation,
   polyAccountReadTargetPositionsOperation,
@@ -63,22 +61,6 @@ describe("account-read descriptors", () => {
     );
     expect(polyResearchCopyTradePnlOperation).not.toHaveProperty(
       "requiredScope",
-    );
-  });
-
-  it("serves copy setup to owners and agents as one versioned capability", () => {
-    expect(polyAccountReadCopySetupOwnerOperation.id).toBe(
-      polyAccountReadCopySetupOperation.id,
-    );
-    expect(polyAccountReadCopySetupOwnerOperation.output).toBe(
-      polyAccountReadCopySetupOperation.output,
-    );
-    expect(polyAccountReadCopySetupOperation.accountFrom).toBe("input");
-    expect(polyAccountReadCopySetupOwnerOperation.accountFrom).toBe(
-      "principal",
-    );
-    expect(polyAccountReadCopySetupOwnerOperation.path).toBe(
-      "/api/v1/poly/copy-trade/targets",
     );
   });
 
@@ -119,9 +101,9 @@ describe("account-read descriptors", () => {
       polyAccountReadMarketDeltasOperation.id,
     );
     // The owner transport is deliberately NOT published to agents.
-    expect(
-      Object.values(accountReadDiscoveryEndpoints(ORIGIN)),
-    ).not.toContain(`${ORIGIN}${polyAccountReadMarketDeltasOwnerOperation.path}`);
+    expect(Object.values(accountReadDiscoveryEndpoints(ORIGIN))).not.toContain(
+      `${ORIGIN}${polyAccountReadMarketDeltasOwnerOperation.path}`,
+    );
   });
 
   it("parses market-delta query strings: defaults, 0 limit, string booleans, and rejects out-of-range input", () => {
@@ -169,7 +151,9 @@ describe("account-read descriptors", () => {
 
   it("publishes market deltas in discovery with an agent-readable input and output schema", () => {
     const action = accountReadDiscoveryActions(ORIGIN).readMarketDeltas;
-    expect(action?.endpoint).toBe(`${ORIGIN}/api/v1/poly/account/market-deltas`);
+    expect(action?.endpoint).toBe(
+      `${ORIGIN}/api/v1/poly/account/market-deltas`,
+    );
     expect(action?.auth.requiredScope).toBe("account:read");
     // Positive controls: an empty projection would pass every "does not contain" check.
     expect(JSON.stringify(action?.inputSchema)).toContain("billing_account_id");
@@ -183,16 +167,22 @@ describe("account-read descriptors", () => {
     expect(op.id).toBe("poly.account.algorithm-net-pnl.v1");
     expect(op.accountFrom).toBe("input");
     expect(op.requiredScope).toBe("account:read");
-    expect(POLY_ACCOUNT_READ_OPERATIONS.map((entry) => entry.id)).toContain(op.id);
+    expect(POLY_ACCOUNT_READ_OPERATIONS.map((entry) => entry.id)).toContain(
+      op.id,
+    );
     expect(ACCOUNT_READ_TERMINAL_EVENTS[op.id]).toBe(
       "feature.poly_account.algorithm_net_pnl.complete",
     );
     const action = accountReadDiscoveryActions(ORIGIN).readAlgorithmNetPnl;
-    expect(action?.endpoint).toBe(`${ORIGIN}/api/v1/poly/account/algorithm-net-pnl`);
+    expect(action?.endpoint).toBe(
+      `${ORIGIN}/api/v1/poly/account/algorithm-net-pnl`,
+    );
     expect(JSON.stringify(action?.inputSchema)).toContain("algorithm_id");
     expect(JSON.stringify(action?.outputSchema)).toContain("net_pnl_usdc");
     expect(JSON.stringify(action?.inputSchema)).toContain("per_condition");
-    expect(JSON.stringify(action?.outputSchema)).toContain("decision_config_hashes");
+    expect(JSON.stringify(action?.outputSchema)).toContain(
+      "decision_config_hashes",
+    );
     const account = "9d6b6c9e-6a3b-4b36-8a2e-2f6f9c7d1a01";
     const valid = {
       billing_account_id: account,
@@ -201,9 +191,12 @@ describe("account-read descriptors", () => {
       window_end: "2026-12-13T00:00:00.000Z",
     };
     expect(op.input.safeParse(valid).success).toBe(true);
-    expect(op.input.safeParse({ ...valid, per_condition: "true" }).success).toBe(false);
     expect(
-      op.input.safeParse({ ...valid, mode: "paper", per_condition: "true" }).success,
+      op.input.safeParse({ ...valid, per_condition: "true" }).success,
+    ).toBe(false);
+    expect(
+      op.input.safeParse({ ...valid, mode: "paper", per_condition: "true" })
+        .success,
     ).toBe(true);
     for (const bad of [
       { window_start: "2026-12-13T00:00:00.000Z" },
@@ -216,8 +209,7 @@ describe("account-read descriptors", () => {
   });
 
   it("publishes a read-only, account-scoped, single-scope catalog", () => {
-    // The catalog GROWS as capabilities land (task.1791070959 added copy-setup,
-    // the attempt tape, and the inverted orders list). Asserting an exact
+    // The catalog GROWS as capabilities land (task.1791070959 added the attempt tape, and the inverted orders list). Asserting an exact
     // length would make every new capability look like a regression, so this
     // pins a floor plus the three originally-published ids, and then asserts
     // the per-descriptor invariants over whatever the catalog currently holds.
@@ -383,23 +375,30 @@ describe("discovery projection", () => {
 describe("account-write discovery", () => {
   it("publishes every write descriptor with its poly.-prefixed scope, account:read, and a derived input schema", () => {
     const actions = accountWriteDiscoveryActions(ORIGIN);
-    expect(Object.keys(actions)).toHaveLength(POLY_ACCOUNT_WRITE_OPERATIONS.length);
-    expect(actions.applyCopySetup).toMatchObject({
+    expect(Object.keys(actions)).toHaveLength(
+      POLY_ACCOUNT_WRITE_OPERATIONS.length,
+    );
+    expect(actions.applyAlgorithm).toMatchObject({
       method: "POST",
-      endpoint: `${ORIGIN}/api/v1/poly/account/copy-setup`,
+      endpoint: `${ORIGIN}/api/v1/poly/account/algorithms`,
       auth: {
         type: "bearer",
         requiredScope: "poly.account:write",
         alsoRequires: "account:read",
       },
     });
-    expect(actions.applyCopySetup?.inputSchema).toBeDefined();
+    expect(actions.applyAlgorithm?.inputSchema).toBeDefined();
     // SAME_AS_OWNER: the agent input carries no agent-only knob.
-    expect(JSON.stringify(actions.applyCopySetup?.inputSchema)).not.toContain(
+    expect(JSON.stringify(actions.applyAlgorithm?.inputSchema)).not.toContain(
       "lease_seconds",
     );
+    // task.1791071283: the copy-setup write is gone from discovery.
+    expect(actions.applyCopySetup).toBeUndefined();
     expect(accountWriteDiscoveryEndpoints(ORIGIN)).toMatchObject({
-      copySetupApply: `${ORIGIN}/api/v1/poly/account/copy-setup`,
+      algorithmApply: `${ORIGIN}/api/v1/poly/account/algorithms`,
     });
+    expect(accountWriteDiscoveryEndpoints(ORIGIN)).not.toHaveProperty(
+      "copySetupApply",
+    );
   });
 });

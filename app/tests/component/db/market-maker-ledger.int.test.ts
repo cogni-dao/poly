@@ -113,6 +113,8 @@ async function harness() {
 		positionLifecycle?: string;
 		/** `null` = a row that never got a venue order id (e.g. a CLOB rejection). */
 		orderId?: string | null;
+		/** Old copy-trade position-gap rows stamp this attribute (task.1791071283). */
+		positionGapVersion?: string;
 	}) {
 		const id = randomUUID();
 		const createdAt = new Date(Date.now() - row.ageMinutes * 60_000);
@@ -132,6 +134,9 @@ async function harness() {
 				size_usdc: 2.35,
 				limit_price: 0.47,
 				quote_level: "0",
+				...(row.positionGapVersion
+					? { position_gap_version: row.positionGapVersion }
+					: {}),
 			},
 			...(row.shares ? { shares: row.shares, price: row.price ?? "0.47" } : {}),
 			...(row.positionLifecycle
@@ -324,6 +329,29 @@ describe("market-maker ledger identity (real PostgreSQL)", () => {
 			.sort();
 		expect(stale).toEqual([old, mirror].sort());
 		expect(stale).not.toContain(young);
+	});
+
+	it("selects an old open position_gap_version=3 row for the 2-minute TTL cancel (task.1791071283)", async () => {
+		const h = await harness();
+		const orphan = await h.seed({
+			status: "open",
+			ageMinutes: 5,
+			family: false,
+			target: randomUUID(),
+			positionGapVersion: "3",
+		});
+		const fresh = await h.seed({
+			status: "open",
+			ageMinutes: 1,
+			family: false,
+			target: randomUUID(),
+			positionGapVersion: "3",
+		});
+		const stale = (await h.ledger.findStaleOpen({ max_age_minutes: 2 }))
+			.filter((row) => row.billing_account_id === h.account)
+			.map((row) => row.client_order_id);
+		expect(stale).toContain(orphan);
+		expect(stale).not.toContain(fresh);
 	});
 
 	it("reads realized holdings and foreign exposure in one market", async () => {

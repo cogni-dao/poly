@@ -38,9 +38,7 @@ export interface EnvValidationMeta {
   invalid: string[];
 }
 
-export type ResearchPrewarmDisabledReason =
-  | "non_prod_default"
-  | "env_disabled";
+export type ResearchPrewarmDisabledReason = "non_prod_default" | "env_disabled";
 
 export interface ResearchPrewarmState {
   enabled: boolean;
@@ -169,34 +167,34 @@ export const serverSchema = z.object({
   // emptyToUndefined: compose passes "" through for unset vars — treat as absent.
   DB_POOL_MAX: z.preprocess(
     emptyToUndefined,
-    z.coerce.number().int().positive().default(1)
+    z.coerce.number().int().positive().default(1),
   ),
   // bug.5093: app pool idle timeout override; absent = 2 s on candidate-a/preview, db-client default elsewhere.
   DB_POOL_IDLE_TIMEOUT_SECONDS: z.preprocess(
     emptyToUndefined,
-    z.coerce.number().int().positive().optional()
+    z.coerce.number().int().positive().optional(),
   ),
   DB_SERVICE_POOL_MAX: z.preprocess(
     emptyToUndefined,
-    z.coerce.number().int().positive().optional()
+    z.coerce.number().int().positive().optional(),
   ),
   DB_READ_POOL_MAX: z.preprocess(
     emptyToUndefined,
-    z.coerce.number().int().positive().optional()
+    z.coerce.number().int().positive().optional(),
   ),
   // Per-POD ceiling on service_poly backends (service + read + leader) when NO pool
   // limits are injected. Default 3 = service 1 + read 1 + leader 1, leaving one spare
   // under the shared-tier service role (4). Minimum 3 (leader + one connection per pool).
   DB_SERVICE_ROLE_BUDGET: z.preprocess(
     emptyToUndefined,
-    z.coerce.number().int().min(3).default(3)
+    z.coerce.number().int().min(3).default(3),
   ),
   // bug.5129: trading hot-path pool (authorize, venue lookup, order mark writes) on
   // service_poly. Absent = the per-DEPLOY_ENVIRONMENT table in
   // adapters/server/db/service-role-budget.ts (TRADING_POOL_BY_DEPLOY_ENV); 0 = off.
   DB_TRADING_POOL_MAX: z.preprocess(
     emptyToUndefined,
-    z.coerce.number().int().min(0).optional()
+    z.coerce.number().int().min(0).optional(),
   ),
 
   // NextAuth secret (required for JWT signing)
@@ -421,13 +419,6 @@ export const serverSchema = z.object({
   POLY_PAPER_PROJECTION_ENABLED: z
     .enum(["true", "false"])
     .default("false")
-    .transform((v) => v === "true"),
-
-  // Copy-mirror background workers (bug.5138 / task.1791071095). Default ON;
-  // set false on maker-only lanes to skip mirror reconcilers and copy sweeps.
-  POLY_COPY_MIRROR_ENABLED: z
-    .enum(["true", "false"])
-    .default("true")
     .transform((v) => v === "true"),
 
   // Live-forward trader observation writer (bug.5297). Default ON so

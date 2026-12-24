@@ -63,42 +63,15 @@ import {
 } from "@tests/_fixtures/db/account-grants";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { eq, inArray } from "drizzle-orm";
-import { NextRequest } from "next/server";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-
-vi.mock("@/app/_lib/auth/session", () => ({
-  getSessionUser: vi.fn(),
-}));
-
-// Keep the real DB resolver while avoiding unrelated application background jobs.
-vi.mock("@/bootstrap/container", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/bootstrap/container")>();
-  const { makeLogger } = await import("@/shared/observability");
-  const wrapperDeps = {
-    log: makeLogger({ component: "copy-operations-delegated-rls-test" }),
-    clock: { now: () => "2026-10-04T00:00:00.000Z" },
-    config: { unhandledErrorPolicy: "rethrow" as const },
-  };
-  return { ...actual, getContainer: () => wrapperDeps };
-});
-
-const { unexpectedRedisConstruction } = vi.hoisted(() => ({
-  unexpectedRedisConstruction: vi.fn(function UnexpectedRedisConstruction() {
-    throw new Error("Delegated RLS test must not boot application Redis");
-  }),
-}));
-vi.mock("ioredis", () => ({ default: unexpectedRedisConstruction }));
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { Database } from "@/adapters/server/db/client";
 import { getAppDb, withTenantScope } from "@/adapters/server/db/client";
-import { getSessionUser } from "@/app/_lib/auth/session";
-import { PATCH as updateCopyTarget } from "@/app/api/v1/poly/copy-trade/targets/[id]/route";
 import type { AgentGrantTransaction } from "@/features/agent-grants/authorization";
-import { targetIdFromWallet } from "@/shared/util/poly-target-id";
-import { getCopySetupForAccount } from "@/features/wallet-analysis/server/copy-setup-read";
 import { getRecentAttemptsForAccount } from "@/features/wallet-analysis/server/copy-trade-attempts-read";
 import { listCopyTradeOrdersForAccount } from "@/features/wallet-analysis/server/copy-trade-orders-read";
 import { billingAccounts, users } from "@/shared/db/schema";
+import { targetIdFromWallet } from "@/shared/util/poly-target-id";
 
 type Principal = { userId: string; name: string };
 type Tenant = Principal & { billingAccountId: string };
@@ -150,25 +123,7 @@ describe("copy-operations delegated RLS", () => {
 
   const targetWalletA = walletAddress();
   const targetWalletB = walletAddress();
-  const positionGapTargetA = targetIdFromWallet(
-    targetWalletA as `0x${string}`,
-  );
-  const copySetupBinding = {
-    resolveEffectiveKind: (
-      _wallet: `0x${string}`,
-      kind:
-        | "auto"
-        | "min_bet"
-        | "target_percentile_scaled"
-        | "position_gap"
-        | "mirror_fill_exact",
-    ) => (kind === "auto" ? ("target_percentile_scaled" as const) : kind),
-    implementationRevision: {
-      status: "available" as const,
-      build_sha: "0123456789abcdef0123456789abcdef01234567",
-    },
-  };
-
+  const positionGapTargetA = targetIdFromWallet(targetWalletA as `0x${string}`);
   beforeAll(async () => {
     db = getAppDb();
     const seedDb = getSeedDb();
@@ -464,7 +419,8 @@ describe("copy-operations delegated RLS", () => {
         sleeveBudgetUsdc: 200,
         intents: [],
         lockedOverweights: [],
-        diagnostics: [{
+        diagnostics: [
+          {
           conditionId: "condition-a",
           tokenId: "token-a",
           cohortId: "cohort-a",
@@ -477,7 +433,8 @@ describe("copy-operations delegated RLS", () => {
           limitPrice: 0.79,
           floorNotionalUsdc: 3.95,
           minimumSleeveUsdc: 53.31,
-        }],
+          },
+        ],
         minimumFeasibleSleeveUsdc: 53.31,
       },
       startedAt: new Date("2026-10-05T00:04:01.000Z"),
@@ -744,85 +701,6 @@ describe("copy-operations delegated RLS", () => {
       run(tx as AgentGrantTransaction),
     );
 
-  it("copy-setup: owner and delegate get identical non-empty setup", async () => {
-    const owner = await asTx(ownerA.userId, (tx) =>
-      getCopySetupForAccount(tx, ownerA.billingAccountId, copySetupBinding),
-    );
-    const delegated = await asTx(delegate.userId, (tx) =>
-      getCopySetupForAccount(tx, ownerA.billingAccountId, copySetupBinding),
-    );
-
-    expect(owner).not.toBeNull();
-    expect(owner?.targets.length).toBeGreaterThan(0);
-    expect(owner?.targets[0]?.target_wallet).toBe(targetWalletA);
-    // The two sources are joined: policy from targets, caps from wallet grants.
-    expect(owner?.wallet_safety.status).toBe("active");
-    expect(owner?.targets[0]?.activation.status).toBe("eligible");
-    expect(owner?.targets[0]?.policy.declared_kind).toBe("position_gap");
-    expect(owner?.targets[0]?.policy.effective_kind).toBe("position_gap");
-    expect(owner?.targets[0]?.policy.portfolio_budget).toEqual({
-      configured_budget_usdc: 200,
-      effective_budget_usdc: 200,
-      allocation_status: "reserved",
-      effective_budget_observed_at: "2026-10-05T00:02:00.000Z",
-      observation_status: "observed",
-    });
-    expect(owner?.budget_allocation).toMatchObject({
-      position_gap_target_count: 1,
-      explicit_budget_total_usdc: 200,
-      mirror_nav_usdc: 500,
-      effective_budget_total_usdc: 200,
-      observation_status: "observed",
-    });
-    expect(owner?.targets[0]?.policy.implementation_revision).toEqual(
-      copySetupBinding.implementationRevision,
-    );
-    expect(owner?.targets[0]?.position_gap_runtime).toMatchObject({
-      status: "observed",
-      snapshot: { completeness: "complete", freshness: "fresh" },
-      plan: {
-        status: "no_feasible_position",
-        eligible_net_nav_usdc: 500,
-        target_complete_set_value_usdc: 125,
-        target_pusd_balance_usdc: 2_000,
-        target_usdce_balance_usdc: 25,
-        target_total_wealth_usdc: 2_650,
-        target_balance_source_block: 98_765_432,
-        sleeve_budget_usdc: 200,
-        minimum_feasible_sleeve_usdc: 53.31,
-      },
-      execution: {
-        submitted_order_count: 1,
-        fill_accounting: {
-          status: "verified",
-          source: "data_api_activity_position",
-          matched_order_count: 1,
-          realized_shares: 9.3,
-          realized_entry_notional_usdc: 0.009295,
-        },
-        recent_orders_truncated: false,
-        recent_orders: [
-          expect.objectContaining({
-            action_id: positionGapActionA,
-            order_id: "copy-ops-order-a",
-            realized_fill_price: 0.00099946,
-            fees_usdc: 0.00046,
-            fill_accounting: expect.objectContaining({
-              status: "verified",
-              source: "data_api_activity_position",
-            }),
-          }),
-        ],
-      },
-      position_count: 1,
-    });
-
-    // Parity is structural: same saved facts for both principals.
-    expect(delegated?.targets).toEqual(owner?.targets);
-    expect(delegated?.wallet_safety).toEqual(owner?.wallet_safety);
-    expect(delegated?.budget_allocation).toEqual(owner?.budget_allocation);
-  });
-
   it("orders: withholds unsupported target-only LIVE metadata and preserves cancellation", async () => {
     const orders = await asTx(ownerA.userId, (tx) =>
       listCopyTradeOrdersForAccount(
@@ -841,233 +719,6 @@ describe("copy-operations delegated RLS", () => {
       status: "canceled",
       error: "position_gap_reconciled",
     });
-  });
-
-  it("copy-setup: a cross-tenant read is denied, not silently emptied", async () => {
-    // Tenant B's owner asking for account A sees nothing at all. RLS removes
-    // both the targets and the caps, so the capability reports not-found rather
-    // than an account that looks unconfigured.
-    const leaked = await asTx(ownerB.userId, (tx) =>
-      getCopySetupForAccount(tx, ownerA.billingAccountId, copySetupBinding),
-    );
-    expect(leaked).toBeNull();
-  });
-
-  it("copy-setup: marks a malformed latest plan unavailable", async () => {
-    const malformedRunId = randomUUID();
-    await getSeedDb().insert(polyPositionGapRuns).values({
-      id: malformedRunId,
-      billingAccountId: ownerA.billingAccountId,
-      createdByUserId: ownerA.userId,
-      targetId: targetIdFromWallet(targetWalletA as `0x${string}`),
-      triggerReasons: ["safety_timer"],
-      targetSnapshot: { complete: true },
-      budgetUsdc: "200",
-      walletCashUsdcAtStart: "250",
-      status: "completed",
-      plan: {},
-      startedAt: new Date("2098-01-01T00:00:00.000Z"),
-    });
-    try {
-      const setup = await asTx(ownerA.userId, (tx) =>
-        getCopySetupForAccount(tx, ownerA.billingAccountId, copySetupBinding),
-      );
-      expect(setup?.targets[0]?.position_gap_runtime).toEqual({
-        status: "unavailable",
-        reason: "invalid_reconciliation_record",
-      });
-    } finally {
-      await getSeedDb()
-        .delete(polyPositionGapRuns)
-        .where(eq(polyPositionGapRuns.id, malformedRunId));
-    }
-  });
-
-  it("copy-setup: keeps a stale safety run explicit for owner and delegate", async () => {
-    const safetyRunId = randomUUID();
-    await getSeedDb().insert(polyPositionGapRuns).values({
-      id: safetyRunId,
-      billingAccountId: ownerA.billingAccountId,
-      createdByUserId: ownerA.userId,
-      targetId: targetIdFromWallet(targetWalletA as `0x${string}`),
-      triggerReasons: ["safety_timer"],
-      targetSnapshotId: "stale-snapshot",
-      targetSnapshotExpiresAt: new Date("2026-01-01T00:00:00.000Z"),
-      targetSnapshot: { complete: true },
-      budgetUsdc: "200",
-      eligibleNetNavUsdc: "500",
-      scale: "0.4",
-      walletCashUsdcAtStart: "250",
-      status: "halted",
-      plan: {
-        status: "blocked",
-        blockReason: "stale_snapshot",
-        eligibleNetNavUsdc: 500,
-        scale: 0.4,
-        sleeveBudgetUsdc: 0,
-        intents: [],
-        diagnostics: [],
-        lockedOverweights: [],
-        minimumFeasibleSleeveUsdc: null,
-      },
-      startedAt: new Date("2098-01-02T00:00:00.000Z"),
-    });
-    try {
-      const owner = await asTx(ownerA.userId, (tx) =>
-        getCopySetupForAccount(tx, ownerA.billingAccountId, copySetupBinding),
-      );
-      const delegated = await asTx(delegate.userId, (tx) =>
-        getCopySetupForAccount(tx, ownerA.billingAccountId, copySetupBinding),
-      );
-      expect(owner?.targets[0]?.position_gap_runtime).toMatchObject({
-        status: "observed",
-        snapshot: { freshness: "stale" },
-        plan: { status: "blocked", block_reason: "stale_snapshot", sleeve_budget_usdc: 200 },
-      });
-      expect(delegated?.targets[0]?.position_gap_runtime).toEqual(
-        owner?.targets[0]?.position_gap_runtime,
-      );
-    } finally {
-      await getSeedDb()
-        .delete(polyPositionGapRuns)
-        .where(eq(polyPositionGapRuns.id, safetyRunId));
-    }
-  });
-
-  it("copy-setup: `auto` policy uses the injected runtime resolver", async () => {
-    const setup = await asTx(ownerB.userId, (tx) =>
-      getCopySetupForAccount(tx, ownerB.billingAccountId, copySetupBinding),
-    );
-    const policy = setup?.targets[0]?.policy;
-    expect(policy?.declared_kind).toBe("auto");
-    expect(policy?.effective_kind).toBe("target_percentile_scaled");
-    expect(policy?.resolution).toBe("auto_snapshot");
-  });
-
-  it("copy-setup: reports an account and every position-gap target as blocked when holdings attribution is ambiguous", async () => {
-    const secondTargetId = randomUUID();
-    await getSeedDb().insert(polyCopyTradeTargets).values({
-      id: secondTargetId,
-      billingAccountId: ownerA.billingAccountId,
-      createdByUserId: ownerA.userId,
-      targetWallet: walletAddress(),
-      mirrorFilterPercentile: 80,
-      mirrorMaxUsdcPerTrade: "7.50",
-      sizingPolicyKind: "position_gap",
-      mirrorCapitalBudgetUsdc: "100.00",
-      mirrorActivatedAt: new Date("2026-10-06T00:00:00.000Z"),
-    });
-
-    try {
-      const setup = await asTx(ownerA.userId, (tx) =>
-        getCopySetupForAccount(tx, ownerA.billingAccountId, copySetupBinding),
-      );
-
-      expect(setup?.budget_allocation).toMatchObject({
-        position_gap_target_count: 2,
-        mirror_nav_usdc: null,
-        effective_budget_total_usdc: null,
-        observation_status: "blocked_multi_target",
-      });
-      expect(
-        setup?.targets
-          .filter((target) => target.policy.effective_kind === "position_gap")
-          .map((target) => target.policy.portfolio_budget),
-      ).toEqual([
-        expect.objectContaining({
-          effective_budget_usdc: null,
-          allocation_status: "blocked_multi_target",
-          observation_status: "blocked_multi_target",
-        }),
-        expect.objectContaining({
-          effective_budget_usdc: null,
-          allocation_status: "blocked_multi_target",
-          observation_status: "blocked_multi_target",
-        }),
-      ]);
-    } finally {
-      await getSeedDb()
-        .delete(polyCopyTradeTargets)
-        .where(eq(polyCopyTradeTargets.id, secondTargetId));
-    }
-  });
-
-  it("target PATCH rejects stale saves and clears the prior position-gap baseline", async () => {
-    const deterministicTargetId = targetIdFromWallet(
-      targetWalletA as `0x${string}`,
-    );
-    await getSeedDb().insert(polyCopyTargetConditionBaseline).values({
-      billingAccountId: ownerA.billingAccountId,
-      targetId: deterministicTargetId,
-      conditionId: "condition-before-policy-change",
-      baselineTargetPositionUsdc: "125.00",
-      capturedAtFillId: "baseline-before-policy-change",
-    });
-
-    const [before] = await getSeedDb()
-      .select({ activatedAt: polyCopyTradeTargets.mirrorActivatedAt })
-      .from(polyCopyTradeTargets)
-      .where(eq(polyCopyTradeTargets.id, targetA));
-    expect(before).toBeDefined();
-
-    vi.mocked(getSessionUser).mockResolvedValue({
-      id: ownerA.userId,
-      walletAddress: walletAddress(),
-    });
-    const body = {
-      sizing_policy_kind: "position_gap",
-      expected_mirror_activated_at: before?.activatedAt.toISOString(),
-      mirror_filter_percentile: 80,
-      mirror_max_usdc_per_trade: 7.5,
-      target_range_max_usdc: 100,
-      mirror_max_alloc_per_condition_usdc: 10,
-      mirror_capital_budget_usdc: 125,
-    };
-
-    const first = await updateCopyTarget(
-      new NextRequest(
-        `http://localhost:3000/api/v1/poly/copy-trade/targets/${targetA}`,
-        {
-          method: "PATCH",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-        },
-      ),
-      { params: Promise.resolve({ id: targetA }) },
-    );
-    expect(first.status).toBe(200);
-    expect(await first.json()).toMatchObject({
-      target: {
-        target_id: targetA,
-        sizing_policy_kind: "position_gap",
-        target_range_max_usdc: 100,
-        mirror_max_alloc_per_condition_usdc: 10,
-        mirror_capital_budget_usdc: 125,
-      },
-    });
-
-    const baselines = await getSeedDb()
-      .select()
-      .from(polyCopyTargetConditionBaseline)
-      .where(
-        eq(polyCopyTargetConditionBaseline.targetId, deterministicTargetId),
-      );
-    expect(baselines).toHaveLength(0);
-
-    const stale = await updateCopyTarget(
-      new NextRequest(
-        `http://localhost:3000/api/v1/poly/copy-trade/targets/${targetA}`,
-        {
-          method: "PATCH",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-        },
-      ),
-      { params: Promise.resolve({ id: targetA }) },
-    );
-    expect(stale.status).toBe(409);
-    expect(await stale.json()).toMatchObject({ code: "stale_target_policy" });
-    expect(unexpectedRedisConstruction).not.toHaveBeenCalled();
   });
 
   it("recent-attempts: the tape SHOWS skips, which the fills ledger cannot", async () => {

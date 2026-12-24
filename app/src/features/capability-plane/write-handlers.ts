@@ -16,11 +16,9 @@ import type { PolyAccountWriteOperationId } from "@cogni/poly-node-contracts";
 import { EVENT_NAMES, type EventName } from "@/shared/observability";
 
 export const ACCOUNT_WRITE_TERMINAL_EVENTS: Record<
-  PolyAccountWriteOperationId,
-  EventName
+	PolyAccountWriteOperationId,
+	EventName
 > = {
 	"poly.account.algorithms-apply.v1":
 		EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE,
-  "poly.account.copy-setup-apply.v1":
-    EVENT_NAMES.POLY_ACCOUNT_COPY_SETUP_APPLY_COMPLETE,
 };

@@ -15,7 +15,7 @@ stay until the contract migration.
   function the 11 delegated SELECT policies call, so the app check and row-level security cannot disagree.
 - `authorizeAccountWrite(tx, { principalId, accountId, requiredScope })` — the account-WRITE decision (story.5037), composed from `authorize()`:
   the owner, or a delegate holding a live write-scope row (`poly.account:write`) AND a live `account:read` row for exactly this account. Returns the
-  WRITE grant id, which the copy-setup audit records. Migration 0109's delegated INSERT/UPDATE policies test both scopes with the same
+  WRITE grant id, which the account-write audit records. Migration 0109's delegated INSERT/UPDATE policies test both scopes with the same
   `agent_has_scope()`, and nothing else.
 - `resolveSubjectAccountId(tx, { principalId, requiredScope })` — the account an `accountFrom: "principal"` operation is about.
 - `resolvePrincipalAccountId(tx, principalId)` — the account a principal owns.

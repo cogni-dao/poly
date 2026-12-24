@@ -29,7 +29,6 @@ import {
 import { sql } from "drizzle-orm";
 import type { Logger } from "pino";
 import { NODE_AI_PRINCIPAL_ID } from "@/bootstrap/capabilities/market-delta-node-ai-reader";
-import { sizingPolicyKindForTargetWallet } from "@/bootstrap/jobs/copy-trade-mirror.job";
 import { resolveMarketMakerEntryConfig } from "@/bootstrap/jobs/market-maker-quote.job";
 import {
 	type MakerRunningFacts,
@@ -41,7 +40,6 @@ import {
 } from "@/features/algorithms/market-maker/twin";
 import {
 	ACCOUNT_READ_TERMINAL_EVENTS,
-	algorithmImplementationRevision,
 	executeAccountRead,
 } from "@/features/capability-plane";
 import { algorithmInventoryHandler } from "@/features/capability-plane/algorithm-control-handler";
@@ -139,15 +137,7 @@ export function createNodeAiMakerReads(deps: {
 			rawInput: { billing_account_id: billingAccountId },
 			eventName:
 				ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadAlgorithmsOperation.id],
-			handler: algorithmInventoryHandler(
-				{
-					resolveEffectiveKind: sizingPolicyKindForTargetWallet,
-					implementationRevision: algorithmImplementationRevision(
-						deps.buildSha,
-					),
-				},
-				deps.environment,
-			),
+			handler: algorithmInventoryHandler(deps.environment),
 		});
 		if (outcome.status === "denied" || outcome.status === "not_found")
 			return { status: "authority_unavailable" };

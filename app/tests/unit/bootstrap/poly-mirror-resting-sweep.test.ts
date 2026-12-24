@@ -67,6 +67,37 @@ describe("startRestingSweep singleton (bug.5057)", () => {
 		expect(b.find.mock.calls.length).toBe(1 + 2);
 	});
 
+	it("cancels an orphaned open position-gap order from the stale list by TTL, with no copy-mirror exclusion (task.1791071283)", async () => {
+		vi.useFakeTimers();
+		const orphan = {
+			client_order_id: "pg-v3-orphan",
+			order_id: "ord-pg-v3",
+			status: "open",
+			billing_account_id: "207795de-891c-4791-9f8b-aa0f0bcc4911",
+			target_id: "t1",
+			market_id: "m1",
+			token_id: "tok",
+			created_at: new Date(0),
+			mode: "live" as const,
+			limit_price: 0.5,
+		};
+		const find = vi.fn().mockResolvedValueOnce([orphan]).mockResolvedValue([]);
+		const cancel = vi.fn().mockResolvedValue(undefined);
+		const markCanceled = vi.fn().mockResolvedValue(undefined);
+		stops.push(
+			startRestingSweep({
+				ledger: { findStaleOpen: find, markCanceled } as never,
+				cancelOrderFor: vi.fn().mockResolvedValue(cancel),
+				logger: fakeLogger(),
+				metrics: { incr: vi.fn(), observeDurationMs: vi.fn() } as never,
+				intervalMs: 1_000,
+			}),
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(find).toHaveBeenCalledWith({ max_age_minutes: 2 });
+		expect(cancel).toHaveBeenCalledWith("ord-pg-v3");
+	});
+
 	it("does not re-enter a tick that is still running", async () => {
 		vi.useFakeTimers();
 		let release: (() => void) | undefined;
@@ -131,13 +162,9 @@ describe("startRestingSweep singleton (bug.5057)", () => {
 				} as never,
 				metrics: { incr: vi.fn(), observeDurationMs: vi.fn() } as never,
 				intervalMs: 1_000,
-				excludeCopyMirror: true,
 			}),
 		);
-		expect(find).toHaveBeenCalledWith({
-			max_age_minutes: 2,
-			excludeCopyMirror: true,
-		});
+		expect(find).toHaveBeenCalledWith({ max_age_minutes: 2 });
 		// Tick 1 only had null order_id -> zero executor resolution attempts
 		expect(cancelOrderFor).not.toHaveBeenCalled();
 		await vi.advanceTimersByTimeAsync(1_000);

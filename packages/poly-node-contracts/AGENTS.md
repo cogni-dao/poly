@@ -42,9 +42,7 @@ Poly-node-scoped Zod route contracts. Carved out of shared `@cogni/node-contract
 The `poly.*.v1.contract.ts` files re-exported via `src/index.ts`:
 
 - `poly.account-write.v1.contract` — the account-WRITE catalog (`POLY_ACCOUNT_WRITE_OPERATIONS`), the write descriptor type and `POLY_ACCOUNT_WRITE_SCOPE` (`poly.account:write`), story.5037.
-- `poly.account.copy-setup-apply.v1.contract` — `POST /api/v1/poly/account/copy-setup`; create, tune or disable one copy target; an agent with `poly.account:write` can do what the owner can.
 - `poly.copy-trade.orders.v1.contract`
-- `poly.copy-trade.targets.v1.contract`
 - `poly.research-trader-comparison.v1.contract` — `GET /api/v1/poly/research/trader-comparison`; up to three research wallets with Polymarket-native windowed P/L plus saved-observation fill count/notional for the research comparison board.
 - `poly.research-trader-pnl.v1.contract` — `GET /api/v1/poly/research/trader-pnl`; up to three wallets' saved Polymarket-native P/L series, server-downsampled, for the research P/L overlay (bug.5065).
 - `poly.research-report.v1.contract`

@@ -57,7 +57,10 @@ import {
 } from "@cogni/poly-node-contracts";
 import { type SQL, sql } from "drizzle-orm";
 import type { AgentGrantTransaction } from "@/features/agent-grants/authorization";
-import { positionMetadataRequestKey, readPositionMetadata } from "./position-metadata-read";
+import {
+	positionMetadataRequestKey,
+	readPositionMetadata,
+} from "./position-metadata-read";
 
 const STATEMENT_TIMEOUT_MS = 10_000;
 
@@ -103,7 +106,7 @@ export function encodeAttemptCursor(cursor: AttemptCursor): string {
 export function decodeAttemptCursor(value: string): AttemptCursor {
   try {
     const parsed: unknown = JSON.parse(
-      Buffer.from(value, "base64url").toString("utf8")
+      Buffer.from(value, "base64url").toString("utf8"),
     );
     if (!parsed || typeof parsed !== "object") throw new Error("invalid");
     const record = parsed as Record<string, unknown>;
@@ -194,9 +197,7 @@ function modeFilter(value: PolyAccountRecentAttemptsQuery["mode"]): SQL {
   return value === "all" ? sql`TRUE` : sql`d.mode = ${value}`;
 }
 
-function outcomeFilter(
-  value: PolyAccountRecentAttemptsQuery["outcome"]
-): SQL {
+function outcomeFilter(value: PolyAccountRecentAttemptsQuery["outcome"]): SQL {
   return value === "all" ? sql`TRUE` : sql`d.outcome = ${value}`;
 }
 
@@ -227,7 +228,7 @@ function targetFilter(targetId: string | undefined): SQL {
 }
 
 function algorithmFilter(
-  algorithmId: PolyAccountRecentAttemptsQuery["algorithm_id"]
+  algorithmId: PolyAccountRecentAttemptsQuery["algorithm_id"],
 ): SQL {
   return algorithmId === undefined
     ? sql`TRUE`
@@ -242,7 +243,7 @@ export function copyTradeAttemptsSelect(
   query: PolyAccountRecentAttemptsQuery,
   capturedAt: string,
   cursor: AttemptCursor | null,
-  limit: number
+  limit: number,
 ): SQL {
   const resolvedIntendedToken = sql`COALESCE(
     NULLIF(d.intent->>'token_id', ''),
@@ -409,8 +410,7 @@ export function toExecuted(row: AttemptRow): PolyCopyTradeAttempt["executed"] {
       rawNotional !== null &&
       rawNotional > 0;
     const price = positionGapV3 && !verifiedPositionGapFill ? null : rawPrice;
-    const shares =
-      positionGapV3 && !verifiedPositionGapFill ? null : rawShares;
+    const shares = positionGapV3 && !verifiedPositionGapFill ? null : rawShares;
     const fillAccounting = positionGapV3
       ? verifiedPositionGapFill
         ? {
@@ -448,8 +448,8 @@ export function toExecuted(row: AttemptRow): PolyCopyTradeAttempt["executed"] {
         ? verifiedPositionGapFill
           ? rawNotional
           : null
-        : rawNotional ??
-          (price !== null && shares !== null ? price * shares : null),
+        : (rawNotional ??
+          (price !== null && shares !== null ? price * shares : null)),
       fill_accounting: fillAccounting,
       terminal_reason: row.exec_terminal_reason,
       synced_at: toIso(row.exec_synced_at),
@@ -481,7 +481,7 @@ function toMark(row: AttemptRow): PolyCopyTradeAttempt["mark"] {
 }
 
 function toResolution(
-  row: AttemptRow
+  row: AttemptRow,
 ): PolyCopyTradeAttempt["outcome_resolution"] {
   if (row.intended_token_id === null) {
     return { availability: "unavailable", reason: "no_token_id_on_attempt" };
@@ -517,7 +517,8 @@ function normalizeMakerQuotes(raw: unknown): PolyAttemptQuoteLeg[] {
   for (const item of parsed) {
     if (!item || typeof item !== "object") continue;
     const record = item as Record<string, unknown>;
-    const tokenId = typeof record.tokenId === "string" ? record.tokenId.trim() : "";
+    const tokenId =
+      typeof record.tokenId === "string" ? record.tokenId.trim() : "";
     const limitPrice = Number(record.limitPrice);
     const shares = Number(record.shares);
     if (
@@ -563,9 +564,12 @@ function foldIntended(row: AttemptRow): PolyCopyTradeAttempt["intended"] {
           }
         })()
       : row.intended_cancels;
-  const cancelCount = Array.isArray(cancelsParsed) ? cancelsParsed.length : undefined;
+  const cancelCount = Array.isArray(cancelsParsed)
+    ? cancelsParsed.length
+    : undefined;
   const detail =
-    typeof row.intended_detail === "string" && row.intended_detail.trim().length > 0
+    typeof row.intended_detail === "string" &&
+    row.intended_detail.trim().length > 0
       ? row.intended_detail.trim().slice(0, 160)
       : undefined;
 
@@ -583,7 +587,8 @@ function foldIntended(row: AttemptRow): PolyCopyTradeAttempt["intended"] {
   } else if (quotes.length >= 2) {
     const uniqueSides = new Set(quotes.map((q) => q.side));
     foldedSide =
-      foldedSide ?? (uniqueSides.size === 1 ? (firstQuote?.side ?? null) : null);
+      foldedSide ??
+      (uniqueSides.size === 1 ? (firstQuote?.side ?? null) : null);
     sizeUsdc =
       sizeUsdc ??
       Math.round(quotes.reduce((sum, q) => sum + q.size_usdc, 0) * 1_000_000) /
@@ -607,14 +612,16 @@ const CONDITION_HEX_RE = /^0x[0-9a-f]{64}$/;
 const PLACEHOLDER_TITLE_RE =
   /^(UNKNOWN|Polymarket|Market 0x[0-9a-f]+([.][.][.])?)$/i;
 
-function isMissingOrPlaceholderTitle(title: string | null | undefined): boolean {
+function isMissingOrPlaceholderTitle(
+	title: string | null | undefined,
+): boolean {
   const trimmed = title?.trim() ?? "";
   return trimmed.length === 0 || PLACEHOLDER_TITLE_RE.test(trimmed);
 }
 
 export function foldCorrelatedFillStatus(
   statuses: readonly string[],
-  hasFilledShares: boolean
+  hasFilledShares: boolean,
 ): string {
   if (statuses.length > 0 && statuses.every((s) => s === "filled")) {
     return "filled";
@@ -628,7 +635,7 @@ export function foldCorrelatedFillStatus(
   }
   return (
     ["error", "open", "pending", "canceled"].find((candidate) =>
-      statuses.includes(candidate)
+      statuses.includes(candidate),
     ) ??
     statuses[0] ??
     "error"
@@ -657,7 +664,9 @@ type CorrelatedFillAggregateRow = {
 
 function parseStatuses(raw: unknown): string[] {
   if (Array.isArray(raw)) {
-    return raw.filter((v): v is string => typeof v === "string" && v.length > 0);
+    return raw.filter(
+      (v): v is string => typeof v === "string" && v.length > 0,
+    );
   }
   if (typeof raw === "string") {
     const trimmed = raw.trim();
@@ -665,13 +674,18 @@ function parseStatuses(raw: unknown): string[] {
       try {
         const parsed: unknown = JSON.parse(trimmed);
         return Array.isArray(parsed)
-          ? parsed.filter((v): v is string => typeof v === "string" && v.length > 0)
+          ? parsed.filter(
+              (v): v is string => typeof v === "string" && v.length > 0,
+            )
           : [];
       } catch {
         return [];
       }
     }
-    return trimmed.replace(/^\{|\}$/g, "").split(",").filter(Boolean);
+    return trimmed
+      .replace(/^\{|\}$/g, "")
+      .split(",")
+      .filter(Boolean);
   }
   return [];
 }
@@ -679,20 +693,31 @@ function parseStatuses(raw: unknown): string[] {
 async function hydrateMissingConditionTitles(
   tx: AgentGrantTransaction,
   page: AttemptRow[],
-  capturedAt: string
+  capturedAt: string,
 ): Promise<void> {
   const missingCids = [
     ...new Set(
       page
         .filter((row) => isMissingOrPlaceholderTitle(row.market_title))
-        .map((row) => (row.market_id ?? "").replace(/^prediction-market:polymarket:/, "").trim().toLowerCase())
-        .filter((cid) => CONDITION_HEX_RE.test(cid))
+        .map((row) =>
+          (row.market_id ?? "")
+            .replace(/^prediction-market:polymarket:/, "")
+            .trim()
+            .toLowerCase(),
+        )
+        .filter((cid) => CONDITION_HEX_RE.test(cid)),
     ),
   ];
   if (missingCids.length === 0) return;
 
-  const cidValues = sql.join(missingCids.map((cid) => sql`(${cid}::text)`), sql`, `);
-  const titleRows = rowsOf<{ condition_id_lower: string; market_title: string | null }>(
+  const cidValues = sql.join(
+    missingCids.map((cid) => sql`(${cid}::text)`),
+    sql`, `,
+  );
+  const titleRows = rowsOf<{
+    condition_id_lower: string;
+    market_title: string | null;
+  }>(
     await tx.execute(sql`
       SELECT k.cid AS condition_id_lower, meta.market_title
       FROM (VALUES ${cidValues}) AS k(cid)
@@ -706,7 +731,7 @@ async function hydrateMissingConditionTitles(
         ORDER BY m.fetched_at DESC, m.condition_id
         LIMIT 1
       ) meta
-    `)
+    `),
   );
   const titleByCid = new Map<string, string>();
   for (const r of titleRows) {
@@ -716,7 +741,10 @@ async function hydrateMissingConditionTitles(
   }
   for (const row of page) {
     if (!isMissingOrPlaceholderTitle(row.market_title)) continue;
-    const cid = (row.market_id ?? "").replace(/^prediction-market:polymarket:/, "").trim().toLowerCase();
+    const cid = (row.market_id ?? "")
+      .replace(/^prediction-market:polymarket:/, "")
+      .trim()
+      .toLowerCase();
     const resolved = titleByCid.get(cid);
     if (resolved) row.market_title = resolved;
   }
@@ -726,10 +754,13 @@ async function hydrateCorrelatedMakerFills(
   tx: AgentGrantTransaction,
   accountId: string,
   page: AttemptRow[],
-  capturedAt: string
+  capturedAt: string,
 ): Promise<void> {
   const unmatched = page.filter(
-    (row) => row.outcome === "placed" && row.exec_status === null && Boolean(row.correlation_id)
+    (row) =>
+      row.outcome === "placed" &&
+      row.exec_status === null &&
+      Boolean(row.correlation_id),
   );
   const uniquePairs = new Map<string, { cid: string; mode: string }>();
   for (const r of unmatched) {
@@ -742,8 +773,10 @@ async function hydrateCorrelatedMakerFills(
   if (uniquePairs.size === 0) return;
 
   const pairValues = sql.join(
-    [...uniquePairs.values()].map((p) => sql`(${p.cid}::text, ${p.mode}::text)`),
-    sql`, `
+    [...uniquePairs.values()].map(
+      (p) => sql`(${p.cid}::text, ${p.mode}::text)`,
+    ),
+    sql`, `,
   );
   const aggRows = rowsOf<CorrelatedFillAggregateRow>(
     await tx.execute(sql`
@@ -812,7 +845,7 @@ async function hydrateCorrelatedMakerFills(
           AND f.observed_at <= ${capturedAt}::timestamptz
       ) agg
       WHERE agg.fill_count > 0
-    `)
+    `),
   );
 
   const byKey = new Map<string, CorrelatedFillAggregateRow>();
@@ -832,7 +865,8 @@ async function hydrateCorrelatedMakerFills(
     const tokenCount = Number(agg.token_count);
     const nullTokenCount = Number(agg.null_token_count);
     const hasFilledShares =
-      agg.any_positive_filled_shares === true || (shares !== null && shares > 0);
+      agg.any_positive_filled_shares === true ||
+      (shares !== null && shares > 0);
 
     row.exec_status = foldCorrelatedFillStatus(statuses, hasFilledShares);
     row.exec_fill_count = fillCount;
@@ -846,7 +880,11 @@ async function hydrateCorrelatedMakerFills(
     row.exec_fees_usdc =
       fees !== null ? Math.round(fees * 1_000_000) / 1_000_000 : null;
     row.exec_price =
-      tokenCount === 1 && nullTokenCount === 0 && shares !== null && shares > 0 && notional !== null
+      tokenCount === 1 &&
+      nullTokenCount === 0 &&
+      shares !== null &&
+      shares > 0 &&
+      notional !== null
         ? Math.round((notional / shares) * 1_000_000) / 1_000_000
         : fillCount === 1
           ? agg.single_price
@@ -878,7 +916,9 @@ function toAttempt(row: AttemptRow, fallbackIso: string): PolyCopyTradeAttempt {
           reason: "legacy_attempt_without_lineage" as const,
         } as const);
   // Retention deletes unreferenced snapshots after 48h; a skipped decision can still name one.
-  const expired = algorithm.availability === "observed" && row.input_snapshot_present === false;
+  const expired =
+    algorithm.availability === "observed" &&
+    row.input_snapshot_present === false;
   return {
     attempt_id: row.attempt_id,
     decided_at: toIso(row.decided_at) ?? fallbackIso,
@@ -913,9 +953,9 @@ function toAttempt(row: AttemptRow, fallbackIso: string): PolyCopyTradeAttempt {
 export async function getRecentAttemptsForAccount(
   tx: AgentGrantTransaction,
   rawQuery: PolyAccountRecentAttemptsQuery,
-  accountId: string
+  accountId: string,
 ): Promise<PolyAccountRecentAttemptsResponse | null> {
-  // ACCOUNT_IS_EXPLICIT — see the note in `copy-setup-read`. Overriding the
+  // ACCOUNT_IS_EXPLICIT — the executor passes the authorized account explicitly. Overriding the
   // field here rather than threading a second parameter keeps the exported
   // `copyTradeAttemptsSelect` signature (and its EXPLAIN test) unchanged while
   // guaranteeing every predicate below is bound to the AUTHORIZED account.
@@ -924,15 +964,16 @@ export async function getRecentAttemptsForAccount(
     billing_account_id: accountId,
   };
   await tx.execute(
-    sql.raw(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`)
+    sql.raw(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`),
   );
 
   // Freeze the cutoff. Page 1 omits it; later pages MUST echo it back so tape
   // membership cannot shift underneath pagination.
   const clockRows = rowsOf<{ now: Date | string }>(
-    await tx.execute(sql`SELECT clock_timestamp() AS now`)
+    await tx.execute(sql`SELECT clock_timestamp() AS now`),
   );
-  const serverNowIso = toIso(clockRows[0]?.now ?? null) ?? new Date().toISOString();
+  const serverNowIso =
+    toIso(clockRows[0]?.now ?? null) ?? new Date().toISOString();
 
   if (query.captured_at !== undefined) {
     // Reject rather than clamp: a future cutoff would page over rows that do
@@ -957,7 +998,7 @@ export async function getRecentAttemptsForAccount(
         AND ${algorithmFilter(query.algorithm_id)}
       ORDER BY d.decided_at DESC, d.id DESC
       LIMIT 1
-    `)
+    `),
   );
   const mostRecentAttemptAt = toIso(freshnessRows[0]?.most_recent ?? null);
 
@@ -972,17 +1013,43 @@ export async function getRecentAttemptsForAccount(
       ? []
       : rowsOf<AttemptRow>(
           await tx.execute(
-            copyTradeAttemptsSelect(query, capturedAt, cursor, limit)
-          )
+            copyTradeAttemptsSelect(query, capturedAt, cursor, limit),
+          ),
         );
 
   // limit+1 was fetched, so truncation is OBSERVED rather than inferred.
   const truncated = rawRows.length > limit;
   const page = rawRows.slice(0, limit);
-  const metadata = await readPositionMetadata({ db: tx, keys: page.map(row => ({ conditionId: (row.market_id ?? "").replace(/^prediction-market:polymarket:/, ""), tokenId: row.intended_token_id, walletAddress: row.target_wallet })), capturedAt });
+  const metadata = await readPositionMetadata({
+    db: tx,
+    keys: page.map((row) => ({
+      conditionId: (row.market_id ?? "").replace(
+        /^prediction-market:polymarket:/,
+        "",
+      ),
+      tokenId: row.intended_token_id,
+      walletAddress: row.target_wallet,
+    })),
+    capturedAt,
+  });
   for (const row of page) {
-    const saved = metadata.get(positionMetadataRequestKey({ conditionId: (row.market_id ?? "").replace(/^prediction-market:polymarket:/, ""), tokenId: row.intended_token_id, walletAddress: row.target_wallet }) ?? "");
-    if (saved) { row.market_title = saved.marketTitle ?? row.market_title; row.outcome_label = saved.availability === "conflict" ? null : saved.outcome ?? row.outcome_label; }
+    const saved = metadata.get(
+      positionMetadataRequestKey({
+        conditionId: (row.market_id ?? "").replace(
+          /^prediction-market:polymarket:/,
+          "",
+        ),
+        tokenId: row.intended_token_id,
+        walletAddress: row.target_wallet,
+      }) ?? "",
+    );
+    if (saved) {
+      row.market_title = saved.marketTitle ?? row.market_title;
+      row.outcome_label =
+        saved.availability === "conflict"
+          ? null
+          : (saved.outcome ?? row.outcome_label);
+    }
   }
   await Promise.all([
     hydrateMissingConditionTitles(tx, page, capturedAt),
@@ -997,8 +1064,8 @@ export async function getRecentAttemptsForAccount(
       : Math.max(
           0,
           Math.round(
-            (Date.parse(capturedAt) - Date.parse(mostRecentAttemptAt)) / 1000
-          )
+            (Date.parse(capturedAt) - Date.parse(mostRecentAttemptAt)) / 1000,
+          ),
         );
 
   const freshnessStatus =
@@ -1009,10 +1076,10 @@ export async function getRecentAttemptsForAccount(
         : ("fresh" as const);
 
   const missingLedgerRow = attempts.filter(
-    (attempt) => attempt.executed.availability === "ledger_row_missing"
+    (attempt) => attempt.executed.availability === "ledger_row_missing",
   ).length;
   const missingMark = attempts.filter(
-    (attempt) => attempt.mark.availability === "unavailable"
+    (attempt) => attempt.mark.availability === "unavailable",
   ).length;
 
   return {

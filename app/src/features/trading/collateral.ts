@@ -8,7 +8,7 @@
  *   import `bootstrap/`.
  * Scope: Pure arithmetic only. No I/O, no env reads.
  * Invariants:
- *   - TRADING_IS_GENERIC — no imports from `features/algorithms/` or `features/wallet-watch/`.
+ *   - TRADING_IS_GENERIC — no imports from `features/algorithms/`.
  *   - RESERVE_NEVER_RESIZES_INTENT — estimates required atomic collateral only.
  * Side-effects: none
  * @public

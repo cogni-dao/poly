@@ -4,12 +4,11 @@
 /**
  * Module: `@app/(app)/research/view`
  * Purpose: Wallets research portal — search, per-column sort/filter, pagination,
- *          track/untrack actions, and the side-sheet drawer drill-in. Full
+ *          and the side-sheet drawer drill-in. Full
  *          discovery surface for Polymarket wallets. Renders the app-wide
  *          `WalletsTable` component (variant="full").
- * Scope: Client view. Joins live leaderboard (`fetchTopWallets`) with the user's
- *        tracked targets (`fetchCopyTargets`) and passes rows into the shared
- *        table. Track/untrack mutations live here. Does not place orders.
+ * Scope: Client view. Passes the live leaderboard (`fetchTopWallets`) into the
+ *        shared table. Research only: no copy/track actions, does not place orders.
  * Invariants:
  *   - WALLET_TABLE_SINGLETON: renders via `@app/(app)/_components/wallets-table`.
  *     Sort/filter/hide controls live in each column header (reui kit) —
@@ -18,8 +17,6 @@
  *     URL for shareable views. `pageInterval` (the research benchmark board's
  *     time window) is intentionally session-only today — adding it to the URL
  *     requires lifting state out of `ResearchBenchmarkBoard`; see bug.5026.
- *   - COPY_TARGETS_QUERY_KEY shared with the dashboard copy-target controls so flips
- *     reflect across surfaces.
  *   - SELF_IS_TRADING_WALLET: the "You" overlay on the research benchmark board
  *     is the app-owned per-tenant TRADING wallet from
  *     `/api/v1/poly/wallet/status` (`funder_address`, gated on `connected`) —
@@ -28,8 +25,7 @@
  *     (`session.user.walletAddress`): the signin wallet never trades, so
  *     probing it always returns `wallet_not_observed` and the user's own P/L
  *     could never render. Disconnected → no "You" entry at all.
- * Side-effects: IO (React Query — fetchTopWallets, fetchCopyTargets,
- *               createCopyTarget, deleteCopyTarget).
+ * Side-effects: IO (React Query — fetchTopWallets).
  * @public
  */
 
@@ -46,20 +42,14 @@ import {
   type WalletAnalysisDistributions,
   type WalletAnalysisResponse,
 } from "@cogni/poly-node-contracts";
-import {
-  useMutation,
-  useQueries,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import type { ColumnFiltersState, SortingState } from "@tanstack/react-table";
-import { Ban, Plus, Radio, Search, Shield } from "lucide-react";
+import { Ban, Search, Shield } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useMemo, useState } from "react";
 import {
   buildWalletRows,
-  type WalletRow,
   WalletsTable,
 } from "@/app/(app)/_components/wallets-table";
 import { Input, ToggleGroup, ToggleGroupItem } from "@/components";
@@ -71,15 +61,8 @@ import {
   WalletQuickJump,
 } from "@/features/wallet-analysis";
 
-import {
-  createCopyTarget,
-  deleteCopyTarget,
-  fetchCopyTargets,
-} from "../dashboard/_api/fetchCopyTargets";
 import { fetchTopWallets } from "../dashboard/_api/fetchTopWallets";
 import { TargetPositionsPanel } from "./_components/TargetPositionsPanel";
-
-const COPY_TARGETS_QUERY_KEY = ["dashboard-copy-targets"] as const;
 
 const PERIOD_OPTIONS: readonly WalletTimePeriod[] = [
   "DAY",
@@ -116,7 +99,7 @@ async function fetchWalletStatus(): Promise<PolyWalletStatusOutput> {
 }
 
 async function fetchWalletDistributions(
-  address: string
+  address: string,
 ): Promise<WalletAnalysisDistributions | undefined> {
   const params = new URLSearchParams({
     include: "distributions",
@@ -124,7 +107,7 @@ async function fetchWalletDistributions(
     distributionMode: "historical",
   });
   const res = await fetch(
-    `/api/v1/poly/wallets/${address.toLowerCase()}?${params.toString()}`
+    `/api/v1/poly/wallets/${address.toLowerCase()}?${params.toString()}`,
   );
   if (!res.ok) {
     throw new Error(`wallet distributions failed: ${res.status}`);
@@ -146,7 +129,7 @@ async function fetchTraderComparison(params: {
     `/api/v1/poly/research/trader-comparison?${search.toString()}`,
     {
       credentials: "include",
-    }
+    },
   );
   if (!res.ok) {
     throw new Error(`trader comparison failed: ${res.status}`);
@@ -167,7 +150,7 @@ async function fetchTraderPnl(params: {
     `/api/v1/poly/research/trader-pnl?${search.toString()}`,
     {
       credentials: "include",
-    }
+    },
   );
   if (!res.ok) {
     throw new Error(`trader pnl failed: ${res.status}`);
@@ -176,14 +159,14 @@ async function fetchTraderPnl(params: {
 }
 
 async function fetchTargetOverlap(
-  interval: PolyWalletOverviewInterval
+  interval: PolyWalletOverviewInterval,
 ): Promise<PolyResearchTargetOverlapResponse> {
   const params = new URLSearchParams({ interval });
   const res = await fetch(
     `/api/v1/poly/research/target-overlap?${params.toString()}`,
     {
       credentials: "include",
-    }
+    },
   );
   if (!res.ok) {
     throw new Error(`target overlap failed: ${res.status}`);
@@ -194,7 +177,6 @@ async function fetchTargetOverlap(
 export function ResearchView() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const queryClient = useQueryClient();
 
   // ── URL-driven state ──────────────────────────────────────────────
   const initialPeriod = useMemo<WalletTimePeriod>(() => {
@@ -251,7 +233,7 @@ export function ResearchView() {
       const qs = params.toString();
       router.replace(qs ? `/research?${qs}` : "/research", { scroll: false });
     },
-    [period, columnFilters, sorting, globalFilter, router]
+    [period, columnFilters, sorting, globalFilter, router],
   );
 
   // ── Data ──────────────────────────────────────────────────────────
@@ -268,15 +250,6 @@ export function ResearchView() {
     enabled: researchPageView === "wallets",
   });
 
-  const { data: targetsData } = useQuery({
-    queryKey: COPY_TARGETS_QUERY_KEY,
-    queryFn: fetchCopyTargets,
-    staleTime: 30_000,
-    gcTime: 5 * 60_000,
-    retry: 1,
-    enabled: researchPageView === "wallets",
-  });
-
   const { data: walletStatus } = useQuery({
     queryKey: ["poly-wallet-status"],
     queryFn: fetchWalletStatus,
@@ -286,81 +259,9 @@ export function ResearchView() {
     enabled: researchPageView === "wallets",
   });
 
-  const trackedSet = useMemo(
-    () =>
-      new Set(
-        (targetsData?.targets ?? []).map((t) => t.target_wallet.toLowerCase())
-      ),
-    [targetsData]
-  );
-
-  const targetsByWallet = useMemo(
-    () =>
-      new Map(
-        (targetsData?.targets ?? []).map((t) => [
-          t.target_wallet.toLowerCase(),
-          t,
-        ])
-      ),
-    [targetsData]
-  );
-
   const rows = useMemo(
-    () => buildWalletRows(walletsData?.traders ?? [], trackedSet),
-    [walletsData, trackedSet]
-  );
-
-  // ── Mutations (track / untrack) ───────────────────────────────────
-  const createTargetMutation = useMutation({
-    mutationFn: (targetWallet: string) =>
-      createCopyTarget({ target_wallet: targetWallet }),
-    onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: COPY_TARGETS_QUERY_KEY }),
-  });
-
-  const deleteTargetMutation = useMutation({
-    mutationFn: (id: string) => deleteCopyTarget(id),
-    onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: COPY_TARGETS_QUERY_KEY }),
-  });
-
-  const renderActions = useCallback(
-    (row: WalletRow) => {
-      const target = targetsByWallet.get(row.proxyWallet.toLowerCase());
-      if (row.tracked && target) {
-        return (
-          <button
-            type="button"
-            aria-label={`Untrack ${row.proxyWallet}`}
-            title="Stop copy-trading this wallet (click the green icon to unfollow)"
-            disabled={deleteTargetMutation.isPending}
-            onClick={(e) => {
-              e.stopPropagation();
-              deleteTargetMutation.mutate(target.target_id);
-            }}
-            className="inline-flex size-7 items-center justify-center rounded text-success hover:bg-destructive/10 hover:text-destructive disabled:cursor-wait disabled:opacity-40"
-          >
-            <Radio className="size-3.5 animate-pulse" />
-          </button>
-        );
-      }
-      return (
-        <button
-          type="button"
-          aria-label={`Track ${row.proxyWallet}`}
-          title="Track this wallet (mirror its fills)"
-          disabled={createTargetMutation.isPending}
-          onClick={(e) => {
-            e.stopPropagation();
-            createTargetMutation.mutate(row.proxyWallet);
-          }}
-          className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-primary/10 hover:text-primary disabled:cursor-wait disabled:opacity-40"
-        >
-          <Plus className="size-3.5" />
-        </button>
-      );
-    },
-    [createTargetMutation, deleteTargetMutation, targetsByWallet]
+    () => buildWalletRows(walletsData?.traders ?? []),
+    [walletsData],
   );
 
   // ── Off-roster address jump ───────────────────────────────────────
@@ -369,12 +270,12 @@ export function ResearchView() {
   // user is never limited to the in-memory top-N.
   const addressMatch = useMemo(
     () => PolyAddressSchema.safeParse(globalFilter.trim()),
-    [globalFilter]
+    [globalFilter],
   );
   const offRosterAddress =
     addressMatch.success &&
     !rows.some(
-      (r) => r.proxyWallet.toLowerCase() === addressMatch.data.toLowerCase()
+      (r) => r.proxyWallet.toLowerCase() === addressMatch.data.toLowerCase(),
     )
       ? addressMatch.data
       : null;
@@ -420,7 +321,6 @@ export function ResearchView() {
       <ResearchBenchmarkBoard
         tradingWalletAddress={tradingWalletAddress}
         tradingWalletConnected={walletStatus?.connected === true}
-        targets={targetsData?.targets ?? []}
       />
 
       <section className="flex flex-col gap-4 pt-2">
@@ -430,7 +330,9 @@ export function ResearchView() {
               <Search className="size-3.5" />
               Wallet Discovery
             </div>
-            <h2 className="font-semibold text-lg">Search Polymarket wallets</h2>
+                <h2 className="font-semibold text-lg">
+                  Search Polymarket wallets
+                </h2>
           </div>
           <WalletQuickJump className="w-full max-w-xl sm:w-96" />
         </div>
@@ -461,7 +363,9 @@ export function ResearchView() {
           >
             {PERIOD_OPTIONS.map((p) => (
               <ToggleGroupItem key={p} value={p} className="px-3 text-xs">
-                {p === "ALL" ? "All" : p.charAt(0) + p.slice(1).toLowerCase()}
+                    {p === "ALL"
+                      ? "All"
+                      : p.charAt(0) + p.slice(1).toLowerCase()}
               </ToggleGroupItem>
             ))}
           </ToggleGroup>
@@ -475,8 +379,8 @@ export function ResearchView() {
             className="self-start rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-left text-sm hover:bg-primary/10"
           >
             Open wallet analysis for{" "}
-            <code className="font-mono">{offRosterAddress}</code> · not in top{" "}
-            {TOP_N} for this window →
+                <code className="font-mono">{offRosterAddress}</code> · not in
+                top {TOP_N} for this window →
           </button>
         )}
 
@@ -485,8 +389,9 @@ export function ResearchView() {
           rows={rows}
           variant="full"
           isLoading={walletsLoading}
-          onRowClick={(row) => setSelectedAddr(row.proxyWallet.toLowerCase())}
-          renderActions={renderActions}
+              onRowClick={(row) =>
+                setSelectedAddr(row.proxyWallet.toLowerCase())
+              }
           emptyMessage={
             walletsError
               ? "Failed to load wallets — Polymarket may be slow. Try refreshing."
@@ -529,7 +434,6 @@ export function ResearchView() {
 function ResearchBenchmarkBoard({
   tradingWalletAddress,
   tradingWalletConnected,
-  targets,
 }: {
   /**
    * The connected per-tenant TRADING wallet (`funder_address` from
@@ -538,7 +442,6 @@ function ResearchBenchmarkBoard({
    */
   tradingWalletAddress: string | null;
   tradingWalletConnected: boolean;
-  targets: readonly { target_wallet: string }[];
 }) {
   const [activeResearchView, setActiveResearchView] =
     useState<ResearchComparisonViewKey>("targetOverlap");
@@ -549,12 +452,12 @@ function ResearchBenchmarkBoard({
   const [pageInterval, setPageInterval] =
     useState<PolyWalletOverviewInterval>("1W");
   const comparisonWallets = useMemo(
-    () => buildComparisonWallets(tradingWalletAddress, targets),
-    [tradingWalletAddress, targets]
+    () => buildComparisonWallets(tradingWalletAddress, []),
+    [tradingWalletAddress],
   );
   const headlineWallets = useMemo(
     () => comparisonWallets.slice(0, 3),
-    [comparisonWallets]
+    [comparisonWallets],
   );
   const traderComparisonActive = isTraderComparisonView(activeResearchView);
   const traderPnlActive = activeResearchView === "traderPnl";
@@ -674,14 +577,12 @@ function ResearchBenchmarkBoard({
 
 function isTraderComparisonView(view: ResearchComparisonViewKey): boolean {
   return (
-    view === "traderFills" ||
-    view === "traderFlow" ||
-    view === "traderSizePnl"
+    view === "traderFills" || view === "traderFlow" || view === "traderSizePnl"
   );
 }
 
 function isDistributionComparisonView(
-  view: ResearchComparisonViewKey
+  view: ResearchComparisonViewKey,
 ): boolean {
   return (
     view === "tradeSize" ||
@@ -705,7 +606,7 @@ function isDistributionComparisonView(
  */
 export function buildComparisonWallets(
   tradingWalletAddress: string | null,
-  targets: readonly { target_wallet: string }[]
+  targets: readonly { target_wallet: string }[],
 ): readonly ResearchComparisonWallet[] {
   const wallets: ResearchComparisonWallet[] = [];
   const seen = new Set<string>();

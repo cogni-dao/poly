@@ -9,7 +9,7 @@
  *   - EXECUTOR_SEAM_IS_PLACE_ORDER_FN — callers inject `placeOrder`, not the adapter instance. Stack tests substitute without monkey-patching.
  *   - NO_STATIC_CLOB_IMPORT — this module MUST NOT import `@polymarket/clob-client`; Biome `noRestrictedImports` enforces at review.
  *   - BOUNDED_METRIC_RESULT — the `result` label is one of {ok, rejected, error}.
- *   - TRADING_IS_GENERIC — MUST NOT import from `features/algorithms/` or `features/wallet-watch/`.
+ *   - TRADING_IS_GENERIC — MUST NOT import from `features/algorithms/`.
  * Side-effects: logger + metrics calls only (both are caller-supplied sinks; default no-op).
  * @public
  */
@@ -75,7 +75,7 @@ export function createClobExecutor(deps: ClobExecutorDeps): ClobExecutor {
   const log = deps.logger.child({ subcomponent: "copy-trade-executor" });
 
   return async function executePlacement(
-    intent: OrderIntent
+    intent: OrderIntent,
   ): Promise<OrderReceipt> {
     const start = Date.now();
     const baseFields = {
@@ -97,7 +97,7 @@ export function createClobExecutor(deps: ClobExecutorDeps): ClobExecutor {
       deps.metrics.observeDurationMs(
         COPY_TRADE_EXECUTOR_METRICS.placeDurationMs,
         duration_ms,
-        { result: "ok" }
+        { result: "ok" },
       );
       log.info(
         {
@@ -108,7 +108,7 @@ export function createClobExecutor(deps: ClobExecutorDeps): ClobExecutor {
           status: receipt.status,
           filled_size_usdc: receipt.filled_size_usdc,
         },
-        "execute: ok"
+        "execute: ok",
       );
       return receipt;
     } catch (err: unknown) {
@@ -119,14 +119,14 @@ export function createClobExecutor(deps: ClobExecutorDeps): ClobExecutor {
       deps.metrics.observeDurationMs(
         COPY_TRADE_EXECUTOR_METRICS.placeDurationMs,
         duration_ms,
-        { result }
+        { result },
       );
       // CLOB rejection bodies can contain EIP-712 domain dumps; cap at 512 to
       // keep log lines bounded. Matches adapter's truncation behavior.
       const truncated = msg.length > 512 ? `${msg.slice(0, 512)}…` : msg;
       log.error(
         { ...baseFields, phase: result, duration_ms, error: truncated },
-        `execute: ${result}`
+        `execute: ${result}`,
       );
       throw err;
     }

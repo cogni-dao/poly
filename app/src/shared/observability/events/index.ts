@@ -179,7 +179,6 @@ export const EVENT_NAMES = {
 	POLY_ACCOUNT_ALGORITHMS_COMPLETE: "feature.poly_account.algorithms.complete",
 	POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE:
 		"feature.poly_account.algorithms_apply.complete",
-	POLY_ACCOUNT_COPY_SETUP_COMPLETE: "feature.poly_account.copy_setup.complete",
 	POLY_ACCOUNT_RECENT_ATTEMPTS_COMPLETE:
 		"feature.poly_account.recent_attempts.complete",
 	POLY_ACCOUNT_TARGET_POSITIONS_COMPLETE:
@@ -206,8 +205,6 @@ export const EVENT_NAMES = {
 	POLY_ACCOUNT_MAKER_STATUS_COMPLETE:
 		"feature.poly_account.maker_status.complete",
 	// Account writes (story.5037): one terminal event per write capability, emitted ONLY by `executeAccountWrite`.
-	POLY_ACCOUNT_COPY_SETUP_APPLY_COMPLETE:
-		"feature.poly_account.copy_setup_apply.complete",
 	POLY_COPY_TRADE_ORDERS_COMPLETE: "feature.poly_copy_trade.orders.complete",
 	POLY_WALLET_REFRESH_COMPLETE: "feature.poly_wallet_refresh.complete",
 	POLY_WALLET_DASHBOARD_COMPLETE: "feature.poly_wallet_dashboard.complete",
@@ -218,22 +215,9 @@ export const EVENT_NAMES = {
 	// outcome, reason, authorize_ms, authorize_db_{wall,exec,wait}_ms, collateral_ms, venue_ms,
 	// ledger_insert_ms, event_loop_lag_max_ms, executor_total_ms.
 	POLY_TRADE_EXECUTOR_PLACE_TIMING: "poly.trade.executor.place_timing",
-	// Push-on-wake mirror dispatch (task.5017)
-	POLY_MIRROR_ASSIGNMENT_RETIRED: "poly.mirror.assignment_retired",
 	POLY_MIRROR_SWEEP_UNAVAILABLE: "poly.mirror.sweep.unavailable",
-	POLY_MIRROR_WAKE_TICK: "poly.mirror.wake_tick",
-	// The target reconciler started a mirror poll for one target (story.5037): validators wait on this, not on a timer.
-	POLY_MIRROR_POLL_TARGET_STARTED: "poly.mirror.poll.target_started",
-	// Chain-fed target position book (bug.5074): one line per adopted snapshot.
-	POLY_MIRROR_TARGET_BOOK_RECONCILE: "poly.mirror.target_book.reconcile",
 	POLY_WALLET_WATCH_WS_WAKE_CALLBACK_THREW:
 		"poly.wallet_watch.ws.wake_callback_threw",
-
-	// Polygon chain-log wallet-watch source (task.5043). Heartbeat reuses
-	// POLY_WALLET_WATCH_WS_HEARTBEAT — same Loki absence-alert key applies, the
-	// `component` label disambiguates ws vs chain in the line body.
-	POLY_WALLET_WATCH_CHAIN_STARTED: "poly.wallet_watch.chain.started",
-	POLY_WALLET_WATCH_CHAIN_STOPPED: "poly.wallet_watch.chain.stopped",
 
 	POLY_RECONCILER_STATUS_UPDATED: "poly.reconciler.status_updated",
 	// bug.5135: a not_found order resolved from authenticated CLOB trade history
@@ -253,10 +237,6 @@ export const EVENT_NAMES = {
 	POLY_PAPER_NAV_NEGATIVE: "poly.paper.nav_negative",
 	POLY_PAPER_OBSERVE: "poly.paper.observe",
 	POLY_PAPER_PROJECT: "poly.paper.project",
-	POLY_POSITION_GAP_V3_RUN_FAILED: "poly.position_gap.v3.run_failed",
-	POLY_POSITION_GAP_V3_RUN_RECOVERED: "poly.position_gap.v3.run_recovered",
-	POLY_POSITION_GAP_PAPER_FILL_EVIDENCE_UNAVAILABLE:
-		"poly.position_gap.v3.paper_fill_evidence_unavailable",
 	// Hourly market-delta writer (story.5031): one `wallet` line per wallet run (run id, wallet,
 	// complete, reason, pages, changed legs/rows, stuck events, duration) and one `tick` line.
 	POLY_MARKET_DELTA_REFRESH: "poly.market_delta.refresh",

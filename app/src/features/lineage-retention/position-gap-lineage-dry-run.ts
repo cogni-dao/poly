@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Module: `@features/copy-trade/position-gap-lineage-dry-run`
+ * Module: `@features/lineage-retention/position-gap-lineage-dry-run`
  * Purpose: The production `dry_run` of the lineage retention job as a resumable walk, so the
  *   numbers a human approves are complete and exact (bug.5103). One 60-second pass could not
  *   cover a 166 GB table, and its byte figure was a biased 100-row sample.
@@ -421,8 +421,7 @@ export function summarizeDryRunWalk(walk: DryRunWalk): DryRunSummary {
 		keptSnapshotsRun: walk.keptSnapshotsRun,
 		eligibleOver7d: walk.eligibleOver7d,
 		eligibleSnapshots: sum((g) => g.eligibleRows) - sum((g) => g.sampleRows),
-		eligibleSnapshotBytes:
-			sum((g) => g.eligibleBytes) - sampleBytes,
+		eligibleSnapshotBytes: sum((g) => g.eligibleBytes) - sampleBytes,
 		eligibleSnapshotsBeforeSample: sum((g) => g.eligibleRows),
 		eligibleSnapshotBytesBeforeSample: sum((g) => g.eligibleBytes),
 		totalSnapshots: sum((g) => g.totalRows),

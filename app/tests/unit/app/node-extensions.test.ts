@@ -46,13 +46,31 @@ const routes = composeAgentRoutes(nodeExtensions.routes);
 
 // Follow the exported GET binding to its wrapper, including a named facade
 // import. A routeId elsewhere in either file is not evidence that GET uses it.
-function getRouteId(source: string, readFacade: (specifier: string) => string | undefined): string | undefined {
-  const parse = (text: string) => ts.createSourceFile("route.ts", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+function getRouteId(
+	source: string,
+	readFacade: (specifier: string) => string | undefined,
+): string | undefined {
+	const parse = (text: string) =>
+		ts.createSourceFile(
+			"route.ts",
+			text,
+			ts.ScriptTarget.Latest,
+			true,
+			ts.ScriptKind.TS,
+		);
   const route = parse(source);
   const exportedInitializer = (file: ts.SourceFile, name: string) => {
     for (const statement of file.statements) {
-      if (!ts.isVariableStatement(statement) || !statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue;
-      const declaration = statement.declarationList.declarations.find((d) => ts.isIdentifier(d.name) && d.name.text === name);
+      if (
+        !ts.isVariableStatement(statement) ||
+        !statement.modifiers?.some(
+          (m) => m.kind === ts.SyntaxKind.ExportKeyword,
+        )
+      )
+        continue;
+      const declaration = statement.declarationList.declarations.find(
+        (d) => ts.isIdentifier(d.name) && d.name.text === name,
+      );
       if (declaration) return declaration.initializer;
     }
     return undefined;
@@ -61,22 +79,46 @@ function getRouteId(source: string, readFacade: (specifier: string) => string | 
   if (handler && ts.isIdentifier(handler)) {
     const localName = handler.text;
     for (const statement of route.statements) {
-      if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+      if (
+        !ts.isImportDeclaration(statement) ||
+        !ts.isStringLiteral(statement.moduleSpecifier)
+      )
+        continue;
       const bindings = statement.importClause?.namedBindings;
       if (!bindings || !ts.isNamedImports(bindings)) continue;
-      const binding = bindings.elements.find((element) => element.name.text === localName);
+      const binding = bindings.elements.find(
+        (element) => element.name.text === localName,
+      );
       if (!binding) continue;
       const facade = readFacade(statement.moduleSpecifier.text);
       if (!facade) return undefined;
-      handler = exportedInitializer(parse(facade), (binding.propertyName ?? binding.name).text);
+      handler = exportedInitializer(
+        parse(facade),
+        (binding.propertyName ?? binding.name).text,
+      );
       break;
     }
   }
-  if (!handler || !ts.isCallExpression(handler) || !ts.isIdentifier(handler.expression) || handler.expression.text !== "wrapRouteHandlerWithLogging") return undefined;
+  if (
+    !handler ||
+    !ts.isCallExpression(handler) ||
+    !ts.isIdentifier(handler.expression) ||
+    handler.expression.text !== "wrapRouteHandlerWithLogging"
+  )
+    return undefined;
   const options = handler.arguments[0];
   if (!options || !ts.isObjectLiteralExpression(options)) return undefined;
-  const routeId = options.properties.find((p) => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === "routeId");
-  return routeId && ts.isPropertyAssignment(routeId) && ts.isStringLiteral(routeId.initializer) ? routeId.initializer.text : undefined;
+  const routeId = options.properties.find(
+    (p) =>
+      ts.isPropertyAssignment(p) &&
+      ts.isIdentifier(p.name) &&
+      p.name.text === "routeId",
+  );
+  return routeId &&
+    ts.isPropertyAssignment(routeId) &&
+    ts.isStringLiteral(routeId.initializer)
+    ? routeId.initializer.text
+    : undefined;
 }
 
 describe("poly node extensions: the quant read is the shared account:read grant", () => {
@@ -90,59 +132,86 @@ describe("poly node extensions: the quant read is the shared account:read grant"
     expect(POLY_ACCOUNT_READ_CAPABILITY.startsWith("poly.")).toBe(true);
     expect(POLY_ACCOUNT_WRITE_CAPABILITY.startsWith("poly.")).toBe(true);
     expect(POLY_BACKTEST_RUN_CAPABILITY.startsWith("poly.")).toBe(true);
-    expect(capabilities[POLY_ACCOUNT_READ_CAPABILITY]?.requires.scope).toBe("account:read");
-    expect(capabilities[POLY_ACCOUNT_WRITE_CAPABILITY]?.requires.scope).toBe("poly.account:write");
-    expect(capabilities[POLY_BACKTEST_RUN_CAPABILITY]?.requires.scope).toBe("poly.backtest:run");
+    expect(capabilities[POLY_ACCOUNT_READ_CAPABILITY]?.requires.scope).toBe(
+      "account:read",
+    );
+    expect(capabilities[POLY_ACCOUNT_WRITE_CAPABILITY]?.requires.scope).toBe(
+      "poly.account:write",
+    );
+    expect(capabilities[POLY_BACKTEST_RUN_CAPABILITY]?.requires.scope).toBe(
+      "poly.backtest:run",
+    );
     expect(nodeExtensions.tools).toBeUndefined();
     expect(nodeExtensions.routes?.sameDoorRoutes).toBeUndefined();
   });
 
   it("makes account:read declared, account-kind and askable, with the shared words", () => {
     const catalog = buildPermissionCatalog(
-      buildRequiresById(contracts.map((contract) => ({ id: contract.name, requires: contract.requires }))),
-      nodeExtensions.routes
+      buildRequiresById(
+        contracts.map((contract) => ({
+          id: contract.name,
+          requires: contract.requires,
+        })),
+      ),
+      nodeExtensions.routes,
     );
     expect(catalog.declaredScopes).toContain("account:read");
     expect(catalog.scopeKinds["account:read"]).toBe("account");
     expect(catalog.askableScopes).toContain("account:read");
-    const permission = catalog.permissions.find((entry) => entry.scope === "account:read");
+    const permission = catalog.permissions.find(
+      (entry) => entry.scope === "account:read",
+    );
     expect(permission?.label).toBe("Read your account data");
   });
 
-  it("makes poly.account:write declared, account-kind and askable, as \"Change your account settings\" (story.5037)", () => {
+  it('makes poly.account:write declared, account-kind and askable, as "Change your account settings" (story.5037)', () => {
     const catalog = buildPermissionCatalog(
-      buildRequiresById(contracts.map((contract) => ({ id: contract.name, requires: contract.requires }))),
-      nodeExtensions.routes
+      buildRequiresById(
+        contracts.map((contract) => ({
+          id: contract.name,
+          requires: contract.requires,
+        })),
+      ),
+      nodeExtensions.routes,
     );
     expect(catalog.declaredScopes).toContain("poly.account:write");
     expect(catalog.scopeKinds["poly.account:write"]).toBe("account");
     expect(catalog.askableScopes).toContain("poly.account:write");
-    const permission = catalog.permissions.find((entry) => entry.scope === "poly.account:write");
+    const permission = catalog.permissions.find(
+      (entry) => entry.scope === "poly.account:write",
+    );
     expect(permission?.label).toBe("Change your account settings");
   });
 
-  it("lists the routeId of a real route file for every copy-setup write route", () => {
-    const files = [
-      "api/v1/poly/account/copy-setup/route.ts",
-      "api/v1/poly/account/algorithms/route.ts",
-      "api/v1/poly/copy-trade/targets/route.ts",
-      "api/v1/poly/copy-trade/targets/[id]/route.ts",
-    ];
+  it("lists the routeId of a real route file for every account write route", () => {
+    const files = ["api/v1/poly/account/algorithms/route.ts"];
     const ids = files.flatMap((file) =>
-      [...readFileSync(path.join(apiRoot, file), "utf8").matchAll(/routeId:\s*"([^"]+)"/g)].map((match) => match[1])
+      [
+        ...readFileSync(path.join(apiRoot, file), "utf8").matchAll(
+          /routeId:\s*"([^"]+)"/g,
+        ),
+      ].map((match) => match[1]),
     );
-    for (const routeId of POLY_ACCOUNT_WRITE_ROUTE_IDS) expect(ids, routeId).toContain(routeId);
+    for (const routeId of POLY_ACCOUNT_WRITE_ROUTE_IDS)
+      expect(ids, routeId).toContain(routeId);
   });
 
   it("makes poly.backtest:run declared, node-kind and askable, and lists real backtest routeIds (task.1791071242)", () => {
     const catalog = buildPermissionCatalog(
-      buildRequiresById(contracts.map((contract) => ({ id: contract.name, requires: contract.requires }))),
-      nodeExtensions.routes
+      buildRequiresById(
+        contracts.map((contract) => ({
+          id: contract.name,
+          requires: contract.requires,
+        })),
+      ),
+      nodeExtensions.routes,
     );
     expect(catalog.declaredScopes).toContain("poly.backtest:run");
     expect(catalog.scopeKinds["poly.backtest:run"]).toBe("node");
     expect(catalog.askableScopes).toContain("poly.backtest:run");
-    const permission = catalog.permissions.find((entry) => entry.scope === "poly.backtest:run");
+    const permission = catalog.permissions.find(
+      (entry) => entry.scope === "poly.backtest:run",
+    );
     expect(permission?.label).toBe("Run market-tape backtests");
 
     const files = [
@@ -151,14 +220,21 @@ describe("poly node extensions: the quant read is the shared account:read grant"
       "api/v1/poly/backtest/[runId]/stop/route.ts",
     ];
     const ids = files.flatMap((file) =>
-      [...readFileSync(path.join(apiRoot, file), "utf8").matchAll(/routeId:\s*"([^"]+)"/g)].map((match) => match[1])
+      [
+        ...readFileSync(path.join(apiRoot, file), "utf8").matchAll(
+          /routeId:\s*"([^"]+)"/g,
+        ),
+      ].map((match) => match[1]),
     );
-    for (const routeId of POLY_BACKTEST_RUN_ROUTE_IDS) expect(ids, routeId).toContain(routeId);
+    for (const routeId of POLY_BACKTEST_RUN_ROUTE_IDS)
+      expect(ids, routeId).toContain(routeId);
   });
 
   it("keeps every baseline entry and adds only Poly's capability (an empty module changes nothing)", () => {
     const baseline = composeAgentRoutes(undefined);
-    expect(Object.keys(routes.sameDoorRoutes)).toEqual(Object.keys(baseline.sameDoorRoutes));
+    expect(Object.keys(routes.sameDoorRoutes)).toEqual(
+      Object.keys(baseline.sameDoorRoutes),
+    );
     expect(routes.noRouteTwin).toEqual(baseline.noRouteTwin);
     expect(Object.keys(routes.routeOnlyCapabilities).sort()).toEqual(
       [
@@ -166,52 +242,100 @@ describe("poly node extensions: the quant read is the shared account:read grant"
         POLY_ACCOUNT_READ_CAPABILITY,
         POLY_ACCOUNT_WRITE_CAPABILITY,
         POLY_BACKTEST_RUN_CAPABILITY,
-      ].sort()
+      ].sort(),
     );
     for (const [key, value] of Object.entries(baseline.routeOnlyCapabilities))
       expect(routes.routeOnlyCapabilities[key]).toEqual(value);
   });
 
   it("composes the same set whatever the order of the declaration", () => {
-    const capability = nodeExtensions.routes?.routeOnlyCapabilities?.[POLY_ACCOUNT_READ_CAPABILITY];
+    const capability =
+      nodeExtensions.routes?.routeOnlyCapabilities?.[
+        POLY_ACCOUNT_READ_CAPABILITY
+      ];
     if (!capability) throw new Error("capability missing");
     const reversed = composeAgentRoutes({
       routeOnlyCapabilities: {
-        [POLY_ACCOUNT_READ_CAPABILITY]: { ...capability, routes: [...capability.routes].reverse() },
-        ...(nodeExtensions.routes?.routeOnlyCapabilities?.[POLY_ACCOUNT_WRITE_CAPABILITY]
-          ? { [POLY_ACCOUNT_WRITE_CAPABILITY]: nodeExtensions.routes.routeOnlyCapabilities[POLY_ACCOUNT_WRITE_CAPABILITY] }
+        [POLY_ACCOUNT_READ_CAPABILITY]: {
+          ...capability,
+          routes: [...capability.routes].reverse(),
+        },
+        ...(nodeExtensions.routes?.routeOnlyCapabilities?.[
+          POLY_ACCOUNT_WRITE_CAPABILITY
+        ]
+          ? {
+              [POLY_ACCOUNT_WRITE_CAPABILITY]:
+                nodeExtensions.routes.routeOnlyCapabilities[
+                  POLY_ACCOUNT_WRITE_CAPABILITY
+                ],
+            }
           : {}),
       },
     });
     expect(
-      [...(reversed.routeOnlyCapabilities[POLY_ACCOUNT_READ_CAPABILITY]?.routes ?? [])].sort()
+      [
+        ...(reversed.routeOnlyCapabilities[POLY_ACCOUNT_READ_CAPABILITY]
+          ?.routes ?? []),
+      ].sort(),
     ).toEqual([...POLY_ACCOUNT_READ_ROUTE_IDS].sort());
   });
 
   it("lists the routeId of a real route file for every published account-read operation", () => {
     for (const operation of POLY_ACCOUNT_READ_OPERATIONS) {
-      const file = path.join(apiRoot, operation.path.replace(/^\/api\//, "api/"), "route.ts");
+      const file = path.join(
+        apiRoot,
+        operation.path.replace(/^\/api\//, "api/"),
+        "route.ts",
+      );
       const source = readFileSync(file, "utf8");
       const routeId = getRouteId(source, (specifier) => {
         if (!specifier.startsWith("@/app/_facades/")) return undefined;
-        return readFileSync(path.resolve(apiRoot, "..", `${specifier.slice(2)}.ts`), "utf8");
+        return readFileSync(
+          path.resolve(apiRoot, "..", `${specifier.slice(2)}.ts`),
+          "utf8",
+        );
       });
       expect(
         POLY_ACCOUNT_READ_ROUTE_IDS as readonly string[],
-        `${operation.path} GET must use a registered routeId`
+        `${operation.path} GET must use a registered routeId`,
       ).toContain(routeId);
     }
-    expect(POLY_ACCOUNT_READ_ROUTE_IDS).toHaveLength(POLY_ACCOUNT_READ_OPERATIONS.length);
+    expect(POLY_ACCOUNT_READ_ROUTE_IDS).toHaveLength(
+      POLY_ACCOUNT_READ_OPERATIONS.length,
+    );
   });
 
   it("follows GET to its named wrapper, rejecting unrelated or disconnected routeIds", () => {
     const facade = `export const actual = wrapRouteHandlerWithLogging({ routeId: "correct" }, handler);\nexport const decoy = wrapRouteHandlerWithLogging({ routeId: "wrong" }, handler);`;
-    const read = (specifier: string) => specifier === "facade" ? facade : undefined;
-    expect(getRouteId(`export const GET = wrapRouteHandlerWithLogging({ routeId: "direct" }, handler);`, read)).toBe("direct");
-    expect(getRouteId(`import { actual as get } from "facade"; export const GET = get;`, read)).toBe("correct");
-    expect(getRouteId(`import { decoy as get } from "facade"; export const GET = get;`, read)).toBe("wrong");
-    expect(getRouteId(`import { missing as get } from "facade"; export const GET = get;`, read)).toBeUndefined();
-    expect(getRouteId(`const routeId = "correct"; export const GET = other;`, read)).toBeUndefined();
+    const read = (specifier: string) =>
+      specifier === "facade" ? facade : undefined;
+    expect(
+      getRouteId(
+        `export const GET = wrapRouteHandlerWithLogging({ routeId: "direct" }, handler);`,
+        read,
+      ),
+    ).toBe("direct");
+    expect(
+      getRouteId(
+        `import { actual as get } from "facade"; export const GET = get;`,
+        read,
+      ),
+    ).toBe("correct");
+    expect(
+      getRouteId(
+        `import { decoy as get } from "facade"; export const GET = get;`,
+        read,
+      ),
+    ).toBe("wrong");
+    expect(
+      getRouteId(
+        `import { missing as get } from "facade"; export const GET = get;`,
+        read,
+      ),
+    ).toBeUndefined();
+    expect(
+      getRouteId(`const routeId = "correct"; export const GET = other;`, read),
+    ).toBeUndefined();
   });
 });
 

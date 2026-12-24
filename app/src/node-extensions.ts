@@ -7,7 +7,7 @@
  *   the baseline of `@cogni/agent-grants`, declared through `@cogni/extension-kit` and read by `bootstrap/agent-authority.ts`.
  * Scope: Declarations only (data, no code at run time). Three route-only capabilities. (1) Poly's agent-reachable quant and copy-trade reads carry the
  *   shared `account:read` grant ("Read your account data", kind `account`): the account owner approves it on `/profile`, and the delegated SELECT policies
- *   (migration 0093) call the same `agent_has_scope()` the package uses. (2) story.5037: the copy-setup write routes carry Poly's own `poly.account:write`
+ *   (migration 0093) call the same `agent_has_scope()` the package uses. (2) story.5037: the account-algorithms write route carries Poly's own `poly.account:write`
  *   ("Change your account settings", kind `account`, until Off): the agent may change the account's settings the same as the owner can. The delegated
  *   INSERT/UPDATE policies (migration 0109) test it with `agent_has_scope()` too. (3) task.1791071242: the hosted sandbox backtest routes carry
  *   `poly.backtest:run` ("Run market-tape backtests", kind `node`, `subject: "member"`): bearer agents need a live node role while browser sessions
@@ -38,7 +38,6 @@ export const POLY_ACCOUNT_READ_ROUTE_IDS = [
 	"poly.research-copy-trade-investigation-evidence",
 	"poly.account.algorithms",
 	"poly.account.venue_open_orders",
-	"poly.account.copy_setup",
 	"poly.account.recent_attempts",
 	"poly.copy_trade.orders",
 	"poly.account.portfolio-snapshot",
@@ -64,15 +63,11 @@ if (!ACCOUNT_READ_REQUIRES || ACCOUNT_READ_REQUIRES.scope !== "account:read") {
 export const POLY_ACCOUNT_READ_CAPABILITY = "poly.account_read" as const;
 
 /**
- * story.5037: the `routeId` of every route that applies a copy-setup change (`poly.account.copy-setup-apply.v1`). The new agent route and
- * the owner's legacy target routes call the same handler, so all four carry the same write scope (ONE_DOOR).
+ * story.5037: the `routeId` of every route that applies an account-settings change (`poly.account.algorithms-apply.v1`).
+ * The copy-setup and copy-target routes left with the copy-trade runtime (task.1791071283); existing grants keep their scope strings.
  */
 export const POLY_ACCOUNT_WRITE_ROUTE_IDS = [
 	"poly.account.algorithms_apply",
-	"poly.account.copy_setup_apply",
-	"poly.copy_trade.targets.create",
-	"poly.copy_trade.targets.update",
-	"poly.copy_trade.targets.delete",
 ] as const;
 
 /** The capability id of Poly's account writes (story.5037). */

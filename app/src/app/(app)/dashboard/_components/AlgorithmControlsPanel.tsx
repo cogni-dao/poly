@@ -5,8 +5,7 @@
  * Module: `@app/(app)/dashboard/_components/AlgorithmControlsPanel`
  * Purpose: Helps a human decide whether `poly.market-maker.two-sided` is
  *   configured, enabled, and operating safely within Global policy.
- *   Reuses CopyTargetControlPanel visual primitives (status pill, `role="switch"`
- *   toggle, compact inline editor, inline errors) without copy-trade clutter.
+ *   Status pill, `role="switch"` toggle, compact inline editor and inline errors.
  * Scope: Client component. Uses `/api/v1/poly/account/algorithms` (`account:read`,
  *   `poly.account:write`) and `/api/v1/poly/wallet/grants`.
  * @public
@@ -442,20 +441,19 @@ export function AlgorithmControlsPanel({
 						) : grant ? (
 							<>
 								<p className="text-muted-foreground text-xs">
-									Wallet grant numbers. A paper account's venue does not
-									enforce them; its loss and capital limits are the risk fields
-									below.
+									Wallet grant numbers. A paper account's venue does not enforce
+									them; its loss and capital limits are the risk fields below.
 								</p>
 								<PolicyControls
 									label="Global policy"
-								values={{
-									per_order_usdc_cap: grant.per_order_usdc_cap,
-									daily_usdc_cap: grant.daily_usdc_cap,
-								}}
-								onSave={async (next) => {
-									await grantsMutation.mutateAsync(next);
-								}}
-							/>
+									values={{
+										per_order_usdc_cap: grant.per_order_usdc_cap,
+										daily_usdc_cap: grant.daily_usdc_cap,
+									}}
+									onSave={async (next) => {
+										await grantsMutation.mutateAsync(next);
+									}}
+								/>
 							</>
 						) : !grantsQuery.isLoading ? (
 							<div className="flex flex-col gap-1.5">

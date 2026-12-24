@@ -25,12 +25,10 @@
 
 import { randomUUID } from "node:crypto";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { beforeAll, describe, expect, it } from "vitest";
 
-import { getAppDb } from "@/adapters/server/db/client";
-import { dbTargetSource } from "@/features/algorithms/copy-trade/runtime";
 import {
   createExecutionVenueResolver,
   createPaperVenue,
@@ -79,13 +77,7 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
    * couple two unrelated claims through fixture order.
    */
   const paperEnumerated = tenant("Paper tenant (enumerator)");
-  const tenants = [
-    liveOnly,
-    paperOnly,
-    both,
-    unprovisioned,
-    paperEnumerated,
-  ];
+  const tenants = [liveOnly, paperOnly, both, unprovisioned, paperEnumerated];
 
   beforeAll(async () => {
     const seedDb = getSeedDb();
@@ -94,14 +86,14 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
         id: entry.userId,
         name: entry.name,
         walletAddress: address(),
-      }))
+      })),
     );
     await seedDb.insert(billingAccounts).values(
       tenants.map((entry) => ({
         id: entry.billingAccountId,
         ownerUserId: entry.userId,
         balanceCredits: 0n,
-      }))
+      })),
     );
 
     const live = (owner: Tenant) => ({
@@ -160,7 +152,7 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
         dailyUsdcCap: "50.00",
         hourlyFillsCap: 100,
         expiresAt: null,
-      }))
+      })),
     );
 
     // One target per tenant, including the tenant with no connection at all.
@@ -169,7 +161,7 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
         billingAccountId: entry.billingAccountId,
         createdByUserId: entry.userId,
         targetWallet: address(),
-      }))
+      })),
     );
   });
 
@@ -195,11 +187,11 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
       });
       const err = await resolve(unprovisioned.billingAccountId).then(
         () => null,
-        (e: unknown) => e
+        (e: unknown) => e,
       );
       expect(err).toBeInstanceOf(ExecutionVenueUnresolvedError);
       expect((err as ExecutionVenueUnresolvedError).reason).toBe(
-        "no_connection"
+        "no_connection",
       );
     });
 
@@ -234,7 +226,7 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
         db: asPgDb(seedDb),
       });
       await expect(resolve(revoker.billingAccountId)).rejects.toBeInstanceOf(
-        ExecutionVenueUnresolvedError
+        ExecutionVenueUnresolvedError,
       );
     });
   });
@@ -244,19 +236,19 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
       const venue = createPaperVenue({ db: asPgDb(getSeedDb()) });
       const identity = await venue.resolveAccount(paperOnly.billingAccountId);
       expect(identity.funderAddress).toBe(
-        derivePaperAccountAddress(paperOnly.billingAccountId)
+        derivePaperAccountAddress(paperOnly.billingAccountId),
       );
       expect(Number(identity.seedUsdc)).toBe(1000);
       // NOT the zero address the pre-0082 paper executor used.
       expect(identity.funderAddress).not.toBe(
-        "0x0000000000000000000000000000000000000000"
+        "0x0000000000000000000000000000000000000000",
       );
     });
 
     it("PAPER_ROWS_ONLY — a live-only tenant has no paper account", async () => {
       const venue = createPaperVenue({ db: asPgDb(getSeedDb()) });
       await expect(
-        venue.resolveAccount(liveOnly.billingAccountId)
+        venue.resolveAccount(liveOnly.billingAccountId),
       ).rejects.toBeInstanceOf(PaperAccountUnavailableError);
     });
 
@@ -264,7 +256,7 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
       const venue = createPaperVenue({ db: asPgDb(getSeedDb()) });
       const decision = await venue.authorizeIntent(
         paperOnly.billingAccountId,
-        BUY
+        BUY,
       );
       expect(decision.ok).toBe(true);
     });
@@ -288,8 +280,8 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
           and(
             eq(polyWalletConnections.billingAccountId, both.billingAccountId),
             eq(polyWalletConnections.kind, "paper"),
-            isNull(polyWalletConnections.revokedAt)
-          )
+            isNull(polyWalletConnections.revokedAt),
+          ),
         );
       expect(paperConnection).toBeDefined();
 
@@ -299,7 +291,7 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
         .update(polyWalletGrants)
         .set({ scopes: ["poly:trade:sell"] })
         .where(
-          eq(polyWalletGrants.walletConnectionId, paperConnection?.id ?? "")
+          eq(polyWalletGrants.walletConnectionId, paperConnection?.id ?? ""),
         );
 
       const venue = createPaperVenue({ db: asPgDb(seedDb) });
@@ -315,73 +307,16 @@ describe("execution venue + paper authorization (account-resolved mode)", () => 
       await seedDb
         .update(polyWalletGrants)
         .set({ revokedAt: new Date("2026-10-03T00:00:00.000Z") })
-        .where(eq(polyWalletGrants.billingAccountId, paperOnly.billingAccountId));
+        .where(
+          eq(polyWalletGrants.billingAccountId, paperOnly.billingAccountId),
+        );
 
       const venue = createPaperVenue({ db: asPgDb(seedDb) });
       const decision = await venue.authorizeIntent(
         paperOnly.billingAccountId,
-        BUY
+        BUY,
       );
       expect(decision).toEqual({ ok: false, reason: "no_active_grant" });
-    });
-  });
-
-  describe("the mirror enumerator", () => {
-    it("enumerates both kinds, exactly once per target, and skips the unprovisioned tenant", async () => {
-      await getSeedDb()
-        .update(polyCopyTradeTargets)
-        .set({
-          mirrorActivatedAt: sql`'2026-10-09T13:06:00.123456Z'::timestamptz`,
-        })
-        .where(
-          eq(polyCopyTradeTargets.billingAccountId, liveOnly.billingAccountId)
-        );
-      const source = dbTargetSource({
-        appDb: asPgDb(getAppDb()),
-        serviceDb: asPgDb(getSeedDb()),
-      });
-      const rows = await source.listAllActive();
-
-      const countFor = (entry: Tenant) =>
-        rows.filter((row) => row.billingAccountId === entry.billingAccountId)
-          .length;
-
-      expect(countFor(liveOnly)).toBe(1);
-      // ACTIVATION_IS_KIND_AGNOSTIC: a paper account activates its target on
-      // the same rule a live one does. Under the deleted `paperEnforced`
-      // branch this worked only by dropping the joins for EVERY tenant.
-      expect(countFor(paperEnumerated)).toBe(1);
-      // ONE_ROW_PER_TARGET: two active connections, still one enumerated target.
-      expect(countFor(both)).toBe(1);
-      // No connection at all → not enumerated.
-      expect(countFor(unprovisioned)).toBe(0);
-
-      const current = rows.find(
-        (row) => row.billingAccountId === liveOnly.billingAccountId
-      );
-      expect(current).toBeDefined();
-      if (!current) return;
-      const assignment = {
-        targetRowId: current.targetRowId,
-        billingAccountId: current.billingAccountId,
-        mirrorActivatedAt: current.mirrorActivatedAt,
-        sizingPolicyKind: current.sizingPolicyKind,
-      };
-      expect(await source.isAssignmentCurrent(assignment)).toBe(true);
-      expect(
-        await source.isAssignmentCurrent({
-          ...assignment,
-          mirrorActivatedAt: new Date(
-            assignment.mirrorActivatedAt.getTime() + 1
-          ),
-        })
-      ).toBe(false);
-      expect(
-        await source.isAssignmentCurrent({
-          ...assignment,
-          targetRowId: randomUUID(),
-        })
-      ).toBe(false);
     });
   });
 });

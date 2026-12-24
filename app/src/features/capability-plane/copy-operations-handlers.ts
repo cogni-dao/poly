@@ -3,9 +3,9 @@
 
 /**
  * Module: `@features/capability-plane/copy-operations-handlers`
- * Purpose: App-local runtime binding for the three copy-operations account
- *   reads of task.1791070959 — copy setup, the recent-attempt tape, and the
- *   inverted mirror-orders list. Joins each pure descriptor to its feature
+ * Purpose: App-local runtime binding for the two copy-operations account
+ *   reads of task.1791070959 that outlive the copy-trade runtime (task.1791071283) —
+ *   the recent-attempt tape and the inverted mirror-orders list. Joins each pure descriptor to its feature
  *   query, its error classifier, and the counts its terminal event carries.
  * Scope: Wiring only. No query, no authorization, no HTTP. Kept in its own
  *   module rather than appended to `handlers.ts` so this task's bindings and
@@ -29,19 +29,13 @@
  */
 
 import type {
-  PolyAccountCopySetupResponse,
-  PolyAccountRecentAttemptsQuery,
   PolyAccountRecentAttemptsOwnerQuery,
+  PolyAccountRecentAttemptsQuery,
   PolyAccountRecentAttemptsResponse,
-  PolyAlgorithmImplementationRevision,
   PolyCopyTradeOrdersInput,
   PolyCopyTradeOrdersOutput,
 } from "@cogni/poly-node-contracts";
 
-import {
-  type CopySetupReadBinding,
-  getCopySetupForAccount,
-} from "@/features/wallet-analysis/server/copy-setup-read";
 import {
   getRecentAttemptsForAccount,
   InvalidAttemptCapturedAtError,
@@ -55,59 +49,7 @@ import type {
 } from "./execute-account-read";
 
 // ---------------------------------------------------------------------------
-// Capability 1 — copy setup
-// ---------------------------------------------------------------------------
-
-export function algorithmImplementationRevision(
-  buildSha: string | undefined,
-): PolyAlgorithmImplementationRevision {
-  return buildSha
-    ? { status: "available", build_sha: buildSha }
-    : { status: "unavailable", reason: "app_build_sha_not_set" };
-}
-
-/** One factory serves the owner and delegated transports with identical facts. */
-export function copySetupAccountReadHandler<TInput>(
-  binding: CopySetupReadBinding,
-): AccountReadHandler<TInput, PolyAccountCopySetupResponse> {
-  return (tx, _input, accountId) =>
-    getCopySetupForAccount(tx, accountId, binding);
-}
-
-/**
- * Setup counts. `capsStatus` is the discriminant only — never the cap values,
- * which are account data and have no business in a log line.
- */
-export function copySetupExtra(context: {
-  status: AccountReadStatus;
-  data: PolyAccountCopySetupResponse | null;
-}): Record<string, unknown> {
-  const data = context.data;
-  if (context.status !== "ok" || !data) return {};
-  return {
-    targetCount: data.targets.length,
-    activeTargetCount: data.active_target_count,
-    targetsTruncated: data.targets_truncated,
-    capsStatus: data.wallet_safety.status,
-    // High-signal: counts the targets that are configured but silently not
-    // enumerated because the wallet grant lapsed (bug.5288).
-    blockedTargetCount: data.targets.filter(
-      (target) => target.activation.status === "blocked_no_active_wallet_grant",
-    ).length,
-    positionGapTargetCount:
-      data.budget_allocation.position_gap_target_count,
-    automaticBudgetTargetCount:
-      data.budget_allocation.automatic_target_count,
-    unbudgetedTargetCount:
-      data.budget_allocation.unbudgeted_active_target_count,
-    budgetObservationStatus: data.budget_allocation.observation_status,
-    sharedWalletRisk: data.budget_allocation.shared_wallet_risk,
-    complete: data.completeness.complete,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Capability 2 — recent attempts
+// Recent attempts
 // ---------------------------------------------------------------------------
 
 export const recentAttemptsAccountReadHandler: AccountReadHandler<
@@ -123,7 +65,7 @@ export const recentAttemptsOwnerAccountReadHandler: AccountReadHandler<
   getRecentAttemptsForAccount(
     tx,
     { ...input, billing_account_id: accountId },
-    accountId
+    accountId,
   );
 
 /**

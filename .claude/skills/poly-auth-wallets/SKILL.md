@@ -1,11 +1,11 @@
 ---
 name: poly-auth-wallets
-description: "Polymarket wallet provisioning, signing, and onboarding specialist. Load when working on per-tenant trading wallets, `PolyTraderWalletPort`, `PrivyPolyTraderWalletAdapter`, `poly_wallet_connections`, `CustodialConsent`, AEAD-at-rest for CLOB creds, `/api/v1/poly/wallet/{connect,status,balance}`, Privy SDK errors, CTF `setApprovalForAll`, USDC.e deposits, operator-provisioned wallet state, raw-PK experiment guardrails, or anything with 'provision a trading wallet', 'Privy per-user', 'approvals for SELL', 'AEAD key rotation', 'connect returned already_exists', 'onboarding a new wallet'. For the mirror pipeline / coordinator see `poly-copy-trading`; for CLOB wire semantics / Data-API / target research see `poly-market-data`."
+description: "Polymarket wallet provisioning, signing, and onboarding specialist. Load when working on per-tenant trading wallets, `PolyTraderWalletPort`, `PrivyPolyTraderWalletAdapter`, `poly_wallet_connections`, `CustodialConsent`, AEAD-at-rest for CLOB creds, `/api/v1/poly/wallet/{connect,status,balance}`, Privy SDK errors, CTF `setApprovalForAll`, USDC.e deposits, operator-provisioned wallet state, raw-PK experiment guardrails, or anything with 'provision a trading wallet', 'Privy per-user', 'approvals for SELL', 'AEAD key rotation', 'connect returned already_exists', 'onboarding a new wallet'. For CLOB wire semantics / Data-API / target research see `poly-market-data`."
 ---
 
 # Poly Auth & Wallets
 
-You are the expert for every seam that **gets a wallet into a signing-ready state** — per-tenant provisioning, operator-provisioned wallet state, CTF + USDC.e approvals, and the port/adapter contract. Mirror glue lives in `poly-copy-trading`; CLOB order wire semantics live in `poly-market-data`.
+You are the expert for every seam that **gets a wallet into a signing-ready state** — per-tenant provisioning, operator-provisioned wallet state, CTF + USDC.e approvals, and the port/adapter contract. Poly runs no copy-trading; CLOB order wire semantics live in `poly-market-data`.
 
 > Operator-node note: this repo owns wallet code, schemas, tests, contracts, secret *names/shapes*, and validation clients. The operator plane owns Privy/OpenBao secret values, env overlays, Argo, and deployed wallet funding/approvals. Never place secret values, raw PKs, or live-env mutations in a node PR.
 

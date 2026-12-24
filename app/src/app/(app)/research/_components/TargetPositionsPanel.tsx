@@ -3,7 +3,7 @@
 
 /**
  * Module: `@app/(app)/research/_components/TargetPositionsPanel`
- * Purpose: Minimal human view of the same persisted target/runtime capability agents read.
+ * Purpose: Minimal human view of the same persisted target-wallet portfolios agents read.
  * Scope: Fetch + render only. No portfolio math or upstream calls.
  */
 
@@ -96,7 +96,7 @@ export function TargetPositionsPanel() {
 								resetPage();
 							}}
 						>
-							<SelectTrigger className="h-8 w-44" aria-label="Copy target">
+							<SelectTrigger className="h-8 w-44" aria-label="Target wallet">
 								<SelectValue />
 							</SelectTrigger>
 							<SelectContent>
@@ -162,8 +162,6 @@ export function TargetPositionsPanel() {
 									<TableHead className="text-right">Entry</TableHead>
 									<TableHead className="text-right">Now</TableHead>
 									<TableHead className="text-right">P/L</TableHead>
-									<TableHead className="text-right">Mirror shares</TableHead>
-									<TableHead className="text-right">Limits</TableHead>
 									<TableHead className="text-right">Seen</TableHead>
 								</TableRow>
 							</TableHeader>
@@ -175,9 +173,6 @@ export function TargetPositionsPanel() {
 										<TableCell className="font-medium text-xs">
 											{position.target_label ||
 												shortAddress(position.target_wallet)}
-											{position.row_source === "runtime_only"
-												? " · runtime"
-												: ""}
 										</TableCell>
 										<TableCell>
 											<div className="flex flex-col gap-0.5">
@@ -207,10 +202,7 @@ export function TargetPositionsPanel() {
 											{position.outcome ?? "—"}
 										</TableCell>
 										<TableCell className="text-right tabular-nums">
-											{formatPercent(
-												position.runtime?.target_weight ??
-													position.portfolio_weight,
-											)}
+											{formatPercent(position.portfolio_weight)}
 										</TableCell>
 										<TableCell className="text-right tabular-nums">
 											{formatMaybe(position.shares, formatNumber)}
@@ -238,12 +230,6 @@ export function TargetPositionsPanel() {
 											{position.cash_pnl_usdc === null
 												? "—"
 												: formatSignedUsd(position.cash_pnl_usdc)}
-										</TableCell>
-										<TableCell className="text-right text-xs tabular-nums">
-											{mirrorText(position.runtime, "position")}
-										</TableCell>
-										<TableCell className="text-right text-muted-foreground text-xs tabular-nums">
-											{mirrorText(position.runtime, "limits")}
 										</TableCell>
 										<TableCell className="text-right text-muted-foreground text-xs">
 											{timeAgo(position.last_observed_at)}
@@ -317,118 +303,8 @@ function TargetFreshness({
 					· {target.observation.freshness} · {target.observation.completeness}
 				</Badge>
 			))}
-			{data.targets
-				.filter(
-					(target) => target.position_gap_runtime.status !== "not_applicable",
-				)
-				.flatMap((target) => {
-					const runtime = target.position_gap_runtime;
-					return [
-						<Badge
-							key={`mirror:${target.target_id}`}
-							intent={runtimeHealthy(runtime) ? "secondary" : "destructive"}
-							size="sm"
-						>
-							Mirror · {runtimeSummary(runtime)}
-						</Badge>,
-						...(runtime.status === "observed" &&
-						runtime.plan.target_total_wealth_usdc !== null
-							? [
-									<Badge
-										key={`wealth:${target.target_id}`}
-										intent="secondary"
-										size="sm"
-									>
-										Target wealth{" "}
-										{formatUsd(runtime.plan.target_total_wealth_usdc)} · pUSD
-										balance{" "}
-										{formatNullableUsd(runtime.plan.target_pusd_balance_usdc)} ·
-										directional positions{" "}
-										{formatUsd(runtime.plan.eligible_net_nav_usdc)} · paired
-										sets{" "}
-										{formatNullableUsd(
-											runtime.plan.target_complete_set_value_usdc,
-										)}{" "}
-										· block{" "}
-										{runtime.plan.target_balance_source_block?.toLocaleString() ??
-											"unknown"}
-									</Badge>,
-								]
-							: []),
-					];
-				})}
 		</div>
 	);
-}
-
-function runtimeSummary(
-	runtime: PolyAccountTargetPositionsResponse["targets"][number]["position_gap_runtime"],
-): string {
-	if (runtime.status === "pending") return "awaiting first plan";
-	if (runtime.status === "unavailable") return "plan unavailable";
-	if (runtime.status === "not_applicable") return "not running";
-	if (runtime.snapshot.completeness !== "complete")
-		return "incomplete snapshot";
-	if (runtime.snapshot.freshness !== "fresh") return "stale snapshot";
-	const minimum = runtime.plan.minimum_feasible_sleeve_usdc;
-	const status = runtimeAtRest(runtime)
-		? runtime.positions.some((position) => position.open_shares > 1e-9)
-			? "orders resting"
-			: "matched"
-		: runtime.plan.status === "no_feasible_position"
-			? "no order"
-			: runtime.plan.status.replaceAll("_", " ");
-	const fills = runtime.execution.fill_accounting;
-	const execution =
-		fills.status === "verified"
-			? `${runtime.execution.submitted_order_count} submitted · ${fills.matched_order_count} verified`
-			: runtime.execution.submitted_order_count === 0
-				? "no fills"
-				: `${runtime.execution.submitted_order_count} submitted · fills pending`;
-	return `${status} · usable budget ${formatUsd(runtime.plan.sleeve_budget_usdc)}${minimum === null ? "" : ` · ${formatUsd(minimum)} needed`} · scale ${runtime.plan.scale.toPrecision(3)} · wallet cash ${formatUsd(runtime.plan.free_wallet_cash_after_guards_usdc)} · used budget ${formatUsd(runtime.plan.reserved_budget_usdc)} · ${execution}`;
-}
-
-function runtimeAtRest(
-	runtime: PolyAccountTargetPositionsResponse["targets"][number]["position_gap_runtime"],
-): boolean {
-	return (
-		runtime.status === "observed" &&
-		(runtime.run.status === "completed" || runtime.run.status === "skipped") &&
-		runtime.plan.status === "no_feasible_position" &&
-		!runtime.positions_truncated &&
-		runtime.positions.length > 0 &&
-		runtime.plan.locked_overweight_count === 0 &&
-		runtime.positions.every(
-			(position) =>
-				position.decision_reason === "no_gap" &&
-				position.gap_shares <= 1e-9 &&
-				position.locked_overweight_shares <= 1e-9,
-		)
-	);
-}
-
-function runtimeHealthy(
-	runtime: PolyAccountTargetPositionsResponse["targets"][number]["position_gap_runtime"],
-): boolean {
-	return (
-		runtime.status === "observed" &&
-		runtime.snapshot.completeness === "complete" &&
-		runtime.snapshot.freshness === "fresh" &&
-		(runtime.run.status === "completed" || runtime.run.status === "skipped") &&
-		(runtime.plan.status === "ready" ||
-			runtime.plan.status === "no_feasible_position")
-	);
-}
-
-function mirrorText(
-	mirror: PolyAccountTargetPositionsResponse["positions"][number]["runtime"],
-	kind: "position" | "limits",
-): string {
-	if (!mirror) return "—";
-	if (kind === "limits") {
-		return `${mirror.price_cap === null ? "—" : `≤${formatPrice(mirror.price_cap)}`} · ${mirror.market_floor_usdc === null ? "—" : `${formatUsd(mirror.market_floor_usdc)} floor`} · ${mirror.decision_reasons.join(", ")}`;
-	}
-	return `${formatNumber(mirror.held_shares)}/${formatNumber(mirror.desired_shares)} · open ${formatNumber(mirror.open_shares)} · gap ${formatNumber(mirror.gap_shares)}${mirror.locked_overweight_shares ? ` · ${formatNumber(mirror.locked_overweight_shares)} locked` : ""}`;
 }
 
 function formatMaybe(
@@ -436,10 +312,6 @@ function formatMaybe(
 	format: (value: number) => string,
 ): string {
 	return value === null ? "—" : format(value);
-}
-
-function formatNullableUsd(value: number | null): string {
-	return value === null ? "unknown" : formatUsd(value);
 }
 
 function shortAddress(address: string): string {
