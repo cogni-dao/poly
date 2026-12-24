@@ -5,8 +5,9 @@
  * Module: `@bootstrap/capabilities/twin-calculators`
  * Purpose: The hosted production twin's KPI calculators on the twin's engine
  *   (task.1791071152, hub atoms `production-twin` and `paper-metric-set` (c), (d)):
- *   `poly.twin-version-skew@1` (hours of version skew from the follower journal) and
- *   `poly.twin-hosted-delta@1` (abs fills and net P&L delta against the public source stamp).
+ *   `poly.twin-version-skew@1` (hours of version skew from the follower journal),
+ *   `poly.twin-hosted-delta@1` (7-day abs fills and net P&L delta against the public source stamp),
+ *   and `poly.twin-hosted-delta@2` (`task.1791071234`, `24h` or `7d` window).
  * Scope: Folds and comparisons only. The journal read, the twin aggregate read and the stamp
  *   fetch are injected.
  * Invariants:
@@ -192,6 +193,7 @@ export function isTwinStampWindow(
 	},
 	windowHours = 7 * 24,
 ): boolean {
+	if (!Number.isFinite(windowHours) || windowHours <= 0) return false;
 	const start = Date.parse(window.window_start);
 	const end = Date.parse(window.window_end);
 	return (
@@ -214,13 +216,23 @@ export function compareTwinSettled(input: {
 	| { readonly status: "ok"; readonly value: number; readonly signed: number }
 	| { readonly status: "refused"; readonly refusal: Refusal } {
 	const { source, twin, output } = input;
-	const windowHours = input.windowHours ?? 7 * 24;
-	if (!isTwinStampWindow(source, windowHours))
+	if (!isTwinStampWindow(source, input.windowHours ?? 7 * 24))
 		return {
 			status: "refused",
 			refusal: {
 				reason: "incomplete_or_invalid_source",
 				detail: "stamp_window_invalid",
+			},
+		};
+	if (
+		Date.parse(twin.window_start) !== Date.parse(source.window_start) ||
+		Date.parse(twin.window_end) !== Date.parse(source.window_end)
+	)
+		return {
+			status: "refused",
+			refusal: {
+				reason: "incomplete_or_invalid_source",
+				detail: "twin_window_mismatch",
 			},
 		};
 	if (input.engineEndMs - Date.parse(source.window_end) > TWIN_STAMP_MAX_LAG_MS)
@@ -265,7 +277,8 @@ export function compareTwinSettled(input: {
 		output === "fills_abs_delta"
 			? source.fills
 			: (source.net_pnl_usdc as number);
-	const signed = Math.round((a - b) * 1e6) / 1e6;
+	const rawSigned = Math.round((a - b) * 1e6) / 1e6;
+	const signed = Object.is(rawSigned, -0) ? 0 : rawSigned;
 	return { status: "ok", value: Math.abs(signed), signed };
 }
 

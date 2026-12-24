@@ -231,7 +231,7 @@ describe("twin-hosted-delta schemas and window helpers", () => {
 			}),
 		).toEqual({ status: "ok", value: 3.25, signed: 3.25 });
 
-		// Cross-window refusals
+		// Cross-window refusals (source span mismatch and twin span mismatch)
 		expect(
 			compareTwinSettled({
 				output: "fills_abs_delta",
@@ -255,6 +255,22 @@ describe("twin-hosted-delta schemas and window helpers", () => {
 				twin: makeSettled(168, { modes: ["paper"] }),
 				engineEndMs: END_MS,
 				sourceOffMs: 0,
+				windowHours: 24,
+			}),
+		).toEqual({
+			status: "refused",
+			refusal: {
+				reason: "incomplete_or_invalid_source",
+				detail: "twin_window_mismatch",
+			},
+		});
+		expect(
+			compareTwinSettled({
+				output: "fills_abs_delta",
+				source: src24,
+				twin: makeSettled(168, { modes: ["paper"] }),
+				engineEndMs: END_MS,
+				sourceOffMs: 0,
 				windowHours: 168,
 			}),
 		).toEqual({
@@ -264,6 +280,8 @@ describe("twin-hosted-delta schemas and window helpers", () => {
 				detail: "stamp_window_invalid",
 			},
 		});
+		expect(isTwinStampWindow(src24, 0)).toBe(false);
+		expect(isTwinStampWindow(src24, Number.NaN)).toBe(false);
 
 		// source_off_in_window (even 1 ms)
 		expect(
@@ -334,24 +352,32 @@ describe("createTwinHostedDeltaV2Calculator and @1 backward compatibility", () =
 			fills: 17,
 			net_pnl_usdc: 0.75,
 		});
+		const src7 = makeSettled(168, { fills: 40, net_pnl_usdc: -3.5 });
+		const twin7 = makeSettled(168, {
+			modes: ["paper"],
+			fills: 45,
+			net_pnl_usdc: -1.0,
+		});
 		const fetchStamp = vi.fn(async (window: "24h" | "7d") => ({
 			status: "ok" as const,
-			stamp: makeStamp(window === "24h" ? src24 : makeSettled(168)),
+			stamp: makeStamp(window === "24h" ? src24 : src7),
 		}));
-		const readTwin = vi.fn(async () => ({
+		const readTwin = vi.fn(async (req: { windowStart: string }) => ({
 			status: "ok" as const,
-			aggregate: makeAggregate(twin24),
+			aggregate: makeAggregate(
+				req.windowStart === src24.window_start ? twin24 : twin7,
+			),
 		}));
 		const readJournal = vi.fn(async () => ({
 			rows: [
 				{
-					startedAt: END_MS - 48 * HOUR,
+					startedAt: END_MS - 8 * DAY,
 					lastSeenAt: END_MS,
 					state: "match" as const,
 					reason: null,
 				},
 			],
-			firstStartedAtMs: END_MS - 48 * HOUR,
+			firstStartedAtMs: END_MS - 8 * DAY,
 		}));
 		const calc = createTwinHostedDeltaV2Calculator({
 			environment: "preview",
@@ -387,6 +413,13 @@ describe("createTwinHostedDeltaV2Calculator and @1 backward compatibility", () =
 			windowStart: src24.window_start,
 			windowEnd: src24.window_end,
 		});
+		expect(readJournal).toHaveBeenCalledWith({
+			billingAccountId: TWIN_ACCOUNT,
+			environment: "preview",
+			algorithmId: MAKER,
+			startMs: Date.parse(src24.window_start),
+			endMs: Date.parse(src24.window_end),
+		});
 		expect(s24.complete).toBe(true);
 		expect(s24.unit).toBe("fills");
 		expect(s24.value).toBe(5);
@@ -395,9 +428,24 @@ describe("createTwinHostedDeltaV2Calculator and @1 backward compatibility", () =
 
 		const s7 = await calc.compute(p7, makeCtx(168));
 		expect(fetchStamp).toHaveBeenCalledWith("7d");
+		expect(readTwin).toHaveBeenCalledWith({
+			billingAccountId: TWIN_ACCOUNT,
+			algorithmId: MAKER,
+			windowStart: src7.window_start,
+			windowEnd: src7.window_end,
+		});
+		expect(readJournal).toHaveBeenCalledWith({
+			billingAccountId: TWIN_ACCOUNT,
+			environment: "preview",
+			algorithmId: MAKER,
+			startMs: Date.parse(src7.window_start),
+			endMs: Date.parse(src7.window_end),
+		});
 		expect(s7.complete).toBe(true);
 		expect(s7.unit).toBe("usdc");
+		expect(s7.value).toBe(2.5);
 		expect(s7.evidenceRefs).toContain("window=7d");
+		expect(s7.evidenceRefs).toContain("signed_delta=2.5");
 	});
 
 	it("refuses cross-window stamps before reading twin or journal", async () => {
@@ -504,5 +552,70 @@ describe("createTwinHostedDeltaV2Calculator and @1 backward compatibility", () =
 		);
 		expect(v1Refused.complete).toBe(false);
 		expect(v1Refused.evidenceRefs).toContain("detail=stamp_window_invalid");
+		expect(v1Refused.evidenceRefs.some((r) => r.startsWith("window="))).toBe(
+			false,
+		);
+	});
+
+	it("preserves @2 window tags and refusal semantics for source/authority/timeout/failed errors", async () => {
+		const p24 = {
+			algorithm_id: MAKER,
+			twin_billing_account_id: TWIN_ACCOUNT,
+			output: "fills_abs_delta",
+			window: "24h",
+		};
+		const fetchErr = createTwinHostedDeltaV2Calculator({
+			environment: "preview",
+			sourceEnvironment: "production",
+			fetchStamp: async () => ({ status: "failed", reason: "http_503" }),
+			readTwin: vi.fn(),
+			readJournal: vi.fn(),
+		});
+		const rFetch = await fetchErr.compute(p24, makeCtx(24));
+		expect(rFetch.reason).toBe("source_failed");
+		expect(rFetch.evidenceRefs).toContain("window=24h");
+		expect(rFetch.evidenceRefs).toContain("detail=http_503");
+
+		const noSettled = createTwinHostedDeltaV2Calculator({
+			environment: "preview",
+			sourceEnvironment: "production",
+			fetchStamp: async () => ({ status: "ok", stamp: makeStamp(null) }),
+			readTwin: vi.fn(),
+			readJournal: vi.fn(),
+		});
+		const rNoSettled = await noSettled.compute(p24, makeCtx(24));
+		expect(rNoSettled.reason).toBe("source_failed");
+		expect(rNoSettled.evidenceRefs).toContain("window=24h");
+		expect(rNoSettled.evidenceRefs).toContain(
+			"detail=source_settled:settled_timeout",
+		);
+
+		const makeWithTwinStatus = (
+			status: "authority_unavailable" | "timeout" | "failed",
+		) =>
+			createTwinHostedDeltaV2Calculator({
+				environment: "preview",
+				sourceEnvironment: "production",
+				fetchStamp: async () => ({
+					status: "ok",
+					stamp: makeStamp(makeSettled(24)),
+				}),
+				readTwin: async () => ({ status }),
+				readJournal: vi.fn(),
+			});
+		const rAuth = await makeWithTwinStatus("authority_unavailable").compute(
+			p24,
+			makeCtx(24),
+		);
+		expect(rAuth.reason).toBe("metric_authority_unavailable");
+		expect(rAuth.evidenceRefs).toContain("window=24h");
+		const rTimeout = await makeWithTwinStatus("timeout").compute(
+			p24,
+			makeCtx(24),
+		);
+		expect(rTimeout.reason).toBe("source_timeout");
+		await expect(
+			makeWithTwinStatus("failed").compute(p24, makeCtx(24)),
+		).rejects.toThrow("twin_hosted_delta_twin_read_failed");
 	});
 });
