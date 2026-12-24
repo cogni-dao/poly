@@ -621,6 +621,65 @@ describe("createSandboxBacktestCapability", () => {
 						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: null },
 					],
 				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: { ...cleanHealth, stateLostEvents: 1 },
+					catalogArms: [
+						refArm,
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 5 },
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: { ...cleanHealth, feedGapUnknownEvents: 2 },
+					catalogArms: [
+						refArm,
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 5 },
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: cleanHealth,
+					catalogArms: [
+						{ ...refArm, settledMarkets: 0, settledNetUsdc: 0 },
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 5 },
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: cleanHealth,
+					catalogArms: [
+						refArm,
+						{
+							...refArm,
+							spec: "R,requoteTicks=4",
+							totalMarkets: 5,
+							settledNetUsdc: 5,
+						},
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: {
+						...cleanHealth,
+						accountFaults: Number.MAX_SAFE_INTEGER,
+						readErrors: Number.MAX_SAFE_INTEGER,
+					},
+					catalogArms: [
+						refArm,
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 5 },
+					],
+				}),
 			);
 
 		const cap = createSandboxBacktestCapability(ENV, {
@@ -663,6 +722,22 @@ describe("createSandboxBacktestCapability", () => {
 			const r = nullNetRes.data.developmentReadings?.[0]?.reading;
 			expect(r?.verdict).toBe("unavailable");
 			expect(r?.refusalReasons).toContain("insufficient_settled_markets");
+		}
+
+		for (const expectedReason of [
+			"replay_faults_present",
+			"replay_faults_present",
+			"insufficient_settled_markets",
+			"missing_lineage",
+			"missing_lineage",
+		]) {
+			const res = await cap.getRunStatus(RUN_ID);
+			expect(res.ok).toBe(true);
+			if (res.ok) {
+				const r = res.data.developmentReadings?.[0]?.reading;
+				expect(r?.verdict).toBe("unavailable");
+				expect(r?.refusalReasons).toContain(expectedReason);
+			}
 		}
 	});
 });

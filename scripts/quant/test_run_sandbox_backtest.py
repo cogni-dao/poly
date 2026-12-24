@@ -477,6 +477,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             replay_engine: str = "catalog",
             write_symlink_json_out: bool = False,
             write_arms_count: int = 2,
+            write_custom_json_body: str | None = None,
             inject_vmhwm_kb: int | None = None,
         ) -> tuple[int, dict, dict | None, dict]:
             fake_repo = setup_repo(tmp)
@@ -579,12 +580,16 @@ class TestRunSandboxBacktest(unittest.TestCase):
             tsx_exit = "1" if fail_replay else "0"
             if write_symlink_json_out:
                 json_out_block = f"if [ -n \"$json_out\" ]; then ln -sfn '{secret_target}' \"$json_out\"; fi\n"
+            elif write_custom_json_body is not None:
+                custom_src = cur_run / "custom-report.json"
+                custom_src.write_text(write_custom_json_body)
+                json_out_block = f"if [ -n \"$json_out\" ]; then cp '{custom_src}' \"$json_out\"; fi\n"
             else:
                 json_out_block = (
                     "if [ -n \"$json_out\" ]; then\n"
                     f"  '{sys.executable}' -c \"\n"
                     "import json, sys\n"
-                    f"arms = [{{'spec': f'R{{i}}', 'hash': 'a'*64, 'fillsCount': i, 'marketsWithFills': 1, 'settledMarkets': 1, 'totalMarkets': 2, 'settledNetUsdc': float('nan') if i == 1 else float(i), 'unsettledMarkets': 1, 'markout60sMeanCents': 0.5, 'markout300sMeanCents': float('inf') if i == 0 else None, 'feesUsdc': 0.1, 'makerRebateUsdc': 0.02}} for i in range({write_arms_count})]\n"
+                    f"arms = [{{'spec': f'R{{i}}', 'hash': 'a'*64, 'fillsCount': i, 'marketsWithFills': 1, 'settledMarkets': 1, 'totalMarkets': 2, 'settledNetUsdc': float('nan') if i == 1 else float(i), 'unsettledMarkets': 1, 'markout60sMeanCents': 0.5, 'markout300sMeanCents': float('inf') if i == 0 else None, 'feesUsdc': 10**400 if i == 2 else 0.1, 'makerRebateUsdc': 0.02}} for i in range({write_arms_count})]\n"
                     "open(sys.argv[1], 'w').write(json.dumps({'schemaVersion': 1, 'arms': arms}))\n"
                     "\" \"$json_out\"\n"
                     "fi\n"
@@ -677,6 +682,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertIsNone(sum_ok["catalogArms"][0]["markout300sMeanCents"])
             self.assertIsNone(sum_ok["catalogArms"][1]["settledNetUsdc"])
             self.assertEqual(sum_ok["catalogArms"][2]["settledNetUsdc"], 2.0)
+            self.assertIsNone(sum_ok["catalogArms"][2]["feesUsdc"])
             self.assertEqual(sum_ok["waves"], 1)
             self.assertEqual(sum_ok["maxWaveBytes"], 0)
             self.assertIsNone(sum_ok["convertPeakKb"])
@@ -735,7 +741,26 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertIsNone(sum_sym["sidecarPeakKb"])
             assert_pid_dead(info_sym["sidecar_pid"])
 
-            # 5. Failing catalog-replay.ts still stops sidecar and marks replay_failed.
+            # 5. Oversized spec (>150 KiB), fillsCount > MAX_SAFE_INTEGER, and >5 MiB report fail closed cleanly (no E2BIG).
+            big_spec_body = json.dumps({"arms": [{"spec": "x" * 160_000, "hash": "a" * 64, "fillsCount": 0, "marketsWithFills": 0, "settledMarkets": 0, "totalMarkets": 0, "unsettledMarkets": 0}]})
+            rc_big, st_big, sum_big, _ = run_catalog(tmp, "77777777-6666-4666-8666-666666666666", write_custom_json_body=big_spec_body)
+            self.assertEqual(rc_big, 0, msg=st_big)
+            assert sum_big is not None
+            self.assertIsNone(sum_big["catalogArms"])
+
+            unsafe_int_body = json.dumps({"arms": [{"spec": "R", "hash": "a" * 64, "fillsCount": 1 << 53, "marketsWithFills": 0, "settledMarkets": 0, "totalMarkets": 0, "unsettledMarkets": 0}]})
+            rc_uint, st_uint, sum_uint, _ = run_catalog(tmp, "77777777-7777-4777-8777-777777777777", write_custom_json_body=unsafe_int_body)
+            self.assertEqual(rc_uint, 0, msg=st_uint)
+            assert sum_uint is not None
+            self.assertIsNone(sum_uint["catalogArms"])
+
+            oversized_file_body = " " * (5 * 1024 * 1024 + 10)
+            rc_5m, st_5m, sum_5m, _ = run_catalog(tmp, "77777777-8888-4888-8888-888888888888", write_custom_json_body=oversized_file_body)
+            self.assertEqual(rc_5m, 0, msg=st_5m)
+            assert sum_5m is not None
+            self.assertIsNone(sum_5m["catalogArms"])
+
+            # 6. Failing catalog-replay.ts still stops sidecar and marks replay_failed.
             rc_fail, st_fail, sum_fail, info_fail = run_catalog(tmp, "77777777-4444-4444-8444-444444444444", fail_replay=True)
             self.assertEqual(rc_fail, 1)
             self.assertEqual(st_fail["errorCode"], "replay_failed")

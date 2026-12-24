@@ -77,7 +77,7 @@ FORCE_PARITY=""
 CATALOG_SIDECAR_PID=""
 CATALOG_HEALTH_JSON="null"
 SIDECAR_PEAK_KB="null"
-CATALOG_ARMS_JSON="null"
+CATALOG_ARMS_FILE="${WORK_DIR}/catalog-arms.json"
 PATCH_SHA256=""
 PATCHED_FILES_JSON="[]"
 PATCH_FILE="${RUN_DIR}/candidate.patch"
@@ -721,23 +721,29 @@ except Exception:
     fi
   fi
 
-  # Refuse symlinks, special files, and oversized JSON reports before parsing bounded per-arm metrics.
+  # Refuse symlinks, special files, FIFOs, and oversized JSON reports before parsing bounded per-arm metrics.
   if [ -f "$CATALOG_JSON_OUT" ] && [ ! -L "$CATALOG_JSON_OUT" ]; then
-    CATALOG_ARMS_JSON="$(python3 -I -c '
+    python3 -I -c '
 import json, math, os, stat, sys
 MAX_BYTES = 5 * 1024 * 1024
+MAX_SAFE_INT = (1 << 53) - 1
+MAX_SPEC_LEN = 2048
+MAX_HASH_LEN = 128
 path = sys.argv[1]
 def fin(v):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    f = float(v)
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
     return f if math.isfinite(f) else None
 def nn_int(v):
-    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > MAX_SAFE_INT:
         return None
     return v
 try:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
         st = os.fstat(fd)
@@ -769,7 +775,12 @@ try:
             sys.exit(0)
         spec = arm.get("spec")
         arm_hash = arm.get("hash")
-        if not isinstance(spec, str) or not isinstance(arm_hash, str):
+        if (
+            not isinstance(spec, str)
+            or not isinstance(arm_hash, str)
+            or len(spec) > MAX_SPEC_LEN
+            or len(arm_hash) > MAX_HASH_LEN
+        ):
             print("null")
             sys.exit(0)
         counts = {
@@ -792,9 +803,9 @@ try:
     print(json.dumps(out))
 except Exception:
     print("null")
-' "$CATALOG_JSON_OUT")"
+' "$CATALOG_JSON_OUT" > "$CATALOG_ARMS_FILE"
   else
-    CATALOG_ARMS_JSON="null"
+    printf 'null\n' > "$CATALOG_ARMS_FILE"
   fi
 
   CATALOG_HEALTH_JSON="$(python3 -I -c '
@@ -1045,6 +1056,9 @@ if [ -f "$REPLAY_JSON" ]; then
   PARITY_JSON="$(jq '{orders: (.orders // null), agree: (.agree // null), filledLive: (.filled_live // null), filledLiveAgree: (.filled_live_agree // null), replayOnlyFills: (.replay_only_fills // null), refusedLive: (.refused_live // null), refusedAgree: (.refused_agree // null), tapeGapCount: (.tape.tape_gap_count // null), readErrorCount: (.tape.read_error_count // null), faults: (.faults // [])}' "$REPLAY_JSON" 2>/dev/null || echo 'null')"
 fi
 
+if [ ! -f "$CATALOG_ARMS_FILE" ]; then
+  printf 'null\n' > "$CATALOG_ARMS_FILE"
+fi
 tmp_summary="$(mktemp "${SUMMARY_FILE}.XXXXXX.tmp")"
 jq -nc \
   --arg runId "$RUN_ID" \
@@ -1060,7 +1074,7 @@ jq -nc \
   --arg replayEngine "$REPLAY_ENGINE" \
   --argjson catalogHealth "$CATALOG_HEALTH_JSON" \
   --argjson sidecarPeakKb "$SIDECAR_PEAK_KB" \
-  --argjson catalogArms "$CATALOG_ARMS_JSON" \
+  --slurpfile catalogArms "$CATALOG_ARMS_FILE" \
   --argjson waves "$waves" \
   --argjson maxWaveBytes "$max_wave_bytes" \
   --argjson convertPeakKb "$CONVERT_PEAK_KB" \
@@ -1095,7 +1109,7 @@ jq -nc \
     replayEngine: $replayEngine,
     catalogHealth: $catalogHealth,
     sidecarPeakKb: $sidecarPeakKb,
-    catalogArms: $catalogArms,
+    catalogArms: ($catalogArms[0] // null),
     waves: $waves,
     maxWaveBytes: $maxWaveBytes,
     convertPeakKb: $convertPeakKb,

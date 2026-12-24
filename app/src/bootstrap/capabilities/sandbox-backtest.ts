@@ -549,7 +549,8 @@ function buildCatalogDevelopmentReadings(
 		const bindingCount = Math.min(ref.settledMarkets, chal.settledMarkets);
 		const invalidCounts =
 			ref.settledMarkets > ref.totalMarkets ||
-			chal.settledMarkets > chal.totalMarkets;
+			chal.settledMarkets > chal.totalMarkets ||
+			ref.totalMarkets !== chal.totalMarkets;
 		const coverage =
 			!invalidCounts && chal.totalMarkets > 0
 				? chal.settledMarkets / chal.totalMarkets
@@ -580,7 +581,12 @@ function buildCatalogDevelopmentReadings(
 			});
 			continue;
 		}
-		if (ref.settledNetUsdc === null || chal.settledNetUsdc === null) {
+		if (
+			ref.settledMarkets === 0 ||
+			chal.settledMarkets === 0 ||
+			ref.settledNetUsdc === null ||
+			chal.settledNetUsdc === null
+		) {
 			entries.push({
 				spec: chal.spec,
 				hash: chal.hash,
@@ -595,7 +601,33 @@ function buildCatalogDevelopmentReadings(
 					bindingCount,
 					coverage,
 					countermetrics: null,
-					note: "Development replay unavailable (insufficient_settled_markets): settledNetUsdc is null.",
+					note: "Development replay unavailable (insufficient_settled_markets): missing settled markets or settledNetUsdc.",
+				},
+			});
+			continue;
+		}
+		const faults =
+			summary.catalogHealth.accountFaults +
+			summary.catalogHealth.readErrors +
+			summary.catalogHealth.tapeGaps +
+			summary.catalogHealth.stateLostEvents +
+			summary.catalogHealth.feedGapUnknownEvents;
+		if (!Number.isSafeInteger(faults) || faults < 0) {
+			entries.push({
+				spec: chal.spec,
+				hash: chal.hash,
+				reading: {
+					reading: "development",
+					verdict: "unavailable",
+					refusalReasons: ["missing_lineage"],
+					relativeDelta: null,
+					absoluteReferenceNet: null,
+					absoluteChallengerNet: null,
+					challengerStillNegative: null,
+					bindingCount,
+					coverage,
+					countermetrics: null,
+					note: "Development replay unavailable (missing_lineage): fault counter overflow.",
 				},
 			});
 			continue;
@@ -604,10 +636,7 @@ function buildCatalogDevelopmentReadings(
 			mode: "development",
 			referenceManifestSha256: manifest.manifestSha256,
 			challengerManifestSha256: manifest.manifestSha256,
-			faults:
-				summary.catalogHealth.accountFaults +
-				summary.catalogHealth.readErrors +
-				summary.catalogHealth.tapeGaps,
+			faults,
 			coverage,
 			bindingCount,
 			referenceNet: ref.settledNetUsdc,
