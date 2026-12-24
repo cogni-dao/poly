@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+# SPDX-FileCopyrightText: 2026 Cogni-DAO
+"""Fast metadata extractor for NautilusTrader catalog replay roots (task.1791071267).
+
+Reads ONLY `data/binary_option/*/*.parquet`, `tables/feed_markers/*.parquet`,
+directory filenames (never opening `order_book_deltas` or `trade_tick` Parquet
+files), and an optional `--gamma-cache` JSON file. Emits:
+
+  {
+    "startMs": int | null,
+    "endMs": int | null,
+    "markets": [
+      {
+        "conditionId": str,
+        "eventSlug": str,
+        "marketSlug": str,
+        "question": str | null,
+        "gameStartTime": str | null,
+        "endDateIso": str | null,
+        "tickSize": float,
+        "minOrderShares": float,
+        "minOrderUsdc": float | null,
+        "winnerTokenId": str | null,
+        "tokens": [{"tokenId": str, "outcome": str}, ...],
+        "feeRateBps": int | null,
+        "negRisk": bool,
+        "acceptingOrders": bool,
+        "closed": bool,
+        "endedAtMs": int | null,
+        "tickChanges": [{"atMs": int, "tickSize": float}, ...]
+      }
+    ]
+  }
+
+Unknown fields are emitted as `null`; `winnerTokenId` is never fabricated.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import pyarrow.parquet as pq
+
+_NAME_TS = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{9})Z")
+_EVENT_DATE_RE = re.compile(r"^(.*?\d{4}-\d{2}-\d{2})(?:-.+)?$")
+_OPT_COLUMNS = ("id", "price_increment", "maker_fee", "outcome", "description", "info", "min_quantity", "ts_init")
+_MARKER_COLUMNS = ("seq", "ts_ns", "kind", "instrument_id", "condition_id", "token_id", "detail")
+
+
+def split_iid(iid: str) -> tuple[str, str]:
+    """`<conditionId>-<tokenId>.POLYMARKET` -> (conditionId, tokenId)."""
+    cond, _, rest = iid.partition("-")
+    return cond, rest.rsplit(".", 1)[0]
+
+
+def _name_timestamps_ns(filename: str) -> list[int]:
+    """Extract `<start>_<end>.parquet` nanosecond timestamps from filename only."""
+    found = _NAME_TS.findall(filename)
+    out: list[int] = []
+    for y, mo, d, h, mi, s, ns in found:
+        base = int(datetime(int(y), int(mo), int(d), int(h), int(mi), int(s), tzinfo=timezone.utc).timestamp())
+        out.append(base * 1_000_000_000 + int(ns))
+    return out
+
+
+def parse_ms(value: Any) -> Optional[int]:
+    """ISO / Gamma / CLOB timestamp -> epoch milliseconds, or None."""
+    if value is None or value == "":
+        return None
+    s = str(value).strip().replace(" ", "T", 1)
+    if re.search(r"[+-]\d\d$", s):
+        s += ":00"
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1000)
+
+
+def iso_ms(ms: Optional[int]) -> Optional[str]:
+    if ms is None:
+        return None
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{ms % 1000:03d}Z"
+
+
+def _parse_list(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    if isinstance(raw, str):
+        try:
+            v = json.loads(raw)
+            return [str(x) for x in v] if isinstance(v, list) else []
+        except ValueError:
+            return []
+    return []
+
+
+def _parse_json_obj(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        val = json.loads(text)
+        return val if isinstance(val, dict) else {}
+    except (UnicodeDecodeError, TypeError, ValueError):
+        return {}
+
+
+def _to_float(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _fallback_event_slug(market_slug: str) -> str:
+    m = _EVENT_DATE_RE.match(market_slug)
+    return m.group(1) if m else market_slug
+
+
+def _split_uri(uri: str) -> tuple[str, str]:
+    scheme, sep, rest = uri.partition("://")
+    if not sep:
+        return "file", os.path.abspath(uri)
+    if scheme == "file":
+        return "file", os.path.abspath("/" + rest.lstrip("/"))
+    return scheme, rest.rstrip("/")
+
+
+class _LocalFs:
+    """Minimal stdlib filesystem adapter for local catalog roots (no fsspec overhead)."""
+
+    def isdir(self, path: str) -> bool:
+        return os.path.isdir(path)
+
+    def ls(self, path: str, detail: bool = False) -> list[str]:
+        if not os.path.isdir(path):
+            return []
+        return [os.path.join(path, name) for name in sorted(os.listdir(path))]
+
+    def glob(self, pattern: str) -> list[str]:
+        import glob as glob_mod
+
+        return sorted(glob_mod.glob(pattern))
+
+
+def _fs_for(uri: str, storage_options: Optional[dict[str, Any]] = None) -> tuple[str, Any, str]:
+    protocol, path = _split_uri(uri)
+    if protocol == "file":
+        return protocol, _LocalFs(), path
+    import fsspec
+
+    return protocol, fsspec.filesystem(protocol, **(storage_options or {})), path
+
+
+def discover_roots(spec: str, storage_options: Optional[dict[str, Any]] = None) -> list[tuple[Any, str]]:
+    """Expand comma-separated root paths or parent dirs (up to 2 levels down)."""
+    out: list[tuple[Any, str]] = []
+    seen: set[str] = set()
+    for raw in [part.strip() for part in spec.split(",") if part.strip()]:
+        protocol, fs, path = _fs_for(raw, storage_options)
+        path = path.rstrip("/")
+
+        def is_root(p: str) -> bool:
+            return fs.isdir(f"{p}/tables") or fs.isdir(f"{p}/data")
+
+        def add_root(p: str) -> None:
+            key = f"{protocol}://{p}"
+            if key not in seen:
+                seen.add(key)
+                out.append((fs, p))
+
+        if is_root(path):
+            add_root(path)
+            continue
+        found = 0
+        for child in sorted(fs.ls(path, detail=False)):
+            child = child.rstrip("/")
+            if not fs.isdir(child):
+                continue
+            if is_root(child):
+                add_root(child)
+                found += 1
+            else:
+                for grand in sorted(fs.ls(child, detail=False)):
+                    grand = grand.rstrip("/")
+                    if fs.isdir(grand) and is_root(grand):
+                        add_root(grand)
+                        found += 1
+        if found == 0:
+            raise ValueError(f"no catalog tape root (directory holding data/ or tables/) under {raw}")
+    if not out:
+        raise ValueError("roots must be non-empty")
+    return out
+
+
+def _read_parquet_projected(fs: Any, path: str, wanted: tuple[str, ...]) -> list[dict[str, Any]]:
+    is_local = isinstance(fs, _LocalFs)
+    parquet_fs = None if is_local else fs
+    schema = pq.read_schema(path, filesystem=parquet_fs)
+    cols = [c for c in wanted if c in schema.names]
+    if not cols:
+        return []
+    return pq.read_table(path, columns=cols, filesystem=parquet_fs).to_pylist()
+
+
+def load_gamma_cache(cache_path: Optional[Path]) -> dict[str, dict[str, Any]]:
+    """Load optional Gamma cache JSON (supports planner-replay-tape wrapper or flat dicts)."""
+    if cache_path is None:
+        return {}
+    raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"gamma cache {cache_path} must be a JSON object")
+    out: dict[str, dict[str, Any]] = {}
+    for cond, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        if "market" in entry:
+            mkt = entry.get("market")
+            if isinstance(mkt, dict):
+                out[cond.lower()] = mkt
+        else:
+            out[cond.lower()] = entry
+    return out
+
+
+def _winner_from_gamma(g: Optional[dict[str, Any]], token_ids: list[str]) -> Optional[str]:
+    if not g or g.get("closed") is not True or len(token_ids) != 2:
+        return None
+    prices_raw = _parse_list(g.get("outcomePrices"))
+    if len(prices_raw) != 2:
+        return None
+    prices = [_to_float(p) for p in prices_raw]
+    if prices[0] is None or prices[1] is None:
+        return None
+    if sorted(prices) != [0.0, 1.0]:
+        return None
+    return token_ids[0] if prices[0] == 1.0 else token_ids[1]
+
+
+def _winner_from_info(info: dict[str, Any], token_ids: list[str]) -> Optional[str]:
+    if info.get("closed") is not True or len(token_ids) != 2:
+        return None
+    tape_tokens = info.get("tokens")
+    if not isinstance(tape_tokens, list) or len(tape_tokens) != 2:
+        return None
+    winners = [str(t.get("token_id")) for t in tape_tokens if isinstance(t, dict) and t.get("winner") is True]
+    losers = [str(t.get("token_id")) for t in tape_tokens if isinstance(t, dict) and t.get("winner") is False]
+    if len(winners) == 1 and len(losers) == 1 and winners[0] in token_ids and losers[0] in token_ids:
+        return winners[0]
+    return None
+
+
+def extract_meta(
+    roots_spec: str,
+    gamma_cache_path: Optional[Path] = None,
+    storage_options: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Extract catalog replay metadata without reading deltas or trades Parquet files."""
+    roots = discover_roots(roots_spec, storage_options)
+    gamma = load_gamma_cache(gamma_cache_path)
+
+    root_starts: list[int] = []
+    root_ends: list[int] = []
+    options_by_cond: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    sub_order_by_cond: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    seen_tokens_by_cond: dict[str, set[str]] = defaultdict(set)
+
+    for fs, root_path in roots:
+        marker_starts: list[int] = []
+        marker_ends: list[int] = []
+        seen_ns: list[int] = []
+
+        for mpath in fs.glob(f"{root_path}/tables/feed_markers/*.parquet"):
+            for row in _read_parquet_projected(fs, mpath, _MARKER_COLUMNS):
+                ts = row.get("ts_ns")
+                if isinstance(ts, int) and ts > 0:
+                    seen_ns.append(ts)
+                    kind = row.get("kind")
+                    if kind == "boot_start":
+                        marker_starts.append(ts)
+                    elif kind == "boot_end":
+                        marker_ends.append(ts)
+                if row.get("kind") == "subscribe" and row.get("condition_id") and row.get("token_id"):
+                    cond = str(row["condition_id"])
+                    tok = str(row["token_id"])
+                    key = cond.lower()
+                    seen_tokens_by_cond[key].add(tok)
+                    pair = (cond, tok)
+                    if pair not in sub_order_by_cond[key]:
+                        sub_order_by_cond[key].append(pair)
+
+        # Parse start/end timestamps from filenames only; never open deltas/trade Parquet files.
+        for fpath in fs.glob(f"{root_path}/data/*/*/*.parquet"):
+            seen_ns.extend(_name_timestamps_ns(os.path.basename(fpath)))
+
+        for opath in fs.glob(f"{root_path}/data/binary_option/*/*.parquet"):
+            for row in _read_parquet_projected(fs, opath, _OPT_COLUMNS):
+                iid = row.get("id")
+                if not iid:
+                    continue
+                cond, token = split_iid(str(iid))
+                key = cond.lower()
+                ts_init = int(row["ts_init"]) if row.get("ts_init") is not None else 0
+                if ts_init > 0:
+                    seen_ns.append(ts_init)
+                tick = _to_float(row.get("price_increment"))
+                maker_fee = _to_float(row.get("maker_fee"))
+                min_qty = _to_float(row.get("min_quantity"))
+                info = _parse_json_obj(row.get("info"))
+                outcome_raw = row.get("outcome")
+                outcome = outcome_raw.decode("utf-8") if isinstance(outcome_raw, (bytes, bytearray)) else (str(outcome_raw) if outcome_raw is not None else "")
+                desc_raw = row.get("description")
+                desc = desc_raw.decode("utf-8") if isinstance(desc_raw, (bytes, bytearray)) else (str(desc_raw) if desc_raw is not None else None)
+                seen_tokens_by_cond[key].add(token)
+                options_by_cond[key].append(
+                    {
+                        "ts_ns": ts_init,
+                        "cond": cond,
+                        "token": token,
+                        "outcome": outcome,
+                        "description": desc,
+                        "tick": tick,
+                        "maker_fee": maker_fee,
+                        "min_qty": min_qty,
+                        "info": info,
+                    }
+                )
+
+        if marker_starts:
+            root_starts.append(min(marker_starts))
+        elif seen_ns:
+            root_starts.append(min(seen_ns))
+
+        if marker_ends:
+            root_ends.append(max(marker_ends))
+        elif seen_ns:
+            root_ends.append(max(seen_ns))
+
+    start_ms = min(root_starts) // 1_000_000 if root_starts else None
+    end_ms = (max(root_ends) + 999_999) // 1_000_000 if root_ends else None
+
+    markets: list[dict[str, Any]] = []
+    for cond_key in sorted(options_by_cond):
+        opts = sorted(options_by_cond[cond_key], key=lambda o: (o["ts_ns"], o["token"]))
+        latest = opts[-1]
+        earliest = opts[0]
+        cond_id = str(latest["cond"])
+        info: dict[str, Any] = latest["info"]
+        g = gamma.get(cond_key)
+
+        outcome_by_tok: dict[str, str] = {}
+        for o in opts:
+            if o["outcome"]:
+                outcome_by_tok[o["token"]] = o["outcome"]
+
+        # Build canonical 2-token order: Gamma (if compatible) -> info.tokens -> subscribe order -> sorted seen.
+        tape_tokens = info.get("tokens") if isinstance(info.get("tokens"), list) else []
+        tokens_list: list[dict[str, str]] = [
+            {"tokenId": str(t["token_id"]), "outcome": str(t.get("outcome", outcome_by_tok.get(str(t["token_id"]), "")))}
+            for t in tape_tokens
+            if isinstance(t, dict) and t.get("token_id")
+        ]
+        market_slug = str(info.get("market_slug") or "")
+        seen_toks = seen_tokens_by_cond[cond_key]
+        if g:
+            gt = _parse_list(g.get("clobTokenIds"))
+            go = _parse_list(g.get("outcomes"))
+            if len(gt) == 2 and len(go) == 2 and (not seen_toks or seen_toks <= set(gt)):
+                tokens_list = [{"tokenId": gt[0], "outcome": go[0]}, {"tokenId": gt[1], "outcome": go[1]}]
+                market_slug = str(g.get("slug") or market_slug)
+            else:
+                g = None
+        if len(tokens_list) != 2:
+            sub_toks = [tok for _c, tok in sub_order_by_cond[cond_key]]
+            if len(sub_toks) == 2:
+                tokens_list = [{"tokenId": t, "outcome": outcome_by_tok.get(t, "")} for t in sub_toks]
+            else:
+                sorted_toks = sorted(seen_toks)
+                if len(sorted_toks) != 2:
+                    continue
+                tokens_list = [{"tokenId": t, "outcome": outcome_by_tok.get(t, "")} for t in sorted_toks]
+
+        token_ids = [t["tokenId"] for t in tokens_list]
+        events = (g or {}).get("events") if isinstance((g or {}).get("events"), list) else []
+        event = events[0] if events and isinstance(events[0], dict) else None
+        event_slug = (
+            str(event["slug"])
+            if event and event.get("slug")
+            else _fallback_event_slug(market_slug or cond_id)
+        )
+
+        # Avoid lookahead: `tickSize` is the earliest observed tick; `tickChanges` records timeline.
+        tick_changes: list[dict[str, Any]] = []
+        last_tick: Optional[float] = None
+        for o in opts:
+            t_val = o["tick"]
+            if t_val is None or t_val <= 0:
+                continue
+            if last_tick is None or abs(t_val - last_tick) > 1e-12:
+                tick_changes.append({"atMs": o["ts_ns"] // 1_000_000, "tickSize": t_val})
+                last_tick = t_val
+        initial_tick = tick_changes[0]["tickSize"] if tick_changes else (_to_float(info.get("minimum_tick_size")) or 0.01)
+
+        min_order_shares = (
+            latest["min_qty"]
+            if latest["min_qty"] is not None and latest["min_qty"] > 0
+            else (_to_float(info.get("minimum_order_size")) or 5.0)
+        )
+        raw_min_usdc = _to_float(info.get("min_order_usdc"))
+        min_order_usdc = raw_min_usdc if raw_min_usdc is not None and raw_min_usdc > 0 else None
+
+        game_start_ms: Optional[int] = None
+        for raw_start in (
+            (g or {}).get("gameStartTime"),
+            info.get("game_start_time"),
+            (event or {}).get("startTime"),
+            (g or {}).get("startDate"),
+        ):
+            parsed = parse_ms(raw_start)
+            if parsed is not None:
+                game_start_ms = parsed
+                break
+
+        closed = bool((g or {}).get("closed") is True or info.get("closed") is True)
+        ended_at_ms: Optional[int] = None
+        if closed:
+            ended_at_ms = parse_ms((g or {}).get("closedTime")) or parse_ms((g or {}).get("umaEndDate"))
+
+        end_date_ms: Optional[int] = None
+        for raw_end in (
+            (g or {}).get("closedTime") if closed else None,
+            (g or {}).get("umaEndDate") if closed else None,
+            (g or {}).get("endDate"),
+            (event or {}).get("endDate"),
+            info.get("end_date_iso"),
+        ):
+            parsed = parse_ms(raw_end)
+            if parsed is not None:
+                end_date_ms = parsed
+                break
+
+        winner_token_id = _winner_from_gamma(g, token_ids) or _winner_from_info(info, token_ids)
+        fee_bps = round(latest["maker_fee"] * 10_000) if latest["maker_fee"] is not None else None
+        question_raw = (g or {}).get("question") or info.get("question") or latest.get("description") or earliest.get("description")
+        question = str(question_raw) if question_raw else None
+
+        markets.append(
+            {
+                "conditionId": cond_id,
+                "eventSlug": event_slug,
+                "marketSlug": market_slug,
+                "question": question,
+                "gameStartTime": iso_ms(game_start_ms),
+                "endDateIso": iso_ms(end_date_ms),
+                "tickSize": initial_tick,
+                "minOrderShares": float(min_order_shares),
+                "minOrderUsdc": min_order_usdc,
+                "winnerTokenId": winner_token_id,
+                "tokens": tokens_list,
+                "feeRateBps": fee_bps,
+                "negRisk": bool(info.get("neg_risk", False)),
+                "acceptingOrders": info.get("accepting_orders") is not False,
+                "closed": closed,
+                "endedAtMs": ended_at_ms,
+                "tickChanges": tick_changes,
+            }
+        )
+
+    markets.sort(key=lambda m: (m["eventSlug"], m["marketSlug"], m["conditionId"]))
+    return {"startMs": start_ms, "endMs": end_ms, "markets": markets}
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Extract metadata from NautilusTrader catalog replay roots.")
+    parser.add_argument("--roots", required=True, help="Comma-separated catalog root directories or parent directories.")
+    parser.add_argument("--gamma-cache", type=Path, default=None, help="Optional Gamma cache JSON file.")
+    parser.add_argument("--storage-options", default=None, help="Optional JSON object of fsspec storage options.")
+    parser.add_argument("--out", type=Path, default=None, help="Write JSON output to file instead of stdout.")
+    args = parser.parse_args(argv)
+
+    storage_options: Optional[dict[str, Any]] = None
+    if args.storage_options:
+        try:
+            parsed = json.loads(args.storage_options)
+        except json.JSONDecodeError:
+            raise SystemExit("storage-options must be valid JSON") from None
+        if not isinstance(parsed, dict):
+            raise SystemExit("storage-options must be a JSON object")
+        storage_options = parsed
+
+    meta = extract_meta(args.roots, gamma_cache_path=args.gamma_cache, storage_options=storage_options)
+    payload = json.dumps(meta, indent=2, sort_keys=False) + "\n"
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = args.out.with_suffix(args.out.suffix + ".tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(args.out)
+    else:
+        sys.stdout.write(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
