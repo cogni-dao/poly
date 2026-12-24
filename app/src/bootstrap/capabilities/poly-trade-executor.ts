@@ -325,6 +325,13 @@ export interface PolyTradeExecutor {
 	 */
 	cancelOrderWithOutcome: (orderId: string) => Promise<CancelOrderOutcome>;
 	/**
+	 * Batch cancel multiple orders via `DELETE /orders` (task.1791071295).
+	 * Present on live executors only; absent on paper.
+	 */
+	cancelOrdersWithOutcome?: (
+		orderIds: readonly string[],
+	) => Promise<ReadonlyMap<string, CancelOrderOutcome>>;
+	/**
 	 * Market-constraints fetch — returns market floors + tick for a token id. Used
 	 * by the mirror pipeline to pre-flight sizing against the market's share
 	 * minimum and normalize limit prices. Raw passthrough to
@@ -1154,6 +1161,35 @@ async function buildExecutor(
 		await cancelOrderWithOutcome(orderId);
 	}
 
+	async function cancelOrdersWithOutcome(
+		orderIds: readonly string[],
+	): Promise<ReadonlyMap<string, CancelOrderOutcome>> {
+		const unique: string[] = [];
+		const seen = new Set<string>();
+		for (const id of orderIds) {
+			if (seen.has(id)) continue;
+			seen.add(id);
+			unique.push(id);
+		}
+		if (unique.length === 0) return new Map();
+		if (unique.length === 1) {
+			const id = unique[0] as string;
+			const outcome = await cancelOrderWithOutcome(id);
+			return new Map([[id, outcome]]);
+		}
+		deps.logger.info(
+			{
+				event: "poly.mirror.cancel.tenant",
+				billing_account_id: billingAccountId,
+				batch_size: unique.length,
+				order_ids: unique,
+				execution_mode: "live",
+			},
+			"poly-trade-executor: cancelOrders (tenant-scoped)",
+		);
+		return adapter.cancelOrdersWithOutcome(unique);
+	}
+
 	async function getOrder(orderId: string): Promise<GetOrderResult> {
 		return adapter.getOrder(orderId);
 	}
@@ -1185,6 +1221,7 @@ async function buildExecutor(
 			adapter.getOrdersFillsFromTrades(orderIds, query),
 		cancelOrder,
 		cancelOrderWithOutcome,
+		cancelOrdersWithOutcome,
 		getMarketConstraints: adapter.getMarketConstraints.bind(adapter),
 		listOpenOrders: async () =>
 			(await adapter.listOpenOrders()).map(mapOpenOrderSummary),

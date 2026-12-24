@@ -305,6 +305,10 @@ export interface QuoteVenuePort {
 	): Promise<OrderReceipt>;
 	/** Cancel and report the venue's answer; a returned call is not a cancel. */
 	cancelOrder(orderId: string): Promise<CancelOrderOutcome>;
+	/** Optional batch cancel via `DELETE /orders`, keyed by exact input order ID. */
+	cancelOrders?(
+		orderIds: readonly string[],
+	): Promise<ReadonlyMap<string, CancelOrderOutcome>>;
 	/** Authenticated order read, used when a cancel was not confirmed. */
 	getOrder(orderId: string): Promise<GetOrderResult>;
 	/** Optional authenticated trade-history fill lookup (`bug.5135`). */
@@ -1274,6 +1278,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		 */
 		readonly mayRest: boolean | null;
 		readonly eventLoopLagMaxMs?: number | null;
+		readonly batchSize?: number;
 	}): void {
 		const { context, outcome, span, ackMs } = input;
 		// A log failure must never mask the cancel's own result or error.
@@ -1301,6 +1306,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					decide_ms: context.decideMs,
 					decision_write_ms: context.decisionWriteMs,
 					venue_ms: Math.max(0, input.venueEndMs - input.startMs),
+					batch_size: input.batchSize ?? 1,
 					event_loop_lag_max_ms: input.eventLoopLagMaxMs ?? null,
 					order_read_ms: span.readMs,
 					ledger_ms: span.ledgerMs,
@@ -2000,6 +2006,167 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		return work;
 	}
 
+	interface CancelBatchEntry {
+		readonly order: QuoteSessionOrder;
+		readonly reason: LedgerCancelReason;
+		readonly context: CancelContext;
+	}
+
+	/**
+	 * Cancel a set of orders, batching >= 2 fresh entries through one
+	 * `venue.cancelOrders` call when supported (task.1791071295). Preserves
+	 * `gapUnknownOrders` rejection, `inflightCancels` joining, in-call dedupe,
+	 * and per-order `settleCancel` / `cancel_timing` / backoff semantics.
+	 */
+	function cancelBatch(entries: readonly CancelBatchEntry[]): Promise<void>[] {
+		const promises: Promise<void>[] = [];
+		const fresh: CancelBatchEntry[] = [];
+		const batchIndex = new Map<string, number>();
+		const pendingSlot: Array<{ slot: number; orderId: string }> = [];
+
+		for (const entry of entries) {
+			const { orderId } = entry.order;
+			if (gapUnknownOrders.has(orderId)) {
+				promises.push(Promise.reject(new CancelFailedError(orderId)));
+				continue;
+			}
+			const running = inflightCancels.get(orderId);
+			if (running) {
+				promises.push(running);
+				continue;
+			}
+			if (batchIndex.has(orderId)) {
+				pendingSlot.push({ slot: promises.length, orderId });
+				promises.push(Promise.resolve());
+				continue;
+			}
+			batchIndex.set(orderId, fresh.length);
+			pendingSlot.push({ slot: promises.length, orderId });
+			fresh.push(entry);
+			promises.push(Promise.resolve());
+		}
+
+		if (fresh.length === 0) return promises;
+
+		const workByOrderId = new Map<string, Promise<void>>();
+		if (fresh.length === 1 || !deps.venue.cancelOrders) {
+			for (const entry of fresh) {
+				workByOrderId.set(
+					entry.order.orderId,
+					cancelOne(entry.order, entry.reason, entry.context),
+				);
+			}
+		} else {
+			const batchCancel = deps.venue.cancelOrders.bind(deps.venue);
+			const batchSize = fresh.length;
+			const startMs = deps.now();
+			const batchPromise = (async () => {
+				const lagProbe = startEventLoopLagProbe();
+				let lagStopped = false;
+				const stopLag = () => {
+					if (lagStopped) return null;
+					lagStopped = true;
+					return lagProbe.stop();
+				};
+				try {
+					const outcomes = await batchCancel(
+						fresh.map((entry) => entry.order.orderId),
+					);
+					const ackMs = deps.now();
+					return {
+						ok: true as const,
+						outcomes,
+						ackMs,
+						venueEndMs: ackMs,
+						eventLoopLagMaxMs: stopLag(),
+					};
+				} catch (error) {
+					return {
+						ok: false as const,
+						error,
+						venueEndMs: deps.now(),
+						eventLoopLagMaxMs: stopLag(),
+					};
+				} finally {
+					stopLag();
+				}
+			})();
+
+			for (const entry of fresh) {
+				const { order, reason, context } = entry;
+				const work = (async () => {
+					const span: CancelSpan = { readMs: null, ledgerMs: null };
+					let venueEndMs = startMs;
+					let ackMs: number | null = null;
+					let outcome: CancelOrderOutcome | null = null;
+					let eventLoopLagMaxMs: number | null = null;
+					let settled = false;
+					let mayRest = false;
+					try {
+						const res = await batchPromise;
+						venueEndMs = res.venueEndMs;
+						eventLoopLagMaxMs = res.eventLoopLagMaxMs;
+						if (!res.ok) {
+							log.warn(
+								{
+									event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+									phase: "cancel_failed",
+									order_id: order.orderId,
+									token_id: order.tokenId,
+									errorCode: errorCode(res.error),
+								},
+								"quote cancel failed; order stays owned",
+							);
+							throw new CancelFailedError(order.orderId);
+						}
+						ackMs = res.ackMs;
+						outcome = res.outcomes.get(order.orderId) ?? {
+							status: "unconfirmed",
+						};
+						await settleCancel(order, reason, outcome, span);
+						settled = true;
+						clearCancelBackoff(order.orderId);
+					} catch (error) {
+						mayRest = error instanceof CancelFailedError;
+						if (mayRest) {
+							recordCancelFailure(order.orderId);
+						}
+						throw error;
+					} finally {
+						logCancelTiming({
+							target: order,
+							reason,
+							context,
+							startMs,
+							venueEndMs,
+							ackMs,
+							endMs: deps.now(),
+							outcome,
+							span,
+							settled,
+							mayRest,
+							eventLoopLagMaxMs,
+							batchSize,
+						});
+					}
+				})();
+				const registered = work.finally(() => {
+					if (inflightCancels.get(order.orderId) === registered) {
+						inflightCancels.delete(order.orderId);
+					}
+				});
+				inflightCancels.set(order.orderId, registered);
+				workByOrderId.set(order.orderId, registered);
+			}
+		}
+
+		for (const { slot, orderId } of pendingSlot) {
+			const work = workByOrderId.get(orderId);
+			if (work) promises[slot] = work;
+		}
+		return promises;
+	}
+
 	/**
 	 * FRAME_CANCELS — on every feed frame, run the injected pure planner on the
 	 * latest facts and send every cancel it yields at once, never behind the
@@ -2058,7 +2225,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			decisionWriteMs: 0,
 			correlationId,
 		});
-		const sends: Promise<void>[] = [];
+		const frameEntries: CancelBatchEntry[] = [];
 		const named = new Set<string>();
 		// ONE_ROW_PER_FRAME_PLAN — a frame whose plan equals the last frame row's
 		// writes no new row; its cancels join that row's correlation id.
@@ -2074,13 +2241,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				// FAIL_SAFE — a blocked plan withdraws every owned order.
 				for (const order of candidates) {
 					named.add(order.orderId);
-					sends.push(
-						cancelOne(
-							order,
-							"quote_facts_blocked",
-							contextFor("blocked", correlationId),
-						),
-					);
+					frameEntries.push({
+						order,
+						reason: "quote_facts_blocked",
+						context: contextFor("blocked", correlationId),
+					});
 				}
 			} else {
 				for (const directive of decision.cancellations) {
@@ -2090,13 +2255,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					if (!order || named.has(order.orderId)) continue;
 					named.add(order.orderId);
 					const stale = directive.stale === true;
-					sends.push(
-						cancelOne(
-							order,
-							stale ? "quote_stale" : "quote_replaced",
-							contextFor(stale ? "eager" : "replace", correlationId),
-						),
-					);
+					frameEntries.push({
+						order,
+						reason: stale ? "quote_stale" : "quote_replaced",
+						context: contextFor(stale ? "eager" : "replace", correlationId),
+					});
 				}
 			}
 		}
@@ -2105,14 +2268,16 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (named.has(order.orderId)) continue;
 			if (startMs - order.placedAtMs < refreshMs) continue;
 			named.add(order.orderId);
-			sends.push(
-				cancelOne(order, "quote_replaced", contextFor("refresh", null)),
-			);
+			frameEntries.push({
+				order,
+				reason: "quote_replaced",
+				context: contextFor("refresh", null),
+			});
 		}
-		if (sends.length === 0) return;
+		if (frameEntries.length === 0) return;
 		// A queued plan decided before these cancels must re-plan (CANCEL_EPOCH).
 		cancelEpoch += 1;
-		const cancelled = Promise.allSettled(sends);
+		const cancelled = Promise.allSettled(cancelBatch(frameEntries));
 		const frameDecision =
 			decision !== null && named.size > 0 && reuseRow === null
 				? decision
@@ -2202,7 +2367,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			targets.push(order);
 		}
 		const results = await Promise.allSettled(
-			targets.map((order) => cancelOne(order, reason, context)),
+			cancelBatch(targets.map((order) => ({ order, reason, context }))),
 		);
 		return (
 			skipped + results.filter((result) => result.status === "rejected").length
@@ -3530,16 +3695,21 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		);
 		if (refreshes.length > 0) {
 			setState("cancel_pending");
+			const refreshContext: CancelContext = {
+				path: "refresh",
+				trigger,
+				queueMs: timing.queueMs,
+				decideMs: null,
+				decisionWriteMs: null,
+				correlationId: null,
+			};
 			const settled = await Promise.allSettled(
-				refreshes.map((order) =>
-					cancelOne(order, "quote_replaced", {
-						path: "refresh",
-						trigger,
-						queueMs: timing.queueMs,
-						decideMs: null,
-						decisionWriteMs: null,
-						correlationId: null,
-					}),
+				cancelBatch(
+					refreshes.map((order) => ({
+						order,
+						reason: "quote_replaced",
+						context: refreshContext,
+					})),
 				),
 			);
 			if (stopping) return;
@@ -3671,19 +3841,20 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		if (cancels.length > 0) {
 			setState("cancel_pending");
 			const cancelStartMs = deps.now();
+			const replaceContext = evaluationContext(
+				"replace",
+				trigger,
+				timing,
+				decision.correlation_id,
+			);
 			const [settled, written] = await Promise.all([
 				Promise.allSettled(
-					cancels.map((order) =>
-						cancelOne(
+					cancelBatch(
+						cancels.map((order) => ({
 							order,
-							"quote_replaced",
-							evaluationContext(
-								"replace",
-								trigger,
-								timing,
-								decision.correlation_id,
-							),
-						),
+							reason: "quote_replaced",
+							context: replaceContext,
+						})),
 					),
 				),
 				settledError(recordChanged()),

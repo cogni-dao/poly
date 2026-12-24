@@ -185,6 +185,10 @@ function harness(options: {
 	refreshAccount?: () => Promise<void>;
 	/** Optional hook awaited at the start of `venue.cancelOrder`. */
 	beforeCancelOrder?: (orderId: string) => Promise<void>;
+	/** Optional batch cancel handler wired onto `venue.cancelOrders`. */
+	cancelOrders?: (
+		orderIds: readonly string[],
+	) => Promise<ReadonlyMap<string, CancelOrderOutcome>>;
 	/** Optional hook run inside `ledger.markCanceled` (can inspect state or throw). */
 	onMarkCanceled?: (params: {
 		client_order_id: string;
@@ -449,6 +453,21 @@ function harness(options: {
 			log.push(`cancel:${orderId}`);
 			return options.cancelOutcomes?.[orderId] ?? { status: "canceled" };
 		},
+		...(options.cancelOrders
+			? (() => {
+					const cancelOrders = options.cancelOrders;
+					return {
+						cancelOrders: async (
+							orderIds: readonly string[],
+						): Promise<ReadonlyMap<string, CancelOrderOutcome>> => {
+							options.hooks?.cancel?.();
+							clock += delays.cancel;
+							log.push(`cancel_batch:${orderIds.join(",")}`);
+							return cancelOrders(orderIds);
+						},
+					};
+				})()
+			: {}),
 		getOrder: async (orderId: string): Promise<GetOrderResult> => {
 			clock += delays.read;
 			log.push(`get_order:${orderId}`);
@@ -5787,3 +5806,455 @@ describe("refresh dedup and cancel lag probe (bug.5342)", () => {
 			}
 		});
 	});
+
+describe("batch cancels (task.1791071295)", () => {
+	function deferred<T = void>() {
+		let resolve!: (value: T | PromiseLike<T>) => void;
+		let reject!: (reason?: unknown) => void;
+		const promise = new Promise<T>((res, rej) => {
+			resolve = res;
+			reject = rej;
+		});
+		return { promise, resolve, reject };
+	}
+
+	const cancelTiming = (lines: Record<string, unknown>[]) =>
+		lines.filter((line) => line.event === "poly.quote_session.cancel_timing");
+
+	it("batches dual-leg runFrameCancels preserving per-entry path and reason", async () => {
+		let arm = false;
+		const batches: string[][] = [];
+		const h = harness({
+			orderRefreshMs: 5_000,
+			decide: () =>
+				decision({
+					signature: "two-sides",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				}),
+			cancelOrders: async (orderIds) => {
+				batches.push([...orderIds]);
+				return new Map(
+					orderIds.map((id) => [id, { status: "canceled" as const }]),
+				);
+			},
+			frameCancels: (input) => {
+				if (!arm) return null;
+				return decision({
+					signature: "eager-ord-1",
+					cancellations: [
+						{ orderId: "ord-1", tokenId: A, reason: "stale", stale: true },
+					],
+					correlation_id: input.correlationId,
+				});
+			},
+		});
+
+		await h.session.idle();
+		// Advance past refreshMs so ord-2 is eligible for `refresh` while ord-1 is `eager`.
+		h.tick(5_000);
+		h.log.length = 0;
+		arm = true;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+
+		expect(batches).toEqual([["ord-1", "ord-2"]]);
+		expect(h.log.filter((entry) => entry.startsWith("cancel:"))).toEqual([]);
+		const lines = cancelTiming(h.lines);
+		expect(lines.find((line) => line.order_id === "ord-1")).toMatchObject({
+			path: "eager",
+			cancel_reason: "quote_stale",
+			batch_size: 2,
+		});
+		expect(lines.find((line) => line.order_id === "ord-2")).toMatchObject({
+			path: "refresh",
+			cancel_reason: "quote_replaced",
+			batch_size: 2,
+			correlation_id: null,
+		});
+	});
+
+	it("batches dual-leg blocked cancelAll, evaluateBody cancellations, and aged refresh", async () => {
+		// Case 1: blocked cancelAll
+		let blockedStep = 0;
+		const blockedBatches: string[][] = [];
+		const blocked = harness({
+			decide: () => {
+				blockedStep += 1;
+				if (blockedStep === 1) {
+					return decision({
+						signature: "s1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					});
+				}
+				return decision({
+					signature: "s2",
+					status: "blocked",
+					reason: "stale_book",
+					quoting: false,
+				});
+			},
+			cancelOrders: async (orderIds) => {
+				blockedBatches.push([...orderIds]);
+				return new Map(
+					orderIds.map((id) => [id, { status: "canceled" as const }]),
+				);
+			},
+		});
+		await blocked.session.idle();
+		blocked.session.wake({ reason: "book_change", observedAtMs: blocked.now() });
+		await blocked.session.idle();
+		expect(blockedBatches).toEqual([["ord-1", "ord-2"]]);
+		expect(
+			cancelTiming(blocked.lines).every(
+				(line) =>
+					line.path === "blocked" &&
+					line.cancel_reason === "quote_facts_blocked" &&
+					line.batch_size === 2,
+			),
+		).toBe(true);
+
+		// Case 2: evaluateBody decision.cancellations (replace)
+		let replaceStep = 0;
+		const replaceBatches: string[][] = [];
+		const replace = harness({
+			decide: () => {
+				replaceStep += 1;
+				if (replaceStep === 1) {
+					return decision({
+						signature: "r1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					});
+				}
+				return decision({
+					signature: "r2",
+					cancellations: [
+						{ orderId: "ord-1", tokenId: A, reason: "price" },
+						{ orderId: "ord-2", tokenId: B, reason: "price" },
+					],
+				});
+			},
+			cancelOrders: async (orderIds) => {
+				replaceBatches.push([...orderIds]);
+				return new Map(
+					orderIds.map((id) => [id, { status: "canceled" as const }]),
+				);
+			},
+		});
+		await replace.session.idle();
+		replace.session.wake({ reason: "book_change", observedAtMs: replace.now() });
+		await replace.session.idle();
+		expect(replaceBatches).toEqual([["ord-1", "ord-2"]]);
+		expect(
+			cancelTiming(replace.lines).every(
+				(line) =>
+					line.path === "replace" &&
+					line.cancel_reason === "quote_replaced" &&
+					line.batch_size === 2,
+			),
+		).toBe(true);
+
+		// Case 3: evaluateBody aged-order refresh
+		const refreshBatches: string[][] = [];
+		const refresh = harness({
+			orderRefreshMs: 5_000,
+			decide: () =>
+				decision({
+					signature: "f1",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				}),
+			cancelOrders: async (orderIds) => {
+				refreshBatches.push([...orderIds]);
+				return new Map(
+					orderIds.map((id) => [id, { status: "canceled" as const }]),
+				);
+			},
+		});
+		await refresh.session.idle();
+		refresh.tick(5_000);
+		refresh.session.wake({ reason: "timer", observedAtMs: refresh.now() });
+		await refresh.session.idle();
+		expect(refreshBatches).toEqual([["ord-1", "ord-2"]]);
+		expect(
+			cancelTiming(refresh.lines).every(
+				(line) =>
+					line.path === "refresh" &&
+					line.cancel_reason === "quote_replaced" &&
+					line.batch_size === 2,
+			),
+		).toBe(true);
+	});
+
+	it("handles mixed canceled/not_canceled and missing IDs via getOrder recovery", async () => {
+		let step = 0;
+		const h = harness({
+			decide: () => {
+				step += 1;
+				if (step === 1) {
+					return decision({
+						signature: "m1",
+						orders: [
+							quote(A, 0.47),
+							quote(B, 0.52),
+							{ ...quote(A, 0.45), level: 1 },
+						],
+					});
+				}
+				return decision({
+					signature: "m2",
+					cancellations: [
+						{ orderId: "ord-1", tokenId: A, reason: "price" },
+						{ orderId: "ord-2", tokenId: B, reason: "price" },
+						{ orderId: "ord-3", tokenId: A, reason: "price" },
+					],
+				});
+			},
+			cancelOrders: async () =>
+				new Map<string, CancelOrderOutcome>([
+					["ord-1", { status: "canceled" }],
+					["ord-2", { status: "not_canceled", reason: "already matched" }],
+					// ord-3 intentionally omitted -> treated as unconfirmed
+				]),
+			orderReads: {
+				"ord-2": {
+					found: {
+						order_id: "ord-2",
+						client_order_id: "coid-2",
+						status: "filled",
+						filled_size_usdc: 2.6,
+						total_shares: 5,
+						fill_price: 0.52,
+						submitted_at: new Date(1_000_000).toISOString(),
+					},
+				},
+				"ord-3": { status: "not_found" },
+			},
+		});
+
+		await h.session.idle();
+		h.log.length = 0;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+
+		expect(h.log).toContain("get_order:ord-2");
+		expect(h.log).toContain("get_order:ord-3");
+		expect(h.log).not.toContain("get_order:ord-1");
+		const lines = cancelTiming(h.lines);
+		expect(lines.find((line) => line.order_id === "ord-1")).toMatchObject({
+			confirmed: true,
+			venue_outcome: "canceled",
+			batch_size: 3,
+		});
+		expect(lines.find((line) => line.order_id === "ord-2")).toMatchObject({
+			confirmed: false,
+			venue_outcome: "not_canceled:already matched",
+			batch_size: 3,
+		});
+		expect(lines.find((line) => line.order_id === "ord-3")).toMatchObject({
+			confirmed: false,
+			venue_outcome: "unconfirmed",
+			batch_size: 3,
+		});
+	});
+
+	it("joins an in-flight batch cancel without sending a second HTTP cancel", async () => {
+		const gate = deferred<ReadonlyMap<string, CancelOrderOutcome>>();
+		const batches: string[][] = [];
+		let arm = false;
+		let step = 0;
+		const h = harness({
+			decide: () => {
+				step += 1;
+				if (step === 1) {
+					return decision({
+						signature: "j1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					});
+				}
+				return decision({
+					signature: "j2",
+					cancellations: [
+						{ orderId: "ord-1", tokenId: A, reason: "price" },
+						{ orderId: "ord-2", tokenId: B, reason: "price" },
+					],
+				});
+			},
+			frameCancels: (input) => {
+				if (!arm) return null;
+				return decision({
+					signature: "frame-batch",
+					cancellations: input.ownOrders.map((o) => ({
+						orderId: o.orderId,
+						tokenId: o.tokenId,
+						reason: "stale",
+					})),
+					correlation_id: input.correlationId,
+				});
+			},
+			cancelOrders: async (orderIds) => {
+				batches.push([...orderIds]);
+				return gate.promise;
+			},
+		});
+
+		await h.session.idle();
+		h.log.length = 0;
+		arm = true;
+		// runFrameCancels starts the batch synchronously; evaluateBody joins both IDs.
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(batches).toEqual([["ord-1", "ord-2"]]);
+		expect(h.log.filter((entry) => entry.startsWith("cancel:"))).toEqual([]);
+
+		gate.resolve(
+			new Map([
+				["ord-1", { status: "canceled" }],
+				["ord-2", { status: "canceled" }],
+			]),
+		);
+		await h.session.idle();
+		expect(batches).toHaveLength(1);
+	});
+
+	it("keeps orders owned, records backoff, logs batch_size, and clears inflightCancels on batch throw", async () => {
+		const batches: string[][] = [];
+		let shouldFail = true;
+		let step = 0;
+		const h = harness({
+			orderRefreshMs: 5_000,
+			cancelRetryMs: 5_000,
+			ledgerShowsOwnedOpen: true,
+			decide: () => {
+				step += 1;
+				return decision({
+					signature: step === 1 ? "e1" : "e2",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				});
+			},
+			cancelOrders: async (orderIds) => {
+				batches.push([...orderIds]);
+				if (shouldFail) throw new Error("upstream 503");
+				return new Map(
+					orderIds.map((id) => [id, { status: "canceled" as const }]),
+				);
+			},
+		});
+
+		await h.session.idle();
+		h.tick(5_000);
+		h.session.wake({ reason: "timer", observedAtMs: h.now() });
+		await h.session.idle();
+
+		expect(batches).toEqual([["ord-1", "ord-2"]]);
+		expect(h.session.state()).toBe("cancel_pending");
+		expect(h.session.holdings().ownedOrders).toBe(2);
+		const failLines = cancelTiming(h.lines);
+		expect(failLines).toHaveLength(2);
+		expect(
+			failLines.every(
+				(line) =>
+					line.still_owned === true &&
+					line.venue_outcome === "error" &&
+					line.batch_size === 2,
+			),
+		).toBe(true);
+
+		// Within cooldown: retry is suppressed.
+		h.tick(100);
+		h.session.wake({ reason: "timer", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(batches).toHaveLength(1);
+
+		// After cooldown expires, inflightCancels was cleaned so the batch retries and succeeds.
+		shouldFail = false;
+		h.tick(5_000);
+		h.session.wake({ reason: "timer", observedAtMs: h.now() });
+		await h.session.idle();
+		expect(batches).toEqual([
+			["ord-1", "ord-2"],
+			["ord-1", "ord-2"],
+		]);
+	});
+
+	it("keeps mayRest false and does not increment cancel backoff on ledger failure after venue canceled", async () => {
+		const batches: string[][] = [];
+		let failLedger = true;
+		const ledgerError = Object.assign(new Error("ledger boom"), {
+			details: { error_code: "ledger_write_failed" },
+		});
+		const h = harness({
+			orderRefreshMs: 5_000,
+			cancelRetryMs: 5_000,
+			decide: () =>
+				decision({
+					signature: "l1",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				}),
+			cancelOrders: async (orderIds) => {
+				batches.push([...orderIds]);
+				return new Map(
+					orderIds.map((id) => [id, { status: "canceled" as const }]),
+				);
+			},
+			onMarkCanceled: async (params) => {
+				if (failLedger && params.confirmed_cancel?.order_id === "ord-1") {
+					throw ledgerError;
+				}
+			},
+		});
+
+		await h.session.idle();
+		h.tick(5_000);
+		h.session.wake({ reason: "timer", observedAtMs: h.now() });
+		await h.session.idle();
+
+		expect(batches).toEqual([["ord-1", "ord-2"]]);
+		const line1 = cancelTiming(h.lines).find(
+			(line) => line.order_id === "ord-1",
+		);
+		expect(line1).toMatchObject({
+			confirmed: true,
+			still_owned: false,
+			settled: false,
+			batch_size: 2,
+		});
+		failLedger = false;
+	});
+
+	it("falls back to single cancelOrder when venue.cancelOrders is absent", async () => {
+		let step = 0;
+		const h = harness({
+			executionMode: "paper",
+			decide: () => {
+				step += 1;
+				if (step === 1) {
+					return decision({
+						signature: "p1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					});
+				}
+				return decision({
+					signature: "p2",
+					cancellations: [
+						{ orderId: "ord-1", tokenId: A, reason: "price" },
+						{ orderId: "ord-2", tokenId: B, reason: "price" },
+					],
+				});
+			},
+		});
+
+		await h.session.idle();
+		h.log.length = 0;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+
+		expect(h.log).toContain("cancel:ord-1");
+		expect(h.log).toContain("cancel:ord-2");
+		expect(h.log.filter((entry) => entry.startsWith("cancel_batch:"))).toEqual(
+			[],
+		);
+		expect(cancelTiming(h.lines).every((line) => line.batch_size === 1)).toBe(
+			true,
+		);
+	});
+});
