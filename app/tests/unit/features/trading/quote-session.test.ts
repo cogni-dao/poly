@@ -243,6 +243,8 @@ function harness(options: {
 		reason: string;
 		confirmed_cancel?: { order_id: string; observed_at: string };
 		maker_cancel_ack?: Record<string, unknown>;
+		pending_fill?: Record<string, unknown>;
+		cancel_pending_fill_accounting?: boolean;
 	}> = [];
 	const updateStatusCalls: Array<Record<string, unknown>> = [];
 	const openRows = [...(options.openRows ?? [])];
@@ -356,6 +358,7 @@ function harness(options: {
 			confirmed_cancel?: { order_id: string; observed_at: string };
 			maker_cancel_ack?: Record<string, unknown>;
 			pending_fill?: Record<string, unknown>;
+			cancel_pending_fill_accounting?: boolean;
 		}) => {
 			clock += delays.cancelMark;
 			markCanceledCalls.push(params);
@@ -4195,7 +4198,10 @@ describe("reads off the serial drain (task.1791071087, maker-ledger-lane decisio
 		expect(
 			h.lines.some((line) => line.phase === "cancel_pending_fill_accounting"),
 		).toBe(true);
-		expect(h.markCanceledCalls[0]).toMatchObject({ reason: "quote_replaced" });
+		expect(h.markCanceledCalls[0]).toMatchObject({
+			reason: "quote_replaced",
+			cancel_pending_fill_accounting: true,
+		});
 
 		// Transient partial receipt updates in-memory ownFills without reopening DB row as partial.
 		h.fireTimer();

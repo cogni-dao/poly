@@ -1452,6 +1452,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					ledger.markCanceled({
 						client_order_id: target.clientOrderId,
 						reason,
+						cancel_pending_fill_accounting: true,
 						...pendingMarker(provisional),
 					}),
 				);

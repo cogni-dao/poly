@@ -3714,10 +3714,17 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				observedAt: string;
 			};
 			pending_fill?: PendingFillMarkerWrite;
+			cancel_pending_fill_accounting?: boolean;
 		}): Promise<void> {
 			const confirmed = params.confirmed_cancel;
 			if (!confirmed) {
 				const marker = params.pending_fill;
+				const cancelPendingPatch: Record<string, unknown> = {
+					reason: params.reason,
+					...(params.cancel_pending_fill_accounting === true
+						? { cancel_pending_fill_accounting: true }
+						: {}),
+				};
 				// bug.5167: raise-only, first_at preserved; same statement as the cancel.
 				const markerPatch = marker
 					? sql` || CASE WHEN COALESCE((${polyCopyTradeFills.attributes}->'pending_fill'->>'matched_shares')::numeric, 0) >= ${marker.matched_shares}::numeric THEN '{}'::jsonb ELSE jsonb_build_object('pending_fill', ${JSON.stringify(
@@ -3731,7 +3738,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							status: sql`CASE WHEN ${polyCopyTradeFills.status} = 'filled' THEN ${polyCopyTradeFills.status} ELSE 'canceled' END`,
 							updatedAt: new Date(),
 							attributes: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(
-								{ reason: params.reason },
+								cancelPendingPatch,
 							)}::jsonb${markerPatch}`,
 						})
 						.where(eq(polyCopyTradeFills.clientOrderId, params.client_order_id))
@@ -3743,6 +3750,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			const ack = params.maker_cancel_ack;
 			const basePatch: Record<string, unknown> = {
 				reason: params.reason,
+				...(params.cancel_pending_fill_accounting === true
+					? { cancel_pending_fill_accounting: true }
+					: {}),
 				...(ack
 					? {
 							maker_cancel_ack: {
