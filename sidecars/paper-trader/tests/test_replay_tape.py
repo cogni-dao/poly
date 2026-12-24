@@ -432,3 +432,216 @@ def test_records_jsonl_emits_one_unjournaled_record_per_order_with_cancel_ms(tmp
     assert rec_row["agree"] is True
     assert "records" not in report  # default report stays free of raw order ids
 
+
+def test_tick_size_flips_2_to_3_to_2_with_mismatched_events_and_resting_orders():
+    """bug.5333: reproduces B1 (tick p2 on inst p3), B2 (delta p2 on inst p3),
+    B3 (drop_book + 2->3 + ensure_token), B4 (resting p3 order filled after 3->2),
+    and B6 (resting p2 order filled after 2->3) — verifying 0 faults, preserved
+    live tick-size refusal, and raw recorder payloads."""
+    from nautilus_trader.model.book import OrderBook
+    from nautilus_trader.model.enums import BookType
+    from nautilus_trader.model.objects import Price, Quantity
+    import paper_engine as pe
+
+    cid = "0x" + "cd" * 32
+    t0, t1 = "111001", "222002"
+    base = {"condition_id": cid, "question": "q", "end_date_iso": None, "tokens": [{"token_id": t0, "outcome": "Yes"}, {"token_id": t1, "outcome": "No"}]}
+    rec2 = {**base, "minimum_tick_size": 0.01}
+    rec3 = {**base, "minimum_tick_size": 0.001}
+    i0_p2 = parse_polymarket_instrument(rec2, t0, "Yes", ts_init=1_000)
+    i1_p2 = parse_polymarket_instrument(rec2, t1, "No", ts_init=1_000)
+    i0_p3 = parse_polymarket_instrument(rec3, t0, "Yes", ts_init=2_000)
+    i1_p3 = parse_polymarket_instrument(rec3, t1, "No", ts_init=2_000)
+    i0_p2b = parse_polymarket_instrument(rec2, t0, "Yes", ts_init=5_000)
+    iid0, iid1 = i0_p2.id, i1_p2.id
+    q10 = Quantity.from_str("10.000000")
+    q20 = Quantity.from_str("20.000000")
+
+    class RecordingSpy:
+        enabled = True
+
+        def __init__(self):
+            self.trades: list[TradeTick] = []
+            self.deltas_seen: list[OrderBookDeltas] = []
+            self.instruments: list[Any] = []
+
+        def attach(self, **kw): pass
+        def holds(self, cid): return False
+        def deltas(self, d): self.deltas_seen.append(d)
+        def trade(self, t): self.trades.append(t)
+        def instrument(self, i): self.instruments.append(i)
+        def fill(self, *a, **kw): pass
+        def marker(self, *a, **kw): pass
+
+    class FlipFeed:
+        def __init__(self):
+            self.insts = {iid0: i0_p2, iid1: i1_p2}
+            self.books = {iid0: OrderBook(iid0, BookType.L2_MBP), iid1: OrderBook(iid1, BookType.L2_MBP)}
+            self.ep = {iid0: 1, iid1: 1}
+            self.now = 1_000
+        def now_ns(self): return self.now
+        def instrument(self, i): return self.insts.get(i)
+        def book(self, i): return self.books.get(i)
+        def book_ready(self, i): return True
+        def epoch(self, i): return self.ep[i]
+        def pending(self): return 0
+        def subscribe(self, iids): pass
+        def unsubscribe(self, iids): pass
+        def health(self): return {"running": True, "connected": True, "down_seconds": 0.0, "subscribed": 2}
+
+    spy = RecordingSpy()
+    feed = FlipFeed()
+    venue = pe.Venue(feed, None, boot_id="bug5333", queue_position=True, recorder=spy)  # type: ignore[arg-type]
+    market = pe.Market.from_clob(rec2, cid)
+    venue.markets[cid.lower()] = market
+    venue.market_by_iid[iid0] = venue.market_by_iid[iid1] = market
+    snap2 = OrderBookDeltas(iid0, [
+        OrderBookDelta(iid0, BookAction.CLEAR, None, RecordFlag.F_SNAPSHOT, 0, 1_000, 1_000),
+        OrderBookDelta(iid0, BookAction.ADD, BookOrder(OrderSide.BUY, Price.from_str("0.55"), q10, 0), RecordFlag.F_SNAPSHOT, 0, 1_000, 1_000),
+        OrderBookDelta(iid0, BookAction.ADD, BookOrder(OrderSide.SELL, Price.from_str("0.56"), q10, 0), RecordFlag.F_SNAPSHOT | RecordFlag.F_LAST, 0, 1_000, 1_000),
+    ])
+    feed.books[iid0].apply_deltas(snap2)
+    snap2_comp = OrderBookDeltas(iid1, [
+        OrderBookDelta(iid1, BookAction.CLEAR, None, RecordFlag.F_SNAPSHOT, 0, 1_000, 1_000),
+        OrderBookDelta(iid1, BookAction.ADD, BookOrder(OrderSide.BUY, Price.from_str("0.44"), q10, 0), RecordFlag.F_SNAPSHOT, 0, 1_000, 1_000),
+        OrderBookDelta(iid1, BookAction.ADD, BookOrder(OrderSide.SELL, Price.from_str("0.45"), q10, 0), RecordFlag.F_SNAPSHOT | RecordFlag.F_LAST, 0, 1_000, 1_000),
+    ])
+    feed.books[iid1].apply_deltas(snap2_comp)
+
+    acct = venue.get_or_create("acct", 1000.0)
+    venue.prepare(acct, market)
+
+    # Place resting p2 order BEFORE 2->3 flip (B6).
+    po_p2 = acct.place(
+        instrument=feed.instrument(iid0), side="BUY", size_usdc=5.50, limit_price=0.55,
+        post_only=True, client_order_id="o-p2", market_id=cid, token_id=t0, outcome="Yes", now_iso="",
+    )
+    # Off-tick 0.555 is still refused while live instrument is 0.01.
+    with pytest.raises(pe.VenueError) as exc_info:
+        acct.place(
+            instrument=feed.instrument(iid0), side="BUY", size_usdc=5.55, limit_price=0.555,
+            post_only=True, client_order_id="o-bad", market_id=cid, token_id=t0, outcome="Yes", now_iso="",
+        )
+    assert exc_info.value.detail == "paper_price_off_tick"
+
+    # Flip 0.01 -> 0.001 on iid0 only (complement stays p2 briefly to exercise _mirror).
+    feed.now = 2_000
+    feed.insts[iid0] = i0_p3
+    venue.on_instrument(i0_p3)
+    assert acct.engine.cache.instrument(iid0).price_increment.as_double() == pytest.approx(0.001)
+
+    # B2: stale p2 delta arriving while instrument is p3.
+    d2_stale = OrderBookDelta(iid0, BookAction.ADD, BookOrder(OrderSide.BUY, Price.from_str("0.54"), q10, 0), RecordFlag.F_LAST, 0, 2_100, 2_100)
+    venue.on_deltas(OrderBookDeltas(iid0, [d2_stale]))
+    # B1: stale p2 trade arriving while instrument is p3 (also mirrors to p2 complement).
+    tk2_stale = TradeTick(iid0, Price.from_str("0.55"), q20, AggressorSide.SELLER, TradeId("b1"), 2_200, 2_200)
+    venue.on_trade(tk2_stale)
+    assert acct.faulted is None
+    assert po_p2.filled_shares == pytest.approx(10.0) and po_p2.avg_px == pytest.approx(0.55)
+    # RECORD_RAW_ONLY: recorder received raw precision-2 payloads untouched.
+    assert spy.trades[0].price.precision == 2
+    assert spy.deltas_seen[0].deltas[0].order.price.precision == 2
+    assert spy.instruments[0].price_precision == 3
+
+    # Place resting p3 order at 0.555, then flip 0.001 -> 0.01 (B4).
+    feed.insts[iid1] = i1_p3
+    venue.on_instrument(i1_p3)
+    snap3 = OrderBookDeltas(iid0, [
+        OrderBookDelta(iid0, BookAction.CLEAR, None, RecordFlag.F_SNAPSHOT, 0, 3_000, 3_000),
+        OrderBookDelta(iid0, BookAction.ADD, BookOrder(OrderSide.BUY, Price.from_str("0.550"), q10, 0), RecordFlag.F_SNAPSHOT, 0, 3_000, 3_000),
+        OrderBookDelta(iid0, BookAction.ADD, BookOrder(OrderSide.SELL, Price.from_str("0.560"), q10, 0), RecordFlag.F_SNAPSHOT | RecordFlag.F_LAST, 0, 3_000, 3_000),
+    ])
+    venue.on_deltas(snap3)
+    po_p3 = acct.place(
+        instrument=feed.instrument(iid0), side="BUY", size_usdc=5.55, limit_price=0.555,
+        post_only=True, client_order_id="o-p3", market_id=cid, token_id=t0, outcome="Yes", now_iso="",
+    )
+    feed.now = 5_000
+    feed.insts[iid0] = i0_p2b
+    venue.on_instrument(i0_p2b)
+    assert acct.engine.cache.instrument(iid0).price_increment.as_double() == pytest.approx(0.01)
+    tk2_fill = TradeTick(iid0, Price.from_str("0.55"), q20, AggressorSide.SELLER, TradeId("b4"), 5_200, 5_200)
+    venue.on_trade(tk2_fill)
+    assert acct.faulted is None
+    assert po_p3.filled_shares == pytest.approx(10.0) and po_p3.avg_px == pytest.approx(0.555)
+
+    # B3: drop_book + tick flip 2 -> 3 while detached + ensure_token re-attach.
+    acct.drop_book(iid0, 6_000)
+    venue.token_engines[iid0].discard(acct)
+    feed.insts[iid0] = i0_p3
+    feed.ep[iid0] += 1
+    feed.books[iid0] = OrderBook(iid0, BookType.L2_MBP)
+    feed.books[iid0].apply_deltas(OrderBookDeltas(iid0, [
+        OrderBookDelta(iid0, BookAction.ADD, BookOrder(OrderSide.BUY, Price.from_str("0.555"), q10, 0), RecordFlag.F_LAST, 0, 6_100, 6_100),
+    ]))
+    acct.ensure_token(feed, iid0)
+    assert acct.faulted is None
+    assert acct.engine.cache.instrument(iid0).price_increment.as_double() == pytest.approx(0.001)
+    acct.engine.dispose()
+
+
+def test_recorder_splits_parquet_files_on_precision_change_without_corrupting_prices(tmp_path):
+    """bug.5333: a single flush spanning 0.01 -> 0.001 -> 0.01 must split into
+    separate homogeneous-precision Parquet files so 0.555 is never corrupted to 0.56."""
+    from nautilus_trader.model.objects import Price, Quantity
+
+    recorder = rec.Recorder(
+        rec.RecorderConfig(uri=f"file://{tmp_path}", env=ENV, boot_id="bbbbbbbbbbbb", flush_seconds=3600.0, flush_events=10**9)
+    )
+    feed = TapeFeed()
+    iid = feed.iids[0]
+    q = Quantity.from_str("10.000000")
+    t0 = feed.frames[0][0]
+    recorder._held_iids.add(iid)
+
+    async def scenario():
+        await recorder.start()
+        recorder.deltas(OrderBookDeltas(iid, [
+            OrderBookDelta(iid, BookAction.ADD, BookOrder(OrderSide.BUY, Price.from_str("0.55"), q, 0), RecordFlag.F_LAST, 0, t0 + 1, t0 + 1),
+            OrderBookDelta(iid, BookAction.CLEAR, None, RecordFlag.F_SNAPSHOT, 0, t0 + 2, t0 + 2),
+            OrderBookDelta(iid, BookAction.ADD, BookOrder(OrderSide.BUY, Price.from_str("0.555"), q, 0), RecordFlag.F_LAST, 0, t0 + 3, t0 + 3),
+            OrderBookDelta(iid, BookAction.CLEAR, None, RecordFlag.F_SNAPSHOT, 0, t0 + 4, t0 + 4),
+            OrderBookDelta(iid, BookAction.ADD, BookOrder(OrderSide.BUY, Price.from_str("0.54"), q, 0), RecordFlag.F_LAST, 0, t0 + 5, t0 + 5),
+        ]))
+        recorder.trade(TradeTick(iid, Price.from_str("0.55"), q, AggressorSide.BUYER, TradeId("p1"), t0 + 1, t0 + 1))
+        recorder.trade(TradeTick(iid, Price.from_str("0.555"), q, AggressorSide.BUYER, TradeId("p2"), t0 + 3, t0 + 3))
+        recorder.trade(TradeTick(iid, Price.from_str("0.54"), q, AggressorSide.BUYER, TradeId("p3"), t0 + 5, t0 + 5))
+        await recorder.flush()
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    root = cf.TapeRoot(str(tmp_path / ENV / "bbbbbbbbbbbb"), {})
+    delta_files = sorted(root.fs.glob(f"{root.path}/data/order_book_deltas/{iid}/*.parquet"))
+    trade_files = sorted(root.fs.glob(f"{root.path}/data/trade_tick/{iid}/*.parquet"))
+    assert len(delta_files) == 3
+    assert len(trade_files) == 3
+    trades = [x for f in trade_files for x in root.catalog.query(TradeTick, identifiers=[str(iid)], files=[f])]
+    assert [(t.price.precision, t.price.as_double()) for t in trades] == [(2, 0.55), (3, 0.555), (2, 0.54)]
+
+
+def test_replay_handles_legacy_mixed_precision_parquet_without_fault(tmp_path):
+    """bug.5333: existing recorded tapes like preview/719b0c7712ee contain single
+    Parquet files mixing precision 2 and 3 stamped as precision 2. Replay must
+    run to completion with 0 account_faulted events."""
+    from nautilus_trader.model.objects import Price, Quantity
+
+    with Session(tmp_path, "cccccccccccc") as s:
+        s.play(s.at(60))
+        assert s.maker(1, 0.43, "before-flip").status_code == 200
+        s.play(s.at(70))
+        # Flip to 3 decimals AND inject a precision-2 delta + trade after the flip
+        # (matching legacy mixed-precision Parquet readback in run 51503077550).
+        flip_ts = s.at(70) + 1_000_000
+        s.tick_change(flip_ts)
+        iid = s.feed.iids[1]
+        q = Quantity.from_str("10.000000")
+        s.client.portal.call(s.recorder.deltas, OrderBookDeltas(iid, [
+            OrderBookDelta(iid, BookAction.UPDATE, BookOrder(OrderSide.BUY, Price.from_str("0.42"), q, 0), RecordFlag.F_LAST, 0, flip_ts + 2_000_000, flip_ts + 2_000_000),
+        ]))
+        s.client.portal.call(s.recorder.trade, TradeTick(iid, Price.from_str("0.43"), q, AggressorSide.SELLER, TradeId("legacy-p2"), flip_ts + 3_000_000, flip_ts + 3_000_000))
+        s.play(s.at(75))
+    report = replay(s.root)
+    assert report["faults"] == []
+    assert report["disagree_causes"].get("account_faulted", 0) == 0
+    assert report["tape"]["read_error_count"] == 0
+
