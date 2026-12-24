@@ -42,6 +42,7 @@ import {
 	type QuoteDecisionInput,
 	type QuoteFrameInput,
 	type QuoteOrderIntent,
+	slimMakerDecisionRecord,
 	startQuoteSession,
 	withSessionFills,
 } from "@/features/trading/quote-session";
@@ -5259,4 +5260,165 @@ describe("cancel backoff and paper feed_gap_unknown (bug.5300)", () => {
 			);
 		},
 	);
+});
+
+describe("slimMakerDecisionRecord (task.1791071279)", () => {
+	it("strips all 7 Tier 1 keys without mutating input or dropping read/frame fields", () => {
+		const plan = {
+			status: "ready",
+			reason: "quoted",
+			detail: "two_sided",
+			quotes: [{ tokenId: A, price: 0.47, shares: 5 }],
+			cancels: [{ orderId: "ord-1" }],
+			takes: [{ tokenId: A, shares: 2 }],
+			diagnostics: { fairA: 0.5, hedgeCapBound: false },
+		};
+		const record = {
+			planner_digest: "d".repeat(40),
+			code_version: "market-maker/two-sided-v1",
+			trigger_kind: "book_change",
+			trigger_reason: "book_change",
+			trigger_observed_at_ms: 1_766_200_000_000,
+			frame_cancel: true,
+			stale_check: "v1",
+			stale_order_ids: ["ord-2"],
+			plan,
+			book_quality: { [A]: null },
+		};
+		const snapshotBefore = structuredClone(record);
+
+		const slim = slimMakerDecisionRecord(record);
+
+		expect(record).toStrictEqual(snapshotBefore);
+		expect(slim).toStrictEqual({
+			planner_digest: "d".repeat(40),
+			frame_cancel: true,
+			stale_check: "v1",
+			stale_order_ids: ["ord-2"],
+			plan: {
+				status: "ready",
+				detail: "two_sided",
+				quotes: [{ tokenId: A, price: 0.47, shares: 5 }],
+				cancels: [{ orderId: "ord-1" }],
+				takes: [{ tokenId: A, shares: 2 }],
+			},
+		});
+		expect(slimMakerDecisionRecord({ planner_digest: "x" })).toStrictEqual({
+			planner_digest: "x",
+		});
+		expect(
+			slimMakerDecisionRecord({ planner_digest: "x", plan: null }),
+		).toStrictEqual({
+			planner_digest: "x",
+			plan: null,
+		});
+		expect(
+			slimMakerDecisionRecord({ planner_digest: "x", plan: [1, 2] }),
+		).toStrictEqual({
+			planner_digest: "x",
+			plan: [1, 2],
+		});
+		expect(
+			slimMakerDecisionRecord({ planner_digest: "x", plan: "raw" }),
+		).toStrictEqual({
+			planner_digest: "x",
+			plan: "raw",
+		});
+	});
+
+	it("persists slimmed intent on both placed and skipped rows while preserving read keys and run_facts", async () => {
+		const runFacts = {
+			market: { conditionId: "cond-1" },
+		} as unknown as NonNullable<
+			ReturnType<QuoteDecision["carry"]>["runFacts"]
+		>;
+		const makeRichRecord = (detail: string) => ({
+			planner_digest: "e".repeat(40),
+			code_version: "market-maker/two-sided-v1",
+			trigger_kind: "book_change",
+			trigger_reason: "book_change",
+			trigger_observed_at_ms: 1_766_200_000_000,
+			plan: {
+				status: detail === "blocked_reason" ? "blocked" : "ready",
+				reason: detail === "blocked_reason" ? "missing_facts" : "quoted",
+				detail,
+				quotes: [{ tokenId: A, price: 0.47, shares: 5 }],
+				cancels: [{ orderId: "ord-9" }],
+				diagnostics: { fairA: 0.51 },
+			},
+			book_quality: { [A]: "crossed" },
+		});
+		const placedRecord = makeRichRecord("placed_detail");
+		const skippedRecord = makeRichRecord("blocked_reason");
+		const placedBefore = structuredClone(placedRecord);
+		const skippedBefore = structuredClone(skippedRecord);
+
+		let step = 0;
+		const h = harness({
+			decide: () => {
+				step += 1;
+				if (step === 1) {
+					const base = decision({
+						signature: "slim-placed",
+						orders: [quote(A, 0.47)],
+						record: placedRecord,
+					});
+					return {
+						...base,
+						carry: () => ({ ...base.carry(), runFacts }),
+					};
+				}
+				const base = decision({
+					signature: "slim-skipped",
+					status: "blocked",
+					reason: "missing_facts",
+					quoting: false,
+					orders: [],
+					record: skippedRecord,
+				});
+				return {
+					...base,
+					carry: () => ({ ...base.carry(), runFacts }),
+				};
+			},
+		});
+
+		await h.session.idle();
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await h.session.idle();
+		await h.session.stop();
+
+		expect(placedRecord).toStrictEqual(placedBefore);
+		expect(skippedRecord).toStrictEqual(skippedBefore);
+
+		const rows = h.batchRows.flatMap((row) =>
+			row.decision === null ? [] : [row.decision],
+		);
+		const placedRow = rows.find((row) => row.outcome === "placed");
+		const skippedRow = rows.find((row) => row.outcome === "skipped");
+		expect(placedRow).toBeDefined();
+		expect(skippedRow).toBeDefined();
+
+		for (const row of [placedRow, skippedRow]) {
+			const intent = row?.intent as Record<string, unknown>;
+			expect(intent).not.toHaveProperty("book_quality");
+			expect(intent).not.toHaveProperty("code_version");
+			expect(intent).not.toHaveProperty("trigger_kind");
+			expect(intent).not.toHaveProperty("trigger_reason");
+			expect(intent).not.toHaveProperty("trigger_observed_at_ms");
+			expect(intent).toHaveProperty("market_id");
+			expect(intent).toHaveProperty("condition_id");
+			expect(intent).toHaveProperty("session_id");
+			expect(intent).toHaveProperty("status");
+			expect(intent.planner_digest).toBe("e".repeat(40));
+			expect(intent.run_facts).toStrictEqual(runFacts);
+			const plan = intent.plan as Record<string, unknown>;
+			expect(plan).not.toHaveProperty("diagnostics");
+			expect(plan).not.toHaveProperty("reason");
+			expect(plan).toHaveProperty("status");
+			expect(plan).toHaveProperty("detail");
+			expect(plan).toHaveProperty("quotes");
+			expect(plan).toHaveProperty("cancels");
+		}
+	});
 });
