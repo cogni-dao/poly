@@ -686,7 +686,10 @@ class Venue:
                 await asyncio.sleep(0.05)
         finally:
             if fresh or waited:
-                self._log_book_wait(market, fresh=fresh, ready=ready, started=started)
+                try:
+                    self._log_book_wait(market, fresh=fresh, ready=ready, started=started)
+                except Exception:  # noqa: BLE001 - a log line never replaces the admission's own outcome
+                    log.debug("paper book wait log failed", exc_info=True)
 
     def _log_book_wait(self, market: Market, *, fresh: bool, ready: bool, started: float) -> None:
         """One line per admission that had to wait for a book (bug.5320): how

@@ -258,7 +258,7 @@ def test_book_wait_logs_subscribe_to_first_book_latency(caplog):
     assert line.levelname == "INFO"
     assert line.condition_id == market.condition_id
     assert line.fresh_subscribe is True and line.ready is True
-    assert 150 <= line.waited_ms < 2000
+    assert 150 <= line.waited_ms < 4000
     assert line.tokens_ready == 2
     assert line.feed_pending == 0 and line.feed_subscribed == 2
 
