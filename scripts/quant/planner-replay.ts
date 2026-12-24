@@ -13,6 +13,8 @@
  *       `data` array of the public Data API /v2/activity for the production maker wallet, saved with curl)
  *   ... --versus "R,a=1;R,b=2" --delete-captures   (several arms in one pass, base replayed once; each capture file
  *       is deleted after every arm has replayed it, so a runner with little disk holds one capture at a time)
+ *   ... --capture captures --delete-captures --follow   (the converter is still writing captures into the
+ *       directory: replay each as it lands and stop at the converter's `.done`; see planner-replay-follow.ts)
  *
  * Output is stdout only. It writes no hub item, touches no config, places no order.
  * A replay may CHOOSE an experiment; it NEVER JUDGES a preset (poly-algo-experiments).
@@ -37,6 +39,7 @@ import {
 } from "../../app/src/features/algorithms/market-maker/planner/plan";
 import { getMarketMakerPreset } from "../../app/src/features/algorithms/market-maker/presets";
 import { MARKET_MAKER_PLANNER_DIGEST } from "../../app/src/features/algorithms/market-maker/runtime/planner-digest";
+import { followCaptures } from "./planner-replay-follow";
 import {
 	CALIBRATION_MIN_REAL_FILLS,
 	type Capture,
@@ -70,6 +73,7 @@ interface Args {
 	placeLatencyMs: number;
 	fills: string | null;
 	deleteCaptures: boolean;
+	follow: boolean;
 }
 
 function parseArgs(argv: readonly string[]): Args {
@@ -81,6 +85,7 @@ function parseArgs(argv: readonly string[]): Args {
 		placeLatencyMs: DEFAULT_REPLAY_OPTIONS.placeLatencyMs,
 		fills: null,
 		deleteCaptures: false,
+		follow: false,
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const k = argv[i];
@@ -96,6 +101,7 @@ function parseArgs(argv: readonly string[]): Args {
 		else if (k === "--place-latency-ms") a.placeLatencyMs = Number(v());
 		else if (k === "--fills") a.fills = v();
 		else if (k === "--delete-captures") a.deleteCaptures = true;
+		else if (k === "--follow") a.follow = true;
 		else throw new Error(`unknown argument ${k}`);
 	}
 	return a;
@@ -220,10 +226,21 @@ function plannerTreeState(): string {
 
 async function main(): Promise<void> {
 	const args = parseArgs(process.argv.slice(2));
-	const files = expandCaptures(args.capture);
+	if (args.follow) {
+		// Without deletion the converter would wait for room that never comes.
+		if (!args.deleteCaptures)
+			throw new Error("--follow needs --delete-captures");
+		if (
+			args.capture.length !== 1 ||
+			!statSync(args.capture[0] as string).isDirectory()
+		)
+			throw new Error("--follow needs exactly one --capture <dir>");
+	}
+	const files = args.follow ? [] : expandCaptures(args.capture);
 	if (!args.config)
 		throw new Error("--config <presetId>[,key=value...] is required");
-	if (files.length === 0) throw new Error("--capture <file|dir> is required");
+	if (!args.follow && files.length === 0)
+		throw new Error("--capture <file|dir> is required");
 	if (!(args.placeLatencyMs >= 0))
 		throw new Error("--place-latency-ms must be zero or positive");
 	if (!(args.cycleMs > 0))
@@ -262,7 +279,11 @@ async function main(): Promise<void> {
 	const runs = resolved.map(
 		() => [] as { slug: string; r: ReplayResult; header: CaptureHeader }[],
 	);
-	for (const file of files) {
+	let replayed = 0;
+	for await (const file of args.follow
+		? followCaptures(args.capture[0] as string)
+		: files) {
+		replayed++;
 		const cap = await readCapture(file);
 		for (const [i, c] of resolved.entries())
 			runs[i]?.push({
@@ -281,6 +302,7 @@ async function main(): Promise<void> {
 		// Every arm has replayed this capture; nothing reads it again.
 		if (args.deleteCaptures) rmSync(file);
 	}
+	if (replayed === 0) throw new Error("the converter wrote no capture");
 	for (const [i, c] of resolved.entries())
 		printRun(c.spec, c.hash, runs[i] as { slug: string; r: ReplayResult }[]);
 

@@ -306,3 +306,97 @@ def test_a_clipped_root_gives_the_arrays_an_up_front_cut_gave(tmp_path: Path) ->
     # wholly outside
     none = tape.clip(root, (BASE + 20000) * NS, (BASE + 30000) * NS)
     assert set(none.deltas) == set() and set(none.trades) == set() and len(none.deltas) == 0
+
+
+# --- disk bound (task.1791071242): captures wait for the replay to delete earlier ones ---
+
+
+def fill(out: Path, name: str, size: int) -> Path:
+    out.mkdir(parents=True, exist_ok=True)
+    f = out / name
+    f.write_bytes(b"x" * size)
+    return f
+
+
+def test_wait_for_room_returns_at_once_when_unbounded_empty_or_fitting(tmp_path: Path) -> None:
+    out = tmp_path / "caps"
+    slept: list[float] = []
+    assert tape.wait_for_room(out if out.exists() else tmp_path, 10**9, 0, sleep=slept.append) == 0  # no limit
+    fill(out, "a.jsonl", 40)
+    assert tape.wait_for_room(out, 50, 100, sleep=slept.append) == 40  # 40 + 50 <= 100
+    assert slept == []
+
+
+def test_wait_for_room_holds_until_the_replay_deletes_a_capture(tmp_path: Path) -> None:
+    out = tmp_path / "caps"
+    a, b = fill(out, "a.jsonl", 60), fill(out, "b.jsonl", 30)
+    slept: list[float] = []
+
+    def consume(seconds: float) -> None:
+        slept.append(seconds)
+        (a if a.exists() else b).unlink()  # the replay deletes the oldest finished capture
+
+    # 90 pending + 50 > 100: waits for a, then 30 + 50 <= 100
+    assert tape.wait_for_room(out, 50, 100, sleep=consume) == 30
+    assert len(slept) == 1
+
+
+def test_a_lone_capture_larger_than_the_limit_goes_through_when_nothing_is_pending(tmp_path: Path) -> None:
+    out = tmp_path / "caps"
+    out.mkdir()
+    (out / "half.jsonl.part").write_bytes(b"x" * 500)  # an unfinished write is not pending
+    assert tape.wait_for_room(out, 10_000, 100, sleep=lambda s: (_ for _ in ()).throw(AssertionError("waited"))) == 0
+
+
+def test_wait_for_room_gives_up_when_nothing_is_ever_deleted(tmp_path: Path) -> None:
+    out = tmp_path / "caps"
+    fill(out, "a.jsonl", 90)
+    now = [0.0]
+
+    def tick(seconds: float) -> None:
+        now[0] += seconds
+
+    try:
+        tape.wait_for_room(out, 50, 100, sleep=tick, clock=lambda: now[0], max_wait_s=2)
+    except SystemExit as e:
+        assert "deleted no capture" in str(e)
+    else:
+        raise AssertionError("expected the wait to give up")
+
+
+def test_convert_waits_for_room_per_capture_and_leaves_only_whole_files(tmp_path: Path, monkeypatch) -> None:
+    build(tmp_path)
+    out = tmp_path / "out"
+    asked: list[tuple[int, int]] = []
+    monkeypatch.setattr(tape, "wait_for_room", lambda d, size, limit, **kw: asked.append((size, limit)) or 0)
+    report = tape.convert(str(tmp_path / "dev"), out, offline=True, refresh=False, gamma_cache=None, max_pending_bytes=777)
+    (cap,) = out.glob("*.jsonl")
+    assert list(out.glob("*.part")) == []  # renamed whole
+    assert asked == [(cap.stat().st_size, 777)]  # the size asked for is the size written
+    assert report["peakPendingBytes"] == cap.stat().st_size
+
+
+def test_main_streaming_writes_done_even_when_the_conversion_fails(tmp_path: Path, monkeypatch) -> None:
+    out = tmp_path / "caps"
+    out.mkdir()
+    (out / tape.DONE_FILE).write_text("")  # a stale sentinel from an earlier run
+    seen: list[bool] = []
+
+    def boom(*a, **k):
+        seen.append((out / tape.DONE_FILE).exists())
+        raise RuntimeError("tape unreadable")
+
+    monkeypatch.setattr(tape, "convert", boom)
+    try:
+        tape.main(["--tape", str(tmp_path), "--out", str(out), "--max-pending-mb", "1"])
+    except RuntimeError:
+        pass
+    assert seen == [False]  # the stale one is gone before the conversion starts
+    assert (out / tape.DONE_FILE).exists()  # and the consumer is released at the end
+
+
+def test_main_writes_no_sentinel_when_not_streaming(tmp_path: Path, monkeypatch) -> None:
+    out = tmp_path / "caps"
+    monkeypatch.setattr(tape, "convert", lambda *a, **k: {"events": {}, "gammaMissing": [], "peakPendingBytes": 0})
+    assert tape.main(["--tape", str(tmp_path), "--out", str(out)]) == 0
+    assert not (out / tape.DONE_FILE).exists()

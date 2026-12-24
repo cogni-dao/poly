@@ -44,6 +44,13 @@ Memory (task.1791071242): a root's book and trade series are read from the parqu
 event is converted and dropped after it, so the peak is the largest event, not the whole window.
 Loading a root reads only the ts_init column of each file (LazySeries). The output rows of one
 event are still held until its file is written.
+
+Disk (task.1791071242): with `--max-pending-mb N` the converter is a producer for a replay that
+deletes each capture after it runs (`planner-replay.ts --follow --delete-captures`). A capture is
+written to `<name>.jsonl.part`, renamed to `<name>.jsonl` when whole, and the converter waits while
+the finished captures on disk plus the next one would pass N MiB (a lone capture larger than N still
+goes through), so the captures never pile up to the size of the window. It ends by writing
+`<out>/.done` so the consumer knows the last capture is in. Unset, it writes every capture at once.
 """
 
 from __future__ import annotations
@@ -883,11 +890,55 @@ def add_facts(
                     emitted = v
 
 
+DONE_FILE = ".done"
+PENDING_POLL_S = 0.25
+PENDING_WAIT_MAX_S = 30 * 60
+
+
+def pending_bytes(out_dir: Path) -> int:
+    """Bytes of finished captures still in `out_dir` (a `.part` file is not finished)."""
+    total = 0
+    for f in out_dir.glob("*.jsonl"):
+        try:
+            total += f.stat().st_size
+        except FileNotFoundError:  # the replay deleted it between the listing and the stat
+            pass
+    return total
+
+
+def wait_for_room(
+    out_dir: Path,
+    size: int,
+    limit: int,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    max_wait_s: float = PENDING_WAIT_MAX_S,
+) -> int:
+    """Block until `size` more bytes fit under `limit`; returns the pending bytes it saw.
+
+    A lone capture bigger than `limit` goes through when nothing else is pending. A consumer that
+    stops deleting makes this give up after `max_wait_s` instead of hanging the run.
+    """
+    if limit <= 0:
+        return 0
+    started = clock()
+    while True:
+        pending = pending_bytes(out_dir)
+        if pending == 0 or pending + size <= limit:
+            return pending
+        if clock() - started > max_wait_s:
+            raise SystemExit(f"the replay deleted no capture for {max_wait_s:.0f} s; {pending:,} bytes still pending")
+        sleep(PENDING_POLL_S)
+
+
 def safe_name(slug: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", slug)[:150] or "event"
 
 
-def convert(tape: str, out_dir: Path, *, offline: bool, refresh: bool, gamma_cache: Optional[Path]) -> dict[str, Any]:
+def convert(
+    tape: str, out_dir: Path, *, offline: bool, refresh: bool, gamma_cache: Optional[Path], max_pending_bytes: int = 0
+) -> dict[str, Any]:
     roots = [Root(fs, p) for fs, p in find_roots(tape)]
     for r in roots:
         r.load()
@@ -924,7 +975,11 @@ def convert(tape: str, out_dir: Path, *, offline: bool, refresh: bool, gamma_cac
         "a market Gamma does not know uses the tape's game_start_time and never ends",
     ]
     warn("; ".join(approx[:2]))
-    report: dict[str, Any] = {"events": {}, "gammaMissing": sorted(c for c, m in markets.items() if m["source"] != "gamma")}
+    report: dict[str, Any] = {
+        "events": {},
+        "gammaMissing": sorted(c for c, m in markets.items() if m["source"] != "gamma"),
+        "peakPendingBytes": 0,
+    }
     for slug, ms in sorted(by_event.items()):
         out = Out()
         stats: dict[str, int] = defaultdict(int)
@@ -966,10 +1021,16 @@ def convert(tape: str, out_dir: Path, *, offline: bool, refresh: bool, gamma_cac
             "marketSources": {m["conditionId"]: {"facts": m["source"], "startSource": m["game"]["startSource"]} for m in used},
         }
         path = out_dir / f"{safe_name(slug)}.jsonl"
-        with path.open("w") as fh:
-            fh.write(json.dumps(header, separators=(",", ":")) + "\n")
+        head_line = json.dumps(header, separators=(",", ":")) + "\n"
+        size = len(head_line) + sum(len(row[3]) + 1 for row in out.rows)  # ASCII JSON: one byte a character
+        pending = wait_for_room(out_dir, size, max_pending_bytes)
+        report["peakPendingBytes"] = max(report["peakPendingBytes"], pending + size)
+        part = path.with_name(path.name + ".part")
+        with part.open("w") as fh:
+            fh.write(head_line)
             for row in out.rows:
                 fh.write(row[3] + "\n")
+        os.replace(part, path)  # a consumer sees a whole capture or none
         report["events"][slug] = {"file": str(path), "markets": len(used), "lines": len(out.rows), **stats}
         warn(f"{slug}: {len(used)} markets, {len(out.rows)} lines, {dict(stats)}")
     return report
@@ -982,10 +1043,42 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--gamma-cache", help="Gamma answer cache (default: <out>.gamma-cache.json, next to --out)")
     ap.add_argument("--refresh-gamma", action="store_true", help="ignore cached Gamma answers")
     ap.add_argument("--offline", action="store_true", help="read no Gamma; use tape facts only (cached answers still apply)")
+    ap.add_argument(
+        "--max-pending-mb",
+        type=int,
+        default=0,
+        help="hold finished captures in --out to about this many MiB, waiting for the replay to delete them "
+        "(0: write every capture at once); writes <out>/.done at the end",
+    )
     a = ap.parse_args(argv)
     out_dir = Path(a.out)
-    report = convert(a.tape, out_dir, offline=a.offline, refresh=a.refresh_gamma, gamma_cache=Path(a.gamma_cache) if a.gamma_cache else None)
-    print(json.dumps({"events": len(report["events"]), "gammaMissing": len(report["gammaMissing"]), "out": str(out_dir)}))
+    streaming = a.max_pending_mb > 0
+    if streaming:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / DONE_FILE).unlink(missing_ok=True)
+    try:
+        report = convert(
+            a.tape,
+            out_dir,
+            offline=a.offline,
+            refresh=a.refresh_gamma,
+            gamma_cache=Path(a.gamma_cache) if a.gamma_cache else None,
+            max_pending_bytes=a.max_pending_mb * 1024 * 1024,
+        )
+    finally:
+        # Written on failure too: the consumer must stop waiting; the exit status carries the failure.
+        if streaming:
+            (out_dir / DONE_FILE).write_text("")
+    print(
+        json.dumps(
+            {
+                "events": len(report["events"]),
+                "gammaMissing": len(report["gammaMissing"]),
+                "out": str(out_dir),
+                "peakPendingBytes": report["peakPendingBytes"],
+            }
+        )
+    )
     return 0
 
 
