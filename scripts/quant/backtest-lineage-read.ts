@@ -284,8 +284,7 @@ function parseApiSummary(
 	} else if (raw.durationSeconds !== undefined) {
 		if (
 			typeof raw.durationSeconds !== "number" ||
-			!Number.isInteger(raw.durationSeconds) ||
-			!Number.isFinite(raw.durationSeconds) ||
+			!Number.isSafeInteger(raw.durationSeconds) ||
 			raw.durationSeconds < 0
 		) {
 			throw new Error(`Invalid ${label}.durationSeconds`);
@@ -566,7 +565,7 @@ export function parseCliArgs(
 
 	const envOrigin = env.COGNI_NODE_URL?.trim() || null;
 	const resolvedOriginRaw =
-		inputPath !== null ? null : (originRaw ?? envOrigin);
+		help || inputPath !== null ? null : (originRaw ?? envOrigin);
 	const origin =
 		resolvedOriginRaw !== null ? normalizeOrigin(resolvedOriginRaw) : null;
 
@@ -585,32 +584,30 @@ export function parseCliArgs(
 	};
 }
 
-function firstValidSha256(
+function resolveHexDigest(
 	candidates: readonly (string | null | undefined)[],
+	re: RegExp,
 	warnings: string[],
-	label: string,
-): string | null {
-	for (const raw of candidates) {
+	warningPrefix: string,
+	conflictWarning: string,
+): { value: string | null; firstInvalid: boolean } {
+	const valids: string[] = [];
+	let firstInvalid = false;
+	for (let i = 0; i < candidates.length; i += 1) {
+		const raw = candidates[i];
 		if (raw === undefined || raw === null) continue;
 		const norm = raw.trim().toLowerCase();
-		if (SHA256_RE.test(norm)) return norm;
-		warnings.push(`invalid_${label}`);
+		if (re.test(norm)) {
+			valids.push(norm);
+		} else {
+			warnings.push(warningPrefix);
+			if (i === 0) firstInvalid = true;
+		}
 	}
-	return null;
-}
-
-function firstValidCommitSha(
-	candidates: readonly (string | null | undefined)[],
-	warnings: string[],
-	runId: string,
-): string | null {
-	for (const raw of candidates) {
-		if (raw === undefined || raw === null) continue;
-		const norm = raw.trim().toLowerCase();
-		if (COMMIT_SHA_RE.test(norm)) return norm;
-		warnings.push(`invalid_commit_sha:${runId}`);
+	if (new Set(valids).size > 1) {
+		warnings.push(conflictWarning);
 	}
-	return null;
+	return { value: valids[0] ?? null, firstInvalid };
 }
 
 function firstValidIsoDateTime(
@@ -694,14 +691,22 @@ export function mapApiRunsToTrialRecords(
 	const warnings: string[] = [];
 
 	const seenIds = new Set<string>();
+	const duplicateHistoryIds = new Set<string>();
 	const orderedIds: string[] = [];
 	const historyById = new Map<string, ApiHistoryItem>();
 	for (const item of input.history) {
-		if (!seenIds.has(item.runId)) {
+		if (historyById.has(item.runId)) {
+			duplicateHistoryIds.add(item.runId);
+		} else {
+			historyById.set(item.runId, item);
 			seenIds.add(item.runId);
 			orderedIds.push(item.runId);
 		}
-		historyById.set(item.runId, item);
+	}
+	if (duplicateHistoryIds.size > 0) {
+		throw new RangeError(
+			`Duplicate runId(s) in history: ${[...duplicateHistoryIds].sort(compareAscii).join(", ")}`,
+		);
 	}
 	for (const runId of [...input.statusesByRunId.keys()].sort(compareAscii)) {
 		if (!seenIds.has(runId)) {
@@ -721,11 +726,18 @@ export function mapApiRunsToTrialRecords(
 			continue;
 		}
 
-		const manifestSha256 = firstValidSha256(
+		const manifestShaRes = resolveHexDigest(
 			[manifest?.manifestSha256, history?.manifestSha256],
+			SHA256_RE,
 			warnings,
-			`manifest_sha256:${runId}`,
+			`invalid_manifest_sha256:${runId}`,
+			`conflict_manifest_sha256:${runId}`,
 		);
+		if (manifestShaRes.firstInvalid) {
+			skippedRuns.push({ runId, reason: "invalid_manifest_sha256" });
+			continue;
+		}
+		const manifestSha256 = manifestShaRes.value;
 		if (manifestSha256 === null) {
 			skippedRuns.push({ runId, reason: "missing_manifest_sha256" });
 			continue;
@@ -736,29 +748,37 @@ export function mapApiRunsToTrialRecords(
 			summary?.startedAt,
 			status?.startedAt,
 			history?.startedAt,
-			status?.updatedAt,
-			history?.updatedAt,
 		]);
-		if (createdAt === null) {
+		const resolvedCreatedAt =
+			createdAt ??
+			firstValidIsoDateTime([status?.updatedAt, history?.updatedAt]);
+		if (resolvedCreatedAt === null) {
 			skippedRuns.push({ runId, reason: "missing_created_at" });
 			continue;
 		}
+		if (createdAt === null) {
+			warnings.push(`created_at_from_updated_at:${runId}`);
+		}
 
-		const patchSha256 = firstValidSha256(
+		const patchSha256 = resolveHexDigest(
 			[manifest?.patchSha256, summary?.patchSha256, history?.patchSha256],
+			SHA256_RE,
 			warnings,
-			`patch_sha256:${runId}`,
-		);
-		const commitSha = firstValidCommitSha(
+			`invalid_patch_sha256:${runId}`,
+			`conflict_patch_sha256:${runId}`,
+		).value;
+		const commitSha = resolveHexDigest(
 			[
 				status?.commitSha,
 				manifest?.commitSha,
 				summary?.commitSha,
 				history?.commitSha,
 			],
+			COMMIT_SHA_RE,
 			warnings,
-			runId,
-		);
+			`invalid_commit_sha:${runId}`,
+			`conflict_commit_sha:${runId}`,
+		).value;
 		const parentTrialId = normalizeParentId(
 			manifest?.trial?.parentTrialId ?? history?.parentTrialId,
 			warnings,
@@ -791,7 +811,7 @@ export function mapApiRunsToTrialRecords(
 			runId,
 			manifestSha256,
 			parentTrialId,
-			createdAt,
+			createdAt: resolvedCreatedAt,
 			hypothesis,
 			lossTerm,
 			changedComponent,
@@ -831,7 +851,15 @@ function normalizeReadingsMap(
 	const out = new Map<string, unknown>();
 	for (const [k, v] of Object.entries(raw)) {
 		const id = TrialRunIdSchema.safeParse(k);
-		if (id.success) out.set(id.data, v);
+		if (!id.success) {
+			throw new RangeError(`Invalid UUID key in developmentReadings: "${k}"`);
+		}
+		if (out.has(id.data)) {
+			throw new RangeError(
+				`Duplicate UUID key in developmentReadings: "${id.data}"`,
+			);
+		}
+		out.set(id.data, v);
 	}
 	return out;
 }
@@ -864,17 +892,39 @@ export function loadFixtureData(raw: unknown): MapApiRunsResult {
 		raw.statuses !== null
 	) {
 		const rawStatuses = raw.statuses;
-		let list: unknown[];
 		if (Array.isArray(rawStatuses)) {
-			list = rawStatuses;
+			for (const item of rawStatuses) {
+				const parsed = parseApiStatusResponse(item);
+				if (statusesByRunId.has(parsed.runId)) {
+					throw new RangeError(
+						`Duplicate runId in fixture statuses: "${parsed.runId}"`,
+					);
+				}
+				statusesByRunId.set(parsed.runId, parsed);
+			}
 		} else if (isPlainObject(rawStatuses)) {
-			list = Object.values(rawStatuses);
+			for (const [mapKey, item] of Object.entries(rawStatuses)) {
+				const keyParsed = TrialRunIdSchema.safeParse(mapKey);
+				if (!keyParsed.success) {
+					throw new RangeError(
+						`Invalid UUID key in fixture statuses: "${mapKey}"`,
+					);
+				}
+				const parsed = parseApiStatusResponse(item);
+				if (parsed.runId !== keyParsed.data) {
+					throw new RangeError(
+						`Fixture statuses key "${keyParsed.data}" does not match status.runId "${parsed.runId}"`,
+					);
+				}
+				if (statusesByRunId.has(parsed.runId)) {
+					throw new RangeError(
+						`Duplicate runId in fixture statuses: "${parsed.runId}"`,
+					);
+				}
+				statusesByRunId.set(parsed.runId, parsed);
+			}
 		} else {
 			throw new Error("Fixture statuses must be an array or object map");
-		}
-		for (const item of list) {
-			const parsed = parseApiStatusResponse(item);
-			statusesByRunId.set(parsed.runId, parsed);
 		}
 	}
 	const readingsByRunId = normalizeReadingsMap(raw.developmentReadings);
@@ -885,6 +935,9 @@ export function loadFixtureData(raw: unknown): MapApiRunsResult {
 	});
 }
 
+const MAX_ANCESTOR_FETCHES = 64;
+const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+
 async function defaultFetchGet(
 	url: string,
 	headers: Readonly<Record<string, string>>,
@@ -892,6 +945,8 @@ async function defaultFetchGet(
 	const res = await fetch(url, {
 		method: "GET",
 		headers: { ...headers },
+		redirect: "error",
+		signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
 	});
 	if (!res.ok) {
 		return { ok: false, status: res.status, data: null };
@@ -917,13 +972,28 @@ async function fetchBacktestRunsFromApi(
 	}
 	const history = parseApiHistoryResponse(listRes.data);
 
-	const idsToFetch = new Set<string>(history.map((r) => r.runId));
+	const queue: string[] = [];
+	const scheduled = new Set<string>();
+	const enqueue = (rawId: string | null | undefined) => {
+		if (!rawId) return;
+		const parsed = TrialRunIdSchema.safeParse(rawId);
+		if (!parsed.success || scheduled.has(parsed.data)) return;
+		scheduled.add(parsed.data);
+		queue.push(parsed.data);
+	};
+	const initialIds = new Set<string>(history.map((r) => r.runId));
 	for (const id of [opts.targetRunId, opts.parentRunId, opts.childRunId]) {
-		if (id !== null) idsToFetch.add(id);
+		if (id !== null) initialIds.add(id);
+	}
+	for (const id of [...initialIds].sort(compareAscii)) {
+		enqueue(id);
 	}
 
 	const statusesByRunId = new Map<string, ApiStatusResponse>();
-	for (const rawId of [...idsToFetch].sort(compareAscii)) {
+	let extraAncestorFetches = 0;
+	while (queue.length > 0) {
+		const rawId = queue.shift();
+		if (rawId === undefined) break;
 		const runId = TrialRunIdSchema.parse(rawId);
 		const statusPath = `/api/v1/poly/backtest/${runId}`;
 		const statusRes = await fetchGet(`${origin}${statusPath}`, headers);
@@ -932,7 +1002,23 @@ async function fetchBacktestRunsFromApi(
 			throw new Error(`GET ${statusPath} failed with HTTP ${statusRes.status}`);
 		}
 		const parsed = parseApiStatusResponse(statusRes.data);
+		if (parsed.runId !== runId) {
+			throw new Error(
+				`GET ${statusPath} returned mismatched runId "${parsed.runId}"`,
+			);
+		}
 		statusesByRunId.set(parsed.runId, parsed);
+		if (
+			opts.targetRunId !== null &&
+			extraAncestorFetches < MAX_ANCESTOR_FETCHES
+		) {
+			const parentCandidate = parsed.manifest?.trial?.parentTrialId;
+			if (parentCandidate) {
+				const before = scheduled.size;
+				enqueue(parentCandidate);
+				if (scheduled.size > before) extraAncestorFetches += 1;
+			}
+		}
 	}
 
 	return mapApiRunsToTrialRecords({
@@ -1013,7 +1099,7 @@ export function formatHumanReport(report: BacktestLineageReport): string {
 	if (report.summary.bestCandidate) {
 		const b = report.summary.bestCandidate;
 		lines.push(
-			`BestCandidate (direction-only): runId=${b.runId} relativeDelta=${b.relativeDelta} challengerStillNegative=${String(b.challengerStillNegative)} coverage=${b.coverage}`,
+			`BestCandidate (direction-only): runId=${b.runId} relativeDelta=${b.relativeDelta} absoluteChallengerNet=${String(b.absoluteChallengerNet)} challengerStillNegative=${String(b.challengerStillNegative)} coverage=${b.coverage}`,
 		);
 	} else {
 		lines.push("BestCandidate (direction-only): none");
@@ -1039,6 +1125,9 @@ export function formatHumanReport(report: BacktestLineageReport): string {
 			lines.push(
 				`Feedback(${f.parentRunId} -> ${f.childRunId}): outcome=${f.outcome} relativeDeltaVsParent=${String(f.relativeDeltaVsParent)} childAbsoluteNet=${String(f.childAbsoluteNet)} referenceBaselineMismatch=${String(f.referenceBaselineMismatch)}`,
 			);
+			if (f.referenceBaselineMismatch) {
+				lines.push(`  ${f.summary}`);
+			}
 		}
 	}
 	if (report.skippedRuns.length > 0) {
@@ -1095,12 +1184,17 @@ export async function runBacktestLineageRead(
 }
 
 async function main(): Promise<void> {
-	const fallback = loadDotEnvCogniFallback();
+	const rawArgs = process.argv.slice(2);
+	const needsDotEnv =
+		!rawArgs.includes("--help") &&
+		!rawArgs.includes("-h") &&
+		!rawArgs.includes("--input");
+	const fallback = needsDotEnv ? loadDotEnvCogniFallback() : {};
 	const mergedEnv: Record<string, string | undefined> = {
 		...fallback,
 		...process.env,
 	};
-	const opts = parseCliArgs(process.argv.slice(2), mergedEnv);
+	const opts = parseCliArgs(rawArgs, mergedEnv);
 	if (opts.help) {
 		process.stdout.write(
 			"Usage: tsx scripts/quant/backtest-lineage-read.ts (--origin <url> | --input <json>) [--target <runId>] [--parent <runId> --child <runId>] [--max-trials 20] [--max-wall-seconds 86400] [--max-unique-patches <n>] [--limit 20] [--json]\n",

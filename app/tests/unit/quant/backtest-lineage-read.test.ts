@@ -477,5 +477,296 @@ describe("buildBacktestLineageReport and runBacktestLineageRead", () => {
 		).rejects.toThrow(
 			"GET /api/v1/poly/backtest?limit=10 failed with HTTP 500",
 		);
+
+		await expect(
+			runBacktestLineageRead(opts, { env: {}, fetchGet }),
+		).rejects.toThrow(/COGNI_NODE_API_KEY/);
+
+		const helpWithBadEnv = parseCliArgs(["--help"], {
+			COGNI_NODE_URL: "not-a-url",
+		});
+		expect(helpWithBadEnv.help).toBe(true);
+		expect(helpWithBadEnv.origin).toBeNull();
+
+		const envOrigin = parseCliArgs([], {
+			COGNI_NODE_URL: "https://poly.cognidao.org/",
+		});
+		expect(envOrigin.origin).toBe("https://poly.cognidao.org");
+
+		// Mismatched status.runId is rejected
+		const mismatchedStatusFetch: FetchGetFn = async (url) => {
+			if (url.includes("?limit=")) {
+				return {
+					ok: true,
+					status: 200,
+					data: {
+						runs: [
+							{
+								runId: ID_1,
+								status: "done",
+								startedAt: "2026-12-24T08:00:00Z",
+								manifestSha256: SHA_1,
+							},
+						],
+					},
+				};
+			}
+			return {
+				ok: true,
+				status: 200,
+				data: { runId: ID_2, status: "done" },
+			};
+		};
+		await expect(
+			runBacktestLineageRead(
+				parseCliArgs(["--origin", "https://poly.cognidao.org"], {}),
+				{
+					env: { COGNI_NODE_API_KEY: SECRET_KEY },
+					fetchGet: mismatchedStatusFetch,
+				},
+			),
+		).rejects.toThrow(/mismatched runId/);
+
+		// Status HTTP 500 never echoes secret body; 404 is skipped cleanly
+		const statusErrFetch: FetchGetFn = async (url) => {
+			if (url.includes("?limit=")) {
+				return { ok: true, status: 200, data: { runs: [] } };
+			}
+			return { ok: false, status: 500, data: { secret: SECRET_KEY } };
+		};
+		await expect(
+			runBacktestLineageRead(
+				parseCliArgs(
+					["--origin", "https://poly.cognidao.org", "--target", ID_3],
+					{},
+				),
+				{ env: { COGNI_NODE_API_KEY: SECRET_KEY }, fetchGet: statusErrFetch },
+			),
+		).rejects.toThrow(`GET /api/v1/poly/backtest/${ID_3} failed with HTTP 500`);
+
+		const notFoundAncestorFetch: FetchGetFn = async (url) => {
+			if (url.includes("?limit=")) {
+				return { ok: true, status: 200, data: { runs: [] } };
+			}
+			return { ok: false, status: 404, data: null };
+		};
+		const missingReport = await runBacktestLineageRead(
+			parseCliArgs(
+				["--origin", "https://poly.cognidao.org", "--target", ID_3],
+				{},
+			),
+			{
+				env: { COGNI_NODE_API_KEY: SECRET_KEY },
+				fetchGet: notFoundAncestorFetch,
+			},
+		);
+		expect(missingReport.lineage?.status).toBe("not_found");
+
+		// Transitive ancestor fetch follows parentTrialId beyond --limit
+		const ancestorCalls: string[] = [];
+		const transitiveFetch: FetchGetFn = async (url) => {
+			ancestorCalls.push(url);
+			if (url.includes("?limit=")) {
+				return { ok: true, status: 200, data: { runs: [] } };
+			}
+			if (url.endsWith(`/${ID_3}`)) {
+				return {
+					ok: true,
+					status: 200,
+					data: {
+						runId: ID_3,
+						status: "done",
+						manifest: {
+							createdAt: "2026-12-24T08:20:00Z",
+							manifestSha256: SHA_3,
+							trial: { parentTrialId: ID_2 },
+						},
+					},
+				};
+			}
+			if (url.endsWith(`/${ID_2}`)) {
+				return {
+					ok: true,
+					status: 200,
+					data: {
+						runId: ID_2,
+						status: "done",
+						manifest: {
+							createdAt: "2026-12-24T08:10:00Z",
+							manifestSha256: SHA_2,
+							trial: { parentTrialId: ID_1 },
+						},
+					},
+				};
+			}
+			return {
+				ok: true,
+				status: 200,
+				data: {
+					runId: ID_1,
+					status: "done",
+					manifest: {
+						createdAt: "2026-12-24T08:00:00Z",
+						manifestSha256: SHA_1,
+						trial: { parentTrialId: null },
+					},
+				},
+			};
+		};
+		const transitive = await runBacktestLineageRead(
+			parseCliArgs(
+				["--origin", "https://poly.cognidao.org", "--target", ID_3],
+				{},
+			),
+			{
+				env: { COGNI_NODE_API_KEY: SECRET_KEY },
+				fetchGet: transitiveFetch,
+			},
+		);
+		expect(transitive.lineage?.status).toBe("ok");
+		expect(transitive.lineage?.chain.map((r) => r.runId)).toEqual([
+			ID_1,
+			ID_2,
+			ID_3,
+		]);
+		expect(ancestorCalls).toHaveLength(4);
+	});
+});
+
+describe("backtest-lineage-read fail-closed duplicate & conflict guards", () => {
+	it("rejects duplicate runIds in history, statuses (array & map), and invalid/duplicate developmentReadings keys", () => {
+		expect(() =>
+			mapApiRunsToTrialRecords({
+				history: [
+					{
+						runId: ID_1,
+						status: "done",
+						startedAt: "2026-12-24T08:00:00Z",
+						manifestSha256: SHA_1,
+					},
+					{
+						runId: ID_1,
+						status: "failed",
+						startedAt: "2026-12-24T08:01:00Z",
+						manifestSha256: SHA_2,
+					},
+				],
+				statusesByRunId: new Map(),
+			}),
+		).toThrow(RangeError);
+
+		expect(() =>
+			loadFixtureData({
+				history: { runs: [] },
+				statuses: [
+					{ runId: ID_1, status: "done" },
+					{ runId: ID_1.toUpperCase(), status: "failed" },
+				],
+			}),
+		).toThrow(RangeError);
+
+		expect(() =>
+			loadFixtureData({
+				history: { runs: [] },
+				statuses: { [ID_2]: { runId: ID_1, status: "done" } },
+			}),
+		).toThrow(RangeError);
+
+		expect(() =>
+			loadFixtureData({
+				history: { runs: [] },
+				developmentReadings: { "not-a-uuid": devReading() },
+			}),
+		).toThrow(RangeError);
+
+		expect(() =>
+			loadFixtureData({
+				history: { runs: [] },
+				developmentReadings: {
+					[ID_1]: devReading(),
+					[ID_1.toUpperCase()]: devReading(),
+				},
+			}),
+		).toThrow(RangeError);
+	});
+
+	it("skips corrupt manifest.manifestSha256 without fallback and warns on SHA conflicts, updatedAt fallback, missing_created_at, and explicit null reading override", () => {
+		const mapped = mapApiRunsToTrialRecords({
+			history: [
+				{
+					runId: ID_1,
+					status: "done",
+					startedAt: "2026-12-24T08:00:00Z",
+					manifestSha256: SHA_1, // must NOT be used when manifest.manifestSha256 is corrupt
+				},
+				{
+					runId: ID_2,
+					status: "done",
+					updatedAt: "2026-12-24T08:05:00Z",
+					manifestSha256: SHA_1,
+					patchSha256: SHA_1,
+					commitSha: "b".repeat(40),
+					developmentReading: devReading(),
+				},
+				{
+					runId: ID_3,
+					status: "done",
+					manifestSha256: SHA_3,
+					// no startedAt or updatedAt anywhere
+				},
+			],
+			statusesByRunId: new Map([
+				[
+					ID_1,
+					{
+						runId: ID_1,
+						status: "done",
+						manifest: {
+							createdAt: "2026-12-24T08:00:00Z",
+							manifestSha256: "corrupt-sha",
+						},
+					},
+				],
+				[
+					ID_2,
+					{
+						runId: ID_2,
+						status: "done",
+						commitSha: COMMIT_1,
+						developmentReading: null, // overrides history.developmentReading
+						manifest: {
+							manifestSha256: SHA_2,
+							patchSha256: SHA_2,
+							trial: {
+								parentTrialId: "bad-parent",
+								hypothesis: "x".repeat(513),
+							},
+						},
+					},
+				],
+			]),
+		});
+
+		expect(mapped.skippedRuns).toEqual([
+			{ runId: ID_1, reason: "invalid_manifest_sha256" },
+			{ runId: ID_3, reason: "missing_created_at" },
+		]);
+		expect(mapped.records.map((r) => r.runId)).toEqual([ID_2]);
+		const r2 = mapped.records[0];
+		expect(r2?.manifestSha256).toBe(SHA_2);
+		expect(r2?.patchSha256).toBe(SHA_2);
+		expect(r2?.commitSha).toBe(COMMIT_1);
+		expect(r2?.parentTrialId).toBeNull();
+		expect(r2?.hypothesis).toBeNull();
+		expect(r2?.developmentReading).toBeNull();
+		expect(mapped.warnings).toEqual([
+			`conflict_commit_sha:${ID_2}`,
+			`conflict_manifest_sha256:${ID_2}`,
+			`conflict_patch_sha256:${ID_2}`,
+			`created_at_from_updated_at:${ID_2}`,
+			`hypothesis_too_long:${ID_2}`,
+			`invalid_manifest_sha256:${ID_1}`,
+			`invalid_parent_trial_id:${ID_2}`,
+		]);
 	});
 });

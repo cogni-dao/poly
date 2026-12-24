@@ -625,6 +625,67 @@ describe("composeNextTrialFeedback", () => {
 		);
 		expect(nullRefs.referenceBaselineMismatch).toBe(false);
 
+		const parentNullRef = composeNextTrialFeedback(
+			makeTrial({
+				runId: ID_1,
+				developmentReading: devReading({
+					relativeDelta: 2,
+					absoluteReferenceNet: null,
+					absoluteChallengerNet: -8,
+				}),
+			}),
+			makeTrial({
+				runId: ID_2,
+				parentTrialId: ID_1,
+				developmentReading: devReading({
+					relativeDelta: 6,
+					absoluteReferenceNet: -10,
+					absoluteChallengerNet: -4,
+				}),
+			}),
+		);
+		expect(parentNullRef.referenceBaselineMismatch).toBe(false);
+
+		const exactTol = composeNextTrialFeedback(
+			makeTrial({
+				runId: ID_1,
+				developmentReading: devReading({
+					relativeDelta: 2,
+					absoluteReferenceNet: 0,
+					absoluteChallengerNet: -8,
+				}),
+			}),
+			makeTrial({
+				runId: ID_2,
+				developmentReading: devReading({
+					relativeDelta: 6,
+					absoluteReferenceNet: 1e-6,
+					absoluteChallengerNet: -4,
+				}),
+			}),
+		);
+		expect(exactTol.referenceBaselineMismatch).toBe(false);
+
+		const overTol = composeNextTrialFeedback(
+			makeTrial({
+				runId: ID_1,
+				developmentReading: devReading({
+					relativeDelta: 2,
+					absoluteReferenceNet: 0,
+					absoluteChallengerNet: -8,
+				}),
+			}),
+			makeTrial({
+				runId: ID_2,
+				developmentReading: devReading({
+					relativeDelta: 6,
+					absoluteReferenceNet: 1.000001e-6,
+					absoluteChallengerNet: -4,
+				}),
+			}),
+		);
+		expect(overTol.referenceBaselineMismatch).toBe(true);
+
 		const pos = composeNextTrialFeedback(
 			parent,
 			makeTrial({
@@ -780,6 +841,8 @@ describe("composeNextTrialFeedback", () => {
 		);
 		expect(nullNumeric.outcome).toBe("incomplete");
 		expect(nullNumeric.relativeDeltaVsParent).toBeNull();
+		expect(nullNumeric.childAbsoluteNet).toBeNull();
+		expect(nullNumeric.referenceBaselineMismatch).toBe(false);
 		expect(nullNumeric.coverageDelta).toBeNull();
 	});
 });
