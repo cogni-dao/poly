@@ -196,6 +196,18 @@ const VERSION_PINS: Readonly<
 			"b2c47885579f4ebdf667b9b076ffe02303a59c55ed50d3f4ab75b90e92c4f891",
 		],
 	},
+	"market-ranker/v1.4": {
+		config:
+			"sha256:332f58880709aa2c45f11734a8634f7824959da6e50db0b5aaada8dcf4fa73f6",
+		selection: [
+			"ac81443b10fe8ac6becce81cef5035af62529d13bcc211c2dfed57cb90084435",
+			"9662f912332727efab437fd8e04d210cf2eb039335fac5f836509087e1cd9ce5",
+			"4e77328e1b16d0f294fde738428b79939ca9d6f6f1454cb69e7fc57d98103598",
+			"fb924c366d7443a2b61197d087ee9c5accb3e4fb3142e84328843f9da9972e5f",
+			"e0d23124588beafdae6ba6e75a84103b8334cbace8451aa5ffa407bc5fef31e9",
+			"91e0c8c04d10c74c0cc6b266d62894737cf4ae6bb2aecca5d52b55114d36d27c",
+		],
+	},
 };
 
 /**
@@ -209,6 +221,7 @@ const MARKET_TYPE_PINS: Readonly<
 	"market-ranker/v1.1": undefined,
 	"market-ranker/v1.2": undefined,
 	"market-ranker/v1.3": ["moneyline", "totals"],
+	"market-ranker/v1.4": undefined,
 };
 
 const snapshotRequests = snapshots.flatMap(([, snapshot]) =>
@@ -331,5 +344,50 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 			);
 		});
 		expect(moved).toBe(true);
+	});
+});
+
+/**
+ * task.1791071179 weight rule: on full taker tapes maker edge per dollar
+ * turns negative past |mid−0.5| 0.10. v1.4's entry slate stays below that on
+ * every real snapshot, where v1.2's does not; v1.4 differs from v1.2 only in
+ * `oddsCentralityWeight`.
+ */
+describe("market-ranker/v1.4 weights price balance (task.1791071179)", () => {
+	const v12 = resolveMarketRankerVersion("market-ranker/v1.2");
+	const v14 = resolveMarketRankerVersion("market-ranker/v1.4");
+	const entryScans = snapshots.flatMap(([, snapshot]) =>
+		snapshot.requests
+			.filter((r) => r.name === "pre_start_entry_scan")
+			.map((r) => r.request),
+	);
+	const meanOffCenter = (
+		version: NonNullable<typeof v12>,
+		request: MarketRankRequest,
+	) => {
+		const byId = new Map(request.markets.map((m) => [m.conditionId, m]));
+		const out = rankMarketsAtVersion(version, request);
+		const off = [...out.live, ...out.paper].flatMap((id) => {
+			const m = byId.get(id);
+			return m && m.bestBid !== null && m.bestAsk !== null
+				? [Math.abs((m.bestBid + m.bestAsk) / 2 - 0.5)]
+				: [];
+		});
+		return off.reduce((sum, value) => sum + value, 0) / off.length;
+	};
+
+	it("changes only oddsCentralityWeight against v1.2", () => {
+		if (!v12 || !v14) throw new Error("versions must resolve");
+		expect({ ...v14.config, oddsCentralityWeight: 1.5 }).toEqual(v12.config);
+		expect(v14.config.oddsCentralityWeight).toBe(6);
+	});
+
+	it("keeps the entry slate mean |mid-0.5| below 0.10 on every snapshot; v1.2 does not", () => {
+		if (!v12 || !v14) throw new Error("versions must resolve");
+		expect(entryScans).toHaveLength(3);
+		for (const request of entryScans) {
+			expect(meanOffCenter(v14, request)).toBeLessThan(0.1);
+			expect(meanOffCenter(v12, request)).toBeGreaterThan(0.1);
+		}
 	});
 });
