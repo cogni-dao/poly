@@ -221,6 +221,8 @@ export interface TrialFeedbackResult {
 	readonly lossTerm: TrialLossTerm | null;
 	readonly refusalReasons: readonly EvaluatorRefusalReason[];
 	readonly relativeDeltaVsParent: number | null;
+	readonly childAbsoluteNet: number | null;
+	readonly referenceBaselineMismatch: boolean;
 	readonly settledNetDelta: number | null;
 	readonly pairCostDelta: number | null;
 	readonly unmatchedExposureDelta: number | null;
@@ -522,6 +524,8 @@ export function composeNextTrialFeedback(
 			...base,
 			refusalReasons: [],
 			relativeDeltaVsParent: null,
+			childAbsoluteNet: null,
+			referenceBaselineMismatch: false,
 			settledNetDelta: null,
 			pairCostDelta: null,
 			unmatchedExposureDelta: null,
@@ -546,6 +550,8 @@ export function composeNextTrialFeedback(
 			...base,
 			refusalReasons,
 			relativeDeltaVsParent: null,
+			childAbsoluteNet: null,
+			referenceBaselineMismatch: false,
 			settledNetDelta: null,
 			pairCostDelta: null,
 			unmatchedExposureDelta: null,
@@ -566,6 +572,8 @@ export function composeNextTrialFeedback(
 			...base,
 			refusalReasons: [],
 			relativeDeltaVsParent: null,
+			childAbsoluteNet: null,
+			referenceBaselineMismatch: false,
 			settledNetDelta: null,
 			pairCostDelta: null,
 			unmatchedExposureDelta: null,
@@ -580,6 +588,14 @@ export function composeNextTrialFeedback(
 		childReading.relativeDelta - parentReading.relativeDelta,
 	);
 	const childAbsNet = round6(childReading.absoluteChallengerNet);
+	const parentRefNet = parentReading.absoluteReferenceNet;
+	const childRefNet = childReading.absoluteReferenceNet;
+	const referenceBaselineMismatch =
+		parentRefNet !== null &&
+		childRefNet !== null &&
+		Number.isFinite(parentRefNet) &&
+		Number.isFinite(childRefNet) &&
+		Math.abs(parentRefNet - childRefNet) > 1e-6;
 	const outcome: TrialFeedbackOutcome =
 		relativeDeltaVsParent > 0
 			? childAbsNet >= 0
@@ -611,16 +627,22 @@ export function composeNextTrialFeedback(
 		outcome === "improved_but_still_negative"
 			? " Child absolute net remains negative; relative improvement is not profitability."
 			: "";
+	const baselineNote =
+		referenceBaselineMismatch && parentRefNet !== null && childRefNet !== null
+			? ` Warning: reference baselines differ (parentRef=${round6(parentRefNet)}, childRef=${round6(childRefNet)}); relativeDeltaVsParent compares against differing reference baselines.`
+			: "";
 	return {
 		outcome,
 		...base,
 		refusalReasons: [],
 		relativeDeltaVsParent,
+		childAbsoluteNet: childAbsNet,
+		referenceBaselineMismatch,
 		settledNetDelta,
 		pairCostDelta,
 		unmatchedExposureDelta,
 		faultsDelta,
 		coverageDelta,
-		summary: `Trial ${child.runId} vs parent ${parent.runId} (${child.changedComponent ?? "unspecified"}/${child.lossTerm ?? "unspecified"}): ${outcome} (relativeDeltaVsParent=${relativeDeltaVsParent}, coverageDelta=${coverageDelta}).${negativityNote} ${REPLAY_DIRECTION_NOTE}`,
+		summary: `Trial ${child.runId} vs parent ${parent.runId} (${child.changedComponent ?? "unspecified"}/${child.lossTerm ?? "unspecified"}): ${outcome} (relativeDeltaVsParent=${relativeDeltaVsParent}, coverageDelta=${coverageDelta}).${negativityNote}${baselineNote} ${REPLAY_DIRECTION_NOTE}`,
 	};
 }

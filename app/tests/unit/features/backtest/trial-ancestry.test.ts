@@ -107,6 +107,20 @@ describe("trial-ancestry schemas", () => {
 			TrialRecordSchema.safeParse(makeTrial({ runId: "not-a-uuid" })).success,
 		).toBe(false);
 		expect(
+			TrialRecordSchema.safeParse(makeTrial({ parentTrialId: "not-a-uuid" }))
+				.success,
+		).toBe(false);
+		expect(
+			TrialRecordSchema.safeParse(
+				makeTrial({ developmentReading: devReading({ coverage: -0.01 }) }),
+			).success,
+		).toBe(false);
+		expect(
+			TrialRecordSchema.safeParse(
+				makeTrial({ developmentReading: devReading({ coverage: 1.01 }) }),
+			).success,
+		).toBe(false);
+		expect(
 			TrialRecordSchema.safeParse(makeTrial({ manifestSha256: "short" }))
 				.success,
 		).toBe(false);
@@ -553,12 +567,63 @@ describe("composeNextTrialFeedback", () => {
 		expect(stillNeg.changedComponent).toBe("algorithm");
 		expect(stillNeg.lossTerm).toBe("half_spread");
 		expect(stillNeg.relativeDeltaVsParent).toBe(5);
+		expect(stillNeg.childAbsoluteNet).toBe(-3);
+		expect(stillNeg.referenceBaselineMismatch).toBe(false);
 		expect(stillNeg.settledNetDelta).toBe(5);
 		expect(stillNeg.pairCostDelta).toBe(-0.02);
 		expect(stillNeg.unmatchedExposureDelta).toBe(-5);
 		expect(stillNeg.faultsDelta).toBe(-1);
 		expect(stillNeg.coverageDelta).toBe(0.05);
 		expect(stillNeg.summary).toMatch(/negative/i);
+
+		const breakEven = composeNextTrialFeedback(
+			parent,
+			makeTrial({
+				runId: ID_2,
+				parentTrialId: ID_1,
+				developmentReading: devReading({
+					relativeDelta: 10,
+					absoluteReferenceNet: -10 - 5e-7, // within 1e-6 tolerance
+					absoluteChallengerNet: -1e-9, // rounds to 0
+					challengerStillNegative: false,
+				}),
+			}),
+		);
+		expect(breakEven.outcome).toBe("improved_positive");
+		expect(Object.is(breakEven.childAbsoluteNet, 0)).toBe(true);
+		expect(breakEven.referenceBaselineMismatch).toBe(false);
+		expect(breakEven.summary).not.toMatch(/differing reference baselines/i);
+
+		const baselineDiff = composeNextTrialFeedback(
+			parent,
+			makeTrial({
+				runId: ID_2,
+				parentTrialId: ID_1,
+				developmentReading: devReading({
+					relativeDelta: 6,
+					absoluteReferenceNet: -12,
+					absoluteChallengerNet: -6,
+					challengerStillNegative: true,
+				}),
+			}),
+		);
+		expect(baselineDiff.referenceBaselineMismatch).toBe(true);
+		expect(baselineDiff.childAbsoluteNet).toBe(-6);
+		expect(baselineDiff.summary).toMatch(/differing reference baselines/i);
+
+		const nullRefs = composeNextTrialFeedback(
+			parent,
+			makeTrial({
+				runId: ID_2,
+				parentTrialId: ID_1,
+				developmentReading: devReading({
+					relativeDelta: 6,
+					absoluteReferenceNet: null,
+					absoluteChallengerNet: -4,
+				}),
+			}),
+		);
+		expect(nullRefs.referenceBaselineMismatch).toBe(false);
 
 		const pos = composeNextTrialFeedback(
 			parent,
@@ -651,6 +716,8 @@ describe("composeNextTrialFeedback", () => {
 			"replay_faults_present",
 		]);
 		expect(refused.relativeDeltaVsParent).toBeNull();
+		expect(refused.childAbsoluteNet).toBeNull();
+		expect(refused.referenceBaselineMismatch).toBe(false);
 		expect(refused.settledNetDelta).toBeNull();
 		expect(refused.pairCostDelta).toBeNull();
 		expect(refused.unmatchedExposureDelta).toBeNull();
@@ -679,6 +746,8 @@ describe("composeNextTrialFeedback", () => {
 		);
 		expect(notDoneParent.outcome).toBe("incomplete");
 		expect(notDoneParent.relativeDeltaVsParent).toBeNull();
+		expect(notDoneParent.childAbsoluteNet).toBeNull();
+		expect(notDoneParent.referenceBaselineMismatch).toBe(false);
 		expect(notDoneParent.coverageDelta).toBeNull();
 
 		const notDoneChild = composeNextTrialFeedback(
