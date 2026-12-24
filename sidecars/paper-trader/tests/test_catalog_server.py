@@ -1,0 +1,280 @@
+# SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+# SPDX-FileCopyrightText: 2025 Cogni-DAO
+
+"""Catalog replay server mode (task.1791071264, poly-rsi-mvp M2b).
+
+Tests `PAPER_FEED=live|catalog`, fail-closed startup validation, disabled
+recorder/slate in catalog mode, zero external CLOB calls, monotonic
+`POST /replay/advance-v1`, `GET /replay/state-v1` top-of-book snapshots,
+deterministic maker fills across two identical runs, and clean `Venue` reset
+across a simulated `boot_start` boundary.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from fastapi.testclient import TestClient
+
+import server
+from tape_feed import TapeFeed
+from test_replay_tape import SHIFT_NS, Session
+
+ACCOUNT = {"account_id": "replay-acct", "starting_balance_usdc": 100.0}
+
+
+def _record_tape(tmp_path: Path, boot: str = "aaaaaaaaaaaa", shift_ns: int = 0) -> tuple[Path, str, list[str], int, int]:
+    """Record the real NFL fixture tape into `<tmp>/test/<boot>/`."""
+    with Session(tmp_path, boot, shift_ns=shift_ns) as s:
+        s.play(s.feed.frames[-1][0])
+        return s.root, s.cond, list(s.tokens), s.feed.frames[0][0], s.feed.frames[-1][0]
+
+
+def _maker_body(cond: str, token_id: str, outcome: str, price: float, cid: str, shares: float = 10.0) -> dict[str, Any]:
+    return {
+        **ACCOUNT,
+        "client_order_id": cid,
+        "market_id": f"prediction-market:polymarket:{cond}",
+        "token_id": token_id,
+        "maker_post_only": True,
+        "outcome": outcome,
+        "side": "BUY",
+        "size_usdc": round(shares * price, 6),
+        "limit_price": price,
+        "attributes": {"token_id": token_id, "orderType": "GTC", "placement": "limit"},
+    }
+
+
+def _run_deterministic_fill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: Path, cond: str, tokens: list[str], t0: int) -> dict[str, Any]:
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    monkeypatch.setenv("DEPLOY_ENVIRONMENT", "preview")
+    monkeypatch.setenv("PAPER_RECORD_URI", f"file://{tmp_path / 'should-not-record'}")
+
+    async def forbid_clob(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("clob_market_source must never be called in catalog mode")
+
+    monkeypatch.setattr(server, "clob_market_source", forbid_clob)
+    app = server.create_app()
+    with TestClient(app) as client:
+        assert client.get("/readyz").status_code == 200
+        assert client.get("/recorder-v1").json() == {"enabled": False, "reason": "catalog_mode"}
+        assert app.state.venue.slate is None
+
+        adv = client.post("/replay/advance-v1", json={"until_ns": t0 + 90 * 1_000_000_000})
+        assert adv.status_code == 200, adv.text
+        adv_body = adv.json()
+        assert set(adv_body) == {
+            "now_ns",
+            "boot_id",
+            "exhausted",
+            "instrument_updates",
+            "book_resets",
+            "tape_gap_count",
+            "read_error_count",
+        }
+        assert adv_body["now_ns"] == t0 + 90 * 1_000_000_000
+        assert adv_body["boot_id"] == "aaaaaaaaaaaa"
+        assert adv_body["read_error_count"] == 0
+        assert adv_body["tape_gap_count"] == 0
+        assert adv_body["exhausted"] is False
+
+        state = client.get("/replay/state-v1").json()
+        assert set(state) == {"now_ns", "boot_id", "exhausted", "subscribed", "books"}
+        assert state["now_ns"] == t0 + 90 * 1_000_000_000
+        assert state["boot_id"] == "aaaaaaaaaaaa"
+        assert state["exhausted"] is False
+        assert len(state["subscribed"]) == 2
+        assert len(state["books"]) == 2
+        for snap in state["books"].values():
+            assert {"bid", "ask", "bid_size", "ask_size", "epoch"} == set(snap)
+            assert snap["bid"] is not None and snap["ask"] is not None
+
+        placed = client.post("/place-maker-order-v1", json=_maker_body(cond, tokens[1], "Bills", 0.43, "det-1"))
+        assert placed.status_code == 200, placed.text
+        placed_body = placed.json()
+        order_id = placed_body["order_id"]
+        assert placed.headers["x-paper-boot-id"] == placed_body["bootId"]
+        assert placed_body["bootId"] == order_id.split("-")[1]
+        assert not (tmp_path / "should-not-record").exists()
+
+        target_ms = (t0 + 105 * 1_000_000_000) // 1_000_000 + 1
+        adv2 = client.post("/replay/advance-v1", json={"until_ms": target_ms})
+        assert adv2.status_code == 200, adv2.text
+        assert adv2.json()["now_ns"] == target_ms * 1_000_000
+
+        receipt = client.get(f"/orders/{order_id}", params=ACCOUNT).json()
+        assert receipt["status"] == "filled"
+        assert receipt["total_shares"] == pytest.approx(10.0)
+        assert receipt["fill_price"] == pytest.approx(0.43)
+        assert receipt["filled_size_usdc"] == pytest.approx(4.3)
+        assert receipt["attributes"]["liquidity"][0] == "MAKER"
+        return {
+            "order_id": order_id,
+            "bootId": receipt["bootId"],
+            "status": receipt["status"],
+            "total_shares": receipt["total_shares"],
+            "fill_price": receipt["fill_price"],
+            "filled_size_usdc": receipt["filled_size_usdc"],
+            "fees_usdc": receipt["fees_usdc"],
+            "balance": client.get("/balance", params={"account_id": ACCOUNT["account_id"]}).json(),
+        }
+
+
+def test_live_mode_returns_404_for_replay_endpoints(monkeypatch: pytest.MonkeyPatch):
+    for value in (None, "", "live"):
+        if value is None:
+            monkeypatch.delenv("PAPER_FEED", raising=False)
+        else:
+            monkeypatch.setenv("PAPER_FEED", value)
+        feed = TapeFeed()
+        app = server.create_app(feed=feed, market_source=lambda c, d: None)
+        with TestClient(app) as client:
+            assert client.post("/replay/advance-v1", json={"until_ns": 1}).status_code == 404
+            assert client.post("/replay/advance-v1", json={}).status_code == 404
+            assert client.post("/replay/advance-v1", content=b"{bad", headers={"content-type": "application/json"}).status_code == 404
+            assert client.get("/replay/state-v1").status_code == 404
+
+
+def test_invalid_feed_and_catalog_env_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PAPER_FEED", "bogus")
+    with pytest.raises(ValueError, match="invalid PAPER_FEED"):
+        with TestClient(server.create_app()):
+            pass
+
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.delenv("PAPER_CATALOG_ROOTS", raising=False)
+    with pytest.raises(ValueError, match="PAPER_CATALOG_ROOTS"):
+        with TestClient(server.create_app()):
+            pass
+
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", " , ")
+    with pytest.raises(ValueError, match="PAPER_CATALOG_ROOTS"):
+        with TestClient(server.create_app()):
+            pass
+
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(tmp_path))
+    monkeypatch.setenv("PAPER_CATALOG_STORAGE_OPTIONS", '{"secret":"super-secret-value"')
+    with pytest.raises(ValueError, match="must be valid JSON") as exc_info:
+        with TestClient(server.create_app()):
+            pass
+    assert "super-secret-value" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+
+    monkeypatch.setenv("PAPER_CATALOG_STORAGE_OPTIONS", "[]")
+    with pytest.raises(ValueError, match="JSON object"):
+        with TestClient(server.create_app()):
+            pass
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(empty_dir))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    with pytest.raises(ValueError, match="no catalog tape roots"):
+        with TestClient(server.create_app()):
+            pass
+
+
+def test_catalog_mode_validation_backwards_clock_and_deterministic_fills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root, cond, tokens, t0, _t_end = _record_tape(tmp_path / "tape")
+
+    run1 = _run_deterministic_fill(tmp_path / "r1", monkeypatch, root, cond, tokens, t0)
+    run2 = _run_deterministic_fill(tmp_path / "r2", monkeypatch, root, cond, tokens, t0)
+    assert run1 == run2
+
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    app = server.create_app()
+    with TestClient(app) as client:
+        # Both/neither/negative/bool/extra/invalid_json rejected with 422.
+        for bad in (
+            {},
+            {"until_ns": 10, "until_ms": 1},
+            {"until_ns": -1},
+            {"until_ms": -5},
+            {"until_ns": True},
+            {"until_ms": False},
+            {"until_ns": 1.5},
+            {"until_ns": 10, "typo": 1},
+        ):
+            assert client.post("/replay/advance-v1", json=bad).status_code == 422, bad
+        assert client.post("/replay/advance-v1", content=b"{bad", headers={"content-type": "application/json"}).status_code == 422
+
+        # Before any events replay, GET /replay/state-v1 shows empty books cleanly.
+        empty_state = client.get("/replay/state-v1")
+        assert empty_state.status_code == 200
+        assert empty_state.json()["books"] == {}
+
+        # Order before raw_book fails fast (no 10s hang) with 422.
+        early = client.post("/place-maker-order-v1", json=_maker_body(cond, tokens[0], "0", 0.50, "early"))
+        assert early.status_code == 422
+        assert early.json()["detail"] == "paper_maker_admission_refused"
+        assert cond not in app.state.venue.subscribed
+
+        # Backwards clock rejected with 400.
+        assert client.post("/replay/advance-v1", json={"until_ns": t0 + 10_000}).status_code == 200
+        assert client.post("/replay/advance-v1", json={"until_ns": t0}).status_code == 400
+
+
+def test_catalog_mode_resets_venue_on_simulated_boot_start_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root_a, cond, tokens, t0_a, t_end_a = _record_tape(tmp_path / "a", boot="aaaaaaaaaaaa")
+    root_b, _cond_b, _tokens_b, t0_b, t_end_b = _record_tape(tmp_path / "b", boot="bbbbbbbbbbbb", shift_ns=SHIFT_NS)
+
+    # Inject a second `boot_start` marker inside root_a after t0+95s to exercise
+    # same-root restart reset as well as multi-root boot switching.
+    (mpath,) = (root_a / "tables" / "feed_markers").glob("*.parquet")
+    schema = pq.read_table(mpath).schema
+    rows = pq.read_table(mpath).to_pylist()
+    restart_ts = t0_a + 95 * 1_000_000_000
+    restart = {**rows[0], "seq": 10**6, "ts_ns": restart_ts, "kind": "boot_start", "instrument_id": None, "detail": None}
+    pq.write_table(pa.Table.from_pylist([*rows, restart], schema=schema), mpath)
+
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", f"{root_b},{root_a}")
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    app = server.create_app()
+    with TestClient(app) as client:
+        assert client.post("/replay/advance-v1", json={"until_ns": t0_a + 90 * 1_000_000_000}).status_code == 200
+        placed = client.post("/place-maker-order-v1", json=_maker_body(cond, tokens[1], "1", 0.43, "before-boot"))
+        assert placed.status_code == 200, placed.text
+        oid = placed.json()["order_id"]
+        boot0 = placed.headers["x-paper-boot-id"]
+        assert placed.json()["bootId"] == boot0
+        assert client.get("/orders", params=ACCOUNT).json()[0]["order_id"] == oid
+
+        # Cross the injected same-root boot_start marker: Venue resets cleanly
+        # with a distinct deterministic bootId (no order_id collision, 410 lost).
+        after_restart = client.post("/replay/advance-v1", json={"until_ns": restart_ts})
+        assert after_restart.status_code == 200
+        boot1 = after_restart.headers["x-paper-boot-id"]
+        assert boot1 != boot0
+        assert client.get("/orders", params=ACCOUNT).json() == []
+        lost = client.get(f"/orders/{oid}", params=ACCOUNT)
+        assert lost.status_code == 410
+        assert lost.json()["detail"] == {"code": "simulator_state_lost", "issuedBoot": boot0, "currentBoot": boot1}
+        assert client.post(f"/orders/{oid}/cancel", params=ACCOUNT).status_code == 410
+
+        # A new order after crossing into root_b mints a distinct order_id
+        # (no silent collision) and prior order still answers 410.
+        to_b_ready = client.post("/replay/advance-v1", json={"until_ns": t0_b + 90 * 1_000_000_000})
+        assert to_b_ready.status_code == 200
+        boot2 = to_b_ready.headers["x-paper-boot-id"]
+        assert boot2 not in (boot0, boot1)
+        assert client.get(f"/orders/{oid}", params=ACCOUNT).status_code == 410
+        placed_b = client.post("/place-maker-order-v1", json=_maker_body(cond, tokens[1], "1", 0.43, "in-boot-b"))
+        assert placed_b.status_code == 200, placed_b.text
+        assert placed_b.json()["order_id"] != oid
+        assert placed_b.json()["bootId"] == boot2
+
+        # Exhaust root_b cleanly.
+        to_b = client.post("/replay/advance-v1", json={"until_ns": t_end_b + 1})
+        assert to_b.status_code == 200
+        body = to_b.json()
+        assert body["boot_id"] == "bbbbbbbbbbbb"
+        assert body["exhausted"] is True
+        assert t0_b > t_end_a

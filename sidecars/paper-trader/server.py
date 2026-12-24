@@ -35,6 +35,8 @@ queue or fee logic: those come from NautilusTrader.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -42,14 +44,14 @@ import os
 import re
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Optional
 
 import httpx
 import nautilus_trader
 from fastapi import FastAPI, HTTPException, Request, Response
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 
 from paper_engine import (
     ENGINE_NAME,
@@ -168,6 +170,68 @@ class PlaceOrderRequest(BaseModel):
     attributes: Optional[dict[str, Any]] = None
 
 
+class ReplayAdvanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    until_ns: Optional[StrictInt] = Field(None, ge=0)
+    until_ms: Optional[StrictInt] = Field(None, ge=0)
+
+
+def _catalog_boot_id(active_boot: str, generation: int) -> str:
+    """Deterministic 12-hex boot id unique per simulated boot generation, so
+    same-root `boot_start` restarts never collide on `order_id` and cross-boot
+    lookups return `410 simulator_state_lost` consistently with live mode."""
+    return hashlib.sha256(f"catalog:{active_boot}:{generation}".encode("utf-8")).hexdigest()[:12]
+
+
+def _feed_config_from_environ(environ: Any) -> tuple[str, list[str], dict[str, Any]]:
+    """`(mode, roots, storage_options)` from env. Fails closed on unknown
+    `PAPER_FEED`, empty `PAPER_CATALOG_ROOTS`, or invalid JSON storage options."""
+    mode = (environ.get("PAPER_FEED") or "live").strip().lower() or "live"
+    if mode == "live":
+        return "live", [], {}
+    if mode != "catalog":
+        raise ValueError(f"invalid PAPER_FEED: {mode!r} (expected 'live' or 'catalog')")
+    raw_roots = (environ.get("PAPER_CATALOG_ROOTS") or "").strip()
+    roots = [part.strip() for part in raw_roots.split(",") if part.strip()]
+    if not roots:
+        raise ValueError("PAPER_CATALOG_ROOTS must be non-empty when PAPER_FEED=catalog")
+    raw_opts = (environ.get("PAPER_CATALOG_STORAGE_OPTIONS") or "").strip()
+    if raw_opts:
+        try:
+            opts = json.loads(raw_opts)
+        except json.JSONDecodeError:
+            raise ValueError("PAPER_CATALOG_STORAGE_OPTIONS must be valid JSON") from None
+        if not isinstance(opts, dict):
+            raise ValueError("PAPER_CATALOG_STORAGE_OPTIONS must be a JSON object")
+    else:
+        opts = {}
+    return "catalog", roots, opts
+
+
+def _make_catalog_market_source(the_feed: Any) -> Any:
+    """Market metadata from the recorded catalog (no external CLOB HTTP calls)."""
+
+    async def catalog_market_source(condition_id: str, deadline: ActionDeadline) -> dict[str, Any]:
+        deadline.remaining()
+        market = the_feed.market(condition_id)
+        if market is None:
+            raise VenueError(422, "paper_market_unavailable", "token_not_on_tape")
+        inst0 = the_feed.instrument(market.iids[0])
+        inst1 = the_feed.instrument(market.iids[1])
+        if inst0 is None or inst1 is None:
+            raise VenueError(422, "paper_book_unavailable", "instrument_missing")
+        return {
+            "condition_id": market.condition_id,
+            "tokens": [
+                {"token_id": market.token_ids[0], "outcome": getattr(inst0, "outcome", "")},
+                {"token_id": market.token_ids[1], "outcome": getattr(inst1, "outcome", "")},
+            ],
+        }
+
+    return catalog_market_source
+
+
 class ActionDeadline:
     """Absolute action lifetime. `remaining()` raises TimeoutError once spent."""
 
@@ -260,7 +324,7 @@ def _leg(req: PlaceOrderRequest, market: Market, condition: str, mode: str) -> t
     raise VenueError(422, "paper_outcome_unmapped", "outcome_unknown")
 
 
-def _prior_boot(order_id: str, key: str) -> Optional[str]:
+def _prior_boot(order_id: str, key: str, current_boot: str = BOOT_ID) -> Optional[str]:
     """The issuing boot of this account's well-formed order id when another
     process issued it (bug.5201). None for this boot's ids, other accounts'
     ids and malformed ids."""
@@ -271,16 +335,16 @@ def _prior_boot(order_id: str, key: str) -> Optional[str]:
     if len(parts) != 2:
         return None
     boot, raw = parts
-    if boot == BOOT_ID or not _BOOT_ID_SHAPE.fullmatch(boot) or not _UPSTREAM_ID_SHAPE.fullmatch(raw):
+    if boot == current_boot or not _BOOT_ID_SHAPE.fullmatch(boot) or not _UPSTREAM_ID_SHAPE.fullmatch(raw):
         return None
     return boot
 
 
-def _missing_order(order_id: str, account: AccountEngine) -> HTTPException:
+def _missing_order(order_id: str, account: AccountEngine, current_boot: str = BOOT_ID) -> HTTPException:
     """410 `simulator_state_lost` for a prior boot's id of this account: no
     paper state survives a restart, so that order's simulator is gone. 404
     otherwise."""
-    boot = _prior_boot(order_id, account.key)
+    boot = _prior_boot(order_id, account.key, current_boot)
     if boot is None:
         return HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
     log.info(
@@ -294,11 +358,11 @@ def _missing_order(order_id: str, account: AccountEngine) -> HTTPException:
     )
     return HTTPException(
         status_code=410,
-        detail={"code": ERROR_SIMULATOR_STATE_LOST, "issuedBoot": boot, "currentBoot": BOOT_ID},
+        detail={"code": ERROR_SIMULATOR_STATE_LOST, "issuedBoot": boot, "currentBoot": current_boot},
     )
 
 
-def _receipt(po: PaperOrder, outcome: Optional[str] = None) -> dict[str, Any]:
+def _receipt(po: PaperOrder, outcome: Optional[str] = None, boot_id: str = BOOT_ID) -> dict[str, Any]:
     """`OrderReceiptSchema` shape. Realized fields appear only once shares
     filled (bug.5018); they are NautilusTrader's fills, never the intent."""
     filled = po.filled_shares > 0
@@ -313,7 +377,7 @@ def _receipt(po: PaperOrder, outcome: Optional[str] = None) -> dict[str, Any]:
         "price": po.price,
         "originalSize": po.original_size,
         "sizeMatched": po.filled_shares,
-        "bootId": BOOT_ID,
+        "bootId": boot_id,
     }
     if po.fill_or_kill:
         attributes["placement"] = "market_fok"
@@ -331,7 +395,7 @@ def _receipt(po: PaperOrder, outcome: Optional[str] = None) -> dict[str, Any]:
         "filled_size_usdc": round(po.filled_notional, 6) if filled else 0.0,
         "submitted_at": po.submitted_at,
         "attributes": attributes,
-        "bootId": BOOT_ID,
+        "bootId": boot_id,
     }
     if filled:
         out["fill_price"] = po.avg_px if po.avg_px else po.filled_notional / po.filled_shares
@@ -376,18 +440,62 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if feed is None:
-            from live_feed import LiveFeed
+        feed_mode, catalog_roots, catalog_opts = _feed_config_from_environ(os.environ)
+        is_catalog = feed_mode == "catalog"
+        replay_lock: Optional[asyncio.Lock] = asyncio.Lock() if is_catalog else None
+        the_slate = None
+        if is_catalog:
+            if feed is None:
+                from catalog_feed import CatalogFeed, discover_roots
 
-            the_feed: Any = LiveFeed(down_ready_seconds=FEED_DOWN_READY_SECONDS)
+                discovered: list[str] = []
+                for entry in catalog_roots:
+                    discovered += discover_roots(entry, catalog_opts)
+                if not discovered:
+                    raise ValueError("PAPER_CATALOG_ROOTS matched no catalog tape roots")
+
+                boot_gen = {"n": 0}
+
+                def on_boot_change(_old: int, _new: int, _ts: int) -> None:
+                    prev = app.state.venue
+                    if prev is not None:
+                        prev.stop()
+                        for old_acct in prev.accounts.values():
+                            old_acct.engine.dispose()
+                    boot_gen["n"] += 1
+                    fresh = Venue(
+                        the_feed,
+                        the_source,
+                        boot_id=_catalog_boot_id(the_feed.active_boot, boot_gen["n"]),
+                        queue_position=QUEUE_POSITION,
+                        recorder=the_recorder,
+                    )
+                    the_feed.attach(fresh)
+                    app.state.venue = fresh
+
+                the_feed: Any = CatalogFeed(discovered, catalog_opts, on_boot_change=on_boot_change)
+            else:
+                the_feed = feed
+            the_recorder = Recorder.disabled("catalog_mode")
+            the_source = market_source or _make_catalog_market_source(the_feed)
+            venue_boot_id = (
+                _catalog_boot_id(the_feed.active_boot, 0) if hasattr(the_feed, "active_boot") else BOOT_ID
+            )
         else:
-            the_feed = feed
-        the_recorder = recorder or Recorder.from_environ(
-            os.environ,
-            boot_id=BOOT_ID,
-            env=os.environ.get("DEPLOY_ENVIRONMENT", "unknown"),
-            closed_probe=clob_closed_probe,
-        )
+            if feed is None:
+                from live_feed import LiveFeed
+
+                the_feed = LiveFeed(down_ready_seconds=FEED_DOWN_READY_SECONDS)
+            else:
+                the_feed = feed
+            the_recorder = recorder or Recorder.from_environ(
+                os.environ,
+                boot_id=BOOT_ID,
+                env=os.environ.get("DEPLOY_ENVIRONMENT", "unknown"),
+                closed_probe=clob_closed_probe,
+            )
+            the_source = market_source or clob_market_source
+            venue_boot_id = BOOT_ID
         if not the_recorder.enabled:
             log.info(
                 "market-tape recorder disabled",
@@ -395,29 +503,32 @@ def create_app(
             )
         venue = Venue(
             the_feed,
-            market_source or clob_market_source,
-            boot_id=BOOT_ID,
+            the_source,
+            boot_id=venue_boot_id,
             queue_position=QUEUE_POSITION,
             recorder=the_recorder,
         )
         the_feed.attach(venue)
-        await the_feed.start()
-        await the_recorder.start()
-        venue.start()
-        the_slate = None
-        slate_cfg, slate_reason = slate_mod.config_from_environ(
-            os.environ, env=os.environ.get("DEPLOY_ENVIRONMENT", "unknown")
-        )
-        if slate_cfg is not None and the_recorder.enabled:
-            the_slate = slate_mod.Slate(venue, slate_cfg, fetch=slate_fetch)
-            venue.slate = the_slate
-            the_slate.start()
-        elif slate_cfg is not None or slate_reason == "slate_off":
-            log.info(
-                "market slate disabled",
-                extra={"event": slate_mod.EVENT_SLATE_DISABLED, "reason": slate_reason or "recorder_off"},
+        if hasattr(the_feed, "start"):
+            await the_feed.start()
+        if not is_catalog:
+            await the_recorder.start()
+            venue.start()
+            slate_cfg, slate_reason = slate_mod.config_from_environ(
+                os.environ, env=os.environ.get("DEPLOY_ENVIRONMENT", "unknown")
             )
+            if slate_cfg is not None and the_recorder.enabled:
+                the_slate = slate_mod.Slate(venue, slate_cfg, fetch=slate_fetch)
+                venue.slate = the_slate
+                the_slate.start()
+            elif slate_cfg is not None or slate_reason == "slate_off":
+                log.info(
+                    "market slate disabled",
+                    extra={"event": slate_mod.EVENT_SLATE_DISABLED, "reason": slate_reason or "recorder_off"},
+                )
         app.state.venue = venue
+        app.state.feed_mode = feed_mode
+        app.state.replay_lock = replay_lock
         log.info(
             "sidecar started",
             extra={
@@ -425,27 +536,45 @@ def create_app(
                 "engine": ENGINE_NAME,
                 "engineVersion": ENGINE_VERSION,
                 "queueMode": venue.queue_mode,
+                "feedMode": feed_mode,
             },
         )
         try:
             yield
         finally:
-            venue.stop()
+            current = app.state.venue
+            if current is not None:
+                current.stop()
             if the_slate is not None:
                 await the_slate.stop()
             try:
-                await the_feed.stop()
+                if hasattr(the_feed, "stop"):
+                    await the_feed.stop()
             finally:
                 await the_recorder.stop()  # one last flush, even if the feed stop raised
                 app.state.venue = None
+                app.state.feed_mode = None
+                app.state.replay_lock = None
 
     app = FastAPI(title="poly-paper-sidecar", version="2.0.0", lifespan=lifespan)
     app.state.venue = None
+    app.state.feed_mode = None
+    app.state.replay_lock = None
+
+    def _replay_guard() -> Any:
+        lock = app.state.replay_lock
+        return lock if lock is not None else nullcontext()
+
+    def _active_boot_id() -> str:
+        current = app.state.venue
+        if app.state.feed_mode == "catalog" and current is not None:
+            return current.boot_id
+        return BOOT_ID
 
     @app.middleware("http")
     async def boot_header(request: Request, call_next: Any) -> Response:
         response = await call_next(request)
-        response.headers["X-Paper-Boot-Id"] = BOOT_ID
+        response.headers["X-Paper-Boot-Id"] = _active_boot_id()
         return response
 
     def venue_of() -> Venue:
@@ -488,13 +617,76 @@ def create_app(
     async def version() -> dict[str, str]:
         return {
             "buildSha": BUILD_SHA,
-            "bootId": BOOT_ID,
+            "bootId": _active_boot_id(),
             "makerAdmission": MAKER_ADMISSION,
             "takerFok": TAKER_FOK,
             "engine": ENGINE_NAME,
             "engineVersion": ENGINE_VERSION,
             "queueMode": QUEUE_MODE,
         }
+
+    @app.post("/replay/advance-v1")
+    async def replay_advance(request: Request) -> dict[str, Any]:
+        if app.state.feed_mode != "catalog":
+            raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+        try:
+            raw_body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=422, detail="invalid_json") from exc
+        try:
+            req = ReplayAdvanceRequest.model_validate(raw_body)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
+        if (req.until_ns is None) == (req.until_ms is None):
+            raise HTTPException(status_code=422, detail="provide_exactly_one_of_until_ns_or_until_ms")
+        target_ns = req.until_ns if req.until_ns is not None else req.until_ms * 1_000_000
+        async with _replay_guard():
+            the_feed = venue_of().feed
+            if target_ns < the_feed.now_ns():
+                raise HTTPException(status_code=400, detail="replay_clock_cannot_move_backwards")
+            the_feed.play_until(target_ns)
+            return {
+                "now_ns": the_feed.now_ns(),
+                "boot_id": the_feed.active_boot,
+                "exhausted": the_feed.exhausted,
+                "instrument_updates": the_feed.instrument_updates,
+                "book_resets": the_feed.book_resets,
+                "tape_gap_count": len(the_feed.tape_gaps),
+                "read_error_count": len(the_feed.read_errors),
+            }
+
+    @app.get("/replay/state-v1")
+    async def replay_state() -> dict[str, Any]:
+        if app.state.feed_mode != "catalog":
+            raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+        async with _replay_guard():
+            the_feed = venue_of().feed
+            subscribed = sorted(the_feed._state().subscribed, key=str)
+            books: dict[str, dict[str, Any]] = {}
+            for iid in subscribed:
+                if not the_feed.book_ready(iid):
+                    continue
+                book = the_feed.book(iid)
+                if book is None:
+                    continue
+                bid_px = book.best_bid_price()
+                ask_px = book.best_ask_price()
+                bid_sz = book.best_bid_size()
+                ask_sz = book.best_ask_size()
+                books[str(iid)] = {
+                    "bid": bid_px.as_double() if bid_px is not None else None,
+                    "ask": ask_px.as_double() if ask_px is not None else None,
+                    "bid_size": bid_sz.as_double() if bid_sz is not None else None,
+                    "ask_size": ask_sz.as_double() if ask_sz is not None else None,
+                    "epoch": the_feed.epoch(iid),
+                }
+            return {
+                "now_ns": the_feed.now_ns(),
+                "boot_id": the_feed.active_boot,
+                "exhausted": the_feed.exhausted,
+                "subscribed": [str(iid) for iid in subscribed],
+                "books": books,
+            }
 
     def _taker_refusal(exc: VenueError) -> str:
         """#603 taker contract: identity and price refusals are
@@ -508,116 +700,123 @@ def create_app(
         return exc.detail
 
     async def place(req: PlaceOrderRequest, mode: str) -> dict[str, Any]:
-        venue = venue_of()
         maker, taker = mode == MAKER, mode == TAKER
         deadline = _deadline(
             req.action_deadline_at_ms, MAKER_ACTION_SECONDS if mode != ORDINARY else DEFAULT_ACTION_SECONDS
         )
-        rec = venue.recorder
-        received_ns = venue.feed.now_ns()
         stamp: Optional[tuple[int, int]] = None
         token_seen: Optional[str] = None
 
-        def record(result: str, status: int, code: Optional[str] = None, po: Optional[PaperOrder] = None) -> None:
-            if not rec.enabled:
-                return
-            rec.command(
-                command=_COMMAND_NAME[mode],
-                account_hash=account_key(req.account_id),
-                received_ns=received_ns,
-                result=result,
-                http_status=status,
-                code=code,
-                stamp=stamp,
-                client_order_id=req.client_order_id,
-                order_id=po.order_id if po is not None else None,
-                market_id=req.market_id,
-                token_id=token_seen or req.token_id,
-                outcome=req.outcome,
-                side=req.side,
-                size_usdc=req.size_usdc,
-                limit_price=req.limit_price,
-                post_only=maker,
-                fill_or_kill=taker,
-                request={
-                    "action_deadline_at_ms": req.action_deadline_at_ms,
-                    "starting_balance_usdc": req.starting_balance_usdc,
-                    "attributes": req.attributes,
-                },
-                receipt=_receipt(po) if po is not None else None,
-            )
+        async with _replay_guard():
+            venue = venue_of()
+            rec = venue.recorder
+            received_ns = venue.feed.now_ns()
 
-        try:
-            account = account_of(venue, req.account_id, req.starting_balance_usdc)
-            condition = _condition_of(req)
-            market = await venue.market(condition, deadline)
-            iid, token = _leg(req, market, condition, mode)
-            token_seen = token
-            if not await venue.wait_ready(market, deadline):
-                raise VenueError(422, "paper_book_unavailable", "book_not_ready")
-            # Synchronous from here: no later event can interleave
-            # (COMMANDS_AT_RECEIPT), and expired work never starts.
-            deadline.remaining()
-            venue.prepare(account, market)
-            stamp = rec.stamp()  # ordered before the fills this command causes
-            po = account.place(
-                instrument=venue.feed.instrument(iid),
-                side=req.side,
-                size_usdc=req.size_usdc,
-                limit_price=req.limit_price,
-                post_only=maker,
-                client_order_id=req.client_order_id,
-                market_id=req.market_id,
-                token_id=token,
-                outcome=req.outcome,
-                now_iso=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                fill_or_kill=taker,
-            )
-            if taker and po.cogni_status != "filled":
-                # NautilusTrader killed the FOK: the levels at or under the cap
-                # could not fill the whole quantity. A FOK never rests.
-                if po.filled_shares > 0 or po.is_open:
-                    raise VenueError(502, "paper_taker_fill_incoherent", po.status.name)
-                raise VenueError(409, ERROR_FOK_NO_MATCH, po.status.name)
-        except TimeoutError:
-            record("expired", 504, ERROR_ACTION_EXPIRED)
-            raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
-        except VenueError as exc:
-            detail = exc.detail
-            if maker and exc.status == 422:
-                detail = ERROR_MAKER_REFUSED
-            elif taker and exc.status == 422:
-                detail = _taker_refusal(exc)
-            record("refused", exc.status, f"{detail}:{exc.reason}" if exc.reason else str(detail))
+            def record(result: str, status: int, code: Optional[str] = None, po: Optional[PaperOrder] = None) -> None:
+                if not rec.enabled:
+                    return
+                rec.command(
+                    command=_COMMAND_NAME[mode],
+                    account_hash=account_key(req.account_id),
+                    received_ns=received_ns,
+                    result=result,
+                    http_status=status,
+                    code=code,
+                    stamp=stamp,
+                    client_order_id=req.client_order_id,
+                    order_id=po.order_id if po is not None else None,
+                    market_id=req.market_id,
+                    token_id=token_seen or req.token_id,
+                    outcome=req.outcome,
+                    side=req.side,
+                    size_usdc=req.size_usdc,
+                    limit_price=req.limit_price,
+                    post_only=maker,
+                    fill_or_kill=taker,
+                    request={
+                        "action_deadline_at_ms": req.action_deadline_at_ms,
+                        "starting_balance_usdc": req.starting_balance_usdc,
+                        "attributes": req.attributes,
+                    },
+                    receipt=_receipt(po, boot_id=venue.boot_id if app.state.feed_mode == "catalog" else BOOT_ID) if po is not None else None,
+                )
+
+            try:
+                account = account_of(venue, req.account_id, req.starting_balance_usdc)
+                condition = _condition_of(req)
+                market = await venue.market(condition, deadline)
+                iid, token = _leg(req, market, condition, mode)
+                token_seen = token
+                if app.state.feed_mode == "catalog":
+                    if not all(venue.feed.book_ready(i) for i in market.iids):
+                        raise VenueError(422, "paper_book_unavailable", "book_not_ready")
+                    market.last_used_ns = venue.feed.now_ns()
+                    venue.subscribed.add(market.condition_id)
+                elif not await venue.wait_ready(market, deadline):
+                    raise VenueError(422, "paper_book_unavailable", "book_not_ready")
+                # Synchronous from here: no later event can interleave
+                # (COMMANDS_AT_RECEIPT), and expired work never starts.
+                deadline.remaining()
+                venue.prepare(account, market)
+                stamp = rec.stamp()  # ordered before the fills this command causes
+                po = account.place(
+                    instrument=venue.feed.instrument(iid),
+                    side=req.side,
+                    size_usdc=req.size_usdc,
+                    limit_price=req.limit_price,
+                    post_only=maker,
+                    client_order_id=req.client_order_id,
+                    market_id=req.market_id,
+                    token_id=token,
+                    outcome=req.outcome,
+                    now_iso=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    fill_or_kill=taker,
+                )
+                if taker and po.cogni_status != "filled":
+                    # NautilusTrader killed the FOK: the levels at or under the cap
+                    # could not fill the whole quantity. A FOK never rests.
+                    if po.filled_shares > 0 or po.is_open:
+                        raise VenueError(502, "paper_taker_fill_incoherent", po.status.name)
+                    raise VenueError(409, ERROR_FOK_NO_MATCH, po.status.name)
+            except TimeoutError:
+                record("expired", 504, ERROR_ACTION_EXPIRED)
+                raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
+            except VenueError as exc:
+                detail = exc.detail
+                if maker and exc.status == 422:
+                    detail = ERROR_MAKER_REFUSED
+                elif taker and exc.status == 422:
+                    detail = _taker_refusal(exc)
+                record("refused", exc.status, f"{detail}:{exc.reason}" if exc.reason else str(detail))
+                log.info(
+                    "place_order refused",
+                    extra={
+                        "event": EVENT_PLACE_ERROR,
+                        "errorCode": detail,
+                        "reason": exc.reason,
+                        "client_order_id": req.client_order_id,
+                        "mode": mode,
+                    },
+                )
+                raise HTTPException(status_code=exc.status, detail=detail)
             log.info(
-                "place_order refused",
+                "order placed",
                 extra={
-                    "event": EVENT_PLACE_ERROR,
-                    "errorCode": detail,
-                    "reason": exc.reason,
+                    "event": EVENT_PLACE_COMPLETE,
+                    "order_id": po.order_id,
                     "client_order_id": req.client_order_id,
+                    "status": po.cogni_status,
+                    "side": req.side,
+                    "size_usdc": req.size_usdc,
+                    "limit_price": req.limit_price,
+                    "token_id": token,
                     "mode": mode,
+                    "fill_price": po.avg_px,
+                    "fees_usdc": po.fees_paid,
                 },
             )
-            raise HTTPException(status_code=exc.status, detail=detail)
-        log.info(
-            "order placed",
-            extra={
-                "event": EVENT_PLACE_COMPLETE,
-                "order_id": po.order_id,
-                "client_order_id": req.client_order_id,
-                "status": po.cogni_status,
-                "side": req.side,
-                "size_usdc": req.size_usdc,
-                "limit_price": req.limit_price,
-                "token_id": token,
-                "mode": mode,
-                "fill_price": po.avg_px,
-                "fees_usdc": po.fees_paid,
-            },
-        )
-        record("accepted", 200, po=po)
-        return _receipt(po)
+            record("accepted", 200, po=po)
+            return _receipt(po, boot_id=venue.boot_id if app.state.feed_mode == "catalog" else BOOT_ID)
 
     @app.post("/place-order")
     async def place_order(req: PlaceOrderRequest) -> dict[str, Any]:
@@ -653,71 +852,73 @@ def create_app(
         starting_balance_usdc: float,
         action_deadline_at_ms: Optional[int] = None,
     ) -> Response:
-        venue = venue_of()
-        account = account_of(venue, account_id, starting_balance_usdc)
-        rec = venue.recorder
-        received_ns = venue.feed.now_ns()
-        stamp: Optional[tuple[int, int]] = None
-        po = account.orders.get(order_id)
+        async with _replay_guard():
+            venue = venue_of()
+            account = account_of(venue, account_id, starting_balance_usdc)
+            rec = venue.recorder
+            received_ns = venue.feed.now_ns()
+            stamp: Optional[tuple[int, int]] = None
+            po = account.orders.get(order_id)
 
-        def record(result: str, status: int, code: Optional[str] = None) -> None:
-            if not rec.enabled:
-                return
-            rec.command(
-                command="cancel",
-                account_hash=account.key,
-                received_ns=received_ns,
-                result=result,
-                http_status=status,
-                code=code,
-                stamp=stamp,
-                client_order_id=po.client_order_id if po is not None else "",
-                order_id=order_id,
-                market_id=po.market_id if po is not None else "",
-                token_id=po.token_id if po is not None else None,
-                outcome=po.outcome if po is not None else "",
-                side=po.side if po is not None else "",
-                request={"action_deadline_at_ms": action_deadline_at_ms},
+            def record(result: str, status: int, code: Optional[str] = None) -> None:
+                if not rec.enabled:
+                    return
+                rec.command(
+                    command="cancel",
+                    account_hash=account.key,
+                    received_ns=received_ns,
+                    result=result,
+                    http_status=status,
+                    code=code,
+                    stamp=stamp,
+                    client_order_id=po.client_order_id if po is not None else "",
+                    order_id=order_id,
+                    market_id=po.market_id if po is not None else "",
+                    token_id=po.token_id if po is not None else None,
+                    outcome=po.outcome if po is not None else "",
+                    side=po.side if po is not None else "",
+                    request={"action_deadline_at_ms": action_deadline_at_ms},
+                )
+
+            if po is None:
+                exc = _missing_order(order_id, account, current_boot=_active_boot_id())
+                record("refused", exc.status_code, ERROR_SIMULATOR_STATE_LOST if exc.status_code == 410 else ERROR_NOT_FOUND)
+                raise exc
+            try:
+                await settled(venue, action_deadline_at_ms)
+            except HTTPException as exc:
+                record("expired", exc.status_code, ERROR_ACTION_EXPIRED)
+                raise
+            if action_deadline_at_ms is not None and time.time() * 1000 >= action_deadline_at_ms:
+                record("expired", 504, ERROR_ACTION_EXPIRED)
+                raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
+            stamp = rec.stamp()
+            canceled = account.cancel(po)
+            if account.faulted is not None:
+                record("refused", 503, "paper_account_faulted")
+                raise HTTPException(status_code=503, detail="paper_account_faulted")
+            if not canceled:
+                record("not_open", 404, ERROR_NOT_FOUND)
+                raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+            record("canceled", 204)
+            log.info(
+                "order cancelled",
+                extra={"event": EVENT_CANCEL_COMPLETE, "order_id": order_id, "client_order_id": po.client_order_id},
             )
-
-        if po is None:
-            exc = _missing_order(order_id, account)
-            record("refused", exc.status_code, ERROR_SIMULATOR_STATE_LOST if exc.status_code == 410 else ERROR_NOT_FOUND)
-            raise exc
-        try:
-            await settled(venue, action_deadline_at_ms)
-        except HTTPException as exc:
-            record("expired", exc.status_code, ERROR_ACTION_EXPIRED)
-            raise
-        if action_deadline_at_ms is not None and time.time() * 1000 >= action_deadline_at_ms:
-            record("expired", 504, ERROR_ACTION_EXPIRED)
-            raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
-        stamp = rec.stamp()
-        canceled = account.cancel(po)
-        if account.faulted is not None:
-            record("refused", 503, "paper_account_faulted")
-            raise HTTPException(status_code=503, detail="paper_account_faulted")
-        if not canceled:
-            record("not_open", 404, ERROR_NOT_FOUND)
-            raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
-        record("canceled", 204)
-        log.info(
-            "order cancelled",
-            extra={"event": EVENT_CANCEL_COMPLETE, "order_id": order_id, "client_order_id": po.client_order_id},
-        )
-        return Response(status_code=204)
+            return Response(status_code=204)
 
     @app.get("/orders")
     async def list_open_orders(
         account_id: str, starting_balance_usdc: float, action_deadline_at_ms: Optional[int] = None
     ) -> list[dict[str, Any]]:
-        venue = venue_of()
-        account = account_of(venue, account_id, starting_balance_usdc)
-        await settled(venue, action_deadline_at_ms)
-        open_orders = account.open_orders()
-        if any(po.gap_unknown for po in open_orders):
-            raise HTTPException(status_code=503, detail=ERROR_FEED_GAP_UNKNOWN)
-        return [_receipt(po) for po in open_orders]
+        async with _replay_guard():
+            venue = venue_of()
+            account = account_of(venue, account_id, starting_balance_usdc)
+            await settled(venue, action_deadline_at_ms)
+            open_orders = account.open_orders()
+            if any(po.gap_unknown for po in open_orders):
+                raise HTTPException(status_code=503, detail=ERROR_FEED_GAP_UNKNOWN)
+            return [_receipt(po, boot_id=_active_boot_id()) for po in open_orders]
 
     @app.get("/orders/{order_id}")
     async def get_order(
@@ -726,15 +927,16 @@ def create_app(
         starting_balance_usdc: float,
         action_deadline_at_ms: Optional[int] = None,
     ) -> dict[str, Any]:
-        venue = venue_of()
-        account = account_of(venue, account_id, starting_balance_usdc)
-        po = account.orders.get(order_id)
-        if po is None:
-            raise _missing_order(order_id, account)
-        await settled(venue, action_deadline_at_ms)
-        if po.gap_unknown:
-            raise HTTPException(status_code=503, detail=ERROR_FEED_GAP_UNKNOWN)
-        return _receipt(po)
+        async with _replay_guard():
+            venue = venue_of()
+            account = account_of(venue, account_id, starting_balance_usdc)
+            po = account.orders.get(order_id)
+            if po is None:
+                raise _missing_order(order_id, account, current_boot=_active_boot_id())
+            await settled(venue, action_deadline_at_ms)
+            if po.gap_unknown:
+                raise HTTPException(status_code=503, detail=ERROR_FEED_GAP_UNKNOWN)
+            return _receipt(po, boot_id=_active_boot_id())
 
     def known_account(account_id: str) -> AccountEngine:
         try:
