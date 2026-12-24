@@ -33,6 +33,10 @@ import {
 	pairingLine,
 } from "../../../../scripts/quant/planner-replay-lib";
 import {
+	RN1_V2_REFERENCE_CONFIG,
+	resolveReplayConfig,
+} from "../../../../scripts/quant/replay-config";
+import {
 	type MarketMakerConfig,
 	type MarketMakerInput,
 	type MarketMakerPlan,
@@ -882,5 +886,51 @@ describe("catalog replay CLI", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("resolveReplayConfig (task.1791071299)", () => {
+	it("resolves RN1_V2 baseline and overrides cleanly without purged v1 keys", () => {
+		const base = resolveReplayConfig("RN1_V2");
+		expect(base.config).toEqual(RN1_V2_REFERENCE_CONFIG);
+		expect(base.config.engineVersion).toBe("v2");
+		expect(base.config.hedgeCapBasis).toBe("unmatched");
+		expect(base.hash).toMatch(/^sha256:[0-9a-f]{64}$/);
+		expect(
+			(base.config as unknown as Record<string, unknown>).velocityPauseCents,
+		).toBeUndefined();
+
+		const tuned = resolveReplayConfig(
+			"RN1_V2,pairSum=0.99,maxHedgePairSum=0.99,minHalfSpreadCents=2",
+		);
+		expect(tuned.config.pairSum).toBe(0.99);
+		expect(tuned.config.maxHedgePairSum).toBe(0.99);
+		expect(tuned.config.minHalfSpreadCents).toBe(2);
+		expect(tuned.hash).not.toBe(base.hash);
+	});
+
+	it("rejects purged v1 keys on RN1_V2 and preserves v1 preset V2 without collision", () => {
+		expect(() => resolveReplayConfig("RN1_V2,velocityPauseCents=2")).toThrow();
+		expect(() => resolveReplayConfig("UNKNOWN_PRESET_ID")).toThrow(
+			/no preset "UNKNOWN_PRESET_ID"/,
+		);
+		const legacyV2 = resolveReplayConfig("V2");
+		expect(legacyV2.config.engineVersion).toBe("v1");
+		expect(legacyV2.config.velocityPauseCents).toBe(2);
+	});
+
+	it("gates catalog-replay printArm and planner-replay printRun hedge-cap output on config.hedgeCapBasis", () => {
+		const catalogSrc = readFileSync(
+			join(__dirname, "../../../../scripts/quant/catalog-replay.ts"),
+			"utf8",
+		);
+		expect(catalogSrc).toContain("config.hedgeCapBasis !== undefined");
+		expect(catalogSrc).toContain("resolveReplayConfig(spec)");
+		const plannerSrc = readFileSync(
+			join(__dirname, "../../../../scripts/quant/planner-replay.ts"),
+			"utf8",
+		);
+		expect(plannerSrc).toContain("config.hedgeCapBasis !== undefined");
+		expect(plannerSrc).toContain("resolveReplayConfig(spec)");
 	});
 });
