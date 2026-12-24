@@ -37,6 +37,7 @@
 import type { LoggerPort } from "@cogni/poly-market-provider";
 
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 
 import { timedLedgerOp } from "./ledger-timing";
 import type { DecisionBatchRow } from "./order-ledger.types";
@@ -154,6 +155,7 @@ export function createDecisionBatchWriter(
 									billing_account_id: billingAccountId,
 									rows: rows.length,
 									errorCode: errorCode(error),
+									...safeErrorDimensions(error),
 								},
 								"decision batch flush failed; the sessions with rows in it fail safe",
 							);
