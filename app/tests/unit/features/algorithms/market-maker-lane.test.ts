@@ -3435,7 +3435,7 @@ describe("market-maker slate (task.1791071066)", () => {
 			]);
 		});
 
-		it("emits stop_reason on session_stopped entry_revoked (and unknown when omitted) (bug.5294)", async () => {
+		it("emits stop_reason on session_stopped entry_revoked (and unknown when absent, null, or empty) (bug.5294)", async () => {
 			const runWith = async (stopReason?: string | null) => {
 				const fresh = { value: true };
 				const h = slateLane({
@@ -3459,6 +3459,12 @@ describe("market-maker slate (task.1791071066)", () => {
 				["spent", "session_stopped", "paper_feed_gap_unknown"],
 			]);
 			expect(await runWith(undefined)).toEqual([
+				["spent", "session_stopped", "unknown"],
+			]);
+			expect(await runWith(null)).toEqual([
+				["spent", "session_stopped", "unknown"],
+			]);
+			expect(await runWith("")).toEqual([
 				["spent", "session_stopped", "unknown"],
 			]);
 		});

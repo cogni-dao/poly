@@ -184,6 +184,8 @@ export interface MarketMakerSessionHandle {
 	holdings?(): MarketMakerSessionHoldings;
 	/** bug.5291: the first batch placed nothing. Absent = unknown: never abandon. */
 	firstBatchPending?(): boolean;
+	/** bug.5294: why the session stopped, or null while live. Absent = unknown. */
+	stopReason?(): string | null;
 	stop(mode?: "handover"): Promise<void>;
 }
 
@@ -3289,7 +3291,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 								conditionId,
 								"spent",
 								"session_stopped",
-								session.job.stopReason?.() ?? "unknown",
+								session.job.stopReason?.() || "unknown",
 							);
 					} finally {
 						waitedPastWindow.delete(conditionId);

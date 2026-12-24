@@ -3779,7 +3779,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				stopReason ??= "initial_batch_unsent";
 				cancelInterval(resyncTimer);
 				pending = null;
-				setState("stopped", { reason: "initial_batch_unsent" });
+				setState("stopped", { reason: stopReason });
 				return;
 			}
 		}
