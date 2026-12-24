@@ -232,6 +232,7 @@ export function startMarketMakerQuoteJob(
 			inventory: runtime.inventory(),
 		}),
 		firstBatchPending: () => session.firstBatchPending(),
+		stopReason: () => session.stopReason?.() ?? null,
 		stop(mode) {
 			stopping ??= (async () => {
 				unsubscribe();

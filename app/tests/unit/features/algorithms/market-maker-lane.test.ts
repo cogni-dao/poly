@@ -1163,6 +1163,7 @@ describe("market-maker slate (task.1791071066)", () => {
 		startedAgoMs?: number | ((index: number) => number);
 		/** Period of a game in play (default 1H). */
 		livePeriod?: string;
+		omitStopReason?: boolean;
 		market?:
 			| typeof LANE.market
 			| { kind: "live_soccer_then_nba" }
@@ -1201,6 +1202,8 @@ describe("market-maker slate (task.1791071066)", () => {
 			bookAt: new Map<string, number>(),
 			metadataAt: new Map<string, number>(),
 			jobStopped: false,
+			/** bug.5294: optional stopReason returned by fake job handle. */
+			stopReason: undefined as string | null | undefined,
 			gameGapLimitMs: 20_000,
 			captureNull: false,
 			/** bug.5292: the CLOB metadata flag, and a metadata read that fails. */
@@ -1430,6 +1433,9 @@ describe("market-maker slate (task.1791071066)", () => {
 				return {
 					state: () => (scenario.jobStopped ? "stopped" : "resting"),
 					firstBatchPending: () => scenario.firstBatchPending,
+					...(opts.omitStopReason
+						? {}
+						: { stopReason: () => scenario.stopReason ?? null }),
 					...(readHoldings
 						? { holdings: () => readHoldings(assignment.conditionId) }
 						: {}),
@@ -3427,6 +3433,44 @@ describe("market-maker slate (task.1791071066)", () => {
 			// The window ended without a stale read: a structural stop, as today.
 			expect(await outcome(false, true)).toEqual([
 				["spent", "session_stopped"],
+			]);
+		});
+
+		it("emits stop_reason on session_stopped entry_revoked (and unknown when absent, null, or empty) (bug.5294)", async () => {
+			const runWith = async (
+				stopReason?: string | null,
+				omitStopReason = false,
+			) => {
+				const fresh = { value: true };
+				const h = slateLane({
+					maxMarkets: 1,
+					live: games.slice(0, 1),
+					firstEntryWindowMs: 5_000,
+					journal: journalOpts(fresh),
+					...(omitStopReason ? { omitStopReason } : {}),
+				});
+				await h.begin();
+				h.scenario.jobStopped = true;
+				h.scenario.firstBatchPending = false;
+				h.scenario.stopReason = stopReason;
+				await h.run();
+				const revoked = h
+					.phase("entry_revoked")
+					.map((l) => [l.revoke_phase, l.reason, l.stop_reason]);
+				await h.lane.stop();
+				return revoked;
+			};
+			expect(await runWith("paper_feed_gap_unknown")).toEqual([
+				["spent", "session_stopped", "paper_feed_gap_unknown"],
+			]);
+			expect(await runWith(undefined, true)).toEqual([
+				["spent", "session_stopped", "unknown"],
+			]);
+			expect(await runWith(null)).toEqual([
+				["spent", "session_stopped", "unknown"],
+			]);
+			expect(await runWith("")).toEqual([
+				["spent", "session_stopped", "unknown"],
 			]);
 		});
 
