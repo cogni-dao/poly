@@ -5,15 +5,19 @@
 /**
  * Read-only daily RN1-vs-Poly overlapping-game L2 micro-reconstruction CLI (task.1791071258).
  *
- * Pulls Poly `maker-ledger-snapshot` + `maker-order-lifecycle` via documented node APIs,
- * pulls RN1 Data API `/v2/activity` throttled (<= 60 req/min, NEVER `/v2/trades`),
- * matches Gamma `/markets?closed=true` sequentially, aligns overlapping closed games onto
- * `t - gameStartTime` (+ optional local R2 JSONL L2 frames via `--tape-dir`), buckets
- * events into `rn1-research-specialist` `M_RN1` categories including `unexplained_absence`
- * around >= 3-5c jumps, and emits side-by-side Markdown or JSON with pairing / med_pc / ROI
- * delta tables.
+ * - Pulls Poly `maker-ledger-snapshot` + cursor-paged `maker-order-lifecycle` via documented
+ *   node APIs (zero DB bypasses, zero writes).
+ * - Pulls RN1 Data API `/v2/activity` throttled (<= 60 req/min, strictly NEVER `/v2/trades`).
+ * - Matches Gamma `/markets?closed=true` sequentially (never parallel, avoids 429).
+ * - Aligns overlapping closed games onto `t - gameStartTime` (+ optional local
+ *   `capture-game.mjs` / `planner-replay-tape` JSONL L2 captures via `--tape-dir`; note raw R2
+ *   `ParquetDataCatalog` directories are not parsed directly here).
+ * - Classifies fills and jump silences into `rn1-research-specialist` `M_RN1` buckets while
+ *   keeping missing-L2, tape-gap, and end-of-window-censored events explicit (never mislabeled
+ *   as `unexplained_passive` or `unexplained_absence`).
+ * - Emits Markdown or JSON with side-by-side timeline and pairing / `med_pc` / ROI deltas.
  *
- * Strictly read-only: zero prod, maker, config, or DB writes; never logs API keys or secrets.
+ * Never logs API keys or `POLY_TAPE_S3_*` secret values.
  */
 
 // biome-ignore-all lint/suspicious/noConsole: CLI script
@@ -35,6 +39,7 @@ import {
 	parseDurationMs,
 	parseTsMs,
 } from "./maker-quant-health-read";
+import { parseCaptureLine, type ReplayEvent } from "./planner-replay-lib";
 
 export const MAKER_ALGORITHM_ID = "poly.market-maker.two-sided";
 export const PROD_BILLING_ACCOUNT_ID = "2aa53f4c-65bd-40af-8b53-b41722e39d4f";
@@ -148,40 +153,9 @@ export interface GammaClosedMarket {
 	readonly eventSlug: string | null;
 	readonly title: string | null;
 	readonly clobTokenIds: readonly string[];
-	readonly outcomePrices: readonly number[];
+	readonly outcomePrices: ReadonlyArray<number | null>;
 	readonly payoutByToken: Readonly<Record<string, number | null>>;
 }
-
-export interface L2Level {
-	readonly price: number;
-	readonly size: number;
-}
-
-export type L2Event =
-	| {
-			readonly t: number;
-			readonly kind: "book";
-			readonly tokenId: string;
-			readonly bids: readonly L2Level[];
-			readonly asks: readonly L2Level[];
-	  }
-	| {
-			readonly t: number;
-			readonly kind: "change";
-			readonly tokenId: string;
-			readonly side: "BUY" | "SELL";
-			readonly price: number;
-			readonly size: number;
-	  }
-	| {
-			readonly t: number;
-			readonly kind: "trade";
-			readonly tokenId: string;
-			readonly price: number;
-			readonly size: number;
-			readonly side: "BUY" | "SELL";
-	  }
-	| { readonly t: number; readonly kind: "gap"; readonly toMs: number };
 
 export interface L2BookPoint {
 	readonly timestampMs: number;
@@ -195,7 +169,7 @@ export interface L2BookPoint {
 export interface L2ConditionTape {
 	readonly conditionId: string;
 	readonly tokenIds: readonly string[];
-	readonly events: readonly L2Event[];
+	readonly events: readonly ReplayEvent[];
 }
 
 export interface SourceStatus {
@@ -228,12 +202,13 @@ export interface PriceJumpEvent {
 	readonly jumpCents: number;
 	readonly source: "l2_trade" | "fill_print";
 	readonly tapeGap: boolean;
+	readonly censored: boolean;
 	readonly rn1PriorActive: boolean;
 	readonly rn1PostFillCount: number;
 	readonly rn1UnexplainedAbsence: boolean;
-	readonly polyPriorActive: boolean;
-	readonly polyPostEventCount: number;
-	readonly polyUnexplainedAbsence: boolean;
+	readonly polyPriorActive: boolean | null;
+	readonly polyPostEventCount: number | null;
+	readonly polyUnexplainedAbsence: boolean | null;
 	readonly polyWaitingReason: string | null;
 }
 
@@ -277,7 +252,10 @@ export interface GameComparison {
 	readonly deltaPairCost: number | null;
 	readonly deltaRoiPct: number | null;
 	readonly rn1Buckets: BucketCounts;
-	readonly polyUnexplainedAbsenceCount: number;
+	readonly rn1NoL2Fills: number;
+	readonly rn1TapeGapFills: number;
+	readonly censoredJumps: number;
+	readonly polyUnexplainedAbsenceCount: number | null;
 	readonly jumps: readonly PriceJumpEvent[];
 	readonly timeline: readonly TimelineEntry[];
 }
@@ -338,7 +316,10 @@ export interface Rn1VsPolyReport {
 		readonly deltaRoiPct: number | null;
 	};
 	readonly rn1Buckets: BucketCounts;
-	readonly polyUnexplainedAbsenceTotal: number;
+	readonly rn1NoL2Fills: number;
+	readonly rn1TapeGapFills: number;
+	readonly censoredJumps: number;
+	readonly polyUnexplainedAbsenceTotal: number | null;
 	readonly totalJumps: number;
 	readonly games: readonly GameComparison[];
 }
@@ -372,17 +353,17 @@ function roundTo(value: number, dp: number): number {
 	return Math.round(value * factor) / factor;
 }
 
+const escapeCell = (raw: string): string =>
+	raw.replaceAll("|", "\\|").replace(/[\r\n]+/g, " ");
+
 export function median(values: readonly number[]): number | null {
 	if (values.length === 0) return null;
 	const sorted = [...values].sort((a, b) => a - b);
 	const mid = Math.floor(sorted.length / 2);
-	if (sorted.length % 2 === 1) {
-		return sorted[mid] ?? null;
-	}
+	if (sorted.length % 2 === 1) return sorted[mid] ?? null;
 	const lo = sorted[mid - 1];
 	const hi = sorted[mid];
-	if (lo === undefined || hi === undefined) return null;
-	return (lo + hi) / 2;
+	return lo === undefined || hi === undefined ? null : (lo + hi) / 2;
 }
 
 export function emptyBuckets(): BucketCounts {
@@ -413,9 +394,9 @@ export function defaultNodeUrlForEnv(env: DeployEnv): string {
 
 function parseInstantOrDuration(raw: string, nowMs: number): number {
 	const trimmed = raw.trim();
-	const parsedIso = Date.parse(trimmed);
-	if (trimmed.includes("T") && Number.isFinite(parsedIso)) {
-		return parsedIso;
+	if (/^\d{4}-\d{2}-\d{2}(?:[T\s].*)?$/.test(trimmed)) {
+		const parsedIso = Date.parse(trimmed);
+		if (Number.isFinite(parsedIso)) return parsedIso;
 	}
 	return nowMs - parseDurationMs(trimmed);
 }
@@ -447,21 +428,21 @@ export function parseCliArgs(
 			console.log(
 				[
 					"Usage: tsx scripts/quant/rn1-vs-poly-game.ts [options]",
-					"  --since <24h|ISO>          Window start (default: 24h; max 7d for order lifecycle)",
-					"  --until <ISO>              Window end (default: now)",
-					"  --boot-id <id>             Optional tape bootId metadata/filter",
+					"  --since <24h|ISO>                       Window start (default: 24h; max 7d for order lifecycle)",
+					"  --until <ISO>                           Window end (default: now)",
+					"  --boot-id <id>                          Optional metadata label only (does not filter API reads)",
 					"  --env <production|candidate-a|preview>  Target environment (default: production)",
-					"  --node-url <url>           Override node URL",
-					"  --account <uuid>           Billing account UUID (default prod flagship)",
-					"  --mode <live|paper>        Ledger snapshot mode (lifecycle is live-only)",
-					"  --rn1-wallet <0x...>       Target RN1 wallet (default canonical RN1)",
-					"  --tape-dir <dir>           Optional local dir of R2 JSONL L2 captures",
-					"  --out <path>               Write output to file instead of stdout",
-					"  --format <markdown|json>   Output format (default: markdown)",
-					"  --jump-cents <n>           Jump threshold in cents (default: 3)",
-					"  --absence-window-ms <ms>   Post-jump silence window (default: 30000)",
-					"  --rn1-rpm <1..60>          Data API /v2/activity rate cap (hard max: 60)",
-					"  --gamma-delay-ms <ms>      Sequential delay between Gamma batches (default: 250)",
+					"  --node-url <url>                        Override node URL",
+					"  --account <uuid>                        Billing account UUID (default prod flagship)",
+					"  --mode <live|paper>                     Ledger snapshot mode (lifecycle is live-only)",
+					"  --rn1-wallet <0x...>                    Target RN1 wallet (default canonical RN1)",
+					"  --tape-dir <dir>                        Optional local dir of capture-game.mjs JSONL files (not raw R2 Parquet)",
+					"  --out <path>                            Write output to file instead of stdout",
+					"  --format <markdown|json>                Output format (default: markdown)",
+					"  --jump-cents <n>                        Jump threshold in cents (default: 3)",
+					"  --absence-window-ms <ms>                Post-jump silence window (default: 30000)",
+					"  --rn1-rpm <1..60>                       Data API /v2/activity rate cap (hard max: 60)",
+					"  --gamma-delay-ms <ms>                   Sequential delay between Gamma batches (default: 250)",
 				].join("\n"),
 			);
 			process.exit(0);
@@ -496,7 +477,7 @@ export function parseCliArgs(
 			untilRaw = next;
 			i += 1;
 		} else if (arg === "--boot-id" && next) {
-			if (!/^[A-Za-z0-9._-]+$/.test(next)) {
+			if (next === "." || next === ".." || !/^[A-Za-z0-9._-]+$/.test(next)) {
 				throw new Error(`Invalid --boot-id "${next}"`);
 			}
 			bootId = next;
@@ -563,11 +544,19 @@ export function parseCliArgs(
 
 	const billingAccountId =
 		accountOverride ??
-		getEnvOrFallback(fallbackEnv, "POLY_BILLING_ACCOUNT_ID") ??
-		(env === "production" ? PROD_BILLING_ACCOUNT_ID : "");
+		(env === "production"
+			? (getEnvOrFallback(fallbackEnv, "COGNI_PROD_BILLING_ACCOUNT_ID") ??
+				PROD_BILLING_ACCOUNT_ID)
+			: getEnvOrFallback(
+					fallbackEnv,
+					env === "candidate-a"
+						? "COGNI_CANDIDATE_BILLING_ACCOUNT_ID"
+						: "COGNI_PREVIEW_BILLING_ACCOUNT_ID",
+				)) ??
+		"";
 	if (!billingAccountId) {
 		throw new Error(
-			`--account <uuid> (or POLY_BILLING_ACCOUNT_ID) is required for --env ${env}`,
+			`--account <uuid> is required for --env ${env} (no env billing account set)`,
 		);
 	}
 
@@ -685,15 +674,17 @@ export function parseLifecycleOrderRow(
 	};
 }
 
-export function parseRn1ActivityRow(raw: unknown): Rn1Fill | null {
+export function parseRn1ActivityRow(
+	raw: unknown,
+	pageOccurrence = 0,
+): Rn1Fill | null {
 	const rec = asRecord(raw);
 	if (!rec) return null;
 	if (rec.type && rec.type !== "TRADE") return null;
 	const ts = parseTsMs(rec.timestamp);
 	const rawCid =
 		asNonEmptyString(rec.condition_id) ?? asNonEmptyString(rec.conditionId);
-	const tokenId =
-		asNonEmptyString(rec.token_id) ?? asNonEmptyString(rec.asset);
+	const tokenId = asNonEmptyString(rec.token_id) ?? asNonEmptyString(rec.asset);
 	const rawSide = asNonEmptyString(rec.side)?.toUpperCase();
 	const shares = Number(rec.size ?? Number.NaN);
 	const price = Number(rec.price ?? Number.NaN);
@@ -721,6 +712,7 @@ export function parseRn1ActivityRow(raw: unknown): Rn1Fill | null {
 		String(ts),
 		String(shares),
 		String(price),
+		String(pageOccurrence),
 	].join("|");
 	return {
 		dedupeKey,
@@ -738,16 +730,12 @@ export function parseRn1ActivityRow(raw: unknown): Rn1Fill | null {
 	};
 }
 
-function parseJsonStringArray(raw: unknown): string[] {
-	if (Array.isArray(raw)) {
-		return raw.filter((x): x is string => typeof x === "string");
-	}
+function parseJsonArrayRaw(raw: unknown): unknown[] {
+	if (Array.isArray(raw)) return raw;
 	if (typeof raw === "string") {
 		try {
 			const parsed: unknown = JSON.parse(raw);
-			if (Array.isArray(parsed)) {
-				return parsed.filter((x): x is string => typeof x === "string");
-			}
+			return Array.isArray(parsed) ? parsed : [];
 		} catch {
 			return [];
 		}
@@ -755,22 +743,36 @@ function parseJsonStringArray(raw: unknown): string[] {
 	return [];
 }
 
+function parseOutcomePrice(raw: unknown): number | null {
+	if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+	if (typeof raw === "string") {
+		const trimmed = raw.trim();
+		if (!trimmed) return null;
+		const n = Number(trimmed);
+		return Number.isFinite(n) ? n : null;
+	}
+	return null;
+}
+
 export function parseGammaClosedRow(raw: unknown): GammaClosedMarket | null {
 	const rec = asRecord(raw);
-	if (!rec || rec.closed !== true) return null;
+	if (rec?.closed !== true) return null;
 	const rawCid = asNonEmptyString(rec.conditionId);
 	if (!rawCid) return null;
 	const conditionId = normalizeConditionKey(rawCid);
-	const clobTokenIds = parseJsonStringArray(rec.clobTokenIds);
-	const outcomePrices = parseJsonStringArray(rec.outcomePrices)
-		.map((s) => Number(s))
-		.filter((n) => Number.isFinite(n));
+	const clobTokenIds = parseJsonArrayRaw(rec.clobTokenIds).filter(
+		(x): x is string => typeof x === "string" && x.length > 0,
+	);
+	// Preserve indices verbatim — never `.filter()` before matching to `clobTokenIds[i]`.
+	const outcomePrices = parseJsonArrayRaw(rec.outcomePrices).map(
+		parseOutcomePrice,
+	);
 	const payoutByToken: Record<string, number | null> = {};
 	for (let i = 0; i < clobTokenIds.length; i += 1) {
 		const tokenId = clobTokenIds[i];
 		const px = outcomePrices[i];
 		if (!tokenId) continue;
-		if (px === undefined || !Number.isFinite(px)) {
+		if (px === null || px === undefined) {
 			payoutByToken[tokenId] = null;
 		} else if (px >= 0.99) {
 			payoutByToken[tokenId] = 1;
@@ -819,11 +821,7 @@ export async function fetchMakerLedgerSnapshot(deps: {
 }> {
 	if (!deps.nodeKey) {
 		return {
-			status: {
-				status: "unavailable",
-				reason: "missing_node_key",
-				count: 0,
-			},
+			status: { status: "unavailable", reason: "missing_node_key", count: 0 },
 			legs: [],
 			conditionStats: [],
 		};
@@ -893,21 +891,13 @@ export async function fetchMakerOrderLifecycle(deps: {
 	}
 	if (!deps.nodeKey) {
 		return {
-			status: {
-				status: "unavailable",
-				reason: "missing_node_key",
-				count: 0,
-			},
+			status: { status: "unavailable", reason: "missing_node_key", count: 0 },
 			orders: [],
 		};
 	}
 	if (deps.untilMs - deps.sinceMs > MAX_LIFECYCLE_WINDOW_MS) {
 		return {
-			status: {
-				status: "unavailable",
-				reason: "window_exceeds_7d",
-				count: 0,
-			},
+			status: { status: "unavailable", reason: "window_exceeds_7d", count: 0 },
 			orders: [],
 		};
 	}
@@ -955,12 +945,7 @@ export async function fetchMakerOrderLifecycle(deps: {
 		const nextCursor = asNonEmptyString(res.data.next_cursor);
 		if (res.data.complete === true || !nextCursor) {
 			return {
-				status: {
-					status: "ok",
-					reason: null,
-					count: byOrderId.size,
-					pages,
-				},
+				status: { status: "ok", reason: null, count: byOrderId.size, pages },
 				orders: [...byOrderId.values()],
 			};
 		}
@@ -995,10 +980,10 @@ export async function fetchRn1Activity(deps: {
 	const fetchFn = deps.fetchFn ?? fetchJsonWithTimeout;
 	const sleepFn = deps.sleepFn ?? defaultSleep;
 	const nowFn = deps.nowFn ?? Date.now;
-	const cappedRpm = Math.min(
-		MAX_RN1_RPM,
-		Math.max(1, Math.floor(deps.maxRpm ?? DEFAULT_RN1_RPM)),
-	);
+	const rawRpm = deps.maxRpm ?? DEFAULT_RN1_RPM;
+	const cappedRpm = Number.isFinite(rawRpm)
+		? Math.min(MAX_RN1_RPM, Math.max(1, Math.floor(rawRpm)))
+		: DEFAULT_RN1_RPM;
 	const minIntervalMs = Math.ceil(60_000 / cappedRpm);
 	const maxPages = deps.maxPages ?? ACTIVITY_MAX_PAGES;
 	const baseUrl = deps.baseUrl ?? DATA_API_BASE;
@@ -1044,6 +1029,8 @@ export async function fetchRn1Activity(deps: {
 			};
 		}
 
+		// Preserve distinct identical fills within one page while deduping across cursor overlaps.
+		const pageCounts = new Map<string, number>();
 		let stopPaging = false;
 		for (const item of asArray(res.data.data)) {
 			const rec = asRecord(item);
@@ -1052,20 +1039,24 @@ export async function fetchRn1Activity(deps: {
 				stopPaging = true;
 				continue;
 			}
-			if (ts !== null && ts > deps.untilMs) continue;
-			const parsed = parseRn1ActivityRow(item);
-			if (parsed) deduped.set(parsed.dedupeKey, parsed);
+			if (ts !== null && ts >= deps.untilMs) continue;
+			const probe = parseRn1ActivityRow(item, 0);
+			if (!probe) continue;
+			const baseKey = probe.dedupeKey.slice(
+				0,
+				probe.dedupeKey.lastIndexOf("|"),
+			);
+			const occ = pageCounts.get(baseKey) ?? 0;
+			pageCounts.set(baseKey, occ + 1);
+			const parsed =
+				occ === 0 ? probe : { ...probe, dedupeKey: `${baseKey}|${occ}` };
+			deduped.set(parsed.dedupeKey, parsed);
 		}
 		const pagination = asRecord(res.data.pagination);
 		const nextCursor = asNonEmptyString(pagination?.next_cursor);
 		if (stopPaging || pagination?.has_more !== true || !nextCursor) {
 			return {
-				status: {
-					status: "ok",
-					reason: null,
-					count: deduped.size,
-					pages,
-				},
+				status: { status: "ok", reason: null, count: deduped.size, pages },
 				fills: [...deduped.values()],
 			};
 		}
@@ -1110,9 +1101,7 @@ export async function fetchGammaClosedMetadata(deps: {
 	let errors = 0;
 
 	for (let i = 0; i < uniqueIds.length; i += GAMMA_BATCH_SIZE) {
-		if (i > 0 && delayMs > 0) {
-			await sleepFn(delayMs);
-		}
+		if (i > 0 && delayMs > 0) await sleepFn(delayMs);
 		const batch = uniqueIds.slice(i, i + GAMMA_BATCH_SIZE);
 		const url = buildGammaMarketsUrl(batch, true);
 		pages += 1;
@@ -1149,7 +1138,10 @@ export async function fetchGammaClosedMetadata(deps: {
 	return { status, markets };
 }
 
-/** Parse one local directory of R2/capture-game JSONL L2 files (optional input). */
+/**
+ * Load local `capture-game.mjs` / `planner-replay-tape` JSONL captures (NOT raw R2 Parquet).
+ * Reuses `parseCaptureLine` from `./planner-replay-lib`.
+ */
 export function loadL2TapeDir(
 	tapeDir: string | null,
 	env: Record<string, string>,
@@ -1159,24 +1151,24 @@ export function loadL2TapeDir(
 } {
 	const tapes = new Map<string, L2ConditionTape>();
 	if (!tapeDir) {
-		const hasS3 = R2_TAPE_ENV_VARS.every((k) => Boolean(env[k]?.trim()));
+		const presentCount = R2_TAPE_ENV_VARS.filter((k) =>
+			Boolean(env[k]?.trim()),
+		).length;
+		const reason =
+			presentCount === R2_TAPE_ENV_VARS.length
+				? "s3_env_present_no_local_tape_dir"
+				: presentCount > 0
+					? "partial_s3_env_no_local_tape_dir"
+					: "no_tape_dir";
 		return {
-			status: {
-				status: "unavailable",
-				reason: hasS3 ? "s3_env_present_no_local_tape_dir" : "no_tape_dir",
-				count: 0,
-			},
+			status: { status: "unavailable", reason, count: 0 },
 			tapes,
 		};
 	}
 	const resolved = path.resolve(tapeDir);
 	if (!fs.existsSync(resolved)) {
 		return {
-			status: {
-				status: "unavailable",
-				reason: "tape_dir_missing",
-				count: 0,
-			},
+			status: { status: "unavailable", reason: "tape_dir_missing", count: 0 },
 			tapes,
 		};
 	}
@@ -1196,100 +1188,47 @@ export function loadL2TapeDir(
 	}
 
 	let badLines = 0;
+	let parsedEvents = 0;
 	for (const file of files) {
 		const lines = fs
 			.readFileSync(path.join(resolved, file), "utf8")
 			.split(/\r?\n/)
 			.filter((l) => l.trim().length > 0);
-		if (lines.length === 0) continue;
 		const tokenToCid = new Map<string, string>();
-		const eventsByCid = new Map<string, L2Event[]>();
+		const eventsByCid = new Map<string, ReplayEvent[]>();
 		const tokensByCid = new Map<string, string[]>();
 
-		let header: Record<string, unknown> | null = null;
-		try {
-			header = asRecord(JSON.parse(lines[0] ?? ""));
-		} catch {
-			badLines += 1;
-			continue;
-		}
-		for (const mRaw of asArray(header?.markets)) {
-			const m = asRecord(mRaw);
-			const rawCid = asNonEmptyString(m?.conditionId);
-			if (!rawCid) continue;
-			const cid = normalizeConditionKey(rawCid);
-			const tids = parseJsonStringArray(m?.tokenIds);
-			tokensByCid.set(cid, tids);
-			if (!eventsByCid.has(cid)) eventsByCid.set(cid, []);
-			for (const tid of tids) tokenToCid.set(tid, cid);
-		}
-		for (let i = 1; i < lines.length; i += 1) {
-			let rec: Record<string, unknown> | null = null;
+		for (const line of lines) {
 			try {
-				rec = asRecord(JSON.parse(lines[i] ?? ""));
+				JSON.parse(line);
 			} catch {
 				badLines += 1;
 				continue;
 			}
-			if (!rec) continue;
-			const t = Number(rec.t);
-			const kind = asNonEmptyString(rec.kind);
-			if (!Number.isFinite(t) || !kind) continue;
-			if (kind === "gap") {
-				const toMs = Number(rec.toMs ?? t);
-				for (const list of eventsByCid.values()) {
-					list.push({ t, kind: "gap", toMs: Number.isFinite(toMs) ? toMs : t });
+			const parsed = parseCaptureLine(line);
+			if (parsed.header) {
+				for (const m of parsed.header.markets) {
+					const cid = normalizeConditionKey(m.conditionId);
+					tokensByCid.set(cid, [...m.tokenIds]);
+					if (!eventsByCid.has(cid)) eventsByCid.set(cid, []);
+					for (const tid of m.tokenIds) tokenToCid.set(tid, cid);
 				}
 				continue;
 			}
-			const tokenId = asNonEmptyString(rec.tokenId);
-			if (!tokenId) continue;
-			const cid = tokenToCid.get(tokenId);
-			if (!cid) continue;
-			const list = eventsByCid.get(cid);
-			if (!list) continue;
-			if (kind === "book") {
-				const parseLevels = (raw: unknown): L2Level[] =>
-					asArray(raw)
-						.map((lv) => asRecord(lv))
-						.filter(
-							(lv): lv is Record<string, unknown> =>
-								lv !== null &&
-								Number.isFinite(Number(lv.price)) &&
-								Number.isFinite(Number(lv.size)),
-						)
-						.map((lv) => ({
-							price: Number(lv.price),
-							size: Number(lv.size),
-						}));
-				list.push({
-					t,
-					kind: "book",
-					tokenId,
-					bids: parseLevels(rec.bids),
-					asks: parseLevels(rec.asks),
-				});
-			} else if (kind === "change") {
-				const side = asNonEmptyString(rec.side)?.toUpperCase();
-				const price = Number(rec.price);
-				const size = Number(rec.size);
-				if (
-					(side === "BUY" || side === "SELL") &&
-					Number.isFinite(price) &&
-					Number.isFinite(size)
+			for (const ev of parsed.events) {
+				if (ev.kind === "gap") {
+					if (!Number.isFinite(ev.t) || !Number.isFinite(ev.toMs)) continue;
+					for (const list of eventsByCid.values()) list.push(ev);
+					parsedEvents += 1;
+				} else if (
+					ev.kind === "book" ||
+					ev.kind === "change" ||
+					ev.kind === "trade"
 				) {
-					list.push({ t, kind: "change", tokenId, side, price, size });
-				}
-			} else if (kind === "trade") {
-				const side = asNonEmptyString(rec.side)?.toUpperCase();
-				const price = Number(rec.price);
-				const size = Number(rec.size);
-				if (
-					(side === "BUY" || side === "SELL") &&
-					Number.isFinite(price) &&
-					Number.isFinite(size)
-				) {
-					list.push({ t, kind: "trade", tokenId, side, price, size });
+					const cid = tokenToCid.get(ev.tokenId);
+					if (!cid) continue;
+					eventsByCid.get(cid)?.push(ev);
+					parsedEvents += 1;
 				}
 			}
 		}
@@ -1298,13 +1237,12 @@ export function loadL2TapeDir(
 			evs.sort((a, b) => a.t - b.t);
 			const existing = tapes.get(cid);
 			if (existing) {
-				const merged = [...existing.events, ...evs].sort((a, b) => a.t - b.t);
 				tapes.set(cid, {
 					conditionId: cid,
 					tokenIds: [
 						...new Set([...existing.tokenIds, ...(tokensByCid.get(cid) ?? [])]),
 					],
-					events: merged,
+					events: [...existing.events, ...evs].sort((a, b) => a.t - b.t),
 				});
 			} else {
 				tapes.set(cid, {
@@ -1316,6 +1254,19 @@ export function loadL2TapeDir(
 		}
 	}
 
+	if (tapes.size === 0 || parsedEvents === 0) {
+		return {
+			status: {
+				status: "unavailable",
+				reason:
+					badLines > 0
+						? `no_l2_events_parsed_malformed_${badLines}`
+						: "no_l2_events_parsed",
+				count: 0,
+			},
+			tapes,
+		};
+	}
 	return {
 		status: {
 			status: badLines > 0 ? "partial" : "ok",
@@ -1326,10 +1277,46 @@ export function loadL2TapeDir(
 	};
 }
 
+interface GapInterval {
+	readonly start: number;
+	readonly end: number;
+}
+
 interface TokenBookState {
 	bids: Map<number, number>;
 	asks: Map<number, number>;
 	lastPrint: number | null;
+}
+
+function mergeGapIntervals(raw: readonly GapInterval[]): GapInterval[] {
+	if (raw.length === 0) return [];
+	const sorted = [...raw].sort((a, b) => a.start - b.start || a.end - b.end);
+	const merged: GapInterval[] = [];
+	for (const g of sorted) {
+		const prev = merged[merged.length - 1];
+		if (!prev || g.start > prev.end) {
+			merged.push({ start: g.start, end: Math.max(g.start, g.end) });
+		} else {
+			merged[merged.length - 1] = {
+				start: prev.start,
+				end: Math.max(prev.end, g.end),
+			};
+		}
+	}
+	return merged;
+}
+
+function isInGap(gaps: readonly GapInterval[], t: number): boolean {
+	return gaps.some((g) => t >= g.start && t <= g.end);
+}
+
+function crossesGap(
+	gaps: readonly GapInterval[],
+	prevT: number | null,
+	t: number,
+): boolean {
+	if (prevT === null) return false;
+	return gaps.some((g) => g.start <= t && g.end >= prevT);
 }
 
 function topOfBook(state: TokenBookState | undefined): {
@@ -1356,11 +1343,13 @@ function topOfBook(state: TokenBookState | undefined): {
 
 function buildL2Index(tape: L2ConditionTape | undefined): {
 	readonly pointsByToken: Map<string, L2BookPoint[]>;
+	readonly gapIntervals: readonly GapInterval[];
 	readonly tradePrints: Array<{
 		t: number;
 		tokenId: string;
 		price: number;
 		tapeGap: boolean;
+		resetBefore: boolean;
 	}>;
 } {
 	const pointsByToken = new Map<string, L2BookPoint[]>();
@@ -1369,8 +1358,15 @@ function buildL2Index(tape: L2ConditionTape | undefined): {
 		tokenId: string;
 		price: number;
 		tapeGap: boolean;
+		resetBefore: boolean;
 	}> = [];
-	if (!tape) return { pointsByToken, tradePrints };
+	if (!tape) return { pointsByToken, gapIntervals: [], tradePrints };
+
+	const rawGaps: GapInterval[] = [];
+	for (const ev of tape.events) {
+		if (ev.kind === "gap") rawGaps.push({ start: ev.t, end: ev.toMs });
+	}
+	const gapIntervals = mergeGapIntervals(rawGaps);
 
 	const books = new Map<string, TokenBookState>();
 	const ensure = (tokenId: string): TokenBookState => {
@@ -1381,27 +1377,43 @@ function buildL2Index(tape: L2ConditionTape | undefined): {
 		}
 		return s;
 	};
-	const gapIntervals: Array<{ start: number; end: number }> = [];
-	for (const ev of tape.events) {
-		if (ev.kind === "gap") gapIntervals.push({ start: ev.t, end: ev.toMs });
-	}
-	const inGap = (t: number): boolean =>
-		gapIntervals.some((g) => t >= g.start && t <= g.end);
 
+	let prevEventT: number | null = null;
+	const pendingResetTokens = new Set<string>();
 	for (const ev of tape.events) {
 		if (ev.kind === "gap") continue;
+		if (crossesGap(gapIntervals, prevEventT, ev.t)) {
+			// Clear stale book and lastPrint state across any disconnect gap.
+			for (const tid of books.keys()) pendingResetTokens.add(tid);
+			books.clear();
+		}
+		prevEventT = ev.t;
+
 		const st = ensure(ev.tokenId);
-		const tapeGap = inGap(ev.t);
+		const tapeGap = isInGap(gapIntervals, ev.t);
 		if (ev.kind === "book") {
-			st.bids = new Map(ev.bids.filter((l) => l.size > 0).map((l) => [l.price, l.size]));
-			st.asks = new Map(ev.asks.filter((l) => l.size > 0).map((l) => [l.price, l.size]));
+			st.bids = new Map(
+				ev.bids.filter((l) => l.size > 0).map((l) => [l.price, l.size]),
+			);
+			st.asks = new Map(
+				ev.asks.filter((l) => l.size > 0).map((l) => [l.price, l.size]),
+			);
 		} else if (ev.kind === "change") {
 			const sideMap = ev.side === "BUY" ? st.bids : st.asks;
 			if (ev.size <= 0) sideMap.delete(ev.price);
 			else sideMap.set(ev.price, ev.size);
 		} else if (ev.kind === "trade") {
+			const resetBefore = pendingResetTokens.delete(ev.tokenId);
 			st.lastPrint = ev.price;
-			tradePrints.push({ t: ev.t, tokenId: ev.tokenId, price: ev.price, tapeGap });
+			tradePrints.push({
+				t: ev.t,
+				tokenId: ev.tokenId,
+				price: ev.price,
+				tapeGap: tapeGap || resetBefore,
+				resetBefore,
+			});
+		} else {
+			continue;
 		}
 		const tob = topOfBook(st);
 		const list = pointsByToken.get(ev.tokenId) ?? [];
@@ -1415,13 +1427,24 @@ function buildL2Index(tape: L2ConditionTape | undefined): {
 		});
 		pointsByToken.set(ev.tokenId, list);
 	}
-	return { pointsByToken, tradePrints };
+	return { pointsByToken, gapIntervals, tradePrints };
 }
 
 function lookupL2At(
 	points: readonly L2BookPoint[] | undefined,
+	gapIntervals: readonly GapInterval[],
 	tsMs: number,
 ): L2BookPoint | null {
+	if (isInGap(gapIntervals, tsMs)) {
+		return {
+			timestampMs: tsMs,
+			bestBid: null,
+			bestAsk: null,
+			spread: null,
+			lastPrint: null,
+			tapeGap: true,
+		};
+	}
 	if (!points || points.length === 0) return null;
 	let lo = 0;
 	let hi = points.length - 1;
@@ -1436,7 +1459,19 @@ function lookupL2At(
 			hi = mid - 1;
 		}
 	}
-	return ans >= 0 ? (points[ans] ?? null) : null;
+	const point = ans >= 0 ? (points[ans] ?? null) : null;
+	if (!point) return null;
+	if (crossesGap(gapIntervals, point.timestampMs, tsMs)) {
+		return {
+			timestampMs: tsMs,
+			bestBid: null,
+			bestAsk: null,
+			spread: null,
+			lastPrint: null,
+			tapeGap: true,
+		};
+	}
+	return point;
 }
 
 function computeEconomicsFromLegs(
@@ -1609,15 +1644,37 @@ function runningState(
 	};
 }
 
-function classifyRn1Fill(
+/**
+ * Classify an RN1 fill against L2 top-of-book, respecting BUY vs SELL polarity.
+ * Returns `no_l2` or `tape_gap` when L2 cannot classify the fill honestly (never dumps
+ * missing-L2 fills into `unexplained_passive`). `unexplained_taker` stays 0 until external
+ * sharp/score feeds exist to separate unexpected taker fills from predicted ones.
+ */
+export function classifyRn1Fill(
+	side: "BUY" | "SELL",
 	price: number,
 	l2: L2BookPoint | null,
-): Mrn1Bucket {
-	if (!l2 || l2.tapeGap) return "unexplained_passive";
-	if (l2.bestAsk !== null && price >= l2.bestAsk - PASSIVE_TICK_TOL) {
+): Mrn1Bucket | "no_l2" | "tape_gap" {
+	if (!l2) return "no_l2";
+	if (l2.tapeGap) return "tape_gap";
+	if (l2.bestBid === null && l2.bestAsk === null) return "no_l2";
+	const tol =
+		l2.spread !== null && l2.spread > 0
+			? Math.min(PASSIVE_TICK_TOL, Math.max(0, l2.spread / 2 - 1e-6))
+			: PASSIVE_TICK_TOL;
+	if (side === "BUY") {
+		if (l2.bestAsk !== null && price >= l2.bestAsk - tol) {
+			return "predicted_taker";
+		}
+		if (l2.bestBid !== null && price <= l2.bestBid + tol) {
+			return "predicted_passive";
+		}
+		return "unexplained_passive";
+	}
+	if (l2.bestBid !== null && price <= l2.bestBid + tol) {
 		return "predicted_taker";
 	}
-	if (l2.bestBid !== null && price <= l2.bestBid + PASSIVE_TICK_TOL) {
+	if (l2.bestAsk !== null && price >= l2.bestAsk - tol) {
 		return "predicted_passive";
 	}
 	return "unexplained_passive";
@@ -1629,6 +1686,7 @@ function detectJumps(
 		tokenId: string;
 		price: number;
 		tapeGap: boolean;
+		resetBefore: boolean;
 	}>,
 	jumpCents: number,
 ): ReadonlyArray<{
@@ -1651,6 +1709,11 @@ function detectJumps(
 	}> = [];
 	const sorted = [...prints].sort((a, b) => a.t - b.t);
 	for (const p of sorted) {
+		if (p.resetBefore) {
+			// Reset anchor across a disconnect gap so pre/post prints never create a false jump.
+			lastByToken.set(p.tokenId, p.price);
+			continue;
+		}
 		const prev = lastByToken.get(p.tokenId);
 		if (prev !== undefined) {
 			const diff = Math.abs(p.price - prev);
@@ -1722,8 +1785,10 @@ export function reconstructRn1VsPoly(input: {
 		...polyOrdersByCid.keys(),
 	]);
 	const rn1Conditions = new Set<string>(rn1ByCid.keys());
-
 	const allUnion = new Set<string>([...polyConditions, ...rn1Conditions]);
+	const polyLifecycleAvailable =
+		input.sources.polyOrderLifecycle.status !== "unavailable";
+
 	let overlapAll = 0;
 	let polyOnlyClosed = 0;
 	let rn1OnlyClosed = 0;
@@ -1741,17 +1806,16 @@ export function reconstructRn1VsPoly(input: {
 			if (inPoly && inRn1) unclosedOverlap += 1;
 			continue;
 		}
-		if (inPoly && inRn1) {
-			overlapClosedCids.push(cid);
-		} else if (inPoly) {
-			polyOnlyClosed += 1;
-		} else if (inRn1) {
-			rn1OnlyClosed += 1;
-		}
+		if (inPoly && inRn1) overlapClosedCids.push(cid);
+		else if (inPoly) polyOnlyClosed += 1;
+		else if (inRn1) rn1OnlyClosed += 1;
 	}
 
 	const games: GameComparison[] = [];
 	const totalRn1Buckets = emptyBuckets();
+	let totalRn1NoL2Fills = 0;
+	let totalRn1TapeGapFills = 0;
+	let totalCensoredJumps = 0;
 	let polyUnexplainedAbsenceTotal = 0;
 	let totalJumps = 0;
 
@@ -1781,6 +1845,7 @@ export function reconstructRn1VsPoly(input: {
 							tokenId: f.tokenId,
 							price: f.price,
 							tapeGap: false,
+							resetBefore: false,
 						})),
 						...polyOrders
 							.filter(
@@ -1794,6 +1859,7 @@ export function reconstructRn1VsPoly(input: {
 								tokenId: o.tokenId ?? "",
 								price: o.limitPrice ?? 0,
 								tapeGap: false,
+								resetBefore: false,
 							})),
 					];
 
@@ -1804,25 +1870,42 @@ export function reconstructRn1VsPoly(input: {
 
 		const rawJumps = detectJumps(printSeries, input.jumpCents);
 		const rn1Buckets = emptyBuckets();
+		let rn1NoL2Fills = 0;
+		let rn1TapeGapFills = 0;
+		let censoredJumps = 0;
 		let polyUnexplainedAbsenceCount = 0;
 
 		const jumps: PriceJumpEvent[] = rawJumps.map((j) => {
+			const censored = j.t + input.absenceWindowMs > input.untilMs;
+			if (censored) censoredJumps += 1;
+
 			const rn1PriorActive = rn1Fills.some((f) => f.timestampMs < j.t);
+			// Strict `>` so the fill that printed a `fill_print` jump does not self-suppress absence.
 			const rn1PostFillCount = rn1Fills.filter(
-				(f) => f.timestampMs >= j.t && f.timestampMs <= j.t + input.absenceWindowMs,
+				(f) =>
+					f.timestampMs > j.t && f.timestampMs <= j.t + input.absenceWindowMs,
 			).length;
 			const rn1UnexplainedAbsence =
-				!j.tapeGap && rn1PriorActive && rn1PostFillCount === 0;
+				!j.tapeGap && !censored && rn1PriorActive && rn1PostFillCount === 0;
 			if (rn1UnexplainedAbsence) rn1Buckets.unexplained_absence += 1;
 
-			const polyPriorActive = polyOrders.some((o) => o.observedAtMs < j.t);
-			const polyPostEventCount = polyOrders.filter(
-				(o) =>
-					o.observedAtMs >= j.t && o.observedAtMs <= j.t + input.absenceWindowMs,
-			).length;
-			const polyUnexplainedAbsence =
-				!j.tapeGap && polyPriorActive && polyPostEventCount === 0;
-			if (polyUnexplainedAbsence) polyUnexplainedAbsenceCount += 1;
+			let polyPriorActive: boolean | null = null;
+			let polyPostEventCount: number | null = null;
+			let polyUnexplainedAbsence: boolean | null = null;
+			if (polyLifecycleAvailable) {
+				polyPriorActive = polyOrders.some((o) => o.observedAtMs < j.t);
+				polyPostEventCount = polyOrders.filter(
+					(o) =>
+						o.observedAtMs > j.t &&
+						o.observedAtMs <= j.t + input.absenceWindowMs,
+				).length;
+				polyUnexplainedAbsence =
+					!j.tapeGap &&
+					!censored &&
+					polyPriorActive &&
+					polyPostEventCount === 0;
+				if (polyUnexplainedAbsence) polyUnexplainedAbsenceCount += 1;
+			}
 
 			return {
 				timestampMs: j.t,
@@ -1833,6 +1916,7 @@ export function reconstructRn1VsPoly(input: {
 				jumpCents: j.jumpCents,
 				source: jumpSource,
 				tapeGap: j.tapeGap,
+				censored,
 				rn1PriorActive,
 				rn1PostFillCount,
 				rn1UnexplainedAbsence,
@@ -1852,9 +1936,30 @@ export function reconstructRn1VsPoly(input: {
 			| { t: number; rank: 1; kind: "rn1"; data: Rn1Fill }
 			| { t: number; rank: 2; kind: "poly"; data: PolyLifecycleOrder };
 		const merged: RawItem[] = [
-			...jumps.map((data): RawItem => ({ t: data.timestampMs, rank: 0, kind: "jump", data })),
-			...rn1Fills.map((data): RawItem => ({ t: data.timestampMs, rank: 1, kind: "rn1", data })),
-			...polyOrders.map((data): RawItem => ({ t: data.observedAtMs, rank: 2, kind: "poly", data })),
+			...jumps.map(
+				(data): RawItem => ({
+					t: data.timestampMs,
+					rank: 0,
+					kind: "jump",
+					data,
+				}),
+			),
+			...rn1Fills.map(
+				(data): RawItem => ({
+					t: data.timestampMs,
+					rank: 1,
+					kind: "rn1",
+					data,
+				}),
+			),
+			...polyOrders.map(
+				(data): RawItem => ({
+					t: data.observedAtMs,
+					rank: 2,
+					kind: "poly",
+					data,
+				}),
+			),
 		].sort((a, b) => a.t - b.t || a.rank - b.rank);
 
 		for (const item of merged) {
@@ -1878,13 +1983,28 @@ export function reconstructRn1VsPoly(input: {
 					runningPairVwap: null,
 					runningUnmatchedShares: null,
 					bucket: j.rn1UnexplainedAbsence ? "unexplained_absence" : null,
-					detail: `from=${j.fromPrice} to=${j.toPrice} rn1_post=${j.rn1PostFillCount} poly_post=${j.polyPostEventCount}${j.polyWaitingReason ? ` poly_wait=${j.polyWaitingReason}` : ""}`,
+					detail: `from=${j.fromPrice} to=${j.toPrice} rn1_post=${j.rn1PostFillCount} poly_post=${j.polyPostEventCount ?? "n/a"}${j.censored ? " censored=true" : ""}${j.polyWaitingReason ? ` poly_wait=${j.polyWaitingReason}` : ""}`,
 				});
 			} else if (item.kind === "rn1") {
 				const f = item.data;
-				const l2 = lookupL2At(l2Index.pointsByToken.get(f.tokenId), f.timestampMs);
-				const bucket = classifyRn1Fill(f.price, l2);
-				rn1Buckets[bucket] += 1;
+				const l2 = lookupL2At(
+					l2Index.pointsByToken.get(f.tokenId),
+					l2Index.gapIntervals,
+					f.timestampMs,
+				);
+				const cls = classifyRn1Fill(f.side, f.price, l2);
+				let bucket: Mrn1Bucket | null = null;
+				let detail: string | null = null;
+				if (cls === "no_l2") {
+					rn1NoL2Fills += 1;
+					detail = "unclassified:no_l2";
+				} else if (cls === "tape_gap") {
+					rn1TapeGapFills += 1;
+					detail = "unclassified:tape_gap";
+				} else {
+					bucket = cls;
+					rn1Buckets[cls] += 1;
+				}
 				const rs =
 					f.side === "BUY"
 						? runningState(rn1Acc, f.tokenId, f.shares, f.price)
@@ -1913,12 +2033,16 @@ export function reconstructRn1VsPoly(input: {
 					runningPairVwap: rs.pairVwap,
 					runningUnmatchedShares: rs.unmatchedShares,
 					bucket,
-					detail: null,
+					detail,
 				});
 			} else {
 				const o = item.data;
 				const l2 = o.tokenId
-					? lookupL2At(l2Index.pointsByToken.get(o.tokenId), o.observedAtMs)
+					? lookupL2At(
+							l2Index.pointsByToken.get(o.tokenId),
+							l2Index.gapIntervals,
+							o.observedAtMs,
+						)
 					: null;
 				const filled = o.ledgerFilledShares ?? 0;
 				const rs =
@@ -1934,7 +2058,12 @@ export function reconstructRn1VsPoly(input: {
 					action: `${o.placement ?? "order"}:${o.status}`,
 					side: o.side,
 					price: price !== null ? roundTo(price, 4) : null,
-					shares: filled > 0 ? roundTo(filled, 4) : o.sizeShares !== null ? roundTo(o.sizeShares, 4) : null,
+					shares:
+						filled > 0
+							? roundTo(filled, 4)
+							: o.sizeShares !== null
+								? roundTo(o.sizeShares, 4)
+								: null,
 					bestBid: l2?.bestBid ?? null,
 					bestAsk: l2?.bestAsk ?? null,
 					lastPrint: l2?.lastPrint ?? null,
@@ -1943,19 +2072,22 @@ export function reconstructRn1VsPoly(input: {
 							? roundTo((price - l2.bestBid) * 100, 2)
 							: null,
 					fillMinusLastPrintCents:
-						price !== null && l2?.lastPrint !== null && l2?.lastPrint !== undefined
+						price !== null &&
+						l2?.lastPrint !== null &&
+						l2?.lastPrint !== undefined
 							? roundTo((price - l2.lastPrint) * 100, 2)
 							: null,
 					tapeGap: l2?.tapeGap ?? false,
 					runningPairVwap: rs.pairVwap,
 					runningUnmatchedShares: rs.unmatchedShares,
 					bucket: null,
-					detail: [
-						o.quoteLevel !== null ? `lvl=${o.quoteLevel}` : null,
-						polyStat?.waitingReason ? `wait=${polyStat.waitingReason}` : null,
-					]
-						.filter(Boolean)
-						.join(" ") || null,
+					detail:
+						[
+							o.quoteLevel !== null ? `lvl=${o.quoteLevel}` : null,
+							polyStat?.waitingReason ? `wait=${polyStat.waitingReason}` : null,
+						]
+							.filter(Boolean)
+							.join(" ") || null,
 				});
 			}
 		}
@@ -1999,7 +2131,12 @@ export function reconstructRn1VsPoly(input: {
 		for (const k of Object.keys(rn1Buckets) as Mrn1Bucket[]) {
 			totalRn1Buckets[k] += rn1Buckets[k];
 		}
-		polyUnexplainedAbsenceTotal += polyUnexplainedAbsenceCount;
+		totalRn1NoL2Fills += rn1NoL2Fills;
+		totalRn1TapeGapFills += rn1TapeGapFills;
+		totalCensoredJumps += censoredJumps;
+		if (polyLifecycleAvailable) {
+			polyUnexplainedAbsenceTotal += polyUnexplainedAbsenceCount;
+		}
 		totalJumps += jumps.length;
 
 		games.push({
@@ -2031,15 +2168,24 @@ export function reconstructRn1VsPoly(input: {
 					? roundTo(polyEcon.roiPct - rn1Econ.roiPct, 2)
 					: null,
 			rn1Buckets,
-			polyUnexplainedAbsenceCount,
+			rn1NoL2Fills,
+			rn1TapeGapFills,
+			censoredJumps,
+			polyUnexplainedAbsenceCount: polyLifecycleAvailable
+				? polyUnexplainedAbsenceCount
+				: null,
 			jumps,
 			timeline,
 		});
 	}
 
 	games.sort((a, b) => {
-		const ta = a.gameStartTimeIso ? Date.parse(a.gameStartTimeIso) : Number.MAX_SAFE_INTEGER;
-		const tb = b.gameStartTimeIso ? Date.parse(b.gameStartTimeIso) : Number.MAX_SAFE_INTEGER;
+		const ta = a.gameStartTimeIso
+			? Date.parse(a.gameStartTimeIso)
+			: Number.MAX_SAFE_INTEGER;
+		const tb = b.gameStartTimeIso
+			? Date.parse(b.gameStartTimeIso)
+			: Number.MAX_SAFE_INTEGER;
 		return ta - tb || a.conditionId.localeCompare(b.conditionId);
 	});
 
@@ -2092,7 +2238,12 @@ export function reconstructRn1VsPoly(input: {
 					: null,
 		},
 		rn1Buckets: totalRn1Buckets,
-		polyUnexplainedAbsenceTotal,
+		rn1NoL2Fills: totalRn1NoL2Fills,
+		rn1TapeGapFills: totalRn1TapeGapFills,
+		censoredJumps: totalCensoredJumps,
+		polyUnexplainedAbsenceTotal: polyLifecycleAvailable
+			? polyUnexplainedAbsenceTotal
+			: null,
 		totalJumps,
 		games,
 	};
@@ -2106,10 +2257,15 @@ const fmtSource = (s: SourceStatus): string =>
 	`${s.status} (n=${s.count}${s.pages !== undefined ? `, pages=${s.pages}` : ""}${s.reason ? `, reason=${s.reason}` : ""})`;
 
 export function formatMarkdownReport(report: Rn1VsPolyReport): string {
+	const netPnlDelta =
+		report.summary.poly.netPnlUsd !== null &&
+		report.summary.rn1.netPnlUsd !== null
+			? roundTo(report.summary.poly.netPnlUsd - report.summary.rn1.netPnlUsd, 4)
+			: null;
 	const lines: string[] = [
 		`# RN1 vs Poly Overlapping-Game Reconstruction (${report.env} / ${report.mode})`,
 		"",
-		`- Window: \`${report.window.sinceIso}\` .. \`${report.window.untilIso}\`${report.bootId ? ` · Boot: \`${report.bootId}\`` : ""}`,
+		`- Window: \`${report.window.sinceIso}\` .. \`${report.window.untilIso}\`${report.bootId ? ` · Boot label: \`${report.bootId}\`` : ""}`,
 		`- RN1 wallet: \`${report.rn1Wallet}\` (\`/v2/activity\` capped at \`${report.params.rn1Rpm}\` req/min; never \`/v2/trades\`)`,
 		`- Jump threshold: \`>= ${report.params.jumpCents}¢\` · Absence window: \`${report.params.absenceWindowMs} ms\` · Gamma delay: \`${report.params.gammaDelayMs} ms\``,
 		`- Sources: ledger=\`${fmtSource(report.sources.polyLedgerSnapshot)}\` · lifecycle=\`${fmtSource(report.sources.polyOrderLifecycle)}\` · rn1=\`${fmtSource(report.sources.rn1Activity)}\` · gamma=\`${fmtSource(report.sources.gammaClosed)}\` · l2=\`${fmtSource(report.sources.l2Tape)}\``,
@@ -2126,7 +2282,7 @@ export function formatMarkdownReport(report: Rn1VsPolyReport): string {
 		`| med_pc | ${fmtNum(report.summary.poly.medPc)} | ${fmtNum(report.summary.rn1.medPc)} | ${fmtSigned(report.summary.deltaMedPc)} |`,
 		`| ROI % (settled) | ${fmtNum(report.summary.poly.roiPct, "%")} | ${fmtNum(report.summary.rn1.roiPct, "%")} | ${fmtSigned(report.summary.deltaRoiPct, "%")} |`,
 		`| Buy cost (USD) | ${report.summary.poly.totalBuyCostUsd} | ${report.summary.rn1.totalBuyCostUsd} | ${fmtSigned(roundTo(report.summary.poly.totalBuyCostUsd - report.summary.rn1.totalBuyCostUsd, 4))} |`,
-		`| Net P&L (settled USD) | ${fmtNum(report.summary.poly.netPnlUsd)} | ${fmtNum(report.summary.rn1.netPnlUsd)} | n/a |`,
+		`| Net P&L (settled USD) | ${fmtNum(report.summary.poly.netPnlUsd)} | ${fmtNum(report.summary.rn1.netPnlUsd)} | ${fmtSigned(netPnlDelta)} |`,
 		"",
 		"## M_RN1 Buckets & Unexplained Absence",
 		"",
@@ -2136,20 +2292,22 @@ export function formatMarkdownReport(report: Rn1VsPolyReport): string {
 		`| predicted_taker | ${report.rn1Buckets.predicted_taker} | n/a |`,
 		`| unexplained_passive | ${report.rn1Buckets.unexplained_passive} | n/a |`,
 		`| unexplained_taker | ${report.rn1Buckets.unexplained_taker} | n/a |`,
-		`| unexplained_absence (>=${report.params.jumpCents}c jumps, n=${report.totalJumps}) | ${report.rn1Buckets.unexplained_absence} | ${report.polyUnexplainedAbsenceTotal} |`,
+		`| unclassified_no_l2 | ${report.rn1NoL2Fills} | n/a |`,
+		`| unclassified_tape_gap | ${report.rn1TapeGapFills} | n/a |`,
+		`| unexplained_absence (>=${report.params.jumpCents}c jumps, n=${report.totalJumps}, censored=${report.censoredJumps}) | ${report.rn1Buckets.unexplained_absence} | ${fmtNum(report.polyUnexplainedAbsenceTotal)} |`,
 		"",
 		"## Overlapping Closed Games",
 		"",
-		"| slug / condition | gameStartTime | L2 | jumpSrc | Poly pair% | RN1 pair% | Poly pc | RN1 pc | Poly ROI | RN1 ROI | RN1 abs | Poly wait |",
-		"| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+		"| slug / condition | gameStartTime | L2 | jumpSrc | Poly pair% | RN1 pair% | Poly pc | RN1 pc | Poly ROI | RN1 ROI | RN1 abs | Poly abs | Poly wait |",
+		"| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
 	];
 
 	if (report.games.length === 0) {
-		lines.push("| _(none)_ | — | — | — | — | — | — | — | — | — | — | — |");
+		lines.push("| _(none)_ | — | — | — | — | — | — | — | — | — | — | — | — |");
 	} else {
 		for (const g of report.games) {
 			lines.push(
-				`| ${g.eventSlug ?? g.conditionId.slice(0, 12)} | ${g.gameStartTimeIso ?? "missing"} | ${g.l2Present ? "yes" : "no"} | ${g.jumpSource} | ${fmtNum(g.poly.pairingPct, "%")} | ${fmtNum(g.rn1.pairingPct, "%")} | ${fmtNum(g.poly.pairCost)} | ${fmtNum(g.rn1.pairCost)} | ${fmtNum(g.poly.roiPct, "%")} | ${fmtNum(g.rn1.roiPct, "%")} | ${g.rn1Buckets.unexplained_absence} | ${g.polyWaitingReason ?? "—"} |`,
+				`| ${escapeCell(g.eventSlug ?? g.conditionId.slice(0, 12))} | ${g.gameStartTimeIso ?? "missing"} | ${g.l2Present ? "yes" : "no"} | ${g.jumpSource} | ${fmtNum(g.poly.pairingPct, "%")} | ${fmtNum(g.rn1.pairingPct, "%")} | ${fmtNum(g.poly.pairCost)} | ${fmtNum(g.rn1.pairCost)} | ${fmtNum(g.poly.roiPct, "%")} | ${fmtNum(g.rn1.roiPct, "%")} | ${g.rn1Buckets.unexplained_absence} | ${fmtNum(g.polyUnexplainedAbsenceCount)} | ${escapeCell(g.polyWaitingReason ?? "—")} |`,
 			);
 		}
 	}
@@ -2157,9 +2315,9 @@ export function formatMarkdownReport(report: Rn1VsPolyReport): string {
 	for (const g of report.games) {
 		lines.push(
 			"",
-			`### ${g.eventSlug ?? g.conditionId} (${g.title ?? "untitled"})`,
+			`### ${escapeCell(g.eventSlug ?? g.conditionId)} (${escapeCell(g.title ?? "untitled")})`,
 			"",
-			`- condition_id: \`${g.conditionId}\` · start: \`${g.gameStartTimeIso ?? "missing"}\` (${g.startTimeSource}) · L2: \`${g.l2Present ? "yes" : "no"}\` · poly_src: \`${g.polyMetricsSource}\`${g.polyWaitingReason ? ` · poly_wait: \`${g.polyWaitingReason}\`` : ""}`,
+			`- condition_id: \`${g.conditionId}\` · start: \`${g.gameStartTimeIso ?? "missing"}\` (${g.startTimeSource}) · L2: \`${g.l2Present ? "yes" : "no"}\` · poly_src: \`${g.polyMetricsSource}\`${g.polyWaitingReason ? ` · poly_wait: \`${escapeCell(g.polyWaitingReason)}\`` : ""}`,
 			"",
 			"| t - start (s) | actor | action | side | px | sh | bid/ask/last | run pc | bucket | detail |",
 			"| ---: | --- | --- | --- | ---: | ---: | --- | ---: | --- | --- |",
@@ -2167,7 +2325,7 @@ export function formatMarkdownReport(report: Rn1VsPolyReport): string {
 		for (const e of g.timeline.slice(0, 200)) {
 			const book = `${fmtNum(e.bestBid)}/${fmtNum(e.bestAsk)}/${fmtNum(e.lastPrint)}${e.tapeGap ? " (GAP)" : ""}`;
 			lines.push(
-				`| ${e.relSec === null ? "n/a" : (e.relSec >= 0 ? `+${e.relSec}` : String(e.relSec))} | ${e.actor} | ${e.action} | ${e.side ?? "—"} | ${fmtNum(e.price)} | ${fmtNum(e.shares)} | ${book} | ${fmtNum(e.runningPairVwap)} | ${e.bucket ?? "—"} | ${e.detail ?? "—"} |`,
+				`| ${e.relSec === null ? "n/a" : e.relSec >= 0 ? `+${e.relSec}` : String(e.relSec)} | ${e.actor} | ${escapeCell(e.action)} | ${e.side ?? "—"} | ${fmtNum(e.price)} | ${fmtNum(e.shares)} | ${book} | ${fmtNum(e.runningPairVwap)} | ${e.bucket ?? "—"} | ${escapeCell(e.detail ?? "—")} |`,
 			);
 		}
 		if (g.timeline.length > 200) {
@@ -2232,8 +2390,9 @@ async function main(): Promise<void> {
 	});
 	const mergedEnv: Record<string, string> = { ...fallbackEnv };
 	for (const key of R2_TAPE_ENV_VARS) {
-		const v = process.env[key];
-		if (v) mergedEnv[key] = v;
+		if (Object.hasOwn(process.env, key)) {
+			mergedEnv[key] = process.env[key] ?? "";
+		}
 	}
 	const l2Res = loadL2TapeDir(opts.tapeDir, mergedEnv);
 
