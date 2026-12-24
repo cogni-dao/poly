@@ -887,12 +887,14 @@ export function legBidTicks(
 }
 
 /**
- * Symmetric `v2` pricing (bug.5337): exact float mid from A when A's spread is
- * tight, else complement of B's mid; both legs sit the same `halfSpreadTicks`
- * below their respective exact mid, floored to the tick:
+ * Symmetric `v2` pricing (bug.5337, bug.5340): exact float mid from A when A's
+ * spread is tight, else complement of B's mid; both legs sit the same
+ * `halfSpreadTicks` below their respective exact mid, floored to the tick and
+ * clamped to each leg's live best bid (`top.bid`):
  *   halfSpreadTicks = max(1, ((1 - pairSum) / 2) * scale, (minHalfSpreadCents / 100) * scale).
  * Eliminates the `v0` `legBidTicks` 0.1c / 1.9c asymmetry on `scale=1000` markets
- * while guaranteeing `bidA + bidB <= pairSum * scale` for `pairSum <= 1`.
+ * while preserving `bidA + bidB <= pairSum * scale` for `pairSum <= 1` and
+ * `SAME_RULE_NO_CHURN` (since `staleOwnedBids` calls `v2LegBidTicks` directly).
  */
 export function v2LegBidTicks(
 	topA: TickTop,
@@ -930,8 +932,8 @@ export function v2LegBidTicks(
 		fairATicks: midATicks,
 		fairSource,
 		bidTicks: [
-			Math.floor(midATicks - halfSpreadTicks + TICK_EPS),
-			Math.floor(midBTicks - halfSpreadTicks + TICK_EPS),
+			Math.min(topA.bid, Math.floor(midATicks - halfSpreadTicks + TICK_EPS)),
+			Math.min(topB.bid, Math.floor(midBTicks - halfSpreadTicks + TICK_EPS)),
 		],
 	};
 }
@@ -2163,12 +2165,21 @@ function planQuotes(
 		heavyIdx === null ? null : allSides[heavyIdx].token.tokenId;
 	const lightTokenId =
 		heavyIdx === null ? null : allSides[heavyIdx === 0 ? 1 : 0].token.tokenId;
+	// `unmatchedHeavyBasis` returns the max lot price in the newest unmatched
+	// window (matching `computeHedgeCap`); fall back to whole-token VWAP only
+	// when lots are missing or inconsistent.
 	const heldUnhedgedCostUsd =
 		heavyIdx !== null && pricedLegs.held[heavyIdx].shares > EPS
 			? roundUsdc(
 					unmatchedShares[heavyIdx] *
-						(pricedLegs.held[heavyIdx].costUsdc /
-							pricedLegs.held[heavyIdx].shares),
+						((config.hedgeCapBasis === "unmatched"
+							? unmatchedHeavyBasis(
+									pricedLegs.held[heavyIdx],
+									unmatchedShares[heavyIdx],
+								)
+							: null) ??
+							pricedLegs.held[heavyIdx].costUsdc /
+								pricedLegs.held[heavyIdx].shares),
 				)
 			: 0;
 	const riskCtxV1: RiskContextV1 | null = usesHardCaps

@@ -4123,9 +4123,9 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 			fairSource: "mid_a",
 			bidTicks: [480, 480],
 		});
-		// Half-tick mid on complement_b at scale=1000 stays symmetric and <= pairSum.
+		// Half-tick mid on complement_b at scale=1000 stays symmetric and <= pairSum (11c wide -> no clamp).
 		const compHalf = v2LegBidTicks(
-			{ bid: 300, ask: 500 }, // 20c wide -> falls back to complement_b
+			{ bid: 495, ask: 605 }, // 11c wide -> falls back to complement_b
 			{ bid: 499, ask: 500 }, // midB = 499.5 -> midA = 500.5
 			1000,
 			{ pairSum: 0.98, maxSpreadCents: 10 },
@@ -4135,6 +4135,46 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 			fairSource: "complement_b",
 			bidTicks: [490, 489],
 		});
+		// Wide/asymmetric books clamp each leg to top.bid (bug.5340).
+		expect(
+			v2LegBidTicks(
+				{ bid: 300, ask: 500 }, // 20c wide -> complement_b, raw 490 clamped to 300
+				{ bid: 499, ask: 500 },
+				1000,
+				{ pairSum: 0.98, maxSpreadCents: 10 },
+			),
+		).toEqual({
+			fairATicks: 500.5,
+			fairSource: "complement_b",
+			bidTicks: [300, 489],
+		});
+		// Pass #4/#5 egy1 sub-cent book: raw [776, 203] / [766, 193] clamp to [761, 188].
+		expect(
+			v2LegBidTicks({ bid: 761, ask: 812 }, { bid: 188, ask: 239 }, 1000, {
+				pairSum: 0.98,
+				maxSpreadCents: 10,
+			})?.bidTicks,
+		).toEqual([761, 188]);
+		expect(
+			v2LegBidTicks({ bid: 761, ask: 812 }, { bid: 188, ask: 239 }, 1000, {
+				pairSum: 0.98,
+				maxSpreadCents: 10,
+				minHalfSpreadCents: 2,
+			})?.bidTicks,
+		).toEqual([761, 188]);
+		// scale=100 wide and asymmetric books clamp each leg to top.bid.
+		expect(
+			v2LegBidTicks({ bid: 47, ask: 52 }, { bid: 48, ask: 53 }, 100, {
+				pairSum: 0.98,
+				maxSpreadCents: 10,
+			})?.bidTicks,
+		).toEqual([47, 48]);
+		expect(
+			v2LegBidTicks({ bid: 30, ask: 50 }, { bid: 49, ask: 51 }, 100, {
+				pairSum: 0.98,
+				maxSpreadCents: 10,
+			})?.bidTicks,
+		).toEqual([30, 49]);
 		// scale=1000 pairSum=0.99 without vs with minHalfSpreadCents=1
 		expect(
 			v2LegBidTicks({ bid: 499, ask: 501 }, { bid: 499, ask: 501 }, 1000, {
@@ -4197,6 +4237,229 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 			[A, 0.499],
 			[B, 0.481],
 		]);
+	});
+
+	it("v2 top.bid clamp preserves SAME_RULE_NO_CHURN on scale=100 and scale=1000 (bug.5340)", () => {
+		const wideCentTokens = [
+			token(A, "Lakers", 0.47, 0.52, 0.01),
+			token(B, "Celtics", 0.48, 0.53, 0.01),
+		];
+		const centPlan = plan(input({ tokens: wideCentTokens }), V2);
+		expect(centPlan.quotes.map((q) => [q.tokenId, q.limitPrice])).toEqual([
+			[A, 0.47],
+			[B, 0.48],
+		]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: wideCentTokens,
+					ownOrders: centPlan.quotes.map((q, i) =>
+						order(`v2c-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				V2,
+			),
+		).toEqual([]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: wideCentTokens,
+					ownOrders: [order("v2c-a", A, 0.48), order("v2c-b", B, 0.49)],
+				},
+				V2,
+			),
+		).toEqual([
+			{ orderId: "v2c-a", tokenId: A, level: 0, reason: "stale_bid" },
+			{ orderId: "v2c-b", tokenId: B, level: 0, reason: "stale_bid" },
+		]);
+
+		const egy1Tokens = [
+			token(A, "Lakers", 0.761, 0.812, 0.001),
+			token(B, "Celtics", 0.188, 0.239, 0.001),
+		];
+		// B @ 0.188 bumps common size to 6 sh ($1 min notional), so raise inventoryCapShares above 6.
+		const egy1Cfg: MarketMakerConfig = { ...V2, inventoryCapShares: 10 };
+		const subPlan = plan(input({ tokens: egy1Tokens }), egy1Cfg);
+		expect(subPlan.quotes.map((q) => [q.tokenId, q.limitPrice])).toEqual([
+			[A, 0.761],
+			[B, 0.188],
+		]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: egy1Tokens,
+					ownOrders: subPlan.quotes.map((q, i) =>
+						order(`v2s-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				egy1Cfg,
+			),
+		).toEqual([]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: egy1Tokens,
+					ownOrders: [order("v2s-a", A, 0.776), order("v2s-b", B, 0.203)],
+				},
+				egy1Cfg,
+			),
+		).toEqual([
+			{ orderId: "v2s-a", tokenId: A, level: 0, reason: "stale_bid" },
+			{ orderId: "v2s-b", tokenId: B, level: 0, reason: "stale_bid" },
+		]);
+	});
+
+	it("maxUnhedgedCostUsd uses unmatchedHeavyBasis when hedgeCapBasis is unmatched, with VWAP fallback and ABSENT_IS_OLD (bug.5340)", () => {
+		// Heavy A holds 5 paired @ 0.30 + 3 unmatched @ 0.70 + 4 newest unmatched @ 0.50 (12 sh, cost $5.60).
+		// Whole-token VWAP = 5.60/12 ($0.4667) -> 7 * VWAP + $2.45 = $5.72 <= $6.00 (would allow A).
+		// Newest-lot-only = 7 * 0.50 + $2.45 = $5.95 <= $6.00 (would also allow A).
+		// unmatchedHeavyBasis max lot price in newest 7 unmatched shares = $0.70 -> 7 * 0.70 + $2.45 = $7.35 > $6.00 (withholds A).
+		const cases = [
+			{
+				label: "scale=100",
+				tokens: complementary(49, 51, 100),
+				expectedBPrice: 0.28,
+			},
+			{
+				label: "scale=1000",
+				tokens: complementary(499, 501, 1000),
+				expectedBPrice: 0.28,
+			},
+		] as const;
+
+		for (const { label, tokens, expectedBPrice } of cases) {
+			const cfg: MarketMakerConfig = {
+				...V2,
+				inventoryCapShares: 20,
+				maxUnhedgedCostUsd: 6,
+				maxHedgePairSum: 0.98,
+				hedgeCapBasis: "unmatched",
+			};
+			const lotOut = plan(
+				input({
+					tokens,
+					account: {
+						holdings: [
+							{
+								tokenId: A,
+								shares: 12,
+								costUsdc: 5.6,
+								lots: [
+									{ shares: 5, costUsdc: 1.5 },
+									{ shares: 3, costUsdc: 2.1 },
+									{ shares: 4, costUsdc: 2.0 },
+								],
+							},
+							{ tokenId: B, shares: 5, costUsdc: 2.0 },
+						],
+						foreignExposure: [],
+						observedAtMs: NOW - 500,
+					},
+				}),
+				cfg,
+			);
+			expect(lotOut, label).toMatchObject({
+				status: "ready",
+				reason: "inventory_cap",
+				detail: "max_unhedged_cost",
+			});
+			expect(
+				lotOut.quotes.map((q) => [q.tokenId, q.limitPrice]),
+				label,
+			).toEqual([[B, expectedBPrice]]);
+			expect(lotOut.diagnostics.withheldTokenId, label).toBe(A);
+			expect(lotOut.diagnostics.hedgeCapBound, label).toBe(true);
+
+			// Missing lots fall back to whole-token VWAP ($5.72 <= $6.00 -> both legs quote).
+			const missingLotsOut = plan(
+				input({
+					tokens,
+					account: {
+						holdings: [
+							{ tokenId: A, shares: 12, costUsdc: 5.6 },
+							{ tokenId: B, shares: 5, costUsdc: 2.0 },
+						],
+						foreignExposure: [],
+						observedAtMs: NOW - 500,
+					},
+				}),
+				cfg,
+			);
+			expect(
+				missingLotsOut.quotes.map((q) => q.tokenId),
+				`${label} missing lots`,
+			).toEqual([A, B]);
+			expect(missingLotsOut.diagnostics.hedgeLotsUnknown, label).toBe(true);
+
+			// Inconsistent lots (sum 10 != 12) fall back to whole-token VWAP.
+			const badLotsOut = plan(
+				input({
+					tokens,
+					account: {
+						holdings: [
+							{
+								tokenId: A,
+								shares: 12,
+								costUsdc: 5.6,
+								lots: [
+									{ shares: 5, costUsdc: 1.5 },
+									{ shares: 5, costUsdc: 3.5 },
+								],
+							},
+							{ tokenId: B, shares: 5, costUsdc: 2.0 },
+						],
+						foreignExposure: [],
+						observedAtMs: NOW - 500,
+					},
+				}),
+				cfg,
+			);
+			expect(
+				badLotsOut.quotes.map((q) => q.tokenId),
+				`${label} inconsistent lots`,
+			).toEqual([A, B]);
+			expect(badLotsOut.diagnostics.hedgeLotsUnknown, label).toBe(true);
+
+			// ABSENT_IS_OLD: hedgeCapBasis unset keeps whole-token VWAP even when lots exist.
+			const absentCfg: MarketMakerConfig = {
+				...V2,
+				inventoryCapShares: 20,
+				maxUnhedgedCostUsd: 6,
+				maxHedgePairSum: undefined,
+				hedgeCapBasis: undefined,
+			};
+			const absentOut = plan(
+				input({
+					tokens,
+					account: {
+						holdings: [
+							{
+								tokenId: A,
+								shares: 12,
+								costUsdc: 5.6,
+								lots: [
+									{ shares: 5, costUsdc: 1.5 },
+									{ shares: 3, costUsdc: 2.1 },
+									{ shares: 4, costUsdc: 2.0 },
+								],
+							},
+							{ tokenId: B, shares: 5, costUsdc: 2.0 },
+						],
+						foreignExposure: [],
+						observedAtMs: NOW - 500,
+					},
+				}),
+				absentCfg,
+			);
+			expect(
+				absentOut.quotes.map((q) => q.tokenId),
+				`${label} hedgeCapBasis unset`,
+			).toEqual([A, B]);
+		}
 	});
 
 	it("v1 closes the 0.9c scale=1000 staleness drift gap and preserves SAME_RULE_NO_CHURN for flat and skewed orders (bug.5337)", () => {
