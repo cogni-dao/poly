@@ -263,6 +263,63 @@ class TestSandboxTapeSync(unittest.TestCase):
             self.assertFalse((cache / "preview" / "new").exists())
             self.assertTrue((cache / "preview" / "incoming").exists())
 
+    def test_download_object_with_retry_handles_r2_throttling_and_cleans_tmp(self) -> None:
+        class ThrottledError(Exception):
+            def __init__(self, code: str, status: int, msg: str = "") -> None:
+                super().__init__(msg or code)
+                self.response = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
+
+        class FlakyClient:
+            def __init__(self, outcomes: list[Exception | bytes]) -> None:
+                self.outcomes = outcomes
+                self.calls = 0
+
+            def download_file(self, _bucket: str, _key: str, dest: str) -> None:
+                idx = self.calls
+                self.calls += 1
+                outcome = self.outcomes[idx]
+                if isinstance(outcome, Exception):
+                    # Leave behind partial bytes to verify cleanup between attempts.
+                    Path(dest).write_bytes(b"partial")
+                    raise outcome
+                Path(dest).write_bytes(outcome)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp) / ".a.parquet.part"
+            sleeps: list[float] = []
+            client = FlakyClient([
+                ThrottledError("ServiceUnavailable", 503, "Reduce your rate of simultaneous reads on the same object"),
+                ThrottledError("SlowDown", 503),
+                b"ok-bytes",
+            ])
+            sync.download_object_with_retry(
+                client, "b", "k", tmp_path, max_attempts=5, base_delay_s=0.5, sleep_fn=sleeps.append, jitter_fn=lambda: 1.0
+            )
+            self.assertEqual(client.calls, 3)
+            self.assertEqual(tmp_path.read_bytes(), b"ok-bytes")
+            self.assertEqual(sleeps, [0.5, 1.0])
+
+            # Exhaustion raises and leaves no partial tmp file.
+            tmp_fail = Path(tmp) / ".b.parquet.part"
+            always_fail = FlakyClient([ThrottledError("ServiceUnavailable", 503)] * 4)
+            with self.assertRaises(ThrottledError):
+                sync.download_object_with_retry(
+                    always_fail, "b", "k", tmp_fail, max_attempts=3, sleep_fn=lambda _s: None, jitter_fn=lambda: 0.0
+                )
+            self.assertEqual(always_fail.calls, 3)
+            self.assertFalse(tmp_fail.exists())
+
+            # Non-retryable 404 fails immediately without sleeping.
+            no_retry_sleeps: list[float] = []
+            not_found = FlakyClient([ThrottledError("NoSuchKey", 404)])
+            with self.assertRaises(ThrottledError):
+                sync.download_object_with_retry(
+                    not_found, "b", "k", tmp_fail, max_attempts=5, sleep_fn=no_retry_sleeps.append
+                )
+            self.assertEqual(not_found.calls, 1)
+            self.assertEqual(no_retry_sleeps, [])
+            self.assertFalse(tmp_fail.exists())
+
     def test_cli_returns_2_when_creds_missing(self) -> None:
         rc = sync.run_cli(["list"], env={})
         self.assertEqual(rc, 2)

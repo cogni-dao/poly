@@ -20,6 +20,8 @@ const io = vi.hoisted(() => ({
 	authorizeRoute: vi.fn(),
 	startRun: vi.fn(),
 	getRunStatus: vi.fn(),
+	listRuns: vi.fn(),
+	stopRun: vi.fn(),
 	hasCap: true,
 	info: vi.fn(),
 	warn: vi.fn(),
@@ -54,7 +56,12 @@ vi.mock("@/bootstrap/http", () => ({
 vi.mock("@/bootstrap/capabilities/sandbox-backtest", () => ({
 	createSandboxBacktestCapability: () =>
 		io.hasCap
-			? { startRun: io.startRun, getRunStatus: io.getRunStatus }
+			? {
+					startRun: io.startRun,
+					getRunStatus: io.getRunStatus,
+					listRuns: io.listRuns,
+					stopRun: io.stopRun,
+				}
 			: null,
 }));
 vi.mock("@/shared/env/server-env", () => ({
@@ -65,7 +72,8 @@ vi.mock("@/shared/env/server-env", () => ({
 }));
 
 import { GET } from "@/app/api/v1/poly/backtest/[runId]/route";
-import { POST } from "@/app/api/v1/poly/backtest/route";
+import { POST as STOP } from "@/app/api/v1/poly/backtest/[runId]/stop/route";
+import { GET as LIST, POST } from "@/app/api/v1/poly/backtest/route";
 
 const RUN_ID = "11111111-2222-4333-8444-555555555555";
 const postUrl = "http://0.0.0.0:3000/api/v1/poly/backtest";
@@ -380,5 +388,117 @@ describe("GET /api/v1/poly/backtest/[runId]", () => {
 		const res = await GET(req, { params: Promise.resolve({ runId: RUN_ID }) });
 		expect(res.status).toBe(200);
 		expect((await res.json()).phase).toBe("planner_wave_1");
+	});
+});
+
+describe("GET /api/v1/poly/backtest and POST /api/v1/poly/backtest/[runId]/stop (task.1791071268)", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		io.hasCap = true;
+		io.user.mockResolvedValue({ id: "user-admin" });
+		io.adminCheck.mockResolvedValue("allow");
+		io.authorizeRoute.mockResolvedValue({
+			decision: "deny",
+			code: "policy_denied",
+			reason: "missing_grant",
+		});
+	});
+
+	it("returns 200 on deduplicated POST and 409 on idempotency_conflict", async () => {
+		io.startRun.mockResolvedValueOnce({
+			ok: true,
+			data: {
+				runId: RUN_ID,
+				status: "running",
+				phase: "syncing",
+				startedAt: "2026-12-24T00:00:00Z",
+				envPrefix: "preview/",
+				sinceHours: 24,
+				commitSha: null,
+				deduplicated: true,
+			},
+		});
+		expect((await POST(makePost("{}"))).status).toBe(200);
+
+		io.startRun.mockResolvedValueOnce({
+			ok: false,
+			status: 409,
+			error: "idempotency_conflict",
+			activeRunId: RUN_ID,
+			existingRunId: RUN_ID,
+			message: "conflict",
+		});
+		const conflict = await POST(makePost("{}"));
+		expect(conflict.status).toBe(409);
+		expect((await conflict.json()).error).toBe("idempotency_conflict");
+	});
+
+	it("validates ?limit= on GET list and authorizes via poly.backtest.list", async () => {
+		expect(
+			(
+				await LIST(
+					new Request(`${postUrl}?limit=0`, {
+						method: "GET",
+						headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+					}),
+				)
+			).status,
+		).toBe(400);
+		expect(
+			(
+				await LIST(
+					new Request(`${postUrl}?limit=51`, {
+						method: "GET",
+						headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+					}),
+				)
+			).status,
+		).toBe(400);
+
+		io.listRuns.mockResolvedValueOnce({ ok: true, data: { runs: [] } });
+		const ok = await LIST(
+			new Request(`${postUrl}?limit=10`, {
+				method: "GET",
+				headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+			}),
+		);
+		expect(ok.status).toBe(200);
+		expect(io.listRuns).toHaveBeenCalledWith(10);
+	});
+
+	it("stops a run idempotently and rejects invalid UUIDs / missing runs", async () => {
+		const req = () =>
+			new Request(`${postUrl}/${RUN_ID}/stop`, {
+				method: "POST",
+				headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+			});
+		expect(
+			(
+				await STOP(req(), {
+					params: Promise.resolve({ runId: "not-a-uuid" }),
+				})
+			).status,
+		).toBe(400);
+
+		io.stopRun.mockResolvedValueOnce({
+			ok: false,
+			status: 404,
+			error: "not_found",
+			message: "missing",
+		});
+		expect(
+			(await STOP(req(), { params: Promise.resolve({ runId: RUN_ID }) }))
+				.status,
+		).toBe(404);
+
+		io.stopRun.mockResolvedValueOnce({
+			ok: true,
+			data: { runId: RUN_ID, status: "stopped", stopped: true },
+		});
+		const stopped = await STOP(req(), {
+			params: Promise.resolve({ runId: RUN_ID }),
+		});
+		expect(stopped.status).toBe(200);
+		expect((await stopped.json()).stopped).toBe(true);
 	});
 });

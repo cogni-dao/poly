@@ -13,6 +13,6 @@
 
 /**
  * "Run market-tape backtests": node-kind, route-only scope allowing an approved
- * bearer agent (or any node admin) to launch and read hosted sandbox backtests.
+ * bearer agent (or any node admin) to start, list, read, and stop hosted sandbox backtests.
  */
 export const POLY_BACKTEST_RUN_SCOPE = "poly.backtest:run" as const;
