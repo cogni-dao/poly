@@ -428,6 +428,329 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertFalse(kill_log.exists(), msg="unowned lock must not signal PID")
             self.assertTrue(lock_dir.exists())
 
+    def test_catalog_mode_skips_convert_manages_sidecar_parses_health_and_isolates_candidate(self) -> None:
+        bash_bin = _find_bash()
+        if not _bash_has_mapfile(bash_bin):
+            self.skipTest(f"{bash_bin} lacks mapfile (bash >= 4 required)")
+
+        real_guard = Path(__file__).resolve().parent / "sandbox_patch_guard.py"
+        plan_rel = "app/src/features/algorithms/market-maker/planner/plan.ts"
+        valid_patch = (
+            f"diff --git a/{plan_rel} b/{plan_rel}\n"
+            f"--- a/{plan_rel}\n"
+            f"+++ b/{plan_rel}\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-export const VAL = 1;\n"
+            "+export const VAL = 2;\n"
+        )
+
+        def setup_repo(tmp: Path) -> Path:
+            fake_repo = tmp / "repo"
+            if (fake_repo / ".git").exists():
+                return fake_repo
+            (fake_repo / "scripts" / "quant").mkdir(parents=True)
+            (fake_repo / "app" / "src" / "features" / "algorithms" / "market-maker" / "planner").mkdir(parents=True)
+            (fake_repo / "sidecars" / "paper-trader").mkdir(parents=True)
+            shutil.copy2(RUNNER, fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh")
+            shutil.copy2(real_guard, fake_repo / "scripts" / "quant" / "sandbox_patch_guard.py")
+            (fake_repo / "app" / "package.json").write_text('{"dependencies":{"zod":"^4.1.12"}}')
+            (fake_repo / "package.json").write_text('{"devDependencies":{"tsx":"^4.20.6"}}')
+            (fake_repo / plan_rel).write_text("export const VAL = 1;\n")
+            (fake_repo / "sidecars" / "paper-trader" / "replay_tape.py").write_text("# stub\n")
+            (fake_repo / "scripts" / "quant" / "catalog_replay_meta.py").write_text("# stub\n")
+            (fake_repo / "scripts" / "quant" / "catalog-replay.ts").write_text("// stub\n")
+            (fake_repo / "scripts" / "quant" / "planner-replay.ts").write_text("// stub\n")
+            subprocess.run(["git", "-C", str(fake_repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "commit", "-q", "-m", "init"], check=True)
+            return fake_repo
+
+        def run_catalog(
+            tmp: Path,
+            run_id: str,
+            *,
+            patch_text: str | None = None,
+            fail_replay: bool = False,
+            empty_roots: bool = False,
+            replay_engine: str = "catalog",
+        ) -> tuple[int, dict, dict | None, dict]:
+            fake_repo = setup_repo(tmp)
+            root = tmp / "backtest"
+            cache = tmp / "cache"
+            cur_run = root / "runs" / run_id
+            cur_run.mkdir(parents=True)
+            req_file = cur_run / "request.json"
+            req_file.write_text(json.dumps({"runId": run_id, "replayEngine": replay_engine, "skipParity": True}))
+            if patch_text is not None:
+                (cur_run / "candidate.patch").write_text(patch_text)
+
+            venv_bin = cache / "venv" / "bin"
+            venv_bin.mkdir(parents=True, exist_ok=True)
+            (cache / "venv" / ".deps-nautilus-1.231.0-v1").write_text("")
+            node_cache = cache / "node"
+            (node_cache / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+            (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
+
+            clean_proc = tmp / "clean_proc"
+            (clean_proc / "self").mkdir(parents=True, exist_ok=True)
+            (clean_proc / "self" / "environ").write_bytes(b"PATH=/usr/bin\x00")
+
+            trace_file = cur_run / "trace.log"
+            pid_file = cur_run / "sidecar.pid"
+            env_file = cur_run / "sidecar.env"
+            roots_json = "[]" if empty_roots else '[{"root":"preview/b1","bootId":"b1","path":"/t/b1","manifestDigest":"d1","objects":1,"bytes":10,"newest":"2026-12-24T00:00:00Z"}]'
+
+            # Stub uvicorn HTTP server serving /readyz on the requested port.
+            fake_uvicorn = cur_run / "fake_uvicorn.py"
+            fake_uvicorn.write_text(
+                "import http.server, os, signal, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "port = int(args[args.index('--port') + 1])\n"
+                f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+                f"Path({str(env_file)!r}).write_text('\\n'.join(f'{{k}}={{v}}' for k, v in sorted(os.environ.items())))\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        self.send_response(200 if self.path == '/readyz' else 404)\n"
+                "        self.end_headers()\n"
+                "        self.wfile.write(b'ok')\n"
+                "    def log_message(self, *a): pass\n"
+                "srv = http.server.ThreadingHTTPServer(('127.0.0.1', port), H)\n"
+                "def _stop(_s, _f):\n"
+                "    raise SystemExit(0)\n"
+                "signal.signal(signal.SIGTERM, _stop)\n"
+                "srv.serve_forever()\n"
+            )
+
+            fake_py = venv_bin / "python"
+            fake_py.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"set -euo pipefail\n"
+                f"if [ \"${{1:-}}\" = \"-c\" ]; then echo 1.231.0; exit 0; fi\n"
+                f"if [ \"${{1:-}}\" = \"-m\" ] && [ \"${{2:-}}\" = \"uvicorn\" ]; then\n"
+                f"  echo 'uvicorn' >> '{trace_file}'\n"
+                f"  exec '{sys.executable}' '{fake_uvicorn}' \"${{@:3}}\"\n"
+                f"fi\n"
+                f"if [ \"${{1:-}}\" = \"-I\" ]; then shift; fi\n"
+                f"script=\"$1\"; shift\n"
+                f"case \"$script\" in\n"
+                f"  *sandbox_patch_guard.py)\n"
+                f"    echo \"guard:$1\" >> '{trace_file}'\n"
+                f"    if [ \"${{1:-}}\" = \"check-isolation\" ]; then\n"
+                f"      exec '{sys.executable}' -I \"$script\" check-isolation --proc-root '{clean_proc}' \"${{@:2}}\"\n"
+                f"    fi\n"
+                f"    exec '{sys.executable}' -I \"$script\" \"$@\" ;;\n"
+                f"  *sandbox_tape_sync.py) echo '{{\"roots\":{roots_json},\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10}}' ;;\n"
+                f"  *catalog_replay_meta.py)\n"
+                f"    echo \"meta:$*\" >> '{trace_file}'\n"
+                f"    out=\"\"\n"
+                f"    while [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi; done\n"
+                f"    printf '{{\"startMs\":1,\"endMs\":2,\"markets\":[]}}' > \"$out\" ;;\n"
+                f"  *sandbox_backtest_cache.py)\n"
+                f"    echo \"cache:$1\" >> '{trace_file}'\n"
+                f"    case \"$1\" in\n"
+                f"      parity-plan) echo '{{\"status\":\"skipped_requested\",\"bootsToRun\":[],\"cacheHits\":0,\"bootsChecked\":1}}' ;;\n"
+                f"      *) echo '{{}}' ;;\n"
+                f"    esac ;;\n"
+                f"  *planner-replay-tape.py) echo 'convert' >> '{trace_file}'; exit 99 ;;\n"
+                f"  *) exit 0 ;;\n"
+                f"esac\n"
+            )
+            fake_py.chmod(0o755)
+
+            fake_tsx = node_cache / "node_modules" / ".bin" / "tsx"
+            tsx_exit = "1" if fail_replay else "0"
+            fake_tsx.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"set -euo pipefail\n"
+                f"echo \"tsx:$*\" >> '{trace_file}'\n"
+                f"leaked=\"\"\n"
+                f"for k in POLY_TAPE_S3_READ_SECRET POLY_TAPE_S3_READ_KEY_ID SANDBOX_EXECD_TOKEN GH_TOKEN AWS_SECRET_ACCESS_KEY; do\n"
+                f"  if [ -n \"${{!k:-}}\" ]; then leaked=\"${{leaked}}${{k}},\"; fi\n"
+                f"done\n"
+                f"val=\"$(cat app/src/features/algorithms/market-maker/planner/plan.ts)\"\n"
+                f"echo 'catalog health: bootChanges 1, tapeGaps 2, feedGapUnknownEvents 3, readErrors 0, instrumentUpdates 5, bookResets 1, stateLostEvents 0, accountFaults 0, placeRefused 4 {{\"post_only\":3,\"min_size\":1}}'\n"
+                f"echo \"summary R: val=[${{val}}] leaked=[${{leaked}}]\"\n"
+                f"exit {tsx_exit}\n"
+            )
+            fake_tsx.chmod(0o755)
+
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "BACKTEST_ROOT": str(root),
+                "BACKTEST_CACHE_DIR": str(cache),
+                "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                "POLY_TAPE_S3_BUCKET": "bucket",
+                "POLY_TAPE_S3_READ_KEY_ID": "secret-key",
+                "POLY_TAPE_S3_READ_SECRET": "secret-val",
+                "SANDBOX_EXECD_TOKEN": "execd-tok",
+                "GH_TOKEN": "gh-tok",
+                "AWS_SECRET_ACCESS_KEY": "aws-tok",
+            }
+            res = subprocess.run([bash_bin, str(fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(req_file)], env=env, capture_output=True, text=True)
+            status = json.loads((cur_run / "status.json").read_text())
+            summary = json.loads((cur_run / "summary.json").read_text()) if (cur_run / "summary.json").exists() else None
+            planner_out = (cur_run / "planner-replay.txt").read_text() if (cur_run / "planner-replay.txt").exists() else ""
+            trace = trace_file.read_text() if trace_file.exists() else ""
+            sidecar_pid = int(pid_file.read_text()) if pid_file.exists() else None
+            sidecar_env = env_file.read_text() if env_file.exists() else ""
+            self.assertFalse((cur_run / "work").exists())
+            return res.returncode, status, summary, {
+                "trace": trace,
+                "planner_out": planner_out,
+                "sidecar_pid": sidecar_pid,
+                "sidecar_env": sidecar_env,
+                "stderr": res.stderr,
+            }
+
+        def assert_pid_dead(pid: int | None) -> None:
+            self.assertIsNotNone(pid)
+            assert pid is not None
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+
+            # 1. Invalid replayEngine fails closed with invalid_request.
+            rc_inv, st_inv, sum_inv, _ = run_catalog(tmp, "77777777-1111-4111-8111-111111111111", replay_engine="bogus")
+            self.assertEqual(rc_inv, 1)
+            self.assertEqual(st_inv["errorCode"], "invalid_request")
+            self.assertIsNone(sum_inv)
+
+            # 2. Empty synced roots fails closed with no_tape_roots.
+            rc_emp, st_emp, sum_emp, _ = run_catalog(tmp, "77777777-2222-4222-8222-222222222222", empty_roots=True)
+            self.assertEqual(rc_emp, 1)
+            self.assertEqual(st_emp["errorCode"], "no_tape_roots")
+            self.assertIsNone(sum_emp)
+
+            # 3. Catalog + candidatePatch succeeds, skips convert/capture cache, isolates env, stops sidecar, parses catalogHealth.
+            rc_ok, st_ok, sum_ok, info_ok = run_catalog(tmp, "77777777-3333-4333-8333-333333333333", patch_text=valid_patch)
+            self.assertEqual(rc_ok, 0, msg=f"{st_ok} {info_ok['stderr']}")
+            assert sum_ok is not None
+            self.assertEqual(sum_ok["replayEngine"], "catalog")
+            self.assertEqual(sum_ok["waves"], 1)
+            self.assertEqual(sum_ok["maxWaveBytes"], 0)
+            self.assertIsNone(sum_ok["convertPeakKb"])
+            self.assertEqual(sum_ok["captureCacheHits"], 0)
+            self.assertEqual(sum_ok["captureCacheMisses"], 0)
+            self.assertEqual(sum_ok["captureCacheBytes"], 0)
+            self.assertEqual(sum_ok["patchedFiles"], [plan_rel])
+            self.assertEqual(
+                sum_ok["catalogHealth"],
+                {
+                    "bootChanges": 1,
+                    "tapeGaps": 2,
+                    "feedGapUnknownEvents": 3,
+                    "readErrors": 0,
+                    "instrumentUpdates": 5,
+                    "bookResets": 1,
+                    "stateLostEvents": 0,
+                    "accountFaults": 0,
+                    "placeRefused": 4,
+                    "placeRefusedByReason": {"post_only": 3, "min_size": 1},
+                },
+            )
+            self.assertNotIn("convert", info_ok["trace"])
+            self.assertNotIn("cache:capture-", info_ok["trace"])
+            self.assertNotIn("cache:replay-plan", info_ok["trace"])
+            self.assertNotIn("cache:materialize-wave", info_ok["trace"])
+            self.assertIn("meta:--roots /t/b1", info_ok["trace"])
+            self.assertNotIn("--gamma-cache", info_ok["trace"])
+            self.assertIn("--sidecar-url http://127.0.0.1:", info_ok["trace"])
+            self.assertIn("--meta ", info_ok["trace"])
+            self.assertIn("catalog-replay.ts", info_ok["trace"])
+            self.assertIn("VAL = 2;", info_ok["planner_out"])
+            self.assertIn("leaked=[]", info_ok["planner_out"])
+            self.assertIn("PAPER_FEED=catalog", info_ok["sidecar_env"])
+            self.assertIn("PAPER_CATALOG_ROOTS=/t/b1", info_ok["sidecar_env"])
+            self.assertIn("PAPER_CATALOG_STORAGE_OPTIONS=", info_ok["sidecar_env"])
+            self.assertIn("PAPER_RECORD_URI=", info_ok["sidecar_env"])
+            self.assertNotIn("POLY_TAPE_S3_", info_ok["sidecar_env"])
+            self.assertNotIn("SANDBOX_EXECD_TOKEN", info_ok["sidecar_env"])
+            self.assertNotIn("AWS_SECRET_ACCESS_KEY", info_ok["sidecar_env"])
+            assert_pid_dead(info_ok["sidecar_pid"])
+
+            # 4. Failing catalog-replay.ts still stops sidecar and marks replay_failed.
+            rc_fail, st_fail, sum_fail, info_fail = run_catalog(tmp, "77777777-4444-4444-8444-444444444444", fail_replay=True)
+            self.assertEqual(rc_fail, 1)
+            self.assertEqual(st_fail["errorCode"], "replay_failed")
+            self.assertIsNone(sum_fail)
+            assert_pid_dead(info_fail["sidecar_pid"])
+
+    def test_legacy_mode_emits_replay_engine_legacy_and_null_catalog_health(self) -> None:
+        bash_bin = _find_bash()
+        if not _bash_has_mapfile(bash_bin):
+            self.skipTest(f"{bash_bin} lacks mapfile (bash >= 4 required)")
+
+        run_id = "88888888-1111-4111-8111-111111111111"
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            fake_repo = tmp / "repo"
+            (fake_repo / "scripts" / "quant").mkdir(parents=True)
+            (fake_repo / "app").mkdir(parents=True)
+            (fake_repo / "sidecars" / "paper-trader").mkdir(parents=True)
+            shutil.copy2(RUNNER, fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh")
+            (fake_repo / "app" / "package.json").write_text('{"dependencies":{"zod":"^4.1.12"}}')
+            (fake_repo / "package.json").write_text('{"devDependencies":{"tsx":"^4.20.6"}}')
+            (fake_repo / "sidecars" / "paper-trader" / "replay_tape.py").write_text("# stub\n")
+            (fake_repo / "scripts" / "quant" / "planner-replay.ts").write_text("// stub\n")
+            root = tmp / "backtest"
+            cache = tmp / "cache"
+            cur_run = root / "runs" / run_id
+            cur_run.mkdir(parents=True)
+            req_file = cur_run / "request.json"
+            req_file.write_text(json.dumps({"runId": run_id, "skipParity": True}))
+            venv_bin = cache / "venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            (cache / "venv" / ".deps-nautilus-1.231.0-v1").write_text("")
+            node_cache = cache / "node"
+            (node_cache / "node_modules" / ".bin").mkdir(parents=True)
+            (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
+            fake_py = venv_bin / "python"
+            fake_py.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [ \"${1:-}\" = \"-c\" ]; then echo 1.231.0; exit 0; fi\n"
+                "if [ \"${1:-}\" = \"-I\" ]; then shift; fi\n"
+                "script=\"$1\"; shift\n"
+                "case \"$script\" in\n"
+                "  *sandbox_tape_sync.py) echo '{\"roots\":[{\"root\":\"preview/b1\",\"bootId\":\"b1\",\"path\":\"/t/b1\",\"manifestDigest\":\"d1\",\"objects\":1,\"bytes\":10,\"newest\":\"2026-12-24T00:00:00Z\"}],\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10}' ;;\n"
+                "  *sandbox_backtest_cache.py)\n"
+                "    case \"$1\" in\n"
+                "      parity-plan) echo '{\"status\":\"skipped_requested\",\"bootsToRun\":[],\"cacheHits\":0,\"bootsChecked\":1}' ;;\n"
+                "      capture-evict) echo '{\"cacheBytes\":10}' ;;\n"
+                "      capture-lookup) echo '{\"hit\":true,\"bootId\":\"b1\",\"dir\":\"/c\",\"files\":[{\"name\":\"e.jsonl.gz\",\"rawBytes\":10,\"gzBytes\":5}]}' ;;\n"
+                "      replay-plan) echo '{\"waves\":[[{\"bootId\":\"b1\",\"src\":\"/c/e.jsonl.gz\",\"outName\":\"b1__e.jsonl\",\"rawBytes\":10}]]}' ;;\n"
+                "      materialize-wave) echo '{\"rawBytes\":10,\"files\":1}' ;;\n"
+                "      *) echo '{}' ;;\n"
+                "    esac ;;\n"
+                "  *) exit 0 ;;\n"
+                "esac\n"
+            )
+            fake_py.chmod(0o755)
+            fake_tsx = node_cache / "node_modules" / ".bin" / "tsx"
+            fake_tsx.write_text("#!/usr/bin/env bash\necho 'summary R: ok'\n")
+            fake_tsx.chmod(0o755)
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "BACKTEST_ROOT": str(root),
+                "BACKTEST_CACHE_DIR": str(cache),
+                "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                "POLY_TAPE_S3_BUCKET": "bucket",
+                "POLY_TAPE_S3_READ_KEY_ID": "k",
+                "POLY_TAPE_S3_READ_SECRET": "s",
+            }
+            res = subprocess.run([bash_bin, str(fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(req_file)], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            summary = json.loads((cur_run / "summary.json").read_text())
+            self.assertEqual(summary["replayEngine"], "legacy")
+            self.assertIsNone(summary["catalogHealth"])
+            self.assertEqual(summary["waves"], 1)
+            self.assertEqual(summary["maxWaveBytes"], 10)
+
 
 if __name__ == "__main__":
     unittest.main()

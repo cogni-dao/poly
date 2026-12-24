@@ -14,7 +14,11 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
+	BacktestCatalogHealthSchema,
+	BacktestManifestSchema,
+	BacktestReplayEngineSchema,
 	BacktestStartInputSchema,
+	BacktestSummarySchema,
 	buildBacktestManifest,
 	computeIdempotencyKeyHash,
 	computeRequestDigest,
@@ -268,5 +272,99 @@ describe("trial metadata, requestDigest, and immutable manifest (task.1791071268
 		});
 		expect(m1.manifestSha256).toBe(m2.manifestSha256);
 		expect(m1.patchedFiles).toEqual(["a.ts", "b.ts"]);
+		expect(m1.replayEngine).toBe("legacy");
+	});
+});
+
+describe("replayEngine and catalogHealth contract (task.1791071270)", () => {
+	it("defaults replayEngine to legacy, accepts catalog, and separates request digests", () => {
+		expect(BacktestReplayEngineSchema.parse("legacy")).toBe("legacy");
+		expect(BacktestReplayEngineSchema.parse("catalog")).toBe("catalog");
+		expect(BacktestReplayEngineSchema.safeParse("other").success).toBe(false);
+
+		const legacy = BacktestStartInputSchema.parse({
+			trial: { idempotencyKey: "engine-key-0001" },
+		});
+		const catalog = BacktestStartInputSchema.parse({
+			replayEngine: "catalog",
+			trial: { idempotencyKey: "engine-key-0001" },
+		});
+		expect(legacy.replayEngine).toBe("legacy");
+		expect(catalog.replayEngine).toBe("catalog");
+		expect(computeRequestDigest(catalog, null)).not.toBe(
+			computeRequestDigest(legacy, null),
+		);
+	});
+
+	it("keeps older manifests without replayEngine readable and defaults to legacy", () => {
+		const input = BacktestStartInputSchema.parse({});
+		const manifest = buildBacktestManifest({
+			runId: "11111111-2222-4333-8444-555555555555",
+			createdAt: "2026-12-24T00:00:00Z",
+			input,
+			patchSha256: null,
+			patchedFiles: [],
+			requestDigest: computeRequestDigest(input, null),
+		});
+		const { replayEngine: _omit, ...olderManifest } = manifest;
+		const parsed = BacktestManifestSchema.parse(olderManifest);
+		expect(parsed.replayEngine).toBe("legacy");
+	});
+
+	it("validates BacktestCatalogHealthSchema and optional summary fields", () => {
+		const health = {
+			bootChanges: 1,
+			tapeGaps: 2,
+			feedGapUnknownEvents: 0,
+			readErrors: 0,
+			instrumentUpdates: 5,
+			bookResets: 1,
+			stateLostEvents: 0,
+			accountFaults: 0,
+			placeRefused: 3,
+			placeRefusedByReason: { post_only: 2, min_size: 1 },
+		};
+		expect(BacktestCatalogHealthSchema.parse(health)).toEqual(health);
+		expect(
+			BacktestCatalogHealthSchema.safeParse({ ...health, readErrors: -1 })
+				.success,
+		).toBe(false);
+
+		const baseSummary = {
+			runId: "11111111-2222-4333-8444-555555555555",
+			status: "done" as const,
+			commitSha: null,
+			envPrefix: "preview/",
+			bootId: "",
+			sinceHours: 24,
+			config: "R",
+			versus: "",
+			heapMb: 2048,
+			waveMb: 768,
+			waves: 1,
+			maxWaveBytes: 0,
+			convertPeakKb: null,
+			replayPeakKb: 1024,
+			parityPeakKb: null,
+			parityExit: 0,
+			parity: null,
+			tapeBytes: 10,
+			tapeObjects: 1,
+			roots: [],
+			plannerSummary: [],
+			durationSeconds: 1,
+			startedAt: "2026-12-24T00:00:00Z",
+			finishedAt: "2026-12-24T00:00:01Z",
+		};
+		expect(
+			BacktestSummarySchema.parse(baseSummary).replayEngine,
+		).toBeUndefined();
+		const catSummary = BacktestSummarySchema.parse({
+			...baseSummary,
+			replayEngine: "catalog",
+			catalogHealth: health,
+		});
+		expect(catSummary.replayEngine).toBe("catalog");
+		expect(catSummary.catalogHealth).toEqual(health);
 	});
 });

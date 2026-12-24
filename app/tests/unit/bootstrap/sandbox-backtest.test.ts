@@ -446,4 +446,47 @@ describe("createSandboxBacktestCapability", () => {
 		expect(missing.ok).toBe(false);
 		if (!missing.ok) expect(missing.status).toBe(404);
 	});
+
+	it("forwards replayEngine: catalog in requestPayload, manifest, and start log (task.1791071270)", async () => {
+		const logger = { info: vi.fn(), warn: vi.fn() };
+		const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body)) as {
+				envs: Record<string, string>;
+			};
+			const reqJson = JSON.parse(
+				Buffer.from(body.envs.BT_REQUEST_B64 ?? "", "base64").toString("utf8"),
+			) as Record<string, unknown>;
+			const manifestJson = JSON.parse(
+				Buffer.from(body.envs.BT_MANIFEST_B64 ?? "", "base64").toString("utf8"),
+			) as Record<string, unknown>;
+			expect(reqJson.replayEngine).toBe("catalog");
+			expect(manifestJson.replayEngine).toBe("catalog");
+			return sseResponse(
+				`${BACKTEST_LAUNCH_SENTINEL}${JSON.stringify({
+					outcome: "started",
+					runId: RUN_ID,
+					pid: 4242,
+					startedAt: "2026-12-24T00:00:00Z",
+				})}`,
+			);
+		});
+
+		const cap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+			newRunId: () => RUN_ID,
+			logger: logger as never,
+		});
+		if (!cap) throw new Error("expected capability");
+
+		const res = await cap.startRun(
+			BacktestStartInputSchema.parse({ replayEngine: "catalog" }),
+		);
+		expect(res.ok).toBe(true);
+		expect(logger.info).toHaveBeenCalledWith(
+			expect.objectContaining({
+				replayEngine: "catalog",
+			}),
+			expect.any(String),
+		);
+	});
 });

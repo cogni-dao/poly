@@ -99,6 +99,27 @@ export const BacktestTrialInputSchema = z
 
 export type BacktestTrialInput = z.infer<typeof BacktestTrialInputSchema>;
 
+export const BacktestReplayEngineSchema = z.enum(["legacy", "catalog"]);
+
+export type BacktestReplayEngine = z.infer<typeof BacktestReplayEngineSchema>;
+
+export const BacktestCatalogHealthSchema = z.object({
+	bootChanges: z.number().int().nonnegative(),
+	tapeGaps: z.number().int().nonnegative(),
+	feedGapUnknownEvents: z.number().int().nonnegative(),
+	readErrors: z.number().int().nonnegative(),
+	instrumentUpdates: z.number().int().nonnegative(),
+	bookResets: z.number().int().nonnegative(),
+	stateLostEvents: z.number().int().nonnegative(),
+	accountFaults: z.number().int().nonnegative(),
+	placeRefused: z.number().int().nonnegative(),
+	placeRefusedByReason: z
+		.record(z.string(), z.number().int().nonnegative())
+		.optional(),
+});
+
+export type BacktestCatalogHealth = z.infer<typeof BacktestCatalogHealthSchema>;
+
 export const BacktestStartInputSchema = z
 	.object({
 		envPrefix: z
@@ -132,6 +153,7 @@ export const BacktestStartInputSchema = z
 			.default(DEFAULT_BACKTEST_VERSUS),
 		heapMb: z.number().int().min(512).max(2560).default(2048),
 		waveMb: z.number().int().min(64).max(1024).default(768),
+		replayEngine: BacktestReplayEngineSchema.default("legacy"),
 		skipParity: z.boolean().default(false),
 		forceParity: z.boolean().default(false),
 		candidatePatch: z.string().min(1).max(MAX_CANDIDATE_PATCH_BYTES).optional(),
@@ -200,6 +222,7 @@ export const BacktestManifestBodySchema = z.object({
 	maxRoots: z.number().int(),
 	heapMb: z.number().int(),
 	waveMb: z.number().int(),
+	replayEngine: BacktestReplayEngineSchema.default("legacy"),
 	skipParity: z.boolean(),
 	forceParity: z.boolean(),
 	trial: BacktestTrialInputSchema.nullable(),
@@ -244,6 +267,8 @@ export const BacktestSummarySchema = z.object({
 	versus: z.string(),
 	heapMb: z.number().int(),
 	waveMb: z.number().int(),
+	replayEngine: BacktestReplayEngineSchema.optional(),
+	catalogHealth: BacktestCatalogHealthSchema.nullable().optional(),
 	waves: z.number().int().nonnegative(),
 	maxWaveBytes: z.number().int().nonnegative(),
 	convertPeakKb: z.number().int().nonnegative().nullable(),
@@ -402,6 +427,7 @@ export function computeRequestDigest(
 			versus: input.versus,
 			heapMb: input.heapMb,
 			waveMb: input.waveMb,
+			replayEngine: input.replayEngine,
 			skipParity: input.skipParity,
 			forceParity: input.forceParity,
 			commitSha: input.commitSha ?? null,
@@ -436,6 +462,7 @@ export function buildBacktestManifest(params: {
 		maxRoots: params.input.maxRoots,
 		heapMb: params.input.heapMb,
 		waveMb: params.input.waveMb,
+		replayEngine: params.input.replayEngine,
 		skipParity: params.input.skipParity,
 		forceParity: params.input.forceParity,
 		trial: params.input.trial ?? null,

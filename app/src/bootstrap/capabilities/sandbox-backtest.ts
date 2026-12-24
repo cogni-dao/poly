@@ -597,6 +597,7 @@ export function createSandboxBacktestCapability(
 				const requestPayload = {
 					runId,
 					...requestFields,
+					replayEngine: input.replayEngine,
 					patchSha256,
 					patchedFiles,
 					requestDigest,
@@ -729,6 +730,7 @@ export function createSandboxBacktestCapability(
 						sinceHours: input.sinceHours,
 						waveMb: input.waveMb,
 						heapMb: input.heapMb,
+						replayEngine: input.replayEngine,
 						skipParity: input.skipParity,
 						forceParity: input.forceParity,
 						commitSha: input.commitSha ?? null,
