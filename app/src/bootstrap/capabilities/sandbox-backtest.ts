@@ -29,13 +29,16 @@ import {
 	BACKTEST_NOTE,
 	BACKTEST_STATUS_SENTINEL,
 	BACKTEST_STOP_SENTINEL,
+	type BacktestDevelopmentReadingEntry,
 	BacktestHistoryItemSchema,
 	type BacktestHistoryResponse,
+	type BacktestManifest,
 	BacktestManifestSchema,
 	type BacktestStartInput,
 	type BacktestStartResponse,
 	type BacktestStatusResponse,
 	type BacktestStopResponse,
+	type BacktestSummary,
 	BacktestSummarySchema,
 	buildBacktestManifest,
 	computeIdempotencyKeyHash,
@@ -48,6 +51,7 @@ import {
 	scrubBacktestOutput,
 	validateCandidatePatch,
 } from "@/features/backtest/contract";
+import { evaluateDevelopmentReading } from "@/features/backtest/evaluator";
 import { getNodeName } from "@/shared/config";
 import type { ServerEnv } from "@/shared/env";
 import { EVENT_NAMES, makeLogger } from "@/shared/observability";
@@ -526,6 +530,106 @@ function asNullableInt(v: unknown): number | null {
 	return typeof v === "number" && Number.isInteger(v) ? v : null;
 }
 
+function buildCatalogDevelopmentReadings(
+	summary: BacktestSummary | null,
+	manifest: BacktestManifest | null,
+): BacktestDevelopmentReadingEntry[] | undefined {
+	if (
+		summary?.replayEngine !== "catalog" ||
+		!summary.catalogArms ||
+		summary.catalogArms.length < 2 ||
+		!manifest?.manifestSha256
+	) {
+		return undefined;
+	}
+	const ref = summary.catalogArms[0];
+	if (!ref) return undefined;
+	const entries: BacktestDevelopmentReadingEntry[] = [];
+	for (const chal of summary.catalogArms.slice(1)) {
+		const bindingCount = Math.min(ref.settledMarkets, chal.settledMarkets);
+		const invalidCounts =
+			ref.settledMarkets > ref.totalMarkets ||
+			chal.settledMarkets > chal.totalMarkets;
+		const coverage =
+			!invalidCounts && chal.totalMarkets > 0
+				? chal.settledMarkets / chal.totalMarkets
+				: 0;
+		if (
+			invalidCounts ||
+			summary.catalogHealth === null ||
+			summary.catalogHealth === undefined
+		) {
+			entries.push({
+				spec: chal.spec,
+				hash: chal.hash,
+				reading: {
+					reading: "development",
+					verdict: "unavailable",
+					refusalReasons: ["missing_lineage"],
+					relativeDelta: null,
+					absoluteReferenceNet: null,
+					absoluteChallengerNet: null,
+					challengerStillNegative: null,
+					bindingCount,
+					coverage,
+					countermetrics: null,
+					note: invalidCounts
+						? "Development replay unavailable (missing_lineage): inconsistent settledMarkets/totalMarkets."
+						: "Development replay unavailable (missing_lineage): catalogHealth is absent.",
+				},
+			});
+			continue;
+		}
+		if (ref.settledNetUsdc === null || chal.settledNetUsdc === null) {
+			entries.push({
+				spec: chal.spec,
+				hash: chal.hash,
+				reading: {
+					reading: "development",
+					verdict: "unavailable",
+					refusalReasons: ["insufficient_settled_markets"],
+					relativeDelta: null,
+					absoluteReferenceNet: null,
+					absoluteChallengerNet: null,
+					challengerStillNegative: null,
+					bindingCount,
+					coverage,
+					countermetrics: null,
+					note: "Development replay unavailable (insufficient_settled_markets): settledNetUsdc is null.",
+				},
+			});
+			continue;
+		}
+		const evaluated = evaluateDevelopmentReading({
+			mode: "development",
+			referenceManifestSha256: manifest.manifestSha256,
+			challengerManifestSha256: manifest.manifestSha256,
+			faults:
+				summary.catalogHealth.accountFaults +
+				summary.catalogHealth.readErrors +
+				summary.catalogHealth.tapeGaps,
+			coverage,
+			bindingCount,
+			referenceNet: ref.settledNetUsdc,
+			challengerNet: chal.settledNetUsdc,
+			countermetrics: {
+				pairCost: null,
+				unmatchedExposure: null,
+				settledNet: chal.settledNetUsdc,
+			},
+		});
+		entries.push({
+			spec: chal.spec,
+			hash: chal.hash,
+			reading: {
+				...evaluated,
+				refusalReasons: [...evaluated.refusalReasons],
+			},
+		});
+	}
+	return entries;
+}
+
 /** Compose the hosted backtest capability, or null when the sandbox token/origin is absent. */
 export function createSandboxBacktestCapability(
 	env: Pick<
@@ -839,6 +943,11 @@ export function createSandboxBacktestCapability(
 						"backtest process is no longer alive (killed, OOM, or sandbox restarted)";
 				}
 
+				const developmentReadings = buildCatalogDevelopmentReadings(
+					summary,
+					manifest,
+				);
+
 				return {
 					ok: true,
 					data: {
@@ -875,6 +984,9 @@ export function createSandboxBacktestCapability(
 						message: message ? scrubBacktestOutput(message, 512) : null,
 						summary,
 						manifest,
+						...(developmentReadings !== undefined
+							? { developmentReadings }
+							: {}),
 						logTail: parsed.data.logTail
 							? scrubBacktestOutput(parsed.data.logTail)
 							: null,

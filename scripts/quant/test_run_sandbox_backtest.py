@@ -475,6 +475,9 @@ class TestRunSandboxBacktest(unittest.TestCase):
             fail_replay: bool = False,
             empty_roots: bool = False,
             replay_engine: str = "catalog",
+            write_symlink_json_out: bool = False,
+            write_arms_count: int = 2,
+            inject_vmhwm_kb: int | None = None,
         ) -> tuple[int, dict, dict | None, dict]:
             fake_repo = setup_repo(tmp)
             root = tmp / "backtest"
@@ -496,6 +499,10 @@ class TestRunSandboxBacktest(unittest.TestCase):
             clean_proc = tmp / "clean_proc"
             (clean_proc / "self").mkdir(parents=True, exist_ok=True)
             (clean_proc / "self" / "environ").write_bytes(b"PATH=/usr/bin\x00")
+            fake_proc_root = cur_run / "fake_proc"
+            fake_proc_root.mkdir(parents=True, exist_ok=True)
+            secret_target = tmp / "secret-outside.json"
+            secret_target.write_text('{"arms":[{"spec":"LEAK","hash":"bad","fillsCount":0,"marketsWithFills":0,"settledMarkets":0,"totalMarkets":0,"unsettledMarkets":0}]}')
 
             trace_file = cur_run / "trace.log"
             pid_file = cur_run / "sidecar.pid"
@@ -503,6 +510,13 @@ class TestRunSandboxBacktest(unittest.TestCase):
             roots_json = "[]" if empty_roots else '[{"root":"preview/b1","bootId":"b1","path":"/t/b1","manifestDigest":"d1","objects":1,"bytes":10,"newest":"2026-12-24T00:00:00Z"}]'
 
             # Stub uvicorn HTTP server serving /readyz on the requested port.
+            hwm_stmt = (
+                f"sp = Path({str(fake_proc_root)!r}) / str(os.getpid()) / 'status'\n"
+                "sp.parent.mkdir(parents=True, exist_ok=True)\n"
+                f"sp.write_text('Name:\\tuvicorn\\nVmHWM:\\t  {inject_vmhwm_kb} kB\\n')\n"
+                if inject_vmhwm_kb is not None
+                else ""
+            )
             fake_uvicorn = cur_run / "fake_uvicorn.py"
             fake_uvicorn.write_text(
                 "import http.server, os, signal, sys\n"
@@ -510,6 +524,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 "args = sys.argv[1:]\n"
                 "port = int(args[args.index('--port') + 1])\n"
                 f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+                f"{hwm_stmt}"
                 f"Path({str(env_file)!r}).write_text('\\n'.join(f'{{k}}={{v}}' for k, v in sorted(os.environ.items())))\n"
                 "class H(http.server.BaseHTTPRequestHandler):\n"
                 "    def do_GET(self):\n"
@@ -562,10 +577,28 @@ class TestRunSandboxBacktest(unittest.TestCase):
 
             fake_tsx = node_cache / "node_modules" / ".bin" / "tsx"
             tsx_exit = "1" if fail_replay else "0"
+            if write_symlink_json_out:
+                json_out_block = f"if [ -n \"$json_out\" ]; then ln -sfn '{secret_target}' \"$json_out\"; fi\n"
+            else:
+                json_out_block = (
+                    "if [ -n \"$json_out\" ]; then\n"
+                    f"  '{sys.executable}' -c \"\n"
+                    "import json, sys\n"
+                    f"arms = [{{'spec': f'R{{i}}', 'hash': 'a'*64, 'fillsCount': i, 'marketsWithFills': 1, 'settledMarkets': 1, 'totalMarkets': 2, 'settledNetUsdc': float('nan') if i == 1 else float(i), 'unsettledMarkets': 1, 'markout60sMeanCents': 0.5, 'markout300sMeanCents': float('inf') if i == 0 else None, 'feesUsdc': 0.1, 'makerRebateUsdc': 0.02}} for i in range({write_arms_count})]\n"
+                    "open(sys.argv[1], 'w').write(json.dumps({'schemaVersion': 1, 'arms': arms}))\n"
+                    "\" \"$json_out\"\n"
+                    "fi\n"
+                )
             fake_tsx.write_text(
                 f"#!/usr/bin/env bash\n"
                 f"set -euo pipefail\n"
                 f"echo \"tsx:$*\" >> '{trace_file}'\n"
+                f"json_out=\"\"\n"
+                f"args=(\"$@\")\n"
+                f"for ((i=0; i<${{#args[@]}}; i++)); do\n"
+                f"  if [ \"${{args[$i]}}\" = \"--json-out\" ]; then json_out=\"${{args[$((i+1))]}}\"; fi\n"
+                f"done\n"
+                f"{json_out_block}"
                 f"leaked=\"\"\n"
                 f"for k in POLY_TAPE_S3_READ_SECRET POLY_TAPE_S3_READ_KEY_ID SANDBOX_EXECD_TOKEN GH_TOKEN AWS_SECRET_ACCESS_KEY; do\n"
                 f"  if [ -n \"${{!k:-}}\" ]; then leaked=\"${{leaked}}${{k}},\"; fi\n"
@@ -581,6 +614,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "BACKTEST_ROOT": str(root),
                 "BACKTEST_CACHE_DIR": str(cache),
+                "BACKTEST_PROC_ROOT": str(fake_proc_root),
                 "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
                 "POLY_TAPE_S3_BUCKET": "bucket",
                 "POLY_TAPE_S3_READ_KEY_ID": "secret-key",
@@ -626,11 +660,23 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertEqual(st_emp["errorCode"], "no_tape_roots")
             self.assertIsNone(sum_emp)
 
-            # 3. Catalog + candidatePatch succeeds, skips convert/capture cache, isolates env, stops sidecar, parses catalogHealth.
-            rc_ok, st_ok, sum_ok, info_ok = run_catalog(tmp, "77777777-3333-4333-8333-333333333333", patch_text=valid_patch)
+            # 3. Catalog + candidatePatch succeeds, skips convert/capture cache, isolates env, stops sidecar, parses catalogHealth, VmHWM, bounded catalogArms.
+            rc_ok, st_ok, sum_ok, info_ok = run_catalog(
+                tmp,
+                "77777777-3333-4333-8333-333333333333",
+                patch_text=valid_patch,
+                write_arms_count=22,
+                inject_vmhwm_kb=512000,
+            )
             self.assertEqual(rc_ok, 0, msg=f"{st_ok} {info_ok['stderr']}")
             assert sum_ok is not None
             self.assertEqual(sum_ok["replayEngine"], "catalog")
+            self.assertEqual(sum_ok["sidecarPeakKb"], 512000)
+            self.assertEqual(sum_ok["replayPeakKb"], 512000)
+            self.assertEqual(len(sum_ok["catalogArms"]), 20)
+            self.assertIsNone(sum_ok["catalogArms"][0]["markout300sMeanCents"])
+            self.assertIsNone(sum_ok["catalogArms"][1]["settledNetUsdc"])
+            self.assertEqual(sum_ok["catalogArms"][2]["settledNetUsdc"], 2.0)
             self.assertEqual(sum_ok["waves"], 1)
             self.assertEqual(sum_ok["maxWaveBytes"], 0)
             self.assertIsNone(sum_ok["convertPeakKb"])
@@ -661,9 +707,13 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertNotIn("--gamma-cache", info_ok["trace"])
             self.assertIn("--sidecar-url http://127.0.0.1:", info_ok["trace"])
             self.assertIn("--meta ", info_ok["trace"])
+            self.assertIn("--json-out ", info_ok["trace"])
             self.assertIn("catalog-replay.ts", info_ok["trace"])
             self.assertIn("VAL = 2;", info_ok["planner_out"])
             self.assertIn("leaked=[]", info_ok["planner_out"])
+            self.assertIn("HOME=", info_ok["sidecar_env"])
+            self.assertIn("TMPDIR=", info_ok["sidecar_env"])
+            self.assertIn("/work/sidecar-tmp", info_ok["sidecar_env"])
             self.assertIn("PAPER_FEED=catalog", info_ok["sidecar_env"])
             self.assertIn("PAPER_CATALOG_ROOTS=/t/b1", info_ok["sidecar_env"])
             self.assertIn("PAPER_CATALOG_STORAGE_OPTIONS=", info_ok["sidecar_env"])
@@ -673,7 +723,19 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertNotIn("AWS_SECRET_ACCESS_KEY", info_ok["sidecar_env"])
             assert_pid_dead(info_ok["sidecar_pid"])
 
-            # 4. Failing catalog-replay.ts still stops sidecar and marks replay_failed.
+            # 4. Symlinked --json-out is refused (never followed) and emits catalogArms=null.
+            rc_sym, st_sym, sum_sym, info_sym = run_catalog(
+                tmp,
+                "77777777-5555-4555-8555-555555555555",
+                write_symlink_json_out=True,
+            )
+            self.assertEqual(rc_sym, 0, msg=f"{st_sym} {info_sym['stderr']}")
+            assert sum_sym is not None
+            self.assertIsNone(sum_sym["catalogArms"])
+            self.assertIsNone(sum_sym["sidecarPeakKb"])
+            assert_pid_dead(info_sym["sidecar_pid"])
+
+            # 5. Failing catalog-replay.ts still stops sidecar and marks replay_failed.
             rc_fail, st_fail, sum_fail, info_fail = run_catalog(tmp, "77777777-4444-4444-8444-444444444444", fail_replay=True)
             self.assertEqual(rc_fail, 1)
             self.assertEqual(st_fail["errorCode"], "replay_failed")
@@ -748,6 +810,8 @@ class TestRunSandboxBacktest(unittest.TestCase):
             summary = json.loads((cur_run / "summary.json").read_text())
             self.assertEqual(summary["replayEngine"], "legacy")
             self.assertIsNone(summary["catalogHealth"])
+            self.assertIsNone(summary["sidecarPeakKb"])
+            self.assertIsNone(summary["catalogArms"])
             self.assertEqual(summary["waves"], 1)
             self.assertEqual(summary["maxWaveBytes"], 10)
 
