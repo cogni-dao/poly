@@ -513,6 +513,8 @@ export class GammaLiveGameClient {
 	private readonly sportTagByCondition = new Map<string, string>();
 	private readonly periodGatedByCondition = new Set<string>();
 	private readonly periodGatedByEvent = new Set<string>();
+	/** bug.5338: monotonic `_cb` nonce so CloudFront max-age=300 cannot serve stale reads. */
+	private lastCacheBust = 0;
 
 	constructor(config?: GammaLiveGameClientConfig) {
 		this.baseUrl = config?.baseUrl ?? DEFAULT_GAMMA_BASE_URL;
@@ -707,6 +709,14 @@ export class GammaLiveGameClient {
 		Promise<GammaMarketGame | null>
 	>();
 
+	private nextCacheBust(): string {
+		this.lastCacheBust = Math.max(
+			Math.max(0, Math.floor(this.now())),
+			this.lastCacheBust + 1,
+		);
+		return String(this.lastCacheBust);
+	}
+
 	/**
 	 * The game state of one condition's market; null when Gamma has no such market.
 	 * A caller that finds a read of the same condition in flight joins it (and calls
@@ -725,6 +735,10 @@ export class GammaLiveGameClient {
 		}
 		const url = new URL("/markets", this.baseUrl);
 		url.searchParams.set("condition_ids", conditionId);
+		// bug.5338: CloudFront serves `cache-control: public, max-age=300` and ignores
+		// `Cache-Control: no-cache` request headers; `_cb` bypasses CDN caching while
+		// keeping bug.5316 single-flight so joiners share one request and nonce.
+		url.searchParams.set("_cb", this.nextCacheBust());
 		const read: Promise<GammaMarketGame | null> = this.read(url)
 			.then(
 				(games) =>
@@ -756,6 +770,9 @@ export class GammaLiveGameClient {
 			for (const id of ids) url.searchParams.append("condition_ids", id);
 			url.searchParams.set("closed", closed);
 			url.searchParams.set("limit", String(PAGE_LIMIT));
+			// bug.5338: CloudFront serves `cache-control: public, max-age=300` and ignores
+			// `Cache-Control: no-cache` request headers; `_cb` bypasses CDN per request.
+			url.searchParams.set("_cb", this.nextCacheBust());
 			if (requests) requests.count += 1;
 			return this.read(url);
 		};

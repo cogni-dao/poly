@@ -237,7 +237,11 @@ describe("createMakerRiskMarks (bug.5289)", () => {
 });
 
 describe("GammaLiveGameClient.readMarkets (bug.5289)", () => {
-	function gamma(open: readonly string[], closed: readonly string[]) {
+	function gamma(
+		open: readonly string[],
+		closed: readonly string[],
+		now?: () => number,
+	) {
 		const urls: URL[] = [];
 		const market = (conditionId: string, isClosed: boolean) => ({
 			conditionId,
@@ -257,7 +261,13 @@ describe("GammaLiveGameClient.readMarkets (bug.5289)", () => {
 				.map((id) => market(id, wantClosed));
 			return new Response(JSON.stringify(body), { status: 200 });
 		}) as unknown as typeof fetch;
-		return { client: new GammaLiveGameClient({ fetchImpl }), urls };
+		return {
+			client: new GammaLiveGameClient({
+				fetchImpl,
+				...(now ? { now } : {}),
+			}),
+			urls,
+		};
 	}
 
 	it("skips closed=true when the open call returned every id", async () => {
@@ -292,5 +302,44 @@ describe("GammaLiveGameClient.readMarkets (bug.5289)", () => {
 		expect(urls[1]?.searchParams.get("closed")).toBe("true");
 		expect(urls[1]?.searchParams.getAll("condition_ids")).toEqual(["0xb"]);
 		expect(requests.count).toBe(2);
+	});
+
+	it("emits distinct monotonic _cb params on closed=false and closed=true calls while preserving batching and open-only skip (bug.5338)", async () => {
+		const frozenNow = 1_700_000_000_000;
+		const { client: openOnly, urls: openOnlyUrls } = gamma(
+			["0xa", "0xb"],
+			[],
+			() => frozenNow,
+		);
+		await openOnly.readMarkets(["0xa", "0xb"]);
+		expect(openOnlyUrls.map((u) => u.searchParams.get("closed"))).toEqual([
+			"false",
+		]);
+		expect(openOnlyUrls.map((u) => u.searchParams.get("_cb"))).toEqual([
+			String(frozenNow),
+		]);
+
+		const ids = Array.from({ length: 51 }, (_, i) => `0x${i}`);
+		const { client, urls } = gamma(
+			ids.slice(0, 49),
+			ids.slice(49),
+			() => frozenNow,
+		);
+		await client.readMarkets([...ids, "0x0"]);
+		expect(urls.map((u) => u.searchParams.get("closed"))).toEqual([
+			"false",
+			"true",
+			"false",
+			"true",
+		]);
+		expect(
+			urls.map((u) => u.searchParams.getAll("condition_ids").length),
+		).toEqual([50, 1, 1, 1]);
+		expect(urls.map((u) => u.searchParams.get("_cb"))).toEqual([
+			String(frozenNow),
+			String(frozenNow + 1),
+			String(frozenNow + 2),
+			String(frozenNow + 3),
+		]);
 	});
 });
