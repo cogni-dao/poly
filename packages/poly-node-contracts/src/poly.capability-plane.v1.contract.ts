@@ -433,6 +433,8 @@ export const PolyAlgorithmSlateSchema = z.object({
 			admitted: z.boolean(),
 			observerReady: z.boolean(),
 			busy: z.boolean(),
+			busyPhase: z.enum(["stopping", "starting"]).nullable().optional(),
+			busyMs: z.number().int().nonnegative().nullable().optional(),
 			inflight: z.number().int().nonnegative(),
 			sweeping: z.boolean(),
 			sweepAttempts: z.number().int().nonnegative(),

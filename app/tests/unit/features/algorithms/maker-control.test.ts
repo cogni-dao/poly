@@ -5365,8 +5365,11 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 			expect(blocked.length).toBeGreaterThanOrEqual(1);
 			expect(blocked[0]?.[0]).toMatchObject({
 				busy: true,
+				busyPhase: "stopping",
 				billing_account_id: "acct",
 			});
+			expect(typeof blocked[0]?.[0]?.busyMs).toBe("number");
+			expect(blocked[0]?.[0]?.busyMs as number).toBeGreaterThanOrEqual(0);
 			// The stop settles: the lane starts, the re-enable line is written, no more blocked lines.
 			// The account read carries the same facts, from the database, not from logs.
 			const shown = slateWrites.at(-1)?.reenableBlocked as
@@ -5376,12 +5379,15 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 				admitted: false,
 				observerReady: false,
 				busy: true,
+				busyPhase: "stopping",
 				inflight: 0,
 				bootFailures: 0,
 				sweep: { notQuiet: true },
 				tornDownAt: expect.any(String),
 				checkedAt: expect.any(String),
 			});
+			expect(typeof shown?.busyMs).toBe("number");
+			expect(shown?.busyMs as number).toBeGreaterThanOrEqual(0);
 			// The account read parses the whole slate; a drifting blocker would null it.
 			expect(
 				PolyAlgorithmSlateSchema.safeParse(slateWrites.at(-1)).success,

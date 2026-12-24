@@ -383,7 +383,10 @@ export function startMakerControlRuntime(deps: {
 		string,
 		{ policyKey: string; handle: MakerObserverHandle; executedRevision: number }
 	>();
-	const busy = new Set<string>();
+	const busy = new Map<
+		string,
+		{ phase: "stopping" | "starting"; sinceMs: number }
+	>();
 	const observerBusy = new Set<string>();
 	const recovering = new Map<string, number>();
 	const orphanRecovering = new Set<string>();
@@ -857,10 +860,15 @@ export function startMakerControlRuntime(deps: {
 			sweepBackoffNow?.retryAt ?? 0,
 			bootWaitNow?.retryAt ?? 0,
 		);
+		const busyState = busy.get(account);
 		const fields = {
 			admitted: admitted.get(account) === revision,
 			observerReady: observers.has(account) && !observerBusy.has(account),
-			busy: busy.has(account),
+			busy: busyState !== undefined,
+			busyPhase: busyState?.phase ?? null,
+			busyMs: busyState
+				? Math.max(0, Math.round(nowMs - busyState.sinceMs))
+				: null,
 			inflight: inflight.get(account) ?? 0,
 			sweeping: recovering.has(account),
 			sweepAttempts: sweepBackoffNow?.attempts ?? 0,
@@ -877,6 +885,7 @@ export function startMakerControlRuntime(deps: {
 			oldestWrite === null ? null : Math.round(nowMs - oldestWrite);
 		// A change writes at once; an unchanged blocker repeats every minute.
 		const {
+			busyMs: _bm,
 			sweeping: _s,
 			sweepAttempts: _a,
 			retryInMs: _r,
@@ -1007,7 +1016,7 @@ export function startMakerControlRuntime(deps: {
 				!busy.has(account)
 			) {
 				stops.delete(account);
-				busy.add(account);
+				busy.set(account, { phase: "stopping", sinceMs: performance.now() });
 				// bug.5268: a stale read is lost knowledge, not an Off, so its stop keeps
 				// the active games; Off, a revision or a policy change still end them.
 				const staleStop =
@@ -1150,7 +1159,7 @@ export function startMakerControlRuntime(deps: {
 					performance.now() < backoff.retryAt
 				)
 					continue;
-				busy.add(account);
+				busy.set(account, { phase: "starting", sinceMs: performance.now() });
 				if (observeBoot && existingObserver)
 					existingObserver.executedRevision = row.revision;
 				const startExecution = observeBoot
