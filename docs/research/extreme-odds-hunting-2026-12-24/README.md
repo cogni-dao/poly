@@ -1,6 +1,6 @@
 # Extreme Odds Hunting — Empirical Analysis (story.5064)
 
-Generated: `2026-12-24T19:16:34.173Z` by [`scripts/quant/extreme-odds-analyze.mjs`](../../../scripts/quant/extreme-odds-analyze.mjs).
+Generated: `2026-12-24T19:22:07.754Z` by [`scripts/quant/extreme-odds-analyze.mjs`](../../../scripts/quant/extreme-odds-analyze.mjs).
 Source dataset: `3,200` closed resolved 2-outcome sports markets (out of `19,356` clean universe markets), `712,096` tick-level trades from Polymarket Data API v2, `14.58`-day span (`2026-12-10` to `2026-12-24`).
 Live taker fee confirmed `20/20` via `/clob-markets`: `fd = {"r":0.05,"e":1,"to":true}` → `0.05 × p × (1 - p)` per share; post-only maker fee `0`.
 Case study `itf-smiej1-makhlo1-2026-12-24` (`closed: false`) is **excluded from all aggregate and holdout statistics** and analyzed separately below.
@@ -244,7 +244,7 @@ Case study `itf-smiej1-makhlo1-2026-12-24` (`closed: false`) is **excluded from 
 
 ## 10. Three Quant Traps Exposed (Before Shipping Any Algo)
 
-1. **Reactive post-touch adverse selection**: waiting 15–60s after `<= 9¢` loses `-24% to -53%` across all bands (`-35.1%` M30, `t = -5.25`).
+1. **Reactive post-touch adverse selection**: waiting 15–60s after `<= 9¢` loses `-24.3% to -40.6%` across fill modes (`-35.1%` M30 through1, `t = -5.25`).
 2. **Lifetime volume look-ahead ("comeback-induced volume")**: winners attract `2.55×` more *post-drop* volume (`$21108.19` vs `$8271.61` losers median), while *pre-drop* volume is **lower** for winners (`$1780.81` vs `$1840.56`).
 3. **`lastNonExtremeTradeTs` clock leak**: dead losers stop trading above 10¢ immediately, faking `+116.5%` ROI when true `closedSec - t0 >= 60m` is still `-16.0%`.
 
@@ -260,22 +260,21 @@ Case study `itf-smiej1-makhlo1-2026-12-24` (`closed: false`) is **excluded from 
 | [PIT] Pre-t0 vol >= $5k (rem>=75%) | 14/78 | 17.9% | +99.4% (2.04) | +118.3% | +51.5% |
 | [PIT] Pre-game vol >= $2k (rem>=75%) | 15/91 | 16.5% | +83.2% (1.91) | +82.2% | +85.2% |
 
-## 11. 825-Market Pure Soccer Draw Census (`0` Gamma Calls, `0` HTTP 429s)
+## 11. 823-Market Pure Soccer Draw Census (`0` Gamma Calls, `0` HTTP 429s)
 
-Census fetched `832` raw draw markets (`825` soccer + `7` cricket excluded), `372/372` Stage B eligible fetched (`727` Data API requests, `0` 429s, `0` errors). Total soccer draws with cached Stage B trades: `542` (`325` overlapping base sample, **`217` strictly non-overlapping OOS draws**).
+Census fetched `832` raw draw markets (`823` pure soccer + `9` non-soccer excluded: cricket/chess), `372/372` Stage B eligible fetched (`727` Data API requests, `0` 429s, `0` errors). Total soccer draws with cached Stage B trades: `542` (`325` overlapping base sample, **`217` strictly non-overlapping OOS draws**). Stage B was harvested with `stageBMinRem = 0.50` (`0` skipped OOS draws with PIT `estRem >= 0.5`), so widening below `50%` is deferred to Stage 1.
 
 | Slice | `9¢` `w/n` (ROI, `t`) | `9¢` Holdout | `12¢` `w/n` (ROI, `t`) | `12¢` Holdout |
 | --- | --- | --- | --- | --- |
-| All 832 Draws · rem>=50% | 14/124 (+25.4%, 0.8) | +62.6% | 20/148 (+12.6%, 0.54) | +56.3% |
-| All 832 Draws · rem>=75% | 5/49 (+13.4%, 0.28) | +23.5% | 10/62 (+34.4%, 0.88) | +25.0% |
-| All 832 Draws · rem>=25% | 18/235 (-14.9%, -0.77) | +9.6% | 22/245 (-25.2%, -1.65) | +8.2% |
+| All Pure Soccer Draws · rem>=50% | 14/124 (+25.4%, 0.8) | +62.6% | 20/148 (+12.6%, 0.54) | +56.3% |
+| All Pure Soccer Draws · rem>=75% | 5/49 (+13.4%, 0.28) | +23.5% | 10/62 (+34.4%, 0.88) | +25.0% |
 | Non-Overlap OOS Draws · rem>=50% | 8/79 (+12.5%, 0.33) | +70.9% | 13/93 (+16.5%, 0.55) | +48.8% |
 | Non-Overlap OOS Draws · rem>=75% | 3/33 (+1.0%, 0.02) | +70.9% | 7/38 (+53.5%, 1.01) | -24.2% |
 | Base-Sample Draws · rem>=50% | 6/45 (+48.1%, 0.85) | +48.1% | 7/55 (+6.1%, 0.16) | +66.7% |
 | Draws · EU-top-soccer · rem>=50% | 5/54 (+2.9%, 0.07) | -7.4% | 7/63 (-7.4%, -0.22) | +78.6% |
-| Draws · Non-EU soccer · rem>=50% | 9/70 (+42.9%, 0.96) | +91.6% | 13/85 (+27.5%, 0.84) | +47.1% |
+| Draws · Non-EU-top soccer · rem>=50% | 9/70 (+42.9%, 0.96) | +91.6% | 13/85 (+27.5%, 0.84) | +47.1% |
 | Draws · pre-game >= 25% · rem>=50% | 6/54 (+23.5%, 0.49) | +48.1% | 10/78 (+6.8%, 0.22) | +51.5% |
-| Draws · pre-game < 25% · rem>=50% | 8/70 (+27.0%, 0.63) | +70.9% | 12/88 (+13.6%, 0.44) | +66.7% |
+| Draws · pre-game < 25% · rem>=50% | 8/70 (+27.0%, 0.63) | +70.9% | 10/70 (+19.1%, 0.54) | +60.3% |
 | Draws · PIT pre-game vol >= $1k · rem>=50% | 4/32 (+38.9%, 0.59) | -100.0% | 7/45 (+29.6%, 0.65) | -35.9% |
 
 ## 12. Inverse Favorite-Fade Check (Buy `91¢–95¢` Favorite w/ Live Fee)
@@ -290,6 +289,6 @@ Census fetched `832` raw draw markets (`825` soccer + `7` cricket excluded), `37
 
 ## 13. Back + Sandbox + Forward Validation Plan (Gate Before Building Any Algo)
 
-1. **Stage 1 — Back Research (rate-limit safe `<= 5 rps`, two-stage cache)**: expand Soccer Draw (non-EU focus), Heavy-Fav `>= 65%` early collapses, and Non-US ML `rem >= 75%` to a 60-day historical window; target `>= 100` Heavy-Fav fills, `>= 1,000` Draw/Non-US fills, and verify L2 fill depth & queue place.
+1. **Stage 1 — Back Research (rate-limit safe `<= 5 rps`, two-stage cache)**: expand Soccer Draw (non-EU-top focus), Heavy-Fav `>= 65%` early collapses, and Non-US ML `rem >= 75%` to a 60-day historical window; target `>= 100` Heavy-Fav fills, `>= 1,000` Draw/Non-US fills, and verify L2 fill depth & queue place.
 2. **Stage 2 — Selector Verification + Hosted Sandbox Replay**: unit-test an offline selector against cached snapshots (assert zero US-major, zero spreads, per-token `pregameProb`, PIT volume only, zero lifetime-volume leak), then run L2 queue-position replay on `poly-sandbox` via `scripts/quant/sandbox-backtest-run.ts` + `hosted-market-tape` (`REPLAY_CHOOSES_NEVER_JUDGES`).
 3. **Stage 3 — Forward Paper Proof Gate**: **only if** Stages 1–2 pass `quant-proof-checklist` and raise `P(exists) >= 0.5` (`poly-strategy-index` Rule 2), build and deploy the standing `8–12¢` ladder prototype on preview paper (`>= 100` settled events) before any live capital.

@@ -160,6 +160,7 @@ function normSport(m) {
 	)
 		return "esports";
 	if (sp === "cricket" || lg === "cricket") return "cricket";
+	if (sp === "chess" || lg.includes("chess") || pfx === "chess") return "chess";
 	if (sp === "darts" || lg === "darts" || pfx === "darts" || lg === "pdcdarts" || lg === "modus")
 		return "darts";
 	if (sp === "table-tennis") return "table-tennis";
@@ -637,14 +638,23 @@ export function runDeepAudit({
 			stageBOk: drawDs.meta?.stageBStats?.ok ?? 0,
 			apiRequests: drawDs.meta?.apiStats?.requests ?? 0,
 			http429: drawDs.meta?.apiStats?.http429 ?? 0,
-			errors: drawDs.meta?.apiStats?.http5xx + drawDs.meta?.apiStats?.http4xx + drawDs.meta?.apiStats?.netErrors || 0,
+			errors:
+				(drawDs.meta?.apiStats?.http5xx ?? 0) +
+				(drawDs.meta?.apiStats?.http4xx ?? 0) +
+				(drawDs.meta?.apiStats?.netErrors ?? 0),
 		};
+		let excludedNonSoccer = 0;
 		for (const m of drawDs.markets) {
-			if (normSport(m) === "cricket") continue; // exclude 7 cricket test/ODI draws so census is pure soccer draws
+			if (["cricket", "chess"].includes(normSport(m))) {
+				excludedNonSoccer++;
+				continue; // exclude cricket and chess draws so census is pure soccer draws
+			}
 			const cid = String(m.conditionId).toLowerCase();
 			const pm = prepareMarketEntry(m, tradesDir, { inBaseSample: baseCids.has(cid) });
 			if (pm) preparedDraws.push(pm);
 		}
+		drawMeta.excludedNonSoccer = excludedNonSoccer;
+		drawMeta.pureSoccerInCensus = drawMeta.totalInCensus - excludedNonSoccer;
 		drawMeta.preparedWithStageBTrades = preparedDraws.length;
 		drawMeta.overlapWithBase = preparedDraws.filter((x) => x.inBaseSample).length;
 		drawMeta.nonOverlapOos = preparedDraws.filter((x) => !x.inBaseSample).length;
@@ -792,16 +802,15 @@ export function runDeepAudit({
 		soccerDrawCensus = {
 			meta: drawMeta,
 			slices: [
-				evalDrawSlice("All 832 Draws · rem>=50%", preparedDraws, { timeCheck: (h) => h.estRem >= 0.5 }),
-				evalDrawSlice("All 832 Draws · rem>=75%", preparedDraws, { timeCheck: (h) => h.estRem >= 0.75 }),
-				evalDrawSlice("All 832 Draws · rem>=25%", preparedDraws, { timeCheck: (h) => h.estRem >= 0.25 }),
+				evalDrawSlice("All Pure Soccer Draws · rem>=50%", preparedDraws, { timeCheck: (h) => h.estRem >= 0.5 }),
+				evalDrawSlice("All Pure Soccer Draws · rem>=75%", preparedDraws, { timeCheck: (h) => h.estRem >= 0.75 }),
 				evalDrawSlice("Non-Overlap OOS Draws · rem>=50%", nonOverlap, { timeCheck: (h) => h.estRem >= 0.5 }),
 				evalDrawSlice("Non-Overlap OOS Draws · rem>=75%", nonOverlap, { timeCheck: (h) => h.estRem >= 0.75 }),
 				evalDrawSlice("Base-Sample Draws · rem>=50%", preparedDraws.filter((x) => x.inBaseSample), { timeCheck: (h) => h.estRem >= 0.5 }),
 				evalDrawSlice("Draws · EU-top-soccer · rem>=50%", preparedDraws.filter((x) => x.geo === "EU-top-soccer"), { timeCheck: (h) => h.estRem >= 0.5 }),
-				evalDrawSlice("Draws · Non-EU soccer · rem>=50%", preparedDraws.filter((x) => x.geo !== "EU-top-soccer"), { timeCheck: (h) => h.estRem >= 0.5 }),
+				evalDrawSlice("Draws · Non-EU-top soccer · rem>=50%", preparedDraws.filter((x) => x.geo !== "EU-top-soccer"), { timeCheck: (h) => h.estRem >= 0.5 }),
 				evalDrawSlice("Draws · pre-game >= 25% · rem>=50%", preparedDraws, { minPg: 0.25, timeCheck: (h) => h.estRem >= 0.5 }),
-				evalDrawSlice("Draws · pre-game < 25% · rem>=50%", preparedDraws, { minPg: 0.12, maxPg: 0.25, timeCheck: (h) => h.estRem >= 0.5 }),
+				evalDrawSlice("Draws · pre-game < 25% · rem>=50%", preparedDraws, { maxPg: 0.25, timeCheck: (h) => h.estRem >= 0.5 }),
 				evalDrawSlice("Draws · PIT pre-game vol >= $1k · rem>=50%", preparedDraws.filter((x) => x.preGameVol >= 1000), { timeCheck: (h) => h.estRem >= 0.5 }),
 			],
 		};

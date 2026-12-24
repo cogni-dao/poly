@@ -1945,6 +1945,13 @@ function renderReadme(s) {
 		const da = s.deepAudit;
 		const fp = (v) => (v === null || v === undefined ? "—" : `${v >= 0 ? "+" : ""}${(v * 100).toFixed(1)}%`);
 		const fd = (v) => (v === null || v === undefined ? "—" : `${v >= 0 ? "+$" : "-$"}${Math.abs(v).toFixed(2)}`);
+		const adv09Rois = Object.values(s.adverseSelection["0.09"].all)
+			.flatMap((byMode) => Object.values(byMode))
+			.map((x) => x.condRoi)
+			.filter((v) => Number.isFinite(v));
+		const advMin = Math.min(...adv09Rois);
+		const advMax = Math.max(...adv09Rois);
+		const cmHead = da.soccerDrawCensus?.meta;
 		lines.push(
 			`## 9. Standing Pre-Placed Bids — Peak EV vs Entry Price (\`1¢–20¢\`, 100% PIT, 0 Fee)`,
 			``,
@@ -1968,7 +1975,7 @@ function renderReadme(s) {
 			``,
 			`## 10. Three Quant Traps Exposed (Before Shipping Any Algo)`,
 			``,
-			`1. **Reactive post-touch adverse selection**: waiting 15–60s after \`<= 9¢\` loses \`-24% to -53%\` across all bands (\`-35.1%\` M30, \`t = -5.25\`).`,
+			`1. **Reactive post-touch adverse selection**: waiting 15–60s after \`<= 9¢\` loses \`${(advMax * 100).toFixed(1)}% to ${(advMin * 100).toFixed(1)}%\` across fill modes (\`${(m30_09.condRoi * 100).toFixed(1)}%\` M30 through1, \`t = ${fmtNum(m30_09.condT, 2)}\`).`,
 			`2. **Lifetime volume look-ahead ("comeback-induced volume")**: winners attract \`${(da.volAudit["9c"].winnersMedian.postCutVol / da.volAudit["9c"].losersMedian.postCutVol).toFixed(2)}×\` more *post-drop* volume (\`$${da.volAudit["9c"].winnersMedian.postCutVol}\` vs \`$${da.volAudit["9c"].losersMedian.postCutVol}\` losers median), while *pre-drop* volume is **lower** for winners (\`$${da.volAudit["9c"].winnersMedian.preCutVol}\` vs \`$${da.volAudit["9c"].losersMedian.preCutVol}\`).`,
 			`3. **\`lastNonExtremeTradeTs\` clock leak**: dead losers stop trading above 10¢ immediately, faking \`${fp(da.timeCurves["9c"].find((t) => t.bucket === "EX-POST lastNonExt>=60m")?.all.roi)}\` ROI when true \`closedSec - t0 >= 60m\` is still \`${fp(da.timeCurves["9c"].find((t) => t.bucket === "EX-POST close>=60m")?.all.roi)}\`.`,
 			``,
@@ -1976,13 +1983,13 @@ function renderReadme(s) {
 			`| --- | --- | --- | --- | --- | --- |`,
 			...da.volAudit["9c"].comparisons.map((v) => `| ${v.label} | ${v.all.wins}/${v.all.n} | ${fmtPct(v.all.winRate)} | ${fp(v.all.roi)} (${v.all.tStat}) | ${fp(v.disc.roi)} | ${fp(v.hold.roi)} |`),
 			``,
-			`## 11. 825-Market Pure Soccer Draw Census (\`0\` Gamma Calls, \`0\` HTTP 429s)`,
+			`## 11. ${cmHead ? `${cmHead.pureSoccerInCensus}-Market Pure Soccer Draw Census (\`0\` Gamma Calls, \`${cmHead.http429}\` HTTP 429s)` : "Pure Soccer Draw Census"}`,
 			``,
 		);
 		if (da.soccerDrawCensus) {
 			const cm = da.soccerDrawCensus.meta;
 			lines.push(
-				`Census fetched \`${cm.totalInCensus}\` raw draw markets (\`825\` soccer + \`7\` cricket excluded), \`${cm.stageBOk}/${cm.stageBEligible}\` Stage B eligible fetched (\`${cm.apiRequests}\` Data API requests, \`${cm.http429}\` 429s, \`${cm.errors}\` errors). Total soccer draws with cached Stage B trades: \`${cm.preparedWithStageBTrades}\` (\`${cm.overlapWithBase}\` overlapping base sample, **\`${cm.nonOverlapOos}\` strictly non-overlapping OOS draws**).`,
+				`Census fetched \`${cm.totalInCensus}\` raw draw markets (\`${cm.pureSoccerInCensus}\` pure soccer + \`${cm.excludedNonSoccer}\` non-soccer excluded: cricket/chess), \`${cm.stageBOk}/${cm.stageBEligible}\` Stage B eligible fetched (\`${cm.apiRequests}\` Data API requests, \`${cm.http429}\` 429s, \`${cm.errors}\` errors). Total soccer draws with cached Stage B trades: \`${cm.preparedWithStageBTrades}\` (\`${cm.overlapWithBase}\` overlapping base sample, **\`${cm.nonOverlapOos}\` strictly non-overlapping OOS draws**). Stage B was harvested with \`stageBMinRem = 0.50\` (\`0\` skipped OOS draws with PIT \`estRem >= 0.5\`), so widening below \`50%\` is deferred to Stage 1.`,
 				``,
 				`| Slice | \`9¢\` \`w/n\` (ROI, \`t\`) | \`9¢\` Holdout | \`12¢\` \`w/n\` (ROI, \`t\`) | \`12¢\` Holdout |`,
 				`| --- | --- | --- | --- | --- |`,
@@ -1999,7 +2006,7 @@ function renderReadme(s) {
 			``,
 			`## 13. Back + Sandbox + Forward Validation Plan (Gate Before Building Any Algo)`,
 			``,
-			`1. **Stage 1 — Back Research (rate-limit safe \`<= 5 rps\`, two-stage cache)**: expand Soccer Draw (non-EU focus), Heavy-Fav \`>= 65%\` early collapses, and Non-US ML \`rem >= 75%\` to a 60-day historical window; target \`>= 100\` Heavy-Fav fills, \`>= 1,000\` Draw/Non-US fills, and verify L2 fill depth & queue place.`,
+			`1. **Stage 1 — Back Research (rate-limit safe \`<= 5 rps\`, two-stage cache)**: expand Soccer Draw (non-EU-top focus), Heavy-Fav \`>= 65%\` early collapses, and Non-US ML \`rem >= 75%\` to a 60-day historical window; target \`>= 100\` Heavy-Fav fills, \`>= 1,000\` Draw/Non-US fills, and verify L2 fill depth & queue place.`,
 			`2. **Stage 2 — Selector Verification + Hosted Sandbox Replay**: unit-test an offline selector against cached snapshots (assert zero US-major, zero spreads, per-token \`pregameProb\`, PIT volume only, zero lifetime-volume leak), then run L2 queue-position replay on \`poly-sandbox\` via \`scripts/quant/sandbox-backtest-run.ts\` + \`hosted-market-tape\` (\`REPLAY_CHOOSES_NEVER_JUDGES\`).`,
 			`3. **Stage 3 — Forward Paper Proof Gate**: **only if** Stages 1–2 pass \`quant-proof-checklist\` and raise \`P(exists) >= 0.5\` (\`poly-strategy-index\` Rule 2), build and deploy the standing \`8–12¢\` ladder prototype on preview paper (\`>= 100\` settled events) before any live capital.`,
 			``,
