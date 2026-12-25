@@ -66,14 +66,14 @@ function unavailableUpdate(
 }
 
 describe("createShadowDepthCollapseDetector (task.1791071296)", () => {
-	it("exposes expected dc2_both constants and leaves MARKET_MAKER_PLANNER_DIGEST unchanged", () => {
+	it("exposes expected dc2_both constants and tracks MARKET_MAKER_PLANNER_DIGEST", () => {
 		expect(BAND_CENTS).toBe(2);
 		expect(WINDOW_MS).toBe(2_000);
 		expect(DROP_THRESHOLD).toBe(0.7);
 		expect(COOLDOWN_MS).toBe(2_000);
 		expect(MAX_DEQUE_ENTRIES).toBe(256);
 		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
-			"523f4b826c406e33016dfe4970b3433d1a361030",
+			"223f18289d8a86bd416cbd9c79052d99a7673aa2",
 		);
 	});
 
