@@ -744,7 +744,7 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
 
   SHARD_PLAN_JSON="${WORK_DIR}/shard-plan.json"
   if ! python3 -I - "$CATALOG_META_JSON" "$SHARD_PLAN_JSON" "$WORK_DIR" "$CATALOG_WORKERS_ENV" "$CATALOG_BASE_SIDECAR_MB" "$CATALOG_MB_PER_MARKET" "$CATALOG_TS_CLIENT_MB" "$CATALOG_RSS_PRELAUNCH_LIMIT_MB" <<'PY'
-import json, os, re, sys
+import json, math, os, re, sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -774,10 +774,17 @@ for m in markets:
 weights = {}
 for slug, items in groups.items():
     eb = event_bytes_raw.get(slug)
-    if isinstance(eb, (int, float)) and not isinstance(eb, bool) and eb > 0:
+    if isinstance(eb, (int, float)) and not isinstance(eb, bool) and math.isfinite(eb) and eb > 0:
         weights[slug] = int(eb)
     else:
-        mbytes = sum(int(m.get("bytes") or 0) for _, m in items if isinstance(m.get("bytes"), (int, float)) and not isinstance(m.get("bytes"), bool) and m.get("bytes") > 0)
+        mbytes = sum(
+            int(m.get("bytes") or 0)
+            for _, m in items
+            if isinstance(m.get("bytes"), (int, float))
+            and not isinstance(m.get("bytes"), bool)
+            and math.isfinite(m.get("bytes"))
+            and m.get("bytes") > 0
+        )
         weights[slug] = mbytes if mbytes > 0 else len(items)
 
 def pack(k):
@@ -942,6 +949,62 @@ except Exception:
     catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
   fi
 
+  kill_pid_tree() {
+    local root_pid="$1" sig_name="${2:-TERM}"
+    [[ "$root_pid" =~ ^[1-9][0-9]*$ ]] || return 0
+    python3 -I - "$root_pid" "$sig_name" <<'PY' 2>/dev/null || true
+import os, signal, subprocess, sys
+from pathlib import Path
+
+root = int(sys.argv[1])
+sig = getattr(signal, f"SIG{sys.argv[2]}", signal.SIGTERM)
+me = os.getpid()
+children = {}
+proc = Path("/proc")
+if (proc / "self" / "stat").is_file():
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            txt = (entry / "stat").read_text()
+            rp = txt.rfind(")")
+            if rp < 0:
+                continue
+            fields = txt[rp + 2:].split()
+            if len(fields) >= 2 and fields[1].isdigit():
+                children.setdefault(int(fields[1]), []).append(pid)
+        except OSError:
+            continue
+else:
+    try:
+        out = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True)
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    except Exception:
+        pass
+
+seen = set()
+order = []
+stack = [root]
+while stack:
+    cur = stack.pop()
+    if cur in seen or cur <= 1 or cur == me:
+        continue
+    seen.add(cur)
+    order.append(cur)
+    stack.extend(children.get(cur, ()))
+
+for pid in reversed(order):
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        continue
+PY
+  }
+
   wait_with_rss_watchdog() {
     local cpid="$1"
     local kill_kb=$((CATALOG_RSS_RUNTIME_KILL_MB * 1024))
@@ -952,15 +1015,9 @@ except Exception:
         last_poll="$now"
         rss_kb="$(sample_rss_sum_kb "$cpid" "${CATALOG_SIDECAR_PIDS[@]}")"
         if [[ "$rss_kb" =~ ^[0-9]+$ ]] && [ "$rss_kb" -gt "$kill_kb" ]; then
-          if command -v pkill >/dev/null 2>&1; then
-            pkill -TERM -P "$cpid" 2>/dev/null || true
-          fi
-          kill -TERM "$cpid" 2>/dev/null || true
+          kill_pid_tree "$cpid" TERM
           sleep 0.3
-          if command -v pkill >/dev/null 2>&1; then
-            pkill -KILL -P "$cpid" 2>/dev/null || true
-          fi
-          kill -KILL "$cpid" 2>/dev/null || true
+          kill_pid_tree "$cpid" KILL
           wait "$cpid" 2>/dev/null || true
           reap_candidate_uid
           stop_catalog_sidecar

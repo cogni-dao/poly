@@ -306,3 +306,12 @@ def test_cli_writes_out_file(tmp_path: Path) -> None:
         assert "schemaVersion" in str(exc)
     else:
         raise AssertionError("expected SystemExit for schemaVersion=9")
+
+    bad_float = tmp_path / "bad-float.json"
+    bad_float.write_text(json.dumps({"schemaVersion": 1.0, "conditions": [COND_1]}), encoding="utf-8")
+    try:
+        meta_mod.main(["--roots", str(root.parent), "--conditions-file", str(bad_float)])
+    except SystemExit as exc:
+        assert "schemaVersion" in str(exc)
+    else:
+        raise AssertionError("expected SystemExit for schemaVersion=1.0")

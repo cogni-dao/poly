@@ -274,6 +274,13 @@ export interface PaperBalanceResponse {
 	readonly balanceMode?: "single" | "sharded_sum";
 }
 
+export interface CatalogReplayHealthDetailsWire {
+	readonly boot_change_keys: readonly string[];
+	readonly tape_gap_keys: readonly string[];
+	readonly global_read_errors: readonly string[];
+	readonly shard_read_errors: number;
+}
+
 export interface CatalogReplayClient {
 	advance(
 		untilMs: number,
@@ -288,6 +295,7 @@ export interface CatalogReplayClient {
 	commandsBatch?(
 		commands: readonly CatalogBatchCommand[],
 	): Promise<CatalogBatchCommandsResponse>;
+	replayHealth?(): Promise<CatalogReplayHealthDetailsWire | null>;
 }
 
 export class CatalogHttpError extends Error {
@@ -497,6 +505,17 @@ export function createHttpCatalogReplayClient(
 			}
 			return (await res.json()) as PaperBalanceResponse;
 		},
+		async replayHealth(): Promise<CatalogReplayHealthDetailsWire | null> {
+			const res = await fetchImpl(`${root}/replay/health`);
+			if (res.status === 404) return null;
+			if (!res.ok) {
+				throw new CatalogHttpError(
+					res.status,
+					detailFromBody(await res.text()),
+				);
+			}
+			return (await res.json()) as CatalogReplayHealthDetailsWire;
+		},
 	};
 }
 
@@ -697,6 +716,16 @@ export function planEventShards(
 	let throttled = false;
 	let exceedsLimit = false;
 	let warning: string | null = null;
+	const condHexRe = /^0x[0-9a-f]{64}$/;
+	const allHex = packed.shards.every((s) =>
+		s.conditions.every((c) => condHexRe.test(c)),
+	);
+	if (workers > 1 && !allHex) {
+		workers = 1;
+		packed = pack(1);
+		throttled = true;
+		warning = "non-hex conditionId detected in metadata; forcing workers=1";
+	}
 	if (
 		packed.estimatedMb > CATALOG_RSS_CONSTANTS.RSS_PRELAUNCH_LIMIT_MB &&
 		workers > 1
@@ -921,30 +950,34 @@ export function mergeCatalogReplayReports(
 		});
 	}
 
+	const hasBootKeys = shards.every(
+		(s) => s.healthDetails?.bootChangeKeys !== undefined,
+	);
+	const hasGapKeys = shards.every(
+		(s) => s.healthDetails?.tapeGapKeys !== undefined,
+	);
+	const hasErrKeys = shards.every(
+		(s) =>
+			s.healthDetails?.globalReadErrors !== undefined &&
+			s.healthDetails?.shardReadErrors !== undefined,
+	);
 	const bootKeys = new Set<string>();
 	const gapKeys = new Set<string>();
 	const globalErrKeys = new Set<string>();
-	let hasBootKeys = false;
-	let hasGapKeys = false;
-	let hasErrKeys = false;
 	let shardReadErrorsSum = 0;
-	for (const sh of shards) {
-		const hd = sh.healthDetails;
-		if (hd?.bootChangeKeys !== undefined) {
-			hasBootKeys = true;
-			for (const k of hd.bootChangeKeys) bootKeys.add(k);
-		}
-		if (hd?.tapeGapKeys !== undefined) {
-			hasGapKeys = true;
-			for (const k of hd.tapeGapKeys) gapKeys.add(k);
-		}
-		if (hd?.globalReadErrors !== undefined) {
-			hasErrKeys = true;
-			for (const k of hd.globalReadErrors) globalErrKeys.add(k);
-		}
-		if (hd?.shardReadErrors !== undefined) {
-			hasErrKeys = true;
-			shardReadErrorsSum += hd.shardReadErrors;
+	if (hasBootKeys || hasGapKeys || hasErrKeys) {
+		for (const sh of shards) {
+			const hd = sh.healthDetails;
+			if (hasBootKeys && hd?.bootChangeKeys) {
+				for (const k of hd.bootChangeKeys) bootKeys.add(k);
+			}
+			if (hasGapKeys && hd?.tapeGapKeys) {
+				for (const k of hd.tapeGapKeys) gapKeys.add(k);
+			}
+			if (hasErrKeys && hd?.globalReadErrors !== undefined) {
+				for (const k of hd.globalReadErrors) globalErrKeys.add(k);
+				shardReadErrorsSum += hd.shardReadErrors ?? 0;
+			}
 		}
 	}
 
@@ -2591,6 +2624,19 @@ export async function runCatalogReplay(
 		}
 	}
 
+	let healthDetails: CatalogHealthDetails | undefined;
+	if (client.replayHealth) {
+		const hd = await client.replayHealth();
+		if (hd !== null) {
+			healthDetails = {
+				bootChangeKeys: hd.boot_change_keys,
+				tapeGapKeys: hd.tape_gap_keys,
+				globalReadErrors: hd.global_read_errors,
+				shardReadErrors: hd.shard_read_errors,
+			};
+		}
+	}
+
 	return {
 		banner: REPLAY_CHOOSES_NEVER_JUDGES,
 		startMs,
@@ -2610,6 +2656,7 @@ export async function runCatalogReplay(
 			placeRefusedByReason,
 			historyTruncated: arms.some((a) => a.historyTruncated),
 		},
+		...(healthDetails ? { healthDetails } : {}),
 		arms: armResults,
 	};
 }

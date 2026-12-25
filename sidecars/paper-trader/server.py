@@ -227,6 +227,7 @@ _CATALOG_ALLOWED_ROUTES = frozenset({
     ("POST", "/replay/advance-v1"),
     ("POST", "/replay/commands-v1"),
     ("GET", "/replay/state-v1"),
+    ("GET", "/replay/health"),
     ("POST", "/place-maker-order-v1"),
     ("GET", "/orders"),
     ("GET", "/history"),
@@ -862,6 +863,21 @@ def create_app(
                 "exhausted": the_feed.exhausted,
                 "subscribed": subscribed,
                 "books": books,
+            }
+
+    @app.get("/replay/health")
+    async def replay_health() -> dict[str, Any]:
+        if app.state.feed_mode != "catalog":
+            raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+        async with _replay_guard():
+            the_feed = venue_of().feed
+            if hasattr(the_feed, "health_details"):
+                return the_feed.health_details()
+            return {
+                "boot_change_keys": [],
+                "tape_gap_keys": [],
+                "global_read_errors": [],
+                "shard_read_errors": len(getattr(the_feed, "read_errors", ())),
             }
 
     def _taker_refusal(exc: VenueError) -> str:

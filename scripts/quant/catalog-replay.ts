@@ -450,8 +450,10 @@ function printArm(arm: CatalogArmResult, config: MarketMakerConfig): void {
 		);
 	}
 	if (arm.finalBalance !== null) {
+		const modeSuffix =
+			arm.finalBalance.balanceMode === "sharded_sum" ? " mode=sharded_sum" : "";
 		console.log(
-			`  balance cash ${arm.finalBalance.cash.toFixed(4)} free ${(arm.finalBalance.free ?? arm.finalBalance.cash).toFixed(4)} locked ${(arm.finalBalance.locked ?? 0).toFixed(4)} fees ${arm.feesUsdc.toFixed(4)} rebates ${arm.makerRebateUsdc.toFixed(4)} USDC`,
+			`  balance cash ${arm.finalBalance.cash.toFixed(4)} free ${(arm.finalBalance.free ?? arm.finalBalance.cash).toFixed(4)} locked ${(arm.finalBalance.locked ?? 0).toFixed(4)} fees ${arm.feesUsdc.toFixed(4)} rebates ${arm.makerRebateUsdc.toFixed(4)} USDC${modeSuffix}`,
 		);
 	}
 	const m60 = r.fills
@@ -517,6 +519,11 @@ async function main(): Promise<void> {
 		if (hasSingleUrl && args.workers > 1) {
 			throw new Error(
 				"--sidecar-url forces workers=1 and cannot be combined with --workers > 1",
+			);
+		}
+		if (hasMultiUrl) {
+			throw new Error(
+				"--workers cannot be combined with --sidecar-urls (shard count is determined by the URL list)",
 			);
 		}
 	}
@@ -612,18 +619,27 @@ async function main(): Promise<void> {
 		if (hasSingleUrl) {
 			shardSpecs.push({ url: args.sidecarUrl as string, meta });
 		} else if (hasMultiUrl) {
-			const urls = (args.sidecarUrls as string)
-				.split(",")
-				.map((s) => s.trim())
-				.filter((s) => s !== "");
-			const condFiles = (args.shardConditionsFiles as string)
-				.split(",")
-				.map((s) => s.trim())
-				.filter((s) => s !== "");
+			const rawUrls = (args.sidecarUrls as string).split(",");
+			const rawCondFiles = (args.shardConditionsFiles as string).split(",");
+			const urls = rawUrls.map((s) => s.trim());
+			const condFiles = rawCondFiles.map((s) => s.trim());
+			if (urls.some((s) => s === "") || condFiles.some((s) => s === "")) {
+				throw new Error(
+					"--sidecar-urls and --shard-conditions-files must not contain empty entries",
+				);
+			}
 			if (urls.length === 0 || urls.length !== condFiles.length) {
 				throw new Error(
 					"--sidecar-urls and --shard-conditions-files must be non-empty lists of equal length",
 				);
+			}
+			const seenUrls = new Set<string>();
+			for (const u of urls) {
+				const norm = u.replace(/\/+$/, "");
+				if (seenUrls.has(norm)) {
+					throw new Error(`duplicate URL in --sidecar-urls: ${u}`);
+				}
+				seenUrls.add(norm);
 			}
 			const seenConds = new Set<string>();
 			const marketsByCond = new Map<
@@ -653,6 +669,13 @@ async function main(): Promise<void> {
 					url: urls[i] as string,
 					meta: { ...meta, markets: shardMarkets },
 				});
+			}
+			for (const ck of marketsByCond.keys()) {
+				if (!seenConds.has(ck)) {
+					throw new Error(
+						`meta.markets conditionId ${ck} is not covered by any shard conditions file`,
+					);
+				}
 			}
 		} else {
 			const requestedWorkers =

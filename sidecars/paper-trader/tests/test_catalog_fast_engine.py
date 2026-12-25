@@ -382,13 +382,14 @@ def test_barrier_parity_gap_and_book_reset_and_commands_live_404(tmp_path: Path,
         assert items[1]["status"] == 200
         assert items[2]["status"] == 404
 
-    # Live mode: commands-v1 returns 404 and batching/fill_events stay off.
+    # Live mode: commands-v1 and /replay/health return 404 and batching/fill_events stay off.
     monkeypatch.setenv("PAPER_FEED", "live")
     live_app = server.create_app(feed=TapeFeed(), market_source=lambda c, d: None)
     with TestClient(live_app) as client:
         assert live_app.state.venue._batching is False
         assert live_app.state.venue._track_fill_events is False
         assert client.post("/replay/commands-v1", json={"commands": []}).status_code == 404
+        assert client.get("/replay/health").status_code == 404
 
 
 def test_conditions_file_and_inline_validation(tmp_path: Path) -> None:
@@ -432,6 +433,7 @@ def test_conditions_file_and_inline_validation(tmp_path: Path) -> None:
     # Fail closed cases.
     bad_cases = [
         ("bad_sv.json", json.dumps({"schemaVersion": 2, "conditions": [many[0]]})),
+        ("float_sv.json", json.dumps({"schemaVersion": 1.0, "conditions": [many[0]]})),
         ("bool_sv.json", json.dumps({"schemaVersion": True, "conditions": [many[0]]})),
         ("empty_arr.json", json.dumps({"schemaVersion": 1, "conditions": []})),
         ("array_root.json", json.dumps([many[0]])),
@@ -560,6 +562,32 @@ def test_catalog_feed_condition_filtering_skips_excluded_parquet_and_filters_mar
     assert feed_a.book_resets == 1
     assert feed_a.instrument_updates == 2
     assert len(feed_a.tape_gaps) == 1  # global token-less overflow gap preserved
+
+    # Disjoint shard Parquet read errors are counted separately from shared global errors.
+    hd_a = feed_a.health_details()
+    assert hd_a["global_read_errors"] == []
+    assert hd_a["shard_read_errors"] == 0
+    assert len(hd_a["tape_gap_keys"]) == 1
+    feed_b = CatalogFeed([str(root)], conditions=frozenset({cond_b}))
+    feed_b.drain()
+    hd_b = feed_b.health_details()
+    assert hd_b["shard_read_errors"] >= 1
+    assert hd_b["tape_gap_keys"] == hd_a["tape_gap_keys"]  # global gap identical for dedupe
+
+    # /replay/health works in catalog mode and returns 404 in live mode.
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.setenv("PAPER_CATALOG_CONDITIONS", cond_b)
+    monkeypatch.delenv("PAPER_CATALOG_CONDITIONS_FILE", raising=False)
+    with TestClient(server.create_app()) as client:
+        client.post("/replay/advance-v1", json={"until_ns": t_end})
+        hr = client.get("/replay/health")
+        assert hr.status_code == 200
+        hbody = hr.json()
+        assert hbody["shard_read_errors"] >= 1
+        assert len(hbody["tape_gap_keys"]) == 1
+        assert hbody["global_read_errors"] == []
+    monkeypatch.delenv("PAPER_CATALOG_CONDITIONS", raising=False)
 
     # Confirm server lifespan fails closed on conflicting conditions env vars.
     cond_file = tmp_path / "one.json"

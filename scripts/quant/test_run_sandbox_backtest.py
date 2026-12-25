@@ -997,19 +997,46 @@ class TestRunSandboxBacktest(unittest.TestCase):
         if not _bash_has_mapfile(bash_bin):
             self.skipTest("bash lacks mapfile")
 
-        def run_sharded(tmp: Path, run_id: str, *, inject_vmrss_kb: int, sleep_s: float = 0.0) -> tuple[int, dict, dict | None, dict]:
+        real_guard = Path(__file__).resolve().parent / "sandbox_patch_guard.py"
+        plan_rel = "app/src/features/algorithms/market-maker/planner/plan.ts"
+        valid_patch = (
+            f"diff --git a/{plan_rel} b/{plan_rel}\n"
+            f"--- a/{plan_rel}\n"
+            f"+++ b/{plan_rel}\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-export const VAL = 1;\n"
+            "+export const VAL = 2;\n"
+        )
+
+        def run_sharded(
+            tmp: Path,
+            run_id: str,
+            *,
+            inject_vmrss_kb: int,
+            sleep_s: float = 0.0,
+            patch_text: str | None = None,
+            spawn_grandchild: bool = False,
+        ) -> tuple[int, dict, dict | None, dict]:
             fake_repo = tmp / f"repo-{run_id}"
             (fake_repo / "scripts" / "quant").mkdir(parents=True)
             (fake_repo / "sidecars" / "paper-trader").mkdir(parents=True)
-            (fake_repo / "app").mkdir(parents=True)
+            (fake_repo / "app" / "src" / "features" / "algorithms" / "market-maker" / "planner").mkdir(parents=True)
             (fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh").write_text(RUNNER.read_text())
             (fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh").chmod(0o755)
-            for name in ("sandbox_tape_sync.py", "sandbox_backtest_cache.py", "sandbox_patch_guard.py", "catalog_replay_meta.py"):
+            for name in ("sandbox_tape_sync.py", "sandbox_backtest_cache.py", "catalog_replay_meta.py"):
                 (fake_repo / "scripts" / "quant" / name).write_text("# stub\n")
+            shutil.copy2(real_guard, fake_repo / "scripts" / "quant" / "sandbox_patch_guard.py")
+            (fake_repo / plan_rel).write_text("export const VAL = 1;\n")
             (fake_repo / "scripts" / "quant" / "catalog-replay.ts").write_text("// stub\n")
             (fake_repo / "sidecars" / "paper-trader" / "replay_tape.py").write_text("# stub\n")
             (fake_repo / "package.json").write_text('{"dependencies":{"zod":"4.1.12","tsx":"4.20.6"}}\n')
             (fake_repo / "app" / "package.json").write_text('{"dependencies":{"zod":"4.1.12"},"devDependencies":{"tsx":"4.20.6"}}\n')
+            if patch_text is not None:
+                subprocess.run(["git", "-C", str(fake_repo), "init", "-q"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "config", "user.email", "t@example.invalid"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "config", "user.name", "Test"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "commit", "-q", "-m", "init"], check=True)
 
             root = tmp / f"bt-{run_id}"
             cache = tmp / f"cache-{run_id}"
@@ -1017,6 +1044,8 @@ class TestRunSandboxBacktest(unittest.TestCase):
             cur_run.mkdir(parents=True)
             req_file = cur_run / "request.json"
             req_file.write_text(json.dumps({"runId": run_id, "replayEngine": "catalog", "skipParity": True}))
+            if patch_text is not None:
+                (cur_run / "candidate.patch").write_text(patch_text)
             venv_bin = cache / "venv" / "bin"
             venv_bin.mkdir(parents=True, exist_ok=True)
             (cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
@@ -1026,9 +1055,13 @@ class TestRunSandboxBacktest(unittest.TestCase):
 
             fake_proc_root = cur_run / "fake_proc"
             fake_proc_root.mkdir(parents=True)
+            clean_proc = cur_run / "clean_proc"
+            (clean_proc / "self").mkdir(parents=True)
+            (clean_proc / "self" / "environ").write_bytes(b"PATH=/usr/bin\x00")
             pids_file = cur_run / "sidecar-pids.log"
             conds_log = cur_run / "shard-conds.log"
             trace_file = cur_run / "trace.log"
+            grandchild_file = cur_run / "grandchild.pid"
 
             c1 = "0x" + "1" * 64
             c2 = "0x" + "2" * 64
@@ -1057,6 +1090,10 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 "if args and 'sandbox_backtest_cache.py' in args[0]:\n"
                 "    print(json.dumps({'status':'skipped','cacheHits':0,'bootsChecked':0,'bootsToRun':[]}))\n"
                 "    sys.exit(0)\n"
+                "if args and 'sandbox_patch_guard.py' in args[0]:\n"
+                "    if 'check-isolation' in args:\n"
+                f"        args = args + ['--proc-root', {str(clean_proc)!r}]\n"
+                "    import runpy; sys.argv = args; runpy.run_path(args[0], run_name='__main__'); sys.exit(0)\n"
                 "if args and 'catalog_replay_meta.py' in args[0]:\n"
                 "    out = Path(args[args.index('--out') + 1])\n"
                 f"    out.write_text({meta_json!r})\n"
@@ -1081,6 +1118,12 @@ class TestRunSandboxBacktest(unittest.TestCase):
             )
             fake_py.chmod(0o755)
 
+            gc_block = (
+                f"bash -c 'sleep 30 & echo $! > \"{grandchild_file}\"; wait' &\n"
+                "wait\n"
+                if spawn_grandchild
+                else (f"if [ '{sleep_s}' != '0.0' ]; then sleep {sleep_s}; fi\n")
+            )
             fake_tsx = node_cache / "node_modules" / ".bin" / "tsx"
             fake_tsx.write_text(
                 "#!/usr/bin/env bash\n"
@@ -1095,10 +1138,10 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 "done\n"
                 "if [ -n \"$sfiles\" ]; then\n"
                 "  IFS=, read -r -a arr <<< \"$sfiles\"\n"
-                "  for f in \"${arr[@]}\"; do cat \"$f\" >> '" + str(trace_file) + "'; done\n"
+                "  for f in \"${arr[@]}\"; do test -r \"$f\" && cat \"$f\" >> '" + str(trace_file) + "'; done\n"
                 "fi\n"
-                f"if [ '{sleep_s}' != '0.0' ]; then sleep {sleep_s}; fi\n"
-                "if [ -n \"$jout\" ]; then\n"
+                + gc_block
+                + "if [ -n \"$jout\" ]; then\n"
                 "  printf '{\"arms\":[{\"spec\":\"R\",\"hash\":\"h0\",\"fillsCount\":0,\"marketsWithFills\":0,\"settledMarkets\":0,\"totalMarkets\":2,\"unsettledMarkets\":2}]}' > \"$jout\"\n"
                 "fi\n"
                 "echo 'catalog health: bootChanges 0, tapeGaps 0, feedGapUnknownEvents 0, readErrors 0, instrumentUpdates 4, bookResets 2, stateLostEvents 0, accountFaults 0, placeRefused 0 {}'\n"
@@ -1126,8 +1169,10 @@ class TestRunSandboxBacktest(unittest.TestCase):
             status = json.loads((cur_run / "status.json").read_text())
             summary = json.loads((cur_run / "summary.json").read_text()) if (cur_run / "summary.json").exists() else None
             pids = [int(line) for line in pids_file.read_text().splitlines() if line.strip()] if pids_file.exists() else []
+            gc_pid = int(grandchild_file.read_text().strip()) if grandchild_file.exists() and grandchild_file.read_text().strip().isdigit() else None
             return res.returncode, status, summary, {
                 "pids": pids,
+                "gc_pid": gc_pid,
                 "trace": trace_file.read_text() if trace_file.exists() else "",
                 "conds_log": conds_log.read_text() if conds_log.exists() else "",
                 "stderr": res.stderr,
@@ -1135,12 +1180,18 @@ class TestRunSandboxBacktest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            # 1. Normal 2-shard run: sums VmHWM across both shards and cleans up both PIDs.
-            rc_ok, st_ok, sum_ok, info_ok = run_sharded(tmp, "88888888-1111-4111-8111-111111111111", inject_vmrss_kb=400_000)
+            # 1. Normal 2-shard run with candidate patch active: sums VmHWM across both shards, passes --sidecar-urls/--shard-conditions-files, cleans up both PIDs.
+            rc_ok, st_ok, sum_ok, info_ok = run_sharded(
+                tmp,
+                "88888888-1111-4111-8111-111111111111",
+                inject_vmrss_kb=400_000,
+                patch_text=valid_patch,
+            )
             self.assertEqual(rc_ok, 0, msg=f"{st_ok} {info_ok['stderr']}")
             assert sum_ok is not None
             self.assertEqual(len(info_ok["pids"]), 2)
             self.assertEqual(sum_ok["sidecarPeakKb"], 640000)
+            self.assertEqual(sum_ok["patchedFiles"], [plan_rel])
             self.assertIn("--sidecar-urls http://127.0.0.1:", info_ok["trace"])
             self.assertIn("--shard-conditions-files ", info_ok["trace"])
             self.assertIn('"schemaVersion": 1', info_ok["trace"])
@@ -1148,8 +1199,29 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(spid, 0)
 
-            # 2. Watchdog triggers when sum(VmRSS) exceeds 3328 MiB and kills both shards.
-            rc_oom, st_oom, sum_oom, info_oom = run_sharded(tmp, "88888888-2222-4222-8222-222222222222", inject_vmrss_kb=2_000_000, sleep_s=5.0)
+            # 2. Verify catalog replayPeakKb sums sidecarPeakKb + clientPeakKb (legacy takes max).
+            script_text = RUNNER.read_text()
+            start = script_text.index('if [[ "$CLIENT_PEAK_KB" =~ ^[0-9]+$ ]]')
+            end = script_text.index('PARITY_PEAK_KB=', start)
+            snippet = script_text[start:end]
+            sum_out = subprocess.check_output(
+                [bash_bin, "-c", f"REPLAY_ENGINE=catalog; CLIENT_PEAK_KB=120000; SIDECAR_PEAK_KB=640000;\n{snippet}\necho $REPLAY_PEAK_KB"],
+                text=True,
+            ).strip()
+            self.assertEqual(sum_out, "760000")
+            leg_out = subprocess.check_output(
+                [bash_bin, "-c", f"REPLAY_ENGINE=legacy; CLIENT_PEAK_KB=120000; SIDECAR_PEAK_KB=640000;\n{snippet}\necho $REPLAY_PEAK_KB"],
+                text=True,
+            ).strip()
+            self.assertEqual(leg_out, "640000")
+
+            # 3. Watchdog triggers when sum(VmRSS) exceeds 3328 MiB and kills BOTH shards AND a grandchild process (CANDIDATE_ACTIVE=0).
+            rc_oom, st_oom, sum_oom, info_oom = run_sharded(
+                tmp,
+                "88888888-2222-4222-8222-222222222222",
+                inject_vmrss_kb=2_000_000,
+                spawn_grandchild=True,
+            )
             self.assertNotEqual(rc_oom, 0)
             self.assertEqual(st_oom["errorCode"], "memory_budget_exceeded")
             self.assertIsNone(sum_oom)
@@ -1157,6 +1229,9 @@ class TestRunSandboxBacktest(unittest.TestCase):
             for spid in info_oom["pids"]:
                 with self.assertRaises(ProcessLookupError):
                     os.kill(spid, 0)
+            if info_oom["gc_pid"] is not None:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(info_oom["gc_pid"], 0)
 
 
 if __name__ == "__main__":

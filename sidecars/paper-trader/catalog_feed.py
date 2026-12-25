@@ -143,7 +143,7 @@ def load_conditions_file(path: str | os.PathLike[str]) -> frozenset[str]:
             )
         if "schemaVersion" in parsed:
             sv = parsed["schemaVersion"]
-            if isinstance(sv, bool) or sv != 1:
+            if type(sv) is not int or sv != 1:
                 raise ValueError(
                     f"PAPER_CATALOG_CONDITIONS_FILE {p!r} unsupported schemaVersion {sv!r} (expected 1)"
                 )
@@ -330,7 +330,9 @@ class CatalogFeed:
         self.roots = sorted((TapeRoot(r, opts) for r in roots), key=lambda r: (r.start_ns, r.boot_id))
         self.on_boot_change = on_boot_change
         self.venue: Any = None
-        self.read_errors: list[str] = [e for r in self.roots for e in r.errors]
+        self.global_read_errors: list[str] = [e for r in self.roots for e in r.errors]
+        self.shard_read_errors: list[str] = []
+        self.read_errors: list[str] = list(self.global_read_errors)
         self.tape_gaps: list[dict[str, Any]] = []
         self.instrument_updates = 0
         self.book_resets = 0
@@ -449,7 +451,9 @@ class CatalogFeed:
             try:
                 items = root.catalog.query(cls, identifiers=[ident], files=[f])
             except Exception as exc:  # noqa: BLE001 - one bad file must not stop the replay
-                self.read_errors.append(f"{root.boot_id}:{os.path.basename(f)}:{type(exc).__name__}: {exc}"[:240])
+                msg = f"{root.boot_id}:{os.path.basename(f)}:{type(exc).__name__}: {exc}"[:240]
+                self.shard_read_errors.append(msg)
+                self.read_errors.append(msg)
                 continue
             if kind != "deltas":
                 for x in items:
@@ -596,6 +600,14 @@ class CatalogFeed:
     def health(self) -> dict[str, Any]:
         return {"running": True, "connected": True, "down_seconds": 0.0, "subscribed": len(self._state().subscribed)}
 
+    def health_details(self) -> dict[str, Any]:
+        return {
+            "boot_change_keys": [f"{c['at_ns']}|{c['from']}|{c['to']}" for c in self.boot_changes],
+            "tape_gap_keys": [f"{g['boot']}|{g['ts_ns']}|{g.get('cause') or ''}" for g in self.tape_gaps],
+            "global_read_errors": list(self.global_read_errors),
+            "shard_read_errors": len(self.shard_read_errors),
+        }
+
     # ── the simulated clock ─────────────────────────────────────────────────
 
     @property
@@ -674,7 +686,9 @@ class CatalogFeed:
             try:
                 book.apply_deltas(obj)
             except Exception as exc:  # noqa: BLE001 - a bad delta must not stop the replay
-                self.read_errors.append(f"apply_deltas:{iid}:{type(exc).__name__}: {exc}"[:240])
+                msg = f"apply_deltas:{iid}:{type(exc).__name__}: {exc}"[:240]
+                self.shard_read_errors.append(msg)
+                self.read_errors.append(msg)
                 return
             if live:
                 self._maybe_sample_depth(iid, book, ts_ns)

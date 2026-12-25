@@ -106,7 +106,7 @@ def load_conditions_file(path: Path) -> frozenset[str]:
             raise ValueError(f"conditions file {p!r} JSON must be an object envelope with schemaVersion 1")
         if "schemaVersion" in parsed:
             sv = parsed["schemaVersion"]
-            if isinstance(sv, bool) or sv != 1:
+            if type(sv) is not int or sv != 1:
                 raise ValueError(f"conditions file {p!r} unsupported schemaVersion {sv!r} (expected 1)")
         raw_conds = parsed.get("conditions")
         if not isinstance(raw_conds, list) or not raw_conds:
