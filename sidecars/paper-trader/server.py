@@ -561,8 +561,9 @@ def create_app(
         the_slate = None
         if is_catalog:
             if feed is None:
-                from catalog_feed import CatalogFeed, discover_roots
+                from catalog_feed import CatalogFeed, discover_roots, load_conditions_from_environ
 
+                catalog_conditions = load_conditions_from_environ(os.environ)
                 discovered: list[str] = []
                 for entry in catalog_roots:
                     discovered += discover_roots(entry, catalog_opts)
@@ -590,7 +591,12 @@ def create_app(
                     the_feed.attach(fresh)
                     app.state.venue = fresh
 
-                the_feed: Any = CatalogFeed(discovered, catalog_opts, on_boot_change=on_boot_change)
+                the_feed: Any = CatalogFeed(
+                    discovered,
+                    catalog_opts,
+                    on_boot_change=on_boot_change,
+                    conditions=catalog_conditions,
+                )
                 the_feed.set_boot_id_fn(lambda: app.state.venue.boot_id if app.state.venue is not None else the_feed.active_boot)
             else:
                 the_feed = feed

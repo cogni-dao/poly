@@ -23,7 +23,9 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
+	lstatSync,
 	mkdirSync,
+	mkdtempSync,
 	readFileSync,
 	realpathSync,
 	renameSync,
@@ -31,6 +33,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -45,6 +48,8 @@ import {
 	type CatalogReplayReport,
 	createHttpCatalogReplayClient,
 	DEFAULT_CATALOG_REPLAY_OPTIONS,
+	mergeCatalogReplayReports,
+	planEventShards,
 	REPLAY_CHOOSES_NEVER_JUDGES,
 	runCatalogReplay,
 } from "./catalog-replay-lib";
@@ -59,6 +64,10 @@ const CATALOG_NEUTRAL_FACTS = Object.freeze([
 
 interface Args {
 	sidecarUrl: string | null;
+	sidecarUrls: string | null;
+	shardConditionsFiles: string | null;
+	conditionsFile: string | null;
+	workers: number | null;
 	roots: string | null;
 	meta: string | null;
 	gammaCache: string | null;
@@ -70,9 +79,83 @@ interface Args {
 	jsonOut: string | null;
 }
 
+const COND_HEX_RE = /^0x[0-9a-f]{64}$/;
+const MAX_CONDITIONS_FILE_BYTES = 8 * 1024 * 1024;
+
+export function loadConditionsFile(filePath: string): string[] {
+	const st = lstatSync(filePath);
+	if (st.isSymbolicLink() || !st.isFile()) {
+		throw new Error(
+			`conditions file must be a regular non-symlink file: ${filePath}`,
+		);
+	}
+	if (st.size > MAX_CONDITIONS_FILE_BYTES) {
+		throw new Error(
+			`conditions file exceeds ${MAX_CONDITIONS_FILE_BYTES} bytes: ${filePath}`,
+		);
+	}
+	const raw = readFileSync(filePath, "utf8");
+	const trimmed = raw.trimStart();
+	if (trimmed === "") {
+		throw new Error(`conditions file is empty: ${filePath}`);
+	}
+	const normalize = (value: unknown, src: string): string => {
+		if (typeof value !== "string") {
+			throw new Error(`${src}: conditionId must be a string`);
+		}
+		const v = value.trim().toLowerCase();
+		if (!COND_HEX_RE.test(v)) {
+			throw new Error(`${src}: invalid conditionId ${value}`);
+		}
+		return v;
+	};
+	const out = new Set<string>();
+	if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+		const parsed = JSON.parse(trimmed) as unknown;
+		if (
+			parsed === null ||
+			typeof parsed !== "object" ||
+			Array.isArray(parsed)
+		) {
+			throw new Error(
+				`${filePath}: JSON must be a schemaVersion 1 object envelope`,
+			);
+		}
+		const rec = parsed as Record<string, unknown>;
+		if ("schemaVersion" in rec && rec.schemaVersion !== 1) {
+			throw new Error(
+				`${filePath}: unsupported schemaVersion ${String(rec.schemaVersion)} (expected 1)`,
+			);
+		}
+		if (!Array.isArray(rec.conditions) || rec.conditions.length === 0) {
+			throw new Error(
+				`${filePath}: must contain a non-empty 'conditions' array`,
+			);
+		}
+		for (let i = 0; i < rec.conditions.length; i++) {
+			out.add(normalize(rec.conditions[i], `${filePath}[${i}]`));
+		}
+	} else {
+		const lines = raw.split(/\r?\n/);
+		for (let i = 0; i < lines.length; i++) {
+			const s = (lines[i] ?? "").trim();
+			if (s === "" || s.startsWith("#")) continue;
+			out.add(normalize(s, `${filePath}:${i + 1}`));
+		}
+	}
+	if (out.size === 0) {
+		throw new Error(`conditions file contains no conditions: ${filePath}`);
+	}
+	return [...out].sort();
+}
+
 export function parseArgs(argv: readonly string[]): Args {
 	const a: Args = {
 		sidecarUrl: null,
+		sidecarUrls: null,
+		shardConditionsFiles: null,
+		conditionsFile: null,
+		workers: null,
 		roots: null,
 		meta: null,
 		gammaCache: null,
@@ -91,6 +174,10 @@ export function parseArgs(argv: readonly string[]): Args {
 			return x;
 		};
 		if (k === "--sidecar-url") a.sidecarUrl = v();
+		else if (k === "--sidecar-urls") a.sidecarUrls = v();
+		else if (k === "--shard-conditions-files") a.shardConditionsFiles = v();
+		else if (k === "--conditions-file") a.conditionsFile = v();
+		else if (k === "--workers") a.workers = Number(v());
 		else if (k === "--roots") a.roots = v();
 		else if (k === "--meta") a.meta = v();
 		else if (k === "--gamma-cache") a.gammaCache = v();
@@ -222,6 +309,10 @@ export function buildCatalogReplayJson(
 	return sanitizeJsonValue(raw) as CatalogReplayJsonOutput;
 }
 
+function writeFileExclusive(filePath: string, content: string): void {
+	writeFileSync(filePath, content, { encoding: "utf8", flag: "wx" });
+}
+
 export function writeCatalogReplayJsonAtomic(
 	filePath: string,
 	payload: CatalogReplayJsonOutput,
@@ -234,10 +325,9 @@ export function writeCatalogReplayJsonAtomic(
 		`.${path.basename(abs)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
 	);
 	try {
-		writeFileSync(
+		writeFileExclusive(
 			tmp,
 			`${JSON.stringify(sanitizeJsonValue(payload), null, 2)}\n`,
-			{ encoding: "utf8", flag: "wx" },
 		);
 		renameSync(tmp, abs);
 	} catch (err) {
@@ -392,11 +482,43 @@ async function main(): Promise<void> {
 	if (!args.config) {
 		throw new Error("--config <presetId>[,key=value...] is required");
 	}
-	if ((args.sidecarUrl === null) === (args.roots === null)) {
-		throw new Error("provide exactly one of --sidecar-url or --roots");
+	const hasSingleUrl = args.sidecarUrl !== null;
+	const hasMultiUrl =
+		args.sidecarUrls !== null || args.shardConditionsFiles !== null;
+	const hasRoots = args.roots !== null;
+	const modeCount =
+		(hasSingleUrl ? 1 : 0) + (hasMultiUrl ? 1 : 0) + (hasRoots ? 1 : 0);
+	if (modeCount !== 1) {
+		throw new Error(
+			"provide exactly one of --sidecar-url, --sidecar-urls/--shard-conditions-files, or --roots",
+		);
 	}
-	if (args.sidecarUrl !== null && args.meta === null) {
+	if (hasMultiUrl) {
+		if (args.sidecarUrls === null || args.shardConditionsFiles === null) {
+			throw new Error(
+				"--sidecar-urls and --shard-conditions-files must be provided together",
+			);
+		}
+		if (args.meta === null) {
+			throw new Error("--meta <file> is required when using --sidecar-urls");
+		}
+	}
+	if (hasSingleUrl && args.meta === null) {
 		throw new Error("--meta <file> is required when using --sidecar-url");
+	}
+	if (args.workers !== null) {
+		if (
+			!Number.isInteger(args.workers) ||
+			args.workers < 1 ||
+			args.workers > 16
+		) {
+			throw new Error("--workers must be an integer between 1 and 16");
+		}
+		if (hasSingleUrl && args.workers > 1) {
+			throw new Error(
+				"--sidecar-url forces workers=1 and cannot be combined with --workers > 1",
+			);
+		}
 	}
 	if (args.meta !== null && args.gammaCache !== null) {
 		throw new Error("--gamma-cache cannot be combined with --meta");
@@ -429,7 +551,7 @@ async function main(): Promise<void> {
 	const metaScript = path.join(scriptDir, "catalog_replay_meta.py");
 
 	let pythonBin: string | null = null;
-	if (args.roots !== null) {
+	if (hasRoots) {
 		pythonBin = resolvePythonBin(args.sidecarPython);
 	}
 
@@ -439,81 +561,195 @@ async function main(): Promise<void> {
 	} else {
 		const pyArgs = [metaScript, "--roots", args.roots as string];
 		if (args.gammaCache) pyArgs.push("--gamma-cache", args.gammaCache);
+		if (args.conditionsFile) {
+			pyArgs.push("--conditions-file", args.conditionsFile);
+		}
 		const raw = execFileSync(pythonBin as string, pyArgs, {
 			encoding: "utf8",
 			maxBuffer: 32 * 1024 * 1024,
 		});
 		meta = JSON.parse(raw) as CatalogReplayMeta;
 	}
+	if (args.conditionsFile && args.meta !== null) {
+		const allow = new Set(loadConditionsFile(args.conditionsFile));
+		meta = {
+			...meta,
+			markets: meta.markets.filter((m) =>
+				allow.has(m.conditionId.toLowerCase()),
+			),
+		};
+	}
 
-	let child: ChildProcess | null = null;
-	let childError: Error | null = null;
-	let sidecarUrl = args.sidecarUrl ?? "";
+	const children: ChildProcess[] = [];
+	let tempShardDir: string | null = null;
 	let shuttingDown = false;
+	const stopAllChildren = async (): Promise<void> => {
+		await Promise.all(children.map((c) => stopChild(c)));
+		children.length = 0;
+	};
 	const onSignal = (sig: NodeJS.Signals): void => {
 		if (shuttingDown) return;
 		shuttingDown = true;
 		const code = sig === "SIGINT" ? 130 : 143;
-		if (child) {
-			void stopChild(child).finally(() => process.exit(code));
-		} else {
+		void stopAllChildren().finally(() => {
+			if (tempShardDir) {
+				try {
+					rmSync(tempShardDir, { recursive: true, force: true });
+				} catch {
+					// Best-effort temp cleanup.
+				}
+			}
 			process.exit(code);
-		}
+		});
 	};
 	process.on("SIGINT", onSignal);
 	process.on("SIGTERM", onSignal);
 
 	try {
-		if (args.roots !== null) {
-			const port = await allocateLoopbackPort();
-			sidecarUrl = `http://127.0.0.1:${port}`;
-			const stderrChunks: string[] = [];
-			child = spawn(
-				pythonBin as string,
-				[
-					"-m",
-					"uvicorn",
-					"server:app",
-					"--host",
-					"127.0.0.1",
-					"--port",
-					String(port),
-					"--log-level",
-					"warning",
-				],
-				{
-					cwd: sidecarDir,
-					env: {
-						...process.env,
-						PAPER_FEED: "catalog",
-						PAPER_CATALOG_ROOTS: args.roots,
-						PAPER_CATALOG_STORAGE_OPTIONS: "",
-						PAPER_RECORD_URI: "",
+		const shardSpecs: { url: string; meta: CatalogReplayMeta }[] = [];
+		const extraWarnings: string[] = [];
+
+		if (hasSingleUrl) {
+			shardSpecs.push({ url: args.sidecarUrl as string, meta });
+		} else if (hasMultiUrl) {
+			const urls = (args.sidecarUrls as string)
+				.split(",")
+				.map((s) => s.trim())
+				.filter((s) => s !== "");
+			const condFiles = (args.shardConditionsFiles as string)
+				.split(",")
+				.map((s) => s.trim())
+				.filter((s) => s !== "");
+			if (urls.length === 0 || urls.length !== condFiles.length) {
+				throw new Error(
+					"--sidecar-urls and --shard-conditions-files must be non-empty lists of equal length",
+				);
+			}
+			const seenConds = new Set<string>();
+			const marketsByCond = new Map<
+				string,
+				CatalogReplayMeta["markets"][number][]
+			>();
+			for (const m of meta.markets) {
+				const ck = m.conditionId.toLowerCase();
+				const list = marketsByCond.get(ck) ?? [];
+				list.push(m);
+				marketsByCond.set(ck, list);
+			}
+			for (let i = 0; i < urls.length; i++) {
+				const conds = loadConditionsFile(condFiles[i] as string);
+				const shardMarkets: CatalogReplayMeta["markets"][number][] = [];
+				for (const ck of conds) {
+					if (seenConds.has(ck)) {
+						throw new Error(
+							`duplicate conditionId ${ck} across shard conditions files`,
+						);
+					}
+					seenConds.add(ck);
+					const matched = marketsByCond.get(ck);
+					if (matched) shardMarkets.push(...matched);
+				}
+				shardSpecs.push({
+					url: urls[i] as string,
+					meta: { ...meta, markets: shardMarkets },
+				});
+			}
+		} else {
+			const requestedWorkers =
+				args.workers ?? Math.min(2, Math.max(1, os.availableParallelism()));
+			const plan = planEventShards(meta, requestedWorkers);
+			if (plan.exceedsLimit) {
+				throw new Error(plan.warning ?? "catalog replay exceeds RSS budget");
+			}
+			if (plan.warning) extraWarnings.push(plan.warning);
+			const useCondFiles = plan.workers > 1 || args.conditionsFile !== null;
+			if (plan.workers > 1) {
+				tempShardDir = mkdtempSync(
+					path.join(os.tmpdir(), "poly-catalog-shards-"),
+				);
+			}
+			const spawnShard = async (
+				condFilePath: string | null,
+			): Promise<string> => {
+				const port = await allocateLoopbackPort();
+				const url = `http://127.0.0.1:${port}`;
+				const stderrChunks: string[] = [];
+				let childError: Error | null = null;
+				const env: NodeJS.ProcessEnv = {
+					...process.env,
+					PAPER_FEED: "catalog",
+					PAPER_CATALOG_ROOTS: args.roots as string,
+					PAPER_CATALOG_STORAGE_OPTIONS: "",
+					PAPER_RECORD_URI: "",
+				};
+				if (condFilePath) {
+					env.PAPER_CATALOG_CONDITIONS_FILE = condFilePath;
+				} else {
+					delete env.PAPER_CATALOG_CONDITIONS_FILE;
+					delete env.PAPER_CATALOG_CONDITIONS;
+				}
+				const c = spawn(
+					pythonBin as string,
+					[
+						"-m",
+						"uvicorn",
+						"server:app",
+						"--host",
+						"127.0.0.1",
+						"--port",
+						String(port),
+						"--log-level",
+						"warning",
+					],
+					{
+						cwd: sidecarDir,
+						env,
+						stdio: ["ignore", "ignore", "pipe"],
 					},
-					stdio: ["ignore", "ignore", "pipe"],
-				},
-			);
-			child.once("error", (err) => {
-				childError = err;
-			});
-			child.stderr?.on("data", (buf: Buffer) => {
-				stderrChunks.push(buf.toString("utf8"));
-				if (stderrChunks.length > 40) stderrChunks.shift();
-			});
-			await waitForReady(
-				sidecarUrl,
-				child,
-				() => {
-					if (childError) return childError.message;
-					return stderrChunks.join("");
-				},
-				() => childError !== null,
-			);
+				);
+				children.push(c);
+				c.once("error", (err) => {
+					childError = err;
+				});
+				c.stderr?.on("data", (buf: Buffer) => {
+					stderrChunks.push(buf.toString("utf8"));
+					if (stderrChunks.length > 40) stderrChunks.shift();
+				});
+				await waitForReady(
+					url,
+					c,
+					() => (childError ? childError.message : stderrChunks.join("")),
+					() => childError !== null,
+				);
+				return url;
+			};
+
+			if (!useCondFiles || plan.workers === 1) {
+				const url = await spawnShard(args.conditionsFile);
+				shardSpecs.push({ url, meta });
+			} else {
+				const launched = await Promise.all(
+					plan.shards.map(async (shard) => {
+						const sf = path.join(
+							tempShardDir as string,
+							`shard-conditions-${shard.index}.json`,
+						);
+						writeFileExclusive(
+							sf,
+							`${JSON.stringify({ schemaVersion: 1, conditions: shard.conditions })}\n`,
+						);
+						const url = await spawnShard(sf);
+						return { url, meta: { ...meta, markets: shard.markets } };
+					}),
+				);
+				shardSpecs.push(...launched);
+			}
 		}
 
+		const firstUrl = (shardSpecs[0] as (typeof shardSpecs)[number]).url;
 		let queueMode = "unknown";
 		try {
-			const vRes = await fetch(`${sidecarUrl.replace(/\/+$/, "")}/version`);
+			const vRes = await fetch(`${firstUrl.replace(/\/+$/, "")}/version`);
 			if (vRes.ok) {
 				const v = (await vRes.json()) as { queueMode?: string };
 				if (typeof v.queueMode === "string") queueMode = v.queueMode;
@@ -522,21 +758,33 @@ async function main(): Promise<void> {
 			// Leave queueMode as unknown if /version is unreachable.
 		}
 
-		const client = createHttpCatalogReplayClient(sidecarUrl, {
-			startingBalanceUsdc: args.startingBalanceUsdc,
-		});
-		const report = await runCatalogReplay(
-			client,
-			meta,
-			arms,
-			{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
-			{
-				cycleMs: args.cycleMs,
-				startingBalanceUsdc: args.startingBalanceUsdc,
-				markoutsMs: DEFAULT_CATALOG_REPLAY_OPTIONS.markoutsMs,
-				depthSampleMs: 500,
-			},
+		const shardReports = await Promise.all(
+			shardSpecs.map(async (s) => {
+				const client = createHttpCatalogReplayClient(s.url, {
+					startingBalanceUsdc: args.startingBalanceUsdc,
+				});
+				return await runCatalogReplay(
+					client,
+					s.meta,
+					arms,
+					{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+					{
+						cycleMs: args.cycleMs,
+						startingBalanceUsdc: args.startingBalanceUsdc,
+						markoutsMs: DEFAULT_CATALOG_REPLAY_OPTIONS.markoutsMs,
+						depthSampleMs: 500,
+					},
+				);
+			}),
 		);
+		const merged = mergeCatalogReplayReports(shardReports, {
+			startingBalanceUsdc: args.startingBalanceUsdc,
+			meta,
+		});
+		const report: CatalogReplayReport =
+			extraWarnings.length > 0
+				? { ...merged, warnings: [...extraWarnings, ...merged.warnings] }
+				: merged;
 
 		console.log(REPLAY_CHOOSES_NEVER_JUDGES);
 		for (const w of report.warnings) console.log(`WARNING: ${w}`);
@@ -597,7 +845,14 @@ async function main(): Promise<void> {
 	} finally {
 		process.off("SIGINT", onSignal);
 		process.off("SIGTERM", onSignal);
-		if (child) await stopChild(child);
+		await stopAllChildren();
+		if (tempShardDir) {
+			try {
+				rmSync(tempShardDir, { recursive: true, force: true });
+			} catch {
+				// Best-effort temp cleanup.
+			}
+		}
 	}
 }
 

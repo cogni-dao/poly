@@ -73,11 +73,13 @@ export interface CatalogReplayMarketMeta {
 	readonly closed?: boolean;
 	readonly endedAtMs?: number | null;
 	readonly tickChanges?: readonly CatalogReplayTickChange[];
+	readonly bytes?: number;
 }
 
 export interface CatalogReplayMeta {
 	readonly startMs: number | null;
 	readonly endMs: number | null;
+	readonly eventBytes?: Readonly<Record<string, number>>;
 	readonly markets: readonly CatalogReplayMarketMeta[];
 }
 
@@ -269,6 +271,7 @@ export interface PaperBalanceResponse {
 	readonly free?: number;
 	readonly locked?: number;
 	readonly starting_balance: number;
+	readonly balanceMode?: "single" | "sharded_sum";
 }
 
 export interface CatalogReplayClient {
@@ -550,6 +553,13 @@ export interface CatalogArmResult {
 	readonly eventNets: readonly EventNet[];
 }
 
+export interface CatalogHealthDetails {
+	readonly bootChangeKeys?: readonly string[];
+	readonly tapeGapKeys?: readonly string[];
+	readonly globalReadErrors?: readonly string[];
+	readonly shardReadErrors?: number;
+}
+
 export interface CatalogReplayReport {
 	readonly banner: typeof REPLAY_CHOOSES_NEVER_JUDGES;
 	readonly startMs: number;
@@ -557,7 +567,427 @@ export interface CatalogReplayReport {
 	readonly cycles: number;
 	readonly warnings: readonly string[];
 	readonly health: CatalogHealthStats;
+	readonly healthDetails?: CatalogHealthDetails;
 	readonly arms: readonly CatalogArmResult[];
+}
+
+export const CATALOG_RSS_CONSTANTS = Object.freeze({
+	BASE_SIDECAR_MB: 300,
+	MB_PER_MARKET: 6,
+	TS_CLIENT_MB: 350,
+	RSS_PRELAUNCH_LIMIT_MB: 3072,
+	RSS_RUNTIME_KILL_MB: 3328,
+});
+
+export interface CatalogEventShard {
+	readonly index: number;
+	readonly eventSlugs: readonly string[];
+	readonly conditions: readonly string[];
+	readonly markets: readonly CatalogReplayMarketMeta[];
+	readonly weight: number;
+}
+
+export interface CatalogShardPlan {
+	readonly workers: number;
+	readonly estimatedMb: number;
+	readonly throttled: boolean;
+	readonly exceedsLimit: boolean;
+	readonly warning: string | null;
+	readonly shards: readonly CatalogEventShard[];
+}
+
+export function planEventShards(
+	meta: CatalogReplayMeta,
+	requestedWorkers: number,
+): CatalogShardPlan {
+	if (
+		!Number.isInteger(requestedWorkers) ||
+		requestedWorkers < 1 ||
+		requestedWorkers > 16
+	) {
+		throw new Error(
+			`workers must be an integer between 1 and 16 (got ${requestedWorkers})`,
+		);
+	}
+	const groups = new Map<string, CatalogReplayMarketMeta[]>();
+	for (const m of meta.markets) {
+		const slug = m.eventSlug || m.conditionId;
+		const list = groups.get(slug) ?? [];
+		list.push(m);
+		groups.set(slug, list);
+	}
+	const weights = new Map<string, number>();
+	for (const [slug, items] of groups) {
+		const eb = meta.eventBytes?.[slug];
+		if (typeof eb === "number" && Number.isFinite(eb) && eb > 0) {
+			weights.set(slug, eb);
+		} else {
+			const mBytes = items.reduce(
+				(acc, m) =>
+					acc +
+					(typeof m.bytes === "number" &&
+					Number.isFinite(m.bytes) &&
+					m.bytes > 0
+						? m.bytes
+						: 0),
+				0,
+			);
+			weights.set(slug, mBytes > 0 ? mBytes : items.length);
+		}
+	}
+	const sortedSlugs = [...groups.keys()].sort((a, b) => {
+		const wa = weights.get(a) ?? 0;
+		const wb = weights.get(b) ?? 0;
+		if (wb !== wa) return wb - wa;
+		return cmpStr(a, b);
+	});
+	const pack = (
+		k: number,
+	): { shards: CatalogEventShard[]; estimatedMb: number } => {
+		const bins = Array.from({ length: k }, (_, index) => ({
+			index,
+			weight: 0,
+			eventSlugs: [] as string[],
+			markets: [] as CatalogReplayMarketMeta[],
+		}));
+		for (const slug of sortedSlugs) {
+			const items = groups.get(slug) as CatalogReplayMarketMeta[];
+			let target = bins[0] as (typeof bins)[number];
+			for (let i = 1; i < bins.length; i++) {
+				const cand = bins[i] as (typeof bins)[number];
+				if (
+					cand.weight < target.weight ||
+					(cand.weight === target.weight &&
+						cand.markets.length < target.markets.length)
+				) {
+					target = cand;
+				}
+			}
+			target.weight += weights.get(slug) ?? 0;
+			target.eventSlugs.push(slug);
+			target.markets.push(...items);
+		}
+		const shards: CatalogEventShard[] = bins.map((b) => ({
+			index: b.index,
+			eventSlugs: [...b.eventSlugs].sort(cmpStr),
+			conditions: [
+				...new Set(b.markets.map((m) => m.conditionId.toLowerCase())),
+			].sort(cmpStr),
+			markets: [...b.markets].sort(
+				(a, bM) =>
+					cmpStr(a.eventSlug, bM.eventSlug) ||
+					cmpStr(a.marketSlug, bM.marketSlug) ||
+					cmpStr(a.conditionId, bM.conditionId),
+			),
+			weight: b.weight,
+		}));
+		const estimatedMb =
+			shards.reduce(
+				(acc, s) =>
+					acc +
+					CATALOG_RSS_CONSTANTS.BASE_SIDECAR_MB +
+					s.markets.length * CATALOG_RSS_CONSTANTS.MB_PER_MARKET,
+				0,
+			) + CATALOG_RSS_CONSTANTS.TS_CLIENT_MB;
+		return { shards, estimatedMb };
+	};
+
+	let workers = Math.min(requestedWorkers, Math.max(1, sortedSlugs.length));
+	let packed = pack(workers);
+	let throttled = false;
+	let exceedsLimit = false;
+	let warning: string | null = null;
+	if (
+		packed.estimatedMb > CATALOG_RSS_CONSTANTS.RSS_PRELAUNCH_LIMIT_MB &&
+		workers > 1
+	) {
+		const prevWorkers = workers;
+		const prevMb = packed.estimatedMb;
+		workers = 1;
+		packed = pack(1);
+		throttled = true;
+		warning = `estimated RSS ${prevMb} MiB for ${prevWorkers} shards exceeds ${CATALOG_RSS_CONSTANTS.RSS_PRELAUNCH_LIMIT_MB} MiB limit; auto-throttled to workers=1 (${packed.estimatedMb} MiB)`;
+	}
+	if (packed.estimatedMb > CATALOG_RSS_CONSTANTS.RSS_PRELAUNCH_LIMIT_MB) {
+		exceedsLimit = true;
+		warning = `estimated RSS ${packed.estimatedMb} MiB for ${meta.markets.length} markets (workers=${workers}) exceeds ${CATALOG_RSS_CONSTANTS.RSS_PRELAUNCH_LIMIT_MB} MiB pre-launch limit`;
+	}
+	return {
+		workers,
+		estimatedMb: packed.estimatedMb,
+		throttled,
+		exceedsLimit,
+		warning,
+		shards: packed.shards,
+	};
+}
+
+function sumNumberMaps(
+	maps: readonly Readonly<Record<string, number>>[],
+): Record<string, number> {
+	const acc: Record<string, number> = {};
+	for (const m of maps) {
+		for (const [k, v] of Object.entries(m)) {
+			acc[k] = (acc[k] ?? 0) + v;
+		}
+	}
+	const out: Record<string, number> = {};
+	for (const k of Object.keys(acc).sort(cmpStr)) {
+		out[k] = acc[k] as number;
+	}
+	return out;
+}
+
+export function mergeCatalogReplayReports(
+	shards: readonly CatalogReplayReport[],
+	options: {
+		readonly startingBalanceUsdc: number;
+		readonly meta?: CatalogReplayMeta;
+	},
+): CatalogReplayReport {
+	if (shards.length === 0) {
+		throw new Error("cannot merge zero shard reports");
+	}
+	if (shards.length === 1) {
+		return shards[0] as CatalogReplayReport;
+	}
+	const first = shards[0] as CatalogReplayReport;
+	const armCount = first.arms.length;
+	for (let s = 1; s < shards.length; s++) {
+		const sh = shards[s] as CatalogReplayReport;
+		if (sh.arms.length !== armCount) {
+			throw new Error(
+				`shard ${s} arm count ${sh.arms.length} does not match shard 0 (${armCount})`,
+			);
+		}
+		for (let i = 0; i < armCount; i++) {
+			const a0 = first.arms[i] as CatalogArmResult;
+			const as = sh.arms[i] as CatalogArmResult;
+			if (a0.spec !== as.spec || a0.hash !== as.hash) {
+				throw new Error(
+					`shard ${s} arm ${i} (${as.spec}/${as.hash}) does not match shard 0 (${a0.spec}/${a0.hash})`,
+				);
+			}
+		}
+	}
+
+	const eventSlugByCond = new Map<string, string>();
+	if (options.meta) {
+		for (const m of options.meta.markets) {
+			eventSlugByCond.set(m.conditionId.toLowerCase(), m.eventSlug);
+		}
+	}
+
+	const startBal = options.startingBalanceUsdc;
+	const warningsSet = new Set<string>();
+	const warnings: string[] = [];
+	const pushWarn = (w: string): void => {
+		if (!warningsSet.has(w)) {
+			warningsSet.add(w);
+			warnings.push(w);
+		}
+	};
+	for (const sh of shards) {
+		for (const w of sh.warnings) pushWarn(w);
+	}
+	pushWarn(
+		`sharded_sum bankroll across ${shards.length} shards: each shard starts with ${startBal} USDC (${shards.length}x aggregate buying power; cross-event cash contention is not simulated)`,
+	);
+
+	const mergedArms: CatalogArmResult[] = [];
+	for (let i = 0; i < armCount; i++) {
+		const armShards = shards.map((sh) => sh.arms[i] as CatalogArmResult);
+		const ref = armShards[0] as CatalogArmResult;
+
+		const fills = armShards
+			.flatMap((a) => a.result.fills)
+			.sort(
+				(a, b) =>
+					a.t - b.t ||
+					cmpStr(a.conditionId, b.conditionId) ||
+					cmpStr(a.tokenId, b.tokenId) ||
+					a.price - b.price ||
+					a.shares - b.shares ||
+					(Number.isFinite(a.queueAheadAtPlacement)
+						? a.queueAheadAtPlacement
+						: -1) -
+						(Number.isFinite(b.queueAheadAtPlacement)
+							? b.queueAheadAtPlacement
+							: -1),
+			);
+		const markets = armShards
+			.flatMap((a) => a.result.markets)
+			.sort((a, b) => {
+				const ea = eventSlugByCond.get(a.conditionId.toLowerCase()) ?? a.slug;
+				const eb = eventSlugByCond.get(b.conditionId.toLowerCase()) ?? b.slug;
+				return (
+					cmpStr(ea, eb) ||
+					cmpStr(a.slug, b.slug) ||
+					cmpStr(a.conditionId, b.conditionId)
+				);
+			});
+
+		const seenEvents = new Set<string>();
+		const eventNets: EventNet[] = [];
+		for (const a of armShards) {
+			for (const en of a.eventNets) {
+				if (seenEvents.has(en.eventSlug)) {
+					throw new Error(
+						`eventSlug ${en.eventSlug} appeared in multiple shards (events must not split across shards)`,
+					);
+				}
+				seenEvents.add(en.eventSlug);
+				eventNets.push(en);
+			}
+		}
+		eventNets.sort((a, b) => cmpStr(a.eventSlug, b.eventSlug));
+
+		const unpricedMarkets = armShards
+			.flatMap((a) => a.unpricedMarkets)
+			.sort(cmpStr);
+		const cycles = Math.max(...armShards.map((a) => a.result.cycles));
+		const endMs = Math.max(...armShards.map((a) => a.result.endMs));
+		const postOnlyRejects = armShards.reduce(
+			(acc, a) => acc + a.result.postOnlyRejects,
+			0,
+		);
+		const plans = armShards.reduce((acc, a) => acc + a.result.plans, 0);
+		const hedgeCapBound = armShards.reduce(
+			(acc, a) => acc + a.result.hedgeCapBound,
+			0,
+		);
+		const hedgeLotsUnknown = armShards.reduce(
+			(acc, a) => acc + a.result.hedgeLotsUnknown,
+			0,
+		);
+		const feesUsdc = armShards.reduce((acc, a) => acc + a.feesUsdc, 0);
+		const makerRebateUsdc = armShards.reduce(
+			(acc, a) => acc + a.makerRebateUsdc,
+			0,
+		);
+		const refusedByReason = sumNumberMaps(
+			armShards.map((a) => a.result.refusedByReason),
+		);
+
+		const bals = armShards
+			.map((a) => a.finalBalance)
+			.filter((b): b is PaperBalanceResponse => b !== null);
+		let finalBalance: PaperBalanceResponse | null = null;
+		if (bals.length > 0) {
+			const cash =
+				startBal + bals.reduce((acc, b) => acc + (b.cash - startBal), 0);
+			const locked = bals.reduce((acc, b) => acc + (b.locked ?? 0), 0);
+			const free =
+				startBal +
+				bals.reduce((acc, b) => acc + ((b.free ?? b.cash) - startBal), 0);
+			const totalUsed = bals.reduce(
+				(acc, b) => acc + (startBal - (b.free ?? b.cash)),
+				0,
+			);
+			if (totalUsed > startBal + EPS) {
+				pushWarn(
+					`arm ${ref.spec} (${ref.accountId}) sharded_sum peak commitment ${totalUsed.toFixed(2)} USDC exceeded single-account startingBalance ${startBal} USDC`,
+				);
+			}
+			finalBalance = {
+				cash,
+				free,
+				locked,
+				starting_balance: startBal,
+				balanceMode: "sharded_sum",
+			};
+		}
+
+		mergedArms.push({
+			accountId: ref.accountId,
+			spec: ref.spec,
+			hash: ref.hash,
+			result: {
+				fills,
+				markets,
+				cycles,
+				refusedByReason,
+				postOnlyRejects,
+				endMs,
+				plans,
+				hedgeCapBound,
+				hedgeLotsUnknown,
+			},
+			feesUsdc,
+			makerRebateUsdc,
+			finalBalance,
+			unpricedMarkets,
+			eventNets,
+		});
+	}
+
+	const bootKeys = new Set<string>();
+	const gapKeys = new Set<string>();
+	const globalErrKeys = new Set<string>();
+	let hasBootKeys = false;
+	let hasGapKeys = false;
+	let hasErrKeys = false;
+	let shardReadErrorsSum = 0;
+	for (const sh of shards) {
+		const hd = sh.healthDetails;
+		if (hd?.bootChangeKeys !== undefined) {
+			hasBootKeys = true;
+			for (const k of hd.bootChangeKeys) bootKeys.add(k);
+		}
+		if (hd?.tapeGapKeys !== undefined) {
+			hasGapKeys = true;
+			for (const k of hd.tapeGapKeys) gapKeys.add(k);
+		}
+		if (hd?.globalReadErrors !== undefined) {
+			hasErrKeys = true;
+			for (const k of hd.globalReadErrors) globalErrKeys.add(k);
+		}
+		if (hd?.shardReadErrors !== undefined) {
+			hasErrKeys = true;
+			shardReadErrorsSum += hd.shardReadErrors;
+		}
+	}
+
+	const health: CatalogHealthStats = {
+		bootChanges: hasBootKeys
+			? bootKeys.size
+			: Math.max(...shards.map((s) => s.health.bootChanges)),
+		tapeGaps: hasGapKeys
+			? gapKeys.size
+			: Math.max(...shards.map((s) => s.health.tapeGaps)),
+		feedGapUnknownEvents: shards.reduce(
+			(acc, s) => acc + s.health.feedGapUnknownEvents,
+			0,
+		),
+		readErrors: hasErrKeys
+			? globalErrKeys.size + shardReadErrorsSum
+			: Math.max(...shards.map((s) => s.health.readErrors)),
+		instrumentUpdates: shards.reduce(
+			(acc, s) => acc + s.health.instrumentUpdates,
+			0,
+		),
+		bookResets: shards.reduce((acc, s) => acc + s.health.bookResets, 0),
+		stateLostEvents: shards.reduce(
+			(acc, s) => acc + s.health.stateLostEvents,
+			0,
+		),
+		accountFaults: shards.reduce((acc, s) => acc + s.health.accountFaults, 0),
+		placeRefused: shards.reduce((acc, s) => acc + s.health.placeRefused, 0),
+		placeRefusedByReason: sumNumberMaps(
+			shards.map((s) => s.health.placeRefusedByReason),
+		),
+		historyTruncated: shards.some((s) => s.health.historyTruncated),
+	};
+
+	return {
+		banner: REPLAY_CHOOSES_NEVER_JUDGES,
+		startMs: Math.min(...shards.map((s) => s.startMs)),
+		endMs: Math.max(...shards.map((s) => s.endMs)),
+		cycles: Math.max(...shards.map((s) => s.cycles)),
+		warnings,
+		health,
+		arms: mergedArms,
+	};
 }
 
 interface TrackedOrder {

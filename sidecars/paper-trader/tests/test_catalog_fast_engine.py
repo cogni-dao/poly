@@ -19,6 +19,7 @@ Covers:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -388,3 +389,186 @@ def test_barrier_parity_gap_and_book_reset_and_commands_live_404(tmp_path: Path,
         assert live_app.state.venue._batching is False
         assert live_app.state.venue._track_fill_events is False
         assert client.post("/replay/commands-v1", json={"commands": []}).status_code == 404
+
+
+def test_conditions_file_and_inline_validation(tmp_path: Path) -> None:
+    import catalog_feed
+
+    many = [f"0x{i:064x}" for i in range(1, 2501)]
+    json_env = tmp_path / "conds.json"
+    json_env.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "datasetId": "ds-1",
+                "split": "train",
+                "manifestSha256": "a" * 64,
+                "conditions": [many[0].upper(), *many[1:]],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    loaded = catalog_feed.load_conditions_file(json_env)
+    assert len(loaded) == 2500
+    assert many[0] in loaded and many[-1] in loaded
+
+    # JSON envelope without schemaVersion is also accepted.
+    no_sv = tmp_path / "nosv.json"
+    no_sv.write_text(json.dumps({"conditions": [many[0]]}), encoding="utf-8")
+    assert catalog_feed.load_conditions_file(no_sv) == frozenset({many[0]})
+
+    # Newline text with blank lines & comments.
+    txt = tmp_path / "conds.txt"
+    txt.write_text(f"# header\n\n{many[0].upper()}\n{many[1]}\n", encoding="utf-8")
+    assert catalog_feed.load_conditions_file(txt) == frozenset({many[0], many[1]})
+
+    # Inline env var.
+    assert catalog_feed.load_conditions_from_environ({"PAPER_CATALOG_CONDITIONS": f"{many[0]},{many[1]}"}) == frozenset(
+        {many[0], many[1]}
+    )
+    assert catalog_feed.load_conditions_from_environ({}) is None
+
+    # Fail closed cases.
+    bad_cases = [
+        ("bad_sv.json", json.dumps({"schemaVersion": 2, "conditions": [many[0]]})),
+        ("bool_sv.json", json.dumps({"schemaVersion": True, "conditions": [many[0]]})),
+        ("empty_arr.json", json.dumps({"schemaVersion": 1, "conditions": []})),
+        ("array_root.json", json.dumps([many[0]])),
+        ("bad_json.json", "{not valid"),
+        ("bad_hex.txt", "0x1234\n"),
+        ("empty.txt", "# only comment\n\n"),
+    ]
+    for name, body in bad_cases:
+        p = tmp_path / name
+        p.write_text(body, encoding="utf-8")
+        with pytest.raises(ValueError):
+            catalog_feed.load_conditions_file(p)
+
+    # Missing file & symlink rejected.
+    with pytest.raises(ValueError):
+        catalog_feed.load_conditions_file(tmp_path / "missing.json")
+    link = tmp_path / "link.json"
+    link.symlink_to(json_env)
+    with pytest.raises(ValueError):
+        catalog_feed.load_conditions_file(link)
+
+    # Dual env vars rejected.
+    with pytest.raises(ValueError):
+        catalog_feed.load_conditions_from_environ(
+            {"PAPER_CATALOG_CONDITIONS_FILE": str(json_env), "PAPER_CATALOG_CONDITIONS": many[0]}
+        )
+
+
+def test_catalog_feed_condition_filtering_skips_excluded_parquet_and_filters_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    from catalog_feed import CatalogFeed
+
+    root_a, cond_a, tokens_a, _outcomes_a, t0, t_end = _record_tape(tmp_path / "tape_a")
+    # Build a second distinct condition inside the same root by copying Parquet files with renamed ids.
+    cond_b = "0x" + "bb" * 32
+    cond_a_lc = cond_a.lower()
+    # Ensure cond_a is valid 64-hex (if _record_tape uses non-64-hex, remap cleanly).
+    if len(cond_a_lc) != 66:
+        cond_a_new = "0x" + "aa" * 32
+    else:
+        cond_a_new = cond_a_lc
+
+    root = tmp_path / "merged" / "boot-sharded"
+    # Rewrite feed_markers and copy binary_option/deltas/trades for cond_a_new + cond_b.
+    def copy_cond(dst_cond: str, tok_offset: int, corrupt_deltas: bool = False) -> tuple[str, str]:
+        t0_id = str(int(tokens_a[0]) + tok_offset)
+        t1_id = str(int(tokens_a[1]) + tok_offset)
+        for cls_dir in ("binary_option", "order_book_deltas", "trade_tick"):
+            src_cls = root_a / "data" / cls_dir
+            if not src_cls.is_dir():
+                continue
+            for old_dir in sorted(src_cls.iterdir()):
+                old_iid = old_dir.name
+                old_tok = old_iid.split("-", 1)[1].rsplit(".", 1)[0]
+                new_tok = t0_id if old_tok == tokens_a[0] else t1_id
+                new_iid = f"{dst_cond}-{new_tok}.POLYMARKET"
+                dst_dir = root / "data" / cls_dir / new_iid
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                for pf in sorted(old_dir.glob("*.parquet")):
+                    if corrupt_deltas and cls_dir in ("order_book_deltas", "trade_tick"):
+                        (dst_dir / pf.name).write_bytes(b"NOT_PARQUET")
+                        continue
+                    tbl = pq.read_table(pf)
+                    if cls_dir == "binary_option" and "id" in tbl.column_names:
+                        tbl = tbl.set_column(
+                            tbl.schema.get_field_index("id"),
+                            "id",
+                            pa.array([new_iid] * tbl.num_rows),
+                        )
+                    elif cls_dir in ("order_book_deltas", "trade_tick") and "instrument_id" in tbl.column_names:
+                        tbl = tbl.set_column(
+                            tbl.schema.get_field_index("instrument_id"),
+                            "instrument_id",
+                            pa.array([new_iid] * tbl.num_rows),
+                        )
+                    pq.write_table(tbl, dst_dir / pf.name)
+        return t0_id, t1_id
+
+    ta0, ta1 = copy_cond(cond_a_new, 0, corrupt_deltas=False)
+    tb0, tb1 = copy_cond(cond_b, 1000, corrupt_deltas=True)
+
+    (mpath,) = (root_a / "tables" / "feed_markers").glob("*.parquet")
+    orig_rows = pq.read_table(mpath).to_pylist()
+    schema = pq.read_table(mpath).schema
+    new_rows = []
+    seq = 1
+    for r in orig_rows:
+        if r["kind"] == "boot_start" or r["kind"] == "boot_end":
+            new_rows.append({**r, "seq": seq})
+            seq += 1
+        elif r["instrument_id"]:
+            old_tok = r["instrument_id"].split("-", 1)[1].rsplit(".", 1)[0]
+            for c_id, t_pair in ((cond_a_new, (ta0, ta1)), (cond_b, (tb0, tb1))):
+                nt = t_pair[0] if old_tok == tokens_a[0] else t_pair[1]
+                new_rows.append(
+                    {
+                        **r,
+                        "seq": seq,
+                        "condition_id": c_id if r["condition_id"] else r["condition_id"],
+                        "token_id": nt if r["token_id"] else r["token_id"],
+                        "instrument_id": f"{c_id}-{nt}.POLYMARKET",
+                    }
+                )
+                seq += 1
+    # Add 1 global token-less gap + 1 book_reset per condition + 1 token-scoped feed gap on cond_b.
+    new_rows.extend(
+        [
+            {**orig_rows[0], "seq": seq, "ts_ns": t0 + 10_000_000_000, "kind": "gap", "instrument_id": "", "condition_id": "", "token_id": "", "detail": '{"cause":"overflow"}'},
+            {**orig_rows[0], "seq": seq + 1, "ts_ns": t0 + 11_000_000_000, "kind": "book_reset", "instrument_id": f"{cond_a_new}-{ta0}.POLYMARKET", "condition_id": cond_a_new, "token_id": ta0, "detail": None},
+            {**orig_rows[0], "seq": seq + 2, "ts_ns": t0 + 12_000_000_000, "kind": "book_reset", "instrument_id": f"{cond_b}-{tb0}.POLYMARKET", "condition_id": cond_b, "token_id": tb0, "detail": None},
+            {**orig_rows[0], "seq": seq + 3, "ts_ns": t0 + 13_000_000_000, "kind": "gap", "instrument_id": f"{cond_b}-{tb0}.POLYMARKET", "condition_id": cond_b, "token_id": tb0, "detail": '{"cause":"feed"}'},
+        ]
+    )
+    dst_m = root / "tables" / "feed_markers"
+    dst_m.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.Table.from_pylist(new_rows, schema=schema), dst_m / "0001.parquet")
+
+    # Shard A must NEVER open corrupt cond_b deltas/trades.
+    feed_a = CatalogFeed([str(root)], conditions=frozenset({cond_a_new}))
+    feed_a.drain()
+    assert feed_a.read_errors == []
+    assert feed_a.market(cond_a_new) is not None
+    assert feed_a.market(cond_b) is None
+    assert feed_a.book_resets == 1
+    assert feed_a.instrument_updates == 2
+    assert len(feed_a.tape_gaps) == 1  # global token-less overflow gap preserved
+
+    # Confirm server lifespan fails closed on conflicting conditions env vars.
+    cond_file = tmp_path / "one.json"
+    cond_file.write_text(json.dumps({"schemaVersion": 1, "conditions": [cond_a_new]}), encoding="utf-8")
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.setenv("PAPER_CATALOG_CONDITIONS_FILE", str(cond_file))
+    monkeypatch.setenv("PAPER_CATALOG_CONDITIONS", cond_b)
+    with pytest.raises(ValueError, match="cannot set both"):
+        with TestClient(server.create_app()):
+            pass
+    shutil.rmtree(tmp_path / "tape_a", ignore_errors=True)

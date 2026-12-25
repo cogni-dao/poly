@@ -992,6 +992,172 @@ class TestRunSandboxBacktest(unittest.TestCase):
             ):
                 self.assertIn(spec, pip_args)
 
+    def test_catalog_sharded_lpt_multi_pid_hwm_sum_and_rss_watchdog(self) -> None:
+        bash_bin = _find_bash()
+        if not _bash_has_mapfile(bash_bin):
+            self.skipTest("bash lacks mapfile")
+
+        def run_sharded(tmp: Path, run_id: str, *, inject_vmrss_kb: int, sleep_s: float = 0.0) -> tuple[int, dict, dict | None, dict]:
+            fake_repo = tmp / f"repo-{run_id}"
+            (fake_repo / "scripts" / "quant").mkdir(parents=True)
+            (fake_repo / "sidecars" / "paper-trader").mkdir(parents=True)
+            (fake_repo / "app").mkdir(parents=True)
+            (fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh").write_text(RUNNER.read_text())
+            (fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh").chmod(0o755)
+            for name in ("sandbox_tape_sync.py", "sandbox_backtest_cache.py", "sandbox_patch_guard.py", "catalog_replay_meta.py"):
+                (fake_repo / "scripts" / "quant" / name).write_text("# stub\n")
+            (fake_repo / "scripts" / "quant" / "catalog-replay.ts").write_text("// stub\n")
+            (fake_repo / "sidecars" / "paper-trader" / "replay_tape.py").write_text("# stub\n")
+            (fake_repo / "package.json").write_text('{"dependencies":{"zod":"4.1.12","tsx":"4.20.6"}}\n')
+            (fake_repo / "app" / "package.json").write_text('{"dependencies":{"zod":"4.1.12"},"devDependencies":{"tsx":"4.20.6"}}\n')
+
+            root = tmp / f"bt-{run_id}"
+            cache = tmp / f"cache-{run_id}"
+            cur_run = root / "runs" / run_id
+            cur_run.mkdir(parents=True)
+            req_file = cur_run / "request.json"
+            req_file.write_text(json.dumps({"runId": run_id, "replayEngine": "catalog", "skipParity": True}))
+            venv_bin = cache / "venv" / "bin"
+            venv_bin.mkdir(parents=True, exist_ok=True)
+            (cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
+            node_cache = cache / "node"
+            (node_cache / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+            (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
+
+            fake_proc_root = cur_run / "fake_proc"
+            fake_proc_root.mkdir(parents=True)
+            pids_file = cur_run / "sidecar-pids.log"
+            conds_log = cur_run / "shard-conds.log"
+            trace_file = cur_run / "trace.log"
+
+            c1 = "0x" + "1" * 64
+            c2 = "0x" + "2" * 64
+            meta_json = json.dumps({
+                "startMs": 1000,
+                "endMs": 61000,
+                "eventBytes": {"ev-a": 1000, "ev-b": 900},
+                "markets": [
+                    {"conditionId": c1, "eventSlug": "ev-a", "marketSlug": "ev-a", "bytes": 1000},
+                    {"conditionId": c2, "eventSlug": "ev-b", "marketSlug": "ev-b", "bytes": 900},
+                ],
+            })
+            fake_py = venv_bin / "python"
+            fake_py.write_text(
+                "#!/usr/bin/env python3\n"
+                "import http.server, json, os, signal, sys, threading\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "if args and args[0] == '-I': args = args[1:]\n"
+                "if args and args[0] == '-c':\n"
+                "    print('1.231.0')\n"
+                "    sys.exit(0)\n"
+                "if args and 'sandbox_tape_sync.py' in args[0]:\n"
+                "    print(json.dumps({'roots':[{'root':'preview/b1','bootId':'b1','path':'/t/b1','manifestDigest':'d1','objects':1,'bytes':10,'newest':'2026-12-24T00:00:00Z'}],'selectedBytes':10,'selectedObjects':1,'reusedObjects':0,'downloadedObjects':0,'evictedRoots':0,'cacheBytes':10}))\n"
+                "    sys.exit(0)\n"
+                "if args and 'sandbox_backtest_cache.py' in args[0]:\n"
+                "    print(json.dumps({'status':'skipped','cacheHits':0,'bootsChecked':0,'bootsToRun':[]}))\n"
+                "    sys.exit(0)\n"
+                "if args and 'catalog_replay_meta.py' in args[0]:\n"
+                "    out = Path(args[args.index('--out') + 1])\n"
+                f"    out.write_text({meta_json!r})\n"
+                "    sys.exit(0)\n"
+                "if args[:3] == ['-m', 'uvicorn', 'server:app']:\n"
+                "    port = int(args[args.index('--port') + 1])\n"
+                f"    with open({str(pids_file)!r}, 'a') as f: f.write(f'{{os.getpid()}}\\n')\n"
+                f"    with open({str(conds_log)!r}, 'a') as f: f.write(os.environ.get('PAPER_CATALOG_CONDITIONS_FILE','') + '\\n')\n"
+                f"    hwm = 256000 if os.environ.get('PAPER_CATALOG_CONDITIONS_FILE','').endswith('-0.json') else 384000\n"
+                f"    sp = Path({str(fake_proc_root)!r}) / str(os.getpid()) / 'status'\n"
+                "    sp.parent.mkdir(parents=True, exist_ok=True)\n"
+                f"    sp.write_text(f'Name:\\tuvicorn\\nVmHWM:\\t  {{hwm}} kB\\nVmRSS:\\t  {inject_vmrss_kb} kB\\n')\n"
+                "    class H(http.server.BaseHTTPRequestHandler):\n"
+                "        def do_GET(self):\n"
+                "            self.send_response(200); self.end_headers(); self.wfile.write(b'{\"ok\":true}')\n"
+                "        def log_message(self, *a): pass\n"
+                "    srv = http.server.HTTPServer(('127.0.0.1', port), H)\n"
+                "    signal.signal(signal.SIGTERM, lambda *_: (threading.Thread(target=srv.shutdown).start()))\n"
+                "    srv.serve_forever()\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n"
+            )
+            fake_py.chmod(0o755)
+
+            fake_tsx = node_cache / "node_modules" / ".bin" / "tsx"
+            fake_tsx.write_text(
+                "#!/usr/bin/env bash\n"
+                f"echo \"$*\" >> '{trace_file}'\n"
+                "prev=''\n"
+                "jout=''\n"
+                "sfiles=''\n"
+                "for a in \"$@\"; do\n"
+                "  if [ \"$prev\" = '--json-out' ]; then jout=\"$a\"; fi\n"
+                "  if [ \"$prev\" = '--shard-conditions-files' ]; then sfiles=\"$a\"; fi\n"
+                "  prev=\"$a\"\n"
+                "done\n"
+                "if [ -n \"$sfiles\" ]; then\n"
+                "  IFS=, read -r -a arr <<< \"$sfiles\"\n"
+                "  for f in \"${arr[@]}\"; do cat \"$f\" >> '" + str(trace_file) + "'; done\n"
+                "fi\n"
+                f"if [ '{sleep_s}' != '0.0' ]; then sleep {sleep_s}; fi\n"
+                "if [ -n \"$jout\" ]; then\n"
+                "  printf '{\"arms\":[{\"spec\":\"R\",\"hash\":\"h0\",\"fillsCount\":0,\"marketsWithFills\":0,\"settledMarkets\":0,\"totalMarkets\":2,\"unsettledMarkets\":2}]}' > \"$jout\"\n"
+                "fi\n"
+                "echo 'catalog health: bootChanges 0, tapeGaps 0, feedGapUnknownEvents 0, readErrors 0, instrumentUpdates 4, bookResets 2, stateLostEvents 0, accountFaults 0, placeRefused 0 {}'\n"
+            )
+            fake_tsx.chmod(0o755)
+
+            env = {
+                **os.environ,
+                "BACKTEST_ROOT": str(root),
+                "BACKTEST_CACHE_DIR": str(cache),
+                "BACKTEST_PROC_ROOT": str(fake_proc_root),
+                "BACKTEST_CATALOG_WORKERS": "2",
+                "BACKTEST_RSS_POLL_SECONDS": "0",
+                "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                "POLY_TAPE_S3_BUCKET": "bucket",
+                "POLY_TAPE_S3_READ_KEY_ID": "k",
+                "POLY_TAPE_S3_READ_SECRET": "s",
+            }
+            res = subprocess.run(
+                [bash_bin, str(fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(req_file)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            status = json.loads((cur_run / "status.json").read_text())
+            summary = json.loads((cur_run / "summary.json").read_text()) if (cur_run / "summary.json").exists() else None
+            pids = [int(line) for line in pids_file.read_text().splitlines() if line.strip()] if pids_file.exists() else []
+            return res.returncode, status, summary, {
+                "pids": pids,
+                "trace": trace_file.read_text() if trace_file.exists() else "",
+                "conds_log": conds_log.read_text() if conds_log.exists() else "",
+                "stderr": res.stderr,
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 1. Normal 2-shard run: sums VmHWM across both shards and cleans up both PIDs.
+            rc_ok, st_ok, sum_ok, info_ok = run_sharded(tmp, "88888888-1111-4111-8111-111111111111", inject_vmrss_kb=400_000)
+            self.assertEqual(rc_ok, 0, msg=f"{st_ok} {info_ok['stderr']}")
+            assert sum_ok is not None
+            self.assertEqual(len(info_ok["pids"]), 2)
+            self.assertEqual(sum_ok["sidecarPeakKb"], 640000)
+            self.assertIn("--sidecar-urls http://127.0.0.1:", info_ok["trace"])
+            self.assertIn("--shard-conditions-files ", info_ok["trace"])
+            self.assertIn('"schemaVersion": 1', info_ok["trace"])
+            for spid in info_ok["pids"]:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(spid, 0)
+
+            # 2. Watchdog triggers when sum(VmRSS) exceeds 3328 MiB and kills both shards.
+            rc_oom, st_oom, sum_oom, info_oom = run_sharded(tmp, "88888888-2222-4222-8222-222222222222", inject_vmrss_kb=2_000_000, sleep_s=5.0)
+            self.assertNotEqual(rc_oom, 0)
+            self.assertEqual(st_oom["errorCode"], "memory_budget_exceeded")
+            self.assertIsNone(sum_oom)
+            self.assertEqual(len(info_oom["pids"]), 2)
+            for spid in info_oom["pids"]:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(spid, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

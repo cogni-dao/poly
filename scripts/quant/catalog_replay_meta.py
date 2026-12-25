@@ -43,6 +43,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -53,8 +54,72 @@ import pyarrow.parquet as pq
 
 _NAME_TS = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{9})Z")
 _EVENT_DATE_RE = re.compile(r"^(.*?\d{4}-\d{2}-\d{2})(?:-.+)?$")
+_COND_HEX_RE = re.compile(r"^0x[0-9a-f]{64}$")
+_MAX_CONDITIONS_FILE_BYTES = 8 * 1024 * 1024
 _OPT_COLUMNS = ("id", "price_increment", "maker_fee", "outcome", "description", "info", "min_quantity", "ts_init")
 _MARKER_COLUMNS = ("seq", "ts_ns", "kind", "instrument_id", "condition_id", "token_id", "detail")
+
+
+def _normalize_cond_id(raw: Any, source: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"{source}: conditionId must be a string")
+    val = raw.strip().lower()
+    if not _COND_HEX_RE.fullmatch(val):
+        raise ValueError(f"{source}: invalid conditionId {raw!r} (expected 0x + 64 hex)")
+    return val
+
+
+def load_conditions_file(path: Path) -> frozenset[str]:
+    """Load conditionId allowlist from JSON v1 envelope or newline-delimited text."""
+    p = os.fspath(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(p, flags)
+    except OSError as exc:
+        raise ValueError(f"cannot open conditions file {p!r}: {exc}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"conditions file {p!r} must be a regular file")
+        if st.st_size > _MAX_CONDITIONS_FILE_BYTES:
+            raise ValueError(f"conditions file {p!r} exceeds {_MAX_CONDITIONS_FILE_BYTES} bytes")
+        chunks: list[bytes] = []
+        remaining = _MAX_CONDITIONS_FILE_BYTES + 1
+        while remaining > 0:
+            buf = os.read(fd, min(65536, remaining))
+            if not buf:
+                break
+            chunks.append(buf)
+            remaining -= len(buf)
+        raw = b"".join(chunks)
+        if len(raw) > _MAX_CONDITIONS_FILE_BYTES:
+            raise ValueError(f"conditions file {p!r} exceeds {_MAX_CONDITIONS_FILE_BYTES} bytes")
+    finally:
+        os.close(fd)
+    text = raw.decode("utf-8")
+    stripped = text.lstrip()
+    if not stripped:
+        raise ValueError(f"conditions file {p!r} is empty")
+    if stripped.startswith("{") or stripped.startswith("["):
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"conditions file {p!r} JSON must be an object envelope with schemaVersion 1")
+        if "schemaVersion" in parsed:
+            sv = parsed["schemaVersion"]
+            if isinstance(sv, bool) or sv != 1:
+                raise ValueError(f"conditions file {p!r} unsupported schemaVersion {sv!r} (expected 1)")
+        raw_conds = parsed.get("conditions")
+        if not isinstance(raw_conds, list) or not raw_conds:
+            raise ValueError(f"conditions file {p!r} must contain a non-empty 'conditions' array")
+        return frozenset(_normalize_cond_id(item, f"conditions[{i}]") for i, item in enumerate(raw_conds))
+    items = [
+        _normalize_cond_id(line.strip(), f"{p}:{lineno}")
+        for lineno, line in enumerate(text.splitlines(), start=1)
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    if not items:
+        raise ValueError(f"conditions file {p!r} contains no conditions")
+    return frozenset(items)
 
 
 def split_iid(iid: str) -> tuple[str, str]:
@@ -159,6 +224,12 @@ class _LocalFs:
         import glob as glob_mod
 
         return sorted(glob_mod.glob(f"{glob_mod.escape(root_dir)}/{rel_pattern}"))
+
+    def size(self, path: str) -> int:
+        try:
+            return int(os.path.getsize(path))
+        except OSError:
+            return 0
 
 
 def _fs_for(uri: str, storage_options: Optional[dict[str, Any]] = None) -> tuple[str, Any, str]:
@@ -278,16 +349,19 @@ def extract_meta(
     roots_spec: str,
     gamma_cache_path: Optional[Path] = None,
     storage_options: Optional[dict[str, Any]] = None,
+    conditions_filter: Optional[frozenset[str]] = None,
 ) -> dict[str, Any]:
     """Extract catalog replay metadata without reading deltas or trades Parquet files."""
     roots = discover_roots(roots_spec, storage_options)
     gamma = load_gamma_cache(gamma_cache_path)
+    allowed_conds = frozenset(c.lower() for c in conditions_filter) if conditions_filter is not None else None
 
     root_starts: list[int] = []
     root_ends: list[int] = []
     options_by_cond: dict[str, list[dict[str, Any]]] = defaultdict(list)
     sub_order_by_cond: dict[str, list[tuple[str, str]]] = defaultdict(list)
     seen_tokens_by_cond: dict[str, set[str]] = defaultdict(set)
+    bytes_by_cond: dict[str, int] = defaultdict(int)
 
     for fs, root_path in roots:
         marker_starts: list[int] = []
@@ -321,9 +395,21 @@ def extract_meta(
                 if pair not in sub_order_by_cond[key]:
                     sub_order_by_cond[key].append(pair)
 
-        # Parse start/end timestamps from filenames only; never open deltas/trade Parquet files.
+        # Parse start/end timestamps from filenames and sum file byte weights; never open deltas/trade Parquet files.
         for fpath in _glob(root_path, "data/*/*/*.parquet"):
             seen_ns.extend(_name_timestamps_ns(os.path.basename(fpath)))
+            ident = os.path.basename(os.path.dirname(fpath))
+            cond_part, sep, _ = ident.partition("-")
+            if sep:
+                ck = cond_part.lower()
+                if allowed_conds is not None and ck not in allowed_conds:
+                    continue
+                try:
+                    fsize = int(fs.size(fpath) or 0)
+                except Exception:
+                    fsize = 0
+                if fsize > 0:
+                    bytes_by_cond[ck] += fsize
 
         for opath in _glob(root_path, "data/binary_option/*/*.parquet"):
             for row in _read_parquet_projected(fs, opath, _OPT_COLUMNS):
@@ -373,6 +459,8 @@ def extract_meta(
 
     markets: list[dict[str, Any]] = []
     for cond_key in sorted(options_by_cond):
+        if allowed_conds is not None and cond_key not in allowed_conds:
+            continue
         opts = sorted(options_by_cond[cond_key], key=lambda o: (o["ts_ns"], o["token"]))
         latest = opts[-1]
         earliest = opts[0]
@@ -510,20 +598,33 @@ def extract_meta(
                 "closed": closed,
                 "endedAtMs": ended_at_ms,
                 "tickChanges": tick_changes,
+                "bytes": int(bytes_by_cond.get(cond_key, 0)),
             }
         )
 
     markets.sort(key=lambda m: (m["eventSlug"], m["marketSlug"], m["conditionId"]))
-    return {"startMs": start_ms, "endMs": end_ms, "markets": markets}
+    event_bytes_acc: dict[str, int] = defaultdict(int)
+    for m in markets:
+        event_bytes_acc[m["eventSlug"]] += int(m["bytes"])
+    event_bytes = {k: event_bytes_acc[k] for k in sorted(event_bytes_acc)}
+    return {"startMs": start_ms, "endMs": end_ms, "eventBytes": event_bytes, "markets": markets}
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Extract metadata from NautilusTrader catalog replay roots.")
     parser.add_argument("--roots", required=True, help="Comma-separated catalog root directories or parent directories.")
     parser.add_argument("--gamma-cache", type=Path, default=None, help="Optional Gamma cache JSON file.")
+    parser.add_argument("--conditions-file", type=Path, default=None, help="Optional conditionId filter file (JSON v1 or newline text).")
     parser.add_argument("--storage-options", default=None, help="Optional JSON object of fsspec storage options.")
     parser.add_argument("--out", type=Path, default=None, help="Write JSON output to file instead of stdout.")
     args = parser.parse_args(argv)
+
+    conditions_filter: Optional[frozenset[str]] = None
+    if args.conditions_file is not None:
+        try:
+            conditions_filter = load_conditions_file(args.conditions_file)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
 
     storage_options: Optional[dict[str, Any]] = None
     if args.storage_options:
@@ -535,7 +636,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             raise SystemExit("storage-options must be a JSON object")
         storage_options = parsed
 
-    meta = extract_meta(args.roots, gamma_cache_path=args.gamma_cache, storage_options=storage_options)
+    meta = extract_meta(
+        args.roots,
+        gamma_cache_path=args.gamma_cache,
+        storage_options=storage_options,
+        conditions_filter=conditions_filter,
+    )
     payload = json.dumps(meta, indent=2, sort_keys=False) + "\n"
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

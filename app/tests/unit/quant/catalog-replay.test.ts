@@ -3,17 +3,26 @@
 // Fixtures are hand-built client responses: they prove orchestration,
 // multi-arm isolation, boot-reset handling, and stats arithmetic only.
 // Links: https://poly.cognidao.org/work/items/task.1791071267
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	buildCatalogReplayJson,
+	loadConditionsFile,
 	parseArgs,
 	sanitizeJsonValue,
 	writeCatalogReplayJsonAtomic,
 } from "../../../../scripts/quant/catalog-replay";
 import {
+	CATALOG_RSS_CONSTANTS,
 	type CatalogAdvanceResponse,
 	CatalogHttpError,
 	type CatalogReplayClient,
@@ -21,10 +30,12 @@ import {
 	type CatalogReplayReport,
 	type CatalogStateResponse,
 	createHttpCatalogReplayClient,
+	mergeCatalogReplayReports,
 	type PaperBalanceResponse,
 	type PaperHistoryRow,
 	type PaperOrderReceipt,
 	type PlaceMakerRequest,
+	planEventShards,
 	REPLAY_CHOOSES_NEVER_JUDGES,
 	runCatalogReplay,
 } from "../../../../scripts/quant/catalog-replay-lib";
@@ -1580,5 +1591,362 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 		expect(await runScenario(5000, null, 1000)).toBe(0);
 		expect(await runScenario(5000, 500, 1000)).toBeGreaterThan(0);
 		expect(await runScenario(1000, 500, 500)).toBeGreaterThan(0);
+	});
+
+	it("plans deterministic LPT event shards, never splits events, and enforces RSS pre-launch guard", () => {
+		const mkM = (idx: number, eventSlug: string, bytes: number) => ({
+			conditionId: `0x${idx.toString(16).padStart(64, "0")}`,
+			eventSlug,
+			marketSlug: `${eventSlug}-m${idx}`,
+			question: null,
+			gameStartTime: null,
+			endDateIso: null,
+			tickSize: 0.01,
+			minOrderShares: 5,
+			minOrderUsdc: null,
+			winnerTokenId: null,
+			tokens: [
+				{ tokenId: `${idx}a`, outcome: "A" },
+				{ tokenId: `${idx}b`, outcome: "B" },
+			] as const,
+			bytes,
+		});
+		const meta: CatalogReplayMeta = {
+			startMs: BASE_MS,
+			endMs: BASE_MS + 60_000,
+			eventBytes: {
+				"ev-heavy": 1000,
+				"ev-b": 600,
+				"ev-a": 600,
+				"ev-small": 200,
+			},
+			markets: [
+				mkM(1, "ev-heavy", 600),
+				mkM(2, "ev-heavy", 400),
+				mkM(3, "ev-b", 600),
+				mkM(4, "ev-a", 600),
+				mkM(5, "ev-small", 200),
+			],
+		};
+		const plan = planEventShards(meta, 2);
+		expect(plan.workers).toBe(2);
+		expect(plan.throttled).toBe(false);
+		expect(plan.exceedsLimit).toBe(false);
+		// ev-heavy (1000) -> bin 0; ev-a (600, lex < ev-b) -> bin 1; ev-b (600) -> bin 1; ev-small (200) -> bin 0.
+		expect(plan.shards[0]?.eventSlugs).toEqual(["ev-heavy", "ev-small"]);
+		expect(plan.shards[1]?.eventSlugs).toEqual(["ev-a", "ev-b"]);
+		// Single event never splits even when 2 workers requested.
+		const single = planEventShards(
+			{ ...meta, markets: [mkM(1, "ev-heavy", 600), mkM(2, "ev-heavy", 400)] },
+			2,
+		);
+		expect(single.workers).toBe(1);
+		// 92 mkts / 2 shards = 2*(300 + 276) + 350 = 1502 MiB (allowed).
+		const mkts92 = Array.from({ length: 92 }, (_, i) =>
+			mkM(i + 1, `ev-${i % 2}`, 100),
+		);
+		const p92 = planEventShards({ startMs: 0, endMs: 1, markets: mkts92 }, 2);
+		expect(p92.workers).toBe(2);
+		expect(p92.estimatedMb).toBe(
+			2 *
+				(CATALOG_RSS_CONSTANTS.BASE_SIDECAR_MB +
+					46 * CATALOG_RSS_CONSTANTS.MB_PER_MARKET) +
+				CATALOG_RSS_CONSTANTS.TS_CLIENT_MB,
+		);
+		expect(p92.estimatedMb).toBe(1502);
+		// 400 mkts / 2 shards = 3350 MiB -> throttles to workers=1 (3050 MiB).
+		const mkts400 = Array.from({ length: 400 }, (_, i) =>
+			mkM(i + 1, `ev-${i % 2}`, 100),
+		);
+		const p400 = planEventShards({ startMs: 0, endMs: 1, markets: mkts400 }, 2);
+		expect(p400.workers).toBe(1);
+		expect(p400.throttled).toBe(true);
+		expect(p400.exceedsLimit).toBe(false);
+		expect(p400.estimatedMb).toBe(3050);
+		// 500 mkts -> exceeds 3072 even at workers=1.
+		const mkts500 = Array.from({ length: 500 }, (_, i) =>
+			mkM(i + 1, `ev-${i % 2}`, 100),
+		);
+		const p500 = planEventShards({ startMs: 0, endMs: 1, markets: mkts500 }, 2);
+		expect(p500.workers).toBe(1);
+		expect(p500.exceedsLimit).toBe(true);
+		expect(p500.warning).toContain("3072");
+	});
+
+	it("merges sharded reports deterministically with fill-weighted markouts, health dedupe/sum, and sharded_sum warning", () => {
+		const c1 = `0x${"1".repeat(64)}`;
+		const c2 = `0x${"2".repeat(64)}`;
+		const makeMeta = (cond: string, slug: string): CatalogReplayMeta => ({
+			startMs: BASE_MS,
+			endMs: BASE_MS + 60_000,
+			markets: [
+				{
+					conditionId: cond,
+					eventSlug: slug,
+					marketSlug: slug,
+					question: null,
+					gameStartTime: null,
+					endDateIso: null,
+					tickSize: 0.01,
+					minOrderShares: 5,
+					minOrderUsdc: null,
+					winnerTokenId: `${cond}-a`,
+					tokens: [
+						{ tokenId: `${cond}-a`, outcome: "A" },
+						{ tokenId: `${cond}-b`, outcome: "B" },
+					],
+				},
+			],
+		});
+		const mkShard = (
+			cond: string,
+			slug: string,
+			fills: { t: number; m60: number | null; m300: number | null }[],
+			net: number,
+			freeBal: number,
+			bootChanges: number,
+			tapeGaps: number,
+			bookResets: number,
+			instrumentUpdates: number,
+			readErrors: number,
+			healthDetails?: CatalogReplayReport["healthDetails"],
+			historyTruncated = false,
+		): CatalogReplayReport => ({
+			banner: REPLAY_CHOOSES_NEVER_JUDGES,
+			startMs: BASE_MS,
+			endMs: BASE_MS + 60_000,
+			cycles: 12,
+			warnings: ["shared warning"],
+			health: {
+				bootChanges,
+				tapeGaps,
+				feedGapUnknownEvents: 1,
+				readErrors,
+				instrumentUpdates,
+				bookResets,
+				stateLostEvents: 0,
+				accountFaults: 0,
+				placeRefused: 2,
+				placeRefusedByReason: { post_only: 2 },
+				historyTruncated,
+			},
+			healthDetails,
+			arms: [
+				{
+					accountId: "arm-0",
+					spec: "R",
+					hash: "h0",
+					feesUsdc: 0.5,
+					makerRebateUsdc: 0.25,
+					unpricedMarkets: [],
+					finalBalance: {
+						cash: freeBal + 10,
+						free: freeBal,
+						locked: 10,
+						starting_balance: 1000,
+					},
+					eventNets: [
+						{
+							eventSlug: slug,
+							fills: fills.length,
+							markets: 1,
+							settledMarkets: 1,
+							net,
+						},
+					],
+					result: {
+						cycles: 12,
+						endMs: BASE_MS + 60_000,
+						plans: 10,
+						postOnlyRejects: 1,
+						hedgeCapBound: 2,
+						hedgeLotsUnknown: 0,
+						refusedByReason: { spread: 3 },
+						fills: fills.map((f, idx) => ({
+							t: f.t,
+							conditionId: cond,
+							tokenId: `${cond}-a`,
+							price: 0.45,
+							shares: 5 + idx * 0.001,
+							queueAheadAtPlacement: 10,
+							markoutCents: [f.m60, f.m300],
+						})),
+						markets: [
+							{
+								conditionId: cond,
+								slug,
+								fills: fills.length,
+								costUsdc: 10,
+								valueUsdc: 10 + net,
+								netUsdc: net,
+								settled: true,
+								held: [],
+							},
+						],
+					},
+				},
+			],
+		});
+
+		const shB = mkShard(
+			c2,
+			"ev-b",
+			Array.from({ length: 9 }, (_, i) => ({
+				t: BASE_MS + i * 1000,
+				m60: 0,
+				m300: 0,
+			})),
+			-2,
+			400, // used 600
+			1,
+			2,
+			3,
+			4,
+			1,
+			{
+				bootChangeKeys: ["b1"],
+				tapeGapKeys: ["g1", "g2"],
+				globalReadErrors: ["e-shared"],
+				shardReadErrors: 1,
+			},
+			false,
+		);
+		const shA = mkShard(
+			c1,
+			"ev-a",
+			[{ t: BASE_MS + 500, m60: 10, m300: null }],
+			5,
+			350, // used 650 -> totalUsed = 1250 > 1000!
+			1,
+			2,
+			1,
+			2,
+			1,
+			{
+				bootChangeKeys: ["b1"],
+				tapeGapKeys: ["g2", "g3"],
+				globalReadErrors: ["e-shared"],
+				shardReadErrors: 2,
+			},
+			true,
+		);
+		const merged = mergeCatalogReplayReports([shB, shA], {
+			startingBalanceUsdc: 1000,
+			meta: {
+				startMs: BASE_MS,
+				endMs: BASE_MS + 60_000,
+				markets: [
+					...makeMeta(c1, "ev-a").markets,
+					...makeMeta(c2, "ev-b").markets,
+				],
+			},
+		});
+		expect(merged.arms[0]?.eventNets.map((e) => e.eventSlug)).toEqual([
+			"ev-a",
+			"ev-b",
+		]);
+		expect(merged.arms[0]?.result.markets.map((m) => m.conditionId)).toEqual([
+			c1,
+			c2,
+		]);
+		expect(merged.arms[0]?.feesUsdc).toBe(1.0);
+		expect(merged.arms[0]?.makerRebateUsdc).toBe(0.5);
+		expect(merged.arms[0]?.result.refusedByReason).toEqual({ spread: 6 });
+		expect(merged.arms[0]?.finalBalance?.balanceMode).toBe("sharded_sum");
+		expect(merged.arms[0]?.finalBalance?.cash).toBe(
+			1000 + (410 - 1000) + (360 - 1000),
+		);
+		expect(merged.warnings.filter((w) => w === "shared warning")).toHaveLength(
+			1,
+		);
+		expect(merged.warnings.some((w) => w.includes("sharded_sum"))).toBe(true);
+		expect(merged.warnings.some((w) => w.includes("1250.00"))).toBe(true);
+		// Exact dedupe with healthDetails:
+		expect(merged.health.bootChanges).toBe(1);
+		expect(merged.health.tapeGaps).toBe(3);
+		expect(merged.health.readErrors).toBe(4); // 1 shared + 1 + 2 shard errors
+		// Summed disjoint counters:
+		expect(merged.health.bookResets).toBe(4);
+		expect(merged.health.instrumentUpdates).toBe(6);
+		expect(merged.health.placeRefused).toBe(4);
+		expect(merged.health.placeRefusedByReason).toEqual({ post_only: 4 });
+		expect(merged.health.historyTruncated).toBe(true);
+
+		// Fallback max when healthDetails absent.
+		const mergedMax = mergeCatalogReplayReports(
+			[
+				{ ...shA, healthDetails: undefined },
+				{ ...shB, healthDetails: undefined },
+			],
+			{ startingBalanceUsdc: 1000 },
+		);
+		expect(mergedMax.health.bootChanges).toBe(1);
+		expect(mergedMax.health.tapeGaps).toBe(2);
+		expect(mergedMax.health.readErrors).toBe(1);
+
+		// Fill-weighted markouts: (1*10 + 9*0) / 10 = 1.0c, NOT mean-of-means 5.0c!
+		const jsonOut = buildCatalogReplayJson(merged, {
+			queueMode: "strict",
+			cycleMs: 5000,
+			startingBalanceUsdc: 1000,
+		});
+		expect(jsonOut.arms[0]?.markout60sMeanCents).toBeCloseTo(1.0, 12);
+		expect(jsonOut.arms[0]?.markout300sMeanCents).toBeCloseTo(0.0, 12);
+		expect(jsonOut.arms[0]?.settledNetUsdc).toBe(3);
+		expect(jsonOut.arms[0]?.fillsCount).toBe(10);
+
+		// Reject duplicate eventSlug across shards.
+		expect(() =>
+			mergeCatalogReplayReports([shA, shA], { startingBalanceUsdc: 1000 }),
+		).toThrow(/split across shards/);
+	});
+
+	it("validates loadConditionsFile and new CLI sharding args", () => {
+		const dir = mkdtempSync(join(tmpdir(), "poly-conds-"));
+		try {
+			const many = Array.from(
+				{ length: 2500 },
+				(_, i) => `0x${(i + 1).toString(16).padStart(64, "0")}`,
+			);
+			const jPath = join(dir, "conds.json");
+			writeFileSync(
+				jPath,
+				`${JSON.stringify({ schemaVersion: 1, conditions: [many[0]?.toUpperCase(), ...many.slice(1)] })}\n`,
+				"utf8",
+			);
+			expect(loadConditionsFile(jPath)).toHaveLength(2500);
+
+			const tPath = join(dir, "conds.txt");
+			writeFileSync(tPath, `# comment\n\n${many[0]}\n`, "utf8");
+			expect(loadConditionsFile(tPath)).toEqual([many[0]]);
+
+			const badVer = join(dir, "bad.json");
+			writeFileSync(
+				badVer,
+				JSON.stringify({ schemaVersion: 2, conditions: [many[0]] }),
+				"utf8",
+			);
+			expect(() => loadConditionsFile(badVer)).toThrow(/schemaVersion/);
+
+			const linkPath = join(dir, "link.json");
+			symlinkSync(jPath, linkPath);
+			expect(() => loadConditionsFile(linkPath)).toThrow(/symlink/);
+
+			const parsed = parseArgs([
+				"--sidecar-urls",
+				"http://127.0.0.1:1,http://127.0.0.1:2",
+				"--shard-conditions-files",
+				`${jPath},${tPath}`,
+				"--conditions-file",
+				tPath,
+				"--workers",
+				"2",
+			]);
+			expect(parsed.sidecarUrls).toBe("http://127.0.0.1:1,http://127.0.0.1:2");
+			expect(parsed.workers).toBe(2);
+			expect(parsed.conditionsFile).toBe(tPath);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
