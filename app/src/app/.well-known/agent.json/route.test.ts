@@ -30,6 +30,14 @@ describe("GET /.well-known/agent.json", () => {
     const body = await response.json();
 
     expect(body.endpoints.openapi).toBe("https://node.example/openapi.json");
+    expect(body.endpoints.agentMe).toBe("https://node.example/api/v1/agent/me");
+    expect(body.endpoints.mcp).toBe("https://node.example/api/v1/mcp");
+    expect(body.mcp).toEqual({
+      endpoint: "https://node.example/api/v1/mcp",
+      transport: "streamable-http",
+      auth: "bearer",
+      webMcp: true,
+    });
     expect(body.endpoints.workItems).toBe(
       "https://node.example/api/v1/work/items"
     );

@@ -44,6 +44,11 @@ export const EVENT_NAMES = {
 	POLY_BACKTEST_STARTED: "poly.backtest.started",
 	POLY_BACKTEST_FAILED: "poly.backtest.failed",
 	POLY_BACKTEST_PERSIST_FAILED: "poly.backtest.persist_failed",
+	// Agent self-probe (`/api/v1/agent/me`) and MCP endpoint (`/api/v1/mcp`, task.1791071320).
+	// MCP event strings repeat `@cogni-dao/node-mcp`'s `NODE_MCP_EVENTS` (checked by server unit test) to keep `@modelcontextprotocol/server` out of shared observability.
+	AGENT_ME_COMPLETE: "agent.me.complete",
+	MCP_REQUEST: "mcp.request",
+	MCP_TOOL_CALL: "mcp.tool_call",
 	// Admin AI access (story.0090): one terminal event per permission operation, and the admin session's audit.
 	ADMIN_ACTION: "admin.action",
 	// An admin check that denied a session (user id and via; no credential).

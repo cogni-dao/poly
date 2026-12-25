@@ -25,7 +25,11 @@ import {
 import type { CatalogBoundTool } from "@cogni/ai-tools";
 import type { NodeAdminAuthority } from "@cogni/knowledge-store";
 import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared";
-import { accountCreditsReadContract } from "@cogni-dao/ai-tools";
+import {
+	accountCreditsReadContract,
+	workItemArtifactRecordContract,
+	workItemUpdateContract,
+} from "@cogni-dao/ai-tools";
 import type { Logger } from "pino";
 
 import { nodeExtensions } from "@/node-extensions";
@@ -43,16 +47,35 @@ export type { AgentAuthoritySql, AgentToolAuthority };
  * package the scope of that id. It binds nothing and adds no tool to a run. Id and `requires` are the shared contract's own (declared once).
  */
 const ACCOUNT_READ_TOOL_RECORD = {
-  id: accountCreditsReadContract.name,
-  requires: accountCreditsReadContract.requires,
+	id: accountCreditsReadContract.name,
+	requires: accountCreditsReadContract.requires,
 } as const;
 
-/** The `tools` the authority derives its permission tables from: the bound bundle plus the scope record above. */
+/**
+ * task.1791071320: scope records for the MCP write tools (`@cogni-dao/node-mcp`). Poly's LangGraph catalog does not bind these tools,
+ * so `authorizeRoute` only learns their `work_item:transition` requirement from these shared contracts (declared once, zero bound runtimes).
+ */
+const MCP_WORK_ITEM_TOOL_RECORDS = [
+	{
+		id: workItemUpdateContract.name,
+		requires: workItemUpdateContract.requires,
+	},
+	{
+		id: workItemArtifactRecordContract.name,
+		requires: workItemArtifactRecordContract.requires,
+	},
+] as const;
+
+/** The `tools` the authority derives its permission tables from: the bound bundle plus the scope records above. */
 export function authorityToolRecords(toolBundle: readonly CatalogBoundTool[]) {
-  return [
-    ...toolBundle.map((tool) => ({ id: tool.contract.name, requires: tool.contract.requires })),
-    ACCOUNT_READ_TOOL_RECORD,
-  ];
+	return [
+		...toolBundle.map((tool) => ({
+			id: tool.contract.name,
+			requires: tool.contract.requires,
+		})),
+		ACCOUNT_READ_TOOL_RECORD,
+		...MCP_WORK_ITEM_TOOL_RECORDS,
+	];
 }
 
 export function createAgentToolAuthority(deps: {

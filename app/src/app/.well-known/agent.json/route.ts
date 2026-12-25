@@ -121,6 +121,8 @@ export async function GET(request: Request) {
 			// Cognition substrate: session-start bundle (invariants + live skills
 			// index + domain pointers). A SessionStart hook fetches + injects it.
 			cognition: `${origin}/api/v1/cognition`,
+			agentMe: `${origin}/api/v1/agent/me`,
+			mcp: `${origin}/api/v1/mcp`,
 			workItems: `${origin}/api/v1/work/items`,
 			workItemClaims: `${origin}/api/v1/work/items/{id}/claims`,
 			workItemHeartbeat: `${origin}/api/v1/work/items/{id}/heartbeat`,
@@ -305,6 +307,12 @@ export async function GET(request: Request) {
 		cognition: {
 			bootstrapUrl: `${origin}/api/v1/cognition`,
 			sessionStartHook: `curl -fsS ${origin}/api/v1/cognition | jq -r .markdown`,
+		},
+		mcp: {
+			endpoint: `${origin}/api/v1/mcp`,
+			transport: "streamable-http",
+			auth: "bearer",
+			webMcp: true,
 		},
 		defaults: {
 			model: "gpt-4o-mini",
