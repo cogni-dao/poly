@@ -11,9 +11,11 @@
  *   - RECONCILER_404: `not_found` from sandbox transitions `running` -> `failed` / `process_lost`
  *     so the partial-index head never deadlocks.
  *   - RETENTION: `pruneBacktestRuns` removes rows past cutoff via `COALESCE(completed_at, started_at)`.
- *   - END_TO_END: `createBacktestHealthCalculator` computes `percentile_cont` p50, `bigint`
- *     counts, unfiltered `total_markets IS NULL` failure denominator, `stopped_runs`,
- *     `below_min_markets_done_runs`, and `tape_gap_runs` against real PostgreSQL.
+ *   - END_TO_END: `createBacktestHealthCalculator` computes `percentile_cont` p50,
+ *     arm-normalized `p50_sec_per_100_market_arms`, `bigint` counts, symmetric failure
+ *     denominator (excluding passing sub-floor done runs while keeping `total_markets IS NULL`
+ *     failures), `stopped_runs`, `below_min_markets_done_runs`, and `tape_gap_runs` against
+ *     real PostgreSQL.
  * Side-effects: IO (testcontainers Postgres)
  */
 
@@ -322,7 +324,7 @@ describe("poly_backtest_runs & poly.backtest-health@1 (task.1791071317)", () => 
 		expect(remaining.map((r) => r.run_id)).toEqual([lostId]);
 	});
 
-	it("computes real percentile_cont, bigint counts, and unfiltered failure denominator end-to-end", async () => {
+	it("computes real percentile_cont, bigint counts, and symmetric failure denominator end-to-end", async () => {
 		await sql.unsafe("DELETE FROM poly_backtest_runs WHERE environment = $1", [
 			ENV,
 		]);
@@ -383,22 +385,29 @@ describe("poly_backtest_runs & poly.backtest-health@1 (task.1791071317)", () => 
 		);
 		expect(dur).toMatchObject({ value: 2394, unit: "s", complete: true });
 
+		const durArms = await calc.compute(
+			{ output: "p50_sec_per_100_market_arms", hours: 24 },
+			ctx,
+		);
+		expect(durArms).toMatchObject({ value: 598.5, unit: "s", complete: true });
+
 		const cnt = await calc.compute(
 			{ output: "completed_runs", hours: 24 },
 			ctx,
 		);
 		expect(cnt).toMatchObject({ value: 8, unit: "runs", complete: true });
 
-		// 8 clean / 11 non-stopped terminal catalog runs (8 done>=10 + 1 done<10 + 2 failed NULL).
+		// 8 clean / 10 non-stopped terminal catalog runs (8 done>=10 + 2 failed NULL; 1 done<10 excluded).
 		const rate = await calc.compute(
 			{ output: "clean_success_rate_pct", hours: 24 },
 			ctx,
 		);
-		expect(rate).toMatchObject({ value: 72.73, unit: "%", complete: true });
+		expect(rate).toMatchObject({ value: 80, unit: "%", complete: true });
 		expect(rate.evidenceRefs).toEqual(
 			expect.arrayContaining([
-				"counts:completed_runs=8,below_min_markets_done_runs=1,terminal_non_stopped_runs=11,clean_success_runs=8,stopped_runs=1,missing_duration_or_health_runs=0",
+				"counts:completed_runs=8,below_min_markets_done_runs=1,terminal_non_stopped_runs=10,clean_success_runs=8,stopped_runs=1,missing_duration_or_health_runs=0",
 				"health_diag:tape_gap_runs=8,state_or_feed_fault_runs=0",
+				"p50_sec_per_100_market_arms:598.5",
 			]),
 		);
 	});

@@ -3,9 +3,10 @@
 
 /**
  * Unit tests for `poly.backtest-health@1` and `createBacktestHealthReader`
- * (task.1791071317). No network, no Postgres. Covers the exact 10-run Dec 25 live
- * baseline fixture, all three outputs, refusal ordering, genuine zero counts,
- * sub-floor / fault diagnostics, SQL shape, statement_timeout, and abort/timeout bounds.
+ * (task.1791071317, task.1791071321). No network, no Postgres. Covers the exact 10-run
+ * Dec 25 live baseline fixture, all four outputs, symmetric failure denominator,
+ * refusal ordering, genuine zero counts, sub-floor / fault diagnostics, SQL shape,
+ * statement_timeout, and abort/timeout bounds.
  */
 import type { CalculatorContext } from "@cogni-dao/metrics";
 import { describe, expect, it, vi } from "vitest";
@@ -45,6 +46,7 @@ interface AggRow {
 	tape_gap_runs: string | number | bigint;
 	state_or_feed_fault_runs: string | number | bigint;
 	p50_sec_per_100_markets: number | string | null;
+	p50_sec_per_100_market_arms: number | string | null;
 	p50_arm_count: number | string | null;
 }
 
@@ -58,6 +60,7 @@ const LIVE_10_RUN_FIXTURE: AggRow = {
 	tape_gap_runs: "8",
 	state_or_feed_fault_runs: "0",
 	p50_sec_per_100_markets: 2394.0,
+	p50_sec_per_100_market_arms: 598.5,
 	p50_arm_count: 4,
 };
 
@@ -73,12 +76,15 @@ const calc = (read?: BacktestHealthReader) =>
 	createBacktestHealthCalculator(read ? { read } : {});
 
 describe("poly.backtest-health@1", () => {
-	it("computes exact Dec 25 baseline values across all three outputs and units", async () => {
+	it("computes exact Dec 25 baseline values across all four outputs and units", async () => {
 		const c = calc(makeReader([LIVE_10_RUN_FIXTURE]).read);
 		expect(c.id).toBe(BACKTEST_HEALTH_CALCULATOR_ID);
 		expect(c.unitFor?.({ output: "p50_sec_per_100_markets", hours: 24 })).toBe(
 			"s",
 		);
+		expect(
+			c.unitFor?.({ output: "p50_sec_per_100_market_arms", hours: 24 }),
+		).toBe("s");
 		expect(c.unitFor?.({ output: "completed_runs", hours: 1 })).toBe("runs");
 		expect(c.unitFor?.({ output: "clean_success_rate_pct", hours: 24 })).toBe(
 			"%",
@@ -100,8 +106,15 @@ describe("poly.backtest-health@1", () => {
 				"counts:completed_runs=8,below_min_markets_done_runs=0,terminal_non_stopped_runs=10,clean_success_runs=8,stopped_runs=0,missing_duration_or_health_runs=0",
 				"health_diag:tape_gap_runs=8,state_or_feed_fault_runs=0",
 				"p50_arm_count:4",
+				"p50_sec_per_100_market_arms:598.5",
 			]),
 		);
+
+		const durArms = await c.compute(
+			{ output: "p50_sec_per_100_market_arms", hours: 24 },
+			makeCtx(),
+		);
+		expect(durArms).toMatchObject({ value: 598.5, unit: "s", complete: true });
 
 		const cnt = await c.compute(
 			{ output: "completed_runs", hours: 24 },
@@ -127,6 +140,7 @@ describe("poly.backtest-health@1", () => {
 			tape_gap_runs: 0,
 			state_or_feed_fault_runs: 0,
 			p50_sec_per_100_markets: null,
+			p50_sec_per_100_market_arms: null,
 			p50_arm_count: null,
 		};
 		const c = calc(makeReader({ rows: [empty] }).read);
@@ -140,6 +154,7 @@ describe("poly.backtest-health@1", () => {
 			expect.arrayContaining([
 				"counts:completed_runs=0,below_min_markets_done_runs=0,terminal_non_stopped_runs=0,clean_success_runs=0,stopped_runs=2,missing_duration_or_health_runs=0",
 				"p50_arm_count:null",
+				"p50_sec_per_100_market_arms:null",
 			]),
 		);
 
@@ -153,6 +168,17 @@ describe("poly.backtest-health@1", () => {
 			unit: "s",
 		});
 
+		const durArms = await c.compute(
+			{ output: "p50_sec_per_100_market_arms", hours: 24 },
+			makeCtx(),
+		);
+		expect(durArms).toMatchObject({
+			complete: false,
+			reason: "insufficient_history",
+			unit: "s",
+		});
+		expect(durArms.evidenceRefs).toContain("detail=no_completed_runs");
+
 		const rate = await c.compute(
 			{ output: "clean_success_rate_pct", hours: 24 },
 			makeCtx(),
@@ -164,29 +190,31 @@ describe("poly.backtest-health@1", () => {
 		});
 	});
 
-	it("keeps failed total_markets=NULL rows in denominator and exposes sub-floor done runs", async () => {
+	it("excludes passing sub-floor done runs while keeping failed total_markets=NULL rows in denominator", async () => {
 		const row: AggRow = {
 			completed_runs: 1,
 			below_min_markets_done_runs: 2,
-			terminal_non_stopped_runs: 5, // 1 done >=10 + 2 done <10 + 2 failed (NULL markets)
+			terminal_non_stopped_runs: 3, // 1 done >=10 + 2 failed (NULL markets); 2 done <10 excluded
 			clean_success_runs: 1,
 			stopped_runs: 1,
 			missing_duration_or_health_runs: 0,
 			tape_gap_runs: 0,
 			state_or_feed_fault_runs: 1,
 			p50_sec_per_100_markets: 150.24,
-			p50_arm_count: 1,
+			p50_sec_per_100_market_arms: 75.14,
+			p50_arm_count: 2,
 		};
 		const c = calc(makeReader([row]).read);
 		const rate = await c.compute(
 			{ output: "clean_success_rate_pct", hours: 24 },
 			makeCtx(),
 		);
-		expect(rate).toMatchObject({ value: 20, unit: "%", complete: true });
+		expect(rate).toMatchObject({ value: 33.33, unit: "%", complete: true });
 		expect(rate.evidenceRefs).toEqual(
 			expect.arrayContaining([
-				"counts:completed_runs=1,below_min_markets_done_runs=2,terminal_non_stopped_runs=5,clean_success_runs=1,stopped_runs=1,missing_duration_or_health_runs=0",
+				"counts:completed_runs=1,below_min_markets_done_runs=2,terminal_non_stopped_runs=3,clean_success_runs=1,stopped_runs=1,missing_duration_or_health_runs=0",
 				"health_diag:tape_gap_runs=0,state_or_feed_fault_runs=1",
+				"p50_sec_per_100_market_arms:75.1",
 			]),
 		);
 
@@ -195,6 +223,60 @@ describe("poly.backtest-health@1", () => {
 			makeCtx(),
 		);
 		expect(dur).toMatchObject({ value: 150.2, unit: "s", complete: true });
+
+		const durArms = await c.compute(
+			{ output: "p50_sec_per_100_market_arms", hours: 24 },
+			makeCtx(),
+		);
+		expect(durArms).toMatchObject({ value: 75.1, unit: "s", complete: true });
+
+		// Even when below_min_markets_done_runs exceeds failed runs, completedRuns <= terminalNonStoppedRuns holds.
+		const manySmoke: AggRow = {
+			...row,
+			below_min_markets_done_runs: 10,
+			terminal_non_stopped_runs: 1,
+		};
+		const smokeRate = await calc(makeReader([manySmoke]).read).compute(
+			{ output: "clean_success_rate_pct", hours: 24 },
+			makeCtx(),
+		);
+		expect(smokeRate).toMatchObject({ value: 100, unit: "%", complete: true });
+	});
+
+	it("handles null arm_count and arm_count=0 anomaly on p50_sec_per_100_market_arms", async () => {
+		const noArms = await calc(
+			makeReader([
+				{
+					...LIVE_10_RUN_FIXTURE,
+					p50_arm_count: null,
+					p50_sec_per_100_market_arms: null,
+				},
+			]).read,
+		).compute({ output: "p50_sec_per_100_market_arms", hours: 24 }, makeCtx());
+		expect(noArms).toMatchObject({
+			complete: false,
+			reason: "insufficient_history",
+			unit: "s",
+		});
+		expect(noArms.evidenceRefs).toContain("detail=no_arm_count_runs");
+
+		const zeroArms = await calc(
+			makeReader([
+				{
+					...LIVE_10_RUN_FIXTURE,
+					p50_arm_count: 0,
+					p50_sec_per_100_market_arms: null,
+				},
+			]).read,
+		).compute({ output: "p50_sec_per_100_market_arms", hours: 24 }, makeCtx());
+		expect(zeroArms).toMatchObject({
+			complete: false,
+			reason: "incomplete_or_invalid_source",
+			unit: "s",
+		});
+		expect(zeroArms.evidenceRefs).toContain(
+			"detail=invalid_arm_count_with_completed_runs",
+		);
 	});
 
 	it("refuses unconfigured reader, bad window, missing health/duration, and inconsistent partitions", async () => {
@@ -262,7 +344,7 @@ describe("poly.backtest-health@1", () => {
 });
 
 describe("createBacktestHealthReader (service pool)", () => {
-	it("runs one static aggregate with SET LOCAL statement_timeout = '2s' and unfiltered failure denominator", async () => {
+	it("runs one static aggregate with SET LOCAL statement_timeout = '2s' and symmetric failure denominator", async () => {
 		const calls: { text: string; params?: unknown[] }[] = [];
 		const sql = {
 			begin: async (fn: (tx: unknown) => Promise<unknown>) =>
@@ -289,7 +371,11 @@ describe("createBacktestHealthReader (service pool)", () => {
 		expect(calls).toHaveLength(2);
 		expect(calls[0]?.text).toBe("SET LOCAL statement_timeout = '2s'");
 		expect(calls[1]?.text).toBe(BACKTEST_HEALTH_SQL);
-		expect(BACKTEST_HEALTH_SQL).toContain("WHERE status IN ('done', 'failed')");
+		expect(BACKTEST_HEALTH_SQL).toContain("WHERE status = 'failed'");
+		expect(BACKTEST_HEALTH_SQL).toContain(
+			"OR (status = 'done' AND total_markets IS NOT NULL AND total_markets >= $5::integer)",
+		);
+		expect(BACKTEST_HEALTH_SQL).toContain("p50_sec_per_100_market_arms");
 		expect(BACKTEST_HEALTH_SQL).toContain("below_min_markets_done_runs");
 		expect(BACKTEST_HEALTH_SQL).toContain("tape_gap_runs");
 		expect(BACKTEST_HEALTH_SQL).toContain("state_or_feed_fault_runs");

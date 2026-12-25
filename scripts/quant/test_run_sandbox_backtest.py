@@ -1065,6 +1065,11 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertIsNone(summary["catalogArms"])
             self.assertEqual(summary["waves"], 1)
             self.assertEqual(summary["maxWaveBytes"], 10)
+            self.assertIsInstance(summary["setupSeconds"], int)
+            self.assertIsInstance(summary["replaySeconds"], int)
+            self.assertGreaterEqual(summary["setupSeconds"], 0)
+            self.assertGreaterEqual(summary["replaySeconds"], 0)
+            self.assertLessEqual(summary["setupSeconds"] + summary["replaySeconds"], summary["durationSeconds"])
 
     def test_venv_installer_pins_catalog_server_deps_under_v2_sentinel(self) -> None:
         bash_bin = _find_bash()
@@ -1748,12 +1753,22 @@ class TestRunSandboxBacktest(unittest.TestCase):
             assert sum_cat is not None
             self.assertIn("val=7 meta=catalog-meta.json", out_cat)
             self.assertEqual(sum_cat["catalogArms"][0]["fillsCount"], 7)
+            self.assertIsInstance(sum_cat["setupSeconds"], int)
+            self.assertIsInstance(sum_cat["replaySeconds"], int)
+            self.assertGreaterEqual(sum_cat["setupSeconds"], 0)
+            self.assertGreaterEqual(sum_cat["replaySeconds"], 0)
+            self.assertLessEqual(sum_cat["setupSeconds"] + sum_cat["replaySeconds"], sum_cat["durationSeconds"])
 
             # 2. Legacy mode succeeds under node_permission with per-wave rmSync + blocked git exec.
             rc_leg, st_leg, sum_leg, out_leg = run_e2e("22222222-aaaa-4aaa-8aaa-222222222222", "legacy", "export const VAL = 9;")
             self.assertEqual(rc_leg, 0, msg=st_leg)
             assert sum_leg is not None
             self.assertIn("val=9 git=blocked cap=hello-wave", out_leg)
+            self.assertIsInstance(sum_leg["setupSeconds"], int)
+            self.assertIsInstance(sum_leg["replaySeconds"], int)
+            self.assertGreaterEqual(sum_leg["setupSeconds"], 0)
+            self.assertGreaterEqual(sum_leg["replaySeconds"], 0)
+            self.assertLessEqual(sum_leg["setupSeconds"] + sum_leg["replaySeconds"], sum_leg["durationSeconds"])
 
             # 3. Hostile plan.ts reading /proc/self/environ via getBuiltinModule fails closed with ERR_ACCESS_DENIED.
             rc_hos, st_hos, sum_hos, _ = run_e2e(
