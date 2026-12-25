@@ -1236,6 +1236,7 @@ export function planMarketMakerSlate(input: {
 interface SlateSession {
 	readonly job: MarketMakerSessionHandle;
 	readonly facts: MarketMakerFactsFeedHandle;
+	readonly eventSlug: string;
 	stopPromise?: Promise<void>;
 	/** Consecutive ticks that saw this market over. */
 	overChecks: number;
@@ -1373,6 +1374,70 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	 */
 	const waitedPastWindow = new Map<string, () => boolean>();
 	const activeMarketsById = new Map<string, MarketMakerGameMarket>();
+	// task.1791071302: enforce rankerVersion.maxMarketsPerEvent live across
+	// active sessions, deferred recovery records, and (in prepare) selected ids.
+	const rawEventCap =
+		selector.kind === "ranked_universe"
+			? rankerVersion.maxMarketsPerEvent
+			: undefined;
+	const maxPerEvent =
+		rawEventCap !== undefined && rawEventCap !== Number.POSITIVE_INFINITY
+			? Number.isFinite(rawEventCap)
+				? Math.max(0, Math.floor(rawEventCap))
+				: 0
+			: null;
+	const normalizeSlug = (slug: string | null | undefined): string =>
+		(slug ?? "").trim().toLowerCase();
+	const sessionEventSlug = (
+		id: string,
+		byId?: ReadonlyMap<string, MarketMakerGameMarket>,
+	): string =>
+		normalizeSlug(
+			sessions.get(id)?.eventSlug?.trim() ||
+				activeMarketsById.get(id)?.eventSlug?.trim() ||
+				witnesses.get(id)?.eventSlug?.trim() ||
+				byId?.get(id)?.eventSlug?.trim() ||
+				"",
+		);
+	const eventAtCap = (
+		candidateId: string,
+		candidateSlug: string | null | undefined,
+		opts?: {
+			readonly selected?: ReadonlySet<string>;
+			readonly byId?: ReadonlyMap<string, MarketMakerGameMarket>;
+		},
+	): boolean => {
+		if (maxPerEvent === null) return false;
+		const target = normalizeSlug(candidateSlug);
+		if (target.length === 0) return false;
+		const seen = new Set<string>();
+		let count = 0;
+		const check = (id: string, slug: string) => {
+			if (id === candidateId || seen.has(id)) return;
+			seen.add(id);
+			if (slug === target) count++;
+		};
+		for (const id of sessions.keys()) {
+			check(id, sessionEventSlug(id, opts?.byId));
+		}
+		for (const [id, entry] of deferred) {
+			check(id, normalizeSlug(entry.eventSlug));
+		}
+		if (opts?.selected) {
+			for (const id of opts.selected) {
+				if (!prepared.has(id)) continue;
+				check(
+					id,
+					normalizeSlug(
+						prepared.get(id)?.eventSlug?.trim() ||
+							opts.byId?.get(id)?.eventSlug?.trim() ||
+							"",
+					),
+				);
+			}
+		}
+		return count >= maxPerEvent;
+	};
 	const activeStartMsById = new Map<string, number>();
 	let latestScan: {
 		candidatesCount: number;
@@ -1992,6 +2057,21 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			conditionId,
 			Math.max(candidate.startMs, candidate.endMs) + LIVE_LOOKBACK_MS,
 		);
+		if (eventAtCap(conditionId, candidate.eventSlug)) {
+			revoke(conditionId, "spent", "not_selected");
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "entry_discarded",
+					condition_id: conditionId,
+					event_id: candidate.eventId,
+					reason: "event_cap",
+				},
+				"maker entry discarded",
+			);
+			discard(conditionId, "not_selected");
+			return;
+		}
 		const expires =
 			candidate.firstLive?.deadline ??
 			monotonicNow() +
@@ -2333,7 +2413,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			);
 			if (activeGame) activeMarketsById.set(conditionId, activeGame);
 			activeStartMsById.set(conditionId, candidate.startMs);
-			sessions.set(conditionId, { job, facts: candidate.facts, overChecks: 0 });
+			sessions.set(conditionId, {
+				job,
+				facts: candidate.facts,
+				eventSlug: candidate.eventSlug,
+				overChecks: 0,
+			});
 			emitSlateSnapshot(now());
 			log.info(
 				{
@@ -2689,7 +2774,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			)
 				break;
 			if (sessions.has(id)) continue;
+			if (selected.has(id)) continue;
 			if (prepared.has(id)) {
+				if (
+					eventAtCap(
+						id,
+						prepared.get(id)?.eventSlug?.trim() ||
+							byId.get(id)?.eventSlug?.trim(),
+						{ selected, byId },
+					)
+				)
+					continue;
 				selected.add(id);
 				continue;
 			}
@@ -2715,6 +2810,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				})
 			)
 				continue;
+			if (eventAtCap(id, market.eventSlug, { selected, byId })) continue;
 			try {
 				const tokens = await deps.readConditionTokens(id);
 				// bug.5317: Off arrived while the tokens were read: open no feed.
@@ -2738,6 +2834,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						);
 					continue;
 				}
+				if (eventAtCap(id, market.eventSlug, { selected, byId })) continue;
 				const capacity = deps.lane.config.observationSlots - sessions.size;
 				if (selected.size >= capacity) break;
 				if (prepared.size >= capacity) {
@@ -2783,6 +2880,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				if (!live()) {
 					discard(id, "lane_inactive");
 					return;
+				}
+				if (!prepared.has(id)) continue;
+				if (eventAtCap(id, market.eventSlug, { selected, byId })) {
+					discard(id, "not_selected");
+					continue;
 				}
 				observe(id);
 				if (prepared.has(id)) selected.add(id);
