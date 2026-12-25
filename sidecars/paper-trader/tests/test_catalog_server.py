@@ -99,8 +99,10 @@ def _run_deterministic_fill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, roo
         assert len(state["subscribed"]) == 2
         assert len(state["books"]) == 2
         for snap in state["books"].values():
-            assert {"bid", "ask", "bid_size", "ask_size", "epoch"} == set(snap)
+            assert {"bid", "ask", "bid_size", "ask_size", "bid_depth_2c", "epoch"} == set(snap)
             assert snap["bid"] is not None and snap["ask"] is not None
+            assert snap["bid_depth_2c"] is not None
+            assert snap["bid_depth_2c"] >= snap["bid_size"]
 
         placed = client.post("/place-maker-order-v1", json=_maker_body(cond, tokens[1], "Bills", 0.43, "det-1"))
         assert placed.status_code == 200, placed.text
@@ -360,3 +362,47 @@ def test_catalog_mode_enforces_max_accounts_and_rejects_invalid_env(tmp_path: Pa
         assert place_for("acct-1", "c1b").status_code == 200
         assert client.get("/orders", params={"account_id": "acct-1", "starting_balance_usdc": 100.0}).status_code == 200
         assert client.get("/orders", params={"account_id": "acct-3", "starting_balance_usdc": 100.0}).status_code == 429
+
+
+def test_bid_depth_within_2c_cutoff_and_invalid_levels():
+    class _Px:
+        def __init__(self, val: float) -> None:
+            self._val = val
+
+        def as_double(self) -> float:
+            return self._val
+
+    class _Lvl:
+        def __init__(self, px: float, sz: float) -> None:
+            self.price = _Px(px)
+            self._sz = sz
+
+        def size(self) -> float:
+            return self._sz
+
+    class _Book:
+        def __init__(self, rows: list[tuple[float, float]]) -> None:
+            self._rows = [_Lvl(px, sz) for px, sz in rows]
+
+        def bids(self) -> list[_Lvl]:
+            return self._rows
+
+    # Exact 2c cutoff included (0.48), deeper excluded (0.479), NaN/inf/zero/negative ignored.
+    book = _Book([
+        (0.50, 10.0),
+        (0.49, 20.0),
+        (0.48, 30.0),
+        (0.479, 999.0),
+        (0.495, float("nan")),
+        (0.495, float("inf")),
+        (0.495, 0.0),
+        (0.495, -5.0),
+    ])
+    assert server._bid_depth_within_2c(book, 0.50) == pytest.approx(60.0)
+    # Invalid / absent best bid returns None.
+    assert server._bid_depth_within_2c(book, None) is None
+    assert server._bid_depth_within_2c(book, float("nan")) is None
+    assert server._bid_depth_within_2c(book, float("inf")) is None
+    # All invalid/non-positive levels return 0.0.
+    empty_valid = _Book([(0.50, 0.0), (0.50, -1.0), (0.50, float("nan"))])
+    assert server._bid_depth_within_2c(empty_valid, 0.50) == 0.0

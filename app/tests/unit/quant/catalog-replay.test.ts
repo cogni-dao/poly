@@ -95,6 +95,7 @@ class FakeCatalogClient implements CatalogReplayClient {
 			ask: number | null;
 			bid_size: number | null;
 			ask_size: number | null;
+			bid_depth_2c?: number | null;
 			epoch: number;
 		}
 	> = {
@@ -932,5 +933,164 @@ describe("resolveReplayConfig (task.1791071299)", () => {
 		);
 		expect(plannerSrc).toContain("config.hedgeCapBasis !== undefined");
 		expect(plannerSrc).toContain("resolveReplayConfig(spec)");
+	});
+});
+
+describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
+	const keyA = `${COND}-${TOK_A}.POLYMARKET`;
+	const keyB = `${COND}-${TOK_B}.POLYMARKET`;
+	const pauseCfg = {
+		...RN1_V2_REFERENCE_CONFIG,
+		depthCollapsePauseMs: 2_000,
+	} as MarketMakerConfig;
+
+	function runDepthSequence(
+		seq: ReadonlyArray<{
+			tOffsetMs: number;
+			a: { bid: number | null; ask: number | null; depth?: number | null };
+			b: { bid: number | null; ask: number | null; depth?: number | null };
+		}>,
+		captureInputs?: MarketMakerInput[],
+	) {
+		const client = new FakeCatalogClient({
+			onAdvance(targetMs, self) {
+				const step = seq.find((s) => BASE_MS + s.tOffsetMs === targetMs);
+				if (!step) return;
+				self.books = {
+					[keyA]: {
+						bid: step.a.bid,
+						ask: step.a.ask,
+						bid_size: 20,
+						ask_size: 20,
+						...(step.a.depth !== undefined
+							? { bid_depth_2c: step.a.depth }
+							: {}),
+						epoch: 1,
+					},
+					[keyB]: {
+						bid: step.b.bid,
+						ask: step.b.ask,
+						bid_size: 20,
+						ask_size: 20,
+						...(step.b.depth !== undefined
+							? { bid_depth_2c: step.b.depth }
+							: {}),
+						epoch: 1,
+					},
+				};
+			},
+		});
+		const reasons: string[] = [];
+		const plan: PlanFnLike = (input, cfg) => {
+			captureInputs?.push(input);
+			const res = planTwoSidedQuotes(input, cfg);
+			reasons.push(res.reason);
+			return res;
+		};
+		return runCatalogReplay(
+			client,
+			mkMeta({ endMs: BASE_MS + (seq[seq.length - 1]?.tOffsetMs ?? 0) }),
+			[{ name: "dc2", config: pauseCfg, configHash: "sha256:test" }],
+			{ plan, gameStateKey: marketMakerGameStateKey },
+			{
+				cycleMs: 1_000,
+				startingBalanceUsdc: 100,
+				markoutsMs: [60_000],
+			},
+		).then(() => reasons);
+	}
+	type PlanFnLike = (
+		input: MarketMakerInput,
+		config: MarketMakerConfig,
+	) => MarketMakerPlan;
+
+	it("forwards bid_depth_2c (including non-falsy 0) and triggers depth_collapse_pause", async () => {
+		const inputs: MarketMakerInput[] = [];
+		const reasons = await runDepthSequence(
+			[
+				{
+					tOffsetMs: 0,
+					a: { bid: 0.45, ask: 0.47, depth: 100 },
+					b: { bid: 0.53, ask: 0.55, depth: 100 },
+				},
+				{
+					tOffsetMs: 1_000,
+					a: { bid: 0.45, ask: 0.47, depth: 0 },
+					b: { bid: 0.53, ask: 0.55, depth: 20 },
+				},
+			],
+			inputs,
+		);
+		expect(inputs[0]?.tokens[0]?.bookHistory?.[0]?.bidDepthWithin2c).toBe(100);
+		expect(inputs[1]?.tokens[0]?.bookHistory?.[1]?.bidDepthWithin2c).toBe(0);
+		expect(inputs[1]?.tokens[1]?.bookHistory?.[1]?.bidDepthWithin2c).toBe(20);
+		expect(reasons).toContain("depth_collapse_pause");
+	});
+
+	it("omits bidDepthWithin2c on legacy undefined snapshots without false pauses", async () => {
+		const inputs: MarketMakerInput[] = [];
+		const reasons = await runDepthSequence(
+			[
+				{
+					tOffsetMs: 0,
+					a: { bid: 0.45, ask: 0.47 },
+					b: { bid: 0.53, ask: 0.55 },
+				},
+				{
+					tOffsetMs: 1_000,
+					a: { bid: 0.45, ask: 0.47 },
+					b: { bid: 0.53, ask: 0.55 },
+				},
+			],
+			inputs,
+		);
+		for (const inp of inputs) {
+			for (const tok of inp.tokens) {
+				for (const frame of tok.bookHistory ?? []) {
+					expect(frame.bidDepthWithin2c).toBeUndefined();
+				}
+			}
+		}
+		expect(reasons).not.toContain("depth_collapse_pause");
+	});
+
+	it("strips prior depth immutably on mixed undefined, explicit null, and crossed books", async () => {
+		for (const mid of [
+			{ a: { bid: 0.45, ask: 0.47 }, b: { bid: 0.53, ask: 0.55 } },
+			{
+				a: { bid: 0.45, ask: 0.47, depth: null },
+				b: { bid: 0.53, ask: 0.55, depth: null },
+			},
+			{
+				a: { bid: 0.48, ask: 0.47, depth: 10 },
+				b: { bid: 0.53, ask: 0.55, depth: 10 },
+			},
+		]) {
+			const inputs: MarketMakerInput[] = [];
+			const reasons = await runDepthSequence(
+				[
+					{
+						tOffsetMs: 0,
+						a: { bid: 0.45, ask: 0.47, depth: 100 },
+						b: { bid: 0.53, ask: 0.55, depth: 100 },
+					},
+					{ tOffsetMs: 1_000, ...mid },
+					{
+						tOffsetMs: 2_000,
+						a: { bid: 0.45, ask: 0.47, depth: 20 },
+						b: { bid: 0.53, ask: 0.55, depth: 20 },
+					},
+				],
+				inputs,
+			);
+			// Prior snapshot frame object captured at t=0 must stay unmutated.
+			expect(inputs[0]?.tokens[0]?.bookHistory?.[0]?.bidDepthWithin2c).toBe(
+				100,
+			);
+			expect(
+				inputs[2]?.tokens[0]?.bookHistory?.[0]?.bidDepthWithin2c,
+			).toBeUndefined();
+			expect(reasons).not.toContain("depth_collapse_pause");
+		}
 	});
 });

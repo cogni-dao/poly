@@ -100,7 +100,21 @@ export interface CatalogBookSnapshot {
 	readonly ask: number | null;
 	readonly bid_size: number | null;
 	readonly ask_size: number | null;
+	readonly bid_depth_2c?: number | null;
 	readonly epoch: number;
+}
+
+function stripBidDepth(hist: MarketMakerBookFrame[]): void {
+	for (let i = 0; i < hist.length; i += 1) {
+		const frame = hist[i] as MarketMakerBookFrame;
+		if (frame.bidDepthWithin2c !== undefined) {
+			hist[i] = {
+				bestBid: frame.bestBid,
+				bestAsk: frame.bestAsk,
+				observedAtMs: frame.observedAtMs,
+			};
+		}
+	}
 }
 
 export interface CatalogStateResponse {
@@ -1029,16 +1043,32 @@ export async function runCatalogReplay(
 					series.length > 0 ? series[series.length - 1]?.m : undefined;
 				if (prev !== mid) series.push({ t: nowMs, m: mid });
 				if (
+					hist.length > 0 &&
+					nowMs < (hist[hist.length - 1] as MarketMakerBookFrame).observedAtMs
+				) {
+					stripBidDepth(hist);
+				}
+				const rawDepth = b.bid_depth_2c;
+				const validDepth =
+					typeof rawDepth === "number" &&
+					Number.isFinite(rawDepth) &&
+					rawDepth >= 0
+						? rawDepth
+						: null;
+				if (
 					b.bid !== null &&
 					b.ask !== null &&
 					Number.isFinite(b.bid) &&
 					Number.isFinite(b.ask) &&
 					b.ask > b.bid
 				) {
+					// Exact 2-way facts-feed.ts RESET_ON_INVALID parity (undefined, null, negative, NaN, Infinity).
+					if (validDepth === null) stripBidDepth(hist);
 					hist.push({
 						bestBid: b.bid,
 						bestAsk: b.ask,
 						observedAtMs: nowMs,
+						...(validDepth !== null ? { bidDepthWithin2c: validDepth } : {}),
 					});
 					while (
 						hist.length > 0 &&
@@ -1047,6 +1077,8 @@ export async function runCatalogReplay(
 					) {
 						hist.shift();
 					}
+				} else {
+					stripBidDepth(hist);
 				}
 			}
 		}
