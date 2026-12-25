@@ -1794,6 +1794,289 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertFalse((bt_root / "active.lock").exists())
             self.assertFalse((bt_root / "runs" / "44444444-aaaa-4aaa-8aaa-444444444444" / "work").exists())
 
+    def test_catalog_candidate_timeout_scales_overrides_and_reports_rc124(self) -> None:
+        bash_bin = _find_bash()
+        if not _bash_has_mapfile(bash_bin):
+            self.skipTest(f"{bash_bin} lacks mapfile (bash >= 4 required)")
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node unavailable")
+        try:
+            real_node = subprocess.check_output(
+                [node_bin, "-p", "process.execPath"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if real_node and os.path.isfile(real_node) and os.access(real_node, os.X_OK):
+                node_bin = real_node
+        except Exception:
+            pass
+
+        real_guard = Path(__file__).resolve().parent / "sandbox_patch_guard.py"
+        real_bundler = Path(__file__).resolve().parent / "sandbox_bundle_candidate.mjs"
+        plan_rel = "app/src/features/algorithms/market-maker/planner/plan.ts"
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            node_cache = self._build_node_cache_fixture(tmp)
+            fake_bin = tmp / "fake-bin"
+            fake_bin.mkdir()
+            timeout_log = tmp / "timeout-invocations.log"
+            # Deterministic timeout shim that records argv and enforces real wall-clock TERM -> rc=124.
+            shim = fake_bin / "timeout"
+            shim.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, signal, subprocess, sys\n"
+                f"with open({str(timeout_log)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "args = sys.argv[1:]\n"
+                "i = 0\n"
+                "while i < len(args) and args[i].startswith('--'):\n"
+                "    i += 1\n"
+                "secs = float(args[i])\n"
+                "cmd = args[i + 1:]\n"
+                "p = subprocess.Popen(cmd, start_new_session=True)\n"
+                "try:\n"
+                "    sys.exit(p.wait(timeout=secs))\n"
+                "except subprocess.TimeoutExpired:\n"
+                "    try:\n"
+                "        os.killpg(p.pid, signal.SIGTERM)\n"
+                "    except ProcessLookupError:\n"
+                "        pass\n"
+                "    try:\n"
+                "        p.wait(timeout=2)\n"
+                "    except subprocess.TimeoutExpired:\n"
+                "        try:\n"
+                "            os.killpg(p.pid, signal.SIGKILL)\n"
+                "        except ProcessLookupError:\n"
+                "            pass\n"
+                "        p.wait(timeout=2)\n"
+                "    sys.exit(124)\n"
+            )
+            shim.chmod(0o755)
+
+            def run_case(
+                run_id: str,
+                *,
+                engine: str = "catalog",
+                market_count: int = 1,
+                versus: str = "",
+                hang: bool = False,
+                catalog_timeout_env: str | None = None,
+                wave_timeout_env: str | None = None,
+            ) -> tuple[int, dict, str, Path]:
+                fake_repo = tmp / f"repo-{run_id}"
+                (fake_repo / "scripts" / "quant").mkdir(parents=True)
+                (fake_repo / "app" / "src" / "features" / "algorithms" / "market-maker" / "planner").mkdir(parents=True)
+                (fake_repo / "sidecars" / "paper-trader").mkdir(parents=True)
+                shutil.copy2(RUNNER, fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh")
+                shutil.copy2(real_guard, fake_repo / "scripts" / "quant" / "sandbox_patch_guard.py")
+                shutil.copy2(real_bundler, fake_repo / "scripts" / "quant" / "sandbox_bundle_candidate.mjs")
+                (fake_repo / "app" / "package.json").write_text('{"dependencies":{"zod":"^4.1.12"}}')
+                (fake_repo / "package.json").write_text('{"devDependencies":{"tsx":"^4.20.6"}}')
+                (fake_repo / "app" / "src" / "features" / "algorithms" / "contract.ts").write_text("export const C = 1;\n")
+                (fake_repo / plan_rel).write_text("export const VAL = 1;\n")
+                (fake_repo / "sidecars" / "paper-trader" / "replay_tape.py").write_text("# stub\n")
+                (fake_repo / "scripts" / "quant" / "catalog-replay.ts").write_text(
+                    'import { writeFileSync } from "node:fs";\n'
+                    'import { VAL } from "../../app/src/features/algorithms/market-maker/planner/plan";\n'
+                    'const args = process.argv.slice(2);\n'
+                    'const outPath = args[args.indexOf("--json-out") + 1];\n'
+                    + (
+                        'setTimeout(() => {}, 60_000);\n'
+                        if hang
+                        else 'writeFileSync(outPath, JSON.stringify({ schemaVersion: 1, arms: [{ spec: "R", hash: "a".repeat(64), fillsCount: VAL, marketsWithFills: 1, settledMarkets: 1, totalMarkets: 1, settledNetUsdc: 0, unsettledMarkets: 0, markout60sMeanCents: null, markout300sMeanCents: null, feesUsdc: 0, makerRebateUsdc: 0, markets: [], eventNets: [], fills: [] }] }));\n'
+                    )
+                )
+                (fake_repo / "scripts" / "quant" / "planner-replay.ts").write_text(
+                    'import { VAL } from "../../app/src/features/algorithms/market-maker/planner/plan";\n'
+                    'console.log("summary R: val=" + VAL);\n'
+                )
+                subprocess.run(["git", "-C", str(fake_repo), "init", "-q"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "config", "user.email", "t@e.invalid"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "config", "user.name", "t"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "add", "."], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "commit", "-q", "-m", "base"], check=True)
+                sha = subprocess.check_output(["git", "-C", str(fake_repo), "rev-parse", "HEAD"], text=True).strip()
+                (fake_repo / plan_rel).write_text("export const VAL = 2;\n")
+                patch_text = subprocess.check_output(["git", "-C", str(fake_repo), "diff"], text=True)
+                (fake_repo / plan_rel).write_text("export const VAL = 1;\n")
+
+                root = tmp / f"bt-{run_id}"
+                cache = tmp / f"cache-{run_id}"
+                cur_run = root / "runs" / run_id
+                cur_run.mkdir(parents=True, exist_ok=True)
+                (cur_run / "candidate.patch").write_text(patch_text)
+                req_file = cur_run / "request.json"
+                req_file.write_text(
+                    json.dumps(
+                        {
+                            "runId": run_id,
+                            "replayEngine": engine,
+                            "skipParity": True,
+                            "config": "R",
+                            "versus": versus,
+                        }
+                    )
+                )
+                venv_bin = cache / "venv" / "bin"
+                venv_bin.mkdir(parents=True)
+                (cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
+                (cache / "node").symlink_to(node_cache)
+                (cache / "node" / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
+                markets_json = json.dumps(
+                    [
+                        {
+                            "conditionId": f"0x{i:064x}",
+                            "eventSlug": f"ev-{i}",
+                            "slug": f"ev-{i}",
+                            "bytes": 10,
+                        }
+                        for i in range(market_count)
+                    ]
+                )
+                dirty_proc = tmp / f"dirty-proc-{run_id}"
+                (dirty_proc / "self").mkdir(parents=True, exist_ok=True)
+                (dirty_proc / "self" / "environ").write_bytes(b"PATH=/usr/bin\x00")
+                (dirty_proc / "42").mkdir(parents=True, exist_ok=True)
+                (dirty_proc / "42" / "environ").write_bytes(b"PATH=/usr/bin\x00POLY_TAPE_S3_READ_SECRET=TOP_SECRET_S3\x00")
+                sidecar_pid_file = tmp / f"sidecar-{run_id}.pid"
+                fake_py = venv_bin / "python"
+                fake_py.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import http.server, json, os, runpy, signal, sys, threading\n"
+                    "from pathlib import Path\n"
+                    "args = sys.argv[1:]\n"
+                    "if args and args[0] == '-I':\n"
+                    "    args = args[1:]\n"
+                    "if args and args[0] == '-c':\n"
+                    "    if 'importlib.metadata' in args[1]: print('1.231.0'); sys.exit(0)\n"
+                    "    sys.argv = ['-c'] + args[2:]\n"
+                    "    exec(compile(args[1], '<c>', 'exec'), {'__name__': '__main__'}, {})\n"
+                    "    sys.exit(0)\n"
+                    "if args and 'sandbox_patch_guard.py' in args[0]:\n"
+                    "    if 'check-isolation' in args:\n"
+                    f"        args = args + ['--proc-root', {str(dirty_proc)!r}]\n"
+                    "    sys.argv = args; runpy.run_path(args[0], run_name='__main__'); sys.exit(0)\n"
+                    "script = args[0] if args else ''\n"
+                    "if script.endswith('sandbox_tape_sync.py'):\n"
+                    "    print(json.dumps({'roots':[{'root':'preview/b1','bootId':'b1','path':'/t/b1','manifestDigest':'d1','objects':1,'bytes':10,'newest':'2026-12-24T00:00:00Z'}],'selectedBytes':10,'selectedObjects':1,'reusedObjects':1,'downloadedObjects':0,'evictedRoots':0,'cacheBytes':10}))\n"
+                    "    sys.exit(0)\n"
+                    "if script.endswith('sandbox_backtest_cache.py'):\n"
+                    "    sub = args[1] if len(args) > 1 else ''\n"
+                    "    if sub == 'parity-plan': print(json.dumps({'status':'skipped_requested','bootsToRun':[],'cacheHits':0,'bootsChecked':1}))\n"
+                    "    elif sub == 'capture-evict': print(json.dumps({'cacheBytes':10}))\n"
+                    "    elif sub == 'capture-lookup': print(json.dumps({'hit':True,'bootId':'b1','dir':'/c','files':[{'name':'e.jsonl.gz','rawBytes':10,'gzBytes':5}]}))\n"
+                    "    elif sub == 'replay-plan': print(json.dumps({'waves':[[{'bootId':'b1','src':'/c/e.jsonl.gz','outName':'b1__e.jsonl','rawBytes':10}]]}))\n"
+                    "    elif sub == 'materialize-wave':\n"
+                    "        out_dir = Path(args[args.index('--out-dir') + 1])\n"
+                    "        (out_dir / 'b1__e.jsonl').write_text('hello-wave\\n')\n"
+                    "        print(json.dumps({'rawBytes':10,'files':1}))\n"
+                    "    else: print('{}')\n"
+                    "    sys.exit(0)\n"
+                    "if script.endswith('catalog_replay_meta.py'):\n"
+                    "    out = args[args.index('--out') + 1]\n"
+                    f"    with open(out, 'w', encoding='utf-8') as fh: fh.write(json.dumps({{'startMs': 1, 'endMs': 2, 'markets': {markets_json}}}))\n"
+                    "    sys.exit(0)\n"
+                    "if '-m' in args and 'uvicorn' in args:\n"
+                    f"    with open({str(sidecar_pid_file)!r}, 'w', encoding='utf-8') as fh: fh.write(str(os.getpid()))\n"
+                    "    port = int(args[args.index('--port') + 1])\n"
+                    "    class H(http.server.BaseHTTPRequestHandler):\n"
+                    "        def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'{\"ok\":true}')\n"
+                    "        def log_message(self, *a): pass\n"
+                    "    srv = http.server.HTTPServer(('127.0.0.1', port), H)\n"
+                    "    signal.signal(signal.SIGTERM, lambda *_: (threading.Thread(target=srv.shutdown).start()))\n"
+                    "    srv.serve_forever()\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(0)\n"
+                )
+                fake_py.chmod(0o755)
+                env = {
+                    "PATH": f"{fake_bin}:{Path(node_bin).parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "BACKTEST_ROOT": str(root),
+                    "BACKTEST_CACHE_DIR": str(cache),
+                    "BACKTEST_SKIP_GAMMA_REFRESH": "1",
+                    "BACKTEST_CATALOG_WORKERS": "1",
+                    "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                    "POLY_TAPE_S3_BUCKET": "bucket",
+                    "POLY_TAPE_S3_READ_KEY_ID": "k",
+                    "POLY_TAPE_S3_READ_SECRET": "s",
+                }
+                if catalog_timeout_env is not None:
+                    env["BACKTEST_CANDIDATE_CATALOG_TIMEOUT_S"] = catalog_timeout_env
+                if wave_timeout_env is not None:
+                    env["BACKTEST_CANDIDATE_WAVE_TIMEOUT_S"] = wave_timeout_env
+                res = subprocess.run(
+                    [bash_bin, str(fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(req_file)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                status = json.loads((cur_run / "status.json").read_text())
+                return res.returncode, status, res.stdout + res.stderr, root
+
+            # 1. Floor: 1 market x 1 arm -> 900s.
+            rc1, st1, out1, _ = run_case("aaaa1111-1111-4111-8111-111111111111", market_count=1, versus="")
+            self.assertEqual(rc1, 0, msg=st1)
+            self.assertIn("candidate catalog timeout=900s (markets=1, arms=1)", out1)
+
+            # 2. Mid-range (c863e6fc shape): 144 markets x 5 arms (with trailing semicolon) -> 3192s.
+            rc2, st2, out2, _ = run_case(
+                "aaaa2222-2222-4222-8222-222222222222",
+                market_count=144,
+                versus="R,a=1;R,a=2;R,a=3;R,a=4;",
+            )
+            self.assertEqual(rc2, 0, msg=st2)
+            self.assertIn("candidate catalog timeout=3192s (markets=144, arms=5)", out2)
+
+            # 3. Cap: 310 markets x 6 arms -> 5400s.
+            rc3, st3, out3, _ = run_case(
+                "aaaa3333-3333-4333-8333-333333333333",
+                market_count=310,
+                versus="R,a=1;R,a=2;R,a=3;R,a=4;R,a=5",
+            )
+            self.assertEqual(rc3, 0, msg=st3)
+            self.assertIn("candidate catalog timeout=5400s (markets=310, arms=6)", out3)
+
+            # 4. Override enforces rc=124 diagnostic, stops sidecar, cleans work/ and releases active.lock.
+            rc4, st4, out4, root4 = run_case(
+                "aaaa4444-4444-4444-8444-444444444444",
+                market_count=2,
+                hang=True,
+                catalog_timeout_env="2",
+            )
+            self.assertEqual(rc4, 1)
+            self.assertEqual(st4["errorCode"], "replay_failed")
+            self.assertIn("timed out on candidate after 2s (rc=124; markets=2, arms=1)", st4["message"], msg=out4)
+            self.assertFalse((root4 / "active.lock").exists())
+            self.assertFalse((root4 / "runs" / "aaaa4444-4444-4444-8444-444444444444" / "work").exists())
+            spid_file = tmp / "sidecar-aaaa4444-4444-4444-8444-444444444444.pid"
+            if spid_file.exists():
+                spid = int(spid_file.read_text().strip())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(spid, 0)
+
+            # 5. Invalid overrides fail closed with invalid_request before launching sidecars.
+            for idx, bad_val in enumerate(("0", "14401", "abc")):
+                rid = f"aaaa555{idx}-5555-4555-8555-55555555555{idx}"
+                rc_bad, st_bad, _, _ = run_case(rid, catalog_timeout_env=bad_val)
+                self.assertEqual(rc_bad, 1, msg=bad_val)
+                self.assertEqual(st_bad["errorCode"], "invalid_request", msg=bad_val)
+                self.assertFalse((tmp / f"sidecar-{rid}.pid").exists(), msg=f"sidecar must not start for {bad_val}")
+
+            # 6. Legacy mode still uses CANDIDATE_WAVE_TIMEOUT_S.
+            timeout_log.unlink(missing_ok=True)
+            rc_leg, st_leg, _, _ = run_case(
+                "aaaa6666-6666-4666-8666-666666666666",
+                engine="legacy",
+                wave_timeout_env="333",
+                catalog_timeout_env="4444",
+            )
+            self.assertEqual(rc_leg, 0, msg=st_leg)
+            invocations = timeout_log.read_text(encoding="utf-8")
+            self.assertIn("--signal=TERM --kill-after=10 333 ", invocations)
+            self.assertNotIn(" 4444 ", invocations)
+
 
 if __name__ == "__main__":
     unittest.main()
