@@ -49,6 +49,7 @@ const NO_TAKE_REASONS: ReadonlySet<MarketMakerReason> = new Set([
 	"extreme_odds",
 	"latency_too_slow",
 	"post_score_pause",
+	"depth_collapse_pause",
 ]);
 
 function finiteNonNegative(value: unknown): value is number {

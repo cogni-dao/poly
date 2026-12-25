@@ -55,11 +55,17 @@ const FULL = {
 				observedAtMs: NOW - 200,
 			},
 			bookHistory: [
-				{ bestBid: 0.47, bestAsk: 0.49, observedAtMs: NOW - 4_000 },
+				{
+					bestBid: 0.47,
+					bestAsk: 0.49,
+					observedAtMs: NOW - 4_000,
+					bidDepthWithin2c: 200,
+				},
 				{
 					bestBid: 0.4700000000000001,
 					bestAsk: 0.49,
 					observedAtMs: NOW - 2_000,
+					bidDepthWithin2c: 180,
 				},
 			],
 			metadata: {
@@ -83,8 +89,18 @@ const FULL = {
 				observedAtMs: NOW - 150,
 			},
 			bookHistory: [
-				{ bestBid: 0.51, bestAsk: 0.53, observedAtMs: NOW - 4_000 },
-				{ bestBid: 0.51, bestAsk: 0.53, observedAtMs: NOW - 2_000 },
+				{
+					bestBid: 0.51,
+					bestAsk: 0.53,
+					observedAtMs: NOW - 4_000,
+					bidDepthWithin2c: 150,
+				},
+				{
+					bestBid: 0.51,
+					bestAsk: 0.53,
+					observedAtMs: NOW - 2_000,
+					bidDepthWithin2c: 140,
+				},
 			],
 			metadata: {
 				tickSize: 0.01,

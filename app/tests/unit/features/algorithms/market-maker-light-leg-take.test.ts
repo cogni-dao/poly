@@ -238,6 +238,25 @@ describe("maker light-leg take", () => {
 		expect(result.takes).toEqual([]);
 	});
 
+	it("no take during depth_collapse_pause (task.1791071304)", () => {
+		const base = input(40, 5);
+		const result = planTwoSidedQuotes(
+			{
+				...base,
+				tokens: base.tokens.map((t) => ({
+					...t,
+					bookHistory: [
+						{ bestBid: 0.45, bestAsk: 0.55, observedAtMs: NOW - 1_000, bidDepthWithin2c: 1_000 },
+						{ bestBid: 0.45, bestAsk: 0.55, observedAtMs: NOW - 200, bidDepthWithin2c: 100 },
+					],
+				})),
+			},
+			{ ...BAND, depthCollapsePauseMs: 2_000 },
+		);
+		expect(result.reason).toBe("depth_collapse_pause");
+		expect(result.takes).toEqual([]);
+	});
+
 	it("no take at extreme odds", () => {
 		const result = planTwoSidedQuotes(input(40, 5), {
 			...BAND,
