@@ -152,6 +152,8 @@ import {
 	type AgentToolAuthority,
 	createAgentToolAuthority,
 } from "@/bootstrap/agent-authority";
+import { createServiceAuth, type ServiceAuth } from "@/bootstrap/service-auth";
+import { loadServiceLinksConfig } from "@/bootstrap/service-links-config";
 import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
@@ -424,6 +426,8 @@ export interface Container {
 	sharedScheduleCapability: import("@cogni/ai-tools").ScheduleCapability;
 	/** AI-access composition only: the permission catalog derived from the tool contracts, role rows and the guard store. */
 	agentAuthority: AgentToolAuthority;
+	/** Verifier over `.cogni/service-links.yaml` trusted homes (operator `git-review` / `merge-gate`). */
+	serviceAuth: ServiceAuth;
 	nodeAdminPort: NodeAdminPort;
 	/** Poly copy-trade/order ledger. Cross-tenant root surface; tenant calls use forTenant(ctx). */
 	orderLedger: OrderLedger;
@@ -3534,6 +3538,16 @@ function createContainer(): Container {
 		},
 	});
 	const nodeAdminPort = createNodeAdminPort(agentAuthority);
+	const serviceLinksConfig = loadServiceLinksConfig({
+		environment: env.DEPLOY_ENVIRONMENT,
+		repoRoot: env.COGNI_REPO_ROOT,
+		log,
+	});
+	const serviceAuth = createServiceAuth({
+		trustedHomes: serviceLinksConfig.trustedHomes,
+		nodeId,
+		log,
+	});
 
 	// Config: rethrow in dev/test for diagnosis, respond_500 in production for safety
 	const config: ContainerConfig = {
@@ -3717,6 +3731,7 @@ function createContainer(): Container {
 		serviceDb,
 		sharedScheduleCapability: scheduleCapability,
 		agentAuthority,
+		serviceAuth,
 		nodeAdminPort,
 		orderLedger,
 		getBoundedPaperExecutor: polyTradeExecutorFactory.getBoundedPaperExecutor,

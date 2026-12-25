@@ -51,6 +51,12 @@ activity_ledger:
 payments:
   status: pending_activation
 
+merge_gate:
+  # Flip to strict after node admin toggles merge-gate (work_item:read) On in /admin/ai-access
+  mode: advisory
+  require_candidate_release: true
+  allow_owner_waiver: true
+
 # Born-reviewable default gates. When this node is minted as a single-node fork
 # (node-at-root, no `nodes:` registry) the operator's review path runs these gates
 # against the repo-root `.cogni/rules/` below. The mint (`renderRepoSpec`) re-emits

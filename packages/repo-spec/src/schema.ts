@@ -735,6 +735,20 @@ export const reviewConfigSchema = z.object({
 
 export type ReviewConfig = z.infer<typeof reviewConfigSchema>;
 
+/**
+ * Work-item & artifact merge-gate configuration read by the operator from `main`.
+ * Schema default is `strict`; nodes set `advisory` temporarily while enrolling `merge-gate`.
+ */
+export const mergeGateSpecSchema = z
+  .object({
+    mode: z.enum(["strict", "advisory", "off"]).default("strict"),
+    require_candidate_release: z.boolean().default(true),
+    allow_owner_waiver: z.boolean().default(true),
+  })
+  .strict();
+
+export type MergeGateSpec = z.infer<typeof mergeGateSpecSchema>;
+
 // ---------------------------------------------------------------------------
 // Scope identity primitives
 // ---------------------------------------------------------------------------
@@ -903,6 +917,9 @@ export const repoSpecSchema = z
 
     /** PR review on/off + model selection (optional — defaults to enabled). */
     review: reviewConfigSchema.optional(),
+
+    /** Work-item & artifact merge-gate policy (optional; read by operator from main). */
+    merge_gate: mergeGateSpecSchema.optional(),
 
     /** PR review gate configuration (optional — gates run in declared order). */
     gates: gatesArraySchema.optional(),

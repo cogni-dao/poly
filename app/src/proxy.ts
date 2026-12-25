@@ -74,9 +74,19 @@ function isAgentApiRoute(pathname: string): boolean {
 	return pathname.startsWith("/api/v1/");
 }
 
+/**
+ * A service assertion is a compact JWT (three base64url segments after `Bearer `).
+ * The route's identity resolver verifies it against trusted homes in `.cogni/service-links.yaml`.
+ */
+const SERVICE_ASSERTION_BEARER =
+	/^Bearer [A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,512}$/;
+
 function hasAgentBearer(req: NextRequest): boolean {
+	const authorization = req.headers.get("authorization");
 	return (
-		req.headers.get("authorization")?.startsWith(AGENT_BEARER_PREFIX) ?? false
+		authorization !== null &&
+		(authorization.startsWith(AGENT_BEARER_PREFIX) ||
+			SERVICE_ASSERTION_BEARER.test(authorization))
 	);
 }
 

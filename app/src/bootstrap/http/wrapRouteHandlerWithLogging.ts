@@ -20,6 +20,7 @@ import type { SessionUser } from "@cogni/node-shared";
 import { type NextRequest, NextResponse } from "next/server";
 import type { Container } from "@/bootstrap/container";
 import { withRootSpan } from "@/bootstrap/otel";
+import { ServiceAuthUnavailableError } from "@/bootstrap/service-auth-error";
 import {
   createRequestContext,
   httpRequestDurationMs,
@@ -159,11 +160,21 @@ export function wrapRouteHandlerWithLogging<TContext = unknown>(
       );
     }
 
-    // Fetch session based on auth mode
-    const sessionUser =
-      options.auth && options.auth.mode !== "none"
-        ? await options.auth.getSessionUser()
-        : null;
+    // Fetch session based on auth mode. An unreachable trusted-home JWKS answers 503, never 401.
+    let sessionUser: SessionUser | null = null;
+    if (options.auth && options.auth.mode !== "none") {
+      try {
+        sessionUser = await options.auth.getSessionUser();
+      } catch (error) {
+        if (error instanceof ServiceAuthUnavailableError) {
+          return NextResponse.json(
+            { error: "authz_unavailable", errorCode: "authz_unavailable" },
+            { status: 503, headers: { "cache-control": "no-store" } }
+          );
+        }
+        throw error;
+      }
+    }
 
     // Wrap entire request in OTel root span for distributed tracing
     // Per AI_SETUP_SPEC.md: root span bound to context via context.with()

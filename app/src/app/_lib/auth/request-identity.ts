@@ -28,6 +28,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { SessionUser } from "@cogni/node-shared";
 import { headers } from "next/headers";
+import { ServiceAuthUnavailableError } from "@/bootstrap/service-auth-error";
 import { getServerSessionUser } from "@/lib/auth/server";
 import { serverEnv } from "@/shared/env/server";
 
@@ -111,6 +112,73 @@ function isSameOrigin(origin: string | null, host: string | null): boolean {
 	}
 }
 
+/** A compact JWT: three base64url segments. A signed agent key (`cogni_ag_sk_v1_`) has two and its own prefix. */
+const COMPACT_JWT =
+	/^[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,512}$/;
+
+type VerifiedServiceIdentity = {
+	readonly user: SessionUser;
+	readonly expMs: number | null;
+};
+
+/** One verdict per request: a service assertion's `jti` is single-use, so asking twice in one request must not replay itself. */
+const serviceIdentityByRequest = new WeakMap<
+	object,
+	Promise<VerifiedServiceIdentity | null>
+>();
+
+function readJwtExpMs(token: string): number | null {
+	const parts = token.split(".");
+	if (!parts[1]) return null;
+	try {
+		const payload = JSON.parse(
+			Buffer.from(parts[1], "base64url").toString("utf8"),
+		) as { exp?: unknown };
+		return typeof payload.exp === "number" && Number.isFinite(payload.exp)
+			? payload.exp * 1000
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+async function resolveServiceIdentity(
+	token: string,
+): Promise<VerifiedServiceIdentity | null> {
+	const { getContainer } = await import("@/bootstrap/container");
+	const container = getContainer();
+	const result = await container.serviceAuth.verify(token);
+	if (!result.ok) {
+		if (result.code === "jwks_unavailable") {
+			throw new ServiceAuthUnavailableError();
+		}
+		return null;
+	}
+	const userId = await container.agentAuthority.servicePrincipalOf(result);
+	if (!userId) return null;
+	return {
+		user: {
+			id: userId,
+			walletAddress: null,
+			displayName: `${result.service}@${new URL(result.issuer).host}`,
+			avatarColor: null,
+		},
+		expMs: readJwtExpMs(token),
+	};
+}
+
+function getServiceIdentity(
+	h: object,
+	token: string,
+): Promise<VerifiedServiceIdentity | null> {
+	let verdict = serviceIdentityByRequest.get(h);
+	if (!verdict) {
+		verdict = resolveServiceIdentity(token);
+		serviceIdentityByRequest.set(h, verdict);
+	}
+	return verdict;
+}
+
 export async function resolveRequestIdentity(): Promise<SessionUser | null> {
 	let h: Awaited<ReturnType<typeof headers>>;
 	try {
@@ -120,6 +188,10 @@ export async function resolveRequestIdentity(): Promise<SessionUser | null> {
 	}
 	const bearer = extractBearerToken(h.get("authorization"));
 	if (bearer) {
+		if (!bearer.startsWith(TOKEN_PREFIX) && COMPACT_JWT.test(bearer)) {
+			const verified = await getServiceIdentity(h, bearer);
+			return verified ? verified.user : null;
+		}
 		const payload = parseAgentToken(bearer);
 		if (!payload) return null;
 		return {
@@ -144,6 +216,13 @@ export async function resolveRequestActorKind(
 	const h = await headers();
 	const token = extractBearerToken(h.get("authorization"));
 	if (!token) return "user";
+	if (!token.startsWith(TOKEN_PREFIX) && COMPACT_JWT.test(token)) {
+		const verified = await getServiceIdentity(h, token);
+		if (!verified || verified.user.id !== userId) {
+			throw new Error("invalid_principal_provenance");
+		}
+		return "agent";
+	}
 	const payload = parseAgentToken(token);
 	if (!payload || payload.sub !== userId)
 		throw new Error("invalid_principal_provenance");
@@ -157,6 +236,13 @@ export async function resolveRequestAgentExpiry(
 	const h = await headers();
 	const token = extractBearerToken(h.get("authorization"));
 	if (!token) return null;
+	if (!token.startsWith(TOKEN_PREFIX) && COMPACT_JWT.test(token)) {
+		const verified = await getServiceIdentity(h, token);
+		if (!verified || verified.user.id !== userId) {
+			throw new Error("invalid_principal_provenance");
+		}
+		return verified.expMs;
+	}
 	const payload = parseAgentToken(token);
 	if (!payload || payload.sub !== userId)
 		throw new Error("invalid_principal_provenance");
