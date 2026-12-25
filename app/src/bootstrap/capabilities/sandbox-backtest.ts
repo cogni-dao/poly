@@ -702,7 +702,10 @@ export function createSandboxBacktestCapability(
 		} catch (err) {
 			const code =
 				err && typeof err === "object" && "code" in err
-					? String((err as { code?: unknown }).code ?? "persist_error")
+					? String((err as { code?: unknown }).code ?? "persist_error").slice(
+							0,
+							64,
+						)
 					: err instanceof Error
 						? err.name
 						: "persist_error";
@@ -716,7 +719,10 @@ export function createSandboxBacktestCapability(
 		pending.catch((err) => {
 			const code =
 				err && typeof err === "object" && "code" in err
-					? String((err as { code?: unknown }).code ?? "persist_error")
+					? String((err as { code?: unknown }).code ?? "persist_error").slice(
+							0,
+							64,
+						)
 					: err instanceof Error
 						? err.name
 						: "persist_error";

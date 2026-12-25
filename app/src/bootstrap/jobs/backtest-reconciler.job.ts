@@ -30,6 +30,7 @@ import {
 	buildBacktestRunRowFromStatus,
 	hasBacktestRunForEnv,
 	listRunningBacktestRunIds,
+	markBacktestRunLost,
 	pruneBacktestRuns,
 	upsertBacktestRun,
 } from "@/adapters/server/db/backtest-runs";
@@ -45,6 +46,8 @@ export interface BacktestReconcilerDeps {
 	readonly sql: Sql;
 	readonly environment: string;
 	readonly capability: () => SandboxBacktestCapability | null;
+	/** True when `capability().getRunStatus` already persists terminal runs via a recorder. */
+	readonly capabilityPersistsStatus?: boolean;
 	readonly logger: LoggerPort;
 	readonly pollMs?: number;
 	readonly firstDelayMs?: number;
@@ -59,6 +62,7 @@ export function startBacktestReconcilerJob(
 	let running = false;
 	let stopped = false;
 	let seeded = false;
+	const seededIds = new Set<string>();
 
 	async function tick(): Promise<void> {
 		if (stopped || running) return;
@@ -68,25 +72,37 @@ export function startBacktestReconcilerJob(
 		try {
 			if (!seeded) {
 				const hasAny = await hasBacktestRunForEnv(deps.sql, deps.environment);
-				if (hasAny) {
+				if (hasAny && seededIds.size === 0) {
 					seeded = true;
 				} else {
 					const listed = await cap.listRuns(50);
 					if (listed.ok) {
+						let allSucceeded = true;
 						for (const item of listed.data.runs) {
 							if (stopped) return;
+							if (seededIds.has(item.runId)) continue;
 							const status = await cap.getRunStatus(item.runId);
 							if (status.ok) {
-								await upsertBacktestRun(
-									deps.sql,
-									buildBacktestRunRowFromStatus({
-										environment: deps.environment,
-										status: status.data,
-									}),
-								);
+								if (
+									!deps.capabilityPersistsStatus ||
+									status.data.status === "running"
+								) {
+									await upsertBacktestRun(
+										deps.sql,
+										buildBacktestRunRowFromStatus({
+											environment: deps.environment,
+											status: status.data,
+										}),
+									);
+								}
+								seededIds.add(item.runId);
+							} else if (status.error === "not_found") {
+								seededIds.add(item.runId);
+							} else {
+								allSucceeded = false;
 							}
 						}
-						seeded = true;
+						if (allSucceeded) seeded = true;
 					}
 				}
 			}
@@ -100,13 +116,20 @@ export function startBacktestReconcilerJob(
 			if (nextRunId && !stopped) {
 				const status = await cap.getRunStatus(nextRunId);
 				if (status.ok && status.data.status !== "running") {
-					await upsertBacktestRun(
-						deps.sql,
-						buildBacktestRunRowFromStatus({
-							environment: deps.environment,
-							status: status.data,
-						}),
-					);
+					if (!deps.capabilityPersistsStatus) {
+						await upsertBacktestRun(
+							deps.sql,
+							buildBacktestRunRowFromStatus({
+								environment: deps.environment,
+								status: status.data,
+							}),
+						);
+					}
+				} else if (!status.ok && status.error === "not_found") {
+					await markBacktestRunLost(deps.sql, {
+						environment: deps.environment,
+						runId: nextRunId,
+					});
 				}
 			}
 

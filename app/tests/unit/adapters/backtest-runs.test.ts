@@ -13,7 +13,9 @@ import {
 	BACKTEST_RUN_RETENTION_BATCH_SIZE,
 	buildBacktestRunRowFromStart,
 	buildBacktestRunRowFromStatus,
+	MARK_BACKTEST_RUN_LOST_SQL,
 	MARK_BACKTEST_RUN_STOPPED_SQL,
+	markBacktestRunLost,
 	markBacktestRunStopped,
 	PRUNE_BACKTEST_RUNS_SQL,
 	pruneBacktestRuns,
@@ -79,12 +81,44 @@ describe("backtest-runs SQL & row builders", () => {
 			"poly_backtest_runs.status = 'running'",
 		);
 		expect(UPSERT_BACKTEST_RUN_SQL).toContain("IS DISTINCT FROM");
+		expect(UPSERT_BACKTEST_RUN_SQL).toContain(
+			"completed_at = COALESCE(poly_backtest_runs.completed_at, EXCLUDED.completed_at)",
+		);
+		expect(UPSERT_BACKTEST_RUN_SQL).toContain(
+			"replay_engine = CASE WHEN $20::boolean THEN EXCLUDED.replay_engine ELSE poly_backtest_runs.replay_engine END",
+		);
 		expect(calls[1]?.params?.slice(0, 4)).toEqual([
 			"production",
 			RUN_ID,
 			"catalog",
 			"running",
 		]);
+		expect(calls[1]?.params?.[19]).toBe(true);
+	});
+
+	it("marks replayEngineKnown=false when neither summary nor manifest supplies replayEngine", () => {
+		const row = buildBacktestRunRowFromStatus({
+			environment: "production",
+			status: {
+				runId: RUN_ID,
+				status: "failed",
+				phase: "failed",
+				commitSha: null,
+				envPrefix: null,
+				bootId: null,
+				sinceHours: null,
+				startedAt: STARTED,
+				updatedAt: FINISHED,
+				errorCode: "process_lost",
+				message: "lost",
+				summary: null,
+				manifest: null,
+				logTail: null,
+				note: "note",
+			},
+		});
+		expect(row.replayEngineKnown).toBe(false);
+		expect(row.replayEngine).toBe("legacy");
 	});
 
 	it("buildBacktestRunRowFromStatus maps catalog arm_count, health counters, and completedAt", () => {
@@ -205,6 +239,17 @@ describe("backtest-runs SQL & row builders", () => {
 		expect(stopSql.calls[0]?.text).toBe("SET LOCAL statement_timeout = '2s'");
 		expect(stopSql.calls[1]?.text).toBe(MARK_BACKTEST_RUN_STOPPED_SQL);
 		expect(MARK_BACKTEST_RUN_STOPPED_SQL).toContain("AND status = 'running'");
+
+		const lostSql = makeFakeSql(1);
+		await markBacktestRunLost(lostSql.sql, {
+			environment: "production",
+			runId: RUN_ID,
+			completedAt: new Date(FINISHED),
+		});
+		expect(lostSql.calls[0]?.text).toBe("SET LOCAL statement_timeout = '2s'");
+		expect(lostSql.calls[1]?.text).toBe(MARK_BACKTEST_RUN_LOST_SQL);
+		expect(MARK_BACKTEST_RUN_LOST_SQL).toContain("error_code = 'process_lost'");
+		expect(MARK_BACKTEST_RUN_LOST_SQL).toContain("AND status = 'running'");
 
 		const pruneSql = makeFakeSql(3);
 		const deleted = await pruneBacktestRuns(pruneSql.sql, STARTED, 9999);

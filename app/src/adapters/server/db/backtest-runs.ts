@@ -41,6 +41,8 @@ export interface BacktestRunRowInput {
 	readonly environment: string;
 	readonly runId: string;
 	readonly replayEngine: BacktestReplayEngine;
+	/** False when neither summary nor manifest named the engine; preserves stored engine on conflict. */
+	readonly replayEngineKnown?: boolean;
 	readonly status: BacktestRunState;
 	readonly startedAt: Date;
 	readonly completedAt: Date | null;
@@ -89,6 +91,7 @@ export function buildBacktestRunRowFromStart(params: {
 		environment: params.environment,
 		runId: params.response.runId,
 		replayEngine: params.input.replayEngine,
+		replayEngineKnown: true,
 		status: "running",
 		startedAt: parseDateOrNull(params.response.startedAt) ?? now,
 		completedAt: null,
@@ -118,8 +121,9 @@ export function buildBacktestRunRowFromStatus(params: {
 	const s = params.status;
 	const summary = s.summary;
 	const manifest = s.manifest ?? null;
-	const replayEngine: BacktestReplayEngine =
-		summary?.replayEngine ?? manifest?.replayEngine ?? "legacy";
+	const explicitEngine = summary?.replayEngine ?? manifest?.replayEngine;
+	const replayEngineKnown = explicitEngine !== undefined;
+	const replayEngine: BacktestReplayEngine = explicitEngine ?? "legacy";
 	const startedAt =
 		parseDateOrNull(s.startedAt) ??
 		parseDateOrNull(summary?.startedAt) ??
@@ -133,12 +137,14 @@ export function buildBacktestRunRowFromStatus(params: {
 			: s.status === "failed" || s.status === "stopped"
 				? (parseDateOrNull(s.updatedAt) ?? now)
 				: null;
+	// All catalog arms replay the same market cohort; arm 0 carries total/settled counts.
 	const firstArm = summary?.catalogArms?.[0] ?? null;
 	const health = summary?.catalogHealth ?? null;
 	return {
 		environment: params.environment,
 		runId: s.runId,
 		replayEngine,
+		replayEngineKnown,
 		status: s.status,
 		startedAt,
 		completedAt,
@@ -205,10 +211,10 @@ INSERT INTO poly_backtest_runs (
 	$19::text
 )
 ON CONFLICT (environment, run_id) DO UPDATE SET
-	replay_engine = EXCLUDED.replay_engine,
+	replay_engine = CASE WHEN $20::boolean THEN EXCLUDED.replay_engine ELSE poly_backtest_runs.replay_engine END,
 	status = EXCLUDED.status,
 	started_at = LEAST(poly_backtest_runs.started_at, EXCLUDED.started_at),
-	completed_at = COALESCE(EXCLUDED.completed_at, poly_backtest_runs.completed_at),
+	completed_at = COALESCE(poly_backtest_runs.completed_at, EXCLUDED.completed_at),
 	updated_at = now(),
 	duration_seconds = COALESCE(EXCLUDED.duration_seconds, poly_backtest_runs.duration_seconds),
 	total_markets = COALESCE(EXCLUDED.total_markets, poly_backtest_runs.total_markets),
@@ -245,9 +251,9 @@ AND (
 	poly_backtest_runs.manifest_sha256,
 	poly_backtest_runs.patch_sha256
 ) IS DISTINCT FROM (
-	EXCLUDED.replay_engine,
+	CASE WHEN $20::boolean THEN EXCLUDED.replay_engine ELSE poly_backtest_runs.replay_engine END,
 	EXCLUDED.status,
-	COALESCE(EXCLUDED.completed_at, poly_backtest_runs.completed_at),
+	COALESCE(poly_backtest_runs.completed_at, EXCLUDED.completed_at),
 	COALESCE(EXCLUDED.duration_seconds, poly_backtest_runs.duration_seconds),
 	COALESCE(EXCLUDED.total_markets, poly_backtest_runs.total_markets),
 	COALESCE(EXCLUDED.settled_markets, poly_backtest_runs.settled_markets),
@@ -269,6 +275,18 @@ UPDATE poly_backtest_runs
 SET
 	status = 'stopped',
 	completed_at = $3::timestamptz,
+	updated_at = now()
+WHERE environment = $1::text
+  AND run_id = $2::text
+  AND status = 'running'
+`;
+
+export const MARK_BACKTEST_RUN_LOST_SQL = `
+UPDATE poly_backtest_runs
+SET
+	status = 'failed',
+	error_code = 'process_lost',
+	completed_at = COALESCE(completed_at, $3::timestamptz),
 	updated_at = now()
 WHERE environment = $1::text
   AND run_id = $2::text
@@ -347,6 +365,28 @@ export async function upsertBacktestRun(
 			row.commitSha,
 			row.manifestSha256,
 			row.patchSha256,
+			row.replayEngineKnown ?? true,
+		]);
+		return affectedCount(res);
+	});
+}
+
+/** Transition a `running` row whose sandbox dir vanished (404) to `failed` / `process_lost`. */
+export async function markBacktestRunLost(
+	sql: Sql,
+	params: {
+		readonly environment: string;
+		readonly runId: string;
+		readonly completedAt?: Date;
+	},
+): Promise<number> {
+	const completedAt = params.completedAt ?? new Date();
+	return sql.begin(async (tx) => {
+		await tx.unsafe("SET LOCAL statement_timeout = '2s'");
+		const res = await tx.unsafe(MARK_BACKTEST_RUN_LOST_SQL, [
+			params.environment,
+			params.runId,
+			completedAt.toISOString(),
 		]);
 		return affectedCount(res);
 	});

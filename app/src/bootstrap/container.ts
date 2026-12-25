@@ -2375,6 +2375,7 @@ function createContainer(): Container {
 					sql: serviceDb.$client,
 					environment: env.DEPLOY_ENVIRONMENT ?? "unknown",
 					capability: getSharedSandboxBacktestCapability,
+					capabilityPersistsStatus: true,
 					logger:
 						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
 				});

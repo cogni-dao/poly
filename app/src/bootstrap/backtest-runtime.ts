@@ -31,6 +31,8 @@ import {
 	createSandboxBacktestCapability,
 	type SandboxBacktestCapability,
 } from "@/bootstrap/capabilities/sandbox-backtest";
+import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-workspace";
+import { getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env/server-env";
 import { processSingleton } from "@/shared/util/process-singleton";
 
@@ -68,6 +70,7 @@ export function createServiceBacktestRunRecorder(
 export function getSharedSandboxBacktestCapability(): SandboxBacktestCapability | null {
 	const env = serverEnv();
 	if (!env.SANDBOX_EXECD_TOKEN) return null;
+	if (!resolveSandboxWorkspaceOrigin(env, getNodeName())) return null;
 	return processSingleton(SINGLETON_KEY, () =>
 		createSandboxBacktestCapability(env, {
 			recorder: createServiceBacktestRunRecorder(

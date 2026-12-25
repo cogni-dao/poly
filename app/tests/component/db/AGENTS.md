@@ -9,3 +9,5 @@ For `algorithm-net-pnl-read.int.test.ts` and `maker-quant-telemetry.int.test.ts`
 `maker-order-lifecycle.int.test.ts` may import the `features/capability-plane` read and the SQL builder in `features/wallet-analysis/server/maker-order-lifecycle-read` to prove the delegated `poly.account.maker-order-lifecycle.v1` read and its plan against PostgreSQL under APP-role RLS (task.1791071199).
 
 `twin-replay-orders.int.test.ts` may import `adapters/server/db/twin-replay-orders` and `bootstrap/capabilities/{twin-fidelity-calculator,twin-fidelity-readers}` to prove `poly_twin_replay_orders` RLS, upsert guards, retention, index plans, live-state counting, and `poly.twin-fidelity@1` end-to-end against PostgreSQL (task.1791071199).
+
+`backtest-runs.int.test.ts` may import `adapters/server/db/backtest-runs`, `bootstrap/jobs/backtest-reconciler.job`, and `bootstrap/capabilities/{backtest-health-calculator,backtest-health-reader}` to prove `poly_backtest_runs` RLS, terminal-state/engine/`completed_at` upsert guards, reconciler `not_found -> process_lost`, 90d retention, and `poly.backtest-health@1` end-to-end against PostgreSQL (task.1791071317).
