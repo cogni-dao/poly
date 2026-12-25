@@ -1493,6 +1493,8 @@ type PairPricingResult = {
 	readonly unmatchedShares: readonly [number, number];
 	readonly capDenom: number | null;
 	readonly heavyWithheldIdx?: 0 | 1 | null;
+	/** `v2`: `fairA` is outside `[minFairPrice, maxFairPrice]` while holding verifiable unmatched heavy inventory; heavy leg is withheld so only the capped light-leg hedge may quote. */
+	readonly extremeOddsHedgeOnly?: true;
 	readonly capTicks: readonly (number | null)[];
 	readonly hedgeCapTicks: number | null;
 	/** `hedgeCapBasis` "unmatched" fell back to the whole-token cap: lots missing or inconsistent. */
@@ -1507,11 +1509,12 @@ type PairPricingResult = {
 
 /**
  * Stripped RN1-core pricing (`engineVersion: "v2"`, task.1791071262, bug.5337,
- * task.1791071297): symmetric `v2LegBidTicks` floor quote (with optional
- * `minHalfSpreadCents`, zero smoothed fair, latency offset, or skew),
- * inventory-aware light-leg hedge step-up up to `top.bid` / `hedgeCapTicks`
- * (only when `hedgeCapTicks !== null && !hedgeLotsUnknown`), and 2-pass hard
- * `sideExceedsInventoryCap` withholding (`BOUNDED_LOSS_FIRST`, bug.5325).
+ * task.1791071297, task.1791071300): symmetric `v2LegBidTicks` floor quote
+ * (with optional `minHalfSpreadCents`, zero smoothed fair, latency offset, or
+ * skew), inventory-aware light-leg hedge step-up up to `top.bid` /
+ * `hedgeCapTicks` (only when `hedgeCapTicks !== null && !hedgeLotsUnknown`),
+ * `extreme_odds` hedge-only withholding (`extremeOddsHedgeOnly`), and 2-pass
+ * hard `sideExceedsInventoryCap` withholding (`BOUNDED_LOSS_FIRST`, bug.5325).
  */
 function pricePairBidsV2(
 	tokens: readonly [
@@ -1534,6 +1537,8 @@ function pricePairBidsV2(
 				| "minHalfSpreadCents"
 				| "maxHedgePairSum"
 				| "hedgeCapBasis"
+				| "minFairPrice"
+				| "maxFairPrice"
 			>
 		>,
 ): PairPricingResult | null {
@@ -1549,6 +1554,15 @@ function pricePairBidsV2(
 		scale,
 		config,
 	);
+	const fairA = fromTicksFlexible(legs.fairATicks, scale);
+	const isExtremeOdds =
+		(config.minFairPrice !== undefined && fairA < config.minFairPrice - EPS) ||
+		(config.maxFairPrice !== undefined && fairA > config.maxFairPrice + EPS);
+	const extremeOddsHedgeOnly =
+		isExtremeOdds &&
+		heavyIdx !== null &&
+		hedgeCapTicks !== null &&
+		!hedgeLotsUnknown;
 	const priceFor = (
 		withheld: boolean,
 	): { bidTicks: [number, number]; hedgeCapBound: boolean } => {
@@ -1571,12 +1585,13 @@ function pricePairBidsV2(
 		return { bidTicks, hedgeCapBound };
 	};
 	let heavyWithheld =
-		heavyIdx !== null &&
-		sideExceedsInventoryCap(
-			unmatchedShares[heavyIdx],
-			Math.ceil(baseSizeShares - EPS),
-			capDenom,
-		);
+		extremeOddsHedgeOnly ||
+		(heavyIdx !== null &&
+			sideExceedsInventoryCap(
+				unmatchedShares[heavyIdx],
+				Math.ceil(baseSizeShares - EPS),
+				capDenom,
+			));
 	let settled = priceFor(heavyWithheld);
 	if (heavyIdx !== null && !heavyWithheld) {
 		const orderSizeWithBoth = commonOrderSizeFor(
@@ -1610,6 +1625,7 @@ function pricePairBidsV2(
 		unmatchedShares,
 		capDenom,
 		heavyWithheldIdx,
+		...(extremeOddsHedgeOnly ? { extremeOddsHedgeOnly: true as const } : {}),
 		capTicks: [null, null],
 		hedgeCapTicks,
 		...(hedgeLotsUnknown ? { hedgeLotsUnknown: true as const } : {}),
@@ -1654,6 +1670,8 @@ export function pricePairBids(
 				| "maxHedgePairSum"
 				| "hedgeCapBasis"
 				| "skewSharesPerTick"
+				| "minFairPrice"
+				| "maxFairPrice"
 			>
 		>,
 	nowMs?: number,
@@ -2037,10 +2055,10 @@ function planQuotes(
 		return refuse(input, "price_velocity_pause", "book_mid_swing", priced);
 	}
 	const fairA = fromTicksFlexible(fairATicks, scale);
-	if (
+	const extremeOdds =
 		(config.minFairPrice !== undefined && fairA < config.minFairPrice - EPS) ||
-		(config.maxFairPrice !== undefined && fairA > config.maxFairPrice + EPS)
-	) {
+		(config.maxFairPrice !== undefined && fairA > config.maxFairPrice + EPS);
+	if (extremeOdds && !(isV2 && pricedLegs.extremeOddsHedgeOnly)) {
 		return refuse(input, "extreme_odds", "fair_outside_band", priced);
 	}
 	const allSides = [
@@ -2086,7 +2104,20 @@ function planQuotes(
 				return refuse(input, "below_floor", "min_order_usdc", priced);
 			}
 		}
-		if (size > inventoryCap + EPS) {
+		const hedgeSide = activeSides[0];
+		const hedgeFloorAllowed =
+			isV2 &&
+			activeSides.length === 1 &&
+			hedgeSide !== undefined &&
+			heavyWithheldIdx !== null &&
+			pricedLegs.hedgeCapTicks !== null &&
+			!pricedLegs.hedgeLotsUnknown &&
+			Math.max(0, size - unmatchedShares[heavyWithheldIdx]) <=
+				Math.min(inventoryCap, unmatchedShares[heavyWithheldIdx]) +
+					CAP_DUST_SHARES &&
+			size * fromTicks(hedgeSide.bidTicks, scale) <=
+				unmatchedShares[heavyWithheldIdx] + CAP_DUST_SHARES;
+		if (size > inventoryCap + EPS && !hedgeFloorAllowed) {
 			return refuse(input, "below_floor", "inventory_cap_floor", priced);
 		}
 	} else {
@@ -2305,7 +2336,9 @@ function planQuotes(
 		withheldTokenId !== null
 			? isV1 && (pricedLegs.leanFloorIdx ?? null) !== null
 				? "lean_floor"
-				: "unmatched_shares"
+				: isV2 && pricedLegs.extremeOddsHedgeOnly
+					? "extreme_odds_hedge_only"
+					: "unmatched_shares"
 			: riskDetail !== null
 				? riskDetail
 				: pausedTokenIds.size > 0

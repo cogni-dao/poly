@@ -52,8 +52,9 @@ export const MARKET_MAKER_STALE_CHECK_VERSION = "market-maker/stale-bids-v1";
 /**
  * Owned bids the latest book made stale, as cancel directives with reason
  * `stale_bid`. Reads `nowMs`, both tokens' book and metadata, and `ownOrders`;
- * under `v2`, `account` (when supplied) drives inventory-aware light-leg hedge
- * step-up and `maxHedgePairSum` capping so `SAME_RULE_NO_CHURN` holds.
+ * under `v2`, `account` (when supplied) and `minFairPrice`/`maxFairPrice` drive
+ * inventory-aware light-leg hedge step-up, `maxHedgePairSum` capping, and
+ * `extreme_odds` hedge-only parity so `SAME_RULE_NO_CHURN` holds.
  */
 export function staleOwnedBids(
 	input: Pick<MarketMakerInput, "nowMs" | "tokens" | "ownOrders"> &
@@ -68,6 +69,8 @@ export function staleOwnedBids(
 				| "inventoryCapShares"
 				| "maxHedgePairSum"
 				| "hedgeCapBasis"
+				| "minFairPrice"
+				| "maxFairPrice"
 			>
 		>,
 ): MarketMakerCancel[] {
