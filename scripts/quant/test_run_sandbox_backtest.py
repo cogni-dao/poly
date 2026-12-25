@@ -670,7 +670,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 tmp,
                 "77777777-3333-4333-8333-333333333333",
                 patch_text=valid_patch,
-                write_arms_count=22,
+                write_arms_count=20,
                 inject_vmhwm_kb=512000,
             )
             self.assertEqual(rc_ok, 0, msg=f"{st_ok} {info_ok['stderr']}")
@@ -710,7 +710,8 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertNotIn("cache:replay-plan", info_ok["trace"])
             self.assertNotIn("cache:materialize-wave", info_ok["trace"])
             self.assertIn("meta:--roots /t/b1", info_ok["trace"])
-            self.assertNotIn("--gamma-cache", info_ok["trace"])
+            self.assertIn("--gamma-cache ", info_ok["trace"])
+            self.assertIn("--refresh-gamma", info_ok["trace"])
             self.assertIn("--sidecar-url http://127.0.0.1:", info_ok["trace"])
             self.assertIn("--meta ", info_ok["trace"])
             self.assertIn("--json-out ", info_ok["trace"])
@@ -754,11 +755,95 @@ class TestRunSandboxBacktest(unittest.TestCase):
             assert sum_uint is not None
             self.assertIsNone(sum_uint["catalogArms"])
 
-            oversized_file_body = " " * (5 * 1024 * 1024 + 10)
-            rc_5m, st_5m, sum_5m, _ = run_catalog(tmp, "77777777-8888-4888-8888-888888888888", write_custom_json_body=oversized_file_body)
-            self.assertEqual(rc_5m, 0, msg=st_5m)
-            assert sum_5m is not None
-            self.assertIsNone(sum_5m["catalogArms"])
+            oversized_file_body = " " * (10 * 1024 * 1024 + 10)
+            rc_10m, st_10m, sum_10m, _ = run_catalog(tmp, "77777777-8888-4888-8888-888888888888", write_custom_json_body=oversized_file_body)
+            self.assertEqual(rc_10m, 0, msg=st_10m)
+            assert sum_10m is not None
+            self.assertIsNone(sum_10m["catalogArms"])
+            run_dir_10m = tmp / "backtest" / "runs" / "77777777-8888-4888-8888-888888888888"
+            self.assertFalse((run_dir_10m / "catalog-detail.json.gz").exists())
+            self.assertFalse((run_dir_10m / "catalog-fills.json.gz").exists())
+
+            # 5a. Valid markets/eventNets/fills produce 0600 gzipped sidecar artifacts outside work/;
+            #     symlinked json-out removes/skips them; >20 arms fails closed.
+            import gzip
+            detail_body = json.dumps({
+                "arms": [{
+                    "spec": "RN1_V2",
+                    "hash": "c" * 64,
+                    "fillsCount": 1,
+                    "marketsWithFills": 1,
+                    "settledMarkets": 1,
+                    "totalMarkets": 1,
+                    "unsettledMarkets": 0,
+                    "settledNetUsdc": 2.1,
+                    "markout60sMeanCents": 1.0,
+                    "markout300sMeanCents": None,
+                    "feesUsdc": 0.1,
+                    "makerRebateUsdc": 0.2,
+                    "eventNets": [{"eventSlug": "nba-a-b-2026-12-20", "net": 2.1, "settledMarkets": 1, "markets": 1, "fills": 1}],
+                    "markets": [{
+                        "conditionId": "0x" + "1" * 64,
+                        "eventSlug": "nba-a-b-2026-12-20",
+                        "slug": "nba-a-b-2026-12-20",
+                        "sport": "nba",
+                        "marketType": "moneyline",
+                        "negRisk": False,
+                        "volumeUsd": 5000.0,
+                        "liquidityUsd": 400.0,
+                        "settled": True,
+                        "winnerTokenId": "101",
+                        "fills": 1,
+                        "costUsdc": 2.9,
+                        "valueUsdc": 5.0,
+                        "netUsdc": 2.1,
+                        "feesUsdc": 0.1,
+                        "makerRebateUsdc": 0.2,
+                        "held": [{"tokenId": "101", "outcome": "A", "shares": 5.0, "costUsdc": 2.9}],
+                        "markout60sMeanCents": 1.0,
+                        "markout300sMeanCents": None,
+                    }],
+                    "fills": [{
+                        "t": 1766200000000,
+                        "conditionId": "0x" + "1" * 64,
+                        "tokenId": "101",
+                        "price": 0.56,
+                        "shares": 5.0,
+                        "markout60sCents": 1.0,
+                        "markout300sCents": None,
+                    }],
+                }]
+            })
+            rc_det, st_det, sum_det, _ = run_catalog(tmp, "77777777-8888-4888-8888-888888888889", write_custom_json_body=detail_body)
+            self.assertEqual(rc_det, 0, msg=st_det)
+            assert sum_det is not None
+            run_dir_det = tmp / "backtest" / "runs" / "77777777-8888-4888-8888-888888888889"
+            det_gz = run_dir_det / "catalog-detail.json.gz"
+            fills_gz = run_dir_det / "catalog-fills.json.gz"
+            self.assertTrue(det_gz.is_file())
+            self.assertTrue(fills_gz.is_file())
+            self.assertEqual(det_gz.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(fills_gz.stat().st_mode & 0o777, 0o600)
+            det_obj = json.loads(gzip.decompress(det_gz.read_bytes()).decode("utf-8"))
+            self.assertEqual(det_obj["schemaVersion"], 1)
+            self.assertEqual(det_obj["arms"][0]["markets"][0]["sport"], "nba")
+            self.assertEqual(det_obj["arms"][0]["markets"][0]["costUsdc"], 2.9)
+            fills_obj = json.loads(gzip.decompress(fills_gz.read_bytes()).decode("utf-8"))
+            self.assertEqual(fills_obj["schemaVersion"], 1)
+            self.assertEqual(len(fills_obj["arms"][0]["fills"]), 1)
+            # Scalar summary.json stays compact (never embeds markets/fills arrays).
+            self.assertNotIn("markets", sum_det["catalogArms"][0])
+            self.assertNotIn("fills", sum_det["catalogArms"][0])
+
+            # >20 arms fails closed (never silently slices [:20]).
+            too_many_arms = json.dumps({"arms": [{
+                "spec": f"A{i}", "hash": "d" * 64, "fillsCount": 0, "marketsWithFills": 0,
+                "settledMarkets": 0, "totalMarkets": 0, "unsettledMarkets": 0,
+            } for i in range(21)]})
+            rc_21, st_21, sum_21, _ = run_catalog(tmp, "77777777-8888-4888-8888-888888888890", write_custom_json_body=too_many_arms)
+            self.assertEqual(rc_21, 0, msg=st_21)
+            assert sum_21 is not None
+            self.assertIsNone(sum_21["catalogArms"])
 
             # 5b. Optional mechanism telemetry survives projection and rolls up high-cardinality one_sided_book/crossed_book tokenIds.
             base_arm = {

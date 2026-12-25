@@ -43,6 +43,7 @@ import {
 import {
 	pairedDifference,
 	pairingLine,
+	pairingStats,
 } from "../../../../scripts/quant/planner-replay-lib";
 import {
 	RN1_V2_AT_BB_REFERENCE_CONFIG,
@@ -2567,5 +2568,151 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 			{ startingBalanceUsdc: 1_000, meta: fullMeta },
 		);
 		expect(partialMerged.health.readErrors).toBe(9);
+	});
+
+	it("keeps fill cost, pair cost, and settled PnL strictly ex-rebate (quant-proof-checklist #5)", async () => {
+		const client = new FakeCatalogClient({
+			fillPriceByAcct: { "arm-0": 0.44 },
+			onAdvance: (t, self) => {
+				if (t === BASE_MS + 5_000) {
+					const orders = self.placed.filter((p) => p.account_id === "arm-0");
+					const orderA = orders.find((p) => p.token_id === TOK_A);
+					const orderB = orders.find((p) => p.token_id === TOK_B);
+					const open = self as unknown as {
+						openByAcct: Map<string, PaperOrderReceipt[]>;
+						histByAcct: Map<string, PaperHistoryRow[]>;
+					};
+					const openList = open.openByAcct.get("arm-0") ?? [];
+					const recA = orderA
+						? openList.find((o) => o.attributes.tokenId === TOK_A)
+						: undefined;
+					const recB = orderB
+						? openList.find((o) => o.attributes.tokenId === TOK_B)
+						: undefined;
+					if (recA) self.fillOrder("arm-0", recA.order_id, 5);
+					if (recB) self.fillOrder("arm-0", recB.order_id, 5);
+					const hist = open.histByAcct.get("arm-0") ?? [];
+					for (const row of hist) {
+						if (row.token_id === TOK_A) {
+							Object.assign(row, { fees_usdc: 0.12, maker_rebate_usdc: 0.45 });
+						} else if (row.token_id === TOK_B) {
+							Object.assign(row, { fees_usdc: 0.08, maker_rebate_usdc: 0.35 });
+						}
+					}
+				}
+			},
+		});
+		const meta: CatalogReplayMeta = mkMeta({
+			winnerTokenId: TOK_A,
+			sport: "nba",
+			marketType: "moneyline",
+			negRisk: true,
+			volumeUsd: 55_000,
+			liquidityUsd: 3_200,
+		});
+		const twoSidedPlanner = {
+			gameStateKey: marketMakerGameStateKey,
+			plan(
+				input: MarketMakerInput,
+				config: MarketMakerConfig,
+			): MarketMakerPlan {
+				const intents =
+					input.ownOrders.length > 0
+						? []
+						: [
+								{
+									tokenId: TOK_A,
+									outcome: "Bears",
+									level: 0,
+									limitPrice: 0.45,
+									shares: config.sizeShares,
+									sizeUsdc: config.sizeShares * 0.45,
+								},
+								{
+									tokenId: TOK_B,
+									outcome: "Bills",
+									level: 0,
+									limitPrice: 0.45,
+									shares: config.sizeShares,
+									sizeUsdc: config.sizeShares * 0.45,
+								},
+							];
+				return {
+					status: "ready",
+					reason: "quoted",
+					detail: null,
+					quotes: intents,
+					intents,
+					cancels: [],
+					takes: [],
+					diagnostics: { fairA: 0.5 },
+				} as unknown as MarketMakerPlan;
+			},
+		};
+		const report = await runCatalogReplay(
+			client,
+			meta,
+			[{ spec: "R", config: CFG, hash: "h-exrebate" }],
+			twoSidedPlanner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000, 300_000],
+			},
+		);
+
+		const arm = report.arms[0];
+		expect(arm).toBeDefined();
+		const m = arm?.result.markets[0];
+		expect(m).toBeDefined();
+		const rawCostA = 5 * 0.44 + 0.12;
+		const rawCostB = 5 * 0.44 + 0.08;
+		const expectedTotalCost = rawCostA + rawCostB;
+		const expectedValue = 5 * 1.0 + 5 * 0.0;
+		const expectedNet = expectedValue - expectedTotalCost;
+
+		// Rebates (0.80 total) must NOT reduce costUsdc, held[].costUsdc, pair cost, or increase netUsdc.
+		expect(m?.costUsdc).toBeCloseTo(expectedTotalCost, 9);
+		expect(m?.valueUsdc).toBeCloseTo(expectedValue, 9);
+		expect(m?.netUsdc).toBeCloseTo(expectedNet, 9);
+		expect(m?.feesUsdc).toBeCloseTo(0.2, 9);
+		expect(m?.makerRebateUsdc).toBeCloseTo(0.8, 9);
+		expect(arm?.feesUsdc).toBeCloseTo(0.2, 9);
+		expect(arm?.makerRebateUsdc).toBeCloseTo(0.8, 9);
+		expect(arm?.eventNets[0]?.net).toBeCloseTo(expectedNet, 9);
+		expect(m?.eventSlug).toBe("nfl-chi-buf-2026-12-20");
+		expect(m?.sport).toBe("nba");
+		expect(m?.marketType).toBe("moneyline");
+		expect(m?.negRisk).toBe(true);
+		expect(m?.volumeUsd).toBe(55_000);
+		expect(m?.liquidityUsd).toBe(3_200);
+		expect(m?.winnerTokenId).toBe(TOK_A);
+		const heldA = m?.held.find((h) => h.tokenId === TOK_A);
+		const heldB = m?.held.find((h) => h.tokenId === TOK_B);
+		expect(heldA?.costUsdc).toBeCloseTo(rawCostA, 9);
+		expect(heldB?.costUsdc).toBeCloseTo(rawCostB, 9);
+
+		const pairStats = pairingStats(arm?.result.markets ?? []);
+		expect(pairStats.medianPairCost).toBeCloseTo(
+			rawCostA / 5 + rawCostB / 5,
+			9,
+		);
+
+		const payload = buildCatalogReplayJson(report, {
+			queueMode: "queue_position",
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+			plannerDigest: "d-test",
+		});
+		expect(payload.arms[0]?.settledNetUsdc).toBeCloseTo(expectedNet, 9);
+		expect(payload.arms[0]?.fills).toHaveLength(
+			payload.arms[0]?.fillsCount ?? -1,
+		);
+		expect(payload.arms[0]?.markets[0]).toMatchObject({
+			sport: "nba",
+			marketType: "moneyline",
+			negRisk: true,
+			winnerTokenId: TOK_A,
+		});
 	});
 });

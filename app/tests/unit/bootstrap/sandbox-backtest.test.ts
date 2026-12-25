@@ -10,6 +10,7 @@
  * @internal
  */
 
+import { gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@/shared/config", () => ({
@@ -18,6 +19,7 @@ vi.mock("@/shared/config", () => ({
 
 import { createSandboxBacktestCapability } from "@/bootstrap/capabilities/sandbox-backtest";
 import {
+	BACKTEST_DETAIL_SENTINEL,
 	BACKTEST_LAUNCH_SENTINEL,
 	BACKTEST_LIST_SENTINEL,
 	BACKTEST_STATUS_SENTINEL,
@@ -738,6 +740,262 @@ describe("createSandboxBacktestCapability", () => {
 				expect(r?.verdict).toBe("unavailable");
 				expect(r?.refusalReasons).toContain(expectedReason);
 			}
+		}
+	});
+
+	it("hydrates multi-chunk gzipped markets/eventNets and opt-in fills while failing soft on bad artifacts", async () => {
+		const armSpec = "RN1_V2";
+		const armHash = "a".repeat(64);
+		// Build >15 KiB compressed payload to prove multi-chunk reassembly under 32 KiB execd cap.
+		const manyMarkets = Array.from({ length: 400 }, (_, idx) => ({
+			conditionId: `0x${((idx + 1) * 0x9e3779b1).toString(16).padStart(16, "0")}${idx.toString(16).padStart(48, "0")}`,
+			eventSlug: `nba-team-a-team-b-${idx}-2026-12-20-${((idx + 1) * 2654435761).toString(16)}`,
+			slug: `nba-team-a-team-b-${idx}-spread-${((idx + 1) * 97812345).toString(36)}`,
+			sport: "nba",
+			marketType: "moneyline",
+			negRisk: idx % 2 === 0,
+			volumeUsd: 1000 + idx * 17.25,
+			liquidityUsd: 250 + idx * 3.5,
+			settled: true,
+			winnerTokenId: `${1000 + idx}`,
+			fills: 1,
+			costUsdc: 2.5 + idx * 0.001,
+			valueUsdc: 5,
+			netUsdc: 2.5 - idx * 0.001,
+			feesUsdc: 0.05,
+			makerRebateUsdc: 0.1,
+			held: [
+				{
+					tokenId: `${1000 + idx}`,
+					outcome: "Yes",
+					shares: 5,
+					costUsdc: 2.5 + idx * 0.001,
+				},
+			],
+			markout60sMeanCents: 1.1,
+			markout300sMeanCents: null,
+		}));
+		const detailGz = gzipSync(
+			JSON.stringify({
+				schemaVersion: 1,
+				arms: [
+					{
+						spec: armSpec,
+						hash: armHash,
+						eventNets: [
+							{
+								eventSlug: "nba-team-a-team-b-0-2026-12-20-0",
+								net: 2.5,
+								settledMarkets: 1,
+								markets: 1,
+								fills: 1,
+							},
+						],
+						markets: manyMarkets,
+					},
+				],
+			}),
+		);
+		expect(detailGz.length).toBeGreaterThan(15_000);
+
+		const fillsGz = gzipSync(
+			JSON.stringify({
+				schemaVersion: 1,
+				arms: [
+					{
+						spec: armSpec,
+						hash: armHash,
+						fills: [
+							{
+								t: 1_766_200_000_000,
+								conditionId: `0x${"0".repeat(64)}`,
+								tokenId: "1000",
+								price: 0.5,
+								shares: 5,
+								markout60sCents: 1.1,
+								markout300sCents: null,
+							},
+						],
+					},
+				],
+			}),
+		);
+
+		const baseSummary = {
+			runId: RUN_ID,
+			status: "done" as const,
+			commitSha: null,
+			envPrefix: "preview/",
+			bootId: "",
+			sinceHours: 24,
+			config: armSpec,
+			versus: "",
+			heapMb: 2048,
+			waveMb: 768,
+			replayEngine: "catalog" as const,
+			catalogHealth: null,
+			sidecarPeakKb: 1000,
+			catalogArms: [
+				{
+					spec: armSpec,
+					hash: armHash,
+					fillsCount: 1,
+					marketsWithFills: 1,
+					settledMarkets: 180,
+					totalMarkets: 180,
+					settledNetUsdc: 400,
+					unsettledMarkets: 0,
+					markout60sMeanCents: 1.1,
+					markout300sMeanCents: null,
+					feesUsdc: 9,
+					makerRebateUsdc: 18,
+				},
+			],
+			waves: 1,
+			maxWaveBytes: 0,
+			convertPeakKb: null,
+			replayPeakKb: 1000,
+			parityPeakKb: null,
+			parityExit: 0,
+			parity: null,
+			tapeBytes: 10,
+			tapeObjects: 1,
+			roots: [],
+			plannerSummary: [],
+			durationSeconds: 10,
+			startedAt: "2026-12-24T00:00:00Z",
+			finishedAt: "2026-12-24T00:00:10Z",
+		};
+
+		const makeChunkHandler = (
+			dBuf: Buffer,
+			fBuf: Buffer,
+			corruptDetail = false,
+		) =>
+			vi.fn(async (_url: unknown, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as {
+					envs: Record<string, string>;
+				};
+				if (body.envs.BT_DETAIL_KIND) {
+					const src = body.envs.BT_DETAIL_KIND === "fills" ? fBuf : dBuf;
+					const off = Number(body.envs.BT_OFFSET);
+					const len = Number(body.envs.BT_LENGTH);
+					const slice = src.subarray(off, off + len);
+					const b64 =
+						corruptDetail && body.envs.BT_DETAIL_KIND === "markets"
+							? "!!!invalid!!!"
+							: slice.toString("base64");
+					const line = `${BACKTEST_DETAIL_SENTINEL}${JSON.stringify({
+						outcome: "ok",
+						totalBytes: src.length,
+						offset: off,
+						b64,
+					})}`;
+					expect(line.length).toBeLessThan(32_768);
+					return sseResponse(line);
+				}
+				return sseResponse(
+					`${BACKTEST_STATUS_SENTINEL}${JSON.stringify({
+						outcome: "found",
+						alive: false,
+						status: { runId: RUN_ID, status: "done", phase: "done" },
+						summary: baseSummary,
+						manifest: null,
+						detailBytes: dBuf.length,
+						fillsBytes: fBuf.length,
+						logTail: "",
+					})}`,
+				);
+			});
+
+		// 1. Default includes markets + eventNets across multiple chunks, omits fills.
+		const fetchDefault = makeChunkHandler(detailGz, fillsGz);
+		const capDefault = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchDefault as unknown as typeof fetch,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+		});
+		if (!capDefault) throw new Error("expected capability");
+		const resDefault = await capDefault.getRunStatus(RUN_ID);
+		expect(resDefault.ok).toBe(true);
+		if (resDefault.ok) {
+			expect(resDefault.data.summary?.catalogDetailStatus).toBe("included");
+			expect(resDefault.data.summary?.catalogFillsStatus).toBe("omitted");
+			expect(resDefault.data.summary?.catalogArms?.[0]?.markets).toHaveLength(
+				400,
+			);
+			expect(resDefault.data.summary?.catalogArms?.[0]?.eventNets).toHaveLength(
+				1,
+			);
+			expect(resDefault.data.summary?.catalogArms?.[0]?.fills).toBeUndefined();
+		}
+		expect(fetchDefault.mock.calls.length).toBeGreaterThanOrEqual(3);
+
+		// 2. includeMarkets=false, includeFills=false makes exactly 1 execd call.
+		const fetchSummary = makeChunkHandler(detailGz, fillsGz);
+		const capSummary = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchSummary as unknown as typeof fetch,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+		});
+		if (!capSummary) throw new Error("expected capability");
+		const resSummary = await capSummary.getRunStatus(RUN_ID, {
+			includeMarkets: false,
+			includeFills: false,
+		});
+		expect(fetchSummary).toHaveBeenCalledTimes(1);
+		expect(resSummary.ok).toBe(true);
+		if (resSummary.ok) {
+			expect(resSummary.data.summary?.catalogDetailStatus).toBe("omitted");
+			expect(resSummary.data.summary?.catalogFillsStatus).toBe("omitted");
+			expect(
+				resSummary.data.summary?.catalogArms?.[0]?.markets,
+			).toBeUndefined();
+		}
+
+		// 3. includeMarkets=true, includeFills=true with corrupt detail fails soft on detail while still loading fills.
+		const warn = vi.fn();
+		const fetchPartial = makeChunkHandler(detailGz, fillsGz, true);
+		const capPartial = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchPartial as unknown as typeof fetch,
+			logger: { info: vi.fn(), warn } as never,
+		});
+		if (!capPartial) throw new Error("expected capability");
+		const resPartial = await capPartial.getRunStatus(RUN_ID, {
+			includeMarkets: true,
+			includeFills: true,
+		});
+		expect(resPartial.ok).toBe(true);
+		if (resPartial.ok) {
+			expect(resPartial.data.summary?.catalogDetailStatus).toBe("unavailable");
+			expect(resPartial.data.summary?.catalogFillsStatus).toBe("included");
+			expect(resPartial.data.summary?.catalogArms?.[0]?.fills).toHaveLength(1);
+		}
+		expect(warn).toHaveBeenCalled();
+
+		// 4. Oversized compressed payload skips chunk calls and fails soft.
+		const fetchOversize = vi.fn(async () =>
+			sseResponse(
+				`${BACKTEST_STATUS_SENTINEL}${JSON.stringify({
+					outcome: "found",
+					alive: false,
+					status: { runId: RUN_ID, status: "done", phase: "done" },
+					summary: baseSummary,
+					manifest: null,
+					detailBytes: 500 * 1024,
+					fillsBytes: 0,
+					logTail: "",
+				})}`,
+			),
+		);
+		const capOversize = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchOversize as unknown as typeof fetch,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+		});
+		if (!capOversize) throw new Error("expected capability");
+		const resOversize = await capOversize.getRunStatus(RUN_ID);
+		expect(fetchOversize).toHaveBeenCalledTimes(1);
+		expect(resOversize.ok).toBe(true);
+		if (resOversize.ok) {
+			expect(resOversize.data.summary?.catalogDetailStatus).toBe("unavailable");
 		}
 	});
 });

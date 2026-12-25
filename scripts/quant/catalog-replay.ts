@@ -196,6 +196,16 @@ export function parseArgs(argv: readonly string[]): Args {
 	return a;
 }
 
+export interface CatalogReplayJsonFill {
+	readonly t: number;
+	readonly conditionId: string;
+	readonly tokenId: string;
+	readonly price: number;
+	readonly shares: number;
+	readonly markout60sCents: number | null;
+	readonly markout300sCents: number | null;
+}
+
 export interface CatalogReplayJsonArm {
 	readonly spec: string;
 	readonly hash: string;
@@ -218,6 +228,7 @@ export interface CatalogReplayJsonArm {
 	readonly markout300sMeanCents: number | null;
 	readonly eventNets: readonly Record<string, unknown>[];
 	readonly markets: readonly Record<string, unknown>[];
+	readonly fills: readonly CatalogReplayJsonFill[];
 }
 
 export interface CatalogReplayJsonOutput {
@@ -256,8 +267,13 @@ export function buildCatalogReplayJson(
 		cycleMs: number;
 		startingBalanceUsdc: number;
 		plannerDigest?: string;
+		markoutsMs?: readonly number[];
 	},
 ): CatalogReplayJsonOutput {
+	const markoutsMs =
+		context.markoutsMs ?? DEFAULT_CATALOG_REPLAY_OPTIONS.markoutsMs;
+	const idx60 = markoutsMs.indexOf(60_000);
+	const idx300 = markoutsMs.indexOf(300_000);
 	const raw = {
 		schemaVersion: 1 as const,
 		note: REPLAY_CHOOSES_NEVER_JUDGES,
@@ -269,12 +285,18 @@ export function buildCatalogReplayJson(
 		health: report.health,
 		arms: report.arms.map((arm) => {
 			const r = arm.result;
-			const m60 = r.fills
-				.map((f) => f.markoutCents[0])
-				.filter((x): x is number => x !== null && x !== undefined);
-			const m300 = r.fills
-				.map((f) => f.markoutCents[1])
-				.filter((x): x is number => x !== null && x !== undefined);
+			const m60 =
+				idx60 >= 0
+					? r.fills
+							.map((f) => f.markoutCents[idx60])
+							.filter((x): x is number => x !== null && x !== undefined)
+					: [];
+			const m300 =
+				idx300 >= 0
+					? r.fills
+							.map((f) => f.markoutCents[idx300])
+							.filter((x): x is number => x !== null && x !== undefined)
+					: [];
 			const settled = r.markets.filter((m) => m.settled);
 			const settledPriced = settled.filter((m) => Number.isFinite(m.netUsdc));
 			const settledNet =
@@ -303,6 +325,16 @@ export function buildCatalogReplayJson(
 				markout300sMeanCents: m300.length > 0 ? mean(m300) : null,
 				eventNets: arm.eventNets,
 				markets: r.markets,
+				fills: r.fills.map((f) => ({
+					t: f.t,
+					conditionId: f.conditionId,
+					tokenId: f.tokenId,
+					price: f.price,
+					shares: f.shares,
+					markout60sCents: idx60 >= 0 ? (f.markoutCents[idx60] ?? null) : null,
+					markout300sCents:
+						idx300 >= 0 ? (f.markoutCents[idx300] ?? null) : null,
+				})),
 			};
 		}),
 	};
@@ -325,10 +357,7 @@ export function writeCatalogReplayJsonAtomic(
 		`.${path.basename(abs)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
 	);
 	try {
-		writeFileExclusive(
-			tmp,
-			`${JSON.stringify(sanitizeJsonValue(payload), null, 2)}\n`,
-		);
+		writeFileExclusive(tmp, `${JSON.stringify(sanitizeJsonValue(payload))}\n`);
 		renameSync(tmp, abs);
 	} catch (err) {
 		try {
@@ -453,7 +482,7 @@ function printArm(arm: CatalogArmResult, config: MarketMakerConfig): void {
 		const modeSuffix =
 			arm.finalBalance.balanceMode === "sharded_sum" ? " mode=sharded_sum" : "";
 		console.log(
-			`  balance cash ${arm.finalBalance.cash.toFixed(4)} free ${(arm.finalBalance.free ?? arm.finalBalance.cash).toFixed(4)} locked ${(arm.finalBalance.locked ?? 0).toFixed(4)} fees ${arm.feesUsdc.toFixed(4)} rebates ${arm.makerRebateUsdc.toFixed(4)} USDC${modeSuffix}`,
+			`  balance (raw Nautilus cash, incl. rebates) cash ${arm.finalBalance.cash.toFixed(4)} free ${(arm.finalBalance.free ?? arm.finalBalance.cash).toFixed(4)} locked ${(arm.finalBalance.locked ?? 0).toFixed(4)} fees ${arm.feesUsdc.toFixed(4)} rebates ${arm.makerRebateUsdc.toFixed(4)} USDC${modeSuffix}`,
 		);
 	}
 	const m60 = r.fills

@@ -60,6 +60,10 @@ export interface CatalogReplayMarketMeta {
 	readonly eventSlug: string;
 	readonly marketSlug: string;
 	readonly question: string | null;
+	readonly sport?: string | null;
+	readonly marketType?: string | null;
+	readonly volumeUsd?: number | null;
+	readonly liquidityUsd?: number | null;
 	readonly gameStartTime: string | null;
 	readonly endDateIso: string | null;
 	readonly tickSize: number;
@@ -74,6 +78,20 @@ export interface CatalogReplayMarketMeta {
 	readonly endedAtMs?: number | null;
 	readonly tickChanges?: readonly CatalogReplayTickChange[];
 	readonly bytes?: number;
+}
+
+export interface CatalogMarketResult extends MarketResult {
+	readonly eventSlug: string;
+	readonly sport: string | null;
+	readonly marketType: string | null;
+	readonly negRisk: boolean;
+	readonly volumeUsd: number | null;
+	readonly liquidityUsd: number | null;
+	readonly winnerTokenId: string | null;
+	readonly feesUsdc: number;
+	readonly makerRebateUsdc: number;
+	readonly markout60sMeanCents: number | null;
+	readonly markout300sMeanCents: number | null;
 }
 
 export interface CatalogReplayMeta {
@@ -564,7 +582,9 @@ export interface CatalogArmResult {
 	readonly accountId: string;
 	readonly spec: string;
 	readonly hash: string;
-	readonly result: ReplayResult;
+	readonly result: Omit<ReplayResult, "markets"> & {
+		readonly markets: readonly CatalogMarketResult[];
+	};
 	readonly feesUsdc: number;
 	readonly makerRebateUsdc: number;
 	readonly finalBalance: PaperBalanceResponse | null;
@@ -2522,20 +2542,39 @@ export async function runCatalogReplay(
 			}),
 		}));
 
+		const idx60 = options.markoutsMs.indexOf(60_000);
+		const idx300 = options.markoutsMs.indexOf(300_000);
+		const finiteMean = (
+			vals: readonly (number | null | undefined)[],
+		): number | null => {
+			const nums = vals.filter(
+				(x): x is number => x !== null && x !== undefined && Number.isFinite(x),
+			);
+			if (nums.length === 0) return null;
+			return nums.reduce((a, b) => a + b, 0) / nums.length;
+		};
+
 		const unpricedMarkets: string[] = [];
-		const marketResults: MarketResult[] = markets.map((m) => {
+		const marketResults: CatalogMarketResult[] = markets.map((m) => {
 			const winnerKnown =
 				m.winnerTokenId !== null &&
 				(m.winnerTokenId === m.tokens[0].tokenId ||
 					m.winnerTokenId === m.tokens[1].tokenId);
 			let costUsdc = 0;
 			let valueUsdc = 0;
+			let feesUsdc = 0;
+			let makerRebateUsdc = 0;
 			let unpriced = false;
 			const held: MarketResult["held"][number][] = [];
 			for (const tok of m.tokens) {
 				const h = arm.holdings.get(tok.tokenId);
-				if (!h || h.shares <= EPS) continue;
-				const effectiveCost = h.costUsdc + h.feesUsdc - h.rebateUsdc;
+				if (!h) continue;
+				// Accumulate per-market fees/rebates before the EPS share skip so sums reconcile to arm totals.
+				feesUsdc += h.feesUsdc;
+				makerRebateUsdc += h.rebateUsdc;
+				if (h.shares <= EPS) continue;
+				// quant-proof-checklist #5: never net rebates into fill cost, pair cost, or settled PnL.
+				const effectiveCost = h.costUsdc + h.feesUsdc;
 				costUsdc += effectiveCost;
 				held.push({
 					tokenId: tok.tokenId,
@@ -2564,19 +2603,55 @@ export async function runCatalogReplay(
 			if (unpriced) {
 				unpricedMarkets.push(m.conditionId);
 			}
+			const mktFills = filled.filter((f) => f.conditionId === m.conditionId);
+			const markout60sMeanCents =
+				idx60 >= 0
+					? finiteMean(mktFills.map((f) => f.markoutCents[idx60]))
+					: null;
+			const markout300sMeanCents =
+				idx300 >= 0
+					? finiteMean(mktFills.map((f) => f.markoutCents[idx300]))
+					: null;
+			const sportNorm =
+				typeof m.sport === "string" && m.sport.trim() !== ""
+					? m.sport.trim().toLowerCase()
+					: null;
+			const typeNorm =
+				typeof m.marketType === "string" && m.marketType.trim() !== ""
+					? m.marketType.trim().toLowerCase()
+					: null;
+			const vol =
+				typeof m.volumeUsd === "number" && Number.isFinite(m.volumeUsd)
+					? m.volumeUsd
+					: null;
+			const liq =
+				typeof m.liquidityUsd === "number" && Number.isFinite(m.liquidityUsd)
+					? m.liquidityUsd
+					: null;
 			return {
 				conditionId: m.conditionId,
+				eventSlug: m.eventSlug,
 				slug: m.marketSlug || m.conditionId,
-				fills: filled.filter((f) => f.conditionId === m.conditionId).length,
+				sport: sportNorm,
+				marketType: typeNorm,
+				negRisk: Boolean(m.negRisk),
+				volumeUsd: vol,
+				liquidityUsd: liq,
+				fills: mktFills.length,
 				costUsdc,
 				valueUsdc: unpriced ? Number.NaN : valueUsdc,
 				netUsdc: unpriced ? Number.NaN : valueUsdc - costUsdc,
 				settled: winnerKnown,
+				winnerTokenId: winnerKnown ? m.winnerTokenId : null,
+				feesUsdc,
+				makerRebateUsdc,
+				markout60sMeanCents,
+				markout300sMeanCents,
 				held,
 			};
 		});
 
-		const result: ReplayResult = {
+		const result: CatalogArmResult["result"] = {
 			fills: filled,
 			markets: marketResults,
 			cycles,
