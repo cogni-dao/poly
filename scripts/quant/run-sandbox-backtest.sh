@@ -46,8 +46,8 @@ PLANNER_OUT="${RUN_DIR}/planner-replay.txt"
 REPLAY_JSON="${RUN_DIR}/replay-report.json"
 REPLAY_MD="${RUN_DIR}/replay-summary.md"
 
-# Never let child Python/Node processes observe execd or GitHub tokens.
-unset SANDBOX_EXECD_TOKEN GH_TOKEN || true
+# Never let child Python/Node processes observe execd, GitHub, API, or DB tokens.
+unset SANDBOX_EXECD_TOKEN EXECD_ACCESS_TOKEN NODE_AI_OPERATOR_KEY GH_TOKEN GITHUB_TOKEN COGNI_NODE_API_KEY DATABASE_URL || true
 
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 STARTED_EPOCH="$(date +%s)"
@@ -106,6 +106,9 @@ CANDIDATE_OUT=""
 CANDIDATE_DROP_PREFIX=()
 CANDIDATE_DROP_UID=""
 CANDIDATE_DROP_GID=""
+CANDIDATE_ISOLATION_MODE=""
+CANDIDATE_NODE_BIN=""
+CANDIDATE_BUNDLE_DIR=""
 CANDIDATE_WAVE_TIMEOUT_S="${BACKTEST_CANDIDATE_WAVE_TIMEOUT_S:-600}"
 
 exit_if_stopped() {
@@ -323,32 +326,95 @@ stop_catalog_sidecar() {
 scrub_tail() {
   local file="$1"
   [ -f "$file" ] || return 0
-  tail -c 512 "$file" | python3 -I -c '
-import re, sys
-text = sys.stdin.read()
+  python3 -I - "$file" <<'PY' 2>/dev/null || true
+import os, re, sys
+path = sys.argv[1]
+try:
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        if size <= 1024:
+            raw = f.read().decode("utf-8", "replace")
+            head, tail = raw, raw
+        else:
+            head = f.read(512).decode("utf-8", "replace")
+            f.seek(-512, os.SEEK_END)
+            tail = f.read(512).decode("utf-8", "replace")
+except OSError:
+    sys.exit(0)
+err_line = ""
+code_line = ""
+for ln in (head + "\n" + tail).splitlines():
+    s = ln.strip()
+    if not s:
+        continue
+    if not err_line and ("ERR_" in s or "Error" in s or "Exception" in s) and not s.startswith("at "):
+        err_line = s
+    if not code_line and s.startswith("code:") and "ERR_" in s:
+        code_line = s
+if err_line and code_line and code_line not in err_line:
+    text = f"{err_line[:180]} ({code_line[:60]})"
+elif err_line and err_line not in tail:
+    text = f"{err_line[:200]} | {tail[-120:]}"
+else:
+    text = tail
 for pat in (
     r"\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{30,})\b",
     r"\bAKIA[0-9A-Z]{16}\b",
-    r"(?i)(?:POLY_TAPE_S3_(?:READ|WRITE)_(?:KEY_ID|SECRET)|SANDBOX_EXECD_TOKEN|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID)\s*[:=]\s*\S+",
+    r"(?i)(?:POLY_TAPE_S3_(?:READ|WRITE)_(?:KEY_ID|SECRET)|SANDBOX_EXECD_TOKEN|EXECD_ACCESS_TOKEN|NODE_AI_OPERATOR_KEY|GH_TOKEN|GITHUB_TOKEN|COGNI_NODE_API_KEY|DATABASE_URL|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN)[\"']?\s*[:=]\s*\S+",
     r"(?i)Bearer\s+[A-Za-z0-9._-]{16,}",
 ):
     text = re.sub(pat, "[REDACTED]", text)
 sys.stdout.write(" ".join(text.split())[:300])
-' 2>/dev/null || true
+PY
+}
+
+# Safely restore owner rwx on non-symlink dirs/files before rm -rf so a same-UID
+# candidate doing `chmod 000` inside $CANDIDATE_OUT cannot wedge cleanup() or stale_work.
+safe_rm_tree() {
+  local target="$1"
+  [ -e "$target" ] || [ -L "$target" ] || return 0
+  python3 -I - "$target" <<'PY' 2>/dev/null || true
+import os, stat, sys
+def unlock(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISDIR(st.st_mode):
+        try:
+            os.chmod(path, stat.S_IMODE(st.st_mode) | 0o700)
+        except OSError:
+            return
+        try:
+            with os.scandir(path) as it:
+                for entry in it:
+                    unlock(entry.path)
+        except OSError:
+            pass
+    elif stat.S_ISREG(st.st_mode):
+        try:
+            os.chmod(path, stat.S_IMODE(st.st_mode) | 0o600)
+        except OSError:
+            pass
+unlock(sys.argv[1])
+PY
+  rm -rf -- "$target"
 }
 
 cleanup() {
   local rc=$?
   IN_CLEANUP=1
-  stop_catalog_sidecar
-  reap_candidate_uid
-  rm -f "${RUN_DIR}/candidate-drop.uid"
-  rm -rf "$WORK_DIR"
+  stop_catalog_sidecar || true
+  reap_candidate_uid || true
+  rm -f "${RUN_DIR}/candidate-drop.uid" || true
+  safe_rm_tree "$WORK_DIR" || true
   if [ "$OWNS_LOCK" -eq 1 ] && [ -d "$LOCK_DIR" ]; then
     local lock_run
     lock_run="$(cat "$LOCK_DIR/runId" 2>/dev/null || true)"
     if [ "$lock_run" = "$RUN_ID" ]; then
-      rm -rf "$LOCK_DIR"
+      rm -rf "$LOCK_DIR" || true
     fi
   fi
   if [ -f "$STATUS_FILE" ] && [ "$(jq -r '.status // empty' "$STATUS_FILE" 2>/dev/null || true)" = "stopped" ]; then
@@ -508,7 +574,7 @@ if [ -d "${BACKTEST_ROOT}/runs" ]; then
     if [ "$stale_run" = "$RUN_ID" ] || [ "$stale_work" = "$WORK_DIR" ]; then
       continue
     fi
-    rm -rf -- "$stale_work"
+    safe_rm_tree "$stale_work" || true
   done
 fi
 
@@ -522,7 +588,7 @@ if [ -d "${BACKTEST_ROOT}/runs" ]; then
     for old in "${old_runs[@]}"; do
       [ -n "$old" ] || continue
       [ "$old" = "$RUN_ID" ] && continue
-      rm -rf "${BACKTEST_ROOT}/runs/${old}"
+      safe_rm_tree "${BACKTEST_ROOT}/runs/${old}" || true
     done
   fi
 fi
@@ -839,8 +905,62 @@ NODE_BIN_DIR="$(dirname "$(command -v node 2>/dev/null || echo /usr/local/bin/no
 SAFE_REPLAY_PATH="${NODE_BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export NODE_OPTIONS="--max-old-space-size=${HEAP_MB}"
 
-# Never allow candidate/child processes to see write or AWS credentials either.
-unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN POLY_TAPE_S3_WRITE_KEY_ID POLY_TAPE_S3_WRITE_SECRET || true
+# Never allow candidate/child processes to see write, AWS, API, or DB credentials either.
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN POLY_TAPE_S3_WRITE_KEY_ID POLY_TAPE_S3_WRITE_SECRET EXECD_ACCESS_TOKEN NODE_AI_OPERATOR_KEY GITHUB_TOKEN COGNI_NODE_API_KEY DATABASE_URL || true
+
+realpath_py() {
+  "$PY_BIN" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+verify_clean_permission_dirs() {
+  local v_err="${WORK_DIR}/verify-clean-dirs.err"
+  local vrc=0
+  env -i PATH="$SAFE_REPLAY_PATH" "$PY_BIN" -I "$SCRIPT_DIR/sandbox_patch_guard.py" verify-clean-dirs "$@" > /dev/null 2> "$v_err" || vrc=$?
+  if [ "$vrc" -ne 0 ]; then
+    local vcode vmsg
+    vcode="$(jq -r '.errorCode // empty' "$v_err" 2>/dev/null || true)"
+    [ -n "$vcode" ] || vcode="unsupported_candidate"
+    vmsg="$(jq -r '.message // empty' "$v_err" 2>/dev/null || true)"
+    [ -n "$vmsg" ] || vmsg="node --permission directory failed symlink/type verification"
+    fail_with "$vcode" "$vmsg" 1
+  fi
+}
+
+bundle_candidate_entry() {
+  local entry_rel="$1" out_mjs="$2"
+  local b_json="${WORK_DIR}/bundle.json"
+  local b_err="${WORK_DIR}/bundle.err"
+  local brc=0
+  env -i PATH="$SAFE_REPLAY_PATH" "$CANDIDATE_NODE_BIN" "$SCRIPT_DIR/sandbox_bundle_candidate.mjs" \
+    --repo "$CANDIDATE_REPO" \
+    --node-cache "$NODE_CACHE" \
+    --entry "$entry_rel" \
+    --out "$out_mjs" > "$b_json" 2> "$b_err" || brc=$?
+  if [ "$brc" -ne 0 ]; then
+    local bcode bmsg
+    bcode="$(jq -r '.errorCode // empty' "$b_err" 2>/dev/null || true)"
+    if [ -z "$bcode" ]; then
+      case "$brc" in
+        10) bcode="patch_outside_allowlist" ;;
+        12) bcode="unsupported_candidate" ;;
+        *) bcode="patch_apply_failed" ;;
+      esac
+    fi
+    bmsg="$(jq -r '.message // empty' "$b_err" 2>/dev/null || true)"
+    [ -n "$bmsg" ] || bmsg="$(scrub_tail "$b_err")"
+    [ -n "$bmsg" ] || bmsg="candidate bundle failed (rc=${brc})"
+    fail_with "$bcode" "$bmsg" 1
+  fi
+}
+
+copy_clean_input_file() {
+  local src="$1" dst="$2"
+  if [ -L "$src" ] || [ ! -f "$src" ]; then
+    fail_with "unsupported_candidate" "candidate input file must be a regular non-symlink file: $src" 1
+  fi
+  cp "$src" "$dst"
+  chmod 0444 "$dst"
+}
 
 REPLAY_REPO_DIR="$REPO_DIR"
 prepare_candidate_isolation() {
@@ -890,7 +1010,7 @@ prepare_candidate_isolation() {
 
   ISOLATION_JSON="${WORK_DIR}/patch-isolation.json"
   ISOLATION_ERR="${WORK_DIR}/patch-isolation.err"
-  if ! "$PY_BIN" -I "$SCRIPT_DIR/sandbox_patch_guard.py" check-isolation --exclude-dir "$CACHE_DIR" > "$ISOLATION_JSON" 2> "$ISOLATION_ERR"; then
+  if ! env -i PATH="$SAFE_REPLAY_PATH" "$PY_BIN" -I "$SCRIPT_DIR/sandbox_patch_guard.py" check-isolation --exclude-dir "$CACHE_DIR" --allow-node-permission > "$ISOLATION_JSON" 2> "$ISOLATION_ERR"; then
     local icode imsg
     icode="$(jq -r '.errorCode // empty' "$ISOLATION_ERR" 2>/dev/null || true)"
     [ -n "$icode" ] || icode="unsupported_candidate"
@@ -898,10 +1018,28 @@ prepare_candidate_isolation() {
     [ -n "$imsg" ] || imsg="candidate secret isolation could not be verified"
     fail_with "$icode" "$imsg" 1
   fi
+  CANDIDATE_ISOLATION_MODE="$(jq -r '.mode // ""' "$ISOLATION_JSON")"
+  case "$CANDIDATE_ISOLATION_MODE" in
+    drop_uid|non_root|node_permission) ;;
+    *) fail_with "unsupported_candidate" "unexpected candidate isolation mode: ${CANDIDATE_ISOLATION_MODE:-empty}" 1 ;;
+  esac
+  CANDIDATE_NODE_BIN="$(jq -r '.nodeBin // ""' "$ISOLATION_JSON")"
+  if [ "$CANDIDATE_ISOLATION_MODE" = "node_permission" ]; then
+    if [ -z "$CANDIDATE_NODE_BIN" ] || [[ "$CANDIDATE_NODE_BIN" != /* ]] || [ ! -x "$CANDIDATE_NODE_BIN" ]; then
+      fail_with "unsupported_candidate" "node_permission mode requires an absolute executable nodeBin" 1
+    fi
+    CANDIDATE_BUNDLE_DIR="${WORK_DIR}/candidate-bundle"
+    rm -rf "$CANDIDATE_BUNDLE_DIR"
+    mkdir -p "$CANDIDATE_BUNDLE_DIR"
+    chmod 0700 "$CANDIDATE_BUNDLE_DIR" "$CANDIDATE_OUT"
+  fi
+  echo "[backtest] candidate isolation mode=${CANDIDATE_ISOLATION_MODE}"
   mapfile -t CANDIDATE_DROP_PREFIX < <(jq -r '.dropPrefix[]' "$ISOLATION_JSON")
   CANDIDATE_DROP_UID="$(jq -r '.dropUid // ""' "$ISOLATION_JSON")"
   CANDIDATE_DROP_GID="$(jq -r '.dropGid // ""' "$ISOLATION_JSON")"
-  ln -sfn "${NODE_CACHE}/node_modules" "${CANDIDATE_REPO}/node_modules"
+  if [ "$CANDIDATE_ISOLATION_MODE" != "node_permission" ]; then
+    ln -sfn "${NODE_CACHE}/node_modules" "${CANDIDATE_REPO}/node_modules"
+  fi
   if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
     # Traverse-only ancestors + explicit private modes keep run files, pinned repo, and caches unreadable by candidate UID.
     chmod 0711 "$BACKTEST_ROOT" "${BACKTEST_ROOT}/runs" "$RUN_DIR" "$WORK_DIR" "$CACHE_DIR"
@@ -945,7 +1083,7 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
     meta_cmd+=(--conditions-file "$CONDITIONS_FILE")
   fi
   if ! (
-    unset POLY_TAPE_S3_READ_KEY_ID POLY_TAPE_S3_READ_SECRET POLY_TAPE_S3_WRITE_KEY_ID POLY_TAPE_S3_WRITE_SECRET AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN SANDBOX_EXECD_TOKEN GH_TOKEN || true
+    unset POLY_TAPE_S3_READ_KEY_ID POLY_TAPE_S3_READ_SECRET POLY_TAPE_S3_WRITE_KEY_ID POLY_TAPE_S3_WRITE_SECRET AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN SANDBOX_EXECD_TOKEN EXECD_ACCESS_TOKEN NODE_AI_OPERATOR_KEY GH_TOKEN GITHUB_TOKEN COGNI_NODE_API_KEY DATABASE_URL || true
     "${meta_cmd[@]}"
   ) 2> "$CATALOG_META_ERR"; then
     meta_tail="$(scrub_tail "$CATALOG_META_ERR")"
@@ -1180,13 +1318,45 @@ except Exception:
   : > "$PLANNER_OUT"
   rss_file="${WORK_DIR}/replay-rss-catalog.txt"
   REPLAY_RSS_FILES+=("$rss_file")
-  if [ "$CANDIDATE_ACTIVE" -eq 1 ] && [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
+  if [ "$CANDIDATE_ACTIVE" -eq 1 ] && { [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ] || [ "$CANDIDATE_ISOLATION_MODE" = "node_permission" ]; }; then
     CATALOG_JSON_OUT="${CANDIDATE_OUT}/catalog-report.json"
   else
     CATALOG_JSON_OUT="${WORK_DIR}/catalog-report.json"
   fi
   rm -f -- "$CATALOG_JSON_OUT"
-  if [ "$SHARD_COUNT" -eq 1 ]; then
+  if [ "$CANDIDATE_ACTIVE" -eq 1 ] && [ "$CANDIDATE_ISOLATION_MODE" = "node_permission" ]; then
+    CATALOG_BUNDLE_MJS="${CANDIDATE_BUNDLE_DIR}/catalog-replay.mjs"
+    bundle_candidate_entry "scripts/quant/catalog-replay.ts" "$CATALOG_BUNDLE_MJS"
+    CANDIDATE_INPUTS_DIR="${CANDIDATE_BUNDLE_DIR}/inputs"
+    rm -rf "$CANDIDATE_INPUTS_DIR"
+    mkdir -p "$CANDIDATE_INPUTS_DIR"
+    chmod 0755 "$CANDIDATE_INPUTS_DIR"
+    BUNDLE_META_JSON="${CANDIDATE_INPUTS_DIR}/catalog-meta.json"
+    copy_clean_input_file "$CATALOG_META_JSON" "$BUNDLE_META_JSON"
+    BUNDLE_DIR_REAL="$(realpath_py "$CANDIDATE_BUNDLE_DIR")"
+    OUT_DIR_REAL="$(realpath_py "$CANDIDATE_OUT")"
+    CATALOG_JSON_OUT="${OUT_DIR_REAL}/catalog-report.json"
+    BUNDLE_META_REAL="${BUNDLE_DIR_REAL}/inputs/catalog-meta.json"
+    if [ "$SHARD_COUNT" -eq 1 ]; then
+      catalog_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${BUNDLE_DIR_REAL}" "--allow-fs-read=${OUT_DIR_REAL}" "--allow-fs-write=${OUT_DIR_REAL}" "${BUNDLE_DIR_REAL}/catalog-replay.mjs" --sidecar-url "${CATALOG_URLS[0]}" --meta "$BUNDLE_META_REAL" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
+      if [ -n "$CONDITIONS_FILE" ]; then
+        BUNDLE_COND_JSON="${CANDIDATE_INPUTS_DIR}/conditions.json"
+        copy_clean_input_file "$CONDITIONS_FILE" "$BUNDLE_COND_JSON"
+        catalog_cmd+=(--conditions-file "${BUNDLE_DIR_REAL}/inputs/conditions.json")
+      fi
+    else
+      URLS_CSV="$(IFS=,; echo "${CATALOG_URLS[*]}")"
+      BUNDLE_COND_FILES=()
+      for ((ci=0; ci<${#CATALOG_COND_FILES[@]}; ci++)); do
+        c_dst="${CANDIDATE_INPUTS_DIR}/shard-conditions-${ci}.json"
+        copy_clean_input_file "${CATALOG_COND_FILES[$ci]}" "$c_dst"
+        BUNDLE_COND_FILES+=("${BUNDLE_DIR_REAL}/inputs/shard-conditions-${ci}.json")
+      done
+      CONDS_CSV="$(IFS=,; echo "${BUNDLE_COND_FILES[*]}")"
+      catalog_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${BUNDLE_DIR_REAL}" "--allow-fs-read=${OUT_DIR_REAL}" "--allow-fs-write=${OUT_DIR_REAL}" "${BUNDLE_DIR_REAL}/catalog-replay.mjs" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$BUNDLE_META_REAL" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
+    fi
+    verify_clean_permission_dirs "$BUNDLE_DIR_REAL" "$OUT_DIR_REAL"
+  elif [ "$SHARD_COUNT" -eq 1 ]; then
     catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "${CATALOG_URLS[0]}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
     if [ -n "$CONDITIONS_FILE" ]; then
       catalog_cmd+=(--conditions-file "$CONDITIONS_FILE")
@@ -1299,25 +1469,31 @@ PY
   cat_rc=0
   if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
     CATALOG_OUT="${WORK_DIR}/catalog.out"
-    rm -f "$CATALOG_OUT"
+    CATALOG_ERR="${WORK_DIR}/catalog.err"
+    rm -f "$CATALOG_OUT" "$CATALOG_ERR"
     timeout_prefix=()
     if command -v timeout >/dev/null 2>&1; then
       timeout_prefix=(timeout --signal=TERM --kill-after=10 "$CANDIDATE_WAVE_TIMEOUT_S")
     fi
-    if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
-      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${catalog_cmd[@]}") > "$CATALOG_OUT" &
+    if [ "$CANDIDATE_ISOLATION_MODE" = "node_permission" ]; then
+      (cd "$OUT_DIR_REAL" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$OUT_DIR_REAL" TMPDIR="$OUT_DIR_REAL" "${catalog_cmd[@]}") > "$CATALOG_OUT" 2> "$CATALOG_ERR" &
+      cat_pid=$!
+      wait_with_rss_watchdog "$cat_pid" || cat_rc=$?
+    elif [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
+      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${catalog_cmd[@]}") > "$CATALOG_OUT" 2> "$CATALOG_ERR" &
       cat_pid=$!
       wait_with_rss_watchdog "$cat_pid" || cat_rc=$?
       reap_candidate_uid
     else
-      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${catalog_cmd[@]}") > "$CATALOG_OUT" &
+      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${catalog_cmd[@]}") > "$CATALOG_OUT" 2> "$CATALOG_ERR" &
       cat_pid=$!
       wait_with_rss_watchdog "$cat_pid" || cat_rc=$?
     fi
     SIDECAR_PEAK_KB="$(sample_sidecar_hwm_kb "${CATALOG_SIDECAR_PIDS[@]}")"
     stop_catalog_sidecar
     if [ "$cat_rc" -ne 0 ]; then
-      fail_with "replay_failed" "catalog-replay.ts failed on candidate (rc=${cat_rc})" 1
+      cat_tail="$(scrub_tail "$CATALOG_ERR")"
+      fail_with "replay_failed" "catalog-replay.ts failed on candidate (rc=${cat_rc})${cat_tail:+: $cat_tail}" 1
     fi
     cat "$CATALOG_OUT" > "$PLANNER_OUT"
   else
@@ -1796,8 +1972,18 @@ else
 
   CAPTURES_DIR="${WORK_DIR}/captures"
   RUNS_JSON="${WORK_DIR}/runs.json"
+  LEGACY_BUNDLE_DIR_REAL=""
+  LEGACY_OUT_DIR_REAL=""
   if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
-    RUNS_JSON="${CANDIDATE_OUT}/runs.json"
+    if [ "$CANDIDATE_ISOLATION_MODE" = "node_permission" ]; then
+      LEGACY_BUNDLE_MJS="${CANDIDATE_BUNDLE_DIR}/planner-replay.mjs"
+      bundle_candidate_entry "scripts/quant/planner-replay.ts" "$LEGACY_BUNDLE_MJS"
+      LEGACY_BUNDLE_DIR_REAL="$(realpath_py "$CANDIDATE_BUNDLE_DIR")"
+      LEGACY_OUT_DIR_REAL="$(realpath_py "$CANDIDATE_OUT")"
+      RUNS_JSON="${LEGACY_OUT_DIR_REAL}/runs.json"
+    else
+      RUNS_JSON="${CANDIDATE_OUT}/runs.json"
+    fi
   fi
   : > "$PLANNER_OUT"
   for ((wi=0; wi<TOTAL_WAVES; wi++)); do
@@ -1821,7 +2007,13 @@ else
 
     rss_file="${WORK_DIR}/replay-rss-${wave_num}.txt"
     REPLAY_RSS_FILES+=("$rss_file")
-    replay_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/planner-replay.ts" --capture "$CAPTURES_DIR" --config "$CONFIG" --versus "$VERSUS" --delete-captures)
+    if [ "$CANDIDATE_ACTIVE" -eq 1 ] && [ "$CANDIDATE_ISOLATION_MODE" = "node_permission" ]; then
+      CAPTURES_DIR_REAL="$(realpath_py "$CAPTURES_DIR")"
+      verify_clean_permission_dirs "$LEGACY_BUNDLE_DIR_REAL" "$LEGACY_OUT_DIR_REAL" "$CAPTURES_DIR_REAL"
+      replay_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${LEGACY_BUNDLE_DIR_REAL}" "--allow-fs-read=${LEGACY_OUT_DIR_REAL}" "--allow-fs-read=${CAPTURES_DIR_REAL}" "--allow-fs-write=${LEGACY_OUT_DIR_REAL}" "--allow-fs-write=${CAPTURES_DIR_REAL}" "${LEGACY_BUNDLE_DIR_REAL}/planner-replay.mjs" --capture "$CAPTURES_DIR_REAL" --config "$CONFIG" --versus "$VERSUS" --delete-captures)
+    else
+      replay_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/planner-replay.ts" --capture "$CAPTURES_DIR" --config "$CONFIG" --versus "$VERSUS" --delete-captures)
+    fi
     if [ "$wave_num" -gt 1 ]; then
       replay_cmd+=(--load-runs "$RUNS_JSON")
     fi
@@ -1831,25 +2023,35 @@ else
     if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
       # Keep wave_out in root-owned $WORK_DIR so candidate code cannot replace it with a symlink/FIFO.
       wave_out="${WORK_DIR}/wave-${wave_num}.out"
-      rm -f "$wave_out"
+      wave_err="${WORK_DIR}/wave-${wave_num}.err"
+      rm -f "$wave_out" "$wave_err"
       timeout_prefix=()
       if command -v timeout >/dev/null 2>&1; then
         timeout_prefix=(timeout --signal=TERM --kill-after=10 "$CANDIDATE_WAVE_TIMEOUT_S")
       fi
-      if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
+      if [ "$CANDIDATE_ISOLATION_MODE" = "node_permission" ]; then
+        wave_rc=0
+        (cd "$LEGACY_OUT_DIR_REAL" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$LEGACY_OUT_DIR_REAL" TMPDIR="$LEGACY_OUT_DIR_REAL" "${replay_cmd[@]}") > "$wave_out" 2> "$wave_err" || wave_rc=$?
+        if [ "$wave_rc" -ne 0 ]; then
+          wave_tail="$(scrub_tail "$wave_err")"
+          fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num} (rc=${wave_rc})${wave_tail:+: $wave_tail}" 1
+        fi
+      elif [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
         chown -R "${CANDIDATE_DROP_UID}:${CANDIDATE_DROP_GID}" "$CAPTURES_DIR"
         chmod 0700 "$CAPTURES_DIR"
         wave_rc=0
-        (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${replay_cmd[@]}") > "$wave_out" || wave_rc=$?
+        (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${replay_cmd[@]}") > "$wave_out" 2> "$wave_err" || wave_rc=$?
         reap_candidate_uid
         if [ "$wave_rc" -ne 0 ]; then
-          fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num} (rc=${wave_rc})" 1
+          wave_tail="$(scrub_tail "$wave_err")"
+          fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num} (rc=${wave_rc})${wave_tail:+: $wave_tail}" 1
         fi
       else
         wave_rc=0
-        (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${replay_cmd[@]}") > "$wave_out" || wave_rc=$?
+        (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${replay_cmd[@]}") > "$wave_out" 2> "$wave_err" || wave_rc=$?
         if [ "$wave_rc" -ne 0 ]; then
-          fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num} (rc=${wave_rc})" 1
+          wave_tail="$(scrub_tail "$wave_err")"
+          fail_with "replay_failed" "planner-replay.ts failed on candidate wave ${wave_num} (rc=${wave_rc})${wave_tail:+: $wave_tail}" 1
         fi
       fi
       cat "$wave_out" >> "$PLANNER_OUT"
