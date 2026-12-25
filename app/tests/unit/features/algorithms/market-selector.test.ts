@@ -31,6 +31,7 @@ import {
 	MARKET_RANKER_MARKET_TYPES,
 	MARKET_RANKER_MAX_MARKETS_PER_EVENT,
 	MARKET_RANKER_V1_6,
+	MARKET_RANKER_V1_7,
 	MARKET_RANKER_VERSION,
 	MARKET_RANKER_VERSIONS,
 	rankMarketsAtVersion,
@@ -243,6 +244,20 @@ const VERSION_PINS: Readonly<
 			"c60358ae84177bebfffe24dd36b1e8bc592e995a1d3051a25731232dee34c4a7",
 		],
 	},
+	// task.1791071307: v1.7 reuses v1.6's config while restricting marketTypes
+	// to ["moneyline", "totals"] (dropping spreads).
+	"market-ranker/v1.7": {
+		config:
+			"sha256:b95a0f0bf830a18f6a691c7256147b92ea7281dc758433b5a090a3eedb689403",
+		selection: [
+			"b89fee08ad3eb78f522f0b563a95a39f4ad298ceaa2faf679373ca81e575c386",
+			"28a574459747fa884aa864f491d00ab2576f91da14bfc8d90f56bc688839cc43",
+			"60f16da120c295cf28e3cd35cffba275c53b0c859f64961729d837c00a225112",
+			"502d77003da3a8bf79891277d6a32977e521a1f535381d810a7940d24eaa63ac",
+			"56cd078f9cb0a64ff7fea052c3ac3b20fb20c0a0777559f183c9d453db382aff",
+			"7eba5d2ddbed32b0debe3396e2801dcfd6445f4e46bf6b6609a3c6b25df6cbf7",
+		],
+	},
 };
 
 /**
@@ -259,6 +274,7 @@ const MARKET_TYPE_PINS: Readonly<
 	"market-ranker/v1.4": ["moneyline", "spreads", "totals"],
 	"market-ranker/v1.5": ["moneyline", "spreads", "totals"],
 	"market-ranker/v1.6": ["moneyline", "spreads", "totals"],
+	"market-ranker/v1.7": ["moneyline", "totals"],
 };
 
 /**
@@ -274,6 +290,7 @@ const MAX_MARKETS_PER_EVENT_PINS: Readonly<Record<string, number | undefined>> =
 		"market-ranker/v1.4": undefined,
 		"market-ranker/v1.5": 1,
 		"market-ranker/v1.6": 1,
+		"market-ranker/v1.7": 1,
 	};
 
 const snapshotRequests = snapshots.flatMap(([, snapshot]) =>
@@ -886,6 +903,107 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 			scoreMarket(m50, nowMs, v15.config).score -
 				scoreMarket(m25, nowMs, v15.config).score,
 		).toBeCloseTo(0.375, 6);
+
+		expect(MARKET_RANKER_ABSENT_VERSION).toBe("market-ranker/v1.2");
+		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
+			logicalTreeHash([PLANNER_DIR, RANKER_RULES_DIR]),
+		);
+	});
+
+	it("v1.7 drops spreads while keeping moneyline/totals, v1.6 intact, HELD_PRESERVATION, and digest unchanged (task.1791071307)", () => {
+		const v16 = resolveMarketRankerVersion(MARKET_RANKER_V1_6);
+		const v17 = resolveMarketRankerVersion(MARKET_RANKER_V1_7);
+		if (!v16 || !v17) throw new Error("v1.6 and v1.7 must resolve");
+
+		// v1.7 reuses v1.6's config and event cap while restricting marketTypes.
+		expect(v17.config).toBe(v16.config);
+		expect(v17.marketTypes).toEqual(["moneyline", "totals"]);
+		expect(v17.maxMarketsPerEvent).toBe(1);
+		// v1.6 stays byte-identical.
+		expect(v16.marketTypes).toEqual(["moneyline", "spreads", "totals"]);
+		expect(v16.maxMarketsPerEvent).toBe(1);
+
+		// Real snapshots: v1.7 ranks 0 spreads while v1.6 ranks > 0.
+		const spreadsAt = (version: typeof v16) =>
+			snapshotRequests.reduce(
+				(n, request) =>
+					n +
+					rankMarketsAtVersion(version, request).ranked.filter(
+						(m) =>
+							request.markets.find((r) => r.conditionId === m.conditionId)
+								?.marketType === "spreads",
+					).length,
+				0,
+			);
+		expect(spreadsAt(v16)).toBeGreaterThan(0);
+		expect(spreadsAt(v17)).toBe(0);
+
+		// filterMarketTypes handles case-insensitivity, junk types, and null.
+		const rows = [
+			{ sportsMarketType: "moneyline" },
+			{ sportsMarketType: "Spreads" },
+			{ sportsMarketType: "TOTALS" },
+			{ sportsMarketType: "first_half_totals" },
+			{ sportsMarketType: "soccer_exact_score" },
+			{ sportsMarketType: null },
+		];
+		expect(filterMarketTypes(v17, rows).map((r) => r.sportsMarketType)).toEqual(
+			["moneyline", "TOTALS"],
+		);
+
+		// HELD_PRESERVATION: a held spreads market stays in keep/live and consumes its eventSlug slot.
+		const nowMs = Date.parse("2026-12-25T01:15:00Z");
+		const mk = (
+			id: string,
+			eventSlug: string,
+			marketType: string,
+			liquidityUsd: number,
+			volumeUsd: number,
+		): MarketRankInput => ({
+			conditionId: `0x${id.padStart(64, "0")}`,
+			eventSlug,
+			sport: "nfl",
+			marketType,
+			bestBid: 0.49,
+			bestAsk: 0.51,
+			liquidityUsd,
+			volumeUsd,
+			startedAtMs: nowMs - 30 * 60_000,
+			negRisk: false,
+		});
+		const evASpread = mk(
+			"1",
+			"nfl-hou-phi-2026-12-25",
+			"spreads",
+			500_000,
+			500_000,
+		);
+		const evAMl = mk(
+			"2",
+			"nfl-hou-phi-2026-12-25",
+			"moneyline",
+			800_000,
+			500_000,
+		);
+		const evBMl = mk(
+			"3",
+			"nba-bos-lal-2026-12-25",
+			"moneyline",
+			100_000,
+			200_000,
+		);
+		const heldOut = rankMarketsAtVersion(v17, {
+			markets: [evASpread, evAMl, evBMl],
+			nowMs,
+			liveSlots: 2,
+			paperSlots: 0,
+			held: [{ conditionId: evASpread.conditionId }],
+		});
+		expect(heldOut.keep).toEqual([
+			{ conditionId: evASpread.conditionId, rank: null },
+		]);
+		expect(heldOut.live).toEqual([evASpread.conditionId, evBMl.conditionId]);
+		expect(heldOut.admit).toEqual([evBMl.conditionId]);
 
 		expect(MARKET_RANKER_ABSENT_VERSION).toBe("market-ranker/v1.2");
 		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
