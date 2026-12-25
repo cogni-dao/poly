@@ -853,12 +853,36 @@ async function buildExecutor(
 		dispatchFence?: () => boolean,
 	): Promise<OrderReceipt> => {
 		assertDispatchEligible(intent);
-		const authorizeStartedAt = Date.now();
 		await deps.paperVenue?.experiments?.assertVenue(billingAccountId, "live");
-		const authz = await walletPort.authorizeIntent(
+		// On live BUY, overlap the read-only CLOB collateral preflight with authorizeIntent.
+		// Note: `stage.authorize_ms` and `stage.collateral_ms` now overlap — do not sum them
+		// against `executor_total_ms`. Authz denial still wins before collateral is read.
+		const authorizeStartedAt = Date.now();
+		const authzPromise = walletPort.authorizeIntent(
 			billingAccountId,
 			toOrderIntentSummary(intent),
 		);
+		const isBuy = intent.side === "BUY";
+		const tokenId =
+			isBuy && typeof intent.attributes?.token_id === "string"
+				? intent.attributes.token_id
+				: "";
+		const collateralStartedAt = isBuy ? Date.now() : 0;
+		const collateralPromise = isBuy
+			? adapter.getCollateralBalanceAllowance(tokenId).then(
+					(value) => ({
+						ok: true as const,
+						value,
+						durationMs: Date.now() - collateralStartedAt,
+					}),
+					(error: unknown) => ({
+						ok: false as const,
+						error,
+						durationMs: Date.now() - collateralStartedAt,
+					}),
+				)
+			: null;
+		const authz = await authzPromise;
 		stage.authorize_ms = Date.now() - authorizeStartedAt;
 		assertDispatchEligible(intent);
 		if (!authz.ok) {
@@ -881,15 +905,14 @@ async function buildExecutor(
 				authz.reason,
 			);
 		}
-		if (intent.side === "BUY") {
-			const tokenId =
-				typeof intent.attributes?.token_id === "string"
-					? intent.attributes.token_id
-					: "";
+		if (collateralPromise !== null) {
 			const requiredAtomic = requiredBuyCollateralAtomic(intent.size_usdc);
-			const collateralStartedAt = Date.now();
-			const collateral = await adapter.getCollateralBalanceAllowance(tokenId);
-			stage.collateral_ms = Date.now() - collateralStartedAt;
+			const collateralResult = await collateralPromise;
+			stage.collateral_ms = collateralResult.durationMs;
+			if (!collateralResult.ok) {
+				throw collateralResult.error;
+			}
+			const collateral = collateralResult.value;
 			assertDispatchEligible(intent);
 			const preflightFailure = evaluateClobCollateralPreflight({
 				requiredAtomic,

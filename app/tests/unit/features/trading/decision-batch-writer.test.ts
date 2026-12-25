@@ -12,7 +12,10 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
 import { describe, expect, it } from "vitest";
 
-import { createDecisionBatchWriter } from "@/features/trading/decision-batch-writer";
+import {
+	createDecisionBatchWriter,
+	DECISION_BATCH_DEFAULTS,
+} from "@/features/trading/decision-batch-writer";
 import { createOrderLedger } from "@/features/trading/order-ledger";
 import {
 	AlreadyRestingError,
@@ -61,11 +64,13 @@ function row(billing: string, n: number): DecisionBatchRow {
 /** A fake timer the test fires by hand. */
 function fakeTimers() {
 	const pending = new Map<number, () => void>();
+	const delays: number[] = [];
 	let next = 1;
 	return {
-		setTimeout: ((fn: () => void) => {
+		setTimeout: ((fn: () => void, ms?: number) => {
 			const id = next++;
 			pending.set(id, fn);
+			delays.push(ms ?? 0);
 			return id;
 		}) as unknown as typeof globalThis.setTimeout,
 		clearTimeout: ((id: number) => {
@@ -77,11 +82,12 @@ function fakeTimers() {
 			for (const fn of fns) fn();
 		},
 		armed: () => pending.size,
+		delays: () => delays,
 	};
 }
 
 describe("decision batch writer", () => {
-	it("flushes 100 ms after the first row, one statement per billing account, and only when rows wait", async () => {
+	it("flushes 15 ms after the first row, one statement per billing account, and only when rows wait", async () => {
 		const timers = fakeTimers();
 		const statements: string[][] = [];
 		const writer = createDecisionBatchWriter({
@@ -91,6 +97,7 @@ describe("decision batch writer", () => {
 			logger: silent,
 			...timers,
 		});
+		expect(DECISION_BATCH_DEFAULTS.flushMs).toBe(15);
 		expect(timers.armed()).toBe(0);
 		const writes = [
 			writer.write(row("acct-a", 1)),
@@ -98,6 +105,7 @@ describe("decision batch writer", () => {
 			writer.write(row("acct-a", 2)),
 		];
 		expect(timers.armed()).toBe(1);
+		expect(timers.delays()).toEqual([15]);
 		expect(statements).toEqual([]);
 		timers.fire();
 		await Promise.all(writes);
@@ -244,7 +252,134 @@ describe("decision batch writer", () => {
 		expect(writer.waiting()).toBe(0);
 	});
 
-	it("stop() rejects subsequent writes immediately, clears any timer, and drains queued + in-flight rows", async () => {
+	it("coalesces rows queued during an in-flight flush into one next wave without arming a timer, and chained writes never strand", async () => {
+		const timers = fakeTimers();
+		let releaseFirst: () => void = () => {};
+		const firstGate = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		const batches: string[][] = [];
+		let call = 0;
+		const writer = createDecisionBatchWriter({
+			flush: async (rows) => {
+				call += 1;
+				batches.push(
+					rows.map((entry) => entry.decision?.fill_id ?? "snapshot-only"),
+				);
+				if (call === 1) await firstGate;
+			},
+			logger: silent,
+			maxRows: 50,
+			...timers,
+		});
+		const w1 = writer.write(row("acct-a", 1));
+		expect(timers.armed()).toBe(1);
+		timers.fire();
+		expect(batches).toHaveLength(1);
+		expect(timers.armed()).toBe(0);
+
+		// While flush #1 is in flight, multiple writes coalesce without arming a timer.
+		const w2 = writer.write(row("acct-a", 2));
+		const w3 = writer.write(row("acct-a", 3));
+		const w4 = writer.write(row("acct-b", 4));
+		expect(timers.armed()).toBe(0);
+		expect(batches).toHaveLength(1);
+
+		// Chaining a write off w1's resolution must never observe a stale activeFlush and strand.
+		let w5!: Promise<void>;
+		const chained = w1.then(() => {
+			w5 = writer.write(row("acct-a", 5));
+			return w5;
+		});
+
+		releaseFirst();
+		await Promise.all([w1, w2, w3, w4, chained]);
+		// w2, w3, w4 (queued during flush #1) and w5 (chained on w1.then before Wave 2 splices)
+		// all coalesce into Wave 2: one statement per billing account, zero extra timer.
+		expect(batches).toEqual([
+			["session-acct-a:decision:1"],
+			[
+				"session-acct-a:decision:2",
+				"session-acct-a:decision:3",
+				"session-acct-a:decision:5",
+			],
+			["session-acct-b:decision:4"],
+		]);
+		expect(timers.armed()).toBe(0);
+		expect(writer.waiting()).toBe(0);
+	});
+
+	it("isolates an unexpected non-account failure inside runFlush so activeFlush clears and stop() resolves cleanly", async () => {
+		const timers = fakeTimers();
+		let poisoned = true;
+		let flushCalls = 0;
+		const writer = createDecisionBatchWriter({
+			flush: async () => {
+				flushCalls += 1;
+			},
+			logger: silent,
+			...timers,
+		});
+		// Force byAccount grouping to throw outside the per-group try/catch by passing a poisoned tenant getter.
+		const badRow = row("acct-a", 1);
+		const poisonedRow: DecisionBatchRow = {
+			...badRow,
+			get tenant() {
+				if (poisoned) {
+					poisoned = false;
+					throw new Error("poisoned tenant getter");
+				}
+				return badRow.tenant;
+			},
+		};
+		void writer.write(poisonedRow);
+		timers.fire();
+		await writer.stop();
+		expect(writer.waiting()).toBe(0);
+		expect(flushCalls).toBe(0);
+
+		// A fresh writer handles recovery after a synchronous re-entrant write inside deps.flush.
+		let nested!: Promise<void>;
+		let reentered = false;
+		const reentrantWriter = createDecisionBatchWriter({
+			flush: async () => {
+				if (!reentered) {
+					reentered = true;
+					nested = reentrantWriter.write(row("acct-a", 2));
+				}
+			},
+			logger: silent,
+			...timers,
+		});
+		const first = reentrantWriter.write(row("acct-a", 1));
+		timers.fire();
+		await Promise.all([first, nested]);
+		expect(timers.armed()).toBe(0);
+		expect(reentrantWriter.waiting()).toBe(0);
+	});
+
+	it("stop() rejects subsequent writes immediately, clears any idle timer, and drains queued + in-flight rows", async () => {
+		// (a) Idle with an armed timer: stop() clears the timer and flushes the queued row.
+		const idleTimers = fakeTimers();
+		const idleFlushed: string[] = [];
+		const idleWriter = createDecisionBatchWriter({
+			flush: async (rows) => {
+				for (const entry of rows) {
+					if (entry.decision) idleFlushed.push(entry.decision.fill_id);
+				}
+			},
+			logger: silent,
+			...idleTimers,
+		});
+		const idleWrite = idleWriter.write(row("acct-a", 10));
+		expect(idleTimers.armed()).toBe(1);
+		await idleWriter.stop();
+		expect(idleTimers.armed()).toBe(0);
+		await idleWrite;
+		expect(idleFlushed).toEqual(["session-acct-a:decision:10"]);
+		expect(idleWriter.waiting()).toBe(0);
+
+		// (b) In-flight flush with queued rows: no extra timer armed, stop() drains both waves.
 		const timers = fakeTimers();
 		let release: () => void = () => {};
 		const inflight = new Promise<void>((resolve) => {
@@ -266,8 +401,8 @@ describe("decision batch writer", () => {
 		});
 		const w1 = writer.write(row("acct-a", 1));
 		const w2 = writer.write(row("acct-a", 2)); // triggers in-flight flush #1
-		const w3 = writer.write(row("acct-a", 3)); // queued with timer armed
-		expect(timers.armed()).toBe(1);
+		const w3 = writer.write(row("acct-a", 3)); // coalesced while flush #1 is in flight
+		expect(timers.armed()).toBe(0);
 
 		const stopPromise = writer.stop();
 		expect(timers.armed()).toBe(0);

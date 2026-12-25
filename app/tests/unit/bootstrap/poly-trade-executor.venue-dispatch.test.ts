@@ -211,6 +211,204 @@ describe("executor venue dispatch (VENUE_RESOLVED_FROM_ACCOUNT)", () => {
 		}
 	});
 
+	it("overlaps read-only collateral preflight with authorizeIntent on live BUY and records both stage timings", async () => {
+		const { privateKeyToAccount } = await import("viem/accounts");
+		const { PolymarketClobAdapter } = await import(
+			"@cogni/poly-market-provider/adapters/polymarket"
+		);
+		const account = privateKeyToAccount(
+			"0x0000000000000000000000000000000000000000000000000000000000000001",
+		);
+		let releaseAuthz!: () => void;
+		const authzGate = new Promise<void>((resolve) => {
+			releaseAuthz = resolve;
+		});
+		let collateralStarted!: () => void;
+		const collateralStartedPromise = new Promise<void>((resolve) => {
+			collateralStarted = resolve;
+		});
+		let authzResolved = false;
+		const preflight = vi
+			.spyOn(PolymarketClobAdapter.prototype, "getCollateralBalanceAllowance")
+			.mockImplementation(async () => {
+				expect(authzResolved).toBe(false);
+				collateralStarted();
+				return {
+					balanceAtomic: 1_000_000_000n,
+					allowanceAtomic: 1_000_000_000n,
+					spender: account.address,
+				};
+			});
+		const submit = vi
+			.spyOn(PolymarketClobAdapter.prototype, "placeOrder")
+			.mockResolvedValue({
+				order_id: "0xparallel-buy",
+				status: "open",
+				filled_size_usdc: 0,
+				submitted_at: new Date().toISOString(),
+				attributes: {},
+			});
+		try {
+			const walletPort = {
+				resolve: vi.fn(async () => ({
+					account,
+					funderAddress: account.address,
+					clobCreds: { key: "key", secret: "secret", passphrase: "pass" },
+				})),
+				authorizeIntent: vi.fn(async () => {
+					await authzGate;
+					authzResolved = true;
+					return { ok: true, context: { grantId: "grant-parallel" } };
+				}),
+			} as unknown as PolyTraderWalletPort;
+			const factory = createPolyTradeExecutorFactory({
+				walletPort,
+				logger: silentLogger(),
+				metrics: { incr: () => {}, observe: () => {}, observeDurationMs: () => {} } as never,
+				resolveExecutionVenue: async () => "live",
+			});
+			const executor = await factory.getPolyTradeExecutorFor(LIVE_ACCOUNT);
+			const placement = executor.placeIntent({
+				provider: "polymarket",
+				market_id: "prediction-market:polymarket:1",
+				outcome: "YES",
+				side: "BUY",
+				size_usdc: 1,
+				limit_price: 0.5,
+				client_order_id: "maker-live-parallel-buy",
+				attributes: { token_id: "tok-parallel" },
+			});
+			// Proves getCollateralBalanceAllowance started BEFORE authorizeIntent resolved.
+			await collateralStartedPromise;
+			expect(authzResolved).toBe(false);
+			releaseAuthz();
+			const receipt = await placement;
+			expect(receipt.order_id).toBe("0xparallel-buy");
+			const stageMs = receipt.attributes?.stage_ms as Record<string, number>;
+			expect(typeof stageMs.authorize_ms).toBe("number");
+			expect(typeof stageMs.collateral_ms).toBe("number");
+			expect(preflight).toHaveBeenCalledOnce();
+			expect(submit).toHaveBeenCalledOnce();
+		} finally {
+			preflight.mockRestore();
+			submit.mockRestore();
+		}
+	});
+
+	it("preserves authorize_denied precedence and avoids unhandled rejections when concurrent collateral preflight fails", async () => {
+		const { privateKeyToAccount } = await import("viem/accounts");
+		const { PolymarketClobAdapter } = await import(
+			"@cogni/poly-market-provider/adapters/polymarket"
+		);
+		const account = privateKeyToAccount(
+			"0x0000000000000000000000000000000000000000000000000000000000000001",
+		);
+		const preflight = vi
+			.spyOn(PolymarketClobAdapter.prototype, "getCollateralBalanceAllowance")
+			.mockRejectedValueOnce(new Error("clob collateral down"));
+		const submit = vi.spyOn(PolymarketClobAdapter.prototype, "placeOrder");
+		try {
+			const walletPort = {
+				resolve: vi.fn(async () => ({
+					account,
+					funderAddress: account.address,
+					clobCreds: { key: "key", secret: "secret", passphrase: "pass" },
+				})),
+				authorizeIntent: vi.fn(async () => {
+					await new Promise((resolve) => setTimeout(resolve, 10));
+					return { ok: false, reason: "cap_exceeded_daily" };
+				}),
+			} as unknown as PolyTraderWalletPort;
+			const factory = createPolyTradeExecutorFactory({
+				walletPort,
+				logger: silentLogger(),
+				metrics: { incr: () => {}, observe: () => {}, observeDurationMs: () => {} } as never,
+				resolveExecutionVenue: async () => "live",
+			});
+			const executor = await factory.getPolyTradeExecutorFor(LIVE_ACCOUNT);
+			await expect(
+				executor.placeIntent({
+					provider: "polymarket",
+					market_id: "prediction-market:polymarket:1",
+					outcome: "YES",
+					side: "BUY",
+					size_usdc: 1,
+					limit_price: 0.5,
+					client_order_id: "maker-live-authz-wins",
+					attributes: { token_id: "tok-authz-wins" },
+				}),
+			).rejects.toMatchObject({
+				name: "PolyTradeExecutorError",
+				code: "not_authorized",
+				reason: "cap_exceeded_daily",
+			});
+			expect(preflight).toHaveBeenCalledOnce();
+			expect(submit).not.toHaveBeenCalled();
+		} finally {
+			preflight.mockRestore();
+			submit.mockRestore();
+		}
+	});
+
+	it("does not invoke collateral preflight on live SELL", async () => {
+		const { privateKeyToAccount } = await import("viem/accounts");
+		const { PolymarketClobAdapter } = await import(
+			"@cogni/poly-market-provider/adapters/polymarket"
+		);
+		const account = privateKeyToAccount(
+			"0x0000000000000000000000000000000000000000000000000000000000000001",
+		);
+		const preflight = vi.spyOn(
+			PolymarketClobAdapter.prototype,
+			"getCollateralBalanceAllowance",
+		);
+		const submit = vi
+			.spyOn(PolymarketClobAdapter.prototype, "placeOrder")
+			.mockResolvedValue({
+				order_id: "0xlive-sell",
+				status: "open",
+				filled_size_usdc: 0,
+				submitted_at: new Date().toISOString(),
+				attributes: {},
+			});
+		try {
+			const walletPort = {
+				resolve: vi.fn(async () => ({
+					account,
+					funderAddress: account.address,
+					clobCreds: { key: "key", secret: "secret", passphrase: "pass" },
+				})),
+				authorizeIntent: vi.fn(async () => ({
+					ok: true,
+					context: { grantId: "grant-sell" },
+				})),
+			} as unknown as PolyTraderWalletPort;
+			const factory = createPolyTradeExecutorFactory({
+				walletPort,
+				logger: silentLogger(),
+				metrics: { incr: () => {}, observe: () => {}, observeDurationMs: () => {} } as never,
+				resolveExecutionVenue: async () => "live",
+			});
+			const executor = await factory.getPolyTradeExecutorFor(LIVE_ACCOUNT);
+			const receipt = await executor.placeIntent({
+				provider: "polymarket",
+				market_id: "prediction-market:polymarket:1",
+				outcome: "YES",
+				side: "SELL",
+				size_usdc: 1,
+				limit_price: 0.5,
+				client_order_id: "maker-live-sell",
+				attributes: { token_id: "tok-sell" },
+			});
+			expect(receipt.order_id).toBe("0xlive-sell");
+			expect(preflight).not.toHaveBeenCalled();
+			expect(submit).toHaveBeenCalledOnce();
+		} finally {
+			preflight.mockRestore();
+			submit.mockRestore();
+		}
+	});
+
 	it("rechecks the paper fence at the sidecar POST", async () => {
 		const { factory } = harness({ paperBuildSucceeds: true });
 		const send = vi.fn();
