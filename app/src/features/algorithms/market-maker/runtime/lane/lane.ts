@@ -2618,9 +2618,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			}
 		}
 		// A started, never-armed game the lane may enter live goes ONLY to the live
-		// ranker (volume floor, elapsed bound, real start); everything else ranks
-		// at pre_start exactly as before. The adapter's own entry test filters
-		// states the evaluator would drop (soccer HT/2H), so they are not churned.
+		// ranker (volume floor, elapsed bound, real start); everything else uses
+		// pre_start universe checks while passing admissionStage "live" under
+		// liveEntry (bug.5343) so thin markets cannot warm up and bypass minVolumeUsd.
+		// The adapter's own entry test filters states the evaluator would drop
+		// (soccer HT/2H), so they are not churned.
 		const isLiveEntryCandidate = (m: MarketMakerGameMarket) => {
 			if (!liveEntry) return false;
 			const start = Date.parse(m.state?.startedAt ?? "");
@@ -2672,7 +2674,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			liveSlots: deps.lane.config.observationSlots,
 			paperSlots: 0,
 			held: [],
-			admissionStage: "pre_start",
+			// bug.5343: honor the selector's minVolumeUsd under entryPhase: "live"
+			// so thin markets cannot warm up pre_start and bypass liveRanked.
+			admissionStage: liveEntry ? "live" : "pre_start",
 		});
 		const liveRanked = liveEntry
 			? rankMarketsAtVersion(rankerVersion, {
