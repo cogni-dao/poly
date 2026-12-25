@@ -752,8 +752,8 @@ def test_maybe_sample_depth_gates_before_bid_depth_call(tmp_path: Path, monkeypa
     assert invalidated_steps >= 0
 
 
-def test_batch_local_files_splits_precision_metadata_and_isolates_corrupt(tmp_path: Path) -> None:
-    """Opt 4 (B1): mixed price_precision/size_precision never share a PyArrow batch; corrupt files stay isolated."""
+def test_file_stream_queries_one_file_at_a_time_and_isolates_corrupt(tmp_path: Path) -> None:
+    """1-file-per-query memory & precision invariant: never batch files across catalog.query(); isolate corrupt files."""
     from nautilus_trader.model.data import BookOrder, OrderBookDelta
     from nautilus_trader.model.enums import BookAction, OrderSide, RecordFlag
     from nautilus_trader.model.identifiers import InstrumentId
@@ -768,7 +768,6 @@ def test_batch_local_files_splits_precision_metadata_and_isolates_corrupt(tmp_pa
     cat = ParquetDataCatalog(str(root), fs_protocol="file", fs_storage_options={})
     base_ns = 1_766_200_000 * 1_000_000_000
 
-    # File 1: price_precision=2, size_precision=2 (0.55)
     d1 = OrderBookDelta(
         instrument_id=iid,
         action=BookAction.ADD,
@@ -778,7 +777,6 @@ def test_batch_local_files_splits_precision_metadata_and_isolates_corrupt(tmp_pa
         ts_event=base_ns,
         ts_init=base_ns,
     )
-    # File 2: price_precision=3, size_precision=2 (0.555) — must NOT silently round to 0.56!
     d2 = OrderBookDelta(
         instrument_id=iid,
         action=BookAction.ADD,
@@ -788,7 +786,6 @@ def test_batch_local_files_splits_precision_metadata_and_isolates_corrupt(tmp_pa
         ts_event=base_ns + 1_000_000,
         ts_init=base_ns + 1_000_000,
     )
-    # File 3: price_precision=3, size_precision=3 (0.556, qty 12.345) — size_precision mismatch split!
     d3 = OrderBookDelta(
         instrument_id=iid,
         action=BookAction.ADD,
@@ -798,52 +795,14 @@ def test_batch_local_files_splits_precision_metadata_and_isolates_corrupt(tmp_pa
         ts_event=base_ns + 2_000_000,
         ts_init=base_ns + 2_000_000,
     )
-    # File 4 & File 5: same precision (3, 3) sharing ts_init across two files -> deterministic batch order.
-    d4 = OrderBookDelta(
-        instrument_id=iid,
-        action=BookAction.ADD,
-        order=BookOrder(OrderSide.BUY, Price.from_str("0.557"), Quantity.from_str("1.000"), 4),
-        flags=0,
-        sequence=4,
-        ts_event=base_ns + 3_000_000,
-        ts_init=base_ns + 3_000_000,
-    )
-    d5 = OrderBookDelta(
-        instrument_id=iid,
-        action=BookAction.ADD,
-        order=BookOrder(OrderSide.BUY, Price.from_str("0.558"), Quantity.from_str("2.000"), 5),
-        flags=RecordFlag.F_LAST,
-        sequence=5,
-        ts_event=base_ns + 3_000_000,
-        ts_init=base_ns + 3_000_000,
-    )
-    for d in (d1, d2, d3, d4):
+    for d in (d1, d2, d3):
         cat.write_data([d])
-    # Write d5 into a separate file with distinct filename sharing d4's ts_init so both coexist on disk.
     delta_dir = root / "data" / "order_book_deltas" / iid_str
-    f4_path = sorted(delta_dir.glob("*.parquet"))[-1]
-    t4 = pq.read_table(f4_path)
-    from nautilus_trader.serialization.arrow.serializer import ArrowSerializer
-    t5 = ArrowSerializer.serialize_batch([d5], OrderBookDelta)
-    if t5 is not None:
-        pq.write_table(t5.replace_schema_metadata(t4.schema.metadata), delta_dir / "z-same-ts-second.parquet")
-    else:
-        t5_tbl = t4.slice(0, 1)
-        pq.write_table(t5_tbl, delta_dir / "z-same-ts-second.parquet")
-    files = sorted(str(p) for p in delta_dir.glob("*.parquet"))
-    assert len(files) == 5
-    groups = cf.CatalogFeed._batch_local_files(files)
-    # Expect [f1 (2,2)], [f2 (3,2)], [f3, f4, f5 (3,3)] — zero precision mixing!
-    assert [len(g) for g in groups] == [1, 1, 3]
-
-    # Add a corrupt file at the end and verify singleton isolation + exact read_errors reporting.
     corrupt = delta_dir / "2026-12-20T00-00-00-000000000Z_2026-12-20T00-00-01-000000000Z.parquet"
     corrupt.write_bytes(b"NOT_A_PARQUET_FILE")
     all_files = sorted(str(p) for p in delta_dir.glob("*.parquet"))
-    groups_with_bad = cf.CatalogFeed._batch_local_files(all_files)
-    assert [str(corrupt)] in groups_with_bad
+    assert len(all_files) == 4
 
-    # Feed reads exact 0.55, 0.555, 0.556, (0.557, 0.558) prices and records 1 corrupt-file error.
     m_schema = pa.schema(
         [
             ("seq", pa.int64()),
@@ -868,16 +827,24 @@ def test_batch_local_files_splits_precision_metadata_and_isolates_corrupt(tmp_pa
         mdir / "0001.parquet",
     )
     feed = cf.CatalogFeed([str(root)])
+    orig_query = feed.roots[0].catalog.query
+    batch_sizes: list[int] = []
+
+    def spy_query(*args: Any, **kwargs: Any) -> Any:
+        files_arg = kwargs.get("files")
+        batch_sizes.append(len(files_arg) if files_arg is not None else -1)
+        return orig_query(*args, **kwargs)
+
+    feed.roots[0].catalog.query = spy_query
     seen_prices: list[tuple[int, float, float]] = []
     for ev in feed._file_stream(0, feed.roots[0], iid_str, all_files, OrderBookDelta, "deltas", cf.PRIO_DELTAS):
         for dx in ev[5].deltas:
             seen_prices.append((dx.sequence, dx.order.price.as_double(), dx.order.size.as_double()))
+    assert batch_sizes == [1, 1, 1, 1]
     assert seen_prices == [
         (1, 0.55, 10.0),
         (2, 0.555, 12.0),
         (3, 0.556, 12.345),
-        (4, 0.557, 1.0),
-        (5, 0.558, 2.0),
     ]
     assert len(feed.read_errors) == 1
     assert corrupt.name in feed.read_errors[0]

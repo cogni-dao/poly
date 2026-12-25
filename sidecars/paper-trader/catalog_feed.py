@@ -77,9 +77,6 @@ _COND_HEX_RE = re.compile(r"^0x[0-9a-f]{64}$")
 _MAX_CONDITIONS_FILE_BYTES = 8 * 1024 * 1024
 _GLOBAL_MARKER_KINDS = frozenset({"boot_start", "boot_end"})
 _F_LAST_INT = int(RecordFlag.F_LAST)
-_QUERY_BATCH_MAX_FILES = 8
-_QUERY_BATCH_MAX_BYTES = 2 * 1024 * 1024
-_META_UNSET = object()
 
 
 def _normalize_condition_id(raw: Any, source: str) -> str:
@@ -455,80 +452,20 @@ class CatalogFeed:
                 continue
             yield (m["ts_ns"], PRIO_MARKER, m["seq"], idx, "marker", m)
 
-    @staticmethod
-    def _batch_local_files(files: list[str]) -> list[list[str]]:
-        """Group contiguous local Parquet files with identical footer schema
-        metadata (`price_precision`, `size_precision`, `instrument_id`, `class`)
-        up to `_QUERY_BATCH_MAX_FILES` and `_QUERY_BATCH_MAX_BYTES`.
-
-        Prevents PyArrow `pds.dataset` from silently adopting the first
-        fragment's metadata across mixed-precision files (bug.5333). Any file
-        with unreadable/missing metadata or size > cap flushes as a singleton.
-        """
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
-        batches: list[list[str]] = []
-        cur: list[str] = []
-        cur_bytes = 0
-        cur_meta: Any = _META_UNSET
-
-        def flush() -> None:
-            nonlocal cur, cur_bytes, cur_meta
-            if cur:
-                batches.append(cur)
-                cur = []
-                cur_bytes = 0
-                cur_meta = _META_UNSET
-
-        for f in files:
-            try:
-                fbytes = os.path.getsize(f)
-                meta = pq.read_schema(f).metadata
-            except (OSError, pa.ArrowException):
-                flush()
-                batches.append([f])
-                continue
-            if meta is None or fbytes > _QUERY_BATCH_MAX_BYTES:
-                flush()
-                batches.append([f])
-                continue
-            if cur and (
-                len(cur) >= _QUERY_BATCH_MAX_FILES
-                or cur_bytes + fbytes > _QUERY_BATCH_MAX_BYTES
-                or meta != cur_meta
-            ):
-                flush()
-            cur.append(f)
-            cur_bytes += fbytes
-            cur_meta = meta
-        flush()
-        return batches
-
     def _file_stream(
         self, idx: int, root: TapeRoot, ident: str, files: list[str], cls: type, kind: str, prio: int
     ) -> Iterator[tuple]:
-        protocol, _ = split_root(root.uri)
-        groups = self._batch_local_files(files) if protocol == "file" and len(files) > 1 else [[f] for f in files]
-        for grp in groups:
-            # Explicit metadata-homogeneous batches avoid PyArrow silently adopting
-            # the first fragment's precision metadata (bug.5333); s3:// stays 1-file.
+        for f in files:
+            # One file per query: keeps heapq.merge resident memory bounded to
+            # one file per stream (avoiding +810 MB RSS on 92m / OOM risk on 310m)
+            # and prevents mixed price_precision metadata merges (bug.5333).
             try:
-                items = root.catalog.query(cls, identifiers=[ident], files=grp)
-            except Exception as exc:  # noqa: BLE001 - fall back to 1-file to isolate bad file
-                if len(grp) == 1:
-                    msg = f"{root.boot_id}:{os.path.basename(grp[0])}:{type(exc).__name__}: {exc}"[:240]
-                    self.shard_read_errors.append(msg)
-                    self.read_errors.append(msg)
-                    continue
-                items = []
-                for f in grp:
-                    try:
-                        items.extend(root.catalog.query(cls, identifiers=[ident], files=[f]))
-                    except Exception as inner_exc:  # noqa: BLE001 - one bad file must not stop the replay
-                        msg = f"{root.boot_id}:{os.path.basename(f)}:{type(inner_exc).__name__}: {inner_exc}"[:240]
-                        self.shard_read_errors.append(msg)
-                        self.read_errors.append(msg)
+                items = root.catalog.query(cls, identifiers=[ident], files=[f])
+            except Exception as exc:  # noqa: BLE001 - one bad file must not stop the replay
+                msg = f"{root.boot_id}:{os.path.basename(f)}:{type(exc).__name__}: {exc}"[:240]
+                self.shard_read_errors.append(msg)
+                self.read_errors.append(msg)
+                continue
             if kind != "deltas":
                 for x in items:
                     yield (x.ts_init, prio, 0, idx, kind, x)
