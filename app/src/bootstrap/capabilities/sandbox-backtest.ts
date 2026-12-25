@@ -718,7 +718,11 @@ export function createSandboxBacktestCapability(
 						? err.name
 						: "persist_error";
 			logger.warn(
-				{ event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED, runId, error_code: code },
+				{
+					event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
+					runId,
+					error_code: code,
+				},
 				EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
 			);
 			return;
@@ -735,7 +739,11 @@ export function createSandboxBacktestCapability(
 						? err.name
 						: "persist_error";
 			logger.warn(
-				{ event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED, runId, error_code: code },
+				{
+					event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
+					runId,
+					error_code: code,
+				},
 				EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
 			);
 		});
@@ -1089,9 +1097,7 @@ export function createSandboxBacktestCapability(
 					message: message ? scrubBacktestOutput(message, 512) : null,
 					summary,
 					manifest,
-					...(developmentReadings !== undefined
-						? { developmentReadings }
-						: {}),
+					...(developmentReadings !== undefined ? { developmentReadings } : {}),
 					logTail: parsed.data.logTail
 						? scrubBacktestOutput(parsed.data.logTail)
 						: null,
