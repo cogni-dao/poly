@@ -29,6 +29,7 @@ import {
 	MARKET_RANKER_ABSENT_VERSION,
 	MARKET_RANKER_CONFIG,
 	MARKET_RANKER_MARKET_TYPES,
+	MARKET_RANKER_MAX_MARKETS_PER_EVENT,
 	MARKET_RANKER_VERSION,
 	MARKET_RANKER_VERSIONS,
 	rankMarketsAtVersion,
@@ -212,6 +213,20 @@ const VERSION_PINS: Readonly<
 			"86947d3dbac30912209e88520e3e56f94244883755c59de85fa51679f99f7e72",
 		],
 	},
+	// task.1791071301: v1.5 adds sport-calibrated expectedGameMinutes (NFL/CFB/NHL/CBB)
+	// and maxMarketsPerEvent=1 (opt-in RN1-O3 falsifier).
+	"market-ranker/v1.5": {
+		config:
+			"sha256:17469cec87ecf61b6cf75a646d6884c85e47d63258aceefd9ab7937fb4bd6b1b",
+		selection: [
+			"543886e656a009408ef0174dd95a9516334a95b417df502fcfab4d3dab4ada5b",
+			"37b8a441d4e3b7a1966883be00b2cff56b10c0c86b5e637677fd27183a53d0fe",
+			"102081b08d3a907b0b40d7e0f461ef2bfae3bc44c299e8dbf0d2e6a562275473",
+			"10a04c8dd507d477c6571ed60fdbf7c1e032a3567128cffd060c046d34b08140",
+			"dd982fc371b87c5cac6a27cac07909d14a2da762e94f669d2dca1757023d2877",
+			"b24ac65b5b868c8d2dc8085d3a84635c6c8aaf8220acb83849ba1ceef1b2ab28",
+		],
+	},
 };
 
 /**
@@ -226,7 +241,22 @@ const MARKET_TYPE_PINS: Readonly<
 	"market-ranker/v1.2": undefined,
 	"market-ranker/v1.3": ["moneyline", "totals"],
 	"market-ranker/v1.4": ["moneyline", "spreads", "totals"],
+	"market-ranker/v1.5": ["moneyline", "spreads", "totals"],
 };
+
+/**
+ * task.1791071301: per-version maxMarketsPerEvent cap pin (absent = uncapped).
+ * Protects MARKET_RANKER_MAX_MARKETS_PER_EVENT, which sits outside version.config.
+ */
+const MAX_MARKETS_PER_EVENT_PINS: Readonly<Record<string, number | undefined>> =
+	{
+		"market-ranker/v1": undefined,
+		"market-ranker/v1.1": undefined,
+		"market-ranker/v1.2": undefined,
+		"market-ranker/v1.3": undefined,
+		"market-ranker/v1.4": undefined,
+		"market-ranker/v1.5": 1,
+	};
 
 const snapshotRequests = snapshots.flatMap(([, snapshot]) =>
 	snapshot.requests.map((r) => r.request),
@@ -515,6 +545,158 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 			1.5,
 			6,
 		);
+		expect(MARKET_RANKER_ABSENT_VERSION).toBe("market-ranker/v1.2");
+		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
+			logicalTreeHash([PLANNER_DIR, RANKER_RULES_DIR]),
+		);
+	});
+
+	it("v1.5 pins maxMarketsPerEvent, calibrates multi-sport expectedGameMinutes, enforces HELD_PRESERVATION & determinism, and keeps digest unchanged (task.1791071301)", () => {
+		expect(Object.keys(MAX_MARKETS_PER_EVENT_PINS)).toEqual(
+			Object.keys(VERSION_PINS),
+		);
+		for (const [id, cap] of Object.entries(MAX_MARKETS_PER_EVENT_PINS)) {
+			expect(resolveMarketRankerVersion(id)?.maxMarketsPerEvent).toBe(cap);
+		}
+		expect(
+			resolveMarketRankerVersion(undefined)?.maxMarketsPerEvent,
+		).toBeUndefined();
+		for (const id of Object.keys(MARKET_RANKER_MAX_MARKETS_PER_EVENT)) {
+			expect(Object.keys(MARKET_RANKER_VERSIONS)).toContain(id);
+		}
+
+		const v14 = resolveMarketRankerVersion("market-ranker/v1.4");
+		const v15 = resolveMarketRankerVersion("market-ranker/v1.5");
+		if (!v14 || !v15) throw new Error("v1.4 and v1.5 must resolve");
+
+		// Sport-calibrated expectedGameMinutes vs v1.4 default (150m).
+		const nowMs = Date.parse("2026-12-25T00:30:00Z");
+		const baseMarket = (
+			id: string,
+			eventSlug: string,
+			sport: string,
+			marketType: string,
+			liquidityUsd: number,
+			bestBid = 0.48,
+			bestAsk = 0.52,
+		): MarketRankInput => ({
+			conditionId: `0x${id.padStart(64, "0")}`,
+			eventSlug,
+			sport,
+			marketType,
+			negRisk: false,
+			volumeUsd: 50_000,
+			liquidityUsd,
+			bestBid,
+			bestAsk,
+			startedAtMs: nowMs - 30 * 60_000,
+		});
+		const rem = (v: NonNullable<typeof v14>, sport: string) =>
+			rankMarketsAtVersion(v, {
+				markets: [baseMarket("1", `${sport}-a-b-2026-12-25`, sport, "moneyline", 25_000)],
+				nowMs,
+				liveSlots: 1,
+				paperSlots: 0,
+				held: [],
+			}).ranked[0]?.minutesRemaining;
+		expect((rem(v15, "cfb") ?? 0) - (rem(v14, "cfb") ?? 0)).toBe(60);
+		expect((rem(v15, "nfl") ?? 0) - (rem(v14, "nfl") ?? 0)).toBe(50);
+		expect((rem(v15, "nhl") ?? 0) - (rem(v14, "nhl") ?? 0)).toBe(10);
+		expect((rem(v15, "cbb") ?? 0) - (rem(v14, "cbb") ?? 0)).toBe(-15);
+
+		// maxMarketsPerEvent=1 across 3 markets on eventA + 1 on eventB (incl. Gate 5 sub-cent spread 0.485/0.515).
+		const evAMl = baseMarket("a1", "cfb-sdst-unlv-2026-12-24", "cfb", "moneyline", 40_000, 0.485, 0.515);
+		const evASp = baseMarket("a2", "cfb-sdst-unlv-2026-12-24", "cfb", "spreads", 35_000, 0.48, 0.52);
+		const evATo = baseMarket("a3", "cfb-sdst-unlv-2026-12-24", "cfb", "totals", 30_000, 0.48, 0.52);
+		const evBMl = baseMarket("b1", "nba-bos-lal-2026-12-25", "nba", "moneyline", 20_000, 0.48, 0.52);
+		const capped = rankMarketsAtVersion(v15, {
+			markets: [evAMl, evASp, evATo, evBMl],
+			nowMs,
+			liveSlots: 2,
+			paperSlots: 1,
+			held: [],
+		});
+		expect(capped.admit).toHaveLength(2);
+		expect(
+			new Set(
+				capped.ranked.map((m) => m.eventSlug),
+			).size,
+		).toBe(2);
+		expect(capped.paper).toEqual([]);
+		expect(capped.ranked.map((m) => m.rank)).toEqual([1, 2]);
+
+		// HELD_PRESERVATION: holding 2 markets on eventA keeps BOTH in keep/live and blocks a 3rd non-held line on eventA.
+		const cutover = rankMarketsAtVersion(v15, {
+			markets: [evAMl, evASp, evATo, evBMl],
+			nowMs,
+			liveSlots: 3,
+			paperSlots: 1,
+			held: [
+				{ conditionId: evASp.conditionId },
+				{ conditionId: evATo.conditionId },
+			],
+		});
+		expect(cutover.keep.map((k) => k.conditionId).sort()).toEqual(
+			[evASp.conditionId, evATo.conditionId].sort(),
+		);
+		expect(cutover.live).toContain(evASp.conditionId);
+		expect(cutover.live).toContain(evATo.conditionId);
+		expect(cutover.live).toContain(evBMl.conditionId);
+		expect(cutover.live).not.toContain(evAMl.conditionId);
+
+		// Unranked held market (filtered-out marketType) still occupies its event slot.
+		const evAExact = baseMarket(
+			"a9",
+			"cfb-sdst-unlv-2026-12-24",
+			"cfb",
+			"exact_score",
+			40_000,
+		);
+		const unrankedHeld = rankMarketsAtVersion(v15, {
+			markets: [evAExact, evAMl, evBMl],
+			nowMs,
+			liveSlots: 2,
+			paperSlots: 0,
+			held: [{ conditionId: evAExact.conditionId }],
+		});
+		expect(unrankedHeld.keep).toEqual([
+			{ conditionId: evAExact.conditionId, rank: null },
+		]);
+		expect(unrankedHeld.admit).toEqual([evBMl.conditionId]);
+
+		// Determinism on duplicate conflicting unranked held rows (reversed input orders give byte-identical output).
+		const dupEmpty = { ...evAExact, eventSlug: "" };
+		const dupNamed = { ...evAExact, eventSlug: "cfb-sdst-unlv-2026-12-24" };
+		const order1 = rankMarketsAtVersion(v15, {
+			markets: [dupEmpty, dupNamed, evAMl, evBMl],
+			nowMs,
+			liveSlots: 2,
+			paperSlots: 0,
+			held: [{ conditionId: evAExact.conditionId }],
+		});
+		const order2 = rankMarketsAtVersion(v15, {
+			markets: [dupNamed, dupEmpty, evAMl, evBMl],
+			nowMs,
+			liveSlots: 2,
+			paperSlots: 0,
+			held: [{ conditionId: evAExact.conditionId }],
+		});
+		expect(JSON.stringify(order1)).toBe(JSON.stringify(order2));
+
+		// Empty / whitespace eventSlug markets never collide.
+		const empty1 = baseMarket("e1", "", "nba", "moneyline", 25_000);
+		const empty2 = baseMarket("e2", "   ", "nba", "moneyline", 24_000);
+		const emptyOut = rankMarketsAtVersion(v15, {
+			markets: [empty1, empty2],
+			nowMs,
+			liveSlots: 2,
+			paperSlots: 0,
+			held: [],
+		});
+		expect(emptyOut.admit).toHaveLength(2);
+		expect(emptyOut.admit).toContain(empty1.conditionId);
+		expect(emptyOut.admit).toContain(empty2.conditionId);
+
 		expect(MARKET_RANKER_ABSENT_VERSION).toBe("market-ranker/v1.2");
 		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
 			logicalTreeHash([PLANNER_DIR, RANKER_RULES_DIR]),

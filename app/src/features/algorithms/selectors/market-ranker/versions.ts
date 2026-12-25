@@ -48,6 +48,31 @@ import {
 export const MARKET_RANKER_V1_3 = "market-ranker/v1.3";
 /** task.1791071266: Pass #2/#5 pairing-rate priors, non-penalizing tight-spread curve, 120m elapsed cutoff, and moneyline/spreads/totals market types. */
 export const MARKET_RANKER_V1_4 = "market-ranker/v1.4";
+/** task.1791071301: v1.4 plus sport-calibrated expectedGameMinutes (NFL/CFB/NHL/CBB) and opt-in maxMarketsPerEvent=1 falsifier for RN1-O3. */
+export const MARKET_RANKER_V1_5 = "market-ranker/v1.5";
+
+const MARKET_RANKER_V1_4_CONFIG: MarketRankerConfig = Object.freeze({
+	...MARKET_RANKER_CONFIG,
+	leaguePriorCents: Object.freeze({
+		"nba:moneyline": 5.0,
+		"nba:spreads": 2.8,
+		"nba:totals": 0.4,
+		"soccer:moneyline": -0.25,
+		"soccer:totals": -3.2,
+		"soccer:spreads": -5.0,
+	}),
+	spreadCurveKnots: Object.freeze([
+		Object.freeze([1, 1.5] as const),
+		Object.freeze([2, 1.5] as const),
+		Object.freeze([3, 1.25] as const),
+		Object.freeze([4, 1.0] as const),
+		Object.freeze([5, 0.75] as const),
+		Object.freeze([6, 0.5] as const),
+		Object.freeze([7, 0.25] as const),
+		Object.freeze([8, 0] as const),
+	]),
+	maxElapsedMinutesForAdmission: 120,
+});
 
 export const MARKET_RANKER_VERSIONS: Readonly<
 	Record<string, MarketRankerConfig>
@@ -69,27 +94,19 @@ export const MARKET_RANKER_VERSIONS: Readonly<
 	/** task.1791071235: the v1.2 ranking; its market types exclude spreads (`MARKET_RANKER_MARKET_TYPES`). */
 	[MARKET_RANKER_V1_3]: MARKET_RANKER_CONFIG,
 	/** task.1791071266: Pass #2/#5 pairing-rate priors, non-penalizing tight-spread curve, 120m elapsed cutoff, and moneyline/spreads/totals market types. */
-	[MARKET_RANKER_V1_4]: Object.freeze({
-		...MARKET_RANKER_CONFIG,
-		leaguePriorCents: Object.freeze({
-			"nba:moneyline": 5.0,
-			"nba:spreads": 2.8,
-			"nba:totals": 0.4,
-			"soccer:moneyline": -0.25,
-			"soccer:totals": -3.2,
-			"soccer:spreads": -5.0,
+	[MARKET_RANKER_V1_4]: MARKET_RANKER_V1_4_CONFIG,
+	/** task.1791071301: v1.4 plus sport-calibrated expectedGameMinutes and maxMarketsPerEvent=1 (RN1-O3 falsifier). */
+	[MARKET_RANKER_V1_5]: Object.freeze({
+		...MARKET_RANKER_V1_4_CONFIG,
+		expectedGameMinutes: Object.freeze({
+			soccer: 115,
+			nba: 150,
+			cbb: 135,
+			nhl: 160,
+			nfl: 200,
+			cfb: 210,
+			default: 150,
 		}),
-		spreadCurveKnots: Object.freeze([
-			Object.freeze([1, 1.5] as const),
-			Object.freeze([2, 1.5] as const),
-			Object.freeze([3, 1.25] as const),
-			Object.freeze([4, 1.0] as const),
-			Object.freeze([5, 0.75] as const),
-			Object.freeze([6, 0.5] as const),
-			Object.freeze([7, 0.25] as const),
-			Object.freeze([8, 0] as const),
-		]),
-		maxElapsedMinutesForAdmission: 120,
 	}),
 });
 
@@ -103,6 +120,18 @@ export const MARKET_RANKER_MARKET_TYPES: Readonly<
 > = Object.freeze({
 	[MARKET_RANKER_V1_3]: Object.freeze(["moneyline", "totals"]),
 	[MARKET_RANKER_V1_4]: Object.freeze(["moneyline", "spreads", "totals"]),
+	[MARKET_RANKER_V1_5]: Object.freeze(["moneyline", "spreads", "totals"]),
+});
+
+/**
+ * task.1791071301: per version, maximum non-held markets allowed per non-empty
+ * normalized `eventSlug`. Held markets always stay in `keep`/`live` and count
+ * toward their event's cap. Absent = uncapped.
+ */
+export const MARKET_RANKER_MAX_MARKETS_PER_EVENT: Readonly<
+	Record<string, number>
+> = Object.freeze({
+	[MARKET_RANKER_V1_5]: 1,
 });
 
 /** The version an account without `market.version` runs. Frozen; a test pins it. */
@@ -113,6 +142,8 @@ export interface MarketRankerVersion {
 	readonly config: MarketRankerConfig;
 	/** The Gamma market types this version keeps; undefined = no type filter. */
 	readonly marketTypes?: readonly string[];
+	/** Maximum non-held markets per non-empty normalized eventSlug; undefined = uncapped. */
+	readonly maxMarketsPerEvent?: number;
 }
 
 /** The named version, the absent pin when `version` is undefined, or null when unknown. */
@@ -126,9 +157,119 @@ export function resolveMarketRankerVersion(
 	const marketTypes = Object.hasOwn(MARKET_RANKER_MARKET_TYPES, id)
 		? MARKET_RANKER_MARKET_TYPES[id]
 		: undefined;
+	const maxMarketsPerEvent = Object.hasOwn(
+		MARKET_RANKER_MAX_MARKETS_PER_EVENT,
+		id,
+	)
+		? MARKET_RANKER_MAX_MARKETS_PER_EVENT[id]
+		: undefined;
 	return config
-		? { id, config, ...(marketTypes === undefined ? {} : { marketTypes }) }
+		? {
+				id,
+				config,
+				...(marketTypes === undefined ? {} : { marketTypes }),
+				...(maxMarketsPerEvent === undefined ? {} : { maxMarketsPerEvent }),
+			}
 		: null;
+}
+
+function compareRankIds(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function normalizeEventSlug(slug: string): string {
+	return slug.trim().toLowerCase();
+}
+
+function finiteNonNegSlots(value: number): number {
+	return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+}
+
+function applyMaxMarketsPerEvent(
+	base: MarketRankResult,
+	request: MarketRankRequest,
+	cap: number,
+): MarketRankResult {
+	if (cap === Number.POSITIVE_INFINITY) return base;
+	const safeCap = Number.isFinite(cap) ? Math.max(0, Math.floor(cap)) : 0;
+	const heldIds = new Set(request.held.map((held) => held.conditionId));
+	const eventCounts = new Map<string, number>();
+	const seenHeld = new Set<string>();
+
+	for (const entry of base.ranked) {
+		if (!heldIds.has(entry.conditionId) || seenHeld.has(entry.conditionId)) {
+			continue;
+		}
+		seenHeld.add(entry.conditionId);
+		const slug = normalizeEventSlug(entry.eventSlug);
+		if (slug.length > 0) {
+			eventCounts.set(slug, (eventCounts.get(slug) ?? 0) + 1);
+		}
+	}
+
+	// Canonicalize request.markets identically to rules/rank-markets.ts so
+	// duplicate conflicting rows for an unranked held conditionId are deterministic.
+	const canonical = [...request.markets]
+		.map((market) => ({ market, key: JSON.stringify(market) }))
+		.sort(
+			(a, b) =>
+				compareRankIds(a.market.conditionId, b.market.conditionId) ||
+				compareRankIds(a.key, b.key),
+		);
+	for (const { market } of canonical) {
+		if (!heldIds.has(market.conditionId) || seenHeld.has(market.conditionId)) {
+			continue;
+		}
+		seenHeld.add(market.conditionId);
+		const slug = normalizeEventSlug(market.eventSlug);
+		if (slug.length > 0) {
+			eventCounts.set(slug, (eventCounts.get(slug) ?? 0) + 1);
+		}
+	}
+
+	const keptRanked: MarketRankResult["ranked"][number][] = [];
+	for (const entry of base.ranked) {
+		if (heldIds.has(entry.conditionId)) {
+			keptRanked.push(entry);
+			continue;
+		}
+		const slug = normalizeEventSlug(entry.eventSlug);
+		if (slug.length > 0) {
+			const count = eventCounts.get(slug) ?? 0;
+			if (count >= safeCap) continue;
+			eventCounts.set(slug, count + 1);
+		}
+		keptRanked.push(entry);
+	}
+
+	const ranked = keptRanked.map((entry, idx) => ({ ...entry, rank: idx + 1 }));
+	const rankOf = new Map(ranked.map((entry) => [entry.conditionId, entry.rank]));
+	const keep = [...heldIds]
+		.map((conditionId) => ({
+			conditionId,
+			rank: rankOf.get(conditionId) ?? null,
+		}))
+		.sort(
+			(a, b) =>
+				(a.rank ?? Number.POSITIVE_INFINITY) -
+					(b.rank ?? Number.POSITIVE_INFINITY) ||
+				compareRankIds(a.conditionId, b.conditionId),
+		);
+	const liveSlots = finiteNonNegSlots(request.liveSlots);
+	const paperSlots = finiteNonNegSlots(request.paperSlots);
+	const admit = ranked
+		.filter((entry) => entry.rank <= liveSlots && !heldIds.has(entry.conditionId))
+		.map((entry) => entry.conditionId);
+	const free = Math.max(0, liveSlots - keep.length);
+	const live = [...keep.map((entry) => entry.conditionId), ...admit.slice(0, free)];
+	const liveSet = new Set(live);
+	const paper = ranked
+		.filter(
+			(entry) => !liveSet.has(entry.conditionId) && !heldIds.has(entry.conditionId),
+		)
+		.slice(0, paperSlots)
+		.map((entry) => entry.conditionId);
+	return { ...base, ranked, keep, admit, live, paper };
 }
 
 /** Rank one snapshot under a resolved version; the result names that version. */
@@ -150,7 +291,10 @@ export function rankMarketsAtVersion(
 						kept.includes(market.marketType.trim().toLowerCase()),
 					),
 				};
-	return { ...rankMarkets(typed, version.config), version: version.id };
+	const base = { ...rankMarkets(typed, version.config), version: version.id };
+	return version.maxMarketsPerEvent === undefined
+		? base
+		: applyMaxMarketsPerEvent(base, request, version.maxMarketsPerEvent);
 }
 
 /**
