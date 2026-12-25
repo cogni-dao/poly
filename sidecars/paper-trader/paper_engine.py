@@ -158,6 +158,32 @@ def _align_delta(delta: OrderBookDelta, target_prec: int) -> OrderBookDelta:
         ts_init=delta.ts_init,
     )
 
+
+def _align_item_for_precision(item: Any, target_prec: int) -> Any:
+    if isinstance(item, BinaryOption):
+        return _engine_instrument(item, target_prec)
+    if isinstance(item, OrderBookDeltas):
+        deltas = item.deltas
+        for d in deltas:
+            if d.action != BookAction.CLEAR and d.order is not None and d.order.price.precision != target_prec:
+                return OrderBookDeltas(item.instrument_id, [_align_delta(x, target_prec) for x in deltas])
+        return item
+    if isinstance(item, OrderBookDelta):
+        return _align_delta(item, target_prec)
+    if isinstance(item, TradeTick):
+        if item.price.precision == target_prec:
+            return item
+        return TradeTick(
+            instrument_id=item.instrument_id,
+            price=_align_price(item.price, target_prec),
+            size=item.size,
+            aggressor_side=item.aggressor_side,
+            trade_id=item.trade_id,
+            ts_event=item.ts_event,
+            ts_init=item.ts_init,
+        )
+    return item
+
 _OPEN = {
     OrderStatus.INITIALIZED,
     OrderStatus.SUBMITTED,
@@ -326,6 +352,7 @@ class AccountEngine:
         boot_id: str,
         queue_position: bool,
         recorder: Optional[Recorder] = None,
+        track_fill_events: bool = False,
     ) -> None:
         self.key = account_key(account_id)
         self.recorder = recorder or Recorder.disabled()
@@ -333,10 +360,14 @@ class AccountEngine:
         self.boot_id = boot_id
         self.faulted: Optional[str] = None
         self.instruments: set[InstrumentId] = set()
+        self._cached_prec: dict[InstrumentId, int] = {}
         self.epochs: dict[InstrumentId, int] = {}
         self.orders: dict[str, PaperOrder] = {}
         self._by_nt: dict[Any, PaperOrder] = {}
         self._seq = 0
+        self._track_fill_events = track_fill_events
+        self._fill_seq = 0
+        self._fill_events: list[dict[str, Any]] = []
         self.engine = BacktestEngine(
             BacktestEngineConfig(
                 trader_id=TraderId("PAPER-001"),
@@ -391,38 +422,41 @@ class AccountEngine:
                 set_backtest_force_stop(False)
                 self._fault("force_stop")
 
+    def cached_precision(self, iid: InstrumentId) -> Optional[int]:
+        return self._cached_prec.get(iid)
+
     def _align_item(self, item: Any) -> Any:
         if isinstance(item, BinaryOption):
-            cached = self.engine.cache.instrument(item.id)
-            target = cached.price_precision if cached is not None else max(ENGINE_PRICE_PRECISION, item.price_precision)
+            target = self._cached_prec.get(item.id)
+            if target is None:
+                cached = self.engine.cache.instrument(item.id)
+                target = cached.price_precision if cached is not None else max(ENGINE_PRICE_PRECISION, item.price_precision)
+            self._cached_prec[item.id] = target
             return _engine_instrument(item, target)
-        if isinstance(item, OrderBookDeltas):
-            cached = self.engine.cache.instrument(item.instrument_id)
-            if cached is None:
-                return item
-            target = cached.price_precision
-            deltas = item.deltas
-            aligned = [_align_delta(d, target) for d in deltas]
-            if all(a is b for a, b in zip(aligned, deltas)):
-                return item
-            return OrderBookDeltas(item.instrument_id, aligned)
-        if isinstance(item, OrderBookDelta):
-            cached = self.engine.cache.instrument(item.instrument_id)
-            return _align_delta(item, cached.price_precision) if cached is not None else item
-        if isinstance(item, TradeTick):
-            cached = self.engine.cache.instrument(item.instrument_id)
-            if cached is None or item.price.precision == cached.price_precision:
-                return item
-            return TradeTick(
-                instrument_id=item.instrument_id,
-                price=_align_price(item.price, cached.price_precision),
-                size=item.size,
-                aggressor_side=item.aggressor_side,
-                trade_id=item.trade_id,
-                ts_event=item.ts_event,
-                ts_init=item.ts_init,
-            )
+        if isinstance(item, (OrderBookDeltas, OrderBookDelta, TradeTick)):
+            iid = item.instrument_id
+            target = self._cached_prec.get(iid)
+            if target is None:
+                cached = self.engine.cache.instrument(iid)
+                if cached is None:
+                    return item
+                target = cached.price_precision
+                self._cached_prec[iid] = target
+            return _align_item_for_precision(item, target)
         return item
+
+    def run_aligned(self, aligned: list[Any]) -> None:
+        if self.faulted is not None or not aligned:
+            return
+
+        def step() -> None:
+            try:
+                self.engine.add_data(aligned, validate=False)
+                self.engine.run(streaming=True)
+            finally:
+                self.engine.clear_data()
+
+        self._guard(step)
 
     def run(self, data: list[Any]) -> None:
         if self.faulted is not None or not data:
@@ -452,11 +486,13 @@ class AccountEngine:
             eng_inst = _engine_instrument(instrument, max(ENGINE_PRICE_PRECISION, instrument.price_precision))
             self._guard(lambda: self.engine.add_instrument(eng_inst))
             self.instruments.add(iid)
+            self._cached_prec[iid] = eng_inst.price_precision
         else:
             cached = self.engine.cache.instrument(iid)
             if cached is None:
                 eng_inst = _engine_instrument(instrument, max(ENGINE_PRICE_PRECISION, instrument.price_precision))
                 self._guard(lambda: self.engine.add_instrument(eng_inst))
+                self._cached_prec[iid] = eng_inst.price_precision
             elif (
                 instrument.price_increment.raw != cached.price_increment.raw
                 or instrument.size_increment != cached.size_increment
@@ -464,6 +500,8 @@ class AccountEngine:
                 or instrument.taker_fee != cached.taker_fee
             ):
                 self.run([instrument])
+            else:
+                self._cached_prec[iid] = cached.price_precision
         epoch = feed.epoch(iid)
         if self.epochs.get(iid) == epoch:
             return
@@ -596,6 +634,26 @@ class AccountEngine:
                 po.maker_rebate += -commission
             po.liquidity.append(event.liquidity_side.name)
             po.fill_ts.append(event.ts_event)
+            if self._track_fill_events:
+                # 1-based monotonic sequence: caller sends last acknowledged cursor and receives seq > cursor.
+                self._fill_seq += 1
+                self._fill_events.append(
+                    {
+                        "seq": self._fill_seq,
+                        "order_id": po.order_id,
+                        "client_order_id": po.client_order_id,
+                        "token_id": po.token_id,
+                        "side": po.side,
+                        "qty": qty,
+                        "notional": qty * px,
+                        "avg_price": po.avg_px,
+                        "fee_usdc": commission if commission >= 0 else 0.0,
+                        "maker_rebate_usdc": -commission if commission < 0 else 0.0,
+                        "liquidity": event.liquidity_side.name,
+                        "ts_event_ns": int(event.ts_event),
+                        "status": po.cogni_status,
+                    }
+                )
             self.recorder.fill(self.key, po, event)
             log.info(
                 "order filled",
@@ -687,6 +745,17 @@ class AccountEngine:
             for po in filled[:limit]
         ]
 
+    def fill_events_since(self, cursor: int) -> tuple[int, list[dict[str, Any]]]:
+        """Return `(current_fill_seq, events)` with 1-based `seq > cursor` and
+        prune acknowledged entries only when `cursor <= self._fill_seq`."""
+        if cursor < 0:
+            raise VenueError(422, "invalid_fill_cursor")
+        if cursor > self._fill_seq:
+            return self._fill_seq, []
+        if cursor > 0 and self._fill_events:
+            self._fill_events = [e for e in self._fill_events if e["seq"] > cursor]
+        return self._fill_seq, list(self._fill_events)
+
 
 MarketSource = Callable[[str, Deadline], Awaitable[Any]]
 
@@ -703,6 +772,7 @@ class Venue:
         queue_position: bool,
         recorder: Optional[Recorder] = None,
         max_accounts: Optional[int] = None,
+        track_fill_events: bool = False,
     ) -> None:
         self.feed = feed
         self.recorder = recorder or Recorder.disabled()
@@ -715,6 +785,9 @@ class Venue:
         self.boot_id = boot_id
         self.queue_position = queue_position
         self.max_accounts = max_accounts
+        self._track_fill_events = track_fill_events
+        self._batching = False
+        self._batch_queues: dict[AccountEngine, list[Any]] = {}
         self.accounts: dict[str, AccountEngine] = {}
         self.token_engines: dict[InstrumentId, set[AccountEngine]] = {}
         self.markets: dict[str, Market] = {}
@@ -742,6 +815,7 @@ class Venue:
                 boot_id=self.boot_id,
                 queue_position=self.queue_position,
                 recorder=self.recorder,
+                track_fill_events=self._track_fill_events,
             )
             self.accounts[account_id] = account
         elif account.starting_balance != starting_balance:
@@ -838,6 +912,8 @@ class Venue:
     def prepare(self, account: AccountEngine, market: Market) -> None:
         """Book start for both tokens of the market on this account's engine.
         Call only from a synchronous command section right after wait_ready."""
+        if self._batch_queues:
+            self.flush_replay_batch()
         for iid in market.iids:
             if not self.feed.book_ready(iid):
                 raise VenueError(422, "paper_book_unavailable", "book_not_ready")
@@ -847,15 +923,66 @@ class Venue:
             raise VenueError(503, "paper_account_faulted")
         market.last_used_ns = time.time_ns()
 
+    # ── catalog-mode replay batching (live mode never sets _batching) ──────
+
+    def begin_replay_batch(self) -> None:
+        self._batching = True
+
+    def flush_replay_batch(self) -> None:
+        if not self._batch_queues:
+            return
+        pending = list(self._batch_queues.items())
+        self._batch_queues.clear()
+        for account, queue in pending:
+            if queue and account.faulted is None:
+                account.run_aligned(queue)
+
+    def end_replay_batch(self) -> None:
+        try:
+            self.flush_replay_batch()
+        finally:
+            self._batching = False
+
+    def _enqueue_aligned(self, account: AccountEngine, item: Any) -> None:
+        if account.faulted is not None:
+            return
+        queue = self._batch_queues.get(account)
+        if queue is None:
+            queue = []
+            self._batch_queues[account] = queue
+        queue.append(item)
+
+    def _align_shared_if_uniform(self, iid: InstrumentId, item: Any, holders: list[AccountEngine]) -> Optional[Any]:
+        """When every active holder caches `ENGINE_PRICE_PRECISION`, align once
+        and share the immutable item across all queues."""
+        if not holders:
+            return None
+        for account in holders:
+            if account.faulted is None and account.cached_precision(iid) != ENGINE_PRICE_PRECISION:
+                return None
+        return _align_item_for_precision(item, ENGINE_PRICE_PRECISION)
+
     # ── fan-out (called by the feed, on the owner loop) ────────────────────
 
     def on_deltas(self, deltas: OrderBookDeltas) -> None:
         self.recorder.deltas(deltas)
-        for account in list(self.token_engines.get(deltas.instrument_id, ())):
-            account.run([deltas])
+        holders = list(self.token_engines.get(deltas.instrument_id, ()))
+        if not holders:
+            return
+        if not self._batching:
+            for account in holders:
+                account.run([deltas])
+            return
+        shared = self._align_shared_if_uniform(deltas.instrument_id, deltas, holders)
+        for account in holders:
+            if account.faulted is not None:
+                continue
+            self._enqueue_aligned(account, shared if shared is not None else account._align_item(deltas))
 
     def on_instrument(self, instrument: Any) -> None:
         self.recorder.instrument(instrument)
+        if self._batching:
+            self.flush_replay_batch()
         for account in list(self.token_engines.get(instrument.id, ())):
             account.run([instrument])
 
@@ -864,13 +991,33 @@ class Venue:
         mirror = self._mirror(trade)
         holders = set(self.token_engines.get(trade.instrument_id, ()))
         mirror_holders = set(self.token_engines.get(mirror.instrument_id, ())) if mirror is not None else set()
-        for account in holders | mirror_holders:
-            batch = []
+        if not self._batching:
+            for account in holders | mirror_holders:
+                batch = []
+                if account in holders:
+                    batch.append(trade)
+                if account in mirror_holders:
+                    batch.append(mirror)
+                account.run(batch)
+            return
+        all_holders = holders | mirror_holders
+        if not all_holders:
+            return
+        trade_shared = self._align_shared_if_uniform(trade.instrument_id, trade, list(holders)) if holders else None
+        mirror_shared = (
+            self._align_shared_if_uniform(mirror.instrument_id, mirror, list(mirror_holders))
+            if mirror is not None and mirror_holders
+            else None
+        )
+        for account in all_holders:
+            if account.faulted is not None:
+                continue
             if account in holders:
-                batch.append(trade)
-            if account in mirror_holders:
-                batch.append(mirror)
-            account.run(batch)
+                self._enqueue_aligned(account, trade_shared if trade_shared is not None else account._align_item(trade))
+            if account in mirror_holders and mirror is not None:
+                self._enqueue_aligned(
+                    account, mirror_shared if mirror_shared is not None else account._align_item(mirror)
+                )
 
     def _mirror(self, trade: TradeTick) -> Optional[TradeTick]:
         """Mint-match mirror (paper-venue-parity): the print also lands on the

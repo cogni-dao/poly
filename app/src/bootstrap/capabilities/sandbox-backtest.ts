@@ -863,6 +863,7 @@ export function createSandboxBacktestCapability(
 						sinceHours: input.sinceHours,
 						waveMb: input.waveMb,
 						heapMb: input.heapMb,
+						cycleMs: input.cycleMs,
 						replayEngine: input.replayEngine,
 						skipParity: input.skipParity,
 						forceParity: input.forceParity,

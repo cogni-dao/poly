@@ -46,7 +46,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Optional
+from typing import Annotated, Any, AsyncIterator, Literal, Optional, Union
 
 import httpx
 import nautilus_trader
@@ -176,6 +176,40 @@ class ReplayAdvanceRequest(BaseModel):
 
     until_ns: Optional[StrictInt] = Field(None, ge=0)
     until_ms: Optional[StrictInt] = Field(None, ge=0)
+    include_state: StrictBool = False
+    depth_sample_ms: Optional[StrictInt] = Field(None, ge=100, le=5000)
+    max_depth_samples_per_token: StrictInt = Field(16, ge=1, le=64)
+    open_orders_accounts: Optional[list[str]] = Field(None, max_length=64)
+    fill_cursors: Optional[dict[str, StrictInt]] = None
+
+
+class ReplayCancelCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["cancel"]
+    account_id: str = Field(..., min_length=1)
+    starting_balance_usdc: float = Field(..., gt=0)
+    order_id: str = Field(..., min_length=1)
+    action_deadline_at_ms: Optional[int] = Field(None, gt=0)
+
+
+class ReplayPlaceMakerCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["place_maker"]
+    request: PlaceOrderRequest
+
+
+ReplayCommandItem = Annotated[
+    Union[ReplayCancelCommand, ReplayPlaceMakerCommand],
+    Field(discriminator="op"),
+]
+
+
+class ReplayCommandsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    commands: list[ReplayCommandItem] = Field(..., max_length=2048)
 
 
 def _catalog_boot_id(active_boot: str, generation: int) -> str:
@@ -191,6 +225,7 @@ _CATALOG_ALLOWED_ROUTES = frozenset({
     ("GET", "/readyz"),
     ("GET", "/version"),
     ("POST", "/replay/advance-v1"),
+    ("POST", "/replay/commands-v1"),
     ("GET", "/replay/state-v1"),
     ("POST", "/place-maker-order-v1"),
     ("GET", "/orders"),
@@ -485,6 +520,31 @@ def _bid_depth_within_2c(book: Any, bid_val: float | None) -> float | None:
     return float(total)
 
 
+def _snapshot_books(the_feed: Any) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    subscribed = sorted(the_feed._state().subscribed, key=str)
+    books: dict[str, dict[str, Any]] = {}
+    for iid in subscribed:
+        if not the_feed.book_ready(iid):
+            continue
+        book = the_feed.book(iid)
+        if book is None:
+            continue
+        bid_px = book.best_bid_price()
+        ask_px = book.best_ask_price()
+        bid_sz = book.best_bid_size()
+        ask_sz = book.best_ask_size()
+        bid_val = bid_px.as_double() if bid_px is not None else None
+        books[str(iid)] = {
+            "bid": bid_val,
+            "ask": ask_px.as_double() if ask_px is not None else None,
+            "bid_size": bid_sz.as_double() if bid_sz is not None else None,
+            "ask_size": ask_sz.as_double() if ask_sz is not None else None,
+            "bid_depth_2c": _bid_depth_within_2c(book, bid_val),
+            "epoch": the_feed.epoch(iid),
+        }
+    return [str(iid) for iid in subscribed], books
+
+
 def create_app(
     feed: Any = None, market_source: Any = None, recorder: Optional[Recorder] = None, slate_fetch: Any = None
 ) -> FastAPI:
@@ -525,13 +585,17 @@ def create_app(
                         queue_position=QUEUE_POSITION,
                         recorder=the_recorder,
                         max_accounts=catalog_max_accounts,
+                        track_fill_events=True,
                     )
                     the_feed.attach(fresh)
                     app.state.venue = fresh
 
                 the_feed: Any = CatalogFeed(discovered, catalog_opts, on_boot_change=on_boot_change)
+                the_feed.set_boot_id_fn(lambda: app.state.venue.boot_id if app.state.venue is not None else the_feed.active_boot)
             else:
                 the_feed = feed
+                if hasattr(the_feed, "set_boot_id_fn"):
+                    the_feed.set_boot_id_fn(lambda: app.state.venue.boot_id if app.state.venue is not None else BOOT_ID)
             the_recorder = Recorder.disabled("catalog_mode")
             the_source = market_source or _make_catalog_market_source(the_feed)
             venue_boot_id = (
@@ -564,6 +628,7 @@ def create_app(
             queue_position=QUEUE_POSITION,
             recorder=the_recorder,
             max_accounts=catalog_max_accounts,
+            track_fill_events=is_catalog,
         )
         the_feed.attach(venue)
         if hasattr(the_feed, "start"):
@@ -710,13 +775,21 @@ def create_app(
             raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
         if (req.until_ns is None) == (req.until_ms is None):
             raise HTTPException(status_code=422, detail="provide_exactly_one_of_until_ns_or_until_ms")
+        if req.fill_cursors is not None:
+            if len(req.fill_cursors) > 64 or any(v < 0 for v in req.fill_cursors.values()):
+                raise HTTPException(status_code=422, detail="invalid_fill_cursors")
         target_ns = req.until_ns if req.until_ns is not None else req.until_ms * 1_000_000
         async with _replay_guard():
-            the_feed = venue_of().feed
+            venue = venue_of()
+            the_feed = venue.feed
             if target_ns < the_feed.now_ns():
                 raise HTTPException(status_code=400, detail="replay_clock_cannot_move_backwards")
+            if hasattr(the_feed, "configure_depth_sampling"):
+                the_feed.configure_depth_sampling(req.depth_sample_ms, req.max_depth_samples_per_token)
             the_feed.play_until(target_ns)
-            return {
+            venue = venue_of()
+            the_feed = venue.feed
+            out: dict[str, Any] = {
                 "now_ns": the_feed.now_ns(),
                 "boot_id": the_feed.active_boot,
                 "exhausted": the_feed.exhausted,
@@ -725,6 +798,50 @@ def create_app(
                 "tape_gap_count": len(the_feed.tape_gaps),
                 "read_error_count": len(the_feed.read_errors),
             }
+            if req.include_state:
+                subscribed, books = _snapshot_books(the_feed)
+                out["subscribed"] = subscribed
+                out["books"] = books
+            if req.depth_sample_ms is not None and hasattr(the_feed, "drain_depth_frames"):
+                depth_frames, depth_invalidated = the_feed.drain_depth_frames()
+                out["depth_frames"] = depth_frames
+                out["depth_invalidated"] = depth_invalidated
+            if req.open_orders_accounts is not None:
+                active_boot = _active_boot_id()
+                oo_map: dict[str, dict[str, Any]] = {}
+                for aid in req.open_orders_accounts:
+                    try:
+                        acct = venue.get(aid)
+                    except VenueError as exc:
+                        oo_map[aid] = {"status": exc.status, "detail": exc.detail}
+                        continue
+                    if acct.faulted is not None:
+                        oo_map[aid] = {"status": 503, "detail": "paper_account_faulted"}
+                        continue
+                    open_orders = acct.open_orders()
+                    if any(po.gap_unknown for po in open_orders):
+                        oo_map[aid] = {"status": 503, "detail": ERROR_FEED_GAP_UNKNOWN}
+                        continue
+                    oo_map[aid] = {
+                        "status": 200,
+                        "orders": [_receipt(po, boot_id=active_boot) for po in open_orders],
+                    }
+                out["open_orders"] = oo_map
+            if req.fill_cursors is not None:
+                fills_map: dict[str, dict[str, Any]] = {}
+                for aid, sent_cursor in req.fill_cursors.items():
+                    try:
+                        acct = venue.get(aid)
+                    except VenueError as exc:
+                        fills_map[aid] = {"status": exc.status, "detail": exc.detail}
+                        continue
+                    if acct.faulted is not None:
+                        fills_map[aid] = {"status": 503, "detail": "paper_account_faulted"}
+                        continue
+                    cursor_out, events = acct.fill_events_since(sent_cursor)
+                    fills_map[aid] = {"status": 200, "cursor": cursor_out, "events": events}
+                out["fills"] = fills_map
+            return out
 
     @app.get("/replay/state-v1")
     async def replay_state() -> dict[str, Any]:
@@ -732,32 +849,12 @@ def create_app(
             raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
         async with _replay_guard():
             the_feed = venue_of().feed
-            subscribed = sorted(the_feed._state().subscribed, key=str)
-            books: dict[str, dict[str, Any]] = {}
-            for iid in subscribed:
-                if not the_feed.book_ready(iid):
-                    continue
-                book = the_feed.book(iid)
-                if book is None:
-                    continue
-                bid_px = book.best_bid_price()
-                ask_px = book.best_ask_price()
-                bid_sz = book.best_bid_size()
-                ask_sz = book.best_ask_size()
-                bid_val = bid_px.as_double() if bid_px is not None else None
-                books[str(iid)] = {
-                    "bid": bid_val,
-                    "ask": ask_px.as_double() if ask_px is not None else None,
-                    "bid_size": bid_sz.as_double() if bid_sz is not None else None,
-                    "ask_size": ask_sz.as_double() if ask_sz is not None else None,
-                    "bid_depth_2c": _bid_depth_within_2c(book, bid_val),
-                    "epoch": the_feed.epoch(iid),
-                }
+            subscribed, books = _snapshot_books(the_feed)
             return {
                 "now_ns": the_feed.now_ns(),
                 "boot_id": the_feed.active_boot,
                 "exhausted": the_feed.exhausted,
-                "subscribed": [str(iid) for iid in subscribed],
+                "subscribed": subscribed,
                 "books": books,
             }
 
@@ -772,7 +869,9 @@ def create_app(
             return "insufficient_balance" if "FREE_BALANCE" in (exc.reason or "") else "paper_order_rejected"
         return exc.detail
 
-    async def place(req: PlaceOrderRequest, mode: str) -> dict[str, Any]:
+    async def _place_unlocked(req: PlaceOrderRequest, mode: str) -> dict[str, Any]:
+        """Execute one order without acquiring `_replay_guard()` so both single
+        routes and `POST /replay/commands-v1` share identical semantics."""
         maker, taker = mode == MAKER, mode == TAKER
         deadline = _deadline(
             req.action_deadline_at_ms, MAKER_ACTION_SECONDS if mode != ORDINARY else DEFAULT_ACTION_SECONDS
@@ -780,116 +879,119 @@ def create_app(
         stamp: Optional[tuple[int, int]] = None
         token_seen: Optional[str] = None
 
-        async with _replay_guard():
-            venue = venue_of()
-            rec = venue.recorder
-            received_ns = venue.feed.now_ns()
+        venue = venue_of()
+        rec = venue.recorder
+        received_ns = venue.feed.now_ns()
 
-            def record(result: str, status: int, code: Optional[str] = None, po: Optional[PaperOrder] = None) -> None:
-                if not rec.enabled:
-                    return
-                rec.command(
-                    command=_COMMAND_NAME[mode],
-                    account_hash=account_key(req.account_id),
-                    received_ns=received_ns,
-                    result=result,
-                    http_status=status,
-                    code=code,
-                    stamp=stamp,
-                    client_order_id=req.client_order_id,
-                    order_id=po.order_id if po is not None else None,
-                    market_id=req.market_id,
-                    token_id=token_seen or req.token_id,
-                    outcome=req.outcome,
-                    side=req.side,
-                    size_usdc=req.size_usdc,
-                    limit_price=req.limit_price,
-                    post_only=maker,
-                    fill_or_kill=taker,
-                    request={
-                        "action_deadline_at_ms": req.action_deadline_at_ms,
-                        "starting_balance_usdc": req.starting_balance_usdc,
-                        "attributes": req.attributes,
-                    },
-                    receipt=_receipt(po, boot_id=venue.boot_id if app.state.feed_mode == "catalog" else BOOT_ID) if po is not None else None,
-                )
+        def record(result: str, status: int, code: Optional[str] = None, po: Optional[PaperOrder] = None) -> None:
+            if not rec.enabled:
+                return
+            rec.command(
+                command=_COMMAND_NAME[mode],
+                account_hash=account_key(req.account_id),
+                received_ns=received_ns,
+                result=result,
+                http_status=status,
+                code=code,
+                stamp=stamp,
+                client_order_id=req.client_order_id,
+                order_id=po.order_id if po is not None else None,
+                market_id=req.market_id,
+                token_id=token_seen or req.token_id,
+                outcome=req.outcome,
+                side=req.side,
+                size_usdc=req.size_usdc,
+                limit_price=req.limit_price,
+                post_only=maker,
+                fill_or_kill=taker,
+                request={
+                    "action_deadline_at_ms": req.action_deadline_at_ms,
+                    "starting_balance_usdc": req.starting_balance_usdc,
+                    "attributes": req.attributes,
+                },
+                receipt=_receipt(po, boot_id=venue.boot_id if app.state.feed_mode == "catalog" else BOOT_ID) if po is not None else None,
+            )
 
-            try:
-                account = account_of(venue, req.account_id, req.starting_balance_usdc)
-                condition = _condition_of(req)
-                market = await venue.market(condition, deadline)
-                iid, token = _leg(req, market, condition, mode)
-                token_seen = token
-                if app.state.feed_mode == "catalog":
-                    if not all(venue.feed.book_ready(i) for i in market.iids):
-                        raise VenueError(422, "paper_book_unavailable", "book_not_ready")
-                    market.last_used_ns = venue.feed.now_ns()
-                    venue.subscribed.add(market.condition_id)
-                elif not await venue.wait_ready(market, deadline):
+        try:
+            account = account_of(venue, req.account_id, req.starting_balance_usdc)
+            condition = _condition_of(req)
+            market = await venue.market(condition, deadline)
+            iid, token = _leg(req, market, condition, mode)
+            token_seen = token
+            if app.state.feed_mode == "catalog":
+                if not all(venue.feed.book_ready(i) for i in market.iids):
                     raise VenueError(422, "paper_book_unavailable", "book_not_ready")
-                # Synchronous from here: no later event can interleave
-                # (COMMANDS_AT_RECEIPT), and expired work never starts.
-                deadline.remaining()
-                venue.prepare(account, market)
-                stamp = rec.stamp()  # ordered before the fills this command causes
-                po = account.place(
-                    instrument=venue.feed.instrument(iid),
-                    side=req.side,
-                    size_usdc=req.size_usdc,
-                    limit_price=req.limit_price,
-                    post_only=maker,
-                    client_order_id=req.client_order_id,
-                    market_id=req.market_id,
-                    token_id=token,
-                    outcome=req.outcome,
-                    now_iso=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                    fill_or_kill=taker,
-                )
-                if taker and po.cogni_status != "filled":
-                    # NautilusTrader killed the FOK: the levels at or under the cap
-                    # could not fill the whole quantity. A FOK never rests.
-                    if po.filled_shares > 0 or po.is_open:
-                        raise VenueError(502, "paper_taker_fill_incoherent", po.status.name)
-                    raise VenueError(409, ERROR_FOK_NO_MATCH, po.status.name)
-            except TimeoutError:
-                record("expired", 504, ERROR_ACTION_EXPIRED)
-                raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
-            except VenueError as exc:
-                detail = exc.detail
-                if maker and exc.status == 422:
-                    detail = ERROR_MAKER_REFUSED
-                elif taker and exc.status == 422:
-                    detail = _taker_refusal(exc)
-                record("refused", exc.status, f"{detail}:{exc.reason}" if exc.reason else str(detail))
-                log.info(
-                    "place_order refused",
-                    extra={
-                        "event": EVENT_PLACE_ERROR,
-                        "errorCode": detail,
-                        "reason": exc.reason,
-                        "client_order_id": req.client_order_id,
-                        "mode": mode,
-                    },
-                )
-                raise HTTPException(status_code=exc.status, detail=detail)
+                market.last_used_ns = venue.feed.now_ns()
+                venue.subscribed.add(market.condition_id)
+            elif not await venue.wait_ready(market, deadline):
+                raise VenueError(422, "paper_book_unavailable", "book_not_ready")
+            # Synchronous from here: no later event can interleave
+            # (COMMANDS_AT_RECEIPT), and expired work never starts.
+            deadline.remaining()
+            venue.prepare(account, market)
+            stamp = rec.stamp()  # ordered before the fills this command causes
+            po = account.place(
+                instrument=venue.feed.instrument(iid),
+                side=req.side,
+                size_usdc=req.size_usdc,
+                limit_price=req.limit_price,
+                post_only=maker,
+                client_order_id=req.client_order_id,
+                market_id=req.market_id,
+                token_id=token,
+                outcome=req.outcome,
+                now_iso=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                fill_or_kill=taker,
+            )
+            if taker and po.cogni_status != "filled":
+                # NautilusTrader killed the FOK: the levels at or under the cap
+                # could not fill the whole quantity. A FOK never rests.
+                if po.filled_shares > 0 or po.is_open:
+                    raise VenueError(502, "paper_taker_fill_incoherent", po.status.name)
+                raise VenueError(409, ERROR_FOK_NO_MATCH, po.status.name)
+        except TimeoutError:
+            record("expired", 504, ERROR_ACTION_EXPIRED)
+            raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
+        except VenueError as exc:
+            detail = exc.detail
+            if maker and exc.status == 422:
+                detail = ERROR_MAKER_REFUSED
+            elif taker and exc.status == 422:
+                detail = _taker_refusal(exc)
+            record("refused", exc.status, f"{detail}:{exc.reason}" if exc.reason else str(detail))
             log.info(
-                "order placed",
+                "place_order refused",
                 extra={
-                    "event": EVENT_PLACE_COMPLETE,
-                    "order_id": po.order_id,
+                    "event": EVENT_PLACE_ERROR,
+                    "errorCode": detail,
+                    "reason": exc.reason,
                     "client_order_id": req.client_order_id,
-                    "status": po.cogni_status,
-                    "side": req.side,
-                    "size_usdc": req.size_usdc,
-                    "limit_price": req.limit_price,
-                    "token_id": token,
                     "mode": mode,
-                    "fill_price": po.avg_px,
-                    "fees_usdc": po.fees_paid,
                 },
             )
-            record("accepted", 200, po=po)
-            return _receipt(po, boot_id=venue.boot_id if app.state.feed_mode == "catalog" else BOOT_ID)
+            raise HTTPException(status_code=exc.status, detail=detail)
+        log.info(
+            "order placed",
+            extra={
+                "event": EVENT_PLACE_COMPLETE,
+                "order_id": po.order_id,
+                "client_order_id": req.client_order_id,
+                "status": po.cogni_status,
+                "side": req.side,
+                "size_usdc": req.size_usdc,
+                "limit_price": req.limit_price,
+                "token_id": token,
+                "mode": mode,
+                "fill_price": po.avg_px,
+                "fees_usdc": po.fees_paid,
+            },
+        )
+        record("accepted", 200, po=po)
+        return _receipt(po, boot_id=venue.boot_id if app.state.feed_mode == "catalog" else BOOT_ID)
+
+    async def place(req: PlaceOrderRequest, mode: str) -> dict[str, Any]:
+        async with _replay_guard():
+            return await _place_unlocked(req, mode)
 
     @app.post("/place-order")
     async def place_order(req: PlaceOrderRequest) -> dict[str, Any]:
@@ -918,6 +1020,135 @@ def create_app(
         except TimeoutError:
             raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
 
+    async def _cancel_unlocked(
+        order_id: str,
+        account_id: str,
+        starting_balance_usdc: float,
+        action_deadline_at_ms: Optional[int] = None,
+    ) -> None:
+        venue = venue_of()
+        account = account_of(venue, account_id, starting_balance_usdc)
+        rec = venue.recorder
+        received_ns = venue.feed.now_ns()
+        stamp: Optional[tuple[int, int]] = None
+        po = account.orders.get(order_id)
+
+        def record(result: str, status: int, code: Optional[str] = None) -> None:
+            if not rec.enabled:
+                return
+            rec.command(
+                command="cancel",
+                account_hash=account.key,
+                received_ns=received_ns,
+                result=result,
+                http_status=status,
+                code=code,
+                stamp=stamp,
+                client_order_id=po.client_order_id if po is not None else "",
+                order_id=order_id,
+                market_id=po.market_id if po is not None else "",
+                token_id=po.token_id if po is not None else None,
+                outcome=po.outcome if po is not None else "",
+                side=po.side if po is not None else "",
+                request={"action_deadline_at_ms": action_deadline_at_ms},
+            )
+
+        if po is None:
+            exc = _missing_order(order_id, account, current_boot=_active_boot_id())
+            record("refused", exc.status_code, ERROR_SIMULATOR_STATE_LOST if exc.status_code == 410 else ERROR_NOT_FOUND)
+            raise exc
+        try:
+            await settled(venue, action_deadline_at_ms)
+        except HTTPException as exc:
+            record("expired", exc.status_code, ERROR_ACTION_EXPIRED)
+            raise
+        if action_deadline_at_ms is not None and time.time() * 1000 >= action_deadline_at_ms:
+            record("expired", 504, ERROR_ACTION_EXPIRED)
+            raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
+        stamp = rec.stamp()
+        canceled = account.cancel(po)
+        if account.faulted is not None:
+            record("refused", 503, "paper_account_faulted")
+            raise HTTPException(status_code=503, detail="paper_account_faulted")
+        if not canceled:
+            record("not_open", 404, ERROR_NOT_FOUND)
+            raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+        record("canceled", 204)
+        log.info(
+            "order cancelled",
+            extra={"event": EVENT_CANCEL_COMPLETE, "order_id": order_id, "client_order_id": po.client_order_id},
+        )
+
+    @app.post("/replay/commands-v1")
+    async def replay_commands(request: Request) -> dict[str, Any]:
+        """Catalog-only sequential command batch sharing unlocked place/cancel helpers."""
+        if app.state.feed_mode != "catalog":
+            raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+        try:
+            raw_body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=422, detail="invalid_json") from exc
+        try:
+            req = ReplayCommandsRequest.model_validate(raw_body)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
+        async with _replay_guard():
+            results: list[dict[str, Any]] = []
+            for idx, cmd in enumerate(req.commands):
+                if isinstance(cmd, ReplayCancelCommand):
+                    try:
+                        await _cancel_unlocked(
+                            cmd.order_id,
+                            cmd.account_id,
+                            cmd.starting_balance_usdc,
+                            cmd.action_deadline_at_ms,
+                        )
+                        results.append({"index": idx, "op": "cancel", "status": 204, "boot_id": _active_boot_id()})
+                    except HTTPException as exc:
+                        results.append(
+                            {
+                                "index": idx,
+                                "op": "cancel",
+                                "status": exc.status_code,
+                                "boot_id": _active_boot_id(),
+                                "detail": exc.detail,
+                            }
+                        )
+                else:
+                    if cmd.request.maker_post_only is not True:
+                        results.append(
+                            {
+                                "index": idx,
+                                "op": "place_maker",
+                                "status": 422,
+                                "boot_id": _active_boot_id(),
+                                "detail": "paper_maker_required",
+                            }
+                        )
+                        continue
+                    try:
+                        receipt = await _place_unlocked(cmd.request, MAKER)
+                        results.append(
+                            {
+                                "index": idx,
+                                "op": "place_maker",
+                                "status": 200,
+                                "boot_id": _active_boot_id(),
+                                "body": receipt,
+                            }
+                        )
+                    except HTTPException as exc:
+                        results.append(
+                            {
+                                "index": idx,
+                                "op": "place_maker",
+                                "status": exc.status_code,
+                                "boot_id": _active_boot_id(),
+                                "detail": exc.detail,
+                            }
+                        )
+            return {"boot_id": _active_boot_id(), "results": results}
+
     @app.post("/orders/{order_id}/cancel")
     async def cancel_order(
         order_id: str,
@@ -926,58 +1157,7 @@ def create_app(
         action_deadline_at_ms: Optional[int] = None,
     ) -> Response:
         async with _replay_guard():
-            venue = venue_of()
-            account = account_of(venue, account_id, starting_balance_usdc)
-            rec = venue.recorder
-            received_ns = venue.feed.now_ns()
-            stamp: Optional[tuple[int, int]] = None
-            po = account.orders.get(order_id)
-
-            def record(result: str, status: int, code: Optional[str] = None) -> None:
-                if not rec.enabled:
-                    return
-                rec.command(
-                    command="cancel",
-                    account_hash=account.key,
-                    received_ns=received_ns,
-                    result=result,
-                    http_status=status,
-                    code=code,
-                    stamp=stamp,
-                    client_order_id=po.client_order_id if po is not None else "",
-                    order_id=order_id,
-                    market_id=po.market_id if po is not None else "",
-                    token_id=po.token_id if po is not None else None,
-                    outcome=po.outcome if po is not None else "",
-                    side=po.side if po is not None else "",
-                    request={"action_deadline_at_ms": action_deadline_at_ms},
-                )
-
-            if po is None:
-                exc = _missing_order(order_id, account, current_boot=_active_boot_id())
-                record("refused", exc.status_code, ERROR_SIMULATOR_STATE_LOST if exc.status_code == 410 else ERROR_NOT_FOUND)
-                raise exc
-            try:
-                await settled(venue, action_deadline_at_ms)
-            except HTTPException as exc:
-                record("expired", exc.status_code, ERROR_ACTION_EXPIRED)
-                raise
-            if action_deadline_at_ms is not None and time.time() * 1000 >= action_deadline_at_ms:
-                record("expired", 504, ERROR_ACTION_EXPIRED)
-                raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
-            stamp = rec.stamp()
-            canceled = account.cancel(po)
-            if account.faulted is not None:
-                record("refused", 503, "paper_account_faulted")
-                raise HTTPException(status_code=503, detail="paper_account_faulted")
-            if not canceled:
-                record("not_open", 404, ERROR_NOT_FOUND)
-                raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
-            record("canceled", 204)
-            log.info(
-                "order cancelled",
-                extra={"event": EVENT_CANCEL_COMPLETE, "order_id": order_id, "client_order_id": po.client_order_id},
-            )
+            await _cancel_unlocked(order_id, account_id, starting_balance_usdc, action_deadline_at_ms)
             return Response(status_code=204)
 
     @app.get("/orders")

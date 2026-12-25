@@ -40,9 +40,10 @@ from __future__ import annotations
 import heapq
 import json
 import logging
+import math
 import os
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Optional
@@ -171,6 +172,20 @@ class TapeRoot:
         self.end_ns = max(ends) if ends else (max(seen) if seen else 0)
 
 
+def bid_depth_within_2c(book: Any, bid_val: float | None) -> float | None:
+    """Sum positive finite bid liquidity within 2 cents of `bid_val`."""
+    if bid_val is None or not math.isfinite(bid_val):
+        return None
+    cutoff = bid_val - 0.02 - 1e-9
+    total = 0.0
+    for lvl in book.bids():
+        px = lvl.price.as_double()
+        sz = float(lvl.size())
+        if math.isfinite(px) and math.isfinite(sz) and sz > 0 and px >= cutoff:
+            total += sz
+    return float(total)
+
+
 class _BootState:
     """What one boot's live feed knew: books, raw-book readiness, epochs."""
 
@@ -204,6 +219,12 @@ class CatalogFeed:
         self._states = [_BootState() for _ in self.roots]
         self._active = 0
         self._seen_boot_start = [False] * len(self.roots)
+        self._boot_id_fn: Optional[Callable[[], str]] = None
+        self._depth_sample_ms: Optional[int] = None
+        self._max_depth_samples = 16
+        self._depth_frames: dict[str, deque[dict[str, Any]]] = {}
+        self._depth_invalidated: set[str] = set()
+        self._last_depth_ms: dict[str, int] = {}
         self.start_ns = min((r.start_ns for r in self.roots), default=0)
         self.end_ns = max((r.end_ns for r in self.roots), default=0)
         self._now = self.start_ns
@@ -296,6 +317,99 @@ class CatalogFeed:
     def attach(self, venue: Any) -> None:
         self.venue = venue
 
+    def set_boot_id_fn(self, fn: Callable[[], str]) -> None:
+        self._boot_id_fn = fn
+
+    def _current_boot_id(self) -> str:
+        if self._boot_id_fn is not None:
+            return self._boot_id_fn()
+        return self.active_boot
+
+    def configure_depth_sampling(self, depth_sample_ms: Optional[int], max_samples: int = 16) -> None:
+        if self._depth_sample_ms != depth_sample_ms or self._max_depth_samples != max_samples:
+            self._depth_sample_ms = depth_sample_ms
+            self._max_depth_samples = max_samples
+            self._depth_frames.clear()
+            self._depth_invalidated.clear()
+            self._last_depth_ms.clear()
+
+    def drain_depth_frames(self) -> tuple[dict[str, list[dict[str, Any]]], list[str]]:
+        frames = {key: list(dq) for key, dq in sorted(self._depth_frames.items()) if dq}
+        invalidated = sorted(self._depth_invalidated)
+        self._depth_frames.clear()
+        self._depth_invalidated.clear()
+        return frames, invalidated
+
+    def _invalidate_depth(self, iid: InstrumentId, ts_ns: int) -> None:
+        if self._depth_sample_ms is None:
+            return
+        key = str(iid)
+        self._last_depth_ms.pop(key, None)
+        self._depth_invalidated.add(key)
+        dq = self._depth_frames.get(key)
+        if dq is None:
+            dq = deque(maxlen=self._max_depth_samples)
+            self._depth_frames[key] = dq
+        else:
+            # Clear prior buffered samples so no stale pre-invalid frame survives.
+            dq.clear()
+        dq.append(
+            {
+                "t": ts_ns // 1_000_000,
+                "bid": None,
+                "ask": None,
+                "bid_depth_2c": None,
+                "epoch": self.epoch(iid),
+                "boot_id": self._current_boot_id(),
+                "invalid": True,
+            }
+        )
+
+    def _maybe_sample_depth(self, iid: InstrumentId, book: OrderBook, ts_ns: int) -> None:
+        if self._depth_sample_ms is None or not self.book_ready(iid):
+            return
+        bid_px = book.best_bid_price()
+        ask_px = book.best_ask_price()
+        bid_val = bid_px.as_double() if bid_px is not None else None
+        ask_val = ask_px.as_double() if ask_px is not None else None
+        if (
+            bid_val is None
+            or ask_val is None
+            or not math.isfinite(bid_val)
+            or not math.isfinite(ask_val)
+            or ask_val <= bid_val
+        ):
+            self._invalidate_depth(iid, ts_ns)
+            return
+        depth = bid_depth_within_2c(book, bid_val)
+        if depth is None or not math.isfinite(depth) or depth < 0:
+            self._invalidate_depth(iid, ts_ns)
+            return
+        ev_ms = ts_ns // 1_000_000
+        key = str(iid)
+        prev_ms = self._last_depth_ms.get(key)
+        if prev_ms is not None and ev_ms - prev_ms < self._depth_sample_ms:
+            return
+        self._last_depth_ms[key] = ev_ms
+        dq = self._depth_frames.get(key)
+        if dq is None:
+            dq = deque(maxlen=self._max_depth_samples)
+            self._depth_frames[key] = dq
+        dq.append(
+            {
+                "t": ev_ms,
+                "bid": bid_val,
+                "ask": ask_val,
+                "bid_depth_2c": depth,
+                "epoch": self.epoch(iid),
+                "boot_id": self._current_boot_id(),
+            }
+        )
+
+    def _flush_venue(self) -> None:
+        if self.venue is not None and hasattr(self.venue, "flush_replay_batch"):
+            self.venue.flush_replay_batch()
+
     def now_ns(self) -> int:
         return self._now
 
@@ -337,17 +451,24 @@ class CatalogFeed:
         """Deliver every recorded event at or before `ns` and set the clock to
         `ns`. Returns the number of events consumed."""
         n = 0
-        while self._head is not None and self._head[0] <= ns:
-            ev = self._head
-            self._head = next(self._merged, None)
-            if ev[0] > self.roots[ev[3]].end_ns:
-                continue  # after that boot's end: nothing the live process served
-            self._switch_boot(ev[0])
-            self._now = max(self._now, ev[0])
-            self._apply(ev)
-            n += 1
-        self._switch_boot(ns)
-        self._now = max(self._now, ns)
+        use_batch = self.venue is not None and hasattr(self.venue, "begin_replay_batch")
+        if use_batch:
+            self.venue.begin_replay_batch()
+        try:
+            while self._head is not None and self._head[0] <= ns:
+                ev = self._head
+                self._head = next(self._merged, None)
+                if ev[0] > self.roots[ev[3]].end_ns:
+                    continue  # after that boot's end: nothing the live process served
+                self._switch_boot(ev[0])
+                self._now = max(self._now, ev[0])
+                self._apply(ev)
+                n += 1
+            self._switch_boot(ns)
+            self._now = max(self._now, ns)
+        finally:
+            if use_batch:
+                self.venue.end_replay_batch()
         return n
 
     def drain(self) -> int:
@@ -358,6 +479,12 @@ class CatalogFeed:
             self._change_boot(self._active + 1, ts)
 
     def _change_boot(self, new: int, ts: int) -> None:
+        # Flush barrier 1: drain pre-reset fills on the outgoing Venue before disposal.
+        self._flush_venue()
+        # Clear all buffered sub-cycle depth frames & timers across boot boundaries.
+        self._depth_frames.clear()
+        self._depth_invalidated.clear()
+        self._last_depth_ms.clear()
         old = self._active
         self.boot_changes.append({"at_ns": ts, "from": self.roots[old].boot_id, "to": self.roots[new].boot_id})
         self._active = new
@@ -365,16 +492,21 @@ class CatalogFeed:
             self._states[new] = _BootState()
         if self.on_boot_change is not None:
             self.on_boot_change(old, new, ts)
+            if self.venue is not None and hasattr(self.venue, "begin_replay_batch"):
+                self.venue.begin_replay_batch()
 
     # ── applying one recorded event ─────────────────────────────────────────
 
     def _apply(self, ev: tuple) -> None:
-        _, _, _, idx, kind, obj = ev
+        ts_ns, _, _, idx, kind, obj = ev
         state = self._states[idx]
         live = idx == self._active and self.venue is not None
         if kind == "marker":
             self._marker(idx, state, obj, live)
         elif kind == "instrument":
+            # Flush barrier 4: drain events before fee/tick/precision metadata changes.
+            if live:
+                self._flush_venue()
             state.instruments[obj.id] = obj
             self.instrument_updates += 1
             if live:
@@ -390,6 +522,7 @@ class CatalogFeed:
                 self.read_errors.append(f"apply_deltas:{iid}:{type(exc).__name__}: {exc}"[:240])
                 return
             if live:
+                self._maybe_sample_depth(iid, book, ts_ns)
                 self.venue.on_deltas(obj)
         elif live:
             self.venue.on_trade(obj)
@@ -408,10 +541,17 @@ class CatalogFeed:
                     self._states[idx] = _BootState()
             self._seen_boot_start[idx] = True
         elif kind == "subscribe" and iid is not None:
+            # Flush barrier 5: drain events and invalidate depth before epoch bump / raw discard.
+            if live:
+                self._flush_venue()
+                self._invalidate_depth(iid, m["ts_ns"])
             state.subscribed.add(iid)
             state.raw.discard(iid)
             state.epochs[iid] += 1
         elif kind == "unsubscribe" and iid is not None:
+            if live:
+                self._flush_venue()
+                self._invalidate_depth(iid, m["ts_ns"])
             state.subscribed.discard(iid)
             state.raw.discard(iid)
             state.epochs[iid] += 1
@@ -421,6 +561,10 @@ class CatalogFeed:
             state.subscribed.add(iid)
             state.raw.add(iid)
         elif kind == "book_reset" and iid is not None:
+            # Flush barrier 3: drain deltas and invalidate depth before dropping OrderBook.
+            if live:
+                self._flush_venue()
+                self._invalidate_depth(iid, m["ts_ns"])
             # NautilusTrader drops its local book on a tick-size change and the
             # next raw snapshot starts it afresh, at the new price precision.
             state.raw.discard(iid)
@@ -429,6 +573,10 @@ class CatalogFeed:
         elif kind == "gap":
             cause = detail.get("cause")
             if cause == "feed" and iid is not None:
+                # Flush barrier 2: drain pre-gap fills before taint_open().
+                if live:
+                    self._flush_venue()
+                    self._invalidate_depth(iid, m["ts_ns"])
                 state.raw.discard(iid)
                 state.epochs[iid] += 1
                 if live:

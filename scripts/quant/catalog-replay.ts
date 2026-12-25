@@ -404,9 +404,10 @@ async function main(): Promise<void> {
 	if (
 		!Number.isFinite(args.cycleMs) ||
 		!Number.isInteger(args.cycleMs) ||
-		args.cycleMs < 1
+		args.cycleMs < 1_000 ||
+		args.cycleMs > 60_000
 	) {
-		throw new Error("--cycle-ms must be a positive integer >= 1");
+		throw new Error("--cycle-ms must be an integer between 1000 and 60000");
 	}
 	if (
 		!(args.startingBalanceUsdc > 0) ||
@@ -533,6 +534,7 @@ async function main(): Promise<void> {
 				cycleMs: args.cycleMs,
 				startingBalanceUsdc: args.startingBalanceUsdc,
 				markoutsMs: DEFAULT_CATALOG_REPLAY_OPTIONS.markoutsMs,
+				depthSampleMs: 500,
 			},
 		);
 
