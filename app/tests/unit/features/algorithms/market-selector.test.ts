@@ -32,6 +32,7 @@ import {
 	MARKET_RANKER_MAX_MARKETS_PER_EVENT,
 	MARKET_RANKER_V1_6,
 	MARKET_RANKER_V1_7,
+	MARKET_RANKER_V1_8,
 	MARKET_RANKER_VERSION,
 	MARKET_RANKER_VERSIONS,
 	rankMarketsAtVersion,
@@ -258,6 +259,19 @@ const VERSION_PINS: Readonly<
 			"7eba5d2ddbed32b0debe3396e2801dcfd6445f4e46bf6b6609a3c6b25df6cbf7",
 		],
 	},
+	// task.1791071315: v1.8 extends v1.7 with blockedSports: ["soccer"] (config-only).
+	"market-ranker/v1.8": {
+		config:
+			"sha256:607e48b790bdd1d1812e68972f6d7260b0e8058c3bc5195b03aaf55958afe5df",
+		selection: [
+			"915e540b33361bc5b3875ca649051754d4bb3e7fd4f26a3b670e874c1f562b97",
+			"93b94b6600a633434c1282c4f221d328daa339506dc74a1cfd8ad9c1432cb740",
+			"22036b194141a0c6976cca37b81aabbc1c28e16c728286eb6a61d9bc4c59bf8c",
+			"fc894fca025de807b32e8f6296f20f33fe22130cda0707d655ea95571d72241c",
+			"8f5bb265c42bba69f91a44fb7e25453c26c0525e8a6949d254dc9ce6827bddd6",
+			"e8a382275722757cf0527a89ef3929bfba5b691edecb55f87f67b39f40591188",
+		],
+	},
 };
 
 /**
@@ -275,6 +289,7 @@ const MARKET_TYPE_PINS: Readonly<
 	"market-ranker/v1.5": ["moneyline", "spreads", "totals"],
 	"market-ranker/v1.6": ["moneyline", "spreads", "totals"],
 	"market-ranker/v1.7": ["moneyline", "totals"],
+	"market-ranker/v1.8": ["moneyline", "totals"],
 };
 
 /**
@@ -291,6 +306,7 @@ const MAX_MARKETS_PER_EVENT_PINS: Readonly<Record<string, number | undefined>> =
 		"market-ranker/v1.5": 1,
 		"market-ranker/v1.6": 1,
 		"market-ranker/v1.7": 1,
+		"market-ranker/v1.8": 1,
 	};
 
 const snapshotRequests = snapshots.flatMap(([, snapshot]) =>
@@ -1004,6 +1020,121 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 		]);
 		expect(heldOut.live).toEqual([evASpread.conditionId, evBMl.conditionId]);
 		expect(heldOut.admit).toEqual([evBMl.conditionId]);
+
+		expect(MARKET_RANKER_ABSENT_VERSION).toBe("market-ranker/v1.2");
+		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
+			logicalTreeHash([PLANNER_DIR, RANKER_RULES_DIR]),
+		);
+	});
+
+	it("v1.8 blocks soccer while preserving v1.7, non-soccer/unknown sports, HELD_PRESERVATION, and digest (task.1791071315)", () => {
+		const v17 = resolveMarketRankerVersion(MARKET_RANKER_V1_7);
+		const v18 = resolveMarketRankerVersion(MARKET_RANKER_V1_8);
+		if (!v17 || !v18) throw new Error("v1.7 and v1.8 must resolve");
+
+		expect(v18.config.blockedSports).toEqual(["soccer"]);
+		expect({ ...v18.config, blockedSports: [] }).toEqual(v17.config);
+		expect(v18.marketTypes).toEqual(["moneyline", "totals"]);
+		expect(v18.maxMarketsPerEvent).toBe(1);
+		// v1.7 stays byte-identical.
+		expect(v17.config.blockedSports).toEqual([]);
+
+		// Real snapshots: v1.8 ranks 0 soccer rows while v1.7 ranks > 0.
+		const soccerAt = (version: typeof v17) =>
+			snapshotRequests.reduce(
+				(n, request) =>
+					n +
+					rankMarketsAtVersion(version, request).ranked.filter(
+						(m) => m.sport.trim().toLowerCase() === "soccer",
+					).length,
+				0,
+			);
+		expect(soccerAt(v17)).toBe(25);
+		expect(soccerAt(v18)).toBe(0);
+
+		const nowMs = Date.parse("2026-12-25T18:00:00Z");
+		const mk = (
+			id: string,
+			eventSlug: string,
+			sport: string,
+			marketType = "moneyline",
+			liquidityUsd = 100_000,
+			volumeUsd = 100_000,
+		): MarketRankInput => ({
+			conditionId: `0x${id.padStart(64, "0")}`,
+			eventSlug,
+			sport,
+			marketType,
+			bestBid: 0.49,
+			bestAsk: 0.51,
+			liquidityUsd,
+			volumeUsd,
+			startedAtMs: nowMs - 30 * 60_000,
+			negRisk: false,
+		});
+
+		const blocked = [
+			mk("1", "idn1-mau-per-2026-12-25", "soccer"),
+			mk("2", "tha1-ras-pra-2026-12-25", "SOCCER", "totals"),
+			mk("3", "uae1-itt-bny-2026-12-25", " soccer "),
+			mk("4", "grc-ari-gnv-2026-12-25", "soccer"),
+		];
+		const allowed = [
+			mk("5", "nba-bos-lal-2026-12-25", "nba"),
+			mk("6", "cbb-kan-duk-2026-12-25", "cbb"),
+			mk("7", "itf-a-b-2026-12-25", "itf"),
+			mk("8", "cs2-navi-faze-2026-12-25", "cs2"),
+			mk("9", "dota2-spirit-gg-2026-12-25", "dota2"),
+			mk("10", "utr-x-y-2026-12-25", "utr"),
+			mk("11", "khl-sib-adm-2026-12-25", "khl"),
+		];
+		const emptySport = mk("12", "unknown-a-b-2026-12-25", "");
+
+		const out = rankMarketsAtVersion(v18, {
+			markets: [...blocked, ...allowed, emptySport],
+			nowMs,
+			liveSlots: 20,
+			paperSlots: 0,
+			held: [],
+		});
+		expect(out.ranked.map((m) => m.conditionId).sort()).toEqual(
+			allowed.map((m) => m.conditionId).sort(),
+		);
+		expect(
+			out.ranked.some((m) => m.conditionId === emptySport.conditionId),
+		).toBe(false);
+
+		// HELD_PRESERVATION: a held soccer market stays in keep/live and consumes its eventSlug slot.
+		const heldSoccer = mk(
+			"13",
+			"idn1-held-ev-2026-12-25",
+			"soccer",
+			"moneyline",
+		);
+		const sameEvNonSoc = mk(
+			"14",
+			"idn1-held-ev-2026-12-25",
+			"idn1",
+			"totals",
+			500_000,
+			500_000,
+		);
+		const otherNba = mk("15", "nba-okc-den-2026-12-25", "nba", "moneyline");
+		const heldOut = rankMarketsAtVersion(v18, {
+			markets: [heldSoccer, sameEvNonSoc, otherNba],
+			nowMs,
+			liveSlots: 2,
+			paperSlots: 0,
+			held: [{ conditionId: heldSoccer.conditionId }],
+		});
+		expect(heldOut.keep).toEqual([
+			{ conditionId: heldSoccer.conditionId, rank: 2 },
+		]);
+		expect(heldOut.live).toEqual([
+			heldSoccer.conditionId,
+			otherNba.conditionId,
+		]);
+		expect(heldOut.admit).toEqual([otherNba.conditionId]);
 
 		expect(MARKET_RANKER_ABSENT_VERSION).toBe("market-ranker/v1.2");
 		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
