@@ -514,10 +514,20 @@ export interface SandboxBacktestCapability {
 	stopRun(runId: string): Promise<BacktestStopResult>;
 }
 
+export interface BacktestRunRecorder {
+	onStart?(params: {
+		readonly input: BacktestStartInput;
+		readonly response: BacktestStartResponse;
+	}): Promise<void>;
+	onStatus?(params: { readonly status: BacktestStatusResponse }): Promise<void>;
+	onStop?(params: { readonly runId: string }): Promise<void>;
+}
+
 export interface SandboxBacktestDeps {
 	readonly fetchImpl?: typeof fetch;
 	readonly newRunId?: () => string;
 	readonly logger?: ReturnType<typeof makeLogger>;
+	readonly recorder?: BacktestRunRecorder;
 }
 
 type ExecdClientLike = Pick<ExecdSandboxClient, "runCommand">;
@@ -679,6 +689,43 @@ export function createSandboxBacktestCapability(
 	});
 	const newRunId = deps.newRunId ?? randomUUID;
 	const logger = deps.logger ?? makeLogger({ component: "SandboxBacktest" });
+	const recorder = deps.recorder;
+
+	function recordSafe(
+		runId: string,
+		op: () => Promise<void> | undefined,
+	): void {
+		if (!recorder) return;
+		let pending: Promise<void> | undefined;
+		try {
+			pending = op();
+		} catch (err) {
+			const code =
+				err && typeof err === "object" && "code" in err
+					? String((err as { code?: unknown }).code ?? "persist_error")
+					: err instanceof Error
+						? err.name
+						: "persist_error";
+			logger.warn(
+				{ event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED, runId, error_code: code },
+				EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
+			);
+			return;
+		}
+		if (!pending) return;
+		pending.catch((err) => {
+			const code =
+				err && typeof err === "object" && "code" in err
+					? String((err as { code?: unknown }).code ?? "persist_error")
+					: err instanceof Error
+						? err.name
+						: "persist_error";
+			logger.warn(
+				{ event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED, runId, error_code: code },
+				EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
+			);
+		});
+	}
 
 	// In-process launch mutex so two simultaneous POSTs cannot race before active.lock exists.
 	let launchInFlight = false;
@@ -873,20 +920,24 @@ export function createSandboxBacktestCapability(
 					},
 					EVENT_NAMES.POLY_BACKTEST_STARTED,
 				);
+				const startResponse: BacktestStartResponse = {
+					runId: frame.runId,
+					status: "running",
+					phase: "bootstrapping",
+					startedAt: frame.startedAt,
+					envPrefix: input.envPrefix,
+					sinceHours: input.sinceHours,
+					commitSha: input.commitSha ?? null,
+					patchSha256,
+					manifestSha256: manifest.manifestSha256,
+					deduplicated: false,
+				};
+				recordSafe(frame.runId, () =>
+					recorder?.onStart?.({ input, response: startResponse }),
+				);
 				return {
 					ok: true,
-					data: {
-						runId: frame.runId,
-						status: "running",
-						phase: "bootstrapping",
-						startedAt: frame.startedAt,
-						envPrefix: input.envPrefix,
-						sinceHours: input.sinceHours,
-						commitSha: input.commitSha ?? null,
-						patchSha256,
-						manifestSha256: manifest.manifestSha256,
-						deduplicated: false,
-					},
+					data: startResponse,
 				};
 			} catch (err) {
 				const code = err instanceof SandboxRequestError ? err.status : null;
@@ -977,50 +1028,54 @@ export function createSandboxBacktestCapability(
 					manifest,
 				);
 
+				const statusData: BacktestStatusResponse = {
+					runId,
+					status,
+					phase: asNullableString(rawStatus.phase) ?? status,
+					commitSha:
+						asNullableString(rawStatus.commitSha) ??
+						summary?.commitSha ??
+						manifest?.commitSha ??
+						null,
+					envPrefix:
+						asNullableString(rawStatus.envPrefix) ??
+						summary?.envPrefix ??
+						manifest?.envPrefix ??
+						null,
+					bootId:
+						asNullableString(rawStatus.bootId) ??
+						summary?.bootId ??
+						manifest?.bootId ??
+						null,
+					sinceHours:
+						asNullableInt(rawStatus.sinceHours) ??
+						summary?.sinceHours ??
+						manifest?.sinceHours ??
+						null,
+					startedAt:
+						asNullableString(rawStatus.startedAt) ??
+						summary?.startedAt ??
+						manifest?.createdAt ??
+						null,
+					updatedAt: asNullableString(rawStatus.updatedAt),
+					errorCode,
+					message: message ? scrubBacktestOutput(message, 512) : null,
+					summary,
+					manifest,
+					...(developmentReadings !== undefined
+						? { developmentReadings }
+						: {}),
+					logTail: parsed.data.logTail
+						? scrubBacktestOutput(parsed.data.logTail)
+						: null,
+					note: BACKTEST_NOTE,
+				};
+				if (status !== "running") {
+					recordSafe(runId, () => recorder?.onStatus?.({ status: statusData }));
+				}
 				return {
 					ok: true,
-					data: {
-						runId,
-						status,
-						phase: asNullableString(rawStatus.phase) ?? status,
-						commitSha:
-							asNullableString(rawStatus.commitSha) ??
-							summary?.commitSha ??
-							manifest?.commitSha ??
-							null,
-						envPrefix:
-							asNullableString(rawStatus.envPrefix) ??
-							summary?.envPrefix ??
-							manifest?.envPrefix ??
-							null,
-						bootId:
-							asNullableString(rawStatus.bootId) ??
-							summary?.bootId ??
-							manifest?.bootId ??
-							null,
-						sinceHours:
-							asNullableInt(rawStatus.sinceHours) ??
-							summary?.sinceHours ??
-							manifest?.sinceHours ??
-							null,
-						startedAt:
-							asNullableString(rawStatus.startedAt) ??
-							summary?.startedAt ??
-							manifest?.createdAt ??
-							null,
-						updatedAt: asNullableString(rawStatus.updatedAt),
-						errorCode,
-						message: message ? scrubBacktestOutput(message, 512) : null,
-						summary,
-						manifest,
-						...(developmentReadings !== undefined
-							? { developmentReadings }
-							: {}),
-						logTail: parsed.data.logTail
-							? scrubBacktestOutput(parsed.data.logTail)
-							: null,
-						note: BACKTEST_NOTE,
-					},
+					data: statusData,
 				};
 			} catch (err) {
 				return {
@@ -1119,10 +1174,14 @@ export function createSandboxBacktestCapability(
 						},
 					};
 				}
+				const stoppedRunId = parsed.data.runId;
+				recordSafe(stoppedRunId, () =>
+					recorder?.onStop?.({ runId: stoppedRunId }),
+				);
 				return {
 					ok: true,
 					data: {
-						runId: parsed.data.runId,
+						runId: stoppedRunId,
 						status: "stopped",
 						stopped: true,
 					},

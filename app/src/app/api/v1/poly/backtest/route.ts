@@ -19,7 +19,7 @@
 
 import { NextResponse } from "next/server";
 import { requireBacktestAccess } from "@/app/api/v1/poly/backtest/_auth";
-import { createSandboxBacktestCapability } from "@/bootstrap/capabilities/sandbox-backtest";
+import { getSharedSandboxBacktestCapability } from "@/bootstrap/backtest-runtime";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
 	BacktestHistoryResponseSchema,
@@ -27,22 +27,12 @@ import {
 	BacktestStartResponseSchema,
 	validateCandidatePatch,
 } from "@/features/backtest/contract";
-import { serverEnv } from "@/shared/env/server-env";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-// Module-scoped instance preserves the in-process launch mutex across concurrent POSTs.
-let cachedCapability: Exclude<
-	ReturnType<typeof createSandboxBacktestCapability>,
-	null
-> | null = null;
-
 function getBacktestCapability() {
-	if (!cachedCapability) {
-		cachedCapability = createSandboxBacktestCapability(serverEnv());
-	}
-	return cachedCapability;
+	return getSharedSandboxBacktestCapability();
 }
 
 export const GET = wrapRouteHandlerWithLogging(

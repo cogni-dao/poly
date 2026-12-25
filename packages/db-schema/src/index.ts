@@ -15,6 +15,7 @@ export * from "./ai";
 export * from "./ai-threads";
 export * from "./attribution";
 export * from "./auth";
+export * from "./backtest-runs";
 export * from "./billing";
 export * from "./connections";
 export * from "./copy-trade";
