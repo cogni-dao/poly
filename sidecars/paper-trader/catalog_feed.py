@@ -76,6 +76,7 @@ _NAME_TS = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{9})Z
 _COND_HEX_RE = re.compile(r"^0x[0-9a-f]{64}$")
 _MAX_CONDITIONS_FILE_BYTES = 8 * 1024 * 1024
 _GLOBAL_MARKER_KINDS = frozenset({"boot_start", "boot_end"})
+_F_LAST_INT = int(RecordFlag.F_LAST)
 
 
 def _normalize_condition_id(raw: Any, source: str) -> str:
@@ -284,15 +285,24 @@ class TapeRoot:
 
 
 def bid_depth_within_2c(book: Any, bid_val: float | None) -> float | None:
-    """Sum positive finite bid liquidity within 2 cents of `bid_val`."""
+    """Sum positive finite bid liquidity within 2 cents of `bid_val`.
+
+    Assumes `book.bids()` yields levels sorted descending by price (matching
+    NautilusTrader's `OrderBook.bids()`). Non-finite prices are skipped before
+    checking the early-break cutoff so NaN/+inf never terminate early.
+    """
     if bid_val is None or not math.isfinite(bid_val):
         return None
     cutoff = bid_val - 0.02 - 1e-9
     total = 0.0
     for lvl in book.bids():
         px = lvl.price.as_double()
+        if not math.isfinite(px):
+            continue
+        if px < cutoff:
+            break
         sz = float(lvl.size())
-        if math.isfinite(px) and math.isfinite(sz) and sz > 0 and px >= cutoff:
+        if math.isfinite(sz) and sz > 0:
             total += sz
     return float(total)
 
@@ -446,8 +456,9 @@ class CatalogFeed:
         self, idx: int, root: TapeRoot, ident: str, files: list[str], cls: type, kind: str, prio: int
     ) -> Iterator[tuple]:
         for f in files:
-            # One file per query: files of one instrument may differ in
-            # price_precision metadata and NautilusTrader will not merge them.
+            # One file per query: keeps heapq.merge resident memory bounded to
+            # one file per stream (avoiding +810 MB RSS on 92m / OOM risk on 310m)
+            # and prevents mixed price_precision metadata merges (bug.5333).
             try:
                 items = root.catalog.query(cls, identifiers=[ident], files=[f])
             except Exception as exc:  # noqa: BLE001 - one bad file must not stop the replay
@@ -465,7 +476,7 @@ class CatalogFeed:
                     yield (batch[-1].ts_init, prio, 0, idx, kind, OrderBookDeltas(batch[0].instrument_id, batch))
                     batch = []
                 batch.append(x)
-                if x.flags & RecordFlag.F_LAST:
+                if x.flags & _F_LAST_INT:
                     yield (x.ts_init, prio, 0, idx, kind, OrderBookDeltas(batch[0].instrument_id, batch))
                     batch = []
             if batch:
@@ -540,14 +551,14 @@ class CatalogFeed:
         ):
             self._invalidate_depth(iid, ts_ns)
             return
-        depth = bid_depth_within_2c(book, bid_val)
-        if depth is None or not math.isfinite(depth) or depth < 0:
-            self._invalidate_depth(iid, ts_ns)
-            return
         ev_ms = ts_ns // 1_000_000
         key = str(iid)
         prev_ms = self._last_depth_ms.get(key)
         if prev_ms is not None and ev_ms - prev_ms < self._depth_sample_ms:
+            return
+        depth = bid_depth_within_2c(book, bid_val)
+        if depth is None or not math.isfinite(depth) or depth < 0:
+            self._invalidate_depth(iid, ts_ns)
             return
         self._last_depth_ms[key] = ev_ms
         dq = self._depth_frames.get(key)
@@ -736,6 +747,8 @@ class CatalogFeed:
             if live:
                 self._flush_venue()
                 self._invalidate_depth(iid, m["ts_ns"])
+                if hasattr(self.venue, "on_unsubscribe"):
+                    self.venue.on_unsubscribe(iid, m["ts_ns"])
             state.subscribed.discard(iid)
             state.raw.discard(iid)
             state.epochs[iid] += 1

@@ -360,9 +360,12 @@ class AccountEngine:
         self.boot_id = boot_id
         self.faulted: Optional[str] = None
         self.instruments: set[InstrumentId] = set()
+        self._book_loaded: set[InstrumentId] = set()
         self._cached_prec: dict[InstrumentId, int] = {}
         self.epochs: dict[InstrumentId, int] = {}
         self.orders: dict[str, PaperOrder] = {}
+        self._open_orders: dict[str, PaperOrder] = {}
+        self._open_count_by_iid: dict[InstrumentId, int] = {}
         self._by_nt: dict[Any, PaperOrder] = {}
         self._seq = 0
         self._track_fill_events = track_fill_events
@@ -511,6 +514,7 @@ class AccountEngine:
         ts = feed.now_ns()
         self.run([book.to_deltas_c(ts, ts)])
         self.epochs[iid] = epoch
+        self._book_loaded.add(iid)
 
     def drop_book(self, iid: InstrumentId, ts: int) -> None:
         """Free the engine's levels for a token that left the shared stream."""
@@ -527,6 +531,21 @@ class AccountEngine:
         )
         self.run([OrderBookDeltas(iid, [clear])])
         self.epochs.pop(iid, None)
+        self._book_loaded.discard(iid)
+
+    def _sync_open_index(self, po: PaperOrder) -> None:
+        """Idempotently keep `_open_orders` and `_open_count_by_iid` in sync."""
+        if po.is_open:
+            if po.order_id not in self._open_orders:
+                self._open_orders[po.order_id] = po
+                self._open_count_by_iid[po.iid] = self._open_count_by_iid.get(po.iid, 0) + 1
+        elif po.order_id in self._open_orders:
+            self._open_orders.pop(po.order_id)
+            next_count = self._open_count_by_iid.get(po.iid, 0) - 1
+            if next_count > 0:
+                self._open_count_by_iid[po.iid] = next_count
+            else:
+                self._open_count_by_iid.pop(po.iid, None)
 
     # ── commands ────────────────────────────────────────────────────────────
 
@@ -591,6 +610,7 @@ class AccountEngine:
             self._by_nt.pop(order.client_order_id, None)
             raise VenueError(422, "paper_order_refused", po.reason or po.status.name)
         self.orders[po.order_id] = po
+        self._sync_open_index(po)
         if not po.is_open:
             po.closed_ns = time.time_ns()
         return po
@@ -604,6 +624,7 @@ class AccountEngine:
             return False
         self._guard(lambda: self.gateway.cancel_order(order))
         po.status = order.status
+        self._sync_open_index(po)
         if not po.is_open and po.closed_ns is None:
             po.closed_ns = time.time_ns()
         return po.status == OrderStatus.CANCELED
@@ -667,6 +688,8 @@ class AccountEngine:
                     "commission": commission,
                 },
             )
+        if po.order_id in self.orders:
+            self._sync_open_index(po)
         if not po.is_open and po.closed_ns is None:
             po.closed_ns = time.time_ns()
 
@@ -675,17 +698,17 @@ class AccountEngine:
     def taint_open(self, iid: InstrumentId) -> int:
         """UNKNOWN_NOT_ZERO: open orders on a token that lost its feed."""
         n = 0
-        for po in self.orders.values():
-            if po.iid == iid and po.is_open and not po.gap_unknown:
+        for po in self._open_orders.values():
+            if po.iid == iid and not po.gap_unknown:
                 po.gap_unknown = True
                 n += 1
         return n
 
     def open_orders(self) -> list[PaperOrder]:
-        return [po for po in self.orders.values() if po.is_open]
+        return list(self._open_orders.values())
 
     def has_open_on(self, iid: InstrumentId) -> bool:
-        return any(po.iid == iid and po.is_open for po in self.orders.values())
+        return self._open_count_by_iid.get(iid, 0) > 0
 
     def housekeep(self, now_ns: int) -> None:
         if self.faulted is None:
@@ -773,6 +796,7 @@ class Venue:
         recorder: Optional[Recorder] = None,
         max_accounts: Optional[int] = None,
         track_fill_events: bool = False,
+        catalog_lazy_dispatch: bool = False,
     ) -> None:
         self.feed = feed
         self.recorder = recorder or Recorder.disabled()
@@ -786,8 +810,10 @@ class Venue:
         self.queue_position = queue_position
         self.max_accounts = max_accounts
         self._track_fill_events = track_fill_events
+        self._catalog_lazy_dispatch = catalog_lazy_dispatch
         self._batching = False
         self._batch_queues: dict[AccountEngine, list[Any]] = {}
+        self._active_token_engines: dict[InstrumentId, set[AccountEngine]] = {}
         self.accounts: dict[str, AccountEngine] = {}
         self.token_engines: dict[InstrumentId, set[AccountEngine]] = {}
         self.markets: dict[str, Market] = {}
@@ -919,6 +945,8 @@ class Venue:
                 raise VenueError(422, "paper_book_unavailable", "book_not_ready")
             account.ensure_token(self.feed, iid)
             self.token_engines.setdefault(iid, set()).add(account)
+            if self._batching and self._catalog_lazy_dispatch:
+                self._active_token_engines.setdefault(iid, set()).add(account)
         if account.faulted is not None:
             raise VenueError(503, "paper_account_faulted")
         market.last_used_ns = time.time_ns()
@@ -927,6 +955,21 @@ class Venue:
 
     def begin_replay_batch(self) -> None:
         self._batching = True
+        self._active_token_engines.clear()
+        if not self._catalog_lazy_dispatch:
+            return
+        for iid, holders in list(self.token_engines.items()):
+            active: set[AccountEngine] = set()
+            for account in list(holders):
+                if account.faulted is None and account.has_open_on(iid):
+                    active.add(account)
+                else:
+                    holders.discard(account)
+                    account.epochs.pop(iid, None)
+            if active:
+                self._active_token_engines[iid] = active
+            if not holders:
+                self.token_engines.pop(iid, None)
 
     def flush_replay_batch(self) -> None:
         if not self._batch_queues:
@@ -942,6 +985,26 @@ class Venue:
             self.flush_replay_batch()
         finally:
             self._batching = False
+            self._active_token_engines.clear()
+
+    def on_unsubscribe(self, iid: InstrumentId, ts_ns: int) -> None:
+        """Catalog-only: reclaim Nautilus OrderBook memory for idle accounts on unsubscribe."""
+        if not self._catalog_lazy_dispatch:
+            return
+        self.flush_replay_batch()
+        for account in list(self.accounts.values()):
+            if iid in account._book_loaded and not account.has_open_on(iid):
+                account.drop_book(iid, ts_ns)
+                holders = self.token_engines.get(iid)
+                if holders is not None:
+                    holders.discard(account)
+                    if not holders:
+                        self.token_engines.pop(iid, None)
+                active = self._active_token_engines.get(iid)
+                if active is not None:
+                    active.discard(account)
+                    if not active:
+                        self._active_token_engines.pop(iid, None)
 
     def _enqueue_aligned(self, account: AccountEngine, item: Any) -> None:
         if account.faulted is not None:
@@ -964,11 +1027,17 @@ class Venue:
 
     # ── fan-out (called by the feed, on the owner loop) ────────────────────
 
+    def _holders_for(self, iid: InstrumentId) -> set[AccountEngine] | None:
+        if self._batching and self._catalog_lazy_dispatch:
+            return self._active_token_engines.get(iid)
+        return self.token_engines.get(iid)
+
     def on_deltas(self, deltas: OrderBookDeltas) -> None:
         self.recorder.deltas(deltas)
-        holders = list(self.token_engines.get(deltas.instrument_id, ()))
-        if not holders:
+        raw_holders = self._holders_for(deltas.instrument_id)
+        if not raw_holders:
             return
+        holders = list(raw_holders)
         if not self._batching:
             for account in holders:
                 account.run([deltas])
@@ -983,14 +1052,27 @@ class Venue:
         self.recorder.instrument(instrument)
         if self._batching:
             self.flush_replay_batch()
-        for account in list(self.token_engines.get(instrument.id, ())):
+        raw_holders = self._holders_for(instrument.id)
+        if not raw_holders:
+            return
+        for account in list(raw_holders):
             account.run([instrument])
 
     def on_trade(self, trade: TradeTick) -> None:
         self.recorder.trade(trade)  # RECORD_RAW_ONLY: before the mirror
-        mirror = self._mirror(trade)
-        holders = set(self.token_engines.get(trade.instrument_id, ()))
-        mirror_holders = set(self.token_engines.get(mirror.instrument_id, ())) if mirror is not None else set()
+        raw_holders = self._holders_for(trade.instrument_id)
+        holders = set(raw_holders) if raw_holders else set()
+        if self._batching and self._catalog_lazy_dispatch:
+            market = self.market_by_iid.get(trade.instrument_id)
+            complement = market.complement(trade.instrument_id) if market is not None else None
+            raw_mirror_holders = self._active_token_engines.get(complement) if complement is not None else None
+            mirror_holders = set(raw_mirror_holders) if raw_mirror_holders else set()
+            mirror = self._mirror(trade) if mirror_holders else None
+            if mirror is None:
+                mirror_holders = set()
+        else:
+            mirror = self._mirror(trade)
+            mirror_holders = set(self.token_engines.get(mirror.instrument_id, ())) if mirror is not None else set()
         if not self._batching:
             for account in holders | mirror_holders:
                 batch = []
