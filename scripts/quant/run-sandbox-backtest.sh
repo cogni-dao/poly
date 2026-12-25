@@ -114,6 +114,10 @@ CANDIDATE_ISOLATION_MODE=""
 CANDIDATE_NODE_BIN=""
 CANDIDATE_BUNDLE_DIR=""
 CANDIDATE_WAVE_TIMEOUT_S="${BACKTEST_CANDIDATE_WAVE_TIMEOUT_S:-600}"
+CANDIDATE_CATALOG_TIMEOUT_OVERRIDE_S="${BACKTEST_CANDIDATE_CATALOG_TIMEOUT_S:-}"
+CANDIDATE_CATALOG_TIMEOUT_S=""
+CANDIDATE_CATALOG_TIMEOUT_MIN_S=900
+CANDIDATE_CATALOG_TIMEOUT_MAX_S=5400
 
 exit_if_stopped() {
   if [ -f "$STATUS_FILE" ] && [ "$(jq -r '.status // empty' "$STATUS_FILE" 2>/dev/null || true)" = "stopped" ]; then
@@ -1107,6 +1111,9 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
   if [ -n "$CATALOG_WORKERS_ENV" ]; then
     [[ "$CATALOG_WORKERS_ENV" =~ ^[0-9]+$ ]] && [ "$CATALOG_WORKERS_ENV" -ge 1 ] && [ "$CATALOG_WORKERS_ENV" -le 16 ] || fail_with "invalid_request" "BACKTEST_CATALOG_WORKERS must be 1..16" 1
   fi
+  if [ -n "$CANDIDATE_CATALOG_TIMEOUT_OVERRIDE_S" ]; then
+    [[ "$CANDIDATE_CATALOG_TIMEOUT_OVERRIDE_S" =~ ^[0-9]+$ ]] && [ "$CANDIDATE_CATALOG_TIMEOUT_OVERRIDE_S" -ge 1 ] && [ "$CANDIDATE_CATALOG_TIMEOUT_OVERRIDE_S" -le 14400 ] || fail_with "invalid_request" "BACKTEST_CANDIDATE_CATALOG_TIMEOUT_S must be an integer 1..14400" 1
+  fi
   [[ "$RSS_POLL_SECONDS" =~ ^[0-9]+$ ]] || RSS_POLL_SECONDS=5
 
   SHARD_PLAN_JSON="${WORK_DIR}/shard-plan.json"
@@ -1220,6 +1227,7 @@ if k > 1:
 
 plan = {
     "workers": k,
+    "totalMarkets": len(markets),
     "estimatedMb": est_mb,
     "throttled": throttled,
     "exceedsLimit": exceeds_limit,
@@ -1477,8 +1485,24 @@ PY
     CATALOG_ERR="${WORK_DIR}/catalog.err"
     rm -f "$CATALOG_OUT" "$CATALOG_ERR"
     timeout_prefix=()
+    SHARD_TOTAL_MARKETS="$(jq -r '.totalMarkets // 0' "$SHARD_PLAN_JSON")"
+    [[ "$SHARD_TOTAL_MARKETS" =~ ^[0-9]+$ ]] || SHARD_TOTAL_MARKETS=0
+    CATALOG_ARM_COUNT="$(python3 -I -c 'import sys; vs = [s.strip() for s in (sys.argv[1] or "").split(";") if s.strip()]; print(1 + len(vs))' "$VERSUS")"
+    if [ -n "$CANDIDATE_CATALOG_TIMEOUT_OVERRIDE_S" ]; then
+      CANDIDATE_CATALOG_TIMEOUT_S="$(( 10#$CANDIDATE_CATALOG_TIMEOUT_OVERRIDE_S ))"
+    elif [ "$SHARD_TOTAL_MARKETS" -eq 0 ]; then
+      CANDIDATE_CATALOG_TIMEOUT_S=3600
+    else
+      CANDIDATE_CATALOG_TIMEOUT_S="$(( 600 + 10#$SHARD_TOTAL_MARKETS * (8 + 2 * 10#$CATALOG_ARM_COUNT) ))"
+      if [ "$CANDIDATE_CATALOG_TIMEOUT_S" -lt "$CANDIDATE_CATALOG_TIMEOUT_MIN_S" ]; then
+        CANDIDATE_CATALOG_TIMEOUT_S="$CANDIDATE_CATALOG_TIMEOUT_MIN_S"
+      elif [ "$CANDIDATE_CATALOG_TIMEOUT_S" -gt "$CANDIDATE_CATALOG_TIMEOUT_MAX_S" ]; then
+        CANDIDATE_CATALOG_TIMEOUT_S="$CANDIDATE_CATALOG_TIMEOUT_MAX_S"
+      fi
+    fi
+    echo "[backtest] candidate catalog timeout=${CANDIDATE_CATALOG_TIMEOUT_S}s (markets=${SHARD_TOTAL_MARKETS}, arms=${CATALOG_ARM_COUNT})"
     if command -v timeout >/dev/null 2>&1; then
-      timeout_prefix=(timeout --signal=TERM --kill-after=10 "$CANDIDATE_WAVE_TIMEOUT_S")
+      timeout_prefix=(timeout --signal=TERM --kill-after=10 "$CANDIDATE_CATALOG_TIMEOUT_S")
     fi
     if [ "$CANDIDATE_ISOLATION_MODE" = "node_permission" ]; then
       (cd "$OUT_DIR_REAL" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$OUT_DIR_REAL" TMPDIR="$OUT_DIR_REAL" "${catalog_cmd[@]}") > "$CATALOG_OUT" 2> "$CATALOG_ERR" &
@@ -1498,6 +1522,9 @@ PY
     stop_catalog_sidecar
     if [ "$cat_rc" -ne 0 ]; then
       cat_tail="$(scrub_tail "$CATALOG_ERR")"
+      if [ "$cat_rc" -eq 124 ]; then
+        fail_with "replay_failed" "catalog-replay.ts timed out on candidate after ${CANDIDATE_CATALOG_TIMEOUT_S}s (rc=124; markets=${SHARD_TOTAL_MARKETS}, arms=${CATALOG_ARM_COUNT})${cat_tail:+: $cat_tail}" 1
+      fi
       fail_with "replay_failed" "catalog-replay.ts failed on candidate (rc=${cat_rc})${cat_tail:+: $cat_tail}" 1
     fi
     cat "$CATALOG_OUT" > "$PLANNER_OUT"
