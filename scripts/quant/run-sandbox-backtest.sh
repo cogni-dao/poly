@@ -76,7 +76,14 @@ CYCLE_MS="5000"
 REPLAY_ENGINE="legacy"
 SKIP_PARITY=""
 FORCE_PARITY=""
-CATALOG_SIDECAR_PID=""
+CATALOG_SIDECAR_PIDS=()
+CATALOG_BASE_SIDECAR_MB=300
+CATALOG_MB_PER_MARKET=6
+CATALOG_TS_CLIENT_MB=350
+CATALOG_RSS_PRELAUNCH_LIMIT_MB=3072
+CATALOG_RSS_RUNTIME_KILL_MB=3328
+CATALOG_WORKERS_ENV="${BACKTEST_CATALOG_WORKERS:-}"
+RSS_POLL_SECONDS="${BACKTEST_RSS_POLL_SECONDS:-5}"
 CATALOG_HEALTH_JSON="null"
 SIDECAR_PEAK_KB="null"
 CATALOG_ARMS_FILE="${WORK_DIR}/catalog-arms.json"
@@ -187,43 +194,120 @@ for entry in proc.iterdir():
 }
 
 sample_sidecar_hwm_kb() {
-  local spid="${1:-}"
   local proc_root="${BACKTEST_PROC_ROOT:-/proc}"
-  if [[ ! "$spid" =~ ^[1-9][0-9]*$ ]]; then
-    echo "null"
-    return 0
-  fi
-  local status_file="${proc_root}/${spid}/status"
-  if [ ! -r "$status_file" ]; then
-    echo "null"
-    return 0
-  fi
-  local val
-  val="$(awk '/^VmHWM:/ {print $2; exit}' "$status_file" 2>/dev/null || true)"
-  if [[ "$val" =~ ^[0-9]+$ ]]; then
-    echo "$val"
+  local spid status_file val
+  local total=0 found=0
+  for spid in "$@"; do
+    if [[ ! "$spid" =~ ^[1-9][0-9]*$ ]]; then
+      continue
+    fi
+    status_file="${proc_root}/${spid}/status"
+    if [ ! -r "$status_file" ]; then
+      continue
+    fi
+    val="$(awk '/^VmHWM:/ {print $2; exit}' "$status_file" 2>/dev/null || true)"
+    if [[ "$val" =~ ^[0-9]+$ ]]; then
+      total=$((total + val))
+      found=1
+    fi
+  done
+  if [ "$found" -eq 1 ]; then
+    echo "$total"
   else
     echo "null"
   fi
 }
 
+sample_rss_sum_kb() {
+  local proc_root="${BACKTEST_PROC_ROOT:-/proc}"
+  local client_pid="${1:-}"
+  shift || true
+  python3 -I -c '
+import os, sys
+from pathlib import Path
+
+proc = Path(sys.argv[1])
+if not proc.is_dir():
+    print("0")
+    sys.exit(0)
+client_raw = sys.argv[2]
+sidecar_pids = {int(x) for x in sys.argv[3:] if x.isdigit() and int(x) > 0}
+targets = set(sidecar_pids)
+if client_raw.isdigit() and int(client_raw) > 0:
+    root_client = int(client_raw)
+    children = {}
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_txt = (entry / "stat").read_text()
+            rp = stat_txt.rfind(")")
+            if rp < 0:
+                continue
+            fields = stat_txt[rp + 2:].split()
+            if len(fields) >= 2 and fields[1].isdigit():
+                ppid = int(fields[1])
+                children.setdefault(ppid, []).append(pid)
+        except OSError:
+            continue
+    stack = [root_client]
+    while stack:
+        cur = stack.pop()
+        if cur in targets:
+            continue
+        targets.add(cur)
+        stack.extend(children.get(cur, ()))
+total = 0
+for pid in targets:
+    try:
+        for line in (proc / str(pid) / "status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    total += int(parts[1])
+                break
+    except OSError:
+        continue
+print(total)
+' "$proc_root" "$client_pid" "$@" 2>/dev/null || echo "0"
+}
+
 stop_catalog_sidecar() {
-  if [ -z "${CATALOG_SIDECAR_PID:-}" ]; then
+  if [ "${#CATALOG_SIDECAR_PIDS[@]}" -eq 0 ]; then
     return 0
   fi
-  local spid="$CATALOG_SIDECAR_PID"
-  CATALOG_SIDECAR_PID=""
-  if kill -0 "$spid" 2>/dev/null; then
-    kill -TERM "$spid" 2>/dev/null || true
-    for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-      if ! kill -0 "$spid" 2>/dev/null; then
+  local spids=("${CATALOG_SIDECAR_PIDS[@]}")
+  CATALOG_SIDECAR_PIDS=()
+  local spid alive _i
+  for spid in "${spids[@]}"; do
+    if [[ "$spid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$spid" 2>/dev/null; then
+      kill -TERM "$spid" 2>/dev/null || true
+    fi
+  done
+  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    alive=0
+    for spid in "${spids[@]}"; do
+      if [[ "$spid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$spid" 2>/dev/null; then
+        alive=1
         break
       fi
-      sleep 0.1
     done
-    kill -KILL "$spid" 2>/dev/null || true
-  fi
-  wait "$spid" 2>/dev/null || true
+    if [ "$alive" -eq 0 ]; then
+      break
+    fi
+    sleep 0.1
+  done
+  for spid in "${spids[@]}"; do
+    if [[ "$spid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$spid" 2>/dev/null; then
+      kill -KILL "$spid" 2>/dev/null || true
+    fi
+  done
+  for spid in "${spids[@]}"; do
+    if [[ "$spid" =~ ^[1-9][0-9]*$ ]]; then
+      wait "$spid" 2>/dev/null || true
+    fi
+  done
 }
 
 scrub_tail() {
@@ -653,42 +737,200 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
   fi
 
   write_status "running" "catalog_replay"
-  SIDECAR_TMP="${WORK_DIR}/sidecar-tmp"
-  mkdir -p "$SIDECAR_TMP"
-  chmod 0700 "$SIDECAR_TMP"
-  CATALOG_SIDECAR_LOG="${WORK_DIR}/catalog-sidecar.log"
-  install -m 600 /dev/null "$CATALOG_SIDECAR_LOG"
-  CATALOG_PORT="$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
-  (cd "$REPO_DIR/sidecars/paper-trader" && exec env -i PATH="$SAFE_REPLAY_PATH" HOME="$SIDECAR_TMP" TMPDIR="$SIDECAR_TMP" PAPER_FEED=catalog PAPER_CATALOG_ROOTS="$ROOTS_CSV" PAPER_CATALOG_STORAGE_OPTIONS="" PAPER_RECORD_URI="" "$PY_BIN" -m uvicorn server:app --host 127.0.0.1 --port "$CATALOG_PORT" --log-level warning) > "$CATALOG_SIDECAR_LOG" 2>&1 &
-  CATALOG_SIDECAR_PID=$!
+  if [ -n "$CATALOG_WORKERS_ENV" ]; then
+    [[ "$CATALOG_WORKERS_ENV" =~ ^[0-9]+$ ]] && [ "$CATALOG_WORKERS_ENV" -ge 1 ] && [ "$CATALOG_WORKERS_ENV" -le 16 ] || fail_with "invalid_request" "BACKTEST_CATALOG_WORKERS must be 1..16" 1
+  fi
+  [[ "$RSS_POLL_SECONDS" =~ ^[0-9]+$ ]] || RSS_POLL_SECONDS=5
 
-  ready=0
-  deadline=$(( $(date +%s) + 30 ))
-  while :; do
-    if ! kill -0 "$CATALOG_SIDECAR_PID" 2>/dev/null; then
-      break
+  SHARD_PLAN_JSON="${WORK_DIR}/shard-plan.json"
+  if ! python3 -I - "$CATALOG_META_JSON" "$SHARD_PLAN_JSON" "$WORK_DIR" "$CATALOG_WORKERS_ENV" "$CATALOG_BASE_SIDECAR_MB" "$CATALOG_MB_PER_MARKET" "$CATALOG_TS_CLIENT_MB" "$CATALOG_RSS_PRELAUNCH_LIMIT_MB" <<'PY'
+import json, math, os, re, sys
+from collections import defaultdict
+from pathlib import Path
+
+meta_path, out_path, work_dir, workers_env = sys.argv[1:5]
+base_mb, mb_per_mkt, ts_mb, limit_mb = (int(x) for x in sys.argv[5:9])
+cond_re = re.compile(r"^0x[0-9a-f]{64}$")
+
+meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+markets = meta.get("markets") if isinstance(meta, dict) and isinstance(meta.get("markets"), list) else []
+event_bytes_raw = meta.get("eventBytes") if isinstance(meta, dict) and isinstance(meta.get("eventBytes"), dict) else {}
+
+if workers_env:
+    req_workers = max(1, min(16, int(workers_env)))
+else:
+    req_workers = min(2, max(1, os.cpu_count() or 1))
+
+groups = defaultdict(list)
+for m in markets:
+    if not isinstance(m, dict):
+        continue
+    cond = str(m.get("conditionId") or "").strip().lower()
+    if not cond:
+        continue
+    slug = str(m.get("eventSlug") or cond)
+    groups[slug].append((cond, m))
+
+weights = {}
+for slug, items in groups.items():
+    eb = event_bytes_raw.get(slug)
+    if isinstance(eb, (int, float)) and not isinstance(eb, bool) and math.isfinite(eb) and eb > 0:
+        weights[slug] = int(eb)
+    else:
+        mbytes = sum(
+            int(m.get("bytes") or 0)
+            for _, m in items
+            if isinstance(m.get("bytes"), (int, float))
+            and not isinstance(m.get("bytes"), bool)
+            and math.isfinite(m.get("bytes"))
+            and m.get("bytes") > 0
+        )
+        weights[slug] = mbytes if mbytes > 0 else len(items)
+
+def pack(k):
+    bins = [{"index": i, "weight": 0, "marketCount": 0, "eventSlugs": [], "conditions": []} for i in range(k)]
+    for slug in sorted(groups.keys(), key=lambda s: (-weights[s], s)):
+        items = groups[slug]
+        target = min(bins, key=lambda b: (b["weight"], b["marketCount"], b["index"]))
+        target["weight"] += weights[slug]
+        target["marketCount"] += len(items)
+        target["eventSlugs"].append(slug)
+        for cond, _ in items:
+            target["conditions"].append(cond)
+    for b in bins:
+        b["eventSlugs"].sort()
+        b["conditions"] = sorted(set(b["conditions"]))
+    est = sum(base_mb + b["marketCount"] * mb_per_mkt for b in bins) + ts_mb
+    return bins, est
+
+k = min(req_workers, max(1, len(groups)))
+bins, est_mb = pack(k)
+all_hex = all(cond_re.fullmatch(c) for b in bins for c in b["conditions"])
+warning = None
+throttled = False
+exceeds_limit = False
+
+if k > 1 and not all_hex:
+    warning = "non-hex conditionId detected in metadata; forcing workers=1"
+    k = 1
+    bins, est_mb = pack(1)
+    throttled = True
+
+if est_mb > limit_mb and k > 1:
+    old_k, old_est = k, est_mb
+    k = 1
+    bins, est_mb = pack(1)
+    throttled = True
+    warning = f"estimated RSS {old_est} MiB for {old_k} shards exceeds {limit_mb} MiB limit; auto-throttled to workers=1 ({est_mb} MiB)"
+
+if est_mb > limit_mb:
+    exceeds_limit = True
+    warning = f"estimated RSS {est_mb} MiB for {len(markets)} markets (workers={k}) exceeds {limit_mb} MiB pre-launch limit"
+
+shard_files = []
+if k > 1:
+    for b in bins:
+        sf = Path(work_dir) / f"shard-conditions-{b['index']}.json"
+        sf.write_text(json.dumps({"schemaVersion": 1, "conditions": b["conditions"]}) + "\n", encoding="utf-8")
+        shard_files.append(str(sf))
+
+plan = {
+    "workers": k,
+    "estimatedMb": est_mb,
+    "throttled": throttled,
+    "exceedsLimit": exceeds_limit,
+    "warning": warning,
+    "shardFiles": shard_files,
+    "shards": bins,
+}
+Path(out_path).write_text(json.dumps(plan) + "\n", encoding="utf-8")
+PY
+  then
+    fail_with "replay_failed" "failed to plan catalog replay shards" 1
+  fi
+
+  SHARD_EXCEEDS="$(jq -r '.exceedsLimit' "$SHARD_PLAN_JSON")"
+  SHARD_WARNING="$(jq -r '.warning // empty' "$SHARD_PLAN_JSON")"
+  if [ "$SHARD_EXCEEDS" = "true" ]; then
+    fail_with "memory_budget_exceeded" "${SHARD_WARNING:-catalog replay exceeds pre-launch RSS budget}" 1
+  fi
+  if [ -n "$SHARD_WARNING" ]; then
+    echo "[backtest] WARNING: $SHARD_WARNING" >&2
+  fi
+
+  SHARD_COUNT="$(jq -r '.workers' "$SHARD_PLAN_JSON")"
+  CATALOG_URLS=()
+  CATALOG_COND_FILES=()
+  CATALOG_LOGS=()
+  USED_PORTS=" "
+  for ((si=0; si<SHARD_COUNT; si++)); do
+    if [ "$SHARD_COUNT" -eq 1 ]; then
+      SIDECAR_TMP="${WORK_DIR}/sidecar-tmp"
+      shard_log="${WORK_DIR}/catalog-sidecar.log"
+      shard_cond_file=""
+    else
+      SIDECAR_TMP="${WORK_DIR}/sidecar-tmp-${si}"
+      shard_log="${WORK_DIR}/catalog-sidecar-${si}.log"
+      shard_cond_file="$(jq -r ".shardFiles[$si]" "$SHARD_PLAN_JSON")"
+      if [ "$CANDIDATE_ACTIVE" -eq 1 ] && [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
+        chmod 0644 "$shard_cond_file"
+      fi
     fi
-    if python3 -I -c 'import sys, urllib.request
+    mkdir -p "$SIDECAR_TMP"
+    chmod 0700 "$SIDECAR_TMP"
+    install -m 600 /dev/null "$shard_log"
+    CATALOG_LOGS+=("$shard_log")
+    shard_port=""
+    for _attempt in 1 2 3 4 5; do
+      cand_port="$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+      case "$USED_PORTS" in
+        *" ${cand_port} "*) continue ;;
+        *) shard_port="$cand_port"; USED_PORTS="${USED_PORTS}${cand_port} "; break ;;
+      esac
+    done
+    [ -n "$shard_port" ] || { stop_catalog_sidecar; fail_with "replay_failed" "failed to allocate loopback port for shard ${si}" 1; }
+    CATALOG_URLS+=("http://127.0.0.1:${shard_port}")
+    if [ -n "$shard_cond_file" ]; then
+      CATALOG_COND_FILES+=("$shard_cond_file")
+      (cd "$REPO_DIR/sidecars/paper-trader" && exec env -i PATH="$SAFE_REPLAY_PATH" HOME="$SIDECAR_TMP" TMPDIR="$SIDECAR_TMP" PAPER_FEED=catalog PAPER_CATALOG_ROOTS="$ROOTS_CSV" PAPER_CATALOG_CONDITIONS_FILE="$shard_cond_file" PAPER_CATALOG_STORAGE_OPTIONS="" PAPER_RECORD_URI="" "$PY_BIN" -m uvicorn server:app --host 127.0.0.1 --port "$shard_port" --log-level warning) > "$shard_log" 2>&1 &
+    else
+      (cd "$REPO_DIR/sidecars/paper-trader" && exec env -i PATH="$SAFE_REPLAY_PATH" HOME="$SIDECAR_TMP" TMPDIR="$SIDECAR_TMP" PAPER_FEED=catalog PAPER_CATALOG_ROOTS="$ROOTS_CSV" PAPER_CATALOG_STORAGE_OPTIONS="" PAPER_RECORD_URI="" "$PY_BIN" -m uvicorn server:app --host 127.0.0.1 --port "$shard_port" --log-level warning) > "$shard_log" 2>&1 &
+    fi
+    CATALOG_SIDECAR_PIDS+=("$!")
+  done
+
+  for ((si=0; si<SHARD_COUNT; si++)); do
+    spid="${CATALOG_SIDECAR_PIDS[$si]}"
+    surl="${CATALOG_URLS[$si]}"
+    slog="${CATALOG_LOGS[$si]}"
+    ready=0
+    deadline=$(( $(date +%s) + 30 ))
+    while :; do
+      if ! kill -0 "$spid" 2>/dev/null; then
+        break
+      fi
+      if python3 -I -c 'import sys, urllib.request
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 try:
     with opener.open(sys.argv[1], timeout=1) as resp:
         sys.exit(0 if 200 <= resp.status < 300 else 1)
 except Exception:
     sys.exit(1)
-' "http://127.0.0.1:${CATALOG_PORT}/readyz"; then
-      ready=1
-      break
+' "${surl}/readyz"; then
+        ready=1
+        break
+      fi
+      if [ "$(date +%s)" -ge "$deadline" ]; then
+        break
+      fi
+      sleep 0.2
+    done
+    if [ "$ready" -ne 1 ]; then
+      sidecar_tail="$(scrub_tail "$slog")"
+      stop_catalog_sidecar
+      fail_with "replay_failed" "catalog sidecar shard ${si} failed to become ready${sidecar_tail:+: $sidecar_tail}" 1
     fi
-    if [ "$(date +%s)" -ge "$deadline" ]; then
-      break
-    fi
-    sleep 0.2
   done
-  if [ "$ready" -ne 1 ]; then
-    sidecar_tail="$(scrub_tail "$CATALOG_SIDECAR_LOG")"
-    stop_catalog_sidecar
-    fail_with "replay_failed" "catalog sidecar failed to become ready${sidecar_tail:+: $sidecar_tail}" 1
-  fi
 
   : > "$PLANNER_OUT"
   rss_file="${WORK_DIR}/replay-rss-catalog.txt"
@@ -699,7 +941,113 @@ except Exception:
     CATALOG_JSON_OUT="${WORK_DIR}/catalog-report.json"
   fi
   rm -f -- "$CATALOG_JSON_OUT"
-  catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "http://127.0.0.1:${CATALOG_PORT}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
+  if [ "$SHARD_COUNT" -eq 1 ]; then
+    catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "${CATALOG_URLS[0]}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
+  else
+    URLS_CSV="$(IFS=,; echo "${CATALOG_URLS[*]}")"
+    CONDS_CSV="$(IFS=,; echo "${CATALOG_COND_FILES[*]}")"
+    catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
+  fi
+
+  kill_pid_tree() {
+    local root_pid="$1"
+    [[ "$root_pid" =~ ^[1-9][0-9]*$ ]] || return 0
+    python3 -I - "$root_pid" <<'PY' 2>/dev/null || true
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+root = int(sys.argv[1])
+me = os.getpid()
+
+def snapshot_tree():
+    children = {}
+    proc = Path("/proc")
+    if (proc / "self" / "stat").is_file():
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                txt = (entry / "stat").read_text(errors="replace")
+                rp = txt.rfind(")")
+                if rp < 0:
+                    continue
+                fields = txt[rp + 2:].split()
+                if len(fields) >= 2 and fields[1].isdigit():
+                    children.setdefault(int(fields[1]), []).append(pid)
+            except OSError:
+                continue
+    else:
+        try:
+            out = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True)
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    children.setdefault(int(parts[1]), []).append(int(parts[0]))
+        except Exception:
+            pass
+    seen = set()
+    order = []
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur <= 1 or cur == me:
+            continue
+        seen.add(cur)
+        order.append(cur)
+        stack.extend(children.get(cur, ()))
+    return order
+
+first = snapshot_tree()
+for pid in reversed(first):
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        continue
+
+time.sleep(0.3)
+
+second = snapshot_tree()
+targets = list(reversed(first))
+known = set(targets)
+for pid in reversed(second):
+    if pid not in known:
+        targets.append(pid)
+        known.add(pid)
+for pid in targets:
+    if pid <= 1 or pid == me:
+        continue
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        continue
+PY
+  }
+
+  wait_with_rss_watchdog() {
+    local cpid="$1"
+    local kill_kb=$((CATALOG_RSS_RUNTIME_KILL_MB * 1024))
+    local last_poll=0 now rss_kb
+    while kill -0 "$cpid" 2>/dev/null; do
+      now="$(date +%s)"
+      if [ "$last_poll" -eq 0 ] || [ $((now - last_poll)) -ge "$RSS_POLL_SECONDS" ]; then
+        last_poll="$now"
+        rss_kb="$(sample_rss_sum_kb "$cpid" "${CATALOG_SIDECAR_PIDS[@]}")"
+        if [[ "$rss_kb" =~ ^[0-9]+$ ]] && [ "$rss_kb" -gt "$kill_kb" ]; then
+          kill_pid_tree "$cpid"
+          wait "$cpid" 2>/dev/null || true
+          reap_candidate_uid
+          stop_catalog_sidecar
+          fail_with "memory_budget_exceeded" "replay_failed: catalog replay RSS $((rss_kb / 1024)) MiB exceeded ${CATALOG_RSS_RUNTIME_KILL_MB} MiB limit" 1
+        fi
+      fi
+      sleep 0.2
+    done
+    local rc=0
+    wait "$cpid" || rc=$?
+    return "$rc"
+  }
+
   cat_rc=0
   if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
     CATALOG_OUT="${WORK_DIR}/catalog.out"
@@ -709,20 +1057,26 @@ except Exception:
       timeout_prefix=(timeout --signal=TERM --kill-after=10 "$CANDIDATE_WAVE_TIMEOUT_S")
     fi
     if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
-      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${catalog_cmd[@]}") > "$CATALOG_OUT" || cat_rc=$?
+      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${CANDIDATE_DROP_PREFIX[@]}" "${catalog_cmd[@]}") > "$CATALOG_OUT" &
+      cat_pid=$!
+      wait_with_rss_watchdog "$cat_pid" || cat_rc=$?
       reap_candidate_uid
     else
-      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${catalog_cmd[@]}") > "$CATALOG_OUT" || cat_rc=$?
+      (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${timeout_prefix[@]}" env -i PATH="$SAFE_REPLAY_PATH" HOME="$CANDIDATE_OUT" TMPDIR="$CANDIDATE_OUT" NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" "${catalog_cmd[@]}") > "$CATALOG_OUT" &
+      cat_pid=$!
+      wait_with_rss_watchdog "$cat_pid" || cat_rc=$?
     fi
-    SIDECAR_PEAK_KB="$(sample_sidecar_hwm_kb "$CATALOG_SIDECAR_PID")"
+    SIDECAR_PEAK_KB="$(sample_sidecar_hwm_kb "${CATALOG_SIDECAR_PIDS[@]}")"
     stop_catalog_sidecar
     if [ "$cat_rc" -ne 0 ]; then
       fail_with "replay_failed" "catalog-replay.ts failed on candidate (rc=${cat_rc})" 1
     fi
     cat "$CATALOG_OUT" > "$PLANNER_OUT"
   else
-    (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${catalog_cmd[@]}") > "$PLANNER_OUT" || cat_rc=$?
-    SIDECAR_PEAK_KB="$(sample_sidecar_hwm_kb "$CATALOG_SIDECAR_PID")"
+    (cd "$REPLAY_REPO_DIR" && run_timed "$rss_file" "${catalog_cmd[@]}") > "$PLANNER_OUT" &
+    cat_pid=$!
+    wait_with_rss_watchdog "$cat_pid" || cat_rc=$?
+    SIDECAR_PEAK_KB="$(sample_sidecar_hwm_kb "${CATALOG_SIDECAR_PIDS[@]}")"
     stop_catalog_sidecar
     if [ "$cat_rc" -ne 0 ]; then
       fail_with "replay_failed" "catalog-replay.ts failed (rc=${cat_rc})" 1
@@ -1085,7 +1439,9 @@ else
   CLIENT_PEAK_KB="null"
 fi
 if [[ "$CLIENT_PEAK_KB" =~ ^[0-9]+$ ]] && [[ "$SIDECAR_PEAK_KB" =~ ^[0-9]+$ ]]; then
-  if [ "$SIDECAR_PEAK_KB" -gt "$CLIENT_PEAK_KB" ]; then
+  if [ "$REPLAY_ENGINE" = "catalog" ]; then
+    REPLAY_PEAK_KB="$((SIDECAR_PEAK_KB + CLIENT_PEAK_KB))"
+  elif [ "$SIDECAR_PEAK_KB" -gt "$CLIENT_PEAK_KB" ]; then
     REPLAY_PEAK_KB="$SIDECAR_PEAK_KB"
   else
     REPLAY_PEAK_KB="$CLIENT_PEAK_KB"

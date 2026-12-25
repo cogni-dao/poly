@@ -277,3 +277,41 @@ def test_cli_writes_out_file(tmp_path: Path) -> None:
     assert rc == 0
     data = json.loads(out.read_text(encoding="utf-8"))
     assert len(data["markets"]) == 2
+    # Byte weights reflect real Parquet sizes on disk (including un-opened delta/trade files).
+    assert all(isinstance(m["bytes"], int) and m["bytes"] > 0 for m in data["markets"])
+    assert sum(data["eventBytes"].values()) == sum(m["bytes"] for m in data["markets"])
+    assert sorted(data["eventBytes"].keys()) == ["nba-lal-bos-2026-12-20", "nfl-chi-buf-2026-12-20"]
+
+    # JSON v1 --conditions-file filters markets and eventBytes cleanly.
+    cond_json = tmp_path / "cond.json"
+    cond_json.write_text(json.dumps({"schemaVersion": 1, "conditions": [COND_1.upper()]}) + "\n", encoding="utf-8")
+    out_filt = tmp_path / "meta-filt.json"
+    assert meta_mod.main(["--roots", str(root.parent), "--conditions-file", str(cond_json), "--out", str(out_filt)]) == 0
+    data_filt = json.loads(out_filt.read_text(encoding="utf-8"))
+    assert [m["conditionId"] for m in data_filt["markets"]] == [COND_1]
+    assert list(data_filt["eventBytes"].keys()) == ["nfl-chi-buf-2026-12-20"]
+
+    # Newline text --conditions-file works too; bad schemaVersion fails closed.
+    cond_txt = tmp_path / "cond.txt"
+    cond_txt.write_text(f"# only nba\n{COND_2}\n", encoding="utf-8")
+    out_txt = tmp_path / "meta-txt.json"
+    assert meta_mod.main(["--roots", str(root.parent), "--conditions-file", str(cond_txt), "--out", str(out_txt)]) == 0
+    assert [m["conditionId"] for m in json.loads(out_txt.read_text(encoding="utf-8"))["markets"]] == [COND_2]
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"schemaVersion": 9, "conditions": [COND_1]}), encoding="utf-8")
+    try:
+        meta_mod.main(["--roots", str(root.parent), "--conditions-file", str(bad)])
+    except SystemExit as exc:
+        assert "schemaVersion" in str(exc)
+    else:
+        raise AssertionError("expected SystemExit for schemaVersion=9")
+
+    bad_float = tmp_path / "bad-float.json"
+    bad_float.write_text(json.dumps({"schemaVersion": 1.0, "conditions": [COND_1]}), encoding="utf-8")
+    try:
+        meta_mod.main(["--roots", str(root.parent), "--conditions-file", str(bad_float)])
+    except SystemExit as exc:
+        assert "schemaVersion" in str(exc)
+    else:
+        raise AssertionError("expected SystemExit for schemaVersion=1.0")

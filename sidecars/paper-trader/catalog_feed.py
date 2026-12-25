@@ -43,10 +43,11 @@ import logging
 import math
 import os
 import re
+import stat
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Mapping, Optional
 
 from nautilus_trader.model.book import OrderBook
 from nautilus_trader.model.data import OrderBookDelta, OrderBookDeltas, TradeTick
@@ -72,6 +73,116 @@ _DATA_CLASSES = (
     ("trade_tick", TradeTick, "trade", PRIO_TRADE),
 )
 _NAME_TS = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{9})Z")
+_COND_HEX_RE = re.compile(r"^0x[0-9a-f]{64}$")
+_MAX_CONDITIONS_FILE_BYTES = 8 * 1024 * 1024
+_GLOBAL_MARKER_KINDS = frozenset({"boot_start", "boot_end"})
+
+
+def _normalize_condition_id(raw: Any, source: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"{source}: conditionId must be a string")
+    val = raw.strip().lower()
+    if not _COND_HEX_RE.fullmatch(val):
+        raise ValueError(f"{source}: invalid conditionId {raw!r} (expected 0x + 64 hex)")
+    return val
+
+
+def load_conditions_file(path: str | os.PathLike[str]) -> frozenset[str]:
+    """Load conditionId allowlist from JSON v1 envelope or newline-delimited text.
+
+    Fails closed on symlinks, non-regular files, oversized files, invalid JSON,
+    unknown schemaVersion, bad hex, or empty condition sets.
+    """
+    p = os.fspath(path)
+    if not p or not p.strip():
+        raise ValueError("PAPER_CATALOG_CONDITIONS_FILE must be non-empty")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(p, flags)
+    except OSError as exc:
+        raise ValueError(f"cannot open PAPER_CATALOG_CONDITIONS_FILE {p!r}: {exc}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"PAPER_CATALOG_CONDITIONS_FILE {p!r} must be a regular file")
+        if st.st_size > _MAX_CONDITIONS_FILE_BYTES:
+            raise ValueError(
+                f"PAPER_CATALOG_CONDITIONS_FILE {p!r} exceeds {_MAX_CONDITIONS_FILE_BYTES} bytes"
+            )
+        chunks: list[bytes] = []
+        remaining = _MAX_CONDITIONS_FILE_BYTES + 1
+        while remaining > 0:
+            buf = os.read(fd, min(65536, remaining))
+            if not buf:
+                break
+            chunks.append(buf)
+            remaining -= len(buf)
+        raw = b"".join(chunks)
+        if len(raw) > _MAX_CONDITIONS_FILE_BYTES:
+            raise ValueError(
+                f"PAPER_CATALOG_CONDITIONS_FILE {p!r} exceeds {_MAX_CONDITIONS_FILE_BYTES} bytes"
+            )
+    finally:
+        os.close(fd)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"PAPER_CATALOG_CONDITIONS_FILE {p!r} must be valid UTF-8: {exc}") from None
+
+    stripped = text.lstrip()
+    if not stripped:
+        raise ValueError(f"PAPER_CATALOG_CONDITIONS_FILE {p!r} is empty")
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"PAPER_CATALOG_CONDITIONS_FILE {p!r} invalid JSON: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                f"PAPER_CATALOG_CONDITIONS_FILE {p!r} JSON must be an object envelope with schemaVersion 1"
+            )
+        if "schemaVersion" in parsed:
+            sv = parsed["schemaVersion"]
+            if type(sv) is not int or sv != 1:
+                raise ValueError(
+                    f"PAPER_CATALOG_CONDITIONS_FILE {p!r} unsupported schemaVersion {sv!r} (expected 1)"
+                )
+        raw_conds = parsed.get("conditions")
+        if not isinstance(raw_conds, list) or len(raw_conds) == 0:
+            raise ValueError(
+                f"PAPER_CATALOG_CONDITIONS_FILE {p!r} must contain a non-empty 'conditions' array"
+            )
+        out = frozenset(_normalize_condition_id(item, f"PAPER_CATALOG_CONDITIONS_FILE[{i}]") for i, item in enumerate(raw_conds))
+        if not out:
+            raise ValueError(f"PAPER_CATALOG_CONDITIONS_FILE {p!r} contains no valid conditions")
+        return out
+
+    items: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        items.append(_normalize_condition_id(s, f"PAPER_CATALOG_CONDITIONS_FILE:{lineno}"))
+    if not items:
+        raise ValueError(f"PAPER_CATALOG_CONDITIONS_FILE {p!r} contains no conditions")
+    return frozenset(items)
+
+
+def load_conditions_from_environ(environ: Mapping[str, str]) -> Optional[frozenset[str]]:
+    """Parse `PAPER_CATALOG_CONDITIONS_FILE` or `PAPER_CATALOG_CONDITIONS` (mutually exclusive)."""
+    file_raw = (environ.get("PAPER_CATALOG_CONDITIONS_FILE") or "").strip()
+    inline_raw = (environ.get("PAPER_CATALOG_CONDITIONS") or "").strip()
+    if file_raw and inline_raw:
+        raise ValueError("cannot set both PAPER_CATALOG_CONDITIONS_FILE and PAPER_CATALOG_CONDITIONS")
+    if file_raw:
+        return load_conditions_file(file_raw)
+    if inline_raw:
+        parts = inline_raw.split(",")
+        out = frozenset(_normalize_condition_id(part, f"PAPER_CATALOG_CONDITIONS[{i}]") for i, part in enumerate(parts))
+        if not out:
+            raise ValueError("PAPER_CATALOG_CONDITIONS must contain at least one conditionId")
+        return out
+    return None
 
 
 def _name_end_ns(filename: str) -> int:
@@ -131,7 +242,7 @@ def read_rows(root: "TapeRoot", table: str) -> list[dict[str, Any]]:
         try:
             tables.append(pq.read_table(f, filesystem=root.fs))
         except Exception as exc:  # noqa: BLE001 - one bad file must not hide the rest
-            root.errors.append(f"{table}:{os.path.basename(f)}:{type(exc).__name__}")
+            root.errors.append(f"{root.boot_id}:{table}:{os.path.basename(f)}:{type(exc).__name__}")
     if not tables:
         return []
     rows = pa.concat_tables(tables, promote_options="default").to_pylist()
@@ -206,12 +317,22 @@ class CatalogFeed:
         storage_options: Optional[dict[str, Any]] = None,
         *,
         on_boot_change: Optional[Callable[[int, int, int], None]] = None,
+        conditions: Optional[frozenset[str]] = None,
     ) -> None:
+        if conditions is not None:
+            normalized = frozenset(_normalize_condition_id(c, "conditions") for c in conditions)
+            if not normalized:
+                raise ValueError("conditions filter must be non-empty when provided")
+            self.conditions: Optional[frozenset[str]] = normalized
+        else:
+            self.conditions = None
         opts = dict(storage_options or {})
         self.roots = sorted((TapeRoot(r, opts) for r in roots), key=lambda r: (r.start_ns, r.boot_id))
         self.on_boot_change = on_boot_change
         self.venue: Any = None
-        self.read_errors: list[str] = [e for r in self.roots for e in r.errors]
+        self.global_read_errors: list[str] = [e for r in self.roots for e in r.errors]
+        self.shard_read_errors: list[str] = []
+        self.read_errors: list[str] = list(self.global_read_errors)
         self.tape_gaps: list[dict[str, Any]] = []
         self.instrument_updates = 0
         self.book_resets = 0
@@ -231,20 +352,53 @@ class CatalogFeed:
         # token and market identity, from the subscribe markers of every boot
         self._iid_of_token: dict[str, InstrumentId] = {}
         self._markets: dict[str, list[tuple[str, InstrumentId]]] = defaultdict(list)
+        self._allowed_iids_str: set[str] = set()
         self._first_raw: dict[str, int] = {}
+        for root in self.roots:
+            for m in root.markers:
+                if m["kind"] == "subscribe" and m["instrument_id"] and m["token_id"] and m["condition_id"]:
+                    cond_key = m["condition_id"].lower()
+                    if self.conditions is not None and cond_key not in self.conditions:
+                        continue
+                    iid = InstrumentId.from_str(m["instrument_id"])
+                    self._allowed_iids_str.add(m["instrument_id"])
+                    self._iid_of_token[m["token_id"]] = iid
+                    pair = (m["token_id"], iid)
+                    if pair not in self._markets[cond_key]:
+                        self._markets[cond_key].append(pair)
         for root in self.roots:
             for m in root.markers:
                 if m["kind"] == "raw_book" and m["instrument_id"]:
                     key = m["instrument_id"]
+                    if not self._ident_allowed(key):
+                        continue
                     self._first_raw[key] = min(self._first_raw.get(key, m["ts_ns"]), m["ts_ns"])
-                if m["kind"] == "subscribe" and m["instrument_id"] and m["token_id"] and m["condition_id"]:
-                    iid = InstrumentId.from_str(m["instrument_id"])
-                    self._iid_of_token[m["token_id"]] = iid
-                    pair = (m["token_id"], iid)
-                    if pair not in self._markets[m["condition_id"].lower()]:
-                        self._markets[m["condition_id"].lower()].append(pair)
         self._merged = heapq.merge(*self._streams(), key=lambda e: e[:3])
         self._head: Optional[tuple] = next(self._merged, None)
+
+    def _ident_allowed(self, ident: str) -> bool:
+        if self.conditions is None:
+            return True
+        if ident in self._allowed_iids_str:
+            return True
+        cond_part, sep, _ = ident.partition("-")
+        return bool(sep and cond_part.lower() in self.conditions)
+
+    def _marker_allowed(self, m: dict[str, Any]) -> bool:
+        if self.conditions is None:
+            return True
+        kind = m.get("kind")
+        iid_str = m.get("instrument_id") or ""
+        if kind in _GLOBAL_MARKER_KINDS:
+            return True
+        if kind == "gap" and not iid_str:
+            return True
+        cond_raw = m.get("condition_id") or ""
+        if kind == "subscribe" and cond_raw:
+            return cond_raw.lower() in self.conditions
+        if iid_str:
+            return self._ident_allowed(iid_str)
+        return True
 
     # ── identity read off the tape ──────────────────────────────────────────
 
@@ -277,12 +431,15 @@ class CatalogFeed:
                 for f in root.fs.glob(f"{root.path}/data/{cls_dir}/*/*.parquet"):
                     by_ident[os.path.basename(os.path.dirname(f))].append(f)
                 for ident, files in sorted(by_ident.items()):
+                    if not self._ident_allowed(ident):
+                        continue
                     out.append(self._file_stream(idx, root, ident, sorted(files), cls, kind, prio))
         return out
 
-    @staticmethod
-    def _marker_stream(idx: int, root: TapeRoot) -> Iterator[tuple]:
+    def _marker_stream(self, idx: int, root: TapeRoot) -> Iterator[tuple]:
         for m in sorted(root.markers, key=lambda r: (r["ts_ns"], r["seq"])):
+            if not self._marker_allowed(m):
+                continue
             yield (m["ts_ns"], PRIO_MARKER, m["seq"], idx, "marker", m)
 
     def _file_stream(
@@ -294,7 +451,9 @@ class CatalogFeed:
             try:
                 items = root.catalog.query(cls, identifiers=[ident], files=[f])
             except Exception as exc:  # noqa: BLE001 - one bad file must not stop the replay
-                self.read_errors.append(f"{root.boot_id}:{os.path.basename(f)}:{type(exc).__name__}: {exc}"[:240])
+                msg = f"{root.boot_id}:{os.path.basename(f)}:{type(exc).__name__}: {exc}"[:240]
+                self.shard_read_errors.append(msg)
+                self.read_errors.append(msg)
                 continue
             if kind != "deltas":
                 for x in items:
@@ -441,6 +600,21 @@ class CatalogFeed:
     def health(self) -> dict[str, Any]:
         return {"running": True, "connected": True, "down_seconds": 0.0, "subscribed": len(self._state().subscribed)}
 
+    def health_details(self) -> dict[str, Any]:
+        return {
+            "boot_change_keys": [
+                (
+                    f"root|{c['root_index']}|{c['from']}|{c['to']}"
+                    if c.get("kind") == "root"
+                    else f"restart|{c['at_ns']}|{c['from']}|{c['to']}"
+                )
+                for c in self.boot_changes
+            ],
+            "tape_gap_keys": [f"{g['boot']}|{g['ts_ns']}|{g.get('cause') or ''}" for g in self.tape_gaps],
+            "global_read_errors": list(self.global_read_errors),
+            "shard_read_errors": len(self.shard_read_errors),
+        }
+
     # ── the simulated clock ─────────────────────────────────────────────────
 
     @property
@@ -476,9 +650,9 @@ class CatalogFeed:
 
     def _switch_boot(self, ts: int) -> None:
         while self._active + 1 < len(self.roots) and ts > self.roots[self._active].end_ns:
-            self._change_boot(self._active + 1, ts)
+            self._change_boot(self._active + 1, ts, kind="root")
 
-    def _change_boot(self, new: int, ts: int) -> None:
+    def _change_boot(self, new: int, ts: int, *, kind: str = "root") -> None:
         # Flush barrier 1: drain pre-reset fills on the outgoing Venue before disposal.
         self._flush_venue()
         # Clear all buffered sub-cycle depth frames & timers across boot boundaries.
@@ -486,7 +660,15 @@ class CatalogFeed:
         self._depth_invalidated.clear()
         self._last_depth_ms.clear()
         old = self._active
-        self.boot_changes.append({"at_ns": ts, "from": self.roots[old].boot_id, "to": self.roots[new].boot_id})
+        self.boot_changes.append(
+            {
+                "kind": kind,
+                "root_index": new,
+                "at_ns": ts,
+                "from": self.roots[old].boot_id,
+                "to": self.roots[new].boot_id,
+            }
+        )
         self._active = new
         if new == old:
             self._states[new] = _BootState()
@@ -519,7 +701,9 @@ class CatalogFeed:
             try:
                 book.apply_deltas(obj)
             except Exception as exc:  # noqa: BLE001 - a bad delta must not stop the replay
-                self.read_errors.append(f"apply_deltas:{iid}:{type(exc).__name__}: {exc}"[:240])
+                msg = f"apply_deltas:{iid}:{type(exc).__name__}: {exc}"[:240]
+                self.shard_read_errors.append(msg)
+                self.read_errors.append(msg)
                 return
             if live:
                 self._maybe_sample_depth(iid, book, ts_ns)
@@ -536,7 +720,7 @@ class CatalogFeed:
                 # A second start in one root: the process restarted. Only the active boot
                 # hands the Venue over; a shadow boot just forgets its own state.
                 if idx == self._active:
-                    self._change_boot(idx, m["ts_ns"])
+                    self._change_boot(idx, m["ts_ns"], kind="restart")
                 else:
                     self._states[idx] = _BootState()
             self._seen_boot_start[idx] = True

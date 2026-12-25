@@ -227,6 +227,7 @@ _CATALOG_ALLOWED_ROUTES = frozenset({
     ("POST", "/replay/advance-v1"),
     ("POST", "/replay/commands-v1"),
     ("GET", "/replay/state-v1"),
+    ("GET", "/replay/health"),
     ("POST", "/place-maker-order-v1"),
     ("GET", "/orders"),
     ("GET", "/history"),
@@ -561,8 +562,9 @@ def create_app(
         the_slate = None
         if is_catalog:
             if feed is None:
-                from catalog_feed import CatalogFeed, discover_roots
+                from catalog_feed import CatalogFeed, discover_roots, load_conditions_from_environ
 
+                catalog_conditions = load_conditions_from_environ(os.environ)
                 discovered: list[str] = []
                 for entry in catalog_roots:
                     discovered += discover_roots(entry, catalog_opts)
@@ -590,7 +592,12 @@ def create_app(
                     the_feed.attach(fresh)
                     app.state.venue = fresh
 
-                the_feed: Any = CatalogFeed(discovered, catalog_opts, on_boot_change=on_boot_change)
+                the_feed: Any = CatalogFeed(
+                    discovered,
+                    catalog_opts,
+                    on_boot_change=on_boot_change,
+                    conditions=catalog_conditions,
+                )
                 the_feed.set_boot_id_fn(lambda: app.state.venue.boot_id if app.state.venue is not None else the_feed.active_boot)
             else:
                 the_feed = feed
@@ -857,6 +864,16 @@ def create_app(
                 "subscribed": subscribed,
                 "books": books,
             }
+
+    @app.get("/replay/health")
+    async def replay_health() -> dict[str, Any]:
+        if app.state.feed_mode != "catalog":
+            raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+        async with _replay_guard():
+            the_feed = venue_of().feed
+            if not hasattr(the_feed, "health_details"):
+                raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+            return the_feed.health_details()
 
     def _taker_refusal(exc: VenueError) -> str:
         """#603 taker contract: identity and price refusals are

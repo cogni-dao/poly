@@ -3,17 +3,27 @@
 // Fixtures are hand-built client responses: they prove orchestration,
 // multi-arm isolation, boot-reset handling, and stats arithmetic only.
 // Links: https://poly.cognidao.org/work/items/task.1791071267
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	buildCatalogReplayJson,
+	loadConditionsFile,
 	parseArgs,
 	sanitizeJsonValue,
 	writeCatalogReplayJsonAtomic,
 } from "../../../../scripts/quant/catalog-replay";
 import {
+	CATALOG_RSS_CONSTANTS,
 	type CatalogAdvanceResponse,
 	CatalogHttpError,
 	type CatalogReplayClient,
@@ -21,10 +31,12 @@ import {
 	type CatalogReplayReport,
 	type CatalogStateResponse,
 	createHttpCatalogReplayClient,
+	mergeCatalogReplayReports,
 	type PaperBalanceResponse,
 	type PaperHistoryRow,
 	type PaperOrderReceipt,
 	type PlaceMakerRequest,
+	planEventShards,
 	REPLAY_CHOOSES_NEVER_JUDGES,
 	runCatalogReplay,
 } from "../../../../scripts/quant/catalog-replay-lib";
@@ -1580,5 +1592,980 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 		expect(await runScenario(5000, null, 1000)).toBe(0);
 		expect(await runScenario(5000, 500, 1000)).toBeGreaterThan(0);
 		expect(await runScenario(1000, 500, 500)).toBeGreaterThan(0);
+	});
+
+	it("plans deterministic LPT event shards, never splits events, and enforces RSS pre-launch guard", () => {
+		const mkM = (idx: number, eventSlug: string, bytes: number) => ({
+			conditionId: `0x${idx.toString(16).padStart(64, "0")}`,
+			eventSlug,
+			marketSlug: `${eventSlug}-m${idx}`,
+			question: null,
+			gameStartTime: null,
+			endDateIso: null,
+			tickSize: 0.01,
+			minOrderShares: 5,
+			minOrderUsdc: null,
+			winnerTokenId: null,
+			tokens: [
+				{ tokenId: `${idx}a`, outcome: "A" },
+				{ tokenId: `${idx}b`, outcome: "B" },
+			] as const,
+			bytes,
+		});
+		const meta: CatalogReplayMeta = {
+			startMs: BASE_MS,
+			endMs: BASE_MS + 60_000,
+			eventBytes: {
+				"ev-heavy": 1000,
+				"ev-b": 600,
+				"ev-a": 600,
+				"ev-small": 200,
+			},
+			markets: [
+				mkM(1, "ev-heavy", 600),
+				mkM(2, "ev-heavy", 400),
+				mkM(3, "ev-b", 600),
+				mkM(4, "ev-a", 600),
+				mkM(5, "ev-small", 200),
+			],
+		};
+		const plan = planEventShards(meta, 2);
+		expect(plan.workers).toBe(2);
+		expect(plan.throttled).toBe(false);
+		expect(plan.exceedsLimit).toBe(false);
+		// ev-heavy (1000) -> bin 0; ev-a (600, lex < ev-b) -> bin 1; ev-b (600) -> bin 1; ev-small (200) -> bin 0.
+		expect(plan.shards[0]?.eventSlugs).toEqual(["ev-heavy", "ev-small"]);
+		expect(plan.shards[1]?.eventSlugs).toEqual(["ev-a", "ev-b"]);
+		// Single event never splits even when 2 workers requested.
+		const single = planEventShards(
+			{ ...meta, markets: [mkM(1, "ev-heavy", 600), mkM(2, "ev-heavy", 400)] },
+			2,
+		);
+		expect(single.workers).toBe(1);
+		// 92 mkts / 2 shards = 2*(300 + 276) + 350 = 1502 MiB (allowed).
+		const mkts92 = Array.from({ length: 92 }, (_, i) =>
+			mkM(i + 1, `ev-${i % 2}`, 100),
+		);
+		const p92 = planEventShards({ startMs: 0, endMs: 1, markets: mkts92 }, 2);
+		expect(p92.workers).toBe(2);
+		expect(p92.estimatedMb).toBe(
+			2 *
+				(CATALOG_RSS_CONSTANTS.BASE_SIDECAR_MB +
+					46 * CATALOG_RSS_CONSTANTS.MB_PER_MARKET) +
+				CATALOG_RSS_CONSTANTS.TS_CLIENT_MB,
+		);
+		expect(p92.estimatedMb).toBe(1502);
+		// 400 mkts / 2 shards = 3350 MiB -> throttles to workers=1 (3050 MiB).
+		const mkts400 = Array.from({ length: 400 }, (_, i) =>
+			mkM(i + 1, `ev-${i % 2}`, 100),
+		);
+		const p400 = planEventShards({ startMs: 0, endMs: 1, markets: mkts400 }, 2);
+		expect(p400.workers).toBe(1);
+		expect(p400.throttled).toBe(true);
+		expect(p400.exceedsLimit).toBe(false);
+		expect(p400.estimatedMb).toBe(3050);
+		// 500 mkts -> exceeds 3072 even at workers=1.
+		const mkts500 = Array.from({ length: 500 }, (_, i) =>
+			mkM(i + 1, `ev-${i % 2}`, 100),
+		);
+		const p500 = planEventShards({ startMs: 0, endMs: 1, markets: mkts500 }, 2);
+		expect(p500.workers).toBe(1);
+		expect(p500.exceedsLimit).toBe(true);
+		expect(p500.warning).toContain("3072");
+	});
+
+	it("merges sharded reports deterministically with fill-weighted markouts, health dedupe/sum, and sharded_sum warning", () => {
+		const c1 = `0x${"1".repeat(64)}`;
+		const c2 = `0x${"2".repeat(64)}`;
+		const makeMeta = (cond: string, slug: string): CatalogReplayMeta => ({
+			startMs: BASE_MS,
+			endMs: BASE_MS + 60_000,
+			markets: [
+				{
+					conditionId: cond,
+					eventSlug: slug,
+					marketSlug: slug,
+					question: null,
+					gameStartTime: null,
+					endDateIso: null,
+					tickSize: 0.01,
+					minOrderShares: 5,
+					minOrderUsdc: null,
+					winnerTokenId: `${cond}-a`,
+					tokens: [
+						{ tokenId: `${cond}-a`, outcome: "A" },
+						{ tokenId: `${cond}-b`, outcome: "B" },
+					],
+				},
+			],
+		});
+		const mkShard = (
+			cond: string,
+			slug: string,
+			fills: { t: number; m60: number | null; m300: number | null }[],
+			net: number,
+			freeBal: number,
+			bootChanges: number,
+			tapeGaps: number,
+			bookResets: number,
+			instrumentUpdates: number,
+			readErrors: number,
+			healthDetails?: CatalogReplayReport["healthDetails"],
+			historyTruncated = false,
+		): CatalogReplayReport => ({
+			banner: REPLAY_CHOOSES_NEVER_JUDGES,
+			startMs: BASE_MS,
+			endMs: BASE_MS + 60_000,
+			cycles: 12,
+			warnings: ["shared warning"],
+			health: {
+				bootChanges,
+				tapeGaps,
+				feedGapUnknownEvents: 1,
+				readErrors,
+				instrumentUpdates,
+				bookResets,
+				stateLostEvents: 0,
+				accountFaults: 0,
+				placeRefused: 2,
+				placeRefusedByReason: { post_only: 2 },
+				historyTruncated,
+			},
+			healthDetails,
+			arms: [
+				{
+					accountId: "arm-0",
+					spec: "R",
+					hash: "h0",
+					feesUsdc: 0.5,
+					makerRebateUsdc: 0.25,
+					unpricedMarkets: [],
+					finalBalance: {
+						cash: freeBal + 10,
+						free: freeBal,
+						locked: 10,
+						starting_balance: 1000,
+					},
+					eventNets: [
+						{
+							eventSlug: slug,
+							fills: fills.length,
+							markets: 1,
+							settledMarkets: 1,
+							net,
+						},
+					],
+					result: {
+						cycles: 12,
+						endMs: BASE_MS + 60_000,
+						plans: 10,
+						postOnlyRejects: 1,
+						hedgeCapBound: 2,
+						hedgeLotsUnknown: 0,
+						refusedByReason: { spread: 3 },
+						fills: fills.map((f, idx) => ({
+							t: f.t,
+							conditionId: cond,
+							tokenId: `${cond}-a`,
+							price: 0.45,
+							shares: 5 + idx * 0.001,
+							queueAheadAtPlacement: 10,
+							markoutCents: [f.m60, f.m300],
+						})),
+						markets: [
+							{
+								conditionId: cond,
+								slug,
+								fills: fills.length,
+								costUsdc: 10,
+								valueUsdc: 10 + net,
+								netUsdc: net,
+								settled: true,
+								held: [],
+							},
+						],
+					},
+				},
+			],
+		});
+
+		const shB = mkShard(
+			c2,
+			"ev-b",
+			Array.from({ length: 9 }, (_, i) => ({
+				t: BASE_MS + i * 1000,
+				m60: 0,
+				m300: 0,
+			})),
+			-2,
+			400, // used 600
+			1,
+			2,
+			3,
+			4,
+			1,
+			{
+				bootChangeKeys: ["b1"],
+				tapeGapKeys: ["g1", "g2"],
+				globalReadErrors: ["e-shared"],
+				shardReadErrors: 1,
+			},
+			false,
+		);
+		const shA = mkShard(
+			c1,
+			"ev-a",
+			[{ t: BASE_MS + 500, m60: 10, m300: null }],
+			5,
+			350, // used 650 -> totalUsed = 1250 > 1000!
+			1,
+			2,
+			1,
+			2,
+			1,
+			{
+				bootChangeKeys: ["b1"],
+				tapeGapKeys: ["g2", "g3"],
+				globalReadErrors: ["e-shared"],
+				shardReadErrors: 2,
+			},
+			true,
+		);
+		const merged = mergeCatalogReplayReports([shB, shA], {
+			startingBalanceUsdc: 1000,
+			meta: {
+				startMs: BASE_MS,
+				endMs: BASE_MS + 60_000,
+				markets: [
+					...makeMeta(c1, "ev-a").markets,
+					...makeMeta(c2, "ev-b").markets,
+				],
+			},
+		});
+		expect(merged.arms[0]?.eventNets.map((e) => e.eventSlug)).toEqual([
+			"ev-a",
+			"ev-b",
+		]);
+		expect(merged.arms[0]?.result.markets.map((m) => m.conditionId)).toEqual([
+			c1,
+			c2,
+		]);
+		expect(merged.arms[0]?.feesUsdc).toBe(1.0);
+		expect(merged.arms[0]?.makerRebateUsdc).toBe(0.5);
+		expect(merged.arms[0]?.result.refusedByReason).toEqual({ spread: 6 });
+		expect(merged.arms[0]?.finalBalance?.balanceMode).toBe("sharded_sum");
+		expect(merged.arms[0]?.finalBalance?.cash).toBe(
+			1000 + (410 - 1000) + (360 - 1000),
+		);
+		expect(merged.warnings.filter((w) => w === "shared warning")).toHaveLength(
+			1,
+		);
+		expect(merged.warnings.some((w) => w.includes("sharded_sum"))).toBe(true);
+		expect(merged.warnings.some((w) => w.includes("1250.00"))).toBe(true);
+		// Exact dedupe with healthDetails:
+		expect(merged.health.bootChanges).toBe(1);
+		expect(merged.health.tapeGaps).toBe(3);
+		expect(merged.health.readErrors).toBe(4); // 1 shared + 1 + 2 shard errors
+		// Summed disjoint counters:
+		expect(merged.health.bookResets).toBe(4);
+		expect(merged.health.instrumentUpdates).toBe(6);
+		expect(merged.health.placeRefused).toBe(4);
+		expect(merged.health.placeRefusedByReason).toEqual({ post_only: 4 });
+		expect(merged.health.historyTruncated).toBe(true);
+
+		// Fallback max when healthDetails absent.
+		const mergedMax = mergeCatalogReplayReports(
+			[
+				{ ...shA, healthDetails: undefined },
+				{ ...shB, healthDetails: undefined },
+			],
+			{ startingBalanceUsdc: 1000 },
+		);
+		expect(mergedMax.health.bootChanges).toBe(1);
+		expect(mergedMax.health.tapeGaps).toBe(2);
+		expect(mergedMax.health.readErrors).toBe(1);
+
+		// Fill-weighted markouts: (1*10 + 9*0) / 10 = 1.0c, NOT mean-of-means 5.0c!
+		const jsonOut = buildCatalogReplayJson(merged, {
+			queueMode: "strict",
+			cycleMs: 5000,
+			startingBalanceUsdc: 1000,
+		});
+		expect(jsonOut.arms[0]?.markout60sMeanCents).toBeCloseTo(1.0, 12);
+		expect(jsonOut.arms[0]?.markout300sMeanCents).toBeCloseTo(0.0, 12);
+		expect(jsonOut.arms[0]?.settledNetUsdc).toBe(3);
+		expect(jsonOut.arms[0]?.fillsCount).toBe(10);
+
+		// Reject duplicate eventSlug across shards.
+		expect(() =>
+			mergeCatalogReplayReports([shA, shA], { startingBalanceUsdc: 1000 }),
+		).toThrow(/split across shards/);
+	});
+
+	it("validates loadConditionsFile and new CLI sharding args", () => {
+		const dir = mkdtempSync(join(tmpdir(), "poly-conds-"));
+		try {
+			const many = Array.from(
+				{ length: 2500 },
+				(_, i) => `0x${(i + 1).toString(16).padStart(64, "0")}`,
+			);
+			const jPath = join(dir, "conds.json");
+			writeFileSync(
+				jPath,
+				`${JSON.stringify({ schemaVersion: 1, conditions: [many[0]?.toUpperCase(), ...many.slice(1)] })}\n`,
+				"utf8",
+			);
+			expect(loadConditionsFile(jPath)).toHaveLength(2500);
+
+			const tPath = join(dir, "conds.txt");
+			writeFileSync(tPath, `# comment\n\n${many[0]}\n`, "utf8");
+			expect(loadConditionsFile(tPath)).toEqual([many[0]]);
+
+			const badVer = join(dir, "bad.json");
+			writeFileSync(
+				badVer,
+				JSON.stringify({ schemaVersion: 2, conditions: [many[0]] }),
+				"utf8",
+			);
+			expect(() => loadConditionsFile(badVer)).toThrow(/schemaVersion/);
+
+			const linkPath = join(dir, "link.json");
+			symlinkSync(jPath, linkPath);
+			expect(() => loadConditionsFile(linkPath)).toThrow(/symlink/);
+
+			const parsed = parseArgs([
+				"--sidecar-urls",
+				"http://127.0.0.1:1,http://127.0.0.1:2",
+				"--shard-conditions-files",
+				`${jPath},${tPath}`,
+				"--conditions-file",
+				tPath,
+				"--workers",
+				"2",
+			]);
+			expect(parsed.sidecarUrls).toBe("http://127.0.0.1:1,http://127.0.0.1:2");
+			expect(parsed.workers).toBe(2);
+			expect(parsed.conditionsFile).toBe(tPath);
+
+			// planEventShards forces workers=1 on non-hex conditionId.
+			const nonHexPlan = planEventShards(
+				{
+					startMs: 0,
+					endMs: 1,
+					markets: [
+						{
+							conditionId: "cond-non-hex-a",
+							eventSlug: "ev-a",
+							marketSlug: "m-a",
+							question: null,
+							gameStartTime: null,
+							endDateIso: null,
+							tickSize: 0.01,
+							minOrderShares: 5,
+							minOrderUsdc: null,
+							winnerTokenId: null,
+							tokens: [
+								{ tokenId: "1", outcome: "A" },
+								{ tokenId: "2", outcome: "B" },
+							],
+						},
+						{
+							conditionId: "cond-non-hex-b",
+							eventSlug: "ev-b",
+							marketSlug: "m-b",
+							question: null,
+							gameStartTime: null,
+							endDateIso: null,
+							tickSize: 0.01,
+							minOrderShares: 5,
+							minOrderUsdc: null,
+							winnerTokenId: null,
+							tokens: [
+								{ tokenId: "3", outcome: "A" },
+								{ tokenId: "4", outcome: "B" },
+							],
+						},
+					],
+				},
+				2,
+			);
+			expect(nonHexPlan.workers).toBe(1);
+			expect(nonHexPlan.throttled).toBe(true);
+			expect(nonHexPlan.warning).toContain("non-hex");
+
+			// CLI main() fails closed on --sidecar-url + --workers 2, --sidecar-urls + --workers 2, empty CSV segment, and duplicate URLs.
+			const cliPath = join(process.cwd(), "../scripts/quant/catalog-replay.ts");
+			const tsxBin = join(process.cwd(), "../node_modules/.bin/tsx");
+			const metaPath = join(dir, "meta.json");
+			writeFileSync(
+				metaPath,
+				JSON.stringify({
+					startMs: BASE_MS,
+					endMs: BASE_MS + 5000,
+					markets: [
+						{
+							conditionId: many[0],
+							eventSlug: "ev-1",
+							marketSlug: "m-1",
+							question: null,
+							gameStartTime: null,
+							endDateIso: null,
+							tickSize: 0.01,
+							minOrderShares: 5,
+							minOrderUsdc: null,
+							winnerTokenId: null,
+							tokens: [
+								{ tokenId: "10", outcome: "A" },
+								{ tokenId: "11", outcome: "B" },
+							],
+						},
+						{
+							conditionId: many[1],
+							eventSlug: "ev-2",
+							marketSlug: "m-2",
+							question: null,
+							gameStartTime: null,
+							endDateIso: null,
+							tickSize: 0.01,
+							minOrderShares: 5,
+							minOrderUsdc: null,
+							winnerTokenId: null,
+							tokens: [
+								{ tokenId: "20", outcome: "A" },
+								{ tokenId: "21", outcome: "B" },
+							],
+						},
+					],
+				}),
+			);
+			const badCliCases: { args: string[]; match: RegExp }[] = [
+				{
+					args: [
+						"--sidecar-url",
+						"http://127.0.0.1:9",
+						"--meta",
+						metaPath,
+						"--config",
+						"R",
+						"--workers",
+						"2",
+					],
+					match: /forces workers=1/,
+				},
+				{
+					args: [
+						"--sidecar-urls",
+						"http://127.0.0.1:9,http://127.0.0.1:10",
+						"--shard-conditions-files",
+						`${jPath},${tPath}`,
+						"--meta",
+						metaPath,
+						"--config",
+						"R",
+						"--workers",
+						"2",
+					],
+					match: /cannot be combined with --sidecar-urls/,
+				},
+				{
+					args: [
+						"--sidecar-urls",
+						"http://127.0.0.1:9,",
+						"--shard-conditions-files",
+						`${jPath},${tPath}`,
+						"--meta",
+						metaPath,
+						"--config",
+						"R",
+					],
+					match: /empty entries/,
+				},
+				{
+					args: [
+						"--sidecar-urls",
+						"http://127.0.0.1:9,http://127.0.0.1:9/",
+						"--shard-conditions-files",
+						`${jPath},${tPath}`,
+						"--meta",
+						metaPath,
+						"--config",
+						"R",
+					],
+					match: /duplicate URL/,
+				},
+				{
+					args: [
+						"--sidecar-urls",
+						"http://127.0.0.1:9,http://127.0.0.1:10",
+						"--shard-conditions-files",
+						`${tPath},${join(dir, "only-two.txt")}`,
+						"--meta",
+						metaPath,
+						"--config",
+						"R",
+					],
+					match: /not covered/,
+				},
+			];
+			writeFileSync(join(dir, "only-two.txt"), `${many[2]}\n`, "utf8");
+			for (const c of badCliCases) {
+				const res = spawnSync(tsxBin, [cliPath, ...c.args], {
+					encoding: "utf8",
+				});
+				expect(res.status).not.toBe(0);
+				expect(res.stderr).toMatch(c.match);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("matches unsharded runCatalogReplay bit-identically across 2 events, 2 arms, fills, fees, rebates, and health dedupe/sum", async () => {
+		const condA = `0x${"a".repeat(64)}`;
+		const condB = `0x${"b".repeat(64)}`;
+		const mkEventMkt = (
+			cond: string,
+			slug: string,
+			tok0: string,
+			tok1: string,
+			winner: string,
+		) => ({
+			conditionId: cond,
+			eventSlug: slug,
+			marketSlug: slug,
+			question: slug,
+			gameStartTime: null,
+			endDateIso: null,
+			tickSize: 0.01,
+			minOrderShares: 5,
+			minOrderUsdc: null,
+			winnerTokenId: winner,
+			tokens: [
+				{ tokenId: tok0, outcome: "A" },
+				{ tokenId: tok1, outcome: "B" },
+			] as const,
+		});
+		const fullMeta: CatalogReplayMeta = {
+			startMs: BASE_MS,
+			endMs: BASE_MS + 70_000,
+			markets: [
+				mkEventMkt(condA, "ev-alpha", "1001", "1002", "1001"),
+				mkEventMkt(condB, "ev-beta", "2001", "2002", "2002"),
+			],
+		};
+
+		const makeEventClient = (
+			allowedConds: readonly string[],
+		): CatalogReplayClient => {
+			let nowMs = BASE_MS;
+			const allow = new Set(allowedConds);
+			const nextSeq = new Map<string, number>();
+			let orderSeq = 0;
+			const liveOrders = new Map<
+				string,
+				{
+					order_id: string;
+					client_order_id: string;
+					token_id: string;
+					cond: string;
+					limit: number;
+					shares: number;
+					filled: boolean;
+				}[]
+			>();
+			const pendingFills = new Map<
+				string,
+				{
+					seq: number;
+					order_id: string;
+					client_order_id: string;
+					token_id: string;
+					side: string;
+					qty: number;
+					notional: number;
+					avg_price: number;
+					fee_usdc: number;
+					maker_rebate_usdc: number;
+					liquidity: string;
+					ts_event_ns: number;
+					status: string;
+				}[]
+			>();
+			const cashByAcct = new Map<string, number>();
+			const activeTokens = fullMeta.markets
+				.filter((m) => allow.has(m.conditionId))
+				.flatMap((m) =>
+					m.tokens.map((t) => ({ cond: m.conditionId, tok: t.tokenId })),
+				);
+			const bookMap = () => {
+				const out: Record<
+					string,
+					{
+						bid: number;
+						ask: number;
+						bid_size: number;
+						ask_size: number;
+						bid_depth_2c: number;
+						epoch: number;
+					}
+				> = {};
+				const drift = nowMs >= BASE_MS + 60_000 ? 0.04 : 0;
+				for (const tk of activeTokens) {
+					out[`${tk.cond}-${tk.tok}.POLYMARKET`] = {
+						bid: Number((0.46 + drift).toFixed(2)),
+						ask: Number((0.48 + drift).toFixed(2)),
+						bid_size: 50,
+						ask_size: 50,
+						bid_depth_2c: 100,
+						epoch: 1,
+					};
+				}
+				return out;
+			};
+			const bookResets =
+				(allow.has(condA) ? 1 : 0) + (allow.has(condB) ? 2 : 0);
+			const instrumentUpdates = activeTokens.length;
+			const shardReadErrs =
+				(allow.has(condA) ? 1 : 0) + (allow.has(condB) ? 1 : 0);
+			const globalErrs = ["feed_markers:0001.parquet:OSError"];
+			const tapeGapKeys = ["boot-1|12345|overflow"];
+			const bootChangeKeys = ["root|1|boot-0|boot-1"];
+
+			return {
+				async advance(untilMs, opts) {
+					nowMs = Math.min(untilMs, BASE_MS + 70_000);
+					// Fill all resting orders on step >= BASE_MS + 5_000 with fees & rebates.
+					if (nowMs >= BASE_MS + 5_000) {
+						for (const [acct, list] of liveOrders) {
+							for (const o of list) {
+								if (o.filled) continue;
+								o.filled = true;
+								const seq = (nextSeq.get(acct) ?? 0) + 1;
+								nextSeq.set(acct, seq);
+								const notional = o.shares * o.limit;
+								const fee = o.cond === condA ? 0.12 : 0.08;
+								const rebate = o.cond === condA ? 0.03 : 0.02;
+								cashByAcct.set(
+									acct,
+									(cashByAcct.get(acct) ?? 1000) - notional - fee + rebate,
+								);
+								const evs = pendingFills.get(acct) ?? [];
+								evs.push({
+									seq,
+									order_id: o.order_id,
+									client_order_id: o.client_order_id,
+									token_id: o.token_id,
+									side: "BUY",
+									qty: o.shares,
+									notional,
+									avg_price: o.limit,
+									fee_usdc: fee,
+									maker_rebate_usdc: rebate,
+									liquidity: "MAKER",
+									ts_event_ns: nowMs * 1_000_000,
+									status: "FILLED",
+								});
+								pendingFills.set(acct, evs);
+							}
+						}
+					}
+					const books = bookMap();
+					const open_orders: Record<
+						string,
+						{ status: number; orders: PaperOrderReceipt[] }
+					> = {};
+					for (const acct of opts?.openOrdersAccounts ?? []) {
+						const rem = (liveOrders.get(acct) ?? [])
+							.filter((o) => !o.filled)
+							.map((o) => ({
+								order_id: o.order_id,
+								client_order_id: o.client_order_id,
+								status: "open",
+								filled_size_usdc: 0,
+								total_shares: o.shares,
+								submitted_at: new Date(nowMs).toISOString(),
+								attributes: {
+									token_id: o.token_id,
+									originalSize: o.shares,
+									sizeMatched: 0,
+								},
+							}));
+						open_orders[acct] = { status: 200, orders: rem };
+					}
+					const fills: Record<
+						string,
+						{
+							status: number;
+							cursor: number;
+							events: NonNullable<ReturnType<typeof pendingFills.get>>;
+						}
+					> = {};
+					for (const [acct, cur] of Object.entries(opts?.fillCursors ?? {})) {
+						const evs = (pendingFills.get(acct) ?? []).filter(
+							(e) => e.seq > cur,
+						);
+						fills[acct] = {
+							status: 200,
+							cursor: nextSeq.get(acct) ?? 0,
+							events: evs,
+						};
+					}
+					return {
+						now_ns: nowMs * 1_000_000,
+						boot_id: "boot-1",
+						paperBootId: "boot-1",
+						exhausted: nowMs >= BASE_MS + 70_000,
+						instrument_updates: instrumentUpdates,
+						book_resets: bookResets,
+						tape_gap_count: tapeGapKeys.length,
+						read_error_count: globalErrs.length + shardReadErrs,
+						subscribed: Object.keys(books),
+						books,
+						open_orders,
+						fills,
+					};
+				},
+				async state() {
+					const books = bookMap();
+					return {
+						now_ns: nowMs * 1_000_000,
+						boot_id: "boot-0",
+						paperBootId: "boot-0",
+						exhausted: nowMs >= BASE_MS + 70_000,
+						subscribed: Object.keys(books),
+						books,
+					};
+				},
+				async commandsBatch(cmds) {
+					return {
+						boot_id: "boot-1",
+						paperBootId: "boot-1",
+						results: cmds.map((cmd, index) => {
+							if (cmd.op === "cancel") {
+								const list = liveOrders.get(cmd.account_id) ?? [];
+								liveOrders.set(
+									cmd.account_id,
+									list.filter((o) => o.order_id !== cmd.order_id),
+								);
+								return {
+									index,
+									op: "cancel" as const,
+									status: 204,
+									boot_id: "boot-1",
+								};
+							}
+							const req = cmd.request;
+							orderSeq += 1;
+							const cond = req.market_id.split(":").pop() as string;
+							const oid = `${req.account_id}-${cond.slice(-4)}-${orderSeq}`;
+							const shares = req.size_usdc / req.limit_price;
+							const list = liveOrders.get(req.account_id) ?? [];
+							list.push({
+								order_id: oid,
+								client_order_id: req.client_order_id,
+								token_id: req.token_id,
+								cond,
+								limit: req.limit_price,
+								shares,
+								filled: false,
+							});
+							liveOrders.set(req.account_id, list);
+							return {
+								index,
+								op: "place_maker" as const,
+								status: 200,
+								boot_id: "boot-1",
+								body: {
+									order_id: oid,
+									client_order_id: req.client_order_id,
+									status: "open",
+									filled_size_usdc: 0,
+									total_shares: shares,
+									submitted_at: new Date(nowMs).toISOString(),
+									bootId: "boot-1",
+									attributes: {
+										token_id: req.token_id,
+										originalSize: shares,
+										sizeMatched: 0,
+									},
+								},
+							};
+						}),
+					};
+				},
+				async placeMaker() {
+					throw new Error("unexpected legacy placeMaker");
+				},
+				async cancel() {
+					throw new Error("unexpected legacy cancel");
+				},
+				async orders() {
+					return [];
+				},
+				async history() {
+					return [];
+				},
+				async balance(acct) {
+					const cash = cashByAcct.get(acct) ?? 1000;
+					return { cash, free: cash, locked: 0, starting_balance: 1000 };
+				},
+				async replayHealth() {
+					return {
+						boot_change_keys: bootChangeKeys,
+						tape_gap_keys: tapeGapKeys,
+						global_read_errors: globalErrs,
+						shard_read_errors: shardReadErrs,
+					};
+				},
+			};
+		};
+
+		// Two arms with different target bids so pairedDifference is non-trivial.
+		const armSpecs = [
+			{ spec: "BASE", config: CFG, hash: "h0" },
+			{ spec: "CHAL", config: { ...CFG, sizeShares: 10 }, hash: "h1" },
+		];
+		const plannerFor = {
+			plan: (
+				input: Parameters<typeof planTwoSidedQuotes>[0],
+				config: Parameters<typeof planTwoSidedQuotes>[1],
+			): ReturnType<typeof planTwoSidedQuotes> => {
+				const bid = config.sizeShares > 5 ? 0.44 : 0.45;
+				const wantsFirst = input.nowMs === BASE_MS;
+				return {
+					reason: wantsFirst ? "quote" : "empty",
+					cancels: [],
+					intents: wantsFirst
+						? [
+								{
+									tokenId: input.tokens[0].tokenId,
+									outcome: "A",
+									side: "BUY" as const,
+									level: 0,
+									limitPrice: bid,
+									sizeUsdc: config.sizeShares * bid,
+									shares: config.sizeShares,
+								},
+							]
+						: [],
+					diagnostics: { fairA: 0.5 } as ReturnType<
+						typeof planTwoSidedQuotes
+					>["diagnostics"],
+				} as unknown as ReturnType<typeof planTwoSidedQuotes>;
+			},
+			gameStateKey: marketMakerGameStateKey,
+		};
+		const opts = {
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+			markoutsMs: [60_000, 300_000],
+		};
+
+		const unsharded = await runCatalogReplay(
+			makeEventClient([condA, condB]),
+			fullMeta,
+			armSpecs,
+			plannerFor,
+			opts,
+		);
+		const shardA = await runCatalogReplay(
+			makeEventClient([condA]),
+			{
+				...fullMeta,
+				markets: [fullMeta.markets[0] as CatalogReplayMeta["markets"][number]],
+			},
+			armSpecs,
+			plannerFor,
+			opts,
+		);
+		const shardB = await runCatalogReplay(
+			makeEventClient([condB]),
+			{
+				...fullMeta,
+				markets: [fullMeta.markets[1] as CatalogReplayMeta["markets"][number]],
+			},
+			armSpecs,
+			plannerFor,
+			opts,
+		);
+		const sharded = mergeCatalogReplayReports([shardA, shardB], {
+			startingBalanceUsdc: 1_000,
+			meta: fullMeta,
+		});
+
+		const j1 = buildCatalogReplayJson(unsharded, {
+			queueMode: "strict",
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+		});
+		const j2 = buildCatalogReplayJson(sharded, {
+			queueMode: "strict",
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+		});
+
+		// Exact parity across fills, fees, rebates, eventNets, pairedDifference, pairingLine, weighted markouts, health.
+		for (let i = 0; i < 2; i++) {
+			expect(sharded.arms[i]?.result.fills).toEqual(
+				unsharded.arms[i]?.result.fills,
+			);
+			expect(j2.arms[i]?.feesUsdc).toBeCloseTo(j1.arms[i]?.feesUsdc ?? 0, 12);
+			expect(j2.arms[i]?.makerRebateUsdc).toBeCloseTo(
+				j1.arms[i]?.makerRebateUsdc ?? 0,
+				12,
+			);
+			expect(j2.arms[i]?.eventNets).toEqual(j1.arms[i]?.eventNets);
+			expect(j2.arms[i]?.markout60sMeanCents).toBeCloseTo(
+				j1.arms[i]?.markout60sMeanCents ?? 0,
+				12,
+			);
+			expect(j2.arms[i]?.markout300sMeanCents).toBe(
+				j1.arms[i]?.markout300sMeanCents,
+			);
+			expect(
+				pairingLine(
+					"",
+					sharded.arms[i]?.spec ?? "",
+					sharded.arms[i]?.result.markets ?? [],
+				),
+			).toBe(
+				pairingLine(
+					"",
+					unsharded.arms[i]?.spec ?? "",
+					unsharded.arms[i]?.result.markets ?? [],
+				),
+			);
+		}
+		expect(
+			pairedDifference(
+				sharded.arms[0]?.eventNets ?? [],
+				sharded.arms[1]?.eventNets ?? [],
+			),
+		).toEqual(
+			pairedDifference(
+				unsharded.arms[0]?.eventNets ?? [],
+				unsharded.arms[1]?.eventNets ?? [],
+			),
+		);
+		expect(j1.health.bootChanges).toBe(1);
+		expect(j2.health.bootChanges).toBe(1);
+		expect(j2.health.bookResets).toBe(3); // 1 + 2
+		expect(j2.health.instrumentUpdates).toBe(4); // 2 + 2
+		expect(j2.health.tapeGaps).toBe(1); // global deduped
+		expect(j2.health.readErrors).toBe(3); // 1 global + 1 shardA + 1 shardB
+
+		// Partial healthDetails must fall back to Math.max (shards.every, not .some).
+		const partialMerged = mergeCatalogReplayReports(
+			[
+				shardA,
+				{
+					...shardB,
+					health: { ...shardB.health, readErrors: 9 },
+					healthDetails: undefined,
+				},
+			],
+			{ startingBalanceUsdc: 1_000, meta: fullMeta },
+		);
+		expect(partialMerged.health.readErrors).toBe(9);
 	});
 });
