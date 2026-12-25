@@ -600,3 +600,68 @@ def test_catalog_feed_condition_filtering_skips_excluded_parquet_and_filters_mar
         with TestClient(server.create_app()):
             pass
     shutil.rmtree(tmp_path / "tape_a", ignore_errors=True)
+
+
+def test_cross_root_boot_change_keys_and_boot_prefixed_global_read_errors(tmp_path: Path) -> None:
+    from catalog_feed import CatalogFeed
+
+    cond_a = "0x" + "11" * 32
+    cond_b = "0x" + "22" * 32
+    iid_a = f"{cond_a}-101.POLYMARKET"
+    iid_b = f"{cond_b}-201.POLYMARKET"
+    base_ns = 1_766_200_000 * 1_000_000_000
+
+    schema = pa.schema(
+        [
+            ("seq", pa.int64()),
+            ("ts_ns", pa.int64()),
+            ("kind", pa.string()),
+            ("instrument_id", pa.string()),
+            ("condition_id", pa.string()),
+            ("token_id", pa.string()),
+            ("detail", pa.string()),
+        ]
+    )
+
+    def write_boot(name: str, rows: list[dict[str, Any]], corrupt_marker: bool = False) -> Path:
+        r = tmp_path / name
+        m = r / "tables" / "feed_markers"
+        m.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.Table.from_pylist(rows, schema=schema), m / "0001.parquet")
+        if corrupt_marker:
+            (m / "0002.parquet").write_bytes(b"NOT_PARQUET")
+        return r
+
+    r0 = write_boot(
+        "boot-0",
+        [
+            {"seq": 1, "ts_ns": base_ns, "kind": "boot_start", "instrument_id": "", "condition_id": "", "token_id": "", "detail": None},
+            {"seq": 2, "ts_ns": base_ns + 5_000_000_000, "kind": "boot_end", "instrument_id": "", "condition_id": "", "token_id": "", "detail": None},
+        ],
+        corrupt_marker=True,
+    )
+    # In boot-1, cond_a has an event at +7s (switches on event ts); cond_b has nothing until +10s cycle boundary.
+    r1 = write_boot(
+        "boot-1",
+        [
+            {"seq": 1, "ts_ns": base_ns + 6_000_000_000, "kind": "boot_start", "instrument_id": "", "condition_id": "", "token_id": "", "detail": None},
+            {"seq": 2, "ts_ns": base_ns + 7_000_000_000, "kind": "subscribe", "instrument_id": iid_a, "condition_id": cond_a, "token_id": "101", "detail": None},
+            {"seq": 3, "ts_ns": base_ns + 12_000_000_000, "kind": "boot_end", "instrument_id": "", "condition_id": "", "token_id": "", "detail": None},
+        ],
+        corrupt_marker=True,
+    )
+
+    feed_a = CatalogFeed([str(r0), str(r1)], conditions=frozenset({cond_a}))
+    feed_b = CatalogFeed([str(r0), str(r1)], conditions=frozenset({cond_b}))
+    feed_a.play_until(base_ns + 10_000_000_000)
+    feed_b.play_until(base_ns + 10_000_000_000)
+
+    hd_a = feed_a.health_details()
+    hd_b = feed_b.health_details()
+    assert hd_a["boot_change_keys"] == ["root|1|boot-0|boot-1"]
+    assert hd_b["boot_change_keys"] == ["root|1|boot-0|boot-1"]
+    # Two boots with identically named corrupt marker files yield two distinct boot-prefixed global errors.
+    assert len(hd_a["global_read_errors"]) == 2
+    assert any(e.startswith("boot-0:feed_markers:0002.parquet:") for e in hd_a["global_read_errors"])
+    assert any(e.startswith("boot-1:feed_markers:0002.parquet:") for e in hd_a["global_read_errors"])
+    assert hd_a["global_read_errors"] == hd_b["global_read_errors"]

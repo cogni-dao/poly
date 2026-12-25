@@ -1105,7 +1105,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 f"    hwm = 256000 if os.environ.get('PAPER_CATALOG_CONDITIONS_FILE','').endswith('-0.json') else 384000\n"
                 f"    sp = Path({str(fake_proc_root)!r}) / str(os.getpid()) / 'status'\n"
                 "    sp.parent.mkdir(parents=True, exist_ok=True)\n"
-                f"    sp.write_text(f'Name:\\tuvicorn\\nVmHWM:\\t  {{hwm}} kB\\nVmRSS:\\t  {inject_vmrss_kb} kB\\n')\n"
+                f"    sp.write_text(f'Name:\\tuvicorn\\nVmHWM:\\t  {{hwm}} kB\\nVmRSS:\\t  {400_000 if spawn_grandchild else inject_vmrss_kb} kB\\n')\n"
                 "    class H(http.server.BaseHTTPRequestHandler):\n"
                 "        def do_GET(self):\n"
                 "            self.send_response(200); self.end_headers(); self.wfile.write(b'{\"ok\":true}')\n"
@@ -1120,6 +1120,10 @@ class TestRunSandboxBacktest(unittest.TestCase):
 
             gc_block = (
                 f"bash -c 'sleep 30 & echo $! > \"{grandchild_file}\"; wait' &\n"
+                f"while [ ! -s \"{grandchild_file}\" ]; do sleep 0.02; done\n"
+                f"for sp in $(cat \"{pids_file}\"); do\n"
+                f"  sed -i.bak 's/VmRSS:.*/VmRSS:\\t  {inject_vmrss_kb} kB/' \"{fake_proc_root}/$sp/status\" 2>/dev/null || true\n"
+                "done\n"
                 "wait\n"
                 if spawn_grandchild
                 else (f"if [ '{sleep_s}' != '0.0' ]; then sleep {sleep_s}; fi\n")
@@ -1216,6 +1220,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertEqual(leg_out, "640000")
 
             # 3. Watchdog triggers when sum(VmRSS) exceeds 3328 MiB and kills BOTH shards AND a grandchild process (CANDIDATE_ACTIVE=0).
+            # Sidecars start at safe VmRSS=400_000 kB; fake_tsx raises VmRSS to 2_000_000 kB only AFTER grandchild.pid exists.
             rc_oom, st_oom, sum_oom, info_oom = run_sharded(
                 tmp,
                 "88888888-2222-4222-8222-222222222222",
@@ -1229,9 +1234,10 @@ class TestRunSandboxBacktest(unittest.TestCase):
             for spid in info_oom["pids"]:
                 with self.assertRaises(ProcessLookupError):
                     os.kill(spid, 0)
-            if info_oom["gc_pid"] is not None:
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(info_oom["gc_pid"], 0)
+            self.assertIsNotNone(info_oom["gc_pid"])
+            assert info_oom["gc_pid"] is not None
+            with self.assertRaises(ProcessLookupError):
+                os.kill(info_oom["gc_pid"], 0)
 
 
 if __name__ == "__main__":

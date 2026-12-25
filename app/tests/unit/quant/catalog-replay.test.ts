@@ -2229,7 +2229,7 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 				(allow.has(condA) ? 1 : 0) + (allow.has(condB) ? 1 : 0);
 			const globalErrs = ["feed_markers:0001.parquet:OSError"];
 			const tapeGapKeys = ["boot-1|12345|overflow"];
-			const bootChangeKeys = ["99999|boot-0|boot-1"];
+			const bootChangeKeys = ["root|1|boot-0|boot-1"];
 
 			return {
 				async advance(untilMs, opts) {
@@ -2329,8 +2329,8 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 					const books = bookMap();
 					return {
 						now_ns: nowMs * 1_000_000,
-						boot_id: "boot-1",
-						paperBootId: "boot-1",
+						boot_id: "boot-0",
+						paperBootId: "boot-0",
 						exhausted: nowMs >= BASE_MS + 70_000,
 						subscribed: Object.keys(books),
 						books,
@@ -2547,6 +2547,8 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 				unsharded.arms[1]?.eventNets ?? [],
 			),
 		);
+		expect(j1.health.bootChanges).toBe(1);
+		expect(j2.health.bootChanges).toBe(1);
 		expect(j2.health.bookResets).toBe(3); // 1 + 2
 		expect(j2.health.instrumentUpdates).toBe(4); // 2 + 2
 		expect(j2.health.tapeGaps).toBe(1); // global deduped

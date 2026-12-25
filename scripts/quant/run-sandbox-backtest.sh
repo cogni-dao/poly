@@ -950,56 +950,75 @@ except Exception:
   fi
 
   kill_pid_tree() {
-    local root_pid="$1" sig_name="${2:-TERM}"
+    local root_pid="$1"
     [[ "$root_pid" =~ ^[1-9][0-9]*$ ]] || return 0
-    python3 -I - "$root_pid" "$sig_name" <<'PY' 2>/dev/null || true
-import os, signal, subprocess, sys
+    python3 -I - "$root_pid" <<'PY' 2>/dev/null || true
+import os, signal, subprocess, sys, time
 from pathlib import Path
 
 root = int(sys.argv[1])
-sig = getattr(signal, f"SIG{sys.argv[2]}", signal.SIGTERM)
 me = os.getpid()
-children = {}
-proc = Path("/proc")
-if (proc / "self" / "stat").is_file():
-    for entry in proc.iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        try:
-            txt = (entry / "stat").read_text()
-            rp = txt.rfind(")")
-            if rp < 0:
+
+def snapshot_tree():
+    children = {}
+    proc = Path("/proc")
+    if (proc / "self" / "stat").is_file():
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
                 continue
-            fields = txt[rp + 2:].split()
-            if len(fields) >= 2 and fields[1].isdigit():
-                children.setdefault(int(fields[1]), []).append(pid)
-        except OSError:
+            pid = int(entry.name)
+            try:
+                txt = (entry / "stat").read_text(errors="replace")
+                rp = txt.rfind(")")
+                if rp < 0:
+                    continue
+                fields = txt[rp + 2:].split()
+                if len(fields) >= 2 and fields[1].isdigit():
+                    children.setdefault(int(fields[1]), []).append(pid)
+            except OSError:
+                continue
+    else:
+        try:
+            out = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True)
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    children.setdefault(int(parts[1]), []).append(int(parts[0]))
+        except Exception:
+            pass
+    seen = set()
+    order = []
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur <= 1 or cur == me:
             continue
-else:
-    try:
-        out = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True)
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                children.setdefault(int(parts[1]), []).append(int(parts[0]))
-    except Exception:
-        pass
+        seen.add(cur)
+        order.append(cur)
+        stack.extend(children.get(cur, ()))
+    return order
 
-seen = set()
-order = []
-stack = [root]
-while stack:
-    cur = stack.pop()
-    if cur in seen or cur <= 1 or cur == me:
+first = snapshot_tree()
+for pid in reversed(first):
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
         continue
-    seen.add(cur)
-    order.append(cur)
-    stack.extend(children.get(cur, ()))
 
-for pid in reversed(order):
+time.sleep(0.3)
+
+second = snapshot_tree()
+targets = list(reversed(first))
+known = set(targets)
+for pid in reversed(second):
+    if pid not in known:
+        targets.append(pid)
+        known.add(pid)
+for pid in targets:
+    if pid <= 1 or pid == me:
+        continue
     try:
-        os.kill(pid, sig)
+        os.kill(pid, signal.SIGKILL)
     except OSError:
         continue
 PY
@@ -1015,9 +1034,7 @@ PY
         last_poll="$now"
         rss_kb="$(sample_rss_sum_kb "$cpid" "${CATALOG_SIDECAR_PIDS[@]}")"
         if [[ "$rss_kb" =~ ^[0-9]+$ ]] && [ "$rss_kb" -gt "$kill_kb" ]; then
-          kill_pid_tree "$cpid" TERM
-          sleep 0.3
-          kill_pid_tree "$cpid" KILL
+          kill_pid_tree "$cpid"
           wait "$cpid" 2>/dev/null || true
           reap_candidate_uid
           stop_catalog_sidecar

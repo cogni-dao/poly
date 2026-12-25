@@ -242,7 +242,7 @@ def read_rows(root: "TapeRoot", table: str) -> list[dict[str, Any]]:
         try:
             tables.append(pq.read_table(f, filesystem=root.fs))
         except Exception as exc:  # noqa: BLE001 - one bad file must not hide the rest
-            root.errors.append(f"{table}:{os.path.basename(f)}:{type(exc).__name__}")
+            root.errors.append(f"{root.boot_id}:{table}:{os.path.basename(f)}:{type(exc).__name__}")
     if not tables:
         return []
     rows = pa.concat_tables(tables, promote_options="default").to_pylist()
@@ -602,7 +602,14 @@ class CatalogFeed:
 
     def health_details(self) -> dict[str, Any]:
         return {
-            "boot_change_keys": [f"{c['at_ns']}|{c['from']}|{c['to']}" for c in self.boot_changes],
+            "boot_change_keys": [
+                (
+                    f"root|{c['root_index']}|{c['from']}|{c['to']}"
+                    if c.get("kind") == "root"
+                    else f"restart|{c['at_ns']}|{c['from']}|{c['to']}"
+                )
+                for c in self.boot_changes
+            ],
             "tape_gap_keys": [f"{g['boot']}|{g['ts_ns']}|{g.get('cause') or ''}" for g in self.tape_gaps],
             "global_read_errors": list(self.global_read_errors),
             "shard_read_errors": len(self.shard_read_errors),
@@ -643,9 +650,9 @@ class CatalogFeed:
 
     def _switch_boot(self, ts: int) -> None:
         while self._active + 1 < len(self.roots) and ts > self.roots[self._active].end_ns:
-            self._change_boot(self._active + 1, ts)
+            self._change_boot(self._active + 1, ts, kind="root")
 
-    def _change_boot(self, new: int, ts: int) -> None:
+    def _change_boot(self, new: int, ts: int, *, kind: str = "root") -> None:
         # Flush barrier 1: drain pre-reset fills on the outgoing Venue before disposal.
         self._flush_venue()
         # Clear all buffered sub-cycle depth frames & timers across boot boundaries.
@@ -653,7 +660,15 @@ class CatalogFeed:
         self._depth_invalidated.clear()
         self._last_depth_ms.clear()
         old = self._active
-        self.boot_changes.append({"at_ns": ts, "from": self.roots[old].boot_id, "to": self.roots[new].boot_id})
+        self.boot_changes.append(
+            {
+                "kind": kind,
+                "root_index": new,
+                "at_ns": ts,
+                "from": self.roots[old].boot_id,
+                "to": self.roots[new].boot_id,
+            }
+        )
         self._active = new
         if new == old:
             self._states[new] = _BootState()
@@ -705,7 +720,7 @@ class CatalogFeed:
                 # A second start in one root: the process restarted. Only the active boot
                 # hands the Venue over; a shadow boot just forgets its own state.
                 if idx == self._active:
-                    self._change_boot(idx, m["ts_ns"])
+                    self._change_boot(idx, m["ts_ns"], kind="restart")
                 else:
                     self._states[idx] = _BootState()
             self._seen_boot_start[idx] = True

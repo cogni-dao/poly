@@ -871,14 +871,9 @@ def create_app(
             raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
         async with _replay_guard():
             the_feed = venue_of().feed
-            if hasattr(the_feed, "health_details"):
-                return the_feed.health_details()
-            return {
-                "boot_change_keys": [],
-                "tape_gap_keys": [],
-                "global_read_errors": [],
-                "shard_read_errors": len(getattr(the_feed, "read_errors", ())),
-            }
+            if not hasattr(the_feed, "health_details"):
+                raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+            return the_feed.health_details()
 
     def _taker_refusal(exc: VenueError) -> str:
         """#603 taker contract: identity and price refusals are
