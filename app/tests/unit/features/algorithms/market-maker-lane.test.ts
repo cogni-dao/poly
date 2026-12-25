@@ -5396,6 +5396,9 @@ function allSportsHarness(opts: {
 		readonly ended?: boolean | null;
 		readonly acceptingOrders?: boolean;
 		readonly volumeUsd?: number;
+		readonly seriesSlug?: string | null;
+		readonly lifecycleFeed?: "live" | "none" | "unknown";
+		readonly lifecyclePhase?: "pre_start" | "live" | "terminal";
 	}>;
 	readonly sports?: readonly string[];
 	readonly startOffsetMs?: number;
@@ -5449,6 +5452,9 @@ function allSportsHarness(opts: {
 		sportsMarketType: m.sportsMarketType ?? "moneyline",
 		acceptingOrders: m.acceptingOrders ?? true,
 		closed: false,
+		seriesSlug: m.seriesSlug ?? null,
+		lifecycleFeed: m.lifecycleFeed,
+		lifecyclePhase: m.lifecyclePhase,
 		tokens: TOKENS,
 		tickSize: 0.01,
 		outcomeCount: 2,
@@ -10399,5 +10405,164 @@ describe("lane enforces rankerVersion.maxMarketsPerEvent (task.1791071302)", () 
 		expect(h.observed()).not.toContain("0xa_tot");
 		expect(h.readTokenCalls).not.toContain("0xa_tot");
 		await h.lane.stop("handover");
+	});
+});
+
+describe("bug.5345 fail-closed no_live_feed and RN1-A1 US pre-kickoff safety", () => {
+	it("excludes lifecycleFeed=none from prepared/liveCandidates and does not re-arm finished games", async () => {
+		const startMs = BASE_NOW - 114 * 60_000;
+		const h = allSportsHarness({
+			entryPhase: "live",
+			markets: [
+				{
+					conditionId: "0xbkkbl-goy-mob",
+					eventSlug: "bkkbl-goy-mob-2026-12-25",
+					sportTag: "bkkbl",
+					seriesSlug: "kbl",
+					lifecycleFeed: "none",
+					lifecyclePhase: "live",
+					startMs,
+					period: "NS",
+					ended: null,
+					volumeUsd: 133_090,
+				},
+			],
+		});
+		await h.prepare();
+		expect(h.observed()).toEqual([]);
+		expect(h.started).toEqual([]);
+		expect(h.readTokenCalls).toEqual([]);
+		expect(h.lines).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					event: "poly.market_maker.rank",
+					excluded_by_reason: expect.objectContaining({ no_live_feed: 1 }),
+				}),
+			]),
+		);
+		await h.lane.stop();
+	});
+
+	it("immediately drops armed candidate on lifecycleFeed=none without preserving 2h slot and revokes unarmed with no_live_feed", async () => {
+		const startMs = BASE_NOW + 60_000;
+		const h = allSportsHarness({
+			entryPhase: "live",
+			restored: [],
+			markets: [
+				{
+					conditionId: "0xbkkbl-seo-seo2",
+					eventSlug: "bkkbl-seo-seo2-2026-12-25",
+					sportTag: "bkkbl",
+					seriesSlug: "kbl",
+					lifecycleFeed: "unknown",
+					startMs,
+					period: "NS",
+					ended: null,
+					volumeUsd: 127_607,
+				},
+			],
+		});
+		await h.lane.recoveryReady;
+		await h.prepare();
+		expect(h.observed()).toEqual(["0xbkkbl-seo-seo2"]);
+		expect(
+			h.lines.some(
+				(l) =>
+					l.phase === "entry_ready" && l.condition_id === "0xbkkbl-seo-seo2",
+			),
+		).toBe(true);
+
+		// Advance 47m past startTime (inside 2h delayed-prestart window) and flip adapter probe to "none".
+		h.clock.ms = startMs + 47 * 60_000;
+		required(h.candidates[0]).lifecycleFeed = "none";
+		await h.poll("0xbkkbl-seo-seo2");
+
+		expect(h.observed()).toEqual([]);
+		expect(h.started).toEqual([]);
+		expect(h.lines).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					phase: "entry_readiness_lost",
+					condition_id: "0xbkkbl-seo-seo2",
+					reason: "no_live_feed",
+				}),
+				expect.objectContaining({
+					phase: "entry_revoked",
+					condition_id: "0xbkkbl-seo-seo2",
+					revoke_phase: "unarmed",
+					reason: "no_live_feed",
+				}),
+			]),
+		);
+		await h.lane.stop();
+	});
+
+	it("RN1-A1 negative falsifier: delayed US nba-2026 market with period=NS, rising volume, and lifecycleFeed=live stays strictly blocked", async () => {
+		const startMs = BASE_NOW + 60_000;
+		const h = allSportsHarness({
+			entryPhase: "live",
+			markets: [
+				{
+					conditionId: "0xnba-sas-nyk",
+					eventSlug: "nba-sas-nyk-2026-12-25",
+					sportTag: "nba",
+					seriesSlug: "nba-2026",
+					lifecycleFeed: "live",
+					startMs,
+					period: "NS",
+					ended: null,
+					volumeUsd: 250_000,
+				},
+			],
+		});
+		await h.prepare();
+		expect(h.observed()).toEqual(["0xnba-sas-nyk"]);
+
+		// Simulate 25-minute broadcast/tip-off delay (polling every 10s) with rising volume while period remains NS.
+		const delayEndMs = startMs + 25 * 60_000;
+		while (h.clock.ms < delayEndMs) {
+			h.clock.ms = Math.min(h.clock.ms + 10_000, delayEndMs);
+			required(h.candidates[0]).volumeUsd =
+				250_000 + (h.clock.ms - BASE_NOW) / 100;
+			await h.poll("0xnba-sas-nyk");
+		}
+
+		expect(h.started).toEqual([]);
+		expect(h.observed()).toEqual(["0xnba-sas-nyk"]);
+		expect(
+			h.lines.filter(
+				(l) =>
+					l.phase === "entry_readiness_lost" &&
+					l.condition_id === "0xnba-sas-nyk",
+			),
+		).toEqual([]);
+		await h.lane.stop();
+	});
+
+	it("lifecycleFeed=unknown fails safe identically to absent (preserves delayed pre_start guard, zero live entry)", async () => {
+		const startMs = BASE_NOW + 60_000;
+		const h = allSportsHarness({
+			entryPhase: "live",
+			markets: [
+				{
+					conditionId: "0xnew-league",
+					eventSlug: "newlg-a-b-2026-12-25",
+					sportTag: "newlg",
+					seriesSlug: "newlg-2026",
+					lifecycleFeed: "unknown",
+					startMs,
+					period: "NS",
+					ended: null,
+					volumeUsd: 50_000,
+				},
+			],
+		});
+		await h.prepare();
+		expect(h.observed()).toEqual(["0xnew-league"]);
+		h.clock.ms = startMs + 15 * 60_000;
+		await h.poll("0xnew-league");
+		expect(h.started).toEqual([]);
+		expect(h.observed()).toEqual(["0xnew-league"]);
+		await h.lane.stop();
 	});
 });

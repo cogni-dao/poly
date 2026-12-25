@@ -192,6 +192,29 @@ describe("buildMarketMakerUniverse", () => {
 		]);
 	});
 
+	it("excludes lifecycleFeed=none as no_live_feed in both pre_start and live stages while preserving absent/unknown/live (bug.5345)", () => {
+		const rows = [
+			game(1, { sportTag: "bkkbl", lifecycleFeed: "none" }),
+			game(2, { sportTag: "nba", lifecycleFeed: "live" }),
+			game(3, { sportTag: "nhl", lifecycleFeed: "unknown" }),
+			game(4, { sportTag: "cbb" }),
+		];
+		for (const admissionStage of ["pre_start", "live"] as const) {
+			const universe = buildMarketMakerUniverse(rows, NOW, { admissionStage });
+			expect(universe.excluded).toEqual([
+				expect.objectContaining({
+					conditionId: cid(1),
+					reason: "no_live_feed",
+				}),
+			]);
+			expect(universe.eligible.map((m) => m.conditionId)).toEqual([
+				cid(2),
+				cid(3),
+				cid(4),
+			]);
+		}
+	});
+
 	it("includes neg-risk markets (soccer team wins of a 3-way event)", () => {
 		const universe = buildMarketMakerUniverse(fixture30(), NOW);
 		const negRisk = universe.eligible.filter((m) => m.negRisk);

@@ -2645,7 +2645,26 @@ function createContainer(): Container {
 				// read per 30 s instead of rereading ~70 pages each per minute.
 				const gamma = processSingleton(
 					GAMMA_LIVE_GAME_CLIENT_KEY,
-					() => new gammaModule.GammaLiveGameClient(),
+					() =>
+						new gammaModule.GammaLiveGameClient({
+							onLifecycleFeedProbeError: ({
+								seriesSlug,
+								reason,
+								status,
+								errorCount,
+							}) => {
+								log.warn(
+									{
+										component: "gamma-live-game",
+										series_slug: seriesSlug,
+										reason,
+										status,
+										error_count: errorCount,
+									},
+									"gamma lifecycle feed probe failed",
+								);
+							},
+						}),
 				);
 				const sportsUniverse = processSingleton(
 					SPORTS_UNIVERSE_SOURCE_KEY,
