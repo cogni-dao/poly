@@ -141,7 +141,21 @@ export const POST = wrapRouteHandlerWithLogging(
 			);
 		}
 
-		const started = await capability.startRun(parsed.data);
+		const rawObj =
+			body !== null && typeof body === "object" && !Array.isArray(body)
+				? (body as Record<string, unknown>)
+				: {};
+		const hasExplicitEnvPrefix =
+			Object.hasOwn(rawObj, "envPrefix") && rawObj.envPrefix !== undefined;
+		const hasExplicitBootId =
+			Object.hasOwn(rawObj, "bootId") && rawObj.bootId !== undefined;
+
+		const started = await capability.startRun(
+			parsed.data,
+			parsed.data.datasetId !== undefined
+				? { hasExplicitEnvPrefix, hasExplicitBootId }
+				: undefined,
+		);
 		if (!started.ok) {
 			return NextResponse.json(
 				{

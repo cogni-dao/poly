@@ -64,6 +64,7 @@ const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{8,128}$/;
 
 const ENV_PREFIX_RE = /^[A-Za-z0-9._-]+\/$/;
 const BOOT_ID_RE = /^[A-Za-z0-9._-]*$/;
+const DATASET_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const CONFIG_SPEC_RE = /^[A-Za-z0-9.,=_;-]*$/;
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 const UUID_RE =
@@ -108,6 +109,15 @@ export type BacktestTrialInput = z.infer<typeof BacktestTrialInputSchema>;
 export const BacktestReplayEngineSchema = z.enum(["legacy", "catalog"]);
 
 export type BacktestReplayEngine = z.infer<typeof BacktestReplayEngineSchema>;
+
+export const BacktestDatasetSplitSchema = z.enum([
+	"dev",
+	"val",
+	"lockbox",
+	"all",
+]);
+
+export type BacktestDatasetSplit = z.infer<typeof BacktestDatasetSplitSchema>;
 
 export const BacktestCatalogHealthSchema = z.object({
 	bootChanges: z.number().int().nonnegative(),
@@ -168,13 +178,46 @@ export const BacktestStartInputSchema = z
 			.string()
 			.regex(COMMIT_SHA_RE, "commitSha must be a 40-char lowercase hex SHA")
 			.optional(),
+		datasetId: z
+			.string()
+			.regex(DATASET_ID_RE, "datasetId must match ^[a-z0-9][a-z0-9-]{0,63}$")
+			.optional(),
+		split: BacktestDatasetSplitSchema.optional(),
+		confirmLockbox: z.boolean().optional(),
 		trial: BacktestTrialInputSchema.optional(),
 	})
 	.strict()
 	.refine((v) => !(v.skipParity && v.forceParity), {
 		message: "skipParity and forceParity cannot both be true",
 		path: ["forceParity"],
-	});
+	})
+	.refine(
+		(v) =>
+			v.datasetId !== undefined ||
+			(v.split === undefined && v.confirmLockbox === undefined),
+		{
+			message: "split and confirmLockbox require datasetId",
+			path: ["datasetId"],
+		},
+	)
+	.refine((v) => v.datasetId === undefined || v.replayEngine === "catalog", {
+		message: "datasetId requires replayEngine='catalog'",
+		path: ["replayEngine"],
+	})
+	.refine(
+		(v) => {
+			if (v.datasetId === undefined) return true;
+			const effSplit = v.split ?? "dev";
+			if (effSplit === "lockbox" || effSplit === "all") {
+				return v.confirmLockbox === true;
+			}
+			return true;
+		},
+		{
+			message: "confirmLockbox=true is required for split='lockbox' or 'all'",
+			path: ["confirmLockbox"],
+		},
+	);
 
 export type BacktestStartInput = z.infer<typeof BacktestStartInputSchema>;
 
@@ -233,6 +276,9 @@ export const BacktestManifestBodySchema = z.object({
 	replayEngine: BacktestReplayEngineSchema.default("legacy"),
 	skipParity: z.boolean(),
 	forceParity: z.boolean(),
+	datasetId: z.string().regex(DATASET_ID_RE).nullable().optional(),
+	datasetSplit: BacktestDatasetSplitSchema.nullable().optional(),
+	datasetManifestSha256: z.string().regex(SHA256_RE).nullable().optional(),
 	trial: BacktestTrialInputSchema.nullable(),
 });
 
@@ -526,6 +572,13 @@ export function computeRequestDigest(
 			commitSha: input.commitSha ?? null,
 			patchSha256,
 			trial: trialNorm,
+			...(input.datasetId !== undefined
+				? {
+						datasetId: input.datasetId,
+						split: input.split ?? "dev",
+						confirmLockbox: input.confirmLockbox === true,
+					}
+				: {}),
 		}),
 	);
 }
@@ -559,6 +612,13 @@ export function buildBacktestManifest(params: {
 		replayEngine: params.input.replayEngine,
 		skipParity: params.input.skipParity,
 		forceParity: params.input.forceParity,
+		...(params.input.datasetId !== undefined
+			? {
+					datasetId: params.input.datasetId,
+					datasetSplit: params.input.split ?? "dev",
+					datasetManifestSha256: null,
+				}
+			: {}),
 		trial: params.input.trial ?? null,
 	};
 	return {
