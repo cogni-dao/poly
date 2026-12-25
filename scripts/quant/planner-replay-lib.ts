@@ -327,6 +327,19 @@ export function parseConfigSpec(spec: string): {
 
 // ---------------------------------------------------------------- books
 
+function stripBidDepth(hist: MarketMakerBookFrame[]): void {
+	for (let i = 0; i < hist.length; i += 1) {
+		const frame = hist[i] as MarketMakerBookFrame;
+		if (frame.bidDepthWithin2c !== undefined) {
+			hist[i] = {
+				bestBid: frame.bestBid,
+				bestAsk: frame.bestAsk,
+				observedAtMs: frame.observedAtMs,
+			};
+		}
+	}
+}
+
 class TokenBook {
 	bids = new Map<number, number>();
 	asks = new Map<number, number>();
@@ -342,6 +355,21 @@ class TokenBook {
 		let a: number | null = null;
 		for (const p of this.asks.keys()) if (a === null || p < a) a = p;
 		return a;
+	}
+	bidDepthWithin2c(bestBid: number): number {
+		const cutoff = bestBid - 0.02 - 1e-9;
+		let total = 0;
+		for (const [price, size] of this.bids) {
+			if (
+				Number.isFinite(price) &&
+				Number.isFinite(size) &&
+				size > 0 &&
+				price >= cutoff
+			) {
+				total += size;
+			}
+		}
+		return total;
 	}
 	mid(): number | null {
 		const b = this.bestBid();
@@ -538,14 +566,35 @@ export function runReplay(
 		if (prev !== m) series.push({ t, m });
 		const b = book.bestBid();
 		const a = book.bestAsk();
-		if (b !== null && a !== null && a > b) {
-			book.history.push({ bestBid: b, bestAsk: a, observedAtMs: t });
+		if (
+			book.history.length > 0 &&
+			t <
+				(book.history[book.history.length - 1] as MarketMakerBookFrame)
+					.observedAtMs
+		) {
+			stripBidDepth(book.history);
+		}
+		if (
+			b !== null &&
+			a !== null &&
+			Number.isFinite(b) &&
+			Number.isFinite(a) &&
+			a > b
+		) {
+			book.history.push({
+				bestBid: b,
+				bestAsk: a,
+				observedAtMs: t,
+				bidDepthWithin2c: book.bidDepthWithin2c(b),
+			});
 			while (
 				book.history.length > 0 &&
 				t - (book.history[0] as MarketMakerBookFrame).observedAtMs >
 					BOOK_WINDOW_MS
 			)
 				book.history.shift();
+		} else {
+			stripBidDepth(book.history);
 		}
 	};
 
@@ -683,14 +732,35 @@ export function runReplay(
 		for (const b of books.values()) {
 			const bb = b.bestBid();
 			const ba = b.bestAsk();
-			if (b.seen && bb !== null && ba !== null && ba > bb) {
-				b.history.push({ bestBid: bb, bestAsk: ba, observedAtMs: t });
+			if (!b.seen) continue;
+			if (
+				b.history.length > 0 &&
+				t <
+					(b.history[b.history.length - 1] as MarketMakerBookFrame).observedAtMs
+			) {
+				stripBidDepth(b.history);
+			}
+			if (
+				bb !== null &&
+				ba !== null &&
+				Number.isFinite(bb) &&
+				Number.isFinite(ba) &&
+				ba > bb
+			) {
+				b.history.push({
+					bestBid: bb,
+					bestAsk: ba,
+					observedAtMs: t,
+					bidDepthWithin2c: b.bidDepthWithin2c(bb),
+				});
 				while (
 					b.history.length > 0 &&
 					t - (b.history[0] as MarketMakerBookFrame).observedAtMs >
 						BOOK_WINDOW_MS
 				)
 					b.history.shift();
+			} else {
+				stripBidDepth(b.history);
 			}
 		}
 		for (let i = orders.length - 1; i >= 0; i--) {

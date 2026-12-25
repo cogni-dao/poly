@@ -472,6 +472,19 @@ async def clob_closed_probe(condition_id: str) -> bool:
     return bool(isinstance(record, dict) and record.get("closed"))
 
 
+def _bid_depth_within_2c(book: Any, bid_val: float | None) -> float | None:
+    if bid_val is None or not math.isfinite(bid_val):
+        return None
+    cutoff = bid_val - 0.02 - 1e-9
+    total = 0.0
+    for lvl in book.bids():
+        px = lvl.price.as_double()
+        sz = float(lvl.size())
+        if math.isfinite(px) and math.isfinite(sz) and sz > 0 and px >= cutoff:
+            total += sz
+    return float(total)
+
+
 def create_app(
     feed: Any = None, market_source: Any = None, recorder: Optional[Recorder] = None, slate_fetch: Any = None
 ) -> FastAPI:
@@ -731,11 +744,13 @@ def create_app(
                 ask_px = book.best_ask_price()
                 bid_sz = book.best_bid_size()
                 ask_sz = book.best_ask_size()
+                bid_val = bid_px.as_double() if bid_px is not None else None
                 books[str(iid)] = {
-                    "bid": bid_px.as_double() if bid_px is not None else None,
+                    "bid": bid_val,
                     "ask": ask_px.as_double() if ask_px is not None else None,
                     "bid_size": bid_sz.as_double() if bid_sz is not None else None,
                     "ask_size": ask_sz.as_double() if ask_sz is not None else None,
+                    "bid_depth_2c": _bid_depth_within_2c(book, bid_val),
                     "epoch": the_feed.epoch(iid),
                 }
             return {
