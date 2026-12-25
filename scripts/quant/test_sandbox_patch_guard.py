@@ -188,6 +188,126 @@ class TestSandboxPatchGuard(unittest.TestCase):
             # Probe script explicitly inspects PID 1, parent pid, and its own ppid.
             probe_src = cmd[cmd.index("-c") + 1]
             self.assertIn("('1', sys.argv[3], str(os.getppid()))", probe_src)
+            self.assertIn("k.startswith(m)", probe_src)
+            self.assertFalse(res["nodePermission"])
+            self.assertIsNone(res["nodeBin"])
+
+    def test_find_secret_marker_matches_key_names_only(self) -> None:
+        # Non-secret GIT_CONFIG_VALUE_0 referencing $GH_TOKEN in value must NOT trigger.
+        git_helper = (
+            b"PATH=/usr/bin\x00"
+            b"GIT_CONFIG_VALUE_0=!f() { echo username=x-access-token; echo \"password=$GH_TOKEN\"; }; f\x00"
+            b"NO_EQUALS_GH_TOKEN\x00"
+        )
+        self.assertIsNone(guard._find_secret_marker(git_helper))
+
+        for key in (
+            b"GH_TOKEN=abc",
+            b"GITHUB_TOKEN=abc",
+            b"EXECD_ACCESS_TOKEN=abc",
+            b"NODE_AI_OPERATOR_KEY=abc",
+            b"POLY_TAPE_S3_READ_KEY_ID=abc",
+            b"POLY_TAPE_S3_READ_SECRET=abc",
+            b"COGNI_NODE_API_KEY=abc",
+            b"DATABASE_URL=postgres://x",
+        ):
+            self.assertIsNotNone(guard._find_secret_marker(b"PATH=/usr/bin\x00" + key + b"\x00"), msg=key)
+
+    def test_check_isolation_node_permission_mode_and_fail_closed_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp) / "proc"
+            (proc_root / "self").mkdir(parents=True)
+            (proc_root / "self" / "environ").write_bytes(
+                b"PATH=/usr/bin\x00GIT_CONFIG_VALUE_0=password=$GH_TOKEN\x00"
+            )
+            (proc_root / "42").mkdir(parents=True)
+            (proc_root / "42" / "environ").write_bytes(
+                b"PATH=/usr/bin\x00POLY_TAPE_S3_READ_SECRET=s3cr3t\x00"
+            )
+
+            # Without allow_node_permission, dirty /proc/42/environ MUST fail closed.
+            with mock.patch.object(os, "geteuid", return_value=10001):
+                with self.assertRaises(guard.GuardError) as ctx:
+                    guard.check_isolation(proc_root, allow_node_permission=False)
+            self.assertEqual(ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
+            self.assertEqual(ctx.exception.error_code, "unsupported_candidate")
+
+            # Missing node binary MUST fail closed even with allow_node_permission=True.
+            with (
+                mock.patch.object(os, "geteuid", return_value=10001),
+                mock.patch.object(guard.shutil, "which", return_value=None),
+            ):
+                with self.assertRaises(guard.GuardError) as no_node_ctx:
+                    guard.check_isolation(proc_root, allow_node_permission=True)
+            self.assertEqual(no_node_ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
+
+            # Failing probe MUST fail closed.
+            with (
+                mock.patch.object(os, "geteuid", return_value=10001),
+                mock.patch.object(guard.shutil, "which", return_value="/usr/bin/node"),
+                mock.patch.object(
+                    guard.subprocess,
+                    "run",
+                    return_value=mock.Mock(returncode=30, stdout="", stderr=""),
+                ),
+            ):
+                with self.assertRaises(guard.GuardError) as probe_fail_ctx:
+                    guard.check_isolation(proc_root, allow_node_permission=True)
+            self.assertEqual(probe_fail_ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
+            self.assertIn("rc=30", str(probe_fail_ctx.exception))
+
+            # Direct secret in /proc/self/environ MUST fail closed even with allow_node_permission=True.
+            self_dirty = Path(tmp) / "proc_self_dirty"
+            (self_dirty / "self").mkdir(parents=True)
+            (self_dirty / "self" / "environ").write_bytes(b"PATH=/usr/bin\x00EXECD_ACCESS_TOKEN=tok\x00")
+            with mock.patch.object(os, "geteuid", return_value=10001):
+                with self.assertRaises(guard.GuardError) as self_ctx:
+                    guard.check_isolation(self_dirty, allow_node_permission=True)
+            self.assertEqual(self_ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
+            self.assertIn("EXECD_ACCESS_TOKEN", str(self_ctx.exception))
+
+            # Clean self + dirty sibling + live Node 22 --permission passes all 11 assertions.
+            if guard.shutil.which("node"):
+                with mock.patch.object(os, "geteuid", return_value=10001):
+                    res = guard.check_isolation(proc_root, allow_node_permission=True)
+                self.assertEqual(res["mode"], "node_permission")
+                self.assertTrue(res["nodePermission"])
+                self.assertTrue(os.path.isabs(res["nodeBin"]))
+
+    def test_verify_clean_dirs_rejects_symlinks_and_fifos(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clean = Path(tmp) / "clean"
+            (clean / "sub").mkdir(parents=True)
+            (clean / "sub" / "a.json").write_text("{}")
+            res = guard.verify_clean_dirs([clean])
+            self.assertTrue(res["ok"])
+
+            # Symlinked file inside dir fails closed.
+            outside = Path(tmp) / "outside.txt"
+            outside.write_text("secret")
+            sym_file = Path(tmp) / "with_sym_file"
+            sym_file.mkdir()
+            (sym_file / "leak.txt").symlink_to(outside)
+            with self.assertRaises(guard.GuardError) as sf_ctx:
+                guard.verify_clean_dirs([sym_file])
+            self.assertEqual(sf_ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
+
+            # Symlinked subdirectory inside dir fails closed.
+            sym_dir = Path(tmp) / "with_sym_dir"
+            sym_dir.mkdir()
+            (sym_dir / "sub").symlink_to(clean)
+            with self.assertRaises(guard.GuardError) as sd_ctx:
+                guard.verify_clean_dirs([sym_dir])
+            self.assertEqual(sd_ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
+
+            # FIFO special file fails closed.
+            if hasattr(os, "mkfifo"):
+                with_fifo = Path(tmp) / "with_fifo"
+                with_fifo.mkdir()
+                os.mkfifo(with_fifo / "pipe")
+                with self.assertRaises(guard.GuardError) as fifo_ctx:
+                    guard.verify_clean_dirs([with_fifo])
+                self.assertEqual(fifo_ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
 
 
 if __name__ == "__main__":

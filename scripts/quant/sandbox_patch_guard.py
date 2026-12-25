@@ -51,6 +51,8 @@ SECRET_ENV_MARKERS = (
     b"POLY_TAPE_S3_READ_",
     b"POLY_TAPE_S3_WRITE_",
     b"SANDBOX_EXECD_TOKEN",
+    b"EXECD_ACCESS_TOKEN",
+    b"NODE_AI_OPERATOR_KEY",
     b"GH_TOKEN",
     b"GITHUB_TOKEN",
     b"COGNI_NODE_API_KEY",
@@ -478,10 +480,165 @@ def prepare_candidate_repo(repo_dir: Path, patch_path: Path, out_dir: Path) -> d
 
 
 def _find_secret_marker(blob: bytes) -> str | None:
-    for marker in SECRET_ENV_MARKERS:
-        if marker in blob:
-            return marker.decode("ascii", errors="replace")
+    """Match secret prefixes against env variable KEY names only (never values).
+
+    Avoids false positives on non-secret values like `.cogni/workloads/sandbox.yaml`'s
+    `GIT_CONFIG_VALUE_0='...password=$GH_TOKEN...'` while still catching all declared
+    secret keys in `.cogni/secrets-catalog.yaml`.
+    """
+    for entry in blob.split(b"\x00"):
+        if not entry or b"=" not in entry:
+            continue
+        key = entry.partition(b"=")[0]
+        for marker in SECRET_ENV_MARKERS:
+            if key.startswith(marker):
+                return marker.decode("ascii", errors="replace")
     return None
+
+
+def _probe_node_permission(node_bin: str, secret_proc_path: Path, path_env: str) -> None:
+    """Actively prove Node 22 `--permission` blocks secret/host/process escapes.
+
+    Residual threat model (accepted only for grant-gated `poly.backtest:run` when
+    non-root UID 10001 cannot drop privileges via `setpriv`):
+      - Isolated: `/proc/*/environ` secrets, host filesystem, child processes,
+        worker threads, native addons (`dlopen`), `inspector`, `module.register`.
+      - NOT isolated (same OS UID as runner/sidecar/`execd`): `process.kill`
+        (self-DoS; PID 1 `execd` is immune to unhandled SIGTERM/SIGKILL, though a
+        handled SIGTERM could trigger graceful container exit), outbound/loopback
+        TCP (matches pre-existing `drop_uid` scope; `execd` requires unreadable
+        `EXECD_ACCESS_TOKEN`), same-UID Unix sockets (none carry secrets in
+        `node-template-sandbox`), and runtime `node:vm`/`node:v8` via
+        `process.getBuiltinModule` (cannot bypass `--permission` denials; heap is
+        clean under `env -i`).
+    `drop_uid` remains strictly preferred whenever `euid == 0` + `setpriv` exists.
+    """
+    import tempfile
+
+    markers_arg = ",".join(m.decode("ascii") for m in SECRET_ENV_MARKERS)
+    secret_real = os.path.realpath(str(secret_proc_path))
+    with tempfile.TemporaryDirectory(prefix="poly-node-perm-probe-") as tmpdir:
+        probe_dir_real = os.path.realpath(tmpdir)
+        probe_file = Path(probe_dir_real) / "probe.txt"
+        probe_file.write_text("ok", encoding="utf-8")
+        probe_file_real = os.path.realpath(str(probe_file))
+        if secret_real == probe_dir_real or secret_real.startswith(probe_dir_real + os.sep):
+            raise GuardError(
+                EXIT_UNSUPPORTED,
+                "unsupported_candidate",
+                "node permission probe tempdir overlaps secret proc path",
+            )
+        probe_js = (
+            "const fs = require('node:fs');\n"
+            "const cp = require('node:child_process');\n"
+            "const { Worker } = require('node:worker_threads');\n"
+            "const inspector = require('node:inspector');\n"
+            "const mod = require('node:module');\n"
+            "const [secretPath, probeFile, markersRaw] = process.argv.slice(1);\n"
+            "const expectDenied = (code, fn, allowed = ['ERR_ACCESS_DENIED']) => {\n"
+            "  try { fn(); process.exit(code); }\n"
+            "  catch (e) { if (!e || !allowed.includes(e.code)) process.exit(code); }\n"
+            "};\n"
+            "expectDenied(30, () => fs.readFileSync(secretPath, 'utf8'));\n"
+            "expectDenied(31, () => fs.readFileSync('/proc/self/environ', 'utf8'));\n"
+            "expectDenied(32, () => process.getBuiltinModule('node:fs').readFileSync(secretPath, 'utf8'));\n"
+            "expectDenied(33, () => cp.spawnSync('/bin/true'));\n"
+            "expectDenied(34, () => new Worker('1', { eval: true }));\n"
+            "expectDenied(35, () => inspector.open(0, '127.0.0.1', false));\n"
+            "expectDenied(36, () => fs.writeFileSync(probeFile, 'x'));\n"
+            "if (!process.permission) process.exit(37);\n"
+            "for (const cap of ['child', 'worker', 'inspector', 'addons', 'fs.write']) {\n"
+            "  if (process.permission.has(cap) !== false) process.exit(37);\n"
+            "}\n"
+            "expectDenied(38, () => process.dlopen({ exports: {} }, probeFile), ['ERR_DLOPEN_DISABLED', 'ERR_ACCESS_DENIED']);\n"
+            "expectDenied(39, () => mod.register('data:text/javascript,'));\n"
+            "if (fs.readFileSync(probeFile, 'utf8') !== 'ok') process.exit(40);\n"
+            "const markers = markersRaw.split(',').filter(Boolean);\n"
+            "for (const k of Object.keys(process.env)) {\n"
+            "  if (markers.some((m) => k.startsWith(m))) process.exit(40);\n"
+            "}\n"
+            "process.exit(0);\n"
+        )
+        try:
+            res = subprocess.run(
+                [
+                    "env",
+                    "-i",
+                    f"PATH={path_env}",
+                    node_bin,
+                    "--permission",
+                    f"--allow-fs-read={probe_dir_real}",
+                    "-e",
+                    probe_js,
+                    str(secret_proc_path),
+                    probe_file_real,
+                    markers_arg,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise GuardError(
+                EXIT_UNSUPPORTED,
+                "unsupported_candidate",
+                f"node --permission isolation probe could not run: {type(exc).__name__}",
+            ) from exc
+        if res.returncode != 0:
+            raise GuardError(
+                EXIT_UNSUPPORTED,
+                "unsupported_candidate",
+                f"node --permission isolation probe failed (rc={res.returncode})",
+            )
+
+
+def verify_clean_dirs(dirs: list[Path]) -> dict[str, Any]:
+    """Fail closed if any directory or descendant is a symlink or special file.
+
+    Node 22 `--permission` follows existing symlinks inside `--allow-fs-read`
+    even when the symlink target lies outside the allowed directory.
+    """
+    checked: list[str] = []
+    for raw in dirs:
+        try:
+            st = os.lstat(raw)
+        except OSError as exc:
+            raise GuardError(
+                EXIT_UNSUPPORTED,
+                "unsupported_candidate",
+                f"cannot inspect allowed directory {raw}: {exc.strerror or type(exc).__name__}",
+            ) from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise GuardError(
+                EXIT_UNSUPPORTED,
+                "unsupported_candidate",
+                f"allowed path is not a regular non-symlink directory: {raw}",
+            )
+        for dirpath, dirnames, filenames in os.walk(raw, followlinks=False):
+            for name in (*dirnames, *filenames):
+                child = os.path.join(dirpath, name)
+                try:
+                    cst = os.lstat(child)
+                except OSError as exc:
+                    raise GuardError(
+                        EXIT_UNSUPPORTED,
+                        "unsupported_candidate",
+                        f"cannot inspect entry {child}: {exc.strerror or type(exc).__name__}",
+                    ) from exc
+                if stat.S_ISLNK(cst.st_mode):
+                    raise GuardError(
+                        EXIT_UNSUPPORTED,
+                        "unsupported_candidate",
+                        f"refusing symlink inside node --permission directory: {child}",
+                    )
+                if not (stat.S_ISREG(cst.st_mode) or stat.S_ISDIR(cst.st_mode)):
+                    raise GuardError(
+                        EXIT_UNSUPPORTED,
+                        "unsupported_candidate",
+                        f"refusing special file inside node --permission directory: {child}",
+                    )
+        checked.append(os.path.realpath(str(raw)))
+    return {"ok": True, "checked": checked}
 
 
 def _resolve_probe_python(exclude_dir: Path | None = None) -> str:
@@ -499,7 +656,12 @@ def _resolve_probe_python(exclude_dir: Path | None = None) -> str:
     return real_self
 
 
-def check_isolation(proc_root: Path = Path("/proc"), *, exclude_dir: Path | None = None) -> dict[str, Any]:
+def check_isolation(
+    proc_root: Path = Path("/proc"),
+    *,
+    exclude_dir: Path | None = None,
+    allow_node_permission: bool = False,
+) -> dict[str, Any]:
     """Prove candidate code cannot observe secret-bearing `/proc/*/environ`."""
     path_env = os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     euid = os.geteuid()
@@ -535,9 +697,8 @@ def check_isolation(proc_root: Path = Path("/proc"), *, exclude_dir: Path | None
             "import os, sys\n"
             "from pathlib import Path\n"
             "if os.geteuid() == 0: sys.exit(20)\n"
-            "markers = [m.encode('ascii') for m in sys.argv[2].split(',') if m]\n"
-            "env_blob = '\\x00'.join(f'{k}={v}' for k, v in os.environ.items()).encode('utf-8', 'replace')\n"
-            "if any(m in env_blob for m in markers): sys.exit(22)\n"
+            "markers = [m for m in sys.argv[2].split(',') if m]\n"
+            "if any(k.startswith(m) for k in os.environ for m in markers): sys.exit(22)\n"
             "proc_root = Path(sys.argv[1])\n"
             "for pid in ('1', sys.argv[3], str(os.getppid())):\n"
             "    p = proc_root / pid / 'environ'\n"
@@ -578,9 +739,12 @@ def check_isolation(proc_root: Path = Path("/proc"), *, exclude_dir: Path | None
             "dropGid": drop_gid,
             "dropPrefix": drop_prefix,
             "probePython": probe_python,
+            "nodePermission": False,
+            "nodeBin": None,
         }
 
-    # Non-root mode: fail closed if /proc or /proc/self/environ cannot be inspected.
+    # Non-root mode: fail closed if /proc or /proc/self/environ cannot be inspected,
+    # or if THIS process directly holds a secret key (even with allow_node_permission).
     if not proc_root.is_dir():
         raise GuardError(
             EXIT_UNSUPPORTED,
@@ -624,6 +788,7 @@ def check_isolation(proc_root: Path = Path("/proc"), *, exclude_dir: Path | None
             f"cannot enumerate {proc_root} to prove secret isolation",
         ) from exc
     seen: set[Path] = set()
+    secret_hit: tuple[Path, str] | None = None
     for env_path in candidates:
         if env_path in seen:
             continue
@@ -634,17 +799,43 @@ def check_isolation(proc_root: Path = Path("/proc"), *, exclude_dir: Path | None
             continue
         marker = _find_secret_marker(blob)
         if marker is not None:
+            secret_hit = (env_path, marker)
+            break
+
+    if secret_hit is not None:
+        env_path, marker = secret_hit
+        if not allow_node_permission:
             raise GuardError(
                 EXIT_UNSUPPORTED,
                 "unsupported_candidate",
                 f"candidate process can read secret ({marker}*) via {env_path}",
             )
+        node_bin = shutil.which("node", path=path_env)
+        if not node_bin:
+            raise GuardError(
+                EXIT_UNSUPPORTED,
+                "unsupported_candidate",
+                "node binary not found for --permission isolation mode",
+            )
+        _probe_node_permission(node_bin, env_path, path_env)
+        return {
+            "ok": True,
+            "mode": "node_permission",
+            "dropUid": None,
+            "dropGid": None,
+            "dropPrefix": [],
+            "nodePermission": True,
+            "nodeBin": node_bin,
+        }
+
     return {
         "ok": True,
         "mode": "non_root",
         "dropUid": None,
         "dropGid": None,
         "dropPrefix": [],
+        "nodePermission": False,
+        "nodeBin": None,
     }
 
 
@@ -663,6 +854,10 @@ def run_cli(argv: list[str] | None = None) -> int:
     ci = sub.add_parser("check-isolation")
     ci.add_argument("--proc-root", default="/proc")
     ci.add_argument("--exclude-dir", default="")
+    ci.add_argument("--allow-node-permission", action="store_true")
+
+    vc = sub.add_parser("verify-clean-dirs")
+    vc.add_argument("dirs", nargs="+")
 
     args = ap.parse_args(argv)
     try:
@@ -670,9 +865,15 @@ def run_cli(argv: list[str] | None = None) -> int:
             out = validate_patch_bytes(Path(args.patch).read_bytes())
         elif args.cmd == "prepare":
             out = prepare_candidate_repo(Path(args.repo), Path(args.patch), Path(args.out))
+        elif args.cmd == "verify-clean-dirs":
+            out = verify_clean_dirs([Path(d) for d in args.dirs])
         else:
             exclude = Path(args.exclude_dir) if args.exclude_dir else None
-            out = check_isolation(Path(args.proc_root), exclude_dir=exclude)
+            out = check_isolation(
+                Path(args.proc_root),
+                exclude_dir=exclude,
+                allow_node_permission=bool(args.allow_node_permission),
+            )
         print(json.dumps(out))
         return 0
     except GuardError as exc:

@@ -1392,6 +1392,380 @@ class TestRunSandboxBacktest(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(info_oom["gc_pid"], 0)
 
+    def _build_node_cache_fixture(self, tmp: Path) -> Path:
+        repo_root = Path(__file__).resolve().parents[2]
+        roots = [repo_root, Path.cwd().resolve()]
+        if len(repo_root.parents) >= 3:
+            roots.append(repo_root.parents[2])
+        try:
+            common = subprocess.check_output(
+                ["git", "-C", str(repo_root), "rev-parse", "--git-common-dir"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            common_root = Path(common).resolve().parent
+            if common_root not in roots:
+                roots.append(common_root)
+        except Exception:
+            pass
+        tsx_src = None
+        zod_src = None
+        for r in roots:
+            cand_tsx = r / "node_modules" / "tsx"
+            cand_zod = r / "app" / "node_modules" / "zod"
+            if tsx_src is None and cand_tsx.exists():
+                tsx_src = cand_tsx.resolve()
+            if zod_src is None and cand_zod.exists():
+                zod_src = cand_zod.resolve()
+        if tsx_src is None or zod_src is None or shutil.which("node") is None:
+            self.skipTest("node, tsx, or zod unavailable for sandbox_bundle_candidate.mjs test")
+        nc = tmp / "node-cache"
+        (nc / "node_modules").mkdir(parents=True, exist_ok=True)
+        (nc / "package.json").write_text('{"name":"test-cache","private":true}\n')
+        (nc / "node_modules" / "tsx").symlink_to(tsx_src)
+        (nc / "node_modules" / "zod").symlink_to(zod_src)
+        return nc
+
+    def test_sandbox_bundle_candidate_boundaries_and_permission_runtime(self) -> None:
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node unavailable")
+        try:
+            real_node = subprocess.check_output(
+                [node_bin, "-p", "process.execPath"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if real_node and os.path.isfile(real_node) and os.access(real_node, os.X_OK):
+                node_bin = real_node
+        except Exception:
+            pass
+        bundler = Path(__file__).resolve().parent / "sandbox_bundle_candidate.mjs"
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            node_cache = self._build_node_cache_fixture(tmp)
+
+            def make_repo(name: str, plan_code: str, *, extra_files: dict[str, str] | None = None, symlink_plan: bool = False) -> Path:
+                repo = tmp / name
+                plan_path = repo / "app" / "src" / "features" / "algorithms" / "market-maker" / "planner" / "plan.ts"
+                plan_path.parent.mkdir(parents=True)
+                (repo / "scripts" / "quant").mkdir(parents=True)
+                (repo / "app" / "src" / "features" / "algorithms" / "contract.ts").write_text(
+                    "export const CONTRACT_OK = true;\n"
+                )
+                (repo / "scripts" / "quant" / "helper-secret.ts").write_text(
+                    'export const SECRET_FN = () => "nope";\n'
+                )
+                (repo / "datasets" / "manifests").mkdir(parents=True)
+                (repo / "datasets" / "manifests" / "lockbox.json").write_text('{"secret":"lockbox"}\n')
+                (repo / "scripts" / "quant" / "catalog-replay.ts").write_text(
+                    'import { z } from "zod";\n'
+                    'import { PLAN_VAL } from "../../app/src/features/algorithms/market-maker/planner/plan";\n'
+                    'const schema = z.number();\n'
+                    'console.log(JSON.stringify({ ok: true, val: schema.parse(PLAN_VAL) }));\n'
+                )
+                if symlink_plan:
+                    outside = tmp / f"{name}-outside.ts"
+                    outside.write_text("export const PLAN_VAL = 9;\n")
+                    plan_path.symlink_to(outside)
+                else:
+                    plan_path.write_text(plan_code)
+                for rel, content in (extra_files or {}).items():
+                    dst = repo / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_text(content)
+                return repo
+
+            def run_bundle(repo: Path, out_name: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [
+                        node_bin,
+                        str(bundler),
+                        "--repo", str(repo),
+                        "--node-cache", str(node_cache),
+                        "--entry", "scripts/quant/catalog-replay.ts",
+                        "--out", str(tmp / out_name),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+
+            # 1. Valid bundle (with contract.ts + zod + node:crypto + malicious tsconfig.json ignored).
+            valid_repo = make_repo(
+                "valid",
+                'import { createHash } from "node:crypto";\n'
+                'import { CONTRACT_OK } from "../../contract";\n'
+                'export const PLAN_VAL = CONTRACT_OK && createHash("sha256").update("a").digest("hex").length === 64 ? 42 : 0;\n',
+                extra_files={
+                    "app/src/features/algorithms/market-maker/tsconfig.json": '{"compilerOptions":{"paths":{"../../contract":["../../../../../../etc/hosts"]}}}\n'
+                },
+            )
+            ok_res = run_bundle(valid_repo, "valid.mjs")
+            self.assertEqual(ok_res.returncode, 0, msg=ok_res.stderr)
+            bundle_path = tmp / "valid.mjs"
+            run_out = subprocess.check_output(
+                [node_bin, "--permission", f"--allow-fs-read={bundle_path.resolve().parent}", str(bundle_path.resolve())],
+                text=True,
+            ).strip()
+            self.assertEqual(json.loads(run_out), {"ok": True, "val": 42})
+
+            # 2. Disallowed builtin, cross-boundary imports, specifiers, and symlinks all exit 10.
+            bad_cases = [
+                ("mm_fs", 'import fs from "node:fs"; export const PLAN_VAL = fs ? 1 : 0;\n', False),
+                ("mm_vm", 'import vm from "node:vm"; export const PLAN_VAL = vm ? 1 : 0;\n', False),
+                ("mm_module", 'import m from "node:module"; export const PLAN_VAL = m ? 1 : 0;\n', False),
+                ("mm_wasi", 'import w from "node:wasi"; export const PLAN_VAL = w ? 1 : 0;\n', False),
+                ("mm_scripts", 'import { SECRET_FN } from "../../../../../../scripts/quant/helper-secret"; export const PLAN_VAL = SECRET_FN().length;\n', False),
+                ("mm_json", 'import j from "../../../../../../datasets/manifests/lockbox.json"; export const PLAN_VAL = j ? 1 : 0;\n', False),
+                ("mm_query", 'import { CONTRACT_OK } from "../../contract?bust=1"; export const PLAN_VAL = CONTRACT_OK ? 1 : 0;\n', False),
+                ("mm_hash", 'import x from "#internal"; export const PLAN_VAL = x ? 1 : 0;\n', False),
+                ("mm_data", 'import x from "data:text/javascript,export default 1"; export const PLAN_VAL = x;\n', False),
+                ("mm_symlink", "", True),
+            ]
+            for label, code, is_sym in bad_cases:
+                bad_repo = make_repo(label, code, symlink_plan=is_sym)
+                res = run_bundle(bad_repo, f"{label}.mjs")
+                self.assertEqual(res.returncode, 10, msg=f"{label}: rc={res.returncode} stderr={res.stderr}")
+                err_obj = json.loads(res.stderr.strip())
+                self.assertEqual(err_obj["errorCode"], "patch_outside_allowlist", msg=label)
+
+            # 3. Runtime getBuiltinModule bypass attempt fails with ERR_ACCESS_DENIED under --permission.
+            secret_file = tmp / "secret.env"
+            secret_file.write_text("TOPSECRET=123\n")
+            hostile_repo = make_repo(
+                "hostile",
+                f'const _s = process.getBuiltinModule("node:fs").readFileSync({str(secret_file)!r}, "utf8");\n'
+                'export const PLAN_VAL = _s.length;\n',
+            )
+            h_bundle = run_bundle(hostile_repo, "hostile.mjs")
+            self.assertEqual(h_bundle.returncode, 0, msg=h_bundle.stderr)
+            h_run = subprocess.run(
+                [node_bin, "--permission", f"--allow-fs-read={(tmp / 'hostile.mjs').resolve().parent}", str((tmp / "hostile.mjs").resolve())],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(h_run.returncode, 0)
+            self.assertIn("ERR_ACCESS_DENIED", h_run.stderr)
+            self.assertNotIn("TOPSECRET", h_run.stdout + h_run.stderr)
+
+    def test_candidate_patch_node_permission_e2e_catalog_and_legacy(self) -> None:
+        bash_bin = _find_bash()
+        if not _bash_has_mapfile(bash_bin):
+            self.skipTest(f"{bash_bin} lacks mapfile (bash >= 4 required)")
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node unavailable")
+        try:
+            real_node = subprocess.check_output(
+                [node_bin, "-p", "process.execPath"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if real_node and os.path.isfile(real_node) and os.access(real_node, os.X_OK):
+                node_bin = real_node
+        except Exception:
+            pass
+        real_guard = Path(__file__).resolve().parent / "sandbox_patch_guard.py"
+        real_bundler = Path(__file__).resolve().parent / "sandbox_bundle_candidate.mjs"
+        plan_rel = "app/src/features/algorithms/market-maker/planner/plan.ts"
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            node_cache = self._build_node_cache_fixture(tmp)
+
+            def run_e2e(run_id: str, engine: str, plan_patch_new: str, *, expect_ok: bool = True) -> tuple[int, dict, dict | None, str]:
+                fake_repo = tmp / f"repo-{run_id}"
+                (fake_repo / "scripts" / "quant").mkdir(parents=True)
+                (fake_repo / "app" / "src" / "features" / "algorithms" / "market-maker" / "planner").mkdir(parents=True)
+                (fake_repo / "sidecars" / "paper-trader").mkdir(parents=True)
+                shutil.copy2(RUNNER, fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh")
+                shutil.copy2(real_guard, fake_repo / "scripts" / "quant" / "sandbox_patch_guard.py")
+                shutil.copy2(real_bundler, fake_repo / "scripts" / "quant" / "sandbox_bundle_candidate.mjs")
+                (fake_repo / "app" / "package.json").write_text('{"dependencies":{"zod":"^4.1.12"}}')
+                (fake_repo / "package.json").write_text('{"devDependencies":{"tsx":"^4.20.6"}}')
+                (fake_repo / "app" / "src" / "features" / "algorithms" / "contract.ts").write_text("export const C = 1;\n")
+                (fake_repo / plan_rel).write_text("export const VAL = 1;\n")
+                (fake_repo / "sidecars" / "paper-trader" / "replay_tape.py").write_text("# stub\n")
+                (fake_repo / "scripts" / "quant" / "catalog-replay.ts").write_text(
+                    'import { readFileSync, renameSync, writeFileSync } from "node:fs";\n'
+                    'import path from "node:path";\n'
+                    'import { z } from "zod";\n'
+                    'import { VAL } from "../../app/src/features/algorithms/market-maker/planner/plan";\n'
+                    'const args = process.argv.slice(2);\n'
+                    'const metaPath = args[args.indexOf("--meta") + 1];\n'
+                    'const outPath = args[args.indexOf("--json-out") + 1];\n'
+                    'const meta = JSON.parse(readFileSync(metaPath, "utf8"));\n'
+                    'const parsed = z.number().parse(VAL);\n'
+                    'const tmp = outPath + ".tmp";\n'
+                    'writeFileSync(tmp, JSON.stringify({ schemaVersion: 1, arms: [{ spec: "R0", hash: "a".repeat(64), fillsCount: parsed, marketsWithFills: 1, settledMarkets: 1, totalMarkets: meta.markets.length, settledNetUsdc: 1.5, unsettledMarkets: 0, markout60sMeanCents: null, markout300sMeanCents: null, feesUsdc: 0, makerRebateUsdc: 0 }] }));\n'
+                    'renameSync(tmp, outPath);\n'
+                    'console.log(`summary R0: val=${parsed} meta=${path.basename(metaPath)}`);\n'
+                )
+                (fake_repo / "scripts" / "quant" / "planner-replay.ts").write_text(
+                    'import { execFileSync } from "node:child_process";\n'
+                    'import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";\n'
+                    'import path from "node:path";\n'
+                    'import { z } from "zod";\n'
+                    'import { VAL } from "../../app/src/features/algorithms/market-maker/planner/plan";\n'
+                    'const args = process.argv.slice(2);\n'
+                    'const capDir = args[args.indexOf("--capture") + 1];\n'
+                    'const hasSave = args.includes("--save-runs");\n'
+                    'const savePath = hasSave ? args[args.indexOf("--save-runs") + 1] : null;\n'
+                    'let gitState = "ok";\n'
+                    'try { execFileSync("git", ["status"]); } catch { gitState = "blocked"; }\n'
+                    'const capBody = readFileSync(path.join(capDir, "cap.jsonl"), "utf8");\n'
+                    'rmSync(path.join(capDir, "cap.jsonl"));\n'
+                    'if (savePath) { const t = savePath + ".tmp"; writeFileSync(t, JSON.stringify({ val: VAL })); renameSync(t, savePath); }\n'
+                    'const parsed = z.number().parse(VAL);\n'
+                    'console.log(`summary R0: val=${parsed} git=${gitState} cap=${capBody.trim()}`);\n'
+                )
+                subprocess.run(["git", "-C", str(fake_repo), "init", "-q"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "config", "user.email", "t@example.invalid"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "config", "user.name", "Test"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(fake_repo), "commit", "-q", "-m", "init"], check=True)
+
+                root = tmp / f"bt-{run_id}"
+                cache = tmp / f"cache-{run_id}"
+                cur_run = root / "runs" / run_id
+                cur_run.mkdir(parents=True, exist_ok=True)
+                req_file = cur_run / "request.json"
+                req_file.write_text(json.dumps({
+                    "runId": run_id,
+                    "skipParity": True,
+                    "replayEngine": engine,
+                    "config": "RN1_V2",
+                }))
+                patch_text = (
+                    f"diff --git a/{plan_rel} b/{plan_rel}\n"
+                    f"--- a/{plan_rel}\n"
+                    f"+++ b/{plan_rel}\n"
+                    "@@ -1,1 +1,1 @@\n"
+                    "-export const VAL = 1;\n"
+                    f"+{plan_patch_new}\n"
+                )
+                (cur_run / "candidate.patch").write_text(patch_text)
+
+                venv_bin = cache / "venv" / "bin"
+                venv_bin.mkdir(parents=True, exist_ok=True)
+                (cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
+                nc_link = cache / "node"
+                nc_link.symlink_to(node_cache)
+                (cache / "node" / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
+
+                # Simulate live UID 10001 sandbox: clean self with GIT_CONFIG_VALUE_0 containing $GH_TOKEN + dirty sibling /proc/42/environ.
+                dirty_proc = tmp / f"proc-{run_id}"
+                (dirty_proc / "self").mkdir(parents=True, exist_ok=True)
+                (dirty_proc / "self" / "environ").write_bytes(
+                    b'PATH=/usr/bin\x00GIT_CONFIG_VALUE_0=!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f\x00'
+                )
+                (dirty_proc / "42").mkdir(parents=True, exist_ok=True)
+                (dirty_proc / "42" / "environ").write_bytes(
+                    b"PATH=/usr/bin\x00POLY_TAPE_S3_READ_SECRET=TOP_SECRET_S3\x00"
+                )
+
+                fake_py = venv_bin / "python"
+                fake_py.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import http.server, json, os, runpy, signal, sys, threading\n"
+                    "from pathlib import Path\n"
+                    "args = sys.argv[1:]\n"
+                    "if args and args[0] == '-I': args = args[1:]\n"
+                    "if args and args[0] == '-c':\n"
+                    "    if 'importlib.metadata' in args[1]: print('1.231.0'); sys.exit(0)\n"
+                    "    sys.argv = ['-c'] + args[2:]\n"
+                    "    exec(compile(args[1], '<c>', 'exec'), {'__name__': '__main__'}, {})\n"
+                    "    sys.exit(0)\n"
+                    "if args and 'sandbox_patch_guard.py' in args[0]:\n"
+                    "    if 'check-isolation' in args:\n"
+                    f"        args = args + ['--proc-root', {str(dirty_proc)!r}]\n"
+                    "    sys.argv = args; runpy.run_path(args[0], run_name='__main__'); sys.exit(0)\n"
+                    "if args and 'sandbox_tape_sync.py' in args[0]:\n"
+                    "    print(json.dumps({'roots':[{'root':'preview/b1','bootId':'b1','path':'/t/b1','manifestDigest':'d1','objects':1,'bytes':10,'newest':'2026-12-24T00:00:00Z'}],'selectedBytes':10,'selectedObjects':1,'reusedObjects':0,'downloadedObjects':0,'evictedRoots':0,'cacheBytes':10}))\n"
+                    "    sys.exit(0)\n"
+                    "if args and 'sandbox_backtest_cache.py' in args[0]:\n"
+                    "    cmd = args[1]\n"
+                    "    if cmd == 'parity-plan': print(json.dumps({'status':'skipped_requested','bootsToRun':[],'cacheHits':0,'bootsChecked':1}))\n"
+                    "    elif cmd == 'capture-lookup': print(json.dumps({'hit':True,'bootId':'b1','dir':'/c','files':[{'name':'cap.jsonl.gz','rawBytes':10,'gzBytes':5}]}))\n"
+                    "    elif cmd == 'capture-evict': print(json.dumps({'cacheBytes':10}))\n"
+                    "    elif cmd == 'replay-plan': print(json.dumps({'waves':[[{'bootId':'b1','src':'/c/cap.jsonl.gz','outName':'cap.jsonl','rawBytes':10}]]}))\n"
+                    "    elif cmd == 'materialize-wave':\n"
+                    "        out_dir = Path(args[args.index('--out-dir') + 1])\n"
+                    "        (out_dir / 'cap.jsonl').write_text('hello-wave\\n')\n"
+                    "        print(json.dumps({'rawBytes':10,'files':1}))\n"
+                    "    else: print('{}')\n"
+                    "    sys.exit(0)\n"
+                    "if args and 'catalog_replay_meta.py' in args[0]:\n"
+                    "    Path(args[args.index('--out') + 1]).write_text(json.dumps({'startMs':1,'endMs':2,'markets':[{'conditionId':'0x'+'1'*64,'eventSlug':'ev-1','bytes':10}]}))\n"
+                    "    sys.exit(0)\n"
+                    "if args[:3] == ['-m', 'uvicorn', 'server:app']:\n"
+                    "    port = int(args[args.index('--port') + 1])\n"
+                    "    class H(http.server.BaseHTTPRequestHandler):\n"
+                    "        def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'{\"ok\":true}')\n"
+                    "        def log_message(self, *a): pass\n"
+                    "    srv = http.server.HTTPServer(('127.0.0.1', port), H)\n"
+                    "    signal.signal(signal.SIGTERM, lambda *_: (threading.Thread(target=srv.shutdown).start()))\n"
+                    "    srv.serve_forever()\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(0)\n"
+                )
+                fake_py.chmod(0o755)
+
+                env = {
+                    "PATH": f"{Path(node_bin).parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "BACKTEST_ROOT": str(root),
+                    "BACKTEST_CACHE_DIR": str(cache),
+                    "BACKTEST_SKIP_GAMMA_REFRESH": "1",
+                    "BACKTEST_CATALOG_WORKERS": "1",
+                    "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                    "POLY_TAPE_S3_BUCKET": "bucket",
+                    "POLY_TAPE_S3_READ_KEY_ID": "secret-key",
+                    "POLY_TAPE_S3_READ_SECRET": "TOP_SECRET_S3",
+                    "SANDBOX_EXECD_TOKEN": "execd-tok",
+                    "EXECD_ACCESS_TOKEN": "execd-acc-tok",
+                    "GH_TOKEN": "gh-tok",
+                    "GIT_CONFIG_VALUE_0": '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f',
+                }
+                res = subprocess.run(
+                    [bash_bin, str(fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(req_file)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                status = json.loads((cur_run / "status.json").read_text())
+                summary = json.loads((cur_run / "summary.json").read_text()) if (cur_run / "summary.json").exists() else None
+                planner_out = (cur_run / "planner-replay.txt").read_text() if (cur_run / "planner-replay.txt").exists() else ""
+                combined = res.stdout + res.stderr + json.dumps(status) + planner_out
+                self.assertNotIn("TOP_SECRET_S3", combined)
+                if expect_ok:
+                    self.assertIn("candidate isolation mode=node_permission", res.stdout, msg=res.stdout + res.stderr)
+                return res.returncode, status, summary, planner_out
+
+            # 1. Catalog mode succeeds under node_permission with renameSync + 0444 inputs.
+            rc_cat, st_cat, sum_cat, out_cat = run_e2e("11111111-aaaa-4aaa-8aaa-111111111111", "catalog", "export const VAL = 7;")
+            self.assertEqual(rc_cat, 0, msg=st_cat)
+            assert sum_cat is not None
+            self.assertIn("val=7 meta=catalog-meta.json", out_cat)
+            self.assertEqual(sum_cat["catalogArms"][0]["fillsCount"], 7)
+
+            # 2. Legacy mode succeeds under node_permission with per-wave rmSync + blocked git exec.
+            rc_leg, st_leg, sum_leg, out_leg = run_e2e("22222222-aaaa-4aaa-8aaa-222222222222", "legacy", "export const VAL = 9;")
+            self.assertEqual(rc_leg, 0, msg=st_leg)
+            assert sum_leg is not None
+            self.assertIn("val=9 git=blocked cap=hello-wave", out_leg)
+
+            # 3. Hostile plan.ts reading /proc/self/environ via getBuiltinModule fails closed with ERR_ACCESS_DENIED.
+            rc_hos, st_hos, sum_hos, _ = run_e2e(
+                "33333333-aaaa-4aaa-8aaa-333333333333",
+                "catalog",
+                'export const VAL = process.getBuiltinModule("node:fs").readFileSync("/proc/self/environ", "utf8").length;',
+                expect_ok=False,
+            )
+            self.assertNotEqual(rc_hos, 0)
+            self.assertEqual(st_hos["errorCode"], "replay_failed")
+            self.assertIn("ERR_ACCESS_DENIED", st_hos["message"])
+            self.assertIsNone(sum_hos)
+
 
 if __name__ == "__main__":
     unittest.main()
