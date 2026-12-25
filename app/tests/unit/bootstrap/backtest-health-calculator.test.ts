@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Unit tests for `poly.backtest-health@1` and `createBacktestHealthReader`
+ * (task.1791071317). No network, no Postgres. Covers the exact 10-run Dec 25 live
+ * baseline fixture, all three outputs, refusal ordering, genuine zero counts,
+ * sub-floor / fault diagnostics, SQL shape, statement_timeout, and abort/timeout bounds.
+ */
+import type { CalculatorContext } from "@cogni-dao/metrics";
+import { describe, expect, it, vi } from "vitest";
+import {
+	BACKTEST_HEALTH_BUDGET,
+	BACKTEST_HEALTH_CALCULATOR_ID,
+	type BacktestHealthReader,
+	createBacktestHealthCalculator,
+} from "@/bootstrap/capabilities/backtest-health-calculator";
+import {
+	BACKTEST_HEALTH_SQL,
+	createBacktestHealthReader,
+} from "@/bootstrap/capabilities/backtest-health-reader";
+
+const START = "2026-12-24T08:17:00.000Z";
+const END = "2026-12-25T08:17:00.000Z";
+const START_MS = Date.parse(START);
+const END_MS = Date.parse(END);
+
+function makeCtx(start = START, end = END): CalculatorContext {
+	return {
+		window: { start, end },
+		signal: new AbortController().signal,
+		budget: BACKTEST_HEALTH_BUDGET,
+		read: (source) =>
+			source(new AbortController().signal, BACKTEST_HEALTH_BUDGET),
+	};
+}
+
+interface AggRow {
+	completed_runs: string | number | bigint;
+	below_min_markets_done_runs: string | number | bigint;
+	terminal_non_stopped_runs: string | number | bigint;
+	clean_success_runs: string | number | bigint;
+	stopped_runs: string | number | bigint;
+	missing_duration_or_health_runs: string | number | bigint;
+	tape_gap_runs: string | number | bigint;
+	state_or_feed_fault_runs: string | number | bigint;
+	p50_sec_per_100_markets: number | string | null;
+	p50_arm_count: number | string | null;
+}
+
+const LIVE_10_RUN_FIXTURE: AggRow = {
+	completed_runs: "8",
+	below_min_markets_done_runs: "0",
+	terminal_non_stopped_runs: "10", // 8 done + 2 failed (total_markets IS NULL)
+	clean_success_runs: "8",
+	stopped_runs: "0",
+	missing_duration_or_health_runs: "0",
+	tape_gap_runs: "8",
+	state_or_feed_fault_runs: "0",
+	p50_sec_per_100_markets: 2394.0,
+	p50_arm_count: 4,
+};
+
+function makeReader(result: unknown) {
+	const fn = vi.fn(async (_req: Parameters<BacktestHealthReader>[0]) => {
+		if (result instanceof Error) throw result;
+		return result;
+	});
+	return { read: fn as BacktestHealthReader, fn };
+}
+
+const calc = (read?: BacktestHealthReader) =>
+	createBacktestHealthCalculator(read ? { read } : {});
+
+describe("poly.backtest-health@1", () => {
+	it("computes exact Dec 25 baseline values across all three outputs and units", async () => {
+		const c = calc(makeReader([LIVE_10_RUN_FIXTURE]).read);
+		expect(c.id).toBe(BACKTEST_HEALTH_CALCULATOR_ID);
+		expect(c.unitFor?.({ output: "p50_sec_per_100_markets", hours: 24 })).toBe(
+			"s",
+		);
+		expect(c.unitFor?.({ output: "completed_runs", hours: 1 })).toBe("runs");
+		expect(c.unitFor?.({ output: "clean_success_rate_pct", hours: 24 })).toBe(
+			"%",
+		);
+
+		const dur = await c.compute(
+			{
+				output: "p50_sec_per_100_markets",
+				hours: 24,
+				min_markets: 10,
+				replay_engine: "catalog",
+			},
+			makeCtx(),
+		);
+		expect(dur).toMatchObject({ value: 2394.0, unit: "s", complete: true });
+		expect(dur.evidenceRefs).toEqual(
+			expect.arrayContaining([
+				"tape_gaps_excluded_from_clean_gate=true",
+				"counts:completed_runs=8,below_min_markets_done_runs=0,terminal_non_stopped_runs=10,clean_success_runs=8,stopped_runs=0,missing_duration_or_health_runs=0",
+				"health_diag:tape_gap_runs=8,state_or_feed_fault_runs=0",
+				"p50_arm_count:4",
+			]),
+		);
+
+		const cnt = await c.compute(
+			{ output: "completed_runs", hours: 24 },
+			makeCtx(),
+		);
+		expect(cnt).toMatchObject({ value: 8, unit: "runs", complete: true });
+
+		const rate = await c.compute(
+			{ output: "clean_success_rate_pct", hours: 24 },
+			makeCtx(),
+		);
+		expect(rate).toMatchObject({ value: 80.0, unit: "%", complete: true });
+	});
+
+	it("returns genuine 0 for completed_runs on empty window while refusing p50 and rate", async () => {
+		const empty: AggRow = {
+			completed_runs: 0,
+			below_min_markets_done_runs: 0,
+			terminal_non_stopped_runs: 0,
+			clean_success_runs: 0,
+			stopped_runs: 2,
+			missing_duration_or_health_runs: 0,
+			tape_gap_runs: 0,
+			state_or_feed_fault_runs: 0,
+			p50_sec_per_100_markets: null,
+			p50_arm_count: null,
+		};
+		const c = calc(makeReader({ rows: [empty] }).read);
+
+		const cnt = await c.compute(
+			{ output: "completed_runs", hours: 1 },
+			makeCtx(),
+		);
+		expect(cnt).toMatchObject({ value: 0, unit: "runs", complete: true });
+		expect(cnt.evidenceRefs).toEqual(
+			expect.arrayContaining([
+				"counts:completed_runs=0,below_min_markets_done_runs=0,terminal_non_stopped_runs=0,clean_success_runs=0,stopped_runs=2,missing_duration_or_health_runs=0",
+				"p50_arm_count:null",
+			]),
+		);
+
+		const dur = await c.compute(
+			{ output: "p50_sec_per_100_markets", hours: 24 },
+			makeCtx(),
+		);
+		expect(dur).toMatchObject({
+			complete: false,
+			reason: "insufficient_history",
+			unit: "s",
+		});
+
+		const rate = await c.compute(
+			{ output: "clean_success_rate_pct", hours: 24 },
+			makeCtx(),
+		);
+		expect(rate).toMatchObject({
+			complete: false,
+			reason: "zero_denominator",
+			unit: "%",
+		});
+	});
+
+	it("keeps failed total_markets=NULL rows in denominator and exposes sub-floor done runs", async () => {
+		const row: AggRow = {
+			completed_runs: 1,
+			below_min_markets_done_runs: 2,
+			terminal_non_stopped_runs: 5, // 1 done >=10 + 2 done <10 + 2 failed (NULL markets)
+			clean_success_runs: 1,
+			stopped_runs: 1,
+			missing_duration_or_health_runs: 0,
+			tape_gap_runs: 0,
+			state_or_feed_fault_runs: 1,
+			p50_sec_per_100_markets: 150.24,
+			p50_arm_count: 1,
+		};
+		const c = calc(makeReader([row]).read);
+		const rate = await c.compute(
+			{ output: "clean_success_rate_pct", hours: 24 },
+			makeCtx(),
+		);
+		expect(rate).toMatchObject({ value: 20, unit: "%", complete: true });
+		expect(rate.evidenceRefs).toEqual(
+			expect.arrayContaining([
+				"counts:completed_runs=1,below_min_markets_done_runs=2,terminal_non_stopped_runs=5,clean_success_runs=1,stopped_runs=1,missing_duration_or_health_runs=0",
+				"health_diag:tape_gap_runs=0,state_or_feed_fault_runs=1",
+			]),
+		);
+
+		const dur = await c.compute(
+			{ output: "p50_sec_per_100_markets", hours: 24 },
+			makeCtx(),
+		);
+		expect(dur).toMatchObject({ value: 150.2, unit: "s", complete: true });
+	});
+
+	it("refuses unconfigured reader, bad window, missing health/duration, and inconsistent partitions", async () => {
+		const none = await calc().compute(
+			{ output: "completed_runs", hours: 24 },
+			makeCtx(),
+		);
+		expect(none).toMatchObject({ complete: false, reason: "source_failed" });
+
+		const badWin = await calc(makeReader([LIVE_10_RUN_FIXTURE]).read).compute(
+			{ output: "completed_runs", hours: 24 },
+			makeCtx(END, START),
+		);
+		expect(badWin).toMatchObject({
+			complete: false,
+			reason: "incomplete_or_invalid_source",
+		});
+
+		const missingHealth = await calc(
+			makeReader([
+				{ ...LIVE_10_RUN_FIXTURE, missing_duration_or_health_runs: 1 },
+			]).read,
+		).compute({ output: "clean_success_rate_pct", hours: 24 }, makeCtx());
+		expect(missingHealth).toMatchObject({
+			complete: false,
+			reason: "incomplete_or_invalid_source",
+		});
+
+		const inconsistent = await calc(
+			makeReader([{ ...LIVE_10_RUN_FIXTURE, clean_success_runs: 9 }]).read,
+		).compute({ output: "completed_runs", hours: 24 }, makeCtx());
+		expect(inconsistent).toMatchObject({
+			complete: false,
+			reason: "incomplete_or_invalid_source",
+		});
+		expect(inconsistent.evidenceRefs).toContain("detail=inconsistent_counts");
+	});
+
+	it("validates strict params schema and propagates driver failures", async () => {
+		const schema = calc().paramsSchema;
+		expect(
+			schema.safeParse({ output: "completed_runs", hours: 0 }).success,
+		).toBe(false);
+		expect(
+			schema.safeParse({ output: "completed_runs", hours: 24, extra: true })
+				.success,
+		).toBe(false);
+		expect(
+			schema.safeParse({
+				output: "p50_sec_per_100_markets",
+				hours: 24,
+				min_markets: 10,
+				replay_engine: "catalog",
+			}).success,
+		).toBe(true);
+
+		const err = Object.assign(new Error("timeout"), { code: "57014" });
+		await expect(
+			calc(makeReader(err).read).compute(
+				{ output: "completed_runs", hours: 24 },
+				makeCtx(),
+			),
+		).rejects.toBe(err);
+	});
+});
+
+describe("createBacktestHealthReader (service pool)", () => {
+	it("runs one static aggregate with SET LOCAL statement_timeout = '2s' and unfiltered failure denominator", async () => {
+		const calls: { text: string; params?: unknown[] }[] = [];
+		const sql = {
+			begin: async (fn: (tx: unknown) => Promise<unknown>) =>
+				fn({
+					unsafe: async (text: string, params?: unknown[]) => {
+						calls.push({ text, params });
+						return text.includes("poly_backtest_runs")
+							? [LIVE_10_RUN_FIXTURE]
+							: [];
+					},
+				}),
+		};
+		const read = createBacktestHealthReader({
+			sql: sql as never,
+			environment: "production",
+		});
+		const out = await read({
+			windowStart: new Date(START_MS),
+			windowEnd: new Date(END_MS),
+			replayEngine: "catalog",
+			minMarkets: 10,
+		});
+		expect(out).toEqual([LIVE_10_RUN_FIXTURE]);
+		expect(calls).toHaveLength(2);
+		expect(calls[0]?.text).toBe("SET LOCAL statement_timeout = '2s'");
+		expect(calls[1]?.text).toBe(BACKTEST_HEALTH_SQL);
+		expect(BACKTEST_HEALTH_SQL).toContain("WHERE status IN ('done', 'failed')");
+		expect(BACKTEST_HEALTH_SQL).toContain("below_min_markets_done_runs");
+		expect(BACKTEST_HEALTH_SQL).toContain("tape_gap_runs");
+		expect(BACKTEST_HEALTH_SQL).toContain("state_or_feed_fault_runs");
+		expect(calls[1]?.params).toEqual(["production", START, END, "catalog", 10]);
+	});
+
+	it("rejects on acquire timeout without running queued query and on abort signal", async () => {
+		vi.useFakeTimers();
+		try {
+			let release: (() => void) | undefined;
+			let ran = false;
+			const sql = {
+				begin: (fn: (tx: unknown) => Promise<unknown>) =>
+					new Promise((resolve, reject) => {
+						release = () => {
+							fn({
+								unsafe: async () => {
+									ran = true;
+									return [];
+								},
+							}).then(resolve, reject);
+						};
+					}),
+			};
+			const read = createBacktestHealthReader({
+				sql: sql as never,
+				environment: "production",
+				timeoutMs: 2500,
+			});
+			const pending = read({
+				windowStart: new Date(START_MS),
+				windowEnd: new Date(END_MS),
+				replayEngine: "catalog",
+				minMarkets: 10,
+			});
+			const settled = expect(pending).rejects.toThrow(
+				"backtest_health_read_timeout",
+			);
+			await vi.advanceTimersByTimeAsync(2500);
+			await settled;
+			release?.();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(ran).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+
+		const ac = new AbortController();
+		ac.abort();
+		const readAbort = createBacktestHealthReader({
+			sql: { begin: () => new Promise(() => undefined) } as never,
+			environment: "production",
+		});
+		await expect(
+			readAbort({
+				windowStart: new Date(START_MS),
+				windowEnd: new Date(END_MS),
+				replayEngine: "catalog",
+				minMarkets: 10,
+				signal: ac.signal,
+			}),
+		).rejects.toThrow("backtest_health_read_aborted");
+	});
+});

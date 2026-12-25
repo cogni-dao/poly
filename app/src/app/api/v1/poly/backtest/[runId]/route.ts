@@ -17,13 +17,12 @@
 
 import { NextResponse } from "next/server";
 import { requireBacktestAccess } from "@/app/api/v1/poly/backtest/_auth";
-import { createSandboxBacktestCapability } from "@/bootstrap/capabilities/sandbox-backtest";
+import { getSharedSandboxBacktestCapability } from "@/bootstrap/backtest-runtime";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
 	BacktestRunIdSchema,
 	BacktestStatusResponseSchema,
 } from "@/features/backtest/contract";
-import { serverEnv } from "@/shared/env/server-env";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -49,7 +48,7 @@ export const GET = wrapRouteHandlerWithLogging<{
 			);
 		}
 
-		const capability = createSandboxBacktestCapability(serverEnv());
+		const capability = getSharedSandboxBacktestCapability();
 		if (!capability) {
 			return NextResponse.json(
 				{

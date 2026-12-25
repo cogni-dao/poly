@@ -158,6 +158,7 @@ import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
 import { createNodeAiAlgorithmNetPnlReader } from "@/bootstrap/algorithm-net-pnl-node-ai-reader";
+import { createBacktestHealthReader } from "@/bootstrap/capabilities/backtest-health-reader";
 import { createCitationLinksPort } from "@/bootstrap/capabilities/citation-links";
 import { createDbRunwaySamplesReader } from "@/bootstrap/capabilities/db-runway-samples-reader";
 import {
@@ -554,6 +555,8 @@ let _pnlDigestBackfillStop: (() => void) | null = null;
 let _feeProvenanceReconcilerStop: (() => void) | null = null;
 // Database storage telemetry sampler (task.1791071027). Catalog reads only.
 let _dbStorageTelemetryStop: (() => void) | null = null;
+// Hosted backtest run reconciler + one-time seed + 90d retention (task.1791071317).
+let _backtestReconcilerStop: (() => void) | null = null;
 // Unresolved-orders read report (task.1791071195). Read-only, service pool.
 let _fillsUnresolvedReportStop: (() => void) | null = null;
 let _decisionsRetentionReportStop: (() => void) | null = null;
@@ -729,6 +732,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_dbStorageTelemetryStop = null;
+	}
+	if (_backtestReconcilerStop) {
+		try {
+			_backtestReconcilerStop();
+		} catch {
+			// Best-effort.
+		}
+		_backtestReconcilerStop = null;
 	}
 	if (_fillsUnresolvedReportStop) {
 		try {
@@ -2348,6 +2359,42 @@ function createContainer(): Container {
 			}
 		})();
 
+		// task.1791071317 — Leader-only backtest run reconciler, one-time seed from
+		// listRuns(50), and 90-day bounded retention on poly_backtest_runs.
+		void (async () => {
+			try {
+				const [{ startBacktestReconcilerJob }, { getSharedSandboxBacktestCapability }] =
+					await Promise.all([
+						import("@/bootstrap/jobs/backtest-reconciler.job"),
+						import("@/bootstrap/backtest-runtime"),
+					]);
+				const backtestReconcilerStop = asCaller(
+					"backtest-reconciler-job",
+					startBacktestReconcilerJob,
+				)({
+					sql: serviceDb.$client,
+					environment: env.DEPLOY_ENVIRONMENT ?? "unknown",
+					capability: getSharedSandboxBacktestCapability,
+					capabilityPersistsStatus: true,
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+				});
+				if (epoch !== _jobsEpoch) {
+					backtestReconcilerStop();
+					return;
+				}
+				_backtestReconcilerStop = backtestReconcilerStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: "poly.backtest.reconciler_boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"backtest reconciler boot failed — continuing without backtest reconciliation",
+				);
+			}
+		})();
+
 		// task.1791071201 — decision-retention dry run: once an hour the leader logs the
 		// last 24 h of poly_copy_trade_decisions by algorithm and outcome (stored bytes) and
 		// the maker skipped rows a delete would remove. Read-only, service pool, 5 s timeout;
@@ -3380,6 +3427,11 @@ function createContainer(): Container {
 			// task.1791071281: poly.maker-execution-health@1 reads poly_copy_trade_fills as node-ai (app role, agent_has_scope).
 			makerExecutionHealthReader: createNodeAiMakerExecutionHealthReader({
 				db: getAppDb,
+			}),
+			// task.1791071317: poly.backtest-health@1 reads poly_backtest_runs (service-only) on the service pool.
+			backtestHealthReader: createBacktestHealthReader({
+				sql: serviceDb.$client,
+				environment: env.DEPLOY_ENVIRONMENT ?? "unknown",
 			}),
 			// bug.5326: poly.db-runway@2 reads poly_db_storage_samples (service-only table) on the service pool, bounded
 			// by statement_timeout 2 s and a 2.5 s acquire-and-run timer. Not service-read: see db-runway-samples-reader.ts.

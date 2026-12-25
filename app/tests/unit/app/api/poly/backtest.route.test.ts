@@ -53,8 +53,8 @@ vi.mock("@/bootstrap/http", () => ({
 		(req: Request, routeContext?: unknown) =>
 			handler({ log: { error: vi.fn(), info: vi.fn() } }, req, undefined, routeContext),
 }));
-vi.mock("@/bootstrap/capabilities/sandbox-backtest", () => ({
-	createSandboxBacktestCapability: () =>
+vi.mock("@/bootstrap/backtest-runtime", () => ({
+	getSharedSandboxBacktestCapability: () =>
 		io.hasCap
 			? {
 					startRun: io.startRun,

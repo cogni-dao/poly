@@ -40,9 +40,10 @@ export const EVENT_NAMES = {
 	// Node AI sandbox (story.0090): the push-token env provider warning and the cleanup tick.
 	ADAPTER_SANDBOX_PUSH_TOKEN: "adapter.sandbox.push_token",
 	ADAPTER_SANDBOX_TICK: "adapter.sandbox.tick",
-	// Hosted sandbox backtest (task.1791071242): run lifecycle without secrets or raw request payloads.
+	// Hosted sandbox backtest (task.1791071242, task.1791071317): run lifecycle without secrets or raw request payloads.
 	POLY_BACKTEST_STARTED: "poly.backtest.started",
 	POLY_BACKTEST_FAILED: "poly.backtest.failed",
+	POLY_BACKTEST_PERSIST_FAILED: "poly.backtest.persist_failed",
 	// Admin AI access (story.0090): one terminal event per permission operation, and the admin session's audit.
 	ADMIN_ACTION: "admin.action",
 	// An admin check that denied a session (user id and via; no credential).
