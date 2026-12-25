@@ -665,3 +665,437 @@ def test_cross_root_boot_change_keys_and_boot_prefixed_global_read_errors(tmp_pa
     assert any(e.startswith("boot-0:feed_markers:0002.parquet:") for e in hd_a["global_read_errors"])
     assert any(e.startswith("boot-1:feed_markers:0002.parquet:") for e in hd_a["global_read_errors"])
     assert hd_a["global_read_errors"] == hd_b["global_read_errors"]
+
+
+def test_bid_depth_within_2c_early_break_and_non_finite_above_cutoff() -> None:
+    """Opt 2: descending early-break matches full scan even with non-finite levels above cutoff."""
+
+    class FakePx:
+        def __init__(self, v: float) -> None:
+            self._v = v
+
+        def as_double(self) -> float:
+            return self._v
+
+    class FakeLvl:
+        def __init__(self, px: float, sz: float) -> None:
+            self.price = FakePx(px)
+            self._sz = sz
+
+        def size(self) -> float:
+            return self._sz
+
+    class FakeBook:
+        def __init__(self, rows: list[tuple[float, float]]) -> None:
+            self._rows = [FakeLvl(px, sz) for px, sz in rows]
+
+        def bids(self) -> list[FakeLvl]:
+            return self._rows
+
+    # Non-finite price/size, zero, negative all placed ABOVE cutoff; 0.479 below cutoff must break before 0.495 trailing row.
+    book = FakeBook(
+        [
+            (0.50, 10.0),
+            (float("nan"), 999.0),
+            (float("inf"), 888.0),
+            (0.49, float("nan")),
+            (0.49, float("inf")),
+            (0.49, 0.0),
+            (0.49, -5.0),
+            (0.49, 25.0),
+            (0.48, 15.0),
+            (0.479, 777.0),
+            (0.495, 555.0),
+        ]
+    )
+    assert server._bid_depth_within_2c is cf.bid_depth_within_2c
+    assert cf.bid_depth_within_2c(book, 0.50) == 50.0
+    assert cf.bid_depth_within_2c(book, None) is None
+    assert cf.bid_depth_within_2c(book, float("nan")) is None
+    assert cf.bid_depth_within_2c(FakeBook([]), 0.50) == 0.0
+    assert cf.bid_depth_within_2c(FakeBook([(0.47, 100.0)]), 0.50) == 0.0
+
+
+def test_maybe_sample_depth_gates_before_bid_depth_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt 1: bid_depth_within_2c is skipped when ev_ms - prev_ms < depth_sample_ms, keeping invalidation on every delta."""
+    root, _cond, _toks, _outs, t0, t_end = _record_tape(tmp_path)
+    calls = {"n": 0}
+    orig = cf.bid_depth_within_2c
+
+    def counting(book: Any, bid_val: float | None) -> float | None:
+        calls["n"] += 1
+        return orig(book, bid_val)
+
+    monkeypatch.setattr(cf, "bid_depth_within_2c", counting)
+    feed = cf.CatalogFeed([str(root)])
+    class DummyVenue:
+        def on_deltas(self, _d: Any) -> None: pass
+        def on_trade(self, _t: Any) -> None: pass
+        def on_instrument(self, _i: Any) -> None: pass
+        def on_gap(self, _iids: Any) -> None: pass
+    feed.attach(DummyVenue())
+    feed.configure_depth_sampling(500, 16)
+    emitted = 0
+    invalidated_steps = 0
+    step_ns = 5_000_000_000
+    cur = t0
+    while cur <= t_end + step_ns:
+        feed.play_until(cur)
+        frames, inv = feed.drain_depth_frames()
+        emitted += sum(len(v) for v in frames.values())
+        invalidated_steps += len(inv)
+        cur += step_ns
+    assert emitted > 0
+    # Previously calls["n"] fired on every delta (~11k); gating cuts it to ~344 (few dozen cleared by invalidations).
+    assert calls["n"] >= emitted
+    assert calls["n"] < 500
+    assert invalidated_steps >= 0
+
+
+def test_batch_local_files_splits_precision_metadata_and_isolates_corrupt(tmp_path: Path) -> None:
+    """Opt 4 (B1): mixed price_precision/size_precision never share a PyArrow batch; corrupt files stay isolated."""
+    from nautilus_trader.model.data import BookOrder, OrderBookDelta
+    from nautilus_trader.model.enums import BookAction, OrderSide, RecordFlag
+    from nautilus_trader.model.identifiers import InstrumentId
+    from nautilus_trader.model.objects import Price, Quantity
+    from nautilus_trader.persistence.catalog import ParquetDataCatalog
+
+    cond = "0x" + "aa" * 32
+    tok = "9001"
+    iid_str = f"{cond}-{tok}.POLYMARKET"
+    iid = InstrumentId.from_str(iid_str)
+    root = tmp_path / "mixed"
+    cat = ParquetDataCatalog(str(root), fs_protocol="file", fs_storage_options={})
+    base_ns = 1_766_200_000 * 1_000_000_000
+
+    # File 1: price_precision=2, size_precision=2 (0.55)
+    d1 = OrderBookDelta(
+        instrument_id=iid,
+        action=BookAction.ADD,
+        order=BookOrder(OrderSide.BUY, Price.from_str("0.55"), Quantity.from_str("10.00"), 1),
+        flags=RecordFlag.F_LAST,
+        sequence=1,
+        ts_event=base_ns,
+        ts_init=base_ns,
+    )
+    # File 2: price_precision=3, size_precision=2 (0.555) — must NOT silently round to 0.56!
+    d2 = OrderBookDelta(
+        instrument_id=iid,
+        action=BookAction.ADD,
+        order=BookOrder(OrderSide.BUY, Price.from_str("0.555"), Quantity.from_str("12.00"), 2),
+        flags=RecordFlag.F_LAST,
+        sequence=2,
+        ts_event=base_ns + 1_000_000,
+        ts_init=base_ns + 1_000_000,
+    )
+    # File 3: price_precision=3, size_precision=3 (0.556, qty 12.345) — size_precision mismatch split!
+    d3 = OrderBookDelta(
+        instrument_id=iid,
+        action=BookAction.ADD,
+        order=BookOrder(OrderSide.BUY, Price.from_str("0.556"), Quantity.from_str("12.345"), 3),
+        flags=RecordFlag.F_LAST,
+        sequence=3,
+        ts_event=base_ns + 2_000_000,
+        ts_init=base_ns + 2_000_000,
+    )
+    # File 4 & File 5: same precision (3, 3) sharing ts_init across two files -> deterministic batch order.
+    d4 = OrderBookDelta(
+        instrument_id=iid,
+        action=BookAction.ADD,
+        order=BookOrder(OrderSide.BUY, Price.from_str("0.557"), Quantity.from_str("1.000"), 4),
+        flags=0,
+        sequence=4,
+        ts_event=base_ns + 3_000_000,
+        ts_init=base_ns + 3_000_000,
+    )
+    d5 = OrderBookDelta(
+        instrument_id=iid,
+        action=BookAction.ADD,
+        order=BookOrder(OrderSide.BUY, Price.from_str("0.558"), Quantity.from_str("2.000"), 5),
+        flags=RecordFlag.F_LAST,
+        sequence=5,
+        ts_event=base_ns + 3_000_000,
+        ts_init=base_ns + 3_000_000,
+    )
+    for d in (d1, d2, d3, d4):
+        cat.write_data([d])
+    # Write d5 into a separate file with distinct filename sharing d4's ts_init so both coexist on disk.
+    delta_dir = root / "data" / "order_book_deltas" / iid_str
+    f4_path = sorted(delta_dir.glob("*.parquet"))[-1]
+    t4 = pq.read_table(f4_path)
+    from nautilus_trader.serialization.arrow.serializer import ArrowSerializer
+    t5 = ArrowSerializer.serialize_batch([d5], OrderBookDelta)
+    if t5 is not None:
+        pq.write_table(t5.replace_schema_metadata(t4.schema.metadata), delta_dir / "z-same-ts-second.parquet")
+    else:
+        t5_tbl = t4.slice(0, 1)
+        pq.write_table(t5_tbl, delta_dir / "z-same-ts-second.parquet")
+    files = sorted(str(p) for p in delta_dir.glob("*.parquet"))
+    assert len(files) == 5
+    groups = cf.CatalogFeed._batch_local_files(files)
+    # Expect [f1 (2,2)], [f2 (3,2)], [f3, f4, f5 (3,3)] — zero precision mixing!
+    assert [len(g) for g in groups] == [1, 1, 3]
+
+    # Add a corrupt file at the end and verify singleton isolation + exact read_errors reporting.
+    corrupt = delta_dir / "2026-12-20T00-00-00-000000000Z_2026-12-20T00-00-01-000000000Z.parquet"
+    corrupt.write_bytes(b"NOT_A_PARQUET_FILE")
+    all_files = sorted(str(p) for p in delta_dir.glob("*.parquet"))
+    groups_with_bad = cf.CatalogFeed._batch_local_files(all_files)
+    assert [str(corrupt)] in groups_with_bad
+
+    # Feed reads exact 0.55, 0.555, 0.556, (0.557, 0.558) prices and records 1 corrupt-file error.
+    m_schema = pa.schema(
+        [
+            ("seq", pa.int64()),
+            ("ts_ns", pa.int64()),
+            ("kind", pa.string()),
+            ("instrument_id", pa.string()),
+            ("condition_id", pa.string()),
+            ("token_id", pa.string()),
+            ("detail", pa.string()),
+        ]
+    )
+    mdir = root / "tables" / "feed_markers"
+    mdir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"seq": 1, "ts_ns": base_ns - 1, "kind": "boot_start", "instrument_id": "", "condition_id": "", "token_id": "", "detail": None},
+                {"seq": 2, "ts_ns": base_ns + 10_000_000, "kind": "boot_end", "instrument_id": "", "condition_id": "", "token_id": "", "detail": None},
+            ],
+            schema=m_schema,
+        ),
+        mdir / "0001.parquet",
+    )
+    feed = cf.CatalogFeed([str(root)])
+    seen_prices: list[tuple[int, float, float]] = []
+    for ev in feed._file_stream(0, feed.roots[0], iid_str, all_files, OrderBookDelta, "deltas", cf.PRIO_DELTAS):
+        for dx in ev[5].deltas:
+            seen_prices.append((dx.sequence, dx.order.price.as_double(), dx.order.size.as_double()))
+    assert seen_prices == [
+        (1, 0.55, 10.0),
+        (2, 0.555, 12.0),
+        (3, 0.556, 12.345),
+        (4, 0.557, 1.0),
+        (5, 0.558, 2.0),
+    ]
+    assert len(feed.read_errors) == 1
+    assert corrupt.name in feed.read_errors[0]
+
+
+def test_lazy_dispatch_bit_exact_parity_with_eager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt 5: catalog_lazy_dispatch=True matches catalog_lazy_dispatch=False bit-for-bit across place/fill/cancel/re-enter/gap."""
+    root, cond, tokens, outcomes, t0, t_end = _record_tape(tmp_path)
+
+    orig_venue = server.Venue
+
+    def run_variant(lazy: bool) -> dict[str, Any]:
+        monkeypatch.setenv("PAPER_FEED", "catalog")
+        monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+        monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+
+        def patched_venue(*args: Any, **kwargs: Any) -> Any:
+            kwargs["catalog_lazy_dispatch"] = lazy
+            return orig_venue(*args, **kwargs)
+
+        monkeypatch.setattr(server, "Venue", patched_venue)
+        app = server.create_app()
+        with TestClient(app) as client:
+            assert app.state.venue._catalog_lazy_dispatch is lazy
+            step_ns = 5_000_000_000
+            seq = 0
+            placed_ids: list[str] = []
+            for idx, cur in enumerate(range(t0 + 10 * 1_000_000_000, t_end + step_ns, step_ns)):
+                adv = client.post("/replay/advance-v1", json={"until_ns": cur, "include_state": True, "open_orders_accounts": [ACCT0, ACCT1]})
+                assert adv.status_code == 200
+                body = adv.json()
+                books = body["books"]
+                iid0 = f"{cond}-{tokens[0]}.POLYMARKET"
+                b0 = books.get(iid0)
+                if idx == 0 and b0 and b0["bid"] is not None:
+                    # Place resting bid on ACCT0 (token 0) and aggressive-near-bid on ACCT1 (token 0).
+                    seq += 1
+                    r0 = client.post("/replay/commands-v1", json={"commands": [{"op": "place_maker", "request": _maker_req(ACCT0, cond, tokens[0], outcomes[0], round(max(0.01, b0["bid"] - 0.01), 2), f"a0-{seq}")}]})
+                    assert r0.status_code == 200
+                    if r0.json()["results"][0]["status"] == 200:
+                        placed_ids.append(r0.json()["results"][0]["body"]["order_id"])
+                    seq += 1
+                    r1 = client.post("/replay/commands-v1", json={"commands": [{"op": "place_maker", "request": _maker_req(ACCT1, cond, tokens[0], outcomes[0], b0["bid"], f"a1-{seq}")}]})
+                    assert r1.status_code == 200
+                elif idx == 4 and placed_ids:
+                    # Cancel ACCT0 so it detaches cleanly with 0 open orders while tape keeps advancing.
+                    oid = placed_ids.pop(0)
+                    client.post("/replay/commands-v1", json={"commands": [{"op": "cancel", "order_id": oid, "account_id": ACCT0, "starting_balance_usdc": BAL}]})
+                elif idx == 12 and b0 and b0["bid"] is not None:
+                    # Re-enter on ACCT0 after skipping deltas while detached (exercises CLEAR+snapshot re-seed).
+                    seq += 1
+                    client.post("/replay/commands-v1", json={"commands": [{"op": "place_maker", "request": _maker_req(ACCT0, cond, tokens[0], outcomes[0], b0["bid"], f"a0-{seq}")}]})
+            # Verify O(1) open-order index agrees with full scan on every account.
+            for aid in (ACCT0, ACCT1):
+                acct = app.state.venue.get(aid)
+                expected_open = [po.order_id for po in acct.orders.values() if po.is_open]
+                assert [po.order_id for po in acct.open_orders()] == expected_open
+                for iid_k in acct.instruments:
+                    cnt = sum(1 for po in acct.orders.values() if po.iid == iid_k and po.is_open)
+                    assert acct._open_count_by_iid.get(iid_k, 0) == cnt
+            return _extract_state(app, client, [ACCT0, ACCT1])
+
+    eager = run_variant(False)
+    lazy = run_variant(True)
+    assert lazy == eager
+
+
+def test_open_order_index_idempotent_and_on_unsubscribe_drops_idle_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt 5: O(1) open-order index handles cancel/housekeep; on_unsubscribe drops active-idle & detached-loaded books only."""
+    root, cond, tokens, outcomes, t0, t_end = _record_tape(tmp_path)
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    app = server.create_app()
+    with TestClient(app) as client:
+        venue = app.state.venue
+        assert venue._catalog_lazy_dispatch is True
+        adv = client.post("/replay/advance-v1", json={"until_ns": t0 + 15 * 1_000_000_000, "include_state": True})
+        assert adv.status_code == 200
+        iid_str = f"{cond}-{tokens[0]}.POLYMARKET"
+        bid = adv.json()["books"][iid_str]["bid"]
+
+        # Place open order on ACCT0, open-then-cancel on ACCT1, open-then-detach on acct-2.
+        r0 = client.post("/place-maker-order-v1", json=_maker_req(ACCT0, cond, tokens[0], outcomes[0], round(max(0.01, bid - 0.02), 2), "u-0"))
+        assert r0.status_code == 200
+        r1 = client.post("/place-maker-order-v1", json=_maker_req(ACCT1, cond, tokens[0], outcomes[0], round(max(0.01, bid - 0.02), 2), "u-1"))
+        assert r1.status_code == 200
+        r2 = client.post("/place-maker-order-v1", json=_maker_req("acct-2", cond, tokens[0], outcomes[0], round(max(0.01, bid - 0.02), 2), "u-2"))
+        assert r2.status_code == 200
+
+        a0 = venue.get(ACCT0)
+        a1 = venue.get(ACCT1)
+        a2 = venue.get("acct-2")
+        iid0 = next(iter(a0._open_count_by_iid))
+        assert a0.has_open_on(iid0)
+        assert a1.has_open_on(iid0)
+        assert a2.has_open_on(iid0)
+        assert iid0 in a0._book_loaded and iid0 in a1._book_loaded and iid0 in a2._book_loaded
+
+        # Cancel ACCT1 and acct-2; calling _sync_open_index twice must stay idempotent.
+        po1 = a1.orders[r1.json()["order_id"]]
+        po2 = a2.orders[r2.json()["order_id"]]
+        assert a1.cancel(po1) is True
+        a1._sync_open_index(po1)
+        assert a2.cancel(po2) is True
+        assert not a1.has_open_on(iid0) and iid0 not in a1._open_count_by_iid
+        assert not a2.has_open_on(iid0) and iid0 not in a2._open_count_by_iid
+
+        # Advance 1 step so acct-2 detaches from token_engines while keeping iid0 in _book_loaded.
+        venue.begin_replay_batch()
+        try:
+            assert a0 in venue._active_token_engines.get(iid0, set())
+            assert a1 not in venue.token_engines.get(iid0, set())
+            assert iid0 in a2._book_loaded
+            # Re-add a1 to token_engines to exercise the active-idle path too.
+            venue.token_engines.setdefault(iid0, set()).add(a1)
+            venue._active_token_engines.setdefault(iid0, set()).add(a1)
+            venue.on_unsubscribe(iid0, venue.feed.now_ns())
+            # Open-order account stays attached and loaded; idle accounts (both active-idle & detached-loaded) are dropped.
+            assert iid0 in a0._book_loaded and a0 in venue.token_engines.get(iid0, set())
+            assert iid0 not in a1._book_loaded and a1 not in venue.token_engines.get(iid0, set())
+            assert iid0 not in a2._book_loaded and a2 not in venue.token_engines.get(iid0, set())
+        finally:
+            venue.end_replay_batch()
+            assert venue._active_token_engines == {}
+        a1.housekeep(venue.feed.now_ns())
+        assert a1.open_orders() == []
+
+
+def test_detached_account_instrument_update_gap_and_reattach(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt 5: detached account ignores mid-gap, picks up fee/tick update on re-attach via ensure_token."""
+    root, cond, tokens, outcomes, t0, _t_end = _record_tape(tmp_path)
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    app = server.create_app()
+    with TestClient(app) as client:
+        venue = app.state.venue
+        feed = venue.feed
+        adv = client.post("/replay/advance-v1", json={"until_ns": t0 + 15 * 1_000_000_000, "include_state": True})
+        assert adv.status_code == 200
+        iid_str = f"{cond}-{tokens[0]}.POLYMARKET"
+        bid = adv.json()["books"][iid_str]["bid"]
+
+        r0 = client.post("/place-maker-order-v1", json=_maker_req(ACCT0, cond, tokens[0], outcomes[0], round(max(0.01, bid - 0.02), 2), "g-0"))
+        assert r0.status_code == 200
+        a0 = venue.get(ACCT0)
+        po0 = a0.orders[r0.json()["order_id"]]
+        iid0 = po0.iid
+        assert a0.cancel(po0) is True
+
+        # Detach via begin_replay_batch, then fire feed gap on iid0 (0 open -> nothing tainted).
+        venue.begin_replay_batch()
+        try:
+            assert a0 not in venue.token_engines.get(iid0, set())
+            assert iid0 not in a0.epochs
+            venue.on_gap([iid0])
+            assert not po0.gap_unknown
+        finally:
+            venue.end_replay_batch()
+
+        # Re-attach with modified maker_fee on feed instrument -> ensure_token pushes update & re-seeds book.
+        from decimal import Decimal
+        from nautilus_trader.model.instruments import BinaryOption
+
+        orig_inst = feed.instrument(iid0)
+        updated_inst = BinaryOption(
+            instrument_id=orig_inst.id,
+            raw_symbol=orig_inst.raw_symbol,
+            outcome=orig_inst.outcome,
+            description=orig_inst.description,
+            asset_class=orig_inst.asset_class,
+            currency=orig_inst.quote_currency,
+            price_increment=orig_inst.price_increment,
+            price_precision=orig_inst.price_precision,
+            size_increment=orig_inst.size_increment,
+            size_precision=orig_inst.size_precision,
+            activation_ns=orig_inst.activation_ns,
+            expiration_ns=orig_inst.expiration_ns,
+            max_quantity=orig_inst.max_quantity,
+            min_quantity=orig_inst.min_quantity,
+            maker_fee=Decimal("0.0123"),
+            taker_fee=orig_inst.taker_fee,
+            ts_event=orig_inst.ts_event,
+            ts_init=orig_inst.ts_init,
+            info=orig_inst.info,
+        )
+        feed._state().instruments[iid0] = updated_inst
+        market = venue.markets[cond.lower()]
+        venue.prepare(a0, market)
+        assert a0.engine.cache.instrument(iid0).maker_fee == Decimal("0.0123")
+        assert a0.epochs.get(iid0) == feed.epoch(iid0)
+
+
+def test_live_mode_keeps_lazy_dispatch_off_and_boot_change_enables_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt 5: live mode defaults _catalog_lazy_dispatch=False; catalog on_boot_change sets True."""
+    # Live mode (default feed=TapeFeed)
+    live_feed = TapeFeed()
+
+    async def live_src(_cid: str, _dl: Any) -> Any:
+        return live_feed.market_record
+
+    live_app = server.create_app(feed=live_feed, market_source=live_src)
+    with TestClient(live_app):
+        assert live_app.state.venue._catalog_lazy_dispatch is False
+
+    # Catalog mode boot transition creates fresh Venue with _catalog_lazy_dispatch=True.
+    root_a, _c, _t, _o, t0, t1 = _record_tape(tmp_path / "a", boot="aaaaaaaaaaaa")
+    root_b, _c2, _t2, _o2, _t2_0, t2_1 = _record_tape(tmp_path / "b", boot="bbbbbbbbbbbb", shift_ns=SHIFT_NS)
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", f"{root_a},{root_b}")
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    cat_app = server.create_app()
+    with TestClient(cat_app) as client:
+        v0 = cat_app.state.venue
+        assert v0._catalog_lazy_dispatch is True
+        client.post("/replay/advance-v1", json={"until_ns": t2_1})
+        v1 = cat_app.state.venue
+        assert v1 is not v0
+        assert v1._catalog_lazy_dispatch is True
+

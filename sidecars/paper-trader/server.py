@@ -508,17 +508,7 @@ async def clob_closed_probe(condition_id: str) -> bool:
     return bool(isinstance(record, dict) and record.get("closed"))
 
 
-def _bid_depth_within_2c(book: Any, bid_val: float | None) -> float | None:
-    if bid_val is None or not math.isfinite(bid_val):
-        return None
-    cutoff = bid_val - 0.02 - 1e-9
-    total = 0.0
-    for lvl in book.bids():
-        px = lvl.price.as_double()
-        sz = float(lvl.size())
-        if math.isfinite(px) and math.isfinite(sz) and sz > 0 and px >= cutoff:
-            total += sz
-    return float(total)
+from catalog_feed import bid_depth_within_2c as _bid_depth_within_2c
 
 
 def _snapshot_books(the_feed: Any) -> tuple[list[str], dict[str, dict[str, Any]]]:
@@ -588,6 +578,7 @@ def create_app(
                         recorder=the_recorder,
                         max_accounts=catalog_max_accounts,
                         track_fill_events=True,
+                        catalog_lazy_dispatch=True,
                     )
                     the_feed.attach(fresh)
                     app.state.venue = fresh
@@ -636,6 +627,7 @@ def create_app(
             recorder=the_recorder,
             max_accounts=catalog_max_accounts,
             track_fill_events=is_catalog,
+            catalog_lazy_dispatch=is_catalog,
         )
         the_feed.attach(venue)
         if hasattr(the_feed, "start"):

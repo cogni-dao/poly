@@ -76,6 +76,10 @@ _NAME_TS = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{9})Z
 _COND_HEX_RE = re.compile(r"^0x[0-9a-f]{64}$")
 _MAX_CONDITIONS_FILE_BYTES = 8 * 1024 * 1024
 _GLOBAL_MARKER_KINDS = frozenset({"boot_start", "boot_end"})
+_F_LAST_INT = int(RecordFlag.F_LAST)
+_QUERY_BATCH_MAX_FILES = 8
+_QUERY_BATCH_MAX_BYTES = 2 * 1024 * 1024
+_META_UNSET = object()
 
 
 def _normalize_condition_id(raw: Any, source: str) -> str:
@@ -284,15 +288,24 @@ class TapeRoot:
 
 
 def bid_depth_within_2c(book: Any, bid_val: float | None) -> float | None:
-    """Sum positive finite bid liquidity within 2 cents of `bid_val`."""
+    """Sum positive finite bid liquidity within 2 cents of `bid_val`.
+
+    Assumes `book.bids()` yields levels sorted descending by price (matching
+    NautilusTrader's `OrderBook.bids()`). Non-finite prices are skipped before
+    checking the early-break cutoff so NaN/+inf never terminate early.
+    """
     if bid_val is None or not math.isfinite(bid_val):
         return None
     cutoff = bid_val - 0.02 - 1e-9
     total = 0.0
     for lvl in book.bids():
         px = lvl.price.as_double()
+        if not math.isfinite(px):
+            continue
+        if px < cutoff:
+            break
         sz = float(lvl.size())
-        if math.isfinite(px) and math.isfinite(sz) and sz > 0 and px >= cutoff:
+        if math.isfinite(sz) and sz > 0:
             total += sz
     return float(total)
 
@@ -442,19 +455,80 @@ class CatalogFeed:
                 continue
             yield (m["ts_ns"], PRIO_MARKER, m["seq"], idx, "marker", m)
 
+    @staticmethod
+    def _batch_local_files(files: list[str]) -> list[list[str]]:
+        """Group contiguous local Parquet files with identical footer schema
+        metadata (`price_precision`, `size_precision`, `instrument_id`, `class`)
+        up to `_QUERY_BATCH_MAX_FILES` and `_QUERY_BATCH_MAX_BYTES`.
+
+        Prevents PyArrow `pds.dataset` from silently adopting the first
+        fragment's metadata across mixed-precision files (bug.5333). Any file
+        with unreadable/missing metadata or size > cap flushes as a singleton.
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        batches: list[list[str]] = []
+        cur: list[str] = []
+        cur_bytes = 0
+        cur_meta: Any = _META_UNSET
+
+        def flush() -> None:
+            nonlocal cur, cur_bytes, cur_meta
+            if cur:
+                batches.append(cur)
+                cur = []
+                cur_bytes = 0
+                cur_meta = _META_UNSET
+
+        for f in files:
+            try:
+                fbytes = os.path.getsize(f)
+                meta = pq.read_schema(f).metadata
+            except (OSError, pa.ArrowException):
+                flush()
+                batches.append([f])
+                continue
+            if meta is None or fbytes > _QUERY_BATCH_MAX_BYTES:
+                flush()
+                batches.append([f])
+                continue
+            if cur and (
+                len(cur) >= _QUERY_BATCH_MAX_FILES
+                or cur_bytes + fbytes > _QUERY_BATCH_MAX_BYTES
+                or meta != cur_meta
+            ):
+                flush()
+            cur.append(f)
+            cur_bytes += fbytes
+            cur_meta = meta
+        flush()
+        return batches
+
     def _file_stream(
         self, idx: int, root: TapeRoot, ident: str, files: list[str], cls: type, kind: str, prio: int
     ) -> Iterator[tuple]:
-        for f in files:
-            # One file per query: files of one instrument may differ in
-            # price_precision metadata and NautilusTrader will not merge them.
+        protocol, _ = split_root(root.uri)
+        groups = self._batch_local_files(files) if protocol == "file" and len(files) > 1 else [[f] for f in files]
+        for grp in groups:
+            # Explicit metadata-homogeneous batches avoid PyArrow silently adopting
+            # the first fragment's precision metadata (bug.5333); s3:// stays 1-file.
             try:
-                items = root.catalog.query(cls, identifiers=[ident], files=[f])
-            except Exception as exc:  # noqa: BLE001 - one bad file must not stop the replay
-                msg = f"{root.boot_id}:{os.path.basename(f)}:{type(exc).__name__}: {exc}"[:240]
-                self.shard_read_errors.append(msg)
-                self.read_errors.append(msg)
-                continue
+                items = root.catalog.query(cls, identifiers=[ident], files=grp)
+            except Exception as exc:  # noqa: BLE001 - fall back to 1-file to isolate bad file
+                if len(grp) == 1:
+                    msg = f"{root.boot_id}:{os.path.basename(grp[0])}:{type(exc).__name__}: {exc}"[:240]
+                    self.shard_read_errors.append(msg)
+                    self.read_errors.append(msg)
+                    continue
+                items = []
+                for f in grp:
+                    try:
+                        items.extend(root.catalog.query(cls, identifiers=[ident], files=[f]))
+                    except Exception as inner_exc:  # noqa: BLE001 - one bad file must not stop the replay
+                        msg = f"{root.boot_id}:{os.path.basename(f)}:{type(inner_exc).__name__}: {inner_exc}"[:240]
+                        self.shard_read_errors.append(msg)
+                        self.read_errors.append(msg)
             if kind != "deltas":
                 for x in items:
                     yield (x.ts_init, prio, 0, idx, kind, x)
@@ -465,7 +539,7 @@ class CatalogFeed:
                     yield (batch[-1].ts_init, prio, 0, idx, kind, OrderBookDeltas(batch[0].instrument_id, batch))
                     batch = []
                 batch.append(x)
-                if x.flags & RecordFlag.F_LAST:
+                if x.flags & _F_LAST_INT:
                     yield (x.ts_init, prio, 0, idx, kind, OrderBookDeltas(batch[0].instrument_id, batch))
                     batch = []
             if batch:
@@ -540,14 +614,14 @@ class CatalogFeed:
         ):
             self._invalidate_depth(iid, ts_ns)
             return
-        depth = bid_depth_within_2c(book, bid_val)
-        if depth is None or not math.isfinite(depth) or depth < 0:
-            self._invalidate_depth(iid, ts_ns)
-            return
         ev_ms = ts_ns // 1_000_000
         key = str(iid)
         prev_ms = self._last_depth_ms.get(key)
         if prev_ms is not None and ev_ms - prev_ms < self._depth_sample_ms:
+            return
+        depth = bid_depth_within_2c(book, bid_val)
+        if depth is None or not math.isfinite(depth) or depth < 0:
+            self._invalidate_depth(iid, ts_ns)
             return
         self._last_depth_ms[key] = ev_ms
         dq = self._depth_frames.get(key)
@@ -736,6 +810,8 @@ class CatalogFeed:
             if live:
                 self._flush_venue()
                 self._invalidate_depth(iid, m["ts_ns"])
+                if hasattr(self.venue, "on_unsubscribe"):
+                    self.venue.on_unsubscribe(iid, m["ts_ns"])
             state.subscribed.discard(iid)
             state.raw.discard(iid)
             state.epochs[iid] += 1
