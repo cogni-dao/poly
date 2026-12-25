@@ -3046,6 +3046,72 @@ describe("market-maker slate (task.1791071066)", () => {
 			await tooLate.lane.stop();
 		});
 
+		it("enforces selector minVolumeUsd for pre-start games under entryPhase live, and keeps omitted entryPhase pre_start (bug.5343)", async () => {
+			// 1. entryPhase: "live" + pre-start volumeUsd < $5k is NOT prepared pre-tip,
+			// stays rejected after kickoff while still < $5k, then prepares & admits at >= $5k.
+			const thinLive = slateLane({
+				maxMarkets: 1,
+				live: [{ ...required(games[0]), volumeUsd: 300 }],
+				entryPhase: "live",
+				startedAgoMs: -120_000,
+				journal: journalOf([]),
+			});
+			await thinLive.prepare();
+			expect(thinLive.observed()).toEqual([]);
+			expect(thinLive.started).toEqual([]);
+
+			thinLive.nowRef.ms = SLATE_NOW + 180_000;
+			const thinCand = required(thinLive.candidates[0]);
+			thinCand.state.period = "1H";
+			await thinLive.run();
+			expect(thinLive.observed()).toEqual([]);
+			expect(thinLive.started).toEqual([]);
+
+			thinCand.volumeUsd = 10_000;
+			await thinLive.run();
+			expect(thinLive.observed()).toEqual([ids[0]]);
+			await thinLive.poll();
+			await tick();
+			expect(thinLive.started).toEqual([ids[0]]);
+			await thinLive.lane.stop();
+
+			// 2. entryPhase: "live" + pre-start volumeUsd: null is NOT prepared (UNKNOWN_REFUSES).
+			const nullVol = slateLane({
+				maxMarkets: 1,
+				live: games.slice(0, 1),
+				entryPhase: "live",
+				startedAgoMs: -120_000,
+				journal: journalOf([]),
+			});
+			required(nullVol.candidates[0]).volumeUsd = null;
+			await nullVol.prepare();
+			expect(nullVol.observed()).toEqual([]);
+			await nullVol.lane.stop();
+
+			// 3. entryPhase: "live" + pre-start volumeUsd >= $5k still prepares before kickoff.
+			const liquidPre = slateLane({
+				maxMarkets: 1,
+				live: [{ ...required(games[0]), volumeUsd: 10_000 }],
+				entryPhase: "live",
+				startedAgoMs: -120_000,
+				journal: journalOf([]),
+			});
+			await liquidPre.prepare();
+			expect(liquidPre.observed()).toEqual([ids[0]]);
+			await liquidPre.lane.stop();
+
+			// 4. Omitted entryPhase (undefined) stays on pre_start (ABSENT_IS_OLD).
+			const legacy = slateLane({
+				maxMarkets: 1,
+				live: [{ ...required(games[0]), volumeUsd: 300 }],
+				startedAgoMs: -120_000,
+				journal: journalOf([]),
+			});
+			await legacy.prepare();
+			expect(legacy.observed()).toEqual([ids[0]]);
+			await legacy.lane.stop();
+		});
+
 		it("opens no feed while the switch is Off, then enters a game in play once it is On (bug.5317)", async () => {
 			const h = slateLane({
 				maxMarkets: 1,
