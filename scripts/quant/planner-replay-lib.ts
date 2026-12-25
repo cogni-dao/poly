@@ -312,6 +312,9 @@ export function parseConfigSpec(spec: string): {
 		const i = kv.indexOf("=");
 		if (i <= 0) throw new Error(`override "${kv}" is not key=value`);
 		const k = kv.slice(0, i);
+		if (k === "__proto__" || k === "constructor" || k === "prototype") {
+			throw new Error(`override key "${k}" is forbidden`);
+		}
 		const raw = kv.slice(i + 1);
 		overrides[k] =
 			raw === "true"

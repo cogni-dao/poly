@@ -734,6 +734,10 @@ MAX_BYTES = 5 * 1024 * 1024
 MAX_SAFE_INT = (1 << 53) - 1
 MAX_SPEC_LEN = 2048
 MAX_HASH_LEN = 128
+MAX_REASON_KEYS = 64
+MAX_REASON_KEY_LEN = 64
+ROLLUP_REASON_PREFIXES = ("one_sided_book:", "crossed_book:")
+FORBIDDEN_REASON_KEYS = ("__proto__", "constructor", "prototype")
 path = sys.argv[1]
 def fin(v):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -795,7 +799,7 @@ try:
         if any(v is None for v in counts.values()):
             print("null")
             sys.exit(0)
-        out.append({
+        entry = {
             "spec": spec,
             "hash": arm_hash,
             **counts,
@@ -804,7 +808,46 @@ try:
             "markout300sMeanCents": fin(arm.get("markout300sMeanCents")),
             "feesUsdc": fin(arm.get("feesUsdc")),
             "makerRebateUsdc": fin(arm.get("makerRebateUsdc")),
-        })
+        }
+        for opt_k in ("cycles", "postOnlyRejects", "hedgeCapBound"):
+            if opt_k in arm and arm[opt_k] is not None:
+                v = nn_int(arm[opt_k])
+                if v is None:
+                    print("null")
+                    sys.exit(0)
+                entry[opt_k] = v
+        if "refusedByReason" in arm and arm["refusedByReason"] is not None:
+            raw_reasons = arm["refusedByReason"]
+            if not isinstance(raw_reasons, dict):
+                print("null")
+                sys.exit(0)
+            cleaned_reasons = {}
+            for rk, rv in raw_reasons.items():
+                if not isinstance(rk, str) or len(rk) < 1 or rk in FORBIDDEN_REASON_KEYS:
+                    print("null")
+                    sys.exit(0)
+                iv = nn_int(rv)
+                if iv is None:
+                    print("null")
+                    sys.exit(0)
+                out_key = rk
+                for prefix in ROLLUP_REASON_PREFIXES:
+                    if rk.startswith(prefix):
+                        out_key = prefix[:-1]
+                        break
+                if len(out_key) < 1 or len(out_key) > MAX_REASON_KEY_LEN or out_key in FORBIDDEN_REASON_KEYS:
+                    print("null")
+                    sys.exit(0)
+                total = cleaned_reasons.get(out_key, 0) + iv
+                if total > MAX_SAFE_INT:
+                    print("null")
+                    sys.exit(0)
+                cleaned_reasons[out_key] = total
+            if len(cleaned_reasons) > MAX_REASON_KEYS:
+                print("null")
+                sys.exit(0)
+            entry["refusedByReason"] = cleaned_reasons
+        out.append(entry)
     print(json.dumps(out))
 except Exception:
     print("null")

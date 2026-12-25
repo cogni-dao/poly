@@ -760,6 +760,79 @@ class TestRunSandboxBacktest(unittest.TestCase):
             assert sum_5m is not None
             self.assertIsNone(sum_5m["catalogArms"])
 
+            # 5b. Optional mechanism telemetry survives projection and rolls up high-cardinality one_sided_book/crossed_book tokenIds.
+            base_arm = {
+                "spec": "RN1_V2_AT_BB",
+                "hash": "b" * 64,
+                "fillsCount": 12,
+                "marketsWithFills": 4,
+                "settledMarkets": 3,
+                "totalMarkets": 4,
+                "unsettledMarkets": 1,
+                "settledNetUsdc": 1.5,
+                "markout60sMeanCents": -0.5,
+                "markout300sMeanCents": -0.2,
+                "feesUsdc": 0.0,
+                "makerRebateUsdc": 0.12,
+            }
+            tok1 = "1" * 77
+            tok2 = "2" * 77
+            tok3 = "3" * 78
+            rich_body = json.dumps({
+                "arms": [
+                    {
+                        **base_arm,
+                        "cycles": 1000,
+                        "postOnlyRejects": 5,
+                        "hedgeCapBound": 19,
+                        "refusedByReason": {
+                            "quoted": 120,
+                            "depth_collapse_pause": 7,
+                            f"one_sided_book:{tok1}": 3,
+                            f"one_sided_book:{tok2}": 4,
+                            f"crossed_book:{tok3}": 2,
+                        },
+                    },
+                    {**base_arm, "spec": "LEGACY_NO_OPTIONAL"},
+                ]
+            })
+            rc_rich, st_rich, sum_rich, _ = run_catalog(tmp, "77777777-9999-4999-8999-999999999991", write_custom_json_body=rich_body)
+            self.assertEqual(rc_rich, 0, msg=st_rich)
+            assert sum_rich is not None
+            self.assertEqual(sum_rich["catalogArms"][0]["cycles"], 1000)
+            self.assertEqual(sum_rich["catalogArms"][0]["postOnlyRejects"], 5)
+            self.assertEqual(sum_rich["catalogArms"][0]["hedgeCapBound"], 19)
+            self.assertEqual(
+                sum_rich["catalogArms"][0]["refusedByReason"],
+                {
+                    "quoted": 120,
+                    "depth_collapse_pause": 7,
+                    "one_sided_book": 7,
+                    "crossed_book": 2,
+                },
+            )
+            self.assertNotIn("cycles", sum_rich["catalogArms"][1])
+            self.assertNotIn("refusedByReason", sum_rich["catalogArms"][1])
+
+            # 5c. Fail-closed on rollup sum overflow, >64-char unknown key, >64 keys after rollup, bad/forbidden keys, and unsafe hedgeCapBound.
+            bad_telemetry_bodies = [
+                json.dumps({"arms": [{**base_arm, "refusedByReason": {f"one_sided_book:{tok1}": (1 << 53) - 1, f"one_sided_book:{tok2}": 1}}]}),
+                json.dumps({"arms": [{**base_arm, "refusedByReason": {"x" * 65: 1}}]}),
+                json.dumps({"arms": [{**base_arm, "refusedByReason": {f"r{i}": 1 for i in range(65)}}]}),
+                json.dumps({"arms": [{**base_arm, "refusedByReason": {"quoted": -1}}]}),
+                json.dumps({"arms": [{**base_arm, "refusedByReason": {"__proto__": 1}}]}),
+                json.dumps({"arms": [{**base_arm, "hedgeCapBound": 1 << 53}]}),
+            ]
+            for idx, body in enumerate(bad_telemetry_bodies):
+                rc_bad, st_bad, sum_bad, _ = run_catalog(
+                    tmp,
+                    f"77777777-aaaa-4aaa-8aaa-aaaaaaaaaaa{idx}",
+                    write_custom_json_body=body,
+                )
+                self.assertEqual(rc_bad, 0, msg=st_bad)
+                assert sum_bad is not None
+                self.assertIsNone(sum_bad["catalogArms"], msg=f"case {idx} should fail closed")
+
             # 6. Failing catalog-replay.ts still stops sidecar and marks replay_failed.
             rc_fail, st_fail, sum_fail, info_fail = run_catalog(tmp, "77777777-4444-4444-8444-444444444444", fail_replay=True)
             self.assertEqual(rc_fail, 1)

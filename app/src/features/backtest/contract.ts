@@ -23,15 +23,16 @@ import {
 } from "./evaluator";
 
 export const MAX_CANDIDATE_PATCH_BYTES = 65_536;
-export const CANDIDATE_PATCH_PREFIX = "app/src/features/algorithms/market-maker/";
+export const CANDIDATE_PATCH_PREFIX =
+	"app/src/features/algorithms/market-maker/";
 const CANDIDATE_PATCH_PATH_RE =
 	/^app\/src\/features\/algorithms\/market-maker\/[A-Za-z0-9._/-]+$/;
 const DIFF_GIT_RE = /^diff --git a\/(\S+) b\/(\S+)$/;
-const HUNK_HEADER_RE = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/;
+const HUNK_HEADER_RE =
+	/^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/;
 const MODE_LINE_RE =
 	/^(?:old mode|new mode|new file mode|deleted file mode)\s+([0-9]+)$/;
-const INDEX_LINE_RE =
-	/^index [0-9a-f]+\.\.[0-9a-f]+(?: (100644|100755))?$/;
+const INDEX_LINE_RE = /^index [0-9a-f]+\.\.[0-9a-f]+(?: (100644|100755))?$/;
 const SIMILARITY_LINE_RE = /^(?:similarity|dissimilarity) index [0-9]+%$/;
 const ALLOWED_MODES = new Set(["100644", "100755"]);
 
@@ -261,6 +262,12 @@ export const BacktestRootSummarySchema = z.object({
 	newest: z.string(),
 });
 
+const FORBIDDEN_REASON_KEYS = new Set([
+	"__proto__",
+	"constructor",
+	"prototype",
+]);
+
 export const BacktestCatalogArmSummarySchema = z.object({
 	spec: z.string(),
 	hash: z.string(),
@@ -274,6 +281,32 @@ export const BacktestCatalogArmSummarySchema = z.object({
 	markout300sMeanCents: z.number().finite().nullable(),
 	feesUsdc: z.number().finite().nullable(),
 	makerRebateUsdc: z.number().finite().nullable(),
+	cycles: z.number().int().nonnegative().optional(),
+	postOnlyRejects: z.number().int().nonnegative().optional(),
+	hedgeCapBound: z.number().int().nonnegative().optional(),
+	refusedByReason: z
+		.unknown()
+		.refine(
+			(val) =>
+				val === undefined ||
+				(typeof val === "object" &&
+					val !== null &&
+					!Array.isArray(val) &&
+					Object.keys(val).every((k) => !FORBIDDEN_REASON_KEYS.has(k))),
+			{ message: "refusedByReason contains a forbidden key" },
+		)
+		.pipe(
+			z
+				.record(
+					z.string().min(1).max(64),
+					z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+				)
+				.refine((rec) => Object.keys(rec).length <= 64, {
+					message: "refusedByReason must have at most 64 entries",
+				})
+				.optional(),
+		)
+		.optional(),
 });
 
 export type BacktestCatalogArmSummary = z.infer<
@@ -388,7 +421,9 @@ export const BacktestStatusResponseSchema = z.object({
 	message: z.string().nullable(),
 	summary: BacktestSummarySchema.nullable(),
 	manifest: BacktestManifestSchema.nullable().optional(),
-	developmentReadings: z.array(BacktestDevelopmentReadingEntrySchema).optional(),
+	developmentReadings: z
+		.array(BacktestDevelopmentReadingEntrySchema)
+		.optional(),
 	logTail: z.string().nullable(),
 	note: z.string(),
 });
@@ -553,10 +588,7 @@ export function scrubBacktestOutput(
 }
 
 /** Extract the JSON payload emitted after a fixed sentinel marker line. */
-export function extractSentinelJson(
-	output: string,
-	sentinel: string,
-): unknown {
+export function extractSentinelJson(output: string, sentinel: string): unknown {
 	const lines = output.split(/\r?\n/);
 	for (let i = lines.length - 1; i >= 0; i--) {
 		const line = lines[i]?.trim() ?? "";
@@ -896,7 +928,8 @@ export function validateCandidatePatch(
 				return {
 					ok: false,
 					error: "patch_outside_allowlist",
-					message: "rename/copy destination path outside allowlist or mismatched",
+					message:
+						"rename/copy destination path outside allowlist or mismatched",
 				};
 			}
 			touched.add(rel);

@@ -33,6 +33,7 @@ import {
 	pairingLine,
 } from "../../../../scripts/quant/planner-replay-lib";
 import {
+	RN1_V2_AT_BB_REFERENCE_CONFIG,
 	RN1_V2_REFERENCE_CONFIG,
 	resolveReplayConfig,
 } from "../../../../scripts/quant/replay-config";
@@ -42,6 +43,7 @@ import {
 	type MarketMakerPlan,
 	marketMakerGameStateKey,
 	planTwoSidedQuotes,
+	v2LegBidTicks,
 } from "../../../src/features/algorithms/market-maker/planner/plan";
 import { MARKET_MAKER_REFERENCE_CONFIG } from "../../../src/features/algorithms/market-maker/presets";
 
@@ -933,6 +935,51 @@ describe("resolveReplayConfig (task.1791071299)", () => {
 		);
 		expect(plannerSrc).toContain("config.hedgeCapBasis !== undefined");
 		expect(plannerSrc).toContain("resolveReplayConfig(spec)");
+	});
+
+	it("resolves RN1_V2_AT_BB and key=unset overrides for true at_bb quoting (task.1791071308)", () => {
+		const base = resolveReplayConfig("RN1_V2");
+		const atBb = resolveReplayConfig("RN1_V2_AT_BB");
+		expect(atBb.config).toEqual(RN1_V2_AT_BB_REFERENCE_CONFIG);
+		expect(atBb.config.pairSum).toBe(0.99);
+		expect(atBb.config.maxHedgePairSum).toBe(0.99);
+		expect(atBb.config.minHalfSpreadCents).toBeUndefined();
+
+		const viaUnset = resolveReplayConfig(
+			"RN1_V2,minHalfSpreadCents=unset,pairSum=0.99,maxHedgePairSum=0.99",
+		);
+		expect(viaUnset.config).toEqual(atBb.config);
+		expect(viaUnset.hash).toBe(atBb.hash);
+
+		const topA = { bid: 49, ask: 50 };
+		const topB = { bid: 50, ask: 51 };
+		expect(v2LegBidTicks(topA, topB, 100, atBb.config)?.bidTicks).toEqual([
+			49, 50,
+		]);
+		expect(v2LegBidTicks(topA, topB, 100, base.config)?.bidTicks).toEqual([
+			48, 49,
+		]);
+
+		expect(() => resolveReplayConfig("RN1_V2,typoKey=unset")).toThrow(
+			/cannot unset "typoKey"/,
+		);
+		expect(() => resolveReplayConfig("RN1_V2,__proto__=unset")).toThrow(
+			/forbidden/,
+		);
+		expect(() => resolveReplayConfig("RN1_V2,__proto__=1")).toThrow(
+			/forbidden/,
+		);
+		expect(() => resolveReplayConfig("RN1_V2,constructor=unset")).toThrow(
+			/forbidden/,
+		);
+		expect(() => resolveReplayConfig("RN1_V2,prototype=unset")).toThrow(
+			/forbidden/,
+		);
+		expect(() =>
+			resolveReplayConfig("RN1_V2,depthCollapsePauseMs=unset"),
+		).toThrow(/cannot unset "depthCollapsePauseMs"/);
+		expect(() => resolveReplayConfig("RN1_V2,pairSum=unset")).toThrow();
+		expect(() => resolveReplayConfig("RN1_V2,hedgeCapBasis=unset")).toThrow();
 	});
 });
 
