@@ -30,6 +30,7 @@ import {
 	MARKET_RANKER_CONFIG,
 	MARKET_RANKER_MARKET_TYPES,
 	MARKET_RANKER_MAX_MARKETS_PER_EVENT,
+	MARKET_RANKER_V1_6,
 	MARKET_RANKER_VERSION,
 	MARKET_RANKER_VERSIONS,
 	rankMarketsAtVersion,
@@ -227,6 +228,21 @@ const VERSION_PINS: Readonly<
 			"b24ac65b5b868c8d2dc8085d3a84635c6c8aaf8220acb83849ba1ceef1b2ab28",
 		],
 	},
+	// task.1791071305: v1.6 removes megaWall penalty (liquidityCapUsd=1M,
+	// megaWallPenaltyPerDecade=0), turnover vol/liq distortion (turnoverWeight=0),
+	// and 0.50 coin-flip centrality bias (oddsCentralityWeight=0).
+	"market-ranker/v1.6": {
+		config:
+			"sha256:b95a0f0bf830a18f6a691c7256147b92ea7281dc758433b5a090a3eedb689403",
+		selection: [
+			"b298453b30f9f120f18fb0cb272850192a6a6e7735b31c5354827202f83fd2b3",
+			"1d5714c9826876e5faa90939ecc0fb69c9b8a4cf548f4b5d883f898fadcbc8fe",
+			"754624a7dd12c663c5187731f7e327bd9e93f00f8e3b2f383ee267a6cf59e182",
+			"83d41d27789a1b6f96f3d6539e1b5a35d46d7a9e58fb4bf532fa644ba11167f6",
+			"e63d76e1d890cf1abce5f7d65141dccf6fdd18028c9c988ced696754168d8b63",
+			"c60358ae84177bebfffe24dd36b1e8bc592e995a1d3051a25731232dee34c4a7",
+		],
+	},
 };
 
 /**
@@ -242,6 +258,7 @@ const MARKET_TYPE_PINS: Readonly<
 	"market-ranker/v1.3": ["moneyline", "totals"],
 	"market-ranker/v1.4": ["moneyline", "spreads", "totals"],
 	"market-ranker/v1.5": ["moneyline", "spreads", "totals"],
+	"market-ranker/v1.6": ["moneyline", "spreads", "totals"],
 };
 
 /**
@@ -256,6 +273,7 @@ const MAX_MARKETS_PER_EVENT_PINS: Readonly<Record<string, number | undefined>> =
 		"market-ranker/v1.3": undefined,
 		"market-ranker/v1.4": undefined,
 		"market-ranker/v1.5": 1,
+		"market-ranker/v1.6": 1,
 	};
 
 const snapshotRequests = snapshots.flatMap(([, snapshot]) =>
@@ -593,7 +611,15 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 		});
 		const rem = (v: NonNullable<typeof v14>, sport: string) =>
 			rankMarketsAtVersion(v, {
-				markets: [baseMarket("1", `${sport}-a-b-2026-12-25`, sport, "moneyline", 25_000)],
+				markets: [
+					baseMarket(
+						"1",
+						`${sport}-a-b-2026-12-25`,
+						sport,
+						"moneyline",
+						25_000,
+					),
+				],
 				nowMs,
 				liveSlots: 1,
 				paperSlots: 0,
@@ -605,10 +631,42 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 		expect((rem(v15, "cbb") ?? 0) - (rem(v14, "cbb") ?? 0)).toBe(-15);
 
 		// maxMarketsPerEvent=1 across 3 markets on eventA + 1 on eventB (incl. Gate 5 sub-cent spread 0.485/0.515).
-		const evAMl = baseMarket("a1", "cfb-sdst-unlv-2026-12-24", "cfb", "moneyline", 40_000, 0.485, 0.515);
-		const evASp = baseMarket("a2", "cfb-sdst-unlv-2026-12-24", "cfb", "spreads", 35_000, 0.48, 0.52);
-		const evATo = baseMarket("a3", "cfb-sdst-unlv-2026-12-24", "cfb", "totals", 30_000, 0.48, 0.52);
-		const evBMl = baseMarket("b1", "nba-bos-lal-2026-12-25", "nba", "moneyline", 20_000, 0.48, 0.52);
+		const evAMl = baseMarket(
+			"a1",
+			"cfb-sdst-unlv-2026-12-24",
+			"cfb",
+			"moneyline",
+			40_000,
+			0.485,
+			0.515,
+		);
+		const evASp = baseMarket(
+			"a2",
+			"cfb-sdst-unlv-2026-12-24",
+			"cfb",
+			"spreads",
+			35_000,
+			0.48,
+			0.52,
+		);
+		const evATo = baseMarket(
+			"a3",
+			"cfb-sdst-unlv-2026-12-24",
+			"cfb",
+			"totals",
+			30_000,
+			0.48,
+			0.52,
+		);
+		const evBMl = baseMarket(
+			"b1",
+			"nba-bos-lal-2026-12-25",
+			"nba",
+			"moneyline",
+			20_000,
+			0.48,
+			0.52,
+		);
 		const capped = rankMarketsAtVersion(v15, {
 			markets: [evAMl, evASp, evATo, evBMl],
 			nowMs,
@@ -617,11 +675,7 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 			held: [],
 		});
 		expect(capped.admit).toHaveLength(2);
-		expect(
-			new Set(
-				capped.ranked.map((m) => m.eventSlug),
-			).size,
-		).toBe(2);
+		expect(new Set(capped.ranked.map((m) => m.eventSlug)).size).toBe(2);
 		expect(capped.paper).toEqual([]);
 		expect(capped.ranked.map((m) => m.rank)).toEqual([1, 2]);
 
@@ -696,6 +750,142 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 		expect(emptyOut.admit).toHaveLength(2);
 		expect(emptyOut.admit).toContain(empty1.conditionId);
 		expect(emptyOut.admit).toContain(empty2.conditionId);
+
+		expect(MARKET_RANKER_ABSENT_VERSION).toBe("market-ranker/v1.2");
+		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
+			logicalTreeHash([PLANNER_DIR, RANKER_RULES_DIR]),
+		);
+	});
+
+	it("v1.6 removes megaWall penalty and 0.50 coin-flip centrality bias while keeping v1.5 and digest unchanged (task.1791071305)", () => {
+		const v15 = resolveMarketRankerVersion("market-ranker/v1.5");
+		const v16 = resolveMarketRankerVersion(MARKET_RANKER_V1_6);
+		if (!v15 || !v16) throw new Error("v1.5 and v1.6 must resolve");
+
+		expect(v16.config.liquidityCapUsd).toBe(1_000_000);
+		expect(v16.config.megaWallPenaltyPerDecade).toBe(0);
+		expect(v16.config.oddsCentralityWeight).toBe(0);
+		expect(v16.config.turnoverWeight).toBe(0);
+		expect(v16.marketTypes).toEqual(["moneyline", "spreads", "totals"]);
+		expect(v16.maxMarketsPerEvent).toBe(1);
+		expect(v16.config.expectedGameMinutes).toEqual(
+			v15.config.expectedGameMinutes,
+		);
+		// v1.5 remains byte-identical.
+		expect(v15.config.liquidityCapUsd).toBe(75_000);
+		expect(v15.config.megaWallPenaltyPerDecade).toBe(0.75);
+		expect(v15.config.oddsCentralityWeight).toBe(1.5);
+		expect(v15.config.turnoverWeight).toBe(0.6);
+
+		const nowMs = Date.parse("2026-12-25T01:15:00Z");
+		const mk = (
+			id: string,
+			eventSlug: string,
+			sport: string,
+			marketType: string,
+			liquidityUsd: number,
+			volumeUsd: number,
+			bestBid = 0.49,
+			bestAsk = 0.51,
+		): MarketRankInput => ({
+			conditionId: `0x${id.padStart(64, "0")}`,
+			eventSlug,
+			sport,
+			marketType,
+			bestBid,
+			bestAsk,
+			liquidityUsd,
+			volumeUsd,
+			startedAtMs: nowMs - 30 * 60_000,
+			negRisk: false,
+		});
+
+		// Controlled equal volume/spread/mid: $2.01M NFL ML beats both $713k total on the
+		// same event (winning maxMarketsPerEvent=1) and $13.3k ITF tennis under v1.6.
+		// Under v1.5, megaWall penalizes the $2.01M market below the $13.3k market.
+		const nflMl = mk(
+			"1",
+			"nfl-hou-phi-2026-12-25",
+			"nfl",
+			"moneyline",
+			2_010_000,
+			500_000,
+		);
+		const nflTot = mk(
+			"2",
+			"nfl-hou-phi-2026-12-25",
+			"nfl",
+			"totals",
+			713_000,
+			500_000,
+		);
+		const itfMl = mk(
+			"3",
+			"itf-weber1-prihod1-2026-12-25",
+			"itf",
+			"moneyline",
+			13_300,
+			500_000,
+		);
+		const s15Ml = scoreMarket(nflMl, nowMs, v15.config).score;
+		const s15Itf = scoreMarket(itfMl, nowMs, v15.config).score;
+		expect(s15Ml).toBeLessThan(s15Itf);
+
+		const v16Ranked = rankMarketsAtVersion(v16, {
+			markets: [nflTot, itfMl, nflMl],
+			nowMs,
+			liveSlots: 2,
+			paperSlots: 0,
+			held: [],
+		});
+		expect(v16Ranked.ranked.map((m) => m.conditionId)).toEqual([
+			nflMl.conditionId,
+			itfMl.conditionId,
+		]);
+		expect(v16Ranked.admit).toEqual([nflMl.conditionId, itfMl.conditionId]);
+
+		// Under equal liquidity/volume/spread, v1.6 gives zero centrality bonus to mid=0.50
+		// over 0.25 or 0.75 (while v1.5 rewards 0.50 by +0.375 over 0.25/0.75).
+		const m50 = mk(
+			"4",
+			"nba-a-b-2026-12-25",
+			"nba",
+			"moneyline",
+			50_000,
+			100_000,
+			0.49,
+			0.51,
+		);
+		const m25 = mk(
+			"5",
+			"nba-c-d-2026-12-25",
+			"nba",
+			"moneyline",
+			50_000,
+			100_000,
+			0.24,
+			0.26,
+		);
+		const m75 = mk(
+			"6",
+			"nba-e-f-2026-12-25",
+			"nba",
+			"moneyline",
+			50_000,
+			100_000,
+			0.74,
+			0.76,
+		);
+		expect(scoreMarket(m50, nowMs, v16.config).score).toBe(
+			scoreMarket(m25, nowMs, v16.config).score,
+		);
+		expect(scoreMarket(m50, nowMs, v16.config).score).toBe(
+			scoreMarket(m75, nowMs, v16.config).score,
+		);
+		expect(
+			scoreMarket(m50, nowMs, v15.config).score -
+				scoreMarket(m25, nowMs, v15.config).score,
+		).toBeCloseTo(0.375, 6);
 
 		expect(MARKET_RANKER_ABSENT_VERSION).toBe("market-ranker/v1.2");
 		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(

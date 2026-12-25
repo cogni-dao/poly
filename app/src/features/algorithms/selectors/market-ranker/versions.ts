@@ -50,6 +50,8 @@ export const MARKET_RANKER_V1_3 = "market-ranker/v1.3";
 export const MARKET_RANKER_V1_4 = "market-ranker/v1.4";
 /** task.1791071301: v1.4 plus sport-calibrated expectedGameMinutes (NFL/CFB/NHL/CBB) and opt-in maxMarketsPerEvent=1 falsifier for RN1-O3. */
 export const MARKET_RANKER_V1_5 = "market-ranker/v1.5";
+/** task.1791071305: v1.5 removing megaWall penalty (liquidityCapUsd=1M, megaWallPenaltyPerDecade=0), turnover vol/liq distortion (turnoverWeight=0), and 0.50 coin-flip centrality bias (oddsCentralityWeight=0). */
+export const MARKET_RANKER_V1_6 = "market-ranker/v1.6";
 
 const MARKET_RANKER_V1_4_CONFIG: MarketRankerConfig = Object.freeze({
 	...MARKET_RANKER_CONFIG,
@@ -74,6 +76,27 @@ const MARKET_RANKER_V1_4_CONFIG: MarketRankerConfig = Object.freeze({
 	maxElapsedMinutesForAdmission: 120,
 });
 
+const MARKET_RANKER_V1_5_CONFIG: MarketRankerConfig = Object.freeze({
+	...MARKET_RANKER_V1_4_CONFIG,
+	expectedGameMinutes: Object.freeze({
+		soccer: 115,
+		nba: 150,
+		cbb: 135,
+		nhl: 160,
+		nfl: 200,
+		cfb: 210,
+		default: 150,
+	}),
+});
+
+const MARKET_RANKER_V1_6_CONFIG: MarketRankerConfig = Object.freeze({
+	...MARKET_RANKER_V1_5_CONFIG,
+	liquidityCapUsd: 1_000_000,
+	megaWallPenaltyPerDecade: 0,
+	oddsCentralityWeight: 0,
+	turnoverWeight: 0,
+});
+
 export const MARKET_RANKER_VERSIONS: Readonly<
 	Record<string, MarketRankerConfig>
 > = Object.freeze({
@@ -96,18 +119,9 @@ export const MARKET_RANKER_VERSIONS: Readonly<
 	/** task.1791071266: Pass #2/#5 pairing-rate priors, non-penalizing tight-spread curve, 120m elapsed cutoff, and moneyline/spreads/totals market types. */
 	[MARKET_RANKER_V1_4]: MARKET_RANKER_V1_4_CONFIG,
 	/** task.1791071301: v1.4 plus sport-calibrated expectedGameMinutes and maxMarketsPerEvent=1 (RN1-O3 falsifier). */
-	[MARKET_RANKER_V1_5]: Object.freeze({
-		...MARKET_RANKER_V1_4_CONFIG,
-		expectedGameMinutes: Object.freeze({
-			soccer: 115,
-			nba: 150,
-			cbb: 135,
-			nhl: 160,
-			nfl: 200,
-			cfb: 210,
-			default: 150,
-		}),
-	}),
+	[MARKET_RANKER_V1_5]: MARKET_RANKER_V1_5_CONFIG,
+	/** task.1791071305: v1.5 without megaWall, turnover vol/liq distortion, or 0.50 coin-flip centrality bias (RN1-O1/O3 falsifier). */
+	[MARKET_RANKER_V1_6]: MARKET_RANKER_V1_6_CONFIG,
 });
 
 /**
@@ -121,6 +135,7 @@ export const MARKET_RANKER_MARKET_TYPES: Readonly<
 	[MARKET_RANKER_V1_3]: Object.freeze(["moneyline", "totals"]),
 	[MARKET_RANKER_V1_4]: Object.freeze(["moneyline", "spreads", "totals"]),
 	[MARKET_RANKER_V1_5]: Object.freeze(["moneyline", "spreads", "totals"]),
+	[MARKET_RANKER_V1_6]: Object.freeze(["moneyline", "spreads", "totals"]),
 });
 
 /**
@@ -132,6 +147,7 @@ export const MARKET_RANKER_MAX_MARKETS_PER_EVENT: Readonly<
 	Record<string, number>
 > = Object.freeze({
 	[MARKET_RANKER_V1_5]: 1,
+	[MARKET_RANKER_V1_6]: 1,
 });
 
 /** The version an account without `market.version` runs. Frozen; a test pins it. */
@@ -243,7 +259,9 @@ function applyMaxMarketsPerEvent(
 	}
 
 	const ranked = keptRanked.map((entry, idx) => ({ ...entry, rank: idx + 1 }));
-	const rankOf = new Map(ranked.map((entry) => [entry.conditionId, entry.rank]));
+	const rankOf = new Map(
+		ranked.map((entry) => [entry.conditionId, entry.rank]),
+	);
 	const keep = [...heldIds]
 		.map((conditionId) => ({
 			conditionId,
@@ -258,14 +276,20 @@ function applyMaxMarketsPerEvent(
 	const liveSlots = finiteNonNegSlots(request.liveSlots);
 	const paperSlots = finiteNonNegSlots(request.paperSlots);
 	const admit = ranked
-		.filter((entry) => entry.rank <= liveSlots && !heldIds.has(entry.conditionId))
+		.filter(
+			(entry) => entry.rank <= liveSlots && !heldIds.has(entry.conditionId),
+		)
 		.map((entry) => entry.conditionId);
 	const free = Math.max(0, liveSlots - keep.length);
-	const live = [...keep.map((entry) => entry.conditionId), ...admit.slice(0, free)];
+	const live = [
+		...keep.map((entry) => entry.conditionId),
+		...admit.slice(0, free),
+	];
 	const liveSet = new Set(live);
 	const paper = ranked
 		.filter(
-			(entry) => !liveSet.has(entry.conditionId) && !heldIds.has(entry.conditionId),
+			(entry) =>
+				!liveSet.has(entry.conditionId) && !heldIds.has(entry.conditionId),
 		)
 		.slice(0, paperSlots)
 		.map((entry) => entry.conditionId);
