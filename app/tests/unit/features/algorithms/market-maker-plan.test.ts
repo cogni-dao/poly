@@ -5070,4 +5070,426 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 			joinMarketMakerInput(splitNull.facts, splitNull.runFacts),
 		).toStrictEqual(withNullTs);
 	});
+
+	it("v2 allows risk-reducing light-leg hedges under extreme_odds and inventory_cap_floor at scale=100 and scale=1000 (task.1791071300)", () => {
+		const acctWith = (
+			heavyToken: string,
+			shares: number,
+			price: number,
+			withLots = true,
+			second?: { tokenId: string; shares: number; price: number },
+		): MarketMakerInput["account"] => ({
+			holdings: [
+				{
+					tokenId: heavyToken,
+					shares,
+					costUsdc: shares * price,
+					...(withLots ? { lots: [{ shares, costUsdc: shares * price }] } : {}),
+				},
+				...(second
+					? [
+							{
+								tokenId: second.tokenId,
+								shares: second.shares,
+								costUsdc: second.shares * second.price,
+								lots: [
+									{
+										shares: second.shares,
+										costUsdc: second.shares * second.price,
+									},
+								],
+							},
+						]
+					: []),
+			],
+			foreignExposure: [],
+			observedAtMs: NOW - 500,
+		});
+		const mkBook = (
+			bidA: number,
+			askA: number,
+			bidB: number,
+			askB: number,
+			tick: number,
+			extra?: { wideA?: boolean },
+		) => [
+			token(A, "Lakers", bidA, extra?.wideA ? Math.min(0.99, askA + 0.2) : askA, tick),
+			token(B, "Celtics", bidB, askB, tick),
+		];
+		const baseCfg: MarketMakerConfig = {
+			...V2,
+			pairSum: 0.98,
+			minHalfSpreadCents: 1,
+			sizeShares: 5,
+			inventoryCapShares: 5,
+			maxHedgePairSum: 0.98,
+			hedgeCapBasis: "unmatched",
+			minFairPrice: 0.2,
+			maxFairPrice: 0.8,
+			marketCapUsd: 25,
+			maxUnhedgedCostUsd: 20,
+		};
+
+		for (const tick of [0.01, 0.001] as const) {
+			const favBookA = mkBook(0.84, 0.86, 0.14, 0.16, tick);
+			const favBookB = mkBook(0.14, 0.16, 0.84, 0.86, tick);
+			// 1. Flat inventory still refuses extreme_odds.
+			expect(
+				plan(input({ tokens: favBookA }), baseCfg),
+			).toMatchObject({
+				status: "no_action",
+				reason: "extreme_odds",
+				detail: "fair_outside_band",
+			});
+
+			// 2a. Favorable extreme_odds with heavyIdx=0 & heavyIdx=1 quotes ONLY light leg @ top.bid, cancels heavy.
+			const favHeavyA = plan(
+				input({
+					tokens: favBookA,
+					account: acctWith(A, 5, 0.78),
+					ownOrders: [order("old-a", A, 0.84)],
+				}),
+				baseCfg,
+			);
+			expect(favHeavyA).toMatchObject({
+				status: "ready",
+				reason: "inventory_cap",
+				detail: "extreme_odds_hedge_only",
+			});
+			expect(favHeavyA.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares])).toEqual([
+				[B, 0.14, 8],
+			]);
+			expect(favHeavyA.cancels).toEqual([
+				{ orderId: "old-a", tokenId: A, level: 0, reason: "inventory_cap" },
+			]);
+
+			const favHeavyB = plan(
+				input({
+					tokens: favBookB,
+					account: acctWith(B, 5, 0.78),
+					ownOrders: [order("old-b", B, 0.84)],
+				}),
+				baseCfg,
+			);
+			expect(favHeavyB).toMatchObject({
+				status: "ready",
+				reason: "inventory_cap",
+				detail: "extreme_odds_hedge_only",
+			});
+			expect(favHeavyB.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares])).toEqual([
+				[A, 0.14, 8],
+			]);
+
+			// 2b. Adverse extreme_odds caps light leg strictly at hedgeCapTicks (0.20), never chasing 0.84.
+			const advHeavyA = plan(
+				input({ tokens: favBookB, account: acctWith(A, 5, 0.78) }),
+				baseCfg,
+			);
+			expect(advHeavyA).toMatchObject({
+				status: "ready",
+				reason: "inventory_cap",
+				detail: "extreme_odds_hedge_only",
+			});
+			expect(advHeavyA.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares])).toEqual([
+				[B, 0.2, 5],
+			]);
+			expect(advHeavyA.diagnostics.hedgeCapBound).toBe(true);
+
+			// 2c. complement_b fair source under scale=1000.
+			if (tick === 0.001) {
+				const compBook = mkBook(0.84, 0.99, 0.14, 0.16, tick, { wideA: true });
+				const compOut = plan(
+					input({ tokens: compBook, account: acctWith(A, 5, 0.78) }),
+					baseCfg,
+				);
+				expect(compOut).toMatchObject({
+					status: "ready",
+					reason: "inventory_cap",
+					detail: "extreme_odds_hedge_only",
+				});
+				expect(compOut.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares])).toEqual([
+					[B, 0.14, 8],
+				]);
+			}
+
+			// 3. Fail-closed under extreme_odds: missing lots, unset maxHedgePairSum, or flatForLotCap dust.
+			expect(
+				plan(
+					input({ tokens: favBookA, account: acctWith(A, 5, 0.78, false) }),
+					baseCfg,
+				),
+			).toMatchObject({ status: "no_action", reason: "extreme_odds" });
+			expect(
+				plan(input({ tokens: favBookA, account: acctWith(A, 5, 0.78) }), {
+					...baseCfg,
+					maxHedgePairSum: undefined,
+					hedgeCapBasis: undefined,
+				}),
+			).toMatchObject({ status: "no_action", reason: "extreme_odds" });
+			expect(
+				plan(
+					input({
+						tokens: favBookA,
+						account: acctWith(A, 5, 0.78, true, {
+							tokenId: B,
+							shares: 4.99995,
+							price: 0.2,
+						}),
+					}),
+					baseCfg,
+				),
+			).toMatchObject({ status: "no_action", reason: "extreme_odds" });
+
+			// 4. hedgeCapTicks < 1 refuses pair_too_dear.
+			expect(
+				plan(
+					input({ tokens: favBookA, account: acctWith(A, 5, 0.99) }),
+					baseCfg,
+				),
+			).toMatchObject({ status: "no_action", reason: "pair_too_dear" });
+
+			// 5. v0 and v1 still refuse extreme_odds with unmatched heavy.
+			expect(
+				plan(input({ tokens: favBookA, account: acctWith(A, 5, 0.78) }), {
+					...DEFAULT_MARKET_MAKER_CONFIG,
+					engineVersion: "v0",
+					pairSum: 0.98,
+					sizeShares: 5,
+					inventoryCapShares: 5,
+					minFairPrice: 0.2,
+					maxFairPrice: 0.8,
+					marketCapUsd: 25,
+				}),
+			).toMatchObject({ status: "no_action", reason: "extreme_odds" });
+			expect(
+				plan(input({ tokens: favBookA, account: acctWith(A, 5, 0.78) }), {
+					...baseCfg,
+					engineVersion: "v1",
+					cancelP95Ms: 100,
+				}),
+			).toMatchObject({ status: "no_action", reason: "extreme_odds" });
+
+			// 6. inventory_cap_floor hedge-only exemption (in-band fair where applicable, heavyIdx=0 & 1).
+			const floorCfg: MarketMakerConfig = {
+				...baseCfg,
+				minFairPrice: 0.01,
+				maxFairPrice: 0.99,
+			};
+			// u=5, cap=5, bid=0.19 -> size=6, flipped=1 <= 5, 6*0.19=1.14 <= 5 -> ALLOWED (both legs heavy).
+			const book19A = mkBook(0.8, 0.81, 0.19, 0.2, tick);
+			const book19B = mkBook(0.19, 0.2, 0.8, 0.81, tick);
+			expect(
+				plan(input({ tokens: book19A, account: acctWith(A, 5, 0.76) }), floorCfg)
+					.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
+			).toEqual([[B, 0.19, 6]]);
+			expect(
+				plan(input({ tokens: book19B, account: acctWith(B, 5, 0.76) }), floorCfg)
+					.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
+			).toEqual([[A, 0.19, 6]]);
+
+			// u=5, cap=5, bid=0.10 -> size=10, flipped=5 <= 5, 10*0.10=1.00 <= 5 -> ALLOWED.
+			const book10 = mkBook(0.89, 0.9, 0.1, 0.11, tick);
+			expect(
+				plan(input({ tokens: book10, account: acctWith(A, 5, 0.8) }), floorCfg)
+					.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
+			).toEqual([[B, 0.1, 10]]);
+
+			// u=5, cap=5, bid=0.09 -> size=12, flipped=7 > 5 -> REFUSED.
+			const book09 = mkBook(0.9, 0.91, 0.09, 0.1, tick);
+			expect(
+				plan(input({ tokens: book09, account: acctWith(A, 5, 0.8) }), floorCfg),
+			).toMatchObject({
+				status: "no_action",
+				reason: "below_floor",
+				detail: "inventory_cap_floor",
+			});
+
+			// Sub-cent scale=1000 boundary floors: 0.200->5, 0.199->6 (ok), 0.100->10 (ok), 0.099->11 (refused).
+			if (tick === 0.001) {
+				expect(
+					plan(
+						input({
+							tokens: mkBook(0.799, 0.8, 0.2, 0.201, tick),
+							account: acctWith(A, 5, 0.75),
+						}),
+						floorCfg,
+					).quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
+				).toEqual([[B, 0.2, 5]]);
+				expect(
+					plan(
+						input({
+							tokens: mkBook(0.8, 0.801, 0.199, 0.2, tick),
+							account: acctWith(A, 5, 0.75),
+						}),
+						floorCfg,
+					).quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
+				).toEqual([[B, 0.199, 6]]);
+				expect(
+					plan(
+						input({
+							tokens: mkBook(0.9, 0.901, 0.099, 0.1, tick),
+							account: acctWith(A, 5, 0.8),
+						}),
+						floorCfg,
+					),
+				).toMatchObject({
+					status: "no_action",
+					reason: "below_floor",
+					detail: "inventory_cap_floor",
+				});
+			}
+
+			// u=2, cap=5, bid=0.19 -> size=6, flipped=4 > u=2 -> REFUSED.
+			expect(
+				plan(input({ tokens: book19A, account: acctWith(A, 2, 0.76) }), floorCfg),
+			).toMatchObject({
+				status: "no_action",
+				reason: "below_floor",
+				detail: "inventory_cap_floor",
+			});
+
+			// Flat, dust, unknown lots, unset maxHedgePairSum -> REFUSED inventory_cap_floor.
+			expect(plan(input({ tokens: book19A }), floorCfg)).toMatchObject({
+				status: "no_action",
+				reason: "below_floor",
+				detail: "inventory_cap_floor",
+			});
+			expect(
+				plan(
+					input({
+						tokens: book19A,
+						account: acctWith(A, 5, 0.76, true, {
+							tokenId: B,
+							shares: 4.99995,
+							price: 0.2,
+						}),
+					}),
+					floorCfg,
+				),
+			).toMatchObject({
+				status: "no_action",
+				reason: "below_floor",
+				detail: "inventory_cap_floor",
+			});
+			expect(
+				plan(
+					input({ tokens: book19A, account: acctWith(A, 5, 0.76, false) }),
+					floorCfg,
+				),
+			).toMatchObject({
+				status: "no_action",
+				reason: "below_floor",
+				detail: "inventory_cap_floor",
+			});
+			expect(
+				plan(input({ tokens: book19A, account: acctWith(A, 5, 0.76) }), {
+					...floorCfg,
+					maxHedgePairSum: undefined,
+					hedgeCapBasis: undefined,
+				}),
+			).toMatchObject({
+				status: "no_action",
+				reason: "below_floor",
+				detail: "inventory_cap_floor",
+			});
+
+			// CAP_DUST_SHARES boundary: u=4.999999 allowed vs u=4.9998 refused.
+			expect(
+				plan(
+					input({ tokens: book10, account: acctWith(A, 4.999999, 0.8) }),
+					floorCfg,
+				).quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
+			).toEqual([[B, 0.1, 10]]);
+			expect(
+				plan(
+					input({ tokens: book10, account: acctWith(A, 4.9998, 0.8) }),
+					floorCfg,
+				),
+			).toMatchObject({
+				status: "no_action",
+				reason: "below_floor",
+				detail: "inventory_cap_floor",
+			});
+
+			// Dollar-loss monotonicity guard (BOUNDED_LOSS_FIRST):
+			// minOrderShares=10, cap=5, u=5, pL=0.68 -> 10*0.68=6.80 > 5 -> REFUSED.
+			const book68 = [
+				token(A, "Lakers", 0.31, 0.32, tick),
+				{
+					...token(B, "Celtics", 0.68, 0.69, tick),
+					metadata: {
+						tickSize: tick,
+						minOrderShares: 10,
+						minOrderUsdc: 1,
+						acceptingOrders: true,
+						observedAtMs: NOW - 500,
+					},
+				},
+			];
+			expect(
+				plan(input({ tokens: book68, account: acctWith(A, 5, 0.3) }), floorCfg),
+			).toMatchObject({
+				status: "no_action",
+				reason: "below_floor",
+				detail: "inventory_cap_floor",
+			});
+			// u=1.5, cap=1.5, pL=0.90, size=2 -> 2*0.90=1.80 > 1.5 -> REFUSED.
+			const book90 = mkBook(0.09, 0.1, 0.9, 0.91, tick);
+			expect(
+				plan(
+					input({ tokens: book90, account: acctWith(A, 1.5, 0.08) }),
+					{ ...floorCfg, inventoryCapShares: 1.5 },
+				),
+			).toMatchObject({
+				status: "no_action",
+				reason: "below_floor",
+				detail: "inventory_cap_floor",
+			});
+
+			// 2 * marketCapUsd still refuses an exempted quote.
+			expect(
+				plan(input({ tokens: book19A, account: acctWith(A, 5, 0.76) }), {
+					...floorCfg,
+					marketCapUsd: 2,
+				}),
+			).toMatchObject({ status: "no_action", reason: "market_cap" });
+
+			// 7. staleOwnedBids SAME_RULE_NO_CHURN parity under extreme_odds (+ combined floor).
+			expect(
+				staleOwnedBids(
+					{
+						nowMs: NOW,
+						tokens: favBookA,
+						account: acctWith(A, 5, 0.78),
+						ownOrders: [order("ok-comb", B, 0.14)],
+					},
+					baseCfg,
+				),
+			).toEqual([]);
+			expect(
+				staleOwnedBids(
+					{
+						nowMs: NOW,
+						tokens: favBookB,
+						account: acctWith(A, 5, 0.78),
+						ownOrders: [order("ok-cap", B, 0.2)],
+					},
+					baseCfg,
+				),
+			).toEqual([]);
+			expect(
+				staleOwnedBids(
+					{
+						nowMs: NOW,
+						tokens: favBookB,
+						account: acctWith(A, 5, 0.78),
+						ownOrders: [order("too-high", B, 0.21)],
+					},
+					baseCfg,
+				),
+			).toEqual([
+				{ orderId: "too-high", tokenId: B, level: 0, reason: "stale_bid" },
+			]);
+		}
+	});
 });
