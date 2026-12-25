@@ -5423,16 +5423,23 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 				detail: "inventory_cap_floor",
 			});
 
-			// CAP_DUST_SHARES boundary: u=4.999999 allowed vs u=4.9998 refused.
+			// CAP_DUST_SHARES boundary (0.05 sh, bug.5344): for size=10, 10 - u <= u + 0.05 <=> u >= 4.975.
+			// u=4.999231 and u=4.98 allowed vs u=4.97 refused.
 			expect(
 				plan(
-					input({ tokens: book10, account: acctWith(A, 4.999999, 0.8) }),
+					input({ tokens: book10, account: acctWith(A, 4.999231, 0.8) }),
 					floorCfg,
 				).quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
 			).toEqual([[B, 0.1, 10]]);
 			expect(
 				plan(
-					input({ tokens: book10, account: acctWith(A, 4.9998, 0.8) }),
+					input({ tokens: book10, account: acctWith(A, 4.98, 0.8) }),
+					floorCfg,
+				).quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
+			).toEqual([[B, 0.1, 10]]);
+			expect(
+				plan(
+					input({ tokens: book10, account: acctWith(A, 4.97, 0.8) }),
 					floorCfg,
 				),
 			).toMatchObject({
@@ -5552,14 +5559,46 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 			).toEqual([
 				{ orderId: "too-high", tokenId: B, level: 0, reason: "stale_bid" },
 			]);
-			// Under cap (u=1, size=5, cap=10): ONLY extremeOddsHedgeOnly forces heavyWithheld and steps B up to 0.14.
+			// Under cap (u=4, size=5, cap=10): ONLY extremeOddsHedgeOnly forces heavyWithheld and steps B up to 0.14.
+			// u=4 satisfies share-flip (8-4=4 <= 4.05) and dollar-loss (8*0.14=1.12 <= 4.05).
 			const eoOnlyCfg: MarketMakerConfig = {
 				...baseCfg,
 				minHalfSpreadCents: 2,
 				inventoryCapShares: 10,
 			};
+			expect(
+				plan(
+					input({ tokens: favBookA, account: acctWith(A, 1, 0.78) }),
+					eoOnlyCfg,
+				),
+			).toMatchObject({
+				status: "no_action",
+				reason: "extreme_odds",
+				detail: "fair_outside_band",
+			});
+			expect(
+				plan(
+					input({ tokens: favBookB, account: acctWith(A, 2, 0.78) }),
+					eoOnlyCfg,
+				),
+			).toMatchObject({
+				status: "no_action",
+				reason: "extreme_odds",
+				detail: "fair_outside_band",
+			});
+			// Also prove extremeOddsHedgeOnly refusal runs BEFORE inventory_cap_floor when size > cap (u=1, cap=5, size=8).
+			expect(
+				plan(
+					input({ tokens: favBookA, account: acctWith(A, 1, 0.78) }),
+					baseCfg,
+				),
+			).toMatchObject({
+				status: "no_action",
+				reason: "extreme_odds",
+				detail: "fair_outside_band",
+			});
 			const eoOnlyOut = plan(
-				input({ tokens: favBookA, account: acctWith(A, 1, 0.78) }),
+				input({ tokens: favBookA, account: acctWith(A, 4, 0.78) }),
 				eoOnlyCfg,
 			);
 			expect(eoOnlyOut).toMatchObject({
@@ -5572,11 +5611,168 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 					{
 						nowMs: NOW,
 						tokens: favBookA,
-						account: acctWith(A, 1, 0.78),
+						account: acctWith(A, 4, 0.78),
 						ownOrders: [order("eo-only-ok", B, 0.14)],
 					},
 					eoOnlyCfg,
 				),
+			).toEqual([]);
+		}
+	});
+
+	it("v2 treats live CLOB fill-rounding dust (<= 0.05 sh) as flat across scale=100 & scale=1000 (bug.5344)", () => {
+		const acctPair = (
+			sharesA: number,
+			priceA: number,
+			sharesB: number,
+			priceB: number,
+		): MarketMakerInput["account"] => ({
+			holdings: [
+				{
+					tokenId: A,
+					shares: sharesA,
+					costUsdc: sharesA * priceA,
+					lots: [{ shares: sharesA, costUsdc: sharesA * priceA }],
+				},
+				{
+					tokenId: B,
+					shares: sharesB,
+					costUsdc: sharesB * priceB,
+					lots: [{ shares: sharesB, costUsdc: sharesB * priceB }],
+				},
+			],
+			foreignExposure: [],
+			observedAtMs: NOW - 500,
+		});
+		const cfg: MarketMakerConfig = {
+			...V2,
+			pairSum: 0.98,
+			minHalfSpreadCents: 1,
+			sizeShares: 5,
+			inventoryCapShares: 5,
+			maxHedgePairSum: 0.98,
+			hedgeCapBasis: "unmatched",
+			minFairPrice: 0.2,
+			maxFairPrice: 0.8,
+			marketCapUsd: 60,
+			maxUnhedgedCostUsd: 20,
+		};
+		const dustCases = [
+			["0x01f1f745", 29.999231, 30], // u = 0.000769
+			["0x015da22d", 10.02, 10.03], // u = 0.01
+			["0x01dd5a1b", 14.971831, 15], // u = 0.028169
+			["0x019c0116", 10.035913, 10], // u = 0.035913
+		] as const;
+
+		for (const tick of [0.01, 0.001] as const) {
+			const inBand = [
+				token(A, "Matsuda", 0.33, 0.35, tick),
+				token(B, "Fitriadi", 0.65, 0.67, tick),
+			];
+			const extreme = [
+				token(A, "Matsuda", 0.88, 0.9, tick),
+				token(B, "Fitriadi", 0.1, 0.12, tick),
+			];
+
+			for (const [label, shA, shB] of dustCases) {
+				// 1. In-band quotes BOTH legs with no phantom hedgeCapTicks / inventory_cap.
+				const acct = acctPair(shA, 0.33, shB, 0.65);
+				const quoted = plan(input({ tokens: inBand, account: acct }), cfg);
+				expect(quoted, `${label} tick=${tick} in-band`).toMatchObject({
+					status: "ready",
+					reason: "quoted",
+				});
+				expect(quoted.quotes.map((q) => q.tokenId)).toEqual([A, B]);
+				expect(quoted.diagnostics.hedgeCapBound).toBeUndefined();
+				expect(
+					staleOwnedBids(
+						{
+							nowMs: NOW,
+							tokens: inBand,
+							account: acct,
+							ownOrders: quoted.quotes.map((q, idx) =>
+								order(`ok-${idx}`, q.tokenId, q.limitPrice),
+							),
+						},
+						cfg,
+					),
+					`${label} tick=${tick} stale parity`,
+				).toEqual([]);
+
+				// 2. Extreme odds refuses (no phantom extreme_odds_hedge_only).
+				expect(
+					plan(input({ tokens: extreme, account: acct }), cfg),
+					`${label} tick=${tick} extreme`,
+				).toMatchObject({
+					status: "no_action",
+					reason: "extreme_odds",
+					detail: "fair_outside_band",
+				});
+
+				// 3. Dust does NOT unlock 2*marketCapUsd hedging exemption.
+				const nearCap = acctPair(shA, 0.3, shB, 0.4);
+				const capUsd = Math.round((shA * 0.3 + shB * 0.4) * 100) / 100 + 3;
+				expect(
+					plan(input({ tokens: inBand, account: nearCap }), {
+						...cfg,
+						marketCapUsd: capUsd,
+					}),
+					`${label} tick=${tick} market_cap`,
+				).toMatchObject({
+					status: "no_action",
+					reason: "market_cap",
+					detail: "planned_plus_held",
+				});
+			}
+
+			// 4. Above-dust boundary (u = 0.06): still withholds heavy leg, applies hedgeCapTicks, refuses extreme odds.
+			const aboveDust = acctPair(5.06, 0.65, 5, 0.33);
+			const guarded = plan(input({ tokens: inBand, account: aboveDust }), cfg);
+			expect(guarded, `u=0.06 tick=${tick}`).toMatchObject({
+				status: "ready",
+				reason: "inventory_cap",
+				detail: "unmatched_shares",
+			});
+			expect(guarded.quotes.map((q) => q.tokenId)).toEqual([B]);
+			expect(guarded.quotes[0]?.limitPrice).toBe(0.33);
+			expect(guarded.diagnostics.hedgeCapBound).toBe(true);
+			expect(
+				plan(input({ tokens: extreme, account: aboveDust }), cfg),
+				`u=0.06 tick=${tick} extreme`,
+			).toMatchObject({
+				status: "no_action",
+				reason: "extreme_odds",
+				detail: "fair_outside_band",
+			});
+
+			// 5. Valid extreme-odds hedge (u = 4.16 against bidB=0.14 -> size=8, flipped=3.84 <= 4.21, notional=1.12 <= 4.21) keeps SAME_RULE_NO_CHURN parity.
+			const validExtreme = [
+				token(A, "Matsuda", 0.84, 0.86, tick),
+				token(B, "Fitriadi", 0.14, 0.16, tick),
+			];
+			const validHedge = acctPair(9.16, 0.78, 5, 0.14);
+			const validPlan = plan(
+				input({ tokens: validExtreme, account: validHedge }),
+				cfg,
+			);
+			expect(validPlan, `u=4.16 tick=${tick}`).toMatchObject({
+				status: "ready",
+				reason: "inventory_cap",
+				detail: "extreme_odds_hedge_only",
+			});
+			expect(
+				staleOwnedBids(
+					{
+						nowMs: NOW,
+						tokens: validExtreme,
+						account: validHedge,
+						ownOrders: validPlan.quotes.map((q, idx) =>
+							order(`hdg-${idx}`, q.tokenId, q.limitPrice),
+						),
+					},
+					cfg,
+				),
+				`u=4.16 tick=${tick} stale parity`,
 			).toEqual([]);
 		}
 	});
