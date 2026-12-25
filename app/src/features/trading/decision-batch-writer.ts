@@ -12,9 +12,10 @@
  *   The statement is the injected `flush` (`OrderLedger.writeDecisionBatch`);
  *   this module does no DB access of its own.
  * Invariants:
- *   - FLUSH_CADENCE — a flush runs `flushMs` (100 ms) after the first waiting
+ *   - FLUSH_CADENCE — a flush runs `flushMs` (15 ms) after the first waiting
  *     row, or at once when `maxRows` (50) rows wait; it runs only when rows
- *     wait. Flushes run one at a time.
+ *     wait. Flushes run one at a time, and rows arriving while a flush is in
+ *     flight coalesce into the next wave with no extra timer.
  *   - ONE_STATEMENT_PER_ACCOUNT — a flush groups its rows by billing account
  *     and hands each group to `flush` once.
  *   - AWAIT_YOUR_FLUSH — `write` resolves when the flush holding the row
@@ -24,7 +25,7 @@
  *     it held; the other accounts' rows and later flushes are unaffected.
  *   - BOUNDED_BACKLOG — queued plus in-flight rows cannot exceed
  *     `maxPendingRows` (500); beyond that, `write` rejects with
- *     `decision_batch_backpressure` without extending the flush chain. `stop()`
+ *     `decision_batch_backpressure` without extending the flush loop. `stop()`
  *     rejects subsequent writes with `decision_batch_stopped`, clears the
  *     timer, flushes queued rows, and awaits all in-flight flushes.
  *   - ONE_PER_PROCESS — bootstrap builds it through `processSingleton`.
@@ -48,7 +49,7 @@ export interface DecisionRowWriter {
 }
 
 export interface DecisionBatchWriter extends DecisionRowWriter {
-	/** Flush what waits now; resolves when that flush (and earlier ones) ended. */
+	/** Flush what waits now (and any rows coalesced while draining); resolves when the active drain loop ends. */
 	flushNow(): Promise<void>;
 	/** Stop accepting writes, cancel any timer, flush queued rows, and await in-flight flushes. */
 	stop(): Promise<void>;
@@ -68,7 +69,7 @@ export interface DecisionBatchWriterDeps {
 }
 
 export const DECISION_BATCH_DEFAULTS = Object.freeze({
-	flushMs: 100,
+	flushMs: 15,
 	maxRows: 50,
 	maxPendingRows: 500,
 });
@@ -103,24 +104,25 @@ export function createDecisionBatchWriter(
 	const schedule = deps.setTimeout ?? globalThis.setTimeout;
 	const unschedule = deps.clearTimeout ?? globalThis.clearTimeout;
 	const log = deps.logger.child({ component: "decision-batch-writer" });
-	let queue: Waiting[] = [];
+	const queue: Waiting[] = [];
 	let inflightRows = 0;
 	let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
-	let chain: Promise<void> = Promise.resolve();
+	let draining = false;
+	let activeFlush: Promise<void> | null = null;
 	let stopped = false;
 	let stopPromise: Promise<void> | null = null;
 
 	async function runFlush(batch: readonly Waiting[]): Promise<void> {
 		let remaining = batch.length;
-		// One statement per tenant (billing account and its owner user).
-		const byAccount = new Map<string, Waiting[]>();
-		for (const entry of batch) {
-			const key = `${entry.row.tenant.billing_account_id}\u0000${entry.row.tenant.created_by_user_id}`;
-			const group = byAccount.get(key);
-			if (group) group.push(entry);
-			else byAccount.set(key, [entry]);
-		}
 		try {
+			// One statement per tenant (billing account and its owner user).
+			const byAccount = new Map<string, Waiting[]>();
+			for (const entry of batch) {
+				const key = `${entry.row.tenant.billing_account_id}\u0000${entry.row.tenant.created_by_user_id}`;
+				const group = byAccount.get(key);
+				if (group) group.push(entry);
+				else byAccount.set(key, [entry]);
+			}
 			await Promise.all(
 				[...byAccount.values()].map(async (group) => {
 					const rows = group.map((entry) => entry.row);
@@ -174,18 +176,37 @@ export function createDecisionBatchWriter(
 		}
 	}
 
+	async function drainLoop(): Promise<void> {
+		try {
+			while (queue.length > 0) {
+				const batch = queue.splice(0, maxRows);
+				inflightRows += batch.length;
+				// One flush at a time; an unexpected failure never rejects activeFlush or breaks later waves.
+				try {
+					await runFlush(batch);
+				} catch {
+					// Per-group rejections and inflightRows cleanup ran in runFlush; unexpected errors stay isolated.
+				}
+			}
+		} finally {
+			draining = false;
+			activeFlush = null;
+			if (queue.length > 0 && timer === null) {
+				void flushNow();
+			}
+		}
+	}
+
 	function flushNow(): Promise<void> {
 		if (timer !== null) {
 			unschedule(timer);
 			timer = null;
 		}
-		const batch = queue;
-		queue = [];
-		if (batch.length === 0) return chain;
-		inflightRows += batch.length;
-		// One flush at a time; a flush never breaks the chain for later ones.
-		chain = chain.then(() => runFlush(batch)).catch(() => {});
-		return chain;
+		if (activeFlush !== null) return activeFlush;
+		if (draining || queue.length === 0) return Promise.resolve();
+		draining = true;
+		activeFlush = drainLoop();
+		return activeFlush;
 	}
 
 	return {
@@ -198,6 +219,10 @@ export function createDecisionBatchWriter(
 			}
 			return new Promise<void>((resolve, reject) => {
 				queue.push({ row, resolve, reject });
+				if (draining) {
+					// Coalesce into the next iteration of the active drain loop.
+					return;
+				}
 				if (queue.length >= maxRows) {
 					void flushNow();
 					return;
