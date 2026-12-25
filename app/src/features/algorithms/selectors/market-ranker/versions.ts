@@ -54,6 +54,8 @@ export const MARKET_RANKER_V1_5 = "market-ranker/v1.5";
 export const MARKET_RANKER_V1_6 = "market-ranker/v1.6";
 /** task.1791071307: v1.6 market types restricted to moneyline and totals (drops spreads). */
 export const MARKET_RANKER_V1_7 = "market-ranker/v1.7";
+/** task.1791071315: v1.7 blocking soccer via existing blockedSports config field (moneyline + totals, maxMarketsPerEvent=1). */
+export const MARKET_RANKER_V1_8 = "market-ranker/v1.8";
 
 const MARKET_RANKER_V1_4_CONFIG: MarketRankerConfig = Object.freeze({
 	...MARKET_RANKER_CONFIG,
@@ -99,6 +101,11 @@ const MARKET_RANKER_V1_6_CONFIG: MarketRankerConfig = Object.freeze({
 	turnoverWeight: 0,
 });
 
+const MARKET_RANKER_V1_8_CONFIG: MarketRankerConfig = Object.freeze({
+	...MARKET_RANKER_V1_6_CONFIG,
+	blockedSports: Object.freeze(["soccer"]),
+});
+
 export const MARKET_RANKER_VERSIONS: Readonly<
 	Record<string, MarketRankerConfig>
 > = Object.freeze({
@@ -126,6 +133,8 @@ export const MARKET_RANKER_VERSIONS: Readonly<
 	[MARKET_RANKER_V1_6]: MARKET_RANKER_V1_6_CONFIG,
 	/** task.1791071307: v1.6 without spreads (moneyline and totals only). */
 	[MARKET_RANKER_V1_7]: MARKET_RANKER_V1_6_CONFIG,
+	/** task.1791071315: v1.7 blocking soccer (moneyline + totals, maxMarketsPerEvent=1). */
+	[MARKET_RANKER_V1_8]: MARKET_RANKER_V1_8_CONFIG,
 });
 
 /**
@@ -141,6 +150,7 @@ export const MARKET_RANKER_MARKET_TYPES: Readonly<
 	[MARKET_RANKER_V1_5]: Object.freeze(["moneyline", "spreads", "totals"]),
 	[MARKET_RANKER_V1_6]: Object.freeze(["moneyline", "spreads", "totals"]),
 	[MARKET_RANKER_V1_7]: Object.freeze(["moneyline", "totals"]),
+	[MARKET_RANKER_V1_8]: Object.freeze(["moneyline", "totals"]),
 });
 
 /**
@@ -154,6 +164,7 @@ export const MARKET_RANKER_MAX_MARKETS_PER_EVENT: Readonly<
 	[MARKET_RANKER_V1_5]: 1,
 	[MARKET_RANKER_V1_6]: 1,
 	[MARKET_RANKER_V1_7]: 1,
+	[MARKET_RANKER_V1_8]: 1,
 });
 
 /** The version an account without `market.version` runs. Frozen; a test pins it. */

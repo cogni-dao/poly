@@ -47,6 +47,7 @@ export {
 	MARKET_RANKER_V1_5,
 	MARKET_RANKER_V1_6,
 	MARKET_RANKER_V1_7,
+	MARKET_RANKER_V1_8,
 	MARKET_RANKER_VERSIONS,
 	type MarketRankerVersion,
 	rankMarketsAtVersion,
