@@ -340,6 +340,10 @@ export function classifyMarketType(
 	return "other";
 }
 
+function asciiCmp(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /** Recompute summary counters deterministically from `conditions[]`. */
 export function computeDatasetSummary(
 	conditions: readonly DatasetConditionEntry[],
@@ -425,6 +429,20 @@ export const DatasetManifestBodySchema = z
 	})
 	.strict()
 	.superRefine((manifest, ctx) => {
+		const seenRootPairs = new Set<string>();
+		for (let i = 0; i < manifest.roots.length; i++) {
+			const r = manifest.roots[i] as DatasetTapeRoot;
+			const pairKey = `${r.envPrefix}${r.bootId}`;
+			if (seenRootPairs.has(pairKey)) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["roots", i],
+					message: `duplicate tape root entry: ${pairKey}`,
+				});
+			}
+			seenRootPairs.add(pairKey);
+		}
+
 		const declaredBoots = new Set(manifest.roots.map((r) => r.bootId));
 		const seenConditions = new Set<string>();
 		const eventToSplit = new Map<string, DatasetSplit>();
@@ -592,7 +610,7 @@ export function assignEventGroupedSplits(
 	timedEvents.sort((a, b) =>
 		a.earliestMs !== b.earliestMs
 			? a.earliestMs - b.earliestMs
-			: a.eventSlug.localeCompare(b.eventSlug),
+			: asciiCmp(a.eventSlug, b.eventSlug),
 	);
 
 	const splitByEvent = new Map<string, DatasetSplit>();
@@ -623,8 +641,8 @@ export function assignEventGroupedSplits(
 			if (isUntimed) {
 				tagSet.add("missing_start_time");
 			}
-			const sortedTags = [...tagSet].sort();
-			const sortedBoots = [...new Set(row.bootIds)].sort();
+			const sortedTags = [...tagSet].sort(asciiCmp);
+			const sortedBoots = [...new Set(row.bootIds)].sort(asciiCmp);
 			conditions.push({
 				conditionId: row.conditionId,
 				eventSlug,
@@ -641,7 +659,7 @@ export function assignEventGroupedSplits(
 		}
 	}
 
-	conditions.sort((a, b) => a.conditionId.localeCompare(b.conditionId));
+	conditions.sort((a, b) => asciiCmp(a.conditionId, b.conditionId));
 	return { conditions, underSplit: timedCount < 10 };
 }
 
@@ -658,8 +676,8 @@ export function buildDatasetManifest(params: {
 	const { conditions, underSplit } = assignEventGroupedSplits(params.items);
 	const sortedRoots = [...params.roots].sort((a, b) =>
 		a.envPrefix !== b.envPrefix
-			? a.envPrefix.localeCompare(b.envPrefix)
-			: a.bootId.localeCompare(b.bootId),
+			? asciiCmp(a.envPrefix, b.envPrefix)
+			: asciiCmp(a.bootId, b.bootId),
 	);
 	const body: DatasetManifestBody = {
 		schemaVersion: DATASET_MANIFEST_SCHEMA_VERSION,
@@ -831,7 +849,7 @@ export function resolveDatasetManifestPath(
 	}
 
 	const entries = readdirSync(rootReal, { withFileTypes: true }).sort((a, b) =>
-		a.name.localeCompare(b.name),
+		asciiCmp(a.name, b.name),
 	);
 	const matches: string[] = [];
 	for (const entry of entries) {
@@ -933,10 +951,10 @@ export function listDatasetManifestIds(manifestsDir: string): string[] {
 			ids.push(file.slice(0, -".json".length));
 		}
 	}
-	return ids.sort();
+	return ids.sort(asciiCmp);
 }
 
-/** Validate explicit caller `envPrefix`/`bootId` against manifest `roots[]`. */
+/** Validate explicit caller `envPrefix`/`bootId` against manifest `roots[]` pairs. */
 export function assertRootsCompatibility(
 	manifest: DatasetManifest,
 	caller: {
@@ -944,18 +962,32 @@ export function assertRootsCompatibility(
 		readonly bootId?: string;
 	},
 ): void {
-	if (caller.envPrefix !== undefined) {
+	const hasEnv = caller.envPrefix !== undefined;
+	const hasBoot = caller.bootId !== undefined && caller.bootId !== "";
+	if (hasEnv && hasBoot) {
+		const matched = manifest.roots.some(
+			(r) => r.envPrefix === caller.envPrefix && r.bootId === caller.bootId,
+		);
+		if (!matched) {
+			throw new DatasetManifestError(
+				"invalid_request",
+				`root pair '${caller.envPrefix}${caller.bootId}' conflicts with manifest roots[]`,
+			);
+		}
+		return;
+	}
+	if (hasEnv) {
 		const envSet = new Set(manifest.roots.map((r) => r.envPrefix));
-		if (!envSet.has(caller.envPrefix)) {
+		if (!envSet.has(caller.envPrefix as string)) {
 			throw new DatasetManifestError(
 				"invalid_request",
 				`envPrefix '${caller.envPrefix}' conflicts with manifest roots[]`,
 			);
 		}
 	}
-	if (caller.bootId !== undefined && caller.bootId !== "") {
+	if (hasBoot) {
 		const bootSet = new Set(manifest.roots.map((r) => r.bootId));
-		if (!bootSet.has(caller.bootId)) {
+		if (!bootSet.has(caller.bootId as string)) {
 			throw new DatasetManifestError(
 				"invalid_request",
 				`bootId '${caller.bootId}' conflicts with manifest roots[]`,

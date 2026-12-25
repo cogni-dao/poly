@@ -44,6 +44,10 @@ import {
 	loadVerifiedDatasetManifest,
 	type RawDatasetConditionInput,
 } from "@/features/backtest/dataset-manifest";
+import {
+	assertActivityEndpointOnly,
+	selectConditionsForFamily,
+} from "../../../../../scripts/quant/build-backtest-dataset";
 
 const tempDirs: string[] = [];
 
@@ -319,7 +323,7 @@ describe("confirmLockbox, safe O_NOFOLLOW lookup, and roots compatibility", () =
 		}
 	});
 
-	it("checks explicit envPrefix/bootId conflicts against manifest roots[]", () => {
+	it("checks explicit envPrefix/bootId conflicts against manifest roots[] pairs and rejects duplicate roots[]", () => {
 		const manifest = makeSyntheticManifest(makeTimedItems(10));
 		expect(() => assertRootsCompatibility(manifest, {})).not.toThrow();
 		expect(() =>
@@ -334,6 +338,73 @@ describe("confirmLockbox, safe O_NOFOLLOW lookup, and roots compatibility", () =
 		expect(() =>
 			assertRootsCompatibility(manifest, { bootId: "other-boot" }),
 		).toThrow(DatasetManifestError);
+
+		// Cross-paired (envPrefix from root 1, bootId from root 2) must be rejected.
+		const multiRoot = buildDatasetManifest({
+			datasetId: "multi-root-v1",
+			family: "custom-cohort",
+			version: 1,
+			createdAt: "2026-12-25T08:00:00Z",
+			roots: [
+				{ envPrefix: "preview/", bootId: "boot-a" },
+				{ envPrefix: "candidate-a/", bootId: "boot-b" },
+			],
+			provenance: manifest.provenance,
+			items: makeTimedItems(10),
+		});
+		expect(() =>
+			assertRootsCompatibility(multiRoot, {
+				envPrefix: "preview/",
+				bootId: "boot-b",
+			}),
+		).toThrow(DatasetManifestError);
+
+		// Duplicate (envPrefix, bootId) entries rejected structurally.
+		const dupRoots = {
+			...manifest,
+			roots: [
+				{ envPrefix: "preview/", bootId: "boot-a" },
+				{ envPrefix: "preview/", bootId: "boot-a" },
+			],
+		};
+		expect(DatasetManifestSchema.safeParse(dupRoots).success).toBe(false);
+	});
+
+	it("enforces /v2/activity-only guard and unbiased family selection in build-backtest-dataset.ts", () => {
+		expect(() =>
+			assertActivityEndpointOnly(
+				"https://data-api.polymarket.com/v2/activity?user=0x1",
+			),
+		).not.toThrow();
+		expect(() =>
+			assertActivityEndpointOnly(
+				"https://data-api.polymarket.com/v2/trades?user=0x1",
+			),
+		).toThrow();
+		const cid1 = makeCid(1);
+		const cid2 = makeCid(2);
+		const selected = selectConditionsForFamily({
+			family: "rn1-overlap",
+			meta: {
+				markets: [
+					{
+						conditionId: cid1,
+						eventSlug: "nba-a-b-2026-12-20",
+						gameStartTime: "2026-12-20T01:00:00Z",
+						winnerTokenId: "1",
+					},
+					{
+						conditionId: cid2,
+						eventSlug: "nba-c-d-2026-12-20",
+						gameStartTime: "2026-12-20T02:00:00Z",
+						winnerTokenId: null,
+					},
+				],
+			},
+			defaultBootIds: ["boot-a"],
+			rn1OverlapCids: new Set([cid1]),
+		});
+		expect(selected.map((s) => s.conditionId)).toEqual([cid1]);
 	});
 });
 
@@ -395,6 +466,10 @@ describe("BacktestStartInputSchema & BacktestManifestSchema dataset wiring", () 
 		});
 		const dBase = computeRequestDigest(baseInput, null);
 		const dDs = computeRequestDigest(dsInput, null);
+		// Golden SHA-256 computed from origin/main (pre-PR3) fields when datasetId is omitted.
+		expect(dBase).toBe(
+			"92e6a9b178b950f57573100c7bda992fbf4aea2aa0d359ff0ce0787f3eaf7556",
+		);
 		expect(dBase).not.toBe(dDs);
 
 		const m = buildBacktestManifest({

@@ -235,6 +235,7 @@ async function fetchRn1ActivityCids(params: {
 	for (let page = 0; page < params.maxPages; page++) {
 		const url = new URL(DATA_API_ACTIVITY_URL);
 		url.searchParams.set("user", params.wallet.toLowerCase());
+		url.searchParams.set("type", "TRADE");
 		url.searchParams.set("start", String(params.startSec));
 		url.searchParams.set("end", String(params.endSec));
 		url.searchParams.set("limit", String(ACTIVITY_PAGE_LIMIT));
@@ -271,7 +272,13 @@ async function fetchRn1ActivityCids(params: {
 		}
 		const nextCursor = body.pagination?.next_cursor ?? null;
 		const hasMore = body.pagination?.has_more;
-		if (!nextCursor || hasMore === false) break;
+		if (hasMore === false) break;
+		if (!nextCursor) {
+			if (hasMore === true) {
+				truncated = true;
+			}
+			break;
+		}
 		if (page + 1 >= params.maxPages) {
 			truncated = true;
 			break;

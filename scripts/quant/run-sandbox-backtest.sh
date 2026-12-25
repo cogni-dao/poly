@@ -663,14 +663,39 @@ if not isinstance(claimed, str) or claimed != computed:
 roots = data.get("roots") or []
 if not isinstance(roots, list) or not roots:
     fail("invalid_request", "manifest roots[] must be non-empty")
-if exp_env == "true" and env_prefix not in {r.get("envPrefix") for r in roots}:
-    fail("invalid_request", f"envPrefix {env_prefix} conflicts with manifest roots[]")
-if exp_boot == "true" and boot_id and boot_id not in {r.get("bootId") for r in roots}:
-    fail("invalid_request", f"bootId {boot_id} conflicts with manifest roots[]")
+norm_roots = []
+seen_roots = set()
+for r in roots:
+    if not isinstance(r, dict):
+        fail("invalid_request", "manifest roots[] entry must be an object")
+    ep, bi = r.get("envPrefix"), r.get("bootId")
+    if not isinstance(ep, str) or not re.fullmatch(r"[A-Za-z0-9._-]+/", ep) or ep == "./" or ".." in ep:
+        fail("invalid_request", "manifest root envPrefix invalid")
+    if not isinstance(bi, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", bi) or bi in (".", "..") or ".." in bi:
+        fail("invalid_request", "manifest root bootId invalid")
+    pair = (ep, bi)
+    if pair in seen_roots:
+        fail("invalid_request", f"duplicate tape root {ep}{bi} in manifest roots[]")
+    seen_roots.add(pair)
+    norm_roots.append({"envPrefix": ep, "bootId": bi})
+if exp_env == "true" and exp_boot == "true" and boot_id:
+    if (env_prefix, boot_id) not in seen_roots:
+        fail("invalid_request", f"root pair {env_prefix}{boot_id} conflicts with manifest roots[]")
+else:
+    if exp_env == "true" and env_prefix not in {ep for ep, _ in seen_roots}:
+        fail("invalid_request", f"envPrefix {env_prefix} conflicts with manifest roots[]")
+    if exp_boot == "true" and boot_id and boot_id not in {bi for _, bi in seen_roots}:
+        fail("invalid_request", f"bootId {boot_id} conflicts with manifest roots[]")
 ev_split = {}
 filtered = []
 for row in data.get("conditions") or []:
+    if not isinstance(row, dict):
+        fail("invalid_request", "manifest condition entry must be an object")
     ev, sp, cid = row.get("eventSlug"), row.get("split"), row.get("conditionId")
+    if not isinstance(ev, str) or not ev:
+        fail("invalid_request", "manifest contains invalid eventSlug")
+    if sp not in ("dev", "val", "lockbox"):
+        fail("invalid_request", "manifest contains invalid split")
     if not isinstance(cid, str) or not re.fullmatch(r"0x[0-9a-f]{64}", cid):
         fail("invalid_request", "manifest contains invalid conditionId")
     if ev in ev_split and ev_split[ev] != sp:
@@ -688,7 +713,7 @@ with open(out_cond, "w", encoding="utf-8") as fh:
     json.dump({"schemaVersion": 1, "datasetId": dataset_id, "split": split, "manifestSha256": claimed, "conditions": filtered}, fh, indent=2)
     fh.write("\n")
 os.chmod(out_cond, 0o644)
-norm_roots = sorted([{"envPrefix": r["envPrefix"], "bootId": r["bootId"]} for r in roots], key=lambda x: (x["envPrefix"], x["bootId"]))
+norm_roots.sort(key=lambda x: (x["envPrefix"], x["bootId"]))
 with open(out_roots, "w", encoding="utf-8") as fh:
     json.dump(norm_roots, fh)
 print(claimed)
@@ -700,9 +725,22 @@ print(claimed)
   echo "[backtest] dataset=${DATASET_ID} split=${DATASET_SPLIT} datasetManifestSha256=${DATASET_MANIFEST_SHA256}"
   printf '{"roots":[],"selectedBytes":0,"selectedObjects":0,"reusedObjects":0,"downloadedObjects":0,"evictedRoots":0,"cacheBytes":0}\n' > "$SYNC_JSON"
   DS_ROOT_COUNT="$(jq -r 'length' "$DATASET_ROOTS_JSON")"
+  PROTECTED_ROOT_ARGS=()
+  for ((pri=0; pri<DS_ROOT_COUNT; pri++)); do
+    pr_env="$(jq -r ".[$pri].envPrefix" "$DATASET_ROOTS_JSON")"
+    pr_boot="$(jq -r ".[$pri].bootId" "$DATASET_ROOTS_JSON")"
+    PROTECTED_ROOT_ARGS+=(--protected-root "${pr_env}${pr_boot}")
+  done
+  cum_bytes=0
+  max_tape_bytes=$(( MAX_TAPE_MB * 1024 * 1024 ))
   for ((dri=0; dri<DS_ROOT_COUNT; dri++)); do
     r_env="$(jq -r ".[$dri].envPrefix" "$DATASET_ROOTS_JSON")"
     r_boot="$(jq -r ".[$dri].bootId" "$DATASET_ROOTS_JSON")"
+    cum_mb=$(( (cum_bytes + 1048575) / 1048576 ))
+    rem_mb=$(( MAX_TAPE_MB - cum_mb ))
+    if [ "$rem_mb" -lt 1 ]; then
+      fail_with "tape_budget_exceeded" "cumulative manifest tape bytes exceeded maxTapeMb (${MAX_TAPE_MB} MiB)" 1
+    fi
     one_sync="${WORK_DIR}/sync-ds-${dri}.json"
     if ! POLY_TAPE_S3_ENDPOINT="$S3_ENDPOINT" \
          POLY_TAPE_S3_BUCKET="$S3_BUCKET" \
@@ -714,16 +752,27 @@ print(claimed)
            --since-hours 0 \
            --max-roots 1 \
            --out "$TAPE_CACHE_DIR" \
-           --max-tape-mb "$MAX_TAPE_MB" \
+           --max-tape-mb "$rem_mb" \
            --max-cache-mb "$TAPE_CACHE_MB" \
-           --min-free-mb "$MIN_FREE_MB" > "$one_sync" 2> "$SYNC_ERR"; then
+           --min-free-mb "$MIN_FREE_MB" \
+           "${PROTECTED_ROOT_ARGS[@]}" > "$one_sync" 2> "$SYNC_ERR"; then
       code="$(jq -r '.errorCode // "tape_sync_failed"' "$SYNC_ERR" 2>/dev/null || echo "tape_sync_failed")"
       msg="$(jq -r '.message // "failed to sync manifest tape root"' "$SYNC_ERR" 2>/dev/null || echo "failed to sync manifest tape root")"
       fail_with "$code" "$msg" 1
     fi
+    root_bytes="$(jq -r '.selectedBytes // 0' "$one_sync")"
+    cum_bytes=$(( cum_bytes + root_bytes ))
+    if [ "$cum_bytes" -gt "$max_tape_bytes" ]; then
+      fail_with "tape_budget_exceeded" "cumulative manifest tape bytes (${cum_bytes}) exceeded maxTapeMb (${MAX_TAPE_MB} MiB)" 1
+    fi
     jq -sc '.[0] as $acc | .[1] as $cur | {roots: ($acc.roots + ($cur.roots // [])), selectedBytes: ($acc.selectedBytes + ($cur.selectedBytes // 0)), selectedObjects: ($acc.selectedObjects + ($cur.selectedObjects // 0)), reusedObjects: ($acc.reusedObjects + ($cur.reusedObjects // 0)), downloadedObjects: ($acc.downloadedObjects + ($cur.downloadedObjects // 0)), evictedRoots: ($acc.evictedRoots + ($cur.evictedRoots // 0)), cacheBytes: ($cur.cacheBytes // $acc.cacheBytes)}' "$SYNC_JSON" "$one_sync" > "${SYNC_JSON}.tmp"
     mv "${SYNC_JSON}.tmp" "$SYNC_JSON"
   done
+  while IFS= read -r rp; do
+    if [ -z "$rp" ] || [ ! -d "$rp" ]; then
+      fail_with "tape_sync_failed" "synced manifest tape root directory missing on disk: ${rp:-empty}" 1
+    fi
+  done < <(jq -r '.roots[].path // ""' "$SYNC_JSON")
 elif ! POLY_TAPE_S3_ENDPOINT="$S3_ENDPOINT" \
      POLY_TAPE_S3_BUCKET="$S3_BUCKET" \
      POLY_TAPE_S3_READ_KEY_ID="$S3_READ_KEY_ID" \
