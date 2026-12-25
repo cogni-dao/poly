@@ -183,7 +183,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             root = tmp / "backtest"
             cache = tmp / "cache"
             cur_run = root / "runs" / run_id
-            cur_run.mkdir(parents=True)
+            cur_run.mkdir(parents=True, exist_ok=True)
             req_file = cur_run / "request.json"
             req_file.write_text(json.dumps({"runId": run_id, "skipParity": True}))
             (cur_run / "candidate.patch").write_text(patch_text)
@@ -319,7 +319,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             lock.mkdir(parents=True)
             (lock / "runId").write_text(f"{run_id}\n")
             cur_run = root / "runs" / run_id
-            cur_run.mkdir(parents=True)
+            cur_run.mkdir(parents=True, exist_ok=True)
             req_file = cur_run / "request.json"
             req_file.write_text(json.dumps({"runId": run_id}))
             (cur_run / "status.json").write_text(json.dumps({"runId": run_id, "status": "stopped", "phase": "stopped"}))
@@ -484,7 +484,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             root = tmp / "backtest"
             cache = tmp / "cache"
             cur_run = root / "runs" / run_id
-            cur_run.mkdir(parents=True)
+            cur_run.mkdir(parents=True, exist_ok=True)
             req_file = cur_run / "request.json"
             req_file.write_text(json.dumps({"runId": run_id, "replayEngine": replay_engine, "skipParity": True}))
             if patch_text is not None:
@@ -845,6 +845,74 @@ class TestRunSandboxBacktest(unittest.TestCase):
             assert sum_21 is not None
             self.assertIsNone(sum_21["catalogArms"])
 
+            # Malformed non-list eventNets/markets/held and multi-arm partial failure must fail closed (no .gz written),
+            # while scalar catalogArms stays intact.
+            malformed_cases = [
+                json.dumps({"arms": [{
+                    "spec": "BAD_MKTS", "hash": "e" * 64, "fillsCount": 0, "marketsWithFills": 0,
+                    "settledMarkets": 0, "totalMarkets": 0, "unsettledMarkets": 0,
+                    "markets": "corrupt", "eventNets": [],
+                }]}),
+                json.dumps({"arms": [{
+                    "spec": "BAD_HELD", "hash": "e" * 64, "fillsCount": 0, "marketsWithFills": 0,
+                    "settledMarkets": 0, "totalMarkets": 0, "unsettledMarkets": 0,
+                    "eventNets": [],
+                    "markets": [{
+                        "conditionId": "0x" + "1" * 64, "eventSlug": "", "slug": "s",
+                        "settled": True, "fills": 0, "costUsdc": 0.0, "held": None,
+                    }],
+                }]}),
+                json.dumps({"arms": [
+                    {
+                        "spec": "ARM_OK", "hash": "e" * 64, "fillsCount": 0, "marketsWithFills": 0,
+                        "settledMarkets": 0, "totalMarkets": 0, "unsettledMarkets": 0,
+                        "eventNets": [], "markets": [],
+                    },
+                    {
+                        "spec": "ARM_BAD", "hash": "f" * 64, "fillsCount": 0, "marketsWithFills": 0,
+                        "settledMarkets": 0, "totalMarkets": 0, "unsettledMarkets": 0,
+                        "eventNets": {}, "markets": [],
+                    },
+                ]}),
+            ]
+            for idx, mbody in enumerate(malformed_cases):
+                m_rid = f"77777777-8888-4888-8888-8888888888a{idx}"
+                rc_m, st_m, sum_m, _ = run_catalog(tmp, m_rid, write_custom_json_body=mbody)
+                self.assertEqual(rc_m, 0, msg=st_m)
+                assert sum_m is not None
+                self.assertIsNotNone(sum_m["catalogArms"], msg=f"case {idx} keeps scalar arms")
+                m_dir = tmp / "backtest" / "runs" / m_rid
+                self.assertFalse((m_dir / "catalog-detail.json.gz").exists(), msg=f"case {idx} must not emit detail gz")
+
+            # Empty eventSlug falls back to slug cleanly.
+            empty_ev_body = json.dumps({"arms": [{
+                "spec": "EV_FB", "hash": "c" * 64, "fillsCount": 0, "marketsWithFills": 0,
+                "settledMarkets": 0, "totalMarkets": 1, "unsettledMarkets": 1,
+                "eventNets": [],
+                "markets": [{
+                    "conditionId": "0x" + "2" * 64, "eventSlug": "", "slug": "fallback-slug",
+                    "settled": False, "fills": 0, "costUsdc": 0.0, "held": [],
+                }],
+            }]})
+            ev_rid = "77777777-8888-4888-8888-8888888888b0"
+            rc_ev, st_ev, _sum_ev, _ = run_catalog(tmp, ev_rid, write_custom_json_body=empty_ev_body)
+            self.assertEqual(rc_ev, 0, msg=st_ev)
+            ev_obj = json.loads(gzip.decompress((tmp / "backtest" / "runs" / ev_rid / "catalog-detail.json.gz").read_bytes()).decode("utf-8"))
+            self.assertEqual(ev_obj["arms"][0]["markets"][0]["eventSlug"], "fallback-slug")
+
+            # Pre-existing stale .gz artifacts are removed on symlinked json-out.
+            stale_rid = "77777777-8888-4888-8888-8888888888c0"
+            stale_dir = tmp / "backtest" / "runs" / stale_rid
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            (stale_dir / "catalog-detail.json.gz").write_bytes(b"stale")
+            (stale_dir / "catalog-fills.json.gz").write_bytes(b"stale")
+            rc_st, st_st, sum_st, _ = run_catalog(tmp, stale_rid, write_symlink_json_out=True)
+            self.assertEqual(rc_st, 0, msg=st_st)
+            assert sum_st is not None
+            self.assertIsNone(sum_st["catalogArms"])
+            self.assertFalse((stale_dir / "catalog-detail.json.gz").exists())
+            self.assertFalse((stale_dir / "catalog-fills.json.gz").exists())
+
             # 5b. Optional mechanism telemetry survives projection and rolls up high-cardinality one_sided_book/crossed_book tokenIds.
             base_arm = {
                 "spec": "RN1_V2_AT_BB",
@@ -945,7 +1013,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             root = tmp / "backtest"
             cache = tmp / "cache"
             cur_run = root / "runs" / run_id
-            cur_run.mkdir(parents=True)
+            cur_run.mkdir(parents=True, exist_ok=True)
             req_file = cur_run / "request.json"
             req_file.write_text(json.dumps({"runId": run_id, "skipParity": True}))
             venv_bin = cache / "venv" / "bin"
@@ -1045,7 +1113,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             (node_cache / "node_modules" / ".bin").mkdir(parents=True)
             (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
             cur_run = root / "runs" / run_id
-            cur_run.mkdir(parents=True)
+            cur_run.mkdir(parents=True, exist_ok=True)
             req_file = cur_run / "request.json"
             req_file.write_text(json.dumps({"runId": run_id, "skipParity": True}))
 
@@ -1126,7 +1194,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             root = tmp / f"bt-{run_id}"
             cache = tmp / f"cache-{run_id}"
             cur_run = root / "runs" / run_id
-            cur_run.mkdir(parents=True)
+            cur_run.mkdir(parents=True, exist_ok=True)
             req_file = cur_run / "request.json"
             req_file.write_text(json.dumps({"runId": run_id, "replayEngine": "catalog", "skipParity": True}))
             if patch_text is not None:

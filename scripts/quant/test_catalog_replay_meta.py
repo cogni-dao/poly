@@ -466,3 +466,48 @@ def test_gamma_refresh_cold_cache_offline_default_and_fail_soft(tmp_path: Path, 
     monkeypatch.setattr(meta_mod.urllib.request, "urlopen", boom)
     meta_offline = meta_mod.extract_meta(str(root))
     assert len(meta_offline["markets"]) == 2
+
+    # Empty Gamma response must NOT overwrite an existing non-null cached market dict with None.
+    preserve_cache = tmp_path / "preserve-gamma.json"
+    preserve_cache.write_text(
+        json.dumps(
+            {
+                COND_1: {
+                    "fetchedAtMs": 1,
+                    "market": {
+                        "conditionId": COND_1,
+                        "closed": False,
+                        "outcomePrices": json.dumps(["0.5", "0.5"]),
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    empty_calls: list[str] = []
+
+    class _EmptyResp:
+        def read(self, _n: int = -1) -> bytes:
+            data = getattr(self, "_done", False)
+            self._done = True
+            return b"" if data else b"[]"
+
+        def __enter__(self) -> _EmptyResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def empty_urlopen(req, timeout=None):  # type: ignore[no-untyped-def]
+        empty_calls.append(req.full_url)
+        return _EmptyResp()
+
+    monkeypatch.setattr(meta_mod.urllib.request, "urlopen", empty_urlopen)
+    meta_mod.refresh_gamma_cache(preserve_cache, [COND_1], timeout_s=5.0)
+    # Queries closed=true first, then falls back to open query {}.
+    assert len(empty_calls) == 2
+    assert "closed=true" in empty_calls[0]
+    assert "closed=true" not in empty_calls[1]
+    preserved = json.loads(preserve_cache.read_text(encoding="utf-8"))
+    assert preserved[COND_1]["market"] is not None
+    assert preserved[COND_1]["market"]["conditionId"] == COND_1

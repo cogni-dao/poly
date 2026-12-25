@@ -938,7 +938,7 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
   if [ "$SKIP_GAMMA_REFRESH" != "1" ]; then
     mkdir -p "$CACHE_DIR"
     meta_cmd+=(--gamma-cache "$GAMMA_CACHE" --refresh-gamma)
-  elif [ -f "$GAMMA_CACHE" ]; then
+  elif [ -f "$GAMMA_CACHE" ] && [ ! -L "$GAMMA_CACHE" ]; then
     meta_cmd+=(--gamma-cache "$GAMMA_CACHE")
   fi
   if [ -n "$CONDITIONS_FILE" ]; then
@@ -1506,11 +1506,15 @@ try:
 
         if detail_ok and ("markets" in arm or "eventNets" in arm):
             saw_detail = True
-            raw_events = arm.get("eventNets") if isinstance(arm.get("eventNets"), list) else []
-            raw_markets = arm.get("markets") if isinstance(arm.get("markets"), list) else []
-            if len(raw_events) > MAX_EVENTS_PER_ARM or len(raw_markets) > MAX_MARKETS_PER_ARM:
+            raw_events_val = arm.get("eventNets") if "eventNets" in arm else []
+            raw_markets_val = arm.get("markets") if "markets" in arm else []
+            if not isinstance(raw_events_val, list) or not isinstance(raw_markets_val, list):
+                detail_ok = False
+            elif len(raw_events_val) > MAX_EVENTS_PER_ARM or len(raw_markets_val) > MAX_MARKETS_PER_ARM:
                 detail_ok = False
             else:
+                raw_events = raw_events_val
+                raw_markets = raw_markets_val
                 clean_events = []
                 for ev in raw_events:
                     if not isinstance(ev, dict):
@@ -1538,8 +1542,8 @@ try:
                         fl = nn_int(m.get("fills"))
                         cost = fin(m.get("costUsdc"))
                         settled = m.get("settled")
-                        held_raw = m.get("held") if isinstance(m.get("held"), list) else []
-                        if fl is None or cost is None or not isinstance(settled, bool) or len(held_raw) > 2:
+                        held_raw = m.get("held") if "held" in m else []
+                        if fl is None or cost is None or not isinstance(settled, bool) or not isinstance(held_raw, list) or len(held_raw) > 2:
                             detail_ok = False
                             break
                         held_clean = []
@@ -1560,7 +1564,7 @@ try:
                             })
                         if not detail_ok:
                             break
-                        ev_slug = bstr(m.get("eventSlug"), bstr(m.get("slug")))
+                        ev_slug = bstr(m.get("eventSlug")) or bstr(m.get("slug"))
                         fees = fin(m.get("feesUsdc"))
                         rebate = fin(m.get("makerRebateUsdc"))
                         clean_markets.append({
