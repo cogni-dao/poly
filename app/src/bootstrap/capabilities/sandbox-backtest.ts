@@ -507,8 +507,16 @@ export type BacktestStopResult =
 			readonly message: string;
 	  };
 
+export interface BacktestStartCallerMeta {
+	readonly hasExplicitEnvPrefix?: boolean;
+	readonly hasExplicitBootId?: boolean;
+}
+
 export interface SandboxBacktestCapability {
-	startRun(input: BacktestStartInput): Promise<BacktestStartResult>;
+	startRun(
+		input: BacktestStartInput,
+		callerMeta?: BacktestStartCallerMeta,
+	): Promise<BacktestStartResult>;
 	getRunStatus(runId: string): Promise<BacktestStatusResult>;
 	listRuns(limit?: number): Promise<BacktestListResult>;
 	stopRun(runId: string): Promise<BacktestStopResult>;
@@ -710,7 +718,11 @@ export function createSandboxBacktestCapability(
 						? err.name
 						: "persist_error";
 			logger.warn(
-				{ event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED, runId, error_code: code },
+				{
+					event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
+					runId,
+					error_code: code,
+				},
 				EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
 			);
 			return;
@@ -727,7 +739,11 @@ export function createSandboxBacktestCapability(
 						? err.name
 						: "persist_error";
 			logger.warn(
-				{ event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED, runId, error_code: code },
+				{
+					event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
+					runId,
+					error_code: code,
+				},
 				EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
 			);
 		});
@@ -737,7 +753,10 @@ export function createSandboxBacktestCapability(
 	let launchInFlight = false;
 
 	return {
-		async startRun(input: BacktestStartInput): Promise<BacktestStartResult> {
+		async startRun(
+			input: BacktestStartInput,
+			callerMeta?: BacktestStartCallerMeta,
+		): Promise<BacktestStartResult> {
 			if (launchInFlight) {
 				return {
 					ok: false,
@@ -784,6 +803,14 @@ export function createSandboxBacktestCapability(
 					runId,
 					...requestFields,
 					replayEngine: input.replayEngine,
+					...(input.datasetId !== undefined
+						? {
+								split: input.split ?? "dev",
+								confirmLockbox: input.confirmLockbox === true,
+								hasExplicitEnvPrefix: callerMeta?.hasExplicitEnvPrefix === true,
+								hasExplicitBootId: callerMeta?.hasExplicitBootId === true,
+							}
+						: {}),
 					patchSha256,
 					patchedFiles,
 					requestDigest,
@@ -843,7 +870,8 @@ export function createSandboxBacktestCapability(
 						status: 409,
 						error: "idempotency_conflict",
 						existingRunId: frame.existingRunId,
-						message: "idempotencyKey already used with different request inputs",
+						message:
+							"idempotencyKey already used with different request inputs",
 					};
 				}
 				if (frame.outcome === "deduplicated") {
@@ -1069,9 +1097,7 @@ export function createSandboxBacktestCapability(
 					message: message ? scrubBacktestOutput(message, 512) : null,
 					summary,
 					manifest,
-					...(developmentReadings !== undefined
-						? { developmentReadings }
-						: {}),
+					...(developmentReadings !== undefined ? { developmentReadings } : {}),
 					logTail: parsed.data.logTail
 						? scrubBacktestOutput(parsed.data.logTail)
 						: null,

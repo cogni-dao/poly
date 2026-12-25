@@ -466,6 +466,35 @@ def _dedupe_root_items(items: Iterable[Mapping[str, Any]], root: str) -> list[tu
     return list(deduped.values())
 
 
+def normalize_protected_root(raw: str, out_dir: Path) -> str:
+    """Normalize `--protected-root` (`<env>/<bootId>` or path inside `out_dir`) to `<env>/<bootId>`."""
+    text = raw.strip().rstrip("/")
+    if not text:
+        raise TapeSyncError("invalid_request", "protected root must be non-empty")
+    if os.path.isabs(text):
+        try:
+            rel = Path(text).resolve().relative_to(out_dir.resolve()).as_posix()
+        except ValueError as exc:
+            raise TapeSyncError(
+                "invalid_request",
+                "protected root path must reside inside out_dir",
+            ) from exc
+        text = rel
+    parts = text.split("/")
+    if (
+        len(parts) != 2
+        or not PART_RE.fullmatch(parts[0])
+        or not PART_RE.fullmatch(parts[1])
+        or ".." in parts
+        or "." in parts
+    ):
+        raise TapeSyncError(
+            "invalid_request",
+            f"protected root must look like <env>/<bootId>: {raw}",
+        )
+    return f"{parts[0]}/{parts[1]}"
+
+
 def sync_selected_roots(
     client: Any,
     bucket: str,
@@ -476,6 +505,7 @@ def sync_selected_roots(
     max_cache_mb: int = 4096,
     min_free_mb: int = 1024,
     max_workers: int = DEFAULT_MAX_WORKERS,
+    protected_roots: Iterable[str] = (),
     free_mb_fn: Callable[[Path], int] = _default_free_mb,
     now_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -495,6 +525,8 @@ def sync_selected_roots(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     protected = {str(r["root"]) for r in selection["selectedRoots"]}
+    for extra in protected_roots:
+        protected.add(normalize_protected_root(extra, out_dir))
     # Pre-evict stale cache entries if already over budget before downloading new objects.
     evict_stats = evict_lru_tape_cache(out_dir, max_cache_mb=max_cache_mb, protected_roots=protected)
     evicted_roots = evict_stats["evictedRoots"]
@@ -691,6 +723,12 @@ def run_cli(
             p.add_argument("--out", required=True)
             p.add_argument("--max-cache-mb", type=int, default=4096)
             p.add_argument("--min-free-mb", type=int, default=1024)
+            p.add_argument(
+                "--protected-root",
+                action="append",
+                default=[],
+                help="Repeatable <env>/<bootId> (or path inside --out) protected from LRU/emergency eviction.",
+            )
 
     args = ap.parse_args(argv)
     try:
@@ -718,6 +756,7 @@ def run_cli(
                 max_tape_mb=args.max_tape_mb,
                 max_cache_mb=args.max_cache_mb,
                 min_free_mb=args.min_free_mb,
+                protected_roots=args.protected_root,
                 free_mb_fn=free_mb_fn,
             )
         print(json.dumps(out))

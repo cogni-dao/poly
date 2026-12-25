@@ -74,6 +74,13 @@ HEAP_MB=""
 WAVE_MB=""
 CYCLE_MS="5000"
 REPLAY_ENGINE="legacy"
+DATASET_ID=""
+DATASET_SPLIT=""
+CONFIRM_LOCKBOX="false"
+HAS_EXPLICIT_ENV_PREFIX="false"
+HAS_EXPLICIT_BOOT_ID="false"
+CONDITIONS_FILE=""
+DATASET_MANIFEST_SHA256=""
 SKIP_PARITY=""
 FORCE_PARITY=""
 CATALOG_SIDECAR_PIDS=()
@@ -365,6 +372,11 @@ HEAP_MB="$(jq -r '.heapMb // 2048' "$REQUEST_FILE")"
 WAVE_MB="$(jq -r '.waveMb // 768' "$REQUEST_FILE")"
 CYCLE_MS="$(jq -r '.cycleMs // 5000' "$REQUEST_FILE")"
 REPLAY_ENGINE="$(jq -r '.replayEngine // "legacy"' "$REQUEST_FILE")"
+DATASET_ID="$(jq -r '.datasetId // ""' "$REQUEST_FILE")"
+DATASET_SPLIT="$(jq -r '.split // ""' "$REQUEST_FILE")"
+CONFIRM_LOCKBOX="$(jq -r '.confirmLockbox // false' "$REQUEST_FILE")"
+HAS_EXPLICIT_ENV_PREFIX="$(jq -r '.hasExplicitEnvPrefix // false' "$REQUEST_FILE")"
+HAS_EXPLICIT_BOOT_ID="$(jq -r '.hasExplicitBootId // false' "$REQUEST_FILE")"
 SKIP_PARITY="$(jq -r '.skipParity // false' "$REQUEST_FILE")"
 FORCE_PARITY="$(jq -r '.forceParity // false' "$REQUEST_FILE")"
 PATCH_SHA256="$(jq -r '.patchSha256 // ""' "$REQUEST_FILE")"
@@ -387,6 +399,16 @@ PATCHED_FILES_JSON="$(jq -c '.patchedFiles // []' "$REQUEST_FILE")"
 [ "$FORCE_PARITY" = "true" ] || [ "$FORCE_PARITY" = "false" ] || fail_with "invalid_request" "forceParity must be boolean" 1
 if [ "$SKIP_PARITY" = "true" ] && [ "$FORCE_PARITY" = "true" ]; then
   fail_with "invalid_request" "skipParity and forceParity cannot both be true" 1
+fi
+if [ -n "$DATASET_ID" ]; then
+  [[ "$DATASET_ID" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || fail_with "invalid_request" "datasetId must match ^[a-z0-9][a-z0-9-]{0,63}$" 1
+  [ "$REPLAY_ENGINE" = "catalog" ] || fail_with "invalid_request" "datasetId requires replayEngine=catalog" 1
+  [ -n "$DATASET_SPLIT" ] || DATASET_SPLIT="dev"
+  [ "$DATASET_SPLIT" = "dev" ] || [ "$DATASET_SPLIT" = "val" ] || [ "$DATASET_SPLIT" = "lockbox" ] || [ "$DATASET_SPLIT" = "all" ] || fail_with "invalid_request" "split must be dev, val, lockbox, or all" 1
+  [ "$CONFIRM_LOCKBOX" = "true" ] || [ "$CONFIRM_LOCKBOX" = "false" ] || fail_with "invalid_request" "confirmLockbox must be boolean" 1
+  if { [ "$DATASET_SPLIT" = "lockbox" ] || [ "$DATASET_SPLIT" = "all" ]; } && [ "$CONFIRM_LOCKBOX" != "true" ]; then
+    fail_with "invalid_request" "confirmLockbox=true is required for split=${DATASET_SPLIT}" 1
+  fi
 fi
 
 # Fail closed before installing if any read-only tape credential is absent.
@@ -563,7 +585,195 @@ write_status "running" "syncing"
 mkdir -p "$TAPE_CACHE_DIR" "$CAPTURE_CACHE_DIR" "$PARITY_CACHE_DIR"
 SYNC_JSON="${WORK_DIR}/sync.json"
 SYNC_ERR="${WORK_DIR}/sync.err"
-if ! POLY_TAPE_S3_ENDPOINT="$S3_ENDPOINT" \
+DATASET_ROOTS_JSON="${WORK_DIR}/dataset-roots.json"
+if [ -n "$DATASET_ID" ]; then
+  CONDITIONS_FILE="${WORK_DIR}/conditions.json"
+  DATASET_ERR="${WORK_DIR}/dataset.err"
+  # Resolve strictly from pinned $REPO_DIR/datasets/manifests/ before candidate isolation.
+  if ! DATASET_MANIFEST_SHA256="$("$PY_BIN" -I -c '
+import hashlib, json, os, re, stat, sys
+manifests_dir, dataset_id, split, confirm_lockbox, env_prefix, boot_id, exp_env, exp_boot, out_cond, out_roots = sys.argv[1:]
+def fail(code, msg):
+    sys.stderr.write(json.dumps({"errorCode": code, "message": msg}) + "\n")
+    sys.exit(1)
+if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", dataset_id):
+    fail("invalid_request", "datasetId slug invalid")
+if split in ("lockbox", "all") and confirm_lockbox != "true":
+    fail("invalid_request", f"confirmLockbox=true is required for split={split}")
+if not os.path.isdir(manifests_dir):
+    fail("not_found", f"manifests directory missing for {dataset_id}")
+root_real = os.path.realpath(manifests_dir)
+matches = []
+for entry in sorted(os.scandir(root_real), key=lambda e: e.name):
+    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+        continue
+    fam_real = os.path.realpath(entry.path)
+    if not fam_real.startswith(root_real + os.sep):
+        continue
+    cand = os.path.join(fam_real, f"{dataset_id}.json")
+    if os.path.lexists(cand):
+        cand_real = os.path.realpath(cand)
+        if not cand_real.startswith(root_real + os.sep):
+            fail("invalid_request", "manifest path escaped manifests root")
+        matches.append(cand)
+if len(matches) == 0:
+    fail("not_found", f"dataset manifest {dataset_id} not found")
+if len(matches) > 1:
+    fail("invalid_request", f"datasetId {dataset_id} is ambiguous across families")
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(matches[0], flags)
+except OSError:
+    fail("invalid_request", "refusing symlink or unreadable manifest")
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
+        fail("invalid_request", "manifest is not a bounded regular file")
+    chunks, total = [], 0
+    while True:
+        b = os.read(fd, 65536)
+        if not b:
+            break
+        total += len(b)
+        if total > 16 * 1024 * 1024:
+            fail("invalid_request", "manifest exceeds 16 MiB")
+        chunks.append(b)
+finally:
+    os.close(fd)
+try:
+    data = json.loads(b"".join(chunks).decode("utf-8"))
+except Exception:
+    fail("invalid_request", "manifest is not valid JSON")
+if not isinstance(data, dict) or data.get("schemaVersion") != 1 or data.get("datasetId") != dataset_id:
+    fail("invalid_request", "manifest schema/datasetId mismatch")
+prov = data.get("provenance")
+if not isinstance(prov, dict) or prov.get("pnlFiltering") is not False:
+    fail("invalid_request", "manifest pnlFiltering must be false")
+claimed = data.get("manifestSha256")
+body = {k: v for k, v in data.items() if k != "manifestSha256"}
+def canon(v):
+    if isinstance(v, list):
+        return [canon(x) for x in v]
+    if isinstance(v, dict):
+        return {k: canon(v[k]) for k in sorted(v) if v[k] is not None or k in v}
+    return v
+computed = hashlib.sha256(json.dumps(canon(body), separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+if not isinstance(claimed, str) or claimed != computed:
+    fail("invalid_request", "manifestSha256 mismatch")
+roots = data.get("roots") or []
+if not isinstance(roots, list) or not roots:
+    fail("invalid_request", "manifest roots[] must be non-empty")
+norm_roots = []
+seen_roots = set()
+for r in roots:
+    if not isinstance(r, dict):
+        fail("invalid_request", "manifest roots[] entry must be an object")
+    ep, bi = r.get("envPrefix"), r.get("bootId")
+    if not isinstance(ep, str) or not re.fullmatch(r"[A-Za-z0-9._-]+/", ep) or ep == "./" or ".." in ep:
+        fail("invalid_request", "manifest root envPrefix invalid")
+    if not isinstance(bi, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", bi) or bi in (".", "..") or ".." in bi:
+        fail("invalid_request", "manifest root bootId invalid")
+    pair = (ep, bi)
+    if pair in seen_roots:
+        fail("invalid_request", f"duplicate tape root {ep}{bi} in manifest roots[]")
+    seen_roots.add(pair)
+    norm_roots.append({"envPrefix": ep, "bootId": bi})
+if exp_env == "true" and exp_boot == "true" and boot_id:
+    if (env_prefix, boot_id) not in seen_roots:
+        fail("invalid_request", f"root pair {env_prefix}{boot_id} conflicts with manifest roots[]")
+else:
+    if exp_env == "true" and env_prefix not in {ep for ep, _ in seen_roots}:
+        fail("invalid_request", f"envPrefix {env_prefix} conflicts with manifest roots[]")
+    if exp_boot == "true" and boot_id and boot_id not in {bi for _, bi in seen_roots}:
+        fail("invalid_request", f"bootId {boot_id} conflicts with manifest roots[]")
+ev_split = {}
+filtered = []
+for row in data.get("conditions") or []:
+    if not isinstance(row, dict):
+        fail("invalid_request", "manifest condition entry must be an object")
+    ev, sp, cid = row.get("eventSlug"), row.get("split"), row.get("conditionId")
+    if not isinstance(ev, str) or not ev:
+        fail("invalid_request", "manifest contains invalid eventSlug")
+    if sp not in ("dev", "val", "lockbox"):
+        fail("invalid_request", "manifest contains invalid split")
+    if not isinstance(cid, str) or not re.fullmatch(r"0x[0-9a-f]{64}", cid):
+        fail("invalid_request", "manifest contains invalid conditionId")
+    if ev in ev_split and ev_split[ev] != sp:
+        fail("invalid_request", "eventSlug leaks across splits")
+    ev_split[ev] = sp
+    tags = row.get("statusTags") or []
+    if (row.get("gameStartTime") is None or "missing_start_time" in tags) and sp != "dev":
+        fail("invalid_request", "missing_start_time row outside dev")
+    if split == "all" or sp == split:
+        filtered.append(cid)
+filtered = sorted(set(filtered))
+if not filtered:
+    fail("invalid_request", f"dataset {dataset_id} split {split} is empty")
+with open(out_cond, "w", encoding="utf-8") as fh:
+    json.dump({"schemaVersion": 1, "datasetId": dataset_id, "split": split, "manifestSha256": claimed, "conditions": filtered}, fh, indent=2)
+    fh.write("\n")
+os.chmod(out_cond, 0o644)
+norm_roots.sort(key=lambda x: (x["envPrefix"], x["bootId"]))
+with open(out_roots, "w", encoding="utf-8") as fh:
+    json.dump(norm_roots, fh)
+print(claimed)
+' "$REPO_DIR/datasets/manifests" "$DATASET_ID" "$DATASET_SPLIT" "$CONFIRM_LOCKBOX" "$ENV_PREFIX" "$BOOT_ID" "$HAS_EXPLICIT_ENV_PREFIX" "$HAS_EXPLICIT_BOOT_ID" "$CONDITIONS_FILE" "$DATASET_ROOTS_JSON" 2> "$DATASET_ERR")"; then
+    code="$(jq -r '.errorCode // "invalid_request"' "$DATASET_ERR" 2>/dev/null || echo "invalid_request")"
+    msg="$(jq -r '.message // "dataset manifest resolution failed"' "$DATASET_ERR" 2>/dev/null || echo "dataset manifest resolution failed")"
+    fail_with "$code" "$msg" 1
+  fi
+  echo "[backtest] dataset=${DATASET_ID} split=${DATASET_SPLIT} datasetManifestSha256=${DATASET_MANIFEST_SHA256}"
+  printf '{"roots":[],"selectedBytes":0,"selectedObjects":0,"reusedObjects":0,"downloadedObjects":0,"evictedRoots":0,"cacheBytes":0}\n' > "$SYNC_JSON"
+  DS_ROOT_COUNT="$(jq -r 'length' "$DATASET_ROOTS_JSON")"
+  PROTECTED_ROOT_ARGS=()
+  for ((pri=0; pri<DS_ROOT_COUNT; pri++)); do
+    pr_env="$(jq -r ".[$pri].envPrefix" "$DATASET_ROOTS_JSON")"
+    pr_boot="$(jq -r ".[$pri].bootId" "$DATASET_ROOTS_JSON")"
+    PROTECTED_ROOT_ARGS+=(--protected-root "${pr_env}${pr_boot}")
+  done
+  cum_bytes=0
+  max_tape_bytes=$(( MAX_TAPE_MB * 1024 * 1024 ))
+  for ((dri=0; dri<DS_ROOT_COUNT; dri++)); do
+    r_env="$(jq -r ".[$dri].envPrefix" "$DATASET_ROOTS_JSON")"
+    r_boot="$(jq -r ".[$dri].bootId" "$DATASET_ROOTS_JSON")"
+    cum_mb=$(( (cum_bytes + 1048575) / 1048576 ))
+    rem_mb=$(( MAX_TAPE_MB - cum_mb ))
+    if [ "$rem_mb" -lt 1 ]; then
+      fail_with "tape_budget_exceeded" "cumulative manifest tape bytes exceeded maxTapeMb (${MAX_TAPE_MB} MiB)" 1
+    fi
+    one_sync="${WORK_DIR}/sync-ds-${dri}.json"
+    if ! POLY_TAPE_S3_ENDPOINT="$S3_ENDPOINT" \
+         POLY_TAPE_S3_BUCKET="$S3_BUCKET" \
+         POLY_TAPE_S3_READ_KEY_ID="$S3_READ_KEY_ID" \
+         POLY_TAPE_S3_READ_SECRET="$S3_READ_SECRET" \
+         nice -n 19 "$PY_BIN" -I "$SCRIPT_DIR/sandbox_tape_sync.py" sync \
+           --env-prefix "$r_env" \
+           --boot-id "$r_boot" \
+           --since-hours 0 \
+           --max-roots 1 \
+           --out "$TAPE_CACHE_DIR" \
+           --max-tape-mb "$rem_mb" \
+           --max-cache-mb "$TAPE_CACHE_MB" \
+           --min-free-mb "$MIN_FREE_MB" \
+           "${PROTECTED_ROOT_ARGS[@]}" > "$one_sync" 2> "$SYNC_ERR"; then
+      code="$(jq -r '.errorCode // "tape_sync_failed"' "$SYNC_ERR" 2>/dev/null || echo "tape_sync_failed")"
+      msg="$(jq -r '.message // "failed to sync manifest tape root"' "$SYNC_ERR" 2>/dev/null || echo "failed to sync manifest tape root")"
+      fail_with "$code" "$msg" 1
+    fi
+    root_bytes="$(jq -r '.selectedBytes // 0' "$one_sync")"
+    cum_bytes=$(( cum_bytes + root_bytes ))
+    if [ "$cum_bytes" -gt "$max_tape_bytes" ]; then
+      fail_with "tape_budget_exceeded" "cumulative manifest tape bytes (${cum_bytes}) exceeded maxTapeMb (${MAX_TAPE_MB} MiB)" 1
+    fi
+    jq -sc '.[0] as $acc | .[1] as $cur | {roots: ($acc.roots + ($cur.roots // [])), selectedBytes: ($acc.selectedBytes + ($cur.selectedBytes // 0)), selectedObjects: ($acc.selectedObjects + ($cur.selectedObjects // 0)), reusedObjects: ($acc.reusedObjects + ($cur.reusedObjects // 0)), downloadedObjects: ($acc.downloadedObjects + ($cur.downloadedObjects // 0)), evictedRoots: ($acc.evictedRoots + ($cur.evictedRoots // 0)), cacheBytes: ($cur.cacheBytes // $acc.cacheBytes)}' "$SYNC_JSON" "$one_sync" > "${SYNC_JSON}.tmp"
+    mv "${SYNC_JSON}.tmp" "$SYNC_JSON"
+  done
+  while IFS= read -r rp; do
+    if [ -z "$rp" ] || [ ! -d "$rp" ]; then
+      fail_with "tape_sync_failed" "synced manifest tape root directory missing on disk: ${rp:-empty}" 1
+    fi
+  done < <(jq -r '.roots[].path // ""' "$SYNC_JSON")
+elif ! POLY_TAPE_S3_ENDPOINT="$S3_ENDPOINT" \
      POLY_TAPE_S3_BUCKET="$S3_BUCKET" \
      POLY_TAPE_S3_READ_KEY_ID="$S3_READ_KEY_ID" \
      POLY_TAPE_S3_READ_SECRET="$S3_READ_SECRET" \
@@ -743,17 +953,34 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
   [[ "$RSS_POLL_SECONDS" =~ ^[0-9]+$ ]] || RSS_POLL_SECONDS=5
 
   SHARD_PLAN_JSON="${WORK_DIR}/shard-plan.json"
-  if ! python3 -I - "$CATALOG_META_JSON" "$SHARD_PLAN_JSON" "$WORK_DIR" "$CATALOG_WORKERS_ENV" "$CATALOG_BASE_SIDECAR_MB" "$CATALOG_MB_PER_MARKET" "$CATALOG_TS_CLIENT_MB" "$CATALOG_RSS_PRELAUNCH_LIMIT_MB" <<'PY'
+  if ! python3 -I - "$CATALOG_META_JSON" "$SHARD_PLAN_JSON" "$WORK_DIR" "$CATALOG_WORKERS_ENV" "$CATALOG_BASE_SIDECAR_MB" "$CATALOG_MB_PER_MARKET" "$CATALOG_TS_CLIENT_MB" "$CATALOG_RSS_PRELAUNCH_LIMIT_MB" "$CONDITIONS_FILE" <<'PY'
 import json, math, os, re, sys
 from collections import defaultdict
 from pathlib import Path
 
 meta_path, out_path, work_dir, workers_env = sys.argv[1:5]
 base_mb, mb_per_mkt, ts_mb, limit_mb = (int(x) for x in sys.argv[5:9])
+conditions_file = sys.argv[9] if len(sys.argv) > 9 else ""
 cond_re = re.compile(r"^0x[0-9a-f]{64}$")
 
 meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
 markets = meta.get("markets") if isinstance(meta, dict) and isinstance(meta.get("markets"), list) else []
+if conditions_file:
+    cond_payload = json.loads(Path(conditions_file).read_text(encoding="utf-8"))
+    allowed = {
+        str(c).strip().lower()
+        for c in (cond_payload.get("conditions") or [])
+        if isinstance(c, str)
+    }
+    markets = [
+        m for m in markets
+        if isinstance(m, dict) and str(m.get("conditionId") or "").strip().lower() in allowed
+    ]
+    if not markets:
+        sys.stderr.write("no recorded markets matched dataset conditions\n")
+        sys.exit(1)
+    meta["markets"] = markets
+    Path(meta_path).write_text(json.dumps(meta) + "\n", encoding="utf-8")
 event_bytes_raw = meta.get("eventBytes") if isinstance(meta, dict) and isinstance(meta.get("eventBytes"), dict) else {}
 
 if workers_env:
@@ -867,7 +1094,10 @@ PY
     if [ "$SHARD_COUNT" -eq 1 ]; then
       SIDECAR_TMP="${WORK_DIR}/sidecar-tmp"
       shard_log="${WORK_DIR}/catalog-sidecar.log"
-      shard_cond_file=""
+      shard_cond_file="$CONDITIONS_FILE"
+      if [ -n "$shard_cond_file" ] && [ "$CANDIDATE_ACTIVE" -eq 1 ] && [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
+        chmod 0644 "$shard_cond_file"
+      fi
     else
       SIDECAR_TMP="${WORK_DIR}/sidecar-tmp-${si}"
       shard_log="${WORK_DIR}/catalog-sidecar-${si}.log"
@@ -943,6 +1173,9 @@ except Exception:
   rm -f -- "$CATALOG_JSON_OUT"
   if [ "$SHARD_COUNT" -eq 1 ]; then
     catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "${CATALOG_URLS[0]}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
+    if [ -n "$CONDITIONS_FILE" ]; then
+      catalog_cmd+=(--conditions-file "$CONDITIONS_FILE")
+    fi
   else
     URLS_CSV="$(IFS=,; echo "${CATALOG_URLS[*]}")"
     CONDS_CSV="$(IFS=,; echo "${CATALOG_COND_FILES[*]}")"

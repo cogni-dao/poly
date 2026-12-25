@@ -591,6 +591,54 @@ class TestSandboxTapeSync(unittest.TestCase):
         self.assertEqual(default_cfg["max_pool_connections"], max(16, sync.DEFAULT_MAX_WORKERS + 4))
         self.assertEqual(max_cfg["max_pool_connections"], 20)
 
+    def test_protected_root_survives_lru_and_emergency_eviction(self) -> None:
+        now = dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc)
+        objs_a = [{"Key": "preview/b1/data/a.parquet", "Size": 600 * 1024, "ETag": '"ea"', "LastModified": "2026-12-24T02:00:00Z"}]
+        objs_b = [{"Key": "preview/b2/data/b.parquet", "Size": 600 * 1024, "ETag": '"eb"', "LastModified": "2026-12-24T03:00:00Z"}]
+        objs_stale = [{"Key": "preview/stale/data/s.parquet", "Size": 600 * 1024, "ETag": '"es"', "LastModified": "2026-12-24T01:00:00Z"}]
+        sel_a = sync.select_roots(objs_a, env_prefix="preview/", boot_id="b1", since_hours=24, now=now)
+        sel_b = sync.select_roots(objs_b, env_prefix="preview/", boot_id="b2", since_hours=24, now=now)
+        sel_stale = sync.select_roots(objs_stale, env_prefix="preview/", boot_id="stale", since_hours=24, now=now)
+        payloads = {
+            "preview/b1/data/a.parquet": b"a" * (600 * 1024),
+            "preview/b2/data/b.parquet": b"b" * (600 * 1024),
+            "preview/stale/data/s.parquet": b"s" * (600 * 1024),
+        }
+        client = FakeS3Client([], payloads)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            sync.sync_selected_roots(client, "b", sel_stale, out_dir, min_free_mb=0, now_fn=lambda: 100.0)
+            sync.sync_selected_roots(client, "b", sel_a, out_dir, min_free_mb=0, now_fn=lambda: 200.0)
+            self.assertTrue((out_dir / "preview" / "b1").is_dir())
+            self.assertTrue((out_dir / "preview" / "stale").is_dir())
+
+            # Force emergency eviction (free_mb - needed_mb < min_free_mb): stale is evicted, b1 is protected!
+            calls = {"n": 0}
+            def fake_free(_p: Path) -> int:
+                calls["n"] += 1
+                return 50 if calls["n"] == 1 else 200
+
+            sync.sync_selected_roots(
+                client,
+                "b",
+                sel_b,
+                out_dir,
+                max_cache_mb=1,
+                min_free_mb=100,
+                protected_roots=("preview/b1", str(out_dir / "preview" / "b1")),
+                free_mb_fn=fake_free,
+                now_fn=lambda: 300.0,
+            )
+            self.assertFalse((out_dir / "preview" / "stale").exists())
+            self.assertTrue((out_dir / "preview" / "b1").is_dir())
+            self.assertTrue((out_dir / "preview" / "b2").is_dir())
+
+            # Invalid protected root escaping out_dir or malformed fails closed.
+            for bad in ("../escape", "onlyone", "/tmp/outside/root"):
+                with self.assertRaises(sync.TapeSyncError) as err:
+                    sync.normalize_protected_root(bad, out_dir)
+                self.assertEqual(err.exception.code, "invalid_request")
+
 
 if __name__ == "__main__":
     unittest.main()
