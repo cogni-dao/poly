@@ -45,7 +45,12 @@ import os
 import re
 import stat
 import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
 from collections import defaultdict
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -58,6 +63,29 @@ _COND_HEX_RE = re.compile(r"^0x[0-9a-f]{64}$")
 _MAX_CONDITIONS_FILE_BYTES = 8 * 1024 * 1024
 _OPT_COLUMNS = ("id", "price_increment", "maker_fee", "outcome", "description", "info", "min_quantity", "ts_init")
 _MARKER_COLUMNS = ("seq", "ts_ns", "kind", "instrument_id", "condition_id", "token_id", "detail")
+
+GAMMA_URL = "https://gamma-api.polymarket.com/markets"
+GAMMA_KEEP = (
+    "conditionId",
+    "slug",
+    "question",
+    "outcomes",
+    "clobTokenIds",
+    "gameStartTime",
+    "startDate",
+    "endDate",
+    "closed",
+    "closedTime",
+    "umaEndDate",
+    "outcomePrices",
+    "sportsMarketType",
+    "volumeNum",
+    "liquidityNum",
+    "negRisk",
+)
+# Query closed markets first (historical replay); fall back to default open query.
+_GAMMA_QUERIES = ({"closed": "true", "limit": "5"}, {})
+_MAX_GAMMA_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 def _normalize_cond_id(raw: Any, source: str) -> str:
@@ -292,13 +320,21 @@ def _read_parquet_projected(fs: Any, path: str, wanted: tuple[str, ...]) -> list
     return pq.read_table(path, columns=cols, filesystem=parquet_fs).to_pylist()
 
 
-def load_gamma_cache(cache_path: Optional[Path]) -> dict[str, dict[str, Any]]:
-    """Load optional Gamma cache JSON (supports planner-replay-tape wrapper or flat dicts)."""
+def _load_gamma_raw(cache_path: Optional[Path], *, allow_missing: bool = False) -> dict[str, Any]:
+    """Load raw Gamma cache JSON preserving wrapper metadata (`fetchedAtMs`, `market: null`, untouched keys)."""
     if cache_path is None:
         return {}
+    if not cache_path.exists():
+        if allow_missing:
+            return {}
+        raise ValueError(f"gamma cache {cache_path} does not exist")
     raw = json.loads(cache_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"gamma cache {cache_path} must be a JSON object")
+    return raw
+
+
+def _flatten_gamma_raw(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for cond, entry in raw.items():
         if not isinstance(entry, dict):
@@ -306,10 +342,256 @@ def load_gamma_cache(cache_path: Optional[Path]) -> dict[str, dict[str, Any]]:
         if "market" in entry:
             mkt = entry.get("market")
             if isinstance(mkt, dict):
-                out[cond.lower()] = mkt
+                out[str(cond).lower()] = mkt
         else:
-            out[cond.lower()] = entry
+            out[str(cond).lower()] = entry
     return out
+
+
+def load_gamma_cache(cache_path: Optional[Path]) -> dict[str, dict[str, Any]]:
+    """Load optional Gamma cache JSON (supports planner-replay-tape wrapper or flat dicts)."""
+    return _flatten_gamma_raw(_load_gamma_raw(cache_path, allow_missing=False))
+
+
+def _gamma_market_is_settled(m: Optional[dict[str, Any]]) -> bool:
+    if not isinstance(m, dict) or m.get("closed") is not True:
+        return False
+    prices_raw = _parse_list(m.get("outcomePrices"))
+    if len(prices_raw) != 2:
+        return False
+    prices = [_to_float(p) for p in prices_raw]
+    if prices[0] is None or prices[1] is None:
+        return False
+    return sorted(prices) == [0.0, 1.0]
+
+
+def _needs_gamma_refresh(entry: Any) -> bool:
+    """Skip network only when closed, binary-settled [0, 1], and sportsMarketType key is present."""
+    if not isinstance(entry, dict):
+        return True
+    mkt = entry.get("market") if "market" in entry else entry
+    if not _gamma_market_is_settled(mkt):
+        return True
+    assert isinstance(mkt, dict)
+    return "sportsMarketType" not in mkt
+
+
+def _read_bounded_json(resp: Any, max_bytes: int) -> Any:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        buf = resp.read(min(65536, max_bytes + 1 - total))
+        if not buf:
+            break
+        chunks.append(buf)
+        total += len(buf)
+        if total > max_bytes:
+            raise RuntimeError(f"Gamma response exceeded {max_bytes} bytes")
+    return json.loads(b"".join(chunks).decode("utf-8"))
+
+
+def _fetch_gamma_market(cond: str, deadline: Optional[float] = None) -> Optional[dict[str, Any]]:
+    last: Optional[Exception] = None
+    for extra in _GAMMA_QUERIES:
+        url = f"{GAMMA_URL}?{urllib.parse.urlencode({'condition_ids': cond, **extra})}"
+        rows: Any = None
+        for attempt in range(3):
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("gamma refresh deadline expired")
+                req_timeout = min(10.0, max(0.5, remaining))
+            else:
+                req_timeout = 10.0
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "catalog-replay-meta/1", "Accept": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                    rows = _read_bounded_json(resp, _MAX_GAMMA_RESPONSE_BYTES)
+                last = None
+                break
+            except Exception as exc:  # noqa: BLE001 - retried, then reported fail-soft
+                last = exc
+                if attempt < 2:
+                    sleep_s = 0.5 * (attempt + 1)
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= sleep_s:
+                            break
+                    time.sleep(sleep_s)
+        if last is not None:
+            raise RuntimeError(f"{type(last).__name__}: {last}")
+        if not isinstance(rows, list):
+            continue
+        for m in rows:
+            if not isinstance(m, dict):
+                continue
+            if str(m.get("conditionId", "")).lower() == cond.lower():
+                keep: dict[str, Any] = {k: m.get(k) for k in GAMMA_KEEP}
+                keep["events"] = [
+                    {
+                        k: e.get(k)
+                        for k in ("slug", "seriesSlug", "startTime", "endDate", "closed", "ended", "live", "period")
+                    }
+                    for e in (m.get("events") or [])
+                    if isinstance(e, dict)
+                ]
+                return keep
+    return None
+
+
+def _write_gamma_cache_atomic(cache_path: Path, raw: dict[str, Any]) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(raw, indent=1, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{cache_path.name}.", suffix=".tmp", dir=str(cache_path.parent))
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        os.replace(tmp_name, cache_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def refresh_gamma_cache(
+    cache_path: Path,
+    conds: list[str],
+    *,
+    timeout_s: float = 60.0,
+    max_workers: int = 6,
+) -> dict[str, Any]:
+    """Fail-soft bounded Gamma refresh preserving wrapper format and untouched keys."""
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("gamma-refresh-timeout-s must be a positive finite number")
+    t0 = time.monotonic()
+    deadline = t0 + timeout_s
+    raw = _load_gamma_raw(cache_path, allow_missing=True)
+    key_by_lower: dict[str, str] = {str(k).lower(): str(k) for k in raw}
+
+    todo: list[str] = []
+    seen_todo: set[str] = set()
+    for cond in conds:
+        ck = cond.lower()
+        if ck in seen_todo:
+            continue
+        seen_todo.add(ck)
+        existing_key = key_by_lower.get(ck)
+        entry = raw.get(existing_key) if existing_key is not None else None
+        if _needs_gamma_refresh(entry):
+            todo.append(ck)
+
+    refreshed = 0
+    errors = 0
+    if todo:
+        pool = ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(todo))))
+        futures = {pool.submit(_fetch_gamma_market, ck, deadline): ck for ck in todo}
+        pending = set(futures.keys())
+        dirty = False
+        try:
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    errors += len(pending)
+                    for fut in pending:
+                        fut.cancel()
+                    print(
+                        f"[catalog_meta] gamma_refresh: deadline {timeout_s:.1f}s reached with {len(pending)} pending",
+                        file=sys.stderr,
+                    )
+                    break
+                done, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+                if not done:
+                    errors += len(pending)
+                    for fut in pending:
+                        fut.cancel()
+                    print(
+                        f"[catalog_meta] gamma_refresh: deadline {timeout_s:.1f}s reached with {len(pending)} pending",
+                        file=sys.stderr,
+                    )
+                    break
+                for fut in done:
+                    ck = futures[fut]
+                    try:
+                        mkt = fut.result()
+                    except Exception as exc:  # noqa: BLE001 - fail-soft per market
+                        errors += 1
+                        print(
+                            f"[catalog_meta] gamma_refresh: failed for {ck[:12]}: {type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                        )
+                        continue
+                    existing_key = key_by_lower.get(ck)
+                    existing_entry = raw.get(existing_key) if existing_key is not None else None
+                    existing_mkt = (
+                        existing_entry.get("market")
+                        if isinstance(existing_entry, dict) and "market" in existing_entry
+                        else existing_entry
+                    )
+                    # Never overwrite an existing non-null market dict with None on an empty lookup.
+                    if mkt is None and isinstance(existing_mkt, dict):
+                        continue
+                    out_key = existing_key if existing_key is not None else ck
+                    raw[out_key] = {"fetchedAtMs": int(time.time() * 1000), "market": mkt}
+                    key_by_lower[ck] = out_key
+                    refreshed += 1
+                    dirty = True
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        if dirty:
+            try:
+                _write_gamma_cache_atomic(cache_path, raw)
+            except OSError as exc:
+                errors += 1
+                print(f"[catalog_meta] gamma_refresh: cache write failed: {exc}", file=sys.stderr)
+
+    flat = _flatten_gamma_raw(raw)
+    settled = sum(1 for c in seen_todo if _gamma_market_is_settled(flat.get(c)))
+    elapsed = time.monotonic() - t0
+    print(
+        f"[catalog_meta] gamma_refresh: total={len(seen_todo)} refreshed={refreshed} settled={settled} errors={errors} elapsed_s={elapsed:.2f}",
+        file=sys.stderr,
+    )
+    return raw
+
+
+def _infer_market_type(g: Optional[dict[str, Any]], market_slug: str, event_slug: str) -> Optional[str]:
+    raw_type = (g or {}).get("sportsMarketType")
+    if isinstance(raw_type, str):
+        norm = raw_type.strip().lower()
+        if norm:
+            return norm
+    ms = market_slug.strip().lower()
+    es = event_slug.strip().lower()
+    if ms and es and ms == es:
+        return "moneyline"
+    if "-total-" in ms or "-totals-" in ms:
+        return "totals"
+    if "-spread-" in ms or "-spreads-" in ms:
+        return "spreads"
+    return None
+
+
+def _infer_sport(g: Optional[dict[str, Any]], event_slug: str) -> Optional[str]:
+    raw_sport = (g or {}).get("sport")
+    if isinstance(raw_sport, str):
+        norm = raw_sport.strip().lower()
+        if norm:
+            return norm
+    if "-" in event_slug:
+        prefix = event_slug.split("-", 1)[0].strip().lower()
+        if prefix:
+            return prefix
+    return None
 
 
 def _winner_from_gamma(g: Optional[dict[str, Any]], token_ids: list[str]) -> Optional[str]:
@@ -350,10 +632,16 @@ def extract_meta(
     gamma_cache_path: Optional[Path] = None,
     storage_options: Optional[dict[str, Any]] = None,
     conditions_filter: Optional[frozenset[str]] = None,
+    *,
+    refresh_gamma: bool = False,
+    gamma_refresh_timeout_s: float = 60.0,
 ) -> dict[str, Any]:
     """Extract catalog replay metadata without reading deltas or trades Parquet files."""
+    if refresh_gamma and gamma_cache_path is None:
+        raise ValueError("--refresh-gamma requires --gamma-cache")
     roots = discover_roots(roots_spec, storage_options)
-    gamma = load_gamma_cache(gamma_cache_path)
+    gamma_raw = _load_gamma_raw(gamma_cache_path, allow_missing=refresh_gamma)
+    gamma = _flatten_gamma_raw(gamma_raw)
     allowed_conds = frozenset(c.lower() for c in conditions_filter) if conditions_filter is not None else None
 
     root_starts: list[int] = []
@@ -456,6 +744,17 @@ def extract_meta(
 
     start_ms = min(root_starts) // 1_000_000 if root_starts else None
     end_ms = (max(root_ends) + 999_999) // 1_000_000 if root_ends else None
+
+    if refresh_gamma and gamma_cache_path is not None:
+        target_conds = [
+            ck for ck in sorted(options_by_cond) if allowed_conds is None or ck in allowed_conds
+        ]
+        gamma_raw = refresh_gamma_cache(
+            gamma_cache_path,
+            target_conds,
+            timeout_s=gamma_refresh_timeout_s,
+        )
+        gamma = _flatten_gamma_raw(gamma_raw)
 
     markets: list[dict[str, Any]] = []
     for cond_key in sorted(options_by_cond):
@@ -578,6 +877,12 @@ def extract_meta(
         fee_bps = round(latest["maker_fee"] * 10_000) if latest["maker_fee"] is not None else None
         question_raw = (g or {}).get("question") or info.get("question") or latest.get("description") or earliest.get("description")
         question = str(question_raw) if question_raw else None
+        gamma_neg_risk = (g or {}).get("negRisk")
+        neg_risk = gamma_neg_risk if isinstance(gamma_neg_risk, bool) else bool(info.get("neg_risk", False))
+        sport = _infer_sport(g, event_slug)
+        market_type = _infer_market_type(g, market_slug, event_slug)
+        volume_usd = _to_float((g or {}).get("volumeNum"))
+        liquidity_usd = _to_float((g or {}).get("liquidityNum"))
 
         markets.append(
             {
@@ -585,6 +890,10 @@ def extract_meta(
                 "eventSlug": event_slug,
                 "marketSlug": market_slug,
                 "question": question,
+                "sport": sport,
+                "marketType": market_type,
+                "volumeUsd": volume_usd,
+                "liquidityUsd": liquidity_usd,
                 "gameStartTime": iso_ms(game_start_ms),
                 "endDateIso": iso_ms(end_date_ms),
                 "tickSize": initial_tick,
@@ -593,7 +902,7 @@ def extract_meta(
                 "winnerTokenId": winner_token_id,
                 "tokens": tokens_list,
                 "feeRateBps": fee_bps,
-                "negRisk": bool(info.get("neg_risk", False)),
+                "negRisk": neg_risk,
                 "acceptingOrders": info.get("accepting_orders") is not False,
                 "closed": closed,
                 "endedAtMs": ended_at_ms,
@@ -614,10 +923,27 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Extract metadata from NautilusTrader catalog replay roots.")
     parser.add_argument("--roots", required=True, help="Comma-separated catalog root directories or parent directories.")
     parser.add_argument("--gamma-cache", type=Path, default=None, help="Optional Gamma cache JSON file.")
+    parser.add_argument(
+        "--refresh-gamma",
+        action="store_true",
+        default=False,
+        help="Refresh missing or unsettled Gamma entries into --gamma-cache (fail-soft, network opt-in).",
+    )
+    parser.add_argument(
+        "--gamma-refresh-timeout-s",
+        type=float,
+        default=60.0,
+        help="Overall wall-clock budget in seconds for --refresh-gamma (default 60.0).",
+    )
     parser.add_argument("--conditions-file", type=Path, default=None, help="Optional conditionId filter file (JSON v1 or newline text).")
     parser.add_argument("--storage-options", default=None, help="Optional JSON object of fsspec storage options.")
     parser.add_argument("--out", type=Path, default=None, help="Write JSON output to file instead of stdout.")
     args = parser.parse_args(argv)
+
+    if args.refresh_gamma and args.gamma_cache is None:
+        raise SystemExit("--refresh-gamma requires --gamma-cache")
+    if not math.isfinite(args.gamma_refresh_timeout_s) or args.gamma_refresh_timeout_s <= 0:
+        raise SystemExit("--gamma-refresh-timeout-s must be a positive finite number")
 
     conditions_filter: Optional[frozenset[str]] = None
     if args.conditions_file is not None:
@@ -636,12 +962,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             raise SystemExit("storage-options must be a JSON object")
         storage_options = parsed
 
-    meta = extract_meta(
-        args.roots,
-        gamma_cache_path=args.gamma_cache,
-        storage_options=storage_options,
-        conditions_filter=conditions_filter,
-    )
+    try:
+        meta = extract_meta(
+            args.roots,
+            gamma_cache_path=args.gamma_cache,
+            storage_options=storage_options,
+            conditions_filter=conditions_filter,
+            refresh_gamma=args.refresh_gamma,
+            gamma_refresh_timeout_s=args.gamma_refresh_timeout_s,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     payload = json.dumps(meta, indent=2, sort_keys=False) + "\n"
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

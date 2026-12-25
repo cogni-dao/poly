@@ -21,14 +21,18 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { ExecdSandboxClient, SandboxRequestError } from "@cogni/sandbox";
 import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-workspace";
 import {
+	BACKTEST_DETAIL_SENTINEL,
 	BACKTEST_LAUNCH_SENTINEL,
 	BACKTEST_LIST_SENTINEL,
 	BACKTEST_NOTE,
 	BACKTEST_STATUS_SENTINEL,
 	BACKTEST_STOP_SENTINEL,
+	BacktestCatalogDetailPayloadSchema,
+	BacktestCatalogFillsPayloadSchema,
 	type BacktestDevelopmentReadingEntry,
 	BacktestHistoryItemSchema,
 	type BacktestHistoryResponse,
@@ -43,6 +47,7 @@ import {
 	buildBacktestManifest,
 	computeIdempotencyKeyHash,
 	computeRequestDigest,
+	DetailChunkFrameSchema,
 	extractSentinelJson,
 	LaunchFrameSchema,
 	ListFrameSchema,
@@ -59,6 +64,14 @@ import { EVENT_NAMES, makeLogger } from "@/shared/observability";
 const DEFAULT_REPO_URL = "https://github.com/cogni-dao/poly.git";
 const LAUNCH_TIMEOUT_MS = 30_000;
 const STATUS_TIMEOUT_MS = 15_000;
+const DETAIL_CHUNK_TIMEOUT_MS = 10_000;
+const DETAIL_FETCH_DEADLINE_MS = 45_000;
+const DETAIL_CHUNK_BYTES = 15_000;
+const MAX_DETAIL_COMPRESSED_BYTES = 480 * 1024;
+const MAX_FILLS_COMPRESSED_BYTES = 960 * 1024;
+const MAX_DETAIL_DECOMPRESSED_BYTES = 2 * 1024 * 1024;
+const MAX_FILLS_DECOMPRESSED_BYTES = 4 * 1024 * 1024;
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 const LIST_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 20_000;
 
@@ -293,6 +306,16 @@ if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
   fi
   if [ "$st" != "Z" ]; then alive=true; fi
 fi
+detail_bytes=0
+if [ -f "$RUN_DIR/catalog-detail.json.gz" ] && [ ! -L "$RUN_DIR/catalog-detail.json.gz" ]; then
+  detail_bytes="$(wc -c < "$RUN_DIR/catalog-detail.json.gz" 2>/dev/null | tr -d '[:space:]' || echo 0)"
+  [[ "$detail_bytes" =~ ^[0-9]+$ ]] || detail_bytes=0
+fi
+fills_bytes=0
+if [ -f "$RUN_DIR/catalog-fills.json.gz" ] && [ ! -L "$RUN_DIR/catalog-fills.json.gz" ]; then
+  fills_bytes="$(wc -c < "$RUN_DIR/catalog-fills.json.gz" 2>/dev/null | tr -d '[:space:]' || echo 0)"
+  [[ "$fills_bytes" =~ ^[0-9]+$ ]] || fills_bytes=0
+fi
 log_tail=""
 [ -f "$RUN_DIR/stdout.log" ] && log_tail="$(tail -c 8192 "$RUN_DIR/stdout.log" | LC_ALL=C tr -cd '\\011\\012\\015\\040-\\176' || true)"
 jq -nc \
@@ -300,8 +323,64 @@ jq -nc \
   --slurpfile status "$status_file" \
   --slurpfile summary "$summary_file" \
   --slurpfile manifest "$manifest_file" \
+  --argjson detailBytes "$detail_bytes" \
+  --argjson fillsBytes "$fills_bytes" \
   --arg logTail "$log_tail" \
-  '{outcome:"found",alive:$alive,status:($status[0] // null),summary:($summary[0] // null),manifest:($manifest[0] // null),logTail:$logTail}' | sed "s/^/$SENTINEL/"`;
+  '{outcome:"found",alive:$alive,status:($status[0] // null),summary:($summary[0] // null),manifest:($manifest[0] // null),detailBytes:$detailBytes,fillsBytes:$fillsBytes,logTail:$logTail}' | sed "s/^/$SENTINEL/"`;
+
+/** Fixed shell template for bounded base64 chunk reads of gzipped catalog detail/fills artifacts. */
+export const DETAIL_CHUNK_COMMAND = `set -euo pipefail
+SENTINEL="${BACKTEST_DETAIL_SENTINEL}"
+python3 -I - "$BT_RUN_ID" "$BT_DETAIL_KIND" "$BT_OFFSET" "$BT_LENGTH" <<'PY' 2>/dev/null | sed "s/^/$SENTINEL/"
+import base64, json, os, re, stat, sys
+run_id, kind, off_s, len_s = sys.argv[1:5]
+if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", run_id):
+    print(json.dumps({"outcome": "error", "message": "invalid_run_id"}))
+    sys.exit(0)
+filename = {"markets": "catalog-detail.json.gz", "fills": "catalog-fills.json.gz"}.get(kind)
+if filename is None or not re.fullmatch(r"[0-9]+", off_s) or not re.fullmatch(r"[1-9][0-9]*", len_s):
+    print(json.dumps({"outcome": "error", "message": "invalid_chunk_args"}))
+    sys.exit(0)
+offset = int(off_s)
+length = int(len_s)
+if length > 15360:
+    print(json.dumps({"outcome": "error", "message": "chunk_too_large"}))
+    sys.exit(0)
+path = os.path.join("/workspace/.backtest/runs", run_id, filename)
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(path, flags)
+except FileNotFoundError:
+    print(json.dumps({"outcome": "not_found"}))
+    sys.exit(0)
+except OSError:
+    print(json.dumps({"outcome": "error", "message": "open_failed"}))
+    sys.exit(0)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        print(json.dumps({"outcome": "error", "message": "not_regular_file"}))
+        sys.exit(0)
+    total = int(st.st_size)
+    if offset > total:
+        print(json.dumps({"outcome": "error", "message": "offset_past_eof"}))
+        sys.exit(0)
+    os.lseek(fd, offset, os.SEEK_SET)
+    chunks = []
+    remaining = length
+    while remaining > 0:
+        buf = os.read(fd, remaining)
+        if not buf:
+            break
+        chunks.append(buf)
+        remaining -= len(buf)
+    data = b"".join(chunks)
+    print(json.dumps({"outcome": "ok", "totalBytes": total, "offset": offset, "b64": base64.b64encode(data).decode("ascii")}))
+except OSError:
+    print(json.dumps({"outcome": "error", "message": "read_failed"}))
+finally:
+    os.close(fd)
+PY`;
 
 /** Fixed shell template for bounded newest-first run history listing (streams NDJSON to avoid argv overflow). */
 export const LIST_COMMAND = `set -euo pipefail
@@ -512,12 +591,20 @@ export interface BacktestStartCallerMeta {
 	readonly hasExplicitBootId?: boolean;
 }
 
+export interface BacktestStatusOptions {
+	readonly includeMarkets?: boolean;
+	readonly includeFills?: boolean;
+}
+
 export interface SandboxBacktestCapability {
 	startRun(
 		input: BacktestStartInput,
 		callerMeta?: BacktestStartCallerMeta,
 	): Promise<BacktestStartResult>;
-	getRunStatus(runId: string): Promise<BacktestStatusResult>;
+	getRunStatus(
+		runId: string,
+		options?: BacktestStatusOptions,
+	): Promise<BacktestStatusResult>;
 	listRuns(limit?: number): Promise<BacktestListResult>;
 	stopRun(runId: string): Promise<BacktestStopResult>;
 }
@@ -675,6 +762,75 @@ function buildCatalogDevelopmentReadings(
 		});
 	}
 	return entries;
+}
+
+async function fetchGzipJsonArtifact(
+	client: ExecdClientLike,
+	runId: string,
+	kind: "markets" | "fills",
+	expectedBytes: number,
+	maxCompressedBytes: number,
+	maxDecompressedBytes: number,
+	deadlineMs: number,
+): Promise<unknown> {
+	if (
+		!Number.isInteger(expectedBytes) ||
+		expectedBytes <= 0 ||
+		expectedBytes > maxCompressedBytes
+	) {
+		throw new Error(`artifact_${kind}_size_exceeded`);
+	}
+	const maxChunks = Math.ceil(expectedBytes / DETAIL_CHUNK_BYTES) + 1;
+	const parts: Buffer[] = [];
+	let offset = 0;
+	for (let i = 0; i < maxChunks && offset < expectedBytes; i += 1) {
+		if (Date.now() >= deadlineMs) {
+			throw new Error(`artifact_${kind}_deadline_exceeded`);
+		}
+		const reqLen = Math.min(DETAIL_CHUNK_BYTES, expectedBytes - offset);
+		const chunkRes = await client.runCommand({
+			command: DETAIL_CHUNK_COMMAND,
+			timeoutMs: DETAIL_CHUNK_TIMEOUT_MS,
+			envs: {
+				BT_RUN_ID: runId,
+				BT_DETAIL_KIND: kind,
+				BT_OFFSET: String(offset),
+				BT_LENGTH: String(reqLen),
+			},
+		});
+		const frameRaw = extractSentinelJson(
+			chunkRes.output,
+			BACKTEST_DETAIL_SENTINEL,
+		);
+		const parsed = DetailChunkFrameSchema.safeParse(frameRaw);
+		if (!parsed.success || parsed.data.outcome !== "ok") {
+			throw new Error(`artifact_${kind}_chunk_failed`);
+		}
+		if (
+			parsed.data.totalBytes !== expectedBytes ||
+			parsed.data.offset !== offset
+		) {
+			throw new Error(`artifact_${kind}_offset_mismatch`);
+		}
+		const b64 = parsed.data.b64;
+		if (b64.length % 4 !== 0 || !STRICT_BASE64_RE.test(b64)) {
+			throw new Error(`artifact_${kind}_invalid_base64`);
+		}
+		const decoded = Buffer.from(b64, "base64");
+		if (decoded.length === 0 || offset + decoded.length > expectedBytes) {
+			throw new Error(`artifact_${kind}_chunk_length_invalid`);
+		}
+		parts.push(decoded);
+		offset += decoded.length;
+	}
+	if (offset !== expectedBytes) {
+		throw new Error(`artifact_${kind}_truncated`);
+	}
+	const compressed = Buffer.concat(parts, expectedBytes);
+	const raw = gunzipSync(compressed, {
+		maxOutputLength: maxDecompressedBytes,
+	});
+	return JSON.parse(raw.toString("utf8")) as unknown;
 }
 
 /** Compose the hosted backtest capability, or null when the sandbox token/origin is absent. */
@@ -999,7 +1155,12 @@ export function createSandboxBacktestCapability(
 			}
 		},
 
-		async getRunStatus(runId: string): Promise<BacktestStatusResult> {
+		async getRunStatus(
+			runId: string,
+			options?: BacktestStatusOptions,
+		): Promise<BacktestStatusResult> {
+			const includeMarkets = options?.includeMarkets ?? true;
+			const includeFills = options?.includeFills ?? false;
 			try {
 				const result = await client.runCommand({
 					command: STATUS_COMMAND,
@@ -1032,7 +1193,9 @@ export function createSandboxBacktestCapability(
 				const summaryParsed = parsed.data.summary
 					? BacktestSummarySchema.safeParse(parsed.data.summary)
 					: null;
-				const summary = summaryParsed?.success ? summaryParsed.data : null;
+				let summary: BacktestSummary | null = summaryParsed?.success
+					? summaryParsed.data
+					: null;
 				const manifestParsed = parsed.data.manifest
 					? BacktestManifestSchema.safeParse(parsed.data.manifest)
 					: null;
@@ -1056,6 +1219,149 @@ export function createSandboxBacktestCapability(
 					message =
 						message ??
 						"backtest process is no longer alive (killed, OOM, or sandbox restarted)";
+				}
+
+				const detailBytes = parsed.data.detailBytes ?? 0;
+				const fillsBytes = parsed.data.fillsBytes ?? 0;
+				if (
+					status === "done" &&
+					summary?.replayEngine === "catalog" &&
+					summary.catalogArms &&
+					summary.catalogArms.length > 0 &&
+					(detailBytes > 0 || fillsBytes > 0)
+				) {
+					const fetchDeadlineMs = Date.now() + DETAIL_FETCH_DEADLINE_MS;
+					let arms = summary.catalogArms.map((a) => ({ ...a }));
+					let catalogDetailStatus:
+						| "included"
+						| "omitted"
+						| "unavailable"
+						| undefined;
+					let catalogFillsStatus:
+						| "included"
+						| "omitted"
+						| "unavailable"
+						| undefined;
+
+					if (detailBytes > 0) {
+						if (!includeMarkets) {
+							catalogDetailStatus = "omitted";
+						} else {
+							try {
+								const rawDetail = await fetchGzipJsonArtifact(
+									client,
+									runId,
+									"markets",
+									detailBytes,
+									MAX_DETAIL_COMPRESSED_BYTES,
+									MAX_DETAIL_DECOMPRESSED_BYTES,
+									fetchDeadlineMs,
+								);
+								const detailParsed =
+									BacktestCatalogDetailPayloadSchema.safeParse(rawDetail);
+								if (
+									!detailParsed.success ||
+									detailParsed.data.arms.length !== arms.length
+								) {
+									throw new Error("artifact_markets_schema_mismatch");
+								}
+								for (let i = 0; i < arms.length; i += 1) {
+									const dArm = detailParsed.data.arms[i];
+									const sArm = arms[i];
+									if (
+										!dArm ||
+										!sArm ||
+										dArm.spec !== sArm.spec ||
+										dArm.hash !== sArm.hash
+									) {
+										throw new Error("artifact_markets_arm_mismatch");
+									}
+									arms[i] = {
+										...sArm,
+										eventNets: dArm.eventNets,
+										markets: dArm.markets,
+									};
+								}
+								catalogDetailStatus = "included";
+							} catch (err) {
+								catalogDetailStatus = "unavailable";
+								logger.warn(
+									{
+										runId,
+										artifact: "markets",
+										error_code:
+											err instanceof Error ? err.message.slice(0, 64) : "error",
+									},
+									"failed to load catalog detail artifact; returning scalar summary",
+								);
+							}
+						}
+					}
+
+					if (fillsBytes > 0) {
+						if (!includeFills) {
+							catalogFillsStatus = "omitted";
+						} else {
+							try {
+								const rawFills = await fetchGzipJsonArtifact(
+									client,
+									runId,
+									"fills",
+									fillsBytes,
+									MAX_FILLS_COMPRESSED_BYTES,
+									MAX_FILLS_DECOMPRESSED_BYTES,
+									fetchDeadlineMs,
+								);
+								const fillsParsed =
+									BacktestCatalogFillsPayloadSchema.safeParse(rawFills);
+								if (
+									!fillsParsed.success ||
+									fillsParsed.data.arms.length !== arms.length
+								) {
+									throw new Error("artifact_fills_schema_mismatch");
+								}
+								const nextArms = arms.map((a) => ({ ...a }));
+								for (let i = 0; i < nextArms.length; i += 1) {
+									const fArm = fillsParsed.data.arms[i];
+									const sArm = nextArms[i];
+									if (
+										!fArm ||
+										!sArm ||
+										fArm.spec !== sArm.spec ||
+										fArm.hash !== sArm.hash
+									) {
+										throw new Error("artifact_fills_arm_mismatch");
+									}
+									nextArms[i] = {
+										...sArm,
+										fills: fArm.fills,
+									};
+								}
+								arms = nextArms;
+								catalogFillsStatus = "included";
+							} catch (err) {
+								catalogFillsStatus = "unavailable";
+								logger.warn(
+									{
+										runId,
+										artifact: "fills",
+										error_code:
+											err instanceof Error ? err.message.slice(0, 64) : "error",
+									},
+									"failed to load catalog fills artifact; returning scalar summary",
+								);
+							}
+						}
+					}
+
+					summary = {
+						...summary,
+						catalogArms: arms,
+						...(catalogDetailStatus !== undefined
+							? { catalogDetailStatus }
+							: {}),
+						...(catalogFillsStatus !== undefined ? { catalogFillsStatus } : {}),
+					};
 				}
 
 				const developmentReadings = buildCatalogDevelopmentReadings(

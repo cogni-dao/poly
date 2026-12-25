@@ -315,3 +315,199 @@ def test_cli_writes_out_file(tmp_path: Path) -> None:
         assert "schemaVersion" in str(exc)
     else:
         raise AssertionError("expected SystemExit for schemaVersion=1.0")
+
+
+def test_gamma_refresh_updates_missing_and_open_skips_settled_and_preserves_wrapper(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = _build_fixture(tmp_path)
+    gamma_path = tmp_path / "cache" / "gamma-cache.json"
+    other_cond = "0x" + "99" * 32
+    gamma_path.parent.mkdir(parents=True, exist_ok=True)
+    gamma_path.write_text(
+        json.dumps(
+            {
+                other_cond: {"fetchedAtMs": 123, "market": {"conditionId": other_cond, "closed": True}},
+                COND_1: {
+                    "fetchedAtMs": 100,
+                    "market": {
+                        "conditionId": COND_1,
+                        "slug": "nfl-chi-buf-2026-12-20",
+                        "clobTokenIds": json.dumps([TOK_1A, TOK_1B]),
+                        "outcomes": json.dumps(["Bears", "Bills"]),
+                        "closed": True,
+                        "outcomePrices": json.dumps(["1", "0"]),
+                        "sportsMarketType": "moneyline",
+                        "volumeNum": 12500.5,
+                        "liquidityNum": 800.0,
+                        "negRisk": False,
+                    },
+                },
+                COND_2: {
+                    "fetchedAtMs": 100,
+                    "market": {
+                        "conditionId": COND_2,
+                        "slug": "nba-lal-bos-2026-12-20-spread-4pt5",
+                        "clobTokenIds": json.dumps([TOK_2A, TOK_2B]),
+                        "outcomes": json.dumps(["Lakers", "Celtics"]),
+                        "closed": False,
+                        "outcomePrices": json.dumps(["0.5", "0.5"]),
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_urls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, body: object) -> None:
+            self._data = json.dumps(body).encode("utf-8")
+            self._pos = 0
+
+        def read(self, n: int = -1) -> bytes:
+            if n < 0:
+                chunk = self._data[self._pos :]
+                self._pos = len(self._data)
+                return chunk
+            chunk = self._data[self._pos : self._pos + n]
+            self._pos += len(chunk)
+            return chunk
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def fake_urlopen(req, timeout=None):  # type: ignore[no-untyped-def]
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        seen_urls.append(url)
+        assert "closed=true" in url and "limit=5" in url
+        assert COND_2 in url
+        return _FakeResp(
+            [
+                {
+                    "conditionId": COND_2,
+                    "slug": "nba-lal-bos-2026-12-20-spread-4pt5",
+                    "question": "Lakers -4.5 vs Celtics",
+                    "clobTokenIds": json.dumps([TOK_2A, TOK_2B]),
+                    "outcomes": json.dumps(["Lakers", "Celtics"]),
+                    "closed": True,
+                    "closedTime": "2026-12-20 06:00:00+00",
+                    "outcomePrices": json.dumps(["0", "1"]),
+                    "sportsMarketType": "spreads",
+                    "volumeNum": 42000.0,
+                    "liquidityNum": 1500.0,
+                    "negRisk": True,
+                    "events": [{"slug": "nba-lal-bos-2026-12-20", "seriesSlug": "nba"}],
+                }
+            ]
+        )
+
+    monkeypatch.setattr(meta_mod.urllib.request, "urlopen", fake_urlopen)
+    meta = meta_mod.extract_meta(str(root), gamma_cache_path=gamma_path, refresh_gamma=True, gamma_refresh_timeout_s=10.0)
+
+    # Already-settled COND_1 with sportsMarketType was skipped; only open COND_2 queried (closed=true first, 1 call).
+    assert len(seen_urls) == 1
+    by_cond = {m["conditionId"]: m for m in meta["markets"]}
+    assert by_cond[COND_1]["winnerTokenId"] == TOK_1A
+    assert by_cond[COND_1]["sport"] == "nfl"
+    assert by_cond[COND_1]["marketType"] == "moneyline"
+    assert by_cond[COND_1]["volumeUsd"] == 12500.5
+    assert by_cond[COND_1]["liquidityUsd"] == 800.0
+    assert by_cond[COND_1]["negRisk"] is False
+
+    assert by_cond[COND_2]["winnerTokenId"] == TOK_2B
+    assert by_cond[COND_2]["sport"] == "nba"
+    assert by_cond[COND_2]["marketType"] == "spreads"
+    assert by_cond[COND_2]["volumeUsd"] == 42000.0
+    assert by_cond[COND_2]["liquidityUsd"] == 1500.0
+    assert by_cond[COND_2]["negRisk"] is True
+
+    # Untouched cache key preserved in exact wrapper format with 0600 permissions.
+    saved = json.loads(gamma_path.read_text(encoding="utf-8"))
+    assert other_cond in saved
+    assert saved[COND_2]["market"]["sportsMarketType"] == "spreads"
+    assert isinstance(saved[COND_2]["fetchedAtMs"], int)
+    assert (gamma_path.stat().st_mode & 0o777) == 0o600
+
+
+def test_gamma_refresh_cold_cache_offline_default_and_fail_soft(tmp_path: Path, monkeypatch) -> None:
+    root = _build_fixture(tmp_path)
+    missing_cache = tmp_path / "missing" / "gamma.json"
+
+    # Without --refresh-gamma, missing cache fails cleanly and never calls urlopen.
+    def boom(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("network must not be called")
+
+    monkeypatch.setattr(meta_mod.urllib.request, "urlopen", boom)
+    try:
+        meta_mod.extract_meta(str(root), gamma_cache_path=missing_cache, refresh_gamma=False)
+        raise AssertionError("expected ValueError for missing cache without refresh")
+    except ValueError:
+        pass
+
+    # With --refresh-gamma, network failures are fail-soft (errors are NOT cached; run still succeeds).
+    def net_err(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise OSError("network down")
+
+    monkeypatch.setattr(meta_mod.urllib.request, "urlopen", net_err)
+    monkeypatch.setattr(meta_mod.time, "sleep", lambda _s: None)
+    meta = meta_mod.extract_meta(str(root), gamma_cache_path=missing_cache, refresh_gamma=True, gamma_refresh_timeout_s=5.0)
+    assert len(meta["markets"]) == 2
+    assert not missing_cache.exists()
+    # Non-sports / absent fields emit null, never fabricated values.
+    assert meta["markets"][0]["volumeUsd"] is None
+    assert meta["markets"][0]["liquidityUsd"] is None
+
+    # Default offline extract_meta without gamma_cache makes zero HTTP calls.
+    monkeypatch.setattr(meta_mod.urllib.request, "urlopen", boom)
+    meta_offline = meta_mod.extract_meta(str(root))
+    assert len(meta_offline["markets"]) == 2
+
+    # Empty Gamma response must NOT overwrite an existing non-null cached market dict with None.
+    preserve_cache = tmp_path / "preserve-gamma.json"
+    preserve_cache.write_text(
+        json.dumps(
+            {
+                COND_1: {
+                    "fetchedAtMs": 1,
+                    "market": {
+                        "conditionId": COND_1,
+                        "closed": False,
+                        "outcomePrices": json.dumps(["0.5", "0.5"]),
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    empty_calls: list[str] = []
+
+    class _EmptyResp:
+        def read(self, _n: int = -1) -> bytes:
+            data = getattr(self, "_done", False)
+            self._done = True
+            return b"" if data else b"[]"
+
+        def __enter__(self) -> _EmptyResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def empty_urlopen(req, timeout=None):  # type: ignore[no-untyped-def]
+        empty_calls.append(req.full_url)
+        return _EmptyResp()
+
+    monkeypatch.setattr(meta_mod.urllib.request, "urlopen", empty_urlopen)
+    meta_mod.refresh_gamma_cache(preserve_cache, [COND_1], timeout_s=5.0)
+    # Queries closed=true first, then falls back to open query {}.
+    assert len(empty_calls) == 2
+    assert "closed=true" in empty_calls[0]
+    assert "closed=true" not in empty_calls[1]
+    preserved = json.loads(preserve_cache.read_text(encoding="utf-8"))
+    assert preserved[COND_1]["market"] is not None
+    assert preserved[COND_1]["market"]["conditionId"] == COND_1

@@ -15,7 +15,10 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
 	BacktestCatalogArmSummarySchema,
+	BacktestCatalogEventNetSchema,
+	BacktestCatalogFillRowSchema,
 	BacktestCatalogHealthSchema,
+	BacktestCatalogMarketRowSchema,
 	BacktestManifestSchema,
 	BacktestReplayEngineSchema,
 	BacktestStartInputSchema,
@@ -25,6 +28,7 @@ import {
 	computeIdempotencyKeyHash,
 	computeRequestDigest,
 	MAX_CANDIDATE_PATCH_BYTES,
+	parseBacktestIncludeParam,
 	validateCandidatePatch,
 } from "@/features/backtest/contract";
 
@@ -552,5 +556,91 @@ describe("replayEngine and catalogHealth contract (task.1791071270)", () => {
 			note: "direction only",
 		});
 		expect(statusParsed.developmentReadings).toBeUndefined();
+	});
+
+	it("validates catalog market/event/fill schemas and parseBacktestIncludeParam", () => {
+		const mkt = {
+			conditionId: `0x${"a".repeat(64)}`,
+			eventSlug: "nba-lal-bos-2026-12-20",
+			slug: "nba-lal-bos-2026-12-20",
+			sport: "nba",
+			marketType: "moneyline",
+			negRisk: false,
+			volumeUsd: 12000,
+			liquidityUsd: 800,
+			settled: true,
+			winnerTokenId: "101",
+			fills: 2,
+			costUsdc: 4.5,
+			valueUsdc: 5,
+			netUsdc: 0.5,
+			feesUsdc: 0.1,
+			makerRebateUsdc: 0.25,
+			held: [{ tokenId: "101", outcome: "Lakers", shares: 5, costUsdc: 4.5 }],
+			markout60sMeanCents: 1.2,
+			markout300sMeanCents: null,
+		};
+		expect(BacktestCatalogMarketRowSchema.parse(mkt)).toEqual(mkt);
+		expect(
+			BacktestCatalogMarketRowSchema.safeParse({
+				...mkt,
+				held: [mkt.held[0], mkt.held[0], mkt.held[0]],
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCatalogEventNetSchema.parse({
+				eventSlug: "nba-lal-bos-2026-12-20",
+				net: null,
+				settledMarkets: 0,
+				markets: 1,
+				fills: 0,
+			}).net,
+		).toBeNull();
+		expect(
+			BacktestCatalogFillRowSchema.parse({
+				t: 1_766_200_000_000,
+				conditionId: `0x${"a".repeat(64)}`,
+				tokenId: "101",
+				price: 0.45,
+				shares: 5,
+				markout60sCents: 1.5,
+				markout300sCents: null,
+			}).price,
+		).toBe(0.45);
+
+		expect(parseBacktestIncludeParam(null)).toEqual({
+			ok: true,
+			includeMarkets: true,
+			includeFills: false,
+		});
+		expect(parseBacktestIncludeParam([])).toEqual({
+			ok: true,
+			includeMarkets: true,
+			includeFills: false,
+		});
+		expect(parseBacktestIncludeParam(["summary"])).toEqual({
+			ok: true,
+			includeMarkets: false,
+			includeFills: false,
+		});
+		expect(parseBacktestIncludeParam(["markets"])).toEqual({
+			ok: true,
+			includeMarkets: true,
+			includeFills: false,
+		});
+		expect(parseBacktestIncludeParam(["fills"])).toEqual({
+			ok: true,
+			includeMarkets: false,
+			includeFills: true,
+		});
+		expect(parseBacktestIncludeParam(["markets,fills"])).toEqual({
+			ok: true,
+			includeMarkets: true,
+			includeFills: true,
+		});
+		expect(parseBacktestIncludeParam(["summary,markets"]).ok).toBe(false);
+		expect(parseBacktestIncludeParam(["markets,"]).ok).toBe(false);
+		expect(parseBacktestIncludeParam(["bogus"]).ok).toBe(false);
+		expect(parseBacktestIncludeParam(["markets", "fills"]).ok).toBe(false);
 	});
 });

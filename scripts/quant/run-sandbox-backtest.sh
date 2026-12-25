@@ -94,6 +94,9 @@ RSS_POLL_SECONDS="${BACKTEST_RSS_POLL_SECONDS:-5}"
 CATALOG_HEALTH_JSON="null"
 SIDECAR_PEAK_KB="null"
 CATALOG_ARMS_FILE="${WORK_DIR}/catalog-arms.json"
+CATALOG_DETAIL_GZ="${RUN_DIR}/catalog-detail.json.gz"
+CATALOG_FILLS_GZ="${RUN_DIR}/catalog-fills.json.gz"
+SKIP_GAMMA_REFRESH="${BACKTEST_SKIP_GAMMA_REFRESH:-0}"
 PATCH_SHA256=""
 PATCHED_FILES_JSON="[]"
 PATCH_FILE="${RUN_DIR}/candidate.patch"
@@ -932,12 +935,24 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
   CATALOG_META_JSON="${WORK_DIR}/catalog-meta.json"
   CATALOG_META_ERR="${WORK_DIR}/catalog-meta.err"
   meta_cmd=("$PY_BIN" -I "$SCRIPT_DIR/catalog_replay_meta.py" --roots "$ROOTS_CSV" --out "$CATALOG_META_JSON")
-  if [ -f "$GAMMA_CACHE" ]; then
+  if [ "$SKIP_GAMMA_REFRESH" != "1" ]; then
+    mkdir -p "$CACHE_DIR"
+    meta_cmd+=(--gamma-cache "$GAMMA_CACHE" --refresh-gamma)
+  elif [ -f "$GAMMA_CACHE" ] && [ ! -L "$GAMMA_CACHE" ]; then
     meta_cmd+=(--gamma-cache "$GAMMA_CACHE")
   fi
-  if ! "${meta_cmd[@]}" 2> "$CATALOG_META_ERR"; then
+  if [ -n "$CONDITIONS_FILE" ]; then
+    meta_cmd+=(--conditions-file "$CONDITIONS_FILE")
+  fi
+  if ! (
+    unset POLY_TAPE_S3_READ_KEY_ID POLY_TAPE_S3_READ_SECRET POLY_TAPE_S3_WRITE_KEY_ID POLY_TAPE_S3_WRITE_SECRET AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN SANDBOX_EXECD_TOKEN GH_TOKEN || true
+    "${meta_cmd[@]}"
+  ) 2> "$CATALOG_META_ERR"; then
     meta_tail="$(scrub_tail "$CATALOG_META_ERR")"
     fail_with "replay_failed" "catalog_replay_meta.py failed${meta_tail:+: $meta_tail}" 1
+  fi
+  if [ -f "$GAMMA_CACHE" ] && [ ! -L "$GAMMA_CACHE" ]; then
+    chmod 0600 "$GAMMA_CACHE" 2>/dev/null || true
   fi
 
   prepare_candidate_isolation
@@ -1316,19 +1331,30 @@ PY
     fi
   fi
 
-  # Refuse symlinks, special files, FIFOs, and oversized JSON reports before parsing bounded per-arm metrics.
+  # Reap any lingering candidate UID processes before inspecting candidate-writable output files.
+  if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
+    reap_candidate_uid
+  fi
+  rm -f "$CATALOG_DETAIL_GZ" "$CATALOG_FILLS_GZ"
+  # Refuse symlinks, special files, FIFOs, and oversized JSON reports before parsing bounded per-arm metrics
+  # and writing compact gzipped detail/fills sidecar artifacts (0600 in $RUN_DIR outside $WORK_DIR).
   if [ -f "$CATALOG_JSON_OUT" ] && [ ! -L "$CATALOG_JSON_OUT" ]; then
     python3 -I -c '
-import json, math, os, stat, sys
-MAX_BYTES = 5 * 1024 * 1024
+import gzip, io, json, math, os, stat, sys, tempfile
+MAX_BYTES = 10 * 1024 * 1024
+MAX_ARMS = 20
+MAX_MARKETS_PER_ARM = 2000
+MAX_EVENTS_PER_ARM = 2000
+MAX_FILLS_PER_ARM = 10000
 MAX_SAFE_INT = (1 << 53) - 1
 MAX_SPEC_LEN = 2048
 MAX_HASH_LEN = 128
+MAX_STR_LEN = 256
 MAX_REASON_KEYS = 64
 MAX_REASON_KEY_LEN = 64
 ROLLUP_REASON_PREFIXES = ("one_sided_book:", "crossed_book:")
 FORBIDDEN_REASON_KEYS = ("__proto__", "constructor", "prototype")
-path = sys.argv[1]
+path, detail_out, fills_out = sys.argv[1:4]
 def fin(v):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
@@ -1341,6 +1367,36 @@ def nn_int(v):
     if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > MAX_SAFE_INT:
         return None
     return v
+def bstr(v, default=""):
+    if not isinstance(v, str):
+        return default
+    return v[:MAX_STR_LEN]
+def opt_bstr(v):
+    if not isinstance(v, str) or v == "":
+        return None
+    return v[:MAX_STR_LEN]
+def write_gz_atomic(target, obj):
+    parent = os.path.dirname(target) or "."
+    raw_json = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=buf, mtime=0) as gz:
+        gz.write(raw_json)
+    payload = buf.getvalue()
+    fd, tmp_name = tempfile.mkstemp(prefix=".gz-", suffix=".tmp", dir=parent)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 try:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
@@ -1367,8 +1423,17 @@ try:
     if not isinstance(data, dict) or not isinstance(data.get("arms"), list):
         print("null")
         sys.exit(0)
+    if len(data["arms"]) > MAX_ARMS:
+        print("null")
+        sys.exit(0)
     out = []
-    for arm in data["arms"][:20]:
+    detail_arms = []
+    fills_arms = []
+    detail_ok = True
+    fills_ok = True
+    saw_detail = False
+    saw_fills = False
+    for arm in data["arms"]:
         if not isinstance(arm, dict):
             print("null")
             sys.exit(0)
@@ -1438,10 +1503,146 @@ try:
                 sys.exit(0)
             entry["refusedByReason"] = cleaned_reasons
         out.append(entry)
+
+        if detail_ok and ("markets" in arm or "eventNets" in arm):
+            saw_detail = True
+            raw_events_val = arm.get("eventNets") if "eventNets" in arm else []
+            raw_markets_val = arm.get("markets") if "markets" in arm else []
+            if not isinstance(raw_events_val, list) or not isinstance(raw_markets_val, list):
+                detail_ok = False
+            elif len(raw_events_val) > MAX_EVENTS_PER_ARM or len(raw_markets_val) > MAX_MARKETS_PER_ARM:
+                detail_ok = False
+            else:
+                raw_events = raw_events_val
+                raw_markets = raw_markets_val
+                clean_events = []
+                for ev in raw_events:
+                    if not isinstance(ev, dict):
+                        detail_ok = False
+                        break
+                    sm = nn_int(ev.get("settledMarkets"))
+                    mk = nn_int(ev.get("markets"))
+                    fl = nn_int(ev.get("fills"))
+                    if sm is None or mk is None or fl is None or not isinstance(ev.get("eventSlug"), str):
+                        detail_ok = False
+                        break
+                    clean_events.append({
+                        "eventSlug": bstr(ev.get("eventSlug")),
+                        "net": fin(ev.get("net")),
+                        "settledMarkets": sm,
+                        "markets": mk,
+                        "fills": fl,
+                    })
+                clean_markets = []
+                if detail_ok:
+                    for m in raw_markets:
+                        if not isinstance(m, dict) or not isinstance(m.get("conditionId"), str) or not isinstance(m.get("slug"), str):
+                            detail_ok = False
+                            break
+                        fl = nn_int(m.get("fills"))
+                        cost = fin(m.get("costUsdc"))
+                        settled = m.get("settled")
+                        held_raw = m.get("held") if "held" in m else []
+                        if fl is None or cost is None or not isinstance(settled, bool) or not isinstance(held_raw, list) or len(held_raw) > 2:
+                            detail_ok = False
+                            break
+                        held_clean = []
+                        for h in held_raw:
+                            if not isinstance(h, dict):
+                                detail_ok = False
+                                break
+                            sh = fin(h.get("shares"))
+                            hc = fin(h.get("costUsdc"))
+                            if sh is None or hc is None or not isinstance(h.get("tokenId"), str):
+                                detail_ok = False
+                                break
+                            held_clean.append({
+                                "tokenId": bstr(h.get("tokenId")),
+                                "outcome": bstr(h.get("outcome")),
+                                "shares": sh,
+                                "costUsdc": hc,
+                            })
+                        if not detail_ok:
+                            break
+                        ev_slug = bstr(m.get("eventSlug")) or bstr(m.get("slug"))
+                        fees = fin(m.get("feesUsdc"))
+                        rebate = fin(m.get("makerRebateUsdc"))
+                        clean_markets.append({
+                            "conditionId": bstr(m.get("conditionId")),
+                            "eventSlug": ev_slug,
+                            "slug": bstr(m.get("slug")),
+                            "sport": opt_bstr(m.get("sport")),
+                            "marketType": opt_bstr(m.get("marketType")),
+                            "negRisk": bool(m.get("negRisk") is True),
+                            "volumeUsd": fin(m.get("volumeUsd")),
+                            "liquidityUsd": fin(m.get("liquidityUsd")),
+                            "settled": settled,
+                            "winnerTokenId": opt_bstr(m.get("winnerTokenId")),
+                            "fills": fl,
+                            "costUsdc": cost,
+                            "valueUsdc": fin(m.get("valueUsdc")),
+                            "netUsdc": fin(m.get("netUsdc")),
+                            "feesUsdc": fees if fees is not None else 0.0,
+                            "makerRebateUsdc": rebate if rebate is not None else 0.0,
+                            "held": held_clean,
+                            "markout60sMeanCents": fin(m.get("markout60sMeanCents")),
+                            "markout300sMeanCents": fin(m.get("markout300sMeanCents")),
+                        })
+                if detail_ok:
+                    detail_arms.append({
+                        "spec": spec,
+                        "hash": arm_hash,
+                        "eventNets": clean_events,
+                        "markets": clean_markets,
+                    })
+
+        if fills_ok and "fills" in arm and isinstance(arm.get("fills"), list):
+            saw_fills = True
+            raw_fills = arm["fills"]
+            if len(raw_fills) > MAX_FILLS_PER_ARM:
+                fills_ok = False
+            else:
+                clean_fills = []
+                for f in raw_fills:
+                    if not isinstance(f, dict):
+                        fills_ok = False
+                        break
+                    ft = nn_int(f.get("t"))
+                    fp = fin(f.get("price"))
+                    fs = fin(f.get("shares"))
+                    if ft is None or fp is None or fs is None or not isinstance(f.get("conditionId"), str) or not isinstance(f.get("tokenId"), str):
+                        fills_ok = False
+                        break
+                    clean_fills.append({
+                        "t": ft,
+                        "conditionId": bstr(f.get("conditionId")),
+                        "tokenId": bstr(f.get("tokenId")),
+                        "price": fp,
+                        "shares": fs,
+                        "markout60sCents": fin(f.get("markout60sCents")),
+                        "markout300sCents": fin(f.get("markout300sCents")),
+                    })
+                if fills_ok:
+                    fills_arms.append({
+                        "spec": spec,
+                        "hash": arm_hash,
+                        "fills": clean_fills,
+                    })
+
+    if saw_detail and detail_ok and len(detail_arms) == len(out):
+        try:
+            write_gz_atomic(detail_out, {"schemaVersion": 1, "arms": detail_arms})
+        except Exception:
+            pass
+    if saw_fills and fills_ok and len(fills_arms) == len(out):
+        try:
+            write_gz_atomic(fills_out, {"schemaVersion": 1, "arms": fills_arms})
+        except Exception:
+            pass
     print(json.dumps(out))
 except Exception:
     print("null")
-' "$CATALOG_JSON_OUT" > "$CATALOG_ARMS_FILE"
+' "$CATALOG_JSON_OUT" "$CATALOG_DETAIL_GZ" "$CATALOG_FILLS_GZ" > "$CATALOG_ARMS_FILE"
   else
     printf 'null\n' > "$CATALOG_ARMS_FILE"
   fi

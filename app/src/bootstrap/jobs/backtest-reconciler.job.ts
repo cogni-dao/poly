@@ -81,7 +81,10 @@ export function startBacktestReconcilerJob(
 						for (const item of listed.data.runs) {
 							if (stopped) return;
 							if (seededIds.has(item.runId)) continue;
-							const status = await cap.getRunStatus(item.runId);
+							const status = await cap.getRunStatus(item.runId, {
+								includeMarkets: false,
+								includeFills: false,
+							});
 							if (status.ok) {
 								if (
 									!deps.capabilityPersistsStatus ||
@@ -114,7 +117,10 @@ export function startBacktestReconcilerJob(
 			);
 			const nextRunId = runningIds[0];
 			if (nextRunId && !stopped) {
-				const status = await cap.getRunStatus(nextRunId);
+				const status = await cap.getRunStatus(nextRunId, {
+					includeMarkets: false,
+					includeFills: false,
+				});
 				if (status.ok && status.data.status !== "running") {
 					if (!deps.capabilityPersistsStatus) {
 						await upsertBacktestRun(

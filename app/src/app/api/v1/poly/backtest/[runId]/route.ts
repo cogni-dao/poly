@@ -22,6 +22,7 @@ import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
 	BacktestRunIdSchema,
 	BacktestStatusResponseSchema,
+	parseBacktestIncludeParam,
 } from "@/features/backtest/contract";
 
 export const dynamic = "force-dynamic";
@@ -48,6 +49,17 @@ export const GET = wrapRouteHandlerWithLogging<{
 			);
 		}
 
+		const url = new URL(request.url);
+		const includeParsed = parseBacktestIncludeParam(
+			url.searchParams.getAll("include"),
+		);
+		if (!includeParsed.ok) {
+			return NextResponse.json(
+				{ error: "invalid_request", message: includeParsed.message },
+				{ status: 400, headers: { "cache-control": "no-store" } },
+			);
+		}
+
 		const capability = getSharedSandboxBacktestCapability();
 		if (!capability) {
 			return NextResponse.json(
@@ -59,7 +71,13 @@ export const GET = wrapRouteHandlerWithLogging<{
 			);
 		}
 
-		const status = await capability.getRunStatus(runIdParsed.data);
+		const status =
+			includeParsed.includeMarkets && !includeParsed.includeFills
+				? await capability.getRunStatus(runIdParsed.data)
+				: await capability.getRunStatus(runIdParsed.data, {
+						includeMarkets: includeParsed.includeMarkets,
+						includeFills: includeParsed.includeFills,
+					});
 		if (!status.ok) {
 			return NextResponse.json(
 				{ error: status.error, message: status.message },

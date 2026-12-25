@@ -56,6 +56,7 @@ export const DEFAULT_BACKTEST_VERSUS = [
 
 export const BACKTEST_LAUNCH_SENTINEL = "__POLY_BACKTEST_LAUNCH__";
 export const BACKTEST_STATUS_SENTINEL = "__POLY_BACKTEST_STATUS__";
+export const BACKTEST_DETAIL_SENTINEL = "__POLY_BACKTEST_DETAIL__";
 export const BACKTEST_LIST_SENTINEL = "__POLY_BACKTEST_LIST__";
 export const BACKTEST_STOP_SENTINEL = "__POLY_BACKTEST_STOP__";
 export const MAX_OUTPUT_TAIL_CHARS = 4096;
@@ -316,6 +317,106 @@ const FORBIDDEN_REASON_KEYS = new Set([
 	"prototype",
 ]);
 
+export const BacktestCatalogHeldLegSchema = z.object({
+	tokenId: z.string().max(256),
+	outcome: z.string().max(256),
+	shares: z.number().finite(),
+	costUsdc: z.number().finite(),
+});
+
+export type BacktestCatalogHeldLeg = z.infer<
+	typeof BacktestCatalogHeldLegSchema
+>;
+
+export const BacktestCatalogMarketRowSchema = z.object({
+	conditionId: z.string().max(256),
+	eventSlug: z.string().max(256),
+	slug: z.string().max(256),
+	sport: z.string().max(256).nullable(),
+	marketType: z.string().max(256).nullable(),
+	negRisk: z.boolean(),
+	volumeUsd: z.number().finite().nullable(),
+	liquidityUsd: z.number().finite().nullable(),
+	settled: z.boolean(),
+	winnerTokenId: z.string().max(256).nullable(),
+	fills: z.number().int().nonnegative(),
+	costUsdc: z.number().finite(),
+	valueUsdc: z.number().finite().nullable(),
+	netUsdc: z.number().finite().nullable(),
+	feesUsdc: z.number().finite(),
+	makerRebateUsdc: z.number().finite(),
+	held: z.array(BacktestCatalogHeldLegSchema).max(2),
+	markout60sMeanCents: z.number().finite().nullable(),
+	markout300sMeanCents: z.number().finite().nullable(),
+});
+
+export type BacktestCatalogMarketRow = z.infer<
+	typeof BacktestCatalogMarketRowSchema
+>;
+
+export const BacktestCatalogEventNetSchema = z.object({
+	eventSlug: z.string().max(256),
+	net: z.number().finite().nullable(),
+	settledMarkets: z.number().int().nonnegative(),
+	markets: z.number().int().nonnegative(),
+	fills: z.number().int().nonnegative(),
+});
+
+export type BacktestCatalogEventNet = z.infer<
+	typeof BacktestCatalogEventNetSchema
+>;
+
+export const BacktestCatalogFillRowSchema = z.object({
+	t: z.number().int().nonnegative(),
+	conditionId: z.string().max(256),
+	tokenId: z.string().max(256),
+	price: z.number().finite(),
+	shares: z.number().finite(),
+	markout60sCents: z.number().finite().nullable(),
+	markout300sCents: z.number().finite().nullable(),
+});
+
+export type BacktestCatalogFillRow = z.infer<
+	typeof BacktestCatalogFillRowSchema
+>;
+
+export const BacktestCatalogDetailPayloadSchema = z.object({
+	schemaVersion: z.literal(1),
+	arms: z
+		.array(
+			z.object({
+				spec: z.string().max(2048),
+				hash: z.string().max(128),
+				eventNets: z.array(BacktestCatalogEventNetSchema).max(2000),
+				markets: z.array(BacktestCatalogMarketRowSchema).max(2000),
+			}),
+		)
+		.max(20),
+});
+
+export const BacktestCatalogFillsPayloadSchema = z.object({
+	schemaVersion: z.literal(1),
+	arms: z
+		.array(
+			z.object({
+				spec: z.string().max(2048),
+				hash: z.string().max(128),
+				fills: z.array(BacktestCatalogFillRowSchema).max(10_000),
+			}),
+		)
+		.max(20),
+});
+
+export const BacktestCatalogArtifactStatusSchema = z.enum([
+	"included",
+	"omitted",
+	"unavailable",
+]);
+
+export type BacktestCatalogArtifactStatus = z.infer<
+	typeof BacktestCatalogArtifactStatusSchema
+>;
+
 export const BacktestCatalogArmSummarySchema = z.object({
 	spec: z.string(),
 	hash: z.string(),
@@ -355,6 +456,12 @@ export const BacktestCatalogArmSummarySchema = z.object({
 				.optional(),
 		)
 		.optional(),
+	/** Hydrated on API reads from `catalog-detail.json.gz`; never written into `summary.json`. */
+	eventNets: z.array(BacktestCatalogEventNetSchema).max(2000).optional(),
+	/** Hydrated on API reads from `catalog-detail.json.gz`; never written into `summary.json`. */
+	markets: z.array(BacktestCatalogMarketRowSchema).max(2000).optional(),
+	/** Hydrated on API reads from `catalog-fills.json.gz` when `?include=fills`; never written into `summary.json`. */
+	fills: z.array(BacktestCatalogFillRowSchema).max(10_000).optional(),
 });
 
 export type BacktestCatalogArmSummary = z.infer<
@@ -404,6 +511,8 @@ export const BacktestSummarySchema = z.object({
 		.max(20)
 		.nullable()
 		.optional(),
+	catalogDetailStatus: BacktestCatalogArtifactStatusSchema.optional(),
+	catalogFillsStatus: BacktestCatalogArtifactStatusSchema.optional(),
 	waves: z.number().int().nonnegative(),
 	maxWaveBytes: z.number().int().nonnegative(),
 	convertPeakKb: z.number().int().nonnegative().nullable(),
@@ -717,9 +826,99 @@ export const StatusFrameSchema = z.discriminatedUnion("outcome", [
 		status: z.record(z.string(), z.unknown()).nullable(),
 		summary: z.unknown().nullable(),
 		manifest: z.unknown().nullable().optional(),
+		detailBytes: z.number().int().nonnegative().nullable().optional(),
+		fillsBytes: z.number().int().nonnegative().nullable().optional(),
 		logTail: z.string(),
 	}),
 ]);
+
+export const DetailChunkFrameSchema = z.discriminatedUnion("outcome", [
+	z.object({
+		outcome: z.literal("ok"),
+		totalBytes: z.number().int().nonnegative(),
+		offset: z.number().int().nonnegative(),
+		b64: z.string(),
+	}),
+	z.object({
+		outcome: z.literal("not_found"),
+	}),
+	z.object({
+		outcome: z.literal("error"),
+		message: z.string().optional(),
+	}),
+]);
+
+export type DetailChunkFrame = z.infer<typeof DetailChunkFrameSchema>;
+
+export type BacktestIncludeParseResult =
+	| {
+			readonly ok: true;
+			readonly includeMarkets: boolean;
+			readonly includeFills: boolean;
+	  }
+	| {
+			readonly ok: false;
+			readonly message: string;
+	  };
+
+/**
+ * Pure parser for `GET /api/v1/poly/backtest/:runId?include=...`.
+ * Default (absent/empty single value) includes `markets` + `eventNets` and omits `fills`.
+ */
+export function parseBacktestIncludeParam(
+	raw: string | readonly string[] | null,
+): BacktestIncludeParseResult {
+	let value: string | null;
+	if (raw === null) {
+		value = null;
+	} else if (typeof raw === "string") {
+		value = raw;
+	} else if (raw.length === 0) {
+		value = null;
+	} else if (raw.length === 1) {
+		value = raw[0] ?? null;
+	} else {
+		return {
+			ok: false,
+			message: "repeated include query parameter is not allowed",
+		};
+	}
+
+	if (value === null || value.trim() === "") {
+		return { ok: true, includeMarkets: true, includeFills: false };
+	}
+
+	const parts = value.split(",").map((s) => s.trim().toLowerCase());
+	if (parts.some((p) => p === "")) {
+		return {
+			ok: false,
+			message: "include parameter must not contain empty tokens",
+		};
+	}
+	const tokens = new Set(parts);
+	for (const tok of tokens) {
+		if (tok !== "summary" && tok !== "markets" && tok !== "fills") {
+			return {
+				ok: false,
+				message: `unsupported include token "${tok}" (expected summary, markets, or fills)`,
+			};
+		}
+	}
+	if (tokens.has("summary") && tokens.size > 1) {
+		return {
+			ok: false,
+			message: "include=summary cannot be combined with markets or fills",
+		};
+	}
+	if (tokens.has("summary")) {
+		return { ok: true, includeMarkets: false, includeFills: false };
+	}
+	return {
+		ok: true,
+		includeMarkets: tokens.has("markets"),
+		includeFills: tokens.has("fills"),
+	};
+}
 
 export const ListFrameSchema = z.object({
 	outcome: z.literal("ok"),

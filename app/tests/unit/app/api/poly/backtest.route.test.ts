@@ -51,7 +51,12 @@ vi.mock("@/bootstrap/http", () => ({
 			) => Promise<Response>,
 		) =>
 		(req: Request, routeContext?: unknown) =>
-			handler({ log: { error: vi.fn(), info: vi.fn() } }, req, undefined, routeContext),
+			handler(
+				{ log: { error: vi.fn(), info: vi.fn() } },
+				req,
+				undefined,
+				routeContext,
+			),
 }));
 vi.mock("@/bootstrap/backtest-runtime", () => ({
 	getSharedSandboxBacktestCapability: () =>
@@ -388,6 +393,77 @@ describe("GET /api/v1/poly/backtest/[runId]", () => {
 		const res = await GET(req, { params: Promise.resolve({ runId: RUN_ID }) });
 		expect(res.status).toBe(200);
 		expect((await res.json()).phase).toBe("planner_wave_1");
+	});
+
+	it("parses ?include= query param and rejects invalid/mixed/repeated values with 400", async () => {
+		const ctx = { params: Promise.resolve({ runId: RUN_ID }) };
+		for (const bad of [
+			"include=bogus",
+			"include=summary,markets",
+			"include=markets,",
+			"include=markets&include=fills",
+		]) {
+			const res = await GET(
+				new Request(`${postUrl}/${RUN_ID}?${bad}`, {
+					method: "GET",
+					headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+				}),
+				ctx,
+			);
+			expect(res.status).toBe(400);
+		}
+		expect(io.getRunStatus).not.toHaveBeenCalled();
+
+		io.getRunStatus.mockResolvedValue({
+			ok: true,
+			data: {
+				runId: RUN_ID,
+				status: "running",
+				phase: "syncing",
+				commitSha: null,
+				envPrefix: "preview/",
+				bootId: "",
+				sinceHours: 24,
+				startedAt: "2026-12-24T00:00:00Z",
+				updatedAt: "2026-12-24T00:00:05Z",
+				errorCode: null,
+				message: null,
+				summary: null,
+				logTail: null,
+				note: "DIRECTION ONLY",
+			},
+		});
+		expect(
+			(
+				await GET(
+					new Request(`${postUrl}/${RUN_ID}?include=summary`, {
+						method: "GET",
+						headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+					}),
+					ctx,
+				)
+			).status,
+		).toBe(200);
+		expect(io.getRunStatus).toHaveBeenLastCalledWith(RUN_ID, {
+			includeMarkets: false,
+			includeFills: false,
+		});
+
+		expect(
+			(
+				await GET(
+					new Request(`${postUrl}/${RUN_ID}?include=markets,fills`, {
+						method: "GET",
+						headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+					}),
+					ctx,
+				)
+			).status,
+		).toBe(200);
+		expect(io.getRunStatus).toHaveBeenLastCalledWith(RUN_ID, {
+			includeMarkets: true,
+			includeFills: true,
+		});
 	});
 });
 
