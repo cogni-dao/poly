@@ -74,7 +74,7 @@ const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const SECRET_PATTERNS = [
 	/\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{30,})\b/g,
 	/\bAKIA[0-9A-Z]{16}\b/g,
-	/(?:POLY_TAPE_S3_(?:READ|WRITE)_(?:KEY_ID|SECRET)|SANDBOX_EXECD_TOKEN|EXECD_ACCESS_TOKEN|NODE_AI_OPERATOR_KEY|GH_TOKEN|GITHUB_TOKEN|COGNI_NODE_API_KEY|DATABASE_URL|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN)\s*[:=]\s*\S+/gi,
+	/(?:POLY_TAPE_S3_(?:READ|WRITE)_(?:KEY_ID|SECRET)|SANDBOX_EXECD_TOKEN|EXECD_ACCESS_TOKEN|NODE_AI_OPERATOR_KEY|GH_TOKEN|GITHUB_TOKEN|COGNI_NODE_API_KEY|DATABASE_URL|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN)["']?\s*[:=]\s*\S+/gi,
 	/Bearer\s+[A-Za-z0-9._-]{16,}/gi,
 ];
 
@@ -138,7 +138,7 @@ function assertNoSymlinkFromRoot(rootReal, targetAbs) {
 		throw new Error(`${POLICY_TAG} resolved import is not a regular file`);
 	}
 	const real = fs.realpathSync(cur);
-	if (real !== targetAbs && !real.startsWith(rootReal + path.sep)) {
+	if (real !== targetAbs || !real.startsWith(rootReal + path.sep)) {
 		throw new Error(`${POLICY_TAG} resolved import escaped root`);
 	}
 	return real;
@@ -338,6 +338,10 @@ async function main() {
 
 				const rootForImport = fromZod ? zodReal : repoReal;
 				const absTarget = path.resolve(resArgs.resolveDir, spec);
+				const relToRoot = path.relative(rootForImport, absTarget);
+				if (relToRoot.startsWith("..") || path.isAbsolute(relToRoot)) {
+					return policyError(`import escapes allowed root: ${spec}`);
+				}
 				let targetReal;
 				try {
 					targetReal = resolveCandidateFile(absTarget, rootForImport);

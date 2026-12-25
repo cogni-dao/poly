@@ -1517,6 +1517,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 ("mm_wasi", 'import w from "node:wasi"; export const PLAN_VAL = w ? 1 : 0;\n', False),
                 ("mm_scripts", 'import { SECRET_FN } from "../../../../../../scripts/quant/helper-secret"; export const PLAN_VAL = SECRET_FN().length;\n', False),
                 ("mm_json", 'import j from "../../../../../../datasets/manifests/lockbox.json"; export const PLAN_VAL = j ? 1 : 0;\n', False),
+                ("mm_escape_missing", 'import x from "../../../../../../../../etc/does-not-exist-poly-test"; export const PLAN_VAL = x ? 1 : 0;\n', False),
                 ("mm_query", 'import { CONTRACT_OK } from "../../contract?bust=1"; export const PLAN_VAL = CONTRACT_OK ? 1 : 0;\n', False),
                 ("mm_hash", 'import x from "#internal"; export const PLAN_VAL = x ? 1 : 0;\n', False),
                 ("mm_data", 'import x from "data:text/javascript,export default 1"; export const PLAN_VAL = x;\n', False),
@@ -1765,6 +1766,18 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertEqual(st_hos["errorCode"], "replay_failed")
             self.assertIn("ERR_ACCESS_DENIED", st_hos["message"])
             self.assertIsNone(sum_hos)
+
+            # 4. Candidate doing chmod 000 on a subdir inside $CANDIDATE_OUT still cleans up work/ and releases active.lock.
+            rc_ch, st_ch, sum_ch, _ = run_e2e(
+                "44444444-aaaa-4aaa-8aaa-444444444444",
+                "catalog",
+                'const fs = process.getBuiltinModule("node:fs"); fs.mkdirSync("locked"); fs.writeFileSync("locked/x", "1"); fs.chmodSync("locked", 0o000); export const VAL = 3;',
+            )
+            self.assertEqual(rc_ch, 0, msg=st_ch)
+            assert sum_ch is not None
+            bt_root = tmp / "bt-44444444-aaaa-4aaa-8aaa-444444444444"
+            self.assertFalse((bt_root / "active.lock").exists())
+            self.assertFalse((bt_root / "runs" / "44444444-aaaa-4aaa-8aaa-444444444444" / "work").exists())
 
 
 if __name__ == "__main__":

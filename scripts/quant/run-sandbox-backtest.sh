@@ -360,7 +360,7 @@ else:
 for pat in (
     r"\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{30,})\b",
     r"\bAKIA[0-9A-Z]{16}\b",
-    r"(?i)(?:POLY_TAPE_S3_(?:READ|WRITE)_(?:KEY_ID|SECRET)|SANDBOX_EXECD_TOKEN|EXECD_ACCESS_TOKEN|NODE_AI_OPERATOR_KEY|GH_TOKEN|GITHUB_TOKEN|COGNI_NODE_API_KEY|DATABASE_URL|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN)\s*[:=]\s*\S+",
+    r"(?i)(?:POLY_TAPE_S3_(?:READ|WRITE)_(?:KEY_ID|SECRET)|SANDBOX_EXECD_TOKEN|EXECD_ACCESS_TOKEN|NODE_AI_OPERATOR_KEY|GH_TOKEN|GITHUB_TOKEN|COGNI_NODE_API_KEY|DATABASE_URL|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN)[\"']?\s*[:=]\s*\S+",
     r"(?i)Bearer\s+[A-Za-z0-9._-]{16,}",
 ):
     text = re.sub(pat, "[REDACTED]", text)
@@ -368,18 +368,53 @@ sys.stdout.write(" ".join(text.split())[:300])
 PY
 }
 
+# Safely restore owner rwx on non-symlink dirs/files before rm -rf so a same-UID
+# candidate doing `chmod 000` inside $CANDIDATE_OUT cannot wedge cleanup() or stale_work.
+safe_rm_tree() {
+  local target="$1"
+  [ -e "$target" ] || [ -L "$target" ] || return 0
+  python3 -I - "$target" <<'PY' 2>/dev/null || true
+import os, stat, sys
+def unlock(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISDIR(st.st_mode):
+        try:
+            os.chmod(path, stat.S_IMODE(st.st_mode) | 0o700)
+        except OSError:
+            return
+        try:
+            with os.scandir(path) as it:
+                for entry in it:
+                    unlock(entry.path)
+        except OSError:
+            pass
+    elif stat.S_ISREG(st.st_mode):
+        try:
+            os.chmod(path, stat.S_IMODE(st.st_mode) | 0o600)
+        except OSError:
+            pass
+unlock(sys.argv[1])
+PY
+  rm -rf -- "$target"
+}
+
 cleanup() {
   local rc=$?
   IN_CLEANUP=1
-  stop_catalog_sidecar
-  reap_candidate_uid
-  rm -f "${RUN_DIR}/candidate-drop.uid"
-  rm -rf "$WORK_DIR"
+  stop_catalog_sidecar || true
+  reap_candidate_uid || true
+  rm -f "${RUN_DIR}/candidate-drop.uid" || true
+  safe_rm_tree "$WORK_DIR" || true
   if [ "$OWNS_LOCK" -eq 1 ] && [ -d "$LOCK_DIR" ]; then
     local lock_run
     lock_run="$(cat "$LOCK_DIR/runId" 2>/dev/null || true)"
     if [ "$lock_run" = "$RUN_ID" ]; then
-      rm -rf "$LOCK_DIR"
+      rm -rf "$LOCK_DIR" || true
     fi
   fi
   if [ -f "$STATUS_FILE" ] && [ "$(jq -r '.status // empty' "$STATUS_FILE" 2>/dev/null || true)" = "stopped" ]; then
@@ -539,7 +574,7 @@ if [ -d "${BACKTEST_ROOT}/runs" ]; then
     if [ "$stale_run" = "$RUN_ID" ] || [ "$stale_work" = "$WORK_DIR" ]; then
       continue
     fi
-    rm -rf -- "$stale_work"
+    safe_rm_tree "$stale_work" || true
   done
 fi
 
@@ -553,7 +588,7 @@ if [ -d "${BACKTEST_ROOT}/runs" ]; then
     for old in "${old_runs[@]}"; do
       [ -n "$old" ] || continue
       [ "$old" = "$RUN_ID" ] && continue
-      rm -rf "${BACKTEST_ROOT}/runs/${old}"
+      safe_rm_tree "${BACKTEST_ROOT}/runs/${old}" || true
     done
   fi
 fi

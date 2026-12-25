@@ -309,6 +309,20 @@ class TestSandboxPatchGuard(unittest.TestCase):
                     guard.verify_clean_dirs([with_fifo])
                 self.assertEqual(fifo_ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
 
+            # Unreadable (0111) subdirectory fails closed when non-root (os.walk onerror).
+            if os.geteuid() != 0:
+                unreadable = Path(tmp) / "with_unreadable"
+                hidden = unreadable / "hidden"
+                hidden.mkdir(parents=True)
+                (hidden / "sym").symlink_to(outside)
+                os.chmod(hidden, 0o111)
+                try:
+                    with self.assertRaises(guard.GuardError) as ur_ctx:
+                        guard.verify_clean_dirs([unreadable])
+                    self.assertEqual(ur_ctx.exception.exit_code, guard.EXIT_UNSUPPORTED)
+                finally:
+                    os.chmod(hidden, 0o700)
+
 
 if __name__ == "__main__":
     unittest.main()

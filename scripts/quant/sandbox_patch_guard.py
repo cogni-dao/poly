@@ -614,7 +614,14 @@ def verify_clean_dirs(dirs: list[Path]) -> dict[str, Any]:
                 "unsupported_candidate",
                 f"allowed path is not a regular non-symlink directory: {raw}",
             )
-        for dirpath, dirnames, filenames in os.walk(raw, followlinks=False):
+        def _fail_walk(exc: OSError) -> None:
+            raise GuardError(
+                EXIT_UNSUPPORTED,
+                "unsupported_candidate",
+                f"cannot traverse allowed directory {exc.filename or raw}: {exc.strerror or type(exc).__name__}",
+            ) from exc
+
+        for dirpath, dirnames, filenames in os.walk(raw, followlinks=False, onerror=_fail_walk):
             for name in (*dirnames, *filenames):
                 child = os.path.join(dirpath, name)
                 try:
