@@ -116,11 +116,26 @@ export function isMarketMakerEarlyLive(
 const FUTURE_SKEW_MS = 1_000;
 const EPS = 1e-9;
 /**
- * Polymarket settles fills to 1e-6 shares, so a full order can fill as 4.999999
- * or 5.000001. Tolerance around `inventoryCapShares` for that fill-rounding dust
- * (bug.5318, bug.5325); the same scale as `HEDGE_LOT_FLAT_EPS`.
+ * Legacy fill-rounding dust tolerance (`1e-4` sh) preserved for `v1` configs
+ * without `hedgeCapBasis: "unmatched"` (`ABSENT_IS_OLD`, bug.5318, bug.5325).
  */
-const CAP_DUST_SHARES = 1e-4;
+const LEGACY_CAP_DUST_SHARES = 1e-4;
+/**
+ * Polymarket CLOB settles maker fills with fractional USDC/share rounding up
+ * to ~$0.01 USDC (`<= 0.05` sh at the `0.20` band floor; live 48h prod dust
+ * across 548 fills: `4.999231`, `4.971831`, `5.02`, `0.035913`, max `<= $0.05`
+ * exposure, bug.5344). Shared with `HEDGE_LOT_FLAT_EPS` when `v2` or
+ * `hedgeCapBasis: "unmatched"` is active.
+ */
+const CAP_DUST_SHARES = 0.05;
+/** Single predicate gating the `0.05`-sh CLOB dust tolerance (`ABSENT_IS_OLD`). */
+function dustSharesFor(
+	config: Partial<Pick<MarketMakerConfig, "engineVersion" | "hedgeCapBasis">>,
+): number {
+	return config.engineVersion === "v2" || config.hedgeCapBasis === "unmatched"
+		? CAP_DUST_SHARES
+		: LEGACY_CAP_DUST_SHARES;
+}
 /** Tolerance in ticks when flooring a cap: 0.99 - 0.62 is 37 ticks, not 36. */
 const TICK_EPS = 1e-6;
 
@@ -962,7 +977,7 @@ export type PairHeldSide = {
 export type PairHeld = readonly [PairHeldSide, PairHeldSide];
 
 /** Unmatched shares at or under this count as flat for the lot-based hedge cap. */
-const HEDGE_LOT_FLAT_EPS = 1e-4;
+const HEDGE_LOT_FLAT_EPS = CAP_DUST_SHARES;
 /** Relative tolerance when lots must sum to their holding. */
 const HEDGE_LOT_SUM_TOLERANCE = 1e-6;
 
@@ -970,9 +985,11 @@ const HEDGE_LOT_SUM_TOLERANCE = 1e-6;
  * Heavy-side price basis for `hedgeCapBasis: "unmatched"`: the highest lot
  * price among the newest `unmatched` shares (FIFO: the oldest `held - unmatched`
  * shares are matched). A lot enters the window only above `HEDGE_LOT_FLAT_EPS`
- * shares, so ledger float dust never pulls in a neighbour lot; if no lot passes,
- * the newest lot's price. Null when the lots are missing or do not sum to the
- * holding.
+ * shares, so CLOB rounding slivers never pull in a neighbour lot; if no lot
+ * clears `HEDGE_LOT_FLAT_EPS` (e.g., `unmatched > 0.05` split across multiple
+ * sub-`0.05` partial fills), fall back to the highest lot price with
+ * `inWindow > EPS` so the heavy basis is never understated. Null when the lots
+ * are missing or do not sum to the holding.
  */
 export function unmatchedHeavyBasis(
 	heavy: PairHeldSide,
@@ -990,16 +1007,22 @@ export function unmatchedHeavyBasis(
 	}
 	let remaining = unmatched;
 	let basis: number | null = null;
+	let fallbackBasis: number | null = null;
 	for (let i = lots.length - 1; i >= 0 && remaining > 0; i--) {
 		const lot = lots[i] as MarketMakerHoldingLot;
 		const inWindow = Math.min(lot.shares, remaining);
 		remaining -= inWindow;
-		if (inWindow > HEDGE_LOT_FLAT_EPS) {
+		if (inWindow > EPS) {
 			const price = lot.costUsdc / lot.shares;
-			basis = basis === null ? price : Math.max(basis, price);
+			fallbackBasis =
+				fallbackBasis === null ? price : Math.max(fallbackBasis, price);
+			if (inWindow > HEDGE_LOT_FLAT_EPS) {
+				basis = basis === null ? price : Math.max(basis, price);
+			}
 		}
 	}
 	if (basis !== null) return basis;
+	if (fallbackBasis !== null) return fallbackBasis;
 	const newest = lots[lots.length - 1] as MarketMakerHoldingLot;
 	return newest.costUsdc / newest.shares;
 }
@@ -1175,18 +1198,20 @@ export function isV1BidStale(
 }
 
 /**
- * Hard bound on unmatched inventory (`v1`, bug.5325): withhold a side when
- * filling one full order of `orderSize` shares would push unmatched shares past
- * `cap` beyond `CAP_DUST_SHARES` fill-rounding dust. Flat sides
- * (`unmatched <= EPS`) stay eligible so `size > inventoryCap` still refuses
+ * Hard bound on unmatched inventory (`v1`/`v2`, bug.5325, bug.5344): withhold
+ * a side when filling one full order of `orderSize` shares would push unmatched
+ * shares past `cap` beyond `dustShares` fill-rounding dust. Flat sides
+ * (`unmatched <= flatEps`) stay eligible so `size > inventoryCap` still refuses
  * `below_floor` (`inventory_cap_floor`) instead of quoting one leg.
  */
 function sideExceedsInventoryCap(
 	unmatched: number,
 	orderSize: number,
 	cap: number,
+	dustShares = LEGACY_CAP_DUST_SHARES,
 ): boolean {
-	return unmatched > EPS && unmatched + orderSize > cap + CAP_DUST_SHARES;
+	const flatEps = dustShares === CAP_DUST_SHARES ? CAP_DUST_SHARES : EPS;
+	return unmatched > flatEps && unmatched + orderSize > cap + dustShares;
 }
 
 function commonOrderSizeFor(
@@ -1249,7 +1274,12 @@ function computeHedgeCap(
 	held: PairHeld,
 	unmatchedShares: readonly [number, number],
 	scale: number,
-	config: Partial<Pick<MarketMakerConfig, "maxHedgePairSum" | "hedgeCapBasis">>,
+	config: Partial<
+		Pick<
+			MarketMakerConfig,
+			"engineVersion" | "maxHedgePairSum" | "hedgeCapBasis"
+		>
+	>,
 ): {
 	readonly heavyIdx: 0 | 1 | null;
 	readonly hedgeCapTicks: number | null;
@@ -1259,12 +1289,13 @@ function computeHedgeCap(
 		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
 	let hedgeCapTicks: number | null = null;
 	let hedgeLotsUnknown = false;
-	// `hedgeCapBasis: "unmatched"` (bug.5273): unmatched shares at or under the
-	// flat epsilon are float dust, so the market counts as flat and takes no cap.
+	// Under `v2` or `hedgeCapBasis: "unmatched"` (bug.5273, bug.5344), unmatched
+	// shares at or under `CAP_DUST_SHARES` (0.05) are CLOB rounding dust, so the
+	// market counts as flat and takes no hedge cap.
 	const flatForLotCap =
-		config.hedgeCapBasis === "unmatched" &&
+		(config.engineVersion === "v2" || config.hedgeCapBasis === "unmatched") &&
 		heavyIdx !== null &&
-		unmatchedShares[heavyIdx] <= HEDGE_LOT_FLAT_EPS;
+		unmatchedShares[heavyIdx] <= dustSharesFor(config);
 	if (
 		config.maxHedgePairSum !== undefined &&
 		heavyIdx !== null &&
@@ -1384,12 +1415,14 @@ function pricePairBidsV1(
 		);
 		return { bidTicks: ticks, hedgeCapBound: capBound };
 	};
+	const dustShares = dustSharesFor(config);
 	let heavyWithheld =
 		heavyIdx !== null &&
 		sideExceedsInventoryCap(
 			unmatchedShares[heavyIdx],
 			Math.ceil(baseSizeShares - EPS),
 			capDenom,
+			dustShares,
 		);
 	let settled = priceFor(heavyWithheld);
 	if (heavyIdx !== null && !heavyWithheld) {
@@ -1406,6 +1439,7 @@ function pricePairBidsV1(
 				unmatchedShares[heavyIdx],
 				orderSizeWithBoth,
 				capDenom,
+				dustShares,
 			)
 		) {
 			heavyWithheld = true;
@@ -1566,7 +1600,7 @@ function pricePairBidsV2(
 		held,
 		unmatchedShares,
 		scale,
-		config,
+		{ ...config, engineVersion: "v2" },
 	);
 	const fairA = fromTicksFlexible(legs.fairATicks, scale);
 	const isExtremeOdds =
@@ -1605,6 +1639,7 @@ function pricePairBidsV2(
 				unmatchedShares[heavyIdx],
 				Math.ceil(baseSizeShares - EPS),
 				capDenom,
+				CAP_DUST_SHARES,
 			));
 	let settled = priceFor(heavyWithheld);
 	if (heavyIdx !== null && !heavyWithheld) {
@@ -1621,6 +1656,7 @@ function pricePairBidsV2(
 				unmatchedShares[heavyIdx],
 				orderSizeWithBoth,
 				capDenom,
+				CAP_DUST_SHARES,
 			)
 		) {
 			heavyWithheld = true;
@@ -2240,7 +2276,7 @@ function planQuotes(
 			}
 		}
 		const hedgeSide = activeSides[0];
-		const hedgeFloorAllowed =
+		const hedgeReducesRisk =
 			isV2 &&
 			activeSides.length === 1 &&
 			hedgeSide !== undefined &&
@@ -2248,10 +2284,17 @@ function planQuotes(
 			pricedLegs.hedgeCapTicks !== null &&
 			!pricedLegs.hedgeLotsUnknown &&
 			Math.max(0, size - unmatchedShares[heavyWithheldIdx]) <=
-				Math.min(inventoryCap, unmatchedShares[heavyWithheldIdx]) +
-					CAP_DUST_SHARES &&
+				unmatchedShares[heavyWithheldIdx] + CAP_DUST_SHARES &&
 			size * fromTicks(hedgeSide.bidTicks, scale) <=
 				unmatchedShares[heavyWithheldIdx] + CAP_DUST_SHARES;
+		if (isV2 && pricedLegs.extremeOddsHedgeOnly && !hedgeReducesRisk) {
+			return refuse(input, "extreme_odds", "fair_outside_band", priced);
+		}
+		const hedgeFloorAllowed =
+			hedgeReducesRisk &&
+			heavyWithheldIdx !== null &&
+			Math.max(0, size - unmatchedShares[heavyWithheldIdx]) <=
+				inventoryCap + CAP_DUST_SHARES;
 		if (size > inventoryCap + EPS && !hedgeFloorAllowed) {
 			return refuse(input, "below_floor", "inventory_cap_floor", priced);
 		}
@@ -2345,8 +2388,14 @@ function planQuotes(
 			sizeUsdc: roundUsdc(limitPrice * size),
 		};
 	});
+	const riskFlatEps =
+		isV2 || config.hedgeCapBasis === "unmatched" ? CAP_DUST_SHARES : EPS;
 	const heavyIdx: 0 | 1 | null =
-		unmatchedShares[0] > EPS ? 0 : unmatchedShares[1] > EPS ? 1 : null;
+		unmatchedShares[0] > riskFlatEps
+			? 0
+			: unmatchedShares[1] > riskFlatEps
+				? 1
+				: null;
 	const heavyTokenId =
 		heavyIdx === null ? null : allSides[heavyIdx].token.tokenId;
 	const lightTokenId =

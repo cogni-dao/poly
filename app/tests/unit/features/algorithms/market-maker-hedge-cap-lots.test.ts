@@ -227,15 +227,16 @@ describe("config.hedgeCapBasis unmatched (bug.5273)", () => {
 		expect(flat.diagnostics).not.toHaveProperty("hedgeLotsUnknown");
 	});
 
-	it("falls to the newest lot's price when no lot clears the window threshold (U = 2e-4 across a lot boundary)", () => {
+	it("falls back to max price across inWindow > EPS lots when U > 0.05 splits across sub-0.05 partial fills (bug.5344)", () => {
 		const holdings = [
 			{
 				tokenId: A,
-				shares: 10.0002,
-				costUsdc: 2.0 + 0.2 * 5.0002,
+				shares: 10.06,
+				costUsdc: 2.0 + 5.03 * 0.7 + 0.03 * 0.2,
 				lots: [
 					{ shares: 5, costUsdc: 2.0 },
-					{ shares: 5.0002, costUsdc: 0.2 * 5.0002 },
+					{ shares: 5.03, costUsdc: 5.03 * 0.7 },
+					{ shares: 0.03, costUsdc: 0.03 * 0.2 },
 				],
 			},
 			{
@@ -245,8 +246,51 @@ describe("config.hedgeCapBasis unmatched (bug.5273)", () => {
 				lots: [{ shares: 10, costUsdc: 7.4 }],
 			},
 		];
-		// Heavy A 10.0002, light B 10: U = 2e-4, inside the newest 0.20 lot, above the flat threshold.
-		expect(bidOf(planTwoSidedQuotes(input(holdings), UNMATCHED), B)).toBe(0.74);
+		// Heavy A 10.06, light B 10: U = 0.06 (> 0.05), split 0.03 @ 0.20 and 0.03 @ 0.70.
+		// Neither lot alone exceeds 0.05, so fallback takes max(0.20, 0.70) = 0.70 -> cap 0.26 (never 0.74).
+		expect(bidOf(planTwoSidedQuotes(input(holdings), UNMATCHED), B)).toBe(0.26);
+	});
+
+	it("CLOB rounding sliver (0.028169 sh) neither pulls in an older expensive lot nor caps a flat market (bug.5344)", () => {
+		const sliverWindow = [
+			{
+				tokenId: A,
+				shares: 10,
+				costUsdc: 3.0,
+				lots: [
+					{ shares: 5, costUsdc: 2.0 },
+					{ shares: 5, costUsdc: 1.0 },
+				],
+			},
+			{
+				tokenId: B,
+				shares: 4.971831,
+				costUsdc: 4.971831 * 0.74,
+				lots: [{ shares: 4.971831, costUsdc: 4.971831 * 0.74 }],
+			},
+		];
+		// u = 5.028169: 0.028169 <= 0.05 does NOT pull the 0.40 lot into the window; basis stays 0.20 -> bid 0.74.
+		expect(bidOf(planTwoSidedQuotes(input(sliverWindow), UNMATCHED), B)).toBe(
+			0.74,
+		);
+
+		const flatDust = [
+			{
+				tokenId: A,
+				shares: 15,
+				costUsdc: 15 * 0.5, // vwap 0.50 -> cap would be 0.46 if not flat
+				lots: [{ shares: 15, costUsdc: 15 * 0.5 }],
+			},
+			{
+				tokenId: B,
+				shares: 14.971831,
+				costUsdc: 14.971831 * 0.74,
+				lots: [{ shares: 14.971831, costUsdc: 14.971831 * 0.74 }],
+			},
+		];
+		const flatPlan = planTwoSidedQuotes(input(flatDust), UNMATCHED);
+		expect(bidOf(flatPlan, B)).toBe(0.74);
+		expect(flatPlan.diagnostics).not.toHaveProperty("hedgeLotsUnknown");
 	});
 
 	it("works with the heavy token at index 1 (B): cap 0.20 against the unmatched 0.76 lot, today's 0.23", () => {
