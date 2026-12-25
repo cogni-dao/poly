@@ -96,6 +96,9 @@ export type MarketMakerMetadataReader = (
 	tokenId: string,
 ) => Promise<MarketMakerTokenMetadata | null>;
 
+/** Upstream series live-telemetry capability inferred at the adapter boundary (bug.5345). */
+export type MarketMakerGameLifecycleFeed = "live" | "none" | "unknown";
+
 /**
  * One game market (a moneyline or a total line) with its game state, as the
  * market list reports it. The Gamma reader
@@ -119,6 +122,10 @@ export interface MarketMakerGameMarket {
 	readonly tickSize?: number | null;
 	/** The sport tag the list read it under (`soccer`, `nba`). */
 	readonly sportTag?: string | null;
+	/** Gamma nested event `seriesSlug` (lowercase), when provided by the adapter. */
+	readonly seriesSlug?: string | null;
+	/** Cached upstream series telemetry capability (`live` | `none` | `unknown`). */
+	readonly lifecycleFeed?: MarketMakerGameLifecycleFeed;
 	/** Gamma's best bid and ask of the first outcome (task.1791071081). */
 	readonly bestBid?: number | null;
 	readonly bestAsk?: number | null;
@@ -348,6 +355,7 @@ export type MarketMakerUniverseExclusion =
 	| "not_accepting_orders"
 	| "no_game_state"
 	| "ended"
+	| "no_live_feed"
 	| "pre_game"
 	| "no_live_period"
 	| "tick_not_001"
@@ -382,7 +390,9 @@ const compareIds = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  * Pure (task.1791071081): the ranked universe. Every listed market is either
  * eligible or excluded with one reason, checked in this order: `duplicate`
  * (a condition listed twice keeps the period-gated/tagged row), `closed`,
- * `not_accepting_orders`, `no_game_state`, `ended`, `pre_game` (live stage
+ * `not_accepting_orders`, `no_game_state`, `ended`, `no_live_feed` (both stages:
+ * adapter confirmed closed past events carry no live/ended/score/period
+ * telemetry), `pre_game` (live stage
  * only: start in the future or a not-started period), `no_live_period` (live
  * stage only: period-gated markets without normalized `live` + `ended: false`),
  * `tick_not_001`, `unsupported_shape` (not exactly two outcome tokens),
@@ -434,6 +444,7 @@ export function buildMarketMakerUniverse(
 			exclude(game, "no_game_state");
 		else if (game.state.ended === true || game.lifecyclePhase === "terminal")
 			exclude(game, "ended");
+		else if (game.lifecycleFeed === "none") exclude(game, "no_live_feed");
 		else if (
 			stage === "live" &&
 			(!Number.isFinite(startedAtMs) ||

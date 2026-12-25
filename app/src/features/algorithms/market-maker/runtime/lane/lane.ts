@@ -363,7 +363,8 @@ type RevokeReason =
 	| "lane_stop"
 	| "lane_inactive"
 	| "deferred_dropped"
-	| "entry_abandoned";
+	| "entry_abandoned"
+	| "no_live_feed";
 
 /** Live games start within this window before now; the list read is bounded to it. */
 const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
@@ -632,6 +633,9 @@ function classifyMarketScheduleAndState(input: {
 	}
 	if (market.closed === true) {
 		return { kind: "fatal", reason: "market_closed" };
+	}
+	if (market.lifecycleFeed === "none") {
+		return { kind: "fatal", reason: "no_live_feed" };
 	}
 	if (market.acceptingOrders !== true) {
 		return { kind: "fatal", reason: "not_accepting_orders" };
@@ -1719,9 +1723,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		candidate: { eventId: string; ready: boolean },
 		observedAtMs: number,
 		failure: ReadinessFailure,
+		revokeReason: RevokeReason = "readiness_lost",
 	): void {
 		if (candidate.ready) {
-			revoke(conditionId, "unarmed", "readiness_lost");
+			revoke(conditionId, "unarmed", revokeReason);
 			log.info(
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
@@ -1844,23 +1849,31 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						"maker live entry candidate dropped",
 					);
 				}
-				loseReadiness(conditionId, candidate, read.observedAtMs, {
-					reason: decision.reason,
-					...(decision.bookAgeMs === undefined
-						? {}
-						: { bookAgeMs: decision.bookAgeMs }),
-				});
+				const isNoLiveFeed = decision.reason === "no_live_feed";
+				loseReadiness(
+					conditionId,
+					candidate,
+					read.observedAtMs,
+					{
+						reason: decision.reason,
+						...(decision.bookAgeMs === undefined
+							? {}
+							: { bookAgeMs: decision.bookAgeMs }),
+					},
+					isNoLiveFeed ? "no_live_feed" : "readiness_lost",
+				);
 				const dropPeriod = normalizedPeriod(read.market?.state?.period);
 				const preservePreStartSlot =
-					read.observedAtMs < candidate.startMs ||
-					isWithinDelayedPreStartWindow({
-						period: dropPeriod,
-						ended: read.market?.state?.ended,
-						nowMs: read.observedAtMs,
-						startMs: candidate.startMs,
-					});
+					!isNoLiveFeed &&
+					(read.observedAtMs < candidate.startMs ||
+						isWithinDelayedPreStartWindow({
+							period: dropPeriod,
+							ended: read.market?.state?.ended,
+							nowMs: read.observedAtMs,
+							startMs: candidate.startMs,
+						}));
 				if (!preservePreStartSlot) {
-					discard(conditionId, "start_passed");
+					discard(conditionId, isNoLiveFeed ? "no_live_feed" : "start_passed");
 					emitSlateSnapshot(now());
 				}
 				return;
@@ -2641,6 +2654,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const liveCandidates = eligible.filter(
 			(m) =>
 				isLiveEntryCandidate(m) &&
+				m.lifecycleFeed !== "none" &&
 				m.lifecyclePhase === "live" &&
 				isEntryTransitionLive({
 					requiresLivePeriod: m.requiresLivePeriod === true,

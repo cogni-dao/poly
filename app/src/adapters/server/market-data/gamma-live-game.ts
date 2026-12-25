@@ -158,6 +158,65 @@ const GAMMA_NOT_STARTED_PERIODS: ReadonlySet<string> = new Set([
 	"SCHEDULED",
 	"NOT_STARTED",
 ]);
+/** Series lifecycle-feed probe bounds (bug.5345): zero sport-name literals. */
+const LIFECYCLE_FEED_CLOSED_LIMIT = 25;
+const LIFECYCLE_FEED_PAST_START_BUFFER_MS = 24 * 3_600_000;
+const LIFECYCLE_FEED_MIN_CLOSED_SAMPLE = 3;
+const LIFECYCLE_FEED_KNOWN_TTL_MS = 6 * 3_600_000;
+const LIFECYCLE_FEED_UNKNOWN_TTL_MS = 5 * 60_000;
+const LIFECYCLE_FEED_PROBE_CONCURRENCY = 4;
+const LIFECYCLE_FEED_PROBE_ERROR_LOG_EVERY_MS = 60_000;
+
+/** Upstream series telemetry capability inferred from closed past events (bug.5345). */
+export type GammaMarketLifecycleFeed = "live" | "none" | "unknown";
+
+const GammaSeriesClosedEventsSchema = z.array(
+	z
+		.object({
+			startTime: z.string().nullish(),
+			ended: z.boolean().nullish(),
+			period: z.string().nullish(),
+			score: z.string().nullish(),
+			finishedTimestamp: z.string().nullish(),
+		})
+		.passthrough(),
+);
+
+/**
+ * Pure (bug.5345): classify whether a Gamma series emits live/final telemetry
+ * from its recent closed events. Only events whose `startTime` is at least 24 h
+ * before `nowMs` count (clears future cancelled `-old` rows without relying on
+ * 7-day padded `endDate`). Any telemetry -> `"live"`; `>= 3` past closed events
+ * with zero telemetry -> `"none"`; fewer than 3 past events (e.g. brand-new
+ * league or high-volume `>25/day` series) -> `"unknown"` (fail-safe).
+ */
+export function classifySeriesLifecycleFeedFromEvents(
+	events: readonly {
+		readonly startTime?: string | null | undefined;
+		readonly ended?: boolean | null | undefined;
+		readonly period?: string | null | undefined;
+		readonly score?: string | null | undefined;
+		readonly finishedTimestamp?: string | null | undefined;
+	}[],
+	nowMs: number,
+): GammaMarketLifecycleFeed {
+	const cutoffMs = nowMs - LIFECYCLE_FEED_PAST_START_BUFFER_MS;
+	let pastCount = 0;
+	for (const event of events) {
+		const startMs = event.startTime ? Date.parse(event.startTime) : Number.NaN;
+		if (!Number.isFinite(startMs) || startMs > cutoffMs) continue;
+		pastCount += 1;
+		const normalizedPeriod = event.period?.trim().toUpperCase() || null;
+		const hasTelemetry =
+			event.ended === true ||
+			(event.finishedTimestamp?.trim() ?? "") !== "" ||
+			(event.score?.trim() ?? "") !== "" ||
+			(normalizedPeriod !== null &&
+				!GAMMA_NOT_STARTED_PERIODS.has(normalizedPeriod));
+		if (hasTelemetry) return "live";
+	}
+	return pastCount >= LIFECYCLE_FEED_MIN_CLOSED_SAMPLE ? "none" : "unknown";
+}
 const GAMMA_TERMINAL_OR_POSTPONED_PERIODS: ReadonlySet<string> = new Set([
 	"POST",
 	"PPD",
@@ -318,6 +377,7 @@ const GammaGameMarketSchema = z
 						id: z.union([z.string(), z.number()]).transform(String),
 						title: z.string().nullish(),
 						slug: z.string().nullish(),
+						seriesSlug: z.string().nullish(),
 						startTime: z.string().nullish(),
 						live: z.boolean().nullish(),
 						ended: z.boolean().nullish(),
@@ -355,6 +415,10 @@ export interface GammaMarketGame {
 	readonly tickSize: number | null;
 	/** The sport tag the list read it under (`soccer`, `nba`), else the `eventSlug` league prefix. */
 	readonly sportTag: string | null;
+	/** Gamma nested event `seriesSlug` (lowercase), used for lifecycle-feed capability checks. */
+	readonly seriesSlug?: string | null;
+	/** Cached upstream series telemetry capability (`live` | `none` | `unknown`). */
+	readonly lifecycleFeed?: GammaMarketLifecycleFeed;
 	/** Adapter-normalized lifecycle stage (`pre_start` | `live` | `terminal`). */
 	readonly lifecyclePhase?: GammaMarketLifecyclePhase;
 	/** True when this market belongs to a period-gated feed (e.g. Gamma soccer tag `100350`). */
@@ -469,6 +533,7 @@ export function parseGammaMarketGames(
 			volumeUsd: market.volumeNum ?? null,
 			tickSize: market.orderPriceMinTickSize ?? null,
 			sportTag,
+			seriesSlug: event?.seriesSlug?.trim().toLowerCase() || null,
 			lifecyclePhase: lifecycle.lifecyclePhase,
 			requiresLivePeriod: lifecycle.requiresLivePeriod,
 			openingLive: lifecycle.openingLive,
@@ -502,6 +567,13 @@ export interface GammaLiveGameClientConfig {
 	readonly now?: () => number;
 	/** Maximum LRU entries per internal sport/period cache (default 25,000). */
 	readonly maxCacheEntries?: number;
+	/** Optional throttled hook for `/events?series_slug=` lifecycle-feed probe errors (bug.5345). */
+	readonly onLifecycleFeedProbeError?: (event: {
+		readonly seriesSlug: string;
+		readonly reason: string;
+		readonly status: number | null;
+		readonly errorCount: number;
+	}) => void;
 }
 
 export class GammaLiveGameClient {
@@ -510,9 +582,20 @@ export class GammaLiveGameClient {
 	private readonly fetchImpl: typeof fetch;
 	private readonly now: () => number;
 	private readonly maxCacheEntries: number;
+	private readonly onLifecycleFeedProbeError?: GammaLiveGameClientConfig["onLifecycleFeedProbeError"];
 	private readonly sportTagByCondition = new Map<string, string>();
 	private readonly periodGatedByCondition = new Set<string>();
 	private readonly periodGatedByEvent = new Set<string>();
+	private readonly lifecycleFeedCache = new Map<
+		string,
+		{ value: GammaMarketLifecycleFeed; expiresAtMs: number }
+	>();
+	private readonly lifecycleFeedInFlight = new Map<
+		string,
+		Promise<GammaMarketLifecycleFeed>
+	>();
+	private readonly lifecycleFeedErrorLoggedAtMs = new Map<string, number>();
+	private lifecycleFeedProbeErrorCount = 0;
 	/** bug.5338: monotonic `_cb` nonce so CloudFront max-age=300 cannot serve stale reads. */
 	private lastCacheBust = 0;
 
@@ -525,6 +608,12 @@ export class GammaLiveGameClient {
 			0,
 			Math.floor(config?.maxCacheEntries ?? DEFAULT_GAMMA_CACHE_MAX_ENTRIES),
 		);
+		this.onLifecycleFeedProbeError = config?.onLifecycleFeedProbeError;
+	}
+
+	/** Total failed `/events?series_slug=` lifecycle-feed probes observed by this client. */
+	get lifecycleFeedProbeErrors(): number {
+		return this.lifecycleFeedProbeErrorCount;
 	}
 
 	private touchMap(map: Map<string, string>, key: string, value: string): void {
@@ -717,6 +806,115 @@ export class GammaLiveGameClient {
 		return String(this.lastCacheBust);
 	}
 
+	private touchLru<V>(map: Map<string, V>, key: string, value: V): void {
+		if (this.maxCacheEntries <= 0) return;
+		map.delete(key);
+		map.set(key, value);
+		while (map.size > this.maxCacheEntries) {
+			const oldest = map.keys().next().value;
+			if (oldest === undefined) break;
+			map.delete(oldest);
+		}
+	}
+
+	private getCachedLifecycleFeed(
+		seriesSlug: string | null | undefined,
+		nowMs: number,
+	): GammaMarketLifecycleFeed | undefined {
+		if (!seriesSlug) return undefined;
+		const entry = this.lifecycleFeedCache.get(seriesSlug);
+		if (!entry) return undefined;
+		if (entry.expiresAtMs <= nowMs) {
+			this.lifecycleFeedCache.delete(seriesSlug);
+			return undefined;
+		}
+		this.touchLru(this.lifecycleFeedCache, seriesSlug, entry);
+		return entry.value;
+	}
+
+	private setCachedLifecycleFeed(
+		seriesSlug: string,
+		value: GammaMarketLifecycleFeed,
+		nowMs: number,
+	): void {
+		const ttl =
+			value === "unknown"
+				? LIFECYCLE_FEED_UNKNOWN_TTL_MS
+				: LIFECYCLE_FEED_KNOWN_TTL_MS;
+		this.touchLru(this.lifecycleFeedCache, seriesSlug, {
+			value,
+			expiresAtMs: nowMs + ttl,
+		});
+	}
+
+	private recordLifecycleFeedProbeError(
+		seriesSlug: string,
+		error: unknown,
+		nowMs: number,
+	): void {
+		this.lifecycleFeedProbeErrorCount += 1;
+		if (!this.onLifecycleFeedProbeError) return;
+		const lastLoggedAt = this.lifecycleFeedErrorLoggedAtMs.get(seriesSlug);
+		if (
+			lastLoggedAt !== undefined &&
+			nowMs - lastLoggedAt < LIFECYCLE_FEED_PROBE_ERROR_LOG_EVERY_MS
+		) {
+			return;
+		}
+		this.touchLru(this.lifecycleFeedErrorLoggedAtMs, seriesSlug, nowMs);
+		const raw = error instanceof Error ? error.message : String(error);
+		const statusMatch = /^gamma_http_(\d+)$/.exec(raw);
+		const status = statusMatch ? Number(statusMatch[1]) : null;
+		this.onLifecycleFeedProbeError({
+			seriesSlug,
+			reason: status !== null ? `gamma_http_${status}` : raw || "unknown",
+			status,
+			errorCount: this.lifecycleFeedProbeErrorCount,
+		});
+	}
+
+	/**
+	 * Cached, single-flight, non-throwing probe for whether a Gamma `seriesSlug`
+	 * emits live/final telemetry on closed past events (bug.5345). Omits `_cb`
+	 * because historical closed rows are slow-changing and keep CDN caching.
+	 */
+	resolveSeriesLifecycleFeed(
+		seriesSlug: string,
+	): Promise<GammaMarketLifecycleFeed> {
+		const key = seriesSlug.trim().toLowerCase();
+		if (!key) return Promise.resolve("unknown");
+		const cached = this.getCachedLifecycleFeed(key, this.now());
+		if (cached !== undefined) return Promise.resolve(cached);
+		const inFlight = this.lifecycleFeedInFlight.get(key);
+		if (inFlight) return inFlight;
+		const url = new URL("/events", this.baseUrl);
+		url.searchParams.set("series_slug", key);
+		url.searchParams.set("closed", "true");
+		url.searchParams.set("limit", String(LIFECYCLE_FEED_CLOSED_LIMIT));
+		url.searchParams.set("order", "startTime");
+		url.searchParams.set("ascending", "false");
+		const probe: Promise<GammaMarketLifecycleFeed> = this.fetchJson(url)
+			.then((body) => {
+				const events = GammaSeriesClosedEventsSchema.parse(body);
+				const feed = classifySeriesLifecycleFeedFromEvents(events, this.now());
+				this.setCachedLifecycleFeed(key, feed, this.now());
+				return feed;
+			})
+			.catch((error: unknown) => {
+				const nowMs = this.now();
+				this.recordLifecycleFeedProbeError(key, error, nowMs);
+				this.setCachedLifecycleFeed(key, "unknown", nowMs);
+				return "unknown" as const;
+			})
+			.finally(() => {
+				if (this.lifecycleFeedInFlight.get(key) === probe) {
+					this.lifecycleFeedInFlight.delete(key);
+				}
+			});
+		this.lifecycleFeedInFlight.set(key, probe);
+		return probe;
+	}
+
 	/**
 	 * The game state of one condition's market; null when Gamma has no such market.
 	 * A caller that finds a read of the same condition in flight joins it (and calls
@@ -740,10 +938,30 @@ export class GammaLiveGameClient {
 		// keeping bug.5316 single-flight so joiners share one request and nonce.
 		url.searchParams.set("_cb", this.nextCacheBust());
 		const read: Promise<GammaMarketGame | null> = this.read(url)
-			.then(
-				(games) =>
-					games.find((game) => game.conditionId.toLowerCase() === key) ?? null,
-			)
+			.then(async (games) => {
+				const game =
+					games.find((row) => row.conditionId.toLowerCase() === key) ?? null;
+				if (!game?.seriesSlug) return game;
+				const nowMs = this.now();
+				const cachedFeed = this.getCachedLifecycleFeed(game.seriesSlug, nowMs);
+				if (cachedFeed !== undefined) {
+					return { ...game, lifecycleFeed: cachedFeed };
+				}
+				const startedAtMs = game.state?.startedAt
+					? Date.parse(game.state.startedAt)
+					: Number.NaN;
+				if (
+					game.lifecyclePhase === "pre_start" &&
+					Number.isFinite(startedAtMs) &&
+					startedAtMs <= nowMs
+				) {
+					const lifecycleFeed = await this.resolveSeriesLifecycleFeed(
+						game.seriesSlug,
+					);
+					return { ...game, lifecycleFeed };
+				}
+				return game;
+			})
 			.finally(() => {
 				if (this.marketReadsInFlight.get(key) === read)
 					this.marketReadsInFlight.delete(key);
@@ -1090,8 +1308,58 @@ export class GammaLiveGameClient {
 				);
 			}
 		});
+		const dedupedMarkets = [...out.values()];
+		// bug.5345: resolve distinct seriesSlug lifecycle feeds from deduped
+		// non-closed, non-terminal rows only (zero redundant probes).
+		const slugsToResolve = [
+			...new Set(
+				dedupedMarkets
+					.filter(
+						(game) =>
+							game.closed !== true &&
+							game.state?.ended !== true &&
+							game.lifecyclePhase !== "terminal" &&
+							typeof game.seriesSlug === "string" &&
+							game.seriesSlug.length > 0,
+					)
+					.map((game) => game.seriesSlug as string),
+			),
+		];
+		if (slugsToResolve.length > 0) {
+			const resolvedFeeds = new Map<string, GammaMarketLifecycleFeed>();
+			const nowMs = this.now();
+			const uncached: string[] = [];
+			for (const slug of slugsToResolve) {
+				const cached = this.getCachedLifecycleFeed(slug, nowMs);
+				if (cached !== undefined) resolvedFeeds.set(slug, cached);
+				else uncached.push(slug);
+			}
+			for (
+				let i = 0;
+				i < uncached.length;
+				i += LIFECYCLE_FEED_PROBE_CONCURRENCY
+			) {
+				const batch = uncached.slice(i, i + LIFECYCLE_FEED_PROBE_CONCURRENCY);
+				const settled = await Promise.all(
+					batch.map(
+						async (slug) =>
+							[slug, await this.resolveSeriesLifecycleFeed(slug)] as const,
+					),
+				);
+				for (const [slug, feed] of settled) resolvedFeeds.set(slug, feed);
+			}
+			for (let i = 0; i < dedupedMarkets.length; i++) {
+				const game = dedupedMarkets[i] as GammaMarketGame;
+				const feed = game.seriesSlug
+					? resolvedFeeds.get(game.seriesSlug)
+					: undefined;
+				if (feed !== undefined) {
+					dedupedMarkets[i] = { ...game, lifecycleFeed: feed };
+				}
+			}
+		}
 		return {
-			markets: [...out.values()],
+			markets: dedupedMarkets,
 			truncatedByType,
 			pageCapRows: GAMMA_UNIVERSE_PAGE_CAP_ROWS,
 			bands,
