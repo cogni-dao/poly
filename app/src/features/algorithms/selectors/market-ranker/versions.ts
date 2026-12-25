@@ -52,6 +52,8 @@ export const MARKET_RANKER_V1_4 = "market-ranker/v1.4";
 export const MARKET_RANKER_V1_5 = "market-ranker/v1.5";
 /** task.1791071305: v1.5 removing megaWall penalty (liquidityCapUsd=1M, megaWallPenaltyPerDecade=0), turnover vol/liq distortion (turnoverWeight=0), and 0.50 coin-flip centrality bias (oddsCentralityWeight=0). */
 export const MARKET_RANKER_V1_6 = "market-ranker/v1.6";
+/** task.1791071307: v1.6 market types restricted to moneyline and totals (drops spreads). */
+export const MARKET_RANKER_V1_7 = "market-ranker/v1.7";
 
 const MARKET_RANKER_V1_4_CONFIG: MarketRankerConfig = Object.freeze({
 	...MARKET_RANKER_CONFIG,
@@ -122,6 +124,8 @@ export const MARKET_RANKER_VERSIONS: Readonly<
 	[MARKET_RANKER_V1_5]: MARKET_RANKER_V1_5_CONFIG,
 	/** task.1791071305: v1.5 without megaWall, turnover vol/liq distortion, or 0.50 coin-flip centrality bias (RN1-O1/O3 falsifier). */
 	[MARKET_RANKER_V1_6]: MARKET_RANKER_V1_6_CONFIG,
+	/** task.1791071307: v1.6 without spreads (moneyline and totals only). */
+	[MARKET_RANKER_V1_7]: MARKET_RANKER_V1_6_CONFIG,
 });
 
 /**
@@ -136,6 +140,7 @@ export const MARKET_RANKER_MARKET_TYPES: Readonly<
 	[MARKET_RANKER_V1_4]: Object.freeze(["moneyline", "spreads", "totals"]),
 	[MARKET_RANKER_V1_5]: Object.freeze(["moneyline", "spreads", "totals"]),
 	[MARKET_RANKER_V1_6]: Object.freeze(["moneyline", "spreads", "totals"]),
+	[MARKET_RANKER_V1_7]: Object.freeze(["moneyline", "totals"]),
 });
 
 /**
@@ -148,6 +153,7 @@ export const MARKET_RANKER_MAX_MARKETS_PER_EVENT: Readonly<
 > = Object.freeze({
 	[MARKET_RANKER_V1_5]: 1,
 	[MARKET_RANKER_V1_6]: 1,
+	[MARKET_RANKER_V1_7]: 1,
 });
 
 /** The version an account without `market.version` runs. Frozen; a test pins it. */
