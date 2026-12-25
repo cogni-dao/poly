@@ -129,8 +129,12 @@ export function makeWrapPublicRoute(deps: WrapPublicRouteDeps) {
         // Call handler
         const response = await handler(ctx, request, context);
 
-        // Auto-apply cache headers to successful responses
-        if (response.status >= 200 && response.status < 300) {
+        // Auto-apply cache headers to successful responses unless the handler set its own (e.g. POST no-store).
+        if (
+          response.status >= 200 &&
+          response.status < 300 &&
+          !response.headers.has("Cache-Control")
+        ) {
           response.headers.set(
             "Cache-Control",
             `public, max-age=${cacheTtl}, stale-while-revalidate=${swr}`

@@ -1,0 +1,13 @@
+# Trusted home nodes whose short-lived EdDSA service assertions this node verifies.
+# Keyed by DEPLOY_ENVIRONMENT. A missing environment section means no trusted homes (fail closed).
+# Public issuer origins and JWKS URIs only — no secrets live here.
+candidate-a:
+  trusted_homes:
+    - issuer: "https://test.cognidao.org"
+      jwks_uri: "https://test.cognidao.org/.well-known/jwks.json"
+      services: ["git-review", "merge-gate"]
+production:
+  trusted_homes:
+    - issuer: "https://cognidao.org"
+      jwks_uri: "https://cognidao.org/.well-known/jwks.json"
+      services: ["git-review", "merge-gate"]

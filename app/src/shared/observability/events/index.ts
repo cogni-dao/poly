@@ -129,6 +129,10 @@ export const EVENT_NAMES = {
 	WORK_ITEMS_ARTIFACT_RECORDED: "work.items.artifact_recorded",
 	WORK_ITEMS_ARTIFACT_REFUSED: "work.items.artifact_refused",
 	WORK_ITEMS_ARTIFACTS_READ: "work.items.artifacts_read",
+	WORK_ITEMS_MERGE_READINESS_READ: "work.items.merge_readiness_read",
+	// Service assertions from trusted home nodes (no tokens logged).
+	SERVICE_AUTH_VERIFIED: "service_auth.verified",
+	SERVICE_AUTH_REJECTED: "service_auth.rejected",
 	KNOWLEDGE_HISTORY_READ: "knowledge.history_read",
 	KNOWLEDGE_CONTRIBUTION_DIFF_SUCCESS: "knowledge.contribution.diff_success",
 	// task.1791071012: a written metric spec refused at authoring; metricId, reason and issue paths only, never stored values.

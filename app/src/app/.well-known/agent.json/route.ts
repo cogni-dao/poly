@@ -111,6 +111,7 @@ export async function GET(request: Request) {
 		},
 		registrationUrl: `${origin}/api/v1/agent/register`,
 		auth: { type: "bearer", keyPrefix: "cogni_ag_sk_v1_" },
+		workMergeReadinessContract: "work.merge-readiness.v1",
 		endpoints: {
 			openapi: `${origin}/openapi.json`,
 			completions: `${origin}/api/v1/chat/completions`,
@@ -125,6 +126,8 @@ export async function GET(request: Request) {
 			workItemHeartbeat: `${origin}/api/v1/work/items/{id}/heartbeat`,
 			workItemCoordination: `${origin}/api/v1/work/items/{id}/coordination`,
 			workItemArtifacts: `${origin}/api/v1/work/items/{id}/artifacts`,
+			workItemMergeReadiness: `${origin}/api/v1/work/items/{id}/merge-readiness`,
+			serviceEnrollments: `${origin}/api/v1/public/agent/service-enrollments`,
 			agentAccessRequests: `${origin}/api/v1/agent/access-requests`,
 			// GENERATED_DISCOVERY: one entry per account-read descriptor.
 			...accountReadDiscoveryEndpoints(origin),
