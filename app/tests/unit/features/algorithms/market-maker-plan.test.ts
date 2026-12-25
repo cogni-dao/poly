@@ -5179,8 +5179,11 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 			expect(favHeavyB.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares])).toEqual([
 				[A, 0.14, 8],
 			]);
+			expect(favHeavyB.cancels).toEqual([
+				{ orderId: "old-b", tokenId: B, level: 0, reason: "inventory_cap" },
+			]);
 
-			// 2b. Adverse extreme_odds caps light leg strictly at hedgeCapTicks (0.20), never chasing 0.84.
+			// 2b. Adverse extreme_odds caps light leg strictly at hedgeCapTicks (0.20), never chasing 0.84 (heavyIdx=0 & 1).
 			const advHeavyA = plan(
 				input({ tokens: favBookB, account: acctWith(A, 5, 0.78) }),
 				baseCfg,
@@ -5194,6 +5197,19 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 				[B, 0.2, 5],
 			]);
 			expect(advHeavyA.diagnostics.hedgeCapBound).toBe(true);
+			const advHeavyB = plan(
+				input({ tokens: favBookA, account: acctWith(B, 5, 0.78) }),
+				baseCfg,
+			);
+			expect(advHeavyB).toMatchObject({
+				status: "ready",
+				reason: "inventory_cap",
+				detail: "extreme_odds_hedge_only",
+			});
+			expect(advHeavyB.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares])).toEqual([
+				[A, 0.2, 5],
+			]);
+			expect(advHeavyB.diagnostics.hedgeCapBound).toBe(true);
 
 			// 2c. complement_b fair source under scale=1000.
 			if (tick === 0.001) {
@@ -5207,6 +5223,7 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 					reason: "inventory_cap",
 					detail: "extreme_odds_hedge_only",
 				});
+				expect(compOut.diagnostics.fairSource).toBe("complement_b");
 				expect(compOut.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares])).toEqual([
 					[B, 0.14, 8],
 				]);
@@ -5218,14 +5235,22 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 					input({ tokens: favBookA, account: acctWith(A, 5, 0.78, false) }),
 					baseCfg,
 				),
-			).toMatchObject({ status: "no_action", reason: "extreme_odds" });
+			).toMatchObject({
+				status: "no_action",
+				reason: "extreme_odds",
+				detail: "fair_outside_band",
+			});
 			expect(
 				plan(input({ tokens: favBookA, account: acctWith(A, 5, 0.78) }), {
 					...baseCfg,
 					maxHedgePairSum: undefined,
 					hedgeCapBasis: undefined,
 				}),
-			).toMatchObject({ status: "no_action", reason: "extreme_odds" });
+			).toMatchObject({
+				status: "no_action",
+				reason: "extreme_odds",
+				detail: "fair_outside_band",
+			});
 			expect(
 				plan(
 					input({
@@ -5238,7 +5263,11 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 					}),
 					baseCfg,
 				),
-			).toMatchObject({ status: "no_action", reason: "extreme_odds" });
+			).toMatchObject({
+				status: "no_action",
+				reason: "extreme_odds",
+				detail: "fair_outside_band",
+			});
 
 			// 4. hedgeCapTicks < 1 refuses pair_too_dear.
 			expect(
@@ -5433,12 +5462,44 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 				reason: "below_floor",
 				detail: "inventory_cap_floor",
 			});
-			// u=1.5, cap=1.5, pL=0.90, size=2 -> 2*0.90=1.80 > 1.5 -> REFUSED.
-			const book90 = mkBook(0.09, 0.1, 0.9, 0.91, tick);
+			// Bracket allowed counterpart: minOrderShares=10, cap=5, u=5, pL=0.50 -> 10*0.50=5.00 <= 5 -> ALLOWED.
+			const book50 = [
+				token(A, "Lakers", 0.49, 0.5, tick),
+				{
+					...token(B, "Celtics", 0.5, 0.51, tick),
+					metadata: {
+						tickSize: tick,
+						minOrderShares: 10,
+						minOrderUsdc: 1,
+						acceptingOrders: true,
+						observedAtMs: NOW - 500,
+					},
+				},
+			];
+			expect(
+				plan(
+					input({ tokens: book50, account: acctWith(A, 5, 0.48) }),
+					floorCfg,
+				).quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
+			).toEqual([[B, 0.5, 10]]);
+			// u=1.5, cap=1.5, sizeShares=2, minOrderShares=2, pL=0.90 -> share-flip passes (0.5<=1.5), 2*0.90=1.80 > 1.5 -> REFUSED.
+			const book90 = [
+				token(A, "Lakers", 0.09, 0.1, tick),
+				{
+					...token(B, "Celtics", 0.9, 0.91, tick),
+					metadata: {
+						tickSize: tick,
+						minOrderShares: 2,
+						minOrderUsdc: 1,
+						acceptingOrders: true,
+						observedAtMs: NOW - 500,
+					},
+				},
+			];
 			expect(
 				plan(
 					input({ tokens: book90, account: acctWith(A, 1.5, 0.08) }),
-					{ ...floorCfg, inventoryCapShares: 1.5 },
+					{ ...floorCfg, sizeShares: 2, inventoryCapShares: 1.5 },
 				),
 			).toMatchObject({
 				status: "no_action",
@@ -5490,6 +5551,32 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 			).toEqual([
 				{ orderId: "too-high", tokenId: B, level: 0, reason: "stale_bid" },
 			]);
+			// Under cap (u=1, size=5, cap=10): ONLY extremeOddsHedgeOnly forces heavyWithheld and steps B up to 0.14.
+			const eoOnlyCfg: MarketMakerConfig = {
+				...baseCfg,
+				minHalfSpreadCents: 2,
+				inventoryCapShares: 10,
+			};
+			const eoOnlyOut = plan(
+				input({ tokens: favBookA, account: acctWith(A, 1, 0.78) }),
+				eoOnlyCfg,
+			);
+			expect(eoOnlyOut).toMatchObject({
+				status: "ready",
+				reason: "inventory_cap",
+				detail: "extreme_odds_hedge_only",
+			});
+			expect(
+				staleOwnedBids(
+					{
+						nowMs: NOW,
+						tokens: favBookA,
+						account: acctWith(A, 1, 0.78),
+						ownOrders: [order("eo-only-ok", B, 0.14)],
+					},
+					eoOnlyCfg,
+				),
+			).toEqual([]);
 		}
 	});
 });
