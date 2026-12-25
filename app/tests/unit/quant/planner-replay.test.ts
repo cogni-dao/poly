@@ -814,69 +814,102 @@ describe("bidDepthWithin2c legacy planner replay parity (task.1791071306)", () =
 		expect(reasons).toContain("depth_collapse_pause");
 	});
 
-	it("strips prior bidDepthWithin2c immutably on crossed book updates", () => {
-		const capture = parseCaptureText(
-			[
-				...preamble(),
-				multiBook(
-					t0,
-					A,
-					[{ price: "0.49", size: "100" }],
-					[{ price: "0.51", size: "20" }],
-				),
-				multiBook(
-					t0,
-					B,
-					[{ price: "0.49", size: "100" }],
-					[{ price: "0.51", size: "20" }],
-				),
-				// Crossed A at t0 + 1_000 strips prior depth continuity.
-				multiBook(
-					t0 + 1_000,
-					A,
-					[{ price: "0.52", size: "10" }],
-					[{ price: "0.51", size: "20" }],
-				),
-				multiBook(
-					t0 + 1_000,
-					B,
-					[{ price: "0.49", size: "10" }],
-					[{ price: "0.51", size: "20" }],
-				),
-				// Re-open A at 20 (would look like 100 -> 20 collapse if prior depth survived).
-				multiBook(
-					t0 + 2_000,
-					A,
-					[{ price: "0.49", size: "20" }],
-					[{ price: "0.51", size: "20" }],
-				),
-				multiBook(
-					t0 + 2_000,
-					B,
-					[{ price: "0.49", size: "20" }],
-					[{ price: "0.51", size: "20" }],
-				),
-			].join("\n"),
-		);
-		const inputs: MarketMakerInput[] = [];
-		const reasons: string[] = [];
-		const pauseCfg = {
-			...RN1_V2_REFERENCE_CONFIG,
-			depthCollapsePauseMs: 2_000,
-		} as MarketMakerConfig;
-		const plan: PlanFn = (input, cfg) => {
-			inputs.push(input);
-			const res = planTwoSidedQuotes(input, cfg);
-			reasons.push(res.reason);
-			return res;
-		};
-		runReplay(
-			capture,
-			pauseCfg,
-			{ plan, gameStateKey: marketMakerGameStateKey },
-			OPTS,
-		);
-		expect(inputs[0]?.tokens[0]?.bookHistory?.[0]?.bidDepthWithin2c).toBe(100);
-		expect(reasons).not.toContain("depth_collapse_pause");
+	it("strips prior bidDepthWithin2c immutably on crossed and one-sided book updates", () => {
+		const invalidCases = [
+			// Crossed A at t0 + 1_000.
+			{
+				bids: [{ price: "0.52", size: "10" }],
+				asks: [{ price: "0.51", size: "20" }],
+			},
+			// One-sided A at t0 + 1_000.
+			{
+				bids: [{ price: "0.49", size: "10" }],
+				asks: [],
+			},
+		];
+		for (const badBook of invalidCases) {
+			const capture = parseCaptureText(
+				[
+					...preamble(),
+					multiBook(
+						t0,
+						A,
+						[{ price: "0.49", size: "100" }],
+						[{ price: "0.51", size: "20" }],
+					),
+					multiBook(
+						t0,
+						B,
+						[{ price: "0.49", size: "100" }],
+						[{ price: "0.51", size: "20" }],
+					),
+					multiBook(t0 + 1_000, A, badBook.bids, badBook.asks),
+					multiBook(
+						t0 + 1_000,
+						B,
+						[{ price: "0.49", size: "10" }],
+						[{ price: "0.51", size: "20" }],
+					),
+					// Re-open A at 20 (would look like 100 -> 20 collapse if prior depth survived).
+					multiBook(
+						t0 + 2_000,
+						A,
+						[{ price: "0.49", size: "20" }],
+						[{ price: "0.51", size: "20" }],
+					),
+					multiBook(
+						t0 + 2_000,
+						B,
+						[{ price: "0.49", size: "20" }],
+						[{ price: "0.51", size: "20" }],
+					),
+					// Advance to t0 + 3_000 so cycle(t0 + 3_000) evaluates the uncrossed re-open
+					// while t0 is still inside BOOK_WINDOW_MS (5_000 ms) and 2_000 ms of t0 + 2_000.
+					multiBook(
+						t0 + 3_000,
+						A,
+						[{ price: "0.49", size: "20" }],
+						[{ price: "0.51", size: "20" }],
+					),
+					multiBook(
+						t0 + 3_000,
+						B,
+						[{ price: "0.49", size: "20" }],
+						[{ price: "0.51", size: "20" }],
+					),
+				].join("\n"),
+			);
+			const inputs: MarketMakerInput[] = [];
+			const reasons: string[] = [];
+			const pauseCfg = {
+				...RN1_V2_REFERENCE_CONFIG,
+				depthCollapsePauseMs: 2_000,
+			} as MarketMakerConfig;
+			const plan: PlanFn = (input, cfg) => {
+				inputs.push(input);
+				const res = planTwoSidedQuotes(input, cfg);
+				reasons.push(res.reason);
+				return res;
+			};
+			runReplay(
+				capture,
+				pauseCfg,
+				{ plan, gameStateKey: marketMakerGameStateKey },
+				OPTS,
+			);
+			expect(inputs.length).toBe(3);
+			expect(inputs[0]?.tokens[0]?.bookHistory?.[0]?.bidDepthWithin2c).toBe(
+				100,
+			);
+			expect(
+				inputs[2]?.tokens[0]?.bookHistory?.[0]?.bidDepthWithin2c,
+			).toBeUndefined();
+			expect(
+				inputs[2]?.tokens[0]?.bookHistory?.find(
+					(f) => f.observedAtMs === t0 + 2_000,
+				)?.bidDepthWithin2c,
+			).toBe(20);
+			expect(reasons).not.toContain("depth_collapse_pause");
+		}
 	});
 });
