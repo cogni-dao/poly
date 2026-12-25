@@ -41,6 +41,7 @@ type FactBookFrame = Readonly<{
 
 type RunBookFrame = Readonly<{
 	observedAtMs: number;
+	bidDepthWithin2c?: number;
 	/** Raw price only when it differs from the tick-rounded fact. */
 	rawBestBid?: number;
 	rawBestAsk?: number;
@@ -111,6 +112,9 @@ function splitBookHistory(
 		factFrames.push({ bestBid: roundedBid, bestAsk: roundedAsk });
 		runFrames.push({
 			observedAtMs: frame.observedAtMs,
+			...(frame.bidDepthWithin2c !== undefined
+				? { bidDepthWithin2c: frame.bidDepthWithin2c }
+				: {}),
 			...(Object.is(roundedBid, frame.bestBid)
 				? {}
 				: { rawBestBid: frame.bestBid }),
@@ -283,6 +287,9 @@ export function joinMarketMakerInput(
 								? runFrame.rawBestAsk
 								: factFrame.bestAsk,
 						observedAtMs: runFrame.observedAtMs,
+						...(runFrame.bidDepthWithin2c !== undefined
+							? { bidDepthWithin2c: runFrame.bidDepthWithin2c }
+							: {}),
 					};
 				});
 			}

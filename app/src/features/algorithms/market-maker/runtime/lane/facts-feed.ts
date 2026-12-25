@@ -699,22 +699,49 @@ export function createMarketMakerFactsFeed(
 		for (const listener of listeners) listener(observedAtMs);
 	};
 
+	const stripBidDepth = (history: MarketMakerBookFrame[]): void => {
+		for (let i = 0; i < history.length; i++) {
+			const frame = history[i] as MarketMakerBookFrame;
+			if (frame.bidDepthWithin2c !== undefined) {
+				history[i] = {
+					bestBid: frame.bestBid,
+					bestAsk: frame.bestAsk,
+					observedAtMs: frame.observedAtMs,
+				};
+			}
+		}
+	};
+
 	const unsubscribeBooks = deps.books.subscribe(tokenIds, (update) => {
 		if (stopped || !tokenIds.includes(update.tokenId)) return;
 		books.set(update.tokenId, update);
-		if (
+		const validBook =
 			update.book !== null &&
 			update.book.bestBid !== null &&
 			update.book.bestAsk !== null &&
 			Number.isFinite(update.book.bestBid) &&
 			Number.isFinite(update.book.bestAsk) &&
-			Number.isFinite(update.observedAtMs)
-		) {
+			Number.isFinite(update.observedAtMs);
+		if (validBook && update.book !== null) {
 			const history = bookHistories.get(update.tokenId) ?? [];
+			const last = history[history.length - 1];
+			if (last !== undefined && update.observedAtMs < last.observedAtMs) {
+				stripBidDepth(history);
+			}
+			const validDepth =
+				typeof update.bidDepthWithin2c === "number" &&
+				Number.isFinite(update.bidDepthWithin2c) &&
+				update.bidDepthWithin2c >= 0;
+			if (!validDepth) {
+				stripBidDepth(history);
+			}
 			history.push({
-				bestBid: update.book.bestBid,
-				bestAsk: update.book.bestAsk,
+				bestBid: update.book.bestBid as number,
+				bestAsk: update.book.bestAsk as number,
 				observedAtMs: update.observedAtMs,
+				...(validDepth
+					? { bidDepthWithin2c: update.bidDepthWithin2c as number }
+					: {}),
 			});
 			const cutoffMs = update.observedAtMs - MARKET_MAKER_BOOK_WINDOW_MS;
 			while (
@@ -727,6 +754,9 @@ export function createMarketMakerFactsFeed(
 				history.splice(0, history.length - MAX_BOOK_HISTORY_FRAMES);
 			}
 			bookHistories.set(update.tokenId, history);
+		} else {
+			const existing = bookHistories.get(update.tokenId);
+			if (existing) stripBidDepth(existing);
 		}
 		if (update.tickSize !== null)
 			streamTicks.set(update.tokenId, update.tickSize);

@@ -640,6 +640,9 @@ describe("market-maker lane", () => {
 			{ ...valid, postScorePauseMs: -1 },
 			{ ...valid, postScorePauseMs: 60_001 },
 			{ ...valid, postScorePauseMs: 100.5 },
+			{ ...valid, depthCollapsePauseMs: -1 },
+			{ ...valid, depthCollapsePauseMs: 3_001 },
+			{ ...valid, depthCollapsePauseMs: 100.5 },
 			{ ...valid, minHalfSpreadCents: 0 },
 			{ ...valid, minHalfSpreadCents: 21 },
 			{ ...valid, minHalfSpreadCents: 1.5 },
@@ -682,6 +685,10 @@ describe("market-maker lane", () => {
 			},
 			{ postScorePauseMs: 0 },
 			{ postScorePauseMs: 60_000 },
+			{ depthCollapsePauseMs: 0 },
+			{ depthCollapsePauseMs: 2_000 },
+			{ depthCollapsePauseMs: 3_000 },
+			{ engineVersion: "v2", depthCollapsePauseMs: 2_000 },
 		]) {
 			expect(
 				MarketMakerPlannerConfigSchema.safeParse({ ...valid, ...opt }),

@@ -47,6 +47,8 @@ export const MarketMakerPlannerConfigSchema = z
 		minHalfSpreadCents: z.number().int().min(1).max(20).optional(),
 		// Post-score pause shield (task.1791071265); absent or 0 = disabled.
 		postScorePauseMs: z.number().int().min(0).max(60_000).optional(),
+		// Opt-in dual-leg 2c bid-depth collapse pause (task.1791071304); absent or 0 = disabled.
+		depthCollapsePauseMs: z.number().int().min(0).max(3_000).optional(),
 		velocityPauseCents: z.number().int().min(1).max(20).optional(),
 		minFairPrice: z.number().gt(0).lt(1).optional(),
 		maxFairPrice: z.number().gt(0).lt(1).optional(),

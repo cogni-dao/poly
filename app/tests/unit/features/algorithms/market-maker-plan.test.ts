@@ -28,6 +28,7 @@ import {
 	staleOwnedBids,
 } from "@/features/algorithms/market-maker";
 import {
+	isDepthCollapsePauseActive,
 	isV1BidStale,
 	minV1FairOffsetTicks,
 	planTwoSidedQuotes,
@@ -5577,6 +5578,441 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 					eoOnlyCfg,
 				),
 			).toEqual([]);
+		}
+	});
+});
+
+describe("opt-in depthCollapsePauseMs (dc2_both) (task.1791071304)", () => {
+	const V1: MarketMakerConfig = {
+		...DEFAULT_MARKET_MAKER_CONFIG,
+		engineVersion: "v1",
+		realizedLegCap: false,
+		cancelP95Ms: 5_000,
+	};
+	const V2: MarketMakerConfig = {
+		observationSlots: 20,
+		lookaheadMs: 3_600_000,
+		firstEntryWindowMs: 30_000,
+		pairSum: 0.98,
+		levels: 1,
+		sizeShares: 5,
+		maxSpreadCents: 10,
+		inventoryCapShares: 5,
+		marketCapUsd: 60,
+		realizedLegCap: false,
+		engineVersion: "v2",
+		minFairPrice: 0.2,
+		maxFairPrice: 0.8,
+		maxUnhedgedCostUsd: 20,
+		maxHedgePairSum: 0.98,
+		hedgeCapBasis: "unmatched",
+	};
+	const NOOP_LOGGER = {
+		debug() {},
+		info() {},
+		warn() {},
+		error() {},
+		child() {
+			return NOOP_LOGGER;
+		},
+	};
+	const mkFrame = (
+		ts: number,
+		depth?: number,
+		bid = 0.45,
+		ask = 0.55,
+	) => ({
+		bestBid: bid,
+		bestAsk: ask,
+		observedAtMs: ts,
+		...(depth !== undefined ? { bidDepthWithin2c: depth } : {}),
+	});
+	const withDepth = (
+		framesA: ReturnType<typeof mkFrame>[],
+		framesB: ReturnType<typeof mkFrame>[],
+		opts: { nowMs?: number; tickSize?: number; ownOrders?: MarketMakerOwnOrder[] } = {},
+	): MarketMakerInput => {
+		const nowMs = opts.nowMs ?? NOW;
+		const tickSize = opts.tickSize ?? 0.01;
+		const bidA = tickSize === 0.001 ? 0.495 : 0.45;
+		const askA = tickSize === 0.001 ? 0.505 : 0.55;
+		const base = input({ nowMs, ownOrders: opts.ownOrders ?? [] });
+		return {
+			...base,
+			tokens: [
+				{
+					...base.tokens[0]!,
+					book: {
+						bestBid: bidA,
+						bestBidShares: 10,
+						bestAsk: askA,
+						bestAskShares: 10,
+						observedAtMs: nowMs,
+					},
+					metadata: { ...base.tokens[0]!.metadata!, tickSize, observedAtMs: nowMs },
+					bookHistory: framesA,
+				},
+				{
+					...base.tokens[1]!,
+					book: {
+						bestBid: bidA,
+						bestBidShares: 10,
+						bestAsk: askA,
+						bestAskShares: 10,
+						observedAtMs: nowMs,
+					},
+					metadata: { ...base.tokens[1]!.metadata!, tickSize, observedAtMs: nowMs },
+					bookHistory: framesB,
+				},
+			],
+		};
+	};
+	const order = (orderId: string, tokenId: string, limitPrice: number): MarketMakerOwnOrder => ({
+		clientOrderId: `c-${orderId}`,
+		fillId: `f-${orderId}`,
+		orderId,
+		tokenId,
+		level: 0,
+		limitPrice,
+		shares: 5,
+		placedAtMs: NOW - 1_000,
+	});
+	const collapseA = [mkFrame(NOW - 1_000, 1_000), mkFrame(NOW - 200, 100)];
+	const collapseB = [mkFrame(NOW - 1_000, 1_000), mkFrame(NOW - 200, 100)];
+
+	it("1. ABSENT_IS_OLD: absent or 0 is a no-op, makerConfigHash unchanged when omitted, invalid values rejected", async () => {
+		const { MarketMakerConfigSchema } = await import(
+			"@/features/algorithms/market-maker/definition"
+		);
+		const { makerConfigHash } = await import(
+			"@/features/algorithms/market-maker/twin/version-key"
+		);
+		const inp = withDepth(collapseA, collapseB);
+		expect(plan(inp, V2).status).toBe("ready");
+		expect(plan(inp, { ...V2, depthCollapsePauseMs: 0 }).status).toBe("ready");
+		expect(makerConfigHash({ ...V2, depthCollapsePauseMs: undefined })).toBe(
+			makerConfigHash(V2),
+		);
+		for (const bad of [-1, 3_001, 1.5]) {
+			expect(
+				MarketMakerConfigSchema.safeParse({ ...V2, depthCollapsePauseMs: bad })
+					.success,
+			).toBe(false);
+			expect(plan(inp, { ...V2, depthCollapsePauseMs: bad })).toMatchObject({
+				status: "blocked",
+				reason: "invalid_input",
+				detail: "config",
+			});
+		}
+	});
+
+	it("2. dual-leg >=70% collapse returns status ready (or no_action flat) and cancels all resting orders via frameCancels", async () => {
+		const resting = [order("o-a", A, 0.44), order("o-b", B, 0.44)];
+		const flatRes = plan(withDepth(collapseA, collapseB), {
+			...V2,
+			depthCollapsePauseMs: 2_000,
+		});
+		expect(flatRes).toMatchObject({
+			status: "no_action",
+			reason: "depth_collapse_pause",
+			detail: "dual_bid_depth_collapse",
+			quotes: [],
+			cancels: [],
+		});
+		const holdingRes = plan(withDepth(collapseA, collapseB, { ownOrders: resting }), {
+			...V2,
+			depthCollapsePauseMs: 2_000,
+		});
+		expect(holdingRes).toMatchObject({
+			status: "ready",
+			reason: "depth_collapse_pause",
+			detail: "dual_bid_depth_collapse",
+			quotes: [],
+		});
+		expect(holdingRes.cancels.map((c) => c.orderId).sort()).toEqual(["o-a", "o-b"]);
+
+		const inp = withDepth(collapseA, collapseB);
+		const runtime = createMarketMakerRuntime({
+			assignment: {
+				assignmentId: "assignment-dc2",
+				billingAccountId: "billing-1",
+				createdByUserId: "user-1",
+				conditionId: CONDITION,
+				tokens: [
+					{ tokenId: A, outcome: "Lakers" },
+					{ tokenId: B, outcome: "Celtics" },
+				],
+				config: { ...V2, depthCollapsePauseMs: 2_000 },
+			},
+			targetId: "7e0c3c2e-6a43-5f51-9d3a-0b8f3c1d2e4f",
+			implementationRevision: REVISION,
+			plannerDigest: "f".repeat(40),
+			facts: {
+				current: () => ({
+					conditionId: CONDITION,
+					tokens: inp.tokens,
+					game: inp.game,
+				}),
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async (): Promise<[]> => [],
+			now: () => NOW,
+		});
+		await runtime.refreshAccount();
+		const fc = runtime.frameCancels({
+			nowMs: NOW,
+			correlationId: "session-dc2:frame:1",
+			trigger: { reason: "book_change", observedAtMs: NOW },
+			ownOrders: resting,
+		});
+		expect(fc).not.toBeNull();
+		expect(fc?.status).toBe("ready");
+		expect(fc?.cancellations.map((c) => c.orderId).sort()).toEqual(["o-a", "o-b"]);
+	});
+
+	it("3. single-leg collapse, 69.9% drop (exact >=0.7), and >2000ms gap do not fire", () => {
+		const flat = [mkFrame(NOW - 1_000, 1_000), mkFrame(NOW - 200, 1_000)];
+		expect(
+			isDepthCollapsePauseActive(
+				{ bookHistory: collapseA },
+				{ bookHistory: flat },
+				NOW,
+				2_000,
+			),
+		).toBe(false);
+		const drop699 = [mkFrame(NOW - 1_000, 1_000), mkFrame(NOW - 200, 301)];
+		expect(
+			isDepthCollapsePauseActive(
+				{ bookHistory: drop699 },
+				{ bookHistory: drop699 },
+				NOW,
+				2_000,
+			),
+		).toBe(false);
+		const exact700 = [mkFrame(NOW - 1_000, 1_000), mkFrame(NOW - 200, 300)];
+		expect(
+			isDepthCollapsePauseActive(
+				{ bookHistory: exact700 },
+				{ bookHistory: exact700 },
+				NOW,
+				2_000,
+			),
+		).toBe(true);
+		const tooOld = [mkFrame(NOW - 2_300, 1_000), mkFrame(NOW - 200, 100)];
+		expect(
+			isDepthCollapsePauseActive(
+				{ bookHistory: tooOld },
+				{ bookHistory: tooOld },
+				NOW,
+				2_000,
+			),
+		).toBe(false);
+	});
+
+	it("4. sliding pause stays active until lastMatchTs + pauseMs and expires strictly at equality", () => {
+		const frames = [
+			mkFrame(0, 1_000),
+			mkFrame(100, 100),
+			mkFrame(1_999, 100),
+		];
+		expect(
+			isDepthCollapsePauseActive(
+				{ bookHistory: frames },
+				{ bookHistory: frames },
+				3_998,
+				2_000,
+			),
+		).toBe(true);
+		expect(
+			isDepthCollapsePauseActive(
+				{ bookHistory: frames },
+				{ bookHistory: frames },
+				3_999,
+				2_000,
+			),
+		).toBe(false);
+	});
+
+	it("5. no-256-cap window-invariance regression (131a67cc): returns true at both nowMs=5999 and nowMs=6000", () => {
+		const legA = [mkFrame(999, 1_000)];
+		for (let i = 0; i < 255; i++) {
+			legA.push(mkFrame(1_000 + i, 999 - i));
+		}
+		legA.push(mkFrame(2_000, 744));
+		legA.push(mkFrame(3_500, 100));
+		const legB = [mkFrame(2_000, 1_000), mkFrame(3_500, 100)];
+		expect(
+			isDepthCollapsePauseActive(
+				{ bookHistory: legA },
+				{ bookHistory: legB },
+				5_999,
+				3_000,
+			),
+		).toBe(true);
+		expect(
+			isDepthCollapsePauseActive(
+				{ bookHistory: legA },
+				{ bookHistory: legB },
+				6_000,
+				3_000,
+			),
+		).toBe(true);
+	});
+
+	it("6. RESET_ON_INVALID in facts-feed.ts replaces prior frames with shallow copies lacking bidDepthWithin2c without mutating current()", async () => {
+		let onBookUpdate: (update: {
+			tokenId: string;
+			book: MarketMakerTokenFacts["book"];
+			bidDepthWithin2c?: number | null;
+			unavailableReason: string | null;
+			tickSize: number | null;
+			observedAtMs: number;
+		}) => void = () => {};
+		const feed = createMarketMakerFactsFeed({
+			assignment: {
+				assignmentId: "a-dc2",
+				billingAccountId: "acct-1",
+				createdByUserId: "user-1",
+				conditionId: CONDITION,
+				tokens: [
+					{ tokenId: A, outcome: "Lakers" },
+					{ tokenId: B, outcome: "Celtics" },
+				],
+				config: { ...V2, depthCollapsePauseMs: 2_000 },
+			},
+			books: {
+				subscribe(_tokenIds, cb) {
+					onBookUpdate = cb;
+					return () => {};
+				},
+			},
+			readMetadata: async (_c, tokenId) =>
+				token(tokenId, "Team", 0.48, 0.5).metadata,
+			readGame: async () => null,
+			logger: NOOP_LOGGER as never,
+			wallNow: () => NOW,
+		});
+		await feed.refresh();
+		const pushValid = (ts: number, depth?: number | null) =>
+			onBookUpdate({
+				tokenId: A,
+				book: {
+					bestBid: 0.48,
+					bestBidShares: 10,
+					bestAsk: 0.5,
+					bestAskShares: 10,
+					observedAtMs: ts,
+				},
+				...(depth !== undefined ? { bidDepthWithin2c: depth } : {}),
+				unavailableReason: null,
+				tickSize: 0.01,
+				observedAtMs: ts,
+			});
+
+		// Null book strips prior depth while leaving bestBid/bestAsk/observedAtMs intact and never mutating snapshot.
+		pushValid(NOW - 1_000, 1_000);
+		const snap1 = feed.current()!.tokens[0]!.bookHistory![0]!;
+		expect(snap1.bidDepthWithin2c).toBe(1_000);
+		onBookUpdate({
+			tokenId: A,
+			book: null,
+			unavailableReason: "one_sided",
+			tickSize: 0.01,
+			observedAtMs: NOW - 800,
+		});
+		const afterNull = feed.current()!.tokens[0]!.bookHistory![0]!;
+		expect(snap1.bidDepthWithin2c).toBe(1_000);
+		expect(afterNull.bidDepthWithin2c).toBeUndefined();
+		expect(afterNull).toMatchObject({
+			bestBid: 0.48,
+			bestAsk: 0.5,
+			observedAtMs: NOW - 1_000,
+		});
+
+		// Negative/NaN/missing depth strips prior depth.
+		pushValid(NOW - 700, 500);
+		pushValid(NOW - 600, -1);
+		expect(
+			feed.current()!.tokens[0]!.bookHistory!.every(
+				(f) => f.bidDepthWithin2c === undefined,
+			),
+		).toBe(true);
+		pushValid(NOW - 500, 500);
+		pushValid(NOW - 400, Number.NaN);
+		expect(
+			feed.current()!.tokens[0]!.bookHistory!.every(
+				(f) => f.bidDepthWithin2c === undefined,
+			),
+		).toBe(true);
+		pushValid(NOW - 300, 500);
+		pushValid(NOW - 200, undefined);
+		expect(
+			feed.current()!.tokens[0]!.bookHistory!.every(
+				(f) => f.bidDepthWithin2c === undefined,
+			),
+		).toBe(true);
+
+		// Wall-clock step-back strips prior frames while keeping new valid depth on incoming frame.
+		pushValid(NOW - 100, 900);
+		pushValid(NOW - 150, 200);
+		const histAfterBack = feed.current()!.tokens[0]!.bookHistory!;
+		expect(histAfterBack.at(-2)?.bidDepthWithin2c).toBeUndefined();
+		expect(histAfterBack.at(-1)?.bidDepthWithin2c).toBe(200);
+		feed.stop();
+	});
+
+	it("7. input-split: JOIN_INVERTS_SPLIT preserves bidDepthWithin2c while MarketMakerFactsV2 is unchanged", () => {
+		const withD = withDepth(collapseA, collapseB);
+		const withoutD = withDepth(
+			collapseA.map((f) => ({
+				bestBid: f.bestBid,
+				bestAsk: f.bestAsk,
+				observedAtMs: f.observedAtMs,
+			})),
+			collapseB.map((f) => ({
+				bestBid: f.bestBid,
+				bestAsk: f.bestAsk,
+				observedAtMs: f.observedAtMs,
+			})),
+		);
+		const s1 = splitMarketMakerInput(withD);
+		const s2 = splitMarketMakerInput(withoutD);
+		expect(s1.facts).toEqual(s2.facts);
+		expect(joinMarketMakerInput(s1.facts, s1.runFacts)).toEqual(withD);
+	});
+
+	it("9. Gate 5 parity: scale=100 (0.01) and scale=1000 (0.001) match identically", () => {
+		for (const tickSize of [0.01, 0.001]) {
+			const hit = plan(withDepth(collapseA, collapseB, { tickSize }), {
+				...V2,
+				depthCollapsePauseMs: 2_000,
+			});
+			expect(hit).toMatchObject({
+				reason: "depth_collapse_pause",
+				detail: "dual_bid_depth_collapse",
+			});
+			const single = plan(
+				withDepth(
+					collapseA,
+					[mkFrame(NOW - 1_000, 1_000), mkFrame(NOW - 200, 1_000)],
+					{ tickSize },
+				),
+				{ ...V2, depthCollapsePauseMs: 2_000 },
+			);
+			expect(single.status).toBe("ready");
+		}
+	});
+
+	it("10. uniform v0/v1/v2 enforcement when set > 0, no-op when absent or 0", () => {
+		const inp = withDepth(collapseA, collapseB);
+		for (const cfg of [DEFAULT_MARKET_MAKER_CONFIG, V1, V2]) {
+			expect(plan(inp, cfg).status).toBe("ready");
+			expect(plan(inp, { ...cfg, depthCollapsePauseMs: 0 }).status).toBe("ready");
+			expect(plan(inp, { ...cfg, depthCollapsePauseMs: 2_000 })).toMatchObject({
+				reason: "depth_collapse_pause",
+				detail: "dual_bid_depth_collapse",
+			});
 		}
 	});
 });

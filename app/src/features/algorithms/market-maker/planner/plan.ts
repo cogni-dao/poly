@@ -66,6 +66,10 @@ export const MARKET_MAKER_VENUE_MIN_ORDER_USDC = 1;
 
 /** Canonical engine version 1 5 s sliding window for smoothed fair. */
 export const MARKET_MAKER_BOOK_WINDOW_MS = 5_000;
+/** Dual-leg 2c bid-depth collapse constants matching shadow-depth-collapse.ts (task.1791071304). */
+export const MARKET_MAKER_DEPTH_COLLAPSE_WINDOW_MS = 2_000;
+export const MARKET_MAKER_DEPTH_COLLAPSE_DROP_RATIO = 0.7;
+export const MARKET_MAKER_DEPTH_COLLAPSE_MAX_PAUSE_MS = 3_000;
 
 /** Engine §Inputs: a fact older than this blocks the plan. */
 export const MARKET_MAKER_STALE_AFTER_MS = Object.freeze({
@@ -139,6 +143,7 @@ export const MARKET_MAKER_REFUSAL_REASONS = [
 	"price_velocity_pause",
 	"extreme_odds",
 	"post_score_pause",
+	"depth_collapse_pause",
 ] as const;
 export const MARKET_MAKER_BLOCK_REASONS = [
 	"invalid_input",
@@ -173,6 +178,8 @@ export interface MarketMakerBookFrame {
 	readonly bestBid: number;
 	readonly bestAsk: number;
 	readonly observedAtMs: number;
+	/** Optional raw resting bid size within 2c of bestBid (run fact only; task.1791071304). */
+	readonly bidDepthWithin2c?: number;
 }
 
 export interface MarketMakerTokenMetadata {
@@ -350,6 +357,8 @@ export interface MarketMakerConfig {
 	readonly minHalfSpreadCents?: number | undefined;
 	/** Optional post-score quote pause duration in ms (`0..60_000`, integer); absent or 0 = disabled. */
 	readonly postScorePauseMs?: number | undefined;
+	/** Optional dual-leg 2c bid-depth collapse sliding pause in ms (`0..3_000`, integer); absent or 0 = disabled (task.1791071304). */
+	readonly depthCollapsePauseMs?: number | undefined;
 	/** Optional v1 5 s book-mid velocity pause threshold in whole cents (`1..20`). */
 	readonly velocityPauseCents?: number | undefined;
 	/** Optional minimum fair price (`0 < minFairPrice < 1`) below which resting bids cancel (`extreme_odds`). */
@@ -803,6 +812,11 @@ function validConfig(config: MarketMakerConfig): boolean {
 			(Number.isInteger(config.postScorePauseMs) &&
 				config.postScorePauseMs >= 0 &&
 				config.postScorePauseMs <= 60_000)) &&
+		(config.depthCollapsePauseMs === undefined ||
+			(Number.isInteger(config.depthCollapsePauseMs) &&
+				config.depthCollapsePauseMs >= 0 &&
+				config.depthCollapsePauseMs <=
+					MARKET_MAKER_DEPTH_COLLAPSE_MAX_PAUSE_MS)) &&
 		(config.velocityPauseCents === undefined ||
 			(Number.isInteger(config.velocityPauseCents) &&
 				config.velocityPauseCents >= 1 &&
@@ -1637,6 +1651,117 @@ function pricePairBidsV2(
 }
 
 /**
+ * Pure stateless sliding-pause check for dual-leg 2c bid-depth collapse
+ * (`dc2_both`, task.1791071304). No 256-entry deque cap so dropping frames
+ * `< nowMs - MARKET_MAKER_BOOK_WINDOW_MS` never creates a phantom retrigger.
+ */
+export function isDepthCollapsePauseActive(
+	tokenA: Pick<MarketMakerTokenFacts, "bookHistory">,
+	tokenB: Pick<MarketMakerTokenFacts, "bookHistory">,
+	nowMs: number,
+	pauseMs: number | undefined,
+): boolean {
+	if (pauseMs === undefined || !Number.isFinite(pauseMs) || pauseMs <= 0) {
+		return false;
+	}
+	if (
+		!Array.isArray(tokenA.bookHistory) ||
+		!Array.isArray(tokenB.bookHistory)
+	) {
+		return false;
+	}
+	const cutoffHistoryMs = nowMs - MARKET_MAKER_BOOK_WINDOW_MS;
+	const extract = (
+		history: readonly MarketMakerBookFrame[],
+		leg: 0 | 1,
+	): Array<{ ts: number; depth: number; leg: 0 | 1 }> => {
+		const out: Array<{ ts: number; depth: number; leg: 0 | 1 }> = [];
+		for (const f of history) {
+			if (
+				Number.isFinite(f.observedAtMs) &&
+				f.observedAtMs <= nowMs &&
+				f.observedAtMs >= cutoffHistoryMs &&
+				typeof f.bidDepthWithin2c === "number" &&
+				Number.isFinite(f.bidDepthWithin2c) &&
+				f.bidDepthWithin2c >= 0
+			) {
+				out.push({ ts: f.observedAtMs, depth: f.bidDepthWithin2c, leg });
+			}
+		}
+		return out;
+	};
+	const framesA = extract(tokenA.bookHistory, 0);
+	const framesB = extract(tokenB.bookHistory, 1);
+	if (framesA.length < 2 || framesB.length < 2) return false;
+	const merged = [...framesA, ...framesB].sort(
+		(a, b) => a.ts - b.ts || a.leg - b.leg,
+	);
+	type LegState = {
+		cur: { ts: number; depth: number } | null;
+		deque: Array<{ ts: number; depth: number }>;
+		lastTs: number | null;
+	};
+	const stateA: LegState = { cur: null, deque: [], lastTs: null };
+	const stateB: LegState = { cur: null, deque: [], lastTs: null };
+	const prune = (dq: Array<{ ts: number; depth: number }>, cutoff: number) => {
+		while (dq.length > 0 && (dq[0] as { ts: number }).ts < cutoff) {
+			dq.shift();
+		}
+	};
+	for (const frame of merged) {
+		const { ts, depth, leg } = frame;
+		const state = leg === 0 ? stateA : stateB;
+		const other = leg === 0 ? stateB : stateA;
+		if (state.lastTs !== null && ts < state.lastTs) {
+			state.cur = null;
+			state.deque.length = 0;
+		}
+		state.lastTs = ts;
+		const cutoff = ts - MARKET_MAKER_DEPTH_COLLAPSE_WINDOW_MS;
+		const dq = state.deque;
+		prune(dq, cutoff);
+		const updatingRef = dq.length > 0 ? (dq[0] as { depth: number }).depth : null;
+		while (
+			dq.length > 0 &&
+			(dq[dq.length - 1] as { depth: number }).depth <= depth
+		) {
+			dq.pop();
+		}
+		dq.push({ ts, depth });
+		state.cur = { ts, depth };
+		prune(other.deque, cutoff);
+		if (stateA.cur === null || stateB.cur === null) continue;
+		const ageA = ts - stateA.cur.ts;
+		const ageB = ts - stateB.cur.ts;
+		if (
+			ageA < 0 ||
+			ageA > MARKET_MAKER_DEPTH_COLLAPSE_WINDOW_MS ||
+			ageB < 0 ||
+			ageB > MARKET_MAKER_DEPTH_COLLAPSE_WINDOW_MS
+		) {
+			continue;
+		}
+		const otherRef =
+			other.deque.length > 0
+				? (other.deque[0] as { depth: number }).depth
+				: null;
+		const refA = leg === 0 ? updatingRef : otherRef;
+		const refB = leg === 0 ? otherRef : updatingRef;
+		if (refA === null || refA <= 0 || refB === null || refB <= 0) continue;
+		const dropA = (refA - stateA.cur.depth) / refA;
+		const dropB = (refB - stateB.cur.depth) / refB;
+		if (
+			dropA >= MARKET_MAKER_DEPTH_COLLAPSE_DROP_RATIO &&
+			dropB >= MARKET_MAKER_DEPTH_COLLAPSE_DROP_RATIO &&
+			nowMs - ts < pauseMs
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
  * Pure leg bid pricing shared by `planTwoSidedQuotes` and `v2` `staleOwnedBids`.
  * - `"v0"` (default): `legBidTicks` + optional `realizedLegCap`.
  * - `"v1"`: 5 s median fair, latency offset `h` (floored by `minHalfSpreadCents`),
@@ -2003,6 +2128,16 @@ function planQuotes(
 		nowMs - scoreChangedAtMs < config.postScorePauseMs
 	) {
 		return refuse(input, "post_score_pause", "score_changed");
+	}
+	if (
+		isDepthCollapsePauseActive(
+			tokenA,
+			tokenB,
+			nowMs,
+			config.depthCollapsePauseMs,
+		)
+	) {
+		return refuse(input, "depth_collapse_pause", "dual_bid_depth_collapse");
 	}
 
 	const spreadTicks = [topA.ask - topA.bid, topB.ask - topB.bid];
