@@ -4,7 +4,7 @@
 /**
  * Module: `@bootstrap/capabilities/backtest-health-reader`
  * Purpose: Service-pool reader behind `poly.backtest-health@1`: ONE static indexed SQL
- *   aggregate over `poly_backtest_runs` (task.1791071317).
+ *   aggregate over `poly_backtest_runs` (task.1791071317, task.1791071321).
  * Scope: SQL and time bounds only; `backtest-health-calculator.ts` owns validation,
  *   refusal ordering, and ratio/percentile shaping.
  * Invariants:
@@ -13,9 +13,11 @@
  *     (which is reserved for dashboard/research reads behind the stall watchdog, per
  *     `poly-runtime-budgets` rules 5 and 9 and `db-runway-samples-reader.ts`).
  *   - ONE_STATEMENT: one `SELECT` aggregate returning exactly one row.
- *   - UNFILTERED_FAILURE_DENOMINATOR: `terminal_non_stopped_runs` counts ALL
- *     `status IN ('done','failed')` rows without filtering by `total_markets >= min_markets`,
- *     so failed runs with `total_markets IS NULL` remain in the reliability denominator.
+ *   - SYMMETRIC_FAILURE_DENOMINATOR: `terminal_non_stopped_runs` counts all
+ *     `status = 'failed'` rows (including `total_markets IS NULL` crashes and
+ *     `< min_markets` failures) plus `status = 'done'` rows meeting `total_markets >= min_markets`,
+ *     so passing smoke runs below `min_markets` never depress the reliability rate while
+ *     failures cannot dodge the denominator.
  *   - BOUNDED_ACQUIRE_AND_RUN: `SET LOCAL statement_timeout = '2s'` inside `sql.begin(...)`
  *     plus a 2.5 s client race timer and the engine `AbortSignal`. Timeouts, aborts, `53300`,
  *     and `57014` throw so the engine records `source_failed`.
@@ -43,7 +45,8 @@ SELECT
 		  AND (total_markets IS NULL OR total_markets < $5::integer)
 	)::bigint AS below_min_markets_done_runs,
 	COUNT(*) FILTER (
-		WHERE status IN ('done', 'failed')
+		WHERE status = 'failed'
+		   OR (status = 'done' AND total_markets IS NOT NULL AND total_markets >= $5::integer)
 	)::bigint AS terminal_non_stopped_runs,
 	COUNT(*) FILTER (
 		WHERE status = 'done'
@@ -81,6 +84,16 @@ SELECT
 		  AND total_markets IS NOT NULL
 		  AND total_markets >= $5::integer
 	) AS p50_sec_per_100_markets,
+	percentile_cont(0.5) WITHIN GROUP (
+		ORDER BY (duration_seconds::double precision * 100.0) / (total_markets::double precision * arm_count::double precision)
+	) FILTER (
+		WHERE status = 'done'
+		  AND duration_seconds IS NOT NULL
+		  AND total_markets IS NOT NULL
+		  AND total_markets >= $5::integer
+		  AND arm_count IS NOT NULL
+		  AND arm_count >= 1
+	) AS p50_sec_per_100_market_arms,
 	percentile_cont(0.5) WITHIN GROUP (
 		ORDER BY arm_count::double precision
 	) FILTER (

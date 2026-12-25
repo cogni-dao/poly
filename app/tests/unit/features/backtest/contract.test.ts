@@ -528,9 +528,29 @@ describe("replayEngine and catalogHealth contract (task.1791071270)", () => {
 			catalogHealth: health,
 			sidecarPeakKb: 512000,
 			catalogArms: [arm],
+			setupSeconds: 0,
+			replaySeconds: 1,
 		});
 		expect(richSummary.sidecarPeakKb).toBe(512000);
 		expect(richSummary.catalogArms).toEqual([arm]);
+		expect(richSummary.setupSeconds).toBe(0);
+		expect(richSummary.replaySeconds).toBe(1);
+
+		expect(
+			BacktestSummarySchema.parse({
+				...baseSummary,
+				setupSeconds: null,
+				replaySeconds: null,
+			}),
+		).toMatchObject({ setupSeconds: null, replaySeconds: null });
+		expect(
+			BacktestSummarySchema.safeParse({ ...baseSummary, setupSeconds: -1 })
+				.success,
+		).toBe(false);
+		expect(
+			BacktestSummarySchema.safeParse({ ...baseSummary, replaySeconds: 1.5 })
+				.success,
+		).toBe(false);
 
 		expect(
 			BacktestSummarySchema.safeParse({

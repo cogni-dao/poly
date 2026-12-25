@@ -51,6 +51,10 @@ unset SANDBOX_EXECD_TOKEN EXECD_ACCESS_TOKEN NODE_AI_OPERATOR_KEY GH_TOKEN GITHU
 
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 STARTED_EPOCH="$(date +%s)"
+REPLAY_STARTED_EPOCH=""
+REPLAY_FINISHED_EPOCH=""
+SETUP_SECONDS="null"
+REPLAY_SECONDS="null"
 MAX_TAPE_MB="${BACKTEST_MAX_TAPE_MB:-3072}"
 TAPE_CACHE_MB="${BACKTEST_TAPE_CACHE_MB:-4096}"
 CAPTURE_CACHE_MB="${BACKTEST_CAPTURE_CACHE_MB:-2048}"
@@ -1467,6 +1471,7 @@ PY
   }
 
   cat_rc=0
+  REPLAY_STARTED_EPOCH="$(date +%s)"
   if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
     CATALOG_OUT="${WORK_DIR}/catalog.out"
     CATALOG_ERR="${WORK_DIR}/catalog.err"
@@ -1506,6 +1511,7 @@ PY
       fail_with "replay_failed" "catalog-replay.ts failed (rc=${cat_rc})" 1
     fi
   fi
+  REPLAY_FINISHED_EPOCH="$(date +%s)"
 
   # Reap any lingering candidate UID processes before inspecting candidate-writable output files.
   if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
@@ -1986,6 +1992,7 @@ else
     fi
   fi
   : > "$PLANNER_OUT"
+  REPLAY_STARTED_EPOCH="$(date +%s)"
   for ((wi=0; wi<TOTAL_WAVES; wi++)); do
     wave_num=$((wi + 1))
     write_status "running" "planner_wave_${wave_num}"
@@ -2061,6 +2068,7 @@ else
       fi
     fi
   done
+  REPLAY_FINISHED_EPOCH="$(date +%s)"
   waves="$TOTAL_WAVES"
 fi
 
@@ -2092,6 +2100,14 @@ fi
 PARITY_PEAK_KB="$(peak_kb "${WORK_DIR}"/parity-rss.txt)"
 DURATION_SECONDS="$(( $(date +%s) - STARTED_EPOCH ))"
 if [ "$DURATION_SECONDS" -lt 0 ]; then DURATION_SECONDS=0; fi
+if [[ "$STARTED_EPOCH" =~ ^[0-9]+$ ]] && [[ "$REPLAY_STARTED_EPOCH" =~ ^[0-9]+$ ]]; then
+  SETUP_SECONDS="$(( 10#$REPLAY_STARTED_EPOCH - 10#$STARTED_EPOCH ))"
+  if [ "$SETUP_SECONDS" -lt 0 ]; then SETUP_SECONDS=0; fi
+fi
+if [[ "$REPLAY_STARTED_EPOCH" =~ ^[0-9]+$ ]] && [[ "$REPLAY_FINISHED_EPOCH" =~ ^[0-9]+$ ]]; then
+  REPLAY_SECONDS="$(( 10#$REPLAY_FINISHED_EPOCH - 10#$REPLAY_STARTED_EPOCH ))"
+  if [ "$REPLAY_SECONDS" -lt 0 ]; then REPLAY_SECONDS=0; fi
+fi
 FINISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 PLANNER_LINES_JSON="$({ grep -E '^(summary|paired|hedge-cap)' "$PLANNER_OUT" || true; } | jq -R -s 'split("\n") | map(select(length > 0))')"
 PARITY_JSON="null"
@@ -2136,6 +2152,8 @@ jq -nc \
   --argjson plannerSummary "$PLANNER_LINES_JSON" \
   --slurpfile sync "$SYNC_JSON" \
   --argjson durationSeconds "$DURATION_SECONDS" \
+  --argjson setupSeconds "$SETUP_SECONDS" \
+  --argjson replaySeconds "$REPLAY_SECONDS" \
   --arg startedAt "$STARTED_AT" \
   --arg finishedAt "$FINISHED_AT" \
   '{
@@ -2177,6 +2195,8 @@ jq -nc \
     roots: (($sync[0].roots // []) | map({root, objects, bytes, newest})),
     plannerSummary: $plannerSummary,
     durationSeconds: $durationSeconds,
+    setupSeconds: $setupSeconds,
+    replaySeconds: $replaySeconds,
     startedAt: $startedAt,
     finishedAt: $finishedAt
   }' > "$tmp_summary"

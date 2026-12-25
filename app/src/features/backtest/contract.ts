@@ -558,6 +558,8 @@ export const BacktestSummarySchema = z.object({
 	roots: z.array(BacktestRootSummarySchema),
 	plannerSummary: z.array(z.string()),
 	durationSeconds: z.number().int().nonnegative(),
+	setupSeconds: z.number().int().nonnegative().nullable().optional(),
+	replaySeconds: z.number().int().nonnegative().nullable().optional(),
 	startedAt: z.string(),
 	finishedAt: z.string(),
 });

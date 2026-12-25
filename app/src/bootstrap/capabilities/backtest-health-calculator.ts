@@ -3,30 +3,34 @@
 
 /**
  * Module: `@bootstrap/capabilities/backtest-health-calculator`
- * Purpose: Node calculator `poly.backtest-health@1` (task.1791071317):
- *   three Postgres-backed hosted-backtest health outputs over `[T - hours, T)` on
+ * Purpose: Node calculator `poly.backtest-health@1` (task.1791071317, task.1791071321):
+ *   four Postgres-backed hosted-backtest health outputs over `[T - hours, T)` on
  *   `poly_backtest_runs.completed_at`:
  *     1. `p50_sec_per_100_markets` (`s`): median `duration_seconds * 100 / total_markets`
  *        for completed runs meeting `min_markets`.
- *     2. `completed_runs` (`runs`): count of completed runs meeting `min_markets`.
- *     3. `clean_success_rate_pct` (`%`): share of ALL non-stopped terminal runs
- *        (`done` + `failed`, including `total_markets IS NULL` crashes) that completed
- *        cleanly with `total_markets >= min_markets`, `account_faults = 0`, and
- *        `read_errors = 0`.
+ *     2. `p50_sec_per_100_market_arms` (`s`): median
+ *        `duration_seconds * 100 / (total_markets * arm_count)` for completed runs
+ *        meeting `min_markets` with `arm_count >= 1`.
+ *     3. `completed_runs` (`runs`): count of completed runs meeting `min_markets`.
+ *     4. `clean_success_rate_pct` (`%`): share of non-stopped terminal runs
+ *        (`failed` including `total_markets IS NULL` and `< min_markets`, plus `done`
+ *        with `total_markets >= min_markets`) that completed cleanly with
+ *        `account_faults = 0` and `read_errors = 0`.
  * Scope: Measurement only. No sandbox call, no DB import, no Mimir dependency.
  *   The reader (`./backtest-health-reader`) owns the bounded service-pool SQL.
  * Invariants:
  *   - ONE_SOURCE_CALL: one `ctx.read`, one reader call returning one aggregate row.
  *   - GENUINE_ZERO_FOR_COUNT: `completed_runs = 0` is a valid reading when the DB query
- *     succeeds cleanly; `p50_sec_per_100_markets` refuses `insufficient_history` and
- *     `clean_success_rate_pct` refuses `zero_denominator` instead of emitting 0.
+ *     succeeds cleanly; `p50_sec_per_100_markets` and `p50_sec_per_100_market_arms`
+ *     refuse `insufficient_history` and `clean_success_rate_pct` refuses `zero_denominator`
+ *     instead of emitting 0.
  *   - TAPE_GAPS_DIAGNOSTIC_ONLY: `tape_gaps` (constant `5` on the historical
  *     `preview/b7b6ed5b4f4a` catalog), `state_lost_events`, and `feed_gap_unknown_events`
  *     are reported via `evidenceRefs` (`tape_gap_runs`, `state_or_feed_fault_runs`,
  *     `tape_gaps_excluded_from_clean_gate=true`) rather than zeroing the clean gate.
- *   - ANTI_GAMING_REFS: `below_min_markets_done_runs`, `stopped_runs`, and `p50_arm_count`
- *     stay visible in `evidenceRefs` so sub-floor runs, operator stops, and single-arm
- *     runtime shrinking cannot hide behind green KPIs.
+ *   - ANTI_GAMING_REFS: `below_min_markets_done_runs`, `stopped_runs`, `p50_arm_count`,
+ *     and `p50_sec_per_100_market_arms` stay visible in `evidenceRefs` so sub-floor runs,
+ *     operator stops, and single-arm runtime shrinking cannot hide behind green KPIs.
  * Side-effects: IO (one bounded service-pool Postgres read via injected reader).
  * Links: https://poly.cognidao.org/knowledge/poly-runtime-budgets,
  *   https://poly.cognidao.org/knowledge/poly-database-expert, work/items/task.1791071317
@@ -50,6 +54,7 @@ const SOURCE = "postgres.poly_backtest_runs";
 
 export const BACKTEST_HEALTH_OUTPUTS = [
 	"p50_sec_per_100_markets",
+	"p50_sec_per_100_market_arms",
 	"completed_runs",
 	"clean_success_rate_pct",
 ] as const;
@@ -78,6 +83,7 @@ export type BacktestHealthReader = (
 function unitForOutput(output: BacktestHealthOutput): string {
 	switch (output) {
 		case "p50_sec_per_100_markets":
+		case "p50_sec_per_100_market_arms":
 			return "s";
 		case "completed_runs":
 			return "runs";
@@ -131,6 +137,7 @@ interface ParsedAggregate {
 	tapeGapRuns: number;
 	stateOrFeedFaultRuns: number;
 	p50SecPer100Markets: number | null;
+	p50SecPer100MarketArms: number | null;
 	p50ArmCount: number | null;
 }
 
@@ -163,6 +170,9 @@ function parseAggregateRow(
 		row.state_or_feed_fault_runs,
 	);
 	const p50Sec = parseNullableNonNegativeFloat(row.p50_sec_per_100_markets);
+	const p50SecArms = parseNullableNonNegativeFloat(
+		row.p50_sec_per_100_market_arms,
+	);
 	const p50Arms = parseNullableNonNegativeFloat(row.p50_arm_count);
 
 	if (
@@ -175,6 +185,7 @@ function parseAggregateRow(
 		tapeGapRuns === null ||
 		stateOrFeedFaultRuns === null ||
 		!p50Sec.ok ||
+		!p50SecArms.ok ||
 		!p50Arms.ok
 	) {
 		return { ok: false, detail: "invalid_rows" };
@@ -182,7 +193,7 @@ function parseAggregateRow(
 
 	if (
 		cleanSuccessRuns > completedRuns ||
-		completedRuns + belowMinMarketsDoneRuns > terminalNonStoppedRuns ||
+		completedRuns > terminalNonStoppedRuns ||
 		missingDurationOrHealthRuns > completedRuns ||
 		tapeGapRuns > completedRuns ||
 		stateOrFeedFaultRuns > completedRuns
@@ -202,6 +213,7 @@ function parseAggregateRow(
 			tapeGapRuns,
 			stateOrFeedFaultRuns,
 			p50SecPer100Markets: p50Sec.value,
+			p50SecPer100MarketArms: p50SecArms.value,
 			p50ArmCount: p50Arms.value,
 		},
 	};
@@ -307,6 +319,7 @@ export function createBacktestHealthCalculator(deps: {
 				`counts:completed_runs=${d.completedRuns},below_min_markets_done_runs=${d.belowMinMarketsDoneRuns},terminal_non_stopped_runs=${d.terminalNonStoppedRuns},clean_success_runs=${d.cleanSuccessRuns},stopped_runs=${d.stoppedRuns},missing_duration_or_health_runs=${d.missingDurationOrHealthRuns}`,
 				`health_diag:tape_gap_runs=${d.tapeGapRuns},state_or_feed_fault_runs=${d.stateOrFeedFaultRuns}`,
 				`p50_arm_count:${d.p50ArmCount === null ? "null" : round1(d.p50ArmCount)}`,
+				`p50_sec_per_100_market_arms:${d.p50SecPer100MarketArms === null ? "null" : round1(d.p50SecPer100MarketArms)}`,
 			];
 
 			if (p.output === "completed_runs") {
@@ -350,6 +363,40 @@ export function createBacktestHealthCalculator(deps: {
 				}
 				return {
 					value: round1(d.p50SecPer100Markets),
+					unit,
+					complete: true,
+					sourceWatermarks: [{ source: SOURCE, asOf: ctx.window.end }],
+					evidenceRefs,
+				};
+			}
+
+			if (p.output === "p50_sec_per_100_market_arms") {
+				if (d.completedRuns === 0) {
+					return unavailable(
+						unit,
+						"insufficient_history",
+						[...evidenceRefs, "detail=no_completed_runs"],
+						ctx.window.end,
+					);
+				}
+				if (d.p50SecPer100MarketArms === null && d.p50ArmCount === null) {
+					return unavailable(
+						unit,
+						"insufficient_history",
+						[...evidenceRefs, "detail=no_arm_count_runs"],
+						ctx.window.end,
+					);
+				}
+				if (d.p50SecPer100MarketArms === null) {
+					return unavailable(
+						unit,
+						"incomplete_or_invalid_source",
+						[...evidenceRefs, "detail=invalid_arm_count_with_completed_runs"],
+						ctx.window.end,
+					);
+				}
+				return {
+					value: round1(d.p50SecPer100MarketArms),
 					unit,
 					complete: true,
 					sourceWatermarks: [{ source: SOURCE, asOf: ctx.window.end }],
