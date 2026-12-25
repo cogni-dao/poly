@@ -620,15 +620,19 @@ describe("order ledger fill-to-hedge hot-path RTT collapse", () => {
 			hot: true,
 		});
 
-		await Promise.resolve();
-		await Promise.resolve();
+		const outcome = done.then(
+			() => null,
+			(err: unknown) => err,
+		);
+		await new Promise((r) => setImmediate(r));
 		ins.reject(new Error("insert_boom"));
-		await Promise.resolve();
-		await Promise.resolve();
+		await new Promise((r) => setImmediate(r));
+		expect(harness.settledInsert).toBe(true);
+		expect(harness.settledUpdate).toBe(false);
 		expect(harness.txExited).toBe(false);
 		upd.reject(new Error("25P02_aborted"));
 
-		await expect(done).rejects.toThrow("insert_boom");
+		expect(await outcome).toMatchObject({ message: "insert_boom" });
 		expect(harness.settledInsert).toBe(true);
 		expect(harness.settledUpdate).toBe(true);
 		expect(harness.txExited).toBe(true);
@@ -679,15 +683,19 @@ describe("order ledger fill-to-hedge hot-path RTT collapse", () => {
 			hot: true,
 		});
 
-		await Promise.resolve();
-		await Promise.resolve();
+		const outcome = done.then(
+			() => null,
+			(err: unknown) => err,
+		);
+		await new Promise((r) => setImmediate(r));
 		upd.reject(new Error("update_boom"));
-		await Promise.resolve();
-		await Promise.resolve();
+		await new Promise((r) => setImmediate(r));
+		expect(harness.settledUpdate).toBe(true);
+		expect(harness.settledInsert).toBe(false);
 		expect(harness.txExited).toBe(false);
 		ins.resolve();
 
-		await expect(done).rejects.toThrow("update_boom");
+		expect(await outcome).toMatchObject({ message: "update_boom" });
 		expect(harness.settledInsert).toBe(true);
 		expect(harness.settledUpdate).toBe(true);
 		expect(harness.txExited).toBe(true);
