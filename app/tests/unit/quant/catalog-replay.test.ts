@@ -493,9 +493,22 @@ describe("catalog replay lib", () => {
 			mkMeta(),
 			[{ spec: "R", config: { ...CFG, sizeShares: 5 }, hash: "h0" }],
 			stubPlannerFor(() => 0.45),
-			{ cycleMs: 5_000, startingBalanceUsdc: 1_000, markoutsMs: [60_000] },
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: false,
+			},
 		);
 		expect(seenBodies[0]).toBe(JSON.stringify({ until_ms: BASE_MS + 1 }));
+		await client.advance(BASE_MS + 1, {
+			untilNsStr: exactNs,
+			includeState: true,
+			depthSampleMs: 500,
+		});
+		expect(seenBodies[1]).toBe(
+			`{"until_ns":${exactNs},"include_state":true,"depth_sample_ms":500}`,
+		);
 	});
 
 	it("recovers from 503 feed_gap_unknown on GET /orders without pretending orders are empty or placing during the unknown cycle", async () => {
@@ -1139,5 +1152,433 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 			).toBeUndefined();
 			expect(reasons).not.toContain("depth_collapse_pause");
 		}
+	});
+
+	it("enforces --cycle-ms bounds (1000..60000) in parseArgs", () => {
+		expect(parseArgs(["--cycle-ms", "1000"]).cycleMs).toBe(1000);
+		expect(parseArgs(["--cycle-ms", "60000"]).cycleMs).toBe(60000);
+	});
+
+	it("coalesces same-cycle multi-fills, discards mismatched boot_id frames, and applies sticky depth_invalidated", async () => {
+		const tokKeyA = `${COND}-${TOK_A}.POLYMARKET`;
+		const tokKeyB = `${COND}-${TOK_B}.POLYMARKET`;
+		let step = 0;
+		let fillCursor = 0;
+		const seenOpts: Array<Record<string, unknown> | undefined> = [];
+		const batchedClient: CatalogReplayClient = {
+			async advance(untilMs, opts) {
+				step += 1;
+				seenOpts.push(opts as Record<string, unknown> | undefined);
+				if (step === 1) {
+					return {
+						now_ns: untilMs * 1_000_000,
+						boot_id: "root-a",
+						paperBootId: "111111111111",
+						exhausted: false,
+						instrument_updates: 2,
+						book_resets: 0,
+						tape_gap_count: 0,
+						read_error_count: 0,
+						subscribed: [tokKeyA, tokKeyB],
+						books: {
+							[tokKeyA]: {
+								bid: 0.48,
+								ask: 0.5,
+								bid_size: 100,
+								ask_size: 100,
+								bid_depth_2c: 200,
+								epoch: 1,
+							},
+							[tokKeyB]: {
+								bid: 0.5,
+								ask: 0.52,
+								bid_size: 100,
+								ask_size: 100,
+								bid_depth_2c: 200,
+								epoch: 1,
+							},
+						},
+						depth_frames: {
+							[tokKeyA]: [
+								{
+									t: untilMs - 1000,
+									bid: 0.48,
+									ask: 0.5,
+									bid_depth_2c: 200,
+									epoch: 1,
+									boot_id: "WRONG_BOOT",
+								},
+								{
+									t: untilMs - 500,
+									bid: 0.48,
+									ask: 0.5,
+									bid_depth_2c: 200,
+									epoch: 1,
+									boot_id: "111111111111",
+								},
+							],
+							[tokKeyB]: [
+								{
+									t: untilMs - 500,
+									bid: 0.5,
+									ask: 0.52,
+									bid_depth_2c: 200,
+									epoch: 1,
+									boot_id: "111111111111",
+								},
+							],
+						},
+						depth_invalidated: [],
+						open_orders: {},
+						fills: {},
+					};
+				}
+				fillCursor = 2;
+				return {
+					now_ns: untilMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					exhausted: step >= 3,
+					instrument_updates: 2,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					subscribed: [tokKeyA, tokKeyB],
+					books: {
+						[tokKeyA]: {
+							bid: 0.48,
+							ask: 0.5,
+							bid_size: 100,
+							ask_size: 100,
+							bid_depth_2c: 200,
+							epoch: 1,
+						},
+						[tokKeyB]: {
+							bid: 0.5,
+							ask: 0.52,
+							bid_size: 100,
+							ask_size: 100,
+							bid_depth_2c: 200,
+							epoch: 1,
+						},
+					},
+					depth_frames: {
+						[tokKeyA]: [
+							{
+								t: untilMs - 500,
+								bid: 0.48,
+								ask: 0.5,
+								bid_depth_2c: 200,
+								epoch: 1,
+								boot_id: "111111111111",
+							},
+						],
+					},
+					// Sticky invalidation even though {invalid:true} is absent from depth_frames.
+					depth_invalidated: [tokKeyA],
+					open_orders: {
+						"arm-0": { status: 200, orders: [] },
+					},
+					fills: {
+						"arm-0": {
+							status: 200,
+							cursor: fillCursor,
+							events:
+								step === 2
+									? [
+											{
+												seq: 1,
+												order_id: "o-1",
+												client_order_id: "c-1",
+												token_id: TOK_A,
+												side: "BUY",
+												qty: 4.5,
+												notional: 2.115,
+												avg_price: 0.47,
+												fee_usdc: 0,
+												maker_rebate_usdc: 0.01,
+												liquidity: "MAKER",
+												ts_event_ns: untilMs * 1_000_000,
+												status: "partial",
+											},
+											{
+												seq: 2,
+												order_id: "o-1",
+												client_order_id: "c-1",
+												token_id: TOK_A,
+												side: "BUY",
+												qty: 0.5,
+												notional: 0.235,
+												avg_price: 0.47,
+												fee_usdc: 0,
+												maker_rebate_usdc: 0.002,
+												liquidity: "MAKER",
+												ts_event_ns: untilMs * 1_000_000,
+												status: "filled",
+											},
+										]
+									: [],
+						},
+					},
+				};
+			},
+			async state() {
+				return {
+					now_ns: BASE_MS * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					exhausted: false,
+					subscribed: [],
+					books: {},
+				};
+			},
+			async placeMaker() {
+				throw new Error("should use commandsBatch");
+			},
+			async cancel() {
+				throw new Error("should use commandsBatch");
+			},
+			async orders() {
+				throw new Error("should use batched open_orders");
+			},
+			async history() {
+				throw new Error("should use batched fills cursor");
+			},
+			async balance() {
+				return { cash: 1000, free: 1000, locked: 0, starting_balance: 1000 };
+			},
+			async commandsBatch(cmds) {
+				return {
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					results: cmds.map((c, index) =>
+						c.op === "cancel"
+							? {
+									index,
+									op: "cancel" as const,
+									status: 204,
+									boot_id: "111111111111",
+								}
+							: {
+									index,
+									op: "place_maker" as const,
+									status: 200,
+									boot_id: "111111111111",
+									body: {
+										order_id: `o-${index + 1}`,
+										client_order_id: c.request.client_order_id,
+										status: "open",
+										filled_size_usdc: 0,
+										submitted_at: new Date(BASE_MS).toISOString(),
+										bootId: "111111111111",
+										attributes: {
+											tokenId: c.request.token_id,
+											price: c.request.limit_price,
+											originalSize: 5,
+											sizeMatched: 0,
+										},
+									},
+								},
+					),
+				};
+			},
+		};
+		const report = await runCatalogReplay(
+			batchedClient,
+			mkMeta({ winnerTokenId: TOK_A }),
+			[
+				{
+					spec: "RN1_V2",
+					config: resolveReplayConfig("RN1_V2").config,
+					hash: "h1",
+				},
+			],
+			{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+			{
+				cycleMs: 5000,
+				startingBalanceUsdc: 1000,
+				markoutsMs: [60_000, 300_000],
+				depthSampleMs: 500,
+			},
+		);
+		const arm = report.arms[0];
+		expect(arm?.result.fills.length).toBe(1);
+		expect(arm?.result.fills[0]?.shares).toBeCloseTo(5.0, 9);
+		expect(arm?.makerRebateUsdc).toBeCloseTo(0.012, 9);
+		expect(seenOpts[0]?.includeState).toBe(true);
+		expect(seenOpts[0]?.depthSampleMs).toBe(500);
+	});
+
+	it("makes depthCollapsePauseMs=2000 reachable with depthSampleMs=500 at cycleMs=5000 (last 2s) and cycleMs=1000 (all drops)", async () => {
+		const tokKeyA = `${COND}-${TOK_A}.POLYMARKET`;
+		const tokKeyB = `${COND}-${TOK_B}.POLYMARKET`;
+		const runScenario = async (
+			cycleMs: number,
+			depthSampleMs: number | null,
+			dropOffsetFromCycleEndMs: number,
+		) => {
+			let curMs = BASE_MS;
+			const endMs = BASE_MS + 10_000;
+			const dropMs = BASE_MS + cycleMs - dropOffsetFromCycleEndMs;
+			const c: CatalogReplayClient = {
+				async advance(untilMs, opts) {
+					curMs = untilMs;
+					const dropped = curMs >= dropMs && curMs <= dropMs + 2000;
+					const books = {
+						[tokKeyA]: {
+							bid: 0.48,
+							ask: 0.5,
+							bid_size: 100,
+							ask_size: 100,
+							bid_depth_2c: dropped ? 20 : 200,
+							epoch: 1,
+						},
+						[tokKeyB]: {
+							bid: 0.5,
+							ask: 0.52,
+							bid_size: 100,
+							ask_size: 100,
+							bid_depth_2c: dropped ? 20 : 200,
+							epoch: 1,
+						},
+					};
+					const depth_frames =
+						opts?.depthSampleMs != null
+							? {
+									[tokKeyA]: [
+										{
+											t: dropMs - 500,
+											bid: 0.48,
+											ask: 0.5,
+											bid_depth_2c: 200,
+											epoch: 1,
+											boot_id: "b1",
+										},
+										{
+											t: dropMs,
+											bid: 0.48,
+											ask: 0.5,
+											bid_depth_2c: 20,
+											epoch: 1,
+											boot_id: "b1",
+										},
+									].filter((f) => f.t <= curMs && f.t > curMs - cycleMs),
+									[tokKeyB]: [
+										{
+											t: dropMs - 500,
+											bid: 0.5,
+											ask: 0.52,
+											bid_depth_2c: 200,
+											epoch: 1,
+											boot_id: "b1",
+										},
+										{
+											t: dropMs,
+											bid: 0.5,
+											ask: 0.52,
+											bid_depth_2c: 20,
+											epoch: 1,
+											boot_id: "b1",
+										},
+									].filter((f) => f.t <= curMs && f.t > curMs - cycleMs),
+								}
+							: undefined;
+					return {
+						now_ns: curMs * 1_000_000,
+						boot_id: "root-a",
+						paperBootId: "b1",
+						exhausted: curMs >= endMs,
+						instrument_updates: 2,
+						book_resets: 0,
+						tape_gap_count: 0,
+						read_error_count: 0,
+						subscribed: [tokKeyA, tokKeyB],
+						books,
+						...(depth_frames ? { depth_frames, depth_invalidated: [] } : {}),
+						open_orders: {},
+						fills: {},
+					};
+				},
+				async state() {
+					return {
+						now_ns: curMs * 1_000_000,
+						boot_id: "root-a",
+						paperBootId: "b1",
+						exhausted: curMs >= endMs,
+						subscribed: [tokKeyA, tokKeyB],
+						books: {
+							[tokKeyA]: {
+								bid: 0.48,
+								ask: 0.5,
+								bid_size: 100,
+								ask_size: 100,
+								bid_depth_2c: 200,
+								epoch: 1,
+							},
+							[tokKeyB]: {
+								bid: 0.5,
+								ask: 0.52,
+								bid_size: 100,
+								ask_size: 100,
+								bid_depth_2c: 200,
+								epoch: 1,
+							},
+						},
+					};
+				},
+				async placeMaker() {
+					throw new Error("unexpected");
+				},
+				async cancel() {
+					return true;
+				},
+				async orders() {
+					return [];
+				},
+				async history() {
+					return [];
+				},
+				async balance() {
+					return { cash: 1000, free: 1000, locked: 0, starting_balance: 1000 };
+				},
+				async commandsBatch(cmds) {
+					return {
+						boot_id: "root-a",
+						paperBootId: "b1",
+						results: cmds.map((cmd, index) => ({
+							index,
+							op: cmd.op,
+							status: cmd.op === "cancel" ? 204 : 422,
+							boot_id: "b1",
+							...(cmd.op === "place_maker" ? { detail: "stub" } : {}),
+						})),
+					};
+				},
+			};
+			const cfg = resolveReplayConfig(
+				"RN1_V2,depthCollapsePauseMs=2000",
+			).config;
+			const rep = await runCatalogReplay(
+				c,
+				mkMeta(),
+				[{ spec: "dc", config: cfg, hash: "dc" }],
+				{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+				{
+					cycleMs,
+					startingBalanceUsdc: 1000,
+					markoutsMs: [60_000, 300_000],
+					depthSampleMs,
+				},
+			);
+			return (
+				rep.arms[0]?.result.refusedByReason[
+					"depth_collapse_pause:dual_bid_depth_collapse"
+				] ?? 0
+			);
+		};
+
+		expect(await runScenario(5000, null, 1000)).toBe(0);
+		expect(await runScenario(5000, 500, 1000)).toBeGreaterThan(0);
+		expect(await runScenario(1000, 500, 500)).toBeGreaterThan(0);
 	});
 });

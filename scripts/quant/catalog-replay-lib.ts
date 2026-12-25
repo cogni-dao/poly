@@ -81,6 +81,54 @@ export interface CatalogReplayMeta {
 	readonly markets: readonly CatalogReplayMarketMeta[];
 }
 
+export interface CatalogDepthFrame {
+	readonly t: number;
+	readonly bid: number | null;
+	readonly ask: number | null;
+	readonly bid_depth_2c: number | null;
+	readonly epoch: number;
+	readonly boot_id: string;
+	readonly invalid?: boolean;
+}
+
+export interface CatalogFillEvent {
+	readonly seq: number;
+	readonly order_id: string;
+	readonly client_order_id: string;
+	readonly token_id: string;
+	readonly side: string;
+	readonly qty: number;
+	readonly notional: number;
+	readonly avg_price: number | null;
+	readonly fee_usdc: number;
+	readonly maker_rebate_usdc: number;
+	readonly liquidity: string;
+	readonly ts_event_ns: number;
+	readonly status: string;
+}
+
+export interface CatalogOpenOrdersEntry {
+	readonly status: number;
+	readonly orders?: readonly PaperOrderReceipt[];
+	readonly detail?: unknown;
+}
+
+export interface CatalogFillsEntry {
+	readonly status: number;
+	readonly cursor?: number;
+	readonly events?: readonly CatalogFillEvent[];
+	readonly detail?: unknown;
+}
+
+export interface CatalogAdvanceOptions {
+	readonly untilNsStr?: string;
+	readonly includeState?: boolean;
+	readonly depthSampleMs?: number | null;
+	readonly maxDepthSamplesPerToken?: number;
+	readonly openOrdersAccounts?: readonly string[];
+	readonly fillCursors?: Readonly<Record<string, number>>;
+}
+
 export interface CatalogAdvanceResponse {
 	readonly now_ns: number;
 	/** Exact decimal `now_ns` text extracted before `JSON.parse` (avoids float64 ULP loss above 2^53). */
@@ -91,8 +139,43 @@ export interface CatalogAdvanceResponse {
 	readonly book_resets: number;
 	readonly tape_gap_count: number;
 	readonly read_error_count: number;
+	readonly subscribed?: readonly string[];
+	readonly books?: Readonly<Record<string, CatalogBookSnapshot>>;
+	readonly depth_frames?: Readonly<
+		Record<string, readonly CatalogDepthFrame[]>
+	>;
+	readonly depth_invalidated?: readonly string[];
+	readonly open_orders?: Readonly<Record<string, CatalogOpenOrdersEntry>>;
+	readonly fills?: Readonly<Record<string, CatalogFillsEntry>>;
 	/** Deterministic 12-hex boot id from `X-Paper-Boot-Id` header (distinguishes same-root restarts). */
 	readonly paperBootId?: string | null;
+}
+
+export type CatalogBatchCommand =
+	| {
+			readonly op: "cancel";
+			readonly account_id: string;
+			readonly starting_balance_usdc: number;
+			readonly order_id: string;
+	  }
+	| {
+			readonly op: "place_maker";
+			readonly request: PlaceMakerRequest;
+	  };
+
+export interface CatalogBatchCommandResult {
+	readonly index: number;
+	readonly op: "cancel" | "place_maker";
+	readonly status: number;
+	readonly boot_id: string;
+	readonly body?: PaperOrderReceipt;
+	readonly detail?: unknown;
+}
+
+export interface CatalogBatchCommandsResponse {
+	readonly boot_id: string;
+	readonly paperBootId?: string | null;
+	readonly results: readonly CatalogBatchCommandResult[];
 }
 
 export interface CatalogBookSnapshot {
@@ -189,13 +272,19 @@ export interface PaperBalanceResponse {
 }
 
 export interface CatalogReplayClient {
-	advance(untilMs: number): Promise<CatalogAdvanceResponse>;
+	advance(
+		untilMs: number,
+		opts?: CatalogAdvanceOptions,
+	): Promise<CatalogAdvanceResponse>;
 	state(): Promise<CatalogStateResponse>;
 	placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt>;
 	cancel(accountId: string, orderId: string): Promise<boolean>;
 	orders(accountId: string): Promise<PaperOrderReceipt[]>;
 	history(accountId: string, limit: number): Promise<PaperHistoryRow[]>;
 	balance(accountId: string): Promise<PaperBalanceResponse | null>;
+	commandsBatch?(
+		commands: readonly CatalogBatchCommand[],
+	): Promise<CatalogBatchCommandsResponse>;
 }
 
 export class CatalogHttpError extends Error {
@@ -273,17 +362,64 @@ export function createHttpCatalogReplayClient(
 	}
 
 	return {
-		async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
+		async advance(
+			untilMs: number,
+			opts?: CatalogAdvanceOptions,
+		): Promise<CatalogAdvanceResponse> {
+			const extra: Record<string, unknown> = {};
+			if (opts?.includeState) extra.include_state = true;
+			if (opts?.depthSampleMs !== undefined && opts.depthSampleMs !== null) {
+				extra.depth_sample_ms = Math.floor(opts.depthSampleMs);
+			}
+			if (opts?.maxDepthSamplesPerToken !== undefined) {
+				extra.max_depth_samples_per_token = Math.floor(
+					opts.maxDepthSamplesPerToken,
+				);
+			}
+			if (opts?.openOrdersAccounts !== undefined) {
+				extra.open_orders_accounts = opts.openOrdersAccounts;
+			}
+			if (opts?.fillCursors !== undefined) {
+				extra.fill_cursors = opts.fillCursors;
+			}
+			// Inject exact decimal until_ns before JSON stringification to avoid float64 ULP loss.
+			let rawBody: string;
+			if (opts?.untilNsStr && /^\d+$/.test(opts.untilNsStr)) {
+				const extraJson = JSON.stringify(extra);
+				rawBody =
+					extraJson === "{}"
+						? `{"until_ns":${opts.untilNsStr}}`
+						: `{"until_ns":${opts.untilNsStr},${extraJson.slice(1)}`;
+			} else {
+				rawBody = JSON.stringify({
+					until_ms: Math.floor(untilMs),
+					...extra,
+				});
+			}
 			const { body, paperBootId, nowNsStr } =
 				await requestJson<CatalogAdvanceResponse>("/replay/advance-v1", {
 					method: "POST",
 					headers: { "content-type": "application/json" },
-					body: JSON.stringify({ until_ms: Math.floor(untilMs) }),
+					body: rawBody,
 				});
 			return {
 				...body,
 				paperBootId,
 				...(nowNsStr ? { now_ns_str: nowNsStr } : {}),
+			};
+		},
+		async commandsBatch(
+			commands: readonly CatalogBatchCommand[],
+		): Promise<CatalogBatchCommandsResponse> {
+			const { body, paperBootId } =
+				await requestJson<CatalogBatchCommandsResponse>("/replay/commands-v1", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ commands }),
+				});
+			return {
+				...body,
+				paperBootId,
 			};
 		},
 		async state(): Promise<CatalogStateResponse> {
@@ -373,6 +509,12 @@ export interface CatalogReplayOptions {
 	readonly cycleMs: number;
 	readonly startingBalanceUsdc: number;
 	readonly markoutsMs: readonly number[];
+	/** Sub-cycle bidDepthWithin2c sample period in ms (null disables). */
+	readonly depthSampleMs?: number | null;
+	/** Max buffered sub-cycle samples per token per cycle (1..64, default 16). */
+	readonly maxDepthSamplesPerToken?: number;
+	/** Use batched advance-v1 + commands-v1 IPC when supported by client (default true). */
+	readonly useBatchedIpc?: boolean;
 }
 
 export const DEFAULT_CATALOG_REPLAY_OPTIONS: CatalogReplayOptions =
@@ -463,6 +605,7 @@ interface ArmState {
 	faulted: boolean;
 	gapUnknown: boolean;
 	seq: number;
+	fillCursor: number;
 	ownOrders: TrackedOrder[];
 	holdings: Map<string, HoldingState>;
 	lastFillAt: Map<string, number>;
@@ -686,6 +829,7 @@ export async function runCatalogReplay(
 		faulted: false,
 		gapUnknown: false,
 		seq: 0,
+		fillCursor: 0,
 		ownOrders: [],
 		holdings: new Map(),
 		lastFillAt: new Map(),
@@ -749,6 +893,7 @@ export async function runCatalogReplay(
 			for (const arm of arms) {
 				arm.ownOrders = [];
 				arm.gapUnknown = false;
+				arm.fillCursor = 0;
 			}
 			for (const tokId of tokenMeta.keys()) {
 				const hist = historyByToken.get(tokId);
@@ -830,6 +975,295 @@ export async function runCatalogReplay(
 		arm.holdings.set(tokenId, h);
 	};
 
+	const useBatched =
+		options.useBatchedIpc !== false &&
+		typeof client.commandsBatch === "function";
+	const depthSampleMs =
+		options.depthSampleMs !== undefined && options.depthSampleMs !== null
+			? options.depthSampleMs
+			: null;
+	const maxDepthSamples = options.maxDepthSamplesPerToken ?? 16;
+	const COMMAND_BATCH_MAX = 2048;
+
+	const mapOpenOrders = (
+		arm: ArmState,
+		open: readonly PaperOrderReceipt[],
+		tMs: number,
+	): void => {
+		const prevById = new Map(arm.ownOrders.map((o) => [o.orderId, o]));
+		arm.ownOrders = open
+			.map((r) => {
+				const prev = prevById.get(r.order_id);
+				const orig = Number(r.attributes.originalSize ?? prev?.shares ?? 0);
+				const matched = Number(r.attributes.sizeMatched ?? 0);
+				const remaining = orig - matched;
+				return {
+					orderId: r.order_id,
+					conditionId: prev?.conditionId ?? "",
+					tokenId: String(r.attributes.tokenId ?? prev?.tokenId ?? ""),
+					level: prev?.level ?? 0,
+					limitPrice: Number(r.attributes.price ?? prev?.limitPrice ?? 0),
+					shares: remaining,
+					placedAtMs: prev?.placedAtMs ?? tMs,
+					fairAtPlacement: prev?.fairAtPlacement ?? null,
+					gameStateKeyAtPlacement: prev?.gameStateKeyAtPlacement ?? null,
+				};
+			})
+			.filter((o) => o.shares > EPS);
+	};
+
+	const applyCoalescedFills = (
+		arm: ArmState,
+		events: readonly CatalogFillEvent[],
+		tMs: number,
+	): void => {
+		if (events.length === 0) return;
+		const genPrefix = bootKey ?? `g${bootGen}`;
+		// Coalesce multiple OrderFilled events for the same order inside one cycle
+		// so fillsCount and arm.fills match legacy GET /history semantics bit-identically.
+		const grouped = new Map<
+			string,
+			{
+				orderId: string;
+				tokenId: string;
+				dShares: number;
+				dNotional: number;
+				dFees: number;
+				dRebate: number;
+				fallbackPx: number;
+			}
+		>();
+		for (const ev of events) {
+			const g = grouped.get(ev.order_id) ?? {
+				orderId: ev.order_id,
+				tokenId: ev.token_id,
+				dShares: 0,
+				dNotional: 0,
+				dFees: 0,
+				dRebate: 0,
+				fallbackPx: ev.avg_price ?? 0,
+			};
+			g.dShares += ev.qty;
+			g.dNotional += ev.notional;
+			g.dFees += ev.fee_usdc;
+			g.dRebate += ev.maker_rebate_usdc;
+			if (ev.avg_price !== null) g.fallbackPx = ev.avg_price;
+			grouped.set(ev.order_id, g);
+		}
+		for (const g of grouped.values()) {
+			const k = `${genPrefix}:${g.orderId}`;
+			const prev = arm.seenOrderTotals.get(k) ?? {
+				shares: 0,
+				amountUsd: 0,
+				feesUsdc: 0,
+				rebateUsdc: 0,
+			};
+			recordFillDelta(
+				arm,
+				k,
+				g.tokenId,
+				prev.shares + g.dShares,
+				prev.amountUsd + g.dNotional,
+				prev.feesUsdc + g.dFees,
+				prev.rebateUsdc + g.dRebate,
+				g.fallbackPx,
+				tMs,
+			);
+		}
+	};
+
+	const sendCommandsChunked = async (
+		cmds: readonly CatalogBatchCommand[],
+	): Promise<CatalogBatchCommandResult[]> => {
+		const out: CatalogBatchCommandResult[] = [];
+		const batchFn = client.commandsBatch as NonNullable<
+			CatalogReplayClient["commandsBatch"]
+		>;
+		for (let off = 0; off < cmds.length; off += COMMAND_BATCH_MAX) {
+			const slice = cmds.slice(off, off + COMMAND_BATCH_MAX);
+			const res = await batchFn(slice);
+			for (const r of res.results) {
+				out.push({ ...r, index: off + r.index });
+			}
+		}
+		return out;
+	};
+
+	const syncArmFromBatch = async (
+		arm: ArmState,
+		adv: CatalogAdvanceResponse,
+		tMs: number,
+	): Promise<void> => {
+		if (!arm.hasInteracted) return;
+		const oo = adv.open_orders?.[arm.accountId];
+		if (oo) {
+			if (oo.status === 200) {
+				arm.gapUnknown = false;
+				mapOpenOrders(arm, oo.orders ?? [], tMs);
+			} else if (oo.status === 410) {
+				stateLostEvents += 1;
+				arm.ownOrders = [];
+				arm.gapUnknown = false;
+				arm.fillCursor = 0;
+				return;
+			} else if (oo.status === 404) {
+				arm.ownOrders = [];
+				arm.gapUnknown = false;
+				return;
+			} else if (oo.status === 503) {
+				const errCode =
+					typeof oo.detail === "string"
+						? oo.detail
+						: detailCode(new CatalogHttpError(503, oo.detail));
+				if (errCode === "paper_account_faulted") {
+					arm.faulted = true;
+					accountFaults += 1;
+					arm.ownOrders = [];
+					return;
+				}
+				if (errCode === "feed_gap_unknown") {
+					feedGapUnknownEvents += 1;
+					arm.gapUnknown = true;
+					let sawStateLost = false;
+					const remainingOrders: TrackedOrder[] = [];
+					if (arm.ownOrders.length > 0) {
+						const cancelCmds: CatalogBatchCommand[] = arm.ownOrders.map(
+							(o) => ({
+								op: "cancel",
+								account_id: arm.accountId,
+								starting_balance_usdc: options.startingBalanceUsdc,
+								order_id: o.orderId,
+							}),
+						);
+						const results = await sendCommandsChunked(cancelCmds);
+						for (const r of results) {
+							if (r.status === 410) {
+								stateLostEvents += 1;
+								sawStateLost = true;
+								remainingOrders.length = 0;
+								arm.fillCursor = 0;
+								break;
+							}
+							if (
+								r.status === 503 &&
+								detailCode(new CatalogHttpError(503, r.detail)) ===
+									"paper_account_faulted"
+							) {
+								arm.faulted = true;
+								accountFaults += 1;
+								remainingOrders.length = 0;
+								break;
+							}
+							if (r.status !== 204 && r.status !== 404) {
+								remainingOrders.push(arm.ownOrders[r.index] as TrackedOrder);
+							}
+						}
+					}
+					arm.ownOrders = remainingOrders;
+					if (arm.faulted || sawStateLost) {
+						if (sawStateLost) arm.gapUnknown = false;
+						return;
+					}
+				} else {
+					throw new CatalogHttpError(oo.status, oo.detail);
+				}
+			} else {
+				throw new CatalogHttpError(oo.status, oo.detail);
+			}
+		}
+
+		const fe = adv.fills?.[arm.accountId];
+		if (fe) {
+			if (fe.status === 200) {
+				if (typeof fe.cursor === "number" && fe.cursor >= arm.fillCursor) {
+					arm.fillCursor = fe.cursor;
+				}
+				applyCoalescedFills(arm, fe.events ?? [], tMs);
+			} else if (fe.status === 404) {
+				// Account absent (e.g. wiped after boot reset).
+				return;
+			} else if (
+				fe.status === 503 &&
+				detailCode(new CatalogHttpError(503, fe.detail)) ===
+					"paper_account_faulted"
+			) {
+				arm.faulted = true;
+				accountFaults += 1;
+				arm.ownOrders = [];
+			} else {
+				throw new CatalogHttpError(fe.status, fe.detail);
+			}
+		}
+	};
+
+	const applySubCycleDepth = (
+		adv: CatalogAdvanceResponse,
+		tokKey: string,
+		tokId: string,
+		hist: MarketMakerBookFrame[],
+		activeBoot: string | null,
+	): void => {
+		const invalidated = adv.depth_invalidated;
+		const frames =
+			adv.depth_frames?.[tokKey] ??
+			Object.entries(adv.depth_frames ?? {}).find(
+				([k]) => k.toLowerCase() === tokKey.toLowerCase(),
+			)?.[1];
+		const isInvalidated = invalidated?.some(
+			(k) => k.toLowerCase() === tokKey.toLowerCase(),
+		);
+		// Seat 6E note #1a: sticky depth_invalidated guarantees stripBidDepth even if {invalid:true} was evicted.
+		if (isInvalidated && !frames?.some((f) => f.invalid)) {
+			stripBidDepth(hist);
+		}
+		if (!frames || frames.length === 0) return;
+		let prevEpoch = lastEpochByToken.get(tokId);
+		for (const f of frames) {
+			if (activeBoot && f.boot_id && f.boot_id !== activeBoot) {
+				continue;
+			}
+			if (prevEpoch !== undefined && prevEpoch !== f.epoch) {
+				hist.length = 0;
+			}
+			prevEpoch = f.epoch;
+			lastEpochByToken.set(tokId, f.epoch);
+			if (f.invalid) {
+				stripBidDepth(hist);
+				continue;
+			}
+			const validDepth =
+				typeof f.bid_depth_2c === "number" &&
+				Number.isFinite(f.bid_depth_2c) &&
+				f.bid_depth_2c >= 0
+					? f.bid_depth_2c
+					: null;
+			if (
+				f.bid !== null &&
+				f.ask !== null &&
+				Number.isFinite(f.bid) &&
+				Number.isFinite(f.ask) &&
+				f.ask > f.bid
+			) {
+				if (
+					hist.length > 0 &&
+					f.t < (hist[hist.length - 1] as MarketMakerBookFrame).observedAtMs
+				) {
+					stripBidDepth(hist);
+				}
+				if (validDepth === null) stripBidDepth(hist);
+				hist.push({
+					bestBid: f.bid,
+					bestAsk: f.ask,
+					observedAtMs: f.t,
+					...(validDepth !== null ? { bidDepthWithin2c: validDepth } : {}),
+				});
+			} else {
+				stripBidDepth(hist);
+			}
+		}
+		void tokId;
+	};
+
 	const syncArm = async (arm: ArmState, tMs: number): Promise<void> => {
 		if (!arm.hasInteracted) return;
 		let openReceipts: PaperOrderReceipt[] = [];
@@ -837,26 +1271,7 @@ export async function runCatalogReplay(
 			const open = await client.orders(arm.accountId);
 			arm.gapUnknown = false;
 			openReceipts = open;
-			const prevById = new Map(arm.ownOrders.map((o) => [o.orderId, o]));
-			arm.ownOrders = open
-				.map((r) => {
-					const prev = prevById.get(r.order_id);
-					const orig = Number(r.attributes.originalSize ?? prev?.shares ?? 0);
-					const matched = Number(r.attributes.sizeMatched ?? 0);
-					const remaining = orig - matched;
-					return {
-						orderId: r.order_id,
-						conditionId: prev?.conditionId ?? "",
-						tokenId: String(r.attributes.tokenId ?? prev?.tokenId ?? ""),
-						level: prev?.level ?? 0,
-						limitPrice: Number(r.attributes.price ?? prev?.limitPrice ?? 0),
-						shares: remaining,
-						placedAtMs: prev?.placedAtMs ?? tMs,
-						fairAtPlacement: prev?.fairAtPlacement ?? null,
-						gameStateKeyAtPlacement: prev?.gameStateKeyAtPlacement ?? null,
-					};
-				})
-				.filter((o) => o.shares > EPS);
+			mapOpenOrders(arm, open, tMs);
 		} catch (err) {
 			if (err instanceof CatalogHttpError && err.status === 410) {
 				stateLostEvents += 1;
@@ -985,7 +1400,24 @@ export async function runCatalogReplay(
 		const targetMs = hasExplicitEnd
 			? Math.max(Math.min(stepMs, endMs), minNextMs)
 			: Math.max(stepMs, minNextMs);
-		const adv = await client.advance(targetMs);
+		const interacted = useBatched
+			? arms.filter((a) => a.hasInteracted && !a.faulted)
+			: [];
+		const adv = useBatched
+			? await client.advance(targetMs, {
+					includeState: true,
+					...(depthSampleMs !== null
+						? {
+								depthSampleMs,
+								maxDepthSamplesPerToken: maxDepthSamples,
+							}
+						: {}),
+					openOrdersAccounts: interacted.map((a) => a.accountId),
+					fillCursors: Object.fromEntries(
+						interacted.map((a) => [a.accountId, a.fillCursor]),
+					),
+				})
+			: await client.advance(targetMs);
 		lastNowNsBig =
 			nowNsToBigInt(adv.now_ns, adv.now_ns_str) > lastNowNsBig
 				? nowNsToBigInt(adv.now_ns, adv.now_ns_str)
@@ -999,8 +1431,21 @@ export async function runCatalogReplay(
 		bookResets = adv.book_resets;
 		exhausted = adv.exhausted;
 
-		const snap = await client.state();
-		handleBootTransition(snap.paperBootId || snap.boot_id || null, nowMs);
+		let snap: CatalogStateResponse;
+		if (useBatched && adv.books !== undefined) {
+			snap = {
+				now_ns: adv.now_ns,
+				...(adv.now_ns_str ? { now_ns_str: adv.now_ns_str } : {}),
+				boot_id: adv.boot_id,
+				exhausted: adv.exhausted,
+				subscribed: adv.subscribed ?? [],
+				books: adv.books,
+				paperBootId: adv.paperBootId,
+			};
+		} else {
+			snap = await client.state();
+			handleBootTransition(snap.paperBootId || snap.boot_id || null, nowMs);
+		}
 		cycles += 1;
 
 		const booksLower = new Map<string, CatalogBookSnapshot>();
@@ -1008,9 +1453,10 @@ export async function runCatalogReplay(
 			booksLower.set(k.toLowerCase(), v);
 		}
 
-		// Record 5 s book history and markout mid series per token.
+		// Record 5 s book history (incl. sub-cycle depth frames when requested) and markout mid series per token.
 		for (const m of markets) {
 			for (const tok of m.tokens) {
+				const tokKey = `${m.conditionId}-${tok.tokenId}.POLYMARKET`;
 				const b = lookupBook(
 					snap.books,
 					booksLower,
@@ -1029,6 +1475,9 @@ export async function runCatalogReplay(
 						series.length > 0 ? series[series.length - 1]?.m : undefined;
 					if (prev !== null) series.push({ t: nowMs, m: null });
 					continue;
+				}
+				if (useBatched && depthSampleMs !== null) {
+					applySubCycleDepth(adv, tokKey, tok.tokenId, hist, bootKey);
 				}
 				const prevEpoch = lastEpochByToken.get(tok.tokenId);
 				if (prevEpoch !== undefined && prevEpoch !== b.epoch) {
@@ -1085,8 +1534,28 @@ export async function runCatalogReplay(
 
 		for (const arm of arms) {
 			if (arm.faulted) continue;
-			await syncArm(arm, nowMs);
+			if (useBatched && (adv.open_orders || adv.fills)) {
+				await syncArmFromBatch(arm, adv, nowMs);
+			} else {
+				await syncArm(arm, nowMs);
+			}
 			if (arm.faulted || arm.gapUnknown) continue;
+
+			const pendingCancels: {
+				cmd: CatalogBatchCommand;
+				orderId: string;
+			}[] = [];
+			const pendingPlaces: {
+				cmd: CatalogBatchCommand;
+				market: CatalogReplayMarketMeta;
+				tokenId: string;
+				level: number;
+				limitPrice: number;
+				shares: number;
+				queueAtPlacement: number;
+				fairAtPlacement: number | null;
+				gameKey: string;
+			}[] = [];
 
 			let sawBootLost = false;
 			for (const m of markets) {
@@ -1194,6 +1663,78 @@ export async function runCatalogReplay(
 				arm.plans += 1;
 				if (plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
 				if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
+
+				if (useBatched) {
+					for (const c of plan.cancels) {
+						pendingCancels.push({
+							orderId: c.orderId,
+							cmd: {
+								op: "cancel",
+								account_id: arm.accountId,
+								starting_balance_usdc: options.startingBalanceUsdc,
+								order_id: c.orderId,
+							},
+						});
+					}
+					const fairA = plan.diagnostics.fairA;
+					const gameKey = planner.gameStateKey(game);
+					for (const q of plan.intents) {
+						arm.seq += 1;
+						arm.hasInteracted = true;
+						const clientOrderId = `${arm.accountId}-b${bootGen}-${arm.seq}`;
+						const tokBook = lookupBook(
+							snap.books,
+							booksLower,
+							m.conditionId,
+							q.tokenId,
+						);
+						const queueAtPlacement =
+							tokBook &&
+							tokBook.bid !== null &&
+							Math.abs(q.limitPrice - tokBook.bid) <= EPS &&
+							tokBook.bid_size !== null
+								? tokBook.bid_size
+								: Number.NaN;
+						const outcome =
+							tokenMeta.get(q.tokenId)?.tapeOutcome || q.outcome || "0";
+						pendingPlaces.push({
+							market: m,
+							tokenId: q.tokenId,
+							level: q.level,
+							limitPrice: q.limitPrice,
+							shares: q.shares,
+							queueAtPlacement,
+							fairAtPlacement:
+								fairA === null
+									? null
+									: q.tokenId === m.tokens[0].tokenId
+										? fairA
+										: Number((1 - fairA).toFixed(8)),
+							gameKey,
+							cmd: {
+								op: "place_maker",
+								request: {
+									account_id: arm.accountId,
+									starting_balance_usdc: options.startingBalanceUsdc,
+									client_order_id: clientOrderId,
+									market_id: `prediction-market:polymarket:${m.conditionId}`,
+									token_id: q.tokenId,
+									maker_post_only: true,
+									outcome,
+									side: "BUY",
+									size_usdc: q.sizeUsdc,
+									limit_price: q.limitPrice,
+									attributes: {
+										token_id: q.tokenId,
+										orderType: "GTC",
+										placement: "limit",
+									},
+								},
+							},
+						});
+					}
+					continue;
+				}
 
 				for (const c of plan.cancels) {
 					try {
@@ -1320,6 +1861,109 @@ export async function runCatalogReplay(
 				}
 				if (arm.faulted || sawBootLost) break;
 			}
+
+			if (useBatched && !arm.faulted && !sawBootLost) {
+				if (pendingCancels.length > 0) {
+					const cancelResults = await sendCommandsChunked(
+						pendingCancels.map((x) => x.cmd),
+					);
+					for (const r of cancelResults) {
+						const item = pendingCancels[r.index] as {
+							orderId: string;
+						};
+						if (r.status === 204 || r.status === 404) {
+							arm.ownOrders = arm.ownOrders.filter(
+								(o) => o.orderId !== item.orderId,
+							);
+						} else if (r.status === 410) {
+							stateLostEvents += 1;
+							sawBootLost = true;
+							arm.ownOrders = [];
+							arm.fillCursor = 0;
+							break;
+						} else if (
+							r.status === 503 &&
+							detailCode(new CatalogHttpError(503, r.detail)) ===
+								"paper_account_faulted"
+						) {
+							arm.faulted = true;
+							accountFaults += 1;
+							arm.ownOrders = [];
+							break;
+						} else {
+							throw new CatalogHttpError(r.status, r.detail);
+						}
+					}
+				}
+				if (!arm.faulted && !sawBootLost && pendingPlaces.length > 0) {
+					const placeResults = await sendCommandsChunked(
+						pendingPlaces.map((x) => x.cmd),
+					);
+					for (const r of placeResults) {
+						const metaItem = pendingPlaces[r.index];
+						if (!metaItem) continue;
+						if (r.status === 422) {
+							const code = detailCode(new CatalogHttpError(422, r.detail));
+							placeRefused += 1;
+							placeRefusedByReason[code] =
+								(placeRefusedByReason[code] ?? 0) + 1;
+							arm.postOnlyRejects += 1;
+							continue;
+						}
+						if (r.status === 410) {
+							stateLostEvents += 1;
+							sawBootLost = true;
+							arm.ownOrders = [];
+							arm.fillCursor = 0;
+							break;
+						}
+						if (
+							r.status === 503 &&
+							detailCode(new CatalogHttpError(503, r.detail)) ===
+								"paper_account_faulted"
+						) {
+							arm.faulted = true;
+							accountFaults += 1;
+							arm.ownOrders = [];
+							break;
+						}
+						if (r.status !== 200 || !r.body) {
+							throw new CatalogHttpError(r.status, r.detail);
+						}
+						const receipt = r.body;
+						if (receipt.bootId && receipt.bootId !== bootKey) {
+							handleBootTransition(receipt.bootId, nowMs);
+							sawBootLost = true;
+							break;
+						}
+						const genPrefix = bootKey ?? `g${bootGen}`;
+						placementQueueByOrder.set(
+							`${genPrefix}:${receipt.order_id}`,
+							metaItem.queueAtPlacement,
+						);
+						if (receipt.status === "open" || receipt.status === "partial") {
+							const orig = Number(
+								receipt.attributes.originalSize ?? metaItem.shares,
+							);
+							const matched = Number(receipt.attributes.sizeMatched ?? 0);
+							const remaining = orig - matched;
+							if (remaining > EPS) {
+								arm.ownOrders.push({
+									orderId: receipt.order_id,
+									conditionId: metaItem.market.conditionId,
+									tokenId: metaItem.tokenId,
+									level: metaItem.level,
+									limitPrice: metaItem.limitPrice,
+									shares: remaining,
+									placedAtMs: nowMs,
+									fairAtPlacement: metaItem.fairAtPlacement,
+									gameStateKeyAtPlacement: metaItem.gameKey,
+								});
+							}
+						}
+					}
+				}
+			}
 		}
 
 		if (exhausted || (hasExplicitEnd && targetMs >= endMs)) {
@@ -1328,18 +1972,46 @@ export async function runCatalogReplay(
 	}
 
 	// Final sync of fills and Nautilus balances for every arm that interacted.
-	for (const arm of arms) {
-		if (!arm.hasInteracted) continue;
-		if (!arm.faulted) {
-			await syncArm(arm, lastNowMs);
+	if (useBatched) {
+		const active = arms.filter((a) => a.hasInteracted && !a.faulted);
+		if (active.length > 0) {
+			const finalAdv = await client.advance(lastNowMs, {
+				untilNsStr: lastNowNsBig.toString(),
+				openOrdersAccounts: active.map((a) => a.accountId),
+				fillCursors: Object.fromEntries(
+					active.map((a) => [a.accountId, a.fillCursor]),
+				),
+			});
+			for (const arm of active) {
+				await syncArmFromBatch(arm, finalAdv, lastNowMs);
+			}
 		}
-		try {
-			arm.finalBalance = await client.balance(arm.accountId);
-		} catch (err) {
-			if (err instanceof CatalogHttpError && err.status === 410) {
-				stateLostEvents += 1;
-			} else {
-				throw err;
+		for (const arm of arms) {
+			if (!arm.hasInteracted) continue;
+			try {
+				arm.finalBalance = await client.balance(arm.accountId);
+			} catch (err) {
+				if (err instanceof CatalogHttpError && err.status === 410) {
+					stateLostEvents += 1;
+				} else {
+					throw err;
+				}
+			}
+		}
+	} else {
+		for (const arm of arms) {
+			if (!arm.hasInteracted) continue;
+			if (!arm.faulted) {
+				await syncArm(arm, lastNowMs);
+			}
+			try {
+				arm.finalBalance = await client.balance(arm.accountId);
+			} catch (err) {
+				if (err instanceof CatalogHttpError && err.status === 410) {
+					stateLostEvents += 1;
+				} else {
+					throw err;
+				}
 			}
 		}
 	}

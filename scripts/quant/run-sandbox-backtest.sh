@@ -72,6 +72,7 @@ CONFIG=""
 VERSUS=""
 HEAP_MB=""
 WAVE_MB=""
+CYCLE_MS="5000"
 REPLAY_ENGINE="legacy"
 SKIP_PARITY=""
 FORCE_PARITY=""
@@ -278,6 +279,7 @@ CONFIG="$(jq -r '.config // "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCost
 VERSUS="$(jq -r 'if has("versus") then (.versus // "") else "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched" end' "$REQUEST_FILE")"
 HEAP_MB="$(jq -r '.heapMb // 2048' "$REQUEST_FILE")"
 WAVE_MB="$(jq -r '.waveMb // 768' "$REQUEST_FILE")"
+CYCLE_MS="$(jq -r '.cycleMs // 5000' "$REQUEST_FILE")"
 REPLAY_ENGINE="$(jq -r '.replayEngine // "legacy"' "$REQUEST_FILE")"
 SKIP_PARITY="$(jq -r '.skipParity // false' "$REQUEST_FILE")"
 FORCE_PARITY="$(jq -r '.forceParity // false' "$REQUEST_FILE")"
@@ -295,6 +297,7 @@ PATCHED_FILES_JSON="$(jq -c '.patchedFiles // []' "$REQUEST_FILE")"
 [[ "$CONFIG;$VERSUS" =~ ^[A-Za-z0-9.,=_\;-]+$ ]] || fail_with "invalid_request" "config/versus contain disallowed characters" 1
 [[ "$HEAP_MB" =~ ^[0-9]+$ ]] && [ "$HEAP_MB" -ge 512 ] && [ "$HEAP_MB" -le 2560 ] || fail_with "invalid_request" "heapMb must be 512..2560" 1
 [[ "$WAVE_MB" =~ ^[0-9]+$ ]] && [ "$WAVE_MB" -ge 64 ] && [ "$WAVE_MB" -le 1024 ] || fail_with "invalid_request" "waveMb must be 64..1024" 1
+[[ "$CYCLE_MS" =~ ^[0-9]+$ ]] && [ "$CYCLE_MS" -ge 1000 ] && [ "$CYCLE_MS" -le 60000 ] || fail_with "invalid_request" "cycleMs must be 1000..60000" 1
 [ "$REPLAY_ENGINE" = "legacy" ] || [ "$REPLAY_ENGINE" = "catalog" ] || fail_with "invalid_request" "replayEngine must be legacy or catalog" 1
 [ "$SKIP_PARITY" = "true" ] || [ "$SKIP_PARITY" = "false" ] || fail_with "invalid_request" "skipParity must be boolean" 1
 [ "$FORCE_PARITY" = "true" ] || [ "$FORCE_PARITY" = "false" ] || fail_with "invalid_request" "forceParity must be boolean" 1
@@ -696,7 +699,7 @@ except Exception:
     CATALOG_JSON_OUT="${WORK_DIR}/catalog-report.json"
   fi
   rm -f -- "$CATALOG_JSON_OUT"
-  catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "http://127.0.0.1:${CATALOG_PORT}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --json-out "$CATALOG_JSON_OUT")
+  catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "http://127.0.0.1:${CATALOG_PORT}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
   cat_rc=0
   if [ "$CANDIDATE_ACTIVE" -eq 1 ]; then
     CATALOG_OUT="${WORK_DIR}/catalog.out"

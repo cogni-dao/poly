@@ -105,6 +105,7 @@ export interface ParsedCliArgs {
 	readonly versus?: string;
 	readonly heapMb?: number;
 	readonly waveMb?: number;
+	readonly cycleMs?: number;
 	readonly skipParity?: boolean;
 	readonly forceParity?: boolean;
 	readonly commitSha?: string;
@@ -237,6 +238,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 	let versus: string | undefined;
 	let heapMb: number | undefined;
 	let waveMb: number | undefined;
+	let cycleMs: number | undefined;
 	let skipParity: boolean | undefined;
 	let forceParity: boolean | undefined;
 	let commitSha: string | undefined;
@@ -314,6 +316,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 				break;
 			case "--wave-mb":
 				waveMb = parseStrictInt(next(), flag, false);
+				break;
+			case "--cycle-ms":
+				cycleMs = parseStrictInt(next(), flag, false);
 				break;
 			case "--skip-parity":
 				skipParity = true;
@@ -408,6 +413,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 		...(versus !== undefined ? { versus } : {}),
 		...(heapMb !== undefined ? { heapMb } : {}),
 		...(waveMb !== undefined ? { waveMb } : {}),
+		...(cycleMs !== undefined ? { cycleMs } : {}),
 		...(skipParity !== undefined ? { skipParity } : {}),
 		...(forceParity !== undefined ? { forceParity } : {}),
 		...(commitSha !== undefined ? { commitSha } : {}),
@@ -609,6 +615,7 @@ function buildValidatedStartInput(
 		...(args.versus !== undefined ? { versus: args.versus } : {}),
 		...(args.heapMb !== undefined ? { heapMb: args.heapMb } : {}),
 		...(args.waveMb !== undefined ? { waveMb: args.waveMb } : {}),
+		...(args.cycleMs !== undefined ? { cycleMs: args.cycleMs } : {}),
 		...(args.skipParity !== undefined ? { skipParity: args.skipParity } : {}),
 		...(args.forceParity !== undefined
 			? { forceParity: args.forceParity }
@@ -829,6 +836,7 @@ function usageText(): string {
 		"  --versus <specs>                  Semicolon-separated challenger specs",
 		"  --heap-mb <512..2560>             Node heap limit in MiB",
 		"  --wave-mb <64..1024>              Legacy wave size in MiB",
+		"  --cycle-ms <1000..60000>          Catalog replay cycle interval in ms (default: 5000)",
 		"  --skip-parity                     Skip replay_tape.py parity check",
 		"  --force-parity                    Force replay_tape.py parity check",
 		"  --commit-sha <40-hex>             Pin repo commit SHA on sandbox",

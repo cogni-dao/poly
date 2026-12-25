@@ -299,6 +299,53 @@ describe("replayEngine and catalogHealth contract (task.1791071270)", () => {
 		);
 	});
 
+	it("validates cycleMs bounds (1000..60000), defaults to 5000, and omits default from requestDigest", () => {
+		const def = BacktestStartInputSchema.parse({});
+		expect(def.cycleMs).toBe(5000);
+		const explicitDef = BacktestStartInputSchema.parse({ cycleMs: 5000 });
+		expect(computeRequestDigest(explicitDef, null)).toBe(
+			computeRequestDigest(def, null),
+		);
+		const fast = BacktestStartInputSchema.parse({ cycleMs: 1000 });
+		expect(fast.cycleMs).toBe(1000);
+		expect(computeRequestDigest(fast, null)).not.toBe(
+			computeRequestDigest(def, null),
+		);
+		expect(BacktestStartInputSchema.safeParse({ cycleMs: 999 }).success).toBe(
+			false,
+		);
+		expect(BacktestStartInputSchema.safeParse({ cycleMs: 60001 }).success).toBe(
+			false,
+		);
+		expect(
+			BacktestStartInputSchema.safeParse({ cycleMs: 1500.5 }).success,
+		).toBe(false);
+		// Manifest without cycleMs defaults cleanly to 5000.
+		const legacyManifest = BacktestManifestSchema.parse({
+			schemaVersion: 1,
+			requestDigest: "a".repeat(64),
+			runId: "11111111-2222-4333-8444-555555555555",
+			createdAt: "2026-12-24T00:00:00.000Z",
+			commitSha: null,
+			patchSha256: null,
+			patchedFiles: [],
+			config: "R",
+			versus: "",
+			envPrefix: "preview/",
+			bootId: "",
+			sinceHours: 24,
+			maxRoots: 200,
+			heapMb: 2048,
+			waveMb: 768,
+			replayEngine: "catalog",
+			skipParity: false,
+			forceParity: false,
+			trial: null,
+			manifestSha256: "b".repeat(64),
+		});
+		expect(legacyManifest.cycleMs).toBe(5000);
+	});
+
 	it("keeps older manifests without replayEngine readable and defaults to legacy", () => {
 		const input = BacktestStartInputSchema.parse({});
 		const manifest = buildBacktestManifest({
