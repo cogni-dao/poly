@@ -44,28 +44,66 @@ export const RN1_V2_REFERENCE_CONFIG: MarketMakerEntryConfig = Object.freeze({
 	sizeShares: 5,
 });
 
+/**
+ * True RN1 `at_bb` (`RN1-O1`) variant of `RN1_V2_REFERENCE_CONFIG`: omits
+ * `minHalfSpreadCents` so `pairSum: 0.99` yields `halfSpreadTicks = 0.5`
+ * (quoting exact `bb` on 1c-spread books instead of clamping back to `0.98`).
+ */
+export const RN1_V2_AT_BB_REFERENCE_CONFIG: MarketMakerEntryConfig =
+	Object.freeze({
+		engineVersion: "v2",
+		entryPhase: "live",
+		firstEntryWindowMs: 30_000,
+		hedgeCapBasis: "unmatched",
+		inventoryCapShares: 5,
+		levels: 1,
+		lookaheadMs: 3_600_000,
+		marketCapUsd: 60,
+		maxFairPrice: 0.8,
+		maxHedgePairSum: 0.99,
+		maxSpreadCents: 10,
+		maxUnhedgedCostUsd: 20,
+		minFairPrice: 0.2,
+		observationSlots: 20,
+		pairSum: 0.99,
+		realizedLegCap: false,
+		sizeShares: 5,
+	});
+
 export interface ResolvedReplayConfig {
 	readonly config: MarketMakerConfig;
 	readonly hash: string;
 	readonly overrides: Record<string, number | boolean | string>;
 }
 
-/** Resolve `"RN1_V2[,k=v...]"` or any frozen `presets.ts` id/name + overrides. */
+/** Resolve `"RN1_V2[,k=v...]"`, `"RN1_V2_AT_BB[,k=v...]"`, or any frozen `presets.ts` id/name + overrides (supports `key=unset`). */
 export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
 	const { presetId, overrides } = parseConfigSpec(spec);
 	const base =
 		presetId === "RN1_V2"
 			? RN1_V2_REFERENCE_CONFIG
-			: getMarketMakerPreset(presetId)?.config;
+			: presetId === "RN1_V2_AT_BB"
+				? RN1_V2_AT_BB_REFERENCE_CONFIG
+				: getMarketMakerPreset(presetId)?.config;
 	if (!base) {
 		throw new Error(
-			`no preset "${presetId}" in market-maker/presets.ts or RN1_V2`,
+			`no preset "${presetId}" in market-maker/presets.ts, RN1_V2, or RN1_V2_AT_BB`,
 		);
 	}
-	const parsed = MarketMakerConfigSchema.parse({
-		...base,
-		...overrides,
-	});
+	const merged: Record<string, unknown> = { ...base };
+	for (const [key, value] of Object.entries(overrides)) {
+		if (value === "unset") {
+			if (!Object.hasOwn(base, key)) {
+				throw new Error(
+					`cannot unset "${key}": not set on preset "${presetId}"`,
+				);
+			}
+			delete merged[key];
+		} else {
+			merged[key] = value;
+		}
+	}
+	const parsed = MarketMakerConfigSchema.parse(merged);
 	return {
 		config: parsed as MarketMakerConfig,
 		hash: hashCanonical(parsed),

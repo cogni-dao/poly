@@ -100,7 +100,8 @@ describe("validateCandidatePatch", () => {
 		const symlinkPatch = makePatch(VALID_PLAN_PATH, "new file mode 120000");
 		const symlinkRes = validateCandidatePatch(symlinkPatch);
 		expect(symlinkRes.ok).toBe(false);
-		if (!symlinkRes.ok) expect(symlinkRes.error).toBe("patch_outside_allowlist");
+		if (!symlinkRes.ok)
+			expect(symlinkRes.error).toBe("patch_outside_allowlist");
 
 		const submoduleRes = validateCandidatePatch(
 			makePatch(VALID_PLAN_PATH, "new mode 160000"),
@@ -386,6 +387,83 @@ describe("replayEngine and catalogHealth contract (task.1791071270)", () => {
 			makerRebateUsdc: 0.02,
 		};
 		expect(BacktestCatalogArmSummarySchema.parse(arm)).toEqual(arm);
+		const armWithTelemetry = {
+			...arm,
+			cycles: 1200,
+			postOnlyRejects: 4,
+			hedgeCapBound: 17,
+			refusedByReason: {
+				quoted: 900,
+				depth_collapse_pause: 7,
+				one_sided_book: 3,
+			},
+		};
+		expect(BacktestCatalogArmSummarySchema.parse(armWithTelemetry)).toEqual(
+			armWithTelemetry,
+		);
+		const tooManyReasons = Object.fromEntries(
+			Array.from({ length: 65 }, (_, i) => [`reason_${i}`, 1]),
+		);
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...arm,
+				refusedByReason: tooManyReasons,
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...arm,
+				refusedByReason: { "": 1 },
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...arm,
+				refusedByReason: { ["r".repeat(65)]: 1 },
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...arm,
+				refusedByReason: { quoted: -1 },
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...arm,
+				refusedByReason: { quoted: 1.5 },
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...arm,
+				refusedByReason: { quoted: Number.MAX_SAFE_INTEGER + 1 },
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...arm,
+				refusedByReason: JSON.parse('{"__proto__":1}'),
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...arm,
+				refusedByReason: { constructor: 1 },
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...arm,
+				hedgeCapBound: -1,
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...arm,
+				hedgeCapBound: 1.5,
+			}).success,
+		).toBe(false);
 		expect(
 			BacktestCatalogArmSummarySchema.safeParse({
 				...arm,
