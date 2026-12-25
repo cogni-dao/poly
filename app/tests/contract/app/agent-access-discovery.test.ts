@@ -129,4 +129,30 @@ describe("agent access discovery", () => {
       expect(body.actions[name]).toHaveProperty("outputSchema");
     }
   });
+
+  it("publishes agentMe, mcp endpoint, and MCP metadata", async () => {
+    const response = await GET(
+      new Request("http://0.0.0.0:3000/.well-known/agent.json", {
+        headers: {
+          "x-forwarded-host": "poly.example.test",
+          "x-forwarded-proto": "https",
+        },
+      })
+    );
+    const body = (await response.json()) as {
+      endpoints: Record<string, string>;
+      mcp: Record<string, unknown>;
+    };
+
+    expect(body.endpoints.agentMe).toBe(
+      "https://poly.example.test/api/v1/agent/me"
+    );
+    expect(body.endpoints.mcp).toBe("https://poly.example.test/api/v1/mcp");
+    expect(body.mcp).toEqual({
+      endpoint: "https://poly.example.test/api/v1/mcp",
+      transport: "streamable-http",
+      auth: "bearer",
+      webMcp: true,
+    });
+  });
 });
