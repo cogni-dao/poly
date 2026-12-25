@@ -221,7 +221,16 @@ function productionLedger(row: LedgerRow) {
 		transaction: async (run: (tx: unknown) => Promise<void>) => run(db),
 		execute: async () => [],
 		select: () => ({
-			from: () => ({ where: () => ({ limit: async () => [current()] }) }),
+			from: () => ({
+				where: () => ({
+					limit: () => {
+						const rows = [current()];
+						return Object.assign(Promise.resolve(rows), {
+							for: async () => rows,
+						});
+					},
+				}),
+			}),
 		}),
 		update: () => ({
 			set: (patch: Record<string, unknown>) => ({
@@ -3517,7 +3526,14 @@ describe("ownership repair", () => {
 					transaction: async (run: (tx: unknown) => Promise<void>) => run(db),
 					execute: async () => [],
 					select: () => ({
-						from: () => ({ where: () => ({ limit: async () => [] }) }),
+						from: () => ({
+							where: () => ({
+								limit: () =>
+									Object.assign(Promise.resolve([]), {
+										for: async () => [],
+									}),
+							}),
+						}),
 					}),
 				};
 				const ledger = createOrderLedger({

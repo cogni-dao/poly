@@ -529,17 +529,22 @@ describe("ledger: clob_order_trades_zero final evidence (bug.5135)", () => {
 			select: () => ({
 				from: () => ({
 					where: () => ({
-						limit: async () => [
-							{
-								orderId: "0xorder",
-								mode: current.mode ?? "live",
-								price: null,
-								shares: current.shares,
-								feesUsdc: null,
-								attributes: current.attributes ?? { size_usdc: 4.95 },
-								status: current.status,
-							},
-						],
+						limit: () => {
+							const rows = [
+								{
+									orderId: "0xorder",
+									mode: current.mode ?? "live",
+									price: null,
+									shares: current.shares,
+									feesUsdc: null,
+									attributes: current.attributes ?? { size_usdc: 4.95 },
+									status: current.status,
+								},
+							];
+							return Object.assign(Promise.resolve(rows), {
+								for: async () => rows,
+							});
+						},
 					}),
 				}),
 			}),

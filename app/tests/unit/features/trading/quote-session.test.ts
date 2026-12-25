@@ -3599,20 +3599,25 @@ describe("quote session", () => {
 				select: () => ({
 					from: () => ({
 						where: () => ({
-							limit: async () => [
-								{
-									orderId: "ord-1",
-									mode: "paper",
-									price: null,
-									shares: null,
-									feesUsdc: null,
-									attributes: {
-										size_usdc: 2.35,
-										submitted_at: "2026-12-15T00:00:00.000Z",
+							limit: () => {
+								const rows = [
+									{
+										orderId: "ord-1",
+										mode: "paper",
+										price: null,
+										shares: null,
+										feesUsdc: null,
+										attributes: {
+											size_usdc: 2.35,
+											submitted_at: "2026-12-15T00:00:00.000Z",
+										},
+										status: "open",
 									},
-									status: "open",
-								},
-							],
+								];
+								return Object.assign(Promise.resolve(rows), {
+									for: async () => rows,
+								});
+							},
 						}),
 					}),
 				}),
