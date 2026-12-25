@@ -25,6 +25,7 @@ import {
 } from "@/features/algorithms/market-maker";
 import { MARKET_MAKER_PLANNER_DIGEST } from "@/features/algorithms/market-maker/runtime/planner-digest";
 import {
+	countDroppedMarketTypes,
 	filterMarketTypes,
 	MARKET_RANKER_ABSENT_VERSION,
 	MARKET_RANKER_CONFIG,
@@ -33,6 +34,7 @@ import {
 	MARKET_RANKER_V1_6,
 	MARKET_RANKER_V1_7,
 	MARKET_RANKER_V1_8,
+	MARKET_RANKER_V1_9,
 	MARKET_RANKER_VERSION,
 	MARKET_RANKER_VERSIONS,
 	rankMarketsAtVersion,
@@ -272,6 +274,20 @@ const VERSION_PINS: Readonly<
 			"e8a382275722757cf0527a89ef3929bfba5b691edecb55f87f67b39f40591188",
 		],
 	},
+	// task.1791071325: v1.9 reuses v1.8's config hash while restricting marketTypes
+	// to ["moneyline"] (dropping totals as well as spreads and Gamma-tagged soccer).
+	"market-ranker/v1.9": {
+		config:
+			"sha256:607e48b790bdd1d1812e68972f6d7260b0e8058c3bc5195b03aaf55958afe5df",
+		selection: [
+			"874487e18507880ec855d734f7a20b66d5932fad31424817f33213b036b22444",
+			"0d54d5ea6bdad34c7a3271992a73231f16680251d90b9c3363cbdf64be77f90c",
+			"0b45b27114517271101e61c116ac23409bba3c09df8b50f27705704ed6895411",
+			"786a042348128aa09abe50316911d9ba41998154f68915806835532c80553923",
+			"4680664bca183c189f5cbf8098e63ac15fd35d4c828940880db988520894d7f6",
+			"2333a40d901a3f2f9d31a9fb452b28f6ad18ea310cf0f155daddf4070fee0c8f",
+		],
+	},
 };
 
 /**
@@ -290,6 +306,7 @@ const MARKET_TYPE_PINS: Readonly<
 	"market-ranker/v1.6": ["moneyline", "spreads", "totals"],
 	"market-ranker/v1.7": ["moneyline", "totals"],
 	"market-ranker/v1.8": ["moneyline", "totals"],
+	"market-ranker/v1.9": ["moneyline"],
 };
 
 /**
@@ -307,6 +324,7 @@ const MAX_MARKETS_PER_EVENT_PINS: Readonly<Record<string, number | undefined>> =
 		"market-ranker/v1.6": 1,
 		"market-ranker/v1.7": 1,
 		"market-ranker/v1.8": 1,
+		"market-ranker/v1.9": 1,
 	};
 
 const snapshotRequests = snapshots.flatMap(([, snapshot]) =>
@@ -1135,6 +1153,203 @@ describe("market-ranker frozen versions (task.1791071176)", () => {
 			otherNba.conditionId,
 		]);
 		expect(heldOut.admit).toEqual([otherNba.conditionId]);
+
+		expect(MARKET_RANKER_ABSENT_VERSION).toBe("market-ranker/v1.2");
+		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
+			logicalTreeHash([PLANNER_DIR, RANKER_RULES_DIR]),
+		);
+	});
+
+	it("v1.9 restricts to moneyline + blockedSports soccer, preserves HELD_PRESERVATION, v1.8, and digest (task.1791071325)", () => {
+		const v17 = resolveMarketRankerVersion(MARKET_RANKER_V1_7);
+		const v18 = resolveMarketRankerVersion(MARKET_RANKER_V1_8);
+		const v19 = resolveMarketRankerVersion(MARKET_RANKER_V1_9);
+		if (!v17 || !v18 || !v19) {
+			throw new Error("v1.7, v1.8, and v1.9 must resolve");
+		}
+
+		// v1.9 reuses v1.8's exact config object and hash while narrowing marketTypes.
+		expect(v19.config).toBe(v18.config);
+		expect(hashCanonical(v19.config)).toBe(hashCanonical(v18.config));
+		expect(v19.config.blockedSports).toEqual(["soccer"]);
+		expect(v19.marketTypes).toEqual(["moneyline"]);
+		expect(v19.maxMarketsPerEvent).toBe(1);
+		// v1.8 stays byte-identical.
+		expect(v18.marketTypes).toEqual(["moneyline", "totals"]);
+		expect(v18.maxMarketsPerEvent).toBe(1);
+
+		// Real snapshots: v1.9 ranks 0 totals, 0 spreads, and 0 Gamma-tagged soccer rows.
+		const countAt = (
+			version: typeof v18,
+			pred: (
+				m: ReturnType<typeof rankMarketsAtVersion>["ranked"][number],
+				req: MarketRankRequest,
+			) => boolean,
+		) =>
+			snapshotRequests.reduce(
+				(n, request) =>
+					n +
+					rankMarketsAtVersion(version, request).ranked.filter((m) =>
+						pred(m, request),
+					).length,
+				0,
+			);
+		const typeOf = (id: string, req: MarketRankRequest) =>
+			req.markets.find((r) => r.conditionId === id)?.marketType;
+		expect(countAt(v18, (m, r) => typeOf(m.conditionId, r) === "totals")).toBe(
+			67,
+		);
+		expect(countAt(v19, (m, r) => typeOf(m.conditionId, r) === "totals")).toBe(
+			0,
+		);
+		expect(countAt(v19, (m, r) => typeOf(m.conditionId, r) === "spreads")).toBe(
+			0,
+		);
+		expect(countAt(v17, (m) => m.sport.trim().toLowerCase() === "soccer")).toBe(
+			25,
+		);
+		expect(countAt(v19, (m) => m.sport.trim().toLowerCase() === "soccer")).toBe(
+			0,
+		);
+
+		// filterMarketTypes and countDroppedMarketTypes handle casing, whitespace, junk, and null.
+		const rows = [
+			{ sportsMarketType: "moneyline" },
+			{ sportsMarketType: " Moneyline " },
+			{ sportsMarketType: "TOTALS" },
+			{ sportsMarketType: "spreads" },
+			{ sportsMarketType: "first_half_totals" },
+			{ sportsMarketType: null },
+		];
+		expect(filterMarketTypes(v19, rows).map((r) => r.sportsMarketType)).toEqual(
+			["moneyline", " Moneyline "],
+		);
+		expect(countDroppedMarketTypes(v19, rows)).toEqual({
+			totals: 1,
+			spreads: 1,
+			first_half_totals: 1,
+			"": 1,
+		});
+
+		const nowMs = Date.parse("2026-12-25T21:30:00Z");
+		const mk = (
+			id: string,
+			eventSlug: string,
+			sport: string,
+			marketType = "moneyline",
+			liquidityUsd = 100_000,
+			volumeUsd = 100_000,
+		): MarketRankInput => ({
+			conditionId: `0x${id.padStart(64, "0")}`,
+			eventSlug,
+			sport,
+			marketType,
+			bestBid: 0.49,
+			bestAsk: 0.51,
+			liquidityUsd,
+			volumeUsd,
+			startedAtMs: nowMs - 30 * 60_000,
+			negRisk: false,
+		});
+
+		const excluded = [
+			mk("1", "nba-tot-ev-2026-12-25", "nba", "totals"),
+			mk("2", "nfl-spr-ev-2026-12-25", "nfl", "spreads"),
+			mk("3", "idn1-soc-ml-2026-12-25", "soccer", "moneyline"),
+			mk("4", "tha1-soc-ml-2026-12-25", " SOCCER ", "moneyline"),
+			mk("5", "unknown-sport-2026-12-25", "", "moneyline"),
+		];
+		// Untagged league prefixes (sport !== "soccer") stay outside blockedSports: ["soccer"].
+		const allowed = [
+			mk("6", "nba-bos-lal-2026-12-25", "nba", "moneyline"),
+			mk("7", "cbb-kan-duk-2026-12-25", "cbb", "moneyline"),
+			mk("8", "epl-ars-che-2026-12-25", "epl", "moneyline"),
+		];
+		const out = rankMarketsAtVersion(v19, {
+			markets: [...excluded, ...allowed],
+			nowMs,
+			liveSlots: 20,
+			paperSlots: 0,
+			held: [],
+		});
+		expect(out.ranked.map((m) => m.conditionId).sort()).toEqual(
+			allowed.map((m) => m.conditionId).sort(),
+		);
+
+		// HELD_PRESERVATION (totals/spreads): unranked held row stays keep rank=null and consumes its event slot.
+		for (const [idx, heldType] of (["totals", "spreads"] as const).entries()) {
+			const heldMkt = mk(
+				String(20 + idx * 3),
+				`nba-held-${heldType}-2026-12-25`,
+				"nba",
+				heldType,
+				500_000,
+				500_000,
+			);
+			const sameEvMl = mk(
+				String(21 + idx * 3),
+				`nba-held-${heldType}-2026-12-25`,
+				"nba",
+				"moneyline",
+				800_000,
+				500_000,
+			);
+			const otherEvMl = mk(
+				String(22 + idx * 3),
+				`cbb-other-${heldType}-2026-12-25`,
+				"cbb",
+				"moneyline",
+				100_000,
+				200_000,
+			);
+			const heldTypeOut = rankMarketsAtVersion(v19, {
+				markets: [heldMkt, sameEvMl, otherEvMl],
+				nowMs,
+				liveSlots: 2,
+				paperSlots: 0,
+				held: [{ conditionId: heldMkt.conditionId }],
+			});
+			expect(heldTypeOut.keep).toEqual([
+				{ conditionId: heldMkt.conditionId, rank: null },
+			]);
+			expect(heldTypeOut.live).toEqual([
+				heldMkt.conditionId,
+				otherEvMl.conditionId,
+			]);
+			expect(heldTypeOut.admit).toEqual([otherEvMl.conditionId]);
+		}
+
+		// HELD_PRESERVATION (Gamma-tagged soccer ML): stays ranked and consumes its event slot.
+		const heldSoccer = mk(
+			"30",
+			"idn1-held-ev-2026-12-25",
+			"soccer",
+			"moneyline",
+		);
+		const sameEvUntaggedMl = mk(
+			"31",
+			"idn1-held-ev-2026-12-25",
+			"idn1",
+			"moneyline",
+			500_000,
+			500_000,
+		);
+		const otherNba = mk("32", "nba-okc-den-2026-12-25", "nba", "moneyline");
+		const heldSocOut = rankMarketsAtVersion(v19, {
+			markets: [heldSoccer, sameEvUntaggedMl, otherNba],
+			nowMs,
+			liveSlots: 2,
+			paperSlots: 0,
+			held: [{ conditionId: heldSoccer.conditionId }],
+		});
+		expect(heldSocOut.keep).toEqual([
+			{ conditionId: heldSoccer.conditionId, rank: 2 },
+		]);
+		expect(heldSocOut.live).toEqual([
+			heldSoccer.conditionId,
+			otherNba.conditionId,
+		]);
+		expect(heldSocOut.admit).toEqual([otherNba.conditionId]);
 
 		expect(MARKET_RANKER_ABSENT_VERSION).toBe("market-ranker/v1.2");
 		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
