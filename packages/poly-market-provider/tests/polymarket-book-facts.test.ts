@@ -1196,3 +1196,114 @@ describe("token metadata", () => {
     });
   });
 });
+
+describe("bidDepthWithin2c shadow telemetry (task.1791071296)", () => {
+  it("scale=100 (bb=0.50): includes 0.48, excludes 0.47, and updates on price_change & VENUE_TOP_PRUNES", async () => {
+    const { client, socket, facts, setClock } = harness([TOKEN_A]);
+    socket.message(
+      book(
+        TOKEN_A,
+        [
+          ["0.50", "10"],
+          ["0.49", "20"],
+          ["0.48", "30"],
+          ["0.47", "100"],
+        ],
+        [["0.52", "15"]]
+      )
+    );
+    expect(facts.at(-1)).toMatchObject({
+      status: "available",
+      top: {
+        bestBid: 0.5,
+        bestBidSize: 10,
+        bidDepthWithin2c: 60,
+      },
+    });
+
+    // Updating a level inside 2c recalculates bidDepthWithin2c.
+    setClock(1_100);
+    socket.message(change(TOKEN_A, "0.48", "5", "BUY", "0.50", "0.52"));
+    expect(facts.at(-1)).toMatchObject({
+      status: "available",
+      top: {
+        bestBid: 0.5,
+        bidDepthWithin2c: 35,
+      },
+    });
+
+    // VENUE_TOP_PRUNES removes 0.50 and shifts bestBid to 0.49 -> 0.47 enters the 2c band!
+    setClock(1_200);
+    socket.message(change(TOKEN_A, "0.46", "7", "BUY", "0.49", "0.52"));
+    expect(facts.at(-1)).toMatchObject({
+      status: "available",
+      top: {
+        bestBid: 0.49,
+        bestBidSize: 20,
+        bidDepthWithin2c: 125, // 0.49 (20) + 0.48 (5) + 0.47 (100); 0.46 excluded
+        quality: { prunedLevels: 1 },
+      },
+    });
+
+    // assessBookTopFreshness with PONG liveness refresh preserves bidDepthWithin2c.
+    setClock(1_500);
+    socket.message("PONG");
+    setClock(1_600);
+    expect(client.getBookTop(TOKEN_A)).toMatchObject({
+      status: "available",
+      top: { bidDepthWithin2c: 125 },
+    });
+
+    await client.close();
+  });
+
+  it("scale=1000 (bb=0.501): includes 0.481 and excludes 0.480 across updates", async () => {
+    const { client, socket, facts, setClock } = harness([TOKEN_A]);
+    socket.message(
+      book(
+        TOKEN_A,
+        [
+          ["0.501", "11"],
+          ["0.490", "12"],
+          ["0.481", "13"],
+          ["0.480", "200"],
+        ],
+        [["0.503", "10"]],
+        { tick_size: "0.001" }
+      )
+    );
+    expect(facts.at(-1)).toMatchObject({
+      status: "available",
+      top: {
+        bestBid: 0.501,
+        tickSize: 0.001,
+        bidDepthWithin2c: 36,
+      },
+    });
+
+    // Removing 0.501 moves bestBid to 0.490 -> 0.480 enters the 2c band.
+    setClock(1_100);
+    socket.message(change(TOKEN_A, "0.501", "0", "BUY", "0.490", "0.503"));
+    expect(facts.at(-1)).toMatchObject({
+      status: "available",
+      top: {
+        bestBid: 0.49,
+        bidDepthWithin2c: 225, // 0.490 (12) + 0.481 (13) + 0.480 (200)
+      },
+    });
+
+    // Pruning 0.490 down to 0.481 and removing 0.480 leaves only 0.481 (size 13).
+    setClock(1_200);
+    socket.message(change(TOKEN_A, "0.480", "0", "BUY", "0.481", "0.503"));
+    expect(facts.at(-1)).toMatchObject({
+      status: "available",
+      top: {
+        bestBid: 0.481,
+        bidDepthWithin2c: 13,
+        quality: { prunedLevels: 1 },
+      },
+    });
+
+    await client.close();
+  });
+});

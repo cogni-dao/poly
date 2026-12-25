@@ -331,11 +331,17 @@ export function createPolymarketBookTracker(
         `bid=${bid.price} ask=${ask.price}`
       );
     }
+    const bidDepthCutoff = bid.price - 0.02 - 1e-9;
+    let bidDepthWithin2c = 0;
+    for (const [price, size] of state.bids) {
+      if (price >= bidDepthCutoff) bidDepthWithin2c += size;
+    }
     const top: BookTop = {
       tokenId,
       conditionId,
       bestBid: bid.price,
       bestBidSize: bid.size,
+      bidDepthWithin2c,
       bestAsk: ask.price,
       bestAskSize: ask.size,
       tickSize: state.tickSize,

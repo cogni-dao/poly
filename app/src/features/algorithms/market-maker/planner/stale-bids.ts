@@ -15,7 +15,8 @@
  *     (`asymmetricCancelFairTicks`) and `minV1FairOffsetTicks` enforces at
  *     least a `1c` offset on `scale=100` and `scale=1000`. Under `v0`, a bid is
  *     stale when `legBidTicks` on the current book is below `o.limitPrice` or
- *     `bestAsk <= o.limitPrice`; under `v2`, `v2LegBidTicks` applies.
+ *     `bestAsk <= o.limitPrice`; under `v2`, `pricePairBids` applies
+ *     (`v2LegBidTicks` + inventory-aware light-leg hedge step-up and cap).
  *   - SAME_RULE_NO_CHURN — a bid placed by `planTwoSidedQuotes` on this book is
  *     never flagged stale on placement.
  *   - UNKNOWN_IS_NOT_STALE — a missing, stale (over 5 s), one-sided, crossed
@@ -38,11 +39,11 @@ import {
 	type MarketMakerCancel,
 	type MarketMakerConfig,
 	type MarketMakerInput,
+	pricePairBids,
 	smoothedFairTicks,
 	type TickTop,
 	tickScale,
 	toTicks,
-	v2LegBidTicks,
 } from "./plan";
 
 /** Version of this check; stamped on the eager decision row. */
@@ -51,13 +52,24 @@ export const MARKET_MAKER_STALE_CHECK_VERSION = "market-maker/stale-bids-v1";
 /**
  * Owned bids the latest book made stale, as cancel directives with reason
  * `stale_bid`. Reads `nowMs`, both tokens' book and metadata, and `ownOrders`;
- * game and account facts are not needed to withdraw a bid.
+ * under `v2`, `account` (when supplied) drives inventory-aware light-leg hedge
+ * step-up and `maxHedgePairSum` capping so `SAME_RULE_NO_CHURN` holds.
  */
 export function staleOwnedBids(
 	input: Pick<MarketMakerInput, "nowMs" | "tokens" | "ownOrders"> &
 		Partial<Pick<MarketMakerInput, "account">>,
 	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents"> &
-		Partial<Pick<MarketMakerConfig, "engineVersion" | "minHalfSpreadCents">>,
+		Partial<
+			Pick<
+				MarketMakerConfig,
+				| "engineVersion"
+				| "minHalfSpreadCents"
+				| "sizeShares"
+				| "inventoryCapShares"
+				| "maxHedgePairSum"
+				| "hedgeCapBasis"
+			>
+		>,
 ): MarketMakerCancel[] {
 	if (input.ownOrders.length === 0 || input.tokens.length !== 2) return [];
 	const [tokenA, tokenB] = input.tokens;
@@ -133,7 +145,15 @@ export function staleOwnedBids(
 	} else {
 		const legs =
 			config.engineVersion === "v2"
-				? v2LegBidTicks(topA, topB, scale, config)
+				? pricePairBids(
+						[tokenA, tokenB],
+						topA,
+						topB,
+						scale,
+						input.account,
+						config,
+						input.nowMs,
+					)
 				: legBidTicks(topA, topB, scale, config);
 		if (legs === null) return [];
 		for (const order of input.ownOrders) {

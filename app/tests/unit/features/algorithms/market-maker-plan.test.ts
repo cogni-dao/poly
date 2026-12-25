@@ -3982,6 +3982,7 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 				{
 					nowMs: NOW,
 					tokens: capSnap.tokens,
+					account: capSnap.account,
 					ownOrders: out.quotes.map((q, i) =>
 						order(`v2-hedge-${i}`, q.tokenId, q.limitPrice),
 					),
@@ -4310,6 +4311,373 @@ describe("v0 optional odds band (task.1791071261) and stripped RN1-core engineVe
 		).toEqual([
 			{ orderId: "v2s-a", tokenId: A, level: 0, reason: "stale_bid" },
 			{ orderId: "v2s-b", tokenId: B, level: 0, reason: "stale_bid" },
+		]);
+	});
+
+	it("v2LegBidTicks unlocks RN1 at_bb quoting with 0.5-tick floor on scale=100 and scale=1000 incl. complement_b (task.1791071297)", () => {
+		// scale=100 pairSum=0.99 on 1c book -> exact at_bb [50, 49] (sum=99 <= 99, < ask).
+		expect(
+			v2LegBidTicks({ bid: 50, ask: 51 }, { bid: 49, ask: 50 }, 100, {
+				pairSum: 0.99,
+				maxSpreadCents: 10,
+			}),
+		).toEqual({
+			fairATicks: 50.5,
+			fairSource: "mid_a",
+			bidTicks: [50, 49],
+		});
+		// scale=100 pairSum=0.98 with minHalfSpreadCents=1 stays [49, 48].
+		expect(
+			v2LegBidTicks({ bid: 50, ask: 51 }, { bid: 49, ask: 50 }, 100, {
+				pairSum: 0.98,
+				maxSpreadCents: 10,
+				minHalfSpreadCents: 1,
+			})?.bidTicks,
+		).toEqual([49, 48]);
+		// scale=100 complement_b fallback with pairSum=0.99.
+		expect(
+			v2LegBidTicks({ bid: 50, ask: 70 }, { bid: 49, ask: 50 }, 100, {
+				pairSum: 0.99,
+				maxSpreadCents: 10,
+			}),
+		).toEqual({
+			fairATicks: 50.5,
+			fairSource: "complement_b",
+			bidTicks: [50, 49],
+		});
+		// scale=1000 pairSum=1.00 on 1-tick book -> [499, 500]; pairSum=0.99 stays [495, 495].
+		expect(
+			v2LegBidTicks({ bid: 499, ask: 500 }, { bid: 500, ask: 501 }, 1000, {
+				pairSum: 1,
+				maxSpreadCents: 10,
+			})?.bidTicks,
+		).toEqual([499, 500]);
+		expect(
+			v2LegBidTicks({ bid: 499, ask: 501 }, { bid: 499, ask: 501 }, 1000, {
+				pairSum: 0.99,
+				maxSpreadCents: 10,
+			})?.bidTicks,
+		).toEqual([495, 495]);
+		// scale=1000 complement_b fallback with pairSum=1.00.
+		expect(
+			v2LegBidTicks({ bid: 490, ask: 610 }, { bid: 500, ask: 501 }, 1000, {
+				pairSum: 1,
+				maxSpreadCents: 10,
+			}),
+		).toEqual({
+			fairATicks: 499.5,
+			fairSource: "complement_b",
+			bidTicks: [490, 500],
+		});
+		// Flat SAME_RULE_NO_CHURN at both scale=100 (0.99) and scale=1000 (1.00).
+		const flat100 = [
+			token(A, "Lakers", 0.5, 0.51, 0.01),
+			token(B, "Celtics", 0.49, 0.5, 0.01),
+		];
+		const v2Ps99: MarketMakerConfig = { ...V2, pairSum: 0.99 };
+		const flat100Plan = plan(input({ tokens: flat100 }), v2Ps99);
+		expect(flat100Plan.quotes.map((q) => [q.tokenId, q.limitPrice])).toEqual([
+			[A, 0.5],
+			[B, 0.49],
+		]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: flat100,
+					ownOrders: flat100Plan.quotes.map((q, i) =>
+						order(`f100-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				v2Ps99,
+			),
+		).toEqual([]);
+		const flat1000 = [
+			token(A, "Lakers", 0.499, 0.5, 0.001),
+			token(B, "Celtics", 0.5, 0.501, 0.001),
+		];
+		const v2Ps100: MarketMakerConfig = { ...V2, pairSum: 1 };
+		const flat1000Plan = plan(input({ tokens: flat1000 }), v2Ps100);
+		expect(flat1000Plan.quotes.map((q) => [q.tokenId, q.limitPrice])).toEqual([
+			[A, 0.499],
+			[B, 0.5],
+		]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: flat1000,
+					ownOrders: flat1000Plan.quotes.map((q, i) =>
+						order(`f1000-${i}`, q.tokenId, q.limitPrice),
+					),
+				},
+				v2Ps100,
+			),
+		).toEqual([]);
+		// Drop top.bid 1 tick -> stale_bid immediately.
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: [
+						token(A, "Lakers", 0.498, 0.5, 0.001),
+						token(B, "Celtics", 0.5, 0.501, 0.001),
+					],
+					ownOrders: [order("f1000-drop", A, 0.499)],
+				},
+				v2Ps100,
+			),
+		).toEqual([
+			{ orderId: "f1000-drop", tokenId: A, level: 0, reason: "stale_bid" },
+		]);
+	});
+
+	it("v2 steps up the light hedge leg to top.bid up to hedgeCapTicks with 2-pass cap safety and SAME_RULE_NO_CHURN (task.1791071297)", () => {
+		const heavyA = (
+			shares: number,
+			price: number,
+			withLots = true,
+		): MarketMakerInput["account"] => ({
+			holdings: [
+				{
+					tokenId: A,
+					shares,
+					costUsdc: shares * price,
+					...(withLots ? { lots: [{ shares, costUsdc: shares * price }] } : {}),
+				},
+			],
+			foreignExposure: [],
+			observedAtMs: NOW - 500,
+		});
+		const heavyB = (
+			shares: number,
+			price: number,
+		): MarketMakerInput["account"] => ({
+			holdings: [
+				{
+					tokenId: B,
+					shares,
+					costUsdc: shares * price,
+					lots: [{ shares, costUsdc: shares * price }],
+				},
+			],
+			foreignExposure: [],
+			observedAtMs: NOW - 500,
+		});
+
+		// Both minHalfSpreadCents=1 and minHalfSpreadCents=2 step light B up to topB.bid (0.49), locking 0.98.
+		const book100 = [
+			token(A, "Lakers", 0.5, 0.51, 0.01),
+			token(B, "Celtics", 0.49, 0.5, 0.01),
+		];
+		for (const minHalfSpreadCents of [1, 2] as const) {
+			const cfg: MarketMakerConfig = {
+				...V2,
+				pairSum: 0.98,
+				minHalfSpreadCents,
+			};
+			const acct = heavyA(5, 0.49);
+			const out = plan(input({ tokens: book100, account: acct }), cfg);
+			expect(out.quotes.map((q) => [q.tokenId, q.limitPrice])).toEqual([
+				[B, 0.49],
+			]);
+			expect(out.diagnostics.hedgeCapBound).toBeUndefined();
+			expect(
+				staleOwnedBids(
+					{
+						nowMs: NOW,
+						tokens: book100,
+						account: acct,
+						ownOrders: [order("h-ok", B, 0.49)],
+					},
+					cfg,
+				),
+			).toEqual([]);
+			expect(
+				staleOwnedBids(
+					{
+						nowMs: NOW,
+						tokens: [
+							token(A, "Lakers", 0.5, 0.51, 0.01),
+							token(B, "Celtics", 0.48, 0.5, 0.01),
+						],
+						account: acct,
+						ownOrders: [order("h-drop", B, 0.49)],
+					},
+					cfg,
+				),
+			).toEqual([
+				{ orderId: "h-drop", tokenId: B, level: 0, reason: "stale_bid" },
+			]);
+		}
+
+		// Favorable move: light B joins topB.bid (0.47), never above topB.bid.
+		const favBook = [
+			token(A, "Lakers", 0.52, 0.53, 0.01),
+			token(B, "Celtics", 0.47, 0.48, 0.01),
+		];
+		expect(
+			plan(input({ tokens: favBook, account: heavyA(5, 0.49) }), {
+				...V2,
+				minHalfSpreadCents: 2,
+			}).quotes.map((q) => [q.tokenId, q.limitPrice]),
+		).toEqual([[B, 0.47]]);
+
+		// Adverse move: light B caps at hedgeCapTicks (0.49) with hedgeCapBound=true.
+		const advBook = [
+			token(A, "Lakers", 0.46, 0.47, 0.01),
+			token(B, "Celtics", 0.53, 0.54, 0.01),
+		];
+		const advOut = plan(
+			input({ tokens: advBook, account: heavyA(5, 0.49) }),
+			V2,
+		);
+		expect(advOut.quotes.map((q) => [q.tokenId, q.limitPrice])).toEqual([
+			[B, 0.49],
+		]);
+		expect(advOut.diagnostics.hedgeCapBound).toBe(true);
+
+		// hedgeCapTicks < 1 refuses pair_too_dear.
+		expect(
+			plan(input({ tokens: book100, account: heavyA(5, 0.99) }), V2),
+		).toMatchObject({ status: "no_action", reason: "pair_too_dear" });
+
+		// Fail-safe: missing lots (hedgeLotsUnknown) does NOT step up above v2LegBidTicks (0.48).
+		const noLots = plan(
+			input({ tokens: book100, account: heavyA(5, 0.49, false) }),
+			V2,
+		);
+		expect(noLots.quotes.map((q) => [q.tokenId, q.limitPrice])).toEqual([
+			[B, 0.48],
+		]);
+		expect(noLots.diagnostics.hedgeLotsUnknown).toBe(true);
+
+		// flatForLotCap (1e-6 dust) does NOT step up above v2LegBidTicks.
+		const dustAcct: MarketMakerInput["account"] = {
+			holdings: [
+				{
+					tokenId: A,
+					shares: 5,
+					costUsdc: 2.45,
+					lots: [{ shares: 5, costUsdc: 2.45 }],
+				},
+				{
+					tokenId: B,
+					shares: 4.999999,
+					costUsdc: 2.45,
+					lots: [{ shares: 4.999999, costUsdc: 2.45 }],
+				},
+			],
+			foreignExposure: [],
+			observedAtMs: NOW - 500,
+		};
+		expect(
+			plan(input({ tokens: book100, account: dustAcct }), {
+				...V2,
+				minHalfSpreadCents: 2,
+			}).quotes.map((q) => [q.tokenId, q.limitPrice]),
+		).toEqual([
+			[A, 0.48],
+			[B, 0.47],
+		]);
+
+		// maxHedgePairSum unset (hedgeCapTicks === null) does NOT step up above v2LegBidTicks.
+		expect(
+			plan(input({ tokens: book100, account: heavyA(5, 0.49) }), {
+				...V2,
+				minHalfSpreadCents: 2,
+				maxHedgePairSum: undefined,
+				hedgeCapBasis: undefined,
+			}).quotes.map((q) => [q.tokenId, q.limitPrice]),
+		).toEqual([[B, 0.47]]);
+
+		// !heavyWithheld (cap=10, size=5, 5 unmatched): light B steps up only within pairSumTicks - heavyBid.
+		const openCfg: MarketMakerConfig = {
+			...V2,
+			inventoryCapShares: 10,
+			pairSum: 0.98,
+			minHalfSpreadCents: 2,
+		};
+		expect(
+			plan(
+				input({ tokens: book100, account: heavyA(5, 0.49) }),
+				openCfg,
+			).quotes.map((q) => [q.tokenId, q.limitPrice]),
+		).toEqual([
+			[A, 0.48],
+			[B, 0.49],
+		]);
+
+		// Bug #1 regression (2-pass inventoryCapShares safety): cap=9, size=5, unmatched A=3 @ 0.83
+		// lowers light B to 0.15 -> commonOrderSizeFor rises 5 -> 7 -> 3 + 7 = 10 > 9, so heavy A MUST be withheld!
+		for (const [label, tokens, expectedCap] of [
+			["scale=100", book100, 0.15],
+			[
+				"scale=1000",
+				[
+					token(A, "Lakers", 0.5, 0.51, 0.001),
+					token(B, "Celtics", 0.49, 0.5, 0.001),
+				],
+				0.15,
+			],
+		] as const) {
+			const regOut = plan(input({ tokens, account: heavyA(3, 0.83) }), {
+				...V2,
+				inventoryCapShares: 9,
+				sizeShares: 5,
+				pairSum: 0.98,
+				maxHedgePairSum: 0.98,
+				hedgeCapBasis: "unmatched",
+			});
+			expect(
+				regOut.quotes.map((q) => [q.tokenId, q.limitPrice, q.shares]),
+				label,
+			).toEqual([[B, expectedCap, 7]]);
+			expect(regOut.diagnostics.withheldTokenId, label).toBe(A);
+			expect(regOut.diagnostics.hedgeCapBound, label).toBe(true);
+		}
+
+		// Symmetric heavyIdx === 1 (B heavy, A light) at scale=1000 ({500,501}/{499,500} & {761,812}/{188,239}).
+		const subBook = [
+			token(A, "Lakers", 0.5, 0.501, 0.001),
+			token(B, "Celtics", 0.499, 0.5, 0.001),
+		];
+		const subAcct = heavyB(5, 0.48);
+		const subCfg: MarketMakerConfig = {
+			...V2,
+			pairSum: 0.98,
+			minHalfSpreadCents: 2,
+		};
+		const subOut = plan(input({ tokens: subBook, account: subAcct }), subCfg);
+		expect(subOut.quotes.map((q) => [q.tokenId, q.limitPrice])).toEqual([
+			[A, 0.5],
+		]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: subBook,
+					account: subAcct,
+					ownOrders: [order("s-ok", A, 0.5)],
+				},
+				subCfg,
+			),
+		).toEqual([]);
+		expect(
+			staleOwnedBids(
+				{
+					nowMs: NOW,
+					tokens: [
+						token(A, "Lakers", 0.499, 0.501, 0.001),
+						token(B, "Celtics", 0.499, 0.5, 0.001),
+					],
+					account: subAcct,
+					ownOrders: [order("s-drop", A, 0.5)],
+				},
+				subCfg,
+			),
+		).toEqual([
+			{ orderId: "s-drop", tokenId: A, level: 0, reason: "stale_bid" },
 		]);
 	});
 
