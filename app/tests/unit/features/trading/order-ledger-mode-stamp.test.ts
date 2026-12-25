@@ -20,6 +20,7 @@
  * @internal
  */
 
+import type { OwnOrderTrade } from "@cogni/poly-market-provider";
 import { fakeSelectDb } from "@tests/_fakes/drizzle-query-chain";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
@@ -144,17 +145,22 @@ function recordingPool(label: string, hits: string[]) {
 			return {
 				from: () => ({
 					where: () => ({
-						limit: async () => [
-							{
-								orderId: "ord-1",
-								mode: "live",
-								price: "0.47",
-								shares: "0",
-								feesUsdc: "0",
-								attributes: {},
-								status: "open",
-							},
-						],
+						limit: () => {
+							const rows = [
+								{
+									orderId: "ord-1",
+									mode: "live",
+									price: "0.47",
+									shares: "0",
+									feesUsdc: "0",
+									attributes: {},
+									status: "open",
+								},
+							];
+							return Object.assign(Promise.resolve(rows), {
+								for: async () => rows,
+							});
+						},
 					}),
 				}),
 			};
@@ -373,5 +379,364 @@ describe("order ledger pool isolation (story.5041)", () => {
 		).rejects.toThrow("trading_pool_unavailable");
 		expect(hits).toEqual(["trading:update_fail"]);
 		expect(hits.some((hit) => hit.startsWith("service:"))).toBe(false);
+	});
+});
+
+function deferred<T = void>() {
+	let resolve!: (value: T | PromiseLike<T>) => void;
+	let reject!: (reason?: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
+
+function lazyThenable(run: () => Promise<void>) {
+	return {
+		// biome-ignore lint/suspicious/noThenProperty: mimics Drizzle QueryPromise (SQL starts only on await/then).
+		then: <T1, T2>(
+			onFulfilled?: ((v: undefined) => T1 | PromiseLike<T1>) | null,
+			onRejected?: ((r: unknown) => T2 | PromiseLike<T2>) | null,
+		) =>
+			run()
+				.then(() => undefined)
+				.then(onFulfilled, onRejected),
+	};
+}
+
+function makeRttTestDb(opts: {
+	current: Record<string, unknown>;
+	insertDeferred?: ReturnType<typeof deferred>;
+	updateDeferred?: ReturnType<typeof deferred>;
+}) {
+	const events: string[] = [];
+	const forModes: string[] = [];
+	let txExecuteCount = 0;
+	let settledInsert = false;
+	let settledUpdate = false;
+	let txExited = false;
+	const tx = {
+		execute: async () => {
+			txExecuteCount += 1;
+			events.push("execute");
+			return [];
+		},
+		select: () => ({
+			from: () => ({
+				where: () => ({
+					limit: () => {
+						const rows = [opts.current];
+						return Object.assign(Promise.resolve(rows), {
+							for: async (mode: string) => {
+								forModes.push(mode);
+								events.push(`select_for_${mode}`);
+								return rows;
+							},
+						});
+					},
+				}),
+			}),
+		}),
+		insert: () => ({
+			values: () => ({
+				onConflictDoNothing: () => {
+					const d = opts.insertDeferred;
+					return lazyThenable(async () => {
+						events.push("insert_start");
+						try {
+							if (d) await d.promise;
+						} finally {
+							settledInsert = true;
+							events.push("insert_settled");
+						}
+					});
+				},
+			}),
+		}),
+		update: () => ({
+			set: () => ({
+				where: () => {
+					const d = opts.updateDeferred;
+					return lazyThenable(async () => {
+						events.push("update_start");
+						try {
+							if (d) await d.promise;
+						} finally {
+							settledUpdate = true;
+							events.push("update_settled");
+						}
+					});
+				},
+			}),
+		}),
+	};
+	const db = {
+		transaction: async (fn: (txArg: typeof tx) => Promise<unknown>) => {
+			try {
+				return await fn(tx);
+			} finally {
+				txExited = true;
+			}
+		},
+	} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+	return {
+		db,
+		events,
+		forModes,
+		get txExecuteCount() {
+			return txExecuteCount;
+		},
+		get settledInsert() {
+			return settledInsert;
+		},
+		get settledUpdate() {
+			return settledUpdate;
+		},
+		get txExited() {
+			return txExited;
+		},
+	};
+}
+
+const SAMPLE_OWN_TRADE: OwnOrderTrade = {
+	tradeId: "trade-1",
+	tokenId: "tok-a",
+	side: "BUY",
+	price: 0.47,
+	shares: 5,
+	feeRateBps: 0,
+	role: "maker",
+	matchTime: "2026-12-25T03:50:00.000Z",
+	txHash: "0xtx1",
+};
+
+describe("order ledger fill-to-hedge hot-path RTT collapse", () => {
+	it("updateStatus with trades uses single SELECT ... FOR UPDATE and pipelines insert + update", async () => {
+		const ins = deferred();
+		const upd = deferred();
+		const harness = makeRttTestDb({
+			current: {
+				orderId: "ord-1",
+				mode: "live",
+				price: "0.47",
+				shares: "5",
+				feesUsdc: "0",
+				attributes: { post_only: true, filled_size_usdc: 2.35 },
+				status: "partial",
+				billingAccountId: LIVE_ACCOUNT,
+				createdByUserId: "user-1",
+				marketId: "0xabc",
+				algorithmId: "poly.market-maker.two-sided",
+				configHash: "sha256:cfg",
+				correlationId: "corr-1",
+			},
+			insertDeferred: ins,
+			updateDeferred: upd,
+		});
+		const ledger = createOrderLedger({
+			db: harness.db,
+			hotDb: harness.db,
+			readDb: harness.db,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "live",
+		});
+
+		const done = ledger.updateStatus({
+			client_order_id: "coid-1",
+			order_id: "ord-1",
+			status: "filled",
+			filled_size_usdc: 2.35,
+			fill_price: 0.47,
+			total_shares: 5,
+			fees_usdc: 0,
+			realized_fill_source: "clob_associated_trades",
+			venue_fill_role: "maker",
+			trades: [SAMPLE_OWN_TRADE],
+			hot: true,
+		});
+
+		// Wait a microtask turn so the lazy QueryPromise thenables start inside Promise.allSettled.
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(harness.events).toEqual([
+			"select_for_update",
+			"insert_start",
+			"update_start",
+		]);
+		expect(harness.txExecuteCount).toBe(0);
+		expect(harness.forModes).toEqual(["update"]);
+
+		ins.resolve();
+		upd.resolve();
+		await done;
+		expect(harness.settledInsert).toBe(true);
+		expect(harness.settledUpdate).toBe(true);
+	});
+
+	it("updateStatus drains both writes when insert rejects and prefers insert error over update error", async () => {
+		const ins = deferred();
+		const upd = deferred();
+		const harness = makeRttTestDb({
+			current: {
+				orderId: "ord-1",
+				mode: "live",
+				price: "0.47",
+				shares: "5",
+				feesUsdc: "0",
+				attributes: { post_only: true, filled_size_usdc: 2.35 },
+				status: "partial",
+				billingAccountId: LIVE_ACCOUNT,
+				createdByUserId: "user-1",
+				marketId: "0xabc",
+				algorithmId: "poly.market-maker.two-sided",
+				configHash: "sha256:cfg",
+				correlationId: "corr-1",
+			},
+			insertDeferred: ins,
+			updateDeferred: upd,
+		});
+		const ledger = createOrderLedger({
+			db: harness.db,
+			hotDb: harness.db,
+			readDb: harness.db,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "live",
+		});
+
+		const done = ledger.updateStatus({
+			client_order_id: "coid-1",
+			order_id: "ord-1",
+			status: "filled",
+			filled_size_usdc: 2.35,
+			fill_price: 0.47,
+			total_shares: 5,
+			fees_usdc: 0,
+			realized_fill_source: "clob_associated_trades",
+			venue_fill_role: "maker",
+			trades: [SAMPLE_OWN_TRADE],
+			hot: true,
+		});
+
+		await Promise.resolve();
+		await Promise.resolve();
+		ins.reject(new Error("insert_boom"));
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(harness.txExited).toBe(false);
+		upd.reject(new Error("25P02_aborted"));
+
+		await expect(done).rejects.toThrow("insert_boom");
+		expect(harness.settledInsert).toBe(true);
+		expect(harness.settledUpdate).toBe(true);
+		expect(harness.txExited).toBe(true);
+	});
+
+	it("updateStatus drains both writes when only update rejects", async () => {
+		const ins = deferred();
+		const upd = deferred();
+		const harness = makeRttTestDb({
+			current: {
+				orderId: "ord-1",
+				mode: "live",
+				price: "0.47",
+				shares: "5",
+				feesUsdc: "0",
+				attributes: { post_only: true, filled_size_usdc: 2.35 },
+				status: "partial",
+				billingAccountId: LIVE_ACCOUNT,
+				createdByUserId: "user-1",
+				marketId: "0xabc",
+				algorithmId: "poly.market-maker.two-sided",
+				configHash: "sha256:cfg",
+				correlationId: "corr-1",
+			},
+			insertDeferred: ins,
+			updateDeferred: upd,
+		});
+		const ledger = createOrderLedger({
+			db: harness.db,
+			hotDb: harness.db,
+			readDb: harness.db,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "live",
+		});
+
+		const done = ledger.updateStatus({
+			client_order_id: "coid-1",
+			order_id: "ord-1",
+			status: "filled",
+			filled_size_usdc: 2.35,
+			fill_price: 0.47,
+			total_shares: 5,
+			fees_usdc: 0,
+			realized_fill_source: "clob_associated_trades",
+			venue_fill_role: "maker",
+			trades: [SAMPLE_OWN_TRADE],
+			hot: true,
+		});
+
+		await Promise.resolve();
+		await Promise.resolve();
+		upd.reject(new Error("update_boom"));
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(harness.txExited).toBe(false);
+		ins.resolve();
+
+		await expect(done).rejects.toThrow("update_boom");
+		expect(harness.settledInsert).toBe(true);
+		expect(harness.settledUpdate).toBe(true);
+		expect(harness.txExited).toBe(true);
+	});
+
+	it("markOrderId slow path uses single SELECT ... FOR UPDATE with zero tx.execute calls", async () => {
+		const harness = makeRttTestDb({
+			current: {
+				orderId: "ord-1",
+				mode: "live",
+				price: "0.47",
+				shares: "0",
+				feesUsdc: "0",
+				attributes: { post_only: true },
+				status: "open",
+			},
+		});
+		const ledger = createOrderLedger({
+			db: harness.db,
+			hotDb: harness.db,
+			readDb: harness.db,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "live",
+		});
+
+		await ledger.markOrderId({
+			client_order_id: "coid-1",
+			receipt: {
+				order_id: "ord-1",
+				status: "filled",
+				filled_size_usdc: 2.35,
+				fill_price: 0.47,
+				total_shares: 5,
+				fees_usdc: 0,
+				submitted_at: "2026-12-25T03:50:00.000Z",
+				attributes: {
+					realizedFillSource: "clob_associated_trades",
+					venueFillRole: "maker",
+				},
+			},
+		});
+
+		expect(harness.txExecuteCount).toBe(0);
+		expect(harness.forModes).toEqual(["update"]);
+		expect(harness.events).toEqual([
+			"select_for_update",
+			"update_start",
+			"update_settled",
+		]);
 	});
 });

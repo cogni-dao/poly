@@ -2682,9 +2682,6 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		}
 		await db.transaction(async (tx: AnyDb) => {
 			marks?.held();
-			await tx.execute(
-				sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${predicate} FOR UPDATE`,
-			);
 			const [current] = await tx
 				.select({
 					orderId: polyCopyTradeFills.orderId,
@@ -2697,7 +2694,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				})
 				.from(polyCopyTradeFills)
 				.where(predicate)
-				.limit(1);
+				.limit(1)
+				.for("update");
 			if (!current) {
 				if (requireVisible || params.observation === "venue_get_order")
 					throw new Error("ledger_receipt_not_found");
@@ -3519,9 +3517,6 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			const runUpdateStatus = (db: AnyDb, marks: DbTimingMarks) =>
 				db.transaction(async (tx: AnyDb) => {
 					marks.held();
-					await tx.execute(
-						sql`SELECT 1 FROM ${polyCopyTradeFills} WHERE ${polyCopyTradeFills.clientOrderId} = ${input.client_order_id} FOR UPDATE`,
-					);
 					const [current] = await tx
 						.select({
 							orderId: polyCopyTradeFills.orderId,
@@ -3540,7 +3535,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						})
 						.from(polyCopyTradeFills)
 						.where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id))
-						.limit(1);
+						.limit(1)
+						.for("update");
 					if (!current) throw new Error("ledger_receipt_not_found");
 					if (
 						current.orderId &&
@@ -3609,8 +3605,47 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 								: current.feesUsdc,
 						toScaled: persistedLedgerShares,
 					});
-					if (ownTrades.action === "record" && ownTradeOrderId) {
-						await tx
+					const ownTradesAttributes =
+						ownTrades.action === "skip" ? {} : ownTrades.attributes;
+					const attributesPatch = {
+						...patch,
+						...(fill?.attributes ?? {}),
+						...ownTradesAttributes,
+					};
+					const updateQuery = tx
+						.update(polyCopyTradeFills)
+						.set({
+							status: nextStatus,
+							...(input.order_id !== undefined
+								? { orderId: input.order_id }
+								: {}),
+							...(positionLifecycle !== null
+								? {
+										positionLifecycle:
+											preserveTerminalLifecycle(positionLifecycle),
+									}
+								: {}),
+							...(fill?.columns ?? {}),
+							updatedAt: new Date(),
+							// bug.5262: a settled order no longer carries its recovery block.
+							...(Object.keys(attributesPatch).length > 0 ||
+							nextStatus === "filled" ||
+							nextStatus === "canceled"
+								? {
+										attributes:
+											nextStatus === "filled" || nextStatus === "canceled"
+												? sql`(COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) - 'maker_recovery') || ${JSON.stringify(attributesPatch)}::jsonb`
+												: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(attributesPatch)}::jsonb`,
+									}
+								: {}),
+						})
+						.where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id));
+					if (
+						ownTrades.action === "record" &&
+						ownTradeOrderId &&
+						ownTrades.rows.length > 0
+					) {
+						const insertQuery = tx
 							.insert(polyOrderTrades)
 							.values(
 								ownTrades.rows.map((row) => ({
@@ -3640,42 +3675,18 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 									polyOrderTrades.venueTradeId,
 								],
 							});
+						// Drain both pipelined writes on the single transaction socket
+						// before letting db.transaction issue ROLLBACK, and preserve
+						// insert-first error priority so 25P02 never masks the root error.
+						const [insertResult, updateResult] = await Promise.allSettled([
+							insertQuery,
+							updateQuery,
+						]);
+						if (insertResult.status === "rejected") throw insertResult.reason;
+						if (updateResult.status === "rejected") throw updateResult.reason;
+					} else {
+						await updateQuery;
 					}
-					const ownTradesAttributes =
-						ownTrades.action === "skip" ? {} : ownTrades.attributes;
-					const attributesPatch = {
-						...patch,
-						...(fill?.attributes ?? {}),
-						...ownTradesAttributes,
-					};
-					await tx
-						.update(polyCopyTradeFills)
-						.set({
-							status: nextStatus,
-							...(input.order_id !== undefined
-								? { orderId: input.order_id }
-								: {}),
-							...(positionLifecycle !== null
-								? {
-										positionLifecycle:
-											preserveTerminalLifecycle(positionLifecycle),
-									}
-								: {}),
-							...(fill?.columns ?? {}),
-							updatedAt: new Date(),
-							// bug.5262: a settled order no longer carries its recovery block.
-							...(Object.keys(attributesPatch).length > 0 ||
-							nextStatus === "filled" ||
-							nextStatus === "canceled"
-								? {
-										attributes:
-											nextStatus === "filled" || nextStatus === "canceled"
-												? sql`(COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) - 'maker_recovery') || ${JSON.stringify(attributesPatch)}::jsonb`
-												: sql`COALESCE(${polyCopyTradeFills.attributes}, '{}'::jsonb) || ${JSON.stringify(attributesPatch)}::jsonb`,
-									}
-								: {}),
-						})
-						.where(eq(polyCopyTradeFills.clientOrderId, input.client_order_id));
 				});
 			if (input.hot) {
 				await onHotPool(runUpdateStatus);
