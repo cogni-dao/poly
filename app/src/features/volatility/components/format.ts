@@ -194,6 +194,11 @@ export function formatDisplayClock(
 			return c ? `${mapLabel} · ${c}` : mapLabel;
 		}
 	}
+	const tennisSet = /^S([1-5])$/i.exec(p);
+	if (tennisSet?.[1]) {
+		const setLabel = `Set ${tennisSet[1]}`;
+		return c ? `${setLabel} · ${c}` : setLabel;
+	}
 	if (p.includes("|")) return c || null;
 	return formatLiveClock(p || null, c || null);
 }
@@ -248,6 +253,55 @@ export function formatDisplayScore(
 			primary: `${mapA} – ${mapB}`,
 			secondary: `Series ${seriesA}–${seriesB} · ${mapInfo}${suffix}`,
 		};
+	}
+
+	// Multi-set tennis / racket scores (e.g. "6-3, 1-2", "6-4, 3-6, 5-4", "7-6(4), 3-2")
+	if (raw.includes(",")) {
+		const segments = raw
+			.split(",")
+			.map((s) => s.trim())
+			.filter((s) => s.length > 0);
+		if (segments.length >= 2) {
+			const parsedSets: Array<{
+				readonly a: number;
+				readonly b: number;
+				readonly tb: string | null;
+			}> = [];
+			let allValid = true;
+			for (const seg of segments) {
+				const m = /^(\d+)\s*[-–]\s*(\d+)(?:\((\d+)\))?$/.exec(seg);
+				if (!m?.[1] || !m[2]) {
+					allValid = false;
+					break;
+				}
+				parsedSets.push({
+					a: Number(m[1]),
+					b: Number(m[2]),
+					tb: m[3] ?? null,
+				});
+			}
+			if (allValid && parsedSets.length >= 2) {
+				const current = parsedSets[parsedSets.length - 1] as {
+					a: number;
+					b: number;
+					tb: string | null;
+				};
+				const prior = parsedSets.slice(0, -1);
+				const primary = current.tb
+					? `${current.a} – ${current.b} (${current.tb})`
+					: `${current.a} – ${current.b}`;
+				const priorText = prior
+					.map((s) => (s.tb ? `${s.a}–${s.b}(${s.tb})` : `${s.a}–${s.b}`))
+					.join(", ");
+				const setLabel =
+					formatDisplayClock(period, clock, false) ??
+					`Set ${parsedSets.length}`;
+				return {
+					primary,
+					secondary: `${setLabel} · ${priorText}`,
+				};
+			}
+		}
 	}
 
 	const simple = raw.match(/^(\d+)\s*[-–]\s*(\d+)$/);

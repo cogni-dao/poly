@@ -40,7 +40,7 @@ export default async function VolatilityPage({
 } = {}) {
 	const [initialSnapshot, reqHeaders, resolvedSearchParams] = await Promise.all(
 		[
-			getVolatilityService().peekOrWarmSnapshot(1_500),
+			getVolatilityService().peekOrWarmSnapshot(2_500),
 			headers(),
 			searchParams ?? Promise.resolve(undefined),
 		],

@@ -210,6 +210,13 @@ export interface VolatilityScannerDeps {
 		markets: readonly PolyVolatilityMarketDto[],
 		nowMs: number,
 	) => Promise<ReadonlyMap<string, readonly PredictionVenueQuoteEnvelope[]>>;
+	readonly readCachedSnapshot?: (
+		versionId: string,
+	) => Promise<PolyVolatilitySnapshotResponse | null>;
+	readonly writeCachedSnapshot?: (
+		versionId: string,
+		snapshot: PolyVolatilitySnapshotResponse,
+	) => Promise<void>;
 }
 
 export type VolatilitySnapshotOutcome =
@@ -773,6 +780,11 @@ export function createVolatilityScannerService(
 
 		state.cachedSnapshot = snapshot;
 		state.cachedAtMs = scanNowMs;
+		if (snapshot.markets.length > 0 && deps.writeCachedSnapshot) {
+			void deps
+				.writeCachedSnapshot(rankResult.version, snapshot)
+				.catch(() => {});
+		}
 
 		deps.logger.info(
 			{
@@ -826,7 +838,7 @@ export function createVolatilityScannerService(
 	}
 
 	async function peekOrWarmSnapshot(
-		timeoutMs = 1_500,
+		timeoutMs = 2_500,
 	): Promise<PolyVolatilitySnapshotResponse> {
 		const defaultState = getVersionState(deps.defaultVersionId);
 		const nowMs = now();
@@ -839,26 +851,44 @@ export function createVolatilityScannerService(
 		const defaultThresholds = extractAdmissionThresholds(
 			deps.resolveVersion(deps.defaultVersionId)?.config,
 		);
+		const liveFlight = getSnapshot();
+		let redisCachedSnapshot: PolyVolatilitySnapshotResponse | null = null;
+		const cacheLookup =
+			defaultState.cachedSnapshot === null && deps.readCachedSnapshot
+				? Promise.race<PolyVolatilitySnapshotResponse | null>([
+						deps.readCachedSnapshot(deps.defaultVersionId).catch(() => null),
+						new Promise<null>((resolve) => {
+							const cacheTimer = setTimeout(() => resolve(null), 400);
+							cacheTimer.unref?.();
+						}),
+					])
+				: null;
+
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
-			const result = await Promise.race<VolatilitySnapshotOutcome | "timeout">([
-				getSnapshot(),
-				new Promise<"timeout">((resolve) => {
-					timer = setTimeout(() => resolve("timeout"), timeoutMs);
-					timer.unref?.();
-				}),
+			const [result, cachedFromStore] = await Promise.all([
+				Promise.race<VolatilitySnapshotOutcome | "timeout">([
+					liveFlight,
+					new Promise<"timeout">((resolve) => {
+						timer = setTimeout(() => resolve("timeout"), timeoutMs);
+						timer.unref?.();
+					}),
+				]),
+				cacheLookup ?? Promise.resolve(null),
 			]);
-			if (result === "timeout") {
-				return (
-					defaultState.cachedSnapshot ??
-					buildWarmingSnapshot(deps.defaultVersionId, now(), defaultThresholds)
-				);
+			if (cachedFromStore !== null && cachedFromStore.markets.length > 0) {
+				redisCachedSnapshot = cachedFromStore;
+				if (defaultState.cachedSnapshot === null) {
+					defaultState.cachedSnapshot = cachedFromStore;
+					defaultState.cachedAtMs = 0;
+				}
 			}
-			if (result.ok) {
+			if (result !== "timeout" && result.ok) {
 				return result.snapshot;
 			}
 			return (
 				defaultState.cachedSnapshot ??
+				redisCachedSnapshot ??
 				buildWarmingSnapshot(deps.defaultVersionId, now(), defaultThresholds)
 			);
 		} finally {

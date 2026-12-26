@@ -240,7 +240,10 @@ describe("volatility-scanner-service", () => {
 				],
 				truncatedByType: {},
 			})),
-			readCryptoUniverse: vi.fn(async () => ({ markets: [], truncated: false })),
+			readCryptoUniverse: vi.fn(async () => ({
+				markets: [],
+				truncated: false,
+			})),
 		});
 		const svc = createVolatilityScannerService(deps);
 
@@ -271,14 +274,12 @@ describe("volatility-scanner-service", () => {
 		expect(v1.snapshot.markets).toHaveLength(1);
 		expect(v1.snapshot.admissionThresholds?.dedupeMode).toBe("event");
 		// After advance(5_000): v1 wall-clock remaining = 25 - 5/60 = 24.9 min.
-		expect(v1.snapshot.markets[0]?.metrics.estimatedMinutesRemaining).toBeCloseTo(
-			24.9,
-			1,
-		);
-		expect(v2.snapshot.markets[0]?.metrics.estimatedMinutesRemaining).toBeCloseTo(
-			4.2,
-			1,
-		);
+		expect(
+			v1.snapshot.markets[0]?.metrics.estimatedMinutesRemaining,
+		).toBeCloseTo(24.9, 1);
+		expect(
+			v2.snapshot.markets[0]?.metrics.estimatedMinutesRemaining,
+		).toBeCloseTo(4.2, 1);
 	});
 
 	it("fails closed on unknown/prototype version and returns 503-class error when both classes fail", async () => {
@@ -451,6 +452,34 @@ describe("volatility-scanner-service", () => {
 		if (!res.ok) return;
 		const withSeries = res.snapshot.markets.filter((m) => m.series.length > 0);
 		expect(withSeries.map((m) => m.conditionId)).toEqual(["0xc0", "0xc1"]);
+	});
+
+	it("returns Redis-cached snapshot on cold peekOrWarmSnapshot timeout instead of warming", async () => {
+		const seed = makeDeps();
+		const seedSvc = createVolatilityScannerService(seed.deps);
+		const seeded = await seedSvc.getSnapshot();
+		expect(seeded.ok).toBe(true);
+		if (!seeded.ok) return;
+
+		let resolveSlow!: (v: {
+			markets: [];
+			truncatedByType: Record<string, number>;
+		}) => void;
+		const cold = makeDeps({
+			readSportsUniverse: vi.fn(
+				() =>
+					new Promise((resolve) => {
+						resolveSlow = resolve;
+					}),
+			),
+			readCryptoUniverse: vi.fn(() => new Promise(() => undefined)),
+			readCachedSnapshot: vi.fn(async () => seeded.snapshot),
+		});
+		const coldSvc = createVolatilityScannerService(cold.deps);
+		const result = await coldSvc.peekOrWarmSnapshot(20);
+		expect(result.status).toBe("ok");
+		expect(result.markets.length).toBeGreaterThan(0);
+		resolveSlow({ markets: [], truncatedByType: {} });
 	});
 
 	it("enforces hexagonal isolation for src/features/volatility/", () => {

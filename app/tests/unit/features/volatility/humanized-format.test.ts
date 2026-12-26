@@ -49,6 +49,26 @@ describe("formatDisplayScore and formatDisplayClock", () => {
 		expect(isEsportsMarket("dota2")).toBe(true);
 		expect(isEsportsMarket("nba")).toBe(false);
 	});
+
+	it("humanizes multi-set tennis scores and S1–S5 set periods", () => {
+		expect(formatDisplayScore("6-3, 1-2", "S2", null, false)).toEqual({
+			primary: "1 – 2",
+			secondary: "Set 2 · 6–3",
+		});
+		expect(formatDisplayScore("6-4, 3-6, 5-4", "S3", null, false)).toEqual({
+			primary: "5 – 4",
+			secondary: "Set 3 · 6–4, 3–6",
+		});
+		expect(formatDisplayScore("7-6(4), 3-2", "S2", null, false)).toEqual({
+			primary: "3 – 2",
+			secondary: "Set 2 · 7–6(4)",
+		});
+		expect(formatDisplayScore("4-3", "S1", null, false)).toEqual({
+			primary: "4 – 3",
+			secondary: "Set 1",
+		});
+		expect(formatDisplayClock("S2", "30-15", false)).toBe("Set 2 · 30-15");
+	});
 });
 
 describe("formatHumanMarketTitle", () => {
