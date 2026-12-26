@@ -1187,9 +1187,9 @@ export interface OrderLedger {
 		algorithmId?: string;
 	}): Promise<LedgerRow[]>;
 	/** Distinct (account, mode) pairs with unresolved market-maker rows, bounded to 100. */
-	listUnresolvedMakerAccounts?(opts?: { algorithmId?: string }): Promise<
-		Array<{ billingAccountId: string; mode: LedgerMode }>
-	>;
+	listUnresolvedMakerAccounts?(opts?: {
+		algorithmId?: string;
+	}): Promise<Array<{ billingAccountId: string; mode: LedgerMode }>>;
 	/**
 	 * story.5041 — explicit self-managed quote open-row read on `service_read` pool (off shared `appDb`).
 	 * bug.5264 — every token of the session in one statement; `[]` issues none.
