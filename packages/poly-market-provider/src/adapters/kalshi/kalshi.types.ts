@@ -15,23 +15,28 @@ import { z } from "zod";
 /**
  * Raw market shape from Kalshi Trading API: GET /trade-api/v2/markets
  * Prices are dollar strings (e.g. "0.6200") — parse to float, multiply by 100 for cents, then by 100 for bps.
- * Status values: "active", "closed", "settled" (not "open").
+ * Status values: "active", "open", "closed", "settled".
  */
 export const KalshiRawMarketSchema = z.object({
   ticker: z.string(),
   title: z.string(),
   event_ticker: z.string(),
+  series_ticker: z.string().optional().nullable(),
   status: z.string(),
-  expiration_time: z.string(),
+  expiration_time: z.string().optional().nullable(),
   close_time: z.string().optional().nullable(),
+  floor_strike: z.number().finite().optional().nullable(),
+  yes_sub_title: z.string().optional().nullable(),
+  no_sub_title: z.string().optional().nullable(),
   /** Dollar-denominated string prices */
   yes_bid_dollars: z.string().default("0.0000"),
   yes_ask_dollars: z.string().default("0.0000"),
   no_bid_dollars: z.string().default("0.0000"),
   no_ask_dollars: z.string().default("0.0000"),
-  /** Dollar-denominated string volumes */
+  /** Dollar-denominated string volumes & liquidity */
   volume_fp: z.string().default("0.00"),
   volume_24h_fp: z.string().default("0.00"),
+  liquidity_dollars: z.string().optional().nullable(),
   /** Price format indicator */
   response_price_units: z.string().optional(),
 });

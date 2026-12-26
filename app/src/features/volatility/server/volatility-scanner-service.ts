@@ -30,6 +30,7 @@ import type {
 	PolyVolatilityAdmissionThresholds,
 	PolyVolatilityMarket as PolyVolatilityMarketDto,
 	PolyVolatilitySnapshotResponse,
+	PredictionVenueQuoteEnvelope,
 } from "@cogni/poly-node-contracts";
 
 export interface VolatilityScannerLogger {
@@ -205,6 +206,10 @@ export interface VolatilityScannerDeps {
 	readonly maxRingBufferConditions?: number;
 	readonly maxReturnedMarkets?: number;
 	readonly ringBufferRetentionMs?: number;
+	readonly resolveVenueEnvelopes?: (
+		markets: readonly PolyVolatilityMarketDto[],
+		nowMs: number,
+	) => Promise<ReadonlyMap<string, readonly PredictionVenueQuoteEnvelope[]>>;
 }
 
 export type VolatilitySnapshotOutcome =
@@ -725,6 +730,23 @@ export function createVolatilityScannerService(
 				series: [...(state.ringBuffers.get(entry.conditionId) ?? [])],
 			}));
 
+		if (deps.resolveVenueEnvelopes && markets.length > 0) {
+			try {
+				const envelopeMap = await deps.resolveVenueEnvelopes(
+					markets,
+					scanNowMs,
+				);
+				for (const market of markets) {
+					const envs = envelopeMap.get(market.conditionId);
+					if (envs && envs.length > 0) {
+						market.venues = [...envs];
+					}
+				}
+			} catch {
+				// Degrade honestly: snapshot retains core Polymarket markets without venues[].
+			}
+		}
+
 		const admissionThresholds = extractAdmissionThresholds(version.config);
 		const status: PolyVolatilitySnapshotResponse["status"] =
 			warnings.length > 0 ? "degraded" : "ok";
@@ -826,11 +848,7 @@ export function createVolatilityScannerService(
 			if (result === "timeout") {
 				return (
 					defaultState.cachedSnapshot ??
-					buildWarmingSnapshot(
-						deps.defaultVersionId,
-						now(),
-						defaultThresholds,
-					)
+					buildWarmingSnapshot(deps.defaultVersionId, now(), defaultThresholds)
 				);
 			}
 			if (result.ok) {

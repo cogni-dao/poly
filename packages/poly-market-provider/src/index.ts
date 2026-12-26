@@ -119,3 +119,19 @@ export {
 	type RecordedMetric,
 	type RecordingMetricsPort,
 } from "./port/observability.port.js";
+export {
+	buildKalshiVenueEnvelope,
+	buildKalshiVenueUrl,
+	buildPolymarketVenueEnvelope,
+	KALSHI_FALLBACK_URL,
+	normalizeBinaryBook,
+	type VenueQuoteEnvelope,
+	type VenueQuoteUpdateListener,
+	type VenueStreamAttribution,
+	type VenueStreamId,
+	type VenueStreamPort,
+	type VenueStreamQuoteStatus,
+	type VenueStreamState,
+	type VenueStreamUnavailabilityReason,
+	type VenueTickerUpdate,
+} from "./port/venue-stream.port.js";

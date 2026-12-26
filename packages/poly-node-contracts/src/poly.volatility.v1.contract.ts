@@ -18,6 +18,7 @@
  */
 
 import { z } from "zod";
+import { PredictionVenueQuoteEnvelopeSchema } from "./poly.venue-envelope.v1.contract";
 
 export const PolyVolatilityMarketClassSchema = z.enum([
 	"sports_esports",
@@ -93,6 +94,7 @@ export const PolyVolatilityMarketSchema = z.object({
 	startedAtIso: z.string().nullable(),
 	metrics: PolyVolatilityMetricsSchema,
 	series: z.array(PolyVolatilityPointSchema),
+	venues: z.array(PredictionVenueQuoteEnvelopeSchema).optional(),
 });
 export type PolyVolatilityMarket = z.infer<typeof PolyVolatilityMarketSchema>;
 
