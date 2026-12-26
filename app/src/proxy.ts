@@ -338,12 +338,13 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 					cfCountry: null,
 				}
 			: resolveVisitorCountry(req.headers, { trustCloudflareHeaders });
+	const isSafeRedirectMethod = req.method === "GET" || req.method === "HEAD";
 	const geoDecision = evaluateGeoDomainAccess({
 		siteJurisdiction,
 		siteHost,
 		countryClass: visitorGeo.countryClass,
 		routeClass,
-		redirectEnabled,
+		redirectEnabled: redirectEnabled && isSafeRedirectMethod,
 		extraUsHostsCsv,
 		globalHostOverride,
 	});
@@ -379,7 +380,7 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 	if (
 		geoDecision.status === 307 &&
 		geoDecision.redirectHost &&
-		(req.method === "GET" || req.method === "HEAD")
+		isSafeRedirectMethod
 	) {
 		const rawPath = req.nextUrl.pathname;
 		const safePath =
@@ -395,6 +396,8 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 		);
 		if (targetUrl.origin !== expectedOrigin) {
 			targetUrl.href = expectedOrigin;
+		} else if (targetUrl.pathname.startsWith("//")) {
+			targetUrl.pathname = targetUrl.pathname.replace(/^\/+/, "/");
 		}
 		const redirectRes = NextResponse.redirect(targetUrl, 307);
 		redirectRes.headers.set("cache-control", "no-store");

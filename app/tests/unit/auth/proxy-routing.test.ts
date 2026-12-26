@@ -656,4 +656,21 @@ describe("proxy — user-boundary geo/domain awareness (task.1791071341)", () =>
 			expect(new URL(location).origin).toBe("https://poly-us.cognidao.org");
 		},
 	);
+
+	it("records misaligned_served (not redirect_us) for non-GET/HEAD page_read when redirect flag is true", async () => {
+		process.env.POLY_GEO_REDIRECT_ENABLED = "true";
+		mockGeoInc.mockClear();
+		const res = await proxy(
+			new NextRequest(new URL("/volatility", "https://poly.cognidao.org"), {
+				method: "POST",
+				headers: { "x-real-ip": "8.8.8.8" },
+			}),
+		);
+		expect(res.status).toBe(200);
+		expect(mockGeoInc).toHaveBeenCalledWith({
+			site_jurisdiction: "global",
+			alignment: "misaligned_served",
+			action: "header_us_fallback",
+		});
+	});
 });
