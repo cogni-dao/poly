@@ -105,4 +105,12 @@ describe("buildHtmlShell", () => {
 		const htmlOnly = "  <html><body>raw</body></html>";
 		expect(buildHtmlShell(htmlOnly, "Raw", "light")).toBe(htmlOnly);
 	});
+
+	it("applies Poly emerald brand token overrides on top of the shared shell", () => {
+		const html = buildHtmlShell("<div />", "Brand", "dark");
+		expect(html).toContain("--primary: 160 65% 22%;");
+		expect(html).toContain("--primary: 160 65% 45%;");
+		expect(html).toContain("--ring: 160 65% 28%;");
+		expect(html).toContain("--ring: 160 65% 45%;");
+	});
 });
