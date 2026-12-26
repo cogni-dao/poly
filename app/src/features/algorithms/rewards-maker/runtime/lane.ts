@@ -37,6 +37,7 @@ export interface RewardsMakerSlotCandidate {
 	readonly outcomes: readonly [string, string];
 	readonly tokenIds: readonly [string, string];
 	readonly endDateIso: string | null;
+	readonly mid?: number | null | undefined;
 	readonly resolutionSource?: string | null | undefined;
 	readonly groupItemTitle?: string | null | undefined;
 	readonly liquidityUsd: number | null;
@@ -73,10 +74,15 @@ export interface RewardsMakerLaneDeps {
 	readonly startSlot: (args: {
 		readonly candidate: RewardsMakerSlotCandidate;
 		readonly effectiveMarketCapUsd: number;
+		readonly reportSlotReason?: (reason: string) => void;
 	}) => Promise<RewardsMakerSlotHandle>;
 	readonly onSlate?: (slate: PolyAlgorithmSlate) => void;
 	readonly logger: LoggerPort;
 	readonly pollMs?: number;
+	readonly slotMissGracePolls?: number;
+	readonly negativeNetEvictPolls?: number;
+	readonly marketCooldownMs?: number;
+	readonly minRepollIntervalMs?: number;
 	readonly now?: () => number;
 	readonly isCurrent?: () => boolean;
 }
@@ -90,6 +96,15 @@ export interface RewardsMakerLaneHandle {
 
 const DEFAULT_POLL_MS = 60_000;
 const MAX_SLATE_ITEMS = 24;
+const DEFAULT_SLOT_MISS_GRACE_POLLS = 5;
+const DEFAULT_NEGATIVE_NET_EVICT_POLLS = 2;
+const DEFAULT_MARKET_COOLDOWN_MS = 10 * 60_000;
+const DEFAULT_MIN_REPOLL_INTERVAL_MS = 5_000;
+const MAX_ELIMINATED_CONDITIONS = 1_000;
+
+function normalizeEventSlug(slug: string): string {
+	return slug.trim().toLowerCase();
+}
 
 function parseEndDateMs(iso: string | null): number | null {
 	if (!iso) return null;
@@ -113,7 +128,8 @@ function isEligibleForPolicy(
 	}
 	if (
 		candidate.metrics.hoursToExpiry !== null &&
-		candidate.metrics.hoursToExpiry < policy.config.minHoursToExpiry
+		(!Number.isFinite(candidate.metrics.hoursToExpiry) ||
+			candidate.metrics.hoursToExpiry < policy.config.minHoursToExpiry)
 	) {
 		return false;
 	}
@@ -123,7 +139,22 @@ function isEligibleForPolicy(
 			policy.market.conditionId.toLowerCase()
 		);
 	}
-	return candidate.metrics.netExpectedDailyUsd > 0;
+	if (normalizeEventSlug(candidate.eventSlug).length === 0) {
+		return false;
+	}
+	if (candidate.mid !== undefined && candidate.mid !== null) {
+		if (
+			!Number.isFinite(candidate.mid) ||
+			candidate.mid < policy.config.minMid ||
+			candidate.mid > policy.config.maxMid
+		) {
+			return false;
+		}
+	}
+	return (
+		Number.isFinite(candidate.metrics.netExpectedDailyUsd) &&
+		candidate.metrics.netExpectedDailyUsd > 0
+	);
 }
 
 function buildSlate(args: {
@@ -191,6 +222,13 @@ export function startRewardsMakerLane(
 ): RewardsMakerLaneHandle {
 	const now = deps.now ?? Date.now;
 	const pollMs = deps.pollMs ?? DEFAULT_POLL_MS;
+	const slotMissGracePolls =
+		deps.slotMissGracePolls ?? DEFAULT_SLOT_MISS_GRACE_POLLS;
+	const negativeNetEvictPolls =
+		deps.negativeNetEvictPolls ?? DEFAULT_NEGATIVE_NET_EVICT_POLLS;
+	const marketCooldownMs = deps.marketCooldownMs ?? DEFAULT_MARKET_COOLDOWN_MS;
+	const minRepollIntervalMs =
+		deps.minRepollIntervalMs ?? DEFAULT_MIN_REPOLL_INTERVAL_MS;
 	const isCurrent = deps.isCurrent ?? (() => true);
 	const { policy } = deps;
 
@@ -200,13 +238,59 @@ export function startRewardsMakerLane(
 			candidate: RewardsMakerSlotCandidate;
 			handle: RewardsMakerSlotHandle;
 			effectiveCapUsd: number;
+			missedPolls: number;
+			negativeNetPolls: number;
 		}
 	>();
 
+	const eliminatedConditions = new Set<string>();
+	const marketCooldownUntilMs = new Map<string, number>();
+
 	let stopped = false;
 	let inFlight: Promise<void> | null = null;
+	let pendingRepoll = false;
+	let lastPollCompletedAtMs: number | null = null;
+	let repollTimer: ReturnType<typeof setTimeout> | null = null;
 	let lastSnapshot: RewardsMakerCandidatesSnapshot | null = null;
 	let initialPollCompleted = false;
+
+	function addEliminated(conditionId: string): boolean {
+		if (eliminatedConditions.has(conditionId)) return false;
+		while (eliminatedConditions.size >= MAX_ELIMINATED_CONDITIONS) {
+			const oldest = eliminatedConditions.values().next().value;
+			if (oldest === undefined) break;
+			eliminatedConditions.delete(oldest);
+		}
+		eliminatedConditions.add(conditionId);
+		return true;
+	}
+
+	function recordEviction(counts: Record<string, number>, reason: string) {
+		counts[reason] = (counts[reason] ?? 0) + 1;
+	}
+
+	function requestRepoll(): void {
+		if (stopped || !isCurrent()) return;
+		if (inFlight !== null) {
+			pendingRepoll = true;
+			return;
+		}
+		const delay =
+			lastPollCompletedAtMs === null
+				? 0
+				: Math.max(0, lastPollCompletedAtMs + minRepollIntervalMs - now());
+		if (delay === 0) {
+			void pollNow();
+			return;
+		}
+		if (repollTimer === null) {
+			repollTimer = setTimeout(() => {
+				repollTimer = null;
+				if (!stopped && isCurrent()) void pollNow();
+			}, delay);
+			(repollTimer as { unref?: () => void }).unref?.();
+		}
+	}
 
 	async function stopAllSlots(mode?: "handover"): Promise<void> {
 		const entries = [...activeSlots.values()];
@@ -307,6 +391,17 @@ export function startRewardsMakerLane(
 		if (!snapshot) return;
 		lastSnapshot = snapshot;
 
+		const nowMs = now();
+		for (const [cid, untilMs] of marketCooldownUntilMs) {
+			if (untilMs <= nowMs) marketCooldownUntilMs.delete(cid);
+		}
+
+		const rawById = new Map(
+			snapshot.candidates.map((candidate) => [
+				candidate.conditionId,
+				candidate,
+			]),
+		);
 		const eligibleList = snapshot.candidates.filter((candidate) =>
 			isEligibleForPolicy(candidate, policy),
 		);
@@ -314,28 +409,121 @@ export function startRewardsMakerLane(
 			eligibleList.map((candidate) => [candidate.conditionId, candidate]),
 		);
 
-		const nowMs = now();
-		const toStop: string[] = [];
+		const evictedReasons: Record<string, number> = {};
+		let retainedGraceCount = 0;
+		const toStop: Array<{ conditionId: string; reason: string }> = [];
+
 		for (const [conditionId, entry] of activeSlots) {
-			const fresh = eligibleById.get(conditionId);
-			if (fresh) {
-				entry.candidate = fresh;
-				entry.handle.updateCandidate(fresh);
+			const freshRaw = rawById.get(conditionId);
+			const freshEligible = eligibleById.get(conditionId);
+
+			if (policy.market.kind === "condition") {
+				if (freshEligible) {
+					entry.missedPolls = 0;
+					entry.negativeNetPolls = 0;
+					entry.candidate = freshEligible;
+					entry.handle.updateCandidate(freshEligible);
+					continue;
+				}
+				const endMs = parseEndDateMs(
+					freshRaw?.endDateIso ?? entry.candidate.endDateIso,
+				);
+				const hoursLeft = endMs !== null ? (endMs - nowMs) / 3_600_000 : null;
+				const nearExpiry =
+					(hoursLeft !== null && hoursLeft < policy.config.minHoursToExpiry) ||
+					(freshRaw !== undefined &&
+						freshRaw.metrics.hoursToExpiry !== null &&
+						(!Number.isFinite(freshRaw.metrics.hoursToExpiry) ||
+							freshRaw.metrics.hoursToExpiry < policy.config.minHoursToExpiry));
+				if (nearExpiry) {
+					toStop.push({ conditionId, reason: "near_expiry" });
+				}
 				continue;
 			}
-			const endMs = parseEndDateMs(entry.candidate.endDateIso);
+
+			// rewards_ranked_universe — 4 exhaustive exit/retention branches (§10.3 Rev 2)
+			if (eliminatedConditions.has(conditionId)) {
+				toStop.push({ conditionId, reason: "weather_floor_eliminated" });
+				continue;
+			}
+			if ((marketCooldownUntilMs.get(conditionId) ?? 0) > nowMs) {
+				toStop.push({ conditionId, reason: "not_accepting_orders" });
+				continue;
+			}
+			const endMs = parseEndDateMs(
+				freshRaw?.endDateIso ?? entry.candidate.endDateIso,
+			);
 			const hoursLeft = endMs !== null ? (endMs - nowMs) / 3_600_000 : null;
 			const nearExpiry =
-				hoursLeft !== null && hoursLeft < policy.config.minHoursToExpiry;
-			if (policy.market.kind === "rewards_ranked_universe" || nearExpiry) {
-				toStop.push(conditionId);
+				(hoursLeft !== null && hoursLeft < policy.config.minHoursToExpiry) ||
+				(freshRaw !== undefined &&
+					freshRaw.metrics.hoursToExpiry !== null &&
+					(!Number.isFinite(freshRaw.metrics.hoursToExpiry) ||
+						freshRaw.metrics.hoursToExpiry < policy.config.minHoursToExpiry));
+			if (nearExpiry) {
+				toStop.push({ conditionId, reason: "near_expiry" });
+				continue;
+			}
+			if (freshRaw !== undefined) {
+				if (
+					!Number.isFinite(freshRaw.metrics.maxSpreadCents) ||
+					freshRaw.metrics.maxSpreadCents <= 0 ||
+					!Number.isFinite(freshRaw.metrics.minSizeShares) ||
+					freshRaw.metrics.minSizeShares <= 0 ||
+					!Number.isFinite(freshRaw.metrics.netExpectedDailyUsd) ||
+					normalizeEventSlug(freshRaw.eventSlug).length === 0
+				) {
+					toStop.push({ conditionId, reason: "ineligible_metrics" });
+					continue;
+				}
+				if (
+					freshRaw.mid !== undefined &&
+					freshRaw.mid !== null &&
+					(!Number.isFinite(freshRaw.mid) ||
+						freshRaw.mid < policy.config.minMid ||
+						freshRaw.mid > policy.config.maxMid)
+				) {
+					toStop.push({ conditionId, reason: "mid_out_of_band" });
+					continue;
+				}
+			}
+
+			if (freshEligible) {
+				entry.missedPolls = 0;
+				entry.negativeNetPolls = 0;
+				entry.candidate = freshEligible;
+				entry.handle.updateCandidate(freshEligible);
+				continue;
+			}
+
+			if (freshRaw !== undefined) {
+				// Guaranteed finite netExpectedDailyUsd <= 0
+				entry.missedPolls = 0;
+				entry.negativeNetPolls += 1;
+				entry.candidate = freshRaw;
+				entry.handle.updateCandidate(freshRaw);
+				if (entry.negativeNetPolls >= negativeNetEvictPolls) {
+					toStop.push({ conditionId, reason: "negative_net" });
+				} else {
+					retainedGraceCount += 1;
+				}
+				continue;
+			}
+
+			// Soft miss: absent from snapshot.candidates (negativeNetPolls left unchanged)
+			entry.missedPolls += 1;
+			if (entry.missedPolls >= slotMissGracePolls) {
+				toStop.push({ conditionId, reason: "missed_polls" });
+			} else {
+				retainedGraceCount += 1;
 			}
 		}
 
-		for (const conditionId of toStop) {
+		for (const { conditionId, reason } of toStop) {
 			const entry = activeSlots.get(conditionId);
 			if (!entry) continue;
 			activeSlots.delete(conditionId);
+			recordEviction(evictedReasons, reason);
 			await entry.handle.stop();
 		}
 
@@ -344,6 +532,14 @@ export function startRewardsMakerLane(
 			policy.maxMarkets,
 		);
 		const effectiveMarketCapUsd = Math.min(policy.config.marketCapUsd, slotCap);
+
+		const activeEventSlugs = new Set<string>();
+		if (policy.market.kind === "rewards_ranked_universe") {
+			for (const entry of activeSlots.values()) {
+				const norm = normalizeEventSlug(entry.candidate.eventSlug);
+				if (norm.length > 0) activeEventSlugs.add(norm);
+			}
+		}
 
 		if (
 			guardVerdict.kind === "admit" &&
@@ -354,6 +550,16 @@ export function startRewardsMakerLane(
 				if (stopped || !isCurrent()) break;
 				if (activeSlots.size >= policy.maxMarkets) break;
 				if (activeSlots.has(candidate.conditionId)) continue;
+				if (policy.market.kind === "rewards_ranked_universe") {
+					if (eliminatedConditions.has(candidate.conditionId)) continue;
+					if ((marketCooldownUntilMs.get(candidate.conditionId) ?? 0) > nowMs) {
+						continue;
+					}
+					const normSlug = normalizeEventSlug(candidate.eventSlug);
+					if (normSlug.length === 0 || activeEventSlugs.has(normSlug)) {
+						continue;
+					}
+				}
 				if (
 					candidate.tokenIds[0].length === 0 ||
 					candidate.tokenIds[1].length === 0
@@ -361,9 +567,44 @@ export function startRewardsMakerLane(
 					continue;
 				}
 				try {
+					let assignedHandle: RewardsMakerSlotHandle | null = null;
+					const reportSlotReason =
+						policy.market.kind === "rewards_ranked_universe"
+							? (reason: string) => {
+									if (
+										stopped ||
+										!isCurrent() ||
+										assignedHandle === null ||
+										activeSlots.get(candidate.conditionId)?.handle !==
+											assignedHandle
+									) {
+										return;
+									}
+									if (reason === "weather_floor_eliminated") {
+										if (addEliminated(candidate.conditionId)) {
+											requestRepoll();
+										}
+										return;
+									}
+									if (reason === "not_accepting_orders") {
+										const ts = now();
+										const existing =
+											marketCooldownUntilMs.get(candidate.conditionId) ?? 0;
+										if (existing <= ts) {
+											marketCooldownUntilMs.set(
+												candidate.conditionId,
+												ts + marketCooldownMs,
+											);
+											requestRepoll();
+										}
+									}
+									// Explicitly ignore market_cap_reached and all other reasons (§10.2 Rev 2).
+								}
+							: undefined;
 					const handle = await deps.startSlot({
 						candidate,
 						effectiveMarketCapUsd,
+						...(reportSlotReason ? { reportSlotReason } : {}),
 					});
 					if (stopped || !isCurrent()) {
 						await handle.stop();
@@ -373,7 +614,14 @@ export function startRewardsMakerLane(
 						candidate,
 						handle,
 						effectiveCapUsd: effectiveMarketCapUsd,
+						missedPolls: 0,
+						negativeNetPolls: 0,
 					});
+					assignedHandle = handle;
+					if (policy.market.kind === "rewards_ranked_universe") {
+						const normSlug = normalizeEventSlug(candidate.eventSlug);
+						if (normSlug.length > 0) activeEventSlugs.add(normSlug);
+					}
 				} catch (error) {
 					deps.logger.warn(
 						{
@@ -414,6 +662,10 @@ export function startRewardsMakerLane(
 				eligible_count: eligibleList.length,
 				active_slots: activeSlots.size,
 				active_conditions: [...activeSlots.keys()],
+				evicted_reasons: evictedReasons,
+				retained_grace_count: retainedGraceCount,
+				cooldown_count: marketCooldownUntilMs.size,
+				eliminated_count: eliminatedConditions.size,
 			},
 			"rewards-maker slate refreshed",
 		);
@@ -423,7 +675,12 @@ export function startRewardsMakerLane(
 		if (stopped || !isCurrent()) return Promise.resolve();
 		if (inFlight) return inFlight;
 		inFlight = runPoll().finally(() => {
+			lastPollCompletedAtMs = now();
 			inFlight = null;
+			if (!stopped && isCurrent() && pendingRepoll) {
+				pendingRepoll = false;
+				requestRepoll();
+			}
 		});
 		return inFlight;
 	};
@@ -441,6 +698,11 @@ export function startRewardsMakerLane(
 		async stop(mode) {
 			if (stopped) return;
 			stopped = true;
+			pendingRepoll = false;
+			if (repollTimer !== null) {
+				clearTimeout(repollTimer);
+				repollTimer = null;
+			}
 			clearInterval(timer);
 			if (inFlight) {
 				await inFlight.catch(() => {});
