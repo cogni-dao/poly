@@ -1,0 +1,1038 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@tests/unit/features/algorithms/rewards-maker`
+ * Purpose: Unit tests for `poly.rewards-maker` v0 pure planner, input split,
+ *   contract lineage, reason classes, dual-ID control schemas, lane guard
+ *   obedience, slate validity, and `startQuoteSession` cross-family isolation.
+ * Links: https://poly.cognidao.org/knowledge/rewards-maker-design,
+ *   work/items/task.1791071339
+ * @internal
+ */
+
+import type { Database } from "@cogni/db-client";
+import {
+	PolyAccountAlgorithmsApplyInputSchema,
+	PolyAlgorithmSlateSchema,
+	RewardsMakerControlPolicySchema,
+} from "@cogni/poly-node-contracts";
+import { describe, expect, it, vi } from "vitest";
+import {
+	ALGORITHM_DEFINITIONS,
+	evaluateAlgorithm,
+} from "@/features/algorithms";
+import {
+	DEFAULT_REWARDS_MAKER_CONFIG,
+	joinRewardsMakerInput,
+	planRewardsMakerQuotes,
+	REWARDS_MAKER_ALGORITHM_ID,
+	REWARDS_MAKER_REASON_CLASSES,
+	type RewardsMakerConfig,
+	type RewardsMakerInput,
+	splitRewardsMakerInput,
+} from "@/features/algorithms/rewards-maker";
+import {
+	type RewardsMakerSlotCandidate,
+	startRewardsMakerControlRuntime,
+	startRewardsMakerLane,
+} from "@/features/algorithms/rewards-maker/runtime";
+import type { AssignmentRiskGuard } from "@/features/assignment-guards";
+import {
+	createDecisionBatchWriter,
+	type LedgerRow,
+	type OrderLedger,
+	startQuoteSession,
+} from "@/features/trading";
+
+const REVISION = "1111111111111111111111111111111111111111";
+const NOW = 1_798_276_000_000;
+
+function baseInput(
+	overrides: Partial<RewardsMakerInput> = {},
+): RewardsMakerInput {
+	return {
+		conditionId: "0xabc123",
+		yesTokenId: "yes-token",
+		noTokenId: "no-token",
+		tickSize: 0.01,
+		acceptingOrders: true,
+		minOrderUsdc: null,
+		rewardsMaxSpreadCents: 4.5,
+		rewardsMinSizeShares: 10,
+		yesBook: { bestBid: 0.48, bestAsk: 0.52 },
+		noBook: { bestBid: 0.48, bestAsk: 0.52 },
+		holdings: [],
+		openOrders: [],
+		nowMs: NOW,
+		endDateMs: NOW + 12 * 3_600_000,
+		bookObservedAtMs: NOW - 1_000,
+		metadataObservedAtMs: NOW - 2_000,
+		accountObservedAtMs: NOW - 3_000,
+		...overrides,
+	};
+}
+
+function baseConfig(
+	overrides: Partial<RewardsMakerConfig> = {},
+): RewardsMakerConfig {
+	return { ...DEFAULT_REWARDS_MAKER_CONFIG, ...overrides };
+}
+
+function noopLogger() {
+	const log = {
+		debug: vi.fn(),
+		info: vi.fn(),
+		warn: vi.fn(),
+		error: vi.fn(),
+		child: () => log,
+	};
+	return log;
+}
+
+describe("planRewardsMakerQuotes — pure planner invariants", () => {
+	it("places symmetric post-only BUY bids strictly inside rewardsMaxSpread and yesBid + noBid <= 1 - tick", () => {
+		const input = baseInput();
+		const config = baseConfig({
+			quoteOffsetFraction: 0.35,
+			maxQuoteOffsetCents: 1.5,
+			sizeShares: 25,
+			marketCapUsd: 50,
+		});
+		const plan = planRewardsMakerQuotes({ input, config });
+		expect(plan.status).toBe("ready");
+		expect(plan.reason).toBe("quote_active");
+		expect(plan.orders).toHaveLength(2);
+		const yes = plan.orders.find((o) => o.outcome === "YES");
+		const no = plan.orders.find((o) => o.outcome === "NO");
+		expect(yes).toBeDefined();
+		expect(no).toBeDefined();
+		expect(yes?.limitPrice).toBeLessThan(input.yesBook?.bestAsk ?? 0);
+		expect(no?.limitPrice).toBeLessThan(input.noBook?.bestAsk ?? 0);
+		expect(0.5 - (yes?.limitPrice ?? 0)).toBeLessThan(
+			input.rewardsMaxSpreadCents / 100,
+		);
+		expect(0.5 - (no?.limitPrice ?? 0)).toBeLessThan(
+			input.rewardsMaxSpreadCents / 100,
+		);
+		expect((yes?.limitPrice ?? 0) + (no?.limitPrice ?? 0)).toBeLessThanOrEqual(
+			1 - input.tickSize + 1e-9,
+		);
+		expect(yes?.limitPrice).toBe(0.48);
+		expect(no?.limitPrice).toBe(0.48);
+	});
+
+	it("steps down the tighter-distance leg on yesBid + noBid > 1 - tick tie-break", () => {
+		// Force asymmetric rounding around yesMid=0.505, noMid=0.495 with tight spread
+		const input = baseInput({
+			yesBook: { bestBid: 0.5, bestAsk: 0.51 },
+			noBook: { bestBid: 0.49, bestAsk: 0.5 },
+			rewardsMaxSpreadCents: 3.0,
+		});
+		const plan = planRewardsMakerQuotes({
+			input,
+			config: baseConfig({
+				quoteOffsetFraction: 0.05,
+				maxQuoteOffsetCents: 0.2,
+				marketCapUsd: 50,
+				sizeShares: 20,
+			}),
+		});
+		expect(plan.status).toBe("ready");
+		const yes = plan.orders.find((o) => o.outcome === "YES");
+		const no = plan.orders.find((o) => o.outcome === "NO");
+		expect(yes).toBeDefined();
+		expect(no).toBeDefined();
+		// Before tie-break: yesBid = floor(0.50) = 0.50 (dist 0.005), noBid = floor(0.49) = 0.49 (dist 0.005)
+		// Sum = 0.99 === 1 - 0.01 (already strictly <= 1 - tick)
+		expect((yes?.limitPrice ?? 0) + (no?.limitPrice ?? 0)).toBeLessThanOrEqual(
+			1 - input.tickSize + 1e-9,
+		);
+		// Test tighter-distance step-down with tick 0.05: yesMid=0.52, noMid=0.48
+		const wideTickInput = baseInput({
+			tickSize: 0.05,
+			yesBook: { bestBid: 0.5, bestAsk: 0.55 },
+			noBook: { bestBid: 0.45, bestAsk: 0.5 },
+			rewardsMaxSpreadCents: 10,
+		});
+		const wideTickPlan = planRewardsMakerQuotes({
+			input: wideTickInput,
+			config: baseConfig({
+				quoteOffsetFraction: 0.1,
+				maxQuoteOffsetCents: 1.0,
+				sizeShares: 10,
+				marketCapUsd: 50,
+			}),
+		});
+		expect(wideTickPlan.status).toBe("ready");
+		const wy = wideTickPlan.orders.find((o) => o.outcome === "YES");
+		const wn = wideTickPlan.orders.find((o) => o.outcome === "NO");
+		expect((wy?.limitPrice ?? 0) + (wn?.limitPrice ?? 0)).toBeLessThanOrEqual(
+			1 - wideTickInput.tickSize + 1e-9,
+		);
+		// Both legs stay equidistant instead of pushing the wider leg further out
+		const yesDist = 0.525 - (wy?.limitPrice ?? 0);
+		const noDist = 0.475 - (wn?.limitPrice ?? 0);
+		expect(Math.abs(yesDist - noDist)).toBeLessThanOrEqual(0.05 + 1e-9);
+	});
+
+	it("fails closed and cancels all open orders on empty/crossed book, stale facts, boost band exit, near expiry, or not accepting", () => {
+		const openOrders = [
+			{
+				orderId: "ord-2",
+				tokenId: "no-token",
+				side: "BUY" as const,
+				price: 0.48,
+				shares: 25,
+				placedAtMs: NOW - 10_000,
+			},
+			{
+				orderId: "ord-1",
+				tokenId: "yes-token",
+				side: "BUY" as const,
+				price: 0.48,
+				shares: 25,
+				placedAtMs: NOW - 10_000,
+			},
+		];
+		const cases: Array<[Partial<RewardsMakerInput>, string, string]> = [
+			[{ yesBook: null }, "blocked", "invalid_input"],
+			[
+				{ yesBook: { bestBid: 0.52, bestAsk: 0.48 } },
+				"blocked",
+				"invalid_input",
+			],
+			[{ bookObservedAtMs: NOW - 60_000 }, "blocked", "stale_facts"],
+			[{ acceptingOrders: false }, "skipped", "not_accepting_orders"],
+			[
+				{
+					yesBook: { bestBid: 0.04, bestAsk: 0.06 },
+					noBook: { bestBid: 0.94, bestAsk: 0.96 },
+				},
+				"skipped",
+				"mid_out_of_boost_band",
+			],
+			[{ endDateMs: NOW + 30 * 60_000 }, "skipped", "near_expiry"],
+		];
+		for (const [override, expectedStatus, expectedReason] of cases) {
+			const plan = planRewardsMakerQuotes({
+				input: baseInput({ openOrders, ...override }),
+				config: baseConfig(),
+			});
+			expect(plan.status).toBe(expectedStatus);
+			expect(plan.reason).toBe(expectedReason);
+			expect(plan.orders).toHaveLength(0);
+			expect(plan.cancellations.map((c) => c.orderId)).toEqual([
+				"ord-1",
+				"ord-2",
+			]);
+		}
+	});
+
+	it("quotes only the light leg when net inventory hits maxInventorySkewShares", () => {
+		const plan = planRewardsMakerQuotes({
+			input: baseInput({
+				holdings: [{ tokenId: "yes-token", shares: 30, costUsdc: 15 }],
+			}),
+			config: baseConfig({ maxInventorySkewShares: 25, marketCapUsd: 50 }),
+		});
+		expect(plan.status).toBe("ready");
+		expect(plan.reason).toBe("inventory_skew_single_side");
+		expect(plan.orders.map((o) => o.outcome)).toEqual(["NO"]);
+	});
+
+	it("respects minOrderUsdc, rewardsMinSizeShares, marketCapUsd, and requoteTicks hold", () => {
+		const minNotionalPlan = planRewardsMakerQuotes({
+			input: baseInput({
+				yesBook: { bestBid: 0.14, bestAsk: 0.16 },
+				noBook: { bestBid: 0.84, bestAsk: 0.86 },
+				minOrderUsdc: 2,
+				rewardsMinSizeShares: 5,
+			}),
+			config: baseConfig({ sizeShares: 10, marketCapUsd: 50 }),
+		});
+		expect(minNotionalPlan.status).toBe("ready");
+		// YES at ~0.14 needs ceil(2 / 0.14) = 15 shares -> both legs size up to >= 15
+		expect(minNotionalPlan.orders[0]?.shares).toBeGreaterThanOrEqual(15);
+
+		const capPlan = planRewardsMakerQuotes({
+			input: baseInput({
+				holdings: [{ tokenId: "yes-token", shares: 20, costUsdc: 45 }],
+			}),
+			config: baseConfig({ sizeShares: 25, marketCapUsd: 50 }),
+		});
+		expect(capPlan.status).toBe("skipped");
+		expect(capPlan.reason).toBe("market_cap_reached");
+
+		// Existing orders matching desired price/shares hold without churn
+		const first = planRewardsMakerQuotes({
+			input: baseInput(),
+			config: baseConfig({ requoteTicks: 1 }),
+		});
+		const hold = planRewardsMakerQuotes({
+			input: baseInput({
+				openOrders: first.orders.map((o, i) => ({
+					orderId: `ord-${i}`,
+					tokenId: o.tokenId,
+					side: "BUY" as const,
+					price: o.limitPrice,
+					shares: o.shares,
+					placedAtMs: NOW - 5_000,
+				})),
+			}),
+			config: baseConfig({ requoteTicks: 1 }),
+		});
+		expect(hold.status).toBe("skipped");
+		expect(hold.reason).toBe("quote_hold");
+		expect(hold.orders).toHaveLength(0);
+		expect(hold.cancellations).toHaveLength(0);
+	});
+
+	it("is strictly deterministic and round-trips split/join input facts", () => {
+		const input = baseInput({
+			openOrders: [
+				{
+					orderId: "ord-1",
+					tokenId: "yes-token",
+					side: "BUY",
+					price: 0.47,
+					shares: 25,
+					placedAtMs: NOW - 15_000,
+				},
+			],
+		});
+		const config = baseConfig();
+		expect(planRewardsMakerQuotes({ input, config })).toEqual(
+			planRewardsMakerQuotes({ input, config }),
+		);
+		const { facts, runFacts } = splitRewardsMakerInput(input);
+		expect(joinRewardsMakerInput(facts, runFacts)).toEqual(input);
+	});
+});
+
+describe("poly.rewards-maker contract lineage and control schemas", () => {
+	it("evaluates through the registry with valid lineage and exhaustive reason classes", () => {
+		const def = ALGORITHM_DEFINITIONS[REWARDS_MAKER_ALGORITHM_ID];
+		expect(def.algorithmId).toBe("poly.rewards-maker");
+		expect(def.reasonClasses).toEqual(REWARDS_MAKER_REASON_CLASSES);
+
+		const res1 = evaluateAlgorithm({
+			definition: def,
+			input: baseInput({ nowMs: NOW }),
+			config: baseConfig(),
+			implementationRevision: REVISION,
+			assignmentId: "rewards-maker:candidate-a",
+			correlationId: "corr-1",
+		});
+		const res2 = evaluateAlgorithm({
+			definition: def,
+			input: baseInput({
+				nowMs: NOW + 1_000,
+				bookObservedAtMs: NOW,
+				metadataObservedAtMs: NOW,
+				accountObservedAtMs: NOW,
+			}),
+			config: baseConfig(),
+			implementationRevision: REVISION,
+			assignmentId: "rewards-maker:candidate-a",
+			correlationId: "corr-2",
+		});
+		expect(res1.decision.status).toBe("ready");
+		expect(res1.lineage.algorithm_id).toBe("poly.rewards-maker");
+		expect(res1.lineage.input_snapshot_id).toBe(res2.lineage.input_snapshot_id);
+	});
+
+	it("validates dual-ID apply inputs and defaults RewardsMakerControlPolicySchema", () => {
+		const parsedPolicy = RewardsMakerControlPolicySchema.safeParse({
+			market: {
+				kind: "rewards_ranked_universe",
+				version: "rewards-ranker/v1",
+				scoringSlotCapUsd: 50,
+			},
+			maxMarkets: 2,
+			config: {},
+			risk: {
+				nightLossStopUsd: 50,
+				lossBudgetUsd: 100,
+				maxOpenCostUsd: 120,
+			},
+		});
+		expect(parsedPolicy.success).toBe(true);
+		if (!parsedPolicy.success) return;
+		expect(parsedPolicy.data.config.marketCapUsd).toBe(50);
+
+		expect(
+			PolyAccountAlgorithmsApplyInputSchema.safeParse({
+				billing_account_id: "acct-1",
+				algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+				action: "configure",
+				expected_revision: 0,
+				idempotency_key: "cfg-1",
+				config: parsedPolicy.data,
+			}).success,
+		).toBe(true);
+		expect(
+			PolyAccountAlgorithmsApplyInputSchema.safeParse({
+				billing_account_id: "acct-1",
+				algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+				action: "enable",
+				expected_revision: 1,
+				idempotency_key: "en-1",
+			}).success,
+		).toBe(true);
+		expect(
+			PolyAccountAlgorithmsApplyInputSchema.safeParse({
+				billing_account_id: "acct-1",
+				algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+				action: "disable",
+				expected_revision: 2,
+				idempotency_key: "dis-1",
+			}).success,
+		).toBe(true);
+	});
+});
+
+describe("cross-family isolation — quote session and lane guard", () => {
+	it("threads algorithmId: poly.rewards-maker into ledger methods in startQuoteSession", async () => {
+		const findOpenForMakerMarket = vi.fn(async () => []);
+		const findPendingFillMarkers = vi.fn(async () => []);
+		const isMakerOrderSettled = vi.fn(async () => true);
+		const recordMakerCancelAck = vi.fn(async () => {});
+		const ledger = {
+			forTenant: () => ({
+				marketExposure: async () => [],
+				insertPending: async () => {},
+				recordDecision: async () => {},
+			}),
+			findOpenForMakerMarket,
+			findPendingFillMarkers,
+			isMakerOrderSettled,
+			insertQuotePending: async () => {},
+			markOrderId: async () => {},
+			markError: async () => {},
+			markCanceled: async () => {},
+			updateStatus: async () => {},
+			recordMakerCancelAck,
+		} as unknown as OrderLedger;
+		const decisionWriter = createDecisionBatchWriter({
+			flush: async () => {},
+			logger: noopLogger(),
+		});
+		const session = startQuoteSession({
+			algorithmId: REWARDS_MAKER_ALGORITHM_ID,
+			sessionId: "sess-1",
+			tenant: { billing_account_id: "acct-1", created_by_user_id: "user-1" },
+			targetId: "rewards-maker:0xabc",
+			marketId: "prediction-market:polymarket:0xabc",
+			conditionId: "0xabc",
+			tokenIds: ["yes-token", "no-token"],
+			ledger,
+			decisionWriter,
+			venue: {
+				placeOrder: async () => ({
+					order_id: "ord-1",
+					client_order_id: "coid-1",
+					status: "open",
+					filled_size_usdc: 0,
+					submitted_at: new Date(NOW).toISOString(),
+				}),
+				cancelOrder: async () => ({ status: "canceled" }),
+				getOrder: async () => ({ status: "not_found" }),
+			},
+			executionMode: "paper",
+			decide: async () => ({
+				status: "skipped",
+				reason: "quote_hold",
+				quoting: true,
+				signature: "sig-1",
+				correlation_id: "corr-1",
+				orders: [],
+				cancellations: [],
+				record: {},
+				carry: () => {
+					throw new Error("not_called");
+				},
+			}),
+			now: () => NOW,
+			logger: noopLogger(),
+		});
+		session.wake({ reason: "book_change", observedAtMs: NOW });
+		await session.idle();
+		await session.stop();
+		await decisionWriter.stop();
+
+		expect(findOpenForMakerMarket).toHaveBeenCalledWith(
+			expect.objectContaining({ algorithm_id: REWARDS_MAKER_ALGORITHM_ID }),
+		);
+		expect(findPendingFillMarkers).toHaveBeenCalledWith(
+			expect.objectContaining({ algorithm_id: REWARDS_MAKER_ALGORITHM_ID }),
+		);
+	});
+
+	it("obeys AssignmentRiskGuard halt, caps slot budget, and emits valid PolyAlgorithmSlate", async () => {
+		const candidate: RewardsMakerSlotCandidate = {
+			conditionId: "0xweather1",
+			rank: 1,
+			eventSlug: "highest-temp-nyc",
+			marketSlug: "46-47f",
+			question: "Will NYC high be 46-47F?",
+			category: "weather",
+			outcomes: ["Yes", "No"],
+			tokenIds: ["tok-yes", "tok-no"],
+			endDateIso: new Date(NOW + 10 * 3_600_000).toISOString(),
+			liquidityUsd: 5000,
+			metrics: {
+				dailyRateUsd: 25,
+				maxSpreadCents: 4.5,
+				minSizeShares: 10,
+				netExpectedDailyUsd: 8.5,
+				spreadCents: 2,
+				hoursToExpiry: 10,
+			},
+		};
+		const stopSlot = vi.fn(async () => {});
+		const startSlot = vi.fn(async () => ({
+			updateCandidate: vi.fn(),
+			stop: stopSlot,
+		}));
+		const slates: unknown[] = [];
+		let shouldHalt = false;
+		const guard: AssignmentRiskGuard = {
+			limits: {
+				nightLossStopUsd: 50,
+				lossBudgetUsd: 100,
+				maxOpenCostUsd: 120,
+				startMs: NOW - 1_000,
+			},
+			pollEveryMs: 60_000,
+			refuseBeforeRead: () => null,
+			read: async () => ({
+				nightStartMs: NOW - 1_000,
+				nightLossUsd: 0,
+				totalLossUsd: 0,
+				openCostUsd: 40,
+				unmarkedShares: 0,
+			}),
+			readFailed: () => ({ kind: "refuse" }),
+			readingArrived: (_reading) =>
+				shouldHalt
+					? {
+							kind: "halt",
+							reason: "night_loss_stop",
+							reading: null,
+							stopReason: "night_loss_stop",
+						}
+					: { kind: "admit", stopReason: null },
+			recordHalt: () => true,
+			invalidate: () => {},
+			resetFailures: () => {},
+			haltReason: () => (shouldHalt ? "night_loss_stop" : null),
+			limitLogFields: () => ({
+				night_loss_stop_usd: 50,
+				loss_budget_usd: 100,
+				max_open_cost_usd: 120,
+			}),
+			slotCapUsd: (_cfg, _slots) => 35,
+		};
+
+		const lane = startRewardsMakerLane({
+			billingAccountId: "acct-1",
+			assignmentId: "rewards-maker:candidate-a",
+			policy: RewardsMakerControlPolicySchema.parse({
+				market: { kind: "rewards_ranked_universe", scoringSlotCapUsd: 50 },
+				maxMarkets: 2,
+				config: {},
+				risk: { nightLossStopUsd: 50, lossBudgetUsd: 100, maxOpenCostUsd: 120 },
+			}),
+			guard,
+			getCandidates: async () => ({
+				selectorVersion: "rewards-ranker/v1",
+				candidates: [candidate],
+			}),
+			startSlot,
+			onSlate: (s) => slates.push(s),
+			logger: noopLogger(),
+			pollMs: 600_000,
+			now: () => NOW,
+		});
+		await lane.pollNow();
+		expect(startSlot).toHaveBeenCalledWith({
+			candidate,
+			effectiveMarketCapUsd: 35,
+		});
+		expect(PolyAlgorithmSlateSchema.safeParse(slates.at(-1)).success).toBe(
+			true,
+		);
+
+		shouldHalt = true;
+		await lane.pollNow();
+		expect(stopSlot).toHaveBeenCalledTimes(1);
+		expect(lane.activeConditionIds()).toEqual([]);
+		await lane.stop();
+	});
+});
+
+describe("rewards-maker control runtime recovery and slate persistence (PR #887 review)", () => {
+	function makeLedgerRow(overrides: Partial<LedgerRow> = {}): LedgerRow {
+		return {
+			target_id:
+				"rewards-maker:0x0000000000000000000000000000000000000000000000000000000000000001",
+			fill_id: "f-1",
+			observed_at: new Date(NOW),
+			client_order_id: "coid-1",
+			order_id: "ord-1",
+			status: "open",
+			position_lifecycle: null,
+			attributes: {
+				condition_id:
+					"0x0000000000000000000000000000000000000000000000000000000000000001",
+			},
+			synced_at: null,
+			created_at: new Date(NOW - 60_000),
+			updated_at: new Date(NOW - 60_000),
+			billing_account_id: "acct-1",
+			mode: "live",
+			...overrides,
+		};
+	}
+
+	async function flushTick() {
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+
+	it("skips re-cancel when maker_cancel_ack is recorded and writes final_order_observation on live cancel", async () => {
+		const observations: string[] = [];
+		const db = {
+			execute: vi.fn(async (query: unknown) => {
+				const text = JSON.stringify(query);
+				if (text.includes("STOPPED")) observations.push("STOPPED");
+				if (text.includes("STOPPING")) observations.push("STOPPING");
+				if (text.includes("UNCONFIRMED")) observations.push("UNCONFIRMED");
+				return [];
+			}),
+		} as unknown as Database;
+		const readDb = {
+			$client: async () => [
+				{
+					billing_account_id: "acct-1",
+					environment: "production",
+					algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+					desired_enabled: 0,
+					revision: 2,
+					enabled_revision: null,
+					config: {},
+					risk_start: new Date(NOW - 10_000),
+					updated_at: new Date(NOW),
+				},
+			],
+		} as unknown as Database;
+		const cancelOrderWithOutcome = vi.fn(async () => ({
+			status: "canceled" as const,
+		}));
+		const updateStatus = vi.fn(async () => {});
+		const row = makeLedgerRow({
+			attributes: {
+				condition_id:
+					"0x0000000000000000000000000000000000000000000000000000000000000001",
+				maker_cancel_ack: {
+					source: "venue_cancel_ack",
+					billing_account_id: "acct-1",
+					mode: "live",
+					order_id: "ord-1",
+					observed_at: new Date(NOW - 5_000).toISOString(),
+				},
+			},
+		});
+		const ledger = {
+			listMakerRecoveryPage: vi.fn(async ({ mode }) =>
+				mode === "live" ? [row] : [],
+			),
+			updateStatus,
+			recordMakerCancelAck: vi.fn(async () => {}),
+			recordMakerRecovery: vi.fn(async () => {}),
+		} as unknown as OrderLedger;
+		const handle = startRewardsMakerControlRuntime({
+			db,
+			readDb,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger,
+			resolveVenue: async () => "live",
+			executor: async () => ({
+				cancelOrderWithOutcome,
+				getOrder: async () => ({
+					found: {
+						order_id: "ord-1",
+						client_order_id: "coid-1",
+						status: "canceled" as const,
+						filled_size_usdc: 0,
+						submitted_at: new Date(NOW - 60_000).toISOString(),
+						attributes: { sizeMatched: "0" },
+					},
+				}),
+			}),
+			bootLane: async () => undefined,
+			emit: vi.fn(),
+			intervalMs: 600_000,
+			now: () => NOW,
+		});
+		await flushTick();
+		await handle.stop();
+
+		expect(cancelOrderWithOutcome).not.toHaveBeenCalled();
+		expect(updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				order_id: "ord-1",
+				status: "canceled",
+				hot: true,
+				final_order_observation: expect.objectContaining({
+					source: "venue_get_order",
+					status: "canceled",
+					fill_evidence: "explicit_zero_size_matched",
+				}),
+			}),
+		);
+		expect(observations).toContain("STOPPED");
+	});
+
+	it("never blindly cancels not_found orders and settles from verified trade history", async () => {
+		const observations: string[] = [];
+		const db = {
+			execute: vi.fn(async (query: unknown) => {
+				const text = JSON.stringify(query);
+				if (text.includes("STOPPED")) observations.push("STOPPED");
+				if (text.includes("STOPPING")) observations.push("STOPPING");
+				return [];
+			}),
+		} as unknown as Database;
+		const readDb = {
+			$client: async () => [
+				{
+					billing_account_id: "acct-1",
+					environment: "production",
+					algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+					desired_enabled: 0,
+					revision: 2,
+					enabled_revision: null,
+					config: {},
+					risk_start: new Date(NOW - 10_000),
+					updated_at: new Date(NOW),
+				},
+			],
+		} as unknown as Database;
+		const updateStatus = vi.fn(async () => {});
+		const markCanceled = vi.fn(async () => {});
+		const recordMakerRecovery = vi.fn(async () => {});
+		const row = makeLedgerRow();
+		const ledger = {
+			listMakerRecoveryPage: vi.fn(async ({ mode }) =>
+				mode === "live" ? [row] : [],
+			),
+			updateStatus,
+			markCanceled,
+			recordMakerCancelAck: vi.fn(async () => {}),
+			recordMakerRecovery,
+		} as unknown as OrderLedger;
+		const handle = startRewardsMakerControlRuntime({
+			db,
+			readDb,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger,
+			resolveVenue: async () => "live",
+			readOpenOrders: async () => [],
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({
+					status: "not_found" as const,
+				}),
+				getOrder: async () => ({ status: "not_found" as const }),
+				getOrderFillsFromTrades: async () => ({
+					orderId: "ord-1",
+					filledShares: 10,
+					filledUsdc: 4.8,
+					fillPrice: 0.48,
+					executionRole: "maker" as const,
+				}),
+			}),
+			bootLane: async () => undefined,
+			emit: vi.fn(),
+			intervalMs: 600_000,
+			now: () => NOW,
+		});
+		await flushTick();
+		await handle.stop();
+
+		expect(markCanceled).not.toHaveBeenCalled();
+		expect(updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				order_id: "ord-1",
+				status: "filled",
+				total_shares: 10,
+				filled_size_usdc: 4.8,
+				realized_fill_source: "clob_associated_trades",
+				venue_fill_role: "maker",
+				hot: true,
+			}),
+		);
+		expect(observations).toContain("STOPPED");
+	});
+
+	it("flushes initial slate after observation insert when early UPDATE returns 0 rows", async () => {
+		let observationExists = false;
+		let slateWrites = 0;
+		const db = {
+			execute: vi.fn(async (query: unknown) => {
+				const text = JSON.stringify(query);
+				if (text.includes("insert into poly_algorithm_observations")) {
+					observationExists = true;
+					return [];
+				}
+				if (text.includes("with target as")) {
+					if (!observationExists)
+						return [{ row_exists: false, updated: false }];
+					slateWrites += 1;
+					return [{ row_exists: true, updated: true }];
+				}
+				return [];
+			}),
+		} as unknown as Database;
+		const readDb = {
+			$client: async () => [
+				{
+					billing_account_id: "acct-1",
+					environment: "production",
+					algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+					desired_enabled: 1,
+					revision: 1,
+					enabled_revision: 1,
+					config: {},
+					risk_start: new Date(NOW - 10_000),
+					updated_at: new Date(NOW),
+				},
+			],
+		} as unknown as Database;
+		const slate = PolyAlgorithmSlateSchema.parse({
+			changedAt: new Date(NOW).toISOString(),
+			counts: { candidates: 1, eligible: 1, prepared: 0, active: 1 },
+			items: [],
+		});
+		const handle = startRewardsMakerControlRuntime({
+			db,
+			readDb,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger: {} as OrderLedger,
+			resolveVenue: async () => "live",
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({ status: "canceled" }),
+				getOrder: async () => ({ status: "not_found" }),
+			}),
+			bootLane: async (_control, helpers) => {
+				// Simulate pollNow firing before writeObservation inserts the row
+				helpers.reportSlate(slate);
+				await Promise.resolve();
+				return { stop: async () => {} };
+			},
+			emit: vi.fn(),
+			intervalMs: 600_000,
+			now: () => NOW,
+		});
+		await vi.waitFor(() => {
+			expect(slateWrites).toBe(1);
+		});
+		await handle.stop();
+
+		expect(slateWrites).toBe(1);
+	});
+
+	it("never writes clob_order_trades_zero for partial/matched canceled receipts or transient getOrder errors", async () => {
+		const observations: string[] = [];
+		const db = {
+			execute: vi.fn(async (query: unknown) => {
+				const text = JSON.stringify(query);
+				if (text.includes("STOPPED")) observations.push("STOPPED");
+				if (text.includes("STOPPING")) observations.push("STOPPING");
+				if (text.includes("UNCONFIRMED")) observations.push("UNCONFIRMED");
+				return [];
+			}),
+		} as unknown as Database;
+		const readDb = {
+			$client: async () => [
+				{
+					billing_account_id: "acct-1",
+					environment: "production",
+					algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+					desired_enabled: 0,
+					revision: 2,
+					enabled_revision: null,
+					config: {},
+					risk_start: new Date(NOW - 10_000),
+					updated_at: new Date(NOW),
+				},
+			],
+		} as unknown as Database;
+		const updateStatus = vi.fn(async () => {});
+		const getOrderFillsFromTrades = vi.fn(async () => ({
+			orderId: "ord-1",
+			filledShares: 0,
+			filledUsdc: 0,
+			fillPrice: null,
+		}));
+		const row = makeLedgerRow({
+			attributes: {
+				condition_id:
+					"0x0000000000000000000000000000000000000000000000000000000000000001",
+				maker_cancel_ack: {
+					source: "venue_cancel_ack",
+					billing_account_id: "acct-1",
+					mode: "live",
+					order_id: "ord-1",
+					observed_at: new Date(NOW - 5_000).toISOString(),
+				},
+			},
+		});
+		const ledger = {
+			listMakerRecoveryPage: vi.fn(async ({ mode }) =>
+				mode === "live" ? [row] : [],
+			),
+			updateStatus,
+			recordMakerCancelAck: vi.fn(async () => {}),
+			recordMakerRecovery: vi.fn(async () => {}),
+		} as unknown as OrderLedger;
+		const handle1 = startRewardsMakerControlRuntime({
+			db,
+			readDb,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger,
+			resolveVenue: async () => "live",
+			readOpenOrders: async () => [],
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({ status: "canceled" as const }),
+				getOrder: async () => ({
+					found: {
+						order_id: "ord-1",
+						client_order_id: "coid-1",
+						status: "canceled" as const,
+						filled_size_usdc: 4.8,
+						submitted_at: new Date(NOW - 60_000).toISOString(),
+						attributes: { sizeMatched: "10" },
+					},
+				}),
+				getOrderFillsFromTrades,
+			}),
+			bootLane: async () => undefined,
+			emit: vi.fn(),
+			intervalMs: 600_000,
+			now: () => NOW,
+		});
+		await flushTick();
+		await handle1.stop();
+
+		expect(updateStatus).not.toHaveBeenCalled();
+		expect(observations).toContain("STOPPING");
+		expect(observations).not.toContain("STOPPED");
+
+		getOrderFillsFromTrades.mockClear();
+		const handle2 = startRewardsMakerControlRuntime({
+			db,
+			readDb,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger,
+			resolveVenue: async () => "live",
+			readOpenOrders: async () => [],
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({ status: "canceled" as const }),
+				getOrder: async () => {
+					throw new Error("http_status=503");
+				},
+				getOrderFillsFromTrades,
+			}),
+			bootLane: async () => undefined,
+			emit: vi.fn(),
+			intervalMs: 600_000,
+			now: () => NOW,
+		});
+		await flushTick();
+		await handle2.stop();
+
+		expect(getOrderFillsFromTrades).not.toHaveBeenCalled();
+		expect(updateStatus).not.toHaveBeenCalled();
+	});
+
+	it("caches slate digest when observation row already holds matching digest", async () => {
+		let executeCalls = 0;
+		const db = {
+			execute: vi.fn(async (query: unknown) => {
+				const text = JSON.stringify(query);
+				if (text.includes("with target as")) {
+					executeCalls += 1;
+					return [{ row_exists: true, updated: false }];
+				}
+				return [];
+			}),
+		} as unknown as Database;
+		const readDb = {
+			$client: async () => [
+				{
+					billing_account_id: "acct-1",
+					environment: "production",
+					algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+					desired_enabled: 1,
+					revision: 1,
+					enabled_revision: 1,
+					config: {},
+					risk_start: new Date(NOW - 10_000),
+					updated_at: new Date(NOW),
+				},
+			],
+		} as unknown as Database;
+		const slate = PolyAlgorithmSlateSchema.parse({
+			changedAt: new Date(NOW).toISOString(),
+			counts: { candidates: 1, eligible: 1, prepared: 0, active: 1 },
+			items: [],
+		});
+		let report: ((s: typeof slate) => void) | undefined;
+		const handle = startRewardsMakerControlRuntime({
+			db,
+			readDb,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger: {} as OrderLedger,
+			resolveVenue: async () => "live",
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({ status: "canceled" }),
+				getOrder: async () => ({ status: "not_found" }),
+			}),
+			bootLane: async (_control, helpers) => {
+				report = helpers.reportSlate;
+				helpers.reportSlate(slate);
+				return { stop: async () => {} };
+			},
+			emit: vi.fn(),
+			intervalMs: 600_000,
+			now: () => NOW,
+		});
+		await vi.waitFor(() => {
+			expect(executeCalls).toBe(1);
+		});
+		report?.(slate);
+		await flushTick();
+		await handle.stop();
+
+		expect(executeCalls).toBe(1);
+	});
+});

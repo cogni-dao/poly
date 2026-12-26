@@ -329,6 +329,8 @@ export type RetainedOrders = Map<
 >;
 
 export interface QuoteSessionDeps {
+	/** Optional algorithm id threaded into parameterized maker ledger reads/writes (task.1791071339). */
+	readonly algorithmId?: string;
 	readonly sessionId: string;
 	readonly tenant: TenantContext;
 	/** Ledger identity of this session's rows (`target_id` column). */
@@ -781,6 +783,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					return findOpenForMakerMarket({
 						billing_account_id: deps.tenant.billing_account_id,
 						created_by_user_id: deps.tenant.created_by_user_id,
+						...(deps.algorithmId ? { algorithm_id: deps.algorithmId } : {}),
 						...args,
 					});
 				}
@@ -823,7 +826,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					recordMakerCancelAck: (opts) => {
 						const write = deps.ledger.recordMakerCancelAck;
 						if (!write) return Promise.resolve();
-						return ledgerOp("record_maker_cancel_ack", () => write(opts));
+						return ledgerOp("record_maker_cancel_ack", () =>
+							write({
+								...opts,
+								...(deps.algorithmId ? { algorithmId: deps.algorithmId } : {}),
+							}),
+						);
 					},
 				}
 			: {}),
@@ -1713,6 +1721,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					market_id: deps.marketId,
 					mode: deps.executionMode as LedgerMode,
 					order_id: entry.target.orderId,
+					...(deps.algorithmId ? { algorithm_id: deps.algorithmId } : {}),
 				}),
 			);
 			if (!settled) return false;
@@ -2401,6 +2410,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				target_id: deps.targetId,
 				market_id: deps.marketId,
 				mode: deps.executionMode as LedgerMode,
+				...(deps.algorithmId ? { algorithm_id: deps.algorithmId } : {}),
 			}),
 		);
 		for (const m of markers) {
@@ -2604,6 +2614,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						market_id: deps.marketId,
 						mode: deps.executionMode,
 						order_id,
+						...(deps.algorithmId ? { algorithm_id: deps.algorithmId } : {}),
 					}))
 				)
 					throw new Error("retained_order_unresolved");

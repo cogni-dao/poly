@@ -33,3 +33,15 @@ export function marketMakerTargetId(conditionId: string): string {
 export function lateSettleTargetId(levelKey: string): string {
 	return uuidv5(`poly.late-settle:level:${levelKey}`, POLY_TARGET_WALLET_NAMESPACE);
 }
+
+/**
+ * Ledger `target_id` of the Liquidity Rewards maker family (task.1791071339).
+ * Disjoint from `marketMakerTargetId` so both families can track or recover
+ * orders in the same market without colliding under `one_open_per_market_token`.
+ */
+export function rewardsMakerTargetId(conditionId: string): string {
+	return uuidv5(
+		`poly.rewards-maker:${conditionId.toLowerCase()}`,
+		POLY_TARGET_WALLET_NAMESPACE,
+	);
+}

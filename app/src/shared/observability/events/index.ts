@@ -376,6 +376,9 @@ export const EVENT_NAMES = {
 	// MM-A Liquidity Rewards Scanner (liquidity-rewards-roadmap R1a, task.1791071197).
 	POLY_REWARDS_SCAN: "poly.rewards.scan",
 	POLY_REWARDS_CANDIDATES_COMPLETE: "poly.rewards.candidates.complete",
+	// MM-A Liquidity Rewards post-only maker runtime (task.1791071339).
+	POLY_REWARDS_MAKER_CONTROL: "poly.rewards_maker.control",
+	POLY_REWARDS_MAKER_SLATE: "poly.rewards_maker.slate",
 	// Multi-venue Kalshi read-only stream and public SSE endpoint (task.1791071344): zero secrets/PEMs/raw IPs.
 	POLY_KALSHI_STREAM_STATE: "poly.kalshi.stream.state",
 	POLY_VOLATILITY_STREAM_CONNECT: "poly.volatility.stream.connect",

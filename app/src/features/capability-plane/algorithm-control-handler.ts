@@ -8,11 +8,16 @@ import {
 	PolyAlgorithmSlateSchema,
 	type polyAccountReadAlgorithmsOperation,
 	type polyAccountWriteAlgorithmsOperation,
+	REWARDS_MAKER_ALGORITHM_ID,
+	RewardsMakerControlPolicySchema,
 } from "@cogni/poly-node-contracts";
 import { sql } from "drizzle-orm";
 import type { z } from "zod";
 import { hashCanonical } from "@/features/algorithms";
-import { resolveMarketRankerVersion } from "@/features/algorithms/selectors";
+import {
+	resolveMarketRankerVersion,
+	resolveRewardsRankerVersion,
+} from "@/features/algorithms/selectors";
 import { enrolledPaperGrantMatches } from "@/features/paper-accounts/server/experiment-grant";
 import type { AccountReadHandler } from "./execute-account-read";
 import type { AccountWriteHandler } from "./execute-account-write";
@@ -43,6 +48,12 @@ export type RawMakerControlRow = {
 	slate?: unknown;
 };
 
+function parseControlPolicyForAlgorithm(algorithmId: string, config: unknown) {
+	return algorithmId === REWARDS_MAKER_ALGORITHM_ID
+		? RewardsMakerControlPolicySchema.safeParse(config)
+		: MarketMakerControlPolicySchema.safeParse(config);
+}
+
 /**
  * The inventory's own control + observation mapping for one maker row. Shared with
  * `poly.account.maker-status.v1`, so both reads state the same facts (task.1791071233).
@@ -51,7 +62,10 @@ export function mapMakerControlRow(
 	row: RawMakerControlRow,
 	now: number,
 ): ReadOutput["algorithms"][number] {
-	const parsedPolicy = MarketMakerControlPolicySchema.safeParse(row.config);
+	const parsedPolicy = parseControlPolicyForAlgorithm(
+		row.algorithm_id,
+		row.config,
+	);
 	const time = row.observed_at
 		? new Date(row.observed_at).getTime()
 		: Number.NaN;
@@ -92,7 +106,10 @@ export function mapMakerControlRow(
 			? PolyAlgorithmSlateSchema.safeParse(row.slate)
 			: null;
 	return {
-		assignmentId: `market-maker:${row.environment}`,
+		assignmentId:
+			row.algorithm_id === REWARDS_MAKER_ALGORITHM_ID
+				? `rewards-maker:${row.environment}`
+				: `market-maker:${row.environment}`,
 		algorithmId: row.algorithm_id,
 		desiredEnabled:
 			row.desired_enabled === 1
@@ -371,7 +388,7 @@ const applyAlgorithmCommand = async (
 	)[0];
 
 	if (input.action === "configure") {
-		// task.1791071176: name only a market-ranker version this build ships.
+		// task.1791071176 / task.1791071339: name only a selector version this build ships.
 		if (
 			input.config.market.kind === "ranked_universe" &&
 			!resolveMarketRankerVersion(input.config.market.version)
@@ -380,6 +397,15 @@ const applyAlgorithmCommand = async (
 				status: "conflict",
 				code: "config_invalid",
 				message: "Unknown market selector version",
+			};
+		if (
+			input.config.market.kind === "rewards_ranked_universe" &&
+			!resolveRewardsRankerVersion(input.config.market.version)
+		)
+			return {
+				status: "conflict",
+				code: "config_invalid",
+				message: "Unknown rewards selector version",
 			};
 		if (input.expected_revision === 0) {
 			if (control)
@@ -429,14 +455,15 @@ const applyAlgorithmCommand = async (
 			};
 		if (
 			enabledNow &&
-			!MarketMakerControlPolicySchema.safeParse(input.config).success
+			!parseControlPolicyForAlgorithm(input.algorithm_id, input.config).success
 		)
 			return {
 				status: "conflict",
 				code: "config_invalid",
 				message: "Configure a valid policy before enabling",
 			};
-		const wasConfigured = MarketMakerControlPolicySchema.safeParse(
+		const wasConfigured = parseControlPolicyForAlgorithm(
+			input.algorithm_id,
 			control.config,
 		).success;
 		const existingRiskStart = new Date(control.risk_start);
@@ -668,7 +695,9 @@ const applyAlgorithmCommand = async (
 			code: "wallet_connection_missing",
 			message: "Connect an active trading wallet before enabling",
 		};
-	if (!MarketMakerControlPolicySchema.safeParse(control.config).success)
+	if (
+		!parseControlPolicyForAlgorithm(input.algorithm_id, control.config).success
+	)
 		return {
 			status: "conflict",
 			code: "config_invalid",

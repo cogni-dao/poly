@@ -106,6 +106,7 @@ import {
 	AlreadyRestingError,
 	type DecisionBatchRow,
 	type InsertPendingInput,
+	isSelfManagedQuoteAlgorithmId,
 	type LedgerCancelReason,
 	type LedgerMode,
 	type LedgerPositionLifecycle,
@@ -573,6 +574,7 @@ type AccountReadWant =
 	| { kind: "exposure"; marketId: string; withLots: boolean }
 	| {
 			kind: "open";
+			algorithmId: string;
 			targetId: string;
 			marketId: string;
 			tokenIds: readonly string[];
@@ -647,10 +649,13 @@ function accountReadStatement(
 			.where(
 				and(
 					eq(f.billingAccountId, billingAccountId),
-					eq(f.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID),
 					or(
 						...openWants.map((w) =>
-							and(eq(f.targetId, w.targetId), eq(f.marketId, w.marketId)),
+							and(
+								eq(f.algorithmId, w.algorithmId),
+								eq(f.targetId, w.targetId),
+								eq(f.marketId, w.marketId),
+							),
 						),
 					),
 					inArray(tokenId, [
@@ -1273,10 +1278,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			) {
 				throw new Error("decision_batch_mixed_tenants");
 			}
-			// FORTENANT_RUNS_UNDER_RLS amendment: the quote family only.
+			// FORTENANT_RUNS_UNDER_RLS amendment: self-managed quote families only.
 			if (
 				row.input_snapshot &&
-				row.input_snapshot.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID
+				!isSelfManagedQuoteAlgorithmId(row.input_snapshot.algorithm_id)
 			) {
 				throw new Error("decision_batch_family_only");
 			}
@@ -1305,7 +1310,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (!row.decision) continue;
 			const decision = row.decision;
 			const lineage = readAlgorithmLineage(decision.lineage ?? decision.intent);
-			if (lineage?.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
+			if (!isSelfManagedQuoteAlgorithmId(lineage?.algorithm_id)) {
 				throw new Error("decision_batch_family_only");
 			}
 			assertSnapshotIdentity(
@@ -2857,9 +2862,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		},
 
 		async insertQuotePending(input: QuotePendingInput): Promise<void> {
-			// FORTENANT_RUNS_UNDER_RLS amendment: this family only.
+			// FORTENANT_RUNS_UNDER_RLS amendment: self-managed quote families only.
 			const lineage = readAlgorithmLineage(input.intent.attributes);
-			if (lineage?.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
+			if (!isSelfManagedQuoteAlgorithmId(lineage?.algorithm_id)) {
 				throw new Error("quote_pending_family_only");
 			}
 			const insertStartedAt = performance.now();
@@ -3015,6 +3020,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			clientOrderId: string;
 			orderId: string;
 			observedAt: string;
+			algorithmId?: string;
 		}): Promise<void> {
 			const ack = {
 				source: "venue_cancel_ack",
@@ -3035,7 +3041,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							eq(polyCopyTradeFills.mode, opts.mode),
 							eq(
 								polyCopyTradeFills.algorithmId,
-								SELF_MANAGED_QUOTE_ALGORITHM_ID,
+								opts.algorithmId ?? SELF_MANAGED_QUOTE_ALGORITHM_ID,
 							),
 							eq(polyCopyTradeFills.clientOrderId, opts.clientOrderId),
 							eq(polyCopyTradeFills.orderId, opts.orderId),
@@ -3058,6 +3064,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			clientOrderId: string;
 			orderId: string;
 			recovery: MakerRecoveryBlock;
+			algorithmId?: string;
 		}): Promise<void> {
 			// Attributes only: `updated_at` stays, because the zero-fill quiet wait reads it.
 			const rows = await onHotPool(async (db, marks) => {
@@ -3072,7 +3079,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							eq(polyCopyTradeFills.mode, opts.mode),
 							eq(
 								polyCopyTradeFills.algorithmId,
-								SELF_MANAGED_QUOTE_ALGORITHM_ID,
+								opts.algorithmId ?? SELF_MANAGED_QUOTE_ALGORITHM_ID,
 							),
 							eq(polyCopyTradeFills.clientOrderId, opts.clientOrderId),
 							eq(polyCopyTradeFills.orderId, opts.orderId),
@@ -3095,6 +3102,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			target_id: string;
 			market_id: string;
 			token_ids: readonly string[];
+			algorithm_id?: string;
 		}): Promise<OpenOrderRow[]> {
 			if (!args.billing_account_id || !args.created_by_user_id) {
 				throw new Error("tenant_context_required");
@@ -3103,11 +3111,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			// bug.5264 — no token, no statement (and never the market-wide read).
 			if (args.token_ids.length === 0) return Promise.resolve([]);
 			const { billing_account_id, target_id, market_id, token_ids } = args;
+			const algorithmId = args.algorithm_id ?? SELF_MANAGED_QUOTE_ALGORITHM_ID;
 			const tokens = new Set(token_ids);
 			return joinAccountRead(
 				billing_account_id,
 				{
 					kind: "open",
+					algorithmId,
 					targetId: target_id,
 					marketId: market_id,
 					tokenIds: token_ids,
@@ -3170,7 +3180,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						.where(
 							and(
 								eq(f.billingAccountId, args.billing_account_id),
-								eq(f.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID),
+								eq(
+									f.algorithmId,
+									args.algorithm_id ?? SELF_MANAGED_QUOTE_ALGORITHM_ID,
+								),
 								eq(f.targetId, args.target_id),
 								eq(f.marketId, args.market_id),
 								eq(f.mode, args.mode),
@@ -3230,7 +3243,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					.where(
 						and(
 							eq(f.billingAccountId, args.billing_account_id),
-							eq(f.algorithmId, SELF_MANAGED_QUOTE_ALGORITHM_ID),
+							eq(
+								f.algorithmId,
+								args.algorithm_id ?? SELF_MANAGED_QUOTE_ALGORITHM_ID,
+							),
 							eq(f.targetId, args.target_id),
 							eq(f.marketId, args.market_id),
 							eq(f.mode, args.mode),
@@ -3295,7 +3311,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (!args.billing_account_id || !args.created_by_user_id) {
 				throw new Error("tenant_context_required");
 			}
-			if (args.algorithm_id !== SELF_MANAGED_QUOTE_ALGORITHM_ID) {
+			if (!isSelfManagedQuoteAlgorithmId(args.algorithm_id)) {
 				throw new Error("maker_exposure_family_only");
 			}
 			const windows = {
@@ -3323,7 +3339,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			after?: string;
 			afterHasOrderId?: boolean;
 			proof?: boolean;
+			algorithmId?: string;
 		}): Promise<LedgerRow[]> {
+			const algorithmId = opts.algorithmId ?? SELF_MANAGED_QUOTE_ALGORITHM_ID;
 			const recoverableRow = sql`((${polyCopyTradeFills.orderId} IS NOT NULL AND (${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'error') OR (${polyCopyTradeFills.status} = 'canceled' AND (${polyCopyTradeFills.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))) OR (${polyCopyTradeFills.orderId} IS NULL AND ${polyCopyTradeFills.status} = 'pending' AND ${polyCopyTradeFills.createdAt} >= now() - interval '5 minutes'))`;
 			const rows = await runMakerRead({ op: "maker_recovery_page" }, (tx) =>
 				tx
@@ -3333,7 +3351,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						and(
 							eq(polyCopyTradeFills.billingAccountId, opts.billingAccountId),
 							eq(polyCopyTradeFills.mode, opts.mode),
-							sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
+							sql`${polyCopyTradeFills.algorithmId} = ${algorithmId}`,
 							recoverableRow,
 							unresolvedOrder,
 							...(opts.after
@@ -3360,9 +3378,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			return rows.map(mapLedgerRow);
 		},
 
-		async listUnresolvedMakerAccounts(): Promise<
-			Array<{ billingAccountId: string; mode: LedgerMode }>
-		> {
+		async listUnresolvedMakerAccounts(opts?: {
+			algorithmId?: string;
+		}): Promise<Array<{ billingAccountId: string; mode: LedgerMode }>> {
+			const algorithmId = opts?.algorithmId ?? SELF_MANAGED_QUOTE_ALGORITHM_ID;
 			const rows = await runMakerRead(
 				{ op: "unresolved_maker_accounts" },
 				(tx) =>
@@ -3374,7 +3393,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						.from(polyCopyTradeFills)
 						.where(
 							and(
-								sql`${polyCopyTradeFills.algorithmId} = ${SELF_MANAGED_QUOTE_ALGORITHM_ID}`,
+								sql`${polyCopyTradeFills.algorithmId} = ${algorithmId}`,
 								inArray(polyCopyTradeFills.status, [
 									"pending",
 									"open",
@@ -4012,9 +4031,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				.where(
 					and(
 						inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
-						// task.1791071063: late-settle bids rest until their market closes;
-						// the late-settle runtime owns their cancel, not the 2-minute TTL.
-						sql`${polyCopyTradeFills.algorithmId} IS DISTINCT FROM 'poly.late-settle'`,
+						// task.1791071063, task.1791071339: late-settle and rewards-maker bids rest across
+						// hours; each runtime owns its own cancel and orphan recovery, not the 2-minute TTL.
+						sql`(${polyCopyTradeFills.algorithmId} IS NULL OR ${polyCopyTradeFills.algorithmId} NOT IN ('poly.late-settle', 'poly.rewards-maker'))`,
 						unresolvedOrder,
 						lt(
 							polyCopyTradeFills.createdAt,
