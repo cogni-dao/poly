@@ -178,7 +178,7 @@ export const BacktestStartInputSchema = z
 		heapMb: z.number().int().min(512).max(2560).default(2048),
 		waveMb: z.number().int().min(64).max(1024).default(768),
 		cycleMs: z.number().int().min(1000).max(60000).default(5000),
-		replayEngine: BacktestReplayEngineSchema.default("legacy"),
+		replayEngine: BacktestReplayEngineSchema.default("catalog"),
 		skipParity: z.boolean().default(false),
 		forceParity: z.boolean().default(false),
 		candidatePatch: z.string().min(1).max(MAX_CANDIDATE_PATCH_BYTES).optional(),
@@ -208,8 +208,8 @@ export const BacktestStartInputSchema = z
 			path: ["datasetId"],
 		},
 	)
-	.refine((v) => v.datasetId === undefined || v.replayEngine === "catalog", {
-		message: "datasetId requires replayEngine='catalog'",
+	.refine((v) => v.replayEngine === "catalog", {
+		message: "hosted legacy replayEngine is retired; use 'catalog'",
 		path: ["replayEngine"],
 	})
 	.refine(

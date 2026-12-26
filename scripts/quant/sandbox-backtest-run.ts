@@ -430,9 +430,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 		includeRaw !== null ? includeRaw.trim().toLowerCase() : "summary";
 
 	const engineParsed = BacktestReplayEngineSchema.safeParse(replayEngine);
-	if (!engineParsed.success) {
+	if (!engineParsed.success || engineParsed.data !== "catalog") {
 		throw new BacktestCliError(
-			"--replay-engine must be one of: catalog, legacy",
+			"--replay-engine must be catalog (hosted legacy mode is retired)",
 		);
 	}
 
@@ -1022,7 +1022,7 @@ function usageText(): string {
 		"Usage: pnpm exec tsx scripts/quant/sandbox-backtest-run.ts [options]",
 		"",
 		"Options:",
-		"  --replay-engine <catalog|legacy>  Replay driver (default: catalog)",
+		"  --replay-engine <catalog>         Replay driver (default: catalog; legacy retired)",
 		"  --env-prefix <prefix/>            Tape env prefix (default: preview/)",
 		"  --boot-id <id>                    Pin a specific boot id",
 		"  --since-hours <0..720>            Tape lookback window",
@@ -1030,7 +1030,7 @@ function usageText(): string {
 		"  --config <spec>                   Reference config spec",
 		"  --versus <specs>                  Semicolon-separated challenger specs",
 		"  --heap-mb <512..2560>             Node heap limit in MiB",
-		"  --wave-mb <64..1024>              Legacy wave size in MiB",
+		"  --wave-mb <64..1024>              Retained for manifest compat (unused in catalog mode)",
 		"  --cycle-ms <1000..60000>          Catalog replay cycle interval in ms (default: 5000)",
 		"  --skip-parity                     Skip replay_tape.py parity check",
 		"  --force-parity                    Force replay_tape.py parity check",
