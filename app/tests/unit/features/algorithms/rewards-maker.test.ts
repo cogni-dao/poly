@@ -11,6 +11,7 @@
  * @internal
  */
 
+import type { Database } from "@cogni/db-client";
 import {
 	PolyAccountAlgorithmsApplyInputSchema,
 	PolyAlgorithmSlateSchema,
@@ -33,11 +34,13 @@ import {
 } from "@/features/algorithms/rewards-maker";
 import {
 	type RewardsMakerSlotCandidate,
+	startRewardsMakerControlRuntime,
 	startRewardsMakerLane,
 } from "@/features/algorithms/rewards-maker/runtime";
 import type { AssignmentRiskGuard } from "@/features/assignment-guards";
 import {
 	createDecisionBatchWriter,
+	type LedgerRow,
 	type OrderLedger,
 	startQuoteSession,
 } from "@/features/trading";
@@ -566,5 +569,283 @@ describe("cross-family isolation — quote session and lane guard", () => {
 		expect(stopSlot).toHaveBeenCalledTimes(1);
 		expect(lane.activeConditionIds()).toEqual([]);
 		await lane.stop();
+	});
+});
+
+describe("rewards-maker control runtime recovery and slate persistence (PR #887 review)", () => {
+	function makeLedgerRow(overrides: Partial<LedgerRow> = {}): LedgerRow {
+		return {
+			target_id: "rewards-maker:0x0000000000000000000000000000000000000000000000000000000000000001",
+			fill_id: "f-1",
+			observed_at: new Date(NOW),
+			client_order_id: "coid-1",
+			order_id: "ord-1",
+			status: "open",
+			position_lifecycle: null,
+			attributes: {
+				condition_id:
+					"0x0000000000000000000000000000000000000000000000000000000000000001",
+			},
+			synced_at: null,
+			created_at: new Date(NOW - 60_000),
+			updated_at: new Date(NOW - 60_000),
+			billing_account_id: "acct-1",
+			mode: "live",
+			...overrides,
+		};
+	}
+
+	async function flushTick() {
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+
+	it("skips re-cancel when maker_cancel_ack is recorded and writes final_order_observation on live cancel", async () => {
+		const observations: string[] = [];
+		const db = {
+			execute: vi.fn(async (query: unknown) => {
+				const text = JSON.stringify(query);
+				if (text.includes("STOPPED")) observations.push("STOPPED");
+				if (text.includes("STOPPING")) observations.push("STOPPING");
+				if (text.includes("UNCONFIRMED")) observations.push("UNCONFIRMED");
+				return [];
+			}),
+		} as unknown as Database;
+		const readDb = {
+			$client: async () => [
+				{
+					billing_account_id: "acct-1",
+					environment: "production",
+					algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+					desired_enabled: 0,
+					revision: 2,
+					enabled_revision: null,
+					config: {},
+					risk_start: new Date(NOW - 10_000),
+					updated_at: new Date(NOW),
+				},
+			],
+		} as unknown as Database;
+		const cancelOrderWithOutcome = vi.fn(async () => ({
+			status: "canceled" as const,
+		}));
+		const updateStatus = vi.fn(async () => {});
+		const row = makeLedgerRow({
+			attributes: {
+				condition_id:
+					"0x0000000000000000000000000000000000000000000000000000000000000001",
+				maker_cancel_ack: {
+					source: "venue_cancel_ack",
+					billing_account_id: "acct-1",
+					mode: "live",
+					order_id: "ord-1",
+					observed_at: new Date(NOW - 5_000).toISOString(),
+				},
+			},
+		});
+		const ledger = {
+			listMakerRecoveryPage: vi.fn(async ({ mode }) =>
+				mode === "live" ? [row] : [],
+			),
+			updateStatus,
+			recordMakerCancelAck: vi.fn(async () => {}),
+			recordMakerRecovery: vi.fn(async () => {}),
+		} as unknown as OrderLedger;
+		const handle = startRewardsMakerControlRuntime({
+			db,
+			readDb,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger,
+			resolveVenue: async () => "live",
+			executor: async () => ({
+				cancelOrderWithOutcome,
+				getOrder: async () => ({
+					found: {
+						order_id: "ord-1",
+						client_order_id: "coid-1",
+						status: "canceled" as const,
+						filled_size_usdc: 0,
+						submitted_at: new Date(NOW - 60_000).toISOString(),
+						attributes: { sizeMatched: "0" },
+					},
+				}),
+			}),
+			bootLane: async () => undefined,
+			emit: vi.fn(),
+			intervalMs: 600_000,
+			now: () => NOW,
+		});
+		await flushTick();
+		await handle.stop();
+
+		expect(cancelOrderWithOutcome).not.toHaveBeenCalled();
+		expect(updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				order_id: "ord-1",
+				status: "canceled",
+				hot: true,
+				final_order_observation: expect.objectContaining({
+					source: "venue_get_order",
+					status: "canceled",
+					fill_evidence: "explicit_zero_size_matched",
+				}),
+			}),
+		);
+		expect(observations).toContain("STOPPED");
+	});
+
+	it("never blindly cancels not_found orders and settles from verified trade history", async () => {
+		const observations: string[] = [];
+		const db = {
+			execute: vi.fn(async (query: unknown) => {
+				const text = JSON.stringify(query);
+				if (text.includes("STOPPED")) observations.push("STOPPED");
+				if (text.includes("STOPPING")) observations.push("STOPPING");
+				return [];
+			}),
+		} as unknown as Database;
+		const readDb = {
+			$client: async () => [
+				{
+					billing_account_id: "acct-1",
+					environment: "production",
+					algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+					desired_enabled: 0,
+					revision: 2,
+					enabled_revision: null,
+					config: {},
+					risk_start: new Date(NOW - 10_000),
+					updated_at: new Date(NOW),
+				},
+			],
+		} as unknown as Database;
+		const updateStatus = vi.fn(async () => {});
+		const markCanceled = vi.fn(async () => {});
+		const recordMakerRecovery = vi.fn(async () => {});
+		const row = makeLedgerRow();
+		const ledger = {
+			listMakerRecoveryPage: vi.fn(async ({ mode }) =>
+				mode === "live" ? [row] : [],
+			),
+			updateStatus,
+			markCanceled,
+			recordMakerCancelAck: vi.fn(async () => {}),
+			recordMakerRecovery,
+		} as unknown as OrderLedger;
+		const handle = startRewardsMakerControlRuntime({
+			db,
+			readDb,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger,
+			resolveVenue: async () => "live",
+			readOpenOrders: async () => [],
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({
+					status: "not_found" as const,
+				}),
+				getOrder: async () => ({ status: "not_found" as const }),
+				getOrderFillsFromTrades: async () => ({
+					orderId: "ord-1",
+					filledShares: 10,
+					filledUsdc: 4.8,
+					fillPrice: 0.48,
+					executionRole: "maker" as const,
+				}),
+			}),
+			bootLane: async () => undefined,
+			emit: vi.fn(),
+			intervalMs: 600_000,
+			now: () => NOW,
+		});
+		await flushTick();
+		await handle.stop();
+
+		expect(markCanceled).not.toHaveBeenCalled();
+		expect(updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				order_id: "ord-1",
+				status: "filled",
+				total_shares: 10,
+				filled_size_usdc: 4.8,
+				realized_fill_source: "clob_associated_trades",
+				venue_fill_role: "maker",
+				hot: true,
+			}),
+		);
+		expect(observations).toContain("STOPPED");
+	});
+
+	it("flushes initial slate after observation insert when early UPDATE returns 0 rows", async () => {
+		let observationExists = false;
+		let slateWrites = 0;
+		const db = {
+			execute: vi.fn(async (query: unknown) => {
+				const text = JSON.stringify(query);
+				if (text.includes("insert into poly_algorithm_observations")) {
+					observationExists = true;
+					return [];
+				}
+				if (text.includes("update poly_algorithm_observations")) {
+					if (!observationExists) return [];
+					slateWrites += 1;
+					return [{ updated: 1 }];
+				}
+				return [];
+			}),
+		} as unknown as Database;
+		const readDb = {
+			$client: async () => [
+				{
+					billing_account_id: "acct-1",
+					environment: "production",
+					algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+					desired_enabled: 1,
+					revision: 1,
+					enabled_revision: 1,
+					config: {},
+					risk_start: new Date(NOW - 10_000),
+					updated_at: new Date(NOW),
+				},
+			],
+		} as unknown as Database;
+		const slate = PolyAlgorithmSlateSchema.parse({
+			changedAt: new Date(NOW).toISOString(),
+			counts: { candidates: 1, eligible: 1, prepared: 0, active: 1 },
+			items: [],
+		});
+		const handle = startRewardsMakerControlRuntime({
+			db,
+			readDb,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger: {} as OrderLedger,
+			resolveVenue: async () => "live",
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({ status: "canceled" }),
+				getOrder: async () => ({ status: "not_found" }),
+			}),
+			bootLane: async (_control, helpers) => {
+				// Simulate pollNow firing before writeObservation inserts the row
+				helpers.reportSlate(slate);
+				await Promise.resolve();
+				return { stop: async () => {} };
+			},
+			emit: vi.fn(),
+			intervalMs: 600_000,
+			now: () => NOW,
+		});
+		await vi.waitFor(() => {
+			expect(slateWrites).toBe(1);
+		});
+		await handle.stop();
+
+		expect(slateWrites).toBe(1);
 	});
 });

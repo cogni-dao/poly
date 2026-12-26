@@ -6,7 +6,8 @@
  * Purpose: Leader-only control store and runtime for `poly.rewards-maker` v0.
  *   Polls `poly_algorithm_controls` strictly for `algorithm_id = 'poly.rewards-maker'`,
  *   boots/stops account lanes, cancels and recovers unresolved `poly.rewards-maker`
- *   orders on stop/disable, and publishes `ENABLED`/`STOPPING`/`STOPPED`/`UNCONFIRMED`
+ *   orders on stop/disable with full `final_order_observation` and trade-history
+ *   accounting, and publishes `ENABLED`/`STOPPING`/`STOPPED`/`UNCONFIRMED`
  *   observations + slate snapshots to `poly_algorithm_observations`.
  * Scope: Self-contained runtime. Zero cross-family imports, zero raw planner imports.
  * Links: https://poly.cognidao.org/knowledge/rewards-maker-design,
@@ -18,10 +19,23 @@ import type { Database } from "@cogni/db-client";
 import type {
 	CancelOrderOutcome,
 	GetOrderResult,
+	OrderTradeFills,
+	OrderTradeFillsQuery,
 } from "@cogni/poly-market-provider";
 import type { PolyAlgorithmSlate } from "@cogni/poly-node-contracts";
 import { sql } from "drizzle-orm";
-import type { LedgerMode, LedgerRow, OrderLedger } from "@/features/trading";
+import {
+	extractVenueFillRole,
+	finalCancellationObservation,
+	isFillAccountingPendingError,
+	type LedgerMode,
+	type LedgerRow,
+	type OrderLedger,
+	ownTradesInput,
+	PAPER_SIMULATOR_LOST_REASON,
+	paperSavedFillTerminal,
+	tradeHistoryZeroObservation,
+} from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { hashCanonical } from "../../registry";
 import {
@@ -32,6 +46,11 @@ import {
 export const REWARDS_MAKER_HEARTBEAT_INTERVAL_MS = 5_000;
 const CONTROL_READ_TIMEOUT_MS = 2_500;
 const MAX_RECOVERY_PAGES = 5;
+const RECOVERY_PAGE_LIMIT = 100;
+const TRADE_READ_SLACK_SEC = 60;
+const ZERO_FILL_SETTLE_MS = 30_000;
+const CONDITION_ID_RE = /^0x[0-9a-fA-F]{64}$/;
+const MARKET_ID_PREFIXES = ["poly:", "prediction-market:polymarket:"] as const;
 
 export type RewardsMakerControlSql = (
 	strings: TemplateStringsArray,
@@ -57,6 +76,11 @@ export interface RewardsMakerControlRow {
 export interface RewardsMakerStopExecutor {
 	cancelOrderWithOutcome(orderId: string): Promise<CancelOrderOutcome>;
 	getOrder(orderId: string): Promise<GetOrderResult>;
+	getOrderFillsFromTrades?(
+		orderId: string,
+		query: OrderTradeFillsQuery,
+	): Promise<OrderTradeFills>;
+	listOpenOrders?(): Promise<Array<{ orderId: string }>>;
 }
 
 export interface RewardsMakerLaneControlHandle {
@@ -80,6 +104,9 @@ export interface RewardsMakerControlRuntimeDeps {
 	readonly resolveVenue: (
 		billingAccountId: string,
 	) => Promise<LedgerMode | null>;
+	readonly readOpenOrders?: (
+		billingAccountId: string,
+	) => Promise<Array<{ orderId: string }>>;
 	readonly executor: (
 		billingAccountId: string,
 		venue: LedgerMode,
@@ -89,6 +116,10 @@ export interface RewardsMakerControlRuntimeDeps {
 		helpers: RewardsMakerBootHelpers,
 	) => Promise<RewardsMakerLaneControlHandle | undefined>;
 	readonly emit: (fields: Record<string, unknown>, message: string) => void;
+	readonly emitWarn?: (
+		fields: Record<string, unknown>,
+		message: string,
+	) => void;
 	readonly plannerDigest?: string;
 	readonly intervalMs?: number;
 	readonly now?: () => number;
@@ -104,6 +135,18 @@ function controlTimestamp(value: string | Date): Date {
 		throw new Error("invalid_rewards_control_timestamp");
 	}
 	return date;
+}
+
+function extractConditionId(row: Pick<LedgerRow, "attributes">): string | null {
+	const direct = row.attributes?.condition_id;
+	if (typeof direct === "string" && CONDITION_ID_RE.test(direct)) return direct;
+	const market = row.attributes?.market_id;
+	if (typeof market === "string") {
+		const prefix = MARKET_ID_PREFIXES.find((p) => market.startsWith(p));
+		const candidate = prefix ? market.slice(prefix.length) : market;
+		if (CONDITION_ID_RE.test(candidate)) return candidate;
+	}
+	return null;
 }
 
 function safeErrorCode(error: unknown): string {
@@ -147,12 +190,32 @@ function priorFirstUnresolvedAt(row: LedgerRow, fallbackIso: string): string {
 	return typeof ts === "string" && ts.length > 0 ? ts : fallbackIso;
 }
 
+function hasCancelAck(
+	row: LedgerRow,
+	billingAccountId: string,
+	mode: LedgerMode,
+	orderId: string,
+): boolean {
+	const raw = row.attributes?.maker_cancel_ack;
+	if (!raw || typeof raw !== "object") return false;
+	const ack = raw as Record<string, unknown>;
+	return (
+		ack.source === "venue_cancel_ack" &&
+		ack.billing_account_id === billingAccountId &&
+		ack.mode === mode &&
+		ack.order_id === orderId &&
+		typeof ack.observed_at === "string" &&
+		ack.observed_at.length > 0
+	);
+}
+
 export function startRewardsMakerControlRuntime(
 	deps: RewardsMakerControlRuntimeDeps,
 ): RewardsMakerControlRuntimeHandle {
 	const now = deps.now ?? Date.now;
 	const intervalMs = deps.intervalMs ?? REWARDS_MAKER_HEARTBEAT_INTERVAL_MS;
 	const plannerDigest = deps.plannerDigest ?? REWARDS_MAKER_PLANNER_DIGEST;
+	const emitWarn = deps.emitWarn ?? deps.emit;
 
 	const activeLanes = new Map<
 		string,
@@ -170,6 +233,10 @@ export function startRewardsMakerControlRuntime(
 	>();
 	const latestControls = new Map<string, RewardsMakerControlRow>();
 	const lastSlateDigest = new Map<string, string>();
+	const pendingSlates = new Map<
+		string,
+		{ revision: number; slate: PolyAlgorithmSlate }
+	>();
 	const stopInFlight = new Set<string>();
 
 	let stopped = false;
@@ -274,6 +341,16 @@ where poly_algorithm_observations.observed_revision <= excluded.observed_revisio
 				"rewards-maker control state updated",
 			);
 		}
+
+		const pending = pendingSlates.get(args.billingAccountId);
+		if (pending && pending.revision === args.observedRevision) {
+			pendingSlates.delete(args.billingAccountId);
+			await writeSlate({
+				billingAccountId: args.billingAccountId,
+				observedRevision: pending.revision,
+				slate: pending.slate,
+			});
+		}
 	}
 
 	async function writeSlate(args: {
@@ -284,15 +361,24 @@ where poly_algorithm_observations.observed_revision <= excluded.observed_revisio
 		const slateDigest = hashCanonical(args.slate);
 		const key = `${args.billingAccountId}:${args.observedRevision}`;
 		if (lastSlateDigest.get(key) === slateDigest) return;
-		lastSlateDigest.set(key, slateDigest);
-		await deps.db.execute(sql`update poly_algorithm_observations
+		const updated = await deps.db.execute(sql`update poly_algorithm_observations
 set slate = ${JSON.stringify(args.slate)}::jsonb,
     slate_digest = ${slateDigest}
 where billing_account_id = ${args.billingAccountId}
   and environment = ${deps.environment}
   and algorithm_id = ${REWARDS_MAKER_RUNTIME_ALGORITHM_ID}
   and observed_revision = ${args.observedRevision}
-  and slate_digest is distinct from ${slateDigest}`);
+  and slate_digest is distinct from ${slateDigest}
+returning 1 as updated`);
+		if (Array.isArray(updated) && updated.length > 0) {
+			lastSlateDigest.set(key, slateDigest);
+		} else {
+			// Observation row may not exist yet (initial pollNow during bootLane).
+			pendingSlates.set(args.billingAccountId, {
+				revision: args.observedRevision,
+				slate: args.slate,
+			});
+		}
 	}
 
 	async function stopActiveLane(
@@ -312,16 +398,133 @@ where billing_account_id = ${args.billingAccountId}
 		if (!listPage) return "UNCONFIRMED";
 		const venue = await deps.resolveVenue(billingAccountId).catch(() => null);
 		const modesToCheck: readonly LedgerMode[] = venue
-			? [venue]
+			? [venue, venue === "live" ? "paper" : "live"]
 			: ["live", "paper"];
 
 		let unresolvedCount = 0;
 		let readError = false;
+		let hasMorePages = false;
 
 		for (const mode of modesToCheck) {
 			let after: string | undefined;
 			let afterHasOrderId: boolean | undefined;
 			let executor: RewardsMakerStopExecutor | null = null;
+			let openIdsPromise: Promise<Set<string>> | null = null;
+
+			const getOpenIds = (exec: RewardsMakerStopExecutor) => {
+				const reader =
+					mode === "live" && deps.readOpenOrders
+						? () => deps.readOpenOrders?.(billingAccountId) ?? Promise.reject()
+						: exec.listOpenOrders
+							? () => exec.listOpenOrders?.() ?? Promise.reject()
+							: null;
+				if (!reader) return null;
+				openIdsPromise ??= reader().then(
+					(orders) => new Set(orders.map((o) => o.orderId)),
+				);
+				return openIdsPromise;
+			};
+
+			const tryResolveFromTrades = async (args: {
+				readonly row: LedgerRow;
+				readonly orderId: string;
+				readonly exec: RewardsMakerStopExecutor;
+				readonly cancelProven: boolean;
+				readonly pendingFillAccounting: boolean;
+				readonly observedAt: string;
+			}): Promise<boolean> => {
+				if (!args.exec.getOrderFillsFromTrades) return false;
+				const conditionId = extractConditionId(args.row);
+				const openPromise = getOpenIds(args.exec);
+				if (!conditionId || !openPromise) return false;
+				try {
+					const openIds = await openPromise;
+					if (openIds.has(args.orderId)) return false;
+					const createdMs =
+						args.row.created_at instanceof Date
+							? args.row.created_at.getTime()
+							: Number.NaN;
+					const fills = await args.exec.getOrderFillsFromTrades(args.orderId, {
+						market: conditionId,
+						...(Number.isFinite(createdMs)
+							? {
+									afterSec:
+										Math.floor(createdMs / 1000) - TRADE_READ_SLACK_SEC,
+								}
+							: {}),
+					});
+					if (fills.orderId !== args.orderId) return false;
+					if (fills.filledShares > 0) {
+						await deps.ledger.updateStatus({
+							client_order_id: args.row.client_order_id,
+							order_id: args.orderId,
+							status: "filled",
+							filled_size_usdc: fills.filledUsdc,
+							...(fills.fillPrice !== null
+								? { fill_price: fills.fillPrice }
+								: {}),
+							total_shares: fills.filledShares,
+							realized_fill_source: "clob_associated_trades",
+							...(fills.executionRole
+								? { venue_fill_role: fills.executionRole }
+								: {}),
+							...(fills.trades ? { trades: fills.trades } : {}),
+							reason: "quote_session_stopped",
+							hot: true,
+						});
+						return true;
+					}
+					if (args.pendingFillAccounting) return false;
+					const updatedMs =
+						args.row.updated_at instanceof Date
+							? args.row.updated_at.getTime()
+							: Number.NaN;
+					const settledQuiet =
+						Number.isFinite(updatedMs) &&
+						now() - updatedMs >= ZERO_FILL_SETTLE_MS;
+					if (!args.cancelProven && !settledQuiet) return false;
+					await deps.ledger.updateStatus({
+						client_order_id: args.row.client_order_id,
+						order_id: args.orderId,
+						status: "canceled",
+						filled_size_usdc: 0,
+						final_order_observation: tradeHistoryZeroObservation(
+							args.orderId,
+							args.observedAt,
+						),
+						reason: "quote_session_stopped",
+						hot: true,
+					});
+					return true;
+				} catch {
+					return false;
+				}
+			};
+
+			const recordBlock = async (
+				row: LedgerRow,
+				orderId: string,
+				observedAt: string,
+				lastErrorCode: string,
+			) => {
+				await deps.ledger
+					.recordMakerRecovery?.({
+						billingAccountId,
+						mode,
+						clientOrderId: row.client_order_id,
+						orderId,
+						algorithmId: REWARDS_MAKER_RUNTIME_ALGORITHM_ID,
+						recovery: {
+							state: "blocked_open_or_unreadable",
+							attempts: priorRecoveryAttempts(row) + 1,
+							first_unresolved_at: priorFirstUnresolvedAt(row, observedAt),
+							last_error_code: lastErrorCode,
+							observed_at: observedAt,
+						},
+					})
+					.catch(() => {});
+			};
+
 			for (let pageIdx = 0; pageIdx < MAX_RECOVERY_PAGES; pageIdx += 1) {
 				let rows: LedgerRow[];
 				try {
@@ -337,11 +540,6 @@ where billing_account_id = ${args.billingAccountId}
 					break;
 				}
 				if (rows.length === 0) break;
-
-				if (!venue) {
-					unresolvedCount += rows.length;
-					break;
-				}
 
 				if (!executor) {
 					try {
@@ -361,49 +559,13 @@ where billing_account_id = ${args.billingAccountId}
 					}
 					const orderId = row.order_id;
 					try {
-						const cancelOutcome = await executor.cancelOrderWithOutcome(orderId);
-						if (cancelOutcome.status === "canceled") {
-							await deps.ledger.markCanceled({
-								client_order_id: row.client_order_id,
-								reason: "quote_session_stopped",
-								confirmed_cancel: { order_id: orderId, observed_at: observedAt },
-								maker_cancel_ack: {
-									billingAccountId,
-									mode,
-									orderId,
-									observedAt,
-								},
-							});
-							await deps.ledger.recordMakerCancelAck?.({
-								billingAccountId,
-								mode,
-								clientOrderId: row.client_order_id,
-								orderId,
-								observedAt,
-								algorithmId: REWARDS_MAKER_RUNTIME_ALGORITHM_ID,
-							});
-							continue;
-						}
-						const orderRead = await executor.getOrder(orderId);
-						if ("status" in orderRead && orderRead.status === "not_found") {
-							await deps.ledger.markCanceled({
-								client_order_id: row.client_order_id,
-								reason: "quote_session_stopped",
-								confirmed_cancel: { order_id: orderId, observed_at: observedAt },
-							});
-							continue;
-						}
-						if ("found" in orderRead) {
-							const receipt = orderRead.found;
-							if (receipt.status === "canceled") {
-								await deps.ledger.markCanceled({
-									client_order_id: row.client_order_id,
-									reason: "quote_session_stopped",
-									confirmed_cancel: {
-										order_id: orderId,
-										observed_at: observedAt,
-									},
-								});
+						let cancelProven = hasCancelAck(row, billingAccountId, mode, orderId);
+						let cancelOutcome: CancelOrderOutcome | null = null;
+						if (!cancelProven) {
+							cancelOutcome = await executor
+								.cancelOrderWithOutcome(orderId)
+								.catch(() => null);
+							if (cancelOutcome?.status === "canceled") {
 								await deps.ledger.recordMakerCancelAck?.({
 									billingAccountId,
 									mode,
@@ -412,75 +574,153 @@ where billing_account_id = ${args.billingAccountId}
 									observedAt,
 									algorithmId: REWARDS_MAKER_RUNTIME_ALGORITHM_ID,
 								});
-								continue;
+								cancelProven = true;
 							}
-							if (receipt.status === "filled") {
-								await deps.ledger.updateStatus({
-									client_order_id: row.client_order_id,
-									status: "filled",
-									order_id: orderId,
-									filled_size_usdc: receipt.filled_size_usdc,
-									...(receipt.fill_price !== undefined
-										? { fill_price: receipt.fill_price }
-										: {}),
-									...(receipt.total_shares !== undefined
-										? { total_shares: receipt.total_shares }
-										: {}),
-									...(receipt.fees_usdc !== undefined
-										? { fees_usdc: receipt.fees_usdc }
-										: {}),
-								});
+						}
+
+						let pendingFillAccounting = false;
+						const orderRead = await executor
+							.getOrder(orderId)
+							.catch((err) => {
+								pendingFillAccounting = isFillAccountingPendingError(err);
+								return null;
+							});
+
+						if (
+							orderRead &&
+							"found" in orderRead &&
+							orderRead.found.order_id !== orderId
+						) {
+							unresolvedCount += 1;
+							await recordBlock(row, orderId, observedAt, "identity_mismatch");
+							continue;
+						}
+
+						if (
+							orderRead &&
+							"found" in orderRead &&
+							(orderRead.found.status === "filled" ||
+								orderRead.found.status === "canceled")
+						) {
+							const receipt = orderRead.found;
+							const fillSource = receipt.attributes?.realizedFillSource;
+							const realizedFillSource =
+								fillSource === "clob_associated_trades" ||
+								fillSource === "paper_order_receipt"
+									? fillSource
+									: mode === "paper" && fillSource === undefined
+										? ("paper_order_receipt" as const)
+										: undefined;
+							const venueFillRole =
+								realizedFillSource === "clob_associated_trades"
+									? extractVenueFillRole(receipt.attributes)
+									: undefined;
+							const finalObservation =
+								receipt.status === "canceled"
+									? finalCancellationObservation(row, receipt, observedAt)
+									: undefined;
+							const needsTradeFallback =
+								receipt.status === "canceled" && finalObservation === undefined;
+							if (!needsTradeFallback) {
+								try {
+									await deps.ledger.updateStatus({
+										client_order_id: row.client_order_id,
+										order_id: orderId,
+										status: receipt.status,
+										filled_size_usdc: receipt.filled_size_usdc,
+										...(receipt.fill_price !== undefined
+											? { fill_price: receipt.fill_price }
+											: {}),
+										...(receipt.total_shares !== undefined
+											? { total_shares: receipt.total_shares }
+											: {}),
+										...(receipt.fees_usdc !== undefined
+											? { fees_usdc: receipt.fees_usdc }
+											: {}),
+										...(realizedFillSource
+											? { realized_fill_source: realizedFillSource }
+											: {}),
+										...(venueFillRole
+											? { venue_fill_role: venueFillRole }
+											: {}),
+										...ownTradesInput(receipt.attributes),
+										...(finalObservation
+											? { final_order_observation: finalObservation }
+											: {}),
+										reason: "quote_session_stopped",
+										hot: true,
+									});
+									continue;
+								} catch (err) {
+									if (
+										!isFillAccountingPendingError(err) &&
+										!/ledger_final_accounting_unconfirmed/.test(
+											err instanceof Error ? err.message : String(err),
+										)
+									) {
+										throw err;
+									}
+									pendingFillAccounting = true;
+								}
+							}
+						}
+
+						const isNotFound =
+							orderRead !== null &&
+							"status" in orderRead &&
+							orderRead.status === "not_found";
+						if (isNotFound && mode === "paper" && orderRead.simulatorLost) {
+							const lostTerminal = paperSavedFillTerminal(
+								row,
+								orderId,
+								observedAt,
+								PAPER_SIMULATOR_LOST_REASON,
+								orderRead.simulatorLost,
+							);
+							if (lostTerminal) {
+								await deps.ledger.updateStatus({ ...lostTerminal, hot: true });
 								continue;
 							}
 						}
-						unresolvedCount += 1;
-						await deps.ledger.recordMakerRecovery?.({
-							billingAccountId,
-							mode,
-							clientOrderId: row.client_order_id,
+
+						const settledByTrades = await tryResolveFromTrades({
+							row,
 							orderId,
-							algorithmId: REWARDS_MAKER_RUNTIME_ALGORITHM_ID,
-							recovery: {
-								state: "blocked_open_or_unreadable",
-								attempts: priorRecoveryAttempts(row) + 1,
-								first_unresolved_at: priorFirstUnresolvedAt(row, observedAt),
-								last_error_code:
-									cancelOutcome.status === "not_canceled"
-										? "not_canceled"
-										: cancelOutcome.status,
-								observed_at: observedAt,
-							},
+							exec: executor,
+							cancelProven,
+							pendingFillAccounting,
+							observedAt,
 						});
+						if (settledByTrades) continue;
+
+						unresolvedCount += 1;
+						const lastCode = pendingFillAccounting
+							? "fill_accounting_pending"
+							: cancelOutcome?.status === "not_canceled"
+								? "not_canceled"
+								: isNotFound
+									? "not_found_unverified"
+									: (cancelOutcome?.status ?? "read_unconfirmed");
+						await recordBlock(row, orderId, observedAt, lastCode);
 					} catch (error) {
 						unresolvedCount += 1;
 						readError = true;
-						await deps.ledger
-							.recordMakerRecovery?.({
-								billingAccountId,
-								mode,
-								clientOrderId: row.client_order_id,
-								orderId,
-								algorithmId: REWARDS_MAKER_RUNTIME_ALGORITHM_ID,
-								recovery: {
-									state: "blocked_open_or_unreadable",
-									attempts: priorRecoveryAttempts(row) + 1,
-									first_unresolved_at: priorFirstUnresolvedAt(row, observedAt),
-									last_error_code: safeErrorCode(error),
-									observed_at: observedAt,
-								},
-							})
-							.catch(() => {});
+						await recordBlock(row, orderId, observedAt, safeErrorCode(error));
 					}
 				}
 
 				const last = rows.at(-1);
-				if (!last || rows.length < 50) break;
+				if (!last || rows.length < RECOVERY_PAGE_LIMIT) break;
+				if (pageIdx === MAX_RECOVERY_PAGES - 1) {
+					hasMorePages = true;
+					break;
+				}
 				after = last.client_order_id;
 				afterHasOrderId = last.order_id !== null;
 			}
 		}
 
-		if (unresolvedCount === 0 && !readError) return "STOPPED";
+		if (unresolvedCount === 0 && !readError && !hasMorePages) return "STOPPED";
 		return readError ? "UNCONFIRMED" : "STOPPING";
 	}
 
@@ -555,7 +795,7 @@ where billing_account_id = ${args.billingAccountId}
 					stopStatus: "ENABLED",
 				});
 			} catch (error) {
-				deps.emit(
+				emitWarn(
 					{
 						event: EVENT_NAMES.POLY_REWARDS_MAKER_CONTROL,
 						billing_account_id: control.billingAccountId,
@@ -595,7 +835,7 @@ where billing_account_id = ${args.billingAccountId}
 				stopStatus,
 			});
 		} catch (error) {
-			deps.emit(
+			emitWarn(
 				{
 					event: EVENT_NAMES.POLY_REWARDS_MAKER_CONTROL,
 					billing_account_id: control.billingAccountId,
@@ -634,7 +874,7 @@ where billing_account_id = ${args.billingAccountId}
 				}
 			}
 		} catch (error) {
-			deps.emit(
+			emitWarn(
 				{
 					event: EVENT_NAMES.POLY_REWARDS_MAKER_CONTROL,
 					environment: deps.environment,

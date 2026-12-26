@@ -97,6 +97,7 @@ function parseTopFromRestBook(payload: unknown): RewardsMakerBookTop | null {
 
 async function fetchRestBookTop(
 	tokenId: string,
+	logger: LoggerPort,
 ): Promise<RewardsMakerBookTop | null> {
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), REST_BOOK_TIMEOUT_MS);
@@ -107,7 +108,13 @@ async function fetchRestBookTop(
 			signal: controller.signal,
 			headers: { accept: "application/json" },
 		});
-		if (!res.ok) return null;
+		if (!res.ok) {
+			logger.warn(
+				{ token_id: tokenId, http_status: res.status },
+				"rewards-maker REST /book returned non-2xx",
+			);
+			return null;
+		}
 		const json = await res.json();
 		return parseTopFromRestBook(json);
 	} catch {
@@ -145,6 +152,8 @@ export function createRewardsMakerSources(args: {
 			let noBook: RewardsMakerBookTop | null = null;
 			let yesBookAtMs: number | null = null;
 			let noBookAtMs: number | null = null;
+			let yesBookGen = 0;
+			let noBookGen = 0;
 
 			let tickSize: number | null = null;
 			let acceptingOrders: boolean | null = null;
@@ -172,9 +181,11 @@ export function createRewardsMakerSources(args: {
 					const top = read.top;
 					const book = { bestBid: top.bestBid, bestAsk: top.bestAsk };
 					if (isYes) {
+						yesBookGen += 1;
 						yesBook = book;
 						yesBookAtMs = top.receivedAtWallMs;
 					} else {
+						noBookGen += 1;
 						noBook = book;
 						noBookAtMs = top.receivedAtWallMs;
 					}
@@ -187,9 +198,11 @@ export function createRewardsMakerSources(args: {
 					read.reason === "malformed"
 				) {
 					if (isYes) {
+						yesBookGen += 1;
 						yesBook = null;
 						yesBookAtMs = null;
 					} else {
+						noBookGen += 1;
 						noBook = null;
 						noBookAtMs = null;
 					}
@@ -199,19 +212,21 @@ export function createRewardsMakerSources(args: {
 
 			const refreshRestBooks = async () => {
 				if (stopped) return;
+				const startYesGen = yesBookGen;
+				const startNoGen = noBookGen;
 				const [nextYes, nextNo] = await Promise.all([
-					fetchRestBookTop(init.yesTokenId),
-					fetchRestBookTop(init.noTokenId),
+					fetchRestBookTop(init.yesTokenId, args.logger),
+					fetchRestBookTop(init.noTokenId, args.logger),
 				]);
 				if (stopped) return;
 				const atMs = now();
 				let changed = false;
-				if (nextYes !== null) {
+				if (nextYes !== null && yesBookGen === startYesGen) {
 					yesBook = nextYes;
 					yesBookAtMs = atMs;
 					changed = true;
 				}
-				if (nextNo !== null) {
+				if (nextNo !== null && noBookGen === startNoGen) {
 					noBook = nextNo;
 					noBookAtMs = atMs;
 					changed = true;

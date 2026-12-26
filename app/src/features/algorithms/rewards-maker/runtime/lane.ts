@@ -275,12 +275,13 @@ export function startRewardsMakerLane(
 				? policy.market.version
 				: undefined;
 
+		const queryLimit = policy.market.kind === "condition" ? 50 : MAX_SLATE_ITEMS;
 		let snapshot: RewardsMakerCandidatesSnapshot | null = null;
 		try {
 			snapshot = await deps.getCandidates({
 				version: selectorVersion,
 				slotCapUsd: scoringSlotCapUsd,
-				limit: MAX_SLATE_ITEMS,
+				limit: queryLimit,
 			});
 		} catch (error) {
 			deps.logger.warn(

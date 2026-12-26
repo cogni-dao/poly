@@ -828,8 +828,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						if (!write) return Promise.resolve();
 						return ledgerOp("record_maker_cancel_ack", () =>
 							write({
-								...(deps.algorithmId ? { algorithmId: deps.algorithmId } : {}),
 								...opts,
+								...(deps.algorithmId ? { algorithmId: deps.algorithmId } : {}),
 							}),
 						);
 					},

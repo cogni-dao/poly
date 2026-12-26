@@ -3177,12 +3177,19 @@ function createContainer(): Container {
 						ledger: orderLedger,
 						resolveVenue: (account) =>
 							executionVenueResolver(account).catch(() => null),
+						readOpenOrders: async (account) =>
+							(
+								await (
+									await import("@/bootstrap/poly-venue-open-orders")
+								).readVenueOpenOrders(account)
+							).orders.map((o) => ({ orderId: o.orderId })),
 						executor: (account, venue) =>
 							polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
 								account,
 								venue,
 							),
 						emit: (fields, message) => log.info(fields, message),
+						emitWarn: (fields, message) => log.warn(fields, message),
 						bootLane: async (control, helpers) => {
 							const parsedPolicy =
 								contractsModule.RewardsMakerControlPolicySchema.safeParse(

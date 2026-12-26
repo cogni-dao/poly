@@ -341,9 +341,13 @@ export function planRewardsMakerQuotes(args: {
 	let noShares = 0;
 	let heldCostUsd = 0;
 	for (const h of input.holdings) {
-		if (h.tokenId === input.yesTokenId) yesShares += h.shares;
-		if (h.tokenId === input.noTokenId) noShares += h.shares;
-		heldCostUsd += h.costUsdc;
+		if (h.tokenId === input.yesTokenId) {
+			yesShares += h.shares;
+			heldCostUsd += h.costUsdc;
+		} else if (h.tokenId === input.noTokenId) {
+			noShares += h.shares;
+			heldCostUsd += h.costUsdc;
+		}
 	}
 
 	const netYes = yesShares - noShares;
@@ -392,15 +396,6 @@ export function planRewardsMakerQuotes(args: {
 		input.rewardsMinSizeShares,
 		minSharesFromNotional,
 	);
-	if (shares < input.rewardsMinSizeShares - EPS) {
-		return {
-			status: "skipped",
-			reason: "below_min_notional",
-			orders: [],
-			cancellations: cancelAllOpen(input.openOrders, "below_min_notional"),
-			diagnostics: { shares, rewardsMinSizeShares: input.rewardsMinSizeShares },
-		};
-	}
 
 	const totalCostUsd = activeSpecs.reduce(
 		(sum, spec) => sum + shares * spec.limitPrice,
