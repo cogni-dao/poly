@@ -60,6 +60,8 @@ export interface RewardsCandidatePort {
 	readonly feesEnabled: boolean | null;
 	readonly closed: boolean | null;
 	readonly endDateMs: number | null;
+	readonly resolutionSource?: string | null;
+	readonly groupItemTitle?: string | null;
 	readonly volume24hUsd: number | null;
 	readonly liquidityUsd: number | null;
 	readonly bids: readonly RewardsBookLevelPort[];
@@ -88,6 +90,8 @@ export interface RewardsRankedMarketPort {
 	readonly bestAsk: number;
 	readonly feesEnabled: boolean | null;
 	readonly endDateMs: number | null;
+	readonly resolutionSource?: string | null;
+	readonly groupItemTitle?: string | null;
 	readonly volume24hUsd: number | null;
 	readonly liquidityUsd: number | null;
 	readonly metrics: {
@@ -116,7 +120,9 @@ export interface RewardsRankResultPort {
 	readonly version: string;
 	readonly scoringSlotCapUsd: number;
 	readonly ranked: readonly RewardsRankedMarketPort[];
-	readonly excludedByReason: Readonly<Record<PolyRewardsExclusionReason, number>>;
+	readonly excludedByReason: Readonly<
+		Record<PolyRewardsExclusionReason, number>
+	>;
 }
 
 export interface RewardsScannerDeps {
@@ -286,30 +292,43 @@ export function createRewardsScannerService(
 				scoringSlotCapUsd: slotCapUsd,
 			});
 
+			const metaByConditionId = new Map(
+				entry.result.candidates.map((c) => [
+					c.conditionId,
+					{
+						resolutionSource: c.resolutionSource ?? null,
+						groupItemTitle: c.groupItemTitle ?? null,
+					},
+				]),
+			);
 			const slice = rankedResult.ranked.slice(0, limit);
-			const candidates = slice.map((m) => ({
-				conditionId: m.conditionId,
-				rank: m.rank,
-				eventSlug: m.eventSlug,
-				marketSlug: m.marketSlug,
-				question: m.question,
-				category: m.category,
-				polymarketUrl: buildPolymarketUrl(m.eventSlug, m.marketSlug),
-				outcomes: [m.outcomes[0], m.outcomes[1]] as [string, string],
-				tokenIds: [m.tokenIds[0], m.tokenIds[1]] as [string, string],
-				mid: m.mid,
-				bestBid: m.bestBid,
-				bestAsk: m.bestAsk,
-				feesEnabled: m.feesEnabled,
-				endDateIso:
-					m.endDateMs !== null ? new Date(m.endDateMs).toISOString() : null,
-				volume24hUsd: m.volume24hUsd,
-				liquidityUsd: m.liquidityUsd,
-				metrics: m.metrics,
-			}));
+			const candidates = slice.map((m) => {
+				const meta = metaByConditionId.get(m.conditionId);
+				return {
+					conditionId: m.conditionId,
+					rank: m.rank,
+					eventSlug: m.eventSlug,
+					marketSlug: m.marketSlug,
+					question: m.question,
+					category: m.category,
+					polymarketUrl: buildPolymarketUrl(m.eventSlug, m.marketSlug),
+					outcomes: [m.outcomes[0], m.outcomes[1]] as [string, string],
+					tokenIds: [m.tokenIds[0], m.tokenIds[1]] as [string, string],
+					mid: m.mid,
+					bestBid: m.bestBid,
+					bestAsk: m.bestAsk,
+					feesEnabled: m.feesEnabled,
+					endDateIso:
+						m.endDateMs !== null ? new Date(m.endDateMs).toISOString() : null,
+					resolutionSource: meta?.resolutionSource ?? null,
+					groupItemTitle: meta?.groupItemTitle ?? null,
+					volume24hUsd: m.volume24hUsd,
+					liquidityUsd: m.liquidityUsd,
+					metrics: m.metrics,
+				};
+			});
 
-			const status =
-				entry.result.warnings.length > 0 ? "degraded" : "ok";
+			const status = entry.result.warnings.length > 0 ? "degraded" : "ok";
 
 			return {
 				ok: true,

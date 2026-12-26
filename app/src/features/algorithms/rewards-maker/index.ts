@@ -17,7 +17,7 @@ export {
 } from "./definition";
 export {
 	joinRewardsMakerInput,
-	REWARDS_MAKER_INPUT_CONTRACT_V1,
+	REWARDS_MAKER_INPUT_CONTRACT_V2,
 	type RewardsMakerRunFacts,
 	type RewardsMakerSplitFacts,
 	splitRewardsMakerInput,
@@ -36,5 +36,6 @@ export {
 	type RewardsMakerOpenOrder,
 	type RewardsMakerPlan,
 	type RewardsMakerReason,
+	type RewardsMakerWeatherFloor,
 } from "./planner/plan";
 export { REWARDS_MAKER_REASON_CLASSES } from "./reason-classes";

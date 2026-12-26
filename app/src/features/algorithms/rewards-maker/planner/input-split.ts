@@ -12,7 +12,7 @@
 
 import type { RewardsMakerInput, RewardsMakerOpenOrder } from "./plan";
 
-export const REWARDS_MAKER_INPUT_CONTRACT_V1 = "rewards-maker-input-v1";
+export const REWARDS_MAKER_INPUT_CONTRACT_V2 = "rewards-maker-input-v2";
 
 export interface RewardsMakerSplitFacts {
 	readonly conditionId: string;
@@ -23,6 +23,7 @@ export interface RewardsMakerSplitFacts {
 	readonly minOrderUsdc: number | null;
 	readonly rewardsMaxSpreadCents: number;
 	readonly rewardsMinSizeShares: number;
+	readonly weatherFloor: RewardsMakerInput["weatherFloor"];
 	readonly yesBook: RewardsMakerInput["yesBook"];
 	readonly noBook: RewardsMakerInput["noBook"];
 	readonly holdings: RewardsMakerInput["holdings"];
@@ -35,6 +36,7 @@ export interface RewardsMakerRunFacts {
 	readonly bookObservedAtMs: number | null;
 	readonly metadataObservedAtMs: number | null;
 	readonly accountObservedAtMs: number | null;
+	readonly weatherObservedAtMs: number | null;
 	readonly openOrderPlacedAtMs: readonly number[];
 }
 
@@ -52,6 +54,7 @@ export function splitRewardsMakerInput(input: RewardsMakerInput): {
 			minOrderUsdc: input.minOrderUsdc,
 			rewardsMaxSpreadCents: input.rewardsMaxSpreadCents,
 			rewardsMinSizeShares: input.rewardsMinSizeShares,
+			weatherFloor: input.weatherFloor,
 			yesBook: input.yesBook,
 			noBook: input.noBook,
 			holdings: input.holdings,
@@ -71,6 +74,7 @@ export function splitRewardsMakerInput(input: RewardsMakerInput): {
 			bookObservedAtMs: input.bookObservedAtMs,
 			metadataObservedAtMs: input.metadataObservedAtMs,
 			accountObservedAtMs: input.accountObservedAtMs,
+			weatherObservedAtMs: input.weatherObservedAtMs,
 			openOrderPlacedAtMs: input.openOrders.map((o) => o.placedAtMs),
 		},
 	};
@@ -89,6 +93,7 @@ export function joinRewardsMakerInput(
 		minOrderUsdc: facts.minOrderUsdc,
 		rewardsMaxSpreadCents: facts.rewardsMaxSpreadCents,
 		rewardsMinSizeShares: facts.rewardsMinSizeShares,
+		weatherFloor: facts.weatherFloor,
 		yesBook: facts.yesBook,
 		noBook: facts.noBook,
 		holdings: facts.holdings,
@@ -101,5 +106,6 @@ export function joinRewardsMakerInput(
 		bookObservedAtMs: runFacts.bookObservedAtMs,
 		metadataObservedAtMs: runFacts.metadataObservedAtMs,
 		accountObservedAtMs: runFacts.accountObservedAtMs,
+		weatherObservedAtMs: runFacts.weatherObservedAtMs,
 	};
 }

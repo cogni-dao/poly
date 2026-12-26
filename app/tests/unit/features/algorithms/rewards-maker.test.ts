@@ -15,9 +15,17 @@ import type { Database } from "@cogni/db-client";
 import {
 	PolyAccountAlgorithmsApplyInputSchema,
 	PolyAlgorithmSlateSchema,
+	PolyRewardsCandidateSchema,
 	RewardsMakerControlPolicySchema,
 } from "@cogni/poly-node-contracts";
 import { describe, expect, it, vi } from "vitest";
+import {
+	computeRoutineMetarHigh,
+	createMetarWeatherFeed,
+	parseRoutineMetarTenthsC,
+	parseWeatherMarketSpec,
+	roundTenthsToWhole,
+} from "@/adapters/server/market-data/metar-weather-feed";
 import {
 	ALGORITHM_DEFINITIONS,
 	evaluateAlgorithm,
@@ -60,6 +68,7 @@ function baseInput(
 		minOrderUsdc: null,
 		rewardsMaxSpreadCents: 4.5,
 		rewardsMinSizeShares: 10,
+		weatherFloor: null,
 		yesBook: { bestBid: 0.48, bestAsk: 0.52 },
 		noBook: { bestBid: 0.48, bestAsk: 0.52 },
 		holdings: [],
@@ -69,6 +78,7 @@ function baseInput(
 		bookObservedAtMs: NOW - 1_000,
 		metadataObservedAtMs: NOW - 2_000,
 		accountObservedAtMs: NOW - 3_000,
+		weatherObservedAtMs: null,
 		...overrides,
 	};
 }
@@ -1551,5 +1561,354 @@ describe("rewards-maker handover and rotation orphan sweep (bug.5354)", () => {
 		await new Promise((r) => setTimeout(r, 30));
 		expect(canceledIds).toEqual(["ord-1"]);
 		expect(abortEmitted.some((f) => f.phase === "orphan_sweep")).toBe(false);
+	});
+});
+
+describe("Wave 2 — live METAR T_max floor cancel shield (rewards-maker/v1, task.1791071354)", () => {
+	it("rounds all 9 Polymarket contract examples and negative boundaries with exact integer math", () => {
+		const cCases: Array<[number, number]> = [
+			[139, 14],
+			[174, 17],
+			[165, 17],
+			[-17, -2],
+			[-85, -8],
+			[-175, -17],
+			[-5, 0],
+			[0, 0],
+			[5, 1],
+		];
+		for (const [tenths, expected] of cCases) {
+			expect(roundTenthsToWhole(tenths, "C")).toBe(expected);
+		}
+		const fCases: Array<[number, number]> = [
+			[183, 65],
+			[178, 64],
+			[190, 66],
+			[-225, -8],
+			[-226, -9],
+			[0, 32],
+		];
+		for (const [tenths, expected] of fCases) {
+			expect(roundTenthsToWhole(tenths, "F")).toBe(expected);
+		}
+	});
+
+	it("excludes SPECI, prefers post-RMK T-group, falls back to body group, and normalizes M00", () => {
+		expect(
+			parseRoutineMetarTenthsC({
+				metarType: "SPECI",
+				rawOb: "METAR KMIA 261853Z 24/15 RMK T03000150",
+			}),
+		).toBeNull();
+		expect(
+			parseRoutineMetarTenthsC({
+				metarType: "METAR",
+				rawOb: "SPECI KMIA 261853Z 24/15 RMK T03000150",
+			}),
+		).toBeNull();
+		expect(
+			parseRoutineMetarTenthsC({
+				metarType: "METAR",
+				rawOb: "METAR KMIA 261853Z 05012KT 24/15 A3023 RMK AO2 T02390150",
+			}),
+		).toBe(239);
+		expect(
+			parseRoutineMetarTenthsC({
+				metarType: "METAR",
+				rawOb: "METAR RJTT 261830Z 33006KT 01/M08 Q1012 NOSIG",
+			}),
+		).toBe(10);
+		expect(
+			parseRoutineMetarTenthsC({
+				metarType: "METAR",
+				rawOb: "METAR KORD 261830Z 33006KT M00/M05 Q1012",
+			}),
+		).toBe(0);
+		// Pre-RMK fake T-group must be ignored
+		expect(
+			parseRoutineMetarTenthsC({
+				metarType: "METAR",
+				rawOb: "METAR RJTT 261830Z T03500100 01/M08 Q1012 RMK AO2",
+			}),
+		).toBe(10);
+	});
+
+	it("enforces the unambiguous adjacent >5.0C glitch filter across all spike positions", () => {
+		const dayStart = Date.parse("2026-12-27T05:00:00Z");
+		const dayEnd = Date.parse("2026-12-28T05:00:00Z");
+		const mk = (minOffset: number, tenthsC: number) => ({
+			obsTime: Math.floor((dayStart + minOffset * 60_000) / 1_000),
+			metarType: "METAR",
+			rawOb: `METAR KMIA 270000Z 00/00 RMK T${tenthsC < 0 ? "1" : "0"}${String(Math.abs(tenthsC)).padStart(3, "0")}0000`,
+		});
+
+		// Single report held
+		expect(
+			computeRoutineMetarHigh({
+				records: [mk(60, 50)],
+				dayStartUtcMs: dayStart,
+				dayEndUtcMs: dayEnd,
+				unit: "C",
+			}),
+		).toBeNull();
+		// obs[0] corrupted spike rejected
+		expect(
+			computeRoutineMetarHigh({
+				records: [mk(60, 350), mk(120, 20), mk(180, 20)],
+				dayStartUtcMs: dayStart,
+				dayEndUtcMs: dayEnd,
+				unit: "C",
+			}),
+		).toBe(2);
+		// Morning spike NOT retroactively confirmed by afternoon peak
+		expect(
+			computeRoutineMetarHigh({
+				records: [mk(60, 100), mk(120, 250), mk(180, 120), mk(240, 200)],
+				dayStartUtcMs: dayStart,
+				dayEndUtcMs: dayEnd,
+				unit: "C",
+			}),
+		).toBe(12);
+		// Trailing spike held
+		expect(
+			computeRoutineMetarHigh({
+				records: [mk(60, 20), mk(120, 20), mk(180, 350)],
+				dayStartUtcMs: dayStart,
+				dayEndUtcMs: dayEnd,
+				unit: "C",
+			}),
+		).toBe(2);
+		// Real fast rise confirmed adjacently
+		expect(
+			computeRoutineMetarHigh({
+				records: [mk(60, 20), mk(120, 80), mk(180, 120)],
+				dayStartUtcMs: dayStart,
+				dayEndUtcMs: dayEnd,
+				unit: "C",
+			}),
+		).toBe(12);
+		// Outside day window dropped
+		expect(
+			computeRoutineMetarHigh({
+				records: [mk(-60, 400), mk(-30, 400), mk(60, 50), mk(120, 50)],
+				dayStartUtcMs: dayStart,
+				dayEndUtcMs: dayEnd,
+				unit: "C",
+			}),
+		).toBe(5);
+	});
+
+	it("parses Polymarket resolutionSource ICAO/day windows, ranges, negatives, and skips top-tail brackets", () => {
+		const vilk = parseWeatherMarketSpec({
+			resolutionSource:
+				"https://aviationweather.gov/api/data/metar?ids=VILK&format=raw&date=2026-12-27T21:30:00Z&hours=30",
+			groupItemTitle: "22°C",
+		});
+		expect(vilk).toEqual({
+			icao: "VILK",
+			dayStartUtcMs: Date.parse("2026-12-26T18:30:00Z"),
+			dayEndUtcMs: Date.parse("2026-12-27T18:30:00Z"),
+			unit: "C",
+			bracketMaxInclusive: 22,
+		});
+		expect(
+			parseWeatherMarketSpec({
+				resolutionSource:
+					"https://aviationweather.gov/api/data/metar?ids=KMIA&format=raw&date=2026-12-28T08:00:00Z&hours=30",
+				groupItemTitle: "80°F to 81°F",
+			})?.bracketMaxInclusive,
+		).toBe(81);
+		expect(
+			parseWeatherMarketSpec({
+				resolutionSource:
+					"https://aviationweather.gov/api/data/metar?ids=KLGA&format=raw&date=2026-12-27T08:00:00Z&hours=30",
+				question: "Will NYC be between −5 and −4°F?",
+			}),
+		).toMatchObject({ unit: "F", bracketMaxInclusive: -4 });
+		expect(
+			parseWeatherMarketSpec({
+				resolutionSource:
+					"https://aviationweather.gov/api/data/metar?ids=RJTT&format=raw&date=2026-12-27T18:00:00Z&hours=30",
+				groupItemTitle: "11°C or higher",
+			}),
+		).toBeNull();
+		expect(
+			parseWeatherMarketSpec({
+				resolutionSource:
+					"https://example.com/api/data/metar?ids=RJTT&date=2026-12-27T18:00:00Z",
+				groupItemTitle: "8°C",
+			}),
+		).toBeNull();
+	});
+
+	it("isolates monotonic cache by (icao, dayStart, dayEnd, unit) and logs metar_poll_failed on outage", async () => {
+		const logger = noopLogger();
+		const updates: number[] = [];
+		let failNext = false;
+		const feed = createMetarWeatherFeed({
+			logger,
+			pollMs: 600_000,
+			now: () => NOW,
+			fetchFn: async () => {
+				if (failNext) return new Response("err", { status: 503 });
+				return new Response(
+					JSON.stringify([
+						{
+							icaoId: "RJTT",
+							obsTime: Math.floor(Date.parse("2026-12-26T06:00:00Z") / 1_000),
+							metarType: "METAR",
+							rawOb: "METAR RJTT 260600Z 15/10 RMK T01500100",
+						},
+						{
+							icaoId: "RJTT",
+							obsTime: Math.floor(Date.parse("2026-12-26T07:00:00Z") / 1_000),
+							metarType: "METAR",
+							rawOb: "METAR RJTT 260700Z 15/10 RMK T01500100",
+						},
+					]),
+					{ status: 200 },
+				);
+			},
+		});
+		const day1 = feed.register(
+			{
+				icao: "RJTT",
+				dayStartUtcMs: Date.parse("2026-12-25T15:00:00Z"),
+				dayEndUtcMs: Date.parse("2026-12-26T15:00:00Z"),
+				unit: "C",
+				bracketMaxInclusive: 12,
+			},
+			(ts) => updates.push(ts),
+		);
+		const day2 = feed.register(
+			{
+				icao: "RJTT",
+				dayStartUtcMs: Date.parse("2026-12-26T15:00:00Z"),
+				dayEndUtcMs: Date.parse("2026-12-27T15:00:00Z"),
+				unit: "C",
+				bracketMaxInclusive: 8,
+			},
+			(ts) => updates.push(ts),
+		);
+		await vi.waitFor(() => {
+			expect(day1.current()?.observedHigh).toBe(15);
+		});
+		expect(day2.current()).toBeNull();
+		expect(updates).toHaveLength(1);
+		day1.stop();
+		day2.stop();
+
+		failNext = true;
+		const subFail = feed.register(
+			{
+				icao: "KMIA",
+				dayStartUtcMs: Date.parse("2026-12-26T05:00:00Z"),
+				dayEndUtcMs: Date.parse("2026-12-27T05:00:00Z"),
+				unit: "F",
+				bracketMaxInclusive: 80,
+			},
+			() => {},
+		);
+		await vi.waitFor(() => {
+			expect(logger.warn).toHaveBeenCalledWith(
+				expect.objectContaining({ phase: "metar_poll_failed" }),
+				expect.any(String),
+			);
+		});
+		expect(subFail.current()).toBeNull();
+		feed.close();
+	});
+
+	it("cancels open orders on weather_floor_eliminated even with stale book, quotes on equality, and round-trips input-v2 + contract schema", () => {
+		const openOrders = [
+			{
+				orderId: "ord-1",
+				tokenId: "yes-token",
+				side: "BUY" as const,
+				price: 0.48,
+				shares: 20,
+				placedAtMs: NOW - 5_000,
+			},
+		];
+		const eliminated = planRewardsMakerQuotes({
+			input: baseInput({
+				openOrders,
+				bookObservedAtMs: NOW - 120_000, // stale book must not block cancel
+				weatherFloor: {
+					unit: "C",
+					bracketMaxInclusive: 13,
+					observedHigh: 14,
+				},
+				weatherObservedAtMs: NOW - 1_000,
+			}),
+			config: baseConfig(),
+		});
+		expect(eliminated.status).toBe("skipped");
+		expect(eliminated.reason).toBe("weather_floor_eliminated");
+		expect(eliminated.orders).toHaveLength(0);
+		expect(eliminated.cancellations.map((c) => c.orderId)).toEqual(["ord-1"]);
+
+		const equalHigh = planRewardsMakerQuotes({
+			input: baseInput({
+				weatherFloor: {
+					unit: "C",
+					bracketMaxInclusive: 13,
+					observedHigh: 13,
+				},
+				weatherObservedAtMs: NOW - 1_000,
+			}),
+			config: baseConfig(),
+		});
+		expect(equalHigh.status).toBe("ready");
+
+		const inp = baseInput({
+			weatherFloor: { unit: "F", bracketMaxInclusive: 81, observedHigh: 80 },
+			weatherObservedAtMs: NOW - 2_000,
+		});
+		const { facts, runFacts } = splitRewardsMakerInput(inp);
+		expect(joinRewardsMakerInput(facts, runFacts)).toEqual(inp);
+
+		const def = ALGORITHM_DEFINITIONS[REWARDS_MAKER_ALGORITHM_ID];
+		expect(def.codeVersion).toBe("rewards-maker/v1");
+		expect(def.inputContractVersion).toBe("rewards-maker-input-v2");
+
+		expect(
+			PolyRewardsCandidateSchema.safeParse({
+				conditionId: "0xabc",
+				rank: 1,
+				eventSlug: "highest-temp-tokyo",
+				marketSlug: "8c",
+				question: "Will Tokyo be 8C?",
+				category: "weather_daily",
+				polymarketUrl: "https://polymarket.com/event/highest-temp-tokyo",
+				outcomes: ["Yes", "No"],
+				tokenIds: ["1", "2"],
+				mid: 0.5,
+				bestBid: 0.48,
+				bestAsk: 0.52,
+				feesEnabled: false,
+				endDateIso: "2026-12-27T12:00:00.000Z",
+				resolutionSource:
+					"https://aviationweather.gov/api/data/metar?ids=RJTT&format=raw&date=2026-12-27T18:00:00Z&hours=30",
+				groupItemTitle: "8°C",
+				volume24hUsd: 1000,
+				liquidityUsd: 2000,
+				metrics: {
+					dailyRateUsd: 20,
+					maxSpreadCents: 4.5,
+					minSizeShares: 20,
+					poolScoreProxy: 10,
+					quoteOffsetCents: 1.5,
+					modeledSharesPerSide: 20,
+					grossDailyRewardUsd: 5,
+					max1mJumpCents: 2,
+					jumps3cPerDay: 0,
+					jumpAdverseCostUsd: 0.5,
+					netExpectedDailyUsd: 4.5,
+					spreadCents: 4,
+					hoursToExpiry: 12,
+				},
+			}).success,
+		).toBe(true);
 	});
 });
