@@ -16,6 +16,7 @@ export {
 	POLYMARKET_US_ROOT_URL,
 } from "@/shared/geo/venue-links";
 export {
+	type AlgorithmApplyGeoDecision,
 	CLOSE_ONLY_COUNTRIES,
 	type CountryClass,
 	classifyCountryCode,
@@ -31,6 +32,7 @@ export {
 	type GeoDomainDecision,
 	type GeoRouteClass,
 	isIso2CountryClass,
+	NON_PROD_EXEMPT_ENVS,
 	OFAC_FULL_BLOCK_COUNTRIES,
 	PREZEROED_GEO_LABEL_TUPLES,
 	parseUsHostsEnv,

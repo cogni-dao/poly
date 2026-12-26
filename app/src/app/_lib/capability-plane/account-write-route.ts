@@ -21,10 +21,10 @@ import { NextResponse } from "next/server";
 import type { z } from "zod";
 
 import {
-  ACCOUNT_WRITE_HTTP_STATUS,
-  type AccountWriteHandler,
-  type AccountWriteOutcome,
-  executeAccountWrite,
+	ACCOUNT_WRITE_HTTP_STATUS,
+	type AccountWriteHandler,
+	type AccountWriteOutcome,
+	executeAccountWrite,
 } from "@/features/capability-plane";
 import type { EventName, RequestContext } from "@/shared/observability";
 
@@ -32,83 +32,95 @@ type SessionLike = { id: string } | null | undefined;
 
 /** Render a non-ok write outcome. Denied and not-found are one body (non-disclosing). */
 export function accountWriteRefusalResponse(
-  outcome: Exclude<AccountWriteOutcome<unknown>, { status: "ok" }>
+	outcome: Exclude<AccountWriteOutcome<unknown>, { status: "ok" }>,
 ): NextResponse {
-  switch (outcome.status) {
-    case "denied":
-    case "not_found":
-      return NextResponse.json(
-        { error: "not_found" },
-        { status: ACCOUNT_WRITE_HTTP_STATUS.not_found }
-      );
-    case "invalid_input":
-      return NextResponse.json(
-        {
-          error: "invalid_input",
-          code: outcome.code,
-          ...(outcome.message ? { message: outcome.message } : {}),
-        },
-        { status: ACCOUNT_WRITE_HTTP_STATUS.invalid_input }
-      );
-    case "conflict":
-      return NextResponse.json(
-        { error: outcome.message, code: outcome.code },
-        { status: ACCOUNT_WRITE_HTTP_STATUS.conflict }
-      );
-    default:
-      return NextResponse.json(
-        { error: "Internal server error" },
-        { status: ACCOUNT_WRITE_HTTP_STATUS.failed }
-      );
-  }
+	switch (outcome.status) {
+		case "denied":
+		case "not_found":
+			return NextResponse.json(
+				{ error: "not_found" },
+				{ status: ACCOUNT_WRITE_HTTP_STATUS.not_found },
+			);
+		case "invalid_input":
+			return NextResponse.json(
+				{
+					error: "invalid_input",
+					code: outcome.code,
+					...(outcome.message ? { message: outcome.message } : {}),
+				},
+				{ status: ACCOUNT_WRITE_HTTP_STATUS.invalid_input },
+			);
+		case "conflict":
+			return NextResponse.json(
+				{ error: outcome.message, code: outcome.code },
+				{ status: ACCOUNT_WRITE_HTTP_STATUS.conflict },
+			);
+		case "region_restricted":
+			return NextResponse.json(
+				{
+					error: "region_restricted",
+					code: outcome.code,
+					message: outcome.message,
+				},
+				{
+					status: ACCOUNT_WRITE_HTTP_STATUS.region_restricted,
+					headers: { "cache-control": "no-store" },
+				},
+			);
+		default:
+			return NextResponse.json(
+				{ error: "Internal server error" },
+				{ status: ACCOUNT_WRITE_HTTP_STATUS.failed },
+			);
+	}
 }
 
 type AccountWritePostConfig<TOperation extends AccountWriteOperation> = {
-  operation: TOperation;
-  /** Pass `resolveAppDb`; never a service-role handle. */
-  resolveDb: () => Database;
-  eventName: EventName;
-  handler: AccountWriteHandler<
-    z.infer<TOperation["input"]>,
-    z.infer<TOperation["output"]>
-  >;
+	operation: TOperation;
+	/** Pass `resolveAppDb`; never a service-role handle. */
+	resolveDb: () => Database;
+	eventName: EventName;
+	handler: AccountWriteHandler<
+		z.infer<TOperation["input"]>,
+		z.infer<TOperation["output"]>
+	>;
 };
 
 /**
  * Build the POST body for one account write. Wrap the result in `wrapRouteHandlerWithLogging({ auth: { mode: "required" } })`.
  */
 export function accountWritePostHandler<
-  TOperation extends AccountWriteOperation,
+	TOperation extends AccountWriteOperation,
 >(config: AccountWritePostConfig<TOperation>) {
-  return async (
-    ctx: RequestContext,
-    request: Request,
-    sessionUser: SessionLike
-  ): Promise<NextResponse> => {
-    if (!sessionUser) throw new Error("sessionUser required");
-    let rawInput: unknown;
-    try {
-      rawInput = await request.json();
-    } catch {
-      return NextResponse.json(
-        { error: "invalid_input", code: "invalid_json" },
-        { status: ACCOUNT_WRITE_HTTP_STATUS.invalid_input }
-      );
-    }
-    const outcome = await executeAccountWrite({
-      db: config.resolveDb(),
-      ctx,
-      operation: config.operation,
-      principalId: sessionUser.id,
-      rawInput,
-      eventName: config.eventName,
-      handler: config.handler,
-    });
-    if (outcome.status === "ok") {
-      return NextResponse.json(outcome.data, {
-        status: ACCOUNT_WRITE_HTTP_STATUS.ok,
-      });
-    }
-    return accountWriteRefusalResponse(outcome);
-  };
+	return async (
+		ctx: RequestContext,
+		request: Request,
+		sessionUser: SessionLike,
+	): Promise<NextResponse> => {
+		if (!sessionUser) throw new Error("sessionUser required");
+		let rawInput: unknown;
+		try {
+			rawInput = await request.json();
+		} catch {
+			return NextResponse.json(
+				{ error: "invalid_input", code: "invalid_json" },
+				{ status: ACCOUNT_WRITE_HTTP_STATUS.invalid_input },
+			);
+		}
+		const outcome = await executeAccountWrite({
+			db: config.resolveDb(),
+			ctx,
+			operation: config.operation,
+			principalId: sessionUser.id,
+			rawInput,
+			eventName: config.eventName,
+			handler: config.handler,
+		});
+		if (outcome.status === "ok") {
+			return NextResponse.json(outcome.data, {
+				status: ACCOUNT_WRITE_HTTP_STATUS.ok,
+			});
+		}
+		return accountWriteRefusalResponse(outcome);
+	};
 }

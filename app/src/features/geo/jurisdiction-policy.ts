@@ -568,15 +568,31 @@ export function evaluateGeoDomainAccess(input: {
 }
 
 /**
+ * Exact case-sensitive allowlist of non-production environments where strictly
+ * paper-only algorithm applies may bypass non-OFAC geo blocking (`bug.5353`).
+ * Every other value (missing, empty, prod typos, staging) fails closed.
+ */
+export const NON_PROD_EXEMPT_ENVS: ReadonlySet<string> = new Set([
+	"candidate-a",
+	"preview",
+	"local",
+]);
+
+export type AlgorithmApplyGeoDecision =
+	| { readonly allow: true }
+	| { readonly allow: "paper_only"; readonly reason: string }
+	| { readonly allow: false; readonly reason: string };
+
+/**
  * Determine whether an in-route `POST /api/v1/poly/account/algorithms` request
- * must be refused with HTTP 451. Fails closed on missing/unrecognized countryClass.
+ * must be refused with HTTP 451 or restricted to strictly paper-only accounts.
+ * Fails closed on missing/unrecognized countryClass or environment.
  */
 export function evaluateAlgorithmApplyGeo(input: {
 	readonly countryClassHeader: string | null;
 	readonly action: string | null;
-}):
-	| { readonly allow: true }
-	| { readonly allow: false; readonly reason: string } {
+	readonly environment?: string | null | undefined;
+}): AlgorithmApplyGeoDecision {
 	const raw = input.countryClassHeader;
 	const countryClass: CountryClass = isIso2CountryClass(raw)
 		? raw
@@ -592,6 +608,12 @@ export function evaluateAlgorithmApplyGeo(input: {
 	) {
 		if (input.action === "disable") {
 			return { allow: true };
+		}
+		if (
+			typeof input.environment === "string" &&
+			NON_PROD_EXEMPT_ENVS.has(input.environment)
+		) {
+			return { allow: "paper_only", reason: countryClass };
 		}
 		return { allow: false, reason: countryClass };
 	}
