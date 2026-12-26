@@ -74,7 +74,10 @@ export interface RewardsMakerLaneDeps {
 	readonly startSlot: (args: {
 		readonly candidate: RewardsMakerSlotCandidate;
 		readonly effectiveMarketCapUsd: number;
-		readonly reportSlotReason?: (reason: string) => void;
+		readonly reportSlotReason?: (
+			reason: string,
+			diagnostics?: Readonly<Record<string, unknown>>,
+		) => void;
 	}) => Promise<RewardsMakerSlotHandle>;
 	readonly onSlate?: (slate: PolyAlgorithmSlate) => void;
 	readonly logger: LoggerPort;
@@ -101,8 +104,16 @@ const DEFAULT_NEGATIVE_NET_EVICT_POLLS = 2;
 const DEFAULT_MARKET_COOLDOWN_MS = 10 * 60_000;
 const DEFAULT_MIN_REPOLL_INTERVAL_MS = 5_000;
 const MAX_ELIMINATED_CONDITIONS = 1_000;
+const CAP_EPS = 1e-6;
 // plan.ts enforces yesBid + noBid <= 1 - tick, so a full two-sided quote costs at most $1/share.
 const MAX_PAIR_COST_USD_PER_SHARE = 1;
+
+function minViableSlotBudgetUsd(policy: RewardsMakerControlPolicy): number {
+	return Math.min(
+		policy.config.marketCapUsd,
+		policy.config.sizeShares * MAX_PAIR_COST_USD_PER_SHARE,
+	);
+}
 
 function computeEffectiveSlotBudget(args: {
 	readonly policy: RewardsMakerControlPolicy;
@@ -115,10 +126,7 @@ function computeEffectiveSlotBudget(args: {
 		args.policy.market.kind === "condition"
 			? 1
 			: Math.max(1, Math.floor(args.policy.maxMarkets));
-	const minViableSlotUsd = Math.min(
-		args.policy.config.marketCapUsd,
-		args.policy.config.sizeShares * MAX_PAIR_COST_USD_PER_SHARE,
-	);
+	const minViableSlotUsd = minViableSlotBudgetUsd(args.policy);
 	const capFor = (slots: number) =>
 		Math.min(
 			args.policy.config.marketCapUsd,
@@ -276,6 +284,7 @@ export function startRewardsMakerLane(
 
 	const eliminatedConditions = new Set<string>();
 	const marketCooldownUntilMs = new Map<string, number>();
+	const capExhaustedCapUsd = new Map<string, number>();
 
 	let stopped = false;
 	let inFlight: Promise<void> | null = null;
@@ -294,6 +303,27 @@ export function startRewardsMakerLane(
 		}
 		eliminatedConditions.add(conditionId);
 		return true;
+	}
+
+	function recordCapExhausted(conditionId: string, capUsd: number): boolean {
+		const existing = capExhaustedCapUsd.get(conditionId);
+		if (existing !== undefined && existing >= capUsd - CAP_EPS) return false;
+		capExhaustedCapUsd.delete(conditionId);
+		while (capExhaustedCapUsd.size >= MAX_ELIMINATED_CONDITIONS) {
+			const oldest = capExhaustedCapUsd.keys().next().value;
+			if (oldest === undefined) break;
+			capExhaustedCapUsd.delete(oldest);
+		}
+		capExhaustedCapUsd.set(conditionId, capUsd);
+		return true;
+	}
+
+	function isCapExhaustedAt(
+		conditionId: string,
+		currentCapUsd: number,
+	): boolean {
+		const existing = capExhaustedCapUsd.get(conditionId);
+		return existing !== undefined && existing >= currentCapUsd - CAP_EPS;
 	}
 
 	function recordEviction(counts: Record<string, number>, reason: string) {
@@ -440,6 +470,11 @@ export function startRewardsMakerLane(
 			eligibleList.map((candidate) => [candidate.conditionId, candidate]),
 		);
 
+		const { targetSlots, effectiveMarketCapUsd } = computeEffectiveSlotBudget({
+			policy,
+			guard: deps.guard,
+		});
+
 		const evictedReasons: Record<string, number> = {};
 		let retainedGraceCount = 0;
 		const toStop: Array<{ conditionId: string; reason: string }> = [];
@@ -479,6 +514,11 @@ export function startRewardsMakerLane(
 			}
 			if ((marketCooldownUntilMs.get(conditionId) ?? 0) > nowMs) {
 				toStop.push({ conditionId, reason: "not_accepting_orders" });
+				continue;
+			}
+			// Compare against frozen entry.effectiveCapUsd (§12 Rev 2 B1), not new-slot effectiveMarketCapUsd.
+			if (isCapExhaustedAt(conditionId, entry.effectiveCapUsd)) {
+				toStop.push({ conditionId, reason: "market_cap_exhausted" });
 				continue;
 			}
 			const endMs = parseEndDateMs(
@@ -558,11 +598,6 @@ export function startRewardsMakerLane(
 			await entry.handle.stop();
 		}
 
-		const { targetSlots, effectiveMarketCapUsd } = computeEffectiveSlotBudget({
-			policy,
-			guard: deps.guard,
-		});
-
 		const activeEventSlugs = new Set<string>();
 		if (policy.market.kind === "rewards_ranked_universe") {
 			for (const entry of activeSlots.values()) {
@@ -585,6 +620,15 @@ export function startRewardsMakerLane(
 					if ((marketCooldownUntilMs.get(candidate.conditionId) ?? 0) > nowMs) {
 						continue;
 					}
+					if (isCapExhaustedAt(candidate.conditionId, effectiveMarketCapUsd)) {
+						continue;
+					}
+					if (
+						candidate.metrics.minSizeShares * MAX_PAIR_COST_USD_PER_SHARE >
+						effectiveMarketCapUsd + CAP_EPS
+					) {
+						continue;
+					}
 					const normSlug = normalizeEventSlug(candidate.eventSlug);
 					if (normSlug.length === 0 || activeEventSlugs.has(normSlug)) {
 						continue;
@@ -600,13 +644,16 @@ export function startRewardsMakerLane(
 					let assignedHandle: RewardsMakerSlotHandle | null = null;
 					const reportSlotReason =
 						policy.market.kind === "rewards_ranked_universe"
-							? (reason: string) => {
+							? (
+									reason: string,
+									diagnostics?: Readonly<Record<string, unknown>>,
+								) => {
+									const activeEntry = activeSlots.get(candidate.conditionId);
 									if (
 										stopped ||
 										!isCurrent() ||
 										assignedHandle === null ||
-										activeSlots.get(candidate.conditionId)?.handle !==
-											assignedHandle
+										activeEntry?.handle !== assignedHandle
 									) {
 										return;
 									}
@@ -627,8 +674,29 @@ export function startRewardsMakerLane(
 											);
 											requestRepoll();
 										}
+										return;
 									}
-									// Explicitly ignore market_cap_reached and all other reasons (§10.2 Rev 2).
+									// Distinguish filled per-market cap exhaustion at a viable slot cap from
+									// flat/low-headroom assignment-wide starvation (§12 Rev 2).
+									if (reason === "market_cap_reached") {
+										const heldCostUsd = diagnostics?.heldCostUsd;
+										const minViableSlotUsd = minViableSlotBudgetUsd(policy);
+										if (
+											typeof heldCostUsd === "number" &&
+											Number.isFinite(heldCostUsd) &&
+											heldCostUsd > CAP_EPS &&
+											activeEntry.effectiveCapUsd >= minViableSlotUsd - CAP_EPS
+										) {
+											if (
+												recordCapExhausted(
+													candidate.conditionId,
+													activeEntry.effectiveCapUsd,
+												)
+											) {
+												requestRepoll();
+											}
+										}
+									}
 								}
 							: undefined;
 					const handle = await deps.startSlot({
@@ -698,6 +766,7 @@ export function startRewardsMakerLane(
 				retained_grace_count: retainedGraceCount,
 				cooldown_count: marketCooldownUntilMs.size,
 				eliminated_count: eliminatedConditions.size,
+				cap_exhausted_count: capExhaustedCapUsd.size,
 			},
 			"rewards-maker slate refreshed",
 		);
