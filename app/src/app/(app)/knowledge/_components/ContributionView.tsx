@@ -32,7 +32,8 @@ import { RelativeTime } from "./RelativeTime";
 export function ContributionView({ id }: { readonly id: string }) {
 	const queryClient = useQueryClient();
 	const [actionError, setActionError] = useState<string | null>(null);
-	const [hasHtml, setHasHtml] = useState(false);
+	const [htmlForId, setHtmlForId] = useState<string | null>(null);
+	const hasHtml = htmlForId === id;
 
 	const query = useQuery({
 		queryKey: ["knowledge", "contribution", id],
@@ -151,7 +152,11 @@ export function ContributionView({ id }: { readonly id: string }) {
 						</span>
 						<ContributionDiff
 							contributionId={query.data.contributionId}
-							onLoaded={(diff) => setHasHtml(diffHasHtmlEntry(diff))}
+							onLoaded={(diff) =>
+								setHtmlForId(
+									diffHasHtmlEntry(diff) ? query.data.contributionId : null,
+								)
+							}
 						/>
 					</div>
 				</>

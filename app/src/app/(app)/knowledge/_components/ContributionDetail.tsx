@@ -59,14 +59,16 @@ export function ContributionDetail({
 	onMerge,
 	onReject,
 }: ContributionDetailProps): ReactElement {
-	const [hasHtml, setHasHtml] = useState(false);
+	const [htmlForId, setHtmlForId] = useState<string | null>(null);
+	const contributionId = item?.contributionId ?? null;
+	const hasHtml = contributionId !== null && htmlForId === contributionId;
 
 	return (
 		<Sheet
 			open={open}
 			onOpenChange={(o) => {
 				if (!o) {
-					setHasHtml(false);
+					setHtmlForId(null);
 				}
 				onOpenChange(o);
 			}}
@@ -124,7 +126,11 @@ export function ContributionDetail({
 							<Field label="Entries">
 								<ContributionDiff
 									contributionId={item.contributionId}
-									onLoaded={(diff) => setHasHtml(diffHasHtmlEntry(diff))}
+									onLoaded={(diff) =>
+										setHtmlForId(
+											diffHasHtmlEntry(diff) ? item.contributionId : null,
+										)
+									}
 								/>
 							</Field>
 

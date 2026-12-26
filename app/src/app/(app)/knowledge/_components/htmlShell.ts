@@ -8,13 +8,14 @@
  *   parent operator app in either mode. Caller passes the parent's resolved theme.
  * Scope: Pure string builders — no I/O, no React.
  * Invariants:
- *   - LIGHT_TOKEN_BLOCK / DARK_TOKEN_BLOCK align with `@cogni/ui-theme/theme.css`
- *     plus Poly brand overrides and `--surface-well` for recessed data-graph wells
- *     (story.5068). Drift = visual regressions. Bump in the same commit per spec
- *     TOKEN_BLOCK_PAIRED.
+ *   - LIGHT_TOKEN_BLOCK / DARK_TOKEN_BLOCK align with role names in `@cogni/ui-theme/theme.css`
+ *     plus Poly brand overrides, intentionally diverging on `--chart-*`, `--radius: 0.75rem`,
+ *     dark `--card: 224 22% 9.5%`, and dark `--destructive: 0 91% 71%` for card elevation and
+ *     legibility (story.5068). `--surface-well`, `--info`, and `--color-info` are shell-local
+ *     additions, and `--color-*` store raw HSL triplets for alpha syntax without nested `var()`.
  *   - UTILITY_CSS keeps all 15 baseline `.cogni-*` classes backward-compatible and
- *     adds theme-tokenized data-graph explainer layout utilities (story.5068 preview;
- *     pending upstream `knowledge-human-visuals` & `@cogni/knowledge-base-ui` package).
+ *     adds theme-tokenized data-graph explainer layout utilities (story.5068;
+ *     paired with upstream `knowledge-human-visuals` & `@cogni/knowledge-base-ui`).
  *   - Shell never references external `<link>` or `<script>` per spec SHELL_IS_INLINE.
  * Links: https://node-template.cognidao.org/knowledge/knowledge-human-visuals, https://poly.cognidao.org/work/items/story.5068
  * @internal
@@ -38,23 +39,23 @@ const LIGHT_TOKEN_BLOCK = `:root {
   --muted-foreground: 215 19% 35%;
   --accent: 212 39% 93.5%;
   --accent-foreground: 222 47% 11%;
-  --destructive: 0 74% 42%;
+  --destructive: 0 74% 39%;
   --border: 214 25% 84%;
   --input: 216 15% 55%;
   --ring: 160 65% 28%;
   --chart-1: 217 80% 46%;
   --chart-2: 160 68% 32%;
-  --chart-3: 32 90% 38%;
+  --chart-3: 26 90% 30%;
   --chart-4: 263 65% 50%;
   --chart-5: 345 75% 46%;
-  --success: 152 68% 28%;
-  --warning: 32 90% 36%;
-  --danger: 0 74% 42%;
-  --info: 217 80% 46%;
-  --color-success: 152 68% 28%;
-  --color-warning: 32 90% 36%;
-  --color-danger: 0 74% 42%;
-  --color-info: 217 80% 46%;
+  --success: 142 72% 23.5%;
+  --warning: 26 90% 30%;
+  --danger: 0 74% 39%;
+  --info: 217 91% 38%;
+  --color-success: 142 72% 23.5%;
+  --color-warning: 26 90% 30%;
+  --color-danger: 0 74% 39%;
+  --color-info: 217 91% 38%;
   --radius: 0.75rem;
   --font-sans: "Manrope", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
