@@ -68,6 +68,12 @@ export const MarketMakerConfigSchema = z
 		takerHedgeBandShares: z.number().min(0).max(10_000).optional(),
 		// Hedge-cap basis (bug.5273); absent = whole-token VWAP.
 		hedgeCapBasis: z.literal("unmatched").optional(),
+		// Opt-in v2 opening top-bid-sum cap (ABSENT_IS_OLD = disabled).
+		maxOpenTopBidSum: z.number().gt(0).lt(1).optional(),
+		// Opt-in v2 opening top-bid depth floor in USD per leg (ABSENT_IS_OLD = disabled).
+		minOpenBidDepthUsd: z.number().positive().optional(),
+		// Opt-in v2 opening elapsed-minutes cap since startedAtMs (ABSENT_IS_OLD = disabled).
+		maxOpenElapsedMinutes: z.number().gt(0).max(1_440).optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
@@ -130,6 +136,27 @@ export const MarketMakerConfigSchema = z
 				code: z.ZodIssueCode.custom,
 				path: ["maxFairPrice"],
 				message: "maxFairPrice must be greater than minFairPrice",
+			});
+		}
+		if (cfg.maxOpenTopBidSum !== undefined && cfg.engineVersion !== "v2") {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["maxOpenTopBidSum"],
+				message: 'maxOpenTopBidSum requires engineVersion "v2"',
+			});
+		}
+		if (cfg.minOpenBidDepthUsd !== undefined && cfg.engineVersion !== "v2") {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["minOpenBidDepthUsd"],
+				message: 'minOpenBidDepthUsd requires engineVersion "v2"',
+			});
+		}
+		if (cfg.maxOpenElapsedMinutes !== undefined && cfg.engineVersion !== "v2") {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["maxOpenElapsedMinutes"],
+				message: 'maxOpenElapsedMinutes requires engineVersion "v2"',
 			});
 		}
 	});

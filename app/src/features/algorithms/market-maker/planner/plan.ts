@@ -406,6 +406,29 @@ export interface MarketMakerConfig {
 	 * `engineVersion` "v1" or "v2" and `maxHedgePairSum`.
 	 */
 	readonly hedgeCapBasis?: "unmatched" | undefined;
+	/**
+	 * Opt-in `v2` opening top-bid-sum cap (`0 < maxOpenTopBidSum < 1`).
+	 * When `(topA.bid + topB.bid) / scale > maxOpenTopBidSum`, flat/unverified
+	 * markets refuse `pair_too_dear` (`open_top_bid_sum`); markets holding
+	 * verifiable unmatched heavy inventory keep only the risk-reducing light
+	 * hedge leg under `hedgeCapTicks`. Absent = disabled (`ABSENT_IS_OLD`).
+	 */
+	readonly maxOpenTopBidSum?: number | undefined;
+	/**
+	 * Opt-in `v2` opening L1 top-bid depth floor in USD per leg (`> 0`).
+	 * Fails closed to `0` when `bestBid`/`bestBidShares` is missing or invalid.
+	 * Hedge-exempt when carrying verifiable unmatched heavy inventory.
+	 * Absent = disabled (`ABSENT_IS_OLD`).
+	 */
+	readonly minOpenBidDepthUsd?: number | undefined;
+	/**
+	 * Opt-in `v2` opening elapsed-minutes cap since `game.startedAtMs`
+	 * (`0 < x <= 1_440`). When `(nowMs - startedAtMs) / 60_000 > maxOpenElapsedMinutes`,
+	 * flat/unverified markets refuse `game_over` (`open_late_game`); markets holding
+	 * verifiable unmatched heavy inventory keep only the risk-reducing light hedge
+	 * leg under `hedgeCapTicks`. Absent = disabled (`ABSENT_IS_OLD`).
+	 */
+	readonly maxOpenElapsedMinutes?: number | undefined;
 }
 
 export const DEFAULT_REQUOTE_TICKS = 2;
@@ -864,7 +887,20 @@ function validConfig(config: MarketMakerConfig): boolean {
 				config.maxHedgePairSum !== undefined)) &&
 		(config.engineVersion !== "v2" ||
 			config.maxHedgePairSum === undefined ||
-			config.hedgeCapBasis === "unmatched")
+			config.hedgeCapBasis === "unmatched") &&
+		(config.maxOpenTopBidSum === undefined ||
+			(typeof config.maxOpenTopBidSum === "number" &&
+				Number.isFinite(config.maxOpenTopBidSum) &&
+				config.maxOpenTopBidSum > 0 &&
+				config.maxOpenTopBidSum < 1 &&
+				config.engineVersion === "v2")) &&
+		(config.minOpenBidDepthUsd === undefined ||
+			(finitePositive(config.minOpenBidDepthUsd) &&
+				config.engineVersion === "v2")) &&
+		(config.maxOpenElapsedMinutes === undefined ||
+			(finitePositive(config.maxOpenElapsedMinutes) &&
+				config.maxOpenElapsedMinutes <= 1_440 &&
+				config.engineVersion === "v2"))
 	);
 }
 
@@ -1543,6 +1579,18 @@ type PairPricingResult = {
 	readonly heavyWithheldIdx?: 0 | 1 | null;
 	/** `v2`: `fairA` is outside `[minFairPrice, maxFairPrice]` while holding verifiable unmatched heavy inventory; heavy leg is withheld so only the capped light-leg hedge may quote. */
 	readonly extremeOddsHedgeOnly?: true;
+	/** `v2`: `(topA.bid + topB.bid) / scale > maxOpenTopBidSum`. */
+	readonly openBookTooTight?: true;
+	/** `v2`: `openBookTooTight` while holding verifiable unmatched heavy inventory; heavy leg is withheld so only the capped light-leg hedge may quote. */
+	readonly openBookTightHedgeOnly?: true;
+	/** `v2`: `min(topBidUsdA, topBidUsdB) < minOpenBidDepthUsd`. */
+	readonly openBidDepthTooThin?: true;
+	/** `v2`: `openBidDepthTooThin` while holding verifiable unmatched heavy inventory; heavy leg is withheld so only the capped light-leg hedge may quote. */
+	readonly openBidDepthThinHedgeOnly?: true;
+	/** `v2`: `(nowMs - startedAtMs) / 60_000 > maxOpenElapsedMinutes`. */
+	readonly openLateGame?: true;
+	/** `v2`: `openLateGame` while holding verifiable unmatched heavy inventory; heavy leg is withheld so only the capped light-leg hedge may quote. */
+	readonly openLateGameHedgeOnly?: true;
 	readonly capTicks: readonly (number | null)[];
 	readonly hedgeCapTicks: number | null;
 	/** `hedgeCapBasis` "unmatched" fell back to the whole-token cap: lots missing or inconsistent. */
@@ -1564,12 +1612,38 @@ type PairPricingResult = {
  * `extreme_odds` hedge-only withholding (`extremeOddsHedgeOnly`), and 2-pass
  * hard `sideExceedsInventoryCap` withholding (`BOUNDED_LOSS_FIRST`, bug.5325).
  */
+/**
+ * Shared `v2` elapsed-minutes check used by both `planTwoSidedQuotes` and
+ * `staleOwnedBids` so `SAME_RULE_NO_CHURN` holds for hedge-exempt quotes.
+ */
+export function isOpenLateGame(
+	game: Pick<MarketMakerGameState, "startedAtMs"> | null | undefined,
+	nowMs: number,
+	config: Partial<
+		Pick<MarketMakerConfig, "engineVersion" | "maxOpenElapsedMinutes">
+	>,
+): boolean {
+	if (
+		config.engineVersion !== "v2" ||
+		config.maxOpenElapsedMinutes === undefined ||
+		game === null ||
+		game === undefined ||
+		game.startedAtMs === null ||
+		!Number.isFinite(game.startedAtMs)
+	) {
+		return false;
+	}
+	return (
+		(nowMs - game.startedAtMs) / 60_000 > config.maxOpenElapsedMinutes + EPS
+	);
+}
+
 function pricePairBidsV2(
 	tokens: readonly [
 		Pick<MarketMakerTokenFacts, "tokenId"> &
-			Partial<Pick<MarketMakerTokenFacts, "metadata">>,
+			Partial<Pick<MarketMakerTokenFacts, "book" | "metadata">>,
 		Pick<MarketMakerTokenFacts, "tokenId"> &
-			Partial<Pick<MarketMakerTokenFacts, "metadata">>,
+			Partial<Pick<MarketMakerTokenFacts, "book" | "metadata">>,
 	],
 	topA: TickTop,
 	topB: TickTop,
@@ -1587,8 +1661,11 @@ function pricePairBidsV2(
 				| "hedgeCapBasis"
 				| "minFairPrice"
 				| "maxFairPrice"
+				| "maxOpenTopBidSum"
+				| "minOpenBidDepthUsd"
 			>
 		>,
+	openLateGame?: boolean,
 ): PairPricingResult | null {
 	const legs = v2LegBidTicks(topA, topB, scale, config);
 	if (legs === null) return null;
@@ -1608,6 +1685,47 @@ function pricePairBidsV2(
 		(config.maxFairPrice !== undefined && fairA > config.maxFairPrice + EPS);
 	const extremeOddsHedgeOnly =
 		isExtremeOdds &&
+		heavyIdx !== null &&
+		hedgeCapTicks !== null &&
+		!hedgeLotsUnknown;
+	const topBidSum = (topA.bid + topB.bid) / scale;
+	const openBookTooTight =
+		config.maxOpenTopBidSum !== undefined &&
+		topBidSum > config.maxOpenTopBidSum + EPS;
+	const openBookTightHedgeOnly =
+		openBookTooTight &&
+		heavyIdx !== null &&
+		hedgeCapTicks !== null &&
+		!hedgeLotsUnknown;
+	const topBidUsd = (
+		book: MarketMakerBookTop | null | undefined,
+		top: TickTop,
+	): number => {
+		const bidSh = book?.bestBidShares;
+		if (
+			!book ||
+			book.bestBid === null ||
+			bidSh === null ||
+			bidSh === undefined ||
+			!Number.isFinite(bidSh) ||
+			bidSh <= 0
+		) {
+			return 0;
+		}
+		return (top.bid / scale) * bidSh;
+	};
+	const openBidDepthTooThin =
+		config.minOpenBidDepthUsd !== undefined &&
+		Math.min(topBidUsd(tokens[0].book, topA), topBidUsd(tokens[1].book, topB)) <
+			config.minOpenBidDepthUsd - EPS;
+	const openBidDepthThinHedgeOnly =
+		openBidDepthTooThin &&
+		heavyIdx !== null &&
+		hedgeCapTicks !== null &&
+		!hedgeLotsUnknown;
+	const openLateGameActive = openLateGame === true;
+	const openLateGameHedgeOnly =
+		openLateGameActive &&
 		heavyIdx !== null &&
 		hedgeCapTicks !== null &&
 		!hedgeLotsUnknown;
@@ -1634,6 +1752,9 @@ function pricePairBidsV2(
 	};
 	let heavyWithheld =
 		extremeOddsHedgeOnly ||
+		openLateGameHedgeOnly ||
+		openBookTightHedgeOnly ||
+		openBidDepthThinHedgeOnly ||
 		(heavyIdx !== null &&
 			sideExceedsInventoryCap(
 				unmatchedShares[heavyIdx],
@@ -1676,6 +1797,16 @@ function pricePairBidsV2(
 		capDenom,
 		heavyWithheldIdx,
 		...(extremeOddsHedgeOnly ? { extremeOddsHedgeOnly: true as const } : {}),
+		...(openBookTooTight ? { openBookTooTight: true as const } : {}),
+		...(openBookTightHedgeOnly
+			? { openBookTightHedgeOnly: true as const }
+			: {}),
+		...(openBidDepthTooThin ? { openBidDepthTooThin: true as const } : {}),
+		...(openBidDepthThinHedgeOnly
+			? { openBidDepthThinHedgeOnly: true as const }
+			: {}),
+		...(openLateGameActive ? { openLateGame: true as const } : {}),
+		...(openLateGameHedgeOnly ? { openLateGameHedgeOnly: true as const } : {}),
 		capTicks: [null, null],
 		hedgeCapTicks,
 		...(hedgeLotsUnknown ? { hedgeLotsUnknown: true as const } : {}),
@@ -1833,9 +1964,12 @@ export function pricePairBids(
 				| "skewSharesPerTick"
 				| "minFairPrice"
 				| "maxFairPrice"
+				| "maxOpenTopBidSum"
+				| "minOpenBidDepthUsd"
 			>
 		>,
 	nowMs?: number,
+	openLateGame?: boolean,
 ): PairPricingResult | null {
 	const sumHoldings = (tokenId: string) => {
 		const rows = (account?.holdings ?? []).filter(
@@ -1883,6 +2017,7 @@ export function pricePairBids(
 			held,
 			unmatchedShares,
 			config,
+			openLateGame,
 		);
 	}
 	return pricePairBidsV0(topA, topB, scale, held, unmatchedShares, config);
@@ -2177,6 +2312,7 @@ function planQuotes(
 	}
 
 	const spreadTicks = [topA.ask - topA.bid, topB.ask - topB.bid];
+	const openLateGame = isOpenLateGame(input.game, nowMs, config);
 	const pricedLegs = pricePairBids(
 		[tokenA, tokenB],
 		topA,
@@ -2185,6 +2321,7 @@ function planQuotes(
 		input.account,
 		config,
 		nowMs,
+		openLateGame,
 	);
 	if (pricedLegs === null) {
 		return refuse(input, "spread_too_wide", "both_spreads", {
@@ -2231,6 +2368,23 @@ function planQuotes(
 		(config.maxFairPrice !== undefined && fairA > config.maxFairPrice + EPS);
 	if (extremeOdds && !(isV2 && pricedLegs.extremeOddsHedgeOnly)) {
 		return refuse(input, "extreme_odds", "fair_outside_band", priced);
+	}
+	if (isV2 && pricedLegs.openLateGame && !pricedLegs.openLateGameHedgeOnly) {
+		return refuse(input, "game_over", "open_late_game", priced);
+	}
+	if (
+		isV2 &&
+		pricedLegs.openBookTooTight &&
+		!pricedLegs.openBookTightHedgeOnly
+	) {
+		return refuse(input, "pair_too_dear", "open_top_bid_sum", priced);
+	}
+	if (
+		isV2 &&
+		pricedLegs.openBidDepthTooThin &&
+		!pricedLegs.openBidDepthThinHedgeOnly
+	) {
+		return refuse(input, "pair_too_dear", "open_bid_depth_thin", priced);
 	}
 	const allSides = [
 		{ token: tokenA, meta: metaA, top: topA, bidTicks: bidATicks },
@@ -2289,6 +2443,15 @@ function planQuotes(
 				unmatchedShares[heavyWithheldIdx] + CAP_DUST_SHARES;
 		if (isV2 && pricedLegs.extremeOddsHedgeOnly && !hedgeReducesRisk) {
 			return refuse(input, "extreme_odds", "fair_outside_band", priced);
+		}
+		if (isV2 && pricedLegs.openLateGameHedgeOnly && !hedgeReducesRisk) {
+			return refuse(input, "game_over", "open_late_game", priced);
+		}
+		if (isV2 && pricedLegs.openBookTightHedgeOnly && !hedgeReducesRisk) {
+			return refuse(input, "pair_too_dear", "open_top_bid_sum", priced);
+		}
+		if (isV2 && pricedLegs.openBidDepthThinHedgeOnly && !hedgeReducesRisk) {
+			return refuse(input, "pair_too_dear", "open_bid_depth_thin", priced);
 		}
 		const hedgeFloorAllowed =
 			hedgeReducesRisk &&
@@ -2522,7 +2685,13 @@ function planQuotes(
 				? "lean_floor"
 				: isV2 && pricedLegs.extremeOddsHedgeOnly
 					? "extreme_odds_hedge_only"
-					: "unmatched_shares"
+					: isV2 && pricedLegs.openLateGameHedgeOnly
+						? "open_late_game_hedge_only"
+						: isV2 && pricedLegs.openBookTightHedgeOnly
+							? "open_top_bid_sum_hedge_only"
+							: isV2 && pricedLegs.openBidDepthThinHedgeOnly
+								? "open_bid_depth_thin_hedge_only"
+								: "unmatched_shares"
 			: riskDetail !== null
 				? riskDetail
 				: pausedTokenIds.size > 0

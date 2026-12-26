@@ -6212,3 +6212,389 @@ describe("opt-in depthCollapsePauseMs (dc2_both) (task.1791071304)", () => {
 		}
 	});
 });
+
+describe("v2 hedge-exempt open-book & elapsed-clock guards (task.1791071314, RN1-D5)", () => {
+	const V2: MarketMakerConfig = {
+		observationSlots: 20,
+		lookaheadMs: 3_600_000,
+		firstEntryWindowMs: 30_000,
+		pairSum: 0.98,
+		levels: 1,
+		sizeShares: 5,
+		maxSpreadCents: 10,
+		inventoryCapShares: 5,
+		marketCapUsd: 60,
+		realizedLegCap: false,
+		engineVersion: "v2",
+		minFairPrice: 0.2,
+		maxFairPrice: 0.8,
+		maxUnhedgedCostUsd: 20,
+		maxHedgePairSum: 0.98,
+		hedgeCapBasis: "unmatched",
+	};
+
+	const heavyBelowCapAccount = (
+		lots = [{ shares: 2, costUsdc: 0.94 }],
+	): MarketMakerInput["account"] => ({
+		holdings: [{ tokenId: A, shares: 2, costUsdc: 0.94, lots }],
+		foreignExposure: [],
+		observedAtMs: NOW - 1_000,
+	});
+
+	const heavyAtCapAccount = (): MarketMakerInput["account"] => ({
+		holdings: [
+			{
+				tokenId: A,
+				shares: 5,
+				costUsdc: 2.35,
+				lots: [{ shares: 5, costUsdc: 2.35 }],
+			},
+		],
+		foreignExposure: [],
+		observedAtMs: NOW - 1_000,
+	});
+
+	const withBidShares = (
+		bidA: number,
+		askA: number,
+		bidB: number,
+		askB: number,
+		bidSharesA: number | null | undefined,
+		bidSharesB: number | null | undefined,
+		tickSize = 0.01,
+		startedAgoMinutes = 20,
+	): MarketMakerInput =>
+		input({
+			game: {
+				startedAtMs: NOW - startedAgoMinutes * 60_000,
+				ended: false,
+				period: "Q2",
+				observedAtMs: NOW - 5_000,
+			},
+			tokens: [
+				{
+					...token(A, "Lakers", bidA, askA, tickSize),
+					book: {
+						bestBid: bidA,
+						bestBidShares: bidSharesA as number | null,
+						bestAsk: askA,
+						bestAskShares: 80,
+						observedAtMs: NOW - 200,
+					},
+				},
+				{
+					...token(B, "Celtics", bidB, askB, tickSize),
+					book: {
+						bestBid: bidB,
+						bestBidShares: bidSharesB as number | null,
+						bestAsk: askB,
+						bestAskShares: 80,
+						observedAtMs: NOW - 200,
+					},
+				},
+			],
+		});
+
+	it("ABSENT_IS_OLD: omitting all 3 guards preserves base v2 output identically", () => {
+		const tightLateThin = withBidShares(0.49, 0.5, 0.5, 0.51, 10, 10, 0.01, 90);
+		const p1 = plan(tightLateThin, V2);
+		expect(p1.status).toBe("ready");
+		expect(p1.reason).toBe("quoted");
+		expect(p1.quotes).toHaveLength(2);
+	});
+
+	it("MarketMakerConfigSchema validates v2 bounds, rejects non-v2, and strictly rejects minOpenObi", async () => {
+		const { MarketMakerConfigSchema } = await import(
+			"@/features/algorithms/market-maker/definition"
+		);
+		expect(
+			MarketMakerConfigSchema.safeParse({
+				...V2,
+				maxOpenTopBidSum: 0.94,
+				minOpenBidDepthUsd: 75,
+				maxOpenElapsedMinutes: 45,
+			}).success,
+		).toBe(true);
+		expect(
+			MarketMakerConfigSchema.safeParse({
+				...V2,
+				maxOpenElapsedMinutes: 1_440,
+			}).success,
+		).toBe(true);
+
+		const v0Cfg = {
+			...DEFAULT_MARKET_MAKER_CONFIG,
+			engineVersion: "v0" as const,
+		};
+		const v1Cfg = {
+			...DEFAULT_MARKET_MAKER_CONFIG,
+			engineVersion: "v1" as const,
+		};
+		for (const base of [v0Cfg, v1Cfg]) {
+			for (const extra of [
+				{ maxOpenTopBidSum: 0.94 },
+				{ minOpenBidDepthUsd: 75 },
+				{ maxOpenElapsedMinutes: 45 },
+			]) {
+				const bad = { ...base, ...extra };
+				expect(MarketMakerConfigSchema.safeParse(bad).success).toBe(false);
+				expect(plan(input(), bad)).toMatchObject({
+					status: "blocked",
+					reason: "invalid_input",
+					detail: "config",
+				});
+			}
+		}
+
+		for (const extra of [
+			{ maxOpenTopBidSum: 0 },
+			{ maxOpenTopBidSum: 1 },
+			{ maxOpenTopBidSum: -0.1 },
+			{ minOpenBidDepthUsd: 0 },
+			{ minOpenBidDepthUsd: -5 },
+			{ maxOpenElapsedMinutes: 0 },
+			{ maxOpenElapsedMinutes: 1_441 },
+			{ maxOpenElapsedMinutes: -1 },
+			{ minOpenObi: 0.25 } as unknown as Partial<MarketMakerConfig>,
+		]) {
+			expect(
+				MarketMakerConfigSchema.safeParse({ ...V2, ...extra }).success,
+			).toBe(false);
+		}
+		for (const bad of [
+			{ ...V2, maxOpenTopBidSum: 0 },
+			{ ...V2, maxOpenTopBidSum: 1 },
+			{ ...V2, minOpenBidDepthUsd: 0 },
+			{ ...V2, maxOpenElapsedMinutes: 1_441 },
+		]) {
+			expect(plan(input(), bad)).toMatchObject({
+				status: "blocked",
+				reason: "invalid_input",
+				detail: "config",
+			});
+		}
+	});
+
+	it("flat markets refuse each guard and minOpenBidDepthUsd fails closed on missing/null/0 bestBidShares", () => {
+		const tight = withBidShares(0.48, 0.5, 0.48, 0.5, 200, 200, 0.01, 20);
+		expect(plan(tight, { ...V2, maxOpenTopBidSum: 0.94 })).toMatchObject({
+			status: "no_action",
+			reason: "pair_too_dear",
+			detail: "open_top_bid_sum",
+			quotes: [],
+		});
+		expect(plan(tight, { ...V2, maxOpenTopBidSum: 0.96 }).reason).toBe(
+			"quoted",
+		);
+
+		const late = withBidShares(0.46, 0.49, 0.46, 0.49, 200, 200, 0.01, 46);
+		expect(plan(late, { ...V2, maxOpenElapsedMinutes: 45 })).toMatchObject({
+			status: "no_action",
+			reason: "game_over",
+			detail: "open_late_game",
+			quotes: [],
+		});
+		expect(plan(late, { ...V2, maxOpenElapsedMinutes: 46 }).reason).toBe(
+			"quoted",
+		);
+
+		const thin = withBidShares(0.46, 0.49, 0.46, 0.49, 100, 200, 0.01, 20); // $46 vs $92
+		expect(plan(thin, { ...V2, minOpenBidDepthUsd: 50 })).toMatchObject({
+			status: "no_action",
+			reason: "pair_too_dear",
+			detail: "open_bid_depth_thin",
+			quotes: [],
+		});
+		expect(plan(thin, { ...V2, minOpenBidDepthUsd: 46 }).reason).toBe("quoted");
+
+		for (const badSh of [undefined, null, 0, -1, Number.NaN]) {
+			const missing = withBidShares(
+				0.46,
+				0.49,
+				0.46,
+				0.49,
+				badSh,
+				200,
+				0.01,
+				20,
+			);
+			expect(plan(missing, { ...V2, minOpenBidDepthUsd: 1 })).toMatchObject({
+				status: "no_action",
+				reason: "pair_too_dear",
+				detail: "open_bid_depth_thin",
+				quotes: [],
+			});
+		}
+	});
+
+	it("hedge-exempts light leg both below cap and at cap, refuses when hedgeLotsUnknown", () => {
+		const cases = [
+			{
+				label: "late_game",
+				inp: withBidShares(0.47, 0.49, 0.49, 0.51, 300, 300, 0.01, 50),
+				cfg: { ...V2, maxOpenElapsedMinutes: 45 },
+				refuseReason: "game_over",
+				refuseDetail: "open_late_game",
+				hedgeDetail: "open_late_game_hedge_only",
+			},
+			{
+				label: "top_bid_sum",
+				inp: withBidShares(0.48, 0.5, 0.48, 0.5, 300, 300, 0.01, 20),
+				cfg: { ...V2, maxOpenTopBidSum: 0.94 },
+				refuseReason: "pair_too_dear",
+				refuseDetail: "open_top_bid_sum",
+				hedgeDetail: "open_top_bid_sum_hedge_only",
+			},
+			{
+				label: "bid_depth_thin",
+				inp: withBidShares(0.47, 0.49, 0.49, 0.51, 20, 300, 0.01, 20),
+				cfg: { ...V2, minOpenBidDepthUsd: 75 },
+				refuseReason: "pair_too_dear",
+				refuseDetail: "open_bid_depth_thin",
+				hedgeDetail: "open_bid_depth_thin_hedge_only",
+			},
+		] as const;
+
+		for (const c of cases) {
+			// Wait: size=5 at bidB=0.49 -> 5*0.49 = 2.45 > 2 unmatched, so below-cap hedgeReducesRisk uses 3 sh or heavy=3 sh.
+			const belowCap3 = {
+				holdings: [
+					{
+						tokenId: A,
+						shares: 3,
+						costUsdc: 1.41,
+						lots: [{ shares: 3, costUsdc: 1.41 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW - 1_000,
+			};
+			const belowRes = plan({ ...c.inp, account: belowCap3 }, c.cfg);
+			expect(belowRes.status).toBe("ready");
+			expect(belowRes.reason).toBe("inventory_cap");
+			expect(belowRes.detail).toBe(c.hedgeDetail);
+			expect(belowRes.quotes.map((q) => q.tokenId)).toEqual([B]);
+			expect(belowRes.quotes[0]?.limitPrice).toBeLessThanOrEqual(0.51);
+
+			// At cap (5 sh unmatched on A) -> hedge-only light leg B quotes.
+			const atCapRes = plan({ ...c.inp, account: heavyAtCapAccount() }, c.cfg);
+			expect(atCapRes.status).toBe("ready");
+			expect(atCapRes.reason).toBe("inventory_cap");
+			expect(atCapRes.detail).toBe(c.hedgeDetail);
+			expect(atCapRes.quotes.map((q) => q.tokenId)).toEqual([B]);
+
+			// Missing lots (hedgeLotsUnknown) -> cannot verify FIFO cap -> refuses cleanly.
+			const unknownLots = {
+				holdings: [{ tokenId: A, shares: 5, costUsdc: 2.35 }],
+				foreignExposure: [],
+				observedAtMs: NOW - 1_000,
+			};
+			expect(plan({ ...c.inp, account: unknownLots }, c.cfg)).toMatchObject({
+				status: "no_action",
+				reason: c.refuseReason,
+				detail: c.refuseDetail,
+				quotes: [],
+			});
+
+			// Below-cap where size=5 leaves risk > unmatched (2 sh heavy, 5 sh * 0.49 = 2.45 > 2) -> refuses.
+			expect(
+				plan({ ...c.inp, account: heavyBelowCapAccount() }, c.cfg),
+			).toMatchObject({
+				status: "no_action",
+				reason: c.refuseReason,
+				detail: c.refuseDetail,
+				quotes: [],
+			});
+		}
+	});
+
+	it("Gate 5 parity: scale=100 (0.01) and scale=1000 (0.001) match identically", () => {
+		for (const tickSize of [0.01, 0.001]) {
+			const tight = withBidShares(0.48, 0.5, 0.48, 0.5, 200, 200, tickSize, 20);
+			expect(plan(tight, { ...V2, maxOpenTopBidSum: 0.94 })).toMatchObject({
+				reason: "pair_too_dear",
+				detail: "open_top_bid_sum",
+			});
+			expect(plan(tight, { ...V2, maxOpenTopBidSum: 0.96 }).reason).toBe(
+				"quoted",
+			);
+
+			const thin = withBidShares(
+				0.46,
+				0.49,
+				0.46,
+				0.49,
+				100,
+				200,
+				tickSize,
+				20,
+			);
+			expect(plan(thin, { ...V2, minOpenBidDepthUsd: 50 })).toMatchObject({
+				reason: "pair_too_dear",
+				detail: "open_bid_depth_thin",
+			});
+			expect(plan(thin, { ...V2, minOpenBidDepthUsd: 46 }).reason).toBe(
+				"quoted",
+			);
+		}
+	});
+
+	it("staleOwnedBids SAME_RULE_NO_CHURN parity for all 3 open guards below inventory cap", () => {
+		const belowCap3: MarketMakerInput["account"] = {
+			holdings: [
+				{
+					tokenId: A,
+					shares: 3,
+					costUsdc: 1.41,
+					lots: [{ shares: 3, costUsdc: 1.41 }],
+				},
+			],
+			foreignExposure: [],
+			observedAtMs: NOW - 1_000,
+		};
+		const cases = [
+			{
+				inp: {
+					...withBidShares(0.47, 0.49, 0.49, 0.51, 300, 300, 0.01, 50),
+					account: belowCap3,
+				},
+				cfg: { ...V2, maxOpenElapsedMinutes: 45 },
+			},
+			{
+				inp: {
+					...withBidShares(0.48, 0.5, 0.48, 0.5, 300, 300, 0.01, 20),
+					account: belowCap3,
+				},
+				cfg: { ...V2, maxOpenTopBidSum: 0.94 },
+			},
+			{
+				inp: {
+					...withBidShares(0.47, 0.49, 0.49, 0.51, 20, 300, 0.01, 20),
+					account: belowCap3,
+				},
+				cfg: { ...V2, minOpenBidDepthUsd: 75 },
+			},
+		] as const;
+
+		for (const c of cases) {
+			const result = plan(c.inp, c.cfg);
+			expect(result.status).toBe("ready");
+			expect(result.quotes).toHaveLength(1);
+			const placed = result.quotes[0];
+			expect(placed).toBeDefined();
+			if (!placed) continue;
+			expect(
+				staleOwnedBids(
+					{
+						nowMs: c.inp.nowMs,
+						tokens: c.inp.tokens,
+						account: c.inp.account,
+						game: c.inp.game,
+						ownOrders: [order("hedge-1", placed.tokenId, placed.limitPrice)],
+					},
+					c.cfg,
+				),
+			).toEqual([]);
+		}
+	});
+});

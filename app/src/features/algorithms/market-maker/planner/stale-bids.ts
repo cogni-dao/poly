@@ -33,6 +33,7 @@
 import {
 	ageIsFresh,
 	asymmetricCancelFairTicks,
+	isOpenLateGame,
 	isV1BidStale,
 	legBidTicks,
 	MARKET_MAKER_STALE_AFTER_MS,
@@ -52,13 +53,15 @@ export const MARKET_MAKER_STALE_CHECK_VERSION = "market-maker/stale-bids-v1";
 /**
  * Owned bids the latest book made stale, as cancel directives with reason
  * `stale_bid`. Reads `nowMs`, both tokens' book and metadata, and `ownOrders`;
- * under `v2`, `account` (when supplied) and `minFairPrice`/`maxFairPrice` drive
+ * under `v2`, `account` (when supplied), `game` (when supplied),
+ * `minFairPrice`/`maxFairPrice`, and the opt-in open guards
+ * (`maxOpenTopBidSum`/`minOpenBidDepthUsd`/`maxOpenElapsedMinutes`) drive
  * inventory-aware light-leg hedge step-up, `maxHedgePairSum` capping, and
- * `extreme_odds` hedge-only parity so `SAME_RULE_NO_CHURN` holds.
+ * hedge-only parity so `SAME_RULE_NO_CHURN` holds.
  */
 export function staleOwnedBids(
 	input: Pick<MarketMakerInput, "nowMs" | "tokens" | "ownOrders"> &
-		Partial<Pick<MarketMakerInput, "account">>,
+		Partial<Pick<MarketMakerInput, "account" | "game">>,
 	config: Pick<MarketMakerConfig, "pairSum" | "maxSpreadCents"> &
 		Partial<
 			Pick<
@@ -71,6 +74,9 @@ export function staleOwnedBids(
 				| "hedgeCapBasis"
 				| "minFairPrice"
 				| "maxFairPrice"
+				| "maxOpenTopBidSum"
+				| "minOpenBidDepthUsd"
+				| "maxOpenElapsedMinutes"
 			>
 		>,
 ): MarketMakerCancel[] {
@@ -156,6 +162,7 @@ export function staleOwnedBids(
 						input.account,
 						config,
 						input.nowMs,
+						isOpenLateGame(input.game, input.nowMs, config),
 					)
 				: legBidTicks(topA, topB, scale, config);
 		if (legs === null) return [];
