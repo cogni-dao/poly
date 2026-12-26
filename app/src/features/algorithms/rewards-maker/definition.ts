@@ -20,7 +20,7 @@ import {
 import { REWARDS_MAKER_CONTROL } from "./control";
 import {
 	joinRewardsMakerInput,
-	REWARDS_MAKER_INPUT_CONTRACT_V1,
+	REWARDS_MAKER_INPUT_CONTRACT_V2,
 	type RewardsMakerRunFacts,
 	type RewardsMakerSplitFacts,
 	splitRewardsMakerInput,
@@ -77,6 +77,16 @@ export const RewardsMakerInputSchema = z
 		minOrderUsdc: nullableFinite,
 		rewardsMaxSpreadCents: finiteNumber.positive(),
 		rewardsMinSizeShares: finiteNumber.positive(),
+		weatherFloor: z
+			.object({
+				unit: z.enum(["C", "F"]),
+				bracketMaxInclusive: finiteNumber,
+				observedHigh: finiteNumber,
+			})
+			.strict()
+			.nullable()
+			.optional()
+			.default(null),
 		yesBook: RewardsMakerBookTopSchema.nullable(),
 		noBook: RewardsMakerBookTopSchema.nullable(),
 		holdings: z.array(
@@ -105,6 +115,7 @@ export const RewardsMakerInputSchema = z
 		bookObservedAtMs: nullableFinite,
 		metadataObservedAtMs: nullableFinite,
 		accountObservedAtMs: nullableFinite,
+		weatherObservedAtMs: nullableFinite.optional().default(null),
 	})
 	.strict();
 
@@ -143,8 +154,8 @@ export const rewardsMakerDefinition: AlgorithmDefinition<
 	RewardsMakerConfig
 > = Object.freeze({
 	algorithmId: REWARDS_MAKER_ALGORITHM_ID,
-	codeVersion: "rewards-maker/v0",
-	inputContractVersion: REWARDS_MAKER_INPUT_CONTRACT_V1,
+	codeVersion: "rewards-maker/v1",
+	inputContractVersion: REWARDS_MAKER_INPUT_CONTRACT_V2,
 	configSchemaVersion: "rewards-maker-config-v1",
 	nativeTrigger: "book_change",
 	parseInput: schemaParser(

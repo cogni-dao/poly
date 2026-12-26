@@ -37,6 +37,8 @@ export interface RewardsMakerSlotCandidate {
 	readonly outcomes: readonly [string, string];
 	readonly tokenIds: readonly [string, string];
 	readonly endDateIso: string | null;
+	readonly resolutionSource?: string | null | undefined;
+	readonly groupItemTitle?: string | null | undefined;
 	readonly liquidityUsd: number | null;
 	readonly metrics: {
 		readonly dailyRateUsd: number;

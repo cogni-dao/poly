@@ -20,6 +20,11 @@ import {
 	createPolymarketWsClient,
 	PolymarketClobPublicClient,
 } from "@cogni/poly-market-provider/adapters/polymarket";
+import {
+	createMetarWeatherFeed,
+	type MetarSlotSubscription,
+	parseWeatherMarketSpec,
+} from "@/adapters/server/market-data/metar-weather-feed";
 import type { RewardsMakerBookTop } from "@/features/algorithms/rewards-maker";
 import {
 	createRewardsMakerRuntime,
@@ -54,6 +59,9 @@ export interface RewardsMakerFeedInit {
 	readonly rewardsMaxSpreadCents: number;
 	readonly rewardsMinSizeShares: number;
 	readonly endDateMs: number | null;
+	readonly resolutionSource?: string | null;
+	readonly groupItemTitle?: string | null;
+	readonly question?: string | null;
 }
 
 export interface RewardsMakerSources {
@@ -141,6 +149,10 @@ export function createRewardsMakerSources(args: {
 		source: new PolymarketClobPublicClient(),
 		ttlMs: METADATA_TTL_MS,
 		logger: args.logger,
+	});
+	const metarFeed = createMetarWeatherFeed({
+		logger: args.logger,
+		now,
 	});
 
 	return {
@@ -283,8 +295,20 @@ export function createRewardsMakerSources(args: {
 			void refreshRestBooks();
 			void refreshMetadata();
 
+			const weatherSpec = parseWeatherMarketSpec({
+				resolutionSource: init.resolutionSource,
+				groupItemTitle: init.groupItemTitle,
+				question: init.question,
+			});
+			const metarSub: MetarSlotSubscription | null = weatherSpec
+				? metarFeed.register(weatherSpec, (observedAtMs) =>
+						notify(observedAtMs),
+					)
+				: null;
+
 			return {
 				current(): RewardsMakerMarketFacts {
+					const weatherState = metarSub?.current() ?? null;
 					return {
 						conditionId: init.conditionId,
 						yesTokenId: init.yesTokenId,
@@ -297,6 +321,13 @@ export function createRewardsMakerSources(args: {
 							rewardsMinSizeShares,
 							metadataMinOrderShares,
 						),
+						weatherFloor: weatherState
+							? {
+									unit: weatherState.unit,
+									bracketMaxInclusive: weatherState.bracketMaxInclusive,
+									observedHigh: weatherState.observedHigh,
+								}
+							: null,
 						yesBook,
 						noBook,
 						endDateMs,
@@ -305,6 +336,7 @@ export function createRewardsMakerSources(args: {
 								? Math.min(yesBookAtMs, noBookAtMs)
 								: null,
 						metadataObservedAtMs,
+						weatherObservedAtMs: weatherState?.observedAtMs ?? null,
 					};
 				},
 				subscribe(onChange) {
@@ -325,13 +357,17 @@ export function createRewardsMakerSources(args: {
 					clearInterval(restTimer);
 					clearInterval(metaTimer);
 					offBook();
+					metarSub?.stop();
 					stream.unsubscribeAsset(init.yesTokenId);
 					stream.unsubscribeAsset(init.noTokenId);
 					listeners.clear();
 				},
 			};
 		},
-		close: () => stream.close(),
+		close: async () => {
+			metarFeed.close();
+			await stream.close();
+		},
 	};
 }
 

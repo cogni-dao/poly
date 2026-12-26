@@ -38,6 +38,7 @@ import type {
 	RewardsMakerHolding,
 	RewardsMakerInput,
 	RewardsMakerOpenOrder,
+	RewardsMakerWeatherFloor,
 } from "../planner/plan";
 
 const DEFINITION = ALGORITHM_DEFINITIONS["poly.rewards-maker"];
@@ -60,11 +61,13 @@ export interface RewardsMakerMarketFacts {
 	readonly minOrderUsdc: number | null;
 	readonly rewardsMaxSpreadCents: number;
 	readonly rewardsMinSizeShares: number;
+	readonly weatherFloor: RewardsMakerWeatherFloor | null;
 	readonly yesBook: RewardsMakerBookTop | null;
 	readonly noBook: RewardsMakerBookTop | null;
 	readonly endDateMs: number | null;
 	readonly bookObservedAtMs: number | null;
 	readonly metadataObservedAtMs: number | null;
+	readonly weatherObservedAtMs: number | null;
 }
 
 export interface RewardsMakerRewardParamsUpdate {
@@ -259,6 +262,7 @@ export function createRewardsMakerRuntime(
 			minOrderUsdc: facts.minOrderUsdc,
 			rewardsMaxSpreadCents: facts.rewardsMaxSpreadCents,
 			rewardsMinSizeShares: facts.rewardsMinSizeShares,
+			weatherFloor: facts.weatherFloor,
 			yesBook: facts.yesBook,
 			noBook: facts.noBook,
 			holdings,
@@ -268,6 +272,7 @@ export function createRewardsMakerRuntime(
 			bookObservedAtMs: facts.bookObservedAtMs,
 			metadataObservedAtMs: facts.metadataObservedAtMs,
 			accountObservedAtMs: exposureObservedAtMs,
+			weatherObservedAtMs: facts.weatherObservedAtMs,
 		};
 
 		if (!ids.revisionValid || !ids.parsedConfig.success) {

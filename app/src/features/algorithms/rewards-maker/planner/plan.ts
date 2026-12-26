@@ -19,6 +19,7 @@ export const REWARDS_MAKER_REASONS = [
 	"inventory_skew_single_side",
 	"quote_hold",
 	"not_accepting_orders",
+	"weather_floor_eliminated",
 	"mid_out_of_boost_band",
 	"spread_outside_rewards_band",
 	"near_expiry",
@@ -76,6 +77,12 @@ export interface RewardsMakerOpenOrder {
 	readonly placedAtMs: number;
 }
 
+export interface RewardsMakerWeatherFloor {
+	readonly unit: "C" | "F";
+	readonly bracketMaxInclusive: number;
+	readonly observedHigh: number;
+}
+
 export interface RewardsMakerInput {
 	readonly conditionId: string;
 	readonly yesTokenId: string;
@@ -85,6 +92,7 @@ export interface RewardsMakerInput {
 	readonly minOrderUsdc: number | null;
 	readonly rewardsMaxSpreadCents: number;
 	readonly rewardsMinSizeShares: number;
+	readonly weatherFloor: RewardsMakerWeatherFloor | null;
 	readonly yesBook: RewardsMakerBookTop | null;
 	readonly noBook: RewardsMakerBookTop | null;
 	readonly holdings: readonly RewardsMakerHolding[];
@@ -94,6 +102,7 @@ export interface RewardsMakerInput {
 	readonly bookObservedAtMs: number | null;
 	readonly metadataObservedAtMs: number | null;
 	readonly accountObservedAtMs: number | null;
+	readonly weatherObservedAtMs: number | null;
 }
 
 export interface RewardsMakerDesiredOrder {
@@ -182,7 +191,10 @@ export function planRewardsMakerQuotes(args: {
 		input.rewardsMaxSpreadCents <= 0 ||
 		!Number.isFinite(input.rewardsMinSizeShares) ||
 		input.rewardsMinSizeShares <= 0 ||
-		!Number.isFinite(input.nowMs)
+		!Number.isFinite(input.nowMs) ||
+		(input.weatherFloor !== null &&
+			(!Number.isFinite(input.weatherFloor.bracketMaxInclusive) ||
+				!Number.isFinite(input.weatherFloor.observedHigh)))
 	) {
 		return {
 			status: "blocked",
@@ -200,6 +212,27 @@ export function planRewardsMakerQuotes(args: {
 			orders: [],
 			cancellations: cancelAllOpen(input.openOrders, "not_accepting_orders"),
 			diagnostics: {},
+		};
+	}
+
+	// Cancel immediately on eliminated daily temperature bracket even if book is quiet/stale.
+	if (
+		input.weatherFloor !== null &&
+		input.weatherFloor.observedHigh > input.weatherFloor.bracketMaxInclusive
+	) {
+		return {
+			status: "skipped",
+			reason: "weather_floor_eliminated",
+			orders: [],
+			cancellations: cancelAllOpen(
+				input.openOrders,
+				"weather_floor_eliminated",
+			),
+			diagnostics: {
+				unit: input.weatherFloor.unit,
+				bracketMaxInclusive: input.weatherFloor.bracketMaxInclusive,
+				observedHigh: input.weatherFloor.observedHigh,
+			},
 		};
 	}
 

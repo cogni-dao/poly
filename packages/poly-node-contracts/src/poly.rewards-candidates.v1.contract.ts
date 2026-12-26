@@ -96,6 +96,8 @@ export const PolyRewardsCandidateSchema = z.object({
 	bestAsk: z.number().finite().min(0).max(1),
 	feesEnabled: z.boolean().nullable(),
 	endDateIso: z.string().nullable(),
+	resolutionSource: z.string().nullable().optional(),
+	groupItemTitle: z.string().nullable().optional(),
 	volume24hUsd: z.number().finite().nonnegative().nullable(),
 	liquidityUsd: z.number().finite().nonnegative().nullable(),
 	metrics: PolyRewardsCandidateMetricsSchema,

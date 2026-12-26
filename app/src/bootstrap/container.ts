@@ -3314,6 +3314,9 @@ function createContainer(): Container {
 											endDateMs !== null && Number.isFinite(endDateMs)
 												? endDateMs
 												: null,
+										resolutionSource: candidate.resolutionSource ?? null,
+										groupItemTitle: candidate.groupItemTitle ?? null,
+										question: candidate.question,
 									});
 									const cancelOrders = executor.cancelOrdersWithOutcome;
 									const readTrades = executor.getOrderFillsFromTrades;

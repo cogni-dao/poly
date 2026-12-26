@@ -91,6 +91,7 @@ const GammaMarketSchema = z
 		slug: z.string().nullish(),
 		question: z.string().nullish(),
 		groupItemTitle: z.string().nullish(),
+		resolutionSource: z.string().nullish(),
 		outcomes: z.string().nullish(),
 		clobTokenIds: z.string().nullish(),
 		closed: z.boolean().nullish(),
@@ -109,6 +110,7 @@ const GammaMarketSchema = z
 					.object({
 						slug: z.string().nullish(),
 						title: z.string().nullish(),
+						resolutionSource: z.string().nullish(),
 					})
 					.passthrough(),
 			)
@@ -121,6 +123,7 @@ const GammaEventSchema = z
 		slug: z.string().min(1),
 		title: z.string().nullish(),
 		endDate: z.string().nullish(),
+		resolutionSource: z.string().nullish(),
 		markets: z.array(GammaMarketSchema).nullish(),
 	})
 	.passthrough();
@@ -198,11 +201,15 @@ interface RawRewardSeed {
 	readonly feesEnabled: boolean | null;
 	readonly closed: boolean | null;
 	readonly endDateMs: number | null;
+	readonly resolutionSource?: string | null;
+	readonly groupItemTitle?: string | null;
 	readonly volume24hUsd: number | null;
 	readonly liquidityUsd: number | null;
 }
 
-function toFiniteNumber(val: number | string | null | undefined): number | null {
+function toFiniteNumber(
+	val: number | string | null | undefined,
+): number | null {
 	if (val === null || val === undefined) return null;
 	const n = typeof val === "number" ? val : Number(val);
 	return Number.isFinite(n) ? n : null;
@@ -255,7 +262,9 @@ export function isSportsMarket(
 	) {
 		return true;
 	}
-	const text = normalizeTokenText(`${eventSlug} ${marketSlug ?? ""} ${question}`);
+	const text = normalizeTokenText(
+		`${eventSlug} ${marketSlug ?? ""} ${question}`,
+	);
 	return SPORTS_TOKEN_RE.test(text);
 }
 
@@ -351,6 +360,7 @@ export function createRewardsUniverseSource(
 		raw: unknown,
 		fallbackEventSlug?: string,
 		fallbackEndDate?: string | null,
+		fallbackResolutionSource?: string | null,
 	): RawRewardSeed | null {
 		const parsed = GammaMarketSchema.safeParse(raw);
 		if (!parsed.success) return null;
@@ -400,6 +410,12 @@ export function createRewardsUniverseSource(
 			feesEnabled: m.feesEnabled ?? null,
 			closed: m.closed ?? null,
 			endDateMs: Number.isFinite(endDateMs) ? endDateMs : null,
+			resolutionSource:
+				m.resolutionSource?.trim() ||
+				m.events?.[0]?.resolutionSource?.trim() ||
+				fallbackResolutionSource?.trim() ||
+				null,
+			groupItemTitle: m.groupItemTitle?.trim() || null,
 			volume24hUsd: toNonNegativeNumber(m.volume24hr),
 			liquidityUsd:
 				toNonNegativeNumber(m.liquidityNum) ?? toNonNegativeNumber(m.liquidity),
@@ -412,9 +428,7 @@ export function createRewardsUniverseSource(
 			let succeededSources = 0;
 
 			// Source 1: Active daily weather events (primary uncrowded MM-A supply).
-			const weatherPromise = (async (): Promise<
-				Map<string, RawRewardSeed>
-			> => {
+			const weatherPromise = (async (): Promise<Map<string, RawRewardSeed>> => {
 				const local = new Map<string, RawRewardSeed>();
 				const raw = await fetchJsonWithTimeout(
 					fetchFn,
@@ -427,7 +441,12 @@ export function createRewardsUniverseSource(
 					if (!evParsed.success) continue;
 					const ev = evParsed.data;
 					for (const m of ev.markets ?? []) {
-						const seed = parseGammaMarketSeed(m, ev.slug, ev.endDate ?? null);
+						const seed = parseGammaMarketSeed(
+							m,
+							ev.slug,
+							ev.endDate ?? null,
+							ev.resolutionSource ?? null,
+						);
 						if (seed) local.set(seed.conditionId, seed);
 					}
 				}
@@ -543,7 +562,11 @@ export function createRewardsUniverseSource(
 				gammaTopPromise,
 				samplingPromise,
 			]);
-			const names = ["gamma_weather", "gamma_markets", "clob_sampling"] as const;
+			const names = [
+				"gamma_weather",
+				"gamma_markets",
+				"clob_sampling",
+			] as const;
 			for (let i = 0; i < settled.length; i += 1) {
 				const res = settled[i];
 				if (res?.status === "fulfilled") {
@@ -584,7 +607,9 @@ export function createRewardsUniverseSource(
 
 			// Prioritize weather daily pools + high daily-rate-per-minSize non-sports pools.
 			const allSeeds = [...seeds.values()]
-				.filter((s) => !s.isSports && s.minSizeShares <= 100 && s.dailyRateUsd >= 5)
+				.filter(
+					(s) => !s.isSports && s.minSizeShares <= 100 && s.dailyRateUsd >= 5,
+				)
 				.sort((a, b) => {
 					const wa = a.category === "weather_daily" ? 1 : 0;
 					const wb = b.category === "weather_daily" ? 1 : 0;
@@ -607,7 +632,11 @@ export function createRewardsUniverseSource(
 				.map((s) => s.conditionId);
 			if (toHydrateIds.length > 0) {
 				const chunks: string[][] = [];
-				for (let i = 0; i < toHydrateIds.length; i += GAMMA_HYDRATE_CHUNK_SIZE) {
+				for (
+					let i = 0;
+					i < toHydrateIds.length;
+					i += GAMMA_HYDRATE_CHUNK_SIZE
+				) {
 					chunks.push(toHydrateIds.slice(i, i + GAMMA_HYDRATE_CHUNK_SIZE));
 				}
 				const hydrated = new Map<
@@ -619,6 +648,8 @@ export function createRewardsUniverseSource(
 						liquidityUsd: number | null;
 						closed: boolean | null;
 						acceptingOrders: boolean | null;
+						resolutionSource: string | null;
+						groupItemTitle: string | null;
 					}
 				>();
 				let hydrateFailures = 0;
@@ -649,6 +680,8 @@ export function createRewardsUniverseSource(
 										toNonNegativeNumber(m.liquidity),
 									closed: m.closed ?? null,
 									acceptingOrders: m.acceptingOrders ?? null,
+									resolutionSource: m.resolutionSource?.trim() || null,
+									groupItemTitle: m.groupItemTitle?.trim() || null,
 								});
 							}
 							return true;
@@ -661,7 +694,9 @@ export function createRewardsUniverseSource(
 					if (!ok) hydrateFailures += 1;
 				}
 				if (hydrateFailures > 0) {
-					warnings.push(`gamma_event_hydrate_partial_failures:${hydrateFailures}`);
+					warnings.push(
+						`gamma_event_hydrate_partial_failures:${hydrateFailures}`,
+					);
 				}
 				toEnrich = toEnrich
 					.map((seed) => {
@@ -682,6 +717,8 @@ export function createRewardsUniverseSource(
 							closed: meta.closed ?? seed.closed,
 							volume24hUsd: meta.volume24hUsd ?? seed.volume24hUsd,
 							liquidityUsd: meta.liquidityUsd ?? seed.liquidityUsd,
+							resolutionSource: seed.resolutionSource ?? meta.resolutionSource,
+							groupItemTitle: seed.groupItemTitle ?? meta.groupItemTitle,
 						};
 					})
 					.filter((seed) => {
@@ -784,6 +821,8 @@ export function createRewardsUniverseSource(
 						feesEnabled: seed.feesEnabled,
 						closed: seed.closed,
 						endDateMs: seed.endDateMs,
+						resolutionSource: seed.resolutionSource ?? null,
+						groupItemTitle: seed.groupItemTitle ?? null,
 						volume24hUsd: seed.volume24hUsd,
 						liquidityUsd: seed.liquidityUsd,
 						bids,
