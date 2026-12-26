@@ -1186,18 +1186,18 @@ class Venue:
                 kind, iid=iid, token_id=token, condition_id=market.condition_id, epoch=self.feed.epoch(iid)
             )
 
-    def recorder_released(self, condition_id: str) -> None:
-        """The recorder let a market go (closed or 6 h): leave the shared
+    def recorder_released(self, condition_id: str, reason: str = "") -> None:
+        """The recorder let a market go (closed or TTL): leave the shared
         stream unless an account still holds it."""
         market = self.markets.get(condition_id)
         if self.slate is not None:
-            market = self.slate.on_release(condition_id) or market
+            market = self.slate.on_release(condition_id, reason) or market
         if market is None or condition_id in self.subscribed:
             return
         self.feed.unsubscribe(list(market.iids))
         self._mark_tokens("unsubscribe", market)
 
-    def slate_hold(self, market: Market) -> bool:
+    def slate_hold(self, market: Market, *, hold_seconds: Optional[float] = None) -> bool:
         """Record-only hold for the slate: the recorder holds the market and
         the shared stream carries its tokens. No account engine is touched, so
         no account sees them, and `subscribed` (the account-held set that
@@ -1206,7 +1206,7 @@ class Venue:
         if self.recorder.holds(cid):
             return False
         fresh = not self._feed_held(cid)
-        if not self.recorder.touch(market, feed_live=not fresh):
+        if not self.recorder.touch(market, feed_live=not fresh, hold_seconds=hold_seconds):
             return False
         if fresh:
             try:

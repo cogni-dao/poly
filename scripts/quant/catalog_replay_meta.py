@@ -82,6 +82,12 @@ GAMMA_KEEP = (
     "volumeNum",
     "liquidityNum",
     "negRisk",
+    "rewardsMaxSpread",
+    "rewardsMinSize",
+    "clobRewards",
+    "groupItemTitle",
+    "resolutionSource",
+    "feeSchedule",
 )
 # Query closed markets first (historical replay); fall back to default open query.
 _GAMMA_QUERIES = ({"closed": "true", "limit": "5"}, {})
@@ -627,6 +633,31 @@ def _winner_from_info(info: dict[str, Any], token_ids: list[str]) -> Optional[st
     return None
 
 
+def _to_finite_num_strict(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    val = _to_float(value)
+    return val if val is not None and math.isfinite(val) else None
+
+
+def _parse_clob_rewards_daily_rate(raw: Any) -> Optional[float]:
+    """Rule 5 parser: `[]` -> `0.0`; valid numeric list -> sum; else `None`."""
+    if not isinstance(raw, list):
+        return None
+    if len(raw) == 0:
+        return 0.0
+    total = 0.0
+    seen_valid = False
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        val = _to_finite_num_strict(entry.get("rewardsDailyRate"))
+        if val is not None:
+            total += val
+            seen_valid = True
+    return total if seen_valid else None
+
+
 def extract_meta(
     roots_spec: str,
     gamma_cache_path: Optional[Path] = None,
@@ -650,6 +681,7 @@ def extract_meta(
     sub_order_by_cond: dict[str, list[tuple[str, str]]] = defaultdict(list)
     seen_tokens_by_cond: dict[str, set[str]] = defaultdict(set)
     bytes_by_cond: dict[str, int] = defaultdict(int)
+    rewards_markers_by_cond: dict[str, list[tuple[int, int, dict[str, Any]]]] = defaultdict(list)
 
     for fs, root_path in roots:
         marker_starts: list[int] = []
@@ -674,6 +706,13 @@ def extract_meta(
                     marker_starts.append(ts)
                 elif kind == "boot_end":
                     marker_ends.append(ts)
+            if row.get("kind") == "rewards_params" and row.get("condition_id"):
+                cond_key = str(row["condition_id"]).lower()
+                detail_obj = _parse_json_obj(row.get("detail"))
+                if detail_obj:
+                    ts_val = int(ts) if isinstance(ts, int) and ts > 0 else 0
+                    seq_val = int(row.get("seq") or 0)
+                    rewards_markers_by_cond[cond_key].append((ts_val, seq_val, detail_obj))
             if row.get("kind") == "subscribe" and row.get("condition_id") and row.get("token_id"):
                 cond = str(row["condition_id"])
                 tok = str(row["token_id"])
@@ -884,12 +923,63 @@ def extract_meta(
         volume_usd = _to_float((g or {}).get("volumeNum"))
         liquidity_usd = _to_float((g or {}).get("liquidityNum"))
 
+        rm_rows = sorted(rewards_markers_by_cond.get(cond_key, ()), key=lambda item: (item[0], item[1]))
+        rewards_param_changes: list[dict[str, Any]] = []
+        for ts_ns, _seq, detail in rm_rows:
+            closed_val = detail.get("closed") if isinstance(detail.get("closed"), bool) else None
+            acc_val = detail.get("accepting_orders") if isinstance(detail.get("accepting_orders"), bool) else None
+            rewards_param_changes.append(
+                {
+                    "atMs": (ts_ns + 999_999) // 1_000_000,
+                    "dailyRateUsd": _to_finite_num_strict(detail.get("daily_rate_usd")),
+                    "maxSpreadCents": _to_finite_num_strict(detail.get("max_spread_cents")),
+                    "minSizeShares": _to_finite_num_strict(detail.get("min_size_shares")),
+                    "acceptingOrders": acc_val,
+                    "closed": closed_val,
+                    "takerFeeRate": _to_finite_num_strict(detail.get("taker_fee_rate")),
+                }
+            )
+        if rm_rows:
+            first_rm = rm_rows[0][2]
+            rewards_daily_rate_usd = _to_finite_num_strict(first_rm.get("daily_rate_usd"))
+            rewards_max_spread_cents = _to_finite_num_strict(first_rm.get("max_spread_cents"))
+            rewards_min_size_shares = _to_finite_num_strict(first_rm.get("min_size_shares"))
+            taker_fee_rate = _to_finite_num_strict(first_rm.get("taker_fee_rate"))
+            group_item_title = (
+                first_rm.get("group_item_title") if isinstance(first_rm.get("group_item_title"), str) else None
+            )
+            resolution_source = (
+                first_rm.get("resolution_source") if isinstance(first_rm.get("resolution_source"), str) else None
+            )
+            rewards_param_source = "marker"
+        elif g and any(k in g for k in ("clobRewards", "rewardsMaxSpread", "rewardsMinSize")):
+            rewards_daily_rate_usd = _parse_clob_rewards_daily_rate(g.get("clobRewards"))
+            rmax = _to_finite_num_strict(g.get("rewardsMaxSpread"))
+            rmin = _to_finite_num_strict(g.get("rewardsMinSize"))
+            rewards_max_spread_cents = rmax if rmax is not None and rmax > 0 else None
+            rewards_min_size_shares = rmin if rmin is not None and rmin > 0 else None
+            fs_obj = g.get("feeSchedule")
+            taker_fee_rate = _to_finite_num_strict(fs_obj.get("rate")) if isinstance(fs_obj, dict) else None
+            group_item_title = g.get("groupItemTitle") if isinstance(g.get("groupItemTitle"), str) else None
+            resolution_source = g.get("resolutionSource") if isinstance(g.get("resolutionSource"), str) else None
+            rewards_param_source = "gamma_fallback_non_pit"
+        else:
+            rewards_daily_rate_usd = None
+            rewards_max_spread_cents = None
+            rewards_min_size_shares = None
+            taker_fee_rate = None
+            group_item_title = None
+            resolution_source = None
+            rewards_param_source = "unavailable"
+
         markets.append(
             {
                 "conditionId": cond_id,
                 "eventSlug": event_slug,
                 "marketSlug": market_slug,
                 "question": question,
+                "groupItemTitle": group_item_title,
+                "resolutionSource": resolution_source,
                 "sport": sport,
                 "marketType": market_type,
                 "volumeUsd": volume_usd,
@@ -902,11 +992,17 @@ def extract_meta(
                 "winnerTokenId": winner_token_id,
                 "tokens": tokens_list,
                 "feeRateBps": fee_bps,
+                "takerFeeRate": taker_fee_rate,
                 "negRisk": neg_risk,
                 "acceptingOrders": info.get("accepting_orders") is not False,
                 "closed": closed,
                 "endedAtMs": ended_at_ms,
                 "tickChanges": tick_changes,
+                "rewardsParamSource": rewards_param_source,
+                "rewardsDailyRateUsd": rewards_daily_rate_usd,
+                "rewardsMaxSpreadCents": rewards_max_spread_cents,
+                "rewardsMinSizeShares": rewards_min_size_shares,
+                "rewardsParamChanges": rewards_param_changes,
                 "bytes": int(bytes_by_cond.get(cond_key, 0)),
             }
         )

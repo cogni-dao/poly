@@ -511,3 +511,120 @@ def test_gamma_refresh_cold_cache_offline_default_and_fail_soft(tmp_path: Path, 
     preserved = json.loads(preserve_cache.read_text(encoding="utf-8"))
     assert preserved[COND_1]["market"] is not None
     assert preserved[COND_1]["market"]["conditionId"] == COND_1
+
+
+def test_rewards_params_global_multi_root_no_lookahead_and_gamma_fallback(tmp_path):
+    root_a = tmp_path / "preview" / "boot-a"
+    root_b = tmp_path / "preview" / "boot-b"
+    info_1 = {
+        "market_slug": "highest-temperature-in-miami-on-december-27-2026-80f",
+        "question": "Miami 80F",
+        "end_date_iso": "2026-12-27T12:00:00Z",
+        "minimum_order_size": 5,
+        "minimum_tick_size": 0.001,
+        "neg_risk": True,
+        "accepting_orders": True,
+        "tokens": [{"token_id": TOK_1A, "outcome": "Yes"}, {"token_id": TOK_1B, "outcome": "No"}],
+    }
+    info_2 = {
+        "market_slug": "fallback-market",
+        "question": "Fallback",
+        "end_date_iso": "2026-12-27T12:00:00Z",
+        "minimum_order_size": 5,
+        "minimum_tick_size": 0.01,
+        "neg_risk": False,
+        "accepting_orders": True,
+        "tokens": [{"token_id": TOK_2A, "outcome": "Yes"}, {"token_id": TOK_2B, "outcome": "No"}],
+    }
+    _write_binary_option(root_a, COND_1, TOK_1A, "Yes", [(BASE_MS * NS, "0.001", "0", info_1)])
+    _write_binary_option(root_a, COND_1, TOK_1B, "No", [(BASE_MS * NS, "0.001", "0", info_1)])
+    _write_binary_option(root_b, COND_2, TOK_2A, "Yes", [(BASE_MS * NS, "0.01", "0", info_2)])
+    _write_binary_option(root_b, COND_2, TOK_2B, "No", [(BASE_MS * NS, "0.01", "0", info_2)])
+    # Deliberately place the LATER marker in root_a and the EARLIER marker in root_b.
+    _write_markers(
+        root_a,
+        [
+            {
+                "seq": 10,
+                "ts_ns": (BASE_MS + 60_000) * NS + 1,  # ceils to +60_001 ms
+                "kind": "rewards_params",
+                "instrument_id": None,
+                "condition_id": COND_1,
+                "token_id": None,
+                "detail": json.dumps(
+                    {
+                        "daily_rate_usd": 0.0,
+                        "max_spread_cents": 4.5,
+                        "min_size_shares": 20.0,
+                        "accepting_orders": False,
+                        "closed": True,
+                        "taker_fee_rate": 0.01,
+                        "group_item_title": "80°F",
+                        "resolution_source": "https://aviationweather.gov/api/data/metar?ids=KMIA",
+                    }
+                ),
+            }
+        ],
+    )
+    _write_markers(
+        root_b,
+        [
+            {
+                "seq": 5,
+                "ts_ns": (BASE_MS + 10_000) * NS,
+                "kind": "rewards_params",
+                "instrument_id": None,
+                "condition_id": COND_1,
+                "token_id": None,
+                "detail": json.dumps(
+                    {
+                        "daily_rate_usd": 24.0,
+                        "max_spread_cents": 4.5,
+                        "min_size_shares": 20.0,
+                        "accepting_orders": True,
+                        "closed": False,
+                        "taker_fee_rate": 0.01,
+                        "group_item_title": "80°F",
+                        "resolution_source": "https://aviationweather.gov/api/data/metar?ids=KMIA",
+                    }
+                ),
+            }
+        ],
+    )
+    gcache = tmp_path / "gamma.json"
+    gcache.write_text(
+        json.dumps(
+            {
+                COND_1: {"fetchedAtMs": 1, "market": {"conditionId": COND_1, "clobRewards": [{"rewardsDailyRate": 99.0}], "rewardsMaxSpread": 6.5}},
+                COND_2: {
+                    "fetchedAtMs": 1,
+                    "market": {
+                        "conditionId": COND_2,
+                        "clobTokenIds": json.dumps([TOK_2A, TOK_2B]),
+                        "outcomes": json.dumps(["Yes", "No"]),
+                        "clobRewards": [],
+                        "rewardsMaxSpread": 4.5,
+                        "rewardsMinSize": 20,
+                        "feeSchedule": {"rate": 0.02},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    meta = meta_mod.extract_meta(f"{root_a},{root_b}", gamma_cache_path=gcache)
+    by_cond = {m["conditionId"]: m for m in meta["markets"]}
+    m1 = by_cond[COND_1]
+    assert m1["rewardsParamSource"] == "marker"
+    assert m1["rewardsDailyRateUsd"] == 24.0  # earliest marker across roots, no lookahead
+    assert m1["feeRateBps"] == 0
+    assert m1["takerFeeRate"] == 0.01
+    assert [c["atMs"] for c in m1["rewardsParamChanges"]] == [BASE_MS + 10_000, BASE_MS + 60_001]
+    assert m1["rewardsParamChanges"][1]["closed"] is True
+    assert m1["rewardsParamChanges"][1]["dailyRateUsd"] == 0.0
+
+    m2 = by_cond[COND_2]
+    assert m2["rewardsParamSource"] == "gamma_fallback_non_pit"
+    assert m2["rewardsDailyRateUsd"] == 0.0  # explicit [] -> 0.0
+    assert m2["takerFeeRate"] == 0.02
+    assert m2["rewardsParamChanges"] == []

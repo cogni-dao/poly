@@ -1463,3 +1463,79 @@ def test_prepare_cancellation_records_gap_and_does_not_inflate_total_events(tmp_
 def test_cgroup_memory_limit_sanity():
     limit = rec.cgroup_memory_limit_mb()
     assert limit is None or limit > 0
+
+
+def test_dynamic_marker_nbytes_stays_exact_across_discard_and_enforce_rows(tmp_path):
+    recorder = make_recorder(tmp_path, max_events=10**9, max_bytes=10**9, max_row_events=10**9, max_row_bytes=4000)
+
+    async def scenario():
+        await recorder.start()
+        big_detail = "é" * 400  # multibyte UTF-8 (escaped JSON ~2.5 KB)
+        recorder.marker("rewards_params", condition_id="0x" + "1" * 64, q=big_detail)
+        expected = rec._row_nbytes(rec.TABLE_MARKERS, recorder._open.rows[rec.TABLE_MARKERS][-1])
+        assert expected > rec.BYTES_MARKER
+        ev_load, byte_load = recorder._row_load()
+        assert ev_load >= 2 and byte_load == recorder._buffer_bytes
+        # Carry across _discard() must preserve exact dynamic byte count
+        # (caller removes victim from _pending first, mirroring _enforce_cap).
+        victim = recorder._open
+        recorder._open = rec._Batch()
+        recorder._discard(victim)
+        _, after_discard = recorder._row_load()
+        assert after_discard == recorder._buffer_bytes
+        # Trigger _enforce_rows() with max_row_bytes=4000.
+        recorder.marker("rewards_params", condition_id="0x" + "2" * 64, q=big_detail)
+        recorder.marker("rewards_params", condition_id="0x" + "3" * 64, q=big_detail)
+        _, after_enforce = recorder._row_load()
+        assert after_enforce == recorder._buffer_bytes
+        assert recorder._dropped_rows[rec.TABLE_MARKERS] > 0
+        await recorder.stop()
+
+    asyncio.run(scenario())
+
+
+def test_upgrade_hold_and_sweep_hold_seconds_and_probe_cap(tmp_path):
+    now = {"t": 1000.0}
+    probed: list[str] = []
+
+    async def probe(cid: str) -> bool:
+        probed.append(cid)
+        return False
+
+    recorder = make_recorder(tmp_path, close_poll_seconds=300.0, hold_seconds=6 * 3600.0)
+    recorder._wall = lambda: now["t"]
+    recorder._closed_probe = probe
+    disabled = rec.Recorder.disabled("off")
+    assert disabled.upgrade_hold("0x" + "a" * 64, hold_seconds=36 * 3600.0) is False
+
+    class FakeMkt:
+        def __init__(self, idx: int):
+            self.condition_id = f"0x{idx:064x}"
+            self.token_ids = (str(idx * 2), str(idx * 2 + 1))
+            self.iids = (f"{self.condition_id}-{self.token_ids[0]}.POLYMARKET", f"{self.condition_id}-{self.token_ids[1]}.POLYMARKET")
+
+    async def scenario():
+        await recorder.start()
+        assert recorder.upgrade_hold(f"0x{99:064x}", hold_seconds=36 * 3600.0) is False
+        # 20 markets; mark 1 with 36h TTL, 1 with invalid TTL (falls back to 6h), rest default.
+        mkts = [FakeMkt(i) for i in range(1, 21)]
+        assert recorder.touch(mkts[0], hold_seconds=6 * 3600.0)
+        assert recorder.upgrade_hold(mkts[0].condition_id, hold_seconds=36 * 3600.0) is True
+        assert recorder.upgrade_hold(mkts[0].condition_id, hold_seconds=10.0) is True
+        assert recorder._holds[mkts[0].condition_id].hold_seconds == 36 * 3600.0  # monotonic
+        assert recorder.touch(mkts[1], hold_seconds=-5.0)
+        assert recorder._holds[mkts[1].condition_id].hold_seconds is None
+        for m in mkts[2:]:
+            assert recorder.touch(m)
+        # Advance 301s -> all 20 overdue, sweep probes strictly 16 oldest-first.
+        now["t"] += 301.0
+        await recorder.sweep()
+        assert len(probed) == 16
+        # Advance to 7h -> mkts[1..19] expire, mkts[0] (36h) stays held.
+        now["t"] += 7 * 3600.0
+        await recorder.sweep()
+        assert recorder.holds(mkts[0].condition_id)
+        assert not recorder.holds(mkts[1].condition_id)
+        await recorder.stop()
+
+    asyncio.run(scenario())
