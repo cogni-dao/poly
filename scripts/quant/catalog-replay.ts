@@ -46,6 +46,7 @@ import {
 	type CatalogArmResult,
 	type CatalogReplayMeta,
 	type CatalogReplayReport,
+	computeShardStartingBalanceUsdc,
 	createHttpCatalogReplayClient,
 	DEFAULT_CATALOG_REPLAY_OPTIONS,
 	mergeCatalogReplayReports,
@@ -74,7 +75,7 @@ interface Args {
 	config: string | null;
 	versus: string | null;
 	cycleMs: number;
-	startingBalanceUsdc: number;
+	startingBalanceUsdc: number | null;
 	sidecarPython: string | null;
 	jsonOut: string | null;
 }
@@ -162,7 +163,7 @@ export function parseArgs(argv: readonly string[]): Args {
 		config: null,
 		versus: null,
 		cycleMs: DEFAULT_CATALOG_REPLAY_OPTIONS.cycleMs,
-		startingBalanceUsdc: DEFAULT_CATALOG_REPLAY_OPTIONS.startingBalanceUsdc,
+		startingBalanceUsdc: null,
 		sidecarPython: null,
 		jsonOut: null,
 	};
@@ -568,8 +569,9 @@ async function main(): Promise<void> {
 		throw new Error("--cycle-ms must be an integer between 1000 and 60000");
 	}
 	if (
-		!(args.startingBalanceUsdc > 0) ||
-		!Number.isFinite(args.startingBalanceUsdc)
+		args.startingBalanceUsdc !== null &&
+		(!(args.startingBalanceUsdc > 0) ||
+			!Number.isFinite(args.startingBalanceUsdc))
 	) {
 		throw new Error("--starting-balance-usdc must be a positive number");
 	}
@@ -810,10 +812,26 @@ async function main(): Promise<void> {
 			// Leave queueMode as unknown if /version is unreachable.
 		}
 
-		const shardReports = await Promise.all(
-			shardSpecs.map(async (s) => {
+		const shardMarketCounts = shardSpecs.map((s) => s.meta.markets.length);
+		const totalMarkets = shardMarketCounts.reduce((a, b) => a + b, 0);
+		const shardBalances = shardSpecs.map((s, idx) =>
+			computeShardStartingBalanceUsdc({
+				startingBalanceUsdc: args.startingBalanceUsdc,
+				totalMarkets,
+				shardMarkets: s.meta.markets.length,
+				shardIndex: idx,
+				shardMarketCounts,
+			}),
+		);
+		const totalStartingBalanceUsdc = shardBalances.reduce((a, b) => a + b, 0);
+		const shardReportsRaw = await Promise.all(
+			shardSpecs.map(async (s, idx) => {
+				const shardBal = shardBalances[idx] as number;
+				if (s.meta.markets.length === 0 && shardBal === 0) {
+					return null;
+				}
 				const client = createHttpCatalogReplayClient(s.url, {
-					startingBalanceUsdc: args.startingBalanceUsdc,
+					startingBalanceUsdc: shardBal,
 				});
 				return await runCatalogReplay(
 					client,
@@ -822,15 +840,90 @@ async function main(): Promise<void> {
 					{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
 					{
 						cycleMs: args.cycleMs,
-						startingBalanceUsdc: args.startingBalanceUsdc,
+						startingBalanceUsdc: shardBal,
 						markoutsMs: DEFAULT_CATALOG_REPLAY_OPTIONS.markoutsMs,
 						depthSampleMs: 500,
 					},
 				);
 			}),
 		);
+		const activeReports = shardReportsRaw.filter(
+			(r): r is CatalogReplayReport => r !== null,
+		);
+		const hasActiveHealthDetails = activeReports.some(
+			(r) => r.healthDetails !== undefined,
+		);
+		const synthStartMs =
+			activeReports.length > 0
+				? Math.min(...activeReports.map((r) => r.startMs))
+				: (meta.startMs ?? 0);
+		const synthEndMs =
+			activeReports.length > 0
+				? Math.max(...activeReports.map((r) => r.endMs))
+				: (meta.endMs ?? 0);
+		const shardReports: CatalogReplayReport[] = shardReportsRaw.map((r) => {
+			if (r !== null) return r;
+			return {
+				banner: REPLAY_CHOOSES_NEVER_JUDGES,
+				startMs: synthStartMs,
+				endMs: synthEndMs,
+				cycles: 0,
+				warnings: [],
+				health: {
+					bootChanges: 0,
+					tapeGaps: 0,
+					feedGapUnknownEvents: 0,
+					readErrors: 0,
+					instrumentUpdates: 0,
+					bookResets: 0,
+					stateLostEvents: 0,
+					accountFaults: 0,
+					placeRefused: 0,
+					freeBalanceRejects: 0,
+					placeRefusedByReason: {},
+					historyTruncated: false,
+				},
+				...(hasActiveHealthDetails
+					? {
+							healthDetails: {
+								bootChangeKeys: [],
+								tapeGapKeys: [],
+								globalReadErrors: [],
+								shardReadErrors: 0,
+							},
+						}
+					: {}),
+				shardStartingBalanceUsdc: 0,
+				arms: arms.map((arm, armIdx) => ({
+					accountId: `catalog-arm-${armIdx}`,
+					spec: arm.spec,
+					hash: arm.hash,
+					result: {
+						fills: [],
+						markets: [],
+						cycles: 0,
+						refusedByReason: {},
+						postOnlyRejects: 0,
+						endMs: synthEndMs,
+						plans: 0,
+						hedgeCapBound: 0,
+						hedgeLotsUnknown: 0,
+					},
+					feesUsdc: 0,
+					makerRebateUsdc: 0,
+					finalBalance: {
+						cash: 0,
+						free: 0,
+						locked: 0,
+						starting_balance: 0,
+					},
+					unpricedMarkets: [],
+					eventNets: [],
+				})),
+			};
+		});
 		const merged = mergeCatalogReplayReports(shardReports, {
-			startingBalanceUsdc: args.startingBalanceUsdc,
+			startingBalanceUsdc: totalStartingBalanceUsdc,
 			meta,
 		});
 		const report: CatalogReplayReport =
@@ -844,11 +937,15 @@ async function main(): Promise<void> {
 			`planner digest (committed constant, not recomputed) ${MARKET_MAKER_PLANNER_DIGEST}`,
 		);
 		console.log(
-			`driver: NautilusTrader AccountEngine over PAPER_FEED=catalog (queueMode=${queueMode}); single forward pass (${report.arms.length} arm(s)); cycle ${args.cycleMs} ms; starting balance ${args.startingBalanceUsdc} USDC; fill timestamps attributed to polling cycle`,
+			`driver: NautilusTrader AccountEngine over PAPER_FEED=catalog (queueMode=${queueMode}); single forward pass (${report.arms.length} arm(s)); cycle ${args.cycleMs} ms; starting balance ${totalStartingBalanceUsdc} USDC; fill timestamps attributed to polling cycle`,
 		);
 		console.log(`neutral facts: ${CATALOG_NEUTRAL_FACTS.join("; ")}`);
+		const fbrPart =
+			typeof report.health.freeBalanceRejects === "number"
+				? `, freeBalanceRejects ${report.health.freeBalanceRejects}`
+				: "";
 		console.log(
-			`catalog health: bootChanges ${report.health.bootChanges}, tapeGaps ${report.health.tapeGaps}, feedGapUnknownEvents ${report.health.feedGapUnknownEvents}, readErrors ${report.health.readErrors}, instrumentUpdates ${report.health.instrumentUpdates}, bookResets ${report.health.bookResets}, stateLostEvents ${report.health.stateLostEvents}, accountFaults ${report.health.accountFaults}, placeRefused ${report.health.placeRefused} ${JSON.stringify(report.health.placeRefusedByReason)}`,
+			`catalog health: bootChanges ${report.health.bootChanges}, tapeGaps ${report.health.tapeGaps}, feedGapUnknownEvents ${report.health.feedGapUnknownEvents}, readErrors ${report.health.readErrors}, instrumentUpdates ${report.health.instrumentUpdates}, bookResets ${report.health.bookResets}, stateLostEvents ${report.health.stateLostEvents}, accountFaults ${report.health.accountFaults}, placeRefused ${report.health.placeRefused}${fbrPart} ${JSON.stringify(report.health.placeRefusedByReason)}`,
 		);
 		if (typeof report.health.gammaRefreshOk === "boolean") {
 			console.log(
@@ -895,7 +992,7 @@ async function main(): Promise<void> {
 			const jsonPayload = buildCatalogReplayJson(report, {
 				queueMode,
 				cycleMs: args.cycleMs,
-				startingBalanceUsdc: args.startingBalanceUsdc,
+				startingBalanceUsdc: totalStartingBalanceUsdc,
 			});
 			writeCatalogReplayJsonAtomic(args.jsonOut, jsonPayload);
 		}

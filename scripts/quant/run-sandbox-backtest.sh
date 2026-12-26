@@ -78,6 +78,7 @@ VERSUS=""
 HEAP_MB=""
 WAVE_MB=""
 CYCLE_MS="5000"
+STARTING_BALANCE_USDC=""
 REPLAY_ENGINE="catalog"
 DATASET_ID=""
 DATASET_SPLIT=""
@@ -448,6 +449,7 @@ VERSUS="$(jq -r 'if has("versus") then (.versus // "") else "R,pairSum=0.98,inve
 HEAP_MB="$(jq -r '.heapMb // 2048' "$REQUEST_FILE")"
 WAVE_MB="$(jq -r '.waveMb // 768' "$REQUEST_FILE")"
 CYCLE_MS="$(jq -r '.cycleMs // 5000' "$REQUEST_FILE")"
+STARTING_BALANCE_USDC="$(jq -r 'if has("startingBalanceUsdc") and .startingBalanceUsdc != null then (.startingBalanceUsdc | tostring) else "" end' "$REQUEST_FILE")"
 REPLAY_ENGINE="$(jq -r 'if has("replayEngine") and .replayEngine != null then .replayEngine else "catalog" end' "$REQUEST_FILE")"
 DATASET_ID="$(jq -r '.datasetId // ""' "$REQUEST_FILE")"
 DATASET_SPLIT="$(jq -r '.split // ""' "$REQUEST_FILE")"
@@ -471,6 +473,9 @@ PATCHED_FILES_JSON="$(jq -c '.patchedFiles // []' "$REQUEST_FILE")"
 [[ "$HEAP_MB" =~ ^[0-9]+$ ]] && [ "$HEAP_MB" -ge 512 ] && [ "$HEAP_MB" -le 2560 ] || fail_with "invalid_request" "heapMb must be 512..2560" 1
 [[ "$WAVE_MB" =~ ^[0-9]+$ ]] && [ "$WAVE_MB" -ge 64 ] && [ "$WAVE_MB" -le 1024 ] || fail_with "invalid_request" "waveMb must be 64..1024" 1
 [[ "$CYCLE_MS" =~ ^[0-9]+$ ]] && [ "$CYCLE_MS" -ge 1000 ] && [ "$CYCLE_MS" -le 60000 ] || fail_with "invalid_request" "cycleMs must be 1000..60000" 1
+if [ -n "$STARTING_BALANCE_USDC" ]; then
+  [[ "$STARTING_BALANCE_USDC" =~ ^[0-9]+$ ]] && [ "$STARTING_BALANCE_USDC" -ge 100 ] && [ "$STARTING_BALANCE_USDC" -le 10000000 ] || fail_with "invalid_request" "startingBalanceUsdc must be an integer in 100..10000000" 1
+fi
 [ "$REPLAY_ENGINE" = "catalog" ] || fail_with "invalid_request" "hosted legacy replayEngine is retired; use catalog" 1
 [ "$SKIP_PARITY" = "true" ] || [ "$SKIP_PARITY" = "false" ] || fail_with "invalid_request" "skipParity must be boolean" 1
 [ "$FORCE_PARITY" = "true" ] || [ "$FORCE_PARITY" = "false" ] || fail_with "invalid_request" "forceParity must be boolean" 1
@@ -1468,7 +1473,7 @@ except Exception:
     CATALOG_JSON_OUT="${OUT_DIR_REAL}/catalog-report.json"
     BUNDLE_META_REAL="${BUNDLE_DIR_REAL}/inputs/catalog-meta.json"
     if [ "$SHARD_COUNT" -eq 1 ]; then
-      catalog_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${BUNDLE_DIR_REAL}" "--allow-fs-read=${OUT_DIR_REAL}" "--allow-fs-write=${OUT_DIR_REAL}" "${BUNDLE_DIR_REAL}/catalog-replay.mjs" --sidecar-url "${CATALOG_URLS[0]}" --meta "$BUNDLE_META_REAL" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
+      catalog_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${BUNDLE_DIR_REAL}" "--allow-fs-read=${OUT_DIR_REAL}" "--allow-fs-write=${OUT_DIR_REAL}" "${BUNDLE_DIR_REAL}/catalog-replay.mjs" --sidecar-url "${CATALOG_URLS[0]}" --meta "$BUNDLE_META_REAL" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
       if [ -n "$CONDITIONS_FILE" ]; then
         BUNDLE_COND_JSON="${CANDIDATE_INPUTS_DIR}/conditions.json"
         copy_clean_input_file "$CONDITIONS_FILE" "$BUNDLE_COND_JSON"
@@ -1483,18 +1488,18 @@ except Exception:
         BUNDLE_COND_FILES+=("${BUNDLE_DIR_REAL}/inputs/shard-conditions-${ci}.json")
       done
       CONDS_CSV="$(IFS=,; echo "${BUNDLE_COND_FILES[*]}")"
-      catalog_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${BUNDLE_DIR_REAL}" "--allow-fs-read=${OUT_DIR_REAL}" "--allow-fs-write=${OUT_DIR_REAL}" "${BUNDLE_DIR_REAL}/catalog-replay.mjs" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$BUNDLE_META_REAL" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
+      catalog_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${BUNDLE_DIR_REAL}" "--allow-fs-read=${OUT_DIR_REAL}" "--allow-fs-write=${OUT_DIR_REAL}" "${BUNDLE_DIR_REAL}/catalog-replay.mjs" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$BUNDLE_META_REAL" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
     fi
     verify_clean_permission_dirs "$BUNDLE_DIR_REAL" "$OUT_DIR_REAL"
   elif [ "$SHARD_COUNT" -eq 1 ]; then
-    catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "${CATALOG_URLS[0]}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
+    catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "${CATALOG_URLS[0]}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
     if [ -n "$CONDITIONS_FILE" ]; then
       catalog_cmd+=(--conditions-file "$CONDITIONS_FILE")
     fi
   else
     URLS_CSV="$(IFS=,; echo "${CATALOG_URLS[*]}")"
     CONDS_CSV="$(IFS=,; echo "${CATALOG_COND_FILES[*]}")"
-    catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" --json-out "$CATALOG_JSON_OUT")
+    catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
   fi
 
   kill_pid_tree() {
@@ -1981,6 +1986,7 @@ pat = re.compile(
     r"bootChanges (\d+), tapeGaps (\d+), feedGapUnknownEvents (\d+), "
     r"readErrors (\d+), instrumentUpdates (\d+), bookResets (\d+), "
     r"stateLostEvents (\d+), accountFaults (\d+), placeRefused (\d+)"
+    r"(?:,\s+freeBalanceRejects (\d+))?"
     r"(?:\s+(\{.*\}))?\s*$"
 )
 result = None
@@ -2000,7 +2006,9 @@ with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
             "accountFaults": int(m.group(8)),
             "placeRefused": int(m.group(9)),
         }
-        raw_reasons = m.group(10)
+        if m.group(10) is not None:
+            obj["freeBalanceRejects"] = int(m.group(10))
+        raw_reasons = m.group(11)
         if raw_reasons is not None:
             try:
                 parsed = json.loads(raw_reasons)

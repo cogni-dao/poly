@@ -364,6 +364,38 @@ def test_catalog_mode_enforces_max_accounts_and_rejects_invalid_env(tmp_path: Pa
         assert client.get("/orders", params={"account_id": "acct-3", "starting_balance_usdc": 100.0}).status_code == 429
 
 
+def test_catalog_mode_maps_maker_free_balance_refusal_to_insufficient_balance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root, cond, tokens, t0, _t_end = _record_tape(tmp_path / "tape")
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    monkeypatch.delenv("PAPER_CATALOG_MAX_ACCOUNTS", raising=False)
+    with TestClient(server.create_app()) as client:
+        assert client.post("/replay/advance-v1", json={"until_ns": t0 + 90 * 1_000_000_000}).status_code == 200
+        body = _maker_body(cond, tokens[1], "Bills", 0.43, "c-over")
+        body["starting_balance_usdc"] = 10.0
+        body["size_usdc"] = 50.0
+        r = client.post("/place-maker-order-v1", json=body)
+        assert r.status_code == 422, r.text
+        assert r.json() == {"detail": "insufficient_balance"}
+
+
+def test_live_mode_keeps_paper_maker_admission_refused_on_free_balance(monkeypatch: pytest.MonkeyPatch):
+    from paper_engine import VenueError
+
+    async def _raise_free_balance(*_a: Any, **_kw: Any) -> Any:
+        raise VenueError(422, "paper_order_refused", "DENIED: FREE_BALANCE insufficient")
+
+    monkeypatch.setenv("PAPER_FEED", "live")
+    monkeypatch.setattr(server.Venue, "market", _raise_free_balance)
+    cond = "0x" + "1" * 64
+    app = server.create_app(feed=TapeFeed(), market_source=lambda c, d: {"condition_id": c, "tokens": [{"token_id": "t1", "outcome": "Yes"}]})
+    with TestClient(app) as client:
+        r = client.post("/place-maker-order-v1", json=_maker_body(cond, "t1", "Yes", 0.5, "c-live-over"))
+        assert r.status_code == 422, r.text
+        assert r.json() == {"detail": "paper_maker_admission_refused"}
+
+
 def test_bid_depth_within_2c_cutoff_and_invalid_levels():
     class _Px:
         def __init__(self, val: float) -> None:

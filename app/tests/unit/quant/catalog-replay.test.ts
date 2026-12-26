@@ -30,6 +30,7 @@ import {
 	type CatalogReplayMeta,
 	type CatalogReplayReport,
 	type CatalogStateResponse,
+	computeShardStartingBalanceUsdc,
 	createHttpCatalogReplayClient,
 	mergeCatalogReplayReports,
 	type PaperBalanceResponse,
@@ -1889,14 +1890,13 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 		expect(merged.arms[0]?.makerRebateUsdc).toBe(0.5);
 		expect(merged.arms[0]?.result.refusedByReason).toEqual({ spread: 6 });
 		expect(merged.arms[0]?.finalBalance?.balanceMode).toBe("sharded_sum");
-		expect(merged.arms[0]?.finalBalance?.cash).toBe(
-			1000 + (410 - 1000) + (360 - 1000),
-		);
+		expect(merged.arms[0]?.finalBalance?.cash).toBe(410 + 360);
+		expect(merged.arms[0]?.finalBalance?.starting_balance).toBe(2000);
 		expect(merged.warnings.filter((w) => w === "shared warning")).toHaveLength(
 			1,
 		);
 		expect(merged.warnings.some((w) => w.includes("sharded_sum"))).toBe(true);
-		expect(merged.warnings.some((w) => w.includes("1250.00"))).toBe(true);
+		expect(merged.warnings.some((w) => w.includes("2000.00"))).toBe(true);
 		// Exact dedupe with healthDetails:
 		expect(merged.health.bootChanges).toBe(1);
 		expect(merged.health.tapeGaps).toBe(3);
@@ -1960,6 +1960,105 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 		expect(() =>
 			mergeCatalogReplayReports([shA, shA], { startingBalanceUsdc: 1000 }),
 		).toThrow(/split across shards/);
+
+		// bug.5349: Hamilton largest-remainder cents, empty-shard handling, and tiny float guard.
+		const a3 = [0, 1, 2].map((i) =>
+			computeShardStartingBalanceUsdc({
+				startingBalanceUsdc: 100,
+				totalMarkets: 3,
+				shardMarkets: 1,
+				shardIndex: i,
+				shardMarketCounts: [1, 1, 1],
+			}),
+		);
+		expect(a3).toEqual([33.34, 33.33, 33.33]);
+		expect(Math.round(a3.reduce((x, y) => x + y, 0) * 100)).toBe(10000);
+
+		const a7 = [0, 1, 2, 3, 4, 5, 6].map((i) =>
+			computeShardStartingBalanceUsdc({
+				startingBalanceUsdc: 100,
+				totalMarkets: 7,
+				shardMarkets: 1,
+				shardIndex: i,
+				shardMarketCounts: [1, 1, 1, 1, 1, 1, 1],
+			}),
+		);
+		expect(a7).toEqual([14.29, 14.29, 14.29, 14.29, 14.28, 14.28, 14.28]);
+		expect(Math.round(a7.reduce((x, y) => x + y, 0) * 100)).toBe(10000);
+
+		const skewed = [304, 1, 1, 1, 1, 1, 1];
+		const aSkew = skewed.map((c, i) =>
+			computeShardStartingBalanceUsdc({
+				startingBalanceUsdc: null,
+				totalMarkets: 310,
+				shardMarkets: c,
+				shardIndex: i,
+				shardMarketCounts: skewed,
+			}),
+		);
+		expect(aSkew.reduce((x, y) => x + y, 0)).toBe(310_000);
+		expect(
+			computeShardStartingBalanceUsdc({
+				startingBalanceUsdc: null,
+				totalMarkets: 0,
+				shardMarkets: 0,
+				shardIndex: 0,
+				shardMarketCounts: [0, 0],
+			}),
+		).toBe(1000);
+		expect(
+			computeShardStartingBalanceUsdc({
+				startingBalanceUsdc: null,
+				totalMarkets: 0,
+				shardMarkets: 0,
+				shardIndex: 1,
+				shardMarketCounts: [0, 0],
+			}),
+		).toBe(0);
+		expect(() =>
+			computeShardStartingBalanceUsdc({
+				startingBalanceUsdc: 0.01,
+				totalMarkets: 2,
+				shardMarkets: 1,
+				shardIndex: 0,
+				shardMarketCounts: [1, 1],
+			}),
+		).toThrow(/\$0\.01 per active shard/);
+
+		// bug.5349: lost finalBalance emits warning even when ALL shards lost balance (bals.length === 0).
+		const shAArm0 = shA.arms[0];
+		const shBArm0 = shB.arms[0];
+		if (!shAArm0 || !shBArm0) throw new Error("expected arm 0");
+		const allLost = mergeCatalogReplayReports(
+			[
+				{ ...shA, arms: [{ ...shAArm0, finalBalance: null }] },
+				{ ...shB, arms: [{ ...shBArm0, finalBalance: null }] },
+			],
+			{ startingBalanceUsdc: 2000 },
+		);
+		expect(allLost.arms[0]?.finalBalance).toBeNull();
+		expect(
+			allLost.warnings.some((w) => w.includes("lost finalBalance on 2/2")),
+		).toBe(true);
+
+		// bug.5349: freeBalanceRejects sums across shards and warns loudly.
+		const fbrMerged = mergeCatalogReplayReports(
+			[
+				{
+					...shA,
+					health: { ...shA.health, freeBalanceRejects: 12 },
+				},
+				{
+					...shB,
+					health: { ...shB.health, freeBalanceRejects: 5 },
+				},
+			],
+			{ startingBalanceUsdc: 2000 },
+		);
+		expect(fbrMerged.health.freeBalanceRejects).toBe(17);
+		expect(
+			fbrMerged.warnings.some((w) => w.includes("17 insufficient_balance")),
+		).toBe(true);
 	});
 
 	it("validates loadConditionsFile and new CLI sharding args", () => {
