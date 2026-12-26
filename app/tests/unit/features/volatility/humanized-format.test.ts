@@ -37,6 +37,15 @@ describe("formatDisplayScore and formatDisplayClock", () => {
 		expect(formatDisplayClock("3/3", null, false)).toBe("3/3");
 		expect(formatDisplayClock("3/3", null, true)).toBe("Map 3 of 3");
 		expect(formatDisplayClock("1|2", "bad|clock", true)).toBeNull();
+		expect(formatDisplayClock("3/3", "bad|clock", true)).toBe("Map 3 of 3");
+		expect(formatDisplayClock("End Q3", "bad|clock", false)).toBe("End Q3");
+		expect(formatDisplayClock(null, "bad|clock", false)).toBeNull();
+		expect(
+			formatDisplayScore("000-000|1-1|Bo3", "3/3", "bad|clock", true),
+		).toEqual({
+			primary: "1 – 1",
+			secondary: "Map 3 of 3",
+		});
 		expect(isEsportsMarket("dota2")).toBe(true);
 		expect(isEsportsMarket("nba")).toBe(false);
 	});

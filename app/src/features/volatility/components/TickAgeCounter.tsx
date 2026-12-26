@@ -44,10 +44,16 @@ export function TickAgeCounter({
 	useEffect(() => {
 		const el = spanRef.current;
 		if (!el) return;
+		referenceMsRef.current = referenceMs;
+		fallbackLabelRef.current = fallbackLabel;
 		if (referenceMs === null || !Number.isFinite(referenceMs)) {
 			el.textContent = fallbackLabel;
 		} else {
-			el.textContent = formatTickAge(Date.now() - referenceMs, false);
+			const reduced =
+				typeof window !== "undefined" &&
+				typeof window.matchMedia === "function" &&
+				window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+			el.textContent = formatTickAge(Date.now() - referenceMs, reduced);
 		}
 	}, [referenceMs, fallbackLabel]);
 

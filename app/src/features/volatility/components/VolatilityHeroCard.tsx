@@ -140,7 +140,14 @@ function mergeSeriesPoints(
 			preLiveMerged.length - 1
 		] as CanvasProbabilityPoint;
 		if (liveTicks[0].tsMs - lastPreLive.tsMs > 45_000) {
-			return trimStartupRampPoints(liveTicks, liveTicks, {
+			const safeLive = liveTicks.filter(
+				(pt) =>
+					Number.isFinite(pt.tsMs) &&
+					Number.isFinite(pt.mid) &&
+					pt.mid >= 0 &&
+					pt.mid <= 1,
+			);
+			return trimStartupRampPoints(safeLive, safeLive, {
 				contractStartMs: opts.contractStartMs,
 				isShortCrypto: false,
 			});

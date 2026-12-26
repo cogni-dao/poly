@@ -185,7 +185,8 @@ export function formatDisplayClock(
 	isEsports = false,
 ): string | null {
 	const p = period?.trim() ?? "";
-	const c = clock?.trim() ?? "";
+	const rawClock = clock?.trim() ?? "";
+	const c = rawClock.includes("|") ? "" : rawClock;
 	if (isEsports) {
 		const ratio = parseMapRatio(p);
 		if (ratio) {
@@ -193,7 +194,7 @@ export function formatDisplayClock(
 			return c ? `${mapLabel} · ${c}` : mapLabel;
 		}
 	}
-	if (p.includes("|")) return c && !c.includes("|") ? c : null;
+	if (p.includes("|")) return c || null;
 	return formatLiveClock(p || null, c || null);
 }
 
@@ -233,7 +234,8 @@ export function formatDisplayScore(
 			totalMaps >= mapNumber && totalMaps > 0
 				? `Map ${mapNumber} of ${totalMaps}`
 				: `Map ${mapNumber}`;
-		const clockText = clock?.trim() ?? "";
+		const rawClock = clock?.trim() ?? "";
+		const clockText = rawClock.includes("|") ? "" : rawClock;
 		const suffix = clockText ? ` · ${clockText}` : "";
 
 		if (mapA === 0 && mapB === 0) {
@@ -373,8 +375,11 @@ export function trimStartupRampPoints<T extends RampPoint>(
 		const firstLiveTs = liveTicks[0].tsMs;
 		const preLive = points.filter((p) => p.tsMs < firstLiveTs);
 		if (preLive.length > 0) {
-			const lastHist = preLive[preLive.length - 1] as T;
-			if (firstLiveTs - lastHist.tsMs > 45_000) {
+			let lastHistTs = Number.NEGATIVE_INFINITY;
+			for (const p of preLive) {
+				if (p.tsMs > lastHistTs) lastHistTs = p.tsMs;
+			}
+			if (firstLiveTs - lastHistTs > 45_000) {
 				return [...liveTicks];
 			}
 		}

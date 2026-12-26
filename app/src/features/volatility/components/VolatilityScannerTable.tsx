@@ -266,7 +266,10 @@ export const VolatilityScannerTable = memo(function VolatilityScannerTable({
 													<AnimatedNumber
 														value={liveMid}
 														format={formatPct}
-														className="font-mono font-semibold text-[11px] text-venue-polymarket sm:hidden"
+														className={cn(
+															"font-mono font-semibold text-[11px] sm:hidden",
+															isHero ? "text-sky-300" : "text-venue-polymarket",
+														)}
 													/>
 												</div>
 												<div className="mt-1 flex min-w-0 items-start gap-1.5 sm:items-center">
