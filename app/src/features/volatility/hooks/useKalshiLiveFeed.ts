@@ -231,6 +231,12 @@ export function useKalshiLiveFeed(
 					existing !== undefined &&
 					existing.status === incoming.status &&
 					existing.mid === incoming.mid &&
+					existing.bestBid === incoming.bestBid &&
+					existing.bestAsk === incoming.bestAsk &&
+					existing.spreadCents === incoming.spreadCents &&
+					existing.volumeUsd === incoming.volumeUsd &&
+					existing.liquidityUsd === incoming.liquidityUsd &&
+					existing.attribution.url === incoming.attribution.url &&
 					existing.asOfMs === incoming.asOfMs &&
 					existing.venueMarketId === incoming.venueMarketId &&
 					existing.unavailabilityReason === incoming.unavailabilityReason;
@@ -293,6 +299,9 @@ export function useKalshiLiveFeed(
 		let openTimer: ReturnType<typeof setTimeout> | null = null;
 		let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 		let flushTimer: ReturnType<typeof setTimeout> | null = null;
+		const wantedIds = new Set(
+			conditionIdsKey.split(",").filter((id) => id.length > 0),
+		);
 
 		const clearTimers = () => {
 			if (openTimer !== null) {
@@ -336,6 +345,7 @@ export function useKalshiLiveFeed(
 
 		const applyEnvelope = (envelope: PredictionVenueQuoteEnvelope) => {
 			if (envelope.venue !== "kalshi") return;
+			if (!wantedIds.has(envelope.conditionId)) return;
 			const existing = envelopesRef.current.get(envelope.conditionId);
 			if (!shouldAcceptEnvelope(existing, envelope)) return;
 			envelopesRef.current.set(envelope.conditionId, envelope);
@@ -367,6 +377,7 @@ export function useKalshiLiveFeed(
 
 		const connect = () => {
 			if (disposed || document.visibilityState === "hidden") return;
+			clearTimers();
 			closeActiveSource();
 			const ids = conditionIdsKey
 				.split(",")
@@ -460,6 +471,7 @@ export function useKalshiLiveFeed(
 				closeActiveSource();
 				setSseStatus("offline");
 			} else if (!esRef.current) {
+				clearTimers();
 				reconnectAttempt = 0;
 				connect();
 			}
@@ -473,6 +485,7 @@ export function useKalshiLiveFeed(
 
 		return () => {
 			disposed = true;
+			dirtyRef.current = false;
 			document.removeEventListener("visibilitychange", handleVisibility);
 			clearTimers();
 			if (flushTimer !== null) clearTimeout(flushTimer);

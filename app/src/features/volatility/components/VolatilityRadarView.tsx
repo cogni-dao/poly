@@ -7,7 +7,8 @@
  *   filters, auto-rotate/pin state, Hero Spotlight, #2–#5 runner-up strip, and
  *   sortable scanner table.
  * Scope: Client component. Hydrated with SSR `initialSnapshot` (`PAINT_SAVED_FIRST`).
- * Side-effects: periodic polling via `useVolatilitySnapshot`.
+ * Side-effects: periodic polling via `useVolatilitySnapshot`, direct CLOB WS
+ *   via `usePolymarketLiveFeed`, and Kalshi SSE via `useKalshiLiveFeed`.
  * Links: https://poly.cognidao.org/knowledge/maximum-volatility-radar
  * @public
  */

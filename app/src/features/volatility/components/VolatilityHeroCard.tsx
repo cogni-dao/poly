@@ -3,12 +3,12 @@
 
 /**
  * Module: `@features/volatility/components/VolatilityHeroCard`
- * Purpose: Borderless dark Polymarket-parity Hero Spotlight card for the #1
- *   (or pinned) impending-volatility market: 60fps high-DPI canvas curve with
- *   full-lifecycle Data-API v2 history (`ALL / GAME / LIVE`), sub-second direct
- *   CLOB WebSocket ticks + trade-print bubbles, rolling digit counters, live
- *   sports clock, textbook quant decomposition strip (`Eff. σ`, `Pin γ`,
- *   `BPV σ`, `Jump %`, `Est. τ`, `Regime`), and exact submarket Polymarket links.
+ * Purpose: Borderless dark Polymarket-parity Hero Spotlight card supporting
+ *   dual-venue stacked attribution rows (Polymarket / Polymarket US and Kalshi),
+ *   interactive `?venue=` flipping, 60fps venue-themed high-DPI canvas curve,
+ *   full-lifecycle Data-API v2 history (`ALL / GAME / LIVE`), sub-second live
+ *   ticks + trade-print bubbles, rolling digit counters, live sports clock, and
+ *   textbook quant decomposition strip.
  * Scope: Client component. Zero server fan-out for WS or history.
  * Side-effects: Data-API v2 history fetch via `useMarketPriceHistory`.
  * Links: https://poly.cognidao.org/knowledge/maximum-volatility-radar,
@@ -189,10 +189,14 @@ export function VolatilityHeroCard({
 		? "kalshi"
 		: "polymarket";
 	const kalshiUnavailableLabel =
-		kalshiEnvelope?.status === "unavailable" ||
-		(kalshiEnvelope === undefined && kalshiSseStatus === "offline")
-			? "Kalshi offline"
-			: "No Kalshi match";
+		kalshiEnvelope?.status === "unmatched" ||
+		kalshiEnvelope?.unavailabilityReason === "no_confident_match"
+			? "No Kalshi match"
+			: kalshiEnvelope === undefined &&
+					(kalshiSseStatus === "connecting" ||
+						kalshiSseStatus === "reconnecting")
+				? "Kalshi connecting"
+				: "Kalshi offline";
 	const [outcomeA, outcomeB] = market.outcomes;
 	const hasGameStart = market.startedAtIso !== null;
 	const defaultTimeframe = (m: PolyVolatilityMarket): ChartTimeframe =>
@@ -495,6 +499,11 @@ export function VolatilityHeroCard({
 			</div>
 
 			{/* Quant decomposition strip */}
+			{showingKalshi ? (
+				<div className="border-white/[0.06] border-t bg-[#0b0e14] px-3 py-1 font-mono text-[10px] text-slate-500">
+					Volatility metrics below are derived from {venueLinks.polymarketLabel}
+				</div>
+			) : null}
 			<div className="grid grid-cols-2 gap-px border-white/[0.06] border-t border-b bg-white/[0.06] sm:grid-cols-6">
 				<MetricTile
 					label="Eff. σ"
@@ -603,16 +612,22 @@ export function VolatilityHeroCard({
 								href={venueLinks.polymarketUrl}
 								target="_blank"
 								rel="noopener noreferrer"
-								className="pointer-events-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-venue-polymarket px-3 py-1.5 font-mono font-semibold text-white text-xs transition-opacity hover:opacity-90"
+								aria-label={`${shortOutcomeLabel(outcomeA, 16)} ${formatCents(polyMid)} on ${venueLinks.polymarketLabel}`}
+								className="pointer-events-auto inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg bg-venue-polymarket px-3 py-1.5 font-mono font-semibold text-slate-950 text-xs transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-venue-polymarket focus-visible:ring-offset-1 focus-visible:ring-offset-[#090c11] sm:min-h-[30px]"
 							>
 								<span>{shortOutcomeLabel(outcomeA, 8)}</span>
-								<AnimatedNumber value={polyMid} format={formatCents} />
+								<AnimatedNumber
+									value={polyMid}
+									format={formatCents}
+									flash={false}
+								/>
 							</a>
 							<a
 								href={venueLinks.polymarketUrl}
 								target="_blank"
 								rel="noopener noreferrer"
-								className="pointer-events-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 font-mono font-semibold text-slate-100 text-xs transition-colors hover:bg-white/15"
+								aria-label={`${shortOutcomeLabel(outcomeB, 16)} ${formatCents(1 - polyMid)} on ${venueLinks.polymarketLabel}`}
+								className="pointer-events-auto inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 font-mono font-semibold text-slate-100 text-xs transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-venue-polymarket focus-visible:ring-offset-1 focus-visible:ring-offset-[#090c11] sm:min-h-[30px]"
 							>
 								<span>{shortOutcomeLabel(outcomeB, 8)}</span>
 								<AnimatedNumber value={1 - polyMid} format={formatCents} />
@@ -622,7 +637,7 @@ export function VolatilityHeroCard({
 								target="_blank"
 								rel="noopener noreferrer"
 								aria-label={`Open market on ${venueLinks.polymarketLabel}`}
-								className="pointer-events-auto inline-flex size-7 items-center justify-center rounded-lg bg-white/[0.06] text-slate-300 transition-colors hover:bg-white/15 hover:text-white"
+								className="pointer-events-auto inline-flex size-8 items-center justify-center rounded-lg bg-white/[0.06] text-slate-300 transition-colors hover:bg-white/15 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-venue-polymarket focus-visible:ring-offset-1 focus-visible:ring-offset-[#090c11] sm:size-7"
 							>
 								<ArrowUpRight className="size-3.5" aria-hidden="true" />
 							</a>
@@ -669,19 +684,22 @@ export function VolatilityHeroCard({
 										href={venueLinks.kalshiUrl}
 										target="_blank"
 										rel="noopener noreferrer"
-										className="pointer-events-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-venue-kalshi px-3 py-1.5 font-mono font-semibold text-slate-950 text-xs transition-opacity hover:opacity-90"
+										aria-label={`${shortOutcomeLabel(outcomeA, 16)} ${formatCents(kalshiEnvelope.mid)} on Kalshi`}
+										className="pointer-events-auto inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg bg-venue-kalshi px-3 py-1.5 font-mono font-semibold text-slate-950 text-xs transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-venue-kalshi focus-visible:ring-offset-1 focus-visible:ring-offset-[#090c11] sm:min-h-[30px]"
 									>
 										<span>{shortOutcomeLabel(outcomeA, 8)}</span>
 										<AnimatedNumber
 											value={kalshiEnvelope.mid}
 											format={formatCents}
+											flash={false}
 										/>
 									</a>
 									<a
 										href={venueLinks.kalshiUrl}
 										target="_blank"
 										rel="noopener noreferrer"
-										className="pointer-events-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 font-mono font-semibold text-slate-100 text-xs transition-colors hover:bg-white/15"
+										aria-label={`${shortOutcomeLabel(outcomeB, 16)} ${formatCents(1 - kalshiEnvelope.mid)} on Kalshi`}
+										className="pointer-events-auto inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 font-mono font-semibold text-slate-100 text-xs transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-venue-kalshi focus-visible:ring-offset-1 focus-visible:ring-offset-[#090c11] sm:min-h-[30px]"
 									>
 										<span>{shortOutcomeLabel(outcomeB, 8)}</span>
 										<AnimatedNumber
@@ -705,7 +723,7 @@ export function VolatilityHeroCard({
 										? "Open market on Kalshi"
 										: "Open Kalshi"
 								}
-								className="pointer-events-auto inline-flex size-7 items-center justify-center rounded-lg bg-white/[0.06] text-slate-300 transition-colors hover:bg-white/15 hover:text-white"
+								className="pointer-events-auto inline-flex size-8 items-center justify-center rounded-lg bg-white/[0.06] text-slate-300 transition-colors hover:bg-white/15 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-venue-kalshi focus-visible:ring-offset-1 focus-visible:ring-offset-[#090c11] sm:size-7"
 							>
 								<ArrowUpRight className="size-3.5" aria-hidden="true" />
 							</a>

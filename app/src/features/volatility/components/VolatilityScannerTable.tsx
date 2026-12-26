@@ -245,7 +245,7 @@ export function VolatilityScannerTable({
 													<AnimatedNumber
 														value={liveMid}
 														format={formatPct}
-														className="font-mono font-semibold text-[#6ca0ff] text-[11px] sm:hidden"
+														className="font-mono font-semibold text-[11px] text-venue-polymarket sm:hidden"
 													/>
 												</div>
 												<div className="mt-1 flex min-w-0 items-start gap-1.5 sm:items-center">
@@ -281,7 +281,7 @@ export function VolatilityScannerTable({
 											</div>
 										</div>
 									</TableCell>
-									<TableCell className="hidden text-right font-mono font-semibold text-[#6ca0ff] text-xs tabular-nums sm:table-cell">
+									<TableCell className="hidden text-right font-mono font-semibold text-venue-polymarket text-xs tabular-nums sm:table-cell">
 										<AnimatedNumber value={liveMid} format={formatPct} />
 									</TableCell>
 									<TableCell className="hidden text-right font-mono text-slate-300 text-xs tabular-nums md:table-cell">

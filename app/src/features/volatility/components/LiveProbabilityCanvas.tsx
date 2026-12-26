@@ -5,7 +5,7 @@
  * Module: `@features/volatility/components/LiveProbabilityCanvas`
  * Purpose: 60fps high-DPI `<canvas>` probability chart delivering Polymarket-parity
  *   visuals: borderless `#0b0e14` canvas, spring-eased live leading head, glowing
- *   pulsing endpoint dots, subtle vertical blue gradient area fill, mirrored
+ *   pulsing endpoint dots, subtle vertical venue-themed gradient area fill, mirrored
  *   secondary curve, dashed 0/25/50/75/100% grid, inline right-edge outcome %
  *   callouts, floating `+$` trade-print bubbles on the left edge, and pointer
  *   crosshair tooltip.
