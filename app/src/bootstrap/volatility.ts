@@ -34,7 +34,7 @@ import {
 	rankVolatilityAtVersion,
 	resolveVolatilityHero,
 	resolveVolatilityRankerVersion,
-	VOLATILITY_RANKER_ABSENT_VERSION,
+	VOLATILITY_RANKER_LATEST_VERSION,
 	type VolatilityRankerConfig,
 	type VolatilityRankerVersion,
 } from "@/features/algorithms/selectors";
@@ -93,7 +93,7 @@ export function getVolatilityService(): VolatilityScannerService {
 			readSportsUniverse: (window) => sportsUniverse.read(window),
 			readCryptoUniverse: () => cryptoSource.read(),
 			resolveVersion: (version) => resolveVolatilityRankerVersion(version),
-			defaultVersionId: VOLATILITY_RANKER_ABSENT_VERSION,
+			defaultVersionId: VOLATILITY_RANKER_LATEST_VERSION,
 			rankMarkets: (version, request) =>
 				rankVolatilityAtVersion(version as VolatilityRankerVersion, {
 					markets: request.markets as unknown as Parameters<

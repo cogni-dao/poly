@@ -27,6 +27,7 @@
  */
 
 import type {
+	PolyVolatilityAdmissionThresholds,
 	PolyVolatilityMarket as PolyVolatilityMarketDto,
 	PolyVolatilitySnapshotResponse,
 } from "@cogni/poly-node-contracts";
@@ -53,6 +54,7 @@ export interface VolatilitySportsMarketRow {
 		readonly startedAt: string | null;
 		readonly sport?: string | null;
 	} | null;
+	readonly elapsed?: string | null;
 	readonly volumeUsd: number | null;
 	readonly sportTag: string | null;
 	readonly lifecyclePhase?: "pre_start" | "live" | "terminal";
@@ -101,6 +103,7 @@ export interface VolatilityCandidatePort {
 	readonly ended: boolean | null;
 	readonly lifecyclePhase?: "pre_start" | "live" | "terminal" | null;
 	readonly period: string | null;
+	readonly clock?: string | null;
 	readonly score: string | null;
 	readonly startedAtMs: number | null;
 	readonly endDateMs: number | null;
@@ -144,6 +147,7 @@ export interface VolatilityRankResultPort {
 		readonly phase: "live" | "climax_hold";
 		readonly climaxRemainingSec: number | null;
 		readonly period: string | null;
+		readonly clock?: string | null;
 		readonly score: string | null;
 		readonly startedAtMs: number | null;
 		readonly endDateMs: number | null;
@@ -230,8 +234,77 @@ function compareIds(a: string, b: string): number {
 	return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function buildPolymarketUrl(eventSlug: string): string {
+function buildPolymarketUrl(
+	eventSlug: string,
+	marketSlug?: string | null,
+): string {
+	const trimmedMarket = marketSlug?.trim() ?? "";
+	if (trimmedMarket.length > 0) {
+		return `https://polymarket.com/event/${encodeURIComponent(eventSlug)}/${encodeURIComponent(trimmedMarket)}`;
+	}
 	return `https://polymarket.com/event/${encodeURIComponent(eventSlug)}`;
+}
+
+function isNonNegativeFinite(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function extractAdmissionThresholds(
+	config: unknown,
+): PolyVolatilityAdmissionThresholds | undefined {
+	if (typeof config !== "object" || config === null) return undefined;
+	const c = config as Record<string, unknown>;
+	const minLiq = c.minLiquidityByClass as Record<string, unknown> | undefined;
+	const minVol = c.minVolumeByClass as Record<string, unknown> | undefined;
+	if (
+		typeof minLiq !== "object" ||
+		minLiq === null ||
+		typeof minVol !== "object" ||
+		minVol === null
+	) {
+		return undefined;
+	}
+	const liqSports = minLiq.sports_esports;
+	const liqCrypto = minLiq.crypto_short;
+	const volSports = minVol.sports_esports;
+	const volCrypto = minVol.crypto_short;
+	const maxSpreadCents = c.maxSpreadCents;
+	const minMid = c.minMid;
+	const maxMid = c.maxMid;
+	const climaxHoldMs = c.climaxHoldMs;
+	const dedupeMode = c.dedupeMode;
+	if (
+		!isNonNegativeFinite(liqSports) ||
+		!isNonNegativeFinite(liqCrypto) ||
+		!isNonNegativeFinite(volSports) ||
+		!isNonNegativeFinite(volCrypto) ||
+		!isNonNegativeFinite(maxSpreadCents) ||
+		maxSpreadCents <= 0 ||
+		!isNonNegativeFinite(minMid) ||
+		minMid > 1 ||
+		!isNonNegativeFinite(maxMid) ||
+		maxMid > 1 ||
+		minMid > maxMid ||
+		!isNonNegativeFinite(climaxHoldMs) ||
+		(dedupeMode !== "event" && dedupeMode !== "event_and_type")
+	) {
+		return undefined;
+	}
+	return {
+		minLiquidityByClass: {
+			sports_esports: liqSports,
+			crypto_short: liqCrypto,
+		},
+		minVolumeByClass: {
+			sports_esports: volSports,
+			crypto_short: volCrypto,
+		},
+		maxSpreadCents,
+		minMid,
+		maxMid,
+		climaxHoldSec: Math.round((climaxHoldMs / 1_000) * 10) / 10,
+		dedupeMode,
+	};
 }
 
 function errorLabel(err: unknown): string {
@@ -283,6 +356,10 @@ function mapSportsRow(
 		ended: row.state?.ended ?? null,
 		lifecyclePhase: row.lifecyclePhase ?? null,
 		period: row.state?.period ?? null,
+		clock:
+			typeof row.elapsed === "string" && row.elapsed.trim().length > 0
+				? row.elapsed.trim()
+				: null,
 		score: row.state?.score ?? null,
 		startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : null,
 		endDateMs: Number.isFinite(endDateMs) ? endDateMs : null,
@@ -312,6 +389,7 @@ function mapCryptoRow(
 		ended: null,
 		lifecyclePhase: null,
 		period: null,
+		clock: null,
 		score: null,
 		startedAtMs: null,
 		endDateMs: row.endDateMs,
@@ -337,29 +415,68 @@ export function createVolatilityScannerService(
 		deps.ringBufferRetentionMs ?? DEFAULT_RING_BUFFER_RETENTION_MS,
 	);
 
-	const ringBuffers = new Map<string, VolatilityPricePointPort[]>();
-	let rankState: VolatilityRankStatePort = {
-		priorTopIds: [],
-		climaxHoldEnteredAtMs: {},
-	};
-	let heroState: VolatilityHeroStatePort = {
-		heroConditionId: null,
-		challengerConditionId: null,
-		challengerSinceMs: null,
-	};
-	let cachedSnapshot: PolyVolatilitySnapshotResponse | null = null;
-	let cachedAtMs = -1;
-	let inFlight: Promise<VolatilitySnapshotOutcome> | null = null;
+	interface UpstreamScanData {
+		readonly candidates: readonly VolatilityCandidatePort[];
+		readonly sportsCount: number | null;
+		readonly cryptoCount: number | null;
+		readonly warnings: readonly string[];
+		readonly fetchedAtMs: number;
+	}
+
+	type UpstreamOutcome =
+		| { readonly ok: true; readonly data: UpstreamScanData }
+		| {
+				readonly ok: false;
+				readonly error: "upstream_unavailable";
+				readonly warnings: readonly string[];
+		  };
+
+	interface VersionState {
+		readonly ringBuffers: Map<string, VolatilityPricePointPort[]>;
+		rankState: VolatilityRankStatePort;
+		heroState: VolatilityHeroStatePort;
+		cachedSnapshot: PolyVolatilitySnapshotResponse | null;
+		cachedAtMs: number;
+		inFlight: Promise<VolatilitySnapshotOutcome> | null;
+	}
+
+	let upstreamCache: UpstreamScanData | null = null;
+	let upstreamInFlight: Promise<UpstreamOutcome> | null = null;
+	const versionStates = new Map<string, VersionState>();
+
+	function getVersionState(versionId: string): VersionState {
+		let state = versionStates.get(versionId);
+		if (!state) {
+			state = {
+				ringBuffers: new Map<string, VolatilityPricePointPort[]>(),
+				rankState: {
+					priorTopIds: [],
+					climaxHoldEnteredAtMs: {},
+				},
+				heroState: {
+					heroConditionId: null,
+					challengerConditionId: null,
+					challengerSinceMs: null,
+				},
+				cachedSnapshot: null,
+				cachedAtMs: -1,
+				inFlight: null,
+			};
+			versionStates.set(versionId, state);
+		}
+		return state;
+	}
 
 	function updateRingBuffers(
+		state: VersionState,
 		candidates: readonly VolatilityCandidatePort[],
 		nowMs: number,
 		version: VolatilityResolvedVersionPort,
 	): void {
 		const cutoffMs = nowMs - retentionMs;
 		const climaxKeys = new Set([
-			...rankState.priorTopIds,
-			...Object.keys(rankState.climaxHoldEnteredAtMs),
+			...state.rankState.priorTopIds,
+			...Object.keys(state.rankState.climaxHoldEnteredAtMs),
 		]);
 
 		// Deterministic retention: keep all active climax_hold conditions plus
@@ -385,9 +502,9 @@ export function createVolatilityScannerService(
 			retainedIds.add(entry.candidate.conditionId);
 		}
 
-		for (const existingKey of [...ringBuffers.keys()]) {
+		for (const existingKey of [...state.ringBuffers.keys()]) {
 			if (!retainedIds.has(existingKey)) {
-				ringBuffers.delete(existingKey);
+				state.ringBuffers.delete(existingKey);
 			}
 		}
 
@@ -406,19 +523,20 @@ export function createVolatilityScannerService(
 				1,
 				Math.max(0, (candidate.bestBid + candidate.bestAsk) / 2),
 			);
-			const prev = ringBuffers.get(candidate.conditionId) ?? [];
+			const prev = state.ringBuffers.get(candidate.conditionId) ?? [];
 			const pruned = prev.filter((point) => point.tsMs >= cutoffMs);
 			const last = pruned[pruned.length - 1];
 			if (!last || nowMs - last.tsMs >= 1_000) {
 				pruned.push({ tsMs: nowMs, mid });
 			}
-			ringBuffers.set(candidate.conditionId, pruned);
+			state.ringBuffers.set(candidate.conditionId, pruned);
 		}
 	}
 
 	function buildWarmingSnapshot(
 		versionId: string,
 		nowMs: number,
+		admissionThresholds?: PolyVolatilityAdmissionThresholds,
 	): PolyVolatilitySnapshotResponse {
 		return {
 			version: "poly.volatility.v1",
@@ -434,13 +552,12 @@ export function createVolatilityScannerService(
 				cryptoShort: null,
 				eligible: null,
 			},
+			...(admissionThresholds ? { admissionThresholds } : {}),
 			warnings: ["initial_scan_in_progress"],
 		};
 	}
 
-	async function runScan(
-		defaultVersion: VolatilityResolvedVersionPort,
-	): Promise<VolatilitySnapshotOutcome> {
+	async function fetchUpstream(): Promise<UpstreamOutcome> {
 		const startedMs = now();
 		const window = {
 			endDateMin: new Date(startedMs - SPORTS_LOOKBACK_MS),
@@ -508,27 +625,69 @@ export function createVolatilityScannerService(
 			};
 		}
 
+		const data: UpstreamScanData = {
+			candidates,
+			sportsCount,
+			cryptoCount,
+			warnings,
+			fetchedAtMs: now(),
+		};
+		upstreamCache = data;
+		return { ok: true, data };
+	}
+
+	async function getOrFetchUpstream(): Promise<{
+		readonly outcome: UpstreamOutcome;
+		readonly cacheHit: boolean;
+	}> {
+		const nowMs = now();
+		if (
+			upstreamCache !== null &&
+			nowMs - upstreamCache.fetchedAtMs <= refreshTtlMs
+		) {
+			return { outcome: { ok: true, data: upstreamCache }, cacheHit: true };
+		}
+		if (upstreamInFlight !== null) {
+			return { outcome: await upstreamInFlight, cacheHit: true };
+		}
+		const flight = fetchUpstream().finally(() => {
+			if (upstreamInFlight === flight) upstreamInFlight = null;
+		});
+		upstreamInFlight = flight;
+		return { outcome: await flight, cacheHit: false };
+	}
+
+	async function runScanForVersion(
+		version: VolatilityResolvedVersionPort,
+		state: VersionState,
+	): Promise<VolatilitySnapshotOutcome> {
+		const startedMs = now();
+		const { outcome, cacheHit } = await getOrFetchUpstream();
+		if (!outcome.ok) {
+			return outcome;
+		}
+		const { candidates, sportsCount, cryptoCount, warnings } = outcome.data;
 		const scanNowMs = now();
-		updateRingBuffers(candidates, scanNowMs, defaultVersion);
+		updateRingBuffers(state, candidates, scanNowMs, version);
 		const enriched = candidates.map((candidate) => ({
 			...candidate,
-			series: ringBuffers.get(candidate.conditionId) ?? [],
+			series: state.ringBuffers.get(candidate.conditionId) ?? [],
 		}));
 
-		const rankResult = deps.rankMarkets(defaultVersion, {
+		const rankResult = deps.rankMarkets(version, {
 			markets: enriched,
 			nowMs: scanNowMs,
-			prevState: rankState,
+			prevState: state.rankState,
 		});
-		rankState = rankResult.nextState;
+		state.rankState = rankResult.nextState;
 
 		const heroResolution = deps.resolveHero(
 			rankResult.ranked,
-			heroState,
+			state.heroState,
 			scanNowMs,
-			defaultVersion,
+			version,
 		);
-		heroState = heroResolution.nextState;
+		state.heroState = heroResolution.nextState;
 
 		const markets: PolyVolatilityMarketDto[] = rankResult.ranked
 			.slice(0, maxReturnedMarkets)
@@ -538,7 +697,7 @@ export function createVolatilityScannerService(
 				eventSlug: entry.eventSlug,
 				marketSlug: entry.marketSlug,
 				question: entry.question,
-				polymarketUrl: buildPolymarketUrl(entry.eventSlug),
+				polymarketUrl: buildPolymarketUrl(entry.eventSlug, entry.marketSlug),
 				marketClass: entry.marketClass,
 				sportOrAsset: entry.sportOrAsset,
 				marketType: entry.marketType,
@@ -552,6 +711,7 @@ export function createVolatilityScannerService(
 				phase: entry.phase,
 				climaxRemainingSec: entry.climaxRemainingSec,
 				period: entry.period,
+				clock: entry.clock ?? null,
 				score: entry.score,
 				endDateIso:
 					entry.endDateMs !== null
@@ -562,9 +722,10 @@ export function createVolatilityScannerService(
 						? new Date(entry.startedAtMs).toISOString()
 						: null,
 				metrics: entry.metrics,
-				series: [...(ringBuffers.get(entry.conditionId) ?? [])],
+				series: [...(state.ringBuffers.get(entry.conditionId) ?? [])],
 			}));
 
+		const admissionThresholds = extractAdmissionThresholds(version.config);
 		const status: PolyVolatilitySnapshotResponse["status"] =
 			warnings.length > 0 ? "degraded" : "ok";
 		const snapshot: PolyVolatilitySnapshotResponse = {
@@ -581,22 +742,24 @@ export function createVolatilityScannerService(
 				cryptoShort: cryptoCount,
 				eligible: rankResult.ranked.length,
 			},
-			warnings,
+			...(admissionThresholds ? { admissionThresholds } : {}),
+			warnings: [...warnings],
 		};
 
-		cachedSnapshot = snapshot;
-		cachedAtMs = scanNowMs;
+		state.cachedSnapshot = snapshot;
+		state.cachedAtMs = scanNowMs;
 
 		deps.logger.info(
 			{
 				event: deps.scanEventName,
 				outcome: status,
 				selector_version: rankResult.version,
+				upstream_cache_hit: cacheHit,
 				sports_count: sportsCount,
 				crypto_count: cryptoCount,
 				eligible_count: rankResult.ranked.length,
 				returned_count: markets.length,
-				ring_buffer_count: ringBuffers.size,
+				ring_buffer_count: state.ringBuffers.size,
 				hero_condition_id: heroResolution.heroConditionId,
 				top_score: markets[0]?.metrics.score ?? null,
 				duration_ms: now() - startedMs,
@@ -611,43 +774,46 @@ export function createVolatilityScannerService(
 	async function getSnapshot(
 		versionParam?: string,
 	): Promise<VolatilitySnapshotOutcome> {
-		const resolved = deps.resolveVersion(versionParam);
+		const requestedId = versionParam ?? deps.defaultVersionId;
+		const resolved = deps.resolveVersion(requestedId);
 		if (!resolved) {
 			return { ok: false, error: "unknown_selector_version" };
 		}
 
+		const state = getVersionState(resolved.id);
 		const nowMs = now();
 		if (
-			resolved.id === deps.defaultVersionId &&
-			cachedSnapshot !== null &&
-			nowMs - cachedAtMs <= refreshTtlMs
+			state.cachedSnapshot !== null &&
+			nowMs - state.cachedAtMs <= refreshTtlMs
 		) {
-			return { ok: true, snapshot: cachedSnapshot };
+			return { ok: true, snapshot: state.cachedSnapshot };
 		}
 
-		if (inFlight !== null) {
-			return inFlight;
+		if (state.inFlight !== null) {
+			return state.inFlight;
 		}
 
-		const defaultVersion = deps.resolveVersion(deps.defaultVersionId);
-		if (!defaultVersion) {
-			return { ok: false, error: "unknown_selector_version" };
-		}
-
-		const flight = runScan(defaultVersion).finally(() => {
-			if (inFlight === flight) inFlight = null;
+		const flight = runScanForVersion(resolved, state).finally(() => {
+			if (state.inFlight === flight) state.inFlight = null;
 		});
-		inFlight = flight;
+		state.inFlight = flight;
 		return flight;
 	}
 
 	async function peekOrWarmSnapshot(
 		timeoutMs = 1_500,
 	): Promise<PolyVolatilitySnapshotResponse> {
+		const defaultState = getVersionState(deps.defaultVersionId);
 		const nowMs = now();
-		if (cachedSnapshot !== null && nowMs - cachedAtMs <= refreshTtlMs) {
-			return cachedSnapshot;
+		if (
+			defaultState.cachedSnapshot !== null &&
+			nowMs - defaultState.cachedAtMs <= refreshTtlMs
+		) {
+			return defaultState.cachedSnapshot;
 		}
+		const defaultThresholds = extractAdmissionThresholds(
+			deps.resolveVersion(deps.defaultVersionId)?.config,
+		);
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
 			const result = await Promise.race<VolatilitySnapshotOutcome | "timeout">([
@@ -659,14 +825,20 @@ export function createVolatilityScannerService(
 			]);
 			if (result === "timeout") {
 				return (
-					cachedSnapshot ?? buildWarmingSnapshot(deps.defaultVersionId, now())
+					defaultState.cachedSnapshot ??
+					buildWarmingSnapshot(
+						deps.defaultVersionId,
+						now(),
+						defaultThresholds,
+					)
 				);
 			}
 			if (result.ok) {
 				return result.snapshot;
 			}
 			return (
-				cachedSnapshot ?? buildWarmingSnapshot(deps.defaultVersionId, now())
+				defaultState.cachedSnapshot ??
+				buildWarmingSnapshot(deps.defaultVersionId, now(), defaultThresholds)
 			);
 		} finally {
 			if (timer) clearTimeout(timer);

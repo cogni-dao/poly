@@ -86,6 +86,7 @@ export const PolyVolatilityMarketSchema = z.object({
 	phase: PolyVolatilityPhaseSchema,
 	climaxRemainingSec: z.number().finite().nonnegative().nullable(),
 	period: z.string().nullable(),
+	clock: z.string().nullable().optional(),
 	score: z.string().nullable(),
 	endDateIso: z.string().nullable(),
 	startedAtIso: z.string().nullable(),
@@ -122,6 +123,25 @@ export type PolyVolatilitySnapshotStatus = z.infer<
 	typeof PolyVolatilitySnapshotStatusSchema
 >;
 
+export const PolyVolatilityAdmissionThresholdsSchema = z.object({
+	minLiquidityByClass: z.object({
+		sports_esports: z.number().finite().nonnegative(),
+		crypto_short: z.number().finite().nonnegative(),
+	}),
+	minVolumeByClass: z.object({
+		sports_esports: z.number().finite().nonnegative(),
+		crypto_short: z.number().finite().nonnegative(),
+	}),
+	maxSpreadCents: z.number().finite().positive(),
+	minMid: z.number().finite().min(0).max(1),
+	maxMid: z.number().finite().min(0).max(1),
+	climaxHoldSec: z.number().finite().nonnegative(),
+	dedupeMode: z.enum(["event", "event_and_type"]),
+});
+export type PolyVolatilityAdmissionThresholds = z.infer<
+	typeof PolyVolatilityAdmissionThresholdsSchema
+>;
+
 export const PolyVolatilitySnapshotResponseSchema = z.object({
 	version: z.literal("poly.volatility.v1"),
 	selectorVersion: z.string().min(1),
@@ -132,6 +152,7 @@ export const PolyVolatilitySnapshotResponseSchema = z.object({
 	challenger: PolyVolatilityChallengerSchema.nullable(),
 	markets: z.array(PolyVolatilityMarketSchema),
 	universeCounts: PolyVolatilityUniverseCountsSchema,
+	admissionThresholds: PolyVolatilityAdmissionThresholdsSchema.optional(),
 	warnings: z.array(z.string()),
 });
 export type PolyVolatilitySnapshotResponse = z.infer<

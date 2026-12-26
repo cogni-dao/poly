@@ -18,9 +18,13 @@ import type {
 import { Pin } from "lucide-react";
 import type { ReactElement } from "react";
 import { cn } from "@/shared/util/cn";
+import type { LiveMarketQuote } from "../hooks/usePolymarketLiveFeed";
+import { AnimatedNumber } from "./AnimatedNumber";
 import {
 	formatClassBadge,
+	formatLiveClock,
 	formatPct,
+	formatShortMarketType,
 	formatTau,
 	regimeBadgeStyle,
 } from "./format";
@@ -31,6 +35,7 @@ export interface RunnerUpStripProps {
 	readonly pinnedConditionId: string | null;
 	readonly challenger: PolyVolatilityChallenger | null;
 	readonly nowMs: number;
+	readonly quotesByConditionId?: Readonly<Record<string, LiveMarketQuote>>;
 	readonly onSelectMarket: (conditionId: string) => void;
 }
 
@@ -40,6 +45,7 @@ export function RunnerUpStrip({
 	pinnedConditionId,
 	challenger,
 	nowMs,
+	quotesByConditionId,
 	onSelectMarket,
 }: RunnerUpStripProps): ReactElement | null {
 	if (markets.length === 0) return null;
@@ -53,6 +59,8 @@ export function RunnerUpStrip({
 				const isHero = market.conditionId === heroConditionId;
 				const isPinned = market.conditionId === pinnedConditionId;
 				const isChallenger = challenger?.conditionId === market.conditionId;
+				const liveMid = quotesByConditionId?.[market.conditionId]?.mid ?? market.mid;
+				const clockLabel = formatLiveClock(market.period, market.clock);
 				const progressPct =
 					isChallenger && challenger
 						? Math.min(
@@ -69,17 +77,20 @@ export function RunnerUpStrip({
 						className={cn(
 							"group relative flex w-full flex-col gap-2 overflow-hidden rounded-xl border p-3 text-left transition-colors",
 							isHero
-								? "border-sky-400/60 bg-[#121c2c] text-white"
-								: "border-white/10 bg-[#0d121a] text-slate-200 hover:border-white/25 hover:bg-[#111824]",
+								? "border-sky-400/50 bg-[#101826] text-white"
+								: "border-white/[0.07] bg-[#0b0e14] text-slate-200 hover:border-white/20 hover:bg-[#0f1520]",
 						)}
 					>
 						<div className="flex items-center justify-between gap-2">
-							<div className="flex items-center gap-1.5">
+							<div className="flex flex-wrap items-center gap-1.5">
 								<span className="font-mono font-semibold text-amber-300 text-xs tabular-nums">
 									#{market.rank}
 								</span>
-								<span className="rounded bg-white/8 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 uppercase">
+								<span className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 uppercase">
 									{formatClassBadge(market)}
+								</span>
+								<span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+									{formatShortMarketType(market.marketType)}
 								</span>
 								{market.phase === "climax_hold" ? (
 									<span className="rounded bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] text-rose-300">
@@ -105,16 +116,19 @@ export function RunnerUpStrip({
 
 						<div className="flex items-center justify-between gap-2 font-mono text-xs tabular-nums">
 							<div className="flex items-center gap-2">
-								<span className="font-bold text-[#6ca0ff]">
-									{formatPct(market.mid)}
-								</span>
+								<AnimatedNumber
+									value={liveMid}
+									format={formatPct}
+									className="font-bold text-[#6ca0ff]"
+								/>
 								<span className="text-slate-400">
-									{formatTau(
-										market.metrics.estimatedMinutesRemaining,
-										market.endDateIso,
-										nowMs,
-										market.marketClass,
-									)}
+									{clockLabel ??
+										formatTau(
+											market.metrics.estimatedMinutesRemaining,
+											market.endDateIso,
+											nowMs,
+											market.marketClass,
+										)}
 								</span>
 							</div>
 							<div className="flex items-center gap-1.5">
@@ -126,7 +140,11 @@ export function RunnerUpStrip({
 								>
 									{market.metrics.regime}
 								</span>
-								<span className="font-semibold text-amber-300">
+								<span
+									className="font-semibold text-amber-300"
+									aria-label={`Eff. σ ${market.metrics.score.toFixed(1)}`}
+									title="Eff. σ (¢/√min)"
+								>
 									{market.metrics.score.toFixed(1)}
 								</span>
 							</div>

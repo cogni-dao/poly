@@ -382,6 +382,7 @@ const GammaGameMarketSchema = z
 						live: z.boolean().nullish(),
 						ended: z.boolean().nullish(),
 						period: z.string().nullish(),
+						elapsed: z.unknown().optional(),
 						score: z.string().nullish(),
 						finishedTimestamp: z.string().nullish(),
 					})
@@ -409,6 +410,8 @@ export interface GammaMarketGame {
 	readonly tokens: readonly { tokenId: string; outcome: string }[] | null;
 	/** null when the market carries no nested event. */
 	readonly state: SportsEventState | null;
+	/** Optional live game clock string (e.g., `"03:22"` or `"67'"`) from nested event `elapsed`; null when absent/non-string. */
+	readonly elapsed?: string | null;
 	/** Lifetime traded volume, USD; null when Gamma omits it. */
 	readonly volumeUsd: number | null;
 	/** Gamma's minimum price tick; null when omitted. */
@@ -543,6 +546,10 @@ export function parseGammaMarketGames(
 			liquidityUsd: market.liquidityNum ?? null,
 			negRisk: market.negRisk ?? null,
 			outcomeCount: tokens?.length ?? null,
+			elapsed:
+				typeof event?.elapsed === "string" && event.elapsed.trim().length > 0
+					? event.elapsed.trim()
+					: null,
 			state: event
 				? {
 						teams: [],

@@ -29,6 +29,9 @@
  */
 
 export const VOLATILITY_RANKER_VERSION = "volatility-ranker/v1";
+export const VOLATILITY_RANKER_V2_VERSION = "volatility-ranker/v2";
+
+export type VolatilityDedupeMode = "event" | "event_and_type";
 
 export type VolatilityMarketClass = "sports_esports" | "crypto_short";
 export type VolatilityRegime = "chop" | "balanced" | "jump" | "quiet";
@@ -69,6 +72,7 @@ export interface VolatilityCandidateInput {
 	readonly ended: boolean | null;
 	readonly lifecyclePhase?: "pre_start" | "live" | "terminal" | null;
 	readonly period: string | null;
+	readonly clock?: string | null;
 	readonly score: string | null;
 	readonly startedAtMs: number | null;
 	readonly endDateMs: number | null;
@@ -114,8 +118,12 @@ export interface VolatilityRankerConfig {
 	/** Jump-share boundaries classifying `jump` vs `chop` vs `balanced`. */
 	readonly jumpRegimeThreshold: number;
 	readonly chopRegimeThreshold: number;
-	/** Maximum admitted markets per normalized `eventSlug`. */
+	/** Maximum admitted markets per normalized dedupe key. */
 	readonly maxMarketsPerEvent: number;
+	/** Deduplication key: whole event (`v1`) or `(eventSlug, marketType)` (`v2`). */
+	readonly dedupeMode: VolatilityDedupeMode;
+	/** Use live Gamma `elapsed` clock when available (`false` in `v1`, `true` in `v2`). */
+	readonly useLiveClock: boolean;
 	/** Minimum fractional lead over current hero required to start swap timer. */
 	readonly heroSwapLeadPct: number;
 	/** Continuous lead duration (ms) required before auto-swapping hero (2 × 30s ticks). */
@@ -205,10 +213,28 @@ export const VOLATILITY_RANKER_CONFIG: VolatilityRankerConfig = Object.freeze({
 	jumpRegimeThreshold: 0.65,
 	chopRegimeThreshold: 0.35,
 	maxMarketsPerEvent: 1,
+	dedupeMode: "event",
+	useLiveClock: false,
 	heroSwapLeadPct: 0.15,
 	heroSwapHoldMs: 60_000,
 	heroEligibleTopN: 5,
 });
+
+/** Frozen v2 configuration: submarket precision, live Gamma clock, and smooth crypto rollover floor. */
+export const VOLATILITY_RANKER_V2_CONFIG: VolatilityRankerConfig =
+	Object.freeze({
+		...VOLATILITY_RANKER_CONFIG,
+		minLiquidityByClass: Object.freeze({
+			sports_esports: 3_000,
+			crypto_short: 1_000,
+		}),
+		minVolumeByClass: Object.freeze({
+			sports_esports: 5_000,
+			crypto_short: 500,
+		}),
+		dedupeMode: "event_and_type",
+		useLiveClock: true,
+	});
 
 export interface VolatilityMetrics {
 	readonly score: number;
@@ -241,6 +267,7 @@ export interface VolatilityRankedMarket {
 	readonly phase: VolatilityMarketPhase;
 	readonly climaxRemainingSec: number | null;
 	readonly period: string | null;
+	readonly clock?: string | null;
 	readonly score: string | null;
 	readonly startedAtMs: number | null;
 	readonly endDateMs: number | null;
@@ -482,11 +509,122 @@ export function computeVolatilityMetrics(input: {
 	};
 }
 
-/** Pure: estimate minutes remaining for a market (uses calibrated duration + period clamps for sports). */
+interface CountdownSportSpec {
+	readonly totalPeriods: number;
+	readonly periodLenMin: number;
+	readonly pacingFactor: number;
+}
+
+const COUNTDOWN_SPORT_SPECS: Readonly<Record<string, CountdownSportSpec>> =
+	Object.freeze({
+		nba: { totalPeriods: 4, periodLenMin: 12, pacingFactor: 2.1 },
+		wnba: { totalPeriods: 4, periodLenMin: 10, pacingFactor: 2.1 },
+		nfl: { totalPeriods: 4, periodLenMin: 15, pacingFactor: 2.0 },
+		cfb: { totalPeriods: 4, periodLenMin: 15, pacingFactor: 2.0 },
+		cbb: { totalPeriods: 2, periodLenMin: 20, pacingFactor: 1.8 },
+		cwbb: { totalPeriods: 4, periodLenMin: 10, pacingFactor: 1.8 },
+		nhl: { totalPeriods: 3, periodLenMin: 20, pacingFactor: 1.6 },
+	});
+
+const BREAK_PERIODS: ReadonlySet<string> = new Set([
+	"HT",
+	"BT",
+	"INT",
+	"INTERMISSION",
+	"HALFTIME",
+]);
+
+function parsePeriodIndex(
+	normalizedPeriod: string,
+	totalPeriods: number,
+): number | null {
+	if (normalizedPeriod === "OT") return totalPeriods + 1;
+	const qMatch = /^Q([1-4])$/.exec(normalizedPeriod) ?? /^([1-4])Q$/.exec(normalizedPeriod);
+	if (qMatch?.[1]) return Number(qMatch[1]);
+	const pMatch = /^([1-3])P$/.exec(normalizedPeriod) ?? /^P([1-3])$/.exec(normalizedPeriod);
+	if (pMatch?.[1]) return Number(pMatch[1]);
+	const hMatch = /^([1-2])H$/.exec(normalizedPeriod) ?? /^H([1-2])$/.exec(normalizedPeriod);
+	if (hMatch?.[1]) return Number(hMatch[1]);
+	return null;
+}
+
+/**
+ * Pure: derive remaining wall-clock minutes from Gamma's live `elapsed` clock.
+ * Live-verified 2026-12-26: NBA/NFL `elapsed` is **remaining game clock** (`MM:SS`
+ * countdown inside the current period). Soccer uses count-up minutes (`NN'` / `NN+M'`).
+ * Returns `null` on missing, break, or unrecognized clocks so callers fall back cleanly.
+ */
+export function estimateRemainingMinutesFromClock(
+	sportOrAsset: string,
+	period: string | null | undefined,
+	clock: string | null | undefined,
+	config: VolatilityRankerConfig = VOLATILITY_RANKER_V2_CONFIG,
+): number | null {
+	const rawClock = clock?.trim() ?? "";
+	const normalizedPeriod = period?.trim().toUpperCase() ?? "";
+	if (!rawClock || !normalizedPeriod || BREAK_PERIODS.has(normalizedPeriod)) {
+		return null;
+	}
+	const sportKey = sportOrAsset.trim().toLowerCase();
+	const expected = Object.hasOwn(config.expectedGameMinutes, sportKey)
+		? (config.expectedGameMinutes[sportKey] as number)
+		: (config.expectedGameMinutes.default ?? 135);
+
+	if (sportKey === "soccer") {
+		if (
+			normalizedPeriod !== "1H" &&
+			normalizedPeriod !== "2H" &&
+			normalizedPeriod !== "ET"
+		) {
+			return null;
+		}
+		const soccerMatch = /^(\d{1,3})(?:\+(\d{1,2}))?'?$/.exec(rawClock);
+		if (!soccerMatch?.[1]) return null;
+		const playedMin = Number.parseInt(soccerMatch[1], 10);
+		if (!Number.isFinite(playedMin) || playedMin < 0 || playedMin > 150) {
+			return null;
+		}
+		const targetMin = normalizedPeriod === "ET" ? 120 : 90;
+		return clamp(targetMin - playedMin, config.tauFloorMinutes, expected);
+	}
+
+	if (!Object.hasOwn(COUNTDOWN_SPORT_SPECS, sportKey)) return null;
+	const spec = COUNTDOWN_SPORT_SPECS[sportKey] as CountdownSportSpec;
+	const mmssMatch = /^(\d{1,2}):([0-5]\d)$/.exec(rawClock);
+	if (!mmssMatch?.[1] || !mmssMatch[2]) return null;
+	const mins = Number.parseInt(mmssMatch[1], 10);
+	const secs = Number.parseInt(mmssMatch[2], 10);
+	if (!Number.isFinite(mins) || !Number.isFinite(secs)) return null;
+
+	const periodIdx = parsePeriodIndex(normalizedPeriod, spec.totalPeriods);
+	if (periodIdx === null) return null;
+	const gameClockLeftInPeriod = mins + secs / 60;
+	if (normalizedPeriod === "OT") {
+		return clamp(
+			gameClockLeftInPeriod * spec.pacingFactor,
+			config.tauFloorMinutes,
+			12,
+		);
+	}
+	if (periodIdx < 1 || periodIdx > spec.totalPeriods) return null;
+	if (gameClockLeftInPeriod > spec.periodLenMin + 0.01) return null;
+	const remainingPeriods = spec.totalPeriods - periodIdx;
+	const wallMinutes =
+		(remainingPeriods * spec.periodLenMin + gameClockLeftInPeriod) *
+		spec.pacingFactor;
+	return clamp(wallMinutes, config.tauFloorMinutes, expected);
+}
+
+/** Pure: estimate minutes remaining for a market (uses live Gamma clock in `v2`, duration + period clamps otherwise). */
 export function estimateVolatilityMinutesRemaining(
 	input: Pick<
 		VolatilityCandidateInput,
-		"marketClass" | "sportOrAsset" | "period" | "startedAtMs" | "endDateMs"
+		| "marketClass"
+		| "sportOrAsset"
+		| "period"
+		| "clock"
+		| "startedAtMs"
+		| "endDateMs"
 	>,
 	nowMs: number,
 	config: VolatilityRankerConfig = VOLATILITY_RANKER_CONFIG,
@@ -497,6 +635,15 @@ export function estimateVolatilityMinutesRemaining(
 			return null;
 		}
 		return (input.endDateMs - nowMs) / 60_000;
+	}
+	if (config.useLiveClock) {
+		const fromClock = estimateRemainingMinutesFromClock(
+			input.sportOrAsset,
+			input.period,
+			input.clock,
+			config,
+		);
+		if (fromClock !== null) return fromClock;
 	}
 	if (input.startedAtMs === null || !Number.isFinite(input.startedAtMs)) {
 		return null;
@@ -527,6 +674,7 @@ export function computeVolatilityTrackPriority(
 		| "marketClass"
 		| "sportOrAsset"
 		| "period"
+		| "clock"
 		| "startedAtMs"
 		| "endDateMs"
 		| "bestBid"
@@ -767,6 +915,7 @@ export function rankVolatilityMarkets(
 			phase,
 			climaxRemainingSec,
 			period: market.period,
+			clock: market.clock ?? null,
 			score: market.score,
 			startedAtMs: market.startedAtMs,
 			endDateMs: market.endDateMs,
@@ -780,17 +929,21 @@ export function rankVolatilityMarkets(
 			compareIds(a.conditionId, b.conditionId),
 	);
 
-	// Enforce maxMarketsPerEvent (keep highest-scoring market per eventSlug).
+	// Enforce maxMarketsPerEvent per event (`v1`) or per `(eventSlug, marketType)` (`v2`).
 	const eventCounts = new Map<string, number>();
 	const deduped: Array<Omit<VolatilityRankedMarket, "rank">> = [];
 	for (const entry of scored) {
-		const count = eventCounts.get(entry.eventSlug) ?? 0;
+		const dedupeKey =
+			config.dedupeMode === "event_and_type"
+				? `${entry.eventSlug}::${entry.marketType}`
+				: entry.eventSlug;
+		const count = eventCounts.get(dedupeKey) ?? 0;
 		if (count >= config.maxMarketsPerEvent) {
 			exclude("secondary_event_market");
 			delete nextClimaxEntered[entry.conditionId];
 			continue;
 		}
-		eventCounts.set(entry.eventSlug, count + 1);
+		eventCounts.set(dedupeKey, count + 1);
 		deduped.push(entry);
 	}
 

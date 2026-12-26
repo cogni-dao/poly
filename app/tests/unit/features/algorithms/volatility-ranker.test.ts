@@ -16,12 +16,15 @@ import {
 	computeVolatilityMetrics,
 	EMPTY_VOLATILITY_HERO_STATE,
 	EMPTY_VOLATILITY_RANK_STATE,
+	estimateRemainingMinutesFromClock,
 	rankVolatilityAtVersion,
 	rankVolatilityMarkets,
 	resolveVolatilityHero,
 	resolveVolatilityRankerVersion,
 	VOLATILITY_RANKER_ABSENT_VERSION,
 	VOLATILITY_RANKER_CONFIG,
+	VOLATILITY_RANKER_LATEST_VERSION,
+	VOLATILITY_RANKER_V2_VERSION,
 	type VolatilityCandidateInput,
 } from "@/features/algorithms/selectors";
 
@@ -390,5 +393,163 @@ describe("volatility-ranker/v1", () => {
 			BASE_NOW + 100_000,
 		);
 		expect(exited.heroConditionId).toBe("0xhero");
+	});
+});
+
+describe("volatility-ranker/v2", () => {
+	it("registers v2 as latest while keeping ABSENT_IS_OLD pinned to v1", () => {
+		expect(VOLATILITY_RANKER_ABSENT_VERSION).toBe("volatility-ranker/v1");
+		expect(VOLATILITY_RANKER_LATEST_VERSION).toBe(VOLATILITY_RANKER_V2_VERSION);
+		expect(resolveVolatilityRankerVersion(undefined)?.id).toBe(
+			"volatility-ranker/v1",
+		);
+		expect(resolveVolatilityRankerVersion("volatility-ranker/v2")?.id).toBe(
+			"volatility-ranker/v2",
+		);
+	});
+
+	it("dedupes by (eventSlug, marketType) so Moneyline, Spread, and Total each keep their sharpest line", () => {
+		const v1 = resolveVolatilityRankerVersion("volatility-ranker/v1");
+		const v2 = resolveVolatilityRankerVersion("volatility-ranker/v2");
+		if (!v1 || !v2) throw new Error("expected v1 and v2 versions");
+
+		const eventSlug = "nba-okc-min-2026-12-25";
+		const ml = makeCandidate({
+			conditionId: "0xml",
+			eventSlug,
+			marketSlug: "nba-okc-min-2026-12-25",
+			marketType: "moneyline",
+			bestBid: 0.49,
+			bestAsk: 0.51,
+		});
+		const spreadSharp = makeCandidate({
+			conditionId: "0xsp1",
+			eventSlug,
+			marketSlug: "nba-okc-min-2026-12-25-spread-home-3pt5",
+			marketType: "spreads",
+			bestBid: 0.48,
+			bestAsk: 0.52,
+		});
+		const spreadAlt = makeCandidate({
+			conditionId: "0xsp2",
+			eventSlug,
+			marketSlug: "nba-okc-min-2026-12-25-spread-home-7pt5",
+			marketType: "spreads",
+			bestBid: 0.2,
+			bestAsk: 0.22,
+		});
+		const total = makeCandidate({
+			conditionId: "0xtot",
+			eventSlug,
+			marketSlug: "nba-okc-min-2026-12-25-total-215pt5",
+			marketType: "totals",
+			bestBid: 0.47,
+			bestAsk: 0.51,
+		});
+
+		const r1 = rankVolatilityAtVersion(v1, {
+			markets: [ml, spreadSharp, spreadAlt, total],
+			nowMs: BASE_NOW,
+		});
+		expect(r1.version).toBe("volatility-ranker/v1");
+		expect(r1.ranked).toHaveLength(1);
+		expect(r1.excludedCounts.secondary_event_market).toBe(3);
+
+		const r2 = rankVolatilityAtVersion(v2, {
+			markets: [ml, spreadSharp, spreadAlt, total],
+			nowMs: BASE_NOW,
+		});
+		expect(r2.version).toBe("volatility-ranker/v2");
+		expect(r2.ranked.map((m) => m.conditionId).sort()).toEqual([
+			"0xml",
+			"0xsp1",
+			"0xtot",
+		]);
+		expect(r2.excludedCounts.secondary_event_market).toBe(1);
+	});
+
+	it("parses countdown MM:SS clocks, OT clamp, breaks, soccer count-up, and invalid clocks", () => {
+		// NBA Q4 03:22 -> (3 + 22/60) * 2.1 = 7.07 min
+		const nba = estimateRemainingMinutesFromClock("nba", "Q4", "03:22");
+		expect(nba).not.toBeNull();
+		expect(nba as number).toBeCloseTo((3 + 22 / 60) * 2.1, 2);
+
+		// NFL Q4 15:00 -> 30.0 min
+		expect(estimateRemainingMinutesFromClock("nfl", "Q4", "15:00")).toBeCloseTo(
+			30,
+			2,
+		);
+		// NHL 3P 05:00 -> 8.0 min
+		expect(estimateRemainingMinutesFromClock("nhl", "3P", "05:00")).toBeCloseTo(
+			8,
+			2,
+		);
+		// CBB 2H 04:00 -> 7.2 min
+		expect(estimateRemainingMinutesFromClock("cbb", "2H", "04:00")).toBeCloseTo(
+			7.2,
+			2,
+		);
+		// OT clamped to [2, 12]
+		expect(estimateRemainingMinutesFromClock("nba", "OT", "08:00")).toBe(12);
+		expect(estimateRemainingMinutesFromClock("nba", "OT", "00:30")).toBe(2);
+		// Breaks and malformed clocks -> null fallback
+		expect(estimateRemainingMinutesFromClock("nba", "HT", "00:00")).toBeNull();
+		expect(estimateRemainingMinutesFromClock("nba", "Q4", "invalid")).toBeNull();
+		expect(estimateRemainingMinutesFromClock("nba", "Q4", "12:99")).toBeNull();
+		expect(estimateRemainingMinutesFromClock("nba", "Q4", "48:00")).toBeNull();
+		expect(estimateRemainingMinutesFromClock("dota2", "Q4", "05:00")).toBeNull();
+		// Soccer count-up minutes
+		expect(estimateRemainingMinutesFromClock("soccer", "2H", "82'")).toBe(8);
+		expect(estimateRemainingMinutesFromClock("soccer", "1H", "45+2'")).toBe(45);
+		expect(estimateRemainingMinutesFromClock("soccer", "ET", "112'")).toBe(8);
+		expect(estimateRemainingMinutesFromClock("soccer", "HT", "45'")).toBeNull();
+	});
+
+	it("uses live clock in v2 while v1 ignores clock and preserves lower crypto_short rollover floor in v2", () => {
+		const v1 = resolveVolatilityRankerVersion("volatility-ranker/v1");
+		const v2 = resolveVolatilityRankerVersion("volatility-ranker/v2");
+		if (!v1 || !v2) throw new Error("expected v1 and v2 versions");
+
+		const clockedSports = makeCandidate({
+			conditionId: "0xclocked",
+			startedAtMs: BASE_NOW - 125 * 60_000,
+			period: "Q4",
+			clock: "01:30",
+		});
+		const s1 = rankVolatilityAtVersion(v1, {
+			markets: [clockedSports],
+			nowMs: BASE_NOW,
+		});
+		const s2 = rankVolatilityAtVersion(v2, {
+			markets: [clockedSports],
+			nowMs: BASE_NOW,
+		});
+		// v1 ignores elapsed clock: 150 - 125 = 25 min remaining
+		expect(s1.ranked[0]?.metrics.estimatedMinutesRemaining).toBeCloseTo(25, 1);
+		// v2 uses Q4 01:30 countdown: 1.5 * 2.1 = 3.15 -> 3.2 min remaining
+		expect(s2.ranked[0]?.metrics.estimatedMinutesRemaining).toBeCloseTo(3.2, 1);
+		expect(s2.ranked[0]?.clock).toBe("01:30");
+
+		const rolloverCrypto = makeCandidate({
+			conditionId: "0xroll",
+			eventSlug: "btc-updown-5m-roll",
+			marketClass: "crypto_short",
+			sportOrAsset: "btc",
+			marketType: "updown_5m",
+			volumeUsd: 800,
+			liquidityUsd: 1_200,
+			endDateMs: BASE_NOW + 4 * 60_000,
+			startedAtMs: null,
+			period: null,
+			score: null,
+		});
+		expect(
+			rankVolatilityAtVersion(v1, { markets: [rolloverCrypto], nowMs: BASE_NOW })
+				.ranked,
+		).toHaveLength(0);
+		expect(
+			rankVolatilityAtVersion(v2, { markets: [rolloverCrypto], nowMs: BASE_NOW })
+				.ranked,
+		).toHaveLength(1);
 	});
 });
