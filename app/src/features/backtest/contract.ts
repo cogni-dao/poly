@@ -25,8 +25,14 @@ import {
 export const MAX_CANDIDATE_PATCH_BYTES = 65_536;
 export const CANDIDATE_PATCH_PREFIX =
 	"app/src/features/algorithms/market-maker/";
+export const CANDIDATE_PATCH_PREFIXES = [
+	"app/src/features/algorithms/market-maker/",
+	"app/src/features/algorithms/rewards-maker/",
+	"app/src/features/algorithms/selectors/rewards-ranker/",
+] as const;
+const CANDIDATE_PATCH_ALLOWED_DESC = CANDIDATE_PATCH_PREFIXES.join(", ");
 const CANDIDATE_PATCH_PATH_RE =
-	/^app\/src\/features\/algorithms\/market-maker\/[A-Za-z0-9._/-]+$/;
+	/^app\/src\/features\/algorithms\/(?:market-maker|rewards-maker|selectors\/rewards-ranker)\/[A-Za-z0-9._/-]+$/;
 const DIFF_GIT_RE = /^diff --git a\/(\S+) b\/(\S+)$/;
 const HUNK_HEADER_RE =
 	/^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/;
@@ -107,6 +113,15 @@ export const BacktestTrialInputSchema = z
 
 export type BacktestTrialInput = z.infer<typeof BacktestTrialInputSchema>;
 
+export const BacktestAlgorithmIdSchema = z.enum([
+	"poly.market-maker.two-sided",
+	"poly.rewards-maker",
+]);
+
+export type BacktestAlgorithmId = z.infer<typeof BacktestAlgorithmIdSchema>;
+
+export const DEFAULT_REWARDS_MAKER_BACKTEST_CONFIG = "DEFAULT";
+
 export const BacktestReplayEngineSchema = z.enum(["legacy", "catalog"]);
 
 export type BacktestReplayEngine = z.infer<typeof BacktestReplayEngineSchema>;
@@ -175,12 +190,13 @@ export const BacktestStartInputSchema = z
 			.min(1)
 			.max(512)
 			.regex(CONFIG_SPEC_RE, "config contains disallowed characters")
-			.default(DEFAULT_BACKTEST_CONFIG),
+			.optional(),
 		versus: z
 			.string()
 			.max(2048)
 			.regex(CONFIG_SPEC_RE, "versus contains disallowed characters")
-			.default(DEFAULT_BACKTEST_VERSUS),
+			.optional(),
+		algorithmId: BacktestAlgorithmIdSchema.optional(),
 		heapMb: z.number().int().min(512).max(2560).default(2048),
 		waveMb: z.number().int().min(64).max(1024).default(768),
 		cycleMs: z.number().int().min(1000).max(60000).default(5000),
@@ -232,7 +248,19 @@ export const BacktestStartInputSchema = z
 			message: "confirmLockbox=true is required for split='lockbox' or 'all'",
 			path: ["confirmLockbox"],
 		},
-	);
+	)
+	.transform((v) => {
+		const isRewards = v.algorithmId === "poly.rewards-maker";
+		return {
+			...v,
+			config:
+				v.config ??
+				(isRewards
+					? DEFAULT_REWARDS_MAKER_BACKTEST_CONFIG
+					: DEFAULT_BACKTEST_CONFIG),
+			versus: v.versus ?? (isRewards ? "" : DEFAULT_BACKTEST_VERSUS),
+		};
+	});
 
 export type BacktestStartInput = z.infer<typeof BacktestStartInputSchema>;
 
@@ -289,6 +317,7 @@ export const BacktestManifestBodySchema = z.object({
 	waveMb: z.number().int(),
 	cycleMs: z.number().int().default(5000),
 	startingBalanceUsdc: z.number().int().min(100).max(10_000_000).optional(),
+	algorithmId: BacktestAlgorithmIdSchema.optional(),
 	replayEngine: BacktestReplayEngineSchema.default("legacy"),
 	skipParity: z.boolean(),
 	forceParity: z.boolean(),
@@ -448,6 +477,10 @@ export const BacktestCatalogArmSummarySchema = z.object({
 	cycles: z.number().int().nonnegative().optional(),
 	postOnlyRejects: z.number().int().nonnegative().optional(),
 	hedgeCapBound: z.number().int().nonnegative().optional(),
+	modeledRewardsUsdc: z.number().finite().nullable().optional(),
+	modeledGrossRewardsUsdc: z.number().finite().nullable().optional(),
+	scoringMinutes: z.number().int().nonnegative().optional(),
+	quotedMinutes: z.number().int().nonnegative().optional(),
 	refusedByReason: z
 		.unknown()
 		.refine(
@@ -528,6 +561,13 @@ export const BacktestSummarySchema = z.object({
 		.optional(),
 	catalogDetailStatus: BacktestCatalogArtifactStatusSchema.optional(),
 	catalogFillsStatus: BacktestCatalogArtifactStatusSchema.optional(),
+	rewardsParamSourceCounts: z
+		.object({
+			marker: z.number().int().nonnegative(),
+			gamma_fallback_non_pit: z.number().int().nonnegative(),
+			unavailable: z.number().int().nonnegative(),
+		})
+		.optional(),
 	waves: z.number().int().nonnegative(),
 	maxWaveBytes: z.number().int().nonnegative(),
 	convertPeakKb: z.number().int().nonnegative().nullable(),
@@ -695,6 +735,9 @@ export function computeRequestDigest(
 			...(input.startingBalanceUsdc !== undefined
 				? { startingBalanceUsdc: input.startingBalanceUsdc }
 				: {}),
+			...(input.algorithmId !== undefined
+				? { algorithmId: input.algorithmId }
+				: {}),
 			replayEngine: input.replayEngine,
 			skipParity: input.skipParity,
 			forceParity: input.forceParity,
@@ -740,6 +783,9 @@ export function buildBacktestManifest(params: {
 		cycleMs: params.input.cycleMs,
 		...(params.input.startingBalanceUsdc !== undefined
 			? { startingBalanceUsdc: params.input.startingBalanceUsdc }
+			: {}),
+		...(params.input.algorithmId !== undefined
+			? { algorithmId: params.input.algorithmId }
 			: {}),
 		replayEngine: params.input.replayEngine,
 		skipParity: params.input.skipParity,
@@ -1095,7 +1141,7 @@ export function validateCandidatePatch(
 		if (!isAllowedCandidatePath(rel)) {
 			return {
 				ok: false,
-				message: `${label} path is outside ${CANDIDATE_PATCH_PREFIX}: ${rel}`,
+				message: `${label} path is outside allowed prefixes (${CANDIDATE_PATCH_ALLOWED_DESC}): ${rel}`,
 			};
 		}
 		return { ok: true, path: rel };
@@ -1157,7 +1203,7 @@ export function validateCandidatePatch(
 				return {
 					ok: false,
 					error: "patch_outside_allowlist",
-					message: `path outside ${CANDIDATE_PATCH_PREFIX}`,
+					message: `path outside allowed prefixes (${CANDIDATE_PATCH_ALLOWED_DESC})`,
 				};
 			}
 			blockCount++;

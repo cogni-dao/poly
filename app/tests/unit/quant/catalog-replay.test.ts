@@ -2872,5 +2872,222 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 			negRisk: true,
 			winnerTokenId: TOK_A,
 		});
+		expect(payload.arms[0]?.modeledRewardsUsdc).toBeUndefined();
+		expect(payload.arms[0]?.scoringMinutes).toBeUndefined();
+	});
+
+	it("runs poly.rewards-maker with minute-gated L2 band export and plannerDigest=null", async () => {
+		const { resolveRewardsMakerReplayConfig } = await import(
+			"../../../../scripts/quant/replay-config"
+		);
+		expect(() => resolveRewardsMakerReplayConfig("RN1_V2")).toThrow(
+			/unknown rewards-maker preset/,
+		);
+		const rmCfg = resolveRewardsMakerReplayConfig(
+			"DEFAULT,quoteOffsetFraction=0.25",
+		);
+		const t0 = Date.UTC(2026, 11, 26, 12, 0, 0);
+		const tEnd = t0 + 120_000;
+		const advanceL2Opts: (number | null | undefined)[] = [];
+		let curMs = t0;
+		let seq = 0;
+		const open: PaperOrderReceipt[] = [];
+		const yesKey = `${COND}-${TOK_A}.POLYMARKET`;
+		const noKey = `${COND}-${TOK_B}.POLYMARKET`;
+
+		const mockClient: CatalogReplayClient = {
+			async advance(untilMs, opts) {
+				advanceL2Opts.push(opts?.includeL2BandCents);
+				curMs = untilMs;
+				const includeL2 = opts?.includeL2BandCents !== undefined;
+				return {
+					now_ns: curMs * 1_000_000,
+					now_ns_str: `${curMs}000000`,
+					boot_id: "boot-rm",
+					exhausted: curMs >= tEnd,
+					instrument_updates: 0,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					subscribed: [yesKey, noKey],
+					books: {
+						[yesKey]: {
+							bid: 0.49,
+							ask: 0.51,
+							bid_size: 20,
+							ask_size: 20,
+							epoch: 0,
+							...(includeL2
+								? {
+										l2_bids: [{ price: 0.49, size: 20 }],
+										l2_asks: [{ price: 0.51, size: 20 }],
+									}
+								: {}),
+						},
+						[noKey]: {
+							bid: 0.49,
+							ask: 0.51,
+							bid_size: 20,
+							ask_size: 20,
+							epoch: 0,
+						},
+					},
+					open_orders: {
+						"arm-0": { status: 200, orders: [...open] },
+					},
+					fills: {
+						"arm-0": { status: 200, cursor: 0, events: [] },
+					},
+				};
+			},
+			async state() {
+				return {
+					now_ns: curMs * 1_000_000,
+					now_ns_str: `${curMs}000000`,
+					boot_id: "boot-rm",
+					exhausted: false,
+					subscribed: [yesKey, noKey],
+					books: {},
+				};
+			},
+			async commandsBatch(cmds) {
+				const results = cmds.map((c, index) => {
+					if (c.op === "place_maker") {
+						seq += 1;
+						const shares = c.request.size_usdc / c.request.limit_price;
+						const receipt: PaperOrderReceipt = {
+							order_id: `ord-${seq}`,
+							client_order_id: c.request.client_order_id,
+							status: "open",
+							filled_size_usdc: 0,
+							submitted_at: new Date(curMs).toISOString(),
+							bootId: "boot-rm",
+							attributes: {
+								tokenId: c.request.token_id,
+								price: c.request.limit_price,
+								originalSize: shares,
+								sizeMatched: 0,
+								side: "BUY",
+								outcome: c.request.outcome,
+							},
+						};
+						open.push(receipt);
+						return {
+							index,
+							op: "place_maker" as const,
+							status: 200,
+							boot_id: "boot-rm",
+							body: receipt,
+						};
+					}
+					return {
+						index,
+						op: "cancel" as const,
+						status: 204,
+						boot_id: "boot-rm",
+					};
+				});
+				return { boot_id: "boot-rm", results };
+			},
+			async placeMaker() {
+				throw new Error("unexpected single placeMaker");
+			},
+			async cancel() {
+				return true;
+			},
+			async orders() {
+				return [...open];
+			},
+			async history() {
+				return [];
+			},
+			async balance() {
+				return {
+					cash: 1000,
+					free: 975,
+					locked: 25,
+					starting_balance: 1000,
+				};
+			},
+		};
+
+		const meta: CatalogReplayMeta = {
+			startMs: t0,
+			endMs: tEnd,
+			markets: [
+				{
+					conditionId: COND,
+					eventSlug: "weather-nyc-2026-12-27",
+					marketSlug: "weather-nyc-2026-12-27-50f",
+					question: "NYC high 50F?",
+					gameStartTime: null,
+					endDateIso: new Date(t0 + 24 * 3_600_000).toISOString(),
+					tickSize: 0.01,
+					minOrderShares: 5,
+					minOrderUsdc: 1,
+					winnerTokenId: null,
+					tokens: [
+						{ tokenId: TOK_A, outcome: "Yes", tapeOutcome: "Yes" },
+						{ tokenId: TOK_B, outcome: "No", tapeOutcome: "No" },
+					],
+					acceptingOrders: true,
+					closed: false,
+					rewardsParamSource: "marker",
+					rewardsParamChanges: [
+						{
+							atMs: t0 - 1_000,
+							dailyRateUsd: 2_880,
+							maxSpreadCents: 4,
+							minSizeShares: 10,
+							acceptingOrders: true,
+							closed: false,
+							takerFeeRate: null,
+						},
+					],
+				},
+			],
+		};
+
+		const report = await runCatalogReplay(
+			mockClient,
+			meta,
+			[
+				{
+					spec: "DEFAULT,quoteOffsetFraction=0.25",
+					config: rmCfg.config,
+					hash: rmCfg.hash,
+				},
+			],
+			{
+				plan: () => {
+					throw new Error("sports planner must not run");
+				},
+				gameStateKey: () => "",
+			},
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000, 300_000],
+				depthSampleMs: null,
+				algorithmId: "poly.rewards-maker",
+			},
+		);
+
+		expect(report.health.accountFaults).toBe(0);
+		// 5 cycles across t0, t0+30s, t0+60s, t0+90s, t0+120s -> L2 requested only at 3 minute buckets.
+		expect(advanceL2Opts.filter((x) => x === 25)).toHaveLength(3);
+		expect(report.arms[0]?.quotedMinutes).toBe(2);
+		expect(report.arms[0]?.scoringMinutes).toBe(2);
+		expect(report.arms[0]?.modeledGrossRewardsUsdc ?? 0).toBeGreaterThan(0);
+
+		const jsonOut = buildCatalogReplayJson(report, {
+			queueMode: "queue_position",
+			cycleMs: 30_000,
+			startingBalanceUsdc: 1_000,
+			plannerDigest: null,
+		});
+		expect(jsonOut.plannerDigest).toBeNull();
+		expect(jsonOut.arms[0]?.scoringMinutes).toBe(2);
+		expect("dailyGrossRewardsByUtcDay" in (jsonOut.arms[0] ?? {})).toBe(false);
 	});
 });

@@ -438,3 +438,84 @@ def test_bid_depth_within_2c_cutoff_and_invalid_levels():
     # All invalid/non-positive levels return 0.0.
     empty_valid = _Book([(0.50, 0.0), (0.50, -1.0), (0.50, float("nan"))])
     assert server._bid_depth_within_2c(empty_valid, 0.50) == 0.0
+
+
+def test_book_levels_within_band_and_opt_in_wire_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from catalog_feed import book_levels_within_band
+
+    class _Px:
+        def __init__(self, val: float) -> None:
+            self._val = val
+
+        def as_double(self) -> float:
+            return self._val
+
+    class _Lvl:
+        def __init__(self, px: float, sz: float) -> None:
+            self.price = _Px(px)
+            self._sz = sz
+
+        def size(self) -> float:
+            return self._sz
+
+    class _BandBook:
+        def __init__(self, bids: list[tuple[float, float]], asks: list[tuple[float, float]]) -> None:
+            self._bids = [_Lvl(p, s) for p, s in bids]
+            self._asks = [_Lvl(p, s) for p, s in asks]
+
+        def best_bid_price(self):
+            return self._bids[0].price if self._bids else None
+
+        def best_ask_price(self):
+            return self._asks[0].price if self._asks else None
+
+        def bids(self):
+            return self._bids
+
+        def asks(self):
+            return self._asks
+
+    book = _BandBook(
+        [(0.49, 10.0), (float("nan"), 5.0), (0.46, 20.0), (0.45, 99.0), (0.48, 0.0)],
+        [(0.51, 15.0), (0.54, 25.0), (0.55, 99.0)],
+    )
+    bids, asks = book_levels_within_band(book, 4.0)
+    assert bids == [{"price": 0.49, "size": 10.0}, {"price": 0.46, "size": 20.0}]
+    assert asks == [{"price": 0.51, "size": 15.0}, {"price": 0.54, "size": 25.0}]
+    assert book_levels_within_band(book, 0) == ([], [])
+    assert book_levels_within_band(book, float("nan")) == ([], [])
+    assert book_levels_within_band(book, True) == ([], [])
+    assert book_levels_within_band(_BandBook([(0.55, 1.0)], [(0.50, 1.0)]), 10.0) == ([], [])
+
+    many_bids = [(0.50 - i * 0.001, 1.0) for i in range(40)]
+    many_asks = [(0.501 + i * 0.001, 1.0) for i in range(40)]
+    capped_b, capped_a = book_levels_within_band(_BandBook(many_bids, many_asks), 25.0, max_levels=32)
+    assert len(capped_b) == 32 and len(capped_a) == 32
+
+    root, _cond, _tokens, t0, _t_end = _record_tape(tmp_path / "tape_l2")
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    monkeypatch.delenv("PAPER_CATALOG_MAX_ACCOUNTS", raising=False)
+    with TestClient(server.create_app()) as client:
+        adv_plain = client.post("/replay/advance-v1", json={"until_ns": t0 + 90 * 1_000_000_000, "include_state": True})
+        assert adv_plain.status_code == 200
+        for snap in adv_plain.json()["books"].values():
+            assert "l2_bids" not in snap and "l2_asks" not in snap
+
+        adv_l2 = client.post("/replay/advance-v1", json={"until_ns": t0 + 90 * 1_000_000_000, "include_state": True, "include_l2_band_cents": 25})
+        assert adv_l2.status_code == 200, adv_l2.text
+        for snap in adv_l2.json()["books"].values():
+            assert isinstance(snap["l2_bids"], list) and isinstance(snap["l2_asks"], list)
+
+        st_l2 = client.get("/replay/state-v1?include_l2_band_cents=10")
+        assert st_l2.status_code == 200, st_l2.text
+        for snap in st_l2.json()["books"].values():
+            assert isinstance(snap["l2_bids"], list) and isinstance(snap["l2_asks"], list)
+
+        for bad in (0, -1, 25.1, True):
+            r = client.post("/replay/advance-v1", json={"until_ns": t0 + 90 * 1_000_000_000, "include_l2_band_cents": bad})
+            assert r.status_code == 422, f"expected 422 for {bad!r}, got {r.status_code}: {r.text}"
+        for bad_q in ("0", "-1", "26", "nan", "inf"):
+            r = client.get(f"/replay/state-v1?include_l2_band_cents={bad_q}")
+            assert r.status_code == 422, f"expected 422 for query {bad_q!r}, got {r.status_code}: {r.text}"

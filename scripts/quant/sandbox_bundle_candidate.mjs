@@ -229,6 +229,23 @@ async function main() {
 		"algorithms",
 		"market-maker",
 	);
+	const rewardsMakerReal = path.join(
+		repoReal,
+		"app",
+		"src",
+		"features",
+		"algorithms",
+		"rewards-maker",
+	);
+	const rewardsRankerReal = path.join(
+		repoReal,
+		"app",
+		"src",
+		"features",
+		"algorithms",
+		"selectors",
+		"rewards-ranker",
+	);
 	const contractReal = path.join(
 		repoReal,
 		"app",
@@ -283,11 +300,20 @@ async function main() {
 					}
 				}
 				const fromMarketMaker = impReal.startsWith(marketMakerReal + path.sep);
+				const fromRewardsMaker = impReal.startsWith(
+					rewardsMakerReal + path.sep,
+				);
+				const fromRewardsRanker = impReal.startsWith(
+					rewardsRankerReal + path.sep,
+				);
 				const fromZod = impReal.startsWith(zodReal + path.sep);
 
 				if (spec === "zod" || spec.startsWith("zod/")) {
 					if (fromZod) {
 						return policyError(`unexpected nested zod import: ${spec}`);
+					}
+					if (fromRewardsRanker) {
+						return policyError(`rewards-ranker disallowed zod import: ${spec}`);
 					}
 					const resolvedZod = await build.resolve(spec, {
 						resolveDir: nodeCacheReal,
@@ -321,6 +347,16 @@ async function main() {
 					if (fromMarketMaker && spec !== "crypto" && spec !== "node:crypto") {
 						return policyError(
 							`market-maker disallowed builtin import: ${spec}`,
+						);
+					}
+					if (fromRewardsMaker) {
+						return policyError(
+							`rewards-maker disallowed builtin import: ${spec}`,
+						);
+					}
+					if (fromRewardsRanker) {
+						return policyError(
+							`rewards-ranker disallowed builtin import: ${spec}`,
 						);
 					}
 					return {
@@ -360,6 +396,21 @@ async function main() {
 					) {
 						return policyError(
 							`market-maker import escapes allowlist: ${spec}`,
+						);
+					}
+				} else if (fromRewardsMaker) {
+					if (
+						!targetReal.startsWith(rewardsMakerReal + path.sep) &&
+						targetReal !== contractReal
+					) {
+						return policyError(
+							`rewards-maker import escapes allowlist: ${spec}`,
+						);
+					}
+				} else if (fromRewardsRanker) {
+					if (!targetReal.startsWith(rewardsRankerReal + path.sep)) {
+						return policyError(
+							`rewards-ranker import escapes allowlist: ${spec}`,
 						);
 					}
 				} else if (fromZod) {

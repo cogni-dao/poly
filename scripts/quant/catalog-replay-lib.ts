@@ -25,6 +25,12 @@ import type {
 	MarketMakerTokenFacts,
 } from "../../app/src/features/algorithms/market-maker/planner/plan";
 import {
+	planRewardsMakerQuotes,
+	type RewardsMakerConfig,
+	type RewardsMakerOpenOrder,
+} from "../../app/src/features/algorithms/rewards-maker/planner/plan";
+import type { RewardsBookLevel } from "../../app/src/features/algorithms/selectors/rewards-ranker/rules/rank-rewards";
+import {
 	BOOK_WINDOW_MS,
 	DEFAULT_REPLAY_OPTIONS,
 	type EventNet,
@@ -35,6 +41,13 @@ import {
 	type ReplayResult,
 	replayWarnings,
 } from "./planner-replay-lib";
+import {
+	finalizeDailyRewards,
+	mergeDailyGrossRewards,
+	type RewardsParamChange,
+	rewardsParamsAt,
+	scoreRewardsMinute,
+} from "./rewards-scoring";
 
 export const REPLAY_CHOOSES_NEVER_JUDGES =
 	"REPLAY: CHOOSES AN EXPERIMENT, NEVER JUDGES A PRESET";
@@ -78,6 +91,12 @@ export interface CatalogReplayMarketMeta {
 	readonly endedAtMs?: number | null;
 	readonly tickChanges?: readonly CatalogReplayTickChange[];
 	readonly bytes?: number;
+	readonly rewardsParamSource?: string | null;
+	readonly rewardsParamChanges?: readonly RewardsParamChange[] | null;
+	readonly rewardsDailyRateUsd?: number | null;
+	readonly rewardsMaxSpreadCents?: number | null;
+	readonly rewardsMinSizeShares?: number | null;
+	readonly takerFeeRate?: number | null;
 }
 
 export interface CatalogMarketResult extends MarketResult {
@@ -157,6 +176,7 @@ export interface CatalogAdvanceOptions {
 	readonly maxDepthSamplesPerToken?: number;
 	readonly openOrdersAccounts?: readonly string[];
 	readonly fillCursors?: Readonly<Record<string, number>>;
+	readonly includeL2BandCents?: number | null;
 }
 
 export interface CatalogAdvanceResponse {
@@ -215,6 +235,8 @@ export interface CatalogBookSnapshot {
 	readonly ask_size: number | null;
 	readonly bid_depth_2c?: number | null;
 	readonly epoch: number;
+	readonly l2_bids?: readonly RewardsBookLevel[];
+	readonly l2_asks?: readonly RewardsBookLevel[];
 }
 
 function stripBidDepth(hist: MarketMakerBookFrame[]): void {
@@ -314,7 +336,7 @@ export interface CatalogReplayClient {
 		untilMs: number,
 		opts?: CatalogAdvanceOptions,
 	): Promise<CatalogAdvanceResponse>;
-	state(): Promise<CatalogStateResponse>;
+	state(includeL2BandCents?: number | null): Promise<CatalogStateResponse>;
 	placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt>;
 	cancel(accountId: string, orderId: string): Promise<boolean>;
 	orders(accountId: string): Promise<PaperOrderReceipt[]>;
@@ -421,6 +443,12 @@ export function createHttpCatalogReplayClient(
 			if (opts?.fillCursors !== undefined) {
 				extra.fill_cursors = opts.fillCursors;
 			}
+			if (
+				opts?.includeL2BandCents !== undefined &&
+				opts.includeL2BandCents !== null
+			) {
+				extra.include_l2_band_cents = opts.includeL2BandCents;
+			}
 			// Inject exact decimal until_ns before JSON stringification to avoid float64 ULP loss.
 			let rawBody: string;
 			if (opts?.untilNsStr && /^\d+$/.test(opts.untilNsStr)) {
@@ -461,9 +489,15 @@ export function createHttpCatalogReplayClient(
 				paperBootId,
 			};
 		},
-		async state(): Promise<CatalogStateResponse> {
+		async state(
+			includeL2BandCents?: number | null,
+		): Promise<CatalogStateResponse> {
+			const qs =
+				includeL2BandCents !== undefined && includeL2BandCents !== null
+					? `?include_l2_band_cents=${encodeURIComponent(String(includeL2BandCents))}`
+					: "";
 			const { body, paperBootId, nowNsStr } =
-				await requestJson<CatalogStateResponse>("/replay/state-v1");
+				await requestJson<CatalogStateResponse>(`/replay/state-v1${qs}`);
 			return {
 				...body,
 				paperBootId,
@@ -547,9 +581,13 @@ export function createHttpCatalogReplayClient(
 	};
 }
 
+export type CatalogAlgorithmId =
+	| "poly.market-maker.two-sided"
+	| "poly.rewards-maker";
+
 export interface CatalogArmSpec {
 	readonly spec: string;
-	readonly config: MarketMakerConfig;
+	readonly config: MarketMakerConfig | RewardsMakerConfig;
 	readonly hash: string;
 	readonly overrides?: Readonly<Record<string, unknown>>;
 	readonly accountId?: string;
@@ -565,6 +603,8 @@ export interface CatalogReplayOptions {
 	readonly maxDepthSamplesPerToken?: number;
 	/** Use batched advance-v1 + commands-v1 IPC when supported by client (default true). */
 	readonly useBatchedIpc?: boolean;
+	/** Target algorithm family (defaults to `poly.market-maker.two-sided`). */
+	readonly algorithmId?: CatalogAlgorithmId;
 }
 
 export const DEFAULT_CATALOG_REPLAY_OPTIONS: CatalogReplayOptions =
@@ -603,6 +643,12 @@ export interface CatalogArmResult {
 	readonly finalBalance: PaperBalanceResponse | null;
 	readonly unpricedMarkets: readonly string[];
 	readonly eventNets: readonly EventNet[];
+	readonly modeledRewardsUsdc?: number | null;
+	readonly modeledGrossRewardsUsdc?: number | null;
+	readonly scoringMinutes?: number;
+	readonly quotedMinutes?: number;
+	/** Internal per-UTC-day gross rewards map for cross-shard cliff merging (never serialized). */
+	readonly dailyGrossRewardsByUtcDay?: Readonly<Record<string, number>>;
 }
 
 export interface CatalogHealthDetails {
@@ -1069,6 +1115,42 @@ export function mergeCatalogReplayReports(
 			};
 		}
 
+		const hasRewards = armShards.some(
+			(a) =>
+				a.dailyGrossRewardsByUtcDay !== undefined ||
+				a.scoringMinutes !== undefined ||
+				a.quotedMinutes !== undefined,
+		);
+		let rewardsFields: Partial<
+			Pick<
+				CatalogArmResult,
+				| "modeledRewardsUsdc"
+				| "modeledGrossRewardsUsdc"
+				| "scoringMinutes"
+				| "quotedMinutes"
+				| "dailyGrossRewardsByUtcDay"
+			>
+		> = {};
+		if (hasRewards) {
+			const mergedDaily = mergeDailyGrossRewards(
+				armShards.map((a) => a.dailyGrossRewardsByUtcDay),
+			);
+			const finalized = finalizeDailyRewards(mergedDaily);
+			rewardsFields = {
+				modeledRewardsUsdc: finalized.modeledRewardsUsdc,
+				modeledGrossRewardsUsdc: finalized.modeledGrossRewardsUsdc,
+				scoringMinutes: armShards.reduce(
+					(acc, a) => acc + (a.scoringMinutes ?? 0),
+					0,
+				),
+				quotedMinutes: armShards.reduce(
+					(acc, a) => acc + (a.quotedMinutes ?? 0),
+					0,
+				),
+				dailyGrossRewardsByUtcDay: mergedDaily,
+			};
+		}
+
 		mergedArms.push({
 			accountId: ref.accountId,
 			spec: ref.spec,
@@ -1089,6 +1171,7 @@ export function mergeCatalogReplayReports(
 			finalBalance,
 			unpricedMarkets,
 			eventNets,
+			...rewardsFields,
 		});
 	}
 
@@ -1234,7 +1317,7 @@ interface ArmState {
 	readonly accountId: string;
 	readonly spec: string;
 	readonly hash: string;
-	readonly config: MarketMakerConfig;
+	readonly config: MarketMakerConfig | RewardsMakerConfig;
 	hasInteracted: boolean;
 	faulted: boolean;
 	gapUnknown: boolean;
@@ -1254,6 +1337,9 @@ interface ArmState {
 	makerRebateUsdc: number;
 	finalBalance: PaperBalanceResponse | null;
 	historyTruncated: boolean;
+	dailyGrossRewardsByUtcDay: Record<string, number>;
+	scoringMinutes: number;
+	quotedMinutes: number;
 }
 
 function lastAtOrBefore<T extends { t: number }>(
@@ -1478,6 +1564,9 @@ export async function runCatalogReplay(
 		makerRebateUsdc: 0,
 		finalBalance: null,
 		historyTruncated: false,
+		dailyGrossRewardsByUtcDay: {},
+		scoringMinutes: 0,
+		quotedMinutes: 0,
 	}));
 
 	const seenAccounts = new Set<string>();
@@ -2028,18 +2117,23 @@ export async function runCatalogReplay(
 		}
 	};
 
+	const isRewardsMaker = options.algorithmId === "poly.rewards-maker";
+	let lastSampledMinuteBucket = -1;
 	let exhausted = false;
 	for (let stepMs = startMs; ; stepMs += options.cycleMs) {
 		const minNextMs = ceilNsToMs(lastNowNsBig);
 		const targetMs = hasExplicitEnd
 			? Math.max(Math.min(stepMs, endMs), minNextMs)
 			: Math.max(stepMs, minNextMs);
+		const wantL2Band =
+			isRewardsMaker && Math.floor(targetMs / 60_000) > lastSampledMinuteBucket;
 		const interacted = useBatched
 			? arms.filter((a) => a.hasInteracted && !a.faulted)
 			: [];
 		const adv = useBatched
 			? await client.advance(targetMs, {
 					includeState: true,
+					...(wantL2Band ? { includeL2BandCents: 25 } : {}),
 					...(depthSampleMs !== null
 						? {
 								depthSampleMs,
@@ -2077,9 +2171,12 @@ export async function runCatalogReplay(
 				paperBootId: adv.paperBootId,
 			};
 		} else {
-			snap = await client.state();
+			snap = await client.state(wantL2Band ? 25 : undefined);
 			handleBootTransition(snap.paperBootId || snap.boot_id || null, nowMs);
 		}
+		const nowMinuteBucket = Math.floor(nowMs / 60_000);
+		const scoreThisCycle =
+			isRewardsMaker && nowMinuteBucket > lastSampledMinuteBucket;
 		cycles += 1;
 
 		const booksLower = new Map<string, CatalogBookSnapshot>();
@@ -2175,6 +2272,40 @@ export async function runCatalogReplay(
 			}
 			if (arm.faulted || arm.gapUnknown) continue;
 
+			// Score orders resting into the UTC-minute boundary AFTER sync and BEFORE placing new orders.
+			if (scoreThisCycle) {
+				for (const m of markets) {
+					const yesBook = lookupBook(
+						snap.books,
+						booksLower,
+						m.conditionId,
+						m.tokens[0].tokenId,
+					);
+					const mktOrders = arm.ownOrders
+						.filter(
+							(o) =>
+								o.conditionId === m.conditionId ||
+								o.tokenId === m.tokens[0].tokenId ||
+								o.tokenId === m.tokens[1].tokenId,
+						)
+						.map((o) => ({
+							tokenId: o.tokenId,
+							side: "BUY" as const,
+							price: o.limitPrice,
+							shares: o.shares,
+						}));
+					const scoreRes = scoreRewardsMinute({
+						market: m,
+						nowMs,
+						yesBook,
+						openOrders: mktOrders,
+						dailyGrossByUtcDay: arm.dailyGrossRewardsByUtcDay,
+					});
+					if (scoreRes.quoted) arm.quotedMinutes += 1;
+					if (scoreRes.scoring) arm.scoringMinutes += 1;
+				}
+			}
+
 			const pendingCancels: {
 				cmd: CatalogBatchCommand;
 				orderId: string;
@@ -2194,112 +2325,238 @@ export async function runCatalogReplay(
 			let sawBootLost = false;
 			for (const m of markets) {
 				const tickSize = tickSizeAt(m, nowMs);
-				const feeRateBps = m.feeRateBps ?? 0;
-				const tokens: MarketMakerTokenFacts[] = m.tokens.map((tok) => {
-					const b = lookupBook(
+				let planCancels: readonly { readonly orderId: string }[];
+				let planIntents: readonly {
+					readonly tokenId: string;
+					readonly outcome: string;
+					readonly level: number;
+					readonly limitPrice: number;
+					readonly shares: number;
+					readonly sizeUsdc: number;
+				}[];
+				let fairA: number | null;
+				let gameKey: string;
+
+				if (isRewardsMaker) {
+					const pit = rewardsParamsAt(m, nowMs);
+					const yesBookSnap = lookupBook(
 						snap.books,
 						booksLower,
 						m.conditionId,
-						tok.tokenId,
+						m.tokens[0].tokenId,
 					);
-					const hist = historyByToken.get(
-						tok.tokenId,
-					) as MarketMakerBookFrame[];
-					return {
-						tokenId: tok.tokenId,
-						outcome: tok.outcome,
-						book: b
-							? {
-									bestBid: b.bid,
-									bestBidShares: b.bid_size,
-									bestAsk: b.ask,
-									bestAskShares: b.ask_size,
-									observedAtMs: nowMs,
-								}
-							: null,
-						...(hist.length > 0 ? { bookHistory: [...hist] } : {}),
-						metadata: {
-							tickSize,
-							minOrderShares: m.minOrderShares,
-							minOrderUsdc: m.minOrderUsdc,
-							feeRateBps,
-							negRisk: m.negRisk ?? false,
-							acceptingOrders: m.acceptingOrders ?? true,
-							observedAtMs: nowMs,
-						},
-					};
-				});
-
-				const ownOrders: MarketMakerOwnOrder[] = arm.ownOrders
-					.filter(
+					const noBookSnap = lookupBook(
+						snap.books,
+						booksLower,
+						m.conditionId,
+						m.tokens[1].tokenId,
+					);
+					const mktOpen = arm.ownOrders.filter(
 						(o) =>
 							o.conditionId === m.conditionId ||
 							o.tokenId === m.tokens[0].tokenId ||
 							o.tokenId === m.tokens[1].tokenId,
-					)
-					.map((o) => ({
-						orderId: o.orderId,
-						tokenId: o.tokenId,
-						level: o.level,
-						limitPrice: o.limitPrice,
-						shares: o.shares,
-						placedAtMs: o.placedAtMs,
-						...(o.fairAtPlacement !== null
-							? { fairAtPlacement: o.fairAtPlacement }
-							: {}),
-						gameStateKeyAtPlacement: o.gameStateKeyAtPlacement,
-					}));
+					);
+					fairA = null;
+					gameKey = "rewards";
+					if (
+						pit.closed === true ||
+						!pit.hasParams ||
+						pit.maxSpreadCents === null ||
+						!(pit.maxSpreadCents > 0) ||
+						pit.minSizeShares === null ||
+						!(pit.minSizeShares > 0)
+					) {
+						const reason =
+							pit.closed === true
+								? "market_closed"
+								: "rewards_params_unavailable";
+						arm.refusedByReason[reason] =
+							(arm.refusedByReason[reason] ?? 0) + 1;
+						arm.plans += 1;
+						planCancels = mktOpen.map((o) => ({ orderId: o.orderId }));
+						planIntents = [];
+					} else {
+						const rmOpen: RewardsMakerOpenOrder[] = mktOpen.map((o) => ({
+							orderId: o.orderId,
+							tokenId: o.tokenId,
+							side: "BUY",
+							price: o.limitPrice,
+							shares: o.shares,
+							placedAtMs: o.placedAtMs,
+						}));
+						const rmPlan = planRewardsMakerQuotes({
+							input: {
+								conditionId: m.conditionId,
+								yesTokenId: m.tokens[0].tokenId,
+								noTokenId: m.tokens[1].tokenId,
+								tickSize,
+								acceptingOrders: pit.acceptingOrders === true,
+								minOrderUsdc: m.minOrderUsdc,
+								rewardsMaxSpreadCents: pit.maxSpreadCents,
+								rewardsMinSizeShares: pit.minSizeShares,
+								weatherFloor: null,
+								yesBook:
+									yesBookSnap &&
+									yesBookSnap.bid !== null &&
+									yesBookSnap.ask !== null
+										? { bestBid: yesBookSnap.bid, bestAsk: yesBookSnap.ask }
+										: null,
+								noBook:
+									noBookSnap &&
+									noBookSnap.bid !== null &&
+									noBookSnap.ask !== null
+										? { bestBid: noBookSnap.bid, bestAsk: noBookSnap.ask }
+										: null,
+								holdings: m.tokens
+									.filter((tok) => arm.holdings.has(tok.tokenId))
+									.map((tok) => {
+										const h = arm.holdings.get(tok.tokenId) as HoldingState;
+										return {
+											tokenId: tok.tokenId,
+											shares: h.shares,
+											costUsdc: h.costUsdc,
+										};
+									}),
+								openOrders: rmOpen,
+								nowMs,
+								endDateMs: parseStartMs(m.endDateIso),
+								bookObservedAtMs: yesBookSnap && noBookSnap ? nowMs : null,
+								metadataObservedAtMs: pit.hasParams ? nowMs : null,
+								accountObservedAtMs: nowMs,
+								weatherObservedAtMs: null,
+							},
+							config: arm.config as RewardsMakerConfig,
+						});
+						arm.refusedByReason[rmPlan.reason] =
+							(arm.refusedByReason[rmPlan.reason] ?? 0) + 1;
+						arm.plans += 1;
+						planCancels = rmPlan.cancellations;
+						// Use exact float shares * limitPrice so 0.001-tick markets avoid rounding churn/undersize.
+						planIntents = rmPlan.orders.map((o) => ({
+							tokenId: o.tokenId,
+							outcome: o.outcome,
+							level: 0,
+							limitPrice: o.limitPrice,
+							shares: o.shares,
+							sizeUsdc: o.shares * o.limitPrice,
+						}));
+					}
+				} else {
+					const mmCfg = arm.config as MarketMakerConfig;
+					const feeRateBps = m.feeRateBps ?? 0;
+					const tokens: MarketMakerTokenFacts[] = m.tokens.map((tok) => {
+						const b = lookupBook(
+							snap.books,
+							booksLower,
+							m.conditionId,
+							tok.tokenId,
+						);
+						const hist = historyByToken.get(
+							tok.tokenId,
+						) as MarketMakerBookFrame[];
+						return {
+							tokenId: tok.tokenId,
+							outcome: tok.outcome,
+							book: b
+								? {
+										bestBid: b.bid,
+										bestBidShares: b.bid_size,
+										bestAsk: b.ask,
+										bestAskShares: b.ask_size,
+										observedAtMs: nowMs,
+									}
+								: null,
+							...(hist.length > 0 ? { bookHistory: [...hist] } : {}),
+							metadata: {
+								tickSize,
+								minOrderShares: m.minOrderShares,
+								minOrderUsdc: m.minOrderUsdc,
+								feeRateBps,
+								negRisk: m.negRisk ?? false,
+								acceptingOrders: m.acceptingOrders ?? true,
+								observedAtMs: nowMs,
+							},
+						};
+					});
 
-				const account: MarketMakerAccountFacts = {
-					holdings: m.tokens
-						.filter((tok) => arm.holdings.has(tok.tokenId))
-						.map((tok) => {
-							const h = arm.holdings.get(tok.tokenId) as HoldingState;
-							return {
-								tokenId: tok.tokenId,
-								shares: h.shares,
-								costUsdc: h.costUsdc,
-								...(arm.config.hedgeCapBasis !== undefined
-									? { lots: h.lots }
-									: {}),
-							};
-						}),
-					foreignExposure: [],
-					observedAtMs: nowMs,
-					lastFillAtByToken: Object.fromEntries(
-						m.tokens
-							.filter((tok) => arm.lastFillAt.has(tok.tokenId))
-							.map((tok) => [
-								tok.tokenId,
-								arm.lastFillAt.get(tok.tokenId) as number,
-							]),
-					),
-				};
+					const ownOrders: MarketMakerOwnOrder[] = arm.ownOrders
+						.filter(
+							(o) =>
+								o.conditionId === m.conditionId ||
+								o.tokenId === m.tokens[0].tokenId ||
+								o.tokenId === m.tokens[1].tokenId,
+						)
+						.map((o) => ({
+							orderId: o.orderId,
+							tokenId: o.tokenId,
+							level: o.level,
+							limitPrice: o.limitPrice,
+							shares: o.shares,
+							placedAtMs: o.placedAtMs,
+							...(o.fairAtPlacement !== null
+								? { fairAtPlacement: o.fairAtPlacement }
+								: {}),
+							gameStateKeyAtPlacement: o.gameStateKeyAtPlacement,
+						}));
 
-				const game = gameStateAt(
-					m,
-					startByCond.get(m.conditionId) ?? null,
-					nowMs,
-				);
-				const plan = planner.plan(
-					{
+					const account: MarketMakerAccountFacts = {
+						holdings: m.tokens
+							.filter((tok) => arm.holdings.has(tok.tokenId))
+							.map((tok) => {
+								const h = arm.holdings.get(tok.tokenId) as HoldingState;
+								return {
+									tokenId: tok.tokenId,
+									shares: h.shares,
+									costUsdc: h.costUsdc,
+									...(mmCfg.hedgeCapBasis !== undefined
+										? { lots: h.lots }
+										: {}),
+								};
+							}),
+						foreignExposure: [],
+						observedAtMs: nowMs,
+						lastFillAtByToken: Object.fromEntries(
+							m.tokens
+								.filter((tok) => arm.lastFillAt.has(tok.tokenId))
+								.map((tok) => [
+									tok.tokenId,
+									arm.lastFillAt.get(tok.tokenId) as number,
+								]),
+						),
+					};
+
+					const game = gameStateAt(
+						m,
+						startByCond.get(m.conditionId) ?? null,
 						nowMs,
-						conditionId: m.conditionId,
-						tokens,
-						game,
-						account,
-						ownOrders,
-					},
-					arm.config,
-				);
-				const rk = plan.detail ? `${plan.reason}:${plan.detail}` : plan.reason;
-				arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
-				arm.plans += 1;
-				if (plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
-				if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
+					);
+					const plan = planner.plan(
+						{
+							nowMs,
+							conditionId: m.conditionId,
+							tokens,
+							game,
+							account,
+							ownOrders,
+						},
+						mmCfg,
+					);
+					const rk = plan.detail
+						? `${plan.reason}:${plan.detail}`
+						: plan.reason;
+					arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
+					arm.plans += 1;
+					if (plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
+					if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
+					planCancels = plan.cancels;
+					planIntents = plan.intents;
+					fairA = plan.diagnostics.fairA;
+					gameKey = planner.gameStateKey(game);
+				}
 
 				if (useBatched) {
-					for (const c of plan.cancels) {
+					for (const c of planCancels) {
 						pendingCancels.push({
 							orderId: c.orderId,
 							cmd: {
@@ -2310,9 +2567,7 @@ export async function runCatalogReplay(
 							},
 						});
 					}
-					const fairA = plan.diagnostics.fairA;
-					const gameKey = planner.gameStateKey(game);
-					for (const q of plan.intents) {
+					for (const q of planIntents) {
 						arm.seq += 1;
 						arm.hasInteracted = true;
 						const clientOrderId = `${arm.accountId}-b${bootGen}-${arm.seq}`;
@@ -2370,7 +2625,7 @@ export async function runCatalogReplay(
 					continue;
 				}
 
-				for (const c of plan.cancels) {
+				for (const c of planCancels) {
 					try {
 						await client.cancel(arm.accountId, c.orderId);
 					} catch (err) {
@@ -2394,9 +2649,7 @@ export async function runCatalogReplay(
 				}
 				if (arm.faulted || sawBootLost) break;
 
-				const fairA = plan.diagnostics.fairA;
-				const gameKey = planner.gameStateKey(game);
-				for (const q of plan.intents) {
+				for (const q of planIntents) {
 					arm.seq += 1;
 					arm.hasInteracted = true;
 					const clientOrderId = `${arm.accountId}-b${bootGen}-${arm.seq}`;
@@ -2600,6 +2853,9 @@ export async function runCatalogReplay(
 			}
 		}
 
+		if (scoreThisCycle) {
+			lastSampledMinuteBucket = nowMinuteBucket;
+		}
 		if (exhausted || (hasExplicitEnd && targetMs >= endMs)) {
 			break;
 		}
@@ -2666,9 +2922,15 @@ export async function runCatalogReplay(
 		}
 	}
 
-	const warnings = armsInput.flatMap((a) =>
-		replayWarnings(a.spec, a.config, a.overrides ?? {}),
-	);
+	const warnings = isRewardsMaker
+		? []
+		: armsInput.flatMap((a) =>
+				replayWarnings(
+					a.spec,
+					a.config as MarketMakerConfig,
+					a.overrides ?? {},
+				),
+			);
 	if (bootChanges > 0) {
 		warnings.push(
 			`catalog crossed ${bootChanges} boot boundary/boundaries: open orders were dropped on each Venue reset, fills inside the final sub-cycle before reset cannot be recovered, and finalBalance reflects only the final boot's Venue`,
@@ -2857,6 +3119,27 @@ export async function runCatalogReplay(
 				eventNet(eventSlug, { ...result, markets: mrs }),
 			);
 
+		let rewardsFields: Partial<
+			Pick<
+				CatalogArmResult,
+				| "modeledRewardsUsdc"
+				| "modeledGrossRewardsUsdc"
+				| "scoringMinutes"
+				| "quotedMinutes"
+				| "dailyGrossRewardsByUtcDay"
+			>
+		> = {};
+		if (isRewardsMaker) {
+			const finalized = finalizeDailyRewards(arm.dailyGrossRewardsByUtcDay);
+			rewardsFields = {
+				modeledRewardsUsdc: finalized.modeledRewardsUsdc,
+				modeledGrossRewardsUsdc: finalized.modeledGrossRewardsUsdc,
+				scoringMinutes: arm.scoringMinutes,
+				quotedMinutes: arm.quotedMinutes,
+				dailyGrossRewardsByUtcDay: { ...arm.dailyGrossRewardsByUtcDay },
+			};
+		}
+
 		return {
 			accountId: arm.accountId,
 			spec: arm.spec,
@@ -2867,6 +3150,7 @@ export async function runCatalogReplay(
 			finalBalance: arm.finalBalance,
 			unpricedMarkets,
 			eventNets,
+			...rewardsFields,
 		};
 	});
 
