@@ -21,6 +21,8 @@
 import type {
 	PolyVolatilityChallenger,
 	PolyVolatilityMarket,
+	PredictionVenueId,
+	PredictionVenueQuoteEnvelope,
 } from "@cogni/poly-node-contracts";
 import { ArrowUpRight, Flame, Pin, Radio, Timer } from "lucide-react";
 import type { ReactElement } from "react";
@@ -30,6 +32,7 @@ import {
 	type SiteJurisdiction,
 } from "@/shared/geo/venue-links";
 import { cn } from "@/shared/util/cn";
+import type { KalshiSseStatus } from "../hooks/useKalshiLiveFeed";
 import {
 	type ChartTimeframe,
 	useMarketPriceHistory,
@@ -55,6 +58,7 @@ import {
 	type CanvasProbabilityPoint,
 	LiveProbabilityCanvas,
 } from "./LiveProbabilityCanvas";
+import { KalshiLogo, PolymarketLogo } from "./VenueLogos";
 
 export interface VolatilityHeroCardProps {
 	readonly market: PolyVolatilityMarket;
@@ -67,6 +71,11 @@ export interface VolatilityHeroCardProps {
 	readonly liveTicks?: readonly LivePriceTick[] | undefined;
 	readonly tradePrints?: readonly LiveTradePrint[] | undefined;
 	readonly effectiveJurisdiction?: SiteJurisdiction;
+	readonly activeVenue?: PredictionVenueId | undefined;
+	readonly onSelectVenue?: ((venue: PredictionVenueId) => void) | undefined;
+	readonly kalshiEnvelope?: PredictionVenueQuoteEnvelope | undefined;
+	readonly kalshiTicks?: readonly LivePriceTick[] | undefined;
+	readonly kalshiSseStatus?: KalshiSseStatus | undefined;
 }
 
 function mergeSeriesPoints(
@@ -157,6 +166,11 @@ export function VolatilityHeroCard({
 	liveTicks = [],
 	tradePrints = [],
 	effectiveJurisdiction = "global",
+	activeVenue = "polymarket",
+	onSelectVenue,
+	kalshiEnvelope,
+	kalshiTicks = [],
+	kalshiSseStatus = "offline",
 }: VolatilityHeroCardProps): ReactElement {
 	const venueLinks = buildJurisdictionVenueLinks({
 		jurisdiction: effectiveJurisdiction,
@@ -164,7 +178,21 @@ export function VolatilityHeroCard({
 		marketSlug: market.marketSlug,
 		polymarketUrl: market.polymarketUrl,
 		polymarketUsUrl: market.polymarketUsUrl,
+		kalshiUrl: kalshiEnvelope?.attribution.url,
 	});
+	const kalshiLive =
+		kalshiEnvelope !== undefined &&
+		(kalshiEnvelope.status === "live" || kalshiEnvelope.status === "stale") &&
+		kalshiEnvelope.mid !== null;
+	const showingKalshi = activeVenue === "kalshi" && kalshiLive;
+	const displayVenue: PredictionVenueId = showingKalshi
+		? "kalshi"
+		: "polymarket";
+	const kalshiUnavailableLabel =
+		kalshiEnvelope?.status === "unavailable" ||
+		(kalshiEnvelope === undefined && kalshiSseStatus === "offline")
+			? "Kalshi offline"
+			: "No Kalshi match";
 	const [outcomeA, outcomeB] = market.outcomes;
 	const hasGameStart = market.startedAtIso !== null;
 	const defaultTimeframe = (m: PolyVolatilityMarket): ChartTimeframe =>
@@ -198,29 +226,55 @@ export function VolatilityHeroCard({
 			startedAtIso: market.startedAtIso,
 		});
 
-	const liveMid = liveQuote ? liveQuote.mid : market.mid;
-	const liveBestBid = liveQuote ? liveQuote.bestBid : market.bestBid;
-	const liveBestAsk = liveQuote ? liveQuote.bestAsk : market.bestAsk;
-	const liveSpreadCents =
-		Number.isFinite(liveBestAsk) &&
-		Number.isFinite(liveBestBid) &&
-		liveBestAsk >= liveBestBid
-			? (liveBestAsk - liveBestBid) * 100
+	const polyMid = liveQuote ? liveQuote.mid : market.mid;
+	const polyBestBid = liveQuote ? liveQuote.bestBid : market.bestBid;
+	const polyBestAsk = liveQuote ? liveQuote.bestAsk : market.bestAsk;
+	const polySpreadCents =
+		Number.isFinite(polyBestAsk) &&
+		Number.isFinite(polyBestBid) &&
+		polyBestAsk >= polyBestBid
+			? (polyBestAsk - polyBestBid) * 100
 			: market.metrics.spreadCents;
 
-	const pctA = Math.round(liveMid * 100);
+	const displayedMid =
+		showingKalshi &&
+		kalshiEnvelope?.mid !== null &&
+		kalshiEnvelope?.mid !== undefined
+			? kalshiEnvelope.mid
+			: polyMid;
+	const displayedVolumeUsd = showingKalshi
+		? (kalshiEnvelope?.volumeUsd ?? null)
+		: market.volumeUsd;
+	const displayedLiquidityUsd = showingKalshi
+		? (kalshiEnvelope?.liquidityUsd ?? null)
+		: market.liquidityUsd;
+	const displayedSpreadCents = showingKalshi
+		? (kalshiEnvelope?.spreadCents ?? null)
+		: polySpreadCents;
+
+	const pctA = Math.round(displayedMid * 100);
 	const pctB = 100 - pctA;
 
 	const canvasPoints = useMemo(
 		() =>
-			mergeSeriesPoints(
-				historyPoints,
-				market.series,
-				liveTicks,
-				activeTimeframe,
-				nowMs,
-			),
-		[historyPoints, market.series, liveTicks, activeTimeframe, nowMs],
+			showingKalshi
+				? mergeSeriesPoints([], [], kalshiTicks, activeTimeframe, nowMs)
+				: mergeSeriesPoints(
+						historyPoints,
+						market.series,
+						liveTicks,
+						activeTimeframe,
+						nowMs,
+					),
+		[
+			showingKalshi,
+			kalshiTicks,
+			historyPoints,
+			market.series,
+			liveTicks,
+			activeTimeframe,
+			nowMs,
+		],
 	);
 
 	const tauLabel = formatTau(
@@ -256,7 +310,13 @@ export function VolatilityHeroCard({
 	return (
 		<section
 			aria-label="Hero impending volatility market"
-			className="overflow-hidden rounded-2xl border border-white/[0.07] bg-[#0b0e14] text-slate-100 shadow-2xl"
+			data-venue={activeVenue}
+			className={cn(
+				"overflow-hidden rounded-2xl border bg-[#0b0e14] text-slate-100 shadow-2xl transition-colors",
+				activeVenue === "kalshi"
+					? "border-venue-kalshi/40"
+					: "border-white/[0.07]",
+			)}
 		>
 			{/* Top header */}
 			<div className="flex flex-wrap items-start justify-between gap-3 border-white/[0.06] border-b px-4 pt-4 pb-3 sm:px-6 sm:pt-5">
@@ -343,10 +403,20 @@ export function VolatilityHeroCard({
 				<div className="mb-2 flex flex-wrap items-end justify-between gap-4">
 					<div className="flex items-baseline gap-4">
 						<div>
-							<div className="font-medium text-sky-300 text-xs uppercase tracking-wide">
+							<div
+								className={cn(
+									"font-medium text-xs uppercase tracking-wide",
+									showingKalshi ? "text-venue-kalshi" : "text-venue-polymarket",
+								)}
+							>
 								{shortOutcomeLabel(outcomeA, 20)}
 							</div>
-							<div className="font-bold font-mono text-3xl text-[#6ca0ff] sm:text-4xl">
+							<div
+								className={cn(
+									"font-bold font-mono text-3xl sm:text-4xl",
+									showingKalshi ? "text-venue-kalshi" : "text-venue-polymarket",
+								)}
+							>
 								<AnimatedNumber value={pctA} format={(v) => `${v}%`} />
 							</div>
 						</div>
@@ -384,20 +454,28 @@ export function VolatilityHeroCard({
 							))}
 						</div>
 						<div className="text-right font-mono text-[11px] text-slate-500 tabular-nums">
-							{historyLoading && canvasPoints.length < 2
+							{!showingKalshi && historyLoading && canvasPoints.length < 2
 								? "Loading lifecycle history…"
-								: `${canvasPoints.length} pts${liveTicks.length > 0 ? ` · ${liveTicks.length} live` : ""}`}
+								: `${canvasPoints.length} pts${(showingKalshi ? kalshiTicks.length : liveTicks.length) > 0 ? ` · ${showingKalshi ? kalshiTicks.length : liveTicks.length} live` : ""}`}
 						</div>
 					</div>
 				</div>
 
+				{activeVenue === "kalshi" && !kalshiLive ? (
+					<div className="mb-2 flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-1.5 text-slate-300 text-xs">
+						<KalshiLogo className="size-3.5 text-venue-kalshi" />
+						<span>{kalshiUnavailableLabel} — showing Polymarket</span>
+					</div>
+				) : null}
+
 				<LiveProbabilityCanvas
-					marketKey={market.conditionId}
+					marketKey={`${market.conditionId}:${displayVenue}`}
 					points={canvasPoints}
 					outcomes={market.outcomes}
-					tradePrints={tradePrints}
-					liveMid={liveMid}
+					tradePrints={showingKalshi ? [] : tradePrints}
+					liveMid={displayedMid}
 					timeframe={activeTimeframe}
+					venueTheme={displayVenue}
 				/>
 
 				{/* Challenger banner when auto-swap timer is armed */}
@@ -467,54 +545,172 @@ export function VolatilityHeroCard({
 				</div>
 			</div>
 
-			{/* Polymarket-style bottom action bar */}
-			<div className="flex flex-wrap items-center justify-between gap-3 bg-[#090c11] px-4 py-3 sm:px-6">
+			{/* Dual-venue stacked attribution & interactive flip rows */}
+			<div className="flex flex-col gap-2.5 bg-[#090c11] px-4 py-3 sm:px-6">
 				<div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
 					<span className="font-semibold text-white">
+						{showingKalshi ? "Kalshi" : venueLinks.polymarketLabel} ·{" "}
 						{formatMarketType(market.marketType)}
 					</span>
 					<span className="font-mono text-slate-400 tabular-nums">
-						{formatCompactUsd(market.volumeUsd)} Vol.
+						{formatCompactUsd(displayedVolumeUsd)} Vol.
 					</span>
 					<span className="font-mono text-slate-400 tabular-nums">
-						{formatCompactUsd(market.liquidityUsd)} Liq.
+						{formatCompactUsd(displayedLiquidityUsd)} Liq.
 					</span>
-					{liveSpreadCents !== null ? (
+					{displayedSpreadCents !== null ? (
 						<span className="font-mono text-slate-400 tabular-nums">
-							{liveSpreadCents.toFixed(1)}¢ sprd
+							{displayedSpreadCents.toFixed(1)}¢ sprd
 						</span>
-					) : null}
+					) : (
+						<span className="font-mono text-slate-500 tabular-nums">
+							— sprd
+						</span>
+					)}
 				</div>
 
-				<div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-					<a
-						href={venueLinks.polymarketUrl}
-						target="_blank"
-						rel="noopener noreferrer"
-						className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#3b6ff5] px-4 py-2 font-mono font-semibold text-white text-xs transition-colors hover:bg-[#4f8bff] sm:flex-initial"
+				<div className="flex flex-col gap-2">
+					{/* Row 1: Polymarket / Polymarket US */}
+					<div
+						className={cn(
+							"relative flex min-h-[44px] flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 transition-colors",
+							activeVenue === "polymarket"
+								? "border-venue-polymarket/60 bg-venue-polymarket/10"
+								: "border-white/[0.08] bg-white/[0.02] hover:border-white/20",
+						)}
 					>
-						<span>{shortOutcomeLabel(outcomeA, 8)}</span>
-						<AnimatedNumber value={liveMid} format={formatCents} />
-					</a>
-					<a
-						href={venueLinks.polymarketUrl}
-						target="_blank"
-						rel="noopener noreferrer"
-						className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg bg-white/10 px-4 py-2 font-mono font-semibold text-slate-100 text-xs transition-colors hover:bg-white/15 sm:flex-initial"
+						<button
+							type="button"
+							aria-pressed={activeVenue === "polymarket"}
+							aria-label={`Show ${venueLinks.polymarketLabel} live odds and chart`}
+							onClick={() => onSelectVenue?.("polymarket")}
+							className="absolute inset-0 cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-venue-polymarket focus-visible:ring-inset"
+						/>
+						<div className="pointer-events-none relative z-10 flex min-w-0 items-center gap-2">
+							<PolymarketLogo
+								className={cn(
+									activeVenue === "polymarket"
+										? "text-venue-polymarket"
+										: "text-slate-400",
+								)}
+							/>
+							<span className="font-medium text-slate-100 text-xs">
+								{venueLinks.polymarketLabel}
+							</span>
+						</div>
+						<div className="pointer-events-none relative z-10 flex flex-wrap items-center gap-1.5">
+							<a
+								href={venueLinks.polymarketUrl}
+								target="_blank"
+								rel="noopener noreferrer"
+								className="pointer-events-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-venue-polymarket px-3 py-1.5 font-mono font-semibold text-white text-xs transition-opacity hover:opacity-90"
+							>
+								<span>{shortOutcomeLabel(outcomeA, 8)}</span>
+								<AnimatedNumber value={polyMid} format={formatCents} />
+							</a>
+							<a
+								href={venueLinks.polymarketUrl}
+								target="_blank"
+								rel="noopener noreferrer"
+								className="pointer-events-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 font-mono font-semibold text-slate-100 text-xs transition-colors hover:bg-white/15"
+							>
+								<span>{shortOutcomeLabel(outcomeB, 8)}</span>
+								<AnimatedNumber value={1 - polyMid} format={formatCents} />
+							</a>
+							<a
+								href={venueLinks.polymarketUrl}
+								target="_blank"
+								rel="noopener noreferrer"
+								aria-label={`Open market on ${venueLinks.polymarketLabel}`}
+								className="pointer-events-auto inline-flex size-7 items-center justify-center rounded-lg bg-white/[0.06] text-slate-300 transition-colors hover:bg-white/15 hover:text-white"
+							>
+								<ArrowUpRight className="size-3.5" aria-hidden="true" />
+							</a>
+						</div>
+					</div>
+
+					{/* Row 2: Kalshi */}
+					<div
+						className={cn(
+							"relative flex min-h-[44px] flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 transition-colors",
+							activeVenue === "kalshi"
+								? "border-venue-kalshi/60 bg-venue-kalshi/10"
+								: "border-white/[0.08] bg-white/[0.02] hover:border-white/20",
+						)}
 					>
-						<span>{shortOutcomeLabel(outcomeB, 8)}</span>
-						<AnimatedNumber value={1 - liveMid} format={formatCents} />
-					</a>
-					<a
-						href={venueLinks.polymarketUrl}
-						target="_blank"
-						rel="noopener noreferrer"
-						aria-label={`Open market on ${venueLinks.polymarketLabel}`}
-						className="inline-flex items-center justify-center gap-1 rounded-lg bg-white/[0.06] px-3 py-2 font-medium text-slate-300 text-xs transition-colors hover:bg-white/12 hover:text-white"
-					>
-						{venueLinks.polymarketLabel}
-						<ArrowUpRight className="size-3.5" aria-hidden="true" />
-					</a>
+						<button
+							type="button"
+							aria-pressed={activeVenue === "kalshi"}
+							aria-label="Show Kalshi live odds and chart"
+							onClick={() => onSelectVenue?.("kalshi")}
+							className="absolute inset-0 cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-venue-kalshi focus-visible:ring-inset"
+						/>
+						<div className="pointer-events-none relative z-10 flex min-w-0 items-center gap-2">
+							<KalshiLogo
+								className={cn(
+									activeVenue === "kalshi"
+										? "text-venue-kalshi"
+										: "text-slate-400",
+								)}
+							/>
+							<span className="font-medium text-slate-100 text-xs">Kalshi</span>
+							{kalshiLive && kalshiEnvelope?.status === "stale" ? (
+								<span className="rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-slate-400 uppercase">
+									stale
+								</span>
+							) : null}
+						</div>
+						<div className="pointer-events-none relative z-10 flex flex-wrap items-center gap-1.5">
+							{kalshiLive &&
+							kalshiEnvelope?.mid !== null &&
+							kalshiEnvelope?.mid !== undefined ? (
+								<>
+									<a
+										href={venueLinks.kalshiUrl}
+										target="_blank"
+										rel="noopener noreferrer"
+										className="pointer-events-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-venue-kalshi px-3 py-1.5 font-mono font-semibold text-slate-950 text-xs transition-opacity hover:opacity-90"
+									>
+										<span>{shortOutcomeLabel(outcomeA, 8)}</span>
+										<AnimatedNumber
+											value={kalshiEnvelope.mid}
+											format={formatCents}
+										/>
+									</a>
+									<a
+										href={venueLinks.kalshiUrl}
+										target="_blank"
+										rel="noopener noreferrer"
+										className="pointer-events-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 font-mono font-semibold text-slate-100 text-xs transition-colors hover:bg-white/15"
+									>
+										<span>{shortOutcomeLabel(outcomeB, 8)}</span>
+										<AnimatedNumber
+											value={1 - kalshiEnvelope.mid}
+											format={formatCents}
+										/>
+									</a>
+								</>
+							) : (
+								<span className="inline-flex items-center gap-2 font-mono text-slate-400 text-xs">
+									<span>{kalshiUnavailableLabel}</span>
+									<span className="text-slate-500">—</span>
+								</span>
+							)}
+							<a
+								href={venueLinks.kalshiUrl}
+								target="_blank"
+								rel="noopener noreferrer"
+								aria-label={
+									venueLinks.kalshiIsExact
+										? "Open market on Kalshi"
+										: "Open Kalshi"
+								}
+								className="pointer-events-auto inline-flex size-7 items-center justify-center rounded-lg bg-white/[0.06] text-slate-300 transition-colors hover:bg-white/15 hover:text-white"
+							>
+								<ArrowUpRight className="size-3.5" aria-hidden="true" />
+							</a>
+						</div>
+					</div>
 				</div>
 			</div>
 		</section>

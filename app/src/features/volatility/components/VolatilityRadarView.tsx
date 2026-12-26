@@ -15,14 +15,18 @@
 "use client";
 
 import type {
+	PolyVolatilityMarket,
 	PolyVolatilityMarketClass,
 	PolyVolatilitySnapshotResponse,
+	PredictionVenueId,
+	PredictionVenueQuoteEnvelope,
 } from "@cogni/poly-node-contracts";
 import { AlertTriangle, Flame, RefreshCw } from "lucide-react";
 import type { ReactElement } from "react";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import type { SiteJurisdiction } from "@/shared/geo/venue-links";
 import { cn } from "@/shared/util/cn";
+import { useKalshiLiveFeed } from "../hooks/useKalshiLiveFeed";
 import { usePolymarketLiveFeed } from "../hooks/usePolymarketLiveFeed";
 import { useVolatilitySnapshot } from "../hooks/useVolatilitySnapshot";
 import { RunnerUpStrip } from "./RunnerUpStrip";
@@ -32,14 +36,28 @@ import { VolatilityScannerTable } from "./VolatilityScannerTable";
 
 type ClassFilter = "all" | PolyVolatilityMarketClass;
 
+function resolveKalshiEnvelope(
+	market: PolyVolatilityMarket,
+	envelopesByConditionId: Readonly<
+		Record<string, PredictionVenueQuoteEnvelope>
+	>,
+): PredictionVenueQuoteEnvelope | undefined {
+	return (
+		envelopesByConditionId[market.conditionId] ??
+		market.venues?.find((v) => v.venue === "kalshi")
+	);
+}
+
 export function VolatilityRadarView({
 	initialSnapshot,
 	siteJurisdiction = "global",
 	effectiveJurisdiction = "global",
+	initialVenue = "polymarket",
 }: {
 	readonly initialSnapshot: PolyVolatilitySnapshotResponse;
 	readonly siteJurisdiction?: SiteJurisdiction;
 	readonly effectiveJurisdiction?: SiteJurisdiction;
+	readonly initialVenue?: PredictionVenueId | undefined;
 }): ReactElement {
 	const {
 		snapshot,
@@ -55,6 +73,20 @@ export function VolatilityRadarView({
 	const [pinnedConditionId, setPinnedConditionId] = useState<string | null>(
 		null,
 	);
+	const [activeVenue, setActiveVenue] =
+		useState<PredictionVenueId>(initialVenue);
+
+	const handleSelectVenue = useCallback((venue: PredictionVenueId) => {
+		setActiveVenue(venue);
+		if (typeof window === "undefined") return;
+		const url = new URL(window.location.href);
+		url.searchParams.set("venue", venue);
+		window.history.replaceState(
+			window.history.state,
+			"",
+			`${url.pathname}${url.search}${url.hash}`,
+		);
+	}, []);
 
 	const filteredMarkets = useMemo(() => {
 		if (classFilter === "all") return snapshot.markets;
@@ -90,10 +122,11 @@ export function VolatilityRadarView({
 		[activeHero, runnerUps],
 	);
 	const liveFeed = usePolymarketLiveFeed(trackedMarkets);
+	const kalshiFeed = useKalshiLiveFeed(trackedMarkets);
 
-	const handleSelectMarket = (conditionId: string) => {
+	const handleSelectMarket = useCallback((conditionId: string) => {
 		setPinnedConditionId((prev) => (prev === conditionId ? null : conditionId));
-	};
+	}, []);
 
 	const statusTone =
 		snapshot.status === "ok"
@@ -117,7 +150,10 @@ export function VolatilityRadarView({
 				: "WS IDLE";
 
 	return (
-		<div className="mx-auto flex w-full max-w-7xl flex-col gap-5 px-3 py-5 sm:px-6 sm:py-6">
+		<div
+			data-venue={activeVenue}
+			className="mx-auto flex w-full max-w-7xl flex-col gap-5 px-3 py-5 sm:px-6 sm:py-6"
+		>
 			{/* Header bar */}
 			<div className="flex flex-wrap items-center justify-between gap-3">
 				<div>
@@ -241,6 +277,16 @@ export function VolatilityRadarView({
 						nowMs={nowMs}
 						wsStatus={liveFeed.wsStatus}
 						effectiveJurisdiction={effectiveJurisdiction}
+						activeVenue={activeVenue}
+						onSelectVenue={handleSelectVenue}
+						kalshiEnvelope={resolveKalshiEnvelope(
+							activeHero,
+							kalshiFeed.envelopesByConditionId,
+						)}
+						kalshiTicks={
+							kalshiFeed.liveTicksByConditionId[activeHero.conditionId]
+						}
+						kalshiSseStatus={kalshiFeed.sseStatus}
 						liveQuote={liveFeed.quotesByConditionId[activeHero.conditionId]}
 						liveTicks={liveFeed.liveTicksByConditionId[activeHero.conditionId]}
 						tradePrints={
@@ -288,6 +334,7 @@ export function VolatilityRadarView({
 					nowMs={nowMs}
 					effectiveJurisdiction={effectiveJurisdiction}
 					quotesByConditionId={liveFeed.quotesByConditionId}
+					kalshiEnvelopesByConditionId={kalshiFeed.envelopesByConditionId}
 					onSelectMarket={handleSelectMarket}
 				/>
 			) : null}

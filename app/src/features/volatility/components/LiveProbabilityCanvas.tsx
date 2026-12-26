@@ -19,8 +19,10 @@
 
 "use client";
 
+import type { PredictionVenueId } from "@cogni/poly-node-contracts";
 import type { ReactElement } from "react";
 import { useEffect, useRef, useState } from "react";
+import { cn } from "@/shared/util/cn";
 import type { LiveTradePrint } from "../hooks/usePolymarketLiveFeed";
 import { shortOutcomeLabel } from "./format";
 
@@ -36,13 +38,51 @@ export interface LiveProbabilityCanvasProps {
 	readonly tradePrints: readonly LiveTradePrint[];
 	readonly liveMid: number;
 	readonly timeframe: "ALL" | "GAME" | "LIVE";
+	readonly venueTheme?: PredictionVenueId | undefined;
+}
+
+interface HslColor {
+	readonly h: number;
+	readonly s: number;
+	readonly l: number;
+}
+
+const DEFAULT_VENUE_COLORS: Record<PredictionVenueId, HslColor> = {
+	polymarket: { h: 221, s: 90, l: 62 },
+	kalshi: { h: 158, s: 72, l: 46 },
+};
+
+/**
+ * Parse a CSS bare HSL triplet like `"221 90% 62%"` into numeric components
+ * for portable Canvas 2D `hsl()`/`hsla()` color strings.
+ */
+export function parseHslTriplet(raw: string): HslColor | null {
+	const match = raw
+		.trim()
+		.match(/^(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)%\s+(\d+(?:\.\d+)?)%$/);
+	if (!match) return null;
+	const h = Number(match[1]);
+	const s = Number(match[2]);
+	const l = Number(match[3]);
+	if (!Number.isFinite(h) || !Number.isFinite(s) || !Number.isFinite(l)) {
+		return null;
+	}
+	return { h, s, l };
+}
+
+function hsl(c: HslColor, lightOffset = 0): string {
+	const clampedL = Math.min(96, Math.max(4, c.l + lightOffset));
+	return `hsl(${c.h}, ${c.s}%, ${clampedL}%)`;
+}
+
+function hsla(c: HslColor, alpha: number): string {
+	return `hsla(${c.h}, ${c.s}%, ${c.l}%, ${alpha.toFixed(2)})`;
 }
 
 function getPadRight(width: number): number {
 	return width < 480 ? 48 : 128;
 }
 
-const PRIMARY_HEX = "#6ca0ff";
 const SECONDARY_HEX = "#64748b";
 const BG_HEX = "#0b0e14";
 const GRID_COLOR = "rgba(148, 163, 184, 0.14)";
@@ -81,9 +121,11 @@ export function LiveProbabilityCanvas({
 	tradePrints,
 	liveMid,
 	timeframe,
+	venueTheme = "polymarket",
 }: LiveProbabilityCanvasProps): ReactElement {
 	const containerRef = useRef<HTMLDivElement | null>(null);
 	const canvasRef = useRef<HTMLCanvasElement | null>(null);
+	const themeColorRef = useRef<HslColor>(DEFAULT_VENUE_COLORS[venueTheme]);
 	const sizeRef = useRef<{ width: number; height: number }>({
 		width: 720,
 		height: 280,
@@ -107,6 +149,20 @@ export function LiveProbabilityCanvas({
 	printsRef.current = tradePrints;
 	outcomesRef.current = outcomes;
 	targetMidRef.current = Math.min(1, Math.max(0, liveMid));
+
+	// Resolve venue CSS token only when `venueTheme` changes (never inside RAF).
+	useEffect(() => {
+		const fallback = DEFAULT_VENUE_COLORS[venueTheme];
+		const canvas = canvasRef.current;
+		if (!canvas || typeof window === "undefined") {
+			themeColorRef.current = fallback;
+			return;
+		}
+		const varName =
+			venueTheme === "kalshi" ? "--venue-kalshi" : "--venue-polymarket";
+		const raw = window.getComputedStyle(canvas).getPropertyValue(varName);
+		themeColorRef.current = parseHslTriplet(raw) ?? fallback;
+	}, [venueTheme]);
 
 	// Snap spring state immediately when switching markets so the dot never slides across games.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: reset visual state strictly on marketKey change
@@ -154,7 +210,10 @@ export function LiveProbabilityCanvas({
 		let lastFrameMs = performance.now();
 
 		const render = (nowPerfMs: number) => {
-			const dt = Math.min(0.05, Math.max(0.001, (nowPerfMs - lastFrameMs) / 1000));
+			const dt = Math.min(
+				0.05,
+				Math.max(0.001, (nowPerfMs - lastFrameMs) / 1000),
+			);
 			lastFrameMs = nowPerfMs;
 
 			// Spring-ease the leading live head for fluid Polymarket-like motion.
@@ -200,7 +259,7 @@ export function LiveProbabilityCanvas({
 
 			// Dashed horizontal 0/25/50/75/100% guides + right-aligned % ticks.
 			ctx.font =
-				'500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+				"500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 			ctx.textBaseline = "middle";
 			ctx.textAlign = "right";
 			for (const pct of [0, 25, 50, 75, 100]) {
@@ -223,7 +282,9 @@ export function LiveProbabilityCanvas({
 			const effectivePoints: CanvasProbabilityPoint[] =
 				rawPoints.length > 0
 					? (() => {
-							const last = rawPoints[rawPoints.length - 1] as CanvasProbabilityPoint;
+							const last = rawPoints[
+								rawPoints.length - 1
+							] as CanvasProbabilityPoint;
 							if (nowWallMs - last.tsMs <= 2_000) {
 								return [
 									...rawPoints.slice(0, -1),
@@ -256,12 +317,14 @@ export function LiveProbabilityCanvas({
 			}
 
 			// Draw curves only when >= 2 distinct points exist (or flat live baseline).
+			const primaryColor = themeColorRef.current;
+			const primaryStroke = hsl(primaryColor);
 			if (effectivePoints.length >= 2) {
-				// Subtle vertical blue gradient fill under primary line.
+				// Subtle vertical venue-themed gradient fill under primary line.
 				const grad = ctx.createLinearGradient(0, padTop, 0, padTop + plotH);
-				grad.addColorStop(0, "rgba(108, 160, 255, 0.22)");
-				grad.addColorStop(0.7, "rgba(108, 160, 255, 0.04)");
-				grad.addColorStop(1, "rgba(108, 160, 255, 0.0)");
+				grad.addColorStop(0, hsla(primaryColor, 0.22));
+				grad.addColorStop(0.7, hsla(primaryColor, 0.04));
+				grad.addColorStop(1, hsla(primaryColor, 0.0));
 
 				ctx.beginPath();
 				effectivePoints.forEach((pt, idx) => {
@@ -271,8 +334,11 @@ export function LiveProbabilityCanvas({
 					else ctx.lineTo(x, y);
 				});
 				const tailX = xForTs(
-					(effectivePoints[effectivePoints.length - 1] as CanvasProbabilityPoint)
-						.tsMs,
+					(
+						effectivePoints[
+							effectivePoints.length - 1
+						] as CanvasProbabilityPoint
+					).tsMs,
 				);
 				const headX = xForTs(
 					(effectivePoints[0] as CanvasProbabilityPoint).tsMs,
@@ -299,7 +365,7 @@ export function LiveProbabilityCanvas({
 
 				// Primary line (`mid`).
 				ctx.beginPath();
-				ctx.strokeStyle = PRIMARY_HEX;
+				ctx.strokeStyle = primaryStroke;
 				ctx.lineWidth = 2.4;
 				ctx.lineJoin = "round";
 				ctx.lineCap = "round";
@@ -320,7 +386,7 @@ export function LiveProbabilityCanvas({
 				ctx.stroke();
 
 				ctx.beginPath();
-				ctx.strokeStyle = PRIMARY_HEX;
+				ctx.strokeStyle = primaryStroke;
 				ctx.lineWidth = 2.2;
 				ctx.moveTo(padLeft, yForProb(headMid));
 				ctx.lineTo(padLeft + plotW, yForProb(headMid));
@@ -348,11 +414,11 @@ export function LiveProbabilityCanvas({
 			// Primary glowing dot
 			ctx.beginPath();
 			ctx.arc(endX, endYPrimary, 7 + pulse * 5, 0, Math.PI * 2);
-			ctx.fillStyle = `rgba(108, 160, 255, ${(0.28 - pulse * 0.14).toFixed(2)})`;
+			ctx.fillStyle = hsla(primaryColor, 0.28 - pulse * 0.14);
 			ctx.fill();
 			ctx.beginPath();
 			ctx.arc(endX, endYPrimary, 4, 0, Math.PI * 2);
-			ctx.fillStyle = "#dbeafe";
+			ctx.fillStyle = hsl(primaryColor, 28);
 			ctx.fill();
 
 			// Inline right-edge labels (avoid overlap when near 50%).
@@ -375,20 +441,20 @@ export function LiveProbabilityCanvas({
 				ctx.textAlign = "left";
 				ctx.textBaseline = "middle";
 				ctx.font =
-					'600 10px ui-sans-serif, system-ui, -apple-system, sans-serif';
-				ctx.fillStyle = "#93c5fd";
+					"600 10px ui-sans-serif, system-ui, -apple-system, sans-serif";
+				ctx.fillStyle = hsl(primaryColor, 14);
 				ctx.fillText(shortOutcomeLabel(nameA, 9), endX + 9, labelYA - 7);
 				ctx.font =
-					'700 14px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-				ctx.fillStyle = "#bfdbfe";
+					"700 14px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+				ctx.fillStyle = hsl(primaryColor, 24);
 				ctx.fillText(`${pctA}%`, endX + 9, labelYA + 7);
 
 				ctx.font =
-					'500 10px ui-sans-serif, system-ui, -apple-system, sans-serif';
+					"500 10px ui-sans-serif, system-ui, -apple-system, sans-serif";
 				ctx.fillStyle = "#94a3b8";
 				ctx.fillText(shortOutcomeLabel(nameB, 9), endX + 9, labelYB - 7);
 				ctx.font =
-					'600 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+					"600 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 				ctx.fillStyle = "#cbd5e1";
 				ctx.fillText(`${pctB}%`, endX + 9, labelYB + 7);
 			}
@@ -408,7 +474,7 @@ export function LiveProbabilityCanvas({
 					.slice(0, 6);
 				let lastBubbleY = padTop + plotH + 10;
 				ctx.font =
-					'600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+					"600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 				for (const pr of visible) {
 					const ageMs = nowWallMs - pr.tsMs;
 					const t = ageMs / 12_000;
@@ -427,7 +493,10 @@ export function LiveProbabilityCanvas({
 
 			// Interactive vertical crosshair line when hovering.
 			if (hoverXRef.current !== null) {
-				const hx = Math.min(padLeft + plotW, Math.max(padLeft, hoverXRef.current));
+				const hx = Math.min(
+					padLeft + plotW,
+					Math.max(padLeft, hoverXRef.current),
+				);
 				ctx.beginPath();
 				ctx.setLineDash([3, 3]);
 				ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
@@ -520,12 +589,23 @@ export function LiveProbabilityCanvas({
 					<div className="flex items-center justify-between gap-3">
 						<span className="flex items-center gap-1.5 text-slate-300">
 							<span
-								className="inline-block size-2 rounded-full"
-								style={{ backgroundColor: PRIMARY_HEX }}
+								className={cn(
+									"inline-block size-2 rounded-full",
+									venueTheme === "kalshi"
+										? "bg-venue-kalshi"
+										: "bg-venue-polymarket",
+								)}
 							/>
 							{shortOutcomeLabel(outcomes[0], 12)}
 						</span>
-						<span className="font-mono font-semibold tabular-nums text-sky-300">
+						<span
+							className={cn(
+								"font-mono font-semibold tabular-nums",
+								venueTheme === "kalshi"
+									? "text-venue-kalshi"
+									: "text-venue-polymarket",
+							)}
+						>
 							{hoverInfo.primaryPct.toFixed(1)}%
 						</span>
 					</div>
