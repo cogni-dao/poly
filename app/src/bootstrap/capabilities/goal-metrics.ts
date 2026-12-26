@@ -9,7 +9,7 @@ import type {
 } from "@cogni-dao/metrics";
 /**
  * Module: `@bootstrap/capabilities/goal-metrics`
- * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.market-delta@2`, `poly.algorithm-net-pnl@1`, `poly.maker-markout@1`, `poly.maker-execution-health@1`, `poly.backtest-health@1`, `poly.db-runway@1`, `poly.db-runway@2` (Postgres samples, bug.5326), `poly.polymarket-http@1`, and `poly.db-storage@1` until its row is retired).
+ * Purpose: Node composition of goal metrics and their agent tools. Calculators, budgets, the source allow-list and tool contracts are published (@cogni-dao/metrics/knowledge, @cogni-dao/ai-tools); this node binds its own id and registers its own calculators (`poly.wallet-pnl@1`, `poly.wallet-rewards@1`, `poly.market-delta@2`, `poly.algorithm-net-pnl@1`, `poly.maker-markout@1`, `poly.maker-execution-health@1`, `poly.backtest-health@1`, `poly.db-runway@1`, `poly.db-runway@2` (Postgres samples, bug.5326), `poly.polymarket-http@1`, and `poly.db-storage@1` until its row is retired).
  * Scope: Composition only; no measurement logic lives here.
  * Invariants: Observations are scoped to this node's id and deploy environment; the HTTP route and core__goal_progress share one goal-progress reader.
  * Side-effects: none (factories only)
@@ -51,6 +51,7 @@ import { createMarketDeltaV2Calculator } from "./market-delta-calculator";
 import type { MarketDeltaAggregateReader } from "./market-delta-node-ai-reader";
 import { createPolymarketHttpCalculator } from "./polymarket-http-calculator";
 import { createWalletPnlCalculator } from "./wallet-pnl-calculator";
+import { createWalletRewardsCalculator } from "./wallet-rewards-calculator";
 
 export { createGoalProgressReader, createGoalSource };
 
@@ -96,6 +97,7 @@ export function createGoalMetrics(deps: {
 		// source this node owns or public data; none reads private connection data.
 		nodeCalculators: [
 			createWalletPnlCalculator(),
+			createWalletRewardsCalculator(),
 			...(marketDeltaReader
 				? [createMarketDeltaV2Calculator({ read: marketDeltaReader })]
 				: []),
