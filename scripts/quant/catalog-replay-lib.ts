@@ -94,10 +94,20 @@ export interface CatalogMarketResult extends MarketResult {
 	readonly markout300sMeanCents: number | null;
 }
 
+export interface CatalogGammaRefreshStats {
+	readonly attempted: boolean;
+	readonly total: number;
+	readonly refreshed: number;
+	readonly settled: number;
+	readonly errors: number;
+	readonly ok: boolean;
+}
+
 export interface CatalogReplayMeta {
 	readonly startMs: number | null;
 	readonly endMs: number | null;
 	readonly eventBytes?: Readonly<Record<string, number>>;
+	readonly gammaRefresh?: CatalogGammaRefreshStats;
 	readonly markets: readonly CatalogReplayMarketMeta[];
 }
 
@@ -576,6 +586,8 @@ export interface CatalogHealthStats {
 	readonly placeRefused: number;
 	readonly placeRefusedByReason: Readonly<Record<string, number>>;
 	readonly historyTruncated: boolean;
+	readonly gammaRefreshOk?: boolean | null;
+	readonly gammaRefreshErrors?: number;
 }
 
 export interface CatalogArmResult {
@@ -1010,6 +1022,17 @@ export function mergeCatalogReplayReports(
 		}
 	}
 
+	const gammaErrVals = shards
+		.map((s) => s.health.gammaRefreshErrors)
+		.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+	const gammaOkVals = shards
+		.map((s) => s.health.gammaRefreshOk)
+		.filter((v): v is boolean => typeof v === "boolean");
+	const gammaRefreshErrors =
+		gammaErrVals.length > 0 ? Math.max(...gammaErrVals) : undefined;
+	const gammaRefreshOk =
+		gammaOkVals.length > 0 ? gammaOkVals.every(Boolean) : undefined;
+
 	const health: CatalogHealthStats = {
 		bootChanges: hasBootKeys
 			? bootKeys.size
@@ -1039,6 +1062,8 @@ export function mergeCatalogReplayReports(
 			shards.map((s) => s.health.placeRefusedByReason),
 		),
 		historyTruncated: shards.some((s) => s.health.historyTruncated),
+		...(gammaRefreshOk !== undefined ? { gammaRefreshOk } : {}),
+		...(gammaRefreshErrors !== undefined ? { gammaRefreshErrors } : {}),
 	};
 
 	return {
@@ -2532,6 +2557,18 @@ export async function runCatalogReplay(
 			`at least one arm hit GET /history cap (${HISTORY_LIMIT_MAX}); oldest closed orders may have been truncated and open partial fills were supplemented from GET /orders without per-fill fee/rebate updates until close`,
 		);
 	}
+	const gammaRefresh = meta.gammaRefresh;
+	const hasGammaRefresh =
+		gammaRefresh !== undefined &&
+		gammaRefresh.attempted === true &&
+		typeof gammaRefresh.ok === "boolean" &&
+		typeof gammaRefresh.errors === "number" &&
+		Number.isFinite(gammaRefresh.errors);
+	if (hasGammaRefresh && !gammaRefresh.ok) {
+		warnings.push(
+			`catalog Gamma refresh failed with ${gammaRefresh.errors} error(s); settledMarkets may be undercounted`,
+		);
+	}
 
 	const armResults: CatalogArmResult[] = arms.map((arm) => {
 		const filled: ReplayFill[] = arm.fills.map((f) => ({
@@ -2739,6 +2776,12 @@ export async function runCatalogReplay(
 			placeRefused,
 			placeRefusedByReason,
 			historyTruncated: arms.some((a) => a.historyTruncated),
+			...(hasGammaRefresh
+				? {
+						gammaRefreshOk: gammaRefresh.ok,
+						gammaRefreshErrors: Math.max(0, Math.trunc(gammaRefresh.errors)),
+					}
+				: {}),
 		},
 		...(healthDetails ? { healthDetails } : {}),
 		arms: armResults,

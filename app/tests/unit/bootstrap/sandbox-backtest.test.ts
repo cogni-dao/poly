@@ -682,6 +682,20 @@ describe("createSandboxBacktestCapability", () => {
 						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 5 },
 					],
 				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...baseSummary,
+					catalogHealth: {
+						...cleanHealth,
+						gammaRefreshOk: false,
+						gammaRefreshErrors: 0,
+					},
+					catalogArms: [
+						refArm,
+						{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: 5 },
+					],
+				}),
 			);
 
 		const cap = createSandboxBacktestCapability(ENV, {
@@ -732,6 +746,7 @@ describe("createSandboxBacktestCapability", () => {
 			"insufficient_settled_markets",
 			"missing_lineage",
 			"missing_lineage",
+			"replay_faults_present",
 		]) {
 			const res = await cap.getRunStatus(RUN_ID);
 			expect(res.ok).toBe(true);

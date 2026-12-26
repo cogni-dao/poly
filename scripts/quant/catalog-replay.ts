@@ -850,6 +850,11 @@ async function main(): Promise<void> {
 		console.log(
 			`catalog health: bootChanges ${report.health.bootChanges}, tapeGaps ${report.health.tapeGaps}, feedGapUnknownEvents ${report.health.feedGapUnknownEvents}, readErrors ${report.health.readErrors}, instrumentUpdates ${report.health.instrumentUpdates}, bookResets ${report.health.bookResets}, stateLostEvents ${report.health.stateLostEvents}, accountFaults ${report.health.accountFaults}, placeRefused ${report.health.placeRefused} ${JSON.stringify(report.health.placeRefusedByReason)}`,
 		);
+		if (typeof report.health.gammaRefreshOk === "boolean") {
+			console.log(
+				`gamma refresh: ok=${report.health.gammaRefreshOk} errors=${report.health.gammaRefreshErrors ?? 0}`,
+			);
+		}
 
 		for (const [i, arm] of report.arms.entries()) {
 			const cfg = arms[i]?.config;

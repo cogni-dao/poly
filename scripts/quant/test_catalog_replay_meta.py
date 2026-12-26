@@ -453,19 +453,49 @@ def test_gamma_refresh_cold_cache_offline_default_and_fail_soft(tmp_path: Path, 
     def net_err(*_args, **_kwargs):  # type: ignore[no-untyped-def]
         raise OSError("network down")
 
+    stats_err: dict[str, object] = {}
+    meta_mod.refresh_gamma_cache(missing_cache, [COND_1], timeout_s=5.0, stats_out=stats_err)
+    assert stats_err["attempted"] is True
+    assert stats_err["ok"] is False
+    assert stats_err["errors"] == 1
+    assert stats_err["total"] == 1
+
+    # Non-list HTTP 200 JSON counts as an error rather than a silent miss (bug.5352).
+    class _ObjResp:
+        def read(self, _n: int = -1) -> bytes:
+            data = getattr(self, "_done", False)
+            self._done = True
+            return b"" if data else b'{"error":"blocked"}'
+
+        def __enter__(self) -> _ObjResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    monkeypatch.setattr(meta_mod.urllib.request, "urlopen", lambda req, timeout=None: _ObjResp())
+    stats_nonlist: dict[str, object] = {}
+    meta_mod.refresh_gamma_cache(missing_cache, [COND_1], timeout_s=5.0, stats_out=stats_nonlist)
+    assert stats_nonlist["ok"] is False
+    assert stats_nonlist["errors"] == 1
+
     monkeypatch.setattr(meta_mod.urllib.request, "urlopen", net_err)
     monkeypatch.setattr(meta_mod.time, "sleep", lambda _s: None)
     meta = meta_mod.extract_meta(str(root), gamma_cache_path=missing_cache, refresh_gamma=True, gamma_refresh_timeout_s=5.0)
     assert len(meta["markets"]) == 2
+    assert meta["gammaRefresh"]["attempted"] is True
+    assert meta["gammaRefresh"]["ok"] is False
+    assert meta["gammaRefresh"]["errors"] == 2
     assert not missing_cache.exists()
     # Non-sports / absent fields emit null, never fabricated values.
     assert meta["markets"][0]["volumeUsd"] is None
     assert meta["markets"][0]["liquidityUsd"] is None
 
-    # Default offline extract_meta without gamma_cache makes zero HTTP calls.
+    # Default offline extract_meta without gamma_cache makes zero HTTP calls and omits gammaRefresh.
     monkeypatch.setattr(meta_mod.urllib.request, "urlopen", boom)
     meta_offline = meta_mod.extract_meta(str(root))
     assert len(meta_offline["markets"]) == 2
+    assert "gammaRefresh" not in meta_offline
 
     # Empty Gamma response must NOT overwrite an existing non-null cached market dict with None.
     preserve_cache = tmp_path / "preserve-gamma.json"

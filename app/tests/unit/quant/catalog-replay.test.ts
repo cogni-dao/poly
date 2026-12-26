@@ -1920,6 +1920,31 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 		expect(mergedMax.health.tapeGaps).toBe(2);
 		expect(mergedMax.health.readErrors).toBe(1);
 
+		// bug.5352: gammaRefreshErrors deduplicates with Math.max (never sums); gammaRefreshOk ANDs across shards.
+		const mergedGamma = mergeCatalogReplayReports(
+			[
+				{
+					...shA,
+					health: {
+						...shA.health,
+						gammaRefreshOk: true,
+						gammaRefreshErrors: 0,
+					},
+				},
+				{
+					...shB,
+					health: {
+						...shB.health,
+						gammaRefreshOk: false,
+						gammaRefreshErrors: 2,
+					},
+				},
+			],
+			{ startingBalanceUsdc: 1000 },
+		);
+		expect(mergedGamma.health.gammaRefreshOk).toBe(false);
+		expect(mergedGamma.health.gammaRefreshErrors).toBe(2);
+
 		// Fill-weighted markouts: (1*10 + 9*0) / 10 = 1.0c, NOT mean-of-means 5.0c!
 		const jsonOut = buildCatalogReplayJson(merged, {
 			queueMode: "strict",

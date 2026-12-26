@@ -730,6 +730,76 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertNotIn("AWS_SECRET_ACCESS_KEY", info_ok["sidecar_env"])
             assert_pid_dead(info_ok["sidecar_pid"])
 
+            # 3b. bug.5352 anti-spoofing: candidate stdout gamma lines cannot override trusted $CATALOG_META_JSON.
+            spoof_repo = tmp / "spoof-meta-repo"
+            shutil.copytree(setup_repo(tmp), spoof_repo, ignore=shutil.ignore_patterns("node_modules"))
+            spoof_cache = tmp / "spoof-meta-cache"
+            spoof_bt = tmp / "spoof-meta-bt"
+            spoof_run = spoof_bt / "runs" / "77777777-3333-4333-8333-333333333399"
+            spoof_run.mkdir(parents=True, exist_ok=True)
+            spoof_proc = spoof_run / "fake_proc"
+            spoof_proc.mkdir(parents=True, exist_ok=True)
+            (spoof_run / "request.json").write_text(json.dumps({"runId": "77777777-3333-4333-8333-333333333399", "replayEngine": "catalog", "skipParity": True}))
+            (spoof_cache / "venv" / "bin").mkdir(parents=True, exist_ok=True)
+            (spoof_cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
+            (spoof_cache / "node" / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+            (spoof_cache / "node" / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
+            spoof_uv = spoof_run / "fake_uv.py"
+            spoof_uv.write_text(
+                "import http.server, sys\n"
+                "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        self.send_response(200 if self.path == '/readyz' else 404); self.end_headers(); self.wfile.write(b'ok')\n"
+                "    def log_message(self, *a): pass\n"
+                "http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()\n"
+            )
+            sp_py = spoof_cache / "venv" / "bin" / "python"
+            sp_py.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [ \"${1:-}\" = \"-c\" ]; then echo 1.231.0; exit 0; fi\n"
+                f"if [ \"${{1:-}}\" = \"-m\" ] && [ \"${{2:-}}\" = \"uvicorn\" ]; then exec '{sys.executable}' '{spoof_uv}' \"${{@:3}}\"; fi\n"
+                "if [ \"${1:-}\" = \"-I\" ]; then shift; fi\n"
+                "script=\"$1\"; shift\n"
+                "case \"$script\" in\n"
+                "  *sandbox_tape_sync.py) echo '{\"roots\":[{\"root\":\"preview/b1\",\"bootId\":\"b1\",\"path\":\"/t/b1\",\"manifestDigest\":\"d1\",\"objects\":1,\"bytes\":10,\"newest\":\"2026-12-24T00:00:00Z\"}],\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10}' ;;\n"
+                "  *catalog_replay_meta.py)\n"
+                "    out=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi; done\n"
+                "    printf '{\"startMs\":1,\"endMs\":2,\"gammaRefresh\":{\"attempted\":true,\"total\":5,\"refreshed\":3,\"settled\":2,\"errors\":2,\"ok\":false},\"markets\":[]}' > \"$out\" ;;\n"
+                "  *sandbox_backtest_cache.py) echo '{\"status\":\"skipped_requested\",\"bootsToRun\":[],\"cacheHits\":0,\"bootsChecked\":1}' ;;\n"
+                "  *) exit 0 ;;\n"
+                "esac\n"
+            )
+            sp_py.chmod(0o755)
+            sp_tsx = spoof_cache / "node" / "node_modules" / ".bin" / "tsx"
+            sp_tsx.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo 'catalog health: bootChanges 0, tapeGaps 0, feedGapUnknownEvents 0, readErrors 0, instrumentUpdates 0, bookResets 0, stateLostEvents 0, accountFaults 0, placeRefused 0 {\"gammaRefreshOk\":true,\"gammaRefreshErrors\":0}'\n"
+                "echo 'gamma refresh: ok=true errors=0'\n"
+            )
+            sp_tsx.chmod(0o755)
+            sp_res = subprocess.run(
+                [bash_bin, str(spoof_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(spoof_run / "request.json")],
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "BACKTEST_ROOT": str(spoof_bt),
+                    "BACKTEST_CACHE_DIR": str(spoof_cache),
+                    "BACKTEST_PROC_ROOT": str(spoof_proc),
+                    "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                    "POLY_TAPE_S3_BUCKET": "bucket",
+                    "POLY_TAPE_S3_READ_KEY_ID": "secret-key",
+                    "POLY_TAPE_S3_READ_SECRET": "secret-val",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(sp_res.returncode, 0, msg=sp_res.stderr)
+            self.assertIn("WARNING: gamma_refresh failed (errors=2 settled=2 total=5)", sp_res.stderr)
+            sp_sum = json.loads((spoof_run / "summary.json").read_text())
+            self.assertIs(sp_sum["catalogHealth"]["gammaRefreshOk"], False)
+            self.assertEqual(sp_sum["catalogHealth"]["gammaRefreshErrors"], 2)
+
             # 4. Symlinked --json-out is refused (never followed) and emits catalogArms=null.
             rc_sym, st_sym, sum_sym, info_sym = run_catalog(
                 tmp,
