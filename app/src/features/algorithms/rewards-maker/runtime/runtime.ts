@@ -100,7 +100,10 @@ export interface RewardsMakerRuntimeDeps {
 	readonly plannerDigest?: string;
 	readonly facts: RewardsMakerFactsFeed;
 	readonly readMarketExposure: () => Promise<readonly MarketExposureRow[]>;
-	readonly onDecisionReason?: (reason: string) => void;
+	readonly onDecisionReason?: (
+		reason: string,
+		diagnostics?: Readonly<Record<string, unknown>>,
+	) => void;
 	readonly now?: () => number;
 }
 
@@ -321,7 +324,7 @@ export function createRewardsMakerRuntime(
 		});
 		if (emitReason && deps.onDecisionReason) {
 			try {
-				deps.onDecisionReason(decision.reason);
+				deps.onDecisionReason(decision.reason, decision.diagnostics);
 			} catch {
 				// Observer errors must never disturb quoting decisions.
 			}

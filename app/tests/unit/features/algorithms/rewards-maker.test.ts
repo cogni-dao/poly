@@ -2392,7 +2392,10 @@ describe("Wave 3 — lane hysteresis, mid alignment, and refusal eviction (§10 
 				}
 				return {
 					selectorVersion: "rewards-ranker/v1",
-					candidates: [makeCandidate(COND_A), makeCandidate(COND_B)],
+					candidates: [
+						makeCandidate(COND_A, { metrics: { minSizeShares: 10 } }),
+						makeCandidate(COND_B, { metrics: { minSizeShares: 10 } }),
+					],
 				};
 			},
 			startSlot: async ({ candidate, reportSlotReason }) => {
@@ -2544,6 +2547,7 @@ describe("rewards-maker lane dynamic effective slot headroom (§11, task.1791071
 		conditionId: string,
 		eventSlug: string,
 		rank: number,
+		minSizeShares = 20,
 	): RewardsMakerSlotCandidate {
 		return {
 			conditionId,
@@ -2560,7 +2564,7 @@ describe("rewards-maker lane dynamic effective slot headroom (§11, task.1791071
 			metrics: {
 				dailyRateUsd: 20,
 				maxSpreadCents: 4.5,
-				minSizeShares: 20,
+				minSizeShares,
 				netExpectedDailyUsd: 5 - rank * 0.1,
 				spreadCents: 2,
 				hoursToExpiry: 12,
@@ -2852,8 +2856,8 @@ describe("rewards-maker lane dynamic effective slot headroom (§11, task.1791071
 
 	it("clamps minViableSlotUsd to marketCapUsd when marketCapUsd < sizeShares", async () => {
 		const candidates = [
-			makeCandidate(COND_A, "city-a", 1),
-			makeCandidate(COND_B, "city-b", 2),
+			makeCandidate(COND_A, "city-a", 1, 10),
+			makeCandidate(COND_B, "city-b", 2, 10),
 		];
 		const logger = noopLogger();
 		const lane = startRewardsMakerLane({
@@ -2879,6 +2883,506 @@ describe("rewards-maker lane dynamic effective slot headroom (§11, task.1791071
 			configured_max_markets: 2,
 			slot_cap_usd: 10,
 		});
+		await lane.stop();
+	});
+});
+
+describe("rewards-maker per-market cap-exhausted rotation & NB-1 guard (§12 Rev 2, task.1791071357)", () => {
+	const COND_A =
+		"0x0000000000000000000000000000000000000000000000000000000000000201";
+	const COND_B =
+		"0x0000000000000000000000000000000000000000000000000000000000000202";
+	const COND_C =
+		"0x0000000000000000000000000000000000000000000000000000000000000203";
+
+	function makeCandidate(
+		conditionId: string,
+		eventSlug: string,
+		rank: number,
+		minSizeShares = 20,
+	): RewardsMakerSlotCandidate {
+		return {
+			conditionId,
+			rank,
+			eventSlug,
+			marketSlug: eventSlug,
+			question: `Will ${eventSlug}?`,
+			category: "weather_daily",
+			outcomes: ["Yes", "No"],
+			tokenIds: [`yes-${rank}`, `no-${rank}`],
+			endDateIso: new Date(NOW + 12 * 3_600_000).toISOString(),
+			mid: 0.5,
+			liquidityUsd: 1_000,
+			metrics: {
+				dailyRateUsd: 20,
+				maxSpreadCents: 4.5,
+				minSizeShares,
+				netExpectedDailyUsd: 5 - rank * 0.1,
+				spreadCents: 2,
+				hoursToExpiry: 12,
+			},
+		};
+	}
+
+	function makeGuard(getRemainingUsd: () => number): AssignmentRiskGuard {
+		return {
+			refuseBeforeRead: () => null,
+			read: async () => ({
+				nightStartMs: NOW - 3_600_000,
+				nightLossUsd: 0,
+				totalLossUsd: 0,
+				openCostUsd: 0,
+				unmarkedShares: 0,
+			}),
+			readingArrived: (reading) => ({ kind: "admit", reading }),
+			readFailed: () => ({ kind: "refuse", reason: "read_failed" }),
+			recordHalt: () => {},
+			haltReason: () => null,
+			slotCapUsd: (configuredMarketCapUsd, targetLiveSlots) =>
+				Math.min(
+					configuredMarketCapUsd,
+					Math.max(0, getRemainingUsd()) /
+						Math.max(1, Math.floor(targetLiveSlots)),
+				),
+		};
+	}
+
+	function makePolicy(args?: {
+		maxMarkets?: number;
+		marketCapUsd?: number;
+		sizeShares?: number;
+		kind?: "rewards_ranked_universe" | "condition";
+	}) {
+		const marketCapUsd = args?.marketCapUsd ?? 25;
+		const sizeShares = args?.sizeShares ?? 20;
+		return RewardsMakerControlPolicySchema.parse({
+			market:
+				args?.kind === "condition"
+					? { kind: "condition", conditionId: COND_A }
+					: {
+							kind: "rewards_ranked_universe",
+							version: "rewards-ranker/v1",
+							scoringSlotCapUsd: marketCapUsd,
+						},
+			config: baseConfig({ marketCapUsd, sizeShares }),
+			maxMarkets: args?.maxMarkets ?? 1,
+			risk: { nightLossStopUsd: 50, lossBudgetUsd: 100, maxOpenCostUsd: 200 },
+		});
+	}
+
+	function lastSlateLog(logger: ReturnType<typeof noopLogger>) {
+		const calls = logger.info.mock.calls as Array<
+			[Record<string, unknown>, string]
+		>;
+		return calls.at(-1)?.[0];
+	}
+
+	it("evicts filled market_cap_reached slots at viable cap, rotates to next city, and avoids re-admission at same cap", async () => {
+		const candidates = [
+			makeCandidate(COND_A, "city-a", 1),
+			makeCandidate(COND_B, "city-b", 2),
+		];
+		const reporters = new Map<
+			string,
+			(reason: string, diagnostics?: Readonly<Record<string, unknown>>) => void
+		>();
+		const stopped: string[] = [];
+		const logger = noopLogger();
+		const lane = startRewardsMakerLane({
+			billingAccountId: "acct-1",
+			assignmentId: "rewards-maker:test",
+			policy: makePolicy({ maxMarkets: 1 }),
+			guard: makeGuard(() => 100),
+			getCandidates: async () => ({
+				selectorVersion: "rewards-ranker/v1",
+				candidates,
+			}),
+			startSlot: async ({ candidate, reportSlotReason }) => {
+				if (reportSlotReason)
+					reporters.set(candidate.conditionId, reportSlotReason);
+				return {
+					updateCandidate: () => {},
+					stop: async () => {
+						stopped.push(candidate.conditionId);
+					},
+				};
+			},
+			logger,
+			pollMs: 600_000,
+			minRepollIntervalMs: 0,
+			now: () => NOW,
+		});
+
+		await vi.waitFor(() => expect(lane.hasInitialPollCompleted()).toBe(true));
+		expect(lane.activeConditionIds()).toEqual([COND_A]);
+
+		reporters.get(COND_A)?.("market_cap_reached", { heldCostUsd: 10 });
+		await vi.waitFor(() => expect(lane.activeConditionIds()).toEqual([COND_B]));
+		expect(stopped).toEqual([COND_A]);
+		expect(lastSlateLog(logger)).toMatchObject({
+			evicted_reasons: { market_cap_exhausted: 1 },
+			cap_exhausted_count: 1,
+		});
+
+		await lane.pollNow();
+		expect(lane.activeConditionIds()).toEqual([COND_B]);
+		await lane.stop();
+	});
+
+	it("ignores flat heldCostUsd=0, missing diagnostics, NaN, and tight effectiveCapUsd < minViableSlotUsd", async () => {
+		let remainingUsd = 100;
+		const reporters = new Map<
+			string,
+			(reason: string, diagnostics?: Readonly<Record<string, unknown>>) => void
+		>();
+		const stopSlot = vi.fn(async () => {});
+		let polls = 0;
+		const logger = noopLogger();
+		const lane = startRewardsMakerLane({
+			billingAccountId: "acct-1",
+			assignmentId: "rewards-maker:test",
+			policy: makePolicy({ maxMarkets: 1, marketCapUsd: 25, sizeShares: 20 }),
+			guard: makeGuard(() => remainingUsd),
+			getCandidates: async () => {
+				polls += 1;
+				return {
+					selectorVersion: "rewards-ranker/v1",
+					candidates: [
+						makeCandidate(COND_A, "city-a", 1),
+						makeCandidate(COND_B, "city-b", 2),
+					],
+				};
+			},
+			startSlot: async ({ candidate, reportSlotReason }) => {
+				if (reportSlotReason)
+					reporters.set(candidate.conditionId, reportSlotReason);
+				return { updateCandidate: () => {}, stop: stopSlot };
+			},
+			logger,
+			pollMs: 600_000,
+			minRepollIntervalMs: 0,
+			now: () => NOW,
+		});
+
+		await vi.waitFor(() => expect(lane.hasInitialPollCompleted()).toBe(true));
+		const pollsAfterBoot = polls;
+		reporters.get(COND_A)?.("market_cap_reached");
+		reporters.get(COND_A)?.("market_cap_reached", { heldCostUsd: 0 });
+		reporters.get(COND_A)?.("market_cap_reached", { heldCostUsd: Number.NaN });
+		await new Promise((r) => setTimeout(r, 20));
+		expect(polls).toBe(pollsAfterBoot);
+		expect(stopSlot).not.toHaveBeenCalled();
+		expect(lastSlateLog(logger)).toMatchObject({ cap_exhausted_count: 0 });
+		await lane.stop();
+
+		// Now test tight effectiveCapUsd ($15 < minViableSlotUsd $20) ignores even heldCostUsd > 0
+		remainingUsd = 15;
+		const tightReporters = new Map<
+			string,
+			(reason: string, diagnostics?: Readonly<Record<string, unknown>>) => void
+		>();
+		let tightPolls = 0;
+		const tightStop = vi.fn(async () => {});
+		const tightLane = startRewardsMakerLane({
+			billingAccountId: "acct-1",
+			assignmentId: "rewards-maker:test",
+			policy: makePolicy({ maxMarkets: 1, marketCapUsd: 25, sizeShares: 20 }),
+			guard: makeGuard(() => remainingUsd),
+			getCandidates: async () => {
+				tightPolls += 1;
+				return {
+					selectorVersion: "rewards-ranker/v1",
+					candidates: [
+						makeCandidate(COND_A, "city-a", 1),
+						makeCandidate(COND_B, "city-b", 2),
+					],
+				};
+			},
+			startSlot: async ({ candidate, reportSlotReason }) => {
+				if (reportSlotReason) {
+					tightReporters.set(candidate.conditionId, reportSlotReason);
+				}
+				return { updateCandidate: () => {}, stop: tightStop };
+			},
+			logger: noopLogger(),
+			pollMs: 600_000,
+			minRepollIntervalMs: 0,
+			now: () => NOW,
+		});
+		await vi.waitFor(() =>
+			expect(tightLane.hasInitialPollCompleted()).toBe(true),
+		);
+		const tightPollsAfterBoot = tightPolls;
+		tightReporters.get(COND_A)?.("market_cap_reached", { heldCostUsd: 12 });
+		await new Promise((r) => setTimeout(r, 20));
+		expect(tightPolls).toBe(tightPollsAfterBoot);
+		expect(tightStop).not.toHaveBeenCalled();
+		await tightLane.stop();
+	});
+
+	it("evicts exhausted frozen $22 slot on 2 -> 1 step-down ($44 -> $34, new cap $25) and auto-unlocks at $25 (Rev 2 B1)", async () => {
+		let remainingUsd = 44;
+		const candidates = [
+			makeCandidate(COND_A, "city-a", 1),
+			makeCandidate(COND_B, "city-b", 2),
+		];
+		const reporters = new Map<
+			string,
+			(reason: string, diagnostics?: Readonly<Record<string, unknown>>) => void
+		>();
+		const startedCaps: Array<{ id: string; cap: number }> = [];
+		const stopped: string[] = [];
+		const logger = noopLogger();
+		const lane = startRewardsMakerLane({
+			billingAccountId: "acct-1",
+			assignmentId: "rewards-maker:test",
+			policy: makePolicy({ maxMarkets: 2, marketCapUsd: 25, sizeShares: 20 }),
+			guard: makeGuard(() => remainingUsd),
+			getCandidates: async () => ({
+				selectorVersion: "rewards-ranker/v1",
+				candidates,
+			}),
+			startSlot: async ({
+				candidate,
+				effectiveMarketCapUsd,
+				reportSlotReason,
+			}) => {
+				startedCaps.push({
+					id: candidate.conditionId,
+					cap: effectiveMarketCapUsd,
+				});
+				if (reportSlotReason)
+					reporters.set(candidate.conditionId, reportSlotReason);
+				return {
+					updateCandidate: () => {},
+					stop: async () => {
+						stopped.push(candidate.conditionId);
+					},
+				};
+			},
+			logger,
+			pollMs: 600_000,
+			minRepollIntervalMs: 0,
+			now: () => NOW,
+		});
+
+		await vi.waitFor(() => expect(lane.hasInitialPollCompleted()).toBe(true));
+		expect(startedCaps).toEqual([
+			{ id: COND_A, cap: 22 },
+			{ id: COND_B, cap: 22 },
+		]);
+
+		// Slot A fills $10 -> remaining drops 44 -> 34 -> next poll steps 2 -> 1 (effectiveMarketCapUsd = 25 > frozen 22).
+		// Frozen entry.effectiveCapUsd = 22 MUST still trigger eviction of Slot A!
+		remainingUsd = 34;
+		reporters.get(COND_A)?.("market_cap_reached", { heldCostUsd: 10 });
+		await vi.waitFor(() => expect(stopped).toEqual([COND_A]));
+		expect(lane.activeConditionIds()).toEqual([COND_B]);
+		expect(lastSlateLog(logger)).toMatchObject({
+			target_slots: 1,
+			slot_cap_usd: 25,
+			evicted_reasons: { market_cap_exhausted: 1 },
+			cap_exhausted_count: 1,
+		});
+
+		// Once Slot B exits and new cap is $25 (> recorded $22), Slot A unlocks automatically at $25!
+		reporters.get(COND_B)?.("weather_floor_eliminated");
+		await vi.waitFor(() => expect(lane.activeConditionIds()).toEqual([COND_A]));
+		expect(startedCaps.at(-1)).toEqual({ id: COND_A, cap: 25 });
+		await lane.stop();
+	});
+
+	it("skips unaffordable minSizeShares candidates at admission (NB-1)", async () => {
+		const logger = noopLogger();
+		const lane = startRewardsMakerLane({
+			billingAccountId: "acct-1",
+			assignmentId: "rewards-maker:test",
+			policy: makePolicy({ maxMarkets: 2, marketCapUsd: 25, sizeShares: 20 }),
+			guard: makeGuard(() => 100),
+			getCandidates: async () => ({
+				selectorVersion: "rewards-ranker/v1",
+				candidates: [
+					makeCandidate(COND_A, "expensive-a", 1, 30),
+					makeCandidate(COND_B, "affordable-b", 2, 25),
+					makeCandidate(COND_C, "affordable-c", 3, 20),
+				],
+			}),
+			startSlot: async () => ({
+				updateCandidate: () => {},
+				stop: async () => {},
+			}),
+			logger,
+			pollMs: 600_000,
+			now: () => NOW,
+		});
+		await vi.waitFor(() => expect(lane.hasInitialPollCompleted()).toBe(true));
+		expect(lane.activeConditionIds()).toEqual([COND_B, COND_C]);
+		await lane.stop();
+	});
+
+	it("forwards decision.diagnostics in runtime decide() only (not frameCancels) and keeps condition mode untouched", async () => {
+		const observed: Array<{
+			reason: string;
+			diagnostics?: Readonly<Record<string, unknown>>;
+		}> = [];
+		const rt = createRewardsMakerRuntime({
+			assignment: {
+				assignmentId: "rewards-maker:test",
+				billingAccountId: "acct-1",
+				createdByUserId: "usr-1",
+				conditionId: COND_A,
+				yesTokenId: "yes-tok",
+				noTokenId: "no-tok",
+				config: baseConfig({ marketCapUsd: 25, sizeShares: 20 }),
+			},
+			targetId: `rewards-maker:${COND_A}`,
+			implementationRevision: REVISION,
+			facts: {
+				current: () => ({
+					conditionId: COND_A,
+					yesTokenId: "yes-tok",
+					noTokenId: "no-tok",
+					tickSize: 0.01,
+					acceptingOrders: true,
+					minOrderUsdc: 1,
+					rewardsMaxSpreadCents: 4.5,
+					rewardsMinSizeShares: 20,
+					weatherFloor: null,
+					yesBook: { bestBid: 0.48, bestAsk: 0.52 },
+					noBook: { bestBid: 0.48, bestAsk: 0.52 },
+					endDateMs: NOW + 12 * 3_600_000,
+					bookObservedAtMs: NOW - 1_000,
+					metadataObservedAtMs: NOW - 1_000,
+					weatherObservedAtMs: null,
+				}),
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => [
+				{
+					target_id: `rewards-maker:${COND_A}`,
+					token_id: "yes-tok",
+					executed_shares: 25,
+					executed_usdc: 20,
+				},
+			],
+			onDecisionReason: (reason, diagnostics) => {
+				observed.push({ reason, diagnostics });
+				throw new Error("observer_boom");
+			},
+			now: () => NOW,
+		});
+		await rt.refreshAccount();
+
+		const fc = rt.frameCancels({
+			nowMs: NOW,
+			ownOrders: [
+				{
+					orderId: "ord-1",
+					tokenId: "yes-tok",
+					outcome: "YES",
+					limitPrice: 0.48,
+					shares: 20,
+					placedAtMs: NOW - 5_000,
+				},
+			],
+		});
+		expect(fc?.reason).toBe("market_cap_reached");
+		expect(observed).toEqual([]);
+
+		const d = await rt.decide({
+			correlationId: "corr-1",
+			nowMs: NOW,
+			ownOrders: [],
+			ownFills: [],
+		});
+		expect(d.reason).toBe("market_cap_reached");
+		expect(observed).toHaveLength(1);
+		expect(observed[0]?.reason).toBe("market_cap_reached");
+		expect(observed[0]?.diagnostics).toMatchObject({ heldCostUsd: 20 });
+
+		// condition mode must never receive reportSlotReason or evict on market_cap_reached
+		let sawReporter = false;
+		const condLane = startRewardsMakerLane({
+			billingAccountId: "acct-1",
+			assignmentId: "rewards-maker:test",
+			policy: makePolicy({
+				kind: "condition",
+				marketCapUsd: 25,
+				sizeShares: 20,
+			}),
+			guard: makeGuard(() => 100),
+			getCandidates: async () => ({
+				selectorVersion: "rewards-ranker/v1",
+				candidates: [makeCandidate(COND_A, "city-a", 1)],
+			}),
+			startSlot: async ({ reportSlotReason }) => {
+				sawReporter = reportSlotReason !== undefined;
+				return { updateCandidate: () => {}, stop: async () => {} };
+			},
+			logger: noopLogger(),
+			pollMs: 600_000,
+			now: () => NOW,
+		});
+		await vi.waitFor(() =>
+			expect(condLane.hasInitialPollCompleted()).toBe(true),
+		);
+		expect(sawReporter).toBe(false);
+		await condLane.stop();
+	});
+
+	it("bounds capExhaustedCapUsd to MAX_ELIMINATED_CONDITIONS (1000) via FIFO eviction", async () => {
+		const total = 1005;
+		const ids = Array.from(
+			{ length: total },
+			(_, i) => `0x${i.toString(16).padStart(64, "0")}`,
+		);
+		const candidates = ids.map((id, i) => ({
+			...makeCandidate(id, `city-${i}`, i + 1),
+			metrics: {
+				...makeCandidate(id, `city-${i}`, i + 1).metrics,
+				netExpectedDailyUsd: 5,
+			},
+		}));
+		let idx = 0;
+		const reporters = new Map<
+			string,
+			(reason: string, diagnostics?: Readonly<Record<string, unknown>>) => void
+		>();
+		const logger = noopLogger();
+		const lane = startRewardsMakerLane({
+			billingAccountId: "acct-1",
+			assignmentId: "rewards-maker:test",
+			policy: makePolicy({ maxMarkets: 1, marketCapUsd: 25, sizeShares: 20 }),
+			guard: makeGuard(() => 100),
+			getCandidates: async () => {
+				const cand = candidates[idx];
+				return {
+					selectorVersion: "rewards-ranker/v1",
+					candidates: cand ? [cand] : [],
+				};
+			},
+			startSlot: async ({ candidate, reportSlotReason }) => {
+				if (reportSlotReason) {
+					reporters.set(candidate.conditionId, reportSlotReason);
+				}
+				return { updateCandidate: () => {}, stop: async () => {} };
+			},
+			logger,
+			pollMs: 600_000,
+			minRepollIntervalMs: 600_000,
+			now: () => NOW,
+		});
+		await vi.waitFor(() => expect(lane.hasInitialPollCompleted()).toBe(true));
+		for (let i = 0; i < total - 1; i += 1) {
+			const id = ids[i];
+			if (!id) break;
+			idx = i + 1;
+			reporters.get(id)?.("market_cap_reached", { heldCostUsd: 10 });
+			await lane.pollNow();
+		}
+		expect(lane.activeConditionIds()).toEqual([ids[total - 1]]);
+		expect(lastSlateLog(logger)?.cap_exhausted_count).toBe(1_000);
 		await lane.stop();
 	});
 });
