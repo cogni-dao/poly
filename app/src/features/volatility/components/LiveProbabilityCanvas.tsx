@@ -80,6 +80,7 @@ export interface LiveProbabilityCanvasProps {
 	readonly liveMid: number;
 	readonly timeframe: "ALL" | "GAME" | "LIVE";
 	readonly algoOverlay?: LiveProbabilityAlgoOverlay | null | undefined;
+	readonly showTradePrints?: boolean | undefined;
 }
 
 function getPadRight(width: number, hasAlgoLines: boolean): number {
@@ -177,6 +178,7 @@ export function LiveProbabilityCanvas({
 	liveMid,
 	timeframe,
 	algoOverlay = null,
+	showTradePrints = false,
 }: LiveProbabilityCanvasProps): ReactElement {
 	const containerRef = useRef<HTMLDivElement | null>(null);
 	const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -186,6 +188,7 @@ export function LiveProbabilityCanvas({
 	});
 	const pointsRef = useRef<readonly CanvasProbabilityPoint[]>(points);
 	const printsRef = useRef<readonly LiveTradePrint[]>(tradePrints);
+	const showTradePrintsRef = useRef<boolean>(showTradePrints);
 	const outcomesRef = useRef<readonly [string, string]>(outcomes);
 	const overlayRef = useRef<LiveProbabilityAlgoOverlay | null>(algoOverlay);
 	const targetMidRef = useRef<number>(liveMid);
@@ -202,6 +205,7 @@ export function LiveProbabilityCanvas({
 
 	pointsRef.current = points;
 	printsRef.current = tradePrints;
+	showTradePrintsRef.current = showTradePrints;
 	outcomesRef.current = outcomes;
 	overlayRef.current = algoOverlay;
 	targetMidRef.current = Math.min(1, Math.max(0, liveMid));
@@ -323,8 +327,10 @@ export function LiveProbabilityCanvas({
 					[];
 				for (const zone of overlay.zones) {
 					if (zone.scope === "future" && !hasFutureRegion) continue;
-					const yTop = yForProb(Math.max(zone.minProbA, zone.maxProbA));
-					const yBot = yForProb(Math.min(zone.minProbA, zone.maxProbA));
+					const clampedMin = Math.min(1, Math.max(0, zone.minProbA));
+					const clampedMax = Math.min(1, Math.max(0, zone.maxProbA));
+					const yTop = yForProb(Math.max(clampedMin, clampedMax));
+					const yBot = yForProb(Math.min(clampedMin, clampedMax));
 					const zH = Math.max(2, yBot - yTop);
 					const zX = zone.scope === "future" ? nowX : padLeft;
 					const zW = zone.scope === "future" ? futureW : plotW;
@@ -489,11 +495,7 @@ export function LiveProbabilityCanvas({
 				ctx.font =
 					"600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 				ctx.textBaseline = "top";
-				ctx.fillText(
-					"STANDING / TARGET",
-					nowX + futureW / 2,
-					height - padBottom + 8,
-				);
+				ctx.fillText("TARGET", nowX + futureW / 2, height - padBottom + 8);
 			}
 
 			// Draw curves only when >= 2 distinct points exist (or flat live baseline).
@@ -740,6 +742,7 @@ export function LiveProbabilityCanvas({
 
 			// Inline right-edge outcome % labels only when algo pills are absent.
 			if (!compact && !hasAlgoLines) {
+				const labelAnchorX = (hasFutureRegion ? rightEdgeX : endX) + 9;
 				const pctA = Math.round(headMid * 100);
 				const pctB = 100 - pctA;
 				const [nameA, nameB] = outcomesRef.current;
@@ -759,25 +762,25 @@ export function LiveProbabilityCanvas({
 				ctx.font =
 					"600 10px ui-sans-serif, system-ui, -apple-system, sans-serif";
 				ctx.fillStyle = "#93c5fd";
-				ctx.fillText(shortOutcomeLabel(nameA, 9), endX + 9, labelYA - 7);
+				ctx.fillText(shortOutcomeLabel(nameA, 9), labelAnchorX, labelYA - 7);
 				ctx.font =
 					"700 14px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 				ctx.fillStyle = "#bfdbfe";
-				ctx.fillText(`${pctA}%`, endX + 9, labelYA + 7);
+				ctx.fillText(`${pctA}%`, labelAnchorX, labelYA + 7);
 
 				ctx.font =
 					"500 10px ui-sans-serif, system-ui, -apple-system, sans-serif";
 				ctx.fillStyle = "#94a3b8";
-				ctx.fillText(shortOutcomeLabel(nameB, 9), endX + 9, labelYB - 7);
+				ctx.fillText(shortOutcomeLabel(nameB, 9), labelAnchorX, labelYB - 7);
 				ctx.font =
 					"600 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 				ctx.fillStyle = "#cbd5e1";
-				ctx.fillText(`${pctB}%`, endX + 9, labelYB + 7);
+				ctx.fillText(`${pctB}%`, labelAnchorX, labelYB + 7);
 			}
 
-			// Floating `+$` trade-print bubbles rising and fading along the left edge (de-overlapped).
+			// Floating `+$` trade-print bubbles rising and fading along the left edge (off by default).
 			const prints = printsRef.current;
-			if (prints.length > 0 && !prefersReduced) {
+			if (showTradePrintsRef.current && prints.length > 0 && !prefersReduced) {
 				ctx.textAlign = "left";
 				ctx.textBaseline = "middle";
 				const visible = prints

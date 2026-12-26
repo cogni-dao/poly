@@ -28,11 +28,25 @@ import {
 } from "./_api/fetchAccountAlgorithms";
 import { DashboardView } from "./view";
 
-export default async function DashboardPage() {
+export default async function DashboardPage({
+	searchParams,
+}: {
+	searchParams?: Promise<{ conditionId?: string | string[] }>;
+} = {}) {
 	const user = await getServerSessionUser();
 	if (!user) {
 		redirect("/");
 	}
+
+	const params = searchParams ? await searchParams : {};
+	const rawConditionId = Array.isArray(params.conditionId)
+		? params.conditionId[0]
+		: params.conditionId;
+	const initialConditionId =
+		typeof rawConditionId === "string" &&
+		/^0x[0-9a-fA-F]{64}$/.test(rawConditionId)
+			? rawConditionId.toLowerCase()
+			: null;
 
 	const queryClient = new QueryClient();
 	try {
@@ -54,6 +68,7 @@ export default async function DashboardPage() {
 			<DashboardView
 				principalId={user.id}
 				buildId={serverEnv().APP_BUILD_SHA ?? "unknown"}
+				initialConditionId={initialConditionId}
 			/>
 		</HydrationBoundary>
 	);

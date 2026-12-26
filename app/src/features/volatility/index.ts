@@ -45,3 +45,4 @@ export {
 	type VolatilityScannerService,
 	type VolatilitySnapshotOutcome,
 } from "./server/volatility-scanner-service";
+export { mergeSeriesPoints } from "./utils/mergeSeriesPoints";

@@ -75,7 +75,7 @@ describe("poly.account.active-market-trace.v1 contract and surface guards", () =
 		).toBe(false);
 	});
 
-	it("wires the route with resolveAppDb and keeps /dashboard/active strictly client-safe and DB-backed", () => {
+	it("wires the route with resolveAppDb and embeds the client-safe lens inside /dashboard", () => {
 		const routeSrc = readFileSync(
 			path.join(
 				APP_ROOT,
@@ -91,7 +91,7 @@ describe("poly.account.active-market-trace.v1 contract and surface guards", () =
 		const chartSrc = readFileSync(
 			path.join(
 				APP_ROOT,
-				"src/app/(app)/dashboard/active/_components/ActiveMarketTraceChart.tsx",
+				"src/app/(app)/dashboard/_components/ActiveMarketTraceChart.tsx",
 			),
 			"utf8",
 		);
@@ -101,10 +101,10 @@ describe("poly.account.active-market-trace.v1 contract and surface guards", () =
 		expect(chartSrc).not.toMatch(/from\s+["']@\/features\/algorithms["']/);
 
 		for (const rel of [
+			"src/app/(app)/dashboard/_api/fetchActiveMarketTrace.ts",
+			"src/app/(app)/dashboard/_components/ActiveMarketTraceChart.tsx",
+			"src/app/(app)/dashboard/_components/MarketTraceLens.tsx",
 			"src/app/(app)/dashboard/active/page.tsx",
-			"src/app/(app)/dashboard/active/_api/fetchActiveMarketTrace.ts",
-			"src/app/(app)/dashboard/active/_components/ActiveMarketTraceChart.tsx",
-			"src/app/(app)/dashboard/active/_components/ActiveMarketsRadarView.tsx",
 		]) {
 			const full = path.join(APP_ROOT, rel);
 			expect(existsSync(full), rel).toBe(true);
@@ -113,5 +113,19 @@ describe("poly.account.active-market-trace.v1 contract and surface guards", () =
 			expect(src, rel).not.toMatch(/clob\.polymarket\.com/i);
 			expect(src, rel).not.toMatch(/new WebSocket/i);
 		}
+
+		const redirectSrc = readFileSync(
+			path.join(APP_ROOT, "src/app/(app)/dashboard/active/page.tsx"),
+			"utf8",
+		);
+		expect(redirectSrc).toContain('redirect("/dashboard#markets")');
+
+		const viewSrc = readFileSync(
+			path.join(APP_ROOT, "src/app/(app)/dashboard/view.tsx"),
+			"utf8",
+		);
+		expect(viewSrc).not.toContain("/dashboard/active");
+		expect(viewSrc).not.toContain("AccountMarketsSpotlight");
+		expect(viewSrc).toContain("<MarketTraceLens");
 	});
 });

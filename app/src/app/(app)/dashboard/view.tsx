@@ -55,10 +55,10 @@ import { WorkItemDetail } from "../work/_components/WorkItemDetail";
 import { StatusPill, TypeIcon } from "../work/_components/work-item-icons";
 import { postPolymarketRefresh } from "./_api/fetchPolymarketRefresh";
 import { fetchRuns } from "./_api/fetchRuns";
-import { AccountMarketsSpotlight } from "./_components/AccountMarketsSpotlight";
 import { AlgorithmControlsPanel } from "./_components/AlgorithmControlsPanel";
 import { ExecutionActivityCard } from "./_components/ExecutionActivityCard";
 import { MakerActivityCard } from "./_components/MakerActivityCard";
+import { MarketTraceLens } from "./_components/MarketTraceLens";
 import { OperatorWalletChartsRow } from "./_components/OperatorWalletChartsRow";
 import { TradingWalletCard } from "./_components/TradingWalletCard";
 import { DashboardCacheBoundary } from "./_hooks/DashboardCacheBoundary";
@@ -193,10 +193,12 @@ async function fetchOpenWorkPage(
 export function DashboardView({
   principalId,
   buildId,
+  initialConditionId = null,
 }: {
   principalId: string;
   /** Deployed build; a saved dashboard copy from another build is discarded. */
   buildId: string;
+  initialConditionId?: string | null;
 }): ReactElement {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<Tab>("user");
@@ -204,8 +206,16 @@ export function DashboardView({
     null
   );
   const [selectedConditionId, setSelectedConditionId] = useState<string | null>(
-    null
+    initialConditionId
   );
+
+  function handleSelectConditionId(conditionId: string) {
+    setSelectedConditionId(conditionId);
+    const el = document.getElementById("markets");
+    if (el && el.getBoundingClientRect().top < 0) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
 
   const { data: runsData, isLoading: runsLoading } = useQuery({
     queryKey: ["dashboard-runs", tab],
@@ -267,9 +277,6 @@ export function DashboardView({
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <Button asChild variant="outline" size="sm">
-            <Link href="/dashboard/active">Active Radar</Link>
-          </Button>
           <Button
             type="button"
             variant="ghost"
@@ -300,16 +307,18 @@ export function DashboardView({
       >
         <WalletDashboardProvider>
           <TradingWalletCard />
-          <AccountMarketsSpotlight
-            principalId={principalId}
-            selectedConditionId={selectedConditionId}
-            onSelectConditionId={setSelectedConditionId}
-            variant="dashboard"
-          />
           <ExecutionActivityCard
             principalId={principalId}
             selectedConditionId={selectedConditionId}
-            onSelectConditionId={(cid) => setSelectedConditionId(cid)}
+            onSelectConditionId={handleSelectConditionId}
+            renderSelectedMarket={({ conditionId, row, mode }) => (
+              <MarketTraceLens
+                principalId={principalId}
+                conditionId={conditionId}
+                row={row}
+                mode={mode}
+              />
+            )}
           />
           <OperatorWalletChartsRow />
         </WalletDashboardProvider>

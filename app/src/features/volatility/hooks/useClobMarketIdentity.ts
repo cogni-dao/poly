@@ -49,6 +49,20 @@ function normalizeConditionId(raw: string | null | undefined): string | null {
 	return HEX_CONDITION_RE.test(clean) ? clean : null;
 }
 
+function parseFiniteProb(raw: unknown): number | null {
+	let value: number;
+	if (typeof raw === "number") {
+		value = raw;
+	} else if (typeof raw === "string") {
+		const trimmed = raw.trim();
+		if (trimmed.length === 0) return null;
+		value = Number(trimmed);
+	} else {
+		return null;
+	}
+	return Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
+}
+
 function parseClobMarketIdentity(
 	conditionId: string,
 	raw: unknown,
@@ -84,11 +98,7 @@ function parseClobMarketIdentity(
 		typeof second?.outcome === "string" && second.outcome.trim().length > 0
 			? second.outcome.trim()
 			: null;
-	const rawPriceA = Number(first?.price);
-	const initialMid =
-		Number.isFinite(rawPriceA) && rawPriceA >= 0 && rawPriceA <= 1
-			? rawPriceA
-			: null;
+	const initialMid = parseFiniteProb(first?.price);
 	return {
 		conditionId,
 		question,

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Module: `@app/(app)/dashboard/active/_api/fetchActiveMarketTrace`
+ * Module: `@app/(app)/dashboard/_api/fetchActiveMarketTrace`
  * Purpose: Client fetch helper and React Query options for the owner-session
  *   active-market trace endpoint (`/api/v1/poly/account/active-market-trace`).
  * Scope: Browser HTTP read only. Zero Polymarket calls.

@@ -43,9 +43,9 @@ import {
   type WalletExecutionMarketGroup,
 } from "@cogni/poly-node-contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import Link from "next/link";
 import {
   type ReactElement,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -57,6 +57,7 @@ import {
 } from "@/app/(app)/_components/markets-table";
 import {
   enrichClosedMarketGroups,
+  type MarketsTableRowGroup,
   mergeMarketsWithSlate,
   type OurMarketsStageFilter,
   ourMarketsTabCounts,
@@ -100,14 +101,47 @@ const CLOSED_POSITION_UNAVAILABLE_CODES = new Set([
   "history_unavailable",
 ]);
 
+function isValidConditionId(value: string | null | undefined): value is string {
+  return typeof value === "string" && /^0x[0-9a-fA-F]{64}$/.test(value);
+}
+
+function firstValidConditionId(row: MarketsTableRowGroup): string | null {
+  const candidate =
+    row.marketLines?.[0]?.conditionId ??
+    row.slate?.conditionId ??
+    row.lines[0]?.conditionId ??
+    null;
+  return isValidConditionId(candidate) ? candidate.toLowerCase() : null;
+}
+
+function rowHasConditionId(
+  row: MarketsTableRowGroup,
+  conditionId: string
+): boolean {
+  const lc = conditionId.toLowerCase();
+  if (row.marketLines?.some((l) => l.conditionId.toLowerCase() === lc)) {
+    return true;
+  }
+  if (row.lines.some((l) => l.conditionId.toLowerCase() === lc)) {
+    return true;
+  }
+  return row.slate?.conditionId.toLowerCase() === lc;
+}
+
 export function ExecutionActivityCard({
   principalId,
   selectedConditionId,
   onSelectConditionId,
+  renderSelectedMarket,
 }: {
   principalId?: string;
   selectedConditionId?: string | null;
   onSelectConditionId?: (conditionId: string) => void;
+  renderSelectedMarket?: (args: {
+    conditionId: string;
+    row: MarketsTableRowGroup | null;
+    mode: "live" | "paper" | undefined;
+  }) => ReactNode;
 } = {}): ReactElement {
   const queryClient = useQueryClient();
   const [view, setView] = useState<ExecutionView>("markets");
@@ -221,6 +255,12 @@ export function ExecutionActivityCard({
     return map;
   }, [executionData?.maker_condition_stats]);
   const isPaperAccount = dashboard.data?.overview?.account_kind === "paper";
+  const accountMode: "live" | "paper" | undefined =
+    dashboard.data?.overview?.account_kind === "paper"
+      ? "paper"
+      : dashboard.data?.overview?.account_kind === "privy_live"
+        ? "live"
+        : undefined;
   const actionsAllowed =
     dashboard.data?.facts?.positions?.actionsAllowed === true;
   useEffect(() => {
@@ -303,12 +343,11 @@ export function ExecutionActivityCard({
               Our Markets &amp; Positions
             </CardTitle>
             <SnapshotAgeLabel />
-            <Link
-              href="/dashboard/active"
-              className="font-mono text-sky-500 text-xs hover:underline"
-            >
-              Active radar &rarr;
-            </Link>
+            {makerSlate?.selectorVersion ? (
+              <span className="font-mono text-[11px] text-muted-foreground/70">
+                {makerSlate.selectorVersion}
+              </span>
+            ) : null}
           </div>
 
           <ToggleGroup
@@ -375,6 +414,8 @@ export function ExecutionActivityCard({
             onIntervalChange={dashboard.setInterval}
             selectedConditionId={selectedConditionId}
             onSelectConditionId={onSelectConditionId}
+            accountMode={accountMode}
+            renderSelectedMarket={renderSelectedMarket}
           />
         )}
       </CardContent>
@@ -394,6 +435,8 @@ function MarketGroupsPanel({
   onIntervalChange,
   selectedConditionId,
   onSelectConditionId,
+  accountMode,
+  renderSelectedMarket,
 }: {
   groups: readonly WalletExecutionMarketGroup[];
   slate: PolyAlgorithmSlate | null;
@@ -408,6 +451,14 @@ function MarketGroupsPanel({
   onIntervalChange: (interval: PolyWalletOverviewInterval) => void;
   selectedConditionId?: string | null | undefined;
   onSelectConditionId?: ((conditionId: string) => void) | undefined;
+  accountMode?: "live" | "paper" | undefined;
+  renderSelectedMarket?:
+    | ((args: {
+        conditionId: string;
+        row: MarketsTableRowGroup | null;
+        mode: "live" | "paper" | undefined;
+      }) => ReactNode)
+    | undefined;
 }): ReactElement {
   const [statusFilter, setStatusFilter] = useState<OurMarketsStageFilter>("all");
   const [showBench, setShowBench] = useState(false);
@@ -472,6 +523,29 @@ function MarketGroupsPanel({
         : statusFilter === "upcoming"
         ? displayedUpcomingRows
         : allRows;
+  const activeTabRows = statusFilter === "closed" ? closedRows : displayedRows;
+  const resolvedConditionId = useMemo(() => {
+    if (isValidConditionId(selectedConditionId)) {
+      return selectedConditionId.toLowerCase();
+    }
+    for (const pool of [activeTabRows, allRows, closedRows]) {
+      for (const row of pool) {
+        const cid = firstValidConditionId(row);
+        if (cid) return cid;
+      }
+    }
+    return null;
+  }, [selectedConditionId, activeTabRows, allRows, closedRows]);
+  const resolvedRow = useMemo(() => {
+    if (!resolvedConditionId) return null;
+    for (const pool of [activeTabRows, allRows, closedRows]) {
+      const matched = pool.find((r) =>
+        rowHasConditionId(r, resolvedConditionId)
+      );
+      if (matched) return matched;
+    }
+    return null;
+  }, [resolvedConditionId, activeTabRows, allRows, closedRows]);
 
   return (
     <div className="space-y-3 px-5 pb-4">
@@ -557,6 +631,13 @@ function MarketGroupsPanel({
             ) : null}
           </div>
         </div>
+        {renderSelectedMarket && resolvedConditionId
+          ? renderSelectedMarket({
+              conditionId: resolvedConditionId,
+              row: resolvedRow,
+              mode: accountMode,
+            })
+          : null}
         {statusFilter === "closed" ? (
           <>
             <TimeWindowHeader
@@ -577,6 +658,8 @@ function MarketGroupsPanel({
                 isLoading={isLoading}
                 showCopyColumns={false}
                 showSlateColumns
+                selectedConditionId={resolvedConditionId}
+                onSelectConditionId={onSelectConditionId}
                 emptyMessage="No closed markets in this window."
               />
             )}
@@ -602,7 +685,7 @@ function MarketGroupsPanel({
               isLoading={isLoading}
               showCopyColumns={false}
               showSlateColumns
-              selectedConditionId={selectedConditionId}
+              selectedConditionId={resolvedConditionId}
               onSelectConditionId={onSelectConditionId}
               emptyMessage={
                 statusFilter === "upcoming"

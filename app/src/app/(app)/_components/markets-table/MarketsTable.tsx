@@ -67,6 +67,17 @@ export type MarketsTableProps = {
 
 const NARROW_QUERY = "(max-width: 639px)";
 
+function primaryConditionIdForRow(group: MarketsTableRowGroup): string | null {
+  const candidate =
+    group.marketLines?.[0]?.conditionId ??
+    group.slate?.conditionId ??
+    group.lines[0]?.conditionId ??
+    null;
+  return typeof candidate === "string" && /^0x[0-9a-fA-F]{64}$/.test(candidate)
+    ? candidate.toLowerCase()
+    : null;
+}
+
 /** True below 640 px. The table mounts client-side, so this is safe at render. */
 function isNarrowViewport(): boolean {
   return (
@@ -264,11 +275,19 @@ export function MarketsTable({
 
   return (
     <div className="flex flex-col gap-2">
-      <DataGrid
+      <DataGrid<MarketsTableRowGroup>
         table={table}
         recordCount={data.length}
         isLoading={isLoading}
         loadingMode="skeleton"
+        {...(onSelectConditionId
+          ? {
+              onRowClick: (group: MarketsTableRowGroup) => {
+                const cid = primaryConditionIdForRow(group);
+                if (cid) onSelectConditionId(cid);
+              },
+            }
+          : {})}
         tableLayout={{
           headerSticky: true,
           headerBackground: true,

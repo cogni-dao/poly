@@ -31,7 +31,7 @@ import type {
 	WalletExecutionMarketParticipantRow,
 } from "@cogni/poly-node-contracts";
 import { type ColumnDef, createColumnHelper } from "@tanstack/react-table";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronRight } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 
 import { Skeleton } from "@/components";
@@ -406,10 +406,41 @@ export function makeColumns(options?: {
 						`${slate.spreadCents !== null ? `${slate.spreadCents.toFixed(1)}¢` : "—"} · ${formatLiquidityCompact(slate.liquidityUsd)}`,
 					);
 				}
+				const selectable = Boolean(validRowCid && meta?.onSelectConditionId);
 				return (
 					<div className="flex flex-col gap-0.5">
 						<div className="flex flex-wrap items-center gap-1.5">
-							{href ? (
+							{selectable ? (
+								<>
+									{isFocused ? (
+										<span
+											className="size-1.5 shrink-0 rounded-full bg-sky-400"
+											aria-hidden="true"
+										/>
+									) : null}
+									<span
+										className={cn(
+											"font-medium text-sm",
+											isFocused && "text-sky-400",
+										)}
+									>
+										{label}
+									</span>
+									{href ? (
+										<a
+											href={href}
+											target="_blank"
+											rel="noreferrer"
+											onClick={(e) => e.stopPropagation()}
+											aria-label="Open on Polymarket"
+											title="Open on Polymarket"
+											className="text-muted-foreground/60 transition-colors hover:text-foreground"
+										>
+											<ArrowUpRight className="size-3.5" aria-hidden="true" />
+										</a>
+									) : null}
+								</>
+							) : href ? (
 								<a
 									href={href}
 									target="_blank"
@@ -430,24 +461,6 @@ export function makeColumns(options?: {
 								>
 									{slate.isTargetedTopK ? "Top K" : "Bench"}
 								</Badge>
-							) : null}
-							{validRowCid && meta?.onSelectConditionId ? (
-								<button
-									type="button"
-									onClick={(e) => {
-										e.stopPropagation();
-										meta.onSelectConditionId?.(validRowCid);
-										window.scrollTo({ top: 0, behavior: "smooth" });
-									}}
-									className={cn(
-										"rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors",
-										isFocused
-											? "border-sky-400/60 bg-sky-500/20 text-sky-300"
-											: "border-border bg-secondary/50 text-muted-foreground hover:border-sky-500/40 hover:text-foreground",
-									)}
-								>
-									{isFocused ? "Focused" : "Focus"}
-								</button>
 							) : null}
 						</div>
 						{metaParts.length > 0 ? (
