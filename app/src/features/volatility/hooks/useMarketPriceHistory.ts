@@ -97,7 +97,10 @@ async function fetchMarketPriceHistory(
 			return sliced.length >= 2 ? sliced : sixHours;
 		}
 		return await fetchIntervalPoints(tokenId, "1h", signal);
-	} catch {
+	} catch (err) {
+		if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+			throw err;
+		}
 		return [];
 	}
 }

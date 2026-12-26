@@ -306,6 +306,12 @@ describe("volatility-scanner-service", () => {
 		if (totalFail.ok) return;
 		expect(totalFail.error).toBe("upstream_unavailable");
 		expect(totalFail.warnings).toHaveLength(2);
+
+		// Dual failure is never cached: a subsequent call retries upstream.
+		const totalFailRetry = await svc.getSnapshot();
+		expect(totalFailRetry.ok).toBe(false);
+		expect(deps.readSportsUniverse).toHaveBeenCalledTimes(2);
+		expect(deps.readCryptoUniverse).toHaveBeenCalledTimes(2);
 	});
 
 	it("returns degraded status with explicit warnings on partial failure or truncation", async () => {

@@ -76,6 +76,7 @@ interface TokenMeta {
 }
 
 function parseFinitePrice(raw: unknown): number | null {
+	if (typeof raw === "string" && raw.trim() === "") return null;
 	const num =
 		typeof raw === "number"
 			? raw
@@ -87,6 +88,7 @@ function parseFinitePrice(raw: unknown): number | null {
 }
 
 function parseFiniteNumber(raw: unknown): number | null {
+	if (typeof raw === "string" && raw.trim() === "") return null;
 	const num =
 		typeof raw === "number"
 			? raw
@@ -504,6 +506,11 @@ export function usePolymarketLiveFeed(
 						ws.send(JSON.stringify({ type: "market", assets_ids: initAssets }));
 						subscribedAssetsRef.current = new Set(initAssets);
 					} catch {
+						try {
+							ws.close();
+						} catch {
+							// Ignore close failure on broken socket.
+						}
 						scheduleReconnect();
 						return;
 					}

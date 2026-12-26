@@ -607,6 +607,7 @@ export function estimateRemainingMinutesFromClock(
 		);
 	}
 	if (periodIdx < 1 || periodIdx > spec.totalPeriods) return null;
+	if (gameClockLeftInPeriod > spec.periodLenMin + 0.01) return null;
 	const remainingPeriods = spec.totalPeriods - periodIdx;
 	const wallMinutes =
 		(remainingPeriods * spec.periodLenMin + gameClockLeftInPeriod) *

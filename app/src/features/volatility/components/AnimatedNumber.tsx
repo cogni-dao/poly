@@ -46,13 +46,13 @@ export function AnimatedNumber({
 	return (
 		<span
 			className={cn(
-				"tabular-nums transition-colors duration-300",
+				className,
+				"tabular-nums transition-colors duration-300 motion-reduce:transition-none",
 				direction === "up"
 					? "text-emerald-300"
 					: direction === "down"
 						? "text-rose-300"
 						: undefined,
-				className,
 			)}
 		>
 			{format(value)}

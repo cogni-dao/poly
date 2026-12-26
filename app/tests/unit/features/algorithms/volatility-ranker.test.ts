@@ -496,6 +496,7 @@ describe("volatility-ranker/v2", () => {
 		expect(estimateRemainingMinutesFromClock("nba", "HT", "00:00")).toBeNull();
 		expect(estimateRemainingMinutesFromClock("nba", "Q4", "invalid")).toBeNull();
 		expect(estimateRemainingMinutesFromClock("nba", "Q4", "12:99")).toBeNull();
+		expect(estimateRemainingMinutesFromClock("nba", "Q4", "48:00")).toBeNull();
 		expect(estimateRemainingMinutesFromClock("dota2", "Q4", "05:00")).toBeNull();
 		// Soccer count-up minutes
 		expect(estimateRemainingMinutesFromClock("soccer", "2H", "82'")).toBe(8);

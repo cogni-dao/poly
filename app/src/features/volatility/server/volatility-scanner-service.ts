@@ -284,6 +284,7 @@ function extractAdmissionThresholds(
 		minMid > 1 ||
 		!isNonNegativeFinite(maxMid) ||
 		maxMid > 1 ||
+		minMid > maxMid ||
 		!isNonNegativeFinite(climaxHoldMs) ||
 		(dedupeMode !== "event" && dedupeMode !== "event_and_type")
 	) {
