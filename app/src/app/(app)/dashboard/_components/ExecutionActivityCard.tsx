@@ -43,6 +43,7 @@ import {
   type WalletExecutionMarketGroup,
 } from "@cogni/poly-node-contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import Link from "next/link";
 import {
   type ReactElement,
   useCallback,
@@ -298,6 +299,12 @@ export function ExecutionActivityCard({
               Our Markets &amp; Positions
             </CardTitle>
             <SnapshotAgeLabel />
+            <Link
+              href="/dashboard/active"
+              className="font-mono text-sky-500 text-xs hover:underline"
+            >
+              Active radar &rarr;
+            </Link>
           </div>
 
           <ToggleGroup

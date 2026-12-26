@@ -17,7 +17,9 @@ import {
 	type RegisteredAlgorithmDefinition,
 	schemaParser,
 } from "../contract";
+import type { AlgorithmMarketTraceInput } from "../market-trace-types";
 import { MARKET_MAKER_CONTROL } from "./control";
+import { projectMarketMakerTrace } from "./market-trace";
 import {
 	joinMarketMakerInput,
 	MARKET_MAKER_INPUT_CONTRACT_V2,
@@ -219,6 +221,11 @@ export const marketMakerDefinition: AlgorithmDefinition<
 	),
 	decide: marketMakerDecision,
 	reasonClasses: MARKET_MAKER_REASON_CLASSES,
+	projectMarketTrace: (input: AlgorithmMarketTraceInput) =>
+		projectMarketMakerTrace(input, (raw) => {
+			const parsed = MarketMakerConfigSchema.safeParse(raw);
+			return parsed.success ? (parsed.data as MarketMakerConfig) : null;
+		}),
 	splitInput: splitMarketMakerInput,
 	joinInput(facts: unknown, runFacts: unknown) {
 		return joinMarketMakerInput(

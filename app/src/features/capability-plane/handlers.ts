@@ -94,6 +94,9 @@ export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
 	// task.1791071233 — one maker account's status; the fleet read loops it.
 	"poly.account.maker-status.v1":
 		EVENT_NAMES.POLY_ACCOUNT_MAKER_STATUS_COMPLETE,
+	// task.1791071342 — deterministic active-market trace projection and SVG artifact.
+	"poly.account.active-market-trace.v1":
+		EVENT_NAMES.POLY_ACCOUNT_ACTIVE_MARKET_TRACE_COMPLETE,
 };
 
 /**

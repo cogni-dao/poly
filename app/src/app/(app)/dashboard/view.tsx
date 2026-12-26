@@ -263,6 +263,9 @@ export function DashboardView({
           </div>
         </div>
         <div className="flex items-center gap-2">
+          <Button asChild variant="outline" size="sm">
+            <Link href="/dashboard/active">Active Radar</Link>
+          </Button>
           <Button
             type="button"
             variant="ghost"

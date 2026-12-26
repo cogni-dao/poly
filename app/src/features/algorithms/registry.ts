@@ -31,6 +31,12 @@ import {
 	marketMakerDefinition,
 	marketMakerPlugin,
 } from "./market-maker/definition";
+import type {
+	AlgorithmMarketTrace,
+	AlgorithmMarketTraceInput,
+	AlgorithmTraceMarker,
+	AlgorithmTracePricePoint,
+} from "./market-trace-types";
 
 export * from "./contract";
 export type { LateSettleAlgorithmInput } from "./late-settle/definition";
@@ -91,4 +97,170 @@ export function classifyAlgorithmDecision(decision: {
 		return "unclassified";
 	}
 	return classes[decision.reason] ?? "unclassified";
+}
+
+function compareStrings(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function round4(value: number): number {
+	return Math.round(value * 10_000) / 10_000;
+}
+
+function fallbackAlgorithmMarketTrace(
+	input: AlgorithmMarketTraceInput,
+): AlgorithmMarketTrace {
+	const [tokenA, tokenB] = input.tokenIds;
+	const [outcomeA, outcomeB] = input.outcomes;
+	const fills = [...input.fills]
+		.filter(
+			(f) =>
+				Number.isFinite(f.tsMs) &&
+				Number.isFinite(f.price) &&
+				f.price >= 0 &&
+				f.price <= 1 &&
+				Number.isFinite(f.shares) &&
+				f.shares > 0,
+		)
+		.sort((a, b) => a.tsMs - b.tsMs || compareStrings(a.id, b.id));
+	let buyFillsCount = 0;
+	let sellFillsCount = 0;
+	const markers: AlgorithmTraceMarker[] = fills.map((fill) => {
+		if (fill.side === "BUY") buyFillsCount += 1;
+		else sellFillsCount += 1;
+		const isSecondary = fill.tokenId === tokenB;
+		const chartProbA = isSecondary
+			? round4(1 - fill.price)
+			: round4(fill.price);
+		const outcomeLabel = isSecondary ? outcomeB : outcomeA;
+		return {
+			id: fill.id,
+			tsMs: Math.round(fill.tsMs),
+			tokenId: fill.tokenId,
+			outcomeLabel,
+			side: fill.side,
+			role: fill.role,
+			nativePrice: round4(fill.price),
+			chartProbA,
+			secondaryProbB: isSecondary ? round4(fill.price) : null,
+			shares: round4(fill.shares),
+			kind: isSecondary
+				? fill.side === "BUY"
+					? "opposite_leg_buy"
+					: "opposite_leg_sell"
+				: fill.side === "BUY"
+					? "long_entry"
+					: "long_exit",
+			label: `${fill.side} ${outcomeLabel} ${fill.shares.toFixed(1)}`,
+		};
+	});
+	const rawSeries: AlgorithmTracePricePoint[] = input.priceSeries
+		.filter(
+			(p) =>
+				Number.isFinite(p.tsMs) &&
+				Number.isFinite(p.mid) &&
+				p.mid >= 0 &&
+				p.mid <= 1,
+		)
+		.map((p) => ({ tsMs: Math.round(p.tsMs), mid: round4(p.mid) }))
+		.sort((a, b) => a.tsMs - b.tsMs || a.mid - b.mid);
+	const priceSeriesSource: AlgorithmMarketTrace["dataQuality"]["priceSeriesSource"] =
+		rawSeries.length >= 2
+			? "market_price_history"
+			: markers.length >= 2
+				? "execution_prices"
+				: rawSeries.length === 1
+					? "market_price_history"
+					: "none";
+	const priceSeries =
+		rawSeries.length >= 2
+			? rawSeries
+			: markers.length >= 2
+				? markers.map((m) => ({ tsMs: m.tsMs, mid: m.chartProbA }))
+				: rawSeries;
+	const timestamps = [
+		...priceSeries.map((p) => p.tsMs),
+		...markers.map((m) => m.tsMs),
+	];
+	const minTs =
+		timestamps.length > 0 ? Math.min(...timestamps) : input.asOfMs - 3_600_000;
+	const maxTs =
+		timestamps.length > 0
+			? Math.max(...timestamps, input.asOfMs)
+			: input.asOfMs;
+	const windowEndMs = Math.max(minTs + 60_000, maxTs);
+	const windowStartMs = minTs === windowEndMs ? windowEndMs - 3_600_000 : minTs;
+	const currentMidA =
+		priceSeries.length > 0
+			? (priceSeries[priceSeries.length - 1]?.mid ?? null)
+			: markers.length > 0
+				? (markers[markers.length - 1]?.chartProbA ?? null)
+				: null;
+	return {
+		schemaVersion: "algo-market-trace/v1",
+		algorithmId: input.algorithmId,
+		algorithmVersionId: input.algorithmVersionId,
+		configHash: input.configHash,
+		engineVersion: null,
+		exitMechanism: "none",
+		conditionId: input.conditionId.toLowerCase(),
+		marketTitle: input.marketTitle,
+		outcomes: [outcomeA, outcomeB],
+		tokenIds: [tokenA, tokenB],
+		asOfMs: Math.round(input.asOfMs),
+		windowStartMs,
+		windowEndMs,
+		currentMidA,
+		priceSeries,
+		markers,
+		lines: [],
+		zones: [],
+		summary: {
+			configAvailable: false,
+			holdingsComplete: input.fillsTruncated !== true,
+			matchedShares: null,
+			unmatchedShares: null,
+			heavyOutcome: null,
+			vwapA: null,
+			vwapB: null,
+			pairVwap: null,
+			lockedEdgeCents: null,
+			buyFillsCount,
+			sellFillsCount,
+			restingOrdersCount: input.restingOrders.length,
+			desiredQuotesCount: 0,
+			activeReason: input.latestDecision?.reason ?? null,
+			activeDetail: input.latestDecision?.detail ?? null,
+			activeReasonClass: "unclassified",
+			hedgeCapBasis: "unavailable",
+			desiredStandingSummary: null,
+		},
+		dataQuality: {
+			fillSource:
+				input.fillSource ?? (fills.length > 0 ? "order_trades" : "none"),
+			priceSeriesSource,
+			priceSeriesPoints: priceSeries.length,
+			fillsTruncated: input.fillsTruncated === true,
+			tradesTruncated: input.tradesTruncated === true,
+			restingOrdersTruncated: input.restingOrdersTruncated === true,
+		},
+	};
+}
+
+/**
+ * Pure registry dispatch for deterministic TradingView-style market traces.
+ * Unknown algorithms fail closed with `exitMechanism: "none"` and zero derived targets.
+ */
+export function projectAlgorithmMarketTrace(
+	input: AlgorithmMarketTraceInput,
+): AlgorithmMarketTrace {
+	const definitions: Readonly<Record<string, RegisteredAlgorithmDefinition>> =
+		ALGORITHM_DEFINITIONS;
+	const definition = Object.hasOwn(definitions, input.algorithmId)
+		? definitions[input.algorithmId]
+		: undefined;
+	if (definition?.projectMarketTrace) {
+		return definition.projectMarketTrace(input);
+	}
+	return fallbackAlgorithmMarketTrace(input);
 }

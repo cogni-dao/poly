@@ -25,6 +25,7 @@
  */
 
 import {
+	polyAccountReadActiveMarketTraceOperation,
 	polyAccountReadAlgorithmFailuresOperation,
 	polyAccountReadAlgorithmNetPnlOperation,
 	polyAccountReadAlgorithmsOperation,
@@ -65,6 +66,7 @@ import {
 	copyTradeOrdersExtra,
 	copyTradePnlAccountReadHandler,
 	copyTradePnlExtra,
+	createActiveMarketTraceRequestBinding,
 	makerLedgerSnapshotAccountReadHandler,
 	makerLedgerSnapshotExtra,
 	makerOrderLifecycleAccountReadHandler,
@@ -205,6 +207,17 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 		cache: makerStatusCache(),
 		extra: makerStatusExtra,
 	}),
+	"poly.account.active-market-trace.v1": () => {
+		const binding = createActiveMarketTraceRequestBinding(requireEnvironment());
+		return {
+			eventName:
+				ACCOUNT_READ_TERMINAL_EVENTS[
+					polyAccountReadActiveMarketTraceOperation.id
+				],
+			handler: binding.handler,
+			extra: binding.extra,
+		};
+	},
 	"poly.account.own-trades.v1": () => ({
 		eventName:
 			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadOwnTradesOperation.id],

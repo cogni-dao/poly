@@ -28,6 +28,10 @@
  */
 
 import { z } from "zod";
+import {
+	PolyAccountActiveMarketTraceOwnerQuerySchema,
+	polyAccountActiveMarketTraceOperation,
+} from "./poly.account.active-market-trace.v1.contract";
 import { polyAccountAlgorithmFailuresOperation } from "./poly.account.algorithm-failures.v1.contract";
 import { polyAccountAlgorithmNetPnlOperation } from "./poly.account.algorithm-net-pnl.v1.contract";
 import {
@@ -544,6 +548,25 @@ export const polyAccountReadMakerStatusOperation = defineAccountReadOperation({
 	accountFrom: "input",
 });
 
+/** Deterministic algorithm market trace and SVG artifact for one active market (task.1791071342). */
+export const polyAccountReadActiveMarketTraceOperation =
+	defineAccountReadOperation({
+		...polyAccountActiveMarketTraceOperation,
+		requiredScope: ACCOUNT_READ_SCOPE,
+		method: "GET",
+		path: "/api/v1/poly/account/active-market-trace",
+		readOnly: true,
+		accountFrom: "input",
+	});
+
+/** Owner-session transport for the same deterministic active-market trace; deliberately unpublished. */
+export const polyAccountReadActiveMarketTraceOwnerOperation =
+	defineAccountReadOperation({
+		...polyAccountReadActiveMarketTraceOperation,
+		input: PolyAccountActiveMarketTraceOwnerQuerySchema,
+		accountFrom: "principal",
+	});
+
 /** Own CLOB executions, one row per (trade, order), from saved facts (task.1791071157). */
 export const polyAccountReadOwnTradesOperation = defineAccountReadOperation({
 	...polyAccountOwnTradesOperation,
@@ -627,6 +650,7 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
 	polyAccountReadMakerOrderLifecycleOperation,
 	polyAccountReadAlgorithmFailuresOperation,
 	polyAccountReadMakerStatusOperation,
+	polyAccountReadActiveMarketTraceOperation,
 ] as const;
 
 export type PolyAccountReadOperation =
