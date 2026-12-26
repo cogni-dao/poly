@@ -144,6 +144,7 @@ export function VolatilityRadarView({
 						<button
 							key={tab.id}
 							type="button"
+							aria-pressed={classFilter === tab.id}
 							onClick={() => setClassFilter(tab.id)}
 							className={cn(
 								"rounded-full px-3 py-1 font-medium text-xs transition-colors",
@@ -158,9 +159,9 @@ export function VolatilityRadarView({
 				</div>
 
 				<div className="font-mono text-muted-foreground text-xs tabular-nums">
-					{snapshot.universeCounts.sportsEsports} sports ·{" "}
-					{snapshot.universeCounts.cryptoShort} crypto ·{" "}
-					{snapshot.universeCounts.eligible} eligible
+					{snapshot.universeCounts.sportsEsports ?? "—"} sports ·{" "}
+					{snapshot.universeCounts.cryptoShort ?? "—"} crypto ·{" "}
+					{snapshot.universeCounts.eligible ?? "—"} eligible
 				</div>
 			</div>
 
@@ -192,7 +193,14 @@ export function VolatilityRadarView({
 					<VolatilityHeroCard
 						market={activeHero}
 						isPinned={pinnedConditionId === activeHero.conditionId}
-						challenger={snapshot.challenger}
+						challenger={
+							snapshot.challenger &&
+							filteredMarkets.some(
+								(m) => m.conditionId === snapshot.challenger?.conditionId,
+							)
+								? snapshot.challenger
+								: null
+						}
 						nowMs={nowMs}
 						onClearPin={() => setPinnedConditionId(null)}
 					/>
@@ -200,7 +208,14 @@ export function VolatilityRadarView({
 						markets={runnerUps}
 						heroConditionId={activeHero.conditionId}
 						pinnedConditionId={pinnedConditionId}
-						challenger={snapshot.challenger}
+						challenger={
+							snapshot.challenger &&
+							filteredMarkets.some(
+								(m) => m.conditionId === snapshot.challenger?.conditionId,
+							)
+								? snapshot.challenger
+								: null
+						}
 						nowMs={nowMs}
 						onSelectMarket={handleSelectMarket}
 					/>

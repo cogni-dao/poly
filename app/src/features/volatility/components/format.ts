@@ -54,8 +54,9 @@ export function formatTau(
 	if (!Number.isFinite(minutes)) return "—";
 	if (minutes <= 0) return "<1m";
 	if (minutes >= 60) {
-		const h = Math.floor(minutes / 60);
-		const m = Math.round(minutes % 60);
+		const roundedMinutes = Math.round(minutes);
+		const h = Math.floor(roundedMinutes / 60);
+		const m = roundedMinutes % 60;
 		return `${h}h ${m}m`;
 	}
 	return `${minutes.toFixed(minutes < 10 ? 1 : 0)}m`;
@@ -85,9 +86,6 @@ export function formatMarketType(marketType: string): string {
 }
 
 export function formatClassBadge(market: PolyVolatilityMarket): string {
-	if (market.marketClass === "crypto_short") {
-		return market.sportOrAsset.toUpperCase();
-	}
 	return market.sportOrAsset.toUpperCase();
 }
 

@@ -235,8 +235,14 @@ function buildPolymarketUrl(eventSlug: string): string {
 }
 
 function errorLabel(err: unknown): string {
-	const raw = err instanceof Error ? err.message : String(err);
-	return raw.slice(0, 120);
+	if (err instanceof Error) {
+		const msg = err.message;
+		if (/^gamma_crypto_http_\d{3}$/.test(msg)) return msg;
+		if (err.name === "AbortError" || /timeout|timed out|abort/i.test(msg)) {
+			return "timeout";
+		}
+	}
+	return "upstream_error";
 }
 
 function mapSportsRow(
@@ -351,7 +357,10 @@ export function createVolatilityScannerService(
 		version: VolatilityResolvedVersionPort,
 	): void {
 		const cutoffMs = nowMs - retentionMs;
-		const climaxKeys = new Set(Object.keys(rankState.climaxHoldEnteredAtMs));
+		const climaxKeys = new Set([
+			...rankState.priorTopIds,
+			...Object.keys(rankState.climaxHoldEnteredAtMs),
+		]);
 
 		// Deterministic retention: keep all active climax_hold conditions plus
 		// top-N by (trackPriority DESC, conditionId ASC).
@@ -421,9 +430,9 @@ export function createVolatilityScannerService(
 			challenger: null,
 			markets: [],
 			universeCounts: {
-				sportsEsports: 0,
-				cryptoShort: 0,
-				eligible: 0,
+				sportsEsports: null,
+				cryptoShort: null,
+				eligible: null,
 			},
 			warnings: ["initial_scan_in_progress"],
 		};
@@ -445,8 +454,8 @@ export function createVolatilityScannerService(
 
 		const warnings: string[] = [];
 		const candidates: VolatilityCandidatePort[] = [];
-		let sportsCount = 0;
-		let cryptoCount = 0;
+		let sportsCount: number | null = null;
+		let cryptoCount: number | null = null;
 		let failedClasses = 0;
 
 		if (sportsSettled.status === "fulfilled") {

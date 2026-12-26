@@ -105,9 +105,9 @@ export type PolyVolatilityChallenger = z.infer<
 >;
 
 export const PolyVolatilityUniverseCountsSchema = z.object({
-	sportsEsports: z.number().int().nonnegative(),
-	cryptoShort: z.number().int().nonnegative(),
-	eligible: z.number().int().nonnegative(),
+	sportsEsports: z.number().int().nonnegative().nullable(),
+	cryptoShort: z.number().int().nonnegative().nullable(),
+	eligible: z.number().int().nonnegative().nullable(),
 });
 export type PolyVolatilityUniverseCounts = z.infer<
 	typeof PolyVolatilityUniverseCountsSchema

@@ -204,12 +204,67 @@ describe("volatility-scanner-service", () => {
 		expect(out.ok).toBe(true);
 		if (!out.ok) return;
 		expect(out.snapshot.status).toBe("degraded");
+		expect(out.snapshot.universeCounts.sportsEsports).toBe(0);
+		expect(out.snapshot.universeCounts.cryptoShort).toBeNull();
 		expect(out.snapshot.warnings).toContain(
 			"sports_universe_truncated:all:totals",
 		);
-		expect(
-			out.snapshot.warnings.some((w) => w.startsWith("crypto_universe_error:")),
-		).toBe(true);
+		expect(out.snapshot.warnings).toContain("crypto_universe_error:timeout");
+	});
+
+	it("preserves prior Top-5 ring buffer history when entering climax_hold", async () => {
+		let bid = 0.49;
+		let ask = 0.51;
+		const { deps, advance } = makeDeps({
+			readSportsUniverse: vi.fn(async () => ({
+				markets: [],
+				truncatedByType: {},
+			})),
+			readCryptoUniverse: vi.fn(async () => ({
+				markets: [
+					{
+						conditionId: "0xclimax",
+						eventSlug: "btc-updown-5m-climax",
+						marketSlug: "btc-updown-5m-climax",
+						question: "BTC Climax",
+						sportOrAsset: "btc",
+						marketType: "updown_5m",
+						outcomes: ["Up", "Down"] as const,
+						tokenIds: ["tc1", "tc2"] as const,
+						closed: false,
+						endDateMs: BASE_NOW + 5 * 60_000,
+						volumeUsd: 10_000,
+						liquidityUsd: 10_000,
+						bestBid: bid,
+						bestAsk: ask,
+					},
+				],
+				truncated: false,
+			})),
+		});
+		const svc = createVolatilityScannerService(deps);
+
+		const t1 = await svc.getSnapshot();
+		expect(t1.ok).toBe(true);
+		bid = 0.55;
+		ask = 0.57;
+		advance(31_000);
+		const t2 = await svc.getSnapshot();
+		expect(t2.ok).toBe(true);
+		if (!t2.ok) return;
+		expect(t2.snapshot.markets[0]?.series).toHaveLength(2);
+
+		// Breakout past 0.90 on T+62s: priorTopIds must retain ring-buffer history.
+		bid = 0.94;
+		ask = 0.96;
+		advance(31_000);
+		const t3 = await svc.getSnapshot();
+		expect(t3.ok).toBe(true);
+		if (!t3.ok) return;
+		const held = t3.snapshot.markets[0];
+		expect(held?.phase).toBe("climax_hold");
+		expect(held?.series.length).toBeGreaterThanOrEqual(3);
+		expect(held?.metrics.oscillationBv).not.toBeNull();
 	});
 
 	it("caps ring buffers deterministically and returns warming on SSR timeout", async () => {
@@ -230,6 +285,11 @@ describe("volatility-scanner-service", () => {
 		const warm = await svcSlow.peekOrWarmSnapshot(20);
 		expect(warm.status).toBe("warming");
 		expect(warm.markets).toEqual([]);
+		expect(warm.universeCounts).toEqual({
+			sportsEsports: null,
+			cryptoShort: null,
+			eligible: null,
+		});
 		resolveSlow({ markets: [], truncatedByType: {} });
 
 		// Cap check: 5 candidates with maxRingBufferConditions=2 retains top 2 by priority.
@@ -273,7 +333,17 @@ describe("volatility-scanner-service", () => {
 		const files = walkFiles(featureDir);
 		expect(files.length).toBeGreaterThan(0);
 		const forbidden =
-			/from\s+["'](@\/adapters|@\/bootstrap|@\/app|@\/features\/(?!volatility\b))/;
+			/(?:from|import\s*\()\s*["'](@\/adapters|@\/bootstrap|@\/app|@\/features\/(?!volatility\b))/;
+		// Self-test detector against synthetic accept/reject samples.
+		expect(forbidden.test('import x from "@/adapters/foo";')).toBe(true);
+		expect(forbidden.test('const m = await import("@/bootstrap/x");')).toBe(
+			true,
+		);
+		expect(forbidden.test('import x from "@/features/algorithms";')).toBe(true);
+		expect(forbidden.test('import x from "@/features/volatility/x";')).toBe(
+			false,
+		);
+		expect(forbidden.test('import x from "@/shared/util/cn";')).toBe(false);
 		for (const file of files) {
 			const src = readFileSync(file, "utf8");
 			expect(forbidden.test(src), `Forbidden import in ${file}`).toBe(false);

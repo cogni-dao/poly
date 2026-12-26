@@ -564,6 +564,9 @@ export function computeVolatilityTrackPriority(
 		return -1;
 	}
 	if (input.marketClass === "sports_esports") {
+		if (period.length > 0 && VOLATILITY_NOT_STARTED_PERIODS.has(period)) {
+			return -1;
+		}
 		const hasStarted =
 			input.lifecyclePhase === "live" ||
 			(input.startedAtMs !== null &&
@@ -583,6 +586,14 @@ export function computeVolatilityTrackPriority(
 	if (mid < config.minMid || mid > config.maxMid) return -1;
 	const tau = estimateVolatilityMinutesRemaining(input, nowMs, config);
 	if (tau === null) return -1;
+	if (input.marketClass === "crypto_short") {
+		if (
+			tau < -config.cryptoExpiredGraceMinutes ||
+			tau > config.cryptoMaxMinutes
+		) {
+			return -1;
+		}
+	}
 	const tauEff = Math.max(tau, config.tauFloorMinutes);
 	const gamma = 100 * Math.sqrt((mid * (1 - mid)) / tauEff);
 	return gamma * computeVolatilityLiquidityFactor(input.liquidityUsd, config);

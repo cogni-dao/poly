@@ -109,6 +109,7 @@ export function VolatilityScannerTable({
 						<button
 							key={opt.key}
 							type="button"
+							aria-pressed={sortKey === opt.key}
 							onClick={() => setSortKey(opt.key)}
 							className={cn(
 								"rounded-full px-2.5 py-1 font-mono text-[11px] transition-colors",
@@ -157,7 +158,15 @@ export function VolatilityScannerTable({
 							return (
 								<TableRow
 									key={market.conditionId}
+									tabIndex={0}
+									aria-selected={isHero}
 									onClick={() => onSelectMarket(market.conditionId)}
+									onKeyDown={(event) => {
+										if (event.key === "Enter" || event.key === " ") {
+											event.preventDefault();
+											onSelectMarket(market.conditionId);
+										}
+									}}
 									className={cn(
 										"cursor-pointer border-white/5 transition-colors",
 										isHero
