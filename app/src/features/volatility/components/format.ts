@@ -438,8 +438,10 @@ export function formatLiveClock(
 	period: string | null,
 	clock?: string | null,
 ): string | null {
-	const p = period?.trim() ?? "";
-	const c = clock?.trim() ?? "";
+	const rawP = period?.trim() ?? "";
+	const rawC = clock?.trim() ?? "";
+	const p = rawP.includes("|") ? "" : rawP;
+	const c = rawC.includes("|") ? "" : rawC;
 	if (p && c) return `${p} · ${c}`;
 	if (p) return p;
 	if (c) return c;

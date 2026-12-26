@@ -127,27 +127,28 @@ function mergeSeriesPoints(
 		}
 	}
 
+	const safeLiveTicks = liveTicks.filter(
+		(pt) =>
+			Number.isFinite(pt.tsMs) &&
+			Number.isFinite(pt.mid) &&
+			pt.mid >= 0 &&
+			pt.mid <= 1,
+	);
+
 	// Short-horizon crypto gap guard: compare strictly against pre-live history
 	// before appending liveTicks so stale pre-open points never create a diagonal ramp.
 	if (
 		opts.isShortCrypto &&
-		liveTicks.length >= 2 &&
+		safeLiveTicks.length >= 2 &&
 		preLiveMerged.length > 0 &&
-		liveTicks[0] !== undefined
+		safeLiveTicks[0] !== undefined
 	) {
 		preLiveMerged.sort((a, b) => a.tsMs - b.tsMs);
 		const lastPreLive = preLiveMerged[
 			preLiveMerged.length - 1
 		] as CanvasProbabilityPoint;
-		if (liveTicks[0].tsMs - lastPreLive.tsMs > 45_000) {
-			const safeLive = liveTicks.filter(
-				(pt) =>
-					Number.isFinite(pt.tsMs) &&
-					Number.isFinite(pt.mid) &&
-					pt.mid >= 0 &&
-					pt.mid <= 1,
-			);
-			return trimStartupRampPoints(safeLive, safeLive, {
+		if (safeLiveTicks[0].tsMs - lastPreLive.tsMs > 45_000) {
+			return trimStartupRampPoints(safeLiveTicks, safeLiveTicks, {
 				contractStartMs: opts.contractStartMs,
 				isShortCrypto: false,
 			});
@@ -155,14 +156,8 @@ function mergeSeriesPoints(
 	}
 
 	const merged: CanvasProbabilityPoint[] = [...preLiveMerged];
-	for (const pt of liveTicks) {
-		if (
-			Number.isFinite(pt.tsMs) &&
-			Number.isFinite(pt.mid) &&
-			pt.mid >= 0 &&
-			pt.mid <= 1 &&
-			pt.tsMs >= maxServerTs
-		) {
+	for (const pt of safeLiveTicks) {
+		if (pt.tsMs >= maxServerTs) {
 			merged.push(pt);
 		}
 	}
@@ -183,9 +178,9 @@ function mergeSeriesPoints(
 		const cutoff = nowMs - 60 * 60_000;
 		const sliced = deduped.filter((p) => p.tsMs >= cutoff);
 		const base = sliced.length >= 2 ? sliced : deduped;
-		return trimStartupRampPoints(base, liveTicks, opts);
+		return trimStartupRampPoints(base, safeLiveTicks, opts);
 	}
-	return trimStartupRampPoints(deduped, liveTicks, {
+	return trimStartupRampPoints(deduped, safeLiveTicks, {
 		contractStartMs: opts.contractStartMs,
 		isShortCrypto: false,
 	});

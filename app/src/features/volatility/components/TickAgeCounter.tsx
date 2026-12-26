@@ -35,17 +35,15 @@ export function TickAgeCounter({
 	const spanRef = useRef<HTMLSpanElement | null>(null);
 	const referenceMsRef = useRef<number | null>(referenceMs);
 	const fallbackLabelRef = useRef<string>(fallbackLabel);
-	referenceMsRef.current = referenceMs;
-	fallbackLabelRef.current = fallbackLabel;
 
 	const hasReference = referenceMs !== null && Number.isFinite(referenceMs);
 
-	// Keep the leaf DOM text synced immediately when props change without resubscribing.
+	// Keep the leaf DOM text and refs synced inside commit phase without resubscribing.
 	useEffect(() => {
-		const el = spanRef.current;
-		if (!el) return;
 		referenceMsRef.current = referenceMs;
 		fallbackLabelRef.current = fallbackLabel;
+		const el = spanRef.current;
+		if (!el) return;
 		if (referenceMs === null || !Number.isFinite(referenceMs)) {
 			el.textContent = fallbackLabel;
 		} else {
