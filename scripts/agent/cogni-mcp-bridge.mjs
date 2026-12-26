@@ -65,21 +65,23 @@ function resolveGitCommonParent(repoRoot) {
 }
 
 function parseNodeSlug(repoSpecPath) {
-	const raw = fs.readFileSync(repoSpecPath, "utf8");
-	let inIntent = false;
-	for (const line of raw.split(/\r?\n/)) {
-		if (/^intent:\s*$/.test(line)) {
-			inIntent = true;
-			continue;
+	try {
+		const raw = fs.readFileSync(repoSpecPath, "utf8");
+		let inIntent = false;
+		for (const line of raw.split(/\r?\n/)) {
+			if (/^intent:\s*$/.test(line)) {
+				inIntent = true;
+				continue;
+			}
+			if (inIntent && /^\S/.test(line)) {
+				inIntent = false;
+			}
+			if (inIntent) {
+				const m = line.match(/^\s+name:\s*(.+?)\s*$/);
+				if (m) return m[1].replace(/["']/g, "").trim();
+			}
 		}
-		if (inIntent && /^\S/.test(line)) {
-			inIntent = false;
-		}
-		if (inIntent) {
-			const m = line.match(/^\s+name:\s*(.+?)\s*$/);
-			if (m) return m[1].replace(/["']/g, "").trim();
-		}
-	}
+	} catch {}
 	return "";
 }
 
@@ -204,6 +206,7 @@ function readCache(mcpUrl) {
 
 function writeCacheAtomic(mcpUrl, patch) {
 	let tmp = null;
+	let created = false;
 	try {
 		fs.mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
 		fs.chmodSync(CACHE_DIR, 0o700);
@@ -221,15 +224,16 @@ function writeCacheAtomic(mcpUrl, patch) {
 			toolsListResult:
 				patch.toolsListResult ?? existing.toolsListResult ?? null,
 		};
-		tmp = `${p}.tmp.${process.pid}.${Date.now()}`;
+		tmp = `${p}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}`;
 		fs.writeFileSync(tmp, `${JSON.stringify(next)}\n`, {
 			flag: "wx",
 			mode: 0o600,
 		});
+		created = true;
 		fs.chmodSync(tmp, 0o600);
 		fs.renameSync(tmp, p);
 	} catch {
-		if (tmp) {
+		if (created && tmp) {
 			try {
 				fs.unlinkSync(tmp);
 			} catch {}

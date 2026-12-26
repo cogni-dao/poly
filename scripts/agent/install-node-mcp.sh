@@ -98,16 +98,21 @@ function stripCogninodeToml(raw) {
   let out = raw.replace(/\n?# BEGIN COGNI CODEX MCP[\s\S]*?# END COGNI CODEX MCP\n?/g, "\n");
   out = out.replace(/^# (?:BEGIN|END) COGNI CODEX MCP\s*$/gm, "");
   // Remove any pre-existing unmarked [mcp_servers.cogni-node] (and subtables) to prevent duplicate TOML headers.
+  // Match both [table] and [[array.table]] headers (including trailing comments) and normalize quoted segments.
   const lines = out.split(/\r?\n/);
   const kept = [];
   let skipping = false;
   for (const line of lines) {
-    const header = line.match(/^\s*\[([^\]]+)\]\s*$/);
+    const header = line.match(/^\s*\[\[?([^\]]+?)\]\]?\s*(?:#.*)?$/);
     if (header) {
-      const tableName = header[1].trim();
+      const normalized = header[1]
+        .trim()
+        .split(".")
+        .map((seg) => seg.trim().replace(/^["']|["']$/g, ""))
+        .join(".");
       skipping =
-        tableName === "mcp_servers.cogni-node" ||
-        tableName.startsWith("mcp_servers.cogni-node.");
+        normalized === "mcp_servers.cogni-node" ||
+        normalized.startsWith("mcp_servers.cogni-node.");
     }
     if (!skipping) kept.push(line);
   }
