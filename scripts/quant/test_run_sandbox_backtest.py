@@ -814,6 +814,77 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertIs(sp_sum["catalogHealth"]["gammaRefreshOk"], False)
             self.assertEqual(sp_sum["catalogHealth"]["gammaRefreshErrors"], 2)
 
+            # 3c. bug.5349: optional freeBalanceRejects parsed cleanly before trailing JSON & --starting-balance-usdc forwarded.
+            fbr_repo = tmp / "fbr-repo"
+            shutil.copytree(setup_repo(tmp), fbr_repo, ignore=shutil.ignore_patterns("node_modules"))
+            fbr_cache = tmp / "fbr-cache"
+            fbr_bt = tmp / "fbr-bt"
+            fbr_run = fbr_bt / "runs" / "77777777-3333-4333-8333-333333333388"
+            fbr_run.mkdir(parents=True, exist_ok=True)
+            fbr_proc = fbr_run / "fake_proc"
+            fbr_proc.mkdir(parents=True, exist_ok=True)
+            fbr_trace = fbr_run / "trace.log"
+            (fbr_run / "request.json").write_text(json.dumps({"runId": "77777777-3333-4333-8333-333333333388", "replayEngine": "catalog", "skipParity": True, "startingBalanceUsdc": 50000}))
+            (fbr_cache / "venv" / "bin").mkdir(parents=True, exist_ok=True)
+            (fbr_cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
+            (fbr_cache / "node" / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+            (fbr_cache / "node" / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
+            fbr_uv = fbr_run / "fake_uv.py"
+            fbr_uv.write_text(
+                "import http.server, sys\n"
+                "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        self.send_response(200 if self.path == '/readyz' else 404); self.end_headers(); self.wfile.write(b'ok')\n"
+                "    def log_message(self, *a): pass\n"
+                "http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()\n"
+            )
+            fb_py = fbr_cache / "venv" / "bin" / "python"
+            fb_py.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [ \"${1:-}\" = \"-c\" ]; then echo 1.231.0; exit 0; fi\n"
+                f"if [ \"${{1:-}}\" = \"-m\" ] && [ \"${{2:-}}\" = \"uvicorn\" ]; then exec '{sys.executable}' '{fbr_uv}' \"${{@:3}}\"; fi\n"
+                "if [ \"${1:-}\" = \"-I\" ]; then shift; fi\n"
+                "script=\"$1\"; shift\n"
+                "case \"$script\" in\n"
+                "  *sandbox_tape_sync.py) echo '{\"roots\":[{\"root\":\"preview/b1\",\"bootId\":\"b1\",\"path\":\"/t/b1\",\"manifestDigest\":\"d1\",\"objects\":1,\"bytes\":10,\"newest\":\"2026-12-24T00:00:00Z\"}],\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10}' ;;\n"
+                "  *catalog_replay_meta.py)\n"
+                "    out=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi; done\n"
+                "    printf '{\"startMs\":1,\"endMs\":2,\"markets\":[]}' > \"$out\" ;;\n"
+                "  *sandbox_backtest_cache.py) echo '{\"status\":\"skipped_requested\",\"bootsToRun\":[],\"cacheHits\":0,\"bootsChecked\":1}' ;;\n"
+                "  *) exit 0 ;;\n"
+                "esac\n"
+            )
+            fb_py.chmod(0o755)
+            fb_tsx = fbr_cache / "node" / "node_modules" / ".bin" / "tsx"
+            fb_tsx.write_text(
+                "#!/usr/bin/env bash\n"
+                f"echo \"tsx:$*\" >> '{fbr_trace}'\n"
+                "echo 'catalog health: bootChanges 0, tapeGaps 1, feedGapUnknownEvents 0, readErrors 0, instrumentUpdates 2, bookResets 0, stateLostEvents 0, accountFaults 0, placeRefused 9, freeBalanceRejects 7 {\"insufficient_balance\":7,\"post_only\":2}'\n"
+            )
+            fb_tsx.chmod(0o755)
+            fb_res = subprocess.run(
+                [bash_bin, str(fbr_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(fbr_run / "request.json")],
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "BACKTEST_ROOT": str(fbr_bt),
+                    "BACKTEST_CACHE_DIR": str(fbr_cache),
+                    "BACKTEST_PROC_ROOT": str(fbr_proc),
+                    "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                    "POLY_TAPE_S3_BUCKET": "bucket",
+                    "POLY_TAPE_S3_READ_KEY_ID": "secret-key",
+                    "POLY_TAPE_S3_READ_SECRET": "secret-val",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(fb_res.returncode, 0, msg=fb_res.stderr)
+            self.assertIn("--starting-balance-usdc 50000", fbr_trace.read_text())
+            fb_sum = json.loads((fbr_run / "summary.json").read_text())
+            self.assertEqual(fb_sum["catalogHealth"]["freeBalanceRejects"], 7)
+            self.assertEqual(fb_sum["catalogHealth"]["placeRefusedByReason"], {"insufficient_balance": 7, "post_only": 2})
+
             # 4. Symlinked --json-out is refused (never followed) and emits catalogArms=null.
             rc_sym, st_sym, sum_sym, info_sym = run_catalog(
                 tmp,

@@ -586,6 +586,7 @@ export interface CatalogHealthStats {
 	readonly placeRefused: number;
 	readonly placeRefusedByReason: Readonly<Record<string, number>>;
 	readonly historyTruncated: boolean;
+	readonly freeBalanceRejects?: number;
 	readonly gammaRefreshOk?: boolean | null;
 	readonly gammaRefreshErrors?: number;
 }
@@ -619,6 +620,7 @@ export interface CatalogReplayReport {
 	readonly warnings: readonly string[];
 	readonly health: CatalogHealthStats;
 	readonly healthDetails?: CatalogHealthDetails;
+	readonly shardStartingBalanceUsdc?: number;
 	readonly arms: readonly CatalogArmResult[];
 }
 
@@ -808,6 +810,102 @@ function sumNumberMaps(
 	return out;
 }
 
+/**
+ * Shard-invariant bankroll allocation (bug.5349).
+ *
+ * - Auto-sized (`startingBalanceUsdc === null`): allocates `shardMarkets * perMarketDefaultUsdc`
+ *   (or `perMarketDefaultUsdc` on shard 0 when `totalMarkets === 0`).
+ * - Explicit (`startingBalanceUsdc !== null`): allocates exact integer cents across shards
+ *   using Hamilton largest-remainder rounding over `shardMarketCounts` with deterministic
+ *   lowest-`shardIndex` tie-breaks so `sum(allocations) === startingBalanceUsdc`.
+ */
+export function computeShardStartingBalanceUsdc(args: {
+	readonly startingBalanceUsdc: number | null;
+	readonly totalMarkets: number;
+	readonly shardMarkets: number;
+	readonly perMarketDefaultUsdc?: number;
+	readonly shardIndex?: number;
+	readonly shardMarketCounts?: readonly number[];
+}): number {
+	const perMarket =
+		args.perMarketDefaultUsdc ??
+		DEFAULT_CATALOG_REPLAY_OPTIONS.startingBalanceUsdc;
+	if (!Number.isFinite(perMarket) || !(perMarket > 0)) {
+		throw new Error("perMarketDefaultUsdc must be a positive finite number");
+	}
+	const shardIndex = args.shardIndex ?? 0;
+	const totalMarkets = Math.max(0, Math.trunc(args.totalMarkets));
+	const shardMarkets = Math.max(0, Math.trunc(args.shardMarkets));
+
+	if (args.startingBalanceUsdc === null) {
+		if (totalMarkets === 0) {
+			return shardIndex === 0 ? perMarket : 0;
+		}
+		return shardMarkets === 0 ? 0 : shardMarkets * perMarket;
+	}
+
+	if (
+		!Number.isFinite(args.startingBalanceUsdc) ||
+		!(args.startingBalanceUsdc > 0)
+	) {
+		throw new Error("startingBalanceUsdc must be a positive finite number");
+	}
+	if (totalMarkets === 0) {
+		return shardIndex === 0 ? args.startingBalanceUsdc : 0;
+	}
+	if (shardMarkets === 0) {
+		return 0;
+	}
+
+	const counts = args.shardMarketCounts;
+	if (!counts || counts.length === 0) {
+		return (args.startingBalanceUsdc * shardMarkets) / totalMarkets;
+	}
+	const totalCents = Math.round(args.startingBalanceUsdc * 100);
+	const activeIndices: number[] = [];
+	let sumCount = 0;
+	for (let i = 0; i < counts.length; i++) {
+		const c = Math.max(0, Math.trunc(counts[i] ?? 0));
+		if (c > 0) {
+			activeIndices.push(i);
+			sumCount += c;
+		}
+	}
+	if (activeIndices.length === 0 || sumCount === 0) {
+		return shardIndex === 0 ? args.startingBalanceUsdc : 0;
+	}
+	if (totalCents < activeIndices.length) {
+		throw new Error(
+			`startingBalanceUsdc (${args.startingBalanceUsdc}) must be at least $0.01 per active shard (${activeIndices.length} active shard(s))`,
+		);
+	}
+	const allocCents = new Array<number>(counts.length).fill(0);
+	const remainders: { index: number; rem: number }[] = [];
+	let assigned = 0;
+	for (const i of activeIndices) {
+		const c = Math.max(0, Math.trunc(counts[i] ?? 0));
+		const exact = (totalCents * c) / sumCount;
+		const floored = Math.floor(exact);
+		allocCents[i] = floored;
+		assigned += floored;
+		remainders.push({ index: i, rem: exact - floored });
+	}
+	remainders.sort((a, b) => b.rem - a.rem || a.index - b.index);
+	const left = totalCents - assigned;
+	for (let k = 0; k < left; k++) {
+		const idx = (remainders[k] as { index: number }).index;
+		allocCents[idx] = (allocCents[idx] ?? 0) + 1;
+	}
+	const mine = allocCents[shardIndex] ?? 0;
+	if (mine <= 0) {
+		// Guarantee non-empty shards remain > 0 for tiny CLI float bankrolls.
+		throw new Error(
+			`startingBalanceUsdc (${args.startingBalanceUsdc}) allocated $0.00 to non-empty shard ${shardIndex}`,
+		);
+	}
+	return mine / 100;
+}
+
 export function mergeCatalogReplayReports(
 	shards: readonly CatalogReplayReport[],
 	options: {
@@ -849,6 +947,10 @@ export function mergeCatalogReplayReports(
 	}
 
 	const startBal = options.startingBalanceUsdc;
+	const totalStartBal = shards.reduce(
+		(acc, s) => acc + (s.shardStartingBalanceUsdc ?? startBal),
+		0,
+	);
 	const warningsSet = new Set<string>();
 	const warnings: string[] = [];
 	const pushWarn = (w: string): void => {
@@ -861,7 +963,7 @@ export function mergeCatalogReplayReports(
 		for (const w of sh.warnings) pushWarn(w);
 	}
 	pushWarn(
-		`sharded_sum bankroll across ${shards.length} shards: each shard starts with ${startBal} USDC (${shards.length}x aggregate buying power; cross-event cash contention is not simulated)`,
+		`sharded_sum bankroll across ${shards.length} shards: total starting balance ${totalStartBal.toFixed(2)} USDC (cross-event cash contention is not pooled across shards)`,
 	);
 
 	const mergedArms: CatalogArmResult[] = [];
@@ -939,31 +1041,30 @@ export function mergeCatalogReplayReports(
 			armShards.map((a) => a.result.refusedByReason),
 		);
 
+		const hasLostBalance = armShards.some((a) => a.finalBalance === null);
 		const bals = armShards
 			.map((a) => a.finalBalance)
 			.filter((b): b is PaperBalanceResponse => b !== null);
+		if (hasLostBalance) {
+			const lostCount = armShards.filter((a) => a.finalBalance === null).length;
+			pushWarn(
+				`arm ${ref.spec} (${ref.accountId}) lost finalBalance on ${lostCount}/${armShards.length} shard(s); aggregate balance is ${bals.length > 0 ? "partial" : "unavailable"}`,
+			);
+		}
 		let finalBalance: PaperBalanceResponse | null = null;
 		if (bals.length > 0) {
-			const cash =
-				startBal + bals.reduce((acc, b) => acc + (b.cash - startBal), 0);
+			const cash = bals.reduce((acc, b) => acc + b.cash, 0);
 			const locked = bals.reduce((acc, b) => acc + (b.locked ?? 0), 0);
-			const free =
-				startBal +
-				bals.reduce((acc, b) => acc + ((b.free ?? b.cash) - startBal), 0);
-			const totalUsed = bals.reduce(
-				(acc, b) => acc + (startBal - (b.free ?? b.cash)),
+			const free = bals.reduce((acc, b) => acc + (b.free ?? b.cash), 0);
+			const startingSum = bals.reduce(
+				(acc, b) => acc + (b.starting_balance ?? startBal),
 				0,
 			);
-			if (totalUsed > startBal + EPS) {
-				pushWarn(
-					`arm ${ref.spec} (${ref.accountId}) sharded_sum peak commitment ${totalUsed.toFixed(2)} USDC exceeded single-account startingBalance ${startBal} USDC`,
-				);
-			}
 			finalBalance = {
 				cash,
 				free,
 				locked,
-				starting_balance: startBal,
+				starting_balance: startingSum,
 				balanceMode: "sharded_sum",
 			};
 		}
@@ -1033,6 +1134,20 @@ export function mergeCatalogReplayReports(
 	const gammaRefreshOk =
 		gammaOkVals.length > 0 ? gammaOkVals.every(Boolean) : undefined;
 
+	const freeBalanceRejectsSum = shards.reduce(
+		(acc, s) =>
+			acc +
+			(typeof s.health.freeBalanceRejects === "number"
+				? s.health.freeBalanceRejects
+				: (s.health.placeRefusedByReason.insufficient_balance ?? 0)),
+		0,
+	);
+	if (freeBalanceRejectsSum > 0) {
+		pushWarn(
+			`catalog hit ${freeBalanceRejectsSum} insufficient_balance (FREE_BALANCE) rejection(s) across ${shards.length} shard(s); increase startingBalanceUsdc to avoid mid-boot cash exhaustion confounds`,
+		);
+	}
+
 	const health: CatalogHealthStats = {
 		bootChanges: hasBootKeys
 			? bootKeys.size
@@ -1058,6 +1173,7 @@ export function mergeCatalogReplayReports(
 		),
 		accountFaults: shards.reduce((acc, s) => acc + s.health.accountFaults, 0),
 		placeRefused: shards.reduce((acc, s) => acc + s.health.placeRefused, 0),
+		freeBalanceRejects: freeBalanceRejectsSum,
 		placeRefusedByReason: sumNumberMaps(
 			shards.map((s) => s.health.placeRefusedByReason),
 		),
@@ -1073,6 +1189,7 @@ export function mergeCatalogReplayReports(
 		cycles: Math.max(...shards.map((s) => s.cycles)),
 		warnings,
 		health,
+		shardStartingBalanceUsdc: totalStartBal,
 		arms: mergedArms,
 	};
 }
@@ -2504,7 +2621,15 @@ export async function runCatalogReplay(
 			}
 		}
 		for (const arm of arms) {
-			if (!arm.hasInteracted) continue;
+			if (!arm.hasInteracted) {
+				arm.finalBalance = {
+					cash: options.startingBalanceUsdc,
+					free: options.startingBalanceUsdc,
+					locked: 0,
+					starting_balance: options.startingBalanceUsdc,
+				};
+				continue;
+			}
 			try {
 				arm.finalBalance = await client.balance(arm.accountId);
 			} catch (err) {
@@ -2517,7 +2642,15 @@ export async function runCatalogReplay(
 		}
 	} else {
 		for (const arm of arms) {
-			if (!arm.hasInteracted) continue;
+			if (!arm.hasInteracted) {
+				arm.finalBalance = {
+					cash: options.startingBalanceUsdc,
+					free: options.startingBalanceUsdc,
+					locked: 0,
+					starting_balance: options.startingBalanceUsdc,
+				};
+				continue;
+			}
 			if (!arm.faulted) {
 				await syncArm(arm, lastNowMs);
 			}
@@ -2758,6 +2891,13 @@ export async function runCatalogReplay(
 		}
 	}
 
+	const freeBalanceRejects = placeRefusedByReason.insufficient_balance ?? 0;
+	if (freeBalanceRejects > 0) {
+		warnings.push(
+			`catalog hit ${freeBalanceRejects} insufficient_balance (FREE_BALANCE) rejection(s); increase startingBalanceUsdc to avoid mid-boot cash exhaustion confounds`,
+		);
+	}
+
 	return {
 		banner: REPLAY_CHOOSES_NEVER_JUDGES,
 		startMs,
@@ -2774,6 +2914,7 @@ export async function runCatalogReplay(
 			stateLostEvents,
 			accountFaults,
 			placeRefused,
+			freeBalanceRejects,
 			placeRefusedByReason,
 			historyTruncated: arms.some((a) => a.historyTruncated),
 			...(hasGammaRefresh
@@ -2784,6 +2925,7 @@ export async function runCatalogReplay(
 				: {}),
 		},
 		...(healthDetails ? { healthDetails } : {}),
+		shardStartingBalanceUsdc: options.startingBalanceUsdc,
 		arms: armResults,
 	};
 }

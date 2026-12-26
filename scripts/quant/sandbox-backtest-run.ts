@@ -115,6 +115,7 @@ export interface ParsedCliArgs {
 	readonly heapMb?: number;
 	readonly waveMb?: number;
 	readonly cycleMs?: number;
+	readonly startingBalanceUsdc?: number;
 	readonly skipParity?: boolean;
 	readonly forceParity?: boolean;
 	readonly commitSha?: string;
@@ -253,6 +254,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 	let heapMb: number | undefined;
 	let waveMb: number | undefined;
 	let cycleMs: number | undefined;
+	let startingBalanceUsdc: number | undefined;
 	let skipParity: boolean | undefined;
 	let forceParity: boolean | undefined;
 	let commitSha: string | undefined;
@@ -345,6 +347,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 				break;
 			case "--cycle-ms":
 				cycleMs = parseStrictInt(next(), flag, false);
+				break;
+			case "--starting-balance-usdc":
+				startingBalanceUsdc = parseStrictInt(next(), flag, false);
 				break;
 			case "--skip-parity":
 				skipParity = true;
@@ -487,6 +492,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 		...(heapMb !== undefined ? { heapMb } : {}),
 		...(waveMb !== undefined ? { waveMb } : {}),
 		...(cycleMs !== undefined ? { cycleMs } : {}),
+		...(startingBalanceUsdc !== undefined ? { startingBalanceUsdc } : {}),
 		...(skipParity !== undefined ? { skipParity } : {}),
 		...(forceParity !== undefined ? { forceParity } : {}),
 		...(commitSha !== undefined ? { commitSha } : {}),
@@ -692,6 +698,9 @@ function buildValidatedStartInput(
 		...(args.heapMb !== undefined ? { heapMb: args.heapMb } : {}),
 		...(args.waveMb !== undefined ? { waveMb: args.waveMb } : {}),
 		...(args.cycleMs !== undefined ? { cycleMs: args.cycleMs } : {}),
+		...(args.startingBalanceUsdc !== undefined
+			? { startingBalanceUsdc: args.startingBalanceUsdc }
+			: {}),
 		...(args.skipParity !== undefined ? { skipParity: args.skipParity } : {}),
 		...(args.forceParity !== undefined
 			? { forceParity: args.forceParity }
@@ -973,8 +982,12 @@ function formatStatusHuman(
 	}
 	if (summary.catalogHealth) {
 		const h = summary.catalogHealth;
+		const fbr =
+			h.freeBalanceRejects !== undefined
+				? ` freeBalanceRejects=${h.freeBalanceRejects}`
+				: "";
 		lines.push(
-			`catalogHealth: bootChanges=${h.bootChanges} tapeGaps=${h.tapeGaps} feedGapUnknownEvents=${h.feedGapUnknownEvents} readErrors=${h.readErrors} stateLostEvents=${h.stateLostEvents} accountFaults=${h.accountFaults} placeRefused=${h.placeRefused}`,
+			`catalogHealth: bootChanges=${h.bootChanges} tapeGaps=${h.tapeGaps} feedGapUnknownEvents=${h.feedGapUnknownEvents} readErrors=${h.readErrors} stateLostEvents=${h.stateLostEvents} accountFaults=${h.accountFaults} placeRefused=${h.placeRefused}${fbr}`,
 		);
 	}
 	if (includeDetails && "catalogArms" in summary) {
@@ -1032,6 +1045,7 @@ function usageText(): string {
 		"  --heap-mb <512..2560>             Node heap limit in MiB",
 		"  --wave-mb <64..1024>              Retained for manifest compat (unused in catalog mode)",
 		"  --cycle-ms <1000..60000>          Catalog replay cycle interval in ms (default: 5000)",
+		"  --starting-balance-usdc <int>     Total bankroll USD across shards (100..10000000; default: $1000/market)",
 		"  --skip-parity                     Skip replay_tape.py parity check",
 		"  --force-parity                    Force replay_tape.py parity check",
 		"  --commit-sha <40-hex>             Pin repo commit SHA on sandbox",

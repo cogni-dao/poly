@@ -964,7 +964,14 @@ def create_app(
         except VenueError as exc:
             detail = exc.detail
             if maker and exc.status == 422:
-                detail = ERROR_MAKER_REFUSED
+                if (
+                    app.state.feed_mode == "catalog"
+                    and exc.detail == "paper_order_refused"
+                    and "FREE_BALANCE" in (exc.reason or "")
+                ):
+                    detail = "insufficient_balance"
+                else:
+                    detail = ERROR_MAKER_REFUSED
             elif taker and exc.status == 422:
                 detail = _taker_refusal(exc)
             record("refused", exc.status, f"{detail}:{exc.reason}" if exc.reason else str(detail))

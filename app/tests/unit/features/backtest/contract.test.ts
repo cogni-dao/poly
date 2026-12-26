@@ -404,9 +404,54 @@ describe("replayEngine and catalogHealth contract (task.1791071270, task.1791071
 			}).success,
 		).toBe(false);
 		expect(
+			BacktestCatalogHealthSchema.parse({
+				...health,
+				freeBalanceRejects: 0,
+			}),
+		).toMatchObject({ freeBalanceRejects: 0 });
+		expect(
+			BacktestCatalogHealthSchema.safeParse({
+				...health,
+				freeBalanceRejects: -1,
+			}).success,
+		).toBe(false);
+		expect(
 			BacktestCatalogHealthSchema.safeParse({ ...health, readErrors: -1 })
 				.success,
 		).toBe(false);
+		// bug.5349: optional startingBalanceUsdc bounds & digest compatibility.
+		const noBal = BacktestStartInputSchema.parse({
+			trial: { idempotencyKey: "bal-key-0001" },
+		});
+		expect(noBal.startingBalanceUsdc).toBeUndefined();
+		const withBal = BacktestStartInputSchema.parse({
+			startingBalanceUsdc: 5000,
+			trial: { idempotencyKey: "bal-key-0001" },
+		});
+		expect(withBal.startingBalanceUsdc).toBe(5000);
+		expect(computeRequestDigest(withBal, null)).not.toBe(
+			computeRequestDigest(noBal, null),
+		);
+		expect(
+			BacktestStartInputSchema.safeParse({ startingBalanceUsdc: 99 }).success,
+		).toBe(false);
+		expect(
+			BacktestStartInputSchema.safeParse({ startingBalanceUsdc: 10_000_001 })
+				.success,
+		).toBe(false);
+		expect(
+			BacktestStartInputSchema.safeParse({ startingBalanceUsdc: 500.5 })
+				.success,
+		).toBe(false);
+		const mNoBal = buildBacktestManifest({
+			runId: "11111111-2222-4333-8444-555555555555",
+			createdAt: "2026-12-26T00:00:00Z",
+			input: noBal,
+			patchSha256: null,
+			patchedFiles: [],
+			requestDigest: computeRequestDigest(noBal, null),
+		});
+		expect("startingBalanceUsdc" in mNoBal).toBe(false);
 
 		const baseSummary = {
 			runId: "11111111-2222-4333-8444-555555555555",

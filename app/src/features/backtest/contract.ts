@@ -130,6 +130,12 @@ export const BacktestCatalogHealthSchema = z.object({
 	stateLostEvents: z.number().int().nonnegative(),
 	accountFaults: z.number().int().nonnegative(),
 	placeRefused: z.number().int().nonnegative(),
+	freeBalanceRejects: z
+		.number()
+		.int()
+		.nonnegative()
+		.max(Number.MAX_SAFE_INTEGER)
+		.optional(),
 	placeRefusedByReason: z
 		.record(z.string(), z.number().int().nonnegative())
 		.optional(),
@@ -178,6 +184,7 @@ export const BacktestStartInputSchema = z
 		heapMb: z.number().int().min(512).max(2560).default(2048),
 		waveMb: z.number().int().min(64).max(1024).default(768),
 		cycleMs: z.number().int().min(1000).max(60000).default(5000),
+		startingBalanceUsdc: z.number().int().min(100).max(10_000_000).optional(),
 		replayEngine: BacktestReplayEngineSchema.default("catalog"),
 		skipParity: z.boolean().default(false),
 		forceParity: z.boolean().default(false),
@@ -281,6 +288,7 @@ export const BacktestManifestBodySchema = z.object({
 	heapMb: z.number().int(),
 	waveMb: z.number().int(),
 	cycleMs: z.number().int().default(5000),
+	startingBalanceUsdc: z.number().int().min(100).max(10_000_000).optional(),
 	replayEngine: BacktestReplayEngineSchema.default("legacy"),
 	skipParity: z.boolean(),
 	forceParity: z.boolean(),
@@ -684,6 +692,9 @@ export function computeRequestDigest(
 			heapMb: input.heapMb,
 			waveMb: input.waveMb,
 			...(input.cycleMs !== 5000 ? { cycleMs: input.cycleMs } : {}),
+			...(input.startingBalanceUsdc !== undefined
+				? { startingBalanceUsdc: input.startingBalanceUsdc }
+				: {}),
 			replayEngine: input.replayEngine,
 			skipParity: input.skipParity,
 			forceParity: input.forceParity,
@@ -727,6 +738,9 @@ export function buildBacktestManifest(params: {
 		heapMb: params.input.heapMb,
 		waveMb: params.input.waveMb,
 		cycleMs: params.input.cycleMs,
+		...(params.input.startingBalanceUsdc !== undefined
+			? { startingBalanceUsdc: params.input.startingBalanceUsdc }
+			: {}),
 		replayEngine: params.input.replayEngine,
 		skipParity: params.input.skipParity,
 		forceParity: params.input.forceParity,
