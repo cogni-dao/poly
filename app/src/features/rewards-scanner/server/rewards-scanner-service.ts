@@ -165,6 +165,7 @@ export interface RewardsScannerService {
 
 const DEFAULT_REFRESH_TTL_MS = 60_000;
 const DEFAULT_SLOT_CAP_USD = 50;
+const MIN_SLOT_CAP_USD = 0.01;
 const MAX_SLOT_CAP_USD = 1_000_000;
 const DEFAULT_LIMIT = 20;
 const DEFAULT_MAX_LIMIT = 50;
@@ -254,7 +255,7 @@ export function createRewardsScannerService(
 			const slotCapUsd =
 				query.slotCapUsd !== undefined &&
 				Number.isFinite(query.slotCapUsd) &&
-				query.slotCapUsd > 0 &&
+				query.slotCapUsd >= MIN_SLOT_CAP_USD &&
 				query.slotCapUsd <= MAX_SLOT_CAP_USD
 					? query.slotCapUsd
 					: defaultSlotCapUsd;

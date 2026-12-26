@@ -95,6 +95,20 @@ describe("rewards-universe-source classifiers", () => {
 		).toBe(true);
 		expect(
 			isSportsMarket(
+				"will-new-york-giants-win-the-2026-nfc-east",
+				"pro-football-nfc-east-champion",
+				"Will New York Giants win the 2026 NFC East?",
+			),
+		).toBe(true);
+		expect(
+			isSportsMarket(
+				"ballon-dor-2026",
+				null,
+				"Who will win the 2026 Ballon d'Or?",
+			),
+		).toBe(true);
+		expect(
+			isSportsMarket(
 				"highest-temperature-in-miami-on-december-27-2026",
 				"miami-74-75f",
 				"Highest temperature in Miami 74-75F?",
@@ -307,5 +321,52 @@ describe("createRewardsScannerService", () => {
 				"https://polymarket.com/event/single-market-event",
 			);
 		}
+		// Third call within TTL reuses cached universe read.
+		const r3 = await svc.getCandidates({ slotCapUsd: 50, limit: 10 });
+		expect(r3.ok).toBe(true);
+		expect(readUniverse).toHaveBeenCalledTimes(1);
+	});
+
+	it("surfaces degraded status on warnings and upstream_unavailable on read failure", async () => {
+		const degradedSvc = createRewardsScannerService({
+			readUniverse: vi.fn(async () => ({
+				candidates: [],
+				scannedCount: 3,
+				scoredWithBookCount: 0,
+				warnings: ["gamma_markets_page_partial_failure"],
+			})),
+			resolveVersion: resolveRewardsRankerVersion,
+			defaultVersionId: "rewards-ranker/v1",
+			rankMarkets: rankRewardsAtVersion,
+			logger: { info: vi.fn(), warn: vi.fn() },
+			scanEventName: "poly.rewards.scan",
+			now: () => BASE_NOW,
+		});
+		const deg = await degradedSvc.getCandidates();
+		expect(deg.ok).toBe(true);
+		if (deg.ok) {
+			expect(deg.snapshot.status).toBe("degraded");
+			expect(deg.snapshot.warnings).toEqual([
+				"gamma_markets_page_partial_failure",
+			]);
+		}
+
+		const failSvc = createRewardsScannerService({
+			readUniverse: vi.fn(async () => {
+				throw new Error("boom");
+			}),
+			resolveVersion: resolveRewardsRankerVersion,
+			defaultVersionId: "rewards-ranker/v1",
+			rankMarkets: rankRewardsAtVersion,
+			logger: { info: vi.fn(), warn: vi.fn() },
+			scanEventName: "poly.rewards.scan",
+			now: () => BASE_NOW,
+		});
+		const failed = await failSvc.getCandidates();
+		expect(failed).toEqual({
+			ok: false,
+			error: "upstream_unavailable",
+			warnings: ["rewards_universe_fetch_failed"],
+		});
 	});
 });

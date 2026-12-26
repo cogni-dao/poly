@@ -169,6 +169,9 @@ describe("GET /api/v1/public/poly/rewards-candidates", () => {
 		expect(badCap.headers.get("cache-control")).toBe("no-store");
 
 		for (const q of [
+			"slotCapUsd=0.004",
+			"slotCapUsd=0.0049",
+			"slotCapUsd=1e-9",
 			"slotCapUsd=1e308",
 			"slotCapUsd=1000001",
 			"limit=0.5",

@@ -229,13 +229,13 @@ describe("rewards-ranker/v1", () => {
 		expect(Number.isFinite(jump.jumpAdverseCostUsd)).toBe(true);
 	});
 
-	it("falls back safely on huge scoringSlotCapUsd (1e307, 1e308) without Infinity or NaN", () => {
+	it("falls back safely on out-of-range scoringSlotCapUsd (0.004, 1e-9, 1e307, 1e308)", () => {
 		const calm = makeCandidate();
-		for (const huge of [1e307, 1e308]) {
+		for (const invalid of [0.004, 1e-9, 1e307, 1e308]) {
 			const res = rankRewardsMarkets({
 				markets: [calm],
 				nowMs: BASE_NOW,
-				scoringSlotCapUsd: huge,
+				scoringSlotCapUsd: invalid,
 			});
 			expect(res.scoringSlotCapUsd).toBe(50);
 			expect(Number.isFinite(res.scoringSlotCapUsd)).toBe(true);

@@ -32,6 +32,7 @@
  */
 
 export const REWARDS_RANKER_VERSION = "rewards-ranker/v1";
+export const MIN_SCORING_SLOT_CAP_USD = 0.01;
 export const MAX_SCORING_SLOT_CAP_USD = 1_000_000;
 
 export type RewardsExclusionReason =
@@ -192,7 +193,8 @@ function isFinitePositive(n: number | null | undefined): n is number {
 
 function roundTo(n: number, decimals: number): number {
 	if (!Number.isFinite(n)) return 0;
-	return Number(n.toFixed(decimals));
+	const rounded = Number(n.toFixed(decimals));
+	return rounded === 0 ? 0 : rounded;
 }
 
 /**
@@ -333,7 +335,7 @@ export function rankRewardsMarkets(
 	const slotCapUsd =
 		request.scoringSlotCapUsd !== undefined &&
 		Number.isFinite(request.scoringSlotCapUsd) &&
-		request.scoringSlotCapUsd > 0 &&
+		request.scoringSlotCapUsd >= MIN_SCORING_SLOT_CAP_USD &&
 		request.scoringSlotCapUsd <= MAX_SCORING_SLOT_CAP_USD
 			? request.scoringSlotCapUsd
 			: config.defaultScoringSlotCapUsd;
@@ -364,6 +366,7 @@ export function rankRewardsMarkets(
 			!isFinitePositive(candidate.dailyRateUsd) ||
 			!isFinitePositive(candidate.maxSpreadCents) ||
 			!isFinitePositive(candidate.minSizeShares) ||
+			candidate.minSizeShares < 0.01 ||
 			candidate.bids.length === 0 ||
 			candidate.asks.length === 0
 		) {

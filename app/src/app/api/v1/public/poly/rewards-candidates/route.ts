@@ -27,6 +27,7 @@ import { EVENT_NAMES } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
 
+const MIN_SLOT_CAP_USD = 0.01;
 const MAX_SLOT_CAP_USD = 1_000_000;
 const MIN_LIMIT = 1;
 const MAX_LIMIT = 50;
@@ -34,7 +35,9 @@ const MAX_LIMIT = 50;
 function parseSlotCapParam(raw: string | null): number | undefined | "invalid" {
 	if (raw === null || raw.trim() === "") return undefined;
 	const n = Number(raw);
-	if (!Number.isFinite(n) || n <= 0 || n > MAX_SLOT_CAP_USD) return "invalid";
+	if (!Number.isFinite(n) || n < MIN_SLOT_CAP_USD || n > MAX_SLOT_CAP_USD) {
+		return "invalid";
+	}
 	return n;
 }
 

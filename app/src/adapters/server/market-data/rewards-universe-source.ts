@@ -65,7 +65,7 @@ const SPORTS_PREFIXES = [
 ] as const;
 
 const SPORTS_TOKEN_RE =
-	/\b(?:nba|nfl|nhl|mlb|mls|wnba|ncaa|ncaab|ncaaf|cfp|epl|ucl|ufc|pga|lpga|atp|wta|fifa|premier league|champions league|la liga|bundesliga|serie a|ligue 1|super bowl|world series|stanley cup|nba finals|rookie of the year|mvp|heisman|ballon d or|world cup|formula 1|f1|grand prix|wimbledon|us open|french open|australian open|masters tournament|regular season|playoffs|national championship|counter strike|dota 2|league of legends|valorant)\b/;
+	/\b(?:nba|nfl|nhl|mlb|mls|wnba|ncaa|ncaab|ncaaf|cfp|epl|ucl|ufc|pga|lpga|atp|wta|fifa|nfc|afc|pro football|premier league|champions league|la liga|bundesliga|serie a|ligue 1|super bowl|world series|stanley cup|nba finals|rookie of the year|mvp|heisman|ballon dor|ballon d or|world cup|formula 1|f1|grand prix|wimbledon|us open|french open|australian open|masters tournament|regular season|playoffs|national championship|counter strike|dota 2|league of legends|valorant)\b/;
 
 const WEATHER_CATEGORY_RE =
 	/\b(?:highest temperature|temperature in|rainfall|rain|snowfall|snow|precipitation|weather|fahrenheit|celsius)\b/;
@@ -208,6 +208,13 @@ function toFiniteNumber(val: number | string | null | undefined): number | null 
 	return Number.isFinite(n) ? n : null;
 }
 
+function toNonNegativeNumber(
+	val: number | string | null | undefined,
+): number | null {
+	const n = toFiniteNumber(val);
+	return n !== null && n >= 0 ? n : null;
+}
+
 function parseJsonStringTuple(
 	raw: string | null | undefined,
 ): readonly [string, string] | null {
@@ -231,7 +238,7 @@ function parseJsonStringTuple(
 }
 
 function normalizeTokenText(raw: string): string {
-	return raw.toLowerCase().replace(/[-_]+/g, " ");
+	return raw.toLowerCase().replace(/['’]+/g, "").replace(/[-_]+/g, " ");
 }
 
 export function isSportsMarket(
@@ -393,9 +400,9 @@ export function createRewardsUniverseSource(
 			feesEnabled: m.feesEnabled ?? null,
 			closed: m.closed ?? null,
 			endDateMs: Number.isFinite(endDateMs) ? endDateMs : null,
-			volume24hUsd: toFiniteNumber(m.volume24hr),
+			volume24hUsd: toNonNegativeNumber(m.volume24hr),
 			liquidityUsd:
-				toFiniteNumber(m.liquidityNum) ?? toFiniteNumber(m.liquidity),
+				toNonNegativeNumber(m.liquidityNum) ?? toNonNegativeNumber(m.liquidity),
 		};
 	}
 
@@ -428,9 +435,10 @@ export function createRewardsUniverseSource(
 			})();
 
 			// Source 2: Top 200 active Gamma markets across two 100-row pages (Gamma caps limit=100).
-			const gammaTopPromise = (async (): Promise<
-				Map<string, RawRewardSeed>
-			> => {
+			const gammaTopPromise = (async (): Promise<{
+				seeds: Map<string, RawRewardSeed>;
+				partialFailure: boolean;
+			}> => {
 				const local = new Map<string, RawRewardSeed>();
 				const pageRes = await Promise.allSettled([
 					fetchJsonWithTimeout(
@@ -456,7 +464,7 @@ export function createRewardsUniverseSource(
 					}
 				}
 				if (okPages === 0) throw new Error("gamma_markets_not_array");
-				return local;
+				return { seeds: local, partialFailure: okPages < pageRes.length };
 			})();
 
 			// Source 3: CLOB /sampling-markets page 1 for lower-volume non-sports gems.
@@ -558,7 +566,10 @@ export function createRewardsUniverseSource(
 				for (const [cid, seed] of weatherRes.value) seeds.set(cid, seed);
 			}
 			if (gammaTopRes?.status === "fulfilled") {
-				for (const [cid, seed] of gammaTopRes.value) {
+				if (gammaTopRes.value.partialFailure) {
+					warnings.push("gamma_markets_page_partial_failure");
+				}
+				for (const [cid, seed] of gammaTopRes.value.seeds) {
 					if (!seeds.has(cid)) seeds.set(cid, seed);
 				}
 			}
@@ -606,6 +617,8 @@ export function createRewardsUniverseSource(
 						marketSlug: string | null;
 						volume24hUsd: number | null;
 						liquidityUsd: number | null;
+						closed: boolean | null;
+						acceptingOrders: boolean | null;
 					}
 				>();
 				let hydrateFailures = 0;
@@ -630,9 +643,12 @@ export function createRewardsUniverseSource(
 								hydrated.set(m.conditionId, {
 									eventSlug: m.events?.[0]?.slug?.trim() || null,
 									marketSlug: m.slug?.trim() || null,
-									volume24hUsd: toFiniteNumber(m.volume24hr),
+									volume24hUsd: toNonNegativeNumber(m.volume24hr),
 									liquidityUsd:
-										toFiniteNumber(m.liquidityNum) ?? toFiniteNumber(m.liquidity),
+										toNonNegativeNumber(m.liquidityNum) ??
+										toNonNegativeNumber(m.liquidity),
+									closed: m.closed ?? null,
+									acceptingOrders: m.acceptingOrders ?? null,
 								});
 							}
 							return true;
@@ -663,11 +679,19 @@ export function createRewardsUniverseSource(
 								nextMarketSlug,
 								seed.question,
 							),
+							closed: meta.closed ?? seed.closed,
 							volume24hUsd: meta.volume24hUsd ?? seed.volume24hUsd,
 							liquidityUsd: meta.liquidityUsd ?? seed.liquidityUsd,
 						};
 					})
-					.filter((seed) => !seed.isSports);
+					.filter((seed) => {
+						const meta = hydrated.get(seed.conditionId);
+						return (
+							!seed.isSports &&
+							seed.closed !== true &&
+							meta?.acceptingOrders !== false
+						);
+					});
 			}
 
 			let bookFailures = 0;

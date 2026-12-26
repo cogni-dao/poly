@@ -19,6 +19,7 @@ export {
 	computeQuadraticDistanceFactor,
 	type JumpRiskSummary,
 	MAX_SCORING_SLOT_CAP_USD,
+	MIN_SCORING_SLOT_CAP_USD,
 	REWARDS_RANKER_CONFIG,
 	REWARDS_RANKER_VERSION,
 	type RewardsBookLevel,
