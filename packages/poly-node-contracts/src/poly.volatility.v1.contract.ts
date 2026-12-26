@@ -73,6 +73,7 @@ export const PolyVolatilityMarketSchema = z.object({
 	marketSlug: z.string().nullable(),
 	question: z.string().min(1),
 	polymarketUrl: z.string().url(),
+	polymarketUsUrl: z.string().url().nullable().optional(),
 	marketClass: PolyVolatilityMarketClassSchema,
 	sportOrAsset: z.string().min(1),
 	marketType: z.string().min(1),

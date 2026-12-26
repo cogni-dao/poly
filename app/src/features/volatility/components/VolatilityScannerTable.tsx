@@ -25,6 +25,10 @@ import {
 	TableHeader,
 	TableRow,
 } from "@/components";
+import {
+	buildJurisdictionVenueLinks,
+	type SiteJurisdiction,
+} from "@/shared/geo/venue-links";
 import { cn } from "@/shared/util/cn";
 import type { LiveMarketQuote } from "../hooks/usePolymarketLiveFeed";
 import { AnimatedNumber } from "./AnimatedNumber";
@@ -50,6 +54,7 @@ export interface VolatilityScannerTableProps {
 	readonly markets: readonly PolyVolatilityMarket[];
 	readonly heroConditionId: string | null;
 	readonly nowMs: number;
+	readonly effectiveJurisdiction?: SiteJurisdiction;
 	readonly quotesByConditionId?: Readonly<Record<string, LiveMarketQuote>>;
 	readonly onSelectMarket: (conditionId: string) => void;
 }
@@ -67,6 +72,7 @@ export function VolatilityScannerTable({
 	markets,
 	heroConditionId,
 	nowMs,
+	effectiveJurisdiction = "global",
 	quotesByConditionId,
 	onSelectMarket,
 }: VolatilityScannerTableProps): ReactElement {
@@ -164,6 +170,13 @@ export function VolatilityScannerTable({
 							const liveMid =
 								quotesByConditionId?.[market.conditionId]?.mid ?? market.mid;
 							const clockLabel = formatLiveClock(market.period, market.clock);
+							const venueLinks = buildJurisdictionVenueLinks({
+								jurisdiction: effectiveJurisdiction,
+								eventSlug: market.eventSlug,
+								marketSlug: market.marketSlug,
+								polymarketUrl: market.polymarketUrl,
+								polymarketUsUrl: market.polymarketUsUrl,
+							});
 							return (
 								<TableRow
 									key={market.conditionId}
@@ -224,11 +237,11 @@ export function VolatilityScannerTable({
 														{market.question}
 													</span>
 													<a
-														href={market.polymarketUrl}
+														href={venueLinks.polymarketUrl}
 														target="_blank"
 														rel="noopener noreferrer"
 														onClick={(event) => event.stopPropagation()}
-														aria-label={`Open ${market.question} on Polymarket`}
+														aria-label={`Open ${market.question} on ${venueLinks.polymarketLabel}`}
 														className="shrink-0 text-slate-500 transition-colors hover:text-sky-300"
 													>
 														<ArrowUpRight

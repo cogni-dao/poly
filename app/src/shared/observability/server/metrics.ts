@@ -336,6 +336,64 @@ export const polyPolymarketHttpResponsesTotal = getOrCreateCounter(
 );
 
 // =============================================================================
+// User-boundary geo/domain alignment (task.1791071341): zero raw IPs; closed
+// label sets pre-zeroed at boot so poly.geo-domain-alignment@1 sees series.
+// =============================================================================
+
+export const polyGeoDomainAccessTotal = getOrCreateCounter(
+  "poly_geo_domain_access_total",
+  "Incoming request country-vs-domain alignment outcomes (no raw IPs; closed label sets)",
+  ["site_jurisdiction", "alignment", "action"] as const
+);
+
+for (const labels of [
+  { site_jurisdiction: "global", alignment: "aligned", action: "pass" },
+  {
+    site_jurisdiction: "global",
+    alignment: "internal_or_unknown",
+    action: "pass",
+  },
+  {
+    site_jurisdiction: "global",
+    alignment: "misaligned_blocked",
+    action: "block_451",
+  },
+  {
+    site_jurisdiction: "global",
+    alignment: "misaligned_blocked",
+    action: "redirect_us",
+  },
+  {
+    site_jurisdiction: "global",
+    alignment: "misaligned_served",
+    action: "header_us_fallback",
+  },
+  { site_jurisdiction: "us", alignment: "aligned", action: "pass" },
+  {
+    site_jurisdiction: "us",
+    alignment: "internal_or_unknown",
+    action: "pass",
+  },
+  {
+    site_jurisdiction: "us",
+    alignment: "misaligned_blocked",
+    action: "block_451",
+  },
+  {
+    site_jurisdiction: "us",
+    alignment: "misaligned_blocked",
+    action: "redirect_global",
+  },
+  {
+    site_jurisdiction: "us",
+    alignment: "misaligned_served",
+    action: "header_global_fallback",
+  },
+] as const) {
+  polyGeoDomainAccessTotal.inc(labels, 0);
+}
+
+// =============================================================================
 // BYO-AI Auth Metrics (alertable — critical auth path)
 // =============================================================================
 

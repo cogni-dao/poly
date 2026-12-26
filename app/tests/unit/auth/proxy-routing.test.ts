@@ -30,13 +30,18 @@ vi.mock("@/auth", () => ({
 // Perimeter observability — keep this a true unit (no pino/prom-client) and
 // capture the denial event the proxy emits before any route handler runs.
 const mockLoggerInfo = vi.fn();
+const mockGeoInc = vi.hoisted(() => vi.fn());
 vi.mock("@/shared/observability", async () => ({
 	createRequestContext: (
 		await import(
 			"../../../../packages/node-shared/src/observability/context/factory"
 		)
 	).createRequestContext,
-	EVENT_NAMES: { AUTH_PERIMETER_DENIED: "auth.perimeter.denied" },
+	EVENT_NAMES: {
+		AUTH_PERIMETER_DENIED: "auth.perimeter.denied",
+		POLY_GEO_DOMAIN_ACCESS: "poly.geo.domain_access",
+		POLY_GEO_SELF_TEST: "poly.geo.self_test",
+	},
 	makeLogger: () => {
 		const logger = { info: mockLoggerInfo, warn: vi.fn(), child: () => logger };
 		return logger;
@@ -45,6 +50,7 @@ vi.mock("@/shared/observability", async () => ({
 	logRequestEnd: vi.fn(),
 	httpRequestsTotal: { inc: vi.fn() },
 	httpRequestDurationMs: { observe: vi.fn() },
+	polyGeoDomainAccessTotal: { inc: mockGeoInc },
 	statusBucket: (status: number) => `${Math.floor(status / 100)}xx`,
 }));
 vi.mock("@/shared/config", () => ({
@@ -238,8 +244,11 @@ describe("proxy — API route protection", () => {
 		const res = await proxy(makeRequest("/api/v1/users/me"));
 
 		expect(res.status).toBe(401);
-		expect(mockLoggerInfo).toHaveBeenCalledTimes(1);
-		const [fields, msg] = mockLoggerInfo.mock.calls[0];
+		const denialCalls = mockLoggerInfo.mock.calls.filter(
+			([, msg]) => msg === "auth.perimeter.denied",
+		);
+		expect(denialCalls).toHaveLength(1);
+		const [fields, msg] = denialCalls[0] as [Record<string, unknown>, string];
 		expect(msg).toBe("auth.perimeter.denied");
 		expect(fields).toMatchObject({
 			event: "auth.perimeter.denied",
@@ -258,7 +267,10 @@ describe("proxy — API route protection", () => {
 		const res = await proxy(makeAgentRequest("/api/v1/cognition"));
 
 		expect(res.status).toBe(200);
-		expect(mockLoggerInfo).not.toHaveBeenCalled();
+		const denialCalls = mockLoggerInfo.mock.calls.filter(
+			([, msg]) => msg === "auth.perimeter.denied",
+		);
+		expect(denialCalls).toHaveLength(0);
 	});
 
 	it("allows authenticated on /api/v1/*", async () => {
@@ -553,5 +565,112 @@ describe("qualification route body admission", () => {
 		);
 		const deadline = qualificationRun.mock.calls[0]?.[2] as number;
 		expect(deadline).toBeLessThanOrEqual(Date.now() + 19000);
+	});
+});
+
+describe("proxy — user-boundary geo/domain awareness (task.1791071341)", () => {
+	beforeEach(() => {
+		mockGetToken.mockReset();
+		mockLoggerInfo.mockReset();
+		mockGeoInc.mockReset();
+		delete process.env.POLY_GEO_REDIRECT_ENABLED;
+		delete process.env.POLY_TRUST_CLOUDFLARE_HEADERS;
+	});
+
+	it("keeps /volatility public, strips spoofed x-poly-* headers, and logs zero raw IPs", async () => {
+		mockGetToken.mockResolvedValue(null);
+		const res = await proxy(
+			new NextRequest(new URL("/volatility", "https://poly.cognidao.org"), {
+				headers: {
+					"x-real-ip": "8.8.8.8",
+					"x-poly-effective-jurisdiction": "global",
+					"x-poly-country-class": "allowed",
+				},
+			}),
+		);
+		expect(res.status).toBe(200);
+		expect(mockGetToken).not.toHaveBeenCalled();
+		expect(res.headers.get("x-poly-site-jurisdiction")).toBe("global");
+		expect(
+			res.headers.get("x-middleware-request-x-poly-effective-jurisdiction"),
+		).toBe("us");
+		expect(res.headers.get("x-middleware-request-x-poly-country-class")).toBe(
+			"us",
+		);
+		expect(JSON.stringify(mockLoggerInfo.mock.calls)).not.toContain("8.8.8.8");
+	});
+
+	it("451-blocks US trading open writes and allows DELETE auto-wrap revoke", async () => {
+		const blocked = await proxy(
+			new NextRequest(
+				new URL("/api/v1/poly/wallet/connect", "https://poly.cognidao.org"),
+				{ method: "POST", headers: { "x-real-ip": "8.8.8.8" } },
+			),
+		);
+		expect(blocked.status).toBe(451);
+		expect(await blocked.json()).toMatchObject({
+			error: "region_restricted",
+			country: "US",
+			tier: "us",
+		});
+
+		mockGetToken.mockResolvedValue({ id: "user-1" });
+		const revoke = await proxy(
+			new NextRequest(
+				new URL(
+					"/api/v1/poly/wallet/auto-wrap/consent",
+					"https://poly.cognidao.org",
+				),
+				{ method: "DELETE", headers: { "x-real-ip": "8.8.8.8" } },
+			),
+		);
+		expect(revoke.status).toBe(200);
+	});
+
+	it("307-redirects US page reads to poly-us.cognidao.org when redirect flag is true", async () => {
+		process.env.POLY_GEO_REDIRECT_ENABLED = "true";
+		const res = await proxy(
+			new NextRequest(
+				new URL("/volatility?tab=crypto", "https://poly.cognidao.org"),
+				{ headers: { "x-real-ip": "8.8.8.8" } },
+			),
+		);
+		expect(res.status).toBe(307);
+		expect(res.headers.get("cache-control")).toBe("no-store");
+		expect(res.headers.get("location")).toBe(
+			"https://poly-us.cognidao.org/volatility?tab=crypto",
+		);
+	});
+
+	it.each(["//evil.com", "/\\evil.com", "/volatility/../..//evil.com"])(
+		"pins 307 redirect origin against open-redirect path %s",
+		async (badPath) => {
+			process.env.POLY_GEO_REDIRECT_ENABLED = "true";
+			const req = new NextRequest(`https://poly.cognidao.org${badPath}`, {
+				headers: { "x-real-ip": "8.8.8.8" },
+			});
+			const res = await proxy(req);
+			expect(res.status).toBe(307);
+			expect(res.headers.get("cache-control")).toBe("no-store");
+			const location = res.headers.get("location") ?? "";
+			expect(new URL(location).origin).toBe("https://poly-us.cognidao.org");
+		},
+	);
+
+	it("records misaligned_served (not redirect_us) for non-GET/HEAD page_read when redirect flag is true", async () => {
+		process.env.POLY_GEO_REDIRECT_ENABLED = "true";
+		mockGeoInc.mockClear();
+		const res = await proxy(
+			new NextRequest(new URL("/volatility", "https://poly.cognidao.org"), {
+				method: "POST",
+				headers: { "x-real-ip": "8.8.8.8" },
+			}),
+		);
+		expect(res.status).toBe(200);
+		expect(mockGeoInc).toHaveBeenCalledWith({
+			site_jurisdiction: "global",
+			alignment: "misaligned_served",
+			action: "header_us_fallback",
+		});
 	});
 });
