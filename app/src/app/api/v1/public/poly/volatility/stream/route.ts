@@ -141,6 +141,13 @@ export const GET = wrapPublicRoute(
 
 			const initialEnvelopes =
 				await kalshiStream.getSnapshotEnvelopes(conditionIds);
+			if (request.signal.aborted) {
+				release();
+				return new NextResponse(null, {
+					status: 204,
+					headers: { "Cache-Control": "no-store" },
+				});
+			}
 
 			const stream = new ReadableStream<Uint8Array>({
 				start(controller) {
@@ -167,6 +174,7 @@ export const GET = wrapPublicRoute(
 							envelopes: initialEnvelopes,
 						}),
 					);
+					if (released) return;
 
 					unsubscribe = kalshiStream.subscribeUpdates(
 						(conditionId, envelope) => {

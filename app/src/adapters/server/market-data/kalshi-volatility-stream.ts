@@ -180,7 +180,6 @@ export function createKalshiVolatilityStream(
 			}) as PredictionVenueQuoteEnvelope;
 			void config.bus.publishQuote(match.conditionId, env);
 		});
-		wsClient.start();
 	}
 
 	async function refreshCatalog(
@@ -191,6 +190,7 @@ export function createKalshiVolatilityStream(
 		const top = markets.slice(0, MAX_MATCHED_CANDIDATES);
 		const candidates: PolyMatchCandidate[] = top.map((m) => {
 			outcomesByCondition.set(m.conditionId, m.outcomes);
+			const parsedEnd = m.endDateIso ? Date.parse(m.endDateIso) : Number.NaN;
 			return {
 				conditionId: m.conditionId,
 				marketClass: m.marketClass,
@@ -198,7 +198,7 @@ export function createKalshiVolatilityStream(
 				marketType: m.marketType,
 				question: m.question,
 				outcomes: m.outcomes,
-				endDateMs: m.endDateIso ? Date.parse(m.endDateIso) : null,
+				endDateMs: Number.isFinite(parsedEnd) ? parsedEnd : null,
 			};
 		});
 		const activeIds = new Set(top.map((m) => m.conditionId));
@@ -227,7 +227,11 @@ export function createKalshiVolatilityStream(
 		matchesByCondition = matched;
 		conditionsByTicker = reverse;
 
-		wsClient.subscribeTickers([...reverse.keys()]);
+		const tickers = [...reverse.keys()];
+		if (tickers.length > 0 && wsClient.getState() === "disabled") {
+			wsClient.start();
+		}
+		wsClient.subscribeTickers(tickers);
 		await config.bus.pruneMissing(activeIds);
 
 		// Seed Redis/in-memory bus with REST quotes for newly matched markets.
@@ -266,6 +270,7 @@ export function createKalshiVolatilityStream(
 		if (!adapter || !wsClient) return;
 		if (nowMs - lastCatalogRefreshMs < CATALOG_REFRESH_TTL_MS) return;
 		if (!refreshInFlight) {
+			lastCatalogRefreshMs = nowMs;
 			refreshInFlight = refreshCatalog(markets, nowMs)
 				.catch(() => {
 					config.logger.warn(
@@ -371,10 +376,16 @@ export function createKalshiVolatilityStream(
 		return conditionIds.map((cid) => {
 			const found = busQuotes.get(cid);
 			if (found) return degradeIfStale(found, ts);
-			return unavailableKalshi(
-				cid,
-				outcomesByCondition.get(cid) ?? ["Yes", "No"],
-			);
+			const outcomes = outcomesByCondition.get(cid) ?? ["Yes", "No"];
+			if (matchesByCondition.has(cid)) {
+				return unavailableKalshi(cid, outcomes);
+			}
+			return buildKalshiVenueEnvelope({
+				conditionId: cid,
+				outcomes,
+				status: "unmatched",
+				unavailabilityReason: "no_confident_match",
+			}) as PredictionVenueQuoteEnvelope;
 		});
 	}
 

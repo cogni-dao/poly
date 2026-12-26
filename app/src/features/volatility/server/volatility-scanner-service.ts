@@ -743,7 +743,10 @@ export function createVolatilityScannerService(
 					}
 				}
 			} catch {
-				// Degrade honestly: snapshot retains core Polymarket markets without venues[].
+				deps.logger.warn(
+					{ event: deps.scanEventName, outcome: "venue_envelopes_degraded" },
+					"venue envelope resolution failed; returning core polymarket snapshot",
+				);
 			}
 		}
 

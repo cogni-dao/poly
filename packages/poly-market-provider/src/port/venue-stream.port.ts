@@ -226,6 +226,12 @@ export function buildKalshiVenueUrl(seriesTicker: string | null | undefined): {
 	return { url: KALSHI_FALLBACK_URL, isExactMarketUrl: false };
 }
 
+function safeConfidence(n: number | null | undefined): number | null {
+	return typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1
+		? n
+		: null;
+}
+
 export function buildKalshiVenueEnvelope(input: {
 	readonly conditionId: string;
 	readonly outcomes: readonly [string, string];
@@ -266,20 +272,13 @@ export function buildKalshiVenueEnvelope(input: {
 					? input.asOfMs
 					: null,
 			invertedFromVenue: invert,
-			matchConfidence:
-				typeof input.matchConfidence === "number" &&
-				Number.isFinite(input.matchConfidence) &&
-				input.matchConfidence >= 0 &&
-				input.matchConfidence <= 1
-					? input.matchConfidence
-					: null,
+			matchConfidence: safeConfidence(input.matchConfidence),
 			matchKey: input.matchKey ?? null,
 			attribution: {
 				label: "Kalshi",
-				url: input.status === "unmatched" ? KALSHI_FALLBACK_URL : link.url,
+				url: KALSHI_FALLBACK_URL,
 				jurisdictionScope: "us",
-				isExactMarketUrl:
-					input.status === "unmatched" ? false : link.isExactMarketUrl,
+				isExactMarketUrl: false,
 			},
 			unavailabilityReason:
 				input.unavailabilityReason ??
@@ -315,13 +314,13 @@ export function buildKalshiVenueEnvelope(input: {
 					? input.asOfMs
 					: null,
 			invertedFromVenue: invert,
-			matchConfidence: input.matchConfidence ?? null,
+			matchConfidence: safeConfidence(input.matchConfidence),
 			matchKey: input.matchKey ?? null,
 			attribution: {
 				label: "Kalshi",
-				url: link.url,
+				url: KALSHI_FALLBACK_URL,
 				jurisdictionScope: "us",
-				isExactMarketUrl: link.isExactMarketUrl,
+				isExactMarketUrl: false,
 			},
 			unavailabilityReason: "invalid_book",
 		};
@@ -345,7 +344,7 @@ export function buildKalshiVenueEnvelope(input: {
 				? input.asOfMs
 				: null,
 		invertedFromVenue: invert,
-		matchConfidence: input.matchConfidence ?? null,
+		matchConfidence: safeConfidence(input.matchConfidence),
 		matchKey: input.matchKey ?? null,
 		attribution: {
 			label: "Kalshi",

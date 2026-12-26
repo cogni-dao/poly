@@ -204,7 +204,15 @@ export class KalshiWsClient implements VenueStreamPort {
 		} else if (!this.stopped && this.desiredTickers.size > 0 && !this.socket) {
 			this.connect();
 		}
-		this.resetIdleWatchdog();
+		// Never reset an active idle timer on catalog refresh — only arm when idle or clear when empty.
+		if (this.desiredTickers.size === 0) {
+			if (this.idleTimer) {
+				clearTimeout(this.idleTimer);
+				this.idleTimer = null;
+			}
+		} else if (!this.idleTimer) {
+			this.resetIdleWatchdog();
+		}
 	}
 
 	start(): void {
@@ -377,12 +385,16 @@ export class KalshiWsClient implements VenueStreamPort {
 	}
 
 	private sendCommand(payload: Record<string, unknown>): void {
-		if (!this.socket || this.socket.readyState !== 1) return;
-		this.socket.send(JSON.stringify(payload));
+		if (this.socket?.readyState !== 1) return;
+		try {
+			this.socket.send(JSON.stringify(payload));
+		} catch {
+			// Ignore close-race send errors; close handler resets subscription state.
+		}
 	}
 
 	private reconcileSubscriptions(): void {
-		if (!this.socket || this.socket.readyState !== 1) return;
+		if (this.socket?.readyState !== 1) return;
 
 		if (this.sid === null) {
 			if (this.subscribeInFlight || this.desiredTickers.size === 0) return;
@@ -479,6 +491,17 @@ export class KalshiWsClient implements VenueStreamPort {
 		const bestBid = parseOptionalFloat(frame.msg.yes_bid_dollars);
 		const bestAsk = parseOptionalFloat(frame.msg.yes_ask_dollars);
 		const lastPrice = parseOptionalFloat(frame.msg.price_dollars);
+		const hasValidPair =
+			bestBid !== null &&
+			bestAsk !== null &&
+			bestBid >= 0 &&
+			bestAsk <= 1 &&
+			bestAsk >= bestBid &&
+			!(bestBid === bestAsk && (bestBid === 0 || bestBid === 1));
+		const hasValidLast = lastPrice !== null && lastPrice > 0 && lastPrice < 1;
+		if (!hasValidPair && !hasValidLast) {
+			return;
+		}
 		const volumeUsd = parseOptionalFloat(frame.msg.volume_fp);
 		const liquidityUsd = parseOptionalFloat(frame.msg.liquidity_dollars);
 		const rawTs = parseOptionalFloat(frame.msg.ts);
@@ -492,16 +515,20 @@ export class KalshiWsClient implements VenueStreamPort {
 		const update: VenueTickerUpdate = {
 			venue: "kalshi",
 			venueMarketId: ticker,
-			bestBid,
-			bestAsk,
-			lastPrice,
+			bestBid: hasValidPair ? bestBid : null,
+			bestAsk: hasValidPair ? bestAsk : null,
+			lastPrice: hasValidLast ? lastPrice : null,
 			volumeUsd,
 			liquidityUsd,
 			asOfMs,
 		};
 		this.latestQuotes.set(ticker, update);
 		for (const listener of this.listeners) {
-			listener(update);
+			try {
+				listener(update);
+			} catch {
+				// Isolate listener failures.
+			}
 		}
 	}
 }

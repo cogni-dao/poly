@@ -108,11 +108,15 @@ describe("volatility-redis-bus", () => {
 		expect(kvErrors.length).toBeGreaterThan(0);
 		expect(subErrors.length).toBeGreaterThan(0);
 		expect(kv.expire).toHaveBeenCalledWith(VOLATILITY_KALSHI_HASH_KEY, 120);
-		expect(received.length).toBeGreaterThanOrEqual(2);
+		// Exactly 3 published messages (c1@0.5, c1@0.6, c2@0.4), zero double-delivery.
+		expect(received.length).toBe(3);
 
 		await bus.pruneMissing(new Set(["c1"]));
 		expect(kvStore.has("c2")).toBe(false);
 		expect((await bus.getQuotes(["c1", "c2"])).has("c1")).toBe(true);
+		// Authoritative Redis empty result must not return stale local memory.
+		kvStore.clear();
+		expect((await bus.getQuotes(["c1"])).size).toBe(0);
 		unsub();
 		bus.close();
 	});

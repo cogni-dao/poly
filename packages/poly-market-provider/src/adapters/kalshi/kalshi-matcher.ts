@@ -10,8 +10,10 @@
  * Invariants:
  *   - BIDIRECTIONAL_UNIQUE: >1 Kalshi per Poly OR >1 Poly per Kalshi fails
  *     closed (`unmatched` / `no_confident_match`).
- *   - CRYPTO_15M_ONLY: requires `marketType === "updown_15m"` to prevent
- *     boundary collisions across 5m/15m/1h/4h durations.
+ *   - EXACT_TEAM_PAIR: sports matches require BOTH normalized teams to match
+ *     distinctly (never token overlap with digits/shared city words).
+ *   - CRYPTO_15M_ONLY: requires `marketType === "updown_15m"` and explicit
+ *     unambiguous Up/Down polarity (never matches "up or down" ambiguously).
  *   - SAME_UTC_GAME_DATE: sports matches require matching UTC calendar date.
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/maximum-volatility-radar,
@@ -55,12 +57,11 @@ export interface KalshiMarketMatch {
 	readonly rawMarket: KalshiRawMarket;
 }
 
-const STOP_WORDS = new Set([
+const CITY_AND_STOP_WORDS = new Set([
 	"will",
 	"the",
 	"win",
 	"beat",
-	"vs",
 	"game",
 	"match",
 	"to",
@@ -70,6 +71,7 @@ const STOP_WORDS = new Set([
 	"total",
 	"points",
 	"goals",
+	"winner",
 	"o",
 	"u",
 	"yes",
@@ -91,14 +93,84 @@ const STOP_WORDS = new Set([
 	"an",
 	"1h",
 	"2h",
+	"los",
+	"angeles",
+	"new",
+	"york",
+	"golden",
+	"state",
+	"san",
+	"antonio",
+	"francisco",
+	"diego",
+	"jose",
+	"bay",
+	"city",
+	"oklahoma",
+	"salt",
+	"lake",
+	"kansas",
+	"tampa",
+	"green",
+	"st",
+	"louis",
+	"las",
+	"vegas",
+	"ft",
+	"fort",
+	"north",
+	"south",
+	"west",
+	"east",
+	"portland",
+	"trail",
 ]);
 
-function normalizeTokens(text: string): string[] {
+function normalizeTeamTokens(text: string): string[] {
 	return text
 		.toLowerCase()
-		.replace(/[^a-z0-9\s]/g, " ")
+		.replace(/\([^)]*\)/g, " ")
+		.replace(/\d+(?:\.\d+)?/g, " ")
+		.replace(/[^a-z\s]/g, " ")
 		.split(/\s+/)
-		.filter((tok) => tok.length >= 3 && !STOP_WORDS.has(tok));
+		.filter((tok) => tok.length >= 3 && !CITY_AND_STOP_WORDS.has(tok));
+}
+
+function parseTeamPair(rawTitle: string): [string[], string[]] | null {
+	const beforeColon = rawTitle.split(":")[0] ?? rawTitle;
+	const cleaned = beforeColon
+		.replace(/\b(?:spread|total|o\/u|over\/under|moneyline|winner)\b.*$/i, "")
+		.replace(/\?+$/, "")
+		.trim();
+	const parts = cleaned.split(/\s+(?:vs\.?|@|at)\s+/i);
+	if (parts.length !== 2) return null;
+	const left = normalizeTeamTokens(parts[0] ?? "");
+	const right = normalizeTeamTokens(parts[1] ?? "");
+	if (left.length === 0 || right.length === 0) return null;
+	return [left, right];
+}
+
+function teamSidesMatch(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length === 0 || b.length === 0) return false;
+	const setA = new Set(a);
+	const setB = new Set(b);
+	// Require exact mascot/club overlap (every distinctive token of the shorter side matches).
+	const [smaller, larger] =
+		setA.size <= setB.size ? [setA, setB] : [setB, setA];
+	for (const tok of smaller) {
+		if (!larger.has(tok)) return false;
+	}
+	return true;
+}
+
+function teamPairsEqual(
+	p: readonly [string[], string[]],
+	k: readonly [string[], string[]],
+): boolean {
+	return (
+		(teamSidesMatch(p[0], k[0]) && teamSidesMatch(p[1], k[1])) ||
+		(teamSidesMatch(p[0], k[1]) && teamSidesMatch(p[1], k[0]))
+	);
 }
 
 function utcDateKey(ms: number): string {
@@ -143,7 +215,7 @@ function extractKalshiSportsKind(
 
 function extractLineNumber(text: string): number | null {
 	const match = text.match(/([+-]?\d+(?:\.\d+)?)\s*(?:\)|$|\s)/);
-	if (!match || !match[1]) return null;
+	if (!match?.[1]) return null;
 	const val = Number.parseFloat(match[1]);
 	return Number.isFinite(val) ? val : null;
 }
@@ -191,7 +263,50 @@ function inferSeriesTicker(market: KalshiRawMarket): string {
 
 function resolveCryptoSeries(sportOrAsset: string): string | null {
 	const key = sportOrAsset.trim().toLowerCase();
-	return KALSHI_SERIES_BY_CRYPTO[key] ?? null;
+	return Object.prototype.hasOwnProperty.call(KALSHI_SERIES_BY_CRYPTO, key)
+		? (KALSHI_SERIES_BY_CRYPTO[key] ?? null)
+		: null;
+}
+
+function resolveSportSeries(sportOrAsset: string): readonly string[] | null {
+	const key = sportOrAsset.trim().toLowerCase();
+	return Object.prototype.hasOwnProperty.call(KALSHI_SERIES_BY_SPORT, key)
+		? (KALSHI_SERIES_BY_SPORT[key] ?? null)
+		: null;
+}
+
+function detectCryptoYesDirection(
+	kalshi: KalshiRawMarket,
+): "up" | "down" | null {
+	const sub = (kalshi.yes_sub_title ?? "").trim().toLowerCase();
+	const title = kalshi.title.trim().toLowerCase();
+	// Never match ambiguous "up or down" phrasing.
+	const inspect = (text: string): "up" | "down" | null => {
+		if (!text || /\bup\s+or\s+down\b|\babove\s+or\s+below\b/.test(text)) {
+			return null;
+		}
+		const hasUp = /\b(?:price\s+up|up\s+in|higher|above)\b/.test(text);
+		const hasDown = /\b(?:price\s+down|down\s+in|lower|below)\b/.test(text);
+		if (hasUp && !hasDown) return "up";
+		if (hasDown && !hasUp) return "down";
+		return null;
+	};
+	return inspect(sub) ?? inspect(title);
+}
+
+function detectTotalYesSide(kalshi: KalshiRawMarket): "over" | "under" | null {
+	const inspect = (text: string): "over" | "under" | null => {
+		const lower = text.trim().toLowerCase();
+		if (!lower || /\bover\s*[/&]\s*under\b|\bover\s+or\s+under\b/.test(lower)) {
+			return null;
+		}
+		const hasOver = /\bover\b/.test(lower);
+		const hasUnder = /\bunder\b/.test(lower);
+		if (hasOver && !hasUnder) return "over";
+		if (hasUnder && !hasOver) return "under";
+		return null;
+	};
+	return inspect(kalshi.yes_sub_title ?? "") ?? inspect(kalshi.title);
 }
 
 export function requiredKalshiSeriesForCandidates(
@@ -204,8 +319,7 @@ export function requiredKalshiSeriesForCandidates(
 			const series = resolveCryptoSeries(c.sportOrAsset);
 			if (series) needed.add(series);
 		} else {
-			const sport = c.sportOrAsset.trim().toLowerCase();
-			const list = KALSHI_SERIES_BY_SPORT[sport];
+			const list = resolveSportSeries(c.sportOrAsset);
 			if (!list) continue;
 			const kind = extractSportsKind(c.marketType, c.question);
 			if (!kind) continue;
@@ -228,7 +342,13 @@ function scoreSinglePair(
 	const series = inferSeriesTicker(kalshi);
 	const kalshiEndRaw = kalshi.close_time ?? kalshi.expiration_time ?? "";
 	const kalshiEndMs = Date.parse(kalshiEndRaw);
-	if (poly.endDateMs === null || !Number.isFinite(kalshiEndMs)) return null;
+	if (
+		poly.endDateMs === null ||
+		!Number.isFinite(poly.endDateMs) ||
+		!Number.isFinite(kalshiEndMs)
+	) {
+		return null;
+	}
 
 	if (poly.marketClass === "crypto_short") {
 		if (poly.marketType !== "updown_15m") return null;
@@ -236,27 +356,34 @@ function scoreSinglePair(
 		if (!expectedSeries || series !== expectedSeries) return null;
 		if (Math.abs(poly.endDateMs - kalshiEndMs) > 120_000) return null;
 
+		const yesDir = detectCryptoYesDirection(kalshi);
+		if (!yesDir) return null;
+
 		const outcomeA = poly.outcomes[0].trim().toLowerCase();
 		const outcomeB = poly.outcomes[1].trim().toLowerCase();
-		const yesText = (kalshi.yes_sub_title ?? kalshi.title).toLowerCase();
-		let inverted = false;
-		if (outcomeA === "up" || outcomeA === "yes") {
-			if (yesText.includes("down")) inverted = true;
-		} else if (outcomeB === "up" || outcomeB === "yes") {
-			inverted = true;
-		} else {
-			return null;
-		}
+		const aDir =
+			outcomeA === "up" || outcomeA === "yes"
+				? "up"
+				: outcomeA === "down" || outcomeA === "no"
+					? "down"
+					: null;
+		const bDir =
+			outcomeB === "up" || outcomeB === "yes"
+				? "up"
+				: outcomeB === "down" || outcomeB === "no"
+					? "down"
+					: null;
+		if (!aDir || !bDir || aDir === bDir) return null;
+
 		return {
-			inverted,
+			inverted: aDir !== yesDir,
 			confidence: 0.95,
 			key: `crypto15m:${series}:${utcDateKey(kalshiEndMs)}:${Math.round(kalshiEndMs / 60_000)}`,
 		};
 	}
 
-	const sport = poly.sportOrAsset.trim().toLowerCase();
-	const allowedSeries = KALSHI_SERIES_BY_SPORT[sport];
-	if (!allowedSeries || !allowedSeries.includes(series)) return null;
+	const allowedSeries = resolveSportSeries(poly.sportOrAsset);
+	if (!allowedSeries?.includes(series)) return null;
 
 	const polyKind = extractSportsKind(poly.marketType, poly.question);
 	const kalshiKind = extractKalshiSportsKind(series);
@@ -264,13 +391,11 @@ function scoreSinglePair(
 
 	if (utcDateKey(poly.endDateMs) !== utcDateKey(kalshiEndMs)) return null;
 
-	const polyTokens = new Set(normalizeTokens(poly.question));
-	const kalshiTokens = new Set(normalizeTokens(kalshi.title));
-	let overlap = 0;
-	for (const tok of polyTokens) {
-		if (kalshiTokens.has(tok)) overlap += 1;
+	const polyTeams = parseTeamPair(poly.question);
+	const kalshiTeams = parseTeamPair(kalshi.title);
+	if (!polyTeams || !kalshiTeams || !teamPairsEqual(polyTeams, kalshiTeams)) {
+		return null;
 	}
-	if (overlap < 2) return null;
 
 	if (polyKind === "spread" || polyKind === "total") {
 		const polyLine = extractPolyLine(polyKind, poly.question);
@@ -281,24 +406,22 @@ function scoreSinglePair(
 
 	const outcomeA = poly.outcomes[0].trim().toLowerCase();
 	const outcomeB = poly.outcomes[1].trim().toLowerCase();
-	const yesSide = (kalshi.yes_sub_title ?? kalshi.title).toLowerCase();
 
 	let inverted: boolean | null = null;
 	if (polyKind === "total") {
-		if (outcomeA.startsWith("over") && yesSide.includes("over")) {
-			inverted = false;
-		} else if (outcomeA.startsWith("over") && yesSide.includes("under")) {
-			inverted = true;
-		} else if (outcomeB.startsWith("over") && yesSide.includes("over")) {
-			inverted = true;
-		} else if (outcomeB.startsWith("over") && yesSide.includes("under")) {
-			inverted = false;
-		}
+		const yesSide = detectTotalYesSide(kalshi);
+		if (!yesSide) return null;
+		if (outcomeA.startsWith("over")) inverted = yesSide !== "over";
+		else if (outcomeA.startsWith("under")) inverted = yesSide !== "under";
+		else if (outcomeB.startsWith("over")) inverted = yesSide === "over";
+		else if (outcomeB.startsWith("under")) inverted = yesSide === "under";
 	} else {
-		const aTokens = normalizeTokens(outcomeA);
-		const bTokens = normalizeTokens(outcomeB);
-		const aHits = aTokens.some((t) => yesSide.includes(t));
-		const bHits = bTokens.some((t) => yesSide.includes(t));
+		const yesSide = (kalshi.yes_sub_title ?? kalshi.title).toLowerCase();
+		const aTokens = normalizeTeamTokens(outcomeA);
+		const bTokens = normalizeTeamTokens(outcomeB);
+		const yesTokens = normalizeTeamTokens(yesSide);
+		const aHits = aTokens.length > 0 && teamSidesMatch(aTokens, yesTokens);
+		const bHits = bTokens.length > 0 && teamSidesMatch(bTokens, yesTokens);
 		if (aHits && !bHits) inverted = false;
 		else if (bHits && !aHits) inverted = true;
 	}

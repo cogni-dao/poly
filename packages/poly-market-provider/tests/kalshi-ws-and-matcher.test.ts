@@ -109,6 +109,17 @@ describe("venue-stream port & envelope builders", () => {
 		expect(env.attribution.url).toBe(KALSHI_FALLBACK_URL);
 		expect(env.attribution.isExactMarketUrl).toBe(false);
 
+		const unavail = buildKalshiVenueEnvelope({
+			conditionId: "0xabc",
+			outcomes: ["Nuggets", "Warriors"],
+			status: "unavailable",
+			seriesTicker: "KXNBAGAME",
+			matchConfidence: 1.5,
+		});
+		expect(unavail.attribution.url).toBe(KALSHI_FALLBACK_URL);
+		expect(unavail.attribution.isExactMarketUrl).toBe(false);
+		expect(unavail.matchConfidence).toBeNull();
+
 		const polyEnv = buildPolymarketVenueEnvelope({
 			conditionId: "0xabc",
 			outcomes: ["Nuggets", "Warriors"],
@@ -233,6 +244,28 @@ describe("Kalshi normalizer & WS v2 wire protocol", () => {
 			liquidityUsd: null,
 		});
 
+		ws.emit("message", {
+			data: JSON.stringify({
+				type: "ticker",
+				msg: {
+					market_ticker: "T2",
+					yes_bid_dollars: "0.7000",
+					yes_ask_dollars: "0.6000",
+				},
+			}),
+		});
+		ws.emit("message", {
+			data: JSON.stringify({
+				type: "ticker",
+				msg: {
+					market_ticker: "T2",
+					yes_bid_dollars: "0.0000",
+					yes_ask_dollars: "0.0000",
+				},
+			}),
+		});
+		// Invalid crossed and empty 0/0 frames must be dropped without overwriting T2.
+		expect(updates).toHaveLength(1);
 		client.stop();
 		expect(ws.sent[3]).toMatchObject({
 			id: 4,
@@ -260,7 +293,10 @@ describe("Kalshi normalizer & WS v2 wire protocol", () => {
 		client.start();
 		client.subscribeTickers(["T1"]);
 		sockets[0]?.emit("open");
-		vi.advanceTimersByTime(110);
+		vi.advanceTimersByTime(50);
+		// Refreshing tickers must not reset the active idle watchdog.
+		client.subscribeTickers(["T1"]);
+		vi.advanceTimersByTime(60);
 		expect(sockets[0]?.closed[0]).toMatchObject({ code: 4000 });
 		client.stop();
 		vi.useRealTimers();
@@ -307,7 +343,7 @@ describe("deterministic fail-closed Kalshi matcher", () => {
 		expect(matched.get("0x15m")?.kalshiTicker).toBe("KXBTC15M-26DEC260130-30");
 	});
 
-	it("handles orientation flip and bidirectional ambiguity fail-closed", () => {
+	it("handles orientation flip, rejects wrong team-pair/city/date/polarity collisions, and fails closed on ambiguity", () => {
 		const endIso = "2026-12-26T23:00:00Z";
 		const poly: PolyMatchCandidate = {
 			conditionId: "0xnba",
@@ -336,6 +372,88 @@ describe("deterministic fail-closed Kalshi matcher", () => {
 		};
 		const single = matchPolymarketToKalshi([poly], [k1]);
 		expect(single.get("0xnba")?.invertedFromVenue).toBe(true);
+
+		// Wrong opponent sharing one team + numeric line must NOT match.
+		expect(
+			matchPolymarketToKalshi(
+				[poly],
+				[{ ...k1, title: "Nuggets vs Lakers total 235.5" }],
+			).size,
+		).toBe(0);
+
+		// Shared city words ("Los Angeles") must NOT match Lakers vs Clippers.
+		expect(
+			matchPolymarketToKalshi(
+				[
+					{
+						conditionId: "0xlal",
+						marketClass: "sports_esports",
+						sportOrAsset: "NBA",
+						marketType: "moneyline",
+						question: "Los Angeles Lakers vs. Boston Celtics",
+						outcomes: ["Lakers", "Celtics"],
+						endDateMs: Date.parse(endIso),
+					},
+				],
+				[
+					{
+						...k1,
+						ticker: "KXNBAGAME-26DEC26LACBOS-LAC",
+						series_ticker: "KXNBAGAME",
+						title: "Los Angeles Clippers vs Boston Celtics",
+						yes_sub_title: "Los Angeles Clippers",
+					},
+				],
+			).size,
+		).toBe(0);
+
+		// Different UTC calendar date must NOT match.
+		expect(
+			matchPolymarketToKalshi(
+				[poly],
+				[{ ...k1, close_time: "2026-12-27T23:00:00Z" }],
+			).size,
+		).toBe(0);
+
+		// Ambiguous "Over/Under" polarity without yes_sub_title must NOT match.
+		expect(
+			matchPolymarketToKalshi(
+				[poly],
+				[
+					{
+						...k1,
+						yes_sub_title: null,
+						title: "Nuggets vs Warriors Over/Under 235.5",
+					},
+				],
+			).size,
+		).toBe(0);
+
+		// Ambiguous "up or down" crypto phrasing must NOT match.
+		expect(
+			matchPolymarketToKalshi(
+				[
+					{
+						conditionId: "0xcrypto-amb",
+						marketClass: "crypto_short",
+						sportOrAsset: "BTC",
+						marketType: "updown_15m",
+						question: "Bitcoin Up or Down",
+						outcomes: ["Up", "Down"],
+						endDateMs: Date.parse(endIso),
+					},
+				],
+				[
+					{
+						...k1,
+						ticker: "KXBTC15M-AMB",
+						series_ticker: "KXBTC15M",
+						title: "BTC up or down 15m",
+						yes_sub_title: null,
+					},
+				],
+			).size,
+		).toBe(0);
 
 		// Ambiguous duplicate ticker matching same Poly -> fail closed.
 		const dup = matchPolymarketToKalshi(

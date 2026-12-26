@@ -107,6 +107,7 @@ export function createVolatilityRedisBus(
 	let kvClient: RedisKvLike | null = null;
 	let subClient: RedisSubLike | null = null;
 	let subSubscribed = false;
+	let subInFlight = false;
 	let redisDisabledUntilMs = 0;
 	let closed = false;
 
@@ -134,9 +135,14 @@ export function createVolatilityRedisBus(
 	async function ensureKv(): Promise<RedisKvLike | null> {
 		if (!canTryRedis()) return null;
 		if (!kvClient) {
-			const client = createKv(redisUrl);
-			client.on("error", () => markRedisDown());
-			kvClient = client;
+			try {
+				const client = createKv(redisUrl);
+				client.on("error", () => markRedisDown());
+				kvClient = client;
+			} catch {
+				markRedisDown();
+				return null;
+			}
 		}
 		if (kvClient.status === "wait") {
 			try {
@@ -152,53 +158,75 @@ export function createVolatilityRedisBus(
 	}
 
 	async function ensureSub(): Promise<void> {
-		if (!canTryRedis() || listeners.size === 0) return;
+		if (!canTryRedis() || listeners.size === 0 || subInFlight) return;
 		if (!subClient) {
-			const client = createSub(redisUrl);
-			client.on("error", () => {
-				subSubscribed = false;
-				markRedisDown();
-			});
-			client.on("message", (_channel: unknown, rawMessage: unknown) => {
-				if (typeof rawMessage !== "string") return;
-				try {
-					const parsed = JSON.parse(rawMessage) as {
-						type?: unknown;
-						conditionId?: unknown;
-						envelope?: PredictionVenueQuoteEnvelope;
-					};
-					if (
-						parsed?.type === "quote" &&
-						typeof parsed.conditionId === "string" &&
-						parsed.envelope
-					) {
-						memoryQuotes.set(parsed.conditionId, parsed.envelope);
-						fanOutLocal(parsed.conditionId, parsed.envelope);
-					}
-				} catch {
-					// Ignore malformed pub/sub frames.
-				}
-			});
-			subClient = client;
-		}
-		if (subClient.status === "wait") {
 			try {
-				await subClient.connect();
+				const client = createSub(redisUrl);
+				client.on("error", () => {
+					subSubscribed = false;
+					markRedisDown();
+				});
+				client.on("ready", () => {
+					if (listeners.size > 0 && !subSubscribed) {
+						void ensureSub();
+					}
+				});
+				client.on("message", (_channel: unknown, rawMessage: unknown) => {
+					if (typeof rawMessage !== "string") return;
+					try {
+						const parsed = JSON.parse(rawMessage) as {
+							type?: unknown;
+							conditionId?: unknown;
+							envelope?: PredictionVenueQuoteEnvelope;
+						};
+						if (
+							parsed?.type === "quote" &&
+							typeof parsed.conditionId === "string" &&
+							parsed.envelope
+						) {
+							memoryQuotes.set(parsed.conditionId, parsed.envelope);
+							fanOutLocal(parsed.conditionId, parsed.envelope);
+						}
+					} catch {
+						// Ignore malformed pub/sub frames.
+					}
+				});
+				subClient = client;
 			} catch {
 				markRedisDown();
 				return;
 			}
 		}
+		if (subClient.status === "wait") {
+			subInFlight = true;
+			try {
+				await subClient.connect();
+			} catch {
+				markRedisDown();
+				return;
+			} finally {
+				subInFlight = false;
+			}
+		}
 		if (
 			!subSubscribed &&
+			listeners.size > 0 &&
 			(subClient.status === "ready" || subClient.status === undefined)
 		) {
+			subInFlight = true;
 			try {
 				await subClient.subscribe(VOLATILITY_VENUE_STREAM_CHANNEL);
-				subSubscribed = true;
+				subSubscribed = listeners.size > 0;
+				if (!subSubscribed) {
+					void subClient
+						.unsubscribe(VOLATILITY_VENUE_STREAM_CHANNEL)
+						.catch(() => {});
+				}
 			} catch {
 				subSubscribed = false;
 				markRedisDown();
+			} finally {
+				subInFlight = false;
 			}
 		}
 	}
@@ -267,7 +295,7 @@ export function createVolatilityRedisBus(
 						// Ignore corrupted field.
 					}
 				}
-				if (result.size > 0) return result;
+				return result;
 			} catch {
 				markRedisDown();
 			}
