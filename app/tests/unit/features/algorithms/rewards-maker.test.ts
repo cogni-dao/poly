@@ -1911,4 +1911,189 @@ describe("Wave 2 — live METAR T_max floor cancel shield (rewards-maker/v1, tas
 			}).success,
 		).toBe(true);
 	});
+
+	it("coalesces simultaneous register() calls into one batched GET and rejects non-https resolutionSource", async () => {
+		expect(
+			parseWeatherMarketSpec({
+				resolutionSource:
+					"http://aviationweather.gov/api/data/metar?ids=RJTT&format=raw&date=2026-12-27T18:00:00Z&hours=30",
+				groupItemTitle: "8°C",
+			}),
+		).toBeNull();
+
+		const urls: string[] = [];
+		const feed = createMetarWeatherFeed({
+			logger: noopLogger(),
+			pollMs: 600_000,
+			registerCoalesceMs: 20,
+			now: () => NOW,
+			fetchFn: async (input) => {
+				urls.push(String(input));
+				return new Response(JSON.stringify([]), { status: 200 });
+			},
+		});
+		const sub1 = feed.register(
+			{
+				icao: "ZGGG",
+				dayStartUtcMs: Date.parse("2026-12-26T16:00:00Z"),
+				dayEndUtcMs: Date.parse("2026-12-27T16:00:00Z"),
+				unit: "C",
+				bracketMaxInclusive: 15,
+			},
+			() => {},
+		);
+		const sub2 = feed.register(
+			{
+				icao: "EDDM",
+				dayStartUtcMs: Date.parse("2026-12-26T23:00:00Z"),
+				dayEndUtcMs: Date.parse("2026-12-27T23:00:00Z"),
+				unit: "C",
+				bracketMaxInclusive: 6,
+			},
+			() => {},
+		);
+		await vi.waitFor(() => {
+			expect(urls).toHaveLength(1);
+		});
+		expect(urls[0]).toContain("ids=EDDM%2CZGGG");
+		await new Promise((r) => setTimeout(r, 40));
+		expect(urls).toHaveLength(1);
+		sub1.stop();
+		sub2.stop();
+		feed.close();
+	});
+
+	it("schedules a follow-up batched poll when a new ICAO registers during an in-flight poll", async () => {
+		const urls: string[] = [];
+		let releaseFirst!: () => void;
+		const firstGate = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		const feed = createMetarWeatherFeed({
+			logger: noopLogger(),
+			pollMs: 600_000,
+			registerCoalesceMs: 0,
+			now: () => NOW,
+			fetchFn: async (input) => {
+				urls.push(String(input));
+				if (urls.length === 1) await firstGate;
+				return new Response(JSON.stringify([]), { status: 200 });
+			},
+		});
+		const sub1 = feed.register(
+			{
+				icao: "ZGGG",
+				dayStartUtcMs: Date.parse("2026-12-26T16:00:00Z"),
+				dayEndUtcMs: Date.parse("2026-12-27T16:00:00Z"),
+				unit: "C",
+				bracketMaxInclusive: 15,
+			},
+			() => {},
+		);
+		await vi.waitFor(() => {
+			expect(urls).toHaveLength(1);
+		});
+		const sub2 = feed.register(
+			{
+				icao: "EDDM",
+				dayStartUtcMs: Date.parse("2026-12-26T23:00:00Z"),
+				dayEndUtcMs: Date.parse("2026-12-27T23:00:00Z"),
+				unit: "C",
+				bracketMaxInclusive: 6,
+			},
+			() => {},
+		);
+		releaseFirst();
+		await vi.waitFor(() => {
+			expect(urls).toHaveLength(2);
+		});
+		expect(urls[0]).toContain("ids=ZGGG");
+		expect(urls[1]).toContain("ids=EDDM%2CZGGG");
+		sub1.stop();
+		sub2.stop();
+		feed.close();
+	});
+
+	it("emits metar_poll_ok on first poll and on floor increase, not on unchanged repeat polls", async () => {
+		const logger = noopLogger();
+		let highTenths = "0150";
+		const feed = createMetarWeatherFeed({
+			logger,
+			pollMs: 25,
+			registerCoalesceMs: 0,
+			now: () => NOW,
+			fetchFn: async () =>
+				new Response(
+					JSON.stringify([
+						{
+							icaoId: "RJTT",
+							obsTime: Math.floor(Date.parse("2026-12-26T06:00:00Z") / 1_000),
+							metarType: "METAR",
+							rawOb: `METAR RJTT 260600Z 15/10 RMK T${highTenths}0100`,
+						},
+						{
+							icaoId: "RJTT",
+							obsTime: Math.floor(Date.parse("2026-12-26T07:00:00Z") / 1_000),
+							metarType: "METAR",
+							rawOb: `METAR RJTT 260700Z 15/10 RMK T${highTenths}0100`,
+						},
+					]),
+					{ status: 200 },
+				),
+		});
+		const sub = feed.register(
+			{
+				icao: "RJTT",
+				dayStartUtcMs: Date.parse("2026-12-25T15:00:00Z"),
+				dayEndUtcMs: Date.parse("2026-12-26T15:00:00Z"),
+				unit: "C",
+				bracketMaxInclusive: 12,
+			},
+			() => {},
+		);
+		const pollOkCalls = () =>
+			(logger.info as ReturnType<typeof vi.fn>).mock.calls.filter(
+				([fields]) =>
+					(fields as { phase?: string } | undefined)?.phase === "metar_poll_ok",
+			);
+		await vi.waitFor(() => {
+			expect(pollOkCalls()).toHaveLength(1);
+		});
+		// Wait through unchanged repeat polls
+		await new Promise((r) => setTimeout(r, 70));
+		expect(pollOkCalls()).toHaveLength(1);
+		// Floor increase triggers a second metar_poll_ok
+		highTenths = "0170";
+		await vi.waitFor(() => {
+			expect(pollOkCalls()).toHaveLength(2);
+		});
+		sub.stop();
+		feed.close();
+	});
+
+	it("deduplicates duplicate obsTime records so repeated spikes cannot self-confirm", () => {
+		const dayStart = Date.parse("2026-12-27T05:00:00Z");
+		const dayEnd = Date.parse("2026-12-28T05:00:00Z");
+		const mk = (minOffset: number, tenthsC: number) => ({
+			obsTime: Math.floor((dayStart + minOffset * 60_000) / 1_000),
+			metarType: "METAR",
+			rawOb: `METAR KMIA 270000Z 00/00 RMK T${tenthsC < 0 ? "1" : "0"}${String(Math.abs(tenthsC)).padStart(3, "0")}0000`,
+		});
+		expect(
+			computeRoutineMetarHigh({
+				records: [mk(60, 20), mk(120, 20), mk(180, 350), mk(180, 350)],
+				dayStartUtcMs: dayStart,
+				dayEndUtcMs: dayEnd,
+				unit: "C",
+			}),
+		).toBe(2);
+		expect(
+			computeRoutineMetarHigh({
+				records: [mk(60, 20), mk(120, 20), mk(180, 350), mk(180, 25)],
+				dayStartUtcMs: dayStart,
+				dayEndUtcMs: dayEnd,
+				unit: "C",
+			}),
+		).toBe(3);
+	});
 });

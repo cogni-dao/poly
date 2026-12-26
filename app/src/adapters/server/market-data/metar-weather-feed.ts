@@ -17,7 +17,8 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 
 const DEFAULT_AWC_BASE_URL = "https://aviationweather.gov/api/data/metar";
 const DEFAULT_POLL_MS = 60_000;
-const DEFAULT_TIMEOUT_MS = 5_000;
+const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_REGISTER_COALESCE_MS = 50;
 const RESOLUTION_DATE_OFFSET_MS = 3 * 3_600_000;
 const LOCAL_DAY_MS = 24 * 3_600_000;
 const GLITCH_JUMP_TENTHS_C = 50;
@@ -160,6 +161,7 @@ export function parseWeatherMarketSpec(args: {
 	}
 	const host = parsedUrl.hostname.toLowerCase();
 	if (
+		parsedUrl.protocol !== "https:" ||
 		(host !== "aviationweather.gov" && host !== "www.aviationweather.gov") ||
 		parsedUrl.pathname !== "/api/data/metar"
 	) {
@@ -263,7 +265,7 @@ export function computeRoutineMetarHigh(args: {
 	readonly dayEndUtcMs: number;
 	readonly unit: WeatherTempUnit;
 }): number | null {
-	const valid: Array<{ obsTime: number; tenthsC: number }> = [];
+	const byObsTime = new Map<number, number>();
 	for (const rec of args.records) {
 		if (typeof rec.obsTime !== "number" || !Number.isFinite(rec.obsTime)) {
 			continue;
@@ -273,11 +275,16 @@ export function computeRoutineMetarHigh(args: {
 		if (obsMs < args.dayStartUtcMs || obsMs >= args.dayEndUtcMs) continue;
 		const tenthsC = parseRoutineMetarTenthsC(rec);
 		if (tenthsC === null) continue;
-		valid.push({ obsTime: rec.obsTime, tenthsC });
+		const prev = byObsTime.get(rec.obsTime);
+		if (prev === undefined || tenthsC < prev) {
+			byObsTime.set(rec.obsTime, tenthsC);
+		}
 	}
-	if (valid.length === 0) return null;
+	if (byObsTime.size === 0) return null;
 
-	valid.sort((a, b) => a.obsTime - b.obsTime);
+	const valid = [...byObsTime.entries()]
+		.map(([obsTime, tenthsC]) => ({ obsTime, tenthsC }))
+		.sort((a, b) => a.obsTime - b.obsTime);
 
 	let hasAccepted = false;
 	let acceptedHighTenthsC = 0;
@@ -313,12 +320,15 @@ export function createMetarWeatherFeed(args: {
 	readonly baseUrl?: string;
 	readonly pollMs?: number;
 	readonly timeoutMs?: number;
+	readonly registerCoalesceMs?: number;
 	readonly now?: () => number;
 }): MetarWeatherFeed {
 	const fetchFn = args.fetchFn ?? fetch;
 	const baseUrl = args.baseUrl ?? DEFAULT_AWC_BASE_URL;
 	const pollMs = args.pollMs ?? DEFAULT_POLL_MS;
 	const timeoutMs = args.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+	const registerCoalesceMs =
+		args.registerCoalesceMs ?? DEFAULT_REGISTER_COALESCE_MS;
 	const now = args.now ?? Date.now;
 
 	type SubEntry = {
@@ -331,8 +341,11 @@ export function createMetarWeatherFeed(args: {
 	const monotonicHigh = new Map<string, number>();
 	const lastObservedAtMs = new Map<string, number>();
 	const knownIcaos = new Set<string>();
+	const polledIcaos = new Set<string>();
 	let closed = false;
 	let polling = false;
+	let pendingPoll = false;
+	let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
 	let timer: ReturnType<typeof setInterval> | null = null;
 
 	const poll = async (): Promise<void> => {
@@ -340,6 +353,7 @@ export function createMetarWeatherFeed(args: {
 		const icaos = [...new Set([...subs].map((s) => s.spec.icao))].sort();
 		if (icaos.length === 0) return;
 		polling = true;
+		const startedAtMs = now();
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), timeoutMs);
 		try {
@@ -347,7 +361,10 @@ export function createMetarWeatherFeed(args: {
 			const res = await fetchFn(url, {
 				method: "GET",
 				signal: controller.signal,
-				headers: { accept: "application/json" },
+				headers: {
+					accept: "application/json",
+					"user-agent": "CogniPoly-RewardsMaker/1.0",
+				},
 			});
 			if (!res.ok) {
 				args.logger.warn(
@@ -414,6 +431,24 @@ export function createMetarWeatherFeed(args: {
 				if (!activeKeys.has(k)) lastObservedAtMs.delete(k);
 			}
 
+			const firstPollIcaos = icaos.filter((id) => !polledIcaos.has(id));
+			for (const id of icaos) {
+				polledIcaos.add(id);
+			}
+			if (!closed && (firstPollIcaos.length > 0 || changedKeys.size > 0)) {
+				args.logger.info(
+					{
+						event: EVENT_NAMES.POLY_REWARDS_MAKER_SLATE,
+						phase: "metar_poll_ok",
+						icaos,
+						records_count: json.length,
+						updated_keys: changedKeys.size,
+						elapsed_ms: Math.max(0, now() - startedAtMs),
+					},
+					"rewards-maker METAR poll succeeded",
+				);
+			}
+
 			if (!closed && changedKeys.size > 0) {
 				for (const sub of subs) {
 					if (changedKeys.has(sub.key)) sub.onUpdate(atMs);
@@ -434,7 +469,34 @@ export function createMetarWeatherFeed(args: {
 		} finally {
 			clearTimeout(timeout);
 			polling = false;
+			if (!closed && pendingPoll && subs.size > 0) {
+				pendingPoll = false;
+				void poll();
+			}
 		}
+	};
+
+	const scheduleImmediatePoll = () => {
+		if (closed || subs.size === 0) return;
+		if (registerCoalesceMs <= 0) {
+			if (polling) {
+				pendingPoll = true;
+			} else {
+				void poll();
+			}
+			return;
+		}
+		if (coalesceTimer !== null) return;
+		coalesceTimer = setTimeout(() => {
+			coalesceTimer = null;
+			if (closed || subs.size === 0) return;
+			if (polling) {
+				pendingPoll = true;
+			} else {
+				void poll();
+			}
+		}, registerCoalesceMs);
+		(coalesceTimer as { unref?: () => void }).unref?.();
 	};
 
 	const ensureTimer = () => {
@@ -452,7 +514,7 @@ export function createMetarWeatherFeed(args: {
 			ensureTimer();
 			if (!knownIcaos.has(spec.icao)) {
 				knownIcaos.add(spec.icao);
-				void poll();
+				scheduleImmediatePoll();
 			}
 			let stopped = false;
 			return {
@@ -472,11 +534,21 @@ export function createMetarWeatherFeed(args: {
 					subs.delete(entry);
 					const remainingIcaos = new Set([...subs].map((s) => s.spec.icao));
 					for (const icao of [...knownIcaos]) {
-						if (!remainingIcaos.has(icao)) knownIcaos.delete(icao);
+						if (!remainingIcaos.has(icao)) {
+							knownIcaos.delete(icao);
+							polledIcaos.delete(icao);
+						}
 					}
-					if (subs.size === 0 && timer !== null) {
-						clearInterval(timer);
-						timer = null;
+					if (subs.size === 0) {
+						pendingPoll = false;
+						if (coalesceTimer !== null) {
+							clearTimeout(coalesceTimer);
+							coalesceTimer = null;
+						}
+						if (timer !== null) {
+							clearInterval(timer);
+							timer = null;
+						}
 					}
 				},
 			};
@@ -484,12 +556,18 @@ export function createMetarWeatherFeed(args: {
 		close() {
 			if (closed) return;
 			closed = true;
+			pendingPoll = false;
+			if (coalesceTimer !== null) {
+				clearTimeout(coalesceTimer);
+				coalesceTimer = null;
+			}
 			if (timer !== null) {
 				clearInterval(timer);
 				timer = null;
 			}
 			subs.clear();
 			knownIcaos.clear();
+			polledIcaos.clear();
 		},
 	};
 }

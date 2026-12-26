@@ -648,6 +648,8 @@ export function createRewardsUniverseSource(
 						liquidityUsd: number | null;
 						closed: boolean | null;
 						acceptingOrders: boolean | null;
+						resolutionSource: string | null;
+						groupItemTitle: string | null;
 					}
 				>();
 				let hydrateFailures = 0;
@@ -678,6 +680,8 @@ export function createRewardsUniverseSource(
 										toNonNegativeNumber(m.liquidity),
 									closed: m.closed ?? null,
 									acceptingOrders: m.acceptingOrders ?? null,
+									resolutionSource: m.resolutionSource?.trim() || null,
+									groupItemTitle: m.groupItemTitle?.trim() || null,
 								});
 							}
 							return true;
@@ -713,6 +717,8 @@ export function createRewardsUniverseSource(
 							closed: meta.closed ?? seed.closed,
 							volume24hUsd: meta.volume24hUsd ?? seed.volume24hUsd,
 							liquidityUsd: meta.liquidityUsd ?? seed.liquidityUsd,
+							resolutionSource: seed.resolutionSource ?? meta.resolutionSource,
+							groupItemTitle: seed.groupItemTitle ?? meta.groupItemTitle,
 						};
 					})
 					.filter((seed) => {
