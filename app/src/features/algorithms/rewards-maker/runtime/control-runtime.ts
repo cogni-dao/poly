@@ -190,6 +190,30 @@ function priorFirstUnresolvedAt(row: LedgerRow, fallbackIso: string): string {
 	return typeof ts === "string" && ts.length > 0 ? ts : fallbackIso;
 }
 
+function hasPositiveFill(receipt: {
+	readonly status: string;
+	readonly filled_size_usdc: number;
+	readonly total_shares?: number | undefined;
+	readonly attributes?: Record<string, unknown> | undefined;
+}): boolean {
+	if (receipt.status === "partial") return true;
+	if (
+		typeof receipt.filled_size_usdc === "number" &&
+		receipt.filled_size_usdc > 0
+	) {
+		return true;
+	}
+	if (typeof receipt.total_shares === "number" && receipt.total_shares > 0) {
+		return true;
+	}
+	const rawMatched = receipt.attributes?.sizeMatched;
+	const matched =
+		typeof rawMatched === "number" || typeof rawMatched === "string"
+			? Number(rawMatched)
+			: 0;
+	return Number.isFinite(matched) && matched > 0;
+}
+
 function hasCancelAck(
 	row: LedgerRow,
 	billingAccountId: string,
@@ -344,12 +368,15 @@ where poly_algorithm_observations.observed_revision <= excluded.observed_revisio
 
 		const pending = pendingSlates.get(args.billingAccountId);
 		if (pending && pending.revision === args.observedRevision) {
-			pendingSlates.delete(args.billingAccountId);
-			await writeSlate({
-				billingAccountId: args.billingAccountId,
-				observedRevision: pending.revision,
-				slate: pending.slate,
-			});
+			try {
+				await writeSlate({
+					billingAccountId: args.billingAccountId,
+					observedRevision: pending.revision,
+					slate: pending.slate,
+				});
+			} catch {
+				// Keep pending for retry on next heartbeat without failing writeObservation.
+			}
 		}
 	}
 
@@ -360,18 +387,34 @@ where poly_algorithm_observations.observed_revision <= excluded.observed_revisio
 	}): Promise<void> {
 		const slateDigest = hashCanonical(args.slate);
 		const key = `${args.billingAccountId}:${args.observedRevision}`;
-		if (lastSlateDigest.get(key) === slateDigest) return;
-		const updated = await deps.db.execute(sql`update poly_algorithm_observations
-set slate = ${JSON.stringify(args.slate)}::jsonb,
-    slate_digest = ${slateDigest}
-where billing_account_id = ${args.billingAccountId}
-  and environment = ${deps.environment}
-  and algorithm_id = ${REWARDS_MAKER_RUNTIME_ALGORITHM_ID}
-  and observed_revision = ${args.observedRevision}
-  and slate_digest is distinct from ${slateDigest}
-returning 1 as updated`);
-		if (Array.isArray(updated) && updated.length > 0) {
+		if (lastSlateDigest.get(key) === slateDigest) {
+			pendingSlates.delete(args.billingAccountId);
+			return;
+		}
+		const result = await deps.db.execute(sql`with target as (
+  select slate_digest from poly_algorithm_observations
+  where billing_account_id = ${args.billingAccountId}
+    and environment = ${deps.environment}
+    and algorithm_id = ${REWARDS_MAKER_RUNTIME_ALGORITHM_ID}
+    and observed_revision = ${args.observedRevision}
+), upd as (
+  update poly_algorithm_observations
+  set slate = ${JSON.stringify(args.slate)}::jsonb,
+      slate_digest = ${slateDigest}
+  where billing_account_id = ${args.billingAccountId}
+    and environment = ${deps.environment}
+    and algorithm_id = ${REWARDS_MAKER_RUNTIME_ALGORITHM_ID}
+    and observed_revision = ${args.observedRevision}
+    and slate_digest is distinct from ${slateDigest}
+  returning 1 as updated
+)
+select exists(select 1 from target) as row_exists, exists(select 1 from upd) as updated`);
+		const first = Array.isArray(result)
+			? (result[0] as { row_exists?: boolean; updated?: number | boolean } | undefined)
+			: undefined;
+		if (first?.row_exists === true || first?.updated === true || first?.updated === 1) {
 			lastSlateDigest.set(key, slateDigest);
+			pendingSlates.delete(args.billingAccountId);
 		} else {
 			// Observation row may not exist yet (initial pollNow during bootLane).
 			pendingSlates.set(args.billingAccountId, {
@@ -430,10 +473,17 @@ returning 1 as updated`);
 				readonly orderId: string;
 				readonly exec: RewardsMakerStopExecutor;
 				readonly cancelProven: boolean;
+				readonly isNotFound: boolean;
 				readonly pendingFillAccounting: boolean;
 				readonly observedAt: string;
 			}): Promise<boolean> => {
-				if (!args.exec.getOrderFillsFromTrades) return false;
+				if (
+					mode !== "live" ||
+					!args.exec.getOrderFillsFromTrades ||
+					(!args.isNotFound && !args.pendingFillAccounting)
+				) {
+					return false;
+				}
 				const conditionId = extractConditionId(args.row);
 				const openPromise = getOpenIds(args.exec);
 				if (!conditionId || !openPromise) return false;
@@ -474,7 +524,7 @@ returning 1 as updated`);
 						});
 						return true;
 					}
-					if (args.pendingFillAccounting) return false;
+					if (!args.isNotFound || args.pendingFillAccounting) return false;
 					const updatedMs =
 						args.row.updated_at instanceof Date
 							? args.row.updated_at.getTime()
@@ -599,6 +649,16 @@ returning 1 as updated`);
 						if (
 							orderRead &&
 							"found" in orderRead &&
+							hasPositiveFill(orderRead.found) &&
+							orderRead.found.status !== "filled" &&
+							orderRead.found.status !== "canceled"
+						) {
+							pendingFillAccounting = true;
+						}
+
+						if (
+							orderRead &&
+							"found" in orderRead &&
 							(orderRead.found.status === "filled" ||
 								orderRead.found.status === "canceled")
 						) {
@@ -621,6 +681,9 @@ returning 1 as updated`);
 									: undefined;
 							const needsTradeFallback =
 								receipt.status === "canceled" && finalObservation === undefined;
+							if (needsTradeFallback && hasPositiveFill(receipt)) {
+								pendingFillAccounting = true;
+							}
 							if (!needsTradeFallback) {
 								try {
 									await deps.ledger.updateStatus({
@@ -688,6 +751,7 @@ returning 1 as updated`);
 							orderId,
 							exec: executor,
 							cancelProven,
+							isNotFound,
 							pendingFillAccounting,
 							observedAt,
 						});
