@@ -2,22 +2,26 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Module: `@features/geo/venue-links`
- * Purpose: Pure, zero-IO outbound venue URL resolver enforcing strict `new URL()`
- *   origin validation so US-jurisdiction traffic never receives `polymarket.com`
- *   links and unverified `.com` slugs are never copied onto `polymarket.us`.
- * Scope: Safe for both server and client bundles. Zero Node or GeoIP imports.
+ * Module: `@shared/geo/venue-links`
+ * Purpose: Pure, zero-IO jurisdiction type and outbound venue URL resolver
+ *   enforcing strict `new URL()` origin validation so US-jurisdiction traffic
+ *   never receives `polymarket.com` links and unverified `.com` slugs are never
+ *   copied onto `polymarket.us`.
+ * Scope: Safe for server, client, and isolated feature modules (zero Node,
+ *   GeoIP, or cross-feature imports).
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/polymarket-two-geo-boundaries,
  *   work/items/task.1791071341
  * @public
  */
 
-import type { SiteJurisdiction } from "./jurisdiction-policy";
+export const SITE_JURISDICTIONS = ["global", "us"] as const;
+export type SiteJurisdiction = (typeof SITE_JURISDICTIONS)[number];
 
 export const POLYMARKET_US_ROOT_URL = "https://polymarket.us";
 export const KALSHI_ROOT_URL = "https://kalshi.com";
 
+const POLYMARKET_COM_HOSTS = new Set(["polymarket.com", "www.polymarket.com"]);
 const POLYMARKET_US_HOSTS = new Set(["polymarket.us", "www.polymarket.us"]);
 const KALSHI_HOSTS = new Set(["kalshi.com", "www.kalshi.com"]);
 
@@ -96,7 +100,7 @@ export function buildJurisdictionVenueLinks(
 	);
 	const validGlobal = validateHttpsOriginUrl(
 		input.polymarketUrl,
-		new Set(["polymarket.com", "www.polymarket.com"]),
+		POLYMARKET_COM_HOSTS,
 	);
 	return {
 		polymarketLabel: "Polymarket",

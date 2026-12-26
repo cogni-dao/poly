@@ -28,7 +28,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
 	buildJurisdictionVenueLinks,
 	type SiteJurisdiction,
-} from "@/features/geo";
+} from "@/shared/geo/venue-links";
 import { cn } from "@/shared/util/cn";
 import {
 	type ChartTimeframe,
@@ -66,7 +66,6 @@ export interface VolatilityHeroCardProps {
 	readonly liveQuote?: LiveMarketQuote | undefined;
 	readonly liveTicks?: readonly LivePriceTick[] | undefined;
 	readonly tradePrints?: readonly LiveTradePrint[] | undefined;
-	readonly siteJurisdiction?: SiteJurisdiction;
 	readonly effectiveJurisdiction?: SiteJurisdiction;
 }
 

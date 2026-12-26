@@ -636,8 +636,24 @@ describe("proxy — user-boundary geo/domain awareness (task.1791071341)", () =>
 			),
 		);
 		expect(res.status).toBe(307);
+		expect(res.headers.get("cache-control")).toBe("no-store");
 		expect(res.headers.get("location")).toBe(
 			"https://poly-us.cognidao.org/volatility?tab=crypto",
 		);
 	});
+
+	it.each(["//evil.com", "/\\evil.com", "/volatility/../..//evil.com"])(
+		"pins 307 redirect origin against open-redirect path %s",
+		async (badPath) => {
+			process.env.POLY_GEO_REDIRECT_ENABLED = "true";
+			const req = new NextRequest(`https://poly.cognidao.org${badPath}`, {
+				headers: { "x-real-ip": "8.8.8.8" },
+			});
+			const res = await proxy(req);
+			expect(res.status).toBe(307);
+			expect(res.headers.get("cache-control")).toBe("no-store");
+			const location = res.headers.get("location") ?? "";
+			expect(new URL(location).origin).toBe("https://poly-us.cognidao.org");
+		},
+	);
 });

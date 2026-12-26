@@ -28,7 +28,7 @@ import {
 import {
 	buildJurisdictionVenueLinks,
 	type SiteJurisdiction,
-} from "@/features/geo";
+} from "@/shared/geo/venue-links";
 import { cn } from "@/shared/util/cn";
 import type { LiveMarketQuote } from "../hooks/usePolymarketLiveFeed";
 import { AnimatedNumber } from "./AnimatedNumber";

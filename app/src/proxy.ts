@@ -376,12 +376,28 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 		);
 	}
 
-	if (geoDecision.status === 307 && geoDecision.redirectHost) {
+	if (
+		geoDecision.status === 307 &&
+		geoDecision.redirectHost &&
+		(req.method === "GET" || req.method === "HEAD")
+	) {
+		const rawPath = req.nextUrl.pathname;
+		const safePath =
+			rawPath.startsWith("/") &&
+			!rawPath.startsWith("//") &&
+			!rawPath.startsWith("/\\")
+				? rawPath
+				: "/";
+		const expectedOrigin = `https://${geoDecision.redirectHost}`;
 		const targetUrl = new URL(
-			`${req.nextUrl.pathname}${req.nextUrl.search}`,
-			`https://${geoDecision.redirectHost}`,
+			`${safePath}${req.nextUrl.search}`,
+			expectedOrigin,
 		);
+		if (targetUrl.origin !== expectedOrigin) {
+			targetUrl.href = expectedOrigin;
+		}
 		const redirectRes = NextResponse.redirect(targetUrl, 307);
+		redirectRes.headers.set("cache-control", "no-store");
 		redirectRes.headers.set(
 			GEO_HEADERS.siteJurisdiction,
 			geoDecision.siteJurisdiction,

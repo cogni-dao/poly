@@ -21,7 +21,7 @@ import type {
 import { AlertTriangle, Flame, RefreshCw } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo, useState } from "react";
-import type { SiteJurisdiction } from "@/features/geo";
+import type { SiteJurisdiction } from "@/shared/geo/venue-links";
 import { cn } from "@/shared/util/cn";
 import { usePolymarketLiveFeed } from "../hooks/usePolymarketLiveFeed";
 import { useVolatilitySnapshot } from "../hooks/useVolatilitySnapshot";
@@ -240,7 +240,6 @@ export function VolatilityRadarView({
 						}
 						nowMs={nowMs}
 						wsStatus={liveFeed.wsStatus}
-						siteJurisdiction={siteJurisdiction}
 						effectiveJurisdiction={effectiveJurisdiction}
 						liveQuote={liveFeed.quotesByConditionId[activeHero.conditionId]}
 						liveTicks={liveFeed.liveTicksByConditionId[activeHero.conditionId]}

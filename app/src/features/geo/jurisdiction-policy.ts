@@ -20,6 +20,13 @@
  * @public
  */
 
+import {
+	SITE_JURISDICTIONS,
+	type SiteJurisdiction,
+} from "@/shared/geo/venue-links";
+
+export { SITE_JURISDICTIONS, type SiteJurisdiction };
+
 export const OFAC_FULL_BLOCK_COUNTRIES: ReadonlySet<string> = new Set([
 	"CU",
 	"IR",
@@ -75,9 +82,6 @@ export const FRONTEND_ONLY_COUNTRIES: ReadonlySet<string> = new Set([
 	"KR",
 	"MT",
 ]);
-
-export const SITE_JURISDICTIONS = ["global", "us"] as const;
-export type SiteJurisdiction = (typeof SITE_JURISDICTIONS)[number];
 
 export const GEO_ALIGNMENTS = [
 	"aligned",

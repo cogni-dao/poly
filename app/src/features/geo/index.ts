@@ -8,6 +8,14 @@
  */
 
 export {
+	buildGlobalPolymarketUrl,
+	buildJurisdictionVenueLinks,
+	type JurisdictionVenueLinks,
+	type JurisdictionVenueLinksInput,
+	KALSHI_ROOT_URL,
+	POLYMARKET_US_ROOT_URL,
+} from "@/shared/geo/venue-links";
+export {
 	CLOSE_ONLY_COUNTRIES,
 	type CountryClass,
 	classifyCountryCode,
@@ -35,11 +43,3 @@ export {
 	type SiteJurisdiction,
 	sanitizeHostname,
 } from "./jurisdiction-policy";
-export {
-	buildGlobalPolymarketUrl,
-	buildJurisdictionVenueLinks,
-	type JurisdictionVenueLinks,
-	type JurisdictionVenueLinksInput,
-	KALSHI_ROOT_URL,
-	POLYMARKET_US_ROOT_URL,
-} from "./venue-links";
