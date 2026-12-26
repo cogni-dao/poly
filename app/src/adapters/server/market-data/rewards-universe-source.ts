@@ -35,7 +35,8 @@ const DEFAULT_CLOB_URL = "https://clob.polymarket.com";
 const DEFAULT_DATA_API_URL = "https://data-api.polymarket.com";
 const DEFAULT_TIMEOUT_MS = 6_000;
 const DEFAULT_MAX_ENRICH = 48;
-const DEFAULT_CONCURRENCY = 6;
+const DEFAULT_CONCURRENCY = 3;
+const GAMMA_HYDRATE_CHUNK_SIZE = 20;
 
 const SPORTS_PREFIXES = [
 	"nba-",
@@ -62,6 +63,21 @@ const SPORTS_PREFIXES = [
 	"dota",
 	"val-",
 ] as const;
+
+const SPORTS_TOKEN_RE =
+	/\b(?:nba|nfl|nhl|mlb|mls|wnba|ncaa|ncaab|ncaaf|cfp|epl|ucl|ufc|pga|lpga|atp|wta|fifa|premier league|champions league|la liga|bundesliga|serie a|ligue 1|super bowl|world series|stanley cup|nba finals|rookie of the year|mvp|heisman|ballon d or|world cup|formula 1|f1|grand prix|wimbledon|us open|french open|australian open|masters tournament|regular season|playoffs|national championship|counter strike|dota 2|league of legends|valorant)\b/;
+
+const WEATHER_CATEGORY_RE =
+	/\b(?:highest temperature|temperature in|rainfall|rain|snowfall|snow|precipitation|weather|fahrenheit|celsius)\b/;
+
+const MACRO_POLITICS_CATEGORY_RE =
+	/\b(?:fed|fomc|interest rate|inflation|cpi|gdp|election|president|presidential|senate|congress|cuba|iran|russia|ukraine|tariff|tariffs|supreme court|ceasefire|strike)\b/;
+
+const CRYPTO_CATEGORY_RE =
+	/\b(?:bitcoin|ethereum|btc|eth|solana|sol|xrp|dogecoin|satoshi|crypto)\b/;
+
+const CULTURE_TECH_CATEGORY_RE =
+	/\b(?:ai|openai|anthropic|gemini|h200|h100|box office|avengers|oscar|oscars|grammy|tweet|tweets)\b/;
 
 const GammaRewardSchema = z
 	.object({
@@ -214,59 +230,43 @@ function parseJsonStringTuple(
 	return null;
 }
 
-function isSportsSlug(slug: string): boolean {
-	const low = slug.toLowerCase();
-	return SPORTS_PREFIXES.some((prefix) => low.startsWith(prefix));
+function normalizeTokenText(raw: string): string {
+	return raw.toLowerCase().replace(/[-_]+/g, " ");
 }
 
-function classifyCategory(
+export function isSportsMarket(
+	eventSlug: string,
+	marketSlug: string | null | undefined,
+	question: string,
+): boolean {
+	const evLow = eventSlug.toLowerCase();
+	const mkLow = (marketSlug ?? "").toLowerCase();
+	if (
+		SPORTS_PREFIXES.some(
+			(prefix) => evLow.startsWith(prefix) || mkLow.startsWith(prefix),
+		)
+	) {
+		return true;
+	}
+	const text = normalizeTokenText(`${eventSlug} ${marketSlug ?? ""} ${question}`);
+	return SPORTS_TOKEN_RE.test(text);
+}
+
+export function classifyCategory(
 	eventSlug: string,
 	question: string,
 ): PolyRewardsCandidateCategory {
-	const text = `${eventSlug} ${question}`.toLowerCase();
-	if (
-		text.includes("highest-temperature") ||
-		text.includes("temperature in ") ||
-		text.includes("rain") ||
-		text.includes("snow") ||
-		text.includes("weather")
-	) {
+	const text = normalizeTokenText(`${eventSlug} ${question}`);
+	if (WEATHER_CATEGORY_RE.test(text)) {
 		return "weather_daily";
 	}
-	if (
-		text.includes("fed") ||
-		text.includes("rate") ||
-		text.includes("election") ||
-		text.includes("president") ||
-		text.includes("cuba") ||
-		text.includes("iran") ||
-		text.includes("russia") ||
-		text.includes("ukraine") ||
-		text.includes("tariff") ||
-		text.includes("law")
-	) {
+	if (MACRO_POLITICS_CATEGORY_RE.test(text)) {
 		return "macro_politics";
 	}
-	if (
-		text.includes("bitcoin") ||
-		text.includes("ethereum") ||
-		text.includes("btc") ||
-		text.includes("eth") ||
-		text.includes("solana") ||
-		text.includes("satoshi")
-	) {
+	if (CRYPTO_CATEGORY_RE.test(text)) {
 		return "crypto";
 	}
-	if (
-		text.includes("ai ") ||
-		text.includes("openai") ||
-		text.includes("anthropic") ||
-		text.includes("h200") ||
-		text.includes("h100") ||
-		text.includes("box office") ||
-		text.includes("avengers") ||
-		text.includes("tweet")
-	) {
+	if (CULTURE_TECH_CATEGORY_RE.test(text)) {
 		return "culture_tech";
 	}
 	return "other";
@@ -298,6 +298,7 @@ async function mapWithConcurrency<T, R>(
 	limit: number,
 	fn: (item: T) => Promise<R>,
 ): Promise<R[]> {
+	if (items.length === 0) return [];
 	const results: R[] = new Array(items.length);
 	let cursor = 0;
 	async function worker(): Promise<void> {
@@ -308,10 +309,8 @@ async function mapWithConcurrency<T, R>(
 			results[idx] = await fn(items[idx] as T);
 		}
 	}
-	const workers = Array.from(
-		{ length: Math.min(limit, Math.max(1, items.length)) },
-		() => worker(),
-	);
+	const workerCount = Math.min(Math.max(1, Math.floor(limit)), items.length);
+	const workers = Array.from({ length: workerCount }, () => worker());
 	await Promise.all(workers);
 	return results;
 }
@@ -378,13 +377,14 @@ export function createRewardsUniverseSource(
 			m.question?.trim() || m.groupItemTitle?.trim() || eventSlug;
 		const endDateStr = m.endDate ?? fallbackEndDate ?? null;
 		const endDateMs = endDateStr ? Date.parse(endDateStr) : Number.NaN;
+		const marketSlug = m.slug?.trim() || null;
 		return {
 			conditionId: m.conditionId,
 			eventSlug,
-			marketSlug: m.slug?.trim() || null,
+			marketSlug,
 			question,
 			category: classifyCategory(eventSlug, question),
-			isSports: isSportsSlug(eventSlug) || isSportsSlug(m.slug ?? ""),
+			isSports: isSportsMarket(eventSlug, marketSlug, question),
 			outcomes,
 			tokenIds,
 			dailyRateUsd,
@@ -402,11 +402,13 @@ export function createRewardsUniverseSource(
 	return {
 		async read(): Promise<RewardsUniverseReadResult> {
 			const warnings: string[] = [];
-			const seeds = new Map<string, RawRewardSeed>();
 			let succeededSources = 0;
 
 			// Source 1: Active daily weather events (primary uncrowded MM-A supply).
-			const weatherPromise = (async () => {
+			const weatherPromise = (async (): Promise<
+				Map<string, RawRewardSeed>
+			> => {
+				const local = new Map<string, RawRewardSeed>();
 				const raw = await fetchJsonWithTimeout(
 					fetchFn,
 					`${gammaBaseUrl}/events?active=true&closed=false&limit=50&order=volume24hr&ascending=false&tag_slug=weather`,
@@ -419,29 +421,49 @@ export function createRewardsUniverseSource(
 					const ev = evParsed.data;
 					for (const m of ev.markets ?? []) {
 						const seed = parseGammaMarketSeed(m, ev.slug, ev.endDate ?? null);
-						if (seed) seeds.set(seed.conditionId, seed);
+						if (seed) local.set(seed.conditionId, seed);
 					}
 				}
+				return local;
 			})();
 
-			// Source 2: Active top Gamma markets carrying clobRewards.
-			const gammaTopPromise = (async () => {
-				const raw = await fetchJsonWithTimeout(
-					fetchFn,
-					`${gammaBaseUrl}/markets?active=true&closed=false&limit=200&order=volume24hr&ascending=false`,
-					timeoutMs,
-				);
-				if (!Array.isArray(raw)) throw new Error("gamma_markets_not_array");
-				for (const item of raw) {
-					const seed = parseGammaMarketSeed(item);
-					if (seed && !seeds.has(seed.conditionId)) {
-						seeds.set(seed.conditionId, seed);
+			// Source 2: Top 200 active Gamma markets across two 100-row pages (Gamma caps limit=100).
+			const gammaTopPromise = (async (): Promise<
+				Map<string, RawRewardSeed>
+			> => {
+				const local = new Map<string, RawRewardSeed>();
+				const pageRes = await Promise.allSettled([
+					fetchJsonWithTimeout(
+						fetchFn,
+						`${gammaBaseUrl}/markets?active=true&closed=false&limit=100&offset=0&order=volume24hr&ascending=false`,
+						timeoutMs,
+					),
+					fetchJsonWithTimeout(
+						fetchFn,
+						`${gammaBaseUrl}/markets?active=true&closed=false&limit=100&offset=100&order=volume24hr&ascending=false`,
+						timeoutMs,
+					),
+				]);
+				let okPages = 0;
+				for (const res of pageRes) {
+					if (res.status !== "fulfilled" || !Array.isArray(res.value)) continue;
+					okPages += 1;
+					for (const item of res.value) {
+						const seed = parseGammaMarketSeed(item);
+						if (seed && !local.has(seed.conditionId)) {
+							local.set(seed.conditionId, seed);
+						}
 					}
 				}
+				if (okPages === 0) throw new Error("gamma_markets_not_array");
+				return local;
 			})();
 
 			// Source 3: CLOB /sampling-markets page 1 for lower-volume non-sports gems.
-			const samplingPromise = (async () => {
+			const samplingPromise = (async (): Promise<
+				Map<string, RawRewardSeed>
+			> => {
+				const local = new Map<string, RawRewardSeed>();
 				const raw = await fetchJsonWithTimeout(
 					fetchFn,
 					`${clobBaseUrl}/sampling-markets`,
@@ -458,7 +480,6 @@ export function createRewardsUniverseSource(
 					const parsed = SamplingMarketSchema.safeParse(item);
 					if (!parsed.success) continue;
 					const sm = parsed.data;
-					if (seeds.has(sm.condition_id)) continue;
 					if (sm.closed === true || sm.accepting_orders === false) continue;
 					const dailyRateUsd = (sm.rewards?.rates ?? []).reduce(
 						(sum, r) => sum + (toFiniteNumber(r.rewards_daily_rate) ?? 0),
@@ -487,13 +508,13 @@ export function createRewardsUniverseSource(
 					const endDateMs = sm.end_date_iso
 						? Date.parse(sm.end_date_iso)
 						: Number.NaN;
-					seeds.set(sm.condition_id, {
+					local.set(sm.condition_id, {
 						conditionId: sm.condition_id,
 						eventSlug: slug,
 						marketSlug: slug,
 						question,
 						category: classifyCategory(slug, question),
-						isSports: isSportsSlug(slug),
+						isSports: isSportsMarket(slug, slug, question),
 						outcomes: [t0.outcome?.trim() || "Yes", t1.outcome?.trim() || "No"],
 						tokenIds: [t0.token_id, t1.token_id],
 						dailyRateUsd,
@@ -506,6 +527,7 @@ export function createRewardsUniverseSource(
 						liquidityUsd: null,
 					});
 				}
+				return local;
 			})();
 
 			const settled = await Promise.allSettled([
@@ -526,6 +548,29 @@ export function createRewardsUniverseSource(
 				throw new Error("all_rewards_sources_failed");
 			}
 
+			// Deterministic priority merge: weather > gammaTop > sampling.
+			const seeds = new Map<string, RawRewardSeed>();
+			const samplingOnlyIds = new Set<string>();
+			const weatherRes = settled[0];
+			const gammaTopRes = settled[1];
+			const samplingRes = settled[2];
+			if (weatherRes?.status === "fulfilled") {
+				for (const [cid, seed] of weatherRes.value) seeds.set(cid, seed);
+			}
+			if (gammaTopRes?.status === "fulfilled") {
+				for (const [cid, seed] of gammaTopRes.value) {
+					if (!seeds.has(cid)) seeds.set(cid, seed);
+				}
+			}
+			if (samplingRes?.status === "fulfilled") {
+				for (const [cid, seed] of samplingRes.value) {
+					if (!seeds.has(cid)) {
+						seeds.set(cid, seed);
+						samplingOnlyIds.add(cid);
+					}
+				}
+			}
+
 			// Prioritize weather daily pools + high daily-rate-per-minSize non-sports pools.
 			const allSeeds = [...seeds.values()]
 				.filter((s) => !s.isSports && s.minSizeShares <= 100 && s.dailyRateUsd >= 5)
@@ -535,10 +580,96 @@ export function createRewardsUniverseSource(
 					if (wa !== wb) return wb - wa;
 					const ra = a.dailyRateUsd / Math.max(a.minSizeShares, 10);
 					const rb = b.dailyRateUsd / Math.max(b.minSizeShares, 10);
-					return rb - ra;
+					if (rb !== ra) return rb - ra;
+					return a.conditionId < b.conditionId
+						? -1
+						: a.conditionId > b.conditionId
+							? 1
+							: 0;
 				});
 
-			const toEnrich = allSeeds.slice(0, maxEnrich);
+			let toEnrich = allSeeds.slice(0, maxEnrich);
+
+			// Hydrate parent eventSlug/volume/liquidity for sampling-only markets via Gamma condition_ids.
+			const toHydrateIds = toEnrich
+				.filter((s) => samplingOnlyIds.has(s.conditionId))
+				.map((s) => s.conditionId);
+			if (toHydrateIds.length > 0) {
+				const chunks: string[][] = [];
+				for (let i = 0; i < toHydrateIds.length; i += GAMMA_HYDRATE_CHUNK_SIZE) {
+					chunks.push(toHydrateIds.slice(i, i + GAMMA_HYDRATE_CHUNK_SIZE));
+				}
+				const hydrated = new Map<
+					string,
+					{
+						eventSlug: string | null;
+						marketSlug: string | null;
+						volume24hUsd: number | null;
+						liquidityUsd: number | null;
+					}
+				>();
+				let hydrateFailures = 0;
+				const chunkResults = await mapWithConcurrency(
+					chunks,
+					Math.min(concurrency, chunks.length),
+					async (chunk) => {
+						const q = chunk
+							.map((cid) => `condition_ids=${encodeURIComponent(cid)}`)
+							.join("&");
+						try {
+							const raw = await fetchJsonWithTimeout(
+								fetchFn,
+								`${gammaBaseUrl}/markets?${q}&limit=50`,
+								timeoutMs,
+							);
+							if (!Array.isArray(raw)) return false;
+							for (const item of raw) {
+								const parsed = GammaMarketSchema.safeParse(item);
+								if (!parsed.success) continue;
+								const m = parsed.data;
+								hydrated.set(m.conditionId, {
+									eventSlug: m.events?.[0]?.slug?.trim() || null,
+									marketSlug: m.slug?.trim() || null,
+									volume24hUsd: toFiniteNumber(m.volume24hr),
+									liquidityUsd:
+										toFiniteNumber(m.liquidityNum) ?? toFiniteNumber(m.liquidity),
+								});
+							}
+							return true;
+						} catch {
+							return false;
+						}
+					},
+				);
+				for (const ok of chunkResults) {
+					if (!ok) hydrateFailures += 1;
+				}
+				if (hydrateFailures > 0) {
+					warnings.push(`gamma_event_hydrate_partial_failures:${hydrateFailures}`);
+				}
+				toEnrich = toEnrich
+					.map((seed) => {
+						const meta = hydrated.get(seed.conditionId);
+						if (!meta) return seed;
+						const nextEventSlug = meta.eventSlug ?? seed.eventSlug;
+						const nextMarketSlug = seed.marketSlug ?? meta.marketSlug;
+						return {
+							...seed,
+							eventSlug: nextEventSlug,
+							marketSlug: nextMarketSlug,
+							category: classifyCategory(nextEventSlug, seed.question),
+							isSports: isSportsMarket(
+								nextEventSlug,
+								nextMarketSlug,
+								seed.question,
+							),
+							volume24hUsd: meta.volume24hUsd ?? seed.volume24hUsd,
+							liquidityUsd: meta.liquidityUsd ?? seed.liquidityUsd,
+						};
+					})
+					.filter((seed) => !seed.isSports);
+			}
+
 			let bookFailures = 0;
 			let historyFailures = 0;
 			let scoredWithBookCount = 0;

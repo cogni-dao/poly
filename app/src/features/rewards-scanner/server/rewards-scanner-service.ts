@@ -165,6 +165,7 @@ export interface RewardsScannerService {
 
 const DEFAULT_REFRESH_TTL_MS = 60_000;
 const DEFAULT_SLOT_CAP_USD = 50;
+const MAX_SLOT_CAP_USD = 1_000_000;
 const DEFAULT_LIMIT = 20;
 const DEFAULT_MAX_LIMIT = 50;
 
@@ -172,11 +173,12 @@ function buildPolymarketUrl(
 	eventSlug: string,
 	marketSlug: string | null,
 ): string {
+	const ev = eventSlug.trim();
 	const trimmed = marketSlug?.trim() ?? "";
-	if (trimmed.length > 0) {
-		return `https://polymarket.com/event/${encodeURIComponent(eventSlug)}/${encodeURIComponent(trimmed)}`;
+	if (trimmed.length > 0 && trimmed !== ev) {
+		return `https://polymarket.com/event/${encodeURIComponent(ev)}/${encodeURIComponent(trimmed)}`;
 	}
-	return `https://polymarket.com/event/${encodeURIComponent(eventSlug)}`;
+	return `https://polymarket.com/event/${encodeURIComponent(ev)}`;
 }
 
 interface CachedUniverse {
@@ -252,7 +254,8 @@ export function createRewardsScannerService(
 			const slotCapUsd =
 				query.slotCapUsd !== undefined &&
 				Number.isFinite(query.slotCapUsd) &&
-				query.slotCapUsd > 0
+				query.slotCapUsd > 0 &&
+				query.slotCapUsd <= MAX_SLOT_CAP_USD
 					? query.slotCapUsd
 					: defaultSlotCapUsd;
 			const limit = Math.min(

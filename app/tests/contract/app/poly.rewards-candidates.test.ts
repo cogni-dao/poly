@@ -167,6 +167,22 @@ describe("GET /api/v1/public/poly/rewards-candidates", () => {
 		);
 		expect(badCap.status).toBe(400);
 		expect(badCap.headers.get("cache-control")).toBe("no-store");
+
+		for (const q of [
+			"slotCapUsd=1e308",
+			"slotCapUsd=1000001",
+			"limit=0.5",
+			"limit=0",
+			"limit=51",
+		]) {
+			const res = await GET(
+				new NextRequest(
+					`http://localhost/api/v1/public/poly/rewards-candidates?${q}`,
+				),
+			);
+			expect(res.status, q).toBe(400);
+			expect(res.headers.get("cache-control"), q).toBe("no-store");
+		}
 	});
 
 	it("returns 503 with no-store on upstream_unavailable and no-store on degraded", async () => {

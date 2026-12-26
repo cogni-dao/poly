@@ -32,6 +32,7 @@
  */
 
 export const REWARDS_RANKER_VERSION = "rewards-ranker/v1";
+export const MAX_SCORING_SLOT_CAP_USD = 1_000_000;
 
 export type RewardsExclusionReason =
 	| "sports_excluded"
@@ -190,8 +191,8 @@ function isFinitePositive(n: number | null | undefined): n is number {
 }
 
 function roundTo(n: number, decimals: number): number {
-	const factor = 10 ** decimals;
-	return Math.round(n * factor) / factor;
+	if (!Number.isFinite(n)) return 0;
+	return Number(n.toFixed(decimals));
 }
 
 /**
@@ -292,8 +293,8 @@ export function computeJumpRiskSummary(
 		const curr = valid[i] as RewardsPricePoint;
 		const stepUsd = Math.abs(curr.price - prev.price);
 		if (stepUsd > maxStepUsd) maxStepUsd = stepUsd;
-		if (stepUsd >= 0.03) jumps3c += 1;
-		if (stepUsd > quoteOffsetUsd) {
+		if (stepUsd >= 0.03 - 1e-9) jumps3c += 1;
+		if (stepUsd > quoteOffsetUsd + 1e-9) {
 			exceedSumUsd += stepUsd - quoteOffsetUsd;
 		}
 	}
@@ -332,7 +333,8 @@ export function rankRewardsMarkets(
 	const slotCapUsd =
 		request.scoringSlotCapUsd !== undefined &&
 		Number.isFinite(request.scoringSlotCapUsd) &&
-		request.scoringSlotCapUsd > 0
+		request.scoringSlotCapUsd > 0 &&
+		request.scoringSlotCapUsd <= MAX_SCORING_SLOT_CAP_USD
 			? request.scoringSlotCapUsd
 			: config.defaultScoringSlotCapUsd;
 
@@ -434,6 +436,10 @@ export function rankRewardsMarkets(
 		// Two-sided equal-share sizing across YES bid (mid - s) + NO bid (1 - mid - s) = 1 - 2s.
 		const pairCostDenominator = Math.max(0.2, 1 - 2 * quoteOffsetUsd);
 		const modeledSharesPerSide = slotCapUsd / pairCostDenominator;
+		if (!Number.isFinite(modeledSharesPerSide)) {
+			excluded.missing_field += 1;
+			continue;
+		}
 		if (modeledSharesPerSide < candidate.minSizeShares) {
 			excluded.min_size_exceeds_cap += 1;
 			continue;
@@ -455,6 +461,10 @@ export function rankRewardsMarkets(
 			poolProxy + ourScore > 0
 				? candidate.dailyRateUsd * (ourScore / (poolProxy + ourScore))
 				: 0;
+		if (!Number.isFinite(grossDailyRewardUsd)) {
+			excluded.missing_field += 1;
+			continue;
+		}
 
 		if (grossDailyRewardUsd < config.minDailyRewardUsd) {
 			excluded.below_payout_floor += 1;

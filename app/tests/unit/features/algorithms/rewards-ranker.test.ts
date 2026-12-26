@@ -215,4 +215,37 @@ describe("rewards-ranker/v1", () => {
 			jumpAdverseCostUsd: null,
 		});
 	});
+
+	it("counts IEEE-754 exact 3c jumps (0.45->0.48 and 0.55->0.58) without float miss", () => {
+		const pts = [
+			{ tsMs: BASE_NOW - 86_400_000, price: 0.45 },
+			{ tsMs: BASE_NOW - 86_340_000, price: 0.48 },
+			{ tsMs: BASE_NOW - 43_200_000, price: 0.55 },
+			{ tsMs: BASE_NOW, price: 0.58 },
+		];
+		const jump = computeJumpRiskSummary(pts, 0.015, 50);
+		expect(jump.max1mJumpCents).toBe(7);
+		expect(jump.jumps3cPerDay).toBe(3);
+		expect(Number.isFinite(jump.jumpAdverseCostUsd)).toBe(true);
+	});
+
+	it("falls back safely on huge scoringSlotCapUsd (1e307, 1e308) without Infinity or NaN", () => {
+		const calm = makeCandidate();
+		for (const huge of [1e307, 1e308]) {
+			const res = rankRewardsMarkets({
+				markets: [calm],
+				nowMs: BASE_NOW,
+				scoringSlotCapUsd: huge,
+			});
+			expect(res.scoringSlotCapUsd).toBe(50);
+			expect(Number.isFinite(res.scoringSlotCapUsd)).toBe(true);
+			expect(res.ranked).toHaveLength(1);
+			expect(
+				Number.isFinite(res.ranked[0]?.metrics.modeledSharesPerSide),
+			).toBe(true);
+			expect(
+				Number.isFinite(res.ranked[0]?.metrics.grossDailyRewardUsd),
+			).toBe(true);
+		}
+	});
 });

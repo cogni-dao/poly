@@ -27,10 +27,21 @@ import { EVENT_NAMES } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
 
-function parsePositiveParam(raw: string | null): number | undefined | "invalid" {
+const MAX_SLOT_CAP_USD = 1_000_000;
+const MIN_LIMIT = 1;
+const MAX_LIMIT = 50;
+
+function parseSlotCapParam(raw: string | null): number | undefined | "invalid" {
 	if (raw === null || raw.trim() === "") return undefined;
 	const n = Number(raw);
-	if (!Number.isFinite(n) || n <= 0) return "invalid";
+	if (!Number.isFinite(n) || n <= 0 || n > MAX_SLOT_CAP_USD) return "invalid";
+	return n;
+}
+
+function parseLimitParam(raw: string | null): number | undefined | "invalid" {
+	if (raw === null || raw.trim() === "") return undefined;
+	const n = Number(raw);
+	if (!Number.isInteger(n) || n < MIN_LIMIT || n > MAX_LIMIT) return "invalid";
 	return n;
 }
 
@@ -44,8 +55,8 @@ export const GET = wrapPublicRoute(
 		const startedAt = performance.now();
 		const params = new URL(request.url).searchParams;
 		const versionParam = params.get("version") ?? undefined;
-		const slotCapUsd = parsePositiveParam(params.get("slotCapUsd"));
-		const limit = parsePositiveParam(params.get("limit"));
+		const slotCapUsd = parseSlotCapParam(params.get("slotCapUsd"));
+		const limit = parseLimitParam(params.get("limit"));
 
 		if (slotCapUsd === "invalid" || limit === "invalid") {
 			return NextResponse.json(

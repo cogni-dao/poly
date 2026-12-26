@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Unit tests for `rewards-universe-source` and `rewards-scanner-service`
+ * (`task.1791071197`, covering review findings from `wia-ba243beb`).
+ */
+
+import { describe, expect, it, vi } from "vitest";
+import {
+	classifyCategory,
+	createRewardsUniverseSource,
+	isSportsMarket,
+} from "@/adapters/server/market-data/rewards-universe-source";
+import {
+	rankRewardsAtVersion,
+	resolveRewardsRankerVersion,
+} from "@/features/algorithms/selectors";
+import {
+	createRewardsScannerService,
+	type RewardsCandidatePort,
+} from "@/features/rewards-scanner/server/rewards-scanner-service";
+
+const BASE_NOW = 1_800_000_000_000;
+
+function jsonResponse(payload: unknown): Response {
+	return new Response(JSON.stringify(payload), {
+		status: 200,
+		headers: { "Content-Type": "application/json" },
+	});
+}
+
+describe("rewards-universe-source classifiers", () => {
+	it("uses word boundaries so substring collisions never misclassify category", () => {
+		expect(
+			classifyCategory("ukraine-ceasefire-2026", "Will Ukraine reach a ceasefire?"),
+		).toBe("macro_politics");
+		expect(
+			classifyCategory("high-speed-train-launch", "New train line in Texas?"),
+		).toBe("other");
+		expect(
+			classifyCategory("neural-brain-chip", "Brain interface milestone?"),
+		).toBe("other");
+		expect(
+			classifyCategory("bahrain-gdp-growth", "Bahrain growth above 3%?"),
+		).toBe("macro_politics");
+		expect(
+			classifyCategory("supply-constraint-2026", "Factory constraint eased?"),
+		).toBe("other");
+		expect(
+			classifyCategory(
+				"whether-method-death-together",
+				"Whether this method avoids death together?",
+			),
+		).toBe("other");
+		expect(
+			classifyCategory(
+				"highest-temperature-in-miami-on-december-27-2026",
+				"Highest temperature in Miami 74-75F?",
+			),
+		).toBe("weather_daily");
+		expect(classifyCategory("eth-above-4000", "Will ETH stay above 4000?")).toBe(
+			"crypto",
+		);
+	});
+
+	it("excludes live will- sports futures while keeping weather, macro, and culture", () => {
+		expect(
+			isSportsMarket(
+				"will-georgia-bulldogs-win-the-2027-cfp-national-championship",
+				"will-georgia-bulldogs-win-the-2027-cfp-national-championship",
+				"Will Georgia Bulldogs win the 2027 CFP National Championship?",
+			),
+		).toBe(true);
+		expect(
+			isSportsMarket(
+				"will-darius-acuff-jrpt-win-the-2026-27-nba-rookie-of-the-year-award",
+				null,
+				"Will Darius Acuff win the 2026-27 NBA Rookie of the Year?",
+			),
+		).toBe(true);
+		expect(
+			isSportsMarket(
+				"will-arsenal-win-the-2026-27-english-premier-league-epl-championship",
+				null,
+				"Will Arsenal win the 2026-27 English Premier League (EPL) championship?",
+			),
+		).toBe(true);
+		expect(
+			isSportsMarket(
+				"will-jaxon-smith-njigba-finish-the-2026-27-nfl-regular-season-with-most-yards",
+				null,
+				"Will Jaxon Smith-Njigba finish the 2026-27 NFL regular season with most yards?",
+			),
+		).toBe(true);
+		expect(
+			isSportsMarket(
+				"highest-temperature-in-miami-on-december-27-2026",
+				"miami-74-75f",
+				"Highest temperature in Miami 74-75F?",
+			),
+		).toBe(false);
+		expect(
+			isSportsMarket(
+				"will-the-us-strike-8-countries-in-2026",
+				"will-the-us-strike-8-countries-in-2026",
+				"Will the US strike 8 countries in 2026?",
+			),
+		).toBe(false);
+	});
+});
+
+describe("createRewardsUniverseSource deterministic merge and hydration", () => {
+	it("prefers Gamma metadata even when sampling resolves first and hydrates sibling eventSlug", async () => {
+		const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes("/events?")) {
+				return jsonResponse([]);
+			}
+			if (url.includes("/markets?active=true") && url.includes("offset=0")) {
+				await new Promise((r) => setTimeout(r, 25));
+				return jsonResponse([
+					{
+						conditionId: "0xshared",
+						slug: "shared-market-slug",
+						question: "Shared macro question?",
+						outcomes: '["Yes","No"]',
+						clobTokenIds: '["t-shared-yes","t-shared-no"]',
+						closed: false,
+						acceptingOrders: true,
+						volume24hr: 99999,
+						liquidityNum: 12345,
+						rewardsMaxSpread: 4.5,
+						rewardsMinSize: 20,
+						clobRewards: [{ rewardsDailyRate: 30 }],
+						events: [{ slug: "gamma-parent-event" }],
+					},
+				]);
+			}
+			if (url.includes("/markets?active=true") && url.includes("offset=100")) {
+				return jsonResponse([]);
+			}
+			if (url.includes("/sampling-markets")) {
+				// Resolves immediately before gamma page 0!
+				return jsonResponse({
+					data: [
+						{
+							condition_id: "0xshared",
+							market_slug: "sampling-stale-slug",
+							question: "Shared macro question?",
+							closed: false,
+							accepting_orders: true,
+							tokens: [
+								{ token_id: "t-shared-yes", outcome: "Yes" },
+								{ token_id: "t-shared-no", outcome: "No" },
+							],
+							rewards: {
+								min_size: 20,
+								max_spread: 4.5,
+								rates: [{ rewards_daily_rate: 20 }],
+							},
+						},
+						{
+							condition_id: "0xsib1",
+							market_slug: "will-the-us-strike-8-countries-in-2026",
+							question: "Will the US strike 8 countries in 2026?",
+							closed: false,
+							accepting_orders: true,
+							tokens: [
+								{ token_id: "t-sib1-yes", outcome: "Yes" },
+								{ token_id: "t-sib1-no", outcome: "No" },
+							],
+							rewards: {
+								min_size: 20,
+								max_spread: 4.5,
+								rates: [{ rewards_daily_rate: 25 }],
+							},
+						},
+						{
+							condition_id: "0xsib2",
+							market_slug: "will-the-us-strike-9-countries-in-2026",
+							question: "Will the US strike 9 countries in 2026?",
+							closed: false,
+							accepting_orders: true,
+							tokens: [
+								{ token_id: "t-sib2-yes", outcome: "Yes" },
+								{ token_id: "t-sib2-no", outcome: "No" },
+							],
+							rewards: {
+								min_size: 20,
+								max_spread: 4.5,
+								rates: [{ rewards_daily_rate: 24 }],
+							},
+						},
+					],
+				});
+			}
+			if (url.includes("/markets?condition_ids=")) {
+				return jsonResponse([
+					{
+						conditionId: "0xsib1",
+						slug: "will-the-us-strike-8-countries-in-2026",
+						volume24hr: 5000,
+						liquidityNum: 2000,
+						events: [{ slug: "us-strike-countries-2026" }],
+					},
+					{
+						conditionId: "0xsib2",
+						slug: "will-the-us-strike-9-countries-in-2026",
+						volume24hr: 4000,
+						liquidityNum: 1500,
+						events: [{ slug: "us-strike-countries-2026" }],
+					},
+				]);
+			}
+			if (url.includes("/book?")) {
+				return jsonResponse({
+					bids: [{ price: "0.48", size: "30" }],
+					asks: [{ price: "0.52", size: "30" }],
+				});
+			}
+			if (url.includes("/v2/prices-history?")) {
+				return jsonResponse({
+					data: [
+						{ timestamp: (BASE_NOW - 86_400_000) / 1000, price: 0.5 },
+						{ timestamp: BASE_NOW / 1000, price: 0.505 },
+					],
+				});
+			}
+			throw new Error(`unexpected url: ${url}`);
+		});
+
+		const source = createRewardsUniverseSource({ fetchFn });
+		const res = await source.read();
+
+		const shared = res.candidates.find((c) => c.conditionId === "0xshared");
+		expect(shared?.eventSlug).toBe("gamma-parent-event");
+		expect(shared?.volume24hUsd).toBe(99999);
+		expect(shared?.liquidityUsd).toBe(12345);
+
+		const sib1 = res.candidates.find((c) => c.conditionId === "0xsib1");
+		const sib2 = res.candidates.find((c) => c.conditionId === "0xsib2");
+		expect(sib1?.eventSlug).toBe("us-strike-countries-2026");
+		expect(sib2?.eventSlug).toBe("us-strike-countries-2026");
+		expect(sib1?.volume24hUsd).toBe(5000);
+		expect(res.warnings).toEqual([]);
+	});
+});
+
+describe("createRewardsScannerService", () => {
+	it("coalesces concurrent scans into one read and avoids /event/<slug>/<slug> URLs", async () => {
+		const candidate: RewardsCandidatePort = {
+			conditionId: "0xc1",
+			eventSlug: "single-market-event",
+			marketSlug: "single-market-event",
+			question: "Single market event?",
+			category: "macro_politics",
+			isSports: false,
+			outcomes: ["Yes", "No"],
+			tokenIds: ["ty", "tn"],
+			dailyRateUsd: 25,
+			maxSpreadCents: 4.5,
+			minSizeShares: 20,
+			feesEnabled: true,
+			closed: false,
+			endDateMs: BASE_NOW + 24 * 3_600_000,
+			volume24hUsd: 1000,
+			liquidityUsd: 500,
+			bids: [{ price: 0.485, size: 25 }],
+			asks: [{ price: 0.515, size: 25 }],
+			priceHistory: [
+				{ tsMs: BASE_NOW - 86_400_000, price: 0.5 },
+				{ tsMs: BASE_NOW, price: 0.505 },
+			],
+		};
+
+		const readUniverse = vi.fn(async () => {
+			await new Promise((r) => setTimeout(r, 15));
+			return {
+				candidates: [candidate],
+				scannedCount: 1,
+				scoredWithBookCount: 1,
+				warnings: [],
+			};
+		});
+
+		const svc = createRewardsScannerService({
+			readUniverse,
+			resolveVersion: resolveRewardsRankerVersion,
+			defaultVersionId: "rewards-ranker/v1",
+			rankMarkets: rankRewardsAtVersion,
+			logger: { info: vi.fn(), warn: vi.fn() },
+			scanEventName: "poly.rewards.scan",
+			now: () => BASE_NOW,
+		});
+
+		const [r1, r2] = await Promise.all([
+			svc.getCandidates({ slotCapUsd: 50, limit: 10 }),
+			svc.getCandidates({ slotCapUsd: 50, limit: 10 }),
+		]);
+
+		expect(readUniverse).toHaveBeenCalledTimes(1);
+		expect(r1.ok).toBe(true);
+		expect(r2.ok).toBe(true);
+		if (r1.ok) {
+			expect(r1.snapshot.candidates[0]?.polymarketUrl).toBe(
+				"https://polymarket.com/event/single-market-event",
+			);
+		}
+	});
+});
