@@ -100,6 +100,7 @@ export interface RewardsMakerRuntimeDeps {
 	readonly plannerDigest?: string;
 	readonly facts: RewardsMakerFactsFeed;
 	readonly readMarketExposure: () => Promise<readonly MarketExposureRow[]>;
+	readonly onDecisionReason?: (reason: string) => void;
 	readonly now?: () => number;
 }
 
@@ -209,7 +210,10 @@ export function createRewardsMakerRuntime(
 		return inFlightRefresh;
 	}
 
-	function evaluate(input: QuoteDecisionInput): QuoteDecision {
+	function evaluate(
+		input: QuoteDecisionInput,
+		emitReason: boolean,
+	): QuoteDecision {
 		const facts = deps.facts.current();
 		if (!facts) {
 			return buildBlockedDecision({
@@ -315,6 +319,13 @@ export function createRewardsMakerRuntime(
 			split,
 			config: ids.parsedConfig.data,
 		});
+		if (emitReason && deps.onDecisionReason) {
+			try {
+				deps.onDecisionReason(decision.reason);
+			} catch {
+				// Observer errors must never disturb quoting decisions.
+			}
+		}
 
 		const orders: QuoteOrderIntent[] = decision.orders.map((order) => ({
 			tokenId: order.token_id,
@@ -390,12 +401,12 @@ export function createRewardsMakerRuntime(
 
 	return {
 		refreshAccount,
-		decide: (input) => Promise.resolve(evaluate(input)),
+		decide: (input) => Promise.resolve(evaluate(input, true)),
 		frameCancels(input) {
 			if (input.ownOrders.length === 0 || exposureObservedAtMs === null) {
 				return null;
 			}
-			const decision = evaluate(input);
+			const decision = evaluate(input, false);
 			return decision.cancellations.length > 0 || decision.status === "blocked"
 				? decision
 				: null;

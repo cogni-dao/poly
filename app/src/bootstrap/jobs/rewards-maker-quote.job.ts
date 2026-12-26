@@ -381,6 +381,7 @@ export interface RewardsMakerQuoteJobDeps {
 	readonly implementationRevision: string;
 	readonly logger: LoggerPort;
 	readonly plannerDigest?: string;
+	readonly onDecisionReason?: (reason: string) => void;
 	readonly now?: () => number;
 }
 
@@ -417,6 +418,9 @@ export function startRewardsMakerQuoteJob(
 						market_id: marketId,
 					})
 				: deps.ledger.forTenant(tenant).marketExposure(marketId),
+		...(deps.onDecisionReason
+			? { onDecisionReason: deps.onDecisionReason }
+			: {}),
 		now,
 	});
 

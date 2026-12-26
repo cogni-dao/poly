@@ -3300,7 +3300,11 @@ function createContainer(): Container {
 										candidates: out.snapshot.candidates,
 									};
 								},
-								startSlot: async ({ candidate, effectiveMarketCapUsd }) => {
+								startSlot: async ({
+									candidate,
+									effectiveMarketCapUsd,
+									reportSlotReason,
+								}) => {
 									const endDateMs = candidate.endDateIso
 										? Date.parse(candidate.endDateIso)
 										: null;
@@ -3368,6 +3372,9 @@ function createContainer(): Container {
 										},
 										executionMode: laneVenue,
 										implementationRevision: revision,
+										...(reportSlotReason
+											? { onDecisionReason: reportSlotReason }
+											: {}),
 										logger: providerLog,
 									});
 									return {
