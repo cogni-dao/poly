@@ -373,6 +373,9 @@ export const EVENT_NAMES = {
 	// one line per public snapshot request.
 	POLY_VOLATILITY_SCAN: "poly.volatility.scan",
 	POLY_VOLATILITY_SNAPSHOT_COMPLETE: "poly.volatility.snapshot.complete",
+	// User-boundary IP/country-domain awareness (task.1791071341): zero raw visitor IPs.
+	POLY_GEO_DOMAIN_ACCESS: "poly.geo.domain_access",
+	POLY_GEO_SELF_TEST: "poly.geo.self_test",
 } as const;
 
 export type EventName = (typeof EVENT_NAMES)[keyof typeof EVENT_NAMES];

@@ -38,6 +38,7 @@ import {
 	type DbRunwaySamplesReader,
 } from "./db-runway-v2-calculator";
 import { createDbStorageCalculator } from "./db-storage-calculator";
+import { createGeoDomainAlignmentCalculator } from "./geo-domain-alignment-calculator";
 import {
 	createMakerExecutionHealthCalculator,
 	type MakerExecutionHealthReader,
@@ -136,6 +137,12 @@ export function createGoalMetrics(deps: {
 			// task.1791071155: Polymarket responses by API and status class, counted by the
 			// process-level diagnostics_channel subscriber; a diagnostic, not a goal KPI.
 			createPolymarketHttpCalculator({
+				node: getNodeId(),
+				environment: deps.environment,
+				...(metricsQuery ? { prometheus: { query: metricsQuery } } : {}),
+			}),
+			// task.1791071341: incoming country-vs-domain alignment counts (1d + 30d_rolling, target <= 0 misaligned served).
+			createGeoDomainAlignmentCalculator({
 				node: getNodeId(),
 				environment: deps.environment,
 				...(metricsQuery ? { prometheus: { query: metricsQuery } } : {}),

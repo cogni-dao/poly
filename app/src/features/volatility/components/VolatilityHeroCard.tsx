@@ -25,6 +25,10 @@ import type {
 import { ArrowUpRight, Flame, Pin, Radio, Timer } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useMemo, useState } from "react";
+import {
+	buildJurisdictionVenueLinks,
+	type SiteJurisdiction,
+} from "@/features/geo";
 import { cn } from "@/shared/util/cn";
 import {
 	type ChartTimeframe,
@@ -38,10 +42,6 @@ import type {
 } from "../hooks/usePolymarketLiveFeed";
 import { AnimatedNumber } from "./AnimatedNumber";
 import {
-	type CanvasProbabilityPoint,
-	LiveProbabilityCanvas,
-} from "./LiveProbabilityCanvas";
-import {
 	formatCents,
 	formatClassBadge,
 	formatCompactUsd,
@@ -51,6 +51,10 @@ import {
 	regimeBadgeStyle,
 	shortOutcomeLabel,
 } from "./format";
+import {
+	type CanvasProbabilityPoint,
+	LiveProbabilityCanvas,
+} from "./LiveProbabilityCanvas";
 
 export interface VolatilityHeroCardProps {
 	readonly market: PolyVolatilityMarket;
@@ -62,6 +66,8 @@ export interface VolatilityHeroCardProps {
 	readonly liveQuote?: LiveMarketQuote | undefined;
 	readonly liveTicks?: readonly LivePriceTick[] | undefined;
 	readonly tradePrints?: readonly LiveTradePrint[] | undefined;
+	readonly siteJurisdiction?: SiteJurisdiction;
+	readonly effectiveJurisdiction?: SiteJurisdiction;
 }
 
 function mergeSeriesPoints(
@@ -151,7 +157,15 @@ export function VolatilityHeroCard({
 	liveQuote,
 	liveTicks = [],
 	tradePrints = [],
+	effectiveJurisdiction = "global",
 }: VolatilityHeroCardProps): ReactElement {
+	const venueLinks = buildJurisdictionVenueLinks({
+		jurisdiction: effectiveJurisdiction,
+		eventSlug: market.eventSlug,
+		marketSlug: market.marketSlug,
+		polymarketUrl: market.polymarketUrl,
+		polymarketUsUrl: market.polymarketUsUrl,
+	});
 	const [outcomeA, outcomeB] = market.outcomes;
 	const hasGameStart = market.startedAtIso !== null;
 	const defaultTimeframe = (m: PolyVolatilityMarket): ChartTimeframe =>
@@ -475,7 +489,7 @@ export function VolatilityHeroCard({
 
 				<div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
 					<a
-						href={market.polymarketUrl}
+						href={venueLinks.polymarketUrl}
 						target="_blank"
 						rel="noopener noreferrer"
 						className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#3b6ff5] px-4 py-2 font-mono font-semibold text-white text-xs transition-colors hover:bg-[#4f8bff] sm:flex-initial"
@@ -484,7 +498,7 @@ export function VolatilityHeroCard({
 						<AnimatedNumber value={liveMid} format={formatCents} />
 					</a>
 					<a
-						href={market.polymarketUrl}
+						href={venueLinks.polymarketUrl}
 						target="_blank"
 						rel="noopener noreferrer"
 						className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg bg-white/10 px-4 py-2 font-mono font-semibold text-slate-100 text-xs transition-colors hover:bg-white/15 sm:flex-initial"
@@ -493,13 +507,13 @@ export function VolatilityHeroCard({
 						<AnimatedNumber value={1 - liveMid} format={formatCents} />
 					</a>
 					<a
-						href={market.polymarketUrl}
+						href={venueLinks.polymarketUrl}
 						target="_blank"
 						rel="noopener noreferrer"
-						aria-label="Open exact submarket on Polymarket"
+						aria-label={`Open market on ${venueLinks.polymarketLabel}`}
 						className="inline-flex items-center justify-center gap-1 rounded-lg bg-white/[0.06] px-3 py-2 font-medium text-slate-300 text-xs transition-colors hover:bg-white/12 hover:text-white"
 					>
-						Polymarket
+						{venueLinks.polymarketLabel}
 						<ArrowUpRight className="size-3.5" aria-hidden="true" />
 					</a>
 				</div>

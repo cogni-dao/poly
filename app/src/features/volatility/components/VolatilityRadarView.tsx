@@ -21,6 +21,7 @@ import type {
 import { AlertTriangle, Flame, RefreshCw } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo, useState } from "react";
+import type { SiteJurisdiction } from "@/features/geo";
 import { cn } from "@/shared/util/cn";
 import { usePolymarketLiveFeed } from "../hooks/usePolymarketLiveFeed";
 import { useVolatilitySnapshot } from "../hooks/useVolatilitySnapshot";
@@ -33,8 +34,12 @@ type ClassFilter = "all" | PolyVolatilityMarketClass;
 
 export function VolatilityRadarView({
 	initialSnapshot,
+	siteJurisdiction = "global",
+	effectiveJurisdiction = "global",
 }: {
 	readonly initialSnapshot: PolyVolatilitySnapshotResponse;
+	readonly siteJurisdiction?: SiteJurisdiction;
+	readonly effectiveJurisdiction?: SiteJurisdiction;
 }): ReactElement {
 	const {
 		snapshot,
@@ -100,14 +105,14 @@ export function VolatilityRadarView({
 		liveFeed.wsStatus === "live"
 			? "text-emerald-400"
 			: liveFeed.wsStatus === "connecting" ||
-				  liveFeed.wsStatus === "reconnecting"
+					liveFeed.wsStatus === "reconnecting"
 				? "text-sky-400"
 				: "text-slate-400";
 	const wsLabel =
 		liveFeed.wsStatus === "live"
 			? "WS LIVE"
 			: liveFeed.wsStatus === "connecting" ||
-				  liveFeed.wsStatus === "reconnecting"
+					liveFeed.wsStatus === "reconnecting"
 				? "WS SYNC"
 				: "WS IDLE";
 
@@ -235,6 +240,8 @@ export function VolatilityRadarView({
 						}
 						nowMs={nowMs}
 						wsStatus={liveFeed.wsStatus}
+						siteJurisdiction={siteJurisdiction}
+						effectiveJurisdiction={effectiveJurisdiction}
 						liveQuote={liveFeed.quotesByConditionId[activeHero.conditionId]}
 						liveTicks={liveFeed.liveTicksByConditionId[activeHero.conditionId]}
 						tradePrints={
@@ -280,6 +287,7 @@ export function VolatilityRadarView({
 					markets={filteredMarkets}
 					heroConditionId={activeHero?.conditionId ?? null}
 					nowMs={nowMs}
+					effectiveJurisdiction={effectiveJurisdiction}
 					quotesByConditionId={liveFeed.quotesByConditionId}
 					onSelectMarket={handleSelectMarket}
 				/>
