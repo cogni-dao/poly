@@ -39,6 +39,8 @@ import {
   MarketMakerControlPolicySchema,
   type PolyAlgorithmSlate,
   type PolyWalletOverviewInterval,
+  REWARDS_MAKER_ALGORITHM_ID,
+  RewardsMakerControlPolicySchema,
   type WalletExecutionMakerConditionStats,
   type WalletExecutionMarketGroup,
 } from "@cogni/poly-node-contracts";
@@ -216,6 +218,9 @@ export function ExecutionActivityCard({
     [positionAction]
   );
 
+  const [selectedSlateAlgorithmId, setSelectedSlateAlgorithmId] = useState<
+    string | null
+  >(null);
   const dashboard = useWalletDashboard();
   const algorithmsInventory = useQuery({
     ...accountAlgorithmsQueryOptions(principalId ?? "anonymous"),
@@ -227,23 +232,71 @@ export function ExecutionActivityCard({
   const makerItem = algorithmList.find(
     (item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID
   );
-  const makerSlate = makerItem?.observation?.slate ?? null;
-  const parsedMakerPolicy = useMemo(() => {
-    if (!makerItem?.effectiveConfig) return null;
-    const parsed = MarketMakerControlPolicySchema.safeParse(
-      makerItem.effectiveConfig
+  const rewardsItem = algorithmList.find(
+    (item) => item.algorithmId === REWARDS_MAKER_ALGORITHM_ID
+  );
+  const controllableAlgoItems = [makerItem, rewardsItem].filter(
+    (item): item is NonNullable<typeof item> => item !== undefined
+  );
+  const slateAlgoItems = controllableAlgoItems.filter(
+    (item) => item.observation?.slate != null
+  );
+  const defaultAlgoItem = useMemo(() => {
+    const items = [makerItem, rewardsItem].filter(
+      (item): item is NonNullable<typeof item> => item !== undefined
     );
-    return parsed.success ? parsed.data : null;
-  }, [makerItem?.effectiveConfig]);
+    const withSlate = items.filter((item) => item.observation?.slate != null);
+    const enabledWithSlate = withSlate.filter(
+      (item) => item.desiredEnabled === true
+    );
+    if (enabledWithSlate.length > 0) {
+      return (
+        enabledWithSlate.find(
+          (item) => (item.observation?.slate?.counts.active ?? 0) > 0
+        ) ??
+        enabledWithSlate.find(
+          (item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID
+        ) ??
+        enabledWithSlate[0]
+      );
+    }
+    const anyEnabled = items.find((item) => item.desiredEnabled === true);
+    if (anyEnabled) return anyEnabled;
+    if (withSlate.length > 0) {
+      return (
+        withSlate.find(
+          (item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID
+        ) ?? withSlate[0]
+      );
+    }
+    return makerItem;
+  }, [makerItem, rewardsItem]);
+  const activeAlgoItem =
+    (selectedSlateAlgorithmId
+      ? slateAlgoItems.find(
+          (item) => item.algorithmId === selectedSlateAlgorithmId
+        )
+      : undefined) ?? defaultAlgoItem;
+  const activeSlate = activeAlgoItem?.observation?.slate ?? null;
   const maxTargetedMarkets = useMemo(() => {
-    if (!parsedMakerPolicy) return null;
-    const { market, maxMarkets } = parsedMakerPolicy;
+    if (!activeAlgoItem?.effectiveConfig) return null;
+    if (activeAlgoItem.algorithmId === REWARDS_MAKER_ALGORITHM_ID) {
+      const parsed = RewardsMakerControlPolicySchema.safeParse(
+        activeAlgoItem.effectiveConfig
+      );
+      return parsed.success ? parsed.data.maxMarkets : null;
+    }
+    const parsed = MarketMakerControlPolicySchema.safeParse(
+      activeAlgoItem.effectiveConfig
+    );
+    if (!parsed.success) return null;
+    const { market, maxMarkets } = parsed.data;
     if (market.kind === "ranked_universe") {
       const clampedSlots = Math.max(1, market.liveSlots);
       return Math.min(clampedSlots, maxMarkets ?? clampedSlots);
     }
     return maxMarkets;
-  }, [parsedMakerPolicy]);
+  }, [activeAlgoItem?.algorithmId, activeAlgoItem?.effectiveConfig]);
   const executionData = dashboard.data?.execution;
   const hasExecutionData = executionData !== undefined;
   // bug.5209: undefined = stats unavailable, so every row Open renders "—".
@@ -345,10 +398,34 @@ export function ExecutionActivityCard({
               Our Markets &amp; Positions
             </CardTitle>
             <SnapshotAgeLabel />
-            {makerSlate?.selectorVersion ? (
+            {activeSlate?.selectorVersion ? (
               <span className="font-mono text-[11px] text-muted-foreground/70">
-                {makerSlate.selectorVersion}
+                {activeSlate.selectorVersion}
               </span>
+            ) : null}
+            {slateAlgoItems.length > 1 ? (
+              <ToggleGroup
+                type="single"
+                size="sm"
+                variant="outline"
+                value={activeAlgoItem?.algorithmId ?? ""}
+                onValueChange={(value) => {
+                  if (value) setSelectedSlateAlgorithmId(value);
+                }}
+                aria-label="Filter slate by algorithm"
+              >
+                {slateAlgoItems.map((item) => (
+                  <ToggleGroupItem
+                    key={item.algorithmId}
+                    value={item.algorithmId}
+                    className="px-2 text-[11px]"
+                  >
+                    {item.algorithmId === REWARDS_MAKER_ALGORITHM_ID
+                      ? "Rewards maker"
+                      : "Market maker"}
+                  </ToggleGroupItem>
+                ))}
+              </ToggleGroup>
             ) : null}
           </div>
 
@@ -406,7 +483,7 @@ export function ExecutionActivityCard({
         ) : (
           <MarketGroupsPanel
             groups={executionData?.market_groups ?? []}
-            slate={makerSlate}
+            slate={activeSlate}
             makerStatsByCondition={makerStatsByCondition}
             maxTargetedMarkets={maxTargetedMarkets}
             warnings={executionData?.warnings ?? []}

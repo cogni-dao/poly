@@ -3,7 +3,12 @@
 
 /** AlgorithmControlsPanel + MakerActivityCard unit tests. @vitest-environment jsdom */
 
-import { MAKER_OBSERVATION_TTL_MS } from "@cogni/poly-node-contracts";
+import {
+	MAKER_OBSERVATION_TTL_MS,
+	MARKET_MAKER_ALGORITHM_ID,
+	REWARDS_MAKER_ALGORITHM_ID,
+	RewardsMakerControlPolicySchema,
+} from "@cogni/poly-node-contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
 	act,
@@ -297,7 +302,11 @@ describe("AlgorithmControlsPanel", () => {
 		const v1Policy = {
 			...VALID_POLICY,
 			market: { ...VALID_POLICY.market, sports: ["nba", "cs2"] },
-			config: { ...VALID_POLICY.config, engineVersion: "v1", cancelP95Ms: 1500 },
+			config: {
+				...VALID_POLICY.config,
+				engineVersion: "v1",
+				cancelP95Ms: 1500,
+			},
 		};
 		const posts: Array<Record<string, unknown>> = [];
 		const fetchMock = vi.fn(
@@ -338,10 +347,13 @@ describe("AlgorithmControlsPanel", () => {
 					);
 				}
 				if (url.includes("/api/v1/poly/wallet/grants")) {
-					return new Response(JSON.stringify({ connected: true, grant: null }), {
-						status: 200,
-						headers: { "Content-Type": "application/json" },
-					});
+					return new Response(
+						JSON.stringify({ connected: true, grant: null }),
+						{
+							status: 200,
+							headers: { "Content-Type": "application/json" },
+						},
+					);
 				}
 				return new Response("Not found", { status: 404 });
 			},
@@ -554,6 +566,422 @@ describe("AlgorithmControlsPanel", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it("unifies Rewards maker with Config and Turn off/on without raw IDs or rev labels", async () => {
+		const rewardsPolicy = {
+			market: {
+				kind: "rewards_ranked_universe",
+				version: "rewards-ranker/v1",
+			},
+			config: {
+				quoteOffsetFraction: 0.35,
+				maxQuoteOffsetCents: 1.5,
+				sizeShares: 25,
+				marketCapUsd: 50,
+				maxInventorySkewShares: 25,
+				requoteTicks: 1,
+				staleBookMs: 45_000,
+				minMid: 0.1,
+				maxMid: 0.9,
+				minHoursToExpiry: 1.5,
+			},
+			maxMarkets: 3,
+			risk: {
+				nightLossStopUsd: 40,
+				lossBudgetUsd: 100,
+				maxOpenCostUsd: 250,
+			},
+		};
+		let rewardsEnabled = true;
+		const posts: Array<Record<string, unknown>> = [];
+		const fetchMock = vi.fn(
+			async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input);
+				if (
+					url.includes("/api/v1/poly/account/algorithms") &&
+					init?.method === "POST"
+				) {
+					const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+					posts.push(body);
+					if (body.action === "disable") {
+						rewardsEnabled = false;
+					}
+					return new Response(
+						JSON.stringify({ revision: 3, status: "accepted" }),
+						{ status: 200, headers: { "Content-Type": "application/json" } },
+					);
+				}
+				if (url.includes("/api/v1/poly/account/algorithms")) {
+					return new Response(
+						JSON.stringify({
+							billing_account_id: "acct-1",
+							environment: "local",
+							complete: true,
+							algorithms: [
+								{
+									assignmentId: "market-maker:local",
+									algorithmId: MARKET_MAKER_ALGORITHM_ID,
+									desiredEnabled: false,
+									revision: 4,
+									configStatus: "available",
+									effectiveConfig: VALID_POLICY,
+									riskStartMs: 1_700_000_000_000,
+									stopStatus: "confirmed",
+									stopObservedAt: new Date().toISOString(),
+									observation: {
+										observedRevision: 4,
+										leaderEpoch: 1,
+										buildSha: "e4dc5a42c1bc",
+										status: "STOPPED",
+										observedAt: new Date().toISOString(),
+										freshUntil: null,
+										availabilityReason: null,
+									},
+								},
+								{
+									assignmentId: "rewards-maker:local",
+									algorithmId: REWARDS_MAKER_ALGORITHM_ID,
+									desiredEnabled: rewardsEnabled,
+									revision: 2,
+									configStatus: "available",
+									effectiveConfig: rewardsPolicy,
+									riskStartMs: 1_700_000_000_000,
+									stopStatus: rewardsEnabled ? null : "confirmed",
+									stopObservedAt: new Date().toISOString(),
+									observation: {
+										observedRevision: 2,
+										leaderEpoch: 1,
+										buildSha: "e4dc5a42c1bc",
+										status: rewardsEnabled ? "ENABLED" : "STOPPED",
+										observedAt: new Date().toISOString(),
+										freshUntil: rewardsEnabled
+											? new Date(
+													Date.now() + MAKER_OBSERVATION_TTL_MS,
+												).toISOString()
+											: null,
+										availabilityReason: null,
+									},
+								},
+							],
+						}),
+						{ status: 200, headers: { "Content-Type": "application/json" } },
+					);
+				}
+				if (url.includes("/api/v1/poly/wallet/grants")) {
+					return new Response(
+						JSON.stringify({ connected: true, grant: null }),
+						{
+							status: 200,
+							headers: { "Content-Type": "application/json" },
+						},
+					);
+				}
+				return new Response("Not found", { status: 404 });
+			},
+		);
+		vi.stubGlobal("fetch", fetchMock);
+
+		renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
+
+		// Auto-selects the live algorithm (Rewards maker) with zero raw ID/rev clutter.
+		expect(await screen.findByText("ENABLED")).toBeInTheDocument();
+		expect(screen.queryByText(/poly\.rewards-maker/i)).not.toBeInTheDocument();
+		expect(screen.queryByText(/rev 2/i)).not.toBeInTheDocument();
+		expect(
+			screen.getByText(/rewards-ranker\/v1.*3 mkts.*\$100 budget/i),
+		).toBeInTheDocument();
+
+		// Turn off sends disable for poly.rewards-maker.
+		fireEvent.click(screen.getByRole("button", { name: "Turn off" }));
+		await waitFor(() =>
+			expect(posts[0]).toMatchObject({
+				algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+				action: "disable",
+				expected_revision: 2,
+			}),
+		);
+		expect(await screen.findByText("STOPPED")).toBeInTheDocument();
+
+		// Edit and save Rewards maker config validates RewardsMakerControlPolicySchema.
+		fireEvent.click(screen.getByRole("button", { name: "Config" }));
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await waitFor(() => expect(posts).toHaveLength(2));
+		expect(posts[1]).toMatchObject({
+			algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+			action: "configure",
+		});
+		expect(
+			RewardsMakerControlPolicySchema.safeParse(posts[1]?.config).success,
+		).toBe(true);
+
+		// One-click switch back to Market maker.
+		fireEvent.click(screen.getByRole("button", { name: "Market maker" }));
+		expect(screen.getByText("STOPPED")).toBeInTheDocument();
+	});
+
+	it("offers standardized market-ranker versions without legacy presets and strips purged keys on v2 switch", async () => {
+		const v1Policy = {
+			...VALID_POLICY,
+			market: {
+				kind: "ranked_universe",
+				liveSlots: 8,
+				paperSlots: 0,
+				version: "market-ranker/v1.8",
+			},
+			config: {
+				...VALID_POLICY.config,
+				engineVersion: "v1",
+				cancelP95Ms: 1500,
+			},
+		};
+		const posts: Array<Record<string, unknown>> = [];
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input);
+				if (
+					url.includes("/api/v1/poly/account/algorithms") &&
+					init?.method === "POST"
+				) {
+					posts.push(JSON.parse(String(init.body)));
+					return new Response(
+						JSON.stringify({ revision: 5, status: "accepted" }),
+						{ status: 200, headers: { "Content-Type": "application/json" } },
+					);
+				}
+				if (url.includes("/api/v1/poly/account/algorithms")) {
+					return new Response(
+						JSON.stringify({
+							billing_account_id: "acct-1",
+							environment: "local",
+							complete: true,
+							algorithms: [
+								{
+									assignmentId: "market-maker:local",
+									algorithmId: MARKET_MAKER_ALGORITHM_ID,
+									desiredEnabled: false,
+									revision: 4,
+									configStatus: "available",
+									effectiveConfig: v1Policy,
+									riskStartMs: null,
+									stopStatus: "confirmed",
+									stopObservedAt: new Date().toISOString(),
+									observation: null,
+								},
+							],
+						}),
+						{ status: 200, headers: { "Content-Type": "application/json" } },
+					);
+				}
+				return new Response(JSON.stringify({ connected: true, grant: null }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}),
+		);
+
+		// Polyfill Radix Select jsdom APIs locally for this test.
+		const origScroll = HTMLElement.prototype.scrollIntoView;
+		const origHasPointer = HTMLElement.prototype.hasPointerCapture;
+		HTMLElement.prototype.scrollIntoView = vi.fn();
+		HTMLElement.prototype.hasPointerCapture = vi.fn(() => false);
+		try {
+			renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
+			fireEvent.click(await screen.findByRole("button", { name: "Config" }));
+
+			// Open Market selector: standardized versions + Single market; no legacy presets.
+			fireEvent.click(
+				screen.getByRole("combobox", { name: "Market selector" }),
+			);
+			expect(
+				await screen.findByRole("option", { name: "market-ranker/v1.9" }),
+			).toBeInTheDocument();
+			expect(
+				screen.getByRole("option", { name: "Single market" }),
+			).toBeInTheDocument();
+			expect(
+				screen.queryByRole("option", { name: /Soccer/i }),
+			).not.toBeInTheDocument();
+			expect(
+				screen.queryByRole("option", { name: /NBA ML/i }),
+			).not.toBeInTheDocument();
+			fireEvent.click(
+				screen.getByRole("option", { name: "market-ranker/v1.9" }),
+			);
+
+			// Switch Algorithm version v1 -> v2 and save: cancelP95Ms must be stripped.
+			fireEvent.click(
+				screen.getByRole("combobox", { name: "Algorithm version" }),
+			);
+			fireEvent.click(
+				await screen.findByRole("option", { name: /v2 · RN1 core/i }),
+			);
+			fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+			await waitFor(() => expect(posts).toHaveLength(1));
+			const postedConfig = posts[0]?.config as {
+				market: { version?: string };
+				config: Record<string, unknown>;
+			};
+			expect(postedConfig.market.version).toBe("market-ranker/v1.9");
+			expect(postedConfig.config.engineVersion).toBe("v2");
+			expect(postedConfig.config).not.toHaveProperty("cancelP95Ms");
+		} finally {
+			HTMLElement.prototype.scrollIntoView = origScroll;
+			HTMLElement.prototype.hasPointerCapture = origHasPointer;
+		}
+	});
+
+	it("flips active Rewards maker to UNCONFIRMED when freshUntil expires on a hung fetch", async () => {
+		vi.useFakeTimers();
+		try {
+			const serverNowMs = Date.parse("2026-12-16T00:00:00.000Z");
+			vi.setSystemTime(serverNowMs);
+
+			let callCount = 0;
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (input: RequestInfo | URL) => {
+					if (String(input).includes("/api/v1/poly/account/algorithms")) {
+						callCount += 1;
+						if (callCount === 1) {
+							return new Response(
+								JSON.stringify({
+									billing_account_id: "acct-1",
+									environment: "production",
+									evaluatedAt: new Date(serverNowMs).toISOString(),
+									complete: true,
+									algorithms: [
+										{
+											assignmentId: "rewards-maker:production",
+											algorithmId: REWARDS_MAKER_ALGORITHM_ID,
+											desiredEnabled: true,
+											revision: 2,
+											configStatus: "available",
+											effectiveConfig: null,
+											riskStartMs: 1_700_000_000_000,
+											stopStatus: null,
+											stopObservedAt: null,
+											observation: {
+												observedRevision: 2,
+												leaderEpoch: 1,
+												buildSha: "84ce581505",
+												status: "ENABLED",
+												observedAt: new Date(serverNowMs - 5_000).toISOString(),
+												freshUntil: new Date(
+													serverNowMs + MAKER_OBSERVATION_TTL_MS - 5_000,
+												).toISOString(),
+												availabilityReason: null,
+											},
+										},
+									],
+								}),
+								{
+									status: 200,
+									headers: { "Content-Type": "application/json" },
+								},
+							);
+						}
+						return await new Promise<Response>(() => {});
+					}
+					return new Response(JSON.stringify({ connected: false }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					});
+				}),
+			);
+
+			renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(100);
+			});
+			expect(screen.getByText("ENABLED")).toBeInTheDocument();
+
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(26_000);
+			});
+			expect(screen.getByText("UNCONFIRMED")).toBeInTheDocument();
+			expect(screen.getByText("Stale obs (>30s)")).toBeInTheDocument();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("warns inline in Rewards maker when worst-case leg exceeds per-trade cap and stays silent within cap", async () => {
+		const mkRewards = (sizeShares: number, maxMid: number) => ({
+			market: { kind: "rewards_ranked_universe", version: "rewards-ranker/v1" },
+			config: {
+				quoteOffsetFraction: 0.35,
+				maxQuoteOffsetCents: 1.5,
+				sizeShares,
+				marketCapUsd: 50,
+				maxInventorySkewShares: 25,
+				requoteTicks: 1,
+				staleBookMs: 45_000,
+				minMid: 0.1,
+				maxMid,
+				minHoursToExpiry: 1.5,
+			},
+			maxMarkets: 3,
+			risk: { nightLossStopUsd: 40, lossBudgetUsd: 100, maxOpenCostUsd: 250 },
+		});
+		let currentConfig = mkRewards(25, 0.9);
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url.includes("/api/v1/poly/wallet/grants")) {
+					return new Response(
+						JSON.stringify({
+							connected: true,
+							grant: { per_order_usdc_cap: 15, daily_usdc_cap: 5000 },
+						}),
+						{ status: 200, headers: { "Content-Type": "application/json" } },
+					);
+				}
+				return new Response(
+					JSON.stringify({
+						billing_account_id: "acct-1",
+						environment: "local",
+						complete: true,
+						algorithms: [
+							{
+								assignmentId: "rewards-maker:local",
+								algorithmId: REWARDS_MAKER_ALGORITHM_ID,
+								desiredEnabled: false,
+								revision: 2,
+								configStatus: "available",
+								effectiveConfig: currentConfig,
+								riskStartMs: 1_700_000_000_000,
+								stopStatus: "confirmed",
+								stopObservedAt: new Date().toISOString(),
+								observation: null,
+							},
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}),
+		);
+
+		const { unmount } = renderWithQuery(
+			<AlgorithmControlsPanel principalId="user-1" />,
+		);
+		fireEvent.click(await screen.findByRole("button", { name: "Config" }));
+		expect(
+			await screen.findByText(
+				"Max leg (~$22.50) exceeds $15.00 per-trade cap.",
+			),
+		).toBeInTheDocument();
+		unmount();
+
+		currentConfig = mkRewards(20, 0.73);
+		renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
+		fireEvent.click(await screen.findByRole("button", { name: "Config" }));
+		expect(
+			screen.queryByText(/exceeds \$15\.00 per-trade cap/i),
+		).not.toBeInTheDocument();
 	});
 });
 
