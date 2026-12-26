@@ -464,14 +464,16 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		]);
 	});
 
-	it("pins the algorithm families to market-maker and late-settle; copy trading cannot return as a family (task.1791071283)", () => {
+	it("pins the algorithm families to market-maker, late-settle, and rewards-maker; copy trading cannot return as a family (task.1791071283)", () => {
 		expect([...ALGORITHM_FAMILY_IDS].sort()).toEqual([
 			"late-settle",
 			"market-maker",
+			"rewards-maker",
 		]);
 		expect([...POLY_ALGORITHM_IDS].sort()).toEqual([
 			"poly.late-settle",
 			"poly.market-maker.two-sided",
+			"poly.rewards-maker",
 		]);
 		expect(
 			readdirSync(ALGORITHMS_DIR)
@@ -480,7 +482,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 				)
 				.filter((name) => !name.startsWith("__") && name !== SELECTORS_DIR_NAME)
 				.sort(),
-		).toEqual(["late-settle", "market-maker"]);
+		).toEqual(["late-settle", "market-maker", "rewards-maker"]);
 		expect(existsSync(path.join(ALGORITHMS_DIR, "copy-trade"))).toBe(false);
 		expect(existsSync(path.join(APP_ROOT, "src/features/wallet-watch"))).toBe(
 			false,
@@ -562,7 +564,8 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 				const src = readFileSync(file, "utf8");
 				expect(
 					findPureModuleViolations(file, src, {
-						relativeOnly: family === "market-maker",
+						relativeOnly:
+							family === "market-maker" || family === "rewards-maker",
 					}),
 					file,
 				).toEqual([]);
@@ -652,6 +655,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 			"planPositionGapBook",
 			"planLateSettle",
 			"planTwoSidedQuotes",
+			"planRewardsMakerQuotes",
 		];
 		const checkRoots = [
 			...ALGORITHM_FAMILY_IDS.map((f) =>

@@ -147,7 +147,7 @@ export async function readAlgorithmOriginProjection(params: {
         AND e.condition_id IS NOT NULL
         AND e.token_id IS NOT NULL
         AND e.algorithm_id IS NOT NULL
-        AND e.algorithm_id NOT IN ('poly.market-maker.two-sided', 'poly.late-settle')
+        AND e.algorithm_id NOT IN ('poly.market-maker.two-sided', 'poly.late-settle', 'poly.rewards-maker')
     ), decoded_snapshots AS MATERIALIZED (
       SELECT
         k.algorithm_id,

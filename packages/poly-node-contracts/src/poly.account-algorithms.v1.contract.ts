@@ -22,6 +22,14 @@
 import { z } from "zod";
 
 export const MARKET_MAKER_ALGORITHM_ID = "poly.market-maker.two-sided" as const;
+export const REWARDS_MAKER_ALGORITHM_ID = "poly.rewards-maker" as const;
+export const PolyAccountAlgorithmIdSchema = z.enum([
+	MARKET_MAKER_ALGORITHM_ID,
+	REWARDS_MAKER_ALGORITHM_ID,
+]);
+export type PolyAccountAlgorithmId = z.infer<
+	typeof PolyAccountAlgorithmIdSchema
+>;
 
 export const MarketMakerPlannerConfigSchema = z
 	.object({
@@ -206,6 +214,83 @@ export type MarketMakerControlPolicy = z.infer<
 	typeof MarketMakerControlPolicySchema
 >;
 
+export const REWARDS_MAKER_MAX_LIVE_SLOTS = 10;
+
+export const RewardsMakerPlannerConfigSchema = z
+	.object({
+		quoteOffsetFraction: z.number().gt(0).lt(0.95).default(0.35),
+		maxQuoteOffsetCents: z.number().positive().max(25).default(1.5),
+		sizeShares: z.number().positive().max(10_000).default(25),
+		marketCapUsd: z.number().positive().max(10_000).default(50),
+		maxInventorySkewShares: z.number().positive().max(10_000).default(25),
+		requoteTicks: z.number().int().min(1).max(10).default(1),
+		staleBookMs: z.number().int().min(5_000).max(120_000).default(45_000),
+		minMid: z.number().gt(0).lt(0.5).default(0.1),
+		maxMid: z.number().gt(0.5).lt(1).default(0.9),
+		minHoursToExpiry: z.number().positive().max(72).default(1.5),
+	})
+	.strict()
+	.superRefine((cfg, ctx) => {
+		if (cfg.minMid >= cfg.maxMid) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["maxMid"],
+				message: "maxMid must be greater than minMid",
+			});
+		}
+	});
+export type RewardsMakerPlannerConfig = z.infer<
+	typeof RewardsMakerPlannerConfigSchema
+>;
+
+export const RewardsMakerMarketSelectorSchema = z.discriminatedUnion("kind", [
+	z
+		.object({
+			kind: z.literal("rewards_ranked_universe"),
+			version: z.string().trim().min(1).max(64).optional(),
+			scoringSlotCapUsd: z.number().finite().min(0.01).max(1_000_000).optional(),
+		})
+		.strict(),
+	z
+		.object({
+			kind: z.literal("condition"),
+			conditionId: z.string().min(1).max(128),
+		})
+		.strict(),
+]);
+export type RewardsMakerMarketSelectorConfig = z.infer<
+	typeof RewardsMakerMarketSelectorSchema
+>;
+
+export const RewardsMakerControlPolicySchema = z
+	.object({
+		market: RewardsMakerMarketSelectorSchema,
+		config: RewardsMakerPlannerConfigSchema,
+		maxMarkets: z.number().int().min(1).max(REWARDS_MAKER_MAX_LIVE_SLOTS),
+		risk: MarketMakerRiskPolicySchema,
+	})
+	.strict();
+export type RewardsMakerControlPolicy = z.infer<
+	typeof RewardsMakerControlPolicySchema
+>;
+
+export const PolyAccountAlgorithmsConfigureRewardsInputSchema = z
+	.object({
+		billing_account_id: z.string().min(1).max(128),
+		algorithm_id: z.literal(REWARDS_MAKER_ALGORITHM_ID),
+		action: z.literal("configure"),
+		expected_revision: z.number().int().nonnegative(),
+		idempotency_key: z.string().min(1).max(128),
+		config: RewardsMakerControlPolicySchema,
+		canary_start_ms: z
+			.number()
+			.int()
+			.nonnegative()
+			.max(8_640_000_000_000_000)
+			.optional(),
+	})
+	.strict();
+
 export const PolyAccountAlgorithmsConfigureInputSchema = z
 	.object({
 		billing_account_id: z.string().min(1).max(128),
@@ -226,7 +311,7 @@ export const PolyAccountAlgorithmsConfigureInputSchema = z
 export const PolyAccountAlgorithmsEnableInputSchema = z
 	.object({
 		billing_account_id: z.string().min(1).max(128),
-		algorithm_id: z.literal(MARKET_MAKER_ALGORITHM_ID),
+		algorithm_id: PolyAccountAlgorithmIdSchema,
 		action: z.literal("enable"),
 		expected_revision: z.number().int().positive(),
 		idempotency_key: z.string().min(1).max(128),
@@ -236,7 +321,7 @@ export const PolyAccountAlgorithmsEnableInputSchema = z
 export const PolyAccountAlgorithmsDisableInputSchema = z
 	.object({
 		billing_account_id: z.string().min(1).max(128),
-		algorithm_id: z.literal(MARKET_MAKER_ALGORITHM_ID),
+		algorithm_id: PolyAccountAlgorithmIdSchema,
 		action: z.literal("disable"),
 		retire: z.boolean().optional(),
 		expected_revision: z.number().int().nonnegative(),
@@ -247,7 +332,10 @@ export const PolyAccountAlgorithmsDisableInputSchema = z
 export const PolyAccountAlgorithmsApplyInputSchema = z.discriminatedUnion(
 	"action",
 	[
-		PolyAccountAlgorithmsConfigureInputSchema,
+		z.discriminatedUnion("algorithm_id", [
+			PolyAccountAlgorithmsConfigureInputSchema,
+			PolyAccountAlgorithmsConfigureRewardsInputSchema,
+		]),
 		PolyAccountAlgorithmsEnableInputSchema,
 		PolyAccountAlgorithmsDisableInputSchema,
 	],
