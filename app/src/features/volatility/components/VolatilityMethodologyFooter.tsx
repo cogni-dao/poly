@@ -92,7 +92,8 @@ const HUB_ATOMS: readonly {
 	{
 		slug: "quant-mm-research-canon",
 		title: "Quant MM Research Canon",
-		description: "Textbook bipower variation, jump-diffusion, and binary gamma.",
+		description:
+			"Textbook bipower variation, jump-diffusion, and binary gamma.",
 	},
 	{
 		slug: "market-selector-contract",
@@ -201,6 +202,18 @@ export function VolatilityMethodologyFooter({
 					</a>
 				))}
 			</div>
+			<p className="mt-4 text-[11px] text-slate-500">
+				This product includes GeoLite2 data created by{" "}
+				<a
+					href="https://www.maxmind.com"
+					target="_blank"
+					rel="noopener noreferrer"
+					className="underline decoration-slate-600 underline-offset-2 hover:text-slate-300"
+				>
+					MaxMind
+				</a>
+				.
+			</p>
 		</footer>
 	);
 }

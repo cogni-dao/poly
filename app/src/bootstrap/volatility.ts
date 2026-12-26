@@ -17,6 +17,10 @@
 
 import { GammaLiveGameClient } from "@/adapters/server/market-data/gamma-live-game";
 import {
+	createKalshiVolatilityStream,
+	type KalshiVolatilityStream,
+} from "@/adapters/server/market-data/kalshi-volatility-stream";
+import {
 	createShortHorizonCryptoSource,
 	type ShortHorizonCryptoSource,
 } from "@/adapters/server/market-data/short-horizon-crypto-source";
@@ -25,6 +29,7 @@ import {
 	type SportsUniverseSource,
 	type SportsUniverseSourceLogger,
 } from "@/adapters/server/market-data/sports-universe-source";
+import { createVolatilityRedisBus } from "@/adapters/server/market-data/volatility-redis-bus";
 import {
 	GAMMA_LIVE_GAME_CLIENT_KEY,
 	SPORTS_UNIVERSE_SOURCE_KEY,
@@ -43,12 +48,30 @@ import {
 	type VolatilityCandidatePort,
 	type VolatilityScannerService,
 } from "@/features/volatility/server/volatility-scanner-service";
+import { serverEnv } from "@/shared/env/server-env";
 import { EVENT_NAMES, makeLogger } from "@/shared/observability";
 import { processSingleton } from "@/shared/util/process-singleton";
 
 export const POLY_SHORT_HORIZON_CRYPTO_SOURCE_KEY =
 	"poly.market-data.short-horizon-crypto-source";
+export const POLY_KALSHI_VOLATILITY_STREAM_KEY =
+	"poly.market-data.kalshi-volatility-stream";
 export const POLY_VOLATILITY_SERVICE_KEY = "poly.volatility.scanner-service";
+
+export function getKalshiVolatilityStream(): KalshiVolatilityStream {
+	const log = makeLogger({ component: "kalshi-volatility-stream" });
+	return processSingleton(POLY_KALSHI_VOLATILITY_STREAM_KEY, () => {
+		const env = serverEnv();
+		const bus = createVolatilityRedisBus({ redisUrl: env.REDIS_URL });
+		return createKalshiVolatilityStream({
+			apiKey: env.KALSHI_API_KEY,
+			apiSecret: env.KALSHI_API_SECRET,
+			bus,
+			logger: log,
+			stateEventName: EVENT_NAMES.POLY_KALSHI_STREAM_STATE,
+		});
+	});
+}
 
 export function getVolatilityService(): VolatilityScannerService {
 	const log = makeLogger({ component: "volatility-radar" });
@@ -87,11 +110,14 @@ export function getVolatilityService(): VolatilityScannerService {
 		POLY_SHORT_HORIZON_CRYPTO_SOURCE_KEY,
 		() => createShortHorizonCryptoSource(),
 	);
+	const kalshiStream = getKalshiVolatilityStream();
 
 	return processSingleton(POLY_VOLATILITY_SERVICE_KEY, () =>
 		createVolatilityScannerService({
 			readSportsUniverse: (window) => sportsUniverse.read(window),
 			readCryptoUniverse: () => cryptoSource.read(),
+			resolveVenueEnvelopes: (markets, nowMs) =>
+				kalshiStream.resolveVenueEnvelopes(markets, nowMs),
 			resolveVersion: (version) => resolveVolatilityRankerVersion(version),
 			defaultVersionId: VOLATILITY_RANKER_LATEST_VERSION,
 			rankMarkets: (version, request) =>

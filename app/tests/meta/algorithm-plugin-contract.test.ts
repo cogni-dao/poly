@@ -464,14 +464,16 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		]);
 	});
 
-	it("pins the algorithm families to market-maker and late-settle; copy trading cannot return as a family (task.1791071283)", () => {
+	it("pins the algorithm families to market-maker, late-settle, and rewards-maker; copy trading cannot return as a family (task.1791071283)", () => {
 		expect([...ALGORITHM_FAMILY_IDS].sort()).toEqual([
 			"late-settle",
 			"market-maker",
+			"rewards-maker",
 		]);
 		expect([...POLY_ALGORITHM_IDS].sort()).toEqual([
 			"poly.late-settle",
 			"poly.market-maker.two-sided",
+			"poly.rewards-maker",
 		]);
 		expect(
 			readdirSync(ALGORITHMS_DIR)
@@ -480,7 +482,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 				)
 				.filter((name) => !name.startsWith("__") && name !== SELECTORS_DIR_NAME)
 				.sort(),
-		).toEqual(["late-settle", "market-maker"]);
+		).toEqual(["late-settle", "market-maker", "rewards-maker"]);
 		expect(existsSync(path.join(ALGORITHMS_DIR, "copy-trade"))).toBe(false);
 		expect(existsSync(path.join(APP_ROOT, "src/features/wallet-watch"))).toBe(
 			false,
@@ -570,22 +572,32 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 
 		for (const family of ALGORITHM_FAMILY_IDS) {
 			const familyDir = path.join(ALGORITHMS_DIR, family);
-			for (const pureEntry of [
-				"index.ts",
-				"definition.ts",
-				"control.ts",
-				"market-trace.ts",
-			]) {
+			for (const pureEntry of ["index.ts", "definition.ts", "control.ts"]) {
 				const file = path.join(familyDir, pureEntry);
 				const src = readFileSync(file, "utf8");
 				expect(findPureModuleViolations(file, src), file).toEqual([]);
+			}
+			const traceFile = path.join(familyDir, "market-trace.ts");
+			const hasTraceProjector = Object.values(
+				ALGORITHM_PLUGINS[family].definitions,
+			).some((def) => typeof def?.projectMarketTrace === "function");
+			if (family === "market-maker" || family === "late-settle") {
+				expect(existsSync(traceFile), traceFile).toBe(true);
+			}
+			if (hasTraceProjector) {
+				expect(existsSync(traceFile), traceFile).toBe(true);
+			}
+			if (existsSync(traceFile)) {
+				const src = readFileSync(traceFile, "utf8");
+				expect(findPureModuleViolations(traceFile, src), traceFile).toEqual([]);
 			}
 			const plannerDir = path.join(familyDir, "planner");
 			for (const file of walkTsFiles(plannerDir)) {
 				const src = readFileSync(file, "utf8");
 				expect(
 					findPureModuleViolations(file, src, {
-						relativeOnly: family === "market-maker",
+						relativeOnly:
+							family === "market-maker" || family === "rewards-maker",
 					}),
 					file,
 				).toEqual([]);
@@ -675,6 +687,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 			"planPositionGapBook",
 			"planLateSettle",
 			"planTwoSidedQuotes",
+			"planRewardsMakerQuotes",
 		];
 		const checkRoots = [
 			...ALGORITHM_FAMILY_IDS.map((f) =>

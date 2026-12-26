@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@cogni/poly-node-contracts/poly.rewards-candidates.v1.contract`
+ * Purpose: Pure Zod v1 contract for the public MM-A Liquidity Rewards selector
+ *   snapshot (`GET /api/v1/public/poly/rewards-candidates`).
+ * Scope: Schema definitions and inferred types only. No DB, IO, or auth.
+ * Invariants:
+ *   - PUBLIC_SAFE: contains only public Polymarket event/market data and
+ *     derived selector scoring metrics — never account, wallet, order, or
+ *     lineage identifiers.
+ *   - UNKNOWN_REFUSES: every excluded pool carries an explicit named reason.
+ *   - NOT_A_GUARD_CAP: `scoringSlotCapUsd` is the selector's hypothetical
+ *     capital basis for quadratic share math, never a `risk.*` loss/spend cap.
+ * Side-effects: none
+ * Links: https://poly.cognidao.org/knowledge/liquidity-rewards-roadmap,
+ *   https://poly.cognidao.org/knowledge/polymarket-liquidity-rewards-mm,
+ *   work/items/task.1791071197
+ * @public
+ */
+
+import { z } from "zod";
+
+export const PolyRewardsExclusionReasonSchema = z.enum([
+	"sports_excluded",
+	"low_daily_rate",
+	"min_size_exceeds_cap",
+	"mid_out_of_boost_band",
+	"spread_exceeds_max_spread",
+	"below_payout_floor",
+	"jump_toxic",
+	"near_expiry",
+	"missing_field",
+	"secondary_event_market",
+]);
+export type PolyRewardsExclusionReason = z.infer<
+	typeof PolyRewardsExclusionReasonSchema
+>;
+
+export const PolyRewardsCandidateCategorySchema = z.enum([
+	"weather_daily",
+	"macro_politics",
+	"culture_tech",
+	"crypto",
+	"other",
+]);
+export type PolyRewardsCandidateCategory = z.infer<
+	typeof PolyRewardsCandidateCategorySchema
+>;
+
+export const PolyRewardsCandidateMetricsSchema = z.object({
+	/** Daily USDC.e reward pool allocated to this market. */
+	dailyRateUsd: z.number().finite().positive(),
+	/** Maximum distance from mid (cents) eligible for quadratic rewards. */
+	maxSpreadCents: z.number().finite().positive(),
+	/** Minimum resting shares required to score. */
+	minSizeShares: z.number().finite().positive(),
+	/** Anonymous-L2 aggregate proxy of competing pool score inside `rewardsMaxSpread`. */
+	poolScoreProxy: z.number().finite().nonnegative(),
+	/** Hypothetical symmetric quote offset from mid (cents), `>= spread/2` and `< maxSpread`. */
+	quoteOffsetCents: z.number().finite().nonnegative(),
+	/** Hypothetical shares per side funded by `scoringSlotCapUsd`. */
+	modeledSharesPerSide: z.number().finite().positive(),
+	/** Modeled gross daily reward share (USDC.e/day) before adverse selection. */
+	grossDailyRewardUsd: z.number().finite().nonnegative(),
+	/** Largest 1-minute absolute price step over the lookback window (cents); null if insufficient points. */
+	max1mJumpCents: z.number().finite().nonnegative().nullable(),
+	/** Rate of 1-minute steps >= 3¢ per day; null if insufficient points. */
+	jumps3cPerDay: z.number().finite().nonnegative().nullable(),
+	/** Conservative daily jump adverse-selection cost estimate (USDC.e/day); null if no history. */
+	jumpAdverseCostUsd: z.number().finite().nonnegative().nullable(),
+	/** Ranking objective: `grossDailyRewardUsd - adverseWeight * (jumpAdverseCostUsd ?? 0)`. */
+	netExpectedDailyUsd: z.number().finite(),
+	/** Top-of-book bid-ask spread (cents). */
+	spreadCents: z.number().finite().nonnegative(),
+	/** Hours remaining until event endDate; null when unavailable. */
+	hoursToExpiry: z.number().finite().nullable(),
+});
+export type PolyRewardsCandidateMetrics = z.infer<
+	typeof PolyRewardsCandidateMetricsSchema
+>;
+
+export const PolyRewardsCandidateSchema = z.object({
+	conditionId: z.string().min(1),
+	rank: z.number().int().positive(),
+	eventSlug: z.string().min(1),
+	marketSlug: z.string().nullable(),
+	question: z.string().min(1),
+	category: PolyRewardsCandidateCategorySchema,
+	polymarketUrl: z.string().url(),
+	outcomes: z.tuple([z.string(), z.string()]),
+	tokenIds: z.tuple([z.string(), z.string()]),
+	mid: z.number().finite().min(0).max(1),
+	bestBid: z.number().finite().min(0).max(1),
+	bestAsk: z.number().finite().min(0).max(1),
+	feesEnabled: z.boolean().nullable(),
+	endDateIso: z.string().nullable(),
+	volume24hUsd: z.number().finite().nonnegative().nullable(),
+	liquidityUsd: z.number().finite().nonnegative().nullable(),
+	metrics: PolyRewardsCandidateMetricsSchema,
+});
+export type PolyRewardsCandidate = z.infer<typeof PolyRewardsCandidateSchema>;
+
+export const PolyRewardsExclusionCountsSchema = z.record(
+	PolyRewardsExclusionReasonSchema,
+	z.number().int().nonnegative(),
+);
+
+export const PolyRewardsCandidatesStatusSchema = z.enum([
+	"ok",
+	"warming",
+	"degraded",
+]);
+export type PolyRewardsCandidatesStatus = z.infer<
+	typeof PolyRewardsCandidatesStatusSchema
+>;
+
+export const PolyRewardsCandidatesResponseSchema = z.object({
+	version: z.literal("poly.rewards-candidates.v1"),
+	selectorVersion: z.string().min(1),
+	asOfMs: z.number().finite(),
+	status: PolyRewardsCandidatesStatusSchema,
+	staleAfterMs: z.number().int().positive(),
+	scoringSlotCapUsd: z.number().finite().positive(),
+	universeCounts: z.object({
+		scanned: z.number().int().nonnegative(),
+		scoredWithBook: z.number().int().nonnegative(),
+		eligible: z.number().int().nonnegative(),
+		returned: z.number().int().nonnegative(),
+		excludedByReason: PolyRewardsExclusionCountsSchema,
+	}),
+	candidates: z.array(PolyRewardsCandidateSchema),
+	warnings: z.array(z.string()),
+});
+export type PolyRewardsCandidatesResponse = z.infer<
+	typeof PolyRewardsCandidatesResponseSchema
+>;

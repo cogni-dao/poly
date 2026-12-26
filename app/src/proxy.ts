@@ -20,8 +20,24 @@ import { type NextRequest, NextResponse } from "next/server";
 import { getToken } from "next-auth/jwt";
 
 import { authOptions, authSecret } from "@/auth";
+import {
+	classifyGeoRoute,
+	evaluateGeoDomainAccess,
+	GEO_HEADERS,
+	type GeoDomainDecision,
+	resolveRequestHostname,
+	resolveSiteJurisdiction,
+} from "@/features/geo";
+import {
+	resolveVisitorCountry,
+	runGeoIpSelfTest,
+} from "@/features/geo/visitor-geo";
 import { getNodeId } from "@/shared/config";
-import { EVENT_NAMES, makeLogger } from "@/shared/observability";
+import {
+	EVENT_NAMES,
+	makeLogger,
+	polyGeoDomainAccessTotal,
+} from "@/shared/observability";
 
 /** App routes that require authentication — unauthenticated visitors are redirected to /. */
 const APP_ROUTES = [
@@ -62,8 +78,8 @@ function isPublicApiRoute(pathname: string): boolean {
 	return (
 		pathname.startsWith("/api/v1/public/") ||
 		pathname === "/api/v1/agent/register" ||
-        // Purpose-separated JWT is verified by this exact route, never session auth.
-        pathname === "/api/v1/deploy/qualification" ||
+		// Purpose-separated JWT is verified by this exact route, never session auth.
+		pathname === "/api/v1/deploy/qualification" ||
 		pathname === "/api/v1/identity/bindings/import/start"
 	);
 }
@@ -203,15 +219,209 @@ function denyAtPerimeter(
 	return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 }
 
+let geoSelfTestLogged = false;
+
+function recordGeoObservability(
+	decision: GeoDomainDecision,
+	country: string | null,
+	mismatch: boolean,
+	geoipCountry: string | null,
+	cfCountry: string | null,
+	pathname: string,
+	method: string,
+): void {
+	try {
+		if (!geoSelfTestLogged) {
+			geoSelfTestLogged = true;
+			const selfTest = runGeoIpSelfTest();
+			perimeterLog().info(
+				{
+					event: EVENT_NAMES.POLY_GEO_SELF_TEST,
+					ok: selfTest.ok,
+					sample_country: selfTest.sampleCountry,
+					...(selfTest.error ? { error: selfTest.error } : {}),
+				},
+				EVENT_NAMES.POLY_GEO_SELF_TEST,
+			);
+		}
+		if (decision.countMetric) {
+			polyGeoDomainAccessTotal.inc({
+				site_jurisdiction: decision.siteJurisdiction,
+				alignment: decision.alignment,
+				action: decision.action,
+			});
+		}
+		if (
+			decision.alignment === "misaligned_blocked" ||
+			decision.alignment === "misaligned_served" ||
+			mismatch
+		) {
+			perimeterLog().info(
+				{
+					event: EVENT_NAMES.POLY_GEO_DOMAIN_ACCESS,
+					route: pathname,
+					method,
+					site_jurisdiction: decision.siteJurisdiction,
+					effective_jurisdiction: decision.effectiveJurisdiction,
+					country,
+					country_class: decision.countryClass,
+					alignment: decision.alignment,
+					action: decision.action,
+					status: decision.status,
+					mismatch,
+					...(mismatch
+						? { geoip_country: geoipCountry, cf_country: cfCountry }
+						: {}),
+				},
+				EVENT_NAMES.POLY_GEO_DOMAIN_ACCESS,
+			);
+		}
+	} catch {
+		// Never let geo observability break request handling.
+	}
+}
+
+function buildSanitizedRequestHeaders(
+	incoming: Headers,
+	decision: GeoDomainDecision,
+	country: string | null,
+): Headers {
+	const sanitized = new Headers(incoming);
+	for (const name of [...sanitized.keys()]) {
+		if (name.toLowerCase().startsWith("x-poly-")) {
+			sanitized.delete(name);
+		}
+	}
+	sanitized.set(GEO_HEADERS.siteJurisdiction, decision.siteJurisdiction);
+	sanitized.set(
+		GEO_HEADERS.effectiveJurisdiction,
+		decision.effectiveJurisdiction,
+	);
+	sanitized.set(GEO_HEADERS.countryClass, decision.countryClass);
+	sanitized.set(GEO_HEADERS.alignment, decision.alignment);
+	if (country) {
+		sanitized.set(GEO_HEADERS.visitorCountry, country);
+	}
+	return sanitized;
+}
+
 export async function proxy(req: NextRequest): Promise<NextResponse> {
 	const started = performance.now();
 	const { pathname } = req.nextUrl;
 	const isPublicApi = isPublicApiRoute(pathname);
 	const isAgentBearerRequest = isAgentApiRoute(pathname) && hasAgentBearer(req);
 
+	// --- User-boundary IP/country-domain awareness (runs before public early return) ---
+	const trustCloudflareHeaders =
+		process.env.POLY_TRUST_CLOUDFLARE_HEADERS === "true";
+	const redirectEnabled = process.env.POLY_GEO_REDIRECT_ENABLED === "true";
+	const extraUsHostsCsv = process.env.POLY_US_HOSTS;
+	const globalHostOverride = process.env.POLY_GLOBAL_HOST;
+	const siteHost = resolveRequestHostname(
+		req.headers.get("host") ?? req.nextUrl.host,
+		req.headers.get("x-forwarded-host"),
+	);
+	const siteJurisdiction = resolveSiteJurisdiction(siteHost, extraUsHostsCsv);
+	const routeClass = classifyGeoRoute({
+		pathname,
+		method: req.method,
+		hasAgentBearerSyntax: isAgentBearerRequest,
+	});
+	const visitorGeo =
+		routeClass === "infra"
+			? {
+					country: null,
+					countryClass: "internal" as const,
+					source: "none" as const,
+					mismatch: false,
+					geoipCountry: null,
+					cfCountry: null,
+				}
+			: resolveVisitorCountry(req.headers, { trustCloudflareHeaders });
+	const isSafeRedirectMethod = req.method === "GET" || req.method === "HEAD";
+	const geoDecision = evaluateGeoDomainAccess({
+		siteJurisdiction,
+		siteHost,
+		countryClass: visitorGeo.countryClass,
+		routeClass,
+		redirectEnabled: redirectEnabled && isSafeRedirectMethod,
+		extraUsHostsCsv,
+		globalHostOverride,
+	});
+
+	recordGeoObservability(
+		geoDecision,
+		visitorGeo.country,
+		visitorGeo.mismatch,
+		visitorGeo.geoipCountry,
+		visitorGeo.cfCountry,
+		pathname,
+		req.method,
+	);
+
+	if (geoDecision.status === 451) {
+		return NextResponse.json(
+			{
+				error: "region_restricted",
+				country: visitorGeo.country,
+				tier: geoDecision.countryClass,
+				siteJurisdiction: geoDecision.siteJurisdiction,
+			},
+			{
+				status: 451,
+				headers: {
+					"cache-control": "no-store",
+					[GEO_HEADERS.siteJurisdiction]: geoDecision.siteJurisdiction,
+				},
+			},
+		);
+	}
+
+	if (
+		geoDecision.status === 307 &&
+		geoDecision.redirectHost &&
+		isSafeRedirectMethod
+	) {
+		const rawPath = req.nextUrl.pathname;
+		const safePath =
+			rawPath.startsWith("/") &&
+			!rawPath.startsWith("//") &&
+			!rawPath.startsWith("/\\")
+				? rawPath
+				: "/";
+		const expectedOrigin = `https://${geoDecision.redirectHost}`;
+		const targetUrl = new URL(
+			`${safePath}${req.nextUrl.search}`,
+			expectedOrigin,
+		);
+		if (targetUrl.origin !== expectedOrigin) {
+			targetUrl.href = expectedOrigin;
+		} else if (targetUrl.pathname.startsWith("//")) {
+			targetUrl.pathname = targetUrl.pathname.replace(/^\/+/, "/");
+		}
+		const redirectRes = NextResponse.redirect(targetUrl, 307);
+		redirectRes.headers.set("cache-control", "no-store");
+		redirectRes.headers.set(
+			GEO_HEADERS.siteJurisdiction,
+			geoDecision.siteJurisdiction,
+		);
+		return redirectRes;
+	}
+
+	const requestHeaders = buildSanitizedRequestHeaders(
+		req.headers,
+		geoDecision,
+		visitorGeo.country,
+	);
+	const passNext = (): NextResponse => {
+		const res = NextResponse.next({ request: { headers: requestHeaders } });
+		res.headers.set(GEO_HEADERS.siteJurisdiction, geoDecision.siteJurisdiction);
+		return res;
+	};
+
 	// Allow public namespace without authentication
 	if (isPublicApi) {
-		return NextResponse.next();
+		return passNext();
 	}
 
 	// Resolve token once — reused for both page and API checks.
@@ -271,20 +481,22 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 	// Public unauthenticated endpoints must use /api/v1/public/* namespace.
 	if (pathname.startsWith("/api/v1/")) {
 		if (isAgentBearerRequest) {
-			return NextResponse.next();
+			return passNext();
 		}
 		if (!isLoggedIn) {
 			return denyAtPerimeter(req, "no_session", started);
 		}
 	}
 
-	return NextResponse.next();
+	return passNext();
 }
 
 export const config = {
-	// Run proxy on page routes (landing + app) and API routes for uniform auth perimeter
+	// Run proxy on page routes (landing, public /volatility, + app) and API routes for uniform auth + geo perimeter
 	matcher: [
 		"/",
+		"/volatility",
+		"/volatility/:path*",
 		"/chat/:path*",
 		"/dashboard/:path*",
 		"/profile/:path*",

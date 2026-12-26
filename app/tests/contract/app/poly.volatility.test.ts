@@ -158,6 +158,18 @@ describe("/api/v1/public/poly/volatility contract tests", () => {
 		expect(
 			PolyVolatilitySnapshotResponseSchema.parse(legacyShape).markets[0]?.clock,
 		).toBeUndefined();
+		// Additive optional polymarketUsUrl validates cleanly while keeping cache jurisdiction-agnostic.
+		const withUsUrl = {
+			...SAMPLE_OK,
+			markets: SAMPLE_OK.markets.map((m) => ({
+				...m,
+				polymarketUsUrl: "https://polymarket.us/market/nba-okc-min",
+			})),
+		};
+		expect(
+			PolyVolatilitySnapshotResponseSchema.parse(withUsUrl).markets[0]
+				?.polymarketUsUrl,
+		).toBe("https://polymarket.us/market/nba-okc-min");
 	});
 
 	it("sets Cache-Control: no-store for degraded and warming snapshots", async () => {

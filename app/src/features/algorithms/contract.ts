@@ -22,7 +22,11 @@ import type {
 	AlgorithmMarketTraceInput,
 } from "./market-trace-types";
 
-export const ALGORITHM_FAMILY_IDS = ["market-maker", "late-settle"] as const;
+export const ALGORITHM_FAMILY_IDS = [
+	"market-maker",
+	"late-settle",
+	"rewards-maker",
+] as const;
 
 export type AlgorithmFamilyId = (typeof ALGORITHM_FAMILY_IDS)[number];
 
@@ -31,6 +35,8 @@ export const POLY_ALGORITHM_IDS = [
 	"poly.late-settle",
 	// Independent (target-free) family, task.1791071054: two-sided post-only quotes.
 	"poly.market-maker.two-sided",
+	// Independent (target-free) Liquidity Rewards MM-A family, task.1791071339.
+	"poly.rewards-maker",
 ] as const;
 
 export type PolyAlgorithmId = (typeof POLY_ALGORITHM_IDS)[number];

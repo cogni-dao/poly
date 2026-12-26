@@ -138,6 +138,7 @@ export const PolyAlgorithmIdSchema = z.enum([
   // reads them as legacy_attempt_without_lineage.
   "poly.market-maker.two-sided",
   "poly.late-settle",
+  "poly.rewards-maker",
 ]);
 
 const PolyAccountRecentAttemptsQueryFields = {

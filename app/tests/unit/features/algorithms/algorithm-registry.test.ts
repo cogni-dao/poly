@@ -24,6 +24,7 @@ import {
 } from "@/features/algorithms/market-maker";
 import { planTwoSidedQuotes } from "@/features/algorithms/market-maker/planner/plan";
 import { marketMakerDecisionDetail } from "@/features/algorithms/market-maker/runtime";
+import { DEFAULT_REWARDS_MAKER_CONFIG } from "@/features/algorithms/rewards-maker";
 
 const CLIENT_ORDER_ID = `0x${"1".repeat(64)}`;
 const IMPLEMENTATION_REVISION = "0123456789abcdef0123456789abcdef01234567";
@@ -56,10 +57,32 @@ function marketMakerInput() {
 	};
 }
 
+function rewardsMakerInput() {
+	return {
+		conditionId: "condition-1",
+		yesTokenId: "yes-1",
+		noTokenId: "no-1",
+		tickSize: 0.01,
+		acceptingOrders: true,
+		minOrderUsdc: null,
+		rewardsMaxSpreadCents: 4.5,
+		rewardsMinSizeShares: 10,
+		yesBook: { bestBid: 0.48, bestAsk: 0.52 },
+		noBook: { bestBid: 0.48, bestAsk: 0.52 },
+		holdings: [],
+		openOrders: [],
+		nowMs: NOW,
+		endDateMs: NOW + 12 * 3_600_000,
+		bookObservedAtMs: NOW - 1_000,
+		metadataObservedAtMs: NOW - 2_000,
+		accountObservedAtMs: NOW - 3_000,
+	};
+}
+
 function familyConfig(id: PolyAlgorithmId) {
-	return id === "poly.market-maker.two-sided"
-		? DEFAULT_MARKET_MAKER_CONFIG
-		: lateSettleConfig();
+	if (id === "poly.market-maker.two-sided") return DEFAULT_MARKET_MAKER_CONFIG;
+	if (id === "poly.rewards-maker") return DEFAULT_REWARDS_MAKER_CONFIG;
+	return lateSettleConfig();
 }
 
 function evaluate(id: PolyAlgorithmId) {
@@ -68,12 +91,14 @@ function evaluate(id: PolyAlgorithmId) {
 		input:
 			id === "poly.market-maker.two-sided"
 				? marketMakerInput()
-				: {
-						nowMs: NOW,
-						candidates: [],
-						committedCashUsdc: 0,
-						tailHistory: { entered: 0, toZero: 0 },
-					},
+				: id === "poly.rewards-maker"
+					? rewardsMakerInput()
+					: {
+							nowMs: NOW,
+							candidates: [],
+							committedCashUsdc: 0,
+							tailHistory: { entered: 0, toZero: 0 },
+						},
 		config: familyConfig(id),
 		implementationRevision: IMPLEMENTATION_REVISION,
 		assignmentId: "assignment-1",
@@ -100,6 +125,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		);
 		expect(registry).toContain('from "./market-maker/definition"');
 		expect(registry).toContain('from "./late-settle/definition"');
+		expect(registry).toContain('from "./rewards-maker/definition"');
 		expect(registry).not.toContain("copy-trade");
 		expect(registry).not.toMatch(
 			/from ["'](?:@\/)?(?:adapters|bootstrap|app|features\/trading)/,
@@ -109,10 +135,11 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		);
 	});
 
-	it("registers exactly the two current families once", () => {
+	it("registers exactly the three current families once", () => {
 		expect([...ALGORITHM_FAMILY_IDS].sort()).toEqual([
 			"late-settle",
 			"market-maker",
+			"rewards-maker",
 		]);
 		expect(Object.keys(ALGORITHM_PLUGINS).sort()).toEqual(
 			[...ALGORITHM_FAMILY_IDS].sort(),
@@ -120,6 +147,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		expect([...POLY_ALGORITHM_IDS].sort()).toEqual([
 			"poly.late-settle",
 			"poly.market-maker.two-sided",
+			"poly.rewards-maker",
 		]);
 		expect(Object.keys(ALGORITHM_DEFINITIONS).sort()).toEqual(
 			[...POLY_ALGORITHM_IDS].sort(),

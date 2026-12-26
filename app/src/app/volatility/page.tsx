@@ -12,7 +12,14 @@
  */
 
 import type { Metadata } from "next";
+import { headers } from "next/headers";
 import { getVolatilityService } from "@/bootstrap/volatility";
+import {
+	GEO_HEADERS,
+	resolveRequestHostname,
+	resolveSiteJurisdiction,
+	type SiteJurisdiction,
+} from "@/features/geo";
 import { VolatilityRadarView } from "@/features/volatility";
 
 export const dynamic = "force-dynamic";
@@ -24,7 +31,29 @@ export const metadata: Metadata = {
 };
 
 export default async function VolatilityPage() {
-	const initialSnapshot =
-		await getVolatilityService().peekOrWarmSnapshot(1_500);
-	return <VolatilityRadarView initialSnapshot={initialSnapshot} />;
+	const [initialSnapshot, reqHeaders] = await Promise.all([
+		getVolatilityService().peekOrWarmSnapshot(1_500),
+		headers(),
+	]);
+	const siteHeader = reqHeaders.get(GEO_HEADERS.siteJurisdiction);
+	const effectiveHeader = reqHeaders.get(GEO_HEADERS.effectiveJurisdiction);
+	const fallbackHost = resolveRequestHostname(
+		reqHeaders.get("host"),
+		reqHeaders.get("x-forwarded-host"),
+	);
+	const siteJurisdiction: SiteJurisdiction =
+		siteHeader === "us" || siteHeader === "global"
+			? siteHeader
+			: resolveSiteJurisdiction(fallbackHost, process.env.POLY_US_HOSTS);
+	const effectiveJurisdiction: SiteJurisdiction =
+		effectiveHeader === "us" || effectiveHeader === "global"
+			? effectiveHeader
+			: siteJurisdiction;
+	return (
+		<VolatilityRadarView
+			initialSnapshot={initialSnapshot}
+			siteJurisdiction={siteJurisdiction}
+			effectiveJurisdiction={effectiveJurisdiction}
+		/>
+	);
 }

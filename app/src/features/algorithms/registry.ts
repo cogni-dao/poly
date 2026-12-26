@@ -37,20 +37,30 @@ import type {
 	AlgorithmTraceMarker,
 	AlgorithmTracePricePoint,
 } from "./market-trace-types";
+import {
+	rewardsMakerDefinition,
+	rewardsMakerPlugin,
+} from "./rewards-maker/definition";
 
 export * from "./contract";
 export type { LateSettleAlgorithmInput } from "./late-settle/definition";
 export { MarketMakerConfigSchema } from "./market-maker/definition";
+export {
+	RewardsMakerConfigSchema,
+	RewardsMakerInputSchema,
+} from "./rewards-maker/definition";
 
 export const ALGORITHM_PLUGINS = Object.freeze({
 	"market-maker": marketMakerPlugin,
 	"late-settle": lateSettlePlugin,
+	"rewards-maker": rewardsMakerPlugin,
 } as const satisfies Record<AlgorithmFamilyId, AlgorithmPlugin>);
 
 export const ALGORITHM_DEFINITIONS = Object.freeze({
 	"poly.late-settle": lateSettleDefinition as RegisteredAlgorithmDefinition,
 	"poly.market-maker.two-sided":
 		marketMakerDefinition as RegisteredAlgorithmDefinition,
+	"poly.rewards-maker": rewardsMakerDefinition as RegisteredAlgorithmDefinition,
 } as const satisfies Record<PolyAlgorithmId, RegisteredAlgorithmDefinition>);
 
 export function getAlgorithmPlugin(

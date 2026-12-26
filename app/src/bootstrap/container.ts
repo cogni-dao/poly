@@ -3128,6 +3128,283 @@ function createContainer(): Container {
 				);
 			}
 		})();
+		// poly.rewards-maker v0 control runtime (task.1791071339). Leader only,
+		// sibling to market-maker so it never requires POLYGON_RPC_WSS_URL and
+		// leaves startMakerControlRuntime untouched.
+		void (async () => {
+			const current = () => epoch === _jobsEpoch;
+			try {
+				if (!current() || !env.DEPLOY_ENVIRONMENT) return;
+				const deployEnvironment = env.DEPLOY_ENVIRONMENT;
+				const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+				if (!revision) return;
+				const [
+					rewardsRuntimeModule,
+					rewardsJobModule,
+					rewardsScannerModule,
+					selectorsModule,
+					guardModule,
+					gammaModule,
+					paperModule,
+					contractsModule,
+				] = await Promise.all([
+					import("@/features/algorithms/rewards-maker/runtime"),
+					import("@/bootstrap/jobs/rewards-maker-quote.job"),
+					import("@/bootstrap/rewards-scanner"),
+					import("@/features/algorithms/selectors"),
+					import("@/features/assignment-guards"),
+					import("@/adapters/server/market-data/gamma-live-game"),
+					import("@/features/paper-accounts"),
+					import("@cogni/poly-node-contracts"),
+				]);
+				if (!current()) return;
+				const scanner = rewardsScannerModule.getRewardsScannerService();
+				const gamma = processSingleton(
+					GAMMA_LIVE_GAME_CLIENT_KEY,
+					() => new gammaModule.GammaLiveGameClient(),
+				);
+				const providerLog =
+					log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+				const rewardsControl =
+					rewardsRuntimeModule.startRewardsMakerControlRuntime({
+						db: serviceDb,
+						readDb: getServiceReadDb(),
+						environment: deployEnvironment,
+						leaderEpoch: epoch,
+						buildSha: revision,
+						current,
+						leaderSession: () => _jobLeaderSession?.() ?? null,
+						ledger: orderLedger,
+						resolveVenue: (account) =>
+							executionVenueResolver(account).catch(() => null),
+						readOpenOrders: async (account) =>
+							(
+								await (
+									await import("@/bootstrap/poly-venue-open-orders")
+								).readVenueOpenOrders(account)
+							).orders.map((o) => ({ orderId: o.orderId })),
+						executor: (account, venue) =>
+							polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+								account,
+								venue,
+							),
+						emit: (fields, message) => log.info(fields, message),
+						emitWarn: (fields, message) => log.warn(fields, message),
+						bootLane: async (control, helpers) => {
+							const parsedPolicy =
+								contractsModule.RewardsMakerControlPolicySchema.safeParse(
+									control.config,
+								);
+							if (!parsedPolicy.success) return undefined;
+							const policy = parsedPolicy.data;
+							if (
+								policy.market.kind === "rewards_ranked_universe" &&
+								!selectorsModule.resolveRewardsRankerVersion(
+									policy.market.version,
+								)
+							) {
+								return undefined;
+							}
+							const { billingAccountId } = control;
+							const laneVenue = await executionVenueResolver(
+								billingAccountId,
+							).catch(() => null);
+							if (!current() || !laneVenue) return undefined;
+							const createdByUserId =
+								await paperModule.createPaperTenantUserResolver({
+									db: serviceDb as unknown as Parameters<
+										typeof paperModule.createPaperTenantUserResolver
+									>[0]["db"],
+									kind:
+										laneVenue === "live"
+											? paperModule.LIVE_CONNECTION_KIND
+											: "paper",
+								})(billingAccountId);
+							if (!current() || !createdByUserId) return undefined;
+							const sources = rewardsJobModule.createRewardsMakerSources({
+								logger: providerLog,
+								executionMode: laneVenue,
+							});
+							let executor: Awaited<
+								ReturnType<
+									typeof polyTradeExecutorFactory.getPolyTradeExecutorForVenue
+								>
+							>;
+							try {
+								executor =
+									await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+										billingAccountId,
+										laneVenue,
+									);
+							} catch (error) {
+								await sources.close().catch(() => {});
+								throw error;
+							}
+							if (!current()) {
+								await sources.close().catch(() => {});
+								return undefined;
+							}
+							const decisionWriter = processSingleton(
+								DECISION_BATCH_WRITER_KEY,
+								() =>
+									createDecisionBatchWriter({
+										flush: (rows) => orderLedger.writeDecisionBatch(rows),
+										logger: providerLog,
+									}),
+							);
+							_decisionWriter = decisionWriter;
+							const guardLimits = {
+								...policy.risk,
+								startMs: control.riskStart.getTime(),
+							};
+							const guard = guardModule.createAssignmentRiskGuard({
+								limits: guardLimits,
+								read: guardModule.createAssignmentRiskReader({
+									limits: guardLimits,
+									algorithmId: contractsModule.REWARDS_MAKER_ALGORITHM_ID,
+									exposureWindows: (args) =>
+										orderLedger.readMakerAlgorithmExposureWindows
+											? orderLedger.readMakerAlgorithmExposureWindows({
+													billing_account_id: billingAccountId,
+													created_by_user_id: createdByUserId,
+													...args,
+												})
+											: orderLedger
+													.forTenant({
+														billing_account_id: billingAccountId,
+														created_by_user_id: createdByUserId,
+													})
+													.algorithmExposureWindows(args),
+									readMarks: (conditionIds) =>
+										gamma.readMarkets(conditionIds),
+								}),
+							});
+							const assignmentId = `rewards-maker:${deployEnvironment}`;
+							const laneHandle = rewardsRuntimeModule.startRewardsMakerLane({
+								billingAccountId,
+								assignmentId,
+								policy,
+								guard,
+								isCurrent: () => current() && helpers.isEnabled(),
+								logger: providerLog,
+								onSlate: helpers.reportSlate,
+								getCandidates: async ({ version, slotCapUsd, limit }) => {
+									const out = await scanner.getCandidates({
+										version,
+										slotCapUsd,
+										limit,
+									});
+									if (!out.ok) return null;
+									return {
+										selectorVersion: out.snapshot.selectorVersion,
+										candidates: out.snapshot.candidates,
+									};
+								},
+								startSlot: async ({ candidate, effectiveMarketCapUsd }) => {
+									const endDateMs = candidate.endDateIso
+										? Date.parse(candidate.endDateIso)
+										: null;
+									const facts = sources.createFeed({
+										conditionId: candidate.conditionId,
+										yesTokenId: candidate.tokenIds[0],
+										noTokenId: candidate.tokenIds[1],
+										rewardsMaxSpreadCents: candidate.metrics.maxSpreadCents,
+										rewardsMinSizeShares: candidate.metrics.minSizeShares,
+										endDateMs:
+											endDateMs !== null && Number.isFinite(endDateMs)
+												? endDateMs
+												: null,
+									});
+									const cancelOrders = executor.cancelOrdersWithOutcome;
+									const readTrades = executor.getOrderFillsFromTrades;
+									const slotJob = rewardsJobModule.startRewardsMakerQuoteJob({
+										assignment: {
+											assignmentId,
+											billingAccountId,
+											createdByUserId,
+											conditionId: candidate.conditionId,
+											yesTokenId: candidate.tokenIds[0],
+											noTokenId: candidate.tokenIds[1],
+											config: {
+												...policy.config,
+												marketCapUsd: effectiveMarketCapUsd,
+											},
+										},
+										facts,
+										ledger: orderLedger,
+										decisionWriter,
+										venue: {
+											placeOrder: (intent, dispatchFence) =>
+												executor.placeIntent(
+													{
+														...intent,
+														attributes: {
+															...intent.attributes,
+															control_revision: control.revision,
+														},
+													},
+													() =>
+														current() &&
+														helpers.isEnabled() &&
+														(dispatchFence?.() ?? true),
+												),
+											cancelOrder: (orderId) =>
+												executor.cancelOrderWithOutcome(orderId),
+											...(cancelOrders
+												? {
+														cancelOrders: (orderIds) => cancelOrders(orderIds),
+													}
+												: {}),
+											getOrder: (orderId) => executor.getOrder(orderId),
+											...(readTrades
+												? {
+														getOrderFillsFromTrades: (orderId, query) =>
+															readTrades(orderId, query),
+													}
+												: {}),
+										},
+										executionMode: laneVenue,
+										implementationRevision: revision,
+										logger: providerLog,
+									});
+									return {
+										updateCandidate: (fresh) => {
+											const freshEndMs = fresh.endDateIso
+												? Date.parse(fresh.endDateIso)
+												: null;
+											slotJob.updateRewardParams({
+												rewardsMaxSpreadCents: fresh.metrics.maxSpreadCents,
+												rewardsMinSizeShares: fresh.metrics.minSizeShares,
+												endDateMs:
+													freshEndMs !== null && Number.isFinite(freshEndMs)
+														? freshEndMs
+														: null,
+											});
+										},
+										stop: (mode) => slotJob.stop(mode),
+									};
+								},
+							});
+							return {
+								stop: async (mode) => {
+									await laneHandle.stop(mode);
+									await sources.close();
+								},
+							};
+						},
+					});
+				_marketMakerQuoteStops.push(() => rewardsControl.stop("handover"));
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_REWARDS_MAKER_CONTROL,
+						phase: "boot_failed",
+						error_code: err instanceof Error ? err.name : "unknown",
+					},
+					"rewards-maker control runtime boot failed — continuing without it",
+				);
+			}
+		})();
 		}); // ─── end startBackgroundJobs ─────────────────────────────────────────
 
 	// Stop everything startBackgroundJobs started, including the per-tenant

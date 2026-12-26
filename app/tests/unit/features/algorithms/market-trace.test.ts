@@ -379,6 +379,14 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 		expect(unknown.exitMechanism).toBe("none");
 		expect(unknown.summary.configAvailable).toBe(false);
 		expect(unknown.lines).toEqual([]);
+
+		const rewards = projectAlgorithmMarketTrace(
+			baseInput({ algorithmId: "poly.rewards-maker" }),
+		);
+		expect(rewards.exitMechanism).toBe("none");
+		expect(rewards.summary.configAvailable).toBe(false);
+		expect(rewards.lines).toEqual([]);
+		expect(rewards.zones).toEqual([]);
 	});
 
 	it("escapes XML special characters in SVG text and formats UTC axis labels purely", () => {

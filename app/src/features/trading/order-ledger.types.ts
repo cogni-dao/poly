@@ -189,6 +189,19 @@ export type LedgerCancelReason =
  * gone, so the sweep cancels it.
  */
 export const SELF_MANAGED_QUOTE_ALGORITHM_ID = "poly.market-maker.two-sided";
+export const REWARDS_MAKER_QUOTE_ALGORITHM_ID = "poly.rewards-maker";
+export const SELF_MANAGED_QUOTE_ALGORITHM_IDS = [
+	SELF_MANAGED_QUOTE_ALGORITHM_ID,
+	REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+] as const;
+export function isSelfManagedQuoteAlgorithmId(
+	id: string | null | undefined,
+): id is (typeof SELF_MANAGED_QUOTE_ALGORITHM_IDS)[number] {
+	return (
+		id === SELF_MANAGED_QUOTE_ALGORITHM_ID ||
+		id === REWARDS_MAKER_QUOTE_ALGORITHM_ID
+	);
+}
 export const SELF_MANAGED_SWEEP_AFTER_MINUTES = 10;
 
 /**
@@ -1151,6 +1164,7 @@ export interface OrderLedger {
 		clientOrderId: string;
 		orderId: string;
 		observedAt: string;
+		algorithmId?: string;
 	}): Promise<void>;
 	/**
 	 * bug.5262: record that recovery cannot settle this order yet. Attributes
@@ -1162,6 +1176,7 @@ export interface OrderLedger {
 		clientOrderId: string;
 		orderId: string;
 		recovery: MakerRecoveryBlock;
+		algorithmId?: string;
 	}): Promise<void>;
 	listMakerRecoveryPage?(opts: {
 		billingAccountId: string;
@@ -1169,11 +1184,12 @@ export interface OrderLedger {
 		after?: string;
 		afterHasOrderId?: boolean;
 		proof?: boolean;
+		algorithmId?: string;
 	}): Promise<LedgerRow[]>;
 	/** Distinct (account, mode) pairs with unresolved market-maker rows, bounded to 100. */
-	listUnresolvedMakerAccounts?(): Promise<
-		Array<{ billingAccountId: string; mode: LedgerMode }>
-	>;
+	listUnresolvedMakerAccounts?(opts?: {
+		algorithmId?: string;
+	}): Promise<Array<{ billingAccountId: string; mode: LedgerMode }>>;
 	/**
 	 * story.5041 — explicit self-managed quote open-row read on `service_read` pool (off shared `appDb`).
 	 * bug.5264 — every token of the session in one statement; `[]` issues none.
@@ -1184,6 +1200,7 @@ export interface OrderLedger {
 		target_id: string;
 		market_id: string;
 		token_ids: readonly string[];
+		algorithm_id?: string;
 	}): Promise<OpenOrderRow[]>;
 	/** bug.5167 — canceled rows still carrying an unsettled matched-share marker. */
 	findPendingFillMarkers?(args: {
@@ -1192,6 +1209,7 @@ export interface OrderLedger {
 		target_id: string;
 		market_id: string;
 		mode: LedgerMode;
+		algorithm_id?: string;
 	}): Promise<PendingFillMarker[]>;
 	/** Exact terminal evidence after a retained row leaves the open set. */
 	isMakerOrderSettled?(
@@ -1200,6 +1218,7 @@ export interface OrderLedger {
 			market_id: string;
 			mode: LedgerMode;
 			order_id: string;
+			algorithm_id?: string;
 		},
 	): Promise<boolean>;
 	/** story.5041 — explicit self-managed market exposure read on `service_read` pool (off shared `appDb`). */

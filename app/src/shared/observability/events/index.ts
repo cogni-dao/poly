@@ -376,6 +376,18 @@ export const EVENT_NAMES = {
 	// one line per public snapshot request.
 	POLY_VOLATILITY_SCAN: "poly.volatility.scan",
 	POLY_VOLATILITY_SNAPSHOT_COMPLETE: "poly.volatility.snapshot.complete",
+	// MM-A Liquidity Rewards Scanner (liquidity-rewards-roadmap R1a, task.1791071197).
+	POLY_REWARDS_SCAN: "poly.rewards.scan",
+	POLY_REWARDS_CANDIDATES_COMPLETE: "poly.rewards.candidates.complete",
+	// MM-A Liquidity Rewards post-only maker runtime (task.1791071339).
+	POLY_REWARDS_MAKER_CONTROL: "poly.rewards_maker.control",
+	POLY_REWARDS_MAKER_SLATE: "poly.rewards_maker.slate",
+	// Multi-venue Kalshi read-only stream and public SSE endpoint (task.1791071344): zero secrets/PEMs/raw IPs.
+	POLY_KALSHI_STREAM_STATE: "poly.kalshi.stream.state",
+	POLY_VOLATILITY_STREAM_CONNECT: "poly.volatility.stream.connect",
+	// User-boundary IP/country-domain awareness (task.1791071341): zero raw visitor IPs.
+	POLY_GEO_DOMAIN_ACCESS: "poly.geo.domain_access",
+	POLY_GEO_SELF_TEST: "poly.geo.self_test",
 } as const;
 
 export type EventName = (typeof EVENT_NAMES)[keyof typeof EVENT_NAMES];

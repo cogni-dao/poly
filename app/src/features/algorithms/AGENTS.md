@@ -9,7 +9,7 @@
 
 ## Purpose
 
-Plugin home for every Poly trading algorithm family (`market-maker/`, `late-settle/`). Each family isolates its pure zero-I/O planner (`planner/`), pure contract/schema registration (`definition.ts`, `control.ts`, pure `index.ts`), and runtime orchestration (`runtime/`) behind `AlgorithmDefinition` + `AlgorithmPlugin` in `contract.ts` / `registry.ts`.
+Plugin home for every Poly trading algorithm family (`market-maker/`, `late-settle/`, `rewards-maker/`). Each family isolates its pure zero-I/O planner (`planner/`), pure contract/schema registration (`definition.ts`, `control.ts`, pure `index.ts`), and runtime orchestration (`runtime/`) behind `AlgorithmDefinition` + `AlgorithmPlugin` in `contract.ts` / `registry.ts`.
 
 ## Pointers
 
@@ -51,5 +51,5 @@ Plugin home for every Poly trading algorithm family (`market-maker/`, `late-sett
 - **ALGORITHM_DEFINED_ONCE** — Every family registers in `ALGORITHM_PLUGINS` (`registry.ts`) and declares its `AlgorithmControlDescriptor` (`control.ts`).
 - **REGISTRY_IS_THE_ONLY_PLANNER_SEAM** — Runtimes evaluate decisions via `evaluateAlgorithm()` or the contract's exported pieces (`deriveAssignmentIds()`, `deriveInputSnapshot()`, `decideValidated()`). Raw planners (`planLateSettle`, `planTwoSidedQuotes` outside the `frameCancels` pre-check) stay behind `definition.ts`.
 - **TRADING_IS_GENERIC** — `features/trading/` never imports `features/algorithms/`.
-- **NO_COPY_FAMILY** — the families are exactly `market-maker` and `late-settle`; a copy-trade family cannot be re-registered without failing `algorithm-plugin-contract.test.ts` (task.1791071283). Old `poly.copy-mirror.*` ids stay readable in stored rows only (`LEGACY_COPY_MIRROR_ALGORITHM_IDS`).
+- **NO_COPY_FAMILY** — the families are exactly `market-maker`, `late-settle` and `rewards-maker`; a copy-trade family cannot be re-registered without failing `algorithm-plugin-contract.test.ts` (task.1791071283). Old `poly.copy-mirror.*` ids stay readable in stored rows only (`LEGACY_COPY_MIRROR_ALGORITHM_IDS`).
 - **ENFORCED_IN_CI** — `app/tests/meta/algorithm-plugin-contract.test.ts` parses the TypeScript AST in the CI `unit` lane to enforce plugin layout, purity, barrel isolation, and `TRADING_IS_GENERIC`.

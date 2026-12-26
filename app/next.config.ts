@@ -41,6 +41,7 @@ const nextConfig: NextConfig = {
     "pino",
     "pino-pretty",
     "prom-client",
+    "geoip-country",
     "posthog-node",
     // ONE_MODULE_INSTANCE (bug.5677): the container is a process singleton shared by every bundle graph (bug.5066),
     // so a route must see the same knowledge-store module the container was built with. Bundled per graph, the route's
@@ -68,6 +69,7 @@ const nextConfig: NextConfig = {
     "/**": [
       "**/node_modules/drizzle-orm/**/*",
       "**/node_modules/postgres/**/*",
+      "**/node_modules/geoip-country/data/**/*",
     ],
   },
   // Temporary containment (bug.0157): WalletConnect pulls pino@7 → thread-stream
