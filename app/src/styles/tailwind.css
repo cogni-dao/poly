@@ -15,6 +15,9 @@
   /* Poly-specific: market card probability colors */
   --color-up: hsl(var(--color-up));
   --color-down: hsl(var(--color-down));
+  /* Poly-specific: volatility venue theme colors */
+  --color-venue-polymarket: hsl(var(--venue-polymarket));
+  --color-venue-kalshi: hsl(var(--venue-kalshi));
 
   /* Font families */
   --font-sans: var(--font-sans);
@@ -94,6 +97,9 @@
     /* Poly: market card probability */
     --color-up: 152 60% 48%;
     --color-down: 0 72% 56%;
+    /* Poly: volatility venue theme */
+    --venue-polymarket: 221 90% 62%;
+    --venue-kalshi: 158 72% 46%;
 
     --radius: 0.75rem;
 
@@ -110,6 +116,9 @@
     /* Poly: market card probability */
     --color-up: 152 60% 48%;
     --color-down: 0 65% 55%;
+    /* Poly: volatility venue theme */
+    --venue-polymarket: 221 90% 62%;
+    --venue-kalshi: 158 72% 46%;
 
     --success-foreground: var(--color-emerald-600);
     --info-foreground: var(--color-violet-600);

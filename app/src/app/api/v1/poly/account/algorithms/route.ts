@@ -63,6 +63,32 @@ const applyPostHandler = accountWritePostHandler({
 		createAlgorithmApplyHandler(requireEnvironment())(...args),
 });
 
+const paperOnlyPostHandler = accountWritePostHandler({
+	resolveDb: resolveAppDb,
+	operation: polyAccountWriteAlgorithmsOperation,
+	eventName: EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE,
+	handler: (...args) =>
+		createAlgorithmApplyHandler(requireEnvironment(), {
+			requirePaperVenue: true,
+		})(...args),
+});
+
+function buildRegionRestrictedResponse(
+	visitorCountry: string | null,
+	tier: string,
+	siteJurisdiction: "us" | "global",
+): NextResponse {
+	return NextResponse.json(
+		{
+			error: "region_restricted",
+			country: visitorCountry,
+			tier,
+			siteJurisdiction,
+		},
+		{ status: 451, headers: { "cache-control": "no-store" } },
+	);
+}
+
 export const POST = wrapRouteHandlerWithLogging(
 	{
 		routeId: "poly.account.algorithms_apply",
@@ -73,6 +99,7 @@ export const POST = wrapRouteHandlerWithLogging(
 			request.headers.get(GEO_HEADERS.siteJurisdiction) === "us"
 				? "us"
 				: "global";
+		const visitorCountry = request.headers.get(GEO_HEADERS.visitorCountry);
 		const countryClassHeader = request.headers.get(GEO_HEADERS.countryClass);
 		let parsedAction: string | null = null;
 		try {
@@ -83,11 +110,19 @@ export const POST = wrapRouteHandlerWithLogging(
 		} catch {
 			parsedAction = null;
 		}
+		// Read DEPLOY_ENVIRONMENT non-throwing so missing/invalid env fails closed as 451 (not 500).
+		let deployEnvironment: string | undefined;
+		try {
+			deployEnvironment = serverEnv().DEPLOY_ENVIRONMENT;
+		} catch {
+			deployEnvironment = undefined;
+		}
 		const geoCheck = evaluateAlgorithmApplyGeo({
 			countryClassHeader,
 			action: parsedAction,
+			environment: deployEnvironment,
 		});
-		if (!geoCheck.allow) {
+		if (geoCheck.allow === false) {
 			try {
 				polyGeoDomainAccessTotal.inc({
 					site_jurisdiction: siteJurisdiction,
@@ -100,7 +135,7 @@ export const POST = wrapRouteHandlerWithLogging(
 						route: "/api/v1/poly/account/algorithms",
 						method: "POST",
 						site_jurisdiction: siteJurisdiction,
-						country: request.headers.get(GEO_HEADERS.visitorCountry),
+						country: visitorCountry,
 						country_class: geoCheck.reason,
 						alignment: "misaligned_blocked",
 						action: "block_451",
@@ -111,15 +146,70 @@ export const POST = wrapRouteHandlerWithLogging(
 			} catch {
 				// Never let geo telemetry break refusal.
 			}
-			return NextResponse.json(
-				{
-					error: "region_restricted",
-					country: request.headers.get(GEO_HEADERS.visitorCountry),
-					tier: geoCheck.reason,
-					siteJurisdiction,
-				},
-				{ status: 451, headers: { "cache-control": "no-store" } },
+			return buildRegionRestrictedResponse(
+				visitorCountry,
+				geoCheck.reason,
+				siteJurisdiction,
 			);
+		}
+		if (geoCheck.allow === "paper_only") {
+			const res = await paperOnlyPostHandler(ctx, request, user);
+			if (res.status === 451) {
+				try {
+					polyGeoDomainAccessTotal.inc({
+						site_jurisdiction: siteJurisdiction,
+						alignment: "misaligned_blocked",
+						action: "block_451",
+					});
+					ctx.log.info(
+						{
+							event: EVENT_NAMES.POLY_GEO_DOMAIN_ACCESS,
+							route: "/api/v1/poly/account/algorithms",
+							method: "POST",
+							site_jurisdiction: siteJurisdiction,
+							country: visitorCountry,
+							country_class: geoCheck.reason,
+							alignment: "misaligned_blocked",
+							action: "block_451",
+							status: 451,
+							venue_blocked: true,
+							environment: deployEnvironment ?? null,
+						},
+						EVENT_NAMES.POLY_GEO_DOMAIN_ACCESS,
+					);
+				} catch {
+					// Never let geo telemetry break refusal.
+				}
+				return buildRegionRestrictedResponse(
+					visitorCountry,
+					geoCheck.reason,
+					siteJurisdiction,
+				);
+			}
+			if (res.status === 200) {
+				try {
+					ctx.log.info(
+						{
+							event: EVENT_NAMES.POLY_GEO_DOMAIN_ACCESS,
+							route: "/api/v1/poly/account/algorithms",
+							method: "POST",
+							site_jurisdiction: siteJurisdiction,
+							country: visitorCountry,
+							country_class: geoCheck.reason,
+							alignment: "internal_or_unknown",
+							action: "pass",
+							status: 200,
+							bypass: true,
+							venue: "paper",
+							environment: deployEnvironment ?? null,
+						},
+						EVENT_NAMES.POLY_GEO_DOMAIN_ACCESS,
+					);
+				} catch {
+					// Never let geo audit logging break a completed paper apply.
+				}
+			}
+			return res;
 		}
 		return applyPostHandler(ctx, request, user);
 	},

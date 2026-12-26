@@ -250,6 +250,7 @@ const applyAlgorithmCommand = async (
 		principalId: string;
 		grantId: string | null;
 		systemStop?: boolean;
+		requirePaperVenue?: boolean;
 	},
 ): Promise<AlgorithmWriteResult> => {
 	if (!environment) throw new Error("deploy_environment_missing");
@@ -257,6 +258,27 @@ const applyAlgorithmCommand = async (
 
 	// Serialize enrollment, live linking, configuration and reservations.
 	await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${accountId}))`);
+	// bug.5353: run strictly paper-only venue check immediately after the advisory lock
+	// and before experiments / idempotency replay / control lookups so live or dual
+	// accounts can never replay cached ok or hit 409 ahead of HTTP 451.
+	if (context.requirePaperVenue && input.action !== "disable") {
+		const connectionRows = (await tx.execute(
+			sql`select kind from poly_wallet_connections where billing_account_id=${accountId} and revoked_at is null limit 8`,
+		)) as unknown as Array<{ kind: string }>;
+		const kinds = connectionRows.map((row) => row.kind);
+		const isStrictlyPaperOnly =
+			kinds.length > 0 &&
+			!kinds.includes("privy_live") &&
+			kinds.every((kind) => kind === "paper");
+		if (!isStrictlyPaperOnly) {
+			return {
+				status: "region_restricted",
+				code: "live_or_unresolved_venue",
+				message:
+					"Non-production geo exemption requires an active paper-only wallet connection",
+			};
+		}
+	}
 	const experiments = await tx.execute(
 		sql`select e.owner_user_id, e.environment, e.stop_policy, e.stop_at,
         e.retired_at, e.reserved_action_key, e.assignment_id,
@@ -723,12 +745,14 @@ const applyAlgorithmCommand = async (
 export const createAlgorithmApplyHandler =
 	(
 		environment: string | undefined,
+		options?: { readonly requirePaperVenue?: boolean },
 	): AccountWriteHandler<WriteInput, WriteOutput> =>
 	(tx, input, context) =>
 		applyAlgorithmCommand(tx, input, environment, {
 			accountId: context.accountId,
 			principalId: context.principalId,
 			grantId: context.access.grantId,
+			...(options?.requirePaperVenue ? { requirePaperVenue: true } : {}),
 		});
 
 /** Internal safety stop, attributed to the actual system actor, never the subject owner. */

@@ -13,7 +13,10 @@
 
 "use client";
 
-import type { PolyVolatilityMarket } from "@cogni/poly-node-contracts";
+import type {
+	PolyVolatilityMarket,
+	PredictionVenueQuoteEnvelope,
+} from "@cogni/poly-node-contracts";
 import { ArrowDownWideNarrow, ArrowUpRight } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo, useState } from "react";
@@ -41,6 +44,7 @@ import {
 	formatTau,
 	regimeBadgeStyle,
 } from "./format";
+import { KalshiLogo } from "./VenueLogos";
 
 export type VolatilitySortKey =
 	| "score"
@@ -56,6 +60,9 @@ export interface VolatilityScannerTableProps {
 	readonly nowMs: number;
 	readonly effectiveJurisdiction?: SiteJurisdiction;
 	readonly quotesByConditionId?: Readonly<Record<string, LiveMarketQuote>>;
+	readonly kalshiEnvelopesByConditionId?:
+		| Readonly<Record<string, PredictionVenueQuoteEnvelope>>
+		| undefined;
 	readonly onSelectMarket: (conditionId: string) => void;
 }
 
@@ -74,6 +81,7 @@ export function VolatilityScannerTable({
 	nowMs,
 	effectiveJurisdiction = "global",
 	quotesByConditionId,
+	kalshiEnvelopesByConditionId,
 	onSelectMarket,
 }: VolatilityScannerTableProps): ReactElement {
 	const [sortKey, setSortKey] = useState<VolatilitySortKey>("score");
@@ -170,12 +178,20 @@ export function VolatilityScannerTable({
 							const liveMid =
 								quotesByConditionId?.[market.conditionId]?.mid ?? market.mid;
 							const clockLabel = formatLiveClock(market.period, market.clock);
+							const kalshiEnv =
+								kalshiEnvelopesByConditionId?.[market.conditionId] ??
+								market.venues?.find((v) => v.venue === "kalshi");
+							const hasExactKalshi =
+								kalshiEnv !== undefined &&
+								(kalshiEnv.status === "live" || kalshiEnv.status === "stale") &&
+								kalshiEnv.attribution.isExactMarketUrl;
 							const venueLinks = buildJurisdictionVenueLinks({
 								jurisdiction: effectiveJurisdiction,
 								eventSlug: market.eventSlug,
 								marketSlug: market.marketSlug,
 								polymarketUrl: market.polymarketUrl,
 								polymarketUsUrl: market.polymarketUsUrl,
+								kalshiUrl: kalshiEnv?.attribution.url,
 							});
 							return (
 								<TableRow
@@ -229,7 +245,7 @@ export function VolatilityScannerTable({
 													<AnimatedNumber
 														value={liveMid}
 														format={formatPct}
-														className="font-mono font-semibold text-[#6ca0ff] text-[11px] sm:hidden"
+														className="font-mono font-semibold text-[11px] text-venue-polymarket sm:hidden"
 													/>
 												</div>
 												<div className="mt-1 flex min-w-0 items-start gap-1.5 sm:items-center">
@@ -242,18 +258,30 @@ export function VolatilityScannerTable({
 														rel="noopener noreferrer"
 														onClick={(event) => event.stopPropagation()}
 														aria-label={`Open ${market.question} on ${venueLinks.polymarketLabel}`}
-														className="shrink-0 text-slate-500 transition-colors hover:text-sky-300"
+														className="shrink-0 text-slate-500 transition-colors hover:text-venue-polymarket"
 													>
 														<ArrowUpRight
 															className="size-3.5"
 															aria-hidden="true"
 														/>
 													</a>
+													{hasExactKalshi && venueLinks.kalshiIsExact ? (
+														<a
+															href={venueLinks.kalshiUrl}
+															target="_blank"
+															rel="noopener noreferrer"
+															onClick={(event) => event.stopPropagation()}
+															aria-label={`Open ${market.question} on Kalshi`}
+															className="shrink-0 text-venue-kalshi/80 transition-colors hover:text-venue-kalshi"
+														>
+															<KalshiLogo className="size-3.5" />
+														</a>
+													) : null}
 												</div>
 											</div>
 										</div>
 									</TableCell>
-									<TableCell className="hidden text-right font-mono font-semibold text-[#6ca0ff] text-xs tabular-nums sm:table-cell">
+									<TableCell className="hidden text-right font-mono font-semibold text-venue-polymarket text-xs tabular-nums sm:table-cell">
 										<AnimatedNumber value={liveMid} format={formatPct} />
 									</TableCell>
 									<TableCell className="hidden text-right font-mono text-slate-300 text-xs tabular-nums md:table-cell">

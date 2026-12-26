@@ -17,33 +17,44 @@
 
 import { KnowledgeHtmlFrame } from "@cogni/knowledge-base-ui";
 import { useTheme } from "next-themes";
-import { type ReactElement, useEffect, useState } from "react";
+import {
+	type CSSProperties,
+	type ReactElement,
+	useEffect,
+	useState,
+} from "react";
 import { buildHtmlShell, type RenderTheme } from "./htmlShell";
 
 interface HtmlRendererProps {
-  readonly html: string;
-  readonly title: string;
+	readonly html: string;
+	readonly title: string;
 }
 
+const CANVAS_HEIGHT_STYLE = {
+	"--height-artifact-canvas": "clamp(680px, 82vh, 840px)",
+} as CSSProperties;
+
 export function HtmlRenderer({ html, title }: HtmlRendererProps): ReactElement {
-  const { resolvedTheme, theme: themePref, systemTheme } = useTheme();
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => setMounted(true), []);
+	const { resolvedTheme, theme: themePref, systemTheme } = useTheme();
+	const [mounted, setMounted] = useState(false);
+	useEffect(() => setMounted(true), []);
 
-  const effective =
-    resolvedTheme ??
-    (themePref === "system" ? systemTheme : themePref) ??
-    systemTheme;
-  const theme: RenderTheme = effective === "dark" ? "dark" : "light";
-  const srcDoc = mounted ? buildHtmlShell(html, title, theme) : "";
+	const effective =
+		resolvedTheme ??
+		(themePref === "system" ? systemTheme : themePref) ??
+		systemTheme;
+	const theme: RenderTheme = effective === "dark" ? "dark" : "light";
+	const srcDoc = mounted ? buildHtmlShell(html, title, theme) : "";
 
-  return (
-    <KnowledgeHtmlFrame
-      key={mounted ? theme : "pending"}
-      title={title}
-      documentHtml={srcDoc}
-      busy={!mounted}
-      className="h-[var(--height-artifact-canvas)] w-full rounded-md border border-border bg-background"
-    />
-  );
+	return (
+		<div className="w-full" style={CANVAS_HEIGHT_STYLE}>
+			<KnowledgeHtmlFrame
+				key={mounted ? theme : "pending"}
+				title={title}
+				documentHtml={srcDoc}
+				busy={!mounted}
+				className="h-[var(--height-artifact-canvas)] w-full rounded-md border border-border bg-background"
+			/>
+		</div>
+	);
 }

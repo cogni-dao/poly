@@ -11,6 +11,7 @@
  * @public
  */
 
+import type { PredictionVenueId } from "@cogni/poly-node-contracts";
 import type { Metadata } from "next";
 import { headers } from "next/headers";
 import { getVolatilityService } from "@/bootstrap/volatility";
@@ -30,11 +31,25 @@ export const metadata: Metadata = {
 		"Live Polymarket impending-volatility radar ranking contested sports, esports, and short-horizon crypto markets near resolution.",
 };
 
-export default async function VolatilityPage() {
-	const [initialSnapshot, reqHeaders] = await Promise.all([
-		getVolatilityService().peekOrWarmSnapshot(1_500),
-		headers(),
-	]);
+export default async function VolatilityPage({
+	searchParams,
+}: {
+	readonly searchParams?: Promise<{
+		readonly venue?: string | string[] | undefined;
+	}>;
+} = {}) {
+	const [initialSnapshot, reqHeaders, resolvedSearchParams] = await Promise.all(
+		[
+			getVolatilityService().peekOrWarmSnapshot(1_500),
+			headers(),
+			searchParams ?? Promise.resolve(undefined),
+		],
+	);
+	const rawVenue = Array.isArray(resolvedSearchParams?.venue)
+		? resolvedSearchParams.venue[0]
+		: resolvedSearchParams?.venue;
+	const initialVenue: PredictionVenueId =
+		rawVenue === "kalshi" ? "kalshi" : "polymarket";
 	const siteHeader = reqHeaders.get(GEO_HEADERS.siteJurisdiction);
 	const effectiveHeader = reqHeaders.get(GEO_HEADERS.effectiveJurisdiction);
 	const fallbackHost = resolveRequestHostname(
@@ -54,6 +69,7 @@ export default async function VolatilityPage() {
 			initialSnapshot={initialSnapshot}
 			siteJurisdiction={siteJurisdiction}
 			effectiveJurisdiction={effectiveJurisdiction}
+			initialVenue={initialVenue}
 		/>
 	);
 }
