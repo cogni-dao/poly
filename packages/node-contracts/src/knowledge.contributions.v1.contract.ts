@@ -10,7 +10,8 @@
  *   - Contract remains stable; breaking changes require new version
  *   - All consumers use z.infer types
  *   - Server stamps branch edits with source_ref='contribution:<id>:<seq>'
- *   - confidencePct is capped at 30 server-side for principal.kind==='agent'
+ *   - confidencePct is optional (1-95) on insert/update edits; an agent's new row is capped at 30;
+ *     an update that omits it keeps the stored value (see knowledge-confidence-policy)
  * Side-effects: none
  * Links: https://node-template.cognidao.org/knowledge/knowledge-contribution-flow, https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/knowledge-data-plane.md
  * @internal
@@ -22,6 +23,7 @@ import {
   ContributionDiffEntrySchema,
   ContributionRecordSchema,
   KnowledgeContributionEditSchema,
+  WrittenRowConfidenceSchema,
 } from "@cogni/knowledge-store/contribution-schemas";
 import { z } from "zod";
 
@@ -40,6 +42,46 @@ export const ContributionAppendCommitRequestSchema = z.object({
 });
 export type ContributionAppendCommitRequest = z.infer<
   typeof ContributionAppendCommitRequestSchema
+>;
+
+/** The hub guide that says how to choose confidencePct. */
+export const CONFIDENCE_GUIDE_ID = "knowledge-confidence-guide";
+
+/**
+ * Carried by the 2xx response of a contribution create or commit: the guide to
+ * follow and the confidence each written row actually stored, so the writer can
+ * check the value against the guide.
+ */
+export const ConfidenceGuideHintSchema = z.object({
+  id: z.literal(CONFIDENCE_GUIDE_ID),
+  url: z.string(),
+  rows: z.array(WrittenRowConfidenceSchema),
+});
+export type ConfidenceGuideHint = z.infer<typeof ConfidenceGuideHintSchema>;
+
+export function confidenceGuideHint(
+  origin: string,
+  rows: ConfidenceGuideHint["rows"] | undefined
+): ConfidenceGuideHint {
+  return {
+    id: CONFIDENCE_GUIDE_ID,
+    url: `${origin}/knowledge/${CONFIDENCE_GUIDE_ID}`,
+    rows: rows ?? [],
+  };
+}
+
+export const ContributionCreateResponseSchema =
+  ContributionRecordSchema.extend({ confidenceGuide: ConfidenceGuideHintSchema });
+export type ContributionCreateResponse = z.infer<
+  typeof ContributionCreateResponseSchema
+>;
+
+export const ContributionAppendCommitResponseSchema =
+  ContributionCommitRecordSchema.extend({
+    confidenceGuide: ConfidenceGuideHintSchema,
+  });
+export type ContributionAppendCommitResponse = z.infer<
+  typeof ContributionAppendCommitResponseSchema
 >;
 
 export const ContributionsListQuerySchema = z.object({
