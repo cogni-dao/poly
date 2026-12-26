@@ -319,10 +319,10 @@ export function MarketTraceLens({
 			className="min-h-[340px] overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b0e14] text-slate-100"
 		>
 			{/* Quiet header: title + live dot + external icon + lens/timeframe switch */}
-			<div className="flex flex-wrap items-start justify-between gap-3 px-4 pt-3.5 pb-2">
+			<div className="flex flex-col gap-2 px-4 pt-3.5 pb-2 sm:flex-row sm:items-start sm:justify-between">
 				<div className="min-w-0 flex-1 space-y-1">
-					<div className="flex items-center gap-1.5">
-						<h3 className="truncate font-medium text-slate-100 text-sm leading-snug sm:text-base">
+					<div className="flex min-w-0 items-center gap-1.5">
+						<h3 className="min-w-0 truncate font-medium text-slate-100 text-sm leading-snug sm:text-base">
 							{title}
 						</h3>
 						{liveFeed.wsStatus === "live" ? (

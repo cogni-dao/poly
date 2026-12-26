@@ -414,12 +414,6 @@ export function makeColumns(options?: {
 						<div className="flex flex-wrap items-center gap-1.5">
 							{selectable ? (
 								<>
-									{isFocused ? (
-										<span
-											className="size-1.5 shrink-0 rounded-full bg-sky-400"
-											aria-hidden="true"
-										/>
-									) : null}
 									<button
 										type="button"
 										aria-pressed={isFocused}
@@ -432,6 +426,12 @@ export function makeColumns(options?: {
 											isFocused && "text-sky-400",
 										)}
 									>
+										{isFocused ? (
+											<span
+												className="mr-1.5 inline-block size-1.5 shrink-0 rounded-full bg-sky-400 align-middle"
+												aria-hidden="true"
+											/>
+										) : null}
 										{label}
 									</button>
 									{href ? (
