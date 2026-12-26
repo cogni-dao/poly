@@ -21,6 +21,11 @@ metadata:
   annotations:
     cogni.dev/exclusive: "false"
     cogni.dev/ephemeral-storage: 40Gi
+    # bug.5352: match poly.yaml Polymarket-allowed placement countries so Gamma refresh runs from allowed egress regions.
+    # Provider country does not prove outbound IP; loud gammaRefreshOk/gammaRefreshErrors telemetry guards against silent failure.
+    cogni.dev/placement-countries-production: "BG,FI,PT,UA"
+    cogni.dev/placement-countries-candidate-a: "BG,ES,FI,PT,UA"
+    cogni.dev/placement-countries-preview: "BG,ES,FI,PT,UA"
 containers:
   sandbox:
     image: ghcr.io/cogni-dao/node-template-sandbox@sha256:2be482af45e49673b7fc42973cf8408d7497750593ef5153d4919092a1b4834e

@@ -380,6 +380,25 @@ describe("replayEngine and catalogHealth contract (task.1791071270)", () => {
 		};
 		expect(BacktestCatalogHealthSchema.parse(health)).toEqual(health);
 		expect(
+			BacktestCatalogHealthSchema.parse({
+				...health,
+				gammaRefreshOk: false,
+				gammaRefreshErrors: 3,
+			}),
+		).toMatchObject({ gammaRefreshOk: false, gammaRefreshErrors: 3 });
+		expect(
+			BacktestCatalogHealthSchema.parse({
+				...health,
+				gammaRefreshOk: null,
+			}).gammaRefreshOk,
+		).toBeNull();
+		expect(
+			BacktestCatalogHealthSchema.safeParse({
+				...health,
+				gammaRefreshErrors: -1,
+			}).success,
+		).toBe(false);
+		expect(
 			BacktestCatalogHealthSchema.safeParse({ ...health, readErrors: -1 })
 				.success,
 		).toBe(false);

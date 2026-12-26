@@ -711,12 +711,18 @@ function buildCatalogDevelopmentReadings(
 			});
 			continue;
 		}
+		const gammaFaults =
+			summary.catalogHealth.gammaRefreshOk === false ||
+			(summary.catalogHealth.gammaRefreshErrors ?? 0) > 0
+				? Math.max(1, summary.catalogHealth.gammaRefreshErrors ?? 0)
+				: 0;
 		const faults =
 			summary.catalogHealth.accountFaults +
 			summary.catalogHealth.readErrors +
 			summary.catalogHealth.tapeGaps +
 			summary.catalogHealth.stateLostEvents +
-			summary.catalogHealth.feedGapUnknownEvents;
+			summary.catalogHealth.feedGapUnknownEvents +
+			gammaFaults;
 		if (!Number.isSafeInteger(faults) || faults < 0) {
 			entries.push({
 				spec: chal.spec,

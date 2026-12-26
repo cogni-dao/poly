@@ -1101,6 +1101,21 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
   if [ -f "$GAMMA_CACHE" ] && [ ! -L "$GAMMA_CACHE" ]; then
     chmod 0600 "$GAMMA_CACHE" 2>/dev/null || true
   fi
+  # Emit loud warning immediately from trusted $CATALOG_META_JSON regardless of downstream replay health.
+  if [ -f "$CATALOG_META_JSON" ] && [ ! -L "$CATALOG_META_JSON" ]; then
+    python3 -I - "$CATALOG_META_JSON" <<'PY' >&2 || true
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+gr = data.get("gammaRefresh") if isinstance(data, dict) else None
+if isinstance(gr, dict) and gr.get("ok") is False:
+    print(
+        f"[backtest] WARNING: gamma_refresh failed (errors={gr.get('errors')} settled={gr.get('settled')} total={gr.get('total')}); settledMarkets may be undercounted",
+    )
+PY
+  fi
 
   prepare_candidate_isolation
   if [ "$CANDIDATE_ACTIVE" -eq 1 ] && [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
@@ -1999,8 +2014,20 @@ with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
             except ValueError:
                 pass
         result = obj
+# Anti-spoofing (bug.5352): populate gammaRefreshOk/gammaRefreshErrors solely from trusted $CATALOG_META_JSON.
+if result is not None and len(sys.argv) > 2:
+    try:
+        meta_obj = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+        gr = meta_obj.get("gammaRefresh") if isinstance(meta_obj, dict) else None
+        if isinstance(gr, dict) and isinstance(gr.get("ok"), bool):
+            errs = gr.get("errors")
+            if isinstance(errs, int) and not isinstance(errs, bool) and errs >= 0:
+                result["gammaRefreshOk"] = gr["ok"]
+                result["gammaRefreshErrors"] = errs
+    except Exception:
+        pass
 print(json.dumps(result))
-' "$PLANNER_OUT")"
+' "$PLANNER_OUT" "$CATALOG_META_JSON")"
   waves=1
   max_wave_bytes=0
 else

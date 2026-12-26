@@ -133,6 +133,13 @@ export const BacktestCatalogHealthSchema = z.object({
 	placeRefusedByReason: z
 		.record(z.string(), z.number().int().nonnegative())
 		.optional(),
+	gammaRefreshOk: z.boolean().nullable().optional(),
+	gammaRefreshErrors: z
+		.number()
+		.int()
+		.nonnegative()
+		.max(Number.MAX_SAFE_INTEGER)
+		.optional(),
 });
 
 export type BacktestCatalogHealth = z.infer<typeof BacktestCatalogHealthSchema>;

@@ -430,7 +430,7 @@ def _fetch_gamma_market(cond: str, deadline: Optional[float] = None) -> Optional
         if last is not None:
             raise RuntimeError(f"{type(last).__name__}: {last}")
         if not isinstance(rows, list):
-            continue
+            raise RuntimeError(f"Gamma response was not a JSON list ({type(rows).__name__})")
         for m in rows:
             if not isinstance(m, dict):
                 continue
@@ -474,6 +474,7 @@ def refresh_gamma_cache(
     *,
     timeout_s: float = 60.0,
     max_workers: int = 6,
+    stats_out: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Fail-soft bounded Gamma refresh preserving wrapper format and untouched keys."""
     if not math.isfinite(timeout_s) or timeout_s <= 0:
@@ -563,6 +564,18 @@ def refresh_gamma_cache(
     flat = _flatten_gamma_raw(raw)
     settled = sum(1 for c in seen_todo if _gamma_market_is_settled(flat.get(c)))
     elapsed = time.monotonic() - t0
+    if stats_out is not None:
+        stats_out.clear()
+        stats_out.update(
+            {
+                "attempted": True,
+                "total": len(seen_todo),
+                "refreshed": refreshed,
+                "settled": settled,
+                "errors": errors,
+                "ok": errors == 0,
+            }
+        )
     print(
         f"[catalog_meta] gamma_refresh: total={len(seen_todo)} refreshed={refreshed} settled={settled} errors={errors} elapsed_s={elapsed:.2f}",
         file=sys.stderr,
@@ -784,14 +797,17 @@ def extract_meta(
     start_ms = min(root_starts) // 1_000_000 if root_starts else None
     end_ms = (max(root_ends) + 999_999) // 1_000_000 if root_ends else None
 
+    gamma_refresh_stats: Optional[dict[str, Any]] = None
     if refresh_gamma and gamma_cache_path is not None:
         target_conds = [
             ck for ck in sorted(options_by_cond) if allowed_conds is None or ck in allowed_conds
         ]
+        gamma_refresh_stats = {}
         gamma_raw = refresh_gamma_cache(
             gamma_cache_path,
             target_conds,
             timeout_s=gamma_refresh_timeout_s,
+            stats_out=gamma_refresh_stats,
         )
         gamma = _flatten_gamma_raw(gamma_raw)
 
@@ -1012,7 +1028,15 @@ def extract_meta(
     for m in markets:
         event_bytes_acc[m["eventSlug"]] += int(m["bytes"])
     event_bytes = {k: event_bytes_acc[k] for k in sorted(event_bytes_acc)}
-    return {"startMs": start_ms, "endMs": end_ms, "eventBytes": event_bytes, "markets": markets}
+    out: dict[str, Any] = {
+        "startMs": start_ms,
+        "endMs": end_ms,
+        "eventBytes": event_bytes,
+        "markets": markets,
+    }
+    if gamma_refresh_stats is not None:
+        out["gammaRefresh"] = gamma_refresh_stats
+    return out
 
 
 def main(argv: Optional[list[str]] = None) -> int:
