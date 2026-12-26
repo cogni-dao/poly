@@ -410,9 +410,15 @@ where poly_algorithm_observations.observed_revision <= excluded.observed_revisio
 )
 select exists(select 1 from target) as row_exists, exists(select 1 from upd) as updated`);
 		const first = Array.isArray(result)
-			? (result[0] as { row_exists?: boolean; updated?: number | boolean } | undefined)
+			? (result[0] as
+					| { row_exists?: boolean; updated?: number | boolean }
+					| undefined)
 			: undefined;
-		if (first?.row_exists === true || first?.updated === true || first?.updated === 1) {
+		if (
+			first?.row_exists === true ||
+			first?.updated === true ||
+			first?.updated === 1
+		) {
 			lastSlateDigest.set(key, slateDigest);
 			pendingSlates.delete(args.billingAccountId);
 		} else {
@@ -498,8 +504,7 @@ select exists(select 1 from target) as row_exists, exists(select 1 from upd) as 
 						market: conditionId,
 						...(Number.isFinite(createdMs)
 							? {
-									afterSec:
-										Math.floor(createdMs / 1000) - TRADE_READ_SLACK_SEC,
+									afterSec: Math.floor(createdMs / 1000) - TRADE_READ_SLACK_SEC,
 								}
 							: {}),
 					});
@@ -609,7 +614,12 @@ select exists(select 1 from target) as row_exists, exists(select 1 from upd) as 
 					}
 					const orderId = row.order_id;
 					try {
-						let cancelProven = hasCancelAck(row, billingAccountId, mode, orderId);
+						let cancelProven = hasCancelAck(
+							row,
+							billingAccountId,
+							mode,
+							orderId,
+						);
 						let cancelOutcome: CancelOrderOutcome | null = null;
 						if (!cancelProven) {
 							cancelOutcome = await executor
@@ -629,12 +639,10 @@ select exists(select 1 from target) as row_exists, exists(select 1 from upd) as 
 						}
 
 						let pendingFillAccounting = false;
-						const orderRead = await executor
-							.getOrder(orderId)
-							.catch((err) => {
-								pendingFillAccounting = isFillAccountingPendingError(err);
-								return null;
-							});
+						const orderRead = await executor.getOrder(orderId).catch((err) => {
+							pendingFillAccounting = isFillAccountingPendingError(err);
+							return null;
+						});
 
 						if (
 							orderRead &&
@@ -812,8 +820,7 @@ select exists(select 1 from target) as row_exists, exists(select 1 from upd) as 
 					if (stopped || !deps.current()) return false;
 					const latest = latestControls.get(control.billingAccountId);
 					return (
-						latest !== undefined &&
-						latest.desiredEnabled &&
+						latest?.desiredEnabled === true &&
 						latest.revision === control.revision
 					);
 				},
@@ -833,11 +840,7 @@ select exists(select 1 from target) as row_exists, exists(select 1 from upd) as 
 					return;
 				}
 				const latest = latestControls.get(control.billingAccountId);
-				if (
-					!latest ||
-					!latest.desiredEnabled ||
-					latest.revision !== control.revision
-				) {
+				if (!latest?.desiredEnabled || latest.revision !== control.revision) {
 					if (handle) await handle.stop();
 					return;
 				}

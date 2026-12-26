@@ -138,7 +138,9 @@ function roundUsdc(n: number): number {
 	return Math.round(n * 100) / 100;
 }
 
-function validBook(book: RewardsMakerBookTop | null): book is RewardsMakerBookTop {
+function validBook(
+	book: RewardsMakerBookTop | null,
+): book is RewardsMakerBookTop {
 	return (
 		book !== null &&
 		Number.isFinite(book.bestBid) &&
@@ -155,7 +157,9 @@ function cancelAllOpen(
 ): RewardsMakerCancellation[] {
 	return openOrders
 		.slice()
-		.sort((a, b) => (a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0))
+		.sort((a, b) =>
+			a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0,
+		)
 		.map((o) => ({ orderId: o.orderId, tokenId: o.tokenId, reason }));
 }
 
@@ -430,7 +434,9 @@ export function planRewardsMakerQuotes(args: {
 
 	const sortedOpen = input.openOrders
 		.slice()
-		.sort((a, b) => (a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0));
+		.sort((a, b) =>
+			a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0,
+		);
 
 	for (const open of sortedOpen) {
 		const desired = desiredMap.get(open.tokenId);

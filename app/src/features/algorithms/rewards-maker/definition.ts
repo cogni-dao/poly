@@ -168,6 +168,7 @@ export const rewardsMakerPlugin: AlgorithmPlugin = Object.freeze({
 	family: "rewards-maker",
 	control: REWARDS_MAKER_CONTROL,
 	definitions: Object.freeze({
-		"poly.rewards-maker": rewardsMakerDefinition as RegisteredAlgorithmDefinition,
+		"poly.rewards-maker":
+			rewardsMakerDefinition as RegisteredAlgorithmDefinition,
 	}),
 });

@@ -118,7 +118,9 @@ function buildBlockedDecision(args: {
 }): QuoteDecision {
 	const cancellations = args.ownOrders
 		.slice()
-		.sort((a, b) => (a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0))
+		.sort((a, b) =>
+			a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0,
+		)
 		.map((order) => ({
 			orderId: order.orderId,
 			tokenId: order.tokenId,

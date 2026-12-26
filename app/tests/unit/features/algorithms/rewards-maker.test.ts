@@ -575,7 +575,8 @@ describe("cross-family isolation — quote session and lane guard", () => {
 describe("rewards-maker control runtime recovery and slate persistence (PR #887 review)", () => {
 	function makeLedgerRow(overrides: Partial<LedgerRow> = {}): LedgerRow {
 		return {
-			target_id: "rewards-maker:0x0000000000000000000000000000000000000000000000000000000000000001",
+			target_id:
+				"rewards-maker:0x0000000000000000000000000000000000000000000000000000000000000001",
 			fill_id: "f-1",
 			observed_at: new Date(NOW),
 			client_order_id: "coid-1",
@@ -791,7 +792,8 @@ describe("rewards-maker control runtime recovery and slate persistence (PR #887 
 					return [];
 				}
 				if (text.includes("with target as")) {
-					if (!observationExists) return [{ row_exists: false, updated: false }];
+					if (!observationExists)
+						return [{ row_exists: false, updated: false }];
 					slateWrites += 1;
 					return [{ row_exists: true, updated: true }];
 				}

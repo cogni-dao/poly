@@ -275,7 +275,8 @@ export function startRewardsMakerLane(
 				? policy.market.version
 				: undefined;
 
-		const queryLimit = policy.market.kind === "condition" ? 50 : MAX_SLATE_ITEMS;
+		const queryLimit =
+			policy.market.kind === "condition" ? 50 : MAX_SLATE_ITEMS;
 		let snapshot: RewardsMakerCandidatesSnapshot | null = null;
 		try {
 			snapshot = await deps.getCandidates({
