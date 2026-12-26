@@ -37,11 +37,14 @@ import asyncio
 import gc
 import json
 import logging
+import math
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Mapping, Optional
+from urllib.parse import urlencode
 
 from recorder import release_glibc_memory
 
@@ -76,6 +79,98 @@ _SLIM_MARKET_KEYS = (
 # lease is 500m CPU / 768Mi (bug.5267) and rung 2 paper arms share the process,
 # so raise this constant only after a measured preview hour.
 DEFAULT_MAX_MARKETS = 60
+DEFAULT_REWARDS_MAX_MARKETS = 30
+DEFAULT_REWARDS_HOLD_SECONDS = 36 * 3600.0
+DEFAULT_REWARDS_REFRESH_SECONDS = 600.0
+DEFAULT_REWARDS_PARAMS_REFRESH_SECONDS = 1800.0
+DEFAULT_REWARDS_PARAMS_EMIT_SECONDS = 3600.0
+DEFAULT_REWARDS_HOLD_EXPIRED_COOLDOWN_SECONDS = 60.0
+
+MAX_WEATHER_EVENTS_BYTES = 8 * 1024 * 1024
+MAX_MARKETS_PAGE_BYTES = 4 * 1024 * 1024
+
+REWARDS_EVENTS_LIMIT = 30
+REWARDS_MARKETS_LIMIT = 100
+REWARDS_PARAMS_CHUNK_SIZE = 20
+REWARDS_PARAMS_QUERY_LIMIT = 50
+REWARDS_MIN_DAILY_RATE_USD = 5.0
+REWARDS_MAX_MIN_SIZE_SHARES = 100.0
+REWARDS_MIN_MID = 0.08
+REWARDS_MAX_MID = 0.92
+REWARDS_MAX_PER_EVENT = 2
+
+_SPORTS_PREFIXES = (
+    "nba-",
+    "nfl-",
+    "nhl-",
+    "mlb-",
+    "cbb-",
+    "cwbb-",
+    "cfb-",
+    "wnba-",
+    "mls-",
+    "epl-",
+    "ucl-",
+    "lal-",
+    "bun-",
+    "sea-",
+    "fl1-",
+    "atp-",
+    "wta-",
+    "itf-",
+    "ufc-",
+    "cs2-",
+    "lol-",
+    "dota",
+    "val-",
+)
+_SPORTS_TOKEN_RE = re.compile(
+    r"\b(?:nba|nfl|nhl|mlb|mls|wnba|ncaa|ncaab|ncaaf|cfp|epl|ucl|ufc|pga|lpga|atp|wta|fifa|nfc|afc|"
+    r"pro football|premier league|champions league|la liga|bundesliga|serie a|ligue 1|super bowl|"
+    r"world series|stanley cup|nba finals|rookie of the year|mvp|heisman|ballon dor|ballon d or|"
+    r"world cup|formula 1|f1|grand prix|wimbledon|us open|french open|australian open|masters tournament|"
+    r"regular season|playoffs|national championship|counter strike|dota 2|league of legends|valorant)\b"
+)
+_WEATHER_CATEGORY_RE = re.compile(
+    r"\b(?:highest temperature|temperature in|rainfall|rain|snowfall|snow|precipitation|weather|fahrenheit|celsius)\b"
+)
+_MACRO_POLITICS_CATEGORY_RE = re.compile(
+    r"\b(?:fed|fomc|interest rate|inflation|cpi|gdp|election|president|presidential|senate|congress|cuba|iran|russia|ukraine|tariff|tariffs|supreme court|ceasefire|strike)\b"
+)
+_CRYPTO_CATEGORY_RE = re.compile(r"\b(?:bitcoin|ethereum|btc|eth|solana|sol|xrp|dogecoin|satoshi|crypto)\b")
+_CULTURE_TECH_CATEGORY_RE = re.compile(
+    r"\b(?:ai|openai|anthropic|gemini|h200|h100|box office|avengers|oscar|oscars|grammy|tweet|tweets)\b"
+)
+
+_SLIM_REWARDS_MARKET_KEYS = (
+    "conditionId",
+    "slug",
+    "question",
+    "groupItemTitle",
+    "resolutionSource",
+    "outcomes",
+    "clobTokenIds",
+    "closed",
+    "active",
+    "acceptingOrders",
+    "enableOrderBook",
+    "endDate",
+    "bestBid",
+    "bestAsk",
+    "outcomePrices",
+    "sportsMarketType",
+    "orderPriceMinTickSize",
+    "orderMinSize",
+    "feesEnabled",
+    "feeSchedule",
+    "negRisk",
+    "rewardsMaxSpread",
+    "rewardsMinSize",
+    "clobRewards",
+    "volumeNum",
+    "volume",
+    "events",
+)
 
 # New slate markets wait while the shared feed's queue is this deep, so the
 # paper arms are served first. A steady feed at 2,800 events/s drains each
@@ -96,6 +191,14 @@ class SlateConfig:
     released_ttl_seconds: float = 8 * 3600.0
     instruments_wait_seconds: float = 120.0
     batch: int = 10
+    rewards_max_markets: int = DEFAULT_REWARDS_MAX_MARKETS
+    rewards_hold_seconds: float = DEFAULT_REWARDS_HOLD_SECONDS
+    rewards_refresh_seconds: float = DEFAULT_REWARDS_REFRESH_SECONDS
+    rewards_params_refresh_seconds: float = DEFAULT_REWARDS_PARAMS_REFRESH_SECONDS
+    rewards_params_emit_seconds: float = DEFAULT_REWARDS_PARAMS_EMIT_SECONDS
+    rewards_hold_expired_cooldown_seconds: float = DEFAULT_REWARDS_HOLD_EXPIRED_COOLDOWN_SECONDS
+    rewards_events_max_bytes: int = MAX_WEATHER_EVENTS_BYTES
+    rewards_markets_max_bytes: int = MAX_MARKETS_PAGE_BYTES
 
 
 def config_from_environ(environ: Mapping[str, str], *, env: str) -> tuple[Optional[SlateConfig], str]:
@@ -103,7 +206,8 @@ def config_from_environ(environ: Mapping[str, str], *, env: str) -> tuple[Option
 
     On whenever `DEPLOY_ENVIRONMENT` is `preview` (the caller also needs the
     recorder on). `PAPER_RECORD_SLATE=off` is an undeclared local kill switch;
-    no deploy setting is needed or declared."""
+    `PAPER_RECORD_REWARDS_SLATE_MAX` (`0` disables) is also undeclared; no
+    deploy setting is needed or declared."""
     if env != "preview":
         return None, f"slate_not_preview:{env}"
     if (environ.get("PAPER_RECORD_SLATE") or "").strip().lower() in ("off", "0", "false", "no"):
@@ -114,9 +218,25 @@ def config_from_environ(environ: Mapping[str, str], *, env: str) -> tuple[Option
         return None, "slate_max_invalid"
     if cap < 1:
         return None, "slate_max_invalid"
+    try:
+        rewards_cap = int(
+            (environ.get("PAPER_RECORD_REWARDS_SLATE_MAX") or "").strip() or DEFAULT_REWARDS_MAX_MARKETS
+        )
+    except ValueError:
+        return None, "rewards_slate_max_invalid"
+    if rewards_cap < 0:
+        return None, "rewards_slate_max_invalid"
     refresh = float((environ.get("PAPER_RECORD_SLATE_REFRESH_SECONDS") or "60").strip() or 60)
     base = (environ.get("POLYMARKET_GAMMA_URL") or "https://gamma-api.polymarket.com").strip().rstrip("/")
-    return SlateConfig(max_markets=cap, refresh_seconds=max(5.0, refresh), gamma_url=base), ""
+    return (
+        SlateConfig(
+            max_markets=cap,
+            refresh_seconds=max(5.0, refresh),
+            gamma_url=base,
+            rewards_max_markets=rewards_cap,
+        ),
+        "",
+    )
 
 
 # ─── the rule (pure) ────────────────────────────────────────────────────────
@@ -131,6 +251,12 @@ class Candidate:
     kind: str
     volume: float
     slug: str
+    hold_seconds: Optional[float] = None
+    slate_kind: str = "sports"
+    event_slug: str = ""
+    daily_rate_usd: Optional[float] = None
+    mid: Optional[float] = None
+    rewards_meta: Optional[dict[str, Any]] = None
 
 
 def parse_ts(value: Any) -> Optional[float]:
@@ -205,6 +331,263 @@ def candidates_from_events(events: list[Any], now_s: float, cfg: SlateConfig) ->
     return list(out.values())
 
 
+def _to_finite_num(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        out = float(value)
+        return out if math.isfinite(out) else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            out = float(stripped)
+        except ValueError:
+            return None
+        return out if math.isfinite(out) else None
+    return None
+
+
+def _normalize_text(raw: str) -> str:
+    return re.sub(r"[-_]+", " ", re.sub(r"['’]+", "", raw.lower()))
+
+
+def is_sports_market(
+    event_slug: str,
+    market_slug: Optional[str],
+    question: str,
+    sports_market_type: Any = None,
+) -> bool:
+    if sports_market_type:
+        return True
+    ev_low = event_slug.lower()
+    mk_low = (market_slug or "").lower()
+    if any(ev_low.startswith(p) or mk_low.startswith(p) for p in _SPORTS_PREFIXES):
+        return True
+    text = _normalize_text(f"{event_slug} {market_slug or ''} {question}")
+    return _SPORTS_TOKEN_RE.search(text) is not None
+
+
+def classify_rewards_category(event_slug: str, question: str) -> str:
+    text = _normalize_text(f"{event_slug} {question}")
+    if _WEATHER_CATEGORY_RE.search(text):
+        return "weather_daily"
+    if _MACRO_POLITICS_CATEGORY_RE.search(text):
+        return "macro_politics"
+    if _CRYPTO_CATEGORY_RE.search(text):
+        return "crypto"
+    if _CULTURE_TECH_CATEGORY_RE.search(text):
+        return "culture_tech"
+    return "other"
+
+
+def parse_clob_rewards_daily_rate(raw: Any) -> Optional[float]:
+    """Rule 5 parser: `[]` -> `0.0` (explicitly unrewarded); list with >=1 finite
+    rate -> sum; non-empty list with zero valid rates or absent/non-list -> `None`."""
+    if not isinstance(raw, list):
+        return None
+    if len(raw) == 0:
+        return 0.0
+    total = 0.0
+    seen_valid = False
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        val = _to_finite_num(entry.get("rewardsDailyRate"))
+        if val is not None:
+            total += val
+            seen_valid = True
+    return total if seen_valid else None
+
+
+def _parse_mid(market: Mapping[str, Any]) -> Optional[float]:
+    bb = _to_finite_num(market.get("bestBid"))
+    ba = _to_finite_num(market.get("bestAsk"))
+    if bb is not None and ba is not None and 0.0 < bb < ba < 1.0:
+        return (bb + ba) / 2.0
+    prices = _json_list(market.get("outcomePrices"))
+    if prices and len(prices) >= 1:
+        p0 = _to_finite_num(prices[0])
+        if p0 is not None and 0.0 < p0 < 1.0:
+            return p0
+    return None
+
+
+def _extract_event_slug(market: Mapping[str, Any], fallback_event_slug: str = "") -> str:
+    if fallback_event_slug:
+        return fallback_event_slug
+    events = market.get("events")
+    if isinstance(events, list):
+        for ev in events:
+            if isinstance(ev, dict) and isinstance(ev.get("slug"), str) and ev["slug"].strip():
+                return ev["slug"].strip()
+    slug = market.get("slug")
+    return slug.strip() if isinstance(slug, str) else ""
+
+
+def extract_rewards_meta(market: Mapping[str, Any], event_slug: str = "") -> dict[str, Any]:
+    resolved_event = _extract_event_slug(market, event_slug)
+    market_slug = market.get("slug") if isinstance(market.get("slug"), str) else None
+    question = market.get("question") if isinstance(market.get("question"), str) else ""
+    fee_schedule = market.get("feeSchedule")
+    taker_fee_rate = _to_finite_num(fee_schedule.get("rate")) if isinstance(fee_schedule, dict) else None
+    max_spread = _to_finite_num(market.get("rewardsMaxSpread"))
+    min_size = _to_finite_num(market.get("rewardsMinSize"))
+    tick_size = _to_finite_num(market.get("orderPriceMinTickSize"))
+    order_min_size = _to_finite_num(market.get("orderMinSize"))
+    closed = market.get("closed") if isinstance(market.get("closed"), bool) else None
+    accepting_orders = market.get("acceptingOrders") if isinstance(market.get("acceptingOrders"), bool) else None
+    fees_enabled = market.get("feesEnabled") if isinstance(market.get("feesEnabled"), bool) else None
+    neg_risk = market.get("negRisk") if isinstance(market.get("negRisk"), bool) else None
+    return {
+        "daily_rate_usd": parse_clob_rewards_daily_rate(market.get("clobRewards")),
+        "max_spread_cents": max_spread if max_spread is not None and max_spread > 0 else None,
+        "min_size_shares": min_size if min_size is not None and min_size > 0 else None,
+        "closed": closed,
+        "accepting_orders": accepting_orders,
+        "end_date": market.get("endDate") if isinstance(market.get("endDate"), str) else None,
+        "category": classify_rewards_category(resolved_event, question),
+        "event_slug": resolved_event or None,
+        "market_slug": market_slug,
+        "question": question or None,
+        "group_item_title": market.get("groupItemTitle") if isinstance(market.get("groupItemTitle"), str) else None,
+        "resolution_source": market.get("resolutionSource") if isinstance(market.get("resolutionSource"), str) else None,
+        "tick_size": tick_size if tick_size is not None and tick_size > 0 else None,
+        "order_min_size": order_min_size if order_min_size is not None and order_min_size > 0 else None,
+        "fees_enabled": fees_enabled,
+        "taker_fee_rate": taker_fee_rate if taker_fee_rate is not None and taker_fee_rate >= 0 else None,
+        "neg_risk": neg_risk,
+    }
+
+
+def _valid_binary_rewards_market(market: Mapping[str, Any], event_slug: str = "") -> Optional[Candidate]:
+    if (
+        market.get("closed") is True
+        or market.get("active") is False
+        or market.get("acceptingOrders") is False
+        or market.get("enableOrderBook") is False
+    ):
+        return None
+    cid = market.get("conditionId")
+    tokens = _json_list(market.get("clobTokenIds"))
+    outcomes = _json_list(market.get("outcomes"))
+    if (
+        not isinstance(cid, str)
+        or not _CONDITION.match(cid)
+        or not tokens
+        or len(tokens) != 2
+        or not all(isinstance(t, str) and _TOKEN.match(t) for t in tokens)
+        or tokens[0] == tokens[1]
+        or not outcomes
+        or len(outcomes) != 2
+        or not all(isinstance(o, str) for o in outcomes)
+    ):
+        return None
+    ev_slug = _extract_event_slug(market, event_slug)
+    mkt_slug = market.get("slug") if isinstance(market.get("slug"), str) else ""
+    question = market.get("question") if isinstance(market.get("question"), str) else ""
+    if is_sports_market(ev_slug, mkt_slug, question, market.get("sportsMarketType")):
+        return None
+    meta = extract_rewards_meta(market, ev_slug)
+    daily_rate = meta["daily_rate_usd"]
+    max_spread = meta["max_spread_cents"]
+    min_size = meta["min_size_shares"]
+    if (
+        daily_rate is None
+        or daily_rate < REWARDS_MIN_DAILY_RATE_USD
+        or max_spread is None
+        or max_spread <= 0
+        or min_size is None
+        or not (0 < min_size <= REWARDS_MAX_MIN_SIZE_SHARES)
+    ):
+        return None
+    mid = _parse_mid(market)
+    if mid is None or not (REWARDS_MIN_MID <= mid <= REWARDS_MAX_MID):
+        return None
+    vol = _to_finite_num(market.get("volumeNum"))
+    if vol is None:
+        vol = _to_finite_num(market.get("volume")) or 0.0
+    start_s = parse_ts(market.get("endDate")) or 0.0
+    return Candidate(
+        condition_id=cid.lower(),
+        token_ids=(tokens[0], tokens[1]),
+        outcomes=(outcomes[0], outcomes[1]),
+        start_s=start_s,
+        kind="rewards",
+        volume=vol,
+        slug=mkt_slug or ev_slug,
+        hold_seconds=DEFAULT_REWARDS_HOLD_SECONDS,
+        slate_kind="rewards",
+        event_slug=ev_slug or mkt_slug or cid.lower(),
+        daily_rate_usd=daily_rate,
+        mid=mid,
+        rewards_meta=meta,
+    )
+
+
+def rewards_candidates_from_payload(weather_events: list[Any], top_markets: list[Any]) -> list[Candidate]:
+    """Union weather `/events` and top `/markets`, filtered by Rule 5 and non-sports rules."""
+    out: dict[str, Candidate] = {}
+    for event in weather_events:
+        if not isinstance(event, dict):
+            continue
+        ev_slug = event.get("slug").strip() if isinstance(event.get("slug"), str) else ""
+        for market in event.get("markets") or []:
+            if not isinstance(market, dict):
+                continue
+            cand = _valid_binary_rewards_market(market, ev_slug)
+            if cand is not None:
+                out[cand.condition_id] = cand
+    for market in top_markets:
+        if not isinstance(market, dict):
+            continue
+        cand = _valid_binary_rewards_market(market, "")
+        if cand is not None and cand.condition_id not in out:
+            out[cand.condition_id] = cand
+    return list(out.values())
+
+
+def choose_rewards(
+    candidates: list[Candidate],
+    held_rewards: set[str],
+    released: Mapping[str, float],
+    cap: int,
+    *,
+    held_event_counts: Optional[Mapping[str, int]] = None,
+    max_per_event: int = REWARDS_MAX_PER_EVENT,
+) -> tuple[list[Candidate], int]:
+    """Select new rewards markets respecting total `cap` and `max_per_event`
+    (subtracting already-held brackets per `event_slug`). Within each event,
+    prefer brackets closest to `0.50`, then `daily_rate_usd DESC`, `condition_id ASC`.
+    Across events, rank by `daily_rate_usd DESC`, `condition_id ASC`."""
+    if cap <= 0:
+        return [], 0
+    counts = Counter(held_event_counts or {})
+    by_event: dict[str, list[Candidate]] = {}
+    for c in candidates:
+        if c.condition_id in held_rewards or c.condition_id in released:
+            continue
+        by_event.setdefault(c.event_slug or c.slug, []).append(c)
+    eligible: list[Candidate] = []
+    for ev_slug, group in by_event.items():
+        left = max(0, max_per_event - counts.get(ev_slug, 0))
+        if left == 0:
+            continue
+        group_sorted = sorted(
+            group,
+            key=lambda c: (
+                abs((c.mid if c.mid is not None else 0.5) - 0.5),
+                -(c.daily_rate_usd or 0.0),
+                c.condition_id,
+            ),
+        )
+        eligible.extend(group_sorted[:left])
+    ranked = sorted(eligible, key=lambda c: (-(c.daily_rate_usd or 0.0), c.condition_id))
+    room = max(0, cap - len(held_rewards))
+    return ranked[:room], max(0, len(ranked) - room)
+
+
 def choose(
     candidates: list[Candidate], held: set[str], released: Mapping[str, float], cap: int
 ) -> tuple[list[Candidate], int]:
@@ -222,6 +605,23 @@ def choose(
 # ─── discovery (async I/O off the hot path) ─────────────────────────────────
 
 Fetch = Callable[[float], Awaitable[tuple[list[Any], dict[str, Any]]]]
+RewardsFetch = Callable[[float], Awaitable[tuple[list[Any], list[Any], dict[str, Any]]]]
+RewardsParamsFetch = Callable[[list[str]], Awaitable[dict[str, dict[str, Any]]]]
+
+
+async def _read_bounded_bytes(client: Any, url: str, max_bytes: int) -> bytes:
+    """Stream HTTP GET and abort BEFORE exceeding `max_bytes` so compressed or
+    oversized Gamma responses cannot spike RSS before `json.loads`."""
+    async with client.stream("GET", url) as response:
+        response.raise_for_status()
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in response.aiter_bytes():
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"gamma_response_exceeds_{max_bytes}")
+            chunks.append(chunk)
+        return b"".join(chunks)
 
 
 def _slim_markets_page(raw: bytes, now_s: float, cfg: SlateConfig) -> tuple[list[dict[str, Any]], int]:
@@ -241,6 +641,75 @@ def _slim_markets_page(raw: bytes, now_s: float, cfg: SlateConfig) -> tuple[list
             continue
         slim.append({k: market[k] for k in _SLIM_MARKET_KEYS if k in market})
     return slim, len(body)
+
+
+def _slim_rewards_market(market: Mapping[str, Any]) -> dict[str, Any]:
+    slim: dict[str, Any] = {k: market[k] for k in _SLIM_REWARDS_MARKET_KEYS if k in market}
+    if isinstance(slim.get("events"), list):
+        slim["events"] = [
+            {"slug": ev["slug"]} for ev in slim["events"] if isinstance(ev, dict) and isinstance(ev.get("slug"), str)
+        ][:1]
+    return slim
+
+
+def _slim_rewards_events_page(raw: bytes) -> list[dict[str, Any]]:
+    body = json.loads(raw)
+    if not isinstance(body, list):
+        raise ValueError("gamma_weather_events_not_list")
+    slim_events: list[dict[str, Any]] = []
+    for ev in body:
+        if not isinstance(ev, dict):
+            continue
+        markets = [
+            _slim_rewards_market(m)
+            for m in (ev.get("markets") or [])
+            if isinstance(m, dict)
+            and m.get("closed") is not True
+            and m.get("active") is not False
+            and m.get("acceptingOrders") is not False
+            and m.get("enableOrderBook") is not False
+            and not m.get("sportsMarketType")
+            and m.get("clobRewards")
+        ]
+        if markets:
+            slug = ev.get("slug") if isinstance(ev.get("slug"), str) else ""
+            slim_events.append({"slug": slug, "markets": markets})
+    return slim_events
+
+
+def _slim_rewards_markets_page(raw: bytes) -> list[dict[str, Any]]:
+    body = json.loads(raw)
+    if not isinstance(body, list):
+        raise ValueError("gamma_rewards_markets_not_list")
+    return [
+        _slim_rewards_market(m)
+        for m in body
+        if isinstance(m, dict)
+        and m.get("closed") is not True
+        and m.get("active") is not False
+        and m.get("acceptingOrders") is not False
+        and m.get("enableOrderBook") is not False
+        and not m.get("sportsMarketType")
+        and m.get("clobRewards")
+    ]
+
+
+def _decode_rewards_params_chunk(raw: bytes, wanted: set[str]) -> dict[str, dict[str, Any]]:
+    body = json.loads(raw)
+    if not isinstance(body, list):
+        raise ValueError("gamma_params_not_list")
+    out: dict[str, dict[str, Any]] = {}
+    for market in body:
+        if not isinstance(market, dict):
+            continue
+        cid = market.get("conditionId")
+        if not isinstance(cid, str):
+            continue
+        key = cid.lower()
+        if key not in wanted:
+            continue
+        out[key] = extract_rewards_meta(market, "")
+    return out
 
 
 def gamma_fetcher(cfg: SlateConfig) -> Fetch:
@@ -270,11 +739,8 @@ def gamma_fetcher(cfg: SlateConfig) -> Fetch:
             for page in range(cfg.max_pages):
                 url = f"{cfg.gamma_url}/markets?{query}&limit={MARKETS_PAGE_SIZE}&offset={page * MARKETS_PAGE_SIZE}"
                 try:
-                    response = await client.get(url)
-                    response.raise_for_status()
-                    raw = response.content
+                    raw = await _read_bounded_bytes(client, url, cfg.rewards_markets_max_bytes)
                     raw_len = len(raw)
-                    del response
                     kept, page_len = await asyncio.to_thread(_slim_markets_page, raw, now_s, cfg)
                     del raw
                 except Exception:  # noqa: BLE001 - a bad page is skipped, counted, retried next minute
@@ -295,9 +761,96 @@ def gamma_fetcher(cfg: SlateConfig) -> Fetch:
     return fetch
 
 
+def gamma_rewards_fetcher(cfg: SlateConfig) -> RewardsFetch:
+    """Two serialized, stream-capped Gamma calls (`weather /events` limit=30, 8 MiB;
+    active `/markets` limit=100, 4 MiB). CLOB `/sampling-markets` is intentionally
+    excluded from the 768 MiB sidecar."""
+
+    async def fetch(_now_s: float) -> tuple[list[Any], list[Any], dict[str, Any]]:
+        import httpx
+
+        weather_events: list[dict[str, Any]] = []
+        top_markets: list[dict[str, Any]] = []
+        meta = {"pages": 0, "errors": 0, "bytes": 0}
+        async with httpx.AsyncClient(timeout=15.0, headers={"Accept": "application/json"}) as client:
+            weather_url = (
+                f"{cfg.gamma_url}/events?active=true&closed=false&limit={REWARDS_EVENTS_LIMIT}"
+                "&order=volume24hr&ascending=false&tag_slug=weather"
+            )
+            try:
+                raw = await _read_bounded_bytes(client, weather_url, cfg.rewards_events_max_bytes)
+                meta["bytes"] += len(raw)
+                weather_events = await asyncio.to_thread(_slim_rewards_events_page, raw)
+                del raw
+                meta["pages"] += 1
+                gc.collect()
+                release_glibc_memory()
+            except Exception:  # noqa: BLE001
+                meta["errors"] += 1
+
+            markets_url = (
+                f"{cfg.gamma_url}/markets?active=true&closed=false&limit={REWARDS_MARKETS_LIMIT}"
+                "&order=volume24hr&ascending=false"
+            )
+            try:
+                raw = await _read_bounded_bytes(client, markets_url, cfg.rewards_markets_max_bytes)
+                meta["bytes"] += len(raw)
+                top_markets = await asyncio.to_thread(_slim_rewards_markets_page, raw)
+                del raw
+                meta["pages"] += 1
+                gc.collect()
+                release_glibc_memory()
+            except Exception:  # noqa: BLE001
+                meta["errors"] += 1
+
+        if meta["pages"] == 0:
+            raise RuntimeError("gamma_rewards_unreachable")
+        return weather_events, top_markets, meta
+
+    return fetch
+
+
+def gamma_rewards_params_fetcher(cfg: SlateConfig) -> RewardsParamsFetch:
+    """Periodic held-market parameter refresh using repeated `condition_ids=`
+    params (`limit=50` for duplicate-row headroom; closure owned solely by
+    `clob_closed_probe`). Skips failed chunks rather than fabricating zeros."""
+
+    async def fetch(condition_ids: list[str]) -> dict[str, dict[str, Any]]:
+        import httpx
+
+        if not condition_ids or cfg.rewards_max_markets <= 0:
+            return {}
+        max_chunks = max(1, math.ceil(cfg.rewards_max_markets / REWARDS_PARAMS_CHUNK_SIZE))
+        sorted_ids = sorted({c.lower() for c in condition_ids if isinstance(c, str) and _CONDITION.match(c)})
+        chunks = [
+            sorted_ids[i : i + REWARDS_PARAMS_CHUNK_SIZE]
+            for i in range(0, len(sorted_ids), REWARDS_PARAMS_CHUNK_SIZE)
+        ][:max_chunks]
+        out: dict[str, dict[str, Any]] = {}
+        async with httpx.AsyncClient(timeout=15.0, headers={"Accept": "application/json"}) as client:
+            for chunk in chunks:
+                qs = urlencode(
+                    [("condition_ids", cid) for cid in chunk] + [("limit", str(REWARDS_PARAMS_QUERY_LIMIT))]
+                )
+                url = f"{cfg.gamma_url}/markets?{qs}"
+                try:
+                    raw = await _read_bounded_bytes(client, url, cfg.rewards_markets_max_bytes)
+                    decoded = await asyncio.to_thread(_decode_rewards_params_chunk, raw, set(chunk))
+                    del raw
+                    out.update(decoded)
+                    gc.collect()
+                    release_glibc_memory()
+                except Exception:  # noqa: BLE001 - Rule 5: skip failed chunk, never emit zeros
+                    log.warning("rewards params refresh chunk failed", extra={"event": EVENT_SLATE_FAILED})
+        return out
+
+    return fetch
+
+
 class Slate:
-    """Owns the slate holds. Holds live in the recorder; the slate decides
-    which markets to add and keeps the books for churn and re-adds."""
+    """Owns the sports and rewards/weather slate holds. Holds live in the
+    recorder; the slate decides which markets to add and emits `rewards_params`
+    markers for held rewards pools."""
 
     def __init__(
         self,
@@ -305,20 +858,39 @@ class Slate:
         config: SlateConfig,
         *,
         fetch: Optional[Fetch] = None,
+        rewards_fetch: Optional[RewardsFetch] = None,
+        rewards_params_fetch: Optional[RewardsParamsFetch] = None,
         wall: Callable[[], float] = time.time,
     ) -> None:
         self.venue = venue
         self.config = config
         self._fetch = fetch or gamma_fetcher(config)
+        self._rewards_fetch = rewards_fetch or gamma_rewards_fetcher(config)
+        self._rewards_params_fetch = rewards_params_fetch or gamma_rewards_params_fetcher(config)
+        self._fetch_lock = asyncio.Lock()
         self._wall = wall
-        self.markets: dict[str, Any] = {}  # condition id -> Market, slate-added and still held
-        self.released: dict[str, float] = {}  # condition id -> release time
+        self.sports_markets: dict[str, Any] = {}  # condition id -> Market (sports pool)
+        self.rewards_markets: dict[str, Any] = {}  # condition id -> Market (rewards/weather pool)
+        self._rewards_event_slugs: dict[str, str] = {}
+        self._rewards_last_meta: dict[str, tuple[dict[str, Any], float]] = {}
+        self.released: dict[str, float] = {}  # condition id -> release expiry wall timestamp
         self._pending: dict[str, float] = {}  # condition id -> added at, awaiting instruments
         self._released_since = 0
         self._tasks: list[asyncio.Task] = []
         self.last: dict[str, Any] = {}
+        self.last_rewards: dict[str, Any] = {}
+        self._rewards_backoff_s = 0.0
+        self._next_rewards_params_at = 0.0
         self.refreshes = 0
         self.failures = 0
+
+    @property
+    def markets(self) -> dict[str, Any]:
+        """Read-only union of sports and rewards holds for compatibility."""
+        return {**self.sports_markets, **self.rewards_markets}
+
+    def _prune_released(self, now: float) -> None:
+        self.released = {c: exp for c, exp in self.released.items() if exp > now}
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -328,12 +900,16 @@ class Slate:
             loop.create_task(self._refresh_loop(), name="slate-refresh"),
             loop.create_task(self._instruments_loop(), name="slate-instruments"),
         ]
+        if self.config.rewards_max_markets > 0:
+            self._tasks.append(loop.create_task(self._rewards_loop(), name="slate-rewards-refresh"))
         log.info(
             "market slate started",
             extra={
                 "event": EVENT_SLATE_STARTED,
                 "max_markets": self.config.max_markets,
+                "rewards_max_markets": self.config.rewards_max_markets,
                 "refresh_seconds": self.config.refresh_seconds,
+                "rewards_refresh_seconds": self.config.rewards_refresh_seconds,
             },
         )
 
@@ -357,6 +933,37 @@ class Slate:
                 )
             await asyncio.sleep(self.config.refresh_seconds)
 
+    async def _rewards_loop(self) -> None:
+        while True:
+            sleep_s = self.config.rewards_refresh_seconds
+            try:
+                await self.refresh_rewards()
+                now = self._wall()
+                if now >= self._next_rewards_params_at:
+                    self._next_rewards_params_at = now + self.config.rewards_params_refresh_seconds
+                    await self.refresh_rewards_params()
+                self._rewards_backoff_s = 0.0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - discovery must never stop
+                self.failures += 1
+                self._rewards_backoff_s = (
+                    min(3600.0, self._rewards_backoff_s * 2.0)
+                    if self._rewards_backoff_s > 0
+                    else self.config.rewards_refresh_seconds
+                )
+                sleep_s = self._rewards_backoff_s
+                log.warning(
+                    "rewards slate refresh failed",
+                    extra={
+                        "event": EVENT_SLATE_FAILED,
+                        "slate_kind": "rewards",
+                        "backoff_seconds": sleep_s,
+                        "error": f"{type(exc).__name__}: {exc}"[:200],
+                    },
+                )
+            await asyncio.sleep(sleep_s)
+
     async def _instruments_loop(self) -> None:
         while True:
             await asyncio.sleep(2.0)
@@ -367,12 +974,24 @@ class Slate:
 
     # ── one refresh ─────────────────────────────────────────────────────────
 
+    def _summary_counts(self) -> dict[str, int]:
+        sports_held = len([c for c in self.sports_markets if self.venue.recorder.holds(c)])
+        rewards_held = len([c for c in self.rewards_markets if self.venue.recorder.holds(c)])
+        return {
+            "sports_held": sports_held,
+            "rewards_held": rewards_held,
+            "rewards_candidates": int(self.last_rewards.get("candidates", 0)),
+            "rewards_added": int(self.last_rewards.get("added", 0)),
+            "rewards_capped_out": int(self.last_rewards.get("capped_out", 0)),
+            "rewards_skipped_full": int(bool(self.last_rewards.get("skipped_full", False))),
+        }
+
     async def refresh(self) -> dict[str, Any]:
         cfg = self.config
         t0 = time.monotonic()
         now = self._wall()
-        self.released = {c: t for c, t in self.released.items() if now - t < cfg.released_ttl_seconds}
-        held = {c for c in self.markets if self.venue.recorder.holds(c)}
+        self._prune_released(now)
+        held = {c for c in self.sports_markets if self.venue.recorder.holds(c)}
         skipped_full = len(held) >= cfg.max_markets
         if skipped_full:
             events: list[Any] = []
@@ -382,7 +1001,8 @@ class Slate:
             to_add: list[Candidate] = []
             capped = 0
         else:
-            events, meta = await self._fetch(now)
+            async with self._fetch_lock:
+                events, meta = await self._fetch(now)
             fetch_ms = (time.monotonic() - t0) * 1000
             candidates = await asyncio.to_thread(candidates_from_events, events, now, cfg)
             del events
@@ -407,9 +1027,10 @@ class Slate:
                 await asyncio.sleep(0)
         released, self._released_since = self._released_since, 0
         self.refreshes += 1
+        union_held = len({c for c in self.markets if self.venue.recorder.holds(c)})
         self.last = {
             "candidates": len(candidates),
-            "held": len([c for c in self.markets if self.venue.recorder.holds(c)]),
+            "held": union_held,
             "tokens": 2 * len(self.markets),
             "added": added,
             "released": released,
@@ -418,18 +1039,130 @@ class Slate:
             "backoff_skipped": skipped,
             "skipped_full": skipped_full,
             "max_markets": cfg.max_markets,
+            "rewards_max_markets": cfg.rewards_max_markets,
             "fetch_ms": round(fetch_ms),
             "pages": meta.get("pages", 0),
             "page_errors": meta.get("errors", 0),
             "at": round(now),
+            **self._summary_counts(),
         }
         log.info("market slate refreshed", extra={"event": EVENT_SLATE_REFRESHED, **self.last})
         return self.last
 
+    async def refresh_rewards(self) -> dict[str, Any]:
+        cfg = self.config
+        t0 = time.monotonic()
+        now = self._wall()
+        self._prune_released(now)
+        held = {c for c in self.rewards_markets if self.venue.recorder.holds(c)}
+        skipped_full = cfg.rewards_max_markets <= 0 or len(held) >= cfg.rewards_max_markets
+        if skipped_full:
+            meta: dict[str, Any] = {"pages": 0, "errors": 0, "bytes": 0}
+            fetch_ms = 0.0
+            candidates: list[Candidate] = []
+            to_add: list[Candidate] = []
+            capped = 0
+        else:
+            async with self._fetch_lock:
+                weather_events, top_markets, meta = await self._rewards_fetch(now)
+            fetch_ms = (time.monotonic() - t0) * 1000
+            candidates = await asyncio.to_thread(rewards_candidates_from_payload, weather_events, top_markets)
+            del weather_events, top_markets
+            held_event_counts = Counter(
+                self._rewards_event_slugs[c] for c in held if c in self._rewards_event_slugs
+            )
+            to_add, capped = choose_rewards(
+                candidates,
+                held,
+                self.released,
+                cfg.rewards_max_markets,
+                held_event_counts=held_event_counts,
+            )
+            if meta.get("pages", 0) > 0:
+                gc.collect()
+                release_glibc_memory()
+        added = refused = skipped = 0
+        pending = self.venue.feed.pending()
+        if to_add and pending > BACKOFF_PENDING:
+            skipped, to_add = len(to_add), []
+            log.warning(
+                "rewards slate backed off, feed queue deep",
+                extra={
+                    "event": EVENT_SLATE_BACKOFF,
+                    "slate_kind": "rewards",
+                    "pending": pending,
+                    "skipped": skipped,
+                    "threshold": BACKOFF_PENDING,
+                },
+            )
+        for i, cand in enumerate(to_add):
+            if self.add_rewards(cand):
+                added += 1
+            else:
+                refused += 1
+            if (i + 1) % cfg.batch == 0:
+                await asyncio.sleep(0)
+        now_after = self._wall()
+        self.last_rewards = {
+            "candidates": len(candidates),
+            "held": len([c for c in self.rewards_markets if self.venue.recorder.holds(c)]),
+            "added": added,
+            "capped_out": capped,
+            "refused": refused,
+            "backoff_skipped": skipped,
+            "skipped_full": skipped_full,
+            "max_markets": cfg.rewards_max_markets,
+            "fetch_ms": round(fetch_ms),
+            "pages": meta.get("pages", 0),
+            "page_errors": meta.get("errors", 0),
+            "at": round(now_after),
+        }
+        log.info(
+            "market slate refreshed",
+            extra={
+                "event": EVENT_SLATE_REFRESHED,
+                "slate_kind": "rewards",
+                "candidates": len(candidates),
+                "held": len({c for c in self.markets if self.venue.recorder.holds(c)}),
+                "added": added,
+                "released": 0,
+                "capped_out": capped,
+                "max_markets": cfg.max_markets,
+                "rewards_max_markets": cfg.rewards_max_markets,
+                **self._summary_counts(),
+                "rewards_fetch_ms": round(fetch_ms),
+                "rewards_page_errors": meta.get("errors", 0),
+            },
+        )
+        return self.last_rewards
+
+    async def refresh_rewards_params(self) -> int:
+        now = self._wall()
+        self._prune_released(now)
+        held_ids = sorted(c for c in self.rewards_markets if self.venue.recorder.holds(c))
+        if not held_ids:
+            return 0
+        async with self._fetch_lock:
+            fresh = await self._rewards_params_fetch(held_ids)
+        if not fresh:
+            return 0
+        emitted = 0
+        now_after = self._wall()
+        for cid, meta in fresh.items():
+            # Recheck hold membership after awaiting network I/O.
+            if cid not in self.rewards_markets or not self.venue.recorder.holds(cid):
+                continue
+            prev = self._rewards_last_meta.get(cid)
+            if prev is None or prev[0] != meta or (now_after - prev[1]) >= self.config.rewards_params_emit_seconds:
+                self.venue.recorder.marker("rewards_params", condition_id=cid, **meta)
+                self._rewards_last_meta[cid] = (meta, now_after)
+                emitted += 1
+        return emitted
+
     # ── add and release (loop thread) ───────────────────────────────────────
 
     def add(self, cand: Candidate) -> bool:
-        """Hold the market for recording and put both tokens on the shared
+        """Hold a sports market for recording and put both tokens on the shared
         stream. False when recording refuses it (off, daily cap) or the feed
         is not running."""
         from paper_engine import Market  # local: slate.py imports without NautilusTrader in pure tests
@@ -437,18 +1170,55 @@ class Slate:
 
         iids = tuple(get_polymarket_instrument_id(cand.condition_id, t) for t in cand.token_ids)
         market = Market(cand.condition_id, cand.token_ids, cand.outcomes, iids)  # type: ignore[arg-type]
-        if not self.venue.slate_hold(market):
+        if not self.venue.slate_hold(market, hold_seconds=cand.hold_seconds):
             return False
-        self.markets[cand.condition_id] = market
+        self.sports_markets[cand.condition_id] = market
         self._pending[cand.condition_id] = time.monotonic()
         return True
 
-    def on_release(self, condition_id: str) -> Optional[Any]:
+    def add_rewards(self, cand: Candidate) -> bool:
+        """Hold a rewards/weather market at 36 h TTL (or upgrade an existing
+        account hold monotonically) and emit its initial `rewards_params` marker."""
+        from paper_engine import Market
+        from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_instrument_id
+
+        cid = cand.condition_id
+        hold_s = cand.hold_seconds if cand.hold_seconds is not None else self.config.rewards_hold_seconds
+        if self.venue.recorder.holds(cid):
+            if not self.venue.recorder.upgrade_hold(cid, hold_seconds=hold_s):
+                return False
+            market = self.sports_markets.get(cid) or self.venue.markets.get(cid)
+            if market is None:
+                iids = tuple(get_polymarket_instrument_id(cid, t) for t in cand.token_ids)
+                market = Market(cid, cand.token_ids, cand.outcomes, iids)  # type: ignore[arg-type]
+        else:
+            iids = tuple(get_polymarket_instrument_id(cid, t) for t in cand.token_ids)
+            market = Market(cid, cand.token_ids, cand.outcomes, iids)  # type: ignore[arg-type]
+            if not self.venue.slate_hold(market, hold_seconds=hold_s):
+                return False
+        self.rewards_markets[cid] = market
+        self._rewards_event_slugs[cid] = cand.event_slug or cand.slug
+        self._pending[cid] = time.monotonic()
+        if cand.rewards_meta is not None:
+            now = self._wall()
+            self.venue.recorder.marker("rewards_params", condition_id=cid, **cand.rewards_meta)
+            self._rewards_last_meta[cid] = (cand.rewards_meta, now)
+        return True
+
+    def on_release(self, condition_id: str, reason: str = "") -> Optional[Any]:
         """Called by `Venue.recorder_released`. Returns the slate's Market."""
         self._pending.pop(condition_id, None)
-        market = self.markets.pop(condition_id, None)
+        sports_market = self.sports_markets.pop(condition_id, None)
+        rewards_market = self.rewards_markets.pop(condition_id, None)
+        self._rewards_event_slugs.pop(condition_id, None)
+        self._rewards_last_meta.pop(condition_id, None)
+        market = rewards_market or sports_market
         if market is not None:
-            self.released[condition_id] = self._wall()
+            if rewards_market is not None and reason == "hold_expired":
+                cooldown = self.config.rewards_hold_expired_cooldown_seconds
+            else:
+                cooldown = self.config.released_ttl_seconds
+            self.released[condition_id] = self._wall() + cooldown
             self._released_since += 1
         return market
 
@@ -458,7 +1228,7 @@ class Slate:
         feed = self.venue.feed
         now = time.monotonic()
         for cid, since in list(self._pending.items()):
-            market = self.markets.get(cid)
+            market = self.sports_markets.get(cid) or self.rewards_markets.get(cid)
             if market is None:
                 self._pending.pop(cid, None)
                 continue
@@ -472,9 +1242,12 @@ class Slate:
             "enabled": True,
             "markets": len(self.markets),
             "tokens": 2 * len(self.markets),
+            "sports_held": len(self.sports_markets),
+            "rewards_held": len(self.rewards_markets),
             "pending_instruments": len(self._pending),
             "refreshes": self.refreshes,
             "failures": self.failures,
             "recently_released": len(self.released),
             "last": dict(self.last),
+            "last_rewards": dict(self.last_rewards),
         }

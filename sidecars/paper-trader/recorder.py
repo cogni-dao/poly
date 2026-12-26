@@ -49,6 +49,7 @@ import functools
 import gc
 import json
 import logging
+import math
 import resource
 import sys
 import threading
@@ -93,7 +94,24 @@ MARKER_KINDS = (
     "boot_start",
     "boot_end",
     "record_release",
+    "rewards_params",
 )
+
+
+def _row_nbytes(table: str, row: Mapping[str, Any]) -> int:
+    """Actual charged buffer bytes for a control row. Dynamic for `feed_markers`
+    so large `rewards_params` JSON payloads never underreport `buffer_bytes`."""
+    if table == TABLE_MARKERS:
+        detail = row.get("detail")
+        if isinstance(detail, str) and detail:
+            return max(BYTES_MARKER, len(detail.encode("utf-8")) + 128)
+    return _ROW_BYTES[table]
+
+
+def _valid_hold_seconds(val: Optional[float]) -> Optional[float]:
+    if val is None or isinstance(val, bool) or not math.isfinite(val) or val <= 0:
+        return None
+    return float(val)
 
 
 _LIBC: Optional[Any] = None
@@ -419,6 +437,7 @@ class _Hold:
     last_poll: float
     instruments_recorded: bool = False
     resumed: bool = False  # held again while the feed kept delivering: needs a snapshot
+    hold_seconds: Optional[float] = None
 
 
 ClosedProbe = Callable[[str], Awaitable[bool]]
@@ -462,7 +481,7 @@ class Recorder:
         self._closed_probe = closed_probe
         self._wall = wall
         self._clock: Callable[[], int] = time.time_ns
-        self._on_release: Optional[Callable[[str], None]] = None
+        self._on_release: Optional[Callable[[str, str], None]] = None
         self._seq = 0
         self._open = _Batch()
         self._pending: deque[_Batch] = deque()
@@ -567,7 +586,7 @@ class Recorder:
         self,
         *,
         clock: Callable[[], int],
-        on_release: Callable[[str], None],
+        on_release: Callable[[str, str], None],
         account_held: Optional[Callable[[str], bool]] = None,
     ) -> None:
         """The venue hands over the feed clock (so replay and live share one
@@ -628,7 +647,7 @@ class Recorder:
             "epoch": epoch,
             "detail": _json(detail) if detail else None,
         }
-        self._add_row(TABLE_MARKERS, row, BYTES_MARKER, ts)
+        self._add_row(TABLE_MARKERS, row, _row_nbytes(TABLE_MARKERS, row), ts)
 
     @_safe((0, 0))
     def stamp(self) -> tuple[int, int]:
@@ -722,13 +741,14 @@ class Recorder:
         return sum(len(h.iids) for c, h in self._holds.items() if c not in account_conditions)
 
     @_safe(False)
-    def touch(self, market: Any, *, feed_live: bool = False) -> bool:
+    def touch(self, market: Any, *, feed_live: bool = False, hold_seconds: Optional[float] = None) -> bool:
         """An account touched this market: hold it from first touch until the
-        CLOB reports it closed, or 6 h pass with no account on it. False when
-        recording is off or the daily cap is spent (no new market is added).
-        `feed_live` says the shared stream already delivers the market, so
-        the events between the last hold and now were not recorded: write a
-        gap marker per token and a book snapshot (`record_instruments`)."""
+        CLOB reports it closed, or `hold_seconds` (default 6 h) pass with no
+        account on it. False when recording is off or the daily cap is spent
+        (no new market is added). `feed_live` says the shared stream already
+        delivers the market, so the events between the last hold and now were
+        not recorded: write a gap marker per token and a book snapshot
+        (`record_instruments`)."""
         if not self.enabled or self._stopped:
             return False
         cid = market.condition_id
@@ -737,13 +757,29 @@ class Recorder:
         if self._cap_reached():
             return False
         now = self._wall()
-        hold = _Hold(cid, tuple(market.iids), now, now)
+        hold = _Hold(cid, tuple(market.iids), now, now, hold_seconds=_valid_hold_seconds(hold_seconds))
         self._holds[cid] = hold
         self._held_iids.update(market.iids)
         if feed_live:
             hold.resumed = True
             for token, iid in zip(market.token_ids, market.iids):
                 self.marker("gap", iid=iid, token_id=token, condition_id=cid, cause="record_resumed")
+        return True
+
+    @_safe(False)
+    def upgrade_hold(self, condition_id: str, *, hold_seconds: float) -> bool:
+        """Extend an already-held market's TTL monotonically (never shortens).
+        Returns True iff enabled, not stopped, and `condition_id` is held."""
+        if not self.enabled or self._stopped:
+            return False
+        hold = self._holds.get(condition_id)
+        cfg = self.config
+        if hold is None or cfg is None:
+            return False
+        hs = _valid_hold_seconds(hold_seconds)
+        if hs is not None:
+            current = hold.hold_seconds if hold.hold_seconds is not None else cfg.hold_seconds
+            hold.hold_seconds = max(current, hs)
         return True
 
     @_safe()
@@ -778,29 +814,38 @@ class Recorder:
         self._held_iids.difference_update(hold.iids)
         self.marker("record_release", condition_id=condition_id, reason=reason)
         if self._on_release is not None:
-            self._on_release(condition_id)
+            self._on_release(condition_id, reason)
 
     async def sweep(self) -> None:
         """Release held markets: when the CLOB reports the market closed
-        (polled at most every 5 minutes), or 6 h after first touch when no
-        account still holds it. A market an account quotes is never dropped
-        at 6 h, so the book an account trades on never goes unrecorded."""
+        (polled at most every 5 minutes, capped to 16 overdue probes per tick),
+        or `hold.hold_seconds` (default 6 h) after first touch when no account
+        still holds it. A market an account quotes is never dropped by TTL."""
         cfg = self.config
         if cfg is None:
             return
+        overdue: list[tuple[float, str, _Hold]] = []
         for cid, hold in list(self._holds.items()):
             now = self._wall()
-            if now - hold.first_touch >= cfg.hold_seconds and not self._account_held(cid):
+            ttl = hold.hold_seconds if hold.hold_seconds is not None else cfg.hold_seconds
+            if now - hold.first_touch >= ttl and not self._account_held(cid):
                 self.release(cid, "hold_expired")
             elif self._closed_probe is not None and now - hold.last_poll >= cfg.close_poll_seconds:
-                hold.last_poll = now
-                try:
-                    closed = await self._closed_probe(cid)
-                except Exception:  # noqa: BLE001 - a failed poll retries in 5 min
-                    log.debug("recorder close poll failed", exc_info=True)
-                    continue
-                if closed:
-                    self.release(cid, "market_closed")
+                overdue.append((hold.last_poll, cid, hold))
+        if self._closed_probe is None or not overdue:
+            return
+        overdue.sort(key=lambda item: (item[0], item[1]))
+        for _, cid, hold in overdue[:16]:
+            if self._holds.get(cid) is not hold:
+                continue
+            hold.last_poll = self._wall()
+            try:
+                closed = await self._closed_probe(cid)
+            except Exception:  # noqa: BLE001 - a failed poll retries in 5 min
+                log.debug("recorder close poll failed", exc_info=True)
+                continue
+            if closed:
+                self.release(cid, "market_closed")
 
     # ── buffer ──────────────────────────────────────────────────────────────
 
@@ -869,19 +914,23 @@ class Recorder:
         commands and fills are small and each one is a fact a replay needs
         (subscribe, release, boot, orders, fills), so only a row whose file
         already uploaded is not carried. Returns `(data_events, data_bytes)`."""
-        carried_events = carried_bytes = 0
+        carried_events = carried_bytes = total_row_bytes = 0
         done = {j.rows for j in (victim.jobs or []) if j.rows and j.done}
         for name, rows in victim.rows.items():
-            if rows and name not in done:
+            if not rows:
+                continue
+            table_bytes = sum(_row_nbytes(name, r) for r in rows)
+            total_row_bytes += table_bytes
+            if name not in done:
                 self._open.rows[name].extend(rows)
                 carried_events += len(rows)
-                carried_bytes += len(rows) * _ROW_BYTES[name]
+                carried_bytes += table_bytes
         row_events = victim.row_count()
         self._open.events += carried_events
         self._open.bytes += carried_bytes
         self._buffer_events -= victim.events - carried_events
         self._buffer_bytes -= victim.bytes - carried_bytes
-        return victim.events - row_events, max(0, victim.bytes - sum(len(r) * _ROW_BYTES[n] for n, r in victim.rows.items()))
+        return victim.events - row_events, max(0, victim.bytes - total_row_bytes)
 
     def _sort_open_rows(self) -> None:
         for rows in self._open.rows.values():
@@ -935,7 +984,7 @@ class Recorder:
             for name, rows in batch.rows.items():
                 if rows and name not in done:
                     events += len(rows)
-                    nbytes += len(rows) * _ROW_BYTES[name]
+                    nbytes += sum(_row_nbytes(name, r) for r in rows)
         return events, nbytes
 
     def _enforce_rows(self) -> None:
@@ -964,12 +1013,13 @@ class Recorder:
                 first_seq = min(first_seq or seqs[0], seqs[0])
                 last_seq = max(last_seq, seqs[-1])
                 lost[name] += len(rows)
+                row_bytes = sum(_row_nbytes(name, r) for r in rows)
                 events -= len(rows)
-                nbytes -= len(rows) * _ROW_BYTES[name]
+                nbytes -= row_bytes
                 batch.events -= len(rows)
-                batch.bytes -= len(rows) * _ROW_BYTES[name]
+                batch.bytes -= row_bytes
                 self._buffer_events -= len(rows)
-                self._buffer_bytes -= len(rows) * _ROW_BYTES[name]
+                self._buffer_bytes -= row_bytes
                 rows.clear()
                 if batch.jobs:
                     batch.jobs = [j for j in batch.jobs if j.rows != name]
@@ -983,11 +1033,12 @@ class Recorder:
         # An earlier gap marker is the record of an earlier loss: keep the
         # newest of them, a few bytes each.
         for row in sorted(salvage, key=lambda r: r["seq"])[-100:]:
+            s_bytes = _row_nbytes(TABLE_MARKERS, row)
             self._open.rows[TABLE_MARKERS].append(row)
             self._open.events += 1
-            self._open.bytes += BYTES_MARKER
+            self._open.bytes += s_bytes
             self._buffer_events += 1
-            self._buffer_bytes += BYTES_MARKER
+            self._buffer_bytes += s_bytes
         self._sort_open_rows()
         log.error(
             "recorder control rows over their ceiling, oldest rows dropped",
@@ -1061,6 +1112,7 @@ class Recorder:
         self._tasks = [
             loop.create_task(self._flush_loop(), name="recorder-flush"),
             loop.create_task(self._maintain_loop(), name="recorder-maintain"),
+            loop.create_task(self._rss_loop(), name="recorder-rss"),
         ]
         log.info("recorder started", extra={"event": EVENT_RECORDER_STARTED, "root": self._root})
 
@@ -1102,12 +1154,21 @@ class Recorder:
         while True:
             await asyncio.sleep(cfg.maintain_seconds)
             try:
-                self._maybe_wake_for_rss()
                 await self.sweep()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
                 log.warning("recorder sweep failed", exc_info=True)
+
+    async def _rss_loop(self) -> None:
+        while True:
+            await asyncio.sleep(10.0)
+            try:
+                self._maybe_wake_for_rss()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.warning("recorder rss check failed", exc_info=True)
 
     async def flush(self) -> None:
         """Seal the open batch, then prepare each pending batch on the loop

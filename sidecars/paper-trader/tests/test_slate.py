@@ -375,6 +375,15 @@ def test_gamma_fetcher_uses_slim_markets_pages_and_drops_bloat_fields(monkeypatc
         def raise_for_status(self) -> None:
             pass
 
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def aiter_bytes(self):
+            yield self.content
+
     class FakeClient:
         def __init__(self, **kwargs):
             pass
@@ -386,6 +395,10 @@ def test_gamma_fetcher_uses_slim_markets_pages_and_drops_bloat_fields(monkeypatc
             return False
 
         async def get(self, url: str):
+            seen_urls.append(url)
+            return FakeResponse(json.dumps([base, closed, prop]).encode())
+
+        def stream(self, method: str, url: str):
             seen_urls.append(url)
             return FakeResponse(json.dumps([base, closed, prop]).encode())
 
@@ -403,3 +416,257 @@ def test_gamma_fetcher_uses_slim_markets_pages_and_drops_bloat_fields(monkeypatc
     assert "description" not in kept and "extraNested" not in kept
     cands = sl.candidates_from_events(events, START + 60, cfg)
     assert len(cands) == 1 and cands[0].condition_id == base["conditionId"].lower()
+
+
+# ── rewards / weather slate (task.1791071352) ───────────────────────────────
+
+
+def _weather_market(idx: int, *, event_slug: str = "highest-temperature-in-miami-on-december-27-2026", **overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "conditionId": f"0x{idx:064x}",
+        "slug": f"{event_slug}-b{idx}",
+        "question": f"Will the highest temperature in Miami be {idx}°F?",
+        "groupItemTitle": f"{idx}°F",
+        "resolutionSource": "https://aviationweather.gov/api/data/metar?ids=KMIA&format=raw",
+        "outcomes": '["Yes", "No"]',
+        "clobTokenIds": f'["{idx * 10 + 1}", "{idx * 10 + 2}"]',
+        "closed": False,
+        "active": True,
+        "acceptingOrders": True,
+        "enableOrderBook": True,
+        "endDate": "2026-12-27T12:00:00Z",
+        "bestBid": 0.45,
+        "bestAsk": 0.55,
+        "outcomePrices": '["0.50", "0.50"]',
+        "orderPriceMinTickSize": 0.001,
+        "orderMinSize": 5,
+        "feesEnabled": True,
+        "feeSchedule": {"rate": 0.01, "takerOnly": True},
+        "negRisk": True,
+        "rewardsMaxSpread": 4.5,
+        "rewardsMinSize": 20,
+        "clobRewards": [{"rewardsDailyRate": 20.0}],
+        "volumeNum": 1000.0,
+        "events": [{"slug": event_slug}],
+    }
+    base.update(overrides)
+    return base
+
+
+def test_rewards_config_from_environ():
+    cfg, reason = sl.config_from_environ({}, env="preview")
+    assert cfg is not None and cfg.rewards_max_markets == 30 and reason == ""
+    cfg_zero, _ = sl.config_from_environ({"PAPER_RECORD_REWARDS_SLATE_MAX": "0"}, env="preview")
+    assert cfg_zero is not None and cfg_zero.rewards_max_markets == 0
+    cfg_custom, _ = sl.config_from_environ({"PAPER_RECORD_REWARDS_SLATE_MAX": "45"}, env="preview")
+    assert cfg_custom is not None and cfg_custom.rewards_max_markets == 45
+    assert sl.config_from_environ({"PAPER_RECORD_REWARDS_SLATE_MAX": "-1"}, env="preview") == (
+        None,
+        "rewards_slate_max_invalid",
+    )
+    assert sl.config_from_environ({"PAPER_RECORD_REWARDS_SLATE_MAX": "bad"}, env="preview") == (
+        None,
+        "rewards_slate_max_invalid",
+    )
+
+
+def test_rewards_rule5_filters_sports_missing_mid_and_clob_rewards():
+    assert sl.parse_clob_rewards_daily_rate([]) == 0.0
+    assert sl.parse_clob_rewards_daily_rate(None) is None
+    assert sl.parse_clob_rewards_daily_rate([{"rewardsDailyRate": True}]) is None
+    assert sl.parse_clob_rewards_daily_rate([{"rewardsDailyRate": 12.5}, {"rewardsDailyRate": "7.5"}]) == 20.0
+
+    good = _weather_market(1)
+    bad_rows = [
+        _weather_market(2, clobRewards=[]),  # 0.0 < 5
+        _weather_market(3, clobRewards=None),  # unknown -> excluded
+        _weather_market(4, bestBid=None, bestAsk=None, outcomePrices=None),  # missing mid -> excluded
+        _weather_market(5, bestBid=0.02, bestAsk=0.04, outcomePrices='["0.03", "0.97"]'),  # mid < 0.08
+        _weather_market(6, bestBid=0.95, bestAsk=0.97, outcomePrices='["0.96", "0.04"]'),  # mid > 0.92
+        _weather_market(7, sportsMarketType="moneyline"),
+        _weather_market(8, slug="nba-bos-nyk-2026-12-27", event_slug="nba-bos-nyk-2026-12-27"),
+        _weather_market(9, rewardsMinSize=200),
+        _weather_market(10, rewardsMaxSpread=0),
+        _weather_market(11, closed=True),
+        _weather_market(12, clobRewards=[{"rewardsDailyRate": 3.0}]),
+    ]
+    cands = sl.rewards_candidates_from_payload(
+        [{"slug": "highest-temperature-in-miami-on-december-27-2026", "markets": [good]}],
+        bad_rows,
+    )
+    assert [c.condition_id for c in cands] == [good["conditionId"].lower()]
+    meta = cands[0].rewards_meta
+    assert meta is not None
+    assert meta["category"] == "weather_daily"
+    assert meta["taker_fee_rate"] == 0.01
+    assert meta["tick_size"] == 0.001
+    assert meta["closed"] is False
+
+
+def test_choose_rewards_subtracts_held_per_event_and_prefers_mid_050():
+    ev = "highest-temperature-in-tokyo-on-december-27-2026"
+    cands = sl.rewards_candidates_from_payload(
+        [
+            {
+                "slug": ev,
+                "markets": [
+                    _weather_market(1, event_slug=ev, bestBid=0.20, bestAsk=0.24, clobRewards=[{"rewardsDailyRate": 30}]),
+                    _weather_market(2, event_slug=ev, bestBid=0.48, bestAsk=0.52, clobRewards=[{"rewardsDailyRate": 15}]),
+                    _weather_market(3, event_slug=ev, bestBid=0.40, bestAsk=0.44, clobRewards=[{"rewardsDailyRate": 25}]),
+                ],
+            }
+        ],
+        [],
+    )
+    picked, capped = sl.choose_rewards(cands, set(), {}, 10, max_per_event=2)
+    assert capped == 0
+    assert [c.condition_id for c in picked] == [f"0x{3:064x}", f"0x{2:064x}"]
+
+    picked_one, _ = sl.choose_rewards(cands, set(), {}, 10, held_event_counts={ev: 1}, max_per_event=2)
+    assert [c.condition_id for c in picked_one] == [f"0x{2:064x}"]
+
+
+def test_rewards_refresh_account_upgrade_periodic_params_and_cooldown(tmp_path):
+    recorder = make_recorder(tmp_path)
+    feed, venue = make_venue(recorder)
+    clock = SimpleNamespace(now=START + 100.0)
+    cid1 = f"0x{101:064x}"
+    cid2 = f"0x{102:064x}"
+    m1 = _weather_market(101)
+    m2 = _weather_market(102, event_slug="highest-temperature-in-taipei-on-december-27-2026")
+    params_responses: list[dict[str, dict[str, Any]]] = []
+
+    async def rfetch(_now: float):
+        return [{"slug": m1["events"][0]["slug"], "markets": [m1]}, {"slug": m2["events"][0]["slug"], "markets": [m2]}], [], {"pages": 1, "errors": 0, "bytes": 10}
+
+    async def pfetch(ids: list[str]):
+        assert set(ids) == {cid1, cid2}
+        return params_responses.pop(0) if params_responses else {}
+
+    cfg = sl.SlateConfig(max_markets=5, rewards_max_markets=5, rewards_params_emit_seconds=3600.0)
+    slate = sl.Slate(venue, cfg, rewards_fetch=rfetch, rewards_params_fetch=pfetch, wall=lambda: clock.now)
+    venue.slate = slate
+
+    async def scenario():
+        await recorder.start()
+        # Simulate paper account already holding cid1 with default 6h TTL.
+        from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_instrument_id
+
+        acct_toks = ("1011", "1012")
+        acct_mkt = pe.Market(
+            cid1,
+            acct_toks,
+            ("Yes", "No"),
+            tuple(get_polymarket_instrument_id(cid1, t) for t in acct_toks),  # type: ignore[arg-type]
+        )
+        assert recorder.touch(acct_mkt)
+        assert recorder._holds[cid1].hold_seconds is None
+
+        out = await slate.refresh_rewards()
+        assert out["added"] == 2 and out["held"] == 2
+        assert recorder._holds[cid1].hold_seconds == cfg.rewards_hold_seconds
+        assert cid1 in slate.rewards_markets and cid2 in slate.rewards_markets
+
+        # Unchanged metadata -> 0 re-emits before 3600s; changed -> 1; after 3600s -> re-emit.
+        meta1 = sl.extract_rewards_meta(m1)
+        meta2 = sl.extract_rewards_meta(m2)
+        params_responses.append({cid1: meta1, cid2: meta2})
+        assert await slate.refresh_rewards_params() == 0
+
+        meta1_changed = dict(meta1, daily_rate_usd=35.0)
+        params_responses.append({cid1: meta1_changed, cid2: meta2})
+        assert await slate.refresh_rewards_params() == 1
+
+        clock.now += 3601.0
+        params_responses.append({cid1: meta1_changed, cid2: meta2})
+        assert await slate.refresh_rewards_params() == 2
+
+        # Rewards hold_expired gets 60s cooldown; market_closed gets 8h.
+        slate.on_release(cid2, "hold_expired")
+        assert abs(slate.released[cid2] - (clock.now + 60.0)) < 1e-6
+        slate.on_release(cid1, "market_closed")
+        assert abs(slate.released[cid1] - (clock.now + cfg.released_ttl_seconds)) < 1e-6
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    rp = [m for m in table_rows(recorder._root, rec.TABLE_MARKERS) if m["kind"] == "rewards_params"]
+    assert len(rp) == 5  # 2 initial + 1 changed + 2 periodic
+
+
+def test_read_bounded_bytes_aborts_before_oversize_decode(monkeypatch):
+    import httpx
+    import pytest
+
+    class BigStream:
+        def raise_for_status(self) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def aiter_bytes(self):
+            yield b"a" * 600
+            yield b"b" * 600
+
+    class BigClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def stream(self, method: str, url: str):
+            return BigStream()
+
+    with pytest.raises(ValueError, match="gamma_response_exceeds_1000"):
+        asyncio.run(sl._read_bounded_bytes(BigClient(), "https://example.invalid", 1000))
+
+
+def test_rewards_params_fetcher_uses_repeated_condition_ids_and_skips_failed_chunk(monkeypatch):
+    import httpx
+
+    seen_urls: list[str] = []
+    cid1 = f"0x{201:064x}"
+    cid2 = f"0x{202:064x}"
+    m1 = _weather_market(201, feeSchedule=None)
+
+    class Resp:
+        def __init__(self, payload: bytes, fail: bool = False):
+            self._payload = payload
+            self._fail = fail
+
+        def raise_for_status(self) -> None:
+            if self._fail:
+                raise RuntimeError("boom")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def aiter_bytes(self):
+            yield self._payload
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def stream(self, method: str, url: str):
+            seen_urls.append(url)
+            return Resp(json.dumps([m1]).encode())
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    cfg = sl.SlateConfig(rewards_max_markets=30)
+    out = asyncio.run(sl.gamma_rewards_params_fetcher(cfg)([cid1, cid2]))
+    assert len(seen_urls) == 1
+    assert f"condition_ids={cid1}" in seen_urls[0] and f"condition_ids={cid2}" in seen_urls[0]
+    assert f"limit={sl.REWARDS_PARAMS_QUERY_LIMIT}" in seen_urls[0]
+    assert set(out) == {cid1}
+    assert out[cid1]["taker_fee_rate"] is None
