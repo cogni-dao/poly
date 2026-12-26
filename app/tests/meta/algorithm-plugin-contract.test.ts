@@ -543,13 +543,31 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		}
 	});
 
-	it("enforces zero I/O and pure imports on contract, registry, pure barrels, definitions, controls, and planners", () => {
-		const rootPureFiles = ["index.ts", "contract.ts", "registry.ts"].map((f) =>
-			path.join(ALGORITHMS_DIR, f),
-		);
+	it("enforces zero I/O and pure imports on contract, registry, pure barrels, definitions, controls, market traces, and planners", () => {
+		const rootPureFiles = [
+			"index.ts",
+			"contract.ts",
+			"registry.ts",
+			"market-trace-types.ts",
+			"market-trace-svg.ts",
+		].map((f) => path.join(ALGORITHMS_DIR, f));
 		for (const file of rootPureFiles) {
 			const src = readFileSync(file, "utf8");
 			expect(findPureModuleViolations(file, src), file).toEqual([]);
+		}
+
+		// Client-safe trace modules must have zero `node:*` imports (not even `node:crypto`).
+		for (const clientSafeName of [
+			"market-trace-types.ts",
+			"market-trace-svg.ts",
+		]) {
+			const file = path.join(ALGORITHMS_DIR, clientSafeName);
+			const src = readFileSync(file, "utf8");
+			const { imports } = parseModuleFacts(file, src);
+			const nodeImports = imports.filter((imp) =>
+				imp.specifier.startsWith("node:"),
+			);
+			expect(nodeImports, clientSafeName).toEqual([]);
 		}
 
 		for (const family of ALGORITHM_FAMILY_IDS) {
@@ -558,6 +576,20 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 				const file = path.join(familyDir, pureEntry);
 				const src = readFileSync(file, "utf8");
 				expect(findPureModuleViolations(file, src), file).toEqual([]);
+			}
+			const traceFile = path.join(familyDir, "market-trace.ts");
+			const hasTraceProjector = Object.values(
+				ALGORITHM_PLUGINS[family].definitions,
+			).some((def) => typeof def?.projectMarketTrace === "function");
+			if (family === "market-maker" || family === "late-settle") {
+				expect(existsSync(traceFile), traceFile).toBe(true);
+			}
+			if (hasTraceProjector) {
+				expect(existsSync(traceFile), traceFile).toBe(true);
+			}
+			if (existsSync(traceFile)) {
+				const src = readFileSync(traceFile, "utf8");
+				expect(findPureModuleViolations(traceFile, src), traceFile).toEqual([]);
 			}
 			const plannerDir = path.join(familyDir, "planner");
 			for (const file of walkTsFiles(plannerDir)) {

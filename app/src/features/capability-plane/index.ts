@@ -14,6 +14,7 @@
  * @public
  */
 
+export { createActiveMarketTraceRequestBinding } from "./active-market-trace-handler";
 export {
 	algorithmFailuresAccountReadHandler,
 	algorithmFailuresExtra,

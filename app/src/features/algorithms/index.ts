@@ -23,4 +23,10 @@ export {
 	marketMakerDefinition,
 	marketMakerPlugin,
 } from "./market-maker";
+export {
+	formatTraceUtcAxis,
+	type RenderTraceSvgOptions,
+	renderAlgorithmMarketTraceSvg,
+} from "./market-trace-svg";
+export * from "./market-trace-types";
 export * from "./registry";

@@ -17,6 +17,10 @@
 
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import type {
+	AlgorithmMarketTrace,
+	AlgorithmMarketTraceInput,
+} from "./market-trace-types";
 
 export const ALGORITHM_FAMILY_IDS = [
 	"market-maker",
@@ -182,6 +186,11 @@ export interface AlgorithmDefinition<TInput, TConfig> {
 	 * so a new reason cannot ship unclassified. Absent: every reason reads `unclassified`.
 	 */
 	readonly reasonClasses?: Readonly<Record<string, AlgorithmReasonClass>>;
+	/**
+	 * Optional. Pure deterministic TradingView-style market-trace projection
+	 * (`algo-market-trace/v1`) rendered from saved facts and effective config.
+	 */
+	projectMarketTrace?(input: AlgorithmMarketTraceInput): AlgorithmMarketTrace;
 }
 
 export type RegisteredAlgorithmDefinition = AlgorithmDefinition<
@@ -401,6 +410,22 @@ export function evaluateAlgorithm(args: {
 			config: ids.parsedConfig.data,
 		}),
 	};
+}
+
+export type AlgorithmTraceDigests = Readonly<{
+	traceDigest: `sha256:${string}`;
+	imageSha256: `sha256:${string}`;
+}>;
+
+/** Content-addressed digests binding an `AlgorithmMarketTrace` and its rendered SVG bytes. */
+export function computeAlgorithmTraceDigests(
+	trace: AlgorithmMarketTrace,
+	svg: string,
+): AlgorithmTraceDigests {
+	const traceDigest = hashCanonical(trace);
+	const imageSha256 =
+		`sha256:${createHash("sha256").update(svg, "utf8").digest("hex")}` as const;
+	return { traceDigest, imageSha256 };
 }
 
 /**

@@ -2,8 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 import type {
+	MARKET_MAKER_ALGORITHM_ID,
 	MarketMakerControlPolicy,
 	PolyAlgorithmSlate,
+	REWARDS_MAKER_ALGORITHM_ID,
+	RewardsMakerControlPolicy,
 } from "@cogni/poly-node-contracts";
 import { replaceEqualDeep } from "@tanstack/react-query";
 
@@ -93,18 +96,34 @@ export function accountAlgorithmsQueryOptions(principalId: string) {
 export type ApplyAlgorithmActionInput =
 	| {
 			billing_account_id: string;
-			algorithm_id: "poly.market-maker.two-sided";
+			algorithm_id: typeof MARKET_MAKER_ALGORITHM_ID;
 			action: "enable" | "disable";
 			expected_revision: number;
 			idempotency_key: string;
 	  }
 	| {
 			billing_account_id: string;
-			algorithm_id: "poly.market-maker.two-sided";
+			algorithm_id: typeof REWARDS_MAKER_ALGORITHM_ID;
+			action: "enable" | "disable";
+			expected_revision: number;
+			idempotency_key: string;
+	  }
+	| {
+			billing_account_id: string;
+			algorithm_id: typeof MARKET_MAKER_ALGORITHM_ID;
 			action: "configure";
 			expected_revision: number;
 			idempotency_key: string;
 			config: MarketMakerControlPolicy;
+			canary_start_ms?: number;
+	  }
+	| {
+			billing_account_id: string;
+			algorithm_id: typeof REWARDS_MAKER_ALGORITHM_ID;
+			action: "configure";
+			expected_revision: number;
+			idempotency_key: string;
+			config: RewardsMakerControlPolicy;
 			canary_start_ms?: number;
 	  };
 

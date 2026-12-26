@@ -22,6 +22,7 @@ const state = vi.hoisted(() => ({
 	liveSlots: 3,
 	maxMarkets: 3 as number | null,
 	marketGroups: [] as unknown[],
+	algorithmsOverride: null as unknown[] | null,
 }));
 
 vi.mock("@tanstack/react-query", () => ({
@@ -32,7 +33,7 @@ vi.mock("@tanstack/react-query", () => ({
 	}),
 	useQuery: () => ({
 		data: {
-			algorithms: [
+			algorithms: state.algorithmsOverride ?? [
 				{
 					algorithmId: "poly.market-maker.two-sided",
 					effectiveConfig: {
@@ -174,6 +175,7 @@ describe("ExecutionActivityCard Upcoming Top-K & empty banner", () => {
 		state.liveSlots = 3;
 		state.maxMarkets = 3;
 		state.marketGroups = [];
+		state.algorithmsOverride = null;
 	});
 
 	it("shows prepared markets with high global ranks on Upcoming instead of hiding them under 'All targeted slots are active.'", () => {
@@ -490,5 +492,145 @@ describe("ExecutionActivityCard Upcoming Top-K & empty banner", () => {
 		).toBeInTheDocument();
 		fireEvent.click(screen.getByRole("button", { name: "Show bench (18)" }));
 		expect(screen.getByText("Prepared Game 20")).toBeInTheDocument();
+	});
+
+	it("renders rewards-maker slate and selector version when rewards-maker is enabled and market-maker is stopped", () => {
+		state.algorithmsOverride = [
+			{
+				algorithmId: "poly.market-maker.two-sided",
+				desiredEnabled: false,
+				effectiveConfig: null,
+				observation: { slate: null },
+			},
+			{
+				algorithmId: "poly.rewards-maker",
+				desiredEnabled: true,
+				effectiveConfig: {
+					market: {
+						kind: "rewards_ranked_universe",
+						version: "rewards-ranker/v1",
+					},
+					config: {
+						quoteOffsetFraction: 0.35,
+						maxQuoteOffsetCents: 1.5,
+						sizeShares: 25,
+						marketCapUsd: 50,
+						maxInventorySkewShares: 25,
+						requoteTicks: 1,
+						staleBookMs: 45_000,
+						minMid: 0.1,
+						maxMid: 0.9,
+						minHoursToExpiry: 1.5,
+					},
+					maxMarkets: 3,
+					risk: {
+						nightLossStopUsd: 40,
+						lossBudgetUsd: 100,
+						maxOpenCostUsd: 250,
+					},
+				},
+				observation: {
+					slate: {
+						changedAt: "2026-12-26T16:00:00.000Z",
+						selectorVersion: "rewards-ranker/v1",
+						counts: { candidates: 12, eligible: 2, prepared: 0, active: 1 },
+						items: [
+							{
+								conditionId: "cond-rew-1",
+								eventSlug: "wx-nyc-high",
+								title: "NYC High Temp Dec 27",
+								sport: "weather_daily",
+								marketType: "rewards",
+								stage: "quoting",
+								startsAt: "2026-12-27T23:59:00.000Z",
+								rank: 1,
+								score: 1.85,
+								liquidityUsd: 4200,
+								spreadCents: 2,
+							},
+						],
+					},
+				},
+			},
+		];
+
+		render(<ExecutionActivityCard principalId="acct-1" />);
+
+		expect(screen.getByText("rewards-ranker/v1")).toBeInTheDocument();
+		expect(screen.getByText("NYC High Temp Dec 27")).toBeInTheDocument();
+		expect(
+			screen.getByText(/1 quoting · 0 prepared · 2 eligible/i),
+		).toBeInTheDocument();
+	});
+
+	it("shows dual-slate switcher when both market-maker and rewards-maker publish slates", () => {
+		state.algorithmsOverride = [
+			{
+				algorithmId: "poly.market-maker.two-sided",
+				desiredEnabled: true,
+				effectiveConfig: null,
+				observation: {
+					slate: {
+						changedAt: "2026-12-26T16:00:00.000Z",
+						selectorVersion: "market-ranker/v1.9",
+						counts: { candidates: 50, eligible: 4, prepared: 1, active: 1 },
+						items: [
+							{
+								conditionId: "cond-mm-1",
+								eventSlug: "nba-bos-nyk",
+								title: "BOS vs NYK Moneyline",
+								sport: "nba",
+								marketType: "moneyline",
+								stage: "quoting",
+								startsAt: "2026-12-26T23:00:00.000Z",
+								rank: 1,
+								score: 4.2,
+								liquidityUsd: 18000,
+								spreadCents: 1,
+							},
+						],
+					},
+				},
+			},
+			{
+				algorithmId: "poly.rewards-maker",
+				desiredEnabled: true,
+				effectiveConfig: null,
+				observation: {
+					slate: {
+						changedAt: "2026-12-26T16:00:00.000Z",
+						selectorVersion: "rewards-ranker/v1",
+						counts: { candidates: 12, eligible: 2, prepared: 0, active: 0 },
+						items: [
+							{
+								conditionId: "cond-rew-1",
+								eventSlug: "wx-nyc-high",
+								title: "NYC High Temp Dec 27",
+								sport: "weather_daily",
+								marketType: "rewards",
+								stage: "eligible",
+								startsAt: "2026-12-27T23:59:00.000Z",
+								rank: 1,
+								score: 1.85,
+								liquidityUsd: 4200,
+								spreadCents: 2,
+							},
+						],
+					},
+				},
+			},
+		];
+
+		render(<ExecutionActivityCard principalId="acct-1" />);
+
+		expect(screen.getByText("market-ranker/v1.9")).toBeInTheDocument();
+		expect(screen.getByText("BOS vs NYK Moneyline")).toBeInTheDocument();
+
+		fireEvent.click(screen.getByRole("button", { name: "Rewards maker" }));
+		expect(screen.getByText("rewards-ranker/v1")).toBeInTheDocument();
+		expect(screen.getByText("NYC High Temp Dec 27")).toBeInTheDocument();
+
+		fireEvent.click(screen.getByRole("button", { name: "Market maker" }));
+		expect(screen.getByText("market-ranker/v1.9")).toBeInTheDocument();
 	});
 });

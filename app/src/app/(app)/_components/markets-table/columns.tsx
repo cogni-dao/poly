@@ -31,7 +31,7 @@ import type {
 	WalletExecutionMarketParticipantRow,
 } from "@cogni/poly-node-contracts";
 import { type ColumnDef, createColumnHelper } from "@tanstack/react-table";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronRight } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 
 import { Skeleton } from "@/components";
@@ -69,6 +69,8 @@ export type MarketsTableMeta = {
 	mounted?: boolean;
 	statusFilter?: "live" | "closed";
 	showCopyColumns?: boolean;
+	selectedConditionId?: string | null | undefined;
+	onSelectConditionId?: ((conditionId: string) => void) | undefined;
 };
 
 const col = createColumnHelper<MarketsTableRowGroup>();
@@ -164,7 +166,7 @@ function prettifyEventSlug(
 
 function polymarketEventUrl(eventSlug: string | null): string | null {
 	if (!eventSlug) return null;
-	return `https://polymarket.com/event/${eventSlug}`;
+	return `https://polymarket.com/event/${encodeURIComponent(eventSlug)}`;
 }
 
 function polymarketMarketUrl(
@@ -172,9 +174,11 @@ function polymarketMarketUrl(
 	marketSlug: string | null,
 ): string | null {
 	if (eventSlug && marketSlug) {
-		return `https://polymarket.com/event/${eventSlug}/${marketSlug}`;
+		return `https://polymarket.com/event/${encodeURIComponent(eventSlug)}/${encodeURIComponent(marketSlug)}`;
 	}
-	if (marketSlug) return `https://polymarket.com/market/${marketSlug}`;
+	if (marketSlug) {
+		return `https://polymarket.com/market/${encodeURIComponent(marketSlug)}`;
+	}
 	return polymarketEventUrl(eventSlug);
 }
 
@@ -348,9 +352,24 @@ export function makeColumns(options?: {
 				<DataGridColumnHeader column={column} title="Market" visibility />
 			),
 			minSize: narrow ? 140 : 220,
-			cell: ({ row }) => {
+			cell: ({ row, table }) => {
 				const group = row.original;
 				const label = groupLabel(group);
+				const meta = table.options.meta as MarketsTableMeta | undefined;
+				const rowConditionId =
+					group.marketLines?.[0]?.conditionId ??
+					group.slate?.conditionId ??
+					group.lines[0]?.conditionId ??
+					null;
+				const validRowCid =
+					typeof rowConditionId === "string" &&
+					/^0x[0-9a-fA-F]{64}$/.test(rowConditionId)
+						? rowConditionId.toLowerCase()
+						: null;
+				const isFocused =
+					validRowCid !== null &&
+					typeof meta?.selectedConditionId === "string" &&
+					meta.selectedConditionId.toLowerCase() === validRowCid;
 				const href =
 					polymarketEventUrl(group.eventSlug) ??
 					polymarketMarketUrl(
@@ -389,10 +408,47 @@ export function makeColumns(options?: {
 						`${slate.spreadCents !== null ? `${slate.spreadCents.toFixed(1)}¢` : "—"} · ${formatLiquidityCompact(slate.liquidityUsd)}`,
 					);
 				}
+				const selectable = Boolean(validRowCid && meta?.onSelectConditionId);
 				return (
 					<div className="flex flex-col gap-0.5">
 						<div className="flex flex-wrap items-center gap-1.5">
-							{href ? (
+							{selectable ? (
+								<>
+									<button
+										type="button"
+										aria-pressed={isFocused}
+										onClick={(e) => {
+											e.stopPropagation();
+											meta?.onSelectConditionId?.(validRowCid as string);
+										}}
+										className={cn(
+											"cursor-pointer text-left font-medium text-sm transition-colors hover:text-sky-400 focus:outline-none focus-visible:underline",
+											isFocused && "text-sky-400",
+										)}
+									>
+										{isFocused ? (
+											<span
+												className="mr-1.5 inline-block size-1.5 shrink-0 rounded-full bg-sky-400 align-middle"
+												aria-hidden="true"
+											/>
+										) : null}
+										{label}
+									</button>
+									{href ? (
+										<a
+											href={href}
+											target="_blank"
+											rel="noreferrer"
+											onClick={(e) => e.stopPropagation()}
+											aria-label="Open on Polymarket"
+											title="Open on Polymarket"
+											className="text-muted-foreground/60 transition-colors hover:text-foreground"
+										>
+											<ArrowUpRight className="size-3.5" aria-hidden="true" />
+										</a>
+									) : null}
+								</>
+							) : href ? (
 								<a
 									href={href}
 									target="_blank"

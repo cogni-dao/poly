@@ -214,6 +214,9 @@ export const EVENT_NAMES = {
 	// task.1791071233 — one maker account's status in one fixed schema.
 	POLY_ACCOUNT_MAKER_STATUS_COMPLETE:
 		"feature.poly_account.maker_status.complete",
+	// task.1791071342 — deterministic active-market trace projection and SVG artifact.
+	POLY_ACCOUNT_ACTIVE_MARKET_TRACE_COMPLETE:
+		"feature.poly_account.active_market_trace.complete",
 	// Account writes (story.5037): one terminal event per write capability, emitted ONLY by `executeAccountWrite`.
 	POLY_COPY_TRADE_ORDERS_COMPLETE: "feature.poly_copy_trade.orders.complete",
 	POLY_WALLET_REFRESH_COMPLETE: "feature.poly_wallet_refresh.complete",

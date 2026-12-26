@@ -128,6 +128,11 @@ const DISCOVERY_NAMES: Record<
 		action: "readMakerStatus",
 		endpoint: "makerStatus",
 	},
+	// task.1791071342 — deterministic active-market trace and SVG artifact.
+	"poly.account.active-market-trace.v1": {
+		action: "readActiveMarketTrace",
+		endpoint: "activeMarketTrace",
+	},
 };
 
 export type AccountReadDiscoveryAction = {

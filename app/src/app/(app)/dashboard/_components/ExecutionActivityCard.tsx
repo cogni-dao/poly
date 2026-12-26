@@ -39,12 +39,15 @@ import {
   MarketMakerControlPolicySchema,
   type PolyAlgorithmSlate,
   type PolyWalletOverviewInterval,
+  REWARDS_MAKER_ALGORITHM_ID,
+  RewardsMakerControlPolicySchema,
   type WalletExecutionMakerConditionStats,
   type WalletExecutionMarketGroup,
 } from "@cogni/poly-node-contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type ReactElement,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -56,6 +59,7 @@ import {
 } from "@/app/(app)/_components/markets-table";
 import {
   enrichClosedMarketGroups,
+  type MarketsTableRowGroup,
   mergeMarketsWithSlate,
   type OurMarketsStageFilter,
   ourMarketsTabCounts,
@@ -99,10 +103,49 @@ const CLOSED_POSITION_UNAVAILABLE_CODES = new Set([
   "history_unavailable",
 ]);
 
+function isValidConditionId(value: string | null | undefined): value is string {
+  return typeof value === "string" && /^0x[0-9a-fA-F]{64}$/.test(value);
+}
+
+function firstValidConditionId(row: MarketsTableRowGroup): string | null {
+  const candidate =
+    row.marketLines?.[0]?.conditionId ??
+    row.slate?.conditionId ??
+    row.lines[0]?.conditionId ??
+    null;
+  return isValidConditionId(candidate) ? candidate.toLowerCase() : null;
+}
+
+function rowHasConditionId(
+  row: MarketsTableRowGroup,
+  conditionId: string
+): boolean {
+  const lc = conditionId.toLowerCase();
+  if (row.marketLines?.some((l) => l.conditionId.toLowerCase() === lc)) {
+    return true;
+  }
+  if (row.lines.some((l) => l.conditionId.toLowerCase() === lc)) {
+    return true;
+  }
+  return row.slate?.conditionId.toLowerCase() === lc;
+}
+
 export function ExecutionActivityCard({
   principalId,
+  selectedConditionId,
+  onSelectConditionId,
+  renderSelectedMarket,
 }: {
-  principalId?: string;
+  principalId?: string | undefined;
+  selectedConditionId?: string | null | undefined;
+  onSelectConditionId?: ((conditionId: string) => void) | undefined;
+  renderSelectedMarket?:
+    | ((args: {
+        conditionId: string;
+        row: MarketsTableRowGroup | null;
+        mode: "live" | "paper" | undefined;
+      }) => ReactNode)
+    | undefined;
 } = {}): ReactElement {
   const queryClient = useQueryClient();
   const [view, setView] = useState<ExecutionView>("markets");
@@ -175,6 +218,9 @@ export function ExecutionActivityCard({
     [positionAction]
   );
 
+  const [selectedSlateAlgorithmId, setSelectedSlateAlgorithmId] = useState<
+    string | null
+  >(null);
   const dashboard = useWalletDashboard();
   const algorithmsInventory = useQuery({
     ...accountAlgorithmsQueryOptions(principalId ?? "anonymous"),
@@ -186,23 +232,71 @@ export function ExecutionActivityCard({
   const makerItem = algorithmList.find(
     (item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID
   );
-  const makerSlate = makerItem?.observation?.slate ?? null;
-  const parsedMakerPolicy = useMemo(() => {
-    if (!makerItem?.effectiveConfig) return null;
-    const parsed = MarketMakerControlPolicySchema.safeParse(
-      makerItem.effectiveConfig
+  const rewardsItem = algorithmList.find(
+    (item) => item.algorithmId === REWARDS_MAKER_ALGORITHM_ID
+  );
+  const controllableAlgoItems = [makerItem, rewardsItem].filter(
+    (item): item is NonNullable<typeof item> => item !== undefined
+  );
+  const slateAlgoItems = controllableAlgoItems.filter(
+    (item) => item.observation?.slate != null
+  );
+  const defaultAlgoItem = useMemo(() => {
+    const items = [makerItem, rewardsItem].filter(
+      (item): item is NonNullable<typeof item> => item !== undefined
     );
-    return parsed.success ? parsed.data : null;
-  }, [makerItem?.effectiveConfig]);
+    const withSlate = items.filter((item) => item.observation?.slate != null);
+    const enabledWithSlate = withSlate.filter(
+      (item) => item.desiredEnabled === true
+    );
+    if (enabledWithSlate.length > 0) {
+      return (
+        enabledWithSlate.find(
+          (item) => (item.observation?.slate?.counts.active ?? 0) > 0
+        ) ??
+        enabledWithSlate.find(
+          (item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID
+        ) ??
+        enabledWithSlate[0]
+      );
+    }
+    const anyEnabled = items.find((item) => item.desiredEnabled === true);
+    if (anyEnabled) return anyEnabled;
+    if (withSlate.length > 0) {
+      return (
+        withSlate.find(
+          (item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID
+        ) ?? withSlate[0]
+      );
+    }
+    return makerItem;
+  }, [makerItem, rewardsItem]);
+  const activeAlgoItem =
+    (selectedSlateAlgorithmId
+      ? slateAlgoItems.find(
+          (item) => item.algorithmId === selectedSlateAlgorithmId
+        )
+      : undefined) ?? defaultAlgoItem;
+  const activeSlate = activeAlgoItem?.observation?.slate ?? null;
   const maxTargetedMarkets = useMemo(() => {
-    if (!parsedMakerPolicy) return null;
-    const { market, maxMarkets } = parsedMakerPolicy;
+    if (!activeAlgoItem?.effectiveConfig) return null;
+    if (activeAlgoItem.algorithmId === REWARDS_MAKER_ALGORITHM_ID) {
+      const parsed = RewardsMakerControlPolicySchema.safeParse(
+        activeAlgoItem.effectiveConfig
+      );
+      return parsed.success ? parsed.data.maxMarkets : null;
+    }
+    const parsed = MarketMakerControlPolicySchema.safeParse(
+      activeAlgoItem.effectiveConfig
+    );
+    if (!parsed.success) return null;
+    const { market, maxMarkets } = parsed.data;
     if (market.kind === "ranked_universe") {
       const clampedSlots = Math.max(1, market.liveSlots);
       return Math.min(clampedSlots, maxMarkets ?? clampedSlots);
     }
     return maxMarkets;
-  }, [parsedMakerPolicy]);
+  }, [activeAlgoItem?.algorithmId, activeAlgoItem?.effectiveConfig]);
   const executionData = dashboard.data?.execution;
   const hasExecutionData = executionData !== undefined;
   // bug.5209: undefined = stats unavailable, so every row Open renders "—".
@@ -216,6 +310,12 @@ export function ExecutionActivityCard({
     return map;
   }, [executionData?.maker_condition_stats]);
   const isPaperAccount = dashboard.data?.overview?.account_kind === "paper";
+  const accountMode: "live" | "paper" | undefined =
+    dashboard.data?.overview?.account_kind === "paper"
+      ? "paper"
+      : dashboard.data?.overview?.account_kind === "privy_live"
+        ? "live"
+        : undefined;
   const actionsAllowed =
     dashboard.data?.facts?.positions?.actionsAllowed === true;
   useEffect(() => {
@@ -298,6 +398,35 @@ export function ExecutionActivityCard({
               Our Markets &amp; Positions
             </CardTitle>
             <SnapshotAgeLabel />
+            {activeSlate?.selectorVersion ? (
+              <span className="font-mono text-[11px] text-muted-foreground/70">
+                {activeSlate.selectorVersion}
+              </span>
+            ) : null}
+            {slateAlgoItems.length > 1 ? (
+              <ToggleGroup
+                type="single"
+                size="sm"
+                variant="outline"
+                value={activeAlgoItem?.algorithmId ?? ""}
+                onValueChange={(value) => {
+                  if (value) setSelectedSlateAlgorithmId(value);
+                }}
+                aria-label="Filter slate by algorithm"
+              >
+                {slateAlgoItems.map((item) => (
+                  <ToggleGroupItem
+                    key={item.algorithmId}
+                    value={item.algorithmId}
+                    className="px-2 text-[11px]"
+                  >
+                    {item.algorithmId === REWARDS_MAKER_ALGORITHM_ID
+                      ? "Rewards maker"
+                      : "Market maker"}
+                  </ToggleGroupItem>
+                ))}
+              </ToggleGroup>
+            ) : null}
           </div>
 
           <ToggleGroup
@@ -354,7 +483,7 @@ export function ExecutionActivityCard({
         ) : (
           <MarketGroupsPanel
             groups={executionData?.market_groups ?? []}
-            slate={makerSlate}
+            slate={activeSlate}
             makerStatsByCondition={makerStatsByCondition}
             maxTargetedMarkets={maxTargetedMarkets}
             warnings={executionData?.warnings ?? []}
@@ -362,6 +491,10 @@ export function ExecutionActivityCard({
             isLoading={isExecutionLoading}
             interval={dashboard.interval}
             onIntervalChange={dashboard.setInterval}
+            selectedConditionId={selectedConditionId}
+            onSelectConditionId={onSelectConditionId}
+            accountMode={accountMode}
+            renderSelectedMarket={renderSelectedMarket}
           />
         )}
       </CardContent>
@@ -379,6 +512,10 @@ function MarketGroupsPanel({
   isLoading,
   interval,
   onIntervalChange,
+  selectedConditionId,
+  onSelectConditionId,
+  accountMode,
+  renderSelectedMarket,
 }: {
   groups: readonly WalletExecutionMarketGroup[];
   slate: PolyAlgorithmSlate | null;
@@ -391,6 +528,16 @@ function MarketGroupsPanel({
   isLoading: boolean;
   interval: PolyWalletOverviewInterval;
   onIntervalChange: (interval: PolyWalletOverviewInterval) => void;
+  selectedConditionId?: string | null | undefined;
+  onSelectConditionId?: ((conditionId: string) => void) | undefined;
+  accountMode?: "live" | "paper" | undefined;
+  renderSelectedMarket?:
+    | ((args: {
+        conditionId: string;
+        row: MarketsTableRowGroup | null;
+        mode: "live" | "paper" | undefined;
+      }) => ReactNode)
+    | undefined;
 }): ReactElement {
   const [statusFilter, setStatusFilter] = useState<OurMarketsStageFilter>("all");
   const [showBench, setShowBench] = useState(false);
@@ -417,6 +564,48 @@ function MarketGroupsPanel({
     [groups, slate, makerStatsByCondition, maxTargetedMarkets]
   );
 
+  const topKUpcomingRows = upcomingRows.filter(
+    (row) => row.slate?.isTargetedTopK !== false
+  );
+  const benchCount = upcomingRows.length - topKUpcomingRows.length;
+  const displayedUpcomingRows = showBench ? upcomingRows : topKUpcomingRows;
+  const activeSlotsCount = slate?.counts.active ?? 0;
+  const allTargetedSlotsActive =
+    maxTargetedMarkets !== null &&
+    maxTargetedMarkets > 0 &&
+    activeSlotsCount >= maxTargetedMarkets;
+  const displayedRows =
+    statusFilter === "active"
+      ? activeRows
+      : statusFilter === "holding"
+        ? holdingRows
+        : statusFilter === "upcoming"
+        ? displayedUpcomingRows
+        : allRows;
+  const activeTabRows = statusFilter === "closed" ? closedRows : displayedRows;
+  const resolvedConditionId = useMemo(() => {
+    if (isValidConditionId(selectedConditionId)) {
+      return selectedConditionId.toLowerCase();
+    }
+    for (const pool of [activeTabRows, allRows, closedRows]) {
+      for (const row of pool) {
+        const cid = firstValidConditionId(row);
+        if (cid) return cid;
+      }
+    }
+    return null;
+  }, [selectedConditionId, activeTabRows, allRows, closedRows]);
+  const resolvedRow = useMemo(() => {
+    if (!resolvedConditionId) return null;
+    for (const pool of [activeTabRows, allRows, closedRows]) {
+      const matched = pool.find((r) =>
+        rowHasConditionId(r, resolvedConditionId)
+      );
+      if (matched) return matched;
+    }
+    return null;
+  }, [resolvedConditionId, activeTabRows, allRows, closedRows]);
+
   if (!isLoading && !hasData) {
     return (
       <p className="px-5 py-6 text-center text-muted-foreground text-sm">
@@ -437,24 +626,6 @@ function MarketGroupsPanel({
   const closedInventoryUnavailable =
     exposureUnavailable ||
     warnings.some((warning) => CLOSED_POSITION_UNAVAILABLE_CODES.has(warning.code));
-  const topKUpcomingRows = upcomingRows.filter(
-    (row) => row.slate?.isTargetedTopK !== false
-  );
-  const benchCount = upcomingRows.length - topKUpcomingRows.length;
-  const displayedUpcomingRows = showBench ? upcomingRows : topKUpcomingRows;
-  const activeSlotsCount = slate?.counts.active ?? 0;
-  const allTargetedSlotsActive =
-    maxTargetedMarkets !== null &&
-    maxTargetedMarkets > 0 &&
-    activeSlotsCount >= maxTargetedMarkets;
-  const displayedRows =
-    statusFilter === "active"
-      ? activeRows
-      : statusFilter === "holding"
-        ? holdingRows
-        : statusFilter === "upcoming"
-        ? displayedUpcomingRows
-        : allRows;
 
   return (
     <div className="space-y-3 px-5 pb-4">
@@ -540,6 +711,22 @@ function MarketGroupsPanel({
             ) : null}
           </div>
         </div>
+        {renderSelectedMarket
+          ? isLoading && !hasData
+            ? (
+                <div
+                  aria-hidden="true"
+                  className="min-h-[340px] animate-pulse rounded-xl border border-white/[0.08] bg-[#0b0e14]"
+                />
+              )
+            : resolvedConditionId
+              ? renderSelectedMarket({
+                  conditionId: resolvedConditionId,
+                  row: resolvedRow,
+                  mode: accountMode,
+                })
+              : null
+          : null}
         {statusFilter === "closed" ? (
           <>
             <TimeWindowHeader
@@ -560,6 +747,8 @@ function MarketGroupsPanel({
                 isLoading={isLoading}
                 showCopyColumns={false}
                 showSlateColumns
+                selectedConditionId={resolvedConditionId}
+                onSelectConditionId={onSelectConditionId}
                 emptyMessage="No closed markets in this window."
               />
             )}
@@ -585,6 +774,8 @@ function MarketGroupsPanel({
               isLoading={isLoading}
               showCopyColumns={false}
               showSlateColumns
+              selectedConditionId={resolvedConditionId}
+              onSelectConditionId={onSelectConditionId}
               emptyMessage={
                 statusFilter === "upcoming"
                   ? benchCount > 0 && !showBench && allTargetedSlotsActive

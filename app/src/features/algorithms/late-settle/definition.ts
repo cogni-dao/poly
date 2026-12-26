@@ -17,7 +17,9 @@ import {
 	type RegisteredAlgorithmDefinition,
 	schemaParser,
 } from "../contract";
+import type { AlgorithmMarketTraceInput } from "../market-trace-types";
 import { LATE_SETTLE_CONTROL } from "./control";
+import { projectLateSettleTrace } from "./market-trace";
 import {
 	joinLateSettleInput,
 	LATE_SETTLE_INPUT_CONTRACT_V1,
@@ -156,6 +158,11 @@ export const lateSettleDefinition: AlgorithmDefinition<
 		LateSettleConfigSchema as z.ZodType<LateSettleConfig>,
 	),
 	decide: lateSettleDecision,
+	projectMarketTrace: (input: AlgorithmMarketTraceInput) =>
+		projectLateSettleTrace(input, (raw) => {
+			const parsed = LateSettleConfigSchema.safeParse(raw);
+			return parsed.success ? (parsed.data as LateSettleConfig) : null;
+		}),
 	splitInput: splitLateSettleInput,
 	joinInput(facts: unknown, runFacts: unknown) {
 		return joinLateSettleInput(

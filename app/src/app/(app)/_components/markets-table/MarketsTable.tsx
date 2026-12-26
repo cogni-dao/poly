@@ -61,9 +61,22 @@ export type MarketsTableProps = {
   showSlateColumns?: boolean | undefined;
   statusFilter?: StatusFilter | undefined;
   emptyMessage?: string | undefined;
+  selectedConditionId?: string | null | undefined;
+  onSelectConditionId?: ((conditionId: string) => void) | undefined;
 };
 
 const NARROW_QUERY = "(max-width: 639px)";
+
+function primaryConditionIdForRow(group: MarketsTableRowGroup): string | null {
+  const candidate =
+    group.marketLines?.[0]?.conditionId ??
+    group.slate?.conditionId ??
+    group.lines[0]?.conditionId ??
+    null;
+  return typeof candidate === "string" && /^0x[0-9a-fA-F]{64}$/.test(candidate)
+    ? candidate.toLowerCase()
+    : null;
+}
 
 /** True below 640 px. The table mounts client-side, so this is safe at render. */
 function isNarrowViewport(): boolean {
@@ -134,6 +147,8 @@ export function MarketsTable({
   showSlateColumns = false,
   statusFilter = "live",
   emptyMessage,
+  selectedConditionId,
+  onSelectConditionId,
 }: MarketsTableProps): ReactElement {
   const data = useMemo(
     () => (groups ? groups.filter((g) => g.status === statusFilter) : []),
@@ -221,8 +236,22 @@ export function MarketsTable({
   }, [data.length]);
 
   const tableMeta = useMemo<MarketsTableMeta>(
-    () => ({ nowMs, mounted, statusFilter, showCopyColumns }),
-    [nowMs, mounted, statusFilter, showCopyColumns]
+    () => ({
+      nowMs,
+      mounted,
+      statusFilter,
+      showCopyColumns,
+      selectedConditionId,
+      onSelectConditionId,
+    }),
+    [
+      nowMs,
+      mounted,
+      statusFilter,
+      showCopyColumns,
+      selectedConditionId,
+      onSelectConditionId,
+    ]
   );
 
   const table = useReactTable({
@@ -246,11 +275,19 @@ export function MarketsTable({
 
   return (
     <div className="flex flex-col gap-2">
-      <DataGrid
+      <DataGrid<MarketsTableRowGroup>
         table={table}
         recordCount={data.length}
         isLoading={isLoading}
         loadingMode="skeleton"
+        {...(onSelectConditionId
+          ? {
+              onRowClick: (group: MarketsTableRowGroup) => {
+                const cid = primaryConditionIdForRow(group);
+                if (cid) onSelectConditionId(cid);
+              },
+            }
+          : {})}
         tableLayout={{
           headerSticky: true,
           headerBackground: true,
