@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/algorithms/selectors/rewards-ranker`
+ * Purpose: Public barrel for the pure versioned `rewards-ranker` selector.
+ * Scope: Re-exports only. Zero I/O, no clock, no algorithm-family or guard imports.
+ * Side-effects: none
+ * Links: https://poly.cognidao.org/knowledge/market-selector-versions,
+ *   work/items/task.1791071197
+ * @public
+ */
+
+export const REWARDS_RANKER_SELECTOR_ID = "rewards-ranker";
+
+export {
+	computeAnonymousPoolScoreProxy,
+	computeJumpRiskSummary,
+	computeQuadraticDistanceFactor,
+	type JumpRiskSummary,
+	REWARDS_RANKER_CONFIG,
+	REWARDS_RANKER_VERSION,
+	type RewardsBookLevel,
+	type RewardsCandidateCategory,
+	type RewardsCandidateInput,
+	type RewardsCandidateMetrics,
+	type RewardsExclusionReason,
+	type RewardsPricePoint,
+	type RewardsRankedMarket,
+	type RewardsRankerConfig,
+	type RewardsRankRequest,
+	type RewardsRankResult,
+	rankRewardsMarkets,
+} from "./rules/rank-rewards";
+export {
+	REWARDS_RANKER_ABSENT_VERSION,
+	REWARDS_RANKER_LATEST_VERSION,
+	REWARDS_RANKER_VERSIONS,
+	type RewardsRankerVersion,
+	rankRewardsAtVersion,
+	resolveRewardsRankerVersion,
+} from "./versions";

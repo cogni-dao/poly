@@ -373,6 +373,9 @@ export const EVENT_NAMES = {
 	// one line per public snapshot request.
 	POLY_VOLATILITY_SCAN: "poly.volatility.scan",
 	POLY_VOLATILITY_SNAPSHOT_COMPLETE: "poly.volatility.snapshot.complete",
+	// MM-A Liquidity Rewards Scanner (liquidity-rewards-roadmap R1a, task.1791071197).
+	POLY_REWARDS_SCAN: "poly.rewards.scan",
+	POLY_REWARDS_CANDIDATES_COMPLETE: "poly.rewards.candidates.complete",
 	// Multi-venue Kalshi read-only stream and public SSE endpoint (task.1791071344): zero secrets/PEMs/raw IPs.
 	POLY_KALSHI_STREAM_STATE: "poly.kalshi.stream.state",
 	POLY_VOLATILITY_STREAM_CONNECT: "poly.volatility.stream.connect",
