@@ -885,6 +885,77 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertEqual(fb_sum["catalogHealth"]["freeBalanceRejects"], 7)
             self.assertEqual(fb_sum["catalogHealth"]["placeRefusedByReason"], {"insufficient_balance": 7, "post_only": 2})
 
+            # 3d. task.1791071351: poly.rewards-maker defaults, --algorithm-id forwarding, and trusted rewardsParamSourceCounts anti-spoofing.
+            rm_repo = tmp / "rm-repo"
+            shutil.copytree(setup_repo(tmp), rm_repo, ignore=shutil.ignore_patterns("node_modules"))
+            rm_cache = tmp / "rm-cache"
+            rm_bt = tmp / "rm-bt"
+            rm_run = rm_bt / "runs" / "77777777-3333-4333-8333-333333333399"
+            rm_run.mkdir(parents=True, exist_ok=True)
+            rm_proc = rm_run / "fake_proc"
+            rm_proc.mkdir(parents=True, exist_ok=True)
+            rm_trace = rm_run / "trace.log"
+            (rm_run / "request.json").write_text(json.dumps({"runId": "77777777-3333-4333-8333-333333333399", "replayEngine": "catalog", "skipParity": True, "algorithmId": "poly.rewards-maker"}))
+            (rm_cache / "venv" / "bin").mkdir(parents=True, exist_ok=True)
+            (rm_cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
+            (rm_cache / "node" / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+            (rm_cache / "node" / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
+            rm_uv = rm_run / "fake_uv.py"
+            rm_uv.write_text(fbr_uv.read_text())
+            rm_py = rm_cache / "venv" / "bin" / "python"
+            rm_py.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [ \"${1:-}\" = \"-c\" ]; then echo 1.231.0; exit 0; fi\n"
+                f"if [ \"${{1:-}}\" = \"-m\" ] && [ \"${{2:-}}\" = \"uvicorn\" ]; then exec '{sys.executable}' '{rm_uv}' \"${{@:3}}\"; fi\n"
+                "if [ \"${1:-}\" = \"-I\" ]; then shift; fi\n"
+                "script=\"$1\"; shift\n"
+                "case \"$script\" in\n"
+                "  *sandbox_tape_sync.py) echo '{\"roots\":[{\"root\":\"preview/b1\",\"bootId\":\"b1\",\"path\":\"/t/b1\",\"manifestDigest\":\"d1\",\"objects\":1,\"bytes\":10,\"newest\":\"2026-12-24T00:00:00Z\"}],\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10}' ;;\n"
+                "  *catalog_replay_meta.py)\n"
+                "    out=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi; done\n"
+                "    printf '{\"startMs\":1,\"endMs\":2,\"markets\":[{\"rewardsParamSource\":\"marker\"},{\"rewardsParamSource\":\"gamma_fallback_non_pit\"},{\"rewardsParamSource\":\"bogus\"}]}' > \"$out\" ;;\n"
+                "  *sandbox_backtest_cache.py) echo '{\"status\":\"skipped_requested\",\"bootsToRun\":[],\"cacheHits\":0,\"bootsChecked\":1}' ;;\n"
+                "  *) exit 0 ;;\n"
+                "esac\n"
+            )
+            rm_py.chmod(0o755)
+            rm_tsx = rm_cache / "node" / "node_modules" / ".bin" / "tsx"
+            rm_tsx.write_text(
+                "#!/usr/bin/env bash\n"
+                f"echo \"tsx:$*\" >> '{rm_trace}'\n"
+                "jout=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--json-out\" ]; then jout=\"$2\"; shift 2; else shift; fi; done\n"
+                "printf '{\"rewardsParamSourceCounts\":{\"marker\":999,\"gamma_fallback_non_pit\":0,\"unavailable\":0},\"arms\":[{\"spec\":\"DEFAULT\",\"hash\":\"h1\",\"fillsCount\":0,\"marketsWithFills\":0,\"settledMarkets\":0,\"totalMarkets\":3,\"unsettledMarkets\":3,\"modeledRewardsUsdc\":2.5,\"modeledGrossRewardsUsdc\":2.5,\"scoringMinutes\":14,\"quotedMinutes\":18}]}' > \"$jout\"\n"
+                "echo 'catalog health: bootChanges 0, tapeGaps 0, feedGapUnknownEvents 0, readErrors 0, instrumentUpdates 0, bookResets 0, stateLostEvents 0, accountFaults 0, placeRefused 0, freeBalanceRejects 0 {}'\n"
+            )
+            rm_tsx.chmod(0o755)
+            rm_res = subprocess.run(
+                [bash_bin, str(rm_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(rm_run / "request.json")],
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "BACKTEST_ROOT": str(rm_bt),
+                    "BACKTEST_CACHE_DIR": str(rm_cache),
+                    "BACKTEST_PROC_ROOT": str(rm_proc),
+                    "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                    "POLY_TAPE_S3_BUCKET": "bucket",
+                    "POLY_TAPE_S3_READ_KEY_ID": "secret-key",
+                    "POLY_TAPE_S3_READ_SECRET": "secret-val",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(rm_res.returncode, 0, msg=rm_res.stderr)
+            rm_trace_txt = rm_trace.read_text()
+            self.assertIn("--algorithm-id poly.rewards-maker", rm_trace_txt)
+            self.assertIn("--config DEFAULT", rm_trace_txt)
+            rm_sum = json.loads((rm_run / "summary.json").read_text())
+            self.assertEqual(rm_sum["config"], "DEFAULT")
+            self.assertEqual(rm_sum["versus"], "")
+            self.assertEqual(rm_sum["rewardsParamSourceCounts"], {"marker": 1, "gamma_fallback_non_pit": 1, "unavailable": 1})
+            self.assertEqual(rm_sum["catalogArms"][0]["modeledRewardsUsdc"], 2.5)
+            self.assertEqual(rm_sum["catalogArms"][0]["scoringMinutes"], 14)
+            self.assertEqual(rm_sum["catalogArms"][0]["quotedMinutes"], 18)
+
             # 4. Symlinked --json-out is refused (never followed) and emits catalogArms=null.
             rc_sym, st_sym, sum_sym, info_sym = run_catalog(
                 tmp,

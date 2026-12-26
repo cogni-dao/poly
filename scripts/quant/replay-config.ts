@@ -15,6 +15,11 @@ import { MarketMakerConfigSchema } from "../../app/src/features/algorithms/marke
 import type { MarketMakerEntryConfig } from "../../app/src/features/algorithms/market-maker/entry-config";
 import type { MarketMakerConfig } from "../../app/src/features/algorithms/market-maker/planner/plan";
 import { getMarketMakerPreset } from "../../app/src/features/algorithms/market-maker/presets";
+import { RewardsMakerConfigSchema } from "../../app/src/features/algorithms/rewards-maker/definition";
+import {
+	DEFAULT_REWARDS_MAKER_CONFIG,
+	type RewardsMakerConfig,
+} from "../../app/src/features/algorithms/rewards-maker/planner/plan";
 import { parseConfigSpec } from "./planner-replay-lib";
 
 /**
@@ -106,6 +111,41 @@ export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
 	const parsed = MarketMakerConfigSchema.parse(merged);
 	return {
 		config: parsed as MarketMakerConfig,
+		hash: hashCanonical(parsed),
+		overrides,
+	};
+}
+
+export interface ResolvedRewardsMakerReplayConfig {
+	readonly config: RewardsMakerConfig;
+	readonly hash: string;
+	readonly overrides: Record<string, number | boolean | string>;
+}
+
+/** Resolve `"DEFAULT[,k=v...]"` for `poly.rewards-maker` hosted catalog replays. */
+export function resolveRewardsMakerReplayConfig(
+	spec: string,
+): ResolvedRewardsMakerReplayConfig {
+	const { presetId, overrides } = parseConfigSpec(spec);
+	if (presetId !== "DEFAULT") {
+		throw new Error(
+			`unknown rewards-maker preset "${presetId}"; expected "DEFAULT"`,
+		);
+	}
+	const merged: Record<string, unknown> = { ...DEFAULT_REWARDS_MAKER_CONFIG };
+	for (const [key, value] of Object.entries(overrides)) {
+		if (value === "unset") {
+			if (!Object.hasOwn(DEFAULT_REWARDS_MAKER_CONFIG, key)) {
+				throw new Error(`cannot unset "${key}": not set on preset "DEFAULT"`);
+			}
+			delete merged[key];
+		} else {
+			merged[key] = value;
+		}
+	}
+	const parsed = RewardsMakerConfigSchema.parse(merged);
+	return {
+		config: parsed as RewardsMakerConfig,
 		hash: hashCanonical(parsed),
 		overrides,
 	};

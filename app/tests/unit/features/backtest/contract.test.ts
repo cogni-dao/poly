@@ -732,4 +732,86 @@ describe("replayEngine and catalogHealth contract (task.1791071270, task.1791071
 		expect(parseBacktestIncludeParam(["bogus"]).ok).toBe(false);
 		expect(parseBacktestIncludeParam(["markets", "fills"]).ok).toBe(false);
 	});
+
+	it("handles algorithmId defaults, legacy rejection, digest compat, rewards summary fields, and expanded allowlist", () => {
+		const mmOmitted = BacktestStartInputSchema.parse({});
+		const mmExplicit = BacktestStartInputSchema.parse({
+			algorithmId: "poly.market-maker.two-sided",
+		});
+		expect(mmOmitted.config).toBe(mmExplicit.config);
+		expect(mmOmitted.versus).toBe(mmExplicit.versus);
+		expect(computeRequestDigest(mmOmitted, null)).not.toBe(
+			computeRequestDigest(mmExplicit, null),
+		);
+
+		const rmDefault = BacktestStartInputSchema.parse({
+			algorithmId: "poly.rewards-maker",
+		});
+		expect(rmDefault.config).toBe("DEFAULT");
+		expect(rmDefault.versus).toBe("");
+		expect(rmDefault.replayEngine).toBe("catalog");
+		expect(
+			BacktestStartInputSchema.safeParse({
+				algorithmId: "poly.rewards-maker",
+				replayEngine: "legacy",
+			}).success,
+		).toBe(false);
+
+		const manifest = buildBacktestManifest({
+			runId: "11111111-1111-4111-8111-111111111111",
+			createdAt: "2026-12-26T00:00:00Z",
+			input: rmDefault,
+			patchSha256: null,
+			patchedFiles: [],
+			requestDigest: computeRequestDigest(rmDefault, null),
+		});
+		expect(manifest.algorithmId).toBe("poly.rewards-maker");
+		const omittedManifest = buildBacktestManifest({
+			runId: "11111111-1111-4111-8111-111111111111",
+			createdAt: "2026-12-26T00:00:00Z",
+			input: mmOmitted,
+			patchSha256: null,
+			patchedFiles: [],
+			requestDigest: computeRequestDigest(mmOmitted, null),
+		});
+		expect("algorithmId" in omittedManifest).toBe(false);
+
+		expect(
+			BacktestCatalogArmSummarySchema.parse({
+				spec: "DEFAULT",
+				hash: "a".repeat(64),
+				fillsCount: 0,
+				marketsWithFills: 0,
+				settledMarkets: 0,
+				totalMarkets: 1,
+				settledNetUsdc: 0,
+				unsettledMarkets: 1,
+				markout60sMeanCents: null,
+				markout300sMeanCents: null,
+				feesUsdc: 0,
+				makerRebateUsdc: 0,
+				modeledRewardsUsdc: 1.5,
+				modeledGrossRewardsUsdc: 1.5,
+				scoringMinutes: 12,
+				quotedMinutes: 15,
+			}).modeledRewardsUsdc,
+		).toBe(1.5);
+
+		expect(
+			BacktestSummarySchema.shape.rewardsParamSourceCounts.parse({
+				marker: 5,
+				gamma_fallback_non_pit: 2,
+				unavailable: 1,
+			}),
+		).toEqual({ marker: 5, gamma_fallback_non_pit: 2, unavailable: 1 });
+
+		const rmPatch = makePatch(
+			"app/src/features/algorithms/rewards-maker/planner/plan.ts",
+		);
+		const rrPatch = makePatch(
+			"app/src/features/algorithms/selectors/rewards-ranker/rules/rank-rewards.ts",
+		);
+		expect(validateCandidatePatch(rmPatch).ok).toBe(true);
+		expect(validateCandidatePatch(rrPatch).ok).toBe(true);
+	});
 });

@@ -50,9 +50,9 @@ from typing import Annotated, Any, AsyncIterator, Literal, Optional, Union
 
 import httpx
 import nautilus_trader
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError, field_validator
 
 from paper_engine import (
     ENGINE_NAME,
@@ -181,6 +181,14 @@ class ReplayAdvanceRequest(BaseModel):
     max_depth_samples_per_token: StrictInt = Field(16, ge=1, le=64)
     open_orders_accounts: Optional[list[str]] = Field(None, max_length=64)
     fill_cursors: Optional[dict[str, StrictInt]] = None
+    include_l2_band_cents: Optional[float] = Field(None, gt=0, le=25.0, allow_inf_nan=False)
+
+    @field_validator("include_l2_band_cents", mode="before")
+    @classmethod
+    def _reject_bool_l2_band(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("include_l2_band_cents must be a finite number, not a boolean")
+        return v
 
 
 class ReplayCancelCommand(BaseModel):
@@ -511,9 +519,14 @@ async def clob_closed_probe(condition_id: str) -> bool:
 from catalog_feed import bid_depth_within_2c as _bid_depth_within_2c
 
 
-def _snapshot_books(the_feed: Any) -> tuple[list[str], dict[str, dict[str, Any]]]:
+def _snapshot_books(
+    the_feed: Any, include_l2_band_cents: Optional[float] = None
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
     subscribed = sorted(the_feed._state().subscribed, key=str)
     books: dict[str, dict[str, Any]] = {}
+    include_l2 = include_l2_band_cents is not None
+    if include_l2:
+        from catalog_feed import book_levels_within_band
     for iid in subscribed:
         if not the_feed.book_ready(iid):
             continue
@@ -525,7 +538,7 @@ def _snapshot_books(the_feed: Any) -> tuple[list[str], dict[str, dict[str, Any]]
         bid_sz = book.best_bid_size()
         ask_sz = book.best_ask_size()
         bid_val = bid_px.as_double() if bid_px is not None else None
-        books[str(iid)] = {
+        entry: dict[str, Any] = {
             "bid": bid_val,
             "ask": ask_px.as_double() if ask_px is not None else None,
             "bid_size": bid_sz.as_double() if bid_sz is not None else None,
@@ -533,6 +546,11 @@ def _snapshot_books(the_feed: Any) -> tuple[list[str], dict[str, dict[str, Any]]
             "bid_depth_2c": _bid_depth_within_2c(book, bid_val),
             "epoch": the_feed.epoch(iid),
         }
+        if include_l2:
+            l2_bids, l2_asks = book_levels_within_band(book, float(include_l2_band_cents))
+            entry["l2_bids"] = l2_bids
+            entry["l2_asks"] = l2_asks
+        books[str(iid)] = entry
     return [str(iid) for iid in subscribed], books
 
 
@@ -798,7 +816,7 @@ def create_app(
                 "read_error_count": len(the_feed.read_errors),
             }
             if req.include_state:
-                subscribed, books = _snapshot_books(the_feed)
+                subscribed, books = _snapshot_books(the_feed, include_l2_band_cents=req.include_l2_band_cents)
                 out["subscribed"] = subscribed
                 out["books"] = books
             if req.depth_sample_ms is not None and hasattr(the_feed, "drain_depth_frames"):
@@ -843,12 +861,18 @@ def create_app(
             return out
 
     @app.get("/replay/state-v1")
-    async def replay_state() -> dict[str, Any]:
+    async def replay_state(
+        include_l2_band_cents: Optional[float] = Query(None, gt=0, le=25.0, allow_inf_nan=False),
+    ) -> dict[str, Any]:
         if app.state.feed_mode != "catalog":
             raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
+        if include_l2_band_cents is not None and (
+            isinstance(include_l2_band_cents, bool) or not math.isfinite(include_l2_band_cents)
+        ):
+            raise HTTPException(status_code=422, detail="invalid_include_l2_band_cents")
         async with _replay_guard():
             the_feed = venue_of().feed
-            subscribed, books = _snapshot_books(the_feed)
+            subscribed, books = _snapshot_books(the_feed, include_l2_band_cents=include_l2_band_cents)
             return {
                 "now_ns": the_feed.now_ns(),
                 "boot_id": the_feed.active_boot,

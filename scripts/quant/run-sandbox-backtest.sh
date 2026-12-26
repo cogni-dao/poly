@@ -444,8 +444,16 @@ ENV_PREFIX="$(jq -r '.envPrefix // "preview/"' "$REQUEST_FILE")"
 BOOT_ID="$(jq -r '.bootId // ""' "$REQUEST_FILE")"
 SINCE_HOURS="$(jq -r '.sinceHours // 24' "$REQUEST_FILE")"
 MAX_ROOTS="$(jq -r '.maxRoots // 200' "$REQUEST_FILE")"
-CONFIG="$(jq -r '.config // "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96"' "$REQUEST_FILE")"
-VERSUS="$(jq -r 'if has("versus") then (.versus // "") else "R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched" end' "$REQUEST_FILE")"
+ALGORITHM_ID="$(jq -r 'if has("algorithmId") and .algorithmId != null then .algorithmId else "poly.market-maker.two-sided" end' "$REQUEST_FILE")"
+DEFAULT_CONFIG_MM="R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96"
+DEFAULT_VERSUS_MM="R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched"
+if [ "$ALGORITHM_ID" = "poly.rewards-maker" ]; then
+  CONFIG="$(jq -r 'if has("config") and .config != null then .config else "DEFAULT" end' "$REQUEST_FILE")"
+  VERSUS="$(jq -r 'if has("versus") and .versus != null then .versus else "" end' "$REQUEST_FILE")"
+else
+  CONFIG="$(jq -r --arg d "$DEFAULT_CONFIG_MM" 'if has("config") and .config != null then .config else $d end' "$REQUEST_FILE")"
+  VERSUS="$(jq -r --arg d "$DEFAULT_VERSUS_MM" 'if has("versus") and .versus != null then .versus else $d end' "$REQUEST_FILE")"
+fi
 HEAP_MB="$(jq -r '.heapMb // 2048' "$REQUEST_FILE")"
 WAVE_MB="$(jq -r '.waveMb // 768' "$REQUEST_FILE")"
 CYCLE_MS="$(jq -r '.cycleMs // 5000' "$REQUEST_FILE")"
@@ -469,7 +477,8 @@ PATCHED_FILES_JSON="$(jq -c '.patchedFiles // []' "$REQUEST_FILE")"
 [[ "$BOOT_ID" =~ ^[A-Za-z0-9._-]*$ ]] && [ "$BOOT_ID" != "." ] && [[ "$BOOT_ID" != *..* ]] || fail_with "invalid_request" "bootId has invalid characters" 1
 [[ "$SINCE_HOURS" =~ ^[0-9]+$ ]] && [ "$SINCE_HOURS" -ge 0 ] && [ "$SINCE_HOURS" -le 720 ] || fail_with "invalid_request" "sinceHours must be 0..720" 1
 [[ "$MAX_ROOTS" =~ ^[0-9]+$ ]] && [ "$MAX_ROOTS" -ge 1 ] && [ "$MAX_ROOTS" -le 200 ] || fail_with "invalid_request" "maxRoots must be 1..200" 1
-[[ "$CONFIG;$VERSUS" =~ ^[A-Za-z0-9.,=_\;-]+$ ]] || fail_with "invalid_request" "config/versus contain disallowed characters" 1
+[ "$ALGORITHM_ID" = "poly.market-maker.two-sided" ] || [ "$ALGORITHM_ID" = "poly.rewards-maker" ] || fail_with "invalid_request" "algorithmId must be poly.market-maker.two-sided or poly.rewards-maker" 1
+[ -n "$CONFIG" ] && [[ "$CONFIG;$VERSUS" =~ ^[A-Za-z0-9.,=_\;-]+$ ]] || fail_with "invalid_request" "config/versus contain disallowed characters" 1
 [[ "$HEAP_MB" =~ ^[0-9]+$ ]] && [ "$HEAP_MB" -ge 512 ] && [ "$HEAP_MB" -le 2560 ] || fail_with "invalid_request" "heapMb must be 512..2560" 1
 [[ "$WAVE_MB" =~ ^[0-9]+$ ]] && [ "$WAVE_MB" -ge 64 ] && [ "$WAVE_MB" -le 1024 ] || fail_with "invalid_request" "waveMb must be 64..1024" 1
 [[ "$CYCLE_MS" =~ ^[0-9]+$ ]] && [ "$CYCLE_MS" -ge 1000 ] && [ "$CYCLE_MS" -le 60000 ] || fail_with "invalid_request" "cycleMs must be 1000..60000" 1
@@ -1474,6 +1483,7 @@ except Exception:
     BUNDLE_META_REAL="${BUNDLE_DIR_REAL}/inputs/catalog-meta.json"
     if [ "$SHARD_COUNT" -eq 1 ]; then
       catalog_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${BUNDLE_DIR_REAL}" "--allow-fs-read=${OUT_DIR_REAL}" "--allow-fs-write=${OUT_DIR_REAL}" "${BUNDLE_DIR_REAL}/catalog-replay.mjs" --sidecar-url "${CATALOG_URLS[0]}" --meta "$BUNDLE_META_REAL" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
+      if [ "$ALGORITHM_ID" = "poly.rewards-maker" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
       if [ -n "$CONDITIONS_FILE" ]; then
         BUNDLE_COND_JSON="${CANDIDATE_INPUTS_DIR}/conditions.json"
         copy_clean_input_file "$CONDITIONS_FILE" "$BUNDLE_COND_JSON"
@@ -1489,10 +1499,12 @@ except Exception:
       done
       CONDS_CSV="$(IFS=,; echo "${BUNDLE_COND_FILES[*]}")"
       catalog_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${BUNDLE_DIR_REAL}" "--allow-fs-read=${OUT_DIR_REAL}" "--allow-fs-write=${OUT_DIR_REAL}" "${BUNDLE_DIR_REAL}/catalog-replay.mjs" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$BUNDLE_META_REAL" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
+      if [ "$ALGORITHM_ID" = "poly.rewards-maker" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
     fi
     verify_clean_permission_dirs "$BUNDLE_DIR_REAL" "$OUT_DIR_REAL"
   elif [ "$SHARD_COUNT" -eq 1 ]; then
     catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "${CATALOG_URLS[0]}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
+    if [ "$ALGORITHM_ID" = "poly.rewards-maker" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
     if [ -n "$CONDITIONS_FILE" ]; then
       catalog_cmd+=(--conditions-file "$CONDITIONS_FILE")
     fi
@@ -1500,6 +1512,7 @@ except Exception:
     URLS_CSV="$(IFS=,; echo "${CATALOG_URLS[*]}")"
     CONDS_CSV="$(IFS=,; echo "${CATALOG_COND_FILES[*]}")"
     catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
+    if [ "$ALGORITHM_ID" = "poly.rewards-maker" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
   fi
 
   kill_pid_tree() {
@@ -1796,13 +1809,24 @@ try:
             "feesUsdc": fin(arm.get("feesUsdc")),
             "makerRebateUsdc": fin(arm.get("makerRebateUsdc")),
         }
-        for opt_k in ("cycles", "postOnlyRejects", "hedgeCapBound"):
+        for opt_k in ("cycles", "postOnlyRejects", "hedgeCapBound", "scoringMinutes", "quotedMinutes"):
             if opt_k in arm and arm[opt_k] is not None:
                 v = nn_int(arm[opt_k])
                 if v is None:
                     print("null")
                     sys.exit(0)
                 entry[opt_k] = v
+        for opt_fk in ("modeledRewardsUsdc", "modeledGrossRewardsUsdc"):
+            if opt_fk in arm:
+                fv = arm[opt_fk]
+                if fv is None:
+                    entry[opt_fk] = None
+                else:
+                    cf = fin(fv)
+                    if cf is None:
+                        print("null")
+                        sys.exit(0)
+                    entry[opt_fk] = cf
         if "refusedByReason" in arm and arm["refusedByReason"] is not None:
             raw_reasons = arm["refusedByReason"]
             if not isinstance(raw_reasons, dict):
@@ -2075,6 +2099,32 @@ if [ -f "$REPLAY_JSON" ]; then
   PARITY_JSON="$(jq '{orders: (.orders // null), agree: (.agree // null), filledLive: (.filled_live // null), filledLiveAgree: (.filled_live_agree // null), replayOnlyFills: (.replay_only_fills // null), refusedLive: (.refused_live // null), refusedAgree: (.refused_agree // null), tapeGapCount: (.tape.tape_gap_count // null), readErrorCount: (.tape.read_error_count // null), faults: (.faults // [])}' "$REPLAY_JSON" 2>/dev/null || echo 'null')"
 fi
 
+REWARDS_PARAM_SOURCE_COUNTS_JSON="null"
+if [ "$ALGORITHM_ID" = "poly.rewards-maker" ] && [ -f "$CATALOG_META_JSON" ] && [ ! -L "$CATALOG_META_JSON" ]; then
+  REWARDS_PARAM_SOURCE_COUNTS_JSON="$(python3 -I -c '
+import json, sys
+counts = {"marker": 0, "gamma_fallback_non_pit": 0, "unavailable": 0}
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        meta_obj = json.load(fh)
+    markets = meta_obj.get("markets") if isinstance(meta_obj, dict) else None
+    if isinstance(markets, list):
+        for m in markets:
+            src = m.get("rewardsParamSource") if isinstance(m, dict) else None
+            if src == "marker":
+                counts["marker"] += 1
+            elif src == "gamma_fallback_non_pit":
+                counts["gamma_fallback_non_pit"] += 1
+            else:
+                counts["unavailable"] += 1
+        print(json.dumps(counts))
+    else:
+        print("null")
+except Exception:
+    print("null")
+' "$CATALOG_META_JSON")"
+fi
+
 if [ ! -f "$CATALOG_ARMS_FILE" ]; then
   printf 'null\n' > "$CATALOG_ARMS_FILE"
 fi
@@ -2094,6 +2144,7 @@ jq -nc \
   --argjson catalogHealth "$CATALOG_HEALTH_JSON" \
   --argjson sidecarPeakKb "$SIDECAR_PEAK_KB" \
   --slurpfile catalogArms "$CATALOG_ARMS_FILE" \
+  --argjson rewardsParamSourceCounts "$REWARDS_PARAM_SOURCE_COUNTS_JSON" \
   --argjson waves "$waves" \
   --argjson maxWaveBytes "$max_wave_bytes" \
   --argjson convertPeakKb "$CONVERT_PEAK_KB" \
@@ -2159,7 +2210,7 @@ jq -nc \
     replaySeconds: $replaySeconds,
     startedAt: $startedAt,
     finishedAt: $finishedAt
-  }' > "$tmp_summary"
+  } + (if $rewardsParamSourceCounts != null then {rewardsParamSourceCounts: $rewardsParamSourceCounts} else {} end)' > "$tmp_summary"
 mv "$tmp_summary" "$SUMMARY_FILE"
 
 write_status "done" "done"

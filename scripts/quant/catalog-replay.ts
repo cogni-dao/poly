@@ -43,6 +43,7 @@ import {
 } from "../../app/src/features/algorithms/market-maker/planner/plan";
 import { MARKET_MAKER_PLANNER_DIGEST } from "../../app/src/features/algorithms/market-maker/runtime/planner-digest";
 import {
+	type CatalogAlgorithmId,
 	type CatalogArmResult,
 	type CatalogReplayMeta,
 	type CatalogReplayReport,
@@ -55,7 +56,10 @@ import {
 	runCatalogReplay,
 } from "./catalog-replay-lib";
 import { mean, pairedDifference, pairingLine } from "./planner-replay-lib";
-import { resolveReplayConfig } from "./replay-config";
+import {
+	resolveReplayConfig,
+	resolveRewardsMakerReplayConfig,
+} from "./replay-config";
 
 const CATALOG_NEUTRAL_FACTS = Object.freeze([
 	"account.foreignExposure = [] (no other algorithm in the replay)",
@@ -64,6 +68,7 @@ const CATALOG_NEUTRAL_FACTS = Object.freeze([
 ]);
 
 interface Args {
+	algorithmId: CatalogAlgorithmId;
 	sidecarUrl: string | null;
 	sidecarUrls: string | null;
 	shardConditionsFiles: string | null;
@@ -152,6 +157,7 @@ export function loadConditionsFile(filePath: string): string[] {
 
 export function parseArgs(argv: readonly string[]): Args {
 	const a: Args = {
+		algorithmId: "poly.market-maker.two-sided",
 		sidecarUrl: null,
 		sidecarUrls: null,
 		shardConditionsFiles: null,
@@ -174,7 +180,18 @@ export function parseArgs(argv: readonly string[]): Args {
 			if (x === undefined) throw new Error(`${k} needs a value`);
 			return x;
 		};
-		if (k === "--sidecar-url") a.sidecarUrl = v();
+		if (k === "--algorithm-id") {
+			const val = v();
+			if (
+				val !== "poly.market-maker.two-sided" &&
+				val !== "poly.rewards-maker"
+			) {
+				throw new Error(
+					`invalid --algorithm-id "${val}" (expected poly.market-maker.two-sided or poly.rewards-maker)`,
+				);
+			}
+			a.algorithmId = val;
+		} else if (k === "--sidecar-url") a.sidecarUrl = v();
 		else if (k === "--sidecar-urls") a.sidecarUrls = v();
 		else if (k === "--shard-conditions-files") a.shardConditionsFiles = v();
 		else if (k === "--conditions-file") a.conditionsFile = v();
@@ -219,6 +236,10 @@ export interface CatalogReplayJsonArm {
 	readonly hedgeLotsUnknown: number;
 	readonly feesUsdc: number | null;
 	readonly makerRebateUsdc: number | null;
+	readonly modeledRewardsUsdc?: number | null;
+	readonly modeledGrossRewardsUsdc?: number | null;
+	readonly scoringMinutes?: number;
+	readonly quotedMinutes?: number;
 	readonly finalBalance: CatalogArmResult["finalBalance"];
 	readonly marketsWithFills: number;
 	readonly settledMarkets: number;
@@ -235,7 +256,7 @@ export interface CatalogReplayJsonArm {
 export interface CatalogReplayJsonOutput {
 	readonly schemaVersion: 1;
 	readonly note: typeof REPLAY_CHOOSES_NEVER_JUDGES;
-	readonly plannerDigest: string;
+	readonly plannerDigest: string | null;
 	readonly queueMode: string;
 	readonly cycleMs: number;
 	readonly startingBalanceUsdc: number;
@@ -267,7 +288,7 @@ export function buildCatalogReplayJson(
 		queueMode: string;
 		cycleMs: number;
 		startingBalanceUsdc: number;
-		plannerDigest?: string;
+		plannerDigest?: string | null;
 		markoutsMs?: readonly number[];
 	},
 ): CatalogReplayJsonOutput {
@@ -278,7 +299,10 @@ export function buildCatalogReplayJson(
 	const raw = {
 		schemaVersion: 1 as const,
 		note: REPLAY_CHOOSES_NEVER_JUDGES,
-		plannerDigest: context.plannerDigest ?? MARKET_MAKER_PLANNER_DIGEST,
+		plannerDigest:
+			context.plannerDigest !== undefined
+				? context.plannerDigest
+				: MARKET_MAKER_PLANNER_DIGEST,
 		queueMode: context.queueMode,
 		cycleMs: context.cycleMs,
 		startingBalanceUsdc: context.startingBalanceUsdc,
@@ -316,6 +340,18 @@ export function buildCatalogReplayJson(
 				hedgeLotsUnknown: r.hedgeLotsUnknown,
 				feesUsdc: arm.feesUsdc,
 				makerRebateUsdc: arm.makerRebateUsdc,
+				...(arm.modeledRewardsUsdc !== undefined
+					? { modeledRewardsUsdc: arm.modeledRewardsUsdc }
+					: {}),
+				...(arm.modeledGrossRewardsUsdc !== undefined
+					? { modeledGrossRewardsUsdc: arm.modeledGrossRewardsUsdc }
+					: {}),
+				...(arm.scoringMinutes !== undefined
+					? { scoringMinutes: arm.scoringMinutes }
+					: {}),
+				...(arm.quotedMinutes !== undefined
+					? { quotedMinutes: arm.quotedMinutes }
+					: {}),
 				finalBalance: arm.finalBalance,
 				marketsWithFills: r.markets.filter((m) => m.fills > 0).length,
 				settledMarkets: settled.length,
@@ -456,7 +492,11 @@ function f2(x: number | null): string {
 	return x === null ? "  None" : x.toFixed(2).padStart(6);
 }
 
-function printArm(arm: CatalogArmResult, config: MarketMakerConfig): void {
+function printArm(
+	arm: CatalogArmResult,
+	config: MarketMakerConfig | undefined,
+	isRewardsMaker: boolean,
+): void {
 	const r = arm.result;
 	console.log(`\n=== config ${arm.spec}  ${arm.hash}  (${arm.accountId})`);
 	console.log(
@@ -495,11 +535,17 @@ function printArm(arm: CatalogArmResult, config: MarketMakerConfig): void {
 	const settled = r.markets.filter((m) => m.settled);
 	const settledPriced = settled.filter((m) => Number.isFinite(m.netUsdc));
 	if (
-		arm.spec.includes("hedgeCapBasis") ||
-		config.hedgeCapBasis !== undefined
+		!isRewardsMaker &&
+		config &&
+		(arm.spec.includes("hedgeCapBasis") || config.hedgeCapBasis !== undefined)
 	) {
 		console.log(
 			`\nhedge-cap ${arm.spec}: hedgeCapBound ${r.hedgeCapBound} of ${r.plans} plans (${r.plans > 0 ? ((100 * r.hedgeCapBound) / r.plans).toFixed(1) : "0.0"}%), hedgeLotsUnknown ${r.hedgeLotsUnknown}; SIMULATED LOTS (Nautilus fills), not production's`,
+		);
+	}
+	if (isRewardsMaker) {
+		console.log(
+			`  modeled-rewards ${arm.spec}: net ${(arm.modeledRewardsUsdc ?? 0).toFixed(4)} USDC (gross ${(arm.modeledGrossRewardsUsdc ?? 0).toFixed(4)} USDC, $1/day UTC cliff) | scoringMinutes ${arm.scoringMinutes ?? 0} quotedMinutes ${arm.quotedMinutes ?? 0} (separate from settledNetUsdc)`,
 		);
 	}
 	console.log(
@@ -576,12 +622,18 @@ async function main(): Promise<void> {
 		throw new Error("--starting-balance-usdc must be a positive number");
 	}
 
+	const isRewardsMaker = args.algorithmId === "poly.rewards-maker";
 	const versusArms = (args.versus ?? "")
 		.split(";")
 		.map((x) => x.trim())
 		.filter((x) => x !== "");
 	const specs = [args.config, ...versusArms];
-	const arms = specs.map((spec) => ({ spec, ...resolveReplayConfig(spec) }));
+	const arms = specs.map((spec) => ({
+		spec,
+		...(isRewardsMaker
+			? resolveRewardsMakerReplayConfig(spec)
+			: resolveReplayConfig(spec)),
+	}));
 
 	const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 	const repoDir = path.resolve(scriptDir, "../..");
@@ -842,7 +894,8 @@ async function main(): Promise<void> {
 						cycleMs: args.cycleMs,
 						startingBalanceUsdc: shardBal,
 						markoutsMs: DEFAULT_CATALOG_REPLAY_OPTIONS.markoutsMs,
-						depthSampleMs: 500,
+						depthSampleMs: isRewardsMaker ? null : 500,
+						algorithmId: args.algorithmId,
 					},
 				);
 			}),
@@ -919,6 +972,15 @@ async function main(): Promise<void> {
 					},
 					unpricedMarkets: [],
 					eventNets: [],
+					...(isRewardsMaker
+						? {
+								modeledRewardsUsdc: 0,
+								modeledGrossRewardsUsdc: 0,
+								scoringMinutes: 0,
+								quotedMinutes: 0,
+								dailyGrossRewardsByUtcDay: {},
+							}
+						: {}),
 				})),
 			};
 		});
@@ -933,9 +995,13 @@ async function main(): Promise<void> {
 
 		console.log(REPLAY_CHOOSES_NEVER_JUDGES);
 		for (const w of report.warnings) console.log(`WARNING: ${w}`);
-		console.log(
-			`planner digest (committed constant, not recomputed) ${MARKET_MAKER_PLANNER_DIGEST}`,
-		);
+		if (isRewardsMaker) {
+			console.log(`algorithm: ${args.algorithmId} (planner digest n/a)`);
+		} else {
+			console.log(
+				`planner digest (committed constant, not recomputed) ${MARKET_MAKER_PLANNER_DIGEST}`,
+			);
+		}
 		console.log(
 			`driver: NautilusTrader AccountEngine over PAPER_FEED=catalog (queueMode=${queueMode}); single forward pass (${report.arms.length} arm(s)); cycle ${args.cycleMs} ms; starting balance ${totalStartingBalanceUsdc} USDC; fill timestamps attributed to polling cycle`,
 		);
@@ -954,8 +1020,10 @@ async function main(): Promise<void> {
 		}
 
 		for (const [i, arm] of report.arms.entries()) {
-			const cfg = arms[i]?.config;
-			if (cfg) printArm(arm, cfg);
+			const cfg = isRewardsMaker
+				? undefined
+				: (arms[i]?.config as MarketMakerConfig | undefined);
+			printArm(arm, cfg, isRewardsMaker);
 		}
 
 		if (report.arms.length >= 2) {
@@ -993,6 +1061,7 @@ async function main(): Promise<void> {
 				queueMode,
 				cycleMs: args.cycleMs,
 				startingBalanceUsdc: totalStartingBalanceUsdc,
+				plannerDigest: isRewardsMaker ? null : MARKET_MAKER_PLANNER_DIGEST,
 			});
 			writeCatalogReplayJsonAtomic(args.jsonOut, jsonPayload);
 		}

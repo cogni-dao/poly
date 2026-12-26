@@ -30,8 +30,14 @@ from typing import Any
 
 MAX_CANDIDATE_PATCH_BYTES = 65_536
 CANDIDATE_PATCH_PREFIX = "app/src/features/algorithms/market-maker/"
+CANDIDATE_PATCH_PREFIXES = (
+    "app/src/features/algorithms/market-maker/",
+    "app/src/features/algorithms/rewards-maker/",
+    "app/src/features/algorithms/selectors/rewards-ranker/",
+)
+CANDIDATE_PATCH_ALLOWED_DESC = ", ".join(CANDIDATE_PATCH_PREFIXES)
 CANDIDATE_PATCH_PATH_RE = re.compile(
-    r"^app/src/features/algorithms/market-maker/[A-Za-z0-9._/-]+$"
+    r"^app/src/features/algorithms/(?:market-maker|rewards-maker|selectors/rewards-ranker)/[A-Za-z0-9._/-]+$"
 )
 DIFF_GIT_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
 HUNK_HEADER_RE = re.compile(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
@@ -168,7 +174,7 @@ def validate_patch_bytes(raw: bytes) -> dict[str, Any]:
             raise GuardError(
                 EXIT_ALLOWLIST,
                 "patch_outside_allowlist",
-                f"{label} path is outside {CANDIDATE_PATCH_PREFIX}: {rel}",
+                f"{label} path is outside allowed prefixes ({CANDIDATE_PATCH_ALLOWED_DESC}): {rel}",
             )
         return rel
 
@@ -218,7 +224,7 @@ def validate_patch_bytes(raw: bytes) -> dict[str, Any]:
                 raise GuardError(
                     EXIT_ALLOWLIST,
                     "patch_outside_allowlist",
-                    f"path outside {CANDIDATE_PATCH_PREFIX}",
+                    f"path outside allowed prefixes ({CANDIDATE_PATCH_ALLOWED_DESC})",
                 )
             block_count += 1
             in_block = True

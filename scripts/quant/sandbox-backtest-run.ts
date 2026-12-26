@@ -32,6 +32,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	BACKTEST_NOTE,
+	BacktestAlgorithmIdSchema,
 	BacktestChangedComponentSchema,
 	BacktestErrorCodeSchema,
 	BacktestLossTermSchema,
@@ -43,7 +44,7 @@ import {
 	type BacktestStatusResponse,
 	BacktestStatusResponseSchema,
 	BacktestStopResponseSchema,
-	CANDIDATE_PATCH_PREFIX,
+	CANDIDATE_PATCH_PREFIXES,
 	MAX_CANDIDATE_PATCH_BYTES,
 	parseBacktestIncludeParam,
 	scrubBacktestOutput,
@@ -116,6 +117,7 @@ export interface ParsedCliArgs {
 	readonly waveMb?: number;
 	readonly cycleMs?: number;
 	readonly startingBalanceUsdc?: number;
+	readonly algorithmId?: string;
 	readonly skipParity?: boolean;
 	readonly forceParity?: boolean;
 	readonly commitSha?: string;
@@ -255,6 +257,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 	let waveMb: number | undefined;
 	let cycleMs: number | undefined;
 	let startingBalanceUsdc: number | undefined;
+	let algorithmId: string | undefined;
 	let skipParity: boolean | undefined;
 	let forceParity: boolean | undefined;
 	let commitSha: string | undefined;
@@ -351,6 +354,17 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 			case "--starting-balance-usdc":
 				startingBalanceUsdc = parseStrictInt(next(), flag, false);
 				break;
+			case "--algorithm-id": {
+				const rawAlgo = next();
+				const algoParsed = BacktestAlgorithmIdSchema.safeParse(rawAlgo);
+				if (!algoParsed.success) {
+					throw new BacktestCliError(
+						`--algorithm-id must be one of ${BacktestAlgorithmIdSchema.options.join("|")}`,
+					);
+				}
+				algorithmId = algoParsed.data;
+				break;
+			}
 			case "--skip-parity":
 				skipParity = true;
 				break;
@@ -493,6 +507,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 		...(waveMb !== undefined ? { waveMb } : {}),
 		...(cycleMs !== undefined ? { cycleMs } : {}),
 		...(startingBalanceUsdc !== undefined ? { startingBalanceUsdc } : {}),
+		...(algorithmId !== undefined ? { algorithmId } : {}),
 		...(skipParity !== undefined ? { skipParity } : {}),
 		...(forceParity !== undefined ? { forceParity } : {}),
 		...(commitSha !== undefined ? { commitSha } : {}),
@@ -574,17 +589,18 @@ function readCandidatePatch(
 		return text;
 	}
 	if (args.gitDiff) {
+		const allowedDesc = CANDIDATE_PATCH_PREFIXES.join(", ");
 		let diffText: string;
 		try {
 			diffText = gitDiffFn(cwd);
 		} catch {
 			throw new BacktestCliError(
-				`failed to collect git diff for ${CANDIDATE_PATCH_PREFIX} (or diff exceeds ${MAX_CANDIDATE_PATCH_BYTES} bytes)`,
+				`failed to collect git diff for ${allowedDesc} (or diff exceeds ${MAX_CANDIDATE_PATCH_BYTES} bytes)`,
 			);
 		}
 		if (diffText.trim().length === 0) {
 			throw new BacktestCliError(
-				`git diff produced no changes under ${CANDIDATE_PATCH_PREFIX}`,
+				`git diff produced no changes under ${allowedDesc}`,
 			);
 		}
 		return diffText;
@@ -595,7 +611,7 @@ function readCandidatePatch(
 function defaultGitDiff(cwd: string): string {
 	return execFileSync(
 		"git",
-		["diff", "--no-ext-diff", "--no-color", "--", CANDIDATE_PATCH_PREFIX],
+		["diff", "--no-ext-diff", "--no-color", "--", ...CANDIDATE_PATCH_PREFIXES],
 		{
 			cwd,
 			encoding: "utf8",
@@ -700,6 +716,9 @@ function buildValidatedStartInput(
 		...(args.cycleMs !== undefined ? { cycleMs: args.cycleMs } : {}),
 		...(args.startingBalanceUsdc !== undefined
 			? { startingBalanceUsdc: args.startingBalanceUsdc }
+			: {}),
+		...(args.algorithmId !== undefined
+			? { algorithmId: args.algorithmId }
 			: {}),
 		...(args.skipParity !== undefined ? { skipParity: args.skipParity } : {}),
 		...(args.forceParity !== undefined
@@ -1007,8 +1026,13 @@ function formatStatusHuman(
 					? rec.eventNets.length
 					: "n/a";
 				const fillsCount = Array.isArray(rec.fills) ? rec.fills.length : "n/a";
+				const rewardsSuffix =
+					typeof rec.modeledRewardsUsdc === "number" ||
+					typeof rec.scoringMinutes === "number"
+						? ` modeledRewards=${rec.modeledRewardsUsdc ?? "null"} scoringMin=${rec.scoringMinutes ?? "n/a"}`
+						: "";
 				lines.push(
-					`  - ${name} markets=${marketsCount} eventNets=${eventNetsCount} fills=${fillsCount}`,
+					`  - ${name} markets=${marketsCount} eventNets=${eventNetsCount} fills=${fillsCount}${rewardsSuffix}`,
 				);
 			}
 		}
@@ -1046,14 +1070,15 @@ function usageText(): string {
 		"  --wave-mb <64..1024>              Retained for manifest compat (unused in catalog mode)",
 		"  --cycle-ms <1000..60000>          Catalog replay cycle interval in ms (default: 5000)",
 		"  --starting-balance-usdc <int>     Total bankroll USD across shards (100..10000000; default: $1000/market)",
+		"  --algorithm-id <id>               poly.market-maker.two-sided|poly.rewards-maker",
 		"  --skip-parity                     Skip replay_tape.py parity check",
 		"  --force-parity                    Force replay_tape.py parity check",
 		"  --commit-sha <40-hex>             Pin repo commit SHA on sandbox",
 		"  --dataset-id <id>                 Run against a committed dataset manifest",
 		"  --dataset-split <dev|val|lockbox|all> Dataset split (requires --dataset-id)",
 		"  --confirm-lockbox                 Confirm one-shot lockbox or all split",
-		`  --patch-file <path>               Regular unified diff under ${CANDIDATE_PATCH_PREFIX}`,
-		`  --git-diff                        Diff working tree under ${CANDIDATE_PATCH_PREFIX}`,
+		`  --patch-file <path>               Regular unified diff under ${CANDIDATE_PATCH_PREFIXES.join(", ")}`,
+		`  --git-diff                        Diff working tree under ${CANDIDATE_PATCH_PREFIXES.join(", ")}`,
 		"  --parent-trial <uuid>             Parent trial UUID",
 		"  --idempotency-key <key>           Idempotency key",
 		"  --hypothesis <text>               Trial hypothesis (1..512 chars)",

@@ -307,6 +307,74 @@ def bid_depth_within_2c(book: Any, bid_val: float | None) -> float | None:
     return float(total)
 
 
+def book_levels_within_band(
+    book: Any,
+    band_cents: float,
+    max_levels: int = 32,
+) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
+    """Return sorted `(bids, asks)` within `band_cents` of midpoint.
+
+    Non-finite prices are skipped before checking the early-break cutoff so
+    NaN/+inf never terminate scanning early. Invalid/crossed books or
+    non-finite/`<= 0` arguments return `([], [])`.
+    """
+    if (
+        isinstance(band_cents, bool)
+        or not isinstance(band_cents, (int, float))
+        or not math.isfinite(band_cents)
+        or band_cents <= 0
+    ):
+        return ([], [])
+    if isinstance(max_levels, bool) or not isinstance(max_levels, (int, float)) or not math.isfinite(max_levels):
+        return ([], [])
+    cap = int(max_levels)
+    if cap <= 0:
+        return ([], [])
+    best_bid_px = book.best_bid_price()
+    best_ask_px = book.best_ask_price()
+    if best_bid_px is None or best_ask_px is None:
+        return ([], [])
+    best_bid = best_bid_px.as_double()
+    best_ask = best_ask_px.as_double()
+    if (
+        not math.isfinite(best_bid)
+        or not math.isfinite(best_ask)
+        or best_bid <= 0
+        or best_ask >= 1
+        or best_ask <= best_bid
+    ):
+        return ([], [])
+    mid = (best_bid + best_ask) / 2.0
+    band_usd = float(band_cents) / 100.0
+    bid_cutoff = mid - band_usd - 1e-9
+    ask_cutoff = mid + band_usd + 1e-9
+    bids: list[dict[str, float]] = []
+    for lvl in book.bids():
+        px = lvl.price.as_double()
+        if not math.isfinite(px):
+            continue
+        if px < bid_cutoff:
+            break
+        sz = float(lvl.size())
+        if math.isfinite(sz) and sz > 0:
+            bids.append({"price": float(px), "size": sz})
+            if len(bids) >= cap:
+                break
+    asks: list[dict[str, float]] = []
+    for lvl in book.asks():
+        px = lvl.price.as_double()
+        if not math.isfinite(px):
+            continue
+        if px > ask_cutoff:
+            break
+        sz = float(lvl.size())
+        if math.isfinite(sz) and sz > 0:
+            asks.append({"price": float(px), "size": sz})
+            if len(asks) >= cap:
+                break
+    return (bids, asks)
+
+
 class _BootState:
     """What one boot's live feed knew: books, raw-book readiness, epochs."""
 
