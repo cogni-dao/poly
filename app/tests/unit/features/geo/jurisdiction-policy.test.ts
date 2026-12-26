@@ -18,7 +18,9 @@ import {
 	resolveSiteJurisdiction,
 } from "@/features/geo";
 import {
+	defaultGeoCountryLookup,
 	extractPublicClientIp,
+	isCloudflarePeerIp,
 	isPublicIp,
 	normalizeIp,
 	parseCfCountryHeader,
@@ -222,38 +224,93 @@ describe("route classification & decision matrix", () => {
 		});
 	});
 
-	it("allows algorithm disable unwind for US/close-only and fails closed on missing header", () => {
+	it("allows algorithm disable unwind for US/close-only, gates non-prod to paper_only, and fails closed on prod/missing/OFAC", () => {
 		expect(
 			evaluateAlgorithmApplyGeo({
 				countryClassHeader: "us",
 				action: "disable",
+				environment: "production",
 			}),
 		).toEqual({ allow: true });
 		expect(
-			evaluateAlgorithmApplyGeo({ countryClassHeader: "us", action: "enable" }),
-		).toEqual({ allow: false, reason: "us" });
+			evaluateAlgorithmApplyGeo({
+				countryClassHeader: "us",
+				action: "disable",
+				environment: "candidate-a",
+			}),
+		).toEqual({ allow: true });
 		expect(
 			evaluateAlgorithmApplyGeo({
-				countryClassHeader: "restricted_full",
-				action: "disable",
+				countryClassHeader: "us",
+				action: "enable",
+				environment: "production",
 			}),
-		).toEqual({ allow: false, reason: "restricted_full" });
-		expect(
-			evaluateAlgorithmApplyGeo({ countryClassHeader: null, action: "enable" }),
-		).toEqual({ allow: false, reason: "lookup_unavailable" });
+		).toEqual({ allow: false, reason: "us" });
+		for (const env of ["candidate-a", "preview", "local"] as const) {
+			expect(
+				evaluateAlgorithmApplyGeo({
+					countryClassHeader: "us",
+					action: "enable",
+					environment: env,
+				}),
+			).toEqual({ allow: "paper_only", reason: "us" });
+			expect(
+				evaluateAlgorithmApplyGeo({
+					countryClassHeader: "restricted_close_only",
+					action: "configure",
+					environment: env,
+				}),
+			).toEqual({ allow: "paper_only", reason: "restricted_close_only" });
+			expect(
+				evaluateAlgorithmApplyGeo({
+					countryClassHeader: null,
+					action: "enable",
+					environment: env,
+				}),
+			).toEqual({ allow: "paper_only", reason: "lookup_unavailable" });
+			expect(
+				evaluateAlgorithmApplyGeo({
+					countryClassHeader: "restricted_full",
+					action: "disable",
+					environment: env,
+				}),
+			).toEqual({ allow: false, reason: "restricted_full" });
+		}
+		for (const env of [
+			undefined,
+			null,
+			"",
+			"prod",
+			"Production",
+			"staging",
+			"CANDIDATE-A",
+		]) {
+			expect(
+				evaluateAlgorithmApplyGeo({
+					countryClassHeader: "us",
+					action: "enable",
+					environment: env,
+				}),
+			).toEqual({ allow: false, reason: "us" });
+		}
 		expect(
 			evaluateAlgorithmApplyGeo({
 				countryClassHeader: "allowed",
 				action: "configure",
+				environment: "production",
 			}),
 		).toEqual({ allow: true });
 	});
 });
 
 describe("IP normalization, header trust, and geoip-country self-test", () => {
-	it("unwraps IPv4-mapped IPv6 and rejects private/CGNAT/loopback addresses", () => {
+	it("unwraps canonical and non-canonical IPv4-mapped IPv6 and rejects private/CGNAT/loopback addresses", () => {
 		expect(normalizeIp("::ffff:10.0.0.1")).toBe("10.0.0.1");
 		expect(normalizeIp("::ffff:0a00:0001")).toBe("10.0.0.1");
+		expect(normalizeIp("0::ffff:172.64.1.1")).toBe("172.64.1.1");
+		expect(normalizeIp("0:0::ffff:172.64.1.1")).toBe("172.64.1.1");
+		expect(normalizeIp("::0:0:ffff:172.64.1.1")).toBe("172.64.1.1");
+		expect(normalizeIp("0::ffff:ac40:0101")).toBe("172.64.1.1");
 		expect(isPublicIp("::ffff:10.0.0.1")).toBeNull();
 		expect(isPublicIp("100.64.1.2")).toBeNull();
 		expect(isPublicIp("0.1.2.3")).toBeNull();
@@ -264,38 +321,164 @@ describe("IP normalization, header trust, and geoip-country self-test", () => {
 		expect(parseCfCountryHeader("us")).toBe("US");
 	});
 
-	it("scans XFF right-to-left and gates CF-* headers behind trustCloudflareHeaders", () => {
-		const spoofed = new Headers({
+	it("matches official Cloudflare IPv4/IPv6 CIDRs with exact ±1 boundaries and fails closed on embedded-IPv4 IPv6", () => {
+		expect(isCloudflarePeerIp("172.64.0.0")).toBe(true);
+		expect(isCloudflarePeerIp("172.71.255.255")).toBe(true);
+		expect(isCloudflarePeerIp("172.63.255.255")).toBe(false);
+		expect(isCloudflarePeerIp("172.72.0.0")).toBe(false);
+		expect(isCloudflarePeerIp("104.16.0.1")).toBe(true);
+		expect(isCloudflarePeerIp("104.24.0.1")).toBe(true);
+		expect(isCloudflarePeerIp("104.28.0.1")).toBe(false);
+		expect(isCloudflarePeerIp("::ffff:172.64.1.1")).toBe(true);
+		expect(isCloudflarePeerIp("0::ffff:172.64.1.1")).toBe(true);
+		expect(isCloudflarePeerIp("2606:4700::1")).toBe(true);
+		expect(isCloudflarePeerIp("2606:4701::1")).toBe(false);
+		expect(isCloudflarePeerIp("2606:4700::172.64.1.1")).toBe(false);
+		expect(isCloudflarePeerIp("8.8.8.8")).toBe(false);
+		expect(isCloudflarePeerIp("187.40.63.53")).toBe(false);
+		expect(isCloudflarePeerIp("10.0.0.1")).toBe(false);
+		expect(isCloudflarePeerIp(null)).toBe(false);
+	});
+
+	it("gates CF-* headers behind trustCloudflareHeaders AND verified dual-header Cloudflare peer CIDRs", () => {
+		// Non-CF peer (Hetzner FI) MUST ignore CF-* headers even when trustCloudflareHeaders=true.
+		const spoofedDirect = new Headers({
 			"cf-connecting-ip": "1.1.1.1",
 			"cf-ipcountry": "IR",
 			"x-forwarded-for": "8.8.8.8, 95.216.46.103, 10.0.0.5",
 		});
 		expect(
-			extractPublicClientIp(spoofed, { trustCloudflareHeaders: false }),
+			extractPublicClientIp(spoofedDirect, { trustCloudflareHeaders: false }),
 		).toBe("95.216.46.103");
 		expect(
-			extractPublicClientIp(spoofed, { trustCloudflareHeaders: true }),
-		).toBe("1.1.1.1");
-
-		const untrusted = resolveVisitorCountry(spoofed, {
-			trustCloudflareHeaders: false,
-			lookupFn: () => "FI",
-		});
-		expect(untrusted).toMatchObject({
+			extractPublicClientIp(spoofedDirect, { trustCloudflareHeaders: true }),
+		).toBe("95.216.46.103");
+		expect(
+			resolveVisitorCountry(spoofedDirect, {
+				trustCloudflareHeaders: true,
+				lookupFn: () => "FI",
+			}),
+		).toMatchObject({
 			country: "FI",
 			countryClass: "allowed",
+			source: "geoip",
 			mismatch: false,
 		});
 
-		const trustedConflict = resolveVisitorCountry(spoofed, {
-			trustCloudflareHeaders: true,
-			lookupFn: () => "FI",
+		// Dual-header disagreement: forged CF X-Real-IP + real non-CF rightmost XFF -> reject CF trust & return non-CF IP.
+		const splitHeaders = new Headers({
+			"x-real-ip": "172.64.1.1",
+			"x-forwarded-for": "172.64.1.1, 187.40.63.53",
+			"cf-connecting-ip": "8.8.8.8",
+			"cf-ipcountry": "US",
 		});
-		expect(trustedConflict).toMatchObject({
+		expect(
+			extractPublicClientIp(splitHeaders, { trustCloudflareHeaders: true }),
+		).toBe("187.40.63.53");
+		expect(
+			resolveVisitorCountry(splitHeaders, {
+				trustCloudflareHeaders: true,
+				lookupFn: defaultGeoCountryLookup,
+			}),
+		).toMatchObject({
+			country: "FI",
+			countryClass: "allowed",
+			source: "geoip",
+			mismatch: false,
+		});
+
+		// Verified CF IPv4 peer: MaxMind FI beats stale CF DE (using real 187.40.63.53 lookup).
+		const cfStaleDe = new Headers({
+			"x-real-ip": "172.64.1.1",
+			"x-forwarded-for": "187.40.63.53, 172.64.1.1",
+			"cf-connecting-ip": "187.40.63.53",
+			"cf-ipcountry": "DE",
+		});
+		expect(
+			extractPublicClientIp(cfStaleDe, { trustCloudflareHeaders: true }),
+		).toBe("187.40.63.53");
+		expect(
+			resolveVisitorCountry(cfStaleDe, {
+				trustCloudflareHeaders: true,
+				lookupFn: defaultGeoCountryLookup,
+			}),
+		).toMatchObject({
+			country: "FI",
+			countryClass: "allowed",
+			source: "geoip_cf_conflict",
+			mismatch: true,
+			geoipCountry: "FI",
+			cfCountry: "DE",
+		});
+
+		// Verified CF IPv6 peer: OFAC restricted_full cfCountry (IR) overrides MaxMind FI.
+		const cfOfac = new Headers({
+			"x-real-ip": "2606:4700::1",
+			"cf-connecting-ip": "187.40.63.53",
+			"cf-ipcountry": "IR",
+		});
+		expect(
+			resolveVisitorCountry(cfOfac, {
+				trustCloudflareHeaders: true,
+				lookupFn: () => "FI",
+			}),
+		).toMatchObject({
 			country: "IR",
 			countryClass: "restricted_full",
 			source: "geoip_cf_conflict",
 			mismatch: true,
+			geoipCountry: "FI",
+			cfCountry: "IR",
+		});
+
+		// Verified CF peer with missing/private cf-connecting-ip: NEVER geolocates CF edge (US) or returns internal.
+		const cfMissingIpWithCountry = new Headers({
+			"x-real-ip": "172.64.1.1",
+			"cf-connecting-ip": "10.0.0.2",
+			"cf-ipcountry": "FI",
+		});
+		expect(
+			resolveVisitorCountry(cfMissingIpWithCountry, {
+				trustCloudflareHeaders: true,
+				lookupFn: defaultGeoCountryLookup,
+			}),
+		).toMatchObject({
+			country: "FI",
+			countryClass: "allowed",
+			source: "cf_header",
+			mismatch: false,
+		});
+		const cfMissingIpAndCountry = new Headers({
+			"x-real-ip": "172.64.1.1",
+		});
+		expect(
+			resolveVisitorCountry(cfMissingIpAndCountry, {
+				trustCloudflareHeaders: true,
+				lookupFn: defaultGeoCountryLookup,
+			}),
+		).toMatchObject({
+			country: null,
+			countryClass: "lookup_unavailable",
+			source: "none",
+			mismatch: false,
+		});
+
+		// Verified CF peer with cf_header fallback when MaxMind returns null (1.1.1.1).
+		const cfFallback = new Headers({
+			"x-real-ip": "104.16.1.1",
+			"cf-connecting-ip": "1.1.1.1",
+			"cf-ipcountry": "FI",
+		});
+		expect(
+			resolveVisitorCountry(cfFallback, {
+				trustCloudflareHeaders: true,
+				lookupFn: () => null,
+			}),
+		).toMatchObject({
+			country: "FI",
+			countryClass: "allowed",
+			source: "cf_header",
+			mismatch: false,
 		});
 		expect(pickStrictestCountry("CA", "IR")).toBe("IR");
 	});
