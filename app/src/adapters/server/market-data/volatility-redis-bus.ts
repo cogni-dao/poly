@@ -375,6 +375,7 @@ export function createVolatilityRedisBus(
 	function close(): void {
 		closed = true;
 		listeners.clear();
+		memorySnapshots.clear();
 		subSubscribed = false;
 		if (kvClient) {
 			try {
@@ -401,6 +402,7 @@ export function createVolatilityRedisBus(
 		const rec = value as Partial<PolyVolatilitySnapshotResponse>;
 		return (
 			rec.version === "poly.volatility.v1" &&
+			rec.status !== "warming" &&
 			Array.isArray(rec.markets) &&
 			rec.markets.length > 0
 		);
@@ -415,13 +417,17 @@ export function createVolatilityRedisBus(
 				const raw = await kv.get(
 					`${VOLATILITY_SNAPSHOT_KEY_PREFIX}${versionId}`,
 				);
-				if (raw) {
+				if (!raw) return null;
+				try {
 					const parsed: unknown = JSON.parse(raw);
 					if (isUsableCachedSnapshot(parsed)) {
 						memorySnapshots.set(versionId, parsed);
 						return parsed;
 					}
+				} catch {
+					// Corrupt cached payload must not trip the Redis circuit breaker.
 				}
+				return null;
 			} catch {
 				markRedisDown();
 			}

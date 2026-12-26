@@ -4,9 +4,10 @@
 /**
  * Module: `@app/volatility/page`
  * Purpose: Public Maximum Volatility Radar page (`/volatility`).
- * Scope: Server component performing a bounded 1.5s SSR warm snapshot read
- *   (returns `status: "warming"` if cold scan exceeds 1.5s, keeping total cold
- *   load inside the 3s `poly-frontend-expert` budget).
+ * Scope: Server component performing a bounded 2.5s SSR warm snapshot read
+ *   with Redis-backed cold-start fallback so pods serve cached markets before
+ *   the first live scan finishes (returning `status: "warming"` only when both
+ *   the live scan and Redis cache are empty within the 2.5s budget).
  * Side-effects: invokes singleton `getVolatilityService().peekOrWarmSnapshot`.
  * @public
  */

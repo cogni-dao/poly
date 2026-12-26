@@ -257,18 +257,16 @@ export function formatDisplayScore(
 
 	// Multi-set tennis / racket scores (e.g. "6-3, 1-2", "6-4, 3-6, 5-4", "7-6(4), 3-2")
 	if (raw.includes(",")) {
-		const segments = raw
-			.split(",")
-			.map((s) => s.trim())
-			.filter((s) => s.length > 0);
-		if (segments.length >= 2) {
+		const rawSegments = raw.split(",").map((s) => s.trim());
+		if (rawSegments.some((s) => s.length === 0)) return null;
+		if (rawSegments.length >= 2) {
 			const parsedSets: Array<{
 				readonly a: number;
 				readonly b: number;
 				readonly tb: string | null;
 			}> = [];
 			let allValid = true;
-			for (const seg of segments) {
+			for (const seg of rawSegments) {
 				const m = /^(\d+)\s*[-–]\s*(\d+)(?:\((\d+)\))?$/.exec(seg);
 				if (!m?.[1] || !m[2]) {
 					allValid = false;
@@ -288,7 +286,7 @@ export function formatDisplayScore(
 				};
 				const prior = parsedSets.slice(0, -1);
 				const primary = current.tb
-					? `${current.a} – ${current.b} (${current.tb})`
+					? `${current.a} – ${current.b}(${current.tb})`
 					: `${current.a} – ${current.b}`;
 				const priorText = prior
 					.map((s) => (s.tb ? `${s.a}–${s.b}(${s.tb})` : `${s.a}–${s.b}`))
@@ -304,10 +302,13 @@ export function formatDisplayScore(
 		}
 	}
 
-	const simple = raw.match(/^(\d+)\s*[-–]\s*(\d+)$/);
+	const simple = raw.match(/^(\d+)\s*[-–]\s*(\d+)(?:\((\d+)\))?$/);
 	if (simple) {
+		const tb = simple[3];
 		return {
-			primary: `${Number(simple[1])} – ${Number(simple[2])}`,
+			primary: tb
+				? `${Number(simple[1])} – ${Number(simple[2])}(${tb})`
+				: `${Number(simple[1])} – ${Number(simple[2])}`,
 			secondary: formatDisplayClock(period, clock, isEsports),
 		};
 	}

@@ -143,6 +143,7 @@ describe("volatility-redis-bus", () => {
 			warnings: [],
 		} as unknown as PolyVolatilitySnapshotResponse;
 		await bus.setCachedSnapshot("volatility-ranker/v2", snap);
+		expect(kv.set).toHaveBeenCalledTimes(1);
 		expect(kv.set).toHaveBeenCalledWith(
 			`${VOLATILITY_SNAPSHOT_KEY_PREFIX}volatility-ranker/v2`,
 			JSON.stringify(snap),
@@ -150,16 +151,34 @@ describe("volatility-redis-bus", () => {
 			300,
 		);
 		expect(await bus.getCachedSnapshot("volatility-ranker/v2")).toEqual(snap);
-		// Empty warming snapshot must not overwrite a valid cached snapshot.
+		// Empty and warming snapshots must not overwrite a valid cached snapshot.
 		await bus.setCachedSnapshot("volatility-ranker/v2", {
 			...snap,
 			markets: [],
 		});
+		await bus.setCachedSnapshot("volatility-ranker/v2", {
+			...snap,
+			status: "warming",
+		});
+		expect(kv.set).toHaveBeenCalledTimes(1);
 		expect(
 			(await bus.getCachedSnapshot("volatility-ranker/v2"))?.markets,
 		).toHaveLength(1);
+		// Corrupt cached JSON must return null WITHOUT tripping the Redis circuit breaker.
+		kvStrings.set(
+			`${VOLATILITY_SNAPSHOT_KEY_PREFIX}volatility-ranker/v2`,
+			"{not-json",
+		);
+		expect(await bus.getCachedSnapshot("volatility-ranker/v2")).toBeNull();
+		expect(bus.isUsingFallback()).toBe(false);
+		// Authoritative Redis miss must return null instead of falling back to stale memorySnapshots.
+		kvStrings.delete(`${VOLATILITY_SNAPSHOT_KEY_PREFIX}volatility-ranker/v2`);
+		expect(await bus.getCachedSnapshot("volatility-ranker/v2")).toBeNull();
+		// close() clears memorySnapshots as well.
+		await bus.setCachedSnapshot("volatility-ranker/v2", snap);
 		unsub();
 		bus.close();
+		expect(await bus.getCachedSnapshot("volatility-ranker/v2")).toBeNull();
 	});
 
 	it("fails soft to in-memory map when Redis throws", async () => {
