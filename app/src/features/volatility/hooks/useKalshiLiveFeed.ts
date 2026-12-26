@@ -25,7 +25,7 @@ import {
 	PolyVolatilityVenueStreamEventSchema,
 	type PredictionVenueQuoteEnvelope,
 } from "@cogni/poly-node-contracts";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LivePriceTick } from "./usePolymarketLiveFeed";
 
 const STREAM_ENDPOINT = "/api/v1/public/poly/volatility/stream";
@@ -169,6 +169,11 @@ export function useKalshiLiveFeed(
 	markets: readonly PolyVolatilityMarket[],
 ): KalshiLiveFeedState {
 	const [sseStatus, setSseStatus] = useState<KalshiSseStatus>("offline");
+	const sseStatusRef = useRef<KalshiSseStatus>("offline");
+	const updateSseStatus = useCallback((next: KalshiSseStatus) => {
+		sseStatusRef.current = next;
+		setSseStatus(next);
+	}, []);
 	const [feedState, setFeedState] = useState<{
 		envelopesByConditionId: Record<string, PredictionVenueQuoteEnvelope>;
 		liveTicksByConditionId: Record<string, LivePriceTick[]>;
@@ -203,10 +208,22 @@ export function useKalshiLiveFeed(
 	const dirtyRef = useRef(false);
 	const esRef = useRef<EventSource | null>(null);
 
+	const recomputeLastTickMs = useCallback(() => {
+		let maxMs: number | null = null;
+		for (const series of ticksRef.current.values()) {
+			const tail = series[series.length - 1];
+			if (tail && (maxMs === null || tail.tsMs > maxMs)) {
+				maxMs = tail.tsMs;
+			}
+		}
+		lastTickMsRef.current = maxMs;
+	}, []);
+
 	// Re-seed newly seen or newer `market.venues` entries from 15s snapshot polls
 	// and prune dropped markets so offline/reconnecting states stay honest.
 	useEffect(() => {
 		let changed = false;
+		let deletedAny = false;
 		const tracked = subscriptionSpec.trackedSet;
 
 		for (const cid of [...envelopesRef.current.keys()]) {
@@ -214,6 +231,7 @@ export function useKalshiLiveFeed(
 				envelopesRef.current.delete(cid);
 				ticksRef.current.delete(cid);
 				changed = true;
+				deletedAny = true;
 			}
 		}
 
@@ -222,8 +240,13 @@ export function useKalshiLiveFeed(
 			const incoming = findKalshiEnvelope(market);
 			if (!incoming) continue;
 			const existing = envelopesRef.current.get(market.conditionId);
-			if (existing && incoming.asOfMs === null && existing.asOfMs !== null) {
-				// Avoid letting a cached 15s poll built before a live SSE quote erase it.
+			if (
+				existing &&
+				incoming.asOfMs === null &&
+				existing.asOfMs !== null &&
+				sseStatusRef.current !== "offline"
+			) {
+				// Avoid letting a cached 15s poll built before a live SSE quote erase it during active/reconnecting SSE.
 				continue;
 			}
 			if (shouldAcceptEnvelope(existing, incoming)) {
@@ -237,11 +260,17 @@ export function useKalshiLiveFeed(
 					existing.volumeUsd === incoming.volumeUsd &&
 					existing.liquidityUsd === incoming.liquidityUsd &&
 					existing.attribution.url === incoming.attribution.url &&
+					existing.attribution.isExactMarketUrl ===
+						incoming.attribution.isExactMarketUrl &&
 					existing.asOfMs === incoming.asOfMs &&
 					existing.venueMarketId === incoming.venueMarketId &&
 					existing.unavailabilityReason === incoming.unavailabilityReason;
 				if (!same) {
 					envelopesRef.current.set(market.conditionId, incoming);
+					if (incoming.asOfMs === null) {
+						ticksRef.current.delete(market.conditionId);
+						deletedAny = true;
+					}
 					changed = true;
 				}
 				if (isQuotableEnvelope(incoming)) {
@@ -270,6 +299,10 @@ export function useKalshiLiveFeed(
 			}
 		}
 
+		if (deletedAny) {
+			recomputeLastTickMs();
+		}
+
 		if (changed) {
 			setFeedState({
 				envelopesByConditionId: Object.fromEntries(envelopesRef.current),
@@ -279,7 +312,7 @@ export function useKalshiLiveFeed(
 				lastTickMs: lastTickMsRef.current,
 			});
 		}
-	}, [markets, subscriptionSpec.trackedSet]);
+	}, [markets, subscriptionSpec.trackedSet, recomputeLastTickMs]);
 
 	const conditionIdsKey = subscriptionSpec.key;
 
@@ -290,7 +323,7 @@ export function useKalshiLiveFeed(
 			typeof EventSource === "undefined" ||
 			conditionIdsKey.length === 0
 		) {
-			setSseStatus("offline");
+			updateSseStatus("offline");
 			return;
 		}
 
@@ -349,7 +382,10 @@ export function useKalshiLiveFeed(
 			const existing = envelopesRef.current.get(envelope.conditionId);
 			if (!shouldAcceptEnvelope(existing, envelope)) return;
 			envelopesRef.current.set(envelope.conditionId, envelope);
-			if (isQuotableEnvelope(envelope)) {
+			if (envelope.asOfMs === null) {
+				ticksRef.current.delete(envelope.conditionId);
+				recomputeLastTickMs();
+			} else if (isQuotableEnvelope(envelope)) {
 				const prevTicks = ticksRef.current.get(envelope.conditionId) ?? [];
 				ticksRef.current.set(
 					envelope.conditionId,
@@ -368,7 +404,7 @@ export function useKalshiLiveFeed(
 		const scheduleReconnect = (delayMs: number) => {
 			if (disposed || document.visibilityState === "hidden") return;
 			if (reconnectTimer !== null) return;
-			setSseStatus("reconnecting");
+			updateSseStatus("reconnecting");
 			reconnectTimer = setTimeout(() => {
 				reconnectTimer = null;
 				connect();
@@ -384,10 +420,10 @@ export function useKalshiLiveFeed(
 				.filter((id) => id.length > 0)
 				.map((id) => encodeURIComponent(id));
 			if (ids.length === 0) {
-				setSseStatus("offline");
+				updateSseStatus("offline");
 				return;
 			}
-			setSseStatus(reconnectAttempt > 0 ? "reconnecting" : "connecting");
+			updateSseStatus(reconnectAttempt > 0 ? "reconnecting" : "connecting");
 
 			let es: EventSource;
 			try {
@@ -415,7 +451,7 @@ export function useKalshiLiveFeed(
 					return;
 				}
 				reconnectAttempt = 0;
-				setSseStatus("live");
+				updateSseStatus("live");
 			};
 
 			const handleStreamEvent = (event: MessageEvent<string>) => {
@@ -469,7 +505,7 @@ export function useKalshiLiveFeed(
 			if (document.visibilityState === "hidden") {
 				clearTimers();
 				closeActiveSource();
-				setSseStatus("offline");
+				updateSseStatus("offline");
 			} else if (!esRef.current) {
 				clearTimers();
 				reconnectAttempt = 0;
@@ -491,7 +527,7 @@ export function useKalshiLiveFeed(
 			if (flushTimer !== null) clearTimeout(flushTimer);
 			closeActiveSource();
 		};
-	}, [conditionIdsKey]);
+	}, [conditionIdsKey, updateSseStatus, recomputeLastTickMs]);
 
 	return {
 		sseStatus,

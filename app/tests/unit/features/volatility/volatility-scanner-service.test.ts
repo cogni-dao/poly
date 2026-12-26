@@ -240,7 +240,10 @@ describe("volatility-scanner-service", () => {
 				],
 				truncatedByType: {},
 			})),
-			readCryptoUniverse: vi.fn(async () => ({ markets: [], truncated: false })),
+			readCryptoUniverse: vi.fn(async () => ({
+				markets: [],
+				truncated: false,
+			})),
 		});
 		const svc = createVolatilityScannerService(deps);
 
@@ -271,14 +274,12 @@ describe("volatility-scanner-service", () => {
 		expect(v1.snapshot.markets).toHaveLength(1);
 		expect(v1.snapshot.admissionThresholds?.dedupeMode).toBe("event");
 		// After advance(5_000): v1 wall-clock remaining = 25 - 5/60 = 24.9 min.
-		expect(v1.snapshot.markets[0]?.metrics.estimatedMinutesRemaining).toBeCloseTo(
-			24.9,
-			1,
-		);
-		expect(v2.snapshot.markets[0]?.metrics.estimatedMinutesRemaining).toBeCloseTo(
-			4.2,
-			1,
-		);
+		expect(
+			v1.snapshot.markets[0]?.metrics.estimatedMinutesRemaining,
+		).toBeCloseTo(24.9, 1);
+		expect(
+			v2.snapshot.markets[0]?.metrics.estimatedMinutesRemaining,
+		).toBeCloseTo(4.2, 1);
 	});
 
 	it("fails closed on unknown/prototype version and returns 503-class error when both classes fail", async () => {
@@ -451,6 +452,152 @@ describe("volatility-scanner-service", () => {
 		if (!res.ok) return;
 		const withSeries = res.snapshot.markets.filter((m) => m.series.length > 0);
 		expect(withSeries.map((m) => m.conditionId)).toEqual(["0xc0", "0xc1"]);
+	});
+
+	it("returns Redis-cached snapshot on cold peekOrWarmSnapshot timeout instead of warming", async () => {
+		const seed = makeDeps();
+		const seedSvc = createVolatilityScannerService(seed.deps);
+		const seeded = await seedSvc.getSnapshot();
+		expect(seeded.ok).toBe(true);
+		if (!seeded.ok) return;
+
+		let rejectSports!: (e: Error) => void;
+		let rejectCrypto!: (e: Error) => void;
+		let sportsCalls = 0;
+		const cold = makeDeps({
+			now: () => 0,
+			readSportsUniverse: vi.fn(() => {
+				sportsCalls += 1;
+				if (sportsCalls === 1) {
+					return new Promise((_resolve, reject) => {
+						rejectSports = reject;
+					});
+				}
+				return Promise.resolve({ markets: [], truncatedByType: {} });
+			}),
+			readCryptoUniverse: vi.fn(() => {
+				if (sportsCalls === 1) {
+					return new Promise((_resolve, reject) => {
+						rejectCrypto = reject;
+					});
+				}
+				return Promise.resolve({ markets: [], truncated: false });
+			}),
+			readCachedSnapshot: vi.fn(async () => seeded.snapshot),
+		});
+		const coldSvc = createVolatilityScannerService(cold.deps);
+		const result = await coldSvc.peekOrWarmSnapshot(20);
+		expect(result.status).toBe("ok");
+		expect(result.markets.length).toBeGreaterThan(0);
+
+		// First flight fails and clears state.inFlight without touching cachedAtMs.
+		// Because Redis hydration keeps cachedAtMs at -Infinity, getSnapshot() at clock=0
+		// must NOT serve the stale Redis snapshot as fresh — it must run a live scan.
+		rejectSports(new Error("sports_down"));
+		rejectCrypto(new Error("crypto_down"));
+		await new Promise((r) => setTimeout(r, 10));
+		const liveRes = await coldSvc.getSnapshot();
+		expect(liveRes.ok).toBe(true);
+		expect(sportsCalls).toBe(2);
+		if (!liveRes.ok) return;
+		expect(liveRes.snapshot.markets).toEqual([]);
+	});
+
+	it("does not stall fast live scans on slow readCachedSnapshot, respects timeout, ignores warming cache, and skips empty writes", async () => {
+		const writeSpy = vi.fn(async () => {});
+		const fast = makeDeps({
+			readCachedSnapshot: vi.fn(() => new Promise(() => undefined)),
+			writeCachedSnapshot: writeSpy,
+		});
+		const fastSvc = createVolatilityScannerService(fast.deps);
+		const t0 = Date.now();
+		const fastOut = await fastSvc.peekOrWarmSnapshot(2_500);
+		expect(Date.now() - t0).toBeLessThan(350);
+		expect(fastOut.status).toBe("ok");
+		expect(writeSpy).toHaveBeenCalledTimes(1);
+
+		// Hanging readCachedSnapshot on slow upstream must respect short timeoutMs.
+		let resolveSlow!: (v: {
+			markets: [];
+			truncatedByType: Record<string, number>;
+		}) => void;
+		const hang = makeDeps({
+			readSportsUniverse: vi.fn(
+				() =>
+					new Promise((resolve) => {
+						resolveSlow = resolve;
+					}),
+			),
+			readCryptoUniverse: vi.fn(() => new Promise(() => undefined)),
+			readCachedSnapshot: vi.fn(() => new Promise(() => undefined)),
+		});
+		const hangSvc = createVolatilityScannerService(hang.deps);
+		const t1 = Date.now();
+		const hangOut = await hangSvc.peekOrWarmSnapshot(30);
+		expect(Date.now() - t1).toBeLessThan(300);
+		expect(hangOut.status).toBe("warming");
+		resolveSlow({ markets: [], truncatedByType: {} });
+
+		// Rejecting readCachedSnapshot and warming-status cache both fall back cleanly.
+		let resolveRejectSlow!: (v: {
+			markets: [];
+			truncatedByType: Record<string, number>;
+		}) => void;
+		const rejectCache = makeDeps({
+			readSportsUniverse: vi.fn(
+				() =>
+					new Promise((resolve) => {
+						resolveRejectSlow = resolve;
+					}),
+			),
+			readCryptoUniverse: vi.fn(() => new Promise(() => undefined)),
+			readCachedSnapshot: vi.fn(async () => {
+				throw new Error("redis_boom");
+			}),
+		});
+		const rejSvc = createVolatilityScannerService(rejectCache.deps);
+		expect((await rejSvc.peekOrWarmSnapshot(20)).status).toBe("warming");
+		resolveRejectSlow({ markets: [], truncatedByType: {} });
+
+		let resolveWarmSlow!: (v: {
+			markets: [];
+			truncatedByType: Record<string, number>;
+		}) => void;
+		const warmingCache = makeDeps({
+			readSportsUniverse: vi.fn(
+				() =>
+					new Promise((resolve) => {
+						resolveWarmSlow = resolve;
+					}),
+			),
+			readCryptoUniverse: vi.fn(() => new Promise(() => undefined)),
+			readCachedSnapshot: vi.fn(async () => ({
+				...fastOut,
+				status: "warming" as const,
+			})),
+		});
+		const warmCacheSvc = createVolatilityScannerService(warmingCache.deps);
+		expect((await warmCacheSvc.peekOrWarmSnapshot(20)).status).toBe("warming");
+		resolveWarmSlow({ markets: [], truncatedByType: {} });
+
+		// Empty snapshot must not invoke writeCachedSnapshot.
+		const emptyWrite = vi.fn(async () => {});
+		const emptySvc = createVolatilityScannerService(
+			makeDeps({
+				readSportsUniverse: vi.fn(async () => ({
+					markets: [],
+					truncatedByType: {},
+				})),
+				readCryptoUniverse: vi.fn(async () => ({
+					markets: [],
+					truncated: false,
+				})),
+				writeCachedSnapshot: emptyWrite,
+			}).deps,
+		);
+		const emptyRes = await emptySvc.getSnapshot();
+		expect(emptyRes.ok).toBe(true);
+		expect(emptyWrite).not.toHaveBeenCalled();
 	});
 
 	it("enforces hexagonal isolation for src/features/volatility/", () => {

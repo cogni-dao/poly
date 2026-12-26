@@ -29,7 +29,10 @@ import {
 	type SportsUniverseSource,
 	type SportsUniverseSourceLogger,
 } from "@/adapters/server/market-data/sports-universe-source";
-import { createVolatilityRedisBus } from "@/adapters/server/market-data/volatility-redis-bus";
+import {
+	createVolatilityRedisBus,
+	type VolatilityRedisBus,
+} from "@/adapters/server/market-data/volatility-redis-bus";
 import {
 	GAMMA_LIVE_GAME_CLIENT_KEY,
 	SPORTS_UNIVERSE_SOURCE_KEY,
@@ -56,13 +59,21 @@ export const POLY_SHORT_HORIZON_CRYPTO_SOURCE_KEY =
 	"poly.market-data.short-horizon-crypto-source";
 export const POLY_KALSHI_VOLATILITY_STREAM_KEY =
 	"poly.market-data.kalshi-volatility-stream";
+export const POLY_VOLATILITY_REDIS_BUS_KEY =
+	"poly.market-data.volatility-redis-bus";
 export const POLY_VOLATILITY_SERVICE_KEY = "poly.volatility.scanner-service";
+
+function getVolatilityRedisBus(): VolatilityRedisBus {
+	return processSingleton(POLY_VOLATILITY_REDIS_BUS_KEY, () =>
+		createVolatilityRedisBus({ redisUrl: serverEnv().REDIS_URL }),
+	);
+}
 
 export function getKalshiVolatilityStream(): KalshiVolatilityStream {
 	const log = makeLogger({ component: "kalshi-volatility-stream" });
 	return processSingleton(POLY_KALSHI_VOLATILITY_STREAM_KEY, () => {
 		const env = serverEnv();
-		const bus = createVolatilityRedisBus({ redisUrl: env.REDIS_URL });
+		const bus = getVolatilityRedisBus();
 		return createKalshiVolatilityStream({
 			apiKey: env.KALSHI_API_KEY,
 			apiSecret: env.KALSHI_API_SECRET,
@@ -110,6 +121,7 @@ export function getVolatilityService(): VolatilityScannerService {
 		POLY_SHORT_HORIZON_CRYPTO_SOURCE_KEY,
 		() => createShortHorizonCryptoSource(),
 	);
+	const bus = getVolatilityRedisBus();
 	const kalshiStream = getKalshiVolatilityStream();
 
 	return processSingleton(POLY_VOLATILITY_SERVICE_KEY, () =>
@@ -118,6 +130,9 @@ export function getVolatilityService(): VolatilityScannerService {
 			readCryptoUniverse: () => cryptoSource.read(),
 			resolveVenueEnvelopes: (markets, nowMs) =>
 				kalshiStream.resolveVenueEnvelopes(markets, nowMs),
+			readCachedSnapshot: (versionId) => bus.getCachedSnapshot(versionId),
+			writeCachedSnapshot: (versionId, snapshot) =>
+				bus.setCachedSnapshot(versionId, snapshot),
 			resolveVersion: (version) => resolveVolatilityRankerVersion(version),
 			defaultVersionId: VOLATILITY_RANKER_LATEST_VERSION,
 			rankMarkets: (version, request) =>
