@@ -139,7 +139,7 @@ export function ActiveMarketTraceChart({
 		anchor.href = url;
 		anchor.download = `algo-trace-${shortCond}-${imageSha256.replace(/^sha256:/, "").slice(0, 8)}.svg`;
 		anchor.click();
-		URL.revokeObjectURL(url);
+		window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
 	}
 
 	async function handleCopySha() {

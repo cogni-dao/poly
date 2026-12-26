@@ -111,6 +111,29 @@ function firstConditionIdForRow(row: MarketsTableRowGroup): string | null {
 	return isHexConditionId(candidate) ? candidate.toLowerCase() : null;
 }
 
+function rowMatchesConditionId(
+	row: MarketsTableRowGroup,
+	conditionId: string,
+): boolean {
+	const lc = conditionId.toLowerCase();
+	if (row.marketLines?.some((l) => l.conditionId.toLowerCase() === lc)) {
+		return true;
+	}
+	if (row.lines.some((l) => l.conditionId.toLowerCase() === lc)) {
+		return true;
+	}
+	return row.slate?.conditionId.toLowerCase() === lc;
+}
+
+function rowStageLabel(row: MarketsTableRowGroup | null | undefined): string {
+	if (!row) return "selected";
+	return (
+		row.slate?.stage ??
+		row.marketLines?.[0]?.stage ??
+		(row.lines.length > 0 ? "held" : "closing")
+	);
+}
+
 function stageBadgeClass(stage: string | undefined): string {
 	switch (stage) {
 		case "quoting":
@@ -217,9 +240,17 @@ function ActiveMarketsRadarInner({
 	}, [parsedPolicy]);
 
 	const engineVersion = useMemo(() => {
-		const raw = makerItem?.effectiveConfig?.engineVersion;
-		return typeof raw === "string" && raw.length > 0 ? raw : null;
-	}, [makerItem?.effectiveConfig]);
+		const fromParsed = parsedPolicy?.config.engineVersion;
+		if (typeof fromParsed === "string" && fromParsed.length > 0) {
+			return fromParsed;
+		}
+		const nested = makerItem?.effectiveConfig?.config;
+		if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+			const raw = (nested as Record<string, unknown>).engineVersion;
+			if (typeof raw === "string" && raw.length > 0) return raw;
+		}
+		return null;
+	}, [parsedPolicy, makerItem?.effectiveConfig]);
 
 	const makerStatsByCondition = useMemo(() => {
 		const stats = execution?.maker_condition_stats;
@@ -295,13 +326,15 @@ function ActiveMarketsRadarInner({
 		return null;
 	}, [selectedConditionId, heroCandidateRows]);
 
-	const activeRow = useMemo(
-		() =>
-			allRows.find((r) => firstConditionIdForRow(r) === activeConditionId) ??
-			heroCandidateRows[0] ??
-			null,
-		[allRows, activeConditionId, heroCandidateRows],
-	);
+	const activeRow = useMemo(() => {
+		if (activeConditionId) {
+			const matched = allRows.find((r) =>
+				rowMatchesConditionId(r, activeConditionId),
+			);
+			if (matched) return matched;
+		}
+		return selectedConditionId === null ? (heroCandidateRows[0] ?? null) : null;
+	}, [allRows, activeConditionId, selectedConditionId, heroCandidateRows]);
 
 	const runnerUpRows = useMemo(
 		() =>
@@ -482,10 +515,12 @@ function ActiveMarketsRadarInner({
 								<span
 									className={cn(
 										"rounded border px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide",
-										stageBadgeClass(activeRow?.slate?.stage),
+										stageBadgeClass(
+											activeRow ? rowStageLabel(activeRow) : undefined,
+										),
 									)}
 								>
-									{activeRow?.slate?.stage ?? "selected"}
+									{rowStageLabel(activeRow)}
 								</span>
 								{activeRow?.slate?.rank ? (
 									<span className="font-mono text-[11px] text-amber-300">
@@ -789,10 +824,10 @@ function ActiveMarketsRadarInner({
 											<span
 												className={cn(
 													"rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase",
-													stageBadgeClass(row.slate?.stage),
+													stageBadgeClass(rowStageLabel(row)),
 												)}
 											>
-												{row.slate?.stage ?? "held"}
+												{rowStageLabel(row)}
 											</span>
 											<span className="font-mono text-[11px] text-slate-400 tabular-nums">
 												{row.slate?.rank ? `#${row.slate.rank}` : "—"}
@@ -896,10 +931,10 @@ function ActiveMarketsRadarInner({
 												<span
 													className={cn(
 														"rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase",
-														stageBadgeClass(row.slate?.stage),
+														stageBadgeClass(rowStageLabel(row)),
 													)}
 												>
-													{row.slate?.stage ?? "held"}
+													{rowStageLabel(row)}
 												</span>
 											</TableCell>
 											<TableCell className="hidden text-right font-mono text-xs tabular-nums sm:table-cell">

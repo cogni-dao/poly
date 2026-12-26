@@ -391,4 +391,144 @@ describe("getActiveMarketTraceForAccount", () => {
 		);
 		expect(result?.response.trace.summary.holdingsComplete).toBe(false);
 	});
+
+	it("scopes Query 4 strictly to poly.market-maker.two-sided and bounds Query 6 by captured_at", async () => {
+		const { tx, seen } = makeMockTx((q) => {
+			if (q.includes("clock_timestamp")) {
+				return [{ captured_at: "2026-12-26T06:00:00.000Z" }];
+			}
+			if (q.includes("poly_wallet_connections")) {
+				return [
+					{
+						kind: "privy_live",
+						address: `0x${"11".repeat(20)}`,
+						funder_address: null,
+					},
+				];
+			}
+			if (q.includes("FROM poly_copy_trade_decisions")) {
+				return [
+					{
+						decided_at: "2026-12-26T05:56:00.000Z",
+						outcome: "placed",
+						reason: "quoted",
+						algorithm_id: "poly.market-maker.two-sided",
+						algorithm_version_id: `sha256:${"a".repeat(64)}`,
+						config_hash: `sha256:${"b".repeat(64)}`,
+						plan_status: "ready",
+						plan_detail: null,
+						plan_quotes: [],
+					},
+				];
+			}
+			if (q.includes("FROM poly_market_metadata")) {
+				return [
+					{
+						condition_id: CONDITION_ID,
+						market_title: "UNKNOWN",
+						event_title: null,
+						event_slug: "real-match-slug",
+						market_slug: "real-match-slug",
+						raw: {
+							clobTokenIds: JSON.stringify([TOKEN_A, TOKEN_B]),
+							outcomes: JSON.stringify(["Yes", "No"]),
+						},
+					},
+				];
+			}
+			return [];
+		});
+
+		const result = await getActiveMarketTraceForAccount(
+			tx,
+			ACCOUNT_ID,
+			{ condition_id: CONDITION_ID },
+			"production",
+		);
+		expect(result).not.toBeNull();
+		const q4 = seen.find((q) => q.includes("FROM poly_copy_trade_decisions"));
+		expect(q4).toContain("algorithm_id = 'poly.market-maker.two-sided'");
+		const q6 = seen.filter((q) => q.includes("FROM poly_market_price_history"));
+		expect(q6.length).toBeGreaterThanOrEqual(1);
+		for (const stmt of q6) {
+			expect(stmt).toContain("ts <=");
+		}
+		expect(result?.response.market.title).toBe("real-match-slug");
+	});
+
+	it("flags tradesTruncated at 401 rows and withholds holdings", async () => {
+		const { tx } = makeMockTx((q) => {
+			if (q.includes("clock_timestamp")) {
+				return [{ captured_at: "2026-12-26T06:00:00.000Z" }];
+			}
+			if (q.includes("poly_wallet_connections")) {
+				return [
+					{
+						kind: "paper",
+						address: `0x${"33".repeat(20)}`,
+						funder_address: null,
+					},
+				];
+			}
+			if (
+				q.includes("FROM poly_copy_trade_fills") &&
+				!q.includes("NOT COALESCE")
+			) {
+				return [
+					{
+						target_id: "t1",
+						fill_id: "f-1",
+						client_order_id: "c-1",
+						order_id: "ord-1",
+						status: "filled",
+						position_lifecycle: "open",
+						observed_at: "2026-12-26T05:00:00.000Z",
+						created_at: "2026-12-26T05:00:00.000Z",
+						price: "0.5",
+						shares: "1",
+						fees_usdc: "0",
+						algorithm_id: "poly.market-maker.two-sided",
+						algorithm_version_id: null,
+						config_hash: null,
+						token_id: TOKEN_A,
+						side: "BUY",
+						outcome: "Yes",
+						limit_price: "0.5",
+						size_usdc: "0.5",
+						filled_size_usdc: "0.5",
+						venue_fill_role: "maker",
+					},
+				];
+			}
+			if (q.includes("FROM poly_order_trades")) {
+				return Array.from({ length: 401 }, (_, i) => ({
+					venue_trade_id: `vt-${i}`,
+					order_id: "ord-1",
+					condition_id: CONDITION_ID,
+					token_id: TOKEN_A,
+					side: "BUY",
+					price: "0.5",
+					shares: "0.1",
+					fee_usdc: "0",
+					venue_fill_role: "maker",
+					match_time: "2026-12-26T05:00:00.000Z",
+					algorithm_id: "poly.market-maker.two-sided",
+					config_hash: null,
+				}));
+			}
+			return [];
+		});
+
+		const result = await getActiveMarketTraceForAccount(
+			tx,
+			ACCOUNT_ID,
+			{ condition_id: CONDITION_ID },
+			"production",
+		);
+		expect(result).not.toBeNull();
+		expect(result?.response.account.wallet_address).toBeNull();
+		expect(result?.response.trace.dataQuality.tradesTruncated).toBe(true);
+		expect(result?.response.trace.summary.holdingsComplete).toBe(false);
+		expect(result?.response.trace.summary.vwapA).toBeNull();
+	});
 });

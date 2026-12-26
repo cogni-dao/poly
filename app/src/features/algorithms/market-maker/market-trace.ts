@@ -37,6 +37,55 @@ import { MARKET_MAKER_REASON_CLASSES } from "./reason-classes";
 
 const LEGACY_DUST_SHARES = 1e-4;
 const V2_DUST_SHARES = 0.05;
+const HEDGE_LOT_SUM_TOLERANCE = 1e-6;
+const HEDGE_LOT_FLAT_EPS = 0.05;
+const LOT_EPS = 1e-9;
+
+function unmatchedHeavyLotBasis(
+	lots:
+		| readonly { readonly shares: number; readonly costUsdc: number }[]
+		| undefined,
+	heavyShares: number,
+	unmatchedShares: number,
+): number | null {
+	if (!lots || lots.length === 0) return null;
+	let total = 0;
+	for (const lot of lots) {
+		if (
+			!Number.isFinite(lot.shares) ||
+			!(lot.shares > 0) ||
+			!Number.isFinite(lot.costUsdc) ||
+			lot.costUsdc < 0
+		) {
+			return null;
+		}
+		total += lot.shares;
+	}
+	if (Math.abs(total - heavyShares) > HEDGE_LOT_SUM_TOLERANCE * heavyShares) {
+		return null;
+	}
+	let remaining = unmatchedShares;
+	let basis: number | null = null;
+	let fallbackBasis: number | null = null;
+	for (let i = lots.length - 1; i >= 0 && remaining > 0; i -= 1) {
+		const lot = lots[i];
+		if (!lot) return null;
+		const inWindow = Math.min(lot.shares, remaining);
+		remaining -= inWindow;
+		if (inWindow > LOT_EPS) {
+			const price = lot.costUsdc / lot.shares;
+			fallbackBasis =
+				fallbackBasis === null ? price : Math.max(fallbackBasis, price);
+			if (inWindow > HEDGE_LOT_FLAT_EPS) {
+				basis = basis === null ? price : Math.max(basis, price);
+			}
+		}
+	}
+	if (basis !== null) return basis;
+	if (fallbackBasis !== null) return fallbackBasis;
+	const newest = lots[lots.length - 1];
+	return newest ? newest.costUsdc / newest.shares : null;
+}
 
 function clampProb(value: number): number {
 	if (!Number.isFinite(value)) return 0.5;
@@ -435,7 +484,7 @@ export function projectMarketMakerTrace(
 			: round4(quote.limitPrice);
 		const outcomeLabel = quote.outcome ?? (isSecondary ? outcomeB : outcomeA);
 		lines.push({
-			id: `desired:${quote.tokenId}:${quote.level ?? idx}:${round4(quote.limitPrice)}`,
+			id: `desired:${quote.tokenId}:${quote.level ?? "na"}:${round4(quote.limitPrice)}:${idx}`,
 			kind: "desired_quote",
 			side: quote.side,
 			tokenId: quote.tokenId,
@@ -470,140 +519,110 @@ export function projectMarketMakerTrace(
 		if (heavyVwap !== null) {
 			const isV0 =
 				config.engineVersion === undefined || config.engineVersion === "v0";
-			const targetSum = isV0
-				? config.pairSum
-				: (config.maxHedgePairSum ?? config.pairSum);
+			const targetSum = isV0 ? config.pairSum : config.maxHedgePairSum;
 
-			let capOpposite = targetSum - heavyVwap;
-			if (isV0 && config.realizedLegCap) {
-				const residualCap =
-					(config.pairSum * heavyShares - heavyCost - lightCost) /
-					unmatchedShares;
-				if (Number.isFinite(residualCap)) {
-					capOpposite = Math.min(capOpposite, residualCap);
-				}
-				hedgeCapBasis = "realized_leg_cap";
-			} else if (config.hedgeCapBasis === "unmatched") {
-				const lots = heavyHolding?.lots;
-				let validLotsSum = 0;
-				if (lots && lots.length > 0) {
-					for (const lot of lots) {
-						if (
-							Number.isFinite(lot.shares) &&
-							lot.shares > 0 &&
-							Number.isFinite(lot.costUsdc) &&
-							lot.costUsdc >= 0
-						) {
-							validLotsSum += lot.shares;
-						}
+			if (targetSum !== undefined) {
+				let capOpposite = targetSum - heavyVwap;
+				if (isV0 && config.realizedLegCap) {
+					const residualCap =
+						(config.pairSum * heavyShares - heavyCost - lightCost) /
+						unmatchedShares;
+					if (Number.isFinite(residualCap)) {
+						capOpposite = Math.min(capOpposite, residualCap);
 					}
-				}
-				if (
-					lots &&
-					lots.length > 0 &&
-					Math.abs(validLotsSum - heavyShares) <= 1e-3
-				) {
-					let remaining = unmatchedShares;
-					let maxLotPrice = -1;
-					for (let i = lots.length - 1; i >= 0 && remaining > 1e-9; i -= 1) {
-						const lot = lots[i];
-						if (
-							!lot ||
-							!Number.isFinite(lot.shares) ||
-							lot.shares <= 0 ||
-							!Number.isFinite(lot.costUsdc) ||
-							lot.costUsdc < 0
-						) {
-							continue;
-						}
-						const lotPrice = lot.costUsdc / lot.shares;
-						if (lotPrice > maxLotPrice) maxLotPrice = lotPrice;
-						remaining -= Math.min(lot.shares, remaining);
-					}
-					if (maxLotPrice >= 0 && remaining <= 1e-3) {
-						capOpposite = targetSum - maxLotPrice;
+					hedgeCapBasis = "realized_leg_cap";
+				} else if (config.hedgeCapBasis === "unmatched") {
+					const lotBasis = unmatchedHeavyLotBasis(
+						heavyHolding?.lots,
+						heavyShares,
+						unmatchedShares,
+					);
+					if (lotBasis !== null) {
+						capOpposite = targetSum - lotBasis;
 						hedgeCapBasis = "fifo_unmatched_lots";
 					} else {
 						hedgeCapBasis = "whole_token_vwap_upper_bound";
 					}
 				} else {
-					hedgeCapBasis = "whole_token_vwap_upper_bound";
+					hedgeCapBasis = "whole_token_vwap";
 				}
-			} else {
-				hedgeCapBasis = "whole_token_vwap";
-			}
 
-			const maxOppBuy = clampProb(capOpposite);
-			if (heavyLeg === "A") {
-				const equivSellA = clampProb(1 - maxOppBuy);
-				lines.push({
-					id: "target:hedge",
-					kind: "desired_hedge_target",
-					side: "BUY",
-					tokenId: tokenB,
-					nativePrice: maxOppBuy,
-					chartProbA: equivSellA,
-					shares: unmatchedShares,
-					label: `TARGET HEDGE (≡ SELL ${outcomeA} @ ${formatCents(equivSellA)} · BUY ${outcomeB} ≤ ${formatCents(maxOppBuy)})`,
-					sublabel: hedgeCapBasis,
-					tone: "emerald",
-					style: "dashed",
-					extendsFuture: true,
-				});
-				zones.push({
-					id: "zone:future-target",
-					kind: "hedge_profit_target",
-					minProbA: equivSellA,
-					maxProbA: Math.min(1, round4(equivSellA + 0.12)),
-					scope: "future",
-					tone: "emerald",
-					label: `Hedge target ≤${Math.round(targetSum * 100)}¢ pair`,
-				});
-				zones.push({
-					id: "zone:future-risk",
-					kind: "adverse_risk",
-					minProbA: Math.max(0, round4(heavyVwap - 0.12)),
-					maxProbA: heavyVwap,
-					scope: "future",
-					tone: "rose",
-					label: `Heavy ${outcomeA} risk`,
-				});
-				desiredStandingSummary = `BUY ${outcomeB} ≤ ${formatCents(maxOppBuy)} (≡ SELL ${outcomeA} @ ${formatCents(equivSellA)}) for ${unmatchedShares.toFixed(1)} sh`;
-			} else {
-				const heavyEquivA = round4(1 - heavyVwap);
-				lines.push({
-					id: "target:hedge",
-					kind: "desired_hedge_target",
-					side: "BUY",
-					tokenId: tokenA,
-					nativePrice: maxOppBuy,
-					chartProbA: maxOppBuy,
-					shares: unmatchedShares,
-					label: `TARGET HEDGE (BUY ${outcomeA} ≤ ${formatCents(maxOppBuy)} · ≤${Math.round(targetSum * 100)}¢ pair)`,
-					sublabel: hedgeCapBasis,
-					tone: "emerald",
-					style: "dashed",
-					extendsFuture: true,
-				});
-				zones.push({
-					id: "zone:future-target",
-					kind: "hedge_profit_target",
-					minProbA: Math.max(0, round4(maxOppBuy - 0.12)),
-					maxProbA: maxOppBuy,
-					scope: "future",
-					tone: "emerald",
-					label: `Hedge target ≤${Math.round(targetSum * 100)}¢ pair`,
-				});
-				zones.push({
-					id: "zone:future-risk",
-					kind: "adverse_risk",
-					minProbA: heavyEquivA,
-					maxProbA: Math.min(1, round4(heavyEquivA + 0.12)),
-					scope: "future",
-					tone: "rose",
-					label: `Heavy ${outcomeB} risk`,
-				});
-				desiredStandingSummary = `BUY ${outcomeA} ≤ ${formatCents(maxOppBuy)} for ${unmatchedShares.toFixed(1)} sh`;
+				if (capOpposite > 0) {
+					const maxOppBuy = clampProb(capOpposite);
+					if (heavyLeg === "A") {
+						const equivSellA = clampProb(1 - maxOppBuy);
+						lines.push({
+							id: "target:hedge",
+							kind: "desired_hedge_target",
+							side: "BUY",
+							tokenId: tokenB,
+							nativePrice: maxOppBuy,
+							chartProbA: equivSellA,
+							shares: unmatchedShares,
+							label: `TARGET HEDGE (≡ SELL ${outcomeA} @ ${formatCents(equivSellA)} · BUY ${outcomeB} ≤ ${formatCents(maxOppBuy)})`,
+							sublabel: hedgeCapBasis,
+							tone: "emerald",
+							style: "dashed",
+							extendsFuture: true,
+						});
+						zones.push({
+							id: "zone:future-target",
+							kind: "hedge_profit_target",
+							minProbA: equivSellA,
+							maxProbA: Math.min(1, round4(equivSellA + 0.12)),
+							scope: "future",
+							tone: "emerald",
+							label: `Hedge target ≤${Math.round(targetSum * 100)}¢ pair`,
+						});
+						zones.push({
+							id: "zone:future-risk",
+							kind: "adverse_risk",
+							minProbA: Math.max(0, round4(heavyVwap - 0.12)),
+							maxProbA: heavyVwap,
+							scope: "future",
+							tone: "rose",
+							label: `Heavy ${outcomeA} risk`,
+						});
+						desiredStandingSummary = `BUY ${outcomeB} ≤ ${formatCents(maxOppBuy)} (≡ SELL ${outcomeA} @ ${formatCents(equivSellA)}) for ${unmatchedShares.toFixed(1)} sh`;
+					} else {
+						const heavyEquivA = round4(1 - heavyVwap);
+						lines.push({
+							id: "target:hedge",
+							kind: "desired_hedge_target",
+							side: "BUY",
+							tokenId: tokenA,
+							nativePrice: maxOppBuy,
+							chartProbA: maxOppBuy,
+							shares: unmatchedShares,
+							label: `TARGET HEDGE (BUY ${outcomeA} ≤ ${formatCents(maxOppBuy)} · ≤${Math.round(targetSum * 100)}¢ pair)`,
+							sublabel: hedgeCapBasis,
+							tone: "emerald",
+							style: "dashed",
+							extendsFuture: true,
+						});
+						zones.push({
+							id: "zone:future-target",
+							kind: "hedge_profit_target",
+							minProbA: Math.max(0, round4(maxOppBuy - 0.12)),
+							maxProbA: maxOppBuy,
+							scope: "future",
+							tone: "emerald",
+							label: `Hedge target ≤${Math.round(targetSum * 100)}¢ pair`,
+						});
+						zones.push({
+							id: "zone:future-risk",
+							kind: "adverse_risk",
+							minProbA: heavyEquivA,
+							maxProbA: Math.min(1, round4(heavyEquivA + 0.12)),
+							scope: "future",
+							tone: "rose",
+							label: `Heavy ${outcomeB} risk`,
+						});
+						desiredStandingSummary = `BUY ${outcomeA} ≤ ${formatCents(maxOppBuy)} for ${unmatchedShares.toFixed(1)} sh`;
+					}
+				} else {
+					desiredStandingSummary = `No profitable hedge cap (≤ ${Math.round(targetSum * 100)}¢ pair exceeds heavy basis)`;
+				}
 			}
 		}
 	}

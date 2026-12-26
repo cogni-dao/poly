@@ -494,6 +494,7 @@ export async function getActiveMarketTraceForAccount(
 				       intent->'plan'->'quotes' AS plan_quotes
 				FROM poly_copy_trade_decisions
 				WHERE billing_account_id = ${accountId}
+				  AND algorithm_id = 'poly.market-maker.two-sided'
 				  AND (intent->>'market_id') = ${marketId}
 				  AND mode = ${mode}
 				ORDER BY decided_at DESC, id DESC
@@ -684,7 +685,7 @@ export async function getActiveMarketTraceForAccount(
 		desiredQuotes,
 	});
 
-	// Query 6: saved price history for tokenA (`1h` preferred, `1d` fallback)
+	// Query 6: saved price history for tokenA (`1h` preferred, `1d` fallback, snapshot-bounded)
 	let priceRows: PriceRow[] = [];
 	if (tokenIds[0] !== "unknown-token-a") {
 		priceRows = rowsOf<PriceRow>(
@@ -693,6 +694,7 @@ export async function getActiveMarketTraceForAccount(
 				FROM poly_market_price_history
 				WHERE asset = ${tokenIds[0]}
 				  AND fidelity = '1h'
+				  AND ts <= ${capturedAtIso}::timestamptz
 				ORDER BY ts DESC
 				LIMIT ${PRICE_1H_LIMIT}
 			`),
@@ -704,6 +706,7 @@ export async function getActiveMarketTraceForAccount(
 					FROM poly_market_price_history
 					WHERE asset = ${tokenIds[0]}
 					  AND fidelity = '1d'
+					  AND ts <= ${capturedAtIso}::timestamptz
 					ORDER BY ts DESC
 					LIMIT ${PRICE_1D_LIMIT}
 				`),
@@ -737,9 +740,17 @@ export async function getActiveMarketTraceForAccount(
 			? Math.max(...factTimestamps)
 			: Math.floor(capturedAtMs / 60_000) * 60_000;
 
+	const rawTitle = metadata?.market_title ?? metadata?.event_title ?? null;
+	const usableTitle =
+		rawTitle &&
+		rawTitle.trim().length > 0 &&
+		rawTitle.trim().toUpperCase() !== "UNKNOWN" &&
+		rawTitle.trim() !== "Polymarket" &&
+		!/^Market 0x/i.test(rawTitle.trim())
+			? rawTitle.trim()
+			: null;
 	const marketTitle =
-		metadata?.market_title ??
-		metadata?.event_title ??
+		usableTitle ??
 		metadata?.market_slug ??
 		metadata?.event_slug ??
 		`Condition ${lcCondition.slice(0, 10)}…${lcCondition.slice(-6)}`;
@@ -809,8 +820,10 @@ export async function getActiveMarketTraceForAccount(
 		condition_id: lcCondition,
 		captured_at: capturedAtIso,
 		account: {
-			wallet_address: wallet?.address ?? null,
-			funder_address: wallet?.funder_address ?? null,
+			wallet_address:
+				wallet?.kind === "paper" ? null : (wallet?.address ?? null),
+			funder_address:
+				wallet?.kind === "paper" ? null : (wallet?.funder_address ?? null),
 			wallet_kind:
 				wallet?.kind === "paper"
 					? "paper"

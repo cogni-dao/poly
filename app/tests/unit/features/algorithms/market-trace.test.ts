@@ -131,8 +131,50 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 			fills: [...a.fills].reverse(),
 			priceSeries: [...a.priceSeries].reverse(),
 			holdings: [...a.holdings].reverse(),
+			desiredQuotes: [
+				{
+					tokenId: TOKEN_A,
+					outcome: "Player A",
+					side: "BUY",
+					limitPrice: 0.52,
+					shares: 5,
+					level: 1,
+				},
+				{
+					tokenId: TOKEN_B,
+					outcome: "Player B",
+					side: "BUY",
+					limitPrice: 0.37,
+					shares: 3,
+					level: 1,
+				},
+			],
+			restingOrders: [
+				{
+					orderId: "ord-rest-a",
+					tokenId: TOKEN_A,
+					side: "BUY",
+					limitPrice: 0.51,
+					shares: 5,
+					placedAtMs: 1_766_699_000_000,
+					status: "open",
+				},
+				{
+					orderId: "ord-rest-b",
+					tokenId: TOKEN_B,
+					side: "BUY",
+					limitPrice: 0.38,
+					shares: 3,
+					placedAtMs: 1_766_699_000_000,
+					status: "open",
+				},
+			],
 		});
-		const traceA = projectAlgorithmMarketTrace(a);
+		const aFull = baseInput({
+			desiredQuotes: [...b.desiredQuotes].reverse(),
+			restingOrders: [...b.restingOrders].reverse(),
+		});
+		const traceA = projectAlgorithmMarketTrace(aFull);
 		const traceB = projectAlgorithmMarketTrace(b);
 		const svgA = renderAlgorithmMarketTraceSvg(traceA);
 		const svgB = renderAlgorithmMarketTraceSvg(traceB);
@@ -170,8 +212,8 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 		expect(svg).not.toContain('opacity="0.0"');
 	});
 
-	it("falls back honestly to whole_token_vwap_upper_bound when lot sums do not match shares", () => {
-		const trace = projectAlgorithmMarketTrace(
+	it("falls back honestly to whole_token_vwap_upper_bound when lot sums do not match shares or any lot is invalid", () => {
+		const mismatch = projectAlgorithmMarketTrace(
 			baseInput({
 				holdings: [
 					{
@@ -185,11 +227,97 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 				],
 			}),
 		);
-		expect(trace.summary.hedgeCapBasis).toBe("whole_token_vwap_upper_bound");
-		const hedgeLine = trace.lines.find(
-			(l) => l.kind === "desired_hedge_target",
+		expect(mismatch.summary.hedgeCapBasis).toBe("whole_token_vwap_upper_bound");
+		expect(
+			mismatch.lines.find((l) => l.kind === "desired_hedge_target")
+				?.nativePrice,
+		).toBeCloseTo(0.44, 3);
+
+		const corrupt = projectAlgorithmMarketTrace(
+			baseInput({
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						outcome: "Player A",
+						shares: 5,
+						costUsdc: 2.7,
+						vwap: 0.54,
+						lots: [
+							{ shares: 5, costUsdc: 2.7 },
+							{ shares: -1, costUsdc: 0.5 },
+						],
+					},
+				],
+			}),
 		);
-		expect(hedgeLine?.nativePrice).toBeCloseTo(0.44, 3);
+		expect(corrupt.summary.hedgeCapBasis).toBe("whole_token_vwap_upper_bound");
+	});
+
+	it("omits hedge targets on v2 without maxHedgePairSum, ignores <=0.05 sliver lots, and omits green zone when cap<=0", () => {
+		const {
+			maxHedgePairSum: _omitted,
+			hedgeCapBasis: _basis,
+			...v2NoCap
+		} = BASE_MM_CONFIG;
+		const noCapTrace = projectAlgorithmMarketTrace(
+			baseInput({ effectiveConfig: v2NoCap }),
+		);
+		expect(noCapTrace.summary.hedgeCapBasis).toBe("unavailable");
+		expect(
+			noCapTrace.lines.some((l) => l.kind === "desired_hedge_target"),
+		).toBe(false);
+
+		const sliverTrace = projectAlgorithmMarketTrace(
+			baseInput({
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						outcome: "Player A",
+						shares: 5,
+						costUsdc: 2.508,
+						vwap: 0.5016,
+						lots: [
+							{ shares: 4.98, costUsdc: 2.49 },
+							{ shares: 0.02, costUsdc: 0.018 },
+						],
+					},
+					{
+						tokenId: TOKEN_B,
+						outcome: "Player B",
+						shares: 2,
+						costUsdc: 0.76,
+						vwap: 0.38,
+						lots: [{ shares: 2, costUsdc: 0.76 }],
+					},
+				],
+			}),
+		);
+		expect(sliverTrace.summary.hedgeCapBasis).toBe("fifo_unmatched_lots");
+		expect(
+			sliverTrace.lines.find((l) => l.kind === "desired_hedge_target")
+				?.nativePrice,
+		).toBeCloseTo(0.48, 3);
+
+		const underwaterTrace = projectAlgorithmMarketTrace(
+			baseInput({
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						outcome: "Player A",
+						shares: 5,
+						costUsdc: 4.95,
+						vwap: 0.99,
+						lots: [{ shares: 5, costUsdc: 4.95 }],
+					},
+				],
+			}),
+		);
+		expect(
+			underwaterTrace.lines.some((l) => l.kind === "desired_hedge_target"),
+		).toBe(false);
+		expect(
+			underwaterTrace.zones.some((z) => z.kind === "hedge_profit_target"),
+		).toBe(false);
 	});
 
 	it("withholds derived holdings and hedge targets when fills or trades are truncated", () => {

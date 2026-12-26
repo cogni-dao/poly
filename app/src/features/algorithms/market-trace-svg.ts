@@ -438,7 +438,8 @@ export function renderAlgorithmMarketTraceSvg(
 	const PILL_H = 18;
 	const MIN_GAP = 20;
 	pillCandidates.sort(
-		(a, b) => a.y - b.y || a.line.id.localeCompare(b.line.id),
+		(a, b) =>
+			a.y - b.y || (a.line.id < b.line.id ? -1 : a.line.id > b.line.id ? 1 : 0),
 	);
 	let prevY = padTop - MIN_GAP;
 	for (const item of pillCandidates) {
