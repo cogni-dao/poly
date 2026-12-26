@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/volatility/components/VolatilityRadarView`
+ * Purpose: Top-level interactive Maximum Volatility Radar view combining class
+ *   filters, auto-rotate/pin state, Hero Spotlight, #2–#5 runner-up strip, and
+ *   sortable scanner table.
+ * Scope: Client component. Hydrated with SSR `initialSnapshot` (`PAINT_SAVED_FIRST`).
+ * Side-effects: periodic polling via `useVolatilitySnapshot`.
+ * Links: https://poly.cognidao.org/knowledge/maximum-volatility-radar
+ * @public
+ */
+
+"use client";
+
+import type {
+	PolyVolatilityMarketClass,
+	PolyVolatilitySnapshotResponse,
+} from "@cogni/poly-node-contracts";
+import { AlertTriangle, Flame, RefreshCw } from "lucide-react";
+import type { ReactElement } from "react";
+import { useMemo, useState } from "react";
+import { cn } from "@/shared/util/cn";
+import { useVolatilitySnapshot } from "../hooks/useVolatilitySnapshot";
+import { RunnerUpStrip } from "./RunnerUpStrip";
+import { VolatilityHeroCard } from "./VolatilityHeroCard";
+import { VolatilityScannerTable } from "./VolatilityScannerTable";
+
+type ClassFilter = "all" | PolyVolatilityMarketClass;
+
+export function VolatilityRadarView({
+	initialSnapshot,
+}: {
+	readonly initialSnapshot: PolyVolatilitySnapshotResponse;
+}): ReactElement {
+	const {
+		snapshot,
+		nowMs,
+		ageSec,
+		isFetching,
+		isError,
+		errorMessage,
+		refetch,
+	} = useVolatilitySnapshot(initialSnapshot);
+
+	const [classFilter, setClassFilter] = useState<ClassFilter>("all");
+	const [pinnedConditionId, setPinnedConditionId] = useState<string | null>(
+		null,
+	);
+
+	const filteredMarkets = useMemo(() => {
+		if (classFilter === "all") return snapshot.markets;
+		return snapshot.markets.filter((m) => m.marketClass === classFilter);
+	}, [snapshot.markets, classFilter]);
+
+	const activeHero = useMemo(() => {
+		if (filteredMarkets.length === 0) return null;
+		if (pinnedConditionId) {
+			const pinned = filteredMarkets.find(
+				(m) => m.conditionId === pinnedConditionId,
+			);
+			if (pinned) return pinned;
+		}
+		if (snapshot.heroConditionId) {
+			const serverHero = filteredMarkets.find(
+				(m) => m.conditionId === snapshot.heroConditionId,
+			);
+			if (serverHero) return serverHero;
+		}
+		return filteredMarkets[0] ?? null;
+	}, [filteredMarkets, pinnedConditionId, snapshot.heroConditionId]);
+
+	const runnerUps = useMemo(() => {
+		if (!activeHero) return [];
+		return filteredMarkets
+			.filter((m) => m.conditionId !== activeHero.conditionId)
+			.slice(0, 4);
+	}, [filteredMarkets, activeHero]);
+
+	const handleSelectMarket = (conditionId: string) => {
+		setPinnedConditionId((prev) => (prev === conditionId ? null : conditionId));
+	};
+
+	const statusTone =
+		snapshot.status === "ok"
+			? "text-emerald-400"
+			: snapshot.status === "warming"
+				? "text-sky-400"
+				: "text-amber-400";
+
+	return (
+		<div className="mx-auto flex w-full max-w-7xl flex-col gap-5 px-3 py-5 sm:px-6 sm:py-6">
+			{/* Header bar */}
+			<div className="flex flex-wrap items-center justify-between gap-3">
+				<div>
+					<div className="flex items-center gap-2">
+						<Flame className="size-5 text-amber-400" aria-hidden="true" />
+						<h1 className="font-bold text-xl tracking-tight sm:text-2xl">
+							Maximum Volatility
+						</h1>
+						<span className="rounded-full border border-border bg-secondary px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+							{snapshot.selectorVersion}
+						</span>
+					</div>
+					<p className="mt-1 text-muted-foreground text-xs sm:text-sm">
+						Live Polymarket contracts nearing resolution while still contested,
+						ranked by impending binary gamma and 10m bipower oscillation.
+					</p>
+				</div>
+
+				<div className="flex flex-wrap items-center gap-2">
+					<span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 font-mono text-muted-foreground text-xs tabular-nums">
+						<span
+							className={cn("size-2 rounded-full bg-current", statusTone)}
+						/>
+						{snapshot.status.toUpperCase()} · {ageSec}s ago
+					</span>
+					<button
+						type="button"
+						onClick={() => void refetch()}
+						disabled={isFetching}
+						className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 font-medium text-xs transition-colors hover:bg-accent disabled:opacity-60"
+					>
+						<RefreshCw
+							className={cn("size-3.5", isFetching ? "animate-spin" : "")}
+							aria-hidden="true"
+						/>
+						Refresh
+					</button>
+				</div>
+			</div>
+
+			{/* Class filter & counts */}
+			<div className="flex flex-wrap items-center justify-between gap-2">
+				<div className="flex flex-wrap items-center gap-1.5">
+					{(
+						[
+							{ id: "all", label: "All live" },
+							{ id: "sports_esports", label: "Sports & Esports" },
+							{ id: "crypto_short", label: "Crypto Short" },
+						] as const
+					).map((tab) => (
+						<button
+							key={tab.id}
+							type="button"
+							onClick={() => setClassFilter(tab.id)}
+							className={cn(
+								"rounded-full px-3 py-1 font-medium text-xs transition-colors",
+								classFilter === tab.id
+									? "bg-primary text-primary-foreground"
+									: "bg-secondary text-muted-foreground hover:text-foreground",
+							)}
+						>
+							{tab.label}
+						</button>
+					))}
+				</div>
+
+				<div className="font-mono text-muted-foreground text-xs tabular-nums">
+					{snapshot.universeCounts.sportsEsports} sports ·{" "}
+					{snapshot.universeCounts.cryptoShort} crypto ·{" "}
+					{snapshot.universeCounts.eligible} eligible
+				</div>
+			</div>
+
+			{/* Degraded / warning / fetch-error banners */}
+			{isError ? (
+				<div className="flex items-center gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-destructive text-xs">
+					<AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
+					<span>
+						Refresh failed ({errorMessage ?? "unavailable"}). Showing last saved
+						snapshot from {ageSec}s ago.
+					</span>
+				</div>
+			) : null}
+
+			{snapshot.warnings.length > 0 && snapshot.status !== "ok" ? (
+				<div className="flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-amber-300 text-xs">
+					<AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
+					<span className="truncate">
+						{snapshot.status === "warming"
+							? "Initial live scan in progress — values appear automatically."
+							: `Degraded scan: ${snapshot.warnings.join(" · ")}`}
+					</span>
+				</div>
+			) : null}
+
+			{/* Main Hero + Runner-Up Queue */}
+			{activeHero ? (
+				<div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
+					<VolatilityHeroCard
+						market={activeHero}
+						isPinned={pinnedConditionId === activeHero.conditionId}
+						challenger={snapshot.challenger}
+						nowMs={nowMs}
+						onClearPin={() => setPinnedConditionId(null)}
+					/>
+					<RunnerUpStrip
+						markets={runnerUps}
+						heroConditionId={activeHero.conditionId}
+						pinnedConditionId={pinnedConditionId}
+						challenger={snapshot.challenger}
+						nowMs={nowMs}
+						onSelectMarket={handleSelectMarket}
+					/>
+				</div>
+			) : (
+				<div className="rounded-2xl border border-white/10 bg-[#0d121a] px-6 py-12 text-center text-slate-300">
+					<p className="font-medium text-base">
+						{snapshot.status === "warming"
+							? "Scanning live Polymarket markets…"
+							: "No contested near-resolution markets match this filter right now."}
+					</p>
+					<p className="mt-1 text-slate-400 text-xs">
+						{snapshot.status === "warming"
+							? "Auto-refreshing every 15 seconds."
+							: "Try switching back to All live or check again as games tip off."}
+					</p>
+				</div>
+			)}
+
+			{/* Sortable scanner table */}
+			{filteredMarkets.length > 0 ? (
+				<VolatilityScannerTable
+					markets={filteredMarkets}
+					heroConditionId={activeHero?.conditionId ?? null}
+					nowMs={nowMs}
+					onSelectMarket={handleSelectMarket}
+				/>
+			) : null}
+		</div>
+	);
+}

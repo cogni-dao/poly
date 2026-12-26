@@ -38,6 +38,7 @@ export * from "./poly.research-target-overlap.v1.contract";
 export * from "./poly.research-trader-comparison.v1.contract";
 export * from "./poly.research-trader-pnl.v1.contract";
 export * from "./poly.sync-health.v1.contract";
+export * from "./poly.volatility.v1.contract";
 export * from "./poly.wallet.auto-wrap.v1.contract";
 export * from "./poly.wallet.balance.v1.contract";
 export * from "./poly.wallet.balances.v1.contract";
