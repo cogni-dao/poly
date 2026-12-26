@@ -110,7 +110,7 @@ export function AnimatedNumber({
 				<span
 					aria-hidden="true"
 					className={cn(
-						"ml-0.5 inline-flex w-[0.75em] shrink-0 justify-center text-[0.65em] leading-none transition-colors duration-200",
+						"ml-1 inline-flex w-[0.75em] shrink-0 justify-center text-[0.65em] leading-none transition-colors duration-200",
 						direction === "up"
 							? "text-emerald-400"
 							: direction === "down"

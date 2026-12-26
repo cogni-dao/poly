@@ -43,6 +43,7 @@ import type {
 	LiveTradePrint,
 	PolymarketWsStatus,
 } from "../hooks/usePolymarketLiveFeed";
+import { computeLiveVolatilityMetrics } from "../utils/liveVolatilityMetrics";
 import { AnimatedNumber } from "./AnimatedNumber";
 import {
 	computeAvailableTimeframes,
@@ -313,24 +314,17 @@ export function VolatilityHeroCard({
 	const pctA = Math.round(displayedMid * 100);
 	const pctB = 100 - pctA;
 
-	const canvasPoints = useMemo(
+	const polyCanvasPoints = useMemo(
 		() =>
-			showingKalshi
-				? mergeSeriesPoints([], [], kalshiTicks, activeTimeframe, nowMs, {
-						contractStartMs,
-						isShortCrypto,
-					})
-				: mergeSeriesPoints(
-						historyPoints,
-						market.series,
-						liveTicks,
-						activeTimeframe,
-						nowMs,
-						{ contractStartMs, isShortCrypto },
-					),
+			mergeSeriesPoints(
+				historyPoints,
+				market.series,
+				liveTicks,
+				activeTimeframe,
+				nowMs,
+				{ contractStartMs, isShortCrypto },
+			),
 		[
-			showingKalshi,
-			kalshiTicks,
 			historyPoints,
 			market.series,
 			liveTicks,
@@ -340,9 +334,63 @@ export function VolatilityHeroCard({
 			isShortCrypto,
 		],
 	);
+	const kalshiCanvasPoints = useMemo(
+		() =>
+			showingKalshi
+				? mergeSeriesPoints([], [], kalshiTicks, activeTimeframe, nowMs, {
+						contractStartMs,
+						isShortCrypto,
+					})
+				: [],
+		[
+			showingKalshi,
+			kalshiTicks,
+			activeTimeframe,
+			nowMs,
+			contractStartMs,
+			isShortCrypto,
+		],
+	);
+	const canvasPoints = showingKalshi ? kalshiCanvasPoints : polyCanvasPoints;
+
+	const liveMetrics = useMemo(
+		() =>
+			computeLiveVolatilityMetrics({
+				serverMetrics: market.metrics,
+				marketClass: market.marketClass,
+				marketType: market.marketType,
+				endDateIso: market.endDateIso,
+				liveMid: polyMid,
+				spreadCents: polySpreadCents,
+				liquidityUsd: market.liquidityUsd,
+				seriesPoints: polyCanvasPoints,
+				liveTicks,
+				liveQuoteUpdatedAtMs: liveQuote?.updatedAtMs ?? null,
+				nowMs,
+			}),
+		[
+			market.metrics,
+			market.marketClass,
+			market.marketType,
+			market.endDateIso,
+			market.liquidityUsd,
+			polyMid,
+			polySpreadCents,
+			polyCanvasPoints,
+			liveTicks,
+			liveQuote?.updatedAtMs,
+			nowMs,
+		],
+	);
+	const activeMetrics = liveMetrics.metrics;
+	const realizedUpdatesWhen = `Live on WebSocket ticks (${liveMetrics.bucketSec}s buckets over ${liveMetrics.windowMin}m window)`;
+	const timeLeftUpdatesWhen =
+		market.marketClass === "crypto_short"
+			? "Every second from exact contract expiry"
+			: "Every 30s from live game clock";
 
 	const tauLabel = formatTau(
-		market.metrics.estimatedMinutesRemaining,
+		activeMetrics.estimatedMinutesRemaining,
 		market.endDateIso,
 		nowMs,
 		market.marketClass,
@@ -552,41 +600,53 @@ export function VolatilityHeroCard({
 			<div className="grid grid-cols-2 gap-px border-white/[0.06] border-t border-b bg-white/[0.06] sm:grid-cols-6">
 				<VolatilityMetricTile definition={METRIC_DEFINITIONS.volatility}>
 					<span className="mt-0.5 font-bold font-mono text-amber-300 text-base tabular-nums">
-						{market.metrics.score.toFixed(1)}
+						{activeMetrics.score.toFixed(1)}
 					</span>
 				</VolatilityMetricTile>
 				<VolatilityMetricTile definition={METRIC_DEFINITIONS.crunch}>
 					<span className="mt-0.5 font-bold font-mono text-base text-slate-100 tabular-nums">
-						{market.metrics.impendingGamma.toFixed(1)}
+						{activeMetrics.impendingGamma.toFixed(1)}
 					</span>
 				</VolatilityMetricTile>
-				<VolatilityMetricTile definition={METRIC_DEFINITIONS.chop}>
+				<VolatilityMetricTile
+					definition={METRIC_DEFINITIONS.chop}
+					updatesWhenOverride={realizedUpdatesWhen}
+				>
 					<span className="mt-0.5 font-bold font-mono text-base text-slate-100 tabular-nums">
-						{market.metrics.oscillationBv !== null
-							? market.metrics.oscillationBv.toFixed(2)
+						{activeMetrics.oscillationBv !== null
+							? activeMetrics.oscillationBv.toFixed(2)
 							: "Warm"}
 					</span>
 				</VolatilityMetricTile>
-				<VolatilityMetricTile definition={METRIC_DEFINITIONS.spikes}>
+				<VolatilityMetricTile
+					definition={METRIC_DEFINITIONS.spikes}
+					updatesWhenOverride={realizedUpdatesWhen}
+				>
 					<span className="mt-0.5 font-bold font-mono text-base text-slate-100 tabular-nums">
-						{market.metrics.jumpShare !== null
-							? `${Math.round(market.metrics.jumpShare * 100)}%`
+						{activeMetrics.jumpShare !== null
+							? `${Math.round(activeMetrics.jumpShare * 100)}%`
 							: "—"}
 					</span>
 				</VolatilityMetricTile>
-				<VolatilityMetricTile definition={METRIC_DEFINITIONS.timeLeft}>
+				<VolatilityMetricTile
+					definition={METRIC_DEFINITIONS.timeLeft}
+					updatesWhenOverride={timeLeftUpdatesWhen}
+				>
 					<span className="mt-0.5 font-bold font-mono text-base text-slate-100 tabular-nums">
 						{tauLabel}
 					</span>
 				</VolatilityMetricTile>
-				<VolatilityMetricTile definition={METRIC_DEFINITIONS.mood}>
+				<VolatilityMetricTile
+					definition={METRIC_DEFINITIONS.mood}
+					updatesWhenOverride={realizedUpdatesWhen}
+				>
 					<span
 						className={cn(
 							"mt-1 inline-flex w-fit rounded border px-1.5 py-0.5 font-mono font-semibold text-[11px] uppercase",
-							regimeBadgeStyle(market.metrics.regime),
+							regimeBadgeStyle(activeMetrics.regime),
 						)}
 					>
-						{market.metrics.regime}
+						{activeMetrics.regime}
 					</span>
 				</VolatilityMetricTile>
 			</div>

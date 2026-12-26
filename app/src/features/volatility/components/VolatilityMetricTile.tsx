@@ -33,6 +33,7 @@ export interface MetricDefinition {
 	readonly symbol: string;
 	readonly unit: string;
 	readonly explanation: string;
+	readonly updatesWhen: string;
 	readonly formula: string;
 }
 
@@ -46,6 +47,8 @@ export const METRIC_DEFINITIONS: Readonly<
 		unit: "¢/√min",
 		explanation:
 			"How wild this market can swing right now, counting both clock pressure and recent wobbles.",
+		updatesWhen:
+			"Live on WebSocket ticks; leaderboard rank refreshes every 30s.",
 		formula: "Eff. σ = Pin γ × (1 + ln(1 + BPV σ)) × liqFactor",
 	},
 	crunch: {
@@ -55,6 +58,7 @@ export const METRIC_DEFINITIONS: Readonly<
 		unit: "¢/√min",
 		explanation:
 			"How fast odds swing as time runs out while the score is still close.",
+		updatesWhen: "Live on WebSocket ticks and countdown.",
 		formula: "Pin γ = 100 · √(p(1 − p) / max(τ, 2))",
 	},
 	chop: {
@@ -63,7 +67,8 @@ export const METRIC_DEFINITIONS: Readonly<
 		symbol: "BPV σ",
 		unit: "¢/√min",
 		explanation:
-			"How much the odds have been bouncing back and forth over the last 10 minutes.",
+			"How much the odds have been bouncing back and forth over the recent price window.",
+		updatesWhen: "Live on WebSocket ticks once at least 3 price buckets form.",
 		formula: "BPV σ = √((π/2) Σ |dᵢ||dᵢ₋₁| / W_min)",
 	},
 	spikes: {
@@ -73,6 +78,7 @@ export const METRIC_DEFINITIONS: Readonly<
 		unit: "0–100%",
 		explanation:
 			"How much of the action came from sudden shocks instead of steady wiggle.",
+		updatesWhen: "Live on WebSocket ticks once at least 3 price buckets form.",
 		formula: "Jump % = clamp((RV − BV) / RV, 0, 1)",
 	},
 	timeLeft: {
@@ -81,6 +87,7 @@ export const METRIC_DEFINITIONS: Readonly<
 		symbol: "Est. τ",
 		unit: "minutes",
 		explanation: "Roughly how many minutes remain before this market finishes.",
+		updatesWhen: "Every second for short crypto; every 30s for live sports.",
 		formula: "Est. τ = live clock or endDate − now",
 	},
 	mood: {
@@ -90,6 +97,7 @@ export const METRIC_DEFINITIONS: Readonly<
 		unit: "state",
 		explanation:
 			"A quick label for whether odds are steady, bouncy, jumpy, or still warming up.",
+		updatesWhen: "Live on WebSocket ticks from Chop and Spikes.",
 		formula: "quiet | chop | jump | balanced",
 	},
 };
@@ -97,12 +105,14 @@ export const METRIC_DEFINITIONS: Readonly<
 export interface VolatilityMetricTileProps {
 	readonly definition: MetricDefinition;
 	readonly children: ReactElement;
+	readonly updatesWhenOverride?: string | undefined;
 	readonly className?: string | undefined;
 }
 
 export function VolatilityMetricTile({
 	definition,
 	children,
+	updatesWhenOverride,
 	className,
 }: VolatilityMetricTileProps): ReactElement {
 	const [open, setOpen] = useState(false);
@@ -195,6 +205,10 @@ export function VolatilityMetricTile({
 				</div>
 				<p className="mt-1.5 text-slate-200 text-xs leading-relaxed">
 					{definition.explanation}
+				</p>
+				<p className="mt-1.5 text-[11px] text-slate-400 leading-snug">
+					<span className="font-medium text-slate-300">Updates:</span>{" "}
+					{updatesWhenOverride ?? definition.updatesWhen}
 				</p>
 				<div className="mt-2 rounded-lg bg-white/[0.05] px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
 					{definition.formula}
