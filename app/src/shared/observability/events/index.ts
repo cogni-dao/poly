@@ -369,6 +369,10 @@ export const EVENT_NAMES = {
 	// Cognition session snapshot (task.1791071097): a live strategy, goal-progress,
 	// roadmap, or work-queue slice timed out, errored, or failed parsing.
 	COGNITION_SNAPSHOT_DEGRADED: "cognition.snapshot_degraded",
+	// Maximum Volatility Radar (story.5066, task.1791071329): one line per 30s scan and
+	// one line per public snapshot request.
+	POLY_VOLATILITY_SCAN: "poly.volatility.scan",
+	POLY_VOLATILITY_SNAPSHOT_COMPLETE: "poly.volatility.snapshot.complete",
 } as const;
 
 export type EventName = (typeof EVENT_NAMES)[keyof typeof EVENT_NAMES];

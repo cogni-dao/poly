@@ -14,3 +14,4 @@
  */
 
 export * from "./market-ranker";
+export * from "./volatility-ranker";

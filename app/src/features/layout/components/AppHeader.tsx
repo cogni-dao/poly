@@ -14,7 +14,7 @@
 
 "use client";
 
-import { Github } from "lucide-react";
+import { Flame, Github } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import type { ReactElement } from "react";
@@ -79,6 +79,20 @@ export function AppHeader({
 						<div className="flex">
 							<TreasuryBadge />
 						</div>
+
+						{inSignInFlow ? null : (
+							<Link
+								href="/volatility"
+								aria-label="Maximum Volatility"
+								className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border/60 bg-secondary/60 px-2.5 py-1 font-medium text-xs transition-colors hover:bg-secondary hover:text-foreground"
+							>
+								<Flame
+									className="size-3.5 shrink-0 text-amber-500"
+									aria-hidden="true"
+								/>
+								<span className="hidden sm:inline">Volatility</span>
+							</Link>
+						)}
 					</nav>
 
 					{/* Right side: GitHub + Wallet + Theme */}

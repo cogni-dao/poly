@@ -13,39 +13,41 @@
 
 import type { NodeAppConfig } from "@cogni/node-app/extensions";
 import {
-  Activity,
-  Briefcase,
-  CalendarClock,
-  Coins,
-  FlaskConical,
-  Github,
-  LayoutDashboard,
-  Vote,
+	Activity,
+	Briefcase,
+	CalendarClock,
+	Coins,
+	Flame,
+	FlaskConical,
+	Github,
+	LayoutDashboard,
+	Vote,
 } from "lucide-react";
 import { DiscordIcon } from "@/components";
 
 export const nodeConfig: NodeAppConfig = {
-  name: "Poly",
-  logo: { src: "/TransparentBrainOnly.png", alt: "Poly", href: "/chat" },
-  navItems: [
-    { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
-    { href: "/research", label: "Research", icon: FlaskConical },
-    { href: "/schedules", label: "Schedules", icon: CalendarClock },
-    { href: "/work", label: "Work", icon: Briefcase },
-    { href: "/metrics", label: "Metrics", icon: Activity },
-    { href: "/gov", label: "Gov", icon: Vote },
-    { href: "/credits", label: "Money", icon: Coins },
-  ],
-  externalLinks: [
-    {
-      href: "https://github.com/cogni-dao/poly",
-      label: "GitHub",
-      icon: Github,
-    },
-    {
-      href: "https://discord.gg/3b9sSyhZ4z",
-      label: "Discord",
-      icon: DiscordIcon,
-    },
-  ],
+	name: "Poly",
+	logo: { src: "/TransparentBrainOnly.png", alt: "Poly", href: "/chat" },
+	navItems: [
+		{ href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
+		{ href: "/volatility", label: "Volatility", icon: Flame },
+		{ href: "/research", label: "Research", icon: FlaskConical },
+		{ href: "/schedules", label: "Schedules", icon: CalendarClock },
+		{ href: "/work", label: "Work", icon: Briefcase },
+		{ href: "/metrics", label: "Metrics", icon: Activity },
+		{ href: "/gov", label: "Gov", icon: Vote },
+		{ href: "/credits", label: "Money", icon: Coins },
+	],
+	externalLinks: [
+		{
+			href: "https://github.com/cogni-dao/poly",
+			label: "GitHub",
+			icon: Github,
+		},
+		{
+			href: "https://discord.gg/3b9sSyhZ4z",
+			label: "Discord",
+			icon: DiscordIcon,
+		},
+	],
 };

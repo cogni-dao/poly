@@ -802,6 +802,8 @@ export function resetContainer(): void {
 	clearProcessSingleton(GAMMA_LIVE_GAME_CLIENT_KEY);
 	clearProcessSingleton(SPORTS_UNIVERSE_SOURCE_KEY);
 	clearProcessSingleton(MAKER_RISK_MARKS_KEY);
+	clearProcessSingleton("poly.market-data.short-horizon-crypto-source");
+	clearProcessSingleton("poly.volatility.scanner-service");
 	clearGameReadStats();
 	_webhookRegistrations = null;
 	// task.5016 — retire the elector first (releases the advisory lock,
