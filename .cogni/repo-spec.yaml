@@ -152,6 +152,6 @@ deployment:
       bindings: {}
       bind_host: 0.0.0.0
       resources:
-        cpu_units: 2
-        memory_mi: 4096
-        storage_mi: 10240
+        cpu_units: 8
+        memory_mi: 16384
+        storage_mi: 40960

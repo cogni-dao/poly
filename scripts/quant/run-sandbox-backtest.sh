@@ -4,7 +4,8 @@
 #
 # Hosted market-tape backtest runner for the poly-sandbox workload (task.1791071242).
 #
-# Runs sequentially inside the 2 CPU / 4 GiB RAM / 10 GiB disk sandbox lease:
+# Runs sequentially inside the poly-sandbox workload lease (8 CPU / 16 GiB RAM / 40 GiB disk;
+# auto-scales RSS budget and shard count from container cgroups with 4 GiB-safe defaults):
 #   1. Fails closed immediately if any POLY_TAPE_S3_* read var is absent (never logs values).
 #   2. Unsets all credential env vars immediately after copying read-only S3 vars to unexported
 #      locals, so pip, pnpm, replay_tape.py, planner-replay-tape.py (outbound Gamma HTTP), and
@@ -1116,6 +1117,81 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
   fi
   [[ "$RSS_POLL_SECONDS" =~ ^[0-9]+$ ]] || RSS_POLL_SECONDS=5
 
+  RSS_RESOLVE_JSON=""
+  if ! RSS_RESOLVE_JSON="$(python3 -I - <<'PY'
+import json, os, sys
+from pathlib import Path
+
+ONE_PIB = 1 << 50
+
+def read_int(path_str):
+    try:
+        raw = Path(path_str).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw or raw == "max":
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    if val <= 0 or val >= ONE_PIB:
+        return None
+    return val
+
+mem_v2 = os.environ.get("BACKTEST_CGROUP_MEMORY_MAX_FILE", "/sys/fs/cgroup/memory.max")
+mem_v1 = os.environ.get("BACKTEST_CGROUP_MEMORY_V1_FILE", "/sys/fs/cgroup/memory/memory.limit_in_bytes")
+mem_bytes = read_int(mem_v2)
+if mem_bytes is None:
+    mem_bytes = read_int(mem_v1)
+cgroup_mem_mb = (mem_bytes // (1024 * 1024)) if mem_bytes is not None else None
+
+if cgroup_mem_mb is not None and cgroup_mem_mb > 4096:
+    default_prelaunch = max(3072, min(24576, (cgroup_mem_mb * 75) // 100))
+    default_kill = max(3328, min(26624, (cgroup_mem_mb * 82) // 100))
+else:
+    default_prelaunch = 3072
+    default_kill = 3328
+
+def parse_override(name, default_val):
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default_val
+    if not raw.isdigit():
+        sys.stderr.write(f"{name} must be an integer between 1024 and 65536\n")
+        sys.exit(1)
+    val = int(raw)
+    if val < 1024 or val > 65536:
+        sys.stderr.write(f"{name} must be an integer between 1024 and 65536\n")
+        sys.exit(1)
+    return val
+
+prelaunch = parse_override("BACKTEST_RSS_PRELAUNCH_LIMIT_MB", default_prelaunch)
+kill = parse_override("BACKTEST_RSS_RUNTIME_KILL_MB", default_kill)
+if kill < prelaunch:
+    sys.stderr.write(f"BACKTEST_RSS_RUNTIME_KILL_MB ({kill}) must be >= BACKTEST_RSS_PRELAUNCH_LIMIT_MB ({prelaunch})\n")
+    sys.exit(1)
+
+warnings = []
+if cgroup_mem_mb is not None and kill >= cgroup_mem_mb:
+    warnings.append(f"BACKTEST_RSS_RUNTIME_KILL_MB ({kill} MiB) >= container cgroup memory limit ({cgroup_mem_mb} MiB)")
+
+print(json.dumps({
+    "cgroupMemMb": cgroup_mem_mb,
+    "prelaunchMb": prelaunch,
+    "killMb": kill,
+    "warnings": warnings,
+}))
+PY
+  )"; then
+    fail_with "invalid_request" "invalid catalog RSS budget configuration" 1
+  fi
+  CATALOG_RSS_PRELAUNCH_LIMIT_MB="$(jq -r '.prelaunchMb' <<<"$RSS_RESOLVE_JSON")"
+  CATALOG_RSS_RUNTIME_KILL_MB="$(jq -r '.killMb' <<<"$RSS_RESOLVE_JSON")"
+  while IFS= read -r rss_warn; do
+    [ -n "$rss_warn" ] && echo "[backtest] WARNING: $rss_warn" >&2
+  done < <(jq -r '.warnings[]? // empty' <<<"$RSS_RESOLVE_JSON")
+
   SHARD_PLAN_JSON="${WORK_DIR}/shard-plan.json"
   if ! python3 -I - "$CATALOG_META_JSON" "$SHARD_PLAN_JSON" "$WORK_DIR" "$CATALOG_WORKERS_ENV" "$CATALOG_BASE_SIDECAR_MB" "$CATALOG_MB_PER_MARKET" "$CATALOG_TS_CLIENT_MB" "$CATALOG_RSS_PRELAUNCH_LIMIT_MB" "$CONDITIONS_FILE" <<'PY'
 import json, math, os, re, sys
@@ -1147,10 +1223,35 @@ if conditions_file:
     Path(meta_path).write_text(json.dumps(meta) + "\n", encoding="utf-8")
 event_bytes_raw = meta.get("eventBytes") if isinstance(meta, dict) and isinstance(meta.get("eventBytes"), dict) else {}
 
+def detect_effective_cpus():
+    cpu_v2 = os.environ.get("BACKTEST_CGROUP_CPU_MAX_FILE", "/sys/fs/cgroup/cpu.max")
+    try:
+        parts = Path(cpu_v2).read_text(encoding="utf-8").strip().split()
+        if len(parts) == 2 and parts[0] != "max":
+            quota, period = int(parts[0]), int(parts[1])
+            if quota > 0 and period > 0:
+                return max(1, quota // period)
+    except (OSError, ValueError):
+        pass
+    q_v1 = os.environ.get("BACKTEST_CGROUP_CPU_V1_QUOTA_FILE", "/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+    p_v1 = os.environ.get("BACKTEST_CGROUP_CPU_V1_PERIOD_FILE", "/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+    try:
+        quota = int(Path(q_v1).read_text(encoding="utf-8").strip())
+        period = int(Path(p_v1).read_text(encoding="utf-8").strip())
+        if quota > 0 and period > 0:
+            return max(1, quota // period)
+    except (OSError, ValueError):
+        pass
+    return max(1, os.cpu_count() or 1)
+
 if workers_env:
     req_workers = max(1, min(16, int(workers_env)))
 else:
-    req_workers = min(2, max(1, os.cpu_count() or 1))
+    eff_cpus = detect_effective_cpus()
+    if limit_mb <= 3072:
+        req_workers = min(2, eff_cpus)
+    else:
+        req_workers = min(8, max(1, eff_cpus - 1 if eff_cpus >= 6 else eff_cpus))
 
 groups = defaultdict(list)
 for m in markets:
@@ -1209,10 +1310,11 @@ if k > 1 and not all_hex:
 
 if est_mb > limit_mb and k > 1:
     old_k, old_est = k, est_mb
-    k = 1
-    bins, est_mb = pack(1)
+    while k > 1 and est_mb > limit_mb:
+        k -= 1
+        bins, est_mb = pack(k)
     throttled = True
-    warning = f"estimated RSS {old_est} MiB for {old_k} shards exceeds {limit_mb} MiB limit; auto-throttled to workers=1 ({est_mb} MiB)"
+    warning = f"estimated RSS {old_est} MiB for {old_k} shards exceeds {limit_mb} MiB limit; auto-throttled to workers={k} ({est_mb} MiB)"
 
 if est_mb > limit_mb:
     exceeds_limit = True
@@ -1251,6 +1353,9 @@ PY
   fi
 
   SHARD_COUNT="$(jq -r '.workers' "$SHARD_PLAN_JSON")"
+  SHARD_TOTAL_MARKETS_LOG="$(jq -r '.totalMarkets // 0' "$SHARD_PLAN_JSON")"
+  SHARD_EST_MB="$(jq -r '.estimatedMb // 0' "$SHARD_PLAN_JSON")"
+  echo "[backtest] catalog shard plan: workers=${SHARD_COUNT} markets=${SHARD_TOTAL_MARKETS_LOG} estRssMb=${SHARD_EST_MB} limitMb=${CATALOG_RSS_PRELAUNCH_LIMIT_MB} killMb=${CATALOG_RSS_RUNTIME_KILL_MB}" >&2
   CATALOG_URLS=()
   CATALOG_COND_FILES=()
   CATALOG_LOGS=()

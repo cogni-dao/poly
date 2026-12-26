@@ -1317,6 +1317,8 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 "BACKTEST_PROC_ROOT": str(fake_proc_root),
                 "BACKTEST_CATALOG_WORKERS": "2",
                 "BACKTEST_RSS_POLL_SECONDS": "0",
+                "BACKTEST_CGROUP_MEMORY_MAX_FILE": str(cur_run / "no-cgroup-v2"),
+                "BACKTEST_CGROUP_MEMORY_V1_FILE": str(cur_run / "no-cgroup-v1"),
                 "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
                 "POLY_TAPE_S3_BUCKET": "bucket",
                 "POLY_TAPE_S3_READ_KEY_ID": "k",
@@ -2076,6 +2078,161 @@ class TestRunSandboxBacktest(unittest.TestCase):
             invocations = timeout_log.read_text(encoding="utf-8")
             self.assertIn("--signal=TERM --kill-after=10 333 ", invocations)
             self.assertNotIn(" 4444 ", invocations)
+
+    def test_cgroup_rss_autoscaling_overrides_graceful_stepdown_and_7_workers(self) -> None:
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            self.skipTest("bash not available")
+        script_text = RUNNER.read_text(encoding="utf-8")
+
+        def extract_block(start_marker: str, end_marker: str) -> str:
+            s = script_text.index(start_marker)
+            e = script_text.index(end_marker, s)
+            return script_text[s:e]
+
+        rss_block = extract_block("  RSS_RESOLVE_JSON=\"\"", "  SHARD_PLAN_JSON=")
+        shard_block = extract_block("  SHARD_PLAN_JSON=", "  CATALOG_URLS=()")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 1. Cgroup v2 16384 MiB -> prelaunch=12288, kill=13434
+            mem16 = tmp / "mem16.max"
+            mem16.write_text(str(16384 * 1024 * 1024) + "\n", encoding="utf-8")
+            out16 = subprocess.check_output(
+                [
+                    bash_bin,
+                    "-c",
+                    f'set -euo pipefail\nfail_with() {{ echo "FAIL:$1:$2" >&2; exit "$3"; }}\n{rss_block}\necho "$CATALOG_RSS_PRELAUNCH_LIMIT_MB:$CATALOG_RSS_RUNTIME_KILL_MB"',
+                ],
+                env={
+                    **os.environ,
+                    "BACKTEST_CGROUP_MEMORY_MAX_FILE": str(mem16),
+                    "BACKTEST_CGROUP_MEMORY_V1_FILE": str(tmp / "absent"),
+                    "BACKTEST_RSS_PRELAUNCH_LIMIT_MB": "",
+                    "BACKTEST_RSS_RUNTIME_KILL_MB": "",
+                },
+                text=True,
+            ).strip()
+            self.assertEqual(out16, "12288:13434")
+
+            # 2. Cgroup "max" and huge UINT64_MAX sentinel -> fallback 3072:3328
+            for idx, content in enumerate(("max\n", "18446744073709551615\n", "9223372036854771712\n")):
+                mf = tmp / f"mem-unbounded-{idx}"
+                mf.write_text(content, encoding="utf-8")
+                out_fb = subprocess.check_output(
+                    [
+                        bash_bin,
+                        "-c",
+                        f'set -euo pipefail\nfail_with() {{ echo "FAIL:$1:$2" >&2; exit "$3"; }}\n{rss_block}\necho "$CATALOG_RSS_PRELAUNCH_LIMIT_MB:$CATALOG_RSS_RUNTIME_KILL_MB"',
+                    ],
+                    env={
+                        **os.environ,
+                        "BACKTEST_CGROUP_MEMORY_MAX_FILE": str(mf),
+                        "BACKTEST_CGROUP_MEMORY_V1_FILE": str(tmp / "absent"),
+                        "BACKTEST_RSS_PRELAUNCH_LIMIT_MB": "",
+                        "BACKTEST_RSS_RUNTIME_KILL_MB": "",
+                    },
+                    text=True,
+                ).strip()
+                self.assertEqual(out_fb, "3072:3328", msg=content)
+
+            # 3. Override validation: kill < prelaunch fails closed; kill >= cgroup emits warning
+            bad_res = subprocess.run(
+                [
+                    bash_bin,
+                    "-c",
+                    f'set -euo pipefail\nfail_with() {{ echo "FAIL:$1:$2" >&2; exit "$3"; }}\n{rss_block}',
+                ],
+                env={
+                    **os.environ,
+                    "BACKTEST_CGROUP_MEMORY_MAX_FILE": str(mem16),
+                    "BACKTEST_CGROUP_MEMORY_V1_FILE": str(tmp / "absent"),
+                    "BACKTEST_RSS_PRELAUNCH_LIMIT_MB": "8000",
+                    "BACKTEST_RSS_RUNTIME_KILL_MB": "7000",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_res.returncode, 0)
+            self.assertIn("FAIL:invalid_request:", bad_res.stderr)
+
+            warn_res = subprocess.run(
+                [
+                    bash_bin,
+                    "-c",
+                    f'set -euo pipefail\nfail_with() {{ echo "FAIL:$1:$2" >&2; exit "$3"; }}\n{rss_block}\necho "$CATALOG_RSS_PRELAUNCH_LIMIT_MB:$CATALOG_RSS_RUNTIME_KILL_MB"',
+                ],
+                env={
+                    **os.environ,
+                    "BACKTEST_CGROUP_MEMORY_MAX_FILE": str(mem16),
+                    "BACKTEST_CGROUP_MEMORY_V1_FILE": str(tmp / "absent"),
+                    "BACKTEST_RSS_PRELAUNCH_LIMIT_MB": "12288",
+                    "BACKTEST_RSS_RUNTIME_KILL_MB": "16384",
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(warn_res.stdout.strip(), "12288:16384")
+            self.assertIn("WARNING:", warn_res.stderr)
+
+            # 4. Graceful step-down (4 -> 2 instead of 4 -> 1) and explicit 7 workers on 16 GiB
+            work = tmp / "work"
+            work.mkdir()
+            meta = tmp / "meta.json"
+            mkts = [
+                {
+                    "conditionId": f"0x{i:064x}",
+                    "eventSlug": f"ev-{i % 10}",
+                    "marketSlug": f"m-{i}",
+                    "bytes": 100,
+                }
+                for i in range(1, 311)
+            ]
+            meta.write_text(json.dumps({"startMs": 0, "endMs": 1000, "markets": mkts}), encoding="utf-8")
+
+            # 310 mkts, 4 req, limit 3072: 4*300+1860+350=3410>3072, 3*300+1860+350=3110>3072, 2*300+1860+350=2810<=3072
+            sd_res = subprocess.run(
+                [
+                    bash_bin,
+                    "-c",
+                    f'set -euo pipefail\nfail_with() {{ echo "FAIL:$1:$2" >&2; exit "$3"; }}\n'
+                    f'WORK_DIR="{work}"\nCATALOG_META_JSON="{meta}"\nCONDITIONS_FILE=""\n'
+                    f'CATALOG_WORKERS_ENV="4"\nCATALOG_BASE_SIDECAR_MB=300\nCATALOG_MB_PER_MARKET=6\n'
+                    f'CATALOG_TS_CLIENT_MB=350\nCATALOG_RSS_PRELAUNCH_LIMIT_MB=3072\nCATALOG_RSS_RUNTIME_KILL_MB=3328\n'
+                    f'{shard_block}\necho "$SHARD_COUNT"',
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(sd_res.stdout.strip(), "2")
+            self.assertIn("auto-throttled to workers=2 (2810 MiB)", sd_res.stderr)
+            self.assertIn("catalog shard plan: workers=2 markets=310 estRssMb=2810 limitMb=3072 killMb=3328", sd_res.stderr)
+
+            # 310 mkts, cgroup 8 CPU (cpu.max = 800000 100000), limit 12288, unset workers -> 7 workers (4310 MiB)
+            cpu_max = tmp / "cpu.max"
+            cpu_max.write_text("800000 100000\n", encoding="utf-8")
+            w7_res = subprocess.run(
+                [
+                    bash_bin,
+                    "-c",
+                    f'set -euo pipefail\nfail_with() {{ echo "FAIL:$1:$2" >&2; exit "$3"; }}\n'
+                    f'WORK_DIR="{work}"\nCATALOG_META_JSON="{meta}"\nCONDITIONS_FILE=""\n'
+                    f'CATALOG_WORKERS_ENV=""\nCATALOG_BASE_SIDECAR_MB=300\nCATALOG_MB_PER_MARKET=6\n'
+                    f'CATALOG_TS_CLIENT_MB=350\nCATALOG_RSS_PRELAUNCH_LIMIT_MB=12288\nCATALOG_RSS_RUNTIME_KILL_MB=13434\n'
+                    f'{shard_block}\necho "$SHARD_COUNT"',
+                ],
+                env={
+                    **os.environ,
+                    "BACKTEST_CGROUP_CPU_MAX_FILE": str(cpu_max),
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(w7_res.stdout.strip(), "7")
+            self.assertIn("catalog shard plan: workers=7 markets=310 estRssMb=4310 limitMb=12288 killMb=13434", w7_res.stderr)
 
 
 if __name__ == "__main__":

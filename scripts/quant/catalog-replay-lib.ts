@@ -638,6 +638,7 @@ export interface CatalogShardPlan {
 export function planEventShards(
 	meta: CatalogReplayMeta,
 	requestedWorkers: number,
+	rssPrelaunchLimitMb: number = CATALOG_RSS_CONSTANTS.RSS_PRELAUNCH_LIMIT_MB,
 ): CatalogShardPlan {
 	if (
 		!Number.isInteger(requestedWorkers) ||
@@ -646,6 +647,15 @@ export function planEventShards(
 	) {
 		throw new Error(
 			`workers must be an integer between 1 and 16 (got ${requestedWorkers})`,
+		);
+	}
+	if (
+		!Number.isInteger(rssPrelaunchLimitMb) ||
+		!Number.isFinite(rssPrelaunchLimitMb) ||
+		rssPrelaunchLimitMb < 512
+	) {
+		throw new Error(
+			`rssPrelaunchLimitMb must be an integer >= 512 (got ${rssPrelaunchLimitMb})`,
 		);
 	}
 	const groups = new Map<string, CatalogReplayMarketMeta[]>();
@@ -746,20 +756,19 @@ export function planEventShards(
 		throttled = true;
 		warning = "non-hex conditionId detected in metadata; forcing workers=1";
 	}
-	if (
-		packed.estimatedMb > CATALOG_RSS_CONSTANTS.RSS_PRELAUNCH_LIMIT_MB &&
-		workers > 1
-	) {
+	if (packed.estimatedMb > rssPrelaunchLimitMb && workers > 1) {
 		const prevWorkers = workers;
 		const prevMb = packed.estimatedMb;
-		workers = 1;
-		packed = pack(1);
+		while (workers > 1 && packed.estimatedMb > rssPrelaunchLimitMb) {
+			workers -= 1;
+			packed = pack(workers);
+		}
 		throttled = true;
-		warning = `estimated RSS ${prevMb} MiB for ${prevWorkers} shards exceeds ${CATALOG_RSS_CONSTANTS.RSS_PRELAUNCH_LIMIT_MB} MiB limit; auto-throttled to workers=1 (${packed.estimatedMb} MiB)`;
+		warning = `estimated RSS ${prevMb} MiB for ${prevWorkers} shards exceeds ${rssPrelaunchLimitMb} MiB limit; auto-throttled to workers=${workers} (${packed.estimatedMb} MiB)`;
 	}
-	if (packed.estimatedMb > CATALOG_RSS_CONSTANTS.RSS_PRELAUNCH_LIMIT_MB) {
+	if (packed.estimatedMb > rssPrelaunchLimitMb) {
 		exceedsLimit = true;
-		warning = `estimated RSS ${packed.estimatedMb} MiB for ${meta.markets.length} markets (workers=${workers}) exceeds ${CATALOG_RSS_CONSTANTS.RSS_PRELAUNCH_LIMIT_MB} MiB pre-launch limit`;
+		warning = `estimated RSS ${packed.estimatedMb} MiB for ${meta.markets.length} markets (workers=${workers}) exceeds ${rssPrelaunchLimitMb} MiB pre-launch limit`;
 	}
 	return {
 		workers,
