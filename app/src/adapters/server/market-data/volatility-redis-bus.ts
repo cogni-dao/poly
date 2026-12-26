@@ -144,16 +144,19 @@ export function createVolatilityRedisBus(
 				return null;
 			}
 		}
-		if (kvClient.status === "wait") {
+		const client = kvClient;
+		if (client.status === "wait") {
 			try {
-				await kvClient.connect();
+				await client.connect();
 			} catch {
 				markRedisDown();
 				return null;
 			}
+			if (closed || kvClient !== client) return null;
 		}
-		return kvClient.status === "ready" || kvClient.status === undefined
-			? kvClient
+		if (closed || kvClient !== client) return null;
+		return client.status === "ready" || client.status === undefined
+			? client
 			: null;
 	}
 
@@ -197,28 +200,33 @@ export function createVolatilityRedisBus(
 				return;
 			}
 		}
-		if (subClient.status === "wait") {
+		const client = subClient;
+		if (client.status === "wait") {
 			subInFlight = true;
 			try {
-				await subClient.connect();
+				await client.connect();
 			} catch {
 				markRedisDown();
 				return;
 			} finally {
 				subInFlight = false;
 			}
+			if (closed || subClient !== client) return;
 		}
 		if (
+			!closed &&
+			subClient === client &&
 			!subSubscribed &&
 			listeners.size > 0 &&
-			(subClient.status === "ready" || subClient.status === undefined)
+			(client.status === "ready" || client.status === undefined)
 		) {
 			subInFlight = true;
 			try {
-				await subClient.subscribe(VOLATILITY_VENUE_STREAM_CHANNEL);
+				await client.subscribe(VOLATILITY_VENUE_STREAM_CHANNEL);
+				if (closed || subClient !== client) return;
 				subSubscribed = listeners.size > 0;
 				if (!subSubscribed) {
-					void subClient
+					void client
 						.unsubscribe(VOLATILITY_VENUE_STREAM_CHANNEL)
 						.catch(() => {});
 				}

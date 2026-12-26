@@ -164,4 +164,48 @@ describe("volatility-redis-bus", () => {
 		expect((await bus.getQuotes(["c1"])).get("c1")?.mid).toBe(0.52);
 		bus.close();
 	});
+
+	it("handles close() during in-flight connect() without null-deref rejections", async () => {
+		let resolveKv!: () => void;
+		let resolveSub!: () => void;
+		const bus = createVolatilityRedisBus({
+			redisUrl: "redis://localhost:6379",
+			createKvClient: () => ({
+				status: "wait",
+				on() {},
+				connect: () =>
+					new Promise<void>((r) => {
+						resolveKv = r;
+					}),
+				async hset() {},
+				async hmget() {
+					return [];
+				},
+				async hkeys() {
+					return [];
+				},
+				async hdel() {},
+				async expire() {},
+				async publish() {},
+				disconnect() {},
+			}),
+			createSubClient: () => ({
+				status: "wait",
+				on() {},
+				connect: () =>
+					new Promise<void>((r) => {
+						resolveSub = r;
+					}),
+				async subscribe() {},
+				async unsubscribe() {},
+				disconnect() {},
+			}),
+		});
+		bus.subscribe(() => {});
+		const pubPromise = bus.publishQuote("c1", makeEnvelope("c1", 0.5));
+		bus.close();
+		resolveKv();
+		resolveSub();
+		await expect(pubPromise).resolves.toBe(true);
+	});
 });
