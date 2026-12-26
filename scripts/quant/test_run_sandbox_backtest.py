@@ -173,6 +173,8 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 (fake_repo / "package.json").write_text('{"devDependencies":{"tsx":"^4.20.6"}}')
                 (fake_repo / plan_rel).write_text("export const VAL = 1;\n")
                 (fake_repo / "sidecars" / "paper-trader" / "replay_tape.py").write_text("# stub\n")
+                (fake_repo / "scripts" / "quant" / "catalog_replay_meta.py").write_text("# stub\n")
+                (fake_repo / "scripts" / "quant" / "catalog-replay.ts").write_text("// stub\n")
                 (fake_repo / "scripts" / "quant" / "planner-replay.ts").write_text("// stub\n")
                 subprocess.run(["git", "-C", str(fake_repo), "init", "-q"], check=True)
                 subprocess.run(["git", "-C", str(fake_repo), "config", "user.email", "t@example.invalid"], check=True)
@@ -199,11 +201,25 @@ class TestRunSandboxBacktest(unittest.TestCase):
             (clean_proc / "self").mkdir(parents=True, exist_ok=True)
             (clean_proc / "self" / "environ").write_bytes(b"PATH=/usr/bin\x00")
 
+            fake_uvicorn = cur_run / "fake_uvicorn.py"
+            fake_uvicorn.write_text(
+                "import http.server, signal, sys\n"
+                "args = sys.argv[1:]\n"
+                "port = int(args[args.index('--port') + 1])\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        self.send_response(200 if self.path == '/readyz' else 404); self.end_headers(); self.wfile.write(b'ok')\n"
+                "    def log_message(self, *a): pass\n"
+                "srv = http.server.ThreadingHTTPServer(('127.0.0.1', port), H)\n"
+                "signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(0)))\n"
+                "srv.serve_forever()\n"
+            )
             fake_py = venv_bin / "python"
             fake_py.write_text(
                 f"#!/usr/bin/env bash\n"
                 f"set -euo pipefail\n"
                 f"if [ \"${{1:-}}\" = \"-c\" ]; then echo 1.231.0; exit 0; fi\n"
+                f"if [ \"${{1:-}}\" = \"-m\" ] && [ \"${{2:-}}\" = \"uvicorn\" ]; then exec '{sys.executable}' '{fake_uvicorn}' \"${{@:3}}\"; fi\n"
                 f"if [ \"${{1:-}}\" = \"-I\" ]; then shift; fi\n"
                 f"script=\"$1\"; shift\n"
                 f"case \"$script\" in\n"
@@ -213,14 +229,12 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 f"    fi\n"
                 f"    exec '{sys.executable}' -I \"$script\" \"$@\" ;;\n"
                 f"  *sandbox_tape_sync.py) echo '{{\"roots\":[{{\"root\":\"preview/b1\",\"bootId\":\"b1\",\"path\":\"/t/b1\",\"manifestDigest\":\"d1\",\"objects\":1,\"bytes\":10,\"newest\":\"2026-12-24T00:00:00Z\"}}],\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10}}' ;;\n"
+                f"  *catalog_replay_meta.py)\n"
+                f"    out=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi; done\n"
+                f"    printf '{{\"startMs\":1,\"endMs\":2,\"markets\":[]}}' > \"$out\" ;;\n"
                 f"  *sandbox_backtest_cache.py)\n"
-                f"    cmd=\"$1\"\n"
-                f"    case \"$cmd\" in\n"
+                f"    case \"$1\" in\n"
                 f"      parity-plan) echo '{{\"status\":\"skipped_requested\",\"bootsToRun\":[],\"cacheHits\":0,\"bootsChecked\":1}}' ;;\n"
-                f"      capture-evict) echo '{{\"cacheBytes\":10}}' ;;\n"
-                f"      capture-lookup) echo '{{\"hit\":true,\"bootId\":\"b1\",\"dir\":\"/c\",\"files\":[{{\"name\":\"e.jsonl.gz\",\"rawBytes\":10,\"gzBytes\":5}}]}}' ;;\n"
-                f"      replay-plan) echo '{{\"waves\":[[{{\"bootId\":\"b1\",\"src\":\"/c/e.jsonl.gz\",\"outName\":\"b1__e.jsonl\",\"rawBytes\":10}}]]}}' ;;\n"
-                f"      materialize-wave) echo '{{\"rawBytes\":10,\"files\":1}}' ;;\n"
                 f"      *) echo '{{}}' ;;\n"
                 f"    esac ;;\n"
                 f"  *) exit 0 ;;\n"
@@ -1063,12 +1077,11 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertIsNone(sum_fail)
             assert_pid_dead(info_fail["sidecar_pid"])
 
-    def test_legacy_mode_emits_replay_engine_legacy_and_null_catalog_health(self) -> None:
+    def test_default_replay_engine_is_catalog_and_legacy_fails_closed(self) -> None:
         bash_bin = _find_bash()
         if not _bash_has_mapfile(bash_bin):
             self.skipTest(f"{bash_bin} lacks mapfile (bash >= 4 required)")
 
-        run_id = "88888888-1111-4111-8111-111111111111"
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             fake_repo = tmp / "repo"
@@ -1079,44 +1092,16 @@ class TestRunSandboxBacktest(unittest.TestCase):
             (fake_repo / "app" / "package.json").write_text('{"dependencies":{"zod":"^4.1.12"}}')
             (fake_repo / "package.json").write_text('{"devDependencies":{"tsx":"^4.20.6"}}')
             (fake_repo / "sidecars" / "paper-trader" / "replay_tape.py").write_text("# stub\n")
-            (fake_repo / "scripts" / "quant" / "planner-replay.ts").write_text("// stub\n")
+            (fake_repo / "scripts" / "quant" / "catalog_replay_meta.py").write_text("# stub\n")
+            (fake_repo / "scripts" / "quant" / "catalog-replay.ts").write_text("// stub\n")
             root = tmp / "backtest"
             cache = tmp / "cache"
-            cur_run = root / "runs" / run_id
-            cur_run.mkdir(parents=True, exist_ok=True)
-            req_file = cur_run / "request.json"
-            req_file.write_text(json.dumps({"runId": run_id, "skipParity": True}))
             venv_bin = cache / "venv" / "bin"
             venv_bin.mkdir(parents=True)
             (cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
             node_cache = cache / "node"
             (node_cache / "node_modules" / ".bin").mkdir(parents=True)
             (node_cache / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
-            fake_py = venv_bin / "python"
-            fake_py.write_text(
-                "#!/usr/bin/env bash\n"
-                "set -euo pipefail\n"
-                "if [ \"${1:-}\" = \"-c\" ]; then echo 1.231.0; exit 0; fi\n"
-                "if [ \"${1:-}\" = \"-I\" ]; then shift; fi\n"
-                "script=\"$1\"; shift\n"
-                "case \"$script\" in\n"
-                "  *sandbox_tape_sync.py) echo '{\"roots\":[{\"root\":\"preview/b1\",\"bootId\":\"b1\",\"path\":\"/t/b1\",\"manifestDigest\":\"d1\",\"objects\":1,\"bytes\":10,\"newest\":\"2026-12-24T00:00:00Z\"}],\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10}' ;;\n"
-                "  *sandbox_backtest_cache.py)\n"
-                "    case \"$1\" in\n"
-                "      parity-plan) echo '{\"status\":\"skipped_requested\",\"bootsToRun\":[],\"cacheHits\":0,\"bootsChecked\":1}' ;;\n"
-                "      capture-evict) echo '{\"cacheBytes\":10}' ;;\n"
-                "      capture-lookup) echo '{\"hit\":true,\"bootId\":\"b1\",\"dir\":\"/c\",\"files\":[{\"name\":\"e.jsonl.gz\",\"rawBytes\":10,\"gzBytes\":5}]}' ;;\n"
-                "      replay-plan) echo '{\"waves\":[[{\"bootId\":\"b1\",\"src\":\"/c/e.jsonl.gz\",\"outName\":\"b1__e.jsonl\",\"rawBytes\":10}]]}' ;;\n"
-                "      materialize-wave) echo '{\"rawBytes\":10,\"files\":1}' ;;\n"
-                "      *) echo '{}' ;;\n"
-                "    esac ;;\n"
-                "  *) exit 0 ;;\n"
-                "esac\n"
-            )
-            fake_py.chmod(0o755)
-            fake_tsx = node_cache / "node_modules" / ".bin" / "tsx"
-            fake_tsx.write_text("#!/usr/bin/env bash\necho 'summary R: ok'\n")
-            fake_tsx.chmod(0o755)
             env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "BACKTEST_ROOT": str(root),
@@ -1126,15 +1111,68 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 "POLY_TAPE_S3_READ_KEY_ID": "k",
                 "POLY_TAPE_S3_READ_SECRET": "s",
             }
+            # 1. Explicit legacy fails closed with invalid_request.
+            leg_id = "88888888-1111-4111-8111-111111111110"
+            leg_run = root / "runs" / leg_id
+            leg_run.mkdir(parents=True, exist_ok=True)
+            leg_req = leg_run / "request.json"
+            leg_req.write_text(json.dumps({"runId": leg_id, "replayEngine": "legacy", "skipParity": True}))
+            res_leg = subprocess.run([bash_bin, str(fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(leg_req)], env=env, capture_output=True, text=True)
+            self.assertEqual(res_leg.returncode, 1)
+            self.assertEqual(json.loads((leg_run / "status.json").read_text())["errorCode"], "invalid_request")
+            # 2. Omitted replayEngine defaults to catalog.
+            run_id = "88888888-1111-4111-8111-111111111111"
+            cur_run = root / "runs" / run_id
+            cur_run.mkdir(parents=True, exist_ok=True)
+            req_file = cur_run / "request.json"
+            req_file.write_text(json.dumps({"runId": run_id, "skipParity": True}))
+            fake_uv = cur_run / "fake_uv.py"
+            fake_uv.write_text(
+                "import http.server, signal, sys\n"
+                "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        self.send_response(200 if self.path == '/readyz' else 404); self.end_headers(); self.wfile.write(b'ok')\n"
+                "    def log_message(self, *a): pass\n"
+                "srv = http.server.ThreadingHTTPServer(('127.0.0.1', port), H)\n"
+                "signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(0)))\n"
+                "srv.serve_forever()\n"
+            )
+            fake_py = venv_bin / "python"
+            fake_py.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [ \"${1:-}\" = \"-c\" ]; then echo 1.231.0; exit 0; fi\n"
+                f"if [ \"${{1:-}}\" = \"-m\" ] && [ \"${{2:-}}\" = \"uvicorn\" ]; then exec '{sys.executable}' '{fake_uv}' \"${{@:3}}\"; fi\n"
+                "if [ \"${1:-}\" = \"-I\" ]; then shift; fi\n"
+                "script=\"$1\"; shift\n"
+                "case \"$script\" in\n"
+                "  *sandbox_tape_sync.py) echo '{\"roots\":[{\"root\":\"preview/b1\",\"bootId\":\"b1\",\"path\":\"/t/b1\",\"manifestDigest\":\"d1\",\"objects\":1,\"bytes\":10,\"newest\":\"2026-12-24T00:00:00Z\"}],\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10}' ;;\n"
+                "  *catalog_replay_meta.py)\n"
+                "    out=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi; done\n"
+                "    printf '{\"startMs\":1,\"endMs\":2,\"markets\":[]}' > \"$out\" ;;\n"
+                "  *sandbox_backtest_cache.py)\n"
+                "    case \"$1\" in\n"
+                "      parity-plan) echo '{\"status\":\"skipped_requested\",\"bootsToRun\":[],\"cacheHits\":0,\"bootsChecked\":1}' ;;\n"
+                "      *) echo '{}' ;;\n"
+                "    esac ;;\n"
+                "  *) exit 0 ;;\n"
+                "esac\n"
+            )
+            fake_py.chmod(0o755)
+            fake_tsx = node_cache / "node_modules" / ".bin" / "tsx"
+            fake_tsx.write_text("#!/usr/bin/env bash\necho 'summary R: ok'\n")
+            fake_tsx.chmod(0o755)
             res = subprocess.run([bash_bin, str(fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(req_file)], env=env, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             summary = json.loads((cur_run / "summary.json").read_text())
-            self.assertEqual(summary["replayEngine"], "legacy")
-            self.assertIsNone(summary["catalogHealth"])
-            self.assertIsNone(summary["sidecarPeakKb"])
-            self.assertIsNone(summary["catalogArms"])
+            self.assertEqual(summary["replayEngine"], "catalog")
             self.assertEqual(summary["waves"], 1)
-            self.assertEqual(summary["maxWaveBytes"], 10)
+            self.assertEqual(summary["maxWaveBytes"], 0)
+            self.assertIsNone(summary["convertPeakKb"])
+            self.assertEqual(summary["captureCacheHits"], 0)
+            self.assertEqual(summary["captureCacheMisses"], 0)
+            self.assertEqual(summary["captureCacheBytes"], 0)
             self.assertIsInstance(summary["setupSeconds"], int)
             self.assertIsInstance(summary["replaySeconds"], int)
             self.assertGreaterEqual(summary["setupSeconds"], 0)
@@ -1433,7 +1471,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(spid, 0)
 
-            # 2. Verify catalog replayPeakKb sums sidecarPeakKb + clientPeakKb (legacy takes max).
+            # 2. Verify catalog replayPeakKb sums sidecarPeakKb + clientPeakKb.
             script_text = RUNNER.read_text()
             start = script_text.index('if [[ "$CLIENT_PEAK_KB" =~ ^[0-9]+$ ]]')
             end = script_text.index('PARITY_PEAK_KB=', start)
@@ -1443,11 +1481,6 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 text=True,
             ).strip()
             self.assertEqual(sum_out, "760000")
-            leg_out = subprocess.check_output(
-                [bash_bin, "-c", f"REPLAY_ENGINE=legacy; CLIENT_PEAK_KB=120000; SIDECAR_PEAK_KB=640000;\n{snippet}\necho $REPLAY_PEAK_KB"],
-                text=True,
-            ).strip()
-            self.assertEqual(leg_out, "640000")
 
             # 3. Watchdog triggers when sum(VmRSS) exceeds 3328 MiB and kills BOTH shards AND a grandchild process (CANDIDATE_ACTIVE=0).
             # Sidecars start at safe VmRSS=400_000 kB; fake_tsx raises VmRSS to 2_000_000 kB only AFTER grandchild.pid exists.
@@ -1831,16 +1864,11 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertGreaterEqual(sum_cat["replaySeconds"], 0)
             self.assertLessEqual(sum_cat["setupSeconds"] + sum_cat["replaySeconds"], sum_cat["durationSeconds"])
 
-            # 2. Legacy mode succeeds under node_permission with per-wave rmSync + blocked git exec.
-            rc_leg, st_leg, sum_leg, out_leg = run_e2e("22222222-aaaa-4aaa-8aaa-222222222222", "legacy", "export const VAL = 9;")
-            self.assertEqual(rc_leg, 0, msg=st_leg)
-            assert sum_leg is not None
-            self.assertIn("val=9 git=blocked cap=hello-wave", out_leg)
-            self.assertIsInstance(sum_leg["setupSeconds"], int)
-            self.assertIsInstance(sum_leg["replaySeconds"], int)
-            self.assertGreaterEqual(sum_leg["setupSeconds"], 0)
-            self.assertGreaterEqual(sum_leg["replaySeconds"], 0)
-            self.assertLessEqual(sum_leg["setupSeconds"] + sum_leg["replaySeconds"], sum_leg["durationSeconds"])
+            # 2. Explicit legacy mode fails closed with invalid_request (retired).
+            rc_leg, st_leg, sum_leg, _ = run_e2e("22222222-aaaa-4aaa-8aaa-222222222222", "legacy", "export const VAL = 9;", expect_ok=False)
+            self.assertEqual(rc_leg, 1)
+            self.assertEqual(st_leg["errorCode"], "invalid_request")
+            self.assertIsNone(sum_leg)
 
             # 3. Hostile plan.ts reading /proc/self/environ via getBuiltinModule fails closed with ERR_ACCESS_DENIED.
             rc_hos, st_hos, sum_hos, _ = run_e2e(
@@ -2136,18 +2164,17 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 self.assertEqual(st_bad["errorCode"], "invalid_request", msg=bad_val)
                 self.assertFalse((tmp / f"sidecar-{rid}.pid").exists(), msg=f"sidecar must not start for {bad_val}")
 
-            # 6. Legacy mode still uses CANDIDATE_WAVE_TIMEOUT_S.
-            timeout_log.unlink(missing_ok=True)
+            # 6. Legacy mode fails closed with invalid_request before launching sidecars.
+            rid_leg = "aaaa6666-6666-4666-8666-666666666666"
             rc_leg, st_leg, _, _ = run_case(
-                "aaaa6666-6666-4666-8666-666666666666",
+                rid_leg,
                 engine="legacy",
                 wave_timeout_env="333",
                 catalog_timeout_env="4444",
             )
-            self.assertEqual(rc_leg, 0, msg=st_leg)
-            invocations = timeout_log.read_text(encoding="utf-8")
-            self.assertIn("--signal=TERM --kill-after=10 333 ", invocations)
-            self.assertNotIn(" 4444 ", invocations)
+            self.assertEqual(rc_leg, 1)
+            self.assertEqual(st_leg["errorCode"], "invalid_request")
+            self.assertFalse((tmp / f"sidecar-{rid_leg}.pid").exists())
 
     def test_cgroup_rss_autoscaling_overrides_graceful_stepdown_and_7_workers(self) -> None:
         bash_bin = shutil.which("bash")

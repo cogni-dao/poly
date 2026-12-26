@@ -34,10 +34,7 @@ const EXIT_ALLOWLIST = 10;
 const EXIT_APPLY = 11;
 const POLICY_TAG = "[POLICY]";
 
-const ALLOWED_ENTRIES = new Set([
-	"scripts/quant/catalog-replay.ts",
-	"scripts/quant/planner-replay.ts",
-]);
+const ALLOWED_ENTRIES = new Set(["scripts/quant/catalog-replay.ts"]);
 
 const ALLOWED_EXTS = new Set([
 	".ts",

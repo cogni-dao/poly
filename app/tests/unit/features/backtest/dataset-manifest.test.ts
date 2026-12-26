@@ -410,10 +410,16 @@ describe("confirmLockbox, safe O_NOFOLLOW lookup, and roots compatibility", () =
 
 describe("BacktestStartInputSchema & BacktestManifestSchema dataset wiring", () => {
 	it("enforces replayEngine=catalog and confirmLockbox on both lockbox and all", () => {
-		// Default replayEngine='legacy' refused when datasetId is set.
+		// Default replayEngine='catalog' now accepts datasetId; explicit 'legacy' is refused.
 		expect(
 			BacktestStartInputSchema.safeParse({ datasetId: "rn1-overlap-v1" })
 				.success,
+		).toBe(true);
+		expect(
+			BacktestStartInputSchema.safeParse({
+				datasetId: "rn1-overlap-v1",
+				replayEngine: "legacy",
+			}).success,
 		).toBe(false);
 		expect(
 			BacktestStartInputSchema.safeParse({

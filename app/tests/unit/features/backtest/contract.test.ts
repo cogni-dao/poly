@@ -279,28 +279,33 @@ describe("trial metadata, requestDigest, and immutable manifest (task.1791071268
 		});
 		expect(m1.manifestSha256).toBe(m2.manifestSha256);
 		expect(m1.patchedFiles).toEqual(["a.ts", "b.ts"]);
-		expect(m1.replayEngine).toBe("legacy");
+		expect(m1.replayEngine).toBe("catalog");
 	});
 });
 
-describe("replayEngine and catalogHealth contract (task.1791071270)", () => {
-	it("defaults replayEngine to legacy, accepts catalog, and separates request digests", () => {
+describe("replayEngine and catalogHealth contract (task.1791071270, task.1791071328)", () => {
+	it("defaults replayEngine to catalog, rejects hosted legacy, and keeps enum read-compat", () => {
 		expect(BacktestReplayEngineSchema.parse("legacy")).toBe("legacy");
 		expect(BacktestReplayEngineSchema.parse("catalog")).toBe("catalog");
 		expect(BacktestReplayEngineSchema.safeParse("other").success).toBe(false);
 
-		const legacy = BacktestStartInputSchema.parse({
+		const defaulted = BacktestStartInputSchema.parse({
 			trial: { idempotencyKey: "engine-key-0001" },
 		});
-		const catalog = BacktestStartInputSchema.parse({
+		const explicitCatalog = BacktestStartInputSchema.parse({
 			replayEngine: "catalog",
 			trial: { idempotencyKey: "engine-key-0001" },
 		});
-		expect(legacy.replayEngine).toBe("legacy");
-		expect(catalog.replayEngine).toBe("catalog");
-		expect(computeRequestDigest(catalog, null)).not.toBe(
-			computeRequestDigest(legacy, null),
+		expect(defaulted.replayEngine).toBe("catalog");
+		expect(explicitCatalog.replayEngine).toBe("catalog");
+		expect(computeRequestDigest(explicitCatalog, null)).toBe(
+			computeRequestDigest(defaulted, null),
 		);
+		const rejectedLegacy = BacktestStartInputSchema.safeParse({
+			replayEngine: "legacy",
+			trial: { idempotencyKey: "engine-key-0001" },
+		});
+		expect(rejectedLegacy.success).toBe(false);
 	});
 
 	it("validates cycleMs bounds (1000..60000), defaults to 5000, and omits default from requestDigest", () => {
