@@ -28,7 +28,10 @@ import {
   OrderNotSupportedError,
 } from "../../port/market-provider.port.js";
 import { normalizeKalshiMarket } from "./kalshi.normalizer.js";
-import { KalshiMarketsResponseSchema } from "./kalshi.types.js";
+import {
+  KalshiMarketsResponseSchema,
+  type KalshiRawMarket,
+} from "./kalshi.types.js";
 
 const DEFAULT_KALSHI_BASE_URL = "https://api.elections.kalshi.com/trade-api/v2";
 
@@ -44,7 +47,7 @@ export interface KalshiAdapterConfig extends MarketProviderConfig {
  * Message format: "{timestamp_ms}{METHOD}{path}"
  * Returns base64-encoded signature.
  */
-function signRequest(
+export function signKalshiRequest(
   rsaPrivateKeyPem: string,
   timestampMs: string,
   method: string,
@@ -91,7 +94,7 @@ export class KalshiAdapter implements MarketProviderPort {
     path: string
   ): Record<string, string> {
     const timestampMs = Date.now().toString();
-    const signature = signRequest(this.apiSecret, timestampMs, method, path);
+    const signature = signKalshiRequest(this.apiSecret, timestampMs, method, path);
     return {
       "KALSHI-ACCESS-KEY": this.apiKey,
       "KALSHI-ACCESS-TIMESTAMP": timestampMs,
@@ -103,7 +106,7 @@ export class KalshiAdapter implements MarketProviderPort {
     const url = new URL(`${this.baseUrl}/markets`);
     url.searchParams.set("limit", String(params?.limit ?? 100));
 
-    // Kalshi API returns active markets by default (no status filter param)
+    // Kalshi REST supports optional status filter (e.g. status=open).
     if (params?.cursor) {
       url.searchParams.set("cursor", params.cursor);
     }
@@ -132,6 +135,63 @@ export class KalshiAdapter implements MarketProviderPort {
     const parsed = KalshiMarketsResponseSchema.parse(json);
 
     return parsed.markets.map(normalizeKalshiMarket);
+  }
+
+  /**
+   * Strictly read-only bounded fetch of open raw markets for specific series
+   * tickers (max concurrency 4, 5s timeout per series, limit=100).
+   */
+  async listSeriesMarkets(
+    seriesTickers: readonly string[],
+    options?: { readonly limitPerSeries?: number; readonly timeoutMs?: number }
+  ): Promise<KalshiRawMarket[]> {
+    const uniqueSeries = [...new Set(seriesTickers.filter((s) => s.length > 0))];
+    if (uniqueSeries.length === 0) return [];
+    const limit = Math.min(200, Math.max(1, options?.limitPerSeries ?? 100));
+    const timeoutMs = options?.timeoutMs ?? 5_000;
+    const results: KalshiRawMarket[] = [];
+    const concurrency = 4;
+
+    for (let i = 0; i < uniqueSeries.length; i += concurrency) {
+      const batch = uniqueSeries.slice(i, i + concurrency);
+      const settled = await Promise.allSettled(
+        batch.map(async (seriesTicker) => {
+          const url = new URL(`${this.baseUrl}/markets`);
+          url.searchParams.set("series_ticker", seriesTicker);
+          url.searchParams.set("status", "open");
+          url.searchParams.set("limit", String(limit));
+          const authHeaders = this.buildAuthHeaders("GET", url.pathname);
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          try {
+            const response = await fetch(url.toString(), {
+              method: "GET",
+              headers: {
+                ...authHeaders,
+                Accept: "application/json",
+              },
+              signal: controller.signal,
+            });
+            if (!response.ok) {
+              throw new Error(`kalshi_http_${response.status}`);
+            }
+            const json: unknown = await response.json();
+            const parsed = KalshiMarketsResponseSchema.parse(json);
+            return parsed.markets.map((m) =>
+              m.series_ticker ? m : { ...m, series_ticker: seriesTicker }
+            );
+          } finally {
+            clearTimeout(timer);
+          }
+        })
+      );
+      for (const item of settled) {
+        if (item.status === "fulfilled") {
+          results.push(...item.value);
+        }
+      }
+    }
+    return results;
   }
 
   // Kalshi adapter is READ-ONLY by design (AGENTS.md): the Kalshi API key may

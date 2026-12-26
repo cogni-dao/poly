@@ -373,6 +373,9 @@ export const EVENT_NAMES = {
 	// one line per public snapshot request.
 	POLY_VOLATILITY_SCAN: "poly.volatility.scan",
 	POLY_VOLATILITY_SNAPSHOT_COMPLETE: "poly.volatility.snapshot.complete",
+	// Multi-venue Kalshi read-only stream and public SSE endpoint (task.1791071344): zero secrets/PEMs/raw IPs.
+	POLY_KALSHI_STREAM_STATE: "poly.kalshi.stream.state",
+	POLY_VOLATILITY_STREAM_CONNECT: "poly.volatility.stream.connect",
 	// User-boundary IP/country-domain awareness (task.1791071341): zero raw visitor IPs.
 	POLY_GEO_DOMAIN_ACCESS: "poly.geo.domain_access",
 	POLY_GEO_SELF_TEST: "poly.geo.self_test",

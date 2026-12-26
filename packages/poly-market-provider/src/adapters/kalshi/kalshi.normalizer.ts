@@ -46,9 +46,9 @@ export function normalizeKalshiMarket(raw: KalshiRawMarket): NormalizedMarket {
       { label: "Yes", probabilityBps: yesBidBps },
       { label: "No", probabilityBps: noBidBps },
     ],
-    resolvesAt: raw.expiration_time,
-    active: raw.status === "active",
+    resolvesAt: raw.expiration_time ?? raw.close_time ?? "",
+    active: raw.status === "active" || raw.status === "open",
     attributes: { eventTicker: raw.event_ticker },
-    updatedAt: raw.close_time ?? raw.expiration_time,
+    updatedAt: raw.close_time ?? raw.expiration_time ?? "",
   };
 }
