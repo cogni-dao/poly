@@ -45,21 +45,27 @@ import {
 	BacktestStopResponseSchema,
 	CANDIDATE_PATCH_PREFIX,
 	MAX_CANDIDATE_PATCH_BYTES,
+	parseBacktestIncludeParam,
 	scrubBacktestOutput,
 	validateCandidatePatch,
 } from "../../app/src/features/backtest/contract";
 
 const DEFAULT_ORIGIN = "https://poly.cognidao.org";
-const DEFAULT_POLL_MS = 5_000;
-const DEFAULT_TIMEOUT_S = 1_800;
+const DEFAULT_POLL_MS = 15_000;
+const DEFAULT_TIMEOUT_S = 3_600;
 const REQUEST_TIMEOUT_MS = 30_000;
+const HYDRATED_REQUEST_TIMEOUT_MS = 75_000;
 const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_HYDRATED_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_TRANSIENT_RETRIES = 3;
+const TRANSIENT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
 const USER_AGENT = "curl/8.7.1";
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const POSITIVE_INT_RE = /^[1-9][0-9]*$/;
 const NON_NEG_INT_RE = /^[0-9]+$/;
 const ALLOWED_HTTP_ERROR_CODES = new Set<string>([
 	...BacktestErrorCodeSchema.options,
+	"memory_budget_exceeded",
 	"unauthorized",
 	"authz_denied",
 	"authz_unavailable",
@@ -87,13 +93,16 @@ function hasWhitespaceOrControl(value: string): boolean {
 
 export interface ParsedCliArgs {
 	readonly help: boolean;
-	readonly mode: "run" | "dry-run" | "status" | "stop";
+	readonly mode: "run" | "dry-run" | "status" | "stop" | "wait";
 	readonly targetRunId: string | null;
 	readonly noWait: boolean;
 	readonly json: boolean;
 	readonly origin: string | null;
 	readonly pollMs: number;
 	readonly timeoutS: number;
+	readonly include: string;
+	readonly includeMarkets: boolean;
+	readonly includeFills: boolean;
 	readonly patchFile: string | null;
 	readonly gitDiff: boolean;
 	readonly replayEngine: string;
@@ -109,6 +118,9 @@ export interface ParsedCliArgs {
 	readonly skipParity?: boolean;
 	readonly forceParity?: boolean;
 	readonly commitSha?: string;
+	readonly datasetId?: string;
+	readonly datasetSplit?: string;
+	readonly confirmLockbox?: boolean;
 	readonly parentTrialId?: string;
 	readonly idempotencyKey?: string;
 	readonly hypothesis?: string;
@@ -222,11 +234,13 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 	let dryRun = false;
 	let statusRunId: string | null = null;
 	let stopRunId: string | null = null;
+	let waitRunId: string | null = null;
 	let noWait = false;
 	let json = false;
 	let origin: string | null = null;
 	let pollMs = DEFAULT_POLL_MS;
 	let timeoutS = DEFAULT_TIMEOUT_S;
+	let includeRaw: string | null = null;
 	let patchFile: string | null = null;
 	let gitDiff = false;
 	let replayEngine = "catalog";
@@ -242,6 +256,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 	let skipParity: boolean | undefined;
 	let forceParity: boolean | undefined;
 	let commitSha: string | undefined;
+	let datasetId: string | undefined;
+	let datasetSplit: string | undefined;
+	let confirmLockbox: boolean | undefined;
 	let parentTrialId: string | undefined;
 	let idempotencyKey: string | undefined;
 	let hypothesis: string | undefined;
@@ -269,6 +286,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 			case "--stop":
 				stopRunId = next();
 				break;
+			case "--wait":
+				waitRunId = next();
+				break;
 			case "--no-wait":
 				noWait = true;
 				break;
@@ -283,6 +303,12 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 				break;
 			case "--timeout-s":
 				timeoutS = parseStrictInt(next(), flag, false);
+				break;
+			case "--include":
+				if (includeRaw !== null) {
+					throw new BacktestCliError("repeated --include flag is not allowed");
+				}
+				includeRaw = next();
 				break;
 			case "--patch-file":
 				patchFile = next();
@@ -329,6 +355,15 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 			case "--commit-sha":
 				commitSha = next();
 				break;
+			case "--dataset-id":
+				datasetId = next();
+				break;
+			case "--dataset-split":
+				datasetSplit = next();
+				break;
+			case "--confirm-lockbox":
+				confirmLockbox = true;
+				break;
 			case "--parent-trial":
 				parentTrialId = next();
 				break;
@@ -352,19 +387,47 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 	if (patchFile !== null && gitDiff) {
 		throw new BacktestCliError("cannot combine --patch-file and --git-diff");
 	}
-	if (statusRunId !== null && stopRunId !== null) {
-		throw new BacktestCliError("cannot combine --status and --stop");
+	const modeFlags = [
+		statusRunId !== null ? "--status" : null,
+		stopRunId !== null ? "--stop" : null,
+		waitRunId !== null ? "--wait" : null,
+		dryRun ? "--dry-run" : null,
+	].filter((x): x is string => x !== null);
+	if (modeFlags.length > 1) {
+		throw new BacktestCliError(`cannot combine ${modeFlags.join(" and ")}`);
 	}
-	if (dryRun && (statusRunId !== null || stopRunId !== null)) {
+	if (
+		noWait &&
+		(dryRun || statusRunId !== null || stopRunId !== null || waitRunId !== null)
+	) {
 		throw new BacktestCliError(
-			"cannot combine --dry-run with --status or --stop",
+			"--no-wait cannot be combined with --dry-run, --status, --stop, or --wait",
 		);
 	}
-	if (noWait && (dryRun || statusRunId !== null || stopRunId !== null)) {
+	if (includeRaw !== null && (dryRun || stopRunId !== null || noWait)) {
 		throw new BacktestCliError(
-			"--no-wait cannot be combined with --dry-run, --status, or --stop",
+			"--include cannot be combined with --dry-run, --stop, or --no-wait",
 		);
 	}
+	const hasDatasetFlags =
+		datasetId !== undefined ||
+		datasetSplit !== undefined ||
+		confirmLockbox !== undefined;
+	if (
+		hasDatasetFlags &&
+		(statusRunId !== null || stopRunId !== null || waitRunId !== null)
+	) {
+		throw new BacktestCliError(
+			"--dataset-id, --dataset-split, and --confirm-lockbox cannot be combined with --status, --stop, or --wait",
+		);
+	}
+
+	const includeParsed = parseBacktestIncludeParam(includeRaw ?? "summary");
+	if (!includeParsed.ok) {
+		throw new BacktestCliError(`invalid --include: ${includeParsed.message}`);
+	}
+	const include =
+		includeRaw !== null ? includeRaw.trim().toLowerCase() : "summary";
 
 	const engineParsed = BacktestReplayEngineSchema.safeParse(replayEngine);
 	if (!engineParsed.success) {
@@ -389,6 +452,13 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 		}
 		mode = "stop";
 		targetRunId = idParsed.data;
+	} else if (waitRunId !== null) {
+		const idParsed = BacktestRunIdSchema.safeParse(waitRunId);
+		if (!idParsed.success) {
+			throw new BacktestCliError("--wait requires a valid UUID runId");
+		}
+		mode = "wait";
+		targetRunId = idParsed.data;
 	} else if (dryRun) {
 		mode = "dry-run";
 	}
@@ -402,6 +472,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 		origin,
 		pollMs,
 		timeoutS,
+		include,
+		includeMarkets: includeParsed.includeMarkets,
+		includeFills: includeParsed.includeFills,
 		patchFile,
 		gitDiff,
 		replayEngine: engineParsed.data,
@@ -417,6 +490,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 		...(skipParity !== undefined ? { skipParity } : {}),
 		...(forceParity !== undefined ? { forceParity } : {}),
 		...(commitSha !== undefined ? { commitSha } : {}),
+		...(datasetId !== undefined ? { datasetId } : {}),
+		...(datasetSplit !== undefined ? { datasetSplit } : {}),
+		...(confirmLockbox !== undefined ? { confirmLockbox } : {}),
 		...(parentTrialId !== undefined ? { parentTrialId } : {}),
 		...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
 		...(hypothesis !== undefined ? { hypothesis } : {}),
@@ -621,6 +697,11 @@ function buildValidatedStartInput(
 			? { forceParity: args.forceParity }
 			: {}),
 		...(args.commitSha !== undefined ? { commitSha: args.commitSha } : {}),
+		...(args.datasetId !== undefined ? { datasetId: args.datasetId } : {}),
+		...(args.datasetSplit !== undefined ? { split: args.datasetSplit } : {}),
+		...(args.confirmLockbox !== undefined
+			? { confirmLockbox: args.confirmLockbox }
+			: {}),
 		...(candidatePatch !== undefined ? { candidatePatch } : {}),
 		...(Object.keys(trialRaw).length > 0 ? { trial: trialRaw } : {}),
 	};
@@ -700,7 +781,12 @@ async function requestJson(
 	fetchImpl: typeof fetch,
 	url: string,
 	apiKey: string,
-	init: { method: "GET" | "POST"; body?: unknown },
+	init: {
+		method: "GET" | "POST";
+		body?: unknown;
+		maxBytes?: number;
+		timeoutMs?: number;
+	},
 ): Promise<unknown> {
 	const headers: Record<string, string> = {
 		Authorization: `Bearer ${apiKey}`,
@@ -711,14 +797,17 @@ async function requestJson(
 		method: init.method,
 		headers,
 		redirect: "error",
-		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+		signal: AbortSignal.timeout(init.timeoutMs ?? REQUEST_TIMEOUT_MS),
 	};
 	if (init.body !== undefined) {
 		headers["Content-Type"] = "application/json";
 		reqInit.body = JSON.stringify(init.body);
 	}
 	const res = await fetchImpl(url, reqInit);
-	const rawText = await readResponseTextBounded(res, MAX_HTTP_RESPONSE_BYTES);
+	const rawText = await readResponseTextBounded(
+		res,
+		init.maxBytes ?? MAX_HTTP_RESPONSE_BYTES,
+	);
 	if (!res.ok) {
 		let safeCode: string | null = null;
 		try {
@@ -738,6 +827,79 @@ async function requestJson(
 	}
 }
 
+function isTransientFetchError(err: unknown): boolean {
+	if (err instanceof BacktestHttpError) {
+		return TRANSIENT_HTTP_STATUSES.has(err.status);
+	}
+	if (err instanceof BacktestCliError) {
+		return false;
+	}
+	if (err instanceof TypeError) {
+		return true;
+	}
+	if (
+		err instanceof Error &&
+		(err.name === "AbortError" || err.name === "TimeoutError")
+	) {
+		return true;
+	}
+	return false;
+}
+
+async function fetchStatusWithRetry(
+	fetchImpl: typeof fetch,
+	url: string,
+	apiKey: string,
+	opts: {
+		hydrated: boolean;
+		sleepFn: (ms: number) => Promise<void>;
+		nowFn: () => number;
+		deadlineMs: number | null;
+		retryDelayMs: number;
+		maxRetries?: number;
+	},
+): Promise<BacktestStatusResponse> {
+	const maxRetries = opts.maxRetries ?? MAX_TRANSIENT_RETRIES;
+	let consecutiveErrors = 0;
+	for (;;) {
+		const baseTimeout = opts.hydrated
+			? HYDRATED_REQUEST_TIMEOUT_MS
+			: REQUEST_TIMEOUT_MS;
+		const timeoutMs =
+			opts.deadlineMs !== null
+				? Math.max(1, Math.min(baseTimeout, opts.deadlineMs - opts.nowFn()))
+				: baseTimeout;
+		try {
+			const raw = await requestJson(fetchImpl, url, apiKey, {
+				method: "GET",
+				maxBytes: opts.hydrated
+					? MAX_HYDRATED_RESPONSE_BYTES
+					: MAX_HTTP_RESPONSE_BYTES,
+				timeoutMs,
+			});
+			return BacktestStatusResponseSchema.parse(raw);
+		} catch (err) {
+			if (!isTransientFetchError(err) || consecutiveErrors >= maxRetries) {
+				throw err;
+			}
+			if (opts.deadlineMs !== null && opts.deadlineMs - opts.nowFn() <= 0) {
+				throw err;
+			}
+			consecutiveErrors += 1;
+			const waitMs =
+				opts.deadlineMs !== null
+					? Math.min(
+							opts.retryDelayMs,
+							Math.max(0, opts.deadlineMs - opts.nowFn()),
+						)
+					: opts.retryDelayMs;
+			if (waitMs > 0) {
+				await opts.sleepFn(waitMs);
+			}
+		}
+	}
+}
+
 /** Redact literal API key BEFORE truncating/scrubbing so boundary-straddling tails never leak. */
 export function redactSecret(text: string, apiKey: string | null): string {
 	let cleaned = text;
@@ -750,8 +912,9 @@ export function redactSecret(text: string, apiKey: string | null): string {
 function buildStatusSummaryPayload(
 	data: BacktestStatusResponse,
 	apiKey: string | null,
+	includeDetails = false,
 ) {
-	return {
+	const base = {
 		runId: data.runId,
 		status: data.status,
 		phase: data.phase,
@@ -779,13 +942,22 @@ function buildStatusSummaryPayload(
 		message: data.message ? redactSecret(data.message, apiKey) : null,
 		note: BACKTEST_NOTE,
 	};
+	if (!includeDetails) return base;
+	return {
+		...base,
+		catalogDetailStatus: data.summary?.catalogDetailStatus ?? null,
+		catalogFillsStatus: data.summary?.catalogFillsStatus ?? null,
+		catalogArms: data.summary?.catalogArms ?? null,
+		logTail: data.logTail ? redactSecret(data.logTail, apiKey) : "",
+	};
 }
 
 function formatStatusHuman(
 	data: BacktestStatusResponse,
 	apiKey: string | null,
+	includeDetails = false,
 ): string {
-	const summary = buildStatusSummaryPayload(data, apiKey);
+	const summary = buildStatusSummaryPayload(data, apiKey, includeDetails);
 	const lines: string[] = [
 		`runId: ${summary.runId}`,
 		`status: ${summary.status} (phase: ${summary.phase})`,
@@ -804,6 +976,29 @@ function formatStatusHuman(
 		lines.push(
 			`catalogHealth: bootChanges=${h.bootChanges} tapeGaps=${h.tapeGaps} feedGapUnknownEvents=${h.feedGapUnknownEvents} readErrors=${h.readErrors} stateLostEvents=${h.stateLostEvents} accountFaults=${h.accountFaults} placeRefused=${h.placeRefused}`,
 		);
+	}
+	if (includeDetails && "catalogArms" in summary) {
+		lines.push(
+			`catalogArtifacts: detail=${summary.catalogDetailStatus ?? "n/a"} fills=${summary.catalogFillsStatus ?? "n/a"}`,
+		);
+		const arms = summary.catalogArms ?? [];
+		if (arms.length > 0) {
+			lines.push("catalogArms:");
+			for (const arm of arms) {
+				const rec = arm as Record<string, unknown>;
+				const name = String(rec.label ?? rec.spec ?? rec.config ?? "arm");
+				const marketsCount = Array.isArray(rec.markets)
+					? rec.markets.length
+					: "n/a";
+				const eventNetsCount = Array.isArray(rec.eventNets)
+					? rec.eventNets.length
+					: "n/a";
+				const fillsCount = Array.isArray(rec.fills) ? rec.fills.length : "n/a";
+				lines.push(
+					`  - ${name} markets=${marketsCount} eventNets=${eventNetsCount} fills=${fillsCount}`,
+				);
+			}
+		}
 	}
 	if (summary.developmentReadings.length > 0) {
 		lines.push("developmentReadings:");
@@ -840,6 +1035,9 @@ function usageText(): string {
 		"  --skip-parity                     Skip replay_tape.py parity check",
 		"  --force-parity                    Force replay_tape.py parity check",
 		"  --commit-sha <40-hex>             Pin repo commit SHA on sandbox",
+		"  --dataset-id <id>                 Run against a committed dataset manifest",
+		"  --dataset-split <dev|val|lockbox|all> Dataset split (requires --dataset-id)",
+		"  --confirm-lockbox                 Confirm one-shot lockbox or all split",
 		`  --patch-file <path>               Regular unified diff under ${CANDIDATE_PATCH_PREFIX}`,
 		`  --git-diff                        Diff working tree under ${CANDIDATE_PATCH_PREFIX}`,
 		"  --parent-trial <uuid>             Parent trial UUID",
@@ -850,11 +1048,16 @@ function usageText(): string {
 		"  --dry-run                         Validate locally without auth or HTTP calls",
 		"  --status <runId>                  Fetch status for an existing run",
 		"  --stop <runId>                    Idempotently stop a running backtest",
+		"  --wait <runId>                    Attach and wait quietly in one background call",
+		"  --include <summary|markets|fills> Final/status payload scope (default: summary)",
 		"  --no-wait                         Return immediately after launch",
-		"  --poll-ms <ms>                    Poll interval ms (default: 5000)",
-		"  --timeout-s <s>                   Poll timeout seconds (default: 1800)",
+		"  --poll-ms <ms>                    Poll interval ms (default: 15000)",
+		"  --timeout-s <s>                   Poll timeout seconds (default: 3600)",
 		`  --origin <url>                    Node origin (default: ${DEFAULT_ORIGIN})`,
 		"  --json                            Emit deterministic JSON output",
+		"",
+		"Background wait pattern (never poll across LLM turns):",
+		"  pnpm exec tsx scripts/quant/sandbox-backtest-run.ts --wait <runId> --include summary",
 		"",
 		BACKTEST_NOTE,
 	].join("\n");
@@ -862,6 +1065,137 @@ function usageText(): string {
 
 function defaultSleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForTerminalStatus(params: {
+	fetchImpl: typeof fetch;
+	origin: string;
+	runId: string;
+	apiKey: string;
+	args: ParsedCliArgs;
+	stdout: (line: string) => void;
+	stderr: (line: string) => void;
+	sleepFn: (ms: number) => Promise<void>;
+	nowFn: () => number;
+}): Promise<BacktestCliResult> {
+	const {
+		fetchImpl,
+		origin,
+		runId,
+		apiKey,
+		args,
+		stdout,
+		stderr,
+		sleepFn,
+		nowFn,
+	} = params;
+	const startMs = nowFn();
+	const deadline = startMs + args.timeoutS * 1_000;
+	const retryDelayMs = Math.min(args.pollMs, 5_000);
+	const wantsDetails = args.includeMarkets || args.includeFills;
+	let lastStateKey: string | null = null;
+	let status: BacktestStatusResponse;
+
+	for (;;) {
+		try {
+			status = await fetchStatusWithRetry(
+				fetchImpl,
+				`${origin}/api/v1/poly/backtest/${runId}?include=summary`,
+				apiKey,
+				{
+					hydrated: false,
+					sleepFn,
+					nowFn,
+					deadlineMs: deadline,
+					retryDelayMs,
+				},
+			);
+		} catch (err) {
+			if (isTransientFetchError(err) && deadline - nowFn() <= 0) {
+				if (args.json) {
+					stdout(
+						JSON.stringify(
+							{
+								error: "poll_timeout",
+								runId,
+								status: "unknown",
+								phase: "unknown",
+								note: BACKTEST_NOTE,
+							},
+							null,
+							2,
+						),
+					);
+				} else {
+					stderr(`poll timeout after ${args.timeoutS}s (runId=${runId})`);
+				}
+				return { exitCode: 1 };
+			}
+			throw err;
+		}
+		const stateKey = `${status.status}:${status.phase}`;
+		if (stateKey !== lastStateKey) {
+			lastStateKey = stateKey;
+			const elapsedS = Math.max(0, Math.floor((nowFn() - startMs) / 1_000));
+			stderr(
+				`[backtest] runId=${runId} status=${status.status} phase=${status.phase} elapsed=${elapsedS}s`,
+			);
+		}
+		if (
+			status.status === "done" ||
+			status.status === "failed" ||
+			status.status === "stopped"
+		) {
+			if (status.status === "done" && wantsDetails) {
+				status = await fetchStatusWithRetry(
+					fetchImpl,
+					`${origin}/api/v1/poly/backtest/${runId}?include=${encodeURIComponent(args.include)}`,
+					apiKey,
+					{
+						hydrated: true,
+						sleepFn,
+						nowFn,
+						deadlineMs: null,
+						retryDelayMs,
+					},
+				);
+			}
+			stdout(
+				args.json
+					? JSON.stringify(
+							buildStatusSummaryPayload(status, apiKey, wantsDetails),
+							null,
+							2,
+						)
+					: formatStatusHuman(status, apiKey, wantsDetails),
+			);
+			return { exitCode: status.status === "failed" ? 1 : 0 };
+		}
+		const remaining = deadline - nowFn();
+		if (remaining <= 0) {
+			if (args.json) {
+				stdout(
+					JSON.stringify(
+						{
+							error: "poll_timeout",
+							runId,
+							status: status.status,
+							phase: status.phase,
+							note: BACKTEST_NOTE,
+						},
+						null,
+						2,
+					),
+				);
+			} else {
+				stderr(
+					`poll timeout after ${args.timeoutS}s (runId=${runId}, lastStatus=${status.status}, phase=${status.phase})`,
+				);
+			}
+			return { exitCode: 1 };
+		}
+		await sleepFn(Math.min(args.pollMs, remaining));
+	}
 }
 
 /** Run the hosted sandbox backtest CLI with injectable dependencies for tests. */
@@ -914,6 +1248,9 @@ export async function runCli(
 						`dry-run OK: origin=${origin}`,
 						`replayEngine: ${input.replayEngine}`,
 						`envPrefix: ${input.envPrefix} sinceHours=${input.sinceHours} maxRoots=${input.maxRoots}`,
+						...(input.datasetId !== undefined
+							? [`dataset: id=${input.datasetId} split=${input.split ?? "dev"}`]
+							: []),
 						`config: ${input.config}`,
 						patchMeta
 							? `patch: sha256=${patchMeta.sha256} bytes=${patchMeta.byteLength} files=${patchMeta.files.join(",")}`
@@ -928,19 +1265,46 @@ export async function runCli(
 		if (args.mode === "status") {
 			const runId = BacktestRunIdSchema.parse(args.targetRunId);
 			apiKey = loadApiKey(env, cwd);
-			const raw = await requestJson(
+			const wantsDetails = args.includeMarkets || args.includeFills;
+			const data = await fetchStatusWithRetry(
 				fetchImpl,
-				`${origin}/api/v1/poly/backtest/${runId}`,
+				`${origin}/api/v1/poly/backtest/${runId}?include=${encodeURIComponent(args.include)}`,
 				apiKey,
-				{ method: "GET" },
+				{
+					hydrated: wantsDetails,
+					sleepFn,
+					nowFn,
+					deadlineMs: null,
+					retryDelayMs: Math.min(args.pollMs, 5_000),
+					maxRetries: wantsDetails ? MAX_TRANSIENT_RETRIES : 0,
+				},
 			);
-			const data = BacktestStatusResponseSchema.parse(raw);
 			stdout(
 				args.json
-					? JSON.stringify(buildStatusSummaryPayload(data, apiKey), null, 2)
-					: formatStatusHuman(data, apiKey),
+					? JSON.stringify(
+							buildStatusSummaryPayload(data, apiKey, wantsDetails),
+							null,
+							2,
+						)
+					: formatStatusHuman(data, apiKey, wantsDetails),
 			);
 			return { exitCode: data.status === "failed" ? 1 : 0 };
+		}
+
+		if (args.mode === "wait") {
+			const runId = BacktestRunIdSchema.parse(args.targetRunId);
+			apiKey = loadApiKey(env, cwd);
+			return await waitForTerminalStatus({
+				fetchImpl,
+				origin,
+				runId,
+				apiKey,
+				args,
+				stdout,
+				stderr,
+				sleepFn,
+				nowFn,
+			});
 		}
 
 		if (args.mode === "stop") {
@@ -984,52 +1348,17 @@ export async function runCli(
 			return { exitCode: 0 };
 		}
 
-		const deadline = nowFn() + args.timeoutS * 1_000;
-		for (;;) {
-			const pollRaw = await requestJson(
-				fetchImpl,
-				`${origin}/api/v1/poly/backtest/${runId}`,
-				apiKey,
-				{ method: "GET" },
-			);
-			const status = BacktestStatusResponseSchema.parse(pollRaw);
-			if (
-				status.status === "done" ||
-				status.status === "failed" ||
-				status.status === "stopped"
-			) {
-				stdout(
-					args.json
-						? JSON.stringify(buildStatusSummaryPayload(status, apiKey), null, 2)
-						: formatStatusHuman(status, apiKey),
-				);
-				return { exitCode: status.status === "failed" ? 1 : 0 };
-			}
-			const remaining = deadline - nowFn();
-			if (remaining <= 0) {
-				if (args.json) {
-					stdout(
-						JSON.stringify(
-							{
-								error: "poll_timeout",
-								runId,
-								status: status.status,
-								phase: status.phase,
-								note: BACKTEST_NOTE,
-							},
-							null,
-							2,
-						),
-					);
-				} else {
-					stderr(
-						`poll timeout after ${args.timeoutS}s (runId=${runId}, lastStatus=${status.status}, phase=${status.phase})`,
-					);
-				}
-				return { exitCode: 1 };
-			}
-			await sleepFn(Math.min(args.pollMs, remaining));
-		}
+		return await waitForTerminalStatus({
+			fetchImpl,
+			origin,
+			runId,
+			apiKey,
+			args,
+			stdout,
+			stderr,
+			sleepFn,
+			nowFn,
+		});
 	} catch (err) {
 		const rawMessage =
 			err instanceof Error ? err.message : "unexpected CLI error";

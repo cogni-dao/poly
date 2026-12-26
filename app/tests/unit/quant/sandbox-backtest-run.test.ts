@@ -65,8 +65,9 @@ describe("parseCliArgs & normalizeOrigin", () => {
 		const args = parseCliArgs([]);
 		expect(args.replayEngine).toBe("catalog");
 		expect(args.mode).toBe("run");
-		expect(args.pollMs).toBe(5_000);
-		expect(args.timeoutS).toBe(1_800);
+		expect(args.pollMs).toBe(15_000);
+		expect(args.timeoutS).toBe(3_600);
+		expect(args.include).toBe("summary");
 
 		expect(normalizeOrigin("https://poly.cognidao.org/")).toBe(
 			"https://poly.cognidao.org",
@@ -93,6 +94,20 @@ describe("parseCliArgs & normalizeOrigin", () => {
 			["--dry-run", "--status", RUN_ID],
 			["--dry-run", "--stop", RUN_ID],
 			["--no-wait", "--dry-run"],
+			["--wait", RUN_ID, "--status", RUN_ID],
+			["--wait", RUN_ID, "--stop", RUN_ID],
+			["--wait", RUN_ID, "--dry-run"],
+			["--wait", RUN_ID, "--no-wait"],
+			["--wait", "not-a-uuid"],
+			["--include", "markets", "--dry-run"],
+			["--include", "markets", "--stop", RUN_ID],
+			["--include", "markets", "--no-wait"],
+			["--include", "summary,markets"],
+			["--include", "bogus"],
+			["--include", "markets", "--include", "fills"],
+			["--dataset-id", "rn1-overlap-v1", "--wait", RUN_ID],
+			["--dataset-split", "val", "--status", RUN_ID],
+			["--confirm-lockbox", "--stop", RUN_ID],
 			["--origin", "http://poly.cognidao.org"],
 			["--origin", "https://poly.cognidao.org?foo=1"],
 			["--origin", "https://poly.cognidao.org#frag"],
@@ -593,5 +608,272 @@ describe("runCli", () => {
 		const combined = `${rec.out.join("\n")}\n${rec.err.join("\n")}`;
 		expect(combined).not.toContain(API_KEY);
 		expect(JSON.parse(rec.out.join("\n")).errorCode).toBe("unknown_error");
+	});
+
+	it("supports --wait with ?include=summary quiet polling, phase-change stderr, transient 502 retry, and final hydrated markets fetch", async () => {
+		const arm = {
+			spec: "RN1_V2",
+			hash: "h1",
+			fillsCount: 2,
+			marketsWithFills: 1,
+			settledMarkets: 1,
+			totalMarkets: 1,
+			settledNetUsdc: 1.5,
+			unsettledMarkets: 0,
+			markout60sMeanCents: 0.4,
+			markout300sMeanCents: 0.8,
+			feesUsdc: 0.1,
+			makerRebateUsdc: 0.2,
+			markets: [
+				{
+					conditionId: `0x${"1".repeat(64)}`,
+					eventSlug: "ev-a",
+					slug: "ev-a",
+					sport: "nba",
+					marketType: "moneyline",
+					negRisk: false,
+					volumeUsd: 1000,
+					liquidityUsd: 500,
+					settled: true,
+					winnerTokenId: "tok-a",
+					fills: 2,
+					costUsdc: 10,
+					valueUsdc: 11.5,
+					netUsdc: 1.5,
+					feesUsdc: 0.1,
+					makerRebateUsdc: 0.2,
+					held: [],
+					markout60sMeanCents: 0.4,
+					markout300sMeanCents: 0.8,
+				},
+			],
+			eventNets: [
+				{
+					eventSlug: "ev-a",
+					net: 1.5,
+					settledMarkets: 1,
+					markets: 1,
+					fills: 2,
+				},
+			],
+		};
+		const fetchImpl = vi
+			.fn()
+			.mockImplementationOnce(async (url: unknown) => {
+				expect(String(url)).toBe(
+					`https://poly.cognidao.org/api/v1/poly/backtest/${RUN_ID}?include=summary`,
+				);
+				return jsonResponse({
+					runId: RUN_ID,
+					status: "running",
+					phase: "catalog_replay",
+					commitSha: null,
+					envPrefix: "preview/",
+					bootId: "",
+					sinceHours: 0,
+					startedAt: "2026-12-25T00:00:00Z",
+					updatedAt: "2026-12-25T00:00:05Z",
+					errorCode: null,
+					message: null,
+					summary: null,
+					manifest: null,
+					logTail: "",
+					note: "direction only",
+				});
+			})
+			.mockResolvedValueOnce(
+				jsonResponse({ error: "sandbox_request_failed" }, 502),
+			)
+			.mockResolvedValueOnce(
+				jsonResponse({
+					runId: RUN_ID,
+					status: "running",
+					phase: "catalog_replay",
+					commitSha: null,
+					envPrefix: "preview/",
+					bootId: "",
+					sinceHours: 0,
+					startedAt: "2026-12-25T00:00:00Z",
+					updatedAt: "2026-12-25T00:00:20Z",
+					errorCode: null,
+					message: null,
+					summary: null,
+					manifest: null,
+					logTail: "",
+					note: "direction only",
+				}),
+			)
+			.mockResolvedValueOnce(
+				jsonResponse({
+					runId: RUN_ID,
+					status: "done",
+					phase: "done",
+					commitSha: null,
+					envPrefix: "preview/",
+					bootId: "",
+					sinceHours: 0,
+					startedAt: "2026-12-25T00:00:00Z",
+					updatedAt: "2026-12-25T00:00:35Z",
+					errorCode: null,
+					message: null,
+					summary: {
+						runId: RUN_ID,
+						status: "done",
+						commitSha: null,
+						envPrefix: "preview/",
+						bootId: "",
+						sinceHours: 0,
+						config: "RN1_V2",
+						versus: "",
+						heapMb: 2048,
+						waveMb: 768,
+						replayEngine: "catalog",
+						waves: 1,
+						maxWaveBytes: 0,
+						convertPeakKb: null,
+						replayPeakKb: 1_200_000,
+						parityPeakKb: null,
+						parityExit: 0,
+						parityStatus: "skipped_requested",
+						parity: null,
+						durationSeconds: 35,
+						startedAt: "2026-12-25T00:00:00Z",
+						finishedAt: "2026-12-25T00:00:35Z",
+						roots: [],
+						plannerSummary: [],
+						tapeObjects: 1,
+						tapeBytes: 100,
+						catalogHealth: null,
+						sidecarPeakKb: 900_000,
+					},
+					manifest: null,
+					logTail: "",
+					note: "direction only",
+				}),
+			)
+			.mockImplementationOnce(async (url: unknown) => {
+				expect(String(url)).toBe(
+					`https://poly.cognidao.org/api/v1/poly/backtest/${RUN_ID}?include=markets`,
+				);
+				return jsonResponse({
+					runId: RUN_ID,
+					status: "done",
+					phase: "done",
+					commitSha: null,
+					envPrefix: "preview/",
+					bootId: "",
+					sinceHours: 0,
+					startedAt: "2026-12-25T00:00:00Z",
+					updatedAt: "2026-12-25T00:00:35Z",
+					errorCode: null,
+					message: null,
+					summary: {
+						runId: RUN_ID,
+						status: "done",
+						commitSha: null,
+						envPrefix: "preview/",
+						bootId: "",
+						sinceHours: 0,
+						config: "RN1_V2",
+						versus: "",
+						heapMb: 2048,
+						waveMb: 768,
+						replayEngine: "catalog",
+						waves: 1,
+						maxWaveBytes: 0,
+						convertPeakKb: null,
+						replayPeakKb: 1_200_000,
+						parityPeakKb: null,
+						parityExit: 0,
+						parityStatus: "skipped_requested",
+						parity: null,
+						durationSeconds: 35,
+						startedAt: "2026-12-25T00:00:00Z",
+						finishedAt: "2026-12-25T00:00:35Z",
+						roots: [],
+						plannerSummary: [],
+						tapeObjects: 1,
+						tapeBytes: 100,
+						catalogHealth: null,
+						sidecarPeakKb: 900_000,
+						catalogDetailStatus: "included",
+						catalogFillsStatus: "omitted",
+						catalogArms: [arm],
+					},
+					manifest: null,
+					logTail: `tail ${API_KEY}`,
+					note: "direction only",
+				});
+			});
+
+		let now = 0;
+		const rec = makeRecorder();
+		const res = await runCli(
+			["--wait", RUN_ID, "--include", "markets", "--poll-ms", "100", "--json"],
+			{
+				env: { COGNI_NODE_API_KEY: API_KEY },
+				fetchImpl: fetchImpl as unknown as typeof fetch,
+				sleepFn: async (ms) => {
+					now += ms;
+				},
+				nowFn: () => now,
+				...rec,
+			},
+		);
+		expect(res.exitCode).toBe(0);
+		// Emits stderr only on state/phase changes (catalog_replay once, then done once).
+		expect(rec.err).toHaveLength(2);
+		expect(rec.err[0]).toContain("phase=catalog_replay");
+		expect(rec.err[1]).toContain("phase=done");
+		const parsed = JSON.parse(rec.out.join("\n"));
+		expect(parsed.catalogDetailStatus).toBe("included");
+		expect(parsed.catalogArms).toHaveLength(1);
+		expect(parsed.logTail).not.toContain(API_KEY);
+	});
+
+	it("does not retry HTTP 404 during --wait and supports --dataset-id/--dataset-split/--confirm-lockbox dry-run", async () => {
+		const fetch404 = vi
+			.fn()
+			.mockResolvedValueOnce(jsonResponse({ error: "not_found" }, 404));
+		const rec404 = makeRecorder();
+		const res404 = await runCli(["--wait", RUN_ID, "--poll-ms", "10"], {
+			env: { COGNI_NODE_API_KEY: API_KEY },
+			fetchImpl: fetch404 as unknown as typeof fetch,
+			sleepFn: async () => undefined,
+			...rec404,
+		});
+		expect(res404.exitCode).toBe(1);
+		expect(fetch404).toHaveBeenCalledTimes(1);
+
+		// Dataset lockbox requires --confirm-lockbox.
+		const recBad = makeRecorder();
+		const resBad = await runCli(
+			[
+				"--dry-run",
+				"--dataset-id",
+				"rn1-overlap-v1",
+				"--dataset-split",
+				"lockbox",
+			],
+			recBad,
+		);
+		expect(resBad.exitCode).toBe(1);
+
+		const recOk = makeRecorder();
+		const resOk = await runCli(
+			[
+				"--dry-run",
+				"--dataset-id",
+				"rn1-overlap-v1",
+				"--dataset-split",
+				"all",
+				"--confirm-lockbox",
+			],
+			recOk,
+		);
+		expect(resOk.exitCode).toBe(0);
+		expect(recOk.out.join("\n")).toContain(
+			"dataset: id=rn1-overlap-v1 split=all",
+		);
 	});
 });

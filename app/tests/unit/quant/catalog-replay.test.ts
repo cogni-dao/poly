@@ -1673,6 +1673,40 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 		expect(p500.workers).toBe(1);
 		expect(p500.exceedsLimit).toBe(true);
 		expect(p500.warning).toContain("3072");
+
+		// 500 mkts with 7 workers and 12288 MiB limit (16 GiB sandbox) -> fits cleanly.
+		const mkts500TenEv = Array.from({ length: 500 }, (_, i) =>
+			mkM(i + 1, `ev-${i % 10}`, 100),
+		);
+		const p500Big = planEventShards(
+			{ startMs: 0, endMs: 1, markets: mkts500TenEv },
+			7,
+			12288,
+		);
+		expect(p500Big.workers).toBe(7);
+		expect(p500Big.throttled).toBe(false);
+		expect(p500Big.exceedsLimit).toBe(false);
+		expect(p500Big.estimatedMb).toBe(7 * 300 + 500 * 6 + 350);
+
+		// Graceful step-down: 310 mkts, 4 requested, limit 3072 -> steps down 4 -> 2 (not 4 -> 1).
+		const mkts310 = Array.from({ length: 310 }, (_, i) =>
+			mkM(i + 1, `ev-${i % 10}`, 100),
+		);
+		const p310Step = planEventShards(
+			{ startMs: 0, endMs: 1, markets: mkts310 },
+			4,
+			3072,
+		);
+		expect(p310Step.workers).toBe(2);
+		expect(p310Step.throttled).toBe(true);
+		expect(p310Step.exceedsLimit).toBe(false);
+		expect(p310Step.estimatedMb).toBe(2 * 300 + 310 * 6 + 350);
+		expect(p310Step.warning).toContain("workers=2");
+
+		// Rejects invalid rssPrelaunchLimitMb.
+		expect(() =>
+			planEventShards({ startMs: 0, endMs: 1, markets: mkts92 }, 2, 256),
+		).toThrow(/rssPrelaunchLimitMb/);
 	});
 
 	it("merges sharded reports deterministically with fill-weighted markouts, health dedupe/sum, and sharded_sum warning", () => {
