@@ -44,7 +44,6 @@ import type { SessionUser } from "@cogni/node-shared";
 import { NextResponse } from "next/server";
 import type { Logger } from "pino";
 
-import { publicOrigin } from "@/app/_lib/public-origin";
 import { getContainer } from "@/bootstrap/container";
 import { EVENT_NAMES, logEvent } from "@/shared/observability";
 
@@ -190,7 +189,7 @@ export async function handleCreate(
     return NextResponse.json(
       {
         ...record,
-        confidenceGuide: confidenceGuideHint(publicOrigin(request), writtenRows),
+        confidenceGuide: confidenceGuideHint(writtenRows),
       },
       { status: 201 }
     );
@@ -309,7 +308,7 @@ export async function handleAppendCommit(
     return NextResponse.json(
       {
         ...commit,
-        confidenceGuide: confidenceGuideHint(publicOrigin(request), writtenRows),
+        confidenceGuide: confidenceGuideHint(writtenRows),
       },
       { status: 201 }
     );
