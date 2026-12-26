@@ -531,4 +531,96 @@ describe("getActiveMarketTraceForAccount", () => {
 		expect(result?.response.trace.summary.holdingsComplete).toBe(false);
 		expect(result?.response.trace.summary.vwapA).toBeNull();
 	});
+
+	it("allows upcoming prepared markets from poly_algorithm_observations.slate with deterministic digest and slate title fallback", async () => {
+		const runSlateOnly = (iso: string) =>
+			makeMockTx((q) => {
+				if (q.includes("clock_timestamp")) return [{ captured_at: iso }];
+				if (q.includes("poly_wallet_connections")) {
+					return [
+						{
+							kind: "privy_live",
+							address: `0x${"11".repeat(20)}`,
+							funder_address: `0x${"22".repeat(20)}`,
+						},
+					];
+				}
+				if (q.includes("FROM poly_algorithm_observations")) {
+					return [
+						{
+							algorithm_id: "poly.market-maker.two-sided",
+							observed_at: "2026-12-26T05:50:00.000Z",
+							slate: {
+								changedAt: "2026-12-26T05:45:00.000Z",
+								selectorVersion: "market-ranker/v1.7",
+								counts: {
+									candidates: 100,
+									eligible: 10,
+									prepared: 1,
+									active: 0,
+								},
+								items: [
+									{
+										conditionId: CONDITION_ID.toUpperCase(),
+										eventSlug: "cbb-prov-vill-2026-12-22",
+										title: "CBB Prov Vill Total 145.5 · totals",
+										sport: "cbb",
+										marketType: "totals",
+										stage: "prepared",
+										startsAt: "2026-12-26T07:00:00.000Z",
+										rank: 4,
+										score: 5.1,
+										liquidityUsd: 23000,
+										spreadCents: 2,
+									},
+								],
+							},
+						},
+					];
+				}
+				if (q.includes("FROM poly_algorithm_controls")) {
+					return [
+						{
+							algorithm_id: "poly.market-maker.two-sided",
+							desired_enabled: 1,
+							updated_at: "2026-12-26T05:00:00.000Z",
+							config: {
+								pairSum: 0.98,
+								engineVersion: "v2",
+								minFairPrice: 0.2,
+								maxFairPrice: 0.8,
+							},
+						},
+					];
+				}
+				return [];
+			});
+
+		const m1 = runSlateOnly("2026-12-26T06:00:01.000Z");
+		const m2 = runSlateOnly("2026-12-26T06:04:59.000Z");
+		const r1 = await getActiveMarketTraceForAccount(
+			m1.tx,
+			ACCOUNT_ID,
+			{ condition_id: CONDITION_ID },
+			"candidate-a",
+		);
+		const r2 = await getActiveMarketTraceForAccount(
+			m2.tx,
+			ACCOUNT_ID,
+			{ condition_id: CONDITION_ID },
+			"candidate-a",
+		);
+		expect(r1).not.toBeNull();
+		expect(r2).not.toBeNull();
+		expect(r1?.response.market.title).toBe(
+			"CBB Prov Vill Total 145.5 · totals",
+		);
+		expect(r1?.response.market.event_slug).toBe("cbb-prov-vill-2026-12-22");
+		expect(r1?.response.trace_digest).toBe(r2?.response.trace_digest);
+		expect(r1?.response.image.sha256).toBe(r2?.response.image.sha256);
+		expect(r1?.response.image.svg).toContain("<svg");
+		expect(
+			m1.seen.some((q) => q.includes("FROM poly_algorithm_observations")),
+		).toBe(true);
+	});
 });

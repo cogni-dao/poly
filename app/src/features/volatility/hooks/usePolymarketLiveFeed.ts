@@ -18,7 +18,6 @@
 
 "use client";
 
-import type { PolyVolatilityMarket } from "@cogni/poly-node-contracts";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 const POLYMARKET_WS_URL =
@@ -140,8 +139,13 @@ function normalizeToOutcomeA(
 	return { bestBid, bestAsk, mid };
 }
 
+export interface LiveFeedMarketTarget {
+	readonly conditionId: string;
+	readonly tokenIds: readonly [string, string];
+}
+
 export function usePolymarketLiveFeed(
-	markets: readonly PolyVolatilityMarket[],
+	markets: readonly LiveFeedMarketTarget[],
 ): PolymarketLiveFeedState {
 	const [wsStatus, setWsStatus] = useState<PolymarketWsStatus>("offline");
 	const [snapshot, setSnapshot] = useState<{
@@ -156,16 +160,20 @@ export function usePolymarketLiveFeed(
 
 	// Build deterministic subscription key from the tracked markets' tokenIds.
 	const subscriptionSpec = useMemo(() => {
+		const isSubscribableToken = (tok: string | undefined): tok is string =>
+			typeof tok === "string" &&
+			tok.trim().length > 0 &&
+			!tok.startsWith("unknown-");
 		const tokenToMeta = new Map<string, TokenMeta>();
 		for (const m of markets) {
 			const [tokenA, tokenB] = m.tokenIds;
-			if (tokenA) {
+			if (isSubscribableToken(tokenA)) {
 				tokenToMeta.set(tokenA, {
 					conditionId: m.conditionId,
 					isSecondary: false,
 				});
 			}
-			if (tokenB) {
+			if (isSubscribableToken(tokenB)) {
 				tokenToMeta.set(tokenB, {
 					conditionId: m.conditionId,
 					isSecondary: true,
@@ -348,7 +356,8 @@ export function usePolymarketLiveFeed(
 				if (!meta) return;
 				const { bid, ask } = extractBookTopFromLevels(frame.bids, frame.asks);
 				const norm = normalizeToOutcomeA(bid, ask, meta.isSecondary);
-				if (norm) recordQuote(meta, norm.bestBid, norm.bestAsk, norm.mid, nowMs);
+				if (norm)
+					recordQuote(meta, norm.bestBid, norm.bestAsk, norm.mid, nowMs);
 				return;
 			}
 
@@ -384,7 +393,8 @@ export function usePolymarketLiveFeed(
 					parseFinitePrice(frame.best_ask),
 					meta.isSecondary,
 				);
-				if (norm) recordQuote(meta, norm.bestBid, norm.bestAsk, norm.mid, nowMs);
+				if (norm)
+					recordQuote(meta, norm.bestBid, norm.bestAsk, norm.mid, nowMs);
 				return;
 			}
 

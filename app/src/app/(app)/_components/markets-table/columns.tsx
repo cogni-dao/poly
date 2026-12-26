@@ -69,6 +69,8 @@ export type MarketsTableMeta = {
 	mounted?: boolean;
 	statusFilter?: "live" | "closed";
 	showCopyColumns?: boolean;
+	selectedConditionId?: string | null | undefined;
+	onSelectConditionId?: ((conditionId: string) => void) | undefined;
 };
 
 const col = createColumnHelper<MarketsTableRowGroup>();
@@ -348,9 +350,24 @@ export function makeColumns(options?: {
 				<DataGridColumnHeader column={column} title="Market" visibility />
 			),
 			minSize: narrow ? 140 : 220,
-			cell: ({ row }) => {
+			cell: ({ row, table }) => {
 				const group = row.original;
 				const label = groupLabel(group);
+				const meta = table.options.meta as MarketsTableMeta | undefined;
+				const rowConditionId =
+					group.marketLines?.[0]?.conditionId ??
+					group.slate?.conditionId ??
+					group.lines[0]?.conditionId ??
+					null;
+				const validRowCid =
+					typeof rowConditionId === "string" &&
+					/^0x[0-9a-fA-F]{64}$/.test(rowConditionId)
+						? rowConditionId.toLowerCase()
+						: null;
+				const isFocused =
+					validRowCid !== null &&
+					typeof meta?.selectedConditionId === "string" &&
+					meta.selectedConditionId.toLowerCase() === validRowCid;
 				const href =
 					polymarketEventUrl(group.eventSlug) ??
 					polymarketMarketUrl(
@@ -413,6 +430,24 @@ export function makeColumns(options?: {
 								>
 									{slate.isTargetedTopK ? "Top K" : "Bench"}
 								</Badge>
+							) : null}
+							{validRowCid && meta?.onSelectConditionId ? (
+								<button
+									type="button"
+									onClick={(e) => {
+										e.stopPropagation();
+										meta.onSelectConditionId?.(validRowCid);
+										window.scrollTo({ top: 0, behavior: "smooth" });
+									}}
+									className={cn(
+										"rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors",
+										isFocused
+											? "border-sky-400/60 bg-sky-500/20 text-sky-300"
+											: "border-border bg-secondary/50 text-muted-foreground hover:border-sky-500/40 hover:text-foreground",
+									)}
+								>
+									{isFocused ? "Focused" : "Focus"}
+								</button>
 							) : null}
 						</div>
 						{metaParts.length > 0 ? (

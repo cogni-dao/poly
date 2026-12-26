@@ -102,8 +102,12 @@ const CLOSED_POSITION_UNAVAILABLE_CODES = new Set([
 
 export function ExecutionActivityCard({
   principalId,
+  selectedConditionId,
+  onSelectConditionId,
 }: {
   principalId?: string;
+  selectedConditionId?: string | null;
+  onSelectConditionId?: (conditionId: string) => void;
 } = {}): ReactElement {
   const queryClient = useQueryClient();
   const [view, setView] = useState<ExecutionView>("markets");
@@ -369,6 +373,8 @@ export function ExecutionActivityCard({
             isLoading={isExecutionLoading}
             interval={dashboard.interval}
             onIntervalChange={dashboard.setInterval}
+            selectedConditionId={selectedConditionId}
+            onSelectConditionId={onSelectConditionId}
           />
         )}
       </CardContent>
@@ -386,6 +392,8 @@ function MarketGroupsPanel({
   isLoading,
   interval,
   onIntervalChange,
+  selectedConditionId,
+  onSelectConditionId,
 }: {
   groups: readonly WalletExecutionMarketGroup[];
   slate: PolyAlgorithmSlate | null;
@@ -398,6 +406,8 @@ function MarketGroupsPanel({
   isLoading: boolean;
   interval: PolyWalletOverviewInterval;
   onIntervalChange: (interval: PolyWalletOverviewInterval) => void;
+  selectedConditionId?: string | null | undefined;
+  onSelectConditionId?: ((conditionId: string) => void) | undefined;
 }): ReactElement {
   const [statusFilter, setStatusFilter] = useState<OurMarketsStageFilter>("all");
   const [showBench, setShowBench] = useState(false);
@@ -592,6 +602,8 @@ function MarketGroupsPanel({
               isLoading={isLoading}
               showCopyColumns={false}
               showSlateColumns
+              selectedConditionId={selectedConditionId}
+              onSelectConditionId={onSelectConditionId}
               emptyMessage={
                 statusFilter === "upcoming"
                   ? benchCount > 0 && !showBench && allTargetedSlotsActive

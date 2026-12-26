@@ -328,8 +328,18 @@ export function renderAlgorithmMarketTraceSvg(
 			);
 			if (!stillCollides) {
 				placedZoneLabels.push({ scope: zone.scope, y: clampedLabelY });
+				const text = truncateLabel(
+					zone.label,
+					zone.scope === "future" ? 28 : 42,
+				);
+				if (zone.scope === "future") {
+					const bgW = Math.min(futureW - 10, text.length * 5.8 + 10);
+					parts.push(
+						`<rect x="${fmt(labelX - 4)}" y="${fmt(clampedLabelY - 9.5)}" width="${fmt(bgW)}" height="13" rx="3" fill="rgba(10,13,18,0.84)"/>`,
+					);
+				}
 				parts.push(
-					`<text x="${fmt(labelX)}" y="${fmt(clampedLabelY)}" fill="${labelColor}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" opacity="0.92">${escapeXml(truncateLabel(zone.label, zone.scope === "future" ? 28 : 42))}</text>`,
+					`<text x="${fmt(labelX)}" y="${fmt(clampedLabelY)}" fill="${labelColor}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" opacity="0.95">${escapeXml(text)}</text>`,
 				);
 			}
 		}

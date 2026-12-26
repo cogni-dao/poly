@@ -61,6 +61,8 @@ export type MarketsTableProps = {
   showSlateColumns?: boolean | undefined;
   statusFilter?: StatusFilter | undefined;
   emptyMessage?: string | undefined;
+  selectedConditionId?: string | null | undefined;
+  onSelectConditionId?: ((conditionId: string) => void) | undefined;
 };
 
 const NARROW_QUERY = "(max-width: 639px)";
@@ -134,6 +136,8 @@ export function MarketsTable({
   showSlateColumns = false,
   statusFilter = "live",
   emptyMessage,
+  selectedConditionId,
+  onSelectConditionId,
 }: MarketsTableProps): ReactElement {
   const data = useMemo(
     () => (groups ? groups.filter((g) => g.status === statusFilter) : []),
@@ -221,8 +225,22 @@ export function MarketsTable({
   }, [data.length]);
 
   const tableMeta = useMemo<MarketsTableMeta>(
-    () => ({ nowMs, mounted, statusFilter, showCopyColumns }),
-    [nowMs, mounted, statusFilter, showCopyColumns]
+    () => ({
+      nowMs,
+      mounted,
+      statusFilter,
+      showCopyColumns,
+      selectedConditionId,
+      onSelectConditionId,
+    }),
+    [
+      nowMs,
+      mounted,
+      statusFilter,
+      showCopyColumns,
+      selectedConditionId,
+      onSelectConditionId,
+    ]
   );
 
   const table = useReactTable({

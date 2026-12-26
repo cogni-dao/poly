@@ -55,6 +55,7 @@ import { WorkItemDetail } from "../work/_components/WorkItemDetail";
 import { StatusPill, TypeIcon } from "../work/_components/work-item-icons";
 import { postPolymarketRefresh } from "./_api/fetchPolymarketRefresh";
 import { fetchRuns } from "./_api/fetchRuns";
+import { AccountMarketsSpotlight } from "./_components/AccountMarketsSpotlight";
 import { AlgorithmControlsPanel } from "./_components/AlgorithmControlsPanel";
 import { ExecutionActivityCard } from "./_components/ExecutionActivityCard";
 import { MakerActivityCard } from "./_components/MakerActivityCard";
@@ -202,6 +203,9 @@ export function DashboardView({
   const [selectedWorkItemId, setSelectedWorkItemId] = useState<string | null>(
     null
   );
+  const [selectedConditionId, setSelectedConditionId] = useState<string | null>(
+    null
+  );
 
   const { data: runsData, isLoading: runsLoading } = useQuery({
     queryKey: ["dashboard-runs", tab],
@@ -296,7 +300,17 @@ export function DashboardView({
       >
         <WalletDashboardProvider>
           <TradingWalletCard />
-          <ExecutionActivityCard principalId={principalId} />
+          <AccountMarketsSpotlight
+            principalId={principalId}
+            selectedConditionId={selectedConditionId}
+            onSelectConditionId={setSelectedConditionId}
+            variant="dashboard"
+          />
+          <ExecutionActivityCard
+            principalId={principalId}
+            selectedConditionId={selectedConditionId}
+            onSelectConditionId={(cid) => setSelectedConditionId(cid)}
+          />
           <OperatorWalletChartsRow />
         </WalletDashboardProvider>
         <DashboardPrincipalProvider principalId={principalId}>

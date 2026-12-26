@@ -112,6 +112,20 @@ interface DecisionRow {
 	plan_quotes: unknown;
 }
 
+interface ObservationSlateRow {
+	algorithm_id: string;
+	observed_at: Date | string;
+	slate: unknown;
+}
+
+interface MatchedSlateItem {
+	title: string | null;
+	eventSlug: string | null;
+	stage: string | null;
+	algorithmId: string;
+	changedAtMs: number | null;
+}
+
 interface ControlRow {
 	algorithm_id: string;
 	desired_enabled: number;
@@ -507,8 +521,83 @@ export async function getActiveMarketTraceForAccount(
 		}
 	}
 
+	// Query 4b: bounded lookup of this account's latest algorithm observation slate
+	// so all active and upcoming (`prepared` / `eligible`) markets on the account's
+	// market selector pass association and resolve deterministic timestamps/titles.
+	let matchedSlateItem: MatchedSlateItem | null = null;
+	const obsRows = rowsOf<ObservationSlateRow>(
+		resolvedAlgorithmId
+			? await tx.execute(sql`
+				SELECT algorithm_id, observed_at, slate
+				FROM poly_algorithm_observations
+				WHERE billing_account_id = ${accountId}
+				  AND environment = ${environment}
+				  AND algorithm_id = ${resolvedAlgorithmId}
+				LIMIT 1
+			`)
+			: await tx.execute(sql`
+				SELECT algorithm_id, observed_at, slate
+				FROM poly_algorithm_observations
+				WHERE billing_account_id = ${accountId}
+				  AND environment = ${environment}
+				ORDER BY observed_at DESC
+				LIMIT 4
+			`),
+	);
+	for (const obs of obsRows) {
+		const slateObj =
+			obs.slate && typeof obs.slate === "object" && !Array.isArray(obs.slate)
+				? (obs.slate as Record<string, unknown>)
+				: null;
+		const items = Array.isArray(slateObj?.items)
+			? (slateObj.items as unknown[])
+			: [];
+		for (const rawItem of items) {
+			if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+				continue;
+			}
+			const rec = rawItem as Record<string, unknown>;
+			if (
+				typeof rec.conditionId === "string" &&
+				rec.conditionId.toLowerCase() === lcCondition
+			) {
+				const rawEventSlug =
+					typeof rec.eventSlug === "string" && rec.eventSlug.trim().length > 0
+						? rec.eventSlug.trim()
+						: null;
+				const cleanEventSlug =
+					rawEventSlug && rawEventSlug.toLowerCase() !== lcCondition
+						? rawEventSlug
+						: null;
+				matchedSlateItem = {
+					title:
+						typeof rec.title === "string" && rec.title.trim().length > 0
+							? rec.title.trim()
+							: null,
+					eventSlug: cleanEventSlug,
+					stage: typeof rec.stage === "string" ? rec.stage : null,
+					algorithmId: obs.algorithm_id,
+					changedAtMs:
+						(typeof slateObj?.changedAt === "string"
+							? toMs(slateObj.changedAt)
+							: null) ?? toMs(obs.observed_at),
+				};
+				break;
+			}
+		}
+		if (matchedSlateItem) break;
+	}
+	if (!resolvedAlgorithmId && matchedSlateItem) {
+		resolvedAlgorithmId = matchedSlateItem.algorithmId;
+	}
+
 	// ACCOUNT_ASSOCIATION_REQUIRED: refuse unassociated markets before reading public metadata/prices
-	if (fills2a.length === 0 && resting2b.length === 0 && decisionRow === null) {
+	if (
+		fills2a.length === 0 &&
+		resting2b.length === 0 &&
+		decisionRow === null &&
+		matchedSlateItem === null
+	) {
 		return null;
 	}
 
@@ -735,6 +824,12 @@ export async function getActiveMarketTraceForAccount(
 	if (decisionMs !== null) factTimestamps.push(decisionMs);
 	const controlMs = toMs(controlRow?.updated_at);
 	if (controlMs !== null) factTimestamps.push(controlMs);
+	if (
+		matchedSlateItem?.changedAtMs !== null &&
+		matchedSlateItem?.changedAtMs !== undefined
+	) {
+		factTimestamps.push(matchedSlateItem.changedAtMs);
+	}
 	const asOfMs =
 		factTimestamps.length > 0
 			? Math.max(...factTimestamps)
@@ -751,8 +846,10 @@ export async function getActiveMarketTraceForAccount(
 			: null;
 	const marketTitle =
 		usableTitle ??
+		matchedSlateItem?.title ??
 		metadata?.market_slug ??
 		metadata?.event_slug ??
+		matchedSlateItem?.eventSlug ??
 		`Condition ${lcCondition.slice(0, 10)}…${lcCondition.slice(-6)}`;
 
 	const effectiveConfig =
@@ -833,7 +930,7 @@ export async function getActiveMarketTraceForAccount(
 		},
 		market: {
 			title: marketTitle,
-			event_slug: metadata?.event_slug ?? null,
+			event_slug: metadata?.event_slug ?? matchedSlateItem?.eventSlug ?? null,
 			market_slug: metadata?.market_slug ?? null,
 			outcomes: [outcomes[0], outcomes[1]],
 			token_ids: [tokenIds[0], tokenIds[1]],
