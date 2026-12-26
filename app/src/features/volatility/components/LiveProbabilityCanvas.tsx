@@ -7,8 +7,8 @@
  *   visuals: borderless `#0b0e14` canvas, spring-eased live leading head, glowing
  *   pulsing endpoint dots, subtle vertical venue-themed gradient area fill, mirrored
  *   secondary curve, dashed 0/25/50/75/100% grid, inline right-edge outcome %
- *   callouts, floating `+$` trade-print bubbles on the left edge, and pointer
- *   crosshair tooltip.
+ *   callouts, optional opt-in floating `+$` trade-print bubbles (off by default),
+ *   and pointer crosshair tooltip.
  * Scope: Client component only. Uses `requestAnimationFrame` safely and respects
  *   `prefers-reduced-motion`. Zero external chart libraries for the live curve.
  * Side-effects: RAF loop while mounted; ResizeObserver for crisp DPR sizing.
@@ -39,6 +39,7 @@ export interface LiveProbabilityCanvasProps {
 	readonly liveMid: number;
 	readonly timeframe: "ALL" | "GAME" | "LIVE";
 	readonly venueTheme?: PredictionVenueId | undefined;
+	readonly showTradePrints?: boolean | undefined;
 }
 
 interface HslColor {
@@ -86,13 +87,20 @@ function getPadRight(width: number): number {
 const SECONDARY_HEX = "#64748b";
 const BG_HEX = "#0b0e14";
 const GRID_COLOR = "rgba(148, 163, 184, 0.14)";
-const LABEL_COLOR = "#64748b";
+const LABEL_COLOR = "#94a3b8";
 const Y_LABEL_COLOR = "#94a3b8";
 
-function formatAxisTime(tsMs: number, spanMs: number): string {
+export function formatAxisTime(tsMs: number, spanMs: number): string {
 	const d = new Date(tsMs);
 	if (spanMs >= 36 * 3_600_000) {
 		return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+	}
+	if (spanMs < 5 * 60_000) {
+		return d.toLocaleTimeString("en-US", {
+			hour: "numeric",
+			minute: "2-digit",
+			second: "2-digit",
+		});
 	}
 	return d.toLocaleTimeString("en-US", {
 		hour: "numeric",
@@ -122,6 +130,7 @@ export function LiveProbabilityCanvas({
 	liveMid,
 	timeframe,
 	venueTheme = "polymarket",
+	showTradePrints = false,
 }: LiveProbabilityCanvasProps): ReactElement {
 	const containerRef = useRef<HTMLDivElement | null>(null);
 	const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -132,6 +141,7 @@ export function LiveProbabilityCanvas({
 	});
 	const pointsRef = useRef<readonly CanvasProbabilityPoint[]>(points);
 	const printsRef = useRef<readonly LiveTradePrint[]>(tradePrints);
+	const showTradePrintsRef = useRef<boolean>(showTradePrints);
 	const outcomesRef = useRef<readonly [string, string]>(outcomes);
 	const targetMidRef = useRef<number>(liveMid);
 	const displayMidRef = useRef<number>(liveMid);
@@ -147,6 +157,7 @@ export function LiveProbabilityCanvas({
 
 	pointsRef.current = points;
 	printsRef.current = tradePrints;
+	showTradePrintsRef.current = showTradePrints;
 	outcomesRef.current = outcomes;
 	targetMidRef.current = Math.min(1, Math.max(0, liveMid));
 
@@ -207,7 +218,27 @@ export function LiveProbabilityCanvas({
 			window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
 		let rafId = 0;
+		let isInViewport = true;
 		let lastFrameMs = performance.now();
+
+		const isActive = () =>
+			isInViewport &&
+			(typeof document === "undefined" ||
+				document.visibilityState !== "hidden");
+
+		const stopRaf = () => {
+			if (rafId !== 0) {
+				cancelAnimationFrame(rafId);
+				rafId = 0;
+			}
+		};
+
+		const scheduleRaf = () => {
+			if (rafId === 0 && isActive()) {
+				lastFrameMs = performance.now();
+				rafId = requestAnimationFrame(render);
+			}
+		};
 
 		const render = (nowPerfMs: number) => {
 			const dt = Math.min(
@@ -459,9 +490,9 @@ export function LiveProbabilityCanvas({
 				ctx.fillText(`${pctB}%`, endX + 9, labelYB + 7);
 			}
 
-			// Floating `+$` trade-print bubbles rising and fading along the left edge (de-overlapped).
+			// Floating `+$` trade-print bubbles rising and fading along the left edge (off by default).
 			const prints = printsRef.current;
-			if (prints.length > 0 && !prefersReduced) {
+			if (showTradePrintsRef.current && prints.length > 0 && !prefersReduced) {
 				ctx.textAlign = "left";
 				ctx.textBaseline = "middle";
 				const visible = prints
@@ -508,11 +539,47 @@ export function LiveProbabilityCanvas({
 			}
 
 			ctx.restore();
-			rafId = requestAnimationFrame(render);
+			rafId = 0;
+			if (isActive()) {
+				rafId = requestAnimationFrame(render);
+			}
 		};
 
-		rafId = requestAnimationFrame(render);
-		return () => cancelAnimationFrame(rafId);
+		const handleVisibility = () => {
+			if (isActive()) {
+				scheduleRaf();
+			} else {
+				stopRaf();
+			}
+		};
+
+		if (typeof document !== "undefined") {
+			document.addEventListener("visibilitychange", handleVisibility);
+		}
+
+		let observer: IntersectionObserver | null = null;
+		const container = containerRef.current;
+		if (container && typeof IntersectionObserver !== "undefined") {
+			observer = new IntersectionObserver((entries) => {
+				const entry = entries[0];
+				isInViewport = entry ? entry.isIntersecting : true;
+				if (isActive()) {
+					scheduleRaf();
+				} else {
+					stopRaf();
+				}
+			});
+			observer.observe(container);
+		}
+
+		scheduleRaf();
+		return () => {
+			if (typeof document !== "undefined") {
+				document.removeEventListener("visibilitychange", handleVisibility);
+			}
+			observer?.disconnect();
+			stopRaf();
+		};
 	}, []);
 
 	const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {

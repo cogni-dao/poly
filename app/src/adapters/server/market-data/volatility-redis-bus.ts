@@ -19,13 +19,18 @@
  * @public
  */
 
-import type { PredictionVenueQuoteEnvelope } from "@cogni/poly-node-contracts";
+import type {
+	PolyVolatilitySnapshotResponse,
+	PredictionVenueQuoteEnvelope,
+} from "@cogni/poly-node-contracts";
 import Redis from "ioredis";
 
 export const VOLATILITY_KALSHI_HASH_KEY = "poly:volatility:kalshi:quotes:v1";
 export const VOLATILITY_VENUE_STREAM_CHANNEL =
 	"poly:volatility:venue-stream:v1";
+export const VOLATILITY_SNAPSHOT_KEY_PREFIX = "poly:volatility:snapshot:v1:";
 const HASH_TTL_SECONDS = 120;
+const SNAPSHOT_TTL_SECONDS = 300;
 const REDIS_RETRY_COOLDOWN_MS = 30_000;
 const PUBLISH_THROTTLE_MS = 250; // 4 Hz max per conditionId
 
@@ -38,6 +43,13 @@ export interface RedisKvLike {
 	status?: string;
 	on(event: string, listener: (...args: unknown[]) => void): unknown;
 	connect(): Promise<void>;
+	get(key: string): Promise<string | null>;
+	set(
+		key: string,
+		value: string,
+		mode: "EX",
+		seconds: number,
+	): Promise<unknown>;
 	hset(key: string, field: string, value: string): Promise<unknown>;
 	hmget(key: string, ...fields: string[]): Promise<(string | null)[]>;
 	hkeys(key: string): Promise<string[]>;
@@ -86,6 +98,13 @@ export interface VolatilityRedisBus {
 		conditionIds: readonly string[],
 	): Promise<Map<string, PredictionVenueQuoteEnvelope>>;
 	pruneMissing(activeConditionIds: ReadonlySet<string>): Promise<void>;
+	getCachedSnapshot(
+		versionId: string,
+	): Promise<PolyVolatilitySnapshotResponse | null>;
+	setCachedSnapshot(
+		versionId: string,
+		snapshot: PolyVolatilitySnapshotResponse,
+	): Promise<void>;
 	subscribe(listener: VenueEnvelopeListener): () => void;
 	isUsingFallback(): boolean;
 	close(): void;
@@ -101,6 +120,7 @@ export function createVolatilityRedisBus(
 	const createSub = config.createSubClient ?? defaultCreateClient;
 
 	const memoryQuotes = new Map<string, PredictionVenueQuoteEnvelope>();
+	const memorySnapshots = new Map<string, PolyVolatilitySnapshotResponse>();
 	const lastPublishAtMs = new Map<string, number>();
 	const listeners = new Set<VenueEnvelopeListener>();
 
@@ -355,6 +375,7 @@ export function createVolatilityRedisBus(
 	function close(): void {
 		closed = true;
 		listeners.clear();
+		memorySnapshots.clear();
 		subSubscribed = false;
 		if (kvClient) {
 			try {
@@ -374,10 +395,72 @@ export function createVolatilityRedisBus(
 		}
 	}
 
+	function isUsableCachedSnapshot(
+		value: unknown,
+	): value is PolyVolatilitySnapshotResponse {
+		if (typeof value !== "object" || value === null) return false;
+		const rec = value as Partial<PolyVolatilitySnapshotResponse>;
+		return (
+			rec.version === "poly.volatility.v1" &&
+			rec.status !== "warming" &&
+			Array.isArray(rec.markets) &&
+			rec.markets.length > 0
+		);
+	}
+
+	async function getCachedSnapshot(
+		versionId: string,
+	): Promise<PolyVolatilitySnapshotResponse | null> {
+		const kv = await ensureKv();
+		if (kv) {
+			try {
+				const raw = await kv.get(
+					`${VOLATILITY_SNAPSHOT_KEY_PREFIX}${versionId}`,
+				);
+				if (!raw) return null;
+				try {
+					const parsed: unknown = JSON.parse(raw);
+					if (isUsableCachedSnapshot(parsed)) {
+						memorySnapshots.set(versionId, parsed);
+						return parsed;
+					}
+				} catch {
+					// Corrupt cached payload must not trip the Redis circuit breaker.
+				}
+				return null;
+			} catch {
+				markRedisDown();
+			}
+		}
+		return memorySnapshots.get(versionId) ?? null;
+	}
+
+	async function setCachedSnapshot(
+		versionId: string,
+		snapshot: PolyVolatilitySnapshotResponse,
+	): Promise<void> {
+		if (!isUsableCachedSnapshot(snapshot)) return;
+		memorySnapshots.set(versionId, snapshot);
+		const kv = await ensureKv();
+		if (!kv) return;
+		try {
+			await kv.set(
+				`${VOLATILITY_SNAPSHOT_KEY_PREFIX}${versionId}`,
+				JSON.stringify(snapshot),
+				"EX",
+				SNAPSHOT_TTL_SECONDS,
+			);
+		} catch {
+			markRedisDown();
+		}
+	}
+
 	return {
 		publishQuote,
 		getQuotes,
 		pruneMissing,
+		getCachedSnapshot,
+		setCachedSnapshot,
 		subscribe,
 		isUsingFallback: () => !canTryRedis(),
 		close,

@@ -16,16 +16,19 @@ import type {
 	PolyVolatilityMarket,
 } from "@cogni/poly-node-contracts";
 import { Pin } from "lucide-react";
-import type { ReactElement } from "react";
+import { memo, type ReactElement } from "react";
 import { cn } from "@/shared/util/cn";
 import type { LiveMarketQuote } from "../hooks/usePolymarketLiveFeed";
 import { AnimatedNumber } from "./AnimatedNumber";
 import {
 	formatClassBadge,
-	formatLiveClock,
+	formatDisplayClock,
+	formatDisplayScore,
+	formatHumanMarketTitle,
 	formatPct,
 	formatShortMarketType,
 	formatTau,
+	isEsportsMarket,
 	regimeBadgeStyle,
 } from "./format";
 
@@ -39,7 +42,7 @@ export interface RunnerUpStripProps {
 	readonly onSelectMarket: (conditionId: string) => void;
 }
 
-export function RunnerUpStrip({
+export const RunnerUpStrip = memo(function RunnerUpStrip({
 	markets,
 	heroConditionId,
 	pinnedConditionId,
@@ -59,8 +62,24 @@ export function RunnerUpStrip({
 				const isHero = market.conditionId === heroConditionId;
 				const isPinned = market.conditionId === pinnedConditionId;
 				const isChallenger = challenger?.conditionId === market.conditionId;
-				const liveMid = quotesByConditionId?.[market.conditionId]?.mid ?? market.mid;
-				const clockLabel = formatLiveClock(market.period, market.clock);
+				const liveMid =
+					quotesByConditionId?.[market.conditionId]?.mid ?? market.mid;
+				const esports = isEsportsMarket(market.sportOrAsset);
+				const displayScore = formatDisplayScore(
+					market.score,
+					market.period,
+					market.clock,
+					esports,
+				);
+				const clockLabel = formatDisplayClock(
+					market.period,
+					market.clock,
+					esports,
+				);
+				const humanTitle = formatHumanMarketTitle(
+					market.question,
+					market.sportOrAsset,
+				);
 				const progressPct =
 					isChallenger && challenger
 						? Math.min(
@@ -110,8 +129,15 @@ export function RunnerUpStrip({
 							</span>
 						</div>
 
-						<div className="line-clamp-2 font-medium text-sm text-slate-100 leading-snug">
-							{market.question}
+						<div className="min-w-0">
+							<div className="line-clamp-2 font-medium text-slate-100 text-sm leading-snug">
+								{humanTitle.title}
+							</div>
+							{humanTitle.subtitle ? (
+								<div className="mt-0.5 truncate text-[11px] text-slate-400">
+									{humanTitle.subtitle}
+								</div>
+							) : null}
 						</div>
 
 						<div className="flex items-center justify-between gap-2 font-mono text-xs tabular-nums">
@@ -119,10 +145,11 @@ export function RunnerUpStrip({
 								<AnimatedNumber
 									value={liveMid}
 									format={formatPct}
-									className="font-bold text-[#6ca0ff]"
+									className="font-bold text-venue-polymarket"
 								/>
 								<span className="text-slate-400">
-									{clockLabel ??
+									{displayScore?.primary ??
+										clockLabel ??
 										formatTau(
 											market.metrics.estimatedMinutesRemaining,
 											market.endDateIso,
@@ -142,9 +169,9 @@ export function RunnerUpStrip({
 								</span>
 								<span
 									className="font-semibold text-amber-300"
-									aria-label={`Eff. σ ${market.metrics.score.toFixed(1)}`}
-									title="Eff. σ (¢/√min)"
+									title="Volatility (Eff. σ ¢/√min)"
 								>
+									<span className="sr-only">Volatility </span>
 									{market.metrics.score.toFixed(1)}
 								</span>
 							</div>
@@ -169,4 +196,4 @@ export function RunnerUpStrip({
 			})}
 		</aside>
 	);
-}
+});

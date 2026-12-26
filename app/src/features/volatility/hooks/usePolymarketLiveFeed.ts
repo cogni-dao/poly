@@ -348,7 +348,8 @@ export function usePolymarketLiveFeed(
 				if (!meta) return;
 				const { bid, ask } = extractBookTopFromLevels(frame.bids, frame.asks);
 				const norm = normalizeToOutcomeA(bid, ask, meta.isSecondary);
-				if (norm) recordQuote(meta, norm.bestBid, norm.bestAsk, norm.mid, nowMs);
+				if (norm)
+					recordQuote(meta, norm.bestBid, norm.bestAsk, norm.mid, nowMs);
 				return;
 			}
 
@@ -384,7 +385,8 @@ export function usePolymarketLiveFeed(
 					parseFinitePrice(frame.best_ask),
 					meta.isSecondary,
 				);
-				if (norm) recordQuote(meta, norm.bestBid, norm.bestAsk, norm.mid, nowMs);
+				if (norm)
+					recordQuote(meta, norm.bestBid, norm.bestAsk, norm.mid, nowMs);
 				return;
 			}
 
