@@ -44,6 +44,7 @@ import {
 } from "./runtime";
 
 export const REWARDS_MAKER_HEARTBEAT_INTERVAL_MS = 5_000;
+const ORPHAN_SWEEP_INTERVAL_MS = 60_000;
 const CONTROL_READ_TIMEOUT_MS = 2_500;
 const MAX_RECOVERY_PAGES = 5;
 const RECOVERY_PAGE_LIMIT = 100;
@@ -84,6 +85,8 @@ export interface RewardsMakerStopExecutor {
 }
 
 export interface RewardsMakerLaneControlHandle {
+	activeConditionIds?(): readonly string[];
+	hasInitialPollCompleted?(): boolean;
 	stop(mode?: "handover"): Promise<void>;
 }
 
@@ -122,6 +125,7 @@ export interface RewardsMakerControlRuntimeDeps {
 	) => void;
 	readonly plannerDigest?: string;
 	readonly intervalMs?: number;
+	readonly orphanSweepIntervalMs?: number;
 	readonly now?: () => number;
 }
 
@@ -238,16 +242,18 @@ export function startRewardsMakerControlRuntime(
 ): RewardsMakerControlRuntimeHandle {
 	const now = deps.now ?? Date.now;
 	const intervalMs = deps.intervalMs ?? REWARDS_MAKER_HEARTBEAT_INTERVAL_MS;
+	const orphanSweepIntervalMs =
+		deps.orphanSweepIntervalMs ?? ORPHAN_SWEEP_INTERVAL_MS;
 	const plannerDigest = deps.plannerDigest ?? REWARDS_MAKER_PLANNER_DIGEST;
 	const emitWarn = deps.emitWarn ?? deps.emit;
 
-	const activeLanes = new Map<
-		string,
-		{
-			revision: number;
-			handle: RewardsMakerLaneControlHandle;
-		}
-	>();
+	type StopReason = "quote_session_stopped" | "rewards_orphan_swept";
+	type ActiveLaneEntry = {
+		revision: number;
+		handle: RewardsMakerLaneControlHandle;
+	};
+
+	const activeLanes = new Map<string, ActiveLaneEntry>();
 	const lastObserved = new Map<
 		string,
 		{
@@ -262,6 +268,9 @@ export function startRewardsMakerControlRuntime(
 		{ revision: number; slate: PolyAlgorithmSlate }
 	>();
 	const stopInFlight = new Set<string>();
+	const orphanSweepInFlight = new Set<string>();
+	const lastOrphanSweepAt = new Map<string, number>();
+	const firstSweepDone = new Set<string>();
 
 	let stopped = false;
 	let ticking = false;
@@ -437,7 +446,344 @@ select exists(select 1 from target) as row_exists, exists(select 1 from upd) as 
 		const existing = activeLanes.get(billingAccountId);
 		if (!existing) return;
 		activeLanes.delete(billingAccountId);
+		lastOrphanSweepAt.delete(billingAccountId);
+		firstSweepDone.delete(billingAccountId);
 		await existing.handle.stop(mode);
+	}
+
+	function createModeHelpers(
+		billingAccountId: string,
+		mode: LedgerMode,
+	): {
+		getOpenIds: (exec: RewardsMakerStopExecutor) => Promise<Set<string>> | null;
+		tryResolveFromTrades: (args: {
+			readonly row: LedgerRow;
+			readonly orderId: string;
+			readonly exec: RewardsMakerStopExecutor;
+			readonly cancelProven: boolean;
+			readonly isNotFound: boolean;
+			readonly pendingFillAccounting: boolean;
+			readonly observedAt: string;
+			readonly stopReason: StopReason;
+		}) => Promise<boolean>;
+		recordBlock: (
+			row: LedgerRow,
+			orderId: string,
+			observedAt: string,
+			lastErrorCode: string,
+		) => Promise<void>;
+	} {
+		let openIdsPromise: Promise<Set<string>> | null = null;
+
+		const getOpenIds = (exec: RewardsMakerStopExecutor) => {
+			const reader =
+				mode === "live" && deps.readOpenOrders
+					? () => deps.readOpenOrders?.(billingAccountId) ?? Promise.reject()
+					: exec.listOpenOrders
+						? () => exec.listOpenOrders?.() ?? Promise.reject()
+						: null;
+			if (!reader) return null;
+			openIdsPromise ??= reader().then(
+				(orders) => new Set(orders.map((o) => o.orderId)),
+			);
+			return openIdsPromise;
+		};
+
+		const tryResolveFromTrades = async (args: {
+			readonly row: LedgerRow;
+			readonly orderId: string;
+			readonly exec: RewardsMakerStopExecutor;
+			readonly cancelProven: boolean;
+			readonly isNotFound: boolean;
+			readonly pendingFillAccounting: boolean;
+			readonly observedAt: string;
+			readonly stopReason: StopReason;
+		}): Promise<boolean> => {
+			if (
+				mode !== "live" ||
+				!args.exec.getOrderFillsFromTrades ||
+				(!args.isNotFound && !args.pendingFillAccounting)
+			) {
+				return false;
+			}
+			const conditionId = extractConditionId(args.row);
+			const openPromise = getOpenIds(args.exec);
+			if (!conditionId || !openPromise) return false;
+			try {
+				const openIds = await openPromise;
+				if (openIds.has(args.orderId)) return false;
+				const createdMs =
+					args.row.created_at instanceof Date
+						? args.row.created_at.getTime()
+						: Number.NaN;
+				const fills = await args.exec.getOrderFillsFromTrades(args.orderId, {
+					market: conditionId,
+					...(Number.isFinite(createdMs)
+						? {
+								afterSec: Math.floor(createdMs / 1000) - TRADE_READ_SLACK_SEC,
+							}
+						: {}),
+				});
+				if (fills.orderId !== args.orderId) return false;
+				if (fills.filledShares > 0) {
+					await deps.ledger.updateStatus({
+						client_order_id: args.row.client_order_id,
+						order_id: args.orderId,
+						status: "filled",
+						filled_size_usdc: fills.filledUsdc,
+						...(fills.fillPrice !== null
+							? { fill_price: fills.fillPrice }
+							: {}),
+						total_shares: fills.filledShares,
+						realized_fill_source: "clob_associated_trades",
+						...(fills.executionRole
+							? { venue_fill_role: fills.executionRole }
+							: {}),
+						...(fills.trades ? { trades: fills.trades } : {}),
+						reason: args.stopReason,
+						hot: true,
+					});
+					return true;
+				}
+				if (!args.isNotFound || args.pendingFillAccounting) return false;
+				const updatedMs =
+					args.row.updated_at instanceof Date
+						? args.row.updated_at.getTime()
+						: Number.NaN;
+				const settledQuiet =
+					Number.isFinite(updatedMs) &&
+					now() - updatedMs >= ZERO_FILL_SETTLE_MS;
+				if (!args.cancelProven && !settledQuiet) return false;
+				await deps.ledger.updateStatus({
+					client_order_id: args.row.client_order_id,
+					order_id: args.orderId,
+					status: "canceled",
+					filled_size_usdc: 0,
+					final_order_observation: tradeHistoryZeroObservation(
+						args.orderId,
+						args.observedAt,
+					),
+					reason: args.stopReason,
+					hot: true,
+				});
+				return true;
+			} catch {
+				return false;
+			}
+		};
+
+		const recordBlock = async (
+			row: LedgerRow,
+			orderId: string,
+			observedAt: string,
+			lastErrorCode: string,
+		) => {
+			await deps.ledger
+				.recordMakerRecovery?.({
+					billingAccountId,
+					mode,
+					clientOrderId: row.client_order_id,
+					orderId,
+					algorithmId: REWARDS_MAKER_RUNTIME_ALGORITHM_ID,
+					recovery: {
+						state: "blocked_open_or_unreadable",
+						attempts: priorRecoveryAttempts(row) + 1,
+						first_unresolved_at: priorFirstUnresolvedAt(row, observedAt),
+						last_error_code: lastErrorCode,
+						observed_at: observedAt,
+					},
+				})
+				.catch(() => {});
+		};
+
+		return { getOpenIds, tryResolveFromTrades, recordBlock };
+	}
+
+	async function cancelAndRecoverRow(args: {
+		readonly billingAccountId: string;
+		readonly mode: LedgerMode;
+		readonly row: LedgerRow;
+		readonly orderId: string;
+		readonly executor: RewardsMakerStopExecutor;
+		readonly observedAt: string;
+		readonly stopReason: StopReason;
+		readonly tryResolveFromTrades: ReturnType<
+			typeof createModeHelpers
+		>["tryResolveFromTrades"];
+		readonly recordBlock: ReturnType<typeof createModeHelpers>["recordBlock"];
+		readonly canCancel?: () => boolean;
+	}): Promise<"resolved" | "unresolved" | "error" | "aborted"> {
+		const {
+			billingAccountId,
+			mode,
+			row,
+			orderId,
+			executor,
+			observedAt,
+			stopReason,
+			tryResolveFromTrades,
+			recordBlock,
+			canCancel,
+		} = args;
+		try {
+			let cancelProven = hasCancelAck(row, billingAccountId, mode, orderId);
+			let cancelOutcome: CancelOrderOutcome | null = null;
+			if (!cancelProven) {
+				if (canCancel && !canCancel()) return "aborted";
+				cancelOutcome = await executor
+					.cancelOrderWithOutcome(orderId)
+					.catch(() => null);
+				if (cancelOutcome?.status === "canceled") {
+					await deps.ledger.recordMakerCancelAck?.({
+						billingAccountId,
+						mode,
+						clientOrderId: row.client_order_id,
+						orderId,
+						observedAt,
+						algorithmId: REWARDS_MAKER_RUNTIME_ALGORITHM_ID,
+					});
+					cancelProven = true;
+				}
+			}
+
+			let pendingFillAccounting = false;
+			const orderRead = await executor.getOrder(orderId).catch((err) => {
+				pendingFillAccounting = isFillAccountingPendingError(err);
+				return null;
+			});
+
+			if (
+				orderRead &&
+				"found" in orderRead &&
+				orderRead.found.order_id !== orderId
+			) {
+				await recordBlock(row, orderId, observedAt, "identity_mismatch");
+				return "unresolved";
+			}
+
+			if (
+				orderRead &&
+				"found" in orderRead &&
+				hasPositiveFill(orderRead.found) &&
+				orderRead.found.status !== "filled" &&
+				orderRead.found.status !== "canceled"
+			) {
+				pendingFillAccounting = true;
+			}
+
+			if (
+				orderRead &&
+				"found" in orderRead &&
+				(orderRead.found.status === "filled" ||
+					orderRead.found.status === "canceled")
+			) {
+				const receipt = orderRead.found;
+				const fillSource = receipt.attributes?.realizedFillSource;
+				const realizedFillSource =
+					fillSource === "clob_associated_trades" ||
+					fillSource === "paper_order_receipt"
+						? fillSource
+						: mode === "paper" && fillSource === undefined
+							? ("paper_order_receipt" as const)
+							: undefined;
+				const venueFillRole =
+					realizedFillSource === "clob_associated_trades"
+						? extractVenueFillRole(receipt.attributes)
+						: undefined;
+				const finalObservation =
+					receipt.status === "canceled"
+						? finalCancellationObservation(row, receipt, observedAt)
+						: undefined;
+				const needsTradeFallback =
+					receipt.status === "canceled" && finalObservation === undefined;
+				if (needsTradeFallback && hasPositiveFill(receipt)) {
+					pendingFillAccounting = true;
+				}
+				if (!needsTradeFallback) {
+					try {
+						await deps.ledger.updateStatus({
+							client_order_id: row.client_order_id,
+							order_id: orderId,
+							status: receipt.status,
+							filled_size_usdc: receipt.filled_size_usdc,
+							...(receipt.fill_price !== undefined
+								? { fill_price: receipt.fill_price }
+								: {}),
+							...(receipt.total_shares !== undefined
+								? { total_shares: receipt.total_shares }
+								: {}),
+							...(receipt.fees_usdc !== undefined
+								? { fees_usdc: receipt.fees_usdc }
+								: {}),
+							...(realizedFillSource
+								? { realized_fill_source: realizedFillSource }
+								: {}),
+							...(venueFillRole ? { venue_fill_role: venueFillRole } : {}),
+							...ownTradesInput(receipt.attributes),
+							...(finalObservation
+								? { final_order_observation: finalObservation }
+								: {}),
+							reason: stopReason,
+							hot: true,
+						});
+						return "resolved";
+					} catch (err) {
+						if (
+							!isFillAccountingPendingError(err) &&
+							!/ledger_final_accounting_unconfirmed/.test(
+								err instanceof Error ? err.message : String(err),
+							)
+						) {
+							throw err;
+						}
+						pendingFillAccounting = true;
+					}
+				}
+			}
+
+			const isNotFound =
+				orderRead !== null &&
+				"status" in orderRead &&
+				orderRead.status === "not_found";
+			if (isNotFound && mode === "paper" && orderRead.simulatorLost) {
+				const lostTerminal = paperSavedFillTerminal(
+					row,
+					orderId,
+					observedAt,
+					PAPER_SIMULATOR_LOST_REASON,
+					orderRead.simulatorLost,
+				);
+				if (lostTerminal) {
+					await deps.ledger.updateStatus({ ...lostTerminal, hot: true });
+					return "resolved";
+				}
+			}
+
+			const settledByTrades = await tryResolveFromTrades({
+				row,
+				orderId,
+				exec: executor,
+				cancelProven,
+				isNotFound,
+				pendingFillAccounting,
+				observedAt,
+				stopReason,
+			});
+			if (settledByTrades) return "resolved";
+
+			const lastCode = pendingFillAccounting
+				? "fill_accounting_pending"
+				: cancelOutcome?.status === "not_canceled"
+					? "not_canceled"
+					: isNotFound
+						? "not_found_unverified"
+						: (cancelOutcome?.status ?? "read_unconfirmed");
+			await recordBlock(row, orderId, observedAt, lastCode);
+			return "unresolved";
+		} catch (error) {
+			await recordBlock(row, orderId, observedAt, safeErrorCode(error));
+			return "error";
+		}
 	}
 
 	async function recoverStoppedOrders(
@@ -458,127 +804,10 @@ select exists(select 1 from target) as row_exists, exists(select 1 from upd) as 
 			let after: string | undefined;
 			let afterHasOrderId: boolean | undefined;
 			let executor: RewardsMakerStopExecutor | null = null;
-			let openIdsPromise: Promise<Set<string>> | null = null;
-
-			const getOpenIds = (exec: RewardsMakerStopExecutor) => {
-				const reader =
-					mode === "live" && deps.readOpenOrders
-						? () => deps.readOpenOrders?.(billingAccountId) ?? Promise.reject()
-						: exec.listOpenOrders
-							? () => exec.listOpenOrders?.() ?? Promise.reject()
-							: null;
-				if (!reader) return null;
-				openIdsPromise ??= reader().then(
-					(orders) => new Set(orders.map((o) => o.orderId)),
-				);
-				return openIdsPromise;
-			};
-
-			const tryResolveFromTrades = async (args: {
-				readonly row: LedgerRow;
-				readonly orderId: string;
-				readonly exec: RewardsMakerStopExecutor;
-				readonly cancelProven: boolean;
-				readonly isNotFound: boolean;
-				readonly pendingFillAccounting: boolean;
-				readonly observedAt: string;
-			}): Promise<boolean> => {
-				if (
-					mode !== "live" ||
-					!args.exec.getOrderFillsFromTrades ||
-					(!args.isNotFound && !args.pendingFillAccounting)
-				) {
-					return false;
-				}
-				const conditionId = extractConditionId(args.row);
-				const openPromise = getOpenIds(args.exec);
-				if (!conditionId || !openPromise) return false;
-				try {
-					const openIds = await openPromise;
-					if (openIds.has(args.orderId)) return false;
-					const createdMs =
-						args.row.created_at instanceof Date
-							? args.row.created_at.getTime()
-							: Number.NaN;
-					const fills = await args.exec.getOrderFillsFromTrades(args.orderId, {
-						market: conditionId,
-						...(Number.isFinite(createdMs)
-							? {
-									afterSec: Math.floor(createdMs / 1000) - TRADE_READ_SLACK_SEC,
-								}
-							: {}),
-					});
-					if (fills.orderId !== args.orderId) return false;
-					if (fills.filledShares > 0) {
-						await deps.ledger.updateStatus({
-							client_order_id: args.row.client_order_id,
-							order_id: args.orderId,
-							status: "filled",
-							filled_size_usdc: fills.filledUsdc,
-							...(fills.fillPrice !== null
-								? { fill_price: fills.fillPrice }
-								: {}),
-							total_shares: fills.filledShares,
-							realized_fill_source: "clob_associated_trades",
-							...(fills.executionRole
-								? { venue_fill_role: fills.executionRole }
-								: {}),
-							...(fills.trades ? { trades: fills.trades } : {}),
-							reason: "quote_session_stopped",
-							hot: true,
-						});
-						return true;
-					}
-					if (!args.isNotFound || args.pendingFillAccounting) return false;
-					const updatedMs =
-						args.row.updated_at instanceof Date
-							? args.row.updated_at.getTime()
-							: Number.NaN;
-					const settledQuiet =
-						Number.isFinite(updatedMs) &&
-						now() - updatedMs >= ZERO_FILL_SETTLE_MS;
-					if (!args.cancelProven && !settledQuiet) return false;
-					await deps.ledger.updateStatus({
-						client_order_id: args.row.client_order_id,
-						order_id: args.orderId,
-						status: "canceled",
-						filled_size_usdc: 0,
-						final_order_observation: tradeHistoryZeroObservation(
-							args.orderId,
-							args.observedAt,
-						),
-						reason: "quote_session_stopped",
-						hot: true,
-					});
-					return true;
-				} catch {
-					return false;
-				}
-			};
-
-			const recordBlock = async (
-				row: LedgerRow,
-				orderId: string,
-				observedAt: string,
-				lastErrorCode: string,
-			) => {
-				await deps.ledger
-					.recordMakerRecovery?.({
-						billingAccountId,
-						mode,
-						clientOrderId: row.client_order_id,
-						orderId,
-						algorithmId: REWARDS_MAKER_RUNTIME_ALGORITHM_ID,
-						recovery: {
-							state: "blocked_open_or_unreadable",
-							attempts: priorRecoveryAttempts(row) + 1,
-							first_unresolved_at: priorFirstUnresolvedAt(row, observedAt),
-							last_error_code: lastErrorCode,
-							observed_at: observedAt,
-						},
-					})
-					.catch(() => {});
-			};
+			const { tryResolveFromTrades, recordBlock } = createModeHelpers(
+				billingAccountId,
+				mode,
+			);
 
 			for (let pageIdx = 0; pageIdx < MAX_RECOVERY_PAGES; pageIdx += 1) {
 				let rows: LedgerRow[];
@@ -612,172 +841,22 @@ select exists(select 1 from target) as row_exists, exists(select 1 from upd) as 
 						unresolvedCount += 1;
 						continue;
 					}
-					const orderId = row.order_id;
-					try {
-						let cancelProven = hasCancelAck(
-							row,
-							billingAccountId,
-							mode,
-							orderId,
-						);
-						let cancelOutcome: CancelOrderOutcome | null = null;
-						if (!cancelProven) {
-							cancelOutcome = await executor
-								.cancelOrderWithOutcome(orderId)
-								.catch(() => null);
-							if (cancelOutcome?.status === "canceled") {
-								await deps.ledger.recordMakerCancelAck?.({
-									billingAccountId,
-									mode,
-									clientOrderId: row.client_order_id,
-									orderId,
-									observedAt,
-									algorithmId: REWARDS_MAKER_RUNTIME_ALGORITHM_ID,
-								});
-								cancelProven = true;
-							}
-						}
-
-						let pendingFillAccounting = false;
-						const orderRead = await executor.getOrder(orderId).catch((err) => {
-							pendingFillAccounting = isFillAccountingPendingError(err);
-							return null;
-						});
-
-						if (
-							orderRead &&
-							"found" in orderRead &&
-							orderRead.found.order_id !== orderId
-						) {
-							unresolvedCount += 1;
-							await recordBlock(row, orderId, observedAt, "identity_mismatch");
-							continue;
-						}
-
-						if (
-							orderRead &&
-							"found" in orderRead &&
-							hasPositiveFill(orderRead.found) &&
-							orderRead.found.status !== "filled" &&
-							orderRead.found.status !== "canceled"
-						) {
-							pendingFillAccounting = true;
-						}
-
-						if (
-							orderRead &&
-							"found" in orderRead &&
-							(orderRead.found.status === "filled" ||
-								orderRead.found.status === "canceled")
-						) {
-							const receipt = orderRead.found;
-							const fillSource = receipt.attributes?.realizedFillSource;
-							const realizedFillSource =
-								fillSource === "clob_associated_trades" ||
-								fillSource === "paper_order_receipt"
-									? fillSource
-									: mode === "paper" && fillSource === undefined
-										? ("paper_order_receipt" as const)
-										: undefined;
-							const venueFillRole =
-								realizedFillSource === "clob_associated_trades"
-									? extractVenueFillRole(receipt.attributes)
-									: undefined;
-							const finalObservation =
-								receipt.status === "canceled"
-									? finalCancellationObservation(row, receipt, observedAt)
-									: undefined;
-							const needsTradeFallback =
-								receipt.status === "canceled" && finalObservation === undefined;
-							if (needsTradeFallback && hasPositiveFill(receipt)) {
-								pendingFillAccounting = true;
-							}
-							if (!needsTradeFallback) {
-								try {
-									await deps.ledger.updateStatus({
-										client_order_id: row.client_order_id,
-										order_id: orderId,
-										status: receipt.status,
-										filled_size_usdc: receipt.filled_size_usdc,
-										...(receipt.fill_price !== undefined
-											? { fill_price: receipt.fill_price }
-											: {}),
-										...(receipt.total_shares !== undefined
-											? { total_shares: receipt.total_shares }
-											: {}),
-										...(receipt.fees_usdc !== undefined
-											? { fees_usdc: receipt.fees_usdc }
-											: {}),
-										...(realizedFillSource
-											? { realized_fill_source: realizedFillSource }
-											: {}),
-										...(venueFillRole
-											? { venue_fill_role: venueFillRole }
-											: {}),
-										...ownTradesInput(receipt.attributes),
-										...(finalObservation
-											? { final_order_observation: finalObservation }
-											: {}),
-										reason: "quote_session_stopped",
-										hot: true,
-									});
-									continue;
-								} catch (err) {
-									if (
-										!isFillAccountingPendingError(err) &&
-										!/ledger_final_accounting_unconfirmed/.test(
-											err instanceof Error ? err.message : String(err),
-										)
-									) {
-										throw err;
-									}
-									pendingFillAccounting = true;
-								}
-							}
-						}
-
-						const isNotFound =
-							orderRead !== null &&
-							"status" in orderRead &&
-							orderRead.status === "not_found";
-						if (isNotFound && mode === "paper" && orderRead.simulatorLost) {
-							const lostTerminal = paperSavedFillTerminal(
-								row,
-								orderId,
-								observedAt,
-								PAPER_SIMULATOR_LOST_REASON,
-								orderRead.simulatorLost,
-							);
-							if (lostTerminal) {
-								await deps.ledger.updateStatus({ ...lostTerminal, hot: true });
-								continue;
-							}
-						}
-
-						const settledByTrades = await tryResolveFromTrades({
-							row,
-							orderId,
-							exec: executor,
-							cancelProven,
-							isNotFound,
-							pendingFillAccounting,
-							observedAt,
-						});
-						if (settledByTrades) continue;
-
+					const outcome = await cancelAndRecoverRow({
+						billingAccountId,
+						mode,
+						row,
+						orderId: row.order_id,
+						executor,
+						observedAt,
+						stopReason: "quote_session_stopped",
+						tryResolveFromTrades,
+						recordBlock,
+					});
+					if (outcome === "unresolved") {
 						unresolvedCount += 1;
-						const lastCode = pendingFillAccounting
-							? "fill_accounting_pending"
-							: cancelOutcome?.status === "not_canceled"
-								? "not_canceled"
-								: isNotFound
-									? "not_found_unverified"
-									: (cancelOutcome?.status ?? "read_unconfirmed");
-						await recordBlock(row, orderId, observedAt, lastCode);
-					} catch (error) {
+					} else if (outcome === "error") {
 						unresolvedCount += 1;
 						readError = true;
-						await recordBlock(row, orderId, observedAt, safeErrorCode(error));
 					}
 				}
 
@@ -796,6 +875,182 @@ select exists(select 1 from target) as row_exists, exists(select 1 from upd) as 
 		return readError ? "UNCONFIRMED" : "STOPPING";
 	}
 
+	async function sweepOrphanedOrders(
+		billingAccountId: string,
+		running: ActiveLaneEntry,
+	): Promise<void> {
+		const stillCurrent = (): boolean => {
+			if (stopped || !deps.current()) return false;
+			if (activeLanes.get(billingAccountId) !== running) return false;
+			const latest = latestControls.get(billingAccountId);
+			if (!latest?.desiredEnabled || latest.revision !== running.revision) {
+				return false;
+			}
+			return (
+				typeof running.handle.activeConditionIds === "function" &&
+				running.handle.hasInitialPollCompleted?.() === true
+			);
+		};
+
+		try {
+			const listPage = deps.ledger.listMakerRecoveryPage;
+			if (!listPage || !stillCurrent()) return;
+
+			const venue = await deps.resolveVenue(billingAccountId).catch(() => null);
+			if (!stillCurrent()) return;
+			const modesToCheck: readonly LedgerMode[] = venue
+				? [venue, venue === "live" ? "paper" : "live"]
+				: ["live", "paper"];
+
+			let sweptCount = 0;
+			let unresolvedCount = 0;
+			let hasMorePages = false;
+
+			for (const mode of modesToCheck) {
+				if (!stillCurrent()) return;
+				let after: string | undefined;
+				let afterHasOrderId: boolean | undefined;
+				let executor: RewardsMakerStopExecutor | null = null;
+				const { tryResolveFromTrades, recordBlock } = createModeHelpers(
+					billingAccountId,
+					mode,
+				);
+
+				for (let pageIdx = 0; pageIdx < MAX_RECOVERY_PAGES; pageIdx += 1) {
+					if (!stillCurrent()) return;
+					const rows = await listPage({
+						billingAccountId,
+						mode,
+						algorithmId: REWARDS_MAKER_RUNTIME_ALGORITHM_ID,
+						...(after !== undefined ? { after } : {}),
+						...(afterHasOrderId !== undefined ? { afterHasOrderId } : {}),
+					});
+					if (!stillCurrent()) return;
+					if (rows.length === 0) break;
+
+					for (const row of rows) {
+						if (!stillCurrent()) return;
+						const activeIds = new Set(
+							(running.handle.activeConditionIds?.() ?? []).map((id) =>
+								id.toLowerCase(),
+							),
+						);
+						const rowCondId = extractConditionId(row);
+						if (rowCondId !== null && activeIds.has(rowCondId.toLowerCase())) {
+							continue;
+						}
+						if (!row.order_id) {
+							unresolvedCount += 1;
+							continue;
+						}
+						if (!executor) {
+							try {
+								executor = await deps.executor(billingAccountId, mode);
+							} catch {
+								unresolvedCount += 1;
+								continue;
+							}
+							if (!stillCurrent()) return;
+						}
+						const canCancel = () => {
+							if (!stillCurrent()) return false;
+							const currentActive = new Set(
+								(running.handle.activeConditionIds?.() ?? []).map((id) =>
+									id.toLowerCase(),
+								),
+							);
+							return !(
+								rowCondId !== null && currentActive.has(rowCondId.toLowerCase())
+							);
+						};
+						const outcome = await cancelAndRecoverRow({
+							billingAccountId,
+							mode,
+							row,
+							orderId: row.order_id,
+							executor,
+							observedAt: new Date(now()).toISOString(),
+							stopReason: "rewards_orphan_swept",
+							tryResolveFromTrades,
+							recordBlock,
+							canCancel,
+						});
+						if (outcome === "aborted") return;
+						if (outcome === "resolved") {
+							sweptCount += 1;
+						} else {
+							unresolvedCount += 1;
+						}
+					}
+
+					const last = rows.at(-1);
+					if (!last || rows.length < RECOVERY_PAGE_LIMIT) break;
+					if (pageIdx === MAX_RECOVERY_PAGES - 1) {
+						hasMorePages = true;
+						break;
+					}
+					after = last.client_order_id;
+					afterHasOrderId = last.order_id !== null;
+				}
+			}
+
+			if (!stillCurrent()) return;
+			const isFirst = !firstSweepDone.has(billingAccountId);
+			firstSweepDone.add(billingAccountId);
+			if (isFirst || sweptCount > 0 || unresolvedCount > 0 || hasMorePages) {
+				deps.emit(
+					{
+						event: EVENT_NAMES.POLY_REWARDS_MAKER_CONTROL,
+						billing_account_id: billingAccountId,
+						environment: deps.environment,
+						algorithm_id: REWARDS_MAKER_RUNTIME_ALGORITHM_ID,
+						revision: running.revision,
+						phase: "orphan_sweep",
+						swept_count: sweptCount,
+						unresolved_count: unresolvedCount,
+						active_conditions_count:
+							running.handle.activeConditionIds?.().length ?? 0,
+						has_more_pages: hasMorePages,
+					},
+					"rewards-maker orphan sweep completed",
+				);
+			}
+		} catch (error) {
+			emitWarn(
+				{
+					event: EVENT_NAMES.POLY_REWARDS_MAKER_CONTROL,
+					billing_account_id: billingAccountId,
+					environment: deps.environment,
+					algorithm_id: REWARDS_MAKER_RUNTIME_ALGORITHM_ID,
+					revision: running.revision,
+					phase: "orphan_sweep_failed",
+					error_code: safeErrorCode(error),
+				},
+				"rewards-maker orphan sweep failed",
+			);
+		} finally {
+			orphanSweepInFlight.delete(billingAccountId);
+		}
+	}
+
+	function maybeLaunchOrphanSweep(
+		control: RewardsMakerControlRow,
+		running: ActiveLaneEntry,
+	): void {
+		if (!deps.ledger.listMakerRecoveryPage) return;
+		if (typeof running.handle.activeConditionIds !== "function") return;
+		if (running.handle.hasInitialPollCompleted?.() !== true) return;
+		if (orphanSweepInFlight.has(control.billingAccountId)) return;
+		const lastAt = lastOrphanSweepAt.get(control.billingAccountId);
+		const currentMs = now();
+		if (lastAt !== undefined && currentMs - lastAt < orphanSweepIntervalMs) {
+			return;
+		}
+		lastOrphanSweepAt.set(control.billingAccountId, currentMs);
+		orphanSweepInFlight.add(control.billingAccountId);
+		void sweepOrphanedOrders(control.billingAccountId, running);
+	}
+
 	async function reconcileControl(
 		control: RewardsMakerControlRow,
 	): Promise<void> {
@@ -810,6 +1065,7 @@ select exists(select 1 from target) as row_exists, exists(select 1 from upd) as 
 					observedRevision: control.revision,
 					stopStatus: "ENABLED",
 				});
+				maybeLaunchOrphanSweep(control, running);
 				return;
 			}
 			if (running) {
@@ -852,15 +1108,19 @@ select exists(select 1 from target) as row_exists, exists(select 1 from upd) as 
 					});
 					return;
 				}
-				activeLanes.set(control.billingAccountId, {
+				lastOrphanSweepAt.delete(control.billingAccountId);
+				firstSweepDone.delete(control.billingAccountId);
+				const entry: ActiveLaneEntry = {
 					revision: control.revision,
 					handle,
-				});
+				};
+				activeLanes.set(control.billingAccountId, entry);
 				await writeObservation({
 					billingAccountId: control.billingAccountId,
 					observedRevision: control.revision,
 					stopStatus: "ENABLED",
 				});
+				maybeLaunchOrphanSweep(control, entry);
 			} catch (error) {
 				emitWarn(
 					{
