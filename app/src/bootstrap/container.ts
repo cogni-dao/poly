@@ -3386,6 +3386,9 @@ function createContainer(): Container {
 								},
 							});
 							return {
+								activeConditionIds: () => laneHandle.activeConditionIds(),
+								hasInitialPollCompleted: () =>
+									laneHandle.hasInitialPollCompleted(),
 								stop: async (mode) => {
 									await laneHandle.stop(mode);
 									await sources.close();

@@ -1036,3 +1036,520 @@ describe("rewards-maker control runtime recovery and slate persistence (PR #887 
 		expect(executeCalls).toBe(1);
 	});
 });
+
+describe("rewards-maker handover and rotation orphan sweep (bug.5354)", () => {
+	const COND_A =
+		"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+	const COND_B =
+		"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+	const COND_C =
+		"0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+	function makeCandidate(conditionId: string): RewardsMakerSlotCandidate {
+		return {
+			conditionId,
+			rank: 1,
+			eventSlug: "highest-temp-nyc",
+			marketSlug: "46-47f",
+			question: "Will NYC high be 46-47F?",
+			category: "weather",
+			outcomes: ["Yes", "No"],
+			tokenIds: ["tok-yes", "tok-no"],
+			endDateIso: new Date(NOW + 10 * 3_600_000).toISOString(),
+			liquidityUsd: 5000,
+			metrics: {
+				dailyRateUsd: 25,
+				maxSpreadCents: 4.5,
+				minSizeShares: 10,
+				netExpectedDailyUsd: 8.5,
+				spreadCents: 2,
+				hoursToExpiry: 10,
+			},
+		};
+	}
+
+	function makeGuard(
+		getVerdict: () => "admit" | "refuse" | "halt",
+	): AssignmentRiskGuard {
+		return {
+			limits: {
+				nightLossStopUsd: 50,
+				lossBudgetUsd: 100,
+				maxOpenCostUsd: 120,
+				startMs: NOW - 1_000,
+			},
+			pollEveryMs: 60_000,
+			refuseBeforeRead: () => null,
+			read: async () => ({
+				nightStartMs: NOW - 1_000,
+				nightLossUsd: 0,
+				totalLossUsd: 0,
+				openCostUsd: 0,
+				unmarkedShares: 0,
+			}),
+			readFailed: () => ({ kind: "refuse" }),
+			readingArrived: () => {
+				const v = getVerdict();
+				if (v === "halt") {
+					return {
+						kind: "halt",
+						reason: "night_loss_stop",
+						reading: null,
+						stopReason: "night_loss_stop",
+					};
+				}
+				if (v === "refuse") return { kind: "refuse" };
+				return { kind: "admit", stopReason: null };
+			},
+			recordHalt: () => true,
+			invalidate: () => {},
+			resetFailures: () => {},
+			haltReason: () => (getVerdict() === "halt" ? "night_loss_stop" : null),
+			limitLogFields: () => ({
+				night_loss_stop_usd: 50,
+				loss_budget_usd: 100,
+				max_open_cost_usd: 120,
+			}),
+			slotCapUsd: () => 25,
+		};
+	}
+
+	function makeLedgerRow(overrides: Partial<LedgerRow> = {}): LedgerRow {
+		return {
+			target_id: `rewards-maker:${COND_B}`,
+			fill_id: "f-b",
+			observed_at: new Date(NOW),
+			client_order_id: "coid-b",
+			order_id: "ord-b",
+			status: "open",
+			position_lifecycle: null,
+			attributes: { condition_id: COND_B },
+			synced_at: null,
+			created_at: new Date(NOW - 60_000),
+			updated_at: new Date(NOW - 60_000),
+			billing_account_id: "acct-1",
+			mode: "live",
+			...overrides,
+		};
+	}
+
+	it("keeps hasInitialPollCompleted false on error, null, refuse, and stop; flips true only on halt or admit+snapshot", async () => {
+		let verdict: "admit" | "refuse" | "halt" = "refuse";
+		let mode: "throw" | "null" | "ok" = "throw";
+		const policy = RewardsMakerControlPolicySchema.parse({
+			market: { kind: "rewards_ranked_universe", scoringSlotCapUsd: 25 },
+			maxMarkets: 2,
+			config: {},
+			risk: { nightLossStopUsd: 50, lossBudgetUsd: 100, maxOpenCostUsd: 120 },
+		});
+		const lane = startRewardsMakerLane({
+			billingAccountId: "acct-1",
+			assignmentId: "rewards-maker:test",
+			policy,
+			guard: makeGuard(() => verdict),
+			getCandidates: async () => {
+				if (mode === "throw") throw new Error("gamma_down");
+				if (mode === "null") return null;
+				return {
+					selectorVersion: "rewards-ranker/v1",
+					candidates: [makeCandidate(COND_A)],
+				};
+			},
+			startSlot: async () => ({
+				updateCandidate: () => {},
+				stop: async () => {},
+			}),
+			logger: noopLogger(),
+			pollMs: 600_000,
+			now: () => NOW,
+		});
+		expect(lane.hasInitialPollCompleted()).toBe(false);
+
+		// refuse verdict + valid snapshot must stay false
+		mode = "ok";
+		await lane.pollNow();
+		expect(lane.hasInitialPollCompleted()).toBe(false);
+
+		// admit + throw / null must stay false
+		verdict = "admit";
+		mode = "throw";
+		await lane.pollNow();
+		expect(lane.hasInitialPollCompleted()).toBe(false);
+		mode = "null";
+		await lane.pollNow();
+		expect(lane.hasInitialPollCompleted()).toBe(false);
+
+		// admit + valid snapshot flips true
+		mode = "ok";
+		await lane.pollNow();
+		expect(lane.hasInitialPollCompleted()).toBe(true);
+		await lane.stop();
+
+		// halt verdict flips true after stopAllSlots when still current
+		verdict = "halt";
+		const haltedLane = startRewardsMakerLane({
+			billingAccountId: "acct-1",
+			assignmentId: "rewards-maker:test",
+			policy,
+			guard: makeGuard(() => verdict),
+			getCandidates: async () => {
+				throw new Error("should_not_call");
+			},
+			startSlot: async () => ({
+				updateCandidate: () => {},
+				stop: async () => {},
+			}),
+			logger: noopLogger(),
+			pollMs: 600_000,
+			now: () => NOW,
+		});
+		await haltedLane.pollNow();
+		expect(haltedLane.hasInitialPollCompleted()).toBe(true);
+		await haltedLane.stop();
+
+		// stopping mid-startSlot must NOT flip true on break fallthrough
+		verdict = "admit";
+		let resolveSlot: (() => void) | undefined;
+		const slotStarted = new Promise<void>((resolve) => {
+			resolveSlot = resolve;
+		});
+		const stoppedLane = startRewardsMakerLane({
+			billingAccountId: "acct-1",
+			assignmentId: "rewards-maker:test",
+			policy,
+			guard: makeGuard(() => verdict),
+			getCandidates: async () => ({
+				selectorVersion: "rewards-ranker/v1",
+				candidates: [makeCandidate(COND_A)],
+			}),
+			startSlot: async () => {
+				resolveSlot?.();
+				await new Promise((r) => setTimeout(r, 15));
+				return { updateCandidate: () => {}, stop: async () => {} };
+			},
+			logger: noopLogger(),
+			pollMs: 600_000,
+			now: () => NOW,
+		});
+		await slotStarted;
+		await stoppedLane.stop("handover");
+		expect(stoppedLane.hasInitialPollCompleted()).toBe(false);
+	});
+
+	it("sweeps rotated-off, null-cid, and opposite-mode orphans with rewards_orphan_swept while sparing active brackets", async () => {
+		const emitted: Record<string, unknown>[] = [];
+		const db = { execute: vi.fn(async () => []) } as unknown as Database;
+		const readDb = {
+			$client: async () => [
+				{
+					billing_account_id: "acct-1",
+					environment: "production",
+					algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+					desired_enabled: 1,
+					revision: 3,
+					enabled_revision: 3,
+					config: {},
+					risk_start: new Date(NOW - 10_000),
+					updated_at: new Date(NOW),
+				},
+			],
+		} as unknown as Database;
+
+		const liveRows: LedgerRow[] = [
+			// Active bracket (uppercase hex) with null order_id -> skipped before unresolvedCount
+			makeLedgerRow({
+				client_order_id: "coid-active-pending",
+				order_id: null,
+				attributes: { condition_id: `0x${COND_A.slice(2).toUpperCase()}` },
+			}),
+			// Active bracket (uppercase hex) with open order -> preserved
+			makeLedgerRow({
+				client_order_id: "coid-a",
+				order_id: "ord-a",
+				attributes: { condition_id: `0x${COND_A.slice(2).toUpperCase()}` },
+			}),
+			// Rotated-off bracket -> canceled with receipt + rewards_orphan_swept
+			makeLedgerRow({
+				client_order_id: "coid-b",
+				order_id: "ord-b",
+				attributes: { condition_id: COND_B },
+			}),
+			// Unparseable conditionId -> swept
+			makeLedgerRow({
+				client_order_id: "coid-null-cid",
+				order_id: "ord-null-cid",
+				attributes: {},
+			}),
+		];
+		const paperRows: LedgerRow[] = [
+			// Opposite-mode stale order -> resolved from trade history with rewards_orphan_swept
+			makeLedgerRow({
+				client_order_id: "coid-paper",
+				order_id: "ord-paper",
+				mode: "paper",
+				attributes: { condition_id: COND_C },
+			}),
+		];
+		const listMakerRecoveryPage = vi.fn(async ({ mode }) =>
+			mode === "live" ? liveRows : paperRows,
+		);
+		const updateStatus = vi.fn(async () => {});
+		const cancelOrderWithOutcome = vi.fn(async () => ({
+			status: "canceled" as const,
+		}));
+		const executorFactory = vi.fn(async () => ({
+			cancelOrderWithOutcome,
+			getOrder: async (orderId: string) => ({
+				found: {
+					order_id: orderId,
+					client_order_id: `c-${orderId}`,
+					status: "canceled" as const,
+					filled_size_usdc: 0,
+					submitted_at: new Date(NOW - 60_000).toISOString(),
+					attributes: { sizeMatched: "0" },
+				},
+			}),
+		}));
+		const ledger = {
+			listMakerRecoveryPage,
+			updateStatus,
+			recordMakerCancelAck: vi.fn(async () => {}),
+			recordMakerRecovery: vi.fn(async () => {}),
+		} as unknown as OrderLedger;
+
+		let ready = false;
+		const handle = startRewardsMakerControlRuntime({
+			db,
+			readDb,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger,
+			resolveVenue: async () => "live",
+			executor: executorFactory,
+			bootLane: async () => ({
+				activeConditionIds: () => [COND_A],
+				hasInitialPollCompleted: () => ready,
+				stop: async () => {},
+			}),
+			emit: (fields) => emitted.push(fields),
+			intervalMs: 25,
+			orphanSweepIntervalMs: 60_000,
+			now: () => NOW,
+		});
+
+		// Pre-poll gate: no sweep while hasInitialPollCompleted() === false
+		await new Promise((r) => setTimeout(r, 40));
+		expect(listMakerRecoveryPage).not.toHaveBeenCalled();
+
+		// Flip ready: next tick triggers orphan sweep across both live and paper modes
+		ready = true;
+		await vi.waitFor(() => {
+			expect(emitted.some((f) => f.phase === "orphan_sweep")).toBe(true);
+		});
+		await handle.stop();
+
+		expect(listMakerRecoveryPage).toHaveBeenCalledWith(
+			expect.objectContaining({
+				mode: "live",
+				algorithmId: REWARDS_MAKER_ALGORITHM_ID,
+			}),
+		);
+		expect(listMakerRecoveryPage).toHaveBeenCalledWith(
+			expect.objectContaining({
+				mode: "paper",
+				algorithmId: REWARDS_MAKER_ALGORITHM_ID,
+			}),
+		);
+		expect(cancelOrderWithOutcome).toHaveBeenCalledWith("ord-b");
+		expect(cancelOrderWithOutcome).toHaveBeenCalledWith("ord-null-cid");
+		expect(cancelOrderWithOutcome).toHaveBeenCalledWith("ord-paper");
+		expect(cancelOrderWithOutcome).not.toHaveBeenCalledWith("ord-a");
+		expect(updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				order_id: "ord-b",
+				status: "canceled",
+				reason: "rewards_orphan_swept",
+			}),
+		);
+		expect(updateStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				order_id: "ord-paper",
+				status: "canceled",
+				reason: "rewards_orphan_swept",
+			}),
+		);
+		expect(emitted).toContainEqual(
+			expect.objectContaining({
+				phase: "orphan_sweep",
+				swept_count: 3,
+				unresolved_count: 0,
+				active_conditions_count: 1,
+				has_more_pages: false,
+			}),
+		);
+	});
+
+	it("skips executor instantiation when 0 orphans exist, throttles, resets on revision bump, and aborts mid-sweep on handover", async () => {
+		let nowMs = NOW;
+		let revision = 1;
+		const emitted: Record<string, unknown>[] = [];
+		const db = { execute: vi.fn(async () => []) } as unknown as Database;
+		const readDb = {
+			$client: async () => [
+				{
+					billing_account_id: "acct-1",
+					environment: "production",
+					algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+					desired_enabled: 1,
+					revision,
+					enabled_revision: revision,
+					config: {},
+					risk_start: new Date(NOW - 10_000),
+					updated_at: new Date(nowMs),
+				},
+			],
+		} as unknown as Database;
+
+		const listMakerRecoveryPage = vi.fn(async ({ mode }) =>
+			mode === "live"
+				? [
+						makeLedgerRow({
+							client_order_id: "coid-a",
+							order_id: "ord-a",
+							attributes: { condition_id: COND_A },
+						}),
+					]
+				: [],
+		);
+		const executorFactory = vi.fn(async () => ({
+			cancelOrderWithOutcome: async () => ({ status: "canceled" as const }),
+			getOrder: async () => ({ status: "not_found" as const }),
+		}));
+		const handle = startRewardsMakerControlRuntime({
+			db,
+			readDb,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger: {
+				listMakerRecoveryPage,
+				updateStatus: vi.fn(async () => {}),
+				recordMakerCancelAck: vi.fn(async () => {}),
+				recordMakerRecovery: vi.fn(async () => {}),
+			} as unknown as OrderLedger,
+			resolveVenue: async () => "live",
+			executor: executorFactory,
+			bootLane: async () => ({
+				activeConditionIds: () => [COND_A],
+				hasInitialPollCompleted: () => true,
+				stop: async () => {},
+			}),
+			emit: (fields) => emitted.push(fields),
+			intervalMs: 20,
+			orphanSweepIntervalMs: 60_000,
+			now: () => nowMs,
+		});
+
+		await vi.waitFor(() => {
+			expect(emitted.filter((f) => f.phase === "orphan_sweep")).toHaveLength(1);
+		});
+		expect(executorFactory).not.toHaveBeenCalled();
+
+		// Within throttle window: no second sweep
+		await new Promise((r) => setTimeout(r, 45));
+		expect(listMakerRecoveryPage).toHaveBeenCalledTimes(2); // live + paper once
+
+		// Revision bump clears throttle and re-sweeps immediately even before intervalMs
+		revision = 2;
+		nowMs += 1_000;
+		await vi.waitFor(() => {
+			expect(emitted.filter((f) => f.phase === "orphan_sweep")).toHaveLength(2);
+		});
+		await handle.stop("handover");
+
+		// Mid-sweep stillCurrent() abort: cancel only first row if handle stops during cancel
+		const canceledIds: string[] = [];
+		const abortEmitted: Record<string, unknown>[] = [];
+		let abortHandle: ReturnType<typeof startRewardsMakerControlRuntime>;
+		abortHandle = startRewardsMakerControlRuntime({
+			db,
+			readDb: {
+				$client: async () => [
+					{
+						billing_account_id: "acct-1",
+						environment: "production",
+						algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+						desired_enabled: 1,
+						revision: 5,
+						enabled_revision: 5,
+						config: {},
+						risk_start: new Date(NOW - 10_000),
+						updated_at: new Date(NOW),
+					},
+				],
+			} as unknown as Database,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger: {
+				listMakerRecoveryPage: vi.fn(async ({ mode }) =>
+					mode === "live"
+						? [
+								makeLedgerRow({
+									client_order_id: "coid-1",
+									order_id: "ord-1",
+									attributes: { condition_id: COND_B },
+								}),
+								makeLedgerRow({
+									client_order_id: "coid-2",
+									order_id: "ord-2",
+									attributes: { condition_id: COND_C },
+								}),
+							]
+						: [],
+				),
+				updateStatus: vi.fn(async () => {}),
+				recordMakerCancelAck: vi.fn(async () => {}),
+				recordMakerRecovery: vi.fn(async () => {}),
+			} as unknown as OrderLedger,
+			resolveVenue: async () => "live",
+			executor: async () => ({
+				cancelOrderWithOutcome: async (orderId: string) => {
+					canceledIds.push(orderId);
+					await abortHandle.stop("handover");
+					return { status: "canceled" as const };
+				},
+				getOrder: async (orderId: string) => ({
+					found: {
+						order_id: orderId,
+						client_order_id: `c-${orderId}`,
+						status: "canceled" as const,
+						filled_size_usdc: 0,
+						submitted_at: new Date(NOW - 60_000).toISOString(),
+						attributes: { sizeMatched: "0" },
+					},
+				}),
+			}),
+			bootLane: async () => ({
+				activeConditionIds: () => [COND_A],
+				hasInitialPollCompleted: () => true,
+				stop: async () => {},
+			}),
+			emit: (fields) => abortEmitted.push(fields),
+			intervalMs: 600_000,
+			orphanSweepIntervalMs: 60_000,
+			now: () => NOW,
+		});
+
+		await vi.waitFor(() => {
+			expect(canceledIds).toEqual(["ord-1"]);
+		});
+		await new Promise((r) => setTimeout(r, 30));
+		expect(canceledIds).toEqual(["ord-1"]);
+		expect(abortEmitted.some((f) => f.phase === "orphan_sweep")).toBe(false);
+	});
+});

@@ -81,6 +81,7 @@ export interface RewardsMakerLaneDeps {
 
 export interface RewardsMakerLaneHandle {
 	activeConditionIds(): readonly string[];
+	hasInitialPollCompleted(): boolean;
 	pollNow(): Promise<void>;
 	stop(mode?: "handover"): Promise<void>;
 }
@@ -203,6 +204,7 @@ export function startRewardsMakerLane(
 	let stopped = false;
 	let inFlight: Promise<void> | null = null;
 	let lastSnapshot: RewardsMakerCandidatesSnapshot | null = null;
+	let initialPollCompleted = false;
 
 	async function stopAllSlots(mode?: "handover"): Promise<void> {
 		const entries = [...activeSlots.values()];
@@ -245,6 +247,8 @@ export function startRewardsMakerLane(
 		if (guardVerdict.kind === "halt") {
 			deps.guard.recordHalt(guardVerdict.reason, guardVerdict.reading);
 			await stopAllSlots();
+			if (stopped || !isCurrent()) return;
+			initialPollCompleted = true;
 			const slate = buildSlate({
 				nowMs: now(),
 				snapshot: lastSnapshot,
@@ -383,6 +387,11 @@ export function startRewardsMakerLane(
 			}
 		}
 
+		if (stopped || !isCurrent()) return;
+		if (guardVerdict.kind === "admit") {
+			initialPollCompleted = true;
+		}
+
 		const slate = buildSlate({
 			nowMs: now(),
 			snapshot,
@@ -425,6 +434,7 @@ export function startRewardsMakerLane(
 
 	return {
 		activeConditionIds: () => [...activeSlots.keys()],
+		hasInitialPollCompleted: () => initialPollCompleted,
 		pollNow,
 		async stop(mode) {
 			if (stopped) return;
