@@ -327,10 +327,14 @@ export function LiveProbabilityCanvas({
 					[];
 				for (const zone of overlay.zones) {
 					if (zone.scope === "future" && !hasFutureRegion) continue;
-					const clampedMin = Math.min(1, Math.max(0, zone.minProbA));
-					const clampedMax = Math.min(1, Math.max(0, zone.maxProbA));
-					const yTop = yForProb(Math.max(clampedMin, clampedMax));
-					const yBot = yForProb(Math.min(clampedMin, clampedMax));
+					const safeMin = Number.isFinite(zone.minProbA)
+						? Math.min(1, Math.max(0, zone.minProbA))
+						: 0;
+					const safeMax = Number.isFinite(zone.maxProbA)
+						? Math.min(1, Math.max(0, zone.maxProbA))
+						: 0;
+					const yTop = yForProb(Math.max(safeMin, safeMax));
+					const yBot = yForProb(Math.min(safeMin, safeMax));
 					const zH = Math.max(2, yBot - yTop);
 					const zX = zone.scope === "future" ? nowX : padLeft;
 					const zW = zone.scope === "future" ? futureW : plotW;

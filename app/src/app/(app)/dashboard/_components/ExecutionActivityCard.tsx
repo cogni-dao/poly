@@ -134,14 +134,16 @@ export function ExecutionActivityCard({
   onSelectConditionId,
   renderSelectedMarket,
 }: {
-  principalId?: string;
-  selectedConditionId?: string | null;
-  onSelectConditionId?: (conditionId: string) => void;
-  renderSelectedMarket?: (args: {
-    conditionId: string;
-    row: MarketsTableRowGroup | null;
-    mode: "live" | "paper" | undefined;
-  }) => ReactNode;
+  principalId?: string | undefined;
+  selectedConditionId?: string | null | undefined;
+  onSelectConditionId?: ((conditionId: string) => void) | undefined;
+  renderSelectedMarket?:
+    | ((args: {
+        conditionId: string;
+        row: MarketsTableRowGroup | null;
+        mode: "live" | "paper" | undefined;
+      }) => ReactNode)
+    | undefined;
 } = {}): ReactElement {
   const queryClient = useQueryClient();
   const [view, setView] = useState<ExecutionView>("markets");
@@ -485,26 +487,6 @@ function MarketGroupsPanel({
     [groups, slate, makerStatsByCondition, maxTargetedMarkets]
   );
 
-  if (!isLoading && !hasData) {
-    return (
-      <p className="px-5 py-6 text-center text-muted-foreground text-sm">
-        Failed to load market exposure. Try again shortly.
-      </p>
-    );
-  }
-
-  const exposureUnavailable = warnings.some(
-    (warning) => warning.code === "market_exposure_unavailable"
-  );
-  const tabCounts = ourMarketsTabCounts({
-    slate,
-    groups,
-    warnings,
-    upcomingRowCount: upcomingRows.length,
-  });
-  const closedInventoryUnavailable =
-    exposureUnavailable ||
-    warnings.some((warning) => CLOSED_POSITION_UNAVAILABLE_CODES.has(warning.code));
   const topKUpcomingRows = upcomingRows.filter(
     (row) => row.slate?.isTargetedTopK !== false
   );
@@ -546,6 +528,27 @@ function MarketGroupsPanel({
     }
     return null;
   }, [resolvedConditionId, activeTabRows, allRows, closedRows]);
+
+  if (!isLoading && !hasData) {
+    return (
+      <p className="px-5 py-6 text-center text-muted-foreground text-sm">
+        Failed to load market exposure. Try again shortly.
+      </p>
+    );
+  }
+
+  const exposureUnavailable = warnings.some(
+    (warning) => warning.code === "market_exposure_unavailable"
+  );
+  const tabCounts = ourMarketsTabCounts({
+    slate,
+    groups,
+    warnings,
+    upcomingRowCount: upcomingRows.length,
+  });
+  const closedInventoryUnavailable =
+    exposureUnavailable ||
+    warnings.some((warning) => CLOSED_POSITION_UNAVAILABLE_CODES.has(warning.code));
 
   return (
     <div className="space-y-3 px-5 pb-4">
@@ -631,12 +634,21 @@ function MarketGroupsPanel({
             ) : null}
           </div>
         </div>
-        {renderSelectedMarket && resolvedConditionId
-          ? renderSelectedMarket({
-              conditionId: resolvedConditionId,
-              row: resolvedRow,
-              mode: accountMode,
-            })
+        {renderSelectedMarket
+          ? isLoading && !hasData
+            ? (
+                <div
+                  aria-hidden="true"
+                  className="min-h-[340px] animate-pulse rounded-xl border border-white/[0.08] bg-[#0b0e14]"
+                />
+              )
+            : resolvedConditionId
+              ? renderSelectedMarket({
+                  conditionId: resolvedConditionId,
+                  row: resolvedRow,
+                  mode: accountMode,
+                })
+              : null
           : null}
         {statusFilter === "closed" ? (
           <>

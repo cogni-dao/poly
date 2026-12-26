@@ -166,7 +166,7 @@ function prettifyEventSlug(
 
 function polymarketEventUrl(eventSlug: string | null): string | null {
 	if (!eventSlug) return null;
-	return `https://polymarket.com/event/${eventSlug}`;
+	return `https://polymarket.com/event/${encodeURIComponent(eventSlug)}`;
 }
 
 function polymarketMarketUrl(
@@ -174,9 +174,11 @@ function polymarketMarketUrl(
 	marketSlug: string | null,
 ): string | null {
 	if (eventSlug && marketSlug) {
-		return `https://polymarket.com/event/${eventSlug}/${marketSlug}`;
+		return `https://polymarket.com/event/${encodeURIComponent(eventSlug)}/${encodeURIComponent(marketSlug)}`;
 	}
-	if (marketSlug) return `https://polymarket.com/market/${marketSlug}`;
+	if (marketSlug) {
+		return `https://polymarket.com/market/${encodeURIComponent(marketSlug)}`;
+	}
 	return polymarketEventUrl(eventSlug);
 }
 
@@ -418,14 +420,20 @@ export function makeColumns(options?: {
 											aria-hidden="true"
 										/>
 									) : null}
-									<span
+									<button
+										type="button"
+										aria-pressed={isFocused}
+										onClick={(e) => {
+											e.stopPropagation();
+											meta?.onSelectConditionId?.(validRowCid as string);
+										}}
 										className={cn(
-											"font-medium text-sm",
+											"cursor-pointer text-left font-medium text-sm transition-colors hover:text-sky-400 focus:outline-none focus-visible:underline",
 											isFocused && "text-sky-400",
 										)}
 									>
 										{label}
-									</span>
+									</button>
 									{href ? (
 										<a
 											href={href}

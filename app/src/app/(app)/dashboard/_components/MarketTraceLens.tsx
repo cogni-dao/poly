@@ -180,9 +180,23 @@ export function MarketTraceLens({
 			traceData.market.outcomes[0] !== "Outcome A" &&
 			traceData.market.outcomes[1] !== "Outcome B",
 	);
-	const outcomes: readonly [string, string] = hasDbOutcomes
-		? (traceData?.market.outcomes as [string, string])
-		: (identity?.outcomes ?? ["Outcome A", "Outcome B"]);
+	const outcomes: readonly [string, string] = useMemo(() => {
+		if (hasDbOutcomes && traceData) {
+			return traceData.market.outcomes as [string, string];
+		}
+		if (identity?.outcomes) {
+			if (!hasDbTokenIds || !identity.tokenIds) {
+				return identity.outcomes;
+			}
+			if (identity.tokenIds[0] === tokenIds[0]) {
+				return identity.outcomes;
+			}
+			if (identity.tokenIds[0] === tokenIds[1]) {
+				return [identity.outcomes[1], identity.outcomes[0]];
+			}
+		}
+		return ["Outcome A", "Outcome B"];
+	}, [hasDbOutcomes, traceData, hasDbTokenIds, identity, tokenIds]);
 
 	const trackedTargets = useMemo<LiveFeedMarketTarget[]>(() => {
 		if (
@@ -296,9 +310,7 @@ export function MarketTraceLens({
 	);
 	const stageFallback = rowStageSummary(row);
 
-	const showBottomStrip = Boolean(
-		hasActivity || targetLine || stageFallback || fillsCount > 0 || restingCount > 0,
-	);
+	const showBottomStrip = Boolean(hasActivity || targetLine || stageFallback);
 
 	return (
 		<div

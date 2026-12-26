@@ -35,7 +35,7 @@ export function mergeSeriesPoints(
 		merged.push(pt);
 	};
 
-	let maxHistoryTs = 0;
+	let maxHistoryTs = Number.NEGATIVE_INFINITY;
 	for (const pt of historyPoints) {
 		pushPoint(pt);
 		if (pt.tsMs > maxHistoryTs) maxHistoryTs = pt.tsMs;

@@ -104,6 +104,9 @@ describe("poly.account.active-market-trace.v1 contract and surface guards", () =
 			"src/app/(app)/dashboard/_api/fetchActiveMarketTrace.ts",
 			"src/app/(app)/dashboard/_components/ActiveMarketTraceChart.tsx",
 			"src/app/(app)/dashboard/_components/MarketTraceLens.tsx",
+			"src/app/(app)/dashboard/_components/ExecutionActivityCard.tsx",
+			"src/app/(app)/_components/markets-table/MarketsTable.tsx",
+			"src/app/(app)/_components/markets-table/columns.tsx",
 			"src/app/(app)/dashboard/active/page.tsx",
 		]) {
 			const full = path.join(APP_ROOT, rel);
@@ -118,6 +121,8 @@ describe("poly.account.active-market-trace.v1 contract and surface guards", () =
 			path.join(APP_ROOT, "src/app/(app)/dashboard/active/page.tsx"),
 			"utf8",
 		);
+		expect(redirectSrc).toContain("getServerSessionUser");
+		expect(redirectSrc).toContain("/^0x[0-9a-fA-F]{64}$/");
 		expect(redirectSrc).toContain('redirect("/dashboard#markets")');
 
 		const viewSrc = readFileSync(
