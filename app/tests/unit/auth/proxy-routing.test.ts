@@ -121,11 +121,11 @@ describe("proxy — page-level routing", () => {
 		expectRedirectTo(res, "/");
 	});
 
-	it("redirects unauthenticated user on /knowledge inbox permalink to /", async () => {
+	it("redirects unauthenticated user on /knowledge contribution page to /", async () => {
 		mockGetToken.mockResolvedValue(null);
 
 		const res = await proxy(
-			makeRequest("/knowledge/inbox/contrib-example-123"),
+			makeRequest("/knowledge/contributions/contrib-example-123"),
 		);
 
 		expectRedirectTo(res, "/");

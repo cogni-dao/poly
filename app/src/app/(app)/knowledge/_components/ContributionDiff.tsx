@@ -5,7 +5,7 @@
  * Module: `@app/(app)/knowledge/_components/ContributionDiff`
  * Purpose: Fetches and renders the dolt_diff for one contribution: the per-row
  *   added/removed/modified entries and every changed citation edge. Shared by the
- *   slide-over `ContributionDetail` and the routable `/knowledge/inbox/[contributionId]` page.
+ *   slide-over `ContributionDetail` and the routable `/knowledge/contributions/[contributionId]` page.
  * Scope: Local lazy fetch of the diff; pure render otherwise.
  * Side-effects: IO (GET .../diff).
  * @internal
