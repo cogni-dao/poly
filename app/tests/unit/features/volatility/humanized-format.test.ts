@@ -29,13 +29,14 @@ describe("formatDisplayScore and formatDisplayClock", () => {
 		expect(formatDisplayScore("TBD | TBD", null, null, true)).toBeNull();
 	});
 
-	it("formats normal sports scores and protects non-esports X/Y periods", () => {
+	it("formats normal sports scores, protects non-esports X/Y periods, and strips pipe clocks", () => {
 		expect(formatDisplayScore("92-84", "End Q3", null, false)).toEqual({
 			primary: "92 – 84",
 			secondary: "End Q3",
 		});
 		expect(formatDisplayClock("3/3", null, false)).toBe("3/3");
 		expect(formatDisplayClock("3/3", null, true)).toBe("Map 3 of 3");
+		expect(formatDisplayClock("1|2", "bad|clock", true)).toBeNull();
 		expect(isEsportsMarket("dota2")).toBe(true);
 		expect(isEsportsMarket("nba")).toBe(false);
 	});
@@ -107,12 +108,12 @@ describe("crypto startup ramp trimming and smart timeframes", () => {
 		).toEqual(["ALL", "GAME", "LIVE"]);
 	});
 
-	it("drops pre-open 50% anchors separated by >20s from active live ticks", () => {
+	it("drops pre-open 50% anchors separated by >20s and handles merged history+liveTicks >45s gap and 2-point ramps", () => {
 		const startMs = 1_000_000;
 		const trimmed = trimStartupRampPoints(
 			[
-				{ tsMs: startMs - 60_000, mid: 0.5 }, // before contract start -> clipped
-				{ tsMs: startMs, mid: 0.5 }, // stale anchor 120s before move -> dropped
+				{ tsMs: startMs - 60_000, mid: 0.5 },
+				{ tsMs: startMs, mid: 0.5 },
 				{ tsMs: startMs + 120_000, mid: 0.72 },
 				{ tsMs: startMs + 125_000, mid: 0.85 },
 			],
@@ -124,17 +125,33 @@ describe("crypto startup ramp trimming and smart timeframes", () => {
 			{ tsMs: startMs + 125_000, mid: 0.85 },
 		]);
 
-		const gapSwitched = trimStartupRampPoints(
-			[{ tsMs: startMs, mid: 0.5 }],
+		const mergedGap = trimStartupRampPoints(
 			[
-				{ tsMs: startMs + 120_000, mid: 0.61 },
-				{ tsMs: startMs + 122_000, mid: 0.64 },
+				{ tsMs: startMs, mid: 0.5 },
+				{ tsMs: startMs + 2_000, mid: 0.5 },
+				{ tsMs: startMs + 3_000, mid: 0.52 },
+				{ tsMs: startMs + 120_000, mid: 0.7 },
+				{ tsMs: startMs + 122_000, mid: 0.72 },
+			],
+			[
+				{ tsMs: startMs + 120_000, mid: 0.7 },
+				{ tsMs: startMs + 122_000, mid: 0.72 },
 			],
 			{ contractStartMs: startMs, isShortCrypto: true },
 		);
-		expect(gapSwitched).toEqual([
-			{ tsMs: startMs + 120_000, mid: 0.61 },
-			{ tsMs: startMs + 122_000, mid: 0.64 },
+		expect(mergedGap).toEqual([
+			{ tsMs: startMs + 120_000, mid: 0.7 },
+			{ tsMs: startMs + 122_000, mid: 0.72 },
 		]);
+
+		const twoPt = trimStartupRampPoints(
+			[
+				{ tsMs: startMs, mid: 0.5 },
+				{ tsMs: startMs + 120_000, mid: 0.72 },
+			],
+			[],
+			{ contractStartMs: startMs, isShortCrypto: true },
+		);
+		expect(twoPt).toEqual([{ tsMs: startMs + 120_000, mid: 0.72 }]);
 	});
 });

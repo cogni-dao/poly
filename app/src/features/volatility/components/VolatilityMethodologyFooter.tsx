@@ -126,7 +126,7 @@ export const VolatilityMethodologyFooter = memo(
 				className="mt-2 rounded-2xl border border-white/8 bg-[#0b0e14] px-4 py-5 text-slate-300 sm:px-6"
 			>
 				<div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-white/8 border-b pb-3">
-					<div
+					<h2
 						id="vol-methodology-heading"
 						className="flex items-center gap-2 font-semibold text-sm text-white"
 					>
@@ -134,7 +134,7 @@ export const VolatilityMethodologyFooter = memo(
 						<span>
 							Quant Definitions, Admission Filters &amp; Hub References
 						</span>
-					</div>
+					</h2>
 					<span className="font-mono text-[11px] text-slate-400">
 						{selectorVersion}
 					</span>

@@ -208,10 +208,22 @@ export function useKalshiLiveFeed(
 	const dirtyRef = useRef(false);
 	const esRef = useRef<EventSource | null>(null);
 
+	const recomputeLastTickMs = useCallback(() => {
+		let maxMs: number | null = null;
+		for (const series of ticksRef.current.values()) {
+			const tail = series[series.length - 1];
+			if (tail && (maxMs === null || tail.tsMs > maxMs)) {
+				maxMs = tail.tsMs;
+			}
+		}
+		lastTickMsRef.current = maxMs;
+	}, []);
+
 	// Re-seed newly seen or newer `market.venues` entries from 15s snapshot polls
 	// and prune dropped markets so offline/reconnecting states stay honest.
 	useEffect(() => {
 		let changed = false;
+		let deletedAny = false;
 		const tracked = subscriptionSpec.trackedSet;
 
 		for (const cid of [...envelopesRef.current.keys()]) {
@@ -219,6 +231,7 @@ export function useKalshiLiveFeed(
 				envelopesRef.current.delete(cid);
 				ticksRef.current.delete(cid);
 				changed = true;
+				deletedAny = true;
 			}
 		}
 
@@ -256,6 +269,7 @@ export function useKalshiLiveFeed(
 					envelopesRef.current.set(market.conditionId, incoming);
 					if (incoming.asOfMs === null) {
 						ticksRef.current.delete(market.conditionId);
+						deletedAny = true;
 					}
 					changed = true;
 				}
@@ -285,6 +299,10 @@ export function useKalshiLiveFeed(
 			}
 		}
 
+		if (deletedAny) {
+			recomputeLastTickMs();
+		}
+
 		if (changed) {
 			setFeedState({
 				envelopesByConditionId: Object.fromEntries(envelopesRef.current),
@@ -294,7 +312,7 @@ export function useKalshiLiveFeed(
 				lastTickMs: lastTickMsRef.current,
 			});
 		}
-	}, [markets, subscriptionSpec.trackedSet]);
+	}, [markets, subscriptionSpec.trackedSet, recomputeLastTickMs]);
 
 	const conditionIdsKey = subscriptionSpec.key;
 
@@ -366,6 +384,7 @@ export function useKalshiLiveFeed(
 			envelopesRef.current.set(envelope.conditionId, envelope);
 			if (envelope.asOfMs === null) {
 				ticksRef.current.delete(envelope.conditionId);
+				recomputeLastTickMs();
 			} else if (isQuotableEnvelope(envelope)) {
 				const prevTicks = ticksRef.current.get(envelope.conditionId) ?? [];
 				ticksRef.current.set(
@@ -508,7 +527,7 @@ export function useKalshiLiveFeed(
 			if (flushTimer !== null) clearTimeout(flushTimer);
 			closeActiveSource();
 		};
-	}, [conditionIdsKey, updateSseStatus]);
+	}, [conditionIdsKey, updateSseStatus, recomputeLastTickMs]);
 
 	return {
 		sseStatus,

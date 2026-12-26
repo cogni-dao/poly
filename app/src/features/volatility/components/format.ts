@@ -193,7 +193,7 @@ export function formatDisplayClock(
 			return c ? `${mapLabel} · ${c}` : mapLabel;
 		}
 	}
-	if (p.includes("|")) return c || null;
+	if (p.includes("|")) return c && !c.includes("|") ? c : null;
 	return formatLiveClock(p || null, c || null);
 }
 
@@ -370,9 +370,13 @@ export function trimStartupRampPoints<T extends RampPoint>(
 		points.length > 0 &&
 		liveTicks[0] !== undefined
 	) {
-		const lastHist = points[points.length - 1] as T;
-		if (liveTicks[0].tsMs - lastHist.tsMs > 45_000) {
-			return [...liveTicks];
+		const firstLiveTs = liveTicks[0].tsMs;
+		const preLive = points.filter((p) => p.tsMs < firstLiveTs);
+		if (preLive.length > 0) {
+			const lastHist = preLive[preLive.length - 1] as T;
+			if (firstLiveTs - lastHist.tsMs > 45_000) {
+				return [...liveTicks];
+			}
 		}
 	}
 
@@ -384,6 +388,18 @@ export function trimStartupRampPoints<T extends RampPoint>(
 
 	if (base.length === 0 && liveTicks.length > 0) {
 		base = [...liveTicks];
+	}
+
+	if (base.length === 2) {
+		const first = base[0] as T;
+		const second = base[1] as T;
+		if (
+			Math.abs(first.mid - 0.5) <= 0.015 &&
+			Math.abs(second.mid - first.mid) > 0.008 &&
+			second.tsMs - first.tsMs > 20_000
+		) {
+			return [second];
+		}
 	}
 
 	if (base.length >= 3) {

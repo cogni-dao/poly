@@ -26,7 +26,7 @@ import type {
 } from "@cogni/poly-node-contracts";
 import { ArrowUpRight, Flame, Pin, Radio, Timer } from "lucide-react";
 import type { ReactElement } from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import {
 	buildJurisdictionVenueLinks,
 	type SiteJurisdiction,
@@ -99,36 +99,64 @@ function mergeSeriesPoints(
 		readonly isShortCrypto: boolean;
 	},
 ): CanvasProbabilityPoint[] {
-	const merged: CanvasProbabilityPoint[] = [];
-	const pushPoint = (pt: CanvasProbabilityPoint) => {
-		if (
-			!Number.isFinite(pt.tsMs) ||
-			!Number.isFinite(pt.mid) ||
-			pt.mid < 0 ||
-			pt.mid > 1
-		) {
-			return;
-		}
-		merged.push(pt);
-	};
-
+	const preLiveMerged: CanvasProbabilityPoint[] = [];
 	let maxHistoryTs = 0;
 	for (const pt of historyPoints) {
-		pushPoint(pt);
-		if (pt.tsMs > maxHistoryTs) maxHistoryTs = pt.tsMs;
+		if (
+			Number.isFinite(pt.tsMs) &&
+			Number.isFinite(pt.mid) &&
+			pt.mid >= 0 &&
+			pt.mid <= 1
+		) {
+			preLiveMerged.push(pt);
+			if (pt.tsMs > maxHistoryTs) maxHistoryTs = pt.tsMs;
+		}
 	}
 
 	let maxServerTs = maxHistoryTs;
 	for (const pt of serverPoints) {
-		if (pt.tsMs > maxHistoryTs || historyPoints.length === 0) {
-			pushPoint(pt);
+		if (
+			Number.isFinite(pt.tsMs) &&
+			Number.isFinite(pt.mid) &&
+			pt.mid >= 0 &&
+			pt.mid <= 1 &&
+			(pt.tsMs > maxHistoryTs || historyPoints.length === 0)
+		) {
+			preLiveMerged.push(pt);
 			if (pt.tsMs > maxServerTs) maxServerTs = pt.tsMs;
 		}
 	}
 
+	// Short-horizon crypto gap guard: compare strictly against pre-live history
+	// before appending liveTicks so stale pre-open points never create a diagonal ramp.
+	if (
+		opts.isShortCrypto &&
+		liveTicks.length >= 2 &&
+		preLiveMerged.length > 0 &&
+		liveTicks[0] !== undefined
+	) {
+		preLiveMerged.sort((a, b) => a.tsMs - b.tsMs);
+		const lastPreLive = preLiveMerged[
+			preLiveMerged.length - 1
+		] as CanvasProbabilityPoint;
+		if (liveTicks[0].tsMs - lastPreLive.tsMs > 45_000) {
+			return trimStartupRampPoints(liveTicks, liveTicks, {
+				contractStartMs: opts.contractStartMs,
+				isShortCrypto: false,
+			});
+		}
+	}
+
+	const merged: CanvasProbabilityPoint[] = [...preLiveMerged];
 	for (const pt of liveTicks) {
-		if (pt.tsMs >= maxServerTs) {
-			pushPoint(pt);
+		if (
+			Number.isFinite(pt.tsMs) &&
+			Number.isFinite(pt.mid) &&
+			pt.mid >= 0 &&
+			pt.mid <= 1 &&
+			pt.tsMs >= maxServerTs
+		) {
+			merged.push(pt);
 		}
 	}
 
@@ -233,14 +261,13 @@ export function VolatilityHeroCard({
 	const [timeframe, setTimeframe] = useState<ChartTimeframe>(
 		defaultTimeframe(market),
 	);
-	const prevConditionIdRef = useRef<string>(market.conditionId);
-
-	// Reset zoom cleanly when switching Hero markets without extra effect deps.
-	useEffect(() => {
-		if (prevConditionIdRef.current === market.conditionId) return;
-		prevConditionIdRef.current = market.conditionId;
+	const [prevConditionId, setPrevConditionId] = useState<string>(
+		market.conditionId,
+	);
+	if (prevConditionId !== market.conditionId) {
+		setPrevConditionId(market.conditionId);
 		setTimeframe(defaultTimeframe(market));
-	});
+	}
 
 	const activeTimeframe: ChartTimeframe = availableTimeframes.includes(
 		timeframe,
@@ -362,7 +389,10 @@ export function VolatilityHeroCard({
 						</span>
 						{market.phase === "climax_hold" ? (
 							<span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] text-rose-300">
-								<Radio className="size-3 animate-pulse" aria-hidden="true" />
+								<Radio
+									className="size-3 animate-pulse motion-reduce:animate-none"
+									aria-hidden="true"
+								/>
 								CLIMAX {Math.round(market.climaxRemainingSec ?? 0)}s
 							</span>
 						) : null}
@@ -625,6 +655,7 @@ export function VolatilityHeroCard({
 									value={polyMid}
 									format={formatCents}
 									flash={false}
+									showTickIcon={false}
 								/>
 							</a>
 							<a

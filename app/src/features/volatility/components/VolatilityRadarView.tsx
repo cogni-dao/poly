@@ -140,27 +140,18 @@ export function VolatilityRadarView({
 
 	const anyLive =
 		liveFeed.wsStatus === "live" || kalshiFeed.sseStatus === "live";
-	const anySyncing =
-		liveFeed.wsStatus === "connecting" ||
-		liveFeed.wsStatus === "reconnecting" ||
-		kalshiFeed.sseStatus === "connecting" ||
-		kalshiFeed.sseStatus === "reconnecting";
 	const pillLabel =
 		snapshot.status === "degraded" || isError
 			? "DEGRADED"
 			: anyLive
 				? "LIVE"
-				: anySyncing || snapshot.status === "warming"
-					? "SYNC"
-					: "OK";
+				: "SYNC";
 	const pillDotTone =
 		pillLabel === "DEGRADED"
 			? "text-amber-400"
 			: pillLabel === "LIVE"
 				? "text-emerald-400"
-				: pillLabel === "SYNC"
-					? "text-sky-400"
-					: "text-slate-400";
+				: "text-sky-400";
 
 	const formatFeedState = (state: string) =>
 		state === "live"
@@ -199,7 +190,9 @@ export function VolatilityRadarView({
 								className={cn(
 									"size-2 rounded-full bg-current",
 									pillDotTone,
-									pillLabel === "LIVE" ? "animate-pulse" : "",
+									pillLabel === "LIVE"
+										? "animate-pulse motion-reduce:animate-none"
+										: "",
 								)}
 							/>
 							<span className="font-semibold text-foreground">{pillLabel}</span>

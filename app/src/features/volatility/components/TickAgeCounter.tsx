@@ -33,18 +33,38 @@ export function TickAgeCounter({
 	className,
 }: TickAgeCounterProps): ReactElement {
 	const spanRef = useRef<HTMLSpanElement | null>(null);
+	const referenceMsRef = useRef<number | null>(referenceMs);
+	const fallbackLabelRef = useRef<string>(fallbackLabel);
+	referenceMsRef.current = referenceMs;
+	fallbackLabelRef.current = fallbackLabel;
 
+	const hasReference = referenceMs !== null && Number.isFinite(referenceMs);
+
+	// Keep the leaf DOM text synced immediately when props change without resubscribing.
 	useEffect(() => {
 		const el = spanRef.current;
 		if (!el) return;
 		if (referenceMs === null || !Number.isFinite(referenceMs)) {
 			el.textContent = fallbackLabel;
-			return;
+		} else {
+			el.textContent = formatTickAge(Date.now() - referenceMs, false);
 		}
-		return subscribeTickAgeClock((nowMs, reducedMotion) => {
-			el.textContent = formatTickAge(nowMs - referenceMs, reducedMotion);
-		});
 	}, [referenceMs, fallbackLabel]);
+
+	// Subscribe once while a valid timestamp exists (zero 1s / 10Hz resubscribe churn).
+	useEffect(() => {
+		if (!hasReference) return;
+		const el = spanRef.current;
+		if (!el) return;
+		return subscribeTickAgeClock((nowMs, reducedMotion) => {
+			const refMs = referenceMsRef.current;
+			if (refMs === null || !Number.isFinite(refMs)) {
+				el.textContent = fallbackLabelRef.current;
+				return;
+			}
+			el.textContent = formatTickAge(nowMs - refMs, reducedMotion);
+		});
+	}, [hasReference]);
 
 	return (
 		<span
