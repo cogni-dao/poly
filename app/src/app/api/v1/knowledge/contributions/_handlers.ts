@@ -18,6 +18,7 @@ import { displayFits, KpiBindingsSchema, StoredMetricSpecSchema } from "@cogni-d
 import {
   CitationTargetNotFoundError,
   CitationTypeMismatchError,
+  ConfidencePolicyError,
   ContributionConflictError,
   ContributionForbiddenError,
   ContributionNotFoundError,
@@ -37,11 +38,13 @@ import {
   ContributionMergeRequestSchema,
   ContributionsCreateRequestSchema,
   ContributionsListQuerySchema,
+  confidenceGuideHint,
 } from "@cogni/node-contracts";
 import type { SessionUser } from "@cogni/node-shared";
 import { NextResponse } from "next/server";
 import type { Logger } from "pino";
 
+import { publicOrigin } from "@/app/_lib/public-origin";
 import { getContainer } from "@/bootstrap/container";
 import { EVENT_NAMES, logEvent } from "@/shared/observability";
 
@@ -96,6 +99,8 @@ function mapError(e: unknown): NextResponse {
   if (e instanceof ContributionQuotaError)
     return NextResponse.json({ error: e.message }, { status: 429 });
   if (e instanceof DomainNotRegisteredError)
+    return NextResponse.json({ error: e.message }, { status: 400 });
+  if (e instanceof ConfidencePolicyError)
     return NextResponse.json({ error: e.message }, { status: 400 });
   if (e instanceof EmptyKnowledgePatchError)
     return NextResponse.json({ error: e.message }, { status: 400 });
@@ -178,8 +183,17 @@ export async function handleCreate(
       : {}),
   };
   try {
-    const record = await svc.create({ principal, body: createBody });
-    return NextResponse.json(record, { status: 201 });
+    const { writtenRows, ...record } = await svc.create({
+      principal,
+      body: createBody,
+    });
+    return NextResponse.json(
+      {
+        ...record,
+        confidenceGuide: confidenceGuideHint(publicOrigin(request), writtenRows),
+      },
+      { status: 201 }
+    );
   } catch (e) {
     return mapError(e);
   }
@@ -287,12 +301,18 @@ export async function handleAppendCommit(
   }
   const principal = sessionUserToPrincipal(sessionUser, authSource(request));
   try {
-    const commit = await svc.appendCommit({
+    const { writtenRows, ...commit } = await svc.appendCommit({
       principal,
       contributionId,
       body: parsed.data,
     });
-    return NextResponse.json(commit, { status: 201 });
+    return NextResponse.json(
+      {
+        ...commit,
+        confidenceGuide: confidenceGuideHint(publicOrigin(request), writtenRows),
+      },
+      { status: 201 }
+    );
   } catch (e) {
     return mapError(e);
   }
