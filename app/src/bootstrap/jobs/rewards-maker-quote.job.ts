@@ -381,7 +381,10 @@ export interface RewardsMakerQuoteJobDeps {
 	readonly implementationRevision: string;
 	readonly logger: LoggerPort;
 	readonly plannerDigest?: string;
-	readonly onDecisionReason?: (reason: string) => void;
+	readonly onDecisionReason?: (
+		reason: string,
+		diagnostics?: Readonly<Record<string, unknown>>,
+	) => void;
 	readonly now?: () => number;
 }
 
