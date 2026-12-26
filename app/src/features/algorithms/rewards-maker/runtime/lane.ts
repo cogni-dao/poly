@@ -101,6 +101,37 @@ const DEFAULT_NEGATIVE_NET_EVICT_POLLS = 2;
 const DEFAULT_MARKET_COOLDOWN_MS = 10 * 60_000;
 const DEFAULT_MIN_REPOLL_INTERVAL_MS = 5_000;
 const MAX_ELIMINATED_CONDITIONS = 1_000;
+// plan.ts enforces yesBid + noBid <= 1 - tick, so a full two-sided quote costs at most $1/share.
+const MAX_PAIR_COST_USD_PER_SHARE = 1;
+
+function computeEffectiveSlotBudget(args: {
+	readonly policy: RewardsMakerControlPolicy;
+	readonly guard: AssignmentRiskGuard;
+}): {
+	readonly targetSlots: number;
+	readonly effectiveMarketCapUsd: number;
+} {
+	const maxSlots =
+		args.policy.market.kind === "condition"
+			? 1
+			: Math.max(1, Math.floor(args.policy.maxMarkets));
+	const minViableSlotUsd = Math.min(
+		args.policy.config.marketCapUsd,
+		args.policy.config.sizeShares * MAX_PAIR_COST_USD_PER_SHARE,
+	);
+	const capFor = (slots: number) =>
+		Math.min(
+			args.policy.config.marketCapUsd,
+			args.guard.slotCapUsd(args.policy.config.marketCapUsd, slots),
+		);
+	let targetSlots = maxSlots;
+	let effectiveMarketCapUsd = capFor(targetSlots);
+	while (targetSlots > 1 && effectiveMarketCapUsd < minViableSlotUsd) {
+		targetSlots -= 1;
+		effectiveMarketCapUsd = capFor(targetSlots);
+	}
+	return { targetSlots, effectiveMarketCapUsd };
+}
 
 function normalizeEventSlug(slug: string): string {
 	return slug.trim().toLowerCase();
@@ -527,11 +558,10 @@ export function startRewardsMakerLane(
 			await entry.handle.stop();
 		}
 
-		const slotCap = deps.guard.slotCapUsd(
-			policy.config.marketCapUsd,
-			policy.maxMarkets,
-		);
-		const effectiveMarketCapUsd = Math.min(policy.config.marketCapUsd, slotCap);
+		const { targetSlots, effectiveMarketCapUsd } = computeEffectiveSlotBudget({
+			policy,
+			guard: deps.guard,
+		});
 
 		const activeEventSlugs = new Set<string>();
 		if (policy.market.kind === "rewards_ranked_universe") {
@@ -544,11 +574,11 @@ export function startRewardsMakerLane(
 		if (
 			guardVerdict.kind === "admit" &&
 			effectiveMarketCapUsd > 0 &&
-			activeSlots.size < policy.maxMarkets
+			activeSlots.size < targetSlots
 		) {
 			for (const candidate of eligibleList) {
 				if (stopped || !isCurrent()) break;
-				if (activeSlots.size >= policy.maxMarkets) break;
+				if (activeSlots.size >= targetSlots) break;
 				if (activeSlots.has(candidate.conditionId)) continue;
 				if (policy.market.kind === "rewards_ranked_universe") {
 					if (eliminatedConditions.has(candidate.conditionId)) continue;
@@ -658,6 +688,8 @@ export function startRewardsMakerLane(
 				guard_verdict: guardVerdict.kind,
 				guard_halt: deps.guard.haltReason(),
 				slot_cap_usd: effectiveMarketCapUsd,
+				target_slots: targetSlots,
+				configured_max_markets: policy.maxMarkets,
 				candidates_count: snapshot.candidates.length,
 				eligible_count: eligibleList.length,
 				active_slots: activeSlots.size,
