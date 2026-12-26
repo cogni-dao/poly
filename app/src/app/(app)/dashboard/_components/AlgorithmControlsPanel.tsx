@@ -498,35 +498,45 @@ export function AlgorithmControlsPanel({
 	});
 
 	const inventoryData = inventory.data;
-	const earliestFreshUntilMs = useMemo(() => {
-		let min = Number.POSITIVE_INFINITY;
-		for (const { id } of CONTROLLABLE_ALGORITHMS) {
-			const item = inventoryData?.algorithms.find(
-				(entry) => entry.algorithmId === id,
-			);
-			const raw = item?.observation?.freshUntil;
-			if (!raw) continue;
-			const parsed = Date.parse(raw);
-			if (Number.isFinite(parsed) && parsed < min) {
-				min = parsed;
-			}
-		}
-		return Number.isFinite(min) ? min : Number.NaN;
-	}, [inventoryData]);
-
 	useEffect(() => {
 		const now = Date.now();
 		setNowMs(now);
-		if (!Number.isFinite(earliestFreshUntilMs)) return;
+		if (!inventoryData) return;
 		const offsetMs = getAlgorithmsClockOffsetMs(
 			inventoryData,
 			mountClientMs ?? now,
 		);
-		const remaining = earliestFreshUntilMs - (now + offsetMs);
+		const serverNowMs = now + offsetMs;
+		let nextFutureMs = Number.POSITIVE_INFINITY;
+		for (const { id } of CONTROLLABLE_ALGORITHMS) {
+			const item = inventoryData.algorithms.find(
+				(entry) => entry.algorithmId === id,
+			);
+			if (!item) continue;
+			const confirmedStopped =
+				item.stopStatus === "confirmed" &&
+				item.observation?.status === "STOPPED" &&
+				item.observation.availabilityReason === null;
+			if (confirmedStopped) continue;
+			const raw = item.observation?.freshUntil;
+			if (!raw) continue;
+			const parsed = Date.parse(raw);
+			// Skip already-expired timestamps so one stale algorithm never suppresses
+			// the expiry timer for another active algorithm (bug.5157).
+			if (
+				Number.isFinite(parsed) &&
+				parsed > serverNowMs &&
+				parsed < nextFutureMs
+			) {
+				nextFutureMs = parsed;
+			}
+		}
+		if (!Number.isFinite(nextFutureMs)) return;
+		const remaining = nextFutureMs - serverNowMs;
 		if (remaining <= 0) return;
 		const timer = setTimeout(() => setNowMs(Date.now()), remaining + 250);
 		return () => clearTimeout(timer);
-	}, [earliestFreshUntilMs, inventoryData, mountClientMs]);
+	}, [inventoryData, mountClientMs]);
 
 	const mutation = useMutation({
 		mutationFn: applyAlgorithmAction,
@@ -724,24 +734,34 @@ export function AlgorithmControlsPanel({
 									}}
 									onSaveMakerConfig={async (config) => {
 										if (!inventory.data?.billing_account_id) return;
+										const makerItem = inventory.data.algorithms.find(
+											(entry) =>
+												entry.algorithmId === MARKET_MAKER_ALGORITHM_ID,
+										);
+										if (makerItem && makerItem.revision === null) return;
 										setSelectedAlgorithmId(MARKET_MAKER_ALGORITHM_ID);
 										await mutation.mutateAsync({
 											billing_account_id: inventory.data.billing_account_id,
 											algorithm_id: MARKET_MAKER_ALGORITHM_ID,
 											action: "configure",
-											expected_revision: activeEntry.item?.revision ?? 0,
+											expected_revision: makerItem?.revision ?? 0,
 											idempotency_key: crypto.randomUUID(),
 											config,
 										});
 									}}
 									onSaveRewardsConfig={async (config) => {
 										if (!inventory.data?.billing_account_id) return;
+										const rewardsItem = inventory.data.algorithms.find(
+											(entry) =>
+												entry.algorithmId === REWARDS_MAKER_ALGORITHM_ID,
+										);
+										if (rewardsItem && rewardsItem.revision === null) return;
 										setSelectedAlgorithmId(REWARDS_MAKER_ALGORITHM_ID);
 										await mutation.mutateAsync({
 											billing_account_id: inventory.data.billing_account_id,
 											algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
 											action: "configure",
-											expected_revision: activeEntry.item?.revision ?? 0,
+											expected_revision: rewardsItem?.revision ?? 0,
 											idempotency_key: crypto.randomUUID(),
 											config,
 										});
@@ -955,7 +975,12 @@ function AlgorithmControlCard({
 					<MakerPolicyEditor
 						policy={parsedMakerConfig ?? DEFAULT_MAKER_POLICY}
 						riskUnset={!parsedMakerConfig}
-						disabled={!billingAccountId || isOn || mutating}
+						disabled={
+							!billingAccountId ||
+							isOn ||
+							mutating ||
+							(item !== undefined && item.revision === null)
+						}
 						isOn={isOn}
 						onSave={onSaveMakerConfig}
 					/>
@@ -964,7 +989,12 @@ function AlgorithmControlCard({
 						policy={parsedRewardsConfig ?? DEFAULT_REWARDS_POLICY}
 						riskUnset={!parsedRewardsConfig}
 						perOrderCapUsd={perOrderCapUsd}
-						disabled={!billingAccountId || isOn || mutating}
+						disabled={
+							!billingAccountId ||
+							isOn ||
+							mutating ||
+							(item !== undefined && item.revision === null)
+						}
 						isOn={isOn}
 						onSave={onSaveRewardsConfig}
 					/>
@@ -1542,7 +1572,7 @@ function RewardsPolicyEditor({
 		perOrderCapUsd !== null &&
 		perOrderCapUsd > 0 &&
 		Number.isFinite(worstCaseLegUsd) &&
-		worstCaseLegUsd > perOrderCapUsd;
+		worstCaseLegUsd > perOrderCapUsd + 1e-6;
 
 	return (
 		<div className="space-y-3 border-t pt-3">
@@ -1551,7 +1581,7 @@ function RewardsPolicyEditor({
 					<span className="text-muted-foreground text-xs uppercase tracking-wide">
 						Version
 					</span>
-					<Select value="v0" disabled={disabled || saving}>
+					<Select value="v0" disabled>
 						<SelectTrigger
 							aria-label="Algorithm version"
 							className="min-h-10 w-full min-w-0"

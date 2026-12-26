@@ -983,6 +983,107 @@ describe("AlgorithmControlsPanel", () => {
 			screen.queryByText(/exceeds \$15\.00 per-trade cap/i),
 		).not.toBeInTheDocument();
 	});
+
+	it("still flips active Rewards maker to UNCONFIRMED when another algorithm carries an already-expired freshUntil (bug.5157)", async () => {
+		vi.useFakeTimers();
+		try {
+			const serverNowMs = Date.parse("2026-12-16T00:00:00.000Z");
+			vi.setSystemTime(serverNowMs);
+
+			let callCount = 0;
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (input: RequestInfo | URL) => {
+					if (String(input).includes("/api/v1/poly/account/algorithms")) {
+						callCount += 1;
+						if (callCount === 1) {
+							return new Response(
+								JSON.stringify({
+									billing_account_id: "acct-1",
+									environment: "production",
+									evaluatedAt: new Date(serverNowMs).toISOString(),
+									complete: true,
+									algorithms: [
+										{
+											assignmentId: "market-maker:production",
+											algorithmId: MARKET_MAKER_ALGORITHM_ID,
+											desiredEnabled: false,
+											revision: 4,
+											configStatus: "available",
+											effectiveConfig: null,
+											riskStartMs: 1_700_000_000_000,
+											stopStatus: "unavailable",
+											stopObservedAt: new Date(
+												serverNowMs - 120_000,
+											).toISOString(),
+											observation: {
+												observedRevision: 4,
+												leaderEpoch: 1,
+												buildSha: "84ce581505",
+												status: "STOPPED",
+												observedAt: new Date(
+													serverNowMs - 120_000,
+												).toISOString(),
+												freshUntil: new Date(
+													serverNowMs - 90_000,
+												).toISOString(),
+												availabilityReason: "stale",
+											},
+										},
+										{
+											assignmentId: "rewards-maker:production",
+											algorithmId: REWARDS_MAKER_ALGORITHM_ID,
+											desiredEnabled: true,
+											revision: 2,
+											configStatus: "available",
+											effectiveConfig: null,
+											riskStartMs: 1_700_000_000_000,
+											stopStatus: null,
+											stopObservedAt: null,
+											observation: {
+												observedRevision: 2,
+												leaderEpoch: 1,
+												buildSha: "84ce581505",
+												status: "ENABLED",
+												observedAt: new Date(serverNowMs - 5_000).toISOString(),
+												freshUntil: new Date(
+													serverNowMs + MAKER_OBSERVATION_TTL_MS - 5_000,
+												).toISOString(),
+												availabilityReason: null,
+											},
+										},
+									],
+								}),
+								{
+									status: 200,
+									headers: { "Content-Type": "application/json" },
+								},
+							);
+						}
+						return await new Promise<Response>(() => {});
+					}
+					return new Response(JSON.stringify({ connected: false }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					});
+				}),
+			);
+
+			renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(100);
+			});
+			expect(screen.getByText("ENABLED")).toBeInTheDocument();
+
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(26_000);
+			});
+			expect(screen.getByText("UNCONFIRMED")).toBeInTheDocument();
+			expect(screen.getByText("Stale obs (>30s)")).toBeInTheDocument();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
 
 describe("MakerActivityCard", () => {

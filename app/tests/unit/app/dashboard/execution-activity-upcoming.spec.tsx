@@ -562,4 +562,75 @@ describe("ExecutionActivityCard Upcoming Top-K & empty banner", () => {
 			screen.getByText(/1 quoting · 0 prepared · 2 eligible/i),
 		).toBeInTheDocument();
 	});
+
+	it("shows dual-slate switcher when both market-maker and rewards-maker publish slates", () => {
+		state.algorithmsOverride = [
+			{
+				algorithmId: "poly.market-maker.two-sided",
+				desiredEnabled: true,
+				effectiveConfig: null,
+				observation: {
+					slate: {
+						changedAt: "2026-12-26T16:00:00.000Z",
+						selectorVersion: "market-ranker/v1.9",
+						counts: { candidates: 50, eligible: 4, prepared: 1, active: 1 },
+						items: [
+							{
+								conditionId: "cond-mm-1",
+								eventSlug: "nba-bos-nyk",
+								title: "BOS vs NYK Moneyline",
+								sport: "nba",
+								marketType: "moneyline",
+								stage: "quoting",
+								startsAt: "2026-12-26T23:00:00.000Z",
+								rank: 1,
+								score: 4.2,
+								liquidityUsd: 18000,
+								spreadCents: 1,
+							},
+						],
+					},
+				},
+			},
+			{
+				algorithmId: "poly.rewards-maker",
+				desiredEnabled: true,
+				effectiveConfig: null,
+				observation: {
+					slate: {
+						changedAt: "2026-12-26T16:00:00.000Z",
+						selectorVersion: "rewards-ranker/v1",
+						counts: { candidates: 12, eligible: 2, prepared: 0, active: 0 },
+						items: [
+							{
+								conditionId: "cond-rew-1",
+								eventSlug: "wx-nyc-high",
+								title: "NYC High Temp Dec 27",
+								sport: "weather_daily",
+								marketType: "rewards",
+								stage: "eligible",
+								startsAt: "2026-12-27T23:59:00.000Z",
+								rank: 1,
+								score: 1.85,
+								liquidityUsd: 4200,
+								spreadCents: 2,
+							},
+						],
+					},
+				},
+			},
+		];
+
+		render(<ExecutionActivityCard principalId="acct-1" />);
+
+		expect(screen.getByText("market-ranker/v1.9")).toBeInTheDocument();
+		expect(screen.getByText("BOS vs NYK Moneyline")).toBeInTheDocument();
+
+		fireEvent.click(screen.getByRole("button", { name: "Rewards maker" }));
+		expect(screen.getByText("rewards-ranker/v1")).toBeInTheDocument();
+		expect(screen.getByText("NYC High Temp Dec 27")).toBeInTheDocument();
+
+		fireEvent.click(screen.getByRole("button", { name: "Market maker" }));
+		expect(screen.getByText("market-ranker/v1.9")).toBeInTheDocument();
+	});
 });
