@@ -159,9 +159,10 @@ export function VolatilityScannerTable({
 								<TableRow
 									key={market.conditionId}
 									tabIndex={0}
-									aria-selected={isHero}
+									data-selected={isHero}
 									onClick={() => onSelectMarket(market.conditionId)}
 									onKeyDown={(event) => {
+										if (event.target !== event.currentTarget) return;
 										if (event.key === "Enter" || event.key === " ") {
 											event.preventDefault();
 											onSelectMarket(market.conditionId);
