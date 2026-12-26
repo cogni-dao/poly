@@ -22,9 +22,11 @@ import { AlertTriangle, Flame, RefreshCw } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo, useState } from "react";
 import { cn } from "@/shared/util/cn";
+import { usePolymarketLiveFeed } from "../hooks/usePolymarketLiveFeed";
 import { useVolatilitySnapshot } from "../hooks/useVolatilitySnapshot";
 import { RunnerUpStrip } from "./RunnerUpStrip";
 import { VolatilityHeroCard } from "./VolatilityHeroCard";
+import { VolatilityMethodologyFooter } from "./VolatilityMethodologyFooter";
 import { VolatilityScannerTable } from "./VolatilityScannerTable";
 
 type ClassFilter = "all" | PolyVolatilityMarketClass;
@@ -78,6 +80,12 @@ export function VolatilityRadarView({
 			.slice(0, 4);
 	}, [filteredMarkets, activeHero]);
 
+	const trackedMarkets = useMemo(
+		() => (activeHero ? [activeHero, ...runnerUps] : []),
+		[activeHero, runnerUps],
+	);
+	const liveFeed = usePolymarketLiveFeed(trackedMarkets);
+
 	const handleSelectMarket = (conditionId: string) => {
 		setPinnedConditionId((prev) => (prev === conditionId ? null : conditionId));
 	};
@@ -88,6 +96,20 @@ export function VolatilityRadarView({
 			: snapshot.status === "warming"
 				? "text-sky-400"
 				: "text-amber-400";
+	const wsTone =
+		liveFeed.wsStatus === "live"
+			? "text-emerald-400"
+			: liveFeed.wsStatus === "connecting" ||
+				  liveFeed.wsStatus === "reconnecting"
+				? "text-sky-400"
+				: "text-slate-400";
+	const wsLabel =
+		liveFeed.wsStatus === "live"
+			? "WS LIVE"
+			: liveFeed.wsStatus === "connecting" ||
+				  liveFeed.wsStatus === "reconnecting"
+				? "WS SYNC"
+				: "WS IDLE";
 
 	return (
 		<div className="mx-auto flex w-full max-w-7xl flex-col gap-5 px-3 py-5 sm:px-6 sm:py-6">
@@ -105,11 +127,21 @@ export function VolatilityRadarView({
 					</div>
 					<p className="mt-1 text-muted-foreground text-xs sm:text-sm">
 						Live Polymarket contracts nearing resolution while still contested,
-						ranked by impending binary gamma and 10m bipower oscillation.
+						ranked by Eff. σ (binary Pin γ and 10m BPV σ oscillation).
 					</p>
 				</div>
 
 				<div className="flex flex-wrap items-center gap-2">
+					<span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 font-mono text-muted-foreground text-xs tabular-nums">
+						<span
+							className={cn(
+								"size-2 rounded-full bg-current",
+								wsTone,
+								liveFeed.wsStatus === "live" ? "animate-pulse" : "",
+							)}
+						/>
+						{wsLabel}
+					</span>
 					<span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 font-mono text-muted-foreground text-xs tabular-nums">
 						<span
 							className={cn("size-2 rounded-full bg-current", statusTone)}
@@ -202,6 +234,12 @@ export function VolatilityRadarView({
 								: null
 						}
 						nowMs={nowMs}
+						wsStatus={liveFeed.wsStatus}
+						liveQuote={liveFeed.quotesByConditionId[activeHero.conditionId]}
+						liveTicks={liveFeed.liveTicksByConditionId[activeHero.conditionId]}
+						tradePrints={
+							liveFeed.tradePrintsByConditionId[activeHero.conditionId]
+						}
 						onClearPin={() => setPinnedConditionId(null)}
 					/>
 					<RunnerUpStrip
@@ -217,11 +255,12 @@ export function VolatilityRadarView({
 								: null
 						}
 						nowMs={nowMs}
+						quotesByConditionId={liveFeed.quotesByConditionId}
 						onSelectMarket={handleSelectMarket}
 					/>
 				</div>
 			) : (
-				<div className="rounded-2xl border border-white/10 bg-[#0d121a] px-6 py-12 text-center text-slate-300">
+				<div className="rounded-2xl border border-white/[0.07] bg-[#0b0e14] px-6 py-12 text-center text-slate-300">
 					<p className="font-medium text-base">
 						{snapshot.status === "warming"
 							? "Scanning live Polymarket markets…"
@@ -241,9 +280,16 @@ export function VolatilityRadarView({
 					markets={filteredMarkets}
 					heroConditionId={activeHero?.conditionId ?? null}
 					nowMs={nowMs}
+					quotesByConditionId={liveFeed.quotesByConditionId}
 					onSelectMarket={handleSelectMarket}
 				/>
 			) : null}
+
+			{/* Quant definitions, active filters & Knowledge Hub links */}
+			<VolatilityMethodologyFooter
+				selectorVersion={snapshot.selectorVersion}
+				admissionThresholds={snapshot.admissionThresholds}
+			/>
 		</div>
 	);
 }

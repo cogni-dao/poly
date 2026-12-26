@@ -20,6 +20,8 @@
 import {
 	rankVolatilityMarkets,
 	VOLATILITY_RANKER_CONFIG,
+	VOLATILITY_RANKER_V2_CONFIG,
+	VOLATILITY_RANKER_V2_VERSION,
 	VOLATILITY_RANKER_VERSION,
 	type VolatilityRankerConfig,
 	type VolatilityRankRequest,
@@ -30,10 +32,14 @@ export const VOLATILITY_RANKER_VERSIONS: Readonly<
 	Record<string, VolatilityRankerConfig>
 > = Object.freeze({
 	[VOLATILITY_RANKER_VERSION]: VOLATILITY_RANKER_CONFIG,
+	[VOLATILITY_RANKER_V2_VERSION]: VOLATILITY_RANKER_V2_CONFIG,
 });
 
-/** Pinned default when `?version=` is absent. Never auto-bumps to "latest". */
+/** Pinned default when selector receives `undefined`. Never auto-bumps to "latest" (`ABSENT_IS_OLD`). */
 export const VOLATILITY_RANKER_ABSENT_VERSION = VOLATILITY_RANKER_VERSION;
+
+/** Explicit latest version wired as `/volatility` HTTP default in `bootstrap/volatility.ts`. */
+export const VOLATILITY_RANKER_LATEST_VERSION = VOLATILITY_RANKER_V2_VERSION;
 
 export interface VolatilityRankerVersion {
 	readonly id: string;

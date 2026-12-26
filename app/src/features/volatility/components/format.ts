@@ -85,6 +85,41 @@ export function formatMarketType(marketType: string): string {
 	}
 }
 
+export function formatShortMarketType(marketType: string): string {
+	switch (marketType) {
+		case "moneyline":
+			return "ML";
+		case "spreads":
+			return "Spread";
+		case "totals":
+			return "Total";
+		case "updown_5m":
+			return "5m";
+		case "updown_15m":
+			return "15m";
+		case "updown_1h":
+			return "1h";
+		case "updown_4h":
+			return "4h";
+		case "crypto_strike":
+			return "Strike";
+		default:
+			return marketType.replace(/_/g, " ");
+	}
+}
+
+export function formatLiveClock(
+	period: string | null,
+	clock?: string | null,
+): string | null {
+	const p = period?.trim() ?? "";
+	const c = clock?.trim() ?? "";
+	if (p && c) return `${p} · ${c}`;
+	if (p) return p;
+	if (c) return c;
+	return null;
+}
+
 export function formatClassBadge(market: PolyVolatilityMarket): string {
 	return market.sportOrAsset.toUpperCase();
 }

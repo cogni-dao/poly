@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/volatility/components/VolatilityMethodologyFooter`
+ * Purpose: Bottom-of-page methodology, live admission-filter citations, and
+ *   Knowledge Hub atom links defining the standard textbook quantities
+ *   (`Eff. σ`, `Pin γ`, `BPV σ`, `Jump %`, `Est. τ`, `Regime`).
+ * Scope: Presentational only. Renders inline definitions so logged-out visitors
+ *   understand every metric even when `/knowledge/*` requires hub sign-in.
+ * Side-effects: none
+ * Links: https://poly.cognidao.org/knowledge/maximum-volatility-roadmap,
+ *   https://poly.cognidao.org/knowledge/maximum-volatility-radar
+ * @public
+ */
+
+"use client";
+
+import type { PolyVolatilityAdmissionThresholds } from "@cogni/poly-node-contracts";
+import { ArrowUpRight, BookOpen } from "lucide-react";
+import type { ReactElement } from "react";
+import { formatCompactUsd } from "./format";
+
+export interface VolatilityMethodologyFooterProps {
+	readonly selectorVersion: string;
+	readonly admissionThresholds?: PolyVolatilityAdmissionThresholds | undefined;
+}
+
+const QUANT_DEFINITIONS: readonly {
+	readonly term: string;
+	readonly unit: string;
+	readonly summary: string;
+}[] = [
+	{
+		term: "Eff. σ",
+		unit: "¢/√min",
+		summary:
+			"Liquidity- and bipower-oscillation-weighted effective short-horizon volatility score used as the default ranker.",
+	},
+	{
+		term: "Pin γ",
+		unit: "¢/√min",
+		summary:
+			"Forward-looking binary martingale pin pressure 100·√(p(1−p)/τ_eff), peaking at 50% odds near expiry.",
+	},
+	{
+		term: "BPV σ",
+		unit: "¢/√min",
+		summary:
+			"10-minute Barndorff-Nielsen–Shephard bipower variation √(BV/W), measuring sustained two-way oscillation rather than single jumps.",
+	},
+	{
+		term: "Jump %",
+		unit: "0–100%",
+		summary:
+			"Fraction of realized variance driven by discrete shocks: (RV − BV) / RV. Separates score jumps from continuous chop.",
+	},
+	{
+		term: "Est. τ",
+		unit: "minutes",
+		summary:
+			"Estimated wall-clock time to resolution from live Gamma remaining-period clocks (sports) or exact endDate (short crypto).",
+	},
+	{
+		term: "Regime",
+		unit: "state",
+		summary:
+			"Classified as chop (sustained oscillation), jump (shock-dominated), balanced, or quiet (below oscillation floor / warming).",
+	},
+];
+
+const HUB_ATOMS: readonly {
+	readonly slug: string;
+	readonly title: string;
+	readonly description: string;
+}[] = [
+	{
+		slug: "maximum-volatility-roadmap",
+		title: "Maximum Volatility Roadmap",
+		description: "P1–P6 delivery phases, exit criteria, and kill gates.",
+	},
+	{
+		slug: "maximum-volatility-radar",
+		title: "Maximum Volatility Radar",
+		description: "Architecture, selector contract, and live-data boundaries.",
+	},
+	{
+		slug: "prediction-market-mm-principles",
+		title: "Prediction-Market MM Principles",
+		description: "Why binary pin risk and continuous chop drive maker edge.",
+	},
+	{
+		slug: "quant-mm-research-canon",
+		title: "Quant MM Research Canon",
+		description: "Textbook bipower variation, jump-diffusion, and binary gamma.",
+	},
+	{
+		slug: "market-selector-contract",
+		title: "Market Selector Contract",
+		description: "Frozen append-only versioning and ABSENT_IS_OLD invariants.",
+	},
+	{
+		slug: "poly-copy-data-sources",
+		title: "Poly Market Data Sources",
+		description: "Gamma, Data-API v2 history, and CLOB WebSocket ground truth.",
+	},
+];
+
+export function VolatilityMethodologyFooter({
+	selectorVersion,
+	admissionThresholds,
+}: VolatilityMethodologyFooterProps): ReactElement {
+	return (
+		<footer
+			aria-label="Quant metric definitions and Knowledge Hub references"
+			className="mt-2 rounded-2xl border border-white/8 bg-[#0b0e14] px-4 py-5 text-slate-300 sm:px-6"
+		>
+			<div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-white/8 border-b pb-3">
+				<div className="flex items-center gap-2 font-semibold text-sm text-white">
+					<BookOpen className="size-4 text-sky-400" aria-hidden="true" />
+					<span>Quant Definitions, Admission Filters &amp; Hub References</span>
+				</div>
+				<span className="font-mono text-[11px] text-slate-400">
+					{selectorVersion}
+				</span>
+			</div>
+
+			<dl className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
+				{QUANT_DEFINITIONS.map((item) => (
+					<div key={item.term} className="space-y-0.5">
+						<dt className="flex items-baseline gap-2 font-mono text-xs">
+							<span className="font-semibold text-sky-300">{item.term}</span>
+							<span className="text-[10px] text-slate-500">{item.unit}</span>
+						</dt>
+						<dd className="text-slate-400 text-xs leading-relaxed">
+							{item.summary}
+						</dd>
+					</div>
+				))}
+			</dl>
+
+			{admissionThresholds ? (
+				<div className="mt-4 flex flex-wrap gap-x-4 gap-y-1.5 rounded-xl bg-white/[0.03] px-3.5 py-2.5 font-mono text-[11px] text-slate-400 tabular-nums">
+					<span className="text-slate-300">Active filters:</span>
+					<span>
+						Sports ≥{" "}
+						{formatCompactUsd(
+							admissionThresholds.minLiquidityByClass.sports_esports,
+						)}{" "}
+						liq /{" "}
+						{formatCompactUsd(
+							admissionThresholds.minVolumeByClass.sports_esports,
+						)}{" "}
+						vol
+					</span>
+					<span>
+						Crypto ≥{" "}
+						{formatCompactUsd(
+							admissionThresholds.minLiquidityByClass.crypto_short,
+						)}{" "}
+						liq /{" "}
+						{formatCompactUsd(
+							admissionThresholds.minVolumeByClass.crypto_short,
+						)}{" "}
+						vol
+					</span>
+					<span>Spread ≤ {admissionThresholds.maxSpreadCents}¢</span>
+					<span>
+						Mid {Math.round(admissionThresholds.minMid * 100)}–
+						{Math.round(admissionThresholds.maxMid * 100)}%
+					</span>
+					<span>Climax hold {admissionThresholds.climaxHoldSec}s</span>
+					<span>
+						Dedupe:{" "}
+						{admissionThresholds.dedupeMode === "event_and_type"
+							? "event + market type"
+							: "1 per event"}
+					</span>
+				</div>
+			) : null}
+
+			<div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+				{HUB_ATOMS.map((atom) => (
+					<a
+						key={atom.slug}
+						href={`/knowledge/${atom.slug}`}
+						className="group flex items-start justify-between gap-2 rounded-xl bg-white/[0.025] px-3 py-2.5 transition-colors hover:bg-white/[0.06]"
+					>
+						<div className="min-w-0">
+							<div className="truncate font-medium text-slate-200 text-xs group-hover:text-sky-300">
+								{atom.title}
+							</div>
+							<div className="mt-0.5 line-clamp-2 text-[11px] text-slate-500">
+								{atom.description}
+							</div>
+						</div>
+						<ArrowUpRight
+							className="mt-0.5 size-3.5 shrink-0 text-slate-500 group-hover:text-sky-300"
+							aria-hidden="true"
+						/>
+					</a>
+				))}
+			</div>
+		</footer>
+	);
+}

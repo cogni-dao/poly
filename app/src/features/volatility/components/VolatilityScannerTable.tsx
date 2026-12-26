@@ -3,9 +3,9 @@
 
 /**
  * Module: `@features/volatility/components/VolatilityScannerTable`
- * Purpose: Sortable full scanner table for Maximum Volatility Radar markets.
+ * Purpose: Sortable full scanner table for impending volatility radar markets.
  * Scope: Presentational. `MOBILE_FIRST` compliant: below `sm` keeps identity
- *   (+ compact probability/class) and one decision metric (`MaxVol`), hiding
+ *   (+ compact probability/class) and one decision metric (`Eff. σ`), hiding
  *   secondary columns with CSS defaults (`CLS <= 0.1`).
  * Side-effects: none
  * @public
@@ -26,10 +26,14 @@ import {
 	TableRow,
 } from "@/components";
 import { cn } from "@/shared/util/cn";
+import type { LiveMarketQuote } from "../hooks/usePolymarketLiveFeed";
+import { AnimatedNumber } from "./AnimatedNumber";
 import {
 	formatClassBadge,
 	formatCompactUsd,
+	formatLiveClock,
 	formatPct,
+	formatShortMarketType,
 	formatTau,
 	regimeBadgeStyle,
 } from "./format";
@@ -46,13 +50,14 @@ export interface VolatilityScannerTableProps {
 	readonly markets: readonly PolyVolatilityMarket[];
 	readonly heroConditionId: string | null;
 	readonly nowMs: number;
+	readonly quotesByConditionId?: Readonly<Record<string, LiveMarketQuote>>;
 	readonly onSelectMarket: (conditionId: string) => void;
 }
 
 const SORT_OPTIONS: readonly { key: VolatilitySortKey; label: string }[] = [
-	{ key: "score", label: "MaxVol" },
-	{ key: "impendingGamma", label: "Gamma" },
-	{ key: "oscillationBv", label: "10m Osc" },
+	{ key: "score", label: "Eff. σ" },
+	{ key: "impendingGamma", label: "Pin γ" },
+	{ key: "oscillationBv", label: "BPV σ" },
 	{ key: "jumpShare", label: "Jump %" },
 	{ key: "tau", label: "Est. τ" },
 	{ key: "volume", label: "Volume" },
@@ -62,6 +67,7 @@ export function VolatilityScannerTable({
 	markets,
 	heroConditionId,
 	nowMs,
+	quotesByConditionId,
 	onSelectMarket,
 }: VolatilityScannerTableProps): ReactElement {
 	const [sortKey, setSortKey] = useState<VolatilitySortKey>("score");
@@ -95,8 +101,8 @@ export function VolatilityScannerTable({
 	}, [markets, sortKey]);
 
 	return (
-		<div className="overflow-hidden rounded-2xl border border-white/10 bg-[#0d121a] text-slate-100">
-			<div className="flex flex-wrap items-center justify-between gap-2 border-white/10 border-b px-4 py-3">
+		<div className="overflow-hidden rounded-2xl border border-white/[0.07] bg-[#0b0e14] text-slate-100">
+			<div className="flex flex-wrap items-center justify-between gap-2 border-white/[0.06] border-b px-4 py-3">
 				<div className="flex items-center gap-2 font-semibold text-sm text-white">
 					<ArrowDownWideNarrow
 						className="size-4 text-sky-400"
@@ -136,10 +142,10 @@ export function VolatilityScannerTable({
 								Est. τ
 							</TableHead>
 							<TableHead className="hidden w-20 text-right text-slate-400 text-xs md:table-cell">
-								Gamma
+								Pin γ
 							</TableHead>
 							<TableHead className="hidden w-20 text-right text-slate-400 text-xs lg:table-cell">
-								Osc BV
+								BPV σ
 							</TableHead>
 							<TableHead className="hidden w-20 text-right text-slate-400 text-xs lg:table-cell">
 								Jump %
@@ -148,13 +154,16 @@ export function VolatilityScannerTable({
 								Volume
 							</TableHead>
 							<TableHead className="w-20 text-right text-slate-400 text-xs">
-								MaxVol
+								Eff. σ
 							</TableHead>
 						</TableRow>
 					</TableHeader>
 					<TableBody>
 						{sorted.map((market) => {
 							const isHero = market.conditionId === heroConditionId;
+							const liveMid =
+								quotesByConditionId?.[market.conditionId]?.mid ?? market.mid;
+							const clockLabel = formatLiveClock(market.period, market.clock);
 							return (
 								<TableRow
 									key={market.conditionId}
@@ -182,8 +191,11 @@ export function VolatilityScannerTable({
 											</span>
 											<div className="min-w-0 flex-1">
 												<div className="flex flex-wrap items-center gap-1.5">
-													<span className="rounded bg-white/8 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 uppercase">
+													<span className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 uppercase">
 														{formatClassBadge(market)}
+													</span>
+													<span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+														{formatShortMarketType(market.marketType)}
 													</span>
 													<span
 														className={cn(
@@ -193,15 +205,19 @@ export function VolatilityScannerTable({
 													>
 														{market.metrics.regime}
 													</span>
-													{market.score ? (
+													{market.score || clockLabel ? (
 														<span className="font-mono text-[11px] text-slate-300 tabular-nums">
-															{market.score}
+															{[market.score, clockLabel]
+																.filter(Boolean)
+																.join(" · ")}
 														</span>
 													) : null}
 													{/* Folded onto identity cell on narrow mobile (<sm) */}
-													<span className="font-mono font-semibold text-[#6ca0ff] text-[11px] tabular-nums sm:hidden">
-														{formatPct(market.mid)}
-													</span>
+													<AnimatedNumber
+														value={liveMid}
+														format={formatPct}
+														className="font-mono font-semibold text-[#6ca0ff] text-[11px] sm:hidden"
+													/>
 												</div>
 												<div className="mt-1 flex min-w-0 items-start gap-1.5 sm:items-center">
 													<span className="min-w-0 whitespace-normal break-words font-medium text-slate-100 text-sm sm:truncate sm:whitespace-nowrap">
@@ -225,7 +241,7 @@ export function VolatilityScannerTable({
 										</div>
 									</TableCell>
 									<TableCell className="hidden text-right font-mono font-semibold text-[#6ca0ff] text-xs tabular-nums sm:table-cell">
-										{formatPct(market.mid)}
+										<AnimatedNumber value={liveMid} format={formatPct} />
 									</TableCell>
 									<TableCell className="hidden text-right font-mono text-slate-300 text-xs tabular-nums md:table-cell">
 										{formatTau(

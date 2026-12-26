@@ -19,7 +19,7 @@ import {
 	rankVolatilityAtVersion,
 	resolveVolatilityHero,
 	resolveVolatilityRankerVersion,
-	VOLATILITY_RANKER_ABSENT_VERSION,
+	VOLATILITY_RANKER_LATEST_VERSION,
 	type VolatilityRankerConfig,
 	type VolatilityRankerVersion,
 } from "@/features/algorithms/selectors";
@@ -58,6 +58,7 @@ function makeDeps(
 						startedAt: new Date(clockMs - 125 * 60_000).toISOString(),
 						sport: "nba",
 					},
+					elapsed: "01:37",
 					volumeUsd: 120_000,
 					sportTag: "nba",
 					lifecyclePhase: "live" as const,
@@ -90,7 +91,7 @@ function makeDeps(
 			truncated: false,
 		})),
 		resolveVersion: (v) => resolveVolatilityRankerVersion(v),
-		defaultVersionId: VOLATILITY_RANKER_ABSENT_VERSION,
+		defaultVersionId: VOLATILITY_RANKER_LATEST_VERSION,
 		rankMarkets: (v, req) =>
 			rankVolatilityAtVersion(v as VolatilityRankerVersion, {
 				markets: req.markets as unknown as Parameters<
@@ -147,11 +148,25 @@ describe("volatility-scanner-service", () => {
 		expect(first.ok).toBe(true);
 		if (!first.ok) return;
 		expect(first.snapshot.status).toBe("ok");
+		expect(first.snapshot.selectorVersion).toBe("volatility-ranker/v2");
 		expect(first.snapshot.markets).toHaveLength(2);
 		expect(first.snapshot.heroConditionId).toBeTruthy();
-		expect(first.snapshot.markets[0]?.polymarketUrl).toContain(
-			"https://polymarket.com/event/",
+		expect(first.snapshot.admissionThresholds).toEqual({
+			minLiquidityByClass: { sports_esports: 3_000, crypto_short: 1_000 },
+			minVolumeByClass: { sports_esports: 5_000, crypto_short: 500 },
+			maxSpreadCents: 12,
+			minMid: 0.1,
+			maxMid: 0.9,
+			climaxHoldSec: 90,
+			dedupeMode: "event_and_type",
+		});
+		const sports = first.snapshot.markets.find(
+			(m) => m.conditionId === "0xsports1",
 		);
+		expect(sports?.polymarketUrl).toBe(
+			"https://polymarket.com/event/nba-okc-min-2026-12-25/nba-okc-min",
+		);
+		expect(sports?.clock).toBe("01:37");
 		expect(logger.info).toHaveBeenCalledTimes(1);
 
 		// Within 30s TTL: cache hit, no extra upstream reads.
@@ -160,6 +175,110 @@ describe("volatility-scanner-service", () => {
 		expect(second.ok).toBe(true);
 		expect(deps.readSportsUniverse).toHaveBeenCalledTimes(1);
 		expect(deps.readCryptoUniverse).toHaveBeenCalledTimes(1);
+	});
+
+	it("falls back to event URL when marketSlug is null and isolates per-version state over shared upstream cache", async () => {
+		const { deps, advance } = makeDeps({
+			readSportsUniverse: vi.fn(async () => ({
+				markets: [
+					{
+						conditionId: "0xml",
+						marketTitle: "Thunder ML",
+						marketSlug: null,
+						sportsMarketType: "moneyline",
+						acceptingOrders: true,
+						closed: false,
+						endDate: new Date(BASE_NOW + 3_600_000).toISOString(),
+						eventSlug: "nba-okc-min-2026-12-25",
+						tokens: [
+							{ tokenId: "t1", outcome: "Thunder" },
+							{ tokenId: "t2", outcome: "Timberwolves" },
+						],
+						state: {
+							period: "Q4",
+							ended: false,
+							score: "101-99",
+							startedAt: new Date(BASE_NOW - 125 * 60_000).toISOString(),
+							sport: "nba",
+						},
+						elapsed: "02:00",
+						volumeUsd: 120_000,
+						sportTag: "nba",
+						lifecyclePhase: "live" as const,
+						bestBid: 0.49,
+						bestAsk: 0.51,
+						liquidityUsd: 80_000,
+					},
+					{
+						conditionId: "0xspread",
+						marketTitle: "Spread -3.5",
+						marketSlug: "nba-okc-min-2026-12-25-spread-home-3pt5",
+						sportsMarketType: "spreads",
+						acceptingOrders: true,
+						closed: false,
+						endDate: new Date(BASE_NOW + 3_600_000).toISOString(),
+						eventSlug: "nba-okc-min-2026-12-25",
+						tokens: [
+							{ tokenId: "s1", outcome: "Thunder" },
+							{ tokenId: "s2", outcome: "Timberwolves" },
+						],
+						state: {
+							period: "Q4",
+							ended: false,
+							score: "101-99",
+							startedAt: new Date(BASE_NOW - 125 * 60_000).toISOString(),
+							sport: "nba",
+						},
+						elapsed: "02:00",
+						volumeUsd: 60_000,
+						sportTag: "nba",
+						lifecyclePhase: "live" as const,
+						bestBid: 0.47,
+						bestAsk: 0.51,
+						liquidityUsd: 40_000,
+					},
+				],
+				truncatedByType: {},
+			})),
+			readCryptoUniverse: vi.fn(async () => ({ markets: [], truncated: false })),
+		});
+		const svc = createVolatilityScannerService(deps);
+
+		const v2 = await svc.getSnapshot();
+		expect(v2.ok).toBe(true);
+		if (!v2.ok) return;
+		expect(v2.snapshot.selectorVersion).toBe("volatility-ranker/v2");
+		expect(v2.snapshot.markets).toHaveLength(2);
+		expect(v2.snapshot.admissionThresholds?.dedupeMode).toBe("event_and_type");
+		expect(
+			v2.snapshot.markets.find((m) => m.conditionId === "0xml")?.polymarketUrl,
+		).toBe("https://polymarket.com/event/nba-okc-min-2026-12-25");
+		expect(
+			v2.snapshot.markets.find((m) => m.conditionId === "0xspread")
+				?.polymarketUrl,
+		).toBe(
+			"https://polymarket.com/event/nba-okc-min-2026-12-25/nba-okc-min-2026-12-25-spread-home-3pt5",
+		);
+
+		// Calling v1 inside TTL reuses upstream cache (zero extra upstream reads) yet computes isolated v1 snapshot.
+		advance(5_000);
+		const v1 = await svc.getSnapshot("volatility-ranker/v1");
+		expect(v1.ok).toBe(true);
+		if (!v1.ok) return;
+		expect(deps.readSportsUniverse).toHaveBeenCalledTimes(1);
+		expect(deps.readCryptoUniverse).toHaveBeenCalledTimes(1);
+		expect(v1.snapshot.selectorVersion).toBe("volatility-ranker/v1");
+		expect(v1.snapshot.markets).toHaveLength(1);
+		expect(v1.snapshot.admissionThresholds?.dedupeMode).toBe("event");
+		// After advance(5_000): v1 wall-clock remaining = 25 - 5/60 = 24.9 min.
+		expect(v1.snapshot.markets[0]?.metrics.estimatedMinutesRemaining).toBeCloseTo(
+			24.9,
+			1,
+		);
+		expect(v2.snapshot.markets[0]?.metrics.estimatedMinutesRemaining).toBeCloseTo(
+			4.2,
+			1,
+		);
 	});
 
 	it("fails closed on unknown/prototype version and returns 503-class error when both classes fail", async () => {

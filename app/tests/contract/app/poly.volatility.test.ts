@@ -65,7 +65,7 @@ import { GET } from "@/app/api/v1/public/poly/volatility/route";
 
 const SAMPLE_OK = {
 	version: "poly.volatility.v1" as const,
-	selectorVersion: "volatility-ranker/v1",
+	selectorVersion: "volatility-ranker/v2",
 	asOfMs: 1_800_000_000_000,
 	status: "ok" as const,
 	staleAfterMs: 60_000,
@@ -76,12 +76,13 @@ const SAMPLE_OK = {
 			conditionId: "0xabc",
 			rank: 1,
 			eventSlug: "nba-okc-min",
-			marketSlug: "nba-okc-min",
+			marketSlug: "nba-okc-min-spread-home-3pt5",
 			question: "Thunder vs. Timberwolves",
-			polymarketUrl: "https://polymarket.com/event/nba-okc-min",
+			polymarketUrl:
+				"https://polymarket.com/event/nba-okc-min/nba-okc-min-spread-home-3pt5",
 			marketClass: "sports_esports" as const,
 			sportOrAsset: "nba",
-			marketType: "moneyline",
+			marketType: "spreads",
 			outcomes: ["Thunder", "Timberwolves"] as [string, string],
 			tokenIds: ["t1", "t2"] as [string, string],
 			mid: 0.51,
@@ -92,6 +93,7 @@ const SAMPLE_OK = {
 			phase: "live" as const,
 			climaxRemainingSec: null,
 			period: "Q4",
+			clock: "01:37",
 			score: "100-98",
 			endDateIso: null,
 			startedAtIso: "2026-12-26T00:00:00.000Z",
@@ -113,6 +115,15 @@ const SAMPLE_OK = {
 		},
 	],
 	universeCounts: { sportsEsports: 10, cryptoShort: 5, eligible: 1 },
+	admissionThresholds: {
+		minLiquidityByClass: { sports_esports: 3_000, crypto_short: 1_000 },
+		minVolumeByClass: { sports_esports: 5_000, crypto_short: 500 },
+		maxSpreadCents: 12,
+		minMid: 0.1,
+		maxMid: 0.9,
+		climaxHoldSec: 90,
+		dedupeMode: "event_and_type" as const,
+	},
 	warnings: [],
 };
 
@@ -134,6 +145,19 @@ describe("/api/v1/public/poly/volatility contract tests", () => {
 		expect(res.headers.get("server-timing")).toContain("volatility;dur=");
 		const body = PolyVolatilitySnapshotResponseSchema.parse(await res.json());
 		expect(body.markets[0]?.conditionId).toBe("0xabc");
+		expect(body.markets[0]?.clock).toBe("01:37");
+		expect(body.admissionThresholds?.dedupeMode).toBe("event_and_type");
+
+		// Additive v2 fields remain optional for backward-compatible v1 consumers.
+		const legacyShape = {
+			...SAMPLE_OK,
+			selectorVersion: "volatility-ranker/v1",
+			admissionThresholds: undefined,
+			markets: SAMPLE_OK.markets.map(({ clock: _clock, ...rest }) => rest),
+		};
+		expect(
+			PolyVolatilitySnapshotResponseSchema.parse(legacyShape).markets[0]?.clock,
+		).toBeUndefined();
 	});
 
 	it("sets Cache-Control: no-store for degraded and warming snapshots", async () => {
