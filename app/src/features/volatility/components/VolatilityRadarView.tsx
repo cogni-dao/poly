@@ -22,15 +22,17 @@ import type {
 	PredictionVenueId,
 	PredictionVenueQuoteEnvelope,
 } from "@cogni/poly-node-contracts";
-import { AlertTriangle, Flame, RefreshCw } from "lucide-react";
+import { AlertTriangle, Flame } from "lucide-react";
 import type { ReactElement } from "react";
 import { useCallback, useMemo, useState } from "react";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components";
 import type { SiteJurisdiction } from "@/shared/geo/venue-links";
 import { cn } from "@/shared/util/cn";
 import { useKalshiLiveFeed } from "../hooks/useKalshiLiveFeed";
 import { usePolymarketLiveFeed } from "../hooks/usePolymarketLiveFeed";
 import { useVolatilitySnapshot } from "../hooks/useVolatilitySnapshot";
 import { RunnerUpStrip } from "./RunnerUpStrip";
+import { TickAgeCounter } from "./TickAgeCounter";
 import { VolatilityHeroCard } from "./VolatilityHeroCard";
 import { VolatilityMethodologyFooter } from "./VolatilityMethodologyFooter";
 import { VolatilityScannerTable } from "./VolatilityScannerTable";
@@ -51,7 +53,7 @@ function resolveKalshiEnvelope(
 
 export function VolatilityRadarView({
 	initialSnapshot,
-	siteJurisdiction = "global",
+	siteJurisdiction: _siteJurisdiction = "global",
 	effectiveJurisdiction = "global",
 	initialVenue = "polymarket",
 }: {
@@ -60,15 +62,8 @@ export function VolatilityRadarView({
 	readonly effectiveJurisdiction?: SiteJurisdiction;
 	readonly initialVenue?: PredictionVenueId | undefined;
 }): ReactElement {
-	const {
-		snapshot,
-		nowMs,
-		ageSec,
-		isFetching,
-		isError,
-		errorMessage,
-		refetch,
-	} = useVolatilitySnapshot(initialSnapshot);
+	const { snapshot, nowMs, ageSec, isError, errorMessage } =
+		useVolatilitySnapshot(initialSnapshot);
 
 	const [classFilter, setClassFilter] = useState<ClassFilter>("all");
 	const [pinnedConditionId, setPinnedConditionId] = useState<string | null>(
@@ -128,27 +123,51 @@ export function VolatilityRadarView({
 	const handleSelectMarket = useCallback((conditionId: string) => {
 		setPinnedConditionId((prev) => (prev === conditionId ? null : conditionId));
 	}, []);
+	const handleClearPin = useCallback(() => setPinnedConditionId(null), []);
 
-	const statusTone =
-		snapshot.status === "ok"
-			? "text-emerald-400"
-			: snapshot.status === "warming"
-				? "text-sky-400"
-				: "text-amber-400";
-	const wsTone =
-		liveFeed.wsStatus === "live"
-			? "text-emerald-400"
-			: liveFeed.wsStatus === "connecting" ||
-					liveFeed.wsStatus === "reconnecting"
-				? "text-sky-400"
-				: "text-slate-400";
-	const wsLabel =
-		liveFeed.wsStatus === "live"
-			? "WS LIVE"
-			: liveFeed.wsStatus === "connecting" ||
-					liveFeed.wsStatus === "reconnecting"
-				? "WS SYNC"
-				: "WS IDLE";
+	const newestLiveTickMs = useMemo(() => {
+		let maxMs: number | null = kalshiFeed.lastTickMs;
+		for (const quote of Object.values(liveFeed.quotesByConditionId)) {
+			if (
+				Number.isFinite(quote.updatedAtMs) &&
+				(maxMs === null || quote.updatedAtMs > maxMs)
+			) {
+				maxMs = quote.updatedAtMs;
+			}
+		}
+		return maxMs;
+	}, [kalshiFeed.lastTickMs, liveFeed.quotesByConditionId]);
+
+	const anyLive =
+		liveFeed.wsStatus === "live" || kalshiFeed.sseStatus === "live";
+	const anySyncing =
+		liveFeed.wsStatus === "connecting" ||
+		liveFeed.wsStatus === "reconnecting" ||
+		kalshiFeed.sseStatus === "connecting" ||
+		kalshiFeed.sseStatus === "reconnecting";
+	const pillLabel =
+		snapshot.status === "degraded" || isError
+			? "DEGRADED"
+			: anyLive
+				? "LIVE"
+				: anySyncing || snapshot.status === "warming"
+					? "SYNC"
+					: "OK";
+	const pillDotTone =
+		pillLabel === "DEGRADED"
+			? "text-amber-400"
+			: pillLabel === "LIVE"
+				? "text-emerald-400"
+				: pillLabel === "SYNC"
+					? "text-sky-400"
+					: "text-slate-400";
+
+	const formatFeedState = (state: string) =>
+		state === "live"
+			? "Live"
+			: state === "connecting" || state === "reconnecting"
+				? "Connecting"
+				: "Offline";
 
 	return (
 		<div
@@ -163,46 +182,62 @@ export function VolatilityRadarView({
 						<h1 className="font-bold text-xl tracking-tight sm:text-2xl">
 							Maximum Volatility
 						</h1>
-						<span className="rounded-full border border-border bg-secondary px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
-							{snapshot.selectorVersion}
-						</span>
 					</div>
 					<p className="mt-1 text-muted-foreground text-xs sm:text-sm">
-						Live Polymarket contracts nearing resolution while still contested,
-						ranked by Eff. σ (binary Pin γ and 10m BPV σ oscillation).
+						Most active live markets near the finish.
 					</p>
 				</div>
 
-				<div className="flex flex-wrap items-center gap-2">
-					<span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 font-mono text-muted-foreground text-xs tabular-nums">
-						<span
-							className={cn(
-								"size-2 rounded-full bg-current",
-								wsTone,
-								liveFeed.wsStatus === "live" ? "animate-pulse" : "",
-							)}
-						/>
-						{wsLabel}
-					</span>
-					<span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 font-mono text-muted-foreground text-xs tabular-nums">
-						<span
-							className={cn("size-2 rounded-full bg-current", statusTone)}
-						/>
-						{snapshot.status.toUpperCase()} · {ageSec}s ago
-					</span>
-					<button
-						type="button"
-						onClick={() => void refetch()}
-						disabled={isFetching}
-						className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 font-medium text-xs transition-colors hover:bg-accent disabled:opacity-60"
+				<Popover>
+					<PopoverTrigger asChild>
+						<button
+							type="button"
+							aria-label="Live feed status and freshness details"
+							className="inline-flex min-h-[36px] items-center gap-2 rounded-full border border-border bg-card px-3 py-1.5 font-mono text-muted-foreground text-xs tabular-nums transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-venue-polymarket"
+						>
+							<span
+								className={cn(
+									"size-2 rounded-full bg-current",
+									pillDotTone,
+									pillLabel === "LIVE" ? "animate-pulse" : "",
+								)}
+							/>
+							<span className="font-semibold text-foreground">{pillLabel}</span>
+							<TickAgeCounter
+								referenceMs={newestLiveTickMs}
+								fallbackLabel={`${ageSec}s`}
+								className="text-muted-foreground"
+							/>
+						</button>
+					</PopoverTrigger>
+					<PopoverContent
+						align="end"
+						className="w-64 rounded-xl border border-white/10 bg-[#0f1520] p-3 text-slate-100 shadow-2xl"
 					>
-						<RefreshCw
-							className={cn("size-3.5", isFetching ? "animate-spin" : "")}
-							aria-hidden="true"
-						/>
-						Refresh
-					</button>
-				</div>
+						<div className="space-y-1.5 font-mono text-xs">
+							<div className="flex items-center justify-between gap-2">
+								<span className="text-slate-400">Polymarket WS</span>
+								<span className="text-slate-100">
+									{formatFeedState(liveFeed.wsStatus)}
+								</span>
+							</div>
+							<div className="flex items-center justify-between gap-2">
+								<span className="text-slate-400">Kalshi SSE</span>
+								<span className="text-slate-100">
+									{formatFeedState(kalshiFeed.sseStatus)}
+								</span>
+							</div>
+							<div className="border-white/10 border-t pt-1.5 text-[11px] text-slate-300 leading-relaxed">
+								Rank scan: {ageSec}s ago (30s server / 10s edge cache)
+							</div>
+							{isError ? (
+								<div className="text-[11px] text-amber-300">
+									Last refresh error: {errorMessage ?? "unavailable"}
+								</div>
+							) : null}
+						</div>
+					</PopoverContent>
+				</Popover>
 			</div>
 
 			{/* Class filter & counts */}
@@ -293,7 +328,7 @@ export function VolatilityRadarView({
 						tradePrints={
 							liveFeed.tradePrintsByConditionId[activeHero.conditionId]
 						}
-						onClearPin={() => setPinnedConditionId(null)}
+						onClearPin={handleClearPin}
 					/>
 					<RunnerUpStrip
 						markets={runnerUps}

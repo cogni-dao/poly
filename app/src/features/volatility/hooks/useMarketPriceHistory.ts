@@ -98,7 +98,10 @@ async function fetchMarketPriceHistory(
 		}
 		return await fetchIntervalPoints(tokenId, "1h", signal);
 	} catch (err) {
-		if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+		if (
+			signal?.aborted ||
+			(err instanceof Error && err.name === "AbortError")
+		) {
 			throw err;
 		}
 		return [];

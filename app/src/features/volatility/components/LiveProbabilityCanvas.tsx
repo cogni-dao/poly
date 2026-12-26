@@ -86,7 +86,7 @@ function getPadRight(width: number): number {
 const SECONDARY_HEX = "#64748b";
 const BG_HEX = "#0b0e14";
 const GRID_COLOR = "rgba(148, 163, 184, 0.14)";
-const LABEL_COLOR = "#64748b";
+const LABEL_COLOR = "#94a3b8";
 const Y_LABEL_COLOR = "#94a3b8";
 
 function formatAxisTime(tsMs: number, spanMs: number): string {
@@ -207,7 +207,27 @@ export function LiveProbabilityCanvas({
 			window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
 		let rafId = 0;
+		let isInViewport = true;
 		let lastFrameMs = performance.now();
+
+		const isActive = () =>
+			isInViewport &&
+			(typeof document === "undefined" ||
+				document.visibilityState !== "hidden");
+
+		const stopRaf = () => {
+			if (rafId !== 0) {
+				cancelAnimationFrame(rafId);
+				rafId = 0;
+			}
+		};
+
+		const scheduleRaf = () => {
+			if (rafId === 0 && isActive()) {
+				lastFrameMs = performance.now();
+				rafId = requestAnimationFrame(render);
+			}
+		};
 
 		const render = (nowPerfMs: number) => {
 			const dt = Math.min(
@@ -508,11 +528,47 @@ export function LiveProbabilityCanvas({
 			}
 
 			ctx.restore();
-			rafId = requestAnimationFrame(render);
+			rafId = 0;
+			if (isActive()) {
+				rafId = requestAnimationFrame(render);
+			}
 		};
 
-		rafId = requestAnimationFrame(render);
-		return () => cancelAnimationFrame(rafId);
+		const handleVisibility = () => {
+			if (isActive()) {
+				scheduleRaf();
+			} else {
+				stopRaf();
+			}
+		};
+
+		if (typeof document !== "undefined") {
+			document.addEventListener("visibilitychange", handleVisibility);
+		}
+
+		let observer: IntersectionObserver | null = null;
+		const container = containerRef.current;
+		if (container && typeof IntersectionObserver !== "undefined") {
+			observer = new IntersectionObserver((entries) => {
+				const entry = entries[0];
+				isInViewport = entry ? entry.isIntersecting : true;
+				if (isActive()) {
+					scheduleRaf();
+				} else {
+					stopRaf();
+				}
+			});
+			observer.observe(container);
+		}
+
+		scheduleRaf();
+		return () => {
+			if (typeof document !== "undefined") {
+				document.removeEventListener("visibilitychange", handleVisibility);
+			}
+			observer?.disconnect();
+			stopRaf();
+		};
 	}, []);
 
 	const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {

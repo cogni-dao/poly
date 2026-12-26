@@ -26,7 +26,7 @@ import type {
 } from "@cogni/poly-node-contracts";
 import { ArrowUpRight, Flame, Pin, Radio, Timer } from "lucide-react";
 import type { ReactElement } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
 	buildJurisdictionVenueLinks,
 	type SiteJurisdiction,
@@ -45,20 +45,30 @@ import type {
 } from "../hooks/usePolymarketLiveFeed";
 import { AnimatedNumber } from "./AnimatedNumber";
 import {
+	computeAvailableTimeframes,
+	computeShortCryptoStartMs,
 	formatCents,
 	formatClassBadge,
 	formatCompactUsd,
-	formatLiveClock,
+	formatDisplayScore,
+	formatHumanMarketTitle,
 	formatMarketType,
+	formatShortMarketType,
 	formatTau,
+	isEsportsMarket,
 	regimeBadgeStyle,
 	shortOutcomeLabel,
+	trimStartupRampPoints,
 } from "./format";
 import {
 	type CanvasProbabilityPoint,
 	LiveProbabilityCanvas,
 } from "./LiveProbabilityCanvas";
 import { KalshiLogo, PolymarketLogo } from "./VenueLogos";
+import {
+	METRIC_DEFINITIONS,
+	VolatilityMetricTile,
+} from "./VolatilityMetricTile";
 
 export interface VolatilityHeroCardProps {
 	readonly market: PolyVolatilityMarket;
@@ -84,6 +94,10 @@ function mergeSeriesPoints(
 	liveTicks: readonly CanvasProbabilityPoint[],
 	timeframe: ChartTimeframe,
 	nowMs: number,
+	opts: {
+		readonly contractStartMs: number | null;
+		readonly isShortCrypto: boolean;
+	},
 ): CanvasProbabilityPoint[] {
 	const merged: CanvasProbabilityPoint[] = [];
 	const pushPoint = (pt: CanvasProbabilityPoint) => {
@@ -134,25 +148,12 @@ function mergeSeriesPoints(
 		const cutoff = nowMs - 60 * 60_000;
 		const sliced = deduped.filter((p) => p.tsMs >= cutoff);
 		const base = sliced.length >= 2 ? sliced : deduped;
-		// Trim long flat pre-open placeholder runs (e.g. 5m crypto markets inside 1h history),
-		// keeping one anchor point right before the first price move.
-		if (base.length >= 6) {
-			const firstMid = (base[0] as CanvasProbabilityPoint).mid;
-			let firstChange = 0;
-			while (
-				firstChange < base.length - 1 &&
-				Math.abs((base[firstChange] as CanvasProbabilityPoint).mid - firstMid) <
-					1e-4
-			) {
-				firstChange += 1;
-			}
-			if (firstChange >= 4 && base.length - (firstChange - 1) >= 2) {
-				return base.slice(firstChange - 1);
-			}
-		}
-		return base;
+		return trimStartupRampPoints(base, liveTicks, opts);
 	}
-	return deduped;
+	return trimStartupRampPoints(deduped, liveTicks, {
+		contractStartMs: opts.contractStartMs,
+		isShortCrypto: false,
+	});
 }
 
 export function VolatilityHeroCard({
@@ -161,7 +162,7 @@ export function VolatilityHeroCard({
 	challenger,
 	nowMs,
 	onClearPin,
-	wsStatus = "offline",
+	wsStatus: _wsStatus = "offline",
 	liveQuote,
 	liveTicks = [],
 	tradePrints = [],
@@ -198,30 +199,54 @@ export function VolatilityHeroCard({
 				? "Kalshi connecting"
 				: "Kalshi offline";
 	const [outcomeA, outcomeB] = market.outcomes;
-	const hasGameStart = market.startedAtIso !== null;
+	const isShortCrypto =
+		market.marketType === "updown_5m" || market.marketType === "updown_15m";
+	const contractStartMs = useMemo(
+		() => computeShortCryptoStartMs(market.marketType, market.endDateIso),
+		[market.marketType, market.endDateIso],
+	);
+	const availableTimeframes = useMemo(
+		() =>
+			computeAvailableTimeframes(
+				{
+					marketClass: market.marketClass,
+					marketType: market.marketType,
+					startedAtIso: market.startedAtIso,
+					endDateIso: market.endDateIso,
+				},
+				nowMs,
+			),
+		[
+			market.marketClass,
+			market.marketType,
+			market.startedAtIso,
+			market.endDateIso,
+			nowMs,
+		],
+	);
 	const defaultTimeframe = (m: PolyVolatilityMarket): ChartTimeframe =>
-		m.startedAtIso !== null
-			? "GAME"
-			: m.marketClass === "crypto_short"
-				? "LIVE"
+		m.marketClass === "crypto_short"
+			? "LIVE"
+			: m.startedAtIso !== null
+				? "GAME"
 				: "ALL";
 	const [timeframe, setTimeframe] = useState<ChartTimeframe>(
 		defaultTimeframe(market),
 	);
+	const prevConditionIdRef = useRef<string>(market.conditionId);
 
-	// Reset zoom cleanly when switching Hero markets.
+	// Reset zoom cleanly when switching Hero markets without extra effect deps.
 	useEffect(() => {
-		setTimeframe(
-			market.startedAtIso !== null
-				? "GAME"
-				: market.marketClass === "crypto_short"
-					? "LIVE"
-					: "ALL",
-		);
-	}, [market.conditionId, market.startedAtIso, market.marketClass]);
+		if (prevConditionIdRef.current === market.conditionId) return;
+		prevConditionIdRef.current = market.conditionId;
+		setTimeframe(defaultTimeframe(market));
+	});
 
-	const activeTimeframe: ChartTimeframe =
-		!hasGameStart && timeframe === "GAME" ? "ALL" : timeframe;
+	const activeTimeframe: ChartTimeframe = availableTimeframes.includes(
+		timeframe,
+	)
+		? timeframe
+		: (availableTimeframes[0] ?? "LIVE");
 
 	const { points: historyPoints, isLoading: historyLoading } =
 		useMarketPriceHistory({
@@ -262,13 +287,17 @@ export function VolatilityHeroCard({
 	const canvasPoints = useMemo(
 		() =>
 			showingKalshi
-				? mergeSeriesPoints([], [], kalshiTicks, activeTimeframe, nowMs)
+				? mergeSeriesPoints([], [], kalshiTicks, activeTimeframe, nowMs, {
+						contractStartMs,
+						isShortCrypto,
+					})
 				: mergeSeriesPoints(
 						historyPoints,
 						market.series,
 						liveTicks,
 						activeTimeframe,
 						nowMs,
+						{ contractStartMs, isShortCrypto },
 					),
 		[
 			showingKalshi,
@@ -278,6 +307,8 @@ export function VolatilityHeroCard({
 			liveTicks,
 			activeTimeframe,
 			nowMs,
+			contractStartMs,
+			isShortCrypto,
 		],
 	);
 
@@ -287,29 +318,16 @@ export function VolatilityHeroCard({
 		nowMs,
 		market.marketClass,
 	);
-	const clockLabel = formatLiveClock(market.period, market.clock);
-	const availableTimeframes: readonly ChartTimeframe[] = hasGameStart
-		? ["ALL", "GAME", "LIVE"]
-		: ["ALL", "LIVE"];
-
-	const feedBadge =
-		wsStatus === "live"
-			? {
-					label: "WS LIVE",
-					tone: "bg-emerald-500/15 text-emerald-300",
-					dot: "bg-emerald-400 animate-pulse",
-				}
-			: wsStatus === "connecting" || wsStatus === "reconnecting"
-				? {
-						label: "WS SYNC",
-						tone: "bg-sky-500/15 text-sky-300",
-						dot: "bg-sky-400 animate-pulse",
-					}
-				: {
-						label: "POLL 15s",
-						tone: "bg-white/8 text-slate-400",
-						dot: "bg-slate-400",
-					};
+	const displayScore = formatDisplayScore(
+		market.score,
+		market.period,
+		market.clock,
+		isEsportsMarket(market.sportOrAsset),
+	);
+	const humanTitle = formatHumanMarketTitle(
+		market.question,
+		market.sportOrAsset,
+	);
 
 	return (
 		<section
@@ -334,33 +352,20 @@ export function VolatilityHeroCard({
 								</>
 							) : (
 								<>
-									<Flame className="size-3" aria-hidden="true" />#{market.rank}{" "}
-									TOP σ
+									<Flame className="size-3" aria-hidden="true" />#{market.rank}
 								</>
 							)}
 						</span>
-						<span className="rounded-full bg-white/[0.07] px-2 py-0.5 font-mono text-[11px] text-slate-300 uppercase tracking-wider">
-							{formatClassBadge(market)}
-						</span>
-						<span className="rounded-full bg-sky-500/12 px-2 py-0.5 font-mono text-[11px] text-sky-300">
-							{formatMarketType(market.marketType)}
+						<span className="rounded-full bg-white/[0.07] px-2.5 py-0.5 font-mono text-[11px] text-slate-300 uppercase tracking-wider">
+							{formatClassBadge(market)} ·{" "}
+							{formatShortMarketType(market.marketType)}
 						</span>
 						{market.phase === "climax_hold" ? (
 							<span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] text-rose-300">
 								<Radio className="size-3 animate-pulse" aria-hidden="true" />
 								CLIMAX {Math.round(market.climaxRemainingSec ?? 0)}s
 							</span>
-						) : (
-							<span
-								className={cn(
-									"inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[11px]",
-									feedBadge.tone,
-								)}
-							>
-								<span className={cn("size-1.5 rounded-full", feedBadge.dot)} />
-								{feedBadge.label}
-							</span>
-						)}
+						) : null}
 						{isPinned ? (
 							<button
 								type="button"
@@ -373,20 +378,27 @@ export function VolatilityHeroCard({
 					</div>
 
 					<h2 className="font-semibold text-lg text-white leading-snug sm:text-2xl">
-						{market.question}
+						{humanTitle.title}
 					</h2>
+					{humanTitle.subtitle ? (
+						<p className="mt-0.5 text-slate-400 text-xs sm:text-sm">
+							{humanTitle.subtitle}
+						</p>
+					) : null}
 				</div>
 
-				{/* Score / live clock centerpiece */}
+				{/* Clean score / countdown centerpiece (raw pipe strings purged) */}
 				<div className="flex shrink-0 flex-col items-end gap-1 text-right">
-					{market.score || clockLabel ? (
+					{displayScore ? (
 						<div className="rounded-xl bg-white/[0.05] px-3 py-1.5">
 							<div className="font-bold font-mono text-lg text-white tabular-nums sm:text-xl">
-								{market.score ?? "LIVE"}
+								{displayScore.primary}
 							</div>
-							<div className="font-mono text-[11px] text-slate-400 uppercase tabular-nums">
-								{clockLabel ?? "In Play"}
-							</div>
+							{displayScore.secondary ? (
+								<div className="font-mono text-[11px] text-slate-400 uppercase tabular-nums">
+									{displayScore.secondary}
+								</div>
+							) : null}
 						</div>
 					) : (
 						<div className="rounded-xl bg-white/[0.05] px-3 py-1.5">
@@ -435,40 +447,41 @@ export function VolatilityHeroCard({
 					</div>
 
 					<div className="flex flex-col items-end gap-1.5">
-						<div
-							role="group"
-							aria-label="Chart timeframe"
-							className="flex items-center gap-1 rounded-full bg-white/[0.04] p-0.5"
-						>
-							{availableTimeframes.map((tf) => (
-								<button
-									key={tf}
-									type="button"
-									aria-pressed={activeTimeframe === tf}
-									onClick={() => setTimeframe(tf)}
-									className={cn(
-										"rounded-full px-2.5 py-0.5 font-mono font-semibold text-[11px] transition-colors",
-										activeTimeframe === tf
-											? "bg-white/15 text-white"
-											: "text-slate-400 hover:text-slate-200",
-									)}
-								>
-									{tf}
-								</button>
-							))}
-						</div>
-						<div className="text-right font-mono text-[11px] text-slate-500 tabular-nums">
-							{!showingKalshi && historyLoading && canvasPoints.length < 2
-								? "Loading lifecycle history…"
-								: `${canvasPoints.length} pts${(showingKalshi ? kalshiTicks.length : liveTicks.length) > 0 ? ` · ${showingKalshi ? kalshiTicks.length : liveTicks.length} live` : ""}`}
-						</div>
+						{availableTimeframes.length >= 2 ? (
+							<fieldset className="m-0 flex min-w-0 items-center gap-1 rounded-full border-0 bg-white/[0.04] p-0.5">
+								<legend className="sr-only">Chart timeframe</legend>
+								{availableTimeframes.map((tf) => (
+									<button
+										key={tf}
+										type="button"
+										aria-pressed={activeTimeframe === tf}
+										onClick={() => setTimeframe(tf)}
+										className={cn(
+											"rounded-full px-2.5 py-0.5 font-mono font-semibold text-[11px] transition-colors",
+											activeTimeframe === tf
+												? "bg-white/15 text-white"
+												: "text-slate-400 hover:text-slate-200",
+										)}
+									>
+										{tf}
+									</button>
+								))}
+							</fieldset>
+						) : null}
+						{!showingKalshi && historyLoading && canvasPoints.length < 2 ? (
+							<div className="text-right font-mono text-[11px] text-slate-400 tabular-nums">
+								Loading lifecycle history…
+							</div>
+						) : null}
 					</div>
 				</div>
 
 				{activeVenue === "kalshi" && !kalshiLive ? (
 					<div className="mb-2 flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-1.5 text-slate-300 text-xs">
 						<KalshiLogo className="size-3.5 text-venue-kalshi" />
-						<span>{kalshiUnavailableLabel} — showing Polymarket</span>
+						<span>
+							{kalshiUnavailableLabel} — showing {venueLinks.polymarketLabel}
+						</span>
 					</div>
 				) : null}
 
@@ -498,51 +511,43 @@ export function VolatilityHeroCard({
 				) : null}
 			</div>
 
-			{/* Quant decomposition strip */}
+			{/* Humanized metric tiles with 3rd-grade explanation & formula popovers */}
 			{showingKalshi ? (
-				<div className="border-white/[0.06] border-t bg-[#0b0e14] px-3 py-1 font-mono text-[10px] text-slate-500">
+				<div className="border-white/[0.06] border-t bg-[#0b0e14] px-3 py-1 font-mono text-[10px] text-slate-400">
 					Volatility metrics below are derived from {venueLinks.polymarketLabel}
 				</div>
 			) : null}
 			<div className="grid grid-cols-2 gap-px border-white/[0.06] border-t border-b bg-white/[0.06] sm:grid-cols-6">
-				<MetricTile
-					label="Eff. σ"
-					title="Liquidity- and BPV-oscillation-weighted effective volatility (¢/√min)"
-					value={market.metrics.score.toFixed(1)}
-					accent="text-amber-300"
-				/>
-				<MetricTile
-					label="Pin γ"
-					title="Binary martingale pin pressure 100·√(p(1−p)/τ_eff) (¢/√min)"
-					value={market.metrics.impendingGamma.toFixed(1)}
-				/>
-				<MetricTile
-					label="BPV σ"
-					title="10-minute bipower variation oscillation rate (¢/√min)"
-					value={
-						market.metrics.oscillationBv !== null
-							? market.metrics.oscillationBv.toFixed(2)
-							: "Warm"
-					}
-				/>
-				<MetricTile
-					label="Jump %"
-					title="Fraction of realized variance from discrete jumps: (RV − BV) / RV"
-					value={
-						market.metrics.jumpShare !== null
-							? `${Math.round(market.metrics.jumpShare * 100)}%`
-							: "—"
-					}
-				/>
-				<MetricTile
-					label="Est. τ"
-					title="Estimated minutes remaining until resolution"
-					value={tauLabel}
-				/>
-				<div className="flex flex-col justify-center bg-[#0b0e14] px-3 py-2.5">
-					<span className="font-mono text-[10px] text-slate-400 uppercase tracking-wider">
-						Regime
+				<VolatilityMetricTile definition={METRIC_DEFINITIONS.volatility}>
+					<span className="mt-0.5 font-bold font-mono text-amber-300 text-base tabular-nums">
+						{market.metrics.score.toFixed(1)}
 					</span>
+				</VolatilityMetricTile>
+				<VolatilityMetricTile definition={METRIC_DEFINITIONS.crunch}>
+					<span className="mt-0.5 font-bold font-mono text-base text-slate-100 tabular-nums">
+						{market.metrics.impendingGamma.toFixed(1)}
+					</span>
+				</VolatilityMetricTile>
+				<VolatilityMetricTile definition={METRIC_DEFINITIONS.chop}>
+					<span className="mt-0.5 font-bold font-mono text-base text-slate-100 tabular-nums">
+						{market.metrics.oscillationBv !== null
+							? market.metrics.oscillationBv.toFixed(2)
+							: "Warm"}
+					</span>
+				</VolatilityMetricTile>
+				<VolatilityMetricTile definition={METRIC_DEFINITIONS.spikes}>
+					<span className="mt-0.5 font-bold font-mono text-base text-slate-100 tabular-nums">
+						{market.metrics.jumpShare !== null
+							? `${Math.round(market.metrics.jumpShare * 100)}%`
+							: "—"}
+					</span>
+				</VolatilityMetricTile>
+				<VolatilityMetricTile definition={METRIC_DEFINITIONS.timeLeft}>
+					<span className="mt-0.5 font-bold font-mono text-base text-slate-100 tabular-nums">
+						{tauLabel}
+					</span>
+				</VolatilityMetricTile>
+				<VolatilityMetricTile definition={METRIC_DEFINITIONS.mood}>
 					<span
 						className={cn(
 							"mt-1 inline-flex w-fit rounded border px-1.5 py-0.5 font-mono font-semibold text-[11px] uppercase",
@@ -551,7 +556,7 @@ export function VolatilityHeroCard({
 					>
 						{market.metrics.regime}
 					</span>
-				</div>
+				</VolatilityMetricTile>
 			</div>
 
 			{/* Dual-venue stacked attribution & interactive flip rows */}
@@ -572,7 +577,7 @@ export function VolatilityHeroCard({
 							{displayedSpreadCents.toFixed(1)}¢ sprd
 						</span>
 					) : (
-						<span className="font-mono text-slate-500 tabular-nums">
+						<span className="font-mono text-slate-400 tabular-nums">
 							— sprd
 						</span>
 					)}
@@ -630,7 +635,12 @@ export function VolatilityHeroCard({
 								className="pointer-events-auto inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 font-mono font-semibold text-slate-100 text-xs transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-venue-polymarket focus-visible:ring-offset-1 focus-visible:ring-offset-[#090c11] sm:min-h-[30px]"
 							>
 								<span>{shortOutcomeLabel(outcomeB, 8)}</span>
-								<AnimatedNumber value={1 - polyMid} format={formatCents} />
+								<AnimatedNumber
+									value={1 - polyMid}
+									format={formatCents}
+									flash={false}
+									showTickIcon={false}
+								/>
 							</a>
 							<a
 								href={venueLinks.polymarketUrl}
@@ -692,6 +702,7 @@ export function VolatilityHeroCard({
 											value={kalshiEnvelope.mid}
 											format={formatCents}
 											flash={false}
+											showTickIcon={false}
 										/>
 									</a>
 									<a
@@ -705,13 +716,15 @@ export function VolatilityHeroCard({
 										<AnimatedNumber
 											value={1 - kalshiEnvelope.mid}
 											format={formatCents}
+											flash={false}
+											showTickIcon={false}
 										/>
 									</a>
 								</>
 							) : (
 								<span className="inline-flex items-center gap-2 font-mono text-slate-400 text-xs">
 									<span>{kalshiUnavailableLabel}</span>
-									<span className="text-slate-500">—</span>
+									<span className="text-slate-400">—</span>
 								</span>
 							)}
 							<a
@@ -732,36 +745,5 @@ export function VolatilityHeroCard({
 				</div>
 			</div>
 		</section>
-	);
-}
-
-function MetricTile({
-	label,
-	title,
-	value,
-	accent,
-}: {
-	label: string;
-	title?: string;
-	value: string;
-	accent?: string;
-}): ReactElement {
-	return (
-		<div
-			className="flex flex-col justify-center bg-[#0b0e14] px-3 py-2.5"
-			title={title}
-		>
-			<span className="font-mono text-[10px] text-slate-400 uppercase tracking-wider">
-				{label}
-			</span>
-			<span
-				className={cn(
-					"mt-0.5 font-bold font-mono text-base tabular-nums",
-					accent ?? "text-slate-100",
-				)}
-			>
-				{value}
-			</span>
-		</div>
 	);
 }
