@@ -835,6 +835,14 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 					tablename: "poly_wallet_grants",
 					policyname: "poly_wallet_grants_delegated_select",
 				},
+				{
+					tablename: "poly_wallet_rewards_payouts",
+					policyname: "poly_wallet_rewards_payouts_read",
+				},
+				{
+					tablename: "poly_wallet_rewards_sync_state",
+					policyname: "poly_wallet_rewards_sync_state_read",
+				},
 			]);
 			// Nothing outside the two legacy tables reads them any more (the contract migration can drop them).
 			expect(
