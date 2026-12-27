@@ -42,6 +42,7 @@ import {
 } from "@/features/algorithms/rewards-maker";
 import {
 	createRewardsMakerRuntime,
+	REWARDS_MAKER_PLANNER_DIGEST,
 	type RewardsMakerSlotCandidate,
 	startRewardsMakerControlRuntime,
 	startRewardsMakerLane,
@@ -1872,7 +1873,7 @@ describe("Wave 2 — live METAR T_max floor cancel shield (rewards-maker/v1, tas
 		expect(joinRewardsMakerInput(facts, runFacts)).toEqual(inp);
 
 		const def = ALGORITHM_DEFINITIONS[REWARDS_MAKER_ALGORITHM_ID];
-		expect(def.codeVersion).toBe("rewards-maker/v1");
+		expect(def.codeVersion).toBe("rewards-maker/v2");
 		expect(def.inputContractVersion).toBe("rewards-maker-input-v2");
 
 		expect(
@@ -3384,5 +3385,187 @@ describe("rewards-maker per-market cap-exhausted rotation & NB-1 guard (§12 Rev
 		expect(lane.activeConditionIds()).toEqual([ids[total - 1]]);
 		expect(lastSlateLog(logger)?.cap_exhausted_count).toBe(1_000);
 		await lane.stop();
+	});
+});
+
+describe("Wave 6 — bounded Avellaneda-Stoikov inventory skew (rewards-maker/v2, task.1791071359)", () => {
+	const wideBookInput = (overrides: Partial<RewardsMakerInput> = {}) =>
+		baseInput({
+			rewardsMaxSpreadCents: 4.5,
+			yesBook: { bestBid: 0.48, bestAsk: 0.52 },
+			noBook: { bestBid: 0.48, bestAsk: 0.52 },
+			...overrides,
+		});
+
+	it("leaves flat inventory (netYes === 0) unskewed with skewSteps = 0", () => {
+		const plan = planRewardsMakerQuotes({
+			input: wideBookInput({ holdings: [] }),
+			config: baseConfig({
+				sizeShares: 20,
+				marketCapUsd: 40,
+				maxInventorySkewShares: 25,
+			}),
+		});
+		expect(plan.status).toBe("ready");
+		expect(plan.diagnostics.netYes).toBe(0);
+		expect(plan.diagnostics.skewSteps).toBe(0);
+		expect(plan.orders.find((o) => o.outcome === "YES")?.limitPrice).toBe(0.48);
+		expect(plan.orders.find((o) => o.outcome === "NO")?.limitPrice).toBe(0.48);
+	});
+
+	it("shifts heavy leg back 1c (1 clip) / 2c (capped at >=2 clips) and tightens hedge leg 1c symmetrically", () => {
+		const cfg = baseConfig({
+			sizeShares: 20,
+			marketCapUsd: 60,
+			maxInventorySkewShares: 50,
+		});
+
+		const longYes1 = planRewardsMakerQuotes({
+			input: wideBookInput({
+				holdings: [{ tokenId: "yes-token", shares: 20, costUsdc: 9.6 }],
+			}),
+			config: cfg,
+		});
+		expect(longYes1.status).toBe("ready");
+		expect(longYes1.diagnostics.netYes).toBe(20);
+		expect(longYes1.diagnostics.skewSteps).toBe(1);
+		expect(longYes1.orders.find((o) => o.outcome === "YES")?.limitPrice).toBe(
+			0.47,
+		);
+		expect(longYes1.orders.find((o) => o.outcome === "NO")?.limitPrice).toBe(
+			0.49,
+		);
+
+		const longYes3 = planRewardsMakerQuotes({
+			input: wideBookInput({
+				holdings: [{ tokenId: "yes-token", shares: 60, costUsdc: 28.8 }],
+				rewardsMaxSpreadCents: 6,
+				yesBook: { bestBid: 0.48, bestAsk: 0.52 },
+				noBook: { bestBid: 0.48, bestAsk: 0.52 },
+			}),
+			config: baseConfig({
+				sizeShares: 20,
+				marketCapUsd: 60,
+				maxInventorySkewShares: 80,
+			}),
+		});
+		expect(longYes3.status).toBe("ready");
+		expect(longYes3.diagnostics.skewSteps).toBe(2);
+		expect(longYes3.orders.find((o) => o.outcome === "YES")?.limitPrice).toBe(
+			0.46,
+		);
+		expect(longYes3.orders.find((o) => o.outcome === "NO")?.limitPrice).toBe(
+			0.49,
+		);
+
+		const longNo1 = planRewardsMakerQuotes({
+			input: wideBookInput({
+				holdings: [{ tokenId: "no-token", shares: 20, costUsdc: 9.6 }],
+			}),
+			config: cfg,
+		});
+		expect(longNo1.status).toBe("ready");
+		expect(longNo1.diagnostics.netYes).toBe(-20);
+		expect(longNo1.diagnostics.skewSteps).toBe(1);
+		expect(longNo1.orders.find((o) => o.outcome === "NO")?.limitPrice).toBe(
+			0.47,
+		);
+		expect(longNo1.orders.find((o) => o.outcome === "YES")?.limitPrice).toBe(
+			0.49,
+		);
+	});
+
+	it("tightens the hedge leg by 1c under single-sided skew while respecting mid/ask/band/sub-unit clamps", () => {
+		const singleSided = planRewardsMakerQuotes({
+			input: wideBookInput({
+				holdings: [{ tokenId: "yes-token", shares: 20, costUsdc: 9.6 }],
+			}),
+			config: baseConfig({
+				sizeShares: 20,
+				marketCapUsd: 25,
+				maxInventorySkewShares: 5,
+			}),
+		});
+		expect(singleSided.status).toBe("ready");
+		expect(singleSided.reason).toBe("inventory_skew_single_side");
+		expect(singleSided.orders).toHaveLength(1);
+		expect(singleSided.orders[0]?.outcome).toBe("NO");
+		expect(singleSided.orders[0]?.limitPrice).toBe(0.49);
+
+		// Tight 1c spread (0.495/0.505 -> mid 0.50, bids at 0.48) with maxSpread 2.5c:
+		// heavy retreat 0.48 - 0.01 = 0.47 is >= 2.5c from mid (blocked); hedge 0.48 + 0.01 = 0.49 stays valid.
+		const clampedHeavy = planRewardsMakerQuotes({
+			input: wideBookInput({
+				rewardsMaxSpreadCents: 2.5,
+				yesBook: { bestBid: 0.49, bestAsk: 0.51 },
+				noBook: { bestBid: 0.49, bestAsk: 0.51 },
+				holdings: [{ tokenId: "yes-token", shares: 20, costUsdc: 9.6 }],
+			}),
+			config: baseConfig({
+				sizeShares: 20,
+				marketCapUsd: 60,
+				maxInventorySkewShares: 50,
+				quoteOffsetFraction: 0.8,
+				maxQuoteOffsetCents: 2,
+			}),
+		});
+		expect(clampedHeavy.status).toBe("ready");
+		expect(
+			clampedHeavy.orders.find((o) => o.outcome === "YES")?.limitPrice,
+		).toBe(0.48);
+		expect(
+			clampedHeavy.orders.find((o) => o.outcome === "NO")?.limitPrice,
+		).toBe(0.49);
+		expect(
+			(clampedHeavy.orders.find((o) => o.outcome === "YES")?.limitPrice ?? 0) +
+				(clampedHeavy.orders.find((o) => o.outcome === "NO")?.limitPrice ?? 0),
+		).toBeLessThanOrEqual(0.99 + 1e-9);
+	});
+
+	it("preserves cent-invariant 1c/2c skew parity at scale=100 (tick=0.01) and scale=1000 (tick=0.001)", () => {
+		const cfg = baseConfig({
+			sizeShares: 20,
+			marketCapUsd: 60,
+			maxInventorySkewShares: 80,
+		});
+		const run = (tickSize: number, shares: number) =>
+			planRewardsMakerQuotes({
+				input: wideBookInput({
+					tickSize,
+					rewardsMaxSpreadCents: 6,
+					holdings: [{ tokenId: "yes-token", shares, costUsdc: 9.6 }],
+				}),
+				config: cfg,
+			});
+
+		for (const [shares, expectedYes, expectedNo] of [
+			[20, 0.47, 0.49],
+			[40, 0.46, 0.49],
+		] as const) {
+			const p100 = run(0.01, shares);
+			const p1000 = run(0.001, shares);
+			expect(p100.status).toBe("ready");
+			expect(p1000.status).toBe("ready");
+			expect(p100.orders.find((o) => o.outcome === "YES")?.limitPrice).toBe(
+				expectedYes,
+			);
+			expect(p1000.orders.find((o) => o.outcome === "YES")?.limitPrice).toBe(
+				expectedYes,
+			);
+			expect(p100.orders.find((o) => o.outcome === "NO")?.limitPrice).toBe(
+				expectedNo,
+			);
+			expect(p1000.orders.find((o) => o.outcome === "NO")?.limitPrice).toBe(
+				expectedNo,
+			);
+		}
+	});
+
+	it("re-keys REWARDS_MAKER_PLANNER_DIGEST cleanly from rewards-maker/v1", () => {
+		const def = ALGORITHM_DEFINITIONS[REWARDS_MAKER_ALGORITHM_ID];
+		expect(def.codeVersion).toBe("rewards-maker/v2");
+		expect(REWARDS_MAKER_PLANNER_DIGEST).not.toBe(
+			"sha256:6f067465f30e7e6de70143a5c9362b52759dc4dcb473175022b911edfdc10a87",
+		);
 	});
 });
