@@ -78,4 +78,37 @@ describe("deoverlapRightLabels", () => {
 		);
 		expect(out.map((i) => i.labelY)).toEqual([26, 41, 56]);
 	});
+
+	it("sorts unsorted inputs, clamps single below minY, and distributes overcrowded sets evenly", () => {
+		const singleLow = deoverlapRightLabels([{ y: 2, labelY: 2 }], 26, 192, 15);
+		expect(singleLow[0]?.labelY).toBe(26);
+
+		const unsorted = deoverlapRightLabels(
+			[
+				{ id: "bot", y: 190, labelY: 190 },
+				{ id: "top", y: 30, labelY: 30 },
+				{ id: "mid", y: 190, labelY: 190 },
+			],
+			26,
+			192,
+			15,
+		);
+		expect(unsorted.map((i) => i.id)).toEqual(["top", "bot", "mid"]);
+		expect(unsorted.map((i) => i.labelY)).toEqual([30, 177, 192]);
+
+		// Overcrowded: 5 items across 40px span (effective gap = 10px, never stacked at minY)
+		const crowded = deoverlapRightLabels(
+			[
+				{ y: 100, labelY: 100 },
+				{ y: 100, labelY: 100 },
+				{ y: 100, labelY: 100 },
+				{ y: 100, labelY: 100 },
+				{ y: 100, labelY: 100 },
+			],
+			100,
+			140,
+			20,
+		);
+		expect(crowded.map((i) => i.labelY)).toEqual([100, 110, 120, 130, 140]);
+	});
 });

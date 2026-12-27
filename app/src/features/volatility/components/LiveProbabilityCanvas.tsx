@@ -185,9 +185,9 @@ function getPadRight(
 	hasAlgoLines: boolean,
 	isMultiSeries = false,
 ): number {
-	if (width < 480) return isMultiSeries ? 76 : 48;
-	if (isMultiSeries) return 112;
-	return hasAlgoLines ? 190 : 128;
+	if (width < 480) return isMultiSeries ? 68 : 48;
+	if (isMultiSeries) return 86;
+	return hasAlgoLines ? 202 : 128;
 }
 
 /**
@@ -200,21 +200,26 @@ export function deoverlapRightLabels<
 	T extends { readonly y: number; labelY: number },
 >(items: T[], minY: number, maxY: number, minGap: number): T[] {
 	if (items.length === 0) return items;
+	const lo = Math.min(minY, maxY);
+	const hi = Math.max(minY, maxY);
+	const gap =
+		items.length > 1 ? Math.min(minGap, (hi - lo) / (items.length - 1)) : 0;
 	items.sort((a, b) => a.y - b.y);
-	let prevY = minY - minGap;
+	let prevY = lo - gap;
 	for (const item of items) {
-		const clamped = Math.max(minY, Math.min(maxY, item.y));
-		item.labelY = Math.max(clamped, prevY + minGap);
+		const safeY = Number.isFinite(item.y) ? item.y : lo;
+		const clamped = Math.max(lo, Math.min(hi, safeY));
+		item.labelY = Math.max(clamped, prevY + gap);
 		prevY = item.labelY;
 	}
 	const last = items[items.length - 1];
-	if (last && last.labelY > maxY) {
-		let nextMax = maxY;
+	if (last && last.labelY > hi) {
+		let nextMax = hi;
 		for (let i = items.length - 1; i >= 0; i--) {
 			const item = items[i];
 			if (!item) continue;
-			item.labelY = Math.max(minY, Math.min(item.labelY, nextMax));
-			nextMax = item.labelY - minGap;
+			item.labelY = Math.max(lo, Math.min(item.labelY, nextMax));
+			nextMax = item.labelY - gap;
 		}
 	}
 	return items;
@@ -586,9 +591,9 @@ export function LiveProbabilityCanvas({
 				const xForTs = (tsMs: number) =>
 					padLeft + ((tsMs - firstTs) / spanMs) * plotW;
 
-				// Horizontal dashed grid + % ticks
+				// Horizontal dashed grid + % ticks (drawn inside plot edge so right margin belongs strictly to series labels)
 				ctx.font =
-					"500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+					"500 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 				ctx.textBaseline = "middle";
 				ctx.textAlign = "right";
 				for (const pct of [0, 25, 50, 75, 100]) {
@@ -602,7 +607,7 @@ export function LiveProbabilityCanvas({
 					ctx.stroke();
 					ctx.setLineDash([]);
 					ctx.fillStyle = Y_LABEL_COLOR;
-					ctx.fillText(`${pct}%`, width - 6, y);
+					ctx.fillText(`${pct}%`, rightEdgeX - 4, y - 7);
 				}
 
 				// X-axis ticks
@@ -1150,7 +1155,7 @@ export function LiveProbabilityCanvas({
 
 						ctx.fillStyle = "#e2e8f0";
 						ctx.fillText(
-							shortOverlayLabel(item.line.label, 28),
+							shortOverlayLabel(item.line.label, 30),
 							pillX + 5,
 							item.labelY + 0.5,
 						);
@@ -1399,18 +1404,20 @@ export function LiveProbabilityCanvas({
 					ctx.lineCap = "round";
 					ctx.stroke();
 
-					ctx.fillStyle = strokeColor;
 					if (compact) {
-						ctx.textAlign = "right";
-						ctx.textBaseline = "top";
+						const pnlText = formatSignedUsdCompact(lastPnl);
 						ctx.font =
 							"700 9.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
-						ctx.fillText(
-							formatSignedUsdCompact(lastPnl),
-							rightEdgeX - 6,
-							pTop + 4,
-						);
+						const tw = ctx.measureText(pnlText).width;
+						drawRoundedRect(ctx, rightEdgeX - tw - 11, pTop + 2, tw + 8, 13, 3);
+						ctx.fillStyle = "rgba(11, 14, 20, 0.82)";
+						ctx.fill();
+						ctx.fillStyle = strokeColor;
+						ctx.textAlign = "right";
+						ctx.textBaseline = "top";
+						ctx.fillText(pnlText, rightEdgeX - 7, pTop + 4);
 					} else {
+						ctx.fillStyle = strokeColor;
 						ctx.textAlign = "left";
 						ctx.textBaseline = "middle";
 						ctx.font =
