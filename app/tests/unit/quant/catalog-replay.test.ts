@@ -3397,6 +3397,7 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 			expect(p.size_usdc).toBe(Number(p.size_usdc.toFixed(2)));
 		}
 		expect(report.arms[2]?.modeledRewardsUsdc).toBeDefined();
+		expect(report.arms[2]?.modeledGrossRewardsUsdc).toBeGreaterThan(0);
 		expect(report.arms[2]?.result.markets[0]?.netUsdc).toBe(0);
 
 		const jsonOut = buildCatalogReplayJson(report, {
@@ -3459,5 +3460,125 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 				(k) => k.includes("rewards_params"),
 			),
 		).toBe(true);
+
+		// PIT tokenAccepting hygiene: never fall back to end-of-window m.acceptingOrders.
+		const baseChanges = baseMarket.rewardsParamChanges ?? [];
+		const pitBaseChange = baseChanges[0];
+		if (!pitBaseChange) throw new Error("expected base PIT rewards change");
+		const noWeatherOpts = {
+			cycleMs: 30_000,
+			startingBalanceUsdc: 1_000,
+			markoutsMs: [60_000, 300_000],
+			depthSampleMs: null,
+			algorithmId: "poly.market-maker.two-sided" as const,
+		};
+		const neverSportsPlanner = {
+			plan: () => {
+				throw new Error("sports planner must not run for rewardsBand");
+			},
+			gameStateKey: () => "sports",
+		};
+		const wfOffOnly = [
+			{
+				spec: "RN1_V2_REWARDS,sizeShares=11,weatherFloor=false",
+				config: wfOffArm.config,
+				hash: wfOffArm.hash,
+			},
+		];
+
+		// 1) m.acceptingOrders=false + PIT acceptingOrders=true, closed=false still quotes.
+		const pitOpenReport = await runCatalogReplay(
+			mkClient(),
+			{
+				...meta,
+				markets: [{ ...baseMarket, acceptingOrders: false }],
+			},
+			wfOffOnly,
+			neverSportsPlanner,
+			noWeatherOpts,
+		);
+		expect(
+			pitOpenReport.arms[0]?.result.refusedByReason.quoted,
+		).toBeGreaterThan(0);
+		expect(
+			pitOpenReport.arms[0]?.result.refusedByReason[
+				"game_over:not_accepting_orders"
+			],
+		).toBeUndefined();
+
+		// 2) m.acceptingOrders=false + unavailable params reports missing_facts:rewards_params.
+		const pitMissingReport = await runCatalogReplay(
+			mkClient(),
+			{
+				...meta,
+				markets: [
+					{
+						...baseMarket,
+						acceptingOrders: false,
+						rewardsParamSource: "unavailable",
+						rewardsParamChanges: [],
+					},
+				],
+			},
+			wfOffOnly,
+			neverSportsPlanner,
+			noWeatherOpts,
+		);
+		expect(
+			pitMissingReport.arms[0]?.result.refusedByReason[
+				"missing_facts:rewards_params"
+			],
+		).toBeGreaterThan(0);
+		expect(
+			pitMissingReport.arms[0]?.result.refusedByReason[
+				"game_over:not_accepting_orders"
+			],
+		).toBeUndefined();
+
+		// 3a) PIT closed=true refuses with game_over:not_accepting_orders.
+		const pitClosedReport = await runCatalogReplay(
+			mkClient(),
+			{
+				...meta,
+				markets: [
+					{
+						...baseMarket,
+						acceptingOrders: true,
+						rewardsParamChanges: [{ ...pitBaseChange, closed: true }],
+					},
+				],
+			},
+			wfOffOnly,
+			neverSportsPlanner,
+			noWeatherOpts,
+		);
+		expect(
+			pitClosedReport.arms[0]?.result.refusedByReason[
+				"game_over:not_accepting_orders"
+			],
+		).toBeGreaterThan(0);
+
+		// 3b) PIT acceptingOrders=false refuses with game_over:not_accepting_orders.
+		const pitPausedReport = await runCatalogReplay(
+			mkClient(),
+			{
+				...meta,
+				markets: [
+					{
+						...baseMarket,
+						acceptingOrders: true,
+						rewardsParamChanges: [{ ...pitBaseChange, acceptingOrders: false }],
+					},
+				],
+			},
+			wfOffOnly,
+			neverSportsPlanner,
+			noWeatherOpts,
+		);
+		expect(
+			pitPausedReport.arms[0]?.result.refusedByReason[
+				"game_over:not_accepting_orders"
+			],
+		).toBeGreaterThan(0);
 	});
 });

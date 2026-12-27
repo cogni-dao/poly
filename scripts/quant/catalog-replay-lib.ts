@@ -2508,9 +2508,7 @@ export async function runCatalogReplay(
 					const feeRateBps = m.feeRateBps ?? 0;
 					const pit = hasRewardsBand ? rewardsParamsAt(m, nowMs) : null;
 					const tokenAccepting = hasRewardsBand
-						? pit?.closed === true || pit?.acceptingOrders === false
-							? false
-							: (m.acceptingOrders ?? true)
+						? !(pit?.closed === true || pit?.acceptingOrders === false)
 						: (m.acceptingOrders ?? true);
 					const tokens: MarketMakerTokenFacts[] = m.tokens.map((tok) => {
 						const b = lookupBook(
