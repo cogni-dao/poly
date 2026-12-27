@@ -35,7 +35,7 @@ export const REWARDS_RANKER_VERSION = "rewards-ranker/v1";
 export const MIN_SCORING_SLOT_CAP_USD = 0.01;
 export const MAX_SCORING_SLOT_CAP_USD = 1_000_000;
 
-export type RewardsExclusionReason =
+export type RewardsLegacyExclusionReason =
 	| "sports_excluded"
 	| "low_daily_rate"
 	| "min_size_exceeds_cap"
@@ -46,6 +46,16 @@ export type RewardsExclusionReason =
 	| "near_expiry"
 	| "missing_field"
 	| "secondary_event_market";
+
+export type RewardsExclusionReason =
+	| RewardsLegacyExclusionReason
+	| "book_imbalanced";
+
+export type RewardsExclusionCounts = Readonly<
+	Record<RewardsLegacyExclusionReason, number> & {
+		readonly book_imbalanced?: number | undefined;
+	}
+>;
 
 export type RewardsCandidateCategory =
 	| "weather_daily"
@@ -117,6 +127,8 @@ export interface RewardsRankerConfig {
 	readonly requirePriceHistory: boolean;
 	/** Optional recent lookback window (hours) for jump risk; absent uses full series. */
 	readonly jumpLookbackHours?: number | null | undefined;
+	/** Optional max `max(qBid, qAsk) / min(qBid, qAsk)` ratio inside `rewardsMaxSpread` (`rewards-ranker/v4+`); absent/non-positive disables the filter and omits `book_imbalanced`. */
+	readonly maxBookImbalanceRatio?: number | null | undefined;
 }
 
 export const REWARDS_RANKER_CONFIG: RewardsRankerConfig = Object.freeze({
@@ -182,7 +194,7 @@ export interface RewardsRankResult {
 	readonly version: string;
 	readonly scoringSlotCapUsd: number;
 	readonly ranked: readonly RewardsRankedMarket[];
-	readonly excludedByReason: Readonly<Record<RewardsExclusionReason, number>>;
+	readonly excludedByReason: RewardsExclusionCounts;
 }
 
 function compareStrings(a: string, b: string): number {
@@ -342,7 +354,10 @@ export function computeJumpRiskSummary(
 	};
 }
 
-function emptyExclusionCounts(): Record<RewardsExclusionReason, number> {
+function emptyExclusionCounts(): Record<
+	RewardsLegacyExclusionReason,
+	number
+> & { book_imbalanced?: number } {
 	return {
 		sports_excluded: 0,
 		low_daily_rate: 0,
@@ -361,7 +376,16 @@ export function rankRewardsMarkets(
 	request: RewardsRankRequest,
 	config: RewardsRankerConfig = REWARDS_RANKER_CONFIG,
 ): RewardsRankResult {
+	const maxBookImbalanceRatio =
+		typeof config.maxBookImbalanceRatio === "number" &&
+		Number.isFinite(config.maxBookImbalanceRatio) &&
+		config.maxBookImbalanceRatio > 0
+			? config.maxBookImbalanceRatio
+			: null;
 	const excluded = emptyExclusionCounts();
+	if (maxBookImbalanceRatio !== null) {
+		excluded.book_imbalanced = 0;
+	}
 	const slotCapUsd =
 		request.scoringSlotCapUsd !== undefined &&
 		Number.isFinite(request.scoringSlotCapUsd) &&
@@ -489,13 +513,26 @@ export function rankRewardsMarkets(
 			continue;
 		}
 
-		const { poolProxy } = computeAnonymousPoolScoreProxy(
+		const { qBid, qAsk, poolProxy } = computeAnonymousPoolScoreProxy(
 			candidate.bids,
 			candidate.asks,
 			mid,
 			maxSpreadUsd,
 			true,
 		);
+		if (maxBookImbalanceRatio !== null) {
+			const minQ = Math.min(qBid, qAsk);
+			const maxQ = Math.max(qBid, qAsk);
+			if (
+				!Number.isFinite(minQ) ||
+				!Number.isFinite(maxQ) ||
+				minQ <= 0 ||
+				maxQ / minQ > maxBookImbalanceRatio + 1e-9
+			) {
+				excluded.book_imbalanced = (excluded.book_imbalanced ?? 0) + 1;
+				continue;
+			}
+		}
 		const ourFactor = computeQuadraticDistanceFactor(
 			quoteOffsetUsd,
 			maxSpreadUsd,

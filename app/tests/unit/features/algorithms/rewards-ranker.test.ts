@@ -18,6 +18,10 @@ import {
 	REWARDS_RANKER_LATEST_VERSION,
 	REWARDS_RANKER_V2_CONFIG,
 	REWARDS_RANKER_V2_VERSION,
+	REWARDS_RANKER_V3_CONFIG,
+	REWARDS_RANKER_V3_VERSION,
+	REWARDS_RANKER_V4_CONFIG,
+	REWARDS_RANKER_V4_VERSION,
 	REWARDS_RANKER_VERSION,
 	type RewardsCandidateInput,
 	rankRewardsAtVersion,
@@ -411,5 +415,173 @@ describe("rewards-ranker/v2 (append-only recent 6h jump window + adverseWeight 0
 			m.grossDailyRewardUsd - 0.25 * m.jumpAdverseCostUsd,
 			4,
 		);
+	});
+});
+
+describe("rewards-ranker/v4 (append-only book imbalance <=5x + two-sided gross >=$2.00/d)", () => {
+	it("keeps v1-v3 frozen with book_imbalanced omitted and pins absent=v1 / latest=v2", () => {
+		expect(REWARDS_RANKER_ABSENT_VERSION).toBe("rewards-ranker/v1");
+		expect(REWARDS_RANKER_LATEST_VERSION).toBe("rewards-ranker/v2");
+		expect(Object.hasOwn(REWARDS_RANKER_CONFIG, "maxBookImbalanceRatio")).toBe(
+			false,
+		);
+		expect(
+			Object.hasOwn(REWARDS_RANKER_V2_CONFIG, "maxBookImbalanceRatio"),
+		).toBe(false);
+		expect(
+			Object.hasOwn(REWARDS_RANKER_V3_CONFIG, "maxBookImbalanceRatio"),
+		).toBe(false);
+		expect(REWARDS_RANKER_CONFIG.minDailyRewardUsd).toBe(1.5);
+		expect(REWARDS_RANKER_V2_CONFIG.minDailyRewardUsd).toBe(1.5);
+		expect(REWARDS_RANKER_V3_CONFIG.minDailyRewardUsd).toBe(1.5);
+		expect(REWARDS_RANKER_V4_CONFIG.maxBookImbalanceRatio).toBe(5);
+		expect(REWARDS_RANKER_V4_CONFIG.minDailyRewardUsd).toBe(2.0);
+		expect(REWARDS_RANKER_V4_CONFIG.preselect).toBe(
+			REWARDS_RANKER_V3_CONFIG.preselect,
+		);
+
+		const skewed = makeCandidate({
+			conditionId: "0xskewed",
+			dailyRateUsd: 50,
+			bids: [{ price: 0.485, size: 1200 }],
+			asks: [{ price: 0.515, size: 48 }], // 25x whale skew; clears $1.50 floor on v1-v3
+		});
+
+		for (const verId of [
+			REWARDS_RANKER_VERSION,
+			REWARDS_RANKER_V2_VERSION,
+			REWARDS_RANKER_V3_VERSION,
+		]) {
+			const ver = resolveRewardsRankerVersion(verId);
+			if (!ver) throw new Error(`expected ${verId}`);
+			const res = rankRewardsAtVersion(ver, {
+				markets: [skewed],
+				nowMs: BASE_NOW,
+				scoringSlotCapUsd: 20,
+			});
+			expect(Object.hasOwn(res.excludedByReason, "book_imbalanced")).toBe(
+				false,
+			);
+			expect(res.version).toBe(verId);
+			expect(res.ranked).toHaveLength(1);
+		}
+	});
+
+	it("enforces exact 5.0 pass / 5.01 reject, minQ <= 0 reject, and skew precedence over below_payout_floor", () => {
+		const v4 = resolveRewardsRankerVersion(REWARDS_RANKER_V4_VERSION);
+		if (!v4) throw new Error("expected v4");
+
+		const exact5 = makeCandidate({
+			conditionId: "0xratio5",
+			eventSlug: "ev-ratio-5",
+			dailyRateUsd: 25,
+			bids: [{ price: 0.485, size: 50 }],
+			asks: [{ price: 0.515, size: 10 }],
+		});
+		const over5 = makeCandidate({
+			conditionId: "0xratio501",
+			eventSlug: "ev-ratio-501",
+			dailyRateUsd: 25,
+			bids: [{ price: 0.485, size: 50.1 }],
+			asks: [{ price: 0.515, size: 10 }],
+		});
+		const whaleSubFloor = makeCandidate({
+			conditionId: "0xwhale-low",
+			eventSlug: "ev-whale-low",
+			dailyRateUsd: 23,
+			bids: [{ price: 0.485, size: 1188.6 }],
+			asks: [{ price: 0.515, size: 48.9 }], // 24.3x skew & gross < $2/d at cap $20
+		});
+
+		const res = rankRewardsAtVersion(v4, {
+			markets: [exact5, over5, whaleSubFloor],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		expect(res.version).toBe("rewards-ranker/v4");
+		expect(res.ranked.map((r) => r.conditionId)).toEqual(["0xratio5"]);
+		expect(res.excludedByReason.book_imbalanced).toBe(2);
+		expect(res.excludedByReason.below_payout_floor).toBe(0);
+	});
+
+	it("rejects minQ <= 0 as book_imbalanced when one side has zero scoring depth", () => {
+		const v4 = resolveRewardsRankerVersion(REWARDS_RANKER_V4_VERSION);
+		if (!v4) throw new Error("expected v4");
+
+		// Float underflow / extreme skewed tiny ask: bestAsk size=Number.MIN_VALUE -> w * size === 0 while valid bestAsk exists.
+		const tinyAskZeroQ = makeCandidate({
+			conditionId: "0xminqzero",
+			eventSlug: "ev-minq-zero",
+			dailyRateUsd: 25,
+			bids: [{ price: 0.485, size: 40 }],
+			asks: [{ price: 0.515, size: Number.MIN_VALUE }],
+		});
+		const res = rankRewardsAtVersion(v4, {
+			markets: [tinyAskZeroQ],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		expect(res.ranked).toHaveLength(0);
+		expect(res.excludedByReason.book_imbalanced).toBe(1);
+		expect(res.excludedByReason.below_payout_floor).toBe(0);
+	});
+
+	it("enforces $2.00/d two-sided gross yield floor (1.99 reject, 2.00 pass) and guards non-finite/non-positive ratios", () => {
+		const v4 = resolveRewardsRankerVersion(REWARDS_RANKER_V4_VERSION);
+		if (!v4) throw new Error("expected v4");
+
+		// With cap=$20, mid=0.50, spread=3c (quoteOffset=1.5c), maxSpread=4.5c:
+		// modeledSharesPerSide = 20 / 0.97; symmetric size = 3 * modeledSharesPerSide
+		// makes poolProxy === 3 * ourScore, so grossDailyRewardUsd === dailyRateUsd * 0.25 exactly.
+		const modeledShares = 20 / (1 - 2 * 0.015);
+		const balancedSize = 3 * modeledShares;
+		const floor199 = makeCandidate({
+			conditionId: "0x199",
+			eventSlug: "ev-199",
+			dailyRateUsd: 7.96,
+			bids: [{ price: 0.485, size: balancedSize }],
+			asks: [{ price: 0.515, size: balancedSize }],
+		});
+		const floor200 = makeCandidate({
+			conditionId: "0x200",
+			eventSlug: "ev-200",
+			dailyRateUsd: 8.0,
+			bids: [{ price: 0.485, size: balancedSize }],
+			asks: [{ price: 0.515, size: balancedSize }],
+		});
+		const res = rankRewardsAtVersion(v4, {
+			markets: [floor199, floor200],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		expect(res.ranked.map((r) => r.conditionId)).toEqual(["0x200"]);
+		expect(res.ranked[0]?.metrics.grossDailyRewardUsd).toBe(2);
+		expect(res.excludedByReason.below_payout_floor).toBe(1);
+		expect(res.excludedByReason.book_imbalanced).toBe(0);
+
+		const skewed = makeCandidate({
+			conditionId: "0xguard",
+			dailyRateUsd: 50,
+			bids: [{ price: 0.485, size: 1000 }],
+			asks: [{ price: 0.515, size: 10 }], // 100x skew; clears $2.00 floor when guard disabled
+		});
+		for (const disabledRatio of [
+			undefined,
+			null,
+			0,
+			-1,
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+		]) {
+			const disabled = rankRewardsMarkets(
+				{ markets: [skewed], nowMs: BASE_NOW, scoringSlotCapUsd: 20 },
+				{ ...REWARDS_RANKER_V4_CONFIG, maxBookImbalanceRatio: disabledRatio },
+			);
+			expect(
+				Object.hasOwn(disabled.excludedByReason, "book_imbalanced"),
+				String(disabledRatio),
+			).toBe(false);
+			expect(disabled.ranked, String(disabledRatio)).toHaveLength(1);
+		}
 	});
 });

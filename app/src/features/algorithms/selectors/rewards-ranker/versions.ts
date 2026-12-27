@@ -32,6 +32,7 @@ import {
 
 export const REWARDS_RANKER_V2_VERSION = "rewards-ranker/v2";
 export const REWARDS_RANKER_V3_VERSION = "rewards-ranker/v3";
+export const REWARDS_RANKER_V4_VERSION = "rewards-ranker/v4";
 
 export interface RewardsRankerVersionConfig extends RewardsRankerConfig {
 	/** Optional pure pre-enrichment seed selection rules (`rewards-ranker/v3+`). */
@@ -62,12 +63,25 @@ export const REWARDS_RANKER_V3_CONFIG: RewardsRankerVersionConfig =
 		preselect: REWARDS_PRESELECT_V3_CONFIG,
 	});
 
+/**
+ * Append-only selector version (`task.1791071378`): same preselect and 6h jump
+ * screen as `v3`, adding whale-skew guard (`maxBookImbalanceRatio: 5`) and
+ * raising the two-sided modeled gross yield floor (`minDailyRewardUsd: 2.0`).
+ */
+export const REWARDS_RANKER_V4_CONFIG: RewardsRankerVersionConfig =
+	Object.freeze({
+		...REWARDS_RANKER_V3_CONFIG,
+		maxBookImbalanceRatio: 5,
+		minDailyRewardUsd: 2.0,
+	});
+
 export const REWARDS_RANKER_VERSIONS: Readonly<
 	Record<string, RewardsRankerVersionConfig>
 > = Object.freeze({
 	[REWARDS_RANKER_VERSION]: REWARDS_RANKER_CONFIG,
 	[REWARDS_RANKER_V2_VERSION]: REWARDS_RANKER_V2_CONFIG,
 	[REWARDS_RANKER_V3_VERSION]: REWARDS_RANKER_V3_CONFIG,
+	[REWARDS_RANKER_V4_VERSION]: REWARDS_RANKER_V4_CONFIG,
 });
 
 export const REWARDS_RANKER_ABSENT_VERSION = REWARDS_RANKER_VERSION;
