@@ -379,10 +379,25 @@ type RevokeReason =
 	| "lane_inactive"
 	| "deferred_dropped"
 	| "entry_abandoned"
-	| "no_live_feed";
+	| "no_live_feed"
+	| "rewards_slot_rotated";
 
 /** Live games start within this window before now; the list read is bounded to it. */
 const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
+
+/** task.1791071371: rewards_ranked_universe low-yield slot rotation parameters. */
+const REWARDS_ROTATION_DUST_SHARES = 0.05;
+const REWARDS_ROTATION_SUB_CLIFF_USD = 1.0;
+const REWARDS_ROTATION_MIN_HOLD_MS = 10 * 60_000;
+const REWARDS_ROTATION_OUTRANK_MULTIPLIER = 3;
+const REWARDS_ROTATION_OUTRANK_DELTA_USD = 2.0;
+const REWARDS_ROTATION_REQUIRED_STRIKES = 2;
+const REWARDS_ROTATION_COOLDOWN_MS = 15 * 60_000;
+const REWARDS_ROTATION_TERMINAL_REASONS: ReadonlySet<string> = new Set([
+	"weather_floor_eliminated",
+	"game_over",
+	"near_expiry",
+]);
 
 /**
  * Bounded grace window past scheduled `startMs` during which an already-armed
@@ -1351,9 +1366,14 @@ interface SlateSession {
 	readonly job: MarketMakerSessionHandle;
 	readonly facts: MarketMakerFactsFeedHandle;
 	readonly eventSlug: string;
+	readonly startedAtMs: number;
 	stopPromise?: Promise<void>;
 	/** Consecutive ticks that saw this market over. */
 	overChecks: number;
+	/** Consecutive complete rewards scans seeing dropped or sub-cliff yield. */
+	rewardDropStrikes: number;
+	/** Consecutive complete rewards scans seeing a materially higher-yield challenger. */
+	rewardOutrankStrikes: number;
 }
 
 /**
@@ -1543,6 +1563,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		opts?: {
 			readonly selected?: ReadonlySet<string>;
 			readonly byId?: ReadonlyMap<string, MarketMakerGameMarket>;
+			readonly excludeId?: string;
 		},
 	): boolean => {
 		if (maxPerEvent === null) return false;
@@ -1551,7 +1572,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const seen = new Set<string>();
 		let count = 0;
 		const check = (id: string, slug: string) => {
-			if (id === candidateId || seen.has(id)) return;
+			if (id === candidateId || id === opts?.excludeId || seen.has(id)) return;
 			seen.add(id);
 			if (slug === target) count++;
 		};
@@ -1677,6 +1698,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		phase: "unarmed" | "spent",
 		reason: RevokeReason,
 		stopReason?: string,
+		expiresAtMs?: number,
 	) {
 		const entry = witnesses.get(id);
 		if (!entry) return;
@@ -1694,7 +1716,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			},
 			"maker entry witness revoked",
 		);
-		if (live()) void journal?.record({ ...entry, phase });
+		if (live())
+			void journal?.record({
+				...entry,
+				phase,
+				...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+			});
 	}
 	function arm(
 		id: string,
@@ -2309,7 +2336,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					? "slate_full"
 					: "control_unavailable";
 		if (!control || sessions.size >= maxMarkets) {
-			revoke(conditionId, "spent", dropReason);
+			if (rewardsEntry && dropReason === "slate_full") {
+				spent.delete(conditionId);
+				if (synthesizedLiveWitness) witnesses.delete(conditionId);
+				else revoke(conditionId, "unarmed", "slate_full");
+			} else {
+				revoke(conditionId, "spent", dropReason);
+			}
 			const slateFull =
 				executionEnabled && riskClear && sessions.size >= maxMarkets;
 			log.info(
@@ -2610,7 +2643,10 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				job,
 				facts: candidate.facts,
 				eventSlug: candidate.eventSlug,
+				startedAtMs: now(),
 				overChecks: 0,
+				rewardDropStrikes: 0,
+				rewardOutrankStrikes: 0,
 			});
 			emitSlateSnapshot(now());
 			log.info(
@@ -2779,6 +2815,244 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		};
 	}
 
+	/**
+	 * task.1791071371 — rotate flat, balanced paired, or terminally refused
+	 * `rewards_ranked_universe` slots toward higher-yield waiting challengers.
+	 * Never runs on incomplete scans or non-rewards lanes.
+	 */
+	function rotateRewardsSlots(
+		time: number,
+		byId: ReadonlyMap<string, MarketMakerGameMarket>,
+		eligible: readonly MarketMakerGameMarket[],
+	): void {
+		if (!rewardsEntry || !executionEnabled || sessions.size === 0) return;
+		const claimedChallengers = new Set<string>();
+		const findChallenger = (
+			rotatingId: string,
+			minYieldExclusive: number | null,
+		): { readonly id: string; readonly netDailyUsd: number } | null => {
+			let best: { readonly id: string; readonly netDailyUsd: number } | null =
+				null;
+			for (const candidate of eligible) {
+				const cid = candidate.conditionId;
+				if (
+					cid === rotatingId ||
+					sessions.has(cid) ||
+					deferred.has(cid) ||
+					finished.has(cid) ||
+					claimedChallengers.has(cid) ||
+					!candidate.eventSlug?.trim() ||
+					!candidate.endDate ||
+					!Number.isFinite(Date.parse(candidate.endDate))
+				)
+					continue;
+				const y = candidate.rewardsMeta?.netExpectedDailyUsd;
+				if (typeof y !== "number" || !Number.isFinite(y) || y <= 0) continue;
+				if (minYieldExclusive !== null && !(y > minYieldExclusive)) continue;
+				if (
+					eventAtCap(cid, candidate.eventSlug, {
+						byId,
+						excludeId: rotatingId,
+					})
+				)
+					continue;
+				if (best === null || y > best.netDailyUsd) {
+					best = { id: cid, netDailyUsd: y };
+				}
+			}
+			return best;
+		};
+
+		for (const [id, session] of [...sessions]) {
+			let holdings: MarketMakerSessionHoldings | undefined;
+			try {
+				holdings = session.job.holdings?.();
+			} catch {
+				session.rewardDropStrikes = 0;
+				session.rewardOutrankStrikes = 0;
+				continue;
+			}
+			const inventory = holdings?.inventory ?? null;
+			if (!holdings || inventory === null) {
+				session.rewardDropStrikes = 0;
+				session.rewardOutrankStrikes = 0;
+				continue;
+			}
+			const { lastDecision } = holdings;
+			const hasFiniteSides =
+				typeof inventory.yesShares === "number" &&
+				Number.isFinite(inventory.yesShares) &&
+				typeof inventory.noShares === "number" &&
+				Number.isFinite(inventory.noShares);
+			const unmatchedShares = hasFiniteSides
+				? Math.abs(
+						(inventory.yesShares as number) - (inventory.noShares as number),
+					)
+				: null;
+			const zeroInFlight =
+				inventory.unreconciledFills === 0 &&
+				holdings.recentFills === 0 &&
+				holdings.placingOrders === 0 &&
+				holdings.unsettledOrders === 0;
+			const flatOrBalanced =
+				(holdings.state === "ready" || holdings.state === "blocked") &&
+				unmatchedShares !== null &&
+				unmatchedShares <= REWARDS_ROTATION_DUST_SHARES &&
+				zeroInFlight;
+			const decisionReason = lastDecision?.reason ?? null;
+			const terminalRefusal =
+				lastDecision !== null &&
+				!lastDecision.quoting &&
+				decisionReason !== null &&
+				REWARDS_ROTATION_TERMINAL_REASONS.has(decisionReason) &&
+				holdings.placingOrders === 0 &&
+				holdings.unsettledOrders === 0;
+
+			if (!flatOrBalanced && !terminalRefusal) {
+				session.rewardDropStrikes = 0;
+				session.rewardOutrankStrikes = 0;
+				continue;
+			}
+
+			const anyChallenger = findChallenger(id, null);
+			if (!anyChallenger) {
+				session.rewardDropStrikes = 0;
+				session.rewardOutrankStrikes = 0;
+				continue;
+			}
+
+			const heldMarketInScan = byId.has(id);
+			const rawHeldYield = byId.get(id)?.rewardsMeta?.netExpectedDailyUsd;
+			const currentYield =
+				typeof rawHeldYield === "number" && Number.isFinite(rawHeldYield)
+					? rawHeldYield
+					: null;
+			const holdAgeMs =
+				time - (witnesses.get(id)?.enteredAtMs ?? session.startedAtMs);
+
+			let rotateReason: string | null = null;
+			let isTerminal = false;
+			let targetChallenger: {
+				readonly id: string;
+				readonly netDailyUsd: number;
+			} | null = anyChallenger;
+
+			if (terminalRefusal && decisionReason !== null) {
+				rotateReason = decisionReason;
+				isTerminal = true;
+			} else if (
+				flatOrBalanced &&
+				lastDecision !== null &&
+				!lastDecision.quoting &&
+				decisionReason === "market_cap"
+			) {
+				rotateReason = "market_cap";
+				isTerminal = true;
+			} else if (flatOrBalanced) {
+				const betterSubCliffChallenger =
+					!heldMarketInScan || currentYield === null
+						? anyChallenger
+						: findChallenger(id, currentYield);
+				const droppedOrSubCliff =
+					(!heldMarketInScan ||
+						(currentYield !== null &&
+							currentYield < REWARDS_ROTATION_SUB_CLIFF_USD)) &&
+					betterSubCliffChallenger !== null;
+				if (droppedOrSubCliff) {
+					session.rewardDropStrikes += 1;
+				} else {
+					session.rewardDropStrikes = 0;
+				}
+				const materiallyOutranked =
+					currentYield !== null &&
+					holdAgeMs >= REWARDS_ROTATION_MIN_HOLD_MS &&
+					anyChallenger.netDailyUsd >=
+						Math.max(
+							REWARDS_ROTATION_OUTRANK_MULTIPLIER * currentYield,
+							currentYield + REWARDS_ROTATION_OUTRANK_DELTA_USD,
+						);
+				if (materiallyOutranked) {
+					session.rewardOutrankStrikes += 1;
+				} else {
+					session.rewardOutrankStrikes = 0;
+				}
+				if (session.rewardDropStrikes >= REWARDS_ROTATION_REQUIRED_STRIKES) {
+					rotateReason = !heldMarketInScan ? "dropped_from_slate" : "sub_cliff";
+					targetChallenger = betterSubCliffChallenger;
+				} else if (
+					session.rewardOutrankStrikes >= REWARDS_ROTATION_REQUIRED_STRIKES
+				) {
+					rotateReason = "materially_outranked";
+					targetChallenger = anyChallenger;
+				}
+			} else {
+				session.rewardDropStrikes = 0;
+				session.rewardOutrankStrikes = 0;
+			}
+
+			if (rotateReason === null || targetChallenger === null) continue;
+			claimedChallengers.add(targetChallenger.id);
+			const witness = witnesses.get(id);
+			const rawEndMs =
+				witness?.endMs ?? Date.parse(activeMarketsById.get(id)?.endDate ?? "");
+			const terminalEndMs = Number.isFinite(rawEndMs) ? rawEndMs : time;
+			const terminalStartMs = witness?.startMs ?? session.startedAtMs;
+			const expiresAtMs = isTerminal
+				? (Number.isFinite(terminalStartMs)
+						? Math.max(terminalStartMs, terminalEndMs)
+						: terminalEndMs) + LIVE_LOOKBACK_MS
+				: time + REWARDS_ROTATION_COOLDOWN_MS;
+			spent.set(id, expiresAtMs);
+			revoke(id, "spent", "rewards_slot_rotated", rotateReason, expiresAtMs);
+			if (isTerminal) finished.add(id);
+			sessions.delete(id);
+			waitedPastWindow.delete(id);
+			activeMarketsById.delete(id);
+			activeStartMsById.delete(id);
+			lastRank.delete(id);
+			let stopping: Promise<void>;
+			try {
+				session.stopPromise ??= session.job.stop();
+				stopping = session.stopPromise;
+			} catch (error) {
+				stopping = Promise.reject(error);
+			}
+			emitSlateSnapshot(time);
+			const settled = stopping.catch((error) => {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+						phase: "market_release_failed",
+						reason: "rewards_slot_rotated",
+						condition_id: id,
+						errorCode: errorName(error),
+					},
+					"market-maker session stop failed at rewards slot rotation; the resting sweep cancels its orders",
+				);
+			});
+			finishing.add(settled);
+			void settled.finally(() => {
+				finishing.delete(settled);
+			});
+			log.info(
+				{
+					event: EVENT_NAMES.POLY_MARKET_MAKER_REWARDS_SLOT_ROTATED,
+					condition_id: id,
+					reason: rotateReason,
+					current_net_daily_usd: currentYield,
+					challenger_net_daily_usd: targetChallenger.netDailyUsd,
+					unmatched_shares: unmatchedShares,
+					for_condition_id: targetChallenger.id,
+					cooldown_ms: isTerminal ? null : REWARDS_ROTATION_COOLDOWN_MS,
+					terminal: isTerminal,
+					active_markets: sessions.size,
+					max_markets: maxMarkets,
+				},
+				"rewards market-maker slot rotated",
+			);
+		}
+	}
+
 	async function prepare(
 		markets: readonly MarketMakerGameMarket[],
 		complete: boolean,
@@ -2859,6 +3133,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						!spent.has(m.conditionId)
 					);
 				});
+		if (rewardsEntry) rotateRewardsSlots(time, byId, eligible);
 		const startMsById = new Map<string, number>();
 		for (const m of eligible) {
 			const start = Date.parse(m.state?.startedAt ?? "");
@@ -3022,13 +3297,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				time - held.startMs <= deps.lane.config.firstEntryWindowMs
 			)
 				selected.add(id);
+		const selectedCap =
+			rewardsEntry && sessions.size >= maxMarkets
+				? 0
+				: deps.lane.config.observationSlots - sessions.size;
 		for (const id of ranked) {
-			if (
-				selected.size >= deps.lane.config.observationSlots - sessions.size ||
-				!live() ||
-				!executionEnabled
-			)
-				break;
+			if (selected.size >= selectedCap || !live() || !executionEnabled) break;
 			if (sessions.has(id)) continue;
 			if (selected.has(id)) continue;
 			if (prepared.has(id)) {
