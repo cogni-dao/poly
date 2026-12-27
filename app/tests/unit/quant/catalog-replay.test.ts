@@ -3581,4 +3581,337 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 			],
 		).toBeGreaterThan(0);
 	});
+
+	it("simulates Arm 3 merges, retains feesUsdc on full merge, reconciles eventNets, skips faulted/gapUnknown, and keeps disabled arms untouched (task.1791071372)", async () => {
+		const COND = `0x${"e".repeat(64)}`;
+		const TOK_Y = "tok-sim-y";
+		const TOK_N = "tok-sim-n";
+		const t0 = Date.parse("2026-12-27T12:00:00Z");
+		const tEnd = t0 + 90_000;
+
+		const mkMeta = (): CatalogReplayMeta => ({
+			startMs: t0,
+			endMs: tEnd,
+			markets: [
+				{
+					conditionId: COND,
+					eventSlug: "evt-sim-merge",
+					marketSlug: "mkt-sim-merge",
+					question: "Sim merge?",
+					gameStartTime: new Date(t0 - 60_000).toISOString(),
+					endDateIso: new Date(t0 + 3_600_000).toISOString(),
+					tickSize: 0.01,
+					minOrderShares: 5,
+					minOrderUsdc: 1,
+					winnerTokenId: null,
+					tokens: [
+						{ tokenId: TOK_Y, outcome: "Yes", tapeOutcome: "Yes" },
+						{ tokenId: TOK_N, outcome: "No", tapeOutcome: "No" },
+					],
+					acceptingOrders: true,
+					closed: false,
+				},
+			],
+		});
+
+		const mkSimClient = (opts: {
+			gapOnSecond?: boolean;
+			feePerLeg?: number;
+		}): CatalogReplayClient => {
+			let curMs = t0;
+			let step = 0;
+			const fee = opts.feePerLeg ?? 0.25;
+			return {
+				async state() {
+					return {
+						now_ns: curMs * 1_000_000,
+						now_ns_str: `${curMs}000000`,
+						boot_id: "boot-sim",
+						exhausted: false,
+						subscribed: [
+							`${COND}-${TOK_Y}.POLYMARKET`,
+							`${COND}-${TOK_N}.POLYMARKET`,
+						],
+						books: {},
+					};
+				},
+				async advance(untilMs, advOpts) {
+					curMs = untilMs;
+					step += 1;
+					const gap = opts.gapOnSecond && step >= 2;
+					const fills =
+						step === 2
+							? [
+									{
+										order_id: "o-y",
+										client_order_id: "c-y",
+										token_id: TOK_Y,
+										outcome: "Yes",
+										side: "BUY",
+										qty: 20,
+										notional: 9.0,
+										avg_price: 0.45,
+										fee_usdc: fee,
+										maker_rebate_usdc: 0,
+									},
+									{
+										order_id: "o-n",
+										client_order_id: "c-n",
+										token_id: TOK_N,
+										outcome: "No",
+										side: "BUY",
+										qty: 20,
+										notional: 10.4,
+										avg_price: 0.52,
+										fee_usdc: fee,
+										maker_rebate_usdc: 0,
+									},
+								]
+							: [];
+					return {
+						now_ns: curMs * 1_000_000,
+						now_ns_str: `${curMs}000000`,
+						boot_id: "boot-sim",
+						exhausted: false,
+						instrument_updates: 0,
+						book_resets: 0,
+						tape_gap_count: 0,
+						read_error_count: 0,
+						subscribed: [
+							`${COND}-${TOK_Y}.POLYMARKET`,
+							`${COND}-${TOK_N}.POLYMARKET`,
+						],
+						books: {
+							[`${COND}-${TOK_Y}.POLYMARKET`]: {
+								bid: 0.45,
+								ask: 0.47,
+								bid_size: 50,
+								ask_size: 50,
+								epoch: 1,
+							},
+							[`${COND}-${TOK_N}.POLYMARKET`]: {
+								bid: 0.53,
+								ask: 0.55,
+								bid_size: 50,
+								ask_size: 50,
+								epoch: 1,
+							},
+						},
+						open_orders: Object.fromEntries(
+							(advOpts?.openOrdersAccounts ?? []).map((acct) => [
+								acct,
+								gap
+									? { status: 503, detail: "feed_gap_unknown", orders: [] }
+									: { status: 200, orders: [] },
+							]),
+						),
+						fills: Object.fromEntries(
+							(advOpts?.openOrdersAccounts ?? []).map((acct) => [
+								acct,
+								{ status: 200, cursor: step >= 2 ? 2 : 0, events: fills },
+							]),
+						),
+					};
+				},
+				async commandsBatch(cmds) {
+					return {
+						boot_id: "boot-sim",
+						results: cmds.map((c, index) => ({
+							index,
+							op: c.op,
+							status: 200,
+							boot_id: "boot-sim",
+							body: {
+								order_id: `o-${index}`,
+								client_order_id:
+									c.op === "place_maker" ? c.request.client_order_id : "",
+								status: "open",
+								filled_size_usdc: 0,
+								submitted_at: new Date(curMs).toISOString(),
+								bootId: "boot-sim",
+								attributes:
+									c.op === "place_maker"
+										? {
+												tokenId: c.request.token_id,
+												price: c.request.limit_price,
+												originalSize:
+													c.request.size_usdc / c.request.limit_price,
+												sizeMatched: 0,
+												side: "BUY",
+												outcome: c.request.outcome,
+											}
+										: {},
+							},
+						})),
+					};
+				},
+				async placeMaker() {
+					throw new Error("unused");
+				},
+				async cancel() {
+					return true;
+				},
+				async orders() {
+					return [];
+				},
+				async history() {
+					return [];
+				},
+				async balance() {
+					return {
+						cash: 1_000,
+						free: 1_000,
+						locked: 0,
+						starting_balance: 1_000,
+					};
+				},
+			};
+		};
+
+		const arm = resolveReplayConfig("RN1_V2");
+		let emittedSeedOrder = false;
+		const seedOncePlanner = {
+			plan: () => {
+				if (!emittedSeedOrder) {
+					emittedSeedOrder = true;
+					return {
+						status: "quoted" as const,
+						reason: "quoted" as const,
+						detail: null,
+						intents: [
+							{
+								tokenId: TOK_Y,
+								outcome: "Yes",
+								level: 0,
+								limitPrice: 0.45,
+								shares: 20,
+								sizeUsdc: 9.0,
+							},
+						],
+						quotes: [],
+						takes: [],
+						cancels: [],
+						diagnostics: {
+							fairA: 0.46,
+							hedgeCapBound: false,
+							hedgeLotsUnknown: false,
+						},
+					};
+				}
+				return {
+					status: "refused" as const,
+					reason: "no_game" as const,
+					detail: null,
+					intents: [],
+					quotes: [],
+					takes: [],
+					cancels: [],
+					diagnostics: {
+						fairA: null,
+						hedgeCapBound: false,
+						hedgeLotsUnknown: false,
+					},
+				};
+			},
+			gameStateKey: () => "sports",
+		};
+
+		// Baseline (disabled) omits simulated* fields completely.
+		const baseReport = await runCatalogReplay(
+			mkSimClient({ feePerLeg: 0.25 }),
+			mkMeta(),
+			[{ spec: "RN1_V2", config: arm.config, hash: arm.hash }],
+			seedOncePlanner,
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000, 300_000],
+				depthSampleMs: null,
+			},
+		);
+		expect(baseReport.arms[0]?.simulatedMergesCount).toBeUndefined();
+		expect(baseReport.arms[0]?.simulatedRecycledUsdc).toBeUndefined();
+
+		// Enabled full merge with buffer=0, min=20, gas=$0.01:
+		// 20 pairs retired: proceeds=$20.00, costRetired=$19.40, fees=$0.50, gas=$0.01 -> net=$0.09, recycled=$19.99.
+		emittedSeedOrder = false;
+		const simReport = await runCatalogReplay(
+			mkSimClient({ feePerLeg: 0.25 }),
+			mkMeta(),
+			[{ spec: "RN1_V2", config: arm.config, hash: arm.hash }],
+			seedOncePlanner,
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000, 300_000],
+				depthSampleMs: null,
+				mergeSim: {
+					enabled: true,
+					minMergeShares: 20,
+					safetyBufferShares: 0,
+					gasUsdPerMerge: 0.01,
+				},
+			},
+		);
+		const sa = simReport.arms[0];
+		expect(sa?.simulatedMergesCount).toBe(1);
+		expect(sa?.simulatedMergedPairs).toBeCloseTo(20, 6);
+		expect(sa?.simulatedMergeCostRetiredUsdc).toBeCloseTo(19.4, 6);
+		expect(sa?.simulatedMergeGasUsdc).toBeCloseTo(0.01, 6);
+		expect(sa?.simulatedRecycledUsdc).toBeCloseTo(19.99, 6);
+		expect(sa?.result.markets[0]?.feesUsdc).toBeCloseTo(0.5, 6);
+		expect(sa?.result.markets[0]?.costUsdc).toBeCloseTo(19.91, 6);
+		expect(sa?.result.markets[0]?.netUsdc).toBeCloseTo(0.09, 6);
+		expect(sa?.eventNets[0]?.net).toBeCloseTo(0.09, 6);
+
+		// gapUnknown cycle skips merge (0 merges when step 2 fails with 503 feed_gap_unknown).
+		emittedSeedOrder = false;
+		const gapReport = await runCatalogReplay(
+			mkSimClient({ gapOnSecond: true, feePerLeg: 0.25 }),
+			{ ...mkMeta(), endMs: t0 + 60_000 },
+			[{ spec: "RN1_V2", config: arm.config, hash: arm.hash }],
+			seedOncePlanner,
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000, 300_000],
+				depthSampleMs: null,
+				mergeSim: {
+					enabled: true,
+					minMergeShares: 20,
+					safetyBufferShares: 0,
+					gasUsdPerMerge: 0.01,
+				},
+			},
+		);
+		expect(gapReport.arms[0]?.simulatedMergesCount).toBe(0);
+
+		// CLI validation rejects invalid --sim-merge bounds.
+		expect(() =>
+			parseArgs([
+				"--config",
+				"RN1_V2",
+				"--sim-merge",
+				"--sim-merge-min-shares",
+				"0",
+			]),
+		).toThrow();
+		expect(() =>
+			parseArgs([
+				"--config",
+				"RN1_V2",
+				"--sim-merge",
+				"--sim-merge-buffer-shares",
+				"-0.1",
+			]),
+		).toThrow();
+
+		const jsonOut = buildCatalogReplayJson(simReport, {
+			queueMode: "queue_position",
+			cycleMs: 30_000,
+			startingBalanceUsdc: 1_000,
+			plannerDigest: "test-digest",
+		});
+		expect(jsonOut.arms[0]?.simulatedRecycledUsdc).toBeCloseTo(19.99, 6);
+	});
 });

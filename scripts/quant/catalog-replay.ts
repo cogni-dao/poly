@@ -87,6 +87,10 @@ interface Args {
 	startingBalanceUsdc: number | null;
 	sidecarPython: string | null;
 	jsonOut: string | null;
+	simMerge: boolean;
+	simMergeMinShares: number;
+	simMergeBufferShares: number;
+	simMergeGasUsd: number;
 }
 
 const COND_HEX_RE = /^0x[0-9a-f]{64}$/;
@@ -176,6 +180,10 @@ export function parseArgs(argv: readonly string[]): Args {
 		startingBalanceUsdc: null,
 		sidecarPython: null,
 		jsonOut: null,
+		simMerge: false,
+		simMergeMinShares: 20,
+		simMergeBufferShares: 0.1,
+		simMergeGasUsd: 0,
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const k = argv[i];
@@ -210,10 +218,35 @@ export function parseArgs(argv: readonly string[]): Args {
 			a.startingBalanceUsdc = Number(v());
 		else if (k === "--sidecar-python") a.sidecarPython = v();
 		else if (k === "--json-out") a.jsonOut = v();
+		else if (k === "--sim-merge") a.simMerge = true;
+		else if (k === "--sim-merge-min-shares") a.simMergeMinShares = Number(v());
+		else if (k === "--sim-merge-buffer-shares")
+			a.simMergeBufferShares = Number(v());
+		else if (k === "--sim-merge-gas-usd") a.simMergeGasUsd = Number(v());
 		else throw new Error(`unknown argument ${k}`);
 	}
 	if (a.jsonOut !== null && a.jsonOut.trim() === "") {
 		throw new Error("--json-out must be a non-empty file path");
+	}
+	if (a.simMerge) {
+		if (!(a.simMergeMinShares > 0) || !Number.isFinite(a.simMergeMinShares)) {
+			throw new Error(
+				"--sim-merge-min-shares must be a positive finite number",
+			);
+		}
+		if (
+			!(a.simMergeBufferShares >= 0) ||
+			!Number.isFinite(a.simMergeBufferShares)
+		) {
+			throw new Error(
+				"--sim-merge-buffer-shares must be a non-negative finite number",
+			);
+		}
+		if (!(a.simMergeGasUsd >= 0) || !Number.isFinite(a.simMergeGasUsd)) {
+			throw new Error(
+				"--sim-merge-gas-usd must be a non-negative finite number",
+			);
+		}
 	}
 	return a;
 }
@@ -244,6 +277,11 @@ export interface CatalogReplayJsonArm {
 	readonly modeledGrossRewardsUsdc?: number | null;
 	readonly scoringMinutes?: number;
 	readonly quotedMinutes?: number;
+	readonly simulatedMergesCount?: number;
+	readonly simulatedMergedPairs?: number;
+	readonly simulatedMergeCostRetiredUsdc?: number;
+	readonly simulatedMergeGasUsdc?: number;
+	readonly simulatedRecycledUsdc?: number;
 	readonly finalBalance: CatalogArmResult["finalBalance"];
 	readonly marketsWithFills: number;
 	readonly settledMarkets: number;
@@ -355,6 +393,23 @@ export function buildCatalogReplayJson(
 					: {}),
 				...(arm.quotedMinutes !== undefined
 					? { quotedMinutes: arm.quotedMinutes }
+					: {}),
+				...(arm.simulatedMergesCount !== undefined
+					? { simulatedMergesCount: arm.simulatedMergesCount }
+					: {}),
+				...(arm.simulatedMergedPairs !== undefined
+					? { simulatedMergedPairs: arm.simulatedMergedPairs }
+					: {}),
+				...(arm.simulatedMergeCostRetiredUsdc !== undefined
+					? {
+							simulatedMergeCostRetiredUsdc: arm.simulatedMergeCostRetiredUsdc,
+						}
+					: {}),
+				...(arm.simulatedMergeGasUsdc !== undefined
+					? { simulatedMergeGasUsdc: arm.simulatedMergeGasUsdc }
+					: {}),
+				...(arm.simulatedRecycledUsdc !== undefined
+					? { simulatedRecycledUsdc: arm.simulatedRecycledUsdc }
 					: {}),
 				finalBalance: arm.finalBalance,
 				marketsWithFills: r.markets.filter((m) => m.fills > 0).length,
@@ -550,6 +605,11 @@ function printArm(
 	if (isRewardsMaker || arm.modeledRewardsUsdc !== undefined) {
 		console.log(
 			`  modeled-rewards ${arm.spec}: net ${(arm.modeledRewardsUsdc ?? 0).toFixed(4)} USDC (gross ${(arm.modeledGrossRewardsUsdc ?? 0).toFixed(4)} USDC, $1/day UTC cliff) | scoringMinutes ${arm.scoringMinutes ?? 0} quotedMinutes ${arm.quotedMinutes ?? 0} (separate from settledNetUsdc)`,
+		);
+	}
+	if (arm.simulatedMergesCount !== undefined) {
+		console.log(
+			`  sim-merge ${arm.spec}: merges ${arm.simulatedMergesCount} pairs ${(arm.simulatedMergedPairs ?? 0).toFixed(2)} retired ${(arm.simulatedMergeCostRetiredUsdc ?? 0).toFixed(2)} gas ${(arm.simulatedMergeGasUsdc ?? 0).toFixed(4)} recycled ${(arm.simulatedRecycledUsdc ?? 0).toFixed(2)} USDC`,
 		);
 	}
 	console.log(
@@ -911,6 +971,16 @@ async function main(): Promise<void> {
 						markoutsMs: DEFAULT_CATALOG_REPLAY_OPTIONS.markoutsMs,
 						depthSampleMs: isRewardsMaker || allRewardsBand ? null : 500,
 						algorithmId: args.algorithmId,
+						...(args.simMerge
+							? {
+									mergeSim: {
+										enabled: true,
+										minMergeShares: args.simMergeMinShares,
+										safetyBufferShares: args.simMergeBufferShares,
+										gasUsdPerMerge: args.simMergeGasUsd,
+									},
+								}
+							: {}),
 					},
 				);
 			}),
@@ -994,6 +1064,15 @@ async function main(): Promise<void> {
 								scoringMinutes: 0,
 								quotedMinutes: 0,
 								dailyGrossRewardsByUtcDay: {},
+							}
+						: {}),
+					...(args.simMerge
+						? {
+								simulatedMergesCount: 0,
+								simulatedMergedPairs: 0,
+								simulatedMergeCostRetiredUsdc: 0,
+								simulatedMergeGasUsdc: 0,
+								simulatedRecycledUsdc: 0,
 							}
 						: {}),
 				})),

@@ -8,6 +8,7 @@
  * exposure read the planner's account facts come from.
  */
 import { randomUUID } from "node:crypto";
+import { polyMergeJobs } from "@cogni/db-schema/poly-merge-jobs";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { and, eq } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
@@ -118,7 +119,10 @@ async function harness() {
 		positionGapVersion?: string;
 		positionBranch?: string;
 		endDate?: string;
-		algorithmId?: string;
+		algorithmId?: string | null;
+		mode?: "live" | "paper";
+		marketId?: string;
+		filledSizeUsdc?: string;
 	}) {
 		const id = randomUUID();
 		const createdAt = new Date(Date.now() - row.ageMinutes * 60_000);
@@ -127,17 +131,20 @@ async function harness() {
 			createdByUserId: userId,
 			targetId: row.target ?? target,
 			fillId: id,
-			marketId: market,
+			marketId: row.marketId ?? market,
 			observedAt: createdAt,
 			clientOrderId: id,
 			orderId: row.orderId === undefined ? `ord-${id}` : row.orderId,
 			status: row.status,
-			mode: "paper",
+			mode: row.mode ?? "paper",
 			attributes: {
 				token_id: row.token ?? "101",
 				size_usdc: 2.35,
 				limit_price: 0.47,
 				quote_level: "0",
+				...(row.filledSizeUsdc !== undefined
+					? { filled_size_usdc: row.filledSizeUsdc }
+					: {}),
 				...(row.positionGapVersion
 					? { position_gap_version: row.positionGapVersion }
 					: {}),
@@ -151,7 +158,8 @@ async function harness() {
 			...(row.family === false
 				? {}
 				: {
-						algorithmId: row.algorithmId ?? FAMILY,
+						algorithmId:
+							row.algorithmId === undefined ? FAMILY : row.algorithmId,
 						algorithmVersionId: hash("a"),
 						configHash: hash("b"),
 						inputSnapshotId: hash("c"),
@@ -163,7 +171,49 @@ async function harness() {
 		});
 		return id;
 	}
-	return { db, userId, account, market, target, ledger, tenant, quote, seed };
+	async function seedMergeJob(job: {
+		billingAccountId?: string;
+		conditionId?: string;
+		yesPositionId?: string;
+		noPositionId?: string;
+		mergeAmountAtomic: string;
+		expectedUsdcAtomic?: string;
+		status?: string;
+		dryRun?: boolean;
+		confirmedAt?: Date | null;
+	}) {
+		const id = randomUUID();
+		await db.insert(polyMergeJobs).values({
+			id,
+			billingAccountId: job.billingAccountId ?? account,
+			funderAddress: `0x${"1".repeat(40)}`,
+			conditionId: (job.conditionId ?? conditionId).toLowerCase(),
+			yesPositionId: job.yesPositionId ?? "101",
+			noPositionId: job.noPositionId ?? "102",
+			protocol: "ctf",
+			flavor: "ctf-standard",
+			collateralToken: `0x${"2".repeat(40)}`,
+			mergeAmountAtomic: job.mergeAmountAtomic,
+			expectedUsdcAtomic: job.expectedUsdcAtomic ?? job.mergeAmountAtomic,
+			status: job.status ?? "confirmed",
+			dryRun: job.dryRun ?? false,
+			confirmedAt: job.confirmedAt === undefined ? new Date() : job.confirmedAt,
+		});
+		return id;
+	}
+	return {
+		db,
+		userId,
+		account,
+		conditionId,
+		market,
+		target,
+		ledger,
+		tenant,
+		quote,
+		seed,
+		seedMergeJob,
+	};
 }
 
 describe("market-maker ledger identity (real PostgreSQL)", () => {
@@ -926,5 +976,295 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 			algorithm_id: REWARDS_MAKER_QUOTE_ALGORITHM_ID,
 		});
 		expect(readExcluded).toEqual(excluded);
+	});
+
+	it("releases FIFO exposure caps for confirmed non-dry-run poly_merge_jobs on both appDb RLS and readDb, ignores non-confirmed/dry_run/cross-tenant/paper rows (task.1791071372)", async () => {
+		const h = await harness();
+		const otherAccount = randomUUID();
+		const otherUserId = randomUUID();
+		await h.db.insert(users).values({
+			id: otherUserId,
+			walletAddress: `0x${randomUUID().replaceAll("-", "").padEnd(40, "0")}`,
+		});
+		await h.db.insert(billingAccounts).values({
+			id: otherAccount,
+			ownerUserId: otherUserId,
+			balanceCredits: 0n,
+		});
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 30,
+			token: "101",
+			shares: "25",
+			price: "0.45",
+			filledSizeUsdc: "11.25",
+		});
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 25,
+			token: "102",
+			shares: "25",
+			price: "0.52",
+			filledSizeUsdc: "13.00",
+		});
+		// Ignored merge rows: dry_run=true, pending, submitted, cross-tenant.
+		await h.seedMergeJob({ mergeAmountAtomic: "5000000", dryRun: true });
+		await h.seedMergeJob({ mergeAmountAtomic: "5000000", status: "pending" });
+		await h.seedMergeJob({ mergeAmountAtomic: "5000000", status: "submitted" });
+		await h.seedMergeJob({
+			billingAccountId: otherAccount,
+			mergeAmountAtomic: "5000000",
+		});
+		// Valid sequential multi-merges: 10 sh + 10 sh = 20 sh retired, leaving 5 sh each.
+		await h.seedMergeJob({
+			mergeAmountAtomic: "10000000",
+			confirmedAt: new Date(Date.now() - 10 * 60_000),
+		});
+		await h.seedMergeJob({
+			mergeAmountAtomic: "10000000",
+			confirmedAt: new Date(Date.now() - 5 * 60_000),
+		});
+
+		const rlsExposure = await h.tenant.marketExposure(h.market, {
+			with_lots: true,
+		});
+		expect(rlsExposure).toHaveLength(2);
+		for (const row of rlsExposure) {
+			expect(row.executed_shares).toBeCloseTo(5, 6);
+			expect(row.lots?.[0]?.shares).toBeCloseTo(5, 6);
+		}
+
+		// Batched readDb path with mixed merged + zero-merge markets.
+		const unmergedCond = `0x${randomUUID().replaceAll("-", "")}`;
+		const unmergedMarket = `prediction-market:polymarket:${unmergedCond}`;
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 20,
+			marketId: unmergedMarket,
+			token: "201",
+			shares: "7",
+			price: "0.40",
+			filledSizeUsdc: "2.80",
+		});
+		const [mergedRead, unmergedRead] = await Promise.all([
+			h.ledger.readMakerMarketExposure({
+				billing_account_id: h.account,
+				created_by_user_id: h.userId,
+				market_id: h.market,
+				with_lots: true,
+			}),
+			h.ledger.readMakerMarketExposure({
+				billing_account_id: h.account,
+				created_by_user_id: h.userId,
+				market_id: unmergedMarket,
+				with_lots: false,
+			}),
+		]);
+		expect(mergedRead.map((r) => r.executed_shares)).toEqual([5, 5]);
+		expect(unmergedRead.map((r) => r.executed_shares)).toEqual([7]);
+
+		// Paper rows are never reduced.
+		const paperCond = `0x${randomUUID().replaceAll("-", "")}`;
+		const paperMarket = `prediction-market:polymarket:${paperCond}`;
+		await h.seed({
+			status: "filled",
+			mode: "paper",
+			ageMinutes: 20,
+			marketId: paperMarket,
+			token: "301",
+			shares: "20",
+			price: "0.45",
+			filledSizeUsdc: "9.00",
+		});
+		await h.seed({
+			status: "filled",
+			mode: "paper",
+			ageMinutes: 20,
+			marketId: paperMarket,
+			token: "302",
+			shares: "20",
+			price: "0.52",
+			filledSizeUsdc: "10.40",
+		});
+		await h.seedMergeJob({
+			conditionId: paperCond,
+			yesPositionId: "301",
+			noPositionId: "302",
+			mergeAmountAtomic: "20000000",
+			confirmedAt: new Date(Date.now() - 5 * 60_000),
+		});
+		const paperRead = await h.tenant.marketExposure(paperMarket);
+		expect(paperRead.map((r) => r.executed_shares)).toEqual([20, 20]);
+	});
+
+	it("preserves cross-midnight signed merged loss, >1.00 loss, temporal bounds, multi-algo ambiguity, and cutover attribution (task.1791071372)", async () => {
+		const h = await harness();
+		const since = new Date(Date.now() - 180 * 60_000);
+		const nightSince = new Date(Date.now() - 60 * 60_000);
+
+		// Cross-midnight profitable pair: YES @ 120m ago ($9.00), NO @ 30m ago ($10.40), merge 20 @ 20m ago -> -$0.60 both windows.
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 120,
+			token: "101",
+			shares: "20",
+			price: "0.45",
+			filledSizeUsdc: "9.00",
+		});
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 30,
+			token: "102",
+			shares: "20",
+			price: "0.52",
+			filledSizeUsdc: "10.40",
+		});
+		await h.seedMergeJob({
+			mergeAmountAtomic: "20000000",
+			expectedUsdcAtomic: "20000000",
+			confirmedAt: new Date(Date.now() - 20 * 60_000),
+		});
+		// Pre-risk_start merge must be ignored.
+		await h.seedMergeJob({
+			mergeAmountAtomic: "20000000",
+			confirmedAt: new Date(since.getTime() - 10 * 60_000),
+		});
+
+		const winRls = await h.tenant.algorithmExposureWindows({
+			algorithm_id: FAMILY,
+			since,
+			night_since: nightSince,
+		});
+		const winReadDb = await h.ledger.readMakerAlgorithmExposureWindows?.({
+			billing_account_id: h.account,
+			created_by_user_id: h.userId,
+			algorithm_id: FAMILY,
+			since,
+			night_since: nightSince,
+		});
+		for (const w of [winRls, winReadDb]) {
+			expect(w?.total).toEqual([]);
+			expect(w?.night).toEqual([]);
+			expect(w?.merged_realized_loss_usd).toBeCloseTo(-0.6, 6);
+			expect(w?.night_merged_realized_loss_usd).toBeCloseTo(-0.6, 6);
+		}
+
+		// > $1.00 losing merge ($9.00 + $11.40 = $20.40 vs $20.00 -> +$0.40 loss) on separate market.
+		const lossCond = `0x${randomUUID().replaceAll("-", "")}`;
+		const lossMarket = `prediction-market:polymarket:${lossCond}`;
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 150,
+			marketId: lossMarket,
+			token: "501",
+			shares: "20",
+			price: "0.45",
+			filledSizeUsdc: "9.00",
+		});
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 140,
+			marketId: lossMarket,
+			token: "502",
+			shares: "20",
+			price: "0.57",
+			filledSizeUsdc: "11.40",
+		});
+		await h.seedMergeJob({
+			conditionId: lossCond,
+			yesPositionId: "501",
+			noPositionId: "502",
+			mergeAmountAtomic: "20000000",
+			confirmedAt: new Date(nightSince.getTime() - 10 * 60_000),
+		});
+		const withLoss = await h.tenant.algorithmExposureWindows({
+			algorithm_id: FAMILY,
+			since,
+			night_since: nightSince,
+		});
+		expect(withLoss.merged_realized_loss_usd).toBeCloseTo(-0.2, 6);
+		expect(withLoss.night_merged_realized_loss_usd).toBeCloseTo(-0.6, 6);
+
+		// Multi-algo ambiguity (incl. legacy NULL algorithm_id) skips subtraction.
+		const ambigCond = `0x${randomUUID().replaceAll("-", "")}`;
+		const ambigMarket = `prediction-market:polymarket:${ambigCond}`;
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 20,
+			marketId: ambigMarket,
+			token: "601",
+			shares: "10",
+			price: "0.45",
+			filledSizeUsdc: "4.50",
+		});
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 20,
+			marketId: ambigMarket,
+			token: "602",
+			shares: "10",
+			price: "0.50",
+			filledSizeUsdc: "5.00",
+			algorithmId: null,
+			family: false,
+		});
+		await h.seedMergeJob({
+			conditionId: ambigCond,
+			yesPositionId: "601",
+			noPositionId: "602",
+			mergeAmountAtomic: "10000000",
+			confirmedAt: new Date(Date.now() - 5 * 60_000),
+		});
+		const ambigExp = await h.tenant.marketExposure(ambigMarket);
+		expect(ambigExp.map((r) => r.executed_shares)).toEqual([10, 10]);
+
+		// Cutover attribution allows pooled FAMILY + REWARDS_MAKER_QUOTE_ALGORITHM_ID under same target.
+		const cutCond = `0x${randomUUID().replaceAll("-", "")}`;
+		const cutMarket = `prediction-market:polymarket:${cutCond}`;
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 240,
+			marketId: cutMarket,
+			token: "701",
+			shares: "10",
+			price: "0.45",
+			filledSizeUsdc: "4.50",
+			algorithmId: REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+		});
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 20,
+			marketId: cutMarket,
+			token: "702",
+			shares: "10",
+			price: "0.52",
+			filledSizeUsdc: "5.20",
+			algorithmId: FAMILY,
+		});
+		await h.seedMergeJob({
+			conditionId: cutCond,
+			yesPositionId: "701",
+			noPositionId: "702",
+			mergeAmountAtomic: "10000000",
+			confirmedAt: new Date(Date.now() - 5 * 60_000),
+		});
+		const cutWin = await h.tenant.algorithmExposureWindows({
+			algorithm_id: FAMILY,
+			since,
+			night_since: nightSince,
+			include_rewards_maker_open: true,
+		});
+		expect(cutWin.total.filter((r) => r.market_id === cutMarket)).toEqual([]);
 	});
 });

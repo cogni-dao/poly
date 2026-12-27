@@ -268,6 +268,10 @@ export interface AlgorithmExposureRow {
 export interface AlgorithmExposureWindows {
 	night: AlgorithmExposureRow[];
 	total: AlgorithmExposureRow[];
+	/** Signed cumulative realized loss (positive = loss, negative = profit) from confirmed non-dry-run merges since `since` (task.1791071372). */
+	merged_realized_loss_usd?: number;
+	/** Signed realized loss from confirmed non-dry-run merges with `confirmed_at >= night_since`. */
+	night_merged_realized_loss_usd?: number;
 }
 
 /**

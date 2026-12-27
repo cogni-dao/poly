@@ -26,6 +26,7 @@
 
 import { withTenantScope } from "@cogni/db-client";
 import { polyOrderTrades } from "@cogni/db-schema/copy-trade";
+import { polyMergeJobs } from "@cogni/db-schema/poly-merge-jobs";
 import { toUserId, userActor } from "@cogni/ids";
 import {
 	polyAlgorithmInputSnapshots,
@@ -35,6 +36,7 @@ import {
 import type { OrderIntent, OwnOrderTrade } from "@cogni/poly-market-provider";
 import {
 	and,
+	asc,
 	count,
 	desc,
 	eq,
@@ -99,6 +101,11 @@ import {
 	type MakerReadClass,
 	type MakerReadTag,
 } from "./maker-read-gate";
+import {
+	applyConfirmedMergesFifo,
+	type ConfirmedMergeJob,
+	type TimedMergeableLot,
+} from "./merge-lot-reduction";
 
 import {
 	ALLOWED_QUOTE_POSITION_BRANCHES,
@@ -585,6 +592,106 @@ type AccountReadWant =
 			tokenIds: readonly string[];
 	  };
 
+const MERGE_LOT_DUST_EPS = 1e-9;
+
+function normalizeConditionIdFromMarketId(marketId: string): string {
+	return marketId
+		.trim()
+		.toLowerCase()
+		.replace(/^prediction-market:polymarket:/, "");
+}
+
+function normalizedMarketConditionSql() {
+	return sql<string>`regexp_replace(lower(${polyCopyTradeFills.marketId}), '^prediction-market:polymarket:', '')`;
+}
+
+function mergeLotAtSql() {
+	return sql<string>`(CASE
+ WHEN ${polyCopyTradeFills.attributes}->>'last_fill_increase_ms' ~ '^[0-9]{1,15}$'
+ THEN (${polyCopyTradeFills.attributes}->>'last_fill_increase_ms')::bigint
+ ELSE ceil(extract(epoch from ${polyCopyTradeFills.updatedAt})*1000)::bigint
+ END)`;
+}
+
+function mergeLotUsdcSql() {
+	return sql<string>`(CASE
+ WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+ THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
+ ELSE COALESCE(${polyCopyTradeFills.price} * ${polyCopyTradeFills.shares}, 0)
+ END)`;
+}
+
+function compareLotOrder(a: TimedMergeableLot, b: TimedMergeableLot): number {
+	return (
+		a.atMs - b.atMs ||
+		(a.clientOrderId < b.clientOrderId
+			? -1
+			: a.clientOrderId > b.clientOrderId
+				? 1
+				: 0)
+	);
+}
+
+async function readConfirmedMergeJobsByCondition(
+	db: PostgresJsDatabase<Record<string, unknown>>,
+	billingAccountId: string,
+	conditionIds: readonly string[],
+	minConfirmedAt?: Date,
+): Promise<Map<string, ConfirmedMergeJob[]>> {
+	const uniqueConds = [
+		...new Set(conditionIds.map((c) => c.trim().toLowerCase()).filter(Boolean)),
+	];
+	if (uniqueConds.length === 0) return new Map();
+	const rows: Array<{
+		id: string;
+		conditionId: string;
+		yesPositionId: string;
+		noPositionId: string;
+		mergeAmountAtomic: string;
+		expectedUsdcAtomic: string;
+		confirmedAt: Date | null;
+	}> = await db
+		.select({
+			id: polyMergeJobs.id,
+			conditionId: polyMergeJobs.conditionId,
+			yesPositionId: polyMergeJobs.yesPositionId,
+			noPositionId: polyMergeJobs.noPositionId,
+			mergeAmountAtomic: polyMergeJobs.mergeAmountAtomic,
+			expectedUsdcAtomic: polyMergeJobs.expectedUsdcAtomic,
+			confirmedAt: polyMergeJobs.confirmedAt,
+		})
+		.from(polyMergeJobs)
+		.where(
+			and(
+				eq(polyMergeJobs.billingAccountId, billingAccountId),
+				inArray(polyMergeJobs.conditionId, uniqueConds),
+				eq(polyMergeJobs.status, "confirmed"),
+				eq(polyMergeJobs.dryRun, false),
+				sql`${polyMergeJobs.confirmedAt} IS NOT NULL`,
+				...(minConfirmedAt !== undefined
+					? [gte(polyMergeJobs.confirmedAt, minConfirmedAt)]
+					: []),
+			),
+		)
+		.orderBy(asc(polyMergeJobs.confirmedAt), asc(polyMergeJobs.id));
+	const map = new Map<string, ConfirmedMergeJob[]>();
+	for (const row of rows) {
+		if (!row.confirmedAt) continue;
+		const cond = row.conditionId.toLowerCase();
+		const list = map.get(cond) ?? [];
+		list.push({
+			id: row.id,
+			yesPositionId: row.yesPositionId,
+			noPositionId: row.noPositionId,
+			mergeAmountAtomic: row.mergeAmountAtomic,
+			expectedUsdcAtomic: row.expectedUsdcAtomic,
+			confirmedAtMs: row.confirmedAt.getTime(),
+		});
+		map.set(cond, list);
+	}
+	return map;
+}
+
 const nullText = sql<string | null>`NULL::text`;
 
 function accountReadStatement(
@@ -892,6 +999,16 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 										billingAccountId,
 										members.map((m) => m.want),
 									);
+									if (members.some((m) => m.want.kind === "exposure")) {
+										rows = await applyConfirmedMergesToAccountReadRows(
+											deps.readDb,
+											billingAccountId,
+											rows,
+											members.some(
+												(m) => m.want.kind === "exposure" && m.want.withLots,
+											),
+										);
+									}
 								} catch (err) {
 									// Reject first: a throwing logger must never leave a member waiting.
 									for (const m of members) m.fail(err);
@@ -1660,6 +1777,291 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		}
 	}
 
+	function logMergeReducerWarnings(
+		billingAccountId: string,
+		conditionId: string,
+		res: {
+			exceedsOpenLotsCount: number;
+			anomalousCostCount: number;
+			invalidProceedsCount: number;
+		},
+	) {
+		if (res.exceedsOpenLotsCount > 0) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_LEDGER_MERGE_EXCEEDS_OPEN_LOTS,
+					errorCode: "merge_exceeds_open_lots",
+					billing_account_id: billingAccountId,
+					condition_id: conditionId,
+					count: res.exceedsOpenLotsCount,
+				},
+				"confirmed merge amount exceeds open paired lots; clamping retirement",
+			);
+		}
+		if (res.anomalousCostCount > 0) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_LEDGER_MERGE_RETIRED_COST_ANOMALOUS,
+					errorCode: "merge_retired_cost_anomalous",
+					billing_account_id: billingAccountId,
+					condition_id: conditionId,
+					count: res.anomalousCostCount,
+				},
+				"confirmed merge retired lot with missing/non-positive cost; clamping job loss >= 0",
+			);
+		}
+		if (res.invalidProceedsCount > 0) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_LEDGER_MERGE_RETIRED_COST_ANOMALOUS,
+					errorCode: "merge_invalid_proceeds",
+					billing_account_id: billingAccountId,
+					condition_id: conditionId,
+					count: res.invalidProceedsCount,
+				},
+				"confirmed merge had invalid atomic amount or proceeds; skipping credit",
+			);
+		}
+	}
+
+	async function computeMarketMergeAdjustments(
+		db: AnyDb,
+		billingAccountId: string,
+		conditionIds: readonly string[],
+	): Promise<
+		Map<
+			string,
+			{
+				holderKey: string;
+				retiredSharesByToken: Map<string, number>;
+				retiredCostByToken: Map<string, number>;
+				liveOrigSharesByToken: Map<string, number>;
+				remainingByToken: Map<string, TimedMergeableLot[]>;
+			}
+		>
+	> {
+		const jobsByCond = await readConfirmedMergeJobsByCondition(
+			db,
+			billingAccountId,
+			conditionIds,
+		);
+		const adjustments = new Map<
+			string,
+			{
+				holderKey: string;
+				retiredSharesByToken: Map<string, number>;
+				retiredCostByToken: Map<string, number>;
+				liveOrigSharesByToken: Map<string, number>;
+				remainingByToken: Map<string, TimedMergeableLot[]>;
+			}
+		>();
+		if (jobsByCond.size === 0) return adjustments;
+
+		const mergedConds = [...jobsByCond.keys()];
+		const lotAt = mergeLotAtSql();
+		const lotUsdc = mergeLotUsdcSql();
+		const tokenId = sql<
+			string | null
+		>`${polyCopyTradeFills.attributes}->>'token_id'`;
+		const fillRows: Array<{
+			marketId: string;
+			targetId: string;
+			algorithmId: string | null;
+			tokenId: string | null;
+			clientOrderId: string;
+			shares: string | null;
+			lotUsdc: string;
+			lotAt: string;
+			createdAt: Date;
+		}> = await db
+			.select({
+				marketId: polyCopyTradeFills.marketId,
+				targetId: polyCopyTradeFills.targetId,
+				algorithmId: polyCopyTradeFills.algorithmId,
+				tokenId,
+				clientOrderId: polyCopyTradeFills.clientOrderId,
+				shares: polyCopyTradeFills.shares,
+				lotUsdc,
+				lotAt,
+				createdAt: polyCopyTradeFills.createdAt,
+			})
+			.from(polyCopyTradeFills)
+			.where(
+				and(
+					eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+					inArray(normalizedMarketConditionSql(), mergedConds),
+					sql`${polyCopyTradeFills.mode} = 'live'`,
+					notPositionTerminal,
+					sql`${polyCopyTradeFills.shares} > 0`,
+				),
+			)
+			.orderBy(asc(lotAt), asc(polyCopyTradeFills.clientOrderId));
+
+		const rowsByCond = new Map<string, typeof fillRows>();
+		for (const r of fillRows) {
+			const cond = normalizeConditionIdFromMarketId(r.marketId);
+			const list = rowsByCond.get(cond) ?? [];
+			list.push(r);
+			rowsByCond.set(cond, list);
+		}
+
+		for (const cond of mergedConds) {
+			const condJobs = jobsByCond.get(cond) ?? [];
+			const condRows = rowsByCond.get(cond) ?? [];
+			if (condRows.length === 0) continue;
+
+			const holders = new Set<string>();
+			let minOpenLotCreatedAtMs = Number.POSITIVE_INFINITY;
+			for (const r of condRows) {
+				holders.add(`${r.targetId}\0${r.algorithmId ?? ""}`);
+				const createdMs = r.createdAt.getTime();
+				if (createdMs < minOpenLotCreatedAtMs)
+					minOpenLotCreatedAtMs = createdMs;
+			}
+			if (holders.size !== 1) {
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_LEDGER_MERGE_ATTRIBUTION_AMBIGUOUS,
+						errorCode: "merge_attribution_ambiguous",
+						billing_account_id: billingAccountId,
+						condition_id: cond,
+						holder_count: holders.size,
+					},
+					"skipping confirmed merge subtraction due to multiple live holders",
+				);
+				continue;
+			}
+			const eligibleJobs = condJobs.filter(
+				(j) => j.confirmedAtMs >= minOpenLotCreatedAtMs,
+			);
+			if (eligibleJobs.length === 0) continue;
+
+			const holderKey = [...holders][0] as string;
+			const lotsByToken = new Map<string, TimedMergeableLot[]>();
+			const liveOrigSharesByToken = new Map<string, number>();
+			for (const r of condRows) {
+				if (!r.tokenId) continue;
+				const s = Number(r.shares ?? 0);
+				if (!(s > 0) || !Number.isFinite(s)) continue;
+				const u = Number(r.lotUsdc);
+				const a = Number(r.lotAt);
+				const lots = lotsByToken.get(r.tokenId) ?? [];
+				lots.push({
+					shares: s,
+					costUsdc: u,
+					atMs: Number.isFinite(a) ? a : r.createdAt.getTime(),
+					clientOrderId: r.clientOrderId,
+					createdAtMs: r.createdAt.getTime(),
+				});
+				lotsByToken.set(r.tokenId, lots);
+				liveOrigSharesByToken.set(
+					r.tokenId,
+					(liveOrigSharesByToken.get(r.tokenId) ?? 0) + s,
+				);
+			}
+			for (const lots of lotsByToken.values()) lots.sort(compareLotOrder);
+
+			const res = applyConfirmedMergesFifo({
+				lotsByToken,
+				jobs: eligibleJobs,
+			});
+			logMergeReducerWarnings(billingAccountId, cond, res);
+			if (res.appliedJobs === 0) continue;
+			adjustments.set(cond, {
+				holderKey,
+				retiredSharesByToken: res.retiredSharesByToken,
+				retiredCostByToken: res.retiredCostByToken,
+				liveOrigSharesByToken,
+				remainingByToken: res.remainingByToken,
+			});
+		}
+		return adjustments;
+	}
+
+	async function applyConfirmedMergesToAccountReadRows(
+		db: AnyDb,
+		billingAccountId: string,
+		rows: AccountReadRow[],
+		withLots: boolean,
+	): Promise<AccountReadRow[]> {
+		const conditionIds = rows
+			.filter((r) => r.k === "e" && r.mk !== null)
+			.map((r) => normalizeConditionIdFromMarketId(r.mk as string));
+		if (conditionIds.length === 0) return rows;
+		const adjustments = await computeMarketMergeAdjustments(
+			db,
+			billingAccountId,
+			conditionIds,
+		);
+		if (adjustments.size === 0) return rows;
+
+		const out: AccountReadRow[] = [];
+		for (const row of rows) {
+			if (row.k !== "e" || !row.mk || !row.tk) {
+				out.push(row);
+				continue;
+			}
+			const cond = normalizeConditionIdFromMarketId(row.mk);
+			const adj = adjustments.get(cond);
+			const holderKey = `${row.tg ?? ""}\0${row.a[0] ?? ""}`;
+			if (!adj || adj.holderKey !== holderKey) {
+				out.push(row);
+				continue;
+			}
+			const retiredShares = adj.retiredSharesByToken.get(row.tk) ?? 0;
+			if (!(retiredShares > 0)) {
+				out.push(row);
+				continue;
+			}
+			const origShares = Number(row.a[1] ?? "0");
+			const origUsdc = Number(row.a[2] ?? "0");
+			const openOrders = Number(row.a[3] ?? "0");
+			const retiredCost = adj.retiredCostByToken.get(row.tk) ?? 0;
+			const rawNextShares = Math.max(0, origShares - retiredShares);
+			const nextShares =
+				rawNextShares <= MERGE_LOT_DUST_EPS ? 0 : rawNextShares;
+			const nextUsdc =
+				nextShares === 0 ? 0 : Math.max(0, origUsdc - retiredCost);
+			if (nextShares <= 0 && openOrders <= 0) continue;
+
+			const liveOrig = adj.liveOrigSharesByToken.get(row.tk) ?? 0;
+			let nextLots: string | null = row.a[5] ?? null;
+			if (withLots) {
+				if (Math.abs(origShares - liveOrig) <= 1e-6) {
+					const rem = adj.remainingByToken.get(row.tk) ?? [];
+					nextLots =
+						rem.length > 0
+							? JSON.stringify(
+									rem.map((l) => ({
+										s: String(l.shares),
+										u: String(l.costUsdc),
+										a: String(l.atMs),
+										c: l.clientOrderId,
+									})),
+								)
+							: null;
+				} else {
+					// Mixed paper+live row: never emit un-reconciled lots (fail closed).
+					nextLots = null;
+				}
+			}
+			const nextA: AccountReadRow["a"] = [
+				row.a[0] ?? null,
+				String(nextShares),
+				String(nextUsdc),
+				row.a[3] ?? null,
+				row.a[4] ?? null,
+				nextLots,
+				row.a[6] ?? null,
+				row.a[7] ?? null,
+				row.a[8] ?? null,
+				row.a[9] ?? null,
+			];
+			out.push({ ...row, a: nextA });
+		}
+		return out;
+	}
+
 	/** task.1791071054 — bounded per-(tenant, market) grouped read. */
 	async function marketExposureImpl(
 		db: AnyDb,
@@ -1702,7 +2104,56 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				tokenId,
 			)
 			.having(sql`${executedShares} > 0 OR ${openOrders} > 0`);
-		return rows.map(exposureRowOf);
+		const mapped = rows.map(exposureRowOf);
+		if (mapped.length === 0) return mapped;
+		const adjustments = await computeMarketMergeAdjustments(
+			db,
+			billingAccountId,
+			[normalizeConditionIdFromMarketId(marketId)],
+		);
+		const adj = adjustments.get(normalizeConditionIdFromMarketId(marketId));
+		if (!adj) return mapped;
+
+		const out: MarketExposureRow[] = [];
+		for (const row of mapped) {
+			const holderKey = `${row.target_id}\0${row.algorithm_id ?? ""}`;
+			if (adj.holderKey !== holderKey || !row.token_id) {
+				out.push(row);
+				continue;
+			}
+			const retiredShares = adj.retiredSharesByToken.get(row.token_id) ?? 0;
+			if (!(retiredShares > 0)) {
+				out.push(row);
+				continue;
+			}
+			const retiredCost = adj.retiredCostByToken.get(row.token_id) ?? 0;
+			const rawNextShares = Math.max(0, row.executed_shares - retiredShares);
+			const nextShares =
+				rawNextShares <= MERGE_LOT_DUST_EPS ? 0 : rawNextShares;
+			const nextUsdc =
+				nextShares === 0 ? 0 : Math.max(0, row.executed_usdc - retiredCost);
+			if (nextShares <= 0 && row.open_orders <= 0) continue;
+
+			const liveOrig = adj.liveOrigSharesByToken.get(row.token_id) ?? 0;
+			const isPureLive = Math.abs(row.executed_shares - liveOrig) <= 1e-6;
+			const { lots: _droppedLots, ...rowWithoutLots } = row;
+			out.push({
+				...rowWithoutLots,
+				executed_shares: nextShares,
+				executed_usdc: nextUsdc,
+				...(withLots && isPureLive
+					? {
+							lots: (adj.remainingByToken.get(row.token_id) ?? []).map((l) => ({
+								shares: l.shares,
+								costUsdc: l.costUsdc,
+								atMs: l.atMs,
+								clientOrderId: l.clientOrderId,
+							})),
+						}
+					: {}),
+			});
+		}
+		return out;
 	}
 
 	/**
@@ -1826,7 +2277,235 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				});
 			}
 		}
-		return { night, total };
+		if (total.length === 0) return { night, total };
+
+		const conditionIds = total.map((r) =>
+			normalizeConditionIdFromMarketId(r.market_id),
+		);
+		const jobsByCond = await readConfirmedMergeJobsByCondition(
+			db,
+			billingAccountId,
+			conditionIds,
+			args.since,
+		);
+		if (jobsByCond.size === 0) return { night, total };
+
+		const mergedConds = [...jobsByCond.keys()];
+		const filledSizeUsdc = sql`CASE
+      WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+        THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
+      ELSE 0
+    END`;
+		const sharesExpr = sql`COALESCE(${polyCopyTradeFills.shares}, 0)`;
+		const openOrPartialCanceled = sql`(
+      ${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'filled')
+      OR (
+        ${polyCopyTradeFills.status} = 'canceled'
+        AND (${sharesExpr} > 0 OR ${filledSizeUsdc} > 0)
+      )
+    )`;
+		const windowFilter = args.include_rewards_maker_open
+			? sql`(
+          (${polyCopyTradeFills.algorithmId} = ${args.algorithm_id} AND ${polyCopyTradeFills.createdAt} >= ${args.since.toISOString()}::timestamptz)
+          OR (
+            ${polyCopyTradeFills.algorithmId} = ${REWARDS_MAKER_QUOTE_ALGORITHM_ID}
+            AND ${openOrPartialCanceled}
+            AND ${notPositionTerminal}
+          )
+        )`
+			: sql`(${polyCopyTradeFills.algorithmId} = ${args.algorithm_id} AND ${polyCopyTradeFills.createdAt} >= ${args.since.toISOString()}::timestamptz)`;
+		const lotAt = mergeLotAtSql();
+		const lotUsdc = mergeLotUsdcSql();
+		const tokenId = sql<
+			string | null
+		>`${polyCopyTradeFills.attributes}->>'token_id'`;
+		const lotRows: Array<{
+			marketId: string;
+			targetId: string;
+			algorithmId: string | null;
+			tokenId: string | null;
+			clientOrderId: string;
+			shares: string | null;
+			lotUsdc: string;
+			lotAt: string;
+			createdAt: Date;
+			inWindow: boolean;
+		}> = await db
+			.select({
+				marketId: polyCopyTradeFills.marketId,
+				targetId: polyCopyTradeFills.targetId,
+				algorithmId: polyCopyTradeFills.algorithmId,
+				tokenId,
+				clientOrderId: polyCopyTradeFills.clientOrderId,
+				shares: polyCopyTradeFills.shares,
+				lotUsdc,
+				lotAt,
+				createdAt: polyCopyTradeFills.createdAt,
+				inWindow: sql<boolean>`(${windowFilter})::boolean`,
+			})
+			.from(polyCopyTradeFills)
+			.where(
+				and(
+					eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+					inArray(normalizedMarketConditionSql(), mergedConds),
+					sql`${polyCopyTradeFills.mode} = 'live'`,
+					sql`(${windowFilter} OR (${notPositionTerminal} AND ${sharesExpr} > 0))`,
+				),
+			)
+			.orderBy(asc(lotAt), asc(polyCopyTradeFills.clientOrderId));
+
+		const rowsByCond = new Map<string, typeof lotRows>();
+		for (const r of lotRows) {
+			const cond = normalizeConditionIdFromMarketId(r.marketId);
+			const list = rowsByCond.get(cond) ?? [];
+			list.push(r);
+			rowsByCond.set(cond, list);
+		}
+
+		const remTotalShares = new Map<string, number>();
+		const remTotalCost = new Map<string, number>();
+		const remNightShares = new Map<string, number>();
+		const remNightCost = new Map<string, number>();
+		let mergedRealizedLossUsd = 0;
+		let nightMergedRealizedLossUsd = 0;
+		let anyApplied = false;
+
+		const addDelta = (map: Map<string, number>, k: string, v: number) => {
+			if (v > 0) map.set(k, (map.get(k) ?? 0) + v);
+		};
+
+		for (const cond of mergedConds) {
+			const condRows = rowsByCond.get(cond) ?? [];
+			const condJobs = jobsByCond.get(cond) ?? [];
+			if (condRows.length === 0 || condJobs.length === 0) continue;
+
+			if (condRows.some((r) => !r.inWindow)) {
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_LEDGER_MERGE_PRE_WINDOW_AMBIGUOUS,
+						errorCode: "merge_pre_window_ambiguous",
+						billing_account_id: billingAccountId,
+						condition_id: cond,
+					},
+					"skipping confirmed merge subtraction due to open live lots outside risk window",
+				);
+				continue;
+			}
+
+			const holders = new Set<string>();
+			const targets = new Set<string>();
+			const algos = new Set<string>();
+			const lotsByToken = new Map<string, TimedMergeableLot[]>();
+
+			for (const r of condRows) {
+				const s = Number(r.shares ?? 0);
+				if (!(s > 0) || !Number.isFinite(s)) continue;
+				const algoNorm = r.algorithmId ?? "";
+				holders.add(`${r.targetId}\0${algoNorm}`);
+				targets.add(r.targetId);
+				algos.add(algoNorm);
+				if (!r.tokenId) continue;
+				const u = Number(r.lotUsdc);
+				const a = Number(r.lotAt);
+				const lots = lotsByToken.get(r.tokenId) ?? [];
+				lots.push({
+					shares: s,
+					costUsdc: u,
+					atMs: Number.isFinite(a) ? a : r.createdAt.getTime(),
+					clientOrderId: r.clientOrderId,
+					createdAtMs: r.createdAt.getTime(),
+				});
+				lotsByToken.set(r.tokenId, lots);
+			}
+
+			if (holders.size === 0) continue;
+			const allowedAttribution = args.include_rewards_maker_open
+				? targets.size === 1 &&
+					[...algos].every(
+						(a) =>
+							a === args.algorithm_id || a === REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+					)
+				: holders.size === 1 && [...algos][0] === args.algorithm_id;
+			if (!allowedAttribution) {
+				log.warn(
+					{
+						event: EVENT_NAMES.POLY_LEDGER_MERGE_ATTRIBUTION_AMBIGUOUS,
+						errorCode: "merge_attribution_ambiguous",
+						billing_account_id: billingAccountId,
+						condition_id: cond,
+						holder_count: holders.size,
+						target_count: targets.size,
+					},
+					"skipping confirmed merge subtraction in algorithmExposureWindows due to ambiguous attribution",
+				);
+				continue;
+			}
+
+			for (const lots of lotsByToken.values()) lots.sort(compareLotOrder);
+			const res = applyConfirmedMergesFifo({
+				lotsByToken,
+				jobs: condJobs,
+				nightSinceMs: args.night_since.getTime(),
+			});
+			logMergeReducerWarnings(billingAccountId, cond, res);
+			if (res.appliedJobs === 0) continue;
+			anyApplied = true;
+			mergedRealizedLossUsd += res.totalMergedLossUsd;
+			nightMergedRealizedLossUsd += res.nightMergedLossUsd;
+
+			for (const [tk, v] of res.retiredSharesByToken)
+				addDelta(remTotalShares, `${cond}\0${tk}`, v);
+			for (const [tk, v] of res.retiredCostByToken)
+				addDelta(remTotalCost, `${cond}\0${tk}`, v);
+			for (const [tk, v] of res.retiredNightSharesByToken)
+				addDelta(remNightShares, `${cond}\0${tk}`, v);
+			for (const [tk, v] of res.retiredNightCostByToken)
+				addDelta(remNightCost, `${cond}\0${tk}`, v);
+		}
+
+		if (!anyApplied) return { night, total };
+
+		const subtractRows = (
+			inputRows: AlgorithmExposureRow[],
+			deltaShares: Map<string, number>,
+			deltaCost: Map<string, number>,
+		): AlgorithmExposureRow[] => {
+			const out: AlgorithmExposureRow[] = [];
+			for (const row of inputRows) {
+				if (!row.token_id) {
+					out.push(row);
+					continue;
+				}
+				const key = `${normalizeConditionIdFromMarketId(row.market_id)}\0${row.token_id}`;
+				const takeShares = deltaShares.get(key) ?? 0;
+				if (!(takeShares > 0)) {
+					out.push(row);
+					continue;
+				}
+				const appliedShares = Math.min(row.executed_shares, takeShares);
+				const takeCost = deltaCost.get(key) ?? 0;
+				const appliedCost = Math.min(row.executed_usdc, takeCost);
+				deltaShares.set(key, Math.max(0, takeShares - appliedShares));
+				deltaCost.set(key, Math.max(0, takeCost - appliedCost));
+				const rawNextShares = Math.max(0, row.executed_shares - appliedShares);
+				const nextShares =
+					rawNextShares <= MERGE_LOT_DUST_EPS ? 0 : rawNextShares;
+				if (nextShares <= 0) continue;
+				out.push({
+					...row,
+					executed_shares: nextShares,
+					executed_usdc: Math.max(0, row.executed_usdc - appliedCost),
+				});
+			}
+			return out;
+		};
+
+		return {
+			night: subtractRows(night, remNightShares, remNightCost),
+			total: subtractRows(total, remTotalShares, remTotalCost),
+			merged_realized_loss_usd: mergedRealizedLossUsd,
+			night_merged_realized_loss_usd: nightMergedRealizedLossUsd,
+		};
 	}
 
 	/**
