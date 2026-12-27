@@ -1932,12 +1932,13 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						eventSlug: candidate.eventSlug,
 						tokens: candidate.assignment.tokens,
 						sportsMarketType: null,
+						// Treat missing metadata (`null`) as unknown, not false, so
+						// `factsReadinessFailure()` returns `metadata_unavailable` ->
+						// `delayed_start_grace` until both tokens resolve (wia-d3df373b).
 						acceptingOrders:
-							currentFacts !== null &&
-							currentFacts.tokens.length > 0 &&
-							currentFacts.tokens.every(
-								(t) => t.metadata?.acceptingOrders === true,
-							),
+							currentFacts?.tokens.some(
+								(t) => t.metadata?.acceptingOrders === false,
+							) !== true,
 						closed: currentFacts?.game?.ended === true,
 						endDate: Number.isFinite(candidate.endMs)
 							? new Date(candidate.endMs).toISOString()

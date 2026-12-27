@@ -2780,6 +2780,8 @@ function createContainer(): Container {
 				> => {
 					const laneLabel = `${deployEnvironment}:r${control.revision}`;
 					let sources: { close(): Promise<void> } | null = null;
+					let metarFeed: import("@/adapters/server/market-data/metar-weather-feed").MetarWeatherFeed | null =
+						null;
 					try {
 						const parsedPolicy = MarketMakerControlPolicySchema.safeParse(
 							control.config,
@@ -2912,7 +2914,7 @@ function createContainer(): Container {
 						}
 						const isRewardsUniverse =
 							resolvedLane.market.kind === "rewards_ranked_universe";
-						const metarFeed = isRewardsUniverse
+						metarFeed = isRewardsUniverse
 							? metarFeedModule.createMetarWeatherFeed({
 									logger: providerLog,
 									now: Date.now,
@@ -3290,6 +3292,7 @@ function createContainer(): Container {
 						};
 					} catch (err: unknown) {
 						await sources?.close().catch(() => {});
+						metarFeed?.close();
 						log.error(
 							{
 								event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,

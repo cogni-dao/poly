@@ -672,5 +672,158 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 			expect(recovery.has("cond-1")).toBe(true);
 			await restoredLane.stop();
 		});
+
+		it("waits on unloaded metadata === null instead of discarding, then enters once metadata resolves, and still drops explicit acceptingOrders: false (wia-d3df373b)", async () => {
+			let clock = NOW;
+			const raceStarted: string[] = [];
+			const listeners = new Map<string, (at: number) => void>();
+			let factsState: MarketMakerMarketFacts | null = {
+				...makeValidFacts("cond-race", NOW),
+				tokens: TOKENS.map((t) => ({
+					tokenId: t.tokenId,
+					outcome: t.outcome,
+					book: {
+						bestBid: 0.48,
+						bestBidShares: 25,
+						bestAsk: 0.52,
+						bestAskShares: 30,
+						observedAtMs: NOW,
+					},
+					metadata: null,
+				})),
+			};
+			const raceLane = startMarketMakerLane({
+				lane: {
+					lane: "candidate-a:r101-meta-race",
+					billingAccountId: "acct-1",
+					createdByUserId: "user-1",
+					venue: "paper",
+					market: {
+						kind: "rewards_ranked_universe",
+						version: "rewards-ranker/v3",
+						scoringSlotCapUsd: 50,
+					},
+					config: REWARDS_CONFIG,
+					maxMarkets: 2,
+				},
+				listGameMarkets: async () => [],
+				listUniverse: async () => ({
+					markets: [makeRewardsMarket({ conditionId: "cond-race" })],
+					truncatedByType: {},
+					pageCapRows: null,
+				}),
+				readConditionTokens: async () => [...TOKENS],
+				createFeed: (assignment) => ({
+					current: () => factsState,
+					subscribe: (onChange) => {
+						listeners.set(assignment.conditionId, onChange);
+						return () => listeners.delete(assignment.conditionId);
+					},
+					bookQuality: () => ({ "yes-1": null, "no-1": null }),
+					refresh: async () => {
+						listeners.get(assignment.conditionId)?.(clock);
+					},
+					stop: () => {},
+				}),
+				captureExecution: () => () => true,
+				startJob: (assignment) => {
+					raceStarted.push(assignment.conditionId);
+					return { stop: async () => {} };
+				},
+				logger: noopLogger,
+				now: () => clock,
+				monotonicNow: () => 0,
+				selectEveryMs: 60_000,
+			});
+
+			await raceLane.recoveryReady;
+			await raceLane.setExecution(true);
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			// Metadata still null: must NOT discard and must NOT enter yet.
+			expect(raceStarted).toEqual([]);
+
+			// One token resolves metadata=true, second still null -> still waits.
+			clock = NOW + 10;
+			const partialFacts = makeValidFacts("cond-race", clock);
+			factsState = {
+				...partialFacts,
+				tokens: partialFacts.tokens.map((t, idx) =>
+					idx === 1 ? { ...t, metadata: null } : t,
+				),
+			};
+			listeners.get("cond-race")?.(clock);
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			expect(raceStarted).toEqual([]);
+
+			// Both tokens resolve metadata acceptingOrders: true -> enters cleanly!
+			clock = NOW + 20;
+			factsState = makeValidFacts("cond-race", clock);
+			listeners.get("cond-race")?.(clock);
+			await vi.waitFor(() => expect(raceStarted).toEqual(["cond-race"]));
+			await raceLane.stop();
+
+			// Explicit acceptingOrders: false must still drop immediately.
+			const closedStarted: string[] = [];
+			const closedListeners = new Map<string, (at: number) => void>();
+			const closedLane = startMarketMakerLane({
+				lane: {
+					lane: "candidate-a:r102-explicit-false",
+					billingAccountId: "acct-1",
+					createdByUserId: "user-1",
+					venue: "paper",
+					market: {
+						kind: "rewards_ranked_universe",
+						version: "rewards-ranker/v3",
+						scoringSlotCapUsd: 50,
+					},
+					config: REWARDS_CONFIG,
+					maxMarkets: 2,
+				},
+				listGameMarkets: async () => [],
+				listUniverse: async () => ({
+					markets: [makeRewardsMarket({ conditionId: "cond-closed" })],
+					truncatedByType: {},
+					pageCapRows: null,
+				}),
+				readConditionTokens: async () => [...TOKENS],
+				createFeed: (assignment) => ({
+					current: () => ({
+						...makeValidFacts(assignment.conditionId, NOW),
+						tokens: makeValidFacts(assignment.conditionId, NOW).tokens.map(
+							(t, idx) =>
+								idx === 1 && t.metadata
+									? {
+											...t,
+											metadata: { ...t.metadata, acceptingOrders: false },
+										}
+									: t,
+						),
+					}),
+					subscribe: (onChange) => {
+						closedListeners.set(assignment.conditionId, onChange);
+						return () => closedListeners.delete(assignment.conditionId);
+					},
+					bookQuality: () => ({ "yes-1": null, "no-1": null }),
+					refresh: async () => {
+						closedListeners.get(assignment.conditionId)?.(NOW);
+					},
+					stop: () => {},
+				}),
+				captureExecution: () => () => true,
+				startJob: (assignment) => {
+					closedStarted.push(assignment.conditionId);
+					return { stop: async () => {} };
+				},
+				logger: noopLogger,
+				now: () => NOW,
+				monotonicNow: () => 0,
+				selectEveryMs: 60_000,
+			});
+			await closedLane.recoveryReady;
+			await closedLane.setExecution(true);
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			expect(closedStarted).toEqual([]);
+			await closedLane.stop();
+		});
 	});
 });

@@ -40,9 +40,11 @@ export function parseTopFromRestBook(payload: unknown): RestBookTop | null {
 		bids?: Array<{ price?: unknown; size?: unknown }>;
 		asks?: Array<{ price?: unknown; size?: unknown }>;
 	};
+	const bids = Array.isArray(record.bids) ? record.bids : [];
+	const asks = Array.isArray(record.asks) ? record.asks : [];
 	let bestBid = Number.NEGATIVE_INFINITY;
 	let bestBidShares = 0;
-	for (const level of record.bids ?? []) {
+	for (const level of bids) {
 		const price = Number(level.price);
 		const size = Number(level.size);
 		if (!Number.isFinite(price) || !Number.isFinite(size) || size <= 0)
@@ -56,7 +58,7 @@ export function parseTopFromRestBook(payload: unknown): RestBookTop | null {
 	}
 	let bestAsk = Number.POSITIVE_INFINITY;
 	let bestAskShares = 0;
-	for (const level of record.asks ?? []) {
+	for (const level of asks) {
 		const price = Number(level.price);
 		const size = Number(level.size);
 		if (!Number.isFinite(price) || !Number.isFinite(size) || size <= 0)
