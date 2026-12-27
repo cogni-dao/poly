@@ -32,6 +32,7 @@ import {
 	type CatalogStateResponse,
 	computeShardStartingBalanceUsdc,
 	createHttpCatalogReplayClient,
+	isMergeLotsIntegrityOk,
 	mergeCatalogReplayReports,
 	type PaperBalanceResponse,
 	type PaperHistoryRow,
@@ -3616,6 +3617,7 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 
 		const mkSimClient = (opts: {
 			gapOnSecond?: boolean;
+			faultOnSecond?: boolean;
 			feePerLeg?: number;
 		}): CatalogReplayClient => {
 			let curMs = t0;
@@ -3639,6 +3641,7 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 					curMs = untilMs;
 					step += 1;
 					const gap = opts.gapOnSecond && step >= 2;
+					const fault = opts.faultOnSecond && step >= 2;
 					const fills =
 						step === 2
 							? [
@@ -3700,9 +3703,11 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 						open_orders: Object.fromEntries(
 							(advOpts?.openOrdersAccounts ?? []).map((acct) => [
 								acct,
-								gap
-									? { status: 503, detail: "feed_gap_unknown", orders: [] }
-									: { status: 200, orders: [] },
+								fault
+									? { status: 503, detail: "paper_account_faulted", orders: [] }
+									: gap
+										? { status: 503, detail: "feed_gap_unknown", orders: [] }
+										: { status: 200, orders: [] },
 							]),
 						),
 						fills: Object.fromEntries(
@@ -3885,6 +3890,48 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 			},
 		);
 		expect(gapReport.arms[0]?.simulatedMergesCount).toBe(0);
+
+		// arm.faulted skips merge (0 merges when step 2 fails with 503 paper_account_faulted).
+		emittedSeedOrder = false;
+		const faultReport = await runCatalogReplay(
+			mkSimClient({ faultOnSecond: true, feePerLeg: 0.25 }),
+			{ ...mkMeta(), endMs: t0 + 60_000 },
+			[{ spec: "RN1_V2", config: arm.config, hash: arm.hash }],
+			seedOncePlanner,
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000, 300_000],
+				depthSampleMs: null,
+				mergeSim: {
+					enabled: true,
+					minMergeShares: 20,
+					safetyBufferShares: 0,
+					gasUsdPerMerge: 0.01,
+				},
+			},
+		);
+		expect(faultReport.arms[0]?.simulatedMergesCount).toBe(0);
+
+		// Lot-sum tolerance guard rejects mismatched lots vs shares or negative cost.
+		expect(
+			isMergeLotsIntegrityOk({
+				shares: 20,
+				lots: [{ shares: 20, costUsdc: 9 }],
+			}),
+		).toBe(true);
+		expect(
+			isMergeLotsIntegrityOk({
+				shares: 20,
+				lots: [{ shares: 19.99, costUsdc: 9 }],
+			}),
+		).toBe(false);
+		expect(
+			isMergeLotsIntegrityOk({
+				shares: 20,
+				lots: [{ shares: 20, costUsdc: -0.01 }],
+			}),
+		).toBe(false);
 
 		// CLI validation rejects invalid --sim-merge bounds.
 		expect(() =>

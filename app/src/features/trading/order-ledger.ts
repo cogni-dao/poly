@@ -2217,6 +2217,15 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					eq(polyCopyTradeFills.algorithmId, args.algorithm_id),
 					gte(polyCopyTradeFills.createdAt, args.since),
 				);
+		const hasConfirmedMerge = sql<boolean>`EXISTS (
+      SELECT 1 FROM ${polyMergeJobs} AS pmj
+      WHERE pmj.billing_account_id = ${billingAccountId}
+        AND pmj.condition_id = ${normalizedMarketConditionSql()}
+        AND pmj.status = 'confirmed'
+        AND pmj.dry_run = false
+        AND pmj.confirmed_at IS NOT NULL
+        AND pmj.confirmed_at >= ${args.since.toISOString()}::timestamptz
+    )`;
 		return db
 			.select({
 				marketId: polyCopyTradeFills.marketId,
@@ -2225,6 +2234,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				totalUsdc,
 				nightShares,
 				nightUsdc,
+				hasConfirmedMerge,
 			})
 			.from(polyCopyTradeFills)
 			.where(
@@ -2254,9 +2264,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			totalUsdc: string;
 			nightShares: string;
 			nightUsdc: string;
+			hasConfirmedMerge?: boolean | string | null;
 		}> = await algorithmExposureWindowsQuery(db, billingAccountId, args);
 		const night: AlgorithmExposureRow[] = [];
 		const total: AlgorithmExposureRow[] = [];
+		const mergeCandidateConds = new Set<string>();
 		for (const row of rows) {
 			const totalShares = Number(row.totalShares);
 			if (totalShares > 0) {
@@ -2266,6 +2278,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					executed_shares: totalShares,
 					executed_usdc: Number(row.totalUsdc),
 				});
+				if (row.hasConfirmedMerge === true || row.hasConfirmedMerge === "t") {
+					mergeCandidateConds.add(
+						normalizeConditionIdFromMarketId(row.marketId),
+					);
+				}
 			}
 			const nightShares = Number(row.nightShares);
 			if (nightShares > 0) {
@@ -2277,15 +2294,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				});
 			}
 		}
-		if (total.length === 0) return { night, total };
+		if (total.length === 0 || mergeCandidateConds.size === 0) {
+			return { night, total };
+		}
 
-		const conditionIds = total.map((r) =>
-			normalizeConditionIdFromMarketId(r.market_id),
-		);
 		const jobsByCond = await readConfirmedMergeJobsByCondition(
 			db,
 			billingAccountId,
-			conditionIds,
+			[...mergeCandidateConds],
 			args.since,
 		);
 		if (jobsByCond.size === 0) return { night, total };

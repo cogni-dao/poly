@@ -40,6 +40,8 @@ vi.mock("@/bootstrap/container", () => ({
 }));
 
 const FAMILY = "poly.market-maker.two-sided";
+const condId64 = () =>
+	`0x${randomUUID().replaceAll("-", "")}${randomUUID().replaceAll("-", "")}`;
 const hash = (c: string) => `sha256:${c.repeat(64)}`;
 const lineage = (correlation: string) => ({
 	algorithm_id: FAMILY,
@@ -54,7 +56,7 @@ async function harness() {
 	const db = getSeedDb();
 	const userId = randomUUID();
 	const account = randomUUID();
-	const conditionId = `0x${randomUUID().replaceAll("-", "")}`;
+	const conditionId = condId64();
 	const market = `prediction-market:polymarket:${conditionId}`;
 	const target = marketMakerTargetId(conditionId);
 	await db.insert(users).values({
@@ -173,6 +175,7 @@ async function harness() {
 	}
 	async function seedMergeJob(job: {
 		billingAccountId?: string;
+		funderAddress?: string;
 		conditionId?: string;
 		yesPositionId?: string;
 		noPositionId?: string;
@@ -186,7 +189,7 @@ async function harness() {
 		await db.insert(polyMergeJobs).values({
 			id,
 			billingAccountId: job.billingAccountId ?? account,
-			funderAddress: `0x${"1".repeat(40)}`,
+			funderAddress: (job.funderAddress ?? `0x${"1".repeat(40)}`).toLowerCase(),
 			conditionId: (job.conditionId ?? conditionId).toLowerCase(),
 			yesPositionId: job.yesPositionId ?? "101",
 			noPositionId: job.noPositionId ?? "102",
@@ -1009,14 +1012,31 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 			price: "0.52",
 			filledSizeUsdc: "13.00",
 		});
-		// Ignored merge rows: dry_run=true, pending, submitted, cross-tenant.
+		// Ignored merge rows: dry_run=true, pending, submitted (distinct funder for active partial uq), abandoned, cross-tenant.
 		await h.seedMergeJob({ mergeAmountAtomic: "5000000", dryRun: true });
-		await h.seedMergeJob({ mergeAmountAtomic: "5000000", status: "pending" });
-		await h.seedMergeJob({ mergeAmountAtomic: "5000000", status: "submitted" });
+		await h.seedMergeJob({
+			funderAddress: `0x${"3".repeat(40)}`,
+			mergeAmountAtomic: "5000000",
+			status: "pending",
+		});
+		await h.seedMergeJob({
+			funderAddress: `0x${"4".repeat(40)}`,
+			mergeAmountAtomic: "5000000",
+			status: "submitted",
+		});
+		await h.seedMergeJob({
+			mergeAmountAtomic: "5000000",
+			status: "abandoned",
+			confirmedAt: null,
+		});
 		await h.seedMergeJob({
 			billingAccountId: otherAccount,
 			mergeAmountAtomic: "5000000",
 		});
+		const preFills = await h.db
+			.select({ fillId: polyCopyTradeFills.fillId })
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.billingAccountId, h.account));
 		// Valid sequential multi-merges: 10 sh + 10 sh = 20 sh retired, leaving 5 sh each.
 		await h.seedMergeJob({
 			mergeAmountAtomic: "10000000",
@@ -1035,9 +1055,14 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 			expect(row.executed_shares).toBeCloseTo(5, 6);
 			expect(row.lots?.[0]?.shares).toBeCloseTo(5, 6);
 		}
+		const postFills = await h.db
+			.select({ fillId: polyCopyTradeFills.fillId })
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.billingAccountId, h.account));
+		expect(postFills).toHaveLength(preFills.length);
 
 		// Batched readDb path with mixed merged + zero-merge markets.
-		const unmergedCond = `0x${randomUUID().replaceAll("-", "")}`;
+		const unmergedCond = condId64();
 		const unmergedMarket = `prediction-market:polymarket:${unmergedCond}`;
 		await h.seed({
 			status: "filled",
@@ -1064,10 +1089,48 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 			}),
 		]);
 		expect(mergedRead.map((r) => r.executed_shares)).toEqual([5, 5]);
+		expect(mergedRead.map((r) => r.executed_usdc)).toEqual([
+			expect.closeTo(2.25, 6),
+			expect.closeTo(2.6, 6),
+		]);
+		expect(mergedRead.every((r) => r.lots?.[0]?.shares === 5)).toBe(true);
 		expect(unmergedRead.map((r) => r.executed_shares)).toEqual([7]);
 
-		// Paper rows are never reduced.
-		const paperCond = `0x${randomUUID().replaceAll("-", "")}`;
+		// Pre-minOpenLotCreatedAt merge must not erase a newer re-entry open lot.
+		const reentryCond = condId64();
+		const reentryMarket = `prediction-market:polymarket:${reentryCond}`;
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 10,
+			marketId: reentryMarket,
+			token: "251",
+			shares: "15",
+			price: "0.45",
+			filledSizeUsdc: "6.75",
+		});
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 10,
+			marketId: reentryMarket,
+			token: "252",
+			shares: "15",
+			price: "0.52",
+			filledSizeUsdc: "7.80",
+		});
+		await h.seedMergeJob({
+			conditionId: reentryCond,
+			yesPositionId: "251",
+			noPositionId: "252",
+			mergeAmountAtomic: "15000000",
+			confirmedAt: new Date(Date.now() - 60 * 60_000),
+		});
+		const reentryRead = await h.tenant.marketExposure(reentryMarket);
+		expect(reentryRead.map((r) => r.executed_shares)).toEqual([15, 15]);
+
+		// Paper rows are never reduced (pure paper).
+		const paperCond = condId64();
 		const paperMarket = `prediction-market:polymarket:${paperCond}`;
 		await h.seed({
 			status: "filled",
@@ -1098,6 +1161,54 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 		});
 		const paperRead = await h.tenant.marketExposure(paperMarket);
 		expect(paperRead.map((r) => r.executed_shares)).toEqual([20, 20]);
+
+		// Mixed mode (paper + live on same market/token): retires live only and drops stale lots.
+		const mixedCond = condId64();
+		const mixedMarket = `prediction-market:polymarket:${mixedCond}`;
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 20,
+			marketId: mixedMarket,
+			token: "351",
+			shares: "10",
+			price: "0.45",
+			filledSizeUsdc: "4.50",
+		});
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 20,
+			marketId: mixedMarket,
+			token: "352",
+			shares: "10",
+			price: "0.52",
+			filledSizeUsdc: "5.20",
+		});
+		await h.seed({
+			status: "filled",
+			mode: "paper",
+			ageMinutes: 15,
+			marketId: mixedMarket,
+			token: "351",
+			shares: "6",
+			price: "0.46",
+			filledSizeUsdc: "2.76",
+		});
+		await h.seedMergeJob({
+			conditionId: mixedCond,
+			yesPositionId: "351",
+			noPositionId: "352",
+			mergeAmountAtomic: "10000000",
+			confirmedAt: new Date(Date.now() - 5 * 60_000),
+		});
+		const mixedRead = await h.tenant.marketExposure(mixedMarket, {
+			with_lots: true,
+		});
+		expect(mixedRead).toHaveLength(1);
+		expect(mixedRead[0]?.token_id).toBe("351");
+		expect(mixedRead[0]?.executed_shares).toBeCloseTo(6, 6);
+		expect(mixedRead[0]?.lots).toBeUndefined();
 	});
 
 	it("preserves cross-midnight signed merged loss, >1.00 loss, temporal bounds, multi-algo ambiguity, and cutover attribution (task.1791071372)", async () => {
@@ -1155,7 +1266,7 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 		}
 
 		// > $1.00 losing merge ($9.00 + $11.40 = $20.40 vs $20.00 -> +$0.40 loss) on separate market.
-		const lossCond = `0x${randomUUID().replaceAll("-", "")}`;
+		const lossCond = condId64();
 		const lossMarket = `prediction-market:polymarket:${lossCond}`;
 		await h.seed({
 			status: "filled",
@@ -1193,7 +1304,7 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 		expect(withLoss.night_merged_realized_loss_usd).toBeCloseTo(-0.6, 6);
 
 		// Multi-algo ambiguity (incl. legacy NULL algorithm_id) skips subtraction.
-		const ambigCond = `0x${randomUUID().replaceAll("-", "")}`;
+		const ambigCond = condId64();
 		const ambigMarket = `prediction-market:polymarket:${ambigCond}`;
 		await h.seed({
 			status: "filled",
@@ -1228,7 +1339,7 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 		expect(ambigExp.map((r) => r.executed_shares)).toEqual([10, 10]);
 
 		// Cutover attribution allows pooled FAMILY + REWARDS_MAKER_QUOTE_ALGORITHM_ID under same target.
-		const cutCond = `0x${randomUUID().replaceAll("-", "")}`;
+		const cutCond = condId64();
 		const cutMarket = `prediction-market:polymarket:${cutCond}`;
 		await h.seed({
 			status: "filled",
@@ -1266,5 +1377,61 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 			include_rewards_maker_open: true,
 		});
 		expect(cutWin.total.filter((r) => r.market_id === cutMarket)).toEqual([]);
+
+		// Third algorithm alongside FAMILY + REWARDS_MAKER_QUOTE_ALGORITHM_ID rejects subtraction.
+		const thirdCond = condId64();
+		const thirdMarket = `prediction-market:polymarket:${thirdCond}`;
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 240,
+			marketId: thirdMarket,
+			token: "801",
+			shares: "10",
+			price: "0.45",
+			filledSizeUsdc: "4.50",
+			algorithmId: REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+		});
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 20,
+			marketId: thirdMarket,
+			token: "802",
+			shares: "10",
+			price: "0.52",
+			filledSizeUsdc: "5.20",
+			algorithmId: FAMILY,
+		});
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 20,
+			marketId: thirdMarket,
+			token: "801",
+			shares: "5",
+			price: "0.40",
+			filledSizeUsdc: "2.00",
+			algorithmId: "poly.late-settle",
+		});
+		await h.seedMergeJob({
+			conditionId: thirdCond,
+			yesPositionId: "801",
+			noPositionId: "802",
+			mergeAmountAtomic: "10000000",
+			confirmedAt: new Date(Date.now() - 5 * 60_000),
+		});
+		const thirdWin = await h.tenant.algorithmExposureWindows({
+			algorithm_id: FAMILY,
+			since,
+			night_since: nightSince,
+			include_rewards_maker_open: true,
+		});
+		expect(
+			thirdWin.total
+				.filter((r) => r.market_id === thirdMarket)
+				.map((r) => r.executed_shares)
+				.sort((a, b) => a - b),
+		).toEqual([10, 10]);
 	});
 });

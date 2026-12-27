@@ -1565,6 +1565,29 @@ function detailCode(err: CatalogHttpError): string {
 	return `http_${err.status}`;
 }
 
+/** Pure lot-sum integrity check matching `plan.ts:1001-1007` for Arm 3 merge simulation. */
+export function isMergeLotsIntegrityOk(h: {
+	readonly shares: number;
+	readonly lots: readonly {
+		readonly shares: number;
+		readonly costUsdc: number;
+	}[];
+}): boolean {
+	let sum = 0;
+	for (const lot of h.lots) {
+		if (
+			!(lot.shares > 0) ||
+			!Number.isFinite(lot.shares) ||
+			!Number.isFinite(lot.costUsdc) ||
+			lot.costUsdc < 0
+		) {
+			return false;
+		}
+		sum += lot.shares;
+	}
+	return Math.abs(sum - h.shares) <= HEDGE_LOT_SUM_TOLERANCE * h.shares;
+}
+
 export async function runCatalogReplay(
 	client: CatalogReplayClient,
 	meta: CatalogReplayMeta,
@@ -2418,26 +2441,12 @@ export async function runCatalogReplay(
 
 			// Opt-in Arm 3 TS-only slot-cap recycling simulation (task.1791071372).
 			if (mergeSim) {
-				const lotsIntegrityOk = (h: HoldingState): boolean => {
-					let sum = 0;
-					for (const lot of h.lots) {
-						if (
-							!(lot.shares > 0) ||
-							!Number.isFinite(lot.shares) ||
-							!Number.isFinite(lot.costUsdc) ||
-							lot.costUsdc < 0
-						) {
-							return false;
-						}
-						sum += lot.shares;
-					}
-					return Math.abs(sum - h.shares) <= HEDGE_LOT_SUM_TOLERANCE * h.shares;
-				};
 				for (const m of markets) {
 					const yesH = arm.holdings.get(m.tokens[0].tokenId);
 					const noH = arm.holdings.get(m.tokens[1].tokenId);
 					if (!yesH || !noH) continue;
-					if (!lotsIntegrityOk(yesH) || !lotsIntegrityOk(noH)) continue;
+					if (!isMergeLotsIntegrityOk(yesH) || !isMergeLotsIntegrityOk(noH))
+						continue;
 					const matched = Math.min(yesH.shares, noH.shares);
 					const mergeable =
 						Math.floor((matched - mergeSim.safetyBufferShares) * 100) / 100;

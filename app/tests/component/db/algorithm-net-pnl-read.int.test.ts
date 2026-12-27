@@ -23,6 +23,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { polyMergeJobs } from "@cogni/db-schema/poly-merge-jobs";
 import {
 	polyCopyTradeDecisions,
 	polyCopyTradeFills,
@@ -2882,6 +2883,151 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					.delete(billingAccounts)
 					.where(inArray(billingAccounts.id, createdAccounts));
 				await seed.delete(users).where(inArray(users.id, createdOwners));
+			}
+		});
+
+		it("has $0.00 drift before vs after confirmed non-dry-run poly_merge_jobs insert (task.1791071372)", async () => {
+			const ownerId = randomUUID();
+			const accountId = randomUUID();
+			const cond = `0x${randomUUID().replaceAll("-", "")}${randomUUID().replaceAll("-", "")}`;
+			const tok1 = "9911001";
+			const tok2 = "9911002";
+			try {
+				await seed.insert(users).values({
+					id: ownerId,
+					name: "merge-drift-owner",
+					walletAddress: hex40(),
+				});
+				await seed.insert(billingAccounts).values({
+					id: accountId,
+					ownerUserId: ownerId,
+					balanceCredits: 0n,
+				});
+				await seed.insert(polyMarketOutcomes).values([
+					{
+						conditionId: cond,
+						tokenId: tok1,
+						outcome: "winner",
+						payout: null,
+						resolvedAt: new Date(NOW - DAY),
+					},
+					{
+						conditionId: cond,
+						tokenId: tok2,
+						outcome: "loser",
+						payout: null,
+						resolvedAt: new Date(NOW - DAY),
+					},
+				]);
+				await seed.insert(polyCopyTradeFills).values([
+					{
+						billingAccountId: accountId,
+						createdByUserId: ownerId,
+						targetId: TARGET,
+						fillId: `md-y-${cond.slice(2, 10)}`,
+						marketId: `prediction-market:polymarket:${cond}`,
+						observedAt: new Date(NOW - 2 * DAY),
+						clientOrderId: `md-coid-y-${cond.slice(2, 10)}`,
+						orderId: `md-ord-y-${cond.slice(2, 10)}`,
+						status: "filled",
+						mode: "live",
+						algorithmId: MAKER,
+						algorithmVersionId: hash(),
+						configHash: hash(),
+						inputSnapshotId: hash(),
+						assignmentId: `md-assign-${cond.slice(2, 10)}`,
+						correlationId: `md-corr-y-${cond.slice(2, 10)}`,
+						price: "0.45",
+						shares: "20",
+						feesUsdc: "0",
+						attributes: {
+							condition_id: cond,
+							token_id: tok1,
+							side: "BUY",
+							post_only: "true",
+							filled_size_usdc: "9.00",
+						},
+					},
+					{
+						billingAccountId: accountId,
+						createdByUserId: ownerId,
+						targetId: TARGET,
+						fillId: `md-n-${cond.slice(2, 10)}`,
+						marketId: `prediction-market:polymarket:${cond}`,
+						observedAt: new Date(NOW - 2 * DAY),
+						clientOrderId: `md-coid-n-${cond.slice(2, 10)}`,
+						orderId: `md-ord-n-${cond.slice(2, 10)}`,
+						status: "filled",
+						mode: "live",
+						algorithmId: MAKER,
+						algorithmVersionId: hash(),
+						configHash: hash(),
+						inputSnapshotId: hash(),
+						assignmentId: `md-assign-${cond.slice(2, 10)}`,
+						correlationId: `md-corr-n-${cond.slice(2, 10)}`,
+						price: "0.52",
+						shares: "20",
+						feesUsdc: "0",
+						attributes: {
+							condition_id: cond,
+							token_id: tok2,
+							side: "BUY",
+							post_only: "true",
+							filled_size_usdc: "10.40",
+						},
+					},
+				]);
+
+				const before = await read(ownerId, {
+					billing_account_id: accountId,
+					algorithm_id: MAKER,
+					window_start: WINDOW_START,
+					window_end: WINDOW_END,
+				});
+				expect(before.status).toBe("ok");
+				if (before.status !== "ok") throw new Error("expected ok before");
+
+				await seed.insert(polyMergeJobs).values({
+					id: randomUUID(),
+					billingAccountId: accountId,
+					funderAddress: hex40().toLowerCase(),
+					conditionId: cond,
+					yesPositionId: tok1,
+					noPositionId: tok2,
+					protocol: "ctf",
+					flavor: "ctf-standard",
+					collateralToken: hex40().toLowerCase(),
+					mergeAmountAtomic: "20000000",
+					expectedUsdcAtomic: "20000000",
+					status: "confirmed",
+					dryRun: false,
+					confirmedAt: new Date(NOW - DAY),
+				});
+
+				const after = await read(ownerId, {
+					billing_account_id: accountId,
+					algorithm_id: MAKER,
+					window_start: WINDOW_START,
+					window_end: WINDOW_END,
+				});
+				expect(after.status).toBe("ok");
+				if (after.status !== "ok") throw new Error("expected ok after");
+				expect(after.data.settled).toEqual(before.data.settled);
+				expect(after.data.orders).toEqual(before.data.orders);
+			} finally {
+				await seed
+					.delete(polyMergeJobs)
+					.where(eq(polyMergeJobs.billingAccountId, accountId));
+				await seed
+					.delete(polyCopyTradeFills)
+					.where(eq(polyCopyTradeFills.billingAccountId, accountId));
+				await seed
+					.delete(polyMarketOutcomes)
+					.where(eq(polyMarketOutcomes.conditionId, cond));
+				await seed
+					.delete(billingAccounts)
+					.where(eq(billingAccounts.id, accountId));
+				await seed.delete(users).where(eq(users.id, ownerId));
 			}
 		});
 	});
