@@ -280,3 +280,62 @@ WHERE ctid IN (
 		return typeof n === "number" && Number.isFinite(n) ? n : 0;
 	});
 }
+
+export async function calibrationExists(
+	sql: Sql,
+	params: {
+		readonly environment: string;
+		readonly calibrationId: string;
+	},
+): Promise<boolean> {
+	return sql.begin(async (tx) => {
+		await tx.unsafe("SET LOCAL statement_timeout = '2s'");
+		const result = await tx.unsafe(
+			`
+SELECT 1 AS found
+FROM poly_backtest_calibrations
+WHERE environment = $1::text
+  AND calibration_id = $2::text
+LIMIT 1
+`,
+			[params.environment, params.calibrationId],
+		);
+		return rowsOf(result).length > 0;
+	});
+}
+
+/**
+ * Verify that `wallet` is an active, unrevoked `privy_live` trading wallet
+ * registered to an account with controls for `(environment, algorithmId)`.
+ * Must run on `serviceDb.$client` (`BYPASSRLS`) in its own short tx outside HTTP calls.
+ */
+export async function isLiveCalibrationWallet(
+	sql: Sql,
+	params: {
+		readonly environment: string;
+		readonly algorithmId: CalibrationAlgorithmId;
+		readonly wallet: string;
+	},
+): Promise<boolean> {
+	const walletLower = params.wallet.trim().toLowerCase();
+	return sql.begin(async (tx) => {
+		await tx.unsafe("SET LOCAL statement_timeout = '2s'");
+		const result = await tx.unsafe(
+			`
+SELECT 1 AS found
+FROM poly_wallet_connections w
+JOIN poly_algorithm_controls c
+  ON c.billing_account_id = w.billing_account_id
+WHERE w.kind = 'privy_live'
+  AND w.revoked_at IS NULL
+  AND NULLIF(w.funder_address, '') IS NOT NULL
+  AND lower(w.funder_address) = $1::text
+  AND c.algorithm_id = $2::text
+  AND c.environment = $3::text
+LIMIT 1
+`,
+			[walletLower, params.algorithmId, params.environment],
+		);
+		return rowsOf(result).length > 0;
+	});
+}

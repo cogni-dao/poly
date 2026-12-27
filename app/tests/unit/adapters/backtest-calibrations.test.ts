@@ -2,18 +2,25 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Unit tests for `BacktestCalibrationInputSchema`, DB adapter helpers,
- * and `requireBacktestAdmin` vs `requireBacktestAccess` trust separation
- * (task.1791071327, Rev 3).
+ * Unit tests for calibration contracts, DB adapter helpers,
+ * and `requireBacktestAccess` for `poly.backtest.calibrations.write`
+ * (task.1791071327, updated in task.1791071375).
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	BACKTEST_CALIBRATION_RETENTION_BATCH_SIZE,
+	calibrationExists,
 	insertBacktestCalibration,
+	isLiveCalibrationWallet,
 	listBacktestCalibrations,
 	pruneBacktestCalibrations,
 } from "@/adapters/server/db/backtest-calibrations";
-import { BacktestCalibrationInputSchema } from "@/features/backtest/calibration-contract";
+import {
+	BacktestCalibrationComputeRequestSchema,
+	BacktestCalibrationInputSchema,
+	computeCalibrationPolicyHash,
+	deriveDeterministicCalibrationId,
+} from "@/features/backtest/calibration-contract";
 
 const VALID_INPUT = {
 	calibrationId: "cal-20261227-mm",
@@ -240,13 +247,13 @@ vi.mock("@/bootstrap/container", () => ({
 	}),
 }));
 
-describe("requireBacktestAdmin vs requireBacktestAccess", () => {
+describe("requireBacktestAccess for calibrations.write", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 	});
 
-	it("never calls authorizeRoute in requireBacktestAdmin and denies non-admin bearer", async () => {
-		const { requireBacktestAdmin, requireBacktestAccess } = await import(
+	it("admits a poly.backtest:run bearer, denies non-grant non-admin bearer, and enforces cookie CSRF", async () => {
+		const { requireBacktestAccess } = await import(
 			"@/app/api/v1/poly/backtest/_auth"
 		);
 		mockGetSessionUser.mockResolvedValue({ id: "agent-1" });
@@ -263,36 +270,33 @@ describe("requireBacktestAdmin vs requireBacktestAccess", () => {
 				headers: { authorization: "Bearer tok" },
 			},
 		);
-		const adminRes = await requireBacktestAdmin(
+		const writeRes = await requireBacktestAccess(
 			req,
 			"poly.backtest.calibrations.write",
-		);
-		expect(adminRes.ok).toBe(false);
-		if (!adminRes.ok) expect(adminRes.response.status).toBe(403);
-		expect(mockAuthorizeRoute).not.toHaveBeenCalled();
-
-		const listRes = await requireBacktestAccess(
-			new Request(
-				"https://poly.cognidao.org/api/v1/poly/backtest/calibrations",
-				{
-					method: "GET",
-					headers: { authorization: "Bearer tok" },
-				},
-			),
-			"poly.backtest.calibrations.list",
-			"poly.backtest.calibrations.list",
-		);
-		expect(listRes.ok).toBe(true);
-		expect(mockAuthorizeRoute).toHaveBeenCalledOnce();
-
-		// Admin allow + cookie non-GET CSRF rejection
-		mockAdminCheck.mockResolvedValue("allow");
-		const adminOk = await requireBacktestAdmin(
-			req,
 			"poly.backtest.calibrations.write",
 		);
-		expect(adminOk.ok).toBe(true);
-		const csrfDenied = await requireBacktestAdmin(
+		expect(writeRes.ok).toBe(true);
+		expect(mockAuthorizeRoute).toHaveBeenCalledWith(
+			expect.objectContaining({
+				routeId: "poly.backtest.calibrations.write",
+				via: "bearer",
+			}),
+		);
+
+		mockAuthorizeRoute.mockResolvedValueOnce({
+			decision: "deny",
+			code: "authz_denied",
+			reason: "missing_role",
+		});
+		const deniedRes = await requireBacktestAccess(
+			req,
+			"poly.backtest.calibrations.write",
+			"poly.backtest.calibrations.write",
+		);
+		expect(deniedRes.ok).toBe(false);
+		if (!deniedRes.ok) expect(deniedRes.response.status).toBe(403);
+
+		const csrfDenied = await requireBacktestAccess(
 			new Request(
 				"https://poly.cognidao.org/api/v1/poly/backtest/calibrations",
 				{
@@ -304,9 +308,147 @@ describe("requireBacktestAdmin vs requireBacktestAccess", () => {
 				},
 			),
 			"poly.backtest.calibrations.write",
+			"poly.backtest.calibrations.write",
 		);
 		expect(csrfDenied.ok).toBe(false);
 		if (!csrfDenied.ok) expect(csrfDenied.response.status).toBe(403);
+	});
+});
+
+describe("BacktestCalibrationComputeRequestSchema and helpers", () => {
+	const BASE = {
+		backtestRunId: "11111111-2222-4333-8444-555555555555",
+		wallet: "0xAbCd000000000000000000000000000000001234",
+		algorithmId: "poly.market-maker.two-sided" as const,
+		windowStart: "2026-12-20T00:00:00Z",
+		windowEnd: "2026-12-27T00:00:00Z",
+	};
+
+	it("accepts minimal untrusted refs and lowercases backtestRunId", () => {
+		const res = BacktestCalibrationComputeRequestSchema.safeParse({
+			...BASE,
+			backtestRunId: "11111111-2222-4333-8444-555555555555".toUpperCase(),
+		});
+		expect(res.success).toBe(true);
+		if (res.success) {
+			expect(res.data.backtestRunId).toBe(BASE.backtestRunId);
+			expect(res.data.armIndex).toBe(0);
+			expect(res.data.includeRewardsWindow).toBe(false);
+		}
+	});
+
+	it("rejects caller-supplied stalePolicy, calibrationId, environment, hashes, and metric numbers", () => {
+		for (const extra of [
+			{ stalePolicy: true },
+			{ calibrationId: "cal-evil" },
+			{ environment: "production" },
+			{ evaluatedAt: "2026-12-27T00:00:00Z" },
+			{ policyHash: "sha256:fake" },
+			{ plannerDigest: "sha256:fake" },
+			{ configHash: "sha256:fake" },
+			{ cohortSha256: `sha256:${"a".repeat(64)}` },
+			{ commitSha: "a".repeat(40) },
+			{ armSpec: "fake" },
+			{ armHash: "fake" },
+			{ edgeBiasPct: 0 },
+			{ liveEdgePct: 1.5 },
+		]) {
+			expect(
+				BacktestCalibrationComputeRequestSchema.safeParse({
+					...BASE,
+					...extra,
+				}).success,
+			).toBe(false);
+		}
+	});
+
+	it("enforces window order, 90d cap, and includeRewardsWindow algorithm restriction", () => {
+		expect(
+			BacktestCalibrationComputeRequestSchema.safeParse({
+				...BASE,
+				windowEnd: BASE.windowStart,
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCalibrationComputeRequestSchema.safeParse({
+				...BASE,
+				windowStart: "2026-09-01T00:00:00Z",
+				windowEnd: "2026-12-27T00:00:00Z",
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCalibrationComputeRequestSchema.safeParse({
+				...BASE,
+				includeRewardsWindow: true,
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCalibrationComputeRequestSchema.safeParse({
+				...BASE,
+				algorithmId: "poly.rewards-maker",
+				includeRewardsWindow: true,
+			}).success,
+		).toBe(true);
+	});
+
+	it("derives canonical cal:<sha256> IDs safe against +HH:MM offsets and case", () => {
+		const idA = deriveDeterministicCalibrationId({
+			algorithmId: "poly.market-maker.two-sided",
+			armIndex: 0,
+			backtestRunId: BASE.backtestRunId.toUpperCase(),
+			includeRewardsWindow: false,
+			wallet: BASE.wallet,
+			windowStart: "2026-12-20T02:00:00+02:00",
+			windowEnd: "2026-12-27T00:00:00Z",
+		});
+		const idB = deriveDeterministicCalibrationId({
+			algorithmId: "poly.market-maker.two-sided",
+			armIndex: 0,
+			backtestRunId: BASE.backtestRunId,
+			includeRewardsWindow: false,
+			wallet: BASE.wallet.toLowerCase(),
+			windowStart: "2026-12-20T00:00:00.000Z",
+			windowEnd: "2026-12-27T00:00:00.000Z",
+		});
+		expect(idA).toBe(idB);
+		expect(idA).toMatch(/^cal:[a-f0-9]{64}$/);
+	});
+
+	it("produces stable sha256 policyHash independent of runId/manifest", () => {
+		const h = computeCalibrationPolicyHash({
+			algorithmId: "poly.market-maker.two-sided",
+			armHash: "hash1",
+			armSpec: "k=v",
+			commitSha: "a".repeat(40),
+		});
+		expect(h).toMatch(/^sha256:[a-f0-9]{64}$/);
+	});
+
+	it("runs calibrationExists and isLiveCalibrationWallet with SET LOCAL statement_timeout", async () => {
+		const existsSql = makeFakeSql([{ found: 1 }]);
+		expect(
+			await calibrationExists(existsSql.sql, {
+				environment: "production",
+				calibrationId: "cal:abc",
+			}),
+		).toBe(true);
+		expect(existsSql.calls[0]?.text).toBe("SET LOCAL statement_timeout = '2s'");
+
+		const walletSql = makeFakeSql([]);
+		expect(
+			await isLiveCalibrationWallet(walletSql.sql, {
+				environment: "production",
+				algorithmId: "poly.rewards-maker",
+				wallet: BASE.wallet,
+			}),
+		).toBe(false);
+		expect(walletSql.calls[0]?.text).toBe("SET LOCAL statement_timeout = '2s'");
+		expect(walletSql.calls[1]?.text).toContain("JOIN poly_algorithm_controls");
+		expect(walletSql.calls[1]?.params).toEqual([
+			BASE.wallet.toLowerCase(),
+			"poly.rewards-maker",
+			"production",
+		]);
 	});
 });
 

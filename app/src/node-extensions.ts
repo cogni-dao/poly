@@ -90,7 +90,8 @@ export const POLY_ACCOUNT_WRITE_REQUIRES = {
 } as const;
 
 /**
- * task.1791071242 / task.1791071268: route ids for starting, listing, polling, and stopping hosted market-tape backtests on `poly-sandbox`.
+ * task.1791071242 / task.1791071268 / task.1791071375: route ids for starting, listing, polling,
+ * stopping, reading, and computing calibrations for hosted market-tape backtests on `poly-sandbox`.
  */
 export const POLY_BACKTEST_RUN_ROUTE_IDS = [
 	"poly.backtest.start",
@@ -98,6 +99,7 @@ export const POLY_BACKTEST_RUN_ROUTE_IDS = [
 	"poly.backtest.status",
 	"poly.backtest.stop",
 	"poly.backtest.calibrations.list",
+	"poly.backtest.calibrations.write",
 ] as const;
 
 /** The capability id of Poly's hosted sandbox backtest runner (task.1791071242). */
@@ -113,7 +115,7 @@ export const POLY_BACKTEST_RUN_REQUIRES = {
 	subject: "member",
 	label: "Run market-tape backtests",
 	description:
-		"Start and read hosted market-tape backtests on the node sandbox.",
+		"Start, read, and calibrate hosted market-tape backtests on the node sandbox.",
 } as const;
 
 export const nodeExtensions = defineNodeExtensions({
