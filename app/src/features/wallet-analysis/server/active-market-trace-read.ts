@@ -327,7 +327,7 @@ interface EventSiblingRow {
 	raw: Record<string, unknown> | null;
 }
 
-const SIBLINGS_LIMIT = 16;
+const SIBLINGS_LIMIT = 24;
 
 function parseJsonNumberArray(value: unknown): number[] {
 	let arr: unknown[] | null = null;
@@ -357,10 +357,26 @@ function shortSiblingLabel(args: {
 		return groupItem.trim();
 	}
 	const title = args.marketTitle?.trim() ?? "";
-	const tempMatch = title.match(
-		/\b(-?\d+\s*°[CF](?:\s+or\s+(?:higher|lower|above|below))?)\b/i,
+	const betweenMatch = title.match(
+		/between\s+(-?\d+)(?:\s*°[CF])?\s+and\s+(-?\d+)\s*°([CF])/i,
 	);
-	if (tempMatch?.[1]) return tempMatch[1].replace(/\s+/g, " ");
+	if (betweenMatch?.[1] && betweenMatch[2] && betweenMatch[3]) {
+		return `${betweenMatch[1]}-${betweenMatch[2]}°${betweenMatch[3].toUpperCase()}`;
+	}
+	const rangeMatch = title.match(/(-?\d+)\s*[-–]\s*(-?\d+)\s*°([CF])/i);
+	if (rangeMatch?.[1] && rangeMatch[2] && rangeMatch[3]) {
+		return `${rangeMatch[1]}-${rangeMatch[2]}°${rangeMatch[3].toUpperCase()}`;
+	}
+	const higherMatch = title.match(/(-?\d+)\s*°([CF])\s+or\s+(?:higher|above)/i);
+	if (higherMatch?.[1] && higherMatch[2]) {
+		return `${higherMatch[1]}°${higherMatch[2].toUpperCase()}+`;
+	}
+	const lowerMatch = title.match(/(-?\d+)\s*°([CF])\s+or\s+(?:lower|below)/i);
+	if (lowerMatch?.[1] && lowerMatch[2]) {
+		return `≤${lowerMatch[1]}°${lowerMatch[2].toUpperCase()}`;
+	}
+	const tempMatch = title.match(/(-?\d+\s*°[CF])/i);
+	if (tempMatch?.[1]) return tempMatch[1].replace(/\s+/g, "");
 	const slug = args.marketSlug?.trim() ?? "";
 	if (slug.length > 0) {
 		const parts = slug.split("-").filter(Boolean);

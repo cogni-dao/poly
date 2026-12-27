@@ -24,6 +24,19 @@ import type { ReactElement } from "react";
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/shared/util/cn";
 import type { LiveTradePrint } from "../hooks/usePolymarketLiveFeed";
+import {
+	boxZoomViewport,
+	type CanvasViewportState,
+	computeAutoFitYDomain,
+	computeNicePercentTicks,
+	DEFAULT_CANVAS_VIEWPORT,
+	formatPercentTick,
+	isViewportZoomed,
+	panViewport,
+	resolveVisibleXRange,
+	zoomXAround,
+	zoomYAround,
+} from "../utils/canvasViewport";
 import { shortOutcomeLabel } from "./format";
 
 export type LiveProbabilityPositionDirection =
@@ -113,6 +126,9 @@ export interface LiveProbabilityAlgoOverlay {
 	readonly showPnlSubpane?: boolean | undefined;
 	readonly computeTrackingPnl?:
 		| ((step: LiveProbabilityPositionStep, probA: number) => number)
+		| undefined;
+	readonly computeNetEntryProbA?:
+		| ((step: LiveProbabilityPositionStep) => number | null)
 		| undefined;
 	readonly findActiveStep?:
 		| ((
@@ -297,7 +313,7 @@ function getPadRight(
 ): number {
 	if (width < 480) return isMultiSeries ? 68 : isAccountTrace ? 42 : 48;
 	if (isMultiSeries) return 86;
-	if (isAccountTrace) return 148;
+	if (isAccountTrace) return width < 640 ? 168 : 196;
 	return hasAlgoLines ? 202 : 128;
 }
 
@@ -493,6 +509,102 @@ export function LiveProbabilityCanvas({
 	const renderedSpanRef = useRef<{ firstTs: number; lastTs: number } | null>(
 		null,
 	);
+	const viewportRef = useRef<CanvasViewportState>(DEFAULT_CANVAS_VIEWPORT);
+	const axisHoverRef = useRef<"none" | "y" | "x">("none");
+	const layoutRef = useRef<{
+		padLeft: number;
+		padTop: number;
+		padBottom: number;
+		plotW: number;
+		plotH: number;
+		histW: number;
+		nowX: number;
+		rightEdgeX: number;
+		width: number;
+		height: number;
+		ticksInsidePlot: boolean;
+		isMultiMode: boolean;
+		dataFirstTs: number;
+		dataLastTs: number;
+		visFirstTs: number;
+		visLastTs: number;
+		visYMin: number;
+		visYMax: number;
+	} | null>(null);
+	const dragRef = useRef<{
+		mode: "none" | "pan" | "zoom-y" | "zoom-x" | "box";
+		pointerId: number;
+		startX: number;
+		startY: number;
+		curX: number;
+		curY: number;
+		startVp: CanvasViewportState;
+		startVisFirstTs: number;
+		startVisLastTs: number;
+		startYMin: number;
+		startYMax: number;
+		moved: boolean;
+	}>({
+		mode: "none",
+		pointerId: -1,
+		startX: 0,
+		startY: 0,
+		curX: 0,
+		curY: 0,
+		startVp: DEFAULT_CANVAS_VIEWPORT,
+		startVisFirstTs: 0,
+		startVisLastTs: 1_000,
+		startYMin: 0,
+		startYMax: 1,
+		moved: false,
+	});
+	const touchPinchRef = useRef<{
+		dist: number;
+		anchorTs: number;
+		startVisFirstTs: number;
+		startVisLastTs: number;
+	} | null>(null);
+	const [viewportUi, setViewportUi] = useState<{
+		yAuto: boolean;
+		isZoomed: boolean;
+	}>({ yAuto: false, isZoomed: false });
+	const [cursorClass, setCursorClass] = useState<string>("cursor-crosshair");
+
+	const syncViewportUi = () => {
+		const vp = viewportRef.current;
+		const nextAuto = vp.yAuto;
+		const nextZoomed = isViewportZoomed(vp);
+		setViewportUi((prev) =>
+			prev.yAuto === nextAuto && prev.isZoomed === nextZoomed
+				? prev
+				: { yAuto: nextAuto, isZoomed: nextZoomed },
+		);
+	};
+
+	const resetViewport = () => {
+		viewportRef.current = DEFAULT_CANVAS_VIEWPORT;
+		dragRef.current.mode = "none";
+		dragRef.current.moved = false;
+		syncViewportUi();
+	};
+
+	const toggleYAuto = () => {
+		const cur = viewportRef.current;
+		if (cur.yAuto) {
+			viewportRef.current = {
+				...cur,
+				yAuto: false,
+				yMin: 0,
+				yMax: 1,
+			};
+		} else {
+			viewportRef.current = {
+				...cur,
+				yAuto: true,
+			};
+		}
+		syncViewportUi();
+	};
 	const [hoverInfo, setHoverInfo] = useState<{
 		x: number;
 		y: number;
@@ -577,6 +689,137 @@ export function LiveProbabilityCanvas({
 		renderedSpanRef.current = null;
 		setHoverInfo(null);
 	}, [marketKey]);
+
+	// Reset dynamic X/Y zoom & pan cleanly whenever the market or timeframe changes.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset viewport strictly on marketKey/timeframe change
+	useEffect(() => {
+		viewportRef.current = DEFAULT_CANVAS_VIEWPORT;
+		dragRef.current.mode = "none";
+		dragRef.current.moved = false;
+		axisHoverRef.current = "none";
+		setViewportUi({ yAuto: false, isZoomed: false });
+		setCursorClass("cursor-crosshair");
+	}, [marketKey, timeframe]);
+
+	// Non-passive wheel (Ctrl/Cmd+wheel X-zoom, Alt+wheel Y-zoom) and 2-finger pinch X-zoom.
+	// Normal vertical page scrolling and 1-finger mobile scrolling are NEVER hijacked.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: listener reads mutable refs only
+	useEffect(() => {
+		const canvas = canvasRef.current;
+		if (!canvas) return;
+
+		const handleWheel = (e: WheelEvent) => {
+			const layout = layoutRef.current;
+			if (!layout) return;
+			if (!e.ctrlKey && !e.metaKey && !e.altKey) return;
+			e.preventDefault();
+			const rect = canvas.getBoundingClientRect();
+			const x = e.clientX - rect.left;
+			const y = e.clientY - rect.top;
+			const scaleFactor = Math.exp(e.deltaY * 0.006);
+			const vp = viewportRef.current;
+			if (e.altKey && !e.ctrlKey && !e.metaKey) {
+				const yFrac = Math.min(
+					1,
+					Math.max(0, (y - layout.padTop) / Math.max(1, layout.plotH)),
+				);
+				const anchorProb =
+					layout.visYMax - yFrac * (layout.visYMax - layout.visYMin);
+				const nextY = zoomYAround({
+					yMin: layout.visYMin,
+					yMax: layout.visYMax,
+					anchorProb,
+					scaleFactor,
+				});
+				viewportRef.current = { ...vp, ...nextY };
+			} else {
+				const xSpanPx = Math.max(
+					1,
+					layout.isMultiMode ? layout.plotW : layout.histW,
+				);
+				const xFrac = Math.min(1, Math.max(0, (x - layout.padLeft) / xSpanPx));
+				const anchorTs =
+					layout.visFirstTs + xFrac * (layout.visLastTs - layout.visFirstTs);
+				const nextX = zoomXAround({
+					dataFirstTs: layout.dataFirstTs,
+					dataLastTs: layout.dataLastTs,
+					visFirstTs: layout.visFirstTs,
+					visLastTs: layout.visLastTs,
+					anchorTs,
+					scaleFactor,
+				});
+				viewportRef.current = { ...vp, ...nextX };
+			}
+			syncViewportUi();
+		};
+
+		const touchDistance = (t0: Touch, t1: Touch) =>
+			Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+
+		const handleTouchStart = (e: TouchEvent) => {
+			if (e.touches.length !== 2) {
+				touchPinchRef.current = null;
+				return;
+			}
+			const layout = layoutRef.current;
+			const t0 = e.touches[0];
+			const t1 = e.touches[1];
+			if (!layout || !t0 || !t1) return;
+			const rect = canvas.getBoundingClientRect();
+			const midX = (t0.clientX + t1.clientX) / 2 - rect.left;
+			const xSpanPx = Math.max(
+				1,
+				layout.isMultiMode ? layout.plotW : layout.histW,
+			);
+			const xFrac = Math.min(1, Math.max(0, (midX - layout.padLeft) / xSpanPx));
+			touchPinchRef.current = {
+				dist: Math.max(10, touchDistance(t0, t1)),
+				anchorTs:
+					layout.visFirstTs + xFrac * (layout.visLastTs - layout.visFirstTs),
+				startVisFirstTs: layout.visFirstTs,
+				startVisLastTs: layout.visLastTs,
+			};
+		};
+
+		const handleTouchMove = (e: TouchEvent) => {
+			if (e.touches.length !== 2 || !touchPinchRef.current) return;
+			const layout = layoutRef.current;
+			const t0 = e.touches[0];
+			const t1 = e.touches[1];
+			if (!layout || !t0 || !t1) return;
+			e.preventDefault();
+			const pinch = touchPinchRef.current;
+			const dist = Math.max(10, touchDistance(t0, t1));
+			const scaleFactor = pinch.dist / dist;
+			const nextX = zoomXAround({
+				dataFirstTs: layout.dataFirstTs,
+				dataLastTs: layout.dataLastTs,
+				visFirstTs: pinch.startVisFirstTs,
+				visLastTs: pinch.startVisLastTs,
+				anchorTs: pinch.anchorTs,
+				scaleFactor,
+			});
+			viewportRef.current = { ...viewportRef.current, ...nextX };
+			syncViewportUi();
+		};
+
+		const handleTouchEnd = () => {
+			touchPinchRef.current = null;
+		};
+
+		canvas.addEventListener("wheel", handleWheel, { passive: false });
+		canvas.addEventListener("touchstart", handleTouchStart, { passive: true });
+		canvas.addEventListener("touchmove", handleTouchMove, { passive: false });
+		canvas.addEventListener("touchend", handleTouchEnd, { passive: true });
+		canvas.addEventListener("touchcancel", handleTouchEnd, { passive: true });
+		return () => {
+			canvas.removeEventListener("wheel", handleWheel);
+			canvas.removeEventListener("touchstart", handleTouchStart);
+			canvas.removeEventListener("touchmove", handleTouchMove);
+			canvas.removeEventListener("touchend", handleTouchEnd);
+			canvas.removeEventListener("touchcancel", handleTouchEnd);
+		};
+	}, []);
 
 	useEffect(() => {
 		const container = containerRef.current;
@@ -710,7 +953,7 @@ export function LiveProbabilityCanvas({
 				isMultiMode,
 				accountTraceMode,
 			);
-			const padTop = 20;
+			const padTop = 24;
 			const padBottom = 26;
 			const plotW = Math.max(40, width - padLeft - padRight);
 			const plotH = Math.max(
@@ -726,44 +969,105 @@ export function LiveProbabilityCanvas({
 			const nowX = padLeft + histW;
 			const rightEdgeX = padLeft + plotW;
 			const futureW = rightEdgeX - nowX;
-
-			const yForProb = (p: number) =>
-				padTop + (1 - Math.min(1, Math.max(0, p))) * plotH;
+			const ticksInsidePlot = !compact && (hasAlgoLines || accountTraceMode);
 
 			// Polymarket-style multi-line event chart branch
 			if (isMultiMode && activeMulti) {
-				renderedSpanRef.current = null;
 				const nowWallMs = Date.now();
-				let firstTs = nowWallMs - 3_600_000;
-				let lastTs = nowWallMs;
+				let dataFirstTs = nowWallMs - 3_600_000;
+				let dataLastTs = nowWallMs;
 				let foundAny = false;
 				for (const s of activeMulti) {
 					for (const pt of s.points) {
 						if (!foundAny) {
-							firstTs = pt.tsMs;
-							lastTs = pt.tsMs;
+							dataFirstTs = pt.tsMs;
+							dataLastTs = pt.tsMs;
 							foundAny = true;
 						} else {
-							if (pt.tsMs < firstTs) firstTs = pt.tsMs;
-							if (pt.tsMs > lastTs) lastTs = pt.tsMs;
+							if (pt.tsMs < dataFirstTs) dataFirstTs = pt.tsMs;
+							if (pt.tsMs > dataLastTs) dataLastTs = pt.tsMs;
 						}
 					}
 				}
-				lastTs = Math.max(
-					firstTs + 1_000,
-					foundAny ? Math.max(lastTs, nowWallMs) : nowWallMs,
+				dataLastTs = Math.max(
+					dataFirstTs + 1_000,
+					foundAny ? Math.max(dataLastTs, nowWallMs) : nowWallMs,
 				);
-				const spanMs = lastTs - firstTs;
+				const vp = viewportRef.current;
+				const { visFirstTs, visLastTs } = resolveVisibleXRange(
+					vp,
+					dataFirstTs,
+					dataLastTs,
+				);
+				const visSpanMs = Math.max(1_000, visLastTs - visFirstTs);
+				let visYMin = vp.yMin;
+				let visYMax = vp.yMax;
+				if (vp.yAuto) {
+					const vals: number[] = [];
+					for (const s of activeMulti) {
+						for (const pt of s.points) {
+							if (pt.tsMs >= visFirstTs && pt.tsMs <= visLastTs) {
+								vals.push(pt.mid);
+							}
+						}
+						if (visLastTs >= dataLastTs - 2_000) vals.push(s.liveMid);
+					}
+					const fit = computeAutoFitYDomain(vals);
+					visYMin = fit.yMin;
+					visYMax = fit.yMax;
+				}
+				const visYSpan = Math.max(0.01, visYMax - visYMin);
+				const yForProb = (p: number) =>
+					padTop + ((visYMax - p) / visYSpan) * plotH;
 				const xForTs = (tsMs: number) =>
-					padLeft + ((tsMs - firstTs) / spanMs) * plotW;
+					padLeft + ((tsMs - visFirstTs) / visSpanMs) * plotW;
 
-				// Horizontal dashed grid + % ticks (drawn inside plot edge so right margin belongs strictly to series labels)
+				renderedSpanRef.current = { firstTs: visFirstTs, lastTs: visLastTs };
+				layoutRef.current = {
+					padLeft,
+					padTop,
+					padBottom,
+					plotW,
+					plotH,
+					histW: plotW,
+					nowX: rightEdgeX,
+					rightEdgeX,
+					width,
+					height,
+					ticksInsidePlot: true,
+					isMultiMode: true,
+					dataFirstTs,
+					dataLastTs,
+					visFirstTs,
+					visLastTs,
+					visYMin,
+					visYMax,
+				};
+
+				// Subtle interactive axis hover rail highlights
+				if (axisHoverRef.current === "y" || dragRef.current.mode === "zoom-y") {
+					ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
+					ctx.fillRect(rightEdgeX - 38, padTop, 38, plotH);
+				} else if (
+					axisHoverRef.current === "x" ||
+					dragRef.current.mode === "zoom-x"
+				) {
+					ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
+					ctx.fillRect(padLeft, height - padBottom, plotW, padBottom);
+				}
+
+				// Horizontal dashed grid + dynamic % ticks (inside right plot edge so right margin belongs strictly to series labels)
 				ctx.font =
 					"500 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 				ctx.textBaseline = "middle";
 				ctx.textAlign = "right";
-				for (const pct of [0, 25, 50, 75, 100]) {
+				for (const pct of computeNicePercentTicks(
+					visYMin,
+					visYMax,
+					compact ? 5 : 6,
+				)) {
 					const y = yForProb(pct / 100);
+					if (y < padTop - 1 || y > padTop + plotH + 1) continue;
 					ctx.beginPath();
 					ctx.setLineDash([2, 4]);
 					ctx.strokeStyle = GRID_COLOR;
@@ -773,7 +1077,11 @@ export function LiveProbabilityCanvas({
 					ctx.stroke();
 					ctx.setLineDash([]);
 					ctx.fillStyle = Y_LABEL_COLOR;
-					ctx.fillText(`${pct}%`, rightEdgeX - 4, y - 7);
+					ctx.fillText(
+						formatPercentTick(pct),
+						rightEdgeX - 4,
+						y < padTop + 10 ? y + 7 : y - 7,
+					);
 				}
 
 				// X-axis ticks
@@ -785,12 +1093,16 @@ export function LiveProbabilityCanvas({
 				const tickCount = compact ? 3 : 4;
 				for (let i = 1; i <= tickCount; i++) {
 					const frac = i / (tickCount + 1);
-					const ts = firstTs + spanMs * frac;
+					const ts = visFirstTs + visSpanMs * frac;
 					const x = padLeft + plotW * frac;
-					ctx.fillText(formatAxisTime(ts, spanMs), x, height - padBottom + 8);
+					ctx.fillText(
+						formatAxisTime(ts, visSpanMs),
+						x,
+						height - padBottom + 8,
+					);
 				}
 
-				// Draw each sibling series line + endpoint dot (skip flat placeholder while loading)
+				// Draw each sibling series line + endpoint dot inside plot clip
 				const rightLabels: Array<{
 					s: CanvasMultiSeries;
 					y: number;
@@ -808,6 +1120,10 @@ export function LiveProbabilityCanvas({
 						padTop + plotH / 2,
 					);
 				} else {
+					ctx.save();
+					ctx.beginPath();
+					ctx.rect(padLeft, padTop, plotW, plotH);
+					ctx.clip();
 					for (const s of activeMulti) {
 						const clampedLive = Math.min(1, Math.max(0, s.liveMid));
 						const pts: CanvasProbabilityPoint[] =
@@ -828,8 +1144,8 @@ export function LiveProbabilityCanvas({
 										return [...s.points, { tsMs: nowWallMs, mid: clampedLive }];
 									})()
 								: [
-										{ tsMs: firstTs, mid: clampedLive },
-										{ tsMs: lastTs, mid: clampedLive },
+										{ tsMs: dataFirstTs, mid: clampedLive },
+										{ tsMs: dataLastTs, mid: clampedLive },
 									];
 
 						ctx.beginPath();
@@ -847,16 +1163,28 @@ export function LiveProbabilityCanvas({
 						ctx.stroke();
 						ctx.globalAlpha = 1;
 
-						const endY = yForProb(clampedLive);
-						ctx.beginPath();
-						ctx.arc(rightEdgeX, endY, s.badge ? 4.2 : 3.2, 0, Math.PI * 2);
-						ctx.fillStyle = s.color;
-						ctx.fill();
-						ctx.strokeStyle = BG_HEX;
-						ctx.lineWidth = 1.2;
-						ctx.stroke();
-						rightLabels.push({ s, y: endY, labelY: endY });
+						if (visLastTs >= dataLastTs - 2_000) {
+							const endY = yForProb(clampedLive);
+							ctx.beginPath();
+							ctx.arc(rightEdgeX, endY, s.badge ? 4.2 : 3.2, 0, Math.PI * 2);
+							ctx.fillStyle = s.color;
+							ctx.fill();
+							ctx.strokeStyle = BG_HEX;
+							ctx.lineWidth = 1.2;
+							ctx.stroke();
+						}
+						const labelAnchorProb =
+							visLastTs >= dataLastTs - 2_000
+								? clampedLive
+								: interpolateMidAtTs(pts, visLastTs, clampedLive);
+						const endY = yForProb(labelAnchorProb);
+						rightLabels.push({
+							s,
+							y: Math.max(padTop + 6, Math.min(padTop + plotH - 6, endY)),
+							labelY: endY,
+						});
 					}
+					ctx.restore();
 				}
 
 				// De-overlapped right-edge series labels with subtle leader lines when fanned out
@@ -891,8 +1219,47 @@ export function LiveProbabilityCanvas({
 					ctx.fillText(tag, rightEdgeX + 8, item.labelY);
 				}
 
+				// Box zoom selection overlay
+				if (dragRef.current.mode === "box" && dragRef.current.moved) {
+					const bx0 = Math.max(
+						padLeft,
+						Math.min(
+							rightEdgeX,
+							Math.min(dragRef.current.startX, dragRef.current.curX),
+						),
+					);
+					const bx1 = Math.max(
+						padLeft,
+						Math.min(
+							rightEdgeX,
+							Math.max(dragRef.current.startX, dragRef.current.curX),
+						),
+					);
+					const by0 = Math.max(
+						padTop,
+						Math.min(
+							padTop + plotH,
+							Math.min(dragRef.current.startY, dragRef.current.curY),
+						),
+					);
+					const by1 = Math.max(
+						padTop,
+						Math.min(
+							padTop + plotH,
+							Math.max(dragRef.current.startY, dragRef.current.curY),
+						),
+					);
+					ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+					ctx.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
+					ctx.setLineDash([4, 3]);
+					ctx.strokeStyle = "rgba(56, 189, 248, 0.78)";
+					ctx.lineWidth = 1;
+					ctx.strokeRect(bx0, by0, bx1 - bx0, by1 - by0);
+					ctx.setLineDash([]);
+				}
+
 				// Crosshair
-				if (hoverXRef.current !== null) {
+				if (hoverXRef.current !== null && dragRef.current.mode === "none") {
 					const hx = Math.min(rightEdgeX, Math.max(padLeft, hoverXRef.current));
 					ctx.beginPath();
 					ctx.setLineDash([3, 3]);
@@ -908,6 +1275,126 @@ export function LiveProbabilityCanvas({
 				rafId = 0;
 				if (isActive()) rafId = requestAnimationFrame(render);
 				return;
+			}
+
+			// Single-line data & viewport domain resolution (before grid & curves)
+			const rawPoints = pointsRef.current;
+			const nowWallMs = Date.now();
+			const headMid = Math.min(1, Math.max(0, displayMidRef.current));
+			const effectivePoints: CanvasProbabilityPoint[] =
+				rawPoints.length > 0
+					? (() => {
+							const last = rawPoints[
+								rawPoints.length - 1
+							] as CanvasProbabilityPoint;
+							if (nowWallMs - last.tsMs <= 2_000) {
+								return [
+									...rawPoints.slice(0, -1),
+									{ tsMs: Math.max(last.tsMs, nowWallMs), mid: headMid },
+								];
+							}
+							return [...rawPoints, { tsMs: nowWallMs, mid: headMid }];
+						})()
+					: [{ tsMs: nowWallMs, mid: headMid }];
+
+			const dataFirstTs = effectivePoints[0]?.tsMs ?? nowWallMs - 60_000;
+			const dataLastTs = Math.max(
+				dataFirstTs + 1_000,
+				effectivePoints[effectivePoints.length - 1]?.tsMs ?? nowWallMs,
+			);
+			const vp = viewportRef.current;
+			const { visFirstTs, visLastTs } = resolveVisibleXRange(
+				vp,
+				dataFirstTs,
+				dataLastTs,
+			);
+			const visSpanMs = Math.max(1_000, visLastTs - visFirstTs);
+			const isAtLiveTail = visLastTs >= dataLastTs - 2_000;
+
+			let visYMin = vp.yMin;
+			let visYMax = vp.yMax;
+			if (vp.yAuto) {
+				const vals: number[] = [];
+				for (const pt of effectivePoints) {
+					if (pt.tsMs >= visFirstTs && pt.tsMs <= visLastTs) {
+						vals.push(pt.mid);
+					}
+				}
+				if (overlay) {
+					for (const line of overlay.lines) {
+						vals.push(line.chartProbA);
+					}
+					const activeStep = overlay.findActiveStep
+						? overlay.findActiveStep(overlay.positionTimeline, visLastTs)
+						: (timeline[timeline.length - 1] ?? null);
+					if (activeStep && activeStep.preferredDirection !== "flat") {
+						const ae = overlay.computeNetEntryProbA
+							? overlay.computeNetEntryProbA(activeStep)
+							: null;
+						if (ae !== null && Number.isFinite(ae) && ae >= 0 && ae <= 1) {
+							vals.push(ae);
+						}
+						if (
+							activeStep.breakevenProbA !== null &&
+							Number.isFinite(activeStep.breakevenProbA) &&
+							activeStep.breakevenProbA >= 0 &&
+							activeStep.breakevenProbA <= 1
+						) {
+							vals.push(activeStep.breakevenProbA);
+						}
+					}
+				}
+				const fit = computeAutoFitYDomain(vals);
+				visYMin = fit.yMin;
+				visYMax = fit.yMax;
+			}
+			const visYSpan = Math.max(0.01, visYMax - visYMin);
+			const yForProb = (p: number) =>
+				padTop + ((visYMax - p) / visYSpan) * plotH;
+			const xForTs = (tsMs: number) =>
+				padLeft + ((tsMs - visFirstTs) / visSpanMs) * histW;
+
+			renderedSpanRef.current = { firstTs: visFirstTs, lastTs: visLastTs };
+			layoutRef.current = {
+				padLeft,
+				padTop,
+				padBottom,
+				plotW,
+				plotH,
+				histW,
+				nowX,
+				rightEdgeX,
+				width,
+				height,
+				ticksInsidePlot,
+				isMultiMode: false,
+				dataFirstTs,
+				dataLastTs,
+				visFirstTs,
+				visLastTs,
+				visYMin,
+				visYMax,
+			};
+
+			const firstTs = visFirstTs;
+			const lastTs = visLastTs;
+			const spanMs = visSpanMs;
+
+			// Subtle interactive axis hover rail highlights
+			if (axisHoverRef.current === "y" || dragRef.current.mode === "zoom-y") {
+				ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
+				ctx.fillRect(
+					ticksInsidePlot ? rightEdgeX - 42 : width - 44,
+					padTop,
+					42,
+					plotH,
+				);
+			} else if (
+				axisHoverRef.current === "x" ||
+				dragRef.current.mode === "zoom-x"
+			) {
+				ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
+				ctx.fillRect(padLeft, height - padBottom, histW, padBottom);
 			}
 
 			// Future standing/target lane backdrop
@@ -1001,14 +1488,18 @@ export function LiveProbabilityCanvas({
 				}
 			}
 
-			// Dashed horizontal 0/25/50/75/100% guides + right-aligned % ticks.
-			const ticksInsidePlot = !compact && (hasAlgoLines || accountTraceMode);
+			// Dashed horizontal dynamic % guides + right-aligned % ticks.
 			ctx.font =
 				"500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 			ctx.textBaseline = "middle";
 			ctx.textAlign = "right";
-			for (const pct of [0, 25, 50, 75, 100]) {
+			for (const pct of computeNicePercentTicks(
+				visYMin,
+				visYMax,
+				compact ? 5 : 6,
+			)) {
 				const y = yForProb(pct / 100);
+				if (y < padTop - 1 || y > padTop + plotH + 1) continue;
 				ctx.beginPath();
 				ctx.setLineDash([2, 4]);
 				ctx.strokeStyle = GRID_COLOR;
@@ -1018,41 +1509,13 @@ export function LiveProbabilityCanvas({
 				ctx.stroke();
 				ctx.setLineDash([]);
 				ctx.fillStyle = Y_LABEL_COLOR;
+				const label = formatPercentTick(pct);
 				if (ticksInsidePlot) {
-					ctx.fillText(`${pct}%`, rightEdgeX - 4, y - 7);
+					ctx.fillText(label, rightEdgeX - 4, y < padTop + 10 ? y + 7 : y - 7);
 				} else {
-					ctx.fillText(`${pct}%`, width - 6, y);
+					ctx.fillText(label, width - 6, y);
 				}
 			}
-
-			const rawPoints = pointsRef.current;
-			const nowWallMs = Date.now();
-			const headMid = Math.min(1, Math.max(0, displayMidRef.current));
-			const effectivePoints: CanvasProbabilityPoint[] =
-				rawPoints.length > 0
-					? (() => {
-							const last = rawPoints[
-								rawPoints.length - 1
-							] as CanvasProbabilityPoint;
-							if (nowWallMs - last.tsMs <= 2_000) {
-								return [
-									...rawPoints.slice(0, -1),
-									{ tsMs: Math.max(last.tsMs, nowWallMs), mid: headMid },
-								];
-							}
-							return [...rawPoints, { tsMs: nowWallMs, mid: headMid }];
-						})()
-					: [{ tsMs: nowWallMs, mid: headMid }];
-
-			const firstTs = effectivePoints[0]?.tsMs ?? nowWallMs - 60_000;
-			const lastTs = Math.max(
-				firstTs + 1_000,
-				effectivePoints[effectivePoints.length - 1]?.tsMs ?? nowWallMs,
-			);
-			renderedSpanRef.current = { firstTs, lastTs };
-			const spanMs = lastTs - firstTs;
-			const xForTs = (tsMs: number) =>
-				padLeft + ((tsMs - firstTs) / spanMs) * histW;
 
 			// Bottom X-axis time ticks inside history window.
 			ctx.fillStyle = LABEL_COLOR;
@@ -1108,7 +1571,7 @@ export function LiveProbabilityCanvas({
 				}
 			}
 
-			// True stepped Net BE timeseries + calm price-to-BE ribbon (zero floating boxes or vertical barcodes).
+			// True stepped Avg Entry / Net BE timeseries + calm ribbon + quiet $0 P&L threshold.
 			const latestActiveStep =
 				hasPnlData && rawPoints.length >= 2
 					? (timeline[timeline.length - 1] ?? null)
@@ -1125,37 +1588,51 @@ export function LiveProbabilityCanvas({
 				bw: number;
 				bh: number;
 			} | null = null;
+			let secondaryBadge: {
+				text: string;
+				x: number;
+				y: number;
+				color: string;
+				font: string;
+				bw: number;
+				bh: number;
+			} | null = null;
 			let mobileOrderPills: Array<{
 				line: LiveProbabilityAlgoLine;
 				y: number;
 				labelY: number;
+				edgeDir: "above" | "below" | null;
 			}> = [];
-			if (hasPnlData && rawPoints.length >= 2 && timeline.length > 0) {
-				const interpMidAt = (ts: number): number => {
-					const firstPt = effectivePoints[0] as CanvasProbabilityPoint;
-					if (ts <= firstPt.tsMs) return firstPt.mid;
-					for (let j = 1; j < effectivePoints.length; j++) {
-						const prev = effectivePoints[j - 1] as CanvasProbabilityPoint;
-						const curr = effectivePoints[j] as CanvasProbabilityPoint;
-						if (ts <= curr.tsMs) {
-							const dt = curr.tsMs - prev.tsMs;
-							if (dt <= 0) return curr.mid;
-							return prev.mid + ((ts - prev.tsMs) / dt) * (curr.mid - prev.mid);
-						}
+			const interpMidAt = (ts: number): number => {
+				const firstPt = effectivePoints[0] as CanvasProbabilityPoint;
+				if (ts <= firstPt.tsMs) return firstPt.mid;
+				for (let j = 1; j < effectivePoints.length; j++) {
+					const prev = effectivePoints[j - 1] as CanvasProbabilityPoint;
+					const curr = effectivePoints[j] as CanvasProbabilityPoint;
+					if (ts <= curr.tsMs) {
+						const dt = curr.tsMs - prev.tsMs;
+						if (dt <= 0) return curr.mid;
+						return prev.mid + ((ts - prev.tsMs) / dt) * (curr.mid - prev.mid);
 					}
-					return (
-						effectivePoints[
-							effectivePoints.length - 1
-						] as CanvasProbabilityPoint
-					).mid;
-				};
+				}
+				return (
+					effectivePoints[effectivePoints.length - 1] as CanvasProbabilityPoint
+				).mid;
+			};
 
-				let prevInRangeBeY: number | null = null;
+			// Clip plot drawings (ribbons, curves, fills, in-plot standing order lines) strictly inside [padLeft, padTop, histW, plotH].
+			ctx.save();
+			ctx.beginPath();
+			ctx.rect(padLeft, padTop, histW, plotH);
+			ctx.clip();
+
+			if (hasPnlData && rawPoints.length >= 2 && timeline.length > 0) {
+				let prevInRangePrimaryY: number | null = null;
 				for (let i = 0; i < timeline.length; i++) {
 					const step = timeline[i];
-					const nextTs = timeline[i + 1]?.tsMs ?? lastTs;
+					const nextTs = timeline[i + 1]?.tsMs ?? dataLastTs;
 					if (!step || step.preferredDirection === "flat") {
-						prevInRangeBeY = null;
+						prevInRangePrimaryY = null;
 						continue;
 					}
 					const t0 = Math.max(firstTs, step.tsMs);
@@ -1185,7 +1662,7 @@ export function LiveProbabilityCanvas({
 							? "rgba(16, 185, 129, 0.09)"
 							: "rgba(244, 63, 94, 0.09)";
 						ctx.fillRect(x0, padTop, segW, plotH);
-						prevInRangeBeY = null;
+						prevInRangePrimaryY = null;
 						if (i === timeline.length - 1 && computePnl) {
 							const lockedVal = Math.min(
 								step.pnlAtYesWinUsdc,
@@ -1211,18 +1688,26 @@ export function LiveProbabilityCanvas({
 						continue;
 					}
 
-					if (
-						rawBe === null ||
-						!Number.isFinite(rawBe) ||
-						rawBe < 0 ||
-						rawBe > 1
-					) {
-						prevInRangeBeY = null;
+					const inRangeBe =
+						rawBe !== null && Number.isFinite(rawBe) && rawBe >= 0 && rawBe <= 1
+							? rawBe
+							: null;
+					const avgEntry = overlay?.computeNetEntryProbA
+						? overlay.computeNetEntryProbA(step)
+						: null;
+					const primaryProb = avgEntry !== null ? avgEntry : inRangeBe;
+					if (primaryProb === null) {
+						prevInRangePrimaryY = null;
 						continue;
 					}
+					const hasSeparateBe =
+						avgEntry !== null &&
+						inRangeBe !== null &&
+						Math.abs(avgEntry - inRangeBe) > 0.015;
+					const yPrimary = yForProb(primaryProb);
 
-					const yBe = yForProb(rawBe);
-					// Calm profit/loss ribbon strictly between Yes(t) and BE(t).
+					// Soft profit/loss ribbon strictly between Yes(t) and primaryProb, colored by exact Tracking P&L (>=0)
+					// and split cleanly at both primaryProb and rawBe crossings (so P&L sign flips are pixel-exact).
 					if (computePnl) {
 						const samples: CanvasProbabilityPoint[] = [
 							{ tsMs: t0, mid: interpMidAt(t0) },
@@ -1242,81 +1727,107 @@ export function LiveProbabilityCanvas({
 							ctx.beginPath();
 							ctx.moveTo(xa, ya);
 							ctx.lineTo(xb, yb);
-							ctx.lineTo(xb, yBe);
-							ctx.lineTo(xa, yBe);
+							ctx.lineTo(xb, yPrimary);
+							ctx.lineTo(xa, yPrimary);
 							ctx.closePath();
 							ctx.fillStyle = profit
-								? "rgba(16, 185, 129, 0.22)"
-								: "rgba(244, 63, 94, 0.22)";
+								? "rgba(16, 185, 129, 0.14)"
+								: "rgba(244, 63, 94, 0.16)";
 							ctx.fill();
 						};
+
+						const splitThresholds: number[] = [primaryProb];
+						if (hasSeparateBe && inRangeBe !== null) {
+							splitThresholds.push(inRangeBe);
+						}
 
 						for (let j = 1; j < samples.length; j++) {
 							const p0 = samples[j - 1] as CanvasProbabilityPoint;
 							const p1 = samples[j] as CanvasProbabilityPoint;
-							const xA = xForTs(p0.tsMs);
-							const xB = xForTs(p1.tsMs);
-							const yA = yForProb(p0.mid);
-							const yB = yForProb(p1.mid);
-							const d0 = p0.mid - rawBe;
-							const d1 = p1.mid - rawBe;
-							if (d0 * d1 < 0) {
-								const frac = (rawBe - p0.mid) / (p1.mid - p0.mid);
-								const xC = xA + frac * (xB - xA);
-								const mid0 = (p0.mid + rawBe) / 2;
-								const mid1 = (rawBe + p1.mid) / 2;
-								fillQuad(xA, yA, xC, yBe, computePnl(step, mid0) >= 0);
-								fillQuad(xC, yBe, xB, yB, computePnl(step, mid1) >= 0);
-							} else {
+							const fracs: number[] = [0, 1];
+							const dm = p1.mid - p0.mid;
+							if (Math.abs(dm) > 1e-9) {
+								for (const thr of splitThresholds) {
+									const f = (thr - p0.mid) / dm;
+									if (f > 0.001 && f < 0.999) fracs.push(f);
+								}
+							}
+							fracs.sort((a, b) => a - b);
+							for (let k = 1; k < fracs.length; k++) {
+								const fa = fracs[k - 1] as number;
+								const fb = fracs[k] as number;
+								if (fb - fa <= 1e-6) continue;
+								const tA = p0.tsMs + fa * (p1.tsMs - p0.tsMs);
+								const tB = p0.tsMs + fb * (p1.tsMs - p0.tsMs);
+								const mA = p0.mid + fa * dm;
+								const mB = p0.mid + fb * dm;
 								fillQuad(
-									xA,
-									yA,
-									xB,
-									yB,
-									computePnl(step, (p0.mid + p1.mid) / 2) >= 0,
+									xForTs(tA),
+									yForProb(mA),
+									xForTs(tB),
+									yForProb(mB),
+									computePnl(step, (mA + mB) / 2) >= 0,
 								);
 							}
 						}
 					}
 
-					// Faint dashed vertical step connector on BE changes.
-					if (prevInRangeBeY !== null && Math.abs(prevInRangeBeY - yBe) > 0.5) {
+					// Faint dashed vertical step connector on Avg Entry / BE changes.
+					if (
+						prevInRangePrimaryY !== null &&
+						Math.abs(prevInRangePrimaryY - yPrimary) > 0.5
+					) {
 						ctx.beginPath();
 						ctx.setLineDash([2, 2]);
 						ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
 						ctx.lineWidth = 1;
-						ctx.moveTo(x0, prevInRangeBeY);
-						ctx.lineTo(x0, yBe);
+						ctx.moveTo(x0, prevInRangePrimaryY);
+						ctx.lineTo(x0, yPrimary);
 						ctx.stroke();
 						ctx.setLineDash([]);
 					}
 
-					// Subtle directional halo on the profitable side of the latest active segment.
-					if (i === timeline.length - 1) {
+					// Quiet dotted $0 P&L threshold when pair/realized profit shifts breakeven away from actual Avg Entry.
+					if (hasSeparateBe && inRangeBe !== null) {
+						const yBeLine = yForProb(inRangeBe);
+						ctx.beginPath();
+						ctx.setLineDash([2, 4]);
+						ctx.strokeStyle = "rgba(148, 163, 184, 0.52)";
+						ctx.lineWidth = 1;
+						ctx.moveTo(x0, yBeLine);
+						ctx.lineTo(x1, yBeLine);
+						ctx.stroke();
+						ctx.setLineDash([]);
+					} else if (i === timeline.length - 1) {
+						// Subtle directional halo only on simple unpaired positions.
 						const profitAbove = step.preferredDirection === "up";
-						const available = profitAbove ? yBe - padTop : padTop + plotH - yBe;
-						const haloH = Math.min(44, Math.max(0, available));
+						const available = profitAbove
+							? yPrimary - padTop
+							: padTop + plotH - yPrimary;
+						const haloH = Math.min(34, Math.max(0, available));
 						if (haloH > 1) {
-							const haloEndY = profitAbove ? yBe - haloH : yBe + haloH;
-							const hGrad = ctx.createLinearGradient(0, yBe, 0, haloEndY);
-							hGrad.addColorStop(0, "rgba(16, 185, 129, 0.11)");
+							const haloEndY = profitAbove
+								? yPrimary - haloH
+								: yPrimary + haloH;
+							const hGrad = ctx.createLinearGradient(0, yPrimary, 0, haloEndY);
+							hGrad.addColorStop(0, "rgba(16, 185, 129, 0.09)");
 							hGrad.addColorStop(1, "rgba(16, 185, 129, 0.00)");
 							ctx.fillStyle = hGrad;
-							ctx.fillRect(x0, profitAbove ? haloEndY : yBe, segW, haloH);
+							ctx.fillRect(x0, profitAbove ? haloEndY : yPrimary, segW, haloH);
 						}
 					}
 
-					// Crisp horizontal stepped BE line.
+					// Crisp horizontal stepped Avg Entry / BE line.
 					ctx.beginPath();
-					ctx.strokeStyle = "rgba(226, 232, 240, 0.75)";
-					ctx.lineWidth = 1.3;
-					ctx.moveTo(x0, yBe);
-					ctx.lineTo(x1, yBe);
+					ctx.strokeStyle = "rgba(226, 232, 240, 0.82)";
+					ctx.lineWidth = 1.4;
+					ctx.moveTo(x0, yPrimary);
+					ctx.lineTo(x1, yPrimary);
 					ctx.stroke();
-					prevInRangeBeY = yBe;
+					prevInRangePrimaryY = yPrimary;
 
 					if (i === timeline.length - 1) {
-						if (computePnl) {
+						if (computePnl && isAtLiveTail) {
 							const yLive = yForProb(headMid);
 							const livePnl = computePnl(step, headMid);
 							ctx.beginPath();
@@ -1326,14 +1837,14 @@ export function LiveProbabilityCanvas({
 									? "rgba(134, 239, 172, 0.85)"
 									: "rgba(253, 164, 175, 0.85)";
 							ctx.lineWidth = 1.2;
-							ctx.moveTo(x0, yBe);
+							ctx.moveTo(x0, yPrimary);
 							ctx.lineTo(nowX, yLive);
 							ctx.stroke();
 							ctx.setLineDash([]);
 						}
 
 						const dirArrow = step.preferredDirection === "up" ? "↑" : "↓";
-						const text = `${shortOutcomeLabel(outcomesRef.current[0], 6)} BE ${formatCentsCompact(rawBe)} ${dirArrow}`;
+						const text = `${shortOutcomeLabel(outcomesRef.current[0], 6)} ${avgEntry !== null ? "Avg" : "BE"} ${formatCentsCompact(primaryProb)} ${dirArrow}`;
 						const font = compact
 							? "600 8.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
 							: "600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
@@ -1342,7 +1853,7 @@ export function LiveProbabilityCanvas({
 						const bh = 14;
 						const ly = Math.max(
 							padTop + 10,
-							Math.min(padTop + plotH - 10, yBe - 10),
+							Math.min(padTop + plotH - 10, yPrimary - 10),
 						);
 						const beX = Math.max(padLeft + 4, Math.min(nowX - bw - 4, x0 + 5));
 						topBadge = {
@@ -1354,6 +1865,49 @@ export function LiveProbabilityCanvas({
 							bw,
 							bh,
 						};
+
+						if (hasSeparateBe && inRangeBe !== null) {
+							const sText = `$0 P&L ${formatCentsCompact(inRangeBe)}`;
+							const sBw = ctx.measureText(sText).width + 10;
+							const yBeLine = yForProb(inRangeBe);
+							let sLy = Math.max(
+								padTop + 10,
+								Math.min(padTop + plotH - 10, yBeLine - 9),
+							);
+							if (Math.abs(sLy - ly) < 17) {
+								const preferAbove = yBeLine <= yPrimary;
+								const firstTry = Math.max(
+									padTop + 10,
+									Math.min(
+										padTop + plotH - 10,
+										preferAbove ? ly - 17 : ly + 17,
+									),
+								);
+								sLy =
+									Math.abs(firstTry - ly) >= 17
+										? firstTry
+										: Math.max(
+												padTop + 10,
+												Math.min(
+													padTop + plotH - 10,
+													preferAbove ? ly + 17 : ly - 17,
+												),
+											);
+							}
+							const sX = Math.max(
+								padLeft + 4,
+								Math.min(nowX - sBw - 4, x0 + 5),
+							);
+							secondaryBadge = {
+								text: sText,
+								x: sX,
+								y: sLy,
+								color: "#cbd5e1",
+								font,
+								bw: sBw,
+								bh: 14,
+							};
+						}
 					}
 				}
 			}
@@ -1404,24 +1958,26 @@ export function LiveProbabilityCanvas({
 				ctx.fillStyle = grad;
 				ctx.fill();
 
-				// Secondary mirrored line (`1 - mid`) hidden when an active position is open
-				// so `Yes BE -> live Yes` stays unambiguous (header & tooltip still show both).
-				if (!hasActivePosition) {
-					ctx.beginPath();
-					ctx.globalAlpha = secondaryAlpha;
-					ctx.strokeStyle = SECONDARY_HEX;
-					ctx.lineWidth = hasPnlData ? 1.3 : 1.6;
-					ctx.lineJoin = "round";
-					ctx.lineCap = "round";
-					effectivePoints.forEach((pt, idx) => {
-						const x = xForTs(pt.tsMs);
-						const y = yForProb(1 - pt.mid);
-						if (idx === 0) ctx.moveTo(x, y);
-						else ctx.lineTo(x, y);
-					});
-					ctx.stroke();
-					ctx.globalAlpha = 1;
-				}
+				// Secondary mirrored line (`1 - mid`) kept subtly visible during open positions
+				// so the complement stays readable without overpowering Yes Avg -> live Yes.
+				ctx.beginPath();
+				ctx.globalAlpha = hasActivePosition
+					? 0.28
+					: hasPnlData
+						? secondaryAlpha
+						: 1;
+				ctx.strokeStyle = SECONDARY_HEX;
+				ctx.lineWidth = hasActivePosition ? 1.2 : hasPnlData ? 1.3 : 1.6;
+				ctx.lineJoin = "round";
+				ctx.lineCap = "round";
+				effectivePoints.forEach((pt, idx) => {
+					const x = xForTs(pt.tsMs);
+					const y = yForProb(1 - pt.mid);
+					if (idx === 0) ctx.moveTo(x, y);
+					else ctx.lineTo(x, y);
+				});
+				ctx.stroke();
+				ctx.globalAlpha = 1;
 
 				// Primary line (`mid`).
 				ctx.beginPath();
@@ -1453,46 +2009,63 @@ export function LiveProbabilityCanvas({
 				ctx.stroke();
 			}
 
-			// Horizontal algo-contract lines + de-overlapped right-edge pills
+			// End clip for primary plot rect before drawing right-edge pills & future lane bridges
+			ctx.restore();
+
+			// Horizontal algo-contract lines + de-overlapped right-edge pills (with ↑/↓ pins when Y-zoomed off-screen)
 			if (overlay && overlay.lines.length > 0) {
 				const pillItems: Array<{
 					line: LiveProbabilityAlgoLine;
 					y: number;
 					labelY: number;
+					edgeDir: "above" | "below" | null;
 				}> = [];
 				for (const line of overlay.lines) {
-					const y = yForProb(Math.min(1, Math.max(0, line.chartProbA)));
+					const rawY = yForProb(Math.min(1, Math.max(0, line.chartProbA)));
+					const edgeDir: "above" | "below" | null =
+						rawY < padTop ? "above" : rawY > padTop + plotH ? "below" : null;
+					const clampedY = Math.max(
+						padTop + 8,
+						Math.min(padTop + plotH - 8, rawY),
+					);
 					const xStart = line.extendsFuture && hasFutureRegion ? nowX : padLeft;
 					const strokeColor = ALGO_TONE_HEX[line.tone];
 					const isResting = line.kind === "resting_order";
-					ctx.beginPath();
-					if (isResting) ctx.setLineDash([5, 3]);
-					else if (line.style === "dashed") ctx.setLineDash([6, 4]);
-					else if (line.style === "dotted") ctx.setLineDash([2, 3]);
-					else ctx.setLineDash([]);
-					ctx.strokeStyle = strokeColor;
-					ctx.lineWidth = isResting
-						? compact
-							? 1.6
-							: 2.0
-						: line.kind === "desired_hedge_target" ||
-								line.kind === "desired_sell"
-							? 2.0
-							: 1.4;
-					ctx.moveTo(xStart, y);
-					ctx.lineTo(rightEdgeX, y);
-					ctx.stroke();
-					ctx.setLineDash([]);
-					if (isResting && !compact && hasFutureRegion) {
+					if (edgeDir === null) {
+						ctx.save();
 						ctx.beginPath();
-						ctx.arc(nowX, y, 3, 0, Math.PI * 2);
-						ctx.fillStyle = strokeColor;
-						ctx.fill();
-						ctx.strokeStyle = BG_HEX;
-						ctx.lineWidth = 1;
+						ctx.rect(padLeft, padTop, plotW, plotH);
+						ctx.clip();
+						ctx.beginPath();
+						if (isResting) ctx.setLineDash([5, 3]);
+						else if (line.style === "dashed") ctx.setLineDash([6, 4]);
+						else if (line.style === "dotted") ctx.setLineDash([2, 3]);
+						else ctx.setLineDash([]);
+						ctx.strokeStyle = strokeColor;
+						ctx.lineWidth = isResting
+							? compact
+								? 1.6
+								: 2.0
+							: line.kind === "desired_hedge_target" ||
+									line.kind === "desired_sell"
+								? 2.0
+								: 1.4;
+						ctx.moveTo(xStart, rawY);
+						ctx.lineTo(rightEdgeX, rawY);
 						ctx.stroke();
+						ctx.setLineDash([]);
+						if (isResting && !compact && hasFutureRegion) {
+							ctx.beginPath();
+							ctx.arc(nowX, rawY, 3, 0, Math.PI * 2);
+							ctx.fillStyle = strokeColor;
+							ctx.fill();
+							ctx.strokeStyle = BG_HEX;
+							ctx.lineWidth = 1;
+							ctx.stroke();
+						}
+						ctx.restore();
 					}
-					pillItems.push({ line, y, labelY: y });
+					pillItems.push({ line, y: clampedY, labelY: clampedY, edgeDir });
 				}
 
 				if (!compact) {
@@ -1505,9 +2078,15 @@ export function LiveProbabilityCanvas({
 						"600 9.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 					for (const item of pillItems) {
 						const color = ALGO_TONE_HEX[item.line.tone];
+						const prefix =
+							item.edgeDir === "above"
+								? "↑ "
+								: item.edgeDir === "below"
+									? "↓ "
+									: "";
 						const labelText = shortOverlayLabel(
-							item.line.label,
-							accountTraceMode ? 22 : 30,
+							`${prefix}${item.line.label}`,
+							accountTraceMode ? (width < 640 ? 25 : 30) : 30,
 						);
 						const pillW = accountTraceMode
 							? Math.min(
@@ -1519,12 +2098,14 @@ export function LiveProbabilityCanvas({
 								)
 							: Math.max(88, padRight - 14);
 						ctx.beginPath();
+						if (item.edgeDir !== null) ctx.setLineDash([2, 2]);
 						ctx.strokeStyle = color;
-						ctx.globalAlpha = 0.55;
+						ctx.globalAlpha = item.edgeDir !== null ? 0.65 : 0.55;
 						ctx.lineWidth = 1;
 						ctx.moveTo(rightEdgeX, item.y);
 						ctx.lineTo(pillX, item.labelY);
 						ctx.stroke();
+						ctx.setLineDash([]);
 						ctx.globalAlpha = 1;
 
 						drawRoundedRect(ctx, pillX, item.labelY - 8, pillW, 16, 4);
@@ -1542,8 +2123,12 @@ export function LiveProbabilityCanvas({
 				}
 			}
 
-			// Clustered algo execution fill markers (`BUY ▲`, `SELL ▼`, `×N` when overlapping)
+			// Clustered algo execution fill markers (`BUY ▲`, `SELL ▼`, `×N` when overlapping), clipped inside plot rect
 			if (!showEmptyLoading && overlay && overlay.markers.length > 0) {
+				ctx.save();
+				ctx.beginPath();
+				ctx.rect(padLeft, padTop, histW, plotH);
+				ctx.clip();
 				const visibleMarkers: LiveProbabilityAlgoMarker[] = [];
 				for (const m of overlay.markers) {
 					if (m.tsMs >= firstTs && m.tsMs <= lastTs) visibleMarkers.push(m);
@@ -1593,9 +2178,10 @@ export function LiveProbabilityCanvas({
 						ctx.fillText(tag, tagX + 2, tagY + 5.5);
 					}
 				}
+				ctx.restore();
 			}
 
-			// Pulsing endpoint dots + inline outcome callout labels.
+			// Pulsing endpoint dots (only when live tail is visible and within Y bounds).
 			const endX = nowX;
 			const endYPrimary = yForProb(headMid);
 			const endYSecondary = yForProb(1 - headMid);
@@ -1603,28 +2189,43 @@ export function LiveProbabilityCanvas({
 				? 0.5
 				: 0.5 + 0.5 * Math.sin((nowPerfMs / 1000) * Math.PI * 1.8);
 
-			if (!showEmptyLoading) {
-				// Secondary dot (hidden alongside mirrored curve while a position is open)
-				if (!hasActivePosition) {
+			if (!showEmptyLoading && isAtLiveTail) {
+				if (
+					endYSecondary >= padTop - 4 &&
+					endYSecondary <= padTop + plotH + 4
+				) {
 					ctx.beginPath();
-					ctx.arc(endX, endYSecondary, 5 + pulse * 3, 0, Math.PI * 2);
-					ctx.fillStyle = "rgba(100, 116, 139, 0.20)";
+					ctx.globalAlpha = hasActivePosition ? 0.5 : 1;
+					ctx.arc(
+						endX,
+						endYSecondary,
+						hasActivePosition ? 2.5 : 5 + pulse * 3,
+						0,
+						Math.PI * 2,
+					);
+					ctx.fillStyle = hasActivePosition
+						? "#94a3b8"
+						: "rgba(100, 116, 139, 0.20)";
 					ctx.fill();
-					ctx.beginPath();
-					ctx.arc(endX, endYSecondary, 3.2, 0, Math.PI * 2);
-					ctx.fillStyle = "#94a3b8";
-					ctx.fill();
+					if (!hasActivePosition) {
+						ctx.beginPath();
+						ctx.arc(endX, endYSecondary, 3.2, 0, Math.PI * 2);
+						ctx.fillStyle = "#94a3b8";
+						ctx.fill();
+					}
+					ctx.globalAlpha = 1;
 				}
 
-				// Primary glowing dot
-				ctx.beginPath();
-				ctx.arc(endX, endYPrimary, 7 + pulse * 5, 0, Math.PI * 2);
-				ctx.fillStyle = hsla(primaryColor, 0.28 - pulse * 0.14);
-				ctx.fill();
-				ctx.beginPath();
-				ctx.arc(endX, endYPrimary, 4, 0, Math.PI * 2);
-				ctx.fillStyle = hsl(primaryColor, 28);
-				ctx.fill();
+				if (endYPrimary >= padTop - 4 && endYPrimary <= padTop + plotH + 4) {
+					ctx.beginPath();
+					ctx.arc(endX, endYPrimary, 7 + pulse * 5, 0, Math.PI * 2);
+					ctx.fillStyle = hsla(primaryColor, 0.28 - pulse * 0.14);
+					ctx.fill();
+					ctx.beginPath();
+					ctx.arc(endX, endYPrimary, 4, 0, Math.PI * 2);
+					ctx.fillStyle = hsl(primaryColor, 28);
+					ctx.fill();
+				}
 			}
 
 			// Top-layer mobile sitting-order pills (painted above curves, markers, and endpoint dots)
@@ -1641,7 +2242,16 @@ export function LiveProbabilityCanvas({
 				ctx.textBaseline = "middle";
 				for (const item of mobileOrderPills) {
 					const color = ALGO_TONE_HEX[item.line.tone];
-					const labelText = shortOverlayLabel(item.line.label, 18);
+					const prefix =
+						item.edgeDir === "above"
+							? "↑ "
+							: item.edgeDir === "below"
+								? "↓ "
+								: "";
+					const labelText = shortOverlayLabel(
+						`${prefix}${item.line.label}`,
+						18,
+					);
 					const pillW = Math.min(
 						Math.max(58, plotW - 16),
 						Math.ceil(ctx.measureText(labelText).width) + 10,
@@ -1667,7 +2277,7 @@ export function LiveProbabilityCanvas({
 				}
 			}
 
-			// Top-layer breakeven / locked-range badge (painted above curves so lines never strike through text)
+			// Top-layer Avg Entry / locked-range badge + secondary muted $0 P&L badge
 			if (topBadge && !showEmptyLoading) {
 				ctx.font = topBadge.font;
 				drawRoundedRect(
@@ -1687,6 +2297,30 @@ export function LiveProbabilityCanvas({
 				ctx.textAlign = "left";
 				ctx.textBaseline = "middle";
 				ctx.fillText(topBadge.text, topBadge.x + 5, topBadge.y + 0.5);
+			}
+			if (secondaryBadge && !showEmptyLoading) {
+				ctx.font = secondaryBadge.font;
+				drawRoundedRect(
+					ctx,
+					secondaryBadge.x,
+					secondaryBadge.y - secondaryBadge.bh / 2,
+					secondaryBadge.bw,
+					secondaryBadge.bh,
+					3,
+				);
+				ctx.fillStyle = "rgba(11, 14, 20, 0.88)";
+				ctx.fill();
+				ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+				ctx.lineWidth = 0.8;
+				ctx.stroke();
+				ctx.fillStyle = secondaryBadge.color;
+				ctx.textAlign = "left";
+				ctx.textBaseline = "middle";
+				ctx.fillText(
+					secondaryBadge.text,
+					secondaryBadge.x + 5,
+					secondaryBadge.y + 0.5,
+				);
 			}
 
 			// Inline right-edge outcome % labels only in radar mode without algo pills.
@@ -1785,25 +2419,32 @@ export function LiveProbabilityCanvas({
 
 				if (hasPnlData && computePnl && !showEmptyLoading) {
 					const pPts: Array<{ x: number; pnl: number }> = [];
-					let sIdx = 0;
 					const firstEntryTs = timeline[0]?.tsMs ?? Infinity;
-					for (const pt of effectivePoints) {
-						while (
-							sIdx + 1 < timeline.length &&
-							(timeline[sIdx + 1]?.tsMs ?? Infinity) <= pt.tsMs
-						) {
-							sIdx += 1;
+					const pnlAtTs = (ts: number, midVal: number): number => {
+						if (ts < firstEntryTs) return 0;
+						let active: LiveProbabilityPositionStep | null = null;
+						for (const s of timeline) {
+							if (s.tsMs <= ts) active = s;
+							else break;
 						}
-						const step = timeline[sIdx];
-						if (!step || pt.tsMs < firstEntryTs) {
-							pPts.push({ x: xForTs(pt.tsMs), pnl: 0 });
-						} else {
+						return active ? computePnl(active, midVal) : 0;
+					};
+					pPts.push({
+						x: xForTs(firstTs),
+						pnl: pnlAtTs(firstTs, interpMidAt(firstTs)),
+					});
+					for (const pt of effectivePoints) {
+						if (pt.tsMs > firstTs && pt.tsMs < lastTs) {
 							pPts.push({
 								x: xForTs(pt.tsMs),
-								pnl: computePnl(step, pt.mid),
+								pnl: pnlAtTs(pt.tsMs, pt.mid),
 							});
 						}
 					}
+					pPts.push({
+						x: xForTs(lastTs),
+						pnl: pnlAtTs(lastTs, interpMidAt(lastTs)),
+					});
 					const maxAbs = Math.max(1, ...pPts.map((p) => Math.abs(p.pnl)));
 					const yForPnl = (v: number) =>
 						pTop + pnlSubpaneH / 2 - (v / maxAbs) * (pnlSubpaneH / 2 - 6);
@@ -1943,8 +2584,47 @@ export function LiveProbabilityCanvas({
 				}
 			}
 
+			// Box zoom selection overlay (Shift+drag)
+			if (dragRef.current.mode === "box" && dragRef.current.moved) {
+				const bx0 = Math.max(
+					padLeft,
+					Math.min(
+						nowX,
+						Math.min(dragRef.current.startX, dragRef.current.curX),
+					),
+				);
+				const bx1 = Math.max(
+					padLeft,
+					Math.min(
+						nowX,
+						Math.max(dragRef.current.startX, dragRef.current.curX),
+					),
+				);
+				const by0 = Math.max(
+					padTop,
+					Math.min(
+						padTop + plotH,
+						Math.min(dragRef.current.startY, dragRef.current.curY),
+					),
+				);
+				const by1 = Math.max(
+					padTop,
+					Math.min(
+						padTop + plotH,
+						Math.max(dragRef.current.startY, dragRef.current.curY),
+					),
+				);
+				ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+				ctx.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
+				ctx.setLineDash([4, 3]);
+				ctx.strokeStyle = "rgba(56, 189, 248, 0.78)";
+				ctx.lineWidth = 1;
+				ctx.strokeRect(bx0, by0, bx1 - bx0, by1 - by0);
+				ctx.setLineDash([]);
+			}
+
 			// Interactive vertical crosshair line when hovering.
-			if (hoverXRef.current !== null) {
+			if (hoverXRef.current !== null && dragRef.current.mode === "none") {
 				const hx = Math.min(
 					padLeft + plotW,
 					Math.max(padLeft, hoverXRef.current),
@@ -2008,11 +2688,236 @@ export function LiveProbabilityCanvas({
 		};
 	}, []);
 
+	const hitTestZone = (
+		x: number,
+		y: number,
+	): "y" | "x" | "plot" | "outside" => {
+		const layout = layoutRef.current;
+		if (!layout) return "outside";
+		const yStripLeft = layout.isMultiMode
+			? layout.rightEdgeX - 38
+			: layout.ticksInsidePlot
+				? layout.rightEdgeX - 42
+				: layout.width - 44;
+		const yStripRight = layout.isMultiMode
+			? layout.rightEdgeX
+			: layout.ticksInsidePlot
+				? layout.rightEdgeX
+				: layout.width;
+		if (
+			y >= layout.padTop &&
+			y <= layout.padTop + layout.plotH &&
+			x >= yStripLeft &&
+			x <= yStripRight
+		) {
+			return "y";
+		}
+		if (
+			y >= layout.height - layout.padBottom &&
+			y <= layout.height &&
+			x >= layout.padLeft &&
+			x <= (layout.isMultiMode ? layout.rightEdgeX : layout.nowX)
+		) {
+			return "x";
+		}
+		if (
+			y >= layout.padTop &&
+			y <= layout.padTop + layout.plotH &&
+			x >= layout.padLeft &&
+			x <= (layout.isMultiMode ? layout.rightEdgeX : layout.nowX)
+		) {
+			return "plot";
+		}
+		return "outside";
+	};
+
+	const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+		// Let mobile 1-finger touch scroll vertically natively; mouse/pen drag pans & zooms axes.
+		if (e.pointerType === "touch") return;
+		if (e.button !== 0) return;
+		const canvas = canvasRef.current;
+		const layout = layoutRef.current;
+		if (!canvas || !layout) return;
+		const rect = canvas.getBoundingClientRect();
+		const x = e.clientX - rect.left;
+		const y = e.clientY - rect.top;
+		const zone = hitTestZone(x, y);
+		if (zone === "outside") return;
+		const mode: "pan" | "zoom-y" | "zoom-x" | "box" =
+			zone === "y"
+				? "zoom-y"
+				: zone === "x"
+					? "zoom-x"
+					: e.shiftKey
+						? "box"
+						: "pan";
+		dragRef.current = {
+			mode,
+			pointerId: e.pointerId,
+			startX: x,
+			startY: y,
+			curX: x,
+			curY: y,
+			startVp: viewportRef.current,
+			startVisFirstTs: layout.visFirstTs,
+			startVisLastTs: layout.visLastTs,
+			startYMin: layout.visYMin,
+			startYMax: layout.visYMax,
+			moved: false,
+		};
+		canvas.setPointerCapture?.(e.pointerId);
+		if (mode === "zoom-y") setCursorClass("cursor-ns-resize");
+		else if (mode === "zoom-x") setCursorClass("cursor-ew-resize");
+		else if (mode === "pan") setCursorClass("cursor-grabbing");
+		else setCursorClass("cursor-crosshair");
+		hoverXRef.current = null;
+		setHoverInfo(null);
+	};
+
+	const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+		const drag = dragRef.current;
+		if (drag.mode === "none" || drag.pointerId !== e.pointerId) return;
+		const canvas = canvasRef.current;
+		const layout = layoutRef.current;
+		if (drag.mode === "box" && drag.moved && layout) {
+			const xSpanPx = Math.max(
+				1,
+				layout.isMultiMode ? layout.plotW : layout.histW,
+			);
+			const nextVp = boxZoomViewport({
+				visFirstTs: drag.startVisFirstTs,
+				visLastTs: drag.startVisLastTs,
+				yMin: drag.startYMin,
+				yMax: drag.startYMax,
+				x0Frac: (drag.startX - layout.padLeft) / xSpanPx,
+				x1Frac: (drag.curX - layout.padLeft) / xSpanPx,
+				y0Frac: (drag.startY - layout.padTop) / Math.max(1, layout.plotH),
+				y1Frac: (drag.curY - layout.padTop) / Math.max(1, layout.plotH),
+			});
+			viewportRef.current = nextVp;
+			syncViewportUi();
+		}
+		dragRef.current.mode = "none";
+		dragRef.current.moved = false;
+		canvas?.releasePointerCapture?.(e.pointerId);
+		const rect = canvas?.getBoundingClientRect();
+		if (rect) {
+			const zone = hitTestZone(e.clientX - rect.left, e.clientY - rect.top);
+			axisHoverRef.current = zone === "y" || zone === "x" ? zone : "none";
+			setCursorClass(
+				zone === "y"
+					? "cursor-ns-resize"
+					: zone === "x"
+						? "cursor-ew-resize"
+						: "cursor-crosshair",
+			);
+		} else {
+			axisHoverRef.current = "none";
+			setCursorClass("cursor-crosshair");
+		}
+	};
+
+	const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+		const canvas = canvasRef.current;
+		if (!canvas) return;
+		const rect = canvas.getBoundingClientRect();
+		const zone = hitTestZone(e.clientX - rect.left, e.clientY - rect.top);
+		if (zone === "y") {
+			toggleYAuto();
+		} else if (zone === "x") {
+			viewportRef.current = {
+				...viewportRef.current,
+				xStartMs: null,
+				xEndMs: null,
+			};
+			syncViewportUi();
+		} else if (zone === "plot") {
+			resetViewport();
+		}
+	};
+
 	const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
 		const canvas = canvasRef.current;
 		if (!canvas) return;
 		const rect = canvas.getBoundingClientRect();
 		const x = e.clientX - rect.left;
+		const y = e.clientY - rect.top;
+		const drag = dragRef.current;
+		const layout = layoutRef.current;
+
+		if (drag.mode !== "none" && drag.pointerId === e.pointerId && layout) {
+			const dx = x - drag.startX;
+			const dy = y - drag.startY;
+			if (Math.hypot(dx, dy) >= 3) drag.moved = true;
+			drag.curX = x;
+			drag.curY = y;
+			if (!drag.moved) return;
+
+			if (drag.mode === "zoom-y") {
+				const scaleFactor = Math.exp(dy * 0.01);
+				const anchorProb = (drag.startYMin + drag.startYMax) / 2;
+				const nextY = zoomYAround({
+					yMin: drag.startYMin,
+					yMax: drag.startYMax,
+					anchorProb,
+					scaleFactor,
+				});
+				viewportRef.current = { ...viewportRef.current, ...nextY };
+				syncViewportUi();
+			} else if (drag.mode === "zoom-x") {
+				const scaleFactor = Math.exp(-dx * 0.008);
+				const anchorTs = (drag.startVisFirstTs + drag.startVisLastTs) / 2;
+				const nextX = zoomXAround({
+					dataFirstTs: layout.dataFirstTs,
+					dataLastTs: layout.dataLastTs,
+					visFirstTs: drag.startVisFirstTs,
+					visLastTs: drag.startVisLastTs,
+					anchorTs,
+					scaleFactor,
+				});
+				viewportRef.current = { ...viewportRef.current, ...nextX };
+				syncViewportUi();
+			} else if (drag.mode === "pan") {
+				const xSpanPx = Math.max(
+					1,
+					layout.isMultiMode ? layout.plotW : layout.histW,
+				);
+				viewportRef.current = panViewport({
+					dataFirstTs: layout.dataFirstTs,
+					dataLastTs: layout.dataLastTs,
+					visFirstTs: drag.startVisFirstTs,
+					visLastTs: drag.startVisLastTs,
+					yMin: drag.startYMin,
+					yMax: drag.startYMax,
+					yAuto: drag.startVp.yAuto,
+					dxPx: dx,
+					dyPx: dy,
+					histW: xSpanPx,
+					plotH: layout.plotH,
+				});
+				syncViewportUi();
+			}
+			return;
+		}
+
+		const zone = hitTestZone(x, y);
+		const nextAxisHover = zone === "y" || zone === "x" ? zone : "none";
+		if (axisHoverRef.current !== nextAxisHover) {
+			axisHoverRef.current = nextAxisHover;
+			setCursorClass(
+				zone === "y"
+					? "cursor-ns-resize"
+					: zone === "x"
+						? "cursor-ew-resize"
+						: "cursor-crosshair",
+			);
+		}
+		if (zone === "y" || zone === "x") {
+			hoverXRef.current = null;
+			setHoverInfo(null);
+			return;
+		}
+
 		const padLeft = 10;
 		const compact = rect.width < 480;
 		const isMultiMode = Boolean(multiSeries && multiSeries.length > 0);
@@ -2027,25 +2932,9 @@ export function LiveProbabilityCanvas({
 			}
 			hoverXRef.current = x;
 			const nowWallMs = Date.now();
-			let firstTs = nowWallMs - 3_600_000;
-			let lastTs = nowWallMs;
-			let found = false;
-			for (const s of multiSeries) {
-				for (const pt of s.points) {
-					if (!found) {
-						firstTs = pt.tsMs;
-						lastTs = pt.tsMs;
-						found = true;
-					} else {
-						if (pt.tsMs < firstTs) firstTs = pt.tsMs;
-						if (pt.tsMs > lastTs) lastTs = pt.tsMs;
-					}
-				}
-			}
-			lastTs = Math.max(
-				firstTs + 1_000,
-				found ? Math.max(lastTs, nowWallMs) : nowWallMs,
-			);
+			const firstTs = renderedSpanRef.current?.firstTs ?? nowWallMs - 3_600_000;
+			const lastTs =
+				renderedSpanRef.current?.lastTs ?? Math.max(firstTs + 1_000, nowWallMs);
 			const targetTs = firstTs + ((x - padLeft) / plotW) * (lastTs - firstTs);
 			const multiRows = multiSeries
 				.map((s) => ({
@@ -2145,6 +3034,10 @@ export function LiveProbabilityCanvas({
 
 	const handlePointerLeave = () => {
 		hoverXRef.current = null;
+		axisHoverRef.current = "none";
+		if (dragRef.current.mode === "none") {
+			setCursorClass("cursor-crosshair");
+		}
 		setHoverInfo(null);
 	};
 
@@ -2161,14 +3054,52 @@ export function LiveProbabilityCanvas({
 			)}
 			data-timeframe={timeframe}
 			data-layout-preset={layoutPreset}
+			data-y-auto={viewportUi.yAuto ? "true" : "false"}
+			data-zoomed={viewportUi.isZoomed ? "true" : "false"}
 		>
 			<canvas
 				ref={canvasRef}
+				onPointerDown={handlePointerDown}
 				onPointerMove={handlePointerMove}
+				onPointerUp={handlePointerUp}
+				onPointerCancel={handlePointerUp}
+				onLostPointerCapture={handlePointerUp}
 				onPointerLeave={handlePointerLeave}
+				onDoubleClick={handleDoubleClick}
 				aria-label={`Live probability chart for ${outcomes[0]} versus ${outcomes[1]}`}
-				className="block h-full w-full cursor-crosshair touch-none"
+				className={cn("block h-full w-full touch-pan-y", cursorClass)}
 			/>
+			{isAccountTrace || viewportUi.isZoomed ? (
+				<div className="pointer-events-auto absolute top-0 left-2 z-20 flex items-center gap-1 sm:right-1.5 sm:left-auto">
+					{viewportUi.isZoomed ? (
+						<button
+							type="button"
+							data-testid="canvas-zoom-reset-btn"
+							onClick={resetViewport}
+							className="rounded border border-white/15 bg-[#0b0e14]/90 px-1.5 py-0.5 font-mono font-medium text-[10px] text-slate-300 transition-colors hover:border-white/30 hover:text-white"
+						>
+							Reset
+						</button>
+					) : null}
+					{isAccountTrace ? (
+						<button
+							type="button"
+							data-testid="canvas-y-auto-btn"
+							aria-pressed={viewportUi.yAuto}
+							onClick={toggleYAuto}
+							title="Toggle auto-fit Y scale (or double-click Y axis)"
+							className={cn(
+								"rounded border px-1.5 py-0.5 font-mono font-medium text-[10px] transition-colors",
+								viewportUi.yAuto
+									? "border-sky-400/50 bg-sky-400/20 text-sky-200"
+									: "border-white/15 bg-[#0b0e14]/90 text-slate-400 hover:border-white/30 hover:text-slate-200",
+							)}
+						>
+							Auto
+						</button>
+					) : null}
+				</div>
+			) : null}
 			{timeframe !== "ALL" && earlierFillsCount > 0 && onRequestAllTimeframe ? (
 				<button
 					type="button"

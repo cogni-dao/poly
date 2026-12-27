@@ -310,6 +310,35 @@ export function formatStandingOrderLabel(args: {
 }
 
 /**
+ * Actual net-side FIFO entry VWAP projected onto Outcome A probability coordinates:
+ * - net long A (`netDeltaShares > DELTA_EPS`): `costUsdcA / sharesA`
+ * - net short A / long B (`netDeltaShares < -DELTA_EPS`): `1 - costUsdcB / sharesB`
+ * - incomplete basis, flat, locked, or zero-share leg: `null`
+ */
+export function computeStepNetEntryProbA(
+	step: Pick<
+		AlgorithmTracePositionStep,
+		| "sharesA"
+		| "sharesB"
+		| "costUsdcA"
+		| "costUsdcB"
+		| "netDeltaShares"
+		| "basisComplete"
+	>,
+): number | null {
+	if (!step.basisComplete) return null;
+	if (step.netDeltaShares > DELTA_EPS && step.sharesA > LOT_EPS) {
+		const raw = step.costUsdcA / step.sharesA;
+		return Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : null;
+	}
+	if (step.netDeltaShares < -DELTA_EPS && step.sharesB > LOT_EPS) {
+		const raw = 1 - step.costUsdcB / step.sharesB;
+		return Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : null;
+	}
+	return null;
+}
+
+/**
  * Concise human summary of the current stepped net position and profit bias.
  */
 export function formatPositionDirectionSummary(
@@ -338,16 +367,34 @@ export function formatPositionDirectionSummary(
 		step.matchedShares > 0.05
 			? ` · ${step.matchedShares.toFixed(1)} pairs`
 			: "";
-	const be =
-		step.breakevenProbA !== null &&
-		step.breakevenProbA >= 0 &&
-		step.breakevenProbA <= 1
-			? ` · BE ${formatCents(step.breakevenProbA)}`
-			: step.breakevenProbA !== null
-				? (step.preferredDirection === "up" && step.breakevenProbA < 0) ||
-					(step.preferredDirection === "down" && step.breakevenProbA > 1)
-					? " · Always +"
-					: " · Always -"
-				: "";
-	return `+${netStr} ${netSide}${pairs}${be} · Wants ${shortA} ${arrow}`;
+	const avgEntry = computeStepNetEntryProbA(step);
+	const rawBe = step.breakevenProbA;
+	let priceSummary = "";
+	if (
+		avgEntry !== null &&
+		rawBe !== null &&
+		rawBe >= 0 &&
+		rawBe <= 1 &&
+		Math.abs(avgEntry - rawBe) > 0.015
+	) {
+		priceSummary = ` · Avg ${formatCents(avgEntry)} · $0 P&L ${formatCents(rawBe)}`;
+	} else if (avgEntry !== null && rawBe !== null && (rawBe < 0 || rawBe > 1)) {
+		const always =
+			(step.preferredDirection === "up" && rawBe < 0) ||
+			(step.preferredDirection === "down" && rawBe > 1)
+				? " · Always +"
+				: " · Always -";
+		priceSummary = ` · Avg ${formatCents(avgEntry)}${always}`;
+	} else if (avgEntry !== null) {
+		priceSummary = ` · Entry ${formatCents(avgEntry)}`;
+	} else if (rawBe !== null && rawBe >= 0 && rawBe <= 1) {
+		priceSummary = ` · BE ${formatCents(rawBe)}`;
+	} else if (rawBe !== null) {
+		priceSummary =
+			(step.preferredDirection === "up" && rawBe < 0) ||
+			(step.preferredDirection === "down" && rawBe > 1)
+				? " · Always +"
+				: " · Always -";
+	}
+	return `+${netStr} ${netSide}${pairs}${priceSummary} · Wants ${shortA} ${arrow}`;
 }

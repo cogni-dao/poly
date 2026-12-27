@@ -24,6 +24,7 @@ export {
 	marketMakerPlugin,
 } from "./market-maker";
 export {
+	computeStepNetEntryProbA,
 	computeTrackingPnlAtPrice,
 	DEFAULT_ORDER_DEDUPE_TOLERANCE,
 	dedupeDesiredQuotesAgainstResting,

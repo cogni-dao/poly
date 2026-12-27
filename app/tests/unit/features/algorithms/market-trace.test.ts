@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
 	type AlgorithmMarketTraceInput,
 	computeAlgorithmTraceDigests,
+	computeStepNetEntryProbA,
 	computeTrackingPnlAtPrice,
 	dedupeDesiredQuotesAgainstResting,
 	formatPositionDirectionSummary,
@@ -833,6 +834,57 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 			"No",
 		);
 		expect(lossSummary).toContain("Always -");
+	});
+
+	it("separates actual FIFO Avg Entry from pair-subsidized $0 P&L breakeven on paired positions", () => {
+		// Miami 80-81°F shape: 25 NO @ 61¢ ($15.25 -> Yes equiv 39¢) + 20 YES @ 32¢ ($6.40)
+		// Net = +5 NO (netDelta = -5), 20.0 pairs, breakevenProbA = (6.40 + 15.25 - 25) / -5 = 0.67
+		const miamiStep = {
+			tsMs: 1_000,
+			sharesA: 20,
+			sharesB: 25,
+			costUsdcA: 6.4,
+			costUsdcB: 15.25,
+			realizedPnlUsdc: 0,
+			feesUsdc: 0,
+			feesComplete: true,
+			basisComplete: true,
+			matchedShares: 20,
+			netDeltaShares: -5,
+			preferredDirection: "down" as const,
+			breakevenProbA: 0.67,
+			pnlAtYesWinUsdc: -1.65,
+			pnlAtNoWinUsdc: 3.35,
+		};
+		expect(computeStepNetEntryProbA(miamiStep)).toBeCloseTo(0.39, 4);
+		expect(formatPositionDirectionSummary(miamiStep, "Yes", "No")).toBe(
+			"+5 No · 20.0 pairs · Avg 39¢ · $0 P&L 67¢ · Wants Yes ↓",
+		);
+
+		// Unpaired single-leg position keeps concise Entry summary
+		const unpaired = {
+			...miamiStep,
+			sharesA: 10,
+			sharesB: 0,
+			costUsdcA: 4.2,
+			costUsdcB: 0,
+			matchedShares: 0,
+			netDeltaShares: 10,
+			preferredDirection: "up" as const,
+			breakevenProbA: 0.42,
+		};
+		expect(computeStepNetEntryProbA(unpaired)).toBeCloseTo(0.42, 4);
+		expect(formatPositionDirectionSummary(unpaired, "Yes", "No")).toBe(
+			"+10 Yes · Entry 42¢ · Wants Yes ↑",
+		);
+
+		// Incomplete basis or locked position returns null
+		expect(
+			computeStepNetEntryProbA({ ...miamiStep, basisComplete: false }),
+		).toBeNull();
+		expect(
+			computeStepNetEntryProbA({ ...miamiStep, netDeltaShares: 0 }),
+		).toBeNull();
 	});
 
 	it("escapes XML special characters in SVG text and formats UTC axis labels purely", () => {
