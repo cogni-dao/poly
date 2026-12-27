@@ -66,6 +66,7 @@ import {
   logEvent,
   type RequestContext,
 } from "@/shared/observability";
+import { safeErrorDimensions } from "@/shared/observability/safe-error-dimensions";
 
 /**
  * A feature handler. Receives ONLY validated input, the already-authorized
@@ -221,7 +222,10 @@ export async function executeAccountRead<
     }
   };
 
-  const emit = (status: AccountReadStatus): void => {
+  const emit = (
+    status: AccountReadStatus,
+    errorFields?: Record<string, string>,
+  ): void => {
     logEvent(args.ctx.log, args.eventName, {
       // Transport extras come FIRST so they can never clobber an envelope
       // field — a route cannot rewrite `status` or `authorizationOutcome`.
@@ -243,6 +247,7 @@ export async function executeAccountRead<
       ...(status === "ok"
         ? {}
         : { errorCode: ACCOUNT_READ_ERROR_CODES[status] }),
+      ...(errorFields ?? {}),
     });
   };
 
@@ -345,7 +350,12 @@ export async function executeAccountRead<
       emit("invalid_input");
       return { status: "invalid_input" };
     }
-    emit("failed");
+    const dims = safeErrorDimensions(error);
+    const dbErrorCode = dims.cause_code ?? dims.err_code;
+    emit("failed", {
+      ...(dbErrorCode ? { dbErrorCode } : {}),
+      ...(dims.err_class ? { errClass: dims.err_class } : {}),
+    });
     return { status: "failed" };
   }
 
