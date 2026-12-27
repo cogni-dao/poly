@@ -261,15 +261,20 @@ function hsla(c: HslColor, alpha: number): string {
 	return `hsla(${c.h}, ${c.s}%, ${c.l}%, ${alpha.toFixed(2)})`;
 }
 
+function getAccountTraceFutureWidth(plotW: number): number {
+	return Math.min(52, Math.max(36, Math.round(plotW * 0.06)));
+}
+
 function getPadRight(
 	width: number,
 	hasAlgoLines: boolean,
 	isMultiSeries = false,
 	isAccountTrace = false,
 ): number {
-	if (width < 480) return isMultiSeries ? 68 : isAccountTrace ? 52 : 48;
+	if (width < 480) return isMultiSeries ? 68 : isAccountTrace ? 42 : 48;
 	if (isMultiSeries) return 86;
-	return hasAlgoLines || isAccountTrace ? 202 : 128;
+	if (isAccountTrace) return 148;
+	return hasAlgoLines ? 202 : 128;
 }
 
 /**
@@ -690,7 +695,9 @@ export function LiveProbabilityCanvas({
 			);
 			plotBottomRef.current = padTop + plotH;
 			const histW = hasFutureRegion
-				? plotW * (accountTraceMode ? 0.8 : 0.78)
+				? accountTraceMode
+					? Math.max(80, plotW - getAccountTraceFutureWidth(plotW))
+					: plotW * 0.78
 				: plotW;
 			const nowX = padLeft + histW;
 			const rightEdgeX = padLeft + plotW;
@@ -1065,13 +1072,29 @@ export function LiveProbabilityCanvas({
 				ctx.font =
 					"600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 				ctx.textBaseline = "top";
-				ctx.fillText("OPEN ORDERS", nowX + futureW / 2, height - padBottom + 8);
+				if (accountTraceMode) {
+					ctx.textAlign = "left";
+					ctx.fillText("OPEN ORDERS", rightEdgeX + 8, height - padBottom + 8);
+				} else {
+					ctx.fillText(
+						"OPEN ORDERS",
+						nowX + futureW / 2,
+						height - padBottom + 8,
+					);
+				}
 			}
 
 			// Single calm Current Active Net Position overlay (no per-step vertical barcode!)
-			if (hasPnlData && rawPoints.length >= 2) {
-				const latestStep = timeline[timeline.length - 1];
-				if (latestStep && latestStep.preferredDirection !== "flat") {
+			const latestActiveStep =
+				hasPnlData && rawPoints.length >= 2
+					? (timeline[timeline.length - 1] ?? null)
+					: null;
+			const hasActivePosition = Boolean(
+				latestActiveStep && latestActiveStep.preferredDirection !== "flat",
+			);
+			if (hasActivePosition && latestActiveStep) {
+				const latestStep = latestActiveStep;
+				{
 					let activeStartIdx = timeline.length - 1;
 					while (activeStartIdx > 0) {
 						const prev = timeline[activeStartIdx - 1];
@@ -1175,10 +1198,6 @@ export function LiveProbabilityCanvas({
 							if (computePnl) {
 								const yLive = yForProb(headMid);
 								const livePnl = computePnl(latestStep, headMid);
-								const diagStartX = Math.max(
-									xStart,
-									Math.min(nowX, xForTs(latestStep.tsMs)),
-								);
 								ctx.beginPath();
 								ctx.setLineDash([4, 3]);
 								ctx.strokeStyle =
@@ -1186,16 +1205,17 @@ export function LiveProbabilityCanvas({
 										? "rgba(134, 239, 172, 0.85)"
 										: "rgba(253, 164, 175, 0.85)";
 								ctx.lineWidth = 1.15;
-								ctx.moveTo(diagStartX, yBe);
+								ctx.moveTo(xStart, yBe);
 								ctx.lineTo(nowX, yLive);
 								ctx.stroke();
 								ctx.setLineDash([]);
 							}
 
-							if (!compact) {
-								const beLabel = `BE ${formatCentsCompact(rawBe)}`;
-								ctx.font =
-									"600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+							{
+								const beLabel = `${shortOutcomeLabel(outcomesRef.current[0], 6)} BE ${formatCentsCompact(rawBe)}`;
+								ctx.font = compact
+									? "600 8.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+									: "600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 								const bw = ctx.measureText(beLabel).width + 8;
 								const ly = Math.max(
 									padTop + 10,
@@ -1264,21 +1284,24 @@ export function LiveProbabilityCanvas({
 				ctx.fillStyle = grad;
 				ctx.fill();
 
-				// Secondary mirrored line (`1 - mid`).
-				ctx.beginPath();
-				ctx.globalAlpha = secondaryAlpha;
-				ctx.strokeStyle = SECONDARY_HEX;
-				ctx.lineWidth = hasPnlData ? 1.3 : 1.6;
-				ctx.lineJoin = "round";
-				ctx.lineCap = "round";
-				effectivePoints.forEach((pt, idx) => {
-					const x = xForTs(pt.tsMs);
-					const y = yForProb(1 - pt.mid);
-					if (idx === 0) ctx.moveTo(x, y);
-					else ctx.lineTo(x, y);
-				});
-				ctx.stroke();
-				ctx.globalAlpha = 1;
+				// Secondary mirrored line (`1 - mid`) hidden when an active position is open
+				// so `Yes BE -> live Yes` stays unambiguous (header & tooltip still show both).
+				if (!hasActivePosition) {
+					ctx.beginPath();
+					ctx.globalAlpha = secondaryAlpha;
+					ctx.strokeStyle = SECONDARY_HEX;
+					ctx.lineWidth = hasPnlData ? 1.3 : 1.6;
+					ctx.lineJoin = "round";
+					ctx.lineCap = "round";
+					effectivePoints.forEach((pt, idx) => {
+						const x = xForTs(pt.tsMs);
+						const y = yForProb(1 - pt.mid);
+						if (idx === 0) ctx.moveTo(x, y);
+						else ctx.lineTo(x, y);
+					});
+					ctx.stroke();
+					ctx.globalAlpha = 1;
+				}
 
 				// Primary line (`mid`).
 				ctx.beginPath();
@@ -1342,13 +1365,26 @@ export function LiveProbabilityCanvas({
 				if (!compact) {
 					deoverlapRightLabels(pillItems, padTop + 8, padTop + plotH - 8, 18);
 					const pillX = rightEdgeX + 8;
-					const pillW = Math.max(88, padRight - 14);
+					const maxPillW = Math.max(72, padRight - 12);
 					ctx.textAlign = "left";
 					ctx.textBaseline = "middle";
 					ctx.font =
 						"600 9.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 					for (const item of pillItems) {
 						const color = ALGO_TONE_HEX[item.line.tone];
+						const labelText = shortOverlayLabel(
+							item.line.label,
+							accountTraceMode ? 22 : 30,
+						);
+						const pillW = accountTraceMode
+							? Math.min(
+									maxPillW,
+									Math.max(
+										64,
+										Math.ceil(ctx.measureText(labelText).width) + 12,
+									),
+								)
+							: Math.max(88, padRight - 14);
 						ctx.beginPath();
 						ctx.strokeStyle = color;
 						ctx.globalAlpha = 0.55;
@@ -1366,11 +1402,18 @@ export function LiveProbabilityCanvas({
 						ctx.stroke();
 
 						ctx.fillStyle = "#e2e8f0";
-						ctx.fillText(
-							shortOverlayLabel(item.line.label, 30),
-							pillX + 5,
-							item.labelY + 0.5,
-						);
+						ctx.fillText(labelText, pillX + 6, item.labelY + 0.5);
+					}
+				} else {
+					for (const item of pillItems) {
+						const color = ALGO_TONE_HEX[item.line.tone];
+						ctx.beginPath();
+						ctx.arc(rightEdgeX, item.y, 3, 0, Math.PI * 2);
+						ctx.fillStyle = color;
+						ctx.fill();
+						ctx.strokeStyle = BG_HEX;
+						ctx.lineWidth = 1;
+						ctx.stroke();
 					}
 				}
 			}
@@ -1442,15 +1485,17 @@ export function LiveProbabilityCanvas({
 				: 0.5 + 0.5 * Math.sin((nowPerfMs / 1000) * Math.PI * 1.8);
 
 			if (!showEmptyLoading) {
-				// Secondary dot
-				ctx.beginPath();
-				ctx.arc(endX, endYSecondary, 5 + pulse * 3, 0, Math.PI * 2);
-				ctx.fillStyle = "rgba(100, 116, 139, 0.20)";
-				ctx.fill();
-				ctx.beginPath();
-				ctx.arc(endX, endYSecondary, 3.2, 0, Math.PI * 2);
-				ctx.fillStyle = "#94a3b8";
-				ctx.fill();
+				// Secondary dot (hidden alongside mirrored curve while a position is open)
+				if (!hasActivePosition) {
+					ctx.beginPath();
+					ctx.arc(endX, endYSecondary, 5 + pulse * 3, 0, Math.PI * 2);
+					ctx.fillStyle = "rgba(100, 116, 139, 0.20)";
+					ctx.fill();
+					ctx.beginPath();
+					ctx.arc(endX, endYSecondary, 3.2, 0, Math.PI * 2);
+					ctx.fillStyle = "#94a3b8";
+					ctx.fill();
+				}
 
 				// Primary glowing dot
 				ctx.beginPath();
@@ -1862,7 +1907,9 @@ export function LiveProbabilityCanvas({
 		);
 		const plotW = Math.max(40, rect.width - padLeft - padRight);
 		const histW = hasFutureRegion
-			? plotW * (isAccountTrace ? 0.8 : 0.78)
+			? isAccountTrace
+				? Math.max(80, plotW - getAccountTraceFutureWidth(plotW))
+				: plotW * 0.78
 			: plotW;
 		if (x < padLeft || x > padLeft + histW) {
 			hoverXRef.current = null;
@@ -1926,7 +1973,7 @@ export function LiveProbabilityCanvas({
 			className={cn(
 				"relative w-full select-none",
 				isAccountTrace
-					? "h-[312px] sm:h-[344px]"
+					? "h-[280px] sm:h-[344px]"
 					: hasPnlSubpaneLayout
 						? "h-72 sm:h-80"
 						: "h-56 sm:h-72",
