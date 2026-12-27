@@ -41,6 +41,7 @@ export async function fetchActiveMarketTrace(args: {
 }): Promise<PolyAccountActiveMarketTraceResponse> {
 	const params = new URLSearchParams({
 		condition_id: args.conditionId,
+		include_svg: "false",
 	});
 	if (args.mode) params.set("mode", args.mode);
 	const response = await fetch(
