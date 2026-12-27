@@ -182,7 +182,7 @@ export async function fetchLiveActivityUnfiltered(params: {
 			};
 		}
 		const timeoutSignal = AbortSignal.timeout(
-			Math.min(perCallTimeoutMs, remainingMs),
+			Math.max(1, Math.floor(Math.min(perCallTimeoutMs, remainingMs))),
 		);
 		const callSignal = params.signal
 			? AbortSignal.any([params.signal, timeoutSignal])
@@ -338,6 +338,7 @@ export async function computeBacktestCalibration(params: {
 	readonly fetchImpl?: typeof fetch;
 	readonly signal?: AbortSignal;
 	readonly now?: () => Date;
+	readonly nowMs?: () => number;
 	readonly dataApiBounds?: {
 		readonly maxPages?: number;
 		readonly maxRows?: number;
@@ -446,7 +447,7 @@ export async function computeBacktestCalibration(params: {
 		endSec,
 		...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
 		...(params.signal ? { signal: params.signal } : {}),
-		nowMs: () => now().getTime(),
+		...(params.nowMs ? { nowMs: params.nowMs } : {}),
 		...params.dataApiBounds,
 	});
 	if (!activityRes.ok) return activityRes;
@@ -524,9 +525,10 @@ export async function computeBacktestCalibration(params: {
 		includeRewardsWindow: req.includeRewardsWindow,
 	});
 
-	const commitSha = normalizeCommitSha(
-		run.commitSha ?? summary.commitSha ?? manifest.commitSha,
-	);
+	const commitSha =
+		normalizeCommitSha(run.commitSha) ??
+		normalizeCommitSha(summary.commitSha) ??
+		normalizeCommitSha(manifest.commitSha);
 	const armSpec = normalizeOptionalString(arm.spec);
 	const armHash = normalizeOptionalString(arm.hash);
 	const policyHash = computeCalibrationPolicyHash({

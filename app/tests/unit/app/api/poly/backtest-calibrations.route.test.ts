@@ -244,4 +244,46 @@ describe("calibrations route", () => {
 		expect(getRes.status).toBe(200);
 		expect((await getRes.json()).calibrations).toHaveLength(1);
 	});
+
+	it("admits verified wallet in production with stalePolicy=false, rejects unknown/local/future window, and maps DB errors/races", async () => {
+		const { POST } = await import(
+			"@/app/api/v1/poly/backtest/calibrations/route"
+		);
+		const runPost = (body: unknown) =>
+			(POST as unknown as (ctx: unknown, req: Request) => Promise<Response>)(
+				{},
+				callPost(body),
+			);
+
+		mockEnv = "production";
+		mockIsLiveCalibrationWallet.mockResolvedValue(true);
+		const okProd = await runPost(VALID_BODY);
+		expect(okProd.status).toBe(201);
+		expect(mockComputeBacktestCalibration).toHaveBeenCalledWith(
+			expect.objectContaining({ stalePolicy: false }),
+		);
+
+		mockIsLiveCalibrationWallet.mockResolvedValue(false);
+		for (const env of ["unknown", "local"]) {
+			mockEnv = env;
+			const denied = await runPost(VALID_BODY);
+			expect(denied.status).toBe(422);
+		}
+
+		mockEnv = "candidate-a";
+		const futureEnd = await runPost({
+			...VALID_BODY,
+			windowEnd: new Date(Date.now() + 86_400_000).toISOString(),
+		});
+		expect(futureEnd.status).toBe(400);
+
+		mockCalibrationExists.mockRejectedValueOnce(new Error("boom"));
+		expect((await runPost(VALID_BODY)).status).toBe(503);
+
+		mockInsertBacktestCalibration.mockRejectedValueOnce(new Error("boom"));
+		expect((await runPost(VALID_BODY)).status).toBe(503);
+
+		mockInsertBacktestCalibration.mockResolvedValueOnce({ inserted: false });
+		expect((await runPost(VALID_BODY)).status).toBe(409);
+	});
 });

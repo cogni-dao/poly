@@ -584,5 +584,142 @@ describe("backtest-calibration-service", () => {
 			status: 504,
 			error: "live_activity_timeout",
 		});
+
+		// Frozen `now` snapshot must NOT disable multi-page totalTimeoutMs deadline.
+		let tick = 1_000;
+		const deadlineHit = await computeBacktestCalibration({
+			request: baseReq,
+			capability: cap,
+			stalePolicy: true,
+			now: () => new Date("2026-12-27T18:00:00.000Z"),
+			nowMs: () => tick,
+			dataApiBounds: { totalTimeoutMs: 5_000, maxPages: 3 },
+			fetchImpl: async () => {
+				tick += 6_000;
+				return jsonResponse({
+					data: [{ ...row, transaction_hash: `0xpage-${tick}` }],
+					pagination: {
+						has_more: true,
+						limit: 1000,
+						offset: 0,
+						next_cursor: `cur-${tick}`,
+					},
+				});
+			},
+		});
+		expect(deadlineHit).toMatchObject({
+			ok: false,
+			status: 504,
+			error: "live_activity_timeout",
+		});
+
+		// Exact maxRows succeeds; maxRows + 1 truncates with 422.
+		const exactRows = await fetchLiveActivityUnfiltered({
+			wallet: WALLET,
+			startSec: IN_WIN_SEC - 10,
+			endSec: IN_WIN_SEC + 10,
+			maxRows: 1,
+			fetchImpl: async () =>
+				jsonResponse({
+					data: [row],
+					pagination: {
+						has_more: false,
+						limit: 1000,
+						offset: 0,
+						next_cursor: null,
+					},
+				}),
+		});
+		expect(exactRows.ok).toBe(true);
+
+		const overRows = await fetchLiveActivityUnfiltered({
+			wallet: WALLET,
+			startSec: IN_WIN_SEC - 10,
+			endSec: IN_WIN_SEC + 10,
+			maxRows: 1,
+			fetchImpl: async () =>
+				jsonResponse({
+					data: [row, { ...row, transaction_hash: "0xsecond" }],
+					pagination: {
+						has_more: false,
+						limit: 1000,
+						offset: 0,
+						next_cursor: null,
+					},
+				}),
+		});
+		expect(overRows).toMatchObject({
+			ok: false,
+			status: 422,
+			error: "live_activity_truncated",
+		});
+
+		const emptyHasMore = await fetchLiveActivityUnfiltered({
+			wallet: WALLET,
+			startSec: IN_WIN_SEC - 10,
+			endSec: IN_WIN_SEC + 10,
+			fetchImpl: async () =>
+				jsonResponse({
+					data: [],
+					pagination: {
+						has_more: true,
+						limit: 1000,
+						offset: 0,
+						next_cursor: "c2",
+					},
+				}),
+		});
+		expect(emptyHasMore).toMatchObject({
+			ok: false,
+			status: 502,
+			error: "live_activity_invalid_pagination",
+		});
+
+		const longCursor = await fetchLiveActivityUnfiltered({
+			wallet: WALLET,
+			startSec: IN_WIN_SEC - 10,
+			endSec: IN_WIN_SEC + 10,
+			fetchImpl: async () =>
+				jsonResponse({
+					data: [row],
+					pagination: {
+						has_more: true,
+						limit: 1000,
+						offset: 0,
+						next_cursor: "x".repeat(4_097),
+					},
+				}),
+		});
+		expect(longCursor).toMatchObject({
+			ok: false,
+			status: 502,
+			error: "live_activity_invalid_payload",
+		});
+
+		// Additional patched-run guards and missing manifest.algorithmId checks.
+		const runWithSummaryPatch = makeDoneRun();
+		const summaryPatched = await computeBacktestCalibration({
+			request: baseReq,
+			capability: {
+				getRunStatus: async () => ({
+					ok: true,
+					data: {
+						...runWithSummaryPatch,
+						summary: runWithSummaryPatch.summary
+							? {
+									...runWithSummaryPatch.summary,
+									patchedFiles: ["app/src/foo.ts"],
+								}
+							: null,
+					},
+				}),
+			},
+			stalePolicy: true,
+		});
+		expect(summaryPatched).toMatchObject({
+			ok: false,
+			status: 422,
+			error: "patched_run_not_calibratable",
+		});
 	});
 });

@@ -72,12 +72,13 @@ function parseArgs(argv: string[]): CliArgs {
 	if (!Number.isInteger(armIndex) || armIndex < 0 || armIndex > 19) {
 		throw new Error("invalid --arm-index (expected integer 0..19)");
 	}
+	const cohortId = map.get("--cohort-id");
 	return {
 		origin: req("--origin").replace(/\/$/, ""),
 		runId: req("--run-id").trim().toLowerCase(),
 		wallet: req("--wallet").trim().toLowerCase(),
 		algorithmId: alg,
-		cohortId: map.get("--cohort-id"),
+		...(cohortId ? { cohortId } : {}),
 		windowStart: req("--window-start"),
 		windowEnd: req("--window-end"),
 		armIndex,
