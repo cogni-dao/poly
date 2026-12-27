@@ -2989,6 +2989,7 @@ function createContainer(): Container {
 							rewardsMeta: {
 								maxSpreadCents: c.metrics.maxSpreadCents,
 								minSizeShares: c.metrics.minSizeShares,
+								netExpectedDailyUsd: c.metrics.netExpectedDailyUsd,
 							},
 							resolutionSource: c.resolutionSource ?? null,
 							groupItemTitle: c.groupItemTitle ?? null,

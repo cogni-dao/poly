@@ -289,6 +289,10 @@ function plannerTokens(
 export interface MarketMakerInventory {
 	/** Own executed shares across both outcomes. */
 	readonly shares: number;
+	/** Own executed shares on `assignment.tokens[0]` (YES); null when ambiguous/unknown. */
+	readonly yesShares?: number | null;
+	/** Own executed shares on `assignment.tokens[1]` (NO); null when ambiguous/unknown. */
+	readonly noShares?: number | null;
 	/** Own open ledger rows the read counted. */
 	readonly openOrders: number;
 	/** Own fills or ledger increases not yet reconciled between the session and the ledger. */
@@ -934,15 +938,41 @@ export function createMarketMakerRuntime(
 			return null;
 		let shares = 0;
 		let openOrders = 0;
+		const token0Id =
+			deps.assignment.tokens.length === 2
+				? deps.assignment.tokens[0]?.tokenId
+				: undefined;
+		const token1Id =
+			deps.assignment.tokens.length === 2
+				? deps.assignment.tokens[1]?.tokenId
+				: undefined;
+		const tokensDistinct =
+			token0Id !== undefined &&
+			token1Id !== undefined &&
+			token0Id.length > 0 &&
+			token1Id.length > 0 &&
+			token0Id !== token1Id;
+		let yesShares: number | null = tokensDistinct ? 0 : null;
+		let noShares: number | null = tokensDistinct ? 0 : null;
 		for (const row of exposure.rows) {
 			if (row.target_id !== deps.targetId) continue;
-			if (row.executed_shares > 0) shares += row.executed_shares;
+			if (row.executed_shares > 0) {
+				shares += row.executed_shares;
+				if (yesShares !== null && noShares !== null) {
+					if (row.token_id === token0Id) yesShares += row.executed_shares;
+					else if (row.token_id === token1Id) noShares += row.executed_shares;
+					else {
+						yesShares = null;
+						noShares = null;
+					}
+				}
+			}
 			if (row.open_orders > 0) openOrders += row.open_orders;
 		}
 		let unreconciledFills = pendingOwnSharesByToken.size;
 		for (const debts of pendingLedgerDebtsByToken.values())
 			unreconciledFills += debts.length;
-		return { shares, openOrders, unreconciledFills };
+		return { shares, yesShares, noShares, openOrders, unreconciledFills };
 	}
 
 	return {

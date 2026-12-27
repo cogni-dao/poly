@@ -310,6 +310,10 @@ export const EVENT_NAMES = {
 	// chosen markets with their inputs, and the first excluded markets with reasons (bug.5202:
 	// rank no longer releases a slot; an idle session yields one, `market_released slot_yield`). Carries planner_digest (the ranker lives in the planner dir).
 	POLY_MARKET_MAKER_RANK: "poly.market_maker.rank",
+	// task.1791071371: one line per rewards_ranked_universe slot rotation off a dropped,
+	// sub-cliff, materially outranked, capped, or terminally refused market.
+	POLY_MARKET_MAKER_REWARDS_SLOT_ROTATED:
+		"poly.market_maker.rewards_slot_rotated",
 	// task.1791071173: one line per Gamma sports-universe read of the process-wide shared source
 	// (outcome, pages = Gamma requests, rows, duration_ms, callers served from the previous
 	// snapshot, joiners, covering lookback/lookahead). Count per minute = universe reads per minute.

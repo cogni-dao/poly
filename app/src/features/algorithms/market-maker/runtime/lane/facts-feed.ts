@@ -145,6 +145,7 @@ export interface MarketMakerGameMarket {
 	readonly rewardsMeta?: {
 		readonly maxSpreadCents: number;
 		readonly minSizeShares: number;
+		readonly netExpectedDailyUsd?: number | null;
 	} | null;
 	/** Optional market metadata used by METAR weather-floor spec parsing (`task.1791071367`). */
 	readonly resolutionSource?: string | null;
