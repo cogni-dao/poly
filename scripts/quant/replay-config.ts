@@ -75,13 +75,75 @@ export const RN1_V2_AT_BB_REFERENCE_CONFIG: MarketMakerEntryConfig =
 		sizeShares: 5,
 	});
 
+/**
+ * Converged Weather/Rewards `RN1_V2` reference config (`task.1791071368`).
+ * Enables opt-in `rewardsBand` + `weatherFloor` on `poly.market-maker.two-sided`
+ * while leaving `RN1_V2_REFERENCE_CONFIG` and `RN1_V2_AT_BB_REFERENCE_CONFIG`
+ * untouched and hash-identical.
+ */
+export const RN1_V2_REWARDS_REFERENCE_CONFIG: MarketMakerEntryConfig =
+	Object.freeze({
+		engineVersion: "v2",
+		entryPhase: "always_open_until_expiry",
+		firstEntryWindowMs: 30_000,
+		hedgeCapBasis: "unmatched",
+		inventoryCapShares: 20,
+		levels: 1,
+		lookaheadMs: 3_600_000,
+		marketCapUsd: 40,
+		maxFairPrice: 0.73,
+		maxHedgePairSum: 0.98,
+		maxSpreadCents: 10,
+		maxUnhedgedCostUsd: 20,
+		minFairPrice: 0.27,
+		minHalfSpreadCents: 1,
+		observationSlots: 20,
+		pairSum: 0.98,
+		realizedLegCap: false,
+		rewardsBand: Object.freeze({
+			quoteOffsetFraction: 0.35,
+			maxQuoteOffsetCents: 1.5,
+			staleBookMs: 45_000,
+			requoteTicks: 2,
+			minHoursToExpiry: 4,
+			skewEnabled: true,
+		}),
+		sizeShares: 20,
+		weatherFloor: Object.freeze({
+			enabled: true,
+		}),
+	});
+
+const FORBIDDEN_OVERRIDE_SEGMENTS = new Set([
+	"__proto__",
+	"constructor",
+	"prototype",
+]);
+
+const NESTED_OVERRIDE_ALLOWLIST: Readonly<Record<string, ReadonlySet<string>>> =
+	{
+		rewardsBand: new Set([
+			"quoteOffsetFraction",
+			"maxQuoteOffsetCents",
+			"staleBookMs",
+			"requoteTicks",
+			"minHoursToExpiry",
+			"skewEnabled",
+		]),
+		weatherFloor: new Set(["enabled"]),
+	};
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 export interface ResolvedReplayConfig {
 	readonly config: MarketMakerConfig;
 	readonly hash: string;
 	readonly overrides: Record<string, number | boolean | string>;
 }
 
-/** Resolve `"RN1_V2[,k=v...]"`, `"RN1_V2_AT_BB[,k=v...]"`, or any frozen `presets.ts` id/name + overrides (supports `key=unset`). */
+/** Resolve `"RN1_V2[,k=v...]"`, `"RN1_V2_AT_BB[,k=v...]"`, `"RN1_V2_REWARDS[,k=v...]"`, or any frozen `presets.ts` id/name + allowlisted overrides (supports `key=unset`, `rewardsBand=default`, `weatherFloor=true|false`, dotted `rewardsBand.*` / `weatherFloor.enabled`). */
 export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
 	const { presetId, overrides } = parseConfigSpec(spec);
 	const base =
@@ -89,14 +151,85 @@ export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
 			? RN1_V2_REFERENCE_CONFIG
 			: presetId === "RN1_V2_AT_BB"
 				? RN1_V2_AT_BB_REFERENCE_CONFIG
-				: getMarketMakerPreset(presetId)?.config;
+				: presetId === "RN1_V2_REWARDS"
+					? RN1_V2_REWARDS_REFERENCE_CONFIG
+					: getMarketMakerPreset(presetId)?.config;
 	if (!base) {
 		throw new Error(
-			`no preset "${presetId}" in market-maker/presets.ts, RN1_V2, or RN1_V2_AT_BB`,
+			`no preset "${presetId}" in market-maker/presets.ts, RN1_V2, RN1_V2_AT_BB, or RN1_V2_REWARDS`,
 		);
 	}
 	const merged: Record<string, unknown> = { ...base };
 	for (const [key, value] of Object.entries(overrides)) {
+		const segments = key.split(".");
+		for (const seg of segments) {
+			if (seg === "" || FORBIDDEN_OVERRIDE_SEGMENTS.has(seg)) {
+				throw new Error(`override key "${key}" is forbidden`);
+			}
+		}
+		if (segments.length > 2) {
+			throw new Error(`override key "${key}" exceeds max nesting depth 2`);
+		}
+		if (segments.length === 2) {
+			const [parent, child] = segments as [string, string];
+			const allowed = NESTED_OVERRIDE_ALLOWLIST[parent];
+			if (!allowed?.has(child)) {
+				throw new Error(`override key "${key}" is not allowlisted`);
+			}
+			if (value === "unset") {
+				const existing = merged[parent];
+				if (!isPlainRecord(existing) || !Object.hasOwn(existing, child)) {
+					throw new Error(
+						`cannot unset "${key}": not set on preset "${presetId}"`,
+					);
+				}
+				const clone: Record<string, unknown> = { ...existing };
+				delete clone[child];
+				merged[parent] = clone;
+			} else {
+				const existing = merged[parent];
+				const clone: Record<string, unknown> = isPlainRecord(existing)
+					? { ...existing }
+					: {};
+				clone[child] = value;
+				merged[parent] = clone;
+			}
+			continue;
+		}
+		if (key === "rewardsBand") {
+			if (value === "unset") {
+				if (!Object.hasOwn(base, key)) {
+					throw new Error(
+						`cannot unset "${key}": not set on preset "${presetId}"`,
+					);
+				}
+				delete merged[key];
+			} else if (value === "default") {
+				merged[key] = {};
+			} else {
+				throw new Error(
+					`invalid shorthand rewardsBand=${String(value)} (use "default", "unset", or rewardsBand.<field>=<value>)`,
+				);
+			}
+			continue;
+		}
+		if (key === "weatherFloor") {
+			if (value === "unset") {
+				if (!Object.hasOwn(base, key)) {
+					throw new Error(
+						`cannot unset "${key}": not set on preset "${presetId}"`,
+					);
+				}
+				delete merged[key];
+			} else if (typeof value === "boolean") {
+				merged[key] = { enabled: value };
+			} else {
+				throw new Error(
+					`invalid shorthand weatherFloor=${String(value)} (use true, false, "unset", or weatherFloor.enabled=true|false)`,
+				);
+			}
+			continue;
+		}
 		if (value === "unset") {
 			if (!Object.hasOwn(base, key)) {
 				throw new Error(

@@ -2100,12 +2100,13 @@ if [ -f "$REPLAY_JSON" ]; then
 fi
 
 REWARDS_PARAM_SOURCE_COUNTS_JSON="null"
-if [ "$ALGORITHM_ID" = "poly.rewards-maker" ] && [ -f "$CATALOG_META_JSON" ] && [ ! -L "$CATALOG_META_JSON" ]; then
+if ( [ "$ALGORITHM_ID" = "poly.rewards-maker" ] || printf '%s;%s' "$CONFIG" "$VERSUS" | grep -qE '(^|[,;=])(rewardsBand|RN1_V2_REWARDS)([.,;=]|$)' ) && [ -f "$CATALOG_META_JSON" ] && [ ! -L "$CATALOG_META_JSON" ]; then
   REWARDS_PARAM_SOURCE_COUNTS_JSON="$(python3 -I -c '
-import json, sys
+import json, os, sys
 counts = {"marker": 0, "gamma_fallback_non_pit": 0, "unavailable": 0}
 try:
-    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
         meta_obj = json.load(fh)
     markets = meta_obj.get("markets") if isinstance(meta_obj, dict) else None
     if isinstance(markets, list):

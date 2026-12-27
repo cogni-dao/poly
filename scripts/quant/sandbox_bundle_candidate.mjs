@@ -254,6 +254,14 @@ async function main() {
 		"algorithms",
 		"contract.ts",
 	);
+	const marketTracePositionReal = path.join(
+		repoReal,
+		"app",
+		"src",
+		"features",
+		"algorithms",
+		"market-trace-position.ts",
+	);
 
 	const boundaryPlugin = {
 		name: "candidate-boundary",
@@ -392,7 +400,8 @@ async function main() {
 				if (fromMarketMaker) {
 					if (
 						!targetReal.startsWith(marketMakerReal + path.sep) &&
-						targetReal !== contractReal
+						targetReal !== contractReal &&
+						targetReal !== marketTracePositionReal
 					) {
 						return policyError(
 							`market-maker import escapes allowlist: ${spec}`,
@@ -401,7 +410,8 @@ async function main() {
 				} else if (fromRewardsMaker) {
 					if (
 						!targetReal.startsWith(rewardsMakerReal + path.sep) &&
-						targetReal !== contractReal
+						targetReal !== contractReal &&
+						targetReal !== marketTracePositionReal
 					) {
 						return policyError(
 							`rewards-maker import escapes allowlist: ${spec}`,

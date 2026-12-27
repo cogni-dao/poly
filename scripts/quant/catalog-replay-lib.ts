@@ -29,6 +29,11 @@ import type {
 	MarketMakerTokenFacts,
 } from "../../app/src/features/algorithms/market-maker/planner/plan";
 import {
+	type MarketMakerRewardsConfig,
+	type MarketMakerRewardsFacts,
+	planRewardsOverlay,
+} from "../../app/src/features/algorithms/market-maker/rewards-overlay";
+import {
 	planRewardsMakerQuotes,
 	type RewardsMakerConfig,
 	type RewardsMakerOpenOrder,
@@ -59,6 +64,18 @@ import {
 
 export const REPLAY_CHOOSES_NEVER_JUDGES =
 	"REPLAY: CHOOSES AN EXPERIMENT, NEVER JUDGES A PRESET";
+
+/** True when a resolved config opts into converged `market-maker` `rewardsBand`. */
+export function armHasRewardsBand(
+	config: MarketMakerConfig | RewardsMakerConfig,
+): boolean {
+	return (
+		typeof config === "object" &&
+		config !== null &&
+		"rewardsBand" in config &&
+		(config as MarketMakerRewardsConfig).rewardsBand !== undefined
+	);
+}
 
 const MID_MAX_SPREAD = 0.1;
 const HISTORY_LIMIT_MAX = 500;
@@ -2129,11 +2146,16 @@ export async function runCatalogReplay(
 	};
 
 	const isRewardsMaker = options.algorithmId === "poly.rewards-maker";
-	const metarTimeline = isRewardsMaker
+	const armRewardsFlags = armsInput.map(
+		(a) => !isRewardsMaker && armHasRewardsBand(a.config),
+	);
+	const anyRewardsBand = armRewardsFlags.some(Boolean);
+	const enableRewardsSubstrate = isRewardsMaker || anyRewardsBand;
+	const metarTimeline = enableRewardsSubstrate
 		? createMetarWeatherTimeline(meta.externalSignals)
 		: null;
 	const weatherSpecs = new Map<string, WeatherMarketSpec>();
-	if (isRewardsMaker && metarTimeline?.hasEvents) {
+	if (enableRewardsSubstrate && metarTimeline?.hasEvents) {
 		for (const m of markets) {
 			const spec = parseWeatherMarketSpec({
 				resolutionSource: m.resolutionSource,
@@ -2151,7 +2173,8 @@ export async function runCatalogReplay(
 			? Math.max(Math.min(stepMs, endMs), minNextMs)
 			: Math.max(stepMs, minNextMs);
 		const wantL2Band =
-			isRewardsMaker && Math.floor(targetMs / 60_000) > lastSampledMinuteBucket;
+			enableRewardsSubstrate &&
+			Math.floor(targetMs / 60_000) > lastSampledMinuteBucket;
 		const interacted = useBatched
 			? arms.filter((a) => a.hasInteracted && !a.faulted)
 			: [];
@@ -2201,7 +2224,7 @@ export async function runCatalogReplay(
 		}
 		const nowMinuteBucket = Math.floor(nowMs / 60_000);
 		const scoreThisCycle =
-			isRewardsMaker && nowMinuteBucket > lastSampledMinuteBucket;
+			enableRewardsSubstrate && nowMinuteBucket > lastSampledMinuteBucket;
 		cycles += 1;
 
 		const booksLower = new Map<string, CatalogBookSnapshot>();
@@ -2288,7 +2311,9 @@ export async function runCatalogReplay(
 			}
 		}
 
-		for (const arm of arms) {
+		for (let armIdx = 0; armIdx < arms.length; armIdx += 1) {
+			const arm = arms[armIdx] as (typeof arms)[number];
+			const hasRewardsBand = armRewardsFlags[armIdx] === true;
 			if (arm.faulted) continue;
 			if (useBatched && (adv.open_orders || adv.fills)) {
 				await syncArmFromBatch(arm, adv, nowMs);
@@ -2298,7 +2323,7 @@ export async function runCatalogReplay(
 			if (arm.faulted || arm.gapUnknown) continue;
 
 			// Score orders resting into the UTC-minute boundary AFTER sync and BEFORE placing new orders.
-			if (scoreThisCycle) {
+			if (scoreThisCycle && (isRewardsMaker || hasRewardsBand)) {
 				for (const m of markets) {
 					const yesBook = lookupBook(
 						snap.books,
@@ -2479,8 +2504,14 @@ export async function runCatalogReplay(
 						}));
 					}
 				} else {
-					const mmCfg = arm.config as MarketMakerConfig;
+					const mmCfg = arm.config as MarketMakerRewardsConfig;
 					const feeRateBps = m.feeRateBps ?? 0;
+					const pit = hasRewardsBand ? rewardsParamsAt(m, nowMs) : null;
+					const tokenAccepting = hasRewardsBand
+						? pit?.closed === true || pit?.acceptingOrders === false
+							? false
+							: (m.acceptingOrders ?? true)
+						: (m.acceptingOrders ?? true);
 					const tokens: MarketMakerTokenFacts[] = m.tokens.map((tok) => {
 						const b = lookupBook(
 							snap.books,
@@ -2510,7 +2541,7 @@ export async function runCatalogReplay(
 								minOrderUsdc: m.minOrderUsdc,
 								feeRateBps,
 								negRisk: m.negRisk ?? false,
-								acceptingOrders: m.acceptingOrders ?? true,
+								acceptingOrders: tokenAccepting,
 								observedAtMs: nowMs,
 							},
 						};
@@ -2562,33 +2593,87 @@ export async function runCatalogReplay(
 						),
 					};
 
-					const game = gameStateAt(
-						m,
-						startByCond.get(m.conditionId) ?? null,
-						nowMs,
-					);
-					const plan = planner.plan(
-						{
+					if (hasRewardsBand) {
+						const weatherSpec = weatherSpecs.get(m.conditionId);
+						const weatherEnabled = mmCfg.weatherFloor?.enabled !== false;
+						const weatherState =
+							weatherEnabled && weatherSpec && metarTimeline
+								? metarTimeline.at(weatherSpec, nowMs)
+								: null;
+						const rewardsFacts: MarketMakerRewardsFacts | undefined =
+							pit?.hasParams &&
+							pit.maxSpreadCents !== null &&
+							pit.maxSpreadCents > 0 &&
+							pit.minSizeShares !== null &&
+							pit.minSizeShares > 0
+								? {
+										maxSpreadCents: pit.maxSpreadCents,
+										minSizeShares: pit.minSizeShares,
+									}
+								: undefined;
+						const plan = planRewardsOverlay(
+							{
+								nowMs,
+								conditionId: m.conditionId,
+								tokens,
+								game: null,
+								account,
+								ownOrders,
+								...(rewardsFacts ? { rewards: rewardsFacts } : {}),
+								endDateMs: parseStartMs(m.endDateIso),
+								externalSignals: {
+									weatherFloor: weatherState
+										? {
+												unit: weatherState.unit,
+												bracketMaxInclusive: weatherState.bracketMaxInclusive,
+												observedHigh: weatherState.observedHigh,
+											}
+										: null,
+									weatherObservedAtMs: weatherState?.observedAtMs ?? null,
+								},
+							},
+							mmCfg,
+						);
+						const rk = plan.detail
+							? `${plan.reason}:${plan.detail}`
+							: plan.reason;
+						arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
+						arm.plans += 1;
+						if (plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
+						if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
+						planCancels = plan.cancels;
+						planIntents = plan.intents;
+						fairA = plan.diagnostics.fairA;
+						gameKey = "rewards";
+					} else {
+						const game = gameStateAt(
+							m,
+							startByCond.get(m.conditionId) ?? null,
 							nowMs,
-							conditionId: m.conditionId,
-							tokens,
-							game,
-							account,
-							ownOrders,
-						},
-						mmCfg,
-					);
-					const rk = plan.detail
-						? `${plan.reason}:${plan.detail}`
-						: plan.reason;
-					arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
-					arm.plans += 1;
-					if (plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
-					if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
-					planCancels = plan.cancels;
-					planIntents = plan.intents;
-					fairA = plan.diagnostics.fairA;
-					gameKey = planner.gameStateKey(game);
+						);
+						const plan = planner.plan(
+							{
+								nowMs,
+								conditionId: m.conditionId,
+								tokens,
+								game,
+								account,
+								ownOrders,
+							},
+							mmCfg,
+						);
+						const rk = plan.detail
+							? `${plan.reason}:${plan.detail}`
+							: plan.reason;
+						arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
+						arm.plans += 1;
+						if (plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
+						if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
+						planCancels = plan.cancels;
+						planIntents = plan.intents;
+						fairA = plan.diagnostics.fairA;
+						gameKey = planner.gameStateKey(game);
+					}
 				}
 
 				if (useBatched) {
@@ -3165,7 +3250,7 @@ export async function runCatalogReplay(
 				| "dailyGrossRewardsByUtcDay"
 			>
 		> = {};
-		if (isRewardsMaker) {
+		if (isRewardsMaker || armRewardsFlags[arms.indexOf(arm)] === true) {
 			const finalized = finalizeDailyRewards(arm.dailyGrossRewardsByUtcDay);
 			rewardsFields = {
 				modeledRewardsUsdc: finalized.modeledRewardsUsdc,

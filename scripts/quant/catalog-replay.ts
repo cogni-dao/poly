@@ -41,8 +41,12 @@ import {
 	marketMakerGameStateKey,
 	planTwoSidedQuotes,
 } from "../../app/src/features/algorithms/market-maker/planner/plan";
-import { MARKET_MAKER_PLANNER_DIGEST } from "../../app/src/features/algorithms/market-maker/runtime/planner-digest";
 import {
+	MARKET_MAKER_PLANNER_DIGEST,
+	MARKET_MAKER_REWARDS_PLANNER_DIGEST,
+} from "../../app/src/features/algorithms/market-maker/runtime/planner-digest";
+import {
+	armHasRewardsBand,
 	type CatalogAlgorithmId,
 	type CatalogArmResult,
 	type CatalogReplayMeta,
@@ -543,7 +547,7 @@ function printArm(
 			`\nhedge-cap ${arm.spec}: hedgeCapBound ${r.hedgeCapBound} of ${r.plans} plans (${r.plans > 0 ? ((100 * r.hedgeCapBound) / r.plans).toFixed(1) : "0.0"}%), hedgeLotsUnknown ${r.hedgeLotsUnknown}; SIMULATED LOTS (Nautilus fills), not production's`,
 		);
 	}
-	if (isRewardsMaker) {
+	if (isRewardsMaker || arm.modeledRewardsUsdc !== undefined) {
 		console.log(
 			`  modeled-rewards ${arm.spec}: net ${(arm.modeledRewardsUsdc ?? 0).toFixed(4)} USDC (gross ${(arm.modeledGrossRewardsUsdc ?? 0).toFixed(4)} USDC, $1/day UTC cliff) | scoringMinutes ${arm.scoringMinutes ?? 0} quotedMinutes ${arm.quotedMinutes ?? 0} (separate from settledNetUsdc)`,
 		);
@@ -634,6 +638,17 @@ async function main(): Promise<void> {
 			? resolveRewardsMakerReplayConfig(spec)
 			: resolveReplayConfig(spec)),
 	}));
+	const anyRewardsBand =
+		!isRewardsMaker && arms.some((a) => armHasRewardsBand(a.config));
+	const allRewardsBand =
+		!isRewardsMaker &&
+		arms.length > 0 &&
+		arms.every((a) => armHasRewardsBand(a.config));
+	const activePlannerDigest = isRewardsMaker
+		? null
+		: anyRewardsBand
+			? MARKET_MAKER_REWARDS_PLANNER_DIGEST
+			: MARKET_MAKER_PLANNER_DIGEST;
 
 	const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 	const repoDir = path.resolve(scriptDir, "../..");
@@ -894,7 +909,7 @@ async function main(): Promise<void> {
 						cycleMs: args.cycleMs,
 						startingBalanceUsdc: shardBal,
 						markoutsMs: DEFAULT_CATALOG_REPLAY_OPTIONS.markoutsMs,
-						depthSampleMs: isRewardsMaker ? null : 500,
+						depthSampleMs: isRewardsMaker || allRewardsBand ? null : 500,
 						algorithmId: args.algorithmId,
 					},
 				);
@@ -972,7 +987,7 @@ async function main(): Promise<void> {
 					},
 					unpricedMarkets: [],
 					eventNets: [],
-					...(isRewardsMaker
+					...(isRewardsMaker || armHasRewardsBand(arm.config)
 						? {
 								modeledRewardsUsdc: 0,
 								modeledGrossRewardsUsdc: 0,
@@ -997,6 +1012,14 @@ async function main(): Promise<void> {
 		for (const w of report.warnings) console.log(`WARNING: ${w}`);
 		if (isRewardsMaker) {
 			console.log(`algorithm: ${args.algorithmId} (planner digest n/a)`);
+		} else if (anyRewardsBand && !allRewardsBand) {
+			console.log(
+				`planner digest (mixed-arm sweep; rewardsBand arms use ${MARKET_MAKER_REWARDS_PLANNER_DIGEST}; sports arms use ${MARKET_MAKER_PLANNER_DIGEST})`,
+			);
+		} else if (allRewardsBand) {
+			console.log(
+				`planner digest (committed constant, rewards overlay) ${MARKET_MAKER_REWARDS_PLANNER_DIGEST}`,
+			);
 		} else {
 			console.log(
 				`planner digest (committed constant, not recomputed) ${MARKET_MAKER_PLANNER_DIGEST}`,
@@ -1061,7 +1084,7 @@ async function main(): Promise<void> {
 				queueMode,
 				cycleMs: args.cycleMs,
 				startingBalanceUsdc: totalStartingBalanceUsdc,
-				plannerDigest: isRewardsMaker ? null : MARKET_MAKER_PLANNER_DIGEST,
+				plannerDigest: activePlannerDigest,
 			});
 			writeCatalogReplayJsonAtomic(args.jsonOut, jsonPayload);
 		}

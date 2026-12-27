@@ -3090,4 +3090,374 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 		expect(jsonOut.arms[0]?.scoringMinutes).toBe(2);
 		expect("dailyGrossRewardsByUtcDay" in (jsonOut.arms[0] ?? {})).toBe(false);
 	});
+
+	it("wires converged rewardsBand arms into planRewardsOverlay, weatherFloor ablation, WEATHER_FIRST, level=1, roundUsdc, and mixed-arm isolation (task.1791071368)", async () => {
+		const { resolveReplayConfig: resolveMmConfig } = await import(
+			"../../../../scripts/quant/replay-config"
+		);
+		const { MARKET_MAKER_REWARDS_PLANNER_DIGEST } = await import(
+			"../../../src/features/algorithms/market-maker/runtime/planner-digest"
+		);
+		const COND = `0x${"d".repeat(64)}`;
+		const TOK_A = "tok-wx-yes";
+		const TOK_B = "tok-wx-no";
+		const t0 = Date.parse("2026-12-27T12:00:00Z");
+		const tEnd = t0 + 120_000;
+		const placedByAccount = new Map<
+			string,
+			Array<{
+				client_order_id: string;
+				token_id: string;
+				limit_price: number;
+				size_usdc: number;
+			}>
+		>();
+		const openByAccount = new Map<string, PaperOrderReceipt[]>();
+		const advanceL2Opts: Array<number | null | undefined> = [];
+		let curMs = t0;
+		let seq = 0;
+
+		const mkClient = (): CatalogReplayClient => ({
+			async advance(untilMs, opts) {
+				curMs = untilMs;
+				advanceL2Opts.push(opts?.includeL2BandCents);
+				return {
+					now_ns: curMs * 1_000_000,
+					now_ns_str: `${curMs}000000`,
+					boot_id: "boot-wx",
+					exhausted: false,
+					instrument_updates: 0,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					subscribed: [
+						`${COND}-${TOK_A}.POLYMARKET`,
+						`${COND}-${TOK_B}.POLYMARKET`,
+					],
+					books: {
+						[`${COND}-${TOK_A}.POLYMARKET`]: {
+							bid: 0.451,
+							ask: 0.491,
+							bid_size: 50,
+							ask_size: 50,
+							epoch: 1,
+							l2_bids: [{ price: 0.451, size: 50 }],
+							l2_asks: [{ price: 0.491, size: 50 }],
+						},
+						[`${COND}-${TOK_B}.POLYMARKET`]: {
+							bid: 0.509,
+							ask: 0.549,
+							bid_size: 50,
+							ask_size: 50,
+							epoch: 1,
+							l2_bids: [{ price: 0.509, size: 50 }],
+							l2_asks: [{ price: 0.549, size: 50 }],
+						},
+					},
+					open_orders: Object.fromEntries(
+						(opts?.openOrdersAccounts ?? []).map((acct) => [
+							acct,
+							{ status: 200, orders: [...(openByAccount.get(acct) ?? [])] },
+						]),
+					),
+					fills: Object.fromEntries(
+						(opts?.openOrdersAccounts ?? []).map((acct) => [
+							acct,
+							{ status: 200, cursor: 0, events: [] },
+						]),
+					),
+				};
+			},
+			async state() {
+				return {
+					now_ns: curMs * 1_000_000,
+					now_ns_str: `${curMs}000000`,
+					boot_id: "boot-wx",
+					exhausted: false,
+					subscribed: [
+						`${COND}-${TOK_A}.POLYMARKET`,
+						`${COND}-${TOK_B}.POLYMARKET`,
+					],
+					books: {},
+				};
+			},
+			async commandsBatch(cmds) {
+				const results = cmds.map((c, index) => {
+					if (c.op === "place_maker") {
+						seq += 1;
+						const acct = c.request.account_id;
+						const list = placedByAccount.get(acct) ?? [];
+						list.push({
+							client_order_id: c.request.client_order_id,
+							token_id: c.request.token_id,
+							limit_price: c.request.limit_price,
+							size_usdc: c.request.size_usdc,
+						});
+						placedByAccount.set(acct, list);
+						const shares = c.request.size_usdc / c.request.limit_price;
+						const receipt: PaperOrderReceipt = {
+							order_id: `ord-${seq}`,
+							client_order_id: c.request.client_order_id,
+							status: "open",
+							filled_size_usdc: 0,
+							submitted_at: new Date(curMs).toISOString(),
+							bootId: "boot-wx",
+							attributes: {
+								tokenId: c.request.token_id,
+								price: c.request.limit_price,
+								originalSize: shares,
+								sizeMatched: 0,
+								side: "BUY",
+								outcome: c.request.outcome,
+							},
+						};
+						const opens = openByAccount.get(acct) ?? [];
+						opens.push(receipt);
+						openByAccount.set(acct, opens);
+						return {
+							index,
+							op: "place_maker" as const,
+							status: 200,
+							boot_id: "boot-wx",
+							body: receipt,
+						};
+					}
+					const opens = (openByAccount.get(c.account_id) ?? []).filter(
+						(o) => o.order_id !== c.order_id,
+					);
+					openByAccount.set(c.account_id, opens);
+					return {
+						index,
+						op: "cancel" as const,
+						status: 204,
+						boot_id: "boot-wx",
+					};
+				});
+				return { boot_id: "boot-wx", results };
+			},
+			async placeMaker() {
+				throw new Error("unexpected single placeMaker");
+			},
+			async cancel() {
+				return true;
+			},
+			async orders(acct) {
+				return [...(openByAccount.get(acct) ?? [])];
+			},
+			async history() {
+				return [];
+			},
+			async balance() {
+				return {
+					cash: 1000,
+					free: 975,
+					locked: 25,
+					starting_balance: 1000,
+				};
+			},
+		});
+
+		const meta: CatalogReplayMeta = {
+			startMs: t0,
+			endMs: tEnd,
+			externalSignals: {
+				"awc_metar:metar_obs": {
+					KLGA: [
+						{
+							atMs: t0 - 1_000,
+							obsTimeMs: t0 - 3_660_000,
+							payload: {
+								icao_id: "KLGA",
+								metar_type: "METAR",
+								temp_c: 11.1,
+								raw_ob: "KLGA 271051Z 11/00 RMK AO2 T01110000",
+							},
+						},
+						{
+							atMs: t0 - 1_000,
+							obsTimeMs: t0 - 60_000,
+							payload: {
+								icao_id: "KLGA",
+								metar_type: "METAR",
+								temp_c: 12.2,
+								raw_ob: "KLGA 271151Z 12/00 RMK AO2 T01220000",
+							},
+						},
+					],
+				},
+			},
+			markets: [
+				{
+					conditionId: COND,
+					eventSlug: "highest-temperature-in-nyc-on-december-27-2026",
+					marketSlug: "highest-temperature-in-nyc-on-december-27-2026-50-51f",
+					question:
+						"Will the highest temperature in New York City be between 50-51°F?",
+					groupItemTitle: "50-51°F",
+					resolutionSource:
+						"https://aviationweather.gov/api/data/metar?ids=KLGA&date=2026-12-27T18:00:00Z",
+					gameStartTime: null,
+					endDateIso: new Date(t0 + 24 * 3_600_000).toISOString(),
+					tickSize: 0.001,
+					minOrderShares: 5,
+					minOrderUsdc: 1,
+					winnerTokenId: null,
+					tokens: [
+						{ tokenId: TOK_A, outcome: "Yes", tapeOutcome: "Yes" },
+						{ tokenId: TOK_B, outcome: "No", tapeOutcome: "No" },
+					],
+					acceptingOrders: true,
+					closed: false,
+					rewardsParamSource: "marker",
+					rewardsParamChanges: [
+						{
+							atMs: t0 - 1_000,
+							dailyRateUsd: 2_880,
+							maxSpreadCents: 4,
+							minSizeShares: 10,
+							acceptingOrders: true,
+							closed: false,
+							takerFeeRate: null,
+						},
+					],
+				},
+			],
+		};
+
+		const sportsArm = resolveMmConfig("RN1_V2");
+		const wfOnArm = resolveMmConfig("RN1_V2_REWARDS,sizeShares=11");
+		const wfOffArm = resolveMmConfig(
+			"RN1_V2_REWARDS,sizeShares=11,weatherFloor=false",
+		);
+		let sportsPlanCalls = 0;
+
+		const report = await runCatalogReplay(
+			mkClient(),
+			meta,
+			[
+				{ spec: "RN1_V2", config: sportsArm.config, hash: sportsArm.hash },
+				{
+					spec: "RN1_V2_REWARDS,sizeShares=11",
+					config: wfOnArm.config,
+					hash: wfOnArm.hash,
+				},
+				{
+					spec: "RN1_V2_REWARDS,sizeShares=11,weatherFloor=false",
+					config: wfOffArm.config,
+					hash: wfOffArm.hash,
+				},
+			],
+			{
+				plan: () => {
+					sportsPlanCalls += 1;
+					return {
+						status: "refused",
+						reason: "no_game",
+						detail: null,
+						intents: [],
+						quotes: [],
+						takes: [],
+						cancels: [],
+						diagnostics: {
+							fairA: null,
+							hedgeCapBound: false,
+							hedgeLotsUnknown: false,
+						},
+					} as unknown as ReturnType<
+						Parameters<typeof runCatalogReplay>[3]["plan"]
+					>;
+				},
+				gameStateKey: () => "sports",
+			},
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000, 300_000],
+				depthSampleMs: null,
+				algorithmId: "poly.market-maker.two-sided",
+			},
+		);
+
+		expect(sportsPlanCalls).toBeGreaterThan(0);
+		expect(advanceL2Opts.filter((x) => x === 25)).toHaveLength(3);
+		// Sports arm has zero rewards fields; rewardsBand arms isolate rewards telemetry cleanly.
+		expect(report.arms[0]?.modeledRewardsUsdc).toBeUndefined();
+		expect(
+			report.arms[1]?.result.refusedByReason[
+				"weather_floor_eliminated:metar_tmax_exceeded"
+			],
+		).toBeGreaterThan(0);
+		expect(placedByAccount.get("arm-1") ?? []).toHaveLength(0);
+		expect(report.arms[2]?.result.refusedByReason.quoted).toBeGreaterThan(0);
+		const wfOffPlaces = placedByAccount.get("arm-2") ?? [];
+		// Preserving level=1 keeps resting orders matched across cycles (2 legs placed once, zero churn).
+		expect(wfOffPlaces).toHaveLength(2);
+		// planRewardsOverlay rounds sizeUsdc to 2 decimals (distinguished from poly.rewards-maker raw float).
+		for (const p of wfOffPlaces) {
+			expect(p.size_usdc).toBe(Number(p.size_usdc.toFixed(2)));
+		}
+		expect(report.arms[2]?.modeledRewardsUsdc).toBeDefined();
+		expect(report.arms[2]?.result.markets[0]?.netUsdc).toBe(0);
+
+		const jsonOut = buildCatalogReplayJson(report, {
+			queueMode: "queue_position",
+			cycleMs: 30_000,
+			startingBalanceUsdc: 1_000,
+			plannerDigest: MARKET_MAKER_REWARDS_PLANNER_DIGEST,
+		});
+		expect(jsonOut.plannerDigest).toBe(MARKET_MAKER_REWARDS_PLANNER_DIGEST);
+
+		// WEATHER_FIRST even when PIT rewards params are absent.
+		const baseMarket = meta.markets[0];
+		if (!baseMarket) throw new Error("expected base market");
+		const noParamsMeta: CatalogReplayMeta = {
+			...meta,
+			markets: [
+				{
+					...baseMarket,
+					rewardsParamSource: "unavailable",
+					rewardsParamChanges: [],
+				},
+			],
+		};
+		const noParamsReport = await runCatalogReplay(
+			mkClient(),
+			noParamsMeta,
+			[
+				{
+					spec: "RN1_V2_REWARDS",
+					config: wfOnArm.config,
+					hash: wfOnArm.hash,
+				},
+				{
+					spec: "RN1_V2_REWARDS,weatherFloor=false",
+					config: wfOffArm.config,
+					hash: wfOffArm.hash,
+				},
+			],
+			{
+				plan: () => {
+					throw new Error("sports planner must not run for rewardsBand");
+				},
+				gameStateKey: () => "sports",
+			},
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000, 300_000],
+				depthSampleMs: null,
+				algorithmId: "poly.market-maker.two-sided",
+			},
+		);
+		expect(
+			noParamsReport.arms[0]?.result.refusedByReason[
+				"weather_floor_eliminated:metar_tmax_exceeded"
+			],
+		).toBeGreaterThan(0);
+		expect(
+			Object.keys(noParamsReport.arms[1]?.result.refusedByReason ?? {}).some(
+				(k) => k.includes("rewards_params"),
+			),
+		).toBe(true);
+	});
 });
