@@ -25,10 +25,13 @@ const GLITCH_JUMP_TENTHS_C = 50;
 
 export type WeatherTempUnit = "C" | "F";
 
-export interface WeatherMarketSpec {
+export interface WeatherLocalDayWindow {
 	readonly icao: string;
 	readonly dayStartUtcMs: number;
 	readonly dayEndUtcMs: number;
+}
+
+export interface WeatherMarketSpec extends WeatherLocalDayWindow {
 	readonly unit: WeatherTempUnit;
 	readonly bracketMaxInclusive: number;
 }
@@ -146,12 +149,10 @@ function parseBracketUpperBound(
 	return null;
 }
 
-export function parseWeatherMarketSpec(args: {
-	readonly resolutionSource?: string | null | undefined;
-	readonly groupItemTitle?: string | null | undefined;
-	readonly question?: string | null | undefined;
-}): WeatherMarketSpec | null {
-	const rawUrl = args.resolutionSource?.trim();
+export function parseWeatherLocalDayWindow(
+	resolutionSource?: string | null | undefined,
+): WeatherLocalDayWindow | null {
+	const rawUrl = resolutionSource?.trim();
 	if (!rawUrl) return null;
 	let parsedUrl: URL;
 	try {
@@ -179,6 +180,16 @@ export function parseWeatherMarketSpec(args: {
 	// DST spring-forward so a 23h local day cannot include prior evening 23:00-23:59.
 	const dayEndUtcMs = dateMs - RESOLUTION_DATE_OFFSET_MS;
 	const dayStartUtcMs = dayEndUtcMs - LOCAL_DAY_MS;
+	return { icao, dayStartUtcMs, dayEndUtcMs };
+}
+
+export function parseWeatherMarketSpec(args: {
+	readonly resolutionSource?: string | null | undefined;
+	readonly groupItemTitle?: string | null | undefined;
+	readonly question?: string | null | undefined;
+}): WeatherMarketSpec | null {
+	const dayWindow = parseWeatherLocalDayWindow(args.resolutionSource);
+	if (!dayWindow) return null;
 
 	const title = args.groupItemTitle?.trim();
 	const bracket = title
@@ -189,9 +200,7 @@ export function parseWeatherMarketSpec(args: {
 	if (!bracket) return null;
 
 	return {
-		icao,
-		dayStartUtcMs,
-		dayEndUtcMs,
+		...dayWindow,
 		unit: bracket.unit,
 		bracketMaxInclusive: bracket.maxInclusive,
 	};

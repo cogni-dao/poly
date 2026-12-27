@@ -29,6 +29,7 @@ import type {
 	RewardsPricePointPort,
 	RewardsUniverseReadResult,
 } from "@/features/rewards-scanner/server/rewards-scanner-service";
+import { parseWeatherLocalDayWindow } from "./metar-weather-feed";
 
 const DEFAULT_GAMMA_URL = "https://gamma-api.polymarket.com";
 const DEFAULT_CLOB_URL = "https://clob.polymarket.com";
@@ -331,6 +332,15 @@ async function mapWithConcurrency<T, R>(
 	return results;
 }
 
+export function resolveEffectiveEndDateMs(
+	gammaEndDateMs: number | null,
+	resolutionSource?: string | null | undefined,
+): number | null {
+	return (
+		parseWeatherLocalDayWindow(resolutionSource)?.dayEndUtcMs ?? gammaEndDateMs
+	);
+}
+
 export interface RewardsUniverseSource {
 	read(): Promise<RewardsUniverseReadResult>;
 }
@@ -393,7 +403,16 @@ export function createRewardsUniverseSource(
 		const question =
 			m.question?.trim() || m.groupItemTitle?.trim() || eventSlug;
 		const endDateStr = m.endDate ?? fallbackEndDate ?? null;
-		const endDateMs = endDateStr ? Date.parse(endDateStr) : Number.NaN;
+		const parsedEndDateMs = endDateStr ? Date.parse(endDateStr) : Number.NaN;
+		const resolutionSource =
+			m.resolutionSource?.trim() ||
+			m.events?.[0]?.resolutionSource?.trim() ||
+			fallbackResolutionSource?.trim() ||
+			null;
+		const endDateMs = resolveEffectiveEndDateMs(
+			Number.isFinite(parsedEndDateMs) ? parsedEndDateMs : null,
+			resolutionSource,
+		);
 		const marketSlug = m.slug?.trim() || null;
 		return {
 			conditionId: m.conditionId,
@@ -409,12 +428,8 @@ export function createRewardsUniverseSource(
 			minSizeShares,
 			feesEnabled: m.feesEnabled ?? null,
 			closed: m.closed ?? null,
-			endDateMs: Number.isFinite(endDateMs) ? endDateMs : null,
-			resolutionSource:
-				m.resolutionSource?.trim() ||
-				m.events?.[0]?.resolutionSource?.trim() ||
-				fallbackResolutionSource?.trim() ||
-				null,
+			endDateMs,
+			resolutionSource,
 			groupItemTitle: m.groupItemTitle?.trim() || null,
 			volume24hUsd: toNonNegativeNumber(m.volume24hr),
 			liquidityUsd:
@@ -680,7 +695,10 @@ export function createRewardsUniverseSource(
 										toNonNegativeNumber(m.liquidity),
 									closed: m.closed ?? null,
 									acceptingOrders: m.acceptingOrders ?? null,
-									resolutionSource: m.resolutionSource?.trim() || null,
+									resolutionSource:
+										m.resolutionSource?.trim() ||
+										m.events?.[0]?.resolutionSource?.trim() ||
+										null,
 									groupItemTitle: m.groupItemTitle?.trim() || null,
 								});
 							}
@@ -704,6 +722,8 @@ export function createRewardsUniverseSource(
 						if (!meta) return seed;
 						const nextEventSlug = meta.eventSlug ?? seed.eventSlug;
 						const nextMarketSlug = seed.marketSlug ?? meta.marketSlug;
+						const nextResolutionSource =
+							seed.resolutionSource ?? meta.resolutionSource;
 						return {
 							...seed,
 							eventSlug: nextEventSlug,
@@ -715,9 +735,13 @@ export function createRewardsUniverseSource(
 								seed.question,
 							),
 							closed: meta.closed ?? seed.closed,
+							endDateMs: resolveEffectiveEndDateMs(
+								seed.endDateMs,
+								nextResolutionSource,
+							),
 							volume24hUsd: meta.volume24hUsd ?? seed.volume24hUsd,
 							liquidityUsd: meta.liquidityUsd ?? seed.liquidityUsd,
-							resolutionSource: seed.resolutionSource ?? meta.resolutionSource,
+							resolutionSource: nextResolutionSource,
 							groupItemTitle: seed.groupItemTitle ?? meta.groupItemTitle,
 						};
 					})
