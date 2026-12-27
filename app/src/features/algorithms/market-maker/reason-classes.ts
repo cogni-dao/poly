@@ -18,6 +18,10 @@
 
 import type { AlgorithmReasonClass } from "../contract";
 import type { MarketMakerReason } from "./planner/plan";
+import {
+	MARKET_MAKER_REWARDS_REASON_CLASSES,
+	type MarketMakerRewardsReason,
+} from "./rewards-overlay";
 
 export const MARKET_MAKER_REASON_CLASSES = Object.freeze({
 	// Quote reasons: the plan quotes or manages inventory by its rules.
@@ -47,4 +51,9 @@ export const MARKET_MAKER_REASON_CLASSES = Object.freeze({
 	missing_facts: "failure",
 	stale_facts: "failure",
 	crossed_book: "failure",
-} as const satisfies Record<MarketMakerReason, AlgorithmReasonClass>);
+	// Opt-in rewards/weather overlay reasons (task.1791071363; outside planner/).
+	...MARKET_MAKER_REWARDS_REASON_CLASSES,
+} as const satisfies Record<
+	MarketMakerReason | MarketMakerRewardsReason,
+	AlgorithmReasonClass
+>);

@@ -34,7 +34,6 @@ import {
 import { MARKET_MAKER_REASON_CLASSES } from "./reason-classes";
 import {
 	joinMarketMakerRewardsInput,
-	MARKET_MAKER_REWARDS_REASON_CLASSES,
 	type MarketMakerRewardsConfig,
 	type MarketMakerRewardsFactsV2,
 	type MarketMakerRewardsInput,
@@ -306,10 +305,7 @@ export const marketMakerDefinition: AlgorithmDefinition<
 		MarketMakerConfigSchema as z.ZodType<MarketMakerConfig>,
 	),
 	decide: marketMakerDecision,
-	reasonClasses: Object.freeze({
-		...MARKET_MAKER_REASON_CLASSES,
-		...MARKET_MAKER_REWARDS_REASON_CLASSES,
-	}),
+	reasonClasses: MARKET_MAKER_REASON_CLASSES,
 	projectMarketTrace: (input: AlgorithmMarketTraceInput) =>
 		projectMarketMakerTrace(input, (raw) => {
 			const parsed = MarketMakerConfigSchema.safeParse(raw);

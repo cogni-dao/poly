@@ -20,6 +20,7 @@ import { createOrderLedger } from "@/features/trading/order-ledger";
 import {
 	AlreadyRestingError,
 	type InsertPendingInput,
+	REWARDS_MAKER_QUOTE_ALGORITHM_ID,
 } from "@/features/trading/order-ledger.types";
 import {
 	billingAccounts,
@@ -115,6 +116,9 @@ async function harness() {
 		orderId?: string | null;
 		/** Old copy-trade position-gap rows stamp this attribute (task.1791071283). */
 		positionGapVersion?: string;
+		positionBranch?: string;
+		endDate?: string;
+		algorithmId?: string;
 	}) {
 		const id = randomUUID();
 		const createdAt = new Date(Date.now() - row.ageMinutes * 60_000);
@@ -137,6 +141,8 @@ async function harness() {
 				...(row.positionGapVersion
 					? { position_gap_version: row.positionGapVersion }
 					: {}),
+				...(row.positionBranch ? { position_branch: row.positionBranch } : {}),
+				...(row.endDate !== undefined ? { end_date: row.endDate } : {}),
 			},
 			...(row.shares ? { shares: row.shares, price: row.price ?? "0.47" } : {}),
 			...(row.positionLifecycle
@@ -145,7 +151,7 @@ async function harness() {
 			...(row.family === false
 				? {}
 				: {
-						algorithmId: FAMILY,
+						algorithmId: row.algorithmId ?? FAMILY,
 						algorithmVersionId: hash("a"),
 						configHash: hash("b"),
 						inputSnapshotId: hash("c"),
@@ -742,5 +748,135 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 			"session-1:decision:2",
 			"session-1:decision:3",
 		]);
+	});
+
+	it("persists allowlisted position_branch and ISO end_date and drops invalid values (task.1791071363)", async () => {
+		const h = await harness();
+		const validIso = "2026-12-30T16:00:00.000Z";
+		const validInput = h.quote("101", "1");
+		await h.ledger.insertQuotePending({
+			...validInput,
+			mode: "paper",
+			intent: {
+				...validInput.intent,
+				attributes: {
+					...validInput.intent.attributes,
+					position_branch: "rewards_maker",
+					end_date: validIso,
+				},
+			},
+		});
+		const invalidInput = h.quote("202", "1");
+		await h.ledger.insertQuotePending({
+			...invalidInput,
+			mode: "paper",
+			intent: {
+				...invalidInput.intent,
+				attributes: {
+					...invalidInput.intent.attributes,
+					position_branch: "untrusted_branch",
+					end_date: "not-a-timestamp",
+				},
+			},
+		});
+		const saved = await h.db
+			.select({
+				coid: polyCopyTradeFills.clientOrderId,
+				attrs: polyCopyTradeFills.attributes,
+			})
+			.from(polyCopyTradeFills)
+			.where(eq(polyCopyTradeFills.billingAccountId, h.account));
+		const validRow = saved.find(
+			(r) => r.coid === validInput.intent.client_order_id,
+		);
+		const invalidRow = saved.find(
+			(r) => r.coid === invalidInput.intent.client_order_id,
+		);
+		expect(validRow?.attrs?.position_branch).toBe("rewards_maker");
+		expect(validRow?.attrs?.end_date).toBe(validIso);
+		expect(invalidRow?.attrs?.position_branch).toBeUndefined();
+		expect(invalidRow?.attrs?.end_date).toBeUndefined();
+	});
+
+	it("bounds rewards_maker findStaleOpen by 24h ceiling, end_date+1h grace, and safe CASE WHEN regex (task.1791071363)", async () => {
+		const h = await harness();
+		const keep60m = await h.seed({
+			status: "open",
+			ageMinutes: 60,
+			token: "101",
+			positionBranch: "rewards_maker",
+			endDate: new Date(Date.now() + 6 * 3_600_000).toISOString(),
+		});
+		const keepMalformed = await h.seed({
+			status: "open",
+			ageMinutes: 60,
+			token: "102",
+			positionBranch: "rewards_maker",
+			endDate: "corrupt-date-string",
+		});
+		const sweep24h = await h.seed({
+			status: "open",
+			ageMinutes: 1_445,
+			token: "103",
+			positionBranch: "rewards_maker",
+			endDate: new Date(Date.now() + 6 * 3_600_000).toISOString(),
+		});
+		const sweepExpired = await h.seed({
+			status: "open",
+			ageMinutes: 60,
+			token: "104",
+			positionBranch: "rewards_maker",
+			endDate: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+		});
+		const stale = (await h.ledger.findStaleOpen({ max_age_minutes: 2 }))
+			.filter((row) => row.billing_account_id === h.account)
+			.map((row) => row.client_order_id)
+			.sort();
+		expect(stale).toEqual([sweep24h, sweepExpired].sort());
+		expect(stale).not.toContain(keep60m);
+		expect(stale).not.toContain(keepMalformed);
+	});
+
+	it("includes pre-risk_start open rewards-maker rows and excludes settled rows under include_rewards_maker_open (task.1791071363)", async () => {
+		const h = await harness();
+		const rewardsTarget = randomUUID();
+		await h.seed({
+			status: "filled",
+			ageMinutes: 120,
+			target: rewardsTarget,
+			algorithmId: REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+			token: "301",
+			shares: "10",
+			price: "0.50",
+		});
+		await h.seed({
+			status: "filled",
+			ageMinutes: 120,
+			target: rewardsTarget,
+			algorithmId: REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+			token: "302",
+			shares: "20",
+			price: "0.40",
+			positionLifecycle: "closed",
+		});
+		const since = new Date(Date.now() - 30 * 60_000);
+		const nightSince = new Date(Date.now() - 15 * 60_000);
+		const baseline = await h.ledger.readMakerAlgorithmExposureWindows?.({
+			billing_account_id: h.account,
+			created_by_user_id: h.userId,
+			algorithm_id: FAMILY,
+			since,
+			night_since: nightSince,
+		});
+		expect(baseline?.total).toEqual([]);
+		const cutover = await h.ledger.readMakerAlgorithmExposureWindows?.({
+			billing_account_id: h.account,
+			created_by_user_id: h.userId,
+			algorithm_id: FAMILY,
+			since,
+			night_since: nightSince,
+			include_rewards_maker_open: true,
+		});
+		expect(cutover?.total.map((r) => r.token_id)).toEqual(["301"]);
 	});
 });

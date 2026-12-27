@@ -352,10 +352,42 @@ describe("planRewardsOverlay & staleOwnedRewardsBids invariants", () => {
 		});
 		const blocked = planRewardsOverlay(
 			inputNoLots,
-			baseRewardsConfig({ maxHedgePairSum: 0.98 }),
+			baseRewardsConfig({ inventoryCapShares: 80, maxHedgePairSum: 0.98 }),
 		);
-		expect(blocked.quotes.some((q) => q.tokenId === "no-1")).toBe(false);
+		expect(blocked.quotes).toEqual([]);
 		expect(blocked.diagnostics.hedgeLotsUnknown).toBe(true);
+	});
+
+	it("does not flag valid risk-reducing light-leg hedges outside rewardsMaxSpread as stale", () => {
+		const input = baseRewardsInput({
+			account: {
+				holdings: [
+					{
+						tokenId: "yes-1",
+						shares: 20,
+						costUsdc: 10.6,
+						lots: [{ shares: 20, costUsdc: 10.6 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW - 500,
+			},
+			ownOrders: [
+				{
+					orderId: "hedge-no",
+					tokenId: "no-1",
+					level: 1,
+					limitPrice: 0.45,
+					shares: 20,
+				},
+			],
+		});
+		expect(
+			staleOwnedRewardsBids(
+				input,
+				baseRewardsConfig({ maxHedgePairSum: 0.98 }),
+			),
+		).toEqual([]);
 	});
 
 	it("exempts risk-reducing light-leg hedge up to 2x marketCapUsd", () => {

@@ -618,7 +618,19 @@ export function planRewardsOverlay(
 		: null;
 
 	// Hard inventoryCapShares check on heavy leg (0.05-sh CLOB rounding dust).
-	if (
+	// Also withhold heavy leg when hedgeLotsUnknown is true so unknown cost
+	// basis never increases unhedged exposure.
+	if (heavyIdx !== null && hedgeLotsUnknown) {
+		if (heavyIdx === 0 && includeA) {
+			includeA = false;
+			withheldTokenId = tokenA.tokenId;
+			detail ??= "hedge_lots_unknown";
+		} else if (heavyIdx === 1 && includeB) {
+			includeB = false;
+			withheldTokenId = tokenB.tokenId;
+			detail ??= "hedge_lots_unknown";
+		}
+	} else if (
 		heavyIdx !== null &&
 		unmatched[heavyIdx] + baseShares >
 			config.inventoryCapShares + CAP_DUST_SHARES
@@ -911,7 +923,9 @@ export function staleOwnedRewardsBids(
 			const orderTicks = toTicks(order.limitPrice, scale);
 			if (orderTicks === null) return false;
 			if (orderTicks >= top.ask) return true;
-			if (mid - order.limitPrice >= maxSpreadUsd - EPS) return true;
+			if (idx !== lightIdx && mid - order.limitPrice >= maxSpreadUsd - EPS) {
+				return true;
+			}
 			if (
 				idx === lightIdx &&
 				hedgeCapTicks !== null &&

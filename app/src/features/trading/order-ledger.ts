@@ -107,6 +107,7 @@ import {
 	AlreadyRestingError,
 	type DecisionBatchRow,
 	type InsertPendingInput,
+	ISO_TIMESTAMPTZ_RE,
 	ISO_TIMESTAMPTZ_SQL_RE,
 	isSelfManagedQuoteAlgorithmId,
 	type LedgerCancelReason,
@@ -1729,9 +1730,22 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		const tokenId = sql<
 			string | null
 		>`${polyCopyTradeFills.attributes}->>'token_id'`;
-		const algorithmFilter = args.include_rewards_maker_open
-			? sql`(${polyCopyTradeFills.algorithmId} = ${args.algorithm_id} OR (${polyCopyTradeFills.algorithmId} = ${REWARDS_MAKER_QUOTE_ALGORITHM_ID} AND ${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'filled')))`
-			: eq(polyCopyTradeFills.algorithmId, args.algorithm_id);
+		// task.1791071363: retain open/unsettled pre-`risk_start` `poly.rewards-maker`
+		// positions for cutover headroom while excluding settled/closed rows so they
+		// never leak past realized losses into `totalLossUsd` / `nightLossUsd`.
+		const windowFilter = args.include_rewards_maker_open
+			? sql`(
+          (${polyCopyTradeFills.algorithmId} = ${args.algorithm_id} AND ${polyCopyTradeFills.createdAt} >= ${args.since.toISOString()}::timestamptz)
+          OR (
+            ${polyCopyTradeFills.algorithmId} = ${REWARDS_MAKER_QUOTE_ALGORITHM_ID}
+            AND ${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'filled')
+            AND ${notPositionTerminal}
+          )
+        )`
+			: and(
+					eq(polyCopyTradeFills.algorithmId, args.algorithm_id),
+					gte(polyCopyTradeFills.createdAt, args.since),
+				);
 		return db
 			.select({
 				marketId: polyCopyTradeFills.marketId,
@@ -1745,8 +1759,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			.where(
 				and(
 					eq(polyCopyTradeFills.billingAccountId, billingAccountId),
-					algorithmFilter,
-					gte(polyCopyTradeFills.createdAt, args.since),
+					windowFilter,
 				),
 			)
 			.groupBy(polyCopyTradeFills.marketId, tokenId)
@@ -2026,7 +2039,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					? input.intent.attributes.event_title
 					: undefined,
 			end_date:
-				typeof input.intent.attributes?.end_date === "string"
+				typeof input.intent.attributes?.end_date === "string" &&
+				ISO_TIMESTAMPTZ_RE.test(input.intent.attributes.end_date)
 					? input.intent.attributes.end_date
 					: undefined,
 			game_start_time:
@@ -4081,10 +4095,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
                 ${polyCopyTradeFills.attributes}->>'position_branch' = 'rewards_maker'
                 AND (
                   ${polyCopyTradeFills.createdAt} < now() - make_interval(mins => ${SELF_MANAGED_REWARDS_SWEEP_AFTER_MINUTES})
-                  OR (
-                    ${polyCopyTradeFills.attributes}->>'end_date' ~ ${ISO_TIMESTAMPTZ_SQL_RE}
-                    AND (${polyCopyTradeFills.attributes}->>'end_date')::timestamptz + interval '1 hour' < now()
-                  )
+                  OR CASE
+                    WHEN (${polyCopyTradeFills.attributes}->>'end_date') ~ ${ISO_TIMESTAMPTZ_SQL_RE}
+                      THEN ((${polyCopyTradeFills.attributes}->>'end_date')::timestamptz + interval '1 hour') < now()
+                    ELSE false
+                  END
                 )
               ))`,
 					),
