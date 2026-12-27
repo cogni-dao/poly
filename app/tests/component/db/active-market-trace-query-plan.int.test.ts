@@ -222,7 +222,9 @@ describe("active-market-trace Query 4 Option A plan under appDb RLS (bug.5358)",
 			.join(" | ");
 		const algoScans = nodes.filter(
 			(n) =>
-				n["Node Type"] === "Index Scan" && n["Index Name"] === ALGO_TAPE_INDEX,
+				(n["Node Type"] === "Index Scan" ||
+					n["Node Type"] === "Bitmap Index Scan") &&
+				n["Index Name"] === ALGO_TAPE_INDEX,
 		);
 		expect(algoScans.length, `plan=${summary}`).toBe(expectedBranches);
 		for (const scan of algoScans) {
