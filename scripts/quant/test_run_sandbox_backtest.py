@@ -914,7 +914,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 "  *sandbox_tape_sync.py) echo '{\"roots\":[{\"root\":\"preview/b1\",\"bootId\":\"b1\",\"path\":\"/t/b1\",\"manifestDigest\":\"d1\",\"objects\":1,\"bytes\":10,\"newest\":\"2026-12-24T00:00:00Z\"}],\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10}' ;;\n"
                 "  *catalog_replay_meta.py)\n"
                 "    out=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi; done\n"
-                "    printf '{\"startMs\":1,\"endMs\":2,\"markets\":[{\"rewardsParamSource\":\"marker\"},{\"rewardsParamSource\":\"gamma_fallback_non_pit\"},{\"rewardsParamSource\":\"bogus\"}]}' > \"$out\" ;;\n"
+                "    printf '{\"startMs\":1,\"endMs\":2,\"externalSignals\":{\"awc_metar:metar_obs\":{\"KLGA\":[{\"atMs\":1},{\"atMs\":2}]},\"__proto__\":{\"bad\":[{\"atMs\":1}]}},\"markets\":[{\"rewardsParamSource\":\"marker\"},{\"rewardsParamSource\":\"gamma_fallback_non_pit\"},{\"rewardsParamSource\":\"bogus\"}]}' > \"$out\" ;;\n"
                 "  *sandbox_backtest_cache.py) echo '{\"status\":\"skipped_requested\",\"bootsToRun\":[],\"cacheHits\":0,\"bootsChecked\":1}' ;;\n"
                 "  *) exit 0 ;;\n"
                 "esac\n"
@@ -925,7 +925,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 "#!/usr/bin/env bash\n"
                 f"echo \"tsx:$*\" >> '{rm_trace}'\n"
                 "jout=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--json-out\" ]; then jout=\"$2\"; shift 2; else shift; fi; done\n"
-                "printf '{\"rewardsParamSourceCounts\":{\"marker\":999,\"gamma_fallback_non_pit\":0,\"unavailable\":0},\"arms\":[{\"spec\":\"DEFAULT\",\"hash\":\"h1\",\"fillsCount\":0,\"marketsWithFills\":0,\"settledMarkets\":0,\"totalMarkets\":3,\"unsettledMarkets\":3,\"modeledRewardsUsdc\":2.5,\"modeledGrossRewardsUsdc\":2.5,\"scoringMinutes\":14,\"quotedMinutes\":18}]}' > \"$jout\"\n"
+                "printf '{\"rewardsParamSourceCounts\":{\"marker\":999,\"gamma_fallback_non_pit\":0,\"unavailable\":0},\"externalSignalCounts\":{\"awc_metar:metar_obs\":999},\"arms\":[{\"spec\":\"DEFAULT\",\"hash\":\"h1\",\"fillsCount\":0,\"marketsWithFills\":0,\"settledMarkets\":0,\"totalMarkets\":3,\"unsettledMarkets\":3,\"modeledRewardsUsdc\":2.5,\"modeledGrossRewardsUsdc\":2.5,\"scoringMinutes\":14,\"quotedMinutes\":18}]}' > \"$jout\"\n"
                 "echo 'catalog health: bootChanges 0, tapeGaps 0, feedGapUnknownEvents 0, readErrors 0, instrumentUpdates 0, bookResets 0, stateLostEvents 0, accountFaults 0, placeRefused 0, freeBalanceRejects 0 {}'\n"
             )
             rm_tsx.chmod(0o755)
@@ -952,6 +952,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertEqual(rm_sum["config"], "DEFAULT")
             self.assertEqual(rm_sum["versus"], "")
             self.assertEqual(rm_sum["rewardsParamSourceCounts"], {"marker": 1, "gamma_fallback_non_pit": 1, "unavailable": 1})
+            self.assertEqual(rm_sum["externalSignalCounts"], {"awc_metar:metar_obs": 2})
             self.assertEqual(rm_sum["catalogArms"][0]["modeledRewardsUsdc"], 2.5)
             self.assertEqual(rm_sum["catalogArms"][0]["scoringMinutes"], 14)
             self.assertEqual(rm_sum["catalogArms"][0]["quotedMinutes"], 18)

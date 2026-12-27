@@ -15,6 +15,10 @@
  * A replay may CHOOSE an experiment; it never JUDGES a preset.
  */
 
+import {
+	parseWeatherMarketSpec,
+	type WeatherMarketSpec,
+} from "../../app/src/adapters/server/market-data/metar-weather-parser";
 import type {
 	MarketMakerAccountFacts,
 	MarketMakerBookFrame,
@@ -30,6 +34,10 @@ import {
 	type RewardsMakerOpenOrder,
 } from "../../app/src/features/algorithms/rewards-maker/planner/plan";
 import type { RewardsBookLevel } from "../../app/src/features/algorithms/selectors/rewards-ranker/rules/rank-rewards";
+import {
+	createMetarWeatherTimeline,
+	type ExternalSignalMap,
+} from "./external-signals";
 import {
 	BOOK_WINDOW_MS,
 	DEFAULT_REPLAY_OPTIONS,
@@ -73,6 +81,8 @@ export interface CatalogReplayMarketMeta {
 	readonly eventSlug: string;
 	readonly marketSlug: string;
 	readonly question: string | null;
+	readonly groupItemTitle?: string | null;
+	readonly resolutionSource?: string | null;
 	readonly sport?: string | null;
 	readonly marketType?: string | null;
 	readonly volumeUsd?: number | null;
@@ -127,6 +137,7 @@ export interface CatalogReplayMeta {
 	readonly endMs: number | null;
 	readonly eventBytes?: Readonly<Record<string, number>>;
 	readonly gammaRefresh?: CatalogGammaRefreshStats;
+	readonly externalSignals?: ExternalSignalMap;
 	readonly markets: readonly CatalogReplayMarketMeta[];
 }
 
@@ -2118,6 +2129,20 @@ export async function runCatalogReplay(
 	};
 
 	const isRewardsMaker = options.algorithmId === "poly.rewards-maker";
+	const metarTimeline = isRewardsMaker
+		? createMetarWeatherTimeline(meta.externalSignals)
+		: null;
+	const weatherSpecs = new Map<string, WeatherMarketSpec>();
+	if (isRewardsMaker && metarTimeline?.hasEvents) {
+		for (const m of markets) {
+			const spec = parseWeatherMarketSpec({
+				resolutionSource: m.resolutionSource,
+				groupItemTitle: m.groupItemTitle,
+				question: m.question,
+			});
+			if (spec) weatherSpecs.set(m.conditionId, spec);
+		}
+	}
 	let lastSampledMinuteBucket = -1;
 	let exhausted = false;
 	for (let stepMs = startMs; ; stepMs += options.cycleMs) {
@@ -2385,6 +2410,11 @@ export async function runCatalogReplay(
 							shares: o.shares,
 							placedAtMs: o.placedAtMs,
 						}));
+						const weatherSpec = weatherSpecs.get(m.conditionId);
+						const weatherState =
+							weatherSpec && metarTimeline
+								? metarTimeline.at(weatherSpec, nowMs)
+								: null;
 						const rmPlan = planRewardsMakerQuotes({
 							input: {
 								conditionId: m.conditionId,
@@ -2395,7 +2425,13 @@ export async function runCatalogReplay(
 								minOrderUsdc: m.minOrderUsdc,
 								rewardsMaxSpreadCents: pit.maxSpreadCents,
 								rewardsMinSizeShares: pit.minSizeShares,
-								weatherFloor: null,
+								weatherFloor: weatherState
+									? {
+											unit: weatherState.unit,
+											bracketMaxInclusive: weatherState.bracketMaxInclusive,
+											observedHigh: weatherState.observedHigh,
+										}
+									: null,
 								yesBook:
 									yesBookSnap &&
 									yesBookSnap.bid !== null &&
@@ -2424,7 +2460,7 @@ export async function runCatalogReplay(
 								bookObservedAtMs: yesBookSnap && noBookSnap ? nowMs : null,
 								metadataObservedAtMs: pit.hasParams ? nowMs : null,
 								accountObservedAtMs: nowMs,
-								weatherObservedAtMs: null,
+								weatherObservedAtMs: weatherState?.observedAtMs ?? null,
 							},
 							config: arm.config as RewardsMakerConfig,
 						});

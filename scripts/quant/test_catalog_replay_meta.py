@@ -658,3 +658,46 @@ def test_rewards_params_global_multi_root_no_lookahead_and_gamma_fallback(tmp_pa
     assert m2["rewardsDailyRateUsd"] == 0.0  # explicit [] -> 0.0
     assert m2["takerFeeRate"] == 0.02
     assert m2["rewardsParamChanges"] == []
+
+
+def test_external_signals_global_multi_root_dedupe_and_clock_skew(tmp_path: Path) -> None:
+    """task.1791071353: validates strict int/bool checks, no-lookahead max(ts_ns, receipt_time_ms),
+    cross-root dedupe keeping earliest (atMs, root_idx, seq), and monotonic re-sort by atMs."""
+    root_a = tmp_path / "preview" / "boot-a"
+    root_b = tmp_path / "preview" / "boot-b"
+    info_1 = {
+        "market_slug": "nyc-40f",
+        "question": "NYC 40F",
+        "end_date_iso": "2026-12-27T12:00:00Z",
+        "minimum_order_size": 5,
+        "minimum_tick_size": 0.01,
+        "neg_risk": False,
+        "accepting_orders": True,
+        "tokens": [{"token_id": TOK_1A, "outcome": "Yes"}, {"token_id": TOK_1B, "outcome": "No"}],
+    }
+    _write_binary_option(root_a, COND_1, TOK_1A, "Yes", [(BASE_MS * NS, "0.01", "0", info_1)])
+    _write_binary_option(root_a, COND_1, TOK_1B, "No", [(BASE_MS * NS, "0.01", "0", info_1)])
+    _write_markers(
+        root_a,
+        [
+            {"seq": 1, "ts_ns": BASE_MS * NS, "kind": "subscribe", "instrument_id": None, "condition_id": COND_1, "token_id": TOK_1A, "detail": None},
+            {"seq": 2, "ts_ns": BASE_MS * NS, "kind": "subscribe", "instrument_id": None, "condition_id": COND_1, "token_id": TOK_1B, "detail": None},
+            # ts_ns earlier than receipt_time_ms -> atMs takes receipt_time_ms (+50s), so it sorts AFTER k2 (+20s).
+            {"seq": 3, "ts_ns": (BASE_MS + 10_000) * NS, "kind": "external_signal", "instrument_id": None, "condition_id": COND_1, "token_id": None, "detail": json.dumps({"v": 1, "provider": "awc_metar", "signal_type": "metar_obs", "entity_key": "KLGA", "obs_time_ms": BASE_MS, "receipt_time_ms": BASE_MS + 50_000, "dedupe_key": "k1", "payload": {"temp_c": 4.4}})},
+            # bool version must be ignored.
+            {"seq": 4, "ts_ns": (BASE_MS + 15_000) * NS, "kind": "external_signal", "instrument_id": None, "condition_id": COND_1, "token_id": None, "detail": json.dumps({"v": True, "provider": "awc_metar", "signal_type": "metar_obs", "entity_key": "KLGA", "obs_time_ms": BASE_MS, "receipt_time_ms": BASE_MS + 15_000, "dedupe_key": "k_bool", "payload": {"temp_c": 99.0}})},
+            # k2 has higher ts_ns (+20s) but smaller final atMs than k1 (+50s).
+            {"seq": 5, "ts_ns": (BASE_MS + 20_000) * NS - 500_000, "kind": "external_signal", "instrument_id": None, "condition_id": COND_1, "token_id": None, "detail": json.dumps({"v": 1, "provider": "awc_metar", "signal_type": "metar_obs", "entity_key": "KLGA", "obs_time_ms": BASE_MS + 5_000, "receipt_time_ms": BASE_MS + 18_000, "dedupe_key": "k2", "payload": {"temp_c": 5.0}})},
+        ],
+    )
+    _write_markers(
+        root_b,
+        [
+            # Duplicate of k1 arriving later in root_b -> ignored; earlier k1 kept.
+            {"seq": 1, "ts_ns": (BASE_MS + 90_000) * NS, "kind": "external_signal", "instrument_id": None, "condition_id": COND_1, "token_id": None, "detail": json.dumps({"v": 1, "provider": "awc_metar", "signal_type": "metar_obs", "entity_key": "KLGA", "obs_time_ms": BASE_MS, "receipt_time_ms": BASE_MS + 90_000, "dedupe_key": "k1", "payload": {"temp_c": 88.0}})},
+        ],
+    )
+    meta = meta_mod.extract_meta(f"{root_a},{root_b}")
+    ext = meta["externalSignals"]["awc_metar:metar_obs"]["KLGA"]
+    assert [e["atMs"] for e in ext] == [BASE_MS + 20_000, BASE_MS + 50_000]
+    assert [e["payload"]["temp_c"] for e in ext] == [5.0, 4.4]

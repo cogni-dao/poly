@@ -63,6 +63,7 @@ from paper_engine import (
     Venue,
     VenueError,
 )
+import external_signals as external_signals_mod
 import slate as slate_mod
 from recorder import EVENT_RECORDER_DISABLED, Recorder, process_memory
 
@@ -568,6 +569,7 @@ def create_app(
         catalog_max_accounts = _catalog_max_accounts_from_environ(os.environ) if is_catalog else None
         replay_lock: Optional[asyncio.Lock] = asyncio.Lock() if is_catalog else None
         the_slate = None
+        the_ext_signals: Optional[external_signals_mod.ExternalSignalManager] = None
         if is_catalog:
             if feed is None:
                 from catalog_feed import CatalogFeed, discover_roots, load_conditions_from_environ
@@ -660,12 +662,21 @@ def create_app(
                 the_slate = slate_mod.Slate(venue, slate_cfg, fetch=slate_fetch)
                 venue.slate = the_slate
                 the_slate.start()
+                if external_signals_mod.external_signals_enabled(os.environ):
+                    the_ext_signals = external_signals_mod.ExternalSignalManager(
+                        sources=[external_signals_mod.AwcMetarSignalSource()],
+                        slate=the_slate,
+                        recorder=the_recorder,
+                        feed=the_feed,
+                    )
+                    the_ext_signals.start()
             elif slate_cfg is not None or slate_reason == "slate_off":
                 log.info(
                     "market slate disabled",
                     extra={"event": slate_mod.EVENT_SLATE_DISABLED, "reason": slate_reason or "recorder_off"},
                 )
         app.state.venue = venue
+        app.state.external_signals = the_ext_signals
         app.state.feed_mode = feed_mode
         app.state.replay_lock = replay_lock
         log.info(
@@ -684,6 +695,8 @@ def create_app(
             current = app.state.venue
             if current is not None:
                 current.stop()
+            if the_ext_signals is not None:
+                await the_ext_signals.stop()
             if the_slate is not None:
                 await the_slate.stop()
             try:
@@ -692,6 +705,7 @@ def create_app(
             finally:
                 await the_recorder.stop()  # one last flush, even if the feed stop raised
                 app.state.venue = None
+                app.state.external_signals = None
                 app.state.feed_mode = None
                 app.state.replay_lock = None
 
@@ -705,6 +719,7 @@ def create_app(
         redoc_url=None if catalog_docs_disabled else "/redoc",
     )
     app.state.venue = None
+    app.state.external_signals = None
     app.state.feed_mode = None
     app.state.replay_lock = None
 
@@ -764,6 +779,9 @@ def create_app(
         body = venue.recorder.status()
         if venue.slate is not None:
             body["slate"] = venue.slate.status()
+        ext = app.state.external_signals
+        if ext is not None:
+            body["external_signals"] = ext.status()
         return body
 
     @app.get("/version")

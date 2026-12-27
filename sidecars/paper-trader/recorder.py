@@ -95,6 +95,7 @@ MARKER_KINDS = (
     "boot_end",
     "record_release",
     "rewards_params",
+    "external_signal",
 )
 
 

@@ -1,0 +1,539 @@
+"""Plug-and-play external live-signal recorder for `sidecars/paper-trader`.
+
+Polls registered `ExternalSignalSource` providers (weather METAR today; sports
+play-by-play, macro, crypto tomorrow) and appends deduplicated observations as
+`kind="external_signal"` rows in the existing `feed_markers` Parquet table
+(zero new Parquet tables, dynamic UTF-8 size charging via `_row_nbytes`).
+
+All calls to `recorder.marker(...)` happen on the event-loop thread, matching
+`Recorder`'s single-thread invariant. Pure Python: imports without
+NautilusTrader so unit tests run directly.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import hashlib
+import json
+import logging
+import math
+import re
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping, Optional, Protocol
+from urllib.parse import parse_qs, urlparse
+
+from recorder import release_glibc_memory
+from slate import BACKOFF_PENDING, _read_bounded_bytes
+
+log = logging.getLogger("poly-paper-sidecar")
+
+EVENT_EXTERNAL_SIGNAL_POLLED = "adapter.paper_sidecar.external_signal_polled"
+EVENT_EXTERNAL_SIGNAL_FAILED = "adapter.paper_sidecar.external_signal_failed"
+
+EXTERNAL_SIGNAL_SCHEMA_VERSION = 1
+DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+DEFAULT_REQUEST_TIMEOUT_S = 15.0
+DEFAULT_MAX_BACKOFF_S = 600.0
+DEFAULT_DEDUPE_CAPACITY = 4_096
+
+AWC_BASE_URL = "https://aviationweather.gov/api/data/metar"
+AWC_HOSTS = ("aviationweather.gov", "www.aviationweather.gov")
+AWC_POLL_SECONDS = 60.0
+AWC_MAX_ICAOS = 50
+AWC_COLD_CHUNK_SIZE = 8
+AWC_STEADY_CHUNK_SIZE = 25
+AWC_COLD_HOURS = 30
+AWC_STEADY_HOURS = 2
+AWC_MAX_RAW_OB_CHARS = 512
+
+_ICAO_RE = re.compile(r"^[A-Z]{4}$")
+_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def external_signals_enabled(environ: Mapping[str, str]) -> bool:
+    """Enabled by default when preview slate & recorder are active;
+    `PAPER_RECORD_EXTERNAL_SIGNALS=0|false|no|off` disables."""
+    raw = (environ.get("PAPER_RECORD_EXTERNAL_SIGNALS") or "").strip().lower()
+    return raw not in _DISABLED_VALUES
+
+
+@dataclass(frozen=True)
+class ExternalSignalRecord:
+    provider: str
+    signal_type: str
+    entity_key: str
+    obs_time_ms: Optional[int]
+    receipt_time_ms: int
+    dedupe_key: str
+    payload: dict[str, Any]
+    condition_id: str = ""
+
+    def to_marker_fields(self) -> dict[str, Any]:
+        return {
+            "v": EXTERNAL_SIGNAL_SCHEMA_VERSION,
+            "provider": self.provider,
+            "signal_type": self.signal_type,
+            "entity_key": self.entity_key,
+            "obs_time_ms": self.obs_time_ms,
+            "receipt_time_ms": self.receipt_time_ms,
+            "dedupe_key": self.dedupe_key,
+            "payload": self.payload,
+        }
+
+    def to_marker_detail(self) -> str:
+        return json.dumps(self.to_marker_fields(), separators=(",", ":"), sort_keys=True)
+
+
+class ExternalSignalSource(Protocol):
+    name: str
+    signal_type: str
+    poll_seconds: float
+
+    def active_keys(self, slate: Any) -> list[str]: ...
+
+    async def fetch(
+        self,
+        keys: list[str],
+        client: Any,
+        *,
+        cold_keys: set[str],
+        max_bytes: int,
+    ) -> tuple[list[ExternalSignalRecord], set[str]]: ...
+
+
+def extract_awc_icao_from_resolution_source(resolution_source: Any) -> Optional[str]:
+    """Validate `https://(www.)aviationweather.gov/api/data/metar?ids=<ICAO>`."""
+    if not isinstance(resolution_source, str):
+        return None
+    raw = resolution_source.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in AWC_HOSTS or parsed.path != "/api/data/metar":
+        return None
+    ids = parse_qs(parsed.query).get("ids")
+    if not ids:
+        return None
+    icao = ids[0].strip().upper()
+    return icao if _ICAO_RE.match(icao) else None
+
+
+def _chunked(items: list[str], size: int) -> list[list[str]]:
+    step = max(1, size)
+    return [items[i : i + step] for i in range(0, len(items), step)]
+
+
+def _normalize_metar_type(raw_type: Any, raw_ob: str) -> str:
+    if isinstance(raw_type, str) and raw_type.strip().upper() == "SPECI":
+        return "SPECI"
+    if raw_ob.lstrip().upper().startswith("SPECI"):
+        return "SPECI"
+    return "METAR"
+
+
+def _finite_float_or_none(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _parse_awc_records(
+    raw_bytes: bytes,
+    *,
+    allowed_icaos: set[str],
+    condition_by_icao: Mapping[str, str],
+    receipt_time_ms: int,
+    poll_hours: int,
+) -> list[ExternalSignalRecord]:
+    body = json.loads(raw_bytes)
+    if not isinstance(body, list):
+        raise ValueError("awc_metar_payload_not_list")
+    out: list[ExternalSignalRecord] = []
+    for item in body:
+        if not isinstance(item, dict):
+            continue
+        raw_icao = item.get("icaoId")
+        if not isinstance(raw_icao, str):
+            continue
+        icao = raw_icao.strip().upper()
+        if icao not in allowed_icaos:
+            continue
+        raw_obs_time = item.get("obsTime")
+        if isinstance(raw_obs_time, bool) or not isinstance(raw_obs_time, (int, float)):
+            continue
+        if not math.isfinite(raw_obs_time) or raw_obs_time <= 0:
+            continue
+        obs_time_ms = int(raw_obs_time) * 1_000
+        raw_ob_full = item.get("rawOb") if isinstance(item.get("rawOb"), str) else ""
+        # Truncate before hashing so identical emitted payloads share one dedupe key.
+        raw_ob = raw_ob_full[:AWC_MAX_RAW_OB_CHARS]
+        metar_type = _normalize_metar_type(item.get("metarType"), raw_ob)
+        temp_c = _finite_float_or_none(item.get("temp"))
+        digest = hashlib.sha256(raw_ob.encode("utf-8")).hexdigest()[:8]
+        dedupe_key = f"{icao}:{obs_time_ms}:{metar_type}:{digest}"
+        payload: dict[str, Any] = {
+            "icao_id": icao,
+            "metar_type": metar_type,
+            "temp_c": temp_c,
+            "raw_ob": raw_ob,
+            "poll_hours": poll_hours,
+        }
+        out.append(
+            ExternalSignalRecord(
+                provider="awc_metar",
+                signal_type="metar_obs",
+                entity_key=icao,
+                obs_time_ms=obs_time_ms,
+                receipt_time_ms=receipt_time_ms,
+                dedupe_key=dedupe_key,
+                payload=payload,
+                condition_id=condition_by_icao.get(icao, ""),
+            )
+        )
+    return out
+
+
+class AwcMetarSignalSource:
+    """Provider #1: live `aviationweather.gov` METAR/SPECI observations for held
+    weather rewards markets (captures exact publication `receipt_time_ms`)."""
+
+    name = "awc_metar"
+    signal_type = "metar_obs"
+
+    def __init__(
+        self,
+        *,
+        base_url: str = AWC_BASE_URL,
+        poll_seconds: float = AWC_POLL_SECONDS,
+        max_icaos: int = AWC_MAX_ICAOS,
+        cold_chunk_size: int = AWC_COLD_CHUNK_SIZE,
+        steady_chunk_size: int = AWC_STEADY_CHUNK_SIZE,
+        wall_ms: Optional[Callable[[], int]] = None,
+    ) -> None:
+        self.base_url = base_url
+        self.poll_seconds = poll_seconds
+        self.max_icaos = max_icaos
+        self.cold_chunk_size = cold_chunk_size
+        self.steady_chunk_size = steady_chunk_size
+        self._wall_ms = wall_ms or (lambda: int(time.time() * 1_000))
+        self._condition_by_icao: dict[str, str] = {}
+
+    def active_keys(self, slate: Any) -> list[str]:
+        if slate is None or not hasattr(slate, "held_rewards_metadata"):
+            self._condition_by_icao = {}
+            return []
+        cond_by_icao: dict[str, str] = {}
+        for item in slate.held_rewards_metadata():
+            if not isinstance(item, Mapping):
+                continue
+            meta = item.get("meta")
+            if not isinstance(meta, Mapping):
+                continue
+            icao = extract_awc_icao_from_resolution_source(meta.get("resolution_source"))
+            if not icao:
+                continue
+            cid = item.get("condition_id")
+            if icao not in cond_by_icao:
+                cond_by_icao[icao] = cid if isinstance(cid, str) else ""
+        keys = sorted(cond_by_icao.keys())[: self.max_icaos]
+        self._condition_by_icao = {k: cond_by_icao[k] for k in keys}
+        return keys
+
+    async def fetch(
+        self,
+        keys: list[str],
+        client: Any,
+        *,
+        cold_keys: set[str],
+        max_bytes: int,
+    ) -> tuple[list[ExternalSignalRecord], set[str]]:
+        if not keys:
+            return [], set()
+        cold = [k for k in keys if k in cold_keys]
+        steady = [k for k in keys if k not in cold_keys]
+        batches: list[tuple[list[str], int]] = [
+            (chunk, AWC_COLD_HOURS) for chunk in _chunked(cold, self.cold_chunk_size)
+        ] + [
+            (chunk, AWC_STEADY_HOURS) for chunk in _chunked(steady, self.steady_chunk_size)
+        ]
+        records: list[ExternalSignalRecord] = []
+        succeeded: set[str] = set()
+        chunk_errors = 0
+        for chunk, hours in batches:
+            url = f"{self.base_url}?ids={','.join(chunk)}&format=json&hours={hours}"
+            try:
+                raw = await _read_bounded_bytes(client, url, max_bytes, label="external_signal")
+                receipt_ms = self._wall_ms()
+                parsed = await asyncio.to_thread(
+                    _parse_awc_records,
+                    raw,
+                    allowed_icaos=set(chunk),
+                    condition_by_icao=self._condition_by_icao,
+                    receipt_time_ms=receipt_ms,
+                    poll_hours=hours,
+                )
+                del raw
+                records.extend(parsed)
+                succeeded.update(chunk)
+            except Exception as exc:  # noqa: BLE001 - isolate failed chunk so healthy chunks warm
+                chunk_errors += 1
+                log.warning(
+                    "external signal chunk failed",
+                    extra={
+                        "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                        "provider": self.name,
+                        "signal_type": self.signal_type,
+                        "poll_hours": hours,
+                        "chunk_size": len(chunk),
+                        "error_type": type(exc).__name__,
+                        "error": str(exc)[:160],
+                    },
+                )
+            finally:
+                gc.collect()
+                release_glibc_memory()
+        if chunk_errors and not succeeded:
+            raise RuntimeError(f"awc_metar_all_chunks_failed:{chunk_errors}")
+        return records, succeeded
+
+
+@dataclass
+class _SourceState:
+    warm_keys: set[str]
+    dedupe: OrderedDict[str, None]
+    backoff_s: float = 0.0
+    next_poll_mono: float = 0.0
+    polls: int = 0
+    errors: int = 0
+    emitted: int = 0
+    deduped: int = 0
+    skipped_pressure: int = 0
+    active_count: int = 0
+    warm_count: int = 0
+    last_poll_ms: Optional[int] = None
+    last_error: Optional[str] = None
+
+
+class ExternalSignalManager:
+    """Runs pluggable `ExternalSignalSource` polling loops with serialized HTTP
+    fetches, bounded reads, per-chunk warming, immediate warm-key pruning, LRU
+    dedupe, and event-loop-thread marker writes."""
+
+    def __init__(
+        self,
+        *,
+        sources: list[ExternalSignalSource],
+        slate: Any,
+        recorder: Any,
+        feed: Any = None,
+        max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+        max_backoff_s: float = DEFAULT_MAX_BACKOFF_S,
+        dedupe_capacity: int = DEFAULT_DEDUPE_CAPACITY,
+        client_factory: Optional[Callable[[], Any]] = None,
+        wall_ms: Optional[Callable[[], int]] = None,
+        mono: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self._sources = list(sources)
+        self._slate = slate
+        self._recorder = recorder
+        self._feed = feed
+        self._max_bytes = max_bytes
+        self._timeout_s = timeout_s
+        self._max_backoff_s = max_backoff_s
+        self._dedupe_capacity = dedupe_capacity
+        self._client_factory = client_factory
+        self._wall_ms = wall_ms or (lambda: int(time.time() * 1_000))
+        self._mono = mono or time.monotonic
+        self._fetch_lock = asyncio.Lock()
+        self._states: dict[str, _SourceState] = {
+            f"{s.name}:{s.signal_type}": _SourceState(warm_keys=set(), dedupe=OrderedDict())
+            for s in self._sources
+        }
+        self._tasks: list[asyncio.Task[None]] = []
+        self._stopped = False
+
+    def _source_key(self, source: ExternalSignalSource) -> str:
+        return f"{source.name}:{source.signal_type}"
+
+    def _feed_under_pressure(self) -> bool:
+        if self._feed is None or not hasattr(self._feed, "pending"):
+            return False
+        try:
+            pending = self._feed.pending()
+            return (
+                not isinstance(pending, bool)
+                and isinstance(pending, (int, float))
+                and pending > BACKOFF_PENDING
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _mark_seen(self, state: _SourceState, key: str) -> bool:
+        """Returns True if new (not previously seen)."""
+        if key in state.dedupe:
+            state.dedupe.move_to_end(key)
+            return False
+        state.dedupe[key] = None
+        while len(state.dedupe) > self._dedupe_capacity:
+            state.dedupe.popitem(last=False)
+        return True
+
+    def _open_client(self) -> Any:
+        if self._client_factory is not None:
+            return self._client_factory()
+        import httpx
+
+        return httpx.AsyncClient(
+            timeout=self._timeout_s,
+            headers={"Accept": "application/json", "User-Agent": "CogniPoly-SidecarRecorder/1.0"},
+        )
+
+    async def poll_once(self, source: ExternalSignalSource) -> dict[str, Any]:
+        """Single poll cycle for one source (loop thread)."""
+        skey = self._source_key(source)
+        state = self._states[skey]
+        active = source.active_keys(self._slate)
+        active_set = set(active)
+        # Always prune departed keys even when active is empty so returning keys re-run cold lookback.
+        state.warm_keys.intersection_update(active_set)
+        state.active_count = len(active)
+        state.warm_count = len(state.warm_keys)
+        if not active:
+            state.next_poll_mono = self._mono() + float(source.poll_seconds)
+            return {"active_keys": 0, "emitted": 0, "deduped": 0, "cold_keys": 0}
+        if self._feed_under_pressure():
+            state.skipped_pressure += 1
+            state.next_poll_mono = self._mono() + min(15.0, float(source.poll_seconds))
+            return {"active_keys": len(active), "emitted": 0, "deduped": 0, "skipped_pressure": True}
+
+        cold_keys = active_set - state.warm_keys
+        state.polls += 1
+        try:
+            async with self._fetch_lock:
+                async with self._open_client() as client:
+                    records, succeeded_keys = await source.fetch(
+                        active, client, cold_keys=cold_keys, max_bytes=self._max_bytes
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            state.errors += 1
+            state.last_error = f"{type(exc).__name__}:{str(exc)[:120]}"
+            base = max(5.0, float(source.poll_seconds))
+            state.backoff_s = min(self._max_backoff_s, base if state.backoff_s <= 0 else state.backoff_s * 2.0)
+            state.next_poll_mono = self._mono() + state.backoff_s
+            log.warning(
+                "external signal poll failed",
+                extra={
+                    "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                    "provider": source.name,
+                    "signal_type": source.signal_type,
+                    "active_keys": len(active),
+                    "cold_keys": len(cold_keys),
+                    "backoff_s": state.backoff_s,
+                    "error": state.last_error,
+                },
+            )
+            return {"active_keys": len(active), "emitted": 0, "deduped": 0, "error": state.last_error}
+
+        # Only warm keys that are still active and belonged to succeeded chunks.
+        still_active = set(source.active_keys(self._slate))
+        state.warm_keys.intersection_update(still_active)
+        state.warm_keys.update(succeeded_keys & still_active)
+        state.active_count = len(still_active)
+        state.warm_count = len(state.warm_keys)
+
+        emitted = 0
+        deduped = 0
+        for rec in records:
+            if not self._mark_seen(state, rec.dedupe_key):
+                deduped += 1
+                continue
+            self._recorder.marker(
+                "external_signal",
+                condition_id=rec.condition_id,
+                **rec.to_marker_fields(),
+            )
+            emitted += 1
+
+        state.emitted += emitted
+        state.deduped += deduped
+        state.backoff_s = 0.0
+        state.last_error = None
+        state.last_poll_ms = self._wall_ms()
+        state.next_poll_mono = self._mono() + float(source.poll_seconds)
+        log.info(
+            "external signal polled",
+            extra={
+                "event": EVENT_EXTERNAL_SIGNAL_POLLED,
+                "provider": source.name,
+                "signal_type": source.signal_type,
+                "active_keys": len(active),
+                "cold_keys": len(cold_keys),
+                "warmed_keys": len(succeeded_keys & still_active),
+                "emitted": emitted,
+                "deduped": deduped,
+            },
+        )
+        return {
+            "active_keys": len(active),
+            "cold_keys": len(cold_keys),
+            "warmed_keys": len(succeeded_keys & still_active),
+            "emitted": emitted,
+            "deduped": deduped,
+        }
+
+    async def _run_source(self, source: ExternalSignalSource) -> None:
+        skey = self._source_key(source)
+        # Short initial delay lets the slate populate before the first poll.
+        await asyncio.sleep(5.0)
+        while not self._stopped:
+            await self.poll_once(source)
+            state = self._states[skey]
+            wait_s = max(1.0, state.next_poll_mono - self._mono()) if state.next_poll_mono > 0 else float(source.poll_seconds)
+            await asyncio.sleep(wait_s)
+
+    def start(self) -> None:
+        if self._tasks or not self._sources:
+            return
+        self._stopped = False
+        for source in self._sources:
+            self._tasks.append(asyncio.create_task(self._run_source(source)))
+
+    async def stop(self) -> None:
+        self._stopped = True
+        tasks = list(self._tasks)
+        self._tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "sources": {
+                skey: {
+                    "active_keys": st.active_count,
+                    "warm_keys": st.warm_count,
+                    "polls": st.polls,
+                    "errors": st.errors,
+                    "emitted": st.emitted,
+                    "deduped": st.deduped,
+                    "skipped_pressure": st.skipped_pressure,
+                    "backoff_s": st.backoff_s,
+                    "last_poll_ms": st.last_poll_ms,
+                    "last_error": st.last_error,
+                }
+                for skey, st in self._states.items()
+            },
+        }

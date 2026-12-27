@@ -695,8 +695,9 @@ def extract_meta(
     seen_tokens_by_cond: dict[str, set[str]] = defaultdict(set)
     bytes_by_cond: dict[str, int] = defaultdict(int)
     rewards_markers_by_cond: dict[str, list[tuple[int, int, dict[str, Any]]]] = defaultdict(list)
+    ext_signal_dedupe: dict[tuple[str, str, str], tuple[int, int, int, int | None, str, dict[str, Any]]] = {}
 
-    for fs, root_path in roots:
+    for root_idx, (fs, root_path) in enumerate(roots):
         marker_starts: list[int] = []
         marker_ends: list[int] = []
         seen_ns: list[int] = []
@@ -719,6 +720,65 @@ def extract_meta(
                     marker_starts.append(ts)
                 elif kind == "boot_end":
                     marker_ends.append(ts)
+            if row.get("kind") == "external_signal":
+                detail_obj = _parse_json_obj(row.get("detail"))
+                if detail_obj and type(detail_obj.get("v")) is int and detail_obj["v"] == 1:
+                    provider = detail_obj.get("provider")
+                    signal_type = detail_obj.get("signal_type")
+                    entity_key = detail_obj.get("entity_key")
+                    dedupe_key = detail_obj.get("dedupe_key")
+                    payload = detail_obj.get("payload")
+                    if (
+                        isinstance(provider, str)
+                        and provider
+                        and isinstance(signal_type, str)
+                        and signal_type
+                        and isinstance(entity_key, str)
+                        and entity_key
+                        and isinstance(dedupe_key, str)
+                        and dedupe_key
+                        and isinstance(payload, dict)
+                    ):
+                        ts_ceil_ms = (
+                            (ts + 999_999) // 1_000_000
+                            if type(ts) is int and ts > 0
+                            else None
+                        )
+                        rec_ms_raw = detail_obj.get("receipt_time_ms")
+                        rec_ms = (
+                            rec_ms_raw
+                            if type(rec_ms_raw) is int and rec_ms_raw > 0
+                            else None
+                        )
+                        if ts_ceil_ms is not None and rec_ms is not None:
+                            at_ms = max(ts_ceil_ms, rec_ms)
+                        elif ts_ceil_ms is not None:
+                            at_ms = ts_ceil_ms
+                        elif rec_ms is not None:
+                            at_ms = rec_ms
+                        else:
+                            at_ms = None
+                        if at_ms is not None:
+                            obs_ms_raw = detail_obj.get("obs_time_ms")
+                            obs_ms = (
+                                obs_ms_raw
+                                if type(obs_ms_raw) is int and obs_ms_raw > 0
+                                else None
+                            )
+                            seq_raw = row.get("seq")
+                            seq_val = seq_raw if type(seq_raw) is int else 0
+                            dkey = (provider, signal_type, dedupe_key)
+                            cand_rank = (at_ms, root_idx, seq_val)
+                            prev = ext_signal_dedupe.get(dkey)
+                            if prev is None or cand_rank < (prev[0], prev[1], prev[2]):
+                                ext_signal_dedupe[dkey] = (
+                                    at_ms,
+                                    root_idx,
+                                    seq_val,
+                                    obs_ms,
+                                    entity_key,
+                                    payload,
+                                )
             if row.get("kind") == "rewards_params" and row.get("condition_id"):
                 cond_key = str(row["condition_id"]).lower()
                 detail_obj = _parse_json_obj(row.get("detail"))
@@ -1036,6 +1096,30 @@ def extract_meta(
     }
     if gamma_refresh_stats is not None:
         out["gammaRefresh"] = gamma_refresh_stats
+    if ext_signal_dedupe:
+        grouped: dict[str, dict[str, list[tuple[int, int, int, int | None, dict[str, Any]]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        for (provider, signal_type, _dedupe_key), (
+            at_ms,
+            r_idx,
+            seq_val,
+            obs_ms,
+            entity_key,
+            payload,
+        ) in ext_signal_dedupe.items():
+            grouped[f"{provider}:{signal_type}"][entity_key].append((at_ms, r_idx, seq_val, obs_ms, payload))
+        ext_out: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for stream_key in sorted(grouped.keys()):
+            entity_map: dict[str, list[dict[str, Any]]] = {}
+            for entity_key in sorted(grouped[stream_key].keys()):
+                rows_sorted = sorted(grouped[stream_key][entity_key], key=lambda item: (item[0], item[1], item[2]))
+                entity_map[entity_key] = [
+                    {"atMs": item[0], "obsTimeMs": item[3], "payload": item[4]}
+                    for item in rows_sorted
+                ]
+            ext_out[stream_key] = entity_map
+        out["externalSignals"] = ext_out
     return out
 
 

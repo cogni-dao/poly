@@ -609,9 +609,9 @@ RewardsFetch = Callable[[float], Awaitable[tuple[list[Any], list[Any], dict[str,
 RewardsParamsFetch = Callable[[list[str]], Awaitable[dict[str, dict[str, Any]]]]
 
 
-async def _read_bounded_bytes(client: Any, url: str, max_bytes: int) -> bytes:
+async def _read_bounded_bytes(client: Any, url: str, max_bytes: int, *, label: str = "gamma") -> bytes:
     """Stream HTTP GET and abort BEFORE exceeding `max_bytes` so compressed or
-    oversized Gamma responses cannot spike RSS before `json.loads`."""
+    oversized responses cannot spike RSS before `json.loads`."""
     async with client.stream("GET", url) as response:
         response.raise_for_status()
         chunks: list[bytes] = []
@@ -619,7 +619,7 @@ async def _read_bounded_bytes(client: Any, url: str, max_bytes: int) -> bytes:
         async for chunk in response.aiter_bytes():
             total += len(chunk)
             if total > max_bytes:
-                raise ValueError(f"gamma_response_exceeds_{max_bytes}")
+                raise ValueError(f"{label}_response_exceeds_{max_bytes}")
             chunks.append(chunk)
         return b"".join(chunks)
 
@@ -1236,6 +1236,20 @@ class Slate:
             if ready or now - since >= self.config.instruments_wait_seconds:
                 self._pending.pop(cid, None)
                 self.venue.recorder.record_instruments(market, feed)
+
+    def held_rewards_metadata(self) -> list[dict[str, Any]]:
+        """Read-only snapshot of metadata for currently held rewards/weather markets
+        consumed by pluggable `ExternalSignalSource` providers."""
+        return [
+            {"condition_id": cid, "meta": dict(entry[0])}
+            for cid, entry in self._rewards_last_meta.items()
+            if cid in self.rewards_markets and isinstance(entry[0], Mapping)
+        ]
+
+    def held_sports_metadata(self) -> list[dict[str, Any]]:
+        """Read-only snapshot of currently held sports markets for future sports
+        `ExternalSignalSource` plugins."""
+        return [{"condition_id": cid} for cid in self.sports_markets]
 
     def status(self) -> dict[str, Any]:
         return {
