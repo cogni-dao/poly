@@ -33,6 +33,7 @@ export const PolyRewardsExclusionReasonSchema = z.enum([
 	"near_expiry",
 	"missing_field",
 	"secondary_event_market",
+	"book_imbalanced",
 ]);
 export type PolyRewardsExclusionReason = z.infer<
 	typeof PolyRewardsExclusionReasonSchema
@@ -104,10 +105,24 @@ export const PolyRewardsCandidateSchema = z.object({
 });
 export type PolyRewardsCandidate = z.infer<typeof PolyRewardsCandidateSchema>;
 
-export const PolyRewardsExclusionCountsSchema = z.record(
-	PolyRewardsExclusionReasonSchema,
-	z.number().int().nonnegative(),
-);
+/**
+ * Non-breaking exclusion counts schema (`zod ^4.1.12`): the 10 legacy keys
+ * remain required so rolling-deploy SWR payloads stay valid, while
+ * `book_imbalanced` is optional (emitted only when `maxBookImbalanceRatio` is active).
+ */
+export const PolyRewardsExclusionCountsSchema = z.object({
+	sports_excluded: z.number().int().nonnegative(),
+	low_daily_rate: z.number().int().nonnegative(),
+	min_size_exceeds_cap: z.number().int().nonnegative(),
+	mid_out_of_boost_band: z.number().int().nonnegative(),
+	spread_exceeds_max_spread: z.number().int().nonnegative(),
+	below_payout_floor: z.number().int().nonnegative(),
+	jump_toxic: z.number().int().nonnegative(),
+	near_expiry: z.number().int().nonnegative(),
+	missing_field: z.number().int().nonnegative(),
+	secondary_event_market: z.number().int().nonnegative(),
+	book_imbalanced: z.number().int().nonnegative().optional(),
+});
 
 export const PolyRewardsCandidatesStatusSchema = z.enum([
 	"ok",

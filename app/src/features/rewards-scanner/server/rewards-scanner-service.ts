@@ -121,7 +121,9 @@ export interface RewardsRankResultPort {
 	readonly scoringSlotCapUsd: number;
 	readonly ranked: readonly RewardsRankedMarketPort[];
 	readonly excludedByReason: Readonly<
-		Record<PolyRewardsExclusionReason, number>
+		Record<Exclude<PolyRewardsExclusionReason, "book_imbalanced">, number> & {
+			readonly book_imbalanced?: number | undefined;
+		}
 	>;
 }
 

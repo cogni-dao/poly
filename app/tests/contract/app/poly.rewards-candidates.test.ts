@@ -130,7 +130,7 @@ describe("GET /api/v1/public/poly/rewards-candidates", () => {
 		mockGetCandidates.mockReset();
 	});
 
-	it("returns 200 with contract-valid ranked candidates", async () => {
+	it("returns 200 with contract-valid ranked candidates for both 10-key legacy and 11-key v4 payloads", async () => {
 		mockGetCandidates.mockResolvedValueOnce({ ok: true, snapshot: SAMPLE_OK });
 		const res = await GET(
 			new NextRequest(
@@ -140,11 +140,38 @@ describe("GET /api/v1/public/poly/rewards-candidates", () => {
 		expect(res.status).toBe(200);
 		const body = PolyRewardsCandidatesResponseSchema.parse(await res.json());
 		expect(body.candidates[0]?.conditionId).toBe("0xweather1");
+		expect(
+			Object.hasOwn(body.universeCounts.excludedByReason, "book_imbalanced"),
+		).toBe(false);
 		expect(mockGetCandidates).toHaveBeenCalledWith({
 			version: "rewards-ranker/v1",
 			slotCapUsd: 50,
 			limit: 10,
 		});
+
+		const sampleV4 = {
+			...SAMPLE_OK,
+			selectorVersion: "rewards-ranker/v4",
+			universeCounts: {
+				...SAMPLE_OK.universeCounts,
+				excludedByReason: {
+					...SAMPLE_OK.universeCounts.excludedByReason,
+					book_imbalanced: 2,
+				},
+			},
+		};
+		mockGetCandidates.mockResolvedValueOnce({ ok: true, snapshot: sampleV4 });
+		const resV4 = await GET(
+			new NextRequest(
+				"http://localhost/api/v1/public/poly/rewards-candidates?version=rewards-ranker/v4&slotCapUsd=20&limit=10",
+			),
+		);
+		expect(resV4.status).toBe(200);
+		const bodyV4 = PolyRewardsCandidatesResponseSchema.parse(
+			await resV4.json(),
+		);
+		expect(bodyV4.selectorVersion).toBe("rewards-ranker/v4");
+		expect(bodyV4.universeCounts.excludedByReason.book_imbalanced).toBe(2);
 	});
 
 	it("returns 400 with no-store on unknown version or invalid query", async () => {
