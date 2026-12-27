@@ -809,6 +809,8 @@ def test_live_orders_jsonl_roundtrips_null_geometry_unknown_fee_and_book_unavail
     hour_cells = [c for hs in report["fills_per_account_hour"].values() for c in hs.values()]
     assert sum(c["live_fills"] for c in hour_cells) == 0  # ts_ms=None never fabricates placed_ms
     assert sum(c["replay_fills"] for c in hour_cells) == 2
+    assert report["live_fills_missing_ts"] == 1
+    assert "Live fills missing timestamp" in rt.markdown(report)
     by_id = {json.loads(line)["order_id"]: json.loads(line) for line in out_path.read_text().splitlines()}
     # Unknown fee never coerces to 0 -> cannot falsely agree.
     assert by_id["live-unknown-fee-and-ts"]["agree"] is False

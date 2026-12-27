@@ -309,6 +309,7 @@ def score(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, A
     hours: dict[str, dict[str, dict[str, float]]] = collections.defaultdict(
         lambda: collections.defaultdict(lambda: {"live_fills": 0, "replay_fills": 0})
     )
+    live_fills_missing_ts = 0
     for (boot_id, oid), fills in fills_by_order.items():
         rec = replay.orders.get((boot_id, oid))
         if rec is None:
@@ -317,6 +318,7 @@ def score(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, A
         for f in fills:
             ts_ns = f.get("ts_ns")
             if ts_ns is None:
+                live_fills_missing_ts += 1
                 continue
             h = hours[label][_hour(ts_ns)]
             h["live_fills"] += 1
@@ -356,6 +358,7 @@ def score(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, A
         "ended_by_boot_change": replay.ended_by_boot,
         "disagree_causes": dict(causes),
         "fills_per_account_hour": fills_per_hour,
+        "live_fills_missing_ts": live_fills_missing_ts,
         "faults": fault_rows,
         "disagreements": [r for r in rows if not r["agree"]][:200],
         "replay_only": replay_only[:200],
@@ -991,6 +994,9 @@ def markdown(report: dict[str, Any]) -> str:
     ]
     if report["disagree_causes"]:
         out.append("Disagreements by cause: " + ", ".join(f"{k} {v}" for k, v in sorted(report["disagree_causes"].items())) + ".")
+        out.append("")
+    if report.get("live_fills_missing_ts"):
+        out.append(f"Live fills missing timestamp (excluded from hourly counts): {report['live_fills_missing_ts']}.")
         out.append("")
     if report["fills_per_account_hour"]:
         out += ["Fills per account per recorded hour (live / replay):", "", "| account | hour | live fills | replay fills |", "| --- | --- | --- | --- |"]
