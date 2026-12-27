@@ -43,10 +43,8 @@ import {
 	startQuoteSession,
 } from "@/features/trading";
 import { rewardsMakerTargetId } from "@/shared/util/poly-target-id";
+import { fetchRestBookTop, REST_BOOK_REFRESH_MS } from "./rest-book-top";
 
-const CLOB_BASE_URL = "https://clob.polymarket.com";
-const REST_BOOK_REFRESH_MS = 15_000;
-const REST_BOOK_TIMEOUT_MS = 5_000;
 const METADATA_TTL_MS = 30_000;
 const METADATA_REFRESH_MS = 25_000;
 const PAPER_VENUE_MIN_ORDER_USDC = 1;
@@ -67,69 +65,6 @@ export interface RewardsMakerFeedInit {
 export interface RewardsMakerSources {
 	createFeed(init: RewardsMakerFeedInit): RewardsMakerFactsFeed;
 	close(): Promise<void>;
-}
-
-function parseTopFromRestBook(payload: unknown): RewardsMakerBookTop | null {
-	if (!payload || typeof payload !== "object") return null;
-	const record = payload as {
-		bids?: Array<{ price?: unknown; size?: unknown }>;
-		asks?: Array<{ price?: unknown; size?: unknown }>;
-	};
-	let bestBid = Number.NEGATIVE_INFINITY;
-	for (const level of record.bids ?? []) {
-		const price = Number(level.price);
-		const size = Number(level.size);
-		if (Number.isFinite(price) && Number.isFinite(size) && size > 0) {
-			if (price > bestBid) bestBid = price;
-		}
-	}
-	let bestAsk = Number.POSITIVE_INFINITY;
-	for (const level of record.asks ?? []) {
-		const price = Number(level.price);
-		const size = Number(level.size);
-		if (Number.isFinite(price) && Number.isFinite(size) && size > 0) {
-			if (price < bestAsk) bestAsk = price;
-		}
-	}
-	if (
-		!Number.isFinite(bestBid) ||
-		!Number.isFinite(bestAsk) ||
-		bestBid <= 0 ||
-		bestAsk >= 1 ||
-		bestAsk <= bestBid
-	) {
-		return null;
-	}
-	return { bestBid, bestAsk };
-}
-
-async function fetchRestBookTop(
-	tokenId: string,
-	logger: LoggerPort,
-): Promise<RewardsMakerBookTop | null> {
-	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), REST_BOOK_TIMEOUT_MS);
-	try {
-		const url = `${CLOB_BASE_URL}/book?token_id=${encodeURIComponent(tokenId)}`;
-		const res = await fetch(url, {
-			method: "GET",
-			signal: controller.signal,
-			headers: { accept: "application/json" },
-		});
-		if (!res.ok) {
-			logger.warn(
-				{ token_id: tokenId, http_status: res.status },
-				"rewards-maker REST /book returned non-2xx",
-			);
-			return null;
-		}
-		const json = await res.json();
-		return parseTopFromRestBook(json);
-	} catch {
-		return null;
-	} finally {
-		clearTimeout(timer);
-	}
 }
 
 export function createRewardsMakerSources(args: {
@@ -234,12 +169,12 @@ export function createRewardsMakerSources(args: {
 				const atMs = now();
 				let changed = false;
 				if (nextYes !== null && yesBookGen === startYesGen) {
-					yesBook = nextYes;
+					yesBook = { bestBid: nextYes.bestBid, bestAsk: nextYes.bestAsk };
 					yesBookAtMs = atMs;
 					changed = true;
 				}
 				if (nextNo !== null && noBookGen === startNoGen) {
-					noBook = nextNo;
+					noBook = { bestBid: nextNo.bestBid, bestAsk: nextNo.bestAsk };
 					noBookAtMs = atMs;
 					changed = true;
 				}

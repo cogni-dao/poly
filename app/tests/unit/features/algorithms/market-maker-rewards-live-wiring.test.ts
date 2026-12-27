@@ -1,0 +1,829 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+import { describe, expect, it, vi } from "vitest";
+import { parseTopFromRestBook } from "@/bootstrap/jobs/rest-book-top";
+import type { MarketMakerEntryConfig } from "@/features/algorithms/market-maker/entry-config";
+import {
+	createRewardsFactsFeed,
+	evaluateCandidateObservation,
+	evaluateInitialBatchDispatch,
+	type MarketMakerAssignment,
+	type MarketMakerGameMarket,
+	type MarketMakerMarketFacts,
+	type RewardsWeatherFloorPort,
+	startMarketMakerLane,
+} from "@/features/algorithms/market-maker/runtime";
+import { createAssignmentRiskReader } from "@/features/assignment-guards/reader";
+import type { MakerEntry } from "@/ports/maker-entry.port";
+
+const NOW = 1_800_000_000_000;
+const FUTURE_END = NOW + 6 * 3_600_000;
+const TOKENS = [
+	{ tokenId: "yes-1", outcome: "Yes" },
+	{ tokenId: "no-1", outcome: "No" },
+] as const;
+
+const REWARDS_CONFIG: MarketMakerEntryConfig = {
+	observationSlots: 4,
+	lookaheadMs: 3_600_000,
+	firstEntryWindowMs: 30_000,
+	entryPhase: "always_open_until_expiry",
+	pairSum: 0.98,
+	levels: 1,
+	sizeShares: 10,
+	maxSpreadCents: 4,
+	inventoryCapShares: 20,
+	marketCapUsd: 50,
+	realizedLegCap: false,
+	engineVersion: "v2",
+	minHalfSpreadCents: 1,
+	minFairPrice: 0.1,
+	maxFairPrice: 0.9,
+	maxUnhedgedCostUsd: 25,
+	maxHedgePairSum: 0.98,
+	hedgeCapBasis: "unmatched",
+	rewardsBand: {
+		quoteOffsetFraction: 0.35,
+		maxQuoteOffsetCents: 1.5,
+		staleBookMs: 45_000,
+		requoteTicks: 2,
+		minHoursToExpiry: 2,
+	},
+	weatherFloor: { enabled: true },
+};
+
+const BASE_ASSIGNMENT: MarketMakerAssignment = {
+	assignmentId: "mm:rewards:cond-1",
+	billingAccountId: "acct-1",
+	createdByUserId: "user-1",
+	conditionId: "cond-1",
+	tokens: [...TOKENS],
+	config: REWARDS_CONFIG,
+};
+
+const makeRewardsMarket = (
+	overrides: Partial<MarketMakerGameMarket> = {},
+): MarketMakerGameMarket => ({
+	conditionId: "cond-1",
+	eventId: null,
+	eventSlug: "nyc-high-temp",
+	marketSlug: "nyc-high-temp-70-71",
+	tokens: [...TOKENS],
+	sportsMarketType: null,
+	acceptingOrders: true,
+	closed: false,
+	endDate: new Date(FUTURE_END).toISOString(),
+	state: null,
+	rewardsMeta: { maxSpreadCents: 4, minSizeShares: 5 },
+	resolutionSource: "https://aviationweather.gov/data/metar/?ids=KLGA",
+	groupItemTitle: "70-71°F",
+	question: "Will the highest temperature in NYC be between 70-71°F?",
+	...overrides,
+});
+
+const noopLogger = {
+	info: () => {},
+	warn: () => {},
+	error: () => {},
+	debug: () => {},
+	child: () => noopLogger,
+};
+
+const makeValidFacts = (
+	conditionId = "cond-1",
+	observedAtMs = NOW,
+): MarketMakerMarketFacts => ({
+	conditionId,
+	tokens: TOKENS.map((t) => ({
+		tokenId: t.tokenId,
+		outcome: t.outcome,
+		book: {
+			bestBid: 0.48,
+			bestBidShares: 25,
+			bestAsk: 0.52,
+			bestAskShares: 30,
+			observedAtMs,
+		},
+		metadata: {
+			tickSize: 0.01,
+			acceptingOrders: true,
+			minOrderShares: 5,
+			minOrderUsdc: 1,
+			observedAtMs,
+		},
+	})),
+	game: null,
+	rewards: { maxSpreadCents: 4, minSizeShares: 5 },
+	endDateMs: FUTURE_END,
+	externalSignals: { weatherFloor: null, weatherObservedAtMs: null },
+});
+
+describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
+	describe("parseTopFromRestBook", () => {
+		it("aggregates duplicate top levels and returns share sizes", () => {
+			expect(
+				parseTopFromRestBook({
+					bids: [
+						{ price: "0.45", size: "10" },
+						{ price: "0.47", size: "12.5" },
+						{ price: "0.47", size: "7.5" },
+					],
+					asks: [
+						{ price: "0.52", size: "8" },
+						{ price: "0.51", size: "5" },
+						{ price: "0.51", size: "4" },
+					],
+				}),
+			).toEqual({
+				bestBid: 0.47,
+				bestBidShares: 20,
+				bestAsk: 0.51,
+				bestAskShares: 9,
+			});
+		});
+
+		it("rejects missing, zero-size, or crossed books", () => {
+			expect(
+				parseTopFromRestBook({
+					bids: [{ price: "0.48", size: "0" }],
+					asks: [{ price: "0.52", size: "10" }],
+				}),
+			).toBeNull();
+			expect(
+				parseTopFromRestBook({
+					bids: [{ price: "0.55", size: "10" }],
+					asks: [{ price: "0.52", size: "10" }],
+				}),
+			).toBeNull();
+			expect(
+				parseTopFromRestBook({
+					bids: [{ price: "0.48", size: "10" }],
+					asks: [],
+				}),
+			).toBeNull();
+		});
+	});
+
+	describe("createRewardsFactsFeed", () => {
+		it("composes WS, generation-guarded REST fallback, metadata, and METAR floor", async () => {
+			let pushBook:
+				| ((update: {
+						tokenId: string;
+						book: {
+							bestBid: number;
+							bestBidShares: number;
+							bestAsk: number;
+							bestAskShares: number;
+							observedAtMs: number;
+						} | null;
+						unavailableReason: string | null;
+						tickSize: number | null;
+						observedAtMs: number;
+				  }) => void)
+				| undefined;
+			let resolveRest!: (value: {
+				bestBid: number;
+				bestBidShares: number;
+				bestAsk: number;
+				bestAskShares: number;
+			}) => void;
+			const restPromise = new Promise<{
+				bestBid: number;
+				bestBidShares: number;
+				bestAsk: number;
+				bestAskShares: number;
+			}>((resolve) => {
+				resolveRest = resolve;
+			});
+			const stopWeather = vi.fn();
+			const unsubBooks = vi.fn();
+			const clearIntervalFn = vi.fn();
+			const weatherFloorPort: RewardsWeatherFloorPort = {
+				register: (_spec, _onUpdate) => ({
+					current: () => ({
+						unit: "F",
+						bracketMaxInclusive: 71,
+						observedHigh: 72,
+						observedAtMs: NOW,
+					}),
+					stop: stopWeather,
+				}),
+			};
+
+			const feed = createRewardsFactsFeed({
+				assignment: BASE_ASSIGNMENT,
+				rewardsMeta: { maxSpreadCents: 4, minSizeShares: 5 },
+				endDateMs: FUTURE_END,
+				resolutionSource: "https://aviationweather.gov/data/metar/?ids=KLGA",
+				groupItemTitle: "70-71°F",
+				question: "NYC max temp 70-71°F",
+				books: {
+					subscribe: (_ids, cb) => {
+						pushBook = cb;
+						return unsubBooks;
+					},
+				},
+				readRestBookTop: (tokenId) =>
+					tokenId === "yes-1"
+						? restPromise
+						: Promise.resolve({
+								bestBid: 0.48,
+								bestBidShares: 12,
+								bestAsk: 0.52,
+								bestAskShares: 14,
+							}),
+				readMetadata: () =>
+					Promise.resolve({
+						tickSize: 0.01,
+						acceptingOrders: true,
+						minOrderShares: 5,
+						minOrderUsdc: 1,
+						observedAtMs: NOW,
+					}),
+				weatherFloorPort,
+				parseWeatherSpec: () => ({
+					icao: "KLGA",
+					dayStartUtcMs: NOW - 3_600_000,
+					dayEndUtcMs: FUTURE_END,
+					unit: "F",
+					bracketMaxInclusive: 71,
+				}),
+				now: () => NOW + 100,
+				setInterval: (() => 1) as unknown as typeof globalThis.setInterval,
+				clearInterval:
+					clearIntervalFn as unknown as typeof globalThis.clearInterval,
+			});
+
+			// WS frame lands while REST for `yes-1` is in flight: REST must NOT overwrite it.
+			pushBook?.({
+				tokenId: "yes-1",
+				book: {
+					bestBid: 0.49,
+					bestBidShares: 50,
+					bestAsk: 0.51,
+					bestAskShares: 60,
+					observedAtMs: NOW + 50,
+				},
+				unavailableReason: null,
+				tickSize: 0.01,
+				observedAtMs: NOW + 50,
+			});
+			resolveRest({
+				bestBid: 0.4,
+				bestBidShares: 1,
+				bestAsk: 0.6,
+				bestAskShares: 1,
+			});
+			await feed.refresh();
+
+			const facts = feed.current();
+			expect(facts?.game).toBeNull();
+			expect(facts?.rewards).toEqual({ maxSpreadCents: 4, minSizeShares: 5 });
+			expect(facts?.endDateMs).toBe(FUTURE_END);
+			expect(facts?.tokens[0]?.book?.bestBid).toBe(0.49);
+			expect(facts?.tokens[0]?.book?.bestBidShares).toBe(50);
+			expect(facts?.tokens[1]?.book?.bestBid).toBe(0.48);
+			expect(facts?.tokens[1]?.book?.bestBidShares).toBe(12);
+			expect(facts?.externalSignals?.weatherFloor).toEqual({
+				unit: "F",
+				bracketMaxInclusive: 71,
+				observedHigh: 72,
+			});
+
+			feed.stop();
+			expect(unsubBooks).toHaveBeenCalledOnce();
+			expect(stopWeather).toHaveBeenCalledOnce();
+			expect(clearIntervalFn).toHaveBeenCalledTimes(2);
+		});
+	});
+
+	describe("evaluateCandidateObservation & evaluateInitialBatchDispatch (rewardsEntry)", () => {
+		it("handles always_open_until_expiry cleanly without gameObservation", () => {
+			const market = makeRewardsMarket();
+			expect(
+				evaluateCandidateObservation({
+					conditionId: "cond-1",
+					candidate: {
+						eventId: "nyc-high-temp",
+						eventSlug: "nyc-high-temp",
+						requiresLivePeriod: false,
+						startMs: NOW,
+						endMs: FUTURE_END,
+						ready: false,
+						tokens: [...TOKENS],
+					},
+					market,
+					observedAtMs: NOW,
+					previousReadMs: null,
+					gameGapLimitMs: 20_000,
+					factsFailure: null,
+					entryPhase: "always_open_until_expiry",
+				}),
+			).toEqual({ lifecycle: "ready_to_enter" });
+
+			expect(
+				evaluateCandidateObservation({
+					conditionId: "cond-1",
+					candidate: {
+						eventId: "nyc-high-temp",
+						eventSlug: "nyc-high-temp",
+						requiresLivePeriod: false,
+						startMs: NOW,
+						endMs: FUTURE_END,
+						ready: false,
+						tokens: [...TOKENS],
+					},
+					market,
+					observedAtMs: NOW,
+					previousReadMs: null,
+					gameGapLimitMs: 20_000,
+					factsFailure: { reason: "book_missing" },
+					entryPhase: "always_open_until_expiry",
+				}),
+			).toEqual({ lifecycle: "delayed_start_grace" });
+
+			expect(
+				evaluateInitialBatchDispatch({
+					structuralValid: true,
+					runtimeActive: true,
+					windowOpen: true,
+					metadataStale: false,
+					conditionId: "cond-1",
+					candidate: {
+						eventId: "nyc-high-temp",
+						eventSlug: "nyc-high-temp",
+						requiresLivePeriod: false,
+						startMs: NOW,
+						tokens: [...TOKENS],
+					},
+					gameObservation: undefined,
+					previousReadMs: null,
+					previousSequence: null,
+					gameGapLimitMs: 20_000,
+					observedAtMs: NOW,
+					factsFailure: null,
+					rewardsEntry: true,
+					endMs: FUTURE_END,
+					marketEnded: false,
+					acceptingOrders: true,
+				}),
+			).toEqual({ allowed: true, structuralValid: true });
+
+			expect(
+				evaluateInitialBatchDispatch({
+					structuralValid: true,
+					runtimeActive: false,
+					controlStale: true,
+					windowOpen: true,
+					metadataStale: false,
+					conditionId: "cond-1",
+					candidate: {
+						eventId: "nyc-high-temp",
+						eventSlug: "nyc-high-temp",
+						requiresLivePeriod: false,
+						startMs: NOW,
+						tokens: [...TOKENS],
+					},
+					gameObservation: undefined,
+					previousReadMs: null,
+					previousSequence: null,
+					gameGapLimitMs: 20_000,
+					observedAtMs: NOW,
+					factsFailure: null,
+					rewardsEntry: true,
+					endMs: FUTURE_END,
+					marketEnded: false,
+					acceptingOrders: true,
+				}),
+			).toEqual({
+				allowed: false,
+				structuralValid: true,
+				wait: true,
+				reason: "control_stale",
+			});
+
+			expect(
+				evaluateInitialBatchDispatch({
+					structuralValid: true,
+					runtimeActive: true,
+					windowOpen: true,
+					metadataStale: false,
+					conditionId: "cond-1",
+					candidate: {
+						eventId: "nyc-high-temp",
+						eventSlug: "nyc-high-temp",
+						requiresLivePeriod: false,
+						startMs: NOW,
+						tokens: [...TOKENS],
+					},
+					gameObservation: undefined,
+					previousReadMs: null,
+					previousSequence: null,
+					gameGapLimitMs: 20_000,
+					observedAtMs: FUTURE_END,
+					factsFailure: null,
+					rewardsEntry: true,
+					endMs: FUTURE_END,
+					marketEnded: false,
+					acceptingOrders: true,
+				}),
+			).toEqual({
+				allowed: false,
+				structuralValid: false,
+				reason: "market_closed",
+			});
+		});
+	});
+
+	describe("assignment-guards/reader", () => {
+		it("forwards include_rewards_maker_open only when opted in", async () => {
+			const exposureWindows = vi
+				.fn()
+				.mockResolvedValue({ night: [], total: [] });
+			const reader = createAssignmentRiskReader({
+				limits: {
+					startMs: NOW - 10_000,
+					nightLossStopUsd: 50,
+					lossBudgetUsd: 100,
+					maxOpenCostUsd: 200,
+				},
+				algorithmId: "poly.market-maker.two-sided",
+				includeRewardsMakerOpen: true,
+				exposureWindows,
+				readMarks: async () => [],
+				now: () => NOW,
+			});
+			await reader();
+			expect(exposureWindows).toHaveBeenCalledWith(
+				expect.objectContaining({ include_rewards_maker_open: true }),
+			);
+		});
+	});
+
+	describe("startMarketMakerLane rewards lifecycle", () => {
+		it("admits non-sports weather market, enforces event cap 1, fails closed on excluded read error, and restores safely", async () => {
+			const started: Array<{
+				assignment: MarketMakerAssignment;
+				facts: MarketMakerMarketFacts | null;
+			}> = [];
+			const listeners = new Map<string, (at: number) => void>();
+			let excluded = new Set<string>();
+			const markets = [
+				makeRewardsMarket({ conditionId: "cond-1", eventSlug: "nyc-temp" }),
+				makeRewardsMarket({ conditionId: "cond-2", eventSlug: "nyc-temp" }),
+				makeRewardsMarket({ conditionId: "cond-3", eventSlug: "la-temp" }),
+			];
+
+			const lane = startMarketMakerLane({
+				lane: {
+					lane: "candidate-a:r99",
+					billingAccountId: "acct-1",
+					createdByUserId: "user-1",
+					venue: "paper",
+					market: {
+						kind: "rewards_ranked_universe",
+						version: "rewards-ranker/v3",
+						scoringSlotCapUsd: 50,
+					},
+					config: REWARDS_CONFIG,
+					maxMarkets: 2,
+				},
+				listGameMarkets: async () => [],
+				listUniverse: async () => ({
+					markets,
+					truncatedByType: {},
+					pageCapRows: null,
+				}),
+				readConditionTokens: async () => [...TOKENS],
+				readExcludedConditions: async () => excluded,
+				createFeed: (assignment, market) => ({
+					current: () =>
+						market
+							? {
+									...makeValidFacts(assignment.conditionId, NOW),
+									rewards: market.rewardsMeta ?? undefined,
+								}
+							: null,
+					subscribe: (onChange) => {
+						listeners.set(assignment.conditionId, onChange);
+						return () => listeners.delete(assignment.conditionId);
+					},
+					bookQuality: () => ({ "yes-1": null, "no-1": null }),
+					refresh: async () => {
+						listeners.get(assignment.conditionId)?.(NOW);
+					},
+					stop: () => {},
+				}),
+				captureExecution: () => () => true,
+				startJob: (assignment, facts) => {
+					started.push({ assignment, facts: facts.current() });
+					return {
+						stop: async () => {},
+						holdings: () => ({
+							openOrders: 0,
+							shares: 0,
+							exposureKnown: true,
+							latestDecisionRefused: false,
+						}),
+					};
+				},
+				logger: noopLogger,
+				now: () => NOW,
+				monotonicNow: () => 0,
+				selectEveryMs: 60_000,
+			});
+
+			await lane.recoveryReady;
+			excluded = new Set(["cond-3"]);
+			await lane.setExecution(true);
+			await vi.waitFor(() => expect(started.length).toBe(1));
+			expect(started[0]?.assignment.conditionId).toBe("cond-1");
+			expect(started[0]?.facts?.rewards).toEqual({
+				maxSpreadCents: 4,
+				minSizeShares: 5,
+			});
+
+			// Excluded read failure fails closed on admission without throwing.
+			const failClosedStarted: string[] = [];
+			const failClosedLane = startMarketMakerLane({
+				lane: {
+					lane: "candidate-a:r99-fail-closed",
+					billingAccountId: "acct-1",
+					createdByUserId: "user-1",
+					venue: "paper",
+					market: {
+						kind: "rewards_ranked_universe",
+						version: "rewards-ranker/v3",
+						scoringSlotCapUsd: 50,
+					},
+					config: REWARDS_CONFIG,
+					maxMarkets: 2,
+				},
+				listGameMarkets: async () => [],
+				listUniverse: async () => ({
+					markets,
+					truncatedByType: {},
+					pageCapRows: null,
+				}),
+				readConditionTokens: async () => [...TOKENS],
+				readExcludedConditions: async () => {
+					throw new Error("db_down");
+				},
+				createFeed: (assignment, market) => ({
+					current: () =>
+						market ? makeValidFacts(assignment.conditionId, NOW) : null,
+					subscribe: () => () => {},
+					bookQuality: () => ({ "yes-1": null, "no-1": null }),
+					refresh: async () => {},
+					stop: () => {},
+				}),
+				captureExecution: () => () => true,
+				startJob: (assignment) => {
+					failClosedStarted.push(assignment.conditionId);
+					return { stop: async () => {} };
+				},
+				logger: noopLogger,
+				now: () => NOW,
+				monotonicNow: () => 0,
+				selectEveryMs: 60_000,
+			});
+			await failClosedLane.recoveryReady;
+			await failClosedLane.setExecution(true);
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			expect(failClosedStarted).toEqual([]);
+			await failClosedLane.stop();
+
+			await lane.stop();
+
+			// Restore seam: unhydrated active IDs remain visible to recoveryMarkets().
+			const activeEntry: MakerEntry = {
+				conditionId: "cond-active-unhydrated",
+				revision: 1,
+				phase: "active",
+				eventId: "chi-temp",
+				eventSlug: "chi-temp",
+				sport: "rewards",
+				requiresLivePeriod: false,
+				startMs: NOW - 1_000,
+				endMs: FUTURE_END,
+				tokens: [...TOKENS],
+				armedAtMs: NOW - 1_000,
+				enteredAtMs: NOW - 500,
+				expiresAtMs: FUTURE_END + 60_000,
+			};
+			const hydratedEntry: MakerEntry = {
+				...activeEntry,
+				conditionId: "cond-1",
+				eventId: "nyc-temp",
+				eventSlug: "nyc-temp",
+			};
+			const createFeedSpy = vi.fn(
+				(
+					assignment: MarketMakerAssignment,
+					market?: MarketMakerGameMarket,
+				) => ({
+					current: () =>
+						market ? makeValidFacts(assignment.conditionId, NOW) : null,
+					subscribe: () => () => {},
+					bookQuality: () => ({ "yes-1": null, "no-1": null }),
+					refresh: async () => {},
+					stop: () => {},
+				}),
+			);
+			const restoredLane = startMarketMakerLane({
+				lane: {
+					lane: "candidate-a:r100",
+					billingAccountId: "acct-1",
+					createdByUserId: "user-1",
+					venue: "paper",
+					market: {
+						kind: "rewards_ranked_universe",
+						version: "rewards-ranker/v3",
+						scoringSlotCapUsd: 50,
+					},
+					config: REWARDS_CONFIG,
+					maxMarkets: 2,
+				},
+				restoreEntries: [activeEntry, hydratedEntry],
+				rehydrateRewardsMarket: async (id) =>
+					id === "cond-1" ? makeRewardsMarket({ conditionId: "cond-1" }) : null,
+				listGameMarkets: async () => [],
+				readConditionTokens: async () => [...TOKENS],
+				createFeed: createFeedSpy,
+				captureExecution: () => () => true,
+				startJob: () => ({ stop: async () => {} }),
+				logger: noopLogger,
+				now: () => NOW,
+				monotonicNow: () => 0,
+				selectEveryMs: 60_000,
+			});
+
+			await restoredLane.recoveryReady;
+			expect(createFeedSpy).toHaveBeenCalledWith(
+				expect.objectContaining({ conditionId: "cond-1" }),
+				expect.objectContaining({
+					conditionId: "cond-1",
+					rewardsMeta: { maxSpreadCents: 4, minSizeShares: 5 },
+				}),
+			);
+			const recovery = restoredLane.recoveryMarkets();
+			expect(recovery.has("cond-active-unhydrated")).toBe(true);
+			expect(recovery.has("cond-1")).toBe(true);
+			await restoredLane.stop();
+		});
+
+		it("waits on unloaded metadata === null instead of discarding, then enters once metadata resolves, and still drops explicit acceptingOrders: false (wia-d3df373b)", async () => {
+			let clock = NOW;
+			const raceStarted: string[] = [];
+			const listeners = new Map<string, (at: number) => void>();
+			let factsState: MarketMakerMarketFacts | null = {
+				...makeValidFacts("cond-race", NOW),
+				tokens: TOKENS.map((t) => ({
+					tokenId: t.tokenId,
+					outcome: t.outcome,
+					book: {
+						bestBid: 0.48,
+						bestBidShares: 25,
+						bestAsk: 0.52,
+						bestAskShares: 30,
+						observedAtMs: NOW,
+					},
+					metadata: null,
+				})),
+			};
+			const raceLane = startMarketMakerLane({
+				lane: {
+					lane: "candidate-a:r101-meta-race",
+					billingAccountId: "acct-1",
+					createdByUserId: "user-1",
+					venue: "paper",
+					market: {
+						kind: "rewards_ranked_universe",
+						version: "rewards-ranker/v3",
+						scoringSlotCapUsd: 50,
+					},
+					config: REWARDS_CONFIG,
+					maxMarkets: 2,
+				},
+				listGameMarkets: async () => [],
+				listUniverse: async () => ({
+					markets: [makeRewardsMarket({ conditionId: "cond-race" })],
+					truncatedByType: {},
+					pageCapRows: null,
+				}),
+				readConditionTokens: async () => [...TOKENS],
+				createFeed: (assignment) => ({
+					current: () => factsState,
+					subscribe: (onChange) => {
+						listeners.set(assignment.conditionId, onChange);
+						return () => listeners.delete(assignment.conditionId);
+					},
+					bookQuality: () => ({ "yes-1": null, "no-1": null }),
+					refresh: async () => {
+						listeners.get(assignment.conditionId)?.(clock);
+					},
+					stop: () => {},
+				}),
+				captureExecution: () => () => true,
+				startJob: (assignment) => {
+					raceStarted.push(assignment.conditionId);
+					return { stop: async () => {} };
+				},
+				logger: noopLogger,
+				now: () => clock,
+				monotonicNow: () => 0,
+				selectEveryMs: 60_000,
+			});
+
+			await raceLane.recoveryReady;
+			await raceLane.setExecution(true);
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			// Metadata still null: must NOT discard and must NOT enter yet.
+			expect(raceStarted).toEqual([]);
+
+			// One token resolves metadata=true, second still null -> still waits.
+			clock = NOW + 10;
+			const partialFacts = makeValidFacts("cond-race", clock);
+			factsState = {
+				...partialFacts,
+				tokens: partialFacts.tokens.map((t, idx) =>
+					idx === 1 ? { ...t, metadata: null } : t,
+				),
+			};
+			listeners.get("cond-race")?.(clock);
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			expect(raceStarted).toEqual([]);
+
+			// Both tokens resolve metadata acceptingOrders: true -> enters cleanly!
+			clock = NOW + 20;
+			factsState = makeValidFacts("cond-race", clock);
+			listeners.get("cond-race")?.(clock);
+			await vi.waitFor(() => expect(raceStarted).toEqual(["cond-race"]));
+			await raceLane.stop();
+
+			// Explicit acceptingOrders: false must still drop immediately.
+			const closedStarted: string[] = [];
+			const closedListeners = new Map<string, (at: number) => void>();
+			const closedLane = startMarketMakerLane({
+				lane: {
+					lane: "candidate-a:r102-explicit-false",
+					billingAccountId: "acct-1",
+					createdByUserId: "user-1",
+					venue: "paper",
+					market: {
+						kind: "rewards_ranked_universe",
+						version: "rewards-ranker/v3",
+						scoringSlotCapUsd: 50,
+					},
+					config: REWARDS_CONFIG,
+					maxMarkets: 2,
+				},
+				listGameMarkets: async () => [],
+				listUniverse: async () => ({
+					markets: [makeRewardsMarket({ conditionId: "cond-closed" })],
+					truncatedByType: {},
+					pageCapRows: null,
+				}),
+				readConditionTokens: async () => [...TOKENS],
+				createFeed: (assignment) => ({
+					current: () => ({
+						...makeValidFacts(assignment.conditionId, NOW),
+						tokens: makeValidFacts(assignment.conditionId, NOW).tokens.map(
+							(t, idx) =>
+								idx === 1 && t.metadata
+									? {
+											...t,
+											metadata: { ...t.metadata, acceptingOrders: false },
+										}
+									: t,
+						),
+					}),
+					subscribe: (onChange) => {
+						closedListeners.set(assignment.conditionId, onChange);
+						return () => closedListeners.delete(assignment.conditionId);
+					},
+					bookQuality: () => ({ "yes-1": null, "no-1": null }),
+					refresh: async () => {
+						closedListeners.get(assignment.conditionId)?.(NOW);
+					},
+					stop: () => {},
+				}),
+				captureExecution: () => () => true,
+				startJob: (assignment) => {
+					closedStarted.push(assignment.conditionId);
+					return { stop: async () => {} };
+				},
+				logger: noopLogger,
+				now: () => NOW,
+				monotonicNow: () => 0,
+				selectEveryMs: 60_000,
+			});
+			await closedLane.recoveryReady;
+			await closedLane.setExecution(true);
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			expect(closedStarted).toEqual([]);
+			await closedLane.stop();
+		});
+	});
+});

@@ -1097,6 +1097,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				scoped(async (tx) =>
 					algorithmExposureWindowsImpl(tx, ctx.billing_account_id, args),
 				),
+			openAlgorithmConditions: (args) =>
+				scoped(async (tx) =>
+					openAlgorithmConditionsImpl(
+						tx,
+						ctx.billing_account_id,
+						args.algorithm_id,
+					),
+				),
 			// bug.5022 — writes also run inside `withTenantScope(appDb, ...)` so
 			// RLS on `poly_copy_trade_{fills,decisions}` enforces tenant isolation
 			// at the DB layer for inserts too, not just reads. The
@@ -1716,6 +1724,11 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		if (!(args.night_since.getTime() >= args.since.getTime())) {
 			throw new Error("exposure_window_order");
 		}
+		const filledSizeUsdc = sql`CASE
+      WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+        THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
+      ELSE 0
+    END`;
 		const usdc = sql`CASE
       WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
         THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
@@ -1730,15 +1743,22 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		const tokenId = sql<
 			string | null
 		>`${polyCopyTradeFills.attributes}->>'token_id'`;
-		// task.1791071363: retain open/unsettled pre-`risk_start` `poly.rewards-maker`
-		// positions for cutover headroom while excluding settled/closed rows so they
-		// never leak past realized losses into `totalLossUsd` / `nightLossUsd`.
+		// task.1791071363 / task.1791071367: retain open/unsettled pre-`risk_start`
+		// `poly.rewards-maker` positions (including partial-then-`canceled` fills)
+		// for cutover headroom while excluding zero-fill cancels and settled rows.
+		const openOrPartialCanceled = sql`(
+      ${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'filled')
+      OR (
+        ${polyCopyTradeFills.status} = 'canceled'
+        AND (${shares} > 0 OR ${filledSizeUsdc} > 0)
+      )
+    )`;
 		const windowFilter = args.include_rewards_maker_open
 			? sql`(
           (${polyCopyTradeFills.algorithmId} = ${args.algorithm_id} AND ${polyCopyTradeFills.createdAt} >= ${args.since.toISOString()}::timestamptz)
           OR (
             ${polyCopyTradeFills.algorithmId} = ${REWARDS_MAKER_QUOTE_ALGORITHM_ID}
-            AND ${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'filled')
+            AND ${openOrPartialCanceled}
             AND ${notPositionTerminal}
           )
         )`
@@ -1807,6 +1827,47 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			}
 		}
 		return { night, total };
+	}
+
+	/**
+	 * Normalized lowercase `conditionId`s with open/unsettled rows (including
+	 * partial-then-`canceled` fills) for one algorithm (`task.1791071367`).
+	 */
+	async function openAlgorithmConditionsImpl(
+		db: AnyDb,
+		billingAccountId: string,
+		algorithmId: string,
+	): Promise<ReadonlySet<string>> {
+		const shares = sql`COALESCE(${polyCopyTradeFills.shares}, 0)`;
+		const filledSizeUsdc = sql`CASE
+      WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+        THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
+      ELSE 0
+    END`;
+		const openOrPartialCanceled = sql`(
+      ${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'filled')
+      OR (
+        ${polyCopyTradeFills.status} = 'canceled'
+        AND (${shares} > 0 OR ${filledSizeUsdc} > 0)
+      )
+    )`;
+		const normalizedConditionId = sql<string>`lower(regexp_replace(${polyCopyTradeFills.marketId}, '^prediction-market:polymarket:', ''))`;
+		const rows: Array<{ conditionId: string }> = await db
+			.selectDistinct({ conditionId: normalizedConditionId })
+			.from(polyCopyTradeFills)
+			.where(
+				and(
+					eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+					eq(polyCopyTradeFills.algorithmId, algorithmId),
+					openOrPartialCanceled,
+					notPositionTerminal,
+				),
+			);
+		return new Set(
+			rows
+				.map((row) => row.conditionId.trim())
+				.filter((conditionId) => conditionId.length > 0),
+		);
 	}
 
 	function logOpenLookupCompleted(
@@ -3373,6 +3434,26 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				armGuardPlanProbe(args.billing_account_id, windows);
 				return read;
 			});
+		},
+
+		readOpenAlgorithmConditions(args: {
+			billing_account_id: string;
+			created_by_user_id: string;
+			algorithm_id: string;
+		}): Promise<ReadonlySet<string>> {
+			if (!args.billing_account_id || !args.created_by_user_id) {
+				throw new Error("tenant_context_required");
+			}
+			return runMakerRead(
+				{ op: "risk_exposure_since" },
+				(tx) =>
+					openAlgorithmConditionsImpl(
+						tx,
+						args.billing_account_id,
+						args.algorithm_id,
+					),
+				"guard",
+			);
 		},
 
 		// Visit exact venue IDs first; cursor carries the identity class across pages.

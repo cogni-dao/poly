@@ -861,7 +861,17 @@ export interface TenantOrderLedger {
 		algorithm_id: string;
 		since: Date;
 		night_since: Date;
+		/** Optional Slice B cutover safeguard: include open/unsettled `poly.rewards-maker` exposure. */
+		include_rewards_maker_open?: boolean;
 	}): Promise<AlgorithmExposureWindows>;
+
+	/**
+	 * Normalized lowercase `conditionId`s with open/unsettled fills for one
+	 * algorithm (`task.1791071367`, generic — no algorithm-family imports).
+	 */
+	openAlgorithmConditions(args: {
+		algorithm_id: string;
+	}): Promise<ReadonlySet<string>>;
 
 	/**
 	 * Append a `poly_copy_trade_decisions` row scoped to this tenant. `input`
@@ -1253,6 +1263,13 @@ export interface OrderLedger {
 		/** Optional Slice B cutover safeguard: include open/unsettled `poly.rewards-maker` exposure. */
 		include_rewards_maker_open?: boolean;
 	}): Promise<AlgorithmExposureWindows>;
+
+	/** Generic `service_read` lookup of open/unsettled condition IDs for one algorithm (`task.1791071367`). */
+	readOpenAlgorithmConditions?(args: {
+		billing_account_id: string;
+		created_by_user_id: string;
+		algorithm_id: string;
+	}): Promise<ReadonlySet<string>>;
 
 	/** Cross-tenant candidate scan + single-row provenance writers for self-healing fee provenance (bug.5162). */
 	listLiveFillsMissingFeeProvenance?(
