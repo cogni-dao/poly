@@ -8,9 +8,14 @@
 
 import { describe, expect, it, vi } from "vitest";
 import {
+	parseWeatherLocalDayWindow,
+	parseWeatherMarketSpec,
+} from "@/adapters/server/market-data/metar-weather-feed";
+import {
 	classifyCategory,
 	createRewardsUniverseSource,
 	isSportsMarket,
+	resolveEffectiveEndDateMs,
 } from "@/adapters/server/market-data/rewards-universe-source";
 import {
 	rankRewardsAtVersion,
@@ -33,7 +38,10 @@ function jsonResponse(payload: unknown): Response {
 describe("rewards-universe-source classifiers", () => {
 	it("uses word boundaries so substring collisions never misclassify category", () => {
 		expect(
-			classifyCategory("ukraine-ceasefire-2026", "Will Ukraine reach a ceasefire?"),
+			classifyCategory(
+				"ukraine-ceasefire-2026",
+				"Will Ukraine reach a ceasefire?",
+			),
 		).toBe("macro_politics");
 		expect(
 			classifyCategory("high-speed-train-launch", "New train line in Texas?"),
@@ -59,9 +67,9 @@ describe("rewards-universe-source classifiers", () => {
 				"Highest temperature in Miami 74-75F?",
 			),
 		).toBe("weather_daily");
-		expect(classifyCategory("eth-above-4000", "Will ETH stay above 4000?")).toBe(
-			"crypto",
-		);
+		expect(
+			classifyCategory("eth-above-4000", "Will ETH stay above 4000?"),
+		).toBe("crypto");
 	});
 
 	it("excludes live will- sports futures while keeping weather, macro, and culture", () => {
@@ -368,5 +376,149 @@ describe("createRewardsScannerService", () => {
 			error: "upstream_unavailable",
 			warnings: ["rewards_universe_fetch_failed"],
 		});
+	});
+});
+
+describe("true local station weather clock (dayEndUtcMs)", () => {
+	it("derives station-local dayEndUtcMs = date - 3h for Beijing, Miami, and top-tail brackets", () => {
+		const beijingUrl =
+			"https://aviationweather.gov/api/data/metar?ids=ZBAA&format=raw&date=2026-12-27T19:00:00Z&hours=30";
+		const miamiUrl =
+			"https://aviationweather.gov/api/data/metar?ids=KMIA&format=raw&date=2026-12-28T08:00:00Z&hours=30";
+		const placeholderMs = Date.parse("2026-12-27T12:00:00.000Z");
+
+		expect(parseWeatherLocalDayWindow(beijingUrl)).toEqual({
+			icao: "ZBAA",
+			dayStartUtcMs: Date.parse("2026-12-26T16:00:00.000Z"),
+			dayEndUtcMs: Date.parse("2026-12-27T16:00:00.000Z"),
+		});
+		expect(resolveEffectiveEndDateMs(placeholderMs, beijingUrl)).toBe(
+			Date.parse("2026-12-27T16:00:00.000Z"),
+		);
+		expect(resolveEffectiveEndDateMs(placeholderMs, miamiUrl)).toBe(
+			Date.parse("2026-12-28T05:00:00.000Z"),
+		);
+		// Top-tail brackets return null for parseWeatherMarketSpec yet still get true dayEndUtcMs.
+		expect(
+			parseWeatherMarketSpec({
+				resolutionSource: beijingUrl,
+				groupItemTitle: "25°C or higher",
+			}),
+		).toBeNull();
+		expect(resolveEffectiveEndDateMs(placeholderMs, beijingUrl)).toBe(
+			Date.parse("2026-12-27T16:00:00.000Z"),
+		);
+	});
+
+	it("falls back to gammaEndDateMs for non-METAR, HTTP, malformed, invalid-ICAO, missing-date, and null inputs", () => {
+		const fallback = Date.parse("2026-12-27T12:00:00.000Z");
+		for (const bad of [
+			null,
+			undefined,
+			"",
+			"not-a-url",
+			"https://example.com/api/data/metar?ids=ZBAA&date=2026-12-27T19:00:00Z",
+			"http://aviationweather.gov/api/data/metar?ids=ZBAA&date=2026-12-27T19:00:00Z",
+			"https://aviationweather.gov/api/data/taf?ids=ZBAA&date=2026-12-27T19:00:00Z",
+			"https://aviationweather.gov/api/data/metar?ids=BAD&date=2026-12-27T19:00:00Z",
+			"https://aviationweather.gov/api/data/metar?ids=ZBAA",
+			"https://aviationweather.gov/api/data/metar?ids=ZBAA&date=not-a-date",
+		]) {
+			expect(parseWeatherLocalDayWindow(bad)).toBeNull();
+			expect(resolveEffectiveEndDateMs(fallback, bad)).toBe(fallback);
+		}
+		expect(resolveEffectiveEndDateMs(null, null)).toBeNull();
+	});
+
+	it("overrides placeholder Gamma endDateMs for both Gamma weather events and sampling-only hydration", async () => {
+		const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes("/events?")) {
+				return jsonResponse([
+					{
+						slug: "highest-temperature-in-beijing-on-december-27-2026",
+						endDate: "2026-12-27T12:00:00Z",
+						markets: [
+							{
+								conditionId: "0xbeijing",
+								slug: "highest-temperature-in-beijing-on-december-27-2026-4c",
+								question: "Highest temperature in Beijing be 4°C?",
+								groupItemTitle: "4°C",
+								resolutionSource:
+									"https://aviationweather.gov/api/data/metar?ids=ZBAA&format=raw&date=2026-12-27T19:00:00Z&hours=30",
+								outcomes: '["Yes","No"]',
+								clobTokenIds: '["t-bj-y","t-bj-n"]',
+								closed: false,
+								acceptingOrders: true,
+								endDate: "2026-12-27T12:00:00Z",
+								rewardsMaxSpread: 4.5,
+								rewardsMinSize: 20,
+								clobRewards: [{ rewardsDailyRate: 30 }],
+							},
+						],
+					},
+				]);
+			}
+			if (url.includes("/markets?active=true")) {
+				return jsonResponse([]);
+			}
+			if (url.includes("/sampling-markets")) {
+				return jsonResponse({
+					data: [
+						{
+							condition_id: "0xmiami_sampling",
+							market_slug:
+								"highest-temperature-in-miami-on-december-27-2026-80-81f",
+							question: "Highest temperature in Miami between 80°F and 81°F?",
+							closed: false,
+							accepting_orders: true,
+							end_date_iso: "2026-12-27T12:00:00Z",
+							tokens: [
+								{ token_id: "t-mia-y", outcome: "Yes" },
+								{ token_id: "t-mia-n", outcome: "No" },
+							],
+							rewards: {
+								min_size: 20,
+								max_spread: 4.5,
+								rates: [{ rewards_daily_rate: 25 }],
+							},
+						},
+					],
+				});
+			}
+			if (url.includes("/markets?condition_ids=")) {
+				return jsonResponse([
+					{
+						conditionId: "0xmiami_sampling",
+						slug: "highest-temperature-in-miami-on-december-27-2026-80-81f",
+						events: [
+							{
+								slug: "highest-temperature-in-miami-on-december-27-2026",
+								resolutionSource:
+									"https://aviationweather.gov/api/data/metar?ids=KMIA&format=raw&date=2026-12-28T08:00:00Z&hours=30",
+							},
+						],
+					},
+				]);
+			}
+			if (url.includes("/book?")) {
+				return jsonResponse({
+					bids: [{ price: "0.48", size: "30" }],
+					asks: [{ price: "0.52", size: "30" }],
+				});
+			}
+			if (url.includes("/v2/prices-history?")) {
+				return jsonResponse({ data: [] });
+			}
+			throw new Error(`unexpected url: ${url}`);
+		});
+
+		const res = await createRewardsUniverseSource({ fetchFn }).read();
+		const bj = res.candidates.find((c) => c.conditionId === "0xbeijing");
+		const mia = res.candidates.find(
+			(c) => c.conditionId === "0xmiami_sampling",
+		);
+		expect(bj?.endDateMs).toBe(Date.parse("2026-12-27T16:00:00.000Z"));
+		expect(mia?.endDateMs).toBe(Date.parse("2026-12-28T05:00:00.000Z"));
 	});
 });
