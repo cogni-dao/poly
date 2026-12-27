@@ -1104,12 +1104,10 @@ export async function getActiveMarketTraceForAccount(
 				height: DEFAULT_TRACE_SVG_HEIGHT,
 			})
 		: null;
-	const traceDigest =
-		svg !== null
-			? computeAlgorithmTraceDigests(trace, svg).traceDigest
-			: hashCanonical(trace);
-	const imageSha256 =
-		svg !== null ? computeAlgorithmTraceDigests(trace, svg).imageSha256 : null;
+	const digests =
+		svg !== null ? computeAlgorithmTraceDigests(trace, svg) : null;
+	const traceDigest = digests ? digests.traceDigest : hashCanonical(trace);
+	const imageSha256 = digests ? digests.imageSha256 : null;
 
 	const outcomeLabelFor = (tokenId: string): string =>
 		tokenId === tokenIds[1] ? outcomes[1] : outcomes[0];

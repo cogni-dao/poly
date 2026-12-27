@@ -467,6 +467,7 @@ export function LiveProbabilityCanvas({
 	const [hoverInfo, setHoverInfo] = useState<{
 		x: number;
 		y: number;
+		anchorBottom?: boolean;
 		tsMs: number;
 		primaryPct: number;
 		secondaryPct: number;
@@ -505,6 +506,7 @@ export function LiveProbabilityCanvas({
 	// Count fills earlier than the visible series window for the clickable "switch to ALL" pill.
 	const earlierFillsCount = (() => {
 		if (
+			timeframe === "ALL" ||
 			!algoOverlay ||
 			(multiSeries && multiSeries.length > 0) ||
 			algoOverlay.markers.length === 0 ||
@@ -512,7 +514,10 @@ export function LiveProbabilityCanvas({
 		) {
 			return 0;
 		}
-		const firstTs = points[0]?.tsMs ?? Number.NEGATIVE_INFINITY;
+		let firstTs = Number.POSITIVE_INFINITY;
+		for (const pt of points) {
+			if (pt.tsMs < firstTs) firstTs = pt.tsMs;
+		}
 		let count = 0;
 		for (const m of algoOverlay.markers) {
 			if (m.tsMs < firstTs) count += 1;
@@ -1102,7 +1107,15 @@ export function LiveProbabilityCanvas({
 								: "rgba(244, 63, 94, 0.08)";
 							ctx.fillRect(xStart, padTop, boxW, plotH);
 							if (!compact && computePnl) {
-								const lockedVal = computePnl(latestStep, headMid);
+								const lockedVal = isLockedProfit
+									? Math.min(
+											latestStep.pnlAtYesWinUsdc,
+											latestStep.pnlAtNoWinUsdc,
+										)
+									: Math.max(
+											latestStep.pnlAtYesWinUsdc,
+											latestStep.pnlAtNoWinUsdc,
+										);
 								const badgeText = `${isLockedProfit ? "LOCKED" : "MAX LOSS"} ${formatSignedUsdCompact(lockedVal)}`;
 								ctx.font =
 									"600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
@@ -1193,13 +1206,17 @@ export function LiveProbabilityCanvas({
 									padTop + 10,
 									Math.min(padTop + plotH - 10, yBe - 9),
 								);
-								drawRoundedRect(ctx, xStart + 5, ly - 7, bw, 14, 3);
+								const beX = Math.max(
+									padLeft + 4,
+									Math.min(nowX - bw - 4, xStart + 5),
+								);
+								drawRoundedRect(ctx, beX, ly - 7, bw, 14, 3);
 								ctx.fillStyle = "rgba(11, 14, 20, 0.86)";
 								ctx.fill();
 								ctx.fillStyle = "#e2e8f0";
 								ctx.textAlign = "left";
 								ctx.textBaseline = "middle";
-								ctx.fillText(beLabel, xStart + 9, ly + 0.5);
+								ctx.fillText(beLabel, beX + 4, ly + 0.5);
 							}
 						}
 					}
@@ -1405,13 +1422,18 @@ export function LiveProbabilityCanvas({
 						ctx.font =
 							"700 8px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 						const tw = ctx.measureText(tag).width + 4;
-						drawRoundedRect(ctx, c.x + 4, c.y - 12, tw, 10, 2.5);
+						const tagX = Math.max(
+							padLeft + 2,
+							Math.min(nowX - tw - 2, c.x + 4),
+						);
+						const tagY = Math.max(padTop + 2, c.y - 12);
+						drawRoundedRect(ctx, tagX, tagY, tw, 10, 2.5);
 						ctx.fillStyle = "rgba(11, 14, 20, 0.90)";
 						ctx.fill();
 						ctx.fillStyle = "#e2e8f0";
 						ctx.textAlign = "left";
 						ctx.textBaseline = "middle";
-						ctx.fillText(tag, c.x + 6, c.y - 6.5);
+						ctx.fillText(tag, tagX + 2, tagY + 5.5);
 					}
 				}
 			}
@@ -1814,12 +1836,12 @@ export function LiveProbabilityCanvas({
 					badgeTone: s.badgeTone,
 				}))
 				.sort((a, b) => b.pct - a.pct);
+			const relY = e.clientY - rect.top;
+			const anchorBottom = relY > plotBottomRef.current * 0.52;
 			setHoverInfo({
 				x,
-				y: Math.max(
-					8,
-					Math.min(plotBottomRef.current - 122, e.clientY - rect.top - 56),
-				),
+				y: Math.max(8, Math.min(plotBottomRef.current - 122, relY - 56)),
+				anchorBottom,
 				tsMs: targetTs,
 				primaryPct: multiRows[0]?.pct ?? 0,
 				secondaryPct: 0,
@@ -1873,12 +1895,12 @@ export function LiveProbabilityCanvas({
 			algoOverlay?.showPnlSubpane !== false && algoOverlay?.findActiveStep
 				? algoOverlay.findActiveStep(algoOverlay.positionTimeline, best.tsMs)
 				: null;
+		const relY = e.clientY - rect.top;
+		const anchorBottom = relY > plotBottomRef.current * 0.52;
 		setHoverInfo({
 			x,
-			y: Math.max(
-				8,
-				Math.min(plotBottomRef.current - 122, e.clientY - rect.top - 56),
-			),
+			y: Math.max(8, Math.min(plotBottomRef.current - 122, relY - 56)),
+			anchorBottom,
 			tsMs: best.tsMs,
 			primaryPct: best.mid * 100,
 			secondaryPct: (1 - best.mid) * 100,
@@ -1924,7 +1946,7 @@ export function LiveProbabilityCanvas({
 				aria-label={`Live probability chart for ${outcomes[0]} versus ${outcomes[1]}`}
 				className="block h-full w-full cursor-crosshair touch-none"
 			/>
-			{earlierFillsCount > 0 && onRequestAllTimeframe ? (
+			{timeframe !== "ALL" && earlierFillsCount > 0 && onRequestAllTimeframe ? (
 				<button
 					type="button"
 					onClick={onRequestAllTimeframe}
@@ -1952,7 +1974,14 @@ export function LiveProbabilityCanvas({
 										160,
 										sizeRef.current.width - tooltipLeft - 8,
 									),
-									top: hoverInfo.y,
+									...(hoverInfo.anchorBottom
+										? {
+												bottom: Math.max(
+													8,
+													sizeRef.current.height - plotBottomRef.current + 6,
+												),
+											}
+										: { top: hoverInfo.y }),
 								}}
 							>
 								<div className="mb-1 font-mono text-[10px] text-slate-400">

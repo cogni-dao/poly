@@ -821,7 +821,7 @@ export function MarketTraceLens({
 					marketKey={
 						showEventMultiView
 							? `event:${row?.groupKey ?? normalizedCid}`
-							: normalizedCid
+							: `${normalizedCid}:${tokenIds[0] || "pending"}`
 					}
 					points={canvasPoints}
 					outcomes={outcomes}
