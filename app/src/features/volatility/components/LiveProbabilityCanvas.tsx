@@ -187,7 +187,37 @@ function getPadRight(
 ): number {
 	if (width < 480) return isMultiSeries ? 76 : 48;
 	if (isMultiSeries) return 112;
-	return hasAlgoLines ? 158 : 128;
+	return hasAlgoLines ? 190 : 128;
+}
+
+/**
+ * Pure vertical de-overlapping for right-edge labels/pills.
+ * Sorts ascending by `y`, pushes overlaps downward, and if the bottom-most
+ * item exceeds `maxY`, cascades upward across ALL preceding items so
+ * clustered tags near 0%–5% never pile onto one another.
+ */
+export function deoverlapRightLabels<
+	T extends { readonly y: number; labelY: number },
+>(items: T[], minY: number, maxY: number, minGap: number): T[] {
+	if (items.length === 0) return items;
+	items.sort((a, b) => a.y - b.y);
+	let prevY = minY - minGap;
+	for (const item of items) {
+		const clamped = Math.max(minY, Math.min(maxY, item.y));
+		item.labelY = Math.max(clamped, prevY + minGap);
+		prevY = item.labelY;
+	}
+	const last = items[items.length - 1];
+	if (last && last.labelY > maxY) {
+		let nextMax = maxY;
+		for (let i = items.length - 1; i >= 0; i--) {
+			const item = items[i];
+			if (!item) continue;
+			item.labelY = Math.max(minY, Math.min(item.labelY, nextMax));
+			nextMax = item.labelY - minGap;
+		}
+	}
+	return items;
 }
 
 function formatCentsCompact(prob: number): string {
@@ -645,41 +675,35 @@ export function LiveProbabilityCanvas({
 					rightLabels.push({ s, y: endY, labelY: endY });
 				}
 
-				// De-overlapped right-edge series labels
-				rightLabels.sort((a, b) => a.y - b.y);
-				const minGap = 15;
-				for (let i = 1; i < rightLabels.length; i++) {
-					const prev = rightLabels[i - 1] as (typeof rightLabels)[number];
-					const curr = rightLabels[i] as (typeof rightLabels)[number];
-					if (curr.labelY - prev.labelY < minGap) {
-						curr.labelY = prev.labelY + minGap;
-					}
-				}
-				const maxY = padTop + plotH - 6;
-				for (let i = rightLabels.length - 1; i >= 0; i--) {
-					const curr = rightLabels[i] as (typeof rightLabels)[number];
-					if (curr.labelY > maxY) {
-						curr.labelY = maxY;
-						if (i > 0) {
-							const prev = rightLabels[i - 1] as (typeof rightLabels)[number];
-							if (curr.labelY - prev.labelY < minGap) {
-								prev.labelY = Math.max(padTop + 6, curr.labelY - minGap);
-							}
-						}
-					}
-				}
+				// De-overlapped right-edge series labels with subtle leader lines when fanned out
+				const multiMinGap = compact ? 13 : 15;
+				deoverlapRightLabels(
+					rightLabels,
+					padTop + 6,
+					padTop + plotH - 6,
+					multiMinGap,
+				);
 				ctx.textAlign = "left";
 				ctx.textBaseline = "middle";
-				ctx.font =
-					"600 9.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+				ctx.font = compact
+					? "600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+					: "600 9.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 				for (const item of rightLabels) {
+					if (Math.abs(item.labelY - item.y) > 3) {
+						ctx.beginPath();
+						ctx.strokeStyle = item.s.color;
+						ctx.globalAlpha = 0.45;
+						ctx.lineWidth = 0.9;
+						ctx.moveTo(rightEdgeX + 2, item.y);
+						ctx.lineTo(rightEdgeX + 7, item.labelY);
+						ctx.stroke();
+						ctx.globalAlpha = 1;
+					}
 					ctx.fillStyle = item.s.color;
 					const pct = Math.round(
 						Math.min(1, Math.max(0, item.s.liveMid)) * 100,
 					);
-					const tag = compact
-						? `${pct}%`
-						: `${shortOverlayLabel(item.s.label, 8)} ${pct}%`;
+					const tag = `${shortOverlayLabel(item.s.label, compact ? 5 : 8)} ${pct}%`;
 					ctx.fillText(tag, rightEdgeX + 8, item.labelY);
 				}
 
@@ -1099,28 +1123,7 @@ export function LiveProbabilityCanvas({
 				}
 
 				if (!compact) {
-					pillItems.sort((a, b) => a.y - b.y);
-					const minGap = 18;
-					for (let i = 1; i < pillItems.length; i++) {
-						const prev = pillItems[i - 1] as (typeof pillItems)[number];
-						const curr = pillItems[i] as (typeof pillItems)[number];
-						if (curr.labelY - prev.labelY < minGap) {
-							curr.labelY = prev.labelY + minGap;
-						}
-					}
-					const maxY = padTop + plotH - 6;
-					for (let i = pillItems.length - 1; i >= 0; i--) {
-						const curr = pillItems[i] as (typeof pillItems)[number];
-						if (curr.labelY > maxY) {
-							curr.labelY = maxY;
-							if (i > 0) {
-								const prev = pillItems[i - 1] as (typeof pillItems)[number];
-								if (curr.labelY - prev.labelY < minGap) {
-									prev.labelY = Math.max(padTop + 6, curr.labelY - minGap);
-								}
-							}
-						}
-					}
+					deoverlapRightLabels(pillItems, padTop + 8, padTop + plotH - 8, 18);
 					const pillX = rightEdgeX + 8;
 					const pillW = Math.max(88, padRight - 14);
 					ctx.textAlign = "left";
@@ -1147,7 +1150,7 @@ export function LiveProbabilityCanvas({
 
 						ctx.fillStyle = "#e2e8f0";
 						ctx.fillText(
-							shortOverlayLabel(item.line.label, 21),
+							shortOverlayLabel(item.line.label, 28),
 							pillX + 5,
 							item.labelY + 0.5,
 						);
@@ -1396,8 +1399,18 @@ export function LiveProbabilityCanvas({
 					ctx.lineCap = "round";
 					ctx.stroke();
 
-					if (!compact) {
-						ctx.fillStyle = strokeColor;
+					ctx.fillStyle = strokeColor;
+					if (compact) {
+						ctx.textAlign = "right";
+						ctx.textBaseline = "top";
+						ctx.font =
+							"700 9.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+						ctx.fillText(
+							formatSignedUsdCompact(lastPnl),
+							rightEdgeX - 6,
+							pTop + 4,
+						);
+					} else {
 						ctx.textAlign = "left";
 						ctx.textBaseline = "middle";
 						ctx.font =
