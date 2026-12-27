@@ -472,6 +472,32 @@ describe("executeAccountRead terminal event", () => {
     ]);
   });
 
+  it("attaches sanitized dbErrorCode and errClass when the handler throws a wrapped DB error (bug.5358)", async () => {
+    const dbErr = Object.assign(new Error("canceling statement due to statement timeout"), {
+      code: "57014",
+    });
+    const wrapped = new Error("Failed query: SELECT 1\nparams: secret-value", {
+      cause: dbErr,
+    });
+    const result = await run({
+      handler: async () => {
+        throw wrapped;
+      },
+    });
+
+    expect(result).toEqual({ status: "failed" });
+    const events = terminalEvents();
+    expect(events).toEqual([
+      expect.objectContaining({
+        status: 500,
+        errorCode: "service_failed",
+        dbErrorCode: "57014",
+        errClass: "Error",
+      }),
+    ]);
+    expect(JSON.stringify(events)).not.toContain("secret-value");
+  });
+
   it("classifies a caller-input error as 400, still one event", async () => {
     class BadCursor extends Error {}
     const result = await run({

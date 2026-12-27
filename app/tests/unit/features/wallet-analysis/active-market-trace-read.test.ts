@@ -447,15 +447,103 @@ describe("getActiveMarketTraceForAccount", () => {
 		);
 		expect(result).not.toBeNull();
 		const q4 = seen.find((q) => q.includes("FROM poly_copy_trade_decisions"));
+		expect(q4).toContain("recent AS MATERIALIZED");
+		expect(q4).toContain("UNION ALL");
+		expect(q4).toContain("d.algorithm_id IS NOT NULL");
 		expect(q4).toContain(
-			"algorithm_id IN ('poly.market-maker.two-sided', 'poly.rewards-maker')",
+			"ORDER BY d.decided_at DESC NULLS FIRST, d.id DESC NULLS FIRST",
 		);
+		const [recentPart, outerPart] = (q4 ?? "").split("matched AS");
+		expect(recentPart).not.toContain("intent->>'market_id'");
+		expect(recentPart).not.toContain("d.mode =");
+		expect(outerPart).toContain("r.mode =");
+		expect(outerPart).toContain("(d_filter.intent->>'market_id') =");
 		const q6 = seen.filter((q) => q.includes("FROM poly_market_price_history"));
 		expect(q6.length).toBeGreaterThanOrEqual(1);
 		for (const stmt of q6) {
 			expect(stmt).toContain("ts <=");
 		}
 		expect(result?.response.market.title).toBe("real-match-slug");
+	});
+
+	it("keeps mode and market_id strictly outside recent AS MATERIALIZED for explicit algorithm_id (bug.5358 Option A)", async () => {
+		const renderedQueries: Array<{ sql: string; params: unknown[] }> = [];
+		const tx = {
+			execute: async (query: unknown) => {
+				const compiled = dialect.sqlToQuery(query as never);
+				renderedQueries.push(compiled);
+				const q = compiled.sql;
+				if (q.includes("clock_timestamp")) {
+					return [{ captured_at: "2026-12-27T10:00:00.000Z" }];
+				}
+				if (q.includes("poly_wallet_connections")) {
+					return [
+						{
+							kind: "privy_live",
+							address: `0x${"11".repeat(20)}`,
+							funder_address: null,
+						},
+					];
+				}
+				if (q.includes("recent AS MATERIALIZED")) {
+					return [
+						{
+							decided_at: "2026-12-27T09:49:00.654321Z",
+							outcome: "placed",
+							reason: "quoted",
+							algorithm_id: "poly.market-maker.two-sided",
+							algorithm_version_id: `sha256:${"a".repeat(64)}`,
+							config_hash: `sha256:${"b".repeat(64)}`,
+							plan_status: "ready",
+							plan_detail: null,
+							plan_quotes: [],
+						},
+					];
+				}
+				if (q.includes("FROM poly_market_metadata")) {
+					return [
+						{
+							condition_id: CONDITION_ID,
+							market_title: "Weather test",
+							event_title: null,
+							event_slug: "weather-slug",
+							market_slug: "weather-slug",
+							raw: {
+								clobTokenIds: JSON.stringify([TOKEN_A, TOKEN_B]),
+								outcomes: JSON.stringify(["Yes", "No"]),
+							},
+						},
+					];
+				}
+				return [];
+			},
+		} as unknown as AgentGrantTransaction;
+
+		const result = await getActiveMarketTraceForAccount(
+			tx,
+			ACCOUNT_ID,
+			{
+				condition_id: CONDITION_ID,
+				algorithm_id: "poly.market-maker.two-sided",
+			},
+			"production",
+		);
+		expect(result).not.toBeNull();
+		const q4 = renderedQueries.find((x) =>
+			x.sql.includes("recent AS MATERIALIZED"),
+		);
+		expect(q4).toBeDefined();
+		expect(q4?.sql).not.toContain("UNION ALL");
+		const [recentPart, outerPart] = (q4?.sql ?? "").split("matched AS");
+		expect(recentPart).toContain("d.algorithm_id =");
+		expect(recentPart).toContain("d.algorithm_id IS NOT NULL");
+		expect(recentPart).not.toContain("intent->>'market_id'");
+		expect(recentPart).not.toContain("d.mode =");
+		expect(outerPart).toContain("r.mode =");
+		expect(outerPart).toContain("(d_filter.intent->>'market_id') =");
+		expect(q4?.params).toContain("poly.market-maker.two-sided");
+		expect(q4?.params).toContain(500);
+		expect(result?.response.trace.summary.activeReason).toBe("quoted");
 	});
 
 	it("flags tradesTruncated at 401 rows and withholds holdings", async () => {
@@ -794,10 +882,10 @@ describe("getActiveMarketTraceForAccount", () => {
 		const decSql =
 			seen.find((q) => q.includes("FROM poly_copy_trade_decisions")) ?? "";
 		expect(decSql).toContain(
-			"COALESCE(intent->'plan'->'quotes', intent->'orders')",
+			"COALESCE(d.intent->'plan'->'quotes', d.intent->'orders')",
 		);
 		expect(decSql).toContain(
-			"ORDER BY decided_at DESC NULLS LAST, id DESC NULLS LAST",
+			"ORDER BY r.decided_at DESC NULLS LAST, r.id DESC NULLS LAST",
 		);
 		const sibSql = seen.find((q) => q.includes("WHERE event_slug =")) ?? "";
 		expect(sibSql).toContain("ORDER BY condition_id ASC");

@@ -112,6 +112,85 @@ interface DecisionRow {
 	plan_quotes: unknown;
 }
 
+const DECISION_TAPE_SCAN_LIMIT = 500;
+const SUPPORTED_DECISION_ALGORITHMS = [
+	"poly.market-maker.two-sided",
+	"poly.rewards-maker",
+] as const;
+
+/**
+ * Exact Query 4 builder (bug.5358, Option A):
+ * `jsonb_object_field_text` (`intent->>'market_id'`) has `proleakproof = false`,
+ * so Postgres refuses to push `poly_copy_trade_decisions_investigation_idx`
+ * past RLS on `appDb`. Instead, bound each algorithm inside `recent AS MATERIALIZED`
+ * via `LEAKPROOF` `poly_copy_trade_decisions_account_algorithm_tape_idx`
+ * (`billing_account_id`, `algorithm_id`, `decided_at DESC NULLS FIRST`,
+ * `id DESC NULLS FIRST`), keeping BOTH `mode` and `intent->>'market_id'` outside
+ * the CTE and extracting `plan_*` fields only for the single winning row.
+ */
+export function buildActiveMarketDecisionBatchQuery(args: {
+	accountId: string;
+	marketId: string;
+	mode: "live" | "paper";
+	resolvedAlgorithmId: string | null;
+	limit?: number;
+}) {
+	const limit = args.limit ?? DECISION_TAPE_SCAN_LIMIT;
+	const algos = args.resolvedAlgorithmId
+		? [args.resolvedAlgorithmId]
+		: [...SUPPORTED_DECISION_ALGORITHMS];
+	const branchFor = (algorithmId: string) => sql`
+		SELECT
+			d.id,
+			d.decided_at,
+			d.algorithm_id,
+			d.mode
+		FROM poly_copy_trade_decisions d
+		WHERE d.billing_account_id = ${args.accountId}
+		  AND d.algorithm_id = ${algorithmId}
+		  AND d.algorithm_id IS NOT NULL
+		ORDER BY d.decided_at DESC NULLS FIRST, d.id DESC NULLS FIRST
+		LIMIT ${limit}
+	`;
+	const cteBody =
+		algos.length === 1
+			? branchFor(algos[0] as string)
+			: sql.join(
+					algos.map((algorithmId) => sql`(${branchFor(algorithmId)})`),
+					sql` UNION ALL `,
+				);
+	return sql`
+		WITH recent AS MATERIALIZED (
+			${cteBody}
+		),
+		matched AS (
+			SELECT r.id, r.decided_at
+			FROM recent r
+			INNER JOIN poly_copy_trade_decisions d_filter
+				ON d_filter.id = r.id
+				AND d_filter.billing_account_id = ${args.accountId}
+			WHERE r.mode = ${args.mode}
+			  AND (d_filter.intent->>'market_id') = ${args.marketId}
+			ORDER BY r.decided_at DESC NULLS LAST, r.id DESC NULLS LAST
+			LIMIT 1
+		)
+		SELECT
+			d.decided_at,
+			d.outcome,
+			d.reason,
+			d.algorithm_id,
+			d.algorithm_version_id,
+			d.config_hash,
+			COALESCE(d.intent->'plan'->>'status', d.intent->>'status') AS plan_status,
+			COALESCE(d.intent->'plan'->>'detail', d.intent->>'detail', d.reason) AS plan_detail,
+			COALESCE(d.intent->'plan'->'quotes', d.intent->'orders') AS plan_quotes
+		FROM matched m
+		INNER JOIN poly_copy_trade_decisions d
+			ON d.id = m.id
+			AND d.billing_account_id = ${args.accountId}
+	`;
+}
+
 interface ObservationSlateRow {
 	algorithm_id: string;
 	observed_at: Date | string;
@@ -554,30 +633,23 @@ export async function getActiveMarketTraceForAccount(
 	}
 
 	// Query 4: latest decision plan for `poly.market-maker.two-sided` or `poly.rewards-maker`
-	// via `poly_copy_trade_decisions_investigation_idx` (billing_account_id, intent->>'market_id', mode, decided_at DESC, id DESC).
+	// via bounded `recent AS MATERIALIZED` over `poly_copy_trade_decisions_account_algorithm_tape_idx`
+	// (bug.5358 Option A: RLS-safe `LEAKPROOF` index seek; quiet markets outside newest 500/algo return null).
 	let decisionRow: DecisionRow | null = null;
 	const canQueryDecisions =
 		resolvedAlgorithmId === null ||
 		resolvedAlgorithmId === "poly.market-maker.two-sided" ||
 		resolvedAlgorithmId === "poly.rewards-maker";
 	if (canQueryDecisions) {
-		const algoClause = resolvedAlgorithmId
-			? sql`AND algorithm_id = ${resolvedAlgorithmId}`
-			: sql`AND algorithm_id IN ('poly.market-maker.two-sided', 'poly.rewards-maker')`;
 		const decisions = rowsOf<DecisionRow>(
-			await tx.execute(sql`
-				SELECT decided_at, outcome, reason, algorithm_id, algorithm_version_id, config_hash,
-				       COALESCE(intent->'plan'->>'status', intent->>'status') AS plan_status,
-				       COALESCE(intent->'plan'->>'detail', intent->>'detail', reason) AS plan_detail,
-				       COALESCE(intent->'plan'->'quotes', intent->'orders') AS plan_quotes
-				FROM poly_copy_trade_decisions
-				WHERE billing_account_id = ${accountId}
-				  ${algoClause}
-				  AND (intent->>'market_id') = ${marketId}
-				  AND mode = ${mode}
-				ORDER BY decided_at DESC NULLS LAST, id DESC NULLS LAST
-				LIMIT 1
-			`),
+			await tx.execute(
+				buildActiveMarketDecisionBatchQuery({
+					accountId,
+					marketId,
+					mode,
+					resolvedAlgorithmId,
+				}),
+			),
 		);
 		decisionRow = decisions[0] ?? null;
 		if (!resolvedAlgorithmId && decisionRow?.algorithm_id) {
@@ -1009,7 +1081,7 @@ export async function getActiveMarketTraceForAccount(
 		restingOrders,
 		desiredQuotes,
 		holdings: buildHoldingsFromFills(mergedFills),
-		latestDecision: decisionRow
+		latestDecision: decisionRow?.outcome
 			? {
 					decidedAtMs: decisionMs,
 					status: decisionRow.plan_status,
