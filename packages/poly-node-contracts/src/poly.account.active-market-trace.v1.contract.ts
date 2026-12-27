@@ -31,6 +31,7 @@ export const PolyAccountActiveMarketTraceQuerySchema = z.object({
 	condition_id: ConditionIdSchema,
 	mode: z.enum(["live", "paper"]).optional(),
 	algorithm_id: PolyAlgorithmFamilyIdSchema.optional(),
+	include_svg: z.enum(["true", "false"]).optional(),
 });
 export type PolyAccountActiveMarketTraceQuery = z.infer<
 	typeof PolyAccountActiveMarketTraceQuerySchema
@@ -243,13 +244,15 @@ export const PolyAccountActiveMarketTraceResponseSchema = z.object({
 	}),
 	trace: PolyAlgorithmMarketTraceSchema,
 	trace_digest: Sha256Schema,
-	image: z.object({
-		mime: z.literal("image/svg+xml"),
-		width: z.number().int().positive(),
-		height: z.number().int().positive(),
-		svg: z.string().min(1),
-		sha256: Sha256Schema,
-	}),
+	image: z
+		.object({
+			mime: z.literal("image/svg+xml"),
+			width: z.number().int().positive(),
+			height: z.number().int().positive(),
+			svg: z.string().min(1),
+			sha256: Sha256Schema,
+		})
+		.optional(),
 	resting_orders: z.array(
 		z.object({
 			order_id: z.string(),
@@ -284,7 +287,7 @@ export type PolyAccountActiveMarketTraceResponse = z.infer<
 export const polyAccountActiveMarketTraceOperation = {
 	id: "poly.account.active-market-trace.v1",
 	summary:
-		"Deterministic TradingView-style algorithm market trace and SVG image for one active market of an account",
+		"Deterministic algorithm market trace (and optional SVG image) for one active market of an account",
 	input: PolyAccountActiveMarketTraceQuerySchema,
 	output: PolyAccountActiveMarketTraceResponseSchema,
 } as const;

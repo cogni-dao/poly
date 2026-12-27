@@ -160,8 +160,9 @@ describe("catalog", () => {
     // 8_500 since own-trades (task.1791071157) added one operation's input schema;
     // 9_000 since maker-order-lifecycle (task.1791071199) added another;
     // 10_000 since algorithm-failures (task.1791071228) added another;
-    // 10_500 since maker-status (task.1791071233) added another.
-    expect(catalogText.length).toBeLessThan(10_500);
+    // 10_500 since maker-status (task.1791071233) added another;
+    // 10_600 since active-market-trace (task.1791071374) added optional include_svg.
+    expect(catalogText.length).toBeLessThan(10_600);
     expect(executeAccountRead).not.toHaveBeenCalled();
     // The catalog itself has to fit a small model's context.
     expect(JSON.stringify(out).length).toBeLessThan(40_000);

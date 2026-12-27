@@ -39,6 +39,7 @@ import {
 	computeAlgorithmTraceDigests,
 	DEFAULT_TRACE_SVG_HEIGHT,
 	DEFAULT_TRACE_SVG_WIDTH,
+	hashCanonical,
 	projectAlgorithmMarketTrace,
 	renderAlgorithmMarketTraceSvg,
 } from "@/features/algorithms";
@@ -1096,11 +1097,17 @@ export async function getActiveMarketTraceForAccount(
 		restingOrdersTruncated,
 	});
 
-	const svg = renderAlgorithmMarketTraceSvg(trace, {
-		width: DEFAULT_TRACE_SVG_WIDTH,
-		height: DEFAULT_TRACE_SVG_HEIGHT,
-	});
-	const { traceDigest, imageSha256 } = computeAlgorithmTraceDigests(trace, svg);
+	const includeSvg = input.include_svg !== "false";
+	const svg = includeSvg
+		? renderAlgorithmMarketTraceSvg(trace, {
+				width: DEFAULT_TRACE_SVG_WIDTH,
+				height: DEFAULT_TRACE_SVG_HEIGHT,
+			})
+		: null;
+	const digests =
+		svg !== null ? computeAlgorithmTraceDigests(trace, svg) : null;
+	const traceDigest = digests ? digests.traceDigest : hashCanonical(trace);
+	const imageSha256 = digests ? digests.imageSha256 : null;
 
 	const outcomeLabelFor = (tokenId: string): string =>
 		tokenId === tokenIds[1] ? outcomes[1] : outcomes[0];
@@ -1141,13 +1148,17 @@ export async function getActiveMarketTraceForAccount(
 			...(positionTimeline ? { positionTimeline: [...positionTimeline] } : {}),
 		},
 		trace_digest: traceDigest,
-		image: {
-			mime: "image/svg+xml",
-			width: DEFAULT_TRACE_SVG_WIDTH,
-			height: DEFAULT_TRACE_SVG_HEIGHT,
-			svg,
-			sha256: imageSha256,
-		},
+		...(svg !== null && imageSha256 !== null
+			? {
+					image: {
+						mime: "image/svg+xml" as const,
+						width: DEFAULT_TRACE_SVG_WIDTH,
+						height: DEFAULT_TRACE_SVG_HEIGHT,
+						svg,
+						sha256: imageSha256,
+					},
+				}
+			: {}),
 		resting_orders: restingOrders.map((o) => ({
 			order_id: o.orderId,
 			token_id: o.tokenId,

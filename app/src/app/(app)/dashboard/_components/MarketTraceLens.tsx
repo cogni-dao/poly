@@ -8,14 +8,15 @@
  *     - Polymarket-style multi-line Event overview (`All lines`, default when
  *       clicking a multi-line event row) via `poly_market_metadata_event_slug_idx`
  *       `event_siblings`, `useMultiMarketPriceHistory`, and `usePolymarketLiveFeed`.
- *     - Single-line TradingView stepped Green/Red Position Box + synced
- *       Tracking P&L ($) sub-pane + standardized standing unfilled orders
- *       (`poly.account.active-market-trace.v1`) + 1-click `Live | SVG` switch.
+ *     - Single-line active net-position gradient band + synced bi-color
+ *       Tracking P&L ($) sub-pane + algo-generic standing open orders
+ *       (`poly.account.active-market-trace.v1`, `include_svg=false`).
+ *     - Fixed zero-CLS `account-trace` stream window; streaming `<canvas>` only.
  *     - Strict per-line vs event P&L isolation (never displays parent event
  *       total under a single bracket line).
  * Scope: Client component. Imports only zero-`node:*` pure modules from
  *   `@/features/algorithms/market-trace-{position,types}` (never the barrel).
- * Links: work/items/task.1791071366,
+ * Links: work/items/task.1791071366, work/items/task.1791071374,
  *   https://poly.cognidao.org/knowledge/maximum-volatility-radar,
  *   https://poly.cognidao.org/knowledge/poly-algorithm-contract
  * @public
@@ -54,9 +55,7 @@ import {
 	activeMarketTraceQueryKey,
 	fetchActiveMarketTrace,
 } from "../_api/fetchActiveMarketTrace";
-import { ActiveMarketTraceChart } from "./ActiveMarketTraceChart";
 
-type ChartLens = "stream" | "svg";
 type ViewMode = "event" | "line";
 
 const SIX_HOURS_MS = 6 * 3_600_000;
@@ -149,6 +148,48 @@ function linePnlFromRow(
 	return null;
 }
 
+/**
+ * Extract an unambiguous `yes` token ID synchronously from `row` only when an
+ * execution leg or resting quote explicitly labels `outcome === "yes"` (case-insensitive).
+ * Never assumes `primary`/`hedge` cost-basis ordering equals Outcome A/B.
+ */
+function extractRowYesTokenId(
+	row: MarketsTableRowGroup | null,
+	conditionId: string | null,
+): string {
+	if (!row || !conditionId) return "";
+	const lc = conditionId.toLowerCase();
+	const marketLine = row.marketLines?.find(
+		(m) => m.conditionId.toLowerCase() === lc,
+	);
+	const quotes = marketLine?.makerStats?.restingQuotes ?? [];
+	for (const q of quotes) {
+		if (
+			q.tokenId &&
+			!q.tokenId.startsWith("unknown-") &&
+			q.outcome?.trim().toLowerCase() === "yes"
+		) {
+			return q.tokenId;
+		}
+	}
+	const line =
+		marketLine?.line ??
+		row.lines.find((l) => l.conditionId.toLowerCase() === lc);
+	for (const p of line?.participants ?? []) {
+		const legs = p.legs ?? [p.primary, p.hedge];
+		for (const leg of legs) {
+			if (
+				leg?.tokenId &&
+				!leg.tokenId.startsWith("unknown-") &&
+				leg.outcome.trim().toLowerCase() === "yes"
+			) {
+				return leg.tokenId;
+			}
+		}
+	}
+	return "";
+}
+
 interface EventSiblingEntry {
 	readonly conditionId: string;
 	readonly label: string;
@@ -178,7 +219,6 @@ export function MarketTraceLens({
 	onSelectLine,
 }: MarketTraceLensProps): ReactElement | null {
 	const normalizedCid = conditionId ? conditionId.toLowerCase() : null;
-	const [lens, setLens] = useState<ChartLens>("stream");
 	const [viewMode, setViewMode] = useState<ViewMode>(
 		selectionScope === "line" ? "line" : "event",
 	);
@@ -209,7 +249,6 @@ export function MarketTraceLens({
 		setTimeframe(recent ? "GAME" : "ALL");
 		setLedgerOpen(false);
 		setViewMode(selectionScope === "line" ? "line" : "event");
-		setLens("stream");
 	}, [normalizedCid, selectionScope]);
 
 	const activeTimeframe: ChartTimeframe =
@@ -228,7 +267,7 @@ export function MarketTraceLens({
 				signal,
 			}),
 		enabled: normalizedCid !== null,
-		staleTime: 10_000,
+		staleTime: 30_000,
 		retry: false,
 	});
 
@@ -384,8 +423,7 @@ export function MarketTraceLens({
 	]);
 
 	const isMultiLineEvent = eventSiblings.length > 1;
-	const showEventMultiView =
-		isMultiLineEvent && viewMode === "event" && lens === "stream";
+	const showEventMultiView = isMultiLineEvent && viewMode === "event";
 
 	const trackedTargets = useMemo<LiveFeedMarketTarget[]>(() => {
 		if (showEventMultiView) {
@@ -423,17 +461,26 @@ export function MarketTraceLens({
 			.map((s) => ({ id: s.conditionId, tokenId: s.tokenIds[0] }));
 	}, [showEventMultiView, eventSiblings]);
 
-	const { pointsById: multiHistoryById } = useMultiMarketPriceHistory({
-		targets: multiHistoryTargets,
-		timeframe: activeTimeframe,
-		startedAtIso,
-	});
+	const { pointsById: multiHistoryById, isLoading: multiHistoryLoading } =
+		useMultiMarketPriceHistory({
+			targets: multiHistoryTargets,
+			timeframe: activeTimeframe,
+			startedAtIso,
+		});
 
-	const { points: historyPoints } = useMarketPriceHistory({
-		tokenId: showEventMultiView ? "" : tokenIds[0],
-		timeframe: activeTimeframe,
-		startedAtIso,
-	});
+	const rowYesTokenId = useMemo(
+		() => extractRowYesTokenId(row, normalizedCid),
+		[row, normalizedCid],
+	);
+	const singleHistoryTokenId = showEventMultiView
+		? ""
+		: tokenIds[0] || rowYesTokenId;
+	const { points: historyPoints, isLoading: singleHistoryLoading } =
+		useMarketPriceHistory({
+			tokenId: singleHistoryTokenId,
+			timeframe: activeTimeframe,
+			startedAtIso,
+		});
 
 	const serverPoints = useMemo<CanvasProbabilityPoint[]>(
 		() => trace?.priceSeries ?? [],
@@ -516,9 +563,9 @@ export function MarketTraceLens({
 	const algoOverlay = useMemo<LiveProbabilityAlgoOverlay | null>(() => {
 		if (!trace || showEventMultiView) return null;
 		return {
-			lines: trace.lines,
+			lines: trace.lines.filter((l) => l.kind === "resting_order"),
 			markers: trace.markers,
-			zones: trace.zones,
+			zones: [],
 			positionTimeline: trace.positionTimeline,
 			showPnlSubpane: true,
 			computeTrackingPnl: computeTrackingPnlAtPrice,
@@ -526,6 +573,12 @@ export function MarketTraceLens({
 			formatPositionSummary: formatPositionDirectionSummary,
 		};
 	}, [trace, showEventMultiView]);
+
+	const isStreamLoading = showEventMultiView
+		? multiHistoryLoading ||
+			(traceQuery.isLoading && multiHistoryTargets.length === 0)
+		: singleHistoryLoading ||
+			(traceQuery.isLoading && singleHistoryTokenId.length === 0);
 
 	if (!normalizedCid) return null;
 
@@ -587,27 +640,19 @@ export function MarketTraceLens({
 			? formatPositionDirectionSummary(latestStep, outcomes[0], outcomes[1])
 			: null;
 	const standingLine = !showEventMultiView
-		? trace?.lines.find(
-				(l) =>
-					l.kind === "resting_order" ||
-					l.kind === "desired_hedge_target" ||
-					l.kind === "desired_quote",
-			)
+		? trace?.lines.find((l) => l.kind === "resting_order")
 		: undefined;
 	const stageFallback = rowStageSummary(row);
-	const showBottomStrip = Boolean(
-		hasActivity || positionDirectionText || standingLine || stageFallback,
-	);
 
 	return (
 		<div
 			data-testid="market-trace-lens"
 			data-condition-id={normalizedCid}
 			data-view-mode={showEventMultiView ? "event" : "line"}
-			className="min-h-[340px] overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b0e14] text-slate-100"
+			className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b0e14] text-slate-100"
 		>
-			{/* Quiet header: title + live dot + external icon + lens/timeframe switch */}
-			<div className="flex flex-col gap-2 px-4 pt-3.5 pb-2 sm:flex-row sm:items-start sm:justify-between">
+			{/* Quiet header (reserved min-height prevents CLS on market switches) */}
+			<div className="flex min-h-[60px] flex-col gap-2 px-4 pt-3.5 pb-2 sm:flex-row sm:items-start sm:justify-between">
 				<div className="min-w-0 flex-1 space-y-1">
 					<div className="flex min-w-0 items-center gap-1.5">
 						<h3 className="min-w-0 truncate font-medium text-slate-100 text-sm leading-snug sm:text-base">
@@ -690,60 +735,26 @@ export function MarketTraceLens({
 
 				<div className="flex shrink-0 items-center gap-2">
 					<fieldset
-						aria-label="Chart lens"
-						className="m-0 flex items-center gap-0.5 rounded-full border-0 bg-white/[0.05] p-0.5"
+						aria-label="Chart timeframe"
+						className="m-0 flex items-center gap-0.5 rounded-full border-0 bg-white/[0.04] p-0.5"
 					>
-						<button
-							type="button"
-							aria-pressed={lens === "stream"}
-							onClick={() => setLens("stream")}
-							className={cn(
-								"rounded-full px-2.5 py-0.5 font-mono font-medium text-[11px] transition-colors",
-								lens === "stream"
-									? "bg-white/15 text-white"
-									: "text-slate-400 hover:text-slate-200",
-							)}
-						>
-							Live
-						</button>
-						<button
-							type="button"
-							aria-pressed={lens === "svg"}
-							onClick={() => setLens("svg")}
-							className={cn(
-								"rounded-full px-2.5 py-0.5 font-mono font-medium text-[11px] transition-colors",
-								lens === "svg"
-									? "bg-white/15 text-white"
-									: "text-slate-400 hover:text-slate-200",
-							)}
-						>
-							SVG
-						</button>
+						{availableTimeframes.map((tf) => (
+							<button
+								key={tf}
+								type="button"
+								aria-pressed={activeTimeframe === tf}
+								onClick={() => setTimeframe(tf)}
+								className={cn(
+									"rounded-full px-2 py-0.5 font-mono font-medium text-[11px] transition-colors",
+									activeTimeframe === tf
+										? "bg-white/15 text-white"
+										: "text-slate-400 hover:text-slate-200",
+								)}
+							>
+								{tf}
+							</button>
+						))}
 					</fieldset>
-
-					{lens === "stream" ? (
-						<fieldset
-							aria-label="Chart timeframe"
-							className="m-0 flex items-center gap-0.5 rounded-full border-0 bg-white/[0.04] p-0.5"
-						>
-							{availableTimeframes.map((tf) => (
-								<button
-									key={tf}
-									type="button"
-									aria-pressed={activeTimeframe === tf}
-									onClick={() => setTimeframe(tf)}
-									className={cn(
-										"rounded-full px-2 py-0.5 font-mono font-medium text-[11px] transition-colors",
-										activeTimeframe === tf
-											? "bg-white/15 text-white"
-											: "text-slate-400 hover:text-slate-200",
-									)}
-								>
-									{tf}
-								</button>
-							))}
-						</fieldset>
-					) : null}
 				</div>
 			</div>
 
@@ -752,14 +763,11 @@ export function MarketTraceLens({
 				<div className="flex flex-wrap items-center gap-1.5 px-4 pb-2">
 					<button
 						type="button"
-						aria-pressed={viewMode === "event" && lens === "stream"}
-						onClick={() => {
-							setViewMode("event");
-							setLens("stream");
-						}}
+						aria-pressed={viewMode === "event"}
+						onClick={() => setViewMode("event")}
 						className={cn(
 							"rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors",
-							viewMode === "event" && lens === "stream"
+							viewMode === "event"
 								? "border-sky-400/50 bg-sky-400/15 text-sky-200"
 								: "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200",
 						)}
@@ -770,8 +778,7 @@ export function MarketTraceLens({
 						.filter((sib) => sib.isHeldOrQuoted)
 						.map((sib) => {
 							const active =
-								(viewMode === "line" || lens === "svg") &&
-								sib.conditionId === normalizedCid;
+								viewMode === "line" && sib.conditionId === normalizedCid;
 							return (
 								<button
 									key={sib.conditionId}
@@ -808,158 +815,141 @@ export function MarketTraceLens({
 				</div>
 			) : null}
 
-			{/* Chart canvas OR deterministic Algo Contract SVG */}
+			{/* Streaming canvas (fixed zero-CLS `account-trace` window) */}
 			<div className="px-3 pb-2">
-				{lens === "svg" ? (
-					traceData ? (
-						<ActiveMarketTraceChart
-							trace={traceData.trace}
-							traceDigest={traceData.trace_digest}
-							svg={traceData.image.svg}
-							imageSha256={traceData.image.sha256}
-							width={traceData.image.width}
-							height={traceData.image.height}
-							compact
-						/>
-					) : traceQuery.isLoading ? (
-						<div className="h-56 w-full animate-pulse rounded-lg bg-white/[0.03] sm:h-72" />
-					) : (
-						<div className="flex h-56 items-center justify-center rounded-lg border border-white/[0.06] bg-[#0a0d12] px-4 text-center text-slate-400 text-xs sm:h-72">
-							Trace unavailable for this market.
-						</div>
-					)
-				) : (
-					<LiveProbabilityCanvas
-						marketKey={
-							showEventMultiView
-								? `event:${row?.groupKey ?? normalizedCid}`
-								: normalizedCid
-						}
-						points={canvasPoints}
-						outcomes={outcomes}
-						tradePrints={tradePrints}
-						liveMid={liveMid}
-						timeframe={activeTimeframe}
-						algoOverlay={algoOverlay}
-						multiSeries={multiSeries}
-						showTradePrints={false}
-					/>
-				)}
+				<LiveProbabilityCanvas
+					marketKey={
+						showEventMultiView
+							? `event:${row?.groupKey ?? normalizedCid}`
+							: `${normalizedCid}:${tokenIds[0] || "pending"}`
+					}
+					points={canvasPoints}
+					outcomes={outcomes}
+					tradePrints={tradePrints}
+					liveMid={liveMid}
+					timeframe={activeTimeframe}
+					algoOverlay={algoOverlay}
+					multiSeries={multiSeries}
+					showTradePrints={false}
+					layoutPreset="account-trace"
+					isLoading={isStreamLoading}
+					onRequestAllTimeframe={() => setTimeframe("ALL")}
+				/>
 			</div>
 
-			{/* Compact essentials strip — only non-empty facts */}
-			{showBottomStrip ? (
-				<div className="border-white/[0.06] border-t bg-[#090c11] px-4 py-2 text-xs">
-					<div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
-						<div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums">
-							{displayedPnlUsd !== null && displayedPnlUsd !== undefined ? (
-								<span
-									className={
-										displayedPnlUsd > 0
-											? "text-emerald-400"
-											: displayedPnlUsd < 0
-												? "text-rose-400"
-												: "text-slate-400"
-									}
-								>
-									{formatSignedUsd(displayedPnlUsd)} {displayedPnlLabel}
-								</span>
-							) : null}
-							{positionDirectionText ? (
-								<span className="text-slate-200">{positionDirectionText}</span>
-							) : null}
-							{standingLine ? (
-								<span className="truncate text-sky-300">
-									{standingLine.label}
-								</span>
-							) : stageFallback ? (
-								<span className="text-slate-400">{stageFallback}</span>
-							) : null}
-						</div>
-
-						{!showEventMultiView &&
-						traceData &&
-						(fillsCount > 0 || restingCount > 0) ? (
-							<button
-								type="button"
-								aria-expanded={ledgerOpen}
-								onClick={() => setLedgerOpen((prev) => !prev)}
-								className="inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-2 py-0.5 font-mono text-[11px] text-slate-300 transition-colors hover:bg-white/12 hover:text-white"
+			{/* Always-rendered essentials strip (prevents vertical shift on market switch) */}
+			<div className="min-h-[38px] border-white/[0.06] border-t bg-[#090c11] px-4 py-2 text-xs">
+				<div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+					<div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums">
+						{displayedPnlUsd !== null && displayedPnlUsd !== undefined ? (
+							<span
+								className={
+									displayedPnlUsd > 0
+										? "text-emerald-400"
+										: displayedPnlUsd < 0
+											? "text-rose-400"
+											: "text-slate-400"
+								}
 							>
-								{ledgerOpen ? (
-									<ChevronUp className="size-3" aria-hidden="true" />
-								) : (
-									<ChevronDown className="size-3" aria-hidden="true" />
-								)}
-								Trades ({fillsCount}) · Orders ({restingCount})
-							</button>
+								{formatSignedUsd(displayedPnlUsd)} {displayedPnlLabel}
+							</span>
+						) : hasActivity ? null : (
+							<span className="text-slate-500">—</span>
+						)}
+						{positionDirectionText ? (
+							<span className="text-slate-200">{positionDirectionText}</span>
+						) : null}
+						{standingLine ? (
+							<span className="truncate text-sky-300">
+								{standingLine.label}
+							</span>
+						) : stageFallback ? (
+							<span className="text-slate-400">{stageFallback}</span>
 						) : null}
 					</div>
 
-					{!showEventMultiView && ledgerOpen && traceData ? (
-						<div className="mt-2.5 grid gap-3 border-white/[0.06] border-t pt-2.5 sm:grid-cols-2">
-							<div>
-								<div className="mb-1 font-mono text-[10px] text-slate-500 uppercase tracking-wider">
-									Standing orders ({restingCount})
-								</div>
-								{traceData.resting_orders.length === 0 ? (
-									<p className="text-slate-500 text-xs">None</p>
-								) : (
-									<ul className="space-y-1 font-mono text-[11px] tabular-nums">
-										{traceData.resting_orders.slice(0, 12).map((o) => {
-											const isB = o.token_id === tokenIds[1];
-											const sideLabel = isB ? outcomes[1] : outcomes[0];
-											return (
-												<li
-													key={o.order_id}
-													className="flex items-center justify-between gap-2 text-slate-300"
-												>
-													<span className="truncate">
-														{o.side === "BUY" ? "Bid" : "Ask"}{" "}
-														{shortOutcomeLabel(sideLabel, 12)}
-													</span>
-													<span className="shrink-0 text-slate-400">
-														{Math.round(o.limit_price * 1000) / 10}¢
-														{o.shares !== null
-															? ` · ${o.shares.toFixed(1)} sh`
-															: ""}
-													</span>
-												</li>
-											);
-										})}
-									</ul>
-								)}
+					{!showEventMultiView &&
+					traceData &&
+					(fillsCount > 0 || restingCount > 0) ? (
+						<button
+							type="button"
+							aria-expanded={ledgerOpen}
+							onClick={() => setLedgerOpen((prev) => !prev)}
+							className="inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-2 py-0.5 font-mono text-[11px] text-slate-300 transition-colors hover:bg-white/12 hover:text-white"
+						>
+							{ledgerOpen ? (
+								<ChevronUp className="size-3" aria-hidden="true" />
+							) : (
+								<ChevronDown className="size-3" aria-hidden="true" />
+							)}
+							Trades ({fillsCount}) · Orders ({restingCount})
+						</button>
+					) : null}
+				</div>
+
+				{!showEventMultiView && ledgerOpen && traceData ? (
+					<div className="mt-2.5 grid gap-3 border-white/[0.06] border-t pt-2.5 sm:grid-cols-2">
+						<div>
+							<div className="mb-1 font-mono text-[10px] text-slate-500 uppercase tracking-wider">
+								Open orders ({restingCount})
 							</div>
-							<div>
-								<div className="mb-1 font-mono text-[10px] text-slate-500 uppercase tracking-wider">
-									Recent fills ({fillsCount})
-								</div>
-								{traceData.recent_fills.length === 0 ? (
-									<p className="text-slate-500 text-xs">None</p>
-								) : (
-									<ul className="space-y-1 font-mono text-[11px] tabular-nums">
-										{traceData.recent_fills.slice(0, 12).map((f) => (
+							{traceData.resting_orders.length === 0 ? (
+								<p className="text-slate-500 text-xs">None</p>
+							) : (
+								<ul className="space-y-1 font-mono text-[11px] tabular-nums">
+									{traceData.resting_orders.slice(0, 12).map((o) => {
+										const isB = o.token_id === tokenIds[1];
+										const sideLabel = isB ? outcomes[1] : outcomes[0];
+										return (
 											<li
-												key={f.id}
+												key={o.order_id}
 												className="flex items-center justify-between gap-2 text-slate-300"
 											>
 												<span className="truncate">
-													{f.side === "BUY" ? "Buy" : "Sell"}{" "}
-													{shortOutcomeLabel(f.outcome, 12)}
+													{o.side === "BUY" ? "Bid" : "Ask"}{" "}
+													{shortOutcomeLabel(sideLabel, 12)}
 												</span>
 												<span className="shrink-0 text-slate-400">
-													{Math.round(f.price * 1000) / 10}¢ ·{" "}
-													{f.shares.toFixed(1)} sh
+													{Math.round(o.limit_price * 1000) / 10}¢
+													{o.shares !== null
+														? ` · ${o.shares.toFixed(1)} sh`
+														: ""}
 												</span>
 											</li>
-										))}
-									</ul>
-								)}
-							</div>
+										);
+									})}
+								</ul>
+							)}
 						</div>
-					) : null}
-				</div>
-			) : null}
+						<div>
+							<div className="mb-1 font-mono text-[10px] text-slate-500 uppercase tracking-wider">
+								Recent fills ({fillsCount})
+							</div>
+							{traceData.recent_fills.length === 0 ? (
+								<p className="text-slate-500 text-xs">None</p>
+							) : (
+								<ul className="space-y-1 font-mono text-[11px] tabular-nums">
+									{traceData.recent_fills.slice(0, 12).map((f) => (
+										<li
+											key={f.id}
+											className="flex items-center justify-between gap-2 text-slate-300"
+										>
+											<span className="truncate">
+												{f.side === "BUY" ? "Buy" : "Sell"}{" "}
+												{shortOutcomeLabel(f.outcome, 12)}
+											</span>
+											<span className="shrink-0 text-slate-400">
+												{Math.round(f.price * 1000) / 10}¢ ·{" "}
+												{f.shares.toFixed(1)} sh
+											</span>
+										</li>
+									))}
+								</ul>
+							)}
+						</div>
+					</div>
+				) : null}
+			</div>
 		</div>
 	);
 }

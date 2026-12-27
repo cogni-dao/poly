@@ -88,21 +88,39 @@ describe("poly.account.active-market-trace.v1 contract and surface guards", () =
 		expect(routeSrc).not.toContain("resolveServiceDb");
 		expect(routeSrc).not.toContain("resolveServiceReadDb");
 
-		const chartSrc = readFileSync(
+		const lensSrc = readFileSync(
 			path.join(
 				APP_ROOT,
-				"src/app/(app)/dashboard/_components/ActiveMarketTraceChart.tsx",
+				"src/app/(app)/dashboard/_components/MarketTraceLens.tsx",
 			),
 			"utf8",
 		);
-		expect(chartSrc).toContain(
-			'from "@/features/algorithms/market-trace-types"',
+		expect(lensSrc).toContain(
+			'from "@/features/algorithms/market-trace-position"',
 		);
-		expect(chartSrc).not.toMatch(/from\s+["']@\/features\/algorithms["']/);
+		expect(lensSrc).not.toMatch(/from\s+["']@\/features\/algorithms["']/);
+		expect(lensSrc).not.toContain("ActiveMarketTraceChart");
+		expect(lensSrc).not.toContain("ChartLens");
+		expect(
+			existsSync(
+				path.join(
+					APP_ROOT,
+					"src/app/(app)/dashboard/_components/ActiveMarketTraceChart.tsx",
+				),
+			),
+		).toBe(false);
+
+		const fetcherSrc = readFileSync(
+			path.join(
+				APP_ROOT,
+				"src/app/(app)/dashboard/_api/fetchActiveMarketTrace.ts",
+			),
+			"utf8",
+		);
+		expect(fetcherSrc).toContain('include_svg: "false"');
 
 		for (const rel of [
 			"src/app/(app)/dashboard/_api/fetchActiveMarketTrace.ts",
-			"src/app/(app)/dashboard/_components/ActiveMarketTraceChart.tsx",
 			"src/app/(app)/dashboard/_components/MarketTraceLens.tsx",
 			"src/app/(app)/dashboard/_components/ExecutionActivityCard.tsx",
 			"src/app/(app)/_components/markets-table/MarketsTable.tsx",

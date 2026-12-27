@@ -199,21 +199,18 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 		expect(trace.exitMechanism).toBe("paired_opposite_buy_to_settlement");
 		expect(trace.summary.hedgeCapBasis).toBe("fifo_unmatched_lots");
 		expect(trace.lines.some((l) => l.kind === "desired_sell")).toBe(false);
-
-		// Heavy leg A: 5 sh, unmatched 3 sh. Newest lot is 3 sh @ 1.70/3 = 0.56666...
-		// maxOppBuy = 0.98 - 0.56666... = 0.4133
-		const hedgeLine = trace.lines.find(
-			(l) => l.kind === "desired_hedge_target",
+		expect(trace.lines.some((l) => l.kind === "desired_hedge_target")).toBe(
+			false,
 		);
-		expect(hedgeLine).toBeDefined();
-		expect(hedgeLine?.side).toBe("BUY");
-		expect(hedgeLine?.tokenId).toBe(TOKEN_B);
-		expect(hedgeLine?.nativePrice).toBeCloseTo(0.4133, 3);
+		expect(trace.lines.some((l) => l.kind === "vwap_a")).toBe(false);
+		expect(trace.lines.some((l) => l.kind === "vwap_b_equiv")).toBe(false);
+		expect(trace.zones).toEqual([]);
 
 		// Outcome B pill tags clarify leg B and equivalent A probability.
 		expect(svg).toContain("Bid B 38¢ (≡62¢)");
 		expect(svg).toContain("Plan Bid B 37¢ (≡63¢)");
 		expect(svg).not.toContain('opacity="0.0"');
+		expect(svg).not.toContain("TARGET HEDGE");
 	});
 
 	it("falls back honestly to whole_token_vwap_upper_bound when lot sums do not match shares or any lot is invalid", () => {
@@ -232,10 +229,9 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 			}),
 		);
 		expect(mismatch.summary.hedgeCapBasis).toBe("whole_token_vwap_upper_bound");
-		expect(
-			mismatch.lines.find((l) => l.kind === "desired_hedge_target")
-				?.nativePrice,
-		).toBeCloseTo(0.44, 3);
+		expect(mismatch.lines.some((l) => l.kind === "desired_hedge_target")).toBe(
+			false,
+		);
 
 		const corrupt = projectAlgorithmMarketTrace(
 			baseInput({
@@ -298,9 +294,8 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 		);
 		expect(sliverTrace.summary.hedgeCapBasis).toBe("fifo_unmatched_lots");
 		expect(
-			sliverTrace.lines.find((l) => l.kind === "desired_hedge_target")
-				?.nativePrice,
-		).toBeCloseTo(0.48, 3);
+			sliverTrace.lines.some((l) => l.kind === "desired_hedge_target"),
+		).toBe(false);
 
 		const underwaterTrace = projectAlgorithmMarketTrace(
 			baseInput({
@@ -372,7 +367,8 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 			}),
 		);
 		expect(late.exitMechanism).toBe("hold_to_settlement");
-		expect(late.lines.some((l) => l.kind === "settlement_target")).toBe(true);
+		expect(late.lines.some((l) => l.kind === "settlement_target")).toBe(false);
+		expect(late.zones).toEqual([]);
 		expect(late.lines.filter((l) => l.kind === "desired_quote")).toHaveLength(
 			2,
 		);
