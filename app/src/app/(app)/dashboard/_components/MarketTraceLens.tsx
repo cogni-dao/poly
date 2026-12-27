@@ -29,6 +29,7 @@ import { type ReactElement, useEffect, useMemo, useState } from "react";
 import type { MarketsTableRowGroup } from "@/app/(app)/_components/markets-table/mergeSlate";
 import {
 	computeTrackingPnlAtPrice,
+	findActivePositionStep,
 	formatPositionDirectionSummary,
 } from "@/features/algorithms/market-trace-position";
 import {
@@ -520,6 +521,9 @@ export function MarketTraceLens({
 			zones: trace.zones,
 			positionTimeline: trace.positionTimeline,
 			showPnlSubpane: true,
+			computeTrackingPnl: computeTrackingPnlAtPrice,
+			findActiveStep: findActivePositionStep,
+			formatPositionSummary: formatPositionDirectionSummary,
 		};
 	}, [trace, showEventMultiView]);
 

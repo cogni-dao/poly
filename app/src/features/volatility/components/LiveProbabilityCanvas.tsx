@@ -22,15 +22,34 @@
 import type { PredictionVenueId } from "@cogni/poly-node-contracts";
 import type { ReactElement } from "react";
 import { useEffect, useRef, useState } from "react";
-import {
-	computeTrackingPnlAtPrice,
-	findActivePositionStep,
-	formatPositionDirectionSummary,
-} from "@/features/algorithms/market-trace-position";
-import type { AlgorithmTracePositionStep } from "@/features/algorithms/market-trace-types";
 import { cn } from "@/shared/util/cn";
 import type { LiveTradePrint } from "../hooks/usePolymarketLiveFeed";
 import { shortOutcomeLabel } from "./format";
+
+export type LiveProbabilityPositionDirection =
+	| "up"
+	| "down"
+	| "locked_profit"
+	| "locked_loss"
+	| "flat";
+
+export interface LiveProbabilityPositionStep {
+	readonly tsMs: number;
+	readonly sharesA: number;
+	readonly sharesB: number;
+	readonly costUsdcA: number;
+	readonly costUsdcB: number;
+	readonly realizedPnlUsdc: number;
+	readonly feesUsdc: number;
+	readonly feesComplete: boolean;
+	readonly basisComplete: boolean;
+	readonly matchedShares: number;
+	readonly netDeltaShares: number;
+	readonly preferredDirection: LiveProbabilityPositionDirection;
+	readonly breakevenProbA: number | null;
+	readonly pnlAtYesWinUsdc: number;
+	readonly pnlAtNoWinUsdc: number;
+}
 
 export interface CanvasProbabilityPoint {
 	readonly tsMs: number;
@@ -88,8 +107,26 @@ export interface LiveProbabilityAlgoOverlay {
 	readonly lines: readonly LiveProbabilityAlgoLine[];
 	readonly markers: readonly LiveProbabilityAlgoMarker[];
 	readonly zones: readonly LiveProbabilityAlgoZone[];
-	readonly positionTimeline?: readonly AlgorithmTracePositionStep[] | undefined;
+	readonly positionTimeline?:
+		| readonly LiveProbabilityPositionStep[]
+		| undefined;
 	readonly showPnlSubpane?: boolean | undefined;
+	readonly computeTrackingPnl?:
+		| ((step: LiveProbabilityPositionStep, probA: number) => number)
+		| undefined;
+	readonly findActiveStep?:
+		| ((
+				timeline: readonly LiveProbabilityPositionStep[] | undefined,
+				tsMs: number,
+		  ) => LiveProbabilityPositionStep | null)
+		| undefined;
+	readonly formatPositionSummary?:
+		| ((
+				step: LiveProbabilityPositionStep,
+				outcomeA: string,
+				outcomeB: string,
+		  ) => string)
+		| undefined;
 }
 
 export interface LiveProbabilityCanvasProps {
@@ -310,7 +347,6 @@ export function LiveProbabilityCanvas({
 		primaryPct: number;
 		secondaryPct: number;
 		positionSummary?: string | null;
-		breakevenText?: string | null;
 		trackingPnlUsd?: number | null;
 		feesComplete?: boolean;
 		multiRows?: ReadonlyArray<{
@@ -334,7 +370,8 @@ export function LiveProbabilityCanvas({
 	const hasPnlSubpaneLayout = Boolean(
 		(!multiSeries || multiSeries.length === 0) &&
 			algoOverlay?.showPnlSubpane !== false &&
-			algoOverlay?.positionTimeline &&
+			algoOverlay?.computeTrackingPnl &&
+			algoOverlay.positionTimeline &&
 			algoOverlay.positionTimeline.length > 0,
 	);
 
@@ -358,6 +395,7 @@ export function LiveProbabilityCanvas({
 		displayMidRef.current = targetMidRef.current;
 		midVelocityRef.current = 0;
 		hoverXRef.current = null;
+		renderedSpanRef.current = null;
 		setHoverInfo(null);
 	}, [marketKey]);
 
@@ -463,7 +501,8 @@ export function LiveProbabilityCanvas({
 				!isMultiMode && overlay?.showPnlSubpane !== false
 					? (overlay?.positionTimeline ?? [])
 					: [];
-			const hasPnlSubpane = timeline.length > 0;
+			const computePnl = overlay?.computeTrackingPnl;
+			const hasPnlSubpane = timeline.length > 0 && Boolean(computePnl);
 			const pnlSubpaneH = hasPnlSubpane ? (compact ? 40 : 48) : 0;
 			const pnlGap = hasPnlSubpane ? 10 : 0;
 			const hasAlgoLines = Boolean(overlay && overlay.lines.length > 0);
@@ -492,6 +531,7 @@ export function LiveProbabilityCanvas({
 
 			// Polymarket-style multi-line event chart branch
 			if (isMultiMode && activeMulti) {
+				renderedSpanRef.current = null;
 				const nowWallMs = Date.now();
 				let firstTs = nowWallMs - 3_600_000;
 				let lastTs = nowWallMs;
@@ -917,9 +957,9 @@ export function LiveProbabilityCanvas({
 					ctx.lineTo(x2, yBe);
 					ctx.stroke();
 
-					if (!nextStep) {
+					if (!nextStep && computePnl) {
 						const yLive = yForProb(headMid);
-						const livePnl = computeTrackingPnlAtPrice(step, headMid);
+						const livePnl = computePnl(step, headMid);
 						ctx.beginPath();
 						ctx.setLineDash([4, 3]);
 						ctx.strokeStyle =
@@ -1267,7 +1307,7 @@ export function LiveProbabilityCanvas({
 			}
 
 			// Synced bottom Tracking P&L ($) sub-pane
-			if (hasPnlSubpane) {
+			if (hasPnlSubpane && computePnl) {
 				const pTop = padTop + plotH + pnlGap;
 				const pPts: Array<{ x: number; pnl: number }> = [];
 				let sIdx = 0;
@@ -1285,7 +1325,7 @@ export function LiveProbabilityCanvas({
 					} else {
 						pPts.push({
 							x: xForTs(pt.tsMs),
-							pnl: computeTrackingPnlAtPrice(step, pt.mid),
+							pnl: computePnl(step, pt.mid),
 						});
 					}
 				}
@@ -1530,20 +1570,8 @@ export function LiveProbabilityCanvas({
 			}
 		}
 		const activeStep =
-			algoOverlay?.showPnlSubpane !== false
-				? findActivePositionStep(algoOverlay?.positionTimeline, best.tsMs)
-				: null;
-		const breakevenText =
-			activeStep?.breakevenProbA !== null &&
-			activeStep?.breakevenProbA !== undefined
-				? activeStep.breakevenProbA >= 0 && activeStep.breakevenProbA <= 1
-					? formatCentsCompact(activeStep.breakevenProbA)
-					: (activeStep.preferredDirection === "up" &&
-								activeStep.breakevenProbA < 0) ||
-							(activeStep.preferredDirection === "down" &&
-								activeStep.breakevenProbA > 1)
-						? "Always +"
-						: "Always -"
+			algoOverlay?.showPnlSubpane !== false && algoOverlay?.findActiveStep
+				? algoOverlay.findActiveStep(algoOverlay.positionTimeline, best.tsMs)
 				: null;
 		setHoverInfo({
 			x,
@@ -1551,13 +1579,18 @@ export function LiveProbabilityCanvas({
 			tsMs: best.tsMs,
 			primaryPct: best.mid * 100,
 			secondaryPct: (1 - best.mid) * 100,
-			positionSummary: activeStep
-				? formatPositionDirectionSummary(activeStep, outcomes[0], outcomes[1])
-				: null,
-			breakevenText,
-			trackingPnlUsd: activeStep
-				? computeTrackingPnlAtPrice(activeStep, best.mid)
-				: null,
+			positionSummary:
+				activeStep && algoOverlay?.formatPositionSummary
+					? algoOverlay.formatPositionSummary(
+							activeStep,
+							outcomes[0],
+							outcomes[1],
+						)
+					: null,
+			trackingPnlUsd:
+				activeStep && algoOverlay?.computeTrackingPnl
+					? algoOverlay.computeTrackingPnl(activeStep, best.mid)
+					: null,
 			feesComplete: activeStep?.feesComplete ?? true,
 		});
 	};
@@ -1583,127 +1616,136 @@ export function LiveProbabilityCanvas({
 				aria-label={`Live probability chart for ${outcomes[0]} versus ${outcomes[1]}`}
 				className="block h-full w-full cursor-crosshair touch-none"
 			/>
-			{hoverInfo ? (
-				<div
-					className="pointer-events-none absolute z-10 min-w-40 max-w-[calc(100%-16px)] rounded-lg border border-white/15 bg-[#121926]/95 px-2.5 py-1.5 text-slate-100 text-xs shadow-2xl backdrop-blur"
-					style={{
-						left: Math.min(
+			{hoverInfo
+				? (() => {
+						const tooltipLeft = Math.min(
 							Math.max(8, hoverInfo.x + 12),
 							Math.max(8, sizeRef.current.width - 188),
-						),
-						top: hoverInfo.y,
-					}}
-				>
-					<div className="mb-1 font-mono text-[10px] text-slate-400">
-						{formatTooltipTime(hoverInfo.tsMs)}
-					</div>
-					{hoverInfo.multiRows ? (
-						<div className="space-y-0.5">
-							{hoverInfo.multiRows.map((row) => (
-								<div
-									key={row.id}
-									className="flex items-center justify-between gap-3"
-								>
-									<span className="flex items-center gap-1.5 truncate text-slate-200">
-										<span
-											className="inline-block size-2 shrink-0 rounded-full"
-											style={{ backgroundColor: row.color }}
-										/>
-										<span className="truncate">{row.label}</span>
-									</span>
-									<span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums">
-										<span className="text-slate-100">
-											{row.pct.toFixed(1)}%
-										</span>
-										{row.badge ? (
+						);
+						return (
+							<div
+								className="pointer-events-none absolute z-10 min-w-40 rounded-lg border border-white/15 bg-[#121926]/95 px-2.5 py-1.5 text-slate-100 text-xs shadow-2xl backdrop-blur"
+								style={{
+									left: tooltipLeft,
+									maxWidth: Math.max(
+										160,
+										sizeRef.current.width - tooltipLeft - 8,
+									),
+									top: hoverInfo.y,
+								}}
+							>
+								<div className="mb-1 font-mono text-[10px] text-slate-400">
+									{formatTooltipTime(hoverInfo.tsMs)}
+								</div>
+								{hoverInfo.multiRows ? (
+									<div className="space-y-0.5">
+										{hoverInfo.multiRows.map((row) => (
+											<div
+												key={row.id}
+												className="flex items-center justify-between gap-3"
+											>
+												<span className="flex items-center gap-1.5 truncate text-slate-200">
+													<span
+														className="inline-block size-2 shrink-0 rounded-full"
+														style={{ backgroundColor: row.color }}
+													/>
+													<span className="truncate">{row.label}</span>
+												</span>
+												<span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums">
+													<span className="text-slate-100">
+														{row.pct.toFixed(1)}%
+													</span>
+													{row.badge ? (
+														<span
+															className={cn(
+																"text-[10px]",
+																row.badgeTone === "emerald"
+																	? "text-emerald-400"
+																	: row.badgeTone === "rose"
+																		? "text-rose-400"
+																		: "text-slate-400",
+															)}
+														>
+															{row.badge}
+														</span>
+													) : null}
+												</span>
+											</div>
+										))}
+									</div>
+								) : (
+									<>
+										<div className="flex items-center justify-between gap-3">
+											<span className="flex items-center gap-1.5 text-slate-300">
+												<span
+													className={cn(
+														"inline-block size-2 rounded-full",
+														venueTheme === "kalshi"
+															? "bg-venue-kalshi"
+															: "bg-venue-polymarket",
+													)}
+												/>
+												{shortOutcomeLabel(outcomes[0], 12)}
+											</span>
 											<span
 												className={cn(
-													"text-[10px]",
-													row.badgeTone === "emerald"
-														? "text-emerald-400"
-														: row.badgeTone === "rose"
-															? "text-rose-400"
-															: "text-slate-400",
+													"font-mono font-semibold tabular-nums",
+													venueTheme === "kalshi"
+														? "text-venue-kalshi"
+														: "text-venue-polymarket",
 												)}
 											>
-												{row.badge}
+												{hoverInfo.primaryPct.toFixed(1)}%
 											</span>
+										</div>
+										<div className="mt-0.5 flex items-center justify-between gap-3">
+											<span className="flex items-center gap-1.5 text-slate-400">
+												<span
+													className="inline-block size-2 rounded-full"
+													style={{ backgroundColor: SECONDARY_HEX }}
+												/>
+												{shortOutcomeLabel(outcomes[1], 12)}
+											</span>
+											<span className="font-mono tabular-nums text-slate-300">
+												{hoverInfo.secondaryPct.toFixed(1)}%
+											</span>
+										</div>
+										{hoverInfo.positionSummary ||
+										(hoverInfo.trackingPnlUsd !== null &&
+											hoverInfo.trackingPnlUsd !== undefined) ? (
+											<div className="mt-1.5 space-y-0.5 border-white/10 border-t pt-1 font-mono text-[10px] tabular-nums">
+												{hoverInfo.positionSummary ? (
+													<div className="break-words text-slate-300">
+														{hoverInfo.positionSummary}
+													</div>
+												) : null}
+												{hoverInfo.trackingPnlUsd !== null &&
+												hoverInfo.trackingPnlUsd !== undefined ? (
+													<div className="flex items-center justify-between gap-2">
+														<span className="text-slate-400">
+															{hoverInfo.feesComplete === false
+																? "P&L (pre-fee)"
+																: "Tracking P&L"}
+														</span>
+														<span
+															className={
+																hoverInfo.trackingPnlUsd >= 0
+																	? "font-semibold text-emerald-400"
+																	: "font-semibold text-rose-400"
+															}
+														>
+															{formatSignedUsdCompact(hoverInfo.trackingPnlUsd)}
+														</span>
+													</div>
+												) : null}
+											</div>
 										) : null}
-									</span>
-								</div>
-							))}
-						</div>
-					) : (
-						<>
-							<div className="flex items-center justify-between gap-3">
-								<span className="flex items-center gap-1.5 text-slate-300">
-									<span
-										className={cn(
-											"inline-block size-2 rounded-full",
-											venueTheme === "kalshi"
-												? "bg-venue-kalshi"
-												: "bg-venue-polymarket",
-										)}
-									/>
-									{shortOutcomeLabel(outcomes[0], 12)}
-								</span>
-								<span
-									className={cn(
-										"font-mono font-semibold tabular-nums",
-										venueTheme === "kalshi"
-											? "text-venue-kalshi"
-											: "text-venue-polymarket",
-									)}
-								>
-									{hoverInfo.primaryPct.toFixed(1)}%
-								</span>
+									</>
+								)}
 							</div>
-							<div className="mt-0.5 flex items-center justify-between gap-3">
-								<span className="flex items-center gap-1.5 text-slate-400">
-									<span
-										className="inline-block size-2 rounded-full"
-										style={{ backgroundColor: SECONDARY_HEX }}
-									/>
-									{shortOutcomeLabel(outcomes[1], 12)}
-								</span>
-								<span className="font-mono tabular-nums text-slate-300">
-									{hoverInfo.secondaryPct.toFixed(1)}%
-								</span>
-							</div>
-							{hoverInfo.positionSummary ||
-							(hoverInfo.trackingPnlUsd !== null &&
-								hoverInfo.trackingPnlUsd !== undefined) ? (
-								<div className="mt-1.5 space-y-0.5 border-white/10 border-t pt-1 font-mono text-[10px] tabular-nums">
-									{hoverInfo.positionSummary ? (
-										<div className="break-words text-slate-300">
-											{hoverInfo.positionSummary}
-										</div>
-									) : null}
-									{hoverInfo.trackingPnlUsd !== null &&
-									hoverInfo.trackingPnlUsd !== undefined ? (
-										<div className="flex items-center justify-between gap-2">
-											<span className="text-slate-400">
-												{hoverInfo.feesComplete === false
-													? "P&L (pre-fee)"
-													: "Tracking P&L"}
-											</span>
-											<span
-												className={
-													hoverInfo.trackingPnlUsd >= 0
-														? "font-semibold text-emerald-400"
-														: "font-semibold text-rose-400"
-												}
-											>
-												{formatSignedUsdCompact(hoverInfo.trackingPnlUsd)}
-											</span>
-										</div>
-									) : null}
-								</div>
-							) : null}
-						</>
-					)}
-				</div>
-			) : null}
+						);
+					})()
+				: null}
 		</div>
 	);
 }

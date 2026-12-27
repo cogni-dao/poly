@@ -19,6 +19,8 @@ export {
 	type LiveProbabilityAlgoTone,
 	type LiveProbabilityAlgoZone,
 	LiveProbabilityCanvas,
+	type LiveProbabilityPositionDirection,
+	type LiveProbabilityPositionStep,
 } from "./components/LiveProbabilityCanvas";
 export { VolatilityRadarView } from "./components/VolatilityRadarView";
 export {

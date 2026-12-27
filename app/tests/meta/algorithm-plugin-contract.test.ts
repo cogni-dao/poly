@@ -583,16 +583,13 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 			const hasTraceProjector = Object.values(
 				ALGORITHM_PLUGINS[family].definitions,
 			).some((def) => typeof def?.projectMarketTrace === "function");
-			if (family === "market-maker" || family === "late-settle") {
-				expect(existsSync(traceFile), traceFile).toBe(true);
-			}
-			if (hasTraceProjector) {
-				expect(existsSync(traceFile), traceFile).toBe(true);
-			}
-			if (existsSync(traceFile)) {
-				const src = readFileSync(traceFile, "utf8");
-				expect(findPureModuleViolations(traceFile, src), traceFile).toEqual([]);
-			}
+			expect(existsSync(traceFile), traceFile).toBe(true);
+			expect(
+				hasTraceProjector,
+				`${family} must wire projectMarketTrace on at least one definition`,
+			).toBe(true);
+			const src = readFileSync(traceFile, "utf8");
+			expect(findPureModuleViolations(traceFile, src), traceFile).toEqual([]);
 			const plannerDir = path.join(familyDir, "planner");
 			for (const file of walkTsFiles(plannerDir)) {
 				const src = readFileSync(file, "utf8");
