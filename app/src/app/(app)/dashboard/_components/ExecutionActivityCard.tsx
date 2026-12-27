@@ -35,7 +35,6 @@
 "use client";
 
 import {
-  MARKET_MAKER_ALGORITHM_ID,
   MarketMakerControlPolicySchema,
   type PolyAlgorithmSlate,
   type PolyWalletOverviewInterval,
@@ -84,6 +83,11 @@ import {
   postClosePosition,
   postRedeemPosition,
 } from "../_api/fetchPositionActions";
+import {
+  algorithmFocusLabel,
+  resolveFocusedAlgorithmId,
+  useFocusedAlgorithm,
+} from "../_hooks/useFocusedAlgorithm";
 import {
   invalidateWalletDashboardSnapshot,
   useWalletDashboard,
@@ -221,9 +225,7 @@ export function ExecutionActivityCard({
     [positionAction]
   );
 
-  const [selectedSlateAlgorithmId, setSelectedSlateAlgorithmId] = useState<
-    string | null
-  >(null);
+  const { focusedAlgorithmId } = useFocusedAlgorithm();
   const dashboard = useWalletDashboard();
   const algorithmsInventory = useQuery({
     ...accountAlgorithmsQueryOptions(principalId ?? "anonymous"),
@@ -232,55 +234,16 @@ export function ExecutionActivityCard({
   const algorithmList = Array.isArray(algorithmsInventory.data?.algorithms)
     ? algorithmsInventory.data.algorithms
     : [];
-  const makerItem = algorithmList.find(
-    (item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID
+  const activeAlgorithmId = resolveFocusedAlgorithmId(
+    algorithmList,
+    focusedAlgorithmId
   );
-  const rewardsItem = algorithmList.find(
-    (item) => item.algorithmId === REWARDS_MAKER_ALGORITHM_ID
+  const activeAlgoItem = algorithmList.find(
+    (item) => item.algorithmId === activeAlgorithmId
   );
-  const controllableAlgoItems = [makerItem, rewardsItem].filter(
-    (item): item is NonNullable<typeof item> => item !== undefined
-  );
-  const slateAlgoItems = controllableAlgoItems.filter(
-    (item) => item.observation?.slate != null
-  );
-  const defaultAlgoItem = useMemo(() => {
-    const items = [makerItem, rewardsItem].filter(
-      (item): item is NonNullable<typeof item> => item !== undefined
-    );
-    const withSlate = items.filter((item) => item.observation?.slate != null);
-    const enabledWithSlate = withSlate.filter(
-      (item) => item.desiredEnabled === true
-    );
-    if (enabledWithSlate.length > 0) {
-      return (
-        enabledWithSlate.find(
-          (item) => (item.observation?.slate?.counts.active ?? 0) > 0
-        ) ??
-        enabledWithSlate.find(
-          (item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID
-        ) ??
-        enabledWithSlate[0]
-      );
-    }
-    const anyEnabled = items.find((item) => item.desiredEnabled === true);
-    if (anyEnabled) return anyEnabled;
-    if (withSlate.length > 0) {
-      return (
-        withSlate.find(
-          (item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID
-        ) ?? withSlate[0]
-      );
-    }
-    return makerItem;
-  }, [makerItem, rewardsItem]);
-  const activeAlgoItem =
-    (selectedSlateAlgorithmId
-      ? slateAlgoItems.find(
-          (item) => item.algorithmId === selectedSlateAlgorithmId
-        )
-      : undefined) ?? defaultAlgoItem;
   const activeSlate = activeAlgoItem?.observation?.slate ?? null;
+  const missingFocusedSlate =
+    algorithmList.length > 0 && activeAlgoItem !== undefined && activeSlate === null;
   const maxTargetedMarkets = useMemo(() => {
     if (!activeAlgoItem?.effectiveConfig) return null;
     if (activeAlgoItem.algorithmId === REWARDS_MAKER_ALGORITHM_ID) {
@@ -406,30 +369,6 @@ export function ExecutionActivityCard({
                 {activeSlate.selectorVersion}
               </span>
             ) : null}
-            {slateAlgoItems.length > 1 ? (
-              <ToggleGroup
-                type="single"
-                size="sm"
-                variant="outline"
-                value={activeAlgoItem?.algorithmId ?? ""}
-                onValueChange={(value) => {
-                  if (value) setSelectedSlateAlgorithmId(value);
-                }}
-                aria-label="Filter slate by algorithm"
-              >
-                {slateAlgoItems.map((item) => (
-                  <ToggleGroupItem
-                    key={item.algorithmId}
-                    value={item.algorithmId}
-                    className="px-2 text-[11px]"
-                  >
-                    {item.algorithmId === REWARDS_MAKER_ALGORITHM_ID
-                      ? "Rewards maker"
-                      : "Market maker"}
-                  </ToggleGroupItem>
-                ))}
-              </ToggleGroup>
-            ) : null}
           </div>
 
           <ToggleGroup
@@ -484,7 +423,16 @@ export function ExecutionActivityCard({
             showCopyOrigin={hasCopyOrigins}
           />
         ) : (
-          <MarketGroupsPanel
+          <>
+            {missingFocusedSlate ? (
+              <p
+                className="px-5 pt-2 text-muted-foreground text-xs"
+                role="status"
+              >
+                No slate observation for {algorithmFocusLabel(activeAlgorithmId)}.
+              </p>
+            ) : null}
+            <MarketGroupsPanel
             groups={executionData?.market_groups ?? []}
             slate={activeSlate}
             makerStatsByCondition={makerStatsByCondition}
@@ -500,6 +448,7 @@ export function ExecutionActivityCard({
             accountMode={accountMode}
             renderSelectedMarket={renderSelectedMarket}
           />
+          </>
         )}
       </CardContent>
     </Card>

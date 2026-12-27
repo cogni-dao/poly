@@ -34,6 +34,7 @@ export type AccountAlgorithmObservation = {
 export type AccountAlgorithm = {
 	assignmentId: string;
 	algorithmId: string;
+	codeVersion?: string | null;
 	desiredEnabled: boolean | null;
 	revision: number | null;
 	configStatus: "available" | "unavailable";

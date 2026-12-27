@@ -63,6 +63,10 @@ import {
 	POLY_WALLET_GRANTS_QUERY_KEY,
 	putWalletGrants,
 } from "../_api/fetchWalletGrants";
+import {
+	resolveFocusedAlgorithmId,
+	useFocusedAlgorithm,
+} from "../_hooks/useFocusedAlgorithm";
 
 type ControllableAlgorithmMeta = {
 	readonly id: PolyAccountAlgorithmId;
@@ -439,8 +443,10 @@ export function AlgorithmControlsPanel({
 	// MOBILE_FIRST: `null` uses CSS default (expanded from `sm` up, collapsed on phones)
 	// so there is zero post-mount layout shift.
 	const [collapsed, setCollapsed] = useState<boolean | null>(null);
-	const [selectedAlgorithmId, setSelectedAlgorithmId] =
-		useState<PolyAccountAlgorithmId | null>(null);
+	const {
+		focusedAlgorithmId: selectedAlgorithmId,
+		setFocusedAlgorithmId: setSelectedAlgorithmId,
+	} = useFocusedAlgorithm();
 	const [showConfigByAlgo, setShowConfigByAlgo] = useState<
 		Partial<Record<PolyAccountAlgorithmId, boolean>>
 	>({});
@@ -583,8 +589,11 @@ export function AlgorithmControlsPanel({
 			!item.algorithmId.startsWith("poly.copy-mirror."),
 	);
 
-	const activeAlgorithmId =
-		selectedAlgorithmId ?? pickDefaultAlgorithmId(controllableEntries);
+	const activeAlgorithmId = selectedAlgorithmId
+		? selectedAlgorithmId
+		: inventory.data?.algorithms
+			? resolveFocusedAlgorithmId(inventory.data.algorithms, null)
+			: pickDefaultAlgorithmId(controllableEntries);
 	const activeEntry = (controllableEntries.find(
 		(entry) => entry.meta.id === activeAlgorithmId,
 	) ?? controllableEntries[0]) as ControllableEntry;
@@ -986,6 +995,7 @@ function AlgorithmControlCard({
 					/>
 				) : (
 					<RewardsPolicyEditor
+						codeVersion={item?.codeVersion ?? null}
 						policy={parsedRewardsConfig ?? DEFAULT_REWARDS_POLICY}
 						riskUnset={!parsedRewardsConfig}
 						perOrderCapUsd={perOrderCapUsd}
@@ -1388,6 +1398,7 @@ function MakerPolicyEditor({
 }
 
 function RewardsPolicyEditor({
+	codeVersion,
 	policy,
 	riskUnset,
 	perOrderCapUsd,
@@ -1395,6 +1406,7 @@ function RewardsPolicyEditor({
 	isOn,
 	onSave,
 }: {
+	codeVersion: string | null;
 	policy: RewardsMakerControlPolicy;
 	riskUnset: boolean;
 	perOrderCapUsd: number | null;
@@ -1581,17 +1593,13 @@ function RewardsPolicyEditor({
 					<span className="text-muted-foreground text-xs uppercase tracking-wide">
 						Version
 					</span>
-					<Select value="v0" disabled>
-						<SelectTrigger
-							aria-label="Algorithm version"
-							className="min-h-10 w-full min-w-0"
-						>
-							<SelectValue />
-						</SelectTrigger>
-						<SelectContent>
-							<SelectItem value="v0">v0 · Rewards</SelectItem>
-						</SelectContent>
-					</Select>
+					<div
+						role="status"
+						aria-label="Algorithm version"
+						className="flex min-h-10 w-full min-w-0 items-center rounded-md border bg-muted/40 px-3 font-mono text-sm"
+					>
+						{codeVersion ?? "Unavailable"}
+					</div>
 				</div>
 				<div className="col-span-2 flex min-w-0 flex-col gap-1 sm:col-span-1">
 					<span className="text-muted-foreground text-xs uppercase tracking-wide">

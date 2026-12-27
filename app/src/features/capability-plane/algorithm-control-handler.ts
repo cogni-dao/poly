@@ -13,7 +13,7 @@ import {
 } from "@cogni/poly-node-contracts";
 import { sql } from "drizzle-orm";
 import type { z } from "zod";
-import { hashCanonical } from "@/features/algorithms";
+import { ALGORITHM_DEFINITIONS, hashCanonical } from "@/features/algorithms";
 import {
 	resolveMarketRankerVersion,
 	resolveRewardsRankerVersion,
@@ -111,6 +111,13 @@ export function mapMakerControlRow(
 				? `rewards-maker:${row.environment}`
 				: `market-maker:${row.environment}`,
 		algorithmId: row.algorithm_id,
+		codeVersion:
+			(
+				ALGORITHM_DEFINITIONS as Record<
+					string,
+					{ codeVersion?: string } | undefined
+				>
+			)[row.algorithm_id]?.codeVersion ?? null,
 		desiredEnabled:
 			row.desired_enabled === 1
 				? true

@@ -452,6 +452,8 @@ export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({
 			z.object({
 				assignmentId: z.string(),
 				algorithmId: z.string(),
+				/** task.1791071362: live definition `codeVersion` (null when unknown; optional for older responses). */
+				codeVersion: z.string().nullable().optional(),
 				desiredEnabled: z.boolean().nullable(),
 				revision: z.number().int().nullable(),
 				configStatus: z.enum(["available", "unavailable"]),

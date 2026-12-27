@@ -40,17 +40,13 @@ import type {
 	RewardsMakerOpenOrder,
 	RewardsMakerWeatherFloor,
 } from "../planner/plan";
+import { REWARDS_MAKER_PLANNER_DIGEST } from "./planner-digest";
 
 const DEFINITION = ALGORITHM_DEFINITIONS["poly.rewards-maker"];
 
 export const REWARDS_MAKER_RUNTIME_ALGORITHM_ID = "poly.rewards-maker" as const;
 
-export const REWARDS_MAKER_PLANNER_DIGEST = hashCanonical({
-	algorithmId: DEFINITION.algorithmId,
-	codeVersion: DEFINITION.codeVersion,
-	inputContractVersion: DEFINITION.inputContractVersion,
-	configSchemaVersion: DEFINITION.configSchemaVersion,
-});
+export { REWARDS_MAKER_PLANNER_DIGEST };
 
 export interface RewardsMakerMarketFacts {
 	readonly conditionId: string;
