@@ -18,6 +18,7 @@
  * @public
  */
 
+import { parseAbi } from "viem";
 import { POLYGON_NEG_RISK_ADAPTER } from "./polymarket.neg-risk-adapter.js";
 import { POLYGON_CONDITIONAL_TOKENS } from "./polymarket.ctf.js";
 import {
@@ -35,6 +36,11 @@ export const POLYGON_POLYMARKET_POSITION_MANAGER =
 /** Router — Protocol V2 split, merge and redeem. */
 export const POLYGON_POLYMARKET_ROUTER =
   "0x12121212006e4CD160D18e3f00711DA5c3372600" as const;
+
+/** Minimal ABI for Protocol V2 `Router.merge(bytes31,uint256)` (`0x5b63685e`, task.1791071364). */
+export const polymarketRouterMergeAbi = parseAbi([
+  "function merge(bytes31 conditionId, uint256 amount) external",
+]);
 
 /** Protocol V2 modules (own the market logic and emit `ConditionResolved`). */
 export const POLYGON_POLYMARKET_BINARY_MODULE =
@@ -71,6 +77,8 @@ export interface PolymarketProtocolEntry {
   readonly sellOperators: PolymarketNegRiskSplit<readonly Address[]>;
   /** Contract a redeem call is sent to. */
   readonly redeemTarget: PolymarketNegRiskSplit<Address>;
+  /** Contract a merge call is sent to (task.1791071364). */
+  readonly mergeTarget: PolymarketNegRiskSplit<Address>;
 }
 
 export const POLYMARKET_PROTOCOLS = {
@@ -94,6 +102,10 @@ export const POLYMARKET_PROTOCOLS = {
       standard: POLYGON_CONDITIONAL_TOKENS,
       negRisk: POLYGON_NEG_RISK_ADAPTER,
     },
+    mergeTarget: {
+      standard: POLYGON_CONDITIONAL_TOKENS,
+      negRisk: POLYGON_NEG_RISK_ADAPTER,
+    },
   },
   pm_v2: {
     protocol: "pm_v2",
@@ -110,6 +122,10 @@ export const POLYMARKET_PROTOCOLS = {
       negRisk: [POLYGON_POLYMARKET_EXCHANGE_V3],
     },
     redeemTarget: {
+      standard: POLYGON_POLYMARKET_ROUTER,
+      negRisk: POLYGON_POLYMARKET_ROUTER,
+    },
+    mergeTarget: {
       standard: POLYGON_POLYMARKET_ROUTER,
       negRisk: POLYGON_POLYMARKET_ROUTER,
     },
@@ -168,6 +184,15 @@ export function redeemTargetFor(
 ): Address {
   const { redeemTarget } = POLYMARKET_PROTOCOLS[protocol];
   return negRisk ? redeemTarget.negRisk : redeemTarget.standard;
+}
+
+/** Contract a merge for this market is sent to (task.1791071364). */
+export function mergeTargetFor(
+  protocol: PolymarketProtocol,
+  negRisk: boolean
+): Address {
+  const { mergeTarget } = POLYMARKET_PROTOCOLS[protocol];
+  return negRisk ? mergeTarget.negRisk : mergeTarget.standard;
 }
 
 // ─── Ledger from position-ID layout (zero network) ────────────────────────

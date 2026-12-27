@@ -12,6 +12,19 @@
  */
 
 export {
+  decideMerge,
+  MERGE_CENT_STEP_ATOMIC,
+  MERGE_DEFAULT_GAS_GUARD_USD,
+  MERGE_DEFAULT_MIN_SHARES_ATOMIC,
+  MERGE_DEFAULT_SAFETY_BUFFER_ATOMIC,
+  MERGE_PARTITION_BINARY,
+  type MergeDecision,
+  type MergeFlavor,
+  type MergeMalformedReason,
+  type MergePolicyInput,
+  type MergeSkipReason,
+} from "./merge.js";
+export {
   decideRedeem,
   REDEEM_PARENT_COLLECTION_ID_ZERO,
   type RedeemDecision,

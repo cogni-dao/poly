@@ -124,6 +124,11 @@ export type {
 	MarketOutcomeUpsertInput,
 } from "./market-outcomes.port";
 export type {
+	EnqueueMergeJobInput,
+	EnqueueMergeJobResult,
+	MergeJobsPort,
+} from "./merge-jobs.port";
+export type {
 	InstantQueryParams,
 	MetricsQueryPort,
 	MetricTemplate,

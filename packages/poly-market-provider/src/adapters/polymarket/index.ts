@@ -81,6 +81,7 @@ export {
   POLYGON_PUSD,
   POLYGON_USDC_E,
   polymarketCtfEventsAbi,
+  polymarketCtfMergeAbi,
   polymarketCtfPositionIdAbi,
   polymarketCtfRedeemAbi,
 } from "./polymarket.ctf.js";
@@ -170,6 +171,7 @@ export {
   ledgerFromTokenModule,
   type MarketProtocolResolution,
   type MarketProtocolUnavailableReason,
+  mergeTargetFor,
   POLYGON_POLYMARKET_AUTO_REDEEMER,
   POLYGON_POLYMARKET_BINARY_MODULE,
   POLYGON_POLYMARKET_COMBINATORIAL_MODULE,
@@ -188,6 +190,7 @@ export {
   type PolymarketNegRiskSplit,
   type PolymarketProtocol,
   type PolymarketProtocolEntry,
+  polymarketRouterMergeAbi,
   protocolFromEmitter,
   redeemTargetFor,
   type ResolveMarketProtocolOptions,

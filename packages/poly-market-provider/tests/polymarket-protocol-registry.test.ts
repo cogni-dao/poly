@@ -12,7 +12,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { getAddress } from "viem";
+import { getAddress, toEventSelector, toFunctionSelector } from "viem";
 
 import {
   buySpendersFor,
@@ -20,6 +20,7 @@ import {
   ledgerAddressFromPositionId,
   ledgerFromPositionId,
   ledgerFromTokenModule,
+  mergeTargetFor,
   POLYGON_CONDITIONAL_TOKENS,
   POLYGON_NEG_RISK_ADAPTER,
   POLYGON_POLYMARKET_AUTO_REDEEMER,
@@ -33,6 +34,10 @@ import {
   POLYGON_POLYMARKET_ROUTER,
   POLYMARKET_ORDER_FILLED_EMITTERS,
   POLYMARKET_PROTOCOLS,
+  polymarketCtfEventsAbi,
+  polymarketCtfMergeAbi,
+  polymarketNegRiskAdapterAbi,
+  polymarketRouterMergeAbi,
   protocolFromEmitter,
   redeemTargetFor,
   sellOperatorsFor,
@@ -99,17 +104,19 @@ describe("protocol registry: pinned addresses (docs.polymarket.com/resources/con
 });
 
 describe("protocol registry: per-protocol spenders, operators, redeem targets", () => {
-  it("ctf standard market: CTF exchange spender/operator, CTF redeem", () => {
+  it("ctf standard market: CTF exchange spender/operator, CTF redeem and merge", () => {
     expect(buySpendersFor("ctf", false)).toEqual([POLYGON_POLYMARKET_EXCHANGE_V2]);
     expect(sellOperatorsFor("ctf", false)).toEqual([POLYGON_POLYMARKET_EXCHANGE_V2]);
     expect(redeemTargetFor("ctf", false)).toBe(POLYGON_CONDITIONAL_TOKENS);
+    expect(mergeTargetFor("ctf", false)).toBe(POLYGON_CONDITIONAL_TOKENS);
   });
 
-  it("ctf neg-risk market: NegRisk exchange + NegRiskAdapter, adapter redeem", () => {
+  it("ctf neg-risk market: NegRisk exchange + NegRiskAdapter, adapter redeem and merge", () => {
     const expected = [POLYGON_POLYMARKET_NEG_RISK_EXCHANGE_V2, POLYGON_NEG_RISK_ADAPTER];
     expect(buySpendersFor("ctf", true)).toEqual(expected);
     expect(sellOperatorsFor("ctf", true)).toEqual(expected);
     expect(redeemTargetFor("ctf", true)).toBe(POLYGON_NEG_RISK_ADAPTER);
+    expect(mergeTargetFor("ctf", true)).toBe(POLYGON_NEG_RISK_ADAPTER);
   });
 
   it("NEG_RISK_IS_NOT_A_VENUE: pm_v2 answers are identical for neg_risk true and false", () => {
@@ -117,7 +124,29 @@ describe("protocol registry: per-protocol spenders, operators, redeem targets", 
       expect(buySpendersFor("pm_v2", negRisk)).toEqual([POLYGON_POLYMARKET_EXCHANGE_V3]);
       expect(sellOperatorsFor("pm_v2", negRisk)).toEqual([POLYGON_POLYMARKET_EXCHANGE_V3]);
       expect(redeemTargetFor("pm_v2", negRisk)).toBe(POLYGON_POLYMARKET_ROUTER);
+      expect(mergeTargetFor("pm_v2", negRisk)).toBe(POLYGON_POLYMARKET_ROUTER);
     }
+  });
+
+  it("pins merge function selectors and PositionsMerge topic0 (task.1791071364)", () => {
+    const routerMerge = polymarketRouterMergeAbi.find(
+      (item) => item.type === "function" && item.name === "merge"
+    );
+    const ctfMerge = polymarketCtfMergeAbi.find(
+      (item) => item.type === "function" && item.name === "mergePositions"
+    );
+    const negRiskMerge = polymarketNegRiskAdapterAbi.find(
+      (item) => item.type === "function" && item.name === "mergePositions"
+    );
+    const positionsMerge = polymarketCtfEventsAbi.find(
+      (item) => item.type === "event" && item.name === "PositionsMerge"
+    );
+    expect(routerMerge && toFunctionSelector(routerMerge)).toBe("0x5b63685e");
+    expect(ctfMerge && toFunctionSelector(ctfMerge)).toBe("0x9e7212ad");
+    expect(negRiskMerge && toFunctionSelector(negRiskMerge)).toBe("0xb10c5c17");
+    expect(positionsMerge && toEventSelector(positionsMerge)).toBe(
+      "0x6f13ca62553fcc2bcd2372180a43949c1e4cebba603901ede2f4e14f36b282ca"
+    );
   });
 });
 

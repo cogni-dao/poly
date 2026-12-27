@@ -981,6 +981,13 @@
       "when": 1798362871563,
       "tag": "0140_poly_wallet_rewards_payouts",
       "breakpoints": true
+    },
+    {
+      "idx": 141,
+      "version": "7",
+      "when": 1798370736952,
+      "tag": "0141_poly_merge_jobs",
+      "breakpoints": true
     }
   ]
 }

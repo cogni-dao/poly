@@ -796,6 +796,10 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 					policyname: "poly_market_delta_rows_delegated_select",
 				},
 				{
+					tablename: "poly_merge_jobs",
+					policyname: "poly_merge_jobs_select",
+				},
+				{
 					tablename: "poly_order_trades",
 					policyname: "poly_order_trades_select",
 				},

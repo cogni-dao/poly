@@ -66,6 +66,11 @@
       "import": "./dist/attribution.js",
       "default": "./dist/attribution.js"
     },
+    "./poly-merge-jobs": {
+      "types": "./dist/poly-merge-jobs.d.ts",
+      "import": "./dist/poly-merge-jobs.js",
+      "default": "./dist/poly-merge-jobs.js"
+    },
     "./poly-redeem-jobs": {
       "types": "./dist/poly-redeem-jobs.d.ts",
       "import": "./dist/poly-redeem-jobs.js",
@@ -97,7 +102,7 @@
   ],
   "scripts": {
     "build": "tsup",
-    "postbuild": "node -e \"const fs=require('fs'); for(const f of ['dist/index.js','dist/refs.js','dist/copy-trade.js','dist/position-gap.js','dist/market-delta.js','dist/poly-redeem-jobs.js','dist/trader-activity.js','dist/wallet-connections.js','dist/wallet-grants.js']){if(!fs.existsSync(f)){console.error('ERROR: '+f+' missing'); process.exit(1)}}\"",
+    "postbuild": "node -e \"const fs=require('fs'); for(const f of ['dist/index.js','dist/refs.js','dist/copy-trade.js','dist/position-gap.js','dist/market-delta.js','dist/poly-merge-jobs.js','dist/poly-redeem-jobs.js','dist/trader-activity.js','dist/wallet-connections.js','dist/wallet-grants.js']){if(!fs.existsSync(f)){console.error('ERROR: '+f+' missing'); process.exit(1)}}\"",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
