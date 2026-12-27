@@ -101,11 +101,14 @@ import {
 } from "./maker-read-gate";
 
 import {
+	ALLOWED_QUOTE_POSITION_BRANCHES,
 	type AlgorithmExposureRow,
 	type AlgorithmExposureWindows,
 	AlreadyRestingError,
 	type DecisionBatchRow,
 	type InsertPendingInput,
+	ISO_TIMESTAMPTZ_RE,
+	ISO_TIMESTAMPTZ_SQL_RE,
 	isSelfManagedQuoteAlgorithmId,
 	type LedgerCancelReason,
 	type LedgerMode,
@@ -132,12 +135,14 @@ import {
 	PositionCapReachedError,
 	type PositionIntentAggregate,
 	type QuotePendingInput,
+	REWARDS_MAKER_QUOTE_ALGORITHM_ID,
 	type RecordDecisionInput,
 	type RecordLiveFillFeeProvenanceInput,
 	type RecordLiveFillFeeProvenanceOutcome,
 	type RecordLiveFillFeeProvenanceRetryInput,
 	type RecordLiveFillFeeProvenanceRetryResult,
 	SELF_MANAGED_QUOTE_ALGORITHM_ID,
+	SELF_MANAGED_REWARDS_SWEEP_AFTER_MINUTES,
 	SELF_MANAGED_SWEEP_AFTER_MINUTES,
 	type StateSnapshot,
 	type SyncHealthSummary,
@@ -1701,7 +1706,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 	function algorithmExposureWindowsQuery(
 		db: AnyDb,
 		billingAccountId: string,
-		args: { algorithm_id: string; since: Date; night_since: Date },
+		args: {
+			algorithm_id: string;
+			since: Date;
+			night_since: Date;
+			include_rewards_maker_open?: boolean;
+		},
 	) {
 		if (!(args.night_since.getTime() >= args.since.getTime())) {
 			throw new Error("exposure_window_order");
@@ -1720,6 +1730,22 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		const tokenId = sql<
 			string | null
 		>`${polyCopyTradeFills.attributes}->>'token_id'`;
+		// task.1791071363: retain open/unsettled pre-`risk_start` `poly.rewards-maker`
+		// positions for cutover headroom while excluding settled/closed rows so they
+		// never leak past realized losses into `totalLossUsd` / `nightLossUsd`.
+		const windowFilter = args.include_rewards_maker_open
+			? sql`(
+          (${polyCopyTradeFills.algorithmId} = ${args.algorithm_id} AND ${polyCopyTradeFills.createdAt} >= ${args.since.toISOString()}::timestamptz)
+          OR (
+            ${polyCopyTradeFills.algorithmId} = ${REWARDS_MAKER_QUOTE_ALGORITHM_ID}
+            AND ${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'filled')
+            AND ${notPositionTerminal}
+          )
+        )`
+			: and(
+					eq(polyCopyTradeFills.algorithmId, args.algorithm_id),
+					gte(polyCopyTradeFills.createdAt, args.since),
+				);
 		return db
 			.select({
 				marketId: polyCopyTradeFills.marketId,
@@ -1733,8 +1759,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			.where(
 				and(
 					eq(polyCopyTradeFills.billingAccountId, billingAccountId),
-					eq(polyCopyTradeFills.algorithmId, args.algorithm_id),
-					gte(polyCopyTradeFills.createdAt, args.since),
+					windowFilter,
 				),
 			)
 			.groupBy(polyCopyTradeFills.marketId, tokenId)
@@ -1744,7 +1769,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 	async function algorithmExposureWindowsImpl(
 		db: AnyDb,
 		billingAccountId: string,
-		args: { algorithm_id: string; since: Date; night_since: Date },
+		args: {
+			algorithm_id: string;
+			since: Date;
+			night_since: Date;
+			include_rewards_maker_open?: boolean;
+		},
 	): Promise<AlgorithmExposureWindows> {
 		const rows: Array<{
 			marketId: string;
@@ -2009,7 +2039,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					? input.intent.attributes.event_title
 					: undefined,
 			end_date:
-				typeof input.intent.attributes?.end_date === "string"
+				typeof input.intent.attributes?.end_date === "string" &&
+				ISO_TIMESTAMPTZ_RE.test(input.intent.attributes.end_date)
 					? input.intent.attributes.end_date
 					: undefined,
 			game_start_time:
@@ -2025,6 +2056,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				typeof input.intent.attributes?.entry_config_hash === "string" &&
 				SHA256_TEXT.test(input.intent.attributes.entry_config_hash)
 					? input.intent.attributes.entry_config_hash
+					: undefined,
+			// task.1791071363 — strict allowlist for quote lineage branch tag.
+			position_branch:
+				typeof input.intent.attributes?.position_branch === "string" &&
+				ALLOWED_QUOTE_POSITION_BRANCHES.has(
+					input.intent.attributes.position_branch,
+				)
+					? input.intent.attributes.position_branch
 					: undefined,
 			...(lineage ?? {}),
 		};
@@ -3307,6 +3346,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			algorithm_id: string;
 			since: Date;
 			night_since: Date;
+			include_rewards_maker_open?: boolean;
 		}): Promise<AlgorithmExposureWindows> {
 			if (!args.billing_account_id || !args.created_by_user_id) {
 				throw new Error("tenant_context_required");
@@ -3318,6 +3358,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				algorithm_id: args.algorithm_id,
 				since: args.since,
 				night_since: args.night_since,
+				...(args.include_rewards_maker_open
+					? { include_rewards_maker_open: true }
+					: {}),
 			};
 			// bug.5263 — the assignment guard's risk read is admitted first.
 			// bug.5281 — one statement for both windows; the op string stays.
@@ -4041,8 +4084,24 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						),
 						// task.1791071054 — a quote session cancels its own orders; only an
 						// open row older than the grace means its session is gone.
+						// task.1791071363 — converged `position_branch = 'rewards_maker'` rows
+						// get a bounded 24h ceiling AND regex-guarded ISO `end_date + 1h` expiry grace.
 						sql`(${polyCopyTradeFills.algorithmId} IS DISTINCT FROM ${SELF_MANAGED_QUOTE_ALGORITHM_ID}
-              OR ${polyCopyTradeFills.createdAt} < now() - make_interval(mins => ${SELF_MANAGED_SWEEP_AFTER_MINUTES}))`,
+              OR (
+                COALESCE(${polyCopyTradeFills.attributes}->>'position_branch', '') <> 'rewards_maker'
+                AND ${polyCopyTradeFills.createdAt} < now() - make_interval(mins => ${SELF_MANAGED_SWEEP_AFTER_MINUTES})
+              )
+              OR (
+                ${polyCopyTradeFills.attributes}->>'position_branch' = 'rewards_maker'
+                AND (
+                  ${polyCopyTradeFills.createdAt} < now() - make_interval(mins => ${SELF_MANAGED_REWARDS_SWEEP_AFTER_MINUTES})
+                  OR CASE
+                    WHEN (${polyCopyTradeFills.attributes}->>'end_date') ~ ${ISO_TIMESTAMPTZ_SQL_RE}
+                      THEN ((${polyCopyTradeFills.attributes}->>'end_date')::timestamptz + interval '1 hour') < now()
+                    ELSE false
+                  END
+                )
+              ))`,
 					),
 				);
 			return rows.map((r) => ({

@@ -5,7 +5,10 @@ import type { LoggerPort } from "@cogni/poly-market-provider";
 import type { MakerEntry, MakerEntryScope, WriteMakerEntry } from "@/ports";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { hashCanonical } from "../../../contract";
-import { MARKET_MAKER_PLANNER_DIGEST } from "../planner-digest";
+import {
+	MARKET_MAKER_PLANNER_DIGEST,
+	plannerDigestForPolicy,
+} from "../planner-digest";
 
 export function makerEntryScope(
 	control: {
@@ -16,9 +19,14 @@ export function makerEntryScope(
 		riskStart: Date;
 	},
 	venue: "live" | "paper",
+	plannerDigest?: string,
 ): MakerEntryScope {
 	const { billingAccountId, environment, algorithmId, config, riskStart } =
 		control;
+	const policyConfig =
+		config !== null && typeof config === "object" && "config" in config
+			? (config as { config?: unknown }).config
+			: config;
 	return {
 		billingAccountId,
 		environment,
@@ -29,7 +37,10 @@ export function makerEntryScope(
 			riskStart: riskStart.toISOString(),
 			venue,
 		}),
-		plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
+		plannerDigest:
+			plannerDigest ??
+			plannerDigestForPolicy(policyConfig) ??
+			MARKET_MAKER_PLANNER_DIGEST,
 	};
 }
 

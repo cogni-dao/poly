@@ -347,30 +347,35 @@ function findLayerViolations(
 	return violations;
 }
 
-function computeGitTreeSha1Digest(dirs: readonly string[]): string {
+function computeGitTreeSha1Digest(paths: readonly string[]): string {
 	const seen = new Set<string>();
-	const entries = dirs.flatMap((dir) =>
-		readdirSync(dir).map((name) => {
-			const file = path.join(dir, name);
-			const stat = statSync(file);
-			if (!stat.isFile()) {
-				throw new Error(`digest dir must stay flat: ${file}`);
-			}
-			if (seen.has(name)) {
-				throw new Error(`duplicate digest file name: ${name}`);
-			}
-			seen.add(name);
-			const data = readFileSync(file);
-			const blob = createHash("sha1")
-				.update(Buffer.concat([Buffer.from(`blob ${data.length}\0`), data]))
-				.digest();
-			const mode = stat.mode & 0o111 ? "100755" : "100644";
-			return {
-				name,
-				bytes: Buffer.concat([Buffer.from(`${mode} ${name}\0`), blob]),
-			};
-		}),
-	);
+	const toEntry = (file: string, name: string) => {
+		const stat = statSync(file);
+		if (!stat.isFile()) {
+			throw new Error(`digest dir must stay flat: ${file}`);
+		}
+		if (seen.has(name)) {
+			throw new Error(`duplicate digest file name: ${name}`);
+		}
+		seen.add(name);
+		const data = readFileSync(file);
+		const blob = createHash("sha1")
+			.update(Buffer.concat([Buffer.from(`blob ${data.length}\0`), data]))
+			.digest();
+		const mode = stat.mode & 0o111 ? "100755" : "100644";
+		return {
+			name,
+			bytes: Buffer.concat([Buffer.from(`${mode} ${name}\0`), blob]),
+		};
+	};
+	const entries = paths.flatMap((entryPath) => {
+		if (statSync(entryPath).isFile()) {
+			return [toEntry(entryPath, path.basename(entryPath))];
+		}
+		return readdirSync(entryPath).map((name) =>
+			toEntry(path.join(entryPath, name), name),
+		);
+	});
 	entries.sort((a, b) =>
 		Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)),
 	);
@@ -934,44 +939,61 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 			),
 		).toEqual([{ name: "FOO_PLANNER_DIGEST", literalValue: null }]);
 
-		const manifest: Record<
-			string,
-			{
-				exportName: string;
-				file: string;
-				compute: () => string;
-				pattern: RegExp;
-			}
-		> = {
-			"market-maker": {
-				exportName: "MARKET_MAKER_PLANNER_DIGEST",
-				file: path.join(
-					ALGORITHMS_DIR,
-					"market-maker/runtime/planner-digest.ts",
-				),
-				// Preserves existing 40-char git tree SHA-1 pinned by live calibration windows.
-				compute: () =>
-					computeGitTreeSha1Digest([
-						path.join(ALGORITHMS_DIR, "market-maker/planner"),
-						path.join(SELECTORS_DIR, "market-ranker/rules"),
-					]),
-				pattern: /^[a-f0-9]{40}$/,
-			},
-			"rewards-maker": {
-				exportName: "REWARDS_MAKER_PLANNER_DIGEST",
-				file: path.join(
-					ALGORITHMS_DIR,
-					"rewards-maker/runtime/planner-digest.ts",
-				),
-				compute: () =>
-					computeSha256ContentDigest(
-						readFlatDirBuffers([
-							path.join(ALGORITHMS_DIR, "rewards-maker/planner"),
+		type DigestSpec = {
+			exportName: string;
+			file: string;
+			compute: () => string;
+			pattern: RegExp;
+		};
+		const manifest: Record<string, DigestSpec[]> = {
+			"market-maker": [
+				{
+					exportName: "MARKET_MAKER_PLANNER_DIGEST",
+					file: path.join(
+						ALGORITHMS_DIR,
+						"market-maker/runtime/planner-digest.ts",
+					),
+					// Preserves existing 40-char git tree SHA-1 pinned by live calibration windows.
+					compute: () =>
+						computeGitTreeSha1Digest([
+							path.join(ALGORITHMS_DIR, "market-maker/planner"),
+							path.join(SELECTORS_DIR, "market-ranker/rules"),
+						]),
+					pattern: /^[a-f0-9]{40}$/,
+				},
+				{
+					exportName: "MARKET_MAKER_REWARDS_PLANNER_DIGEST",
+					file: path.join(
+						ALGORITHMS_DIR,
+						"market-maker/runtime/planner-digest.ts",
+					),
+					// 40-char flat git tree SHA-1 over planner, rewards overlay, and rewards-ranker rules.
+					compute: () =>
+						computeGitTreeSha1Digest([
+							path.join(ALGORITHMS_DIR, "market-maker/planner"),
+							path.join(ALGORITHMS_DIR, "market-maker/rewards-overlay.ts"),
 							path.join(SELECTORS_DIR, "rewards-ranker/rules"),
 						]),
+					pattern: /^[a-f0-9]{40}$/,
+				},
+			],
+			"rewards-maker": [
+				{
+					exportName: "REWARDS_MAKER_PLANNER_DIGEST",
+					file: path.join(
+						ALGORITHMS_DIR,
+						"rewards-maker/runtime/planner-digest.ts",
 					),
-				pattern: /^sha256:[a-f0-9]{64}$/,
-			},
+					compute: () =>
+						computeSha256ContentDigest(
+							readFlatDirBuffers([
+								path.join(ALGORITHMS_DIR, "rewards-maker/planner"),
+								path.join(SELECTORS_DIR, "rewards-ranker/rules"),
+							]),
+						),
+					pattern: /^sha256:[a-f0-9]{64}$/,
+				},
+			],
 		};
 
 		for (const family of ALGORITHM_FAMILY_IDS) {
@@ -987,25 +1009,27 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 					discovered.push({ file, ...item });
 				}
 			}
-			const spec = manifest[family];
-			if (!spec) {
+			const specs = manifest[family];
+			if (!specs) {
 				expect(
 					discovered,
 					`${family} exports an unregistered *PLANNER_DIGEST`,
 				).toEqual([]);
 				continue;
 			}
-			const match = discovered.find(
-				(item) => item.file === spec.file && item.name === spec.exportName,
-			);
-			expect(
-				match,
-				`Expected ${spec.exportName} literal export in ${path.relative(APP_ROOT, spec.file)}`,
-			).toBeDefined();
-			expect(match?.literalValue).not.toBeNull();
-			expect(match?.literalValue).toMatch(spec.pattern);
-			expect(match?.literalValue).toBe(spec.compute());
-			expect(discovered).toHaveLength(1);
+			for (const spec of specs) {
+				const match = discovered.find(
+					(item) => item.file === spec.file && item.name === spec.exportName,
+				);
+				expect(
+					match,
+					`Expected ${spec.exportName} literal export in ${path.relative(APP_ROOT, spec.file)}`,
+				).toBeDefined();
+				expect(match?.literalValue).not.toBeNull();
+				expect(match?.literalValue).toMatch(spec.pattern);
+				expect(match?.literalValue).toBe(spec.compute());
+			}
+			expect(discovered).toHaveLength(specs.length);
 		}
 	});
 

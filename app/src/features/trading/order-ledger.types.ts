@@ -203,6 +203,20 @@ export function isSelfManagedQuoteAlgorithmId(
 	);
 }
 export const SELF_MANAGED_SWEEP_AFTER_MINUTES = 10;
+/**
+ * Bounded resting-order TTL ceiling for converged `position_branch = 'rewards_maker'`
+ * quotes (`task.1791071363`): calm weather orders rest across hours, never indefinitely.
+ */
+export const SELF_MANAGED_REWARDS_SWEEP_AFTER_MINUTES = 1_440;
+/** Regex guarding `attributes->>'end_date'::timestamptz` inside `findStaleOpen` and on write. */
+export const ISO_TIMESTAMPTZ_SQL_RE =
+	"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$";
+export const ISO_TIMESTAMPTZ_RE = new RegExp(ISO_TIMESTAMPTZ_SQL_RE);
+export const ALLOWED_QUOTE_POSITION_BRANCHES = new Set([
+	"market_maker",
+	"market_maker_take",
+	"rewards_maker",
+]);
 
 /**
  * One (target, algorithm, token) group of a tenant's ledger rows in one market
@@ -1236,6 +1250,8 @@ export interface OrderLedger {
 		algorithm_id: string;
 		since: Date;
 		night_since: Date;
+		/** Optional Slice B cutover safeguard: include open/unsettled `poly.rewards-maker` exposure. */
+		include_rewards_maker_open?: boolean;
 	}): Promise<AlgorithmExposureWindows>;
 
 	/** Cross-tenant candidate scan + single-row provenance writers for self-healing fee provenance (bug.5162). */

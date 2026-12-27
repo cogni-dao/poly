@@ -87,3 +87,24 @@ export {
 export * from "./presets";
 export * from "./quant-health";
 export { MARKET_MAKER_REASON_CLASSES } from "./reason-classes";
+export {
+	DEFAULT_BOOST_BAND_MAX,
+	DEFAULT_BOOST_BAND_MIN,
+	joinMarketMakerRewardsInput,
+	MARKET_MAKER_REWARDS_REASON_CLASSES,
+	MARKET_MAKER_REWARDS_REASONS,
+	type MarketMakerExternalSignals,
+	type MarketMakerRewardsBandConfig,
+	type MarketMakerRewardsConfig,
+	type MarketMakerRewardsFacts,
+	type MarketMakerRewardsFactsV2,
+	type MarketMakerRewardsInput,
+	type MarketMakerRewardsReason,
+	type MarketMakerRewardsRunFactsV2,
+	type MarketMakerWeatherFloorConfig,
+	type MarketMakerWeatherFloorFact,
+	planRewardsOverlay,
+	type RewardsOverlayPlan,
+	splitMarketMakerRewardsInput,
+	staleOwnedRewardsBids,
+} from "./rewards-overlay";

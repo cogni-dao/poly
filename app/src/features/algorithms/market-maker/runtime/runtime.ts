@@ -63,7 +63,6 @@ import {
 import {
 	MARKET_MAKER_STALE_AFTER_MS,
 	type MarketMakerAccountFacts,
-	type MarketMakerConfig,
 	type MarketMakerGameState,
 	type MarketMakerInput,
 	type MarketMakerPlan,
@@ -75,6 +74,14 @@ import {
 	MARKET_MAKER_STALE_CHECK_VERSION,
 	staleOwnedBids,
 } from "../planner/stale-bids";
+import {
+	type MarketMakerExternalSignals,
+	type MarketMakerRewardsConfig,
+	type MarketMakerRewardsFacts,
+	type MarketMakerRewardsInput,
+	planRewardsOverlay,
+	staleOwnedRewardsBids,
+} from "../rewards-overlay";
 
 /** The market facts the feed supplies, in the planner's own types. */
 export interface MarketMakerMarketFacts {
@@ -82,6 +89,12 @@ export interface MarketMakerMarketFacts {
 	/** `[outcome A, outcome B]`, same order as the assignment's tokens. */
 	readonly tokens: readonly MarketMakerTokenFacts[];
 	readonly game: MarketMakerGameState | null;
+	/** Optional rewards metadata for `config.rewardsBand` (task.1791071363). */
+	readonly rewards?: MarketMakerRewardsFacts | undefined;
+	/** Optional external signals (e.g. METAR weather floor, task.1791071363). */
+	readonly externalSignals?: MarketMakerExternalSignals | undefined;
+	/** Optional market expiry ms for non-sports expiry entry mode. */
+	readonly endDateMs?: number | null | undefined;
 }
 
 /**
@@ -105,7 +118,7 @@ export interface MarketMakerAssignment {
 	readonly createdByUserId: string;
 	readonly conditionId: string;
 	readonly tokens: readonly { tokenId: string; outcome: string }[];
-	readonly config: MarketMakerConfig;
+	readonly config: MarketMakerRewardsConfig;
 	/** Preserved from discovery/universe read so condition-only game reads retain period-gating semantics. */
 	readonly requiresLivePeriod?: boolean;
 	/**
@@ -336,6 +349,7 @@ export function createMarketMakerRuntime(
 	/** True when the latest finished read failed (the last good read is kept). */
 	let lastReadFailed = false;
 	const isV1 = deps.assignment.config.engineVersion === "v1";
+	const isRewardsBand = deps.assignment.config.rewardsBand !== undefined;
 	// The assignment is fixed for this runtime: parse the config and hash the
 	// assignment ids once, never per evaluation (bug.5283).
 	const ids = deriveAssignmentIds({
@@ -750,13 +764,28 @@ export function createMarketMakerRuntime(
 							: {}),
 					};
 				}),
-			},
+				...(facts !== null &&
+				facts.conditionId === deps.assignment.conditionId &&
+				facts.rewards !== undefined
+					? { rewards: facts.rewards }
+					: {}),
+				...(facts !== null &&
+				facts.conditionId === deps.assignment.conditionId &&
+				facts.externalSignals !== undefined
+					? { externalSignals: facts.externalSignals }
+					: {}),
+				...(facts !== null &&
+				facts.conditionId === deps.assignment.conditionId &&
+				facts.endDateMs !== undefined
+					? { endDateMs: facts.endDateMs }
+					: {}),
+			} as MarketMakerRewardsInput,
 		};
 	}
 
 	function buildDecision(
 		input: QuoteDecisionInput,
-		plannerInput: MarketMakerInput,
+		plannerInput: MarketMakerRewardsInput,
 		facts: MarketMakerMarketFacts | null,
 		staleOrderIds: ReadonlySet<string>,
 		pathKind: "evaluation" | "frame",
@@ -835,6 +864,12 @@ export function createMarketMakerRuntime(
 				limitPrice: quote.limitPrice,
 				shares: quote.shares,
 				sizeUsdc: quote.sizeUsdc,
+				...(isRewardsBand ? { positionBranch: "rewards_maker" as const } : {}),
+				...(isRewardsBand &&
+				typeof plannerInput.endDateMs === "number" &&
+				Number.isFinite(plannerInput.endDateMs)
+					? { endDate: new Date(plannerInput.endDateMs).toISOString() }
+					: {}),
 			})),
 			cancellations: (plan?.cancels ?? []).map((cancel) => ({
 				orderId: cancel.orderId,
@@ -970,6 +1005,24 @@ export function createMarketMakerRuntime(
 		frameCancels(input) {
 			if (input.ownOrders.length === 0) return null;
 			const { plannerInput, facts } = plannerInputFor(input, false);
+			if (isRewardsBand) {
+				const rewardsPlan = planRewardsOverlay(
+					plannerInput,
+					deps.assignment.config,
+				);
+				if (
+					rewardsPlan.status !== "blocked" &&
+					rewardsPlan.cancels.length === 0
+				) {
+					return null;
+				}
+				const stale = new Set(
+					staleOwnedRewardsBids(plannerInput, deps.assignment.config).map(
+						(cancel) => cancel.orderId,
+					),
+				);
+				return buildDecision(input, plannerInput, facts, stale, "frame");
+			}
 			// Cheap pure pre-check: hash and build lineage only when something
 			// would be cancelled.
 			const plan = planTwoSidedQuotes(plannerInput, deps.assignment.config);

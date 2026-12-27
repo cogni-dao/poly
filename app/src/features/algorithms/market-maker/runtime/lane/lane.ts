@@ -69,8 +69,11 @@ import {
 	MARKET_RANKER_SELECTOR_ID,
 	type MarketRankerVersion,
 	type MarketRankResult,
+	REWARDS_RANKER_SELECTOR_ID,
+	type RewardsRankerVersion,
 	rankMarketsAtVersion,
 	resolveMarketRankerVersion,
+	resolveRewardsRankerVersion,
 } from "@/features/algorithms/selectors";
 import type {
 	AssignmentHaltReason,
@@ -145,6 +148,11 @@ export type MarketMakerMarketSelector =
 			readonly sports?: readonly string[] | undefined;
 			/** Frozen market-ranker version id (task.1791071176); absent = `MARKET_RANKER_ABSENT_VERSION`. */
 			readonly version?: string | undefined;
+	  }
+	| {
+			readonly kind: "rewards_ranked_universe";
+			readonly version?: string | undefined;
+			readonly scoringSlotCapUsd?: number | undefined;
 	  };
 
 export interface ResolvedMarketMakerLane {
@@ -1278,11 +1286,16 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const guard = deps.guard;
 	const tickEveryMs = guard ? Math.min(everyMs, guard.pollEveryMs) : everyMs;
 	const selector = deps.lane.market;
+	const isRewardsUniverse = selector.kind === "rewards_ranked_universe";
 	// task.1791071225 — one switch for every live-phase branch; the other selector
 	// kinds are specialized canaries and keep the start-of-game entry.
 	const liveEntry =
 		deps.lane.config.entryPhase === "live" &&
 		selector.kind === "ranked_universe";
+	// task.1791071363 — non-sports expiry entry mode scoped strictly to rewards universe.
+	const rewardsEntry =
+		deps.lane.config.entryPhase === "always_open_until_expiry" &&
+		isRewardsUniverse;
 	// task.1791071176: the account's frozen market-ranker version drives every
 	// rank of this lane (live rank, prepare, slot yield). Other selector kinds
 	// rank prepare order under the absent pin. The boot refuses an unknown id.
@@ -1292,9 +1305,17 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	if (!resolvedRankerVersion) {
 		throw new Error("market-maker lane: unknown market-ranker version");
 	}
+	const resolvedRewardsRankerVersion: RewardsRankerVersion | null =
+		isRewardsUniverse ? resolveRewardsRankerVersion(selector.version) : null;
+	if (isRewardsUniverse && !resolvedRewardsRankerVersion) {
+		throw new Error("market-maker lane: unknown rewards-ranker version");
+	}
 	const rankerVersion: MarketRankerVersion = resolvedRankerVersion;
-	const selectorVersion =
-		selector.kind === "ranked_universe" ? rankerVersion.id : null;
+	const selectorVersion = isRewardsUniverse
+		? (resolvedRewardsRankerVersion?.id ?? null)
+		: selector.kind === "ranked_universe"
+			? rankerVersion.id
+			: null;
 	const sportAllowlist =
 		selector.kind === "ranked_universe" &&
 		selector.sports !== undefined &&
@@ -1309,7 +1330,9 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const maxMarkets = marketMakerSlateSize(
 		selector.kind === "ranked_universe"
 			? Math.min(selector.liveSlots, deps.lane.maxMarkets ?? selector.liveSlots)
-			: deps.lane.maxMarkets,
+			: isRewardsUniverse
+				? Math.min(10, deps.lane.maxMarkets ?? 2)
+				: deps.lane.maxMarkets,
 		deps.lane.venue,
 	);
 	const log = deps.logger.child({
@@ -2752,21 +2775,23 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const ranked =
 			selector.kind === "ranked_universe"
 				? rankedUniverse
-				: selector.kind === "live_soccer_then_nba"
-					? listLiveCanaryMarkets(specialized, selectionTime).map(
-							(m) => m.conditionId,
-						)
-					: selector.kind === "live_nba_moneyline_and_total"
-						? listLiveNbaMoneylinesAndTotals(specialized, selectionTime).map(
+				: selector.kind === "rewards_ranked_universe"
+					? []
+					: selector.kind === "live_soccer_then_nba"
+						? listLiveCanaryMarkets(specialized, selectionTime).map(
 								(m) => m.conditionId,
 							)
-						: selector.kind === "first_live_nba_moneyline"
-							? listLiveNbaMoneylines(specialized, selectionTime).map(
+						: selector.kind === "live_nba_moneyline_and_total"
+							? listLiveNbaMoneylinesAndTotals(specialized, selectionTime).map(
 									(m) => m.conditionId,
 								)
-							: universe.eligible
-									.map((m) => m.conditionId)
-									.filter((id) => id === selector.conditionId);
+							: selector.kind === "first_live_nba_moneyline"
+								? listLiveNbaMoneylines(specialized, selectionTime).map(
+										(m) => m.conditionId,
+									)
+								: universe.eligible
+										.map((m) => m.conditionId)
+										.filter((id) => id === selector.conditionId);
 		const rankIndex = new Map(
 			ranked.map((rankedId, index) => [rankedId, index]),
 		);
@@ -2930,8 +2955,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				selector_id:
 					selector.kind === "ranked_universe"
 						? MARKET_RANKER_SELECTOR_ID
-						: null,
+						: selector.kind === "rewards_ranked_universe"
+							? REWARDS_RANKER_SELECTOR_ID
+							: null,
 				selector_version: selectorVersion,
+				...(rewardsEntry ? { rewards_entry: true } : {}),
 				committed_entries: [...witnesses.values()].flatMap((entry) => {
 					const at = committedAt.get(entry);
 					return at === undefined

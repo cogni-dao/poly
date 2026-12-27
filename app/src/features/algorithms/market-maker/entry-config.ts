@@ -21,8 +21,10 @@ import type { MarketMakerConfig } from "./planner/plan";
 /**
  * `live`: the lane may enter a game already in play (an arm experiment;
  * an account that leaves it unset keeps the start-of-game entry).
+ * `always_open_until_expiry`: non-sports expiry pools (task.1791071363) skip
+ * sports pre-start/period gating and quote until `minHoursToExpiry`.
  */
-export type MarketMakerEntryPhase = "live";
+export type MarketMakerEntryPhase = "live" | "always_open_until_expiry";
 
 export type MarketMakerEntryConfig = MarketMakerConfig & {
 	readonly entryPhase?: MarketMakerEntryPhase | undefined;

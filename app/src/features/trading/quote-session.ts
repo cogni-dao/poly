@@ -237,6 +237,14 @@ export interface QuoteOrderIntent {
 	readonly limitPrice: number;
 	readonly shares: number;
 	readonly sizeUsdc: number;
+	/** Optional order lineage tag (e.g. `"rewards_maker"` vs `"market_maker"`, task.1791071363). */
+	readonly positionBranch?:
+		| "market_maker"
+		| "market_maker_take"
+		| "rewards_maker"
+		| undefined;
+	/** Optional ISO expiry timestamp for bounded `findStaleOpen` grace (`rewards_maker`, task.1791071363). */
+	readonly endDate?: string | undefined;
 }
 
 export interface QuoteCancelDirective {
@@ -2871,6 +2879,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				quote_level: String(order.level),
 				placement_meta: order.placementMeta,
 				...carried.lineage,
+				...(order.positionBranch
+					? { position_branch: order.positionBranch }
+					: {}),
+				...(order.endDate ? { end_date: order.endDate } : {}),
 				...(decision.entryConfigHash
 					? { entry_config_hash: decision.entryConfigHash }
 					: {}),
@@ -3729,7 +3741,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					(r): r is PromiseRejectedResult =>
 						r.status === "rejected" && !(r.reason instanceof CancelFailedError),
 				) ??
-				settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+				settled.find(
+					(r): r is PromiseRejectedResult => r.status === "rejected",
+				);
 			if (failure) throw failure.reason;
 		}
 		if (stopping) return;

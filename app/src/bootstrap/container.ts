@@ -2866,7 +2866,15 @@ function createContainer(): Container {
 							if (market) await gammaMetadata.record([market]);
 							return market;
 						};
-						const scope = laneModule.makerEntryScope(control, laneVenue);
+						const policyPlannerDigest = digest.plannerDigestForPolicy(
+							(control.config as { config?: unknown } | null)?.config ??
+								control.config,
+						);
+						const scope = laneModule.makerEntryScope(
+							control,
+							laneVenue,
+							policyPlannerDigest,
+						);
 						// bug.5306: every On boot restores the games admitted since the last
 						// enable; a fresh enable has no row at or above its own revision.
 						const restoreEntries = control.desiredEnabled
@@ -2903,13 +2911,19 @@ function createContainer(): Container {
 							// task.1791071081 — the ranked universe, with truncation reported.
 							// task.1791071173 — through the process-wide shared source.
 							listUniverse: (window) =>
-								resolvedLane.market.kind === "ranked_universe" ||
-								resolvedLane.market.kind === "condition"
-									? sportsUniverse.read(window)
-									: gamma.readSelectedUniverse(
-											window,
-											resolvedLane.market.kind,
-										),
+								resolvedLane.market.kind === "rewards_ranked_universe"
+									? Promise.resolve({
+											markets: [],
+											truncatedByType: {},
+											pageCapRows: null,
+										})
+									: resolvedLane.market.kind === "ranked_universe" ||
+											resolvedLane.market.kind === "condition"
+										? sportsUniverse.read(window)
+										: gamma.readSelectedUniverse(
+												window,
+												resolvedLane.market.kind,
+											),
 							listGameMarkets: (window) =>
 								resolvedLane.market.kind === "ranked_universe"
 									? sportsUniverse.read(window).then((read) => read.markets)
@@ -3064,13 +3078,13 @@ function createContainer(): Container {
 									// task.1791071082 — the executor above is bound to laneVenue.
 									executionMode: laneVenue,
 									implementationRevision: revision,
-									plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
+									plannerDigest: policyPlannerDigest,
 									logger: providerLog,
 									cancelAggregator,
 								});
 							},
 							logger: providerLog,
-							plannerDigest: digest.MARKET_MAKER_PLANNER_DIGEST,
+							plannerDigest: policyPlannerDigest,
 							onSlate: (snapshot) =>
 								controlRuntime.reportSlate(
 									billingAccountId,

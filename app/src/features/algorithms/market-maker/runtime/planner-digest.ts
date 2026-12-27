@@ -24,3 +24,25 @@
 
 export const MARKET_MAKER_PLANNER_DIGEST =
 	"fffc2272a650cf86236268a423902737dba1333d";
+
+/**
+ * Planner digest when `config.rewardsBand` is active (`task.1791071363`):
+ * flat git tree hash over `market-maker/planner/*.ts`,
+ * `market-maker/rewards-overlay.ts`, and `selectors/rewards-ranker/rules/*.ts`.
+ * Verified by `app/tests/unit/features/algorithms/market-maker-rewards-overlay.test.ts`.
+ */
+export const MARKET_MAKER_REWARDS_PLANNER_DIGEST =
+	"4ad7390bf17b41b10cefd5b6d7b2bea806ff4897";
+
+/** Select the active planner digest without changing sports `RN1_V2` identity. */
+export function plannerDigestForPolicy(config: unknown): string {
+	if (
+		config !== null &&
+		typeof config === "object" &&
+		"rewardsBand" in config &&
+		(config as { rewardsBand?: unknown }).rewardsBand !== undefined
+	) {
+		return MARKET_MAKER_REWARDS_PLANNER_DIGEST;
+	}
+	return MARKET_MAKER_PLANNER_DIGEST;
+}

@@ -31,13 +31,38 @@ export type PolyAccountAlgorithmId = z.infer<
 	typeof PolyAccountAlgorithmIdSchema
 >;
 
+export const MarketMakerRewardsBandSchema = z
+	.object({
+		quoteOffsetFraction: z.number().gt(0).lt(0.95).default(0.35),
+		maxQuoteOffsetCents: z.number().positive().max(25).default(1.5),
+		staleBookMs: z.number().int().min(5_000).max(120_000).default(45_000),
+		requoteTicks: z.number().int().min(1).max(10).default(2),
+		minHoursToExpiry: z.number().positive().max(72).default(2),
+		skewEnabled: z.boolean().optional(),
+	})
+	.strict();
+
+export type MarketMakerRewardsBandConfig = z.infer<
+	typeof MarketMakerRewardsBandSchema
+>;
+
+export const MarketMakerWeatherFloorSchema = z
+	.object({
+		enabled: z.boolean().default(true),
+	})
+	.strict();
+
+export type MarketMakerWeatherFloorConfig = z.infer<
+	typeof MarketMakerWeatherFloorSchema
+>;
+
 export const MarketMakerPlannerConfigSchema = z
 	.object({
 		observationSlots: z.number().int().min(1).max(50).optional(),
 		lookaheadMs: z.number().int().min(60_000).max(86_400_000).optional(),
 		firstEntryWindowMs: z.number().int().min(1_000).max(60_000).optional(),
-		// Lane-only entry phase (task.1791071225); absent = start-of-game entry.
-		entryPhase: z.literal("live").optional(),
+		// Lane-only entry phase (task.1791071225, task.1791071363); absent = start-of-game entry.
+		entryPhase: z.enum(["live", "always_open_until_expiry"]).optional(),
 		// Lane-only game-read hold (bug.5275): 1 keeps the last good game read across one
 		// failed poll; absent or 0 = today's behaviour. Other values are rejected here.
 		gameMissedPollsHeld: z.union([z.literal(0), z.literal(1)]).optional(),
@@ -67,6 +92,10 @@ export const MarketMakerPlannerConfigSchema = z
 		takerHedgeBandShares: z.number().min(0).max(10_000).optional(),
 		// Hedge-cap basis (bug.5273); absent = whole-token VWAP.
 		hedgeCapBasis: z.literal("unmatched").optional(),
+		// Opt-in Liquidity Rewards overlay (task.1791071363); absent = unchanged sports planner.
+		rewardsBand: MarketMakerRewardsBandSchema.optional(),
+		// Opt-in METAR T_max cancel shield (task.1791071363); observations stay input facts.
+		weatherFloor: MarketMakerWeatherFloorSchema.optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
@@ -121,6 +150,31 @@ export const MarketMakerPlannerConfigSchema = z
 			});
 		}
 		if (
+			cfg.rewardsBand !== undefined &&
+			(cfg.engineVersion !== "v2" ||
+				cfg.hedgeCapBasis !== "unmatched" ||
+				cfg.maxHedgePairSum === undefined)
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["rewardsBand"],
+				message:
+					'rewardsBand requires engineVersion "v2", hedgeCapBasis "unmatched", and maxHedgePairSum',
+			});
+		}
+		if (
+			cfg.weatherFloor !== undefined &&
+			cfg.rewardsBand === undefined &&
+			cfg.entryPhase !== "always_open_until_expiry"
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["weatherFloor"],
+				message:
+					'weatherFloor requires rewardsBand or entryPhase "always_open_until_expiry"',
+			});
+		}
+		if (
 			cfg.minFairPrice !== undefined &&
 			cfg.maxFairPrice !== undefined &&
 			cfg.minFairPrice >= cfg.maxFairPrice
@@ -166,6 +220,18 @@ export const MarketMakerMarketSelectorSchema = z.discriminatedUnion("kind", [
 			 * the app refuses an id its build does not ship (`config_invalid`).
 			 */
 			version: z.string().trim().min(1).max(64).optional(),
+		})
+		.strict(),
+	z
+		.object({
+			kind: z.literal("rewards_ranked_universe"),
+			version: z.string().trim().min(1).max(64).optional(),
+			scoringSlotCapUsd: z
+				.number()
+				.finite()
+				.min(0.01)
+				.max(1_000_000)
+				.optional(),
 		})
 		.strict(),
 ]);
@@ -248,7 +314,12 @@ export const RewardsMakerMarketSelectorSchema = z.discriminatedUnion("kind", [
 		.object({
 			kind: z.literal("rewards_ranked_universe"),
 			version: z.string().trim().min(1).max(64).optional(),
-			scoringSlotCapUsd: z.number().finite().min(0.01).max(1_000_000).optional(),
+			scoringSlotCapUsd: z
+				.number()
+				.finite()
+				.min(0.01)
+				.max(1_000_000)
+				.optional(),
 		})
 		.strict(),
 	z
