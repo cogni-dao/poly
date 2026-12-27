@@ -218,6 +218,31 @@ export interface AlgorithmMarketTraceDataQuality {
 	readonly restingOrdersTruncated: boolean;
 }
 
+export type AlgorithmTracePositionDirection =
+	| "up"
+	| "down"
+	| "locked_profit"
+	| "locked_loss"
+	| "flat";
+
+export interface AlgorithmTracePositionStep {
+	readonly tsMs: number;
+	readonly sharesA: number;
+	readonly sharesB: number;
+	readonly costUsdcA: number;
+	readonly costUsdcB: number;
+	readonly realizedPnlUsdc: number;
+	readonly feesUsdc: number;
+	readonly feesComplete: boolean;
+	readonly basisComplete: boolean;
+	readonly matchedShares: number;
+	readonly netDeltaShares: number;
+	readonly preferredDirection: AlgorithmTracePositionDirection;
+	readonly breakevenProbA: number | null;
+	readonly pnlAtYesWinUsdc: number;
+	readonly pnlAtNoWinUsdc: number;
+}
+
 export interface AlgorithmMarketTrace {
 	readonly schemaVersion: "algo-market-trace/v1";
 	readonly algorithmId: string;
@@ -237,6 +262,7 @@ export interface AlgorithmMarketTrace {
 	readonly markers: readonly AlgorithmTraceMarker[];
 	readonly lines: readonly AlgorithmTraceLine[];
 	readonly zones: readonly AlgorithmTraceZone[];
+	readonly positionTimeline?: readonly AlgorithmTracePositionStep[] | undefined;
 	readonly summary: AlgorithmMarketTraceSummary;
 	readonly dataQuality: AlgorithmMarketTraceDataQuality;
 }

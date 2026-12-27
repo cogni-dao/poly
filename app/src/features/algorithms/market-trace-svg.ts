@@ -13,6 +13,7 @@
  * @public
  */
 
+import { computeTrackingPnlAtPrice } from "./market-trace-position";
 import {
 	type AlgorithmMarketTrace,
 	type AlgorithmTraceLine,
@@ -172,7 +173,7 @@ function shortLineTag(
 		: line.tokenId !== null && line.tokenId === tokenIds[0]
 			? "A"
 			: "";
-	const sellMark = line.side === "SELL" ? "S " : "";
+	const verb = line.side === "SELL" ? "Ask" : "Bid";
 	const equiv = isSecondary ? ` (≡${formatCentsTag(line.chartProbA)})` : "";
 	switch (line.kind) {
 		case "vwap_a":
@@ -180,9 +181,9 @@ function shortLineTag(
 		case "vwap_b_equiv":
 			return `VWAP B≡${formatCentsTag(line.chartProbA)} (${px})`;
 		case "resting_order":
-			return `REST ${sellMark}${leg ? `${leg} ` : ""}${px}${equiv}`;
+			return `${verb} ${leg ? `${leg} ` : ""}${px}${equiv}`;
 		case "desired_quote":
-			return `PLAN ${sellMark}${leg ? `${leg} ` : ""}${px}${equiv}`;
+			return `Plan ${verb} ${leg ? `${leg} ` : ""}${px}${equiv}`;
 		case "desired_hedge_target":
 			return `HEDGE ≡${formatCentsTag(line.chartProbA)}`;
 		case "desired_sell":
@@ -236,8 +237,15 @@ export function renderAlgorithmMarketTraceSvg(
 	const padTop = TRACE_SVG_LAYOUT.padTop;
 	const padBottom = TRACE_SVG_LAYOUT.padBottom;
 	const padRight = TRACE_SVG_LAYOUT.padRight;
+	const timeline = trace.positionTimeline ?? [];
+	const hasPnlSubpane = timeline.length > 0;
+	const pnlSubpaneH = hasPnlSubpane ? 48 : 0;
+	const pnlGap = hasPnlSubpane ? 10 : 0;
 	const totalPlotW = Math.max(120, width - padLeft - padRight);
-	const plotH = Math.max(100, height - padTop - padBottom);
+	const plotH = Math.max(
+		100,
+		height - padTop - padBottom - pnlSubpaneH - pnlGap,
+	);
 	const histW = totalPlotW * TRACE_SVG_LAYOUT.historyFraction;
 	const nowX = padLeft + histW;
 	const rightEdgeX = padLeft + totalPlotW;
@@ -275,6 +283,85 @@ export function renderAlgorithmMarketTraceSvg(
 	parts.push(
 		`<rect x="${fmt(nowX)}" y="${fmt(padTop)}" width="${fmt(futureW)}" height="${fmt(plotH)}" fill="${FUTURE_BG}"/>`,
 	);
+
+	// TradingView stepped Position Box (anchored strictly from each step's entry tsMs -> next step / NOW)
+	if (hasPnlSubpane) {
+		for (let i = 0; i < timeline.length; i++) {
+			const step = timeline[i];
+			if (!step || step.preferredDirection === "flat") continue;
+			const nextStep = timeline[i + 1];
+			const x1 = Math.max(padLeft, xForTs(step.tsMs));
+			const x2 = nextStep
+				? Math.min(nowX, Math.max(x1, xForTs(nextStep.tsMs)))
+				: nowX;
+			const boxW = x2 - x1;
+			if (boxW < 0.5) continue;
+
+			if (
+				step.preferredDirection === "locked_profit" ||
+				step.preferredDirection === "locked_loss"
+			) {
+				const isProfit = step.preferredDirection === "locked_profit";
+				parts.push(
+					`<rect x="${fmt(x1)}" y="${fmt(padTop)}" width="${fmt(boxW)}" height="${fmt(plotH)}" fill="${isProfit ? "rgba(34,197,94,0.12)" : "rgba(244,63,94,0.12)"}"/>`,
+				);
+				continue;
+			}
+
+			const rawBe = step.breakevenProbA;
+			if (rawBe === null || !Number.isFinite(rawBe)) continue;
+			if (rawBe < 0 || rawBe > 1) {
+				// Guaranteed profit or loss across [0, 1] — never clamp to a fake breakeven line!
+				const isAlwaysProfit =
+					(step.preferredDirection === "up" && rawBe < 0) ||
+					(step.preferredDirection === "down" && rawBe > 1);
+				parts.push(
+					`<rect x="${fmt(x1)}" y="${fmt(padTop)}" width="${fmt(boxW)}" height="${fmt(plotH)}" fill="${isAlwaysProfit ? "rgba(34,197,94,0.11)" : "rgba(244,63,94,0.11)"}"/>`,
+				);
+				continue;
+			}
+
+			const yBe = yForProb(rawBe);
+			const greenTop = step.preferredDirection === "up" ? padTop : yBe;
+			const greenH =
+				step.preferredDirection === "up"
+					? Math.max(0, yBe - padTop)
+					: Math.max(0, padTop + plotH - yBe);
+			const redTop = step.preferredDirection === "up" ? yBe : padTop;
+			const redH =
+				step.preferredDirection === "up"
+					? Math.max(0, padTop + plotH - yBe)
+					: Math.max(0, yBe - padTop);
+
+			if (greenH > 0) {
+				parts.push(
+					`<rect x="${fmt(x1)}" y="${fmt(greenTop)}" width="${fmt(boxW)}" height="${fmt(greenH)}" fill="rgba(34,197,94,0.14)"/>`,
+				);
+			}
+			if (redH > 0) {
+				parts.push(
+					`<rect x="${fmt(x1)}" y="${fmt(redTop)}" width="${fmt(boxW)}" height="${fmt(redH)}" fill="rgba(244,63,94,0.12)"/>`,
+				);
+			}
+			parts.push(
+				`<line x1="${fmt(x1)}" y1="${fmt(yBe)}" x2="${fmt(x2)}" y2="${fmt(yBe)}" stroke="rgba(226,232,240,0.68)" stroke-width="1.2"/>`,
+			);
+			// Dashed diagonal from active entry breakeven to live endpoint on the last step
+			if (!nextStep && trace.currentMidA !== null) {
+				const yLive = yForProb(trace.currentMidA);
+				const livePnl = computeTrackingPnlAtPrice(step, trace.currentMidA);
+				const diagColor =
+					livePnl >= 0 ? "rgba(134,239,172,0.8)" : "rgba(253,164,175,0.8)";
+				parts.push(
+					`<line x1="${fmt(x1)}" y1="${fmt(yBe)}" x2="${fmt(nowX)}" y2="${fmt(yLive)}" stroke="${diagColor}" stroke-width="1.1" stroke-dasharray="4 3"/>`,
+				);
+				// Right-edge compact BE badge inside future margin when space allows
+				parts.push(
+					`<text x="${fmt(nowX + 6)}" y="${fmt(Math.max(padTop + 10, Math.min(padTop + plotH - 6, yBe - 3)))}" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="600">BE ${escapeXml(formatCentsTag(rawBe))}</text>`,
+				);
+			}
+		}
+	}
 
 	// Highlighted zones (rendered behind grid and price traces) with de-overlapped labels
 	const placedZoneLabels: Array<{ scope: "full" | "future"; y: number }> = [];
@@ -361,6 +448,9 @@ export function renderAlgorithmMarketTraceSvg(
 	}
 
 	// X-axis UTC ticks inside history window
+	const axisLabelY = hasPnlSubpane
+		? padTop + plotH + pnlGap + pnlSubpaneH + 14
+		: padTop + plotH + 15;
 	const tickCount = 4;
 	for (let i = 1; i <= tickCount; i++) {
 		const frac = i / (tickCount + 1);
@@ -370,10 +460,12 @@ export function renderAlgorithmMarketTraceSvg(
 			`<line x1="${fmt(x)}" y1="${fmt(padTop)}" x2="${fmt(x)}" y2="${fmt(padTop + plotH)}" stroke="rgba(148,163,184,0.06)" stroke-width="1"/>`,
 		);
 		parts.push(
-			`<text x="${fmt(x)}" y="${fmt(padTop + plotH + 15)}" fill="${LABEL_COLOR}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" text-anchor="middle">${escapeXml(formatTraceUtcAxis(ts, spanMs))}</text>`,
+			`<text x="${fmt(x)}" y="${fmt(axisLabelY)}" fill="${LABEL_COLOR}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" text-anchor="middle">${escapeXml(formatTraceUtcAxis(ts, spanMs))}</text>`,
 		);
 	}
 
+	// Secondary line dims slightly when the TradingView position box is active
+	const secondaryOpacity = hasPnlSubpane ? "0.42" : "0.82";
 	// Price curves clipped to history region
 	if (trace.priceSeries.length >= 2) {
 		const primaryCoords = trace.priceSeries.map(
@@ -391,7 +483,7 @@ export function renderAlgorithmMarketTraceSvg(
 		parts.push(`<g clip-path="url(#${clipHistId})">`);
 		parts.push(`<path d="${areaD}" fill="url(#${gradId})"/>`);
 		parts.push(
-			`<polyline points="${secondaryCoords.join(" ")}" fill="none" stroke="${SECONDARY_HEX}" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" opacity="0.82"/>`,
+			`<polyline points="${secondaryCoords.join(" ")}" fill="none" stroke="${SECONDARY_HEX}" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" opacity="${secondaryOpacity}"/>`,
 		);
 		parts.push(
 			`<polyline points="${primaryCoords.join(" ")}" fill="none" stroke="${PRIMARY_HEX}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>`,
@@ -499,13 +591,13 @@ export function renderAlgorithmMarketTraceSvg(
 		`<line x1="${fmt(nowX)}" y1="${fmt(padTop)}" x2="${fmt(nowX)}" y2="${fmt(padTop + plotH)}" stroke="${NOW_COLOR}" stroke-width="1.2" stroke-dasharray="4 3"/>`,
 	);
 	parts.push(
-		`<rect x="${fmt(nowX - 18)}" y="${fmt(padTop + plotH + 4)}" width="36" height="15" rx="3" fill="rgba(56,189,248,0.16)" stroke="rgba(56,189,248,0.45)" stroke-width="0.8"/>`,
+		`<rect x="${fmt(nowX - 18)}" y="${fmt(axisLabelY - 11)}" width="36" height="15" rx="3" fill="rgba(56,189,248,0.16)" stroke="rgba(56,189,248,0.45)" stroke-width="0.8"/>`,
 	);
 	parts.push(
-		`<text x="${fmt(nowX)}" y="${fmt(padTop + plotH + 14.5)}" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" text-anchor="middle">NOW</text>`,
+		`<text x="${fmt(nowX)}" y="${fmt(axisLabelY - 0.5)}" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" text-anchor="middle">NOW</text>`,
 	);
 	parts.push(
-		`<text x="${fmt(nowX + futureW / 2)}" y="${fmt(padTop + plotH + 15)}" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" text-anchor="middle" opacity="0.8">STANDING / TARGET</text>`,
+		`<text x="${fmt(nowX + futureW / 2)}" y="${fmt(axisLabelY)}" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" text-anchor="middle" opacity="0.8">STANDING / TARGET</text>`,
 	);
 
 	// Current live dot at NOW divider
@@ -613,6 +705,71 @@ export function renderAlgorithmMarketTraceSvg(
 	parts.push(
 		`<text x="${fmt(padLeft)}" y="${fmt(height - 7)}" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5">algo-market-trace/v1 · deterministic SVG</text>`,
 	);
+
+	// Synced Tracking P&L ($) sub-pane below the probability plot
+	if (hasPnlSubpane) {
+		const pTop = padTop + plotH + pnlGap;
+		const pBot = pTop + pnlSubpaneH;
+		const pPts: Array<{ x: number; y: number; pnl: number }> = [];
+		let sIdx = 0;
+		for (const pt of trace.priceSeries) {
+			while (
+				sIdx + 1 < timeline.length &&
+				(timeline[sIdx + 1]?.tsMs ?? Infinity) <= pt.tsMs
+			) {
+				sIdx += 1;
+			}
+			const step = timeline[sIdx];
+			if (!step || pt.tsMs < (timeline[0]?.tsMs ?? 0)) {
+				pPts.push({ x: xForTs(pt.tsMs), y: 0, pnl: 0 });
+				continue;
+			}
+			pPts.push({
+				x: xForTs(pt.tsMs),
+				y: 0,
+				pnl: computeTrackingPnlAtPrice(step, pt.mid),
+			});
+		}
+		if (pPts.length === 0 && trace.currentMidA !== null) {
+			const lastStep = timeline[timeline.length - 1];
+			if (lastStep) {
+				const liveVal = computeTrackingPnlAtPrice(lastStep, trace.currentMidA);
+				pPts.push({ x: xForTs(lastStep.tsMs), y: 0, pnl: liveVal });
+				pPts.push({ x: nowX, y: 0, pnl: liveVal });
+			}
+		}
+		const maxAbs = Math.max(1, ...pPts.map((p) => Math.abs(p.pnl)));
+		const yForPnl = (v: number) =>
+			pTop + pnlSubpaneH / 2 - (v / maxAbs) * (pnlSubpaneH / 2 - 6);
+		const zeroY = yForPnl(0);
+		parts.push(
+			`<rect x="${fmt(padLeft)}" y="${fmt(pTop)}" width="${fmt(totalPlotW)}" height="${fmt(pnlSubpaneH)}" rx="4" fill="rgba(15,23,42,0.55)" stroke="rgba(148,163,184,0.12)" stroke-width="0.8"/>`,
+		);
+		parts.push(
+			`<line x1="${fmt(padLeft)}" y1="${fmt(zeroY)}" x2="${fmt(rightEdgeX)}" y2="${fmt(zeroY)}" stroke="rgba(148,163,184,0.28)" stroke-width="0.8" stroke-dasharray="2 3"/>`,
+		);
+		parts.push(
+			`<text x="${fmt(padLeft + 6)}" y="${fmt(pTop + 10)}" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8" font-weight="600">TRACKING P&amp;L</text>`,
+		);
+		if (pPts.length >= 2) {
+			const lastPnl = pPts[pPts.length - 1]?.pnl ?? 0;
+			const strokeColor = lastPnl >= 0 ? "#22c55e" : "#f43f5e";
+			const fillColor =
+				lastPnl >= 0 ? "rgba(34,197,94,0.18)" : "rgba(244,63,94,0.18)";
+			const coords = pPts.map((p) => `${fmt(p.x)},${fmt(yForPnl(p.pnl))}`);
+			const firstX = pPts[0]?.x ?? padLeft;
+			const lastX = pPts[pPts.length - 1]?.x ?? nowX;
+			const areaD = `M${fmt(firstX)},${fmt(zeroY)} L${coords.join(" L")} L${fmt(lastX)},${fmt(zeroY)} Z`;
+			parts.push(`<path d="${areaD}" fill="${fillColor}"/>`);
+			parts.push(
+				`<polyline points="${coords.join(" ")}" fill="none" stroke="${strokeColor}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>`,
+			);
+			const sign = lastPnl > 0 ? "+" : lastPnl < 0 ? "-" : "";
+			parts.push(
+				`<text x="${fmt(rightEdgeX + 10)}" y="${fmt((pTop + pBot) / 2 + 3.5)}" fill="${strokeColor}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">${escapeXml(`${sign}$${Math.abs(lastPnl).toFixed(2)}`)}</text>`,
+			);
+		}
+	}
 
 	parts.push("</svg>");
 	return parts.join("");

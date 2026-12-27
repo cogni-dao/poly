@@ -24,6 +24,15 @@ export {
 	marketMakerPlugin,
 } from "./market-maker";
 export {
+	computeTrackingPnlAtPrice,
+	DEFAULT_ORDER_DEDUPE_TOLERANCE,
+	dedupeDesiredQuotesAgainstResting,
+	findActivePositionStep,
+	formatPositionDirectionSummary,
+	formatStandingOrderLabel,
+	replayPositionTimeline,
+} from "./market-trace-position";
+export {
 	formatTraceUtcAxis,
 	type RenderTraceSvgOptions,
 	renderAlgorithmMarketTraceSvg,

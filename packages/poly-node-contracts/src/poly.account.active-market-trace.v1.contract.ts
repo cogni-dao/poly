@@ -109,6 +109,51 @@ export const PolyAlgorithmTraceZoneSchema = z.object({
 	label: z.string().nullable(),
 });
 
+export const PolyAlgorithmTracePositionDirectionSchema = z.enum([
+	"up",
+	"down",
+	"locked_profit",
+	"locked_loss",
+	"flat",
+]);
+export type PolyAlgorithmTracePositionDirection = z.infer<
+	typeof PolyAlgorithmTracePositionDirectionSchema
+>;
+
+export const PolyAlgorithmTracePositionStepSchema = z.object({
+	tsMs: z.number(),
+	sharesA: z.number(),
+	sharesB: z.number(),
+	costUsdcA: z.number(),
+	costUsdcB: z.number(),
+	realizedPnlUsdc: z.number(),
+	feesUsdc: z.number(),
+	feesComplete: z.boolean(),
+	basisComplete: z.boolean(),
+	matchedShares: z.number(),
+	netDeltaShares: z.number(),
+	preferredDirection: PolyAlgorithmTracePositionDirectionSchema,
+	breakevenProbA: z.number().nullable(),
+	pnlAtYesWinUsdc: z.number(),
+	pnlAtNoWinUsdc: z.number(),
+});
+export type PolyAlgorithmTracePositionStep = z.infer<
+	typeof PolyAlgorithmTracePositionStepSchema
+>;
+
+export const PolyAccountEventSiblingSchema = z.object({
+	condition_id: ConditionIdSchema,
+	label: z.string(),
+	title: z.string(),
+	market_slug: z.string().nullable(),
+	token_ids: z.tuple([z.string(), z.string()]),
+	outcomes: z.tuple([z.string(), z.string()]),
+	last_price_a: z.number().nullable(),
+});
+export type PolyAccountEventSibling = z.infer<
+	typeof PolyAccountEventSiblingSchema
+>;
+
 export const PolyAlgorithmMarketTraceSchema = z.object({
 	schemaVersion: z.literal("algo-market-trace/v1"),
 	algorithmId: z.string(),
@@ -133,6 +178,7 @@ export const PolyAlgorithmMarketTraceSchema = z.object({
 	markers: z.array(PolyAlgorithmTraceMarkerSchema),
 	lines: z.array(PolyAlgorithmTraceLineSchema),
 	zones: z.array(PolyAlgorithmTraceZoneSchema),
+	positionTimeline: z.array(PolyAlgorithmTracePositionStepSchema).optional(),
 	summary: z.object({
 		configAvailable: z.boolean(),
 		holdingsComplete: z.boolean(),
@@ -229,6 +275,7 @@ export const PolyAccountActiveMarketTraceResponseSchema = z.object({
 			fee_usdc: z.number().nullable(),
 		}),
 	),
+	event_siblings: z.array(PolyAccountEventSiblingSchema).optional(),
 });
 export type PolyAccountActiveMarketTraceResponse = z.infer<
 	typeof PolyAccountActiveMarketTraceResponseSchema

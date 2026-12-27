@@ -207,7 +207,12 @@ function extractDesiredQuotes(rawQuotes: unknown): AlgorithmTraceQuote[] {
 	for (const item of rawQuotes) {
 		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
 		const rec = item as Record<string, unknown>;
-		const tokenId = typeof rec.tokenId === "string" ? rec.tokenId : null;
+		const tokenId =
+			typeof rec.tokenId === "string"
+				? rec.tokenId
+				: typeof rec.token_id === "string"
+					? rec.token_id
+					: null;
 		const limitPrice = toNum(
 			(rec.limitPrice as string | number | undefined) ??
 				(rec.limit_price as string | number | undefined),
@@ -232,6 +237,60 @@ function extractDesiredQuotes(rawQuotes: unknown): AlgorithmTraceQuote[] {
 		out.push({ tokenId, outcome, side, limitPrice, shares, level });
 	}
 	return out;
+}
+
+interface EventSiblingRow {
+	condition_id: string;
+	event_title: string | null;
+	market_title: string | null;
+	market_slug: string | null;
+	raw: Record<string, unknown> | null;
+}
+
+const SIBLINGS_LIMIT = 16;
+
+function parseJsonNumberArray(value: unknown): number[] {
+	let arr: unknown[] | null = null;
+	if (Array.isArray(value)) arr = value;
+	else if (typeof value === "string" && value.trim().startsWith("[")) {
+		try {
+			const parsed: unknown = JSON.parse(value);
+			if (Array.isArray(parsed)) arr = parsed;
+		} catch {
+			return [];
+		}
+	}
+	if (!arr) return [];
+	return arr
+		.map((item) => toNum(item as string | number | null | undefined))
+		.filter((n): n is number => n !== null && n >= 0 && n <= 1);
+}
+
+function shortSiblingLabel(args: {
+	raw: Record<string, unknown> | null;
+	marketTitle: string | null;
+	marketSlug: string | null;
+	conditionId: string;
+}): string {
+	const groupItem = args.raw?.groupItemTitle;
+	if (typeof groupItem === "string" && groupItem.trim().length > 0) {
+		return groupItem.trim();
+	}
+	const title = args.marketTitle?.trim() ?? "";
+	const tempMatch = title.match(
+		/\b(-?\d+\s*°[CF](?:\s+or\s+(?:higher|lower|above|below))?)\b/i,
+	);
+	if (tempMatch?.[1]) return tempMatch[1].replace(/\s+/g, " ");
+	const slug = args.marketSlug?.trim() ?? "";
+	if (slug.length > 0) {
+		const parts = slug.split("-").filter(Boolean);
+		const tail = parts.slice(-2).join(" ");
+		if (tail.length > 0 && tail.length <= 24) return tail;
+	}
+	if (title.length > 0) {
+		return title.length <= 24 ? title : `${title.slice(0, 23)}…`;
+	}
+	return args.conditionId.slice(0, 10);
 }
 
 function buildHoldingsFromFills(
@@ -494,24 +553,29 @@ export async function getActiveMarketTraceForAccount(
 			null;
 	}
 
-	// Query 4: latest decision plan — index matches `poly.market-maker.two-sided` intent.market_id only
+	// Query 4: latest decision plan for `poly.market-maker.two-sided` or `poly.rewards-maker`
+	// via `poly_copy_trade_decisions_investigation_idx` (billing_account_id, intent->>'market_id', mode, decided_at DESC, id DESC).
 	let decisionRow: DecisionRow | null = null;
-	if (
+	const canQueryDecisions =
 		resolvedAlgorithmId === null ||
-		resolvedAlgorithmId === "poly.market-maker.two-sided"
-	) {
+		resolvedAlgorithmId === "poly.market-maker.two-sided" ||
+		resolvedAlgorithmId === "poly.rewards-maker";
+	if (canQueryDecisions) {
+		const algoClause = resolvedAlgorithmId
+			? sql`AND algorithm_id = ${resolvedAlgorithmId}`
+			: sql`AND algorithm_id IN ('poly.market-maker.two-sided', 'poly.rewards-maker')`;
 		const decisions = rowsOf<DecisionRow>(
 			await tx.execute(sql`
 				SELECT decided_at, outcome, reason, algorithm_id, algorithm_version_id, config_hash,
-				       intent->'plan'->>'status' AS plan_status,
-				       intent->'plan'->>'detail' AS plan_detail,
-				       intent->'plan'->'quotes' AS plan_quotes
+				       COALESCE(intent->'plan'->>'status', intent->>'status') AS plan_status,
+				       COALESCE(intent->'plan'->>'detail', intent->>'detail', reason) AS plan_detail,
+				       COALESCE(intent->'plan'->'quotes', intent->'orders') AS plan_quotes
 				FROM poly_copy_trade_decisions
 				WHERE billing_account_id = ${accountId}
-				  AND algorithm_id = 'poly.market-maker.two-sided'
+				  ${algoClause}
 				  AND (intent->>'market_id') = ${marketId}
 				  AND mode = ${mode}
-				ORDER BY decided_at DESC, id DESC
+				ORDER BY decided_at DESC NULLS LAST, id DESC NULLS LAST
 				LIMIT 1
 			`),
 		);
@@ -648,6 +712,64 @@ export async function getActiveMarketTraceForAccount(
 			LIMIT 8
 		`),
 	);
+
+	// Query 5b: sibling public market metadata sharing this event_slug (strictly after association proof above)
+	const rawMetaEventSlug =
+		metadata?.event_slug && metadata.event_slug.trim().length > 0
+			? metadata.event_slug.trim()
+			: null;
+	const cleanMetaEventSlug =
+		rawMetaEventSlug && rawMetaEventSlug.toLowerCase() !== lcCondition
+			? rawMetaEventSlug
+			: null;
+	const resolvedEventSlug =
+		cleanMetaEventSlug ?? matchedSlateItem?.eventSlug ?? null;
+	let siblingRows: EventSiblingRow[] = [];
+	if (resolvedEventSlug) {
+		siblingRows = rowsOf<EventSiblingRow>(
+			await tx.execute(sql`
+				SELECT condition_id, event_title, market_title, market_slug, raw
+				FROM poly_market_metadata
+				WHERE event_slug = ${resolvedEventSlug}
+				ORDER BY condition_id ASC
+				LIMIT ${SIBLINGS_LIMIT}
+			`),
+		);
+	}
+	const eventSiblings = siblingRows
+		.map((s) => {
+			const sCid = s.condition_id.toLowerCase();
+			if (!/^0x[0-9a-f]{64}$/.test(sCid)) return null;
+			const sRaw = s.raw ?? null;
+			const sTokens = sRaw ? parseJsonStringArray(sRaw.clobTokenIds) : [];
+			const sOutcomes = sRaw ? parseJsonStringArray(sRaw.outcomes) : [];
+			const sPrices = sRaw ? parseJsonNumberArray(sRaw.outcomePrices) : [];
+			if (sTokens.length < 2 || !sTokens[0] || !sTokens[1]) return null;
+			const sTitle =
+				(s.market_title && s.market_title.trim().length > 0
+					? s.market_title.trim()
+					: null) ??
+				s.market_slug ??
+				`Condition ${sCid.slice(0, 10)}…`;
+			return {
+				condition_id: sCid,
+				label: shortSiblingLabel({
+					raw: sRaw,
+					marketTitle: s.market_title,
+					marketSlug: s.market_slug,
+					conditionId: sCid,
+				}),
+				title: sTitle,
+				market_slug: s.market_slug ?? null,
+				token_ids: [sTokens[0], sTokens[1]] as [string, string],
+				outcomes: [sOutcomes[0] ?? "Yes", sOutcomes[1] ?? "No"] as [
+					string,
+					string,
+				],
+				last_price_a: sPrices[0] ?? null,
+			};
+		})
+		.filter((s): s is NonNullable<typeof s> => s !== null);
 
 	// Merge fills: prefer poly_order_trades rows; fall back per order_id to ledger rows without trades
 	const coveredOrderIds = new Set(tradeRows.map((t) => t.order_id));
@@ -911,6 +1033,7 @@ export async function getActiveMarketTraceForAccount(
 	const outcomeLabelFor = (tokenId: string): string =>
 		tokenId === tokenIds[1] ? outcomes[1] : outcomes[0];
 
+	const { positionTimeline, ...traceRest } = trace;
 	const response: PolyAccountActiveMarketTraceResponse = {
 		billing_account_id: accountId,
 		mode,
@@ -936,13 +1059,14 @@ export async function getActiveMarketTraceForAccount(
 			token_ids: [tokenIds[0], tokenIds[1]],
 		},
 		trace: {
-			...trace,
-			outcomes: [trace.outcomes[0], trace.outcomes[1]],
-			tokenIds: [trace.tokenIds[0], trace.tokenIds[1]],
-			priceSeries: [...trace.priceSeries],
-			markers: [...trace.markers],
-			lines: [...trace.lines],
-			zones: [...trace.zones],
+			...traceRest,
+			outcomes: [traceRest.outcomes[0], traceRest.outcomes[1]],
+			tokenIds: [traceRest.tokenIds[0], traceRest.tokenIds[1]],
+			priceSeries: [...traceRest.priceSeries],
+			markers: [...traceRest.markers],
+			lines: [...traceRest.lines],
+			zones: [...traceRest.zones],
+			...(positionTimeline ? { positionTimeline: [...positionTimeline] } : {}),
 		},
 		trace_digest: traceDigest,
 		image: {
@@ -979,6 +1103,7 @@ export async function getActiveMarketTraceForAccount(
 				order_id: f.orderId,
 				fee_usdc: f.feeUsdc,
 			})),
+		...(eventSiblings.length > 0 ? { event_siblings: eventSiblings } : {}),
 	};
 
 	const tEnd = performance.now();

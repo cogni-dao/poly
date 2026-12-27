@@ -208,13 +208,27 @@ export function DashboardView({
   const [selectedConditionId, setSelectedConditionId] = useState<string | null>(
     initialConditionId
   );
+  const [selectionScope, setSelectionScope] = useState<"event" | "line">(
+    initialConditionId ? "line" : "event"
+  );
 
-  function handleSelectConditionId(conditionId: string) {
-    setSelectedConditionId(conditionId);
+  function scrollToMarketsTop() {
     const el = document.getElementById("markets");
     if (el && el.getBoundingClientRect().top < 0) {
       el.scrollIntoView({ behavior: "smooth", block: "start" });
     }
+  }
+
+  function handleSelectConditionId(conditionId: string) {
+    setSelectedConditionId(conditionId);
+    setSelectionScope("event");
+    scrollToMarketsTop();
+  }
+
+  function handleSelectLine(conditionId: string) {
+    setSelectedConditionId(conditionId);
+    setSelectionScope("line");
+    scrollToMarketsTop();
   }
 
   const { data: runsData, isLoading: runsLoading } = useQuery({
@@ -311,12 +325,15 @@ export function DashboardView({
             principalId={principalId}
             selectedConditionId={selectedConditionId}
             onSelectConditionId={handleSelectConditionId}
-            renderSelectedMarket={({ conditionId, row, mode }) => (
+            onSelectLine={handleSelectLine}
+            renderSelectedMarket={({ conditionId, row, mode, onSelectLine }) => (
               <MarketTraceLens
                 principalId={principalId}
                 conditionId={conditionId}
                 row={row}
                 mode={mode}
+                selectionScope={selectionScope}
+                onSelectLine={onSelectLine}
               />
             )}
           />

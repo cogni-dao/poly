@@ -11,6 +11,7 @@ export {
 	shortOutcomeLabel,
 } from "./components/format";
 export {
+	type CanvasMultiSeries,
 	type CanvasProbabilityPoint,
 	type LiveProbabilityAlgoLine,
 	type LiveProbabilityAlgoMarker,
@@ -27,8 +28,11 @@ export {
 } from "./hooks/useClobMarketIdentity";
 export {
 	type ChartTimeframe,
+	fetchMarketPriceHistory,
 	type HistoryPricePoint,
+	type MultiHistoryTarget,
 	useMarketPriceHistory,
+	useMultiMarketPriceHistory,
 } from "./hooks/useMarketPriceHistory";
 export {
 	type LiveFeedMarketTarget,

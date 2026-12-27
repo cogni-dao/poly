@@ -549,6 +549,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 			"contract.ts",
 			"registry.ts",
 			"market-trace-types.ts",
+			"market-trace-position.ts",
 			"market-trace-svg.ts",
 		].map((f) => path.join(ALGORITHMS_DIR, f));
 		for (const file of rootPureFiles) {
@@ -559,6 +560,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		// Client-safe trace modules must have zero `node:*` imports (not even `node:crypto`).
 		for (const clientSafeName of [
 			"market-trace-types.ts",
+			"market-trace-position.ts",
 			"market-trace-svg.ts",
 		]) {
 			const file = path.join(ALGORITHMS_DIR, clientSafeName);
