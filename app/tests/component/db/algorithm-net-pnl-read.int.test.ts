@@ -2887,6 +2887,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 		});
 
 		it("has $0.00 drift before vs after confirmed non-dry-run poly_merge_jobs insert (task.1791071372)", async () => {
+			const seed = getSeedDb();
 			const ownerId = randomUUID();
 			const accountId = randomUUID();
 			const cond = `0x${randomUUID().replaceAll("-", "")}${randomUUID().replaceAll("-", "")}`;
